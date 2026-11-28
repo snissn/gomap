@@ -3,6 +3,7 @@ package caching
 import (
 	"context"
 	"fmt"
+	"os"
 
 	backenddb "github.com/snissn/gomap/TreeDB/db"
 	"github.com/snissn/gomap/TreeDB/internal/rootpublication"
@@ -174,4 +175,161 @@ func (db *DB) refreshCOWCheckpointFallback() (retErr error) {
 		return backenddb.ErrRootPublicationBasisMismatch
 	}
 	return nil
+}
+
+// cowHasNoUnflushedWritesLocked reports whether the current COW read cut has
+// zero unflushed raw or semantic writes relative to its backend basis. Callers
+// must hold the maintenance fence (maintenanceActive + flushMu with writeMu
+// drained) so no concurrent writer can mutate the cut while this holds.
+func (db *DB) cowHasNoUnflushedWritesLocked() bool {
+	if db == nil || db.cow == nil {
+		return false
+	}
+	cut := db.cow.retainCut()
+	if cut == nil {
+		return false
+	}
+	defer func() { _ = db.cow.releaseCut(cut) }()
+	if cut.basis == nil || len(cut.frozen) != 0 || cut.logicalSeq != cut.basis.logicalSeq {
+		return false
+	}
+	for i := range cut.shards {
+		if cut.shards[i].Len() > 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// RunBackendMaintenanceIfCOWIdle executes fn under the COW maintenance writer
+// fence only when no unflushed COW memtable writes exist. When concurrent
+// writers have appended after Checkpoint(), it returns (false, nil) without
+// invoking fn so unprotected value-log GC can never delete segments referenced
+// only by unflushed COW memtables.
+func (db *DB) RunBackendMaintenanceIfCOWIdle(fn func() error) (ran bool, err error) {
+	if db == nil || db.cow == nil {
+		return false, ErrCOWUnsupported
+	}
+	err = db.runWithBackendMaintenanceOptions(backendMaintenanceOptions{skipCheckpoint: true, completeAdmittedCOW: true}, func() error {
+		if db.closing.Load() {
+			return backenddb.ErrClosed
+		}
+		if !db.cowHasNoUnflushedWritesLocked() {
+			return nil
+		}
+		ran = true
+		if fn != nil {
+			return fn()
+		}
+		return nil
+	})
+	return ran, err
+}
+
+// RefreshCOWNoWALCheckpointFallback converges the alternate durable meta slot
+// for NoWAL private-COW stores under the maintenance fence so older durable
+// slots no longer retain unreferenced value-log segments after maintenance.
+func (db *DB) RefreshCOWNoWALCheckpointFallback() (converged bool, err error) {
+	if db == nil || db.cow == nil {
+		return false, ErrCOWUnsupported
+	}
+	if db.externalCommandWAL {
+		return true, db.RefreshCOWCommandWALCheckpointFallback()
+	}
+	db.checkpointMu.Lock()
+	for db.checkpointing.Load() || db.maintenanceActive.Load() {
+		db.checkpointCond.Wait()
+	}
+	if db.closing.Load() {
+		db.checkpointMu.Unlock()
+		return false, backenddb.ErrClosed
+	}
+	db.maintenanceActive.Store(true)
+	db.maintenanceOwnerGID.Store(currentMaintenanceGoroutineID())
+	db.checkpointMu.Unlock()
+	defer func() {
+		db.checkpointMu.Lock()
+		db.maintenanceOwnerGID.Store(0)
+		db.maintenanceActive.Store(false)
+		db.checkpointCond.Broadcast()
+		db.checkpointMu.Unlock()
+	}()
+
+	db.flushMu.Lock()
+	defer db.flushMu.Unlock()
+	if db.closing.Load() {
+		return false, backenddb.ErrClosed
+	}
+	db.writeMu.Lock()
+	db.writeMu.Unlock()
+	if err := db.completeCOWHandoff(); err != nil {
+		return false, err
+	}
+	if db.cow.refreshRequired.Load() {
+		return false, backenddb.ErrRecoveryRequired
+	}
+	cut := db.cow.retainCut()
+	if cut == nil {
+		return false, backenddb.ErrClosed
+	}
+	through := rootpublication.SealedPrefix{LogicalSequence: cut.basis.logicalSeq}
+	if err := db.cow.releaseCut(cut); err != nil {
+		return false, err
+	}
+	return db.refreshNoWALPrivateCOWLeafPackFallback(context.Background(), through, true)
+}
+
+// RotateActiveValueLogLanesIfCOWIdle seals any active data value-log lane whose
+// current segment size is at least minActiveBytes under the COW maintenance
+// writer fence, and only when the COW memtables are completely empty so no
+// unflushed pointers can reference any newly sealed segment.
+func (db *DB) RotateActiveValueLogLanesIfCOWIdle(minActiveBytes int64) (rotated int, clean bool, err error) {
+	if db == nil || db.cow == nil || !db.splitValueLogEnabled() {
+		return 0, false, nil
+	}
+	err = db.runWithBackendMaintenanceOptions(backendMaintenanceOptions{skipCheckpoint: true, completeAdmittedCOW: true}, func() error {
+		if db.closing.Load() {
+			return backenddb.ErrClosed
+		}
+		if !db.cowHasNoUnflushedWritesLocked() {
+			return nil
+		}
+		clean = true
+		rotateLaneIfLarge := func(l *lane) error {
+			l.vlogMu.Lock()
+			defer l.vlogMu.Unlock()
+			if l.vlogPath == "" {
+				return nil
+			}
+			if minActiveBytes > 0 {
+				var size int64
+				if l.vlog != nil {
+					size = l.vlog.Size()
+				}
+				if info, statErr := os.Stat(l.vlogPath); statErr == nil && info.Size() > size {
+					size = info.Size()
+				}
+				if size < minActiveBytes {
+					return nil
+				}
+			}
+			if rotErr := db.rotateValueLogMuHeld(l); rotErr != nil {
+				return rotErr
+			}
+			rotated++
+			return nil
+		}
+		for i := range db.lanes {
+			if rotErr := rotateLaneIfLarge(&db.lanes[i]); rotErr != nil {
+				return rotErr
+			}
+		}
+		for _, l := range db.nativeRootValueLogAppendAuxLanesSnapshot() {
+			if rotErr := rotateLaneIfLarge(l); rotErr != nil {
+				return rotErr
+			}
+		}
+		return nil
+	})
+	return rotated, clean, err
 }

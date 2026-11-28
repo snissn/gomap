@@ -5156,6 +5156,30 @@ func (db *DB) Checkpoint() error {
 	return db.checkpoint(false)
 }
 
+// CheckpointAndConvergeCommandWAL establishes a durable checkpoint boundary
+// and, when command-WAL is enabled on a direct backend DB (without a private
+// COW owner), converges the alternate durable root slot so covered command-WAL
+// segments are removed immediately instead of lingering until a later write or
+// Close. Callers that require CommitSeq to remain unchanged should call
+// Checkpoint directly.
+func (db *DB) CheckpointAndConvergeCommandWAL() error {
+	if db == nil {
+		return ErrClosed
+	}
+	if !db.commandWAL || db.privateCOWOwner != nil {
+		return db.Checkpoint()
+	}
+	if err := db.CheckpointWithoutCommandWALCleanup(); err != nil {
+		return err
+	}
+	preScan := db.StartCommandWALClosedSegmentPreScan()
+	if err := db.RefreshCommandWALCheckpointFallback(); err != nil {
+		preScan.Close()
+		return err
+	}
+	return db.CleanupCommandWALCoveredSegmentsAtCheckpointWithPreScan(true, preScan)
+}
+
 // CheckpointWithoutCommandWALCleanup establishes the same durable boundary as
 // Checkpoint. The cache uses it when this invocation already owns a later
 // synchronous cleanup pass after accepted publication retirement.

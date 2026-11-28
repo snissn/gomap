@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
+	"sync/atomic"
 
 	batchpkg "github.com/snissn/gomap/TreeDB/batch"
 	"github.com/snissn/gomap/TreeDB/internal/atomicfile"
@@ -315,6 +316,7 @@ type valueLogRefTracker struct {
 	dirty                                    bool
 	persistedEmpty                           bool
 	staleOnDisk                              bool
+	decrements                               atomic.Uint64
 }
 
 func newValueLogRefTracker() *valueLogRefTracker {
@@ -351,11 +353,15 @@ func (t *valueLogRefTracker) replaceOwned(counts *valueLogRefCounts, seq uint64,
 	t.rawCounts.close()
 	t.rawValid = false
 	old := t.counts.take()
+	hadOld := old.used > 0
 	t.counts = counts.take()
 	t.commitSeq, t.incarnation, t.valid, t.dirty = seq, incarnation, true, dirty
 	t.revision++
 	old.close()
 	t.mu.Unlock()
+	if hadOld {
+		t.decrements.Add(1)
+	}
 }
 
 func (t *valueLogRefTracker) revisionSnapshot() uint64 {
@@ -431,6 +437,7 @@ func (t *valueLogRefTracker) invalidate() {
 	t.rawCounts.close()
 	t.revision++
 	t.mu.Unlock()
+	t.decrements.Add(1)
 }
 
 func (t *valueLogRefTracker) applyDelta(nextCommitSeq uint64, generation uint64, delta *valueLogRefDelta) error {
@@ -449,7 +456,18 @@ func (t *valueLogRefTracker) applyDelta(nextCommitSeq uint64, generation uint64,
 	if !t.valid {
 		// Invalidation is the conservative fallback for commits without an exact
 		// delta. Later deltas cannot repair missing history, so leave the optional
-		// tracker invalid until a full rebuild instead of poisoning the DB.
+		// tracker invalid until a full rebuild instead of poisoning the DB, while
+		// still recording pointer decrements for checkpoint reclaim heuristics.
+		var decTotal uint64
+		_ = delta.forEachChange(func(_ uint32, change int64) error {
+			if change < 0 {
+				decTotal += uint64(-change)
+			}
+			return nil
+		})
+		if decTotal > 0 {
+			t.decrements.Add(decTotal)
+		}
 		return nil
 	}
 	if generation != t.incarnation.indexID {
@@ -459,6 +477,7 @@ func (t *valueLogRefTracker) applyDelta(nextCommitSeq uint64, generation uint64,
 		return fmt.Errorf("treedb: value-log ref tracker sequence mismatch: have=%d next=%d", t.commitSeq, nextCommitSeq)
 	}
 
+	var decTotal uint64
 	if err := delta.forEachChange(func(fileID uint32, change int64) error {
 		switch {
 		case change > 0:
@@ -479,6 +498,7 @@ func (t *valueLogRefTracker) applyDelta(nextCommitSeq uint64, generation uint64,
 			if err := t.counts.set(fileID, cur); err != nil {
 				return err
 			}
+			decTotal += dec
 		}
 		return nil
 	}); err != nil {
@@ -488,9 +508,17 @@ func (t *valueLogRefTracker) applyDelta(nextCommitSeq uint64, generation uint64,
 			t.valid = false
 			t.revision++
 			t.counts.close()
+			if decTotal > 0 {
+				t.decrements.Add(decTotal)
+			} else {
+				t.decrements.Add(1)
+			}
 			return nil
 		}
 		return err
+	}
+	if decTotal > 0 {
+		t.decrements.Add(decTotal)
 	}
 
 	t.commitSeq = nextCommitSeq
@@ -1308,4 +1336,61 @@ func decodeValueLogRefCountsOwned(data []byte, owner *retainedalloc.Owner) (valu
 
 func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 	return atomicfile.Write(path, data, perm)
+}
+
+// ValueLogSealedDebtStats summarizes ordinary (non-leaf-log) value-log segment
+// debt without scanning the index tree or refreshing disk directories.
+type ValueLogSealedDebtStats struct {
+	SealedSegments             int
+	SealedBytes                int64
+	ActiveBytes                int64
+	UnreferencedSealedSegments int
+	UnreferencedSealedBytes    int64
+	PointerDecrements          uint64
+	RefTrackerValid            bool
+}
+
+// ValueLogSealedDebt inspects the currently registered ordinary value-log
+// segments and incremental ref tracker in O(segments) with no tree or disk scan.
+func (db *DB) ValueLogSealedDebt() ValueLogSealedDebtStats {
+	var out ValueLogSealedDebtStats
+	if db == nil || db.valueLogManager == nil {
+		return out
+	}
+	if db.valueLogRefTracker != nil {
+		out.PointerDecrements = db.valueLogRefTracker.decrements.Load()
+	}
+	set := db.valueLogManager.CurrentSetNoRefresh()
+	if set == nil {
+		return out
+	}
+	defer func() { _ = db.valueLogManager.Release(set) }()
+	files := db.valueOnlyValueLogFiles(set.Files)
+	if len(files) == 0 {
+		return out
+	}
+	active := currentValueLogIDs(&valuelog.Set{Files: files})
+	var referenced map[uint32]struct{}
+	if db.valueLogRefTracker != nil {
+		idx := db.idx.Load()
+		if idx != nil {
+			referenced, out.RefTrackerValid = db.valueLogRefTracker.referencedSetGeneration(db.currentCommitSeq(), idx.id)
+		}
+	}
+	for id, f := range files {
+		size := fileSize(f)
+		if _, isActive := active[id]; isActive {
+			out.ActiveBytes += size
+			continue
+		}
+		out.SealedSegments++
+		out.SealedBytes += size
+		if out.RefTrackerValid {
+			if _, ok := referenced[id]; !ok {
+				out.UnreferencedSealedSegments++
+				out.UnreferencedSealedBytes += size
+			}
+		}
+	}
+	return out
 }

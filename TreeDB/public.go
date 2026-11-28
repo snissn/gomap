@@ -20,6 +20,7 @@ import (
 	"github.com/snissn/gomap/TreeDB/db"
 	"github.com/snissn/gomap/TreeDB/internal/commitlog"
 	"github.com/snissn/gomap/TreeDB/internal/dictdb"
+	"github.com/snissn/gomap/TreeDB/internal/durabilitycut"
 	"github.com/snissn/gomap/TreeDB/internal/limits"
 	"github.com/snissn/gomap/TreeDB/internal/mvccadmission"
 	"github.com/snissn/gomap/TreeDB/internal/templatedb"
@@ -187,50 +188,51 @@ type UpdateFunc = db.UpdateFunc
 
 // DB is the public TreeDB handle (cached mode by default; read-only opens skip caching).
 type DB struct {
-	ownedCloseGuard                      *db.OwnedCallbackCloseGuard
-	txnOwner                             *transactionowner.Owner
-	cowTxnWrite                          func(*caching.Batch, bool) error
-	cached                               *caching.DB
-	backend                              *db.DB
-	writePath                            writePathInfo
-	lifecycleMu                          sync.RWMutex
-	commandWALCached                     bool
-	commandWALPointMaxPayloadBytes       int64
-	commandWALPendingMu                  sync.Mutex
-	commandWALPublicPublishMu            sync.Mutex
-	commandWALPublicOperationGate        sync.RWMutex
-	commandWALPublicPayloadPool          sync.Pool
-	commandWALFirst                      atomic.Uint64
-	commandWALLast                       atomic.Uint64
-	commandWALCheckpointCutoverLast      atomic.Uint64
-	commandWALCheckpointCutoverErr       error
-	commandWALLiveFrames                 atomic.Uint64
-	commandWALGroupCommit                publicCommandWALGroupCommit
-	commandWALPublicBatchSetCalls        atomic.Uint64
-	commandWALPublicBatchSetBytes        atomic.Uint64
-	commandWALPublicBatchSetViewCalls    atomic.Uint64
-	commandWALPublicBatchSetViewBytes    atomic.Uint64
-	commandWALPublicBatchDeleteCalls     atomic.Uint64
-	commandWALPublicBatchDeleteBytes     atomic.Uint64
-	commandWALPublicBatchDeleteViewCalls atomic.Uint64
-	commandWALPublicBatchDeleteViewBytes atomic.Uint64
-	rawSpanNativePublicUpdateReject      atomic.Uint64
-	rawSpanNativePublicUpdateSyncReject  atomic.Uint64
-	publicBatchWrite                     publicOperationStats
-	publicBatchWriteSync                 publicOperationStats
-	publicBatchWriteSyncPhaseEnabled     bool
-	publicBatchWriteSyncPhase            publicBatchWriteSyncPhaseStats
-	publicCheckpoint                     publicOperationStats
-	bgVac                                bgIndexVacuumWorker
-	notifyError                          func(error)
-	bgErrMu                              sync.Mutex
-	bgErr                                error
-	resolvedProfile                      Profile
-	deprecatedProfileAlias               Profile
-	durabilityMode                       string
-	valueLogReadIntegrity                string
-	dir                                  string
-	maintenance                          maintenanceCoordinator
+	ownedCloseGuard                         *db.OwnedCallbackCloseGuard
+	txnOwner                                *transactionowner.Owner
+	cowTxnWrite                             func(*caching.Batch, bool) error
+	cached                                  *caching.DB
+	backend                                 *db.DB
+	writePath                               writePathInfo
+	lifecycleMu                             sync.RWMutex
+	commandWALCached                        bool
+	commandWALPointMaxPayloadBytes          int64
+	commandWALPendingMu                     sync.Mutex
+	commandWALPublicPublishMu               sync.Mutex
+	commandWALPublicOperationGate           sync.RWMutex
+	commandWALPublicPayloadPool             sync.Pool
+	commandWALFirst                         atomic.Uint64
+	commandWALLast                          atomic.Uint64
+	commandWALCheckpointCutoverLast         atomic.Uint64
+	commandWALCheckpointCutoverErr          error
+	commandWALLiveFrames                    atomic.Uint64
+	commandWALGroupCommit                   publicCommandWALGroupCommit
+	commandWALPublicBatchSetCalls           atomic.Uint64
+	commandWALPublicBatchSetBytes           atomic.Uint64
+	commandWALPublicBatchSetViewCalls       atomic.Uint64
+	commandWALPublicBatchSetViewBytes       atomic.Uint64
+	commandWALPublicBatchDeleteCalls        atomic.Uint64
+	commandWALPublicBatchDeleteBytes        atomic.Uint64
+	commandWALPublicBatchDeleteViewCalls    atomic.Uint64
+	commandWALPublicBatchDeleteViewBytes    atomic.Uint64
+	rawSpanNativePublicUpdateReject         atomic.Uint64
+	rawSpanNativePublicUpdateSyncReject     atomic.Uint64
+	publicBatchWrite                        publicOperationStats
+	publicBatchWriteSync                    publicOperationStats
+	publicBatchWriteSyncPhaseEnabled        bool
+	publicBatchWriteSyncPhase               publicBatchWriteSyncPhaseStats
+	publicCheckpoint                        publicOperationStats
+	lastCheckpointValueLogReclaimDecrements atomic.Uint64
+	bgVac                                   bgIndexVacuumWorker
+	notifyError                             func(error)
+	bgErrMu                                 sync.Mutex
+	bgErr                                   error
+	resolvedProfile                         Profile
+	deprecatedProfileAlias                  Profile
+	durabilityMode                          string
+	valueLogReadIntegrity                   string
+	dir                                     string
+	maintenance                             maintenanceCoordinator
 }
 
 type publicOperationStats struct {
@@ -2653,7 +2655,7 @@ func (db *DB) Checkpoint() (err error) {
 	if db.cached != nil {
 		return db.checkpointCachedForPublicCommandWAL()
 	}
-	return db.backend.Checkpoint()
+	return db.backend.CheckpointAndConvergeCommandWAL()
 }
 
 func (db *DB) checkpointCachedForPublicCommandWAL() error {
@@ -2678,10 +2680,164 @@ func (db *DB) checkpointCachedForPublicCommandWAL() error {
 			return err
 		}
 	}
+	db.clearPublishedPublicCommandWALPending()
+	if err := db.maybeReclaimPrivateCOWValueLogAtCheckpoint(); err != nil {
+		return err
+	}
 	if testAfterCachedCheckpoint != nil {
 		testAfterCachedCheckpoint()
 	}
-	db.clearPublishedPublicCommandWALPending()
+	return nil
+}
+
+const (
+	privateCOWCheckpointValueLogRewriteMinSealedBytes = 32 << 20
+	privateCOWCheckpointValueLogRewriteMinTotalBytes  = 64 << 20
+	privateCOWCheckpointValueLogRotateActiveMinBytes  = 16 << 20
+	privateCOWCheckpointValueLogRewriteMinStaleRatio  = 0.35
+	privateCOWCheckpointValueLogRewriteMinStaleBytes  = 4 << 20
+	privateCOWCheckpointValueLogReclaimTimeout        = 15 * time.Second
+)
+
+// maybeReclaimPrivateCOWValueLogAtCheckpoint reclaims dead ordinary value-log
+// segments at explicit Checkpoint() boundaries in private-COW mode when
+// overwrites/deletes have accumulated unreferenced or heavily stale segments.
+// Inline workloads, insert-only workloads (PointerDecrements == 0), and idle
+// repeat checkpoints exit in O(1) without scanning the index or issuing I/O.
+// Active-lane rotation and unprotected ValueLogGC run strictly inside the COW
+// maintenance writer fence and only when zero unflushed COW writes exist.
+func (tdb *DB) maybeReclaimPrivateCOWValueLogAtCheckpoint() error {
+	if tdb == nil || tdb.cached == nil || !tdb.cached.COWMode() || tdb.backend == nil || durabilitycut.Enabled() {
+		return nil
+	}
+	switch tdb.cached.MaintenancePhase() {
+	case MaintenancePhaseRestore, MaintenancePhaseCatchUp:
+		return nil
+	}
+	if !tdb.bgVac.runMu.TryLock() {
+		return nil
+	}
+	defer tdb.bgVac.runMu.Unlock()
+	if tdb.bgVac.deferredVectorBuildClosed.Load() || tdb.backend == nil {
+		return nil
+	}
+	debt := tdb.backend.ValueLogSealedDebt()
+	if debt.SealedSegments == 0 && debt.ActiveBytes < privateCOWCheckpointValueLogRewriteMinTotalBytes {
+		return nil
+	}
+	hasUnref := debt.UnreferencedSealedSegments > 0
+	hasNewDecrements := debt.PointerDecrements > tdb.lastCheckpointValueLogReclaimDecrements.Load()
+	needsRewriteCheck := hasNewDecrements && ((debt.SealedSegments >= 2 && debt.SealedBytes >= privateCOWCheckpointValueLogRewriteMinSealedBytes) ||
+		(debt.SealedBytes+debt.ActiveBytes >= privateCOWCheckpointValueLogRewriteMinTotalBytes))
+	if !hasUnref && !needsRewriteCheck {
+		return nil
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), privateCOWCheckpointValueLogReclaimTimeout)
+	defer cancel()
+	decrementsSnapshot := debt.PointerDecrements
+	completed := true
+
+	if needsRewriteCheck && debt.ActiveBytes >= privateCOWCheckpointValueLogRotateActiveMinBytes {
+		if tdb.bgVac.deferredVectorBuildClosed.Load() {
+			return nil
+		}
+		rotated, clean, rotErr := tdb.cached.RotateActiveValueLogLanesIfCOWIdle(privateCOWCheckpointValueLogRotateActiveMinBytes)
+		if rotErr != nil {
+			if errors.Is(rotErr, ErrClosed) || errors.Is(rotErr, db.ErrRecoveryRequired) {
+				return rotErr
+			}
+			completed = false
+		} else if !clean {
+			// Concurrent writers appended after Checkpoint(); skip rotation and
+			// defer reclamation to the next settled checkpoint.
+			completed = false
+		} else if rotated > 0 {
+			if err := tdb.backend.RefreshValueLogSet(); err != nil {
+				if errors.Is(err, ErrClosed) || errors.Is(err, db.ErrRecoveryRequired) {
+					return err
+				}
+				completed = false
+			} else {
+				debt = tdb.backend.ValueLogSealedDebt()
+				hasUnref = hasUnref || debt.UnreferencedSealedSegments > 0
+			}
+		}
+	}
+
+	rewrote := false
+	if needsRewriteCheck && !tdb.bgVac.deferredVectorBuildClosed.Load() {
+		planOpts := db.ValueLogRewriteOnlineOptions{
+			MinSegmentStaleRatio:         privateCOWCheckpointValueLogRewriteMinStaleRatio,
+			MinSegmentStaleBytes:         privateCOWCheckpointValueLogRewriteMinStaleBytes,
+			MinSegmentStaleBytesCapRatio: privateCOWCheckpointValueLogRewriteMinStaleRatio,
+		}
+		plan, planErr := tdb.backend.ValueLogRewritePlan(ctx, planOpts)
+		if planErr != nil {
+			if errors.Is(planErr, context.Canceled) || errors.Is(planErr, context.DeadlineExceeded) {
+				return nil
+			}
+			if errors.Is(planErr, ErrClosed) || errors.Is(planErr, db.ErrRecoveryRequired) {
+				return planErr
+			}
+			completed = false
+		} else if plan.SegmentsSelected > 0 {
+			protectedRootIDs, protectedSystemRootIDs := tdb.cached.ProtectedLeafGenerationRootIDPair()
+			rewriteOpts := db.ValueLogRewriteOnlineOptions{
+				SourceFileIDs:                        plan.SourceFileIDs,
+				ProtectedPaths:                       tdb.cached.ValueLogProtectedPaths(),
+				LeafGenerationProtectedRootIDs:       protectedRootIDs,
+				LeafGenerationProtectedSystemRootIDs: protectedSystemRootIDs,
+				ReserveRIDs:                          tdb.cached.ReserveValueLogRIDs,
+			}
+			stats, rwErr := tdb.cached.ValueLogRewriteOnline(ctx, rewriteOpts)
+			if rwErr != nil {
+				if errors.Is(rwErr, context.Canceled) || errors.Is(rwErr, context.DeadlineExceeded) || errors.Is(rwErr, db.ErrNativeSemanticUnsupported) {
+					return nil
+				}
+				return rwErr
+			}
+			rewrote = stats.RecordsCopied > 0
+		}
+	}
+
+	if (rewrote || (!tdb.commandWALCached && hasUnref)) && !tdb.bgVac.deferredVectorBuildClosed.Load() {
+		if tdb.commandWALCached {
+			if err := tdb.refreshPublicCommandWALCheckpointFallback(); err != nil {
+				return err
+			}
+		} else {
+			converged, err := tdb.cached.RefreshCOWNoWALCheckpointFallback()
+			if err != nil {
+				return err
+			}
+			if !converged {
+				completed = false
+			}
+		}
+	}
+
+	if (rewrote || hasUnref) && !tdb.bgVac.deferredVectorBuildClosed.Load() {
+		ran, gcErr := tdb.cached.RunBackendMaintenanceIfCOWIdle(func() error {
+			_, err := tdb.backend.ValueLogGC(ctx, db.ValueLogGCOptions{DryRun: false})
+			return err
+		})
+		if gcErr != nil {
+			if errors.Is(gcErr, context.Canceled) || errors.Is(gcErr, context.DeadlineExceeded) {
+				return nil
+			}
+			return gcErr
+		}
+		if !ran {
+			completed = false
+		} else {
+			tdb.cached.PruneRetainedValueLogsForMaintenance()
+		}
+	}
+
+	if completed && ctx.Err() == nil && !tdb.bgVac.deferredVectorBuildClosed.Load() {
+		tdb.lastCheckpointValueLogReclaimDecrements.Store(decrementsSnapshot)
+	}
 	return nil
 }
 
