@@ -632,7 +632,7 @@ func runFixture(cfg config) (loadSummary, error) {
 	flushElapsed += time.Since(flushStart)
 	if cfg.Checkpoint {
 		checkpointStart := time.Now()
-		if err := backend.Checkpoint(); err != nil {
+		if err := backend.CheckpointAndConvergeCommandWAL(); err != nil {
 			return loadSummary{}, fmt.Errorf("final checkpoint: %w", err)
 		}
 		checkpointElapsed += time.Since(checkpointStart)

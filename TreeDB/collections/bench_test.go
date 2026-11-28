@@ -451,7 +451,7 @@ func benchmarkReportTreeDBPostInsertDiskUsage(b *testing.B, backend *backenddb.D
 		return 0, false
 	}
 	checkpointStart := time.Now()
-	if err := backend.Checkpoint(); err != nil {
+	if err := backend.CheckpointAndConvergeCommandWAL(); err != nil {
 		b.Fatalf("checkpoint before TreeDB disk usage stats: %v", err)
 	}
 	b.ReportMetric(float64(time.Since(checkpointStart).Nanoseconds()), "checkpoint_ns/op")

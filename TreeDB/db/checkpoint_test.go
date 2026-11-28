@@ -545,3 +545,51 @@ func TestCheckpointCompletesDeferredVisibleSetupWithoutNewCommit(t *testing.T) {
 		t.Fatalf("reopen setup value=%q err=%v", got, err)
 	}
 }
+
+func TestCheckpointAndConvergeCommandWALRemovesCoveredSegments(t *testing.T) {
+	dir := t.TempDir()
+	d, err := Open(Options{
+		Dir:                    dir,
+		CommandWAL:             true,
+		Durability:             DurabilityWALOnRelaxed,
+		DisableBackgroundPrune: true,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	payload := bytes.Repeat([]byte("x"), 256)
+	for i := 0; i < 64; i++ {
+		if err := d.Set([]byte(fmt.Sprintf("k-%03d", i)), payload); err != nil {
+			_ = d.Close()
+			t.Fatalf("Set %d: %v", i, err)
+		}
+	}
+	if err := d.CheckpointAndConvergeCommandWAL(); err != nil {
+		_ = d.Close()
+		t.Fatalf("CheckpointAndConvergeCommandWAL: %v", err)
+	}
+	if got := d.commandWALClosedBytes.Load(); got != 0 {
+		_ = d.Close()
+		t.Fatalf("closed command WAL bytes=%d after CheckpointAndConvergeCommandWAL, want 0", got)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	reopened, err := Open(Options{
+		Dir:                    dir,
+		CommandWAL:             true,
+		Durability:             DurabilityWALOnRelaxed,
+		DisableBackgroundPrune: true,
+	})
+	if err != nil {
+		t.Fatalf("Reopen: %v", err)
+	}
+	defer reopened.Close()
+	for i := 0; i < 64; i++ {
+		got, err := reopened.Get([]byte(fmt.Sprintf("k-%03d", i)))
+		if err != nil || !bytes.Equal(got, payload) {
+			t.Fatalf("reopen Get k-%03d: err=%v len=%d", i, err, len(got))
+		}
+	}
+}
