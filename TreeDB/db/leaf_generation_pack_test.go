@@ -801,6 +801,37 @@ func TestLeafGenerationPack_BlockModeDefaultsToZSTDK32(t *testing.T) {
 	}
 }
 
+func TestLookupCurrentRewriteLeafDictPropagatesErrors(t *testing.T) {
+	// Missing dictionary falls back cleanly to (0, nil, false, nil).
+	dMissing := &DB{
+		valueLogDictCurrentForClass: func(_ context.Context, class string) (uint64, error) {
+			if class == "outer_leaf" {
+				return 42, nil
+			}
+			return 0, nil
+		},
+		valueLogDictLookup: func(id uint64) ([]byte, error) {
+			return nil, fmt.Errorf("dict %d: %w", id, valuelog.ErrMissingDict)
+		},
+	}
+	id, data, raw, err := dMissing.lookupCurrentRewriteLeafDict()
+	if err != nil || id != 0 || len(data) != 0 || raw {
+		t.Fatalf("missing dict: got id=%d len=%d raw=%v err=%v, want zero/nil", id, len(data), raw, err)
+	}
+
+	// Non-missing lookup errors (e.g. I/O or corruption) must propagate fail-closed.
+	wantErr := errors.New("injected dict store corruption")
+	dErr := &DB{
+		valueLogDictCurrentForClass: dMissing.valueLogDictCurrentForClass,
+		valueLogDictLookup: func(uint64) ([]byte, error) {
+			return nil, wantErr
+		},
+	}
+	if _, _, _, err := dErr.lookupCurrentRewriteLeafDict(); !errors.Is(err, wantErr) {
+		t.Fatalf("lookup error: got %v want %v", err, wantErr)
+	}
+}
+
 func readFirstLeafGenerationFrameHeader(t *testing.T, dir string, rawFileID uint32) valuelog.FrameHeader {
 	t.Helper()
 	path := leafLogSegmentPath(t, dir, rawFileID)

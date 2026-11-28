@@ -854,7 +854,13 @@ func (db *DB) lookupCurrentRewriteLeafDict() (id uint64, data []byte, raw bool, 
 		return 0, nil, false, err
 	}
 	dictBytes, err := db.valueLogDictLookup(dictID)
-	if err != nil || len(dictBytes) == 0 {
+	if err != nil {
+		if errors.Is(err, valuelog.ErrMissingDict) {
+			return 0, nil, false, nil
+		}
+		return 0, nil, false, err
+	}
+	if len(dictBytes) == 0 {
 		return 0, nil, false, nil
 	}
 	useRawPages, err := resolveRewriteLeafDictUseRawPages(db.valueLogDictLeafPayloadMode, dictID, false)
