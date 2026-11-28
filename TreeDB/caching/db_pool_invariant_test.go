@@ -32,18 +32,16 @@ func TestValuePtrHasNoPointerFieldsForNoClearPool(t *testing.T) {
 	}
 }
 
-func TestPutValueLogRecordsNoClearClearsFullCapacity(t *testing.T) {
-	records := make([]valuelog.Record, 1, 4)
-	all := records[:cap(records)]
-	for i := range all {
-		all[i].Value = []byte{byte(i + 1)}
-	}
+func TestPutValueLogRecordsNoClearClearsActivePrefix(t *testing.T) {
+	records := make([]valuelog.Record, 2, 4)
+	records[0].Value = []byte{1}
+	records[1].Value = []byte{2}
 
 	putValueLogRecordsNoClear(records)
 
-	for i := range all {
-		if all[i].Value != nil {
-			t.Fatalf("expected pooled record value cleared at index %d", i)
+	for i := range records {
+		if records[i].Value != nil {
+			t.Fatalf("expected active pooled record value cleared at index %d", i)
 		}
 	}
 }

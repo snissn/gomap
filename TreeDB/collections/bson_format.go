@@ -160,22 +160,38 @@ func validateBSONDocumentFast(doc []byte, depth int) bool {
 func bsonOrderedIndexStateForDocumentWithArena(document []byte, runtimes []indexRuntime, opts collectionOptions, encoder *indexEncodeArena) (orderedDocumentIndexState, error) {
 	raw := bson.Raw(document)
 	state := encoder.appendState(len(runtimes))
-	if len(runtimes) >= 1 && len(runtimes) <= 64 && len(document) >= 5 && document[len(document)-1] == 0 {
-		allTopLevelSimple := true
-		for _, runtime := range runtimes {
-			if len(runtime.def.components) > 1 ||
-				(len(runtime.def.components) == 1 && runtime.def.components[0].Direction == IndexDirectionDescending) ||
-				len(runtime.path) != 1 {
-				allTopLevelSimple = false
-				break
+	if len(runtimes) >= 1 && len(runtimes) <= 64 && len(document) >= 5 && document[len(document)-1] == 0 && encoder.bsonFieldPlan.ensure(runtimes) {
+		var values [64]bson.RawValue
+		var foundMask uint64
+		foundCount := 0
+		rem := document[4 : len(document)-1]
+		parsedOK := true
+		if encoder.bsonFieldPlan.useHash {
+			buckets := &encoder.bsonFieldPlan.buckets
+			next := &encoder.bsonFieldPlan.next
+			for len(rem) > 0 && foundCount < len(runtimes) {
+				elemType, keyBytes, valBytes, nextRem, ok := readBSONElementFast(rem)
+				if !ok {
+					parsedOK = false
+					break
+				}
+				rem = nextRem
+				keyLen := len(keyBytes)
+				h := bsonFieldKeyHashBytes(keyBytes) & 127
+				for i := buckets[h]; i >= 0; i = next[i] {
+					bit := uint64(1) << uint(i)
+					if foundMask&bit != 0 {
+						continue
+					}
+					target := runtimes[i].path[0]
+					if keyLen == len(target) && string(keyBytes) == target {
+						values[i] = bson.RawValue{Type: bson.Type(elemType), Value: valBytes}
+						foundMask |= bit
+						foundCount++
+					}
+				}
 			}
-		}
-		if allTopLevelSimple {
-			var values [64]bson.RawValue
-			var foundMask uint64
-			foundCount := 0
-			rem := document[4 : len(document)-1]
-			parsedOK := true
+		} else {
 			for len(rem) > 0 && foundCount < len(runtimes) {
 				elemType, keyBytes, valBytes, nextRem, ok := readBSONElementFast(rem)
 				if !ok {
@@ -197,23 +213,23 @@ func bsonOrderedIndexStateForDocumentWithArena(document []byte, runtimes []index
 					}
 				}
 			}
-			if parsedOK {
-				for runtimeIdx, runtime := range runtimes {
-					bit := uint64(1) << uint(runtimeIdx)
-					if foundMask&bit == 0 {
-						if runtime.def.valueType == IndexValueBSONOrderedV2 {
-							if err := appendBSONIndexValueToState(state, runtimeIdx, runtime, bson.RawValue{}, opts, encoder); err != nil {
-								return nil, err
-							}
+		}
+		if parsedOK {
+			for runtimeIdx, runtime := range runtimes {
+				bit := uint64(1) << uint(runtimeIdx)
+				if foundMask&bit == 0 {
+					if runtime.def.valueType == IndexValueBSONOrderedV2 {
+						if err := appendBSONIndexValueToState(state, runtimeIdx, runtime, bson.RawValue{}, opts, encoder); err != nil {
+							return nil, err
 						}
-						continue
 					}
-					if err := appendBSONIndexValueToState(state, runtimeIdx, runtime, values[runtimeIdx], opts, encoder); err != nil {
-						return nil, err
-					}
+					continue
 				}
-				return state, nil
+				if err := appendBSONIndexValueToState(state, runtimeIdx, runtime, values[runtimeIdx], opts, encoder); err != nil {
+					return nil, err
+				}
 			}
+			return state, nil
 		}
 	}
 	for runtimeIdx, runtime := range runtimes {

@@ -5561,7 +5561,12 @@ func (c *Collection) bufferNoIndexInsertBatch(
 		return nil, true, err
 	}
 	prepareStart := time.Now()
-	preparedDocuments, templateRecords, learnedTemplates, _, err := prepareInsertDocuments(documents, plannerOptions)
+	var planScratch *insertBatchPlanScratch
+	if normalizedDocumentFormat(plannerOptions.documentFormat) == DocumentFormatTemplateV1 {
+		planScratch = acquireInsertBatchPlanScratch()
+		defer releaseInsertBatchPlanScratch(planScratch)
+	}
+	preparedDocuments, templateRecords, learnedTemplates, _, err := prepareInsertDocumentsWithScratch(documents, plannerOptions, planScratch)
 	prepareElapsed := time.Since(prepareStart)
 	if err != nil {
 		return nil, true, mutationNotAcceptedError(err)
@@ -5569,16 +5574,30 @@ func (c *Collection) bufferNoIndexInsertBatch(
 	if len(templateRecords) > 0 {
 		return nil, false, nil
 	}
-	entries := make([]noIndexBatchEntry, len(preparedDocuments))
+	totalDocBytes := 0
 	for i := range preparedDocuments {
+		totalDocBytes += len(preparedDocuments[i])
+	}
+	docArena := make([]byte, 0, totalDocBytes)
+	entries := make([]noIndexBatchEntry, len(preparedDocuments))
+	presorted := true
+	for i := range preparedDocuments {
+		start := len(docArena)
+		docArena = append(docArena, preparedDocuments[i]...)
+		id := resultIDs[i]
 		entries[i] = noIndexBatchEntry{
-			id:       resultIDs[i],
-			document: bytes.Clone(preparedDocuments[i]),
+			id:       id,
+			document: docArena[start:len(docArena):len(docArena)],
+		}
+		if presorted && i > 0 && bytes.Compare(entries[i-1].id, id) > 0 {
+			presorted = false
 		}
 	}
-	sort.Slice(entries, func(i, j int) bool {
-		return bytes.Compare(entries[i].id, entries[j].id) < 0
-	})
+	if !presorted {
+		sort.Slice(entries, func(i, j int) bool {
+			return bytes.Compare(entries[i].id, entries[j].id) < 0
+		})
+	}
 	for i := 1; i < len(entries); i++ {
 		if bytes.Equal(entries[i-1].id, entries[i].id) {
 			return nil, true, mutationNotAcceptedError(ErrDuplicateDocumentID)
@@ -13172,8 +13191,15 @@ func (c *Collection) insertBatchOnceWithLockState(
 			return c.insertBatchNoIndex(catalog, snap, baseCommitSeq, baseSystemRoot, plannerOptions, ids, documents, commandWALIntent, execOpts)
 		case DocumentFormatBSON, DocumentFormatTemplateV1:
 			if execOpts.prepared == nil && !columnStoreWriteEnabled(meta) {
+				var planScratch *insertBatchPlanScratch
+				if docFormat == DocumentFormatTemplateV1 {
+					planScratch = acquireInsertBatchPlanScratch()
+					defer func() {
+						releaseInsertBatchPlanScratch(planScratch)
+					}()
+				}
 				prepareStart := time.Now()
-				preparedDocs, templateRecords, learnedTemplates, _, prepErr := prepareInsertDocuments(documents, plannerOptions)
+				preparedDocs, templateRecords, learnedTemplates, _, prepErr := prepareInsertDocumentsWithScratch(documents, plannerOptions, planScratch)
 				prepareElapsed := time.Since(prepareStart)
 				if prepErr != nil {
 					closePlanningSnapshot()
@@ -13191,6 +13217,10 @@ func (c *Collection) insertBatchOnceWithLockState(
 					}
 					runTestBeforeInsertBatchPlanningHook()
 					return c.insertBatchNoIndex(catalog, snap, baseCommitSeq, baseSystemRoot, plannerOptions, ids, preparedDocs, commandWALIntent, noIndexOpts)
+				}
+				if planScratch != nil {
+					releaseInsertBatchPlanScratch(planScratch)
+					planScratch = nil
 				}
 			}
 		}
@@ -18973,6 +19003,7 @@ func getUpdateBatchPlanScratch(itemCount, runtimeCount int) *updateBatchPlanScra
 		scratch.stateArena.states = scratch.stateArena.states[:0]
 	}
 	scratch.stateArena.tplRootPlan.reset(false)
+	scratch.stateArena.bsonFieldPlan.reset()
 	rootCap := 2 + runtimeCount
 	if cap(scratch.rootNames) < rootCap || cap(scratch.rootNames) > updateBatchPlanScratchMaxRootNameCap {
 		scratch.rootNames = make([]string, 0, rootCap)
@@ -19051,6 +19082,7 @@ func putUpdateBatchPlanScratch(scratch *updateBatchPlanScratch) {
 		scratch.stateArena.states = scratch.stateArena.states[:0]
 	}
 	scratch.stateArena.tplRootPlan.reset(true)
+	scratch.stateArena.bsonFieldPlan.reset()
 	clear(scratch.rootNames)
 	scratch.rootNames = scratch.rootNames[:0]
 	if len(scratch.baseRootIDs) > updateBatchPlanScratchMaxRootNameCap {
