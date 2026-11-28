@@ -1547,20 +1547,23 @@ func clearValueLogRecordValues(s []valuelog.Record) {
 	}
 }
 
+// putValueLogRecordsNoClear clears Value pointers in the active prefix s[:len(s)]
+// before returning s to the pool. Callers MUST NOT write past len(s) or reslice
+// s shorter than the written prefix before calling putValueLogRecordsNoClear;
+// pooled slices always enter with [0:cap(s)] cleared so [len(s):cap(s)] stays nil.
 func putValueLogRecordsNoClear(s []valuelog.Record) {
 	if s == nil {
 		return
 	}
 	// Avoid O(cap) clearing work for oversized slices that we intentionally
-	// drop instead of returning to the pool.
+	// drop instead of returning to the pool. Pooled slices already have their
+	// [len(s):cap(s)] tail cleared on prior return or initial allocation, so
+	// clearing only the active prefix s[:len(s)] prevents O(cap) zeroing on
+	// small update/flush batches.
 	if cap(s) > maxValueLogRecordLeaseCap {
 		return
 	}
-	records := s
-	if cap(records) > len(records) {
-		records = records[:cap(records)]
-	}
-	clearValueLogRecordValues(records)
+	clearValueLogRecordValues(s)
 	_ = storeValueLogRecordLease(s)
 }
 

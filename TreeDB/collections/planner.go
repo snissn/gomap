@@ -224,6 +224,7 @@ func releaseInsertBatchPlanScratch(s *insertBatchPlanScratch) {
 		s.encoder.valueRefs = s.encoder.valueRefs[:0]
 	}
 	s.encoder.tplRootPlan.reset(true)
+	s.encoder.bsonFieldPlan.reset()
 	for i := range s.shardEncoders {
 		enc := &s.shardEncoders[i]
 		if cap(enc.buf) > insertBatchPlanScratchMaxArenaCap {
@@ -249,6 +250,7 @@ func releaseInsertBatchPlanScratch(s *insertBatchPlanScratch) {
 			enc.valueRefs = enc.valueRefs[:0]
 		}
 		enc.tplRootPlan.reset(true)
+		enc.bsonFieldPlan.reset()
 	}
 	if cap(s.uniqueProbes) > insertBatchPlanScratchMaxValueRefs {
 		s.uniqueProbes = nil
@@ -389,12 +391,67 @@ type uniqueProbeCandidate struct {
 type documentIndexState map[string][][]byte
 type orderedDocumentIndexState [][][]byte
 
+// bsonTopLevelFieldPlan caches the O(1) hash-bucket dispatch table for an
+// immutable []indexRuntime slice within an indexEncodeArena. Callers must not
+// mutate runtimes in place while reusing the same slice backing across calls,
+// and pooled arenas must call reset() on acquire/release.
+type bsonTopLevelFieldPlan struct {
+	runtimesPtr *indexRuntime
+	runtimesLen int
+	allSimple   bool
+	useHash     bool
+	buckets     [128]int8
+	next        [64]int8
+}
+
+func (p *bsonTopLevelFieldPlan) reset() {
+	p.runtimesPtr = nil
+	p.runtimesLen = 0
+	p.allSimple = false
+	p.useHash = false
+}
+
+func (p *bsonTopLevelFieldPlan) ensure(runtimes []indexRuntime) bool {
+	if len(runtimes) == 0 || len(runtimes) > 64 {
+		return false
+	}
+	if p.runtimesPtr == &runtimes[0] && p.runtimesLen == len(runtimes) {
+		return p.allSimple
+	}
+	p.runtimesPtr = &runtimes[0]
+	p.runtimesLen = len(runtimes)
+	allSimple := true
+	for i := range runtimes {
+		rt := &runtimes[i]
+		if len(rt.def.components) > 1 ||
+			(len(rt.def.components) == 1 && rt.def.components[0].Direction == IndexDirectionDescending) ||
+			len(rt.path) != 1 {
+			allSimple = false
+			break
+		}
+	}
+	p.allSimple = allSimple
+	p.useHash = allSimple && len(runtimes) > 4
+	if p.useHash {
+		for i := range p.buckets {
+			p.buckets[i] = -1
+		}
+		for i := range runtimes {
+			h := bsonFieldKeyHashString(runtimes[i].path[0]) & 127
+			p.next[i] = p.buckets[h]
+			p.buckets[h] = int8(i)
+		}
+	}
+	return p.allSimple
+}
+
 type indexEncodeArena struct {
-	buf         []byte
-	scratch     []byte
-	states      [][][]byte
-	valueRefs   [][]byte
-	tplRootPlan templateV1RootIndexPlan
+	buf           []byte
+	scratch       []byte
+	states        [][][]byte
+	valueRefs     [][]byte
+	tplRootPlan   templateV1RootIndexPlan
+	bsonFieldPlan bsonTopLevelFieldPlan
 }
 
 type groupedRootPublisher interface {
@@ -993,6 +1050,7 @@ func (p insertBatchPlanner) planIndexStateAndUniqueProbesWithScratch(items []ins
 		}
 		encoder.scratch = encoder.scratch[:0]
 		encoder.tplRootPlan.reset(false)
+		encoder.bsonFieldPlan.reset()
 		if cap(encoder.states) < valueRefsNeed {
 			encoder.states = make([][][]byte, 0, valueRefsNeed)
 		} else {
