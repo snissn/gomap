@@ -742,6 +742,14 @@ func TestLeafGenerationPack_BlockModeDefaultsToZSTDK32(t *testing.T) {
 		ValueLog: ValueLogOptions{
 			Compression: ValueLogCompressionBlock,
 			BlockCodec:  ValueLogBlockLZ4,
+			// Wire dict callbacks (matching treedb.Open) with no outer_leaf dict published
+			// to verify block-mode pack stays O(1) and uses BlockCodecZSTD without training.
+			DictLookup: func(id uint64) ([]byte, error) {
+				return nil, valuelog.ErrMissingDict
+			},
+			DictCurrentForClass: func(_ context.Context, _ string) (uint64, error) {
+				return 0, nil
+			},
 		},
 	}
 	db, err := Open(opts)
@@ -784,6 +792,9 @@ func TestLeafGenerationPack_BlockModeDefaultsToZSTDK32(t *testing.T) {
 	header := readFirstLeafGenerationFrameHeader(t, dir, stats.CreatedFileIDs[0])
 	if header.DictID != 0 {
 		t.Fatalf("expected block-mode ZSTD pack without ad-hoc dict, got dictID=%d", header.DictID)
+	}
+	if int(header.K) <= 8 || int(header.K) > leafGenerationPackDefaultLeafFrameK {
+		t.Fatalf("on-disk packed leaf frame K=%d want 9..%d", header.K, leafGenerationPackDefaultLeafFrameK)
 	}
 	if got := valuelog.BlockCodec(header.Reserved); got != valuelog.BlockCodecZSTD {
 		t.Fatalf("packed leaf frame codec=%v want %v", got, valuelog.BlockCodecZSTD)

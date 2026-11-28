@@ -2374,9 +2374,11 @@ func (w *Writer) appendBlockFrameWithStats(records []Record, rawPayloadBytes int
 		return writeRaw(false, 0)
 	}
 
-	// EncodeAllParts starts a Zstd block for each record; stream eligible parts
-	// instead so grouped payloads retain normal cross-record block formation.
-	useNoCopyParts := w.blockCodec == BlockCodecZSTD && shouldUseEncodeAllParts(records, rawPayloadBytes)
+	// Keep <= 1 MiB frames on the EncodeAll path so ZSTD emits SingleSegment=true
+	// (WindowSize == FrameContentSize <= rawCap) and stays compatible with
+	// COWDecoder/COWBoundedDecoder on K=32 (128 KiB) low-entropy leaf frames.
+	// Only stream multi-MiB frames via ResetContentSize+Write.
+	useNoCopyParts := w.blockCodec == BlockCodecZSTD && rawPayloadBytes > 1<<20 && shouldUseEncodeAllParts(records, rawPayloadBytes)
 	payload := records[0].Value
 	if k > 1 && !useNoCopyParts {
 		if cap(w.rawScratch) < rawPayloadBytes {
@@ -2422,6 +2424,7 @@ func (w *Writer) appendBlockFrameWithStats(records []Record, rawPayloadBytes int
 			encodedFrame = w.encLimiter.buf
 			w.encLimiter.buf = nil
 			w.encLimiter.limit = 0
+			enc.Reset(nil)
 			putBlockZstdEncoder(enc)
 			if encodeErr == nil {
 				encoded = encodedFrame[encodedStart:]

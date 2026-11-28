@@ -840,19 +840,28 @@ func (db *DB) prepareCurrentRewriteLeafDict() (id uint64, data []byte, raw bool,
 	return prepareRewriteLeafDictWithAtomicPublish(snap.idx.pager, snap.state, db.valueLogDictCurrentForClass, db.valueLogDictLeafPayloadMode, db.valueLogDictLookup, db.valueLogDictPut, db.valueLogDictSetCurrentForClass, db.valueLogDictSetLeafPayloadMode, db.valueLogDictPublishRewriteLeaf, compression.TrainConfig{})
 }
 
-// lookupCurrentRewriteLeafDict returns an already-published outer_leaf dictionary
-// without training or publishing a new dictionary. Block-mode leaf generation
-// packing uses this so explicitly configured leaf dicts are respected while
-// default block-mode packs avoid SpeedFastest dict training in favor of K=32
-// ZSTD block frames.
+// lookupCurrentRewriteLeafDict resolves an already-published outer_leaf
+// dictionary in O(1) without scanning value-log segments or training a new
+// dictionary. Block-mode leaf generation packing uses this so explicitly
+// configured outer_leaf dicts are respected while default block-mode packs use
+// K=32 ZSTD block frames without ReadAt segment scans or value_vlog dict fallback.
 func (db *DB) lookupCurrentRewriteLeafDict() (id uint64, data []byte, raw bool, retErr error) {
-	snap := db.AcquireSnapshot()
-	if snap == nil {
-		return 0, nil, false, ErrClosed
+	if db == nil || db.valueLogDictCurrentForClass == nil || db.valueLogDictLookup == nil {
+		return 0, nil, false, nil
 	}
-	defer func() { retErr = errors.Join(retErr, snap.Close()) }()
-	db.valueLogStateCaptured("dictionary", snap.state)
-	return prepareRewriteLeafDictWithAtomicPublish(snap.idx.pager, snap.state, db.valueLogDictCurrentForClass, db.valueLogDictLeafPayloadMode, db.valueLogDictLookup, nil, nil, nil, nil, compression.TrainConfig{})
+	dictID, err := db.valueLogDictCurrentForClass(context.Background(), "outer_leaf")
+	if err != nil || dictID == 0 {
+		return 0, nil, false, err
+	}
+	dictBytes, err := db.valueLogDictLookup(dictID)
+	if err != nil || len(dictBytes) == 0 {
+		return 0, nil, false, nil
+	}
+	useRawPages, err := resolveRewriteLeafDictUseRawPages(db.valueLogDictLeafPayloadMode, dictID, false)
+	if err != nil {
+		return 0, nil, false, err
+	}
+	return dictID, dictBytes, useRawPages, nil
 }
 
 func hasRewriteSourceSelection(opts ValueLogRewriteOnlineOptions) bool {
