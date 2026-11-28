@@ -653,7 +653,7 @@ write_metadata() {
       printf ' --mongo-write-concern %q' "$MONGO_WRITE_CONCERN"
     fi
     printf ' --indexes %q' "$INDEXES_LIST"
-    if [[ -n "$MONGO_LOAD_SCALING_INDEXES_LIST" ]]; then
+    if [[ -n "$MONGO_LOAD_SCALING_INDEXES_RESOLVED" ]]; then
       printf ' --mongo-load-scaling-indexes %q' "$MONGO_LOAD_SCALING_INDEXES_RESOLVED"
     fi
     printf ' --mongo-mode %q' "$MONGO_MODE"

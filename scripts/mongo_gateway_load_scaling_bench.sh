@@ -232,6 +232,8 @@ if [[ -z "$DOC_EXTRA_INDEX_FIELDS" ]]; then
 elif ! is_nonnegative_int "$DOC_EXTRA_INDEX_FIELDS"; then
   echo "invalid --doc-extra-index-fields $DOC_EXTRA_INDEX_FIELDS (want non-negative integer)" >&2
   exit 2
+else
+  DOC_EXTRA_INDEX_FIELDS=$((10#$DOC_EXTRA_INDEX_FIELDS))
 fi
 read -r -a _producers_tokens <<< "$PRODUCERS_LIST"
 for producers in "${_producers_tokens[@]}"; do
