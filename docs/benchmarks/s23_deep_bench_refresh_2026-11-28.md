@@ -286,10 +286,16 @@ per record), TreeDB sustains **`104k–123k` `_id` reads/sec** and **`60.7k–86
 | Durable | 1 | **111,026** / 35,730 (**3.11x** at r16) | **3,643** / 1,064 (**3.42x** at w16) |
 | Durable | 2 | **109,518** / 39,086 (**3.15x** at r16) | **3,349** / 1,271 (**2.69x** at w8) |
 
-Comparing Section 3.2 (`292 B` inline docs: `60.7k–86.0k updateOne/s`,
-`104k–123k _id read/s`) against Section 2.3 (`988 B` value-log docs:
-`39.3k–46.5k updateOne/s`, `75.2k–94.7k _id read/s`) directly isolates the
-remaining cost of `~1.0 KB` value-log mutations vs. inline B-tree mutations.
+Observationally, Section 3.2 (`~292 B` inline docs: `60.7k–86.0k updateOne/s`,
+`104k–123k _id read/s`) runs faster than Section 2.3 (`~988 B` value-log docs:
+`39.3k–46.5k updateOne/s`, `75.2k–94.7k _id read/s`). Note that these two
+suites are not a controlled isolation of inline vs. value-log placement: the
+Section 2.3 full sweep (`scripts/mongo_gateway_compare.sh`) also enables TreeDB
+profiling instrumentation (including block profiling rate `1` and mutex
+sampling fraction `5`) and the additional `age_1` range index, whereas Section
+3.2 (`scripts/mongo_gateway_scaling_bench.sh`) runs without profiling or
+`age_1`. The gap therefore reflects the combined effect of payload size /
+value-log placement, profiling overhead, and index/workload differences.
 
 ---
 
