@@ -23093,7 +23093,7 @@ func (db *DB) maybeRunVlogGenerationMaintenanceWithOptions(runGC bool, opts vlog
 		// of data; early on this is almost always pure inserts with no stale
 		// bytes, and planning would just scan the tree.
 		if db.valueLogGenerationHotTarget > 0 && totalBytes < db.valueLogGenerationHotTarget && !ageBlockedRetryDue {
-			if stagePending && vlogGenerationIsStageConfirmSource(opts) {
+			if !shouldRewrite && stagePending && vlogGenerationIsStageConfirmSource(opts) {
 				var clearErr error
 				if hasChunkPlanner {
 					clearErr = db.setVlogGenerationRewriteChunkLedger(nil, 0)
@@ -23135,7 +23135,7 @@ func (db *DB) maybeRunVlogGenerationMaintenanceWithOptions(runGC bool, opts vlog
 		minStaleRatio := db.vlogGenerationRewriteMinStaleRatioForStaleRatioTrigger(totalBytes)
 		if minStaleRatio <= 0 {
 			cancel()
-			if stagePending && vlogGenerationIsStageConfirmSource(opts) {
+			if !shouldRewrite && stagePending && vlogGenerationIsStageConfirmSource(opts) {
 				var clearErr error
 				if hasChunkPlanner {
 					clearErr = db.setVlogGenerationRewriteChunkLedger(nil, 0)
@@ -23242,7 +23242,7 @@ func (db *DB) maybeRunVlogGenerationMaintenanceWithOptions(runGC bool, opts vlog
 					}
 					rewriteChunkPlan = chunkPlan
 					haveRewriteChunkPlan = true
-				} else if stagePending && vlogGenerationIsStageConfirmSource(opts) {
+				} else if !shouldRewrite && stagePending && vlogGenerationIsStageConfirmSource(opts) {
 					if err := db.setVlogGenerationRewriteChunkLedger(nil, 0); err != nil {
 						db.vlogGenerationSchedulerState.Store(vlogGenerationSchedulerError)
 						db.reportVlogGenerationMaintenanceError(opts, fmt.Errorf("cachingdb: clear staged generational rewrite chunk ledger after penalty filter: %w", err))
@@ -23350,7 +23350,7 @@ func (db *DB) maybeRunVlogGenerationMaintenanceWithOptions(runGC bool, opts vlog
 					}
 					rewritePlan = plan
 					haveRewritePlan = true
-				} else if stagePending && vlogGenerationIsStageConfirmSource(opts) {
+				} else if !shouldRewrite && stagePending && vlogGenerationIsStageConfirmSource(opts) {
 					if err := db.setVlogGenerationRewriteLedger(nil); err != nil {
 						db.vlogGenerationSchedulerState.Store(vlogGenerationSchedulerError)
 						db.reportVlogGenerationMaintenanceError(opts, fmt.Errorf("cachingdb: clear staged generational rewrite ledger after penalty filter: %w", err))
