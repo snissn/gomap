@@ -446,17 +446,19 @@ func (c *Collection) searchTextAtSnapshot(opts TextSearchOptions, resultMode tex
 	maxPostingsScanned := normalizeTextSearchMaxPostingsScanned(candidateLimit, len(terms), opts.MaxPostingsScanned)
 	response.Stats.TextCandidatesRequested = uint64(candidateLimit)
 	textSearchExplainBindParsed(response.Explain, terms, operator, candidateLimit, maxPostingsScanned)
+	fuzzyMode, fuzzyErr := normalizeTextSearchFuzzyMode(opts.Fuzzy)
+	if fuzzyErr != nil {
+		return textSearchFailClosed(response, textSearchFailClosedUnsupported, fmt.Errorf("%w: unsupported fuzzy mode %q", ErrTextIndexUnavailable, opts.Fuzzy))
+	}
 	if idx.Version == TextIndexVersionV2 {
-		if catalog.nativeText != nil && len(terms) == 1 && !opts.Explain {
+		if catalog.nativeText != nil && len(terms) == 1 && !opts.Explain && fuzzyMode == TextSearchFuzzyOff {
 			if err := catalog.nativeText.admitSingleTermServing(idx, opts); err != nil {
 				return textSearchFailClosed(response, textSearchFailClosedStorageCorrupt, err)
 			}
 		}
 		return executeTextV2SearchAtSnapshot(c, snap, catalog, idx, opts, terms, operator, candidateLimit, maxPostingsScanned, resultMode, response)
 	}
-	if fuzzyMode, err := normalizeTextSearchFuzzyMode(opts.Fuzzy); err != nil {
-		return textSearchFailClosed(response, textSearchFailClosedUnsupported, fmt.Errorf("%w: unsupported fuzzy mode %q", ErrTextIndexUnavailable, opts.Fuzzy))
-	} else if fuzzyMode != TextSearchFuzzyOff {
+	if fuzzyMode != TextSearchFuzzyOff {
 		return textSearchFailClosed(response, textSearchFailClosedUnsupported, fmt.Errorf("%w: fuzzy search requires text-v2 index", ErrTextIndexUnavailable))
 	}
 

@@ -23105,6 +23105,13 @@ func (db *DB) maybeRunVlogGenerationMaintenanceWithOptions(runGC bool, opts vlog
 					db.reportVlogGenerationMaintenanceError(opts, fmt.Errorf("cachingdb: clear staged generational rewrite ledger below hot target: %w", clearErr))
 					return
 				}
+				shouldRewrite = false
+				reason = vlogGenerationReasonNone
+				stagePending = false
+				rewriteQueue = nil
+				rewriteQueueEligible = nil
+				rewriteLedger = nil
+				rewriteLedgerEligible = nil
 			}
 			goto planned
 		}
@@ -23140,6 +23147,13 @@ func (db *DB) maybeRunVlogGenerationMaintenanceWithOptions(runGC bool, opts vlog
 					db.reportVlogGenerationMaintenanceError(opts, fmt.Errorf("cachingdb: clear staged generational rewrite ledger with non-positive stale ratio: %w", clearErr))
 					return
 				}
+				shouldRewrite = false
+				reason = vlogGenerationReasonNone
+				stagePending = false
+				rewriteQueue = nil
+				rewriteQueueEligible = nil
+				rewriteLedger = nil
+				rewriteLedgerEligible = nil
 			}
 			goto planned
 		}
@@ -23234,6 +23248,13 @@ func (db *DB) maybeRunVlogGenerationMaintenanceWithOptions(runGC bool, opts vlog
 						db.reportVlogGenerationMaintenanceError(opts, fmt.Errorf("cachingdb: clear staged generational rewrite chunk ledger after penalty filter: %w", err))
 						return
 					}
+					shouldRewrite = false
+					reason = vlogGenerationReasonNone
+					stagePending = false
+					rewriteQueue = nil
+					rewriteQueueEligible = nil
+					rewriteLedger = nil
+					rewriteLedgerEligible = nil
 				}
 			} else if shouldDeferVlogGenerationRewriteChunkPlanForAge(chunkPlan) {
 				if stagePending {
@@ -23335,6 +23356,13 @@ func (db *DB) maybeRunVlogGenerationMaintenanceWithOptions(runGC bool, opts vlog
 						db.reportVlogGenerationMaintenanceError(opts, fmt.Errorf("cachingdb: clear staged generational rewrite ledger after penalty filter: %w", err))
 						return
 					}
+					shouldRewrite = false
+					reason = vlogGenerationReasonNone
+					stagePending = false
+					rewriteQueue = nil
+					rewriteQueueEligible = nil
+					rewriteLedger = nil
+					rewriteLedgerEligible = nil
 				}
 			} else if shouldDeferVlogGenerationRewritePlanForAge(plan, planOpts.MinSegmentAge) {
 				if stagePending {

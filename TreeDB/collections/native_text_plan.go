@@ -584,11 +584,15 @@ func nativeTextSourceChargePrepared(meta CollectionMeta, rows []nativeJSONRow, o
 						default:
 							continue
 						}
-						if n > ^uint64(0)-selected || (n+1)/2 > ^uint64(0)-tokens {
+						nestedTokens := (n + 1) / 2
+						if def.Analyzer == TextAnalyzerCode {
+							nestedTokens = n
+						}
+						if n > ^uint64(0)-selected || nestedTokens > ^uint64(0)-tokens {
 							return 0, memtable.ErrCOWCapacity
 						}
 						selected += n
-						tokens += (n + 1) / 2
+						tokens += nestedTokens
 					}
 				}
 				overhead := uint64(len(row.id)) + uint64(len(def.Fields)) + 1

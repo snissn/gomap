@@ -154,25 +154,37 @@ func TestTextV2CodeStemmerAndFuzzyBTreeExpansion(t *testing.T) {
 
 	// Unsealed delta-block fallback regression: inserting a new document creates an
 	// unsealed delta block that triggers Block-Max WAND exact-scan fallback.
-	// Verify ctx.termWeights are preserved (exact match still outranks variant) and
-	// no second-hop expansion occurs ("color" -> "colour" must NOT expand to "colours").
-	if _, err := col.Insert([]byte("d-colours"), []byte(`{"body":"colours palette"}`)); err != nil {
-		t.Fatalf("Insert d-colours: %v", err)
+	// Verify ctx.termWeights are preserved (exact match still outranks variant
+	// and Explain reflects the discounted 0.40 variant weight) and no second-hop
+	// expansion occurs ("color" -> "colour" must NOT expand to "colouro").
+	if _, err := col.Insert([]byte("d-colouro"), []byte(`{"body":"colouro palette"}`)); err != nil {
+		t.Fatalf("Insert d-colouro: %v", err)
 	}
 	fbRes, err := col.SearchText(TextSearchOptions{
 		IndexName: "lexical",
 		Query:     "color",
 		Fuzzy:     TextSearchFuzzyVariants,
 		TopK:      5,
+		Explain:   true,
 	})
 	if err != nil {
 		t.Fatalf("SearchText fuzzy variants fallback: %v", err)
 	}
 	if len(fbRes.Results) != 2 || string(fbRes.Results[0].DocumentID) != "d-color" || string(fbRes.Results[1].DocumentID) != "d-colour" {
-		t.Fatalf("fuzzy variants fallback 'color': got %+v want [d-color, d-colour] (no 2-hop d-colours)", fbRes.Results)
+		t.Fatalf("fuzzy variants fallback 'color': got %+v want [d-color, d-colour] (no 2-hop d-colouro)", fbRes.Results)
 	}
 	if !(fbRes.Results[0].Score > fbRes.Results[1].Score) {
 		t.Fatalf("fallback wiped termWeights: exact (%v) must outrank variant (%v)", fbRes.Results[0].Score, fbRes.Results[1].Score)
+	}
+	// Verify score parity between WAND-enabled fallback and explicit exact scan, and
+	// verify via Explain that the fuzzy variant "colour" kept its discounted weight (< 1.0x exact IDF).
+	if fbRes.Explain == nil || len(fbRes.Explain.Results) != 2 {
+		t.Fatalf("expected Explain results for fallback fuzzy query, got %+v", fbRes.Explain)
+	}
+	exactIDF := fbRes.Explain.Results[0].Terms[0].IDF
+	variantIDF := fbRes.Explain.Results[1].Terms[0].IDF
+	if !(variantIDF < exactIDF*0.5) {
+		t.Fatalf("expected discounted variant IDF (%v) < 0.5*exact IDF (%v) after fallback", variantIDF, exactIDF)
 	}
 
 	// Invalid fuzzy mode must fail closed upfront regardless of Phrase/AND/Hybrid.

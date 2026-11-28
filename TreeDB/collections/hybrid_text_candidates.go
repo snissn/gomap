@@ -190,6 +190,11 @@ func validateHybridTextCandidateQueryAgainstCatalog(query HybridTextQuery, catal
 	if !ok {
 		return hybridTextCandidateError(ErrIndexNotFound, query.IndexName)
 	}
+	if fuzzyMode, err := normalizeTextSearchFuzzyMode(query.Fuzzy); err != nil {
+		return hybridTextCandidateError(fmt.Errorf("%w: unsupported fuzzy mode %q", ErrTextIndexUnavailable, query.Fuzzy), query.IndexName)
+	} else if fuzzyMode != TextSearchFuzzyOff && index.Version != TextIndexVersionV2 {
+		return hybridTextCandidateError(fmt.Errorf("%w: fuzzy search requires text-v2 index", ErrTextIndexUnavailable), query.IndexName)
+	}
 	if query.Phrase != nil {
 		if index.Version != TextIndexVersionV2 || !index.StorePositions {
 			return hybridTextCandidateError(fmt.Errorf("%w: phrase search requires text-v2 with store_positions", ErrTextIndexUnavailable), query.IndexName)
