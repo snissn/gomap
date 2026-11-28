@@ -46,8 +46,10 @@ const rewriteDictMinPayloadBytes = 32 << 10
 const rewriteDictBatchMaxK = 64
 const rewriteBlockBatchMaxK = valuelog.MaxFrameK
 
-// Keep rewritten leaf-log frames aligned with the live leaf-log read-amplification cap.
-const rewriteLeafLogBatchMaxK = 8
+// Keep rewritten leaf-log frames aligned with leafGenerationPackDefaultLeafFrameK (32)
+// so packed leaf generations exploit cross-leaf ZSTD compression (128 KiB raw) while
+// staying well within GroupedFrameCache's 1 MiB max-raw ceiling.
+const rewriteLeafLogBatchMaxK = 32
 const rewriteBlockBatchMaxRawBytes = 4 << 20
 const rewriteReadScratchMaxCap = 1 << 20 // 1MiB cap to avoid retaining oversized decode buffers
 const rewriteKeyArenaMaxCap = 1 << 20    // 1MiB cap to avoid retaining oversized key arenas
@@ -836,6 +838,21 @@ func (db *DB) prepareCurrentRewriteLeafDict() (id uint64, data []byte, raw bool,
 	defer func() { retErr = errors.Join(retErr, snap.Close()) }()
 	db.valueLogStateCaptured("dictionary", snap.state)
 	return prepareRewriteLeafDictWithAtomicPublish(snap.idx.pager, snap.state, db.valueLogDictCurrentForClass, db.valueLogDictLeafPayloadMode, db.valueLogDictLookup, db.valueLogDictPut, db.valueLogDictSetCurrentForClass, db.valueLogDictSetLeafPayloadMode, db.valueLogDictPublishRewriteLeaf, compression.TrainConfig{})
+}
+
+// lookupCurrentRewriteLeafDict returns an already-published outer_leaf dictionary
+// without training or publishing a new dictionary. Block-mode leaf generation
+// packing uses this so explicitly configured leaf dicts are respected while
+// default block-mode packs avoid SpeedFastest dict training in favor of K=32
+// ZSTD block frames.
+func (db *DB) lookupCurrentRewriteLeafDict() (id uint64, data []byte, raw bool, retErr error) {
+	snap := db.AcquireSnapshot()
+	if snap == nil {
+		return 0, nil, false, ErrClosed
+	}
+	defer func() { retErr = errors.Join(retErr, snap.Close()) }()
+	db.valueLogStateCaptured("dictionary", snap.state)
+	return prepareRewriteLeafDictWithAtomicPublish(snap.idx.pager, snap.state, db.valueLogDictCurrentForClass, db.valueLogDictLeafPayloadMode, db.valueLogDictLookup, nil, nil, nil, nil, compression.TrainConfig{})
 }
 
 func hasRewriteSourceSelection(opts ValueLogRewriteOnlineOptions) bool {

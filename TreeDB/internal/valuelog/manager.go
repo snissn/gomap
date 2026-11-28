@@ -28,11 +28,12 @@ import (
 
 const (
 	// Keep decoded grouped-frame retention bounded while allowing enough entries
-	// to cover hot read working sets. Bytes are additionally capped by the
+	// to cover hot read working sets (including K=32 128 KiB packed leaf frames).
+	// Shards are lazily allocated per populated file, and bytes are capped by the
 	// manager-level budget below.
-	defaultGroupedFrameCacheEntries     = 2048
+	defaultGroupedFrameCacheEntries     = 4096
 	defaultGroupedFrameCacheMaxRawBytes = 1 << 20
-	defaultGroupedFrameCacheMaxBytes    = 64 << 20
+	defaultGroupedFrameCacheMaxBytes    = 96 << 20
 	valueLogRecordCRCPrefixBytes        = HeaderSize - headerWithoutCRC
 )
 

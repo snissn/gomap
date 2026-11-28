@@ -728,6 +728,68 @@ func TestLeafGenerationPack_UsesOuterLeafDict(t *testing.T) {
 	}
 }
 
+func TestLeafGenerationPack_BlockModeDefaultsToZSTDK32(t *testing.T) {
+	requireLeafGenerationPackPromotionSupport(t)
+	dir := t.TempDir()
+	opts := Options{
+		Dir:                        dir,
+		Durability:                 DurabilityWALOffRelaxed,
+		DisableBackgroundPrune:     true,
+		IndexOuterLeavesInValueLog: true,
+		LeafPrefixCompression:      true,
+		IndexColumnarLeaves:        true,
+		IndexPackedValuePtr:        true,
+		ValueLog: ValueLogOptions{
+			Compression: ValueLogCompressionBlock,
+			BlockCodec:  ValueLogBlockLZ4,
+		},
+	}
+	db, err := Open(opts)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	leafLog := newRewriteWriter(ValueLogDirPath(dir), 0, 0, 64<<20)
+	leafLog.ConfigureLeafLog(LeafLogDirPath(dir), rewriteLeafLogLaneID, 0)
+	db.SetLeafPageLog(leafLog)
+	defer func() {
+		closeNoErr(t, leafLog)
+		closeNoErr(t, db)
+	}()
+
+	writeLeafGenerationKeys(t, db, "zstd-pack", 4096, 'a')
+	_, fileID1 := currentLeafSegmentOrFatal(t, leafLog)
+	rawFileID1 := page.ValueLogSegmentID(fileID1)
+	if err := leafLog.rotateLeaf(); err != nil {
+		t.Fatalf("rotateLeaf: %v", err)
+	}
+	writeLeafGenerationKeyRange(t, db, "zstd-pack", 0, 2048, 'b')
+	writeLeafGenerationKeys(t, db, "zstd-pack-live", 32, 'z')
+
+	manifest := loadLeafGenerationManifestOrFatal(t, dir)
+	gen1 := findLeafGenerationByFileID(t, manifest, rawFileID1)
+	stats, err := db.LeafGenerationPack(context.Background(), LeafGenerationPackOptions{
+		GenerationIDs: []uint64{gen1.GenerationID},
+		Force:         true,
+		Sync:          true,
+	})
+	if err != nil {
+		t.Fatalf("LeafGenerationPack: %v", err)
+	}
+	if len(stats.CreatedFileIDs) == 0 {
+		t.Fatalf("CreatedFileIDs empty, stats=%+v", stats)
+	}
+	if stats.MaxLeafFrameK <= 8 || stats.MaxLeafFrameK > leafGenerationPackDefaultLeafFrameK {
+		t.Fatalf("MaxLeafFrameK=%d want 9..%d", stats.MaxLeafFrameK, leafGenerationPackDefaultLeafFrameK)
+	}
+	header := readFirstLeafGenerationFrameHeader(t, dir, stats.CreatedFileIDs[0])
+	if header.DictID != 0 {
+		t.Fatalf("expected block-mode ZSTD pack without ad-hoc dict, got dictID=%d", header.DictID)
+	}
+	if got := valuelog.BlockCodec(header.Reserved); got != valuelog.BlockCodecZSTD {
+		t.Fatalf("packed leaf frame codec=%v want %v", got, valuelog.BlockCodecZSTD)
+	}
+}
+
 func readFirstLeafGenerationFrameHeader(t *testing.T, dir string, rawFileID uint32) valuelog.FrameHeader {
 	t.Helper()
 	path := leafLogSegmentPath(t, dir, rawFileID)
