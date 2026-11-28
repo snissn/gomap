@@ -413,7 +413,7 @@ func (c *Collection) maintainTextIndex(ctx context.Context, indexName string, op
 	}
 	idx.Applied = !rewrite.Noop && !opts.DryRun && !rewrite.BudgetExhausted
 	if idx.Applied {
-		after, err := c.TextIndexStorageStats(indexName)
+		after, err := c.textIndexStorageStatsForMaintenance(indexName)
 		if err != nil {
 			return idx, err
 		}

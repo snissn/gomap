@@ -94,6 +94,7 @@ type textV2PostingRewriteTerm struct {
 	term            string
 	oldKeys         [][]byte
 	entries         []textV2PostingBlockEntry
+	freqSlab        []uint32
 	liveByOrd       map[uint64]textV2PostingBlockEntry
 	postings        uint64
 	stale           uint64
@@ -102,6 +103,21 @@ type textV2PostingRewriteTerm struct {
 	oldMicroBlocks  uint64
 	oldDeltaBlocks  uint64
 	nonSealed       bool
+}
+
+func (t *textV2PostingRewriteTerm) reset(term string) {
+	t.term = term
+	t.oldKeys = t.oldKeys[:0]
+	t.entries = t.entries[:0]
+	t.freqSlab = t.freqSlab[:0]
+	clear(t.liveByOrd)
+	t.postings = 0
+	t.stale = 0
+	t.oldBlocks = 0
+	t.oldSealedBlocks = 0
+	t.oldMicroBlocks = 0
+	t.oldDeltaBlocks = 0
+	t.nonSealed = false
 }
 
 type textV2RewritePlan struct {
@@ -975,12 +991,13 @@ func scanTextV2PostingRewriteTerms(snap *backenddb.Snapshot, catalog *collection
 		return errMalformedTextStorage("missing text-v2 posting blocks root %q", rootName)
 	}
 	defer func() { _ = it.Close() }()
-	var current *textV2PostingRewriteTerm
+	reusable := &textV2PostingRewriteTerm{liveByOrd: make(map[uint64]textV2PostingBlockEntry)}
+	hasCurrent := false
 	flush := func() error {
-		if current == nil {
+		if !hasCurrent {
 			return nil
 		}
-		return fn(current)
+		return fn(reusable)
 	}
 	var scratch []uint32
 	for it.Valid() {
@@ -1002,7 +1019,7 @@ func scanTextV2PostingRewriteTerms(snap *backenddb.Snapshot, catalog *collection
 		if err != nil {
 			return err
 		}
-		if current == nil || current.term != key.Term {
+		if !hasCurrent || reusable.term != key.Term {
 			if err := flush(); err != nil {
 				return err
 			}
@@ -1011,14 +1028,15 @@ func scanTextV2PostingRewriteTerms(snap *backenddb.Snapshot, catalog *collection
 					return err
 				}
 			}
-			current = &textV2PostingRewriteTerm{term: key.Term, liveByOrd: make(map[uint64]textV2PostingBlockEntry)}
+			reusable.reset(key.Term)
+			hasCurrent = true
 		}
 		if budget != nil {
 			if err := budget.reservePostingBlock(); err != nil {
 				return err
 			}
 		}
-		raw := it.ValueCopy(nil)
+		raw := it.UnsafeValue()
 		scanner, err := newTextV2PostingBlockEntryScanner(raw, scratch)
 		if err != nil {
 			return err
@@ -1031,28 +1049,34 @@ func scanTextV2PostingRewriteTerms(snap *backenddb.Snapshot, catalog *collection
 				return err
 			}
 		}
-		current.oldKeys = append(current.oldKeys, append([]byte(nil), keyBytes...))
-		current.oldBlocks++
+		reusable.oldKeys = append(reusable.oldKeys, append([]byte(nil), keyBytes...))
+		reusable.oldBlocks++
 		switch scanner.block.Kind {
 		case textV2PostingBlockKindSealed:
-			current.oldSealedBlocks++
+			reusable.oldSealedBlocks++
 		case textV2PostingBlockKindMicro:
-			current.oldMicroBlocks++
-			current.nonSealed = true
+			reusable.oldMicroBlocks++
+			reusable.nonSealed = true
 		case textV2PostingBlockKindDelta:
-			current.oldDeltaBlocks++
-			current.nonSealed = true
+			reusable.oldDeltaBlocks++
+			reusable.nonSealed = true
 		default:
-			current.nonSealed = true
+			reusable.nonSealed = true
 		}
 		var entry textV2PostingBlockEntry
 		for scanner.Next(&entry) {
-			current.postings++
-			current.entries = append(current.entries, textV2PostingBlockEntry{
+			reusable.postings++
+			var freqs []uint32
+			if len(entry.FieldFrequencies) > 0 {
+				off := len(reusable.freqSlab)
+				reusable.freqSlab = append(reusable.freqSlab, entry.FieldFrequencies...)
+				freqs = reusable.freqSlab[off : off+len(entry.FieldFrequencies) : off+len(entry.FieldFrequencies)]
+			}
+			reusable.entries = append(reusable.entries, textV2PostingBlockEntry{
 				Ordinal:          entry.Ordinal,
 				Generation:       entry.Generation,
 				TermFrequency:    entry.TermFrequency,
-				FieldFrequencies: append([]uint32(nil), entry.FieldFrequencies...),
+				FieldFrequencies: freqs,
 				Flags:            entry.Flags,
 			})
 		}

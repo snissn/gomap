@@ -3,13 +3,122 @@ package collections
 import (
 	"errors"
 	"fmt"
+	"hash/maphash"
+	"slices"
 	"strings"
+	"sync"
 	"unicode"
 	"unicode/utf8"
 	"unsafe"
 
 	"github.com/snissn/gomap/TreeDB/internal/memtable"
 )
+
+type cachedTextAnalyzerOptionsEntry struct {
+	analyzer               TextAnalyzer
+	maxTokenBytes          int
+	stemmer                string
+	rawStopWords           []string
+	effectiveMaxTokenBytes int
+	stopWordSet            map[string]struct{}
+}
+
+const maxCachedTextAnalyzerOptionsEntries = 64
+
+var (
+	textAnalyzerOptionsCacheSeed = maphash.MakeSeed()
+	textAnalyzerOptionsCacheMu   sync.RWMutex
+	textAnalyzerOptionsCache     = make(map[uint64][]cachedTextAnalyzerOptionsEntry)
+	textAnalyzerOptionsCacheSize int
+)
+
+func hashTextAnalyzerOptionsKey(analyzer TextAnalyzer, maxTokenBytes int, stemmer string, stopWords []string) uint64 {
+	var h maphash.Hash
+	h.SetSeed(textAnalyzerOptionsCacheSeed)
+	_, _ = h.WriteString(string(analyzer))
+	_ = h.WriteByte(0)
+	_, _ = h.WriteString(stemmer)
+	_ = h.WriteByte(0)
+	var buf [8]byte
+	v := uint64(maxTokenBytes)
+	buf[0] = byte(v)
+	buf[1] = byte(v >> 8)
+	buf[2] = byte(v >> 16)
+	buf[3] = byte(v >> 24)
+	buf[4] = byte(v >> 32)
+	buf[5] = byte(v >> 40)
+	buf[6] = byte(v >> 48)
+	buf[7] = byte(v >> 56)
+	_, _ = h.Write(buf[:])
+	for _, w := range stopWords {
+		_, _ = h.WriteString(w)
+		_ = h.WriteByte(0)
+	}
+	return h.Sum64()
+}
+
+func resolveTextAnalyzerOptionsCached(analyzer TextAnalyzer, options *TextAnalyzerOptions) (int, string, map[string]struct{}, error) {
+	if options == nil {
+		return DefaultSimpleTextMaxTokenBytes, "", nil, nil
+	}
+	stemmer, err := normalizeTextStemmer(options.Stemmer)
+	if err != nil {
+		return 0, "", nil, fmt.Errorf("%w: text analyzer stemmer %q is not implemented", ErrTextIndexUnavailable, options.Stemmer)
+	}
+	if len(options.Synonyms) != 0 {
+		return 0, "", nil, fmt.Errorf("%w: text analyzer synonyms are not implemented", ErrTextIndexUnavailable)
+	}
+	if err := validateSimpleTextMaxTokenBytes(options.MaxTokenBytes); err != nil {
+		return 0, "", nil, err
+	}
+	if len(options.StopWords) == 0 {
+		return effectiveSimpleTextMaxTokenBytes(options), stemmer, nil, nil
+	}
+	key := hashTextAnalyzerOptionsKey(analyzer, options.MaxTokenBytes, stemmer, options.StopWords)
+	textAnalyzerOptionsCacheMu.RLock()
+	for _, entry := range textAnalyzerOptionsCache[key] {
+		if entry.analyzer == analyzer && entry.maxTokenBytes == options.MaxTokenBytes && entry.stemmer == stemmer && slices.Equal(entry.rawStopWords, options.StopWords) {
+			textAnalyzerOptionsCacheMu.RUnlock()
+			return entry.effectiveMaxTokenBytes, entry.stemmer, entry.stopWordSet, nil
+		}
+	}
+	textAnalyzerOptionsCacheMu.RUnlock()
+
+	normalizedOptions, err := normalizeTextAnalyzerOptions(analyzer, options)
+	if err != nil {
+		return 0, "", nil, err
+	}
+	effectiveMax := effectiveSimpleTextMaxTokenBytes(normalizedOptions)
+	stopWords := textAnalyzerStopWordSet(normalizedOptions)
+	rawCopy := append([]string(nil), options.StopWords...)
+
+	textAnalyzerOptionsCacheMu.Lock()
+	if textAnalyzerOptionsCacheSize >= maxCachedTextAnalyzerOptionsEntries {
+		clear(textAnalyzerOptionsCache)
+		textAnalyzerOptionsCacheSize = 0
+	}
+	bucket := textAnalyzerOptionsCache[key]
+	found := false
+	for _, entry := range bucket {
+		if entry.analyzer == analyzer && entry.maxTokenBytes == options.MaxTokenBytes && entry.stemmer == stemmer && slices.Equal(entry.rawStopWords, rawCopy) {
+			found = true
+			break
+		}
+	}
+	if !found {
+		textAnalyzerOptionsCache[key] = append(bucket, cachedTextAnalyzerOptionsEntry{
+			analyzer:               analyzer,
+			maxTokenBytes:          options.MaxTokenBytes,
+			stemmer:                stemmer,
+			rawStopWords:           rawCopy,
+			effectiveMaxTokenBytes: effectiveMax,
+			stopWordSet:            stopWords,
+		})
+		textAnalyzerOptionsCacheSize++
+	}
+	textAnalyzerOptionsCacheMu.Unlock()
+	return effectiveMax, stemmer, stopWords, nil
+}
 
 // TextToken is one analyzed token. Position is zero-based token order; offsets
 // are byte offsets in the source string.
@@ -92,24 +201,49 @@ func AnalyzeTextToSinkWithOptions(analyzer TextAnalyzer, options *TextAnalyzerOp
 		if err != nil {
 			return err
 		}
+		var stemmer string
+		if options != nil && options.Stemmer != "" {
+			stemmer, err = normalizeTextStemmer(options.Stemmer)
+			if err != nil {
+				return fmt.Errorf("%w: text analyzer stemmer %q is not implemented", ErrTextIndexUnavailable, options.Stemmer)
+			}
+		}
+		if stemmer == TextStemmerEnglish {
+			if err = admit(memtable.COWAllocationCharge(uint64(unsafe.Sizeof(textEnglishStemmerSink{})))); err != nil {
+				return err
+			}
+			sink = textEnglishStemmerSink{sink: sink, admit: admit}
+		}
 		if len(words) > 0 {
 			if err = admit(memtable.COWAllocationCharge(uint64(unsafe.Sizeof(nativeTextStopFilter{})))); err != nil {
 				return err
 			}
 			sink = nativeTextStopFilter{sink: sink, words: words}
 		}
-		return analyzeSimpleTextToSinkAdmitted(text, effectiveSimpleTextMaxTokenBytes(options), sink, admit)
+		switch normalized {
+		case TextAnalyzerSimple:
+			return analyzeSimpleTextToSinkAdmitted(text, effectiveSimpleTextMaxTokenBytes(options), sink, admit)
+		case TextAnalyzerCode:
+			return analyzeCodeTextToSinkAdmitted(text, effectiveSimpleTextMaxTokenBytes(options), sink, admit)
+		default:
+			return fmt.Errorf("unsupported analyzer %q", normalized)
+		}
 	}
-	normalizedOptions, err := normalizeTextAnalyzerOptions(normalized, options)
+	effectiveMaxTokenBytes, stemmer, stopWords, err := resolveTextAnalyzerOptionsCached(normalized, options)
 	if err != nil {
 		return err
 	}
-	if stopWords := textAnalyzerStopWordSet(normalizedOptions); len(stopWords) != 0 {
+	if stemmer == TextStemmerEnglish {
+		sink = textEnglishStemmerSink{sink: sink}
+	}
+	if len(stopWords) != 0 {
 		sink = textStopWordFilterSink{sink: sink, stopWords: stopWords}
 	}
 	switch normalized {
 	case TextAnalyzerSimple:
-		return analyzeSimpleTextToSinkAdmitted(text, effectiveSimpleTextMaxTokenBytes(normalizedOptions), sink, admit)
+		return analyzeSimpleTextToSinkAdmitted(text, effectiveMaxTokenBytes, sink, admit)
+	case TextAnalyzerCode:
+		return analyzeCodeTextToSinkAdmitted(text, effectiveMaxTokenBytes, sink, admit)
 	default:
 		return fmt.Errorf("unsupported analyzer %q", normalized)
 	}
@@ -130,6 +264,120 @@ func (s textStopWordFilterSink) AddTextToken(token TextToken) error {
 		return nil
 	}
 	return s.sink.AddTextToken(token)
+}
+
+type textEnglishStemmerSink struct {
+	sink  TextTokenSink
+	admit func(uint64) error
+}
+
+func (s textEnglishStemmerSink) AddTextToken(token TextToken) error {
+	stemmed, err := stemEnglishAdmitted(token.Term, s.admit)
+	if err != nil {
+		return err
+	}
+	token.Term = stemmed
+	return s.sink.AddTextToken(token)
+}
+
+func analyzeCodeTextToSinkAdmitted(text string, maxTokenBytes int, sink TextTokenSink, admit func(uint64) error) error {
+	if maxTokenBytes <= 0 {
+		maxTokenBytes = DefaultSimpleTextMaxTokenBytes
+	}
+	var builder strings.Builder
+	start := -1
+	position := 0
+	oversized := false
+	flush := func(end int) error {
+		if start < 0 {
+			return nil
+		}
+		if oversized {
+			position++
+			oversized = false
+			builder.Reset()
+			start = -1
+			return nil
+		}
+		term := builder.String()
+		if term != "" {
+			if err := sink.AddTextToken(TextToken{
+				Term:        term,
+				Position:    position,
+				StartOffset: start,
+				EndOffset:   end,
+			}); err != nil {
+				return err
+			}
+			position++
+		}
+		builder.Reset()
+		start = -1
+		return nil
+	}
+	var prevRune rune
+	prevValid := false
+	for i := 0; i < len(text); {
+		r, size := utf8.DecodeRuneInString(text[i:])
+		if !simpleTextTokenRune(r) || r == '_' {
+			if err := flush(i); err != nil {
+				return err
+			}
+			prevValid = false
+			i += size
+			continue
+		}
+		// Split on camelCase transitions:
+		// 1) lower -> Upper (e.g. "fooBar" -> "foo", "bar")
+		// 2) acronym -> Word (e.g. "HTTPRequest" -> "http", "request"), while keeping
+		//    short plurals like "IDs" / "PRs" intact.
+		if start >= 0 && prevValid && unicode.IsUpper(r) {
+			if unicode.IsLower(prevRune) {
+				if err := flush(i); err != nil {
+					return err
+				}
+			} else if unicode.IsUpper(prevRune) && i+size < len(text) {
+				nextRune, nextSize := utf8.DecodeRuneInString(text[i+size:])
+				if unicode.IsLower(nextRune) {
+					// Avoid splitting short plural suffixes like "IDs" or "PRs" where only a single trailing 's' follows.
+					isTrailingPluralS := nextRune == 's' && (i+size+nextSize >= len(text) || func() bool {
+						after, _ := utf8.DecodeRuneInString(text[i+size+nextSize:])
+						return !simpleTextTokenRune(after) || after == '_'
+					}())
+					if !isTrailingPluralS {
+						if err := flush(i); err != nil {
+							return err
+						}
+					}
+				}
+			}
+		}
+		if start < 0 {
+			start = i
+		}
+		prevRune = r
+		prevValid = true
+		if oversized {
+			i += size
+			continue
+		}
+		lr := unicode.ToLower(r)
+		width := utf8.RuneLen(lr)
+		if builder.Len()+width > maxTokenBytes {
+			oversized = true
+			builder.Reset()
+			i += size
+			continue
+		}
+		if admit != nil {
+			if err := growTextNormalizer(&builder, lr, admit); err != nil {
+				return err
+			}
+		}
+		builder.WriteRune(lr)
+		i += size
+	}
+	return flush(len(text))
 }
 
 func analyzeSimpleTextToSink(text string, sink TextTokenSink) error {

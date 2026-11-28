@@ -228,19 +228,26 @@ func addTextV2PositionEntriesForDocument(table memtable.Table, def TextIndexDefi
 	if ordinal == 0 || generation == 0 {
 		return 0, 0, errMalformedTextStorage("text-v2 position document ordinal/generation cannot be zero")
 	}
-	byTerm := make(map[string][]textV2PositionFieldValue)
+	maxFieldTerms := 0
+	totalTermFields := 0
+	for _, field := range analysis.Fields {
+		if len(field.Terms) > maxFieldTerms {
+			maxFieldTerms = len(field.Terms)
+		}
+		totalTermFields += len(field.Terms)
+	}
+	byTerm := make(map[string][]textV2PositionFieldValue, maxFieldTerms)
+	var singleSlab []textV2PositionFieldValue
+	if totalTermFields > 0 {
+		singleSlab = make([]textV2PositionFieldValue, totalTermFields)
+	}
+	slabUsed := 0
 	for _, field := range analysis.Fields {
 		fieldIndex := textV2FieldIndex(def, field.Field)
 		if fieldIndex < 0 {
 			return 0, 0, errMalformedTextStorage("text-v2 position field %q missing from definition", field.Field)
 		}
-		terms := make([]string, 0, len(field.Terms))
-		for term := range field.Terms {
-			terms = append(terms, term)
-		}
-		sort.Strings(terms)
-		for _, termName := range terms {
-			term := field.Terms[termName]
+		for termName, term := range field.Terms {
 			if term == nil || term.Frequency == 0 {
 				continue
 			}
@@ -253,12 +260,19 @@ func addTextV2PositionEntriesForDocument(table memtable.Table, def TextIndexDefi
 			} else if uint32(len(offsets)) != term.Frequency {
 				return 0, 0, errMalformedTextStorage("text-v2 position term %q field %q offsets=%d frequency=%d", termName, field.Field, len(offsets), term.Frequency)
 			}
-			byTerm[termName] = append(byTerm[termName], textV2PositionFieldValue{
+			fv := textV2PositionFieldValue{
 				FieldIndex: uint32(fieldIndex),
 				Frequency:  term.Frequency,
-				Positions:  append([]uint32(nil), term.Positions...),
-				Offsets:    append([]textTokenOffset(nil), offsets...),
-			})
+				Positions:  term.Positions,
+				Offsets:    offsets,
+			}
+			if existing, ok := byTerm[termName]; ok {
+				byTerm[termName] = append(existing, fv)
+			} else {
+				singleSlab[slabUsed] = fv
+				byTerm[termName] = singleSlab[slabUsed : slabUsed+1 : slabUsed+1]
+				slabUsed++
+			}
 		}
 	}
 	entries, bytesWritten, err := writeTextV2PositionEntriesForDocument(table, ordinal, generation, textValues[[]textV2PositionFieldValue]{legacy: byTerm})

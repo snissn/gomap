@@ -23,6 +23,10 @@ type TextAnalyzer string
 
 const (
 	TextAnalyzerSimple TextAnalyzer = "simple"
+	// TextAnalyzerCode splits snake_case and camelCase/acronym identifiers into
+	// lowercased sub-tokens while preserving digits attached to words (e.g.
+	// "sha256", "v2", "http2").
+	TextAnalyzerCode TextAnalyzer = "code"
 
 	// DefaultSimpleTextMaxTokenBytes is the default maximum UTF-8 byte length of
 	// a normalized token emitted by TextAnalyzerSimple when
@@ -103,6 +107,8 @@ func normalizeTextAnalyzer(analyzer TextAnalyzer) (TextAnalyzer, error) {
 	switch analyzer {
 	case "", TextAnalyzerSimple:
 		return TextAnalyzerSimple, nil
+	case TextAnalyzerCode:
+		return TextAnalyzerCode, nil
 	default:
 		return "", fmt.Errorf("unsupported analyzer %q", analyzer)
 	}
@@ -132,7 +138,8 @@ func normalizeTextAnalyzerOptions(analyzer TextAnalyzer, options *TextAnalyzerOp
 	if _, err := normalizeTextAnalyzer(analyzer); err != nil {
 		return nil, err
 	}
-	if strings.TrimSpace(options.Stemmer) != "" {
+	stemmer, err := normalizeTextStemmer(options.Stemmer)
+	if err != nil {
 		return nil, fmt.Errorf("%w: text analyzer stemmer %q is not implemented", ErrTextIndexUnavailable, options.Stemmer)
 	}
 	if len(options.Synonyms) != 0 {
@@ -146,12 +153,13 @@ func normalizeTextAnalyzerOptions(analyzer TextAnalyzer, options *TextAnalyzerOp
 	if err != nil {
 		return nil, err
 	}
-	if len(stopWords) == 0 && options.MaxTokenBytes == 0 {
+	if len(stopWords) == 0 && options.MaxTokenBytes == 0 && stemmer == "" {
 		return nil, nil
 	}
 	return &TextAnalyzerOptions{
 		StopWords:     stopWords,
 		MaxTokenBytes: options.MaxTokenBytes,
+		Stemmer:       stemmer,
 	}, nil
 }
 

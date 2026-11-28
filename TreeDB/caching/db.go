@@ -22778,11 +22778,24 @@ func (db *DB) maybeRunVlogGenerationMaintenanceWithOptions(runGC bool, opts vlog
 		}
 		// If a deferred confirmation/age wake became due while this pass held the
 		// scheduler active, requeue it immediately on exit instead of relying on
-		// the original retry goroutine to still be alive.
+		// the original retry goroutine to still be alive. Never synchronously
+		// self-retrigger a stage-confirm pass that made no rewrite progress, or
+		// a still-pending stage blocked by hot-target/backoff/min-interval can
+		// spin at 100% CPU without sleeping (snissn/gomap#5942).
 		if !parkedForCheckpoint {
-			db.scheduleDueVlogGenerationDeferredMaintenance(opts.automatic)
-			db.schedulePendingVlogGenerationRewriteQueue()
-			db.schedulePendingVlogGenerationCheckpointKick()
+			if vlogGenerationIsStageConfirmSource(opts) && !rewritePass {
+				// Never self-retrigger a still-pending stage-confirm pass that made no
+				// rewrite progress (snissn/gomap#5942). Only wake colliding rewrite-queue
+				// or checkpoint-kick work when no deferred maintenance remains due.
+				if !db.vlogGenerationDeferredMaintenanceDue(time.Now()) {
+					db.schedulePendingVlogGenerationRewriteQueue()
+					db.schedulePendingVlogGenerationCheckpointKick()
+				}
+			} else {
+				db.scheduleDueVlogGenerationDeferredMaintenance(opts.automatic)
+				db.schedulePendingVlogGenerationRewriteQueue()
+				db.schedulePendingVlogGenerationCheckpointKick()
+			}
 		}
 		if rewriteQueueSnapshotCaptured {
 			afterQueue, afterErr := db.currentVlogGenerationRewriteQueue()
@@ -23080,6 +23093,26 @@ func (db *DB) maybeRunVlogGenerationMaintenanceWithOptions(runGC bool, opts vlog
 		// of data; early on this is almost always pure inserts with no stale
 		// bytes, and planning would just scan the tree.
 		if db.valueLogGenerationHotTarget > 0 && totalBytes < db.valueLogGenerationHotTarget && !ageBlockedRetryDue {
+			if !shouldRewrite && stagePending && vlogGenerationIsStageConfirmSource(opts) {
+				var clearErr error
+				if hasChunkPlanner {
+					clearErr = db.setVlogGenerationRewriteChunkLedger(nil, 0)
+				} else {
+					clearErr = db.setVlogGenerationRewriteLedger(nil)
+				}
+				if clearErr != nil {
+					db.vlogGenerationSchedulerState.Store(vlogGenerationSchedulerError)
+					db.reportVlogGenerationMaintenanceError(opts, fmt.Errorf("cachingdb: clear staged generational rewrite ledger below hot target: %w", clearErr))
+					return
+				}
+				shouldRewrite = false
+				reason = vlogGenerationReasonNone
+				stagePending = false
+				rewriteQueue = nil
+				rewriteQueueEligible = nil
+				rewriteLedger = nil
+				rewriteLedgerEligible = nil
+			}
 			goto planned
 		}
 		maxSourceBytes := db.vlogGenerationRewriteBudgetTokensBytes.Load()
@@ -23102,6 +23135,26 @@ func (db *DB) maybeRunVlogGenerationMaintenanceWithOptions(runGC bool, opts vlog
 		minStaleRatio := db.vlogGenerationRewriteMinStaleRatioForStaleRatioTrigger(totalBytes)
 		if minStaleRatio <= 0 {
 			cancel()
+			if !shouldRewrite && stagePending && vlogGenerationIsStageConfirmSource(opts) {
+				var clearErr error
+				if hasChunkPlanner {
+					clearErr = db.setVlogGenerationRewriteChunkLedger(nil, 0)
+				} else {
+					clearErr = db.setVlogGenerationRewriteLedger(nil)
+				}
+				if clearErr != nil {
+					db.vlogGenerationSchedulerState.Store(vlogGenerationSchedulerError)
+					db.reportVlogGenerationMaintenanceError(opts, fmt.Errorf("cachingdb: clear staged generational rewrite ledger with non-positive stale ratio: %w", clearErr))
+					return
+				}
+				shouldRewrite = false
+				reason = vlogGenerationReasonNone
+				stagePending = false
+				rewriteQueue = nil
+				rewriteQueueEligible = nil
+				rewriteLedger = nil
+				rewriteLedgerEligible = nil
+			}
 			goto planned
 		}
 		planOpts := backenddb.ValueLogRewriteOnlineOptions{
@@ -23189,6 +23242,19 @@ func (db *DB) maybeRunVlogGenerationMaintenanceWithOptions(runGC bool, opts vlog
 					}
 					rewriteChunkPlan = chunkPlan
 					haveRewriteChunkPlan = true
+				} else if !shouldRewrite && stagePending && vlogGenerationIsStageConfirmSource(opts) {
+					if err := db.setVlogGenerationRewriteChunkLedger(nil, 0); err != nil {
+						db.vlogGenerationSchedulerState.Store(vlogGenerationSchedulerError)
+						db.reportVlogGenerationMaintenanceError(opts, fmt.Errorf("cachingdb: clear staged generational rewrite chunk ledger after penalty filter: %w", err))
+						return
+					}
+					shouldRewrite = false
+					reason = vlogGenerationReasonNone
+					stagePending = false
+					rewriteQueue = nil
+					rewriteQueueEligible = nil
+					rewriteLedger = nil
+					rewriteLedgerEligible = nil
 				}
 			} else if shouldDeferVlogGenerationRewriteChunkPlanForAge(chunkPlan) {
 				if stagePending {
@@ -23284,6 +23350,19 @@ func (db *DB) maybeRunVlogGenerationMaintenanceWithOptions(runGC bool, opts vlog
 					}
 					rewritePlan = plan
 					haveRewritePlan = true
+				} else if !shouldRewrite && stagePending && vlogGenerationIsStageConfirmSource(opts) {
+					if err := db.setVlogGenerationRewriteLedger(nil); err != nil {
+						db.vlogGenerationSchedulerState.Store(vlogGenerationSchedulerError)
+						db.reportVlogGenerationMaintenanceError(opts, fmt.Errorf("cachingdb: clear staged generational rewrite ledger after penalty filter: %w", err))
+						return
+					}
+					shouldRewrite = false
+					reason = vlogGenerationReasonNone
+					stagePending = false
+					rewriteQueue = nil
+					rewriteQueueEligible = nil
+					rewriteLedger = nil
+					rewriteLedgerEligible = nil
 				}
 			} else if shouldDeferVlogGenerationRewritePlanForAge(plan, planOpts.MinSegmentAge) {
 				if stagePending {

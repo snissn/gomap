@@ -465,7 +465,7 @@ func textSearchExplainScoreTerm(term string, posting textV2SearchPostingValue, c
 	}
 	corpusDocuments := float64(ctx.corpus.DocumentCount)
 	df := float64(stats.DocumentFrequency)
-	idf := math.Log(1 + (corpusDocuments-df+0.5)/(df+0.5))
+	idf := math.Log(1+(corpusDocuments-df+0.5)/(df+0.5)) * ctx.termWeight(term)
 	component := TextSearchExplainScoreTerm{
 		Term:              term,
 		DocumentFrequency: stats.DocumentFrequency,

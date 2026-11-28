@@ -24,7 +24,7 @@ func TestNativeTextAnalyzerPublicContract(t *testing.T) {
 				{Fields: []TextIndexField{{Field: "title", Weight: math.NaN()}}},
 				{Fields: []TextIndexField{{Field: "title", Weight: math.Inf(1)}}},
 				{Analyzer: "unknown", Fields: []TextIndexField{{Field: "title"}}},
-				{AnalyzerOptions: &TextAnalyzerOptions{Stemmer: "english"}, Fields: []TextIndexField{{Field: "title"}}},
+				{AnalyzerOptions: &TextAnalyzerOptions{Stemmer: "klingon"}, Fields: []TextIndexField{{Field: "title"}}},
 				{AnalyzerOptions: &TextAnalyzerOptions{Synonyms: map[string][]string{"refund": {"return"}}}, Fields: []TextIndexField{{Field: "title"}}},
 			} {
 				before, err := c.nativeJSON.Capture(c.name)
@@ -82,6 +82,25 @@ func TestNativeTextAnalyzerPublicContract(t *testing.T) {
 				phrase, err := c.SearchText(TextSearchOptions{IndexName: "weighted", Phrase: &TextSearchPhraseQuery{Query: "the refund"}, TopK: 2})
 				if err != nil || len(phrase.Results) != 2 {
 					t.Fatalf("stopword phrase %+v err=%v", phrase, err)
+				}
+				codeDef := TextIndexDefinition{
+					Name:            "code_stemmed",
+					Version:         TextIndexVersionV2,
+					Analyzer:        TextAnalyzerCode,
+					AnalyzerOptions: &TextAnalyzerOptions{Stemmer: TextStemmerEnglish, StopWords: []string{"the"}},
+					Fields:          []TextIndexField{{Field: "body"}},
+				}
+				if _, _, err := c.CreateTextIndex(codeDef); err != nil {
+					t.Fatalf("CreateTextIndex code+english on native collection: %v", err)
+				}
+				if _, err := c.InsertBatch([][]byte{[]byte("code-hit")}, [][]byte{
+					[]byte(`{"title":"t","body":"running HTTPRequestHandler_v2 cleanly"}`),
+				}); err != nil {
+					t.Fatalf("InsertBatch code+english on native collection: %v", err)
+				}
+				stemmed, err := c.SearchText(TextSearchOptions{IndexName: "code_stemmed", Query: "run handler", TopK: 2})
+				if err != nil || len(stemmed.Results) != 1 || string(stemmed.Results[0].DocumentID) != "code-hit" {
+					t.Fatalf("native code+stemmer search=%+v err=%v", stemmed, err)
 				}
 			}
 		})

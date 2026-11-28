@@ -41,6 +41,8 @@ type textV2DocumentPostingTerm struct {
 type textV2DocumentPostingAccumulator struct {
 	fieldCount   int
 	inline       [textV2DocumentPostingInlineTerms]textV2DocumentPostingTerm
+	inlineFreqs  [textV2DocumentPostingInlineTerms * 4]uint32
+	freqSlab     []uint32
 	terms        []textV2DocumentPostingTerm
 	lookup       map[string]int
 	nativeLookup *localIDIndex
@@ -51,6 +53,24 @@ func newTextV2DocumentPostingAccumulator(fieldCount int) textV2DocumentPostingAc
 	acc := textV2DocumentPostingAccumulator{fieldCount: fieldCount}
 	acc.terms = acc.inline[:0]
 	return acc
+}
+
+func (a *textV2DocumentPostingAccumulator) allocFieldFreqs() []uint32 {
+	n := a.fieldCount
+	if len(a.freqSlab) < n {
+		if a.freqSlab == nil && n <= 4 {
+			a.freqSlab = a.inlineFreqs[:]
+		} else {
+			chunk := 32 * n
+			if chunk < n {
+				chunk = n
+			}
+			a.freqSlab = make([]uint32, chunk)
+		}
+	}
+	out := a.freqSlab[:n:n]
+	a.freqSlab = a.freqSlab[n:]
+	return out
 }
 
 func (a *textV2DocumentPostingAccumulator) add(term string, fieldIndex int, frequency uint32) error {
@@ -116,7 +136,7 @@ func (a *textV2DocumentPostingAccumulator) add(term string, fieldIndex int, freq
 		a.nativeLookup.insert(term, idx)
 	} else if idx < 0 {
 		idx = len(a.terms)
-		a.terms = append(a.terms, textV2DocumentPostingTerm{Term: term, FieldFrequencies: make([]uint32, a.fieldCount)})
+		a.terms = append(a.terms, textV2DocumentPostingTerm{Term: term, FieldFrequencies: a.allocFieldFreqs()})
 		if a.lookup != nil {
 			a.lookup[term] = idx
 		} else if len(a.terms) > textV2DocumentPostingInlineTerms {

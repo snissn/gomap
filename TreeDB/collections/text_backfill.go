@@ -113,6 +113,9 @@ type textTermAccumulator struct {
 	storeOffsets   bool
 	length         uint32
 	inline         [textTermAccumulatorInlineTerms]textAnalyzedTerm
+	inlinePos      [textTermAccumulatorInlineTerms]uint32
+	posSlab        []uint32
+	offsetSlab     []textTokenOffset
 	terms          []textAnalyzedTerm
 	lookup         map[string]int
 	nativeLookup   *localIDIndex
@@ -123,6 +126,30 @@ func newTextTermAccumulator(storePositions, storeOffsets bool) textTermAccumulat
 	acc := textTermAccumulator{storePositions: storePositions, storeOffsets: storeOffsets}
 	acc.terms = acc.inline[:0]
 	return acc
+}
+
+func (a *textTermAccumulator) allocSinglePosition(pos uint32) []uint32 {
+	if len(a.posSlab) == 0 {
+		if a.posSlab == nil {
+			a.posSlab = a.inlinePos[:]
+		} else {
+			a.posSlab = make([]uint32, 64)
+		}
+	}
+	a.posSlab[0] = pos
+	out := a.posSlab[:1:1]
+	a.posSlab = a.posSlab[1:]
+	return out
+}
+
+func (a *textTermAccumulator) allocSingleOffset(off textTokenOffset) []textTokenOffset {
+	if len(a.offsetSlab) == 0 {
+		a.offsetSlab = make([]textTokenOffset, 64)
+	}
+	a.offsetSlab[0] = off
+	out := a.offsetSlab[:1:1]
+	a.offsetSlab = a.offsetSlab[1:]
+	return out
 }
 
 func (a *textTermAccumulator) AddTextToken(token TextToken) error {
@@ -162,10 +189,19 @@ func (a *textTermAccumulator) addToken(token TextToken) {
 	term := &a.terms[idx]
 	term.Frequency++
 	if a.storePositions {
-		term.Positions = append(term.Positions, uint32(token.Position))
+		if len(term.Positions) == 0 {
+			term.Positions = a.allocSinglePosition(uint32(token.Position))
+		} else {
+			term.Positions = append(term.Positions, uint32(token.Position))
+		}
 	}
 	if a.storeOffsets {
-		term.Offsets = append(term.Offsets, textTokenOffset{Start: uint32(token.StartOffset), End: uint32(token.EndOffset)})
+		off := textTokenOffset{Start: uint32(token.StartOffset), End: uint32(token.EndOffset)}
+		if len(term.Offsets) == 0 {
+			term.Offsets = a.allocSingleOffset(off)
+		} else {
+			term.Offsets = append(term.Offsets, off)
+		}
 	}
 	a.length++
 }
@@ -1061,7 +1097,7 @@ func inspectTextPostingsRoot(snap *backenddb.Snapshot, catalog *collectionCatalo
 	for it.Valid() {
 		if !it.IsDeleted() {
 			key := it.UnsafeKey()
-			value := it.ValueCopy(nil)
+			value := it.UnsafeValue()
 			if _, _, err := decodeTextPostingKey(key); err != nil {
 				return err
 			}
@@ -1088,7 +1124,7 @@ func inspectTextStateRoot(snap *backenddb.Snapshot, catalog *collectionCatalog, 
 	for it.Valid() {
 		if !it.IsDeleted() {
 			key := it.UnsafeKey()
-			value := it.ValueCopy(nil)
+			value := it.UnsafeValue()
 			if _, err := decodeTextStateKey(key); err != nil {
 				return err
 			}
@@ -1115,7 +1151,7 @@ func inspectTextStatsRoot(snap *backenddb.Snapshot, catalog *collectionCatalog, 
 	for it.Valid() {
 		if !it.IsDeleted() {
 			key := it.UnsafeKey()
-			value := it.ValueCopy(nil)
+			value := it.UnsafeValue()
 			statsKey, err := decodeTextStatsKey(key)
 			if err != nil {
 				return err
@@ -1147,13 +1183,17 @@ func inspectTextStatsRoot(snap *backenddb.Snapshot, catalog *collectionCatalog, 
 }
 
 func inspectTextV2IndexStorage(snap *backenddb.Snapshot, catalog *collectionCatalog, def TextIndexDefinition) (TextIndexStorageStats, error) {
-	return inspectTextV2IndexStorageWithBudget(snap, catalog, def, nil)
+	return inspectTextV2IndexStorageWithOptions(snap, catalog, def, nil, true)
 }
 
 func inspectTextV2IndexStorageWithBudget(snap *backenddb.Snapshot, catalog *collectionCatalog, def TextIndexDefinition, budget *textV2RewriteBudget) (TextIndexStorageStats, error) {
+	return inspectTextV2IndexStorageWithOptions(snap, catalog, def, budget, false)
+}
+
+func inspectTextV2IndexStorageWithOptions(snap *backenddb.Snapshot, catalog *collectionCatalog, def TextIndexDefinition, budget *textV2RewriteBudget, validatePositions bool) (TextIndexStorageStats, error) {
 	stats := TextIndexStorageStats{Version: TextIndexVersionV2}
 	var positionValidation *textV2PositionValidation
-	if def.StorePositions {
+	if def.StorePositions && validatePositions {
 		positionValidation = newTextV2PositionValidation()
 	}
 	generationsRootName := collectionTextV2GenerationsRootName(catalog.meta.Name, def.Name)
@@ -1181,7 +1221,7 @@ func inspectTextV2IndexStorageWithBudget(snap *backenddb.Snapshot, catalog *coll
 		if !ok {
 			return stats, errMalformedTextStorage("unknown text-v2 root %q", rootName)
 		}
-		if err := inspectTextV2Root(snap, catalog, def, rootName, family, status, &stats, budget, positionValidation); err != nil {
+		if err := inspectTextV2Root(snap, catalog, def, rootName, family, status, &stats, budget, positionValidation, validatePositions); err != nil {
 			return stats, err
 		}
 	}
@@ -1237,7 +1277,7 @@ func readTextV2StatusAtRoot(snap *backenddb.Snapshot, catalog *collectionCatalog
 	return status, true, err
 }
 
-func inspectTextV2Root(snap *backenddb.Snapshot, catalog *collectionCatalog, def TextIndexDefinition, rootName string, family textV2RootFamily, status textV2IndexStatusValue, stats *TextIndexStorageStats, budget *textV2RewriteBudget, positionValidation *textV2PositionValidation) error {
+func inspectTextV2Root(snap *backenddb.Snapshot, catalog *collectionCatalog, def TextIndexDefinition, rootName string, family textV2RootFamily, status textV2IndexStatusValue, stats *TextIndexStorageStats, budget *textV2RewriteBudget, positionValidation *textV2PositionValidation, validatePositions bool) error {
 	it, err := collectionIteratorAtCatalogRoot(snap, catalog, rootName, nil, nil, false)
 	if errors.Is(err, tree.ErrKeyNotFound) {
 		return errMalformedTextStorage("missing text-v2 root %q", rootName)
@@ -1293,7 +1333,7 @@ func inspectTextV2Root(snap *backenddb.Snapshot, catalog *collectionCatalog, def
 				}
 			}
 		}
-		value := it.ValueCopy(nil)
+		value := it.UnsafeValue()
 		switch {
 		case bytes.Equal(key, encodeTextV2FormatKey()):
 			format, err := decodeTextV2RootFormatValue(value)
@@ -1459,16 +1499,18 @@ func inspectTextV2Root(snap *backenddb.Snapshot, catalog *collectionCatalog, def
 			stats.V2TermStats++
 			stats.StatsEntries++
 		case family == textV2RootFamilyPositions:
-			_, term, err := decodeTextV2PositionKey(key)
-			if err != nil {
-				return err
-			}
-			position, err := decodeTextV2PositionValueForTerm(value, term)
-			if err != nil {
-				return err
-			}
-			if err := validateTextV2PositionEntryAtSnapshot(snap, catalog, def, key, position, status, positionValidation); err != nil {
-				return err
+			if validatePositions {
+				_, term, err := decodeTextV2PositionKey(key)
+				if err != nil {
+					return err
+				}
+				position, err := decodeTextV2PositionValueForTerm(value, term)
+				if err != nil {
+					return err
+				}
+				if err := validateTextV2PositionEntryAtSnapshot(snap, catalog, def, key, position, status, positionValidation); err != nil {
+					return err
+				}
 			}
 			stats.V2PositionEntries++
 		case family == textV2RootFamilyGenerations:

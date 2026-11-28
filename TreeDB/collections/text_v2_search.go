@@ -25,9 +25,20 @@ type textV2SearchContext struct {
 	status                textV2IndexStatusValue
 	corpus                textV2CorpusStatsValue
 	termStats             map[string]textV2TermStatsValue
+	termWeights           map[string]float64
 	fieldStats            []textV2FieldStatsValue
 	fieldWeights          []float64
 	fieldNames            []string
+}
+
+func (ctx *textV2SearchContext) termWeight(term string) float64 {
+	if ctx == nil || len(ctx.termWeights) == 0 {
+		return 1
+	}
+	if w, ok := ctx.termWeights[term]; ok && w > 0 {
+		return w
+	}
+	return 1
 }
 
 type textV2SearchCandidatePosting struct {
@@ -414,6 +425,19 @@ func executeTextV2SearchAtSnapshot(
 	if err != nil {
 		return textSearchFailClosed(response, textSearchFailClosedStorageCorrupt, err)
 	}
+	if opts.Fuzzy != TextSearchFuzzyOff && opts.Phrase == nil && operator == TextSearchOperatorOR {
+		fuzzyMode, fuzzyErr := normalizeTextSearchFuzzyMode(opts.Fuzzy)
+		if fuzzyErr != nil {
+			return textSearchFailClosed(response, textSearchFailClosedUnsupported, fmt.Errorf("%w: unsupported fuzzy mode %q", ErrTextIndexUnavailable, opts.Fuzzy))
+		}
+		if fuzzyMode != TextSearchFuzzyOff {
+			expandedTerms, expandErr := expandTextV2FuzzyTerms(snap, catalog, ctx, terms, fuzzyMode)
+			if expandErr != nil {
+				return textSearchFailClosed(response, textSearchFailClosedStorageCorrupt, expandErr)
+			}
+			terms = expandedTerms
+		}
+	}
 	textSearchExplainBindV2Context(response.Explain, ctx, terms, nil)
 	if ctx.corpus.DocumentCount == 0 {
 		response.Results = []TextSearchResult{}
@@ -431,6 +455,23 @@ func executeTextV2SearchAtSnapshot(
 		response.Results = []TextSearchResult{}
 		return response, nil
 	}
+	return executeTextV2SearchWithContextAtSnapshot(c, snap, catalog, ctx, idx, opts, terms, operator, allowSet, candidateLimit, maxPostingsScanned, resultMode, response)
+}
+
+func executeTextV2SearchWithContextAtSnapshot(
+	c *Collection,
+	snap *backenddb.Snapshot,
+	catalog *collectionCatalog,
+	ctx *textV2SearchContext,
+	idx TextIndexDefinition,
+	opts TextSearchOptions,
+	terms []string,
+	operator TextSearchOperator,
+	allowSet *textV2SearchOrdinalAllowSet,
+	candidateLimit, maxPostingsScanned int,
+	resultMode textSearchResultMode,
+	response TextSearchResponse,
+) (ret TextSearchResponse, err error) {
 	if !opts.textV2DisableBlockMax && operator == TextSearchOperatorOR && len(terms) == 1 {
 		return executeTextV2BlockMaxSearchAtSnapshot(c, snap, catalog, ctx, idx, opts, terms[0], allowSet, candidateLimit, maxPostingsScanned, resultMode, response)
 	}
@@ -791,7 +832,7 @@ func executeTextV2BlockMaxSearchAtSnapshot(
 		textSearchExplainAddFallback(fallback.Explain, "blockmax_single_unsealed_or_overlapping_block")
 		fallbackOpts := opts
 		fallbackOpts.textV2DisableBlockMax = true
-		return executeTextV2SearchAtSnapshot(c, snap, catalog, idx, fallbackOpts, []string{term}, TextSearchOperatorOR, candidateLimit, maxPostingsScanned, resultMode, fallback)
+		return executeTextV2SearchWithContextAtSnapshot(c, snap, catalog, ctx, idx, fallbackOpts, []string{term}, TextSearchOperatorOR, allowSet, candidateLimit, maxPostingsScanned, resultMode, fallback)
 	}
 	cache := textV2SearchBlockCache{allowed: allowSet}
 	top := textV2SearchTopK{limit: opts.TopK, candidates: make([]textV2SearchTopCandidate, 0, opts.TopK)}
@@ -1662,7 +1703,7 @@ func executeTextV2ORBlockMaxSearchAtSnapshot(
 		textSearchExplainAddFallback(fallbackResponse.Explain, "blockmax_or_unsealed_or_overlapping_block")
 		fallbackOpts := opts
 		fallbackOpts.textV2DisableBlockMax = true
-		return executeTextV2SearchAtSnapshot(c, snap, catalog, idx, fallbackOpts, terms, TextSearchOperatorOR, candidateLimit, maxPostingsScanned, resultMode, fallbackResponse)
+		return executeTextV2SearchWithContextAtSnapshot(c, snap, catalog, ctx, idx, fallbackOpts, terms, TextSearchOperatorOR, allowSet, candidateLimit, maxPostingsScanned, resultMode, fallbackResponse)
 	}
 
 	fieldCount := len(ctx.fieldNames)
@@ -2193,7 +2234,7 @@ func scoreTextV2ANDBlockMaxCandidate(states []*textV2ANDBlockMaxTermState, ctx *
 			return 0, errMalformedTextStorage("text-v2 term %q document frequency %d outside corpus %d", state.term, stats.DocumentFrequency, ctx.corpus.DocumentCount)
 		}
 		df := float64(stats.DocumentFrequency)
-		idf := math.Log(1 + (corpusDocuments-df+0.5)/(df+0.5))
+		idf := math.Log(1+(corpusDocuments-df+0.5)/(df+0.5)) * ctx.termWeight(state.term)
 		var combinedTF float64
 		for fieldIdx := range ctx.fieldNames {
 			fieldTF := float64(posting.fieldFrequency(fieldIdx))
@@ -2525,7 +2566,7 @@ func textV2SearchBlockUpperBoundWithFieldLengthMinimums(term string, summary tex
 	}
 	corpusDocuments := float64(ctx.corpus.DocumentCount)
 	df := float64(stats.DocumentFrequency)
-	idf := math.Log(1 + (corpusDocuments-df+0.5)/(df+0.5))
+	idf := math.Log(1+(corpusDocuments-df+0.5)/(df+0.5)) * ctx.termWeight(term)
 	return idf * ((combinedTFUpper * (textSearchBM25K1 + 1)) / (combinedTFUpper + textSearchBM25K1)), nil
 }
 
@@ -2566,7 +2607,7 @@ func scoreTextV2SearchPostingValue(term string, posting textV2SearchPostingValue
 	}
 	corpusDocuments := float64(ctx.corpus.DocumentCount)
 	df := float64(stats.DocumentFrequency)
-	idf := math.Log(1 + (corpusDocuments-df+0.5)/(df+0.5))
+	idf := math.Log(1+(corpusDocuments-df+0.5)/(df+0.5)) * ctx.termWeight(term)
 	var combinedTF float64
 	for fieldIdx := range ctx.fieldNames {
 		fieldTF := float64(posting.fieldFrequency(fieldIdx))
@@ -2609,7 +2650,7 @@ func scoreTextV2SearchCandidate(candidate *textV2SearchCandidate, terms []string
 			return 0, errMalformedTextStorage("text-v2 term %q document frequency %d outside corpus %d", term, stats.DocumentFrequency, ctx.corpus.DocumentCount)
 		}
 		df := float64(stats.DocumentFrequency)
-		idf := math.Log(1 + (corpusDocuments-df+0.5)/(df+0.5))
+		idf := math.Log(1+(corpusDocuments-df+0.5)/(df+0.5)) * ctx.termWeight(term)
 		var combinedTF float64
 		for fieldIdx := range ctx.fieldNames {
 			fieldTF := float64(posting.fieldFrequency(fieldIdx))

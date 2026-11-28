@@ -57,6 +57,7 @@ func (c *Collection) searchHybridTextCandidatesWithScanBudgetAtReadView(query Hy
 	textOpts := TextSearchOptions{
 		IndexName:          query.IndexName,
 		Query:              query.Query,
+		Fuzzy:              query.Fuzzy,
 		Phrase:             query.Phrase,
 		QueryMode:          query.QueryMode,
 		Operator:           query.Operator,
@@ -105,6 +106,9 @@ func validateHybridTextCandidateQuery(query HybridTextQuery) error {
 	}
 	if query.MaxPostingsScanned < 0 {
 		return fmt.Errorf("%w: text max_postings_scanned must be non-negative", ErrHybridSearchUnsupported)
+	}
+	if _, err := normalizeTextSearchFuzzyMode(query.Fuzzy); err != nil {
+		return fmt.Errorf("%w: unsupported fuzzy mode %q", ErrHybridSearchUnsupported, query.Fuzzy)
 	}
 	if query.Phrase != nil {
 		if err := validateTextSearchPhraseOptions(TextSearchOptions{
@@ -185,6 +189,11 @@ func validateHybridTextCandidateQueryAgainstCatalog(query HybridTextQuery, catal
 	index, ok := findTextIndex(catalog.meta.TextIndexes, query.IndexName)
 	if !ok {
 		return hybridTextCandidateError(ErrIndexNotFound, query.IndexName)
+	}
+	if fuzzyMode, err := normalizeTextSearchFuzzyMode(query.Fuzzy); err != nil {
+		return hybridTextCandidateError(fmt.Errorf("%w: unsupported fuzzy mode %q", ErrTextIndexUnavailable, query.Fuzzy), query.IndexName)
+	} else if fuzzyMode != TextSearchFuzzyOff && index.Version != TextIndexVersionV2 {
+		return hybridTextCandidateError(fmt.Errorf("%w: fuzzy search requires text-v2 index", ErrTextIndexUnavailable), query.IndexName)
 	}
 	if query.Phrase != nil {
 		if index.Version != TextIndexVersionV2 || !index.StorePositions {

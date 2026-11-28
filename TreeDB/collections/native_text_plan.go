@@ -58,6 +58,9 @@ func nativeTextDefinitionCharge(def TextIndexDefinition, calls uint64) (uint64, 
 // Arrays, escaped strings and all other analyzers keep the existing byte bound;
 // nested fields never reach this helper (their decoder path remains unchanged).
 func nativeTextRootValueTokenBound(def TextIndexDefinition, value jsonParserIndexValue) uint64 {
+	if def.Analyzer == TextAnalyzerCode {
+		return uint64(len(value.raw))
+	}
 	if value.valueType != jsonparser.String || def.Analyzer != TextAnalyzerSimple || bytes.IndexByte(value.raw, '\\') >= 0 {
 		return (uint64(len(value.raw)) + 1) / 2
 	}
@@ -84,6 +87,9 @@ func nativeTextRootValueTokenBound(def TextIndexDefinition, value jsonParserInde
 // maps, descriptors and temporary table keys. Every additional census allocation is admitted
 // first on the original transaction lease and remains charged through teardown.
 func nativeTextRootValueTermBound(def TextIndexDefinition, value jsonParserIndexValue, admit func(uint64) error) (uint64, error) {
+	if def.Analyzer == TextAnalyzerCode {
+		return uint64(len(value.raw)), nil
+	}
 	if value.valueType != jsonparser.String || def.Analyzer != TextAnalyzerSimple || bytes.IndexByte(value.raw, '\\') >= 0 {
 		return (uint64(len(value.raw)) + 1) / 2, nil
 	}
@@ -578,11 +584,15 @@ func nativeTextSourceChargePrepared(meta CollectionMeta, rows []nativeJSONRow, o
 						default:
 							continue
 						}
-						if n > ^uint64(0)-selected || (n+1)/2 > ^uint64(0)-tokens {
+						nestedTokens := (n + 1) / 2
+						if def.Analyzer == TextAnalyzerCode {
+							nestedTokens = n
+						}
+						if n > ^uint64(0)-selected || nestedTokens > ^uint64(0)-tokens {
 							return 0, memtable.ErrCOWCapacity
 						}
 						selected += n
-						tokens += (n + 1) / 2
+						tokens += nestedTokens
 					}
 				}
 				overhead := uint64(len(row.id)) + uint64(len(def.Fields)) + 1

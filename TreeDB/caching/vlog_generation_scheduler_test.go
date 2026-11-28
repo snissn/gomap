@@ -12751,3 +12751,80 @@ func TestVlogGenerationSegmentTargetEnvOverrides(t *testing.T) {
 		t.Fatalf("cold segment target stats=%q want 262144", got)
 	}
 }
+
+func TestVlogGenerationRewriteStageConfirmNoSpinWhenBlockedByHotTargetOrBudget(t *testing.T) {
+	prepareDirectSchedulerTest(t)
+	dir := t.TempDir()
+	backend, err := backenddb.Open(backenddb.Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("open backend: %v", err)
+	}
+	recorder := &rewriteBudgetRecordingBackend{
+		DB: backend,
+		planResponse: backenddb.ValueLogRewritePlan{
+			SourceFileIDs:      []uint32{11},
+			SegmentsTotal:      4,
+			SegmentsSelected:   1,
+			BytesTotal:         256 << 20,
+			BytesLive:          192 << 20,
+			BytesStale:         64 << 20,
+			SelectedBytesTotal: 64 << 20,
+			SelectedBytesLive:  8 << 20,
+			SelectedBytesStale: 56 << 20,
+		},
+	}
+	db, cleanup := openRewriteQueueTestDB(t, dir, recorder)
+	defer cleanup()
+	db.valueLogRewriteTriggerBytes = 0
+	db.valueLogRewriteTriggerRatioPPM = 1
+	db.valueLogGenerationHotTarget = 0
+	forceVlogMaintenanceIdle(db)
+
+	// Stage debt first.
+	db.maybeRunVlogGenerationMaintenance(false)
+	stagePending, _, err := db.currentVlogGenerationRewriteStage()
+	if err != nil || !stagePending {
+		t.Fatalf("expected staged debt, pending=%v err=%v", stagePending, err)
+	}
+
+	// Case 1: budget empty (stage remains pending, must NOT spin rewrite_stage_confirm_exit).
+	db.vlogGenerationRewriteBudgetTokensBytes.Store(0)
+	db.vlogGenerationRewriteBudgetLastUnixNano.Store(time.Now().Add(10 * time.Second).UnixNano())
+	db.vlogGenerationLastRewritePlanUnixNano.Store(0)
+	db.vlogGenerationLastRewriteUnixNano.Store(0)
+	forceRewriteStageConfirmDue(t, db)
+	forceVlogMaintenanceIdle(db)
+	db.scheduleDueVlogGenerationDeferredMaintenance(false)
+
+	time.Sleep(150 * time.Millisecond)
+	_, callsAfterBudgetEmpty := recorder.recordedPlan()
+	if callsAfterBudgetEmpty > 3 {
+		t.Fatalf("stage-confirm spun with empty budget: plan calls=%d want <=3", callsAfterBudgetEmpty)
+	}
+
+	// Case 2: totalBytes < HotTarget (stage must clear and must NOT spin).
+	db.valueLogGenerationHotTarget = 1 << 40
+	db.vlogGenerationLastRewritePlanUnixNano.Store(0)
+	forceRewriteStageConfirmDue(t, db)
+	forceVlogMaintenanceIdle(db)
+	db.scheduleDueVlogGenerationDeferredMaintenance(false)
+
+	deadline := time.Now().Add(2 * schedulerTestWait(t))
+	for {
+		pending, _, serr := db.currentVlogGenerationRewriteStage()
+		if serr == nil && !pending {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expected stage to clear when totalBytes < HotTarget (pending=%v err=%v)", pending, serr)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	queue, qerr := db.currentVlogGenerationRewriteQueue()
+	if qerr != nil {
+		t.Fatalf("currentVlogGenerationRewriteQueue: %v", qerr)
+	}
+	if len(queue) != 0 {
+		t.Fatalf("expected staged rewrite queue to be emptied when stage cleared below HotTarget, got %v", queue)
+	}
+}
