@@ -4996,6 +4996,48 @@ prepared-publication and current-writer pins continue to govern physical source
 unlink. See [write path and durability](write-path-and-durability.md) and
 [value-log lifecycle](value-log-lifecycle.md).
 
+### Private COW checkpoint value-log reclamation and public command-WAL fallback convergence
+
+For eligible writable private-COW handles (`COWMode() == true`), explicit public
+`(*treedb.DB).Checkpoint()` may reclaim dead ordinary `value_vlog` segments
+after the checkpoint cut and command-WAL cleanup complete, subject to all of the
+following rules:
+
+1. **Eligibility and opt-outs**: Reclamation is disabled during
+   `durabilitycut.Enabled()`, `MaintenancePhaseRestore`,
+   `MaintenancePhaseCatchUp`, when `TREEDB_DISABLE_VLOG_GENERATION_LOOP`,
+   `TREEDB_DISABLE_VLOG_GENERATION_CHECKPOINT_KICK`, or
+   `TREEDB_DISABLE_VLOG_GENERATION_GC` is set, or when `bgVac.runMu.TryLock()`
+   is contended by another full-scan maintenance call. A constant-time
+   zero-allocation gate (`ValueLogPointerDecrements()` +
+   `lastCheckpointValueLogMayHaveUnreferenced`) returns immediately on
+   insert-only workloads and idle repeat checkpoints without scanning segments.
+2. **Debt thresholds and bounded work**: When `ValueLogSealedDebt()` reports
+   `>= 1 MiB` of unreferenced sealed segments or new pointer decrements with
+   `>= 32 MiB` sealed (`>= 2` sealed segments) / `>= 64 MiB` total ordinary
+   `value_vlog` bytes, checkpoint runs a bounded (`15s` context) sequence:
+   optional active-lane rotation (`>= 16 MiB`), sparse `ValueLogRewritePlan` /
+   `ValueLogRewriteOnline` (`MinSegmentStaleRatio=0.35`, `MinSegmentStaleBytes=4 MiB`),
+   durable fallback-slot convergence (`refreshPublicCommandWALCheckpointFallback`
+   in command-WAL mode, `RefreshCOWNoWALCheckpointFallback` in NoWAL mode),
+   `ValueLogGC`, and `PruneRetainedValueLogsForMaintenance`.
+3. **Writer fencing and COW-idle safety**: Both
+   `RotateActiveValueLogLanesIfCOWIdle` and `RunBackendMaintenanceIfCOWIdle`
+   execute strictly under the COW maintenance fence (`maintenanceActive` +
+   `flushMu` + drained `writeMu`) and abort as a safe no-op if
+   `cowHasNoUnflushedWritesLocked()` observes any unflushed raw or semantic COW
+   writes. Active snapshots, recoverable roots, and reader pins retain their
+   normal unlink protection.
+4. **Backend vs. public command-WAL checkpoint convergence**: Direct
+   `(*db.DB).Checkpoint()` preserves its no-`CommitSeq`-advance contract and
+   leaves fallback-slot convergence to explicit callers. Public uncached
+   `(*treedb.DB).Checkpoint()` and explicit `(*db.DB).CheckpointAndConvergeCommandWAL()`
+   callers establish the checkpoint boundary via
+   `CheckpointWithoutCommandWALCleanup()`, overlap closed-segment pre-scan with
+   `RefreshCommandWALCheckpointFallback()`, and remove covered command-WAL
+   segments immediately (matching cached `(*treedb.DB).Checkpoint()`). No
+   on-disk format or command frame encoding changes.
+
 ### `SystemRootPageID` dictionary and template garbage collection
 
 Dictionaries (`dict/bytes/<id>`, `dict/chunk/<id>/<idx>`, `dict/hash/<sha256>`,

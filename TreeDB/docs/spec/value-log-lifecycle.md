@@ -1012,15 +1012,28 @@ After each successful vacuum and its checkpoint, compaction converges the older
 durable slot onto the current root before settling GC. This uses the existing
 durable publication path, including for NoWAL, without appending a command frame
 or advancing command coverage. Held views and prepared publication members keep
-their independent resource pins. Ordinary non-private-COW checkpoint, rewrite,
+their independent resource pins. Low-level `(*db.DB).Checkpoint()`, rewrite,
 and backend `LeafGenerationGC` (`ConvergeFallback: false`) retain their existing
-fallback roots and do not perform this convergence; for eligible private-COW
-stores (both command-WAL and NoWAL when private-COW leaf maintenance is enabled),
+fallback roots and do not perform this convergence (preserving
+`(*db.DB).Checkpoint()`'s no-`CommitSeq`-advance contract). Public uncached
+command-WAL `(*treedb.DB).Checkpoint()` (via
+`(*db.DB).CheckpointAndConvergeCommandWAL()`) converges the alternate durable
+command-WAL root slot and cleans up covered WAL segments immediately, matching
+cached command-WAL `(*treedb.DB).Checkpoint()`. For eligible private-COW
+stores (both command-WAL and NoWAL when private-COW maintenance is enabled),
 the bounded cached private-COW leaf-maintenance slice (periodic or at explicit
 `Checkpoint()` debt thresholds) may converge the alternate durable slot under
 `flushMu` at its captured sealed endpoint while preserving mutable suffixes,
 newer frozen suffixes, held reader snapshots, and external recovery cuts (see
-Section 5.1). When a caller explicitly requests
+Section 5.1); explicit public `(*treedb.DB).Checkpoint()` on eligible
+private-COW stores may likewise perform bounded, COW-idle-fenced active
+`value_vlog` rotation, sparse `ValueLogRewriteOnline`, fallback convergence
+(`refreshPublicCommandWALCheckpointFallback` /
+`RefreshCOWNoWALCheckpointFallback`), and `ValueLogGC` when ordinary value-log
+debt exceeds policy thresholds (gated by an O(1) `ValueLogPointerDecrements()`
+no-work check, `TREEDB_DISABLE_VLOG_GENERATION_*` / maintenance-phase opt-outs,
+and `cowHasNoUnflushedWritesLocked()` under the COW maintenance writer fence).
+When a caller explicitly requests
 `LeafGenerationGCOptions{ConvergeFallback: true}` on a destructive writable
 non-native-semantic `LeafGenerationGC` call (serialized under `maintenanceMu`),
 GC performs this same durable fallback convergence when pass 1 leaves unpinned

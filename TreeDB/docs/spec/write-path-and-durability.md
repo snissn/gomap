@@ -921,7 +921,16 @@ The active checkpoint then:
 9. run value-log retention checks and pruning while preserving active,
    retained, and command-WAL-protected references.
 
-In backend-only mode, checkpoint is implemented as an empty sync batch write.
+In backend-only mode, low-level `(*db.DB).Checkpoint()` seals previously
+published backend state without advancing `CommitSeq`, while public
+`(*treedb.DB).Checkpoint()` calls `(*db.DB).CheckpointAndConvergeCommandWAL()`
+so command-WAL stores converge the alternate durable root slot and unlink
+covered command-WAL segments immediately (matching cached command-WAL
+`Checkpoint()`). For eligible private-COW stores, explicit public
+`(*treedb.DB).Checkpoint()` may also run bounded, COW-idle-fenced ordinary
+value-log rewrite, fallback convergence, and `ValueLogGC` after the checkpoint
+cut (see [storage format](storage-format.md) and
+[value-log lifecycle](value-log-lifecycle.md)).
 
 With user-command WAL, `DB.Checkpoint()` is also a command-WAL boundary. The
 short cutover gate closes admission for the checkpoint cut and waits for
