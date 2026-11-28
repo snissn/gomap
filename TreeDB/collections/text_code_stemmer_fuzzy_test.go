@@ -151,4 +151,54 @@ func TestTextV2CodeStemmerAndFuzzyBTreeExpansion(t *testing.T) {
 	if !(vRes.Results[0].Score > vRes.Results[1].Score) {
 		t.Fatalf("expected exact match score (%v) > fuzzy variant score (%v)", vRes.Results[0].Score, vRes.Results[1].Score)
 	}
+
+	// Unsealed delta-block fallback regression: inserting a new document creates an
+	// unsealed delta block that triggers Block-Max WAND exact-scan fallback.
+	// Verify ctx.termWeights are preserved (exact match still outranks variant) and
+	// no second-hop expansion occurs ("color" -> "colour" must NOT expand to "colours").
+	if _, err := col.Insert([]byte("d-colours"), []byte(`{"body":"colours palette"}`)); err != nil {
+		t.Fatalf("Insert d-colours: %v", err)
+	}
+	fbRes, err := col.SearchText(TextSearchOptions{
+		IndexName: "lexical",
+		Query:     "color",
+		Fuzzy:     TextSearchFuzzyVariants,
+		TopK:      5,
+	})
+	if err != nil {
+		t.Fatalf("SearchText fuzzy variants fallback: %v", err)
+	}
+	if len(fbRes.Results) != 2 || string(fbRes.Results[0].DocumentID) != "d-color" || string(fbRes.Results[1].DocumentID) != "d-colour" {
+		t.Fatalf("fuzzy variants fallback 'color': got %+v want [d-color, d-colour] (no 2-hop d-colours)", fbRes.Results)
+	}
+	if !(fbRes.Results[0].Score > fbRes.Results[1].Score) {
+		t.Fatalf("fallback wiped termWeights: exact (%v) must outrank variant (%v)", fbRes.Results[0].Score, fbRes.Results[1].Score)
+	}
+
+	// Invalid fuzzy mode must fail closed upfront regardless of Phrase/AND/Hybrid.
+	if _, err := col.SearchText(TextSearchOptions{
+		IndexName: "lexical",
+		Phrase:    &TextSearchPhraseQuery{Query: "color palette"},
+		Fuzzy:     TextSearchFuzzyMode("bogus"),
+		TopK:      5,
+	}); err == nil {
+		t.Fatalf("expected invalid fuzzy mode on Phrase query to fail closed")
+	}
+	if _, err := col.SearchText(TextSearchOptions{
+		IndexName: "lexical",
+		Query:     "color palette",
+		Operator:  TextSearchOperatorAND,
+		Fuzzy:     TextSearchFuzzyMode("bogus"),
+		TopK:      5,
+	}); err == nil {
+		t.Fatalf("expected invalid fuzzy mode on AND query to fail closed")
+	}
+	if err := validateHybridTextCandidateQuery(HybridTextQuery{
+		IndexName:      "lexical",
+		Query:          "color",
+		CandidateLimit: 5,
+		Fuzzy:          TextSearchFuzzyMode("bogus"),
+	}); err == nil {
+		t.Fatalf("expected invalid fuzzy mode on HybridTextQuery to fail closed")
+	}
 }

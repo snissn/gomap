@@ -50,7 +50,7 @@ func nativeTextStopWords(analyzer TextAnalyzer, options *TextAnalyzerOptions, ad
 	if _, err := normalizeTextAnalyzer(analyzer); err != nil {
 		return nil, err
 	}
-	if strings.TrimSpace(options.Stemmer) != "" {
+	if _, err := normalizeTextStemmer(options.Stemmer); err != nil {
 		return nil, fmt.Errorf("%w: text analyzer stemmer %q is not implemented", ErrTextIndexUnavailable, options.Stemmer)
 	}
 	if len(options.Synonyms) != 0 {

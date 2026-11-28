@@ -2046,76 +2046,79 @@ func TestColumnGraphQuantizedAssetValidationFailClosedWhenUnavailable1926(t *tes
 }
 
 func TestColumnVectorGraphScalarU8PerGranuleAlphaZeroRowsRebuild(t *testing.T) {
-	dir := t.TempDir()
-	if err := backenddb.SaveFormatConfig(dir, backenddb.FormatConfig{RequiredFeatures: []string{backenddb.RequiredFeatureCommandWALV1}}); err != nil {
-		t.Fatalf("SaveFormatConfig: %v", err)
-	}
-	db := openCollectionCommandWALDB(t, dir)
-	defer func() { _ = db.Close() }()
-
-	def, err := normalizeVectorIndexDefinition(VectorIndexDefinition{
-		Name:           "embedding_vec",
-		Field:          "embedding",
-		Dimensions:     4,
-		Metric:         VectorMetricCosine,
-		Strategy:       VectorIndexStrategyColumnGraph,
-		M:              16,
-		EfConstruction: 64,
-		EfSearch:       64,
-		QuantizedIndexes: []QuantizedVectorIndexDefinition{{
-			Name:    "embedding_u8",
-			Codec:   QuantizedVectorCodecScalarU8,
-			Version: 1,
-			ScalarU8Calibration: &ScalarU8CalibrationConfig{
-				Mode:     ScalarU8CalibrationModePerGranuleAlpha,
-				Grouping: ScalarU8CalibrationGroupingStorageLayoutGranule,
-				AlphaPolicy: ScalarU8AlphaPolicy{
-					Name:        ScalarU8AlphaPolicyAbsQuantile,
-					QuantilePPM: 999000,
-				},
+	qDefs := []QuantizedVectorIndexDefinition{{
+		Name:    "embedding_u8",
+		Codec:   QuantizedVectorCodecScalarU8,
+		Version: 1,
+		ScalarU8Calibration: &ScalarU8CalibrationConfig{
+			Mode:     ScalarU8CalibrationModePerGranuleAlpha,
+			Grouping: ScalarU8CalibrationGroupingStorageLayoutGranule,
+			AlphaPolicy: ScalarU8AlphaPolicy{
+				Name:        ScalarU8AlphaPolicyAbsQuantile,
+				QuantilePPM: 999000,
 			},
-		}},
-	})
-	if err != nil {
-		t.Fatalf("normalizeVectorIndexDefinition: %v", err)
-	}
-	mgr := NewCollectionManager(db)
-	defer func() { _ = mgr.Close() }()
-
-	meta := CollectionMeta{
-		Name: "docs",
-		Options: CollectionOptions{
-			DocumentFormat: DocumentFormatJSON,
-			ColumnStore:    columnGraphRebuildColumnStoreConfigV2A(4),
 		},
-		VectorIndexes: []VectorIndexDefinition{def},
-	}
-	if _, err := mgr.CreateCollection(&meta); err != nil {
-		t.Fatalf("CreateCollection: %v", err)
-	}
-	col, err := mgr.OpenCollection("docs")
-	if err != nil {
-		t.Fatalf("OpenCollection: %v", err)
-	}
-	if _, err := col.RebuildVectorIndex("embedding_vec"); err != nil {
+	}}
+	dir, db, col, def := openColumnGraphQuantizedTestCollection1926(t, nil, qDefs)
+	if _, err := col.RebuildVectorIndex(def.Name); err != nil {
+		_ = db.Close()
 		t.Fatalf("RebuildVectorIndex on 0-row per_granule_alpha collection failed: %v", err)
 	}
-	status, err := col.VectorIndexStatus("embedding_vec")
+	status, err := col.VectorIndexStatus(def.Name)
 	if err != nil {
+		_ = db.Close()
 		t.Fatalf("VectorIndexStatus: %v", err)
 	}
 	if !status.Loaded || status.RebuildNeeded {
+		_ = db.Close()
 		t.Fatalf("expected loaded 0-row vector index after rebuild, got %+v", status)
 	}
 	res, err := col.SearchVectorIndex(VectorIndexSearchOptions{
-		IndexName: "embedding_vec",
-		Query:     []float32{1, 0, 0, 0},
-		TopK:      5,
+		IndexName:          def.Name,
+		QueryMode:          VectorIndexQueryModeQuantizedOnly,
+		QuantizedIndexName: "embedding_u8",
+		Query:              []float32{1, 0, 0},
+		TopK:               5,
 	})
 	if err != nil {
-		t.Fatalf("SearchVector on 0-row collection failed: %v", err)
+		_ = db.Close()
+		t.Fatalf("SearchVectorIndex quantized on 0-row collection failed: %v", err)
 	}
 	if len(res.Results) != 0 {
+		_ = db.Close()
 		t.Fatalf("expected 0 results on empty collection, got %d", len(res.Results))
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Verify reopen + quantized search after 0-row per_granule_alpha rebuild.
+	reopened := openCollectionCommandWALDB(t, dir)
+	defer func() { _ = reopened.Close() }()
+	mgr := NewCollectionManager(reopened)
+	defer func() { _ = mgr.Close() }()
+	reopenedCol, err := mgr.OpenCollection("docs")
+	if err != nil {
+		t.Fatalf("OpenCollection after reopen: %v", err)
+	}
+	reopenStatus, err := reopenedCol.VectorIndexStatus(def.Name)
+	if err != nil {
+		t.Fatalf("VectorIndexStatus after reopen: %v", err)
+	}
+	if !reopenStatus.Loaded || reopenStatus.RebuildNeeded {
+		t.Fatalf("expected loaded 0-row vector index after reopen, got %+v", reopenStatus)
+	}
+	reopenRes, err := reopenedCol.SearchVectorIndex(VectorIndexSearchOptions{
+		IndexName:          def.Name,
+		QueryMode:          VectorIndexQueryModeQuantizedOnly,
+		QuantizedIndexName: "embedding_u8",
+		Query:              []float32{1, 0, 0},
+		TopK:               5,
+	})
+	if err != nil {
+		t.Fatalf("SearchVectorIndex quantized after reopen failed: %v", err)
+	}
+	if len(reopenRes.Results) != 0 {
+		t.Fatalf("expected 0 results after reopen, got %d", len(reopenRes.Results))
 	}
 }

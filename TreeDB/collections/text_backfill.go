@@ -1221,7 +1221,7 @@ func inspectTextV2IndexStorageWithOptions(snap *backenddb.Snapshot, catalog *col
 		if !ok {
 			return stats, errMalformedTextStorage("unknown text-v2 root %q", rootName)
 		}
-		if err := inspectTextV2Root(snap, catalog, def, rootName, family, status, &stats, budget, positionValidation); err != nil {
+		if err := inspectTextV2Root(snap, catalog, def, rootName, family, status, &stats, budget, positionValidation, validatePositions); err != nil {
 			return stats, err
 		}
 	}
@@ -1277,7 +1277,7 @@ func readTextV2StatusAtRoot(snap *backenddb.Snapshot, catalog *collectionCatalog
 	return status, true, err
 }
 
-func inspectTextV2Root(snap *backenddb.Snapshot, catalog *collectionCatalog, def TextIndexDefinition, rootName string, family textV2RootFamily, status textV2IndexStatusValue, stats *TextIndexStorageStats, budget *textV2RewriteBudget, positionValidation *textV2PositionValidation) error {
+func inspectTextV2Root(snap *backenddb.Snapshot, catalog *collectionCatalog, def TextIndexDefinition, rootName string, family textV2RootFamily, status textV2IndexStatusValue, stats *TextIndexStorageStats, budget *textV2RewriteBudget, positionValidation *textV2PositionValidation, validatePositions bool) error {
 	it, err := collectionIteratorAtCatalogRoot(snap, catalog, rootName, nil, nil, false)
 	if errors.Is(err, tree.ErrKeyNotFound) {
 		return errMalformedTextStorage("missing text-v2 root %q", rootName)
@@ -1499,7 +1499,7 @@ func inspectTextV2Root(snap *backenddb.Snapshot, catalog *collectionCatalog, def
 			stats.V2TermStats++
 			stats.StatsEntries++
 		case family == textV2RootFamilyPositions:
-			if positionValidation != nil {
+			if validatePositions {
 				_, term, err := decodeTextV2PositionKey(key)
 				if err != nil {
 					return err

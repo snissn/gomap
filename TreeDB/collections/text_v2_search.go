@@ -455,6 +455,23 @@ func executeTextV2SearchAtSnapshot(
 		response.Results = []TextSearchResult{}
 		return response, nil
 	}
+	return executeTextV2SearchWithContextAtSnapshot(c, snap, catalog, ctx, idx, opts, terms, operator, allowSet, candidateLimit, maxPostingsScanned, resultMode, response)
+}
+
+func executeTextV2SearchWithContextAtSnapshot(
+	c *Collection,
+	snap *backenddb.Snapshot,
+	catalog *collectionCatalog,
+	ctx *textV2SearchContext,
+	idx TextIndexDefinition,
+	opts TextSearchOptions,
+	terms []string,
+	operator TextSearchOperator,
+	allowSet *textV2SearchOrdinalAllowSet,
+	candidateLimit, maxPostingsScanned int,
+	resultMode textSearchResultMode,
+	response TextSearchResponse,
+) (ret TextSearchResponse, err error) {
 	if !opts.textV2DisableBlockMax && operator == TextSearchOperatorOR && len(terms) == 1 {
 		return executeTextV2BlockMaxSearchAtSnapshot(c, snap, catalog, ctx, idx, opts, terms[0], allowSet, candidateLimit, maxPostingsScanned, resultMode, response)
 	}
@@ -815,7 +832,7 @@ func executeTextV2BlockMaxSearchAtSnapshot(
 		textSearchExplainAddFallback(fallback.Explain, "blockmax_single_unsealed_or_overlapping_block")
 		fallbackOpts := opts
 		fallbackOpts.textV2DisableBlockMax = true
-		return executeTextV2SearchAtSnapshot(c, snap, catalog, idx, fallbackOpts, []string{term}, TextSearchOperatorOR, candidateLimit, maxPostingsScanned, resultMode, fallback)
+		return executeTextV2SearchWithContextAtSnapshot(c, snap, catalog, ctx, idx, fallbackOpts, []string{term}, TextSearchOperatorOR, allowSet, candidateLimit, maxPostingsScanned, resultMode, fallback)
 	}
 	cache := textV2SearchBlockCache{allowed: allowSet}
 	top := textV2SearchTopK{limit: opts.TopK, candidates: make([]textV2SearchTopCandidate, 0, opts.TopK)}
@@ -1686,7 +1703,7 @@ func executeTextV2ORBlockMaxSearchAtSnapshot(
 		textSearchExplainAddFallback(fallbackResponse.Explain, "blockmax_or_unsealed_or_overlapping_block")
 		fallbackOpts := opts
 		fallbackOpts.textV2DisableBlockMax = true
-		return executeTextV2SearchAtSnapshot(c, snap, catalog, idx, fallbackOpts, terms, TextSearchOperatorOR, candidateLimit, maxPostingsScanned, resultMode, fallbackResponse)
+		return executeTextV2SearchWithContextAtSnapshot(c, snap, catalog, ctx, idx, fallbackOpts, terms, TextSearchOperatorOR, allowSet, candidateLimit, maxPostingsScanned, resultMode, fallbackResponse)
 	}
 
 	fieldCount := len(ctx.fieldNames)

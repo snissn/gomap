@@ -107,6 +107,9 @@ func validateHybridTextCandidateQuery(query HybridTextQuery) error {
 	if query.MaxPostingsScanned < 0 {
 		return fmt.Errorf("%w: text max_postings_scanned must be non-negative", ErrHybridSearchUnsupported)
 	}
+	if _, err := normalizeTextSearchFuzzyMode(query.Fuzzy); err != nil {
+		return fmt.Errorf("%w: unsupported fuzzy mode %q", ErrHybridSearchUnsupported, query.Fuzzy)
+	}
 	if query.Phrase != nil {
 		if err := validateTextSearchPhraseOptions(TextSearchOptions{
 			Query:     query.Query,

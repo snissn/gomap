@@ -1,5 +1,7 @@
 package collections
 
+import "github.com/snissn/gomap/TreeDB/internal/memtable"
+
 import "strings"
 
 const (
@@ -55,21 +57,38 @@ var englishStemmerExceptions2 = map[string]struct{}{
 // Non-ASCII-alphabetic tokens (such as numeric literals or code tokens like
 // "sha256" / "v2") and words of length <= 2 are returned unchanged.
 func stemEnglish(word string) string {
+	stemmed, _ := stemEnglishAdmitted(word, nil)
+	return stemmed
+}
+
+func stemEnglishAdmitted(word string, admit func(uint64) error) (string, error) {
 	n := len(word)
 	if n <= 2 {
-		return word
+		return word, nil
 	}
 	for i := 0; i < n; i++ {
 		c := word[i]
 		if c < 'a' || c > 'z' {
-			return word
+			return word, nil
 		}
 	}
 	if exc, ok := englishStemmerExceptions1[word]; ok {
-		return exc
+		return exc, nil
 	}
 
-	b := []byte(word)
+	var stackBuf [64]byte
+	var b []byte
+	if n+4 <= len(stackBuf) {
+		b = append(stackBuf[:0], word...)
+	} else {
+		if admit != nil {
+			if err := admit(memtable.COWAllocationCharge(uint64(n + 4))); err != nil {
+				return "", err
+			}
+		}
+		b = make([]byte, n, n+4)
+		copy(b, word)
+	}
 	// Mark consonant 'y' as 'Y'.
 	if b[0] == 'y' {
 		b[0] = 'Y'
@@ -114,7 +133,15 @@ func stemEnglish(word string) string {
 
 	// Post-Step-1a invariant check
 	if _, ok := englishStemmerExceptions2[string(b)]; ok {
-		return string(b)
+		if string(b) == word {
+			return word, nil
+		}
+		if admit != nil {
+			if err := admit(memtable.COWAllocationCharge(uint64(len(b)))); err != nil {
+				return "", err
+			}
+		}
+		return string(b), nil
 	}
 
 	// Step 1b
@@ -191,7 +218,15 @@ func stemEnglish(word string) string {
 			b[i] = 'y'
 		}
 	}
-	return string(b)
+	if string(b) == word {
+		return word, nil
+	}
+	if admit != nil {
+		if err := admit(memtable.COWAllocationCharge(uint64(len(b)))); err != nil {
+			return "", err
+		}
+	}
+	return string(b), nil
 }
 
 func isPorter2Vowel(c byte) bool {
@@ -312,7 +347,6 @@ var porter2Step2Rules = []porter2Rule{
 	{"entli", "ent"},
 	{"izer", "ize"},
 	{"ization", "ize"},
-	{"ational", "ate"},
 	{"ation", "ate"},
 	{"ator", "ate"},
 	{"alism", "al"},

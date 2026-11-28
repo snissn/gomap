@@ -12820,4 +12820,11 @@ func TestVlogGenerationRewriteStageConfirmNoSpinWhenBlockedByHotTargetOrBudget(t
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+	queue, qerr := db.currentVlogGenerationRewriteQueue()
+	if qerr != nil {
+		t.Fatalf("currentVlogGenerationRewriteQueue: %v", qerr)
+	}
+	if len(queue) != 0 {
+		t.Fatalf("expected staged rewrite queue to be emptied when stage cleared below HotTarget, got %v", queue)
+	}
 }

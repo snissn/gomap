@@ -43,7 +43,7 @@ func TestTextV2StorageStatsPositionValidationUsesPostingTableAndDocMapBlockCache
 			t.Fatalf("cached docmap lookup current=%v allocs=%v err=%v", current, allocs, err)
 		}
 		stats := TextIndexStorageStats{Version: TextIndexVersionV2}
-		if err := inspectTextV2Root(snap, catalog, def, collectionTextV2PostingBlocksRootName("docs", "lexical"), textV2RootFamilyPostingBlocks, status, &stats, nil, postings); err != nil {
+		if err := inspectTextV2Root(snap, catalog, def, collectionTextV2PostingBlocksRootName("docs", "lexical"), textV2RootFamilyPostingBlocks, status, &stats, nil, postings, true); err != nil {
 			t.Fatalf("inspect posting root: %v", err)
 		}
 		if got, want := len(postings.postings), 2; got != want {
@@ -56,7 +56,7 @@ func TestTextV2StorageStatsPositionValidationUsesPostingTableAndDocMapBlockCache
 			t.Fatalf("phrase posting entries=%d want %d", got, want)
 		}
 		positionStats := TextIndexStorageStats{Version: TextIndexVersionV2}
-		if err := inspectTextV2Root(snap, catalog, def, collectionTextV2PositionsRootName("docs", "lexical"), textV2RootFamilyPositions, status, &positionStats, nil, postings); err != nil {
+		if err := inspectTextV2Root(snap, catalog, def, collectionTextV2PositionsRootName("docs", "lexical"), textV2RootFamilyPositions, status, &positionStats, nil, postings, true); err != nil {
 			t.Fatalf("inspect positions root: %v", err)
 		}
 		if got, want := positionStats.V2PositionEntries, uint64(2*documents); got != want {
@@ -201,13 +201,13 @@ func TestTextV2StorageStatsEmptyPositionsKeepsDocMapCacheEmpty4560(t *testing.T)
 		}
 		validation := newTextV2PositionValidation()
 		stats := TextIndexStorageStats{Version: TextIndexVersionV2}
-		if err := inspectTextV2Root(snap, catalog, def, collectionTextV2DocMapRootName("docs", "lexical"), textV2RootFamilyDocMap, status, &stats, nil, validation); err != nil {
+		if err := inspectTextV2Root(snap, catalog, def, collectionTextV2DocMapRootName("docs", "lexical"), textV2RootFamilyDocMap, status, &stats, nil, validation, true); err != nil {
 			t.Fatalf("inspect docmap root: %v", err)
 		}
 		if validation.docMap != nil {
 			t.Fatal("docmap cache populated without positions")
 		}
-		if err := inspectTextV2Root(snap, catalog, def, collectionTextV2PositionsRootName("docs", "lexical"), textV2RootFamilyPositions, status, &stats, nil, validation); err != nil {
+		if err := inspectTextV2Root(snap, catalog, def, collectionTextV2PositionsRootName("docs", "lexical"), textV2RootFamilyPositions, status, &stats, nil, validation, true); err != nil {
 			t.Fatalf("inspect positions root: %v", err)
 		}
 		if validation.docMap != nil {

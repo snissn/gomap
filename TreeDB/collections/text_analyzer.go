@@ -209,7 +209,10 @@ func AnalyzeTextToSinkWithOptions(analyzer TextAnalyzer, options *TextAnalyzerOp
 			}
 		}
 		if stemmer == TextStemmerEnglish {
-			sink = textEnglishStemmerSink{sink: sink}
+			if err = admit(memtable.COWAllocationCharge(uint64(unsafe.Sizeof(textEnglishStemmerSink{})))); err != nil {
+				return err
+			}
+			sink = textEnglishStemmerSink{sink: sink, admit: admit}
 		}
 		if len(words) > 0 {
 			if err = admit(memtable.COWAllocationCharge(uint64(unsafe.Sizeof(nativeTextStopFilter{})))); err != nil {
@@ -264,11 +267,16 @@ func (s textStopWordFilterSink) AddTextToken(token TextToken) error {
 }
 
 type textEnglishStemmerSink struct {
-	sink TextTokenSink
+	sink  TextTokenSink
+	admit func(uint64) error
 }
 
 func (s textEnglishStemmerSink) AddTextToken(token TextToken) error {
-	token.Term = stemEnglish(token.Term)
+	stemmed, err := stemEnglishAdmitted(token.Term, s.admit)
+	if err != nil {
+		return err
+	}
+	token.Term = stemmed
 	return s.sink.AddTextToken(token)
 }
 

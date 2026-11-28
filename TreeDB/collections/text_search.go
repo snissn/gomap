@@ -311,6 +311,9 @@ func (c *Collection) searchText(opts TextSearchOptions, resultMode textSearchRes
 	if _, err := normalizeTextSearchOperator(opts.Operator); err != nil {
 		return response, err
 	}
+	if _, err := normalizeTextSearchFuzzyMode(opts.Fuzzy); err != nil {
+		return textSearchFailClosed(response, textSearchFailClosedUnsupported, fmt.Errorf("%w: unsupported fuzzy mode %q", ErrTextIndexUnavailable, opts.Fuzzy))
+	}
 	if c.nativeJSON != nil {
 		return c.searchNativeText(opts, resultMode, nil, response)
 	}
@@ -372,6 +375,9 @@ func (c *Collection) searchTextAtReadView(opts TextSearchOptions, resultMode tex
 	}
 	if _, err := normalizeTextSearchOperator(opts.Operator); err != nil {
 		return response, err
+	}
+	if _, err := normalizeTextSearchFuzzyMode(opts.Fuzzy); err != nil {
+		return textSearchFailClosed(response, textSearchFailClosedUnsupported, fmt.Errorf("%w: unsupported fuzzy mode %q", ErrTextIndexUnavailable, opts.Fuzzy))
 	}
 	if view.nativeRead != nil {
 		read, err := nativeTextViewRead(view)
@@ -447,6 +453,11 @@ func (c *Collection) searchTextAtSnapshot(opts TextSearchOptions, resultMode tex
 			}
 		}
 		return executeTextV2SearchAtSnapshot(c, snap, catalog, idx, opts, terms, operator, candidateLimit, maxPostingsScanned, resultMode, response)
+	}
+	if fuzzyMode, err := normalizeTextSearchFuzzyMode(opts.Fuzzy); err != nil {
+		return textSearchFailClosed(response, textSearchFailClosedUnsupported, fmt.Errorf("%w: unsupported fuzzy mode %q", ErrTextIndexUnavailable, opts.Fuzzy))
+	} else if fuzzyMode != TextSearchFuzzyOff {
+		return textSearchFailClosed(response, textSearchFailClosedUnsupported, fmt.Errorf("%w: fuzzy search requires text-v2 index", ErrTextIndexUnavailable))
 	}
 
 	textSearchExplainSetServingPath(response.Explain, TextSearchExplainPathV1Postings, false)
