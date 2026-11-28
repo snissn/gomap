@@ -338,23 +338,9 @@ func (db *DB) leafGenerationPackLocked(ctx context.Context, opts LeafGenerationP
 		if st := db.State(); st != nil {
 			preSeq = st.CommitSeq
 		}
-		if db.valueLogCompression == ValueLogCompressionBlock {
-			// In explicit block compression mode, respect any already-published
-			// outer_leaf dictionary but skip ad-hoc dict training: K=32 ZSTD block
-			// frames achieve higher compression ratio and faster compaction over
-			// contiguous sorted B+tree leaves without mutating system dict metadata.
-			leafDictID, leafDictBytes, leafDictUseRawPages, err = db.lookupCurrentRewriteLeafDict()
-			if err != nil {
-				return stats, err
-			}
-			if leafDictID == 0 || len(leafDictBytes) == 0 {
-				leafBlockCodec = valuelog.BlockCodecZSTD
-			}
-		} else {
-			leafDictID, leafDictBytes, leafDictUseRawPages, err = db.prepareCurrentRewriteLeafDict()
-			if err != nil {
-				return stats, err
-			}
+		leafDictID, leafDictBytes, leafDictUseRawPages, err = db.prepareCurrentRewriteLeafDict()
+		if err != nil {
+			return stats, err
 		}
 		if opts.OnAfterDictPrepare != nil {
 			if st := db.State(); st != nil && st.CommitSeq != preSeq {

@@ -840,36 +840,6 @@ func (db *DB) prepareCurrentRewriteLeafDict() (id uint64, data []byte, raw bool,
 	return prepareRewriteLeafDictWithAtomicPublish(snap.idx.pager, snap.state, db.valueLogDictCurrentForClass, db.valueLogDictLeafPayloadMode, db.valueLogDictLookup, db.valueLogDictPut, db.valueLogDictSetCurrentForClass, db.valueLogDictSetLeafPayloadMode, db.valueLogDictPublishRewriteLeaf, compression.TrainConfig{})
 }
 
-// lookupCurrentRewriteLeafDict resolves an already-published outer_leaf
-// dictionary in O(1) without scanning value-log segments or training a new
-// dictionary. Block-mode leaf generation packing uses this so explicitly
-// configured outer_leaf dicts are respected while default block-mode packs use
-// K=32 ZSTD block frames without ReadAt segment scans or value_vlog dict fallback.
-func (db *DB) lookupCurrentRewriteLeafDict() (id uint64, data []byte, raw bool, retErr error) {
-	if db == nil || db.valueLogDictCurrentForClass == nil || db.valueLogDictLookup == nil {
-		return 0, nil, false, nil
-	}
-	dictID, err := db.valueLogDictCurrentForClass(context.Background(), "outer_leaf")
-	if err != nil || dictID == 0 {
-		return 0, nil, false, err
-	}
-	dictBytes, err := db.valueLogDictLookup(dictID)
-	if err != nil {
-		if errors.Is(err, valuelog.ErrMissingDict) {
-			return 0, nil, false, nil
-		}
-		return 0, nil, false, err
-	}
-	if len(dictBytes) == 0 {
-		return 0, nil, false, nil
-	}
-	useRawPages, err := resolveRewriteLeafDictUseRawPages(db.valueLogDictLeafPayloadMode, dictID, false)
-	if err != nil {
-		return 0, nil, false, err
-	}
-	return dictID, dictBytes, useRawPages, nil
-}
-
 func hasRewriteSourceSelection(opts ValueLogRewriteOnlineOptions) bool {
 	if len(opts.SourceFileIDs) > 0 {
 		return true
@@ -5022,6 +4992,7 @@ func (w *rewriteWriter) rotateLeafCaptureWith(capture rewriteLeafRotationCapture
 			leafCodec = w.blockCodec
 		}
 		writer.SetBlockCompression(leafCodec, w.blockCompression)
+		writer.SetDictFrameEncoderOptions(zstd.SpeedDefault, true)
 		writer.SetKeepPolicy(w.keepIoNsPerByte, w.keepEncodeNsRaw, w.keepSafetyMargin)
 		w.leafW = writer
 		w.leafSeq = nextSeq
@@ -5052,6 +5023,7 @@ func (w *rewriteWriter) rotateLeafCaptureWith(capture rewriteLeafRotationCapture
 		leafCodec = w.blockCodec
 	}
 	w.leafW.SetBlockCompression(leafCodec, w.blockCompression)
+	w.leafW.SetDictFrameEncoderOptions(zstd.SpeedDefault, true)
 	w.leafW.SetKeepPolicy(w.keepIoNsPerByte, w.keepEncodeNsRaw, w.keepSafetyMargin)
 	w.leafSeq = nextSeq
 	if err := w.noteCreatedSegment(path, fileID, w.leafW); err != nil {

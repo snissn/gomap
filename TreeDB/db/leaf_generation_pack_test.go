@@ -728,9 +728,19 @@ func TestLeafGenerationPack_UsesOuterLeafDict(t *testing.T) {
 	}
 }
 
-func TestLeafGenerationPack_BlockModeDefaultsToZSTDK32(t *testing.T) {
+func TestLeafGenerationPack_DefaultsToK32WithLeafDict(t *testing.T) {
 	requireLeafGenerationPackPromotionSupport(t)
 	dir := t.TempDir()
+	samples := make([][]byte, 16)
+	for i := range samples {
+		samples[i] = bytes.Repeat([]byte("zstd-pack-leaf-dict-0123456789abcdef"), 128)
+		samples[i][0] = byte(i)
+	}
+	dictBytes, err := buildRewriteLeafDict(samples, 4096)
+	if err != nil || len(dictBytes) == 0 {
+		t.Fatalf("buildRewriteLeafDict: len=%d err=%v", len(dictBytes), err)
+	}
+	const publishedDictID = uint64(7)
 	opts := Options{
 		Dir:                        dir,
 		Durability:                 DurabilityWALOffRelaxed,
@@ -742,12 +752,16 @@ func TestLeafGenerationPack_BlockModeDefaultsToZSTDK32(t *testing.T) {
 		ValueLog: ValueLogOptions{
 			Compression: ValueLogCompressionBlock,
 			BlockCodec:  ValueLogBlockLZ4,
-			// Wire dict callbacks (matching treedb.Open) with no outer_leaf dict published
-			// to verify block-mode pack stays O(1) and uses BlockCodecZSTD without training.
 			DictLookup: func(id uint64) ([]byte, error) {
+				if id == publishedDictID {
+					return dictBytes, nil
+				}
 				return nil, valuelog.ErrMissingDict
 			},
-			DictCurrentForClass: func(_ context.Context, _ string) (uint64, error) {
+			DictCurrentForClass: func(_ context.Context, class string) (uint64, error) {
+				if class == "outer_leaf" {
+					return publishedDictID, nil
+				}
 				return 0, nil
 			},
 		},
@@ -790,45 +804,18 @@ func TestLeafGenerationPack_BlockModeDefaultsToZSTDK32(t *testing.T) {
 		t.Fatalf("MaxLeafFrameK=%d want 9..%d", stats.MaxLeafFrameK, leafGenerationPackDefaultLeafFrameK)
 	}
 	header := readFirstLeafGenerationFrameHeader(t, dir, stats.CreatedFileIDs[0])
-	if header.DictID != 0 {
-		t.Fatalf("expected block-mode ZSTD pack without ad-hoc dict, got dictID=%d", header.DictID)
+	if header.DictID != publishedDictID {
+		t.Fatalf("expected packed leaf frame to use published outer_leaf dict %d, got dictID=%d", publishedDictID, header.DictID)
 	}
 	if int(header.K) <= 8 || int(header.K) > leafGenerationPackDefaultLeafFrameK {
 		t.Fatalf("on-disk packed leaf frame K=%d want 9..%d", header.K, leafGenerationPackDefaultLeafFrameK)
 	}
-	if got := valuelog.BlockCodec(header.Reserved); got != valuelog.BlockCodecZSTD {
-		t.Fatalf("packed leaf frame codec=%v want %v", got, valuelog.BlockCodecZSTD)
-	}
-}
-
-func TestLookupCurrentRewriteLeafDictPropagatesErrors(t *testing.T) {
-	// Missing dictionary falls back cleanly to (0, nil, false, nil).
-	dMissing := &DB{
-		valueLogDictCurrentForClass: func(_ context.Context, class string) (uint64, error) {
-			if class == "outer_leaf" {
-				return 42, nil
-			}
-			return 0, nil
-		},
-		valueLogDictLookup: func(id uint64) ([]byte, error) {
-			return nil, fmt.Errorf("dict %d: %w", id, valuelog.ErrMissingDict)
-		},
-	}
-	id, data, raw, err := dMissing.lookupCurrentRewriteLeafDict()
-	if err != nil || id != 0 || len(data) != 0 || raw {
-		t.Fatalf("missing dict: got id=%d len=%d raw=%v err=%v, want zero/nil", id, len(data), raw, err)
-	}
-
-	// Non-missing lookup errors (e.g. I/O or corruption) must propagate fail-closed.
-	wantErr := errors.New("injected dict store corruption")
-	dErr := &DB{
-		valueLogDictCurrentForClass: dMissing.valueLogDictCurrentForClass,
-		valueLogDictLookup: func(uint64) ([]byte, error) {
-			return nil, wantErr
-		},
-	}
-	if _, _, _, err := dErr.lookupCurrentRewriteLeafDict(); !errors.Is(err, wantErr) {
-		t.Fatalf("lookup error: got %v want %v", err, wantErr)
+	// Verify post-pack readback from the packed K=32 dict-compressed leaf generation.
+	for _, k := range []string{"zstd-pack-000000", "zstd-pack-002048", "zstd-pack-live-000000"} {
+		val, err := db.Get([]byte(k))
+		if err != nil || len(val) == 0 {
+			t.Fatalf("post-pack Get(%q): len=%d err=%v", k, len(val), err)
+		}
 	}
 }
 

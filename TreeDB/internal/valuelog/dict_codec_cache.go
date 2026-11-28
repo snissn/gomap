@@ -75,6 +75,7 @@ func (c *dictCodecCache) getOrAdd(dictID uint64, dict []byte, level zstd.Encoder
 	enc0, err := zstd.NewWriter(nil,
 		zstd.WithEncoderDict(dictCopy),
 		zstd.WithEncoderLevel(level),
+		zstd.WithWindowSize(1<<20),
 		zstd.WithEncoderConcurrency(1),
 		zstd.WithEncoderCRC(false),
 		// Trade ratio for throughput: dict-compressed payload streams tend to be
@@ -94,6 +95,7 @@ func (c *dictCodecCache) getOrAdd(dictID uint64, dict []byte, level zstd.Encoder
 			enc, _ := zstd.NewWriter(nil,
 				zstd.WithEncoderDict(dictCopy),
 				zstd.WithEncoderLevel(level),
+				zstd.WithWindowSize(1<<20),
 				zstd.WithEncoderConcurrency(1),
 				zstd.WithEncoderCRC(false),
 				zstd.WithNoEntropyCompression(noEntropy),
