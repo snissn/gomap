@@ -22778,8 +22778,11 @@ func (db *DB) maybeRunVlogGenerationMaintenanceWithOptions(runGC bool, opts vlog
 		}
 		// If a deferred confirmation/age wake became due while this pass held the
 		// scheduler active, requeue it immediately on exit instead of relying on
-		// the original retry goroutine to still be alive.
-		if !parkedForCheckpoint {
+		// the original retry goroutine to still be alive. Never synchronously
+		// self-retrigger a stage-confirm pass that made no rewrite progress, or
+		// a still-pending stage blocked by hot-target/backoff/min-interval can
+		// spin at 100% CPU without sleeping (snissn/gomap#5942).
+		if !parkedForCheckpoint && !(vlogGenerationIsStageConfirmSource(opts) && !rewritePass) {
 			db.scheduleDueVlogGenerationDeferredMaintenance(opts.automatic)
 			db.schedulePendingVlogGenerationRewriteQueue()
 			db.schedulePendingVlogGenerationCheckpointKick()
@@ -23080,6 +23083,9 @@ func (db *DB) maybeRunVlogGenerationMaintenanceWithOptions(runGC bool, opts vlog
 		// of data; early on this is almost always pure inserts with no stale
 		// bytes, and planning would just scan the tree.
 		if db.valueLogGenerationHotTarget > 0 && totalBytes < db.valueLogGenerationHotTarget && !ageBlockedRetryDue {
+			if stagePending && vlogGenerationIsStageConfirmSource(opts) {
+				_ = db.clearVlogGenerationRewriteStage()
+			}
 			goto planned
 		}
 		maxSourceBytes := db.vlogGenerationRewriteBudgetTokensBytes.Load()
@@ -23102,6 +23108,9 @@ func (db *DB) maybeRunVlogGenerationMaintenanceWithOptions(runGC bool, opts vlog
 		minStaleRatio := db.vlogGenerationRewriteMinStaleRatioForStaleRatioTrigger(totalBytes)
 		if minStaleRatio <= 0 {
 			cancel()
+			if stagePending && vlogGenerationIsStageConfirmSource(opts) {
+				_ = db.clearVlogGenerationRewriteStage()
+			}
 			goto planned
 		}
 		planOpts := backenddb.ValueLogRewriteOnlineOptions{
@@ -23189,6 +23198,8 @@ func (db *DB) maybeRunVlogGenerationMaintenanceWithOptions(runGC bool, opts vlog
 					}
 					rewriteChunkPlan = chunkPlan
 					haveRewriteChunkPlan = true
+				} else if stagePending && vlogGenerationIsStageConfirmSource(opts) {
+					_ = db.clearVlogGenerationRewriteStage()
 				}
 			} else if shouldDeferVlogGenerationRewriteChunkPlanForAge(chunkPlan) {
 				if stagePending {
@@ -23284,6 +23295,8 @@ func (db *DB) maybeRunVlogGenerationMaintenanceWithOptions(runGC bool, opts vlog
 					}
 					rewritePlan = plan
 					haveRewritePlan = true
+				} else if stagePending && vlogGenerationIsStageConfirmSource(opts) {
+					_ = db.clearVlogGenerationRewriteStage()
 				}
 			} else if shouldDeferVlogGenerationRewritePlanForAge(plan, planOpts.MinSegmentAge) {
 				if stagePending {

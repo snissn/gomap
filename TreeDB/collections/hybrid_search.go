@@ -132,6 +132,7 @@ const (
 type HybridTextQuery struct {
 	IndexName          string                 `json:"index_name"`
 	Query              string                 `json:"query"`
+	Fuzzy              TextSearchFuzzyMode    `json:"fuzzy,omitempty"`
 	Phrase             *TextSearchPhraseQuery `json:"phrase,omitempty"`
 	QueryMode          TextSearchQueryMode    `json:"query_mode,omitempty"`
 	Operator           TextSearchOperator     `json:"operator,omitempty"`

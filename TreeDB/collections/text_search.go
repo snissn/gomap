@@ -36,7 +36,7 @@ const (
 
 const (
 	textSearchMaxPhraseSlop  = 16
-	textSearchMaxPhraseTerms = 16
+	textSearchMaxPhraseTerms = 32
 )
 
 const (
@@ -81,6 +81,9 @@ type TextSearchOptions struct {
 	IndexName string
 	Query     string
 	QueryMode TextSearchQueryMode
+	// Fuzzy enables bounded lexicon-B-tree Damerau-Levenshtein query expansion
+	// on text-v2 indexes (automatically disabled when Phrase is set).
+	Fuzzy TextSearchFuzzyMode
 	// Phrase is a structured phrase/proximity query. It is intentionally separate
 	// from Query to avoid introducing a broad text query DSL.
 	Phrase   *TextSearchPhraseQuery

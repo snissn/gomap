@@ -347,6 +347,14 @@ func (c *Collection) loadCurrentCatalogForAcceptedTextIndexMutation() (*collecti
 // maintenance/accounting/benchmark use; serving health paths should prefer the
 // lightweight TextIndexStatus.
 func (c *Collection) TextIndexStorageStats(indexName string) (TextIndexStorageStats, error) {
+	return c.textIndexStorageStatsWithOptions(indexName, true)
+}
+
+func (c *Collection) textIndexStorageStatsForMaintenance(indexName string) (TextIndexStorageStats, error) {
+	return c.textIndexStorageStatsWithOptions(indexName, false)
+}
+
+func (c *Collection) textIndexStorageStatsWithOptions(indexName string, validatePositions bool) (TextIndexStorageStats, error) {
 	var stats TextIndexStorageStats
 	if err := ValidateIndexName(indexName); err != nil {
 		return stats, err
@@ -375,6 +383,9 @@ func (c *Collection) TextIndexStorageStats(indexName string) (TextIndexStorageSt
 	def, ok := findTextIndex(catalog.meta.TextIndexes, indexName)
 	if !ok {
 		return stats, ErrIndexNotFound
+	}
+	if def.Version == TextIndexVersionV2 {
+		return inspectTextV2IndexStorageWithOptions(snap, catalog, def, nil, validatePositions)
 	}
 	return inspectTextIndexStorage(snap, catalog, def)
 }

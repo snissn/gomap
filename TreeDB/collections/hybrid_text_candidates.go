@@ -57,6 +57,7 @@ func (c *Collection) searchHybridTextCandidatesWithScanBudgetAtReadView(query Hy
 	textOpts := TextSearchOptions{
 		IndexName:          query.IndexName,
 		Query:              query.Query,
+		Fuzzy:              query.Fuzzy,
 		Phrase:             query.Phrase,
 		QueryMode:          query.QueryMode,
 		Operator:           query.Operator,

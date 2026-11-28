@@ -365,7 +365,7 @@ func prepareColumnVectorGraphQuantizedAssetWithStableAuthority(assetRootDir, col
 		return nil, err
 	}
 	out := []columnVectorGraphPreparedQuantizedAsset{prepared}
-	if q.Codec == QuantizedVectorCodecScalarU8 && !scalarU8CalibrationIsLegacy(q) {
+	if q.Codec == QuantizedVectorCodecScalarU8 && !scalarU8CalibrationIsLegacy(q) && len(rows) > 0 {
 		alphaPartID := nextColumnVectorGraphPartIDAfter(partID, prepared.Ref.PartID)
 		alphaPayload, alphaCfg, err := prepareColumnVectorGraphScalarU8AlphaPayload(collection, base, def, q, alphaPartID, alphaMetadata)
 		if err != nil {
@@ -1354,7 +1354,7 @@ func columnVectorGraphQuantizedAssetSetsByName(state columnVectorIndexStateSnaps
 }
 
 func columnVectorGraphQuantizedStateAssetIDSetMatches(def VectorIndexDefinition, state columnVectorIndexStateSnapshot) bool {
-	expected := columnVectorGraphQuantizedExpectedStateAssetIDs(def)
+	expected := columnVectorGraphQuantizedExpectedStateAssetIDsForRows(def, state.RowCount)
 	seen := make(map[string]struct{}, len(expected))
 	for _, asset := range state.Assets {
 		if asset.Role != columnVectorIndexStateAssetRoleQuantizedCodes && asset.Role != columnVectorIndexStateAssetRoleQuantizedAlpha {
@@ -1373,11 +1373,17 @@ func columnVectorGraphQuantizedStateAssetIDSetMatches(def VectorIndexDefinition,
 }
 
 func columnVectorGraphQuantizedExpectedStateAssetIDs(def VectorIndexDefinition) map[string]QuantizedVectorIndexDefinition {
+	return columnVectorGraphQuantizedExpectedStateAssetIDsForRows(def, 1)
+}
+
+func columnVectorGraphQuantizedExpectedStateAssetIDsForRows(def VectorIndexDefinition, rowCount int) map[string]QuantizedVectorIndexDefinition {
 	expected := make(map[string]QuantizedVectorIndexDefinition, len(def.QuantizedIndexes)*2)
 	for _, q := range def.QuantizedIndexes {
 		expected[columnVectorIndexStateAssetRoleQuantizedCodes+"\x00"+columnVectorGraphQuantizedCodesAssetID(q)] = q
-		if alphaID := columnVectorGraphScalarU8AlphaAssetID(q); alphaID != "" {
-			expected[columnVectorIndexStateAssetRoleQuantizedAlpha+"\x00"+alphaID] = q
+		if rowCount > 0 {
+			if alphaID := columnVectorGraphScalarU8AlphaAssetID(q); alphaID != "" {
+				expected[columnVectorIndexStateAssetRoleQuantizedAlpha+"\x00"+alphaID] = q
+			}
 		}
 	}
 	return expected
@@ -1400,7 +1406,7 @@ func columnVectorGraphQuantizedDefinitionForStateAsset(def VectorIndexDefinition
 }
 
 func validateColumnVectorGraphQuantizedStateAssets(collection string, cfg ColumnStoreConfig, def VectorIndexDefinition, state columnVectorIndexStateSnapshot) error {
-	expected := columnVectorGraphQuantizedExpectedStateAssetIDs(def)
+	expected := columnVectorGraphQuantizedExpectedStateAssetIDsForRows(def, state.RowCount)
 	seen := make(map[string]struct{}, len(expected))
 	for _, asset := range state.Assets {
 		if asset.Role != columnVectorIndexStateAssetRoleQuantizedCodes && asset.Role != columnVectorIndexStateAssetRoleQuantizedAlpha {
@@ -1642,7 +1648,7 @@ func validateColumnVectorGraphQuantizedAssetSetLoadInputs(rootDir, collection st
 	if err := validateColumnVectorGraphQuantizedOneAssetLoadInput(rootDir, collection, cfg, def, graph, q, assets.Codes, columnVectorIndexStateAssetRoleQuantizedCodes, graph.RowCount, requireAvailable); err != nil {
 		return err
 	}
-	if q.Codec == QuantizedVectorCodecScalarU8 && !scalarU8CalibrationIsLegacy(q) {
+	if q.Codec == QuantizedVectorCodecScalarU8 && !scalarU8CalibrationIsLegacy(q) && graph.RowCount > 0 {
 		if !assets.HasAlpha {
 			return fmt.Errorf("%w: quantized asset %q scalar_u8 alpha metadata is missing", errColumnVectorGraphQuantizedAssetMissing, q.Name)
 		}
@@ -1755,7 +1761,7 @@ func prepareColumnVectorGraphQuantizedAssetFromImages(def VectorIndexDefinition,
 			OrdinalOrder:     schema.OrdinalOrder,
 			Codec:            schema.Codec,
 			BaseGraph:        schema.BaseGraph,
-			RequiredRoles:    columnVectorGraphQuantizedRequiredRoles(q),
+			RequiredRoles:    columnVectorGraphQuantizedRequiredRolesForRows(q, schema.RowCount),
 		},
 		Parts: parts,
 	})
@@ -1939,11 +1945,15 @@ func readColumnVectorGraphQuantizedAssetResourceBytesWithSourceAccess(ctx contex
 }
 
 func columnVectorGraphQuantizedRequiredRoles(q QuantizedVectorIndexDefinition) []quantizedasset.Role {
+	return columnVectorGraphQuantizedRequiredRolesForRows(q, 1)
+}
+
+func columnVectorGraphQuantizedRequiredRolesForRows(q QuantizedVectorIndexDefinition, rowCount int) []quantizedasset.Role {
 	switch q.Codec {
 	case brq.CodecName, rabitq.CodecName:
 		return []quantizedasset.Role{quantizedasset.RolePackedCodes, quantizedasset.RoleCodeCount, quantizedasset.RoleQuantizedDotProductInv}
 	case QuantizedVectorCodecScalarU8:
-		if !scalarU8CalibrationIsLegacy(q) {
+		if !scalarU8CalibrationIsLegacy(q) && rowCount > 0 {
 			return []quantizedasset.Role{quantizedasset.RoleCodes, quantizedasset.RoleScalarU8Alpha, quantizedasset.RoleGranuleRowCount}
 		}
 		return []quantizedasset.Role{quantizedasset.RoleCodes}
@@ -2021,6 +2031,9 @@ func columnVectorGraphScalarU8AlphaLookupFromPrepared(q QuantizedVectorIndexDefi
 	}
 	if prepared == nil {
 		return nil, errors.New("prepared asset is nil")
+	}
+	if prepared.Rows() == 0 {
+		return &columnVectorGraphScalarU8AlphaLookup{rows: 0, granules: 0, firstRows: []int{0}}, nil
 	}
 	alphaRows, ok := prepared.RoleRows(quantizedasset.RoleScalarU8Alpha)
 	if !ok {
@@ -2197,7 +2210,7 @@ func columnVectorGraphQuantizedAssetSchemaFromAssets(def VectorIndexDefinition, 
 			AssetBytes:       asset.AssetBytes,
 			Ref:              ref,
 		}}
-		if !scalarU8CalibrationIsLegacy(q) {
+		if !scalarU8CalibrationIsLegacy(q) && graph.RowCount > 0 {
 			if !assets.HasAlpha {
 				return quantizedasset.SchemaDescriptor{}, fmt.Errorf("scalar_u8 alpha asset is required")
 			}
