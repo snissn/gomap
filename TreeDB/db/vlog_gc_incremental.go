@@ -1350,6 +1350,16 @@ type ValueLogSealedDebtStats struct {
 	RefTrackerValid            bool
 }
 
+// ValueLogPointerDecrements returns the cumulative count of value-log pointer
+// decrements (and tracker invalidations/replacements) observed by this DB in
+// O(1) without locks or allocations.
+func (db *DB) ValueLogPointerDecrements() uint64 {
+	if db == nil || db.valueLogRefTracker == nil {
+		return 0
+	}
+	return db.valueLogRefTracker.decrements.Load()
+}
+
 // ValueLogSealedDebt inspects the currently registered ordinary value-log
 // segments and incremental ref tracker in O(segments) with no tree or disk scan.
 func (db *DB) ValueLogSealedDebt() ValueLogSealedDebtStats {

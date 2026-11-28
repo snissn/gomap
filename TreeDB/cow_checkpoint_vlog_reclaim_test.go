@@ -198,6 +198,7 @@ func TestPrivateCOWCheckpointConcurrentWritersPreserveValueLogPointers(t *testin
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		defer stop.Store(true)
 		for round := 1; !stop.Load() && round <= 20; round++ {
 			b := db.NewBatch()
 			for i := 0; i < numKeys; i++ {
