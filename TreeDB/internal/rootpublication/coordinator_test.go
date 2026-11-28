@@ -237,6 +237,94 @@ func TestReachabilityEpochInvalidatesOnEnqueueAndDurablePublish(t *testing.T) {
 	}
 }
 
+func TestCoordinatorWaitForInFlightDurableFrontier(t *testing.T) {
+	calls := make(chan *PreparedRootCandidate, 1)
+	release := make(chan struct{})
+	clock := NewFakeClock(time.Unix(100, 0))
+	c, err := New(Options{
+		Clock: clock,
+		Publisher: PublisherFunc(func(ctx context.Context, candidate *PreparedRootCandidate) PublishResult {
+			calls <- candidate
+			select {
+			case <-release:
+				return PublishResult{Outcome: PublishSucceeded}
+			case <-ctx.Done():
+				return PublishResult{Outcome: PublishRetryableFailure, Err: ctx.Err()}
+			}
+		}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stopClean(t, c)
+
+	if err := c.Enqueue(context.Background(), candidate(t, 1, 1)); err != nil {
+		t.Fatal(err)
+	}
+	// No publication attempt is in flight yet: must return immediately without
+	// scheduling or triggering Publish.
+	if err := c.WaitForInFlightDurableFrontier(context.Background(), 1); err != nil {
+		t.Fatalf("idle WaitForInFlightDurableFrontier=%v", err)
+	}
+	if stats := c.Stats(); stats.PublishCalls != 0 || stats.DurableCommitSeq != 0 {
+		t.Fatalf("idle wait triggered publication: %+v", stats)
+	}
+
+	// Start an in-flight publication via WaitThrough and pause inside Publish.
+	waitThroughDone := make(chan error, 1)
+	go func() { waitThroughDone <- c.WaitThrough(context.Background(), 1) }()
+	waitForCall(t, calls)
+
+	// Context cancellation must unblock immediately while Publish is still in flight.
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	cancelDone := make(chan error, 1)
+	go func() { cancelDone <- c.WaitForInFlightDurableFrontier(cancelCtx, 1) }()
+	cancel()
+	select {
+	case err := <-cancelDone:
+		if !errors.Is(err, context.Canceled) {
+			close(release)
+			<-waitThroughDone
+			t.Fatalf("canceled WaitForInFlightDurableFrontier=%v want context.Canceled", err)
+		}
+	case <-time.After(time.Second):
+		close(release)
+		<-waitThroughDone
+		t.Fatal("WaitForInFlightDurableFrontier did not honor context cancellation")
+	}
+
+	// Waiting with an active context blocks until Publish finishes reporting.
+	inFlightDone := make(chan error, 1)
+	go func() { inFlightDone <- c.WaitForInFlightDurableFrontier(context.Background(), 1) }()
+	select {
+	case err := <-inFlightDone:
+		close(release)
+		<-waitThroughDone
+		t.Fatalf("WaitForInFlightDurableFrontier returned before Publish completed: %v", err)
+	case <-time.After(15 * time.Millisecond):
+	}
+
+	close(release)
+	if err := <-waitThroughDone; err != nil {
+		t.Fatalf("WaitThrough: %v", err)
+	}
+	select {
+	case err := <-inFlightDone:
+		if err != nil {
+			t.Fatalf("WaitForInFlightDurableFrontier after completion: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("WaitForInFlightDurableFrontier did not wake after completion")
+	}
+	if got := c.Stats().DurableCommitSeq; got != 1 {
+		t.Fatalf("DurableCommitSeq=%d want 1", got)
+	}
+	// Already satisfied frontier returns immediately.
+	if err := c.WaitForInFlightDurableFrontier(context.Background(), 1); err != nil {
+		t.Fatalf("already-satisfied WaitForInFlightDurableFrontier=%v", err)
+	}
+}
+
 func TestReachabilityEpochSurvivesRetryableFailure(t *testing.T) {
 	want := errors.New("pre-meta retry")
 	c, err := New(Options{Publisher: PublisherFunc(func(context.Context, *PreparedRootCandidate) PublishResult {

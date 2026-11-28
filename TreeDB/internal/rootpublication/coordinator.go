@@ -440,6 +440,37 @@ func (c *Coordinator) RevalidateReachability(epoch uint64) error {
 	return nil
 }
 
+// WaitForInFlightDurableFrontier waits for an already-in-flight publication
+// attempt to finish reporting its durable frontier through targetCommitSeq.
+// It never schedules or triggers a new publication and returns immediately when
+// c.durable already covers targetCommitSeq or no publication attempt is active.
+func (c *Coordinator) WaitForInFlightDurableFrontier(ctx context.Context, targetCommitSeq uint64) error {
+	if c == nil || targetCommitSeq == 0 {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	for {
+		c.mu.Lock()
+		if err := c.terminalErrorLocked(); err != nil {
+			c.mu.Unlock()
+			return err
+		}
+		if c.durable.commitSeq >= targetCommitSeq || (!c.publishing && c.activeDispatch == 0) {
+			c.mu.Unlock()
+			return nil
+		}
+		changed := c.changed
+		c.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-changed:
+		}
+	}
+}
+
 func (c *Coordinator) preflightDurableRootLocked(candidate *PreparedRootCandidate) error {
 	group := candidate.durableRootGroup()
 	if len(group.members) == 0 {

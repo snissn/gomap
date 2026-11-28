@@ -213,7 +213,7 @@ func (db *DB) captureRecoverableRootSetWithMaintenanceLockHeldMode(ctx context.C
 			}
 			return nil, err
 		}
-		capability, retry, err := db.tryCaptureRecoverableRootSet(stable)
+		capability, retry, waitCoordinator, waitDurableSeq, err := db.tryCaptureRecoverableRootSetWithWaitHint(stable)
 		if err != nil {
 			if closeErr := stable.Close(); closeErr != nil {
 				db.retainOriginalCleanupError(closeErr)
@@ -224,6 +224,16 @@ func (db *DB) captureRecoverableRootSetWithMaintenanceLockHeldMode(ctx context.C
 		if !retry {
 			return capability, nil
 		}
+		if waitCoordinator != nil && waitDurableSeq != 0 && attempt+1 < recoverableRootSetCaptureAttempts {
+			if waitErr := waitCoordinator.WaitForInFlightDurableFrontier(ctx, waitDurableSeq); waitErr != nil {
+				waitErr = publicRootPublicationErrorV1(waitErr)
+				if closeErr := stable.Close(); closeErr != nil {
+					db.retainOriginalCleanupError(closeErr)
+					return nil, errors.Join(waitErr, closeErr)
+				}
+				return nil, waitErr
+			}
+		}
 	}
 	if closeErr := stable.Close(); closeErr != nil {
 		db.retainOriginalCleanupError(closeErr)
@@ -233,15 +243,20 @@ func (db *DB) captureRecoverableRootSetWithMaintenanceLockHeldMode(ctx context.C
 }
 
 func (db *DB) tryCaptureRecoverableRootSet(stable *Snapshot) (capability *RecoverableRootSet, retry bool, resultErr error) {
+	capability, retry, _, _, resultErr = db.tryCaptureRecoverableRootSetWithWaitHint(stable)
+	return capability, retry, resultErr
+}
+
+func (db *DB) tryCaptureRecoverableRootSetWithWaitHint(stable *Snapshot) (capability *RecoverableRootSet, retry bool, waitCoordinator *rootpublication.Coordinator, waitDurableSeq uint64, resultErr error) {
 	metadata := db.valueLogIdentityPins.MetadataOwner()
 	charge := retainedalloc.AllocationCharge(uint64(unsafe.Sizeof(RecoverableRootSet{})))
 	if err := metadata.AddPending(charge); err != nil {
-		return nil, false, err
+		return nil, false, nil, 0, err
 	}
 	custody, err := rootpublication.NewOriginalCleanupCustody(db.valueLogIdentityPins, metadata)
 	if err != nil {
 		metadata.RemovePending(charge)
-		return nil, false, err
+		return nil, false, nil, 0, err
 	}
 	set := &RecoverableRootSet{db: db, metadata: metadata, metadataCharge: charge, custody: custody,
 		identityPinRegistry: db.valueLogIdentityPins, identityPins: rootpublication.NewIdentityCapacityTable[recoverableIdentityPin](metadata)}
@@ -254,6 +269,8 @@ func (db *DB) tryCaptureRecoverableRootSet(stable *Snapshot) (capability *Recove
 			resultErr = errors.Join(resultErr, cleanupErr)
 			if cleanupErr != nil {
 				retry = false
+				waitCoordinator = nil
+				waitDurableSeq = 0
 			}
 		}
 	}()
@@ -264,7 +281,7 @@ func (db *DB) tryCaptureRecoverableRootSet(stable *Snapshot) (capability *Recove
 		rootResourceIndex, identityErr = rootpublication.StableIdentityFromFile(file)
 		return identityErr
 	}); err != nil {
-		return nil, false, err
+		return nil, false, nil, 0, err
 	}
 	var coordinator *rootpublication.Coordinator
 	if db.rootPublication != nil {
@@ -274,7 +291,7 @@ func (db *DB) tryCaptureRecoverableRootSet(stable *Snapshot) (capability *Recove
 	if coordinator != nil {
 		coordinatorView, err = coordinator.CaptureReachability()
 		if err != nil {
-			return nil, false, publicRootPublicationErrorV1(err)
+			return nil, false, nil, 0, publicRootPublicationErrorV1(err)
 		}
 	}
 	if coordinatorView.Resources != nil {
@@ -286,7 +303,7 @@ func (db *DB) tryCaptureRecoverableRootSet(stable *Snapshot) (capability *Recove
 	if db.rootPublication != nil {
 		visibleResources, err = db.rootPublication.cloneVisibleResources()
 		if err != nil {
-			return nil, false, err
+			return nil, false, nil, 0, err
 		}
 	}
 	if visibleResources != nil {
@@ -312,7 +329,7 @@ func (db *DB) tryCaptureRecoverableRootSet(stable *Snapshot) (capability *Recove
 	if err := capacityErr; err != nil {
 		db.rootReuseMu.RUnlock()
 		db.durablePublishMu.Unlock()
-		return nil, false, err
+		return nil, false, nil, 0, err
 	}
 	set.metadataCharge += ambiguousCharge
 	durable := db.recoverableDurableBasisLocked()
@@ -399,13 +416,13 @@ func (db *DB) tryCaptureRecoverableRootSet(stable *Snapshot) (capability *Recove
 	db.durablePublishMu.Unlock()
 	if cloneErr != nil {
 		db.rootReuseMu.RUnlock()
-		return nil, false, cloneErr
+		return nil, false, nil, 0, cloneErr
 	}
 
 	state, ok := db.StateToken()
 	if !ok || stable.idx != db.idx.Load() {
 		db.rootReuseMu.RUnlock()
-		return nil, true, nil
+		return nil, true, nil, 0, nil
 	}
 	rootCapacity, rootCapacityErr := checkedRetainedCapacity(9, len(coordinatorView.Pending), len(durable.ambiguous))
 	var rootCharge uint64
@@ -417,7 +434,7 @@ func (db *DB) tryCaptureRecoverableRootSet(stable *Snapshot) (capability *Recove
 	}
 	if err := rootCapacityErr; err != nil {
 		db.rootReuseMu.RUnlock()
-		return nil, false, err
+		return nil, false, nil, 0, err
 	}
 	set.metadataCharge += rootCharge
 	roots := recoverableRootsForBasisInto(make([]RecoverableRoot, 0, rootCapacity), state, durable, coordinatorView)
@@ -436,7 +453,7 @@ func (db *DB) tryCaptureRecoverableRootSet(stable *Snapshot) (capability *Recove
 	oldestRegistryID, _, registerErr := stable.idx.registry.RegisterWithHint(oldest, -1)
 	if registerErr != nil {
 		db.rootReuseMu.RUnlock()
-		return nil, false, registerErr
+		return nil, false, nil, 0, registerErr
 	}
 	systemRootEpoch := db.systemRootPublishEpoch.Load()
 	db.rootReuseMu.RUnlock()
@@ -445,23 +462,36 @@ func (db *DB) tryCaptureRecoverableRootSet(stable *Snapshot) (capability *Recove
 	if coordinator != nil {
 		if err := coordinator.RevalidateReachability(coordinatorView.Epoch); err != nil {
 			if errors.Is(err, rootpublication.ErrInvalidCandidate) {
-				return nil, true, nil
+				return nil, true, nil, 0, nil
 			}
-			return nil, false, publicRootPublicationErrorV1(err)
+			return nil, false, nil, 0, publicRootPublicationErrorV1(err)
 		}
-		if coordinatorView.Visible.CommitSeq() != state.CommitSeq || coordinatorView.Visible.UserRootPageID() != state.RootPageID || coordinatorView.Visible.SystemRootPageID() != state.SystemRootPageID || coordinatorView.Visible.AppliedCommandLSN() != state.AppliedCommandLSN || coordinatorView.Visible.MaxEntryRevision() != uint64(state.MaxEntryRevision) || coordinatorView.Durable.CommitSeq() != durable.slotRecord[durable.slot].CommitSeq {
-			return nil, true, nil
+		if coordinatorView.Visible.CommitSeq() != state.CommitSeq || coordinatorView.Visible.UserRootPageID() != state.RootPageID || coordinatorView.Visible.SystemRootPageID() != state.SystemRootPageID || coordinatorView.Visible.AppliedCommandLSN() != state.AppliedCommandLSN || coordinatorView.Visible.MaxEntryRevision() != uint64(state.MaxEntryRevision) {
+			return nil, true, nil, 0, nil
+		}
+		durableCommitSeq := durable.slotRecord[durable.slot].CommitSeq
+		if coordinatorView.Durable.CommitSeq() != durableCommitSeq {
+			if coordinatorView.Durable.CommitSeq() < durableCommitSeq {
+				return nil, true, coordinator, durableCommitSeq, nil
+			}
+			return nil, true, nil, 0, nil
 		}
 	}
 	current, ok := db.StateToken()
 	if !ok || current != state || db.idx.Load() != stable.idx || db.systemRootPublishEpoch.Load() != systemRootEpoch {
-		return nil, true, nil
+		return nil, true, nil, 0, nil
 	}
 	db.durablePublishMu.Lock()
-	currentMatches := durable.equal(db.recoverableDurableBasisLocked())
+	currentDurable := db.recoverableDurableBasisLocked()
+	currentMatches := durable.equal(currentDurable)
 	db.durablePublishMu.Unlock()
 	if !currentMatches {
-		return nil, true, nil
+		if coordinator != nil {
+			if currentSeq := currentDurable.slotRecord[currentDurable.slot].CommitSeq; coordinatorView.Durable.CommitSeq() < currentSeq {
+				return nil, true, coordinator, currentSeq, nil
+			}
+		}
+		return nil, true, nil, 0, nil
 	}
 
 	if visibleResources != nil {
@@ -476,7 +506,7 @@ func (db *DB) tryCaptureRecoverableRootSet(stable *Snapshot) (capability *Recove
 	set.idx, set.stableSnapshot, set.oldestRegistryID = stable.idx, stable, oldestRegistryID
 	set.systemRootEpoch = systemRootEpoch
 	set.rootResourceIndexID, set.rootResourceIndex = stable.idx.id, rootResourceIndex
-	return set, false, nil
+	return set, false, nil, 0, nil
 }
 
 func (set *RecoverableRootSet) putRootResources(key recoverableRootKey, resources *rootpublication.StableResourceSet) {
