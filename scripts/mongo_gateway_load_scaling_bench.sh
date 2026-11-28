@@ -8,12 +8,13 @@ TMP_BASE="${TMPDIR:-/tmp}"
 TMP_BASE="${TMP_BASE%/}"
 OUT_DIR="${OUT_DIR:-$(mktemp -d "$TMP_BASE/gomap_mongo_gateway_load_scaling_XXXXXX")}"
 DOCS="${DOCS:-100000}"
-INDEXES_LIST="${INDEXES_LIST:-0 1 2}"
+INDEXES_LIST="${INDEXES_LIST:-0 1 2 4 8 16 32}"
+DOC_EXTRA_INDEX_FIELDS="${DOC_EXTRA_INDEX_FIELDS:-}"
 BATCH_SIZE="${BATCH_SIZE:-1000}"
 PRODUCERS_LIST="${PRODUCERS_LIST:-1 2 4 8 16 32}"
 MONGO_MODE="${MONGO_MODE:-docker}"
 MONGO_URI="${MONGO_URI:-mongodb://127.0.0.1:27017}"
-MONGO_IMAGE="${MONGO_IMAGE:-mongo:8}"
+MONGO_IMAGE="${MONGO_IMAGE:-mongo:latest}"
 MONGO_COMPACT="${MONGO_COMPACT:-}"
 MONGO_WRITE_CONCERN="${MONGO_WRITE_CONCERN:-}"
 MONGO_MAX_POOL_SIZE="${MONGO_MAX_POOL_SIZE:-128}"
@@ -40,12 +41,14 @@ The wrapper also writes an aggregate summary TSV at:
 Options:
   --out DIR              Output directory. Default: mktemp under $TMPDIR or /tmp.
   --docs N               Documents per producer-count run. Default: 100000.
-  --indexes LIST         Space- or comma-separated secondary index counts. Default: "0 1 2".
+  --indexes LIST         Space- or comma-separated secondary index counts. Default: "0 1 2 4 8 16 32".
+  --doc-extra-index-fields N
+                         Extra indexed document fields (defaults to max index count when > 3, else 0).
   --batch-size N         InsertMany batch size. Default: 1000.
   --producers LIST       Space- or comma-separated producer counts. Default: "1 2 4 8 16 32".
   --mongo-mode MODE      docker or external. Default: docker.
   --mongo-uri URI        MongoDB URI for external runs. Default: mongodb://127.0.0.1:27017.
-  --mongo-image IMAGE    Docker image for docker mode. Default: mongo:8.
+  --mongo-image IMAGE    Docker image for docker mode. Default: mongo:latest.
   --mongo-compact BOOL   Compact MongoDB before final stats collection.
   --mongo-write-concern MODE
                          MongoDB write concern for -target mongo: default, w1, w1_j (or journal), or majority_j.
@@ -88,8 +91,8 @@ max_int_in_list() {
   local max=0
   local value
   for value in $1; do
-    if [[ "$value" -gt "$max" ]]; then
-      max=$value
+    if (( 10#$value > max )); then
+      max=$((10#$value))
     fi
   done
   printf '%s' "$max"
@@ -110,6 +113,11 @@ while [[ $# -gt 0 ]]; do
     --indexes)
       require_value "$1" "${2-}"
       INDEXES_LIST="$2"
+      shift 2
+      ;;
+    --doc-extra-index-fields)
+      require_value "$1" "${2-}"
+      DOC_EXTRA_INDEX_FIELDS="$2"
       shift 2
       ;;
     --batch-size)
@@ -199,13 +207,34 @@ if ! is_positive_int "$BATCH_SIZE"; then
   echo "invalid --batch-size $BATCH_SIZE (want positive integer)" >&2
   exit 2
 fi
-for indexes in $INDEXES_LIST; do
+if [[ -z "${INDEXES_LIST// }" ]]; then
+  echo "invalid --indexes: list must not be empty" >&2
+  exit 2
+fi
+if [[ -z "${PRODUCERS_LIST// }" ]]; then
+  echo "invalid --producers: list must not be empty" >&2
+  exit 2
+fi
+read -r -a _indexes_tokens <<< "$INDEXES_LIST"
+for indexes in "${_indexes_tokens[@]}"; do
   if ! is_nonnegative_int "$indexes"; then
     echo "invalid --indexes value $indexes (want non-negative integers)" >&2
     exit 2
   fi
 done
-for producers in $PRODUCERS_LIST; do
+max_index=$(max_int_in_list "$INDEXES_LIST")
+if [[ -z "$DOC_EXTRA_INDEX_FIELDS" ]]; then
+  if [[ "$max_index" -gt 3 ]]; then
+    DOC_EXTRA_INDEX_FIELDS="$max_index"
+  else
+    DOC_EXTRA_INDEX_FIELDS=0
+  fi
+elif ! is_nonnegative_int "$DOC_EXTRA_INDEX_FIELDS"; then
+  echo "invalid --doc-extra-index-fields $DOC_EXTRA_INDEX_FIELDS (want non-negative integer)" >&2
+  exit 2
+fi
+read -r -a _producers_tokens <<< "$PRODUCERS_LIST"
+for producers in "${_producers_tokens[@]}"; do
   if ! is_positive_int "$producers"; then
     echo "invalid --producers value $producers (want positive integers)" >&2
     exit 2
@@ -281,6 +310,7 @@ for producers in $PRODUCERS_LIST; do
       --out "$run_dir" \
       --docs "$DOCS" \
       --indexes "$INDEXES_LIST" \
+      --doc-extra-index-fields "$DOC_EXTRA_INDEX_FIELDS" \
       --mongo-mode "$MONGO_MODE" \
       --mongo-image "$MONGO_IMAGE" \
       ${mongo_compact_args[@]+"${mongo_compact_args[@]}"} \
@@ -348,6 +378,7 @@ cat > "$OUT_DIR/README.md" <<EOF
 - producer run index: \`$RUN_INDEX\`
 - docs: \`$DOCS\`
 - secondary indexes: \`$INDEXES_LIST\`
+- doc extra index fields: \`$DOC_EXTRA_INDEX_FIELDS\`
 - batch size: \`$BATCH_SIZE\`
 - load batches: \`$load_batches\`
 - producer counts: \`$PRODUCERS_LIST\`

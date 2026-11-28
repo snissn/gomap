@@ -42,7 +42,7 @@ CONCURRENT_WRITES="${CONCURRENT_WRITES:-}"
 CONCURRENT_WRITES_DIVISOR="${CONCURRENT_WRITES_DIVISOR:-10}"
 MONGO_MODE="${MONGO_MODE:-docker}"
 MONGO_URI="${MONGO_URI:-mongodb://127.0.0.1:27017}"
-MONGO_IMAGE="${MONGO_IMAGE:-mongo:8}"
+MONGO_IMAGE="${MONGO_IMAGE:-mongo:latest}"
 MONGO_WRITE_CONCERN="${MONGO_WRITE_CONCERN:-}"
 MONGO_CLIENT_MODE="${MONGO_CLIENT_MODE:-driver}"
 MONGO_CLIENT_MODES="${MONGO_CLIENT_MODES:-$MONGO_CLIENT_MODE}"
@@ -133,7 +133,7 @@ Options:
                         Concurrent updates per target/cell.
   --mongo-mode MODE     docker or external. Default: docker.
   --mongo-uri URI       MongoDB URI for --mongo-mode external.
-  --mongo-image IMAGE   Docker image for --mongo-mode docker. Default: mongo:8.
+  --mongo-image IMAGE   Docker image for --mongo-mode docker. Default: mongo:latest.
   --mongo-write-concern MODE
                         MongoDB write concern for -target mongo: default, w1, w1_j (or journal), or majority_j.
   --mongo-client-mode MODE

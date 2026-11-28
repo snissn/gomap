@@ -40,7 +40,7 @@ PREBUILD_DOCUMENTS="${PREBUILD_DOCUMENTS:-true}"
 INCLUDE_MONGO="${INCLUDE_MONGO:-0}"
 MONGO_MODE="${MONGO_MODE:-docker}"
 MONGO_URI="${MONGO_URI:-mongodb://127.0.0.1:27017}"
-MONGO_IMAGE="${MONGO_IMAGE:-mongo:8}"
+MONGO_IMAGE="${MONGO_IMAGE:-mongo:latest}"
 MONGO_COMPACT="${MONGO_COMPACT:-}"
 MONGO_WRITE_CONCERN="${MONGO_WRITE_CONCERN:-}"
 DATABASE_PREFIX="${DATABASE_PREFIX:-}"
@@ -70,7 +70,7 @@ Options:
   --include-mongo        Also run each cell against MongoDB (docker or external based on --mongo-mode).
   --mongo-uri URI        MongoDB URI for --mongo-mode external. Default: mongodb://127.0.0.1:27017.
   --mongo-mode MODE      MongoDB mode for mongo runs: docker or external. Default: docker.
-  --mongo-image IMAGE    Docker image for --mongo-mode docker. Default: mongo:8.
+  --mongo-image IMAGE    Docker image for --mongo-mode docker. Default: mongo:latest.
   --mongo-compact BOOL  Compact the MongoDB collection before final stats collection.
                         Set to true/false, 1/0, or yes/no.
                         Default: true for docker mode; false for external mode unless explicitly set.

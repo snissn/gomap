@@ -1610,7 +1610,7 @@ func TestBenchmarkContextBannerDurabilityTiers(t *testing.T) {
 		"fast",
 		"tone-fast",
 		"no_wal_fast",
-		"w:1, j:false (Mongo 8 fastest ack; --nojournal removed)",
+		"w:1, j:false (Mongo 8+ fastest ack; --nojournal removed)",
 		"WAL / OFF",
 		"context-note",
 		"MongoDB 8 removed --nojournal",
@@ -1618,6 +1618,39 @@ func TestBenchmarkContextBannerDurabilityTiers(t *testing.T) {
 		if !strings.Contains(fastHTML, want) {
 			t.Fatalf("fast durability tier banner missing %q\n%s", want, fastHTML)
 		}
+	}
+
+	versionedRoot := t.TempDir()
+	writeFile(t, filepath.Join(versionedRoot, "RUNBOOK.md"), `# Full TreeDB Benchmark Report Run
+
+- durability_tier: fast
+- mongo_image: mongo:latest
+- mongo_server_version: v9.0.8
+- mongo_mode: docker
+`)
+	versionedMeta := loadRunMetadata(filepath.Join(versionedRoot, "RUNBOOK.md"))
+	versionedHTML := renderHTML(reportData{
+		Config:      config{Title: "versioned mongo banner", RunRoot: versionedRoot},
+		RunMetadata: versionedMeta,
+	})
+	for _, want := range []string{
+		"mongo:latest (v9.0.8, docker)",
+		"Fast tier note: MongoDB 8+ removed --nojournal",
+	} {
+		if !strings.Contains(versionedHTML, want) {
+			t.Fatalf("versioned mongo banner missing %q\n%s", want, versionedHTML)
+		}
+	}
+
+	externalVersionedHTML := renderHTML(reportData{
+		Config: config{Title: "external versioned mongo", RunRoot: t.TempDir()},
+		RunMetadata: runMetadata{
+			"mongo_server_version": "v9.0.8",
+			"mongo_mode":           "external",
+		},
+	})
+	if !strings.Contains(externalVersionedHTML, "v9.0.8 (external)") {
+		t.Fatalf("external versioned mongo banner missing server version\n%s", externalVersionedHTML)
 	}
 
 	// Durable tier renders tone-durable badges for TreeDB command_wal_durable, Mongo w1_j, and SQLite WAL/FULL.
@@ -1654,8 +1687,8 @@ func TestBenchmarkContextBannerDurabilityTiers(t *testing.T) {
 	if got := durabilityTone("majority_j"); got != "durable" {
 		t.Fatalf("durabilityTone(majority_j)=%q want durable", got)
 	}
-	if got := durabilityTone("w:1, j:false (Mongo 8 fastest ack; --nojournal removed)"); got != "relaxed" {
-		t.Fatalf("durabilityTone(Mongo 8 fastest ack)=%q want relaxed", got)
+	if got := durabilityTone("w:1, j:false (Mongo 8+ fastest ack; --nojournal removed)"); got != "relaxed" {
+		t.Fatalf("durabilityTone(Mongo 8+ fastest ack)=%q want relaxed", got)
 	}
 	for _, eng := range []string{"sqlite_wal_off", "sqlite_wal_normal", "sqlite_wal_full", "sqlite_delete_full"} {
 		if got := collectionEngineFamily(collectionRow{Engine: eng}); got != "SQLite" {
