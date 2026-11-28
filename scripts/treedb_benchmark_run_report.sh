@@ -15,6 +15,7 @@ SQLITE_JOURNAL_MODE="${SQLITE_JOURNAL_MODE:-}"
 SQLITE_SYNCHRONOUS="${SQLITE_SYNCHRONOUS:-}"
 INDEXES_LIST="${INDEXES_LIST:-0 1 2}"
 MONGO_LOAD_INDEXES_LIST="${MONGO_LOAD_INDEXES_LIST-4 8 16 32}"
+MONGO_LOAD_SCALING_INDEXES_LIST="${MONGO_LOAD_SCALING_INDEXES_LIST:-}"
 PERSIST_HTML="${PERSIST_HTML:-}"
 RAW_KEYS="${RAW_KEYS:-}"
 COLLECTION_DOCS="${COLLECTION_DOCS:-}"
@@ -30,7 +31,7 @@ MONGO_LOAD_SCALING_BATCH_SIZE="${MONGO_LOAD_SCALING_BATCH_SIZE:-1000}"
 MONGO_LOAD_PRODUCERS="${MONGO_LOAD_PRODUCERS:-}"
 MONGO_MODE="${MONGO_MODE:-docker}"
 MONGO_URI="${MONGO_URI:-mongodb://127.0.0.1:27017}"
-MONGO_IMAGE="${MONGO_IMAGE:-mongo:8}"
+MONGO_IMAGE="${MONGO_IMAGE:-mongo:latest}"
 MONGO_COMPACT="${MONGO_COMPACT:-}"
 MONGO_WRITE_CONCERN="${MONGO_WRITE_CONCERN:-}"
 MONGO_MAX_POOL_SIZE="${MONGO_MAX_POOL_SIZE:-128}"
@@ -84,12 +85,17 @@ Options:
                          SQLite synchronous mode for Collections vs SQLite: OFF, NORMAL, FULL, or EXTRA.
                          Default: NORMAL.
   --indexes LIST         Space- or comma-separated secondary index counts. Default: "0 1 2".
+  --mongo-load-indexes LIST
+                         Extra load-only secondary index counts for Mongo full sweep. Default: "4 8 16 32".
   --raw-keys N           Override raw engine key count.
   --collection-docs N    Override collection/SQLite document count.
   --mongo-docs N         Override Mongo-compatible document count.
   --mongo-load-docs N    Override Mongo load-scaling document count. Default: --mongo-docs.
   --mongo-load-batch-size N
                          Override Mongo load-scaling InsertMany batch size. Default: 1000.
+  --mongo-load-scaling-indexes LIST
+                         Secondary index counts for Mongo InsertMany producer scaling.
+                         Default: combined --indexes and --mongo-load-indexes (0 1 2 4 8 16 32).
   --mongo-load-producers LIST
                          Producer counts for Mongo load scaling. Default: "1,2,4,8,16,32".
   --mongo-mode MODE      Mongo mode for full/load comparison: docker or external. Default: docker.
@@ -100,7 +106,7 @@ Options:
                          TreeDB open mode for Mongo suites: legacy or standalone (COW). Default: legacy.
   --mongo-treedb-memtable-mode MODE
                          Optional TreeDB memtable mode override for Mongo suites (for example: cow_btree).
-  --mongo-image IMAGE    Docker image for --mongo-mode docker. Default: mongo:8.
+  --mongo-image IMAGE    Docker image for --mongo-mode docker. Default: mongo:latest.
   --mongo-compact BOOL   Compact the MongoDB collection before final stats collection.
                          Set to true/false, 1/0, or yes/no.
                          Default: true for docker mode; false for external mode unless explicitly set.
@@ -124,8 +130,8 @@ Environment overrides use the uppercase variable names in the script, including
 RUN_ROOT, TIER, DURABILITY_TIER, COLLECTION_TREEDB_PROFILE, SQLITE_JOURNAL_MODE, SQLITE_SYNCHRONOUS,
 INDEXES_LIST, RAW_KEYS, COLLECTION_DOCS,
 COLLECTION_PROFILES, COLLECTION_PROFILE_BENCHTIME, COLLECTION_PROFILE_COUNT, MONGO_DOCS,
-MONGO_LOAD_SCALING_DOCS, MONGO_LOAD_SCALING_BATCH_SIZE, MONGO_LOAD_PRODUCERS,
-MONGO_MODE, MONGO_URI, MONGO_IMAGE (default: mongo:8), MONGO_COMPACT, MONGO_WRITE_CONCERN,
+MONGO_LOAD_SCALING_DOCS, MONGO_LOAD_SCALING_BATCH_SIZE, MONGO_LOAD_SCALING_INDEXES_LIST, MONGO_LOAD_PRODUCERS,
+MONGO_MODE, MONGO_URI, MONGO_IMAGE (default: mongo:latest), MONGO_COMPACT, MONGO_WRITE_CONCERN,
 MONGO_TREEDB_PROFILE, MONGO_TREEDB_OPEN_MODE, MONGO_TREEDB_MEMTABLE_MODE, MONGO_READERS, MONGO_WRITERS, TIMEOUT, and TITLE.
 EOF
 }
@@ -238,6 +244,11 @@ while [[ $# -gt 0 ]]; do
     --mongo-load-batch-size)
       require_value "$1" "${2-}"
       MONGO_LOAD_SCALING_BATCH_SIZE="$2"
+      shift 2
+      ;;
+    --mongo-load-scaling-indexes)
+      require_value "$1" "${2-}"
+      MONGO_LOAD_SCALING_INDEXES_LIST="$2"
       shift 2
       ;;
     --mongo-load-producers)
@@ -353,7 +364,7 @@ if [[ -n "$DURABILITY_TIER" ]]; then
       SQLITE_JOURNAL_MODE="${SQLITE_JOURNAL_MODE:-WAL}"
       SQLITE_SYNCHRONOUS="${SQLITE_SYNCHRONOUS:-OFF}"
       if [[ -z "$DURABILITY_NOTE" ]]; then
-        DURABILITY_NOTE="fast tier: TreeDB no_wal_fast, SQLite WAL+OFF; MongoDB 8 removed --nojournal, so w:1 (j:false) is MongoDB 8 fastest acknowledged write mode"
+        DURABILITY_NOTE="fast tier: TreeDB no_wal_fast, SQLite WAL+OFF; MongoDB 8+ removed --nojournal, so w:1 (j:false) is MongoDB 8+ fastest acknowledged write mode"
       fi
       ;;
     relaxed)
@@ -424,6 +435,32 @@ esac
 
 MONGO_LOAD_PRODUCERS="${MONGO_LOAD_PRODUCERS:-1,2,4,8,16,32}"
 MONGO_WRITERS="${MONGO_WRITERS:-1,2,4,8,16,32}"
+
+raw_load_scaling_indexes=""
+if [[ -n "$MONGO_LOAD_SCALING_INDEXES_LIST" ]]; then
+  raw_load_scaling_indexes=$(normalize_list "$MONGO_LOAD_SCALING_INDEXES_LIST")
+else
+  raw_load_scaling_indexes=$(normalize_list "$INDEXES_LIST $MONGO_LOAD_INDEXES_LIST")
+fi
+MONGO_LOAD_SCALING_INDEXES_RESOLVED=""
+if [[ -n "${raw_load_scaling_indexes// }" ]]; then
+  read -r -a _load_scaling_tokens <<< "$raw_load_scaling_indexes"
+  for _idx in "${_load_scaling_tokens[@]}"; do
+    if ! [[ "$_idx" =~ ^[0-9]+$ ]]; then
+      echo "invalid --mongo-load-scaling-indexes value $_idx (want non-negative integers)" >&2
+      exit 2
+    fi
+    _idx=$((10#$_idx))
+    case " $MONGO_LOAD_SCALING_INDEXES_RESOLVED " in
+      *" $_idx "*) ;;
+      *) MONGO_LOAD_SCALING_INDEXES_RESOLVED="${MONGO_LOAD_SCALING_INDEXES_RESOLVED:+$MONGO_LOAD_SCALING_INDEXES_RESOLVED }$_idx" ;;
+    esac
+  done
+fi
+if ! bool_true "$SKIP_MONGO" && ! bool_true "$SKIP_LOAD_SCALING" && [[ -z "$MONGO_LOAD_SCALING_INDEXES_RESOLVED" ]]; then
+  echo "empty --mongo-load-scaling-indexes list" >&2
+  exit 2
+fi
 
 COLLECTION_TREEDB_PROFILE="${COLLECTION_TREEDB_PROFILE:-command_wal_relaxed}"
 SQLITE_JOURNAL_MODE=$(printf '%s' "${SQLITE_JOURNAL_MODE:-WAL}" | tr '[:lower:]' '[:upper:]')
@@ -556,9 +593,17 @@ write_metadata() {
     echo "- mongo_docs: $MONGO_DOCS"
     echo "- mongo_load_scaling_docs: $MONGO_LOAD_SCALING_DOCS"
     echo "- mongo_load_scaling_batch_size: $MONGO_LOAD_SCALING_BATCH_SIZE"
+    echo "- mongo_load_scaling_indexes: $MONGO_LOAD_SCALING_INDEXES_RESOLVED"
     echo "- mongo_load_producers: $MONGO_LOAD_PRODUCERS"
     echo "- mongo_mode: $MONGO_MODE"
     echo "- mongo_image: $MONGO_IMAGE"
+    local mongo_server_version=""
+    if ! bool_true "$SKIP_MONGO" && [[ "$MONGO_MODE" == "docker" ]] && command -v docker >/dev/null 2>&1; then
+      mongo_server_version=$(docker run --rm --entrypoint mongod "$MONGO_IMAGE" --version 2>/dev/null | awk 'NR==1 && $1=="db" && $2=="version" {print $3}' || true)
+    fi
+    if [[ -n "$mongo_server_version" ]]; then
+      echo "- mongo_server_version: $mongo_server_version"
+    fi
     echo "- mongo_compact: $MONGO_COMPACT"
     echo "- mongo_write_concern: ${MONGO_WRITE_CONCERN:-default}"
     echo "- mongo_uri: $MONGO_URI"
@@ -608,6 +653,9 @@ write_metadata() {
       printf ' --mongo-write-concern %q' "$MONGO_WRITE_CONCERN"
     fi
     printf ' --indexes %q' "$INDEXES_LIST"
+    if [[ -n "$MONGO_LOAD_SCALING_INDEXES_RESOLVED" ]]; then
+      printf ' --mongo-load-scaling-indexes %q' "$MONGO_LOAD_SCALING_INDEXES_RESOLVED"
+    fi
     printf ' --mongo-mode %q' "$MONGO_MODE"
     printf ' --mongo-image %q' "$MONGO_IMAGE"
     printf ' --mongo-compact %q' "$MONGO_COMPACT"
@@ -787,6 +835,18 @@ run_mongo_load_scaling() {
   bool_true "$SKIP_MONGO" && return 0
   bool_true "$SKIP_LOAD_SCALING" && return 0
   local root="$RUN_ROOT/mongo_gateway_load_scaling_1m"
+  local scaling_indexes="$MONGO_LOAD_SCALING_INDEXES_RESOLVED"
+  local max_idx=0
+  local idx
+  for idx in $scaling_indexes; do
+    if (( 10#$idx > max_idx )); then
+      max_idx=$((10#$idx))
+    fi
+  done
+  local extra_fields=0
+  if (( max_idx > 3 )); then
+    extra_fields=$max_idx
+  fi
   mongo_treedb_env_args
   run_logged mongo_load_scaling env \
     "${MONGO_TREEDB_ENV_ARGS[@]}" \
@@ -795,7 +855,8 @@ run_mongo_load_scaling() {
     ./scripts/mongo_gateway_load_scaling_bench.sh \
       --out "$root" \
       --docs "$MONGO_LOAD_SCALING_DOCS" \
-      --indexes "$INDEXES_LIST" \
+      --indexes "$scaling_indexes" \
+      --doc-extra-index-fields "$extra_fields" \
       --batch-size "$MONGO_LOAD_SCALING_BATCH_SIZE" \
       --producers "$MONGO_LOAD_PRODUCERS" \
       --mongo-mode "$MONGO_MODE" \

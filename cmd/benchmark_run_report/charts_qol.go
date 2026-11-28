@@ -735,9 +735,21 @@ func collectBenchmarkContext(data reportData) []benchmarkContextPill {
 	}
 
 	mongoImg := metaVal("mongo_image")
+	mongoVer := metaVal("mongo_server_version")
 	mongoMode := metaVal("mongo_mode")
 	if mongoImg != "" {
 		val := mongoImg
+		switch {
+		case mongoVer != "" && mongoMode != "":
+			val += " (" + mongoVer + ", " + mongoMode + ")"
+		case mongoVer != "":
+			val += " (" + mongoVer + ")"
+		case mongoMode != "":
+			val += " (" + mongoMode + ")"
+		}
+		add("MongoDB", val, "neutral")
+	} else if mongoVer != "" {
+		val := mongoVer
 		if mongoMode != "" {
 			val += " (" + mongoMode + ")"
 		}
@@ -776,7 +788,7 @@ func formatMongoWriteConcernContext(raw, durabilityTier string) string {
 		return "w:0 (unacknowledged)"
 	case "w1":
 		if strings.EqualFold(durabilityTier, "fast") {
-			return "w:1, j:false (Mongo 8 fastest ack; --nojournal removed)"
+			return "w:1, j:false (Mongo 8+ fastest ack; --nojournal removed)"
 		}
 		return "w:1, j:false (w1)"
 	case "w1_j", "journal":
@@ -794,7 +806,7 @@ func durabilityContextNote(data reportData) string {
 			return note
 		}
 		if strings.EqualFold(strings.TrimSpace(data.RunMetadata["durability_tier"]), "fast") {
-			return "Fast tier note: MongoDB 8 removed --nojournal, so w:1 (j:false) is MongoDB 8's fastest acknowledged write mode."
+			return "Fast tier note: MongoDB 8+ removed --nojournal, so w:1 (j:false) is MongoDB 8+'s fastest acknowledged write mode."
 		}
 	}
 	return ""
