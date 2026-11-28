@@ -2691,6 +2691,7 @@ func (db *DB) checkpointCachedForPublicCommandWAL() error {
 }
 
 const (
+	privateCOWCheckpointValueLogGCMinUnrefBytes       = 1 << 20
 	privateCOWCheckpointValueLogRewriteMinSealedBytes = 32 << 20
 	privateCOWCheckpointValueLogRewriteMinTotalBytes  = 64 << 20
 	privateCOWCheckpointValueLogRotateActiveMinBytes  = 16 << 20
@@ -2698,6 +2699,19 @@ const (
 	privateCOWCheckpointValueLogRewriteMinStaleBytes  = 4 << 20
 	privateCOWCheckpointValueLogReclaimTimeout        = 15 * time.Second
 )
+
+func envBoolEnabled(key string) bool {
+	raw, ok := os.LookupEnv(key)
+	if !ok {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
 
 // maybeReclaimPrivateCOWValueLogAtCheckpoint reclaims dead ordinary value-log
 // segments at explicit Checkpoint() boundaries in private-COW mode when
@@ -2708,6 +2722,11 @@ const (
 // maintenance writer fence and only when zero unflushed COW writes exist.
 func (tdb *DB) maybeReclaimPrivateCOWValueLogAtCheckpoint() error {
 	if tdb == nil || tdb.cached == nil || !tdb.cached.COWMode() || tdb.backend == nil || durabilitycut.Enabled() {
+		return nil
+	}
+	if envBoolEnabled("TREEDB_DISABLE_VLOG_GENERATION_LOOP") ||
+		envBoolEnabled("TREEDB_DISABLE_VLOG_GENERATION_CHECKPOINT_KICK") ||
+		envBoolEnabled("TREEDB_DISABLE_VLOG_GENERATION_GC") {
 		return nil
 	}
 	switch tdb.cached.MaintenancePhase() {
@@ -2725,7 +2744,7 @@ func (tdb *DB) maybeReclaimPrivateCOWValueLogAtCheckpoint() error {
 	if debt.SealedSegments == 0 && debt.ActiveBytes < privateCOWCheckpointValueLogRewriteMinTotalBytes {
 		return nil
 	}
-	hasUnref := debt.UnreferencedSealedSegments > 0
+	hasUnref := debt.UnreferencedSealedSegments > 0 && debt.UnreferencedSealedBytes >= privateCOWCheckpointValueLogGCMinUnrefBytes
 	hasNewDecrements := debt.PointerDecrements > tdb.lastCheckpointValueLogReclaimDecrements.Load()
 	needsRewriteCheck := hasNewDecrements && ((debt.SealedSegments >= 2 && debt.SealedBytes >= privateCOWCheckpointValueLogRewriteMinSealedBytes) ||
 		(debt.SealedBytes+debt.ActiveBytes >= privateCOWCheckpointValueLogRewriteMinTotalBytes))
