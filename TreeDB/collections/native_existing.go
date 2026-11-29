@@ -297,6 +297,18 @@ func (c *Collection) nativeInsertPreparedOnceWithJournalTrusted(ids, documents [
 		coord := c.collectionSchemaCoordinator()
 		releaseSlot := coord.acquireBulkPreimageSlotForCount(len(ids))
 		defer releaseSlot()
+		var releasePrepWaiter func()
+		if coord != nil && c.nativeJSON != nil && c.nativeJSON.db != nil && c.nativeJSON.db.NativeCommandWALGroupCommitActive() {
+			if coord.activeDurablePrepCount.Add(1) >= 2 {
+				releasePrepWaiter = c.nativeJSON.db.AnnounceNativeDurableWaiter()
+			}
+			defer func() {
+				if releasePrepWaiter != nil {
+					releasePrepWaiter()
+				}
+				coord.activeDurablePrepCount.Add(-1)
+			}()
+		}
 		unlockVector, _, err := c.prepareNativeProducerMutation()
 		if err != nil {
 			return false, false, false, err
@@ -319,7 +331,7 @@ func (c *Collection) nativeInsertPreparedOnceWithJournalTrusted(ids, documents [
 				preElapsed = time.Since(preStarted)
 			}
 		}
-		recordStats, retry, err := c.nativeJSON.commitBulkInsertAttempt(coord, c.name, ids, documents, pre, preElapsed, stats, ordinaryOnly, projection, projected, journal, trustedBSON)
+		recordStats, retry, err := c.nativeJSON.commitBulkInsertAttempt(coord, c.name, ids, documents, pre, preElapsed, stats, ordinaryOnly, projection, projected, journal, trustedBSON, &releasePrepWaiter)
 		capacityRetry := err != nil && !retry && (projected == nil || *projected == nil) && isRetryableBulkCapacityRefusal(err, journal)
 		return recordStats, retry, capacityRetry, err
 	}

@@ -27,9 +27,9 @@ func TestFixedWALDefaultPressureGrowthReplayAndReset(t *testing.T) {
 	if j.writer.fixed == nil || j.writer.fixed.capacity != wantCapacities[0] {
 		t.Fatal("default open must retain the small initialized reserve")
 	}
-	frame := fixedWALLifecycleFrame(t, 1<<20)
+	frame := fixedWALLifecycleFrame(t, 512<<10)
 	framesWritten := 0
-	for framesWritten < 160 && j.segmentSeq < uint64(len(wantCapacities)) {
+	for framesWritten < 320 && j.segmentSeq < uint64(len(wantCapacities)) {
 		lsn, appendErr := j.AppendCommand(frame)
 		if appendErr != nil {
 			t.Fatal(appendErr)

@@ -1014,6 +1014,18 @@ func (m *NativeJSONManager) insertBulkBatch(name string, ids, documents [][]byte
 func (m *NativeJSONManager) insertBulkBatchOnce(coord *collectionSchemaCoordinator, name string, ids, documents [][]byte, allowBulkPreimage bool) (retry, capacityRetry bool, err error) {
 	releaseSlot := coord.acquireBulkPreimageSlotForCount(len(ids))
 	defer releaseSlot()
+	var releasePrepWaiter func()
+	if coord != nil && m.db != nil && m.db.NativeCommandWALGroupCommitActive() {
+		if coord.activeDurablePrepCount.Add(1) >= 2 {
+			releasePrepWaiter = m.db.AnnounceNativeDurableWaiter()
+		}
+		defer func() {
+			if releasePrepWaiter != nil {
+				releasePrepWaiter()
+			}
+			coord.activeDurablePrepCount.Add(-1)
+		}()
+	}
 	if err := m.db.PrepareNativeProducer(); err != nil {
 		return false, false, err
 	}
@@ -1026,7 +1038,7 @@ func (m *NativeJSONManager) insertBulkBatchOnce(coord *collectionSchemaCoordinat
 			return false, isRetryableBulkCapacityRefusal(preErr, nil), preErr
 		}
 	}
-	_, retry, err = m.commitBulkInsertAttempt(coord, name, ids, documents, pre, 0, nil, false, nil, nil, nil, false)
+	_, retry, err = m.commitBulkInsertAttempt(coord, name, ids, documents, pre, 0, nil, false, nil, nil, nil, false, &releasePrepWaiter)
 	if err != nil && !retry && isRetryableBulkCapacityRefusal(err, nil) {
 		capacityRetry = true
 	}
@@ -1045,6 +1057,7 @@ func (m *NativeJSONManager) commitBulkInsertAttempt(
 	projected **nativeInsertProjectedRefusal,
 	journal *nativeOperationJournal,
 	trustedBSON bool,
+	releasePrepWaiter *func(),
 ) (bool, bool, error) {
 	// Register pre.Close BEFORE acquiring coord.nativeBulkInsertMu so LIFO
 	// defer order releases nativeBulkInsertMu first, then releases pre's
@@ -1064,7 +1077,7 @@ func (m *NativeJSONManager) commitBulkInsertAttempt(
 			// producer so the group-commit leader sees peer demand instead of
 			// treating the active commit as an uncontended singleton. Solo
 			// producers take the uncontended TryLock fast path with zero cost.
-			if m.db != nil && m.db.NativeCommandWALGroupCommitActive() {
+			if (releasePrepWaiter == nil || *releasePrepWaiter == nil) && m.db != nil && m.db.NativeCommandWALGroupCommitActive() {
 				releaseWaiter = m.db.AnnounceNativeDurableWaiter()
 			}
 			coord.nativeBulkInsertMu.Lock()
@@ -1073,6 +1086,11 @@ func (m *NativeJSONManager) commitBulkInsertAttempt(
 			if releaseWaiter != nil {
 				fn := releaseWaiter
 				releaseWaiter = nil
+				fn()
+			}
+			if releasePrepWaiter != nil && *releasePrepWaiter != nil {
+				fn := *releasePrepWaiter
+				*releasePrepWaiter = nil
 				fn()
 			}
 		}

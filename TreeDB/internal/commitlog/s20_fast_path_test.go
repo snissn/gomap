@@ -300,7 +300,7 @@ func TestFixedWALDeferFlushAndRotationNamespaceDebt(t *testing.T) {
 	}
 }
 
-func TestFixedWALMaxIncomingSuppressesBulk64MiBAhead(t *testing.T) {
+func TestFixedWALBulkSpawns64MiBAhead(t *testing.T) {
 	if !FixedWALCreationSupported() {
 		t.Skip("fixed creation unsupported")
 	}
@@ -314,18 +314,22 @@ func TestFixedWALMaxIncomingSuppressesBulk64MiBAhead(t *testing.T) {
 	// Step into a 32 MiB fixed container with 3 MiB bulk frames (>= fixedWALBulkSteppingMinIncoming).
 	bigFrame := fixedWALLifecycleFrame(t, 3<<20)
 	// First append into 4 MiB, second rotates to 32 MiB via bulk stepping.
-	for i := 0; i < 7; i++ {
+	for i := 0; i < 8; i++ {
 		if _, err := j.AppendCommand(bigFrame); err != nil {
 			t.Fatal(err)
 		}
-		if err := j.Flush(); err != nil {
+		if err := j.Sync(); err != nil {
 			t.Fatal(err)
 		}
+		fixedWALDrainRotations(t, j)
 	}
 	j.mu.Lock()
 	capBytes := j.writer.fixed.capacity
+	physBytes := j.writer.fixed.physical
 	maxInc := j.writer.fixed.maxIncoming
 	aheadBefore := j.fixedAhead
+	pendSucc := j.pendingStableSuccessor != nil
+	pendRots := len(j.pendingStableRotations)
 	j.mu.Unlock()
 	if capBytes < 32<<20 {
 		t.Fatalf("capacity=%d want >= 32 MiB", capBytes)
@@ -333,29 +337,10 @@ func TestFixedWALMaxIncomingSuppressesBulk64MiBAhead(t *testing.T) {
 	if maxInc < fixedWALBulkSteppingMinIncoming {
 		t.Fatalf("maxIncoming=%d want >= %d", maxInc, fixedWALBulkSteppingMinIncoming)
 	}
-	if aheadBefore != nil {
-		t.Fatal("unexpected speculative 64 MiB .wal-ahead reserve spawned for multi-MiB bulk workload")
+	if aheadBefore == nil {
+		t.Fatalf("expected 64 MiB .wal-ahead reserve to be spawned in background for 32 MiB bulk container (cap=%d phys=%d pendSucc=%v pendRots=%d)", capBytes, physBytes, pendSucc, pendRots)
 	}
-
-	// Now append a tiny 72-byte barrier frame while >50% full: maxIncoming must
-	// still suppress spawning a wasted 64 MiB .wal-ahead reserve.
-	smallBarrier := CommandEnvelope{
-		Version:         CommandFrameVersionV2,
-		DurabilityClass: CommandDurabilityDurable,
-		Kind:            CommandKindDurablePrefixBarrier,
-		Scope:           CommandScopeSystem,
-		PayloadFormat:   PayloadFormatDurablePrefixBarrierV1,
-	}
-	if _, err := j.AppendCommand(smallBarrier); err != nil {
-		t.Fatal(err)
-	}
-	if err := j.Flush(); err != nil {
-		t.Fatal(err)
-	}
-	j.mu.Lock()
-	aheadAfter := j.fixedAhead
-	j.mu.Unlock()
-	if aheadAfter != nil {
-		t.Fatal("trailing small barrier on 32 MiB bulk container spawned unwanted 64 MiB .wal-ahead reserve")
+	if aheadBefore.plannedCapacity < 64<<20 {
+		t.Fatalf("plannedCapacity=%d want >= 64 MiB", aheadBefore.plannedCapacity)
 	}
 }

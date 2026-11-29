@@ -17,7 +17,7 @@ import (
 
 const (
 	fixedWALAheadPrefix      = ".wal-ahead-"
-	fixedWALAheadWaitTimeout = 150 * time.Millisecond
+	fixedWALAheadWaitTimeout = 3 * time.Second
 )
 
 // One slot is owned by one journal, never by a Writer or resource token. All
@@ -217,14 +217,6 @@ func (j *CommandJournal) maybeStartFixedWALAheadLocked(incoming int64) error {
 		} else {
 			occupiedPhysical = current.capacity
 		}
-	}
-	effectiveIncoming := max(incoming, current.maxIncoming)
-	if current.capacity >= 32<<20 && effectiveIncoming >= fixedWALBulkSteppingMinIncoming {
-		// Multi-MiB bulk frames on a >=32 MiB container should not speculatively
-		// allocate and fsync a 64 MiB zero-filled ahead-reserve: doing so both
-		// contends with foreground fdatasyncs and forces an extra wal directory
-		// fsync if a checkpoint cancels the unused reserve right after the batch.
-		return nil
 	}
 	halfReached := occupiedPhysical-fixedWALHeaderSize >= (current.capacity-fixedWALHeaderSize+1)/2
 	nextFrameOverflows := false

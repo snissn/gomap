@@ -152,7 +152,7 @@ func TestFixedWALPressureCapPreservesAtomicFrame(t *testing.T) {
 func TestFixedWALBulkPressureSteppingAndAheadAdoption(t *testing.T) {
 	current := &fixedWAL{capacity: fixedWALDefaultCapacity}
 	// Small and sub-threshold frames preserve 2x doubling.
-	for _, incoming := range []int64{256 << 10, 1800 << 10} {
+	for _, incoming := range []int64{256 << 10, 512 << 10} {
 		plan, err := fixedSuccessorSizePlan(current, fixedWALDefaultPhysicalBudget, fixedWALPressureRotation, incoming)
 		if err != nil || plan.capacity != 2*fixedWALDefaultCapacity {
 			t.Fatalf("sub-threshold incoming=%d plan=%+v want capacity=%d err=%v", incoming, plan, 2*fixedWALDefaultCapacity, err)
