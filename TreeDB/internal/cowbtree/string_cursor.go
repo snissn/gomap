@@ -185,7 +185,10 @@ func (c *StringCursor[V]) Step(w Work) (done bool, err error) {
 				c.index = 0
 				if c.direction < 0 {
 					c.child = len(c.node.items)
-					c.index = len(c.node.items) - 1
+					c.index = len(c.node.items)
+					if c.node.leaf() {
+						c.index--
+					}
 				}
 				c.phase = pushPhase
 			}
@@ -193,7 +196,7 @@ func (c *StringCursor[V]) Step(w Work) (done bool, err error) {
 			if c.lo == c.hi {
 				c.child = c.lo
 				c.index = c.lo
-				if c.direction < 0 {
+				if c.direction < 0 && c.node.leaf() {
 					c.index--
 				}
 				c.phase = pushPhase
@@ -276,6 +279,9 @@ func (c *StringCursor[V]) Step(w Work) (done bool, err error) {
 			if len(c.stack) == 0 {
 				c.finishEmpty()
 			} else {
+				if c.direction < 0 {
+					c.stack[len(c.stack)-1].i--
+				}
 				c.phase = candidatePhase
 			}
 		case movePhase:
@@ -292,15 +298,12 @@ func (c *StringCursor[V]) Step(w Work) (done bool, err error) {
 				s.i += c.direction
 				c.phase = candidatePhase
 			} else {
-				c.child = s.i
 				if c.direction > 0 {
-					c.child++
-				}
-				s.i += c.direction
-				// Endpoint descent within the selected child, not another root seek.
-				if c.direction > 0 {
+					s.i++
+					c.child = s.i
 					c.op = First
 				} else {
+					c.child = s.i
 					c.op = Last
 				}
 				c.phase = childPhase

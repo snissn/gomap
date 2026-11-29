@@ -63,10 +63,11 @@ func TestNativeOrdinaryProjectedGenerationControls(t *testing.T) {
 		}
 		return ids, docs
 	}
-	// Prepare a real 64k-row active tail below the advisory generation watermark
-	// whose next 16k batch projects past MaxGenerationBytes under StandaloneCOWMemtableLimits.
-	const size = 16000
-	const seedBatches = 4
+	// Prepare a real active tail below the advisory generation watermark (48 MiB)
+	// whose next batch demands >16 MiB and projects past MaxGenerationBytes (64 MiB)
+	// under StandaloneCOWMemtableLimits even with compact sorted-run bulk staging.
+	const size = 44000
+	const seedBatches = 2
 	for i := 0; i < seedBatches; i++ {
 		ids, docs := batch(i*size, size)
 		if stored, err := col.InsertBatch(ids, docs); err != nil || len(stored) != size {
@@ -136,10 +137,10 @@ func TestNativeOrdinaryProjectedGenerationControls(t *testing.T) {
 		})
 	})
 	t.Run("request_larger_than_fresh_generation", func(t *testing.T) {
-		// 90k 470B rows require >64 MiB on a fresh empty generation (~47.5 MiB
-		// payload + ~24 MiB COW node bound), so even with compact bulk staging
-		// it genuinely exceeds MaxGenerationBytes without tripping MaxInFlightBytes.
-		oversizedIDs, oversizedDocs := batch(seedBatches*size, 90000)
+		// 140k 470B rows require >64 MiB of payload alone on a fresh empty
+		// generation, so even with compact sorted-run/arena staging it genuinely
+		// exceeds MaxGenerationBytes without tripping MaxInFlightBytes.
+		oversizedIDs, oversizedDocs := batch(seedBatches*size, 140000)
 		checkCapacity(t, func() error {
 			_, err := col.InsertBatch(oversizedIDs, oversizedDocs)
 			return err

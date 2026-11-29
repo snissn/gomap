@@ -146,6 +146,13 @@ func (db *DB) ReadValueLogRecordAppend(ptr page.ValuePtr, dst []byte) ([]byte, e
 // AppendValueLogValues appends values through the configured persistent value
 // log appender.
 func (db *DB) AppendValueLogValues(values [][]byte) ([]page.ValuePtr, error) {
+	return db.appendValueLogValuesWithProtect(values, func(ptrs []page.ValuePtr) error {
+		db.protectPendingValueLogAppendPtrs(ptrs)
+		return nil
+	})
+}
+
+func (db *DB) appendValueLogValuesWithProtect(values [][]byte, protect func([]page.ValuePtr) error) ([]page.ValuePtr, error) {
 	if len(values) == 0 {
 		return nil, nil
 	}
@@ -168,7 +175,11 @@ func (db *DB) AppendValueLogValues(values [][]byte) ([]page.ValuePtr, error) {
 	if err := db.emitValueLogDependencyAppend(ptrs); err != nil {
 		return nil, err
 	}
-	db.protectPendingValueLogAppendPtrs(ptrs)
+	if protect != nil {
+		if err := protect(ptrs); err != nil {
+			return nil, err
+		}
+	}
 	return ptrs, nil
 }
 

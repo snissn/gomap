@@ -1,6 +1,7 @@
 package memtable
 
 import (
+	"math/bits"
 	"unsafe"
 
 	btree "github.com/snissn/gomap/TreeDB/internal/cowbtree"
@@ -658,55 +659,69 @@ func cowDeltaScanMerged(tree *btree.Map[string, cowValue], l0 []cowDeltaEntry, l
 // --- Compact (< 256B) zero-alloc work-charged resumable (L0, L1) traversal ---
 
 const (
-	deltaPhaseDone      uint8 = 0
-	deltaPhaseSearchL0  uint8 = 1
-	deltaPhaseSearchL1C uint8 = 2
-	deltaPhaseSearchL1E uint8 = 3
-	deltaPhaseSkipEq    uint8 = 4
-	deltaPhaseCompare   uint8 = 5
+	deltaPhaseDone             uint8 = 0
+	deltaPhaseSearchL0         uint8 = 1
+	deltaPhaseSearchL1C        uint8 = 2
+	deltaPhaseSearchL1E        uint8 = 3
+	deltaPhaseSearchBulk       uint8 = 4
+	deltaPhaseSkipEq           uint8 = 5
+	deltaPhaseCompareBulk      uint8 = 6
+	deltaPhaseCompare          uint8 = 7
+	deltaPhaseCompareBulkFinal uint8 = 8
+
+	deltaWinL0   uint8 = 1 << 0
+	deltaWinL1   uint8 = 1 << 1
+	deltaWinBulk uint8 = 1 << 2
 )
 
 // cowDeltaTraversal is a compact, zero-allocation, byte-by-byte work-charged
-// resumable cursor over the (L0, L1) front buffer (precedence L0 > L1).
-// It keeps sizeof(cowDeltaTraversal) < 256B so tight work budgets succeed.
+// resumable cursor over the (L0, L1, optional bulk) front buffer (precedence
+// L0 > L1 > bulk). It keeps sizeof(cowDeltaTraversal) < 256B so tight work
+// budgets succeed.
 type cowDeltaTraversal struct {
-	l0        []cowDeltaEntry
-	l1        *cowDeltaL1
-	l0Idx     int
-	l1Chunk   int
-	l1Entry   int
-	lo, hi    int
-	mid       int
-	cmpOffset int
-	key       string
-	op        btree.Operation
-	phase     uint8
-	direction int8
-	l0Ready   bool
-	l1Ready   bool
-	l0Win     bool
-	equalL0L1 bool
-	ready     bool
-	started   bool
-	atstart   bool
-	atend     bool
-	pending   bool
-	cmpActive bool
-	skipEqL0  bool
-	skipEqL1  bool
-	seekL0    bool
-	seekL1    bool
-	subOp     btree.Operation
+	l0         []cowDeltaEntry
+	l1         *cowDeltaL1
+	bulk       *cowBulkTraversal
+	l0Idx      int
+	l1Chunk    int
+	l1Entry    int
+	lo, hi     int
+	mid        int
+	cmpOffset  int
+	key        string
+	op         btree.Operation
+	phase      uint8
+	direction  int8
+	winSources uint8
+	l0Ready    bool
+	l1Ready    bool
+	ready      bool
+	started    bool
+	atstart    bool
+	atend      bool
+	pending    bool
+	cmpActive  bool
+	skipEqL0   bool
+	skipEqL1   bool
+	seekL0     bool
+	seekL1     bool
+	subOp      btree.Operation
 }
 
 func (d *cowDeltaTraversal) currentEntry() (cowDeltaEntry, bool) {
 	if !d.ready {
 		return cowDeltaEntry{}, false
 	}
-	if d.l0Win {
+	if d.winSources&deltaWinL0 != 0 {
 		return d.l0[d.l0Idx], true
 	}
-	return d.l1.chunks[d.l1Chunk].entries[d.l1Entry], true
+	if d.winSources&deltaWinL1 != 0 {
+		return d.l1.chunks[d.l1Chunk].entries[d.l1Entry], true
+	}
+	if d.winSources&deltaWinBulk != 0 && d.bulk != nil && d.bulk.winRun >= 0 {
+		return d.bulk.currentEntry(), true
+	}
+	return cowDeltaEntry{}, false
 }
 
 func (d *cowDeltaTraversal) Begin(op btree.Operation, key string, work *COWTraversalWork) error {
@@ -725,6 +740,10 @@ func (d *cowDeltaTraversal) Begin(op btree.Operation, key string, work *COWTrave
 	d.skipEqL1 = false
 	d.seekL0 = false
 	d.seekL1 = false
+	if d.bulk != nil {
+		d.bulk.seekMask = 0
+		d.bulk.skipMask = 0
+	}
 	switch op {
 	case btree.Close:
 		d.ready = false
@@ -738,6 +757,12 @@ func (d *cowDeltaTraversal) Begin(op btree.Operation, key string, work *COWTrave
 		d.seekL1 = d.l1 != nil && len(d.l1.chunks) > 0
 		d.l0Ready = false
 		d.l1Ready = false
+		if d.bulk != nil {
+			d.bulk.seekMask = d.bulk.allMask()
+			d.bulk.validMask = 0
+			d.bulk.winRun = -1
+			d.bulk.winMask = 0
+		}
 		d.initNextSearchPhase()
 	default:
 		d.pending = false
@@ -745,6 +770,30 @@ func (d *cowDeltaTraversal) Begin(op btree.Operation, key string, work *COWTrave
 		return btree.ErrOperation
 	}
 	return nil
+}
+
+func (d *cowDeltaTraversal) initComparePhase() {
+	d.cmpOffset = 0
+	if d.bulk != nil {
+		if d.bulk.validMask == 0 {
+			d.bulk.winRun = -1
+			d.bulk.winMask = 0
+		} else {
+			r0 := bits.TrailingZeros32(d.bulk.validMask)
+			bit0 := uint32(1) << uint(r0)
+			d.bulk.cmpWinRun = int8(r0)
+			d.bulk.cmpWinMask = bit0
+			d.bulk.cmpMask = d.bulk.validMask &^ bit0
+			if d.bulk.cmpMask == 0 {
+				d.bulk.winRun = int8(r0)
+				d.bulk.winMask = bit0
+			} else {
+				d.phase = deltaPhaseCompareBulk
+				return
+			}
+		}
+	}
+	d.phase = deltaPhaseCompare
 }
 
 func (d *cowDeltaTraversal) initNextSearchPhase() {
@@ -766,13 +815,23 @@ func (d *cowDeltaTraversal) initNextSearchPhase() {
 		d.phase = deltaPhaseSearchL1C
 		return
 	}
-	if d.skipEqL0 || d.skipEqL1 {
+	if d.bulk != nil && d.bulk.seekMask != 0 {
+		r := bits.TrailingZeros32(d.bulk.seekMask)
+		d.bulk.seekMask &^= uint32(1) << uint(r)
+		d.bulk.curRun = int8(r)
+		d.lo = 0
+		d.hi = len(d.bulk.runs.runs[r].entries)
+		d.cmpActive = false
+		d.cmpOffset = 0
+		d.phase = deltaPhaseSearchBulk
+		return
+	}
+	if d.skipEqL0 || d.skipEqL1 || (d.bulk != nil && d.bulk.skipMask != 0) {
 		d.cmpOffset = 0
 		d.phase = deltaPhaseSkipEq
 		return
 	}
-	d.cmpOffset = 0
-	d.phase = deltaPhaseCompare
+	d.initComparePhase()
 }
 
 func (d *cowDeltaTraversal) stepCompareBytes(a, b string, work *COWTraversalWork) (cmp int, done bool) {
@@ -818,6 +877,9 @@ func (d *cowDeltaTraversal) positionFirst() {
 		d.l1Entry = 0
 		d.l1Ready = false
 	}
+	if d.bulk != nil {
+		d.bulk.positionFirst()
+	}
 }
 
 func (d *cowDeltaTraversal) positionLast() {
@@ -840,6 +902,9 @@ func (d *cowDeltaTraversal) positionLast() {
 		d.l1Chunk = -1
 		d.l1Entry = -1
 		d.l1Ready = false
+	}
+	if d.bulk != nil {
+		d.bulk.positionLast()
 	}
 }
 
@@ -893,121 +958,113 @@ func (d *cowDeltaTraversal) Step(work *COWTraversalWork) (bool, error) {
 		switch d.op {
 		case btree.First:
 			d.positionFirst()
-			d.cmpOffset = 0
-			d.phase = deltaPhaseCompare
+			d.initComparePhase()
 		case btree.Last:
 			d.positionLast()
-			d.cmpOffset = 0
-			d.phase = deltaPhaseCompare
+			d.initComparePhase()
 		case btree.Next:
 			if !d.ready {
 				if !d.started || d.atstart {
 					d.positionFirst()
-					d.cmpOffset = 0
-					d.phase = deltaPhaseCompare
+					d.initComparePhase()
 				} else {
 					d.pending, d.key = false, ""
 					return true, nil
 				}
 			} else if d.direction >= 0 {
-				if d.l0Win || d.equalL0L1 {
+				if d.winSources&deltaWinL0 != 0 {
 					d.stepL0Forward()
 				}
-				if !d.l0Win || d.equalL0L1 {
+				if d.winSources&deltaWinL1 != 0 {
 					d.stepL1Forward()
 				}
+				if d.winSources&deltaWinBulk != 0 && d.bulk != nil {
+					d.bulk.stepWinForward()
+				}
 				d.direction = 1
-				d.cmpOffset = 0
-				d.phase = deltaPhaseCompare
+				d.initComparePhase()
 			} else {
 				// Direction reversal: Prev/Last/SeekLE -> Next.
 				cur, _ := d.currentEntry()
 				d.direction = 1
-				if d.equalL0L1 {
+				d.key = cur.key
+				d.subOp = btree.SeekGE
+				if d.winSources&deltaWinL0 != 0 {
 					d.stepL0Forward()
-					d.stepL1Forward()
-					d.cmpOffset = 0
-					d.phase = deltaPhaseCompare
-				} else if d.l0Win {
-					d.stepL0Forward()
-					if d.l1 != nil && len(d.l1.chunks) > 0 {
-						d.key = cur.key
-						d.subOp = btree.SeekGE
-						d.seekL1 = true
-						d.skipEqL1 = true
-						d.initNextSearchPhase()
-					} else {
-						d.cmpOffset = 0
-						d.phase = deltaPhaseCompare
-					}
-				} else {
-					d.stepL1Forward()
-					if len(d.l0) > 0 {
-						d.key = cur.key
-						d.subOp = btree.SeekGE
-						d.seekL0 = true
-						d.skipEqL0 = true
-						d.initNextSearchPhase()
-					} else {
-						d.cmpOffset = 0
-						d.phase = deltaPhaseCompare
-					}
+				} else if len(d.l0) > 0 {
+					d.seekL0 = true
+					d.skipEqL0 = true
 				}
+				if d.winSources&deltaWinL1 != 0 {
+					d.stepL1Forward()
+				} else if d.l1 != nil && len(d.l1.chunks) > 0 {
+					d.seekL1 = true
+					d.skipEqL1 = true
+				}
+				if d.bulk != nil {
+					var stepped uint32
+					if d.winSources&deltaWinBulk != 0 {
+						stepped = d.bulk.winMask
+						d.bulk.stepWinForward()
+					}
+					other := d.bulk.allMask() &^ stepped
+					d.bulk.seekMask = other
+					d.bulk.skipMask = other
+					d.bulk.validMask &^= other
+				}
+				d.initNextSearchPhase()
 			}
 		case btree.Prev:
 			if !d.ready {
 				if d.atend {
 					d.positionLast()
-					d.cmpOffset = 0
-					d.phase = deltaPhaseCompare
+					d.initComparePhase()
 				} else {
 					d.pending, d.key = false, ""
 					return true, nil
 				}
 			} else if d.direction <= 0 {
-				if d.l0Win || d.equalL0L1 {
+				if d.winSources&deltaWinL0 != 0 {
 					d.stepL0Backward()
 				}
-				if !d.l0Win || d.equalL0L1 {
+				if d.winSources&deltaWinL1 != 0 {
 					d.stepL1Backward()
 				}
+				if d.winSources&deltaWinBulk != 0 && d.bulk != nil {
+					d.bulk.stepWinBackward()
+				}
 				d.direction = -1
-				d.cmpOffset = 0
-				d.phase = deltaPhaseCompare
+				d.initComparePhase()
 			} else {
 				// Direction reversal: Next/First/SeekGE -> Prev.
 				cur, _ := d.currentEntry()
 				d.direction = -1
-				if d.equalL0L1 {
+				d.key = cur.key
+				d.subOp = btree.SeekLE
+				if d.winSources&deltaWinL0 != 0 {
 					d.stepL0Backward()
-					d.stepL1Backward()
-					d.cmpOffset = 0
-					d.phase = deltaPhaseCompare
-				} else if d.l0Win {
-					d.stepL0Backward()
-					if d.l1 != nil && len(d.l1.chunks) > 0 {
-						d.key = cur.key
-						d.subOp = btree.SeekLE
-						d.seekL1 = true
-						d.skipEqL1 = true
-						d.initNextSearchPhase()
-					} else {
-						d.cmpOffset = 0
-						d.phase = deltaPhaseCompare
-					}
-				} else {
-					d.stepL1Backward()
-					if len(d.l0) > 0 {
-						d.key = cur.key
-						d.subOp = btree.SeekLE
-						d.seekL0 = true
-						d.skipEqL0 = true
-						d.initNextSearchPhase()
-					} else {
-						d.cmpOffset = 0
-						d.phase = deltaPhaseCompare
-					}
+				} else if len(d.l0) > 0 {
+					d.seekL0 = true
+					d.skipEqL0 = true
 				}
+				if d.winSources&deltaWinL1 != 0 {
+					d.stepL1Backward()
+				} else if d.l1 != nil && len(d.l1.chunks) > 0 {
+					d.seekL1 = true
+					d.skipEqL1 = true
+				}
+				if d.bulk != nil {
+					var stepped uint32
+					if d.winSources&deltaWinBulk != 0 {
+						stepped = d.bulk.winMask
+						d.bulk.stepWinBackward()
+					}
+					other := d.bulk.allMask() &^ stepped
+					d.bulk.seekMask = other
+					d.bulk.skipMask = other
+					d.bulk.validMask &^= other
+				}
+				d.initNextSearchPhase()
 			}
 		default:
 			d.pending, d.key = false, ""
@@ -1158,6 +1215,56 @@ func (d *cowDeltaTraversal) Step(work *COWTraversalWork) (bool, error) {
 			}
 			d.initNextSearchPhase()
 
+		case deltaPhaseSearchBulk:
+			r := int(d.bulk.curRun)
+			entries := d.bulk.runs.runs[r].entries
+			for d.lo < d.hi {
+				if !d.cmpActive {
+					if !work.Reserve(1, uint64(unsafe.Sizeof(cowDeltaEntry{}))) {
+						return false, nil
+					}
+					d.mid = d.lo + (d.hi-d.lo)/2
+					d.cmpOffset = 0
+					d.cmpActive = true
+				}
+				cmp, done := d.stepCompareBytes(entries[d.mid].key, d.key, work)
+				if !done {
+					return false, nil
+				}
+				d.cmpActive = false
+				if d.subOp == btree.SeekGE {
+					if cmp < 0 {
+						d.lo = d.mid + 1
+					} else {
+						d.hi = d.mid
+					}
+				} else {
+					if cmp <= 0 {
+						d.lo = d.mid + 1
+					} else {
+						d.hi = d.mid
+					}
+				}
+			}
+			bit := uint32(1) << uint(r)
+			if d.subOp == btree.SeekGE {
+				d.bulk.idx[r] = d.lo
+				if d.lo < len(entries) {
+					d.bulk.validMask |= bit
+				} else {
+					d.bulk.validMask &^= bit
+				}
+			} else {
+				idx := d.lo - 1
+				d.bulk.idx[r] = idx
+				if idx >= 0 && idx < len(entries) {
+					d.bulk.validMask |= bit
+				} else {
+					d.bulk.validMask &^= bit
+				}
+			}
+			d.initNextSearchPhase()
+
 		case deltaPhaseSkipEq:
 			if d.skipEqL0 {
 				if d.l0Ready {
@@ -1193,6 +1300,57 @@ func (d *cowDeltaTraversal) Step(work *COWTraversalWork) (bool, error) {
 				d.skipEqL1 = false
 				d.cmpOffset = 0
 			}
+			if d.bulk != nil {
+				for d.bulk.skipMask != 0 {
+					r := bits.TrailingZeros32(d.bulk.skipMask)
+					bit := uint32(1) << uint(r)
+					if d.bulk.validMask&bit != 0 {
+						cmp, done := d.stepCompareBytes(d.bulk.runs.runs[r].entries[d.bulk.idx[r]].key, d.key, work)
+						if !done {
+							return false, nil
+						}
+						if cmp == 0 {
+							if d.direction >= 0 {
+								d.bulk.stepRunForward(r)
+							} else {
+								d.bulk.stepRunBackward(r)
+							}
+						}
+					}
+					d.bulk.skipMask &^= bit
+					d.cmpOffset = 0
+				}
+			}
+			d.initComparePhase()
+
+		case deltaPhaseCompareBulk:
+			reverse := d.op == btree.Prev || d.op == btree.Last || d.op == btree.SeekLE
+			for d.bulk.cmpMask != 0 {
+				r := bits.TrailingZeros32(d.bulk.cmpMask)
+				bit := uint32(1) << uint(r)
+				wRun := int(d.bulk.cmpWinRun)
+				cmp, done := d.stepCompareBytes(
+					d.bulk.runs.runs[r].entries[d.bulk.idx[r]].key,
+					d.bulk.runs.runs[wRun].entries[d.bulk.idx[wRun]].key,
+					work,
+				)
+				if !done {
+					return false, nil
+				}
+				if cmp == 0 {
+					// r > wRun because TrailingZeros32 scans in ascending order; newer shadows older.
+					d.bulk.cmpWinRun = int8(r)
+					d.bulk.cmpWinMask |= bit
+				} else if (!reverse && cmp < 0) || (reverse && cmp > 0) {
+					d.bulk.cmpWinRun = int8(r)
+					d.bulk.cmpWinMask = bit
+				}
+				d.bulk.cmpMask &^= bit
+				d.cmpOffset = 0
+			}
+			d.bulk.winRun = d.bulk.cmpWinRun
+			d.bulk.winMask = d.bulk.cmpWinMask
+			d.cmpOffset = 0
 			d.phase = deltaPhaseCompare
 
 		case deltaPhaseCompare:
@@ -1202,47 +1360,76 @@ func (d *cowDeltaTraversal) Step(work *COWTraversalWork) (bool, error) {
 			} else {
 				d.direction = 1
 			}
-			d.equalL0L1 = false
+			d.winSources = 0
 			if d.l0Ready && d.l1Ready {
 				cmp, done := d.stepCompareBytes(d.l0[d.l0Idx].key, d.l1.chunks[d.l1Chunk].entries[d.l1Entry].key, work)
 				if !done {
 					return false, nil
 				}
 				if cmp == 0 {
-					d.l0Win = true
-					d.equalL0L1 = true
+					d.winSources = deltaWinL0 | deltaWinL1
 				} else if (!reverse && cmp < 0) || (reverse && cmp > 0) {
-					d.l0Win = true
+					d.winSources = deltaWinL0
 				} else {
-					d.l0Win = false
+					d.winSources = deltaWinL1
 				}
-				d.ready = true
 			} else if d.l0Ready {
-				d.l0Win = true
-				d.ready = true
+				d.winSources = deltaWinL0
 			} else if d.l1Ready {
-				d.l0Win = false
-				d.ready = true
-			} else {
-				d.ready = false
+				d.winSources = deltaWinL1
 			}
-			d.started = true
-			if d.ready {
-				d.atstart = false
-				d.atend = false
-			} else if reverse {
-				d.atstart = true
-				d.atend = false
-			} else {
-				d.atstart = false
-				d.atend = true
+			if d.bulk != nil && d.bulk.winRun >= 0 {
+				if d.winSources == 0 {
+					d.winSources = deltaWinBulk
+				} else {
+					d.cmpOffset = 0
+					d.phase = deltaPhaseCompareBulkFinal
+					continue
+				}
 			}
-			d.phase = deltaPhaseDone
-			d.pending = false
-			d.key = ""
+			d.finishCompare(reverse)
+			return true, nil
+
+		case deltaPhaseCompareBulkFinal:
+			reverse := d.op == btree.Prev || d.op == btree.Last || d.op == btree.SeekLE
+			var topKey string
+			if d.winSources&deltaWinL0 != 0 {
+				topKey = d.l0[d.l0Idx].key
+			} else {
+				topKey = d.l1.chunks[d.l1Chunk].entries[d.l1Entry].key
+			}
+			bulkKey := d.bulk.currentEntry().key
+			cmp, done := d.stepCompareBytes(topKey, bulkKey, work)
+			if !done {
+				return false, nil
+			}
+			if cmp == 0 {
+				d.winSources |= deltaWinBulk
+			} else if (!reverse && cmp > 0) || (reverse && cmp < 0) {
+				d.winSources = deltaWinBulk
+			}
+			d.finishCompare(reverse)
 			return true, nil
 		}
 	}
+}
+
+func (d *cowDeltaTraversal) finishCompare(reverse bool) {
+	d.ready = d.winSources != 0
+	d.started = true
+	if d.ready {
+		d.atstart = false
+		d.atend = false
+	} else if reverse {
+		d.atstart = true
+		d.atend = false
+	} else {
+		d.atstart = false
+		d.atend = true
+	}
+	d.phase = deltaPhaseDone
+	d.pending = false
+	d.key = ""
 }
 
 func (d *cowDeltaTraversal) Ready() bool { return d.ready && !d.pending }

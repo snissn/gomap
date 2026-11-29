@@ -17,7 +17,7 @@ import (
 // These are the two canonical BSON0 cells, with the original standalone caps
 // and no test-driven maintenance while inserting.
 func TestNativeOrdinaryProjectedGenerationPressure(t *testing.T) {
-	for _, batchSize := range []int{1000, 16000} {
+	for _, batchSize := range []int{1000, 16000, 128000} {
 		t.Run(strconv.Itoa(batchSize), func(t *testing.T) {
 			testNativeOrdinaryProjectedGenerationPressure(t, batchSize)
 		})
@@ -26,11 +26,13 @@ func TestNativeOrdinaryProjectedGenerationPressure(t *testing.T) {
 
 func testNativeOrdinaryProjectedGenerationPressure(t *testing.T, batchSize int) {
 	rows := 100000
-	if batchSize >= 16000 {
-		// Compact sorted bulk COW staging eliminates intermediate node churn so
-		// 100k ~250B rows fit inside one 64 MiB generation; 180k rows cross the
-		// below-watermark projected refusal threshold and trigger auto-rollover.
-		rows = 180000
+	if batchSize >= 128000 {
+		// With tiered sorted-run bulk staging and exact arena payload accounting,
+		// 1k- and 16k-row batches demand well below limit/4 (16 MiB). A 128k-row
+		// batch demands >21 MiB (>16 MiB), so 2 batches stay below the 48 MiB
+		// watermark and batch 3 (384k rows total) crosses 64 MiB to trigger a
+		// below-watermark projected refusal and automatic physical rollover.
+		rows = 384000
 	}
 	const publications = "treedb.cache.cow.publications_total"
 	const rollovers = "treedb.cache.cow.rollovers_total"
@@ -201,11 +203,11 @@ func testNativeOrdinaryProjectedGenerationPressure(t *testing.T, batchSize int) 
 	}
 	final := owner.Stats()
 	if acknowledged == rows {
-		// Under the tight non-delete node bound, 1,000-row batches demand well
-		// below limit/4 (16 MiB) and fit in a single 64 MiB generation without
-		// a below-watermark projected refusal, whereas 16,000-row batches trigger
-		// a projected refusal below the advisory watermark and auto-rollover.
-		if batchSize >= 16000 && (stat(final, rollovers) <= stat(initial, rollovers) || underWatermarkRefusals == 0) {
+		// Under tiered sorted-run bulk staging and exact arena payload accounting,
+		// 1,000- and 16,000-row batches demand well below limit/4 (16 MiB),
+		// whereas 128,000-row batches demand >16 MiB and trigger a projected
+		// refusal below the advisory watermark and auto-rollover.
+		if batchSize >= 128000 && (stat(final, rollovers) <= stat(initial, rollovers) || underWatermarkRefusals == 0) {
 			t.Error("no automatic physical rollover from a projected refusal below the advisory watermark")
 		}
 	}

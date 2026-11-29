@@ -1,6 +1,9 @@
 package cowbtree
 
-import "testing"
+import (
+	"fmt"
+	"testing"
+)
 
 type uintCursorTestWork struct{ records, bytes, recordLimit, byteLimit uint64 }
 
@@ -111,4 +114,109 @@ func TestUintCursorResumableMultiLevelAndRebind(t *testing.T) {
 	if !c.Closed() || c.Ready() {
 		t.Fatal("close retained result")
 	}
+}
+
+func TestStringAndUintCursorMultiLevelDirectionReversal(t *testing.T) {
+	const n = 500
+	sm := NewMap[string, int](32)
+	um := NewMap[uint64, int](32)
+	for i := 0; i < n; i++ {
+		sm.Load(fmt.Sprintf("k/%05d", i), i)
+		um.Load(uint64(i), i)
+	}
+	stree := sm.ImmutableCopy()
+	utree := um.ImmutableCopy()
+	if stree.Height() < 2 || utree.Height() < 2 {
+		t.Fatalf("expected multi-level trees, got heights %d and %d", stree.Height(), utree.Height())
+	}
+
+	w := uintCursorTestWork{recordLimit: 10, byteLimit: 1 << 20}
+	sc, ok := NewStringCursor(stree, 8, &w)
+	if !ok {
+		t.Fatal("NewStringCursor refused")
+	}
+	strReq := func(op Operation, key string) (string, int, bool) {
+		t.Helper()
+		rw := uintCursorTestWork{recordLimit: 4, byteLimit: 4096}
+		if err := sc.Begin(op, key, &rw); err != nil {
+			t.Fatal(err)
+		}
+		for range 10000 {
+			done, err := sc.Step(&rw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if done {
+				return sc.Current()
+			}
+			rw = uintCursorTestWork{recordLimit: 4, byteLimit: 4096}
+		}
+		t.Fatal("string cursor made no progress")
+		return "", 0, false
+	}
+
+	// Forward walk reversing Prev -> Next at every single item (including every leaf/internal boundary).
+	k, v, ok := strReq(First, "")
+	if !ok || v != 0 {
+		t.Fatalf("First=(%q,%d,%v)", k, v, ok)
+	}
+	for i := 1; i < n; i++ {
+		k, v, ok = strReq(Next, "")
+		if !ok || v != i {
+			t.Fatalf("Next[%d]=(%q,%d,%v)", i, k, v, ok)
+		}
+		pk, pv, pok := strReq(Prev, "")
+		if !pok || pv != i-1 {
+			t.Fatalf("Prev[%d]=(%q,%d,%v) want %d", i, pk, pv, pok, i-1)
+		}
+		fk, fv, fok := strReq(Next, "")
+		if !fok || fv != i {
+			t.Fatalf("ReNext[%d]=(%q,%d,%v) want %d", i, fk, fv, fok, i)
+		}
+	}
+	// Reverse walk reversing Next -> Prev at every single item.
+	k, v, ok = strReq(Last, "")
+	if !ok || v != n-1 {
+		t.Fatalf("Last=(%q,%d,%v)", k, v, ok)
+	}
+	for i := n - 2; i >= 0; i-- {
+		k, v, ok = strReq(Prev, "")
+		if !ok || v != i {
+			t.Fatalf("RevPrev[%d]=(%q,%d,%v)", i, k, v, ok)
+		}
+		nk, nv, nok := strReq(Next, "")
+		if !nok || nv != i+1 {
+			t.Fatalf("RevNext[%d]=(%q,%d,%v) want %d", i, nk, nv, nok, i+1)
+		}
+		bk, bv, bok := strReq(Prev, "")
+		if !bok || bv != i {
+			t.Fatalf("RePrev[%d]=(%q,%d,%v) want %d", i, bk, bv, bok, i)
+		}
+	}
+	strReq(Close, "")
+
+	w = uintCursorTestWork{recordLimit: 10, byteLimit: 1 << 20}
+	uc, ok := NewUintCursor(utree, 8, &w)
+	if !ok {
+		t.Fatal("NewUintCursor refused")
+	}
+	_, uv, uok := uintCursorTestRequest(t, &uc, First, 0)
+	if !uok || uv != 0 {
+		t.Fatalf("Uint First=(%d,%v)", uv, uok)
+	}
+	for i := 1; i < n; i++ {
+		_, uv, uok = uintCursorTestRequest(t, &uc, Next, 0)
+		if !uok || uv != i {
+			t.Fatalf("Uint Next[%d]=(%d,%v)", i, uv, uok)
+		}
+		_, pv, pok := uintCursorTestRequest(t, &uc, Prev, 0)
+		if !pok || pv != i-1 {
+			t.Fatalf("Uint Prev[%d]=(%d,%v) want %d", i, pv, pok, i-1)
+		}
+		_, fv, fok := uintCursorTestRequest(t, &uc, Next, 0)
+		if !fok || fv != i {
+			t.Fatalf("Uint ReNext[%d]=(%d,%v) want %d", i, fv, fok, i)
+		}
+	}
+	uintCursorTestRequest(t, &uc, Close, 0)
 }

@@ -94,6 +94,7 @@ type COWWriter struct {
 	delta         []cowDeltaEntry
 	deltaTail     []cowDeltaEntry // writer-owned write-once append-tail backing for L0
 	l1            *cowDeltaL1
+	bulk          *cowBulkRuns
 	deltaAdded    int
 	privateMaxKey string
 	hasPrivateMax bool
@@ -159,7 +160,7 @@ func ForkCOWWriter(root *COWRoot) (*COWWriter, error) {
 	g.activeWriters++
 	b.updateFastHeadroomLocked()
 	b.mu.Unlock()
-	w := &COWWriter{private: root.tree.ForkImmutable().SealOwned(), delta: root.delta, l1: root.l1, deltaAdded: root.deltaAdded, generation: g, maxEntries: root.Len()}
+	w := &COWWriter{private: root.tree.ForkImmutable().SealOwned(), delta: root.delta, l1: root.l1, bulk: root.bulk, deltaAdded: root.deltaAdded, generation: g, maxEntries: root.Len()}
 	w.privateMaxKey, _, w.hasPrivateMax = w.private.Max()
 	if root.ordered != nil {
 		w.ordered = root.ordered.fork()
@@ -227,7 +228,7 @@ func cowWriterConstructionCharge(resourceLimit int) uint64 {
 func (w *COWWriter) BindReservedEmptyRoot(id COWResourceID, release func()) (*COWRoot, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.closed || w.pending != nil || w.private.Len() != 0 || len(w.delta) != 0 || w.l1 != nil || (w.ordered != nil && w.ordered.len() != 0) || release == nil {
+	if w.closed || w.pending != nil || w.private.Len() != 0 || len(w.delta) != 0 || w.l1 != nil || w.bulk != nil || (w.ordered != nil && w.ordered.len() != 0) || release == nil {
 		return nil, ErrCOWPending
 	}
 	g := w.generation
@@ -470,6 +471,13 @@ func (w *COWWriter) l1Count() int {
 	return w.l1.count
 }
 
+func (w *COWWriter) bulkCount() int {
+	if w.bulk == nil {
+		return 0
+	}
+	return w.bulk.count
+}
+
 func (w *COWWriter) l1AllowsMerge(nextL1Count int) bool {
 	if nextL1Count > cowDeltaL1MaxEntries {
 		return false
@@ -479,7 +487,7 @@ func (w *COWWriter) l1AllowsMerge(nextL1Count int) bool {
 	// Account for up to cowDeltaL0MaxEntries + 1 more keys arriving before L1
 	// is next flushed to the B-tree, so the eventual Path-3 flush cannot spike
 	// past budgetCap.
-	flushOps := nextL1Count + cowDeltaL0MaxEntries + 1
+	flushOps := w.bulkCount() + nextL1Count + cowDeltaL0MaxEntries + 1
 	logicalAfter := w.private.Len() + w.deltaAdded + 1 + cowDeltaL0MaxEntries
 	h := cowMaximumHeight(logicalAfter)
 	if ph := w.private.Height(); ph > h {
@@ -528,6 +536,93 @@ func (w *COWWriter) canMergeToL1(entries []COWMutation, opts COWPrepareOptions) 
 	return idx, plan, true
 }
 
+func (w *COWWriter) canUseBulkRun(entries []COWMutation, opts COWPrepareOptions) (cowBulkAppendPlan, bool) {
+	if w.ordered != nil || opts.ResourceSlots != 0 ||
+		len(entries) < cowBulkMinBatchEntries ||
+		w.private.Len() < cowBulkMinTreeEntries ||
+		len(w.delta) != 0 || w.l1 != nil {
+		return cowBulkAppendPlan{}, false
+	}
+	if !cowEntriesStrictlySortedNonDelete(entries) {
+		return cowBulkAppendPlan{}, false
+	}
+	return cowBulkPlanAppend(w.bulk, len(entries))
+}
+
+func (w *COWWriter) estimateBulkRun(entries []COWMutation, opts COWPrepareOptions, plan cowBulkAppendPlan, reusePrepared bool) (COWCharge, error) {
+	var c COWCharge
+	if opts.ResourceSlots < 0 || opts.ResourceSlots > w.generation.budget.limits.MaxResources {
+		return c, ErrCOWCapacity
+	}
+	maxInt := int(^uint(0) >> 1)
+	if w.bulkCount() > maxInt-w.private.Len() || len(entries) > maxInt-w.private.Len()-w.bulkCount() {
+		return c, ErrCOWCapacity
+	}
+	logicalLen := w.private.Len() + w.deltaAdded
+	if len(entries) > maxInt-logicalLen {
+		return c, ErrCOWCapacity
+	}
+	logicalAfter := logicalLen + len(entries)
+	c.Height = cowMaximumHeight(logicalAfter)
+	if h := w.private.Height(); h > c.Height {
+		c.Height = h
+	}
+	var perKeyAdmitted, perValAdmitted, totalKeyBytes, totalValBytes uint64
+	add := func(dst *uint64, n uint64) bool { v, ok := cowAdd(*dst, n); *dst = v; return ok }
+	for _, e := range entries {
+		if e.Flags&node.FlagPointer != 0 && e.Flags&node.FlagTombstone != 0 {
+			return c, fmt.Errorf("COW entry has pointer and tombstone flags")
+		}
+		valueSize, ok := cowValueSize(len(e.Value))
+		if !ok {
+			return c, ErrCOWCapacity
+		}
+		kLen := uint64(len(e.Key))
+		if !add(&totalKeyBytes, kLen) || !add(&perKeyAdmitted, cowAllocation(kLen)) {
+			return c, ErrCOWCapacity
+		}
+		if _, isConst := cowIsEmptyConstantValue(e); !isConst {
+			vLen := uint64(valueSize)
+			if !add(&totalValBytes, vLen) || !add(&perValAdmitted, cowAllocation(vLen)) {
+				return c, ErrCOWCapacity
+			}
+		}
+	}
+	keyPayload := perKeyAdmitted
+	valPayload := perValAdmitted
+	if bytesToStringZeroCopy {
+		if totalValBytes > 0 {
+			if vc := cowAllocation(totalValBytes); vc < valPayload {
+				valPayload = vc
+			}
+		}
+		if totalKeyBytes > 0 {
+			if kc := cowAllocation(totalKeyBytes); kc < keyPayload {
+				keyPayload = kc
+			}
+		}
+	}
+	payload, ok := cowAdd(keyPayload, valPayload)
+	if !ok {
+		return c, ErrCOWCapacity
+	}
+	c.Nodes = plan.nodeCharge
+	c.Payload = payload
+	c.Wrappers = cowAllocation(uint64(unsafe.Sizeof(COWRoot{})))
+	if !reusePrepared {
+		c.Temporary = cowAllocation(uint64(unsafe.Sizeof(COWPrepared{})))
+	}
+	c.Resources = opts.ResourceBytes
+	c.Extra = opts.ExtraBytes
+	var total uint64
+	for _, n := range [...]uint64{c.Nodes, c.Payload, c.Wrappers, c.Temporary, c.Resources, c.Extra} {
+		if !add(&total, n) {
+			return c, ErrCOWCapacity
+		}
+	}
+	return c, nil
+}
+
 func (w *COWWriter) canAppendDeltaTail(inL0 bool, deltaIdx int) bool {
 	return !inL0 && deltaIdx == len(w.delta) && len(w.delta) > 0 &&
 		len(w.delta) < cap(w.deltaTail) && len(w.deltaTail) == len(w.delta) &&
@@ -554,6 +649,10 @@ func (w *COWWriter) estimateSingleDelta(e COWMutation, opts COWPrepareOptions, d
 	} else if l1Entry, ok := w.l1.get(e.Key); ok {
 		ownedKey = l1Entry.key
 		prevVal = l1Entry.value
+		keyExists = true
+	} else if bulkEntry, ok := w.bulk.get(e.Key); ok {
+		ownedKey = bulkEntry.key
+		prevVal = bulkEntry.value
 		keyExists = true
 	} else {
 		var inTree bool
@@ -592,16 +691,19 @@ func (w *COWWriter) estimateSingleDelta(e COWMutation, opts COWPrepareOptions, d
 		}
 		c.Nodes = cowDeltaCharge(nextDeltaLen)
 	}
+	valCharge := uint64(0)
+	if _, isConst := cowIsEmptyConstantValue(e); !isConst {
+		valCharge = cowAllocation(uint64(valueSize))
+	}
 	if !keyExists {
 		keyCharge := cowAllocation(uint64(len(e.Key)))
-		valCharge := cowAllocation(uint64(valueSize))
 		payload, ok := cowAdd(keyCharge, valCharge)
 		if !ok {
 			return c, "", "", false, false, ErrCOWCapacity
 		}
 		c.Payload = payload
 	} else {
-		c.Payload = cowAllocation(uint64(valueSize))
+		c.Payload = valCharge
 	}
 	c.Wrappers = cowAllocation(uint64(unsafe.Sizeof(COWRoot{})))
 	if !reusePrepared {
@@ -631,7 +733,7 @@ func (w *COWWriter) estimateWithProbePolicy(entries []COWMutation, opts COWPrepa
 	if opts.ResourceSlots < 0 || opts.ResourceSlots > w.generation.budget.limits.MaxResources {
 		return c, false, ErrCOWCapacity
 	}
-	bufLen := w.l1Count() + len(w.delta)
+	bufLen := w.bulkCount() + w.l1Count() + len(w.delta)
 	if bufLen > int(^uint(0)>>1)-w.private.Len() || len(entries) > int(^uint(0)>>1)-w.private.Len()-bufLen {
 		return c, false, ErrCOWCapacity
 	}
@@ -698,7 +800,7 @@ func (w *COWWriter) estimateWithProbePolicy(entries []COWMutation, opts COWPrepa
 	skippedNonEmptyProbes := false
 	if w.ordered == nil && len(entries) > 1 && !deletes {
 		totalOpsEstimate := bufLen + len(entries)
-		if w.private.Len() == 0 && len(w.delta) == 0 && w.l1 == nil {
+		if w.private.Len() == 0 && len(w.delta) == 0 && w.l1 == nil && w.bulk == nil {
 			skipRawBatchProbes = true
 		} else if preferSkipProbes && len(entries) >= 32 {
 			skipRawBatchProbes = true
@@ -711,9 +813,14 @@ func (w *COWWriter) estimateWithProbePolicy(entries []COWMutation, opts COWPrepa
 			}
 		}
 	}
+	sortedNonDeleteArena := w.ordered == nil && bytesToStringZeroCopy && len(entries) >= 2 && !deletes
+	var perKeyAdmitted, perValAdmitted, totalKeyBytes, totalValBytes uint64
 	for index, e := range entries {
 		if !e.Remove && e.Flags&node.FlagPointer != 0 && e.Flags&node.FlagTombstone != 0 {
 			return c, false, fmt.Errorf("COW entry has pointer and tombstone flags")
+		}
+		if sortedNonDeleteArena && index > 0 && bytes.Compare(entries[index-1].Key, e.Key) >= 0 {
+			sortedNonDeleteArena = false
 		}
 		if routing.routes(index) {
 			if cowHasKey(w.private, e.Key) {
@@ -734,7 +841,7 @@ func (w *COWWriter) estimateWithProbePolicy(entries []COWMutation, opts COWPrepa
 			if w.private.Len() != 0 && (!w.hasPrivateMax || cowKeyCompare(w.privateMaxKey, e.Key) >= 0) {
 				inTree = cowHasKey(w.private, e.Key)
 			}
-			exists = inTree || cowDeltaHasKey(w.delta, e.Key) || w.l1.hasKey(e.Key)
+			exists = inTree || cowDeltaHasKey(w.delta, e.Key) || w.l1.hasKey(e.Key) || w.bulk.hasKey(e.Key)
 		}
 		if !exists || e.Remove {
 			allReplace = false
@@ -762,10 +869,35 @@ func (w *COWWriter) estimateWithProbePolicy(entries []COWMutation, opts COWPrepa
 			if !replacement {
 				keyCharge = cowAllocation(uint64(len(e.Key)))
 			}
-			if !add(&c.Payload, keyCharge) || !add(&c.Payload, cowAllocation(uint64(valueSize))) {
+			valCharge := uint64(0)
+			if _, isConst := cowIsEmptyConstantValue(e); !isConst {
+				valCharge = cowAllocation(uint64(valueSize))
+				if sortedNonDeleteArena && !add(&totalValBytes, uint64(valueSize)) {
+					sortedNonDeleteArena = false
+				}
+			}
+			if sortedNonDeleteArena && !add(&totalKeyBytes, uint64(len(e.Key))) {
+				sortedNonDeleteArena = false
+			}
+			if !add(&perKeyAdmitted, keyCharge) || !add(&perValAdmitted, valCharge) {
 				return c, false, ErrCOWCapacity
 			}
 		}
+	}
+	if sortedNonDeleteArena {
+		if totalValBytes > 0 {
+			if vc := cowAllocation(totalValBytes); vc < perValAdmitted {
+				perValAdmitted = vc
+			}
+		}
+		if totalKeyBytes > 0 {
+			if kc := cowAllocation(totalKeyBytes); kc < perKeyAdmitted {
+				perKeyAdmitted = kc
+			}
+		}
+	}
+	if !add(&c.Payload, perKeyAdmitted) || !add(&c.Payload, perValAdmitted) {
+		return c, false, ErrCOWCapacity
 	}
 	// Across any one fork, each original node can be copied only once, even
 	// when deletes and inserts are interleaved. Fresh split nodes are private.
@@ -843,6 +975,9 @@ func (w *COWWriter) Estimate(entries []COWMutation, opts COWPrepareOptions) (COW
 		c, _, _, _, _, err := w.estimateSingleDelta(entries[0], opts, deltaIdx, false, true, plan, false)
 		return c, err
 	}
+	if bulkPlan, ok := w.canUseBulkRun(entries, opts); ok {
+		return w.estimateBulkRun(entries, opts, bulkPlan, false)
+	}
 	return w.estimate(entries, opts)
 }
 
@@ -854,6 +989,7 @@ type COWPrepared struct {
 	deltaTail         []cowDeltaEntry
 	deltaTailAppended bool
 	l1                *cowDeltaL1
+	bulk              *cowBulkRuns
 	deltaAdded        int
 	privateMaxKey     string
 	hasPrivateMax     bool
@@ -951,14 +1087,19 @@ func (w *COWWriter) prepare(dst *COWPrepared, entries []COWMutation, opts COWPre
 	var c COWCharge
 	var err error
 	var mergePlan cowL1MergePlan
+	var bulkPlan cowBulkAppendPlan
 	deltaIdx, inL0, useL0 := w.canUseL0(entries, opts)
 	mergeToL1 := false
+	useBulk := false
 	skippedNonEmptyProbes := false
 	if useL0 {
 		c, singleOwnedKey, singlePrevVal, singleKeyExists, singleBrandNew, err = w.estimateSingleDelta(entries[0], opts, deltaIdx, inL0, false, cowL1MergePlan{}, dst != nil)
 	} else if idx, plan, ok := w.canMergeToL1(entries, opts); ok {
 		deltaIdx, mergePlan, mergeToL1 = idx, plan, true
 		c, singleOwnedKey, singlePrevVal, singleKeyExists, singleBrandNew, err = w.estimateSingleDelta(entries[0], opts, deltaIdx, false, true, mergePlan, dst != nil)
+	} else if bp, ok := w.canUseBulkRun(entries, opts); ok {
+		bulkPlan, useBulk = bp, true
+		c, err = w.estimateBulkRun(entries, opts, bulkPlan, dst != nil)
 	} else {
 		c, skippedNonEmptyProbes, err = w.estimateWithProbePolicy(entries, opts, true)
 		if err == nil && dst != nil && opts.ResourceSlots == 0 {
@@ -1068,6 +1209,7 @@ func (w *COWWriter) prepare(dst *COWPrepared, entries []COWMutation, opts COWPre
 			*dst = COWPrepared{
 				writer:        w,
 				private:       w.private,
+				bulk:          w.bulk,
 				privateMaxKey: w.privateMaxKey,
 				hasPrivateMax: w.hasPrivateMax,
 				deltaAdded:    nextDeltaAdded,
@@ -1079,6 +1221,7 @@ func (w *COWWriter) prepare(dst *COWPrepared, entries []COWMutation, opts COWPre
 			p = &COWPrepared{
 				writer:        w,
 				private:       w.private,
+				bulk:          w.bulk,
 				privateMaxKey: w.privateMaxKey,
 				hasPrivateMax: w.hasPrivateMax,
 				deltaAdded:    nextDeltaAdded,
@@ -1121,7 +1264,40 @@ func (w *COWWriter) prepare(dst *COWPrepared, entries []COWMutation, opts COWPre
 		}
 		logicalDelta.replace(len(e.Key), value, singlePrevVal)
 		p.logicalBytes, p.logicalOverflow = logicalDelta.bytes, logicalDelta.overflow
-		p.root = &COWRoot{tree: p.private, delta: p.delta, l1: p.l1, deltaAdded: p.deltaAdded, generation: g}
+		p.root = &COWRoot{tree: p.private, delta: p.delta, l1: p.l1, bulk: p.bulk, deltaAdded: p.deltaAdded, generation: g}
+	} else if useBulk {
+		nextBulk, bulkAdded, bulkLogical, bulkNodes := cowBulkBuildAppend(w.private, w.privateMaxKey, w.hasPrivateMax, w.bulk, entries, bulkPlan, c.Payload)
+		nextDeltaAdded := w.deltaAdded + bulkAdded
+		if dst != nil {
+			*dst = COWPrepared{
+				writer:          w,
+				private:         w.private,
+				bulk:            nextBulk,
+				privateMaxKey:   w.privateMaxKey,
+				hasPrivateMax:   w.hasPrivateMax,
+				deltaAdded:      nextDeltaAdded,
+				charge:          c,
+				maxEntries:      w.private.Len() + nextDeltaAdded,
+				logicalBytes:    bulkLogical.bytes,
+				logicalOverflow: bulkLogical.overflow,
+			}
+			p = dst
+		} else {
+			p = &COWPrepared{
+				writer:          w,
+				private:         w.private,
+				bulk:            nextBulk,
+				privateMaxKey:   w.privateMaxKey,
+				hasPrivateMax:   w.hasPrivateMax,
+				deltaAdded:      nextDeltaAdded,
+				charge:          c,
+				maxEntries:      w.private.Len() + nextDeltaAdded,
+				logicalBytes:    bulkLogical.bytes,
+				logicalOverflow: bulkLogical.overflow,
+			}
+		}
+		p.root = &COWRoot{tree: p.private, bulk: p.bulk, deltaAdded: p.deltaAdded, generation: g}
+		actualNodes = bulkNodes
 	} else {
 		if dst != nil {
 			*dst = COWPrepared{writer: w, private: w.private.ForkImmutable(), charge: c, maxEntries: w.private.Len() + w.deltaAdded + len(entries)}
@@ -1131,8 +1307,16 @@ func (w *COWWriter) prepare(dst *COWPrepared, entries []COWMutation, opts COWPre
 				ids: make([]COWResourceID, 0, opts.ResourceSlots), owners: make([]cowResourceOwner, 0, opts.ResourceSlots), maxEntries: w.private.Len() + w.deltaAdded + len(entries)}
 		}
 		// Flush buffered front layers into the forked private tree in precedence
-		// order (L1 first, then L0 so L0 shadows L1). The opening root already
-		// reflects L1+L0, so do not adjust logicalDelta here.
+		// order (bulk oldest-to-newest, then L1, then L0 so higher precedence
+		// shadows lower). The opening root already reflects bulk+L1+L0, so do not
+		// adjust logicalDelta here.
+		if w.bulk != nil {
+			for i := range w.bulk.runs {
+				for _, de := range w.bulk.runs[i].entries {
+					p.private.Set(de.key, de.value)
+				}
+			}
+		}
 		if w.l1 != nil {
 			for _, ch := range w.l1.chunks {
 				for _, de := range ch.entries {
@@ -1201,7 +1385,7 @@ func (w *COWWriter) prepare(dst *COWPrepared, entries []COWMutation, opts COWPre
 			p.deltaTail[len(p.deltaTail)-1] = cowDeltaEntry{}
 			w.deltaTail = nil
 		}
-		p.private, p.ordered, p.delta, p.deltaTail, p.deltaTailAppended, p.l1, p.deltaAdded, p.privateMaxKey, p.hasPrivateMax, p.root, p.ids, p.owners, p.writer = nil, nil, nil, nil, false, nil, 0, "", false, nil, nil, nil, nil
+		p.private, p.ordered, p.delta, p.deltaTail, p.deltaTailAppended, p.l1, p.bulk, p.deltaAdded, p.privateMaxKey, p.hasPrivateMax, p.root, p.ids, p.owners, p.writer = nil, nil, nil, nil, false, nil, nil, 0, "", false, nil, nil, nil, nil
 		b.mu.Lock()
 		g.pending -= total
 		b.stats.ReservedBytes -= total
@@ -1416,6 +1600,7 @@ func (p *COWPrepared) Publish() *COWRoot {
 	w.delta = p.delta
 	w.deltaTail = p.deltaTail
 	w.l1 = p.l1
+	w.bulk = p.bulk
 	w.deltaAdded = p.deltaAdded
 	w.privateMaxKey = p.privateMaxKey
 	w.hasPrivateMax = p.hasPrivateMax
@@ -1432,6 +1617,7 @@ func (p *COWPrepared) Publish() *COWRoot {
 	p.deltaTail = nil
 	p.deltaTailAppended = false
 	p.l1 = nil
+	p.bulk = nil
 	p.deltaAdded = 0
 	p.privateMaxKey = ""
 	p.hasPrivateMax = false
@@ -1487,6 +1673,7 @@ func (p *COWPrepared) Cancel() COWRetirement {
 	p.ordered = nil
 	p.delta = nil
 	p.l1 = nil
+	p.bulk = nil
 	p.deltaAdded = 0
 	p.privateMaxKey = ""
 	p.hasPrivateMax = false
@@ -1610,6 +1797,7 @@ func (w *COWWriter) Close() COWRetirement {
 	w.delta = nil
 	w.deltaTail = nil
 	w.l1 = nil
+	w.bulk = nil
 	w.deltaAdded = 0
 	w.privateMaxKey = ""
 	w.hasPrivateMax = false
@@ -1639,13 +1827,14 @@ type COWRoot struct {
 	ordered    *cowOrderedTree
 	delta      []cowDeltaEntry
 	l1         *cowDeltaL1
+	bulk       *cowBulkRuns
 	deltaAdded int
 	generation *cowGeneration
 	refs       atomic.Int64
 }
 
 func (r *COWRoot) hasDelta() bool {
-	return len(r.delta) > 0 || r.l1 != nil
+	return len(r.delta) > 0 || r.l1 != nil || r.bulk != nil
 }
 
 // AcquireCapturedSource claims one already admitted original source cohort AND
@@ -1756,7 +1945,7 @@ func (r *COWRoot) Release() COWRetirement {
 		return COWRetirement{}
 	}
 	generation := r.generation
-	r.tree, r.ordered, r.delta, r.l1, r.deltaAdded, r.generation = nil, nil, nil, nil, 0, nil
+	r.tree, r.ordered, r.delta, r.l1, r.bulk, r.deltaAdded, r.generation = nil, nil, nil, nil, nil, 0, nil
 	return generation.release()
 }
 func (r *COWRoot) Len() int {
@@ -1774,6 +1963,11 @@ func (r *COWRoot) MinKey() (string, bool) {
 		return "", false
 	}
 	minKey, _, ok := r.tree.Min()
+	if r.bulk != nil && len(r.bulk.runs) > 0 {
+		if !ok || r.bulk.minKey < minKey {
+			minKey, ok = r.bulk.minKey, true
+		}
+	}
 	if r.l1 != nil && len(r.l1.chunks) > 0 {
 		firstChunk := r.l1.chunks[0]
 		if len(firstChunk.entries) > 0 {
@@ -1799,6 +1993,11 @@ func (r *COWRoot) MaxKey() (string, bool) {
 		return "", false
 	}
 	maxKey, _, ok := r.tree.Max()
+	if r.bulk != nil && len(r.bulk.runs) > 0 {
+		if !ok || r.bulk.maxKey > maxKey {
+			maxKey, ok = r.bulk.maxKey, true
+		}
+	}
 	if r.l1 != nil && len(r.l1.chunks) > 0 {
 		lastChunk := r.l1.chunks[len(r.l1.chunks)-1]
 		if len(lastChunk.entries) > 0 {
@@ -1844,6 +2043,11 @@ func (r *COWRoot) Get(key []byte) (COWRecord, bool) {
 			return e.value.record(e.key), true
 		}
 	}
+	if r.bulk != nil {
+		if e, ok := r.bulk.get(key); ok {
+			return e.value.record(e.key), true
+		}
+	}
 	if r.ordered == nil {
 		k, v, found := btree.GetEntryBytes(r.tree, key)
 		if !found {
@@ -1869,6 +2073,10 @@ func (r *COWRoot) ScanOwned(iter func(COWRecord) bool) {
 		r.scanOrderedMerged(iter)
 		return
 	}
+	if r.bulk != nil {
+		cowDeltaScanMergedWithBulk(r.tree, r.delta, r.l1, r.bulk, iter)
+		return
+	}
 	if r.hasDelta() {
 		cowDeltaScanMerged(r.tree, r.delta, r.l1, iter)
 		return
@@ -1886,6 +2094,27 @@ func (r *COWRoot) SeekGE(start, end []byte) (COWRecord, bool) {
 	key, v, found := cowLookupGE(r.tree, start)
 	if r.hasDelta() {
 		bestKey, bestVal, bestFound := key, v, found
+		if r.bulk != nil {
+			for i := range r.bulk.runs {
+				run := &r.bulk.runs[i]
+				if len(start) == 0 {
+					de := run.entries[0]
+					if !bestFound || de.key <= bestKey {
+						bestKey, bestVal, bestFound = de.key, de.value, true
+					}
+					continue
+				}
+				if cowKeyCompare(run.maxKey, start) < 0 {
+					continue
+				}
+				if di := cowDeltaSeekGE(run.entries, start); di < len(run.entries) {
+					de := run.entries[di]
+					if !bestFound || de.key <= bestKey {
+						bestKey, bestVal, bestFound = de.key, de.value, true
+					}
+				}
+			}
+		}
 		if r.l1 != nil {
 			if ci, ei, ok := r.l1.seekGE(start); ok {
 				de := r.l1.chunks[ci].entries[ei]
@@ -1924,6 +2153,27 @@ func (r *COWRoot) SeekLT(start, end []byte) (COWRecord, bool) {
 	key, v, found := cowLookupLT(r.tree, end)
 	if r.hasDelta() {
 		bestKey, bestVal, bestFound := key, v, found
+		if r.bulk != nil {
+			for i := range r.bulk.runs {
+				run := &r.bulk.runs[i]
+				if end == nil {
+					de := run.entries[len(run.entries)-1]
+					if !bestFound || de.key >= bestKey {
+						bestKey, bestVal, bestFound = de.key, de.value, true
+					}
+					continue
+				}
+				if cowKeyCompare(run.minKey, end) >= 0 {
+					continue
+				}
+				if di := cowDeltaSeekLT(run.entries, end); di >= 0 {
+					de := run.entries[di]
+					if !bestFound || de.key >= bestKey {
+						bestKey, bestVal, bestFound = de.key, de.value, true
+					}
+				}
+			}
+		}
 		if r.l1 != nil {
 			if ci, ei, ok := r.l1.seekLT(end); ok {
 				de := r.l1.chunks[ci].entries[ei]

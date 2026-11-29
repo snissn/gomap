@@ -1,11 +1,12 @@
 package memtable
 
 import (
-	"github.com/snissn/gomap/TreeDB/internal/iterator"
+	"math/bits"
 	"sync"
 	"unsafe"
 
 	btree "github.com/snissn/gomap/TreeDB/internal/cowbtree"
+	"github.com/snissn/gomap/TreeDB/internal/iterator"
 )
 
 // COWView is an independently closable pin. Close races safely with Get/Seek
@@ -163,6 +164,10 @@ type COWCursor struct {
 	ordered                               cowOrderedCursor
 	delta                                 []cowDeltaEntry
 	l1                                    *cowDeltaL1
+	bulk                                  *cowBulkRuns
+	bulkIdx                               [cowBulkMaxRuns]int
+	bulkValidMask                         uint32
+	bulkStepMask                          uint32
 	deltaIdx                              int
 	l1Chunk, l1Entry                      int
 	record                                COWRecord
@@ -260,7 +265,7 @@ func (r *COWRoot) cursorWithExtraBytes(start, end []byte, extraBytes uint64, rev
 	if err != nil {
 		return nil, err
 	}
-	c := &COWCursor{view: v, iter: r.tree.Iter(), delta: r.delta, l1: r.l1, hasDelta: r.hasDelta(), end: string(end), bounded: end != nil, reverse: reverse}
+	c := &COWCursor{view: v, iter: r.tree.Iter(), delta: r.delta, l1: r.l1, bulk: r.bulk, hasDelta: r.hasDelta(), end: string(end), bounded: end != nil, reverse: reverse}
 	if r.ordered != nil {
 		c.ordered = r.ordered.cursor()
 	}
@@ -279,11 +284,74 @@ func (r *COWRoot) cursorWithExtraBytes(start, end []byte, extraBytes uint64, rev
 			if c.l1 != nil {
 				c.l1Chunk, c.l1Entry, c.l1Valid = c.l1.seekGE(start)
 			}
+			c.seekBulkGE(start)
 		}
 		c.selectRecord()
 		c.checkEnd()
 	}
 	return c, nil
+}
+
+func (c *COWCursor) seekBulkGE(key []byte) {
+	c.bulkValidMask = 0
+	if c.bulk == nil {
+		return
+	}
+	for i := range c.bulk.runs {
+		entries := c.bulk.runs[i].entries
+		idx := 0
+		if len(key) > 0 {
+			idx = cowDeltaSeekGE(entries, key)
+		}
+		c.bulkIdx[i] = idx
+		if idx < len(entries) {
+			c.bulkValidMask |= uint32(1) << uint(i)
+		}
+	}
+}
+
+func (c *COWCursor) seekBulkLE(key []byte) {
+	c.bulkValidMask = 0
+	if c.bulk == nil {
+		return
+	}
+	for i := range c.bulk.runs {
+		entries := c.bulk.runs[i].entries
+		idx := cowDeltaSeekLE(entries, key)
+		c.bulkIdx[i] = idx
+		if idx >= 0 {
+			c.bulkValidMask |= uint32(1) << uint(i)
+		}
+	}
+}
+
+func (c *COWCursor) seekBulkLTString(end string) {
+	c.bulkValidMask = 0
+	if c.bulk == nil {
+		return
+	}
+	for i := range c.bulk.runs {
+		entries := c.bulk.runs[i].entries
+		idx := cowDeltaSeekLTString(entries, end)
+		c.bulkIdx[i] = idx
+		if idx >= 0 {
+			c.bulkValidMask |= uint32(1) << uint(i)
+		}
+	}
+}
+
+func (c *COWCursor) seekBulkLast() {
+	c.bulkValidMask = 0
+	if c.bulk == nil {
+		return
+	}
+	for i := range c.bulk.runs {
+		idx := len(c.bulk.runs[i].entries) - 1
+		c.bulkIdx[i] = idx
+		if idx >= 0 {
+			c.bulkValidMask |= uint32(1) << uint(i)
+		}
+	}
 }
 
 func (v *COWView) Cursor(start, end []byte) (*COWCursor, error) {
@@ -305,19 +373,37 @@ func (c *COWCursor) selectRecord() {
 		c.orderedValid = false
 		c.rawSelected = false
 		c.stepL0, c.stepL1, c.stepTree = false, false, false
+		c.bulkStepMask = 0
 		c.record = COWRecord{}
 
 		var bestKey string
 		var bestVal cowValue
 		found := false
 
-		// Evaluate in ascending priority order (tree, then L1, then L0) so
-		// ties overwrite with higher-precedence value (L0 > L1 > tree).
+		// Evaluate in ascending priority order (tree, bulk[0..len-1], L1, L0)
+		// so ties overwrite with higher-precedence value (L0 > L1 > bulk > tree).
 		if c.rawValid {
 			bestKey = c.iter.Key()
 			bestVal = c.iter.Value()
 			found = true
 			c.stepTree = true
+		}
+		for m := c.bulkValidMask; m != 0; {
+			r := bits.TrailingZeros32(m)
+			bit := uint32(1) << uint(r)
+			m &^= bit
+			e := c.bulk.runs[r].entries[c.bulkIdx[r]]
+			if !found {
+				bestKey, bestVal, found = e.key, e.value, true
+				c.bulkStepMask = bit
+			} else if e.key == bestKey {
+				bestVal = e.value
+				c.bulkStepMask |= bit
+			} else if (!c.reverse && e.key < bestKey) || (c.reverse && e.key > bestKey) {
+				bestKey, bestVal = e.key, e.value
+				c.stepTree = false
+				c.bulkStepMask = bit
+			}
 		}
 		if c.l1Valid {
 			e := c.l1.chunks[c.l1Chunk].entries[c.l1Entry]
@@ -330,6 +416,7 @@ func (c *COWCursor) selectRecord() {
 			} else if (!c.reverse && e.key < bestKey) || (c.reverse && e.key > bestKey) {
 				bestKey, bestVal = e.key, e.value
 				c.stepTree = false
+				c.bulkStepMask = 0
 				c.stepL1 = true
 			}
 		}
@@ -344,6 +431,7 @@ func (c *COWCursor) selectRecord() {
 			} else if (!c.reverse && e.key < bestKey) || (c.reverse && e.key > bestKey) {
 				bestKey, bestVal = e.key, e.value
 				c.stepTree = false
+				c.bulkStepMask = 0
 				c.stepL1 = false
 				c.stepL0 = true
 			}
@@ -385,6 +473,7 @@ func (c *COWCursor) Seek(key []byte) error {
 		if c.l1 != nil {
 			c.l1Chunk, c.l1Entry, c.l1Valid = c.l1.seekGE(key)
 		}
+		c.seekBulkGE(key)
 	}
 	c.selectRecord()
 	c.checkEnd()
@@ -412,6 +501,22 @@ func (c *COWCursor) Next() error {
 					c.l1Chunk, c.l1Entry, c.l1Valid = c.l1.prevPos(c.l1Chunk, c.l1Entry)
 				} else {
 					c.l1Chunk, c.l1Entry, c.l1Valid = c.l1.nextPos(c.l1Chunk, c.l1Entry)
+				}
+			}
+			for m := c.bulkStepMask; m != 0; {
+				r := bits.TrailingZeros32(m)
+				bit := uint32(1) << uint(r)
+				m &^= bit
+				if c.reverse {
+					c.bulkIdx[r]--
+					if c.bulkIdx[r] < 0 {
+						c.bulkValidMask &^= bit
+					}
+				} else {
+					c.bulkIdx[r]++
+					if c.bulkIdx[r] >= len(c.bulk.runs[r].entries) {
+						c.bulkValidMask &^= bit
+					}
 				}
 			}
 			if c.stepTree {
@@ -459,6 +564,7 @@ func (c *COWCursor) seekReverse(key []byte) {
 				if c.l1 != nil {
 					c.l1Chunk, c.l1Entry, c.l1Valid = c.l1.seekLTString(c.end)
 				}
+				c.seekBulkLTString(c.end)
 			}
 		} else {
 			c.rawValid = c.iter.Last()
@@ -471,6 +577,7 @@ func (c *COWCursor) seekReverse(key []byte) {
 				if c.l1 != nil {
 					c.l1Chunk, c.l1Entry, c.l1Valid = c.l1.seekLT(nil)
 				}
+				c.seekBulkLast()
 			}
 		}
 	} else if cowIteratorSeek(c.view.root.tree, &c.iter, key) {
@@ -487,6 +594,7 @@ func (c *COWCursor) seekReverse(key []byte) {
 			if c.l1 != nil {
 				c.l1Chunk, c.l1Entry, c.l1Valid = c.l1.seekLE(key)
 			}
+			c.seekBulkLE(key)
 		}
 	} else {
 		c.rawValid = c.iter.Last()
@@ -499,6 +607,7 @@ func (c *COWCursor) seekReverse(key []byte) {
 			if c.l1 != nil {
 				c.l1Chunk, c.l1Entry, c.l1Valid = c.l1.seekLE(key)
 			}
+			c.seekBulkLE(key)
 		}
 	}
 	c.selectRecord()
@@ -524,6 +633,10 @@ func (c *COWCursor) Close() {
 	c.ordered.clear()
 	c.delta = nil
 	c.l1 = nil
+	c.bulk = nil
+	c.bulkIdx = [cowBulkMaxRuns]int{}
+	c.bulkValidMask = 0
+	c.bulkStepMask = 0
 	c.deltaIdx = 0
 	c.l1Chunk, c.l1Entry = 0, 0
 	c.deltaValid, c.l1Valid, c.hasDelta = false, false, false

@@ -121,9 +121,13 @@ func (w *COWWriter) rawPointPredictionUpperBoundLocked(e COWMutation) (COWCharge
 		return c, false
 	}
 	valueSize, ok := cowValueSize(len(e.Value))
-	if !ok || !cowPredictionAdd(&c.Payload, cowAllocation(uint64(len(e.Key)))) ||
-		!cowPredictionAdd(&c.Payload, cowAllocation(uint64(valueSize))) {
+	if !ok || !cowPredictionAdd(&c.Payload, cowAllocation(uint64(len(e.Key)))) {
 		return COWCharge{}, false
+	}
+	if _, isConst := cowIsEmptyConstantValue(e); !isConst {
+		if !cowPredictionAdd(&c.Payload, cowAllocation(uint64(valueSize))) {
+			return COWCharge{}, false
+		}
 	}
 	c.Height = cowMaximumHeight(logicalLen + 1)
 	if h := w.private.Height(); h > c.Height {
@@ -154,8 +158,8 @@ func (w *COWWriter) rawPointPredictionUpperBoundLocked(e COWMutation) (COWCharge
 		}
 		c.Wrappers = cowAllocation(uint64(unsafe.Sizeof(COWRoot{})))
 	} else {
-		// Path 3: full flush of L1 + L0 + entry into w.private.
-		totalOps := uint64(w.l1Count() + len(w.delta) + 1)
+		// Path 3: full flush of bulk + L1 + L0 + entry into w.private.
+		totalOps := uint64(w.bulkCount() + w.l1Count() + len(w.delta) + 1)
 		maxEntries := w.maxEntries
 		if next := logicalLen + 1; next > maxEntries {
 			maxEntries = next
@@ -212,22 +216,64 @@ func (w *COWWriter) RawBatchPredictionUpperBound(entries []COWMutation) (COWChar
 	if n > maxInt-logicalLen {
 		return COWCharge{}, false
 	}
-	for _, e := range entries {
+	if bulkPlan, ok := w.canUseBulkRun(entries, COWPrepareOptions{}); ok {
+		for _, e := range entries {
+			if e.Flags != node.FlagInline && e.Flags != node.FlagTombstone {
+				return COWCharge{}, false
+			}
+		}
+		est, err := w.estimateBulkRun(entries, COWPrepareOptions{}, bulkPlan, false)
+		if err != nil {
+			return COWCharge{}, false
+		}
+		return est, true
+	}
+	sortedArena := bytesToStringZeroCopy && n >= 2
+	var perKeyAdmitted, perValAdmitted, totalKeyBytes, totalValBytes uint64
+	for i, e := range entries {
 		if e.Remove || (e.Flags != node.FlagInline && e.Flags != node.FlagTombstone) {
 			return COWCharge{}, false
 		}
+		if sortedArena && i > 0 && bytes.Compare(entries[i-1].Key, e.Key) >= 0 {
+			sortedArena = false
+		}
 		valueSize, ok := cowValueSize(len(e.Value))
-		if !ok || !cowPredictionAdd(&c.Payload, cowAllocation(uint64(len(e.Key)))) ||
-			!cowPredictionAdd(&c.Payload, cowAllocation(uint64(valueSize))) {
+		if !ok || !cowPredictionAdd(&perKeyAdmitted, cowAllocation(uint64(len(e.Key)))) {
 			return COWCharge{}, false
 		}
+		if sortedArena && !cowPredictionAdd(&totalKeyBytes, uint64(len(e.Key))) {
+			sortedArena = false
+		}
+		if _, isConst := cowIsEmptyConstantValue(e); !isConst {
+			if !cowPredictionAdd(&perValAdmitted, cowAllocation(uint64(valueSize))) {
+				return COWCharge{}, false
+			}
+			if sortedArena && !cowPredictionAdd(&totalValBytes, uint64(valueSize)) {
+				sortedArena = false
+			}
+		}
+	}
+	if sortedArena {
+		if totalValBytes > 0 {
+			if vc := cowAllocation(totalValBytes); vc < perValAdmitted {
+				perValAdmitted = vc
+			}
+		}
+		if totalKeyBytes > 0 {
+			if kc := cowAllocation(totalKeyBytes); kc < perKeyAdmitted {
+				perKeyAdmitted = kc
+			}
+		}
+	}
+	if !cowPredictionAdd(&c.Payload, perKeyAdmitted) || !cowPredictionAdd(&c.Payload, perValAdmitted) {
+		return COWCharge{}, false
 	}
 	logicalAfter := logicalLen + n
 	c.Height = cowMaximumHeight(logicalAfter)
 	if h := w.private.Height(); h > c.Height {
 		c.Height = h
 	}
-	totalOps := uint64(w.l1Count()+len(w.delta)) + uint64(n)
+	totalOps := uint64(w.bulkCount()+w.l1Count()+len(w.delta)) + uint64(n)
 	maxEntries := w.maxEntries
 	if logicalAfter > maxEntries {
 		maxEntries = logicalAfter
