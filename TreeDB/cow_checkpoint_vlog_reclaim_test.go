@@ -387,7 +387,7 @@ func TestPrivateCOWCheckpointPinnedSnapshotDefersValueLogUnlink(t *testing.T) {
 
 func TestPrivateCOWCheckpointNoWALUnlinksRewrittenSegmentsImmediately(t *testing.T) {
 	dir := t.TempDir()
-	opts := treedb.OptionsFor(treedb.ProfileFast, dir)
+	opts := treedb.OptionsForSemantic(treedb.ProfileNoWALFast, dir)
 	opts.ValueLog.PointerThreshold = 64
 	opts.ValueLog.Compression = treedb.ValueLogCompressionOff
 	opts.ValueLog.Generational.HotSegmentTargetBytes = 2 << 20
@@ -401,11 +401,17 @@ func TestPrivateCOWCheckpointNoWALUnlinksRewrittenSegmentsImmediately(t *testing
 	defer db.Close()
 
 	const numKeys = 2000
-	const valSize = 1024
+	const valSize = 4096
 	latest := make([][]byte, numKeys)
-	for round := 0; round < 6; round++ {
+	for round := 0; round < 10; round++ {
 		b := db.NewBatch()
 		for i := 0; i < numKeys; i++ {
+			// Leave 10% of round-0 keys untouched so early segments stay mixed
+			// live/stale and require ValueLogRewriteOnline + fallback convergence
+			// before ValueLogGC can unlink them.
+			if round > 0 && i%10 == 0 {
+				continue
+			}
 			var k [8]byte
 			binary.BigEndian.PutUint64(k[:], uint64(i))
 			v := make([]byte, valSize)
@@ -426,8 +432,26 @@ func TestPrivateCOWCheckpointNoWALUnlinksRewrittenSegmentsImmediately(t *testing
 		}
 	}
 
-	// Verify dead value-log segments were unlinked immediately during Checkpoint(),
-	// before Close().
+	// Verify dead/rewritten value-log segments were unlinked immediately during
+	// Checkpoint(), BEFORE Close(). Six rounds wrote ~44 MiB of uncompressed
+	// values; live data is ~8 MiB.
+	vlogDir := filepath.Join(dir, "value_vlog")
+	entries, err := os.ReadDir(vlogDir)
+	if err != nil {
+		t.Fatalf("ReadDir(%s): %v", vlogDir, err)
+	}
+	var totalBytes int64
+	for _, e := range entries {
+		info, statErr := e.Info()
+		if statErr != nil {
+			t.Fatalf("Info(%s): %v", e.Name(), statErr)
+		}
+		totalBytes += info.Size()
+	}
+	if totalBytes > 20<<20 {
+		t.Fatalf("expected rewritten value_vlog segments to be unlinked before Close(); got %d bytes across %d files", totalBytes, len(entries))
+	}
+
 	if err := db.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
