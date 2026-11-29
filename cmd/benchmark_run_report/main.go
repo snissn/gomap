@@ -94,46 +94,49 @@ type collectionGuardrailCheck struct {
 }
 
 type mongoSummaryRow struct {
-	Documents                 int
-	SecondaryIndexes          int
-	RangeIndex                bool
-	RangeMode                 string
-	TreeDBConfig              string
-	MongoConfig               string
-	Phase                     string
-	TreeDBOpsSec              float64
-	TreeDBSampledOpsSec       float64
-	TreeDBSampledNsPerOp      float64
-	MongoOpsSec               float64
-	MongoSampledOpsSec        float64
-	MongoSampledNsPerOp       float64
-	TreeDBToMongoRatio        float64
-	TreeDBToMongoSampled      float64
-	TreeDBP50US               float64
-	TreeDBP95US               float64
-	TreeDBP99US               float64
-	MongoP50US                float64
-	MongoP95US                float64
-	MongoP99US                float64
-	TreeDBDiskSnapshot        string
-	TreeDBDiskBytes           float64
-	TreeDBPhysicalBytes       float64
-	MongoDBStatsDataSize      float64
-	MongoDBStatsTotalSize     float64
-	MongoPhysicalBytes        float64
-	TreeDBToMongoTotalRatio   float64
-	TreeDBToMongoPhysRatio    float64
-	BatchSize                 int
-	InsertProducers           int
-	EffectiveProducers        int
-	DriverCalls               int
-	LoadBatchCount            int
-	TreeDBSettledOpsSec       float64
-	MongoSettledOpsSec        float64
-	TreeDBToMongoSettledRatio float64
-	TreeDBSettledCheckpointMS float64
-	MongoSettledCheckpointMS  float64
-	Source                    string
+	Documents                      int
+	SecondaryIndexes               int
+	RangeIndex                     bool
+	RangeMode                      string
+	TreeDBConfig                   string
+	MongoConfig                    string
+	Phase                          string
+	TreeDBOpsSec                   float64
+	TreeDBSampledOpsSec            float64
+	TreeDBSampledNsPerOp           float64
+	MongoOpsSec                    float64
+	MongoSampledOpsSec             float64
+	MongoSampledNsPerOp            float64
+	TreeDBToMongoRatio             float64
+	TreeDBToMongoSampled           float64
+	TreeDBP50US                    float64
+	TreeDBP95US                    float64
+	TreeDBP99US                    float64
+	MongoP50US                     float64
+	MongoP95US                     float64
+	MongoP99US                     float64
+	TreeDBDiskSnapshot             string
+	TreeDBDiskBytes                float64
+	TreeDBDiskDataIndexBytes       float64
+	TreeDBDiskAfterLoadBytes       float64
+	TreeDBPhysicalBytes            float64
+	MongoDBStatsDataSize           float64
+	MongoDBStatsTotalSize          float64
+	MongoDBStatsAfterLoadTotalSize float64
+	MongoPhysicalBytes             float64
+	TreeDBToMongoTotalRatio        float64
+	TreeDBToMongoPhysRatio         float64
+	BatchSize                      int
+	InsertProducers                int
+	EffectiveProducers             int
+	DriverCalls                    int
+	LoadBatchCount                 int
+	TreeDBSettledOpsSec            float64
+	MongoSettledOpsSec             float64
+	TreeDBToMongoSettledRatio      float64
+	TreeDBSettledCheckpointMS      float64
+	MongoSettledCheckpointMS       float64
+	Source                         string
 }
 
 type matrixRow struct {
@@ -1208,46 +1211,49 @@ func readMongoSummary(path string) ([]mongoSummaryRow, error) {
 			return v
 		}
 		row := mongoSummaryRow{
-			Documents:                 intField("documents"),
-			SecondaryIndexes:          intField("secondary_indexes"),
-			RangeIndex:                boolField("range_index"),
-			RangeMode:                 get("range_mode"),
-			TreeDBConfig:              get("treedb_config"),
-			MongoConfig:               get("mongo_config"),
-			Phase:                     get("phase"),
-			TreeDBOpsSec:              floatField("treedb_ops_sec"),
-			TreeDBSampledOpsSec:       floatField("treedb_sampled_ops_sec"),
-			TreeDBSampledNsPerOp:      floatField("treedb_sampled_ns_per_op"),
-			MongoOpsSec:               floatField("mongo_ops_sec"),
-			MongoSampledOpsSec:        floatField("mongo_sampled_ops_sec"),
-			MongoSampledNsPerOp:       floatField("mongo_sampled_ns_per_op"),
-			TreeDBToMongoRatio:        floatField("treedb_to_mongo_ops_ratio"),
-			TreeDBToMongoSampled:      floatField("treedb_to_mongo_sampled_ops_ratio"),
-			TreeDBP50US:               floatField("treedb_p50_us"),
-			TreeDBP95US:               floatField("treedb_p95_us"),
-			TreeDBP99US:               floatField("treedb_p99_us"),
-			MongoP50US:                floatField("mongo_p50_us"),
-			MongoP95US:                floatField("mongo_p95_us"),
-			MongoP99US:                floatField("mongo_p99_us"),
-			TreeDBDiskSnapshot:        get("treedb_disk_snapshot"),
-			TreeDBDiskBytes:           floatField("treedb_disk_bytes"),
-			TreeDBPhysicalBytes:       floatField("treedb_physical_bytes"),
-			MongoDBStatsDataSize:      floatField("mongo_dbstats_data_size_bytes"),
-			MongoDBStatsTotalSize:     floatField("mongo_dbstats_total_size_bytes"),
-			MongoPhysicalBytes:        floatField("mongo_physical_bytes"),
-			TreeDBToMongoTotalRatio:   floatField("treedb_to_mongo_dbstats_total_ratio"),
-			TreeDBToMongoPhysRatio:    floatField("treedb_to_mongo_physical_ratio"),
-			BatchSize:                 optionalIntField("batch_size"),
-			InsertProducers:           optionalIntField("insert_producers"),
-			EffectiveProducers:        optionalIntField("effective_producers"),
-			DriverCalls:               optionalIntField("driver_calls"),
-			LoadBatchCount:            optionalIntField("load_batch_count"),
-			TreeDBSettledOpsSec:       optionalFloatField("treedb_settled_ops_sec"),
-			MongoSettledOpsSec:        optionalFloatField("mongo_settled_ops_sec"),
-			TreeDBToMongoSettledRatio: optionalFloatField("treedb_to_mongo_settled_ops_ratio"),
-			TreeDBSettledCheckpointMS: optionalFloatField("treedb_settled_checkpoint_ms"),
-			MongoSettledCheckpointMS:  optionalFloatField("mongo_settled_checkpoint_ms"),
-			Source:                    filepath.Base(filepath.Dir(path)),
+			Documents:                      intField("documents"),
+			SecondaryIndexes:               intField("secondary_indexes"),
+			RangeIndex:                     boolField("range_index"),
+			RangeMode:                      get("range_mode"),
+			TreeDBConfig:                   get("treedb_config"),
+			MongoConfig:                    get("mongo_config"),
+			Phase:                          get("phase"),
+			TreeDBOpsSec:                   floatField("treedb_ops_sec"),
+			TreeDBSampledOpsSec:            floatField("treedb_sampled_ops_sec"),
+			TreeDBSampledNsPerOp:           floatField("treedb_sampled_ns_per_op"),
+			MongoOpsSec:                    floatField("mongo_ops_sec"),
+			MongoSampledOpsSec:             floatField("mongo_sampled_ops_sec"),
+			MongoSampledNsPerOp:            floatField("mongo_sampled_ns_per_op"),
+			TreeDBToMongoRatio:             floatField("treedb_to_mongo_ops_ratio"),
+			TreeDBToMongoSampled:           floatField("treedb_to_mongo_sampled_ops_ratio"),
+			TreeDBP50US:                    floatField("treedb_p50_us"),
+			TreeDBP95US:                    floatField("treedb_p95_us"),
+			TreeDBP99US:                    floatField("treedb_p99_us"),
+			MongoP50US:                     floatField("mongo_p50_us"),
+			MongoP95US:                     floatField("mongo_p95_us"),
+			MongoP99US:                     floatField("mongo_p99_us"),
+			TreeDBDiskSnapshot:             get("treedb_disk_snapshot"),
+			TreeDBDiskBytes:                floatField("treedb_disk_bytes"),
+			TreeDBPhysicalBytes:            floatField("treedb_physical_bytes"),
+			MongoDBStatsDataSize:           floatField("mongo_dbstats_data_size_bytes"),
+			MongoDBStatsTotalSize:          floatField("mongo_dbstats_total_size_bytes"),
+			MongoPhysicalBytes:             floatField("mongo_physical_bytes"),
+			TreeDBToMongoTotalRatio:        floatField("treedb_to_mongo_dbstats_total_ratio"),
+			TreeDBToMongoPhysRatio:         floatField("treedb_to_mongo_physical_ratio"),
+			BatchSize:                      optionalIntField("batch_size"),
+			InsertProducers:                optionalIntField("insert_producers"),
+			EffectiveProducers:             optionalIntField("effective_producers"),
+			DriverCalls:                    optionalIntField("driver_calls"),
+			LoadBatchCount:                 optionalIntField("load_batch_count"),
+			TreeDBSettledOpsSec:            optionalFloatField("treedb_settled_ops_sec"),
+			MongoSettledOpsSec:             optionalFloatField("mongo_settled_ops_sec"),
+			TreeDBToMongoSettledRatio:      optionalFloatField("treedb_to_mongo_settled_ops_ratio"),
+			TreeDBSettledCheckpointMS:      optionalFloatField("treedb_settled_checkpoint_ms"),
+			MongoSettledCheckpointMS:       optionalFloatField("mongo_settled_checkpoint_ms"),
+			TreeDBDiskDataIndexBytes:       optionalFloatField("treedb_disk_data_index_bytes"),
+			TreeDBDiskAfterLoadBytes:       optionalFloatField("treedb_disk_after_load_bytes"),
+			MongoDBStatsAfterLoadTotalSize: optionalFloatField("mongo_dbstats_after_load_total_size_bytes"),
+			Source:                         filepath.Base(filepath.Dir(path)),
 		}
 		if parseErr != nil {
 			return nil, parseErr
@@ -3054,16 +3060,16 @@ func renderMongoFullSweep(b *strings.Builder, rows []mongoSummaryRow) {
 			}, "docs/sec"))
 		}
 		b.WriteString(lineChart("Post-Load Data and Index Storage", indexLabels, "secondary indexes", "storage bytes", []chartSeries{
-			{Name: "TreeDB data+index", Values: mongoRowLogicalDisk(loadRows, "tree"), Color: colorTreeDBPrimary},
-			{Name: "MongoDB dbStats.totalSize", Values: mongoRowLogicalDisk(loadRows, "mongo"), Color: colorMongoDB},
+			{Name: "TreeDB data+index", Values: mongoRowPostLoadLogicalDisk(loadRows, "tree"), Color: colorTreeDBPrimary},
+			{Name: "MongoDB dbStats.totalSize", Values: mongoRowPostLoadLogicalDisk(loadRows, "mongo"), Color: colorMongoDB},
 			{Name: "TreeDB physical du", Values: mongoRowPhysicalDisk(loadRows, "tree"), Color: colorTreeDBTemplateV1Raw},
 			{Name: "MongoDB physical du", Values: mongoRowPhysicalDisk(loadRows, "mongo"), Color: colorTreeDBJSON},
 		}, "bytes"))
 		if postUpdateRows := mongoPostUpdateStorageRows(rows, loadRows); len(postUpdateRows) > 0 {
 			postUpdateLabels := mongoRowIndexLabels(postUpdateRows)
 			b.WriteString(lineChart("Post-Update Storage", postUpdateLabels, "secondary indexes", "storage bytes", []chartSeries{
-				{Name: "TreeDB data+index", Values: mongoRowLogicalDisk(postUpdateRows, "tree"), Color: colorTreeDBPrimary},
-				{Name: "MongoDB dbStats.totalSize", Values: mongoRowLogicalDisk(postUpdateRows, "mongo"), Color: colorMongoDB},
+				{Name: "TreeDB data+index", Values: mongoRowFinalLogicalDisk(postUpdateRows, "tree"), Color: colorTreeDBPrimary},
+				{Name: "MongoDB dbStats.totalSize", Values: mongoRowFinalLogicalDisk(postUpdateRows, "mongo"), Color: colorMongoDB},
 				{Name: "TreeDB physical du", Values: mongoRowPhysicalDisk(postUpdateRows, "tree"), Color: colorTreeDBTemplateV1Raw},
 				{Name: "MongoDB physical du", Values: mongoRowPhysicalDisk(postUpdateRows, "mongo"), Color: colorTreeDBJSON},
 			}, "bytes"))
@@ -3849,23 +3855,59 @@ func mongoRowDisk(rows []mongoSummaryRow, side string) []float64 {
 	return out
 }
 
-func mongoRowLogicalDisk(rows []mongoSummaryRow, side string) []float64 {
+func mongoRowPostLoadLogicalDisk(rows []mongoSummaryRow, side string) []float64 {
 	out := make([]float64, 0, len(rows))
 	for _, row := range rows {
 		if side == "mongo" {
-			if row.MongoDBStatsTotalSize > 0 {
+			switch {
+			case row.MongoDBStatsAfterLoadTotalSize > 0:
+				out = append(out, row.MongoDBStatsAfterLoadTotalSize)
+			case row.MongoDBStatsTotalSize > 0:
 				out = append(out, row.MongoDBStatsTotalSize)
-			} else if row.MongoPhysicalBytes > 0 {
+			case row.MongoPhysicalBytes > 0:
 				out = append(out, row.MongoPhysicalBytes)
-			} else {
+			default:
 				out = append(out, math.NaN())
 			}
 		} else {
-			if row.TreeDBDiskBytes > 0 {
+			switch {
+			case row.TreeDBDiskAfterLoadBytes > 0:
+				out = append(out, row.TreeDBDiskAfterLoadBytes)
+			case row.TreeDBDiskDataIndexBytes > 0:
+				out = append(out, row.TreeDBDiskDataIndexBytes)
+			case row.TreeDBDiskBytes > 0:
 				out = append(out, row.TreeDBDiskBytes)
-			} else if row.TreeDBPhysicalBytes > 0 {
+			case row.TreeDBPhysicalBytes > 0:
 				out = append(out, row.TreeDBPhysicalBytes)
-			} else {
+			default:
+				out = append(out, math.NaN())
+			}
+		}
+	}
+	return out
+}
+
+func mongoRowFinalLogicalDisk(rows []mongoSummaryRow, side string) []float64 {
+	out := make([]float64, 0, len(rows))
+	for _, row := range rows {
+		if side == "mongo" {
+			switch {
+			case row.MongoDBStatsTotalSize > 0:
+				out = append(out, row.MongoDBStatsTotalSize)
+			case row.MongoPhysicalBytes > 0:
+				out = append(out, row.MongoPhysicalBytes)
+			default:
+				out = append(out, math.NaN())
+			}
+		} else {
+			switch {
+			case row.TreeDBDiskDataIndexBytes > 0:
+				out = append(out, row.TreeDBDiskDataIndexBytes)
+			case row.TreeDBDiskBytes > 0:
+				out = append(out, row.TreeDBDiskBytes)
+			case row.TreeDBPhysicalBytes > 0:
+				out = append(out, row.TreeDBPhysicalBytes)
+			default:
 				out = append(out, math.NaN())
 			}
 		}

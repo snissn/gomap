@@ -87,4 +87,26 @@ func TestRenderMongoFullSweepPingSweepAndPostUpdateStorage(t *testing.T) {
 			t.Fatalf("expected HTML to contain %q", want)
 		}
 	}
+
+	distinct := []mongoSummaryRow{
+		{
+			TreeDBDiskBytes:                35_000_000,
+			TreeDBDiskDataIndexBytes:       27_000_000,
+			TreeDBDiskAfterLoadBytes:       20_000_000,
+			MongoDBStatsTotalSize:          31_000_000,
+			MongoDBStatsAfterLoadTotalSize: 25_000_000,
+		},
+	}
+	if got := mongoRowPostLoadLogicalDisk(distinct, "tree"); len(got) != 1 || got[0] != 20_000_000 {
+		t.Fatalf("post-load tree=%v want [20000000]", got)
+	}
+	if got := mongoRowFinalLogicalDisk(distinct, "tree"); len(got) != 1 || got[0] != 27_000_000 {
+		t.Fatalf("final tree=%v want [27000000]", got)
+	}
+	if got := mongoRowPostLoadLogicalDisk(distinct, "mongo"); len(got) != 1 || got[0] != 25_000_000 {
+		t.Fatalf("post-load mongo=%v want [25000000]", got)
+	}
+	if got := mongoRowFinalLogicalDisk(distinct, "mongo"); len(got) != 1 || got[0] != 31_000_000 {
+		t.Fatalf("final mongo=%v want [31000000]", got)
+	}
 }

@@ -1745,6 +1745,9 @@ func writeSummaryTSV(path string, cells []cellComparison) error {
 		"treedb_to_mongo_settled_ops_ratio",
 		"treedb_settled_checkpoint_ms",
 		"mongo_settled_checkpoint_ms",
+		"treedb_disk_data_index_bytes",
+		"treedb_disk_after_load_bytes",
+		"mongo_dbstats_after_load_total_size_bytes",
 	}
 	if err := writer.Write(header); err != nil {
 		return err
@@ -1795,6 +1798,18 @@ func writeSummaryTSV(path string, cells []cellComparison) error {
 		}
 		row = append(row, summaryLoadMetadataFields(cmp, cell)...)
 		row = append(row, summarySettledLoadFields(cmp)...)
+		treeDataIndex, _, treeDataIndexOK := treeDBFinalDataIndexBytes(cell.TreeDB.Result)
+		treeAfterLoad, treeAfterLoadOK := treeDBAfterLoadDataIndexBytes(cell.TreeDB.Result)
+		var mongoAfterLoad int64
+		var mongoAfterLoadOK bool
+		if hasMongo {
+			mongoAfterLoad, mongoAfterLoadOK = mongoDBStatsAfterLoadTotalBytes(cell.Mongo.Result)
+		}
+		row = append(row,
+			formatRawInt(treeDataIndexOK, treeDataIndex),
+			formatRawInt(treeAfterLoadOK, treeAfterLoad),
+			formatRawInt(mongoAfterLoadOK, mongoAfterLoad),
+		)
 		if err := writer.Write(row); err != nil {
 			return err
 		}
@@ -1881,6 +1896,61 @@ func treeDBBytesSnapshot(result benchmarkResult) (int64, string, bool) {
 	return 0, "n/a", false
 }
 
+func isTreeDBWALPath(rel string) bool {
+	lower := strings.ToLower(filepath.ToSlash(rel))
+	if strings.Contains(lower, "vlog") {
+		return false
+	}
+	segs := strings.Split(lower, "/")
+	base := segs[len(segs)-1]
+	if strings.HasPrefix(base, "commit-") || strings.HasPrefix(base, "wal-") || strings.HasPrefix(base, "command_wal") || strings.HasPrefix(base, "command-wal") {
+		return true
+	}
+	for _, seg := range segs {
+		if seg == "wal" || seg == "command_wal" || seg == "command-wal" || seg == "cmdwal" {
+			return true
+		}
+	}
+	return false
+}
+
+func treeDBDataIndexBytes(snap *diskSnapshot) int64 {
+	if snap == nil {
+		return 0
+	}
+	if len(snap.Paths) == 0 {
+		return snap.TotalBytes
+	}
+	var sum int64
+	for rel, size := range snap.Paths {
+		if isTreeDBWALPath(rel) {
+			continue
+		}
+		sum += size
+	}
+	return sum
+}
+
+func treeDBAfterLoadDataIndexBytes(result benchmarkResult) (int64, bool) {
+	if result.TreeDBDiskAfterLoad == nil {
+		return 0, false
+	}
+	return treeDBDataIndexBytes(result.TreeDBDiskAfterLoad), true
+}
+
+func treeDBFinalDataIndexBytes(result benchmarkResult) (int64, string, bool) {
+	if result.TreeDBDiskAfterMaintenance != nil {
+		return treeDBDataIndexBytes(result.TreeDBDiskAfterMaintenance), "maintenance", true
+	}
+	if result.TreeDBDiskAfterCheckpoint != nil {
+		return treeDBDataIndexBytes(result.TreeDBDiskAfterCheckpoint), "checkpoint", true
+	}
+	if result.TreeDBDiskAfterLoad != nil {
+		return treeDBDataIndexBytes(result.TreeDBDiskAfterLoad), "load", true
+	}
+	return 0, "n/a", false
+}
+
 func mongoDataBytes(result benchmarkResult) (int64, bool) {
 	if result.MongoDBStatsFinal == nil {
 		return 0, false
@@ -1891,19 +1961,27 @@ func mongoDataBytes(result benchmarkResult) (int64, bool) {
 	return 0, false
 }
 
-func mongoDBStatsTotalBytes(result benchmarkResult) (int64, bool) {
-	if result.MongoDBStatsFinal == nil {
+func mongoDBStatsTotalBytesFromMap(stats map[string]any) (int64, bool) {
+	if stats == nil {
 		return 0, false
 	}
-	if value, ok := numberField(result.MongoDBStatsFinal, "totalSize"); ok {
+	if value, ok := numberField(stats, "totalSize"); ok {
 		return int64(math.Round(value)), true
 	}
-	storage, hasStorage := numberField(result.MongoDBStatsFinal, "storageSize")
-	index, hasIndex := numberField(result.MongoDBStatsFinal, "indexSize")
+	storage, hasStorage := numberField(stats, "storageSize")
+	index, hasIndex := numberField(stats, "indexSize")
 	if hasStorage || hasIndex {
 		return int64(math.Round(storage + index)), true
 	}
 	return 0, false
+}
+
+func mongoDBStatsTotalBytes(result benchmarkResult) (int64, bool) {
+	return mongoDBStatsTotalBytesFromMap(result.MongoDBStatsFinal)
+}
+
+func mongoDBStatsAfterLoadTotalBytes(result benchmarkResult) (int64, bool) {
+	return mongoDBStatsTotalBytesFromMap(result.MongoDBStatsAfterLoad)
 }
 
 func numberField(values map[string]any, name string) (float64, bool) {

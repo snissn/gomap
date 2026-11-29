@@ -76,3 +76,48 @@ func TestRenderPingSweepTableAndFairDiskSummary(t *testing.T) {
 		}
 	}
 }
+
+func TestTreeDBWALExcludedDataIndexAndDistinctAfterLoadSnapshots(t *testing.T) {
+	afterLoad := &diskSnapshot{
+		TotalBytes: 35_000_000,
+		Paths: map[string]int64{
+			"maindb/index.db":                       8_000_000,
+			"maindb/value_vlog/value-l0-000001.log": 10_000_000,
+			"maindb/leaf_vlog/leaf-l0-000001.log":   2_000_000,
+			"maindb/wal/commit-l0-000001.log":       10_000_000,
+			"command_wal/seg-000001.log":            5_000_000,
+		},
+	}
+	afterCheckpoint := &diskSnapshot{
+		TotalBytes: 42_000_000,
+		Paths: map[string]int64{
+			"maindb/index.db":                       9_000_000,
+			"maindb/value_vlog/value-l0-000001.log": 15_000_000,
+			"maindb/leaf_vlog/leaf-l0-000001.log":   3_000_000,
+			"maindb/wal/commit-l0-000002.log":       15_000_000,
+		},
+	}
+	res := benchmarkResult{
+		TreeDBDiskAfterLoad:       afterLoad,
+		TreeDBDiskAfterCheckpoint: afterCheckpoint,
+		MongoDBStatsAfterLoad:     map[string]any{"totalSize": float64(25_000_000)},
+		MongoDBStatsFinal:         map[string]any{"totalSize": float64(31_000_000)},
+	}
+
+	gotAfterLoad, ok := treeDBAfterLoadDataIndexBytes(res)
+	if !ok || gotAfterLoad != 20_000_000 {
+		t.Fatalf("treeDBAfterLoadDataIndexBytes=(%d, %t) want (20000000, true)", gotAfterLoad, ok)
+	}
+	gotFinal, snap, ok := treeDBFinalDataIndexBytes(res)
+	if !ok || snap != "checkpoint" || gotFinal != 27_000_000 {
+		t.Fatalf("treeDBFinalDataIndexBytes=(%d, %q, %t) want (27000000, checkpoint, true)", gotFinal, snap, ok)
+	}
+	gotMongoLoad, ok := mongoDBStatsAfterLoadTotalBytes(res)
+	if !ok || gotMongoLoad != 25_000_000 {
+		t.Fatalf("mongoDBStatsAfterLoadTotalBytes=(%d, %t) want (25000000, true)", gotMongoLoad, ok)
+	}
+	gotMongoFinal, ok := mongoDBStatsTotalBytes(res)
+	if !ok || gotMongoFinal != 31_000_000 {
+		t.Fatalf("mongoDBStatsTotalBytes=(%d, %t) want (31000000, true)", gotMongoFinal, ok)
+	}
+}
