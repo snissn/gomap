@@ -144,20 +144,24 @@ func TestFixedWALAheadStartsWithinThreeFrameLookahead(t *testing.T) {
 	// its own 16 MiB successor.
 	aheadWait(t, j, func(s *fixedWALAheadSlot) bool { return s == nil || s.done })
 
-	// Segment 2 has 8 MiB capacity (~4 frames of 1.8 MiB). On the 2nd frame
-	// (projected ~3.6 MiB, remaining ~4.4 MiB -> remaining/extent == 2 < 3),
-	// ahead-reserve must start with 2 full batch intervals of lead time.
-	if _, err := j.AppendCommand(frame); err != nil {
-		t.Fatalf("seg2 append 2: %v", err)
-	}
-	if err := j.Flush(); err != nil {
-		t.Fatalf("seg2 flush 2: %v", err)
+	// Segment 2 has 16 MiB capacity via bulk stepping (~8 frames of 1.8 MiB).
+	// Within the 4-frame lookahead (by the 6th frame: projected ~11 MiB,
+	// remaining ~5.7 MiB -> remaining/extent == 3 < 4), ahead-reserve must start.
+	for i := 2; i <= 6; i++ {
+		if _, err := j.AppendCommand(frame); err != nil {
+			t.Fatalf("seg2 append %d: %v", i, err)
+		}
+		if err := j.Flush(); err != nil {
+			t.Fatalf("seg2 flush %d: %v", i, err)
+		}
 	}
 	j.mu.Lock()
 	slot := j.fixedAhead
+	capBytes := j.writer.fixed.capacity
+	physBytes := j.writer.fixed.physical
 	j.mu.Unlock()
 	if slot == nil || slot.done {
-		t.Fatalf("expected 16 MiB ahead-reserve to start on 2nd frame of 8 MiB segment")
+		t.Fatalf("expected 32 MiB ahead-reserve to start within lookahead of 16 MiB segment (cap=%d phys=%d slot=%v)", capBytes, physBytes, slot)
 	}
 }
 

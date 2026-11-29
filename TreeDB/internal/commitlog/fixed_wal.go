@@ -28,7 +28,7 @@ const (
 	fixedWALAlignment               = 64
 	fixedWALDefaultCapacity         = 4_199_424
 	fixedWALDefaultPhysicalBudget   = 64 << 20
-	fixedWALBulkSteppingMinIncoming = 2 << 20
+	fixedWALBulkSteppingMinIncoming = 768 << 10
 	fixedWALBulkSteppingMinFrames   = 8
 	fixedWALReadBufferSize          = 64 << 10
 	fixedWALPendingRetainMaxCap     = 16 << 20

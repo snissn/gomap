@@ -37,6 +37,7 @@ type collectionSchemaCoordinator struct {
 	// pressure maintenance, preventing cross-batch history expiry and barrier
 	// collapse without blocking single-row group commit coalescing.
 	nativeBulkInsertMu                     sync.Mutex
+	activeDurablePrepCount                 atomic.Int64
 	nativeBulkPreimageOnce                 sync.Once
 	nativeBulkPreimageCap                  int
 	nativeBulkPreimageTokens               chan struct{}
