@@ -57,11 +57,17 @@ func (r *COWRoot) NewTraversal(work *COWTraversalWork, extraBytes uint64) (*COWT
 	stackBytes := btree.StringCursorBytes[cowValue](depth) - uint64(unsafe.Sizeof(btree.StringCursor[cowValue]{}))
 	orderedBytes := uint64(0)
 	orderedAllocation := uint64(0)
+	bulkWorkBytes := uint64(0)
+	bulkAllocation := uint64(0)
 	coreRecords := uint64(1)
 	if r.ordered != nil {
 		orderedBytes = cowOrderedTraversalBytes(r.ordered)
 		orderedAllocation = orderedBytes - uint64(unsafe.Sizeof(cowOrderedTraversal{}))
 		coreRecords += 3
+	} else if r.bulk != nil {
+		bulkWorkBytes = uint64(unsafe.Sizeof(cowBulkTraversal{}))
+		bulkAllocation = cowAllocation(bulkWorkBytes)
+		coreRecords++
 	}
 	if ^uint64(0)-stackBytes < orderedAllocation {
 		return nil, ErrCOWCapacity
@@ -71,12 +77,16 @@ func (r *COWRoot) NewTraversal(work *COWTraversalWork, extraBytes uint64) (*COWT
 	if !ok {
 		return nil, ErrCOWCapacity
 	}
+	extra, ok = cowAdd(extra, bulkAllocation)
+	if !ok {
+		return nil, ErrCOWCapacity
+	}
 	extra, ok = cowAdd(extra, extraBytes)
 	if !ok {
 		return nil, ErrCOWCapacity
 	}
 	// Check core work fit before creating a public owner or allocating its stack.
-	coreBytes := btree.StringCursorBytes[cowValue](depth) + orderedBytes
+	coreBytes := btree.StringCursorBytes[cowValue](depth) + orderedBytes + bulkWorkBytes
 	if work.Records > work.RecordLimit || coreRecords > work.RecordLimit-work.Records || work.Bytes > work.ByteLimit || coreBytes > work.ByteLimit-work.Bytes {
 		return nil, btree.ErrWork
 	}
@@ -97,6 +107,12 @@ func (r *COWRoot) NewTraversal(work *COWTraversalWork, extraBytes uint64) (*COWT
 		c.hasOrdered = true
 	} else if r.hasDelta() {
 		c.delta = cowDeltaTraversal{l0: r.delta, l1: r.l1}
+		if r.bulk != nil {
+			if !work.Reserve(1, bulkWorkBytes) {
+				panic("pre-admitted bulk cursor initialization refused")
+			}
+			c.delta.bulk = &cowBulkTraversal{runs: r.bulk, winRun: -1}
+		}
 		c.hasDelta = true
 	}
 	return c, nil

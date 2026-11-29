@@ -1,0 +1,652 @@
+package memtable
+
+import (
+	"math/bits"
+	"unsafe"
+
+	btree "github.com/snissn/gomap/TreeDB/internal/cowbtree"
+)
+
+// Bounded tiered sorted-run front buffer for raw (non-ordered) COWWriter /
+// COWRoot bulk non-delete sorted batches.
+//
+// Large sorted non-delete batches (>= cowBulkMinBatchEntries) arriving on an
+// already-populated B-tree (>= cowBulkMinTreeEntries) append as an immutable
+// sorted run instead of path-copying hundreds of shared degree-32 B-tree
+// leaves. Base-cowBulkTierFanout geometric compaction keeps the number of runs
+// O(log_8 N) (bounded by cowBulkMaxRuns) and total historical slice overhead
+// small enough that bulk loads avoid mid-load rollovers and warm leaf merges.
+//
+// Precedence order across all layers:
+//
+//	L0 (delta) > L1 (l1) > bulk.runs[len-1] > ... > bulk.runs[0] > tree
+const (
+	cowBulkMinBatchEntries = 64
+	cowBulkMinTreeEntries  = 512
+	cowBulkTierFanout      = 8
+	cowBulkMaxRuns         = 24
+)
+
+type cowBulkRun struct {
+	minKey  string
+	maxKey  string
+	entries []cowDeltaEntry
+	tier    uint8
+}
+
+type cowBulkRuns struct {
+	runs   []cowBulkRun // oldest (runs[0]) to newest (runs[len-1]), tiers non-increasing
+	count  int          // sum of len(run.entries) across all runs
+	minKey string
+	maxKey string
+}
+
+type cowBulkAppendPlan struct {
+	mergeStart  int
+	mergeMaxLen int
+	outRuns     int
+	outTier     uint8
+	compact     bool
+	nodeCharge  uint64
+}
+
+func cowBulkRunsHeaderCharge(numRuns int) uint64 {
+	return cowAllocation(uint64(unsafe.Sizeof(cowBulkRuns{}))) +
+		cowAllocation(uint64(numRuns)*uint64(unsafe.Sizeof(cowBulkRun{})))
+}
+
+func (b *cowBulkRuns) len() int {
+	if b == nil {
+		return 0
+	}
+	return b.count
+}
+
+func (b *cowBulkRuns) get(key []byte) (cowDeltaEntry, bool) {
+	if b == nil || len(b.runs) == 0 {
+		return cowDeltaEntry{}, false
+	}
+	if cowKeyCompare(b.maxKey, key) < 0 || cowKeyCompare(b.minKey, key) > 0 {
+		return cowDeltaEntry{}, false
+	}
+	for i := len(b.runs) - 1; i >= 0; i-- {
+		run := &b.runs[i]
+		if cowKeyCompare(run.maxKey, key) < 0 || cowKeyCompare(run.minKey, key) > 0 {
+			continue
+		}
+		if idx, ok := cowDeltaFind(run.entries, key); ok {
+			return run.entries[idx], true
+		}
+	}
+	return cowDeltaEntry{}, false
+}
+
+func (b *cowBulkRuns) hasKey(key []byte) bool {
+	_, ok := b.get(key)
+	return ok
+}
+
+// cowBulkPlanAppend plans appending a sorted non-delete batch of batchLen
+// entries to old, computing cascading base-8 geometric compaction and exact
+// structural allocation charge without allocating.
+func cowBulkPlanAppend(old *cowBulkRuns, batchLen int) (cowBulkAppendPlan, bool) {
+	if batchLen <= 0 {
+		return cowBulkAppendPlan{}, false
+	}
+	var oldRuns []cowBulkRun
+	if old != nil {
+		oldRuns = old.runs
+	}
+	tier := uint8(0)
+	mergeStart := len(oldRuns)
+	mergeMaxLen := batchLen
+	maxInt := int(^uint(0) >> 1)
+	for {
+		same := 0
+		for mergeStart-same > 0 && oldRuns[mergeStart-same-1].tier == tier {
+			same++
+		}
+		if same+1 < cowBulkTierFanout {
+			break
+		}
+		for i := mergeStart - same; i < mergeStart; i++ {
+			n := len(oldRuns[i].entries)
+			if n > maxInt-mergeMaxLen {
+				return cowBulkAppendPlan{}, false
+			}
+			mergeMaxLen += n
+		}
+		mergeStart -= same
+		tier++
+	}
+	outRuns := mergeStart + 1
+	if outRuns > cowBulkMaxRuns {
+		return cowBulkAppendPlan{}, false
+	}
+	header := cowBulkRunsHeaderCharge(outRuns)
+	sliceBytes := cowDeltaCharge(mergeMaxLen)
+	nodeCharge, ok := cowAdd(header, sliceBytes)
+	if !ok {
+		return cowBulkAppendPlan{}, false
+	}
+	return cowBulkAppendPlan{
+		mergeStart:  mergeStart,
+		mergeMaxLen: mergeMaxLen,
+		outRuns:     outRuns,
+		outTier:     tier,
+		compact:     mergeStart < len(oldRuns),
+		nodeCharge:  nodeCharge,
+	}, true
+}
+
+// cowBulkAdvanceFind advances pos in sorted entries to the first index >= key
+// using exponential galloping search followed by binary search. Zero-alloc.
+func cowBulkAdvanceFind(entries []cowDeltaEntry, pos int, key []byte) (int, bool) {
+	n := len(entries)
+	if pos >= n {
+		return n, false
+	}
+	c := cowKeyCompare(entries[pos].key, key)
+	if c >= 0 {
+		return pos, c == 0
+	}
+	step := 1
+	lo := pos + 1
+	hi := lo + step
+	for hi < n && cowKeyCompare(entries[hi].key, key) < 0 {
+		lo = hi + 1
+		step <<= 1
+		hi = lo + step
+	}
+	if hi > n {
+		hi = n
+	}
+	for lo < hi {
+		mid := lo + (hi-lo)/2
+		if cowKeyCompare(entries[mid].key, key) < 0 {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	if lo < n && cowKeyCompare(entries[lo].key, key) == 0 {
+		return lo, true
+	}
+	return lo, false
+}
+
+// cowBulkBuildAppend materializes the planned sorted-run append (and optional
+// cascading geometric compaction), returning the immutable successor *cowBulkRuns,
+// exact count of brand-new distinct keys added, exact cowLogicalDelta, and
+// exact structural allocation charge (equal to plan.nodeCharge).
+func cowBulkBuildAppend(
+	private *btree.Map[string, cowValue],
+	privateMaxKey string,
+	hasPrivateMax bool,
+	old *cowBulkRuns,
+	entries []COWMutation,
+	plan cowBulkAppendPlan,
+	admittedPayload uint64,
+) (*cowBulkRuns, int, cowLogicalDelta, uint64) {
+	var totalKeyBytes, totalValBytes, perValAdmitted, perKeyAdmitted uint64
+	for _, e := range entries {
+		kLen := uint64(len(e.Key))
+		totalKeyBytes += kLen
+		perKeyAdmitted += cowAllocation(kLen)
+		if _, isConst := cowIsEmptyConstantValue(e); !isConst {
+			vSize := uint64(cowValueMetadataBytes + len(e.Value))
+			totalValBytes += vSize
+			perValAdmitted += cowAllocation(vSize)
+		}
+	}
+	var valArena, keyArena []byte
+	if bytesToStringZeroCopy {
+		valSide := perValAdmitted
+		if totalValBytes > 0 {
+			valCharge := cowAllocation(totalValBytes)
+			if valCharge <= perValAdmitted && valCharge <= admittedPayload {
+				valArena = make([]byte, totalValBytes)
+				valSide = valCharge
+			}
+		}
+		if totalKeyBytes > 0 && valSide < admittedPayload {
+			keyCharge := cowAllocation(totalKeyBytes)
+			if keyCharge <= perKeyAdmitted && keyCharge <= admittedPayload-valSide {
+				keyArena = make([]byte, totalKeyBytes)
+			}
+		}
+	}
+	valOff := 0
+	keyOff := 0
+	encodeEntry := func(e COWMutation) cowDeltaEntry {
+		var ownedKey string
+		if keyArena != nil && len(e.Key) > 0 {
+			dst := keyArena[keyOff : keyOff+len(e.Key)]
+			copy(dst, e.Key)
+			keyOff += len(e.Key)
+			ownedKey = bytesToStringNoCopy(dst)
+		} else {
+			ownedKey = string(e.Key)
+		}
+		var val cowValue
+		if valArena != nil {
+			val, valOff = cowEncodeValueInto(valArena, valOff, e)
+		} else {
+			val = cowEncodeValue(e)
+		}
+		return cowDeltaEntry{key: ownedKey, value: val}
+	}
+
+	var oldRuns []cowBulkRun
+	if old != nil {
+		oldRuns = old.runs
+	}
+	disjointStrictlyGreater := (!hasPrivateMax || cowKeyCompare(privateMaxKey, entries[0].Key) < 0) &&
+		(old == nil || cowKeyCompare(old.maxKey, entries[0].Key) < 0)
+
+	// Pre-filter older runs outside the compacted tail (or all old runs when not
+	// compacting) that overlap [entries[0].Key, entries[last].Key].
+	probeLimit := len(oldRuns)
+	if plan.compact {
+		probeLimit = plan.mergeStart
+	}
+	var probePos [cowBulkMaxRuns]int
+	var probeActive [cowBulkMaxRuns]bool
+	firstKey := entries[0].Key
+	lastKey := entries[len(entries)-1].Key
+	if !disjointStrictlyGreater {
+		for r := 0; r < probeLimit; r++ {
+			run := &oldRuns[r]
+			if cowKeyCompare(run.maxKey, firstKey) >= 0 && cowKeyCompare(run.minKey, lastKey) <= 0 {
+				probeActive[r] = true
+			}
+		}
+	}
+	checkPrivate := !disjointStrictlyGreater && private.Len() > 0 &&
+		(!hasPrivateMax || cowKeyCompare(privateMaxKey, firstKey) >= 0)
+
+	lookupOlderPrev := func(key []byte) cowValue {
+		if disjointStrictlyGreater {
+			return ""
+		}
+		for r := probeLimit - 1; r >= 0; r-- {
+			if !probeActive[r] {
+				continue
+			}
+			nextPos, found := cowBulkAdvanceFind(oldRuns[r].entries, probePos[r], key)
+			probePos[r] = nextPos
+			if found {
+				return oldRuns[r].entries[nextPos].value
+			}
+		}
+		if checkPrivate && (!hasPrivateMax || cowKeyCompare(privateMaxKey, key) >= 0) {
+			if _, tv, found := btree.GetEntryBytes(private, key); found {
+				return tv
+			}
+		}
+		return ""
+	}
+
+	var added int
+	var logicalDelta cowLogicalDelta
+	var builtRun cowBulkRun
+
+	if !plan.compact {
+		runEntries := make([]cowDeltaEntry, len(entries))
+		for i, e := range entries {
+			de := encodeEntry(e)
+			runEntries[i] = de
+			prev := lookupOlderPrev(e.Key)
+			if prev == "" {
+				added++
+			}
+			logicalDelta.replace(len(e.Key), de.value, prev)
+		}
+		builtRun = cowBulkRun{
+			minKey:  runEntries[0].key,
+			maxKey:  runEntries[len(runEntries)-1].key,
+			entries: runEntries,
+			tier:    plan.outTier,
+		}
+	} else {
+		// K-way merge oldRuns[plan.mergeStart:] + entries (newest) into one
+		// compacted run of tier plan.outTier without allocating an intermediate
+		// slice for entries.
+		tailRuns := oldRuns[plan.mergeStart:]
+		numTail := len(tailRuns)
+		var tailIdx [cowBulkMaxRuns]int
+		newIdx := 0
+		merged := make([]cowDeltaEntry, 0, plan.mergeMaxLen)
+
+		for {
+			bestRun := -1
+			var tieMask uint32
+			var bestKey string
+			var bestVal cowValue
+			hasBest := false
+
+			// Evaluate tailRuns in ascending priority order (oldest -> newest).
+			for r := 0; r < numTail; r++ {
+				if tailIdx[r] >= len(tailRuns[r].entries) {
+					continue
+				}
+				e := tailRuns[r].entries[tailIdx[r]]
+				if !hasBest {
+					hasBest = true
+					bestKey = e.key
+					bestVal = e.value
+					bestRun = r
+					tieMask = uint32(1) << uint(r)
+				} else if e.key < bestKey {
+					bestKey = e.key
+					bestVal = e.value
+					bestRun = r
+					tieMask = uint32(1) << uint(r)
+				} else if e.key == bestKey {
+					bestVal = e.value
+					bestRun = r
+					tieMask |= uint32(1) << uint(r)
+				}
+			}
+
+			useNew := false
+			if newIdx < len(entries) {
+				if !hasBest {
+					hasBest = true
+					useNew = true
+				} else {
+					cmp := cowKeyCompare(bestKey, entries[newIdx].Key)
+					if cmp > 0 {
+						// entries[newIdx].Key < bestKey
+						useNew = true
+						tieMask = 0
+						bestRun = -1
+					} else if cmp == 0 {
+						// entries[newIdx] shadows tailRuns; bestVal is highest-precedence prev in tailRuns!
+						useNew = true
+					}
+				}
+			}
+
+			if !hasBest {
+				break
+			}
+
+			if useNew {
+				raw := entries[newIdx]
+				de := encodeEntry(raw)
+				var prev cowValue
+				if bestRun >= 0 {
+					prev = bestVal
+				} else {
+					prev = lookupOlderPrev(raw.Key)
+				}
+				if prev == "" {
+					added++
+				}
+				logicalDelta.replace(len(raw.Key), de.value, prev)
+				merged = append(merged, de)
+				newIdx++
+			} else {
+				merged = append(merged, cowDeltaEntry{key: bestKey, value: bestVal})
+			}
+
+			for m := tieMask; m != 0; {
+				r := bits.TrailingZeros32(m)
+				m &^= uint32(1) << uint(r)
+				tailIdx[r]++
+			}
+		}
+
+		builtRun = cowBulkRun{
+			minKey:  merged[0].key,
+			maxKey:  merged[len(merged)-1].key,
+			entries: merged,
+			tier:    plan.outTier,
+		}
+	}
+
+	outRuns := make([]cowBulkRun, plan.outRuns)
+	copy(outRuns, oldRuns[:plan.mergeStart])
+	outRuns[plan.mergeStart] = builtRun
+
+	totalCount := 0
+	minKey := outRuns[0].minKey
+	maxKey := outRuns[0].maxKey
+	for i := range outRuns {
+		totalCount += len(outRuns[i].entries)
+		if outRuns[i].minKey < minKey {
+			minKey = outRuns[i].minKey
+		}
+		if outRuns[i].maxKey > maxKey {
+			maxKey = outRuns[i].maxKey
+		}
+	}
+	next := &cowBulkRuns{
+		runs:   outRuns,
+		count:  totalCount,
+		minKey: minKey,
+		maxKey: maxKey,
+	}
+	return next, added, logicalDelta, plan.nodeCharge
+}
+
+// cowDeltaScanMergedWithBulk performs a zero-allocation k-way streaming merge
+// across tree, bulk runs, L1, and L0 (precedence L0 > L1 > bulk[len-1] > ... >
+// bulk[0] > tree).
+func cowDeltaScanMergedWithBulk(
+	tree *btree.Map[string, cowValue],
+	l0 []cowDeltaEntry,
+	l1 *cowDeltaL1,
+	bulk *cowBulkRuns,
+	iter func(COWRecord) bool,
+) {
+	di := 0
+	ci, ei := 0, 0
+	l1Valid := l1 != nil && len(l1.chunks) > 0
+	var bulkIdx [cowBulkMaxRuns]int
+	var bulkValidMask uint32
+	numRuns := 0
+	if bulk != nil {
+		numRuns = len(bulk.runs)
+		if numRuns > 0 {
+			bulkValidMask = (uint32(1) << uint(numRuns)) - 1
+		}
+	}
+	stopped := false
+
+	emitBufferBefore := func(limit string, hasLimit bool) (matchedLimit bool) {
+		for {
+			l0Ok := di < len(l0)
+			if !l0Ok && !l1Valid && bulkValidMask == 0 {
+				return false
+			}
+			var bestKey string
+			var bestVal cowValue
+			found := false
+			var bulkStepMask uint32
+			useL1, useL0 := false, false
+
+			// Ascending precedence: bulk.runs[0..numRuns-1] -> L1 -> L0.
+			for m := bulkValidMask; m != 0; {
+				r := bits.TrailingZeros32(m)
+				m &^= uint32(1) << uint(r)
+				e := bulk.runs[r].entries[bulkIdx[r]]
+				if !found || e.key < bestKey {
+					bestKey, bestVal, found = e.key, e.value, true
+					bulkStepMask = uint32(1) << uint(r)
+				} else if e.key == bestKey {
+					bestVal = e.value
+					bulkStepMask |= uint32(1) << uint(r)
+				}
+			}
+			if l1Valid {
+				e1 := l1.chunks[ci].entries[ei]
+				if !found || e1.key < bestKey {
+					bestKey, bestVal, found = e1.key, e1.value, true
+					bulkStepMask = 0
+					useL1 = true
+				} else if e1.key == bestKey {
+					bestVal = e1.value
+					useL1 = true
+				}
+			}
+			if l0Ok {
+				e0 := l0[di]
+				if !found || e0.key < bestKey {
+					bestKey, bestVal, found = e0.key, e0.value, true
+					bulkStepMask = 0
+					useL1 = false
+					useL0 = true
+				} else if e0.key == bestKey {
+					bestVal = e0.value
+					useL0 = true
+				}
+			}
+
+			if hasLimit && bestKey > limit {
+				return false
+			}
+			if !iter(bestVal.record(bestKey)) {
+				stopped = true
+				return false
+			}
+			if useL0 {
+				di++
+			}
+			if useL1 {
+				ci, ei, l1Valid = l1.nextPos(ci, ei)
+			}
+			for m := bulkStepMask; m != 0; {
+				r := bits.TrailingZeros32(m)
+				bit := uint32(1) << uint(r)
+				m &^= bit
+				bulkIdx[r]++
+				if bulkIdx[r] >= len(bulk.runs[r].entries) {
+					bulkValidMask &^= bit
+				}
+			}
+			if hasLimit && bestKey == limit {
+				return true
+			}
+		}
+	}
+
+	tree.Scan(func(key string, value cowValue) bool {
+		shadowed := emitBufferBefore(key, true)
+		if stopped {
+			return false
+		}
+		if shadowed {
+			return true
+		}
+		if !iter(value.record(key)) {
+			stopped = true
+			return false
+		}
+		return true
+	})
+	if stopped {
+		return
+	}
+	emitBufferBefore("", false)
+}
+
+// --- Work-charged resumable traversal state for bulk sorted runs ---
+// Allocated and budget-admitted in COWRoot.NewTraversal only when r.bulk != nil,
+// keeping sizeof(cowDeltaTraversal) < 256B.
+type cowBulkTraversal struct {
+	runs       *cowBulkRuns
+	idx        [cowBulkMaxRuns]int
+	validMask  uint32
+	winMask    uint32
+	seekMask   uint32
+	skipMask   uint32
+	cmpMask    uint32
+	cmpWinMask uint32
+	winRun     int8
+	curRun     int8
+	cmpWinRun  int8
+}
+
+func (bt *cowBulkTraversal) allMask() uint32 {
+	if bt == nil || bt.runs == nil || len(bt.runs.runs) == 0 {
+		return 0
+	}
+	return (uint32(1) << uint(len(bt.runs.runs))) - 1
+}
+
+func (bt *cowBulkTraversal) currentEntry() cowDeltaEntry {
+	r := bt.winRun
+	return bt.runs.runs[r].entries[bt.idx[r]]
+}
+
+func (bt *cowBulkTraversal) positionFirst() {
+	if bt == nil || bt.runs == nil {
+		return
+	}
+	n := len(bt.runs.runs)
+	bt.validMask = 0
+	for r := 0; r < n; r++ {
+		if len(bt.runs.runs[r].entries) > 0 {
+			bt.idx[r] = 0
+			bt.validMask |= uint32(1) << uint(r)
+		}
+	}
+	bt.winRun = -1
+	bt.winMask = 0
+}
+
+func (bt *cowBulkTraversal) positionLast() {
+	if bt == nil || bt.runs == nil {
+		return
+	}
+	n := len(bt.runs.runs)
+	bt.validMask = 0
+	for r := 0; r < n; r++ {
+		if l := len(bt.runs.runs[r].entries); l > 0 {
+			bt.idx[r] = l - 1
+			bt.validMask |= uint32(1) << uint(r)
+		}
+	}
+	bt.winRun = -1
+	bt.winMask = 0
+}
+
+func (bt *cowBulkTraversal) stepRunForward(r int) {
+	bit := uint32(1) << uint(r)
+	if bt.validMask&bit == 0 {
+		return
+	}
+	bt.idx[r]++
+	if bt.idx[r] >= len(bt.runs.runs[r].entries) {
+		bt.validMask &^= bit
+	}
+}
+
+func (bt *cowBulkTraversal) stepRunBackward(r int) {
+	bit := uint32(1) << uint(r)
+	if bt.validMask&bit == 0 {
+		return
+	}
+	bt.idx[r]--
+	if bt.idx[r] < 0 {
+		bt.validMask &^= bit
+	}
+}
+
+func (bt *cowBulkTraversal) stepWinForward() {
+	for m := bt.winMask; m != 0; {
+		r := bits.TrailingZeros32(m)
+		m &^= uint32(1) << uint(r)
+		bt.stepRunForward(r)
+	}
+}
+
+func (bt *cowBulkTraversal) stepWinBackward() {
+	for m := bt.winMask; m != 0; {
+		r := bits.TrailingZeros32(m)
+		m &^= uint32(1) << uint(r)
+		bt.stepRunBackward(r)
+	}
+}

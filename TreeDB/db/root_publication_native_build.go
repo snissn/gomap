@@ -531,27 +531,29 @@ func (group *RootPublicationBuildGroup) appendNativeValueLogValuesLocked(values 
 	if group.db == nil || group.closed || group.failed || !group.writeLocked || !group.durablePublishLocked || group.tracker == nil {
 		return nil, ErrNativeSemanticUnsupported
 	}
-	ptrs, err := group.db.AppendValueLogValues(values)
+	ptrs, err := group.db.appendValueLogValuesWithProtect(values, func(ptrs []page.ValuePtr) error {
+		if len(ptrs) != len(values) {
+			return errors.New("native physical value append returned an invalid pointer count")
+		}
+		for _, ptr := range ptrs {
+			if !page.IsValueLogFileID(ptr.FileID) {
+				return errors.New("native physical value append returned an invalid value-log pointer")
+			}
+		}
+		var lastPinnedFileID uint32
+		for _, ptr := range ptrs {
+			if ptr.FileID == lastPinnedFileID {
+				continue
+			}
+			group.pinValueLogSegmentLocked(ptr.FileID)
+			lastPinnedFileID = ptr.FileID
+		}
+		return nil
+	})
 	if err != nil {
 		group.failed = true
 		return nil, err
 	}
-	if len(ptrs) != len(values) {
-		group.db.ReleaseValueLogValues(ptrs)
-		group.failed = true
-		return nil, errors.New("native physical value append returned an invalid pointer count")
-	}
-	for _, ptr := range ptrs {
-		if !page.IsValueLogFileID(ptr.FileID) {
-			group.db.ReleaseValueLogValues(ptrs)
-			group.failed = true
-			return nil, errors.New("native physical value append returned an invalid value-log pointer")
-		}
-	}
-	for _, ptr := range ptrs {
-		group.pinValueLogSegmentLocked(ptr.FileID)
-	}
-	group.db.ReleaseValueLogValues(ptrs)
 	return ptrs, nil
 }
 

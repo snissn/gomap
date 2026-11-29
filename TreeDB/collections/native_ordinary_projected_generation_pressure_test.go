@@ -25,13 +25,7 @@ func TestNativeOrdinaryProjectedGenerationPressure(t *testing.T) {
 }
 
 func testNativeOrdinaryProjectedGenerationPressure(t *testing.T, batchSize int) {
-	rows := 100000
-	if batchSize >= 16000 {
-		// Compact sorted bulk COW staging eliminates intermediate node churn so
-		// 100k ~250B rows fit inside one 64 MiB generation; 180k rows cross the
-		// below-watermark projected refusal threshold and trigger auto-rollover.
-		rows = 180000
-	}
+	const rows = 100000
 	const publications = "treedb.cache.cow.publications_total"
 	const rollovers = "treedb.cache.cow.rollovers_total"
 	const reserved = "treedb.cache.cow.reserved_bytes"
@@ -44,6 +38,14 @@ func testNativeOrdinaryProjectedGenerationPressure(t *testing.T, batchSize int) 
 	opts.MemtableMode = "cow_btree"
 	opts.COWMemtableLimits = treedb.StandaloneCOWMemtableLimits()
 	opts.COWMemtableLimits.MaxGenerationBytes = 64 << 20
+	if batchSize >= 16000 {
+		// With tiered sorted-run bulk staging and exact arena payload accounting,
+		// each 16k-row batch adds ~2.82 MiB of history (~5.74 MiB after 2 batches).
+		// An 8 MiB generation cap (watermark 6.0 MiB, limit/4 = 2.0 MiB) keeps
+		// batches 1..2 below watermark so batch 3 (~8.56 MiB projected) crosses
+		// 8 MiB and triggers below-watermark projected refusal and auto-rollover.
+		opts.COWMemtableLimits.MaxGenerationBytes = 8 << 20
+	}
 	opts.IndexOuterLeavesInValueLog = true
 	opts.IndexInternalBaseDelta = false
 	opts.BackgroundIndexVacuumInterval = -1
@@ -201,10 +203,10 @@ func testNativeOrdinaryProjectedGenerationPressure(t *testing.T, batchSize int) 
 	}
 	final := owner.Stats()
 	if acknowledged == rows {
-		// Under the tight non-delete node bound, 1,000-row batches demand well
-		// below limit/4 (16 MiB) and fit in a single 64 MiB generation without
-		// a below-watermark projected refusal, whereas 16,000-row batches trigger
-		// a projected refusal below the advisory watermark and auto-rollover.
+		// 1,000-row batches demand well below limit/4 and fit without a
+		// below-watermark projected refusal, whereas 16,000-row batches under
+		// the 8 MiB generation cap demand >limit/4 (2.0 MiB) and trigger a
+		// projected refusal below the advisory watermark and auto-rollover.
 		if batchSize >= 16000 && (stat(final, rollovers) <= stat(initial, rollovers) || underWatermarkRefusals == 0) {
 			t.Error("no automatic physical rollover from a projected refusal below the advisory watermark")
 		}

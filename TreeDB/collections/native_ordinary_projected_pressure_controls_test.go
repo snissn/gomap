@@ -19,7 +19,7 @@ func TestNativeOrdinaryProjectedGenerationControls(t *testing.T) {
 	opts := treedb.OptionsForBenchmark(treedb.ProfileCommandWALRelaxed, t.TempDir())
 	opts.MemtableMode = "cow_btree"
 	opts.COWMemtableLimits = treedb.StandaloneCOWMemtableLimits()
-	opts.COWMemtableLimits.MaxGenerationBytes = 64 << 20
+	opts.COWMemtableLimits.MaxGenerationBytes = 24 << 20
 	// Keep the seeded generation active until the explicit relief request.
 	opts.BackgroundCheckpointInterval = -1
 	opts.BackgroundCheckpointIdleDuration = -1
@@ -63,10 +63,11 @@ func TestNativeOrdinaryProjectedGenerationControls(t *testing.T) {
 		}
 		return ids, docs
 	}
-	// Prepare a real 64k-row active tail below the advisory generation watermark
-	// whose next 16k batch projects past MaxGenerationBytes under StandaloneCOWMemtableLimits.
+	// Prepare a real 32k-row active tail below the advisory generation watermark
+	// (18 MiB) whose next 16k batch demands ~8.5 MiB (>6 MiB) and projects past
+	// MaxGenerationBytes (24 MiB) without approaching MaxInFlightBytes pressure.
 	const size = 16000
-	const seedBatches = 4
+	const seedBatches = 2
 	for i := 0; i < seedBatches; i++ {
 		ids, docs := batch(i*size, size)
 		if stored, err := col.InsertBatch(ids, docs); err != nil || len(stored) != size {
@@ -136,10 +137,10 @@ func TestNativeOrdinaryProjectedGenerationControls(t *testing.T) {
 		})
 	})
 	t.Run("request_larger_than_fresh_generation", func(t *testing.T) {
-		// 90k 470B rows require >64 MiB on a fresh empty generation (~47.5 MiB
-		// payload + ~24 MiB COW node bound), so even with compact bulk staging
-		// it genuinely exceeds MaxGenerationBytes without tripping MaxInFlightBytes.
-		oversizedIDs, oversizedDocs := batch(seedBatches*size, 90000)
+		// 56k 470B rows require >24 MiB of payload alone on a fresh empty
+		// generation, so even with compact sorted-run/arena staging it genuinely
+		// exceeds MaxGenerationBytes without tripping MaxInFlightBytes pressure.
+		oversizedIDs, oversizedDocs := batch(seedBatches*size, 56000)
 		checkCapacity(t, func() error {
 			_, err := col.InsertBatch(oversizedIDs, oversizedDocs)
 			return err

@@ -12386,7 +12386,7 @@ func (c *Collection) InsertBatchValidatedBSONNoResultIDsWithJournalReceipt(ids, 
 		return
 	}
 	journal := nativeOperationJournal{requested: true}
-	_, err = c.nativeInsertBatchWithJournalTrusted(ids, documents, nil, nil, false, false, true, &journal)
+	_, err = c.nativeInsertBatchWithJournalTrusted(ids, documents, nil, nil, false, true, true, &journal)
 	// The original transaction Close and outer producer unlock have both ended.
 	completion = journal.completion
 	if !c.nativeJSON.db.OwnsNativeJournalCompletion(completion) {
