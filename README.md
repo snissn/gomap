@@ -417,11 +417,12 @@ on both engines; **Settled** includes full `Checkpoint()` drain on TreeDB vs.
 | 16 | **231,064** / 52,502 (**4.40x**) | **107,966** / 38,715 (**2.79x**) | **264,558** / 52,788 (**5.01x**) | **121,578** / 38,819 (**3.13x**) |
 | 32 | **51,704** / 26,442 (**1.96x**) | **44,794** / 20,495 (**2.19x**) | **54,485** / 26,849 (**2.03x**) | **46,525** / 20,881 (**2.23x**) |
 
-TreeDB beats MongoDB `v9.0.8` at **every single point from `0` through `32`
-secondary indexes** on **both** foreground and settled load in `relaxed`
-(`1.54x–4.40x` fg; `1.71x–3.09x` settled) and `fast` (`2.03x–5.01x` fg, hitting
-**`1,029,706 docs/s`** at `idx=0`; `2.23x–3.13x` settled), and at `1..32`
-indexes in `durable` (`1.71x–4.31x` fg; `1.77x–2.83x` settled). Physical disk
+TreeDB beats MongoDB `v9.0.8` at **all seven tested secondary-index counts
+(`0, 1, 2, 4, 8, 16, 32`)** on **both** foreground and settled load in
+`relaxed` (`1.54x–4.40x` fg; `1.71x–3.09x` settled) and `fast` (`2.03x–5.01x`
+fg, hitting **`1,029,706 docs/s`** at `idx=0`; `2.23x–3.13x` settled), and at
+all six tested indexed counts (`1, 2, 4, 8, 16, 32`) in `durable` (`1.71x–4.31x`
+fg; `1.77x–2.83x` settled). Physical disk
 usage is `35.48–72.56 MiB` (`0.15x–0.30x` MongoDB `239.32–270.26 MiB`) in
 `relaxed` and `38.71–62.66 MiB` (`0.16x–0.23x`) in `durable` across all `0..32`
 index points (and `35.48–65.65 MiB` at `idx=4..32` in `fast`).
@@ -443,7 +444,7 @@ the expanded `0..32`-index `InsertMany` producer scaling sweep (`~988 B`
 both foreground (`1.79x–5.95x` relaxed; `2.75x–8.23x` fast, peaking at
 **`1,195,728 docs/s`** at `idx=0, p=4`) and settled (`1.69x–4.29x` relaxed;
 `2.08x–4.61x` fast), and **25 of 28** foreground (`27/28` settled) cells in
-`durable` (up to **`4.38x`** at `idx=32, p=2`).
+`durable` (up to **`4.03x`** at `idx=32, p=1`).
 
 Source:
 [November 29 Sprint 24 deep benchmark refresh](docs/benchmarks/s24_deep_bench_refresh_2026-11-29.md#2-mongo-api-full-sweep--032-secondary-index-scaling-100k-docs-standalone-cow)

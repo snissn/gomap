@@ -109,12 +109,13 @@ windows:
 
 Key Sprint 24 load takeaways:
 
-- TreeDB beats MongoDB `v9.0.8` at **every single index point (`0..32`)** in
-  both `relaxed` (**`1.54x–4.40x`** foreground, **`1.71x–3.09x`** settled) and
-  `fast` (**`2.03x–5.01x`** foreground, hitting **`1,029,706 docs/s`** at
-  `idx=0`; **`2.23x–3.13x`** settled).
-- In `durable` (`w:1,j:true`), TreeDB wins at every indexed point **`1..32`** on
-  both foreground (**`1.71x–4.31x`**) and settled (**`1.77x–2.83x`**).
+- TreeDB beats MongoDB `v9.0.8` at **all seven tested secondary-index counts
+  (`0, 1, 2, 4, 8, 16, 32`)** in both `relaxed` (**`1.54x–4.40x`** foreground,
+  **`1.71x–3.09x`** settled) and `fast` (**`2.03x–5.01x`** foreground, hitting
+  **`1,029,706 docs/s`** at `idx=0`; **`2.23x–3.13x`** settled).
+- In `durable` (`w:1,j:true`), TreeDB wins at **all six tested indexed counts
+  (`1, 2, 4, 8, 16, 32`)** on both foreground (**`1.71x–4.31x`**) and settled
+  (**`1.77x–2.83x`**).
 - TreeDB `Checkpoint()` drains in **`150.3–493.4 ms`**, faster than MongoDB
   `fsync:1` at every index count (`322.9–1,097.5 ms`).
 
@@ -212,8 +213,8 @@ In `relaxed` and `fast`, TreeDB wins **35 of 35** producer/index cells on
 **both** foreground (`1.79x–5.95x` relaxed; `2.75x–8.23x` fast, peaking at
 **`1,195,728 docs/s`** at `idx=0, p=4`) and settled (`1.69x–4.29x` relaxed;
 `2.08x–4.61x` fast). In `durable`, TreeDB wins **25 of 28** foreground cells
-(up to **`4.03x`** at `idx=32, p=1` and **`4.38x`** at `idx=32, p=2`) and
-**27 of 28** settled cells (`1.10x–3.83x`).
+(up to **`4.03x`** at `idx=32, p=1`) and **27 of 28** settled cells
+(`1.10x–3.83x`).
 
 ### 3.2 `Mongo API Reader/Writer Scaling` (`0..2` Indexes, ~`292 B` Inline Payload)
 
