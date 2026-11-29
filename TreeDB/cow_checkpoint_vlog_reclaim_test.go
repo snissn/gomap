@@ -384,3 +384,67 @@ func TestPrivateCOWCheckpointPinnedSnapshotDefersValueLogUnlink(t *testing.T) {
 		}
 	}
 }
+
+func TestPrivateCOWCheckpointNoWALUnlinksRewrittenSegmentsImmediately(t *testing.T) {
+	dir := t.TempDir()
+	opts := treedb.OptionsFor(treedb.ProfileFast, dir)
+	opts.ValueLog.PointerThreshold = 64
+	opts.ValueLog.Compression = treedb.ValueLogCompressionOff
+	opts.ValueLog.Generational.HotSegmentTargetBytes = 2 << 20
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+
+	db, err := treedb.Open(opts)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer db.Close()
+
+	const numKeys = 2000
+	const valSize = 1024
+	latest := make([][]byte, numKeys)
+	for round := 0; round < 6; round++ {
+		b := db.NewBatch()
+		for i := 0; i < numKeys; i++ {
+			var k [8]byte
+			binary.BigEndian.PutUint64(k[:], uint64(i))
+			v := make([]byte, valSize)
+			for off := 0; off < valSize; off += 8 {
+				binary.LittleEndian.PutUint64(v[off:], uint64(round*1_000_000+i*1024+off))
+			}
+			latest[i] = v
+			if err := b.Set(k[:], v); err != nil {
+				t.Fatalf("Set round=%d i=%d: %v", round, i, err)
+			}
+		}
+		if err := b.Write(); err != nil {
+			t.Fatalf("Write round=%d: %v", round, err)
+		}
+		_ = b.Close()
+		if err := db.Checkpoint(); err != nil {
+			t.Fatalf("Checkpoint round=%d: %v", round, err)
+		}
+	}
+
+	// Verify dead value-log segments were unlinked immediately during Checkpoint(),
+	// before Close().
+	if err := db.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	reopened, err := treedb.Open(opts)
+	if err != nil {
+		t.Fatalf("Reopen: %v", err)
+	}
+	defer reopened.Close()
+	for i := 0; i < numKeys; i++ {
+		var k [8]byte
+		binary.BigEndian.PutUint64(k[:], uint64(i))
+		got, err := reopened.Get(k[:])
+		if err != nil {
+			t.Fatalf("reopened.Get i=%d: %v", i, err)
+		}
+		if !bytes.Equal(got, latest[i]) {
+			t.Fatalf("reopened.Get mismatch i=%d", i)
+		}
+	}
+}

@@ -30,7 +30,7 @@ const (
 	privateCOWLeafPackDefaultWriteBurstGrace    = 2 * time.Second
 	privateCOWCheckpointLeafPackDebtGenerations = 2
 	privateCOWCheckpointLeafPackDebtBytes       = 32 << 20
-	privateCOWCheckpointDirtyLeafPackDebtBytes  = 96 << 20
+	privateCOWCheckpointDirtyLeafPackDebtBytes  = 16 << 20
 	privateCOWCheckpointLeafPackMaxGenerations  = 32
 )
 
@@ -557,7 +557,9 @@ func (db *DB) refreshNoWALPrivateCOWLeafPackFallback(ctx context.Context, throug
 	}
 	if len(cut.frozen) != 0 ||
 		cut.basis.logicalSeq != through.LogicalSequence || basis.AppliedCommandLSN != 0 ||
-		cut.frozenLogicalSeq != through.LogicalSequence || cut.frozenCommandLSN != 0 {
+		cut.frozenCommandLSN != 0 ||
+		(!forceAfterPack && cut.frozenLogicalSeq != through.LogicalSequence) ||
+		(forceAfterPack && cut.frozenLogicalSeq > through.LogicalSequence) {
 		return false, nil
 	}
 	if !forceAfterPack &&
