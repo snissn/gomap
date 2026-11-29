@@ -16,6 +16,7 @@ import (
 
 	treedb "github.com/snissn/gomap/TreeDB"
 	backenddb "github.com/snissn/gomap/TreeDB/db"
+	"github.com/snissn/gomap/TreeDB/internal/commitlog"
 	"github.com/snissn/gomap/TreeDB/internal/durabilitycut"
 	"github.com/snissn/gomap/TreeDB/internal/memtable"
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -1027,4 +1028,198 @@ func TestNativeBulkInsertLargeBatchSlotBoundUnderDurableCap(t *testing.T) {
 	for _, r := range releases[1:] {
 		r()
 	}
+}
+
+func TestNativeBulkInsertPreimagePayloadSkipAndPrecomputedCRC(t *testing.T) {
+	makeBatch := func(n int) ([][]byte, [][]byte) {
+		ids := make([][]byte, n)
+		docs := make([][]byte, n)
+		padding := bytes.Repeat([]byte("x"), 256)
+		for i := range n {
+			ids[i] = []byte(fmt.Sprintf("doc-%04d", i))
+			raw, err := bson.Marshal(bson.D{
+				{Key: "_id", Value: string(ids[i])},
+				{Key: "email", Value: fmt.Sprintf("u%04d@example.com", i)},
+				{Key: "age", Value: int64(20 + i%50)},
+				{Key: "pad", Value: string(padding)},
+			})
+			if err != nil {
+				t.Fatalf("marshal bson[%d]: %v", i, err)
+			}
+			docs[i] = raw
+		}
+		return ids, docs
+	}
+	ids, docs := makeBatch(32)
+
+	t.Run("no_wal_fast_skips_payload", func(t *testing.T) {
+		dir := t.TempDir()
+		opts := treedb.OptionsFor(treedb.ProfileNoWALFast, dir)
+		opts.MemtableMode = "cow_btree"
+		owner, err := treedb.Open(opts)
+		if err != nil {
+			t.Fatalf("open: %v", err)
+		}
+		backend, err := owner.NativeSemanticBackend()
+		if err != nil {
+			owner.Close()
+			t.Fatalf("backend: %v", err)
+		}
+		mgr := NewCollectionManager(backend)
+		meta := &CollectionMeta{
+			Name:    "bulk_fast",
+			Options: CollectionOptions{DocumentFormat: DocumentFormatBSON},
+			Indexes: []IndexDefinition{{Name: "email_1", Field: "email", ValueType: IndexValueString, Unique: true}},
+		}
+		if _, err := mgr.CreateCollection(meta); err != nil {
+			mgr.Close()
+			owner.Close()
+			t.Fatalf("create collection: %v", err)
+		}
+		col, err := mgr.OpenCollection("bulk_fast")
+		if err != nil {
+			mgr.Close()
+			owner.Close()
+			t.Fatalf("open collection: %v", err)
+		}
+		pre, err := prepareNativeBulkInsertPreimage(col.nativeJSON, col.name, ids, docs, false, true)
+		if err != nil {
+			mgr.Close()
+			owner.Close()
+			t.Fatalf("prepareNativeBulkInsertPreimage: %v", err)
+		}
+		if pre.payload != nil || pre.hasPayloadCRC {
+			pre.Close()
+			mgr.Close()
+			owner.Close()
+			t.Fatalf("no_wal_fast encoded payload len=%d hasCRC=%t, want nil/false", len(pre.payload), pre.hasPayloadCRC)
+		}
+		pre.Close()
+
+		if err := col.InsertBatchValidatedBSONNoResultIDs(ids, docs); err != nil {
+			mgr.Close()
+			owner.Close()
+			t.Fatalf("insert batch: %v", err)
+		}
+		if err := owner.Checkpoint(); err != nil {
+			mgr.Close()
+			owner.Close()
+			t.Fatalf("checkpoint: %v", err)
+		}
+		if err := mgr.Close(); err != nil {
+			owner.Close()
+			t.Fatalf("close mgr: %v", err)
+		}
+		if err := owner.Close(); err != nil {
+			t.Fatalf("close owner: %v", err)
+		}
+
+		reopened, err := treedb.Open(opts)
+		if err != nil {
+			t.Fatalf("reopen: %v", err)
+		}
+		defer reopened.Close()
+		reopenedBackend, err := reopened.NativeSemanticBackend()
+		if err != nil {
+			t.Fatalf("reopen backend: %v", err)
+		}
+		reopenedMgr := NewCollectionManager(reopenedBackend)
+		defer reopenedMgr.Close()
+		reopenedCol, err := reopenedMgr.OpenCollection("bulk_fast")
+		if err != nil {
+			t.Fatalf("reopen collection: %v", err)
+		}
+		for i := range ids {
+			got, err := reopenedCol.Get(ids[i])
+			if err != nil || !bytes.Equal(got, docs[i]) {
+				t.Fatalf("reopen doc[%d] err=%v equal=%t", i, err, bytes.Equal(got, docs[i]))
+			}
+		}
+	})
+
+	t.Run("command_wal_durable_precomputes_crc_and_replays", func(t *testing.T) {
+		dir := t.TempDir()
+		opts := treedb.OptionsFor(treedb.ProfileCommandWALDurable, dir)
+		opts.MemtableMode = "cow_btree"
+		owner, err := treedb.Open(opts)
+		if err != nil {
+			t.Fatalf("open: %v", err)
+		}
+		backend, err := owner.NativeSemanticBackend()
+		if err != nil {
+			owner.Close()
+			t.Fatalf("backend: %v", err)
+		}
+		mgr := NewCollectionManager(backend)
+		meta := &CollectionMeta{
+			Name:    "bulk_durable",
+			Options: CollectionOptions{DocumentFormat: DocumentFormatBSON},
+			Indexes: []IndexDefinition{{Name: "email_1", Field: "email", ValueType: IndexValueString, Unique: true}},
+		}
+		if _, err := mgr.CreateCollection(meta); err != nil {
+			mgr.Close()
+			owner.Close()
+			t.Fatalf("create collection: %v", err)
+		}
+		col, err := mgr.OpenCollection("bulk_durable")
+		if err != nil {
+			mgr.Close()
+			owner.Close()
+			t.Fatalf("open collection: %v", err)
+		}
+		pre, err := prepareNativeBulkInsertPreimage(col.nativeJSON, col.name, ids, docs, false, true)
+		if err != nil {
+			mgr.Close()
+			owner.Close()
+			t.Fatalf("prepareNativeBulkInsertPreimage: %v", err)
+		}
+		if len(pre.payload) < 4096 || !pre.hasPayloadCRC {
+			pre.Close()
+			mgr.Close()
+			owner.Close()
+			t.Fatalf("durable preimage payloadLen=%d hasPayloadCRC=%t, want >=4096 and true", len(pre.payload), pre.hasPayloadCRC)
+		}
+		if want := commitlog.ChecksumCommandPayload(pre.payload); pre.payloadCRC != want {
+			pre.Close()
+			mgr.Close()
+			owner.Close()
+			t.Fatalf("preimage payloadCRC=%#x want %#x", pre.payloadCRC, want)
+		}
+		pre.Close()
+
+		if err := col.InsertBatchValidatedBSONNoResultIDs(ids, docs); err != nil {
+			mgr.Close()
+			owner.Close()
+			t.Fatalf("insert batch: %v", err)
+		}
+		if err := mgr.Close(); err != nil {
+			owner.Close()
+			t.Fatalf("close mgr: %v", err)
+		}
+		if err := owner.Close(); err != nil {
+			t.Fatalf("close owner: %v", err)
+		}
+
+		reopened, err := treedb.Open(opts)
+		if err != nil {
+			t.Fatalf("reopen: %v", err)
+		}
+		defer reopened.Close()
+		reopenedBackend, err := reopened.NativeSemanticBackend()
+		if err != nil {
+			t.Fatalf("reopen backend: %v", err)
+		}
+		reopenedMgr := NewCollectionManager(reopenedBackend)
+		defer reopenedMgr.Close()
+		reopenedCol, err := reopenedMgr.OpenCollection("bulk_durable")
+		if err != nil {
+			t.Fatalf("reopen collection: %v", err)
+		}
+		for i := range ids {
+			got, err := reopenedCol.Get(ids[i])
+			if err != nil || !bytes.Equal(got, docs[i]) {
+				t.Fatalf("reopen doc[%d] err=%v equal=%t", i, err, bytes.Equal(got, docs[i]))
+			}
+		}
+	})
 }

@@ -28,8 +28,10 @@ type publicCommandWALGroupCommit struct {
 	nextTicket               uint64
 	completedTicket          uint64
 	publishTicket            uint64
+	serializedHighWater      uint64
 	terminalErr              error
 	pendingSingleton         uint64    // an idle mutation can form an immediate one-ticket epoch
+	pendingFirstTicket       uint64    // first ticket belonging to the pending epoch
 	pendingDeadline          time.Time // collection starts at first registration, including prior I/O
 	pendingSealed            bool      // caller-owned aggregate already completed its collection window
 	pendingCount             int
@@ -48,6 +50,7 @@ type publicCommandWALGroupCommit struct {
 	testBeforeLeaderWait     func()
 	testBeforeNativeComplete func()
 	durableIntents           atomic.Int64
+	publishTicketAtomic      atomic.Uint64
 
 	attempts             atomic.Uint64
 	groups               atomic.Uint64
@@ -79,8 +82,8 @@ type publicCommandWALPublication struct{ ticket uint64 }
 // published state remains the original compact ticket, not a second queue.
 type publicCommandWALRegistration struct {
 	publicCommandWALPublication
-	assignedLSN                            uint64
-	leader, awaiting, observeWait, durable bool
+	assignedLSN                                              uint64
+	leader, awaiting, observeWait, durable, alreadyInstalled bool
 }
 
 const publicCommandWALFastRelaxedTicket = ^uint64(0)
@@ -183,9 +186,10 @@ func (tdb *DB) appendAndCaptureOrdinaryPublicCommandWAL(bytes int, preparedBytes
 				group.initLocked()
 				publication.ticket, err = group.allocateTicketLocked()
 				if err == nil {
+					group.serializedHighWater = publication.ticket
 					group.leaderActive = true
 					group.leaders.Add(1)
-					batch = publicCommandWALCapturedGroup{count: 1, commits: 1, lastTicket: publication.ticket}
+					batch = publicCommandWALCapturedGroup{count: 1, commits: 1, firstTicket: publication.ticket, lastTicket: publication.ticket}
 					captured = true
 				}
 			}
@@ -246,7 +250,7 @@ func (tdb *DB) appendAndCaptureOrdinaryPublicCommandWAL(bytes int, preparedBytes
 			if preparedBytes != nil {
 				bytes = *preparedBytes
 			}
-			publication.ticket, publication.leader, err = group.registerCollected(bytes, true, false, false, rootpublication.AcceptedTicket{})
+			publication.ticket, publication.leader, err = group.registerCollected(bytes, true, false, false, false, rootpublication.AcceptedTicket{})
 			publication.awaiting, publication.observeWait, publication.durable = err == nil, true, true
 		}
 		if captured {
@@ -280,7 +284,7 @@ func (tdb *DB) appendAndCaptureOrdinaryPublicCommandWAL(bytes int, preparedBytes
 	} else {
 		// A previous publication or an installed wait hook still belongs to
 		// the original await path. The captured epoch is already synced.
-		ticket, elapsed, err = group.awaitRegisteredSince(tdb, ticket, false, false, true, waitStart)
+		ticket, elapsed, err = group.awaitRegisteredSince(tdb, ticket, false, false, false, true, waitStart)
 	}
 	if groupCommitWait != nil {
 		*groupCommitWait += elapsed
@@ -299,7 +303,7 @@ func (tdb *DB) registerPublicCommandWAL(bytes int, preparedBytes *int, durable b
 // serialization. Its completion owns withdrawal after registration; the group
 // uses the same captured-prefix and publication tickets as ordinary COW writes.
 func (tdb *DB) registerPublicCommandWALPolicy(bytes int, preparedBytes *int, durable bool, pendingBookkeeping *time.Duration, appendFrame func(bool) (uint64, error), announced bool) (publicCommandWALRegistration, error) {
-	return tdb.registerPublicCommandWALWithIntent(bytes, preparedBytes, durable, announced, pendingBookkeeping, appendFrame)
+	return tdb.registerPublicCommandWALCollectedWithSpare(bytes, preparedBytes, durable, announced, false, true, pendingBookkeeping, appendFrame, rootpublication.AcceptedTicket{})
 }
 
 // intentRegistered means the caller already owns its announced durable intent.
@@ -312,10 +316,10 @@ func (tdb *DB) registerPublicCommandWALWithIntent(bytes int, preparedBytes *int,
 // collectionSealed is scheduling metadata from a caller-owned aggregate. It
 // closes collection without adding a force ticket or changing prefix/ACK rules.
 func (tdb *DB) registerPublicCommandWALCollected(bytes int, preparedBytes *int, durable, intentRegistered, collectionSealed bool, pendingBookkeeping *time.Duration, appendFrame func(bool) (uint64, error)) (publicCommandWALRegistration, error) {
-	return tdb.registerPublicCommandWALCollectedWithSpare(bytes, preparedBytes, durable, intentRegistered, collectionSealed, pendingBookkeeping, appendFrame, rootpublication.AcceptedTicket{})
+	return tdb.registerPublicCommandWALCollectedWithSpare(bytes, preparedBytes, durable, intentRegistered, collectionSealed, false, pendingBookkeeping, appendFrame, rootpublication.AcceptedTicket{})
 }
 
-func (tdb *DB) registerPublicCommandWALCollectedWithSpare(bytes int, preparedBytes *int, durable, intentRegistered, collectionSealed bool, pendingBookkeeping *time.Duration, appendFrame func(bool) (uint64, error), spare rootpublication.AcceptedTicket) (_ publicCommandWALRegistration, result error) {
+func (tdb *DB) registerPublicCommandWALCollectedWithSpare(bytes int, preparedBytes *int, durable, intentRegistered, collectionSealed, alreadyInstalled bool, pendingBookkeeping *time.Duration, appendFrame func(bool) (uint64, error), spare rootpublication.AcceptedTicket) (_ publicCommandWALRegistration, result error) {
 	// A moved spare is never assigned here unless the existing pending
 	// group's ownership adopts it. Preserve clean error identity otherwise.
 	if spare.Valid() {
@@ -435,7 +439,7 @@ func (tdb *DB) registerPublicCommandWALCollectedWithSpare(bytes int, preparedByt
 			if preparedBytes != nil {
 				bytes = *preparedBytes
 			}
-			ticket, leader, err = group.registerCollected(bytes, durable, false, collectionSealed, barrier)
+			ticket, leader, err = group.registerCollected(bytes, durable, false, collectionSealed, alreadyInstalled, barrier)
 			if err == nil {
 				barrier = rootpublication.AcceptedTicket{} // pending epoch owns it now
 			}
@@ -453,6 +457,7 @@ func (tdb *DB) registerPublicCommandWALCollectedWithSpare(bytes int, preparedByt
 		return publication, err
 	}
 	publication.ticket = ticket
+	publication.alreadyInstalled = alreadyInstalled
 	publication.leader = leader
 	publication.awaiting = true
 	publication.observeWait = true
@@ -473,7 +478,7 @@ func (tdb *DB) awaitPublicCommandWAL(publication publicCommandWALRegistration, g
 		}
 	}
 	waitStart := time.Now()
-	ticket, err := tdb.commandWALGroupCommit.awaitRegistered(tdb, publication.ticket, publication.leader, false, publication.observeWait)
+	ticket, _, err := tdb.commandWALGroupCommit.awaitRegisteredSince(tdb, publication.ticket, publication.leader, false, publication.alreadyInstalled, publication.observeWait, waitStart)
 	if groupCommitWait != nil && publication.observeWait {
 		*groupCommitWait += time.Since(waitStart)
 	}
@@ -527,10 +532,10 @@ func (group *publicCommandWALGroupCommit) idleDurableCaptureEligibleLocked() boo
 }
 
 func (group *publicCommandWALGroupCommit) register(bytes int, durable, force bool) (ticket uint64, leader bool, err error) {
-	return group.registerCollected(bytes, durable, force, false, rootpublication.AcceptedTicket{})
+	return group.registerCollected(bytes, durable, force, false, false, rootpublication.AcceptedTicket{})
 }
 
-func (group *publicCommandWALGroupCommit) registerCollected(bytes int, durable, force, collectionSealed bool, barrier rootpublication.AcceptedTicket) (ticket uint64, leader bool, err error) {
+func (group *publicCommandWALGroupCommit) registerCollected(bytes int, durable, force, collectionSealed, alreadyInstalled bool, barrier rootpublication.AcceptedTicket) (ticket uint64, leader bool, err error) {
 	if group == nil {
 		return 0, false, ErrClosed
 	}
@@ -547,14 +552,21 @@ func (group *publicCommandWALGroupCommit) registerCollected(bytes int, durable, 
 	if err != nil {
 		return 0, false, err
 	}
+	if !alreadyInstalled {
+		group.serializedHighWater = ticket
+	}
 	if !durable && !group.leaderActive && group.pendingCount == 0 {
 		group.bypassRelaxedNoGroup.Add(1)
 		group.completedTicket = ticket
+		if alreadyInstalled && group.publishTicket > group.serializedHighWater && group.testAfterWait == nil && group.publishTicket == ticket {
+			group.setPublishTicketLocked(ticket + 1)
+		}
 		group.cond.Broadcast()
 		return ticket, false, nil
 	}
 	group.initWakeLocked()
 	if group.pendingCount == 0 {
+		group.pendingFirstTicket = ticket
 		group.pendingDeadline = time.Now().Add(group.delay)
 	}
 	group.pendingCount++
@@ -607,16 +619,16 @@ func (group *publicCommandWALGroupCommit) awaitRegistered(tdb *DB, ticket uint64
 	if group == nil || tdb == nil || tdb.backend == nil || ticket == 0 {
 		return 0, ErrClosed
 	}
-	ticket, _, err := group.awaitRegisteredSince(tdb, ticket, leader, force, observeWait, time.Now())
+	ticket, _, err := group.awaitRegisteredSince(tdb, ticket, leader, force, false, observeWait, time.Now())
 	return ticket, err
 }
 
-func (group *publicCommandWALGroupCommit) awaitRegisteredSince(tdb *DB, ticket uint64, _ bool, force, observeWait bool, enqueued time.Time) (uint64, time.Duration, error) {
+func (group *publicCommandWALGroupCommit) awaitRegisteredSince(tdb *DB, ticket uint64, _ bool, force, alreadyInstalled, observeWait bool, enqueued time.Time) (uint64, time.Duration, error) {
 	// Leadership is claimed by a waiter, never reserved for a handle at
 	// registration. This permits an earlier handle to drive a later pending
 	// epoch when completions are consumed in submission order.
 	group.mu.Lock()
-	for (group.completedTicket < ticket || group.publishTicket != ticket) && group.terminalErr == nil {
+	for (group.completedTicket < ticket || group.publishTicket < ticket || (!alreadyInstalled && group.publishTicket != ticket)) && group.terminalErr == nil {
 		if !group.leaderActive && group.pendingCount != 0 && group.completedTicket < ticket {
 			group.leaderActive = true
 			group.leaders.Add(1)
@@ -635,7 +647,7 @@ func (group *publicCommandWALGroupCommit) awaitRegisteredSince(tdb *DB, ticket u
 	}
 	hook := group.testAfterWait
 	if force && group.terminalErr == nil {
-		group.publishTicket++
+		group.setPublishTicketLocked(group.publishTicket + 1)
 		group.cond.Broadcast()
 	}
 	group.mu.Unlock()
@@ -675,10 +687,15 @@ func (group *publicCommandWALGroupCommit) initLocked() {
 	}
 }
 
+func (group *publicCommandWALGroupCommit) setPublishTicketLocked(v uint64) {
+	group.publishTicket = v
+	group.publishTicketAtomic.Store(v)
+}
+
 func (group *publicCommandWALGroupCommit) initPublicationLocked() {
 	if group.cond.L == nil {
 		group.cond.L = &group.mu
-		group.publishTicket = 1
+		group.setPublishTicketLocked(1)
 	}
 }
 
@@ -766,10 +783,13 @@ func (tdb *DB) finishPublicCommandWALGroupPublication(publication publicCommandW
 	if ticket == 0 {
 		return
 	}
+	group := &tdb.commandWALGroupCommit
+	if publishErr == nil && group.publishTicketAtomic.Load() > ticket {
+		return
+	}
 	if publishErr != nil && tdb.backend != nil {
 		tdb.backend.MarkCommandWALRecoveryRequired()
 	}
-	group := &tdb.commandWALGroupCommit
 	group.mu.Lock()
 	if group.terminalErr != nil {
 		group.mu.Unlock()
@@ -779,6 +799,7 @@ func (tdb *DB) finishPublicCommandWALGroupPublication(publication publicCommandW
 		group.errors.Add(1)
 		group.setTerminalErrLocked(publishErr)
 		group.completedTicket = group.nextTicket
+		group.pendingFirstTicket = 0
 		group.pendingCount = 0
 		group.pendingDeadline = time.Time{}
 		group.pendingSealed = false
@@ -788,7 +809,7 @@ func (tdb *DB) finishPublicCommandWALGroupPublication(publication publicCommandW
 		group.pendingTriggered = false
 		group.cond.Broadcast()
 	} else if group.publishTicket == ticket {
-		group.publishTicket++
+		group.setPublishTicketLocked(group.publishTicket + 1)
 		group.cond.Broadcast()
 	}
 	group.mu.Unlock()
@@ -809,13 +830,13 @@ func (group *publicCommandWALGroupCommit) triggerLocked(counter *atomic.Uint64) 
 // publicCommandWALCapturedGroup is the active leader's stack-local epoch,
 // detached from the one pending ledger. Its capture uses group-owned storage.
 type publicCommandWALCapturedGroup struct {
-	count, commits int
-	lastTicket     uint64
-	forceTickets   []uint64
-	target         *backenddb.CommandWALCapturedPrefix
-	barrierTicket  rootpublication.AcceptedTicket
-	barrier        backenddb.CommandWALBarrierResult
-	err            error
+	count, commits          int
+	firstTicket, lastTicket uint64
+	forceTickets            []uint64
+	target                  *backenddb.CommandWALCapturedPrefix
+	barrierTicket           rootpublication.AcceptedTicket
+	barrier                 backenddb.CommandWALBarrierResult
+	err                     error
 }
 
 func (group *publicCommandWALGroupCommit) runLeader(tdb *DB) {
@@ -829,6 +850,17 @@ func (group *publicCommandWALGroupCommit) runLeader(tdb *DB) {
 	var delay time.Duration
 	if !immediate {
 		delay = time.Until(group.pendingDeadline)
+		if delay <= 0 && group.pendingCount == 1 && !group.pendingTriggered &&
+			tdb.cached != nil && tdb.cached.COWMode() &&
+			group.durableIntents.Load() > 0 &&
+			group.delay > 0 && group.delay <= 5*time.Millisecond {
+			// In COW mode, the first producer installs its COW cut after
+			// registering its WAL frame and before entering await. If that cut
+			// install exceeds the 200us collection window while peer durable
+			// producers are already announced on durableIntents, grant one real
+			// coalescing window instead of flushing a size-1 group immediately.
+			delay = group.delay
+		}
 		immediate = delay <= 0
 		if immediate && !group.pendingTriggered {
 			// Collection can expire before this leader gets to wait. It is
@@ -908,6 +940,9 @@ func (group *publicCommandWALGroupCommit) runLeader(tdb *DB) {
 				group.completedTicket = group.nextTicket
 			} else {
 				group.completedTicket = batch.lastTicket
+				if group.publishTicket > group.serializedHighWater && group.testAfterWait == nil && batch.firstTicket != 0 && group.publishTicket == batch.firstTicket {
+					group.setPublishTicketLocked(batch.lastTicket + 1)
+				}
 			}
 			group.bypassRelaxedNoGroup.Add(uint64(batch.count))
 			group.leaderActive = false
@@ -932,12 +967,14 @@ func (group *publicCommandWALGroupCommit) runLeader(tdb *DB) {
 func (group *publicCommandWALGroupCommit) detachPendingLocked() publicCommandWALCapturedGroup {
 	batch := publicCommandWALCapturedGroup{
 		count: group.pendingCount, commits: group.pendingCommits,
+		firstTicket:   group.pendingFirstTicket,
 		lastTicket:    group.nextTicket,
 		forceTickets:  append([]uint64(nil), group.pendingForceTickets...),
 		barrierTicket: group.pendingBarrier,
 	}
 	group.pendingBarrier = rootpublication.AcceptedTicket{}
 	group.pendingSingleton = 0
+	group.pendingFirstTicket = 0
 	group.pendingCount = 0
 	group.pendingDeadline = time.Time{}
 	group.pendingSealed = false
@@ -1049,6 +1086,9 @@ func (group *publicCommandWALGroupCommit) syncAndCompleteGroup(tdb *DB, batch *p
 		group.completedTicket = group.nextTicket
 	} else if !retryableForceOnlyErr {
 		group.completedTicket = batch.lastTicket
+		if group.publishTicket > group.serializedHighWater && group.testAfterWait == nil && batch.firstTicket != 0 && group.publishTicket == batch.firstTicket {
+			group.setPublishTicketLocked(batch.lastTicket + 1)
+		}
 	}
 	group.leaderActive = false
 	group.cond.Broadcast()

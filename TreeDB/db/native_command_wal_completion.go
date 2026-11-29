@@ -69,6 +69,21 @@ func (db *DB) NativeCommandWALGroupCommitActive() bool {
 	return db != nil && db.commandWAL && db.resolvedProfile == ProfileCommandWALDurable && db.nativeCommandWALCompletion != nil
 }
 
+// AnnounceNativeDurableWaiter announces a durable native producer queued on a
+// collection-level serialization gate before CommitNative so the public group
+// commit leader observes peer demand instead of treating an active commit as an
+// uncontended singleton. The returned release func must be called on every exit.
+func (db *DB) AnnounceNativeDurableWaiter() func() {
+	if !db.NativeCommandWALGroupCommitActive() {
+		return nil
+	}
+	c, err := db.nativeCommandWALCompletion.PrepareNativeCommandWAL(0, true)
+	if err != nil || c == nil {
+		return nil
+	}
+	return c.ReleaseNativeCommandWAL
+}
+
 // CanShareNativeCommandWALPrefix is a scheduling snapshot. Real mutation and
 // fallback fence admission authenticate again under the public lifecycle.
 func (db *DB) CanShareNativeCommandWALPrefix() bool {

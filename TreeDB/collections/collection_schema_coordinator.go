@@ -78,7 +78,7 @@ type collectionSchemaCoordinator struct {
 }
 
 const (
-	nativeBulkPreimageMaxConcurrent        = 4
+	nativeBulkPreimageMaxConcurrent        = 8
 	nativeBulkPreimageMaxConcurrentDurable = 16
 	nativeLargeBulkPreimageMinDocs         = 4000
 )
@@ -87,7 +87,7 @@ const (
 // preimages per collection. Under durable group commit, small batches (<4000
 // docs) may use up to nativeBulkPreimageMaxConcurrentDurable slots to feed
 // high producer counts, while multi-thousand-doc batches stay bounded to
-// nativeBulkPreimageMaxConcurrent so 8+ concurrent multi-index preimages do
+// nativeBulkPreimageMaxConcurrent so concurrent large multi-index preimages do
 // not spike COW in-flight bytes into capacity-refusal fallback.
 func (coord *collectionSchemaCoordinator) acquireBulkPreimageSlotForCount(docCount int) func() {
 	if coord == nil {

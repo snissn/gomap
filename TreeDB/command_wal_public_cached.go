@@ -1760,7 +1760,7 @@ func (b *commandWALPublicBatch) registerCOWAppend() error {
 	if err != nil {
 		return err
 	}
-	registration, err := b.db.registerPublicCommandWALCollectedWithSpare(b.opCount*64, nil, b.cowState.commandSync, b.cowState.commandSync, b.cowState.collectionSealed, nil, b.appendCOWFrame, spare)
+	registration, err := b.db.registerPublicCommandWALCollectedWithSpare(b.opCount*64, nil, b.cowState.commandSync, b.cowState.commandSync, b.cowState.collectionSealed, false, nil, b.appendCOWFrame, spare)
 	b.cowState.registration = registration
 	return err
 }
@@ -1860,7 +1860,7 @@ func (c *nativePublicCommandWALCompletion) RegisterNativeCommandWALWithSpare(app
 	}
 	c.registered = true
 	defer c.withdrawIntent()
-	registration, err := c.db.registerPublicCommandWALCollectedWithSpare(c.bytes, nil, c.durable, c.announced, false, nil, appendFrame, spare)
+	registration, err := c.db.registerPublicCommandWALCollectedWithSpare(c.bytes, nil, c.durable, c.announced, false, true, nil, appendFrame, spare)
 	c.registration = registration
 	return err
 }

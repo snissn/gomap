@@ -13,7 +13,11 @@ import (
 )
 
 func TestNativeCommandWALDurablePairAdmissionHighConcurrency(t *testing.T) {
-	runNativeCommandWALAdmissionHighConcurrency(t, ProfileCommandWALDurable, 4, 8, 8, 32)
+	// Keep MaxSources > workers (and <= MaxGenerations) so 8 concurrent durable
+	// workers waking in parallel from O(1) COW group-commit completion cannot
+	// pin more distinct cuts than MaxSources while still wrapping the 100-slot
+	// accepted-prefix ring repeatedly (8*40 = 320 inserts).
+	runNativeCommandWALAdmissionHighConcurrency(t, ProfileCommandWALDurable, 10, 10, 8, 40)
 }
 
 func TestNativeCommandWALRelaxedAdmissionHighConcurrency(t *testing.T) {

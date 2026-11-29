@@ -31,8 +31,8 @@ const (
 	fixedWALBulkSteppingMinIncoming = 2 << 20
 	fixedWALBulkSteppingMinFrames   = 8
 	fixedWALReadBufferSize          = 64 << 10
-	fixedWALPendingRetainMaxCap     = 8 << 20
-	fixedWALExtentBufPoolMaxCap     = 8 << 20
+	fixedWALPendingRetainMaxCap     = 16 << 20
+	fixedWALExtentBufPoolMaxCap     = 16 << 20
 	fixedWALExtentBufPoolMinSize    = 256 << 10
 )
 
@@ -97,6 +97,7 @@ var fixedWALExtentBufBucketCaps = [...]int{
 	1 << 20,
 	2 << 20,
 	4 << 20,
+	8 << 20,
 	fixedWALExtentBufPoolMaxCap,
 }
 
@@ -108,7 +109,7 @@ var fixedWALExtentBufPools [len(fixedWALExtentBufBucketCaps)]sync.Pool
 
 const (
 	fixedWALExtentBufStrongMaxSlots = 4
-	fixedWALExtentBufStrongMaxBytes = 12 << 20
+	fixedWALExtentBufStrongMaxBytes = 24 << 20
 )
 
 var (
