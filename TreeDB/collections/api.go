@@ -5742,7 +5742,7 @@ func (c *Collection) bufferNoIndexInsertBatch(
 	}
 	domain.setBufferedCountLocked(domain.count + n)
 	domain.writeGeneration++
-	if domain.primaryWriteIndex != nil || isBSONDocumentFormat(currentOptions.documentFormat) {
+	if domain.primaryWriteIndex != nil {
 		domain.notePrimaryWriteKeysLocked(resultIDs, domain.writeGeneration)
 	}
 	execOpts.templateEncoder.learnTemplateV1Templates(c, learnedTemplates)
@@ -12645,6 +12645,7 @@ type insertBatchExecutionOptions struct {
 	templateEncoder          *TemplateV1Encoder
 	rawCommandDocuments      [][]byte
 	learnedTemplates         []templateV1LearnedTemplate
+	templateRecords          []templateV1Record
 	prepareDocumentsElapsed  time.Duration
 }
 
@@ -13278,7 +13279,7 @@ func (c *Collection) insertBatchOnceWithLockState(
 			runTestBeforeInsertBatchPlanningHook()
 			return c.insertBatchNoIndex(catalog, snap, baseCommitSeq, baseSystemRoot, plannerOptions, ids, documents, commandWALIntent, execOpts)
 		case DocumentFormatBSON, DocumentFormatTemplateV1:
-			if execOpts.prepared == nil && !columnStoreWriteEnabled(meta) && templateV1HasPersistedTemplates {
+			if execOpts.prepared == nil && !columnStoreWriteEnabled(meta) {
 				var planScratch *insertBatchPlanScratch
 				if docFormat == DocumentFormatTemplateV1 {
 					planScratch = acquireInsertBatchPlanScratch()
@@ -13287,7 +13288,7 @@ func (c *Collection) insertBatchOnceWithLockState(
 					}()
 				}
 				prepareStart := time.Now()
-				preparedDocs, templateRecords, learnedTemplates, _, prepErr := prepareInsertDocumentsWithScratch(documents, plannerOptions, planScratch)
+				preparedDocs, templateRecords, learnedTemplates, preparedResolver, prepErr := prepareInsertDocumentsWithScratch(documents, plannerOptions, planScratch)
 				prepareElapsed := time.Since(prepareStart)
 				if prepErr != nil {
 					closePlanningSnapshot()
@@ -13296,20 +13297,18 @@ func (c *Collection) insertBatchOnceWithLockState(
 					}
 					return nil, prepErr
 				}
-				if len(templateRecords) == 0 {
-					noIndexOpts := execOpts
-					noIndexOpts.learnedTemplates = learnedTemplates
-					noIndexOpts.prepareDocumentsElapsed = prepareElapsed
-					if docFormat == DocumentFormatTemplateV1 {
-						noIndexOpts.rawCommandDocuments = documents
-					}
-					runTestBeforeInsertBatchPlanningHook()
-					return c.insertBatchNoIndex(catalog, snap, baseCommitSeq, baseSystemRoot, plannerOptions, ids, preparedDocs, commandWALIntent, noIndexOpts)
+				if preparedResolver != nil {
+					plannerOptions.templateResolver = preparedResolver
 				}
-				if planScratch != nil {
-					releaseInsertBatchPlanScratch(planScratch)
-					planScratch = nil
+				noIndexOpts := execOpts
+				noIndexOpts.learnedTemplates = learnedTemplates
+				noIndexOpts.templateRecords = templateRecords
+				noIndexOpts.prepareDocumentsElapsed = prepareElapsed
+				if docFormat == DocumentFormatTemplateV1 {
+					noIndexOpts.rawCommandDocuments = documents
 				}
+				runTestBeforeInsertBatchPlanningHook()
+				return c.insertBatchNoIndex(catalog, snap, baseCommitSeq, baseSystemRoot, plannerOptions, ids, preparedDocs, commandWALIntent, noIndexOpts)
 			}
 		}
 	}
@@ -14208,6 +14207,78 @@ func collectionOptionsWithTrustedBSONDocuments(opts collectionOptions, trusted b
 	return opts, nil
 }
 
+const maxPooledNoIndexBatchEntries = 65536
+
+var noIndexBatchEntrySlicePool = sync.Pool{
+	New: func() any {
+		s := make([]noIndexBatchEntry, 0, 1024)
+		return &s
+	},
+}
+
+var noIndexKeySlicePool = sync.Pool{
+	New: func() any {
+		s := make([][]byte, 0, 1024)
+		return &s
+	},
+}
+
+func acquireNoIndexBatchEntries(n int) (*[]noIndexBatchEntry, []noIndexBatchEntry) {
+	if n > maxPooledNoIndexBatchEntries {
+		return nil, make([]noIndexBatchEntry, n)
+	}
+	p := noIndexBatchEntrySlicePool.Get().(*[]noIndexBatchEntry)
+	s := *p
+	if cap(s) < n {
+		s = make([]noIndexBatchEntry, n)
+	} else {
+		s = s[:n]
+	}
+	*p = s
+	return p, s
+}
+
+func releaseNoIndexBatchEntries(p *[]noIndexBatchEntry) {
+	if p == nil {
+		return
+	}
+	s := *p
+	if cap(s) > maxPooledNoIndexBatchEntries {
+		return
+	}
+	clear(s)
+	*p = s[:0]
+	noIndexBatchEntrySlicePool.Put(p)
+}
+
+func acquireNoIndexKeySlice(n int) (*[][]byte, [][]byte) {
+	if n > maxPooledNoIndexBatchEntries {
+		return nil, make([][]byte, n)
+	}
+	p := noIndexKeySlicePool.Get().(*[][]byte)
+	s := *p
+	if cap(s) < n {
+		s = make([][]byte, n)
+	} else {
+		s = s[:n]
+	}
+	*p = s
+	return p, s
+}
+
+func releaseNoIndexKeySlice(p *[][]byte) {
+	if p == nil {
+		return
+	}
+	s := *p
+	if cap(s) > maxPooledNoIndexBatchEntries {
+		return
+	}
+	clear(s)
+	*p = s[:0]
+	noIndexKeySlicePool.Put(p)
+}
+
 func (c *Collection) insertBatchNoIndex(
 	catalog *collectionCatalog,
 	snap *backenddb.Snapshot,
@@ -14238,11 +14309,13 @@ func (c *Collection) insertBatchNoIndex(
 		return nil, err
 	}
 	var entries []noIndexBatchEntry
+	var entriesPoolRef *[]noIndexBatchEntry
 	var presortedIDs [][]byte
 	if prepared := execOpts.prepared; prepared != nil {
 		entries = prepared.entries
 	} else {
-		entries = make([]noIndexBatchEntry, len(documents))
+		entriesPoolRef, entries = acquireNoIndexBatchEntries(len(documents))
+		defer releaseNoIndexBatchEntries(entriesPoolRef)
 		presorted := true
 		for i := range documents {
 			id := resultIDs[i]
@@ -14434,13 +14507,15 @@ func (c *Collection) insertBatchNoIndex(
 	}()
 
 	publishStart := time.Now()
-	rootNames := []string{rootName}
+	var rootNamesBuf [4]string
+	rootNames := append(rootNamesBuf[:0], rootName)
 	baseRootIDs := map[string]uint64{rootName: baseRoot}
-	ordered := []backenddb.OrderedRootDeltaPublishInput{{
+	var orderedBuf [4]backenddb.OrderedRootDeltaPublishInput
+	ordered := append(orderedBuf[:0], backenddb.OrderedRootDeltaPublishInput{
 		BaseRoot:      baseRoot,
 		Iter:          iter,
 		StoragePolicy: plannerOptions.dataStoragePolicy,
-	}}
+	})
 	var materializeBudget *backenddb.OrderedRootDeltaMaterializationBudget
 	if execOpts.prepared != nil {
 		materializeBudget = &backenddb.OrderedRootDeltaMaterializationBudget{RemainingBytes: execOpts.prepared.materializeReserve}
@@ -14455,14 +14530,25 @@ func (c *Collection) insertBatchNoIndex(
 		}
 		resetCollectionTables(templateTables)
 	}()
+	allTemplateRecords := execOpts.templateRecords
 	if len(retainedTemplateRecords) > 0 {
+		if len(allTemplateRecords) == 0 {
+			allTemplateRecords = retainedTemplateRecords
+		} else {
+			combined := make([]templateV1Record, 0, len(allTemplateRecords)+len(retainedTemplateRecords))
+			combined = append(combined, allTemplateRecords...)
+			combined = append(combined, retainedTemplateRecords...)
+			allTemplateRecords = combined
+		}
+	}
+	if len(allTemplateRecords) > 0 {
 		templatePlan := &insertBatchPlan{}
 		if err := (insertBatchPlanner{
 			collection:             c.currentMeta().Name,
 			templateRoot:           collectionTemplateRootName(c.currentMeta().Name),
 			options:                plannerOptions,
 			cloneTemplateRunValues: true,
-		}).emitTemplateRun(templatePlan, retainedTemplateRecords); err != nil {
+		}).emitTemplateRun(templatePlan, allTemplateRecords); err != nil {
 			return nil, err
 		}
 		for _, run := range templatePlan.runs {
@@ -14714,7 +14800,9 @@ func rejectNoIndexBatchDocumentConflicts(snap *backenddb.Snapshot, catalog *coll
 		}
 		keys := presortedKeys
 		if len(keys) != len(entries) {
-			keys = make([][]byte, len(entries))
+			var keysPoolRef *[][]byte
+			keysPoolRef, keys = acquireNoIndexKeySlice(len(entries))
+			defer releaseNoIndexKeySlice(keysPoolRef)
 			for i := range entries {
 				keys[i] = entries[i].id
 			}

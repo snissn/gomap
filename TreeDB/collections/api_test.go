@@ -16219,17 +16219,13 @@ func TestCollectionUpdateBSONSetBatchNoIndexBufferedInsertInvalidatesStalePlan(t
 
 	col.writeDomain.mu.RLock()
 	initialGeneration := col.writeDomain.writeGeneration
-	var firstWriteGeneration uint64
-	var firstWriteNoted bool
-	if col.writeDomain.primaryWriteIndex != nil {
-		firstWriteGeneration, firstWriteNoted = col.writeDomain.primaryWriteIndex.generation([]byte("u1"))
-	}
+	initialIndex := col.writeDomain.primaryWriteIndex
 	col.writeDomain.mu.RUnlock()
 	if initialGeneration == 0 {
 		t.Fatalf("initial buffered insert write generation=0")
 	}
-	if !firstWriteNoted || firstWriteGeneration != initialGeneration {
-		t.Fatalf("primary write generation for u1=%d noted=%v want %d/true", firstWriteGeneration, firstWriteNoted, initialGeneration)
+	if initialIndex != nil {
+		t.Fatalf("expected lazy primaryWriteIndex to remain nil on pure no-index BSON insert")
 	}
 
 	spec, err := newBSONSetUpdate([]BSONSetField{{
@@ -16262,20 +16258,59 @@ func TestCollectionUpdateBSONSetBatchNoIndexBufferedInsertInvalidatesStalePlan(t
 
 	col.writeDomain.mu.RLock()
 	afterGeneration := col.writeDomain.writeGeneration
-	var secondWriteGeneration uint64
-	var secondWriteNoted bool
-	if col.writeDomain.primaryWriteIndex != nil {
-		secondWriteGeneration, secondWriteNoted = col.writeDomain.primaryWriteIndex.generation([]byte("u2"))
-	}
 	col.writeDomain.mu.RUnlock()
 	if afterGeneration <= initialGeneration {
 		t.Fatalf("second buffered insert write generation=%d want > %d", afterGeneration, initialGeneration)
 	}
-	if !secondWriteNoted || secondWriteGeneration != afterGeneration {
-		t.Fatalf("primary write generation for u2=%d noted=%v want %d/true", secondWriteGeneration, secondWriteNoted, afterGeneration)
-	}
 	if col.bufferedUpdateBatchPlanStillCurrent(plan) {
 		t.Fatalf("buffered update plan stayed current after a later buffered insert")
+	}
+}
+
+func TestCollectionTemplateV1NoIndexTextIndexFirstBatchInsert(t *testing.T) {
+	d, err := backenddb.Open(backenddb.Options{
+		Dir: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	mgr := NewCollectionManager(d)
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name: "docs",
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatTemplateV1,
+		},
+		TextIndexes: []TextIndexDefinition{{
+			Name:    "lexical",
+			Version: TextIndexVersionV2,
+			Fields:  []TextIndexField{{Field: "body"}},
+		}},
+	}); err != nil {
+		t.Fatalf("create collection: %v", err)
+	}
+	col, err := mgr.OpenCollection("docs")
+	if err != nil {
+		t.Fatalf("open collection: %v", err)
+	}
+	var enc TemplateV1Encoder
+	doc, err := enc.EncodeDocument([]string{"body"}, []any{"hello template text index"})
+	if err != nil {
+		t.Fatalf("encode template-v1 document: %v", err)
+	}
+	if _, err := col.InsertBatch(
+		[][]byte{[]byte("d1")},
+		[][]byte{doc},
+	); err != nil {
+		t.Fatalf("insert batch into empty template-v1 collection with text index: %v", err)
+	}
+	got, err := col.Get([]byte("d1"))
+	if err != nil {
+		t.Fatalf("get inserted doc: %v", err)
+	}
+	if !bytes.Contains(got, []byte("hello template text index")) {
+		t.Fatalf("unexpected document body %q", got)
 	}
 }
 
