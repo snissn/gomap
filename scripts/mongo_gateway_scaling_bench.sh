@@ -682,6 +682,8 @@ run_cell() {
   fi
 
   echo "==> TreeDB $scenario readers=$readers writers=$writers open_mode=$TREEDB_OPEN_MODE"
+  local tree_cell_ok=true
+  local tree_physical=0
   if run_bench treedb "$tree_raw" "$database" "$readers" "$reads" "$writers" "$writes" \
     -treedb-dir "$tree_data" \
     -keep-treedb-dir \
@@ -693,11 +695,10 @@ run_cell() {
     -treedb-index-state-root-storage "$TREEDB_INDEX_STATE_ROOT_STORAGE" \
     -treedb-index-root-storage "$TREEDB_INDEX_ROOT_STORAGE" \
     -treedb-maintenance "$TREEDB_MAINTENANCE"; then
-    local tree_physical
     tree_physical=$(du_bytes "$tree_data")
-    printf "treedb\t%s\t%s\t%s\t%s\t%s\n" "$tree_config" "$DOCS" "$INDEXES" "$tree_raw_rel" "$tree_physical" >>"$MATRIX"
   else
     local rc=$?
+    tree_cell_ok=false
     echo "WARNING: scaling cell $scenario ($tree_config) failed or timed out (exit=$rc); skipping from matrix.tsv" >&2
     if [[ ! -s "$tree_raw" ]]; then
       rm -f "$tree_raw"
@@ -750,9 +751,14 @@ run_cell() {
         rm -rf "$mongo_data"
       fi
     fi
-    if [[ "$mongo_cell_ok" == "true" ]]; then
+    if [[ "$tree_cell_ok" == "true" && "$mongo_cell_ok" == "true" ]]; then
+      printf "treedb\t%s\t%s\t%s\t%s\t%s\n" "$tree_config" "$DOCS" "$INDEXES" "$tree_raw_rel" "$tree_physical" >>"$MATRIX"
       printf "mongo\t%s\t%s\t%s\t%s\t%s\n" "$mongo_config" "$DOCS" "$INDEXES" "$mongo_raw_rel" "$mongo_physical" >>"$MATRIX"
+    else
+      echo "WARNING: dropping unmatched scaling scenario $scenario from matrix.tsv (treedb_ok=$tree_cell_ok mongo_ok=$mongo_cell_ok)" >&2
     fi
+  elif [[ "$tree_cell_ok" == "true" ]]; then
+    printf "treedb\t%s\t%s\t%s\t%s\t%s\n" "$tree_config" "$DOCS" "$INDEXES" "$tree_raw_rel" "$tree_physical" >>"$MATRIX"
   fi
 }
 
