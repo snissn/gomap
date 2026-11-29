@@ -18326,8 +18326,8 @@ func (c *Collection) updateDocumentOnceApply(documentID []byte, update func(curr
 	}
 	var retainedPrimaryDocument []byte
 	var retainedSemanticStreamBlocks memtable.Table
-	if columnStoreNeedsRetainedPayloadTransform(c.currentMeta()) {
-		prepared, err := prepareColumnRetainedPayloadInsertBatchStorageDocuments(*c.currentMeta().Options.ColumnStore, [][]byte{document}, columnRetainedPayloadTemplateResolver(snap, catalog))
+	if meta := c.currentMeta(); columnStoreNeedsRetainedPayloadTransform(meta) {
+		prepared, err := prepareColumnRetainedPayloadInsertBatchStorageDocuments(*meta.Options.ColumnStore, [][]byte{document}, columnRetainedPayloadTemplateResolver(snap, catalog))
 		if err != nil {
 			_ = snap.Close()
 			return false, false, err

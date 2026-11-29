@@ -273,10 +273,11 @@ func (c *Collection) PreparedVectorPartitionScopedManifestUnderStorageBarrierWit
 		if err != nil {
 			return err
 		}
-		if c.currentMeta().Options.ColumnStore == nil || c.currentMeta().Options.ColumnStore.AssetManager == nil {
+		meta := c.currentMeta()
+		if meta.Options.ColumnStore == nil || meta.Options.ColumnStore.AssetManager == nil {
 			return fmt.Errorf("%w: missing local asset manager", ErrVectorPartitionManifestInvalid)
 		}
-		return verifyVectorPartitionAssetsWithContextV1(ctx, c.db.ColumnAssetRootDir(), c.currentMeta().Options.ColumnStore.AssetManager.Namespace, assets)
+		return verifyVectorPartitionAssetsWithContextV1(ctx, c.db.ColumnAssetRootDir(), meta.Options.ColumnStore.AssetManager.Namespace, assets)
 	}()
 	if err != nil {
 		return zeroManifest, zeroScope, err
