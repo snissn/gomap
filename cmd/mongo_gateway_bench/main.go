@@ -5408,8 +5408,11 @@ func runDriverCommandRawRangePhase(ctx context.Context, cfg config, target *benc
 		return phaseResult{}, errors.New("driver-command-raw range phase requires a Mongo driver client")
 	}
 	db := target.client.Database(cfg.Database)
-	return measureTreeDBProfiledPhase(target, profiler, rangePhaseName(cfg), cfg.RangeReads, func(sample func(time.Duration)) error {
+	return measureTreeDBProfiledPhaseWithBudget(target, profiler, cfg, rangePhaseName(cfg), cfg.RangeReads, func(sample func(time.Duration), shouldStop func() bool) error {
 		for i := 0; i < cfg.RangeReads; i++ {
+			if i > 0 && shouldStop() {
+				break
+			}
 			if err := runDriverCommandRawRangeOperation(ctx, cfg, db, rangeReadMinAge(i, cfg.Documents), sample); err != nil {
 				return err
 			}
@@ -5442,8 +5445,11 @@ func runTreeDBRawWireRangePhase(ctx context.Context, cfg config, target *benchTa
 	}
 	var requestID atomic.Int32
 	var scratch rawWireInProcessScratch
-	return measureTreeDBProfiledPhase(target, profiler, rangePhaseName(cfg), cfg.RangeReads, func(sample func(time.Duration)) error {
+	return measureTreeDBProfiledPhaseWithBudget(target, profiler, cfg, rangePhaseName(cfg), cfg.RangeReads, func(sample func(time.Duration), shouldStop func() bool) error {
 		for i := 0; i < cfg.RangeReads; i++ {
+			if i > 0 && shouldStop() {
+				break
+			}
 			if err := runTreeDBRawWireRangeOperation(ctx, cfg, target, &requestID, 1, rangeReadMinAge(i, cfg.Documents), sample, &scratch); err != nil {
 				return err
 			}
@@ -5527,8 +5533,11 @@ func runTreeDBRawWireTCPRangePhase(ctx context.Context, cfg config, target *benc
 	}
 	defer func() { _ = client.Close() }()
 	var commandBuf []byte
-	return measureTreeDBProfiledPhase(target, profiler, rangePhaseName(cfg), cfg.RangeReads, func(sample func(time.Duration)) error {
+	return measureTreeDBProfiledPhaseWithBudget(target, profiler, cfg, rangePhaseName(cfg), cfg.RangeReads, func(sample func(time.Duration), shouldStop func() bool) error {
 		for i := 0; i < cfg.RangeReads; i++ {
+			if i > 0 && shouldStop() {
+				break
+			}
 			var err error
 			commandBuf, err = runTreeDBRawWireTCPRangeOperation(ctx, cfg, client, rangeReadMinAge(i, cfg.Documents), sample, commandBuf)
 			if err != nil {
@@ -5606,14 +5615,14 @@ func runTreeDBRawWireTCPPipelineRangePhase(ctx context.Context, cfg config, targ
 	defer func() { _ = client.Close() }()
 	stopCancelWatch := watchRawWireTCPPipelineClients(ctx, client)
 	defer stopCancelWatch()
-	return measureTreeDBProfiledPhase(target, profiler, rangePhaseName(cfg), cfg.RangeReads, func(sample func(time.Duration)) error {
+	return measureTreeDBProfiledPhaseWithBudget(target, profiler, cfg, rangePhaseName(cfg), cfg.RangeReads, func(sample func(time.Duration), shouldStop func() bool) error {
 		minAges := make([]int64, cfg.RawWireTCPPipelineDepth)
 		responseTo := make([]int32, cfg.RawWireTCPPipelineDepth)
-		return runRawWireTCPPipelineRangeBatches(ctx, cfg, client, 0, cfg.RangeReads, minAges, responseTo, sample)
+		return runRawWireTCPPipelineRangeBatches(ctx, cfg, client, 0, cfg.RangeReads, minAges, responseTo, sample, shouldStop)
 	})
 }
 
-func runRawWireTCPPipelineRangeBatches(ctx context.Context, cfg config, client *rawWireTCPPipelineClient, start, count int, minAges []int64, responseTo []int32, sample func(time.Duration)) error {
+func runRawWireTCPPipelineRangeBatches(ctx context.Context, cfg config, client *rawWireTCPPipelineClient, start, count int, minAges []int64, responseTo []int32, sample func(time.Duration), shouldStop func() bool) error {
 	if count <= 0 {
 		return nil
 	}
@@ -5630,6 +5639,9 @@ func runRawWireTCPPipelineRangeBatches(ctx context.Context, cfg config, client *
 	for offset := 0; offset < count; {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if offset > 0 && shouldStop != nil && shouldStop() {
+			break
 		}
 		batch := depth
 		if remaining := count - offset; remaining < batch {
@@ -5663,7 +5675,7 @@ func runRawWireTCPPipelineRangeBatches(ctx context.Context, cfg config, client *
 	return nil
 }
 
-func runRawWireTCPPipelineRangeStridedBatches(ctx context.Context, cfg config, client *rawWireTCPPipelineClient, start, stride, total int, minAges []int64, responseTo []int32, sample func(time.Duration)) error {
+func runRawWireTCPPipelineRangeStridedBatches(ctx context.Context, cfg config, client *rawWireTCPPipelineClient, start, stride, total int, minAges []int64, responseTo []int32, sample func(time.Duration), shouldStop func() bool) error {
 	if start < 0 || stride <= 0 || total <= 0 || start >= total {
 		return nil
 	}
@@ -5680,6 +5692,9 @@ func runRawWireTCPPipelineRangeStridedBatches(ctx context.Context, cfg config, c
 	for op := start; op < total; {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if op > start && shouldStop != nil && shouldStop() {
+			break
 		}
 		begin := time.Now()
 		batch := 0
@@ -5920,7 +5935,7 @@ func runConcurrentRangePhaseWithOps(ctx context.Context, cfg config, target *ben
 				_ = client.Close()
 			}
 		}()
-		return measureTreeDBProfiledPhase(target, profiler, phaseName, operations, func(sample func(time.Duration)) error {
+		return measureTreeDBProfiledPhaseWithBudget(target, profiler, cfg, phaseName, operations, func(sample func(time.Duration), shouldStop func() bool) error {
 			runCtx, cancel := context.WithCancel(ctx)
 			defer cancel()
 			stopCancelWatch := watchRawWireTCPPipelineClients(runCtx, clients...)
@@ -5944,7 +5959,7 @@ func runConcurrentRangePhaseWithOps(ctx context.Context, cfg config, target *ben
 					defer wg.Done()
 					minAges := make([]int64, cfg.RawWireTCPPipelineDepth)
 					responseTo := make([]int32, cfg.RawWireTCPPipelineDepth)
-					if err := runRawWireTCPPipelineRangeStridedBatches(runCtx, cfg, clients[worker], worker, readers, operations, minAges, responseTo, sample); err != nil {
+					if err := runRawWireTCPPipelineRangeStridedBatches(runCtx, cfg, clients[worker], worker, readers, operations, minAges, responseTo, sample, shouldStop); err != nil {
 						recordErr(err)
 					}
 				}(worker)

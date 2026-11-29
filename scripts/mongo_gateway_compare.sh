@@ -1217,6 +1217,7 @@ GOWORK=off go build -o "$REPORT_BIN" ./cmd/mongo_gateway_compare_report
 
 printf "target\tconfig\tdocuments\tsecondary_indexes\traw_json\tphysical_bytes\n" >"$MATRIX"
 
+seen_cells=" "
 for docs in $DOCS_LIST; do
   if ! is_positive_int "$docs"; then
     echo "invalid document count: $docs" >&2
@@ -1255,6 +1256,12 @@ for docs in $DOCS_LIST; do
       exit 2
     fi
     cell_docs=$(adaptive_cell_docs "$docs" "$indexes")
+    cell_key="${cell_docs}_${indexes}"
+    if [[ "$seen_cells" == *" $cell_key "* ]]; then
+      echo "Skipping duplicate effective cell docs=$cell_docs indexes=$indexes (from requested docs=$docs)" >&2
+      continue
+    fi
+    seen_cells="${seen_cells}${cell_key} "
     cell="docs_${cell_docs}_idx_${indexes}"
     database="${DATABASE_PREFIX}_${cell}"
     mongo_data="$MONGO_DIR/$cell"
@@ -1496,6 +1503,45 @@ for docs in $DOCS_LIST; do
     PING_SWEEP="$saved_ping_sweep"
   fi
 done
+
+filter_incomplete_matrix_pairs() {
+  local matrix_file=$1
+  local tmp_file="${matrix_file}.filtered"
+  awk -F'\t' '
+    NR == 1 {
+      header = $0
+      next
+    }
+    {
+      rows[NR] = $0
+      key = $3 "\t" $4
+      keys[NR] = key
+      if ($1 == "treedb") {
+        has_treedb[key] = 1
+      } else if ($1 == "mongo") {
+        has_mongo[key] = 1
+      }
+      total = NR
+    }
+    END {
+      print header
+      for (i = 2; i <= total; i++) {
+        key = keys[i]
+        if (has_treedb[key] && has_mongo[key]) {
+          print rows[i]
+        } else if (!warned[key]) {
+          warned[key] = 1
+          split(key, parts, "\t")
+          printf("WARNING: dropping incomplete comparison cell docs=%s indexes=%s from matrix.tsv (missing %s)\n",
+            parts[1], parts[2], has_treedb[key] ? "mongo" : "treedb") > "/dev/stderr"
+        }
+      }
+    }
+  ' "$matrix_file" >"$tmp_file"
+  mv "$tmp_file" "$matrix_file"
+}
+
+filter_incomplete_matrix_pairs "$MATRIX"
 
 "$REPORT_BIN" \
   -matrix "$MATRIX" \

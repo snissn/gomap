@@ -181,3 +181,35 @@ func TestRunConcurrentOperationsWithStopDoesNotCancelInFlight(t *testing.T) {
 		t.Fatalf("DriverCalls=%d != Operations=%d", res.DriverCalls, res.Operations)
 	}
 }
+
+func TestMeasureTreeDBProfiledPhaseWithBudgetRangePhase(t *testing.T) {
+	cfg := config{
+		RangeIndex:           true,
+		PhaseMaxDuration:     20 * time.Millisecond,
+		PhaseMinOps:          3,
+		PhaseHardMaxDuration: 200 * time.Millisecond,
+	}
+	res, err := measureTreeDBProfiledPhaseWithBudget(nil, nil, cfg, rangePhaseName(cfg), 5000, func(sample func(time.Duration), shouldStop func() bool) error {
+		for i := 0; i < 5000; i++ {
+			if i > 0 && shouldStop() {
+				break
+			}
+			begin := time.Now()
+			time.Sleep(5 * time.Millisecond)
+			sample(time.Since(begin))
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("measureTreeDBProfiledPhaseWithBudget(range): %v", err)
+	}
+	if res.Name != "age_range_indexed_limit_10" {
+		t.Fatalf("phase name = %q, want age_range_indexed_limit_10", res.Name)
+	}
+	if res.Operations < 3 || res.Operations >= 5000 {
+		t.Fatalf("expected early clean stop for range phase, got %d ops", res.Operations)
+	}
+	if res.DriverCalls != res.Operations {
+		t.Fatalf("DriverCalls=%d != Operations=%d", res.DriverCalls, res.Operations)
+	}
+}
