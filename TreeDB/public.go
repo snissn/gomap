@@ -2696,8 +2696,9 @@ const (
 	privateCOWCheckpointValueLogRewriteMinSealedBytes = 32 << 20
 	privateCOWCheckpointValueLogRewriteMinTotalBytes  = 64 << 20
 	privateCOWCheckpointValueLogRotateActiveMinBytes  = 16 << 20
+	privateCOWCheckpointValueLogRotateLaneMinBytes    = 1 << 20
 	privateCOWCheckpointValueLogRewriteMinStaleRatio  = 0.35
-	privateCOWCheckpointValueLogRewriteMinStaleBytes  = 4 << 20
+	privateCOWCheckpointValueLogRewriteMinStaleBytes  = 512 << 10
 	privateCOWCheckpointValueLogReclaimTimeout        = 15 * time.Second
 )
 
@@ -2774,7 +2775,7 @@ func (tdb *DB) maybeReclaimPrivateCOWValueLogAtCheckpoint() error {
 		if tdb.bgVac.deferredVectorBuildClosed.Load() {
 			return nil
 		}
-		rotated, clean, rotErr := tdb.cached.RotateActiveValueLogLanesIfCOWIdle(privateCOWCheckpointValueLogRotateActiveMinBytes)
+		rotated, clean, rotErr := tdb.cached.RotateActiveValueLogLanesIfCOWIdle(privateCOWCheckpointValueLogRotateLaneMinBytes)
 		if rotErr != nil {
 			if errors.Is(rotErr, ErrClosed) || errors.Is(rotErr, db.ErrRecoveryRequired) {
 				return rotErr
@@ -2850,6 +2851,7 @@ func (tdb *DB) maybeReclaimPrivateCOWValueLogAtCheckpoint() error {
 	}
 
 	if (rewrote || hasUnref) && !tdb.bgVac.deferredVectorBuildClosed.Load() {
+		tdb.cached.PruneRetainedValueLogsForMaintenance()
 		ran, gcErr := tdb.cached.RunBackendMaintenanceIfCOWIdle(func() error {
 			_, err := tdb.backend.ValueLogGC(ctx, db.ValueLogGCOptions{DryRun: false})
 			return err

@@ -5016,11 +5016,14 @@ following rules:
    `>= 1 MiB` of unreferenced sealed segments or new pointer decrements with
    `>= 32 MiB` sealed (`>= 2` sealed segments) / `>= 64 MiB` total ordinary
    `value_vlog` bytes, checkpoint runs a bounded (`15s` context) sequence:
-   optional active-lane rotation (`>= 16 MiB`), sparse `ValueLogRewritePlan` /
-   `ValueLogRewriteOnline` (`MinSegmentStaleRatio=0.35`, `MinSegmentStaleBytes=4 MiB`),
-   durable fallback-slot convergence (`refreshPublicCommandWALCheckpointFallback`
-   in command-WAL mode, `RefreshCOWNoWALCheckpointFallback` in NoWAL mode),
-   `ValueLogGC`, and `PruneRetainedValueLogsForMaintenance`.
+   optional active-lane rotation (rotating lanes `>= 1 MiB` when aggregate
+   active `value_vlog` bytes are `>= 16 MiB`), sparse `ValueLogRewritePlan` /
+   `ValueLogRewriteOnline` (`MinSegmentStaleRatio=0.35`,
+   `MinSegmentStaleBytes=512 KiB`), durable fallback-slot convergence
+   (`refreshPublicCommandWALCheckpointFallback` in command-WAL mode,
+   `RefreshCOWNoWALCheckpointFallback` in NoWAL mode),
+   `PruneRetainedValueLogsForMaintenance`, `ValueLogGC`, and a trailing
+   `PruneRetainedValueLogsForMaintenance`.
 3. **Writer fencing and COW-idle safety**: Both
    `RotateActiveValueLogLanesIfCOWIdle` and `RunBackendMaintenanceIfCOWIdle`
    execute strictly under the COW maintenance fence (`maintenanceActive` +
