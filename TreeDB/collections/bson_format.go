@@ -11,19 +11,27 @@ import (
 	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
 )
 
-const parallelBSONValidateMinDocs = 2048
+const parallelBSONValidateMinDocs = 512
 
 func prepareBSONInsertDocuments(documents [][]byte) ([][]byte, []templateV1Record, []templateV1LearnedTemplate, templateV1Resolver, error) {
 	if len(documents) >= parallelBSONValidateMinDocs {
 		workers := runtime.GOMAXPROCS(0)
-		if maxWorkers := len(documents) / 1024; workers > maxWorkers {
+		if maxWorkers := len(documents) / 256; workers > maxWorkers {
 			workers = maxWorkers
 		}
 		if workers > 1 {
 			errs := make([]error, workers)
 			chunkSize := (len(documents) + workers - 1) / workers
+			runChunk := func(workerIdx, lo, hi int) {
+				for i := lo; i < hi; i++ {
+					if err := validateBSONDocument(documents[i]); err != nil {
+						errs[workerIdx] = fmt.Errorf("collections: BSON document %d: %w", i, err)
+						return
+					}
+				}
+			}
 			var wg sync.WaitGroup
-			for w := 0; w < workers; w++ {
+			for w := 1; w < workers; w++ {
 				start := w * chunkSize
 				if start >= len(documents) {
 					break
@@ -35,14 +43,14 @@ func prepareBSONInsertDocuments(documents [][]byte) ([][]byte, []templateV1Recor
 				wg.Add(1)
 				go func(workerIdx, lo, hi int) {
 					defer wg.Done()
-					for i := lo; i < hi; i++ {
-						if err := validateBSONDocument(documents[i]); err != nil {
-							errs[workerIdx] = fmt.Errorf("collections: BSON document %d: %w", i, err)
-							return
-						}
-					}
+					runChunk(workerIdx, lo, hi)
 				}(w, start, end)
 			}
+			firstEnd := chunkSize
+			if firstEnd > len(documents) {
+				firstEnd = len(documents)
+			}
+			runChunk(0, 0, firstEnd)
 			wg.Wait()
 			for _, err := range errs {
 				if err != nil {

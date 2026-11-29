@@ -1613,6 +1613,57 @@ func (m *AppendOnly) SetEntryBorrowValueWithRevision(key, value []byte, ptr page
 	m.mu.Unlock()
 }
 
+// ApplyCopyEntryFunc appends n entries under a single mutex acquisition and
+// entry-slice reservation, copying each key and value into table-owned storage.
+func (m *AppendOnly) ApplyCopyEntryFunc(n int, entryAt func(int) (key, value []byte, ptr page.ValuePtr, flags byte)) {
+	if m == nil || n <= 0 || entryAt == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.reserveAdditionalEntriesLocked(n)
+	for i := 0; i < n; i++ {
+		key, value, ptr, flags := entryAt(i)
+		m.appendEntryLocked(key, value, ptr, flags, page.LegacyEntryRevision, false, false)
+	}
+}
+
+// HasAnySortedLiveFunc reports whether any key returned by keyAt(0..n-1)
+// (which must be in ascending byte order) currently exists as a non-tombstone
+// entry in m. When m is ordered and keyAt(0) is strictly greater than m's
+// maximum key, this completes in O(1) under a single read lock.
+func (m *AppendOnly) HasAnySortedLiveFunc(n int, keyAt func(int) []byte) bool {
+	if m == nil || n <= 0 || keyAt == nil {
+		return false
+	}
+	m.mu.RLock()
+	if m.count == 0 {
+		m.mu.RUnlock()
+		return false
+	}
+	if m.ordered && m.hasLast && bytes.Compare(keyAt(0), appendOnlyEntryKey(&m.entries[m.lastIdx])) > 0 {
+		m.mu.RUnlock()
+		return false
+	}
+	if m.ordered || len(m.sortedRuns) > 0 || !m.latestDirty {
+		for i := 0; i < n; i++ {
+			if ent := m.lookupEntryLocked(keyAt(i)); ent != nil && ent.flags&node.FlagTombstone == 0 {
+				m.mu.RUnlock()
+				return true
+			}
+		}
+		m.mu.RUnlock()
+		return false
+	}
+	m.mu.RUnlock()
+	for i := 0; i < n; i++ {
+		if _, _, flags, found := m.GetEntry(keyAt(i)); found && flags&node.FlagTombstone == 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *AppendOnly) Delete(key []byte) {
 	m.SetEntry(key, nil, page.ValuePtr{}, node.FlagTombstone)
 }

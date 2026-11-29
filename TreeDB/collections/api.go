@@ -5629,32 +5629,32 @@ func (c *Collection) bufferNoIndexInsertBatch(
 	if len(templateRecords) > 0 {
 		return nil, false, nil
 	}
-	totalDocBytes := 0
-	for i := range preparedDocuments {
-		totalDocBytes += len(preparedDocuments[i])
-	}
-	docArena := make([]byte, 0, totalDocBytes)
-	entries := make([]noIndexBatchEntry, len(preparedDocuments))
+	n := len(preparedDocuments)
 	presorted := true
-	for i := range preparedDocuments {
-		start := len(docArena)
-		docArena = append(docArena, preparedDocuments[i]...)
-		id := resultIDs[i]
-		entries[i] = noIndexBatchEntry{
-			id:       id,
-			document: docArena[start:len(docArena):len(docArena)],
-		}
-		if presorted && i > 0 && bytes.Compare(entries[i-1].id, id) > 0 {
+	for i := 1; i < n; i++ {
+		if bytes.Compare(resultIDs[i-1], resultIDs[i]) > 0 {
 			presorted = false
+			break
 		}
 	}
+	var order []int
 	if !presorted {
-		sort.Slice(entries, func(i, j int) bool {
-			return bytes.Compare(entries[i].id, entries[j].id) < 0
+		order = make([]int, n)
+		for i := range order {
+			order[i] = i
+		}
+		sort.Slice(order, func(i, j int) bool {
+			return bytes.Compare(resultIDs[order[i]], resultIDs[order[j]]) < 0
 		})
 	}
-	for i := 1; i < len(entries); i++ {
-		if bytes.Equal(entries[i-1].id, entries[i].id) {
+	indexAt := func(i int) int {
+		if order == nil {
+			return i
+		}
+		return order[i]
+	}
+	for i := 1; i < n; i++ {
+		if bytes.Equal(resultIDs[indexAt(i-1)], resultIDs[indexAt(i)]) {
 			return nil, true, mutationNotAcceptedError(ErrDuplicateDocumentID)
 		}
 	}
@@ -5695,16 +5695,27 @@ func (c *Collection) bufferNoIndexInsertBatch(
 	if domain.table == nil {
 		domain.table = newCollectionRunTable(0)
 	}
-	for _, entry := range entries {
-		if _, _, flags, found := domain.table.GetEntry(entry.id); found && flags&node.FlagTombstone == 0 {
+	if ao, ok := domain.table.(*memtable.AppendOnly); ok {
+		if ao.HasAnySortedLiveFunc(n, func(i int) []byte { return resultIDs[indexAt(i)] }) {
 			return nil, true, mutationNotAcceptedError(ErrDocumentExists)
+		}
+	} else {
+		for i := 0; i < n; i++ {
+			if _, _, flags, found := domain.table.GetEntry(resultIDs[indexAt(i)]); found && flags&node.FlagTombstone == 0 {
+				return nil, true, mutationNotAcceptedError(ErrDocumentExists)
+			}
 		}
 	}
 	primaryRoot := currentCatalog.rootID(collectionPrimaryRootName(currentCatalog.meta.Name))
 	if primaryRoot != 0 {
-		keys := make([][]byte, len(entries))
-		for i := range entries {
-			keys[i] = entries[i].id
+		var keys [][]byte
+		if order == nil {
+			keys = resultIDs
+		} else {
+			keys = make([][]byte, n)
+			for i := 0; i < n; i++ {
+				keys[i] = resultIDs[order[i]]
+			}
 		}
 		exists, err := conflictSnap.HasAnySortedAtRoot(primaryRoot, keys)
 		if err != nil {
@@ -5715,18 +5726,28 @@ func (c *Collection) bufferNoIndexInsertBatch(
 		}
 	}
 	domain.storagePolicy = currentOptions.dataStoragePolicy
-	for _, entry := range entries {
-		domain.table.SetEntry(entry.id, entry.document, page.ValuePtr{}, node.FlagInline)
+	if ao, ok := domain.table.(*memtable.AppendOnly); ok {
+		ao.ApplyCopyEntryFunc(n, func(i int) ([]byte, []byte, page.ValuePtr, byte) {
+			idx := indexAt(i)
+			return resultIDs[idx], preparedDocuments[idx], page.ValuePtr{}, node.FlagInline
+		})
+	} else {
+		for i := 0; i < n; i++ {
+			idx := indexAt(i)
+			domain.table.SetEntry(resultIDs[idx], preparedDocuments[idx], page.ValuePtr{}, node.FlagInline)
+		}
 	}
-	if len(entries) > 0 {
+	if n > 0 {
 		domain.hasNoIndexTableWrites.Store(true)
 	}
-	domain.setBufferedCountLocked(domain.count + len(entries))
+	domain.setBufferedCountLocked(domain.count + n)
 	domain.writeGeneration++
-	domain.notePrimaryWriteKeysLocked(resultIDs, domain.writeGeneration)
+	if domain.primaryWriteIndex != nil || isBSONDocumentFormat(currentOptions.documentFormat) {
+		domain.notePrimaryWriteKeysLocked(resultIDs, domain.writeGeneration)
+	}
 	execOpts.templateEncoder.learnTemplateV1Templates(c, learnedTemplates)
 	c.recordInsertBatchStats(CollectionInsertStats{
-		Documents:        len(entries),
+		Documents:        n,
 		Indexes:          0,
 		Runs:             1,
 		PrepareDocuments: prepareElapsed,
@@ -9359,13 +9380,26 @@ func rebuildBufferedPrimaryWriteIndex(collectionName string, runs map[string][]m
 	return index
 }
 
+func (domain *collectionWriteDomain) ensurePrimaryWriteIndexLocked(hint int, generation uint64) {
+	if domain == nil || domain.primaryWriteIndex != nil {
+		return
+	}
+	tableLen := 0
+	if domain.table != nil {
+		tableLen = domain.table.Len()
+	}
+	index := newBufferedPrimaryWriteIndex(hint + tableLen)
+	if tableLen > 0 {
+		_ = index.addTable(domain.table, generation)
+	}
+	domain.primaryWriteIndex = index
+}
+
 func (domain *collectionWriteDomain) notePrimaryWriteKeysLocked(keys [][]byte, generation uint64) {
 	if domain == nil || len(keys) == 0 {
 		return
 	}
-	if domain.primaryWriteIndex == nil {
-		domain.primaryWriteIndex = newBufferedPrimaryWriteIndex(len(keys))
-	}
+	domain.ensurePrimaryWriteIndexLocked(len(keys), generation)
 	domain.primaryWriteIndex.addKeys(keys, generation)
 }
 
@@ -9373,9 +9407,7 @@ func (domain *collectionWriteDomain) notePrimaryWriteEntriesLocked(entries []dir
 	if domain == nil || len(entries) == 0 {
 		return
 	}
-	if domain.primaryWriteIndex == nil {
-		domain.primaryWriteIndex = newBufferedPrimaryWriteIndex(len(entries))
-	}
+	domain.ensurePrimaryWriteIndexLocked(len(entries), generation)
 	domain.primaryWriteIndex.addEntries(entries, generation)
 }
 
@@ -9383,9 +9415,7 @@ func (domain *collectionWriteDomain) notePrimaryWriteTableLocked(table memtable.
 	if domain == nil || table == nil || table.Len() == 0 {
 		return nil
 	}
-	if domain.primaryWriteIndex == nil {
-		domain.primaryWriteIndex = newBufferedPrimaryWriteIndex(table.Len())
-	}
+	domain.ensurePrimaryWriteIndexLocked(table.Len(), generation)
 	return domain.primaryWriteIndex.addTable(table, generation)
 }
 
@@ -13218,9 +13248,12 @@ func (c *Collection) insertBatchOnceWithLockState(
 		}
 	}
 	execOpts.templateEncoder = templateEncoder
+	templateV1HasPersistedTemplates := normalizedDocumentFormat(plannerOptions.documentFormat) != DocumentFormatTemplateV1 ||
+		(catalog != nil && catalog.rootID(catalog.templateRootName) != 0)
 	if !commandWALActive &&
 		len(meta.Indexes) == 0 &&
 		len(meta.TextIndexes) == 0 &&
+		templateV1HasPersistedTemplates &&
 		c.canBufferNoIndexInsertBatchAck() &&
 		canBufferNoIndexInsertBatchFormat(plannerOptions.documentFormat, trustedValidBSON) {
 		if resultIDs, buffered, err := c.bufferNoIndexInsertBatch(c.writeDomain, catalog, snap, plannerOptions, ids, documents, execOpts); buffered {
@@ -13245,7 +13278,7 @@ func (c *Collection) insertBatchOnceWithLockState(
 			runTestBeforeInsertBatchPlanningHook()
 			return c.insertBatchNoIndex(catalog, snap, baseCommitSeq, baseSystemRoot, plannerOptions, ids, documents, commandWALIntent, execOpts)
 		case DocumentFormatBSON, DocumentFormatTemplateV1:
-			if execOpts.prepared == nil && !columnStoreWriteEnabled(meta) {
+			if execOpts.prepared == nil && !columnStoreWriteEnabled(meta) && templateV1HasPersistedTemplates {
 				var planScratch *insertBatchPlanScratch
 				if docFormat == DocumentFormatTemplateV1 {
 					planScratch = acquireInsertBatchPlanScratch()
@@ -19814,6 +19847,12 @@ func (domain *collectionWriteDomain) directUpdatePlanHasPrimaryWriteConflictLock
 		}
 		for i := range domain.indexedFlushUnits {
 			index.addOverlay(domain.indexedFlushUnits[i].primaryOverlay, domain.writeGeneration)
+		}
+		if domain.table != nil && domain.table.Len() > 0 {
+			if index == nil {
+				index = newBufferedPrimaryWriteIndex(domain.table.Len())
+			}
+			_ = index.addTable(domain.table, domain.writeGeneration)
 		}
 		domain.primaryWriteIndex = index
 	}
