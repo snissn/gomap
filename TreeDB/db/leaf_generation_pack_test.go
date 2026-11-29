@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -731,16 +732,13 @@ func TestLeafGenerationPack_UsesOuterLeafDict(t *testing.T) {
 func TestLeafGenerationPack_DefaultsToK32WithLeafDict(t *testing.T) {
 	requireLeafGenerationPackPromotionSupport(t)
 	dir := t.TempDir()
-	samples := make([][]byte, 16)
-	for i := range samples {
-		samples[i] = bytes.Repeat([]byte("zstd-pack-leaf-dict-0123456789abcdef"), 128)
-		samples[i][0] = byte(i)
-	}
-	dictBytes, err := buildRewriteLeafDict(samples, 4096)
-	if err != nil || len(dictBytes) == 0 {
-		t.Fatalf("buildRewriteLeafDict: len=%d err=%v", len(dictBytes), err)
-	}
-	const publishedDictID = uint64(7)
+	var (
+		dictMu          sync.Mutex
+		nextDictID      uint64 = 1
+		dicts                  = make(map[uint64][]byte)
+		classCurrent           = make(map[string]uint64)
+		leafPayloadMode        = make(map[uint64]bool)
+	)
 	opts := Options{
 		Dir:                        dir,
 		Durability:                 DurabilityWALOffRelaxed,
@@ -753,16 +751,44 @@ func TestLeafGenerationPack_DefaultsToK32WithLeafDict(t *testing.T) {
 			Compression: ValueLogCompressionBlock,
 			BlockCodec:  ValueLogBlockLZ4,
 			DictLookup: func(id uint64) ([]byte, error) {
-				if id == publishedDictID {
-					return dictBytes, nil
+				dictMu.Lock()
+				defer dictMu.Unlock()
+				b, ok := dicts[id]
+				if !ok {
+					return nil, valuelog.ErrMissingDict
 				}
-				return nil, valuelog.ErrMissingDict
+				return append([]byte(nil), b...), nil
 			},
 			DictCurrentForClass: func(_ context.Context, class string) (uint64, error) {
-				if class == "outer_leaf" {
-					return publishedDictID, nil
-				}
-				return 0, nil
+				dictMu.Lock()
+				defer dictMu.Unlock()
+				return classCurrent[class], nil
+			},
+			DictLeafPayloadMode: func(_ context.Context, id uint64) (bool, bool, error) {
+				dictMu.Lock()
+				defer dictMu.Unlock()
+				v, ok := leafPayloadMode[id]
+				return v, ok, nil
+			},
+			DictPut: func(_ context.Context, b []byte) (uint64, error) {
+				dictMu.Lock()
+				defer dictMu.Unlock()
+				id := nextDictID
+				nextDictID++
+				dicts[id] = append([]byte(nil), b...)
+				return id, nil
+			},
+			DictSetCurrentForClass: func(_ context.Context, class string, id uint64) error {
+				dictMu.Lock()
+				defer dictMu.Unlock()
+				classCurrent[class] = id
+				return nil
+			},
+			DictSetLeafPayloadMode: func(_ context.Context, id uint64, useRaw bool) error {
+				dictMu.Lock()
+				defer dictMu.Unlock()
+				leafPayloadMode[id] = useRaw
+				return nil
 			},
 		},
 	}
@@ -778,13 +804,13 @@ func TestLeafGenerationPack_DefaultsToK32WithLeafDict(t *testing.T) {
 		closeNoErr(t, db)
 	}()
 
-	writeLeafGenerationKeys(t, db, "zstd-pack", 4096, 'a')
+	writeLeafGenerationKeys(t, db, "zstd-pack", 16384, 'a')
 	_, fileID1 := currentLeafSegmentOrFatal(t, leafLog)
 	rawFileID1 := page.ValueLogSegmentID(fileID1)
 	if err := leafLog.rotateLeaf(); err != nil {
 		t.Fatalf("rotateLeaf: %v", err)
 	}
-	writeLeafGenerationKeyRange(t, db, "zstd-pack", 0, 2048, 'b')
+	writeLeafGenerationKeyRange(t, db, "zstd-pack", 0, 8192, 'b')
 	writeLeafGenerationKeys(t, db, "zstd-pack-live", 32, 'z')
 
 	manifest := loadLeafGenerationManifestOrFatal(t, dir)
@@ -804,19 +830,16 @@ func TestLeafGenerationPack_DefaultsToK32WithLeafDict(t *testing.T) {
 		t.Fatalf("MaxLeafFrameK=%d want 9..%d", stats.MaxLeafFrameK, leafGenerationPackDefaultLeafFrameK)
 	}
 	header := readFirstLeafGenerationFrameHeader(t, dir, stats.CreatedFileIDs[0])
-	if header.DictID != publishedDictID {
-		t.Fatalf("expected packed leaf frame to use published outer_leaf dict %d, got dictID=%d", publishedDictID, header.DictID)
+	if header.DictID == 0 {
+		t.Fatalf("expected packed leaf frame to use trained outer_leaf dict, got dictID=0")
 	}
 	if int(header.K) <= 8 || int(header.K) > leafGenerationPackDefaultLeafFrameK {
 		t.Fatalf("on-disk packed leaf frame K=%d want 9..%d", header.K, leafGenerationPackDefaultLeafFrameK)
 	}
 	// Verify post-pack readback from the packed K=32 dict-compressed leaf generation.
-	for _, k := range []string{"zstd-pack-000000", "zstd-pack-002048", "zstd-pack-live-000000"} {
-		val, err := db.Get([]byte(k))
-		if err != nil || len(val) == 0 {
-			t.Fatalf("post-pack Get(%q): len=%d err=%v", k, len(val), err)
-		}
-	}
+	expectLeafGenerationValue(t, db, leafGenerationKey("zstd-pack", 0), 'b')
+	expectLeafGenerationValue(t, db, leafGenerationKey("zstd-pack", 8192), 'a')
+	expectLeafGenerationValue(t, db, leafGenerationKey("zstd-pack-live", 0), 'z')
 }
 
 func readFirstLeafGenerationFrameHeader(t *testing.T, dir string, rawFileID uint32) valuelog.FrameHeader {
