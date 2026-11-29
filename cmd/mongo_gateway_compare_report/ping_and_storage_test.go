@@ -13,10 +13,10 @@ func TestRenderPingSweepTableAndFairDiskSummary(t *testing.T) {
 				Row: matrixRow{Documents: 100000, SecondaryIndexes: 0, PhysicalBytes: 24_000_000},
 				Result: benchmarkResult{
 					Phases: []phaseResult{
-						{Name: "load_insert_many", OpsPerSecond: 500000},
-						{Name: "id_update_set", OpsPerSecond: 30000},
-						{Name: "concurrent_ping_c1", OpsPerSecond: 40000, LatencyMicros: latencySummary{P50: 20, P95: 45}},
-						{Name: "concurrent_ping_c8", OpsPerSecond: 180000, LatencyMicros: latencySummary{P50: 35, P95: 90}},
+						{Name: "load_insert_many", Operations: 100000, OpsPerSecond: 500000},
+						{Name: "id_update_set", Operations: 1000, OpsPerSecond: 30000},
+						{Name: "concurrent_ping_c1", Operations: 4000, OpsPerSecond: 40000, LatencyMicros: latencySummary{P50: 20, P95: 45}},
+						{Name: "concurrent_ping_c8", Operations: 4000, OpsPerSecond: 180000, LatencyMicros: latencySummary{P50: 35, P95: 90}},
 					},
 				},
 				PhaseMap: map[string]phaseResult{
@@ -50,7 +50,8 @@ func TestRenderPingSweepTableAndFairDiskSummary(t *testing.T) {
 				Row: matrixRow{Documents: 100000, SecondaryIndexes: 32, PhysicalBytes: 90_000_000},
 				Result: benchmarkResult{
 					Phases: []phaseResult{
-						{Name: "load_insert_many", OpsPerSecond: 120000},
+						{Name: "load_insert_many", Operations: 100000, OpsPerSecond: 120000},
+						{Name: "id_update_set", Operations: 0, OpsPerSecond: 0},
 					},
 				},
 				PhaseMap: map[string]phaseResult{

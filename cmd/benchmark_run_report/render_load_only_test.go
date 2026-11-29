@@ -109,4 +109,13 @@ func TestRenderMongoFullSweepPingSweepAndPostUpdateStorage(t *testing.T) {
 	if got := mongoRowFinalLogicalDisk(distinct, "mongo"); len(got) != 1 || got[0] != 31_000_000 {
 		t.Fatalf("final mongo=%v want [31000000]", got)
 	}
+
+	// Zero-op id_update_set rows from load-only cells must be excluded from Post-Update Storage.
+	zeroOpAll := append(append([]mongoSummaryRow(nil), rows...),
+		mongoSummaryRow{Documents: 100000, SecondaryIndexes: 32, Phase: "id_update_set", TreeDBOpsSec: 0, MongoOpsSec: 0},
+	)
+	postUpdate := mongoPostUpdateStorageRows(zeroOpAll, mongoRowsForPhase(zeroOpAll, "load_insert_many"))
+	if len(postUpdate) != 1 || postUpdate[0].SecondaryIndexes != 0 {
+		t.Fatalf("expected only idx=0 in postUpdate (excluding zero-op idx=32), got %+v", postUpdate)
+	}
 }

@@ -3936,7 +3936,8 @@ func mongoRowPhysicalDisk(rows []mongoSummaryRow, side string) []float64 {
 func mongoPostUpdateStorageRows(allRows, loadRows []mongoSummaryRow) []mongoSummaryRow {
 	hasUpdate := make(map[int]bool)
 	for _, row := range allRows {
-		if row.Phase == "id_update_set" || strings.HasPrefix(row.Phase, "concurrent_id_update_set_w") {
+		if (row.Phase == "id_update_set" || strings.HasPrefix(row.Phase, "concurrent_id_update_set_w")) &&
+			(row.TreeDBOpsSec > 0 || row.MongoOpsSec > 0) {
 			hasUpdate[row.SecondaryIndexes] = true
 		}
 	}

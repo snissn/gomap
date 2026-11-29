@@ -1051,13 +1051,13 @@ func renderDiskTable(b *strings.Builder, cells []cellComparison) {
 
 func cellHasUpdatePhase(cell cellComparison) bool {
 	for _, p := range cell.TreeDB.Result.Phases {
-		if p.Name == "id_update_set" || strings.HasPrefix(p.Name, "concurrent_id_update_set_w") {
+		if (p.Name == "id_update_set" || strings.HasPrefix(p.Name, "concurrent_id_update_set_w")) && p.Operations > 0 {
 			return true
 		}
 	}
 	if cell.Mongo != nil {
 		for _, p := range cell.Mongo.Result.Phases {
-			if p.Name == "id_update_set" || strings.HasPrefix(p.Name, "concurrent_id_update_set_w") {
+			if (p.Name == "id_update_set" || strings.HasPrefix(p.Name, "concurrent_id_update_set_w")) && p.Operations > 0 {
 				return true
 			}
 		}
