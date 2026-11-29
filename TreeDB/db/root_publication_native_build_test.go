@@ -695,3 +695,73 @@ func TestBuildNativeOrderedRootColdScanPipelinedParity(t *testing.T) {
 		t.Fatal("cold scan parity test leaked append pins")
 	}
 }
+
+func TestBuildNativeOrderedRootColdScanPipelinedDeferredBufferOverwrite(t *testing.T) {
+	database, err := Open(Options{Dir: t.TempDir(), Durability: DurabilityWALOffRelaxed, DisableBackgroundPrune: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	const totalRows = 4097
+	basis := database.AcquireSnapshot()
+	defer basis.Close()
+	group, err := database.BeginRootPublicationBuildGroupFromSnapshot(basis)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer group.Close()
+
+	root, err := group.BuildNativeOrderedRootColdScan(OrderedRootColdScanPublishInput{
+		EntryCount:           totalRows,
+		CheckInlineThreshold: true,
+		ImmutableSlices:      true,
+		Scan: func(emit func(key, val []byte, ptr page.ValuePtr, flags byte, rev page.EntryRevision) error) error {
+			// Single backing buffer valid throughout Scan, overwritten in defer on Scan return.
+			keyBuf := make([]byte, totalRows*16)
+			valBuf := make([]byte, totalRows*32)
+			defer func() {
+				for i := range keyBuf {
+					keyBuf[i] = 'X'
+				}
+				for i := range valBuf {
+					valBuf[i] = 'Y'
+				}
+			}()
+			for i := 0; i < totalRows; i++ {
+				k := keyBuf[i*16 : (i+1)*16]
+				v := valBuf[i*32 : (i+1)*32]
+				copy(k, fmt.Sprintf("k-%014d", i))
+				copy(v, fmt.Sprintf("val-%028d", i))
+				if err := emit(k, v, page.ValuePtr{}, node.FlagInline, page.EntryRevision(i+1)); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("cold scan: %v", err)
+	}
+	if err := group.WithNativeConstructionRoots([]uint64{root}, func(readers []iterator.UnsafeIterator) error {
+		it := readers[0]
+		idx := 0
+		for ; it.Valid(); it.Next() {
+			wantKey := fmt.Sprintf("k-%014d", idx)
+			wantVal := fmt.Sprintf("val-%028d", idx)
+			if string(it.UnsafeKey()) != wantKey || string(it.UnsafeValue()) != wantVal {
+				return fmt.Errorf("row %d corrupted: got key=%q val=%q", idx, it.UnsafeKey(), it.UnsafeValue())
+			}
+			idx++
+		}
+		if err := it.Error(); err != nil {
+			return err
+		}
+		if idx != totalRows {
+			return fmt.Errorf("read %d rows want %d", idx, totalRows)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}

@@ -104,6 +104,7 @@ func (group *RootPublicationBuildGroup) BuildNativeOrderedRootColdScan(input Ord
 		entries   []coldScanPendingEntry
 		vlogVals  [][]byte
 		vlogBytes int
+		arena     []byte
 	}
 	pipelined := input.EntryCount >= 4096 && input.CheckInlineThreshold && input.ImmutableSlices && !durabilitycut.Enabled()
 	root, err := bulk.BuildWithScan(func(emit bulk.EntryEmitter) error {
@@ -127,6 +128,14 @@ func (group *RootPublicationBuildGroup) BuildNativeOrderedRootColdScan(input Ord
 				case cur = <-freeCh:
 				case <-stopCh:
 					return
+				}
+				cloneIntoArena := func(src []byte) []byte {
+					if len(src) == 0 {
+						return emptyBytes[:]
+					}
+					off := len(cur.arena)
+					cur.arena = append(cur.arena, src...)
+					return cur.arena[off:len(cur.arena):len(cur.arena)]
 				}
 				flushBatch := func() bool {
 					if cur == nil || len(cur.entries) == 0 {
@@ -167,6 +176,7 @@ func (group *RootPublicationBuildGroup) BuildNativeOrderedRootColdScan(input Ord
 						cur.entries = cur.entries[:0]
 						cur.vlogVals = cur.vlogVals[:0]
 						cur.vlogBytes = 0
+						cur.arena = cur.arena[:0]
 						return true
 					case <-stopCh:
 						return false
@@ -186,7 +196,7 @@ func (group *RootPublicationBuildGroup) BuildNativeOrderedRootColdScan(input Ord
 							refDelta.add(ptr.FileID, 1)
 						}
 						cur.entries = append(cur.entries, coldScanPendingEntry{
-							key:   key,
+							key:   cloneIntoArena(key),
 							ptr:   ptr,
 							flags: node.FlagPointer,
 							rev:   rev,
@@ -222,7 +232,7 @@ func (group *RootPublicationBuildGroup) BuildNativeOrderedRootColdScan(input Ord
 							}
 						}
 						cur.entries = append(cur.entries, coldScanPendingEntry{
-							key:       key,
+							key:       cloneIntoArena(key),
 							rev:       rev,
 							needsVlog: true,
 						})
@@ -239,8 +249,8 @@ func (group *RootPublicationBuildGroup) BuildNativeOrderedRootColdScan(input Ord
 						return nil
 					}
 					cur.entries = append(cur.entries, coldScanPendingEntry{
-						key:   key,
-						val:   val,
+						key:   cloneIntoArena(key),
+						val:   cloneIntoArena(val),
 						flags: node.FlagInline,
 						rev:   rev,
 					})
