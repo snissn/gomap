@@ -79,4 +79,7 @@ func TestRunBenchmarkPingSweepAndIdx0PreCreate(t *testing.T) {
 	if !foundPing1 || !foundPing4 {
 		t.Fatalf("expected concurrent_ping_c1 and concurrent_ping_c4 phases, got %+v", res.Phases)
 	}
+	if !isReadOnlyBenchmarkPhase("concurrent_ping_c1") || !isReadOnlyBenchmarkPhase("concurrent_ping_c64") {
+		t.Fatalf("expected concurrent_ping_* phases to be classified as read-only")
+	}
 }

@@ -3600,7 +3600,8 @@ func isReadOnlyBenchmarkPhase(name string) bool {
 	return strings.HasPrefix(name, "age_range_") ||
 		strings.HasPrefix(name, "concurrent_id_find_one_") ||
 		strings.HasPrefix(name, "concurrent_email_find_one_") ||
-		strings.HasPrefix(name, "concurrent_age_range_")
+		strings.HasPrefix(name, "concurrent_age_range_") ||
+		strings.HasPrefix(name, "concurrent_ping_")
 }
 
 func settleLoadPhaseAfterRun(ctx context.Context, cfg config, target *benchTarget, loadPhase *phaseResult, drainIncluded bool) error {
