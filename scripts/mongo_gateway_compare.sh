@@ -1428,7 +1428,7 @@ for docs in $DOCS_LIST; do
 
           echo
           echo "==> $cell TreeDB load-only ($tree_format, client=$tree_client_mode, open_mode=$TREEDB_OPEN_MODE)"
-          run_target treedb "$docs" "$indexes" "$tree_raw" "$database" 0 0 0 0 \
+          if run_target treedb "$docs" "$indexes" "$tree_raw" "$database" 0 0 0 0 \
             0 0 0 0 0 0 \
             -treedb-dir "$tree_data" \
             -keep-treedb-dir \
@@ -1441,9 +1441,16 @@ for docs in $DOCS_LIST; do
             -treedb-index-root-storage "$TREEDB_INDEX_ROOT_STORAGE" \
             -treedb-maintenance "$TREEDB_MAINTENANCE" \
             -treedb-read-state "$TREEDB_READ_STATE" \
-            ${tree_profile_args[@]+"${tree_profile_args[@]}"}
-          tree_physical=$(du_bytes "$tree_data")
-          printf "treedb\t%s\t%s\t%s\t%s\t%s\n" "$tree_config" "$docs" "$indexes" "$tree_raw_rel" "$tree_physical" >>"$MATRIX"
+            ${tree_profile_args[@]+"${tree_profile_args[@]}"}; then
+            tree_physical=$(du_bytes "$tree_data")
+            printf "treedb\t%s\t%s\t%s\t%s\t%s\n" "$tree_config" "$docs" "$indexes" "$tree_raw_rel" "$tree_physical" >>"$MATRIX"
+          else
+            rc=$?
+            echo "WARNING: load-only cell $cell ($tree_config) failed or timed out (exit=$rc); skipping from matrix.tsv" >&2
+            if [[ ! -s "$tree_raw" ]]; then
+              rm -f "$tree_raw"
+            fi
+          fi
           if [[ "$CLEAN_CELL_DATA_AFTER_MEASURE" == "true" ]]; then
             rm -rf "$tree_data"
           fi
@@ -1477,13 +1484,21 @@ for docs in $DOCS_LIST; do
         if [[ "$MONGO_SETTLE_AFTER_LOAD" == "true" ]]; then
           mongo_settle_args=(-mongo-settle-after-load)
         fi
-        run_target mongo "$docs" "$indexes" "$mongo_raw" "$database" 0 0 0 0 \
+        mongo_cell_ok=true
+        if ! run_target mongo "$docs" "$indexes" "$mongo_raw" "$database" 0 0 0 0 \
           0 0 0 0 0 0 \
           -mongo-uri "$mongo_uri" \
           -mongo-compact="$MONGO_COMPACT" \
           ${mongo_write_concern_args[@]+"${mongo_write_concern_args[@]}"} \
           ${mongo_settle_args[@]+"${mongo_settle_args[@]}"} \
-          -client-mode "$mongo_client_mode"
+          -client-mode "$mongo_client_mode"; then
+          rc=$?
+          mongo_cell_ok=false
+          echo "WARNING: load-only cell $cell ($mongo_config) failed or timed out (exit=$rc); skipping from matrix.tsv" >&2
+          if [[ ! -s "$mongo_raw" ]]; then
+            rm -f "$mongo_raw"
+          fi
+        fi
         if [[ "$MONGO_MODE" == "docker" ]]; then
           stop_mongo_container "$mongo_container"
           mongo_physical=$(docker_du_bytes "$mongo_cell_data")
@@ -1494,7 +1509,9 @@ for docs in $DOCS_LIST; do
         else
           mongo_physical=0
         fi
-        printf "mongo\t%s\t%s\t%s\t%s\t%s\n" "$mongo_config" "$docs" "$indexes" "$mongo_raw_rel" "$mongo_physical" >>"$MATRIX"
+        if [[ "$mongo_cell_ok" == "true" ]]; then
+          printf "mongo\t%s\t%s\t%s\t%s\t%s\n" "$mongo_config" "$docs" "$indexes" "$mongo_raw_rel" "$mongo_physical" >>"$MATRIX"
+        fi
       done
     done
     CONCURRENT_READER_SWEEP="$saved_reader_sweep"

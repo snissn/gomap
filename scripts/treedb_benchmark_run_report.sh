@@ -874,7 +874,8 @@ run_collection_fast_10m() {
       -count 1 \
       -skip-sqlite \
       -skip-offline-rewrite \
-      -skip-full-leafgen
+      -skip-full-leafgen \
+      -allow-incomplete
 }
 
 mongo_treedb_env_args() {

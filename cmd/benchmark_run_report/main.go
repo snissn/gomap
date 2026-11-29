@@ -2273,12 +2273,20 @@ func renderCollectionsFast(b *strings.Builder, rows []collectionRow) {
 	}
 	var filtered []collectionRow
 	for _, r := range rows {
-		if r.Engine == "treedb" && r.IndexCount == 0 && (r.Phase == "insert" || r.Phase == "post_insert" || r.DocsPerSec > 0) {
-			filtered = append(filtered, r)
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(r.Engine)), "sqlite") {
+			continue
 		}
+		if r.IndexCount != 0 {
+			continue
+		}
+		phase := strings.ToLower(strings.TrimSpace(r.Phase))
+		if phase != "" && phase != "insert" && phase != "post_insert" {
+			continue
+		}
+		filtered = append(filtered, r)
 	}
 	if len(filtered) == 0 {
-		filtered = rows
+		return
 	}
 	sort.SliceStable(filtered, func(i, j int) bool {
 		if filtered[i].DocumentCount != filtered[j].DocumentCount {

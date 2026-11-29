@@ -8,7 +8,7 @@ import (
 func TestRenderCollectionsFast(t *testing.T) {
 	rows := []collectionRow{
 		{
-			Engine:        "treedb",
+			Engine:        "command_wal_relaxed",
 			Format:        "template-v1",
 			IndexCount:    0,
 			DocumentCount: 10000000,
@@ -18,7 +18,7 @@ func TestRenderCollectionsFast(t *testing.T) {
 			BytesPerDoc:   112.5,
 		},
 		{
-			Engine:        "treedb",
+			Engine:        "no_wal_fast",
 			Format:        "bson",
 			IndexCount:    0,
 			DocumentCount: 10000000,
@@ -28,7 +28,7 @@ func TestRenderCollectionsFast(t *testing.T) {
 			BytesPerDoc:   198.4,
 		},
 		{
-			Engine:        "treedb",
+			Engine:        "command_wal_durable",
 			Format:        "json",
 			IndexCount:    0,
 			DocumentCount: 10000000,
@@ -36,6 +36,26 @@ func TestRenderCollectionsFast(t *testing.T) {
 			DocsPerSec:    310000,
 			NsPerDoc:      3225.8,
 			BytesPerDoc:   241.0,
+		},
+		{
+			Engine:        "command_wal_relaxed",
+			Format:        "template-v1",
+			IndexCount:    0,
+			DocumentCount: 10000000,
+			Phase:         "online_one_pass_maintenance",
+			DocsPerSec:    999999,
+			NsPerDoc:      1000.0,
+			BytesPerDoc:   99.0,
+		},
+		{
+			Engine:        "sqlite",
+			Format:        "json",
+			IndexCount:    0,
+			DocumentCount: 10000000,
+			Phase:         "post_insert",
+			DocsPerSec:    888888,
+			NsPerDoc:      1111.0,
+			BytesPerDoc:   300.0,
 		},
 	}
 	var b strings.Builder
@@ -53,6 +73,11 @@ func TestRenderCollectionsFast(t *testing.T) {
 	} {
 		if !strings.Contains(html, want) {
 			t.Fatalf("expected rendered HTML to contain %q, got:\n%s", want, html)
+		}
+	}
+	for _, unwanted := range []string{"999,999", "888,888"} {
+		if strings.Contains(html, unwanted) {
+			t.Fatalf("expected rendered HTML NOT to contain %q, got:\n%s", unwanted, html)
 		}
 	}
 }

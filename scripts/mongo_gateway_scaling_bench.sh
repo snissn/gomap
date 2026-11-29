@@ -682,7 +682,7 @@ run_cell() {
   fi
 
   echo "==> TreeDB $scenario readers=$readers writers=$writers open_mode=$TREEDB_OPEN_MODE"
-  run_bench treedb "$tree_raw" "$database" "$readers" "$reads" "$writers" "$writes" \
+  if run_bench treedb "$tree_raw" "$database" "$readers" "$reads" "$writers" "$writes" \
     -treedb-dir "$tree_data" \
     -keep-treedb-dir \
     -treedb-profile "$TREEDB_PROFILE" \
@@ -692,10 +692,17 @@ run_cell() {
     -treedb-data-root-storage "$TREEDB_DATA_ROOT_STORAGE" \
     -treedb-index-state-root-storage "$TREEDB_INDEX_STATE_ROOT_STORAGE" \
     -treedb-index-root-storage "$TREEDB_INDEX_ROOT_STORAGE" \
-    -treedb-maintenance "$TREEDB_MAINTENANCE"
-  local tree_physical
-  tree_physical=$(du_bytes "$tree_data")
-  printf "treedb\t%s\t%s\t%s\t%s\t%s\n" "$tree_config" "$DOCS" "$INDEXES" "$tree_raw_rel" "$tree_physical" >>"$MATRIX"
+    -treedb-maintenance "$TREEDB_MAINTENANCE"; then
+    local tree_physical
+    tree_physical=$(du_bytes "$tree_data")
+    printf "treedb\t%s\t%s\t%s\t%s\t%s\n" "$tree_config" "$DOCS" "$INDEXES" "$tree_raw_rel" "$tree_physical" >>"$MATRIX"
+  else
+    local rc=$?
+    echo "WARNING: scaling cell $scenario ($tree_config) failed or timed out (exit=$rc); skipping from matrix.tsv" >&2
+    if [[ ! -s "$tree_raw" ]]; then
+      rm -f "$tree_raw"
+    fi
+  fi
   if [[ "$CLEAN_CELL_DATA_AFTER_MEASURE" == "1" ]]; then
     rm -rf "$tree_data"
   fi
@@ -723,10 +730,18 @@ run_cell() {
     if [[ -n "$MONGO_WRITE_CONCERN" ]]; then
       mongo_write_concern_args=(-mongo-write-concern "$MONGO_WRITE_CONCERN")
     fi
-    run_bench mongo "$mongo_raw" "$database" "$readers" "$reads" "$writers" "$writes" \
+    local mongo_cell_ok=true
+    if ! run_bench mongo "$mongo_raw" "$database" "$readers" "$reads" "$writers" "$writes" \
       -mongo-uri "$mongo_uri" \
       -mongo-compact="$MONGO_COMPACT_TEXT" \
-      ${mongo_write_concern_args[@]+"${mongo_write_concern_args[@]}"}
+      ${mongo_write_concern_args[@]+"${mongo_write_concern_args[@]}"}; then
+      local rc=$?
+      mongo_cell_ok=false
+      echo "WARNING: scaling cell $scenario ($mongo_config) failed or timed out (exit=$rc); skipping from matrix.tsv" >&2
+      if [[ ! -s "$mongo_raw" ]]; then
+        rm -f "$mongo_raw"
+      fi
+    fi
     if [[ "$MONGO_MODE" == "docker" ]]; then
       stop_mongo_container "$mongo_container"
       mongo_physical=$(docker_du_bytes "$mongo_data")
@@ -735,7 +750,9 @@ run_cell() {
         rm -rf "$mongo_data"
       fi
     fi
-    printf "mongo\t%s\t%s\t%s\t%s\t%s\n" "$mongo_config" "$DOCS" "$INDEXES" "$mongo_raw_rel" "$mongo_physical" >>"$MATRIX"
+    if [[ "$mongo_cell_ok" == "true" ]]; then
+      printf "mongo\t%s\t%s\t%s\t%s\t%s\n" "$mongo_config" "$DOCS" "$INDEXES" "$mongo_raw_rel" "$mongo_physical" >>"$MATRIX"
+    fi
   fi
 }
 
