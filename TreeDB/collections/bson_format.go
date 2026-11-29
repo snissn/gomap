@@ -83,84 +83,86 @@ func validateBSONDocument(document []byte) error {
 // malformed input or uncommon/legacy BSON type so the caller falls back to
 // bson.Raw.Validate for exact validation and error reporting.
 func validateBSONDocumentFast(doc []byte, depth int) bool {
-	if len(doc) < 5 || depth > 64 {
+	docLen := len(doc)
+	if docLen < 5 || depth > 64 {
 		return false
 	}
-	docLen := int(int32(binary.LittleEndian.Uint32(doc[:4])))
-	if docLen != len(doc) || doc[len(doc)-1] != 0 {
+	declaredLen := int(int32(binary.LittleEndian.Uint32(doc[:4])))
+	if declaredLen != docLen || doc[docLen-1] != 0 {
 		return false
 	}
-	rem := doc[4 : len(doc)-1]
-	for len(rem) > 0 {
-		if len(rem) < 2 {
+	pos := 4
+	end := docLen - 1
+	for pos < end {
+		elemType := doc[pos]
+		pos++
+		// Scan CString key terminator inline to avoid bytes.IndexByte call overhead
+		// on typical short BSON field names.
+		for pos < end && doc[pos] != 0 {
+			pos++
+		}
+		if pos >= end {
 			return false
 		}
-		elemType := bson.Type(rem[0])
-		nul := bytes.IndexByte(rem[1:], 0)
-		if nul < 0 {
-			return false
-		}
-		vStart := 2 + nul
-		var vLen int
-		switch elemType {
+		pos++ // skip NUL terminator
+		switch bson.Type(elemType) {
 		case bson.TypeDouble, bson.TypeDateTime, bson.TypeTimestamp, bson.TypeInt64:
-			vLen = 8
+			pos += 8
 		case bson.TypeInt32:
-			vLen = 4
+			pos += 4
 		case bson.TypeBoolean:
-			if vStart >= len(rem) || (rem[vStart] != 0 && rem[vStart] != 1) {
+			if pos >= end || doc[pos] > 1 {
 				return false
 			}
-			vLen = 1
+			pos++
 		case bson.TypeNull, bson.TypeUndefined, bson.TypeMinKey, bson.TypeMaxKey:
-			vLen = 0
 		case bson.TypeObjectID:
-			vLen = 12
+			pos += 12
 		case bson.TypeDecimal128:
-			vLen = 16
+			pos += 16
 		case bson.TypeString, bson.TypeJavaScript, bson.TypeSymbol:
-			if vStart+4 > len(rem) {
+			if pos+4 > end {
 				return false
 			}
-			n := int(int32(binary.LittleEndian.Uint32(rem[vStart : vStart+4])))
-			if n < 1 {
+			n := int(int32(binary.LittleEndian.Uint32(doc[pos : pos+4])))
+			pos += 4
+			if n < 1 || n > end-pos || doc[pos+n-1] != 0 {
 				return false
 			}
-			vLen = 4 + n
-			if vStart+vLen > len(rem) || vStart+vLen < vStart || rem[vStart+vLen-1] != 0 {
-				return false
-			}
+			pos += n
 		case bson.TypeBinary:
-			if vStart+5 > len(rem) {
+			if pos+5 > end {
 				return false
 			}
-			n := int(int32(binary.LittleEndian.Uint32(rem[vStart : vStart+4])))
+			n := int(int32(binary.LittleEndian.Uint32(doc[pos : pos+4])))
 			// Subtype 0x02 (deprecated binary) has an inner 4-byte length prefix;
 			// defer to bson.Raw.Validate.
-			if n < 0 || rem[vStart+4] == 0x02 {
+			if n < 0 || doc[pos+4] == 0x02 {
 				return false
 			}
-			vLen = 5 + n
+			pos += 5
+			if n > end-pos {
+				return false
+			}
+			pos += n
 		case bson.TypeEmbeddedDocument, bson.TypeArray:
-			if vStart+4 > len(rem) {
+			if pos+4 > end {
 				return false
 			}
-			n := int(int32(binary.LittleEndian.Uint32(rem[vStart : vStart+4])))
-			if n < 5 || vStart+n > len(rem) || vStart+n < vStart {
+			n := int(int32(binary.LittleEndian.Uint32(doc[pos : pos+4])))
+			if n < 5 || n > end-pos {
 				return false
 			}
-			if !validateBSONDocumentFast(rem[vStart:vStart+n], depth+1) {
+			if !validateBSONDocumentFast(doc[pos:pos+n], depth+1) {
 				return false
 			}
-			vLen = n
+			pos += n
 		default:
 			return false
 		}
-		vEnd := vStart + vLen
-		if vEnd > len(rem) || vEnd < vStart {
+		if pos > end {
 			return false
 		}
-		rem = rem[vEnd:]
 	}
 	return true
 }

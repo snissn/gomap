@@ -580,6 +580,8 @@ func benchmarkCollectionShapeInsertBatch(b *testing.B, indexCount int, checkpoin
 	var insertStats collections.CollectionInsertStats
 	batches := 0
 	bufferedIndexedWrites := collection.Meta().Options.BufferedIndexedWrites
+	documentFormat := benchmarkCollectionDocumentFormat(b)
+	var templateEncoder collections.TemplateV1Encoder
 
 	metricName := "target_docs/batch"
 	if checkpoint {
@@ -593,11 +595,17 @@ func benchmarkCollectionShapeInsertBatch(b *testing.B, indexCount int, checkpoin
 		if remaining := b.N - inserted; remaining < batchSize {
 			batchSize = remaining
 		}
-		ids, docs := benchmarkDocumentBatch(b, inserted, batchSize, true)
+		ids, docs := benchmarkDocumentBatchWithTemplateEncoder(b, inserted, batchSize, true, &templateEncoder)
 		b.StartTimer()
 
 		insertStart := time.Now()
-		if _, err := collection.InsertBatch(ids, docs); err != nil {
+		var err error
+		if documentFormat == collections.DocumentFormatTemplateV1 {
+			_, err = collection.InsertBatchWithTemplateV1Encoder(ids, docs, &templateEncoder)
+		} else {
+			_, err = collection.InsertBatch(ids, docs)
+		}
+		if err != nil {
 			b.Fatalf("shape insert batch indexes=%d: %v", indexCount, err)
 		}
 		insertElapsed += time.Since(insertStart)

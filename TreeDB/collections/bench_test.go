@@ -986,15 +986,23 @@ func benchmarkBSONDocument(tb testing.TB, n int, indexed bool) []byte {
 
 func benchmarkDocumentBatch(tb testing.TB, start, count int, indexed bool) ([][]byte, [][]byte) {
 	tb.Helper()
+	var templateEncoder collections.TemplateV1Encoder
+	return benchmarkDocumentBatchWithTemplateEncoder(tb, start, count, indexed, &templateEncoder)
+}
+
+func benchmarkDocumentBatchWithTemplateEncoder(tb testing.TB, start, count int, indexed bool, templateEncoder *collections.TemplateV1Encoder) ([][]byte, [][]byte) {
+	tb.Helper()
 	documentFormat := benchmarkCollectionDocumentFormat(tb)
 	ids := make([][]byte, count)
 	docs := make([][]byte, count)
-	var templateEncoder collections.TemplateV1Encoder
+	if templateEncoder == nil {
+		templateEncoder = &collections.TemplateV1Encoder{}
+	}
 	for i := 0; i < count; i++ {
 		docNum := start + i
 		ids[i] = benchmarkDocumentID(docNum)
 		if documentFormat == collections.DocumentFormatTemplateV1 {
-			docs[i] = benchmarkTemplateDocument(tb, &templateEncoder, docNum, indexed)
+			docs[i] = benchmarkTemplateDocument(tb, templateEncoder, docNum, indexed)
 		} else if documentFormat == collections.DocumentFormatBSON {
 			docs[i] = benchmarkBSONDocument(tb, docNum, indexed)
 		} else if indexed {
