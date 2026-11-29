@@ -24,10 +24,10 @@ func prepareNativeDomainUpdate(base *nativeDomainState, name string, baseRoot, i
 }
 
 func prepareNativeDomainUpdateObserved(base *nativeDomainState, name string, baseRoot, interpretation uint64, policy backenddb.OrderedRootStoragePolicy, entries []memtable.COWMutation, allocator nativeDomainAllocator, reportProjection bool) (*nativeDomainState, error) {
-	return prepareNativeDomainUpdateObservedWithAdmit(base, name, baseRoot, interpretation, policy, entries, allocator, nil, reportProjection)
+	return prepareNativeDomainUpdateObservedWithAdmit(base, name, baseRoot, interpretation, policy, entries, allocator, nil, reportProjection, false)
 }
 
-func prepareNativeDomainUpdateObservedWithAdmit(base *nativeDomainState, name string, baseRoot, interpretation uint64, policy backenddb.OrderedRootStoragePolicy, entries []memtable.COWMutation, allocator nativeDomainAllocator, admit cowbtree.OwnedMapAdmit, reportProjection bool) (*nativeDomainState, error) {
+func prepareNativeDomainUpdateObservedWithAdmit(base *nativeDomainState, name string, baseRoot, interpretation uint64, policy backenddb.OrderedRootStoragePolicy, entries []memtable.COWMutation, allocator nativeDomainAllocator, admit cowbtree.OwnedMapAdmit, reportProjection, knownBrandNewKeys bool) (*nativeDomainState, error) {
 	if allocator == nil {
 		return nil, backenddb.ErrNativeSemanticUnsupported
 	}
@@ -51,10 +51,11 @@ func prepareNativeDomainUpdateObservedWithAdmit(base *nativeDomainState, name st
 		}
 	}
 	var prepared *memtable.COWPrepared
+	prepareOpts := memtable.COWPrepareOptions{KnownBrandNewKeys: knownBrandNewKeys}
 	if reportProjection {
-		prepared, err = writer.PrepareNativeProjected(entries)
+		prepared, err = writer.PrepareNativeProjectedWithOptions(entries, prepareOpts)
 	} else {
-		prepared, err = writer.Prepare(entries, memtable.COWPrepareOptions{})
+		prepared, err = writer.Prepare(entries, prepareOpts)
 	}
 	if err != nil {
 		retirement := writer.Close()

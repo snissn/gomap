@@ -521,3 +521,121 @@ func TestCOWBulkBufferedPhysicalRemoveTightInFlightBudget(t *testing.T) {
 	}
 	verifyRootMatchesMap(t, latest, expected)
 }
+
+func TestCOWBulkKnownBrandNewKeys(t *testing.T) {
+	b, w := cowTestWriter(t, DefaultCOWLimits())
+	defer func() {
+		cowTestClose(w)
+		b.Close()
+		if got := b.Stats(); got.TotalBytes != 0 {
+			t.Fatalf("leaked budget stats: %+v", got)
+		}
+	}()
+
+	expected := make(map[string]string)
+	var latest *COWRoot
+	defer func() {
+		if latest != nil {
+			cowTestRelease(latest)
+		}
+	}()
+
+	// Seed private B-tree with an initial batch.
+	seed := make([]COWMutation, 128)
+	for i := range seed {
+		k := fmt.Sprintf("k/%06d", i*4)
+		v := fmt.Sprintf("v0-%d", i)
+		seed[i] = COWMutation{Key: []byte(k), Value: []byte(v), Flags: node.FlagInline}
+		expected[k] = v
+	}
+	latest = cowTestPublish(t, w, seed)
+
+	// Append 8 disjoint interleaved bulk batches with KnownBrandNewKeys=true
+	// (exercising both non-compacting and cascading geometric compaction runs).
+	for batchIdx := 0; batchIdx < 8; batchIdx++ {
+		batch := make([]COWMutation, 64)
+		for i := range batch {
+			k := fmt.Sprintf("k/%06d/b%02d", i*4+1, batchIdx)
+			v := fmt.Sprintf("v-%d-%d", batchIdx, i)
+			batch[i] = COWMutation{Key: []byte(k), Value: []byte(v), Flags: node.FlagInline}
+			expected[k] = v
+		}
+		prep, err := w.Prepare(batch, COWPrepareOptions{KnownBrandNewKeys: true})
+		if err != nil {
+			t.Fatalf("batch %d Prepare(KnownBrandNewKeys): %v", batchIdx, err)
+		}
+		next := prep.Publish()
+		cowTestRelease(latest)
+		latest = next
+	}
+
+	if latest.Len() != len(expected) {
+		t.Fatalf("Len=%d, want %d", latest.Len(), len(expected))
+	}
+	verifyRootMatchesMap(t, latest, expected)
+}
+
+func TestCOWBulkKnownBrandNewKeysRetainedTombstones(t *testing.T) {
+	b, w := cowTestWriter(t, DefaultCOWLimits())
+	defer func() {
+		cowTestClose(w)
+		b.Close()
+		if got := b.Stats(); got.TotalBytes != 0 {
+			t.Fatalf("leaked budget stats: %+v", got)
+		}
+	}()
+
+	// Seed 600 retained tombstones.
+	tombs := make([]COWMutation, 600)
+	for i := range tombs {
+		tombs[i] = COWMutation{Key: []byte(fmt.Sprintf("k/%06d", i)), Flags: node.FlagTombstone}
+	}
+	r1 := cowTestPublish(t, w, tombs)
+	defer func() {
+		if r1 != nil {
+			cowTestRelease(r1)
+		}
+	}()
+	if !r1.hasTombstones {
+		t.Fatal("expected hasTombstones=true after publishing tombstones")
+	}
+
+	// Fork writer and insert 64 replacement keys with KnownBrandNewKeys=true.
+	forked, err := ForkCOWWriter(r1)
+	if err != nil {
+		t.Fatalf("ForkCOWWriter: %v", err)
+	}
+	defer cowTestClose(forked)
+
+	replacements := make([]COWMutation, 64)
+	for i := range replacements {
+		replacements[i] = COWMutation{
+			Key:   []byte(fmt.Sprintf("k/%06d", i)),
+			Value: []byte(fmt.Sprintf("v-%03d", i)),
+			Flags: node.FlagInline,
+		}
+	}
+	prep, err := forked.Prepare(replacements, COWPrepareOptions{KnownBrandNewKeys: true})
+	if err != nil {
+		t.Fatalf("Prepare replacement inserts: %v", err)
+	}
+	r2 := prep.Publish()
+	defer cowTestRelease(r2)
+
+	// Len must remain 600 (64 tombstones replaced in-place, 0 brand-new keys added).
+	if r2.Len() != 600 {
+		t.Fatalf("Len after tombstone replacement=%d, want 600", r2.Len())
+	}
+	scanned := 0
+	live := 0
+	r2.ScanOwned(func(rec COWRecord) bool {
+		scanned++
+		if rec.Flags&node.FlagTombstone == 0 {
+			live++
+		}
+		return true
+	})
+	if scanned != 600 || live != 64 {
+		t.Fatalf("ScanOwned scanned=%d live=%d, want scanned=600 live=64", scanned, live)
+	}
+}

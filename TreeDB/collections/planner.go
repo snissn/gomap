@@ -450,6 +450,7 @@ type indexEncodeArena struct {
 	scratch       []byte
 	states        [][][]byte
 	valueRefs     [][]byte
+	admitBuf      func(minNeed int) error
 	tplRootPlan   templateV1RootIndexPlan
 	bsonFieldPlan bsonTopLevelFieldPlan
 }

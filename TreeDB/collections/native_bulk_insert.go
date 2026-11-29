@@ -381,22 +381,22 @@ func prepareNativeBulkInsertPreimage(m *NativeJSONManager, name string, ids, doc
 			states:    make([][][]byte, 0, stateCount),
 			valueRefs: make([][]byte, 0, stateCount),
 		}
+		if simpleBSON {
+			encoder.admitBuf = func(minNeed int) error {
+				if minNeed <= cap(encoder.buf)-len(encoder.buf) {
+					return nil
+				}
+				chunkCap := max(minNeed*16, 256<<10)
+				if err := admitTemp(memtable.COWAllocationCharge(uint64(chunkCap))); err != nil {
+					return err
+				}
+				encoder.buf = make([]byte, 0, chunkCap)
+				return nil
+			}
+		}
 		var dummyStats CollectionUpdateStats
 		for i := 0; i < n; i++ {
 			doc := changed[i].document
-			if simpleBSON {
-				// Ensure the current arena chunk has space for this document's worst-case
-				// encoded output so append never triggers an unadmitted reallocation.
-				perIdxNeed := max(2*len(doc)+16, 6+(bsonIndexKeyNumericV2MaxDigits+1)/2)
-				need := len(runtimes) * perIdxNeed
-				if need > cap(encoder.buf)-len(encoder.buf) {
-					chunkCap := max(need, 64<<10)
-					if err = admitTemp(memtable.COWAllocationCharge(uint64(chunkCap))); err != nil {
-						return nil, err
-					}
-					encoder.buf = make([]byte, 0, chunkCap)
-				}
-			}
 			state, err := orderedIndexStateForDocumentWithArena(doc, runtimes, planner.options, &encoder)
 			if err != nil {
 				return nil, err
@@ -406,7 +406,7 @@ func prepareNativeBulkInsertPreimage(m *NativeJSONManager, name string, ids, doc
 		}
 	}
 
-	planCharge, stateEntries, roots, err := nativeJSONFinalPlanCharge(name, planner.options, runtimes, changed)
+	planCharge, stateEntries, roots, err := nativeJSONFinalPlanChargeWithUniqueMapPolicy(name, planner.options, runtimes, changed, false)
 	if err != nil {
 		return nil, err
 	}
@@ -812,13 +812,14 @@ func (t *NativeJSONTxn) attachNativeBulkInsertPreimage(pre *nativeBulkInsertPrei
 	}
 
 	g.plan = &nativeJSONLogicalInsert{
-		name:          g.name,
-		incarnation:   g.incarnation,
-		bootstrap:     t.imported,
-		custody:       t.custody,
-		primaryPolicy: pre.primaryPolicy,
-		mutations:     pre.primary,
-		additional:    pre.additional,
+		name:              g.name,
+		knownBrandNewKeys: true,
+		incarnation:       g.incarnation,
+		bootstrap:         t.imported,
+		custody:           t.custody,
+		primaryPolicy:     pre.primaryPolicy,
+		mutations:         pre.primary,
+		additional:        pre.additional,
 	}
 	g.effects = pre.effects
 	if err := t.appendNativeMember(g, commitlog.CommandKindCollectionInsertBatchByID, commitlog.PayloadFormatCollectionInsertBatchByIDV1, pre.payload); err != nil {

@@ -98,6 +98,7 @@ type COWWriter struct {
 	deltaAdded    int
 	privateMaxKey string
 	hasPrivateMax bool
+	hasTombstones bool
 	generation    *cowGeneration
 	pending       *COWPrepared
 	maxEntries    int
@@ -160,7 +161,7 @@ func ForkCOWWriter(root *COWRoot) (*COWWriter, error) {
 	g.activeWriters++
 	b.updateFastHeadroomLocked()
 	b.mu.Unlock()
-	w := &COWWriter{private: root.tree.ForkImmutable().SealOwned(), delta: root.delta, l1: root.l1, bulk: root.bulk, deltaAdded: root.deltaAdded, generation: g, maxEntries: root.Len()}
+	w := &COWWriter{private: root.tree.ForkImmutable().SealOwned(), delta: root.delta, l1: root.l1, bulk: root.bulk, deltaAdded: root.deltaAdded, hasTombstones: root.hasTombstones, generation: g, maxEntries: root.Len()}
 	w.privateMaxKey, _, w.hasPrivateMax = w.private.Max()
 	if root.ordered != nil {
 		w.ordered = root.ordered.fork()
@@ -256,6 +257,11 @@ func (w *COWWriter) BindReservedEmptyRoot(id COWResourceID, release func()) (*CO
 type COWPrepareOptions struct {
 	ResourceSlots             int
 	ResourceBytes, ExtraBytes uint64
+	// KnownBrandNewKeys asserts that none of the keys in entries exist in the
+	// writer's older runs or private tree. Only callers that have already
+	// proven key non-existence (e.g. pure-insert batches after primary _id
+	// precheck) may set this.
+	KnownBrandNewKeys bool
 }
 
 type COWCharge struct {
@@ -1027,6 +1033,7 @@ type COWPrepared struct {
 	deltaAdded        int
 	privateMaxKey     string
 	hasPrivateMax     bool
+	hasTombstones     bool
 	root              *COWRoot
 	charge            COWCharge
 	ids               []COWResourceID
@@ -1104,6 +1111,12 @@ func (w *COWWriter) PrepareInto(dst *COWPrepared, entries []COWMutation, opts CO
 // with Prepare.
 func (w *COWWriter) PrepareNativeProjected(entries []COWMutation) (*COWPrepared, error) {
 	return w.prepare(nil, entries, COWPrepareOptions{}, true)
+}
+
+// PrepareNativeProjectedWithOptions is like PrepareNativeProjected with
+// caller-supplied prepare options (such as KnownBrandNewKeys).
+func (w *COWWriter) PrepareNativeProjectedWithOptions(entries []COWMutation, opts COWPrepareOptions) (*COWPrepared, error) {
+	return w.prepare(nil, entries, opts, true)
 }
 
 func (w *COWWriter) prepare(dst *COWPrepared, entries []COWMutation, opts COWPrepareOptions, observeProjected bool) (*COWPrepared, error) {
@@ -1300,7 +1313,7 @@ func (w *COWWriter) prepare(dst *COWPrepared, entries []COWMutation, opts COWPre
 		p.logicalBytes, p.logicalOverflow = logicalDelta.bytes, logicalDelta.overflow
 		p.root = &COWRoot{tree: p.private, delta: p.delta, l1: p.l1, bulk: p.bulk, deltaAdded: p.deltaAdded, generation: g}
 	} else if useBulk {
-		nextBulk, bulkAdded, bulkLogical, bulkNodes := cowBulkBuildAppend(w.private, w.privateMaxKey, w.hasPrivateMax, w.bulk, entries, bulkPlan, c.Payload)
+		nextBulk, bulkAdded, bulkLogical, bulkNodes := cowBulkBuildAppend(w.private, w.privateMaxKey, w.hasPrivateMax, w.bulk, entries, bulkPlan, c.Payload, opts.KnownBrandNewKeys && !w.hasTombstones)
 		nextDeltaAdded := w.deltaAdded + bulkAdded
 		if dst != nil {
 			*dst = COWPrepared{
@@ -1412,6 +1425,17 @@ func (w *COWWriter) prepare(dst *COWPrepared, entries []COWMutation, opts COWPre
 			}
 		}
 	}
+	hasTombstones := w.hasTombstones
+	if !hasTombstones {
+		for _, e := range entries {
+			if !e.Remove && e.Flags&node.FlagTombstone != 0 {
+				hasTombstones = true
+				break
+			}
+		}
+	}
+	p.hasTombstones = hasTombstones
+	p.root.hasTombstones = hasTombstones
 	if err := p.reconcileNodes(actualNodes); err != nil {
 		// No resource callback or published source edge exists yet. End every
 		// private postimage alias before returning the original reservation.
@@ -1638,6 +1662,7 @@ func (p *COWPrepared) Publish() *COWRoot {
 	w.deltaAdded = p.deltaAdded
 	w.privateMaxKey = p.privateMaxKey
 	w.hasPrivateMax = p.hasPrivateMax
+	w.hasTombstones = p.hasTombstones
 	if n := p.maxEntries; n > w.maxEntries {
 		w.maxEntries = n
 	}
@@ -1857,14 +1882,15 @@ func (w *COWWriter) Close() COWRetirement {
 // and non-final Release is a single atomic decrement. All fields other than refs
 // are immutable after Publish stores refs=1 until the final Release observes 0.
 type COWRoot struct {
-	tree       *btree.Map[string, cowValue]
-	ordered    *cowOrderedTree
-	delta      []cowDeltaEntry
-	l1         *cowDeltaL1
-	bulk       *cowBulkRuns
-	deltaAdded int
-	generation *cowGeneration
-	refs       atomic.Int64
+	tree          *btree.Map[string, cowValue]
+	ordered       *cowOrderedTree
+	delta         []cowDeltaEntry
+	l1            *cowDeltaL1
+	bulk          *cowBulkRuns
+	deltaAdded    int
+	hasTombstones bool
+	generation    *cowGeneration
+	refs          atomic.Int64
 }
 
 func (r *COWRoot) hasDelta() bool {

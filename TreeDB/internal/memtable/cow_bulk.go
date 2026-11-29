@@ -187,6 +187,7 @@ func cowBulkBuildAppend(
 	entries []COWMutation,
 	plan cowBulkAppendPlan,
 	admittedPayload uint64,
+	knownBrandNewKeys bool,
 ) (*cowBulkRuns, int, cowLogicalDelta, uint64) {
 	var totalKeyBytes, totalValBytes, perValAdmitted, perKeyAdmitted uint64
 	for _, e := range entries {
@@ -241,8 +242,9 @@ func cowBulkBuildAppend(
 	if old != nil {
 		oldRuns = old.runs
 	}
-	disjointStrictlyGreater := (!hasPrivateMax || cowKeyCompare(privateMaxKey, entries[0].Key) < 0) &&
-		(old == nil || cowKeyCompare(old.maxKey, entries[0].Key) < 0)
+	disjointStrictlyGreater := knownBrandNewKeys ||
+		((!hasPrivateMax || cowKeyCompare(privateMaxKey, entries[0].Key) < 0) &&
+			(old == nil || cowKeyCompare(old.maxKey, entries[0].Key) < 0))
 
 	// Pre-filter older runs outside the compacted tail (or all old runs when not
 	// compacting) that overlap [entries[0].Key, entries[last].Key].
