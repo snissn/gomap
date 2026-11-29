@@ -1434,6 +1434,23 @@ func treeDBBenchmarkOptions(cfg config, dir string) (treedb.Options, error) {
 	return opts, nil
 }
 
+func standaloneBackendOptions(cfg config, dir string) treedb.Options {
+	opts := treedb.OptionsForSemantic(cfg.TreeDBProfile, dir)
+	opts.COWMemtableLimits = treedb.StandaloneCOWMemtableLimits()
+	opts.CommandWAL = opts.CommandWAL || cfg.TreeDBCommandWAL
+	opts.IndexOuterLeavesInValueLog = true
+	opts.IndexInternalBaseDelta = false
+	if cfg.TreeDBMemtableMode != "" {
+		opts.MemtableMode = cfg.TreeDBMemtableMode
+	}
+	isBSON := cfg.TreeDBDocumentFormat == collections.DocumentFormatBSON
+	opts.FreshSystemPagerLeaves = isBSON &&
+		(cfg.TreeDBProfile == treedb.ProfileCommandWALRelaxed || cfg.TreeDBProfile == treedb.ProfileNoWALFast)
+	opts.FreshRelaxedStandaloneWALStream = isBSON &&
+		cfg.TreeDBProfile == treedb.ProfileCommandWALRelaxed
+	return opts
+}
+
 func openTreeDBStandaloneBackend(cfg config, dir string) (*treedb.DB, *backenddb.DB, func() error, error) {
 	if err := validateTreeDBOpenMode(cfg); err != nil {
 		return nil, nil, nil, err
@@ -1441,17 +1458,7 @@ func openTreeDBStandaloneBackend(cfg config, dir string) (*treedb.DB, *backenddb
 	if err := validateTreeDBCommandWALProfile(cfg.TreeDBCommandWAL, cfg.TreeDBProfile); err != nil {
 		return nil, nil, nil, err
 	}
-	opts := treedb.OptionsForSemantic(cfg.TreeDBProfile, dir)
-	opts.CommandWAL = opts.CommandWAL || cfg.TreeDBCommandWAL
-	opts.IndexOuterLeavesInValueLog = true
-	opts.IndexInternalBaseDelta = false
-	if cfg.TreeDBMemtableMode != "" {
-		opts.MemtableMode = cfg.TreeDBMemtableMode
-	}
-	freshOrdinaryBSON := cfg.TreeDBDocumentFormat == collections.DocumentFormatBSON &&
-		cfg.TreeDBProfile == treedb.ProfileCommandWALRelaxed
-	opts.FreshSystemPagerLeaves = freshOrdinaryBSON
-	opts.FreshRelaxedStandaloneWALStream = freshOrdinaryBSON
+	opts := standaloneBackendOptions(cfg, dir)
 	database, err := treedb.Open(opts)
 	if err != nil {
 		return nil, nil, nil, err

@@ -81,6 +81,37 @@ func TestParseConfigTreeDBOpenModeValidation(t *testing.T) {
 	})
 }
 
+func TestStandaloneBackendOptionsWiring(t *testing.T) {
+	wantLimits := treedb.StandaloneCOWMemtableLimits()
+	cases := []struct {
+		profile             treedb.Profile
+		format              collections.DocumentFormat
+		wantSystemPagerLeaf bool
+		wantRelaxedWAL      bool
+	}{
+		{profile: treedb.ProfileCommandWALRelaxed, format: collections.DocumentFormatBSON, wantSystemPagerLeaf: true, wantRelaxedWAL: true},
+		{profile: treedb.ProfileNoWALFast, format: collections.DocumentFormatBSON, wantSystemPagerLeaf: true, wantRelaxedWAL: false},
+		{profile: treedb.ProfileCommandWALDurable, format: collections.DocumentFormatBSON, wantSystemPagerLeaf: false, wantRelaxedWAL: false},
+		{profile: treedb.ProfileCommandWALRelaxed, format: collections.DocumentFormatJSON, wantSystemPagerLeaf: false, wantRelaxedWAL: false},
+	}
+	for _, tc := range cases {
+		cfg := config{
+			TreeDBProfile:        tc.profile,
+			TreeDBDocumentFormat: tc.format,
+		}
+		opts := standaloneBackendOptions(cfg, t.TempDir())
+		if opts.COWMemtableLimits != wantLimits {
+			t.Fatalf("%s/%s COWMemtableLimits=%+v, want %+v", tc.profile, tc.format, opts.COWMemtableLimits, wantLimits)
+		}
+		if opts.FreshSystemPagerLeaves != tc.wantSystemPagerLeaf {
+			t.Fatalf("%s/%s FreshSystemPagerLeaves=%v, want %v", tc.profile, tc.format, opts.FreshSystemPagerLeaves, tc.wantSystemPagerLeaf)
+		}
+		if opts.FreshRelaxedStandaloneWALStream != tc.wantRelaxedWAL {
+			t.Fatalf("%s/%s FreshRelaxedStandaloneWALStream=%v, want %v", tc.profile, tc.format, opts.FreshRelaxedStandaloneWALStream, tc.wantRelaxedWAL)
+		}
+	}
+}
+
 func TestRunBenchmarkStandaloneOpenModeSmoke(t *testing.T) {
 	cases := []struct {
 		name        string

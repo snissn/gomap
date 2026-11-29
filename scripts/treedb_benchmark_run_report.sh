@@ -21,9 +21,11 @@ RAW_KEYS="${RAW_KEYS:-}"
 COLLECTION_DOCS="${COLLECTION_DOCS:-}"
 MONGO_DOCS="${MONGO_DOCS:-}"
 COLLECTION_BATCH_SIZE="${COLLECTION_BATCH_SIZE:-16000}"
+COLLECTION_COUNT="${COLLECTION_COUNT:-3}"
 COLLECTION_PROFILES="${COLLECTION_PROFILES:-true}"
 COLLECTION_PROFILE_BENCHTIME="${COLLECTION_PROFILE_BENCHTIME:-}"
 COLLECTION_PROFILE_COUNT="${COLLECTION_PROFILE_COUNT:-1}"
+MONGO_PROFILE_TREEDB="${MONGO_PROFILE_TREEDB:-false}"
 MONGO_BATCH_SIZE="${MONGO_BATCH_SIZE:-2500}"
 INSERT_PRODUCERS="${INSERT_PRODUCERS:-8}"
 MONGO_LOAD_SCALING_DOCS="${MONGO_LOAD_SCALING_DOCS:-}"
@@ -89,6 +91,7 @@ Options:
                          Extra load-only secondary index counts for Mongo full sweep. Default: "4 8 16 32".
   --raw-keys N           Override raw engine key count.
   --collection-docs N    Override collection/SQLite document count.
+  --collection-count N   Number of timed collection benchmark samples (-count). Default: 3.
   --mongo-docs N         Override Mongo-compatible document count.
   --mongo-load-docs N    Override Mongo load-scaling document count. Default: --mongo-docs.
   --mongo-load-batch-size N
@@ -118,6 +121,9 @@ Options:
   --skip-collections     Skip TreeDB collections vs SQLite.
   --skip-collection-profiles
                           Skip pprof capture for TreeDB collections vs SQLite.
+  --profile-mongo        Enable TreeDB pprof capture during Mongo full-sweep/load-mode runs
+                         (off by default to avoid asymmetric SetBlockProfileRate(1) overhead).
+  --skip-mongo-profiles  Disable TreeDB pprof capture during Mongo full-sweep/load-mode runs (default).
   --skip-mongo           Skip all Mongo-compatible sections.
   --skip-load-modes      Skip Mongo client-mode load matrix.
   --include-load-scaling Include Mongo InsertMany producer-scaling sweep.
@@ -129,7 +135,8 @@ Options:
 Environment overrides use the uppercase variable names in the script, including
 RUN_ROOT, TIER, DURABILITY_TIER, COLLECTION_TREEDB_PROFILE, SQLITE_JOURNAL_MODE, SQLITE_SYNCHRONOUS,
 INDEXES_LIST, RAW_KEYS, COLLECTION_DOCS,
-COLLECTION_PROFILES, COLLECTION_PROFILE_BENCHTIME, COLLECTION_PROFILE_COUNT, MONGO_DOCS,
+COLLECTION_COUNT, COLLECTION_PROFILES, COLLECTION_PROFILE_BENCHTIME, COLLECTION_PROFILE_COUNT,
+MONGO_PROFILE_TREEDB, MONGO_DOCS,
 MONGO_LOAD_SCALING_DOCS, MONGO_LOAD_SCALING_BATCH_SIZE, MONGO_LOAD_SCALING_INDEXES_LIST, MONGO_LOAD_PRODUCERS,
 MONGO_MODE, MONGO_URI, MONGO_IMAGE (default: mongo:latest), MONGO_COMPACT, MONGO_WRITE_CONCERN,
 MONGO_TREEDB_PROFILE, MONGO_TREEDB_OPEN_MODE, MONGO_TREEDB_MEMTABLE_MODE, MONGO_READERS, MONGO_WRITERS, TIMEOUT, and TITLE.
@@ -231,6 +238,11 @@ while [[ $# -gt 0 ]]; do
       COLLECTION_DOCS="$2"
       shift 2
       ;;
+    --collection-count)
+      require_value "$1" "${2-}"
+      COLLECTION_COUNT="$2"
+      shift 2
+      ;;
     --mongo-docs)
       require_value "$1" "${2-}"
       MONGO_DOCS="$2"
@@ -320,6 +332,14 @@ while [[ $# -gt 0 ]]; do
       ;;
     --skip-collection-profiles)
       COLLECTION_PROFILES=false
+      shift
+      ;;
+    --profile-mongo)
+      MONGO_PROFILE_TREEDB=true
+      shift
+      ;;
+    --skip-mongo-profiles)
+      MONGO_PROFILE_TREEDB=false
       shift
       ;;
     --skip-mongo)
@@ -462,6 +482,23 @@ if ! bool_true "$SKIP_MONGO" && ! bool_true "$SKIP_LOAD_SCALING" && [[ -z "$MONG
   exit 2
 fi
 
+if ! [[ "$COLLECTION_COUNT" =~ ^[0-9]+$ ]] || (( 10#$COLLECTION_COUNT < 1 )); then
+  echo "invalid --collection-count $COLLECTION_COUNT (want positive integer)" >&2
+  exit 2
+fi
+COLLECTION_COUNT=$((10#$COLLECTION_COUNT))
+if bool_true "$MONGO_PROFILE_TREEDB"; then
+  MONGO_PROFILE_TREEDB=true
+else
+  case "$(printf '%s' "$MONGO_PROFILE_TREEDB" | tr '[:upper:]' '[:lower:]')" in
+    false|0|no|off|"") MONGO_PROFILE_TREEDB=false ;;
+    *)
+      echo "invalid MONGO_PROFILE_TREEDB=$MONGO_PROFILE_TREEDB (want true or false)" >&2
+      exit 2
+      ;;
+  esac
+fi
+
 COLLECTION_TREEDB_PROFILE="${COLLECTION_TREEDB_PROFILE:-command_wal_relaxed}"
 SQLITE_JOURNAL_MODE=$(printf '%s' "${SQLITE_JOURNAL_MODE:-WAL}" | tr '[:lower:]' '[:upper:]')
 SQLITE_SYNCHRONOUS=$(printf '%s' "${SQLITE_SYNCHRONOUS:-NORMAL}" | tr '[:lower:]' '[:upper:]')
@@ -587,9 +624,11 @@ write_metadata() {
     echo "- indexes: $INDEXES_LIST"
     echo "- raw_keys: $RAW_KEYS"
     echo "- collection_docs: $COLLECTION_DOCS"
+    echo "- collection_count: $COLLECTION_COUNT"
     echo "- collection_profiles: $COLLECTION_PROFILES"
     echo "- collection_profile_benchtime: ${COLLECTION_PROFILE_BENCHTIME:-${COLLECTION_BENCHTIME:-${COLLECTION_DOCS}x}}"
     echo "- collection_profile_count: $COLLECTION_PROFILE_COUNT"
+    echo "- mongo_profile_treedb: $MONGO_PROFILE_TREEDB"
     echo "- mongo_docs: $MONGO_DOCS"
     echo "- mongo_load_scaling_docs: $MONGO_LOAD_SCALING_DOCS"
     echo "- mongo_load_scaling_batch_size: $MONGO_LOAD_SCALING_BATCH_SIZE"
@@ -644,8 +683,12 @@ write_metadata() {
       printf ' --durability-tier %q' "$DURABILITY_TIER"
     fi
     printf ' --collection-treedb-profile %q' "$COLLECTION_TREEDB_PROFILE"
+    printf ' --collection-count %q' "$COLLECTION_COUNT"
     printf ' --sqlite-journal-mode %q' "$SQLITE_JOURNAL_MODE"
     printf ' --sqlite-synchronous %q' "$SQLITE_SYNCHRONOUS"
+    if [[ "$MONGO_PROFILE_TREEDB" == "true" ]]; then
+      printf ' --profile-mongo'
+    fi
     if [[ -n "$MONGO_TREEDB_PROFILE" ]]; then
       printf ' --mongo-treedb-profile %q' "$MONGO_TREEDB_PROFILE"
     fi
@@ -721,7 +764,7 @@ run_collections() {
       -sqlite-synchronous "$SQLITE_SYNCHRONOUS" \
       -formats template-v1,bson,json \
       -benchtime "${COLLECTION_BENCHTIME:-${COLLECTION_DOCS}x}" \
-      -count "${COLLECTION_COUNT:-1}" \
+      -count "$COLLECTION_COUNT" \
       ${profile_args[@]+"${profile_args[@]}"}
   done
 }
@@ -765,7 +808,7 @@ run_mongo_full_sweep() {
     MONGO_MAX_POOL_SIZE="$MONGO_MAX_POOL_SIZE" \
     MONGO_MAX_CONNECTING="$MONGO_MAX_CONNECTING" \
     PREBUILD_DOCUMENTS=true \
-    PROFILE_TREEDB=true \
+    PROFILE_TREEDB="$MONGO_PROFILE_TREEDB" \
     ./scripts/mongo_gateway_compare.sh \
       --out "$root" \
       --docs "$MONGO_DOCS" \
@@ -818,7 +861,7 @@ run_mongo_load_modes() {
     CONCURRENT_WRITERS=0 \
     CONCURRENT_WRITER_SWEEP= \
     CONCURRENT_WRITES=0 \
-    PROFILE_TREEDB=true \
+    PROFILE_TREEDB="$MONGO_PROFILE_TREEDB" \
     ./scripts/mongo_gateway_compare.sh \
       --out "$root" \
       --docs "$MONGO_DOCS" \
