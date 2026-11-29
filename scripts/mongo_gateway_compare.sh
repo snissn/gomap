@@ -40,6 +40,8 @@ CONCURRENT_RANGE_READS="${CONCURRENT_RANGE_READS:-}"
 CONCURRENT_RANGE_READS_DIVISOR="${CONCURRENT_RANGE_READS_DIVISOR:-10}"
 CONCURRENT_WRITERS="${CONCURRENT_WRITERS:-0}"
 CONCURRENT_WRITER_SWEEP="${CONCURRENT_WRITER_SWEEP:-}"
+PING_SWEEP="${PING_SWEEP:-}"
+PING_OPS="${PING_OPS:-4000}"
 CONCURRENT_WRITES="${CONCURRENT_WRITES:-}"
 CONCURRENT_WRITES_DIVISOR="${CONCURRENT_WRITES_DIVISOR:-10}"
 MONGO_MODE="${MONGO_MODE:-docker}"
@@ -330,6 +332,16 @@ while [[ $# -gt 0 ]]; do
     --concurrent-writer-sweep)
       require_option_value "$1" "${2-}"
       CONCURRENT_WRITER_SWEEP="$2"
+      shift 2
+      ;;
+    --ping-sweep)
+      require_option_value "$1" "${2-}"
+      PING_SWEEP="$2"
+      shift 2
+      ;;
+    --ping-ops)
+      require_option_value "$1" "${2-}"
+      PING_OPS="$2"
       shift 2
       ;;
     --concurrent-writes)
@@ -804,6 +816,7 @@ run_target() {
     -concurrent-writers "$concurrent_writers" \
     -concurrent-writer-sweep "$CONCURRENT_WRITER_SWEEP" \
     -concurrent-writes "$concurrent_writes" \
+    ${PING_SWEEP:+-ping-sweep "$PING_SWEEP" -ping-ops "$PING_OPS"} \
     -secondary-indexes "$indexes" \
     ${extra_fields_args[@]+"${extra_fields_args[@]}"} \
     -timeout "$TIMEOUT" \
@@ -1279,9 +1292,11 @@ for docs in $DOCS_LIST; do
     saved_reader_sweep="$CONCURRENT_READER_SWEEP"
     saved_range_reader_sweep="$CONCURRENT_RANGE_READER_SWEEP"
     saved_writer_sweep="$CONCURRENT_WRITER_SWEEP"
+    saved_ping_sweep="$PING_SWEEP"
     CONCURRENT_READER_SWEEP=""
     CONCURRENT_RANGE_READER_SWEEP=""
     CONCURRENT_WRITER_SWEEP=""
+    PING_SWEEP=""
     seen_load_only=""
     for indexes in ${LOAD_ONLY_INDEXES_LIST//,/ }; do
       if [[ ! "$indexes" =~ ^[0-9]+$ ]]; then
@@ -1394,6 +1409,7 @@ for docs in $DOCS_LIST; do
     CONCURRENT_READER_SWEEP="$saved_reader_sweep"
     CONCURRENT_RANGE_READER_SWEEP="$saved_range_reader_sweep"
     CONCURRENT_WRITER_SWEEP="$saved_writer_sweep"
+    PING_SWEEP="$saved_ping_sweep"
   fi
 done
 
