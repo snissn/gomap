@@ -40,6 +40,7 @@ MONGO_MAX_POOL_SIZE="${MONGO_MAX_POOL_SIZE:-128}"
 MONGO_MAX_CONNECTING="${MONGO_MAX_CONNECTING:-32}"
 MONGO_READERS="${MONGO_READERS:-1,2,4,8,16,32}"
 MONGO_WRITERS="${MONGO_WRITERS:-}"
+MONGO_PING_SWEEP="${MONGO_PING_SWEEP:-1,2,4,8,16,32,64}"
 MONGO_TREEDB_PROFILE="${MONGO_TREEDB_PROFILE:-}"
 MONGO_TREEDB_OPEN_MODE="${MONGO_TREEDB_OPEN_MODE:-legacy}"
 MONGO_TREEDB_MEMTABLE_MODE="${MONGO_TREEDB_MEMTABLE_MODE:-}"
@@ -363,6 +364,10 @@ while [[ $# -gt 0 ]]; do
       SKIP_SCALING=true
       shift
       ;;
+    --mongo-ping-sweep)
+      MONGO_PING_SWEEP="$2"
+      shift 2
+      ;;
     --help)
       usage
       exit 0
@@ -405,6 +410,9 @@ if [[ -n "$DURABILITY_TIER" ]]; then
       if [[ "$TIER" == "pr" ]]; then
         MONGO_UPDATES="${MONGO_UPDATES:-1000}"
         MONGO_CONCURRENT_WRITES="${MONGO_CONCURRENT_WRITES:-2000}"
+      elif [[ "$TIER" == "large" ]]; then
+        MONGO_UPDATES="${MONGO_UPDATES:-1000}"
+        MONGO_CONCURRENT_WRITES="${MONGO_CONCURRENT_WRITES:-4000}"
       fi
       MONGO_WRITERS="${MONGO_WRITERS:-1,2,4,8,16}"
       MONGO_LOAD_PRODUCERS="${MONGO_LOAD_PRODUCERS:-1,2,4,8,16}"
@@ -656,6 +664,7 @@ write_metadata() {
     echo "- timeout: $TIMEOUT"
     echo "- mongo_readers: $MONGO_READERS"
     echo "- mongo_writers: $MONGO_WRITERS"
+    echo "- mongo_ping_sweep: ${MONGO_PING_SWEEP:-none}"
     echo "- mongo_max_pool_size: $MONGO_MAX_POOL_SIZE"
     echo "- mongo_max_connecting: $MONGO_MAX_CONNECTING"
     echo "- skip_raw: $SKIP_RAW"
@@ -828,6 +837,7 @@ run_mongo_full_sweep() {
       --concurrent-reads "$MONGO_CONCURRENT_READS" \
       --concurrent-writer-sweep "$MONGO_WRITERS" \
       --concurrent-writes "$MONGO_CONCURRENT_WRITES" \
+      ${MONGO_PING_SWEEP:+--ping-sweep "$MONGO_PING_SWEEP"} \
       --mongo-mode "$MONGO_MODE" \
       --mongo-image "$MONGO_IMAGE" \
       --mongo-compact "$MONGO_COMPACT" \
@@ -865,6 +875,7 @@ run_mongo_load_modes() {
     CONCURRENT_WRITERS=0 \
     CONCURRENT_WRITER_SWEEP= \
     CONCURRENT_WRITES=0 \
+    PING_SWEEP= \
     PROFILE_TREEDB="$MONGO_PROFILE_TREEDB" \
     ./scripts/mongo_gateway_compare.sh \
       --out "$root" \

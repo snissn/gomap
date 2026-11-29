@@ -49,6 +49,8 @@ type benchmarkResult struct {
 	SkippedConcurrentReadKinds []string          `json:"skipped_concurrent_read_kinds,omitempty"`
 	ConcurrentReaderSweep      []int             `json:"concurrent_reader_sweep,omitempty"`
 	ConcurrentWriterSweep      []int             `json:"concurrent_writer_sweep,omitempty"`
+	PingSweep                  []int             `json:"ping_sweep,omitempty"`
+	PingOps                    int               `json:"ping_ops,omitempty"`
 	ConcurrentRangeReaderSweep []int             `json:"concurrent_range_reader_sweep,omitempty"`
 	TreeDBDocumentFormat       string            `json:"treedb_document_format,omitempty"`
 	TreeDBProfile              string            `json:"treedb_profile,omitempty"`
@@ -661,6 +663,7 @@ func renderReport(cfg config, cells []cellComparison, generatedAt time.Time) str
 	b.WriteString("\n")
 	renderMongoRowsTable(&b, cells)
 	b.WriteString("\n")
+	renderPingSweepTable(&b, cells)
 	renderConcurrentReadSweepTable(&b, cells)
 	renderConcurrentRangeReadSweepTable(&b, cells)
 	renderWriterSweepCounterTable(&b, cells)
@@ -1027,17 +1030,76 @@ func renderSettledLoadTable(b *strings.Builder, cells []cellComparison) {
 
 func renderDiskTable(b *strings.Builder, cells []cellComparison) {
 	b.WriteString("## Disk Summary\n\n")
+	b.WriteString("WAL/Journal-excluded data+index storage compares TreeDB `data+index` bytes against MongoDB `dbStats.totalSize`, with total physical `du` reported alongside.\n\n")
+	var postLoadCells, postUpdateCells []cellComparison
+	for _, cell := range cells {
+		if cellHasUpdatePhase(cell) {
+			postUpdateCells = append(postUpdateCells, cell)
+		} else {
+			postLoadCells = append(postLoadCells, cell)
+		}
+	}
+	if len(postLoadCells) > 0 && len(postUpdateCells) > 0 {
+		b.WriteString("### Post-Load Data + Index Storage (WAL/Journal-excluded + du)\n\n")
+		writeDiskTableRows(b, postLoadCells, true)
+		b.WriteString("\n### Post-Update Storage (WAL/Journal-excluded + du)\n\n")
+		writeDiskTableRows(b, postUpdateCells, false)
+		return
+	}
+	writeDiskTableRows(b, cells, len(postUpdateCells) == 0)
+}
+
+func cellHasUpdatePhase(cell cellComparison) bool {
+	for _, p := range cell.TreeDB.Result.Phases {
+		if (p.Name == "id_update_set" || strings.HasPrefix(p.Name, "concurrent_id_update_set_w")) && p.Operations > 0 {
+			return true
+		}
+	}
+	if cell.Mongo != nil {
+		for _, p := range cell.Mongo.Result.Phases {
+			if (p.Name == "id_update_set" || strings.HasPrefix(p.Name, "concurrent_id_update_set_w")) && p.Operations > 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func writeDiskTableRows(b *strings.Builder, cells []cellComparison, postLoad bool) {
 	b.WriteString("| docs | indexes | range index | TreeDB config | MongoDB baseline config | TreeDB snapshot | TreeDB bytes | TreeDB bytes/doc | TreeDB physical du | TreeDB physical bytes/doc | MongoDB dbStats dataSize | MongoDB dbStats totalSize | MongoDB physical du | MongoDB physical bytes/doc | TreeDB / MongoDB dbStats totalSize | TreeDB / MongoDB physical |\n")
 	b.WriteString("| ---: | ---: | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n")
 	for _, cell := range cells {
-		treeBytes, treeSnapshot, treeOK := treeDBBytesSnapshot(cell.TreeDB.Result)
+		var treeBytes int64
+		var treeSnapshot string
+		var treeOK bool
+		if postLoad {
+			treeBytes, treeOK = treeDBAfterLoadDataIndexBytes(cell.TreeDB.Result)
+			if treeOK {
+				treeSnapshot = "load"
+			} else {
+				treeBytes, treeSnapshot, treeOK = treeDBFinalDataIndexBytes(cell.TreeDB.Result)
+			}
+		} else {
+			treeBytes, treeSnapshot, treeOK = treeDBFinalDataIndexBytes(cell.TreeDB.Result)
+		}
 		treePhysical := cell.TreeDB.Row.PhysicalBytes
 		hasMongo := cell.Mongo != nil
 		var mongoData, mongoTotal, mongoPhysical int64
 		var mongoDataOK, mongoTotalOK bool
 		if hasMongo {
-			mongoData, mongoDataOK = mongoDataBytes(cell.Mongo.Result)
-			mongoTotal, mongoTotalOK = mongoDBStatsTotalBytes(cell.Mongo.Result)
+			if postLoad {
+				mongoData, mongoDataOK = mongoDataBytesFromMap(cell.Mongo.Result.MongoDBStatsAfterLoad)
+				if !mongoDataOK {
+					mongoData, mongoDataOK = mongoDataBytes(cell.Mongo.Result)
+				}
+				mongoTotal, mongoTotalOK = mongoDBStatsAfterLoadTotalBytes(cell.Mongo.Result)
+				if !mongoTotalOK {
+					mongoTotal, mongoTotalOK = mongoDBStatsTotalBytes(cell.Mongo.Result)
+				}
+			} else {
+				mongoData, mongoDataOK = mongoDataBytes(cell.Mongo.Result)
+				mongoTotal, mongoTotalOK = mongoDBStatsTotalBytes(cell.Mongo.Result)
+			}
 			mongoPhysical = cell.Mongo.Row.PhysicalBytes
 		}
 		fmt.Fprintf(b, "| %d | %d | %t | `%s` | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |\n",
@@ -1059,6 +1121,89 @@ func renderDiskTable(b *strings.Builder, cells []cellComparison) {
 			formatRatio(safeRatio(float64(treePhysical), float64(mongoPhysical))),
 		)
 	}
+}
+
+func renderPingSweepTable(b *strings.Builder, cells []cellComparison) {
+	rows := pingSweepComparisons(cells)
+	if len(rows) == 0 {
+		return
+	}
+	b.WriteString("## Concurrent Ping Control Sweep\n\n")
+	b.WriteString("These rows group `concurrent_ping_cN` phases as a lightweight control-plane concurrency sweep measuring client-server coordination overhead.\n\n")
+	b.WriteString("| docs | indexes | TreeDB config | MongoDB baseline config | clients | TreeDB ops/sec | MongoDB ops/sec | TreeDB / MongoDB | TreeDB p50 us | TreeDB p95 us | MongoDB p50 us | MongoDB p95 us |\n")
+	b.WriteString("| ---: | ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n")
+	for _, cmp := range rows {
+		clients, _ := concurrentPingClients(cmp.Name)
+		fmt.Fprintf(b, "| %d | %d | `%s` | %s | %d | %s | %s | %s | %s | %s | %s | %s |\n",
+			cmp.Cell.Documents,
+			cmp.Cell.SecondaryIndexes,
+			cmp.Cell.TreeDBConfig,
+			formatConfig(cmp.MongoConfig),
+			clients,
+			formatPhaseOps(cmp.HasTreeDB, cmp.TreeDBPhase.OpsPerSecond),
+			formatPhaseOps(cmp.HasMongo, cmp.MongoPhase.OpsPerSecond),
+			formatRatio(cmp.Ratio),
+			formatPhaseLatency(cmp.HasTreeDB, cmp.TreeDBPhase.LatencyMicros.P50),
+			formatPhaseLatency(cmp.HasTreeDB, cmp.TreeDBPhase.LatencyMicros.P95),
+			formatPhaseLatency(cmp.HasMongo, cmp.MongoPhase.LatencyMicros.P50),
+			formatPhaseLatency(cmp.HasMongo, cmp.MongoPhase.LatencyMicros.P95),
+		)
+	}
+	b.WriteString("\n")
+}
+
+func pingSweepComparisons(cells []cellComparison) []phaseComparison {
+	var out []phaseComparison
+	for _, cell := range cells {
+		var mongoPhases []phaseResult
+		mongoPhaseMap := map[string]phaseResult{}
+		mongoConfig := ""
+		if cell.Mongo != nil {
+			mongoPhases = cell.Mongo.Result.Phases
+			mongoPhaseMap = cell.Mongo.PhaseMap
+			mongoConfig = cell.Mongo.Row.Config
+		}
+		var cellRows []phaseComparison
+		for _, name := range phaseNames(cell.TreeDB.Result.Phases, mongoPhases) {
+			if _, ok := concurrentPingClients(name); !ok {
+				continue
+			}
+			treePhase, hasTree := cell.TreeDB.PhaseMap[name]
+			mongoPhase, hasMongo := mongoPhaseMap[name]
+			var ratio float64
+			if hasTree && hasMongo {
+				ratio = safeRatio(treePhase.OpsPerSecond, mongoPhase.OpsPerSecond)
+			}
+			cellRows = append(cellRows, phaseComparison{
+				Cell:        cell.Key,
+				MongoConfig: mongoConfig,
+				Name:        name,
+				TreeDBPhase: treePhase,
+				HasTreeDB:   hasTree,
+				MongoPhase:  mongoPhase,
+				HasMongo:    hasMongo,
+				Ratio:       ratio,
+			})
+		}
+		sort.Slice(cellRows, func(i, j int) bool {
+			ci, _ := concurrentPingClients(cellRows[i].Name)
+			cj, _ := concurrentPingClients(cellRows[j].Name)
+			return ci < cj
+		})
+		out = append(out, cellRows...)
+	}
+	return out
+}
+
+func concurrentPingClients(phase string) (int, bool) {
+	if !strings.HasPrefix(phase, "concurrent_ping_c") {
+		return 0, false
+	}
+	n, err := strconv.Atoi(strings.TrimPrefix(phase, "concurrent_ping_c"))
+	if err != nil || n <= 0 {
+		return 0, false
+	}
+	return n, true
 }
 
 func renderConcurrentReadSweepTable(b *strings.Builder, cells []cellComparison) {
@@ -1623,6 +1768,9 @@ func writeSummaryTSV(path string, cells []cellComparison) error {
 		"treedb_to_mongo_settled_ops_ratio",
 		"treedb_settled_checkpoint_ms",
 		"mongo_settled_checkpoint_ms",
+		"treedb_disk_data_index_bytes",
+		"treedb_disk_after_load_bytes",
+		"mongo_dbstats_after_load_total_size_bytes",
 	}
 	if err := writer.Write(header); err != nil {
 		return err
@@ -1673,6 +1821,18 @@ func writeSummaryTSV(path string, cells []cellComparison) error {
 		}
 		row = append(row, summaryLoadMetadataFields(cmp, cell)...)
 		row = append(row, summarySettledLoadFields(cmp)...)
+		treeDataIndex, _, treeDataIndexOK := treeDBFinalDataIndexBytes(cell.TreeDB.Result)
+		treeAfterLoad, treeAfterLoadOK := treeDBAfterLoadDataIndexBytes(cell.TreeDB.Result)
+		var mongoAfterLoad int64
+		var mongoAfterLoadOK bool
+		if hasMongo {
+			mongoAfterLoad, mongoAfterLoadOK = mongoDBStatsAfterLoadTotalBytes(cell.Mongo.Result)
+		}
+		row = append(row,
+			formatRawInt(treeDataIndexOK, treeDataIndex),
+			formatRawInt(treeAfterLoadOK, treeAfterLoad),
+			formatRawInt(mongoAfterLoadOK, mongoAfterLoad),
+		)
 		if err := writer.Write(row); err != nil {
 			return err
 		}
@@ -1759,29 +1919,110 @@ func treeDBBytesSnapshot(result benchmarkResult) (int64, string, bool) {
 	return 0, "n/a", false
 }
 
-func mongoDataBytes(result benchmarkResult) (int64, bool) {
-	if result.MongoDBStatsFinal == nil {
+func isTreeDBWALPath(rel string) bool {
+	lower := strings.ToLower(filepath.ToSlash(rel))
+	if strings.Contains(lower, "vlog") {
+		return false
+	}
+	segs := strings.Split(lower, "/")
+	base := segs[len(segs)-1]
+	if strings.HasPrefix(base, "commit-") || strings.HasPrefix(base, "wal-") || strings.HasPrefix(base, "command_wal") || strings.HasPrefix(base, "command-wal") {
+		return true
+	}
+	for _, seg := range segs {
+		if seg == "wal" || seg == "command_wal" || seg == "command-wal" || seg == "cmdwal" {
+			return true
+		}
+	}
+	return false
+}
+
+func treeDBDataIndexBytes(snap *diskSnapshot) int64 {
+	if snap == nil {
+		return 0
+	}
+	if len(snap.Paths) == 0 {
+		return snap.TotalBytes
+	}
+	// DiskSnapshot.Paths contains both leaf files and ancestor directory
+	// aggregates. Exclude ancestor directory keys so nested files are not
+	// double-counted and WAL bytes in directory totals are not re-included.
+	ancestors := make(map[string]struct{}, len(snap.Paths))
+	for rel := range snap.Paths {
+		norm := strings.TrimSuffix(filepath.ToSlash(rel), "/")
+		for idx := strings.LastIndex(norm, "/"); idx > 0; idx = strings.LastIndex(norm[:idx], "/") {
+			ancestors[norm[:idx]] = struct{}{}
+		}
+	}
+	var sum int64
+	for rel, size := range snap.Paths {
+		norm := strings.TrimSuffix(filepath.ToSlash(rel), "/")
+		if _, isDir := ancestors[norm]; isDir {
+			continue
+		}
+		if isTreeDBWALPath(norm) {
+			continue
+		}
+		sum += size
+	}
+	return sum
+}
+
+func treeDBAfterLoadDataIndexBytes(result benchmarkResult) (int64, bool) {
+	if result.TreeDBDiskAfterLoad == nil {
 		return 0, false
 	}
-	if value, ok := numberField(result.MongoDBStatsFinal, "dataSize"); ok {
+	return treeDBDataIndexBytes(result.TreeDBDiskAfterLoad), true
+}
+
+func treeDBFinalDataIndexBytes(result benchmarkResult) (int64, string, bool) {
+	if result.TreeDBDiskAfterMaintenance != nil {
+		return treeDBDataIndexBytes(result.TreeDBDiskAfterMaintenance), "maintenance", true
+	}
+	if result.TreeDBDiskAfterCheckpoint != nil {
+		return treeDBDataIndexBytes(result.TreeDBDiskAfterCheckpoint), "checkpoint", true
+	}
+	if result.TreeDBDiskAfterLoad != nil {
+		return treeDBDataIndexBytes(result.TreeDBDiskAfterLoad), "load", true
+	}
+	return 0, "n/a", false
+}
+
+func mongoDataBytesFromMap(stats map[string]any) (int64, bool) {
+	if stats == nil {
+		return 0, false
+	}
+	if value, ok := numberField(stats, "dataSize"); ok {
 		return int64(math.Round(value)), true
 	}
 	return 0, false
 }
 
-func mongoDBStatsTotalBytes(result benchmarkResult) (int64, bool) {
-	if result.MongoDBStatsFinal == nil {
+func mongoDataBytes(result benchmarkResult) (int64, bool) {
+	return mongoDataBytesFromMap(result.MongoDBStatsFinal)
+}
+
+func mongoDBStatsTotalBytesFromMap(stats map[string]any) (int64, bool) {
+	if stats == nil {
 		return 0, false
 	}
-	if value, ok := numberField(result.MongoDBStatsFinal, "totalSize"); ok {
+	if value, ok := numberField(stats, "totalSize"); ok {
 		return int64(math.Round(value)), true
 	}
-	storage, hasStorage := numberField(result.MongoDBStatsFinal, "storageSize")
-	index, hasIndex := numberField(result.MongoDBStatsFinal, "indexSize")
+	storage, hasStorage := numberField(stats, "storageSize")
+	index, hasIndex := numberField(stats, "indexSize")
 	if hasStorage || hasIndex {
 		return int64(math.Round(storage + index)), true
 	}
 	return 0, false
+}
+
+func mongoDBStatsTotalBytes(result benchmarkResult) (int64, bool) {
+	return mongoDBStatsTotalBytesFromMap(result.MongoDBStatsFinal)
+}
+
+func mongoDBStatsAfterLoadTotalBytes(result benchmarkResult) (int64, bool) {
+	return mongoDBStatsTotalBytesFromMap(result.MongoDBStatsAfterLoad)
 }
 
 func numberField(values map[string]any, name string) (float64, bool) {

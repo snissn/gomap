@@ -92,6 +92,8 @@ type config struct {
 	ConcurrentWriters                             int
 	ConcurrentWriterSweep                         []int
 	ConcurrentWrites                              int
+	PingSweep                                     []int
+	PingOps                                       int
 	DocumentShape                                 string
 	PointReadProjection                           string
 	UpdateIndexedField                            bool
@@ -166,6 +168,8 @@ type benchmarkResult struct {
 	ConcurrentWriters              int                      `json:"concurrent_writers,omitempty"`
 	ConcurrentWriterSweep          []int                    `json:"concurrent_writer_sweep,omitempty"`
 	ConcurrentWrites               int                      `json:"concurrent_writes,omitempty"`
+	PingSweep                      []int                    `json:"ping_sweep,omitempty"`
+	PingOps                        int                      `json:"ping_ops,omitempty"`
 	DocumentShape                  string                   `json:"document_shape,omitempty"`
 	PointReadProjection            string                   `json:"point_read_projection,omitempty"`
 
@@ -645,6 +649,7 @@ func parseConfig(args []string) (config, error) {
 	var concurrentReadKinds string
 	var concurrentReaderSweep string
 	var concurrentWriterSweep string
+	var pingSweep string
 	fs.StringVar(&concurrentReadKinds, "concurrent-read-kinds", concurrentReadKindID, "comma- or space-separated concurrent read phase kinds: id, email, range, or all")
 	fs.IntVar(&cfg.ConcurrentReaders, "concurrent-readers", 0, "reader goroutines for the concurrent read phase; 0 disables the phase")
 	fs.StringVar(&concurrentReaderSweep, "concurrent-reader-sweep", "", "comma- or space-separated reader counts for concurrent read throughput sweep phases; requires -concurrent-reads and cannot be combined with -concurrent-readers")
@@ -652,6 +657,8 @@ func parseConfig(args []string) (config, error) {
 	fs.IntVar(&cfg.ConcurrentWriters, "concurrent-writers", 0, "writer goroutines for the concurrent _id update phase; 0 disables the phase")
 	fs.StringVar(&concurrentWriterSweep, "concurrent-writer-sweep", "", "comma- or space-separated writer counts for concurrent _id update throughput sweep phases; requires -concurrent-writes and cannot be combined with -concurrent-writers")
 	fs.IntVar(&cfg.ConcurrentWrites, "concurrent-writes", 0, "total update operations for the concurrent write phase")
+	fs.StringVar(&pingSweep, "ping-sweep", "", "comma- or space-separated client counts for concurrent ping control sweep phases (e.g. 1,2,4,8,16,32,64)")
+	fs.IntVar(&cfg.PingOps, "ping-ops", 4000, "total ping operations per client count in -ping-sweep")
 	fs.StringVar(&cfg.DocumentShape, "document-shape", cfg.DocumentShape, "benchmark document shape: gateway or ycsb")
 	fs.StringVar(&cfg.PointReadProjection, "point-read-projection", cfg.PointReadProjection, "point-read projection shape: full or ycsb")
 	fs.BoolVar(&cfg.UpdateIndexedField, "update-indexed-field", false, "include the city field in update phases; requires -secondary-indexes >= 2 so the city index exists")
@@ -851,6 +858,17 @@ func parseConfig(args []string) (config, error) {
 		return config{}, err
 	}
 	cfg.ConcurrentWriterSweep = concurrentWriterSweepValues
+	pingSweepValues, err := parsePositiveIntList(pingSweep, "ping-sweep")
+	if err != nil {
+		return config{}, err
+	}
+	cfg.PingSweep = pingSweepValues
+	if cfg.PingOps < 0 {
+		return config{}, errors.New("ping-ops cannot be negative")
+	}
+	if len(cfg.PingSweep) > 0 && cfg.PingOps == 0 {
+		return config{}, errors.New("ping-sweep requires ping-ops > 0")
+	}
 	if cfg.ConcurrentReaders < 0 || cfg.ConcurrentRangeReaders < 0 || cfg.ConcurrentWriters < 0 {
 		return config{}, errors.New("concurrency values cannot be negative")
 	}
@@ -2004,19 +2022,68 @@ func mongoClientOptions(uri string, cfg config, poolStats *mongoPoolStats) *opti
 			opts.SetWriteConcern(wc)
 		}
 	}
-	if cfg.MongoMaxPoolSize > 0 {
-		opts.SetMaxPoolSize(uint64(cfg.MongoMaxPoolSize))
+	maxPoolSize := cfg.MongoMaxPoolSize
+	maxConnecting := cfg.MongoMaxConnecting
+	if len(cfg.PingSweep) > 0 {
+		if maxPoolSize < 128 {
+			maxPoolSize = 128
+		}
+		if maxConnecting < 64 {
+			maxConnecting = 64
+		}
+	}
+	if maxPoolSize > 0 {
+		opts.SetMaxPoolSize(uint64(maxPoolSize))
 	}
 	if cfg.MongoMinPoolSize > 0 {
 		opts.SetMinPoolSize(uint64(cfg.MongoMinPoolSize))
 	}
-	if cfg.MongoMaxConnecting > 0 {
-		opts.SetMaxConnecting(uint64(cfg.MongoMaxConnecting))
+	if maxConnecting > 0 {
+		opts.SetMaxConnecting(uint64(maxConnecting))
 	}
 	if poolStats != nil {
 		opts.SetPoolMonitor(poolStats.Monitor())
 	}
 	return opts
+}
+
+func pingOpsForResult(cfg config) int {
+	if len(cfg.PingSweep) == 0 {
+		return 0
+	}
+	return cfg.PingOps
+}
+
+func prewarmMongoPool(ctx context.Context, db *mongo.Database, clients int) error {
+	if clients <= 0 {
+		return nil
+	}
+	if clients > 64 {
+		clients = 64
+	}
+	pingCmd := bson.D{{Key: "ping", Value: int32(1)}}
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	errCh := make(chan error, clients)
+	for i := 0; i < clients; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			if err := db.RunCommand(ctx, pingCmd).Err(); err != nil {
+				errCh <- err
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func redactMongoURI(rawURI string) string {
@@ -2081,6 +2148,8 @@ func runBenchmark(ctx context.Context, cfg config, target *benchTarget, profiler
 		ConcurrentWriters:          cfg.ConcurrentWriters,
 		ConcurrentWriterSweep:      append([]int(nil), cfg.ConcurrentWriterSweep...),
 		ConcurrentWrites:           cfg.ConcurrentWrites,
+		PingSweep:                  append([]int(nil), cfg.PingSweep...),
+		PingOps:                    pingOpsForResult(cfg),
 		DocumentShape:              cfg.DocumentShape,
 		PointReadProjection:        cfg.PointReadProjection,
 		UpdateIndexedField:         cfg.UpdateIndexedField,
@@ -2127,6 +2196,33 @@ func runBenchmark(ctx context.Context, cfg config, target *benchTarget, profiler
 	}
 	if err := recordEffectiveTreeDBCollectionOptions(result, cfg, target); err != nil {
 		return nil, err
+	}
+	if len(cfg.PingSweep) > 0 {
+		maxPingClients := 0
+		for _, c := range cfg.PingSweep {
+			if c > maxPingClients {
+				maxPingClients = c
+			}
+		}
+		if err := prewarmMongoPool(ctx, db, maxPingClients); err != nil {
+			return nil, fmt.Errorf("prewarm mongo pool for ping sweep: %w", err)
+		}
+		pingCmd := bson.D{{Key: "ping", Value: int32(1)}}
+		for _, clients := range cfg.PingSweep {
+			phaseName := fmt.Sprintf("concurrent_ping_c%d", clients)
+			pingPhase, err := measureTreeDBProfiledPhase(target, profiler, phaseName, cfg.PingOps, func(sample func(time.Duration)) error {
+				return runConcurrentOperations(ctx, clients, cfg.PingOps, func(int) error {
+					begin := time.Now()
+					err := db.RunCommand(ctx, pingCmd).Err()
+					sample(time.Since(begin))
+					return err
+				})
+			})
+			if err != nil {
+				return nil, err
+			}
+			result.Phases = append(result.Phases, pingPhase)
+		}
 	}
 	var updatedCityValues []string
 	updatedCityValuesForUpdate := func() []string {
@@ -3504,7 +3600,8 @@ func isReadOnlyBenchmarkPhase(name string) bool {
 	return strings.HasPrefix(name, "age_range_") ||
 		strings.HasPrefix(name, "concurrent_id_find_one_") ||
 		strings.HasPrefix(name, "concurrent_email_find_one_") ||
-		strings.HasPrefix(name, "concurrent_age_range_")
+		strings.HasPrefix(name, "concurrent_age_range_") ||
+		strings.HasPrefix(name, "concurrent_ping_")
 }
 
 func settleLoadPhaseAfterRun(ctx context.Context, cfg config, target *benchTarget, loadPhase *phaseResult, drainIncluded bool) error {
@@ -4092,12 +4189,15 @@ func createIndexes(ctx context.Context, db *mongo.Database, coll *mongo.Collecti
 	if treedbTarget {
 		indexDocs := treedbCreateIndexDocs(secondaryIndexes, rangeIndex)
 		if len(indexDocs) == 0 {
-			return nil
+			return db.CreateCollection(ctx, coll.Name())
 		}
 		return db.RunCommand(ctx, bson.D{
 			{Key: "createIndexes", Value: coll.Name()},
 			{Key: "indexes", Value: indexDocs},
 		}).Err()
+	}
+	if secondaryIndexes <= 0 && !rangeIndex {
+		return db.CreateCollection(ctx, coll.Name())
 	}
 	if secondaryIndexes >= 1 {
 		if _, err := coll.Indexes().CreateOne(ctx, mongo.IndexModel{
