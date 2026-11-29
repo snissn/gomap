@@ -989,9 +989,21 @@ func renderSettledLoadTable(b *strings.Builder, cells []cellComparison) {
 	if len(rows) == 0 {
 		return
 	}
+	treeDrainIncluded := false
+	for _, cmp := range rows {
+		if cmp.HasTreeDB && cmp.TreeDBPhase.TreeDBMetrics["settled_drain_included"] == 1 {
+			treeDrainIncluded = true
+			break
+		}
+	}
 	b.WriteString("## Settled Load (Checkpoint / fsync) Summary\n\n")
-	b.WriteString("Primary `load_insert_many` compares symmetric foreground client acknowledgements. Settled load includes post-load `TreeDB Checkpoint()` and `MongoDB admin fsync:1`.\n\n")
-	b.WriteString("| docs | indexes | TreeDB config | MongoDB baseline config | TreeDB fg ops/sec | TreeDB settled ops/sec | TreeDB checkpoint ms | MongoDB fg ops/sec | MongoDB settled ops/sec | MongoDB fsync ms | TreeDB / MongoDB fg | TreeDB / MongoDB settled |\n")
+	if treeDrainIncluded {
+		b.WriteString("Primary `load_insert_many` uses each run's configured primary timing boundary (`-treedb-phase-checkpoint` includes `Checkpoint()` in TreeDB primary ops/sec). Settled load includes post-load `TreeDB Checkpoint()` and `MongoDB admin fsync:1`.\n\n")
+		b.WriteString("| docs | indexes | TreeDB config | MongoDB baseline config | TreeDB primary ops/sec | TreeDB settled ops/sec | TreeDB checkpoint ms | MongoDB fg ops/sec | MongoDB settled ops/sec | MongoDB fsync ms | TreeDB / MongoDB primary | TreeDB / MongoDB settled |\n")
+	} else {
+		b.WriteString("Primary `load_insert_many` compares symmetric foreground client acknowledgements. Settled load includes post-load `TreeDB Checkpoint()` and `MongoDB admin fsync:1`.\n\n")
+		b.WriteString("| docs | indexes | TreeDB config | MongoDB baseline config | TreeDB fg ops/sec | TreeDB settled ops/sec | TreeDB checkpoint ms | MongoDB fg ops/sec | MongoDB settled ops/sec | MongoDB fsync ms | TreeDB / MongoDB fg | TreeDB / MongoDB settled |\n")
+	}
 	b.WriteString("| ---: | ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n")
 	for _, cmp := range rows {
 		settledRatio := safeRatio(cmp.TreeDBPhase.SettledOpsPerSecond, cmp.MongoPhase.SettledOpsPerSecond)

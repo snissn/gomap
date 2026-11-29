@@ -908,8 +908,9 @@ synchronous `Checkpoint()` inside every non-read timed phase, or
 `-treedb-read-state unsettled` to leave post-load memtables/write-domain state
 in place for read phases. For `-target mongo`, pass `-mongo-settle-after-load`
 to run `admin` `{fsync: 1}` after `load_insert_many` (outside foreground
-`ops_per_sec`) and record symmetric `settled_checkpoint_duration_ms`,
-`settled_duration_ms`, and `settled_ops_per_sec`.
+`ops_per_sec`, requires cluster `fsync` privilege on the `admin` database) and
+record symmetric `settled_checkpoint_duration_ms`, `settled_duration_ms`, and
+`settled_ops_per_sec`.
 
 For TreeDB, prefer `treedb_disk_after_maintenance.total_bytes` when present, and
 use `treedb_disk_after_checkpoint.total_bytes` for checkpoint-only runs. The

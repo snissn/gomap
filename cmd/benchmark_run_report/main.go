@@ -3305,7 +3305,11 @@ func writeMongoLoadScalingSummaryTable(b *strings.Builder, rows []mongoSummaryRo
 func fullSweepLoadNote(rows []mongoSummaryRow) string {
 	note := "The load chart in this section is the load phase of the broader full sweep, not the pure ingest client-mode matrix. Use it when interpreting the read/range/update sweep as a whole; use the load-only matrix below when comparing client paths."
 	if hasMongoSettledLoadRows(rows) {
-		note += " Primary Insert throughput compares symmetric foreground client acknowledgements (`Checkpoint()` runs after load before read/update phases); Settled insert throughput includes post-load `TreeDB Checkpoint()` and `MongoDB admin fsync:1`."
+		if allMongoSettledRowsExcludeDrain(rows) {
+			note += " Primary Insert throughput compares symmetric foreground client acknowledgements (`Checkpoint()` runs after load before read/update phases); Settled insert throughput includes post-load `TreeDB Checkpoint()` and `MongoDB admin fsync:1`."
+		} else {
+			note += " Primary Insert throughput uses each run's configured primary timing boundary (`-treedb-phase-checkpoint` includes `Checkpoint()` in primary `ops/sec`); Settled insert throughput includes post-load `TreeDB Checkpoint()` and `MongoDB admin fsync:1`."
+		}
 	}
 	if metadata := mongoLoadMetadataText(rows); metadata != "" {
 		note += " " + metadata
@@ -3760,13 +3764,31 @@ func hasMongoSettledLoadRows(rows []mongoSummaryRow) bool {
 	return false
 }
 
+func allMongoSettledRowsExcludeDrain(rows []mongoSummaryRow) bool {
+	for _, row := range rows {
+		if row.Phase != "load_insert_many" || row.TreeDBSettledOpsSec <= 0 {
+			continue
+		}
+		if row.TreeDBSettledCheckpointMS > 0 && math.Abs(row.TreeDBOpsSec-row.TreeDBSettledOpsSec) < 1e-6 {
+			return false
+		}
+	}
+	return true
+}
+
 func mongoRowSettledOps(rows []mongoSummaryRow, side string) []float64 {
 	out := make([]float64, 0, len(rows))
 	for _, row := range rows {
+		var val float64
 		if side == "mongo" {
-			out = append(out, row.MongoSettledOpsSec)
+			val = row.MongoSettledOpsSec
 		} else {
-			out = append(out, row.TreeDBSettledOpsSec)
+			val = row.TreeDBSettledOpsSec
+		}
+		if val <= 0 {
+			out = append(out, math.NaN())
+		} else {
+			out = append(out, val)
 		}
 	}
 	return out

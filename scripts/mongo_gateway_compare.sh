@@ -18,7 +18,7 @@ MONGO_MIN_POOL_SIZE="${MONGO_MIN_POOL_SIZE:-0}"
 MONGO_MAX_CONNECTING="${MONGO_MAX_CONNECTING:-0}"
 PREBUILD_DOCUMENTS="${PREBUILD_DOCUMENTS:-false}"
 MONGO_COMPACT="${MONGO_COMPACT:-}"
-MONGO_SETTLE_AFTER_LOAD="${MONGO_SETTLE_AFTER_LOAD:-true}"
+MONGO_SETTLE_AFTER_LOAD="${MONGO_SETTLE_AFTER_LOAD:-}"
 CLEAN_CELL_DATA_AFTER_MEASURE="${CLEAN_CELL_DATA_AFTER_MEASURE:-false}"
 RANGE_INDEX="${RANGE_INDEX:-false}"
 PROFILE_TREEDB="${PROFILE_TREEDB:-false}"
@@ -100,7 +100,9 @@ Options:
   --mongo-settle-after-load BOOL
                         Run MongoDB admin fsync:1 after load_insert_many (outside
                         foreground load ops/sec) to record settled_ops_per_sec.
-                        Set to true/false, 1/0, or yes/no. Default: true.
+                        Set to true/false, 1/0, or yes/no.
+                        Default: true for docker mode; false for external mode unless explicitly set
+                        (requires MongoDB cluster admin fsync privilege when enabled).
   --clean-cell-data-after-measure BOOL
                         Delete per-cell treedb_data and mongodb_data directories
                         immediately after measuring physical_bytes. Default: false.
@@ -841,6 +843,13 @@ if [[ -z "$MONGO_COMPACT" ]]; then
     MONGO_COMPACT=false
   else
     MONGO_COMPACT=true
+  fi
+fi
+if [[ -z "$MONGO_SETTLE_AFTER_LOAD" ]]; then
+  if [[ "$MONGO_MODE" == "external" ]]; then
+    MONGO_SETTLE_AFTER_LOAD=false
+  else
+    MONGO_SETTLE_AFTER_LOAD=true
   fi
 fi
 if ! is_positive_int "$INSERT_PRODUCERS"; then
