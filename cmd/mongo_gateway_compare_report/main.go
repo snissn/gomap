@@ -1041,12 +1041,12 @@ func renderDiskTable(b *strings.Builder, cells []cellComparison) {
 	}
 	if len(postLoadCells) > 0 && len(postUpdateCells) > 0 {
 		b.WriteString("### Post-Load Data + Index Storage (WAL/Journal-excluded + du)\n\n")
-		writeDiskTableRows(b, postLoadCells)
+		writeDiskTableRows(b, postLoadCells, true)
 		b.WriteString("\n### Post-Update Storage (WAL/Journal-excluded + du)\n\n")
-		writeDiskTableRows(b, postUpdateCells)
+		writeDiskTableRows(b, postUpdateCells, false)
 		return
 	}
-	writeDiskTableRows(b, cells)
+	writeDiskTableRows(b, cells, len(postUpdateCells) == 0)
 }
 
 func cellHasUpdatePhase(cell cellComparison) bool {
@@ -1065,18 +1065,41 @@ func cellHasUpdatePhase(cell cellComparison) bool {
 	return false
 }
 
-func writeDiskTableRows(b *strings.Builder, cells []cellComparison) {
+func writeDiskTableRows(b *strings.Builder, cells []cellComparison, postLoad bool) {
 	b.WriteString("| docs | indexes | range index | TreeDB config | MongoDB baseline config | TreeDB snapshot | TreeDB bytes | TreeDB bytes/doc | TreeDB physical du | TreeDB physical bytes/doc | MongoDB dbStats dataSize | MongoDB dbStats totalSize | MongoDB physical du | MongoDB physical bytes/doc | TreeDB / MongoDB dbStats totalSize | TreeDB / MongoDB physical |\n")
 	b.WriteString("| ---: | ---: | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n")
 	for _, cell := range cells {
-		treeBytes, treeSnapshot, treeOK := treeDBBytesSnapshot(cell.TreeDB.Result)
+		var treeBytes int64
+		var treeSnapshot string
+		var treeOK bool
+		if postLoad {
+			treeBytes, treeOK = treeDBAfterLoadDataIndexBytes(cell.TreeDB.Result)
+			if treeOK {
+				treeSnapshot = "load"
+			} else {
+				treeBytes, treeSnapshot, treeOK = treeDBFinalDataIndexBytes(cell.TreeDB.Result)
+			}
+		} else {
+			treeBytes, treeSnapshot, treeOK = treeDBFinalDataIndexBytes(cell.TreeDB.Result)
+		}
 		treePhysical := cell.TreeDB.Row.PhysicalBytes
 		hasMongo := cell.Mongo != nil
 		var mongoData, mongoTotal, mongoPhysical int64
 		var mongoDataOK, mongoTotalOK bool
 		if hasMongo {
-			mongoData, mongoDataOK = mongoDataBytes(cell.Mongo.Result)
-			mongoTotal, mongoTotalOK = mongoDBStatsTotalBytes(cell.Mongo.Result)
+			if postLoad {
+				mongoData, mongoDataOK = mongoDataBytesFromMap(cell.Mongo.Result.MongoDBStatsAfterLoad)
+				if !mongoDataOK {
+					mongoData, mongoDataOK = mongoDataBytes(cell.Mongo.Result)
+				}
+				mongoTotal, mongoTotalOK = mongoDBStatsAfterLoadTotalBytes(cell.Mongo.Result)
+				if !mongoTotalOK {
+					mongoTotal, mongoTotalOK = mongoDBStatsTotalBytes(cell.Mongo.Result)
+				}
+			} else {
+				mongoData, mongoDataOK = mongoDataBytes(cell.Mongo.Result)
+				mongoTotal, mongoTotalOK = mongoDBStatsTotalBytes(cell.Mongo.Result)
+			}
 			mongoPhysical = cell.Mongo.Row.PhysicalBytes
 		}
 		fmt.Fprintf(b, "| %d | %d | %t | `%s` | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |\n",
@@ -1921,9 +1944,23 @@ func treeDBDataIndexBytes(snap *diskSnapshot) int64 {
 	if len(snap.Paths) == 0 {
 		return snap.TotalBytes
 	}
+	// DiskSnapshot.Paths contains both leaf files and ancestor directory
+	// aggregates. Exclude ancestor directory keys so nested files are not
+	// double-counted and WAL bytes in directory totals are not re-included.
+	ancestors := make(map[string]struct{}, len(snap.Paths))
+	for rel := range snap.Paths {
+		norm := strings.TrimSuffix(filepath.ToSlash(rel), "/")
+		for idx := strings.LastIndex(norm, "/"); idx > 0; idx = strings.LastIndex(norm[:idx], "/") {
+			ancestors[norm[:idx]] = struct{}{}
+		}
+	}
 	var sum int64
 	for rel, size := range snap.Paths {
-		if isTreeDBWALPath(rel) {
+		norm := strings.TrimSuffix(filepath.ToSlash(rel), "/")
+		if _, isDir := ancestors[norm]; isDir {
+			continue
+		}
+		if isTreeDBWALPath(norm) {
 			continue
 		}
 		sum += size
@@ -1951,14 +1988,18 @@ func treeDBFinalDataIndexBytes(result benchmarkResult) (int64, string, bool) {
 	return 0, "n/a", false
 }
 
-func mongoDataBytes(result benchmarkResult) (int64, bool) {
-	if result.MongoDBStatsFinal == nil {
+func mongoDataBytesFromMap(stats map[string]any) (int64, bool) {
+	if stats == nil {
 		return 0, false
 	}
-	if value, ok := numberField(result.MongoDBStatsFinal, "dataSize"); ok {
+	if value, ok := numberField(stats, "dataSize"); ok {
 		return int64(math.Round(value)), true
 	}
 	return 0, false
+}
+
+func mongoDataBytes(result benchmarkResult) (int64, bool) {
+	return mongoDataBytesFromMap(result.MongoDBStatsFinal)
 }
 
 func mongoDBStatsTotalBytesFromMap(stats map[string]any) (int64, bool) {

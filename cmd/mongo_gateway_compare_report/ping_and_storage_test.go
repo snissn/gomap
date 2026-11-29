@@ -81,19 +81,28 @@ func TestTreeDBWALExcludedDataIndexAndDistinctAfterLoadSnapshots(t *testing.T) {
 	afterLoad := &diskSnapshot{
 		TotalBytes: 35_000_000,
 		Paths: map[string]int64{
+			"maindb":                                30_000_000,
 			"maindb/index.db":                       8_000_000,
+			"maindb/value_vlog":                     10_000_000,
 			"maindb/value_vlog/value-l0-000001.log": 10_000_000,
+			"maindb/leaf_vlog":                      2_000_000,
 			"maindb/leaf_vlog/leaf-l0-000001.log":   2_000_000,
+			"maindb/wal":                            10_000_000,
 			"maindb/wal/commit-l0-000001.log":       10_000_000,
+			"command_wal":                           5_000_000,
 			"command_wal/seg-000001.log":            5_000_000,
 		},
 	}
 	afterCheckpoint := &diskSnapshot{
 		TotalBytes: 42_000_000,
 		Paths: map[string]int64{
+			"maindb":                                42_000_000,
 			"maindb/index.db":                       9_000_000,
+			"maindb/value_vlog":                     15_000_000,
 			"maindb/value_vlog/value-l0-000001.log": 15_000_000,
+			"maindb/leaf_vlog":                      3_000_000,
 			"maindb/leaf_vlog/leaf-l0-000001.log":   3_000_000,
+			"maindb/wal":                            15_000_000,
 			"maindb/wal/commit-l0-000002.log":       15_000_000,
 		},
 	}
