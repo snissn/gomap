@@ -1363,6 +1363,17 @@ func (intent *CommandWALIntent) PrecomputePayloadCRC() {
 	intent.inner.hasPayloadCRC = true
 }
 
+// SetPrecomputedPayloadCRC installs an IEEE CRC32 computed off-lock over the
+// intent's immutable trusted payload so serialized WAL append can combine
+// header and payload CRCs in O(1) without recomputing it under lock.
+func (intent *CommandWALIntent) SetPrecomputedPayloadCRC(crc uint32) {
+	if intent == nil || intent.inner.hasPayloadCRC || !intent.inner.trustedPayload || len(intent.inner.payload) < 4096 {
+		return
+	}
+	intent.inner.payloadCRC = crc
+	intent.inner.hasPayloadCRC = true
+}
+
 func (db *DB) NewTrustedCommandWALIntent(kind commitlog.CommandKind, scope commitlog.CommandScope, payloadFormat commitlog.PayloadFormat, payload []byte) (*CommandWALIntent, error) {
 	intent, err := db.NewCommandWALIntent(kind, scope, payloadFormat, payload)
 	if err != nil || intent == nil {

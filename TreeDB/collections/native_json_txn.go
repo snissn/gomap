@@ -55,31 +55,33 @@ type nativeJSONTxnBinding struct {
 	inlineScalarRefs   [4][]byte
 }
 type NativeJSONTxn struct {
-	mu                   sync.Mutex
-	db                   *backenddb.DB
-	core                 backenddb.NativeConditionalTxn
-	bindings             []nativeJSONTxnBinding
-	singleBinding        [1]nativeJSONTxnBinding
-	members              []commitlog.CompositeMutationMember
-	singleMember         [1]commitlog.CompositeMutationMember
-	count                int
-	imported             *nativeEngineVersion
-	dependencies         []txnhistory.Dependency
-	inlineDeps           [8]txnhistory.Dependency
-	inlinePrefetchIDs    [256]byte
-	custody              *nativeMutationCustody
-	rawStaged            bool
-	structuredBSONUpdate bool
-	pooled               bool
-	lease                *memtable.COWExternalLease
-	stageLeases          []*memtable.COWExternalLease
-	singleStageLease     [1]*memtable.COWExternalLease
-	logicalGroup         nativeJSONLogicalGroup
-	preparedPub          backenddb.NativePreparedPublication
-	beforeDurableWait    func()
-	admitStage0          func(uint64) error
-	charge               uint64
-	failure              error
+	mu                       sync.Mutex
+	db                       *backenddb.DB
+	core                     backenddb.NativeConditionalTxn
+	bindings                 []nativeJSONTxnBinding
+	singleBinding            [1]nativeJSONTxnBinding
+	members                  []commitlog.CompositeMutationMember
+	singleMember             [1]commitlog.CompositeMutationMember
+	count                    int
+	imported                 *nativeEngineVersion
+	dependencies             []txnhistory.Dependency
+	inlineDeps               [8]txnhistory.Dependency
+	inlinePrefetchIDs        [256]byte
+	custody                  *nativeMutationCustody
+	rawStaged                bool
+	structuredBSONUpdate     bool
+	pooled                   bool
+	lease                    *memtable.COWExternalLease
+	stageLeases              []*memtable.COWExternalLease
+	singleStageLease         [1]*memtable.COWExternalLease
+	logicalGroup             nativeJSONLogicalGroup
+	preparedPub              backenddb.NativePreparedPublication
+	beforeDurableWait        func()
+	admitStage0              func(uint64) error
+	charge                   uint64
+	precomputedPayloadCRC    uint32
+	hasPrecomputedPayloadCRC bool
+	failure                  error
 }
 
 var nativeJSONTxnPool = sync.Pool{
@@ -888,6 +890,9 @@ func (t *NativeJSONTxn) commitNativePlanWithJournal(sealed bool, apply *nativeCo
 		intent, plan.participants, err = t.nativeTypedUpsertIntents(members[:memberCount], admit)
 	} else {
 		intent, err = t.db.NewTrustedCommandWALIntent(kind, scope, format, payload)
+		if err == nil && intent != nil && t.hasPrecomputedPayloadCRC && memberCount == 1 && !typedMember && !graphSingleton && apply == nil {
+			intent.SetPrecomputedPayloadCRC(t.precomputedPayloadCRC)
+		}
 	}
 	if err != nil {
 		t.custody = nil
@@ -1076,6 +1081,8 @@ func (t *NativeJSONTxn) closeLocked() (error, []*memtable.COWExternalLease, *mem
 	clear(t.inlineDeps[:])
 	t.preparedPub = backenddb.NativePreparedPublication{}
 	t.beforeDurableWait = nil
+	t.precomputedPayloadCRC = 0
+	t.hasPrecomputedPayloadCRC = false
 
 	if t.custody != nil {
 		record := t.custody.ReleaseNativeCustody()

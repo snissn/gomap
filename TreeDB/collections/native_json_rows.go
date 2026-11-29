@@ -1374,6 +1374,10 @@ func (t *NativeJSONTxn) appendNativeMember(g *nativeJSONTxnBinding, kind commitl
 		t.members = next
 	}
 	t.members = append(t.members, commitlog.CompositeMutationMember{Kind: kind, PayloadFormat: format, Incarnation: g.incarnation, Payload: payload})
+	if len(t.members) > 1 {
+		t.precomputedPayloadCRC = 0
+		t.hasPrecomputedPayloadCRC = false
+	}
 	return nil
 }
 func (t *NativeJSONTxn) stageNativeInsert(g *nativeJSONTxnBinding, ids, documents [][]byte) error {

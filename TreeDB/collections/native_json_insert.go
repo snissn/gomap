@@ -657,7 +657,7 @@ func prepareNativeCollectionChanges(base *nativeEngineVersion, changes []nativeJ
 		var preparedErrsInline [8]error
 		var preparedDomains []*nativeDomainState
 		var preparedErrs []error
-		if distinctNames && totalDomainRows >= 4096 {
+		if distinctNames && domainCount >= 2 && totalDomainRows >= 1500 {
 			if domainCount <= len(preparedInline) {
 				preparedDomains = preparedInline[:domainCount]
 				preparedErrs = preparedErrsInline[:domainCount]

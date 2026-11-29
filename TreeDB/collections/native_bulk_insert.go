@@ -45,6 +45,8 @@ type nativeBulkInsertPreimage struct {
 	effects       []txnhistory.Effect
 	dependencies  []txnhistory.Dependency
 	payload       []byte
+	payloadCRC    uint32
+	hasPayloadCRC bool
 	direct        *directBufferedInsertPlan
 	uniqueChecks  []nativeBulkUniqueCheck
 }
@@ -586,21 +588,34 @@ func prepareNativeBulkInsertPreimage(m *NativeJSONManager, name string, ids, doc
 		uniqueEndLens = nil
 	}
 
-	// Admit and encode the canonical Command WAL payload.
-	payloadSize := uint64(10 + len(name))
-	for _, doc := range docs {
-		extra := uint64(8) + uint64(len(doc.ID)) + uint64(len(doc.Document))
-		if extra > ^uint64(0)-payloadSize {
-			return nil, memtable.ErrCOWCapacity
+	// Admit and encode the canonical Command WAL payload only when the Command
+	// WAL is active. In WAL-off profiles (e.g. no_wal_fast), NewCommandWALIntent
+	// discards the payload immediately, so encoding it here would only burn CPU
+	// and COW admission headroom. When enabled, precompute the payload CRC
+	// off-lock here so serialized WAL append skips hashing under lock.
+	var payload []byte
+	var payloadCRC uint32
+	var hasPayloadCRC bool
+	if m.db.CommandWALEnabled() {
+		payloadSize := uint64(10 + len(name))
+		for _, doc := range docs {
+			extra := uint64(8) + uint64(len(doc.ID)) + uint64(len(doc.Document))
+			if extra > ^uint64(0)-payloadSize {
+				return nil, memtable.ErrCOWCapacity
+			}
+			payloadSize += extra
 		}
-		payloadSize += extra
-	}
-	if err = p.admit(memtable.COWAllocationCharge(payloadSize)); err != nil {
-		return nil, err
-	}
-	payload, err := commitlog.EncodeCollectionInsertBatchByIDPayload(name, docs)
-	if err != nil {
-		return nil, err
+		if err = p.admit(memtable.COWAllocationCharge(payloadSize)); err != nil {
+			return nil, err
+		}
+		payload, err = commitlog.EncodeCollectionInsertBatchByIDPayload(name, docs)
+		if err != nil {
+			return nil, err
+		}
+		if len(payload) >= 4096 {
+			payloadCRC = commitlog.ChecksumCommandPayload(payload)
+			hasPayloadCRC = true
+		}
 	}
 
 	// Release dead temporary scratch (items, order, changed, docs, parser
@@ -623,6 +638,8 @@ func prepareNativeBulkInsertPreimage(m *NativeJSONManager, name string, ids, doc
 	p.effects = effects
 	p.dependencies = dependencies[:len(dependencies):len(dependencies)]
 	p.payload = payload
+	p.payloadCRC = payloadCRC
+	p.hasPayloadCRC = hasPayloadCRC
 	p.uniqueChecks = uniqueChecks
 	if wantStats {
 		p.direct = direct
@@ -806,6 +823,10 @@ func (t *NativeJSONTxn) attachNativeBulkInsertPreimage(pre *nativeBulkInsertPrei
 	g.effects = pre.effects
 	if err := t.appendNativeMember(g, commitlog.CommandKindCollectionInsertBatchByID, commitlog.PayloadFormatCollectionInsertBatchByIDV1, pre.payload); err != nil {
 		return true, err
+	}
+	if pre.hasPayloadCRC && len(t.members) == 1 && !t.rawStaged {
+		t.precomputedPayloadCRC = pre.payloadCRC
+		t.hasPrecomputedPayloadCRC = true
 	}
 	if stats != nil && pre.direct != nil {
 		if err := t.collectNativeInsertStats(g, pre.direct, stats); err != nil {
@@ -1037,9 +1058,27 @@ func (m *NativeJSONManager) commitBulkInsertAttempt(
 		coord = collectionSchemaCoordinatorForDBCollection(m.db, name)
 	}
 	if coord != nil {
-		coord.nativeBulkInsertMu.Lock()
+		var releaseWaiter func()
+		if !coord.nativeBulkInsertMu.TryLock() {
+			// Announce durable intent while queued behind an active bulk
+			// producer so the group-commit leader sees peer demand instead of
+			// treating the active commit as an uncontended singleton. Solo
+			// producers take the uncontended TryLock fast path with zero cost.
+			if m.db != nil && m.db.NativeCommandWALGroupCommitActive() {
+				releaseWaiter = m.db.AnnounceNativeDurableWaiter()
+			}
+			coord.nativeBulkInsertMu.Lock()
+		}
+		releaseWaiterIfHeld := func() {
+			if releaseWaiter != nil {
+				fn := releaseWaiter
+				releaseWaiter = nil
+				fn()
+			}
+		}
 		locked := true
 		defer func() {
+			releaseWaiterIfHeld()
 			if locked {
 				coord.nativeBulkInsertMu.Unlock()
 			}
@@ -1047,6 +1086,7 @@ func (m *NativeJSONManager) commitBulkInsertAttempt(
 		tx, err := m.beginPreparedPooled(name)
 		if err == nil && tx != nil && m.db != nil && m.db.NativeCommandWALGroupCommitActive() {
 			tx.beforeDurableWait = func() {
+				releaseWaiterIfHeld()
 				if locked {
 					locked = false
 					coord.nativeBulkInsertMu.Unlock()

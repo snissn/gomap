@@ -78,7 +78,7 @@ type collectionSchemaCoordinator struct {
 }
 
 const (
-	nativeBulkPreimageMaxConcurrent        = 4
+	nativeBulkPreimageMaxConcurrent        = 8
 	nativeBulkPreimageMaxConcurrentDurable = 16
 	nativeLargeBulkPreimageMinDocs         = 4000
 )
