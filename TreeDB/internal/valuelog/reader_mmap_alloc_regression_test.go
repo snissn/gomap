@@ -78,15 +78,15 @@ func TestCurrentLeafMmapSkipsDecodedFrameAdmission(t *testing.T) {
 		read := func(wantEntries int) {
 			t.Helper()
 			f.remapToFileSize()
-			hits := f.mmapReadHits.Load()
+			hits := f.totalMmapReadHits()
 			for i, ptr := range ptrs {
 				got, err := m.ReadAppend(ptr, nil)
 				if err != nil || !bytes.Equal(got, want[i]) {
 					t.Fatalf("file %d record %d read failed: %v", fileID, i, err)
 				}
 			}
-			if stats := f.groupedFrameCacheDetailedStats(); stats.Entries != wantEntries || f.mmapReadHits.Load()-hits != uint64(len(ptrs)) {
-				t.Fatalf("file %d current=%v: entries=%d (want %d), mmap hits=%d", fileID, f.IsCurrentWritable(), stats.Entries, wantEntries, f.mmapReadHits.Load()-hits)
+			if stats := f.groupedFrameCacheDetailedStats(); stats.Entries != wantEntries || f.totalMmapReadHits()-hits != uint64(len(ptrs)) {
+				t.Fatalf("file %d current=%v: entries=%d (want %d), mmap hits=%d", fileID, f.IsCurrentWritable(), stats.Entries, wantEntries, f.totalMmapReadHits()-hits)
 			}
 		}
 		if i == 0 {
@@ -459,7 +459,7 @@ func TestValueLogReadAppendCurrentWritableMmapGroupedCacheHitReusesDst(t *testin
 		t.Fatalf("warm grouped cache: %v", err)
 	}
 	hitsBefore, _, _, _ := f.groupedFrameCacheStats()
-	mmapHitsBefore := f.mmapReadHits.Load()
+	mmapHitsBefore := f.totalMmapReadHits()
 	fallbacksBefore := f.mmapReadFallbackReadAt.Load()
 	got, err := m.ReadAppend(ptrs[1], backing[:len(prefix)])
 	if err != nil {
@@ -469,7 +469,7 @@ func TestValueLogReadAppendCurrentWritableMmapGroupedCacheHitReusesDst(t *testin
 	if hitsAfter != hitsBefore+1 {
 		t.Fatalf("expected grouped cache hit: before=%d after=%d", hitsBefore, hitsAfter)
 	}
-	if mmapHitsAfter := f.mmapReadHits.Load(); mmapHitsAfter != mmapHitsBefore+1 {
+	if mmapHitsAfter := f.totalMmapReadHits(); mmapHitsAfter != mmapHitsBefore+1 {
 		t.Fatalf("expected one mmap hit: before=%d after=%d", mmapHitsBefore, mmapHitsAfter)
 	}
 	if fallbacksAfter := f.mmapReadFallbackReadAt.Load(); fallbacksAfter != fallbacksBefore {

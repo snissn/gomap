@@ -9427,6 +9427,13 @@ func (s *foregroundReaderState) end() uint32 {
 	}
 }
 
+type foregroundReadStampStripe struct {
+	count atomic.Uint32
+	_     [60]byte
+}
+
+const foregroundReadStampStripeCount = 16
+
 type DB struct {
 	flushRequested               atomic.Bool
 	ownedCloseGuard              *backenddb.OwnedCallbackCloseGuard
@@ -10087,9 +10094,12 @@ type DB struct {
 	flushApplyCoordinatorBlockingFallbacks                       atomic.Uint64
 	flushApplyCoordinatorHardOverloadFallbacks                   atomic.Uint64
 	lastForegroundWriteUnixNano                                  atomic.Int64
+	_                                                            [56]byte
 	lastForegroundReadUnixNano                                   atomic.Int64
-	foregroundReadStampCounter                                   atomic.Uint32
+	_                                                            [56]byte
+	foregroundReadStampStripes                                   [foregroundReadStampStripeCount]foregroundReadStampStripe
 	activeForegroundIterators                                    foregroundReaderState
+	_                                                            [56]byte
 	foregroundMaintenanceGraceMu                                 sync.RWMutex
 	foregroundMaintenanceGraceSequence                           atomic.Uint32
 	foregroundMaintenanceGraceState                              atomic.Uint32
@@ -14877,8 +14887,12 @@ func (db *DB) noteWrite() {
 		return
 	}
 	now := time.Now().UnixNano()
-	db.lastForegroundWriteUnixNano.Store(now)
-	db.noteForegroundMaintenanceGraceActivity(now)
+	if last := db.lastForegroundWriteUnixNano.Load(); last <= 0 || now-last >= int64(foregroundWriteStampMinAge) || now < last {
+		db.lastForegroundWriteUnixNano.Store(now)
+	}
+	if db.foregroundMaintenanceGraceState.Load() != 0 {
+		db.noteForegroundMaintenanceGraceActivity(now)
+	}
 	if !db.autoCheckpointOn.Load() {
 		return
 	}
@@ -14949,11 +14963,15 @@ func (db *DB) noteRead() {
 		return
 	}
 	now := time.Now().UnixNano()
-	db.noteForegroundMaintenanceGraceActivity(now)
+	if db.foregroundMaintenanceGraceState.Load() != 0 {
+		db.noteForegroundMaintenanceGraceActivity(now)
+	}
 	last := db.lastForegroundReadUnixNano.Load()
-	if last > 0 && now-last < int64(foregroundReadStampMaxAge) {
-		n := db.foregroundReadStampCounter.Add(1)
-		if n != 1 && n%foregroundReadStampStride != 0 {
+	if last > 0 && now-last < int64(foregroundReadStampMaxAge) && now >= last {
+		var anchor byte
+		stripeIdx := ((uint64(uintptr(unsafe.Pointer(&anchor))) * 0x9e3779b97f4a7c15) >> 60) & (foregroundReadStampStripeCount - 1)
+		n := db.foregroundReadStampStripes[stripeIdx].count.Add(1)
+		if n != 1 && n&(foregroundReadStampStride-1) != 0 {
 			return
 		}
 	}
@@ -15021,8 +15039,11 @@ const (
 	autoCheckpointMinIdleWALBytesMin int64 = 1 << 20  // 1MiB
 	autoCheckpointMinIdleWALBytesMax int64 = 32 << 20 // 32MiB
 	autoCheckpointMinIdleInterval          = 10 * time.Second
-	// Sample every 64 foreground reads to amortize time.Now() overhead while
-	// keeping maintenance idle detection responsive during scan-heavy phases.
+	// Coalesce foreground write timestamp stores so high-frequency writes avoid
+	// cross-core cache-line invalidation while keeping quiet-window detection accurate.
+	foregroundWriteStampMinAge = time.Millisecond
+	// Sample every 64 foreground reads per cache-line-padded stripe to amortize
+	// lastForegroundReadUnixNano store invalidations while keeping activity updates responsive.
 	foregroundReadStampStride = 64
 	// Low-but-steady reads should still refresh the foreground timestamp often
 	// enough to suppress background maintenance.
@@ -39505,7 +39526,10 @@ func (b *Batch) writeRegularLocked(syncWrite bool, unlockWriteMu func(), release
 			unlockWriteMu()
 			return err
 		}
-		leaseWaitStart := time.Now()
+		var leaseWaitStart time.Time
+		if valuelog.HotPathStatsCompiledIn {
+			leaseWaitStart = time.Now()
+		}
 		defer func() {
 			if b.cowState.guard != nil {
 				b.cowState.guard.Release()
@@ -39576,14 +39600,19 @@ func (b *Batch) writeRegularLocked(syncWrite bool, unlockWriteMu func(), release
 			}
 			break
 		}
-		b.cowState.holdBegan = time.Now()
-		b.db.cow.commitWaitNs.Add(uint64(time.Since(leaseWaitStart)))
+		if valuelog.HotPathStatsCompiledIn {
+			now := time.Now()
+			b.cowState.holdBegan = now
+			b.db.cow.commitWaitNs.Add(uint64(now.Sub(leaseWaitStart)))
+		}
 		b.cowState.inPublication = true
 		previousUnlock := unlockWriteMu
 		unlockWriteMu = func() {
 			capture := b.cowState.producer
 			b.cowState.inPublication = false
-			b.db.cow.commitHoldNs.Add(uint64(time.Since(b.cowState.holdBegan)))
+			if valuelog.HotPathStatsCompiledIn {
+				b.db.cow.commitHoldNs.Add(uint64(time.Since(b.cowState.holdBegan)))
+			}
 			b.db.cow.writerMu.Unlock()
 			if b.cowState.guard != nil {
 				b.cowState.guard.Release()

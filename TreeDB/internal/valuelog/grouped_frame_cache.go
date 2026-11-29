@@ -14,8 +14,9 @@ const (
 )
 
 type groupedFrameCacheHitStripe struct {
-	hits atomic.Uint64
-	_    [56]byte // pad to 64-byte cache line
+	hits   atomic.Uint64
+	misses atomic.Uint64
+	_      [48]byte // pad to 64-byte cache line
 }
 
 // GroupedFrameCacheStats captures decoded grouped-frame cache behavior.
@@ -142,10 +143,23 @@ func (c *groupedFrameCache) recordHit(start int64) {
 	c.hitStripes[idx].hits.Add(1)
 }
 
+func (c *groupedFrameCache) recordMiss(start int64) {
+	idx := ((uint64(start) * 0x9e3779b97f4a7c15) >> 60) & (groupedFrameCacheHitStripes - 1)
+	c.hitStripes[idx].misses.Add(1)
+}
+
 func (c *groupedFrameCache) totalHits() uint64 {
 	total := c.hits.Load()
 	for i := range c.hitStripes {
 		total += c.hitStripes[i].hits.Load()
+	}
+	return total
+}
+
+func (c *groupedFrameCache) totalMisses() uint64 {
+	total := c.misses.Load()
+	for i := range c.hitStripes {
+		total += c.hitStripes[i].misses.Load()
 	}
 	return total
 }
@@ -410,14 +424,14 @@ func (c *groupedFrameCache) readAppendTo(start int64, verifyCRC bool, expectedK 
 		rawLen := slot.rawLen
 		if valEnd < valStart || valEnd > rawLen || uint32(len(slot.raw)) != rawLen || slot.offsets[slot.k] != rawLen {
 			slot.mu.RUnlock()
-			c.hits.Add(1)
+			c.recordHit(start)
 			return nil, false, ErrCorrupt, true
 		}
 		val := slot.raw[valStart:valEnd]
 		if f != nil && f.templateLookup != nil && templ.IsEncodedPayload(val) {
 			encoded := append([]byte(nil), val...)
 			slot.mu.RUnlock()
-			c.hits.Add(1)
+			c.recordHit(start)
 			if !appendDst {
 				// ReadTo's existing template result is independently owned and
 				// reports usedDst=false; append callers may reuse their full dst.
@@ -436,7 +450,7 @@ func (c *groupedFrameCache) readAppendTo(start int64, verifyCRC bool, expectedK 
 			out := dst[:oldLen+len(val)]
 			copy(out[oldLen:], val)
 			slot.mu.RUnlock()
-			c.hits.Add(1)
+			c.recordHit(start)
 			return out, true, nil, true
 		}
 		// Materialize directly into the final owned append result while the
@@ -445,7 +459,7 @@ func (c *groupedFrameCache) readAppendTo(start int64, verifyCRC bool, expectedK 
 		copy(out, dst)
 		copy(out[oldLen:], val)
 		slot.mu.RUnlock()
-		c.hits.Add(1)
+		c.recordHit(start)
 		return out, false, nil, true
 	}
 	// Stored slots are validated before publication, and hits match their full
@@ -454,7 +468,7 @@ func (c *groupedFrameCache) readAppendTo(start int64, verifyCRC bool, expectedK 
 		return nil, false, ErrCorrupt, true
 	}
 	if countMiss {
-		c.misses.Add(1)
+		c.recordMiss(start)
 	}
 	return nil, false, nil, false
 }
@@ -492,7 +506,7 @@ func (c *groupedFrameCache) readCOWVerified(
 		return nil, false
 	}
 	if !s.allocated.Load() {
-		c.misses.Add(1)
+		c.recordMiss(start)
 		return nil, false
 	}
 	slots := s.slots
@@ -510,12 +524,12 @@ func (c *groupedFrameCache) readCOWVerified(
 		}
 		if recordLenHint != 0 && uint64(recordLenHint)+4 != slot.cowRecordBytes {
 			slot.mu.RUnlock()
-			c.misses.Add(1)
+			c.recordMiss(start)
 			return nil, false
 		}
 		if subIndex < 0 || subIndex >= slot.k {
 			slot.mu.RUnlock()
-			c.misses.Add(1)
+			c.recordMiss(start)
 			return nil, false
 		}
 		valStart := slot.offsets[subIndex]
@@ -523,18 +537,18 @@ func (c *groupedFrameCache) readCOWVerified(
 		rawLen := slot.rawLen
 		if valEnd < valStart || valEnd > rawLen || uint32(len(slot.raw)) != rawLen || slot.offsets[slot.k] != rawLen {
 			slot.mu.RUnlock()
-			c.misses.Add(1)
+			c.recordMiss(start)
 			return nil, false
 		}
 		valLen := uint64(valEnd - valStart)
 		if slot.cowRecordBytes > limits.MaxRecordBytes || uint64(rawLen) > limits.MaxRawBytes || valLen > limits.MaxValueBytes {
 			slot.mu.RUnlock()
-			c.misses.Add(1)
+			c.recordMiss(start)
 			return nil, false
 		}
 		if slot.cowDictID != 0 && !cowReadLimitsDominate(limits, slot.cowLimits) {
 			slot.mu.RUnlock()
-			c.misses.Add(1)
+			c.recordMiss(start)
 			return nil, false
 		}
 		if checkShape != nil {
@@ -553,20 +567,20 @@ func (c *groupedFrameCache) readCOWVerified(
 			}
 			if !checkShape(shape) {
 				slot.mu.RUnlock()
-				c.misses.Add(1)
+				c.recordMiss(start)
 				return nil, false
 			}
 		}
 		val := slot.raw[valStart:valEnd]
 		if templ.IsEncodedPayload(val) || HasCompactLeafLogPayload(val) {
 			slot.mu.RUnlock()
-			c.misses.Add(1)
+			c.recordMiss(start)
 			return nil, false
 		}
 		if useDst {
 			if requireDstCap && cap(dst) < len(val) {
 				slot.mu.RUnlock()
-				c.misses.Add(1)
+				c.recordMiss(start)
 				return nil, false
 			}
 			out = append(dst[:0], val...)
@@ -578,7 +592,7 @@ func (c *groupedFrameCache) readCOWVerified(
 		c.recordHit(start)
 		return out, true
 	}
-	c.misses.Add(1)
+	c.recordMiss(start)
 	return nil, false
 }
 
@@ -854,7 +868,7 @@ func (c *groupedFrameCache) stats() GroupedFrameCacheStats {
 	}
 	st := GroupedFrameCacheStats{
 		Hits:              c.totalHits(),
-		Misses:            c.misses.Load(),
+		Misses:            c.totalMisses(),
 		Stores:            c.stores.Load(),
 		Evictions:         c.evictions.Load(),
 		Releases:          c.releases.Load(),

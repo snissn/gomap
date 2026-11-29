@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/snissn/gomap/TreeDB/collections"
+	"github.com/snissn/gomap/TreeDB/internal/valuelog"
 	"github.com/snissn/gomap/TreeDB/mongo_gateway/wire"
 	treenativewire "github.com/snissn/gomap/TreeDB/nativewire"
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -114,7 +115,9 @@ type Server struct {
 	nextConnectionID          atomic.Int64
 	nextClusterSubmit         atomic.Uint64
 	nextCursorID              atomic.Int64
+	_                         [64]byte
 	cursorCount               atomic.Int64
+	_                         [56]byte
 	connMu                    sync.Mutex
 	conns                     map[net.Conn]struct{}
 	listenerMu                sync.Mutex
@@ -172,6 +175,7 @@ type Server struct {
 	authorizationAllowed         atomic.Uint64
 	authorizationDenied          atomic.Uint64
 	diagnosticsStartedAt         time.Time
+	diagnosticsSnap              atomic.Pointer[mongoDiagnosticsSnapshot]
 	diagnosticsMu                sync.RWMutex
 	diagnosticsCommands          map[string]*mongoCommandDiagnosticCounters
 	diagnosticsNamespaces        map[string]*mongoNamespaceDiagnosticCounters
@@ -469,6 +473,7 @@ func (s *Server) ServeConn(ctx context.Context, conn net.Conn) error {
 
 	var readBuf []byte
 	var writeBuf []byte
+	var nextRespID int32
 	for {
 		select {
 		case <-ctx.Done():
@@ -477,7 +482,7 @@ func (s *Server) ServeConn(ctx context.Context, conn net.Conn) error {
 		}
 
 		var err error
-		readBuf, writeBuf, err = s.appendOneWithOwner(ctx, rw.reader, owner, readBuf, writeBuf[:0])
+		readBuf, writeBuf, err = s.appendOneWithOwner(ctx, rw.reader, owner, &nextRespID, readBuf, writeBuf[:0])
 		if err != nil {
 			if errors.Is(err, io.EOF) {
 				return nil
@@ -489,7 +494,7 @@ func (s *Server) ServeConn(ctx context.Context, conn net.Conn) error {
 		}
 		for coalesced := 1; coalesced < maxCoalescedWireResponses && len(writeBuf) < maxRetainedWireWriteBuffer; coalesced++ {
 			var appended bool
-			writeBuf, appended, err = s.appendBufferedMessageWithOwner(ctx, rw.reader, owner, writeBuf)
+			writeBuf, appended, err = s.appendBufferedMessageWithOwnerWithID(ctx, rw.reader, owner, &nextRespID, writeBuf)
 			if err != nil {
 				if len(writeBuf) > 0 {
 					if flushErr := writeFull(rw, writeBuf); flushErr != nil {
@@ -556,7 +561,7 @@ func (s *Server) ServeOneWithOwner(rw io.ReadWriter, cursorOwner int64) error {
 	if cursorOwner == 0 {
 		return errInvalidCursorOwner
 	}
-	_, _, err := s.serveOneWithOwner(context.Background(), rw, cursorOwner, nil, nil)
+	_, _, err := s.serveOneWithOwnerWithID(context.Background(), rw, cursorOwner, nil, nil, nil)
 	return err
 }
 
@@ -566,8 +571,9 @@ func (s *Server) ServeOneWithOwner(rw io.ReadWriter, cursorOwner int64) error {
 // ServeBuffers is not safe for concurrent use. Use one instance per logical
 // connection/worker.
 type ServeBuffers struct {
-	readBuf  []byte
-	writeBuf []byte
+	readBuf    []byte
+	writeBuf   []byte
+	nextRespID int32
 }
 
 // ServeOneWithOwnerBuffered serves one MongoDB wire message with caller-owned
@@ -582,7 +588,7 @@ func (s *Server) ServeOneWithOwnerBuffered(rw io.ReadWriter, cursorOwner int64, 
 	if buffers == nil {
 		return s.ServeOneWithOwner(rw, cursorOwner)
 	}
-	readBuf, writeBuf, err := s.serveOneWithOwner(context.Background(), rw, cursorOwner, buffers.readBuf, buffers.writeBuf)
+	readBuf, writeBuf, err := s.serveOneWithOwnerWithID(context.Background(), rw, cursorOwner, &buffers.nextRespID, buffers.readBuf, buffers.writeBuf)
 	buffers.readBuf = readBuf
 	buffers.writeBuf = writeBuf
 	return err
@@ -600,7 +606,11 @@ func (s *Server) ReleaseOwner(cursorOwner int64) {
 }
 
 func (s *Server) serveOneWithOwner(ctx context.Context, rw io.ReadWriter, cursorOwner int64, readBuf, writeBuf []byte) ([]byte, []byte, error) {
-	readBuf, writeBuf, err := s.appendOneWithOwner(ctx, rw, cursorOwner, readBuf, writeBuf[:0])
+	return s.serveOneWithOwnerWithID(ctx, rw, cursorOwner, nil, readBuf, writeBuf)
+}
+
+func (s *Server) serveOneWithOwnerWithID(ctx context.Context, rw io.ReadWriter, cursorOwner int64, nextRespID *int32, readBuf, writeBuf []byte) ([]byte, []byte, error) {
+	readBuf, writeBuf, err := s.appendOneWithOwner(ctx, rw, cursorOwner, nextRespID, readBuf, writeBuf[:0])
 	if err != nil {
 		return readBuf, writeBuf, err
 	}
@@ -618,7 +628,7 @@ func (s *Server) serveOneWithOwner(ctx context.Context, rw io.ReadWriter, cursor
 	return readBuf, writeBuf, nil
 }
 
-func (s *Server) appendOneWithOwner(ctx context.Context, rw io.Reader, cursorOwner int64, readBuf, writeBuf []byte) ([]byte, []byte, error) {
+func (s *Server) appendOneWithOwner(ctx context.Context, rw io.Reader, cursorOwner int64, nextRespID *int32, readBuf, writeBuf []byte) ([]byte, []byte, error) {
 	if s.isClosed() {
 		return readBuf, writeBuf, errServerClosed
 	}
@@ -629,7 +639,7 @@ func (s *Server) appendOneWithOwner(ctx context.Context, rw io.Reader, cursorOwn
 		}
 		return readBuf, writeBuf, err
 	}
-	response, retainRequestBody, err := s.handleMessageInto(ctx, writeBuf[:0], h, body, cursorOwner)
+	response, retainRequestBody, err := s.handleMessageIntoWithID(ctx, writeBuf[:0], h, body, cursorOwner, nextRespID)
 	if err != nil {
 		return nil, writeBuf, err
 	}
@@ -645,6 +655,10 @@ func (s *Server) appendOneWithOwner(ctx context.Context, rw io.Reader, cursorOwn
 }
 
 func (s *Server) appendBufferedMessageWithOwner(ctx context.Context, reader *bufio.Reader, cursorOwner int64, writeBuf []byte) ([]byte, bool, error) {
+	return s.appendBufferedMessageWithOwnerWithID(ctx, reader, cursorOwner, nil, writeBuf)
+}
+
+func (s *Server) appendBufferedMessageWithOwnerWithID(ctx context.Context, reader *bufio.Reader, cursorOwner int64, nextRespID *int32, writeBuf []byte) ([]byte, bool, error) {
 	if s.isClosed() {
 		return writeBuf, false, errServerClosed
 	}
@@ -683,7 +697,7 @@ func (s *Server) appendBufferedMessageWithOwner(ctx context.Context, reader *buf
 	if !bufferedMessageCanRetainRequestBody(h, body) {
 		return writeBuf, false, nil
 	}
-	response, _, err := s.handleMessageInto(ctx, writeBuf, h, body, cursorOwner)
+	response, _, err := s.handleMessageIntoWithID(ctx, writeBuf, h, body, cursorOwner, nextRespID)
 	if err != nil {
 		return writeBuf, false, err
 	}
@@ -787,15 +801,19 @@ func bsonDocumentCommandName(doc []byte) (string, bool) {
 }
 
 func (s *Server) handleMessageInto(ctx context.Context, dst []byte, h wire.Header, body []byte, cursorOwner int64) ([]byte, bool, error) {
+	return s.handleMessageIntoWithID(ctx, dst, h, body, cursorOwner, nil)
+}
+
+func (s *Server) handleMessageIntoWithID(ctx context.Context, dst []byte, h wire.Header, body []byte, cursorOwner int64, nextRespID *int32) ([]byte, bool, error) {
 	if s.isClosed() {
 		return nil, false, errServerClosed
 	}
 	s.reapExpiredCursors()
 	switch h.OpCode {
 	case wire.OpQuery:
-		return s.handleQueryInto(ctx, dst, h, body, cursorOwner)
+		return s.handleQueryIntoWithID(ctx, dst, h, body, cursorOwner, nextRespID)
 	case wire.OpMsg:
-		return s.handleMsgInto(ctx, dst, h, body, cursorOwner)
+		return s.handleMsgIntoWithID(ctx, dst, h, body, cursorOwner, nextRespID)
 	case wire.OpCompressed:
 		return nil, false, fmt.Errorf("%w: OP_COMPRESSED", wire.ErrUnsupported)
 	default:
@@ -814,11 +832,15 @@ func (s *Server) canRetainRequestBody(name string) bool {
 }
 
 func (s *Server) handleQuery(h wire.Header, body []byte, cursorOwner int64) ([]byte, error) {
-	response, _, err := s.handleQueryInto(context.Background(), nil, h, body, cursorOwner)
+	response, _, err := s.handleQueryIntoWithID(context.Background(), nil, h, body, cursorOwner, nil)
 	return response, err
 }
 
 func (s *Server) handleQueryInto(ctx context.Context, dst []byte, h wire.Header, body []byte, cursorOwner int64) (response []byte, retainRequestBody bool, err error) {
+	return s.handleQueryIntoWithID(ctx, dst, h, body, cursorOwner, nil)
+}
+
+func (s *Server) handleQueryIntoWithID(ctx context.Context, dst []byte, h wire.Header, body []byte, cursorOwner int64, nextRespID *int32) (response []byte, retainRequestBody bool, err error) {
 	q, err := wire.ParseQuery(body)
 	if err != nil {
 		return nil, false, err
@@ -827,10 +849,17 @@ func (s *Server) handleQueryInto(ctx context.Context, dst []byte, h wire.Header,
 	if err != nil {
 		return nil, false, err
 	}
-	started := time.Now()
+	var started time.Time
+	if valuelog.HotPathStatsCompiledIn {
+		started = time.Now()
+	}
 	diagnosticFailed := false
 	defer func() {
-		s.noteDiagnosticCommand(name, q.Query, time.Since(started), diagnosticFailed || err != nil)
+		var elapsed time.Duration
+		if valuelog.HotPathStatsCompiledIn {
+			elapsed = time.Since(started)
+		}
+		s.noteDiagnosticCommandWithOwner(name, q.Query, elapsed, diagnosticFailed || err != nil, cursorOwner)
 	}()
 
 	response, err = s.commandResponse(ctx, name, q.Query, nil, cursorOwner)
@@ -838,16 +867,20 @@ func (s *Server) handleQueryInto(ctx context.Context, dst []byte, h wire.Header,
 	if err != nil {
 		return nil, s.canRetainRequestBody(name), err
 	}
-	reply, err := wire.AppendReplyMessage(dst, s.nextID(), h.RequestID, 0, 0, 0, response)
+	reply, err := wire.AppendReplyMessage(dst, s.nextResponseIDForConn(nextRespID), h.RequestID, 0, 0, 0, response)
 	return reply, s.canRetainRequestBody(name), err
 }
 
 func (s *Server) handleMsg(h wire.Header, body []byte, cursorOwner int64) ([]byte, error) {
-	response, _, err := s.handleMsgInto(context.Background(), nil, h, body, cursorOwner)
+	response, _, err := s.handleMsgIntoWithID(context.Background(), nil, h, body, cursorOwner, nil)
 	return response, err
 }
 
 func (s *Server) handleMsgInto(ctx context.Context, dst []byte, h wire.Header, body []byte, cursorOwner int64) (response []byte, retainRequestBody bool, err error) {
+	return s.handleMsgIntoWithID(ctx, dst, h, body, cursorOwner, nil)
+}
+
+func (s *Server) handleMsgIntoWithID(ctx context.Context, dst []byte, h wire.Header, body []byte, cursorOwner int64, nextRespID *int32) (response []byte, retainRequestBody bool, err error) {
 	msg, err := wire.ParseMsg(body)
 	if err != nil {
 		return nil, false, err
@@ -856,10 +889,17 @@ func (s *Server) handleMsgInto(ctx context.Context, dst []byte, h wire.Header, b
 	if err != nil {
 		return nil, false, err
 	}
-	started := time.Now()
+	var started time.Time
+	if valuelog.HotPathStatsCompiledIn {
+		started = time.Now()
+	}
 	diagnosticFailed := false
 	defer func() {
-		s.noteDiagnosticCommand(name, msg.Body, time.Since(started), diagnosticFailed || err != nil)
+		var elapsed time.Duration
+		if valuelog.HotPathStatsCompiledIn {
+			elapsed = time.Since(started)
+		}
+		s.noteDiagnosticCommandWithOwner(name, msg.Body, elapsed, diagnosticFailed || err != nil, cursorOwner)
 	}()
 	retainRequestBody = s.canRetainRequestBody(name)
 
@@ -886,7 +926,7 @@ func (s *Server) handleMsgInto(ctx context.Context, dst []byte, h wire.Header, b
 	if name == "find" {
 		// The find path builds a raw OP_MSG response directly.
 		base := len(dst)
-		responseID := s.nextID()
+		responseID := s.nextResponseIDForConn(nextRespID)
 		response, err = s.findMsgResponseInto(ctx, dst, msg.Body, responseID, h.RequestID, cursorOwner)
 		diagnosticFailed = err != nil || !opMsgCommandResponseOK(response[base:])
 		if err != nil {
@@ -904,7 +944,7 @@ func (s *Server) handleMsgInto(ctx context.Context, dst []byte, h wire.Header, b
 		return nil, retainRequestBody, nil
 	}
 	base := len(dst)
-	msgResponse, err := wire.AppendMsgMessage(dst, s.nextID(), h.RequestID, 0, response)
+	msgResponse, err := wire.AppendMsgMessage(dst, s.nextResponseIDForConn(nextRespID), h.RequestID, 0, response)
 	if err != nil || len(msgResponse)-base <= int(s.maxMessageLength()) {
 		return msgResponse, retainRequestBody, err
 	}
@@ -928,7 +968,7 @@ func (s *Server) handleMsgInto(ctx context.Context, dst []byte, h wire.Header, b
 	if marshalErr != nil {
 		return nil, retainRequestBody, marshalErr
 	}
-	msgResponse, err = wire.AppendMsgMessage(dst[:base], s.nextID(), h.RequestID, 0, tooLarge)
+	msgResponse, err = wire.AppendMsgMessage(dst[:base], s.nextResponseIDForConn(nextRespID), h.RequestID, 0, tooLarge)
 	if err != nil {
 		return nil, retainRequestBody, err
 	}
@@ -1280,5 +1320,13 @@ func (s *Server) cursorIdleTimeout() time.Duration {
 }
 
 func (s *Server) nextID() int32 {
+	return s.nextResponseID.Add(1)
+}
+
+func (s *Server) nextResponseIDForConn(perConn *int32) int32 {
+	if perConn != nil {
+		*perConn++
+		return *perConn
+	}
 	return s.nextResponseID.Add(1)
 }

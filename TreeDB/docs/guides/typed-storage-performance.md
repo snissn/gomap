@@ -173,7 +173,7 @@ memory reductions.
 ```sh
 GOWORK=off go test ./TreeDB/internal/valuelog -run '^$' \
   -bench '^BenchmarkFileReadAppendOwned$' -benchmem -count 5
-TREEDB_HOT_PATH_STATS=1 GOWORK=off go test ./TreeDB -run '^$' \
+GOWORK=off go test -tags treedb_hot_path_stats ./TreeDB -run '^$' \
   -bench '^BenchmarkDBOwnedValueLogRoute$' -benchmem -count 5
 ```
 

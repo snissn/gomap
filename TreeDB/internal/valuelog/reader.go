@@ -96,53 +96,73 @@ func getDecodeScratch(minCap int) []byte {
 		// Bounded large-slice pool to reduce alloc churn on large grouped frames.
 		// If empty, fall back to allocating; we intentionally don't block.
 		if minCap <= maxLargeDecodeScratchKeep {
-			decodeScratchLargePoolGetsTotal.Add(1)
+			if HotPathStatsCompiledIn {
+				decodeScratchLargePoolGetsTotal.Add(1)
+			}
 			select {
 			case buf := <-largeDecodeScratchPool:
-				noteDecodeScratchLargePoolTake(cap(buf))
+				if HotPathStatsCompiledIn {
+					noteDecodeScratchLargePoolTake(cap(buf))
+				}
 				if cap(buf) < minCap {
-					decodeScratchLargePoolTooSmallTotal.Add(1)
-					decodeScratchLargePoolMissesTotal.Add(1)
-					decodeScratchLargeAllocCallsTotal.Add(1)
-					decodeScratchLargeAllocatedBytesTotal.Add(uint64(minCap))
+					if HotPathStatsCompiledIn {
+						decodeScratchLargePoolTooSmallTotal.Add(1)
+						decodeScratchLargePoolMissesTotal.Add(1)
+						decodeScratchLargeAllocCallsTotal.Add(1)
+						decodeScratchLargeAllocatedBytesTotal.Add(uint64(minCap))
+					}
 					buf = make([]byte, 0, minCap)
-				} else {
+				} else if HotPathStatsCompiledIn {
 					decodeScratchLargePoolHitsTotal.Add(1)
 				}
 				return buf[:0]
 			default:
-				decodeScratchLargePoolMissesTotal.Add(1)
-				decodeScratchLargeAllocCallsTotal.Add(1)
-				decodeScratchLargeAllocatedBytesTotal.Add(uint64(minCap))
+				if HotPathStatsCompiledIn {
+					decodeScratchLargePoolMissesTotal.Add(1)
+					decodeScratchLargeAllocCallsTotal.Add(1)
+					decodeScratchLargeAllocatedBytesTotal.Add(uint64(minCap))
+				}
 				return make([]byte, 0, minCap)
 			}
 		}
-		decodeScratchOversizeAllocCallsTotal.Add(1)
-		decodeScratchOversizeAllocatedBytesTotal.Add(uint64(minCap))
+		if HotPathStatsCompiledIn {
+			decodeScratchOversizeAllocCallsTotal.Add(1)
+			decodeScratchOversizeAllocatedBytesTotal.Add(uint64(minCap))
+		}
 		return make([]byte, 0, minCap)
 	}
 	var buf []byte
-	decodeScratchSmallPoolGetsTotal.Add(1)
+	if HotPathStatsCompiledIn {
+		decodeScratchSmallPoolGetsTotal.Add(1)
+	}
 	select {
 	case buf = <-smallDecodeScratchPool:
-		noteDecodeScratchSmallPoolTake(cap(buf))
+		if HotPathStatsCompiledIn {
+			noteDecodeScratchSmallPoolTake(cap(buf))
+		}
 		if cap(buf) < minCap {
-			decodeScratchSmallPoolTooSmallTotal.Add(1)
-			decodeScratchSmallPoolMissesTotal.Add(1)
+			if HotPathStatsCompiledIn {
+				decodeScratchSmallPoolTooSmallTotal.Add(1)
+				decodeScratchSmallPoolMissesTotal.Add(1)
+			}
 			buf = nil
-		} else {
+		} else if HotPathStatsCompiledIn {
 			decodeScratchSmallPoolHitsTotal.Add(1)
 		}
 	default:
-		decodeScratchSmallPoolMissesTotal.Add(1)
+		if HotPathStatsCompiledIn {
+			decodeScratchSmallPoolMissesTotal.Add(1)
+		}
 	}
 	if cap(buf) < minCap {
 		capHint := minCap
 		if capHint < decodeScratchDefaultCap {
 			capHint = decodeScratchDefaultCap
 		}
-		decodeScratchSmallAllocCallsTotal.Add(1)
-		decodeScratchSmallAllocatedBytesTotal.Add(uint64(capHint))
+		if HotPathStatsCompiledIn {
+			decodeScratchSmallAllocCallsTotal.Add(1)
+			decodeScratchSmallAllocatedBytesTotal.Add(uint64(capHint))
+		}
 		buf = make([]byte, 0, capHint)
 	}
 	return buf[:0]
@@ -158,31 +178,41 @@ func putDecodeScratch(buf []byte) {
 	}
 	buf = buf[:0]
 	if c <= maxDecodeScratchKeep {
-		decodeScratchSmallPoolPutsTotal.Add(1)
-		noteDecodeScratchSmallPoolPut(c)
+		if HotPathStatsCompiledIn {
+			decodeScratchSmallPoolPutsTotal.Add(1)
+			noteDecodeScratchSmallPoolPut(c)
+		}
 		select {
 		case smallDecodeScratchPool <- buf:
 		default:
-			noteDecodeScratchSmallPoolTake(c)
-			decodeScratchSmallPoolDropsTotal.Add(1)
-			decodeScratchSmallPoolDroppedBytesTotal.Add(uint64(c))
+			if HotPathStatsCompiledIn {
+				noteDecodeScratchSmallPoolTake(c)
+				decodeScratchSmallPoolDropsTotal.Add(1)
+				decodeScratchSmallPoolDroppedBytesTotal.Add(uint64(c))
+			}
 		}
 		return
 	}
 	if c <= maxLargeDecodeScratchKeep {
-		decodeScratchLargePoolPutsTotal.Add(1)
-		noteDecodeScratchLargePoolPut(c)
+		if HotPathStatsCompiledIn {
+			decodeScratchLargePoolPutsTotal.Add(1)
+			noteDecodeScratchLargePoolPut(c)
+		}
 		select {
 		case largeDecodeScratchPool <- buf:
 		default:
-			noteDecodeScratchLargePoolTake(c)
-			decodeScratchLargePoolDropsTotal.Add(1)
-			decodeScratchLargePoolDroppedBytesTotal.Add(uint64(c))
+			if HotPathStatsCompiledIn {
+				noteDecodeScratchLargePoolTake(c)
+				decodeScratchLargePoolDropsTotal.Add(1)
+				decodeScratchLargePoolDroppedBytesTotal.Add(uint64(c))
+			}
 		}
 		return
 	}
-	decodeScratchOversizeDropsTotal.Add(1)
-	decodeScratchOversizeDroppedBytesTotal.Add(uint64(c))
+	if HotPathStatsCompiledIn {
+		decodeScratchOversizeDropsTotal.Add(1)
+		decodeScratchOversizeDroppedBytesTotal.Add(uint64(c))
+	}
 }
 
 func sliceDataPtr(b []byte) (uintptr, bool) {

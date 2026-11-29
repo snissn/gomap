@@ -20,12 +20,31 @@ func (f *File) noteRecordCRCCheck() {
 	f.readRecordCRCChecks.Add(1)
 }
 
+func (f *File) noteRecordCRCCheckAt(offset uint64) {
+	if f == nil {
+		return
+	}
+	idx := ((offset * 0x9e3779b97f4a7c15) >> 60) & 15
+	f.mmapReadHitShards[idx].crcChecks.Add(1)
+}
+
+func (f *File) totalRecordCRCChecks() uint64 {
+	if f == nil {
+		return 0
+	}
+	total := f.readRecordCRCChecks.Load()
+	for i := range f.mmapReadHitShards {
+		total += f.mmapReadHitShards[i].crcChecks.Load()
+	}
+	return total
+}
+
 // ReadStats returns this file's read-path counters.
 func (f *File) ReadStats() ReadStats {
 	if f == nil {
 		return ReadStats{}
 	}
-	return ReadStats{RecordCRCChecks: f.readRecordCRCChecks.Load()}
+	return ReadStats{RecordCRCChecks: f.totalRecordCRCChecks()}
 }
 
 // ReadStats returns aggregate read-path counters for this snapshot set.

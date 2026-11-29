@@ -156,7 +156,7 @@ func exerciseStandaloneNativeBSONSetReceiptNoRefence(t *testing.T, profile treed
 			return nil
 		}
 		if e.Resource == durabilitycut.ResourceCommandWAL && e.Point == durabilitycut.AfterDependencyAppend && e.LSN != 0 {
-			v := sample{lsn: e.LSN, root: e.Root, path: e.Path, sequence: sequence.Add(1), attempts: s.Server.writeConcernStats.syncAttempts.Load() - beforeACK.SyncAttempts}
+			v := sample{lsn: e.LSN, root: e.Root, path: e.Path, sequence: sequence.Add(1), attempts: s.Server.StandaloneWriteConcernStats().SyncAttempts - beforeACK.SyncAttempts}
 			observationsMu.Lock()
 			i := appendCount
 			if i >= len(appends) {
@@ -181,7 +181,7 @@ func exerciseStandaloneNativeBSONSetReceiptNoRefence(t *testing.T, profile treed
 			return errors.New("characterization active-file sync missing retained handle")
 		}
 		// No Stats, storage calls or borrowed handle retention in the observer.
-		v := sample{lsn: e.LSN, root: e.Root, path: e.Path, sequence: sequence.Add(1), attempts: s.Server.writeConcernStats.syncAttempts.Load() - beforeACK.SyncAttempts}
+		v := sample{lsn: e.LSN, root: e.Root, path: e.Path, sequence: sequence.Add(1), attempts: s.Server.StandaloneWriteConcernStats().SyncAttempts - beforeACK.SyncAttempts}
 		observationsMu.Lock()
 		if e.Point == durabilitycut.BeforeDependencyFileSync {
 			if observed == len(observations) {
@@ -282,7 +282,7 @@ func exerciseStandaloneNativeBSONSetReceiptNoRefence(t *testing.T, profile treed
 			queued = c.queuedLen()
 		}
 		s.Server.updateMu.Unlock()
-		return queued == 2 && s.Server.writeConcernStats.journalRequests.Load()-beforeACK.JournalRequests == 2
+		return queued == 2 && s.Server.StandaloneWriteConcernStats().JournalRequests-beforeACK.JournalRequests == 2
 	})
 	t.Log("ACTUAL_SAME_COLLECTION_BSON_SET_QUEUE_PASS queued=2 distinct_ids=2 accepted_journal_requests=2")
 	release(0)

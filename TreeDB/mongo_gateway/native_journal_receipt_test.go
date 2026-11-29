@@ -123,7 +123,7 @@ func TestStandaloneNativeJournalCoalescedInsertPhysicalReceiptNoRefence(t *testi
 			return errors.New("characterization active-file sync missing retained handle")
 		}
 		// No Stats, storage calls or borrowed handle retention in the observer.
-		v := sample{lsn: e.LSN, root: e.Root, path: e.Path, sequence: sequence.Add(1), attempts: s.Server.writeConcernStats.syncAttempts.Load() - beforeACK.SyncAttempts}
+		v := sample{lsn: e.LSN, root: e.Root, path: e.Path, sequence: sequence.Add(1), attempts: s.Server.StandaloneWriteConcernStats().SyncAttempts - beforeACK.SyncAttempts}
 		observationsMu.Lock()
 		if e.Point == durabilitycut.BeforeDependencyFileSync {
 			if observed == len(observations) {
@@ -226,7 +226,7 @@ func TestStandaloneNativeJournalCoalescedInsertPhysicalReceiptNoRefence(t *testi
 			queued = len(c.requests)
 		}
 		s.Server.insertMu.Unlock()
-		return queued == 2 && s.Server.writeConcernStats.journalRequests.Load()-beforeACK.JournalRequests == 2
+		return queued == 2 && s.Server.StandaloneWriteConcernStats().JournalRequests-beforeACK.JournalRequests == 2
 	})
 	t.Log("ACTUAL_SAME_COLLECTION_INSERT_QUEUE_PASS queued=2 accepted_journal_requests=2")
 	release(0)

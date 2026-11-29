@@ -393,21 +393,31 @@ func getWriterAppendBuf(capacity int) []byte {
 	if capacity <= 0 {
 		return nil
 	}
-	writerAppendBufGetsTotal.Add(1)
+	if HotPathStatsCompiledIn {
+		writerAppendBufGetsTotal.Add(1)
+	}
 	if capacity == defaultBufferSize {
 		select {
 		case buf := <-writerAppendBufPool:
-			noteWriterAppendBufPoolTake(cap(buf))
+			if HotPathStatsCompiledIn {
+				noteWriterAppendBufPoolTake(cap(buf))
+			}
 			if cap(buf) >= capacity {
-				writerAppendBufHitsTotal.Add(1)
+				if HotPathStatsCompiledIn {
+					writerAppendBufHitsTotal.Add(1)
+				}
 				return buf[:0]
 			}
 		default:
 		}
-		writerAppendBufMissesTotal.Add(1)
+		if HotPathStatsCompiledIn {
+			writerAppendBufMissesTotal.Add(1)
+		}
 	}
-	writerAppendBufAllocCallsTotal.Add(1)
-	writerAppendBufAllocatedBytesTotal.Add(uint64(capacity))
+	if HotPathStatsCompiledIn {
+		writerAppendBufAllocCallsTotal.Add(1)
+		writerAppendBufAllocatedBytesTotal.Add(uint64(capacity))
+	}
 	return make([]byte, 0, capacity)
 }
 
@@ -417,17 +427,25 @@ func putWriterAppendBuf(buf []byte) {
 		return
 	}
 	if c != defaultBufferSize {
-		writerAppendBufDropsTotal.Add(1)
-		writerAppendBufDroppedBytesTotal.Add(uint64(c))
+		if HotPathStatsCompiledIn {
+			writerAppendBufDropsTotal.Add(1)
+			writerAppendBufDroppedBytesTotal.Add(uint64(c))
+		}
 		return
 	}
-	writerAppendBufPutsTotal.Add(1)
+	if HotPathStatsCompiledIn {
+		writerAppendBufPutsTotal.Add(1)
+	}
 	select {
 	case writerAppendBufPool <- buf[:0]:
-		noteWriterAppendBufPoolPut(c)
+		if HotPathStatsCompiledIn {
+			noteWriterAppendBufPoolPut(c)
+		}
 	default:
-		writerAppendBufDropsTotal.Add(1)
-		writerAppendBufDroppedBytesTotal.Add(uint64(c))
+		if HotPathStatsCompiledIn {
+			writerAppendBufDropsTotal.Add(1)
+			writerAppendBufDroppedBytesTotal.Add(uint64(c))
+		}
 	}
 }
 

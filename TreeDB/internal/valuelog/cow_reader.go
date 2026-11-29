@@ -300,15 +300,20 @@ func (f *File) InspectCOWLeafRecord(ptr page.ValuePtr, limits COWReadLimits) (CO
 }
 
 type mmapReadHitShard struct {
-	count atomic.Uint64
-	_     [56]byte
+	count     atomic.Uint64
+	crcChecks atomic.Uint64
+	_         [48]byte
 }
 
-func (f *File) recordPinnedMmapReadHit(offset uint64) {
+func (f *File) recordMmapReadHit(offset uint64) {
 	// Spread concurrent readers across 16 cache-line-padded shards using a
 	// cheap multiplicative mix of the record offset.
 	idx := ((offset * 0x9e3779b97f4a7c15) >> 60) & 15
 	f.mmapReadHitShards[idx].count.Add(1)
+}
+
+func (f *File) recordPinnedMmapReadHit(offset uint64) {
+	f.recordMmapReadHit(offset)
 }
 
 func (f *File) totalMmapReadHits() uint64 {
@@ -502,7 +507,7 @@ func (f *File) inspectCOWRecord(ptr page.ValuePtr, limits COWReadLimits, leaf bo
 		if header := f.cowMappedSliceFromData(data, verifiedSize, ptr, limits, recordBytes); header != nil {
 			n, err := cowCheckReadHeader(ptr, header, limits)
 			if err != nil {
-				f.mmapReadHits.Add(1)
+				f.recordMmapReadHit(ptr.Offset)
 				return COWRecordShape{}, err
 			}
 			recordBytes += uint64(n)
@@ -511,7 +516,7 @@ func (f *File) inspectCOWRecord(ptr page.ValuePtr, limits COWReadLimits, leaf bo
 		}
 	}
 	if input := f.cowMappedSliceFromData(data, verifiedSize, ptr, limits, recordBytes); input != nil {
-		f.mmapReadHits.Add(1)
+		f.recordMmapReadHit(ptr.Offset)
 		return inspectCOWMetadata(f.File, ptr, limits, input, leaf)
 	}
 	f.mmapReadFallbackReadAt.Add(1)
@@ -906,7 +911,7 @@ func (f *File) readCOWRecordValue(ptr page.ValuePtr, shape COWRecordShape, paylo
 		return nil, err
 	}
 	if input := f.cowMappedRecordRange(ptr, shape.limits, shape.RecordBytes); input != nil {
-		f.mmapReadHits.Add(1)
+		f.recordMmapReadHit(ptr.Offset)
 		return decodeCOWRecordInput(ptr, shape, true, leaf, false, input, nil, payloadScratch, rawScratch, decode)
 	}
 	f.mmapReadFallbackReadAt.Add(1)

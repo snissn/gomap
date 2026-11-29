@@ -75,8 +75,10 @@ func TestFileReadAppend_CompressedFallbackNilDstAvoidsExtraGrow(t *testing.T) {
 	if got == nil || cap(got) != len(got) {
 		t.Fatalf("ReadAppend returned cap=%d len=%d want exact-sized owned slice", cap(got), len(got))
 	}
-	if delta := after.ReadAppendCompressedFallbackCallsTotal - before.ReadAppendCompressedFallbackCallsTotal; delta != 1 {
-		t.Fatalf("compressed fallback calls delta=%d want 1", delta)
+	if HotPathStatsCompiledIn {
+		if delta := after.ReadAppendCompressedFallbackCallsTotal - before.ReadAppendCompressedFallbackCallsTotal; delta != 1 {
+			t.Fatalf("compressed fallback calls delta=%d want 1", delta)
+		}
 	}
 	directAllocs := testing.AllocsPerRun(100, func() {
 		if _, _, err, ok := f.readGroupedCompressedFromFileToVerify(ptrs[3], true, nil); err != nil || !ok {

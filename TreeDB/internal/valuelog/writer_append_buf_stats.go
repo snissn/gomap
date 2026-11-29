@@ -70,7 +70,7 @@ func AppendWriterAppendBufferStats(out map[string]string, prefix string, stats W
 }
 
 func noteWriterAppendBufPoolPut(capacity int) {
-	if capacity <= 0 {
+	if !HotPathStatsCompiledIn || capacity <= 0 {
 		return
 	}
 	writerAppendBufPoolRetainedBuffers.Add(1)
@@ -78,7 +78,7 @@ func noteWriterAppendBufPoolPut(capacity int) {
 }
 
 func noteWriterAppendBufPoolTake(capacity int) {
-	if capacity <= 0 {
+	if !HotPathStatsCompiledIn || capacity <= 0 {
 		return
 	}
 	writerAppendBufPoolRetainedBuffers.Add(^uint64(0))

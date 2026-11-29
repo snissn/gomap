@@ -1,3 +1,5 @@
+//go:build treedb_hot_path_stats
+
 package valuelog
 
 import "testing"

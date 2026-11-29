@@ -11,6 +11,7 @@ import (
 	"github.com/snissn/gomap/TreeDB/internal/mvccadmission"
 	"github.com/snissn/gomap/TreeDB/internal/rootpublication"
 	"github.com/snissn/gomap/TreeDB/internal/transactionowner"
+	"github.com/snissn/gomap/TreeDB/internal/valuelog"
 	"github.com/snissn/gomap/TreeDB/node"
 	"github.com/snissn/gomap/TreeDB/page"
 )
@@ -462,8 +463,10 @@ func (db *DB) WritePrivateCOWInlinePoint(owner *transactionowner.Owner, key, val
 		if firstAttempt {
 			firstAttempt = false
 			if !c.writerMu.TryLock() {
-				leaseWaitStart = time.Now()
-				hasWaitStart = true
+				if valuelog.HotPathStatsCompiledIn {
+					leaseWaitStart = time.Now()
+					hasWaitStart = true
+				}
 				c.writerMu.Lock()
 			}
 		} else {
@@ -473,7 +476,7 @@ func (db *DB) WritePrivateCOWInlinePoint(owner *transactionowner.Owner, key, val
 		if st.canSkipPointRolloverLocked(db, shard, entry) {
 			break
 		}
-		if !hasWaitStart {
+		if valuelog.HotPathStatsCompiledIn && !hasWaitStart {
 			leaseWaitStart = time.Now()
 			hasWaitStart = true
 		}
@@ -525,7 +528,7 @@ func (db *DB) WritePrivateCOWInlinePoint(owner *transactionowner.Owner, key, val
 		break
 	}
 
-	trackHold := hasWaitStart || c.journal != nil
+	trackHold := valuelog.HotPathStatsCompiledIn && (hasWaitStart || c.journal != nil)
 	var holdBegan time.Time
 	if trackHold {
 		holdBegan = time.Now()
@@ -593,7 +596,6 @@ func (db *DB) WritePrivateCOWInlinePoint(owner *transactionowner.Owner, key, val
 	next.logicalSeq = c.cut.logicalSeq + 1
 	if st.mutation.Valid() {
 		c.journal.Install(st.mutation, next.logicalSeq)
-		c.updateTxnStats()
 		st.mutation = txnMutationOwner{}
 	}
 	admission := db.beginMVCCInputCut()

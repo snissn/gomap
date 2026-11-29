@@ -3224,7 +3224,9 @@ type mongoUpdateCoalescer struct {
 	server            *Server
 	name              string
 	execMu            sync.Mutex
+	_                 [64]byte
 	inFlight          atomic.Int32
+	_                 [60]byte
 	stoppedFlag       atomic.Bool
 	inlineExecs       atomic.Uint64
 	workerBatches     atomic.Uint64

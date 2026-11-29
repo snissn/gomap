@@ -24,8 +24,8 @@ func TestFileReadAppend_SealedLazyMmapAndOwnedCacheAdmission(t *testing.T) {
 	if err != nil || !bytes.Equal(got, want[0]) {
 		t.Fatalf("owned read: %v", err)
 	}
-	if f.mmapReadHits.Load() != 1 || f.mmapReadFallbackReadAt.Load() != 0 {
-		t.Fatalf("owned read did not select lazy mmap: hits=%d fallbacks=%d", f.mmapReadHits.Load(), f.mmapReadFallbackReadAt.Load())
+	if f.totalMmapReadHits() != 1 || f.mmapReadFallbackReadAt.Load() != 0 {
+		t.Fatalf("owned read did not select lazy mmap: hits=%d fallbacks=%d", f.totalMmapReadHits(), f.mmapReadFallbackReadAt.Load())
 	}
 	st := f.ensureGroupedFrameCache().stats()
 	if st.Stores != 1 || st.RetainedBytes != uint64(8*len(want[0])) || st.RetainedBytes > st.BudgetBytes {
@@ -96,7 +96,7 @@ func TestFileReadAppend_SealedMmapBudgetFallback(t *testing.T) {
 			t.Fatalf("budget-denied read: %v", err)
 		}
 	}
-	if f.mmapReadHits.Load() != 0 || f.mmapReadFallbackReadAt.Load() != 2 || f.sealedMapDeniedByCount.Load() != 1 {
+	if f.totalMmapReadHits() != 0 || f.mmapReadFallbackReadAt.Load() != 2 || f.sealedMapDeniedByCount.Load() != 1 {
 		t.Fatal("mapping denial did not preserve memoized ReadAt fallback")
 	}
 }
@@ -135,7 +135,7 @@ func BenchmarkFileReadAppendOwned(b *testing.B) {
 			before := f.ReadStats()
 			cacheBefore := f.ensureGroupedFrameCache().stats()
 			fallbackBefore := f.mmapReadFallbackReadAt.Load()
-			mappedBefore := f.mmapReadHits.Load()
+			mappedBefore := f.totalMmapReadHits()
 			if mode == "mmap_cache" && cacheBefore.RetainedBytes != uint64(len(want)*len(want[0])) {
 				b.Fatalf("pre-admitted cache residency: %+v", cacheBefore)
 			}
@@ -157,7 +157,7 @@ func BenchmarkFileReadAppendOwned(b *testing.B) {
 			if mode == "mmap_cache" {
 				wantHits = uint64(b.N)
 			}
-			if f.mmapReadFallbackReadAt.Load()-fallbackBefore != wantFallback || f.mmapReadHits.Load()-mappedBefore != wantMapped || st.Hits-cacheBefore.Hits != wantHits || f.ReadStats().RecordCRCChecks-before.RecordCRCChecks != uint64(b.N) {
+			if f.mmapReadFallbackReadAt.Load()-fallbackBefore != wantFallback || f.totalMmapReadHits()-mappedBefore != wantMapped || st.Hits-cacheBefore.Hits != wantHits || f.ReadStats().RecordCRCChecks-before.RecordCRCChecks != uint64(b.N) {
 				b.Fatalf("row %s route mismatch", mode)
 			}
 			b.ReportMetric(float64(st.Hits-cacheBefore.Hits)/float64(b.N), "cache_hits/op")
@@ -190,10 +190,10 @@ func BenchmarkFileReadAppendOwned(b *testing.B) {
 				b.Fatalf("cold owned append: %v", err)
 			}
 			st := f.ensureGroupedFrameCache().stats()
-			if f.mmapReadHits.Load()+f.mmapReadFallbackReadAt.Load() != 1 || st.RetainedBytes > st.BudgetBytes || f.ReadStats().RecordCRCChecks != 1 {
+			if f.totalMmapReadHits()+f.mmapReadFallbackReadAt.Load() != 1 || st.RetainedBytes > st.BudgetBytes || f.ReadStats().RecordCRCChecks != 1 {
 				b.Fatal("cold route or budget mismatch")
 			}
-			mapped += f.mmapReadHits.Load()
+			mapped += f.totalMmapReadHits()
 			fallback += f.mmapReadFallbackReadAt.Load()
 			stores += st.Stores
 			if err := f.Close(); err != nil {
@@ -266,7 +266,7 @@ func TestFileRead_SealedDeadMappingCap(t *testing.T) {
 			mapped.deadMappingsCount.Store(1)
 			got, err := read(mapped, ptrs[0])
 			check(got, err, want[0])
-			if mapped.mmapReadHits.Load() != 1 || mapped.mmapReadFallbackReadAt.Load() != 0 {
+			if mapped.totalMmapReadHits() != 1 || mapped.mmapReadFallbackReadAt.Load() != 0 {
 				t.Fatal("complete mapping at cap did not serve initial hit")
 			}
 			// A stale mapping cannot grow at the cap: one miss, one fallback.
@@ -292,7 +292,7 @@ func TestFileRead_SealedDeadMappingCap(t *testing.T) {
 			MaxDeadMappings = 2
 			got, err = read(stale, ptrs[0])
 			check(got, err, want[0])
-			if stale.mmapReadHits.Load() != 1 || stale.mmapReadFallbackReadAt.Load() != 1 {
+			if stale.totalMmapReadHits() != 1 || stale.mmapReadFallbackReadAt.Load() != 1 {
 				t.Fatal("cap increase did not recover mapped read")
 			}
 			// A saturated old count alone does not prohibit an initial map.
@@ -302,7 +302,7 @@ func TestFileRead_SealedDeadMappingCap(t *testing.T) {
 			unmapped.deadMappingsCount.Store(1)
 			got, err = read(unmapped, ptrs[0])
 			check(got, err, want[0])
-			if unmapped.mmapReadHits.Load() != 1 || unmapped.mmapReadFallbackReadAt.Load() != 0 {
+			if unmapped.totalMmapReadHits() != 1 || unmapped.mmapReadFallbackReadAt.Load() != 0 {
 				t.Fatal("nil mapping was denied solely by old retained count")
 			}
 		})
