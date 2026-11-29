@@ -126,6 +126,9 @@ type config struct {
 	ProfileTrace                                  bool
 	ProfileHeapGC                                 bool
 	Timeout                                       time.Duration
+	PhaseMaxDuration                              time.Duration
+	PhaseMinOps                                   int
+	PhaseHardMaxDuration                          time.Duration
 	Format                                        string
 }
 
@@ -692,6 +695,9 @@ func parseConfig(args []string) (config, error) {
 	fs.BoolVar(&cfg.ProfileTrace, "profile-trace", false, "also write per-phase runtime trace.out files when -profile-dir is set")
 	fs.BoolVar(&cfg.ProfileHeapGC, "profile-heap-gc", false, "force runtime.GC before each heap profile snapshot when -profile-dir is set")
 	fs.DurationVar(&cfg.Timeout, "timeout", 10*time.Minute, "overall benchmark timeout")
+	fs.DurationVar(&cfg.PhaseMaxDuration, "phase-max-duration", 0, "soft wall-clock cap for steady-state non-load RPC phases (0 disables)")
+	fs.IntVar(&cfg.PhaseMinOps, "phase-min-ops", 1000, "minimum completed operations before -phase-max-duration stops a phase")
+	fs.DurationVar(&cfg.PhaseHardMaxDuration, "phase-hard-max-duration", 0, "hard wall-clock cap for budgeted phases after >=1 op (defaults to 15s when -phase-max-duration > 0)")
 	fs.StringVar(&cfg.Format, "format", "text", "output format: text or json")
 	if err := fs.Parse(args); err != nil {
 		if output := strings.TrimSpace(flagOutput.String()); output != "" {
@@ -909,6 +915,18 @@ func parseConfig(args []string) (config, error) {
 	}
 	if cfg.Timeout < 0 {
 		return config{}, errors.New("timeout cannot be negative")
+	}
+	if cfg.PhaseMaxDuration < 0 {
+		return config{}, errors.New("phase-max-duration cannot be negative")
+	}
+	if cfg.PhaseMinOps < 0 {
+		return config{}, errors.New("phase-min-ops cannot be negative")
+	}
+	if cfg.PhaseHardMaxDuration < 0 {
+		return config{}, errors.New("phase-hard-max-duration cannot be negative")
+	}
+	if cfg.PhaseMaxDuration > 0 && !seenFlags["phase-hard-max-duration"] {
+		cfg.PhaseHardMaxDuration = 15 * time.Second
 	}
 	if cfg.ProfileBlockRate < 0 {
 		return config{}, errors.New("profile-block-rate cannot be negative")
@@ -2013,10 +2031,23 @@ func appendRawWriteConcernElement(doc []byte, writeConcern string) ([]byte, erro
 	}
 }
 
+func mongoServerSelectionTimeout(cfg config) time.Duration {
+	if cfg.Timeout > 0 && cfg.Timeout < 5*time.Second {
+		return 5 * time.Second
+	}
+	if cfg.Timeout > 30*time.Second {
+		if cfg.Timeout > 2*time.Minute {
+			return 2 * time.Minute
+		}
+		return cfg.Timeout
+	}
+	return 30 * time.Second
+}
+
 func mongoClientOptions(uri string, cfg config, poolStats *mongoPoolStats) *options.ClientOptions {
 	opts := options.Client().
 		ApplyURI(uri).
-		SetServerSelectionTimeout(5 * time.Second)
+		SetServerSelectionTimeout(mongoServerSelectionTimeout(cfg))
 	if cfg.Target == "mongo" {
 		if wc := mongoWriteConcernForConfig(cfg.MongoWriteConcern); wc != nil {
 			opts.SetWriteConcern(wc)
@@ -2370,8 +2401,11 @@ func runBenchmark(ctx context.Context, cfg config, target *benchTarget, profiler
 	if cfg.Updates > 0 {
 		updateCityValues = updatedCityValuesForUpdate()
 	}
-	updatePhase, err := measureTreeDBProfiledPhase(target, profiler, "id_update_set", cfg.Updates, func(sample func(time.Duration)) error {
+	updatePhase, err := measureTreeDBProfiledPhaseWithBudget(target, profiler, cfg, "id_update_set", cfg.Updates, func(sample func(time.Duration), shouldStop func() bool) error {
 		for i := 0; i < cfg.Updates; i++ {
+			if i > 0 && shouldStop() {
+				break
+			}
 			documentOrdinal := benchmarkDocumentOrdinal(i, 31, cfg.Documents)
 			id := benchmarkIDForShape(cfg.DocumentShape, documentOrdinal)
 			filter := bson.D{{Key: "_id", Value: id}}
@@ -2418,8 +2452,8 @@ func runBenchmark(ctx context.Context, cfg config, target *benchTarget, profiler
 			} else if readKind == concurrentReadKindEmail {
 				concurrentReadPhase, err = runConcurrentEmailFindPhase(ctx, cfg, target, profiler, coll, concurrentReaders, phaseName)
 			} else {
-				concurrentReadPhase, err = measureTreeDBProfiledPhase(target, profiler, phaseName, cfg.ConcurrentReads, func(sample func(time.Duration)) error {
-					return runConcurrentOperations(ctx, concurrentReaders, cfg.ConcurrentReads, func(op int) error {
+				concurrentReadPhase, err = measureTreeDBProfiledPhaseWithBudget(target, profiler, cfg, phaseName, cfg.ConcurrentReads, func(sample func(time.Duration), shouldStop func() bool) error {
+					return runConcurrentOperationsWithStop(ctx, concurrentReaders, cfg.ConcurrentReads, shouldStop, func(op int) error {
 						return runConcurrentReadOperation(ctx, coll, cfg, readKind, op, sample)
 					})
 				})
@@ -2434,8 +2468,8 @@ func runBenchmark(ctx context.Context, cfg config, target *benchTarget, profiler
 	for _, concurrentWriters := range concurrentWriterCounts(cfg) {
 		phaseName := fmt.Sprintf("concurrent_id_update_set_w%d", concurrentWriters)
 		concurrentUpdateCityValues := updatedCityValuesForUpdate()
-		concurrentWritePhase, err := measureTreeDBProfiledPhase(target, profiler, phaseName, cfg.ConcurrentWrites, func(sample func(time.Duration)) error {
-			return runConcurrentOperations(ctx, concurrentWriters, cfg.ConcurrentWrites, func(op int) error {
+		concurrentWritePhase, err := measureTreeDBProfiledPhaseWithBudget(target, profiler, cfg, phaseName, cfg.ConcurrentWrites, func(sample func(time.Duration), shouldStop func() bool) error {
+			return runConcurrentOperationsWithStop(ctx, concurrentWriters, cfg.ConcurrentWrites, shouldStop, func(op int) error {
 				documentOrdinal := benchmarkDocumentOrdinal(op, 37, cfg.Documents)
 				id := benchmarkIDForShape(cfg.DocumentShape, documentOrdinal)
 				filter := bson.D{{Key: "_id", Value: id}}
@@ -2468,8 +2502,11 @@ func runBenchmark(ctx context.Context, cfg config, target *benchTarget, profiler
 	}
 
 	if cfg.Deletes > 0 {
-		deletePhase, err := measureTreeDBProfiledPhase(target, profiler, "id_delete_one", cfg.Deletes, func(sample func(time.Duration)) error {
+		deletePhase, err := measureTreeDBProfiledPhaseWithBudget(target, profiler, cfg, "id_delete_one", cfg.Deletes, func(sample func(time.Duration), shouldStop func() bool) error {
 			for i := 0; i < cfg.Deletes; i++ {
+				if i > 0 && shouldStop() {
+					break
+				}
 				id := benchmarkIDForShape(cfg.DocumentShape, cfg.Documents-1-i)
 				begin := time.Now()
 				res, err := coll.DeleteOne(ctx, bson.D{{Key: "_id", Value: id}})
@@ -3585,6 +3622,13 @@ func measureTreeDBProfiledPhase(target *benchTarget, profiler *profileRecorder, 
 	})
 }
 
+func measureTreeDBProfiledPhaseWithBudget(target *benchTarget, profiler *profileRecorder, cfg config, name string, operations int, run func(sample func(time.Duration), shouldStop func() bool) error) (phaseResult, error) {
+	budget := newPhaseBudget(cfg, name)
+	return runTreeDBProfiledPhase(target, profiler, name, func() (phaseResult, error) {
+		return measurePhaseWithBudget(name, operations, budget, run)
+	})
+}
+
 func runProfiledPhase(profiler *profileRecorder, name string, run func() (phaseResult, error)) (phaseResult, error) {
 	if profiler == nil {
 		return run()
@@ -3758,8 +3802,11 @@ func runIDFindPhase(ctx context.Context, cfg config, target *benchTarget, profil
 		}
 		var requestID atomic.Int32
 		var scratch rawWireInProcessScratch
-		return measureTreeDBProfiledPhase(target, profiler, "id_find_one", cfg.Reads, func(sample func(time.Duration)) error {
+		return measureTreeDBProfiledPhaseWithBudget(target, profiler, cfg, "id_find_one", cfg.Reads, func(sample func(time.Duration), shouldStop func() bool) error {
 			for i := 0; i < cfg.Reads; i++ {
+				if i > 0 && shouldStop() {
+					break
+				}
 				if err := runTreeDBRawWireIDFindOperation(ctx, cfg, target, &requestID, 1, i%cfg.Documents, sample, &scratch); err != nil {
 					return err
 				}
@@ -3777,8 +3824,11 @@ func runIDFindPhase(ctx context.Context, cfg config, target *benchTarget, profil
 		}
 		defer func() { _ = client.Close() }()
 		var commandBuf []byte
-		return measureTreeDBProfiledPhase(target, profiler, "id_find_one", cfg.Reads, func(sample func(time.Duration)) error {
+		return measureTreeDBProfiledPhaseWithBudget(target, profiler, cfg, "id_find_one", cfg.Reads, func(sample func(time.Duration), shouldStop func() bool) error {
 			for i := 0; i < cfg.Reads; i++ {
+				if i > 0 && shouldStop() {
+					break
+				}
 				var err error
 				commandBuf, err = runTreeDBRawWireTCPIDFindOperation(ctx, cfg, client, i%cfg.Documents, sample, commandBuf)
 				if err != nil {
@@ -3788,8 +3838,11 @@ func runIDFindPhase(ctx context.Context, cfg config, target *benchTarget, profil
 			return nil
 		})
 	}
-	return measureTreeDBProfiledPhase(target, profiler, "id_find_one", cfg.Reads, func(sample func(time.Duration)) error {
+	return measureTreeDBProfiledPhaseWithBudget(target, profiler, cfg, "id_find_one", cfg.Reads, func(sample func(time.Duration), shouldStop func() bool) error {
 		for i := 0; i < cfg.Reads; i++ {
+			if i > 0 && shouldStop() {
+				break
+			}
 			if err := runDriverIDFindOperation(ctx, coll, cfg, i%cfg.Documents, sample); err != nil {
 				return err
 			}
@@ -3805,8 +3858,11 @@ func runEmailFindBenchmarkPhase(ctx context.Context, cfg config, target *benchTa
 		}
 		var requestID atomic.Int32
 		var scratch rawWireInProcessScratch
-		return measureTreeDBProfiledPhase(target, profiler, "email_find_one", cfg.Reads, func(sample func(time.Duration)) error {
+		return measureTreeDBProfiledPhaseWithBudget(target, profiler, cfg, "email_find_one", cfg.Reads, func(sample func(time.Duration), shouldStop func() bool) error {
 			for i := 0; i < cfg.Reads; i++ {
+				if i > 0 && shouldStop() {
+					break
+				}
 				documentOrdinal := (i * 17) % cfg.Documents
 				if err := runTreeDBRawWireEmailFindOperation(ctx, cfg, target, &requestID, 1, documentOrdinal, sample, &scratch); err != nil {
 					return err
@@ -3825,8 +3881,11 @@ func runEmailFindBenchmarkPhase(ctx context.Context, cfg config, target *benchTa
 		}
 		defer func() { _ = client.Close() }()
 		var commandBuf []byte
-		return measureTreeDBProfiledPhase(target, profiler, "email_find_one", cfg.Reads, func(sample func(time.Duration)) error {
+		return measureTreeDBProfiledPhaseWithBudget(target, profiler, cfg, "email_find_one", cfg.Reads, func(sample func(time.Duration), shouldStop func() bool) error {
 			for i := 0; i < cfg.Reads; i++ {
+				if i > 0 && shouldStop() {
+					break
+				}
 				var err error
 				commandBuf, err = runTreeDBRawWireTCPEmailFindOperation(ctx, cfg, client, (i*17)%cfg.Documents, sample, commandBuf)
 				if err != nil {
@@ -3836,8 +3895,11 @@ func runEmailFindBenchmarkPhase(ctx context.Context, cfg config, target *benchTa
 			return nil
 		})
 	}
-	return measureTreeDBProfiledPhase(target, profiler, "email_find_one", cfg.Reads, func(sample func(time.Duration)) error {
+	return measureTreeDBProfiledPhaseWithBudget(target, profiler, cfg, "email_find_one", cfg.Reads, func(sample func(time.Duration), shouldStop func() bool) error {
 		for i := 0; i < cfg.Reads; i++ {
+			if i > 0 && shouldStop() {
+				break
+			}
 			if err := runDriverEmailFindOperation(ctx, coll, cfg, (i*17)%cfg.Documents, sample); err != nil {
 				return err
 			}
@@ -3853,8 +3915,8 @@ func runConcurrentIDFindPhase(ctx context.Context, cfg config, target *benchTarg
 		}
 		var requestID atomic.Int32
 		scratches := make([]rawWireInProcessScratch, readers)
-		return measureTreeDBProfiledPhase(target, profiler, phaseName, cfg.ConcurrentReads, func(sample func(time.Duration)) error {
-			return runConcurrentOperationsByWorker(ctx, readers, cfg.ConcurrentReads, func(worker, op int) error {
+		return measureTreeDBProfiledPhaseWithBudget(target, profiler, cfg, phaseName, cfg.ConcurrentReads, func(sample func(time.Duration), shouldStop func() bool) error {
+			return runConcurrentOperationsByWorkerWithStop(ctx, readers, cfg.ConcurrentReads, shouldStop, func(worker, op int) error {
 				documentOrdinal := benchmarkDocumentOrdinal(op, 17, cfg.Documents)
 				return runTreeDBRawWireIDFindOperation(ctx, cfg, target, &requestID, int64(worker+1), documentOrdinal, sample, &scratches[worker])
 			})
@@ -3883,8 +3945,8 @@ func runConcurrentIDFindPhase(ctx context.Context, cfg config, target *benchTarg
 				_ = client.Close()
 			}
 		}()
-		return measureTreeDBProfiledPhase(target, profiler, phaseName, cfg.ConcurrentReads, func(sample func(time.Duration)) error {
-			return runConcurrentOperationsByWorker(ctx, readers, cfg.ConcurrentReads, func(worker, op int) error {
+		return measureTreeDBProfiledPhaseWithBudget(target, profiler, cfg, phaseName, cfg.ConcurrentReads, func(sample func(time.Duration), shouldStop func() bool) error {
+			return runConcurrentOperationsByWorkerWithStop(ctx, readers, cfg.ConcurrentReads, shouldStop, func(worker, op int) error {
 				documentOrdinal := benchmarkDocumentOrdinal(op, 17, cfg.Documents)
 				var err error
 				commandBufs[worker], err = runTreeDBRawWireTCPIDFindOperation(ctx, cfg, clients[worker], documentOrdinal, sample, commandBufs[worker])
@@ -3892,8 +3954,8 @@ func runConcurrentIDFindPhase(ctx context.Context, cfg config, target *benchTarg
 			})
 		})
 	}
-	return measureTreeDBProfiledPhase(target, profiler, phaseName, cfg.ConcurrentReads, func(sample func(time.Duration)) error {
-		return runConcurrentOperations(ctx, readers, cfg.ConcurrentReads, func(op int) error {
+	return measureTreeDBProfiledPhaseWithBudget(target, profiler, cfg, phaseName, cfg.ConcurrentReads, func(sample func(time.Duration), shouldStop func() bool) error {
+		return runConcurrentOperationsWithStop(ctx, readers, cfg.ConcurrentReads, shouldStop, func(op int) error {
 			return runConcurrentReadOperation(ctx, coll, cfg, concurrentReadKindID, op, sample)
 		})
 	})
@@ -3906,8 +3968,8 @@ func runConcurrentEmailFindPhase(ctx context.Context, cfg config, target *benchT
 		}
 		var requestID atomic.Int32
 		scratches := make([]rawWireInProcessScratch, readers)
-		return measureTreeDBProfiledPhase(target, profiler, phaseName, cfg.ConcurrentReads, func(sample func(time.Duration)) error {
-			return runConcurrentOperationsByWorker(ctx, readers, cfg.ConcurrentReads, func(worker, op int) error {
+		return measureTreeDBProfiledPhaseWithBudget(target, profiler, cfg, phaseName, cfg.ConcurrentReads, func(sample func(time.Duration), shouldStop func() bool) error {
+			return runConcurrentOperationsByWorkerWithStop(ctx, readers, cfg.ConcurrentReads, shouldStop, func(worker, op int) error {
 				documentOrdinal := benchmarkDocumentOrdinal(op, 17, cfg.Documents)
 				return runTreeDBRawWireEmailFindOperation(ctx, cfg, target, &requestID, int64(worker+1), documentOrdinal, sample, &scratches[worker])
 			})
@@ -3936,8 +3998,8 @@ func runConcurrentEmailFindPhase(ctx context.Context, cfg config, target *benchT
 				_ = client.Close()
 			}
 		}()
-		return measureTreeDBProfiledPhase(target, profiler, phaseName, cfg.ConcurrentReads, func(sample func(time.Duration)) error {
-			return runConcurrentOperationsByWorker(ctx, readers, cfg.ConcurrentReads, func(worker, op int) error {
+		return measureTreeDBProfiledPhaseWithBudget(target, profiler, cfg, phaseName, cfg.ConcurrentReads, func(sample func(time.Duration), shouldStop func() bool) error {
+			return runConcurrentOperationsByWorkerWithStop(ctx, readers, cfg.ConcurrentReads, shouldStop, func(worker, op int) error {
 				documentOrdinal := benchmarkDocumentOrdinal(op, 17, cfg.Documents)
 				var err error
 				commandBufs[worker], err = runTreeDBRawWireTCPEmailFindOperation(ctx, cfg, clients[worker], documentOrdinal, sample, commandBufs[worker])
@@ -3945,8 +4007,8 @@ func runConcurrentEmailFindPhase(ctx context.Context, cfg config, target *benchT
 			})
 		})
 	}
-	return measureTreeDBProfiledPhase(target, profiler, phaseName, cfg.ConcurrentReads, func(sample func(time.Duration)) error {
-		return runConcurrentOperations(ctx, readers, cfg.ConcurrentReads, func(op int) error {
+	return measureTreeDBProfiledPhaseWithBudget(target, profiler, cfg, phaseName, cfg.ConcurrentReads, func(sample func(time.Duration), shouldStop func() bool) error {
+		return runConcurrentOperationsWithStop(ctx, readers, cfg.ConcurrentReads, shouldStop, func(op int) error {
 			return runConcurrentReadOperation(ctx, coll, cfg, concurrentReadKindEmail, op, sample)
 		})
 	})
@@ -5240,8 +5302,11 @@ func runRangePhase(ctx context.Context, cfg config, target *benchTarget, profile
 }
 
 func runDriverDecodedRangePhase(ctx context.Context, cfg config, target *benchTarget, profiler *profileRecorder, coll *mongo.Collection) (phaseResult, error) {
-	return measureTreeDBProfiledPhase(target, profiler, rangePhaseName(cfg), cfg.RangeReads, func(sample func(time.Duration)) error {
+	return measureTreeDBProfiledPhaseWithBudget(target, profiler, cfg, rangePhaseName(cfg), cfg.RangeReads, func(sample func(time.Duration), shouldStop func() bool) error {
 		for i := 0; i < cfg.RangeReads; i++ {
+			if i > 0 && shouldStop() {
+				break
+			}
 			if err := runDriverDecodedRangeOperation(ctx, coll, rangeReadMinAge(i, cfg.Documents), sample); err != nil {
 				return err
 			}
@@ -5283,8 +5348,11 @@ func runDriverFindRawRangePhase(ctx context.Context, cfg config, target *benchTa
 	if coll == nil {
 		return phaseResult{}, errors.New("driver-find-raw range phase requires a Mongo driver collection")
 	}
-	return measureTreeDBProfiledPhase(target, profiler, rangePhaseName(cfg), cfg.RangeReads, func(sample func(time.Duration)) error {
+	return measureTreeDBProfiledPhaseWithBudget(target, profiler, cfg, rangePhaseName(cfg), cfg.RangeReads, func(sample func(time.Duration), shouldStop func() bool) error {
 		for i := 0; i < cfg.RangeReads; i++ {
+			if i > 0 && shouldStop() {
+				break
+			}
 			if err := runDriverFindRawRangeOperation(ctx, coll, rangeReadMinAge(i, cfg.Documents), sample); err != nil {
 				return err
 			}
@@ -5793,8 +5861,8 @@ func runConcurrentRangePhaseWithOps(ctx context.Context, cfg config, target *ben
 		}
 		var requestID atomic.Int32
 		scratches := make([]rawWireInProcessScratch, readers)
-		return measureTreeDBProfiledPhase(target, profiler, phaseName, operations, func(sample func(time.Duration)) error {
-			return runConcurrentOperationsByWorker(ctx, readers, operations, func(worker, op int) error {
+		return measureTreeDBProfiledPhaseWithBudget(target, profiler, cfg, phaseName, operations, func(sample func(time.Duration), shouldStop func() bool) error {
+			return runConcurrentOperationsByWorkerWithStop(ctx, readers, operations, shouldStop, func(worker, op int) error {
 				return runTreeDBRawWireRangeOperation(ctx, cfg, target, &requestID, int64(worker+1), rangeReadMinAge(op, cfg.Documents), sample, &scratches[worker])
 			})
 		})
@@ -5822,8 +5890,8 @@ func runConcurrentRangePhaseWithOps(ctx context.Context, cfg config, target *ben
 				_ = client.Close()
 			}
 		}()
-		return measureTreeDBProfiledPhase(target, profiler, phaseName, operations, func(sample func(time.Duration)) error {
-			return runConcurrentOperationsByWorker(ctx, readers, operations, func(worker, op int) error {
+		return measureTreeDBProfiledPhaseWithBudget(target, profiler, cfg, phaseName, operations, func(sample func(time.Duration), shouldStop func() bool) error {
+			return runConcurrentOperationsByWorkerWithStop(ctx, readers, operations, shouldStop, func(worker, op int) error {
 				var err error
 				commandBufs[worker], err = runTreeDBRawWireTCPRangeOperation(ctx, cfg, clients[worker], rangeReadMinAge(op, cfg.Documents), sample, commandBufs[worker])
 				return err
@@ -5893,21 +5961,21 @@ func runConcurrentRangePhaseWithOps(ctx context.Context, cfg config, target *ben
 			return phaseResult{}, errors.New("driver-command-raw range phase requires a Mongo driver client")
 		}
 		db := target.client.Database(cfg.Database)
-		return measureTreeDBProfiledPhase(target, profiler, phaseName, operations, func(sample func(time.Duration)) error {
-			return runConcurrentOperations(ctx, readers, operations, func(op int) error {
+		return measureTreeDBProfiledPhaseWithBudget(target, profiler, cfg, phaseName, operations, func(sample func(time.Duration), shouldStop func() bool) error {
+			return runConcurrentOperationsWithStop(ctx, readers, operations, shouldStop, func(op int) error {
 				return runDriverCommandRawRangeOperation(ctx, cfg, db, rangeReadMinAge(op, cfg.Documents), sample)
 			})
 		})
 	}
 	if cfg.ClientMode == clientModeDriverFindRaw {
-		return measureTreeDBProfiledPhase(target, profiler, phaseName, operations, func(sample func(time.Duration)) error {
-			return runConcurrentOperations(ctx, readers, operations, func(op int) error {
+		return measureTreeDBProfiledPhaseWithBudget(target, profiler, cfg, phaseName, operations, func(sample func(time.Duration), shouldStop func() bool) error {
+			return runConcurrentOperationsWithStop(ctx, readers, operations, shouldStop, func(op int) error {
 				return runDriverFindRawRangeOperation(ctx, coll, rangeReadMinAge(op, cfg.Documents), sample)
 			})
 		})
 	}
-	return measureTreeDBProfiledPhase(target, profiler, phaseName, operations, func(sample func(time.Duration)) error {
-		return runConcurrentOperations(ctx, readers, operations, func(op int) error {
+	return measureTreeDBProfiledPhaseWithBudget(target, profiler, cfg, phaseName, operations, func(sample func(time.Duration), shouldStop func() bool) error {
+		return runConcurrentOperationsWithStop(ctx, readers, operations, shouldStop, func(op int) error {
 			return runDriverDecodedRangeOperation(ctx, coll, rangeReadMinAge(op, cfg.Documents), sample)
 		})
 	})
@@ -8042,26 +8110,107 @@ func runLoadBatches(
 	return ctx.Err()
 }
 
+type phaseBudget struct {
+	started         time.Time
+	maxDuration     time.Duration
+	minOps          int
+	hardMaxDuration time.Duration
+}
+
+func isBudgetedBenchmarkPhase(name string) bool {
+	switch name {
+	case "id_find_one", "email_find_one", "id_update_set", "id_delete_one":
+		return true
+	}
+	if strings.HasPrefix(name, "age_range_") {
+		return true
+	}
+	if strings.HasPrefix(name, "concurrent_") && !strings.HasPrefix(name, "concurrent_ping_") {
+		return true
+	}
+	return false
+}
+
+func newPhaseBudget(cfg config, phaseName string) *phaseBudget {
+	if cfg.PhaseMaxDuration <= 0 || !isBudgetedBenchmarkPhase(phaseName) {
+		return nil
+	}
+	minOps := cfg.PhaseMinOps
+	if minOps <= 0 {
+		minOps = 1
+	}
+	hardMax := cfg.PhaseHardMaxDuration
+	if hardMax > 0 && hardMax < cfg.PhaseMaxDuration {
+		hardMax = cfg.PhaseMaxDuration
+	}
+	return &phaseBudget{
+		started:         time.Now(),
+		maxDuration:     cfg.PhaseMaxDuration,
+		minOps:          minOps,
+		hardMaxDuration: hardMax,
+	}
+}
+
+func (b *phaseBudget) shouldStop(completed int) bool {
+	if b == nil || completed <= 0 {
+		return false
+	}
+	elapsed := time.Since(b.started)
+	if b.hardMaxDuration > 0 && elapsed >= b.hardMaxDuration {
+		return true
+	}
+	if completed >= b.minOps && elapsed >= b.maxDuration {
+		return true
+	}
+	return false
+}
+
 func measurePhase(name string, operations int, run func(sample func(time.Duration)) error) (phaseResult, error) {
+	return measurePhaseWithBudget(name, operations, nil, func(sample func(time.Duration), _ func() bool) error {
+		return run(sample)
+	})
+}
+
+func measurePhaseWithBudget(name string, operations int, budget *phaseBudget, run func(sample func(time.Duration), shouldStop func() bool) error) (phaseResult, error) {
 	samples := make([]time.Duration, 0)
 	var samplesMu sync.Mutex
+	var completed atomic.Int64
+	shouldStop := func() bool {
+		if budget == nil {
+			return false
+		}
+		return budget.shouldStop(int(completed.Load()))
+	}
 	start := time.Now()
 	err := run(func(sample time.Duration) {
 		samplesMu.Lock()
 		samples = append(samples, sample)
 		samplesMu.Unlock()
-	})
+		completed.Add(1)
+	}, shouldStop)
 	duration := time.Since(start)
-	return summarizePhase(name, operations, len(samples), duration, samples), err
+	effectiveOps := operations
+	if budget != nil && err == nil && len(samples) < effectiveOps {
+		effectiveOps = len(samples)
+	}
+	return summarizePhase(name, effectiveOps, len(samples), duration, samples), err
 }
 
 func runConcurrentOperations(ctx context.Context, workers, operations int, run func(op int) error) error {
-	return runConcurrentOperationsByWorker(ctx, workers, operations, func(_ int, op int) error {
+	return runConcurrentOperationsWithStop(ctx, workers, operations, nil, run)
+}
+
+func runConcurrentOperationsWithStop(ctx context.Context, workers, operations int, shouldStop func() bool, run func(op int) error) error {
+	return runConcurrentOperationsByWorkerWithStop(ctx, workers, operations, shouldStop, func(_ int, op int) error {
 		return run(op)
 	})
 }
 
 func runConcurrentOperationsByWorker(ctx context.Context, workers, operations int, run func(worker, op int) error) error {
+	return runConcurrentOperationsByWorkerWithStop(ctx, workers, operations, nil, run)
+}
+
+func runConcurrentOperationsByWorkerWithStop(ctx context.Context, workers, operations int, shouldStop func() bool, run func(worker, op int) error) error {
 	workers = effectiveConcurrentWorkers(workers, operations)
 	if workers <= 0 {
 		return nil
@@ -8089,6 +8238,9 @@ func runConcurrentOperationsByWorker(ctx context.Context, workers, operations in
 			defer wg.Done()
 			for {
 				if err := runCtx.Err(); err != nil {
+					return
+				}
+				if shouldStop != nil && shouldStop() {
 					return
 				}
 				op := int(next.Add(1) - 1)

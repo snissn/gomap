@@ -21,7 +21,10 @@ RAW_KEYS="${RAW_KEYS:-}"
 COLLECTION_DOCS="${COLLECTION_DOCS:-}"
 MONGO_DOCS="${MONGO_DOCS:-}"
 COLLECTION_BATCH_SIZE="${COLLECTION_BATCH_SIZE:-16000}"
-COLLECTION_COUNT="${COLLECTION_COUNT:-3}"
+COLLECTION_COUNT="${COLLECTION_COUNT:-}"
+COLLECTION_FAST_DOCS="${COLLECTION_FAST_DOCS:-}"
+COLLECTION_FAST_TIMEOUT="${COLLECTION_FAST_TIMEOUT:-180s}"
+SKIP_COLLECTION_FAST="${SKIP_COLLECTION_FAST:-false}"
 COLLECTION_PROFILES="${COLLECTION_PROFILES:-true}"
 COLLECTION_PROFILE_BENCHTIME="${COLLECTION_PROFILE_BENCHTIME:-}"
 COLLECTION_PROFILE_COUNT="${COLLECTION_PROFILE_COUNT:-1}"
@@ -30,7 +33,15 @@ MONGO_BATCH_SIZE="${MONGO_BATCH_SIZE:-2500}"
 INSERT_PRODUCERS="${INSERT_PRODUCERS:-8}"
 MONGO_LOAD_SCALING_DOCS="${MONGO_LOAD_SCALING_DOCS:-}"
 MONGO_LOAD_SCALING_BATCH_SIZE="${MONGO_LOAD_SCALING_BATCH_SIZE:-1000}"
+MONGO_LOAD_SCALING_MAX_INDEX_ENTRIES="${MONGO_LOAD_SCALING_MAX_INDEX_ENTRIES:-}"
+MONGO_SCALING_DOCS="${MONGO_SCALING_DOCS:-}"
 MONGO_LOAD_PRODUCERS="${MONGO_LOAD_PRODUCERS:-}"
+MONGO_PHASE_MAX_DURATION="${MONGO_PHASE_MAX_DURATION:-}"
+MONGO_PHASE_MIN_OPS="${MONGO_PHASE_MIN_OPS:-}"
+MONGO_PHASE_HARD_MAX_DURATION="${MONGO_PHASE_HARD_MAX_DURATION:-}"
+MONGO_CELL_TIMEOUT="${MONGO_CELL_TIMEOUT:-}"
+MONGO_LOAD_SCALING_CELL_TIMEOUT="${MONGO_LOAD_SCALING_CELL_TIMEOUT:-}"
+MONGO_SCALING_CELL_TIMEOUT="${MONGO_SCALING_CELL_TIMEOUT:-}"
 MONGO_MODE="${MONGO_MODE:-docker}"
 MONGO_URI="${MONGO_URI:-mongodb://127.0.0.1:27017}"
 MONGO_IMAGE="${MONGO_IMAGE:-mongo:latest}"
@@ -245,14 +256,53 @@ while [[ $# -gt 0 ]]; do
       COLLECTION_COUNT="$2"
       shift 2
       ;;
+    --collection-fast-docs)
+      require_value "$1" "${2-}"
+      COLLECTION_FAST_DOCS="$2"
+      shift 2
+      ;;
+    --skip-collection-fast)
+      SKIP_COLLECTION_FAST=true
+      shift
+      ;;
     --mongo-docs)
       require_value "$1" "${2-}"
       MONGO_DOCS="$2"
       shift 2
       ;;
+    --mongo-scaling-docs)
+      require_value "$1" "${2-}"
+      MONGO_SCALING_DOCS="$2"
+      shift 2
+      ;;
     --mongo-load-docs)
       require_value "$1" "${2-}"
       MONGO_LOAD_SCALING_DOCS="$2"
+      shift 2
+      ;;
+    --mongo-load-scaling-max-index-entries)
+      require_value "$1" "${2-}"
+      MONGO_LOAD_SCALING_MAX_INDEX_ENTRIES="$2"
+      shift 2
+      ;;
+    --mongo-phase-max-duration)
+      require_value "$1" "${2-}"
+      MONGO_PHASE_MAX_DURATION="$2"
+      shift 2
+      ;;
+    --mongo-phase-min-ops)
+      require_value "$1" "${2-}"
+      MONGO_PHASE_MIN_OPS="$2"
+      shift 2
+      ;;
+    --mongo-phase-hard-max-duration)
+      require_value "$1" "${2-}"
+      MONGO_PHASE_HARD_MAX_DURATION="$2"
+      shift 2
+      ;;
+    --mongo-cell-timeout)
+      require_value "$1" "${2-}"
+      MONGO_CELL_TIMEOUT="$2"
       shift 2
       ;;
     --mongo-load-batch-size)
@@ -449,18 +499,38 @@ case "$TIER" in
   large)
     RAW_KEYS="${RAW_KEYS:-800000}"
     COLLECTION_DOCS="${COLLECTION_DOCS:-1000000}"
+    COLLECTION_COUNT="${COLLECTION_COUNT:-1}"
     MONGO_DOCS="${MONGO_DOCS:-1000000}"
     MONGO_READS="${MONGO_READS:-100000}"
     MONGO_RANGE_READS="${MONGO_RANGE_READS:-10000}"
     MONGO_UPDATES="${MONGO_UPDATES:-10000}"
     MONGO_CONCURRENT_READS="${MONGO_CONCURRENT_READS:-100000}"
     MONGO_CONCURRENT_WRITES="${MONGO_CONCURRENT_WRITES:-100000}"
+    MONGO_PHASE_MAX_DURATION="${MONGO_PHASE_MAX_DURATION:-3s}"
+    MONGO_PHASE_MIN_OPS="${MONGO_PHASE_MIN_OPS:-1000}"
+    MONGO_PHASE_HARD_MAX_DURATION="${MONGO_PHASE_HARD_MAX_DURATION:-15s}"
+    MONGO_CELL_TIMEOUT="${MONGO_CELL_TIMEOUT:-300s}"
+    MONGO_LOAD_SCALING_CELL_TIMEOUT="${MONGO_LOAD_SCALING_CELL_TIMEOUT:-180s}"
+    MONGO_SCALING_CELL_TIMEOUT="${MONGO_SCALING_CELL_TIMEOUT:-180s}"
+    MONGO_LOAD_SCALING_DOCS="${MONGO_LOAD_SCALING_DOCS:-250000}"
+    MONGO_LOAD_SCALING_MAX_INDEX_ENTRIES="${MONGO_LOAD_SCALING_MAX_INDEX_ENTRIES:-3500000}"
+    MONGO_SCALING_DOCS="${MONGO_SCALING_DOCS:-250000}"
+    if ! bool_true "$SKIP_COLLECTION_FAST" && [[ -z "$COLLECTION_FAST_DOCS" ]]; then
+      if [[ "$DURABILITY_TIER" == "durable" ]]; then
+        COLLECTION_FAST_DOCS=5000000
+      else
+        COLLECTION_FAST_DOCS=10000000
+      fi
+    fi
     ;;
   *)
     echo "invalid --tier $TIER (want smoke, pr, or large)" >&2
     exit 2
     ;;
 esac
+
+COLLECTION_COUNT="${COLLECTION_COUNT:-3}"
+MONGO_SCALING_DOCS="${MONGO_SCALING_DOCS:-$MONGO_DOCS}"
 
 MONGO_LOAD_PRODUCERS="${MONGO_LOAD_PRODUCERS:-1,2,4,8,16,32}"
 MONGO_WRITERS="${MONGO_WRITERS:-1,2,4,8,16,32}"
@@ -781,6 +851,32 @@ run_collections() {
   done
 }
 
+run_collection_fast_10m() {
+  bool_true "$SKIP_COLLECTIONS" && return 0
+  bool_true "$SKIP_COLLECTION_FAST" && return 0
+  [[ -z "$COLLECTION_FAST_DOCS" || "$COLLECTION_FAST_DOCS" == "0" ]] && return 0
+  local root="$RUN_ROOT/collections_fast_10m"
+  mkdir -p "$root"
+  local timeout_prefix=()
+  if [[ -n "$COLLECTION_FAST_TIMEOUT" && "$COLLECTION_FAST_TIMEOUT" != "0" ]] && command -v timeout >/dev/null 2>&1; then
+    timeout_prefix=(timeout --kill-after=15s "$COLLECTION_FAST_TIMEOUT")
+  fi
+  run_logged "collections_fast_10m" env USE_BUILT_BIN=1 \
+    ${timeout_prefix[@]+"${timeout_prefix[@]}"} \
+    ./scripts/bench_collections_canonical.sh \
+      -out-dir "$root/indexes_0" \
+      -docs "$COLLECTION_FAST_DOCS" \
+      -batch-size 16000 \
+      -indexes 0 \
+      -profile "$COLLECTION_TREEDB_PROFILE" \
+      -formats template-v1,bson,json \
+      -benchtime "${COLLECTION_FAST_DOCS}x" \
+      -count 1 \
+      -skip-sqlite \
+      -skip-offline-rewrite \
+      -skip-full-leafgen
+}
+
 mongo_treedb_env_args() {
   MONGO_TREEDB_ENV_ARGS=(
     TREEDB_OPEN_MODE="$MONGO_TREEDB_OPEN_MODE"
@@ -792,6 +888,18 @@ mongo_treedb_env_args() {
   fi
   if [[ -n "$MONGO_WRITE_CONCERN" ]]; then
     MONGO_TREEDB_ENV_ARGS+=(MONGO_WRITE_CONCERN="$MONGO_WRITE_CONCERN")
+  fi
+  if [[ -n "$MONGO_PHASE_MAX_DURATION" ]]; then
+    MONGO_TREEDB_ENV_ARGS+=(PHASE_MAX_DURATION="$MONGO_PHASE_MAX_DURATION")
+  fi
+  if [[ -n "$MONGO_PHASE_MIN_OPS" ]]; then
+    MONGO_TREEDB_ENV_ARGS+=(PHASE_MIN_OPS="$MONGO_PHASE_MIN_OPS")
+  fi
+  if [[ -n "$MONGO_PHASE_HARD_MAX_DURATION" ]]; then
+    MONGO_TREEDB_ENV_ARGS+=(PHASE_HARD_MAX_DURATION="$MONGO_PHASE_HARD_MAX_DURATION")
+  fi
+  if [[ -n "$MONGO_CELL_TIMEOUT" ]]; then
+    MONGO_TREEDB_ENV_ARGS+=(CELL_TIMEOUT="$MONGO_CELL_TIMEOUT")
   fi
 }
 
@@ -910,6 +1018,8 @@ run_mongo_load_scaling() {
     "${MONGO_TREEDB_ENV_ARGS[@]}" \
     MONGO_MAX_POOL_SIZE="$MONGO_MAX_POOL_SIZE" \
     MONGO_MAX_CONNECTING="$MONGO_MAX_CONNECTING" \
+    ${MONGO_LOAD_SCALING_MAX_INDEX_ENTRIES:+MAX_INDEX_ENTRIES="$MONGO_LOAD_SCALING_MAX_INDEX_ENTRIES"} \
+    ${MONGO_LOAD_SCALING_CELL_TIMEOUT:+CELL_TIMEOUT="$MONGO_LOAD_SCALING_CELL_TIMEOUT"} \
     ./scripts/mongo_gateway_load_scaling_bench.sh \
       --out "$root" \
       --docs "$MONGO_LOAD_SCALING_DOCS" \
@@ -936,9 +1046,10 @@ run_mongo_scaling() {
       "${MONGO_TREEDB_ENV_ARGS[@]}" \
       MONGO_MAX_POOL_SIZE="$MONGO_MAX_POOL_SIZE" \
       MONGO_MAX_CONNECTING="$MONGO_MAX_CONNECTING" \
+      ${MONGO_SCALING_CELL_TIMEOUT:+CELL_TIMEOUT="$MONGO_SCALING_CELL_TIMEOUT"} \
       ./scripts/mongo_gateway_scaling_bench.sh \
       --out "$root/indexes_${indexes}" \
-      --docs "$MONGO_DOCS" \
+      --docs "$MONGO_SCALING_DOCS" \
       --indexes "$indexes" \
       --batch-size "$MONGO_BATCH_SIZE" \
       --insert-producers "$INSERT_PRODUCERS" \
@@ -974,6 +1085,7 @@ mkdir -p "$RUN_ROOT"
 write_metadata
 run_raw_engine
 run_collections
+run_collection_fast_10m
 run_mongo_full_sweep
 run_mongo_load_modes
 run_mongo_load_scaling

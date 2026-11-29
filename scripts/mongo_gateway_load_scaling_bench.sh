@@ -20,6 +20,11 @@ MONGO_WRITE_CONCERN="${MONGO_WRITE_CONCERN:-}"
 MONGO_MAX_POOL_SIZE="${MONGO_MAX_POOL_SIZE:-128}"
 MONGO_MAX_CONNECTING="${MONGO_MAX_CONNECTING:-32}"
 TIMEOUT="${TIMEOUT:-120m}"
+PHASE_MAX_DURATION="${PHASE_MAX_DURATION:-}"
+PHASE_MIN_OPS="${PHASE_MIN_OPS:-}"
+PHASE_HARD_MAX_DURATION="${PHASE_HARD_MAX_DURATION:-}"
+MAX_INDEX_ENTRIES="${MAX_INDEX_ENTRIES:-0}"
+CELL_TIMEOUT="${CELL_TIMEOUT:-}"
 TITLE="${TITLE:-Mongo API InsertMany Producer Scaling}"
 TREEDB_PROFILE="${TREEDB_PROFILE:-bench_unsafe}"
 TREEDB_OPEN_MODE="${TREEDB_OPEN_MODE:-legacy}"
@@ -162,6 +167,31 @@ while [[ $# -gt 0 ]]; do
     --timeout)
       require_value "$1" "${2-}"
       TIMEOUT="$2"
+      shift 2
+      ;;
+    --phase-max-duration)
+      require_value "$1" "${2-}"
+      PHASE_MAX_DURATION="$2"
+      shift 2
+      ;;
+    --phase-min-ops)
+      require_value "$1" "${2-}"
+      PHASE_MIN_OPS="$2"
+      shift 2
+      ;;
+    --phase-hard-max-duration)
+      require_value "$1" "${2-}"
+      PHASE_HARD_MAX_DURATION="$2"
+      shift 2
+      ;;
+    --max-index-entries)
+      require_value "$1" "${2-}"
+      MAX_INDEX_ENTRIES="$2"
+      shift 2
+      ;;
+    --cell-timeout)
+      require_value "$1" "${2-}"
+      CELL_TIMEOUT="$2"
       shift 2
       ;;
     --title)
@@ -308,6 +338,11 @@ for producers in $PRODUCERS_LIST; do
     CONCURRENT_WRITER_SWEEP= \
     CONCURRENT_WRITES=0 \
     PROFILE_TREEDB=false \
+    PHASE_MAX_DURATION="$PHASE_MAX_DURATION" \
+    PHASE_MIN_OPS="$PHASE_MIN_OPS" \
+    PHASE_HARD_MAX_DURATION="$PHASE_HARD_MAX_DURATION" \
+    MAX_INDEX_ENTRIES="$MAX_INDEX_ENTRIES" \
+    CELL_TIMEOUT="$CELL_TIMEOUT" \
     ./scripts/mongo_gateway_compare.sh \
       --out "$run_dir" \
       --docs "$DOCS" \

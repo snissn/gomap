@@ -225,6 +225,7 @@ type reportData struct {
 	RawEngine             []rawEngineRun
 	Collections           []collectionRow
 	CollectionComparisons []collectionComparison
+	CollectionsFast       []collectionRow
 	MongoFullSweep        []mongoSummaryRow
 	MongoLoadModes        []loadModeRow
 	MongoLoadScaling      []mongoSummaryRow
@@ -397,6 +398,10 @@ func loadReportData(cfg config) (reportData, error) {
 	if rows, comps, warnings := loadCollections(filepath.Join(cfg.RunRoot, "collections_sqlite_canonical_1m")); len(rows) > 0 || len(comps) > 0 || len(warnings) > 0 {
 		data.Collections = rows
 		data.CollectionComparisons = comps
+		data.Warnings = append(data.Warnings, warnings...)
+	}
+	if rows, _, warnings := loadCollections(filepath.Join(cfg.RunRoot, "collections_fast_10m")); len(rows) > 0 || len(warnings) > 0 {
+		data.CollectionsFast = rows
 		data.Warnings = append(data.Warnings, warnings...)
 	}
 	if rows, err := readMongoSummary(filepath.Join(cfg.RunRoot, "mongo_gateway_full_sweep_1m_expanded", "summary.tsv")); err == nil {
@@ -1739,6 +1744,9 @@ func renderHTML(data reportData) string {
 	renderMongoLoadModes(&b, data.MongoLoadModes)
 	renderMongoScaling(&b, data.MongoScaling)
 	renderCollections(&b, data.Collections, data.CollectionComparisons)
+	if len(data.CollectionsFast) > 0 {
+		renderCollectionsFast(&b, data.CollectionsFast)
+	}
 	renderRawEngine(&b, data.RawEngine)
 	renderProfiles(&b, data.Profiles)
 	b.WriteString(reportInteractiveJS())
@@ -2257,6 +2265,57 @@ func rawTestOrder(test string) string {
 		return fmt.Sprintf("%03d_%s", idx, test)
 	}
 	return "999_" + test
+}
+
+func renderCollectionsFast(b *strings.Builder, rows []collectionRow) {
+	if len(rows) == 0 {
+		return
+	}
+	var filtered []collectionRow
+	for _, r := range rows {
+		if r.Engine == "treedb" && r.IndexCount == 0 && (r.Phase == "insert" || r.Phase == "post_insert" || r.DocsPerSec > 0) {
+			filtered = append(filtered, r)
+		}
+	}
+	if len(filtered) == 0 {
+		filtered = rows
+	}
+	sort.SliceStable(filtered, func(i, j int) bool {
+		if filtered[i].DocumentCount != filtered[j].DocumentCount {
+			return filtered[i].DocumentCount > filtered[j].DocumentCount
+		}
+		return filtered[i].Format < filtered[j].Format
+	})
+	b.WriteString("<section id=\"collections-fast-10m\"><h2>High-Scale Fast-Path Bulk Insert (<code>indexes=0</code>)</h2>")
+	b.WriteString("<p class=\"subtle\">High-scale TreeDB collection bulk-insert showcase (<code>collections_fast_10m/</code>) across <code>template-v1</code>, <code>bson</code>, and <code>json</code>.</p>")
+	tableRows := make([][]string, 0, len(filtered))
+	for _, r := range filtered {
+		formatLabel := r.Format
+		if formatLabel == "" {
+			formatLabel = r.ConfigName
+		}
+		nsPerOp := "-"
+		if r.NsPerDoc > 0 {
+			nsPerOp = fmt.Sprintf("%.1f", r.NsPerDoc)
+		}
+		docsPerSec := "-"
+		if r.DocsPerSec > 0 {
+			docsPerSec = commaInt(int64(math.Round(r.DocsPerSec)))
+		}
+		bytesPerDoc := "-"
+		if r.BytesPerDoc > 0 {
+			bytesPerDoc = fmt.Sprintf("%.1f", r.BytesPerDoc)
+		}
+		tableRows = append(tableRows, []string{
+			formatLabel,
+			commaInt(int64(r.DocumentCount)),
+			docsPerSec,
+			nsPerOp,
+			bytesPerDoc,
+		})
+	}
+	writeTable(b, []string{"format", "docs", "docs/sec", "ns/op", "disk bytes/doc"}, tableRows, numericColumns(1, 2, 3, 4))
+	b.WriteString("</section>")
 }
 
 func renderCollections(b *strings.Builder, rows []collectionRow, comps []collectionComparison) {
@@ -3244,17 +3303,31 @@ func mongoLoadScalingScopeText(rows []mongoSummaryRow) string {
 		return ""
 	}
 	first := rows[0]
+	minDocs, maxDocs := first.Documents, first.Documents
 	for _, row := range rows[1:] {
-		if row.Documents != first.Documents || row.BatchSize != first.BatchSize || row.TreeDBConfig != first.TreeDBConfig || row.MongoConfig != first.MongoConfig {
+		if row.BatchSize != first.BatchSize || row.TreeDBConfig != first.TreeDBConfig || row.MongoConfig != first.MongoConfig {
 			return "mixed document, batch, or client-mode metadata; see raw load-scaling rows"
 		}
+		if row.Documents < minDocs {
+			minDocs = row.Documents
+		}
+		if row.Documents > maxDocs {
+			maxDocs = row.Documents
+		}
 	}
-	parts := []string{fmt.Sprintf("%s docs", commaInt(int64(first.Documents)))}
+	var parts []string
+	if minDocs != maxDocs {
+		parts = append(parts, fmt.Sprintf("%s–%s docs (adaptive by index count)", commaInt(int64(minDocs)), commaInt(int64(maxDocs))))
+	} else {
+		parts = append(parts, fmt.Sprintf("%s docs", commaInt(int64(first.Documents))))
+	}
 	if first.BatchSize > 0 {
 		parts = append(parts, fmt.Sprintf("batch size %s", commaInt(int64(first.BatchSize))))
 	}
-	if batches := mongoLoadBatchCount(first); batches > 0 {
-		parts = append(parts, fmt.Sprintf("%s load batches", commaInt(int64(batches))))
+	if minDocs == maxDocs {
+		if batches := mongoLoadBatchCount(first); batches > 0 {
+			parts = append(parts, fmt.Sprintf("%s load batches", commaInt(int64(batches))))
+		}
 	}
 	if first.TreeDBConfig != "" {
 		parts = append(parts, "TreeDB "+first.TreeDBConfig)
