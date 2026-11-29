@@ -382,6 +382,11 @@ func (db *DB) installPreparedCOWBasisWithLeafPack(basis *cowBackendBasis, covere
 	c.liveCut.Store(next)
 	last := old.refs.Add(-1) == 0
 	c.cutMu.Unlock()
+	if covered != nil && captured != nil {
+		if completer, ok := captured.(backenddb.NativeSemanticHandoffCompleter); ok {
+			completer.CompleteHandoff()
+		}
+	}
 	if last {
 		return old, false, nil
 	}

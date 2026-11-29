@@ -66,6 +66,15 @@ type NativeSemanticState interface {
 	PrepareHandoff(latest NativeSemanticState, accepted *Snapshot) (NativeSemanticState, error)
 }
 
+// NativeSemanticHandoffCompleter optionally notifies a captured state after its
+// accepted handoff has been installed into the active cut and no further
+// PrepareHandoff calls will occur. Implementations may seal further handoffs
+// and synchronously refund unused handoff reservation credit back to the
+// governing maintenance budget before asynchronous last-reference cleanup.
+type NativeSemanticHandoffCompleter interface {
+	CompleteHandoff()
+}
+
 // NativeSemanticProducerPressure is an advisory observation for the current
 // retained state, not an admission promise for an incoming write. A zero value
 // means no observed generation pressure or pending typed construction. Nonzero

@@ -40,25 +40,26 @@ func (a *nativeBuildAllocation) AdmitNativeBytes(n uint64) (*memtable.COWExterna
 // original system-catalog and durable-resource closure must join the same group
 // before any caller may activate the higher-level interface.
 type nativeEngineBuild struct {
-	typed              []nativeTypedBuildWork
-	typedResources     *rootpublication.StableResourceSetBuilder
-	typedClosure       *rootpublication.StableResourceSet
-	typedRequirements  rootpublication.StableLogicalObligationRequirements
-	domains            []*nativeDomainBuild
-	built              []nativeBuiltDomain
-	catalog            *nativeDomainBuild
-	catalogBuilt       nativeBuiltDomain
-	sharedDelta        *batch.Batch
-	sharedDeltaEntries int
-	sharedDeltaCharge  uint64
-	allocation         nativeBuildAllocation
-	collections        int
-	handoffs           int
-	partial            *nativeEngineVersion
-	failure            error
-	started            bool
-	complete           bool
-	refund             *cowbtree.OwnedMapRefund
+	typed                []nativeTypedBuildWork
+	typedResources       *rootpublication.StableResourceSetBuilder
+	typedClosure         *rootpublication.StableResourceSet
+	typedRequirements    rootpublication.StableLogicalObligationRequirements
+	domains              []*nativeDomainBuild
+	built                []nativeBuiltDomain
+	catalog              *nativeDomainBuild
+	catalogBuilt         nativeBuiltDomain
+	sharedDelta          *batch.Batch
+	sharedDeltaEntries   int
+	sharedDeltaCharge    uint64
+	singleHandoffPromise uint64
+	allocation           nativeBuildAllocation
+	collections          int
+	handoffs             int
+	partial              *nativeEngineVersion
+	failure              error
+	started              bool
+	complete             bool
+	refund               *cowbtree.OwnedMapRefund
 }
 
 func nativeEngineBuildMaxSourceEntries(captured *nativeEngineVersion, target uint64) int {
@@ -232,14 +233,15 @@ func prepareNativeEngineBuildForCompaction(captured *nativeEngineVersion, basis 
 	refund := new(cowbtree.OwnedMapRefund)
 	refund.Init(lease)
 	b := &nativeEngineBuild{
-		domains:            make([]*nativeDomainBuild, 0, domains),
-		built:              make([]nativeBuiltDomain, 0, domains),
-		collections:        collections,
-		sharedDelta:        sharedDelta,
-		sharedDeltaEntries: sharedEntries,
-		sharedDeltaCharge:  sharedCharge,
-		allocation:         nativeBuildAllocation{NativeSemanticAllocator: captured.maintenance, parent: lease, floor: floor},
-		refund:             refund,
+		domains:              make([]*nativeDomainBuild, 0, domains),
+		built:                make([]nativeBuiltDomain, 0, domains),
+		collections:          collections,
+		sharedDelta:          sharedDelta,
+		sharedDeltaEntries:   sharedEntries,
+		sharedDeltaCharge:    sharedCharge,
+		singleHandoffPromise: promise / 2,
+		allocation:           nativeBuildAllocation{NativeSemanticAllocator: captured.maintenance, parent: lease, floor: floor},
+		refund:               refund,
 	}
 	captured.build = b
 	if operation != nil {
@@ -478,7 +480,32 @@ func (b *nativeEngineBuild) prepareHandoff(latest *nativeEngineVersion) (*native
 		b.partial, b.failure = next, err
 		return nil, err // partial belongs to this original, never the caller
 	}
+	// Release unused credit from the completed handoff immediately so the
+	// maintenance budget is not held hostage until asynchronous last-reference
+	// cleanup drains this captured engine version.
+	if b.allocation.parent != nil {
+		retained := b.allocation.floor
+		if b.handoffs < 2 && b.singleHandoffPromise <= ^uint64(0)-retained {
+			retained += b.singleHandoffPromise
+		} else if b.handoffs < 2 {
+			retained = ^uint64(0)
+		}
+		if retained != ^uint64(0) {
+			if shrinkErr := b.allocation.parent.ShrinkToNativeFloor(retained); shrinkErr != nil {
+				b.partial, b.failure = next, shrinkErr
+				return nil, shrinkErr
+			}
+		}
+	}
 	return next, nil
+}
+
+func (b *nativeEngineBuild) completeHandoff() {
+	if b == nil || b.failure != nil || !b.complete || b.allocation.parent == nil {
+		return
+	}
+	b.handoffs = 2
+	_ = b.allocation.parent.ShrinkToNativeFloor(b.allocation.floor)
 }
 
 // finish runs before the containing Engine's directories can drop any source

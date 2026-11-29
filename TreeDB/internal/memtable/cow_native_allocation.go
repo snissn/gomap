@@ -33,6 +33,49 @@ func (l *COWExternalLease) ShrinkNativeBytes(bytes, retainedBytes uint64) error 
 	b.stats.TotalBytes -= bytes
 	b.stats.ReservedBytes -= bytes
 	b.stats.ExternalBytes -= bytes
+	if bytes != 0 && b.maintenanceChild {
+		b.maintenanceRefunds++
+	}
+	b.updateFastHeadroomLocked()
+	return nil
+}
+
+// ShrinkToNativeFloor returns any unused credit above retainedBytes (plus this
+// receipt's own header) from the SAME original reservation. It is a no-op when
+// the receipt is already at floor, and refuses with ErrCOWCapacity if l.charge
+// is below floor. Like ShrinkNativeBytes, it needs no admission and remains
+// valid after budget Close.
+func (l *COWExternalLease) ShrinkToNativeFloor(retainedBytes uint64) error {
+	if l == nil || l.budget == nil {
+		return ErrCOWClosed
+	}
+	if l.embedded {
+		return ErrCOWCapacity
+	}
+	floor, ok := cowAdd(retainedBytes, cowAllocation(uint64(unsafe.Sizeof(COWExternalLease{}))))
+	if !ok {
+		return ErrCOWCapacity
+	}
+	b := l.budget
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if l.closed {
+		return ErrCOWClosed
+	}
+	if l.charge < floor {
+		return ErrCOWCapacity
+	}
+	delta := l.charge - floor
+	if delta == 0 {
+		return nil
+	}
+	l.charge = floor
+	b.stats.TotalBytes -= delta
+	b.stats.ReservedBytes -= delta
+	b.stats.ExternalBytes -= delta
+	if b.maintenanceChild {
+		b.maintenanceRefunds++
+	}
 	b.updateFastHeadroomLocked()
 	return nil
 }
