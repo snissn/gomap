@@ -68,10 +68,11 @@ func (c *Collection) AcquireVectorPartitionScopedOwnerPinWithContextV1(
 		if err != nil {
 			return err
 		}
-		if c.meta.Options.ColumnStore == nil || c.meta.Options.ColumnStore.AssetManager == nil {
+		meta := c.currentMeta()
+		if meta.Options.ColumnStore == nil || meta.Options.ColumnStore.AssetManager == nil {
 			return fmt.Errorf("%w: missing local asset manager", ErrVectorPartitionSearchUnavailable)
 		}
-		if err := verifyVectorPartitionAssetsWithContextV1(ctx, c.db.ColumnAssetRootDir(), c.meta.Options.ColumnStore.AssetManager.Namespace, assets); err != nil {
+		if err := verifyVectorPartitionAssetsWithContextV1(ctx, c.db.ColumnAssetRootDir(), meta.Options.ColumnStore.AssetManager.Namespace, assets); err != nil {
 			return err
 		}
 		if err := ctx.Err(); err != nil {

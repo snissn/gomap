@@ -31,13 +31,13 @@ func (c *Collection) prepareNativeInsertBatchOwned(ids, documents [][]byte, maxO
 	}
 	// The handle's immutable schema permits rejecting unsupported requests and
 	// limits before capturing an opening. Validate the actual bound schema too.
-	if err := validatePreparedInsert(c.meta, ids, documents, maxOwnedBytes); err != nil {
+	if err := validatePreparedInsert(c.currentMeta(), ids, documents, maxOwnedBytes); err != nil {
 		return nil, err
 	}
-	if err := nativeTypedProfile(c.nativeJSON.db, c.meta); err != nil {
+	if err := nativeTypedProfile(c.nativeJSON.db, c.currentMeta()); err != nil {
 		return nil, err
 	}
-	owned, reserve, err := nativePreparedInsertBudget(c.meta, ids, documents)
+	owned, reserve, err := nativePreparedInsertBudget(c.currentMeta(), ids, documents)
 	if err != nil {
 		return nil, err
 	}

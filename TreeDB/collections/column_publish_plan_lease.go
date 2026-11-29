@@ -74,9 +74,9 @@ func newColumnPublishPlanLease(collection *Collection, plan ColumnPublishPlan) (
 		plan.releaseStableResources()
 		return nil, errors.New("collections: column publish plan lease requires an enabled bound plan")
 	}
-	if collection.meta.Name != "" && plan.Collection != collection.meta.Name {
+	if collectionName := collection.collectionName(); collectionName != "" && plan.Collection != collectionName {
 		plan.releaseStableResources()
-		return nil, fmt.Errorf("collections: column publish plan lease collection %q does not match %q", plan.Collection, collection.meta.Name)
+		return nil, fmt.Errorf("collections: column publish plan lease collection %q does not match %q", plan.Collection, collectionName)
 	}
 
 	var verifiedIdentities map[string]stableColumnAssetCleanupIdentity

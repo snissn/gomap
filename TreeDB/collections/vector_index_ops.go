@@ -118,7 +118,7 @@ func (c *Collection) validatedVectorFromDocumentPreparedV1(index string, format 
 }
 
 func (c *Collection) validatedVectorFromDefinitionV1(def VectorIndexDefinition, format DocumentFormat, document []byte) ([]float32, error) {
-	want, err := normalizeDocumentFormat(c.meta.Options.DocumentFormat)
+	want, err := normalizeDocumentFormat(c.currentMeta().Options.DocumentFormat)
 	if err != nil {
 		return nil, err
 	}
@@ -170,7 +170,7 @@ func (c *Collection) declaredVectorIndexDefinitionPrepared(name string) (VectorI
 		return VectorIndexDefinition{}, backenddb.ErrClosed
 	}
 	defer func() { _ = snap.Close() }()
-	catalog, err := loadCollectionCatalog(snap, c.meta.Name)
+	catalog, err := loadCollectionCatalog(snap, c.currentMeta().Name)
 	if err != nil {
 		return VectorIndexDefinition{}, err
 	}
@@ -206,7 +206,7 @@ func (c *Collection) vectorIndexStatus(name string, inspectNativeRoot bool) (Vec
 	}
 	defer func() { _ = snap.Close() }()
 	snap.MarkForegroundRead()
-	catalog, err := loadCollectionCatalog(snap, c.meta.Name)
+	catalog, err := loadCollectionCatalog(snap, c.currentMeta().Name)
 	if err != nil {
 		return VectorIndexStatus{}, err
 	}

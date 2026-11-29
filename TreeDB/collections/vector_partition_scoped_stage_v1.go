@@ -85,10 +85,11 @@ func (c *Collection) StageVectorPartitionScopedManifestWithContextV1(
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		meta := c.currentMeta()
 		var def *VectorIndexDefinition
-		for i := range c.meta.VectorIndexes {
-			if c.meta.VectorIndexes[i].Name == ready.IndexName {
-				def = &c.meta.VectorIndexes[i]
+		for i := range meta.VectorIndexes {
+			if meta.VectorIndexes[i].Name == ready.IndexName {
+				def = &meta.VectorIndexes[i]
 				break
 			}
 		}
@@ -98,10 +99,10 @@ func (c *Collection) StageVectorPartitionScopedManifestWithContextV1(
 		if err := authority.ValidateVectorPartitionScopedStageV1(ctx, ready, scope); err != nil {
 			return err
 		}
-		if c.meta.Options.ColumnStore == nil || c.meta.Options.ColumnStore.AssetManager == nil {
+		if meta.Options.ColumnStore == nil || meta.Options.ColumnStore.AssetManager == nil {
 			return fmt.Errorf("%w: missing local asset manager", ErrVectorPartitionManifestInvalid)
 		}
-		if err := verifyVectorPartitionAssetsWithContextV1(ctx, c.db.ColumnAssetRootDir(), c.meta.Options.ColumnStore.AssetManager.Namespace, assets); err != nil {
+		if err := verifyVectorPartitionAssetsWithContextV1(ctx, c.db.ColumnAssetRootDir(), meta.Options.ColumnStore.AssetManager.Namespace, assets); err != nil {
 			return err
 		}
 		if err := authority.ValidateVectorPartitionScopedStageV1(ctx, ready, scope); err != nil {

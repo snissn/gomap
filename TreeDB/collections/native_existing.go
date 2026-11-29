@@ -75,13 +75,14 @@ func (m *CollectionManager) openNativeCollection(name string) (collection *Colle
 	if cached, ok := m.nativeJSON.openCache.Load(name); ok {
 		entry := cached.(*nativeOpenCacheEntry)
 		if entry.schema.Value() == state.schema && entry.coord != nil {
-			return &Collection{
+			col := &Collection{
 				manager:                 m,
 				nativeJSON:              m.nativeJSON,
 				nativeSchemaCoordinator: entry.coord,
 				name:                    name,
-				meta:                    entry.meta,
-			}, nil
+			}
+			col.setMetaPtr(&entry.meta)
+			return col, nil
 		}
 	}
 	meta := state.schema.meta.copy()
@@ -92,12 +93,15 @@ func (m *CollectionManager) openNativeCollection(name string) (collection *Colle
 	if len(meta.VectorIndexes) != 0 {
 		coord.hasNativeVectorIndexes.Store(true)
 	}
-	m.nativeJSON.openCache.Store(name, &nativeOpenCacheEntry{
+	entry := &nativeOpenCacheEntry{
 		schema: weak.Make(state.schema),
 		meta:   *meta,
 		coord:  coord,
-	})
-	return &Collection{manager: m, nativeJSON: m.nativeJSON, nativeSchemaCoordinator: coord, name: name, meta: *meta}, nil
+	}
+	m.nativeJSON.openCache.Store(name, entry)
+	col := &Collection{manager: m, nativeJSON: m.nativeJSON, nativeSchemaCoordinator: coord, name: name}
+	col.setMetaPtr(&entry.meta)
+	return col, nil
 }
 
 // InsertBatchValidatedBSONNoResultIDs inserts validated BSON documents without

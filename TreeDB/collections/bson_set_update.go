@@ -317,10 +317,10 @@ func (c *Collection) UpdateBSONSetBatchWithCommandWALIntent(setItems []BSONSetUp
 	if err != nil {
 		return nil, err
 	}
-	if err := c.requireColumnStoreCommandWAL(c.meta, commandWALIntent); err != nil {
+	if err := c.requireColumnStoreCommandWAL(c.currentMeta(), commandWALIntent); err != nil {
 		return nil, err
 	}
-	if err := requireColumnStoreWriteOperationSupported(c.meta, ColumnPublishOperationUpdate); err != nil {
+	if err := requireColumnStoreWriteOperationSupported(c.currentMeta(), ColumnPublishOperationUpdate); err != nil {
 		return nil, err
 	}
 	results, batched, err := c.updateBatchOwnedItemsWithCommandWALIntent(ownedItems, updateBatchModeAny, commandWALIntent, admission)

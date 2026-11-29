@@ -703,7 +703,7 @@ func testTypedGraphBaseSchemaCleanup(t *testing.T, col *Collection, publishBackf
 	if err != nil {
 		t.Fatal(err)
 	}
-	col.meta = changed
+	col.setMeta(changed)
 	next := cloneCatalogAfterSchemaChange(catalog, changed, nil, nil)
 	if next.typedGraphBase != nil || catalog.typedGraphBase == nil {
 		t.Fatal("schema clone retained owner or mutated pinned source")

@@ -115,7 +115,7 @@ func staleNativeSnapshotSaveStatus(c *Collection, idx *columnGraphPartitionLiveC
 		}
 		return status, false, nil
 	}
-	if idx.isNativePersistent() || collectionMetaDeclaresNativeVectorIndex(c.meta, idx.name) {
+	if idx.isNativePersistent() || collectionMetaDeclaresNativeVectorIndex(c.currentMeta(), idx.name) {
 		status.ExactFallbackReason = vectorIndexFallbackStaleRuntimeIndex
 		return status, true, nil
 	}
@@ -154,14 +154,14 @@ func (idx *columnGraphPartitionLiveCarrier) saveNativeSnapshotPreparedWithComman
 		return status, backenddb.ErrClosed
 	}
 	defer func() { _ = pin.Close() }()
-	catalog, err := loadCollectionCatalog(pin, c.meta.Name)
+	catalog, err := loadCollectionCatalog(pin, c.currentMeta().Name)
 	if err != nil {
 		return status, err
 	}
 	if catalog == nil {
 		return status, errCollectionNotFound
 	}
-	c.meta = catalog.meta
+	c.setMeta(catalog.meta)
 	def, ok := findVectorIndex(catalog.meta.VectorIndexes, idx.name)
 	if !ok || !vectorIndexDefinitionUsesPersistentRuntime(def, idx) {
 		return status, fmt.Errorf("%w: %q", errVectorIndexNotDeclared, idx.name)
@@ -334,7 +334,7 @@ func (c *Collection) installColumnGraphPartitionLiveCarrier(candidate *columnGra
 		return nil, backenddb.ErrClosed
 	}
 	defer func() { _ = snap.Close() }()
-	catalog, err := loadCollectionCatalog(snap, c.meta.Name)
+	catalog, err := loadCollectionCatalog(snap, c.currentMeta().Name)
 	if err != nil {
 		return nil, err
 	}
@@ -371,7 +371,7 @@ func (c *Collection) installColumnGraphPartitionLiveCarrier(candidate *columnGra
 	if current != nil && current.needsNativeAutoPersist() && !replaceCurrentUnchanged {
 		return nil, fmt.Errorf("%w: refusing to replace dirty registered index %q", errVectorIndexStaleNativeRoot, def.Name)
 	}
-	c.meta = catalog.meta
+	c.setMeta(catalog.meta)
 	c.rememberCatalog(snap, catalog)
 	candidate.invalidateSourceDocumentRoots()
 	c.registerColumnGraphPartitionLiveCarrier(candidate)
@@ -390,7 +390,7 @@ func (c *Collection) installColumnGraphPartitionLiveCarrier(candidate *columnGra
 		rollback()
 		return nil, backenddb.ErrClosed
 	}
-	postCatalog, err := loadCollectionCatalog(postInstall, c.meta.Name)
+	postCatalog, err := loadCollectionCatalog(postInstall, c.currentMeta().Name)
 	if err != nil {
 		_ = postInstall.Close()
 		rollback()
@@ -514,14 +514,14 @@ func (idx *columnGraphPartitionLiveCarrier) saveNativeDeltaSnapshotWithAdmission
 		return status, backenddb.ErrClosed
 	}
 	defer func() { _ = pin.Close() }()
-	catalog, err := loadCollectionCatalog(pin, c.meta.Name)
+	catalog, err := loadCollectionCatalog(pin, c.currentMeta().Name)
 	if err != nil {
 		return status, err
 	}
 	if catalog == nil {
 		return status, errCollectionNotFound
 	}
-	c.meta = catalog.meta
+	c.setMeta(catalog.meta)
 	def, ok := findVectorIndex(catalog.meta.VectorIndexes, idx.name)
 	if !ok || !vectorIndexDefinitionUsesPersistentRuntime(def, idx) {
 		return status, fmt.Errorf("%w: %q", errVectorIndexNotDeclared, idx.name)

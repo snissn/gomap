@@ -137,7 +137,7 @@ func (s *VectorPartitionPagedSourceSessionV2) verifyPreparedSourcesV2(ctx contex
 		return err
 	}
 	var rows uint64
-	cfg := s.collection.meta.Options.ColumnStore
+	cfg := s.collection.currentMeta().Options.ColumnStore
 	if cfg == nil || cfg.AssetManager == nil {
 		return fmt.Errorf("%w: source asset namespace", ErrVectorPartitionManifestInvalid)
 	}

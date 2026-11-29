@@ -3543,7 +3543,7 @@ func (c *Collection) ReclaimVectorPartitionGenerationV1(ctx context.Context, ind
 		reclaimIDs := make(map[string]struct{}, len(records))
 		refs := make([]ColumnAssetRef, 0, len(records)*2)
 		expectedNamespace := ""
-		if cfg := c.meta.Options.ColumnStore; cfg != nil && cfg.AssetManager != nil {
+		if cfg := c.currentMeta().Options.ColumnStore; cfg != nil && cfg.AssetManager != nil {
 			expectedNamespace = cfg.AssetManager.Namespace
 		}
 		if expectedNamespace == "" {
@@ -3727,10 +3727,11 @@ func (c *Collection) publishVectorPartitionManifestModeV1(m VectorPartitionManif
 		if m.Collection != c.name {
 			return fmt.Errorf("collections: vector partition collection %q does not match %q", m.Collection, c.name)
 		}
+		meta := c.currentMeta()
 		var def *VectorIndexDefinition
-		for i := range c.meta.VectorIndexes {
-			if c.meta.VectorIndexes[i].Name == m.IndexName {
-				def = &c.meta.VectorIndexes[i]
+		for i := range meta.VectorIndexes {
+			if meta.VectorIndexes[i].Name == m.IndexName {
+				def = &meta.VectorIndexes[i]
 				break
 			}
 		}
@@ -3765,7 +3766,7 @@ func (c *Collection) publishVectorPartitionManifestModeV1(m VectorPartitionManif
 		// raw durable reference is published. This closes the GC/rewrite-wins order:
 		// a manifest may not turn a reclaimed ref into dangling durable state.
 		namespace := ""
-		if cfg := c.meta.Options.ColumnStore; cfg != nil && cfg.AssetManager != nil {
+		if cfg := c.currentMeta().Options.ColumnStore; cfg != nil && cfg.AssetManager != nil {
 			namespace = cfg.AssetManager.Namespace
 		}
 		assets := append([]VectorPartitionAssetV1(nil), m.Assets...)

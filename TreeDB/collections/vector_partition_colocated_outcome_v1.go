@@ -183,7 +183,7 @@ func (owner *CommandWALAdmittedCollection) prepareVectorPartitionColocatedMutati
 	// Indexed schemas normalize BufferedIndexedWrites even when ColumnStore
 	// writes publish synchronously. Prepared admission flushed buffered work;
 	// these physical-column mutations use the immediate WAL/root publication.
-	if !columnStoreWriteEnabled(c.meta) || !VectorPartitionLiveDocumentProofSupportedV1(c.meta) {
+	if !columnStoreWriteEnabled(c.currentMeta()) || !VectorPartitionLiveDocumentProofSupportedV1(c.currentMeta()) {
 		return v, ErrVectorIndexPartitionLiveUnavailableV1
 	}
 	matched, affected := uint64(0), uint64(0)
@@ -196,7 +196,7 @@ func (owner *CommandWALAdmittedCollection) prepareVectorPartitionColocatedMutati
 			affected = 1
 		}
 	} else {
-		items, err := colocatedVectorMutationUpdateItemsV1(c.meta, v, [][]byte{v.ID}, [][]byte{v.Document})
+		items, err := colocatedVectorMutationUpdateItemsV1(c.currentMeta(), v, [][]byte{v.ID}, [][]byte{v.Document})
 		if err != nil {
 			return v, err
 		}
@@ -493,7 +493,7 @@ func (c *Collection) colocatedVectorMutationLogicalStateV1(ctx context.Context, 
 	if c == nil || c.db == nil {
 		return nil, latest, backenddb.ErrClosed
 	}
-	if !columnStoreWriteEnabled(c.meta) {
+	if !columnStoreWriteEnabled(c.currentMeta()) {
 		return nil, latest, nil
 	}
 	if err := ctx.Err(); err != nil {

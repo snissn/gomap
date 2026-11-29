@@ -303,7 +303,7 @@ func (c *Collection) columnStoreCompact(ctx context.Context, opts ColumnStoreCom
 	stats.SystemRoot = newSystemRoot
 	stats.MutationPartsAfter = 0
 	nextCatalog := cloneCatalogWithRootUpdates(state.catalog, updatedMeta, rootNames, rootIDs)
-	c.meta = updatedMeta
+	c.setMeta(updatedMeta)
 	c.rememberCatalogAtSystemRoot(newSystemRoot, nextCatalog)
 	c.noteWriteDomainCatalog(newSystemRoot, nextCatalog)
 	return stats, nil
@@ -322,7 +322,7 @@ func (c *Collection) loadColumnStoreCompactionStateWithBudget(ctx context.Contex
 		return columnStoreCompactionState{}, nil, backenddb.ErrClosed
 	}
 	closeState := func() { _ = snap.Close() }
-	catalog, err := loadCollectionCatalog(snap, c.meta.Name)
+	catalog, err := loadCollectionCatalog(snap, c.currentMeta().Name)
 	if err != nil {
 		closeState()
 		return columnStoreCompactionState{}, nil, err

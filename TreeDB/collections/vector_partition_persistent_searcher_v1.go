@@ -1867,7 +1867,7 @@ func (c *Collection) validateVectorPartitionAssetMembershipBindingsForGraphVaria
 	if !hasNative {
 		return nil
 	}
-	def, ok := findVectorIndex(c.meta.VectorIndexes, manifest.IndexName)
+	def, ok := findVectorIndex(c.currentMeta().VectorIndexes, manifest.IndexName)
 	if !ok {
 		return ErrVectorPartitionSearchUnavailable
 	}
@@ -2010,7 +2010,7 @@ func (c *Collection) ValidateVectorPartitionLocalConstructionEvidenceV1(ctx cont
 	if _, err := VectorPartitionLocalGraphVariantIdentityV1(variant); err != nil {
 		return fmt.Errorf("%w: construction evidence variant %q", ErrVectorPartitionSearchUnavailable, variant)
 	}
-	def, ok := findVectorIndex(c.meta.VectorIndexes, index)
+	def, ok := findVectorIndex(c.currentMeta().VectorIndexes, index)
 	if !ok || manifest.IndexDefinitionDigest != VectorIndexDefinitionDigestV1(def) {
 		return fmt.Errorf("%w: construction evidence index definition", ErrVectorPartitionSearchUnavailable)
 	}
@@ -2635,11 +2635,11 @@ func (c *Collection) materializeVectorPartitionLocalSearchAssetsVariantV1(index 
 	if index == "" || index != manifest.IndexName {
 		return nil, nil, fmt.Errorf("%w: index/manifest mismatch", ErrVectorPartitionSearchUnavailable)
 	}
-	cfg := c.meta.Options.ColumnStore
+	cfg := c.currentMeta().Options.ColumnStore
 	if cfg == nil || cfg.AssetManager == nil {
 		return nil, nil, fmt.Errorf("%w: column asset manager", ErrVectorPartitionSearchUnavailable)
 	}
-	def, ok := findVectorIndex(c.meta.VectorIndexes, index)
+	def, ok := findVectorIndex(c.currentMeta().VectorIndexes, index)
 	if !ok || def.Metric != VectorMetricCosine || def.Encoding != VectorIndexEncodingFloat32 {
 		return nil, nil, fmt.Errorf("%w: native FP32 cosine index", ErrVectorPartitionSearchUnavailable)
 	}
@@ -3172,7 +3172,7 @@ func (c *Collection) openVectorPartitionLocalSearcherForOfflineAssetWithContextV
 	if manifest.Collection != c.name || manifest.IndexName != index || manifest.Generation == 0 || asset.PartitionID >= manifest.PartitionCount || asset.ID != vectorPartitionLocalAssetIDV1(asset.PartitionID) {
 		return nil, fmt.Errorf("%w: offline pack identity", ErrVectorPartitionSearchUnavailable)
 	}
-	def, ok := findVectorIndex(c.meta.VectorIndexes, index)
+	def, ok := findVectorIndex(c.currentMeta().VectorIndexes, index)
 	if !ok || manifest.IndexDefinitionDigest != VectorIndexDefinitionDigestV1(def) {
 		return nil, fmt.Errorf("%w: offline index identity", ErrVectorPartitionSearchUnavailable)
 	}
@@ -3236,7 +3236,7 @@ func (c *Collection) OpenVectorPartitionLocalSearcherForGenerationWithContextV1(
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	def, ok := findVectorIndex(c.meta.VectorIndexes, index)
+	def, ok := findVectorIndex(c.currentMeta().VectorIndexes, index)
 	if !ok || m.IndexName != index || m.IndexDefinitionDigest != VectorIndexDefinitionDigestV1(def) || def.Metric != VectorMetricCosine || def.Encoding != VectorIndexEncodingFloat32 {
 		return nil, fmt.Errorf("%w: stale index definition", ErrVectorPartitionSearchUnavailable)
 	}
@@ -3423,7 +3423,7 @@ func (c *Collection) openVectorPartitionLocalSearcherForPreparedAssetsWithSource
 	if skipLocalSource && (allowLiveRecovery || allowOfflineNative || prepareStableIDOrdinals) {
 		return nil, fmt.Errorf("%w: scoped source mode cannot use recovery or offline options", ErrVectorPartitionSearchUnavailable)
 	}
-	def, ok := findVectorIndex(c.meta.VectorIndexes, index)
+	def, ok := findVectorIndex(c.currentMeta().VectorIndexes, index)
 	if !ok || indexDefinitionDigest != VectorIndexDefinitionDigestV1(def) || def.Metric != VectorMetricCosine || def.Encoding != VectorIndexEncodingFloat32 {
 		return nil, fmt.Errorf("%w: stale index definition", ErrVectorPartitionSearchUnavailable)
 	}
@@ -3479,7 +3479,7 @@ func (c *Collection) openVectorPartitionLocalSearcherForPreparedAssetsWithSource
 	if !liveRecovery && !skipLocalSource && vectorPartitionLocalGraphVariantMembershipDigestV1(recomputedMembershipDigest, graphVariant) != expectedMembershipDigest {
 		return nil, fmt.Errorf("%w: descriptor membership digest mismatch", ErrVectorPartitionSearchUnavailable)
 	}
-	namespace := c.meta.Options.ColumnStore.AssetManager.Namespace
+	namespace := c.currentMeta().Options.ColumnStore.AssetManager.Namespace
 	if len(assetGroup) == 0 {
 		assetGroup = []VectorPartitionAssetV1{*asset}
 	}

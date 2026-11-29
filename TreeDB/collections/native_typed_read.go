@@ -146,7 +146,10 @@ func (r *NativeJSONRead) nativeTypedReadViewCharge() (uint64, error) {
 func (r *NativeJSONRead) nativeTypedReadCollection() *Collection {
 	roots := make(map[string]uint64)
 	r.collection.domains.Scan(func(name string, d *nativeDomainState) bool { roots[r.meta.Name+"/"+name] = d.baseRoot; return true })
-	return &Collection{db: r.database, meta: r.meta, name: r.meta.Name, catalog: newCollectionCatalog(r.meta, roots), nativeOperationLocalReads: true}
+	catalog := newCollectionCatalog(r.meta, roots)
+	col := &Collection{db: r.database, name: r.meta.Name, catalog: catalog, nativeOperationLocalReads: true}
+	col.setMetaPtr(&catalog.meta)
+	return col
 }
 
 // reconstructTyped borrows only the original complete-cut catalog and basis.

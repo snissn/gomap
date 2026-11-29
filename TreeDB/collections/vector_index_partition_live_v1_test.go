@@ -851,13 +851,13 @@ func TestVectorIndexPartitionLiveReplayUsesPublicationSequenceV1(t *testing.T) {
 	if snap == nil {
 		t.Fatal("missing base snapshot")
 	}
-	catalog, err := loadCollectionCatalog(snap, collection.meta.Name)
+	catalog, err := loadCollectionCatalog(snap, collection.collectionName())
 	if err != nil {
 		_ = snap.Close()
 		t.Fatal(err)
 	}
 	input := columnWritePublishInput{
-		meta: collection.meta, catalog: catalog,
+		meta: collection.currentMeta(), catalog: catalog,
 		baseCommitSeq: snapshotCommitSeq(snap), baseSystemRoot: snapshotSystemRoot(snap),
 		commandWALIntent: &backenddb.CommandWALIntent{}, operation: ColumnPublishOperationDelete,
 		sourceDeleteDocuments: []columnWriteDocument{{ID: []byte("a")}},
@@ -2574,7 +2574,7 @@ func TestVectorIndexPartitionLiveFailedBindingPublicationUnregistersCarrierV1(t 
 	var restoreCatalogHook func()
 	restoreBindingHook := setVectorPartitionLiveBeforeBindingPublicationHookForTest(func() {
 		restoreCatalogHook = setTestCollectionCatalogLoadHookForTest(func(ctx collectionCatalogLoadFaultContext) error {
-			if ctx.Collection == collection.meta.Name && ctx.Stage == collectionCatalogLoadFaultMeta {
+			if ctx.Collection == collection.collectionName() && ctx.Stage == collectionCatalogLoadFaultMeta {
 				return publishErr
 			}
 			return nil

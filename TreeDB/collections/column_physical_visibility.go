@@ -43,9 +43,7 @@ func (c *Collection) scanColumnPhysicalVisibleRowsWithReadIntegrity(projected []
 	}
 	defer func() { _ = snap.Close() }()
 	snap.MarkForegroundRead()
-	c.catalogMu.RLock()
-	collectionName := c.meta.Name
-	c.catalogMu.RUnlock()
+	collectionName := c.collectionName()
 	catalog, err := loadCollectionCatalog(snap, collectionName)
 	if err != nil {
 		return columnPhysicalVisibilityResult{}, err

@@ -3791,8 +3791,8 @@ func TestCollectionCommandWALCreateCollectionReplaySameMetadataIdempotent(t *tes
 	if err != nil {
 		t.Fatalf("OpenCollection after idempotent replay: %v", err)
 	}
-	if normalizedDocumentFormat(col.meta.Options.DocumentFormat) != DocumentFormatJSON {
-		t.Fatalf("document format=%q, want json", col.meta.Options.DocumentFormat)
+	if normalizedDocumentFormat(col.currentMeta().Options.DocumentFormat) != DocumentFormatJSON {
+		t.Fatalf("document format=%q, want json", col.currentMeta().Options.DocumentFormat)
 	}
 	if got := reopen.State().AppliedCommandLSN; got != 1 {
 		t.Fatalf("AppliedCommandLSN=%d, want 1", got)
@@ -4002,8 +4002,8 @@ func TestCollectionCommandWALCreateCollectionReplayIncompatibleMetadataFailsClos
 	if err != nil {
 		t.Fatalf("OpenCollection after removing failed frame: %v", err)
 	}
-	if normalizedDocumentFormat(col.meta.Options.DocumentFormat) != DocumentFormatJSON {
-		t.Fatalf("document format after failed replay=%q, want original json", col.meta.Options.DocumentFormat)
+	if normalizedDocumentFormat(col.currentMeta().Options.DocumentFormat) != DocumentFormatJSON {
+		t.Fatalf("document format after failed replay=%q, want original json", col.currentMeta().Options.DocumentFormat)
 	}
 	if got := inspect.State().AppliedCommandLSN; got != 0 {
 		t.Fatalf("AppliedCommandLSN after failed replay=%d, want original 0", got)

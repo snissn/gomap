@@ -14,12 +14,13 @@ func TestBSONSetDocumentFormatUsesPublishedCatalogDuringMetadataRefresh(t *testi
 	// Native publication refreshes the handle metadata while ingress can run
 	// before admission. The catalog is the immutable schema authority.
 	meta := CollectionMeta{Options: CollectionOptions{DocumentFormat: DocumentFormatBSON}}
-	col := &Collection{meta: meta, catalog: &collectionCatalog{meta: meta}}
+	col := &Collection{catalog: &collectionCatalog{meta: meta}}
+	col.setMeta(meta)
 	refresh := make(chan struct{})
 	finished := make(chan struct{})
 	go func() {
 		<-refresh
-		col.meta = col.catalog.meta
+		col.setMeta(col.catalog.meta)
 		close(finished)
 	}()
 	// Both accesses follow refresh; neither orders the other. Joining after

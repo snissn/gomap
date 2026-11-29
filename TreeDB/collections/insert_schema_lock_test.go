@@ -57,7 +57,7 @@ func TestCollectionInsertFallbackDoesNotReacquireSchemaRead(t *testing.T) {
 				t.Fatalf("open stale collection: %v", err)
 			}
 			document := tc.setup(t, manager, stale)
-			if tc.stale && len(stale.meta.Indexes) != 0 {
+			if tc.stale && len(stale.currentMeta().Indexes) != 0 {
 				t.Fatal("test setup refreshed the stale collection metadata")
 			}
 

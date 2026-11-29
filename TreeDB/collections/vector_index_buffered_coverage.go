@@ -148,7 +148,7 @@ func (c *Collection) captureBufferedVectorPublicationLocked(domain *collectionWr
 			addID(entry.key)
 		}
 	}
-	name := collectionPrimaryRootName(bufferedDomainCollectionName(domain, c.meta.Name))
+	name := collectionPrimaryRootName(bufferedDomainCollectionName(domain, c.currentMeta().Name))
 	if unit != nil {
 		if err := addRuns(unit.rootRuns[name]); err != nil {
 			return nil, err

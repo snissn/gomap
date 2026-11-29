@@ -586,7 +586,7 @@ func (c *Collection) appendSourceImportSystemDeltaV2(it iterator.UnsafeIterator,
 		return fail(errors.Join(err, receiptErr, bindingErr, sealErr))
 	}
 	if sealPresent || present != publication.previousPresent || !bytes.Equal(current, publication.previous) || receiptPresent || bindingPresent != present || (bindingPresent && !bytes.Equal(currentBinding, publication.binding)) {
-		return fail(errConcurrentRootModification(c.meta.Name, "source_import_v2"))
+		return fail(errConcurrentRootModification(c.currentMeta().Name, "source_import_v2"))
 	}
 	base.entries = append(base.entries, systemTargetEntry{key: []byte(publication.progressKey), value: bytes.Clone(publication.next)}, systemTargetEntry{key: []byte(publication.receiptKey), value: bytes.Clone(publication.receipt[:])})
 	if publication.completed.Digest != ([sha256.Size]byte{}) {
@@ -624,7 +624,7 @@ func replayCollectionSourceImportV2(db *backenddb.DB, manager *CollectionManager
 	if err != nil {
 		return err
 	}
-	projection, ids, retained, err := typedProjectionFromPayload(collection.meta, payload.Inserted)
+	projection, ids, retained, err := typedProjectionFromPayload(collection.currentMeta(), payload.Inserted)
 	if err != nil {
 		return err
 	}

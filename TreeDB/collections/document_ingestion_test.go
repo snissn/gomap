@@ -2079,10 +2079,10 @@ func TestIngestSourcesColumnGraphParentShapeFailsClosedEntireBatch(t *testing.T)
 		t.Fatal(err)
 	}
 	// Deliberately stale handle state must not define the preflight schema.
-	stale := col.meta
+	stale := col.currentMeta()
 	stale.Options.ColumnStore = &ColumnStoreConfig{Enabled: true, Columns: []ColumnStoreColumn{{Name: "embedding", Path: "embedding", ValueType: ColumnStoreValueFloat32Vector, VectorDims: 2, Nullable: true}}}
 	stale.VectorIndexes = []VectorIndexDefinition{{Name: "embedding", Field: "stale_field", Dimensions: 2}}
-	col.meta = stale
+	col.setMeta(stale)
 	before, ok := d.StateToken()
 	if !ok {
 		t.Fatal("missing initial state")
@@ -2346,7 +2346,7 @@ func TestNativeIngestSourcesRefusesBeforeProviderWithoutEffects(t *testing.T) {
 			}
 			t.Cleanup(func() { held.Close() })
 			if bufferedDDL {
-				if len(col.meta.Indexes) != 0 || len(held.meta.Indexes) != 1 || held.meta.Indexes[0].Name != "body" {
+				if len(col.currentMeta().Indexes) != 0 || len(held.meta.Indexes) != 1 || held.meta.Indexes[0].Name != "body" {
 					t.Fatal("test did not establish stale native handle metadata after DDL")
 				}
 				snap := backend.AcquireSnapshot()

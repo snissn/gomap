@@ -1025,7 +1025,7 @@ func (c *Collection) persistNativeVectorIndexIfDeclared(index *columnGraphPartit
 	if !index.needsNativeAutoPersist() {
 		return nil
 	}
-	if !collectionMetaDeclaresNativeVectorIndex(c.meta, index.name) {
+	if !collectionMetaDeclaresNativeVectorIndex(c.currentMeta(), index.name) {
 		declared, err := c.refreshNativeVectorIndexDeclaration(index.name)
 		if err != nil || !declared {
 			return err
@@ -1050,11 +1050,11 @@ func (c *Collection) refreshNativeVectorIndexDeclaration(name string) (bool, err
 		return false, backenddb.ErrClosed
 	}
 	defer func() { _ = snap.Close() }()
-	catalog, err := loadCollectionCatalog(snap, c.meta.Name)
+	catalog, err := loadCollectionCatalog(snap, c.currentMeta().Name)
 	if err != nil || catalog == nil {
 		return false, err
 	}
-	c.meta = catalog.meta
+	c.setMeta(catalog.meta)
 	c.rememberCatalog(snap, catalog)
 	return collectionMetaDeclaresNativeVectorIndex(catalog.meta, name), nil
 }
@@ -1074,7 +1074,7 @@ func (c *Collection) persistDirtyNativeVectorIndexes() error {
 
 func (c *Collection) hasDirtyNativeVectorIndex() bool {
 	for _, index := range c.registeredColumnGraphPartitionLiveCarriers() {
-		if index == nil || (!index.isNativePersistent() && !collectionMetaDeclaresNativeVectorIndex(c.meta, index.name)) {
+		if index == nil || (!index.isNativePersistent() && !collectionMetaDeclaresNativeVectorIndex(c.currentMeta(), index.name)) {
 			continue
 		}
 		if index.needsNativeAutoPersist() {
@@ -1639,7 +1639,7 @@ func (c *Collection) registerColumnGraphPartitionLiveCarrier(index *columnGraphP
 	if c == nil || index == nil {
 		return
 	}
-	def, ok := findVectorIndex(c.meta.VectorIndexes, index.name)
+	def, ok := findVectorIndex(c.currentMeta().VectorIndexes, index.name)
 	if !ok || def.Strategy != VectorIndexStrategyColumnGraph {
 		return
 	}
@@ -1708,7 +1708,7 @@ func (c *Collection) ensureDeclaredNativeVectorIndexesLoadedWithMutationHeld() (
 	if snap == nil {
 		return nil, backenddb.ErrClosed
 	}
-	catalog, err := loadCollectionCatalog(snap, c.meta.Name)
+	catalog, err := loadCollectionCatalog(snap, c.currentMeta().Name)
 	if err != nil {
 		snap.Close()
 		return nil, err
@@ -1722,16 +1722,16 @@ func (c *Collection) ensureDeclaredNativeVectorIndexesLoadedWithMutationHeld() (
 		snap.Close()
 		return nil, err
 	}
-	c.meta = catalog.meta
+	c.setMeta(catalog.meta)
 	c.rememberCatalog(snap, catalog)
 	snap.Close()
 	for _, index := range c.registeredColumnGraphPartitionLiveCarriers() {
-		def, ok := findVectorIndex(c.meta.VectorIndexes, index.name)
+		def, ok := findVectorIndex(c.currentMeta().VectorIndexes, index.name)
 		if !ok || def.Strategy != VectorIndexStrategyColumnGraph || index.validateNativeSnapshotDefinition(def) != "" {
 			c.removeColumnGraphPartitionLiveCarrier(index.name)
 		}
 	}
-	for _, def := range c.meta.VectorIndexes {
+	for _, def := range c.currentMeta().VectorIndexes {
 		if def.Strategy != VectorIndexStrategyColumnGraph || catalog.rootID(collectionVectorIndexRootName(catalog.meta.Name, def.Name)) == 0 {
 			continue
 		}
@@ -1795,7 +1795,7 @@ func (c *Collection) registeredColumnGraphPartitionLiveCarrierIsStale(index *col
 		return false, backenddb.ErrClosed
 	}
 	defer func() { _ = snap.Close() }()
-	catalog, err := loadCollectionCatalog(snap, c.meta.Name)
+	catalog, err := loadCollectionCatalog(snap, c.currentMeta().Name)
 	if err != nil || catalog == nil {
 		return false, err
 	}

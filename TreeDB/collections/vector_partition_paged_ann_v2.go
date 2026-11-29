@@ -38,7 +38,7 @@ func (s *VectorPartitionPagedSourceSessionV2) verifyANNIntentV2(ctx context.Cont
 		return nil
 	}
 	err := walkVectorPartitionDirectoryV2(ctx, root, "metadata", "", func(a VectorPartitionAssetV1) ([]byte, error) {
-		if a.Ref.Generation != input.Generation || a.Ref.Namespace != s.collection.meta.Options.ColumnStore.AssetManager.Namespace {
+		if a.Ref.Generation != input.Generation || a.Ref.Namespace != s.collection.currentMeta().Options.ColumnStore.AssetManager.Namespace {
 			return nil, fmt.Errorf("%w: foreign ANN page", ErrVectorPartitionManifestInvalid)
 		}
 		return readVectorPartitionDirectoryAssetV2(s.collection.db.ColumnAssetRootDir(), a)

@@ -231,7 +231,7 @@ func (c *Collection) buildSourceReplacementPlanWithSourceImportV2(deleteIDs, ins
 		return fail(err)
 	}
 	meta := catalog.meta
-	c.meta = meta
+	c.setMeta(meta)
 	plannerOptions, err := collectionPlannerOptionsForDB(c.db, meta)
 	if err != nil {
 		return fail(err)
@@ -714,7 +714,7 @@ func (c *Collection) publishSourceReplacementPlan(plan *sourceReplacementPlan, h
 		}
 	}
 	nextCatalog := cloneCatalogWithRootUpdates(plan.catalog, publishMeta, publishRootNames, rootIDs)
-	c.meta = publishMeta
+	c.setMeta(publishMeta)
 	c.rememberCatalogAtSystemRoot(newSystemRoot, nextCatalog)
 	c.noteWriteDomainCatalog(newSystemRoot, nextCatalog)
 	c.clearWriteDomainPrimaryDocumentCache()

@@ -482,7 +482,7 @@ func (c *Collection) collectionSchemaCoordinator() *collectionSchemaCoordinator 
 	}
 	name := c.name
 	if name == "" {
-		name = c.meta.Name
+		name = c.currentMeta().Name
 	}
 	if c.nativeJSON != nil {
 		return collectionSchemaCoordinatorForDBCollection(c.nativeJSON.db, name)

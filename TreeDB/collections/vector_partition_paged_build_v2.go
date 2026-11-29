@@ -58,7 +58,7 @@ func (c *Collection) buildAndStageVectorPartitionProjectionV2(ctx context.Contex
 	err := WithVectorPartitionStorageBarrierWithContextV1(ctx, c.db.Dir(), func() (buildErr error) {
 		unlock := c.lockMutation()
 		defer unlock.Unlock()
-		cfg := c.meta.Options.ColumnStore
+		cfg := c.currentMeta().Options.ColumnStore
 		if cfg == nil || cfg.AssetManager == nil {
 			return errors.New("collections: paged projection requires typed asset storage")
 		}

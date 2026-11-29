@@ -1251,7 +1251,8 @@ func TestColumnAssetReachabilityPlanPreservesIdentityOnSnapshotViewErrorM15A(t *
 	}
 	publishColumnStoreCatalogForTest(t, d, meta, active)
 
-	col := &Collection{db: d, meta: CollectionMeta{Name: "events"}}
+	col := &Collection{db: d}
+	col.setMeta(CollectionMeta{Name: "events"})
 	plan, err := col.PlanColumnAssetReachability(context.Background(), ColumnAssetReachabilityOptions{Detailed: true})
 	if err == nil {
 		t.Fatal("PlanColumnAssetReachability err=nil, want fail-closed incomplete manifest error")

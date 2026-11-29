@@ -127,7 +127,7 @@ func (s *VectorPartitionPagedSourceSessionV2) OpenDomainV2(ctx context.Context, 
 	if err != nil {
 		return nil, err
 	}
-	namespace := c.meta.Options.ColumnStore.AssetManager.Namespace
+	namespace := c.currentMeta().Options.ColumnStore.AssetManager.Namespace
 	if err = verifyVectorPartitionAssetsWithContextV1(ctx, c.db.ColumnAssetRootDir(), namespace, assets); err != nil {
 		return nil, err
 	}

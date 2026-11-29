@@ -984,7 +984,7 @@ func TestTemplateV1BufferedResolverRefreshesFallbackAfterAsyncPublishRace(t *tes
 	if catalog == nil {
 		t.Fatal("missing stale catalog")
 	}
-	staleOptions, err := collectionPlannerOptions(col.meta)
+	staleOptions, err := collectionPlannerOptions(col.currentMeta())
 	if err != nil {
 		t.Fatalf("planner options: %v", err)
 	}

@@ -9700,7 +9700,7 @@ func TestRootDescriptorDeltaRejectsConcurrentSchemaChange(t *testing.T) {
 		t.Fatal("missing catalog")
 	}
 	baseMeta := catalog.meta
-	col.meta = baseMeta
+	col.setMeta(baseMeta)
 	rootName := collectionPrimaryRootName("users")
 	baseRoot := catalog.rootID(rootName)
 
@@ -11127,7 +11127,8 @@ func TestCollectionUpdateDirectRecoversCallbackPanic(t *testing.T) {
 		t.Fatalf("insert batch: %v", err)
 	}
 
-	directCol := &Collection{db: d, meta: col.Meta()}
+	directCol := &Collection{db: d}
+	directCol.setMeta(col.Meta())
 	matched, modified, err := directCol.Update([]byte("u1"), func([]byte) ([]byte, bool, error) {
 		panic("bad callback")
 	})
@@ -12383,7 +12384,8 @@ func TestGetBufferedDocumentPrefersCurrentRootRunOverDetachedOverlay(t *testing.
 			DocumentFormat: DocumentFormatBSON,
 		},
 	}
-	col := &Collection{meta: meta}
+	col := &Collection{}
+	col.setMeta(meta)
 	primaryRoot := collectionPrimaryRootName("users")
 
 	detachedOverlay := newBufferedPrimaryOverlay(1)
@@ -12421,7 +12423,8 @@ func TestGetBufferedDocumentPrefersCurrentRootRunOverDetachedOverlay(t *testing.
 
 func TestGetBufferedFullDocumentOverlayHonorsNewestPrimaryWrite(t *testing.T) {
 	meta := CollectionMeta{Name: "docs", Options: CollectionOptions{DocumentFormat: DocumentFormatJSON}}
-	col := &Collection{meta: meta}
+	col := &Collection{}
+	col.setMeta(meta)
 	primaryRoot := collectionPrimaryRootName(meta.Name)
 	entryOverlay := func(value string, flags byte) *bufferedPrimaryOverlay {
 		overlay := newBufferedPrimaryOverlay(1)
@@ -12515,7 +12518,8 @@ func TestGetBufferedRetainedDocumentReconstructsWithinOwningUnit(t *testing.T) {
 			},
 		},
 	}
-	col := &Collection{meta: meta}
+	col := &Collection{}
+	col.setMeta(meta)
 	primaryRoot := collectionPrimaryRootName(meta.Name)
 	fullOverlay := func(value string) *bufferedPrimaryOverlay {
 		overlay := newBufferedPrimaryOverlay(1)
@@ -12621,7 +12625,8 @@ func TestGetBufferedRetainedDocumentReconstructsWithinOwningUnit(t *testing.T) {
 		want := `{"content":"generic","embedding":[1,0],"id":"a"}`
 		unit.fullDocumentOverlay = fullOverlay(want)
 		domain := &collectionWriteDomain{count: 1, loaded: true, meta: meta, indexedFlushUnits: []indexedFlushUnit{unit}}
-		bufferedCollection := &Collection{meta: meta, writeDomain: domain}
+		bufferedCollection := &Collection{writeDomain: domain}
+		bufferedCollection.setMeta(meta)
 
 		got, buffered, found, err := bufferedCollection.getBufferedDocumentInto([]byte("a"), nil)
 		if err != nil || !buffered || !found || string(got) != want {
