@@ -392,14 +392,15 @@ func (t *NativeJSONTxn) InsertBatchInto(name string, ids, documents [][]byte) (r
 // Opening identity and all borrowed buffers belong to NativeJSONTxn through the
 // synchronous commit. Only sparse collection custody survives acceptance.
 type nativeJSONLogicalInsert struct {
-	name          string
-	incarnation   uint64
-	bootstrap     *nativeEngineVersion // private complete descriptor import only
-	mutations     []memtable.COWMutation
-	additional    []nativeJSONDomainChange
-	primaryPolicy backenddb.OrderedRootStoragePolicy
-	custody       *nativeMutationCustody
-	typed         *nativeTypedDelta
+	name              string
+	incarnation       uint64
+	bootstrap         *nativeEngineVersion // private complete descriptor import only
+	mutations         []memtable.COWMutation
+	additional        []nativeJSONDomainChange
+	primaryPolicy     backenddb.OrderedRootStoragePolicy
+	custody           *nativeMutationCustody
+	typed             *nativeTypedDelta
+	knownBrandNewKeys bool
 }
 
 type nativeJSONLogicalGroup struct {
@@ -501,7 +502,7 @@ func (p *nativeJSONLogicalGroup) PrepareNativePublication(latest backenddb.Nativ
 		if err := validateNativeGraphPreparation(c, g.plan.typed); err != nil {
 			return backenddb.NativeFinalizedPublication{}, err
 		}
-		changes[count] = nativeJSONPrimaryChange{collection: c, entries: g.plan.mutations, additional: g.plan.additional, primaryPolicy: g.plan.primaryPolicy, typed: g.plan.typed}
+		changes[count] = nativeJSONPrimaryChange{collection: c, entries: g.plan.mutations, additional: g.plan.additional, primaryPolicy: g.plan.primaryPolicy, typed: g.plan.typed, knownBrandNewKeys: g.plan.knownBrandNewKeys}
 		count++
 	}
 	var next *nativeEngineVersion

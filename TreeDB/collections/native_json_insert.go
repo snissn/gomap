@@ -2,8 +2,10 @@ package collections
 
 import (
 	"errors"
+	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 	"weak"
@@ -260,11 +262,12 @@ type nativeJSONDomainChange struct {
 }
 
 type nativeJSONPrimaryChange struct {
-	collection    *nativeCollectionState
-	entries       []memtable.COWMutation
-	primaryPolicy backenddb.OrderedRootStoragePolicy
-	additional    []nativeJSONDomainChange
-	typed         *nativeTypedDelta
+	collection        *nativeCollectionState
+	entries           []memtable.COWMutation
+	primaryPolicy     backenddb.OrderedRootStoragePolicy
+	additional        []nativeJSONDomainChange
+	typed             *nativeTypedDelta
+	knownBrandNewKeys bool
 }
 
 // nativeNamedDomainChange keeps replacement-only metadata off the ordinary
@@ -360,7 +363,7 @@ func prepareNativeSinglePrimaryUpdate(base *nativeEngineVersion, c *nativeCollec
 		policy = old.storagePolicy
 		interpretation = old.interpretation
 	}
-	domain, err := prepareNativeDomainUpdateObservedWithAdmit(old, "primary", root, interpretation, policy, entries, allocator, admit, reportProjection)
+	domain, err := prepareNativeDomainUpdateObservedWithAdmit(old, "primary", root, interpretation, policy, entries, allocator, admit, reportProjection, false)
 	if domain != nil {
 		p.ownedDomains = append(p.ownedDomains, domain)
 	}
@@ -665,21 +668,32 @@ func prepareNativeCollectionChanges(base *nativeEngineVersion, changes []nativeJ
 				preparedDomains = make([]*nativeDomainState, domainCount)
 				preparedErrs = make([]error, domainCount)
 			}
-			var wg sync.WaitGroup
-			wg.Add(domainCount - 1)
-			for i := 1; i < domainCount; i++ {
-				go func(idx int) {
-					defer wg.Done()
+			workers := min(domainCount, max(1, runtime.GOMAXPROCS(0)))
+			var nextIdx atomic.Int64
+			runWorker := func() {
+				for {
+					idx := int(nextIdx.Add(1) - 1)
+					if idx >= domainCount {
+						return
+					}
 					in := &inputs[idx]
+					knownBrandNew := change.knownBrandNewKeys && (in.name == "primary" || in.name == "index_state" || strings.HasPrefix(in.name, "index/"))
 					preparedDomains[idx], preparedErrs[idx] = prepareNativeDomainUpdateObservedWithAdmit(
-						in.old, in.name, in.root, in.interpretation, in.policy, in.rows, allocator, admit, reportProjection,
+						in.old, in.name, in.root, in.interpretation, in.policy, in.rows, allocator, admit, reportProjection, knownBrandNew,
 					)
-				}(i)
+				}
 			}
-			in0 := &inputs[0]
-			preparedDomains[0], preparedErrs[0] = prepareNativeDomainUpdateObservedWithAdmit(
-				in0.old, in0.name, in0.root, in0.interpretation, in0.policy, in0.rows, allocator, admit, reportProjection,
-			)
+			var wg sync.WaitGroup
+			if workers > 1 {
+				wg.Add(workers - 1)
+				for w := 1; w < workers; w++ {
+					go func() {
+						defer wg.Done()
+						runWorker()
+					}()
+				}
+			}
+			runWorker()
 			wg.Wait()
 			// Adopt every non-nil prepared domain before checking errors so
 			// rollback cleanly aborts and refunds every domain's COW lease.
@@ -708,7 +722,8 @@ func prepareNativeCollectionChanges(base *nativeEngineVersion, changes []nativeJ
 			if preparedDomains != nil {
 				domain = preparedDomains[i]
 			} else {
-				domain, err = prepareNativeDomainUpdateObservedWithAdmit(in.old, name, in.root, in.interpretation, in.policy, in.rows, allocator, admit, reportProjection)
+				knownBrandNew := change.knownBrandNewKeys && (name == "primary" || name == "index_state" || strings.HasPrefix(name, "index/"))
+				domain, err = prepareNativeDomainUpdateObservedWithAdmit(in.old, name, in.root, in.interpretation, in.policy, in.rows, allocator, admit, reportProjection, knownBrandNew)
 				if domain != nil {
 					p.ownedDomains = append(p.ownedDomains, domain)
 				}

@@ -12,6 +12,10 @@ import (
 // The caller admits the sum before uniqueness maps or any final builder runs;
 // the original stage receipt remains live through synchronous publication.
 func nativeJSONFinalPlanCharge(name string, opts collectionOptions, runtimes []indexRuntime, changed []preparedBatchUpdate) (charge uint64, stateEntries, roots int, resultErr error) {
+	return nativeJSONFinalPlanChargeWithUniqueMapPolicy(name, opts, runtimes, changed, true)
+}
+
+func nativeJSONFinalPlanChargeWithUniqueMapPolicy(name string, opts collectionOptions, runtimes []indexRuntime, changed []preparedBatchUpdate, chargeUniqueMap bool) (charge uint64, stateEntries, roots int, resultErr error) {
 	add := func(count int, size uint64) bool {
 		if count < 0 || size == 0 || uint64(count) > uint64(int(^uint(0)>>1))/size {
 			return false
@@ -88,7 +92,7 @@ func nativeJSONFinalPlanCharge(name string, opts collectionOptions, runtimes []i
 				return capacity()
 			}
 		}
-		if !changedUnique {
+		if !changedUnique || !chargeUniqueMap {
 			continue
 		}
 		// Retain the existing conservative map policy: control backing plus a

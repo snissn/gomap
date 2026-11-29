@@ -223,6 +223,28 @@ func bsonOrderedIndexStateForDocumentWithArena(document []byte, runtimes []index
 			}
 		}
 		if parsedOK {
+			if encoder.admitBuf != nil {
+				const minNumericNeed = 6 + (bsonIndexKeyNumericV2MaxDigits+1)/2
+				need := 0
+				for runtimeIdx, runtime := range runtimes {
+					bit := uint64(1) << uint(runtimeIdx)
+					if foundMask&bit == 0 {
+						if runtime.def.valueType == IndexValueBSONOrderedV2 {
+							need += 16
+						}
+						continue
+					}
+					v := values[runtimeIdx]
+					mult := 2
+					if v.Type == bson.TypeArray {
+						mult = 4
+					}
+					need += max(mult*len(v.Value)+16, minNumericNeed)
+				}
+				if err := encoder.admitBuf(need); err != nil {
+					return nil, err
+				}
+			}
 			for runtimeIdx, runtime := range runtimes {
 				bit := uint64(1) << uint(runtimeIdx)
 				if foundMask&bit == 0 {
@@ -238,6 +260,12 @@ func bsonOrderedIndexStateForDocumentWithArena(document []byte, runtimes []index
 				}
 			}
 			return state, nil
+		}
+	}
+	if encoder.admitBuf != nil {
+		perIdxNeed := max(4*len(document)+16, 6+(bsonIndexKeyNumericV2MaxDigits+1)/2)
+		if err := encoder.admitBuf(len(runtimes) * perIdxNeed); err != nil {
+			return nil, err
 		}
 	}
 	for runtimeIdx, runtime := range runtimes {

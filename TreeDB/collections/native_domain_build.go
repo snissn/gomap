@@ -135,18 +135,42 @@ func (b *nativeDomainBuild) materializeWithCatalogAndDelta(group nativeOrderedRo
 		b.roots = append(b.roots, positions.source.root)
 	}
 	coldScanner, hasColdScanner := group.(nativeOrderedRootColdScanner)
-	for i := len(b.roots) - 1; i >= 0 && b.failure == nil; i-- {
-		if !b.catalog && b.root == 0 && hasColdScanner {
-			b.buildColdScan(coldScanner, b.roots[i])
-		} else {
-			b.buildSource(group, b.roots[i], names, delta, batchEntries)
+	coldMerged := false
+	if b.failure == nil && !b.catalog && b.root == 0 && hasColdScanner {
+		var sourcesInline [8]*memtable.COWRoot
+		sources := sourcesInline[:0]
+		for i := len(b.roots) - 1; i >= 0; i-- {
+			if b.roots[i] != nil && b.roots[i].Len() > 0 {
+				sources = append(sources, b.roots[i])
+			}
+		}
+		if b.source.pending != nil && b.source.pending.Len() > 0 {
+			sources = append(sources, b.source.pending)
+		}
+		switch len(sources) {
+		case 0:
+			coldMerged = true
+		case 1:
+			b.buildColdScan(coldScanner, sources[0])
+			coldMerged = true
+		default:
+			coldMerged = b.buildColdScanMerged(coldScanner, sources)
 		}
 	}
-	if b.failure == nil && b.source.pending != nil {
-		if !b.catalog && b.root == 0 && hasColdScanner {
-			b.buildColdScan(coldScanner, b.source.pending)
-		} else {
-			b.buildSource(group, b.source.pending, names, delta, batchEntries)
+	if !coldMerged {
+		for i := len(b.roots) - 1; i >= 0 && b.failure == nil; i-- {
+			if !b.catalog && b.root == 0 && hasColdScanner {
+				b.buildColdScan(coldScanner, b.roots[i])
+			} else {
+				b.buildSource(group, b.roots[i], names, delta, batchEntries)
+			}
+		}
+		if b.failure == nil && b.source.pending != nil {
+			if !b.catalog && b.root == 0 && hasColdScanner {
+				b.buildColdScan(coldScanner, b.source.pending)
+			} else {
+				b.buildSource(group, b.source.pending, names, delta, batchEntries)
+			}
 		}
 	}
 	clear(b.roots)
@@ -193,6 +217,106 @@ func (b *nativeDomainBuild) buildColdScan(coldScanner nativeOrderedRootColdScann
 		return
 	}
 	b.root = next
+}
+
+// buildColdScanMerged streams a K-way merged deduplicated scan of multiple
+// non-empty COWRoot sources (ordered oldest to newest) into a single
+// BuildNativeOrderedRootColdScan call. If cursor creation hits COW budget
+// limits, it closes any opened cursors and returns false so the caller falls
+// back to the single-source build loop.
+func (b *nativeDomainBuild) buildColdScanMerged(coldScanner nativeOrderedRootColdScanner, sources []*memtable.COWRoot) bool {
+	cursors := make([]*memtable.COWCursor, 0, len(sources))
+	defer func() {
+		for _, c := range cursors {
+			c.Close()
+		}
+	}()
+	totalEntries := 0
+	for _, root := range sources {
+		c, err := root.Cursor(nil, nil)
+		if err != nil {
+			return false
+		}
+		cursors = append(cursors, c)
+		totalEntries += root.Len()
+	}
+	if totalEntries <= 0 {
+		return true
+	}
+	records := make([]memtable.COWRecord, len(cursors))
+	valid := make([]bool, len(cursors))
+	for i, c := range cursors {
+		rec, ok, err := c.Record()
+		if err != nil {
+			return false
+		}
+		records[i] = rec
+		valid[i] = ok
+	}
+
+	checkInlineThreshold := b.source.name == "primary" || b.source.name == "templates"
+	next, err := coldScanner.BuildNativeOrderedRootColdScan(backenddb.OrderedRootColdScanPublishInput{
+		StoragePolicy:        b.source.storagePolicy,
+		EntryCount:           totalEntries,
+		CheckInlineThreshold: checkInlineThreshold,
+		ImmutableSlices:      true,
+		Scan: func(emit func(key, val []byte, ptr page.ValuePtr, flags byte, rev page.EntryRevision) error) error {
+			for {
+				bestIdx := -1
+				var bestKey string
+				for i := range cursors {
+					if !valid[i] {
+						continue
+					}
+					k := records[i].Key
+					if bestIdx < 0 || k < bestKey {
+						bestIdx = i
+						bestKey = k
+					} else if k == bestKey {
+						// Higher index is newer and wins on key tie.
+						bestIdx = i
+					}
+				}
+				if bestIdx < 0 {
+					return nil
+				}
+				row := records[bestIdx]
+				if row.Flags&node.FlagTombstone == 0 {
+					key := nativeBorrowedStringBytes(row.Key)
+					if row.Flags&node.FlagPointer != 0 {
+						if err := emit(key, nil, row.Ptr, node.FlagPointer, row.Revision); err != nil {
+							return err
+						}
+					} else {
+						value := nativeBorrowedStringBytes(row.Value)
+						if err := emit(key, value, page.ValuePtr{}, node.FlagInline, row.Revision); err != nil {
+							return err
+						}
+					}
+				}
+				for i := range cursors {
+					if !valid[i] || records[i].Key != bestKey {
+						continue
+					}
+					if err := cursors[i].Next(); err != nil {
+						return err
+					}
+					rec, ok, err := cursors[i].Record()
+					if err != nil {
+						return err
+					}
+					records[i] = rec
+					valid[i] = ok
+				}
+			}
+		},
+	})
+	if err != nil {
+		b.failure = err
+		return true
+	}
+	b.root = next
+	return true
 }
 
 func (b *nativeDomainBuild) buildSource(group nativeOrderedRootBuilder, root *memtable.COWRoot, names *cowbtree.OwnedMap[string, *nativeCollectionState], delta *batch.Batch, batchEntries int) {
