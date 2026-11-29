@@ -20187,7 +20187,22 @@ func (db *DB) maintainCOWGenerationPressure() (retry bool, allocation *cowGenera
 	// Close takes flushMu and drains the full frontier before stopping this
 	// worker. Otherwise this pass owns the original pressure seal and retirement.
 	err := db.materializeCOWPrefix(context.Background(), false, nil, cowGenerationPressureMaterialization)
-	if err == nil || err == errDBClosing {
+	if err == nil {
+		if db.cow != nil && db.cow.flushWake != nil {
+			if cleanupErr := db.joinSemanticCleanupFrontier(); cleanupErr != nil && cleanupErr != errDBClosing && cleanupErr != memtable.ErrCOWClosed {
+				db.retainOriginalCleanupError(cleanupErr)
+				if db.notifyError != nil {
+					guard := db.ownedCloseGuard
+					if enterErr := guard.EnterCheckpointNotification(); enterErr == nil {
+						defer guard.LeaveCheckpointNotification()
+						db.reportError(cleanupErr)
+					}
+				}
+			}
+		}
+		return false, nil
+	}
+	if err == errDBClosing {
 		return false, nil
 	}
 	if cowGenerationRetryableOnly(err) {

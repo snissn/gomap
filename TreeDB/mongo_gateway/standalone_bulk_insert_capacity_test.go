@@ -241,7 +241,9 @@ func TestStandaloneBulkInsertChunkedOrderedAndUnorderedErrorOffsets(t *testing.T
 			}
 
 			if ordered {
-				assertInt32(t, resp, "n", dupIDIndex)
+				if n, ok := bson.Raw(resp).Lookup("n").Int32OK(); !ok || n != dupIDIndex {
+					t.Fatalf("ordered n=%d ok=%v want %d: %s", n, ok, dupIDIndex, resp)
+				}
 				if len(vals) != 1 {
 					t.Fatalf("ordered writeErrors len=%d want 1: %s", len(vals), resp)
 				}
@@ -259,11 +261,13 @@ func TestStandaloneBulkInsertChunkedOrderedAndUnorderedErrorOffsets(t *testing.T
 				if len(cursorFirstBatch(t, findAfter)) != 0 {
 					t.Fatalf("ordered doc %d should not have been inserted", dupIDIndex+1)
 				}
-				if delta >= dupIDIndex {
-					t.Fatalf("ordered chunked insert fell back to single-doc commits for all preceding docs: pubDelta=%d", delta)
+				if delta <= 1 || delta >= dupIDIndex {
+					t.Fatalf("ordered chunked insert pubDelta=%d want 1 < delta < %d", delta, dupIDIndex)
 				}
 			} else {
-				assertInt32(t, resp, "n", totalDocs-2)
+				if n, ok := bson.Raw(resp).Lookup("n").Int32OK(); !ok || n != totalDocs-2 {
+					t.Fatalf("unordered n=%d ok=%v want %d: %s", n, ok, totalDocs-2, resp)
+				}
 				if len(vals) != 2 {
 					t.Fatalf("unordered writeErrors len=%d want 2: %s", len(vals), resp)
 				}

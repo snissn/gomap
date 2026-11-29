@@ -8,6 +8,7 @@ import (
 )
 
 var _ backenddb.NativeSemanticState = (*nativeEngineVersion)(nil)
+var _ backenddb.NativeSemanticHandoffCompleter = (*nativeEngineVersion)(nil)
 
 func (e *nativeEngineVersion) SparseProjections() []rootpublication.ParticipantProjection { return nil }
 func (e *nativeEngineVersion) PrepareRollover() (backenddb.NativeSemanticState, error) {
@@ -58,6 +59,13 @@ func (e *nativeEngineVersion) PrepareHandoff(latest backenddb.NativeSemanticStat
 		return nil, fmt.Errorf("collections: native handoff: %w", err)
 	}
 	return next, nil
+}
+
+func (e *nativeEngineVersion) CompleteHandoff() {
+	if e == nil || e.build == nil {
+		return
+	}
+	e.build.completeHandoff()
 }
 
 // PrepareBasisRefresh is independent of the single-use captured flush ledger.
