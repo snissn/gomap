@@ -66,6 +66,10 @@ func TestCOWEmptyConstantPayloadAccounting(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Prepare(batch2): %v", err)
 	}
+	defer func() {
+		ret := p2.Cancel()
+		ret.Drain()
+	}()
 	if p2.Charge().Payload != est2.Payload || p2.Charge().Nodes != est2.Nodes {
 		t.Fatalf("bulk Estimate/Prepare mismatch: est=%+v prep=%+v", est2, p2.Charge())
 	}
@@ -203,34 +207,40 @@ func TestCOWBulkRunsGeometricCompactionAndMultiLayerSemantics(t *testing.T) {
 		if err != nil {
 			t.Fatalf("batch %d Prepare: %v", batchIdx, err)
 		}
-		if prep.Charge() != est {
-			t.Fatalf("batch %d Prepare charge=%+v != Estimate=%+v", batchIdx, prep.Charge(), est)
-		}
-		deltaBytes, ok := prep.LogicalSizeDelta()
-		if !ok {
-			t.Fatalf("batch %d LogicalSizeDelta overflow", batchIdx)
-		}
-		for _, k := range keys {
-			expected[k] = keySet[k]
-		}
-		var wantLogical int64
-		for k, v := range expected {
-			sz, _ := cowLogicalSize(len(k), len(v), node.FlagInline)
-			wantLogical += sz
-		}
-		cumulativeLogical += deltaBytes
-		if cumulativeLogical != wantLogical {
-			t.Fatalf("batch %d cumulative logical=%d != want=%d (delta=%d)", batchIdx, cumulativeLogical, wantLogical, deltaBytes)
-		}
+		func() {
+			defer func() {
+				ret := prep.Cancel()
+				ret.Drain()
+			}()
+			if prep.Charge() != est {
+				t.Fatalf("batch %d Prepare charge=%+v != Estimate=%+v", batchIdx, prep.Charge(), est)
+			}
+			deltaBytes, ok := prep.LogicalSizeDelta()
+			if !ok {
+				t.Fatalf("batch %d LogicalSizeDelta overflow", batchIdx)
+			}
+			for _, k := range keys {
+				expected[k] = keySet[k]
+			}
+			var wantLogical int64
+			for k, v := range expected {
+				sz, _ := cowLogicalSize(len(k), len(v), node.FlagInline)
+				wantLogical += sz
+			}
+			cumulativeLogical += deltaBytes
+			if cumulativeLogical != wantLogical {
+				t.Fatalf("batch %d cumulative logical=%d != want=%d (delta=%d)", batchIdx, cumulativeLogical, wantLogical, deltaBytes)
+			}
 
-		r := prep.Publish()
-		roots = append(roots, r)
-		if r.bulk == nil {
-			t.Fatalf("batch %d did not keep bulk runs", batchIdx)
-		}
-		if r.Len() != len(expected) {
-			t.Fatalf("batch %d Len=%d, want %d", batchIdx, r.Len(), len(expected))
-		}
+			r := prep.Publish()
+			roots = append(roots, r)
+			if r.bulk == nil {
+				t.Fatalf("batch %d did not keep bulk runs", batchIdx)
+			}
+			if r.Len() != len(expected) {
+				t.Fatalf("batch %d Len=%d, want %d", batchIdx, r.Len(), len(expected))
+			}
+		}()
 	}
 
 	latestBulk := roots[len(roots)-1]
@@ -434,4 +444,80 @@ func TestCOWBulkTraversalTightWorkPauseAndResume(t *testing.T) {
 			t.Fatalf("Next2 pos=%d got (%+v, %v) want %q=%q", pos, rec, ok, sortedKeys[pos], expected[sortedKeys[pos]])
 		}
 	}
+}
+
+func TestCOWBulkBufferedPhysicalRemoveTightInFlightBudget(t *testing.T) {
+	limits := DefaultCOWLimits()
+	limits.MaxInFlightBytes = 4 << 20
+	limits.MaxGenerationBytes = 64 << 20
+	limits.MaxTotalBytes = 128 << 20
+	limits.MaxRetiredBytes = 128 << 20
+	b, w := cowTestWriter(t, limits)
+	defer func() {
+		cowTestClose(w)
+		b.Close()
+		if got := b.Stats(); got.TotalBytes != 0 {
+			t.Fatalf("leaked budget stats: %+v", got)
+		}
+	}()
+
+	expected := make(map[string]string, 512+16*64)
+	seed := make([]COWMutation, 512)
+	for i := range seed {
+		k := fmt.Sprintf("k/%06d", i)
+		v := fmt.Sprintf("v-seed-%04d", i)
+		seed[i] = COWMutation{Key: []byte(k), Value: []byte(v), Flags: node.FlagInline}
+		expected[k] = v
+	}
+	latest := cowTestPublish(t, w, seed)
+	defer func() {
+		if latest != nil {
+			cowTestRelease(latest)
+		}
+	}()
+
+	// Buffer 16 sorted 64-key bulk batches (1,024 buffered entries across 2 tier-1 runs).
+	for batchIdx := 0; batchIdx < 16; batchIdx++ {
+		batch := make([]COWMutation, 64)
+		base := 512 + batchIdx*64
+		for i := range batch {
+			k := fmt.Sprintf("k/%06d", base+i)
+			v := fmt.Sprintf("v-b%02d-%02d", batchIdx, i)
+			batch[i] = COWMutation{Key: []byte(k), Value: []byte(v), Flags: node.FlagInline}
+			expected[k] = v
+		}
+		next := cowTestPublish(t, w, batch)
+		cowTestRelease(latest)
+		latest = next
+	}
+	if latest.bulk == nil || latest.bulk.count != 1024 {
+		t.Fatalf("expected 1024 buffered bulk entries, got bulk=%v", latest.bulk)
+	}
+
+	// One physical Remove must remain admissible and publish under the 4 MiB
+	// in-flight limit, flushing buffered bulk runs into the B-tree cleanly.
+	delKey := "k/000700"
+	delete(expected, delKey)
+	prep, err := w.Prepare([]COWMutation{{Key: []byte(delKey), Remove: true}}, COWPrepareOptions{})
+	if err != nil {
+		t.Fatalf("physical Remove after 16 bulk batches refused under 4 MiB in-flight limit: %v", err)
+	}
+	defer func() {
+		ret := prep.Cancel()
+		ret.Drain()
+	}()
+	next := prep.Publish()
+	cowTestRelease(latest)
+	latest = next
+
+	if latest.bulk != nil {
+		t.Fatal("expected physical Remove to flush bulk runs into private B-tree")
+	}
+	if latest.Len() != len(expected) {
+		t.Fatalf("Len after Remove=%d, want %d", latest.Len(), len(expected))
+	}
+	if _, ok := latest.Get([]byte(delKey)); ok {
+		t.Fatalf("removed key %q still visible", delKey)
+	}
+	verifyRootMatchesMap(t, latest, expected)
 }

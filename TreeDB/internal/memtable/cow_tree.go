@@ -546,7 +546,29 @@ func (w *COWWriter) canUseBulkRun(entries []COWMutation, opts COWPrepareOptions)
 	if !cowEntriesStrictlySortedNonDelete(entries) {
 		return cowBulkAppendPlan{}, false
 	}
-	return cowBulkPlanAppend(w.bulk, len(entries))
+	plan, ok := cowBulkPlanAppend(w.bulk, len(entries))
+	if !ok {
+		return cowBulkAppendPlan{}, false
+	}
+	if w.generation != nil && w.generation.budget != nil {
+		limits := w.generation.budget.limits
+		budgetCap := min(limits.MaxInFlightBytes, limits.MaxGenerationBytes) / 2
+		nextBufLen := w.bulkCount() + len(entries)
+		logicalAfter := w.private.Len() + w.deltaAdded + len(entries)
+		h := cowMaximumHeight(logicalAfter)
+		if ph := w.private.Height(); ph > h {
+			h = ph
+		}
+		maxEntries := w.maxEntries
+		if logicalAfter > maxEntries {
+			maxEntries = logicalAfter
+		}
+		bound, ok := cowNonDeleteNodeBound(uint64(w.private.Len()), uint64(logicalAfter), uint64(nextBufLen), h, maxEntries, false)
+		if !ok || bound > budgetCap {
+			return cowBulkAppendPlan{}, false
+		}
+	}
+	return plan, true
 }
 
 func (w *COWWriter) estimateBulkRun(entries []COWMutation, opts COWPrepareOptions, plan cowBulkAppendPlan, reusePrepared bool) (COWCharge, error) {
@@ -814,6 +836,7 @@ func (w *COWWriter) estimateWithProbePolicy(entries []COWMutation, opts COWPrepa
 		}
 	}
 	sortedNonDeleteArena := w.ordered == nil && bytesToStringZeroCopy && len(entries) >= 2 && !deletes
+	var entriesNodes uint64
 	var perKeyAdmitted, perValAdmitted, totalKeyBytes, totalValBytes uint64
 	for index, e := range entries {
 		if !e.Remove && e.Flags&node.FlagPointer != 0 && e.Flags&node.FlagTombstone != 0 {
@@ -825,7 +848,7 @@ func (w *COWWriter) estimateWithProbePolicy(entries []COWMutation, opts COWPrepa
 		if routing.routes(index) {
 			if cowHasKey(w.private, e.Key) {
 				reserve := cowNodeReserveFor(c.Height, false, true, maxEntries)
-				if !add(&c.Nodes, reserve) {
+				if !add(&c.Nodes, reserve) || !add(&entriesNodes, reserve) {
 					return c, false, ErrCOWCapacity
 				}
 				copies := 2 * cowNodeReserveFor(c.Height, true, false, maxEntries)
@@ -848,7 +871,7 @@ func (w *COWWriter) estimateWithProbePolicy(entries []COWMutation, opts COWPrepa
 		}
 		replacement := exists && !deletes && !e.Remove
 		reserve := cowNodeReserveFor(c.Height, replacement, e.Remove, maxEntries)
-		if !add(&c.Nodes, reserve) {
+		if !add(&c.Nodes, reserve) || !add(&entriesNodes, reserve) {
 			return c, false, ErrCOWCapacity
 		}
 		if !replacement {
@@ -914,6 +937,17 @@ func (w *COWWriter) estimateWithProbePolicy(entries []COWMutation, opts COWPrepa
 	if totalOps > 0 && !deletes {
 		if bound, ok := cowNonDeleteNodeBound(uint64(w.private.Len()), uint64(logicalAfter), uint64(totalOps), c.Height, maxEntries, allReplace); ok && bound < c.Nodes {
 			c.Nodes = bound
+		}
+	}
+	// Buffered front layers (bulk, L1, L0) contain only non-delete Sets and are
+	// flushed into p.private before applying entries. Bound that pure non-delete
+	// flush phase separately from delete-bearing entries so a single physical
+	// Remove on a writer with buffered bulk/L1 state stays tightly admissible.
+	if bufLen > 0 && deletes {
+		if bufBound, ok := cowNonDeleteNodeBound(uint64(w.private.Len()), uint64(w.private.Len()+w.deltaAdded), uint64(bufLen), c.Height, maxEntries, w.deltaAdded == 0); ok {
+			if combined, ok := cowAdd(bufBound, entriesNodes); ok && combined < c.Nodes {
+				c.Nodes = combined
+			}
 		}
 	}
 	if allRemove {
