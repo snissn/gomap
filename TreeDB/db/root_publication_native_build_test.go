@@ -596,3 +596,102 @@ func TestBuildNativeOrderedRootColdScanBatchesValueLogAppends(t *testing.T) {
 		}
 	})
 }
+
+func TestBuildNativeOrderedRootColdScanPipelinedParity(t *testing.T) {
+	database, err := Open(Options{
+		Dir:                    t.TempDir(),
+		Durability:             DurabilityWALOffRelaxed,
+		DisableBackgroundPrune: true,
+		ValueLog:               ValueLogOptions{PointerThreshold: 128},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	appender, err := newReplayInlineAppender(database, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer appender.close()
+	database.SetValueLogAppender(appender)
+	defer database.SetValueLogAppender(nil)
+
+	const totalRows = 6000
+	keys := make([][]byte, totalRows)
+	vals := make([][]byte, totalRows)
+	for i := 0; i < totalRows; i++ {
+		keys[i] = []byte(fmt.Sprintf("pipe-%05d", i))
+		if i%3 == 0 {
+			vals[i] = []byte(fmt.Sprintf("inline-%05d", i))
+		} else {
+			vals[i] = bytes.Repeat([]byte{byte('a' + (i % 26))}, 512)
+		}
+	}
+
+	buildAndRead := func(entryCountHint int) []byte {
+		basis := database.AcquireSnapshot()
+		defer basis.Close()
+		group, err := database.BeginRootPublicationBuildGroupFromSnapshot(basis)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer group.Close()
+		root, err := group.BuildNativeOrderedRootColdScan(OrderedRootColdScanPublishInput{
+			EntryCount:           entryCountHint,
+			CheckInlineThreshold: true,
+			ImmutableSlices:      true,
+			Scan: func(emit func(key, val []byte, ptr page.ValuePtr, flags byte, rev page.EntryRevision) error) error {
+				for i := 0; i < totalRows; i++ {
+					if err := emit(keys[i], vals[i], page.ValuePtr{}, node.FlagInline, page.EntryRevision(i+1)); err != nil {
+						return err
+					}
+				}
+				return nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("cold scan hint=%d: %v", entryCountHint, err)
+		}
+		if err := appender.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		if err := database.RefreshValueLogSet(); err != nil {
+			t.Fatal(err)
+		}
+		var out bytes.Buffer
+		if err := group.WithNativeConstructionRoots([]uint64{root}, func(readers []iterator.UnsafeIterator) error {
+			it := readers[0]
+			idx := 0
+			for ; it.Valid(); it.Next() {
+				if !bytes.Equal(it.UnsafeKey(), keys[idx]) || !bytes.Equal(it.UnsafeValue(), vals[idx]) {
+					return fmt.Errorf("mismatch at idx=%d key=%q", idx, it.UnsafeKey())
+				}
+				out.Write(it.UnsafeKey())
+				out.WriteByte(0)
+				out.Write(it.UnsafeValue())
+				out.WriteByte('\n')
+				idx++
+			}
+			if err := it.Error(); err != nil {
+				return err
+			}
+			if idx != totalRows {
+				return fmt.Errorf("read %d rows want %d", idx, totalRows)
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("verify hint=%d: %v", entryCountHint, err)
+		}
+		return out.Bytes()
+	}
+
+	seqOut := buildAndRead(1000)       // < 4096 -> sequential path
+	pipeOut := buildAndRead(totalRows) // >= 4096 -> pipelined path
+	if !bytes.Equal(seqOut, pipeOut) {
+		t.Fatal("pipelined cold scan output differs from sequential cold scan")
+	}
+	if len(database.pendingValueLogAppendPtrs()) != 0 || len(database.pendingValueLogAppendFileIDs()) != 0 {
+		t.Fatal("cold scan parity test leaked append pins")
+	}
+}

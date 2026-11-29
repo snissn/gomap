@@ -43,6 +43,7 @@ MONGO_URI="${MONGO_URI:-mongodb://127.0.0.1:27017}"
 MONGO_IMAGE="${MONGO_IMAGE:-mongo:latest}"
 MONGO_COMPACT="${MONGO_COMPACT:-}"
 MONGO_WRITE_CONCERN="${MONGO_WRITE_CONCERN:-}"
+CLEAN_CELL_DATA_AFTER_MEASURE="${CLEAN_CELL_DATA_AFTER_MEASURE:-false}"
 DATABASE_PREFIX="${DATABASE_PREFIX:-}"
 COLLECTION="${COLLECTION:-docs}"
 TIMEOUT="${TIMEOUT:-60m}"
@@ -358,6 +359,7 @@ esac
 UPDATE_INDEXED_FIELD_TEXT=$(bool_01_text "$UPDATE_INDEXED_FIELD")
 INCLUDE_MONGO=$(normalize_bool_01 INCLUDE_MONGO "$INCLUDE_MONGO")
 RUN_READER_SWEEP=$(normalize_bool_01 RUN_READER_SWEEP "$RUN_READER_SWEEP")
+CLEAN_CELL_DATA_AFTER_MEASURE=$(normalize_bool_01 CLEAN_CELL_DATA_AFTER_MEASURE "$CLEAN_CELL_DATA_AFTER_MEASURE")
 if [[ -z "$MONGO_COMPACT" ]]; then
   if [[ "$MONGO_MODE" == "external" ]]; then
     MONGO_COMPACT=0
@@ -654,6 +656,9 @@ run_cell() {
   local tree_physical
   tree_physical=$(du_bytes "$tree_data")
   printf "treedb\t%s\t%s\t%s\t%s\t%s\n" "$tree_config" "$DOCS" "$INDEXES" "$tree_raw_rel" "$tree_physical" >>"$MATRIX"
+  if [[ "$CLEAN_CELL_DATA_AFTER_MEASURE" == "1" ]]; then
+    rm -rf "$tree_data"
+  fi
 
   if [[ "$INCLUDE_MONGO" == "1" ]]; then
     local mongo_config="mongo_${config_suffix}"
@@ -685,6 +690,10 @@ run_cell() {
     if [[ "$MONGO_MODE" == "docker" ]]; then
       stop_mongo_container "$mongo_container"
       mongo_physical=$(docker_du_bytes "$mongo_data")
+      if [[ "$CLEAN_CELL_DATA_AFTER_MEASURE" == "1" && -d "$mongo_data" ]]; then
+        reset_mongo_data_dir "$mongo_data"
+        rm -rf "$mongo_data"
+      fi
     fi
     printf "mongo\t%s\t%s\t%s\t%s\t%s\n" "$mongo_config" "$DOCS" "$INDEXES" "$mongo_raw_rel" "$mongo_physical" >>"$MATRIX"
   fi

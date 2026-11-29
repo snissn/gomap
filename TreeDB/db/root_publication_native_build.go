@@ -6,6 +6,7 @@ import (
 
 	batchpkg "github.com/snissn/gomap/TreeDB/batch"
 	"github.com/snissn/gomap/TreeDB/internal/bulk"
+	"github.com/snissn/gomap/TreeDB/internal/durabilitycut"
 	"github.com/snissn/gomap/TreeDB/internal/iterator"
 	"github.com/snissn/gomap/TreeDB/internal/rootpublication"
 	"github.com/snissn/gomap/TreeDB/node"
@@ -99,8 +100,199 @@ func (group *RootPublicationBuildGroup) BuildNativeOrderedRootColdScan(input Ord
 		rev       page.EntryRevision
 		needsVlog bool
 	}
+	type coldScanReadyBatch struct {
+		entries   []coldScanPendingEntry
+		vlogVals  [][]byte
+		vlogBytes int
+	}
+	pipelined := input.EntryCount >= 4096 && input.CheckInlineThreshold && input.ImmutableSlices && !durabilitycut.Enabled()
 	root, err := bulk.BuildWithScan(func(emit bulk.EntryEmitter) error {
 		var emptyBytes [0]byte
+		if pipelined {
+			var bufs [2]coldScanReadyBatch
+			bufs[0].entries = make([]coldScanPendingEntry, 0, coldScanVlogBatchMaxRecords)
+			bufs[1].entries = make([]coldScanPendingEntry, 0, coldScanVlogBatchMaxRecords)
+			freeCh := make(chan *coldScanReadyBatch, 2)
+			readyCh := make(chan *coldScanReadyBatch, 1)
+			stopCh := make(chan struct{})
+			producerDone := make(chan struct{})
+			freeCh <- &bufs[0]
+			freeCh <- &bufs[1]
+			var producerErr error
+			go func() {
+				defer close(producerDone)
+				defer close(readyCh)
+				var cur *coldScanReadyBatch
+				select {
+				case cur = <-freeCh:
+				case <-stopCh:
+					return
+				}
+				flushBatch := func() bool {
+					if cur == nil || len(cur.entries) == 0 {
+						return true
+					}
+					if len(cur.vlogVals) > 0 {
+						ptrs, appendErr := group.appendNativeValueLogValuesLocked(cur.vlogVals)
+						if appendErr != nil {
+							producerErr = appendErr
+							return false
+						}
+						vlogIdx := 0
+						for i := range cur.entries {
+							e := &cur.entries[i]
+							if e.needsVlog {
+								ptr := ptrs[vlogIdx]
+								vlogIdx++
+								if refDelta != nil {
+									refDelta.add(ptr.FileID, 1)
+								}
+								e.ptr = ptr
+								e.flags = node.FlagPointer
+								e.needsVlog = false
+							}
+						}
+						clear(cur.vlogVals)
+						cur.vlogVals = cur.vlogVals[:0]
+						cur.vlogBytes = 0
+					}
+					select {
+					case readyCh <- cur:
+					case <-stopCh:
+						return false
+					}
+					cur = nil
+					select {
+					case cur = <-freeCh:
+						cur.entries = cur.entries[:0]
+						cur.vlogVals = cur.vlogVals[:0]
+						cur.vlogBytes = 0
+						return true
+					case <-stopCh:
+						return false
+					}
+				}
+				errStopped := errors.New("cold scan consumer stopped")
+				scanErr := input.Scan(func(key, val []byte, ptr page.ValuePtr, flags byte, rev page.EntryRevision) error {
+					if len(key) == 0 {
+						key = emptyBytes[:]
+					}
+					if flags&node.FlagPointer != 0 {
+						if !page.IsValueLogFileID(ptr.FileID) {
+							return ErrNativeSemanticUnsupported
+						}
+						group.pinValueLogSegmentLocked(ptr.FileID)
+						if refDelta != nil {
+							refDelta.add(ptr.FileID, 1)
+						}
+						cur.entries = append(cur.entries, coldScanPendingEntry{
+							key:   key,
+							ptr:   ptr,
+							flags: node.FlagPointer,
+							rev:   rev,
+						})
+						if len(cur.entries) >= coldScanVlogBatchMaxRecords {
+							if !flushBatch() {
+								if producerErr != nil {
+									return producerErr
+								}
+								return errStopped
+							}
+						}
+						return nil
+					}
+					if len(val) == 0 {
+						val = emptyBytes[:]
+					}
+					threshold := max(0, maxInlineBase-len(key))
+					inlineLimit := baseInlineThreshold
+					if hasDomainInlineThresholds {
+						inlineLimit = ResolveInlineThresholdForKey(baseInlineThreshold, key, group.db.valueLogDomainThresholds)
+					}
+					if inlineLimit < threshold {
+						threshold = inlineLimit
+					}
+					if len(val) > threshold {
+						if len(cur.vlogVals) > 0 && cur.vlogBytes+len(val) > coldScanVlogBatchMaxBytes {
+							if !flushBatch() {
+								if producerErr != nil {
+									return producerErr
+								}
+								return errStopped
+							}
+						}
+						cur.entries = append(cur.entries, coldScanPendingEntry{
+							key:       key,
+							rev:       rev,
+							needsVlog: true,
+						})
+						cur.vlogVals = append(cur.vlogVals, val)
+						cur.vlogBytes += len(val)
+						if len(cur.entries) >= coldScanVlogBatchMaxRecords || cur.vlogBytes >= coldScanVlogBatchMaxBytes {
+							if !flushBatch() {
+								if producerErr != nil {
+									return producerErr
+								}
+								return errStopped
+							}
+						}
+						return nil
+					}
+					cur.entries = append(cur.entries, coldScanPendingEntry{
+						key:   key,
+						val:   val,
+						flags: node.FlagInline,
+						rev:   rev,
+					})
+					if len(cur.entries) >= coldScanVlogBatchMaxRecords {
+						if !flushBatch() {
+							if producerErr != nil {
+								return producerErr
+							}
+							return errStopped
+						}
+					}
+					return nil
+				})
+				if scanErr != nil {
+					if scanErr != errStopped && producerErr == nil {
+						producerErr = scanErr
+					}
+					return
+				}
+				flushBatch()
+			}()
+
+			var emitErr error
+			stopClosed := false
+			for batch := range readyCh {
+				if emitErr == nil {
+					for i := range batch.entries {
+						e := &batch.entries[i]
+						if e.flags&node.FlagPointer != 0 {
+							emitErr = emit(e.key, nil, e.ptr, node.FlagPointer, e.rev)
+						} else {
+							emitErr = emit(e.key, e.val, page.ValuePtr{}, node.FlagInline, e.rev)
+						}
+						if emitErr != nil {
+							if !stopClosed {
+								close(stopCh)
+								stopClosed = true
+							}
+							break
+						}
+					}
+				}
+				clear(batch.entries)
+				batch.entries = batch.entries[:0]
+				freeCh <- batch
+			}
+			<-producerDone
+			if emitErr != nil {
+				return emitErr
+			}
+			return producerErr
+		}
 		var (
 			pending          []coldScanPendingEntry
 			pendingVlogVals  [][]byte
@@ -301,6 +493,71 @@ func (group *RootPublicationBuildGroup) BuildNativeOrderedRootColdScan(input Ord
 	}
 	return root, nil
 }
+
+func (group *RootPublicationBuildGroup) promoteOversizedNativeDeltaEntriesLocked(delta *batchpkg.Batch, checkInlineThreshold bool) error {
+	if delta == nil || delta.IsEmpty() {
+		return nil
+	}
+	const (
+		maxInlineBase     = page.PageSize - node.NodeHeaderSize - node.DirectoryEntrySize - 7 - page.EntryRevisionSize
+		vlogBatchMaxRecs  = 2048
+		vlogBatchMaxBytes = 2 << 20
+	)
+	baseInlineThreshold := group.db.InlineThreshold()
+	hasDomainInlineThresholds := len(group.db.valueLogDomainThresholds) > 0
+	entries := delta.OrderedEntries()
+	var (
+		vals       [][]byte
+		idxs       []int
+		batchBytes int
+	)
+	flush := func() error {
+		if len(vals) == 0 {
+			return nil
+		}
+		ptrs, err := group.appendNativeValueLogValuesLocked(vals)
+		if err != nil {
+			return err
+		}
+		for k, idx := range idxs {
+			delta.PromoteEntryToPointerTrusted(idx, ptrs[k])
+		}
+		clear(vals)
+		vals = vals[:0]
+		idxs = idxs[:0]
+		batchBytes = 0
+		return nil
+	}
+	for i := range entries {
+		entry := &entries[i]
+		if entry.Type != batchpkg.OpPut || entry.IsPtr {
+			continue
+		}
+		threshold := max(0, maxInlineBase-len(entry.Key))
+		if checkInlineThreshold {
+			inlineLimit := baseInlineThreshold
+			if hasDomainInlineThresholds {
+				inlineLimit = ResolveInlineThresholdForKey(baseInlineThreshold, entry.Key, group.db.valueLogDomainThresholds)
+			}
+			if inlineLimit < threshold {
+				threshold = inlineLimit
+			}
+		}
+		if len(entry.Value) <= threshold {
+			continue
+		}
+		if len(vals) > 0 && (len(vals) >= vlogBatchMaxRecs || batchBytes+len(entry.Value) > vlogBatchMaxBytes) {
+			if err := flush(); err != nil {
+				return err
+			}
+		}
+		vals = append(vals, entry.Value)
+		idxs = append(idxs, i)
+		batchBytes += len(entry.Value)
+	}
+	return flush()
+}
+
 func (group *RootPublicationBuildGroup) buildNativeOrderedRootLocked(input OrderedRootDeltaBatchPublishInput, systemRoot bool) (uint64, error) {
 	if group == nil || group.db == nil || group.closed || group.failed || !group.writeLocked || !group.durablePublishLocked || group.tracker == nil || input.Delta == nil {
 		return 0, errors.New("invalid captured native root build")
@@ -311,6 +568,11 @@ func (group *RootPublicationBuildGroup) buildNativeOrderedRootLocked(input Order
 	}
 	if systemRoot {
 		opts = systemRootOrderedPublishOptions(group.db)
+	} else if !input.Delta.IsEmpty() {
+		if err := group.promoteOversizedNativeDeltaEntriesLocked(input.Delta, input.CheckInlineThreshold); err != nil {
+			group.failed = true
+			return 0, err
+		}
 	}
 	// Pin submitted pointers before fallible physical construction. The original
 	// stream needs no sort/range plan; superseded puts conservatively retain a
@@ -512,6 +774,15 @@ func (group *RootPublicationBuildGroup) NativeInlineThresholdForKey(key []byte) 
 	group.mu.Lock()
 	defer group.mu.Unlock()
 	return group.db.InlineThresholdForKey(key)
+}
+
+// HasValueLogAppender reports whether the underlying DB has a persistent
+// value-log appender available for oversized native values.
+func (group *RootPublicationBuildGroup) HasValueLogAppender() bool {
+	if group == nil || group.db == nil {
+		return false
+	}
+	return group.db.HasValueLogAppender()
 }
 
 // AppendNativeValueLogValues prepares physical projection values. The existing

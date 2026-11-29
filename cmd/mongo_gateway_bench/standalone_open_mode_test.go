@@ -9,6 +9,9 @@ import (
 
 	treedb "github.com/snissn/gomap/TreeDB"
 	"github.com/snissn/gomap/TreeDB/collections"
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
 )
 
 func TestParseConfigTreeDBOpenModeValidation(t *testing.T) {
@@ -210,5 +213,182 @@ func TestRunBenchmarkStandaloneOpenModeSmoke(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestStandaloneLoadForegroundAndSettledSymmetry(t *testing.T) {
+	runCase := func(t *testing.T, phaseCheckpoint bool) *benchmarkResult {
+		t.Helper()
+		args := []string{
+			"-target", "treedb",
+			"-treedb-open-mode", "standalone",
+			"-treedb-profile", string(treedb.ProfileCommandWALRelaxed),
+			"-treedb-document-format", "bson",
+			"-client-mode", clientModeDirect,
+			"-documents", "64",
+			"-batch-size", "32",
+			"-reads", "8",
+			"-updates", "8",
+			"-treedb-maintenance", treeDBMaintenanceCheckpoint,
+			"-treedb-read-state", "settled",
+			"-timeout", "60s",
+		}
+		if phaseCheckpoint {
+			args = append(args, "-treedb-phase-checkpoint")
+		}
+		cfg, err := parseConfig(args)
+		if err != nil {
+			t.Fatalf("parseConfig: %v", err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+
+		target, err := openTarget(ctx, cfg)
+		if err != nil {
+			t.Fatalf("openTarget: %v", err)
+		}
+		defer func() {
+			closeCtx, closeCancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer closeCancel()
+			if err := closeBenchTarget(closeCtx, target); err != nil {
+				t.Errorf("closeBenchTarget: %v", err)
+			}
+		}()
+
+		result, err := runBenchmark(ctx, cfg, target, nil)
+		if err != nil {
+			t.Fatalf("runBenchmark: %v", err)
+		}
+		return result
+	}
+
+	phaseByName := func(res *benchmarkResult, name string) (phaseResult, bool) {
+		for _, p := range res.Phases {
+			if p.Name == name {
+				return p, true
+			}
+		}
+		return phaseResult{}, false
+	}
+
+	t.Run("default_foreground", func(t *testing.T) {
+		res := runCase(t, false)
+		if res.TreeDBDiskAfterLoad == nil {
+			t.Fatal("expected non-nil TreeDBDiskAfterLoad")
+		}
+		load, ok := phaseByName(res, "load_insert_many")
+		if !ok {
+			t.Fatal("missing load_insert_many phase")
+		}
+		if got := load.TreeDBMetrics["settled_drain_included"]; got != 0 {
+			t.Fatalf("load settled_drain_included=%v, want 0", got)
+		}
+		if load.SettledCheckpointMillis < 0 {
+			t.Fatalf("load SettledCheckpointMillis=%v, want >= 0", load.SettledCheckpointMillis)
+		}
+		if load.SettledDurationMillis < load.DurationMillis {
+			t.Fatalf("load SettledDurationMillis=%v < DurationMillis=%v", load.SettledDurationMillis, load.DurationMillis)
+		}
+		if load.SettledOpsPerSecond <= 0 || load.SettledOpsPerSecond > load.OpsPerSecond {
+			t.Fatalf("load SettledOpsPerSecond=%v, OpsPerSecond=%v", load.SettledOpsPerSecond, load.OpsPerSecond)
+		}
+
+		for _, phaseName := range []string{"id_find_one", "id_update_set"} {
+			p, ok := phaseByName(res, phaseName)
+			if !ok {
+				t.Fatalf("missing %s phase", phaseName)
+			}
+			if got := p.TreeDBMetrics["settled_drain_included"]; got == 1 {
+				t.Fatalf("%s unexpectedly had settled_drain_included=1", phaseName)
+			}
+		}
+	})
+
+	t.Run("explicit_phase_checkpoint", func(t *testing.T) {
+		res := runCase(t, true)
+		load, ok := phaseByName(res, "load_insert_many")
+		if !ok {
+			t.Fatal("missing load_insert_many phase")
+		}
+		if got := load.TreeDBMetrics["settled_drain_included"]; got != 1 {
+			t.Fatalf("load settled_drain_included=%v, want 1", got)
+		}
+		if load.SettledOpsPerSecond != load.OpsPerSecond {
+			t.Fatalf("load SettledOpsPerSecond=%v, want %v", load.SettledOpsPerSecond, load.OpsPerSecond)
+		}
+		upd, ok := phaseByName(res, "id_update_set")
+		if !ok {
+			t.Fatal("missing id_update_set phase")
+		}
+		if got := upd.TreeDBMetrics["settled_drain_included"]; got != 1 {
+			t.Fatalf("id_update_set settled_drain_included=%v, want 1", got)
+		}
+	})
+}
+
+func TestMongoSettleAfterLoadRecordsFsyncMetrics(t *testing.T) {
+	orig := runMongoCommandDecode
+	t.Cleanup(func() { runMongoCommandDecode = orig })
+
+	called := false
+	runMongoCommandDecode = func(_ context.Context, db *mongo.Database, command bson.D, _ any) error {
+		called = true
+		if db == nil || db.Name() != "admin" {
+			t.Fatalf("expected admin database, got %v", db)
+		}
+		if len(command) != 1 || command[0].Key != "fsync" || command[0].Value != 1 {
+			t.Fatalf("unexpected command: %v", command)
+		}
+		time.Sleep(2 * time.Millisecond)
+		return nil
+	}
+
+	client, err := mongo.Connect(options.Client().ApplyURI("mongodb://127.0.0.1:27017"))
+	if err != nil {
+		t.Fatalf("mongo.Connect: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = client.Disconnect(context.Background())
+	})
+
+	target := &benchTarget{client: client}
+	cfg := config{Target: "mongo", MongoSettleAfterLoad: true}
+	loadPhase := phaseResult{
+		Name:           "load_insert_many",
+		Operations:     1000,
+		DurationMillis: 10,
+		OpsPerSecond:   100000,
+	}
+
+	if err := settleLoadPhaseAfterRun(context.Background(), cfg, target, &loadPhase, false); err != nil {
+		t.Fatalf("settleLoadPhaseAfterRun: %v", err)
+	}
+	if !called {
+		t.Fatal("expected runMongoCommandDecode to be called for fsync:1")
+	}
+	if loadPhase.OpsPerSecond != 100000 {
+		t.Fatalf("OpsPerSecond=%v, want unchanged 100000", loadPhase.OpsPerSecond)
+	}
+	if loadPhase.SettledCheckpointMillis <= 0 {
+		t.Fatalf("SettledCheckpointMillis=%v, want > 0", loadPhase.SettledCheckpointMillis)
+	}
+	if loadPhase.SettledDurationMillis <= loadPhase.DurationMillis {
+		t.Fatalf("SettledDurationMillis=%v, want > %v", loadPhase.SettledDurationMillis, loadPhase.DurationMillis)
+	}
+	if loadPhase.SettledOpsPerSecond <= 0 || loadPhase.SettledOpsPerSecond >= loadPhase.OpsPerSecond {
+		t.Fatalf("SettledOpsPerSecond=%v, want in (0, %v)", loadPhase.SettledOpsPerSecond, loadPhase.OpsPerSecond)
+	}
+}
+
+func TestZeroOperationPhaseSkipsTreeDBDrain(t *testing.T) {
+	target := &benchTarget{}
+	res, err := runTreeDBProfiledPhaseWithDrain(target, nil, "id_find_one", true, func() (phaseResult, error) {
+		return phaseResult{Name: "id_find_one", Operations: 0}, nil
+	})
+	if err != nil {
+		t.Fatalf("runTreeDBProfiledPhaseWithDrain: %v", err)
+	}
+	if _, ok := res.TreeDBMetrics["settled_drain_included"]; ok {
+		t.Fatalf("zero-op phase should not set settled_drain_included, got %v", res.TreeDBMetrics)
 	}
 }

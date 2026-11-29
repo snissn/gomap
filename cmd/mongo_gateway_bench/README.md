@@ -898,10 +898,18 @@ range-search cost.
 
 For TreeDB targets, `-treedb-read-state settled` (the default) calls
 `CollectionManager.FlushAll` after load and before read phases, so reads measure
-settled collection roots rather than mutable write-domain state. Use
-`-treedb-read-state unsettled` to leave post-load memtables/write-domain state in
-place for read phases when you want to compare settled and unsettled visibility
-costs.
+settled collection roots rather than mutable write-domain state. In standalone
+COW mode (`-treedb-open-mode standalone`), write phases time foreground client
+acknowledgements by default (`settled_drain_included=0`), while `load_insert_many`
+still executes and records a post-load `Checkpoint()` (`settled_checkpoint_duration_ms`,
+`settled_duration_ms`, and `settled_ops_per_sec`) outside foreground `ops_per_sec`
+before read/update phases start. Pass `-treedb-phase-checkpoint` to restore
+synchronous `Checkpoint()` inside every non-read timed phase, or
+`-treedb-read-state unsettled` to leave post-load memtables/write-domain state
+in place for read phases. For `-target mongo`, pass `-mongo-settle-after-load`
+to run `admin` `{fsync: 1}` after `load_insert_many` (outside foreground
+`ops_per_sec`) and record symmetric `settled_checkpoint_duration_ms`,
+`settled_duration_ms`, and `settled_ops_per_sec`.
 
 For TreeDB, prefer `treedb_disk_after_maintenance.total_bytes` when present, and
 use `treedb_disk_after_checkpoint.total_bytes` for checkpoint-only runs. The

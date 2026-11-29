@@ -481,3 +481,44 @@ func TestAppendPointerViewNoTouchTrustedSorted(t *testing.T) {
 		t.Fatalf("unexpected pointer file IDs: %d, %d", entries[0].ValuePtr.FileID, entries[1].ValuePtr.FileID)
 	}
 }
+
+func TestBatchPromoteEntryToPointerTrusted(t *testing.T) {
+	b := NewBoundedRetainingLargeEntries(nil, int(^uint(0)>>1), 4)
+	t.Cleanup(func() { _ = b.Close() })
+
+	largeVal := bytes.Repeat([]byte("v"), 1024)
+	if err := b.AppendViewTrustedSortedUniqueWithRevision([]byte("k1"), []byte("inline"), 11); err != nil {
+		t.Fatalf("Append k1: %v", err)
+	}
+	if err := b.AppendViewTrustedSortedUniqueWithRevision([]byte("k2"), largeVal, 22); err != nil {
+		t.Fatalf("Append k2: %v", err)
+	}
+	if err := b.AppendDeleteViewTrustedSortedUniqueWithRevision([]byte("k3"), 33); err != nil {
+		t.Fatalf("Append k3: %v", err)
+	}
+
+	ptr := page.ValuePtr{FileID: page.ValueLogFileID(5), Offset: 128, Length: uint32(len(largeVal))}
+	b.PromoteEntryToPointerTrusted(1, ptr)
+
+	if !b.HasValueLogPointers() {
+		t.Fatalf("HasValueLogPointers()=false, want true")
+	}
+	wantSize := len("k1") + len("inline") + len("k2") + len("k3")
+	if got := b.ByteSize(); got != wantSize {
+		t.Fatalf("ByteSize()=%d, want %d", got, wantSize)
+	}
+
+	entries := b.OrderedEntries()
+	if len(entries) != 3 {
+		t.Fatalf("len(OrderedEntries())=%d, want 3", len(entries))
+	}
+	if entries[0].IsPtr || string(entries[0].Value) != "inline" || entries[0].Revision != 11 {
+		t.Fatalf("entry[0]=%+v, want inline rev=11", entries[0])
+	}
+	if !entries[1].IsPtr || entries[1].Value != nil || entries[1].ValuePtr != ptr || entries[1].Revision != 22 {
+		t.Fatalf("entry[1]=%+v, want ptr=%+v rev=22", entries[1], ptr)
+	}
+	if entries[2].Type != OpDelete || entries[2].IsPtr || entries[2].Revision != 33 {
+		t.Fatalf("entry[2]=%+v, want delete rev=33", entries[2])
+	}
+}

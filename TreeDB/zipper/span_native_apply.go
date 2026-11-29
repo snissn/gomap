@@ -39,6 +39,120 @@ type spanNativeLeafLogOutputLane struct {
 	log  LeafPageLog
 }
 
+const (
+	spanNativeRangeLeafBatchCap   = 64
+	spanNativeRangeFlushThreshold = 48
+	spanNativeDeferredFileID      = ^uint32(0)
+)
+
+type spanNativeDeferredPatch struct {
+	isSplit  bool
+	spanIdx  int
+	relSpan  int
+	splitIdx int
+	slot     uint16
+}
+
+type spanNativeRangeLeafBatcher struct {
+	inner       leafPagePersistSink
+	backing     [spanNativeRangeLeafBatchCap][page.PageSize]byte
+	pages       [spanNativeRangeLeafBatchCap][]byte
+	refsScratch [spanNativeRangeLeafBatchCap]page.ChildRef
+	pending     []spanNativeDeferredPatch
+	count       int
+}
+
+var spanNativeRangeLeafBatcherPool = sync.Pool{
+	New: func() any {
+		return &spanNativeRangeLeafBatcher{
+			pending: make([]spanNativeDeferredPatch, 0, spanNativeRangeLeafBatchCap),
+		}
+	},
+}
+
+func acquireSpanNativeRangeLeafBatcher(inner leafPagePersistSink) *spanNativeRangeLeafBatcher {
+	b := spanNativeRangeLeafBatcherPool.Get().(*spanNativeRangeLeafBatcher)
+	b.inner = inner
+	b.count = 0
+	b.pending = b.pending[:0]
+	return b
+}
+
+func releaseSpanNativeRangeLeafBatcher(b *spanNativeRangeLeafBatcher) {
+	if b == nil {
+		return
+	}
+	b.inner = nil
+	b.count = 0
+	b.pending = b.pending[:0]
+	clear(b.pages[:])
+	spanNativeRangeLeafBatcherPool.Put(b)
+}
+
+func (b *spanNativeRangeLeafBatcher) persistLeafPageData(z *Zipper, leafPage []byte, metrics *adaptive.Metrics) (page.ChildRef, error) {
+	if len(leafPage) != page.PageSize || b.count >= spanNativeRangeLeafBatchCap {
+		return b.inner.persistLeafPageData(z, leafPage, metrics)
+	}
+	slot := b.count
+	copy(b.backing[slot][:], leafPage)
+	b.pages[slot] = b.backing[slot][:]
+	b.count++
+	return page.LeafLogChildRef(page.LeafLogPtr{
+		FileID:   spanNativeDeferredFileID,
+		SubIndex: uint16(slot),
+	}), nil
+}
+
+func (b *spanNativeRangeLeafBatcher) persistLeafPageBatchDataTo(z *Zipper, leafPages [][]byte, refs []page.ChildRef, metrics *adaptive.Metrics) ([]page.ChildRef, error) {
+	if b.count+len(leafPages) > spanNativeRangeLeafBatchCap {
+		return b.inner.persistLeafPageBatchDataTo(z, leafPages, refs, metrics)
+	}
+	for _, lp := range leafPages {
+		if len(lp) != page.PageSize {
+			return b.inner.persistLeafPageBatchDataTo(z, leafPages, refs, metrics)
+		}
+	}
+	refs = refs[:0]
+	for _, lp := range leafPages {
+		slot := b.count
+		copy(b.backing[slot][:], lp)
+		b.pages[slot] = b.backing[slot][:]
+		b.count++
+		refs = append(refs, page.LeafLogChildRef(page.LeafLogPtr{
+			FileID:   spanNativeDeferredFileID,
+			SubIndex: uint16(slot),
+		}))
+	}
+	return refs, nil
+}
+
+func (b *spanNativeRangeLeafBatcher) flush(z *Zipper, outputs *spanNativeLeafOutputs, localSplits [][]Split, metrics *adaptive.Metrics) error {
+	if b.count == 0 {
+		return nil
+	}
+	refs, err := b.inner.persistLeafPageBatchDataTo(z, b.pages[:b.count], b.refsScratch[:0], metrics)
+	if err != nil {
+		b.count = 0
+		b.pending = b.pending[:0]
+		return err
+	}
+	for _, p := range b.pending {
+		realRef := refs[p.slot]
+		if !p.isSplit {
+			if err := outputs.setRef(p.spanIdx, realRef); err != nil {
+				b.count = 0
+				b.pending = b.pending[:0]
+				return err
+			}
+			continue
+		}
+		localSplits[p.relSpan][p.splitIdx].Ref = realRef
+	}
+	b.count = 0
+	b.pending = b.pending[:0]
+	return nil
+}
+
 const spanNativeLeafLogPayloadArenaMaxCap = 16 << 20
 
 var spanNativeLeafLogPayloadArenaBucketCaps = [...]int{
@@ -508,6 +622,7 @@ func (z *Zipper) applySpanNativeWithPrepared(rootID uint64, ops []batch.Entry, p
 			rangeRetired[job] = localRetired
 		}
 		var leafPagePersister leafPagePersistSink = leafLogOutput
+		targetLeafLog := z.leafPageLog
 		if leafLogOutput != nil && scheduledWorkers > 1 {
 			laneIndex := workerID + 1
 			if laneLog, ok := leafLogOutput.selectedLeafPageLogForWorker(z, laneIndex); ok {
@@ -518,6 +633,15 @@ func (z *Zipper) applySpanNativeWithPrepared(rootID uint64, ops []batch.Entry, p
 					localMetrics.ZipperLeafLogOutputLaneTaskOverflow++
 				}
 				leafPagePersister = &spanNativeLeafLogOutputLane{gate: leafLogOutput, log: laneLog}
+				targetLeafLog = laneLog
+			}
+		}
+		var rangeBatcher *spanNativeRangeLeafBatcher
+		if outputs.mode == spanNativeLeafOutputLeafLogs && leafLogOutput != nil && workerRange.SpanCount > 1 && (z.outputPageLimit == nil || z.outputPageLimit.max == 0) {
+			if _, ok := targetLeafLog.(LeafPageBatchLog); ok {
+				rangeBatcher = acquireSpanNativeRangeLeafBatcher(leafPagePersister)
+				defer releaseSpanNativeRangeLeafBatcher(rangeBatcher)
+				leafPagePersister = rangeBatcher
 			}
 		}
 		workerApplyCfg := applyRunConfig{maxParallelWorkers: 1, leafPagePersister: leafPagePersister}
@@ -526,6 +650,14 @@ func (z *Zipper) applySpanNativeWithPrepared(rootID uint64, ops []batch.Entry, p
 			workerApplyCfg.oldEntriesRemoved = &rangeOldEntriesRemoved[job]
 		}
 		for i := workerRange.FirstSpan; i < end; i++ {
+			if rangeBatcher != nil && rangeBatcher.count >= spanNativeRangeFlushThreshold {
+				if err := rangeBatcher.flush(z, &outputs, localSplits, &localMetrics); err != nil {
+					recordFailedRange()
+					releaseLocalSplits()
+					errOnce.Do(func() { firstErr = err })
+					return
+				}
+			}
 			span := leafSpans[i]
 			newRef, splits, err := z.writeRecursive(span.Ref, ops[span.PointOpStart:span.PointOpEnd], nil, false, nil, &localMetrics, span.LowKey, span.HighKey, &localRetired, workerScratch, false, workerApplyCfg)
 			if err != nil {
@@ -534,7 +666,12 @@ func (z *Zipper) applySpanNativeWithPrepared(rootID uint64, ops []batch.Entry, p
 				errOnce.Do(func() { firstErr = err })
 				return
 			}
-			if err := outputs.setRef(i, newRef); err != nil {
+			if rangeBatcher != nil && newRef.Kind == page.ChildRefLeafLog && newRef.Log.FileID == spanNativeDeferredFileID {
+				rangeBatcher.pending = append(rangeBatcher.pending, spanNativeDeferredPatch{
+					spanIdx: i,
+					slot:    newRef.Log.SubIndex,
+				})
+			} else if err := outputs.setRef(i, newRef); err != nil {
 				recordFailedRange()
 				releaseLocalSplits()
 				errOnce.Do(func() {
@@ -546,7 +683,29 @@ func (z *Zipper) applySpanNativeWithPrepared(rootID uint64, ops []batch.Entry, p
 				if localSplits == nil {
 					localSplits = acquireSpanNativeSplitSlices(workerRange.SpanCount)
 				}
-				localSplits[i-workerRange.FirstSpan] = splits
+				relSpan := i - workerRange.FirstSpan
+				localSplits[relSpan] = splits
+				if rangeBatcher != nil {
+					for sIdx := range splits {
+						ref := splits[sIdx].Ref
+						if ref.Kind == page.ChildRefLeafLog && ref.Log.FileID == spanNativeDeferredFileID {
+							rangeBatcher.pending = append(rangeBatcher.pending, spanNativeDeferredPatch{
+								isSplit:  true,
+								relSpan:  relSpan,
+								splitIdx: sIdx,
+								slot:     ref.Log.SubIndex,
+							})
+						}
+					}
+				}
+			}
+		}
+		if rangeBatcher != nil {
+			if err := rangeBatcher.flush(z, &outputs, localSplits, &localMetrics); err != nil {
+				recordFailedRange()
+				releaseLocalSplits()
+				errOnce.Do(func() { firstErr = err })
+				return
 			}
 		}
 		rangeMetrics[job] = localMetrics

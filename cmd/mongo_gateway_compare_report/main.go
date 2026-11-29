@@ -79,6 +79,9 @@ type phaseResult struct {
 	SampledNsPerOp          float64            `json:"sampled_ns_per_op,omitempty"`
 	DriverAggregateMillis   float64            `json:"driver_aggregate_duration_ms,omitempty"`
 	DriverMeanLatencyMicros float64            `json:"driver_mean_latency_us,omitempty"`
+	SettledCheckpointMillis float64            `json:"settled_checkpoint_duration_ms,omitempty"`
+	SettledDurationMillis   float64            `json:"settled_duration_ms,omitempty"`
+	SettledOpsPerSecond     float64            `json:"settled_ops_per_sec,omitempty"`
 	LatencyMicros           latencySummary     `json:"latency_micros"`
 	TreeDBStatsDelta        map[string]string  `json:"treedb_stats_delta,omitempty"`
 	TreeDBMetrics           map[string]float64 `json:"treedb_metrics,omitempty"`
@@ -661,6 +664,7 @@ func renderReport(cfg config, cells []cellComparison, generatedAt time.Time) str
 	renderConcurrentReadSweepTable(&b, cells)
 	renderConcurrentRangeReadSweepTable(&b, cells)
 	renderWriterSweepCounterTable(&b, cells)
+	renderSettledLoadTable(&b, cells)
 	renderOpsTable(&b, cells)
 	b.WriteString("\n")
 	b.WriteString("## Raw Inputs\n\n")
@@ -936,6 +940,77 @@ func cellDiskScore(cell cellComparison) int64 {
 		}
 	}
 	return score
+}
+
+func summarySettledLoadFields(cmp phaseComparison) []string {
+	if cmp.Name != "load_insert_many" {
+		return []string{"", "", "", "", ""}
+	}
+	hasTreeSettled := cmp.HasTreeDB && (cmp.TreeDBPhase.SettledOpsPerSecond > 0 || cmp.TreeDBPhase.SettledCheckpointMillis > 0)
+	hasMongoSettled := cmp.HasMongo && (cmp.MongoPhase.SettledOpsPerSecond > 0 || cmp.MongoPhase.SettledCheckpointMillis > 0)
+	if !hasTreeSettled && !hasMongoSettled {
+		return []string{"", "", "", "", ""}
+	}
+	settledRatio := safeRatio(cmp.TreeDBPhase.SettledOpsPerSecond, cmp.MongoPhase.SettledOpsPerSecond)
+	return []string{
+		formatRawFloat(hasTreeSettled && cmp.TreeDBPhase.SettledOpsPerSecond > 0, cmp.TreeDBPhase.SettledOpsPerSecond),
+		formatRawFloat(hasMongoSettled && cmp.MongoPhase.SettledOpsPerSecond > 0, cmp.MongoPhase.SettledOpsPerSecond),
+		formatRawRatio(settledRatio),
+		formatRawFloat(hasTreeSettled, cmp.TreeDBPhase.SettledCheckpointMillis),
+		formatRawFloat(hasMongoSettled, cmp.MongoPhase.SettledCheckpointMillis),
+	}
+}
+
+func renderSettledLoadTable(b *strings.Builder, cells []cellComparison) {
+	var rows []phaseComparison
+	for _, cell := range cells {
+		treeLoad, hasTree := cell.TreeDB.PhaseMap["load_insert_many"]
+		var mongoLoad phaseResult
+		var hasMongo bool
+		var mongoConfig string
+		if cell.Mongo != nil {
+			mongoLoad, hasMongo = cell.Mongo.PhaseMap["load_insert_many"]
+			mongoConfig = cell.Mongo.Row.Config
+		}
+		if (!hasTree || treeLoad.SettledOpsPerSecond <= 0) && (!hasMongo || mongoLoad.SettledOpsPerSecond <= 0) {
+			continue
+		}
+		rows = append(rows, phaseComparison{
+			Cell:        cell.Key,
+			Name:        "load_insert_many",
+			MongoConfig: mongoConfig,
+			TreeDBPhase: treeLoad,
+			MongoPhase:  mongoLoad,
+			HasTreeDB:   hasTree,
+			HasMongo:    hasMongo,
+			Ratio:       safeRatio(treeLoad.OpsPerSecond, mongoLoad.OpsPerSecond),
+		})
+	}
+	if len(rows) == 0 {
+		return
+	}
+	b.WriteString("## Settled Load (Checkpoint / fsync) Summary\n\n")
+	b.WriteString("Primary `load_insert_many` compares symmetric foreground client acknowledgements. Settled load includes post-load `TreeDB Checkpoint()` and `MongoDB admin fsync:1`.\n\n")
+	b.WriteString("| docs | indexes | TreeDB config | MongoDB baseline config | TreeDB fg ops/sec | TreeDB settled ops/sec | TreeDB checkpoint ms | MongoDB fg ops/sec | MongoDB settled ops/sec | MongoDB fsync ms | TreeDB / MongoDB fg | TreeDB / MongoDB settled |\n")
+	b.WriteString("| ---: | ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n")
+	for _, cmp := range rows {
+		settledRatio := safeRatio(cmp.TreeDBPhase.SettledOpsPerSecond, cmp.MongoPhase.SettledOpsPerSecond)
+		fmt.Fprintf(b, "| %d | %d | `%s` | %s | %s | %s | %s | %s | %s | %s | %s | %s |\n",
+			cmp.Cell.Documents,
+			cmp.Cell.SecondaryIndexes,
+			cmp.Cell.TreeDBConfig,
+			formatConfig(cmp.MongoConfig),
+			formatPhaseOps(cmp.HasTreeDB, cmp.TreeDBPhase.OpsPerSecond),
+			formatPhaseOps(cmp.HasTreeDB && cmp.TreeDBPhase.SettledOpsPerSecond > 0, cmp.TreeDBPhase.SettledOpsPerSecond),
+			formatPhaseLatency(cmp.HasTreeDB && cmp.TreeDBPhase.SettledOpsPerSecond > 0, cmp.TreeDBPhase.SettledCheckpointMillis),
+			formatPhaseOps(cmp.HasMongo, cmp.MongoPhase.OpsPerSecond),
+			formatPhaseOps(cmp.HasMongo && cmp.MongoPhase.SettledOpsPerSecond > 0, cmp.MongoPhase.SettledOpsPerSecond),
+			formatPhaseLatency(cmp.HasMongo && cmp.MongoPhase.SettledOpsPerSecond > 0, cmp.MongoPhase.SettledCheckpointMillis),
+			formatRatio(cmp.Ratio),
+			formatRatio(settledRatio),
+		)
+	}
+	b.WriteString("\n")
 }
 
 func renderDiskTable(b *strings.Builder, cells []cellComparison) {
@@ -1531,6 +1606,11 @@ func writeSummaryTSV(path string, cells []cellComparison) error {
 		"effective_producers",
 		"driver_calls",
 		"load_batch_count",
+		"treedb_settled_ops_sec",
+		"mongo_settled_ops_sec",
+		"treedb_to_mongo_settled_ops_ratio",
+		"treedb_settled_checkpoint_ms",
+		"mongo_settled_checkpoint_ms",
 	}
 	if err := writer.Write(header); err != nil {
 		return err
@@ -1580,6 +1660,7 @@ func writeSummaryTSV(path string, cells []cellComparison) error {
 			formatRawRatio(safeRatio(float64(treePhysical), float64(mongoPhysical))),
 		}
 		row = append(row, summaryLoadMetadataFields(cmp, cell)...)
+		row = append(row, summarySettledLoadFields(cmp)...)
 		if err := writer.Write(row); err != nil {
 			return err
 		}
