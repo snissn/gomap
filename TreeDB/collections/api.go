@@ -9380,13 +9380,26 @@ func rebuildBufferedPrimaryWriteIndex(collectionName string, runs map[string][]m
 	return index
 }
 
+func (domain *collectionWriteDomain) ensurePrimaryWriteIndexLocked(hint int, generation uint64) {
+	if domain == nil || domain.primaryWriteIndex != nil {
+		return
+	}
+	tableLen := 0
+	if domain.table != nil {
+		tableLen = domain.table.Len()
+	}
+	index := newBufferedPrimaryWriteIndex(hint + tableLen)
+	if tableLen > 0 {
+		_ = index.addTable(domain.table, generation)
+	}
+	domain.primaryWriteIndex = index
+}
+
 func (domain *collectionWriteDomain) notePrimaryWriteKeysLocked(keys [][]byte, generation uint64) {
 	if domain == nil || len(keys) == 0 {
 		return
 	}
-	if domain.primaryWriteIndex == nil {
-		domain.primaryWriteIndex = newBufferedPrimaryWriteIndex(len(keys))
-	}
+	domain.ensurePrimaryWriteIndexLocked(len(keys), generation)
 	domain.primaryWriteIndex.addKeys(keys, generation)
 }
 
@@ -9394,9 +9407,7 @@ func (domain *collectionWriteDomain) notePrimaryWriteEntriesLocked(entries []dir
 	if domain == nil || len(entries) == 0 {
 		return
 	}
-	if domain.primaryWriteIndex == nil {
-		domain.primaryWriteIndex = newBufferedPrimaryWriteIndex(len(entries))
-	}
+	domain.ensurePrimaryWriteIndexLocked(len(entries), generation)
 	domain.primaryWriteIndex.addEntries(entries, generation)
 }
 
@@ -9404,9 +9415,7 @@ func (domain *collectionWriteDomain) notePrimaryWriteTableLocked(table memtable.
 	if domain == nil || table == nil || table.Len() == 0 {
 		return nil
 	}
-	if domain.primaryWriteIndex == nil {
-		domain.primaryWriteIndex = newBufferedPrimaryWriteIndex(table.Len())
-	}
+	domain.ensurePrimaryWriteIndexLocked(table.Len(), generation)
 	return domain.primaryWriteIndex.addTable(table, generation)
 }
 
