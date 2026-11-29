@@ -53,6 +53,11 @@ MONGO_CLIENT_MODES="${MONGO_CLIENT_MODES:-$MONGO_CLIENT_MODE}"
 DATABASE_PREFIX="${DATABASE_PREFIX:-mongo_gateway_compare}"
 COLLECTION="${COLLECTION:-docs}"
 TIMEOUT="${TIMEOUT:-20m}"
+PHASE_MAX_DURATION="${PHASE_MAX_DURATION:-}"
+PHASE_MIN_OPS="${PHASE_MIN_OPS:-}"
+PHASE_HARD_MAX_DURATION="${PHASE_HARD_MAX_DURATION:-}"
+MAX_INDEX_ENTRIES="${MAX_INDEX_ENTRIES:-0}"
+CELL_TIMEOUT="${CELL_TIMEOUT:-}"
 TITLE="${TITLE:-Mongo Gateway Benchmark Comparison}"
 # Indexed benchmark baseline: default INDEXES_LIST includes secondary indexes.
 # Use command_wal_relaxed for command-WAL coverage once indexed catalog command
@@ -410,6 +415,31 @@ while [[ $# -gt 0 ]]; do
     --timeout)
       require_option_value "$1" "${2-}"
       TIMEOUT="$2"
+      shift 2
+      ;;
+    --phase-max-duration)
+      require_option_value "$1" "${2-}"
+      PHASE_MAX_DURATION="$2"
+      shift 2
+      ;;
+    --phase-min-ops)
+      require_option_value "$1" "${2-}"
+      PHASE_MIN_OPS="$2"
+      shift 2
+      ;;
+    --phase-hard-max-duration)
+      require_option_value "$1" "${2-}"
+      PHASE_HARD_MAX_DURATION="$2"
+      shift 2
+      ;;
+    --max-index-entries)
+      require_option_value "$1" "${2-}"
+      MAX_INDEX_ENTRIES="$2"
+      shift 2
+      ;;
+    --cell-timeout)
+      require_option_value "$1" "${2-}"
+      CELL_TIMEOUT="$2"
       shift 2
       ;;
     --treedb-profile)
@@ -791,8 +821,22 @@ run_target() {
   if [[ "$DOC_EXTRA_INDEX_FIELDS" -gt 0 ]]; then
     extra_fields_args=(-doc-extra-index-fields "$DOC_EXTRA_INDEX_FIELDS")
   fi
+  local phase_budget_args=()
+  if [[ -n "$PHASE_MAX_DURATION" && "$PHASE_MAX_DURATION" != "0" ]]; then
+    phase_budget_args+=(-phase-max-duration "$PHASE_MAX_DURATION")
+  fi
+  if [[ -n "$PHASE_MIN_OPS" && "$PHASE_MIN_OPS" != "0" ]]; then
+    phase_budget_args+=(-phase-min-ops "$PHASE_MIN_OPS")
+  fi
+  if [[ -n "$PHASE_HARD_MAX_DURATION" && "$PHASE_HARD_MAX_DURATION" != "0" ]]; then
+    phase_budget_args+=(-phase-hard-max-duration "$PHASE_HARD_MAX_DURATION")
+  fi
+  local cmd_prefix=()
+  if [[ -n "$CELL_TIMEOUT" && "$CELL_TIMEOUT" != "0" ]] && command -v timeout >/dev/null 2>&1; then
+    cmd_prefix=(timeout --kill-after=15s "$CELL_TIMEOUT")
+  fi
 
-  "$BENCH_BIN" \
+  ${cmd_prefix[@]+"${cmd_prefix[@]}"} "$BENCH_BIN" \
     -target "$target" \
     -database "$database" \
     -collection "$COLLECTION" \
@@ -819,11 +863,33 @@ run_target() {
     ${PING_SWEEP:+-ping-sweep "$PING_SWEEP" -ping-ops "$PING_OPS"} \
     -secondary-indexes "$indexes" \
     ${extra_fields_args[@]+"${extra_fields_args[@]}"} \
+    ${phase_budget_args[@]+"${phase_budget_args[@]}"} \
     -timeout "$TIMEOUT" \
     -format json \
     ${prebuild_arg:+"$prebuild_arg"} \
     ${range_index_arg:+"$range_index_arg"} \
     "$@" >"$raw_json"
+}
+
+adaptive_cell_docs() {
+  local base_docs=$1
+  local indexes=$2
+  if [[ -z "$MAX_INDEX_ENTRIES" || "$MAX_INDEX_ENTRIES" == "0" ]]; then
+    printf '%s' "$base_docs"
+    return
+  fi
+  local min_docs=$base_docs
+  if (( min_docs > 100000 )); then
+    min_docs=100000
+  fi
+  local scaled=$(( (MAX_INDEX_ENTRIES / (1 + indexes)) / BATCH_SIZE * BATCH_SIZE ))
+  if (( scaled < min_docs )); then
+    scaled=$min_docs
+  fi
+  if (( scaled > base_docs )); then
+    scaled=$base_docs
+  fi
+  printf '%s' "$scaled"
 }
 
 if [[ "$MONGO_MODE" != "docker" && "$MONGO_MODE" != "external" ]]; then
@@ -1151,6 +1217,7 @@ GOWORK=off go build -o "$REPORT_BIN" ./cmd/mongo_gateway_compare_report
 
 printf "target\tconfig\tdocuments\tsecondary_indexes\traw_json\tphysical_bytes\n" >"$MATRIX"
 
+seen_cells=" "
 for docs in $DOCS_LIST; do
   if ! is_positive_int "$docs"; then
     echo "invalid document count: $docs" >&2
@@ -1188,7 +1255,14 @@ for docs in $DOCS_LIST; do
       echo "invalid index count: $indexes" >&2
       exit 2
     fi
-    cell="docs_${docs}_idx_${indexes}"
+    cell_docs=$(adaptive_cell_docs "$docs" "$indexes")
+    cell_key="${cell_docs}_${indexes}"
+    if [[ "$seen_cells" == *" $cell_key "* ]]; then
+      echo "Skipping duplicate effective cell docs=$cell_docs indexes=$indexes (from requested docs=$docs)" >&2
+      continue
+    fi
+    seen_cells="${seen_cells}${cell_key} "
+    cell="docs_${cell_docs}_idx_${indexes}"
     database="${DATABASE_PREFIX}_${cell}"
     mongo_data="$MONGO_DIR/$cell"
 
@@ -1218,7 +1292,7 @@ for docs in $DOCS_LIST; do
 
         echo
         echo "==> $cell TreeDB ($tree_format, client=$tree_client_mode, open_mode=$TREEDB_OPEN_MODE)"
-        run_target treedb "$docs" "$indexes" "$tree_raw" "$database" "$reads" "$range_reads" "$updates" "$DELETES" \
+        if run_target treedb "$cell_docs" "$indexes" "$tree_raw" "$database" "$reads" "$range_reads" "$updates" "$DELETES" \
           "$CONCURRENT_READERS" "$concurrent_reads" "$CONCURRENT_RANGE_READERS" "$concurrent_range_reads" "$CONCURRENT_WRITERS" "$concurrent_writes" \
           -treedb-dir "$tree_data" \
           -keep-treedb-dir \
@@ -1231,9 +1305,16 @@ for docs in $DOCS_LIST; do
           -treedb-index-root-storage "$TREEDB_INDEX_ROOT_STORAGE" \
           -treedb-maintenance "$TREEDB_MAINTENANCE" \
           -treedb-read-state "$TREEDB_READ_STATE" \
-          "${tree_profile_args[@]:-}"
-        tree_physical=$(du_bytes "$tree_data")
-        printf "treedb\t%s\t%s\t%s\t%s\t%s\n" "$tree_config" "$docs" "$indexes" "$tree_raw_rel" "$tree_physical" >>"$MATRIX"
+          "${tree_profile_args[@]:-}"; then
+          tree_physical=$(du_bytes "$tree_data")
+          printf "treedb\t%s\t%s\t%s\t%s\t%s\n" "$tree_config" "$cell_docs" "$indexes" "$tree_raw_rel" "$tree_physical" >>"$MATRIX"
+        else
+          rc=$?
+          echo "WARNING: cell $cell ($tree_config) failed or timed out (exit=$rc); skipping from matrix.tsv" >&2
+          if [[ ! -s "$tree_raw" ]]; then
+            rm -f "$tree_raw"
+          fi
+        fi
         if [[ "$CLEAN_CELL_DATA_AFTER_MEASURE" == "true" ]]; then
           rm -rf "$tree_data"
         fi
@@ -1267,13 +1348,21 @@ for docs in $DOCS_LIST; do
       if [[ "$MONGO_SETTLE_AFTER_LOAD" == "true" ]]; then
         mongo_settle_args=(-mongo-settle-after-load)
       fi
-      run_target mongo "$docs" "$indexes" "$mongo_raw" "$database" "$reads" "$range_reads" "$updates" "$DELETES" \
+      mongo_cell_ok=true
+      if ! run_target mongo "$cell_docs" "$indexes" "$mongo_raw" "$database" "$reads" "$range_reads" "$updates" "$DELETES" \
         "$CONCURRENT_READERS" "$concurrent_reads" "$CONCURRENT_RANGE_READERS" "$concurrent_range_reads" "$CONCURRENT_WRITERS" "$concurrent_writes" \
         -mongo-uri "$mongo_uri" \
         -mongo-compact="$MONGO_COMPACT" \
         ${mongo_write_concern_args[@]+"${mongo_write_concern_args[@]}"} \
         ${mongo_settle_args[@]+"${mongo_settle_args[@]}"} \
-        -client-mode "$mongo_client_mode"
+        -client-mode "$mongo_client_mode"; then
+        rc=$?
+        mongo_cell_ok=false
+        echo "WARNING: cell $cell ($mongo_config) failed or timed out (exit=$rc); skipping from matrix.tsv" >&2
+        if [[ ! -s "$mongo_raw" ]]; then
+          rm -f "$mongo_raw"
+        fi
+      fi
       if [[ "$MONGO_MODE" == "docker" ]]; then
         stop_mongo_container "$mongo_container"
         mongo_physical=$(docker_du_bytes "$mongo_cell_data")
@@ -1284,7 +1373,9 @@ for docs in $DOCS_LIST; do
       else
         mongo_physical=0
       fi
-      printf "mongo\t%s\t%s\t%s\t%s\t%s\n" "$mongo_config" "$docs" "$indexes" "$mongo_raw_rel" "$mongo_physical" >>"$MATRIX"
+      if [[ "$mongo_cell_ok" == "true" ]]; then
+        printf "mongo\t%s\t%s\t%s\t%s\t%s\n" "$mongo_config" "$cell_docs" "$indexes" "$mongo_raw_rel" "$mongo_physical" >>"$MATRIX"
+      fi
     done
   done
 
@@ -1337,7 +1428,7 @@ for docs in $DOCS_LIST; do
 
           echo
           echo "==> $cell TreeDB load-only ($tree_format, client=$tree_client_mode, open_mode=$TREEDB_OPEN_MODE)"
-          run_target treedb "$docs" "$indexes" "$tree_raw" "$database" 0 0 0 0 \
+          if run_target treedb "$docs" "$indexes" "$tree_raw" "$database" 0 0 0 0 \
             0 0 0 0 0 0 \
             -treedb-dir "$tree_data" \
             -keep-treedb-dir \
@@ -1350,9 +1441,16 @@ for docs in $DOCS_LIST; do
             -treedb-index-root-storage "$TREEDB_INDEX_ROOT_STORAGE" \
             -treedb-maintenance "$TREEDB_MAINTENANCE" \
             -treedb-read-state "$TREEDB_READ_STATE" \
-            ${tree_profile_args[@]+"${tree_profile_args[@]}"}
-          tree_physical=$(du_bytes "$tree_data")
-          printf "treedb\t%s\t%s\t%s\t%s\t%s\n" "$tree_config" "$docs" "$indexes" "$tree_raw_rel" "$tree_physical" >>"$MATRIX"
+            ${tree_profile_args[@]+"${tree_profile_args[@]}"}; then
+            tree_physical=$(du_bytes "$tree_data")
+            printf "treedb\t%s\t%s\t%s\t%s\t%s\n" "$tree_config" "$docs" "$indexes" "$tree_raw_rel" "$tree_physical" >>"$MATRIX"
+          else
+            rc=$?
+            echo "WARNING: load-only cell $cell ($tree_config) failed or timed out (exit=$rc); skipping from matrix.tsv" >&2
+            if [[ ! -s "$tree_raw" ]]; then
+              rm -f "$tree_raw"
+            fi
+          fi
           if [[ "$CLEAN_CELL_DATA_AFTER_MEASURE" == "true" ]]; then
             rm -rf "$tree_data"
           fi
@@ -1386,13 +1484,21 @@ for docs in $DOCS_LIST; do
         if [[ "$MONGO_SETTLE_AFTER_LOAD" == "true" ]]; then
           mongo_settle_args=(-mongo-settle-after-load)
         fi
-        run_target mongo "$docs" "$indexes" "$mongo_raw" "$database" 0 0 0 0 \
+        mongo_cell_ok=true
+        if ! run_target mongo "$docs" "$indexes" "$mongo_raw" "$database" 0 0 0 0 \
           0 0 0 0 0 0 \
           -mongo-uri "$mongo_uri" \
           -mongo-compact="$MONGO_COMPACT" \
           ${mongo_write_concern_args[@]+"${mongo_write_concern_args[@]}"} \
           ${mongo_settle_args[@]+"${mongo_settle_args[@]}"} \
-          -client-mode "$mongo_client_mode"
+          -client-mode "$mongo_client_mode"; then
+          rc=$?
+          mongo_cell_ok=false
+          echo "WARNING: load-only cell $cell ($mongo_config) failed or timed out (exit=$rc); skipping from matrix.tsv" >&2
+          if [[ ! -s "$mongo_raw" ]]; then
+            rm -f "$mongo_raw"
+          fi
+        fi
         if [[ "$MONGO_MODE" == "docker" ]]; then
           stop_mongo_container "$mongo_container"
           mongo_physical=$(docker_du_bytes "$mongo_cell_data")
@@ -1403,7 +1509,9 @@ for docs in $DOCS_LIST; do
         else
           mongo_physical=0
         fi
-        printf "mongo\t%s\t%s\t%s\t%s\t%s\n" "$mongo_config" "$docs" "$indexes" "$mongo_raw_rel" "$mongo_physical" >>"$MATRIX"
+        if [[ "$mongo_cell_ok" == "true" ]]; then
+          printf "mongo\t%s\t%s\t%s\t%s\t%s\n" "$mongo_config" "$docs" "$indexes" "$mongo_raw_rel" "$mongo_physical" >>"$MATRIX"
+        fi
       done
     done
     CONCURRENT_READER_SWEEP="$saved_reader_sweep"
@@ -1412,6 +1520,45 @@ for docs in $DOCS_LIST; do
     PING_SWEEP="$saved_ping_sweep"
   fi
 done
+
+filter_incomplete_matrix_pairs() {
+  local matrix_file=$1
+  local tmp_file="${matrix_file}.filtered"
+  awk -F'\t' '
+    NR == 1 {
+      header = $0
+      next
+    }
+    {
+      rows[NR] = $0
+      key = $3 "\t" $4
+      keys[NR] = key
+      if ($1 == "treedb") {
+        has_treedb[key] = 1
+      } else if ($1 == "mongo") {
+        has_mongo[key] = 1
+      }
+      total = NR
+    }
+    END {
+      print header
+      for (i = 2; i <= total; i++) {
+        key = keys[i]
+        if (has_treedb[key] && has_mongo[key]) {
+          print rows[i]
+        } else if (!warned[key]) {
+          warned[key] = 1
+          split(key, parts, "\t")
+          printf("WARNING: dropping incomplete comparison cell docs=%s indexes=%s from matrix.tsv (missing %s)\n",
+            parts[1], parts[2], has_treedb[key] ? "mongo" : "treedb") > "/dev/stderr"
+        }
+      }
+    }
+  ' "$matrix_file" >"$tmp_file"
+  mv "$tmp_file" "$matrix_file"
+}
+
+filter_incomplete_matrix_pairs "$MATRIX"
 
 "$REPORT_BIN" \
   -matrix "$MATRIX" \

@@ -47,6 +47,10 @@ CLEAN_CELL_DATA_AFTER_MEASURE="${CLEAN_CELL_DATA_AFTER_MEASURE:-false}"
 DATABASE_PREFIX="${DATABASE_PREFIX:-}"
 COLLECTION="${COLLECTION:-docs}"
 TIMEOUT="${TIMEOUT:-60m}"
+PHASE_MAX_DURATION="${PHASE_MAX_DURATION:-}"
+PHASE_MIN_OPS="${PHASE_MIN_OPS:-}"
+PHASE_HARD_MAX_DURATION="${PHASE_HARD_MAX_DURATION:-}"
+CELL_TIMEOUT="${CELL_TIMEOUT:-}"
 TITLE="${TITLE:-Mongo Gateway Reader/Writer Scaling}"
 
 usage() {
@@ -281,6 +285,26 @@ while [[ $# -gt 0 ]]; do
     --timeout)
       require_option_value "$1" "${2-}"
       TIMEOUT="$2"
+      shift 2
+      ;;
+    --phase-max-duration)
+      require_option_value "$1" "${2-}"
+      PHASE_MAX_DURATION="$2"
+      shift 2
+      ;;
+    --phase-min-ops)
+      require_option_value "$1" "${2-}"
+      PHASE_MIN_OPS="$2"
+      shift 2
+      ;;
+    --phase-hard-max-duration)
+      require_option_value "$1" "${2-}"
+      PHASE_HARD_MAX_DURATION="$2"
+      shift 2
+      ;;
+    --cell-timeout)
+      require_option_value "$1" "${2-}"
+      CELL_TIMEOUT="$2"
       shift 2
       ;;
     --title)
@@ -582,7 +606,22 @@ run_bench() {
     set -- -update-indexed-field "$@"
   fi
 
-  "$BENCH_BIN" \
+  local phase_budget_args=()
+  if [[ -n "$PHASE_MAX_DURATION" && "$PHASE_MAX_DURATION" != "0" ]]; then
+    phase_budget_args+=(-phase-max-duration "$PHASE_MAX_DURATION")
+  fi
+  if [[ -n "$PHASE_MIN_OPS" && "$PHASE_MIN_OPS" != "0" ]]; then
+    phase_budget_args+=(-phase-min-ops "$PHASE_MIN_OPS")
+  fi
+  if [[ -n "$PHASE_HARD_MAX_DURATION" && "$PHASE_HARD_MAX_DURATION" != "0" ]]; then
+    phase_budget_args+=(-phase-hard-max-duration "$PHASE_HARD_MAX_DURATION")
+  fi
+  local cmd_prefix=()
+  if [[ -n "$CELL_TIMEOUT" && "$CELL_TIMEOUT" != "0" ]] && command -v timeout >/dev/null 2>&1; then
+    cmd_prefix=(timeout --kill-after=15s "$CELL_TIMEOUT")
+  fi
+
+  ${cmd_prefix[@]+"${cmd_prefix[@]}"} "$BENCH_BIN" \
     -target "$target" \
     -database "$database" \
     -collection "$COLLECTION" \
@@ -601,6 +640,7 @@ run_bench() {
     -concurrent-writers "$concurrent_writers" \
     -concurrent-writes "$concurrent_writes" \
     -secondary-indexes "$INDEXES" \
+    ${phase_budget_args[@]+"${phase_budget_args[@]}"} \
     -timeout "$TIMEOUT" \
     -format json \
     "$@" >"$raw_json"
@@ -642,7 +682,9 @@ run_cell() {
   fi
 
   echo "==> TreeDB $scenario readers=$readers writers=$writers open_mode=$TREEDB_OPEN_MODE"
-  run_bench treedb "$tree_raw" "$database" "$readers" "$reads" "$writers" "$writes" \
+  local tree_cell_ok=true
+  local tree_physical=0
+  if run_bench treedb "$tree_raw" "$database" "$readers" "$reads" "$writers" "$writes" \
     -treedb-dir "$tree_data" \
     -keep-treedb-dir \
     -treedb-profile "$TREEDB_PROFILE" \
@@ -652,10 +694,16 @@ run_cell() {
     -treedb-data-root-storage "$TREEDB_DATA_ROOT_STORAGE" \
     -treedb-index-state-root-storage "$TREEDB_INDEX_STATE_ROOT_STORAGE" \
     -treedb-index-root-storage "$TREEDB_INDEX_ROOT_STORAGE" \
-    -treedb-maintenance "$TREEDB_MAINTENANCE"
-  local tree_physical
-  tree_physical=$(du_bytes "$tree_data")
-  printf "treedb\t%s\t%s\t%s\t%s\t%s\n" "$tree_config" "$DOCS" "$INDEXES" "$tree_raw_rel" "$tree_physical" >>"$MATRIX"
+    -treedb-maintenance "$TREEDB_MAINTENANCE"; then
+    tree_physical=$(du_bytes "$tree_data")
+  else
+    local rc=$?
+    tree_cell_ok=false
+    echo "WARNING: scaling cell $scenario ($tree_config) failed or timed out (exit=$rc); skipping from matrix.tsv" >&2
+    if [[ ! -s "$tree_raw" ]]; then
+      rm -f "$tree_raw"
+    fi
+  fi
   if [[ "$CLEAN_CELL_DATA_AFTER_MEASURE" == "1" ]]; then
     rm -rf "$tree_data"
   fi
@@ -683,10 +731,18 @@ run_cell() {
     if [[ -n "$MONGO_WRITE_CONCERN" ]]; then
       mongo_write_concern_args=(-mongo-write-concern "$MONGO_WRITE_CONCERN")
     fi
-    run_bench mongo "$mongo_raw" "$database" "$readers" "$reads" "$writers" "$writes" \
+    local mongo_cell_ok=true
+    if ! run_bench mongo "$mongo_raw" "$database" "$readers" "$reads" "$writers" "$writes" \
       -mongo-uri "$mongo_uri" \
       -mongo-compact="$MONGO_COMPACT_TEXT" \
-      ${mongo_write_concern_args[@]+"${mongo_write_concern_args[@]}"}
+      ${mongo_write_concern_args[@]+"${mongo_write_concern_args[@]}"}; then
+      local rc=$?
+      mongo_cell_ok=false
+      echo "WARNING: scaling cell $scenario ($mongo_config) failed or timed out (exit=$rc); skipping from matrix.tsv" >&2
+      if [[ ! -s "$mongo_raw" ]]; then
+        rm -f "$mongo_raw"
+      fi
+    fi
     if [[ "$MONGO_MODE" == "docker" ]]; then
       stop_mongo_container "$mongo_container"
       mongo_physical=$(docker_du_bytes "$mongo_data")
@@ -695,7 +751,14 @@ run_cell() {
         rm -rf "$mongo_data"
       fi
     fi
-    printf "mongo\t%s\t%s\t%s\t%s\t%s\n" "$mongo_config" "$DOCS" "$INDEXES" "$mongo_raw_rel" "$mongo_physical" >>"$MATRIX"
+    if [[ "$tree_cell_ok" == "true" && "$mongo_cell_ok" == "true" ]]; then
+      printf "treedb\t%s\t%s\t%s\t%s\t%s\n" "$tree_config" "$DOCS" "$INDEXES" "$tree_raw_rel" "$tree_physical" >>"$MATRIX"
+      printf "mongo\t%s\t%s\t%s\t%s\t%s\n" "$mongo_config" "$DOCS" "$INDEXES" "$mongo_raw_rel" "$mongo_physical" >>"$MATRIX"
+    else
+      echo "WARNING: dropping unmatched scaling scenario $scenario from matrix.tsv (treedb_ok=$tree_cell_ok mongo_ok=$mongo_cell_ok)" >&2
+    fi
+  elif [[ "$tree_cell_ok" == "true" ]]; then
+    printf "treedb\t%s\t%s\t%s\t%s\t%s\n" "$tree_config" "$DOCS" "$INDEXES" "$tree_raw_rel" "$tree_physical" >>"$MATRIX"
   fi
 }
 
