@@ -1099,45 +1099,56 @@ func (s *Server) findResponse(ctx context.Context, command wire.Document, cursor
 }
 
 func (s *Server) findMsgResponse(ctx context.Context, command wire.Document, requestID, responseTo int32, cursorOwner int64) ([]byte, error) {
-	return s.findMsgResponseInto(ctx, nil, command, requestID, responseTo, cursorOwner)
+	msg, _, err := s.findMsgResponseInto(ctx, nil, command, requestID, responseTo, cursorOwner)
+	return msg, err
 }
 
-func (s *Server) findMsgResponseInto(ctx context.Context, dst []byte, command wire.Document, requestID, responseTo int32, cursorOwner int64) ([]byte, error) {
+func (s *Server) findMsgResponseInto(ctx context.Context, dst []byte, command wire.Document, requestID, responseTo int32, cursorOwner int64) ([]byte, bool, error) {
 	// handleMsgInto performs admission before selecting this optimized encoder.
 	// Keep the check here too so a future direct caller cannot turn this helper
 	// into a wire-level authentication bypass.
 	if s.authenticationRequired() && !s.authenticated(cursorOwner) {
 		doc, err := commandError(13, "Unauthorized", "Authentication required")
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
-		return wire.AppendMsgMessage(dst, requestID, responseTo, 0, doc)
+		msg, err := wire.AppendMsgMessage(dst, requestID, responseTo, 0, doc)
+		return msg, false, err
 	}
 	if s.authenticationRequired() {
 		if _, doc, err, allowed := s.authorizeCommand("find", command, cursorOwner); !allowed {
 			if err != nil {
-				return nil, err
+				return nil, false, err
 			}
-			return wire.AppendMsgMessage(dst, requestID, responseTo, 0, doc)
+			msg, err := wire.AppendMsgMessage(dst, requestID, responseTo, 0, doc)
+			return msg, false, err
 		}
 	}
 	if msg, handled, err := s.tryFastPrimaryEqualityFindMsgResponseInto(ctx, dst, command, requestID, responseTo); handled {
-		return msg, err
+		return msg, err == nil, err
 	}
 	payload, err := s.findResponsePayload(ctx, command, cursorOwner)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	base := len(dst)
 	msg, err := payload.marshalMsgIntoWithMaxLength(dst, requestID, responseTo, int(s.maxMessageLength()))
 	if err != nil && payload.kind == findResponsePayloadIndexedRange {
 		doc, docErr := commandError(commandCodeBadValue, "BadValue", err.Error())
 		if docErr != nil {
-			return nil, docErr
+			return nil, false, docErr
 		}
-		return wire.AppendMsgMessage(dst[:base], requestID, responseTo, 0, doc)
+		msg, err = wire.AppendMsgMessage(dst[:base], requestID, responseTo, 0, doc)
+		return msg, false, err
 	}
-	return msg, err
+	if err != nil {
+		return msg, false, err
+	}
+	responseOK := true
+	if payload.kind != findResponsePayloadRaw && payload.kind != findResponsePayloadIndexedRange {
+		responseOK = commandResponseOK(payload.document)
+	}
+	return msg, responseOK, nil
 }
 
 func (s *Server) findResponsePayload(ctx context.Context, command wire.Document, cursorOwner int64) (findResponsePayload, error) {
@@ -6939,12 +6950,18 @@ func (s *Server) reapExpiredCursors() {
 		return
 	}
 	now := time.Now()
+	nowNano := now.UnixNano()
+	if lastNano := s.lastCursorReapUnixNano.Load(); lastNano != 0 && nowNano-lastNano < int64(defaultCursorReapInterval) {
+		return
+	}
 	s.cursorMu.Lock()
 	defer s.cursorMu.Unlock()
 	if !s.lastCursorReap.IsZero() && now.Sub(s.lastCursorReap) < defaultCursorReapInterval {
+		s.lastCursorReapUnixNano.Store(s.lastCursorReap.UnixNano())
 		return
 	}
 	s.lastCursorReap = now
+	s.lastCursorReapUnixNano.Store(nowNano)
 	s.reapExpiredCursorsLocked(now)
 }
 

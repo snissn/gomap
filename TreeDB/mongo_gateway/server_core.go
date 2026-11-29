@@ -125,6 +125,7 @@ type Server struct {
 	cursorMu                  sync.Mutex
 	cursors                   map[int64]*serverCursor
 	lastCursorReap            time.Time
+	lastCursorReapUnixNano    atomic.Int64
 	collectionCacheMu         sync.RWMutex
 	collectionCache           map[string]*collections.Collection
 	collectionCacheEpoch      uint64
@@ -923,12 +924,20 @@ func (s *Server) handleMsgIntoWithID(ctx context.Context, dst []byte, h wire.Hea
 		return nil, retainRequestBody, nil
 	}
 
+	if name == "ping" && !s.authenticationRequired() {
+		if msg.Flags&wire.MsgFlagMoreToCome != 0 {
+			return nil, retainRequestBody, nil
+		}
+		msgResponse, err := wire.AppendTrustedMsgMessage(dst, s.nextResponseIDForConn(nextRespID), h.RequestID, 0, pingOKResponse)
+		return msgResponse, retainRequestBody, err
+	}
+
 	if name == "find" {
 		// The find path builds a raw OP_MSG response directly.
-		base := len(dst)
 		responseID := s.nextResponseIDForConn(nextRespID)
-		response, err = s.findMsgResponseInto(ctx, dst, msg.Body, responseID, h.RequestID, cursorOwner)
-		diagnosticFailed = err != nil || !opMsgCommandResponseOK(response[base:])
+		var responseOK bool
+		response, responseOK, err = s.findMsgResponseInto(ctx, dst, msg.Body, responseID, h.RequestID, cursorOwner)
+		diagnosticFailed = err != nil || !responseOK
 		if err != nil {
 			return nil, retainRequestBody, err
 		}
@@ -978,18 +987,8 @@ func (s *Server) handleMsgIntoWithID(ctx context.Context, dst []byte, h wire.Hea
 	return msgResponse, retainRequestBody, nil
 }
 
-// opMsgCommandResponseOK extracts the command body from one complete OP_MSG
-// response. The fast find encoder returns wire bytes rather than a BSON command
-// document, so dispatch uses this to preserve the same failed-command metrics
-// as the ordinary commandResponse path.
-func opMsgCommandResponseOK(response []byte) bool {
-	header, err := wire.ParseHeader(response)
-	if err != nil || header.OpCode != wire.OpMsg || int(header.MessageLength) != len(response) {
-		return false
-	}
-	msg, err := wire.ParseMsg(response[wire.HeaderLen:])
-	return err == nil && commandResponseOK(msg.Body)
-}
+// pingOKResponse is the pre-encoded BSON document {"ok": 1.0}.
+var pingOKResponse = wire.Document("\x11\x00\x00\x00\x01ok\x00\x00\x00\x00\x00\x00\x00\xf0?\x00")
 
 func commandRejectsReadOPMsgFeatures(name string) bool {
 	switch name {
@@ -1065,7 +1064,7 @@ func (s *Server) dispatchCommandResponse(ctx context.Context, name string, comma
 	case "hostInfo":
 		return marshalDocument(hostInfoResponse())
 	case "ping":
-		return marshalDocument(bson.D{{Key: "ok", Value: 1.0}})
+		return pingOKResponse, nil
 	case "insert":
 		return s.insertResponse(ctx, command, sequences)
 	case "find":

@@ -117,7 +117,7 @@ func TestFastPrimaryEqualityFindParityBSONAndJSON(t *testing.T) {
 					{Key: "singleBatch", Value: true},
 					{Key: "$db", Value: "testdb"},
 				})
-				rawMsg, err := srv.findMsgResponseInto(context.Background(), nil, cmd, 7, 3, 1)
+				rawMsg, _, err := srv.findMsgResponseInto(context.Background(), nil, cmd, 7, 3, 1)
 				if err != nil {
 					t.Fatalf("%s: findMsgResponseInto: %v", tc.name, err)
 				}

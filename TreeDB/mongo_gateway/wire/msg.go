@@ -113,6 +113,36 @@ func AppendMsgMessage(dst []byte, requestID, responseTo int32, flags MsgFlag, do
 	return AppendMsgMessageWithSequences(dst, requestID, responseTo, flags, doc, nil)
 }
 
+// AppendTrustedMsgMessage appends an OP_MSG frame whose body document is
+// already known to be valid BSON (for example, a pre-encoded or gateway-authored
+// response), skipping ValidateDocument on the hot path.
+func AppendTrustedMsgMessage(dst []byte, requestID, responseTo int32, flags MsgFlag, doc Document) ([]byte, error) {
+	if err := validateMsgFlags(flags); err != nil {
+		return dst, err
+	}
+	base := len(dst)
+	messageLength := HeaderLen + 5 + len(doc)
+	if int64(messageLength) > maxInt32 {
+		return dst, fmt.Errorf("%w: length=%d exceeds int32 max", ErrMessageTooLarge, messageLength)
+	}
+	if messageLength > DefaultMaxMessageLength {
+		return dst, fmt.Errorf("%w: length=%d max=%d", ErrMessageTooLarge, messageLength, DefaultMaxMessageLength)
+	}
+	if cap(dst)-base < messageLength {
+		grown := make([]byte, base, base+messageLength)
+		copy(grown, dst)
+		dst = grown
+	}
+	dst = appendInt32(dst, int32(messageLength))
+	dst = appendInt32(dst, requestID)
+	dst = appendInt32(dst, responseTo)
+	dst = appendInt32(dst, int32(OpMsg))
+	dst = appendInt32(dst, int32(flags))
+	dst = append(dst, MsgSectionBody)
+	dst = append(dst, doc...)
+	return dst, nil
+}
+
 func AppendMsgMessageWithSequences(dst []byte, requestID, responseTo int32, flags MsgFlag, doc Document, sequences []DocumentSequence) ([]byte, error) {
 	base := len(dst)
 	if len(sequences) == 0 {

@@ -160,17 +160,17 @@ func (s *Server) noteDiagnosticCommandWithOwner(name string, command wire.Docume
 		return
 	}
 	admitted := diagnosticCommandAdmitted(name)
-	var dbName, colName string
+	var dbBytes, colBytes []byte
 	if !failed && diagnosticCollectionScopedCommand(name) {
-		dbName, colName = diagnosticCommandNamespaceParts(name, command)
+		dbBytes, colBytes = diagnosticCommandNamespaceBytes(name, command)
 	}
 	elapsedNanos := elapsed.Nanoseconds()
 	stripe := int(uint64(cursorOwner) & (mongoDiagnosticStatStripes - 1))
-	needNamespace := dbName != "" && colName != ""
+	needNamespace := len(dbBytes) > 0 && len(colBytes) > 0
 
 	// Fast path: lock-free snapshot lookup + per-connection striped atomic
 	// increments (zero mutex acquisition, zero cache-line contention, zero
-	// string concatenation for steady-state commands and namespaces).
+	// string allocation for steady-state commands and namespaces).
 	if snap := s.diagnosticsSnap.Load(); snap != nil {
 		var cmdCounters *mongoCommandDiagnosticCounters
 		if admitted {
@@ -178,8 +178,8 @@ func (s *Server) noteDiagnosticCommandWithOwner(name string, command wire.Docume
 		}
 		var nsCounters *mongoNamespaceDiagnosticCounters
 		if needNamespace {
-			if byCol := snap.namespacesByDB[dbName]; byCol != nil {
-				nsCounters = byCol[colName]
+			if byCol := snap.namespacesByDB[string(dbBytes)]; byCol != nil {
+				nsCounters = byCol[string(colBytes)]
 			}
 		}
 		if (!admitted || cmdCounters != nil) && (!needNamespace || nsCounters != nil) {
@@ -197,6 +197,11 @@ func (s *Server) noteDiagnosticCommandWithOwner(name string, command wire.Docume
 
 	// Slow path: register first-seen command or namespace under write lock and
 	// publish a new immutable snapshot for lock-free steady-state lookups.
+	var dbName, colName string
+	if needNamespace {
+		dbName = string(dbBytes)
+		colName = string(colBytes)
+	}
 	s.diagnosticsMu.Lock()
 	if s.diagnosticsCommands == nil {
 		s.diagnosticsCommands = make(map[string]*mongoCommandDiagnosticCounters)
@@ -254,6 +259,46 @@ func (s *Server) noteDiagnosticCommandWithOwner(name string, command wire.Docume
 func diagnosticCommandAdmitted(name string) bool {
 	_, admitted := mongoGatewaySupportedCommands[name]
 	return admitted
+}
+
+func diagnosticCommandNamespaceBytes(name string, command wire.Document) (db, collection []byte) {
+	field := name
+	if name == "getMore" {
+		field = "collection"
+	}
+	if contents, ok := rawBSONContainerContents(bson.RawValue{Type: bson.TypeEmbeddedDocument, Value: command}); ok {
+		var hasDB, hasCol bool
+		for len(contents) != 0 {
+			elem, next, ok := bsoncore.ReadElement(contents)
+			if !ok {
+				break
+			}
+			kb := elem.KeyBytes()
+			if !hasDB && string(kb) == "$db" {
+				if val := elem.Value(); val.Type == bsoncore.TypeString && len(val.Data) >= 5 {
+					db = val.Data[4 : len(val.Data)-1]
+					hasDB = true
+				}
+			} else if !hasCol && string(kb) == field {
+				if val := elem.Value(); val.Type == bsoncore.TypeString && len(val.Data) >= 5 {
+					collection = val.Data[4 : len(val.Data)-1]
+					hasCol = true
+				}
+			}
+			if hasDB && hasCol {
+				return db, collection
+			}
+			contents = next
+		}
+		if hasDB && hasCol {
+			return db, collection
+		}
+	}
+	dbStr, colStr := diagnosticCommandNamespaceParts(name, command)
+	if dbStr == "" || colStr == "" {
+		return nil, nil
+	}
+	return []byte(dbStr), []byte(colStr)
 }
 
 func diagnosticCommandNamespaceParts(name string, command wire.Document) (db, collection string) {
