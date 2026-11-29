@@ -115,6 +115,8 @@ type config struct {
 	TreeDBBufferedIndexedAsyncFlushMaxQueuedUnits int
 	TreeDBMaintenance                             string
 	TreeDBReadState                               string
+	TreeDBPhaseCheckpoint                         bool
+	MongoSettleAfterLoad                          bool
 	PrebuildDocuments                             bool
 	ProfileDir                                    string
 	ProfileBlockRate                              int
@@ -231,6 +233,9 @@ type phaseResult struct {
 	SampledNsPerOp          float64            `json:"sampled_ns_per_op,omitempty"`
 	DriverAggregateMillis   float64            `json:"driver_aggregate_duration_ms,omitempty"`
 	DriverMeanLatencyMicros float64            `json:"driver_mean_latency_us,omitempty"`
+	SettledCheckpointMillis float64            `json:"settled_checkpoint_duration_ms,omitempty"`
+	SettledDurationMillis   float64            `json:"settled_duration_ms,omitempty"`
+	SettledOpsPerSecond     float64            `json:"settled_ops_per_sec,omitempty"`
 	LatencyMicros           latencySummary     `json:"latency_micros"`
 	ProducerResults         []producerResult   `json:"producer_results,omitempty"`
 	TreeDBStatsDelta        map[string]string  `json:"treedb_stats_delta,omitempty"`
@@ -339,6 +344,8 @@ type benchTarget struct {
 	treedbDir            string
 	removeTreeDBDir      bool
 	skipDrainAfterPhases bool
+	forcePhaseCheckpoint bool
+	settledAfterLoad     bool
 	productionRoute      *benchsupport.ProductionRouteProofHarness
 	poolStats            *mongoPoolStats
 	cleanup              func(context.Context) error
@@ -669,6 +676,8 @@ func parseConfig(args []string) (config, error) {
 	fs.IntVar(&cfg.TreeDBBufferedIndexedAsyncFlushMaxQueuedUnits, "treedb-buffered-indexed-async-flush-max-queued-units", 0, "TreeDB indexed collection background flush unit queue limit; 0 uses the collection default when async flush is enabled")
 	fs.StringVar(&cfg.TreeDBMaintenance, "treedb-maintenance", cfg.TreeDBMaintenance, "TreeDB final disk maintenance for -target treedb: full, checkpoint, or none")
 	fs.StringVar(&cfg.TreeDBReadState, "treedb-read-state", cfg.TreeDBReadState, "TreeDB state before read phases: settled forces collection FlushAll after load; unsettled leaves post-load memtables/write-domain state visible")
+	fs.BoolVar(&cfg.TreeDBPhaseCheckpoint, "treedb-phase-checkpoint", false, "include synchronous TreeDB owner.Checkpoint() inside timed foreground benchmark phases (legacy behavior; default false in standalone COW mode)")
+	fs.BoolVar(&cfg.MongoSettleAfterLoad, "mongo-settle-after-load", false, "run MongoDB admin fsync:1 checkpoint after load_insert_many (outside foreground load ops/sec) to record symmetric settled_ops_per_sec")
 	fs.BoolVar(&cfg.PrebuildDocuments, "prebuild-documents", false, "prebuild benchmark documents before the timed load phase")
 	fs.StringVar(&cfg.ProfileDir, "profile-dir", "", "write per-phase pprof artifacts and a profile_manifest.json into an empty directory")
 	fs.IntVar(&cfg.ProfileBlockRate, "profile-block-rate", cfg.ProfileBlockRate, "runtime block profile rate when -profile-dir is set; 0 disables block profiling")
@@ -1416,6 +1425,7 @@ func openTreeDBDirectTarget(ctx context.Context, cfg config) (*benchTarget, erro
 		treedbDir:            dir,
 		removeTreeDBDir:      removeDir,
 		skipDrainAfterPhases: cfg.TreeDBReadState == treeDBReadStateUnsettled,
+		forcePhaseCheckpoint: cfg.TreeDBPhaseCheckpoint,
 		cleanup:              cleanup,
 	}, nil
 }
@@ -1711,6 +1721,7 @@ func openTreeDBTarget(ctx context.Context, cfg config) (*benchTarget, error) {
 		treedbDir:            dir,
 		removeTreeDBDir:      removeDir,
 		skipDrainAfterPhases: cfg.TreeDBReadState == treeDBReadStateUnsettled,
+		forcePhaseCheckpoint: cfg.TreeDBPhaseCheckpoint,
 		productionRoute:      productionRoute,
 		poolStats:            poolStats,
 		cleanup:              cleanup,
@@ -2182,7 +2193,8 @@ func runBenchmark(ctx context.Context, cfg config, target *benchTarget, profiler
 		// load boundary so both targets start from a clean heap.
 		runtime.GC()
 	}
-	loadPhase, err := runTreeDBProfiledPhaseWithDrain(target, profiler, loadProfileName, cfg.TreeDBReadState == treeDBReadStateSettled, func() (phaseResult, error) {
+	drainLoadDuringPhase := cfg.TreeDBReadState == treeDBReadStateSettled && (target.owner == nil || cfg.TreeDBPhaseCheckpoint)
+	loadPhase, err := runTreeDBProfiledPhaseWithDrain(target, profiler, loadProfileName, drainLoadDuringPhase, func() (phaseResult, error) {
 		switch cfg.RouteMode {
 		case routeModeRing:
 			phase, evidence, err := runRoutedRingLoadPhase(ctx, cfg, coll, prebuilt)
@@ -2203,6 +2215,9 @@ func runBenchmark(ctx context.Context, cfg config, target *benchTarget, profiler
 	prebuiltRaw = nil
 	prebuiltRawCommands = nil
 	if err != nil {
+		return nil, err
+	}
+	if err := settleLoadPhaseAfterRun(ctx, cfg, target, &loadPhase, drainLoadDuringPhase); err != nil {
 		return nil, err
 	}
 	result.Phases = append(result.Phases, loadPhase)
@@ -2483,12 +2498,16 @@ func runDirectTreeDBBenchmark(ctx context.Context, cfg config, target *benchTarg
 		return updatedCityValues
 	}
 
-	loadPhase, err := runTreeDBProfiledPhaseWithDrain(target, profiler, "load_insert_many", cfg.TreeDBReadState == treeDBReadStateSettled, func() (phaseResult, error) {
+	drainLoadDuringPhase := cfg.TreeDBReadState == treeDBReadStateSettled && (target.owner == nil || cfg.TreeDBPhaseCheckpoint)
+	loadPhase, err := runTreeDBProfiledPhaseWithDrain(target, profiler, "load_insert_many", drainLoadDuringPhase, func() (phaseResult, error) {
 		return runDirectTreeDBLoadPhase(ctx, cfg, collection, prebuiltIDs, prebuiltDocuments)
 	})
 	prebuiltIDs = nil
 	prebuiltDocuments = nil
 	if err != nil {
+		return nil, err
+	}
+	if err := settleLoadPhaseAfterRun(ctx, cfg, target, &loadPhase, drainLoadDuringPhase); err != nil {
 		return nil, err
 	}
 	result.Phases = append(result.Phases, loadPhase)
@@ -3477,9 +3496,86 @@ func runProfiledPhase(profiler *profileRecorder, name string, run func() (phaseR
 	return profiler.RunPhase(name, run)
 }
 
+func isReadOnlyBenchmarkPhase(name string) bool {
+	switch name {
+	case "id_find_one", "email_find_one":
+		return true
+	}
+	return strings.HasPrefix(name, "age_range_") ||
+		strings.HasPrefix(name, "concurrent_id_find_one_") ||
+		strings.HasPrefix(name, "concurrent_email_find_one_") ||
+		strings.HasPrefix(name, "concurrent_age_range_")
+}
+
+func settleLoadPhaseAfterRun(ctx context.Context, cfg config, target *benchTarget, loadPhase *phaseResult, drainIncluded bool) error {
+	if loadPhase == nil {
+		return nil
+	}
+	if cfg.Target == "treedb" {
+		if drainIncluded {
+			loadPhase.SettledCheckpointMillis = loadPhase.TreeDBMetrics["settled_drain_duration_ms"]
+			loadPhase.SettledDurationMillis = loadPhase.DurationMillis
+			loadPhase.SettledOpsPerSecond = loadPhase.OpsPerSecond
+			addTreeDBPhaseMetric(loadPhase, "settled_duration_ms", loadPhase.SettledDurationMillis)
+			addTreeDBPhaseMetric(loadPhase, "settled_ops_per_sec", loadPhase.SettledOpsPerSecond)
+			if target != nil {
+				target.settledAfterLoad = true
+			}
+			return nil
+		}
+		if cfg.TreeDBReadState != treeDBReadStateSettled || target == nil {
+			return nil
+		}
+		settleElapsed, err := drainTreeDBCollectionsForPhase(target)
+		if err != nil {
+			return err
+		}
+		target.settledAfterLoad = true
+		fgMs := loadPhase.DurationMillis
+		settleMs := durationMillis(settleElapsed)
+		settledTotal := time.Duration(fgMs*float64(time.Millisecond)) + settleElapsed
+		settledMs := durationMillis(settledTotal)
+		var settledOps float64
+		if loadPhase.Operations > 0 && settledTotal > 0 {
+			settledOps = float64(loadPhase.Operations) / settledTotal.Seconds()
+		}
+		loadPhase.SettledCheckpointMillis = settleMs
+		loadPhase.SettledDurationMillis = settledMs
+		loadPhase.SettledOpsPerSecond = settledOps
+		addTreeDBPhaseMetric(loadPhase, "foreground_duration_ms", fgMs)
+		addTreeDBPhaseMetric(loadPhase, "settled_drain_duration_ms", settleMs)
+		addTreeDBPhaseMetric(loadPhase, "settled_drain_included", 0)
+		addTreeDBPhaseMetric(loadPhase, "settled_duration_ms", settledMs)
+		addTreeDBPhaseMetric(loadPhase, "settled_ops_per_sec", settledOps)
+		return nil
+	}
+	if cfg.Target == "mongo" && cfg.MongoSettleAfterLoad && target != nil && target.client != nil {
+		start := time.Now()
+		var fsyncOut bson.M
+		if err := runMongoCommandDecode(ctx, target.client.Database("admin"), bson.D{{Key: "fsync", Value: 1}}, &fsyncOut); err != nil {
+			return fmt.Errorf("mongo fsync settle after load: %w", err)
+		}
+		settleElapsed := time.Since(start)
+		fgMs := loadPhase.DurationMillis
+		settleMs := durationMillis(settleElapsed)
+		settledTotal := time.Duration(fgMs*float64(time.Millisecond)) + settleElapsed
+		settledMs := durationMillis(settledTotal)
+		var settledOps float64
+		if loadPhase.Operations > 0 && settledTotal > 0 {
+			settledOps = float64(loadPhase.Operations) / settledTotal.Seconds()
+		}
+		loadPhase.SettledCheckpointMillis = settleMs
+		loadPhase.SettledDurationMillis = settledMs
+		loadPhase.SettledOpsPerSecond = settledOps
+	}
+	return nil
+}
+
 func runTreeDBProfiledPhase(target *benchTarget, profiler *profileRecorder, name string, run func() (phaseResult, error)) (phaseResult, error) {
 	drainAfter := true
-	if target != nil && target.skipDrainAfterPhases {
+	if isReadOnlyBenchmarkPhase(name) {
+		drainAfter = false
+	} else if target != nil && (target.skipDrainAfterPhases || (target.owner != nil && !target.forcePhaseCheckpoint)) {
 		drainAfter = false
 	}
 	return runTreeDBProfiledPhaseWithDrain(target, profiler, name, drainAfter, run)
@@ -3489,18 +3585,20 @@ func runTreeDBProfiledPhaseWithDrain(target *benchTarget, profiler *profileRecor
 	before := collectLiveTreeDBStats(target)
 	var foregroundMillis float64
 	var drainElapsed time.Duration
+	drained := false
 	result, err := runProfiledPhase(profiler, name, func() (phaseResult, error) {
 		result, err := run()
 		if err != nil {
 			return result, err
 		}
 		foregroundMillis = result.DurationMillis
-		if drainAfter {
+		if drainAfter && result.Operations > 0 {
 			var drainErr error
 			drainElapsed, drainErr = drainTreeDBCollectionsForPhase(target)
 			if drainErr != nil {
 				return result, drainErr
 			}
+			drained = true
 			addPhaseDuration(&result, drainElapsed)
 		}
 		return result, nil
@@ -3510,7 +3608,7 @@ func runTreeDBProfiledPhaseWithDrain(target *benchTarget, profiler *profileRecor
 	}
 	after := collectLiveTreeDBStats(target)
 	attachTreeDBPhaseStats(&result, before, after)
-	if drainAfter {
+	if drained {
 		addTreeDBPhaseMetric(&result, "foreground_duration_ms", foregroundMillis)
 		addTreeDBPhaseMetric(&result, "settled_drain_duration_ms", durationMillis(drainElapsed))
 		addTreeDBPhaseMetric(&result, "settled_drain_included", 1)
@@ -6743,7 +6841,7 @@ func assertRawWireInsertMessageOK(header wire.Header, body []byte, wantN int) er
 
 func collectAfterLoadStats(ctx context.Context, cfg config, target *benchTarget, result *benchmarkResult) error {
 	if cfg.Target == "treedb" {
-		if target.collections != nil && cfg.TreeDBReadState == treeDBReadStateSettled {
+		if target.collections != nil && cfg.TreeDBReadState == treeDBReadStateSettled && !target.settledAfterLoad {
 			if err := target.collections.FlushAll(); err != nil {
 				return err
 			}

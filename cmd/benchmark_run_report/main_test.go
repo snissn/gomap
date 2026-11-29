@@ -1824,3 +1824,35 @@ func TestBuildReportHandlesDisabledMongoProfiles(t *testing.T) {
 		t.Fatalf("rendered HTML should omit Mongo Gateway Profile Manifests table when no manifests exist")
 	}
 }
+
+func TestDeepReportRendersSettledLoadChartWhenPresent(t *testing.T) {
+	root := t.TempDir()
+	summaryDir := filepath.Join(root, "mongo_gateway_full_sweep_1m_expanded")
+	header := strings.TrimSuffix(mongoSummaryHeaderWithLoadMetadata, "\n") + "\ttreedb_settled_ops_sec\tmongo_settled_ops_sec\ttreedb_to_mongo_settled_ops_ratio\ttreedb_settled_checkpoint_ms\tmongo_settled_checkpoint_ms\n"
+	row0 := "100000\t0\tfalse\t\ttreedb_bson_driver_command_raw\tmongo_driver_command_raw\tload_insert_many\t600000\t600000\t1666\t450000\t450000\t2222\t1.33\t1.33\t10\t20\t30\t40\t50\t60\tcheckpoint\t1000\t2000\t3000\t4000\t5000\t0.25\t0.40\t2500\t8\t8\t40\t40\t350000\t220000\t1.590909\t120.5\t250.0\n"
+	row2 := "100000\t2\tfalse\t\ttreedb_bson_driver_command_raw\tmongo_driver_command_raw\tload_insert_many\t300000\t300000\t3333\t220000\t220000\t4545\t1.36\t1.36\t10\t20\t30\t40\t50\t60\tcheckpoint\t1500\t2500\t3500\t4500\t5500\t0.33\t0.45\t2500\t8\t8\t40\t40\t210000\t\t\t140.0\t\n"
+	writeFile(t, filepath.Join(summaryDir, "summary.tsv"), header+row0+row2)
+
+	out := filepath.Join(root, "deep_report.html")
+	if err := run([]string{"-run-root", root, "-out", out, "-title", "settled chart test"}); err != nil {
+		t.Fatalf("run failed: %v", err)
+	}
+	html := readFile(t, out)
+	for _, want := range []string{
+		"Insert Throughput Vs Secondary Indexes",
+		"Settled Insert Throughput Vs Secondary Indexes (With Checkpoint / Fsync:1)",
+		"TreeDB settled",
+		"MongoDB settled",
+		"MongoDB admin fsync:1",
+		"350,000 docs/sec",
+		"220,000 docs/sec",
+		"210,000 docs/sec",
+	} {
+		if !strings.Contains(html, want) {
+			t.Fatalf("rendered HTML missing %q", want)
+		}
+	}
+	if strings.Contains(html, "MongoDB settled (2 indexes): 0") {
+		t.Fatalf("absent mongo settled value should render as a gap, not 0")
+	}
+}

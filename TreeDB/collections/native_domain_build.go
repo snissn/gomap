@@ -196,11 +196,6 @@ func (b *nativeDomainBuild) buildColdScan(coldScanner nativeOrderedRootColdScann
 }
 
 func (b *nativeDomainBuild) buildSource(group nativeOrderedRootBuilder, root *memtable.COWRoot, names *cowbtree.OwnedMap[string, *nativeCollectionState], delta *batch.Batch, batchEntries int) {
-	placement, hasPlacement := group.(interface {
-		NativeInlineThresholdForKey([]byte) int
-		AppendNativeValueLogValues([][]byte) ([]page.ValuePtr, error)
-	})
-	checkInlineThreshold := !b.catalog && hasPlacement && (b.source.name == "primary" || b.source.name == "templates")
 	root.ScanOwned(func(row memtable.COWRecord) bool {
 		key := nativeBorrowedStringBytes(row.Key)
 		switch {
@@ -222,26 +217,7 @@ func (b *nativeDomainBuild) buildSource(group nativeOrderedRootBuilder, root *me
 					}
 				}
 			}
-			threshold := max(0, page.PageSize-node.NodeHeaderSize-node.DirectoryEntrySize-7-page.EntryRevisionSize-len(key))
-			if checkInlineThreshold {
-				threshold = min(threshold, placement.NativeInlineThresholdForKey(key))
-			}
-			if !b.catalog && len(value) > threshold {
-				if !hasPlacement {
-					b.failure = backenddb.ErrValueLogAppenderUnavailable
-					return false
-				}
-				var values [1][]byte
-				values[0] = value
-				ptrs, err := placement.AppendNativeValueLogValues(values[:])
-				if err != nil {
-					b.failure = err
-					return false
-				}
-				delta.AppendPointerViewNoTouchTrustedSortedWithRevision(key, ptrs[0], row.Revision)
-			} else {
-				b.failure = delta.AppendViewTrustedSortedUniqueWithRevision(key, value, row.Revision)
-			}
+			b.failure = delta.AppendViewTrustedSortedUniqueWithRevision(key, value, row.Revision)
 		}
 		if b.failure == nil && delta.Len() == batchEntries {
 			b.flushDelta(group, delta)
@@ -263,7 +239,10 @@ func (b *nativeDomainBuild) flushDelta(group nativeOrderedRootBuilder, delta *ba
 	} else {
 		var next uint64
 		next, err = group.BuildNativeOrderedRoot(backenddb.OrderedRootDeltaBatchPublishInput{
-			BaseRoot: b.root, Delta: delta, StoragePolicy: b.source.storagePolicy,
+			BaseRoot:             b.root,
+			Delta:                delta,
+			StoragePolicy:        b.source.storagePolicy,
+			CheckInlineThreshold: b.source.name == "primary" || b.source.name == "templates",
 		})
 		if err == nil {
 			b.root = next

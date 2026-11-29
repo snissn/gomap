@@ -823,6 +823,26 @@ func (b *Batch) AppendPointerViewNoTouchTrustedSortedWithRevision(key []byte, pt
 	}
 }
 
+// PromoteEntryToPointerTrusted converts an existing inline OpPut entry at
+// index into a value-log pointer entry without touching key order or
+// allocating. Caller must ensure index refers to an OpPut entry and ptr is a
+// valid value-log pointer.
+func (b *Batch) PromoteEntryToPointerTrusted(index int, ptr page.ValuePtr) {
+	if b == nil || index < 0 || index >= len(b.entries) {
+		return
+	}
+	entry := &b.entries[index]
+	if entry.Type != OpPut || entry.IsPtr {
+		return
+	}
+	b.byteSize -= len(entry.Value)
+	entry.Value = nil
+	entry.ValuePtr = ptr
+	entry.IsPtr = true
+	b.hasValueLogPointers = true
+	b.compacted = false
+}
+
 // NoteTouchedValueLogFileID is an internal helper that records a touched
 // value-log segment without appending a batch entry.
 func (b *Batch) NoteTouchedValueLogFileID(fileID uint32) {

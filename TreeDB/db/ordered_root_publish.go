@@ -267,9 +267,10 @@ type OrderedRootColdScanPublishInput struct {
 }
 
 type OrderedRootDeltaBatchPublishInput struct {
-	BaseRoot      uint64
-	Delta         *batch.Batch
-	StoragePolicy OrderedRootStoragePolicy
+	BaseRoot             uint64
+	Delta                *batch.Batch
+	StoragePolicy        OrderedRootStoragePolicy
+	CheckInlineThreshold bool
 	// IncludeDeletedOnColdBuild preserves tombstones when BaseRoot is zero.
 	// Most cold root builds can omit deletes because there is no base tree to
 	// hide, but collection overlay roots need tombstones to mask older overlay

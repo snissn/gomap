@@ -20,29 +20,31 @@ import (
 // All returned pointers and private roots remain on the original group.
 type nativeStripedBuildRecorder struct {
 	*backenddb.RootPublicationBuildGroup
-	sizes                      []int
-	files                      map[uint32]bool
-	placements, placementBytes int
+	sizes             []int
+	files             map[uint32]bool
+	placements        int
+	groupedPtrs       int
+	multiRecordSubIdx int
 }
 
 func (r *nativeStripedBuildRecorder) BuildNativeOrderedRoot(input backenddb.OrderedRootDeltaBatchPublishInput) (uint64, error) {
 	r.sizes = append(r.sizes, input.Delta.Len())
-	return r.RootPublicationBuildGroup.BuildNativeOrderedRoot(input)
-}
-
-func (r *nativeStripedBuildRecorder) AppendNativeValueLogValues(values [][]byte) ([]page.ValuePtr, error) {
-	if len(values) != 1 {
-		return nil, fmt.Errorf("native source placement width=%d, want singleton", len(values))
-	}
-	ptrs, err := r.RootPublicationBuildGroup.AppendNativeValueLogValues(values)
+	root, err := r.RootPublicationBuildGroup.BuildNativeOrderedRoot(input)
 	if err == nil {
-		r.placements++
-		r.placementBytes += len(values[0])
-		for _, ptr := range ptrs {
-			r.files[ptr.FileID] = true
+		for _, entry := range input.Delta.OrderedEntries() {
+			if entry.IsPtr && page.IsValueLogFileID(entry.ValuePtr.FileID) {
+				r.placements++
+				r.files[entry.ValuePtr.FileID] = true
+				if page.ValuePtrIsGrouped(entry.ValuePtr) {
+					r.groupedPtrs++
+					if page.ValuePtrSubIndex(entry.ValuePtr) > 0 {
+						r.multiRecordSubIdx++
+					}
+				}
+			}
 		}
 	}
-	return ptrs, err
+	return root, err
 }
 
 func TestNativeDomainBuildStripedPointerBatching(t *testing.T) {
@@ -193,8 +195,8 @@ func testNativeDomainBuildStripedPointers(t *testing.T, count int) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if recorder.placements != count || recorder.placementBytes != wantBytes || (count == 257 && len(recorder.files) <= 4) || (count == 3 && len(recorder.files) > 4) {
-		t.Fatalf("striped fixture: real files=%d singleton placements=%d bytes=%d want rows=%d bytes=%d", len(recorder.files), recorder.placements, recorder.placementBytes, count, wantBytes)
+	if recorder.placements != count || (count == 257 && (len(recorder.files) <= 4 || recorder.groupedPtrs != count || recorder.multiRecordSubIdx == 0)) || (count == 3 && len(recorder.files) > 4) {
+		t.Fatalf("striped fixture: real files=%d placements=%d grouped=%d multiSub=%d want rows=%d", len(recorder.files), recorder.placements, recorder.groupedPtrs, recorder.multiRecordSubIdx, count)
 	}
 	if err := group.WithNativeConstructionRoots([]uint64{root}, func(readers []iterator.UnsafeIterator) error {
 		it := readers[0]
@@ -229,7 +231,7 @@ func testNativeDomainBuildStripedPointers(t *testing.T, count int) {
 	if count == 257 {
 		wantSizes = []int{256, 1}
 	}
-	t.Logf("warm basis=%d real pointer files=%d singleton placements=%d bytes=%d apply sizes=%v", source.baseRoot, len(recorder.files), recorder.placements, recorder.placementBytes, recorder.sizes)
+	t.Logf("warm basis=%d real pointer files=%d placements=%d grouped=%d apply sizes=%v", source.baseRoot, len(recorder.files), recorder.placements, recorder.groupedPtrs, recorder.sizes)
 	if !reflect.DeepEqual(recorder.sizes, wantSizes) {
 		t.Fatalf("fifth-file flushing fragmented admitted native batch: sizes=%v want=%v", recorder.sizes, wantSizes)
 	}

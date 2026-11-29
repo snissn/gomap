@@ -18,6 +18,8 @@ MONGO_MIN_POOL_SIZE="${MONGO_MIN_POOL_SIZE:-0}"
 MONGO_MAX_CONNECTING="${MONGO_MAX_CONNECTING:-0}"
 PREBUILD_DOCUMENTS="${PREBUILD_DOCUMENTS:-false}"
 MONGO_COMPACT="${MONGO_COMPACT:-}"
+MONGO_SETTLE_AFTER_LOAD="${MONGO_SETTLE_AFTER_LOAD:-}"
+CLEAN_CELL_DATA_AFTER_MEASURE="${CLEAN_CELL_DATA_AFTER_MEASURE:-false}"
 RANGE_INDEX="${RANGE_INDEX:-false}"
 PROFILE_TREEDB="${PROFILE_TREEDB:-false}"
 READS="${READS:-}"
@@ -95,6 +97,15 @@ Options:
   --mongo-compact BOOL  Compact the MongoDB collection before final stats collection.
                         Set to true/false, 1/0, or yes/no.
                         Default: true for docker mode; false for external mode unless explicitly set.
+  --mongo-settle-after-load BOOL
+                        Run MongoDB admin fsync:1 after load_insert_many (outside
+                        foreground load ops/sec) to record settled_ops_per_sec.
+                        Set to true/false, 1/0, or yes/no.
+                        Default: true for docker mode; false for external mode unless explicitly set
+                        (requires MongoDB cluster admin fsync privilege when enabled).
+  --clean-cell-data-after-measure BOOL
+                        Delete per-cell treedb_data and mongodb_data directories
+                        immediately after measuring physical_bytes. Default: false.
   --prebuild-documents  Prebuild documents before timed load phases.
   --range-index         Create age_1 for the range-read phase.
   --profile-treedb      Capture per-phase TreeDB pprof artifacts in profiles/.
@@ -353,6 +364,24 @@ while [[ $# -gt 0 ]]; do
     --mongo-compact)
       require_option_value "$1" "${2-}"
       MONGO_COMPACT="$2"
+      shift 2
+      ;;
+    --mongo-settle-after-load=* )
+      MONGO_SETTLE_AFTER_LOAD="${1#*=}"
+      shift
+      ;;
+    --mongo-settle-after-load)
+      require_option_value "$1" "${2-}"
+      MONGO_SETTLE_AFTER_LOAD="$2"
+      shift 2
+      ;;
+    --clean-cell-data-after-measure=* )
+      CLEAN_CELL_DATA_AFTER_MEASURE="${1#*=}"
+      shift
+      ;;
+    --clean-cell-data-after-measure)
+      require_option_value "$1" "${2-}"
+      CLEAN_CELL_DATA_AFTER_MEASURE="$2"
       shift 2
       ;;
     --mongo-client-mode)
@@ -816,6 +845,13 @@ if [[ -z "$MONGO_COMPACT" ]]; then
     MONGO_COMPACT=true
   fi
 fi
+if [[ -z "$MONGO_SETTLE_AFTER_LOAD" ]]; then
+  if [[ "$MONGO_MODE" == "external" ]]; then
+    MONGO_SETTLE_AFTER_LOAD=false
+  else
+    MONGO_SETTLE_AFTER_LOAD=true
+  fi
+fi
 if ! is_positive_int "$INSERT_PRODUCERS"; then
   echo "invalid INSERT_PRODUCERS=$INSERT_PRODUCERS (want positive integer)" >&2
   exit 2
@@ -861,6 +897,24 @@ case "$MONGO_COMPACT" in
     exit 2
     ;;
 esac
+normalize_bool_var() {
+  local name=$1
+  local raw=${!name}
+  case "$raw" in
+    true|1|yes|YES|Yes|TRUE|True)
+      printf -v "$name" 'true'
+      ;;
+    false|0|no|NO|No|FALSE|False)
+      printf -v "$name" 'false'
+      ;;
+    *)
+      echo "invalid $name=$raw (want true/false, 1/0, or yes/no)" >&2
+      exit 2
+      ;;
+  esac
+}
+normalize_bool_var MONGO_SETTLE_AFTER_LOAD
+normalize_bool_var CLEAN_CELL_DATA_AFTER_MEASURE
 MONGO_CLIENT_MODES=$(normalize_unique_word_list MONGO_CLIENT_MODES "$MONGO_CLIENT_MODES")
 validate_mongo_client_modes "$MONGO_CLIENT_MODES"
 TREEDB_CLIENT_MODES=$(normalize_unique_word_list TREEDB_CLIENT_MODES "$TREEDB_CLIENT_MODES")
@@ -1167,6 +1221,9 @@ for docs in $DOCS_LIST; do
           "${tree_profile_args[@]:-}"
         tree_physical=$(du_bytes "$tree_data")
         printf "treedb\t%s\t%s\t%s\t%s\t%s\n" "$tree_config" "$docs" "$indexes" "$tree_raw_rel" "$tree_physical" >>"$MATRIX"
+        if [[ "$CLEAN_CELL_DATA_AFTER_MEASURE" == "true" ]]; then
+          rm -rf "$tree_data"
+        fi
       done
     done
 
@@ -1193,15 +1250,24 @@ for docs in $DOCS_LIST; do
       if [[ -n "$MONGO_WRITE_CONCERN" ]]; then
         mongo_write_concern_args=(-mongo-write-concern "$MONGO_WRITE_CONCERN")
       fi
+      mongo_settle_args=()
+      if [[ "$MONGO_SETTLE_AFTER_LOAD" == "true" ]]; then
+        mongo_settle_args=(-mongo-settle-after-load)
+      fi
       run_target mongo "$docs" "$indexes" "$mongo_raw" "$database" "$reads" "$range_reads" "$updates" "$DELETES" \
         "$CONCURRENT_READERS" "$concurrent_reads" "$CONCURRENT_RANGE_READERS" "$concurrent_range_reads" "$CONCURRENT_WRITERS" "$concurrent_writes" \
         -mongo-uri "$mongo_uri" \
         -mongo-compact="$MONGO_COMPACT" \
         ${mongo_write_concern_args[@]+"${mongo_write_concern_args[@]}"} \
+        ${mongo_settle_args[@]+"${mongo_settle_args[@]}"} \
         -client-mode "$mongo_client_mode"
       if [[ "$MONGO_MODE" == "docker" ]]; then
         stop_mongo_container "$mongo_container"
         mongo_physical=$(docker_du_bytes "$mongo_cell_data")
+        if [[ "$CLEAN_CELL_DATA_AFTER_MEASURE" == "true" && -d "$mongo_cell_data" ]]; then
+          reset_mongo_data_dir "$mongo_cell_data"
+          rm -rf "$mongo_cell_data"
+        fi
       else
         mongo_physical=0
       fi
@@ -1272,6 +1338,9 @@ for docs in $DOCS_LIST; do
             ${tree_profile_args[@]+"${tree_profile_args[@]}"}
           tree_physical=$(du_bytes "$tree_data")
           printf "treedb\t%s\t%s\t%s\t%s\t%s\n" "$tree_config" "$docs" "$indexes" "$tree_raw_rel" "$tree_physical" >>"$MATRIX"
+          if [[ "$CLEAN_CELL_DATA_AFTER_MEASURE" == "true" ]]; then
+            rm -rf "$tree_data"
+          fi
         done
       done
 
@@ -1298,15 +1367,24 @@ for docs in $DOCS_LIST; do
         if [[ -n "$MONGO_WRITE_CONCERN" ]]; then
           mongo_write_concern_args=(-mongo-write-concern "$MONGO_WRITE_CONCERN")
         fi
+        mongo_settle_args=()
+        if [[ "$MONGO_SETTLE_AFTER_LOAD" == "true" ]]; then
+          mongo_settle_args=(-mongo-settle-after-load)
+        fi
         run_target mongo "$docs" "$indexes" "$mongo_raw" "$database" 0 0 0 0 \
           0 0 0 0 0 0 \
           -mongo-uri "$mongo_uri" \
           -mongo-compact="$MONGO_COMPACT" \
           ${mongo_write_concern_args[@]+"${mongo_write_concern_args[@]}"} \
+          ${mongo_settle_args[@]+"${mongo_settle_args[@]}"} \
           -client-mode "$mongo_client_mode"
         if [[ "$MONGO_MODE" == "docker" ]]; then
           stop_mongo_container "$mongo_container"
           mongo_physical=$(docker_du_bytes "$mongo_cell_data")
+          if [[ "$CLEAN_CELL_DATA_AFTER_MEASURE" == "true" && -d "$mongo_cell_data" ]]; then
+            reset_mongo_data_dir "$mongo_cell_data"
+            rm -rf "$mongo_cell_data"
+          fi
         else
           mongo_physical=0
         fi
