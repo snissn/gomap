@@ -1231,3 +1231,24 @@ public throughput or CPU benefit. Public qualification must show natural cleanup
 activation, measured useful cost reduction, and unchanged Load/mixed, tail,
 Close/reopen, storage and accounting guardrails using the maintained public
 harness. Preserve exact source, toolchain, commands and all samples.
+
+### Deep benchmark bundle Mongo gateway profiling
+
+`scripts/treedb_benchmark_run_report.sh` defaults to `MONGO_PROFILE_TREEDB=false`
+(`--skip-mongo-profiles`) during timed Mongo full-sweep and load-mode comparisons
+so TreeDB is not taxed by process-global `runtime.SetBlockProfileRate(1)` /
+`runtime.SetMutexProfileFraction(5)` / live CPU profiling while MongoDB runs
+unprofiled. Opt in for attribution runs with `--profile-mongo` (or
+`MONGO_PROFILE_TREEDB=true`), which passes `PROFILE_TREEDB=true` to
+`scripts/mongo_gateway_compare.sh` and emits per-phase `profile_manifest.json`,
+`*.cpu.pprof`, `*.allocs.pprof`, `*.block.pprof`, and `*.mutex.pprof` artifacts:
+
+```sh
+scripts/treedb_benchmark_run_report.sh --out /tmp/gomap_deep_bench_profiled \
+  --tier pr --durability-tier relaxed --mongo-treedb-open-mode standalone \
+  --profile-mongo --skip-raw --skip-collections --skip-load-modes \
+  --skip-load-scaling --skip-scaling
+```
+
+These Mongo gateway profiles are rendered by `cmd/benchmark_run_report` when
+present and are separate artifacts, not `benchprof -profiles-dir` inputs.

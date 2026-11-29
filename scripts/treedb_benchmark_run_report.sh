@@ -688,6 +688,8 @@ write_metadata() {
     printf ' --sqlite-synchronous %q' "$SQLITE_SYNCHRONOUS"
     if [[ "$MONGO_PROFILE_TREEDB" == "true" ]]; then
       printf ' --profile-mongo'
+    else
+      printf ' --skip-mongo-profiles'
     fi
     if [[ -n "$MONGO_TREEDB_PROFILE" ]]; then
       printf ' --mongo-treedb-profile %q' "$MONGO_TREEDB_PROFILE"
