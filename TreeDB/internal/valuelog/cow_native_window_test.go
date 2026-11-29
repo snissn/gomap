@@ -246,6 +246,16 @@ func TestCOWNativeDictZSTDGroupedK32SpeedDefaultEntropyWindowBound(t *testing.T)
 	if err != nil || !bytes.Equal(got2, records[0].Value) {
 		t.Fatalf("COWBoundedDecoder ReadCOWRecord err=%v match=%v", err, bytes.Equal(got2, records[0].Value))
 	}
+
+	// Verify cached decoder lookup hits across SpeedDefault+entropy without needing dictLookup,
+	// and clears cleanly on EvictDictCodecs.
+	if cached := getCachedDictDecoder(dictID); cached == nil || cached.decPool == nil {
+		t.Fatalf("expected getCachedDictDecoder(%d) hit after SpeedDefault+entropy write", dictID)
+	}
+	EvictDictCodecs([]uint64{dictID})
+	if cached := getCachedDictDecoder(dictID); cached != nil {
+		t.Fatalf("expected getCachedDictDecoder(%d) miss after eviction", dictID)
+	}
 }
 
 func TestCOWNativeBlockZSTDGroupedLargePayloadWindowBound(t *testing.T) {

@@ -127,6 +127,37 @@ func (c *dictCodecCache) getOrAdd(dictID uint64, dict []byte, level zstd.Encoder
 	return entry
 }
 
+func (c *dictCodecCache) getCachedByID(dictID uint64) *dictCodecEntry {
+	if c == nil || c.cap == 0 || dictID == 0 {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for k, elem := range c.items {
+		if k.dictID == dictID {
+			c.ll.MoveToFront(elem)
+			entry := elem.Value.(*dictCodecEntry)
+			if c == dictCodecs {
+				dictCodecsFast.Store(&dictCodecsFastEntry{key: k, entry: entry})
+			}
+			return entry
+		}
+	}
+	return nil
+}
+
+// getCachedDictDecoder returns any cached dictCodecEntry for dictID regardless
+// of encoder level/entropy options, since ZSTD decoders depend only on dictID.
+func getCachedDictDecoder(dictID uint64) *dictCodecEntry {
+	if dictID == 0 {
+		return nil
+	}
+	if fast := dictCodecsFast.Load(); fast != nil && fast.entry != nil && fast.key.dictID == dictID && fast.entry.decPool != nil {
+		return fast.entry
+	}
+	return dictCodecs.getCachedByID(dictID)
+}
+
 func getDictCodecs(dictID uint64, dict []byte) *dictCodecEntry {
 	return getDictCodecsWithOpts(dictID, dict, zstd.SpeedFastest, true)
 }
