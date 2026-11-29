@@ -27,6 +27,8 @@ func openNativeBulkInsertTestDB(t *testing.T, limits treedb.COWMemtableLimits) (
 	opts := treedb.OptionsFor(treedb.ProfileCommandWALRelaxed, t.TempDir())
 	opts.MemtableMode = "cow_btree"
 	opts.COWMemtableLimits = limits
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
 	owner, err := treedb.Open(opts)
 	if err != nil {
 		t.Fatalf("open treedb: %v", err)
@@ -188,7 +190,7 @@ func TestNativeBulkInsertDirectManagerConcurrentBatch10000(t *testing.T) {
 		producers = 8
 		batchSize = 10000
 	)
-	owner, _, _, col := openNativeBulkInsertTestDB(t, treedb.StandaloneCOWMemtableLimits())
+	owner, backend, _, col := openNativeBulkInsertTestDB(t, treedb.StandaloneCOWMemtableLimits())
 
 	batchIDs := make([][][]byte, producers)
 	batchDocs := make([][][]byte, producers)
@@ -196,6 +198,9 @@ func TestNativeBulkInsertDirectManagerConcurrentBatch10000(t *testing.T) {
 		batchIDs[p], batchDocs[p] = buildNativeBulkBSONBatch(t, p, batchSize, 64)
 	}
 
+	if err := backend.JoinNativeSemanticCleanupForTest(); err != nil {
+		t.Fatalf("join cleanup before: %v", err)
+	}
 	pubBefore := parseStatUint64(t, owner.Stats(), "treedb.cache.cow.publications_total")
 	start := make(chan struct{})
 	errs := make([]error, producers)
