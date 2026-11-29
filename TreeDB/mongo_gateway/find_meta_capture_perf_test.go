@@ -1118,14 +1118,14 @@ func BenchmarkFindOneIndexedBSONStandaloneCOW(b *testing.B) {
 		var dst []byte
 		// Warm once before timer.
 		var err error
-		dst, err = server.Server.findMsgResponseInto(ctx, dst[:0], cmds[0], 1, 1, 1)
+		dst, _, err = server.Server.findMsgResponseInto(ctx, dst[:0], cmds[0], 1, 1, 1)
 		if err != nil {
 			b.Fatalf("warm findMsgResponseInto: %v", err)
 		}
 		b.ReportAllocs()
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
-			dst, err = server.Server.findMsgResponseInto(ctx, dst[:0], cmds[i%docCount], int32(i+1), int32(i+1), 1)
+			dst, _, err = server.Server.findMsgResponseInto(ctx, dst[:0], cmds[i%docCount], int32(i+1), int32(i+1), 1)
 			if err != nil {
 				b.Fatalf("findMsgResponseInto: %v", err)
 			}
@@ -1201,14 +1201,14 @@ func BenchmarkFindAgeRangeLimit10StandaloneCOW(b *testing.B) {
 		}
 		var dst []byte
 		var err error
-		dst, err = server.Server.findMsgResponseInto(ctx, dst[:0], cmds[0], 1, 1, 1)
+		dst, _, err = server.Server.findMsgResponseInto(ctx, dst[:0], cmds[0], 1, 1, 1)
 		if err != nil {
 			b.Fatalf("warm findMsgResponseInto: %v", err)
 		}
 		b.ReportAllocs()
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
-			dst, err = server.Server.findMsgResponseInto(ctx, dst[:0], cmds[i%len(cmds)], int32(i+1), int32(i+1), 1)
+			dst, _, err = server.Server.findMsgResponseInto(ctx, dst[:0], cmds[i%len(cmds)], int32(i+1), int32(i+1), 1)
 			if err != nil {
 				b.Fatalf("findMsgResponseInto: %v", err)
 			}

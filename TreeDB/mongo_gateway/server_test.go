@@ -4907,12 +4907,14 @@ func TestServerBackgroundCursorReapIsThrottled(t *testing.T) {
 	server.cursorMu.Lock()
 	server.addCursorLocked(1, &serverCursor{ns: "app.users", owner: 1, lastUsed: time.Now().Add(-time.Minute)})
 	server.lastCursorReap = time.Now()
+	server.lastCursorReapUnixNano.Store(server.lastCursorReap.UnixNano())
 	server.cursorMu.Unlock()
 
 	server.reapExpiredCursors()
 	server.cursorMu.Lock()
 	_, stillPresent := server.cursors[1]
 	server.lastCursorReap = time.Now().Add(-2 * defaultCursorReapInterval)
+	server.lastCursorReapUnixNano.Store(server.lastCursorReap.UnixNano())
 	server.cursorMu.Unlock()
 	if !stillPresent {
 		t.Fatal("cursor reaped despite throttle interval")

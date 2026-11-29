@@ -174,6 +174,36 @@ func CommandName(doc Document) (string, error) {
 // that has already passed ValidateDocument, such as a ParseMsg or ParseQuery
 // result.
 func CommandNameFromValidatedDocument(doc Document) (string, error) {
+	if len(doc) > 5 && doc[4] != 0 {
+		if nul := bytes.IndexByte(doc[5:], 0); nul >= 0 {
+			if nul == 0 {
+				return "", fmt.Errorf("%w: empty command name", ErrMalformed)
+			}
+			keyBytes := doc[5 : 5+nul]
+			switch string(keyBytes) {
+			case "find":
+				return "find", nil
+			case "insert":
+				return "insert", nil
+			case "update":
+				return "update", nil
+			case "delete":
+				return "delete", nil
+			case "ping":
+				return "ping", nil
+			case "hello":
+				return "hello", nil
+			case "isMaster":
+				return "isMaster", nil
+			case "getMore":
+				return "getMore", nil
+			case "killCursors":
+				return "killCursors", nil
+			default:
+				return string(keyBytes), nil
+			}
+		}
+	}
 	elem, err := doc.IndexErr(0)
 	if err != nil {
 		return "", err
