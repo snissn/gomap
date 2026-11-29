@@ -49,6 +49,8 @@ type benchmarkResult struct {
 	SkippedConcurrentReadKinds []string          `json:"skipped_concurrent_read_kinds,omitempty"`
 	ConcurrentReaderSweep      []int             `json:"concurrent_reader_sweep,omitempty"`
 	ConcurrentWriterSweep      []int             `json:"concurrent_writer_sweep,omitempty"`
+	PingSweep                  []int             `json:"ping_sweep,omitempty"`
+	PingOps                    int               `json:"ping_ops,omitempty"`
 	ConcurrentRangeReaderSweep []int             `json:"concurrent_range_reader_sweep,omitempty"`
 	TreeDBDocumentFormat       string            `json:"treedb_document_format,omitempty"`
 	TreeDBProfile              string            `json:"treedb_profile,omitempty"`
@@ -661,6 +663,7 @@ func renderReport(cfg config, cells []cellComparison, generatedAt time.Time) str
 	b.WriteString("\n")
 	renderMongoRowsTable(&b, cells)
 	b.WriteString("\n")
+	renderPingSweepTable(&b, cells)
 	renderConcurrentReadSweepTable(&b, cells)
 	renderConcurrentRangeReadSweepTable(&b, cells)
 	renderWriterSweepCounterTable(&b, cells)
@@ -1027,6 +1030,42 @@ func renderSettledLoadTable(b *strings.Builder, cells []cellComparison) {
 
 func renderDiskTable(b *strings.Builder, cells []cellComparison) {
 	b.WriteString("## Disk Summary\n\n")
+	b.WriteString("WAL/Journal-excluded data+index storage compares TreeDB `data+index` bytes against MongoDB `dbStats.totalSize`, with total physical `du` reported alongside.\n\n")
+	var postLoadCells, postUpdateCells []cellComparison
+	for _, cell := range cells {
+		if cellHasUpdatePhase(cell) {
+			postUpdateCells = append(postUpdateCells, cell)
+		} else {
+			postLoadCells = append(postLoadCells, cell)
+		}
+	}
+	if len(postLoadCells) > 0 && len(postUpdateCells) > 0 {
+		b.WriteString("### Post-Load Data + Index Storage (WAL/Journal-excluded + du)\n\n")
+		writeDiskTableRows(b, postLoadCells)
+		b.WriteString("\n### Post-Update Storage (WAL/Journal-excluded + du)\n\n")
+		writeDiskTableRows(b, postUpdateCells)
+		return
+	}
+	writeDiskTableRows(b, cells)
+}
+
+func cellHasUpdatePhase(cell cellComparison) bool {
+	for _, p := range cell.TreeDB.Result.Phases {
+		if p.Name == "id_update_set" || strings.HasPrefix(p.Name, "concurrent_id_update_set_w") {
+			return true
+		}
+	}
+	if cell.Mongo != nil {
+		for _, p := range cell.Mongo.Result.Phases {
+			if p.Name == "id_update_set" || strings.HasPrefix(p.Name, "concurrent_id_update_set_w") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func writeDiskTableRows(b *strings.Builder, cells []cellComparison) {
 	b.WriteString("| docs | indexes | range index | TreeDB config | MongoDB baseline config | TreeDB snapshot | TreeDB bytes | TreeDB bytes/doc | TreeDB physical du | TreeDB physical bytes/doc | MongoDB dbStats dataSize | MongoDB dbStats totalSize | MongoDB physical du | MongoDB physical bytes/doc | TreeDB / MongoDB dbStats totalSize | TreeDB / MongoDB physical |\n")
 	b.WriteString("| ---: | ---: | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n")
 	for _, cell := range cells {
@@ -1059,6 +1098,89 @@ func renderDiskTable(b *strings.Builder, cells []cellComparison) {
 			formatRatio(safeRatio(float64(treePhysical), float64(mongoPhysical))),
 		)
 	}
+}
+
+func renderPingSweepTable(b *strings.Builder, cells []cellComparison) {
+	rows := pingSweepComparisons(cells)
+	if len(rows) == 0 {
+		return
+	}
+	b.WriteString("## Concurrent Ping Control Sweep\n\n")
+	b.WriteString("These rows group `concurrent_ping_cN` phases as a lightweight control-plane concurrency sweep measuring client-server coordination overhead.\n\n")
+	b.WriteString("| docs | indexes | TreeDB config | MongoDB baseline config | clients | TreeDB ops/sec | MongoDB ops/sec | TreeDB / MongoDB | TreeDB p50 us | TreeDB p95 us | MongoDB p50 us | MongoDB p95 us |\n")
+	b.WriteString("| ---: | ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n")
+	for _, cmp := range rows {
+		clients, _ := concurrentPingClients(cmp.Name)
+		fmt.Fprintf(b, "| %d | %d | `%s` | %s | %d | %s | %s | %s | %s | %s | %s | %s |\n",
+			cmp.Cell.Documents,
+			cmp.Cell.SecondaryIndexes,
+			cmp.Cell.TreeDBConfig,
+			formatConfig(cmp.MongoConfig),
+			clients,
+			formatPhaseOps(cmp.HasTreeDB, cmp.TreeDBPhase.OpsPerSecond),
+			formatPhaseOps(cmp.HasMongo, cmp.MongoPhase.OpsPerSecond),
+			formatRatio(cmp.Ratio),
+			formatPhaseLatency(cmp.HasTreeDB, cmp.TreeDBPhase.LatencyMicros.P50),
+			formatPhaseLatency(cmp.HasTreeDB, cmp.TreeDBPhase.LatencyMicros.P95),
+			formatPhaseLatency(cmp.HasMongo, cmp.MongoPhase.LatencyMicros.P50),
+			formatPhaseLatency(cmp.HasMongo, cmp.MongoPhase.LatencyMicros.P95),
+		)
+	}
+	b.WriteString("\n")
+}
+
+func pingSweepComparisons(cells []cellComparison) []phaseComparison {
+	var out []phaseComparison
+	for _, cell := range cells {
+		var mongoPhases []phaseResult
+		mongoPhaseMap := map[string]phaseResult{}
+		mongoConfig := ""
+		if cell.Mongo != nil {
+			mongoPhases = cell.Mongo.Result.Phases
+			mongoPhaseMap = cell.Mongo.PhaseMap
+			mongoConfig = cell.Mongo.Row.Config
+		}
+		var cellRows []phaseComparison
+		for _, name := range phaseNames(cell.TreeDB.Result.Phases, mongoPhases) {
+			if _, ok := concurrentPingClients(name); !ok {
+				continue
+			}
+			treePhase, hasTree := cell.TreeDB.PhaseMap[name]
+			mongoPhase, hasMongo := mongoPhaseMap[name]
+			var ratio float64
+			if hasTree && hasMongo {
+				ratio = safeRatio(treePhase.OpsPerSecond, mongoPhase.OpsPerSecond)
+			}
+			cellRows = append(cellRows, phaseComparison{
+				Cell:        cell.Key,
+				MongoConfig: mongoConfig,
+				Name:        name,
+				TreeDBPhase: treePhase,
+				HasTreeDB:   hasTree,
+				MongoPhase:  mongoPhase,
+				HasMongo:    hasMongo,
+				Ratio:       ratio,
+			})
+		}
+		sort.Slice(cellRows, func(i, j int) bool {
+			ci, _ := concurrentPingClients(cellRows[i].Name)
+			cj, _ := concurrentPingClients(cellRows[j].Name)
+			return ci < cj
+		})
+		out = append(out, cellRows...)
+	}
+	return out
+}
+
+func concurrentPingClients(phase string) (int, bool) {
+	if !strings.HasPrefix(phase, "concurrent_ping_c") {
+		return 0, false
+	}
+	n, err := strconv.Atoi(strings.TrimPrefix(phase, "concurrent_ping_c"))
+	if err != nil || n <= 0 {
+		return 0, false
+	}
+	return n, true
 }
 
 func renderConcurrentReadSweepTable(b *strings.Builder, cells []cellComparison) {

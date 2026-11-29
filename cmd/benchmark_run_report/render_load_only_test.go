@@ -22,7 +22,7 @@ func TestRenderMongoFullSweepSkipsEmptyScalingForLoadOnlyIndexes(t *testing.T) {
 	// Overview charts & retention table include all index counts 0, 2, 4, 32.
 	for _, want := range []string{
 		"insert throughput vs secondary indexes",
-		"storage footprint vs secondary indexes",
+		"post load data and index storage",
 		"0 indexes: mongo api scaling",
 		"2 indexes: mongo api scaling",
 		">32<",
@@ -35,9 +35,56 @@ func TestRenderMongoFullSweepSkipsEmptyScalingForLoadOnlyIndexes(t *testing.T) {
 	for _, unwanted := range []string{
 		"4 indexes: mongo api scaling",
 		"32 indexes: mongo api scaling",
+		"post update storage",
 	} {
 		if strings.Contains(lowerHTML, unwanted) {
 			t.Fatalf("unexpected empty scaling section %q in HTML", unwanted)
+		}
+	}
+}
+
+func TestRenderMongoFullSweepPingSweepAndPostUpdateStorage(t *testing.T) {
+	rows := []mongoSummaryRow{
+		{
+			Documents: 100000, SecondaryIndexes: 0, Phase: "load_insert_many",
+			TreeDBOpsSec: 500000, MongoOpsSec: 300000,
+			TreeDBDiskBytes: 20_000_000, TreeDBPhysicalBytes: 24_000_000,
+			MongoDBStatsTotalSize: 28_000_000, MongoPhysicalBytes: 120_000_000,
+		},
+		{
+			Documents: 100000, SecondaryIndexes: 0, Phase: "id_update_set",
+			TreeDBOpsSec: 30000, MongoOpsSec: 20000,
+		},
+		{
+			Documents: 100000, SecondaryIndexes: 0, Phase: "concurrent_ping_c1",
+			TreeDBOpsSec: 40000, MongoOpsSec: 35000,
+			TreeDBP50US: 20, TreeDBP95US: 45, MongoP50US: 25, MongoP95US: 60,
+		},
+		{
+			Documents: 100000, SecondaryIndexes: 0, Phase: "concurrent_ping_c8",
+			TreeDBOpsSec: 180000, MongoOpsSec: 140000,
+			TreeDBP50US: 35, TreeDBP95US: 90, MongoP50US: 45, MongoP95US: 120,
+		},
+		{
+			Documents: 100000, SecondaryIndexes: 32, Phase: "load_insert_many",
+			TreeDBOpsSec: 120000, MongoOpsSec: 40000,
+			TreeDBDiskBytes: 80_000_000, TreeDBPhysicalBytes: 90_000_000,
+			MongoDBStatsTotalSize: 150_000_000, MongoPhysicalBytes: 240_000_000,
+		},
+	}
+	var b strings.Builder
+	renderMongoFullSweep(&b, rows)
+	lowerHTML := strings.ToLower(b.String())
+	for _, want := range []string{
+		"post load data and index storage",
+		"post update storage",
+		"treedb data+index",
+		"mongodb dbstats.totalsize",
+		"ping control sweep: throughput vs client count",
+		"ping control sweep: latency (p50 / p95) vs client count",
+	} {
+		if !strings.Contains(lowerHTML, want) {
+			t.Fatalf("expected HTML to contain %q", want)
 		}
 	}
 }

@@ -3053,11 +3053,22 @@ func renderMongoFullSweep(b *strings.Builder, rows []mongoSummaryRow) {
 				{Name: "MongoDB settled", Values: mongoRowSettledOps(loadRows, "mongo"), Color: colorMongoDB},
 			}, "docs/sec"))
 		}
-		b.WriteString(lineChart("Storage footprint vs secondary indexes", indexLabels, "secondary indexes", "storage bytes", []chartSeries{
-			{Name: "TreeDB", Values: mongoRowDisk(loadRows, "tree"), Color: colorTreeDBPrimary},
-			{Name: "MongoDB", Values: mongoRowDisk(loadRows, "mongo"), Color: colorMongoDB},
+		b.WriteString(lineChart("Post-Load Data and Index Storage", indexLabels, "secondary indexes", "storage bytes", []chartSeries{
+			{Name: "TreeDB data+index", Values: mongoRowLogicalDisk(loadRows, "tree"), Color: colorTreeDBPrimary},
+			{Name: "MongoDB dbStats.totalSize", Values: mongoRowLogicalDisk(loadRows, "mongo"), Color: colorMongoDB},
+			{Name: "TreeDB physical du", Values: mongoRowPhysicalDisk(loadRows, "tree"), Color: colorTreeDBTemplateV1Raw},
+			{Name: "MongoDB physical du", Values: mongoRowPhysicalDisk(loadRows, "mongo"), Color: colorTreeDBJSON},
 		}, "bytes"))
-		b.WriteString("<p class=\"subtle\"><strong>Storage basis:</strong> " + esc(mongoStorageBasisText(loadRows)) + "</p>")
+		if postUpdateRows := mongoPostUpdateStorageRows(rows, loadRows); len(postUpdateRows) > 0 {
+			postUpdateLabels := mongoRowIndexLabels(postUpdateRows)
+			b.WriteString(lineChart("Post-Update Storage", postUpdateLabels, "secondary indexes", "storage bytes", []chartSeries{
+				{Name: "TreeDB data+index", Values: mongoRowLogicalDisk(postUpdateRows, "tree"), Color: colorTreeDBPrimary},
+				{Name: "MongoDB dbStats.totalSize", Values: mongoRowLogicalDisk(postUpdateRows, "mongo"), Color: colorMongoDB},
+				{Name: "TreeDB physical du", Values: mongoRowPhysicalDisk(postUpdateRows, "tree"), Color: colorTreeDBTemplateV1Raw},
+				{Name: "MongoDB physical du", Values: mongoRowPhysicalDisk(postUpdateRows, "mongo"), Color: colorTreeDBJSON},
+			}, "bytes"))
+		}
+		b.WriteString("<p class=\"subtle\"><strong>Storage basis:</strong> " + esc(mongoStorageBasisText(loadRows)) + " WAL/Journal-excluded storage compares TreeDB <code>data+index</code> against MongoDB <code>dbStats.totalSize</code>, with total <code>du</code> reported alongside; post-update storage is separated from post-load size.</p>")
 		writeMongoIndexRetentionTable(b, loadRows)
 	}
 	b.WriteString("</div></div>")
@@ -3072,6 +3083,9 @@ func renderMongoFullSweep(b *strings.Builder, rows []mongoSummaryRow) {
 			}
 		}
 		if !hasSweepCharts && len(mongoSweepCountsInPrimaryScope(rows, idx, "concurrent_id_update_set_w")) > 0 {
+			hasSweepCharts = true
+		}
+		if !hasSweepCharts && len(mongoSweepCountsInPrimaryScope(rows, idx, "concurrent_ping_c")) > 0 {
 			hasSweepCharts = true
 		}
 		if !hasSweepCharts && len(throughputRows) == 0 {
@@ -3099,6 +3113,19 @@ func renderMongoFullSweep(b *strings.Builder, rows []mongoSummaryRow) {
 				{Name: "TreeDB", Values: mongoSweep(rows, idx, "concurrent_id_update_set_w", "tree", writerCounts), Color: colorTreeDBPrimary},
 				{Name: "MongoDB", Values: mongoSweep(rows, idx, "concurrent_id_update_set_w", "mongo", writerCounts), Color: colorMongoDB},
 			}, "ops/sec"))
+		}
+		pingCounts := mongoSweepCountsInPrimaryScope(rows, idx, "concurrent_ping_c")
+		if len(pingCounts) > 0 {
+			b.WriteString(lineChart("Ping control sweep: throughput vs client count", countLabels(pingCounts), "client count", "ops/sec", []chartSeries{
+				{Name: "TreeDB", Values: mongoSweep(rows, idx, "concurrent_ping_c", "tree", pingCounts), Color: colorTreeDBPrimary},
+				{Name: "MongoDB", Values: mongoSweep(rows, idx, "concurrent_ping_c", "mongo", pingCounts), Color: colorMongoDB},
+			}, "ops/sec"))
+			b.WriteString(lineChart("Ping control sweep: latency (p50 / p95) vs client count", countLabels(pingCounts), "client count", "latency (us)", []chartSeries{
+				{Name: "TreeDB p50", Values: mongoSweepLatency(rows, idx, "concurrent_ping_c", "tree", "p50", pingCounts), Color: colorTreeDBPrimary},
+				{Name: "TreeDB p95", Values: mongoSweepLatency(rows, idx, "concurrent_ping_c", "tree", "p95", pingCounts), Color: colorTreeDBTemplateV1Raw},
+				{Name: "MongoDB p50", Values: mongoSweepLatency(rows, idx, "concurrent_ping_c", "mongo", "p50", pingCounts), Color: colorMongoDB},
+				{Name: "MongoDB p95", Values: mongoSweepLatency(rows, idx, "concurrent_ping_c", "mongo", "p95", pingCounts), Color: colorTreeDBJSON},
+			}, "us"))
 		}
 		b.WriteString("</div>")
 		if len(throughputRows) > 0 {
@@ -3822,6 +3849,67 @@ func mongoRowDisk(rows []mongoSummaryRow, side string) []float64 {
 	return out
 }
 
+func mongoRowLogicalDisk(rows []mongoSummaryRow, side string) []float64 {
+	out := make([]float64, 0, len(rows))
+	for _, row := range rows {
+		if side == "mongo" {
+			if row.MongoDBStatsTotalSize > 0 {
+				out = append(out, row.MongoDBStatsTotalSize)
+			} else if row.MongoPhysicalBytes > 0 {
+				out = append(out, row.MongoPhysicalBytes)
+			} else {
+				out = append(out, math.NaN())
+			}
+		} else {
+			if row.TreeDBDiskBytes > 0 {
+				out = append(out, row.TreeDBDiskBytes)
+			} else if row.TreeDBPhysicalBytes > 0 {
+				out = append(out, row.TreeDBPhysicalBytes)
+			} else {
+				out = append(out, math.NaN())
+			}
+		}
+	}
+	return out
+}
+
+func mongoRowPhysicalDisk(rows []mongoSummaryRow, side string) []float64 {
+	out := make([]float64, 0, len(rows))
+	for _, row := range rows {
+		var val float64
+		if side == "mongo" {
+			val = row.MongoPhysicalBytes
+		} else {
+			val = row.TreeDBPhysicalBytes
+		}
+		if val > 0 {
+			out = append(out, val)
+		} else {
+			out = append(out, math.NaN())
+		}
+	}
+	return out
+}
+
+func mongoPostUpdateStorageRows(allRows, loadRows []mongoSummaryRow) []mongoSummaryRow {
+	hasUpdate := make(map[int]bool)
+	for _, row := range allRows {
+		if row.Phase == "id_update_set" || strings.HasPrefix(row.Phase, "concurrent_id_update_set_w") {
+			hasUpdate[row.SecondaryIndexes] = true
+		}
+	}
+	if len(hasUpdate) == 0 {
+		return nil
+	}
+	var out []mongoSummaryRow
+	for _, row := range loadRows {
+		if hasUpdate[row.SecondaryIndexes] {
+			out = append(out, row)
+		}
+	}
+	return out
+}
+
 func writeMongoIndexRetentionTable(b *strings.Builder, rows []mongoSummaryRow) {
 	if len(rows) == 0 {
 		return
@@ -4120,6 +4208,34 @@ func mongoSweepWithLookup(rows []mongoSummaryRow, idx int, prefix, side string, 
 			out = append(out, row.MongoOpsSec)
 		} else {
 			out = append(out, row.TreeDBOpsSec)
+		}
+	}
+	return out
+}
+
+func mongoSweepLatency(rows []mongoSummaryRow, idx int, prefix, side, metric string, counts []int) []float64 {
+	var out []float64
+	for _, count := range counts {
+		row, ok := mongoRow(rows, idx, prefix+strconv.Itoa(count))
+		if !ok {
+			out = append(out, math.NaN())
+			continue
+		}
+		var val float64
+		switch {
+		case side == "mongo" && metric == "p50":
+			val = row.MongoP50US
+		case side == "mongo" && metric == "p95":
+			val = row.MongoP95US
+		case metric == "p50":
+			val = row.TreeDBP50US
+		default:
+			val = row.TreeDBP95US
+		}
+		if val <= 0 {
+			out = append(out, math.NaN())
+		} else {
+			out = append(out, val)
 		}
 	}
 	return out
