@@ -13288,7 +13288,7 @@ func (c *Collection) insertBatchOnceWithLockState(
 					}()
 				}
 				prepareStart := time.Now()
-				preparedDocs, templateRecords, learnedTemplates, _, prepErr := prepareInsertDocumentsWithScratch(documents, plannerOptions, planScratch)
+				preparedDocs, templateRecords, learnedTemplates, preparedResolver, prepErr := prepareInsertDocumentsWithScratch(documents, plannerOptions, planScratch)
 				prepareElapsed := time.Since(prepareStart)
 				if prepErr != nil {
 					closePlanningSnapshot()
@@ -13296,6 +13296,9 @@ func (c *Collection) insertBatchOnceWithLockState(
 						return nil, mutationNotAcceptedError(prepErr)
 					}
 					return nil, prepErr
+				}
+				if preparedResolver != nil {
+					plannerOptions.templateResolver = preparedResolver
 				}
 				noIndexOpts := execOpts
 				noIndexOpts.learnedTemplates = learnedTemplates

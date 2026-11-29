@@ -16267,6 +16267,53 @@ func TestCollectionUpdateBSONSetBatchNoIndexBufferedInsertInvalidatesStalePlan(t
 	}
 }
 
+func TestCollectionTemplateV1NoIndexTextIndexFirstBatchInsert(t *testing.T) {
+	d, err := backenddb.Open(backenddb.Options{
+		Dir: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	mgr := NewCollectionManager(d)
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name: "docs",
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatTemplateV1,
+		},
+		TextIndexes: []TextIndexDefinition{{
+			Name:    "lexical",
+			Version: TextIndexVersionV2,
+			Fields:  []TextIndexField{{Field: "body"}},
+		}},
+	}); err != nil {
+		t.Fatalf("create collection: %v", err)
+	}
+	col, err := mgr.OpenCollection("docs")
+	if err != nil {
+		t.Fatalf("open collection: %v", err)
+	}
+	var enc TemplateV1Encoder
+	doc, err := enc.EncodeDocument([]string{"body"}, []any{"hello template text index"})
+	if err != nil {
+		t.Fatalf("encode template-v1 document: %v", err)
+	}
+	if _, err := col.InsertBatch(
+		[][]byte{[]byte("d1")},
+		[][]byte{doc},
+	); err != nil {
+		t.Fatalf("insert batch into empty template-v1 collection with text index: %v", err)
+	}
+	got, err := col.Get([]byte("d1"))
+	if err != nil {
+		t.Fatalf("get inserted doc: %v", err)
+	}
+	if !bytes.Contains(got, []byte("hello template text index")) {
+		t.Fatalf("unexpected document body %q", got)
+	}
+}
+
 func TestCollectionUpdateBSONSetBatchFlushesStaleNoIndexBufferedInsert(t *testing.T) {
 	d, err := backenddb.Open(backenddb.Options{
 		Dir:        t.TempDir(),
