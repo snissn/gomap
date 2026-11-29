@@ -5,7 +5,10 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"runtime"
 	"sort"
+	"sync"
+	"sync/atomic"
 	"unsafe"
 
 	backenddb "github.com/snissn/gomap/TreeDB/db"
@@ -13,6 +16,7 @@ import (
 	"github.com/snissn/gomap/TreeDB/internal/memtable"
 	"github.com/snissn/gomap/TreeDB/internal/txnhistory"
 	"github.com/snissn/gomap/TreeDB/node"
+	"github.com/snissn/gomap/TreeDB/page"
 	"github.com/snissn/gomap/TreeDB/tree"
 )
 
@@ -25,6 +29,10 @@ type nativeJSONRow struct {
 	// This immutable encoded scalar state belongs to current, under this row's
 	// captured schema and original stage receipt. Replay/array rows leave it nil.
 	currentState orderedDocumentIndexState
+	// currentExclusive reports that current is backed by a freshly allocated
+	// buffer exclusively owned by this transaction (never borrowed from an
+	// immutable memtable entry or already aliased by a staged WAL member).
+	currentExclusive bool
 }
 type nativeJSONRows struct {
 	rows       []nativeJSONRow
@@ -118,16 +126,18 @@ func (p *nativeJSONRows) insertTouchedOwnedCore(id, value []byte, idOwnedAndAdmi
 	p.rows = append(p.rows, nativeJSONRow{})
 	copy(p.rows[i+1:], p.rows[i:])
 	var owned []byte
+	var exclusive bool
 	if valueOwnedAndAdmitted && value != nil {
 		owned = value
 	} else {
 		owned = bytes.Clone(value)
+		exclusive = owned != nil
 	}
 	ownedID := id
 	if !idOwnedAndAdmitted {
 		ownedID = bytes.Clone(id)
 	}
-	p.rows[i] = nativeJSONRow{id: ownedID, opening: owned, current: owned}
+	p.rows[i] = nativeJSONRow{id: ownedID, opening: owned, current: owned, currentExclusive: exclusive}
 	return &p.rows[i], nil
 }
 
@@ -862,6 +872,12 @@ func (t *NativeJSONTxn) prefetchNativeUpdateBatchRows(g *nativeJSONTxnBinding, i
 			continue
 		}
 		entry, resolved, memErr := g.probe.domain.memoryEntry(id)
+		if errors.Is(memErr, tree.ErrKeyNotFound) {
+			if _, err := g.rows.insertTouchedOwnedWithTxn(t, g, id, nil, true, false); err != nil {
+				return true, err
+			}
+			continue
+		}
 		if memErr != nil {
 			return true, memErr
 		}
@@ -938,12 +954,17 @@ func (t *NativeJSONTxn) prefetchNativeUpdateBatchRows(g *nativeJSONTxnBinding, i
 
 func (t *NativeJSONTxn) prefetchNativeBSONSetBatchRows(g *nativeJSONTxnBinding, items []BSONSetUpdateBatchItem) (bool, error) {
 	n := len(items)
-	if n <= 1 || len(g.rows.rows) != 0 || g.probe.domain.domain == nil || g.probe.domain.domain.baseRoot == 0 {
+	if n <= 1 || len(g.rows.rows) != 0 || g.probe.domain.domain == nil {
 		return false, nil
 	}
-	batchReader, ok := g.probe.capture.(nativePhysicalAdmittedBatchEntryReader)
-	if !ok {
-		return false, nil
+	hasBaseRoot := g.probe.domain.domain.baseRoot != 0
+	var batchReader nativePhysicalAdmittedBatchEntryReader
+	if hasBaseRoot {
+		var ok bool
+		batchReader, ok = g.probe.capture.(nativePhysicalAdmittedBatchEntryReader)
+		if !ok {
+			return false, nil
+		}
 	}
 	var totalIDBytes uint64
 	for i := range items {
@@ -1019,43 +1040,60 @@ func (t *NativeJSONTxn) prefetchNativeBSONSetBatchRows(g *nativeJSONTxnBinding, 
 		}
 		g.rows.rows = make([]nativeJSONRow, 0, n)
 	}
+	type ptrReadTask struct {
+		itemIdx int
+		ptr     page.ValuePtr
+	}
 	var inlineMissIdx [32]int
 	var inlineMissKeys [32][]byte
 	var inlineMissEntries [32]node.LeafEntry
 	var inlineMissFound [32]bool
+	var inlinePtrTasks [32]ptrReadTask
+	var inlinePtrVals [32][]byte
+	var inlinePtrErrs [32]error
 	var missIdx []int
 	var missKeys [][]byte
+	var ptrTasks []ptrReadTask
 	if n <= len(inlineMissIdx) {
 		missIdx = inlineMissIdx[:0]
 		missKeys = inlineMissKeys[:0]
+		ptrTasks = inlinePtrTasks[:0]
 	} else {
 		missIdx = make([]int, 0, n)
 		missKeys = make([][]byte, 0, n)
+		ptrTasks = make([]ptrReadTask, 0, n)
 	}
 	for i := range items {
 		id := ownedIDs[i]
+		if g.rows.find(id) != nil {
+			continue
+		}
 		entry, resolved, memErr := g.probe.domain.memoryEntry(id)
+		if errors.Is(memErr, tree.ErrKeyNotFound) {
+			if _, err := g.rows.insertTouchedOwnedWithTxn(t, g, id, nil, true, false); err != nil {
+				return true, err
+			}
+			continue
+		}
 		if memErr != nil {
 			return true, memErr
 		}
 		if resolved {
-			var (
-				value                 []byte
-				valueOwnedAndAdmitted bool
-				err                   error
-			)
 			if entry.Flags&node.FlagTombstone != 0 {
-				value = nil
-			} else if entry.Flags&node.FlagPointer != 0 {
-				value, err = g.probe.readValue(entry.ValuePtr, admitStage)
-				if err != nil {
+				if _, err := g.rows.insertTouchedOwnedWithTxn(t, g, id, nil, true, false); err != nil {
 					return true, err
 				}
-				valueOwnedAndAdmitted = value != nil
+			} else if entry.Flags&node.FlagPointer != 0 {
+				ptrTasks = append(ptrTasks, ptrReadTask{itemIdx: i, ptr: entry.ValuePtr})
 			} else {
-				value = entry.Value
+				if _, err := g.rows.insertTouchedOwnedWithTxn(t, g, id, entry.Value, true, false); err != nil {
+					return true, err
+				}
 			}
-			if _, err := g.rows.insertTouchedOwnedWithTxn(t, g, id, value, true, valueOwnedAndAdmitted); err != nil {
+			continue
+		}
+		if !hasBaseRoot {
+			if _, err := g.rows.insertTouchedOwnedWithTxn(t, g, id, nil, true, false); err != nil {
 				return true, err
 			}
 			continue
@@ -1078,28 +1116,102 @@ func (t *NativeJSONTxn) prefetchNativeBSONSetBatchRows(g *nativeJSONTxnBinding, 
 		}
 		for m, idx := range missIdx {
 			id := ownedIDs[idx]
-			var (
-				value                 []byte
-				valueOwnedAndAdmitted bool
-				err                   error
-			)
-			if missFound[m] {
-				entry := missEntries[m]
-				if entry.Flags&node.FlagTombstone != 0 {
-					value = nil
-				} else if entry.Flags&node.FlagPointer != 0 {
-					value, err = g.probe.readValue(entry.ValuePtr, admitStage)
-					if err != nil {
-						return true, err
-					}
-					valueOwnedAndAdmitted = value != nil
-				} else {
-					value = entry.Value
-					valueOwnedAndAdmitted = value != nil
+			if g.rows.find(id) != nil {
+				continue
+			}
+			if !missFound[m] {
+				if _, err := g.rows.insertTouchedOwnedWithTxn(t, g, id, nil, true, false); err != nil {
+					return true, err
+				}
+				continue
+			}
+			entry := missEntries[m]
+			if entry.Flags&node.FlagTombstone != 0 {
+				if _, err := g.rows.insertTouchedOwnedWithTxn(t, g, id, nil, true, false); err != nil {
+					return true, err
+				}
+			} else if entry.Flags&node.FlagPointer != 0 {
+				ptrTasks = append(ptrTasks, ptrReadTask{itemIdx: idx, ptr: entry.ValuePtr})
+			} else {
+				row, err := g.rows.insertTouchedOwnedWithTxn(t, g, id, entry.Value, true, entry.Value != nil)
+				if err != nil {
+					return true, err
+				}
+				if row != nil && entry.Value != nil {
+					row.currentExclusive = true
 				}
 			}
-			if _, err := g.rows.insertTouchedOwnedWithTxn(t, g, id, value, true, valueOwnedAndAdmitted); err != nil {
+		}
+	}
+	if len(ptrTasks) > 0 {
+		var ptrVals [][]byte
+		var ptrErrs []error
+		if len(ptrTasks) <= len(inlinePtrVals) {
+			ptrVals = inlinePtrVals[:len(ptrTasks)]
+			ptrErrs = inlinePtrErrs[:len(ptrTasks)]
+		} else {
+			ptrVals = make([][]byte, len(ptrTasks))
+			ptrErrs = make([]error, len(ptrTasks))
+		}
+		physical, canParallel := g.probe.capture.(backenddb.NativePhysicalValueReader)
+		if canParallel && len(ptrTasks) >= 2 {
+			workers := min(len(ptrTasks), runtime.GOMAXPROCS(0))
+			if workers > 16 {
+				workers = 16
+			}
+			if workers < 2 {
+				for k, task := range ptrTasks {
+					ptrVals[k], ptrErrs[k] = physical.NativeValueAtPointer(task.ptr, admitStage)
+				}
+			} else {
+				var admitMu sync.Mutex
+				admitLocked := func(bytes uint64) error {
+					admitMu.Lock()
+					err := t.admitStage(g, bytes)
+					admitMu.Unlock()
+					return err
+				}
+				var next atomic.Int64
+				runWorker := func() {
+					for {
+						k := int(next.Add(1) - 1)
+						if k >= len(ptrTasks) {
+							return
+						}
+						ptrVals[k], ptrErrs[k] = physical.NativeValueAtPointer(ptrTasks[k].ptr, admitLocked)
+					}
+				}
+				var wg sync.WaitGroup
+				wg.Add(workers - 1)
+				for w := 1; w < workers; w++ {
+					go func() {
+						defer wg.Done()
+						runWorker()
+					}()
+				}
+				runWorker()
+				wg.Wait()
+			}
+		} else {
+			for k, task := range ptrTasks {
+				ptrVals[k], ptrErrs[k] = g.probe.readValue(task.ptr, admitStage)
+			}
+		}
+		for k, task := range ptrTasks {
+			if ptrErrs[k] != nil {
+				return true, ptrErrs[k]
+			}
+			id := ownedIDs[task.itemIdx]
+			if g.rows.find(id) != nil {
+				continue
+			}
+			val := ptrVals[k]
+			row, err := g.rows.insertTouchedOwnedWithTxn(t, g, id, val, true, val != nil)
+			if err != nil {
 				return true, err
+			}
+			if row != nil && val != nil {
+				row.currentExclusive = true
 			}
 		}
 	}
@@ -1211,6 +1323,28 @@ func (t *NativeJSONTxn) updatePrimaryOnlyBSONSetBatchIntoDst(name string, input 
 		}
 		result[i].Matched = true
 		spec := specs[i]
+		triedSameShape := false
+		if row.currentExclusive && len(row.current) >= 4 && int(binary.LittleEndian.Uint32(row.current[:4])) == len(row.current) {
+			triedSameShape = true
+			modified, sameShape, patchErr := callBSONSetUpdatePatchInPlace(spec, row.current)
+			if patchErr != nil {
+				return nil, updateBatchItemError(i, patchErr)
+			}
+			if sameShape {
+				if !modified {
+					continue
+				}
+				// Once appended to docs, row.current is aliased by the staged
+				// WAL member; clear currentExclusive so any duplicate key later
+				// in the same batch allocates a fresh buffer instead of mutating
+				// the earlier staged doc bytes.
+				row.currentExclusive = false
+				row.currentState = nil
+				result[i].Modified = true
+				docs = append(docs, commitlog.CollectionDocument{ID: row.id, Document: row.current})
+				continue
+			}
+		}
 		n := uint64(len(row.current)) + uint64(bsonSetReplacementSlackBytes)
 		for _, field := range spec.fields {
 			for _, size := range [...]uint64{2, uint64(len(field.Key)), uint64(len(field.Value.Value))} {
@@ -1225,7 +1359,13 @@ func (t *NativeJSONTxn) updatePrimaryOnlyBSONSetBatchIntoDst(name string, input 
 		if err := t.admitStage(g, memtable.COWAllocationCharge(n)); err != nil {
 			return nil, updateBatchItemError(i, err)
 		}
-		document, modified, err := callBSONSetUpdateAppendReplacementWithCapHint(spec, row.current, int(n))
+		var document []byte
+		var modified bool
+		if triedSameShape {
+			document, modified, err = callBSONSetUpdateAppendReplacementNoSameShapeWithCapHint(spec, row.current, int(n))
+		} else {
+			document, modified, err = callBSONSetUpdateAppendReplacementWithCapHint(spec, row.current, int(n))
+		}
 		if err != nil {
 			return nil, updateBatchItemError(i, err)
 		}
@@ -1241,6 +1381,7 @@ func (t *NativeJSONTxn) updatePrimaryOnlyBSONSetBatchIntoDst(name string, input 
 			}
 		}
 		row.current = document
+		row.currentExclusive = false
 		row.currentState = nil
 		result[i].Modified = true
 		docs = append(docs, commitlog.CollectionDocument{ID: row.id, Document: row.current})
@@ -1248,12 +1389,18 @@ func (t *NativeJSONTxn) updatePrimaryOnlyBSONSetBatchIntoDst(name string, input 
 	if len(docs) == 0 {
 		return result, nil
 	}
-	if err = t.admitMemberPayload(g, docs, nil); err != nil {
-		return nil, err
-	}
-	payload, err := commitlog.EncodeCollectionUpdateBatchByIDPayload(g.name, docs)
-	if err != nil {
-		return nil, err
+	var payload []byte
+	// Skip encoding the Command WAL payload only on private single-member pooled
+	// transactions when Command WAL is disabled. Non-pooled transactions may add
+	// additional members and run PlanCompositeMutationPayload at Commit.
+	if t.db == nil || t.db.CommandWALEnabled() || !t.pooled || t.rawStaged || len(t.members) != 0 {
+		if err = t.admitMemberPayload(g, docs, nil); err != nil {
+			return nil, err
+		}
+		payload, err = commitlog.EncodeCollectionUpdateBatchByIDPayload(g.name, docs)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if err = t.appendNativeMember(g, commitlog.CommandKindCollectionUpdateBatchByID, commitlog.PayloadFormatCollectionUpdateBatchByIDV1, payload); err != nil {
 		return nil, err
@@ -1287,6 +1434,7 @@ func (t *NativeJSONTxn) touchNativeRowWithOptions(g *nativeJSONTxnBinding, id []
 	var (
 		value                 []byte
 		valueOwnedAndAdmitted bool
+		valueExclusive        bool
 		err                   error
 	)
 	// The transaction mutex excludes every use of this private probe. Borrow the
@@ -1328,11 +1476,13 @@ func (t *NativeJSONTxn) touchNativeRowWithOptions(g *nativeJSONTxnBinding, id []
 				value, err = g.probe.readValue(entry.ValuePtr, t.stageAdmitFunc(g))
 				if !insert && err == nil && value != nil {
 					valueOwnedAndAdmitted = true
+					valueExclusive = true
 				}
 			} else {
 				value = entry.Value
 				if (usedAdmittedPhysical || (borrowInlineOpening && resolved)) && value != nil {
 					valueOwnedAndAdmitted = true
+					valueExclusive = usedAdmittedPhysical
 				}
 			}
 		}
@@ -1340,10 +1490,18 @@ func (t *NativeJSONTxn) touchNativeRowWithOptions(g *nativeJSONTxnBinding, id []
 	if errors.Is(err, tree.ErrKeyNotFound) {
 		value = nil
 		valueOwnedAndAdmitted = false
+		valueExclusive = false
 	} else if err != nil {
 		return nil, err
 	}
-	return g.rows.insertTouchedOwnedWithTxn(t, g, ownedID, value, true, valueOwnedAndAdmitted)
+	row, err := g.rows.insertTouchedOwnedWithTxn(t, g, ownedID, value, true, valueOwnedAndAdmitted)
+	if err != nil {
+		return nil, err
+	}
+	if row != nil && valueExclusive {
+		row.currentExclusive = true
+	}
+	return row, nil
 }
 func (t *NativeJSONTxn) appendNativeMember(g *nativeJSONTxnBinding, kind commitlog.CommandKind, format commitlog.PayloadFormat, payload []byte) error {
 	limit := commitlog.MaxCompositeMutationMembersV1
