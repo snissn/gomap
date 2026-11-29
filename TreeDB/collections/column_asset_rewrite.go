@@ -316,7 +316,7 @@ func (c *Collection) columnAssetRewrite(ctx context.Context, opts columnAssetRew
 	stats.RemapSystemRoot = newSystemRoot
 	stats.RemapSegmentFileID = remap.segmentFileID
 	nextCatalog := cloneCatalogWithRootUpdates(state.catalog, updatedMeta, []string{state.rootName}, rootIDs)
-	c.meta = updatedMeta
+	c.setMeta(updatedMeta)
 	c.rememberCatalogAtSystemRoot(newSystemRoot, nextCatalog)
 	c.noteWriteDomainCatalog(newSystemRoot, nextCatalog)
 	stats.Plan = columnAssetRewritePlanForDetail(stats.Plan, opts.Detailed)
@@ -384,7 +384,7 @@ func (c *Collection) loadColumnAssetRewriteManifestState() (columnAssetRewriteMa
 		return columnAssetRewriteManifestState{}, backenddb.ErrClosed
 	}
 	defer func() { _ = snap.Close() }()
-	catalog, err := loadCollectionCatalog(snap, c.meta.Name)
+	catalog, err := loadCollectionCatalog(snap, c.currentMeta().Name)
 	if err != nil {
 		return columnAssetRewriteManifestState{}, err
 	}

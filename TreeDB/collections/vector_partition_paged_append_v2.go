@@ -18,7 +18,7 @@ type vectorPartitionPrivateSegmentV2 struct {
 }
 
 func (s *vectorPartitionPrivateSegmentV2) append(c *Collection, generation, part uint64, raw []byte, recovery StableResourceCaptureRecoveryRetainer) (ColumnAssetRef, error) {
-	cfg := *c.meta.Options.ColumnStore
+	cfg := *c.currentMeta().Options.ColumnStore
 	registry := c.db.StableResourceIdentityPinRegistry()
 	session := newColumnPhysicalAssetAppendSessionWithStableResources(c.db.ColumnAssetRootDir(), cfg, registry, recovery)
 	var appender *columnPhysicalAssetSegmentAppender

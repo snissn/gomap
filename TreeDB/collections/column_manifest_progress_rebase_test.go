@@ -314,9 +314,9 @@ func TestColumnGraphInsertPlanningRejectsStructuralSchemaDrift(t *testing.T) {
 	var hookRuns atomic.Int32
 	installTestBeforeInsertBatchPlanningHookForTests(t, func() {
 		if hookRuns.Add(1) == 1 {
-			changed := copyCollectionMeta(planned.meta)
+			changed := copyCollectionMeta(planned.currentMeta())
 			changed.VectorIndexes[0].Dimensions++
-			planned.meta = changed
+			planned.setMeta(changed)
 		}
 	})
 

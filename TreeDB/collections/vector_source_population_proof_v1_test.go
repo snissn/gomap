@@ -143,7 +143,7 @@ func TestVectorSourcePopulationPartIdentityMismatchV1(t *testing.T) {
 		t.Fatal(err)
 	}
 	catalog := cloneCatalogWithRootUpdates(state.catalog, meta, []string{state.rootName}, roots)
-	c.meta = meta
+	c.setMeta(meta)
 	c.rememberCatalogAtSystemRoot(systemRoot, catalog)
 	c.noteWriteDomainCatalog(systemRoot, catalog)
 	proof, err := vectorPopulationTestProofV1(context.Background(), c, def, expectation)

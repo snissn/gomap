@@ -74,7 +74,7 @@ func (c *Collection) createTextIndexOnce(def TextIndexDefinition) (*CollectionMe
 	if snap == nil {
 		return nil, emptyStats, backenddb.ErrClosed
 	}
-	catalog, err := loadCollectionCatalog(snap, c.meta.Name)
+	catalog, err := loadCollectionCatalog(snap, c.currentMeta().Name)
 	if err != nil {
 		_ = snap.Close()
 		return nil, emptyStats, err
@@ -88,7 +88,7 @@ func (c *Collection) createTextIndexOnce(def TextIndexDefinition) (*CollectionMe
 		return nil, emptyStats, err
 	}
 	baseMeta := catalog.meta
-	c.meta = baseMeta
+	c.setMeta(baseMeta)
 	baseOptions, err := collectionPlannerOptionsForDB(c.db, baseMeta)
 	if err != nil {
 		_ = snap.Close()
@@ -150,7 +150,7 @@ func (c *Collection) createTextIndexOnce(def TextIndexDefinition) (*CollectionMe
 	if len(rootIDs) != len(plan.rootNames) {
 		return nil, emptyStats, unexpectedOrderedRootCountError(newMeta.Name, len(plan.rootNames), len(rootIDs))
 	}
-	c.meta = newMeta
+	c.setMeta(newMeta)
 	nextCatalog := cloneCatalogAfterSchemaChange(catalog, newMeta, plan.rootNames, rootIDs)
 	c.rememberCatalogAtSystemRoot(newSystemRoot, nextCatalog)
 	c.noteWriteDomainCatalog(newSystemRoot, nextCatalog)
@@ -224,7 +224,7 @@ func (c *Collection) dropTextIndexOnce(name string) (*CollectionMeta, error) {
 	if snap == nil {
 		return nil, backenddb.ErrClosed
 	}
-	catalog, err := loadCollectionCatalog(snap, c.meta.Name)
+	catalog, err := loadCollectionCatalog(snap, c.currentMeta().Name)
 	if err != nil {
 		_ = snap.Close()
 		return nil, err
@@ -238,7 +238,7 @@ func (c *Collection) dropTextIndexOnce(name string) (*CollectionMeta, error) {
 		return nil, err
 	}
 	baseMeta := catalog.meta
-	c.meta = baseMeta
+	c.setMeta(baseMeta)
 	_ = snap.Close()
 
 	nextTextIndexes := make([]TextIndexDefinition, 0, len(baseMeta.TextIndexes))
@@ -274,7 +274,7 @@ func (c *Collection) dropTextIndexOnce(name string) (*CollectionMeta, error) {
 	if err != nil {
 		return newMeta.copy(), err
 	}
-	c.meta = newMeta
+	c.setMeta(newMeta)
 	clearedRootIDs := make([]uint64, len(clearedRootNames))
 	nextCatalog := cloneCatalogAfterSchemaChange(catalog, newMeta, clearedRootNames, clearedRootIDs)
 	c.rememberCatalogAtSystemRoot(newSystemRoot, nextCatalog)
@@ -329,14 +329,14 @@ func (c *Collection) loadCurrentCatalogForAcceptedTextIndexMutation() (*collecti
 		return nil, backenddb.ErrClosed
 	}
 	defer func() { _ = snap.Close() }()
-	catalog, err := loadCollectionCatalog(snap, c.meta.Name)
+	catalog, err := loadCollectionCatalog(snap, c.currentMeta().Name)
 	if err != nil {
 		return nil, err
 	}
 	if catalog == nil {
 		return nil, errCollectionNotFound
 	}
-	c.meta = catalog.meta
+	c.setMeta(catalog.meta)
 	c.rememberCatalog(snap, catalog)
 	c.noteWriteDomainCatalog(snapshotSystemRoot(snap), catalog)
 	return catalog, nil

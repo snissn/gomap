@@ -612,7 +612,7 @@ func (c *Collection) installTypedGraphFold(ctx context.Context, captured columnS
 	// Durable publication succeeded, even if the following in-memory install or
 	// later checkpoint/maintenance/warm fails. Never roll this observation back.
 	workstats.Fold.Publications.Add(1)
-	c.meta = updated
+	c.setMeta(updated)
 	var next *collectionCatalog
 	if preflightCommitSeq == latest.baseCommitSeq && preflightSystemRoot == latest.baseSystemRoot {
 		next = cloneCatalogWithRootUpdates(latest.catalog, updated, rootNames, roots[currentStart:])

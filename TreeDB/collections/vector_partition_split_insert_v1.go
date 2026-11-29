@@ -78,7 +78,7 @@ func (c *Collection) VectorPartitionSplitInsertLogicalStateV1(ctx context.Contex
 	}
 	// Split state can only be created with column publication enabled. The
 	// option survives index removal, so retained receipts are still hashed.
-	if !columnStoreWriteEnabled(c.meta) {
+	if !columnStoreWriteEnabled(c.currentMeta()) {
 		return nil, nil
 	}
 	snap := c.db.AcquireSnapshot()
@@ -559,7 +559,7 @@ func (c *Collection) insertVectorPartitionSplitSourceWithOwnerV1(ctx context.Con
 	} else {
 		admission = owner.admission
 	}
-	if normalizedDocumentFormat(c.meta.Options.DocumentFormat) != DocumentFormatJSON || !columnStoreWriteEnabled(c.meta) {
+	if normalizedDocumentFormat(c.currentMeta().Options.DocumentFormat) != DocumentFormatJSON || !columnStoreWriteEnabled(c.currentMeta()) {
 		return ErrVectorIndexPartitionLiveUnavailableV1
 	}
 	resultIDs, err := c.insertBatchWithCommandWALIntentSchemaLocked([][]byte{v.ID}, [][]byte{v.Document}, false, nil, intent, insertBatchExecutionOptions{admission: admission, borrowMutation: owner != nil, returnResultIDs: true, splitInsert: publication})

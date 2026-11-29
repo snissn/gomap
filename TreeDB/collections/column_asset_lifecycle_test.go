@@ -223,10 +223,10 @@ func TestColumnAssetLifecycleIdentityUsesImmutableCatalog(t *testing.T) {
 	col := openColumnAssetLifecycleTestCollection1954(t, d)
 	ref := writeColumnAssetReachabilityCandidateM15A(t, d, col, 2, 99)
 
-	stale := *col.meta.copy()
+	stale := col.Meta()
 	stale.Name = "stale-events"
 	stale.Options.ColumnStore.AssetManager.Namespace = "stale/column-assets"
-	col.meta = stale
+	col.setMeta(stale)
 
 	pin, err := col.AcquireColumnAssetLifecyclePinSet(ColumnAssetLifecyclePinSetOptions{
 		Source: ColumnAssetLifecyclePinSourcePreparedQuery,

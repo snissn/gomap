@@ -99,7 +99,7 @@ func appendVectorPartitionStableAssetsV1(t testing.TB, d *backenddb.DB, col *Col
 		t.Fatal(err)
 	}
 	defer lease.Release()
-	cfg := *col.meta.Options.ColumnStore
+	cfg := *col.currentMeta().Options.ColumnStore
 	refs, resources, err := AppendColumnPhysicalAssetsWithStableResources(d.ColumnAssetRootDir(), cfg, fileID, []StableColumnPhysicalAssetAppend{
 		{Payload: []byte("partition-0"), Kind: ColumnAssetKindTCS1PartImage, Generation: generation, PartID: 1},
 		{Payload: []byte("partition-1"), Kind: ColumnAssetKindTCS1PartImage, Generation: generation, PartID: 2},
@@ -1769,7 +1769,7 @@ func TestCollectionVectorPartitionReclaimV1ReclaimsCoResidentRecords(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg := *col.meta.Options.ColumnStore
+	cfg := *col.currentMeta().Options.ColumnStore
 	refs, resources, err := AppendColumnPhysicalAssetsWithStableResources(d.ColumnAssetRootDir(), cfg, 801, []StableColumnPhysicalAssetAppend{
 		{Payload: []byte("a0"), Kind: ColumnAssetKindTCS1PartImage, Generation: 801, PartID: 1},
 		{Payload: []byte("a1"), Kind: ColumnAssetKindTCS1PartImage, Generation: 802, PartID: 2},

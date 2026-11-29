@@ -91,7 +91,7 @@ func (owner *CommandWALAdmittedCollection) preflightVectorPrepareV1(v commitlog.
 		return err
 	}
 	c := owner.collection
-	def, ok := findVectorIndex(c.meta.VectorIndexes, v.Index)
+	def, ok := findVectorIndex(c.currentMeta().VectorIndexes, v.Index)
 	if !ok || c.name != v.Collection || VectorIndexDefinitionDigestV1(def) != v.IndexDefinitionDigest ||
 		def.Strategy != VectorIndexStrategyColumnGraph || def.Metric != VectorMetricCosine || def.Encoding != VectorIndexEncodingFloat32 ||
 		def.Representation != "" || def.SchemaGeneration != 0 || def.Dimensions > 4096 || def.M > 64 || def.EfConstruction > 4096 || def.EfSearch > 4096 || len(def.QuantizedIndexes) != 0 {
@@ -100,7 +100,7 @@ func (owner *CommandWALAdmittedCollection) preflightVectorPrepareV1(v commitlog.
 	if err := owner.vectorPreparePhysicalSourcePrerequisitesV1(def); err != nil {
 		return err
 	}
-	if !VectorPartitionLiveDocumentProofSupportedV1(c.meta) {
+	if !VectorPartitionLiveDocumentProofSupportedV1(c.currentMeta()) {
 		return errors.New("collections: vector prepare requires the supported physical typed source")
 	}
 	// Reject before consensus admission can append a command whose committed
@@ -322,7 +322,7 @@ func (owner *CommandWALAdmittedCollection) ApplyVectorPrepareWithCommandWALInten
 		return err
 	}
 	defer resources.Release()
-	if err := verifyVectorPartitionAssetsV1(c.db.ColumnAssetRootDir(), c.meta.Options.ColumnStore.AssetManager.Namespace, assets); err != nil {
+	if err := verifyVectorPartitionAssetsV1(c.db.ColumnAssetRootDir(), c.currentMeta().Options.ColumnStore.AssetManager.Namespace, assets); err != nil {
 		return err
 	}
 	releaseCapture()

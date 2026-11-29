@@ -58,10 +58,10 @@ func (c *Collection) OpenPreparedVectorPartitionScopedRouterWithContextV1(
 			if err != nil {
 				return VectorPartitionManifestV1{}, err
 			}
-			if c.meta.Options.ColumnStore == nil || c.meta.Options.ColumnStore.AssetManager == nil {
+			if c.currentMeta().Options.ColumnStore == nil || c.currentMeta().Options.ColumnStore.AssetManager == nil {
 				return VectorPartitionManifestV1{}, fmt.Errorf("%w: missing local asset manager", ErrVectorPartitionManifestInvalid)
 			}
-			if err := verifyVectorPartitionAssetsWithContextV1(ctx, c.db.ColumnAssetRootDir(), c.meta.Options.ColumnStore.AssetManager.Namespace, assets); err != nil {
+			if err := verifyVectorPartitionAssetsWithContextV1(ctx, c.db.ColumnAssetRootDir(), c.currentMeta().Options.ColumnStore.AssetManager.Namespace, assets); err != nil {
 				return VectorPartitionManifestV1{}, err
 			}
 			return current, nil

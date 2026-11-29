@@ -580,7 +580,7 @@ func installColumnStoreCompactionManifestRecord1953(tb testing.TB, col *Collecti
 		tb.Fatalf("publish manifest fixture roots system=%d roots=%v", newSystemRoot, rootIDs)
 	}
 	nextCatalog := cloneCatalogWithRootUpdates(state.catalog, updatedMeta, []string{state.rootName}, rootIDs)
-	col.meta = updatedMeta
+	col.setMeta(updatedMeta)
 	col.rememberCatalogAtSystemRoot(newSystemRoot, nextCatalog)
 	col.noteWriteDomainCatalog(newSystemRoot, nextCatalog)
 }

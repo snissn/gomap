@@ -440,7 +440,7 @@ func TestColumnPhysicalScanSnapshotViewPinsManifestRefsM14B(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("InsertBatch after prepared view: %v", err)
 	}
-	if got := reopened.meta.Options.ColumnStore.ActiveManifest.Generation; got <= preparedGeneration {
+	if got := reopened.currentMeta().Options.ColumnStore.ActiveManifest.Generation; got <= preparedGeneration {
 		t.Fatalf("active generation=%d did not advance past prepared generation %d", got, preparedGeneration)
 	}
 

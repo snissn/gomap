@@ -104,7 +104,7 @@ func (c *Collection) searchHybridWithCandidateBudgetPolicy(opts HybridSearchOpti
 		return hybridSearchFailClosed(response, hybridPlanFailClosedReason(err), err)
 	}
 	if plan.vector != nil && plan.scalarFilter != nil && c.typedGraphServingPolicy() == nil {
-		cfg := c.meta.Options.ColumnStore
+		cfg := c.currentMeta().Options.ColumnStore
 		typedQuantized := c.nativeJSON == nil && cfg != nil && cfg.Enabled && cfg.RetainedPayload == ColumnRetainedPayloadNonColumn && hybridVectorQuerySelectsQuantizedRerank(plan.vector)
 		if !typedQuantized {
 			return hybridSearchFailClosed(response, HybridFailClosedReasonUnsupported, fmt.Errorf("%w: ordinary filtered vector hybrid search is not implemented", ErrHybridSearchUnsupported))

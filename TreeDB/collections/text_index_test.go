@@ -175,7 +175,7 @@ func TestTextIndexAcceptedPublicationReconcilesWithoutLogicalReplay(t *testing.T
 	if terminalCalls != 1 {
 		t.Fatalf("non-conflict accepted create attempts=%d want no logical replay", terminalCalls)
 	}
-	if _, ok := findTextIndex(col.meta.TextIndexes, def.Name); ok {
+	if _, ok := findTextIndex(col.currentMeta().TextIndexes, def.Name); ok {
 		t.Fatalf("non-conflict accepted error unexpectedly recreated %q", def.Name)
 	}
 }

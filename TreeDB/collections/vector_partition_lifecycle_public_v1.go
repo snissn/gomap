@@ -273,10 +273,10 @@ func (c *Collection) PreparedVectorPartitionScopedManifestUnderStorageBarrierWit
 		if err != nil {
 			return err
 		}
-		if c.meta.Options.ColumnStore == nil || c.meta.Options.ColumnStore.AssetManager == nil {
+		if c.currentMeta().Options.ColumnStore == nil || c.currentMeta().Options.ColumnStore.AssetManager == nil {
 			return fmt.Errorf("%w: missing local asset manager", ErrVectorPartitionManifestInvalid)
 		}
-		return verifyVectorPartitionAssetsWithContextV1(ctx, c.db.ColumnAssetRootDir(), c.meta.Options.ColumnStore.AssetManager.Namespace, assets)
+		return verifyVectorPartitionAssetsWithContextV1(ctx, c.db.ColumnAssetRootDir(), c.currentMeta().Options.ColumnStore.AssetManager.Namespace, assets)
 	}()
 	if err != nil {
 		return zeroManifest, zeroScope, err
@@ -921,7 +921,7 @@ func (c *Collection) vectorPartitionReachabilityRefsV1(releaseReclaimIDs map[str
 				}
 			} else if state.Manifest.isPagedRootV2() {
 				namespace := ""
-				if cfg := c.meta.Options.ColumnStore; cfg != nil && cfg.AssetManager != nil {
+				if cfg := c.currentMeta().Options.ColumnStore; cfg != nil && cfg.AssetManager != nil {
 					namespace = cfg.AssetManager.Namespace
 				}
 				if err := walkVectorPartitionManifestAssetsV2(context.Background(), c.db.ColumnAssetRootDir(), namespace, *state.Manifest, func(a VectorPartitionAssetV1) error {

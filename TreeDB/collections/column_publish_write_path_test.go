@@ -1178,12 +1178,12 @@ func TestColumnStoreAssignedForegroundIntentDoesNotBypassRelaxedDurabilityGateM1
 	if lsn == 0 || intent.AssignedLSN() != lsn || replay || replayLSN != 0 {
 		t.Fatalf("assigned foreground intent lsn=%d assigned=%d replay=(%d,%t)", lsn, intent.AssignedLSN(), replayLSN, replay)
 	}
-	if err := col.requireColumnStoreCommandWAL(col.meta, intent); !errors.Is(err, backenddb.ErrCommandWALRejected) ||
+	if err := col.requireColumnStoreCommandWAL(col.currentMeta(), intent); !errors.Is(err, backenddb.ErrCommandWALRejected) ||
 		!strings.Contains(err.Error(), "relaxed durability modes are unsupported") ||
 		!strings.Contains(err.Error(), "command_wal=true") {
 		t.Fatalf("assigned foreground relaxed intent error=%v, want ErrCommandWALRejected with relaxed durability diagnostics", err)
 	}
-	if err := col.requireColumnStoreCommandWAL(col.meta, nil); !errors.Is(err, backenddb.ErrCommandWALRejected) ||
+	if err := col.requireColumnStoreCommandWAL(col.currentMeta(), nil); !errors.Is(err, backenddb.ErrCommandWALRejected) ||
 		!strings.Contains(err.Error(), "relaxed durability modes are unsupported") ||
 		!strings.Contains(err.Error(), "command_wal=true") {
 		t.Fatalf("nil relaxed intent error=%v, want ErrCommandWALRejected with relaxed durability diagnostics", err)
@@ -1357,7 +1357,7 @@ func TestColumnStorePublishRejectsMissingCommandWALIntentM10B(t *testing.T) {
 	mgr := NewCollectionManager(d)
 	col := openColumnStoreCollectionM10B(t, d, mgr)
 	input := columnWritePublishInput{
-		meta:      col.meta,
+		meta:      col.currentMeta(),
 		operation: ColumnPublishOperationInsert,
 	}
 	if _, _, _, _, err := col.publishRootDeltaGroupMaybeColumn(nil, input); !errors.Is(err, backenddb.ErrCommandWALContextMissingFrame) {
@@ -2421,7 +2421,7 @@ func assertColumnManifestStateM10B(t testing.TB, col *Collection, generation, ap
 	} else {
 		mgr = NewCollectionManager(col.db)
 	}
-	reopened, err := mgr.OpenCollection(col.meta.Name)
+	reopened, err := mgr.OpenCollection(col.collectionName())
 	if err != nil {
 		t.Fatalf("OpenCollection fresh: %v", err)
 	}
@@ -2585,7 +2585,7 @@ func installSyntheticNonJSONColumnStoreCatalogM12C(t testing.TB, d *backenddb.DB
 	// This is intentionally a handle-local catalog install: the test exercises
 	// the public write preflight for a BSON column-enabled collection with real
 	// existing rows, not catalog metadata publication.
-	col.meta = normalized
+	col.setMeta(normalized)
 	col.rememberCatalogAtSystemRoot(systemRoot, cloneCatalogWithRootUpdates(catalog, normalized, nil, nil))
 }
 

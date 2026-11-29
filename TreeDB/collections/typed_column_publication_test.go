@@ -2267,7 +2267,7 @@ func publishTypedColumnMultipartPartRef1787(t testing.TB, d *backenddb.DB, col *
 		t.Fatalf("publish rootIDs=%v want one non-zero root", rootIDs)
 	}
 	nextCatalog := cloneCatalogWithRootUpdates(state.catalog, updatedMeta, []string{state.rootName}, rootIDs)
-	col.meta = updatedMeta
+	col.setMeta(updatedMeta)
 	col.rememberCatalogAtSystemRoot(newSystemRoot, nextCatalog)
 	col.noteWriteDomainCatalog(newSystemRoot, nextCatalog)
 	return extraRef

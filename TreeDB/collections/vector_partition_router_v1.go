@@ -391,7 +391,7 @@ func (c *Collection) buildAndPublishVectorPartitionRouterForGraphVariantV1(ctx c
 	}
 	status.BuildNanos = elapsedNanosVPR(started)
 
-	cfg := c.meta.Options.ColumnStore
+	cfg := c.currentMeta().Options.ColumnStore
 	if cfg == nil || cfg.AssetManager == nil {
 		return fail(errors.New("collections: vector partition router requires column asset storage"))
 	}
@@ -516,7 +516,7 @@ func (c *Collection) buildAndPublishVectorPartitionRouterForGraphVariantV1(ctx c
 }
 
 func (c *Collection) vectorPartitionRouterDefinitionV1(index string) (VectorIndexDefinition, error) {
-	for _, candidate := range c.meta.VectorIndexes {
+	for _, candidate := range c.currentMeta().VectorIndexes {
 		if candidate.Name == index {
 			return candidate, nil
 		}

@@ -46,7 +46,7 @@ func (c *Collection) CompactStorage(ctx context.Context, opts CompactStorageOpti
 		return stats, err
 	}
 	stats.RootOverlays = map[string]CollectionRootOverlayCompactionStats{
-		c.meta.Name: rootResult.stats,
+		c.currentMeta().Name: rootResult.stats,
 	}
 	if err := checkpointCollectionCompactStorageFoldedRoots(c.db, rootResult); err != nil {
 		return stats, err

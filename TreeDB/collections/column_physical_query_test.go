@@ -402,11 +402,11 @@ func TestColumnPhysicalQueryKeepsInsertOnlyMultiGenerationOnDirectPathM13C(t *te
 		_ = d.Close()
 		t.Fatalf("InsertBatch e2: %v", err)
 	}
-	if got := col.meta.Options.ColumnStore.ActiveManifest.Generation; got <= 1 {
+	if got := col.currentMeta().Options.ColumnStore.ActiveManifest.Generation; got <= 1 {
 		_ = d.Close()
 		t.Fatalf("manifest generation=%d want > 1", got)
 	}
-	if got := col.meta.Options.ColumnStore.PhysicalMutationParts; got != 0 {
+	if got := col.currentMeta().Options.ColumnStore.PhysicalMutationParts; got != 0 {
 		_ = d.Close()
 		t.Fatalf("physical mutation parts=%d want 0", got)
 	}

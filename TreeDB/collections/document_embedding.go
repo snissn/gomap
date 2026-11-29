@@ -26,7 +26,7 @@ func (c *Collection) EmbedForIngest(ctx context.Context, vectorIndexName string,
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	def, ok := findVectorIndex(c.meta.VectorIndexes, vectorIndexName)
+	def, ok := findVectorIndex(c.currentMeta().VectorIndexes, vectorIndexName)
 	if !ok {
 		return nil, fmt.Errorf("collections: ingest embed into %q: %w", vectorIndexName, ErrIndexNotFound)
 	}
@@ -66,7 +66,7 @@ func (c *Collection) ValidateEmbedderForVectorIndex(vectorIndexName string, emb 
 	if err := embedding.ValidateEmbedder(emb); err != nil {
 		return fmt.Errorf("collections: validate embedder for %q: %w", vectorIndexName, err)
 	}
-	def, ok := findVectorIndex(c.meta.VectorIndexes, vectorIndexName)
+	def, ok := findVectorIndex(c.currentMeta().VectorIndexes, vectorIndexName)
 	if !ok {
 		return fmt.Errorf("collections: validate embedder for %q: %w", vectorIndexName, ErrIndexNotFound)
 	}
@@ -103,7 +103,7 @@ func (c *Collection) EmbedderForIngestLocked(ctx context.Context, vectorIndexNam
 	if c.db == nil {
 		return nil, nil, errCollectionDBNil
 	}
-	def, ok := findVectorIndex(c.meta.VectorIndexes, vectorIndexName)
+	def, ok := findVectorIndex(c.currentMeta().VectorIndexes, vectorIndexName)
 	if !ok {
 		return nil, nil, fmt.Errorf("collections: ingest embed into %q: %w", vectorIndexName, ErrIndexNotFound)
 	}

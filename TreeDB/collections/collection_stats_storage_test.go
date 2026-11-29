@@ -165,7 +165,7 @@ func BenchmarkCollectionStatsStorage(b *testing.B) {
 				b.Fatal(err)
 			}
 			warm, err := manager.OpenCollection("stats")
-			if err != nil || warm.nativeJSON == nil || len(warm.meta.Indexes) != 0 || warm.meta.Options.DocumentFormat != DocumentFormatBSON {
+			if err != nil || warm.nativeJSON == nil || len(warm.currentMeta().Indexes) != 0 || warm.currentMeta().Options.DocumentFormat != DocumentFormatBSON {
 				b.Fatalf("ordinary BSON native open: %v", err)
 			}
 			b.ReportAllocs()

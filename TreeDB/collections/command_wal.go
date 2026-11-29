@@ -62,7 +62,7 @@ func (c *Collection) newCollectionInsertCommandWALIntent(docs []commitlog.Collec
 	if c == nil {
 		return replay, nil
 	}
-	return c.newCollectionInsertCommandWALIntentForMeta(c.meta, docs, replay, projection)
+	return c.newCollectionInsertCommandWALIntentForMeta(c.currentMeta(), docs, replay, projection)
 }
 
 const (
@@ -187,7 +187,7 @@ func (c *Collection) newCollectionDeleteCommandWALIntent(ids [][]byte, replay *b
 	if c == nil || c.db == nil || !c.db.CommandWALEnabled() {
 		return nil, nil
 	}
-	payload, err := commitlog.EncodeCollectionDeleteBatchByIDPayload(c.meta.Name, ids)
+	payload, err := commitlog.EncodeCollectionDeleteBatchByIDPayload(c.currentMeta().Name, ids)
 	if err != nil {
 		return nil, err
 	}
@@ -211,13 +211,13 @@ func (c *Collection) newCollectionReplaceSourceCommandWALIntent(deleteIDs [][]by
 	var err error
 	if projection != nil && len(docs) != 0 {
 		var typed commitlog.CollectionTypedBatchPayload
-		typed, err = typedCommandPayload(c.meta, docs, projection)
+		typed, err = typedCommandPayload(c.currentMeta(), docs, projection)
 		if err == nil {
 			payload, err = commitlog.EncodeCollectionTypedSourcePayload(deleteIDs, typed)
 		}
 		format = commitlog.PayloadFormatCollectionTypedSourceByIDV1
 	} else {
-		payload, err = commitlog.EncodeCollectionReplaceSourceByIDPayload(c.meta.Name, deleteIDs, docs)
+		payload, err = commitlog.EncodeCollectionReplaceSourceByIDPayload(c.currentMeta().Name, deleteIDs, docs)
 	}
 	if err != nil {
 		return nil, err
@@ -237,7 +237,7 @@ func (c *Collection) newCollectionUpdateCommandWALIntent(docs []commitlog.Collec
 	if c == nil || c.db == nil || !c.db.CommandWALEnabled() {
 		return nil, nil
 	}
-	payload, err := commitlog.EncodeCollectionUpdateBatchByIDPayload(c.meta.Name, docs)
+	payload, err := commitlog.EncodeCollectionUpdateBatchByIDPayload(c.currentMeta().Name, docs)
 	if err != nil {
 		return nil, err
 	}
@@ -271,7 +271,7 @@ func (c *Collection) newCollectionRebuildVectorIndexCommandWALIntent(indexName s
 	if c == nil || c.db == nil || !c.db.CommandWALEnabled() {
 		return nil, nil
 	}
-	payload, err := commitlog.EncodeCollectionRebuildVectorIndexPayload(c.meta.Name, indexName)
+	payload, err := commitlog.EncodeCollectionRebuildVectorIndexPayload(c.currentMeta().Name, indexName)
 	if err != nil {
 		return nil, err
 	}
@@ -291,7 +291,7 @@ func (c *Collection) newCollectionRewriteTextIndexCommandWALIntent(indexName str
 		return nil, nil
 	}
 	payload, err := commitlog.EncodeCollectionRewriteTextIndexPayload(commitlog.CollectionRewriteTextIndexPayload{
-		Collection:             c.meta.Name,
+		Collection:             c.currentMeta().Name,
 		IndexName:              indexName,
 		TargetPostingsPerBlock: opts.TargetPostingsPerBlock,
 		Force:                  opts.Force,
@@ -315,7 +315,7 @@ func (c *Collection) newCollectionPersistPartitionLiveCommandWALIntent(indexName
 	if c == nil || c.db == nil || !c.db.CommandWALEnabled() {
 		return nil, nil
 	}
-	payload, err := commitlog.EncodeCollectionRebuildVectorIndexPayload(c.meta.Name, indexName)
+	payload, err := commitlog.EncodeCollectionRebuildVectorIndexPayload(c.currentMeta().Name, indexName)
 	if err != nil {
 		return nil, err
 	}
@@ -640,7 +640,7 @@ func replayCollectionInsertBatchByIDCommandWAL(db *backenddb.DB, env commitlog.C
 				return err
 			}
 		}
-		projection, ids, docs, err := typedProjectionFromPayload(collection.meta, payload)
+		projection, ids, docs, err := typedProjectionFromPayload(collection.currentMeta(), payload)
 		if err != nil {
 			return err
 		}
@@ -728,7 +728,7 @@ func replayCollectionReplaceSourceByIDCommandWAL(db *backenddb.DB, env commitlog
 		if err != nil {
 			return err
 		}
-		projection, ids, retained, err := typedProjectionFromPayload(collection.meta, payload.Inserted)
+		projection, ids, retained, err := typedProjectionFromPayload(collection.currentMeta(), payload.Inserted)
 		if err != nil {
 			return err
 		}
@@ -813,7 +813,7 @@ func replayCollectionUpdateBatchByIDCommandWAL(db *backenddb.DB, env commitlog.C
 		if err != nil {
 			return err
 		}
-		projection, ids, retained, err := typedProjectionFromPayload(collection.meta, payload)
+		projection, ids, retained, err := typedProjectionFromPayload(collection.currentMeta(), payload)
 		if err != nil {
 			return err
 		}
@@ -887,8 +887,8 @@ func replayCollectionRebuildVectorIndexCommandWAL(db *backenddb.DB, env commitlo
 	if err != nil {
 		return err
 	}
-	if nativeSourceImportMetaV2(collection.meta) && collection.meta.Options.ColumnStore.ActiveManifest != nil {
-		return replayNativeVectorGraph(db, env, intent, collection.meta, payload.IndexName)
+	if meta := collection.currentMeta(); nativeSourceImportMetaV2(meta) && meta.Options.ColumnStore.ActiveManifest != nil {
+		return replayNativeVectorGraph(db, env, intent, meta, payload.IndexName)
 	}
 	_, err = collection.rebuildVectorIndexWithCommandWALIntent(payload.IndexName, intent)
 	return err
@@ -978,7 +978,7 @@ func templateV1ReplayStoredDocumentEncoder(collection *Collection) *TemplateV1En
 	if collection == nil {
 		return nil
 	}
-	if normalizedDocumentFormat(collection.meta.Options.DocumentFormat) != DocumentFormatTemplateV1 {
+	if normalizedDocumentFormat(collection.currentMeta().Options.DocumentFormat) != DocumentFormatTemplateV1 {
 		return nil
 	}
 	var learned [32]byte

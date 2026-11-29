@@ -87,7 +87,7 @@ func TestPreparedVectorPartitionScopedManifestVerifiesHostedBytesV1(t *testing.T
 		t.Fatal(err)
 	}
 	refs, resources, err := AppendColumnPhysicalAssetsWithStableResources(
-		database.ColumnAssetRootDir(), *collection.meta.Options.ColumnStore, 9711,
+		database.ColumnAssetRootDir(), *collection.currentMeta().Options.ColumnStore, 9711,
 		[]StableColumnPhysicalAssetAppend{
 			{Payload: []byte("partition-0"), Kind: ColumnAssetKindTCS1PartImage, Generation: ready.Generation, PartID: 1},
 			{Payload: []byte("partition-1"), Kind: ColumnAssetKindTCS1PartImage, Generation: ready.Generation, PartID: 2},

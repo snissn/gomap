@@ -186,10 +186,10 @@ func (owner *CommandWALAdmittedCollection) PreflightCommandWALMutation(operation
 		return err
 	}
 	c := owner.collection
-	if err := c.requireColumnStoreCommandWAL(c.meta, nil); err != nil {
+	if err := c.requireColumnStoreCommandWAL(c.currentMeta(), nil); err != nil {
 		return err
 	}
-	return requireColumnStoreWriteOperationSupported(c.meta, operation)
+	return requireColumnStoreWriteOperationSupported(c.currentMeta(), operation)
 }
 func (owner *CommandWALAdmittedCollection) PreflightInsertBatchConflicts(ids, documents [][]byte, trusted bool) error {
 	if err := owner.validate(); err != nil {
@@ -258,7 +258,7 @@ func (owner *CommandWALAdmittedCollection) replaceBatch(ids, documents [][]byte,
 	var items []UpdateBatchItem
 	var err error
 	if p := colocatedVectorMutationAdmissionV1(owner.admission); p != nil {
-		items, err = colocatedVectorMutationUpdateItemsV1(c.meta, p.wal, ids, documents)
+		items, err = colocatedVectorMutationUpdateItemsV1(c.currentMeta(), p.wal, ids, documents)
 	} else {
 		items, err = replaceBatchUpdateItems(ids, documents)
 	}
@@ -269,10 +269,10 @@ func (owner *CommandWALAdmittedCollection) replaceBatch(ids, documents [][]byte,
 	if err != nil {
 		return nil, err
 	}
-	if err := c.requireColumnStoreCommandWAL(c.meta, intent); err != nil {
+	if err := c.requireColumnStoreCommandWAL(c.currentMeta(), intent); err != nil {
 		return nil, err
 	}
-	if err := requireColumnStoreWriteOperationSupported(c.meta, ColumnPublishOperationUpdate); err != nil {
+	if err := requireColumnStoreWriteOperationSupported(c.currentMeta(), ColumnPublishOperationUpdate); err != nil {
 		return nil, err
 	}
 	results, batched, err := c.updateBatchOwnedItemsWithCommandWALIntent(owned, updateBatchModeAny, intent, owner.admission)

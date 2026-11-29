@@ -1213,7 +1213,7 @@ func templateV1EncoderScopeForCollection(collection *Collection) templateV1Encod
 	if collection.nativeJSON != nil {
 		database = collection.nativeJSON.db
 	}
-	return templateV1EncoderScope{db: database, collection: collection.meta.Name}
+	return templateV1EncoderScope{db: database, collection: collection.collectionName()}
 }
 
 func (e *TemplateV1Encoder) encodeStoredDocumentWithLearnedTemplates(root []byte, state *templateV1BuildState) ([]byte, bool, error) {

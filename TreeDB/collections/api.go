@@ -460,7 +460,7 @@ type Collection struct {
 	writeDomain                *collectionWriteDomain
 	commandWALRawPublishLocked bool
 	name                       string
-	meta                       CollectionMeta
+	meta                       atomic.Pointer[CollectionMeta]
 	catalogMu                  sync.RWMutex
 	catalogCommitSeq           uint64
 	catalogSystemRoot          uint64
@@ -3642,7 +3642,9 @@ func collectionForWriteDomainPublication(db *backenddb.DB, domain *collectionWri
 	domain.mu.RLock()
 	meta := domain.meta
 	domain.mu.RUnlock()
-	return &Collection{db: db, writeDomain: domain, name: meta.Name, meta: meta}
+	col := &Collection{db: db, writeDomain: domain, name: meta.Name}
+	col.setMeta(meta)
+	return col
 }
 
 func flushCollectionWriteDomain(db *backenddb.DB, domain *collectionWriteDomain) error {
@@ -4257,7 +4259,7 @@ func (m *CollectionManager) openCollectionWithCommandWALIntent(name string, comm
 			return nil, backenddb.ErrClosed
 		}
 		if !coveredCommandWALIntent {
-			if err := validateColumnStoreProfileSupportForDB(m.db, collection.meta.Options.ColumnStore, "open"); err != nil {
+			if err := validateColumnStoreProfileSupportForDB(m.db, collection.currentMeta().Options.ColumnStore, "open"); err != nil {
 				return nil, err
 			}
 		}
@@ -4296,10 +4298,10 @@ func (m *CollectionManager) openCollectionWithCommandWALIntent(name string, comm
 		manager:     m,
 		writeDomain: m.writeDomainForCollection(catalog.meta.Name),
 		name:        catalog.meta.Name,
-		// Collection catalogs are immutable once loaded; public Meta returns a
-		// defensive copy, so handles can keep the catalog meta value directly.
-		meta: catalog.meta,
 	}
+	// Collection catalogs are immutable once loaded; public Meta returns a
+	// defensive copy, so handles can point at the catalog meta directly.
+	collection.setMetaPtr(&catalog.meta)
 	if collection.writeDomain == nil {
 		return nil, backenddb.ErrClosed
 	}
@@ -4380,10 +4382,10 @@ func (m *CollectionManager) openCollectionFromWriteDomainCache(name string) (*Co
 		manager:     m,
 		writeDomain: domain,
 		name:        catalog.meta.Name,
-		// Collection catalogs are immutable once loaded; public Meta returns a
-		// defensive copy, so handles can keep the catalog meta value directly.
-		meta: catalog.meta,
 	}
+	// Collection catalogs are immutable once loaded; public Meta returns a
+	// defensive copy, so handles can point at the catalog meta directly.
+	collection.setMetaPtr(&catalog.meta)
 	collection.rememberCatalogAtSystemRoot(state.SystemRootPageID, catalog)
 	return collection, true
 }
@@ -4477,11 +4479,65 @@ func listCollectionMetasBounded(it collectionMetaIterator, prefix []byte, maxCol
 	return out, false, nil
 }
 
+var emptyCollectionMeta CollectionMeta
+
+func collectionMetaSameShallow(a, b CollectionMeta) bool {
+	return a.Name == b.Name &&
+		a.Options == b.Options &&
+		len(a.Indexes) == len(b.Indexes) && unsafe.SliceData(a.Indexes) == unsafe.SliceData(b.Indexes) &&
+		len(a.VectorIndexes) == len(b.VectorIndexes) && unsafe.SliceData(a.VectorIndexes) == unsafe.SliceData(b.VectorIndexes) &&
+		len(a.TextIndexes) == len(b.TextIndexes) && unsafe.SliceData(a.TextIndexes) == unsafe.SliceData(b.TextIndexes)
+}
+
+func (c *Collection) loadMetaPtr() *CollectionMeta {
+	if c == nil {
+		return &emptyCollectionMeta
+	}
+	if meta := c.meta.Load(); meta != nil {
+		return meta
+	}
+	return &emptyCollectionMeta
+}
+
+func (c *Collection) currentMeta() CollectionMeta {
+	if c == nil {
+		return CollectionMeta{}
+	}
+	if meta := c.meta.Load(); meta != nil {
+		return *meta
+	}
+	return CollectionMeta{}
+}
+
+func (c *Collection) setMeta(meta CollectionMeta) {
+	if c == nil {
+		return
+	}
+	if cur := c.meta.Load(); cur != nil && collectionMetaSameShallow(*cur, meta) {
+		return
+	}
+	stored := meta
+	c.meta.Store(&stored)
+}
+
+func (c *Collection) setMetaPtr(meta *CollectionMeta) {
+	if c == nil || meta == nil {
+		return
+	}
+	if cur := c.meta.Load(); cur != nil && (cur == meta || collectionMetaSameShallow(*cur, *meta)) {
+		return
+	}
+	c.meta.Store(meta)
+}
+
 func (c *Collection) Name() string {
 	if c == nil {
 		return ""
 	}
-	return c.meta.Name
+	if c.name != "" {
+		return c.name
+	}
+	return c.currentMeta().Name
 }
 
 // metadataForIngress reads immutable schema metadata before execution admission.
@@ -4497,7 +4553,7 @@ func (c *Collection) metadataForIngress() CollectionMeta {
 	if catalog != nil {
 		return catalog.meta
 	}
-	return c.meta
+	return c.currentMeta()
 }
 
 func (c *Collection) Meta() CollectionMeta {
@@ -4507,7 +4563,7 @@ func (c *Collection) Meta() CollectionMeta {
 	if c.nativeJSON != nil {
 		return c.nativeMetaCopy()
 	}
-	return *c.meta.copy()
+	return *c.loadMetaPtr().copy()
 }
 
 // MetaView returns the collection metadata without deep-copying slice fields.
@@ -4521,7 +4577,7 @@ func (c *Collection) MetaView() CollectionMeta {
 	if c.nativeJSON != nil {
 		return c.nativeMetaCopy()
 	}
-	return c.meta
+	return c.currentMeta()
 }
 
 // Native handles have no mutable catalog facade. Both metadata APIs return an
@@ -4529,9 +4585,9 @@ func (c *Collection) MetaView() CollectionMeta {
 // lend a schema slice whose owner has already retired. Their no-error API keeps
 // the opening owned-copy fallback when a new capture is unavailable.
 func (c *Collection) nativeMetaCopy() CollectionMeta {
-	read, err := c.nativeJSON.captureCatalog(c.meta.Name)
+	read, err := c.nativeJSON.captureCatalog(c.collectionName())
 	if err != nil {
-		return *c.meta.copy()
+		return *c.loadMetaPtr().copy()
 	}
 	meta := read.collection.schema.meta.copy()
 	_ = read.Close()
@@ -4541,7 +4597,7 @@ func (c *Collection) nativeMetaCopy() CollectionMeta {
 func (c *Collection) withBorrowedNativeMetaView(cut backenddb.NativeSemanticBorrowedCut, fn func(meta *CollectionMeta)) bool {
 	defer cut.Release()
 	if engine, ok := cut.State().(*nativeEngineVersion); ok && engine != nil && engine.inventory == nil {
-		if colState, found := engine.names.Get(c.meta.Name); found && colState != nil && colState.schema != nil && colState.schema.meta != nil {
+		if colState, found := engine.names.Get(c.collectionName()); found && colState != nil && colState.schema != nil && colState.schema.meta != nil {
 			fn(colState.schema.meta)
 			return true
 		}
@@ -4558,6 +4614,7 @@ func (c *Collection) WithMetaView(fn func(meta *CollectionMeta)) {
 		return
 	}
 	if c.nativeJSON != nil {
+		name := c.collectionName()
 		if c.nativeJSON.db != nil {
 			if cut, err := c.nativeJSON.db.BorrowNativeSemanticCut(); err == nil {
 				if c.withBorrowedNativeMetaView(cut, fn) {
@@ -4569,7 +4626,7 @@ func (c *Collection) WithMetaView(fn func(meta *CollectionMeta)) {
 					if !ok || engine == nil || engine.inventory != nil {
 						return false
 					}
-					colState, ok := engine.names.Get(c.meta.Name)
+					colState, ok := engine.names.Get(name)
 					if !ok || colState == nil || colState.schema == nil || colState.schema.meta == nil {
 						return false
 					}
@@ -4581,18 +4638,16 @@ func (c *Collection) WithMetaView(fn func(meta *CollectionMeta)) {
 				}
 			}
 		}
-		if read, err := c.nativeJSON.captureCatalog(c.meta.Name); err == nil {
+		if read, err := c.nativeJSON.captureCatalog(name); err == nil {
 			fn(read.collection.schema.meta)
 			_ = read.Close()
 			return
 		}
-		meta := c.meta.copy()
+		meta := c.loadMetaPtr().copy()
 		fn(meta)
 		return
 	}
-	c.catalogMu.RLock()
-	fn(&c.meta)
-	c.catalogMu.RUnlock()
+	fn(c.loadMetaPtr())
 }
 
 // SameCachedCatalog reports whether both handles are cached against the same
@@ -4642,7 +4697,7 @@ func (c *Collection) cachedCatalogIdentity() (name string, systemRoot, commitSeq
 	}
 	c.catalogMu.RLock()
 	defer c.catalogMu.RUnlock()
-	return c.meta.Name, c.catalogSystemRoot, c.catalogCommitSeq
+	return c.currentMeta().Name, c.catalogSystemRoot, c.catalogCommitSeq
 }
 
 // CreateIndex creates and backfills one secondary index as a schema barrier.
@@ -4699,7 +4754,7 @@ func (c *Collection) createIndexOnceSchemaLocked(def IndexDefinition) (*Collecti
 	if snap == nil {
 		return nil, backenddb.ErrClosed
 	}
-	catalog, err := loadCollectionCatalog(snap, c.meta.Name)
+	catalog, err := loadCollectionCatalog(snap, c.currentMeta().Name)
 	if err != nil {
 		_ = snap.Close()
 		return nil, err
@@ -4714,7 +4769,7 @@ func (c *Collection) createIndexOnceSchemaLocked(def IndexDefinition) (*Collecti
 	}
 
 	baseMeta := catalog.meta
-	c.meta = baseMeta
+	c.setMeta(baseMeta)
 	baseOptions, err := collectionPlannerOptionsForDB(c.db, baseMeta)
 	if err != nil {
 		_ = snap.Close()
@@ -4788,7 +4843,7 @@ func (c *Collection) createIndexOnceSchemaLocked(def IndexDefinition) (*Collecti
 	if len(rootIDs) != len(plan.rootNames) {
 		return nil, unexpectedOrderedRootCountError(newMeta.Name, len(plan.rootNames), len(rootIDs))
 	}
-	c.meta = newMeta
+	c.setMeta(newMeta)
 	nextCatalog := cloneCatalogAfterSchemaChange(catalog, newMeta, plan.rootNames, rootIDs)
 	c.rememberCatalogAtSystemRoot(newSystemRoot, nextCatalog)
 	c.noteWriteDomainCatalog(newSystemRoot, nextCatalog)
@@ -4850,7 +4905,7 @@ func (c *Collection) createVectorIndexSchemaLocked(def VectorIndexDefinition) (*
 		return nil, err
 	}
 	def = normalized
-	if _, err := normalizeCollectionMeta(CollectionMeta{Name: c.meta.Name, Options: c.meta.Options, VectorIndexes: []VectorIndexDefinition{def}}); err != nil {
+	if _, err := normalizeCollectionMeta(CollectionMeta{Name: c.currentMeta().Name, Options: c.currentMeta().Options, VectorIndexes: []VectorIndexDefinition{def}}); err != nil {
 		return nil, err
 	}
 	unlockAdmission := c.lockVectorIndexSynchronousPublicationAdmission()
@@ -4865,7 +4920,7 @@ func (c *Collection) createVectorIndexSchemaLocked(def VectorIndexDefinition) (*
 	if snap == nil {
 		return nil, backenddb.ErrClosed
 	}
-	catalog, err := loadCollectionCatalog(snap, c.meta.Name)
+	catalog, err := loadCollectionCatalog(snap, c.currentMeta().Name)
 	if err != nil {
 		_ = snap.Close()
 		return nil, err
@@ -4879,7 +4934,7 @@ func (c *Collection) createVectorIndexSchemaLocked(def VectorIndexDefinition) (*
 		return nil, err
 	}
 	baseMeta := catalog.meta
-	c.meta = baseMeta
+	c.setMeta(baseMeta)
 	primaryRootName := collectionPrimaryRootName(baseMeta.Name)
 	registerEmptyRuntime := catalog.rootID(primaryRootName) == 0 && len(catalog.overlayRootIDs(primaryRootName)) == 0
 	schemaGeneration := snapshotCommitSeq(snap) + 1
@@ -4906,7 +4961,7 @@ func (c *Collection) createVectorIndexSchemaLocked(def VectorIndexDefinition) (*
 	if err != nil {
 		return nil, err
 	}
-	c.meta = newMeta
+	c.setMeta(newMeta)
 	nextCatalog := cloneCatalogAfterSchemaChange(catalog, newMeta, nil, nil)
 	c.rememberCatalogAtSystemRoot(newSystemRoot, nextCatalog)
 	c.noteWriteDomainCatalog(newSystemRoot, nextCatalog)
@@ -4952,7 +5007,7 @@ func (c *Collection) DropVectorIndex(name string) (*CollectionMeta, error) {
 	if snap == nil {
 		return nil, backenddb.ErrClosed
 	}
-	catalog, err := loadCollectionCatalog(snap, c.meta.Name)
+	catalog, err := loadCollectionCatalog(snap, c.currentMeta().Name)
 	if err != nil {
 		_ = snap.Close()
 		return nil, err
@@ -4966,7 +5021,7 @@ func (c *Collection) DropVectorIndex(name string) (*CollectionMeta, error) {
 		return nil, err
 	}
 	baseMeta := catalog.meta
-	c.meta = baseMeta
+	c.setMeta(baseMeta)
 	_ = snap.Close()
 
 	nextIndexes := make([]VectorIndexDefinition, 0, len(baseMeta.VectorIndexes))
@@ -5006,7 +5061,7 @@ func (c *Collection) DropVectorIndex(name string) (*CollectionMeta, error) {
 	if err != nil {
 		return nil, err
 	}
-	c.meta = newMeta
+	c.setMeta(newMeta)
 	nextCatalog := cloneCatalogAfterSchemaChange(catalog, newMeta, clearedRootNames, []uint64{0})
 	c.rememberCatalogAtSystemRoot(newSystemRoot, nextCatalog)
 	c.noteWriteDomainCatalog(newSystemRoot, nextCatalog)
@@ -5070,7 +5125,7 @@ func (c *Collection) dropIndexes(names map[string]struct{}, all bool) (*Collecti
 	if snap == nil {
 		return nil, backenddb.ErrClosed
 	}
-	catalog, err := loadCollectionCatalog(snap, c.meta.Name)
+	catalog, err := loadCollectionCatalog(snap, c.currentMeta().Name)
 	if err != nil {
 		_ = snap.Close()
 		return nil, err
@@ -5084,7 +5139,7 @@ func (c *Collection) dropIndexes(names map[string]struct{}, all bool) (*Collecti
 		return nil, err
 	}
 	baseMeta := catalog.meta
-	c.meta = baseMeta
+	c.setMeta(baseMeta)
 	baseSystemRoot := snapshotSystemRoot(snap)
 	_ = snap.Close()
 
@@ -5108,7 +5163,7 @@ func (c *Collection) dropIndexes(names map[string]struct{}, all bool) (*Collecti
 		return nil, ErrIndexNotFound
 	}
 	if dropped == 0 {
-		c.meta = baseMeta
+		c.setMeta(baseMeta)
 		c.rememberCatalogAtSystemRoot(baseSystemRoot, catalog)
 		return baseMeta.copy(), nil
 	}
@@ -5136,7 +5191,7 @@ func (c *Collection) dropIndexes(names map[string]struct{}, all bool) (*Collecti
 	if err != nil {
 		return nil, err
 	}
-	c.meta = newMeta
+	c.setMeta(newMeta)
 	clearedRootIDs := make([]uint64, len(clearedRootNames))
 	nextCatalog := cloneCatalogAfterSchemaChange(catalog, newMeta, clearedRootNames, clearedRootIDs)
 	c.rememberCatalogAtSystemRoot(newSystemRoot, nextCatalog)
@@ -5341,7 +5396,7 @@ func (c *Collection) compactRootOverlaysLocked(ctx context.Context) (collectionR
 		return result, unexpectedOrderedRootCountError(catalog.meta.Name, len(rootNames), len(rootIDs))
 	}
 	nextCatalog := cloneCatalogWithRootUpdates(catalog, catalog.meta, rootNames, rootIDs)
-	c.meta = catalog.meta
+	c.setMeta(catalog.meta)
 	c.rememberCatalogAtSystemRoot(newSystemRoot, nextCatalog)
 	c.noteWriteDomainCatalog(newSystemRoot, nextCatalog)
 	result.rootIDs = appendCollectionCompactStorageProtectedRootIDs(result.rootIDs, rootIDs)
@@ -5353,10 +5408,10 @@ func (c *Collection) insertOneNoIndexBuffered(id, document []byte, admission *co
 	if len(id) == 0 {
 		return nil, errors.New("collections: document id cannot be empty")
 	}
-	if err := c.requireColumnStoreCommandWAL(c.meta, nil); err != nil {
+	if err := c.requireColumnStoreCommandWAL(c.currentMeta(), nil); err != nil {
 		return nil, err
 	}
-	if err := requireColumnStoreWriteOperationSupported(c.meta, ColumnPublishOperationInsert); err != nil {
+	if err := requireColumnStoreWriteOperationSupported(c.currentMeta(), ColumnPublishOperationInsert); err != nil {
 		return nil, err
 	}
 	domain := c.writeDomain
@@ -5374,7 +5429,7 @@ func (c *Collection) insertOneNoIndexBuffered(id, document []byte, admission *co
 		domain.mu.Unlock()
 		return nil, errCollectionNotFound
 	}
-	c.meta = catalog.meta
+	c.setMeta(catalog.meta)
 	if err := c.requireColumnStoreCommandWAL(catalog.meta, nil); err != nil {
 		domain.mu.Unlock()
 		return nil, err
@@ -5511,7 +5566,7 @@ func (c *Collection) hasBufferedNoIndexBSONPrimaryOverlayOrRootRuns() bool {
 	if domain.count == 0 || len(domain.meta.Indexes) != 0 {
 		return false
 	}
-	collectionName := bufferedDomainCollectionName(domain, c.meta.Name)
+	collectionName := bufferedDomainCollectionName(domain, c.currentMeta().Name)
 	if collectionName == "" {
 		return false
 	}
@@ -5636,7 +5691,7 @@ func (c *Collection) bufferNoIndexInsertBatch(
 	default:
 		return nil, false, nil
 	}
-	c.meta = currentCatalog.meta
+	c.setMeta(currentCatalog.meta)
 	if domain.table == nil {
 		domain.table = newCollectionRunTable(0)
 	}
@@ -5733,7 +5788,7 @@ func (c *Collection) ensureWriteDomainLocked(domain *collectionWriteDomain) (*co
 		}
 		return catalog, options, len(catalog.meta.Indexes) > 0, nil
 	}
-	name := c.meta.Name
+	name := c.currentMeta().Name
 	if domain.meta.Name != "" {
 		name = domain.meta.Name
 	}
@@ -5859,7 +5914,7 @@ func (c *Collection) revalidateBufferedWriteDomainAtSnapshotLocked(domain *colle
 	domain.publishCatalogCacheLocked()
 	domain.primaryRoot = catalog.rootID(primaryRootName)
 	domain.storagePolicy = options.dataStoragePolicy
-	c.meta = catalog.meta
+	c.setMeta(catalog.meta)
 	c.rememberCatalogAtSystemRoot(currentSystemRoot, catalog)
 	return catalog, nil
 }
@@ -6047,7 +6102,7 @@ func (c *Collection) flushBufferedNoIndexLocked(domain *collectionWriteDomain, r
 	if len(meta.Indexes) > 0 {
 		return errors.New("collections: buffered no-index writes cannot be flushed into indexed schema")
 	}
-	c.meta = meta
+	c.setMeta(meta)
 	rootName := collectionPrimaryRootName(meta.Name)
 	baseRoot := domain.primaryRoot
 	pin := c.db.AcquireSnapshot()
@@ -6135,7 +6190,7 @@ func (c *Collection) flushBufferedNoIndexLocked(domain *collectionWriteDomain, r
 	if commandWALApplied != 0 {
 		domain.clearPendingCommandWALThroughLocked(commandWALApplied)
 	}
-	c.meta = meta
+	c.setMeta(meta)
 	c.rememberCatalogAtSystemRoot(newSystemRoot, nextCatalog)
 	resetCollectionRunTable(table)
 	return nil
@@ -6476,7 +6531,7 @@ func (c *Collection) bufferIndexedInsertPlanLocked(snap *backenddb.Snapshot, cat
 	domain.writeGeneration++
 	domain.notePrimaryWriteKeysLocked(plan.resultIDs, domain.writeGeneration)
 	domain.observeIndexedStage(len(plan.resultIDs), stagedBytes, stagedRootRuns)
-	c.meta = catalog.meta
+	c.setMeta(catalog.meta)
 	if commandWALLSN != 0 {
 		if err := domain.recordPendingIndexedCommandWALLSNLocked(c.db, commandWALLSN); err != nil {
 			return 0, commandWALBufferedInsertCommitAmbiguous(err)
@@ -6538,7 +6593,7 @@ func (c *Collection) bufferDirectIndexedInsertPlanLocked(domain *collectionWrite
 		preAppendFreezeTables = detachMutableIndexedRunTablesLocked(domain)
 	}
 	var checkpoint bufferedIndexedCheckpoint
-	collectionMetaCheckpoint := c.meta
+	collectionMetaCheckpoint := c.currentMeta()
 	rollbackOnError := shouldAutoFlushAfterAdding
 	if shouldAutoFlushAfterAdding {
 		checkpoint = checkpointBufferedIndexedDomain(domain)
@@ -6609,7 +6664,7 @@ func (c *Collection) bufferDirectIndexedInsertPlanLocked(domain *collectionWrite
 		if err := applyDirectBufferedRootEntries(templateTable, direct.templateEntries); err != nil {
 			if rollbackOnError {
 				rollbackBufferedIndexedDomain(domain, checkpoint)
-				c.meta = collectionMetaCheckpoint
+				c.setMeta(collectionMetaCheckpoint)
 			}
 			return 0, err
 		}
@@ -6622,7 +6677,7 @@ func (c *Collection) bufferDirectIndexedInsertPlanLocked(domain *collectionWrite
 		if err := applyDirectBufferedRootEntries(indexStateTable, direct.indexStateEntries); err != nil {
 			if rollbackOnError {
 				rollbackBufferedIndexedDomain(domain, checkpoint)
-				c.meta = collectionMetaCheckpoint
+				c.setMeta(collectionMetaCheckpoint)
 			}
 			return 0, err
 		}
@@ -6634,7 +6689,7 @@ func (c *Collection) bufferDirectIndexedInsertPlanLocked(domain *collectionWrite
 	if err := applyDirectBufferedRootEntries(primaryTable, direct.primaryEntries); err != nil {
 		if rollbackOnError {
 			rollbackBufferedIndexedDomain(domain, checkpoint)
-			c.meta = collectionMetaCheckpoint
+			c.setMeta(collectionMetaCheckpoint)
 		}
 		return 0, err
 	}
@@ -6669,7 +6724,7 @@ func (c *Collection) bufferDirectIndexedInsertPlanLocked(domain *collectionWrite
 		}); err != nil {
 			if rollbackOnError {
 				rollbackBufferedIndexedDomain(domain, checkpoint)
-				c.meta = collectionMetaCheckpoint
+				c.setMeta(collectionMetaCheckpoint)
 			}
 			return 0, err
 		}
@@ -6682,7 +6737,7 @@ func (c *Collection) bufferDirectIndexedInsertPlanLocked(domain *collectionWrite
 		if err := applyDirectBufferedUniqueValuePrefixes(table, uniquePlan.prefixes); err != nil {
 			if rollbackOnError {
 				rollbackBufferedIndexedDomain(domain, checkpoint)
-				c.meta = collectionMetaCheckpoint
+				c.setMeta(collectionMetaCheckpoint)
 			}
 			return 0, err
 		}
@@ -6717,7 +6772,7 @@ func (c *Collection) bufferDirectIndexedInsertPlanLocked(domain *collectionWrite
 		rollbackGeneration = domain.writeGeneration
 	}
 	domain.observeIndexedStage(len(plan.resultIDs), direct.stagedBytes, actualRootRuns)
-	c.meta = catalog.meta
+	c.setMeta(catalog.meta)
 	if commandWALLSN != 0 {
 		if err := domain.recordPendingIndexedCommandWALLSNLocked(c.db, commandWALLSN); err != nil {
 			return 0, commandWALBufferedInsertCommitAmbiguous(err)
@@ -6731,7 +6786,7 @@ func (c *Collection) bufferDirectIndexedInsertPlanLocked(domain *collectionWrite
 	if err != nil {
 		if rollbackOnError {
 			rollbackBufferedIndexedDomain(domain, checkpoint)
-			c.meta = collectionMetaCheckpoint
+			c.setMeta(collectionMetaCheckpoint)
 		}
 		return 0, err
 	}
@@ -6741,7 +6796,7 @@ func (c *Collection) bufferDirectIndexedInsertPlanLocked(domain *collectionWrite
 		if err != nil {
 			if rollbackOnError {
 				rollbackBufferedIndexedDomain(domain, checkpoint)
-				c.meta = collectionMetaCheckpoint
+				c.setMeta(collectionMetaCheckpoint)
 			}
 			return flushElapsed, err
 		}
@@ -10304,7 +10359,7 @@ func (c *Collection) prepareIndexedAsyncPublishLocked(domain *collectionWriteDom
 	}
 	c.catalogMu.Unlock()
 	meta := catalog.meta
-	c.meta = meta
+	c.setMeta(meta)
 	pin := c.db.AcquireSnapshot()
 	if pin == nil {
 		return nil, backenddb.ErrClosed
@@ -11223,7 +11278,7 @@ func (c *Collection) completePreparedIndexedFlush(work *indexedFlushPublishWork,
 		retargetPendingIndexedRootBaseIDsLocked(domain, work.rootNames, work.rootBaseIDs, rootIDs)
 	}
 	rebuildBufferedPendingIndexesLocked(domain, work.meta.Name, preservePrimaryRunIndex)
-	c.meta = work.meta
+	c.setMeta(work.meta)
 	c.rememberCatalogAtSystemRoot(newSystemRoot, nextCatalog)
 	resetIndexedFlushUnits(oldPublishing)
 	if work.commandWALApplied != 0 {
@@ -11305,7 +11360,7 @@ func (c *Collection) flushBufferedIndexedLockedWithRawPublishState(domain *colle
 		return err
 	}
 	meta := catalog.meta
-	c.meta = meta
+	c.setMeta(meta)
 	pin := c.db.AcquireSnapshot()
 	if pin == nil {
 		return backenddb.ErrClosed
@@ -11575,7 +11630,7 @@ func (c *Collection) flushBufferedIndexedLockedWithRawPublishState(domain *colle
 		domain.clearPendingCommandWALThroughLocked(commandWALAppliedLSN)
 		domain.clearCommandWALCoordinatorOwnerIfNoPendingLocked()
 	}
-	c.meta = publishMeta
+	c.setMeta(publishMeta)
 	c.rememberCatalogAtSystemRoot(newSystemRoot, nextCatalog)
 	resetIndexedFlushUnits(oldUnits)
 	for _, runs := range oldRuns {
@@ -12069,12 +12124,12 @@ func (c *Collection) insertOneNoIndex(id, document []byte) ([]byte, error) {
 		_ = snap.Close()
 		return nil, err
 	}
-	c.meta = catalog.meta
-	if len(c.meta.Indexes) > 0 || len(c.meta.VectorIndexes) > 0 || len(c.meta.TextIndexes) > 0 {
+	c.setMeta(catalog.meta)
+	if len(c.currentMeta().Indexes) > 0 || len(c.currentMeta().VectorIndexes) > 0 || len(c.currentMeta().TextIndexes) > 0 {
 		_ = snap.Close()
 		return c.insertOneViaBatchSchemaLocked(id, document)
 	}
-	plannerOptions, err := collectionPlannerOptionsForDB(c.db, c.meta)
+	plannerOptions, err := collectionPlannerOptionsForDB(c.db, c.currentMeta())
 	if err != nil {
 		_ = snap.Close()
 		return nil, err
@@ -12087,7 +12142,7 @@ func (c *Collection) insertOneNoIndex(id, document []byte) ([]byte, error) {
 	baseSystemRoot := snapshotSystemRoot(snap)
 	baseCommitSeq := snapshotCommitSeq(snap)
 
-	rootName := collectionPrimaryRootName(c.meta.Name)
+	rootName := collectionPrimaryRootName(c.currentMeta().Name)
 	if entry, _, err := collectionGetEntryAtCatalogRoot(snap, catalog, rootName, id); err == nil {
 		if entry.Flags&node.FlagTombstone == 0 {
 			_ = snap.Close()
@@ -12106,7 +12161,7 @@ func (c *Collection) insertOneNoIndex(id, document []byte) ([]byte, error) {
 	table := newCollectionRunTable(1)
 	setCollectionRunValue(table, resultID, bytes.Clone(document))
 	table.Freeze()
-	publishTable, pointerized, err := pointerizeCollectionRunTableValuesForRoot(c.db, c.meta, rootName, table)
+	publishTable, pointerized, err := pointerizeCollectionRunTableValuesForRoot(c.db, c.currentMeta(), rootName, table)
 	if err != nil {
 		resetCollectionRunTable(table)
 		return nil, err
@@ -12131,9 +12186,9 @@ func (c *Collection) insertOneNoIndex(id, document []byte) ([]byte, error) {
 		return nil, err
 	}
 	if len(rootIDs) != 1 {
-		return nil, unexpectedOrderedRootCountError(c.meta.Name, 1, len(rootIDs))
+		return nil, unexpectedOrderedRootCountError(c.currentMeta().Name, 1, len(rootIDs))
 	}
-	c.rememberCatalogAtSystemRoot(newSystemRoot, cloneCatalogWithRootUpdates(catalog, c.meta, []string{rootName}, rootIDs))
+	c.rememberCatalogAtSystemRoot(newSystemRoot, cloneCatalogWithRootUpdates(catalog, c.currentMeta(), []string{rootName}, rootIDs))
 	return resultID, nil
 }
 
@@ -12358,10 +12413,10 @@ func (c *Collection) PreflightCommandWALMutation(operation ColumnPublishOperatio
 	}
 	unlockSchema := c.lockCollectionSchemaRead()
 	defer unlockSchema()
-	if err := c.requireColumnStoreCommandWAL(c.meta, nil); err != nil {
+	if err := c.requireColumnStoreCommandWAL(c.currentMeta(), nil); err != nil {
 		return err
 	}
-	return requireColumnStoreWriteOperationSupported(c.meta, operation)
+	return requireColumnStoreWriteOperationSupported(c.currentMeta(), operation)
 }
 
 // PreflightInsertBatchConflicts checks deterministic insert-batch conflicts
@@ -12404,7 +12459,7 @@ func (c *Collection) preflightInsertBatchConflictsLocked(ids, documents [][]byte
 		return errCollectionNotFound
 	}
 	meta := catalog.meta
-	c.meta = meta
+	c.setMeta(meta)
 	plannerOptions, err := collectionPlannerOptionsForDB(c.db, meta)
 	if err != nil {
 		return err
@@ -12515,7 +12570,7 @@ func (c *Collection) InsertBatchFromWire(ids, documents [][]byte) ([][]byte, err
 // InsertBatch or InsertBatchValidatedBSON.
 func (c *Collection) NativewireInsertBatchNoResultIDs(ids, documents [][]byte, trustedValidBSON bool) error {
 	if c != nil && c.nativeJSON != nil {
-		if trustedValidBSON && normalizedDocumentFormat(c.meta.Options.DocumentFormat) != DocumentFormatBSON {
+		if trustedValidBSON && normalizedDocumentFormat(c.currentMeta().Options.DocumentFormat) != DocumentFormatBSON {
 			return errors.New("collections: trusted BSON insert requires BSON document format")
 		}
 		_, err := c.nativeInsertBatchWithResultIDs(ids, documents, nil, nil, false, false)
@@ -12890,7 +12945,7 @@ func (c *Collection) insertBatchOnceWithOptimisticPlanning(ids, documents [][]by
 		resetCollectionRunTables(plan.runs)
 		return nil, ErrConcurrentMutation, true
 	}
-	c.meta = meta
+	c.setMeta(meta)
 	validation := insertBatchValidationContext{
 		snap:                      snap,
 		catalog:                   catalog,
@@ -12947,7 +13002,7 @@ func (c *Collection) insertBatchOnceWithLockState(
 	if len(documents) == 0 {
 		c.recordInsertBatchStats(CollectionInsertStats{
 			Documents: 0,
-			Indexes:   len(c.meta.Indexes),
+			Indexes:   len(c.currentMeta().Indexes),
 		}, execOpts)
 		return nil, nil
 	}
@@ -12966,12 +13021,12 @@ func (c *Collection) insertBatchOnceWithLockState(
 	}
 	skipInitialNoIndexFlush := false
 	commandWALActive := c.commandWALActive(commandWALIntent)
-	commandWALNoIndexBufferCandidate := c.canBufferCommandWALNoIndexInsertBatch(c.meta, c.meta.Options.DocumentFormat, commandWALIntent, len(documents))
+	commandWALNoIndexBufferCandidate := c.canBufferCommandWALNoIndexInsertBatch(c.currentMeta(), c.currentMeta().Options.DocumentFormat, commandWALIntent, len(documents))
 	if !commandWALActive &&
 		c.canBufferNoIndexInsertBatchAck() &&
-		len(c.meta.Indexes) == 0 &&
-		len(c.meta.TextIndexes) == 0 &&
-		canBufferNoIndexInsertBatchFormat(c.meta.Options.DocumentFormat, trustedValidBSON) {
+		len(c.currentMeta().Indexes) == 0 &&
+		len(c.currentMeta().TextIndexes) == 0 &&
+		canBufferNoIndexInsertBatchFormat(c.currentMeta().Options.DocumentFormat, trustedValidBSON) {
 		skipInitialNoIndexFlush = true
 	}
 	if !skipInitialNoIndexFlush {
@@ -13022,7 +13077,7 @@ func (c *Collection) insertBatchOnceWithLockState(
 		return nil, err
 	}
 	meta := catalog.meta
-	c.meta = meta
+	c.setMeta(meta)
 	if prepared := execOpts.prepared; prepared != nil && !sameCollectionMeta(preparedInsertSchemaMeta(meta), prepared.meta) {
 		closePlanningSnapshot()
 		return nil, fmt.Errorf("collections: concurrent schema modification detected for %q", prepared.meta.Name)
@@ -13103,7 +13158,7 @@ func (c *Collection) insertBatchOnceWithLockState(
 			return nil, err
 		}
 		meta = catalog.meta
-		c.meta = meta
+		c.setMeta(meta)
 		plannerOptions, err = collectionPlannerOptionsForDB(c.db, meta)
 		if err != nil {
 			closePlanningSnapshot()
@@ -13149,7 +13204,7 @@ func (c *Collection) insertBatchOnceWithLockState(
 					closePlanningSnapshot()
 					return nil, err
 				}
-				c.meta = meta
+				c.setMeta(meta)
 				plannerOptions.learnTemplateIDs = templateEncoder != nil
 				plannerOptions.allowTemplateV1Stored = templateEncoder.allowsTemplateV1StoredDocuments(c)
 				commandWALNoIndexBufferEnabled = c.canUseCommandWALNoIndexInsertBuffer(meta, plannerOptions.documentFormat, commandWALIntent)
@@ -13698,7 +13753,7 @@ func (c *Collection) insertBatchOnceWithLockState(
 		return nil, unexpectedOrderedRootCountError(meta.Name, len(publishRootNames), len(rootIDs))
 	}
 	nextCatalog := cloneCatalogWithRootUpdates(currentCatalog, publishMeta, publishRootNames, rootIDs)
-	c.meta = publishMeta
+	c.setMeta(publishMeta)
 	c.noteWriteDomainCatalog(newSystemRoot, nextCatalog)
 	c.rememberCatalogAtSystemRoot(newSystemRoot, nextCatalog)
 	templateEncoder.learnTemplateV1Templates(c, plan.templateLearned)
@@ -13753,7 +13808,7 @@ func (c *Collection) reloadInsertBatchPlanningSnapshot(
 		return nil, CollectionMeta{}, collectionOptions{}, err
 	}
 	plannerOptions = collectionOptionsWithTemplateV1Resolver(plannerOptions, next, catalog)
-	c.meta = meta
+	c.setMeta(meta)
 	*snap = next
 	closeNext = false
 	return catalog, meta, plannerOptions, nil
@@ -13936,7 +13991,7 @@ func (c *Collection) lockAndValidateInsertBatchPlan(
 		*unlockMutation = c.lockMutation()
 		*mutationLocked = true
 	}
-	c.meta = meta
+	c.setMeta(meta)
 	validation := insertBatchValidationContext{
 		snap:                      snap,
 		catalog:                   catalog,
@@ -14137,10 +14192,10 @@ func (c *Collection) insertBatchNoIndex(
 
 	stats := CollectionInsertStats{
 		Documents:        len(documents),
-		Indexes:          len(c.meta.Indexes),
+		Indexes:          len(c.currentMeta().Indexes),
 		PrepareDocuments: execOpts.prepareDocumentsElapsed,
 	}
-	if prepared := execOpts.prepared; prepared != nil && !sameCollectionMeta(preparedInsertSchemaMeta(c.meta), prepared.meta) {
+	if prepared := execOpts.prepared; prepared != nil && !sameCollectionMeta(preparedInsertSchemaMeta(c.currentMeta()), prepared.meta) {
 		_ = snap.Close()
 		return nil, fmt.Errorf("collections: concurrent schema modification detected for %q", prepared.meta.Name)
 	}
@@ -14180,7 +14235,7 @@ func (c *Collection) insertBatchNoIndex(
 		}
 	}
 
-	rootName := collectionPrimaryRootName(c.meta.Name)
+	rootName := collectionPrimaryRootName(c.currentMeta().Name)
 	if err := rejectNoIndexBatchDocumentConflicts(snap, catalog, rootName, entries, presortedIDs); err != nil {
 		_ = snap.Close()
 		if commandWALIntent == nil || commandWALIntent.AssignedLSN() == 0 {
@@ -14208,7 +14263,7 @@ func (c *Collection) insertBatchNoIndex(
 	var retainedSemanticStreamBlocks memtable.Table
 	var retainedDeclaredRows []columnDeclaredRow
 	var retainedDeclaredRowsReady bool
-	if columnStoreNeedsRetainedPayloadTransform(c.meta) {
+	if columnStoreNeedsRetainedPayloadTransform(c.currentMeta()) {
 		phaseStart = time.Now()
 		var prepared columnRetainedPayloadStorageDocuments
 		if execOpts.prepared != nil {
@@ -14238,7 +14293,7 @@ func (c *Collection) insertBatchNoIndex(
 				fullDocumentIDs[i] = entries[i].id
 				fullDocuments[i] = entries[i].document
 			}
-			prepared, err = prepareColumnRetainedPayloadInsertBatchStorageDocumentsWithIDs(*c.meta.Options.ColumnStore, fullDocumentIDs, fullDocuments, columnRetainedPayloadTemplateResolver(snap, catalog))
+			prepared, err = prepareColumnRetainedPayloadInsertBatchStorageDocumentsWithIDs(*c.currentMeta().Options.ColumnStore, fullDocumentIDs, fullDocuments, columnRetainedPayloadTemplateResolver(snap, catalog))
 			if err != nil {
 				return nil, err
 			}
@@ -14271,7 +14326,7 @@ func (c *Collection) insertBatchNoIndex(
 	}
 
 	if commandWALIntent == nil && c.commandWALActive(nil) {
-		poolWALBuffers := !columnStoreWriteEnabled(c.meta) && execOpts.trustedFloat32Projection == nil
+		poolWALBuffers := !columnStoreWriteEnabled(c.currentMeta()) && execOpts.trustedFloat32Projection == nil
 		var docsLease *commandWALDocsLease
 		var commandDocuments []commitlog.CollectionDocument
 		if poolWALBuffers {
@@ -14302,7 +14357,7 @@ func (c *Collection) insertBatchNoIndex(
 			projection.preparedRetainedJSON = retainedDocuments
 		}
 		var releaseCommandWALPayload func()
-		commandWALIntent, releaseCommandWALPayload, err = c.newCollectionInsertCommandWALIntentForMetaWithPool(c.meta, commandDocuments, nil, execOpts.trustedFloat32Projection, poolWALBuffers)
+		commandWALIntent, releaseCommandWALPayload, err = c.newCollectionInsertCommandWALIntentForMetaWithPool(c.currentMeta(), commandDocuments, nil, execOpts.trustedFloat32Projection, poolWALBuffers)
 		if err != nil {
 			return nil, err
 		}
@@ -14327,11 +14382,11 @@ func (c *Collection) insertBatchNoIndex(
 	table.Freeze()
 	stats.PrimaryRunBuild = time.Since(phaseStart)
 	phaseStart = time.Now()
-	publishTable, pointerized, pointerizeStats, err := pointerizeCollectionRunTableValuesForRootWithStats(c.db, c.meta, rootName, table)
+	publishTable, pointerized, pointerizeStats, err := pointerizeCollectionRunTableValuesForRootWithStats(c.db, c.currentMeta(), rootName, table)
 	if err != nil {
 		return nil, err
 	}
-	if columnStoreNeedsRetainedPayloadTransform(c.meta) {
+	if columnStoreNeedsRetainedPayloadTransform(c.currentMeta()) {
 		stats.RetainedPayloadValueLogPointerize = time.Since(phaseStart)
 		stats.RetainedPayloadValueLogValues = pointerizeStats.Values
 		stats.RetainedPayloadValueLogBytes = pointerizeStats.Bytes
@@ -14370,8 +14425,8 @@ func (c *Collection) insertBatchNoIndex(
 	if len(retainedTemplateRecords) > 0 {
 		templatePlan := &insertBatchPlan{}
 		if err := (insertBatchPlanner{
-			collection:             c.meta.Name,
-			templateRoot:           collectionTemplateRootName(c.meta.Name),
+			collection:             c.currentMeta().Name,
+			templateRoot:           collectionTemplateRootName(c.currentMeta().Name),
 			options:                plannerOptions,
 			cloneTemplateRunValues: true,
 		}).emitTemplateRun(templatePlan, retainedTemplateRecords); err != nil {
@@ -14399,8 +14454,8 @@ func (c *Collection) insertBatchNoIndex(
 		resetCollectionTables(retainedSemanticStreamTables)
 	}()
 	if retainedSemanticStreamBlocks != nil && retainedSemanticStreamBlocks.Len() > 0 {
-		streamRootName := collectionRetainedSemanticStreamRootName(c.meta.Name)
-		streamPolicy, err := collectionRootStoragePolicyForDB(c.db, c.meta, streamRootName)
+		streamRootName := collectionRetainedSemanticStreamRootName(c.currentMeta().Name)
+		streamPolicy, err := collectionRootStoragePolicyForDB(c.db, c.currentMeta(), streamRootName)
 		if err != nil {
 			return nil, err
 		}
@@ -14409,7 +14464,7 @@ func (c *Collection) insertBatchNoIndex(
 			retainedSemanticStreamTables = append(retainedSemanticStreamTables, retainedSemanticStreamBlocks)
 		}
 		phaseStart := time.Now()
-		if pointerizedStreamTable, pointerized, pointerizeStats, err := pointerizeCollectionRunTableValuesForRootWithStats(c.db, c.meta, streamRootName, retainedSemanticStreamBlocks); err != nil {
+		if pointerizedStreamTable, pointerized, pointerizeStats, err := pointerizeCollectionRunTableValuesForRootWithStats(c.db, c.currentMeta(), streamRootName, retainedSemanticStreamBlocks); err != nil {
 			return nil, err
 		} else if pointerized {
 			streamPublishTable = pointerizedStreamTable
@@ -14444,14 +14499,14 @@ func (c *Collection) insertBatchNoIndex(
 		}
 		resetCollectionTables(textTables)
 	}()
-	if len(c.meta.TextIndexes) > 0 {
-		textRootNames := make([]string, 0, len(c.meta.TextIndexes)*3)
-		textBaseRootIDs := make(map[string]uint64, len(c.meta.TextIndexes)*3)
-		textPolicies := make([]backenddb.OrderedRootStoragePolicy, 0, len(c.meta.TextIndexes)*3)
+	if len(c.currentMeta().TextIndexes) > 0 {
+		textRootNames := make([]string, 0, len(c.currentMeta().TextIndexes)*3)
+		textBaseRootIDs := make(map[string]uint64, len(c.currentMeta().TextIndexes)*3)
+		textPolicies := make([]backenddb.OrderedRootStoragePolicy, 0, len(c.currentMeta().TextIndexes)*3)
 		if err := appendTextIndexNoIndexInsertDeltas(snap, catalog, plannerOptions, entries, &textRootNames, textBaseRootIDs, &textPolicies, &textTables); err != nil {
 			return nil, err
 		}
-		publishTextTables, cleanupPointerized, err := pointerizeCollectionRootDeltaTables(c.db, c.meta, textRootNames, textTables)
+		publishTextTables, cleanupPointerized, err := pointerizeCollectionRootDeltaTables(c.db, c.currentMeta(), textRootNames, textTables)
 		if err != nil {
 			return nil, err
 		}
@@ -14490,17 +14545,17 @@ func (c *Collection) insertBatchNoIndex(
 			_ = current.Close()
 			return nil, errCollectionNotFound
 		}
-		if !sameCollectionMeta(currentCatalog.meta, c.meta) {
+		if !sameCollectionMeta(currentCatalog.meta, c.currentMeta()) {
 			if !columnStoreWriteEnabled(currentCatalog.meta) ||
-				!sameCollectionMetaIgnoringColumnManifestProgress(currentCatalog.meta, c.meta) {
+				!sameCollectionMetaIgnoringColumnManifestProgress(currentCatalog.meta, c.currentMeta()) {
 				_ = current.Close()
-				return nil, fmt.Errorf("collections: concurrent schema modification detected for %q", c.meta.Name)
+				return nil, fmt.Errorf("collections: concurrent schema modification detected for %q", c.currentMeta().Name)
 			}
 			if err := rejectNoIndexBatchDocumentConflicts(current, currentCatalog, rootName, entries, presortedIDs); err != nil {
 				_ = current.Close()
 				return nil, err
 			}
-			c.meta = currentCatalog.meta
+			c.setMeta(currentCatalog.meta)
 		}
 		for i, rootName := range rootNames {
 			rootID := currentCatalog.rootID(rootName)
@@ -14512,7 +14567,7 @@ func (c *Collection) insertBatchNoIndex(
 		baseSystemRoot = snapshotSystemRoot(current)
 		return current, nil
 	}
-	if columnStoreWriteEnabled(c.meta) {
+	if columnStoreWriteEnabled(c.currentMeta()) {
 		if columnDocuments == nil {
 			columnDocuments = columnWriteDocumentsFromNoIndexEntries(entries)
 		}
@@ -14538,7 +14593,7 @@ func (c *Collection) insertBatchNoIndex(
 					}
 					return nil
 				}(),
-				meta:              c.meta,
+				meta:              c.currentMeta(),
 				catalog:           catalog,
 				baseCommitSeq:     baseCommitSeq,
 				baseSystemRoot:    baseSystemRoot,
@@ -14564,11 +14619,11 @@ func (c *Collection) insertBatchNoIndex(
 			return nil, err
 		}
 		if len(rootIDs) != len(publishRootNames) {
-			return nil, unexpectedOrderedRootCountError(c.meta.Name, len(publishRootNames), len(rootIDs))
+			return nil, unexpectedOrderedRootCountError(c.currentMeta().Name, len(publishRootNames), len(rootIDs))
 		}
 		stats.Runs = len(rootNames)
 		nextCatalog := cloneCatalogWithRootUpdates(catalog, publishMeta, publishRootNames, rootIDs)
-		c.meta = publishMeta
+		c.setMeta(publishMeta)
 		c.rememberCatalogAtSystemRoot(newSystemRoot, nextCatalog)
 		c.noteWriteDomainCatalog(newSystemRoot, nextCatalog)
 		c.replacePrimaryDocumentCacheAfterInsert(newSystemRoot, publishMeta, entries)
@@ -14606,13 +14661,13 @@ func (c *Collection) insertBatchNoIndex(
 		return nil, err
 	}
 	if len(rootIDs) != len(rootNames) {
-		return nil, unexpectedOrderedRootCountError(c.meta.Name, len(rootNames), len(rootIDs))
+		return nil, unexpectedOrderedRootCountError(c.currentMeta().Name, len(rootNames), len(rootIDs))
 	}
 	stats.Runs = len(rootNames)
-	nextCatalog := cloneCatalogWithRootUpdates(catalog, c.meta, rootNames, rootIDs)
+	nextCatalog := cloneCatalogWithRootUpdates(catalog, c.currentMeta(), rootNames, rootIDs)
 	c.rememberCatalogAtSystemRoot(newSystemRoot, nextCatalog)
 	c.noteWriteDomainCatalog(newSystemRoot, nextCatalog)
-	c.replacePrimaryDocumentCacheAfterInsert(newSystemRoot, c.meta, entries)
+	c.replacePrimaryDocumentCacheAfterInsert(newSystemRoot, c.currentMeta(), entries)
 	execOpts.templateEncoder.learnTemplateV1Templates(c, execOpts.learnedTemplates)
 	c.recordInsertBatchStats(stats, execOpts)
 	return maybeInsertBatchResultIDs(resultIDs, execOpts), nil
@@ -14715,7 +14770,7 @@ func (c *Collection) deleteDocumentIf(documentID []byte, predicate func(current 
 			unlockMutation.Unlock()
 		}
 	}()
-	if c.commandWALActive(nil) || c.shouldFlushBeforeIndexedDelete(c.meta) {
+	if c.commandWALActive(nil) || c.shouldFlushBeforeIndexedDelete(c.currentMeta()) {
 		if err := c.flushBufferedWritesWithVectorAdmissionLocked(); err != nil {
 			return false, err
 		}
@@ -14797,7 +14852,7 @@ func (c *Collection) DeleteBatch(documentIDs [][]byte) (int, error) {
 			unlockMutation.Unlock()
 		}
 	}()
-	if c.commandWALActive(nil) || c.shouldFlushBeforeIndexedDelete(c.meta) {
+	if c.commandWALActive(nil) || c.shouldFlushBeforeIndexedDelete(c.currentMeta()) {
 		if err := c.flushBufferedWritesWithVectorAdmissionLocked(); err != nil {
 			return 0, err
 		}
@@ -14859,7 +14914,7 @@ func (c *Collection) DeleteBatchWithCommandWALIntent(documentIDs [][]byte, comma
 			unlockMutation.Unlock()
 		}
 	}()
-	if c.commandWALActive(commandWALIntent) || c.shouldFlushBeforeIndexedDelete(c.meta) {
+	if c.commandWALActive(commandWALIntent) || c.shouldFlushBeforeIndexedDelete(c.currentMeta()) {
 		if err := c.flushBufferedWritesWithVectorAdmissionLocked(); err != nil {
 			return 0, err
 		}
@@ -14909,8 +14964,8 @@ func (c *Collection) deleteBatchOnce(documentIDs [][]byte, commandWALIntent *bac
 		_ = snap.Close()
 		return 0, err
 	}
-	c.meta = catalog.meta
-	plannerOptions, err := collectionPlannerOptionsForDB(c.db, c.meta)
+	c.setMeta(catalog.meta)
+	plannerOptions, err := collectionPlannerOptionsForDB(c.db, c.currentMeta())
 	if err != nil {
 		_ = snap.Close()
 		return 0, err
@@ -14919,16 +14974,16 @@ func (c *Collection) deleteBatchOnce(documentIDs [][]byte, commandWALIntent *bac
 	baseSystemRoot := snapshotSystemRoot(snap)
 	baseCommitSeq := snapshotCommitSeq(snap)
 
-	if err := c.requireColumnStoreCommandWAL(c.meta, commandWALIntent); err != nil {
+	if err := c.requireColumnStoreCommandWAL(c.currentMeta(), commandWALIntent); err != nil {
 		_ = snap.Close()
 		return 0, err
 	}
-	if err := requireColumnStoreWriteOperationSupported(c.meta, ColumnPublishOperationDelete); err != nil {
+	if err := requireColumnStoreWriteOperationSupported(c.currentMeta(), ColumnPublishOperationDelete); err != nil {
 		_ = snap.Close()
 		return 0, err
 	}
 
-	primaryRootName := collectionPrimaryRootName(c.meta.Name)
+	primaryRootName := collectionPrimaryRootName(c.currentMeta().Name)
 	commandWALActive := c.commandWALActive(commandWALIntent)
 	if commandWALIntent == nil && commandWALActive {
 		commandWALIntent, err = c.newCollectionDeleteCommandWALIntent(documentIDs, nil)
@@ -14942,7 +14997,7 @@ func (c *Collection) deleteBatchOnce(documentIDs [][]byte, commandWALIntent *bac
 		_ = snap.Close()
 		if commandWALIntent != nil {
 			if err := c.withCommandWALPublishCoordinatorAdmission(commandWALIntent, admission, func() error {
-				return c.validateRootDescriptorSystemDeltaForMeta(c.meta, baseCommitSeq, baseSystemRoot, []string{primaryRootName}, map[string]uint64{primaryRootName: catalog.rootID(primaryRootName)})
+				return c.validateRootDescriptorSystemDeltaForMeta(c.currentMeta(), baseCommitSeq, baseSystemRoot, []string{primaryRootName}, map[string]uint64{primaryRootName: catalog.rootID(primaryRootName)})
 			}, func() error { return c.publishColocatedVectorMutationNoopV1(commandWALIntent, admission) }); err != nil {
 				return 0, err
 			}
@@ -14983,7 +15038,7 @@ func (c *Collection) deleteBatchOnce(documentIDs [][]byte, commandWALIntent *bac
 			continue
 		}
 		item := existingDelete{id: documentID}
-		if columnStoreRetainedPayloadUsesSemanticStreamV1(c.meta.Options.ColumnStore) {
+		if columnStoreRetainedPayloadUsesSemanticStreamV1(c.currentMeta().Options.ColumnStore) {
 			primaryValue, ok, err := columnRetainedSemanticStreamV1PrimaryValueForReclaim(snap, catalog, primaryRootName, documentID, entry)
 			if err != nil {
 				_ = snap.Close()
@@ -14993,7 +15048,7 @@ func (c *Collection) deleteBatchOnce(documentIDs [][]byte, commandWALIntent *bac
 				item.primaryValue = primaryValue
 			}
 		}
-		if len(c.meta.TextIndexes) > 0 {
+		if len(c.currentMeta().TextIndexes) > 0 {
 			item.document = bytes.Clone(entry.Value)
 		}
 		if len(runtimes) > 0 {
@@ -15013,7 +15068,7 @@ func (c *Collection) deleteBatchOnce(documentIDs [][]byte, commandWALIntent *bac
 		_ = snap.Close()
 		if commandWALIntent != nil {
 			if err := c.withCommandWALPublishCoordinatorAdmission(commandWALIntent, admission, func() error {
-				return c.validateRootDescriptorSystemDeltaForMeta(c.meta, baseCommitSeq, baseSystemRoot, []string{primaryRootName}, map[string]uint64{primaryRootName: catalog.rootID(primaryRootName)})
+				return c.validateRootDescriptorSystemDeltaForMeta(c.currentMeta(), baseCommitSeq, baseSystemRoot, []string{primaryRootName}, map[string]uint64{primaryRootName: catalog.rootID(primaryRootName)})
 			}, func() error { return c.publishColocatedVectorMutationNoopV1(commandWALIntent, admission) }); err != nil {
 				return 0, err
 			}
@@ -15032,7 +15087,7 @@ func (c *Collection) deleteBatchOnce(documentIDs [][]byte, commandWALIntent *bac
 
 	if len(runtimes) > 0 {
 		if persistIndexStateForOptions(plannerOptions) {
-			stateRootName := collectionIndexStateRootName(c.meta.Name)
+			stateRootName := collectionIndexStateRootName(c.currentMeta().Name)
 			stateRootID := catalog.rootID(stateRootName)
 			if stateRootID != 0 {
 				rootNames = append(rootNames, stateRootName)
@@ -15042,7 +15097,7 @@ func (c *Collection) deleteBatchOnce(documentIDs [][]byte, commandWALIntent *bac
 			}
 		}
 		for _, runtime := range runtimes {
-			rootName := collectionSecondaryRootName(c.meta.Name, runtime.def.name)
+			rootName := collectionSecondaryRootName(c.currentMeta().Name, runtime.def.name)
 			rootID := catalog.rootID(rootName)
 			if rootID == 0 {
 				continue
@@ -15076,7 +15131,7 @@ func (c *Collection) deleteBatchOnce(documentIDs [][]byte, commandWALIntent *bac
 	}
 
 	fallbackDocuments := make([][]byte, 0, len(existing))
-	if len(c.meta.TextIndexes) > 0 {
+	if len(c.currentMeta().TextIndexes) > 0 {
 		for _, item := range existing {
 			fallbackDocuments = append(fallbackDocuments, item.document)
 		}
@@ -15092,13 +15147,13 @@ func (c *Collection) deleteBatchOnce(documentIDs [][]byte, commandWALIntent *bac
 			semanticReclaimValues = append(semanticReclaimValues, item.primaryValue)
 		}
 	}
-	if err := appendColumnRetainedSemanticStreamV1ReclaimDeltas(c.db, snap, catalog, c.meta, deleteIDs, semanticReclaimValues, nil, &rootNames, baseRootIDs, &policies, &deltaTables); err != nil {
+	if err := appendColumnRetainedSemanticStreamV1ReclaimDeltas(c.db, snap, catalog, c.currentMeta(), deleteIDs, semanticReclaimValues, nil, &rootNames, baseRootIDs, &policies, &deltaTables); err != nil {
 		_ = snap.Close()
 		resetCollectionTables(deltaTables)
 		return 0, err
 	}
 
-	if !commandWALActive && len(c.meta.TextIndexes) == 0 {
+	if !commandWALActive && len(c.currentMeta().TextIndexes) == 0 {
 		if buffered, err := c.bufferIndexedDeleteTablesLocked(catalog, baseCommitSeq, baseSystemRoot, rootNames, baseRootIDs, policies, deltaTables, len(existing)); buffered || err != nil {
 			_ = snap.Close()
 			if err != nil {
@@ -15111,10 +15166,10 @@ func (c *Collection) deleteBatchOnce(documentIDs [][]byte, commandWALIntent *bac
 	defer func() { _ = snap.Close() }()
 	defer func() { resetCollectionTables(deltaTables) }()
 	var immediateColumnInput columnWritePublishInput
-	if columnStoreWriteEnabled(c.meta) {
+	if columnStoreWriteEnabled(c.currentMeta()) {
 		immediateColumnInput = columnWritePublishInput{
 			colocated: colocatedVectorMutationAdmissionV1(admission),
-			meta:      c.meta, catalog: catalog, baseCommitSeq: baseCommitSeq, baseSystemRoot: baseSystemRoot,
+			meta:      c.currentMeta(), catalog: catalog, baseCommitSeq: baseCommitSeq, baseSystemRoot: baseSystemRoot,
 			rootNames: cloneColumnPublishRootNames(rootNames), baseRootIDs: cloneColumnPublishBaseRootIDs(baseRootIDs),
 			commandWALIntent: commandWALIntent, rawPublishLocked: true, operation: ColumnPublishOperationDelete,
 			documents: columnWriteDocumentsFromIDs(deleteIDs), rows: len(existing),
@@ -15126,26 +15181,26 @@ func (c *Collection) deleteBatchOnce(documentIDs [][]byte, commandWALIntent *bac
 		}
 		defer cleanup()
 	}
-	publishDeltaTables, cleanupPointerized, err := pointerizeCollectionRootDeltaTables(c.db, c.meta, rootNames, deltaTables)
+	publishDeltaTables, cleanupPointerized, err := pointerizeCollectionRootDeltaTables(c.db, c.currentMeta(), rootNames, deltaTables)
 	if err != nil {
 		return 0, err
 	}
 	defer cleanupPointerized()
-	ordered, cleanupDeltas, err := buildRootDeltaBatchPublishInputsFromTables(c.meta.Name, rootNames, publishDeltaTables, baseRootIDs, policies)
+	ordered, cleanupDeltas, err := buildRootDeltaBatchPublishInputsFromTables(c.currentMeta().Name, rootNames, publishDeltaTables, baseRootIDs, policies)
 	if err != nil {
 		return 0, err
 	}
 	var deltaStats collectionRootDeltaPlanStats
 	if c.writeDomain != nil {
-		deltaStats = collectionRootDeltaPlanStatsFromOrdered(c.meta.Name, rootNames, ordered)
+		deltaStats = collectionRootDeltaPlanStatsFromOrdered(c.currentMeta().Name, rootNames, ordered)
 	}
 	var newSystemRoot uint64
 	var rootIDs []uint64
-	if columnStoreWriteEnabled(c.meta) {
+	if columnStoreWriteEnabled(c.currentMeta()) {
 		var publishMeta CollectionMeta
 		var publishRootNames []string
 		err = c.withCommandWALPublishCoordinatorAdmission(commandWALIntent, admission, func() error {
-			return c.validateRootDescriptorSystemDeltaForMeta(c.meta, baseCommitSeq, baseSystemRoot, rootNames, baseRootIDs)
+			return c.validateRootDescriptorSystemDeltaForMeta(c.currentMeta(), baseCommitSeq, baseSystemRoot, rootNames, baseRootIDs)
 		}, func() error {
 			newSystemRoot, rootIDs, publishMeta, publishRootNames, err = c.publishRootDeltaBatchGroupMaybeColumn(ordered, nil, immediateColumnInput)
 			return err
@@ -15155,10 +15210,10 @@ func (c *Collection) deleteBatchOnce(documentIDs [][]byte, commandWALIntent *bac
 			return 0, err
 		}
 		if len(rootIDs) != len(publishRootNames) {
-			return 0, unexpectedOrderedRootCountError(c.meta.Name, len(publishRootNames), len(rootIDs))
+			return 0, unexpectedOrderedRootCountError(c.currentMeta().Name, len(publishRootNames), len(rootIDs))
 		}
 		nextCatalog := cloneCatalogWithRootUpdates(catalog, publishMeta, publishRootNames, rootIDs)
-		c.meta = publishMeta
+		c.setMeta(publishMeta)
 		c.rememberCatalogAtSystemRoot(newSystemRoot, nextCatalog)
 		c.noteWriteDomainCatalog(newSystemRoot, nextCatalog)
 		c.clearWriteDomainPrimaryDocumentCache()
@@ -15168,7 +15223,7 @@ func (c *Collection) deleteBatchOnce(documentIDs [][]byte, commandWALIntent *bac
 		return len(existing), nil
 	} else if commandWALIntent != nil {
 		err = c.withCommandWALPublishCoordinatorAdmission(commandWALIntent, admission, func() error {
-			return c.validateRootDescriptorSystemDeltaForMeta(c.meta, baseCommitSeq, baseSystemRoot, rootNames, baseRootIDs)
+			return c.validateRootDescriptorSystemDeltaForMeta(c.currentMeta(), baseCommitSeq, baseSystemRoot, rootNames, baseRootIDs)
 		}, func() error {
 			newSystemRoot, rootIDs, err = c.db.PublishStagedOrderedRootDeltaBatchGroupWithCommandWALAndSystemDeltaBuilder(ordered, commandWALIntent, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
 				return c.buildRootDescriptorSystemDeltaIterator(baseCommitSeq, baseSystemRoot, rootNames, baseRootIDs, rootIDs)
@@ -15185,9 +15240,9 @@ func (c *Collection) deleteBatchOnce(documentIDs [][]byte, commandWALIntent *bac
 		return 0, err
 	}
 	if len(rootIDs) != len(rootNames) {
-		return 0, unexpectedOrderedRootCountError(c.meta.Name, len(rootNames), len(rootIDs))
+		return 0, unexpectedOrderedRootCountError(c.currentMeta().Name, len(rootNames), len(rootIDs))
 	}
-	nextCatalog := cloneCatalogWithRootUpdates(catalog, c.meta, rootNames, rootIDs)
+	nextCatalog := cloneCatalogWithRootUpdates(catalog, c.currentMeta(), rootNames, rootIDs)
 	c.rememberCatalogAtSystemRoot(newSystemRoot, nextCatalog)
 	c.noteWriteDomainCatalog(newSystemRoot, nextCatalog)
 	c.clearWriteDomainPrimaryDocumentCache()
@@ -15216,8 +15271,8 @@ func (c *Collection) deleteDocumentOnce(documentID []byte, predicate func(curren
 		_ = snap.Close()
 		return false, err
 	}
-	c.meta = catalog.meta
-	plannerOptions, err := collectionPlannerOptionsForDB(c.db, c.meta)
+	c.setMeta(catalog.meta)
+	plannerOptions, err := collectionPlannerOptionsForDB(c.db, c.currentMeta())
 	if err != nil {
 		_ = snap.Close()
 		return false, err
@@ -15226,16 +15281,16 @@ func (c *Collection) deleteDocumentOnce(documentID []byte, predicate func(curren
 	baseSystemRoot := snapshotSystemRoot(snap)
 	baseCommitSeq := snapshotCommitSeq(snap)
 
-	if err := c.requireColumnStoreCommandWAL(c.meta, commandWALIntent); err != nil {
+	if err := c.requireColumnStoreCommandWAL(c.currentMeta(), commandWALIntent); err != nil {
 		_ = snap.Close()
 		return false, err
 	}
-	if err := requireColumnStoreWriteOperationSupported(c.meta, ColumnPublishOperationDelete); err != nil {
+	if err := requireColumnStoreWriteOperationSupported(c.currentMeta(), ColumnPublishOperationDelete); err != nil {
 		_ = snap.Close()
 		return false, err
 	}
 
-	primaryRootName := collectionPrimaryRootName(c.meta.Name)
+	primaryRootName := collectionPrimaryRootName(c.currentMeta().Name)
 	commandWALActive := c.commandWALActive(commandWALIntent)
 	// A conditional miss must not append a durable delete command frame. Ordinary
 	// deletes retain their historical missing-key command-WAL no-op behavior.
@@ -15254,7 +15309,7 @@ func (c *Collection) deleteDocumentOnce(documentID []byte, predicate func(curren
 			_ = snap.Close()
 			if commandWALIntent != nil {
 				if err := c.withCommandWALPublishCoordinatorAdmission(commandWALIntent, admission, func() error {
-					return c.validateRootDescriptorSystemDeltaForMeta(c.meta, baseCommitSeq, baseSystemRoot, []string{primaryRootName}, map[string]uint64{primaryRootName: catalog.rootID(primaryRootName)})
+					return c.validateRootDescriptorSystemDeltaForMeta(c.currentMeta(), baseCommitSeq, baseSystemRoot, []string{primaryRootName}, map[string]uint64{primaryRootName: catalog.rootID(primaryRootName)})
 				}, func() error { return c.db.PublishStagedCommandWALNoop(commandWALIntent, false) }); err != nil {
 					return false, err
 				}
@@ -15267,7 +15322,7 @@ func (c *Collection) deleteDocumentOnce(documentID []byte, predicate func(curren
 		_ = snap.Close()
 		if commandWALIntent != nil {
 			if err := c.withCommandWALPublishCoordinatorAdmission(commandWALIntent, admission, func() error {
-				return c.validateRootDescriptorSystemDeltaForMeta(c.meta, baseCommitSeq, baseSystemRoot, []string{primaryRootName}, map[string]uint64{primaryRootName: catalog.rootID(primaryRootName)})
+				return c.validateRootDescriptorSystemDeltaForMeta(c.currentMeta(), baseCommitSeq, baseSystemRoot, []string{primaryRootName}, map[string]uint64{primaryRootName: catalog.rootID(primaryRootName)})
 			}, func() error { return c.db.PublishStagedCommandWALNoop(commandWALIntent, false) }); err != nil {
 				return false, err
 			}
@@ -15282,7 +15337,7 @@ func (c *Collection) deleteDocumentOnce(documentID []byte, predicate func(curren
 		_ = snap.Close()
 		if commandWALIntent != nil {
 			if err := c.withCommandWALPublishCoordinatorAdmission(commandWALIntent, admission, func() error {
-				return c.validateRootDescriptorSystemDeltaForMeta(c.meta, baseCommitSeq, baseSystemRoot, []string{primaryRootName}, map[string]uint64{primaryRootName: catalog.rootID(primaryRootName)})
+				return c.validateRootDescriptorSystemDeltaForMeta(c.currentMeta(), baseCommitSeq, baseSystemRoot, []string{primaryRootName}, map[string]uint64{primaryRootName: catalog.rootID(primaryRootName)})
 			}, func() error { return c.db.PublishStagedCommandWALNoop(commandWALIntent, false) }); err != nil {
 				return false, err
 			}
@@ -15299,7 +15354,7 @@ func (c *Collection) deleteDocumentOnce(documentID []byte, predicate func(curren
 			_ = snap.Close()
 			return false, nil
 		}
-		if columnStoreCanReconstructDocument(c.meta) {
+		if columnStoreCanReconstructDocument(c.currentMeta()) {
 			current, err = c.reconstructColumnDocumentAtSnapshot(snap, catalog, documentID, current)
 			if err != nil {
 				_ = snap.Close()
@@ -15324,7 +15379,7 @@ func (c *Collection) deleteDocumentOnce(documentID []byte, predicate func(curren
 		}
 	}
 	var semanticReclaimValue []byte
-	if columnStoreRetainedPayloadUsesSemanticStreamV1(c.meta.Options.ColumnStore) {
+	if columnStoreRetainedPayloadUsesSemanticStreamV1(c.currentMeta().Options.ColumnStore) {
 		primaryValue, ok, err := columnRetainedSemanticStreamV1PrimaryValueForReclaim(snap, catalog, primaryRootName, documentID, entry)
 		if err != nil {
 			_ = snap.Close()
@@ -15348,7 +15403,7 @@ func (c *Collection) deleteDocumentOnce(documentID []byte, predicate func(curren
 		}
 	}
 
-	rootNames := []string{collectionPrimaryRootName(c.meta.Name)}
+	rootNames := []string{collectionPrimaryRootName(c.currentMeta().Name)}
 	baseRootIDs := map[string]uint64{
 		rootNames[0]: primaryRoot,
 	}
@@ -15358,7 +15413,7 @@ func (c *Collection) deleteDocumentOnce(documentID []byte, predicate func(curren
 
 	if len(runtimes) > 0 {
 		if persistIndexStateForOptions(plannerOptions) {
-			stateRootName := collectionIndexStateRootName(c.meta.Name)
+			stateRootName := collectionIndexStateRootName(c.currentMeta().Name)
 			stateRootID := catalog.rootID(stateRootName)
 			if stateRootID != 0 {
 				rootNames = append(rootNames, stateRootName)
@@ -15368,7 +15423,7 @@ func (c *Collection) deleteDocumentOnce(documentID []byte, predicate func(curren
 			}
 		}
 		for _, runtime := range runtimes {
-			rootName := collectionSecondaryRootName(c.meta.Name, runtime.def.name)
+			rootName := collectionSecondaryRootName(c.currentMeta().Name, runtime.def.name)
 			rootID := catalog.rootID(rootName)
 			if rootID == 0 {
 				continue
@@ -15392,19 +15447,19 @@ func (c *Collection) deleteDocumentOnce(documentID []byte, predicate func(curren
 	}
 	// Keep the base snapshot pinned through publish so page reuse cannot invalidate
 	// base roots before stale-root validation rejects concurrent modifications.
-	if len(c.meta.TextIndexes) > 0 {
+	if len(c.currentMeta().TextIndexes) > 0 {
 		if err := appendTextIndexDeleteDeltas(snap, catalog, plannerOptions, [][]byte{documentID}, [][]byte{entry.Value}, &rootNames, baseRootIDs, &policies, &deltaTables); err != nil {
 			_ = snap.Close()
 			resetCollectionTables(deltaTables)
 			return false, err
 		}
 	}
-	if err := appendColumnRetainedSemanticStreamV1ReclaimDeltas(c.db, snap, catalog, c.meta, [][]byte{documentID}, [][]byte{semanticReclaimValue}, nil, &rootNames, baseRootIDs, &policies, &deltaTables); err != nil {
+	if err := appendColumnRetainedSemanticStreamV1ReclaimDeltas(c.db, snap, catalog, c.currentMeta(), [][]byte{documentID}, [][]byte{semanticReclaimValue}, nil, &rootNames, baseRootIDs, &policies, &deltaTables); err != nil {
 		_ = snap.Close()
 		resetCollectionTables(deltaTables)
 		return false, err
 	}
-	if !commandWALActive && len(c.meta.TextIndexes) == 0 {
+	if !commandWALActive && len(c.currentMeta().TextIndexes) == 0 {
 		if buffered, err := c.bufferIndexedDeleteTablesLocked(catalog, baseCommitSeq, baseSystemRoot, rootNames, baseRootIDs, policies, deltaTables, 1); buffered || err != nil {
 			_ = snap.Close()
 			if err != nil {
@@ -15419,9 +15474,9 @@ func (c *Collection) deleteDocumentOnce(documentID []byte, predicate func(curren
 		resetCollectionTables(deltaTables)
 	}()
 	var immediateColumnInput columnWritePublishInput
-	if columnStoreWriteEnabled(c.meta) {
+	if columnStoreWriteEnabled(c.currentMeta()) {
 		immediateColumnInput = columnWritePublishInput{
-			meta: c.meta, catalog: catalog, baseCommitSeq: baseCommitSeq, baseSystemRoot: baseSystemRoot,
+			meta: c.currentMeta(), catalog: catalog, baseCommitSeq: baseCommitSeq, baseSystemRoot: baseSystemRoot,
 			rootNames: cloneColumnPublishRootNames(rootNames), baseRootIDs: cloneColumnPublishBaseRootIDs(baseRootIDs),
 			commandWALIntent: commandWALIntent, rawPublishLocked: true, operation: ColumnPublishOperationDelete,
 			documents: columnWriteDocumentsFromIDs([][]byte{documentID}), rows: 1,
@@ -15433,35 +15488,35 @@ func (c *Collection) deleteDocumentOnce(documentID []byte, predicate func(curren
 		}
 		defer cleanup()
 	}
-	publishDeltaTables, cleanupPointerized, err := pointerizeCollectionRootDeltaTables(c.db, c.meta, rootNames, deltaTables)
+	publishDeltaTables, cleanupPointerized, err := pointerizeCollectionRootDeltaTables(c.db, c.currentMeta(), rootNames, deltaTables)
 	if err != nil {
 		return false, err
 	}
 	defer cleanupPointerized()
-	ordered, cleanupDeltas, err := buildRootDeltaBatchPublishInputsFromTables(c.meta.Name, rootNames, publishDeltaTables, baseRootIDs, policies)
+	ordered, cleanupDeltas, err := buildRootDeltaBatchPublishInputsFromTables(c.currentMeta().Name, rootNames, publishDeltaTables, baseRootIDs, policies)
 	if err != nil {
 		return false, err
 	}
 	var deltaStats collectionRootDeltaPlanStats
 	if c.writeDomain != nil {
-		deltaStats = collectionRootDeltaPlanStatsFromOrdered(c.meta.Name, rootNames, ordered)
+		deltaStats = collectionRootDeltaPlanStatsFromOrdered(c.currentMeta().Name, rootNames, ordered)
 	}
 	var newSystemRoot uint64
 	var rootIDs []uint64
 	var publishMeta CollectionMeta
 	var publishRootNames []string
-	if columnStoreWriteEnabled(c.meta) {
+	if columnStoreWriteEnabled(c.currentMeta()) {
 		err = c.withCommandWALPublishCoordinatorAdmission(commandWALIntent, admission, func() error {
-			return c.validateRootDescriptorSystemDeltaForMeta(c.meta, baseCommitSeq, baseSystemRoot, rootNames, baseRootIDs)
+			return c.validateRootDescriptorSystemDeltaForMeta(c.currentMeta(), baseCommitSeq, baseSystemRoot, rootNames, baseRootIDs)
 		}, func() error {
 			newSystemRoot, rootIDs, publishMeta, publishRootNames, err = c.publishRootDeltaBatchGroupMaybeColumn(ordered, nil, immediateColumnInput)
 			return err
 		})
 	} else if commandWALIntent != nil {
-		publishMeta = c.meta
+		publishMeta = c.currentMeta()
 		publishRootNames = rootNames
 		err = c.withCommandWALPublishCoordinatorAdmission(commandWALIntent, admission, func() error {
-			return c.validateRootDescriptorSystemDeltaForMeta(c.meta, baseCommitSeq, baseSystemRoot, rootNames, baseRootIDs)
+			return c.validateRootDescriptorSystemDeltaForMeta(c.currentMeta(), baseCommitSeq, baseSystemRoot, rootNames, baseRootIDs)
 		}, func() error {
 			newSystemRoot, rootIDs, err = c.db.PublishStagedOrderedRootDeltaBatchGroupWithCommandWALAndSystemDeltaBuilder(ordered, commandWALIntent, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
 				return c.buildRootDescriptorSystemDeltaIterator(baseCommitSeq, baseSystemRoot, rootNames, baseRootIDs, rootIDs)
@@ -15469,7 +15524,7 @@ func (c *Collection) deleteDocumentOnce(documentID []byte, predicate func(curren
 			return err
 		})
 	} else {
-		publishMeta = c.meta
+		publishMeta = c.currentMeta()
 		publishRootNames = rootNames
 		newSystemRoot, rootIDs, err = c.db.PublishOrderedRootDeltaBatchGroupWithSystemDeltaBuilder(ordered, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
 			return c.buildRootDescriptorSystemDeltaIterator(baseCommitSeq, baseSystemRoot, rootNames, baseRootIDs, rootIDs)
@@ -15480,10 +15535,10 @@ func (c *Collection) deleteDocumentOnce(documentID []byte, predicate func(curren
 		return false, err
 	}
 	if len(rootIDs) != len(publishRootNames) {
-		return false, unexpectedOrderedRootCountError(c.meta.Name, len(publishRootNames), len(rootIDs))
+		return false, unexpectedOrderedRootCountError(c.currentMeta().Name, len(publishRootNames), len(rootIDs))
 	}
 	nextCatalog := cloneCatalogWithRootUpdates(catalog, publishMeta, publishRootNames, rootIDs)
-	c.meta = publishMeta
+	c.setMeta(publishMeta)
 	c.rememberCatalogAtSystemRoot(newSystemRoot, nextCatalog)
 	c.noteWriteDomainCatalog(newSystemRoot, nextCatalog)
 	c.clearWriteDomainPrimaryDocumentCache()
@@ -15787,10 +15842,10 @@ func (c *Collection) ReplaceBatchWithCommandWALIntent(ids, documents [][]byte, c
 	admissionState := c.lockCollectionCommandWALAdmission()
 	admission := &admissionState
 	defer admission.unlock()
-	if err := c.requireColumnStoreCommandWAL(c.meta, commandWALIntent); err != nil {
+	if err := c.requireColumnStoreCommandWAL(c.currentMeta(), commandWALIntent); err != nil {
 		return 0, 0, err
 	}
-	if err := requireColumnStoreWriteOperationSupported(c.meta, ColumnPublishOperationUpdate); err != nil {
+	if err := requireColumnStoreWriteOperationSupported(c.currentMeta(), ColumnPublishOperationUpdate); err != nil {
 		return 0, 0, err
 	}
 	results, _, err := c.updateBatchOwnedItemsWithCommandWALIntent(ownedItems, updateBatchModeAny, commandWALIntent, admission)
@@ -15869,10 +15924,10 @@ func (c *Collection) updateBatchSchemaLocked(items []UpdateBatchItem, mode updat
 	if err != nil {
 		return nil, false, err
 	}
-	if err := c.requireColumnStoreCommandWAL(c.meta, nil); err != nil {
+	if err := c.requireColumnStoreCommandWAL(c.currentMeta(), nil); err != nil {
 		return nil, false, err
 	}
-	if err := requireColumnStoreWriteOperationSupported(c.meta, ColumnPublishOperationUpdate); err != nil {
+	if err := requireColumnStoreWriteOperationSupported(c.currentMeta(), ColumnPublishOperationUpdate); err != nil {
 		return nil, false, err
 	}
 	return c.updateBatchOwnedItems(ownedItems, mode, admissions...)
@@ -18137,31 +18192,31 @@ func (c *Collection) updateDocumentOnceApply(documentID []byte, update func(curr
 		_ = snap.Close()
 		return false, false, err
 	}
-	c.meta = catalog.meta
-	plannerOptions, err := collectionPlannerOptionsForDB(c.db, c.meta)
+	c.setMeta(catalog.meta)
+	plannerOptions, err := collectionPlannerOptionsForDB(c.db, c.currentMeta())
 	if err != nil {
 		_ = snap.Close()
 		return false, false, err
 	}
-	if err := c.requireColumnStoreCommandWAL(c.meta, nil); err != nil {
+	if err := c.requireColumnStoreCommandWAL(c.currentMeta(), nil); err != nil {
 		_ = snap.Close()
 		return false, false, err
 	}
-	if err := requireColumnStoreWriteOperationSupported(c.meta, ColumnPublishOperationUpdate); err != nil {
+	if err := requireColumnStoreWriteOperationSupported(c.currentMeta(), ColumnPublishOperationUpdate); err != nil {
 		_ = snap.Close()
 		return false, false, err
 	}
 	stats := CollectionUpdateStats{
 		Items:   1,
-		Indexes: len(c.meta.Indexes),
+		Indexes: len(c.currentMeta().Indexes),
 	}
 	plannerOptions = collectionOptionsWithTemplateV1Resolver(plannerOptions, snap, catalog)
-	primaryOnlyUpdate := len(c.meta.Indexes) == 0 && len(c.meta.TextIndexes) == 0
+	primaryOnlyUpdate := len(c.currentMeta().Indexes) == 0 && len(c.currentMeta().TextIndexes) == 0
 	baseUserRoot := snapshotUserRoot(snap)
 	baseSystemRoot := snapshotSystemRoot(snap)
 	baseCommitSeq := snapshotCommitSeq(snap)
 
-	primaryRootName := collectionPrimaryRootName(c.meta.Name)
+	primaryRootName := collectionPrimaryRootName(c.currentMeta().Name)
 	phaseStart := updateBatchStatsNow(detailedStats)
 	currentValue, found, err := collectionGetAppendAtCatalogRoot(snap, catalog, primaryRootName, documentID, nil)
 	stats.CurrentRead += updateBatchStatsSince(detailedStats, phaseStart)
@@ -18179,7 +18234,7 @@ func (c *Collection) updateDocumentOnceApply(documentID []byte, update func(curr
 	}
 	stats.Matched = 1
 	var semanticReclaimValue []byte
-	if columnStoreRetainedPayloadUsesSemanticStreamV1(c.meta.Options.ColumnStore) {
+	if columnStoreRetainedPayloadUsesSemanticStreamV1(c.currentMeta().Options.ColumnStore) {
 		if _, _, ok, err := parseColumnRetainedSemanticStreamV1Locator(currentValue); err != nil {
 			_ = snap.Close()
 			return false, false, err
@@ -18187,7 +18242,7 @@ func (c *Collection) updateDocumentOnceApply(documentID []byte, update func(curr
 			semanticReclaimValue = bytes.Clone(currentValue)
 		}
 	}
-	if columnStoreCanReconstructDocument(c.meta) {
+	if columnStoreCanReconstructDocument(c.currentMeta()) {
 		currentValue, err = c.reconstructColumnDocumentAtSnapshot(snap, catalog, documentID, currentValue)
 		if err != nil {
 			_ = snap.Close()
@@ -18201,7 +18256,7 @@ func (c *Collection) updateDocumentOnceApply(documentID []byte, update func(curr
 		_ = snap.Close()
 		return false, false, err
 	}
-	initCollectionUpdateIndexStats(&stats, c.meta.Name, runtimes, detailedStats)
+	initCollectionUpdateIndexStats(&stats, c.currentMeta().Name, runtimes, detailedStats)
 	currentID, err := captureBSONIDSnapshot(currentValue, plannerOptions)
 	if err != nil {
 		_ = snap.Close()
@@ -18271,8 +18326,8 @@ func (c *Collection) updateDocumentOnceApply(documentID []byte, update func(curr
 	}
 	var retainedPrimaryDocument []byte
 	var retainedSemanticStreamBlocks memtable.Table
-	if columnStoreNeedsRetainedPayloadTransform(c.meta) {
-		prepared, err := prepareColumnRetainedPayloadInsertBatchStorageDocuments(*c.meta.Options.ColumnStore, [][]byte{document}, columnRetainedPayloadTemplateResolver(snap, catalog))
+	if columnStoreNeedsRetainedPayloadTransform(c.currentMeta()) {
+		prepared, err := prepareColumnRetainedPayloadInsertBatchStorageDocuments(*c.currentMeta().Options.ColumnStore, [][]byte{document}, columnRetainedPayloadTemplateResolver(snap, catalog))
 		if err != nil {
 			_ = snap.Close()
 			return false, false, err
@@ -18333,17 +18388,17 @@ func (c *Collection) updateDocumentOnceApply(documentID []byte, update func(curr
 		}
 	}
 
-	rootNames := make([]string, 0, 2+len(runtimes)+len(c.meta.TextIndexes)*3)
-	baseRootIDs := make(map[string]uint64, 2+len(runtimes)+len(c.meta.TextIndexes)*3)
-	policies := make([]backenddb.OrderedRootStoragePolicy, 0, 2+len(runtimes)+len(c.meta.TextIndexes)*3)
-	deltaTables := make([]memtable.Table, 0, 2+len(runtimes)+len(c.meta.TextIndexes)*3)
+	rootNames := make([]string, 0, 2+len(runtimes)+len(c.currentMeta().TextIndexes)*3)
+	baseRootIDs := make(map[string]uint64, 2+len(runtimes)+len(c.currentMeta().TextIndexes)*3)
+	policies := make([]backenddb.OrderedRootStoragePolicy, 0, 2+len(runtimes)+len(c.currentMeta().TextIndexes)*3)
+	deltaTables := make([]memtable.Table, 0, 2+len(runtimes)+len(c.currentMeta().TextIndexes)*3)
 
 	if len(templateRecords) > 0 {
 		phaseStart = updateBatchStatsNow(detailedStats)
 		templatePlan := &insertBatchPlan{}
 		if err := (insertBatchPlanner{
-			collection:             c.meta.Name,
-			templateRoot:           collectionTemplateRootName(c.meta.Name),
+			collection:             c.currentMeta().Name,
+			templateRoot:           collectionTemplateRootName(c.currentMeta().Name),
 			options:                plannerOptions,
 			cloneTemplateRunValues: true,
 		}).emitTemplateRun(templatePlan, templateRecords); err != nil {
@@ -18375,7 +18430,7 @@ func (c *Collection) updateDocumentOnceApply(documentID []byte, update func(curr
 	if c.typedGraphEncodedAdmissionEnabled() {
 		// The complete prepared root tables are admitted together below.
 		deltaTables = append(deltaTables, primaryTable)
-	} else if pointerizedPrimaryTable, pointerized, err := pointerizeCollectionRunTableValuesForRoot(c.db, c.meta, primaryRootName, primaryTable); err != nil {
+	} else if pointerizedPrimaryTable, pointerized, err := pointerizeCollectionRunTableValuesForRoot(c.db, c.currentMeta(), primaryRootName, primaryTable); err != nil {
 		_ = snap.Close()
 		resetCollectionTables(append(deltaTables, primaryTable))
 		return false, false, err
@@ -18386,14 +18441,14 @@ func (c *Collection) updateDocumentOnceApply(documentID []byte, update func(curr
 	} else {
 		deltaTables = append(deltaTables, primaryTable)
 	}
-	if err := appendColumnRetainedSemanticStreamV1BlockDeltas(c.db, catalog, c.meta, retainedSemanticStreamBlocks, &rootNames, baseRootIDs, &policies, &deltaTables); err != nil {
+	if err := appendColumnRetainedSemanticStreamV1BlockDeltas(c.db, catalog, c.currentMeta(), retainedSemanticStreamBlocks, &rootNames, baseRootIDs, &policies, &deltaTables); err != nil {
 		_ = snap.Close()
 		resetCollectionRunTable(retainedSemanticStreamBlocks)
 		resetCollectionTables(deltaTables)
 		return false, false, err
 	}
 	retainedSemanticStreamBlocks = nil
-	if err := appendColumnRetainedSemanticStreamV1ReclaimDeltas(c.db, snap, catalog, c.meta, [][]byte{documentID}, [][]byte{semanticReclaimValue}, [][]byte{primaryDocument}, &rootNames, baseRootIDs, &policies, &deltaTables); err != nil {
+	if err := appendColumnRetainedSemanticStreamV1ReclaimDeltas(c.db, snap, catalog, c.currentMeta(), [][]byte{documentID}, [][]byte{semanticReclaimValue}, [][]byte{primaryDocument}, &rootNames, baseRootIDs, &policies, &deltaTables); err != nil {
 		_ = snap.Close()
 		resetCollectionTables(deltaTables)
 		return false, false, err
@@ -18403,7 +18458,7 @@ func (c *Collection) updateDocumentOnceApply(documentID []byte, update func(curr
 	if indexStateChanged {
 		if persistIndexStateForOptions(plannerOptions) {
 			phaseStart = updateBatchStatsNow(detailedStats)
-			stateRootName := collectionIndexStateRootName(c.meta.Name)
+			stateRootName := collectionIndexStateRootName(c.currentMeta().Name)
 			stateRootID := catalog.rootID(stateRootName)
 			rootNames = append(rootNames, stateRootName)
 			baseRootIDs[stateRootName] = stateRootID
@@ -18430,7 +18485,7 @@ func (c *Collection) updateDocumentOnceApply(documentID []byte, update func(curr
 			if !documentIndexRuntimeChanged(oldState, newState, runtime) {
 				continue
 			}
-			rootName := collectionSecondaryRootName(c.meta.Name, runtime.def.name)
+			rootName := collectionSecondaryRootName(c.currentMeta().Name, runtime.def.name)
 			rootID := catalog.rootID(rootName)
 			table := newCollectionRunTable(0)
 			runStats := CollectionUpdateSecondaryRunStats{IndexName: runtime.def.name}
@@ -18484,7 +18539,7 @@ func (c *Collection) updateDocumentOnceApply(documentID []byte, update func(curr
 		}
 		stats.SecondaryRunBuild += updateBatchStatsSince(detailedStats, phaseStart)
 	}
-	if len(c.meta.TextIndexes) > 0 {
+	if len(c.currentMeta().TextIndexes) > 0 {
 		textChanged := []preparedBatchUpdate{{documentID: documentID, document: document}}
 		if err := appendTextIndexUpdateDeltas(snap, catalog, plannerOptions, textChanged, &rootNames, baseRootIDs, &policies, &deltaTables); err != nil {
 			_ = snap.Close()
@@ -18499,14 +18554,14 @@ func (c *Collection) updateDocumentOnceApply(documentID []byte, update func(curr
 	defer func() {
 		resetCollectionTables(deltaTables)
 	}()
-	coalescedRootNames, publishDeltaTables, publishPolicies, cleanupCoalesced, err := coalesceCollectionRootDeltaTables(c.meta.Name, rootNames, deltaTables, policies)
+	coalescedRootNames, publishDeltaTables, publishPolicies, cleanupCoalesced, err := coalesceCollectionRootDeltaTables(c.currentMeta().Name, rootNames, deltaTables, policies)
 	if err != nil {
 		return false, false, err
 	}
 	defer cleanupCoalesced()
 	var commandWALIntent *backenddb.CommandWALIntent
 	var columnDocuments []columnWriteDocument
-	if columnStoreWriteEnabled(c.meta) && c.commandWALActive(nil) {
+	if columnStoreWriteEnabled(c.currentMeta()) && c.commandWALActive(nil) {
 		docs := []commitlog.CollectionDocument{{ID: bytes.Clone(documentID), Document: bytes.Clone(commandWALDocument)}}
 		columnDocuments = columnWriteDocumentsFromCommitLog(docs)
 		commandWALIntent, err = c.newCollectionUpdateCommandWALIntent(docs, nil)
@@ -18515,9 +18570,9 @@ func (c *Collection) updateDocumentOnceApply(documentID []byte, update func(curr
 		}
 	}
 	var immediateColumnInput columnWritePublishInput
-	if columnStoreWriteEnabled(c.meta) {
+	if columnStoreWriteEnabled(c.currentMeta()) {
 		immediateColumnInput = columnWritePublishInput{
-			meta: c.meta, catalog: catalog, baseCommitSeq: baseCommitSeq, baseSystemRoot: baseSystemRoot,
+			meta: c.currentMeta(), catalog: catalog, baseCommitSeq: baseCommitSeq, baseSystemRoot: baseSystemRoot,
 			rootNames: cloneColumnPublishRootNames(coalescedRootNames), baseRootIDs: cloneColumnPublishBaseRootIDs(baseRootIDs),
 			commandWALIntent: commandWALIntent, rawPublishLocked: true, operation: ColumnPublishOperationUpdate,
 			documents: columnDocuments, rows: 1, rowRemainderBytes: rowRemainderBytes,
@@ -18529,18 +18584,18 @@ func (c *Collection) updateDocumentOnceApply(documentID []byte, update func(curr
 		}
 		defer cleanup()
 	}
-	publishDeltaTables, cleanupPointerized, err := pointerizeCollectionRootDeltaTables(c.db, c.meta, coalescedRootNames, publishDeltaTables)
+	publishDeltaTables, cleanupPointerized, err := pointerizeCollectionRootDeltaTables(c.db, c.currentMeta(), coalescedRootNames, publishDeltaTables)
 	if err != nil {
 		return false, false, err
 	}
 	defer cleanupPointerized()
-	ordered, cleanupDeltas, err := buildRootDeltaBatchPublishInputsFromTables(c.meta.Name, coalescedRootNames, publishDeltaTables, baseRootIDs, publishPolicies)
+	ordered, cleanupDeltas, err := buildRootDeltaBatchPublishInputsFromTables(c.currentMeta().Name, coalescedRootNames, publishDeltaTables, baseRootIDs, publishPolicies)
 	if err != nil {
 		return false, false, err
 	}
 	var deltaStats collectionRootDeltaPlanStats
 	if c.writeDomain != nil {
-		deltaStats = collectionRootDeltaPlanStatsFromOrdered(c.meta.Name, coalescedRootNames, ordered)
+		deltaStats = collectionRootDeltaPlanStatsFromOrdered(c.currentMeta().Name, coalescedRootNames, ordered)
 	}
 	preflight := func() error {
 		return c.validateMutationRootDescriptors(snap.Pager(), baseUserRoot, baseSystemRoot, baseCommitSeq)
@@ -18550,13 +18605,13 @@ func (c *Collection) updateDocumentOnceApply(documentID []byte, update func(curr
 	var rootIDs []uint64
 	var publishMeta CollectionMeta
 	var publishRootNames []string
-	if columnStoreWriteEnabled(c.meta) {
+	if columnStoreWriteEnabled(c.currentMeta()) {
 		err = c.withCommandWALPublishCoordinatorAdmission(commandWALIntent, admission, preflight, func() error {
 			newSystemRoot, rootIDs, publishMeta, publishRootNames, err = c.publishRootDeltaBatchGroupMaybeColumn(ordered, preflight, immediateColumnInput)
 			return err
 		})
 	} else {
-		publishMeta = c.meta
+		publishMeta = c.currentMeta()
 		publishRootNames = coalescedRootNames
 		newSystemRoot, rootIDs, err = c.db.PublishOrderedRootDeltaBatchGroupWithPreflightAndSystemDeltaBuilder(ordered, preflight, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
 			return c.buildRootDescriptorSystemDeltaIterator(baseCommitSeq, baseSystemRoot, coalescedRootNames, baseRootIDs, rootIDs)
@@ -18568,10 +18623,10 @@ func (c *Collection) updateDocumentOnceApply(documentID []byte, update func(curr
 		return false, false, err
 	}
 	if len(rootIDs) != len(publishRootNames) {
-		return false, false, unexpectedOrderedRootCountError(c.meta.Name, len(publishRootNames), len(rootIDs))
+		return false, false, unexpectedOrderedRootCountError(c.currentMeta().Name, len(publishRootNames), len(rootIDs))
 	}
 	nextCatalog := cloneCatalogWithRootUpdates(catalog, publishMeta, publishRootNames, rootIDs)
-	c.meta = publishMeta
+	c.setMeta(publishMeta)
 	c.rememberCatalogAtSystemRoot(newSystemRoot, nextCatalog)
 	c.noteWriteDomainCatalog(newSystemRoot, nextCatalog)
 	if c.writeDomain != nil {
@@ -19454,7 +19509,7 @@ func (c *Collection) updateBatchOnce(items []updateBatchItem, mode updateBatchMo
 						if err := c.validateUpdateBatchPlanRootDescriptors(plan); err != nil {
 							return err
 						}
-						c.meta = plan.meta
+						c.setMeta(plan.meta)
 						if commandWALBufferedMode {
 							intent, err := c.newCollectionUpdateCommandWALIntent(nil, nil)
 							if err != nil {
@@ -19489,7 +19544,7 @@ func (c *Collection) updateBatchOnce(items []updateBatchItem, mode updateBatchMo
 						return bufferErr
 					}
 					if buffered {
-						c.meta = plan.meta
+						c.setMeta(plan.meta)
 						results = plan.results
 						return nil
 					}
@@ -19571,7 +19626,7 @@ func (c *Collection) updateBatchOnce(items []updateBatchItem, mode updateBatchMo
 			if err := c.requireColumnStoreCommandWAL(plan.meta, commandWALIntent); err != nil {
 				return err
 			}
-			c.meta = plan.meta
+			c.setMeta(plan.meta)
 			if c.commandWALActive(commandWALIntent) {
 				if commandWALIntent == nil {
 					commandWALIntent, err = c.newCollectionUpdateCommandWALIntent(nil, nil)
@@ -19680,7 +19735,7 @@ func updateBatchCanStageDirectNoIndexTableUpdate(c *Collection, domain *collecti
 	if !c.canBufferDirectUpdateAck() || !updateBatchItemsAllHaveBSONSet(items) {
 		return false
 	}
-	meta := c.meta
+	meta := c.currentMeta()
 	if domain.loaded {
 		meta = domain.meta
 	}
@@ -19709,7 +19764,7 @@ func (c *Collection) shouldPlanUpdateBatchWithBufferedWrites(mode updateBatchMod
 	if hasBufferedNoIndexTableWritesLocked(domain) {
 		return updateBatchCanStageDirectNoIndexTableUpdate(c, domain, mode, items)
 	}
-	return hasBufferedPrimaryWritesLocked(domain, c.meta.Name)
+	return hasBufferedPrimaryWritesLocked(domain, c.currentMeta().Name)
 }
 
 func updateBatchCanReadBufferedDomainLocked(domain *collectionWriteDomain, meta CollectionMeta, baseSystemRoot uint64) bool {
@@ -21036,7 +21091,7 @@ func (c *Collection) publishUpdateBatchPlanLocked(plan *updateBatchPlan, command
 			return nil, unexpectedOrderedRootCountError(plan.meta.Name, len(publishRootNames), len(rootIDs))
 		}
 		nextCatalog := cloneCatalogWithRootUpdates(plan.catalog, publishMeta, publishRootNames, rootIDs)
-		c.meta = publishMeta
+		c.setMeta(publishMeta)
 		c.rememberCatalogAtSystemRoot(newSystemRoot, nextCatalog)
 		c.noteWriteDomainCatalog(newSystemRoot, nextCatalog)
 		if c.writeDomain != nil {
@@ -21067,7 +21122,7 @@ func (c *Collection) publishUpdateBatchPlanLocked(plan *updateBatchPlan, command
 		return nil, unexpectedOrderedRootCountError(plan.meta.Name, len(coalescedRootNames), len(rootIDs))
 	}
 	nextCatalog := cloneCatalogWithRootUpdates(plan.catalog, plan.meta, coalescedRootNames, rootIDs)
-	c.meta = plan.meta
+	c.setMeta(plan.meta)
 	c.rememberCatalogAtSystemRoot(newSystemRoot, nextCatalog)
 	c.noteWriteDomainCatalog(newSystemRoot, nextCatalog)
 	if c.writeDomain != nil {
@@ -21169,7 +21224,7 @@ func (c *Collection) stageDirectPrimaryOverlayLocked(domain *collectionWriteDoma
 	if len(plan.meta.Indexes) == 0 {
 		domain.observePrimaryOnlyUpdateBatch(plan.stats.Items, plan.stats.Matched, plan.stats.Modified, false, collectionRootDeltaPlanStats{})
 	}
-	c.meta = plan.meta
+	c.setMeta(plan.meta)
 	plan.stats.BufferedBatches = 1
 	return true, nil
 }
@@ -21238,7 +21293,7 @@ func (c *Collection) stageDirectNoIndexTableUpdateLocked(domain *collectionWrite
 	if modifiedCount > 0 {
 		domain.observePrimaryOnlyUpdateBatch(plan.stats.Items, plan.stats.Matched, plan.stats.Modified, false, collectionRootDeltaPlanStats{})
 	}
-	c.meta = plan.meta
+	c.setMeta(plan.meta)
 	plan.stats.BufferedBatches = 1
 	return true, nil
 }
@@ -21413,7 +21468,7 @@ func (c *Collection) bufferDirectUpdateBatchPlanLocked(plan *updateBatchPlan) (b
 		preAppendFreezeTables = detachMutableIndexedRunTablesLocked(domain)
 	}
 	var checkpoint bufferedIndexedCheckpoint
-	collectionMetaCheckpoint := c.meta
+	collectionMetaCheckpoint := c.currentMeta()
 	rollbackOnError := shouldAutoFlushAfterAdding
 	if shouldAutoFlushAfterAdding {
 		checkpoint = checkpointBufferedIndexedDomain(domain)
@@ -21534,7 +21589,7 @@ func (c *Collection) bufferDirectUpdateBatchPlanLocked(plan *updateBatchPlan) (b
 			}); err != nil {
 				if rollbackOnError {
 					rollbackBufferedIndexedDomain(domain, checkpoint)
-					c.meta = collectionMetaCheckpoint
+					c.setMeta(collectionMetaCheckpoint)
 				}
 				return false, err
 			}
@@ -21568,7 +21623,7 @@ func (c *Collection) bufferDirectUpdateBatchPlanLocked(plan *updateBatchPlan) (b
 	if primaryOnlyDirectUpdate {
 		domain.observePrimaryOnlyUpdateBatch(plan.stats.Items, plan.stats.Matched, plan.stats.Modified, false, collectionRootDeltaPlanStats{})
 	}
-	c.meta = plan.meta
+	c.setMeta(plan.meta)
 	var compactedObsolete []memtable.Table
 	if !primaryOnlyDirectUpdate {
 		var err error
@@ -21576,7 +21631,7 @@ func (c *Collection) bufferDirectUpdateBatchPlanLocked(plan *updateBatchPlan) (b
 		if err != nil {
 			if rollbackOnError {
 				rollbackBufferedIndexedDomain(domain, checkpoint)
-				c.meta = collectionMetaCheckpoint
+				c.setMeta(collectionMetaCheckpoint)
 			}
 			return false, err
 		}
@@ -21602,7 +21657,7 @@ func (c *Collection) bufferDirectUpdateBatchPlanLocked(plan *updateBatchPlan) (b
 			// flush failure is commit-ambiguous and the deferred poison forces recovery.
 			if rollbackOnError {
 				rollbackBufferedIndexedDomain(domain, checkpoint)
-				c.meta = collectionMetaCheckpoint
+				c.setMeta(collectionMetaCheckpoint)
 			}
 			return false, err
 		}
@@ -21761,7 +21816,7 @@ func (c *Collection) bufferUpdateBatchPlanLocked(plan *updateBatchPlan) (bool, e
 		}
 	}
 	var checkpoint bufferedIndexedCheckpoint
-	collectionMetaCheckpoint := c.meta
+	collectionMetaCheckpoint := c.currentMeta()
 	rollbackOnError := shouldAutoFlushAfterAdding
 	if shouldAutoFlushAfterAdding {
 		checkpoint = checkpointBufferedIndexedDomain(domain)
@@ -21794,7 +21849,7 @@ func (c *Collection) bufferUpdateBatchPlanLocked(plan *updateBatchPlan) (bool, e
 				domain.primaryRunIndex = nil
 				if rollbackOnError {
 					rollbackBufferedIndexedDomain(domain, checkpoint)
-					c.meta = collectionMetaCheckpoint
+					c.setMeta(collectionMetaCheckpoint)
 				}
 				return false, err
 			}
@@ -21807,7 +21862,7 @@ func (c *Collection) bufferUpdateBatchPlanLocked(plan *updateBatchPlan) (bool, e
 				plan.stats.BufferStageUniqueIdx += updateBatchStatsSince(detailedStats, phaseStart)
 				if rollbackOnError {
 					rollbackBufferedIndexedDomain(domain, checkpoint)
-					c.meta = collectionMetaCheckpoint
+					c.setMeta(collectionMetaCheckpoint)
 				}
 				return false, err
 			}
@@ -21861,7 +21916,7 @@ func (c *Collection) bufferUpdateBatchPlanLocked(plan *updateBatchPlan) (bool, e
 	if err := domain.notePrimaryWriteTableLocked(primaryWriteTable, domain.writeGeneration); err != nil {
 		if rollbackOnError {
 			rollbackBufferedIndexedDomain(domain, checkpoint)
-			c.meta = collectionMetaCheckpoint
+			c.setMeta(collectionMetaCheckpoint)
 		}
 		return false, err
 	}
@@ -21869,12 +21924,12 @@ func (c *Collection) bufferUpdateBatchPlanLocked(plan *updateBatchPlan) (bool, e
 		rollbackGeneration = domain.writeGeneration
 	}
 	domain.observeIndexedStage(modifiedCount, stagedBytes, stagedRootRuns)
-	c.meta = plan.meta
+	c.setMeta(plan.meta)
 	compactedObsolete, err := maybeCompactBufferedIndexedMutableRunsLocked(domain, plan.meta.Options)
 	if err != nil {
 		if rollbackOnError {
 			rollbackBufferedIndexedDomain(domain, checkpoint)
-			c.meta = collectionMetaCheckpoint
+			c.setMeta(collectionMetaCheckpoint)
 		}
 		return false, err
 	}
@@ -21891,7 +21946,7 @@ func (c *Collection) bufferUpdateBatchPlanLocked(plan *updateBatchPlan) (bool, e
 		if err != nil {
 			if rollbackOnError {
 				rollbackBufferedIndexedDomain(domain, checkpoint)
-				c.meta = collectionMetaCheckpoint
+				c.setMeta(collectionMetaCheckpoint)
 			}
 			return false, err
 		}
@@ -22229,7 +22284,7 @@ func (c *Collection) collectionName() string {
 	if c.name != "" {
 		return c.name
 	}
-	return c.meta.Name
+	return c.currentMeta().Name
 }
 
 func cachedWriteDomainCatalogForState(domain *collectionWriteDomain, systemRoot, commitSeq uint64) *collectionCatalog {
@@ -22799,10 +22854,10 @@ func (c *Collection) bufferIndexedDeleteTablesLocked(
 		return false, err
 	}
 	checkpoint := checkpointBufferedIndexedDomain(domain)
-	collectionMetaCheckpoint := c.meta
+	collectionMetaCheckpoint := c.currentMeta()
 	rollback := func() {
 		rollbackBufferedIndexedDomain(domain, checkpoint)
-		c.meta = collectionMetaCheckpoint
+		c.setMeta(collectionMetaCheckpoint)
 	}
 	if domain.count == 0 {
 		c.initializeWriteDomainFromCatalogLocked(domain, catalog, baseCommitSeq, baseSystemRoot)
@@ -22875,7 +22930,7 @@ func (c *Collection) bufferIndexedDeleteTablesLocked(
 		return false, err
 	}
 	domain.observeIndexedStage(deleted, stagedBytes, stagedRootRuns)
-	c.meta = meta
+	c.setMeta(meta)
 	compactedObsolete, err := maybeCompactBufferedIndexedMutableRunsLocked(domain, meta.Options)
 	if err != nil {
 		rollback()
@@ -23074,14 +23129,14 @@ func orderedDocumentIndexStateEmpty(state orderedDocumentIndexState) bool {
 
 func (c *Collection) buildRootDescriptorSystemIterator(rootNames []string, baseRootIDs map[string]uint64, rootIDs []uint64) (iterator.UnsafeIterator, error) {
 	if len(rootIDs) != len(rootNames) {
-		return nil, unexpectedOrderedRootCountError(c.meta.Name, len(rootNames), len(rootIDs))
+		return nil, unexpectedOrderedRootCountError(c.currentMeta().Name, len(rootNames), len(rootIDs))
 	}
 	current := c.db.AcquireSnapshot()
 	if current == nil {
 		return nil, backenddb.ErrClosed
 	}
 	defer func() { _ = current.Close() }()
-	catalog, err := loadCollectionCatalog(current, c.meta.Name)
+	catalog, err := loadCollectionCatalog(current, c.currentMeta().Name)
 	if err != nil {
 		return nil, err
 	}
@@ -23097,7 +23152,7 @@ func (c *Collection) buildRootDescriptorSystemIterator(rootNames []string, baseR
 	for i, rootName := range rootNames {
 		updates[systemCollectionRootKey(rootName)] = encodeRootID(rootIDs[i])
 	}
-	if err := c.addDocumentMutationGenerationUpdate(updates, c.meta, rootNames); err != nil {
+	if err := c.addDocumentMutationGenerationUpdate(updates, c.currentMeta(), rootNames); err != nil {
 		return nil, err
 	}
 	return buildSystemTargetIterator(current, updates)
@@ -23114,7 +23169,7 @@ func (c *Collection) buildRootDescriptorSystemDeltaIterator(expectedCommitSeq, e
 	if c == nil || c.db == nil {
 		return nil, backenddb.ErrClosed
 	}
-	return c.buildRootDescriptorSystemDeltaIteratorForMeta(c.meta, expectedCommitSeq, expectedSystemRoot, rootNames, baseRootIDs, rootIDs)
+	return c.buildRootDescriptorSystemDeltaIteratorForMeta(c.currentMeta(), expectedCommitSeq, expectedSystemRoot, rootNames, baseRootIDs, rootIDs)
 }
 
 func (c *Collection) buildRootDescriptorSystemDeltaIteratorForMeta(meta CollectionMeta, expectedCommitSeq, expectedSystemRoot uint64, rootNames []string, baseRootIDs map[string]uint64, rootIDs []uint64) (iterator.UnsafeIterator, error) {
@@ -23215,7 +23270,7 @@ func (c *Collection) validateRootDescriptorSystemDelta(expectedCommitSeq, expect
 	if c == nil || c.db == nil {
 		return backenddb.ErrClosed
 	}
-	return c.validateRootDescriptorSystemDeltaForMeta(c.meta, expectedCommitSeq, expectedSystemRoot, rootNames, baseRootIDs)
+	return c.validateRootDescriptorSystemDeltaForMeta(c.currentMeta(), expectedCommitSeq, expectedSystemRoot, rootNames, baseRootIDs)
 }
 
 func (c *Collection) validateRootDescriptorSystemDeltaForMeta(meta CollectionMeta, expectedCommitSeq, expectedSystemRoot uint64, rootNames []string, baseRootIDs map[string]uint64) error {
@@ -23643,7 +23698,8 @@ func (c *Collection) NewStoredDocumentJSONMaterializer() (*StoredDocumentJSONMat
 	if c.db == nil {
 		return nil, errCollectionDBNil
 	}
-	documentFormat, err := normalizeDocumentFormat(c.meta.Options.DocumentFormat)
+	meta := c.currentMeta()
+	documentFormat, err := normalizeDocumentFormat(meta.Options.DocumentFormat)
 	if err != nil {
 		return nil, err
 	}
@@ -23670,12 +23726,12 @@ func (c *Collection) NewStoredDocumentJSONMaterializer() (*StoredDocumentJSONMat
 		if catalog == nil {
 			return nil, errCollectionNotFound
 		}
-		plannerOptions, err := collectionPlannerOptionsForDB(c.db, c.meta)
+		plannerOptions, err := collectionPlannerOptionsForDB(c.db, meta)
 		if err != nil {
 			return nil, err
 		}
 		plannerOptions = collectionOptionsWithTemplateV1Resolver(plannerOptions, snap, catalog)
-		bufferedTemplateRuns, err = cloneBufferedTemplateV1Runs(c.writeDomain, c.meta.Name)
+		bufferedTemplateRuns, err = cloneBufferedTemplateV1Runs(c.writeDomain, meta.Name)
 		if err != nil {
 			return nil, err
 		}
@@ -23697,7 +23753,7 @@ func (c *Collection) NewStoredDocumentJSONMaterializer() (*StoredDocumentJSONMat
 			},
 		}, nil
 	default:
-		return nil, fmt.Errorf("collections: unsupported document format %q", c.meta.Options.DocumentFormat)
+		return nil, fmt.Errorf("collections: unsupported document format %q", meta.Options.DocumentFormat)
 	}
 }
 
@@ -23731,7 +23787,7 @@ func (c *Collection) GetIntoWithFormat(documentID []byte, dst []byte) ([]byte, D
 	if err != nil {
 		return val, "", false, err
 	}
-	return val, c.meta.Options.DocumentFormat, found, nil
+	return val, c.currentMeta().Options.DocumentFormat, found, nil
 }
 
 func (c *Collection) GetInto(documentID []byte, dst []byte) ([]byte, bool, error) {
@@ -23834,10 +23890,10 @@ func (c *Collection) getBufferedDocumentInto(documentID []byte, dst []byte) ([]b
 	}
 	meta := domain.meta
 	if meta.Name == "" {
-		meta = c.meta
+		meta = c.currentMeta()
 	}
 	needsColumnDocumentIndex := bufferedNonColumnJSONNeedsReconstruction(meta) && pendingBufferedColumnDocumentIndexNeedsBuildLocked(domain)
-	if (domain.primaryRunIndex == nil && hasBufferedPrimaryRootRuns(domain, c.meta.Name)) || needsColumnDocumentIndex {
+	if (domain.primaryRunIndex == nil && hasBufferedPrimaryRootRuns(domain, c.currentMeta().Name)) || needsColumnDocumentIndex {
 		domain.mu.RUnlock()
 		return c.getBufferedDocumentIntoWithPrimaryRunIndex(documentID, dst)
 	}
@@ -23853,8 +23909,8 @@ func (c *Collection) getBufferedDocumentIntoWithPrimaryRunIndex(documentID []byt
 	if domain.count == 0 {
 		return nil, false, false, nil
 	}
-	if domain.primaryRunIndex == nil && hasBufferedPrimaryRootRuns(domain, c.meta.Name) {
-		collectionName := bufferedDomainCollectionName(domain, c.meta.Name)
+	if domain.primaryRunIndex == nil && hasBufferedPrimaryRootRuns(domain, c.currentMeta().Name) {
+		collectionName := bufferedDomainCollectionName(domain, c.currentMeta().Name)
 		index, err := rebuildBufferedPrimaryRunIndex(collectionName, pendingIndexedRootRunMapLocked(domain))
 		if err == nil {
 			if index == nil {
@@ -23865,7 +23921,7 @@ func (c *Collection) getBufferedDocumentIntoWithPrimaryRunIndex(documentID []byt
 	}
 	meta := domain.meta
 	if meta.Name == "" {
-		meta = c.meta
+		meta = c.currentMeta()
 	}
 	if bufferedNonColumnJSONNeedsReconstruction(meta) {
 		buildPendingBufferedColumnDocumentIndexesLocked(domain)
@@ -23951,7 +24007,7 @@ func (c *Collection) getBufferedDocumentIntoLocked(domain *collectionWriteDomain
 	table := domain.table
 	meta := domain.meta
 	if meta.Name == "" {
-		meta = c.meta
+		meta = c.currentMeta()
 	}
 	if _, ok := lookupPendingFullDocumentLocked(domain, documentID); ok || bufferedNonColumnJSONNeedsReconstruction(meta) {
 		return c.getBufferedFullDocumentIntoLocked(domain, documentID, dst)
@@ -23976,7 +24032,7 @@ func (c *Collection) getBufferedDocumentIntoLocked(domain *collectionWriteDomain
 		return append(dst[:0], ref.value...), true, true, nil
 	}
 	if hasBufferedIndexedRootRuns(domain) {
-		name := collectionPrimaryRootName(c.meta.Name)
+		name := collectionPrimaryRootName(c.currentMeta().Name)
 		if domain.meta.Name != "" {
 			name = collectionPrimaryRootName(domain.meta.Name)
 		}
@@ -24024,7 +24080,7 @@ func bufferedNonColumnJSONNeedsReconstruction(meta CollectionMeta) bool {
 func (c *Collection) getBufferedFullDocumentIntoLocked(domain *collectionWriteDomain, documentID, dst []byte) ([]byte, bool, bool, error) {
 	meta := domain.meta
 	if meta.Name == "" {
-		meta = c.meta
+		meta = c.currentMeta()
 	}
 	rootName := collectionPrimaryRootName(meta.Name)
 	mutable := indexedFlushUnit{
@@ -24118,7 +24174,7 @@ func (c *Collection) getCurrentPrimaryRootRunEntryLocked(domain *collectionWrite
 	if c == nil || domain == nil {
 		return nil, page.ValuePtr{}, 0, false
 	}
-	name := collectionPrimaryRootName(c.meta.Name)
+	name := collectionPrimaryRootName(c.currentMeta().Name)
 	if domain.meta.Name != "" {
 		name = collectionPrimaryRootName(domain.meta.Name)
 	}

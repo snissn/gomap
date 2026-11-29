@@ -406,7 +406,7 @@ func (c *Collection) installVectorPartitionLiveReplayAttemptV1(attempt *vectorPa
 		if snap == nil {
 			return backenddb.ErrClosed
 		}
-		catalog, err := loadCollectionCatalog(snap, c.meta.Name)
+		catalog, err := loadCollectionCatalog(snap, c.currentMeta().Name)
 		if err != nil {
 			_ = snap.Close()
 			return err

@@ -732,7 +732,7 @@ func vectorPartitionRouterBuildingFixtureV1(t *testing.T, database *backenddb.DB
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg := *collection.meta.Options.ColumnStore
+	cfg := *collection.currentMeta().Options.ColumnStore
 	refs, resources, err := AppendColumnPhysicalAssetsWithStableResources(
 		database.ColumnAssetRootDir(), cfg, 990,
 		[]StableColumnPhysicalAssetAppend{

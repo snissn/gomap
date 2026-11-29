@@ -6602,10 +6602,12 @@ func TestSearchVectorIndexColumnGraphUsesSnapshotMetadataV4(t *testing.T) {
 		t.Fatalf("RebuildVectorIndex: %v", err)
 	}
 	mutated := false
-	for i := range col.meta.VectorIndexes {
-		if col.meta.VectorIndexes[i].Name == def.Name {
-			col.meta.VectorIndexes[i].Metric = VectorMetric(255)
-			col.meta.VectorIndexes[i].Strategy = VectorIndexStrategy("invalid_stale_handle_strategy")
+	staleMeta := col.Meta()
+	for i := range staleMeta.VectorIndexes {
+		if staleMeta.VectorIndexes[i].Name == def.Name {
+			staleMeta.VectorIndexes[i].Metric = VectorMetric(255)
+			staleMeta.VectorIndexes[i].Strategy = VectorIndexStrategy("invalid_stale_handle_strategy")
+			col.setMeta(staleMeta)
 			mutated = true
 		}
 	}

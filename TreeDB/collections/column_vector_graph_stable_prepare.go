@@ -187,7 +187,7 @@ func (c *Collection) PrepareVectorIndexStableClosure(name string) (*ColumnVector
 			_ = snap.Close()
 		}
 	}()
-	catalog, err := loadCollectionCatalog(snap, c.meta.Name)
+	catalog, err := loadCollectionCatalog(snap, c.currentMeta().Name)
 	if err != nil {
 		return nil, err
 	}

@@ -443,7 +443,7 @@ func (c *Collection) rebuildVectorIndexWithCommandWALIntentAndOwnerOnce(name str
 		unlockRawPublish()
 		unlockRawPublish = nil
 	}
-	catalog, err := loadCollectionCatalog(snap, c.meta.Name)
+	catalog, err := loadCollectionCatalog(snap, c.currentMeta().Name)
 	if err != nil {
 		return VectorIndexStatus{}, err
 	}
@@ -462,7 +462,7 @@ func (c *Collection) rebuildVectorIndexWithCommandWALIntentAndOwnerOnce(name str
 			return VectorIndexStatus{}, ErrConcurrentMutation
 		}
 	}
-	c.meta = baseMeta
+	c.setMeta(baseMeta)
 	// Construction keeps its existing source snapshot and mutation exclusion,
 	// but must relinquish mutation before waiting for raw publication: a raw
 	// barrier (or a staged writer) may already own raw and need that mutation
@@ -755,7 +755,7 @@ func (c *Collection) rebuildVectorIndexWithCommandWALIntentAndOwnerOnce(name str
 			return VectorIndexStatus{}, err
 		}
 		preparedPublished = true
-		c.meta = updatedMeta
+		c.setMeta(updatedMeta)
 		if capture {
 			rootIDs = rootIDs[:1]
 		}
@@ -765,7 +765,7 @@ func (c *Collection) rebuildVectorIndexWithCommandWALIntentAndOwnerOnce(name str
 	if len(rootIDs) != 1 || rootIDs[0] == 0 {
 		return VectorIndexStatus{}, unexpectedOrderedRootCountError(baseMeta.Name, 1, len(rootIDs))
 	}
-	c.rememberColumnGraphRebuildPublishedCatalog(catalog, c.meta, baseCommitSeq, baseSystemRoot, preflightCommitSeq, preflightSystemRoot, newSystemRoot, rootNames, rootIDs, captured)
+	c.rememberColumnGraphRebuildPublishedCatalog(catalog, c.currentMeta(), baseCommitSeq, baseSystemRoot, preflightCommitSeq, preflightSystemRoot, newSystemRoot, rootNames, rootIDs, captured)
 	status, err = c.columnGraphVectorIndexStatus(def.Name)
 	if err != nil {
 		return VectorIndexStatus{}, err
@@ -1003,7 +1003,7 @@ func (c *Collection) rebuildCosineNormalizedF32V1ColumnGraph(name string, snap *
 	if len(rootIDs) != len(rootNames)+len(baseCopy.names) {
 		return VectorIndexStatus{}, unexpectedOrderedRootCountError(baseMeta.Name, len(rootNames)+len(baseCopy.names), len(rootIDs))
 	}
-	c.meta = updatedMeta
+	c.setMeta(updatedMeta)
 	c.rememberColumnGraphRebuildPublishedCatalog(catalog, updatedMeta, baseCommitSeq, baseSystemRoot, preflightCommitSeq, preflightSystemRoot, newSystemRoot, rootNames, rootIDs[:len(rootNames)], captured)
 	status, err = c.columnGraphVectorIndexStatus(def.Name)
 	if err != nil {
@@ -1448,7 +1448,7 @@ func (c *Collection) rebuildEmptyColumnGraphVectorIndexWithoutBaseManifestRoot(n
 	if len(rootIDs) != 1 || rootIDs[0] == 0 {
 		return VectorIndexStatus{}, unexpectedOrderedRootCountError(baseMeta.Name, 1, len(rootIDs))
 	}
-	c.meta = updatedMeta
+	c.setMeta(updatedMeta)
 	c.rememberColumnGraphRebuildPublishedCatalog(catalog, updatedMeta, baseCommitSeq, baseSystemRoot, preflightCommitSeq, preflightSystemRoot, newSystemRoot, rootNames, rootIDs, captured)
 	status, err = c.columnGraphVectorIndexStatus(def.Name)
 	if err != nil {

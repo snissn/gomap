@@ -361,7 +361,7 @@ func (c *Collection) rewriteTextIndexWithCommandWALIntent(ctx context.Context, i
 		return empty, emptyStorage, "", backenddb.ErrClosed
 	}
 	defer func() { _ = snap.Close() }()
-	catalog, err := loadCollectionCatalog(snap, c.meta.Name)
+	catalog, err := loadCollectionCatalog(snap, c.currentMeta().Name)
 	if err != nil {
 		return empty, emptyStorage, "", err
 	}
@@ -372,7 +372,7 @@ func (c *Collection) rewriteTextIndexWithCommandWALIntent(ctx context.Context, i
 		return empty, emptyStorage, "", err
 	}
 	baseMeta := catalog.meta
-	c.meta = baseMeta
+	c.setMeta(baseMeta)
 	def, ok := findTextIndex(baseMeta.TextIndexes, indexName)
 	if !ok {
 		return empty, emptyStorage, "", ErrIndexNotFound
