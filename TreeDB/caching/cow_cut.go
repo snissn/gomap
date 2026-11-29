@@ -254,9 +254,6 @@ type cowReadCut struct {
 	frozenSemanticRootSet backenddb.NativeSemanticState
 	semanticRootSet       backenddb.NativeSemanticState // immutable semantic/catalog projection installed with this same raw cut
 	catalogProjection     cowNativeCatalogProjection    // derived once from this exact cut; never semantic publication
-	_                     [64]byte
-	refs                  atomic.Int64
-	_                     [56]byte
 	shards                []cowTable
 	frozen                []cowTable // oldest to newest; every member precedes basis
 	frozenSet             *cowFrozenSet
@@ -269,6 +266,10 @@ type cowReadCut struct {
 	leaseStorage          memtable.COWExternalLease
 	cache                 *cowCache
 	inlineShards          [cowReadCutInlineShards]cowTable
+	// Place refs at the tail of the 448-byte size class so concurrent reader
+	// refcount updates stay off the hot immutable prefix (shards/frozen/basis).
+	_    [24]byte
+	refs atomic.Int64
 }
 
 func (c *cowReadCut) initShards(shards int) {

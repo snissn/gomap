@@ -9427,6 +9427,13 @@ func (s *foregroundReaderState) end() uint32 {
 	}
 }
 
+type foregroundReadStampStripe struct {
+	count atomic.Uint32
+	_     [60]byte
+}
+
+const foregroundReadStampStripeCount = 16
+
 type DB struct {
 	flushRequested               atomic.Bool
 	ownedCloseGuard              *backenddb.OwnedCallbackCloseGuard
@@ -10090,6 +10097,7 @@ type DB struct {
 	_                                                            [56]byte
 	lastForegroundReadUnixNano                                   atomic.Int64
 	_                                                            [56]byte
+	foregroundReadStampStripes                                   [foregroundReadStampStripeCount]foregroundReadStampStripe
 	activeForegroundIterators                                    foregroundReaderState
 	_                                                            [56]byte
 	foregroundMaintenanceGraceMu                                 sync.RWMutex
@@ -14960,7 +14968,12 @@ func (db *DB) noteRead() {
 	}
 	last := db.lastForegroundReadUnixNano.Load()
 	if last > 0 && now-last < int64(foregroundReadStampMaxAge) && now >= last {
-		return
+		var anchor byte
+		stripeIdx := ((uint64(uintptr(unsafe.Pointer(&anchor))) * 0x9e3779b97f4a7c15) >> 60) & (foregroundReadStampStripeCount - 1)
+		n := db.foregroundReadStampStripes[stripeIdx].count.Add(1)
+		if n != 1 && n&(foregroundReadStampStride-1) != 0 {
+			return
+		}
 	}
 	db.lastForegroundReadUnixNano.Store(now)
 }
@@ -15029,6 +15042,9 @@ const (
 	// Coalesce foreground write timestamp stores so high-frequency writes avoid
 	// cross-core cache-line invalidation while keeping quiet-window detection accurate.
 	foregroundWriteStampMinAge = time.Millisecond
+	// Sample every 64 foreground reads per cache-line-padded stripe to amortize
+	// lastForegroundReadUnixNano store invalidations while keeping activity updates responsive.
+	foregroundReadStampStride = 64
 	// Low-but-steady reads should still refresh the foreground timestamp often
 	// enough to suppress background maintenance.
 	foregroundReadStampMaxAge = 250 * time.Millisecond

@@ -10,14 +10,15 @@ import (
 	"testing"
 
 	backenddb "github.com/snissn/gomap/TreeDB/db"
+	"github.com/snissn/gomap/TreeDB/internal/hotpathstats"
 	"github.com/snissn/gomap/TreeDB/tree"
 )
 
 // This reuses the canonical pointer fixture; setup and warmup are outside the
 // timed region. Cold route setup is measured separately by ReadAppendOwned.
 func BenchmarkDBOwnedValueLogRoute(b *testing.B) {
-	if os.Getenv("TREEDB_HOT_PATH_STATS") == "" {
-		b.Fatal("TREEDB_HOT_PATH_STATS=1 is required to verify pointer placement")
+	if !hotpathstats.Enabled {
+		b.Fatal("-tags treedb_hot_path_stats is required to verify pointer placement")
 	}
 	var db *DB
 	var keys [][]byte

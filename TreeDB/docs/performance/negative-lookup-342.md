@@ -40,8 +40,8 @@ GOWORK=off GOMAXPROCS=4 GOMEMLIMIT=1GiB go test ./TreeDB -run '^$' \
   -bench '^BenchmarkNegativeLookup$' -benchmem -benchtime=500ms -count=5
 GOWORK=off GOMAXPROCS=4 GOMEMLIMIT=1GiB go test ./TreeDB -run '^$' \
   -bench '^BenchmarkNegativeLookup(Update|Bootstrap)$' -benchmem -benchtime=10x -count=5
-TREEDB_HOT_PATH_STATS=1 GOWORK=off GOMAXPROCS=4 GOMEMLIMIT=1GiB \
-  go test ./TreeDB -run '^$' -bench '^BenchmarkNegativeLookup$' \
+GOWORK=off GOMAXPROCS=4 GOMEMLIMIT=1GiB \
+  go test -tags treedb_hot_path_stats ./TreeDB -run '^$' -bench '^BenchmarkNegativeLookup$' \
   -benchmem -benchtime=10000x -count=1
 ```
 
