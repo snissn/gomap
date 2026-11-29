@@ -1760,7 +1760,7 @@ func (b *commandWALPublicBatch) registerCOWAppend() error {
 	if err != nil {
 		return err
 	}
-	registration, err := b.db.registerPublicCommandWALCollectedWithSpare(b.opCount*64, nil, b.cowState.commandSync, b.cowState.commandSync, b.cowState.collectionSealed, true, nil, b.appendCOWFrame, spare)
+	registration, err := b.db.registerPublicCommandWALCollectedWithSpare(b.opCount*64, nil, b.cowState.commandSync, b.cowState.commandSync, b.cowState.collectionSealed, false, nil, b.appendCOWFrame, spare)
 	b.cowState.registration = registration
 	return err
 }

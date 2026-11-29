@@ -254,6 +254,13 @@ func TestPublicCommandWALCOWFastPublishTicketAdvance(t *testing.T) {
 	if group.publishTicket != 5 || group.publishTicketAtomic.Load() != 5 {
 		t.Fatalf("post-finish publishTicket=%d atomic=%d want 5", group.publishTicket, group.publishTicketAtomic.Load())
 	}
+	// A non-nil publishErr must still poison the group even after publishTicket
+	// has already fast-advanced past pub.ticket.
+	injected := errors.New("post-fast-advance poison")
+	db.finishPublicCommandWALGroupPublication(registrations[0].publicCommandWALPublication, injected)
+	if !errors.Is(group.terminalErr, injected) {
+		t.Fatalf("terminalErr=%v want %v", group.terminalErr, injected)
+	}
 }
 
 func TestPublicCommandWALMixedCOWAndLegacyPreservesPublishOrder(t *testing.T) {
@@ -372,9 +379,13 @@ func TestPublicCommandWALCOWCoalescingWindowPreservedWhenPeerQueued(t *testing.T
 
 	group := &db.commandWALGroupCommit
 	leaderWaiting := make(chan struct{})
-	var leaderWaitOnce sync.Once
+	peerRegistered := make(chan struct{})
+	var leaderWaitOnce, peerRegOnce sync.Once
+	var sawTimerArmed bool
+	var sawTimeoutBeforeWait uint64
 	group.mu.Lock()
 	group.delay = 5 * time.Millisecond
+	group.maxCommits = 2
 	group.testAfterRegister = func(ticket uint64, durable bool) {
 		if ticket == 1 && durable {
 			// Simulate Producer 1's COW cut install aging pendingDeadline past
@@ -383,9 +394,22 @@ func TestPublicCommandWALCOWCoalescingWindowPreservedWhenPeerQueued(t *testing.T
 			group.pendingDeadline = time.Now().Add(-2 * time.Millisecond)
 			group.mu.Unlock()
 		}
+		if ticket == 2 && durable {
+			peerRegOnce.Do(func() { close(peerRegistered) })
+		}
 	}
 	group.testBeforeLeaderWait = func() {
-		leaderWaitOnce.Do(func() { close(leaderWaiting) })
+		leaderWaitOnce.Do(func() {
+			group.mu.Lock()
+			sawTimerArmed = group.timer != nil
+			group.mu.Unlock()
+			sawTimeoutBeforeWait = group.triggerTimeout.Load()
+			close(leaderWaiting)
+			// Hold before select/capture until the peer registers so this test
+			// verifies the preserved-window decision without depending on host
+			// scheduler latency staying under 5ms.
+			<-peerRegistered
+		})
 	}
 	group.mu.Unlock()
 
@@ -413,8 +437,12 @@ func TestPublicCommandWALCOWCoalescingWindowPreservedWhenPeerQueued(t *testing.T
 		t.Fatal("leader did not enter wait")
 	}
 
-	// Producer 2 writes within the preserved 5ms coalescing window; both COW
-	// writes must coalesce into a single sync and fast-advance publishTicket.
+	if !sawTimerArmed || sawTimeoutBeforeWait != 0 {
+		t.Fatalf("expected preserved coalescing window before wait: timerArmed=%t triggerTimeout=%d", sawTimerArmed, sawTimeoutBeforeWait)
+	}
+
+	// Producer 2 registers before the leader captures; both COW writes must
+	// coalesce into a single sync.
 	releasePeer()
 	if err := db.SetSync([]byte("cow-coalesce-2"), []byte("v2")); err != nil {
 		t.Fatalf("SetSync peer: %v", err)
@@ -429,6 +457,6 @@ func TestPublicCommandWALCOWCoalescingWindowPreservedWhenPeerQueued(t *testing.T
 		t.Fatalf("expected 2 coalesced participants, got %d", participants)
 	}
 	if group.publishTicket != 3 || group.publishTicketAtomic.Load() != 3 {
-		t.Fatalf("expected O(1) COW publishTicket=3, got publish=%d atomic=%d", group.publishTicket, group.publishTicketAtomic.Load())
+		t.Fatalf("expected publishTicket=3, got publish=%d atomic=%d", group.publishTicket, group.publishTicketAtomic.Load())
 	}
 }
