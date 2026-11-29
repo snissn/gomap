@@ -10,6 +10,7 @@ import (
 	backenddb "github.com/snissn/gomap/TreeDB/db"
 	"github.com/snissn/gomap/TreeDB/internal/memtable"
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
 )
 
 func bsonSetFastPathComplexMeta(name string) *CollectionMeta {
@@ -736,6 +737,239 @@ func TestNativeBSONSetFastPathMixedExistingAndMissingBatch(t *testing.T) {
 	}
 	if got := bson.Raw(doc).Lookup("score").Int32(); got != 55 {
 		t.Fatalf("score=%d, want 55", got)
+	}
+}
+
+func TestNextBSONElementParityWithBSONCore(t *testing.T) {
+	dec, err := bson.ParseDecimal128("123.45")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := bson.Marshal(bson.D{
+		{Key: "dbl", Value: 3.14159},
+		{Key: "str", Value: "hello world"},
+		{Key: "doc", Value: bson.D{{Key: "nested", Value: int32(7)}}},
+		{Key: "arr", Value: bson.A{int32(1), "two", true}},
+		{Key: "bin", Value: bson.Binary{Subtype: 0x00, Data: []byte{1, 2, 3, 4}}},
+		{Key: "oid", Value: bson.NewObjectID()},
+		{Key: "bool", Value: true},
+		{Key: "dt", Value: bson.DateTime(1700000000000)},
+		{Key: "nil", Value: nil},
+		{Key: "regex", Value: bson.Regex{Pattern: "^abc", Options: "i"}},
+		{Key: "i32", Value: int32(42)},
+		{Key: "ts", Value: bson.Timestamp{T: 100, I: 2}},
+		{Key: "i64", Value: int64(1 << 40)},
+		{Key: "dec", Value: dec},
+		{Key: "min", Value: bson.MinKey{}},
+		{Key: "max", Value: bson.MaxKey{}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rem := raw[4 : len(raw)-1]
+	count := 0
+	for len(rem) > 0 {
+		gotType, gotKey, gotVal, gotLen, gotOK := nextBSONElement(rem)
+		wantElem, _, wantOK := bsoncore.ReadElement(rem)
+		if gotOK != wantOK || !gotOK {
+			t.Fatalf("elem %d ok=%t want %t", count, gotOK, wantOK)
+		}
+		wantVal := wantElem.Value()
+		if gotType != wantVal.Type || !bytes.Equal(gotKey, wantElem.KeyBytes()) || !bytes.Equal(gotVal, wantVal.Data) || gotLen != len(wantElem) {
+			t.Fatalf("elem %d (%q) mismatch: got=(%v, %q, len=%d, elemLen=%d) want=(%v, %q, len=%d, elemLen=%d)",
+				count, gotKey, gotType, gotKey, len(gotVal), gotLen, wantVal.Type, wantElem.KeyBytes(), len(wantVal.Data), len(wantElem))
+		}
+		rem = rem[gotLen:]
+		count++
+	}
+	if count != 16 {
+		t.Fatalf("parsed %d elements, want 16", count)
+	}
+}
+
+func TestBSONSetPatchSameShapeInPlaceAndZeroAlloc(t *testing.T) {
+	orig := bsonSetCustodyTestDoc(t, "u0", 25, 10, "u0@example.com", "hnl")
+	makeSpec := func(fields ...BSONSetField) bsonSetUpdate {
+		t.Helper()
+		specs, err := prepareBSONSetUpdateSpecsInto([]BSONSetUpdateBatchItem{{DocumentID: []byte("u0"), Fields: fields}}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return specs[0]
+	}
+	spec := makeSpec(bsonSetInt32Field(t, "score", 99))
+	want, wantChanged, err := spec.apply(orig)
+	if err != nil || !wantChanged {
+		t.Fatalf("apply: changed=%t err=%v", wantChanged, err)
+	}
+
+	buf := bytes.Clone(orig)
+	modified, sameShape := spec.patchSameShapeInPlace(buf)
+	if !modified || !sameShape || !bytes.Equal(buf, want) {
+		t.Fatalf("in-place mismatch: modified=%t sameShape=%t equal=%t", modified, sameShape, bytes.Equal(buf, want))
+	}
+
+	// Re-applying the same value must be a zero-alloc no-op.
+	modified, sameShape = spec.patchSameShapeInPlace(buf)
+	if modified || !sameShape {
+		t.Fatalf("unchanged in-place: modified=%t sameShape=%t, want false/true", modified, sameShape)
+	}
+
+	// Missing field must return sameShape=false without mutating buf.
+	missingSpec := makeSpec(bsonSetInt32Field(t, "added_field", 7))
+	beforeMissing := bytes.Clone(buf)
+	modified, sameShape = missingSpec.patchSameShapeInPlace(buf)
+	if modified || sameShape || !bytes.Equal(buf, beforeMissing) {
+		t.Fatalf("missing field mutated buf or reported sameShape: modified=%t sameShape=%t equal=%t", modified, sameShape, bytes.Equal(buf, beforeMissing))
+	}
+
+	// Verify 0 heap allocations on same-shape in-place patch.
+	specA := makeSpec(bsonSetInt32Field(t, "score", 101))
+	specB := makeSpec(bsonSetInt32Field(t, "score", 102))
+	allocs := testing.AllocsPerRun(50, func() {
+		specA.patchSameShapeInPlace(buf)
+		specB.patchSameShapeInPlace(buf)
+	})
+	if allocs != 0 {
+		t.Fatalf("patchSameShapeInPlace allocs=%v want 0", allocs)
+	}
+}
+
+func TestNativeBSONSetParallelPointerPrefetchAndNoWALSkip(t *testing.T) {
+	pad := string(bytes.Repeat([]byte("p"), 1024))
+	for _, tc := range []struct {
+		name    string
+		profile treedb.Profile
+	}{
+		{name: "no_wal_fast", profile: treedb.ProfileNoWALFast},
+		{name: "command_wal_relaxed", profile: treedb.ProfileCommandWALRelaxed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			opts := treedb.OptionsFor(tc.profile, dir)
+			opts.MemtableMode = "cow_btree"
+			owner, err := treedb.Open(opts)
+			if err != nil {
+				t.Fatalf("open: %v", err)
+			}
+			backend, err := owner.NativeSemanticBackend()
+			if err != nil {
+				owner.Close()
+				t.Fatalf("backend: %v", err)
+			}
+			manager := NewCollectionManager(backend)
+			meta := &CollectionMeta{
+				Name:    "docs",
+				Options: CollectionOptions{DocumentFormat: DocumentFormatBSON},
+				Indexes: []IndexDefinition{{Name: "idx_email", Field: "email", ValueType: IndexValueBSONOrderedV2, Unique: true}},
+			}
+			if _, err := manager.CreateCollection(meta); err != nil {
+				manager.Close()
+				owner.Close()
+				t.Fatal(err)
+			}
+			col, err := manager.OpenCollection("docs")
+			if err != nil {
+				manager.Close()
+				owner.Close()
+				t.Fatal(err)
+			}
+			const nDocs = 40
+			ids := make([][]byte, nDocs)
+			docs := make([][]byte, nDocs)
+			for i := range nDocs {
+				id := fmt.Sprintf("doc-%04d", i)
+				ids[i] = []byte(id)
+				raw, mErr := bson.Marshal(bson.D{
+					{Key: "_id", Value: id},
+					{Key: "email", Value: fmt.Sprintf("u%04d@example.com", i)},
+					{Key: "score", Value: int32(i)},
+					{Key: "pad", Value: pad},
+				})
+				if mErr != nil {
+					t.Fatal(mErr)
+				}
+				docs[i] = raw
+			}
+			if _, err := col.InsertBatchValidatedBSON(ids, docs); err != nil {
+				t.Fatal(err)
+			}
+			if err := owner.Checkpoint(); err != nil {
+				t.Fatal(err)
+			}
+
+			// Batch update 32 FlagPointer docs in parallel (same-shape + growing),
+			// then run a second same-shape batch to verify in-place updates on
+			// freshly mutated rows too.
+			items := make([]BSONSetUpdateBatchItem, 0, 32)
+			for i := range 32 {
+				fields := []BSONSetField{bsonSetInt32Field(t, "score", int32(1000+i))}
+				if i%4 == 0 {
+					fields = append(fields, bsonSetInt32Field(t, "added", int32(i)))
+				}
+				items = append(items, BSONSetUpdateBatchItem{DocumentID: ids[i], Fields: fields})
+			}
+			results, batched, err := col.UpdateBSONSetBatchIfNoSecondaryUniqueIndexChanges(items)
+			if err != nil || !batched || len(results) != len(items) {
+				t.Fatalf("batch update: batched=%t len=%d err=%v", batched, len(results), err)
+			}
+			for i, r := range results {
+				if !r.Matched || !r.Modified {
+					t.Fatalf("result[%d]=%+v want matched+modified", i, r)
+				}
+			}
+			// Second wave: same-shape update on ids[1] (now in memtable).
+			results2, batched2, err := col.UpdateBSONSetBatchIfNoSecondaryUniqueIndexChanges([]BSONSetUpdateBatchItem{
+				{DocumentID: ids[1], Fields: []BSONSetField{bsonSetInt32Field(t, "score", 9999)}},
+				{DocumentID: ids[2], Fields: []BSONSetField{bsonSetInt32Field(t, "score", 1002)}}, // unchanged no-op
+			})
+			if err != nil || !batched2 || len(results2) != 2 || !results2[0].Modified || results2[1].Modified {
+				t.Fatalf("second wave: batched=%t results=%+v err=%v", batched2, results2, err)
+			}
+			if err := owner.Checkpoint(); err != nil {
+				t.Fatal(err)
+			}
+			if err := manager.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if err := owner.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			reopened, err := treedb.Open(opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reopened.Close()
+			reopenedBackend, err := reopened.NativeSemanticBackend()
+			if err != nil {
+				t.Fatal(err)
+			}
+			reopenedMgr := NewCollectionManager(reopenedBackend)
+			defer reopenedMgr.Close()
+			reopenedCol, err := reopenedMgr.OpenCollection("docs")
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i := range 32 {
+				got, err := reopenedCol.Get(ids[i])
+				if err != nil {
+					t.Fatalf("get[%d]: %v", i, err)
+				}
+				wantScore := int32(1000 + i)
+				if i == 1 {
+					wantScore = 9999
+				}
+				if score := bson.Raw(got).Lookup("score").Int32(); score != wantScore {
+					t.Fatalf("doc[%d] score=%d want %d", i, score, wantScore)
+				}
+				if i%4 == 0 {
+					if added := bson.Raw(got).Lookup("added").Int32(); added != int32(i) {
+						t.Fatalf("doc[%d] added=%d want %d", i, added, i)
+					}
+				}
+			}
+		})
 	}
 }
 

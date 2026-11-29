@@ -2,6 +2,7 @@ package collections
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"hash/maphash"
@@ -629,12 +630,99 @@ func (u bsonSetUpdate) apply(current []byte) ([]byte, bool, error) {
 	return replacement, changed, err
 }
 
+// nextBSONElement parses one BSON element at the start of rem using a fast
+// inline stepper for common BSON 1.1 types, falling back to bsoncore.ReadElement
+// for rare or malformed elements so validation errors stay identical.
+func nextBSONElement(rem []byte) (elemType bsoncore.Type, key, valData []byte, elemLen int, ok bool) {
+	if len(rem) < 2 {
+		return 0, nil, nil, 0, false
+	}
+	t := rem[0]
+	nul := bytes.IndexByte(rem[1:], 0)
+	if nul < 0 {
+		return 0, nil, nil, 0, false
+	}
+	key = rem[1 : 1+nul]
+	valStart := 2 + nul
+	var valLen int
+	switch t {
+	case 0x01, 0x09, 0x11, 0x12: // Double, DateTime, Timestamp, Int64
+		valLen = 8
+	case 0x10: // Int32
+		valLen = 4
+	case 0x08: // Boolean
+		if valStart >= len(rem) || rem[valStart] > 1 {
+			return nextBSONElementFallback(rem)
+		}
+		valLen = 1
+	case 0x07: // ObjectID
+		valLen = 12
+	case 0x13: // Decimal128
+		valLen = 16
+	case 0x0A, 0xFF, 0x7F, 0x06: // Null, MinKey, MaxKey, Undefined
+		valLen = 0
+	case 0x02, 0x0D, 0x0E: // String, JavaScript, Symbol
+		if valStart+4 > len(rem) {
+			return nextBSONElementFallback(rem)
+		}
+		slen := int(int32(binary.LittleEndian.Uint32(rem[valStart : valStart+4])))
+		if slen < 1 || valStart+4+slen > len(rem) || rem[valStart+4+slen-1] != 0 {
+			return nextBSONElementFallback(rem)
+		}
+		valLen = 4 + slen
+	case 0x03, 0x04: // Embedded Document, Array
+		if valStart+4 > len(rem) {
+			return nextBSONElementFallback(rem)
+		}
+		dlen := int(int32(binary.LittleEndian.Uint32(rem[valStart : valStart+4])))
+		if dlen < 5 || valStart+dlen > len(rem) || rem[valStart+dlen-1] != 0 {
+			return nextBSONElementFallback(rem)
+		}
+		valLen = dlen
+	case 0x05: // Binary
+		if valStart+5 > len(rem) {
+			return nextBSONElementFallback(rem)
+		}
+		blen := int(int32(binary.LittleEndian.Uint32(rem[valStart : valStart+4])))
+		if blen < 0 || valStart+5+blen > len(rem) {
+			return nextBSONElementFallback(rem)
+		}
+		valLen = 5 + blen
+	default:
+		return nextBSONElementFallback(rem)
+	}
+	valEnd := valStart + valLen
+	if valEnd > len(rem) {
+		return nextBSONElementFallback(rem)
+	}
+	return bsoncore.Type(t), key, rem[valStart:valEnd], valEnd, true
+}
+
+func nextBSONElementFallback(rem []byte) (elemType bsoncore.Type, key, valData []byte, elemLen int, ok bool) {
+	elem, _, elemOK := bsoncore.ReadElement(rem)
+	if !elemOK {
+		return 0, nil, nil, 0, false
+	}
+	val := elem.Value()
+	return val.Type, elem.KeyBytes(), val.Data, len(elem), true
+}
+
 // appendReplacement appends changed replacements to dst and returns both the
 // possibly-grown dst and the replacement document view. When unchanged,
 // replacement aliases current. When changed, replacement aliases the returned
 // dst. On error, the returned dst is restored to its original length while
 // preserving any grown backing store for caller reuse.
 func (u bsonSetUpdate) appendReplacement(dst, current []byte) (returned []byte, replacement []byte, changed bool, err error) {
+	if len(u.fields) == 0 {
+		return dst, current, false, nil
+	}
+	if returned, replacement, changed, ok, fastErr := u.appendSameShapeReplacement(dst, current); ok || fastErr != nil {
+		return returned, replacement, changed, fastErr
+	}
+	return u.appendReplacementNoSameShape(dst, current)
+}
+
+func (u bsonSetUpdate) appendReplacementNoSameShape(dst, current []byte) (returned []byte, replacement []byte, changed bool, err error) {
 	start := len(dst)
 	var out []byte
 	resetDst := func() []byte {
@@ -653,9 +741,6 @@ func (u bsonSetUpdate) appendReplacement(dst, current []byte) (returned []byte, 
 	}()
 	if len(u.fields) == 0 {
 		return dst, current, false, nil
-	}
-	if returned, replacement, changed, ok, fastErr := u.appendSameShapeReplacement(dst, current); ok || fastErr != nil {
-		return returned, replacement, changed, fastErr
 	}
 	length, rem, ok := bsoncore.ReadLength(current)
 	if !ok {
@@ -688,16 +773,16 @@ func (u bsonSetUpdate) appendReplacement(dst, current []byte) (returned []byte, 
 		idx, out = bsoncore.AppendDocumentStart(out)
 		out = append(out, current[4:elemStart]...)
 	}
-	var elem bsoncore.Element
 	for length > 1 {
-		var elemOK bool
 		elemStart := len(current) - len(rem)
-		elem, rem, elemOK = bsoncore.ReadElement(rem)
-		length -= int32(len(elem))
+		elemType, elemKey, valData, elemLen, elemOK := nextBSONElement(rem)
 		if !elemOK {
 			return resetDst(), nil, false, bsoncore.NewInsufficientBytesError(current, rem)
 		}
-		replacementFieldIndex := u.fieldIndexBytes(elem.KeyBytes())
+		elem := rem[:elemLen]
+		rem = rem[elemLen:]
+		length -= int32(elemLen)
+		replacementFieldIndex := u.fieldIndexBytes(elemKey)
 		if replacementFieldIndex < 0 {
 			if changed {
 				out = append(out, elem...)
@@ -707,8 +792,7 @@ func (u bsonSetUpdate) appendReplacement(dst, current []byte) (returned []byte, 
 		used[replacementFieldIndex] = true
 		field := u.fields[replacementFieldIndex]
 		value := field.Value
-		currentValue := elem.Value()
-		if bsonCoreValueEqualRawValue(currentValue, value) {
+		if elemType == bsoncore.Type(value.Type) && bytes.Equal(valData, value.Value) {
 			if changed {
 				out = append(out, elem...)
 			}
@@ -748,22 +832,20 @@ func (u bsonSetUpdate) appendReplacement(dst, current []byte) (returned []byte, 
 	return raw, raw[start:len(raw):len(raw)], true, nil
 }
 
-func (u bsonSetUpdate) appendSameShapeReplacement(dst, current []byte) (returned []byte, replacement []byte, changed bool, ok bool, err error) {
-	start := len(dst)
+// patchSameShapeInPlace mutates current in place when every $set field already
+// exists in current with the exact same BSON type and byte length. Callers MUST
+// exclusively own current and must not retain any immutable alias to it.
+func (u bsonSetUpdate) patchSameShapeInPlace(current []byte) (changed bool, ok bool) {
 	if len(u.fields) == 0 {
-		return dst, current, false, true, nil
+		return false, true
 	}
-	length, _, lengthOK := bsoncore.ReadLength(current)
-	if !lengthOK {
-		return dst[:start], nil, false, false, nil
+	if len(current) < 5 {
+		return false, false
 	}
-	if int(length) > len(current) {
-		return dst[:start], nil, false, false, nil
+	docEnd := int(int32(binary.LittleEndian.Uint32(current[:4])))
+	if docEnd < 5 || docEnd > len(current) || current[docEnd-1] != 0x00 {
+		return false, false
 	}
-	if length < 5 || current[length-1] != 0x00 {
-		return dst[:start], nil, false, false, nil
-	}
-	docEnd := int(length)
 	var usedInline [8]bool
 	used := usedInline[:]
 	if len(u.fields) > len(usedInline) {
@@ -781,25 +863,117 @@ func (u bsonSetUpdate) appendSameShapeReplacement(dst, current []byte) (returned
 	remaining := current[4:docEnd]
 	for len(remaining) > 1 {
 		elemStart := docEnd - len(remaining)
-		elem, next, elemOK := bsoncore.ReadElement(remaining)
+		elemType, elemKey, valData, elemLen, elemOK := nextBSONElement(remaining)
 		if !elemOK {
-			return dst[:start], nil, false, false, nil
+			return false, false
 		}
-		remaining = next
-		fieldIdx := u.fieldIndexBytes(elem.KeyBytes())
+		remaining = remaining[elemLen:]
+		fieldIdx := u.fieldIndexBytes(elemKey)
 		if fieldIdx < 0 {
 			continue
 		}
 		used[fieldIdx] = true
-		currentValue := elem.Value()
 		field := u.fields[fieldIdx]
-		if bsonCoreValueEqualRawValue(currentValue, field.Value) {
+		if elemType == bsoncore.Type(field.Value.Type) && bytes.Equal(valData, field.Value.Value) {
 			continue
 		}
-		if currentValue.Type != bsoncore.Type(field.Value.Type) || len(currentValue.Data) != len(field.Value.Value) {
+		if elemType != bsoncore.Type(field.Value.Type) || len(valData) != len(field.Value.Value) {
+			return false, false
+		}
+		valueOffset := elemStart + elemLen - len(valData)
+		if patchCount < len(patchesInline) {
+			patchesInline[patchCount] = sameShapePatch{offset: valueOffset, fieldIdx: fieldIdx}
+			patchCount++
+		} else {
+			patchesOverflow = true
+		}
+		changed = true
+	}
+	if len(remaining) != 1 || remaining[0] != 0x00 {
+		return false, false
+	}
+	for _, fieldUsed := range used {
+		if !fieldUsed {
+			return false, false
+		}
+	}
+	if !changed {
+		return false, true
+	}
+	if !patchesOverflow {
+		for i := 0; i < patchCount; i++ {
+			p := patchesInline[i]
+			val := u.fields[p.fieldIdx].Value.Value
+			copy(current[p.offset:p.offset+len(val)], val)
+		}
+	} else {
+		remaining = current[4:docEnd]
+		for len(remaining) > 1 {
+			elemStart := docEnd - len(remaining)
+			elemType, elemKey, valData, elemLen, _ := nextBSONElement(remaining)
+			remaining = remaining[elemLen:]
+			fieldIdx := u.fieldIndexBytes(elemKey)
+			if fieldIdx < 0 {
+				continue
+			}
+			field := u.fields[fieldIdx]
+			if elemType == bsoncore.Type(field.Value.Type) && bytes.Equal(valData, field.Value.Value) {
+				continue
+			}
+			valueOffset := elemStart + elemLen - len(valData)
+			copy(current[valueOffset:valueOffset+len(field.Value.Value)], field.Value.Value)
+		}
+	}
+	return true, true
+}
+
+func (u bsonSetUpdate) appendSameShapeReplacement(dst, current []byte) (returned []byte, replacement []byte, changed bool, ok bool, err error) {
+	start := len(dst)
+	if len(u.fields) == 0 {
+		return dst, current, false, true, nil
+	}
+	if len(current) < 5 {
+		return dst[:start], nil, false, false, nil
+	}
+	docEnd := int(int32(binary.LittleEndian.Uint32(current[:4])))
+	if docEnd < 5 || docEnd > len(current) || current[docEnd-1] != 0x00 {
+		return dst[:start], nil, false, false, nil
+	}
+	var usedInline [8]bool
+	used := usedInline[:]
+	if len(u.fields) > len(usedInline) {
+		used = make([]bool, len(u.fields))
+	} else {
+		used = used[:len(u.fields)]
+	}
+	type sameShapePatch struct {
+		offset   int
+		fieldIdx int
+	}
+	var patchesInline [8]sameShapePatch
+	patchCount := 0
+	patchesOverflow := false
+	remaining := current[4:docEnd]
+	for len(remaining) > 1 {
+		elemStart := docEnd - len(remaining)
+		elemType, elemKey, valData, elemLen, elemOK := nextBSONElement(remaining)
+		if !elemOK {
 			return dst[:start], nil, false, false, nil
 		}
-		valueOffset := elemStart + len(elem) - len(currentValue.Data)
+		remaining = remaining[elemLen:]
+		fieldIdx := u.fieldIndexBytes(elemKey)
+		if fieldIdx < 0 {
+			continue
+		}
+		used[fieldIdx] = true
+		field := u.fields[fieldIdx]
+		if elemType == bsoncore.Type(field.Value.Type) && bytes.Equal(valData, field.Value.Value) {
+			continue
+		}
+		if elemType != bsoncore.Type(field.Value.Type) || len(valData) != len(field.Value.Value) {
+			return dst[:start], nil, false, false, nil
+		}
+		valueOffset := elemStart + elemLen - len(valData)
 		if patchCount < len(patchesInline) {
 			patchesInline[patchCount] = sameShapePatch{offset: valueOffset, fieldIdx: fieldIdx}
 			patchCount++
@@ -830,22 +1004,33 @@ func (u bsonSetUpdate) appendSameShapeReplacement(dst, current []byte) (returned
 		remaining = current[4:docEnd]
 		for len(remaining) > 1 {
 			elemStart := docEnd - len(remaining)
-			elem, next, _ := bsoncore.ReadElement(remaining)
-			remaining = next
-			fieldIdx := u.fieldIndexBytes(elem.KeyBytes())
+			elemType, elemKey, valData, elemLen, _ := nextBSONElement(remaining)
+			remaining = remaining[elemLen:]
+			fieldIdx := u.fieldIndexBytes(elemKey)
 			if fieldIdx < 0 {
 				continue
 			}
-			currentValue := elem.Value()
 			field := u.fields[fieldIdx]
-			if bsonCoreValueEqualRawValue(currentValue, field.Value) {
+			if elemType == bsoncore.Type(field.Value.Type) && bytes.Equal(valData, field.Value.Value) {
 				continue
 			}
-			valueOffset := elemStart + len(elem) - len(currentValue.Data)
+			valueOffset := elemStart + elemLen - len(valData)
 			copy(out[start+valueOffset:start+valueOffset+len(field.Value.Value)], field.Value.Value)
 		}
 	}
 	return out, out[start:len(out):len(out)], true, true, nil
+}
+
+func callBSONSetUpdatePatchInPlace(update bsonSetUpdate, current []byte) (modified bool, sameShape bool, err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			modified = false
+			sameShape = false
+			err = collectionUpdatePanicError("structured", recovered)
+		}
+	}()
+	modified, sameShape = update.patchSameShapeInPlace(current)
+	return modified, sameShape, nil
 }
 
 func callBSONSetUpdateApply(update bsonSetUpdate, current []byte) (replacement []byte, changed bool, err error) {
@@ -866,7 +1051,8 @@ func callBSONSetUpdateAppendReplacement(update bsonSetUpdate, dst, current []byt
 // callBSONSetUpdateAppendReplacementWithCapHint applies update without
 // pre-allocating a full growCapHint buffer when the document is unchanged or
 // modified in place (same-shape). On the growing path, it allocates at most
-// growCapHint (already admitted by the caller) only once a change is observed.
+// growCapHint (already admitted by the caller) only once a change is observed,
+// without repeating the same-shape scan.
 func callBSONSetUpdateAppendReplacementWithCapHint(update bsonSetUpdate, current []byte, growCapHint int) (replacement []byte, changed bool, err error) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
@@ -885,7 +1071,16 @@ func callBSONSetUpdateAppendReplacementWithCapHint(update bsonSetUpdate, current
 	if growCapHint > 0 {
 		dst = make([]byte, 0, growCapHint)
 	}
-	_, repl, mod, applyErr := update.appendReplacement(dst, current)
+	_, repl, mod, applyErr := update.appendReplacementNoSameShape(dst, current)
+	return repl, mod, applyErr
+}
+
+func callBSONSetUpdateAppendReplacementNoSameShapeWithCapHint(update bsonSetUpdate, current []byte, growCapHint int) (replacement []byte, changed bool, err error) {
+	var dst []byte
+	if growCapHint > 0 {
+		dst = make([]byte, 0, growCapHint)
+	}
+	_, repl, mod, applyErr := update.appendReplacementNoSameShape(dst, current)
 	return repl, mod, applyErr
 }
 

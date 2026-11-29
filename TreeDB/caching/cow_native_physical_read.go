@@ -565,13 +565,22 @@ func (b *cowBackendBasis) readNativeValueWithWorkspace(cache *cowCache, w *cowRe
 			if owned, hit := f.CopyVerifiedCOWGroupedValueCached(ptr, w.limits, checkShape, dst, useDst, false); hit {
 				return owned, nil
 			}
-		} else if cap(w.output) > 0 {
-			// Copy verified bytes into this lane's already-admitted workspace
-			// output under slot.mu.RLock(), then release the slot lock before
-			// invoking admitOutput and allocating caller output. This avoids
-			// lock-order inversion with COWBudget.mu, unlock/relock races, and
-			// premature admission on fallback errors.
-			if val, hit := f.CopyVerifiedCOWGroupedValueCached(ptr, w.limits, checkShape, w.output[:0], true, true); hit {
+		} else {
+			// Copy verified bytes into already-admitted workspace output (or a
+			// bounded stack buffer when the workspace has no retained output
+			// slice yet, such as on the concurrent overflow path) under
+			// slot.mu.RLock(), then release the slot lock before invoking
+			// admitOutput and allocating caller output. This avoids lock-order
+			// inversion with COWBudget.mu, unlock/relock races, cache bypasses
+			// under high concurrency, and premature admission on fallback errors.
+			var stackScratch [4096]byte
+			scratch := w.output
+			if cap(scratch) < len(stackScratch) {
+				scratch = stackScratch[:0]
+			} else {
+				scratch = scratch[:0]
+			}
+			if val, hit := f.CopyVerifiedCOWGroupedValueCached(ptr, w.limits, checkShape, scratch, true, true); hit {
 				if err := admitOutput(memtable.COWAllocationCharge(uint64(len(val)))); err != nil {
 					return nil, err
 				}
