@@ -399,7 +399,7 @@ func TestVisitVariantsMatchesCollectedImagesAndStopsOnError(t *testing.T) {
 		if variant.CutID != expected.CutID || variant.Family != expected.Family || variant.Seed != expected.Seed || variant.Expected != expected.Expected || variant.Qualifier != expected.Qualifier {
 			t.Fatalf("variant metadata changed: got=%+v want=%+v", variant, expected)
 		}
-		actualModel, expectedModel := *variant.Model, *expected.Model
+		actualModel, expectedModel := variant.Model.Clone(), expected.Model.Clone()
 		// Functions cannot be compared by reflect; both models retain the same
 		// source snapshot callback, while every modeled field is checked below.
 		actualModel.identityFromFile, expectedModel.identityFromFile = nil, nil
