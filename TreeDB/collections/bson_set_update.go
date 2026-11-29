@@ -666,7 +666,7 @@ func nextBSONElement(rem []byte) (elemType bsoncore.Type, key, valData []byte, e
 			return nextBSONElementFallback(rem)
 		}
 		slen := int(int32(binary.LittleEndian.Uint32(rem[valStart : valStart+4])))
-		if slen < 1 || valStart+4+slen > len(rem) || rem[valStart+4+slen-1] != 0 {
+		if slen < 1 || slen > len(rem)-valStart-4 || rem[valStart+4+slen-1] != 0 {
 			return nextBSONElementFallback(rem)
 		}
 		valLen = 4 + slen
@@ -675,7 +675,7 @@ func nextBSONElement(rem []byte) (elemType bsoncore.Type, key, valData []byte, e
 			return nextBSONElementFallback(rem)
 		}
 		dlen := int(int32(binary.LittleEndian.Uint32(rem[valStart : valStart+4])))
-		if dlen < 5 || valStart+dlen > len(rem) || rem[valStart+dlen-1] != 0 {
+		if dlen < 5 || dlen > len(rem)-valStart || rem[valStart+dlen-1] != 0 {
 			return nextBSONElementFallback(rem)
 		}
 		valLen = dlen
@@ -684,7 +684,7 @@ func nextBSONElement(rem []byte) (elemType bsoncore.Type, key, valData []byte, e
 			return nextBSONElementFallback(rem)
 		}
 		blen := int(int32(binary.LittleEndian.Uint32(rem[valStart : valStart+4])))
-		if blen < 0 || valStart+5+blen > len(rem) {
+		if blen < 0 || blen > len(rem)-valStart-5 {
 			return nextBSONElementFallback(rem)
 		}
 		valLen = 5 + blen

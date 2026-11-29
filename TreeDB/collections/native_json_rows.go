@@ -1390,7 +1390,10 @@ func (t *NativeJSONTxn) updatePrimaryOnlyBSONSetBatchIntoDst(name string, input 
 		return result, nil
 	}
 	var payload []byte
-	if t.db != nil && t.db.CommandWALEnabled() {
+	// Skip encoding the Command WAL payload only on private single-member pooled
+	// transactions when Command WAL is disabled. Non-pooled transactions may add
+	// additional members and run PlanCompositeMutationPayload at Commit.
+	if t.db == nil || t.db.CommandWALEnabled() || !t.pooled || t.rawStaged || len(t.members) != 0 {
 		if err = t.admitMemberPayload(g, docs, nil); err != nil {
 			return nil, err
 		}

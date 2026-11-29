@@ -969,6 +969,34 @@ func TestNativeBSONSetParallelPointerPrefetchAndNoWALSkip(t *testing.T) {
 					}
 				}
 			}
+			// Verify multi-member non-pooled transaction combining BSON $set with
+			// InsertBatch still commits cleanly on no_wal_fast (composite plan).
+			if tc.profile == treedb.ProfileNoWALFast {
+				tx, err := reopenedCol.nativeJSON.Begin("docs")
+				if err != nil {
+					t.Fatalf("begin multi-member: %v", err)
+				}
+				defer tx.Close()
+				if _, err := tx.updatePrimaryOnlyBSONSetBatchInto("", []BSONSetUpdateBatchItem{
+					{DocumentID: ids[0], Fields: []BSONSetField{bsonSetInt32Field(t, "score", 4242)}},
+				}); err != nil {
+					t.Fatalf("multi-member bson set: %v", err)
+				}
+				extraDoc, err := bson.Marshal(bson.D{
+					{Key: "_id", Value: "doc-extra"},
+					{Key: "email", Value: "extra@example.com"},
+					{Key: "score", Value: int32(7)},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := tx.InsertBatch([][]byte{[]byte("doc-extra")}, [][]byte{extraDoc}); err != nil {
+					t.Fatalf("multi-member insert: %v", err)
+				}
+				if err := tx.Commit(); err != nil {
+					t.Fatalf("multi-member commit on no_wal_fast: %v", err)
+				}
+			}
 		})
 	}
 }
