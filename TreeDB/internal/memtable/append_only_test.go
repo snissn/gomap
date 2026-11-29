@@ -1,6 +1,7 @@
 package memtable
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"testing"
@@ -864,5 +865,52 @@ func TestAppendOnlyIteratorUnorderedDoesNotBlockWriter(t *testing.T) {
 	case <-done:
 	case <-time.After(500 * time.Millisecond):
 		t.Fatalf("writer blocked while unordered iterator was open")
+	}
+}
+
+func TestAppendOnlyApplyCopyEntryFuncAndHasAnySortedLiveFunc(t *testing.T) {
+	m := NewAppendOnlyWithCapacity(0)
+	if m.HasAnySortedLiveFunc(1, func(int) []byte { return []byte("a") }) {
+		t.Fatal("empty table reported live key")
+	}
+
+	keys := [][]byte{[]byte("k01"), []byte("k02"), []byte("k03")}
+	vals := [][]byte{[]byte("v01"), []byte("v02"), []byte("v03")}
+	m.ApplyCopyEntryFunc(len(keys), func(i int) ([]byte, []byte, page.ValuePtr, byte) {
+		return keys[i], vals[i], page.ValuePtr{}, node.FlagInline
+	})
+	// Mutate caller buffers to prove ApplyCopyEntryFunc copied both keys and values.
+	keys[0][0] = 'x'
+	vals[0][0] = 'x'
+	if got, _, flags, ok := m.GetEntry([]byte("k01")); !ok || flags != node.FlagInline || !bytes.Equal(got, []byte("v01")) {
+		t.Fatalf("k01 got=%q flags=%d ok=%t, want v01/inline/true", got, flags, ok)
+	}
+
+	// Strictly greater monotonic batch hits O(1) disjoint check.
+	disjoint := [][]byte{[]byte("k04"), []byte("k05")}
+	if m.HasAnySortedLiveFunc(len(disjoint), func(i int) []byte { return disjoint[i] }) {
+		t.Fatal("disjoint strictly-greater batch reported live key")
+	}
+
+	// Overlapping batch detects live key.
+	overlap := [][]byte{[]byte("k00"), []byte("k02"), []byte("k09")}
+	if !m.HasAnySortedLiveFunc(len(overlap), func(i int) []byte { return overlap[i] }) {
+		t.Fatal("overlapping batch missed live key k02")
+	}
+
+	// Tombstoned key must not count as live.
+	m.Delete([]byte("k02"))
+	onlyDeleted := [][]byte{[]byte("k02"), []byte("k09")}
+	if m.HasAnySortedLiveFunc(len(onlyDeleted), func(i int) []byte { return onlyDeleted[i] }) {
+		t.Fatal("tombstoned key k02 reported as live")
+	}
+
+	// Unordered writes (dirty latest map fallback) must still detect live keys.
+	m.Set([]byte("k00"), []byte("v00"))
+	if !m.HasAnySortedLiveFunc(2, func(i int) []byte { return [][]byte{[]byte("k00"), []byte("k99")}[i] }) {
+		t.Fatal("unordered fallback missed live key k00")
+	}
+	if m.HasAnySortedLiveFunc(2, func(i int) []byte { return [][]byte{[]byte("k02"), []byte("k99")}[i] }) {
+		t.Fatal("unordered fallback reported tombstoned/missing keys as live")
 	}
 }
