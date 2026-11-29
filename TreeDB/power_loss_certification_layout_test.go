@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	treedb "github.com/snissn/gomap/TreeDB"
@@ -243,13 +244,13 @@ func TestPowerLossCertificationProvenLayoutDoesNotRewriteNamespace(t *testing.T)
 		t.Fatal(err)
 	}
 
-	var layoutBarriers int
+	var layoutBarriers atomic.Int64
 	restore := durabilitycut.Install(func(event durabilitycut.Event) error {
 		if err := model.Observe(parent, event); err != nil {
 			return err
 		}
 		if event.Resource == durabilitycut.ResourceAuxiliary && (event.Point == durabilitycut.BeforeNewFileDirectorySync || event.Point == durabilitycut.AfterNewFileDirectorySync) {
-			layoutBarriers++
+			layoutBarriers.Add(1)
 		}
 		return nil
 	})
@@ -261,7 +262,7 @@ func TestPowerLossCertificationProvenLayoutDoesNotRewriteNamespace(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if layoutBarriers != 0 {
-		t.Fatalf("proven steady-state layout emitted %d creation barriers, want no rewrite", layoutBarriers)
+	if barriers := layoutBarriers.Load(); barriers != 0 {
+		t.Fatalf("proven steady-state layout emitted %d creation barriers, want no rewrite", barriers)
 	}
 }

@@ -522,6 +522,8 @@ func SelectReplayVariant(variants []Variant, selector ReplaySelector) ([]Variant
 
 // StableSizeBytes reports the materialized regular-file bytes for evidence.
 func (m *Model) StableSizeBytes() int64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	var size int64
 	for _, id := range m.stable {
 		size += int64(len(m.inodes[id].stable))

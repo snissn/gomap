@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/snissn/gomap/TreeDB/internal/durabilitycut"
 	"github.com/snissn/gomap/TreeDB/internal/rootpublication"
@@ -94,6 +95,8 @@ type ByteRange struct{ Offset, Length int64 }
 // names that survive power loss. Names reference inode identities so that file
 // sync followed by rename and directory sync has realistic semantics.
 type Model struct {
+	mu sync.Mutex
+
 	// Observations identify live directory objects when native stable IDs are unavailable.
 	// They are not persistence authority; durableDirs remains the only authority.
 	directoryObservations map[rootpublication.StableIdentity]fs.FileInfo
@@ -251,6 +254,8 @@ func (m *Model) allocateWithIdentity(volatile, stable []byte, identity rootpubli
 
 // Clone returns a deep copy suitable for evaluating another crash cut.
 func (m *Model) Clone() *Model {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	out := newModel()
 	out.identityFromFile = m.identityFromFile
 	for identity, info := range m.directoryObservations {
@@ -311,6 +316,8 @@ func (m *Model) Clone() *Model {
 // this to derive resource-closure evidence from the model instead of assuming
 // that a named sync cut made an entire generation complete.
 func (m *Model) PathStable(root, path string) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	rel, err := filepath.Rel(root, path)
 	if err != nil {
 		return false, err
@@ -335,6 +342,8 @@ func (m *Model) PathStable(root, path string) (bool, error) {
 // process-visible appends. root is the model-relative publishing directory. LSN/RID frontiers need their own producer validator;
 // this byte-prefix seam refuses them rather than treating them as byte fences.
 func (m *Model) DependencyStable(root string, entry rootpublication.DependencyManifestEntryV1) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if entry.Frontier.Bytes == 0 || entry.Frontier.MaxLSN != 0 || len(entry.Frontier.RIDs()) != 0 {
 		return false, fmt.Errorf("powerlossoracle: unsupported dependency frontier for %q", entry.DiagnosticPath)
 	}
@@ -373,6 +382,12 @@ func (m *Model) DependencyStable(root string, entry rootpublication.DependencyMa
 // Overlay makes another real directory the volatile process-visible state.
 // No stable bytes or names change until SyncFile or SyncDir is called.
 func (m *Model) Overlay(root string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.overlayLocked(root)
+}
+
+func (m *Model) overlayLocked(root string) error {
 	seenFiles := make(map[string]struct{})
 	seenDirs := make(map[string]rootpublication.StableIdentity)
 	// An overlay can see a completed rename before its explicit callback. Match
@@ -479,10 +494,12 @@ func (m *Model) Overlay(root string) error {
 // Observe imports the process-visible bytes from an actual TreeDB cut event
 // and promotes only the persistence boundary completed by that event.
 func (m *Model) Observe(root string, event durabilitycut.Event) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	overlaid := false
 	if event.Namespace != "" {
 		if event.StableParent != nil {
-			if err := m.Overlay(root); err != nil {
+			if err := m.overlayLocked(root); err != nil {
 				return err
 			}
 			overlaid = true
@@ -519,7 +536,7 @@ func (m *Model) Observe(root string, event durabilitycut.Event) error {
 		for _, path := range rawPaths {
 			if event.StablePath != nil {
 				if !overlaid {
-					if err := m.Overlay(root); err != nil {
+					if err := m.overlayLocked(root); err != nil {
 						return err
 					}
 					overlaid = true
@@ -560,14 +577,14 @@ func (m *Model) Observe(root string, event durabilitycut.Event) error {
 		}
 	}
 	if !overlaid {
-		if err := m.Overlay(root); err != nil {
+		if err := m.overlayLocked(root); err != nil {
 			return err
 		}
 	}
 	switch event.Point {
 	case durabilitycut.AfterDependencyFileSync:
 		for _, path := range eventPaths {
-			if err := m.SyncFile(path); err != nil {
+			if err := m.syncFileLocked(path); err != nil {
 				return err
 			}
 		}
@@ -579,15 +596,15 @@ func (m *Model) Observe(root string, event durabilitycut.Event) error {
 			}
 			dir = cleanInternal(pathpkg.Dir(createdDirectory))
 		}
-		if err := m.SyncDir(dir); err != nil {
+		if err := m.syncDirLocked(dir); err != nil {
 			return err
 		}
 	case durabilitycut.AfterIndexDataSync, durabilitycut.AfterMetaSync:
-		if err := m.SyncFile(eventPaths[0]); err != nil {
+		if err := m.syncFileLocked(eventPaths[0]); err != nil {
 			return err
 		}
 	case durabilitycut.AfterDeletionDirectorySync:
-		if err := m.SyncDir(eventPaths[0]); err != nil {
+		if err := m.syncDirLocked(eventPaths[0]); err != nil {
 			return err
 		}
 	}
@@ -729,13 +746,13 @@ func (m *Model) observeNamespace(root string, event durabilitycut.Event) error {
 		if err != nil {
 			return err
 		}
-		return m.Rename(oldPath, newPath)
+		return m.renameLocked(oldPath, newPath)
 	case durabilitycut.NamespaceUnlink:
 		path, err := rel(event.OldPath)
 		if err != nil {
 			return err
 		}
-		return m.Unlink(path)
+		return m.unlinkLocked(path)
 	default:
 		return fmt.Errorf("powerlossoracle: unknown namespace operation %q", event.Namespace)
 	}
@@ -744,6 +761,8 @@ func (m *Model) observeNamespace(root string, event durabilitycut.Event) error {
 // PromoteRange models a physically permitted partial dirty-byte writeback.
 // The bytes must have been imported from the actual process-visible file first.
 func (m *Model) PromoteRange(path string, offset, length int64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	var err error
 	path, err = normalize(path)
 	if err != nil {
@@ -769,6 +788,8 @@ func (m *Model) PromoteRange(path string, offset, length int64) error {
 // ChangedRanges returns actual process-visible byte runs that differ from the
 // captured stable bytes. Adjacent changed bytes are coalesced deterministically.
 func (m *Model) ChangedRanges(path string) ([]ByteRange, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	var err error
 	path, err = normalize(path)
 	if err != nil {
@@ -812,6 +833,8 @@ func (m *Model) ChangedRanges(path string) ([]ByteRange, error) {
 
 // Write dirties process-visible file bytes without making them stable.
 func (m *Model) Write(path string, data []byte) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	var err error
 	path, err = normalize(path)
 	if err != nil {
@@ -828,6 +851,8 @@ func (m *Model) Write(path string, data []byte) error {
 
 // Create creates a volatile file and any volatile parent directories.
 func (m *Model) Create(path string, data []byte) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	return m.createWithIdentity(path, data, rootpublication.StableIdentity{})
 }
 
@@ -851,6 +876,12 @@ func (m *Model) createWithIdentity(path string, data []byte, identity rootpublic
 
 // Rename changes only the volatile namespace.
 func (m *Model) Rename(oldPath, newPath string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.renameLocked(oldPath, newPath)
+}
+
+func (m *Model) renameLocked(oldPath, newPath string) error {
 	var err error
 	oldPath, err = normalize(oldPath)
 	if err != nil {
@@ -889,6 +920,12 @@ func (m *Model) Rename(oldPath, newPath string) error {
 
 // Unlink changes only the volatile namespace.
 func (m *Model) Unlink(path string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.unlinkLocked(path)
+}
+
+func (m *Model) unlinkLocked(path string) error {
 	var err error
 	path, err = normalize(path)
 	if err != nil {
@@ -941,6 +978,8 @@ func (m *Model) Unlink(path string) error {
 // Flush is deliberately stability-neutral: it represents userspace/kernel
 // visibility, not an fsync boundary.
 func (m *Model) Flush(path string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	var err error
 	path, err = normalize(path)
 	if err != nil {
@@ -956,6 +995,12 @@ func (m *Model) Flush(path string) error {
 // SyncFile promotes all process-visible bytes for one inode. It does not make a
 // newly-created or renamed name stable; that requires SyncDir.
 func (m *Model) SyncFile(path string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.syncFileLocked(path)
+}
+
+func (m *Model) syncFileLocked(path string) error {
 	var err error
 	path, err = normalize(path)
 	if err != nil {
@@ -975,6 +1020,12 @@ func (m *Model) SyncFile(path string) error {
 // Previously synced contents follow that inode across a rename; the rename's
 // parent edge and every descendant's bytes remain separate durability barriers.
 func (m *Model) SyncDir(dir string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.syncDirLocked(dir)
+}
+
+func (m *Model) syncDirLocked(dir string) error {
 	var err error
 	dir, err = normalize(dir)
 	if err != nil {
@@ -1066,6 +1117,8 @@ func (m *Model) rebuildStableNamespace() error {
 
 // Crash discards every volatile byte and namespace mutation.
 func (m *Model) Crash() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	reachableDirs, reachableFiles := reachableNamespace(m.stableDirs, m.stable)
 	m.stableDirs = reachableDirs
 	m.stable = reachableFiles
@@ -1096,6 +1149,8 @@ func (m *Model) Crash() {
 // MaterializeStable writes only stable bytes reachable through stable names.
 // The result never contains process-volatile bytes.
 func (m *Model) MaterializeStable(root string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	return m.materialize(root, m.stableDirs, m.stable, func(node *inode) []byte { return node.stable }, "stable")
 }
 
@@ -1103,6 +1158,8 @@ func (m *Model) MaterializeStable(root string) error {
 // modeled cut. It is evidence of the dirty pre-crash image and must never be
 // used as the recovery input.
 func (m *Model) MaterializeVolatile(root string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	return m.materialize(root, m.volatileDirs, m.volatile, func(node *inode) []byte { return node.volatile }, "volatile")
 }
 
@@ -1159,6 +1216,8 @@ func (m *Model) materialize(root string, dirs map[string]rootpublication.StableI
 // those identities; recreating the same stable bytes in a temporary directory
 // does not. Callers must release the returned scope after closing the image.
 func (m *Model) InstallStableIdentityOverrides(root string) (func(), error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	root, err := filepath.Abs(root)
 	if err != nil {
 		return nil, err
@@ -1181,6 +1240,8 @@ func (m *Model) InstallStableIdentityOverrides(root string) (func(), error) {
 
 // StablePaths returns stable regular-file paths in deterministic order.
 func (m *Model) StablePaths() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	_, reachableFiles := reachableNamespace(m.stableDirs, m.stable)
 	paths := make([]string, 0, len(reachableFiles))
 	for path := range reachableFiles {
@@ -1192,6 +1253,8 @@ func (m *Model) StablePaths() []string {
 
 // VolatilePaths returns process-visible regular-file paths in deterministic order.
 func (m *Model) VolatilePaths() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	paths := make([]string, 0, len(m.volatile))
 	for path := range m.volatile {
 		paths = append(paths, path)
@@ -1247,15 +1310,16 @@ func stableDirReachable(dirs map[string]rootpublication.StableIdentity, dir stri
 }
 
 // Trace returns the deterministic operation trace used in failure diagnostics.
-func (m *Model) Trace() []string { return append([]string(nil), m.trace...) }
+func (m *Model) Trace() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]string(nil), m.trace...)
+}
 
 // BeginReplayWindow records a stable address boundary without discarding the
 // persistence trace that precedes it. Tests with asynchronous setup can use a
 // window-relative cut occurrence while retained evidence still shows every
 // resource and namespace event that made the setup durable.
-//
-// Callers must serialize this method with Observe when observations may arrive
-// concurrently, just as they serialize concurrent Observe calls themselves.
 func (m *Model) BeginReplayWindow(variantID string) error {
 	if m == nil {
 		return errorsf("begin replay window on nil model")
@@ -1263,6 +1327,8 @@ func (m *Model) BeginReplayWindow(variantID string) error {
 	if strings.TrimSpace(variantID) == "" || strings.ContainsAny(variantID, "\r\n") {
 		return errorsf("invalid replay window variant %q", variantID)
 	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.trace = append(m.trace, replayWindowMarker(variantID))
 	return nil
 }
@@ -1280,13 +1346,18 @@ func (m *Model) UseObservedTrace(observed *Model) error {
 	if m == nil || observed == nil {
 		return errorsf("cannot bind an observed trace from a nil model")
 	}
-	m.trace = append(m.trace[:0], observed.trace...)
+	trace := observed.Trace()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.trace = append(m.trace[:0], trace...)
 	return nil
 }
 
 // StableFingerprint identifies the exact stable namespace, inode identities,
 // and bytes at a cut without materializing them.
 func (m *Model) StableFingerprint() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	h := sha256.New()
 	reachableDirs, reachableFiles := reachableNamespace(m.stableDirs, m.stable)
 	dirs := keys(reachableDirs)
