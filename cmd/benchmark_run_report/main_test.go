@@ -1802,3 +1802,25 @@ func TestChartItemsKeyboardAccessibleWithFocusAndEscapeHandlers(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildReportHandlesDisabledMongoProfiles(t *testing.T) {
+	root := t.TempDir()
+	runbook := "# Full TreeDB Benchmark Report Run\n\n- durability_tier: relaxed\n- collection_count: 3\n- mongo_profile_treedb: false\n- mongo_image: mongo:latest\n- mongo_server_version: v9.0.8\n"
+	if err := os.WriteFile(filepath.Join(root, "RUNBOOK.md"), []byte(runbook), 0o644); err != nil {
+		t.Fatalf("write RUNBOOK.md: %v", err)
+	}
+	report, err := loadReportData(config{RunRoot: root, Title: "Unprofiled Mongo Default Test"})
+	if err != nil {
+		t.Fatalf("loadReportData: %v", err)
+	}
+	if len(report.Profiles.Mongo) != 0 {
+		t.Fatalf("expected 0 mongo profile manifests when profiling is disabled, got %d", len(report.Profiles.Mongo))
+	}
+	html := renderHTML(report)
+	if !strings.Contains(html, "Unprofiled Mongo Default Test") {
+		t.Fatalf("rendered HTML missing report title")
+	}
+	if strings.Contains(html, "Mongo Gateway Profile Manifests") {
+		t.Fatalf("rendered HTML should omit Mongo Gateway Profile Manifests table when no manifests exist")
+	}
+}
