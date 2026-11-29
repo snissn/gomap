@@ -155,3 +155,186 @@ func TestCOWNativeWindowBoundary(t *testing.T) {
 		}
 	}
 }
+
+func TestCOWNativeDictZSTDGroupedK32SpeedDefaultEntropyWindowBound(t *testing.T) {
+	const k = 32
+	const recLen = 4096
+	const totalRaw = k * recLen // 128 KiB == K=32 packed leaf frame
+	samples := make([][]byte, 16)
+	for i := range samples {
+		samples[i] = bytes.Repeat([]byte("treedb-leaf-dict-sample-0123456789abcdef"), 128)
+		samples[i][0] = byte(i)
+	}
+	dict, err := buildBenchDict(42, samples)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest := sha256.Sum256(dict)
+	dictID := binary.BigEndian.Uint64(digest[:8])
+
+	path := filepath.Join(t.TempDir(), "value-000001.log")
+	writer, err := NewWriter(path, page.ValueLogFileID(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	writer.SetDictFrameEncoderOptions(zstd.SpeedDefault, true)
+	records := make([]Record, k)
+	for i := range records {
+		buf := bytes.Repeat([]byte{'0' + byte(i%10)}, recLen)
+		buf[0] = byte(i)
+		records[i] = Record{RID: uint64(i + 1), Value: buf}
+	}
+	ptrs, _, err := writer.AppendFrameWithStatsInto(dictID, dict, records, make([]page.ValuePtr, k))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	rawFile, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rawFile.Close() })
+
+	ptr := ptrs[0]
+	limits := COWReadLimits{
+		MaxRecordBytes: HeaderSize + FrameHeaderSize + k*8 + (k+1)*4 + totalRaw + 1024,
+		MaxRawBytes:    totalRaw,
+		MaxValueBytes:  recLen,
+	}
+	shape, err := InspectCOWRecord(rawFile, ptr, limits)
+	if err != nil {
+		t.Fatalf("InspectCOWRecord: %v", err)
+	}
+	if !shape.Compressed || shape.DictID != dictID || shape.RawBytes != totalRaw {
+		t.Fatalf("unexpected shape: %+v", shape)
+	}
+	inputCap := shape.PayloadBytes()
+	rawCap := uint64(totalRaw)
+	windowCap := max(rawCap, 2048)
+
+	// Verify both COWDecoder and COWBoundedDecoder decode the 128 KiB K=32 dict
+	// frame encoded with SpeedDefault + entropy within windowCap == rawCap.
+	cowDec, err := NewCOWDecoder(dictID, dict, rawCap, inputCap, windowCap, func(COWDecoderAllocationSizes) error { return nil })
+	if err != nil {
+		t.Fatalf("NewCOWDecoder: %v", err)
+	}
+	t.Cleanup(cowDec.Close)
+	input, raw, output := make([]byte, inputCap), make([]byte, rawCap), make([]byte, recLen)
+	got, err := ReadCOWRecord(rawFile, ptr, shape, true, input, raw, output, cowDec.Decode)
+	if err != nil || !bytes.Equal(got, records[0].Value) {
+		t.Fatalf("COWDecoder ReadCOWRecord err=%v match=%v", err, bytes.Equal(got, records[0].Value))
+	}
+	payload := input[HeaderSize+int(shape.prefix) : shape.PayloadBytes()]
+	var zhdr zstd.Header
+	if err := zhdr.Decode(payload); err != nil {
+		t.Fatalf("zstd.Header.Decode: %v", err)
+	}
+	if !zhdr.SingleSegment {
+		t.Fatalf("expected SingleSegment=true for K=32 128KiB dict frame, got %+v", zhdr)
+	}
+
+	_, lease, base := cowBoundedTestOwner(t, 4<<20, 4<<20)
+	boundedDec, err := NewCOWBoundedDecoder(dictID, dict, &dict, rawCap, inputCap, windowCap, lease, base)
+	if err != nil {
+		t.Fatalf("NewCOWBoundedDecoder: %v", err)
+	}
+	t.Cleanup(boundedDec.Close)
+	got2, err := ReadCOWRecord(rawFile, ptr, shape, true, input, raw, output, boundedDec.Decode)
+	if err != nil || !bytes.Equal(got2, records[0].Value) {
+		t.Fatalf("COWBoundedDecoder ReadCOWRecord err=%v match=%v", err, bytes.Equal(got2, records[0].Value))
+	}
+
+	// Verify cached decoder lookup hits across SpeedDefault+entropy without needing dictLookup,
+	// and clears cleanly on EvictDictCodecs.
+	if cached := getCachedDictDecoder(dictID); cached == nil || cached.decPool == nil {
+		t.Fatalf("expected getCachedDictDecoder(%d) hit after SpeedDefault+entropy write", dictID)
+	}
+	EvictDictCodecs([]uint64{dictID})
+	if cached := getCachedDictDecoder(dictID); cached != nil {
+		t.Fatalf("expected getCachedDictDecoder(%d) miss after eviction", dictID)
+	}
+}
+
+func TestCOWNativeBlockZSTDGroupedLargePayloadWindowBound(t *testing.T) {
+	cases := []struct {
+		name   string
+		k      int
+		recLen int
+	}{
+		{name: "1536KiB_non_pow2", k: 3, recLen: 512 << 10},
+		{name: "2MiB", k: 2, recLen: 1 << 20},
+		{name: "4MiB_rewrite_ceiling", k: 4, recLen: 1 << 20},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			totalRaw := tc.k * tc.recLen
+			path := filepath.Join(t.TempDir(), "value-000001.log")
+			writer, err := NewWriter(path, page.ValueLogFileID(1))
+			if err != nil {
+				t.Fatal(err)
+			}
+			writer.SetBlockCompression(BlockCodecZSTD, true)
+			records := make([]Record, tc.k)
+			for i := range records {
+				buf := bytes.Repeat([]byte{'a' + byte(i%26)}, tc.recLen)
+				buf[0] = byte(i)
+				records[i] = Record{RID: uint64(i + 1), Value: buf}
+			}
+			ptrs, _, err := writer.AppendFrameWithStatsInto(0, nil, records, make([]page.ValuePtr, tc.k))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := writer.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			rawFile, err := os.Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = rawFile.Close() })
+
+			ptr := ptrs[0]
+			limits := COWReadLimits{
+				MaxRecordBytes: uint64(HeaderSize + FrameHeaderSize + tc.k*8 + (tc.k+1)*4 + totalRaw + 4096),
+				MaxRawBytes:    uint64(totalRaw),
+				MaxValueBytes:  uint64(tc.recLen),
+			}
+			shape, err := InspectCOWRecord(rawFile, ptr, limits)
+			if err != nil {
+				t.Fatalf("InspectCOWRecord: %v", err)
+			}
+			if !shape.Compressed || shape.Codec != BlockCodecZSTD || shape.RawBytes != uint64(totalRaw) {
+				t.Fatalf("unexpected shape: %+v", shape)
+			}
+			inputCap := shape.PayloadBytes()
+			rawCap := uint64(totalRaw)
+			windowCap := max(rawCap, 2048)
+
+			cowDec, err := NewCOWDecoder(0, nil, rawCap, inputCap, windowCap, func(COWDecoderAllocationSizes) error { return nil })
+			if err != nil {
+				t.Fatalf("NewCOWDecoder: %v", err)
+			}
+			t.Cleanup(cowDec.Close)
+			input, raw, output := make([]byte, inputCap), make([]byte, rawCap), make([]byte, tc.recLen)
+			got, err := ReadCOWRecord(rawFile, ptr, shape, true, input, raw, output, cowDec.Decode)
+			if err != nil || !bytes.Equal(got, records[0].Value) {
+				t.Fatalf("COWDecoder ReadCOWRecord err=%v match=%v", err, bytes.Equal(got, records[0].Value))
+			}
+
+			_, lease, base := cowBoundedTestOwner(t, uint64(totalRaw*3), uint64(totalRaw*3))
+			boundedDec, err := NewCOWBoundedDecoder(0, nil, nil, rawCap, inputCap, windowCap, lease, base)
+			if err != nil {
+				t.Fatalf("NewCOWBoundedDecoder: %v", err)
+			}
+			t.Cleanup(boundedDec.Close)
+			got2, err := ReadCOWRecord(rawFile, ptr, shape, true, input, raw, output, boundedDec.Decode)
+			if err != nil || !bytes.Equal(got2, records[0].Value) {
+				t.Fatalf("COWBoundedDecoder ReadCOWRecord err=%v match=%v", err, bytes.Equal(got2, records[0].Value))
+			}
+		})
+	}
+}

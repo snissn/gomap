@@ -2422,6 +2422,7 @@ func (w *Writer) appendBlockFrameWithStats(records []Record, rawPayloadBytes int
 			encodedFrame = w.encLimiter.buf
 			w.encLimiter.buf = nil
 			w.encLimiter.limit = 0
+			enc.Reset(nil)
 			putBlockZstdEncoder(enc)
 			if encodeErr == nil {
 				encoded = encodedFrame[encodedStart:]

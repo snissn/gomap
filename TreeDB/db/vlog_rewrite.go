@@ -46,8 +46,10 @@ const rewriteDictMinPayloadBytes = 32 << 10
 const rewriteDictBatchMaxK = 64
 const rewriteBlockBatchMaxK = valuelog.MaxFrameK
 
-// Keep rewritten leaf-log frames aligned with the live leaf-log read-amplification cap.
-const rewriteLeafLogBatchMaxK = 8
+// Keep rewritten leaf-log frames aligned with leafGenerationPackDefaultLeafFrameK (32)
+// so packed leaf generations exploit cross-leaf ZSTD compression (128 KiB raw) while
+// staying well within GroupedFrameCache's 1 MiB max-raw ceiling.
+const rewriteLeafLogBatchMaxK = 32
 const rewriteBlockBatchMaxRawBytes = 4 << 20
 const rewriteReadScratchMaxCap = 1 << 20 // 1MiB cap to avoid retaining oversized decode buffers
 const rewriteKeyArenaMaxCap = 1 << 20    // 1MiB cap to avoid retaining oversized key arenas
@@ -4990,6 +4992,7 @@ func (w *rewriteWriter) rotateLeafCaptureWith(capture rewriteLeafRotationCapture
 			leafCodec = w.blockCodec
 		}
 		writer.SetBlockCompression(leafCodec, w.blockCompression)
+		writer.SetDictFrameEncoderOptions(zstd.SpeedDefault, true)
 		writer.SetKeepPolicy(w.keepIoNsPerByte, w.keepEncodeNsRaw, w.keepSafetyMargin)
 		w.leafW = writer
 		w.leafSeq = nextSeq
@@ -5020,6 +5023,7 @@ func (w *rewriteWriter) rotateLeafCaptureWith(capture rewriteLeafRotationCapture
 		leafCodec = w.blockCodec
 	}
 	w.leafW.SetBlockCompression(leafCodec, w.blockCompression)
+	w.leafW.SetDictFrameEncoderOptions(zstd.SpeedDefault, true)
 	w.leafW.SetKeepPolicy(w.keepIoNsPerByte, w.keepEncodeNsRaw, w.keepSafetyMargin)
 	w.leafSeq = nextSeq
 	if err := w.noteCreatedSegment(path, fileID, w.leafW); err != nil {

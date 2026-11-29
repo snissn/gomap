@@ -784,8 +784,9 @@ func decodeFramePayloadTo(header FrameHeader, payload []byte, dictLookup DictLoo
 		if dictLookup == nil {
 			return nil, ErrMissingDict
 		}
-		// Fast path: reuse pooled decoders if this dictID is already cached.
-		codecs := getDictCodecs(header.DictID, nil)
+		// Fast path: reuse pooled decoders if this dictID is already cached
+		// under any encoder level/entropy variant.
+		codecs := getCachedDictDecoder(header.DictID)
 		if codecs == nil || codecs.decPool == nil {
 			dict, err := dictLookup(header.DictID)
 			if err != nil {

@@ -46,7 +46,8 @@ func getBlockZstdEncoder() (*zstd.Encoder, error) {
 		}
 	}
 	return zstd.NewWriter(nil,
-		zstd.WithEncoderLevel(zstd.SpeedFastest),
+		zstd.WithEncoderLevel(zstd.SpeedDefault),
+		zstd.WithWindowSize(1<<20),
 		zstd.WithEncoderConcurrency(1),
 		zstd.WithEncoderCRC(false),
 	)
@@ -56,7 +57,6 @@ func putBlockZstdEncoder(enc *zstd.Encoder) {
 	if enc == nil {
 		return
 	}
-	enc.Reset(nil)
 	blockZstdEncoderPool.Put(enc)
 }
 

@@ -19,7 +19,7 @@ import (
 )
 
 const leafGenerationPackDefaultMinReclaimPerByteCopiedPPM = 10000
-const leafGenerationPackDefaultLeafFrameK = 16
+const leafGenerationPackDefaultLeafFrameK = 32
 
 var leafGenerationPackRIDStartScanner = nextRewriteRIDStartFromSet
 var makeLeafGenerationPackStagingDirFn = os.MkdirTemp
