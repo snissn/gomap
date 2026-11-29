@@ -329,7 +329,7 @@ func TestStandaloneNativeJournalDefaultHeldReceiptQueuesSuccessor(t *testing.T) 
 				worker := f.s.Server.insertCoalescers["app.shared_journal"]
 				queued := worker != nil && len(worker.requests) == 1
 				f.s.Server.insertMu.Unlock()
-				if queued && f.s.Server.writeConcernStats.journalRequests.Load() == beforeACK.JournalRequests+2 {
+				if queued && f.s.Server.StandaloneWriteConcernStats().JournalRequests == beforeACK.JournalRequests+2 {
 					break
 				}
 				select {
@@ -401,7 +401,7 @@ func TestStandaloneNativeJournalPartialInsertPreservesItemErrorOnFenceFailure(t 
 			before := s.Server.StandaloneWriteConcernStats()
 			var syncs, mutationAppends atomic.Uint64
 			restore := durabilitycut.Install(func(e durabilitycut.Event) error {
-				fence := s.Server.writeConcernStats.syncAttempts.Load() > before.SyncAttempts
+				fence := s.Server.StandaloneWriteConcernStats().SyncAttempts > before.SyncAttempts
 				if !fence && e.Resource == durabilitycut.ResourceCommandWAL && e.Point == durabilitycut.AfterDependencyAppend {
 					mutationAppends.Add(1)
 				}

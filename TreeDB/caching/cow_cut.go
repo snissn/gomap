@@ -254,7 +254,9 @@ type cowReadCut struct {
 	frozenSemanticRootSet backenddb.NativeSemanticState
 	semanticRootSet       backenddb.NativeSemanticState // immutable semantic/catalog projection installed with this same raw cut
 	catalogProjection     cowNativeCatalogProjection    // derived once from this exact cut; never semantic publication
+	_                     [64]byte
 	refs                  atomic.Int64
+	_                     [56]byte
 	shards                []cowTable
 	frozen                []cowTable // oldest to newest; every member precedes basis
 	frozenSet             *cowFrozenSet
@@ -454,6 +456,11 @@ func cowReadStripe(key []byte) uint32 {
 	return h & cowReadGateMask
 }
 
+type cowCaptureCallStripe struct {
+	count atomic.Uint64
+	_     [56]byte
+}
+
 type cowPhysicalReadSlot struct {
 	mu     sync.Mutex
 	reader *cowReadWorkspace
@@ -484,8 +491,10 @@ type cowCache struct {
 	refreshRequired                                                                                atomic.Bool // maintenance changed the basis before refresh admission
 	cutMu                                                                                          sync.Mutex
 	cut                                                                                            *cowReadCut
+	_                                                                                              [64]byte
 	liveCut                                                                                        atomic.Pointer[cowReadCut]
 	recycledCut                                                                                    atomic.Pointer[cowReadCut]
+	_                                                                                              [48]byte
 	writers                                                                                        []*memtable.COWWriter
 	successors                                                                                     []cowRawSuccessor
 	budget                                                                                         *memtable.COWBudget
@@ -496,6 +505,8 @@ type cowCache struct {
 	closed                                                                                         bool
 	lease                                                                                          *memtable.COWExternalLease
 	activeCuts                                                                                     atomic.Int64
+	_                                                                                              [56]byte
+	captureCallStripes                                                                             [cowReadGateShards]cowCaptureCallStripe
 	captureCalls                                                                                   atomic.Uint64
 	prepareCalls                                                                                   atomic.Uint64
 	publications                                                                                   atomic.Uint64
@@ -841,8 +852,29 @@ func (db *DB) acquireCOWSnapshotWithOptions(deferRawDomains bool) (*Snapshot, er
 	return db.acquireCOWSnapshotInto(nil, deferRawDomains)
 }
 
+func (c *cowCache) recordCaptureCall(stripe uint32) {
+	c.captureCallStripes[stripe&cowReadGateMask].count.Add(1)
+}
+
+func (c *cowCache) totalCaptureCalls() uint64 {
+	total := c.captureCalls.Load()
+	for i := range c.captureCallStripes {
+		total += c.captureCallStripes[i].count.Load()
+	}
+	return total
+}
+
 func (db *DB) acquireCOWSnapshotInto(dst *Snapshot, deferRawDomains bool) (*Snapshot, error) {
-	stripe := uint32(db.cow.captureCalls.Add(1))
+	var stripe uint32
+	if dst != nil {
+		p := uint64(uintptr(unsafe.Pointer(dst)))
+		stripe = uint32(((p * 0x9e3779b97f4a7c15) >> 60)) & cowReadGateMask
+	} else {
+		var stackAnchor byte
+		p := uint64(uintptr(unsafe.Pointer(&stackAnchor)))
+		stripe = uint32(((p * 0x9e3779b97f4a7c15) >> 60)) & cowReadGateMask
+	}
+	db.cow.recordCaptureCall(stripe)
 	if !db.cow.beginReadStripe(stripe) {
 		return nil, backenddb.ErrClosed
 	}

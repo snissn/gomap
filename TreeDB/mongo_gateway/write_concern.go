@@ -8,6 +8,7 @@ import (
 	"time"
 
 	backenddb "github.com/snissn/gomap/TreeDB/db"
+	"github.com/snissn/gomap/TreeDB/internal/valuelog"
 	"github.com/snissn/gomap/TreeDB/mongo_gateway/wire"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
@@ -64,15 +65,24 @@ type StandaloneWriteConcernStats struct {
 	JournalSyncNanos              uint64
 }
 
+const standaloneWriteConcernStatStripes = 16
+
+type standaloneWriteConcernStatStripe struct {
+	requests                atomic.Uint64
+	visibleRequests         atomic.Uint64
+	journalRequests         atomic.Uint64
+	logicalWrites           atomic.Uint64
+	visibleAcknowledgements atomic.Uint64
+	journalAcknowledgements atomic.Uint64
+	syncAttempts            atomic.Uint64
+	physicalSyncBoundaries  atomic.Uint64
+	acknowledgementNanos    atomic.Uint64
+	journalSyncNanos        atomic.Uint64
+	_                       [48]byte // pad to 128 bytes (2 cache lines)
+}
+
 type standaloneWriteConcernStats struct {
-	requests                      atomic.Uint64
-	visibleRequests               atomic.Uint64
-	journalRequests               atomic.Uint64
-	logicalWrites                 atomic.Uint64
-	visibleAcknowledgements       atomic.Uint64
-	journalAcknowledgements       atomic.Uint64
-	syncAttempts                  atomic.Uint64
-	physicalSyncBoundaries        atomic.Uint64
+	stripes                       [standaloneWriteConcernStatStripes]standaloneWriteConcernStatStripe
 	preMutationRejections         atomic.Uint64
 	malformedRejections           atomic.Uint64
 	unsupportedRejections         atomic.Uint64
@@ -81,8 +91,6 @@ type standaloneWriteConcernStats struct {
 	durabilityUnavailableFailures atomic.Uint64
 	syncBoundaryFailures          atomic.Uint64
 	uncertainOutcomes             atomic.Uint64
-	acknowledgementNanos          atomic.Uint64
-	journalSyncNanos              atomic.Uint64
 	journalRoutes                 atomic.Pointer[standaloneJournalRoutes]
 }
 
@@ -199,15 +207,7 @@ func (s *Server) StandaloneWriteConcernStats() StandaloneWriteConcernStats {
 		return StandaloneWriteConcernStats{}
 	}
 	stats := &s.writeConcernStats
-	return StandaloneWriteConcernStats{
-		Requests:                      stats.requests.Load(),
-		VisibleRequests:               stats.visibleRequests.Load(),
-		JournalRequests:               stats.journalRequests.Load(),
-		LogicalWrites:                 stats.logicalWrites.Load(),
-		VisibleAcknowledgements:       stats.visibleAcknowledgements.Load(),
-		JournalAcknowledgements:       stats.journalAcknowledgements.Load(),
-		SyncAttempts:                  stats.syncAttempts.Load(),
-		PhysicalSyncBoundaries:        stats.physicalSyncBoundaries.Load(),
+	out := StandaloneWriteConcernStats{
 		PreMutationRejections:         stats.preMutationRejections.Load(),
 		MalformedRejections:           stats.malformedRejections.Load(),
 		UnsupportedRejections:         stats.unsupportedRejections.Load(),
@@ -216,9 +216,21 @@ func (s *Server) StandaloneWriteConcernStats() StandaloneWriteConcernStats {
 		DurabilityUnavailableFailures: stats.durabilityUnavailableFailures.Load(),
 		SyncBoundaryFailures:          stats.syncBoundaryFailures.Load(),
 		UncertainOutcomes:             stats.uncertainOutcomes.Load(),
-		AcknowledgementNanos:          stats.acknowledgementNanos.Load(),
-		JournalSyncNanos:              stats.journalSyncNanos.Load(),
 	}
+	for i := range stats.stripes {
+		st := &stats.stripes[i]
+		out.Requests += st.requests.Load()
+		out.VisibleRequests += st.visibleRequests.Load()
+		out.JournalRequests += st.journalRequests.Load()
+		out.LogicalWrites += st.logicalWrites.Load()
+		out.VisibleAcknowledgements += st.visibleAcknowledgements.Load()
+		out.JournalAcknowledgements += st.journalAcknowledgements.Load()
+		out.SyncAttempts += st.syncAttempts.Load()
+		out.PhysicalSyncBoundaries += st.physicalSyncBoundaries.Load()
+		out.AcknowledgementNanos += st.acknowledgementNanos.Load()
+		out.JournalSyncNanos += st.journalSyncNanos.Load()
+	}
+	return out
 }
 
 func standaloneWriteCommand(name string) bool {
@@ -246,15 +258,19 @@ func (s *Server) canShareStandaloneJournalBoundary(name string) bool {
 
 func (s *Server) recordStandaloneMoreToComeRejection() {
 	stats := &s.writeConcernStats
-	stats.requests.Add(1)
+	stats.stripes[0].requests.Add(1)
 	stats.preMutationRejections.Add(1)
 	stats.unsupportedRejections.Add(1)
 }
 
 func (s *Server) standaloneWriteCommandResponse(ctx context.Context, name string, command wire.Document, sequences []wire.DocumentSequence, cursorOwner int64) (wire.Document, error) {
-	start := time.Now()
+	var start time.Time
+	if valuelog.HotPathStatsCompiledIn {
+		start = time.Now()
+	}
 	stats := &s.writeConcernStats
-	stats.requests.Add(1)
+	stripe := &stats.stripes[int(uint64(cursorOwner)&(standaloneWriteConcernStatStripes-1))]
+	stripe.requests.Add(1)
 	concern, err := parseStandaloneWriteConcern(command)
 	if err != nil {
 		stats.preMutationRejections.Add(1)
@@ -274,7 +290,7 @@ func (s *Server) standaloneWriteCommandResponse(ctx context.Context, name string
 	}
 	sharedJournal := false
 	if concern.policy == standaloneWriteConcernJournal {
-		stats.journalRequests.Add(1)
+		stripe.journalRequests.Add(1)
 		sharedJournal = s.canShareStandaloneJournalBoundary(name)
 		if sharedJournal {
 			s.standaloneWriteBoundaryMu.RLock()
@@ -284,7 +300,7 @@ func (s *Server) standaloneWriteCommandResponse(ctx context.Context, name string
 			defer s.standaloneWriteBoundaryMu.Unlock()
 		}
 	} else {
-		stats.visibleRequests.Add(1)
+		stripe.visibleRequests.Add(1)
 		s.standaloneWriteBoundaryMu.RLock()
 		defer s.standaloneWriteBoundaryMu.RUnlock()
 	}
@@ -304,13 +320,15 @@ func (s *Server) standaloneWriteCommandResponse(ctx context.Context, name string
 	}
 	commandOK := dispatchErr == nil && mongoCommandResponseOK(response)
 	if commandOK {
-		stats.logicalWrites.Add(1)
+		stripe.logicalWrites.Add(1)
 	}
 	if concern.policy == standaloneWriteConcernVisible {
 		if commandOK {
-			stats.visibleAcknowledgements.Add(1)
+			stripe.visibleAcknowledgements.Add(1)
 		}
-		stats.acknowledgementNanos.Add(uint64(time.Since(start)))
+		if valuelog.HotPathStatsCompiledIn {
+			stripe.acknowledgementNanos.Add(uint64(time.Since(start)))
+		}
 		return response, dispatchErr
 	}
 
@@ -325,29 +343,38 @@ func (s *Server) standaloneWriteCommandResponse(ctx context.Context, name string
 		// The same original owner's assigned publication already performed the
 		// actual native durability wait. Never replay or issue a masking force.
 		if completion.Attempted() {
-			stats.syncAttempts.Add(1)
+			stripe.syncAttempts.Add(1)
 		}
-		stats.journalSyncNanos.Add(completion.WaitNanos())
+		if valuelog.HotPathStatsCompiledIn {
+			stripe.journalSyncNanos.Add(completion.WaitNanos())
+		}
 		physicalSync = completion.Completed()
 		syncErr = operationJournal.err
 		if syncErr == nil && !physicalSync {
 			syncErr = errors.New("native operation journal completion did not complete")
 		}
 	} else {
-		stats.syncAttempts.Add(1)
-		syncStart := time.Now()
+		stripe.syncAttempts.Add(1)
+		var syncStart time.Time
+		if valuelog.HotPathStatsCompiledIn {
+			syncStart = time.Now()
+		}
 		physicalSync, syncErr = s.syncStandaloneWriteConcern()
-		stats.journalSyncNanos.Add(uint64(time.Since(syncStart)))
+		if valuelog.HotPathStatsCompiledIn {
+			stripe.journalSyncNanos.Add(uint64(time.Since(syncStart)))
+		}
 	}
-	stats.acknowledgementNanos.Add(uint64(time.Since(start)))
+	if valuelog.HotPathStatsCompiledIn {
+		stripe.acknowledgementNanos.Add(uint64(time.Since(start)))
+	}
 	if physicalSync {
-		stats.physicalSyncBoundaries.Add(1)
+		stripe.physicalSyncBoundaries.Add(1)
 	}
 	if routes := stats.journalRoutes.Load(); routes != nil {
 		routes.record(name, response, commandOK, sharedJournal, syncErr == nil, operationJournal)
 	}
 	if syncErr == nil {
-		stats.journalAcknowledgements.Add(1)
+		stripe.journalAcknowledgements.Add(1)
 		return response, dispatchErr
 	}
 	stats.syncFailures.Add(1)

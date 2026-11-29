@@ -743,7 +743,7 @@ func (f *File) Read(ptr page.ValuePtr, verifyCRC bool) ([]byte, error) {
 		return nil, err
 	}
 	if val, err, ok := f.readViaMmap(ptr, verifyCRC); ok {
-		f.mmapReadHits.Add(1)
+		f.recordMmapReadHit(ptr.Offset)
 		if err != nil {
 			return nil, err
 		}
@@ -782,7 +782,7 @@ func (f *File) ReadUnsafe(ptr page.ValuePtr, verifyCRC bool) ([]byte, error) {
 		return nil, err
 	}
 	if val, err, ok := f.readViaMmapView(ptr, verifyCRC); ok {
-		f.mmapReadHits.Add(1)
+		f.recordMmapReadHit(ptr.Offset)
 		if err != nil {
 			return nil, err
 		}
@@ -795,7 +795,7 @@ func (f *File) ReadUnsafe(ptr page.ValuePtr, verifyCRC bool) ([]byte, error) {
 	if !f.usesPersistentMmap() {
 		if f.tryEnableSealedLazyMmap() {
 			if val, err, ok := f.readViaMmapView(ptr, verifyCRC); ok {
-				f.mmapReadHits.Add(1)
+				f.recordMmapReadHit(ptr.Offset)
 				if err != nil {
 					return nil, err
 				}
@@ -815,7 +815,7 @@ func (f *File) ReadUnsafe(ptr page.ValuePtr, verifyCRC bool) ([]byte, error) {
 	if !deadMappingsCapExhausted(f.deadMappingsCount.Load(), len(data)) {
 		f.remapToFileSize()
 		if val, err, ok := f.readViaMmapView(ptr, verifyCRC); ok {
-			f.mmapReadHits.Add(1)
+			f.recordMmapReadHit(ptr.Offset)
 			if err != nil {
 				return nil, err
 			}
@@ -843,7 +843,7 @@ func (f *File) ReadUnsafeTo(ptr page.ValuePtr, verifyCRC bool, dst []byte) ([]by
 		return nil, false, err
 	}
 	if val, usedDst, err, ok := f.readViaMmapViewTo(ptr, verifyCRC, dst); ok {
-		f.mmapReadHits.Add(1)
+		f.recordMmapReadHit(ptr.Offset)
 		if err != nil {
 			return nil, false, err
 		}
@@ -859,7 +859,7 @@ func (f *File) ReadUnsafeTo(ptr page.ValuePtr, verifyCRC bool, dst []byte) ([]by
 	if !f.usesPersistentMmap() {
 		if f.tryEnableSealedLazyMmap() {
 			if val, usedDst, err, ok := f.readViaMmapViewTo(ptr, verifyCRC, dst); ok {
-				f.mmapReadHits.Add(1)
+				f.recordMmapReadHit(ptr.Offset)
 				if err != nil {
 					return nil, false, err
 				}
@@ -897,7 +897,7 @@ func (f *File) ReadUnsafeTo(ptr page.ValuePtr, verifyCRC bool, dst []byte) ([]by
 	if !deadMappingsCapExhausted(f.deadMappingsCount.Load(), len(data)) {
 		f.remapToFileSize()
 		if val, usedDst, err, ok := f.readViaMmapViewTo(ptr, verifyCRC, dst); ok {
-			f.mmapReadHits.Add(1)
+			f.recordMmapReadHit(ptr.Offset)
 			if err != nil {
 				return nil, false, err
 			}
@@ -980,7 +980,7 @@ func (f *File) readGroupedCompressedFromFileToVerify(ptr page.ValuePtr, verifyCR
 		if _, err := f.File.ReadAt(verifiedPayload, start+HeaderSize); err != nil {
 			return nil, false, err, true
 		}
-		f.noteRecordCRCCheck()
+		f.noteRecordCRCCheckAt(uint64(start))
 		if crc.ChecksumParts(header[4:], verifiedPayload) != binary.LittleEndian.Uint32(header[:4]) {
 			return nil, false, ErrCorrupt, true
 		}
@@ -1160,12 +1160,12 @@ func (f *File) ReadAppend(ptr page.ValuePtr, verifyCRC bool, dst []byte) ([]byte
 		return nil, err
 	}
 	if val, err, ok := f.readViaMmapAppend(ptr, verifyCRC, dst); ok {
-		f.mmapReadHits.Add(1)
+		f.recordMmapReadHit(ptr.Offset)
 		return val, err
 	}
 	if !f.usesPersistentMmap() && f.tryEnableSealedLazyMmap() {
 		if val, err, ok := f.readViaMmapAppend(ptr, verifyCRC, dst); ok {
-			f.mmapReadHits.Add(1)
+			f.recordMmapReadHit(ptr.Offset)
 			return val, err
 		}
 	}
@@ -1312,14 +1312,14 @@ func (f *File) ReadAppend(ptr page.ValuePtr, verifyCRC bool, dst []byte) ([]byte
 
 func (f *File) readAtWithDict(ptr page.ValuePtr, verifyCRC bool) ([]byte, error) {
 	if verifyCRC {
-		f.noteRecordCRCCheck()
+		f.noteRecordCRCCheckAt(ptr.Offset)
 	}
 	return ReadAtWithDict(f.File, ptr, verifyCRC, f.dictLookup, f.templateLookup, f.templateDefCache, f.templateDecodeOpts)
 }
 
 func (f *File) readAtWithDictTo(ptr page.ValuePtr, verifyCRC bool, dst []byte) ([]byte, bool, error) {
 	if verifyCRC {
-		f.noteRecordCRCCheck()
+		f.noteRecordCRCCheckAt(ptr.Offset)
 	}
 	return readAtWithDictToScratch(f.File, ptr, verifyCRC, f.dictLookup, f.templateLookup, f.templateDefCache, f.templateDecodeOpts, dst, f.takeDecodeScratch, f.releaseDecodeScratch)
 }

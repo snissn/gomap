@@ -5,11 +5,12 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"os"
 	"sort"
 	"sync"
 	"sync/atomic"
+	"unsafe"
 
+	"github.com/snissn/gomap/TreeDB/internal/hotpathstats"
 	"github.com/snissn/gomap/TreeDB/node"
 	"github.com/snissn/gomap/TreeDB/page"
 	"github.com/snissn/gomap/TreeDB/pager"
@@ -58,19 +59,32 @@ const (
 	maxTraversalDepth = 50
 )
 
+const treeGetManyStatStripeCount = 16
+
+type treeGetManyStatStripe struct {
+	callsTotal          atomic.Uint64
+	groupedCallsTotal   atomic.Uint64
+	fallbackCallsTotal  atomic.Uint64
+	leafGroupsTotal     atomic.Uint64
+	leafGroupItemsTotal atomic.Uint64
+	leafLoadsSavedTotal atomic.Uint64
+	_                   [16]byte // pad to 64-byte cache line
+}
+
 var treePointDescentsTotal atomic.Uint64
 var treeNegativeRejectsTotal atomic.Uint64
 var treeGetAppendInlineHitsTotal atomic.Uint64
 var treeGetAppendInlineBytesTotal atomic.Uint64
 var treeGetAppendPointerHitsTotal atomic.Uint64
 var treeGetAppendPointerBytesTotal atomic.Uint64
-var treeGetManyCallsTotal atomic.Uint64
-var treeGetManyGroupedCallsTotal atomic.Uint64
-var treeGetManyFallbackCallsTotal atomic.Uint64
-var treeGetManyLeafGroupsTotal atomic.Uint64
-var treeGetManyLeafGroupItemsTotal atomic.Uint64
-var treeGetManyLeafLoadsSavedTotal atomic.Uint64
-var treeHotReadStatsEnabled = os.Getenv("TREEDB_HOT_PATH_STATS") != ""
+var treeGetManyStatStripes [treeGetManyStatStripeCount]treeGetManyStatStripe
+
+const treeHotReadStatsEnabled = hotpathstats.Enabled
+
+func treeGetManyStatShard(anchor *byte) *treeGetManyStatStripe {
+	p := uint64(uintptr(unsafe.Pointer(anchor)))
+	return &treeGetManyStatStripes[((p*0x9e3779b97f4a7c15)>>60)&(treeGetManyStatStripeCount-1)]
+}
 
 var treeGetManyEmptyValue = []byte{}
 
@@ -86,14 +100,17 @@ func ReadPathStatsSnapshot() ReadPathStats {
 }
 
 func GetManyReadStatsSnapshot() GetManyReadStats {
-	return GetManyReadStats{
-		CallsTotal:          treeGetManyCallsTotal.Load(),
-		GroupedCallsTotal:   treeGetManyGroupedCallsTotal.Load(),
-		FallbackCallsTotal:  treeGetManyFallbackCallsTotal.Load(),
-		LeafGroupsTotal:     treeGetManyLeafGroupsTotal.Load(),
-		LeafGroupItemsTotal: treeGetManyLeafGroupItemsTotal.Load(),
-		LeafLoadsSavedTotal: treeGetManyLeafLoadsSavedTotal.Load(),
+	var st GetManyReadStats
+	for i := range treeGetManyStatStripes {
+		s := &treeGetManyStatStripes[i]
+		st.CallsTotal += s.callsTotal.Load()
+		st.GroupedCallsTotal += s.groupedCallsTotal.Load()
+		st.FallbackCallsTotal += s.fallbackCallsTotal.Load()
+		st.LeafGroupsTotal += s.leafGroupsTotal.Load()
+		st.LeafGroupItemsTotal += s.leafGroupItemsTotal.Load()
+		st.LeafLoadsSavedTotal += s.leafLoadsSavedTotal.Load()
 	}
+	return st
 }
 
 func recordTreeGetAppendInline(n int) {
@@ -1554,7 +1571,9 @@ func putGetManyScratch(scratch *getManyScratch) {
 // values. Missing keys leave nil entries in out. Present empty values use a
 // shared zero-length, capacity-zero slice.
 func (t *Tree) GetManyAppend(keys [][]byte, out [][]byte, arena []byte) ([]byte, error) {
-	treeGetManyCallsTotal.Add(1)
+	var statAnchor byte
+	statShard := treeGetManyStatShard(&statAnchor)
+	statShard.callsTotal.Add(1)
 	if len(out) < len(keys) {
 		return arena, fmt.Errorf("GetManyAppend: out len %d < keys len %d", len(out), len(keys))
 	}
@@ -1565,7 +1584,7 @@ func (t *Tree) GetManyAppend(keys [][]byte, out [][]byte, arena []byte) ([]byte,
 		return arena, errors.New("missing tree")
 	}
 	if len(keys) < getManyLeafGroupMinKeys {
-		treeGetManyFallbackCallsTotal.Add(1)
+		statShard.fallbackCallsTotal.Add(1)
 		return t.getManyAppendFallback(keys, out, arena)
 	}
 	verifyAlways := false
@@ -1585,7 +1604,7 @@ func (t *Tree) GetManyAppend(keys [][]byte, out [][]byte, arena []byte) ([]byte,
 			return arena, err
 		}
 		if !groupable {
-			treeGetManyFallbackCallsTotal.Add(1)
+			statShard.fallbackCallsTotal.Add(1)
 			return t.getManyAppendFallback(keys, out, arena)
 		}
 
@@ -1608,11 +1627,11 @@ func (t *Tree) GetManyAppend(keys [][]byte, out [][]byte, arena []byte) ([]byte,
 		return arena, nil
 	}
 
-	treeGetManyGroupedCallsTotal.Add(1)
-	treeGetManyLeafGroupsTotal.Add(uint64(len(scratch.groups)))
-	treeGetManyLeafGroupItemsTotal.Add(uint64(len(scratch.probes)))
+	statShard.groupedCallsTotal.Add(1)
+	statShard.leafGroupsTotal.Add(uint64(len(scratch.groups)))
+	statShard.leafGroupItemsTotal.Add(uint64(len(scratch.probes)))
 	if saved := len(scratch.probes) - len(scratch.groups); saved > 0 {
-		treeGetManyLeafLoadsSavedTotal.Add(uint64(saved))
+		statShard.leafLoadsSavedTotal.Add(uint64(saved))
 	}
 
 	for i := range scratch.groups {
@@ -1643,7 +1662,9 @@ func (t *Tree) GetManyAppend(keys [][]byte, out [][]byte, arena []byte) ([]byte,
 // callers must copy values they need after the callback. Missing or tombstoned
 // keys are reported with found=false and value=nil.
 func (t *Tree) GetManyView(keys [][]byte, fn GetManyViewFunc) error {
-	treeGetManyCallsTotal.Add(1)
+	var statAnchor byte
+	statShard := treeGetManyStatShard(&statAnchor)
+	statShard.callsTotal.Add(1)
 	if fn == nil {
 		return errors.New("GetManyView: nil callback")
 	}
@@ -1654,7 +1675,7 @@ func (t *Tree) GetManyView(keys [][]byte, fn GetManyViewFunc) error {
 		return errors.New("missing tree")
 	}
 	if len(keys) < getManyLeafGroupMinKeys {
-		treeGetManyFallbackCallsTotal.Add(1)
+		statShard.fallbackCallsTotal.Add(1)
 		return t.getManyViewFallback(keys, fn)
 	}
 	verifyAlways := false
@@ -1673,7 +1694,7 @@ func (t *Tree) GetManyView(keys [][]byte, fn GetManyViewFunc) error {
 			return err
 		}
 		if !groupable {
-			treeGetManyFallbackCallsTotal.Add(1)
+			statShard.fallbackCallsTotal.Add(1)
 			return t.getManyViewFallback(keys, fn)
 		}
 
@@ -1698,11 +1719,11 @@ func (t *Tree) GetManyView(keys [][]byte, fn GetManyViewFunc) error {
 	defer func() { putLeafRefPageScratch(pointerScratch) }()
 
 	if len(scratch.groups) > 0 {
-		treeGetManyGroupedCallsTotal.Add(1)
-		treeGetManyLeafGroupsTotal.Add(uint64(len(scratch.groups)))
-		treeGetManyLeafGroupItemsTotal.Add(uint64(len(scratch.probes)))
+		statShard.groupedCallsTotal.Add(1)
+		statShard.leafGroupsTotal.Add(uint64(len(scratch.groups)))
+		statShard.leafGroupItemsTotal.Add(uint64(len(scratch.probes)))
 		if saved := len(scratch.probes) - len(scratch.groups); saved > 0 {
-			treeGetManyLeafLoadsSavedTotal.Add(uint64(saved))
+			statShard.leafLoadsSavedTotal.Add(uint64(saved))
 		}
 
 		for i := range scratch.groups {

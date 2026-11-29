@@ -17,6 +17,15 @@ import (
 // observe authoritatively. In particular, it never derives storage bytes from a
 // document scan and it refuses routed reads before opening local metadata.
 
+const mongoDiagnosticStatStripes = 16
+
+type mongoDiagnosticCounterStripe struct {
+	count        atomic.Int64
+	errors       atomic.Int64
+	latencyNanos atomic.Int64
+	_            [40]byte // pad to 64-byte cache line
+}
+
 type mongoCommandDiagnostic struct {
 	Count        int64
 	Errors       int64
@@ -24,9 +33,29 @@ type mongoCommandDiagnostic struct {
 }
 
 type mongoCommandDiagnosticCounters struct {
-	Count        atomic.Int64
-	Errors       atomic.Int64
-	LatencyNanos atomic.Int64
+	stripes [mongoDiagnosticStatStripes]mongoDiagnosticCounterStripe
+}
+
+func (c *mongoCommandDiagnosticCounters) add(stripe int, elapsedNanos int64, failed bool) {
+	s := &c.stripes[stripe]
+	s.count.Add(1)
+	if elapsedNanos != 0 {
+		s.latencyNanos.Add(elapsedNanos)
+	}
+	if failed {
+		s.errors.Add(1)
+	}
+}
+
+func (c *mongoCommandDiagnosticCounters) snapshot() mongoCommandDiagnostic {
+	var out mongoCommandDiagnostic
+	for i := range c.stripes {
+		s := &c.stripes[i]
+		out.Count += s.count.Load()
+		out.Errors += s.errors.Load()
+		out.LatencyNanos += s.latencyNanos.Load()
+	}
+	return out
 }
 
 type mongoNamespaceDiagnostic struct {
@@ -36,9 +65,50 @@ type mongoNamespaceDiagnostic struct {
 }
 
 type mongoNamespaceDiagnosticCounters struct {
-	Count        atomic.Int64
-	Errors       atomic.Int64
-	LatencyNanos atomic.Int64
+	stripes [mongoDiagnosticStatStripes]mongoDiagnosticCounterStripe
+}
+
+func (c *mongoNamespaceDiagnosticCounters) add(stripe int, elapsedNanos int64) {
+	s := &c.stripes[stripe]
+	s.count.Add(1)
+	if elapsedNanos != 0 {
+		s.latencyNanos.Add(elapsedNanos)
+	}
+}
+
+func (c *mongoNamespaceDiagnosticCounters) snapshot() mongoNamespaceDiagnostic {
+	var out mongoNamespaceDiagnostic
+	for i := range c.stripes {
+		s := &c.stripes[i]
+		out.Count += s.count.Load()
+		out.Errors += s.errors.Load()
+		out.LatencyNanos += s.latencyNanos.Load()
+	}
+	return out
+}
+
+type mongoDiagnosticsSnapshot struct {
+	commands       map[string]*mongoCommandDiagnosticCounters
+	namespacesByDB map[string]map[string]*mongoNamespaceDiagnosticCounters
+}
+
+func (s *Server) publishDiagnosticsSnapshotLocked() {
+	commands := make(map[string]*mongoCommandDiagnosticCounters, len(s.diagnosticsCommands))
+	for k, v := range s.diagnosticsCommands {
+		commands[k] = v
+	}
+	byDB := make(map[string]map[string]*mongoNamespaceDiagnosticCounters, len(s.diagnosticsNamespacesByDB))
+	for dbName, byCol := range s.diagnosticsNamespacesByDB {
+		colCopy := make(map[string]*mongoNamespaceDiagnosticCounters, len(byCol))
+		for colName, v := range byCol {
+			colCopy[colName] = v
+		}
+		byDB[dbName] = colCopy
+	}
+	s.diagnosticsSnap.Store(&mongoDiagnosticsSnapshot{
+		commands:       commands,
+		namespacesByDB: byDB,
+	})
 }
 
 var errDiagnosticLiveDocumentCap = errors.New("Mongo gateway diagnostics live document count exceeds bounded scan limit")
@@ -82,6 +152,10 @@ func commandResponseOK(response wire.Document) bool {
 }
 
 func (s *Server) noteDiagnosticCommand(name string, command wire.Document, elapsed time.Duration, failed bool) {
+	s.noteDiagnosticCommandWithOwner(name, command, elapsed, failed, 0)
+}
+
+func (s *Server) noteDiagnosticCommandWithOwner(name string, command wire.Document, elapsed time.Duration, failed bool, cursorOwner int64) {
 	if s == nil {
 		return
 	}
@@ -91,41 +165,38 @@ func (s *Server) noteDiagnosticCommand(name string, command wire.Document, elaps
 		dbName, colName = diagnosticCommandNamespaceParts(name, command)
 	}
 	elapsedNanos := elapsed.Nanoseconds()
-
-	// Fast path: read-locked lookup + atomic increments (zero write lock, zero
-	// string concatenation for steady-state commands and namespaces).
-	s.diagnosticsMu.RLock()
-	var cmdCounters *mongoCommandDiagnosticCounters
-	if admitted && s.diagnosticsCommands != nil {
-		cmdCounters = s.diagnosticsCommands[name]
-	}
-	var nsCounters *mongoNamespaceDiagnosticCounters
+	stripe := int(uint64(cursorOwner) & (mongoDiagnosticStatStripes - 1))
 	needNamespace := dbName != "" && colName != ""
-	if needNamespace && s.diagnosticsNamespacesByDB != nil {
-		if byCol := s.diagnosticsNamespacesByDB[dbName]; byCol != nil {
-			nsCounters = byCol[colName]
-		}
-	}
-	if (!admitted || cmdCounters != nil) && (!needNamespace || nsCounters != nil) {
-		if admitted {
-			cmdCounters.Count.Add(1)
-			cmdCounters.LatencyNanos.Add(elapsedNanos)
-			if failed {
-				cmdCounters.Errors.Add(1)
-			}
-		} else {
-			s.diagnosticsDroppedCommands.Add(1)
-		}
-		if needNamespace {
-			nsCounters.Count.Add(1)
-			nsCounters.LatencyNanos.Add(elapsedNanos)
-		}
-		s.diagnosticsMu.RUnlock()
-		return
-	}
-	s.diagnosticsMu.RUnlock()
 
-	// Slow path: register first-seen command or namespace under write lock.
+	// Fast path: lock-free snapshot lookup + per-connection striped atomic
+	// increments (zero mutex acquisition, zero cache-line contention, zero
+	// string concatenation for steady-state commands and namespaces).
+	if snap := s.diagnosticsSnap.Load(); snap != nil {
+		var cmdCounters *mongoCommandDiagnosticCounters
+		if admitted {
+			cmdCounters = snap.commands[name]
+		}
+		var nsCounters *mongoNamespaceDiagnosticCounters
+		if needNamespace {
+			if byCol := snap.namespacesByDB[dbName]; byCol != nil {
+				nsCounters = byCol[colName]
+			}
+		}
+		if (!admitted || cmdCounters != nil) && (!needNamespace || nsCounters != nil) {
+			if admitted {
+				cmdCounters.add(stripe, elapsedNanos, failed)
+			} else {
+				s.diagnosticsDroppedCommands.Add(1)
+			}
+			if needNamespace {
+				nsCounters.add(stripe, elapsedNanos)
+			}
+			return
+		}
+	}
+
+	// Slow path: register first-seen command or namespace under write lock and
+	// publish a new immutable snapshot for lock-free steady-state lookups.
 	s.diagnosticsMu.Lock()
 	if s.diagnosticsCommands == nil {
 		s.diagnosticsCommands = make(map[string]*mongoCommandDiagnosticCounters)
@@ -136,17 +207,15 @@ func (s *Server) noteDiagnosticCommand(name string, command wire.Document, elaps
 	if s.diagnosticsNamespacesByDB == nil {
 		s.diagnosticsNamespacesByDB = make(map[string]map[string]*mongoNamespaceDiagnosticCounters)
 	}
+	changed := false
 	if admitted {
 		metric := s.diagnosticsCommands[name]
 		if metric == nil {
 			metric = &mongoCommandDiagnosticCounters{}
 			s.diagnosticsCommands[name] = metric
+			changed = true
 		}
-		metric.Count.Add(1)
-		metric.LatencyNanos.Add(elapsedNanos)
-		if failed {
-			metric.Errors.Add(1)
-		}
+		metric.add(stripe, elapsedNanos, failed)
 	} else {
 		s.diagnosticsDroppedCommands.Add(1)
 	}
@@ -159,6 +228,9 @@ func (s *Server) noteDiagnosticCommand(name string, command wire.Document, elaps
 		if ns == nil {
 			if len(s.diagnosticsNamespaces) >= s.maxFindScanDocuments() {
 				s.diagnosticsDroppedNamespaces.Add(1)
+				if changed {
+					s.publishDiagnosticsSnapshotLocked()
+				}
 				s.diagnosticsMu.Unlock()
 				return
 			}
@@ -169,9 +241,12 @@ func (s *Server) noteDiagnosticCommand(name string, command wire.Document, elaps
 			}
 			byCol[colName] = ns
 			s.diagnosticsNamespaces[dbName+"."+colName] = ns
+			changed = true
 		}
-		ns.Count.Add(1)
-		ns.LatencyNanos.Add(elapsedNanos)
+		ns.add(stripe, elapsedNanos)
+	}
+	if changed || s.diagnosticsSnap.Load() == nil {
+		s.publishDiagnosticsSnapshotLocked()
 	}
 	s.diagnosticsMu.Unlock()
 }
@@ -258,19 +333,11 @@ func (s *Server) diagnosticsSnapshot() (uptime int64, commands map[string]mongoC
 	s.diagnosticsMu.RLock()
 	commands = make(map[string]mongoCommandDiagnostic, len(s.diagnosticsCommands))
 	for name, metric := range s.diagnosticsCommands {
-		commands[name] = mongoCommandDiagnostic{
-			Count:        metric.Count.Load(),
-			Errors:       metric.Errors.Load(),
-			LatencyNanos: metric.LatencyNanos.Load(),
-		}
+		commands[name] = metric.snapshot()
 	}
 	namespaces = make(map[string]mongoNamespaceDiagnostic, len(s.diagnosticsNamespaces))
 	for name, metric := range s.diagnosticsNamespaces {
-		namespaces[name] = mongoNamespaceDiagnostic{
-			Count:        metric.Count.Load(),
-			Errors:       metric.Errors.Load(),
-			LatencyNanos: metric.LatencyNanos.Load(),
-		}
+		namespaces[name] = metric.snapshot()
 	}
 	droppedCommands, droppedNamespaces = s.diagnosticsDroppedCommands.Load(), s.diagnosticsDroppedNamespaces.Load()
 	s.diagnosticsMu.RUnlock()

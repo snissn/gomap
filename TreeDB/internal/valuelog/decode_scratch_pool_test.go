@@ -57,19 +57,24 @@ func TestDecodeScratchPool_BoundsSmallRetainedBytes(t *testing.T) {
 	if got := after.SmallPoolEntries; got != smallDecodeScratchPoolEntries {
 		t.Fatalf("small pool entries=%d want %d", got, smallDecodeScratchPoolEntries)
 	}
-	if got := after.SmallPoolRetainedBuffers; got != uint64(smallDecodeScratchPoolEntries) {
-		t.Fatalf("small retained buffers=%d want %d", got, smallDecodeScratchPoolEntries)
-	}
-	wantBytes := uint64(smallDecodeScratchPoolEntries * maxDecodeScratchKeep)
-	if got := after.SmallPoolRetainedBytes; got != wantBytes {
-		t.Fatalf("small retained bytes=%d want %d", got, wantBytes)
-	}
-	if got := after.SmallPoolDropsTotal - before.SmallPoolDropsTotal; got != 7 {
-		t.Fatalf("small pool drops delta=%d want 7", got)
+	if HotPathStatsCompiledIn {
+		if got := after.SmallPoolRetainedBuffers; got != uint64(smallDecodeScratchPoolEntries) {
+			t.Fatalf("small retained buffers=%d want %d", got, smallDecodeScratchPoolEntries)
+		}
+		wantBytes := uint64(smallDecodeScratchPoolEntries * maxDecodeScratchKeep)
+		if got := after.SmallPoolRetainedBytes; got != wantBytes {
+			t.Fatalf("small retained bytes=%d want %d", got, wantBytes)
+		}
+		if got := after.SmallPoolDropsTotal - before.SmallPoolDropsTotal; got != 7 {
+			t.Fatalf("small pool drops delta=%d want 7", got)
+		}
 	}
 }
 
 func TestDecodeScratchPool_DropRollsBackRetainedGauge(t *testing.T) {
+	if !HotPathStatsCompiledIn {
+		t.Skip("requires -tags treedb_hot_path_stats")
+	}
 	drainDecodeScratchPoolsForTest()
 	t.Cleanup(drainDecodeScratchPoolsForTest)
 

@@ -690,7 +690,7 @@ func TestCOWValueUsesManagedMapping(t *testing.T) {
 			if err != nil || !bytes.Equal(got[1:], want) || got[0] != '!' || &got[0] != &dst[0] {
 				t.Fatalf("bounded append=%q, err=%v", got, err)
 			}
-			if hits, fallbacks := f.mmapReadHits.Load(), f.mmapReadFallbackReadAt.Load(); hits != 3 || fallbacks != 0 {
+			if hits, fallbacks := f.totalMmapReadHits(), f.mmapReadFallbackReadAt.Load(); hits != 3 || fallbacks != 0 {
 				t.Fatalf("mmap hits=%d, ReadAt fallbacks=%d, want 3/0", hits, fallbacks)
 			}
 			// Seal the segment while its original set is pinned and read again
@@ -749,7 +749,7 @@ func TestCOWLeafInspectionUsesManagedMapping(t *testing.T) {
 	if err != nil || got != want {
 		t.Fatalf("mapped shape=%+v, err=%v, want %+v", got, err, want)
 	}
-	if hits, fallbacks := f.mmapReadHits.Load(), f.mmapReadFallbackReadAt.Load(); hits != 1 || fallbacks != 0 {
+	if hits, fallbacks := f.totalMmapReadHits(), f.mmapReadFallbackReadAt.Load(); hits != 1 || fallbacks != 0 {
 		t.Fatalf("mapped hits=%d, ReadAt fallbacks=%d", hits, fallbacks)
 	}
 	limited := cowTestLimits
@@ -774,7 +774,7 @@ func TestCOWLeafInspectionUsesManagedMapping(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, err = f.InspectCOWLeafRecord(noHint, cowTestLimits)
-	if err != nil || got != want || f.mmapReadHits.Load() != 4 || f.mmapReadFallbackReadAt.Load() != 0 {
+	if err != nil || got != want || f.totalMmapReadHits() != 4 || f.mmapReadFallbackReadAt.Load() != 0 {
 		t.Fatalf("no-hint shape=%+v, err=%v, ReadAt fallbacks=%d, want %+v", got, err, f.mmapReadFallbackReadAt.Load(), want)
 	}
 }
@@ -830,7 +830,7 @@ func TestCOWLeafInspectionNoMappingUsesReadAt(t *testing.T) {
 				t.Fatalf("fallback shape=%+v err=%v, want %+v", got, err, want)
 			}
 			data, _ := f.mmapData.Load().([]byte)
-			if hits, fallbacks := f.mmapReadHits.Load(), f.mmapReadFallbackReadAt.Load(); len(data) != 0 || hits != 0 || fallbacks != 1 {
+			if hits, fallbacks := f.totalMmapReadHits(), f.mmapReadFallbackReadAt.Load(); len(data) != 0 || hits != 0 || fallbacks != 1 {
 				t.Fatalf("mapped bytes=%d hits=%d, ReadAt fallbacks=%d", len(data), hits, fallbacks)
 			}
 			if mode == "sealed-platform-unsupported" && f.verifiedFileSize.Load() != 0 {
@@ -868,7 +868,7 @@ func TestCOWLeafPayloadUsesManagedMapping(t *testing.T) {
 					return d.Decode(frame, body, dst)
 				}
 			}
-			hits, fallbacks := file.mmapReadHits.Load(), file.mmapReadFallbackReadAt.Load()
+			hits, fallbacks := file.totalMmapReadHits(), file.mmapReadFallbackReadAt.Load()
 			got, err := file.ReadCOWLeafPage(ptr, shape, input[:0], raw, pageDst, decode)
 			if err != nil {
 				t.Fatal(err)
@@ -877,7 +877,7 @@ func TestCOWLeafPayloadUsesManagedMapping(t *testing.T) {
 				t.Fatal("page aliases a mapped or decoder buffer")
 			}
 			requireLeafPagesLogicallyEqual(t, leaf, got)
-			if mapped, positional := file.mmapReadHits.Load()-hits, file.mmapReadFallbackReadAt.Load()-fallbacks; mapped != 1 || positional != 0 {
+			if mapped, positional := file.totalMmapReadHits()-hits, file.mmapReadFallbackReadAt.Load()-fallbacks; mapped != 1 || positional != 0 {
 				t.Fatalf("payload reads: mmap=%d ReadAt=%d, want 1/0", mapped, positional)
 			}
 			if _, err := file.ReadCOWLeafPage(ptr, shape, input[:0:0], raw, pageDst, decode); !errors.Is(err, ErrCOWReadCapacity) {
@@ -922,7 +922,7 @@ func TestCOWLeafPayloadUsesManagedMapping(t *testing.T) {
 					t.Fatalf("corrupt offset %d: mmap=%v ReadAt=%v", offset, mappedErr, positionalErr)
 				}
 			}
-			if mapped, positional := file.mmapReadHits.Load()-hits, file.mmapReadFallbackReadAt.Load()-fallbacks; mapped != 4 || positional != 0 {
+			if mapped, positional := file.totalMmapReadHits()-hits, file.mmapReadFallbackReadAt.Load()-fallbacks; mapped != 4 || positional != 0 {
 				t.Fatalf("corruption fallback: mmap=%d ReadAt=%d, want 4/0", mapped, positional)
 			}
 			if got, err := file.ReadCOWLeafPage(ptr, shape, input, raw, pageDst, decode); err != nil {
@@ -990,7 +990,7 @@ func TestCOWLeafInspectionTruncatedRecord(t *testing.T) {
 					t.Fatalf("expected remap beyond EOF: mapped=%d verified=%d end=%d", len(data), f.verifiedFileSize.Load(), end)
 				}
 			}
-			if hits, fallbacks := f.mmapReadHits.Load(), f.mmapReadFallbackReadAt.Load(); hits != 0 || fallbacks != 1 {
+			if hits, fallbacks := f.totalMmapReadHits(), f.mmapReadFallbackReadAt.Load(); hits != 0 || fallbacks != 1 {
 				t.Fatalf("mapped hits=%d, ReadAt fallbacks=%d", hits, fallbacks)
 			}
 			if tc.err == nil {
@@ -1003,7 +1003,7 @@ func TestCOWLeafInspectionTruncatedRecord(t *testing.T) {
 				if _, err := f.ReadCOWLeafPage(ptr, got, payload, raw, dst, nil); !errors.Is(err, io.EOF) {
 					t.Fatalf("managed full read of short body: %v, want EOF", err)
 				}
-				if hits, fallbacks := f.mmapReadHits.Load(), f.mmapReadFallbackReadAt.Load(); hits != 0 || fallbacks != 2 {
+				if hits, fallbacks := f.totalMmapReadHits(), f.mmapReadFallbackReadAt.Load(); hits != 0 || fallbacks != 2 {
 					t.Fatalf("short payload: mmap hits=%d ReadAt fallbacks=%d, want 0/2", hits, fallbacks)
 				}
 				if tc.grows {
@@ -1025,7 +1025,7 @@ func TestCOWLeafInspectionTruncatedRecord(t *testing.T) {
 						t.Fatalf("full read following observable growth: %v", err)
 					}
 					requireLeafPagesLogicallyEqual(t, leaf, result)
-					if hits, fallbacks := f.mmapReadHits.Load(), f.mmapReadFallbackReadAt.Load(); hits != 1 || fallbacks != 2 {
+					if hits, fallbacks := f.totalMmapReadHits(), f.mmapReadFallbackReadAt.Load(); hits != 1 || fallbacks != 2 {
 						t.Fatalf("grown payload: mmap hits=%d ReadAt fallbacks=%d, want 1/2", hits, fallbacks)
 					}
 				}
@@ -1098,7 +1098,7 @@ func TestCOWLeafRecordBoundedRawCompactAndCompressed(t *testing.T) {
 			if mapped, err := managed.InspectCOWLeafRecord(ptr, cowTestLimits); err != nil || mapped != s {
 				t.Fatalf("managed shape=%+v err=%v, positional shape=%+v", mapped, err, s)
 			}
-			if runtime.GOOS != "windows" && managed.mmapReadHits.Load() != 1 {
+			if runtime.GOOS != "windows" && managed.totalMmapReadHits() != 1 {
 				t.Fatal("managed inspector did not use the sealed mapping")
 			}
 			payload, raw, out := make([]byte, s.PayloadBytes()), make([]byte, s.RawBytes), make([]byte, 0, page.PageSize)

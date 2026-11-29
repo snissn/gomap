@@ -208,7 +208,8 @@ const leafPageReadCacheHitStripes = 16
 type leafPageReadCacheHitStripe struct {
 	pageChecksumVerifiedHits   atomic.Uint64
 	pageChecksumUnverifiedHits atomic.Uint64
-	_                          [48]byte // pad to 64-byte cache line
+	misses                     atomic.Uint64
+	_                          [40]byte // pad to 64-byte cache line
 }
 
 type leafPageReadCache struct {
@@ -386,7 +387,7 @@ func (c *leafPageReadCache) shouldAdmitWriteStoreAdaptive() bool {
 		return true
 	}
 	hits := c.totalHits()
-	misses := c.misses.Load()
+	misses := c.totalMisses()
 	reads := hits + misses
 	if reads >= leafPageReadCacheWriteAdmissionMinReadCount && hits > 0 {
 		if misses == 0 || hits >= (misses+leafPageReadCacheWriteAdmissionHitMissRatioDiv-1)/leafPageReadCacheWriteAdmissionHitMissRatioDiv {
@@ -956,7 +957,7 @@ func (c *leafPageReadCache) get(ptr page.LeafLogPtr) ([]byte, bool) {
 		c.recordHitState(keyFP, state)
 		return data, true
 	}
-	c.misses.Add(1)
+	c.recordMiss(keyFP)
 	return nil, false
 }
 
@@ -1003,7 +1004,7 @@ func (c *leafPageReadCache) getToWithCOWPolicy(ptr page.LeafLogPtr, dst []byte, 
 		if (requireVerified && (c.disabled.Load() || !slot.recordChecksumVerified || cap(dst) < len(slot.data))) ||
 			(limits != (valuelog.COWReadLimits{}) && !cowReadPolicyAllows(slot.cowReadPolicy, limits)) {
 			slot.mu.RUnlock()
-			c.misses.Add(1)
+			c.recordMiss(keyFP)
 			return nil, false, leafPageReadCacheState{}, false
 		}
 		state := leafPageReadCacheState{RecordChecksumVerified: slot.recordChecksumVerified, CacheEntryPresent: true}
@@ -1026,7 +1027,7 @@ func (c *leafPageReadCache) getToWithCOWPolicy(ptr page.LeafLogPtr, dst []byte, 
 		c.recordHitState(keyFP, state)
 		return data, false, state, true
 	}
-	c.misses.Add(1)
+	c.recordMiss(keyFP)
 	return nil, false, leafPageReadCacheState{}, false
 }
 
@@ -1258,6 +1259,10 @@ func (c *leafPageReadCache) recordHitState(keyFP uint64, state leafPageReadCache
 	}
 }
 
+func (c *leafPageReadCache) recordMiss(keyFP uint64) {
+	c.hitStripes[keyFP&(leafPageReadCacheHitStripes-1)].misses.Add(1)
+}
+
 func (c *leafPageReadCache) markPageChecksumVerified(ptr page.LeafLogPtr) bool {
 	if c == nil || c.disabled.Load() || len(c.slots) == 0 || len(c.buckets) == 0 {
 		return false
@@ -1303,6 +1308,14 @@ func (c *leafPageReadCache) totalHits() uint64 {
 	return verifiedHits + unverifiedHits
 }
 
+func (c *leafPageReadCache) totalMisses() uint64 {
+	total := c.misses.Load()
+	for i := range c.hitStripes {
+		total += c.hitStripes[i].misses.Load()
+	}
+	return total
+}
+
 func (c *leafPageReadCache) stats() leafPageReadCacheStats {
 	if c == nil || len(c.slots) == 0 || len(c.buckets) == 0 {
 		return leafPageReadCacheStats{}
@@ -1311,7 +1324,7 @@ func (c *leafPageReadCache) stats() leafPageReadCacheStats {
 	verifiedHits, unverifiedHits := c.hitCounts()
 	return leafPageReadCacheStats{
 		Hits:                            verifiedHits + unverifiedHits,
-		Misses:                          c.misses.Load(),
+		Misses:                          c.totalMisses(),
 		Stores:                          c.stores.Load(),
 		Evictions:                       c.evictions.Load(),
 		ConflictEvictions:               c.conflictEvictions.Load(),

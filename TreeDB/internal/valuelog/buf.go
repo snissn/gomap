@@ -78,7 +78,7 @@ func GrowBufferStatsSnapshot() GrowBufferStats {
 }
 
 func noteGrowReadAppendCompressedFallback(n int) {
-	if n <= 0 {
+	if !HotPathStatsCompiledIn || n <= 0 {
 		return
 	}
 	growReadAppendCompressedFallbackCallsTotal.Add(1)
@@ -86,7 +86,7 @@ func noteGrowReadAppendCompressedFallback(n int) {
 }
 
 func noteGrowReadAppendCompressedFallbackDst(dst []byte, n int) {
-	if n <= 0 {
+	if !HotPathStatsCompiledIn || n <= 0 {
 		return
 	}
 	if dst != nil {
@@ -99,7 +99,7 @@ func noteGrowReadAppendCompressedFallbackDst(dst []byte, n int) {
 }
 
 func noteGrowReadAppendPayload(n int) {
-	if n <= 0 {
+	if !HotPathStatsCompiledIn || n <= 0 {
 		return
 	}
 	growReadAppendPayloadCallsTotal.Add(1)
@@ -107,7 +107,7 @@ func noteGrowReadAppendPayload(n int) {
 }
 
 func noteGrowReadAppendCurrentMmapDirectDecode(n int) {
-	if n <= 0 {
+	if !HotPathStatsCompiledIn || n <= 0 {
 		return
 	}
 	growReadAppendCurrentMmapDirectDecodeCallsTotal.Add(1)
@@ -115,7 +115,7 @@ func noteGrowReadAppendCurrentMmapDirectDecode(n int) {
 }
 
 func noteGrowReadAppendDecodedPayload(dst []byte, n int) {
-	if n <= 0 {
+	if !HotPathStatsCompiledIn || n <= 0 {
 		return
 	}
 	growReadAppendDecodedPayloadCallsTotal.Add(1)
@@ -130,7 +130,7 @@ func noteGrowReadAppendDecodedPayload(dst []byte, n int) {
 }
 
 func noteGrowReadAppendTemplateEncodedPayload(n int) {
-	if n <= 0 {
+	if !HotPathStatsCompiledIn || n <= 0 {
 		return
 	}
 	growReadAppendTemplateEncodedPayloadCallsTotal.Add(1)
@@ -141,8 +141,10 @@ func grow(dst []byte, n int) []byte {
 	if n <= 0 {
 		return dst
 	}
-	growCallsTotal.Add(1)
-	growRequestedBytesTotal.Add(uint64(n))
+	if HotPathStatsCompiledIn {
+		growCallsTotal.Add(1)
+		growRequestedBytesTotal.Add(uint64(n))
+	}
 	oldLen := len(dst)
 	newLen := oldLen + n
 	if newLen < 0 {
@@ -162,10 +164,12 @@ func grow(dst []byte, n int) []byte {
 
 func growRealloc(dst []byte, newLen, newCap int) []byte {
 	oldLen := len(dst)
-	growReallocCallsTotal.Add(1)
-	growAllocatedBytesTotal.Add(uint64(newCap))
-	growCopiedBytesTotal.Add(uint64(oldLen))
-	growCapacityWasteBytesTotal.Add(uint64(newCap - newLen))
+	if HotPathStatsCompiledIn {
+		growReallocCallsTotal.Add(1)
+		growAllocatedBytesTotal.Add(uint64(newCap))
+		growCopiedBytesTotal.Add(uint64(oldLen))
+		growCapacityWasteBytesTotal.Add(uint64(newCap - newLen))
+	}
 	tmp := make([]byte, oldLen, newCap)
 	copy(tmp, dst)
 	return tmp

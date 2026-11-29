@@ -21,6 +21,11 @@ func (db *DB) cowStatsInto(stats map[string]string) {
 	if c == nil {
 		return
 	}
+	c.writerMu.Lock()
+	if c.journal != nil {
+		c.updateTxnStats()
+	}
+	c.writerMu.Unlock()
 	s := c.budget.Stats()
 	// Parent total includes this fixed reservation once. Child utilization is
 	// diagnostic, never added to total/peak or presented as extra capacity.
@@ -37,7 +42,7 @@ func (db *DB) cowStatsInto(stats map[string]string) {
 		{"deferred_bytes", s.DeferredBytes}, {"external_bytes", s.ExternalBytes},
 		{"views", uint64(s.Views)}, {"generations", uint64(s.Generations)}, {"sources", uint64(s.Sources)},
 		{"external_leases", uint64(s.ExternalLeases)}, {"active_cuts", uint64(c.activeCuts.Load())},
-		{"capture_calls_total", c.captureCalls.Load()}, {"prepare_calls_total", c.prepareCalls.Load()},
+		{"capture_calls_total", c.totalCaptureCalls()}, {"prepare_calls_total", c.prepareCalls.Load()},
 		{"publications_total", c.publications.Load()}, {"rollovers_total", c.rollovers.Load()},
 		{"inline_point_publications_total", c.inlinePointPublications.Load()},
 		{"handoffs_total", c.handoffs.Load()},

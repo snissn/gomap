@@ -56,7 +56,7 @@ func (f *File) readUnsafeAppendGroupedRecordBatch(ptrs []page.ValuePtr, verifyCR
 		return true, err
 	}
 	if ok, err := f.readViaMmapAppendGroupedRecordBatch(ptrs, verifyCRC, dst); ok {
-		f.mmapReadHits.Add(1)
+		f.recordMmapReadHit(first.Offset)
 		return true, err
 	}
 	data, _ := f.mmapData.Load().([]byte)
@@ -223,7 +223,7 @@ func (f *File) appendGroupedRecordBatchFromRecord(header []byte, payload []byte,
 		}
 	}
 	if verifyCRC {
-		f.noteRecordCRCCheck()
+		f.noteRecordCRCCheckAt(first.Offset)
 		if sum := crc.ChecksumParts(header[4:HeaderSize], payload); sum != crcVal {
 			return ErrCorrupt
 		}

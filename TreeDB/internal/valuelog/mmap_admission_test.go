@@ -114,7 +114,7 @@ func TestMmapAdmission_RechecksBeforePublication(t *testing.T) {
 						t.Fatalf("fallback: %v", err)
 					}
 				}
-				if b.mmapReadHits.Load() != 0 || b.mmapReadFallbackReadAt.Load() != 3 || b.ReadStats().RecordCRCChecks != 3 || b.sealedMapDeniedByCount.Load()+b.sealedMapDeniedByBytes.Load() != 1 {
+				if b.totalMmapReadHits() != 0 || b.mmapReadFallbackReadAt.Load() != 3 || b.ReadStats().RecordCRCChecks != 3 || b.sealedMapDeniedByCount.Load()+b.sealedMapDeniedByBytes.Load() != 1 {
 					t.Fatal("loser did not preserve one memoized denial and three checked fallbacks")
 				}
 			})

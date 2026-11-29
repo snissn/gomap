@@ -159,7 +159,7 @@ func AppendDecodeScratchStats(out map[string]string, prefix string, stats Decode
 }
 
 func noteDecodeScratchSmallPoolPut(capacity int) {
-	if capacity <= 0 {
+	if !HotPathStatsCompiledIn || capacity <= 0 {
 		return
 	}
 	decodeScratchSmallPoolRetainedBuffers.Add(1)
@@ -167,7 +167,7 @@ func noteDecodeScratchSmallPoolPut(capacity int) {
 }
 
 func noteDecodeScratchSmallPoolTake(capacity int) {
-	if capacity <= 0 {
+	if !HotPathStatsCompiledIn || capacity <= 0 {
 		return
 	}
 	decodeScratchSmallPoolRetainedBuffers.Add(^uint64(0))
@@ -175,7 +175,7 @@ func noteDecodeScratchSmallPoolTake(capacity int) {
 }
 
 func noteDecodeScratchLargePoolPut(capacity int) {
-	if capacity <= 0 {
+	if !HotPathStatsCompiledIn || capacity <= 0 {
 		return
 	}
 	decodeScratchLargePoolRetainedBuffers.Add(1)
@@ -183,7 +183,7 @@ func noteDecodeScratchLargePoolPut(capacity int) {
 }
 
 func noteDecodeScratchLargePoolTake(capacity int) {
-	if capacity <= 0 {
+	if !HotPathStatsCompiledIn || capacity <= 0 {
 		return
 	}
 	decodeScratchLargePoolRetainedBuffers.Add(^uint64(0))

@@ -16,9 +16,9 @@ import (
 // and serialized by its original owner. Only caller-owned output escapes.
 func (db *DB) cowGetVersionedAppend(key, dst []byte, missingIsNil bool) (out []byte, revision page.EntryRevision, err error) {
 	c := db.cow
-	c.captureCalls.Add(1) // Preserve the public point-read capture counter.
 	key = normalizeRawKVPointKey(key)
 	stripe := cowReadStripe(key)
+	c.recordCaptureCall(stripe) // Preserve the public point-read capture counter.
 	if !c.beginReadStripe(stripe) {
 		return dst, 0, backenddb.ErrClosed
 	}

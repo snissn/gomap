@@ -97,9 +97,14 @@ func (b *Batch) PrepareExternalCommandWALPublication() (err error) {
 		// Validate the ORIGINAL opening R union W and floor before any latest-root
 		// native construction. A physical basis change alone is not a conflict.
 		if b.cowState.txn != nil {
-			started := time.Now()
+			var started time.Time
+			if valuelog.HotPathStatsCompiledIn {
+				started = time.Now()
+			}
 			err = b.cowState.txn.validateCOWJournal()
-			c.validationNs.Add(uint64(time.Since(started)))
+			if valuelog.HotPathStatsCompiledIn {
+				c.validationNs.Add(uint64(time.Since(started)))
+			}
 			if errors.Is(err, ErrTxnTooOld) {
 				c.tooOld.Add(1)
 			}
@@ -617,7 +622,6 @@ func (b *Batch) writeCOWPublication(syncWrite bool, unlock func()) error {
 	p.cut.next.logicalSeq = b.db.cow.cut.logicalSeq + 1
 	if p.mutation.Valid() {
 		b.db.cow.journal.Install(p.mutation, p.cut.next.logicalSeq)
-		b.db.cow.updateTxnStats()
 		p.mutation = txnMutationOwner{}
 	}
 	p.cut.next.visibleCommandLSN = b.cowState.receipt.AssignedLSN

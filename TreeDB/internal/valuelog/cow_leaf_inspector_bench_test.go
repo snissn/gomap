@@ -70,7 +70,7 @@ func benchmarkCOWLeafInspector(b *testing.B, interior bool) {
 			if err != nil || got != want {
 				b.Fatalf("warmup shape=%+v, err=%v", got, err)
 			}
-			hits := f.mmapReadHits.Load()
+			hits := f.totalMmapReadHits()
 			fallbacks := f.mmapReadFallbackReadAt.Load()
 			if managed && hits+fallbacks != 1 {
 				b.Fatalf("warmup mmap hits=%d, ReadAt fallbacks=%d", hits, fallbacks)
@@ -95,7 +95,7 @@ func benchmarkCOWLeafInspector(b *testing.B, interior bool) {
 				})
 			}
 			b.StopTimer()
-			deltaHits := f.mmapReadHits.Load() - hits
+			deltaHits := f.totalMmapReadHits() - hits
 			deltaFallbacks := f.mmapReadFallbackReadAt.Load() - fallbacks
 			if deltaHits != hits*uint64(b.N) || deltaFallbacks != fallbacks*uint64(b.N) {
 				b.Fatalf("unstable inspection path: mmap hits=%d, ReadAt fallbacks=%d over %d inspections", deltaHits, deltaFallbacks, b.N)

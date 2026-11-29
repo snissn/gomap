@@ -152,7 +152,7 @@ func TestStandaloneNativeSharedBoundaryHeldSyncExactACK(t *testing.T) {
 				// Scalar atomic access only: no Stats, storage calls or borrowed-handle
 				// retention. Per-RPC attempt accounting arrives after the native wait;
 				// identify the operation with its own actual captured LSN.
-				sample := heldSync{lsn: e.LSN, root: e.Root, path: e.Path, sequence: eventSequence.Add(1), attempts: standalone.Server.writeConcernStats.syncAttempts.Load()}
+				sample := heldSync{lsn: e.LSN, root: e.Root, path: e.Path, sequence: eventSequence.Add(1), attempts: standalone.Server.StandaloneWriteConcernStats().SyncAttempts}
 				if e.Point == durabilitycut.AfterDependencyFileSync {
 					target := publicationTarget.Load()
 					if target != nil && sample.lsn == target.lsn && sample.root == target.root && sample.path == target.path {
@@ -285,7 +285,7 @@ func TestStandaloneNativeSharedBoundaryHeldSyncExactACK(t *testing.T) {
 			defer acceptedTick.Stop()
 			acceptedDeadline := time.NewTimer(wait)
 			defer acceptedDeadline.Stop()
-			for standalone.Server.writeConcernStats.journalRequests.Load() != beforeACK.JournalRequests+2 {
+			for standalone.Server.StandaloneWriteConcernStats().JournalRequests != beforeACK.JournalRequests+2 {
 				requireNoACK(0, "predecessor physical sync")
 				requireNoACK(1, "accepted second journal boundary")
 				select {
@@ -296,7 +296,7 @@ func TestStandaloneNativeSharedBoundaryHeldSyncExactACK(t *testing.T) {
 			}
 			acceptedTick.Stop()
 			acceptedDeadline.Stop()
-			t.Logf("SECOND_ACCEPTED_BOUNDARY_PASS journal_requests_delta=2 publication_sync_attempts_delta=%d first_lsn=%d", standalone.Server.writeConcernStats.syncAttempts.Load()-beforeACK.SyncAttempts, first.lsn)
+			t.Logf("SECOND_ACCEPTED_BOUNDARY_PASS journal_requests_delta=2 publication_sync_attempts_delta=%d first_lsn=%d", standalone.Server.StandaloneWriteConcernStats().SyncAttempts-beforeACK.SyncAttempts, first.lsn)
 			installed := false
 			poll := time.NewTicker(10 * time.Millisecond)
 			defer poll.Stop()
@@ -657,7 +657,7 @@ func TestStandaloneNativeSharedBoundaryHeldSyncFailurePoisons(t *testing.T) {
 			})
 			var selected atomic.Bool
 			undo := durabilitycut.Install(func(e durabilitycut.Event) error {
-				if e.Resource == durabilitycut.ResourceCommandWAL && e.Point == durabilitycut.BeforeDependencyFileSync && e.LSN != 0 && f.s.Server.writeConcernStats.syncAttempts.Load() == beforeACK.SyncAttempts+1 && selected.CompareAndSwap(false, true) {
+				if e.Resource == durabilitycut.ResourceCommandWAL && e.Point == durabilitycut.BeforeDependencyFileSync && e.LSN != 0 && f.s.Server.StandaloneWriteConcernStats().SyncAttempts == beforeACK.SyncAttempts+1 && selected.CompareAndSwap(false, true) {
 					if e.StablePath == nil {
 						return errors.New("failure hold lost original file")
 					}
@@ -692,7 +692,7 @@ func TestStandaloneNativeSharedBoundaryHeldSyncFailurePoisons(t *testing.T) {
 				successor <- err
 			}()
 			requireNativeSharedSafetyInstalled(t, f, "successor", 2)
-			if got := f.s.Server.writeConcernStats.journalRequests.Load() - beforeACK.JournalRequests; got != 2 {
+			if got := f.s.Server.StandaloneWriteConcernStats().JournalRequests - beforeACK.JournalRequests; got != 2 {
 				t.Fatalf("accepted journal requests=%d want2", got)
 			}
 			select {

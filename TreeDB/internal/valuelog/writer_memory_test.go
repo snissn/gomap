@@ -223,6 +223,9 @@ func TestWriterAppendBufPool_BoundedDefaultBuffers(t *testing.T) {
 }
 
 func TestWriterAppendBufStats_PoolAndDropCounters(t *testing.T) {
+	if !HotPathStatsCompiledIn {
+		t.Skip("requires -tags treedb_hot_path_stats")
+	}
 	drainWriterAppendBufPoolForTest()
 	t.Cleanup(drainWriterAppendBufPoolForTest)
 

@@ -151,7 +151,7 @@ func TestStandaloneRelaxedJournalBSONSetExclusiveCheckpoint(t *testing.T) {
 	defer deadline.Stop()
 	tick := time.NewTicker(time.Millisecond)
 	defer tick.Stop()
-	for s.Server.writeConcernStats.journalRequests.Load()-beforeACK.JournalRequests != 2 {
+	for s.Server.StandaloneWriteConcernStats().JournalRequests-beforeACK.JournalRequests != 2 {
 		select {
 		case <-tick.C:
 		case <-deadline.C:
