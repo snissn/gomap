@@ -264,11 +264,14 @@ func OpenStandaloneServer(opts StandaloneOptions) (*StandaloneServer, error) {
 
 	treeOpts := treedb.OptionsForSemantic(normalized.Profile, normalized.Dir)
 	treeOpts.COWMemtableLimits = normalized.COWMemtableLimits
-	freshOrdinaryBSON := normalized.usesRelaxedStandaloneBSONPolicy() && normalized.DefaultCollectionOptions.ColumnStore == nil
+	freshOrdinaryBSON := normalized.usesRelaxedStandaloneBSONPolicy()
 	freshFastBSON := normalized.DefaultCollectionOptions.DocumentFormat == collections.DocumentFormatBSON &&
 		normalized.Profile == treedb.ProfileNoWALFast &&
-		normalized.ClusterSubmitter == nil &&
-		normalized.DefaultCollectionOptions.ColumnStore == nil
+		normalized.ClusterSubmitter == nil
+	if normalized.DefaultCollectionOptions.ColumnStore != nil {
+		freshOrdinaryBSON = false
+		freshFastBSON = false
+	}
 	treeOpts.FreshSystemPagerLeaves = freshOrdinaryBSON || freshFastBSON
 	treeOpts.FreshRelaxedStandaloneWALStream = freshOrdinaryBSON
 	// Own the public DB for the entire server lifetime. The semantic backend
