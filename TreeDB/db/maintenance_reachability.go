@@ -2,6 +2,7 @@ package db
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/snissn/gomap/TreeDB/internal/retainedalloc"
@@ -35,7 +36,13 @@ type maintenanceReachabilityScanOptions struct {
 	ProtectedRootIDs         []uint64
 	ProtectedSystemRootIDs   []uint64
 	ProjectProtectedValueLog bool
-	DisableLeafSubtreeCache  bool
+	// ExcludePrimaryLeafFileIDs omits snap.state.RootPageID and
+	// snap.state.SystemRootPageID from result.leafFileIDs while still
+	// collecting leaf_vlog IDs from collection descriptor roots and extra
+	// protected roots. This matches split-mode value_vlog vs leaf_vlog
+	// ownership during caching retained-log pruning.
+	ExcludePrimaryLeafFileIDs bool
+	DisableLeafSubtreeCache   bool
 }
 
 type maintenanceReachabilityResult struct {
@@ -51,6 +58,25 @@ type maintenanceReachabilityResult struct {
 	// expensive collector work, not merely selected collectors.
 	recordLengthLookups  uint64
 	leafFrameProjections uint64
+
+	// Scan work counters surfaced for retained value-log prune diagnostics.
+	recordsScanned      int64
+	valuePointerRecords int64
+	outerLeafRecords    int64
+	outerLeafBytes      int64
+	nestedValuePointers int64
+}
+
+// RetainedValueLogLiveIDScanStats summarizes the reachability work performed by
+// CollectRetainedValueLogLiveIDs so caching retained-prune diagnostics remain
+// accurate on the unified scan path.
+type RetainedValueLogLiveIDScanStats struct {
+	FromTracker         bool
+	Records             int64
+	ValuePointerRecords int64
+	OuterLeafRecords    int64
+	OuterLeafBytes      int64
+	NestedValuePointers int64
 }
 
 func maintenanceReachabilityRoots(ctx context.Context, snap *Snapshot, protectedRootIDs, protectedSystemRootIDs []uint64, projectValueLog, projectProtectedValueLog bool) ([]maintenanceRoot, int, error) {
@@ -217,11 +243,13 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 		pointers   uint64
 	}
 	type memoEntry struct {
-		leafTotals       leafGenerationSubtreeStats
-		children         []uint64
-		valueLogTallies  map[uint32]valueLogSegmentTally
-		groupedRecords   map[uint32][]uint64
-		valueLogComplete bool
+		leafTotals        leafGenerationSubtreeStats
+		children          []uint64
+		valueLogTallies   map[uint32]valueLogSegmentTally
+		groupedRecords    map[uint32][]uint64
+		leafFileIDs       []uint32
+		valueLogComplete  bool
+		leafFilesRecorded bool
 	}
 
 	var segmentTallies map[uint32]valueLogSegmentTally
@@ -237,10 +265,11 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 		}
 	}
 	verifyAlways := snap.idx.pager.VerifyOnRead()
+	useMemo := collectValueLog || (opts.ExcludePrimaryLeafFileIDs && collectLeafFiles)
 	leafCacheOnly := collectLeafTotals && !collectLeafFiles && !collectValueLog && !opts.DisableLeafSubtreeCache && !verifyAlways
 	var memo map[uint64]memoEntry
 	var leafMemo map[uint64]leafGenerationSubtreeStats
-	if collectValueLog {
+	if useMemo {
 		memo = make(map[uint64]memoEntry, 64)
 	} else {
 		leafMemo = make(map[uint64]leafGenerationSubtreeStats, 64)
@@ -256,14 +285,20 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 		leafScratch = make([]byte, 0, page.PageSize)
 	}
 
-	scanLeafValues := func(n node.Node, entry *memoEntry) error {
-		for i := uint16(0); i < n.Count(); i++ {
+	scanLeafValues := func(n node.Node, entry *memoEntry, isOuterLeaf bool) error {
+		count := n.Count()
+		result.recordsScanned += int64(count)
+		for i := uint16(0); i < count; i++ {
 			_, ptr, flags, err := n.GetLeafValueView(i)
 			if err != nil {
 				return err
 			}
 			if flags&node.FlagPointer == 0 || !page.IsValueLogFileID(ptr.FileID) {
 				continue
+			}
+			result.valuePointerRecords++
+			if isOuterLeaf {
+				result.nestedValuePointers++
 			}
 			if directValueLogProjection {
 				result.counters.PointerProjections++
@@ -388,7 +423,9 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 		if n.Type() != page.PageTypeLeaf {
 			return fmt.Errorf("maintenance reachability: invalid outer leaf page type %d for file=%d offset=%d", n.Type(), ptr.FileID, ptr.Offset)
 		}
-		if err := scanLeafValues(n, entry); err != nil {
+		result.outerLeafRecords++
+		result.outerLeafBytes += int64(len(data))
+		if err := scanLeafValues(n, entry, true); err != nil {
 			return err
 		}
 		return nil
@@ -412,12 +449,31 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 		return err
 	}
 
-	var walk func(uint64, int, bool) (leafGenerationSubtreeStats, error)
-	walk = func(pageID uint64, depth int, valueLogProjection bool) (leafGenerationSubtreeStats, error) {
-		if collectValueLog {
+	var recordMemoLeafFiles func(uint64)
+	recordMemoLeafFiles = func(pageID uint64) {
+		entry, ok := memo[pageID]
+		if !ok || entry.leafFilesRecorded {
+			return
+		}
+		for _, id := range entry.leafFileIDs {
+			result.leafFileIDs[id] = struct{}{}
+		}
+		entry.leafFilesRecorded = true
+		memo[pageID] = entry
+		for _, childID := range entry.children {
+			recordMemoLeafFiles(childID)
+		}
+	}
+
+	var walk func(uint64, int, bool, bool) (leafGenerationSubtreeStats, error)
+	walk = func(pageID uint64, depth int, valueLogProjection, recordLeafFiles bool) (leafGenerationSubtreeStats, error) {
+		if useMemo {
 			if entry, ok := memo[pageID]; ok {
 				if valueLogProjection && !entry.valueLogComplete {
 					return nil, fmt.Errorf("maintenance reachability: value-log projection reached protected-only memo page %d", pageID)
+				}
+				if recordLeafFiles && !entry.leafFilesRecorded {
+					recordMemoLeafFiles(pageID)
 				}
 				result.counters.MemoHits++
 				return entry.leafTotals, nil
@@ -455,7 +511,7 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 			}
 		}
 
-		entry := memoEntry{valueLogComplete: valueLogProjection}
+		entry := memoEntry{valueLogComplete: valueLogProjection, leafFilesRecorded: recordLeafFiles}
 		switch n.Type() {
 		case page.PageTypePrimaryDirectory:
 			directory, err := node.DecodePrimaryDirectory(data)
@@ -493,7 +549,7 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 			result.counters.PagesVisited++
 			result.counters.PhysicalBytesRead += uint64(len(baseImage))
 			for _, child := range entry.children {
-				totals, err := walk(child, depth+1, valueLogProjection)
+				totals, err := walk(child, depth+1, valueLogProjection, recordLeafFiles)
 				if err != nil {
 					return nil, err
 				}
@@ -501,7 +557,7 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 			}
 		case page.PageTypeLeaf:
 			if valueLogProjection {
-				if err := scanLeafValues(n, &entry); err != nil {
+				if err := scanLeafValues(n, &entry, false); err != nil {
 					return nil, err
 				}
 			}
@@ -513,7 +569,11 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 			leafBatchPtrs = leafBatchPtrs[:0]
 			err := n.WalkInternalChildren(&children, func(ptr page.LeafLogPtr) error {
 				if collectLeafFiles && ptr.FileID != 0 {
-					result.leafFileIDs[ptr.FileID] = struct{}{}
+					if recordLeafFiles {
+						result.leafFileIDs[ptr.FileID] = struct{}{}
+					} else if opts.ExcludePrimaryLeafFileIDs && useMemo {
+						entry.leafFileIDs = append(entry.leafFileIDs, ptr.FileID)
+					}
 				}
 				if leafScan != nil {
 					result.leafFrameProjections++
@@ -564,7 +624,7 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 			entry.children = append(entry.children, children...)
 			childStacks[depth] = children[:0]
 			for _, childID := range children {
-				childTotals, err := walk(childID, depth+1, valueLogProjection)
+				childTotals, err := walk(childID, depth+1, valueLogProjection, recordLeafFiles)
 				if err != nil {
 					return nil, err
 				}
@@ -573,7 +633,7 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 		default:
 			return nil, fmt.Errorf("maintenance reachability: invalid page type %d on page %d", n.Type(), pageID)
 		}
-		if collectValueLog {
+		if useMemo {
 			memo[pageID] = entry
 		} else {
 			leafMemo[pageID] = entry.leafTotals
@@ -631,7 +691,8 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 
 	for i, root := range roots {
 		valueLogProjection := i < valueLogRootCount
-		stats, err := walk(root.rootID, 0, valueLogProjection)
+		recordLeafFiles := collectLeafFiles && (!opts.ExcludePrimaryLeafFileIDs || (root.rootID != snap.state.RootPageID && root.rootID != snap.state.SystemRootPageID))
+		stats, err := walk(root.rootID, 0, valueLogProjection, recordLeafFiles)
 		if err != nil {
 			return result, err
 		}
@@ -652,4 +713,82 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 	}
 	result.counters.SharedScans = 1
 	return result, nil
+}
+
+// CollectRetainedValueLogLiveIDs returns all value-log and non-primary leaf-log
+// file IDs reachable from the backend's active roots (user, system, and
+// collection descriptors) plus any additional protected user/system roots
+// sampled by sampleProtectedRoots after acquiring the backend snapshot.
+func (db *DB) CollectRetainedValueLogLiveIDs(ctx context.Context, sampleProtectedRoots func() (protectedRootIDs, protectedSystemRootIDs []uint64)) (map[uint32]struct{}, RetainedValueLogLiveIDScanStats, error) {
+	if db == nil {
+		return nil, RetainedValueLogLiveIDScanStats{}, ErrClosed
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, RetainedValueLogLiveIDScanStats{}, err
+	}
+	scanOnce := func() (map[uint32]struct{}, RetainedValueLogLiveIDScanStats, error) {
+		snap := db.AcquireSnapshot()
+		if snap == nil {
+			return nil, RetainedValueLogLiveIDScanStats{}, ErrClosed
+		}
+		if snap.idx == nil || snap.state == nil {
+			return nil, RetainedValueLogLiveIDScanStats{}, errors.Join(errors.New("missing db state"), snap.Close())
+		}
+		var protectedRootIDs, protectedSystemRootIDs []uint64
+		if sampleProtectedRoots != nil {
+			protectedRootIDs, protectedSystemRootIDs = sampleProtectedRoots()
+		}
+		if !db.indexOuterLeavesInValueLog && len(protectedRootIDs) == 0 && len(protectedSystemRootIDs) == 0 && db.valueLogRefTracker != nil {
+			seq, generation := db.currentValueLogRefView()
+			if refs, ok := db.valueLogRefTracker.referencedSetGeneration(seq, generation); ok {
+				if closeErr := snap.Close(); closeErr != nil {
+					return nil, RetainedValueLogLiveIDScanStats{}, closeErr
+				}
+				return refs, RetainedValueLogLiveIDScanStats{FromTracker: true}, nil
+			}
+		}
+		res, err := db.maintenanceReachabilityScan(ctx, snap, maintenanceReachabilityScanOptions{
+			Collectors:                maintenanceReachabilityValueLogRefCounts | maintenanceReachabilityLeafFileIDs,
+			ProtectedRootIDs:          protectedRootIDs,
+			ProtectedSystemRootIDs:    protectedSystemRootIDs,
+			ProjectProtectedValueLog:  true,
+			ExcludePrimaryLeafFileIDs: true,
+		})
+		closeErr := snap.Close()
+		if err != nil {
+			return nil, RetainedValueLogLiveIDScanStats{}, errors.Join(err, closeErr)
+		}
+		if closeErr != nil {
+			return nil, RetainedValueLogLiveIDScanStats{}, closeErr
+		}
+		live := make(map[uint32]struct{}, len(res.valueLogReferencedSegments)+len(res.leafFileIDs))
+		for id := range res.valueLogReferencedSegments {
+			live[id] = struct{}{}
+		}
+		for id := range res.leafFileIDs {
+			live[page.ValueLogFileID(id)] = struct{}{}
+		}
+		stats := RetainedValueLogLiveIDScanStats{
+			Records:             res.recordsScanned,
+			ValuePointerRecords: res.valuePointerRecords,
+			OuterLeafRecords:    res.outerLeafRecords,
+			OuterLeafBytes:      res.outerLeafBytes,
+			NestedValuePointers: res.nestedValuePointers,
+		}
+		return live, stats, nil
+	}
+	live, stats, err := scanOnce()
+	if err != nil && errors.Is(err, valuelog.ErrFileNotFound) {
+		if refreshErr := db.RefreshValueLogSet(); refreshErr != nil {
+			return nil, RetainedValueLogLiveIDScanStats{}, refreshErr
+		}
+		live, stats, err = scanOnce()
+	}
+	if err != nil {
+		return nil, RetainedValueLogLiveIDScanStats{}, err
+	}
+	return live, stats, nil
 }

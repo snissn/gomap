@@ -5700,6 +5700,19 @@ func (db *DB) PruneRetainedValueLogsForMaintenance() {
 	}
 }
 
+// PruneMissingRetainedValueLogs removes retained value-log tracking entries
+// whose files have already been deleted from disk (e.g. immediately after
+// backend ValueLogGC) without performing a full B-tree reachability scan.
+func (db *DB) PruneMissingRetainedValueLogs() {
+	if db == nil || !db.valueLogEnabled() {
+		return
+	}
+	paths := db.valueOnlyLogPaths(db.valueLogRetainedPaths())
+	for _, path := range paths {
+		db.cleanupMissingRetainedValueLog(path)
+	}
+}
+
 func mergeUniqueNonEmptyStrings(pathSets ...[]string) []string {
 	seen := make(map[string]struct{})
 	var out []string
@@ -6534,6 +6547,56 @@ func (db *DB) collectValueLogLiveIDsUntilWithContextAndTimeout(ctx context.Conte
 	ctx, cancel := db.retainedPruneLiveIDScanContext(ctx, lastWrite, timeout)
 	defer cancel()
 	live := make(map[uint32]struct{})
+	// Fast path: when no test scan hook is installed and the backend exposes
+	// unified maintenance reachability scanning, use it instead of iterating
+	// every leaf record and walking outer leaves twice.
+	if db.testRetainedPruneScanHook == nil {
+		if fastScanner, ok := db.backend.(interface {
+			CollectRetainedValueLogLiveIDs(context.Context, func() ([]uint64, []uint64)) (map[uint32]struct{}, backenddb.RetainedValueLogLiveIDScanStats, error)
+		}); ok {
+			if db.foregroundWritesResumedSince(lastWrite) {
+				return nil, errForegroundWritesResumed
+			}
+			sampleProtectedRoots := func() (protectedRootIDs, protectedSystemRootIDs []uint64) {
+				db.mu.RLock()
+				publishedRoots := clonePublishedRootSet(db.rootPublishedSet)
+				db.mu.RUnlock()
+				if publishedRoots == nil {
+					return nil, nil
+				}
+				for _, s := range publishedRoots.pointShards {
+					if s.rootID != 0 {
+						protectedRootIDs = append(protectedRootIDs, s.rootID)
+					}
+				}
+				if publishedRoots.iterator.rootID != 0 {
+					protectedRootIDs = append(protectedRootIDs, publishedRoots.iterator.rootID)
+				}
+				if publishedRoots.system.rootID != 0 {
+					protectedSystemRootIDs = append(protectedSystemRootIDs, publishedRoots.system.rootID)
+				}
+				return protectedRootIDs, protectedSystemRootIDs
+			}
+			refs, fastStats, err := fastScanner.CollectRetainedValueLogLiveIDs(ctx, sampleProtectedRoots)
+			if err != nil {
+				return nil, retainedPruneContextCause(ctx, err)
+			}
+			if db.foregroundWritesResumedSince(lastWrite) {
+				return nil, errForegroundWritesResumed
+			}
+			if scanStats != nil && !fastStats.FromTracker {
+				scanStats.Records += fastStats.Records
+				scanStats.ValuePointerRecords += fastStats.ValuePointerRecords
+				scanStats.OuterLeafRecords += fastStats.OuterLeafRecords
+				scanStats.OuterLeafBytes += fastStats.OuterLeafBytes
+				scanStats.NestedValuePointers += fastStats.NestedValuePointers
+			}
+			for id := range refs {
+				live[id] = struct{}{}
+			}
+			return live, nil
+		}
+	}
 	if snapper, ok := db.backend.(interface{ AcquireSnapshot() *backenddb.Snapshot }); ok {
 		snap := snapper.AcquireSnapshot()
 		if snap != nil {
