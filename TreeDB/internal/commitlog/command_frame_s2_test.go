@@ -1,0 +1,369 @@
+package commitlog
+
+import (
+	"bytes"
+	"crypto/rand"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"testing"
+
+	"github.com/snissn/compress/s2"
+	"github.com/snissn/gomap/TreeDB/internal/crc"
+)
+
+func TestCollectionInsertBatchByIDPayloadS2CompressionAndRoundTrip(t *testing.T) {
+	t.Run("small-batch-stays-v1", func(t *testing.T) {
+		docs := []CollectionDocument{
+			{ID: []byte("id-1"), Document: []byte(`{"name":"Ada","city":"London"}`)},
+			{ID: []byte("id-2"), Document: []byte(`{"name":"Grace","city":"New York"}`)},
+		}
+		raw, err := EncodeCollectionInsertBatchByIDPayload("users", docs)
+		if err != nil {
+			t.Fatalf("Encode raw: %v", err)
+		}
+		comp, err := EncodeCollectionInsertBatchByIDPayloadCompressed("users", docs)
+		if err != nil {
+			t.Fatalf("Encode compressed: %v", err)
+		}
+		if got := binary.LittleEndian.Uint16(comp[0:2]); got != collectionBatchPayloadVersionRaw {
+			t.Fatalf("small batch version=%d want %d", got, collectionBatchPayloadVersionRaw)
+		}
+		if !bytes.Equal(comp, raw) {
+			t.Fatalf("expected small batch compressed output to match raw V1 bytes")
+		}
+	})
+
+	t.Run("large-compressible-batch-emits-v3-and-roundtrips", func(t *testing.T) {
+		docs := make([]CollectionDocument, 256)
+		for i := range docs {
+			docs[i] = CollectionDocument{
+				ID: []byte(fmt.Sprintf("doc-%06d", i)),
+				Document: []byte(fmt.Sprintf(
+					`{"_id":"doc-%06d","email":"user%06d@example.com","city":"San Francisco","active":true,"age":%d,"tag":"repeated-schema-field-padding-0123456789abcdef"}`,
+					i, i, 20+(i%50),
+				)),
+			}
+		}
+		raw, err := EncodeCollectionInsertBatchByIDPayload("docs", docs)
+		if err != nil {
+			t.Fatalf("Encode raw: %v", err)
+		}
+		comp, err := EncodeCollectionInsertBatchByIDPayloadCompressed("docs", docs)
+		if err != nil {
+			t.Fatalf("Encode compressed: %v", err)
+		}
+		if got := binary.LittleEndian.Uint16(comp[0:2]); got != collectionBatchPayloadVersionS2 {
+			t.Fatalf("large compressible batch version=%d want %d", got, collectionBatchPayloadVersionS2)
+		}
+		if len(comp)*2 >= len(raw) {
+			t.Fatalf("expected >=2x compression on compressible batch: raw=%d comp=%d", len(raw), len(comp))
+		}
+		if err := validateCollectionInsertBatchByIDPayload(comp); err != nil {
+			t.Fatalf("validate V3 payload: %v", err)
+		}
+		decoded, err := DecodeCollectionInsertBatchByIDPayload(comp)
+		if err != nil {
+			t.Fatalf("Decode V3 payload: %v", err)
+		}
+		if decoded.Collection != "docs" || len(decoded.Documents) != len(docs) {
+			t.Fatalf("decoded mismatch: col=%q count=%d", decoded.Collection, len(decoded.Documents))
+		}
+		for i := range docs {
+			if !bytes.Equal(decoded.Documents[i].ID, docs[i].ID) || !bytes.Equal(decoded.Documents[i].Document, docs[i].Document) {
+				t.Fatalf("doc %d mismatch after V3 decode", i)
+			}
+		}
+
+		// Also verify buffer-reusing To variant matches identically.
+		reuseBuf := make([]byte, 0, len(comp)+128)
+		compTo, err := EncodeCollectionInsertBatchByIDPayloadCompressedTo(reuseBuf, "docs", docs)
+		if err != nil {
+			t.Fatalf("EncodeCompressedTo: %v", err)
+		}
+		if !bytes.Equal(compTo, comp) {
+			t.Fatalf("EncodeCompressedTo output differs from EncodeCompressed")
+		}
+	})
+
+	t.Run("large-incompressible-batch-falls-back-to-v1", func(t *testing.T) {
+		docs := make([]CollectionDocument, 32)
+		for i := range docs {
+			blob := make([]byte, 1024)
+			if _, err := rand.Read(blob); err != nil {
+				t.Fatalf("rand.Read: %v", err)
+			}
+			docs[i] = CollectionDocument{
+				ID:       []byte(fmt.Sprintf("rnd-%04d", i)),
+				Document: blob,
+			}
+		}
+		raw, err := EncodeCollectionInsertBatchByIDPayload("blobs", docs)
+		if err != nil {
+			t.Fatalf("Encode raw: %v", err)
+		}
+		comp, err := EncodeCollectionInsertBatchByIDPayloadCompressed("blobs", docs)
+		if err != nil {
+			t.Fatalf("Encode compressed: %v", err)
+		}
+		if got := binary.LittleEndian.Uint16(comp[0:2]); got != collectionBatchPayloadVersionRaw {
+			t.Fatalf("incompressible batch version=%d want %d", got, collectionBatchPayloadVersionRaw)
+		}
+		if !bytes.Equal(comp, raw) {
+			t.Fatalf("expected incompressible fallback to emit exact raw V1 bytes")
+		}
+	})
+}
+
+func TestCollectionInsertBatchByIDPayloadS2RejectsCorruptAndMaliciousInputs(t *testing.T) {
+	validRaw, err := EncodeCollectionInsertBatchByIDPayload("docs", []CollectionDocument{
+		{ID: []byte("a"), Document: bytes.Repeat([]byte("x"), 128)},
+	})
+	if err != nil {
+		t.Fatalf("Encode raw: %v", err)
+	}
+	validS2 := s2.Encode(nil, validRaw)
+	makeV3 := func(rawLen uint32, body []byte) []byte {
+		out := make([]byte, collectionBatchS2HeaderSize+len(body))
+		binary.LittleEndian.PutUint16(out[0:2], collectionBatchPayloadVersionS2)
+		binary.LittleEndian.PutUint32(out[2:6], rawLen)
+		copy(out[collectionBatchS2HeaderSize:], body)
+		return out
+	}
+
+	nestedInner := makeV3(uint32(len(validRaw)), validS2)
+	nestedOuter := makeV3(uint32(len(nestedInner)), s2.Encode(nil, nestedInner))
+
+	v2Inner := make([]byte, 32)
+	binary.LittleEndian.PutUint16(v2Inner[0:2], 2)
+	v2Wrapped := makeV3(uint32(len(v2Inner)), s2.Encode(nil, v2Inner))
+
+	// Valid DecodedLen varint followed by an illegal S2 copy tag so Decode fails.
+	var corruptS2 []byte
+	corruptS2 = binary.AppendUvarint(corruptS2, uint64(len(validRaw)))
+	corruptS2 = append(corruptS2, 0xff, 0xff, 0xff, 0xff)
+	// Truncated S2 block so DecodedLen or Decode fails.
+	truncatedS2 := validS2[:len(validS2)/2]
+
+	cases := []struct {
+		name    string
+		payload []byte
+		wantErr error
+	}{
+		{
+			name:    "truncated-header",
+			payload: []byte{3, 0, 10, 0},
+			wantErr: ErrCorrupt,
+		},
+		{
+			name:    "rawLen-below-minimum",
+			payload: makeV3(9, s2.Encode(nil, make([]byte, 9))),
+			wantErr: ErrCorrupt,
+		},
+		{
+			name:    "rawLen-exceeds-cap",
+			payload: makeV3(uint32(collectionBatchS2MaxDecodedBytes+1), validS2),
+			wantErr: ErrRecordTooLarge,
+		},
+		{
+			name:    "decodedLen-mismatch",
+			payload: makeV3(uint32(len(validRaw)+1), validS2),
+			wantErr: ErrCorrupt,
+		},
+		{
+			name:    "truncated-s2-block",
+			payload: makeV3(uint32(len(validRaw)), truncatedS2),
+			wantErr: ErrCorrupt,
+		},
+		{
+			name:    "corrupt-s2-block",
+			payload: makeV3(uint32(len(validRaw)), corruptS2),
+			wantErr: ErrCorrupt,
+		},
+		{
+			name:    "nested-v3-in-v3",
+			payload: nestedOuter,
+			wantErr: ErrCorrupt,
+		},
+		{
+			name:    "v2-in-v3",
+			payload: v2Wrapped,
+			wantErr: ErrCorrupt,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := DecodeCollectionInsertBatchByIDPayload(tc.payload); !errors.Is(err, tc.wantErr) {
+				t.Fatalf("Decode err=%v want %v", err, tc.wantErr)
+			}
+			if err := validateCollectionInsertBatchByIDPayload(tc.payload); !errors.Is(err, tc.wantErr) {
+				t.Fatalf("validate err=%v want %v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func makeTestS2CommandStreamFrame(t *testing.T, lsn uint64) []byte {
+	t.Helper()
+	docs := make([]CollectionDocument, 256)
+	for i := range docs {
+		docs[i] = CollectionDocument{
+			ID: []byte(fmt.Sprintf("doc-%04d-%06d", lsn, i)),
+			Document: []byte(fmt.Sprintf(
+				`{"_id":"doc-%04d-%06d","email":"u%06d@example.com","city":"San Francisco","active":true,"pad":"compressible-stream-scan-padding-0123456789abcdef"}`,
+				lsn, i, i,
+			)),
+		}
+	}
+	payload, err := EncodeCollectionInsertBatchByIDPayloadCompressed("users", docs)
+	if err != nil {
+		t.Fatalf("EncodeCollectionInsertBatchByIDPayloadCompressed: %v", err)
+	}
+	if binary.LittleEndian.Uint16(payload[0:2]) != collectionBatchPayloadVersionS2 {
+		t.Fatalf("expected V3 S2 payload")
+	}
+	frame, err := EncodeCommandFrameV2(CommandEnvelope{
+		LSN:             lsn,
+		DurabilityClass: CommandDurabilityRelaxed,
+		Kind:            CommandKindCollectionInsertBatchByID,
+		Scope:           CommandScopeCollection,
+		PayloadFormat:   PayloadFormatCollectionInsertBatchByIDV1,
+		Payload:         payload,
+	})
+	if err != nil {
+		t.Fatalf("EncodeCommandFrameV2: %v", err)
+	}
+	encoded := make([]byte, segmentHeaderSize+len(frame))
+	binary.LittleEndian.PutUint32(encoded[:4], uint32(len(frame)))
+	binary.LittleEndian.PutUint32(encoded[4:8], crc.Checksum(frame))
+	copy(encoded[segmentHeaderSize:], frame)
+	return encoded
+}
+
+func TestValidatedWALScanS2FrameZeroAllocs(t *testing.T) {
+	encoded := makeTestS2CommandStreamFrame(t, 42)
+	source := bytes.NewReader(encoded)
+	r := &Reader{input: source, maxSegmentSize: normalizeMaxSegmentSize(0)}
+	scan := func() {
+		source.Reset(encoded)
+		if lsn, err := r.ReadValidatedCommandFrameLSN(); err != nil || lsn != 42 {
+			t.Fatalf("scan returned LSN=%d err=%v", lsn, err)
+		}
+	}
+	// Warm up pools and reader scratch buffers.
+	scan()
+	if got := testing.AllocsPerRun(50, scan); got != 0 {
+		t.Fatalf("steady-state allocations per validated S2 stream frame = %v, want 0", got)
+	}
+}
+
+func TestScanValidatedCommandFrameLSNsParallelStream(t *testing.T) {
+	t.Run("normal-24-s2-frames", func(t *testing.T) {
+		var stream bytes.Buffer
+		wantOffsets := make([]int64, 0, 24)
+		for i := uint64(1); i <= 24; i++ {
+			stream.Write(makeTestS2CommandStreamFrame(t, i))
+			wantOffsets = append(wantOffsets, int64(stream.Len()))
+		}
+		data := stream.Bytes()
+
+		r := &Reader{input: bytes.NewReader(data), maxSegmentSize: normalizeMaxSegmentSize(0)}
+		var gotLSNs []uint64
+		var gotOffsets []int64
+		err := r.ScanValidatedCommandFrameLSNs(8, func(lsn uint64, endOffset int64) error {
+			gotLSNs = append(gotLSNs, lsn)
+			gotOffsets = append(gotOffsets, endOffset)
+			return nil
+		})
+		if !errors.Is(err, io.EOF) {
+			t.Fatalf("ScanValidatedCommandFrameLSNs err=%v want io.EOF", err)
+		}
+		if len(gotLSNs) != 24 {
+			t.Fatalf("got %d frames want 24", len(gotLSNs))
+		}
+		for i := 0; i < 24; i++ {
+			if gotLSNs[i] != uint64(i+1) || gotOffsets[i] != wantOffsets[i] {
+				t.Fatalf("frame %d: got=(lsn=%d,off=%d) want=(lsn=%d,off=%d)", i, gotLSNs[i], gotOffsets[i], i+1, wantOffsets[i])
+			}
+		}
+	})
+
+	t.Run("corrupt-frame-in-middle-of-batch", func(t *testing.T) {
+		var stream bytes.Buffer
+		for i := uint64(1); i <= 16; i++ {
+			rec := makeTestS2CommandStreamFrame(t, i)
+			if i == 6 {
+				// Flip a byte inside the payload so CRC fails.
+				rec[len(rec)-1] ^= 0xff
+			}
+			stream.Write(rec)
+		}
+		r := &Reader{input: bytes.NewReader(stream.Bytes()), maxSegmentSize: normalizeMaxSegmentSize(0)}
+		var gotLSNs []uint64
+		err := r.ScanValidatedCommandFrameLSNs(8, func(lsn uint64, _ int64) error {
+			gotLSNs = append(gotLSNs, lsn)
+			return nil
+		})
+		if !errors.Is(err, ErrCorrupt) {
+			t.Fatalf("err=%v want ErrCorrupt", err)
+		}
+		if len(gotLSNs) != 5 {
+			t.Fatalf("delivered %d frames before corrupt frame 6, want 5: %v", len(gotLSNs), gotLSNs)
+		}
+		for i, lsn := range gotLSNs {
+			if lsn != uint64(i+1) {
+				t.Fatalf("gotLSNs[%d]=%d want %d", i, lsn, i+1)
+			}
+		}
+	})
+
+	t.Run("terminal-tail-after-valid-frames", func(t *testing.T) {
+		var stream bytes.Buffer
+		for i := uint64(1); i <= 10; i++ {
+			stream.Write(makeTestS2CommandStreamFrame(t, i))
+		}
+		partial := makeTestS2CommandStreamFrame(t, 11)
+		stream.Write(partial[:len(partial)/2])
+
+		r := &Reader{input: bytes.NewReader(stream.Bytes()), maxSegmentSize: normalizeMaxSegmentSize(0)}
+		var gotLSNs []uint64
+		err := r.ScanValidatedCommandFrameLSNs(8, func(lsn uint64, _ int64) error {
+			gotLSNs = append(gotLSNs, lsn)
+			return nil
+		})
+		if !errors.Is(err, ErrCommandWALTerminalTail) {
+			t.Fatalf("err=%v want ErrCommandWALTerminalTail", err)
+		}
+		if len(gotLSNs) != 10 {
+			t.Fatalf("delivered %d valid prefix frames want 10", len(gotLSNs))
+		}
+	})
+
+	t.Run("mixed-valid-and-legacy-payload", func(t *testing.T) {
+		var stream bytes.Buffer
+		stream.Write(makeTestS2CommandStreamFrame(t, 1))
+		// Append a legacy v1 batch payload record (starts with version byte 1, not command magic).
+		legacy := make([]byte, batchHeaderSize+16)
+		legacy[0] = 1
+		legacyRec := make([]byte, segmentHeaderSize+len(legacy))
+		binary.LittleEndian.PutUint32(legacyRec[:4], uint32(len(legacy)))
+		binary.LittleEndian.PutUint32(legacyRec[4:8], crc.Checksum(legacy))
+		copy(legacyRec[segmentHeaderSize:], legacy)
+		stream.Write(legacyRec)
+
+		r := &Reader{input: bytes.NewReader(stream.Bytes()), maxSegmentSize: normalizeMaxSegmentSize(0)}
+		var gotLSNs []uint64
+		err := r.ScanValidatedCommandFrameLSNs(8, func(lsn uint64, _ int64) error {
+			gotLSNs = append(gotLSNs, lsn)
+			return nil
+		})
+		if !errors.Is(err, ErrCommandWALLegacyPayload) {
+			t.Fatalf("err=%v want ErrCommandWALLegacyPayload", err)
+		}
+		if len(gotLSNs) != 1 || gotLSNs[0] != 1 {
+			t.Fatalf("delivered %v want [1]", gotLSNs)
+		}
+	})
+}

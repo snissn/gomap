@@ -88,14 +88,21 @@ func validateCompositeDeleteOnlySource(payload []byte) error {
 	if err = validateCollectionDeleteBatchByIDPayload(deleted); err != nil {
 		return err
 	}
-	if err = validateCollectionInsertBatchByIDPayload(inserted); err != nil {
+	insertedRaw, scratch, err := decompressCollectionBatchPayloadIfS2Borrowed(inserted)
+	if err != nil {
+		return err
+	}
+	if scratch != nil {
+		defer releaseCollectionBatchScratch(&collectionBatchRawScratchPool, scratch)
+	}
+	if err = validateCollectionInsertBatchByIDRawPayload(insertedRaw); err != nil {
 		return err
 	}
 	oldName, _, _, err := parseCollectionBatchHeader(deleted)
 	if err != nil {
 		return err
 	}
-	newName, count, _, err := parseCollectionBatchHeader(inserted)
+	newName, count, _, err := parseCollectionBatchHeader(insertedRaw)
 	if err != nil {
 		return err
 	}

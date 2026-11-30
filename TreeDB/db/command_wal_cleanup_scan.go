@@ -249,6 +249,7 @@ func (db *DB) StartCommandWALClosedSegmentPreScan() *CommandWALClosedSegmentPreS
 			res, err := scanCommandWALSegmentReader(r, false, commandWALSegmentScanOptions{
 				seenLSNs:          localSeen,
 				seenLSNAppliedLSN: pre.seenLSNFloor,
+				maxWorkers:        max(1, min(runtime.GOMAXPROCS(0), 8)/len(staged)),
 			})
 			if err != nil {
 				entry.err = err

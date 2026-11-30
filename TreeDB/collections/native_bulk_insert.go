@@ -610,12 +610,22 @@ func prepareNativeBulkInsertPreimage(m *NativeJSONManager, name string, ids, doc
 			}
 			payloadSize += extra
 		}
-		if err = p.admit(memtable.COWAllocationCharge(payloadSize)); err != nil {
+		payloadCharge := memtable.COWAllocationCharge(payloadSize)
+		if err = p.admit(payloadCharge); err != nil {
 			return nil, err
 		}
-		payload, err = commitlog.EncodeCollectionInsertBatchByIDPayload(name, docs)
+		payload, err = commitlog.EncodeCollectionInsertBatchByIDPayloadCompressed(name, docs)
 		if err != nil {
 			return nil, err
+		}
+		if actualCharge := memtable.COWAllocationCharge(uint64(len(payload))); actualCharge < payloadCharge {
+			delta := payloadCharge - actualCharge
+			if delta <= p.charge {
+				nextCharge := p.charge - delta
+				if resizeErr := p.lease.Resize(nextCharge); resizeErr == nil {
+					p.charge = nextCharge
+				}
+			}
 		}
 		if len(payload) >= 4096 {
 			payloadCRC = commitlog.ChecksumCommandPayload(payload)

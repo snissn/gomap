@@ -148,7 +148,7 @@ func (c *Collection) newCollectionInsertCommandWALIntentForMetaWithPool(meta Col
 		return intent, nil, err
 	}
 	if !poolPayload {
-		payload, err := commitlog.EncodeCollectionInsertBatchByIDPayload(meta.Name, docs)
+		payload, err := commitlog.EncodeCollectionInsertBatchByIDPayloadCompressed(meta.Name, docs)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -161,7 +161,7 @@ func (c *Collection) newCollectionInsertCommandWALIntentForMetaWithPool(meta Col
 		return intent, nil, err
 	}
 	lease := acquireCommandWALPayloadBuf()
-	payload, err := commitlog.EncodeCollectionInsertBatchByIDPayloadTo(lease.buf[:0], meta.Name, docs)
+	payload, err := commitlog.EncodeCollectionInsertBatchByIDPayloadCompressedTo(lease.buf[:0], meta.Name, docs)
 	if err != nil {
 		releaseCommandWALPayloadBuf(lease)
 		return nil, nil, err
