@@ -26264,10 +26264,14 @@ func (db *DB) maybeVacuumSparseIndexOnCheckpoint(automatic bool) error {
 	// physical bloat (>= 64 MiB on disk with > 66% dead/freelist space, e.g.
 	// after multi-generation COW bulk loads with many secondary indexes).
 	if db.indexOuterLeavesInValueLog || !db.disableJournal {
-		if db.dir == "" {
+		backendDir := ""
+		if provider, ok := db.backend.(backendStorageDirProvider); ok {
+			backendDir = provider.Dir()
+		}
+		if backendDir == "" {
 			return nil
 		}
-		info, statErr := os.Stat(filepath.Join(db.dir, "index.db"))
+		info, statErr := os.Stat(filepath.Join(backendDir, "index.db"))
 		if statErr != nil || info.Size() < 64<<20 {
 			return nil
 		}
