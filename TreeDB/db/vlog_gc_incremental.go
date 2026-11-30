@@ -345,6 +345,11 @@ func (t *valueLogRefTracker) replace(counts map[uint32]uint64, seq uint64, incar
 	t.replaceOwned(&next, seq, incarnation, dirty)
 	return nil
 }
+func isOrdinaryValueLogFileID(fileID uint32) bool {
+	lane, _ := valuelog.DecodeFileID(fileID)
+	return lane != rewriteLeafLogLaneID
+}
+
 func (t *valueLogRefTracker) replaceOwned(counts *valueLogRefCounts, seq uint64, incarnation valueLogRefIncarnation, dirty bool) {
 	if t == nil {
 		return
@@ -353,13 +358,23 @@ func (t *valueLogRefTracker) replaceOwned(counts *valueLogRefCounts, seq uint64,
 	t.rawCounts.close()
 	t.rawValid = false
 	old := t.counts.take()
-	hadOld := old.used > 0
 	t.counts = counts.take()
+	ordinaryDecreased := false
+	if old.used > 0 {
+		for _, s := range old.slots {
+			if s.fileID != 0 && s.count > 0 && isOrdinaryValueLogFileID(s.fileID) {
+				if t.counts.get(s.fileID) < s.count {
+					ordinaryDecreased = true
+					break
+				}
+			}
+		}
+	}
 	t.commitSeq, t.incarnation, t.valid, t.dirty = seq, incarnation, true, dirty
 	t.revision++
 	old.close()
 	t.mu.Unlock()
-	if hadOld {
+	if ordinaryDecreased {
 		t.decrements.Add(1)
 	}
 }
@@ -459,8 +474,8 @@ func (t *valueLogRefTracker) applyDelta(nextCommitSeq uint64, generation uint64,
 		// tracker invalid until a full rebuild instead of poisoning the DB, while
 		// still recording pointer decrements for checkpoint reclaim heuristics.
 		var decTotal uint64
-		_ = delta.forEachChange(func(_ uint32, change int64) error {
-			if change < 0 {
+		_ = delta.forEachChange(func(fileID uint32, change int64) error {
+			if change < 0 && isOrdinaryValueLogFileID(fileID) {
 				decTotal += uint64(-change)
 			}
 			return nil
@@ -498,7 +513,9 @@ func (t *valueLogRefTracker) applyDelta(nextCommitSeq uint64, generation uint64,
 			if err := t.counts.set(fileID, cur); err != nil {
 				return err
 			}
-			decTotal += dec
+			if isOrdinaryValueLogFileID(fileID) {
+				decTotal += dec
+			}
 		}
 		return nil
 	}); err != nil {

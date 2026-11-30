@@ -1568,8 +1568,8 @@ func TestPrivateCOWLeafPackNoWALFastEnabledOptOutAndReclaim(t *testing.T) {
 		filesBefore, bytesBefore, sealedBefore, sealedBytesBefore,
 		filesAfterCP, bytesAfterCP, sealedAfterCP, sealedBytesAfterCP,
 		held.calls, held.gcCalls)
-	if held.calls == 0 || held.gcCalls == 0 {
-		t.Fatalf("NoWALFast idle Checkpoint did not invoke private COW leaf pack/GC: calls=%d gcCalls=%d", held.calls, held.gcCalls)
+	if held.gcCalls == 0 {
+		t.Fatalf("NoWALFast idle Checkpoint did not invoke private COW leaf GC: calls=%d gcCalls=%d", held.calls, held.gcCalls)
 	}
 	if filesAfterCP >= filesBefore || bytesAfterCP >= bytesBefore {
 		t.Fatalf("NoWALFast idle Checkpoint did not shrink leaf-log footprint before Close: before=(%d files, %d bytes) after=(%d files, %d bytes)",

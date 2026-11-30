@@ -2329,3 +2329,61 @@ func appendPointersInUnregisteredNewSegment(t testing.TB, dir string, lane, seq 
 	}
 	return ptrs, path, fileID
 }
+
+func TestValueLogRefTrackerIgnoresLeafLogDecrements(t *testing.T) {
+	leafFileID, err := valuelog.EncodeFileID(rewriteLeafLogLaneID, 1)
+	if err != nil {
+		t.Fatalf("EncodeFileID leaf: %v", err)
+	}
+	ordinaryFileID, err := valuelog.EncodeFileID(0, 1)
+	if err != nil {
+		t.Fatalf("EncodeFileID ordinary: %v", err)
+	}
+
+	tracker := newValueLogRefTracker()
+	inc := valueLogRefIncarnation{indexID: 1}
+	if err := tracker.replace(map[uint32]uint64{leafFileID: 10, ordinaryFileID: 5}, 1, inc, true); err != nil {
+		t.Fatalf("initial replace: %v", err)
+	}
+	if got := tracker.decrements.Load(); got != 0 {
+		t.Fatalf("initial replace decrements=%d want 0", got)
+	}
+
+	// Leaf-log-only decrement in applyDelta must not bump ordinary pointer decrements.
+	leafDelta := newValueLogRefDelta()
+	leafDelta.add(leafFileID, -4)
+	if err := tracker.applyDelta(2, 1, leafDelta); err != nil {
+		t.Fatalf("applyDelta leaf: %v", err)
+	}
+	releaseValueLogRefDelta(leafDelta)
+	if got := tracker.decrements.Load(); got != 0 {
+		t.Fatalf("leaf-only applyDelta decrements=%d want 0", got)
+	}
+
+	// replaceOwned where only leaf-log counts change (e.g. leaf_pack) must not bump decrements.
+	if err := tracker.replace(map[uint32]uint64{leafFileID: 2, ordinaryFileID: 5}, 3, inc, true); err != nil {
+		t.Fatalf("leaf-only replace: %v", err)
+	}
+	if got := tracker.decrements.Load(); got != 0 {
+		t.Fatalf("leaf-only replace decrements=%d want 0", got)
+	}
+
+	// Ordinary value-log decrement in applyDelta MUST bump decrements.
+	ordDelta := newValueLogRefDelta()
+	ordDelta.add(ordinaryFileID, -2)
+	if err := tracker.applyDelta(4, 1, ordDelta); err != nil {
+		t.Fatalf("applyDelta ordinary: %v", err)
+	}
+	releaseValueLogRefDelta(ordDelta)
+	if got := tracker.decrements.Load(); got != 2 {
+		t.Fatalf("ordinary applyDelta decrements=%d want 2", got)
+	}
+
+	// replaceOwned where an ordinary fileID count decreases MUST bump decrements.
+	if err := tracker.replace(map[uint32]uint64{leafFileID: 2, ordinaryFileID: 1}, 5, inc, true); err != nil {
+		t.Fatalf("ordinary-decrease replace: %v", err)
+	}
+	if got := tracker.decrements.Load(); got != 3 {
+		t.Fatalf("ordinary-decrease replace decrements=%d want 3", got)
+	}
+}
