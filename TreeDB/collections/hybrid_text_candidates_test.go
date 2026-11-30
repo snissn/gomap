@@ -170,6 +170,81 @@ func TestSearchHybridTextCandidatesBudgetAndStorageFailClosed2503(t *testing.T) 
 		}
 	})
 
+	t.Run("scan_candidate_limit_override", func(t *testing.T) {
+		d := openTextTestDB(t)
+		defer func() { _ = d.Close() }()
+		col := createTextSearchM4Collection(t, d, []TextIndexField{{Field: "body"}})
+
+		// Negative ScanCandidateLimit fails closed as unsupported.
+		negResp, negErr := col.SearchHybridTextCandidates(HybridTextQuery{
+			IndexName:          "lexical",
+			Query:              "refund",
+			CandidateLimit:     2,
+			ScanCandidateLimit: -1,
+		})
+		if !errors.Is(negErr, ErrHybridSearchUnsupported) {
+			t.Fatalf("negative ScanCandidateLimit err=%v want ErrHybridSearchUnsupported", negErr)
+		}
+		if negResp.Stats.FailClosed != 1 || negResp.Stats.FailClosedReason != HybridFailClosedReasonUnsupported {
+			t.Fatalf("negative ScanCandidateLimit stats=%+v want unsupported fail-closed", negResp.Stats)
+		}
+
+		// Populate > default scan ceiling (8,193 docs all matching "refund").
+		docCount := hybridTextCandidateDefaultScanCandidateLimit + 1
+		ids := make([][]byte, docCount)
+		docs := make([][]byte, docCount)
+		for i := range ids {
+			ids[i] = []byte(fmt.Sprintf("doc-%04d", i))
+			docs[i] = []byte(`{"body":"refund"}`)
+		}
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			t.Fatalf("InsertBatch: %v", err)
+		}
+
+		// Default (ScanCandidateLimit=0) still fails closed with compact CandidateLimit=2.
+		if _, err := col.SearchHybridTextCandidates(HybridTextQuery{
+			IndexName:      "lexical",
+			Query:          "refund",
+			CandidateLimit: 2,
+		}); !errors.Is(err, ErrHybridSearchIndexUnavailable) || !errors.Is(err, ErrTextIndexUnavailable) {
+			t.Fatalf("default ScanCandidateLimit err=%v want hybrid/text unavailable", err)
+		}
+
+		// Explicit ScanCandidateLimit succeeds while keeping returned CandidateLimit=2 compact.
+		got, err := col.SearchHybridTextCandidates(HybridTextQuery{
+			IndexName:          "lexical",
+			Query:              "refund",
+			CandidateLimit:     2,
+			ScanCandidateLimit: docCount + 16,
+		})
+		if err != nil {
+			t.Fatalf("SearchHybridTextCandidates with ScanCandidateLimit: %v", err)
+		}
+		if len(got.Candidates) != 2 || got.Stats.TextCandidatesRequested != 2 || got.Stats.TextCandidatesReturned != 2 {
+			t.Fatalf("candidates=%d stats=%+v want 2 requested/returned", len(got.Candidates), got.Stats)
+		}
+		if got.Stats.TextCandidatesScored < uint64(docCount) {
+			t.Fatalf("TextCandidatesScored=%d want >= %d", got.Stats.TextCandidatesScored, docCount)
+		}
+
+		// Also verify through SearchHybrid end-to-end.
+		hResp, err := col.SearchHybrid(HybridSearchOptions{
+			TopK: 2,
+			Text: &HybridTextQuery{
+				IndexName:          "lexical",
+				Query:              "refund",
+				CandidateLimit:     2,
+				ScanCandidateLimit: docCount + 16,
+			},
+		})
+		if err != nil {
+			t.Fatalf("SearchHybrid with ScanCandidateLimit: %v", err)
+		}
+		if len(hResp.Results) != 2 || hResp.Stats.TextCandidatesRequested != 2 || hResp.Stats.TextCandidatesReturned != 2 {
+			t.Fatalf("SearchHybrid results=%d stats=%+v want 2", len(hResp.Results), hResp.Stats)
+		}
+	})
+
 	t.Run("storage_corrupt", func(t *testing.T) {
 		d := openTextTestDB(t)
 		defer func() { _ = d.Close() }()

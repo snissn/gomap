@@ -54,6 +54,13 @@ func (c *Collection) searchHybridTextCandidatesWithScanBudgetAtReadView(query Hy
 	if query.IncludeTextMatches {
 		resultMode = textSearchResultTextMatchesOnly
 	}
+	scanCandidateLimit := hybridTextCandidateScanCandidateLimit(scanBudget)
+	if query.ScanCandidateLimit > 0 {
+		scanCandidateLimit = query.ScanCandidateLimit
+		if scanCandidateLimit < requested {
+			scanCandidateLimit = requested
+		}
+	}
 	textOpts := TextSearchOptions{
 		IndexName:          query.IndexName,
 		Query:              query.Query,
@@ -62,7 +69,7 @@ func (c *Collection) searchHybridTextCandidatesWithScanBudgetAtReadView(query Hy
 		QueryMode:          query.QueryMode,
 		Operator:           query.Operator,
 		TopK:               requested,
-		CandidateLimit:     hybridTextCandidateScanCandidateLimit(scanBudget),
+		CandidateLimit:     scanCandidateLimit,
 		MaxPostingsScanned: query.MaxPostingsScanned,
 		IncludeDocuments:   false,
 		textV2AllowedIDs:   allowSet,
@@ -103,6 +110,9 @@ func (c *Collection) searchHybridTextCandidatesWithScanBudgetAtReadView(query Hy
 func validateHybridTextCandidateQuery(query HybridTextQuery) error {
 	if query.CandidateLimit <= 0 {
 		return fmt.Errorf("%w: text candidate limit must be positive", ErrHybridSearchUnsupported)
+	}
+	if query.ScanCandidateLimit < 0 {
+		return fmt.Errorf("%w: text scan_candidate_limit must be non-negative", ErrHybridSearchUnsupported)
 	}
 	if query.MaxPostingsScanned < 0 {
 		return fmt.Errorf("%w: text max_postings_scanned must be non-negative", ErrHybridSearchUnsupported)
