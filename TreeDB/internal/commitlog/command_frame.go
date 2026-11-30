@@ -3394,6 +3394,13 @@ func EncodeCollectionUpdateBatchByIDPayload(collection string, docs []Collection
 	return EncodeCollectionInsertBatchByIDPayload(collection, docs)
 }
 
+// EncodeCollectionUpdateBatchByIDPayloadTo encodes a canonical
+// CollectionUpdateBatchByIDV1 payload into dst, reusing dst's backing array
+// when capacity permits.
+func EncodeCollectionUpdateBatchByIDPayloadTo(dst []byte, collection string, docs []CollectionDocument) ([]byte, error) {
+	return EncodeCollectionInsertBatchByIDPayloadTo(dst, collection, docs)
+}
+
 func DecodeCollectionUpdateBatchByIDPayload(payload []byte) (CollectionUpdateBatchByIDPayload, error) {
 	base, colocated, err := decodeColocatedVectorMutationPayloadV2(payload)
 	if err != nil {

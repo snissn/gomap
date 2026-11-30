@@ -1124,7 +1124,7 @@ func (s *Server) findMsgResponseInto(ctx context.Context, dst []byte, command wi
 			return msg, false, err
 		}
 	}
-	if msg, handled, err := s.tryFastPrimaryEqualityFindMsgResponseInto(ctx, dst, command, requestID, responseTo); handled {
+	if msg, handled, err := s.tryFastEqualityFindMsgResponseInto(ctx, dst, command, requestID, responseTo); handled {
 		return msg, err == nil, err
 	}
 	payload, err := s.findResponsePayload(ctx, command, cursorOwner)

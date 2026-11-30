@@ -67,6 +67,7 @@ type NativeJSONTxn struct {
 	dependencies             []txnhistory.Dependency
 	inlineDeps               [8]txnhistory.Dependency
 	inlinePrefetchIDs        [256]byte
+	updatePayloadBuf         []byte
 	custody                  *nativeMutationCustody
 	rawStaged                bool
 	structuredBSONUpdate     bool
@@ -1051,7 +1052,8 @@ func (t *NativeJSONTxn) releasePooled() error {
 	err := t.Close()
 	if t.pooled && t.count == 1 {
 		admit0 := t.admitStage0
-		*t = NativeJSONTxn{admitStage0: admit0}
+		buf := t.updatePayloadBuf
+		*t = NativeJSONTxn{admitStage0: admit0, updatePayloadBuf: buf}
 		nativeJSONTxnPool.Put(t)
 	}
 	return err
@@ -1085,6 +1087,11 @@ func (t *NativeJSONTxn) closeLocked() (error, []*memtable.COWExternalLease, *mem
 	t.beforeDurableWait = nil
 	t.precomputedPayloadCRC = 0
 	t.hasPrecomputedPayloadCRC = false
+	if cap(t.updatePayloadBuf) > 256<<10 {
+		t.updatePayloadBuf = nil
+	} else if t.updatePayloadBuf != nil {
+		t.updatePayloadBuf = t.updatePayloadBuf[:0]
+	}
 
 	if t.custody != nil {
 		record := t.custody.ReleaseNativeCustody()
