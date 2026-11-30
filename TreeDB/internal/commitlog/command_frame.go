@@ -3137,6 +3137,21 @@ func EncodeCollectionInsertBatchByIDPayloadTo(dst []byte, collection string, doc
 // CollectionInsertBatchByIDV1 payload and compresses large multi-document
 // batches (>=16 KiB) with S2 (payload version 3) when compression saves at
 // least 12.5%. Small or incompressible batches emit exact version-1 raw bytes.
+// CollectionInsertBatchByIDCompressionWorkspaceBytes returns the peak transient
+// workspace bytes (raw scratch + S2 compression output buffer) required by
+// EncodeCollectionInsertBatchByIDPayloadCompressed for a batch of docCount
+// documents with canonical version-1 payload size rawPayloadBytes.
+func CollectionInsertBatchByIDCompressionWorkspaceBytes(docCount int, rawPayloadBytes uint64) uint64 {
+	if docCount < 2 || rawPayloadBytes < collectionBatchS2MinBytes || rawPayloadBytes > collectionBatchS2MaxDecodedBytes {
+		return 0
+	}
+	maxComp := s2.MaxEncodedLen(int(rawPayloadBytes))
+	if maxComp <= 0 {
+		return 0
+	}
+	return rawPayloadBytes + uint64(maxComp)
+}
+
 func EncodeCollectionInsertBatchByIDPayloadCompressed(collection string, docs []CollectionDocument) ([]byte, error) {
 	return EncodeCollectionInsertBatchByIDPayloadCompressedTo(nil, collection, docs)
 }

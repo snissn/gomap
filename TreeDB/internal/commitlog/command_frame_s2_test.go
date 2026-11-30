@@ -367,3 +367,20 @@ func TestScanValidatedCommandFrameLSNsParallelStream(t *testing.T) {
 		}
 	})
 }
+
+func TestCollectionInsertBatchByIDCompressionWorkspaceBytes(t *testing.T) {
+	if got := CollectionInsertBatchByIDCompressionWorkspaceBytes(1, 32<<10); got != 0 {
+		t.Fatalf("single-doc workspace=%d want 0", got)
+	}
+	if got := CollectionInsertBatchByIDCompressionWorkspaceBytes(10, collectionBatchS2MinBytes-1); got != 0 {
+		t.Fatalf("below-min workspace=%d want 0", got)
+	}
+	if got := CollectionInsertBatchByIDCompressionWorkspaceBytes(10, collectionBatchS2MaxDecodedBytes+1); got != 0 {
+		t.Fatalf("above-max workspace=%d want 0", got)
+	}
+	const raw = uint64(64 << 10)
+	want := raw + uint64(s2.MaxEncodedLen(int(raw)))
+	if got := CollectionInsertBatchByIDCompressionWorkspaceBytes(10, raw); got != want {
+		t.Fatalf("eligible workspace=%d want %d", got, want)
+	}
+}

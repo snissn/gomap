@@ -611,15 +611,34 @@ func prepareNativeBulkInsertPreimage(m *NativeJSONManager, name string, ids, doc
 			payloadSize += extra
 		}
 		payloadCharge := memtable.COWAllocationCharge(payloadSize)
-		if err = p.admit(payloadCharge); err != nil {
-			return nil, err
+		workspaceBytes := commitlog.CollectionInsertBatchByIDCompressionWorkspaceBytes(len(docs), payloadSize)
+		useCompressed := false
+		admittedCharge := payloadCharge
+		if workspaceBytes > 0 {
+			wsCharge := memtable.COWAllocationCharge(workspaceBytes)
+			if wsCharge <= ^uint64(0)-payloadCharge {
+				peakCharge := payloadCharge + wsCharge
+				if admitErr := p.admit(peakCharge); admitErr == nil {
+					useCompressed = true
+					admittedCharge = peakCharge
+				} else if !errors.Is(admitErr, memtable.ErrCOWCapacity) {
+					return nil, admitErr
+				}
+			}
 		}
-		payload, err = commitlog.EncodeCollectionInsertBatchByIDPayloadCompressed(name, docs)
+		if !useCompressed {
+			if err = p.admit(payloadCharge); err != nil {
+				return nil, err
+			}
+			payload, err = commitlog.EncodeCollectionInsertBatchByIDPayload(name, docs)
+		} else {
+			payload, err = commitlog.EncodeCollectionInsertBatchByIDPayloadCompressed(name, docs)
+		}
 		if err != nil {
 			return nil, err
 		}
-		if actualCharge := memtable.COWAllocationCharge(uint64(len(payload))); actualCharge < payloadCharge {
-			delta := payloadCharge - actualCharge
+		if actualCharge := memtable.COWAllocationCharge(uint64(len(payload))); actualCharge < admittedCharge {
+			delta := admittedCharge - actualCharge
 			if delta <= p.charge {
 				nextCharge := p.charge - delta
 				if resizeErr := p.lease.Resize(nextCharge); resizeErr == nil {
