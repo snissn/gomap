@@ -17,7 +17,7 @@ import (
 // observe authoritatively. In particular, it never derives storage bytes from a
 // document scan and it refuses routed reads before opening local metadata.
 
-const mongoDiagnosticStatStripes = 16
+const mongoDiagnosticStatStripes = 64
 
 type mongoDiagnosticCounterStripe struct {
 	count        atomic.Int64

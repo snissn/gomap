@@ -1291,7 +1291,13 @@ for docs in $DOCS_LIST; do
         fi
 
         echo
-        echo "==> $cell TreeDB ($tree_format, client=$tree_client_mode, open_mode=$TREEDB_OPEN_MODE)"
+        cell_maintenance="$TREEDB_MAINTENANCE"
+        if [[ "$TREEDB_OPEN_MODE" == "standalone" && "$TREEDB_MAINTENANCE_SET" == "false" && "$MONGO_COMPACT" == "true" ]]; then
+          if (( updates > 0 || DELETES > 0 || concurrent_writes > 0 )); then
+            cell_maintenance="full"
+          fi
+        fi
+        echo "==> $cell TreeDB ($tree_format, client=$tree_client_mode, open_mode=$TREEDB_OPEN_MODE, maint=$cell_maintenance)"
         if run_target treedb "$cell_docs" "$indexes" "$tree_raw" "$database" "$reads" "$range_reads" "$updates" "$DELETES" \
           "$CONCURRENT_READERS" "$concurrent_reads" "$CONCURRENT_RANGE_READERS" "$concurrent_range_reads" "$CONCURRENT_WRITERS" "$concurrent_writes" \
           -treedb-dir "$tree_data" \
@@ -1303,7 +1309,7 @@ for docs in $DOCS_LIST; do
           -treedb-data-root-storage "$TREEDB_DATA_ROOT_STORAGE" \
           -treedb-index-state-root-storage "$TREEDB_INDEX_STATE_ROOT_STORAGE" \
           -treedb-index-root-storage "$TREEDB_INDEX_ROOT_STORAGE" \
-          -treedb-maintenance "$TREEDB_MAINTENANCE" \
+          -treedb-maintenance "$cell_maintenance" \
           -treedb-read-state "$TREEDB_READ_STATE" \
           "${tree_profile_args[@]:-}"; then
           tree_physical=$(du_bytes "$tree_data")
