@@ -38,7 +38,7 @@ func (c *cowCache) txnJournalCapacity() int {
 	n := defaultTxnJournalCapacity
 	// Preserve the 4096-slot ring for DefaultCOWLimits() (64 MiB) and smaller
 	// test budgets, while scaling up to 65536 slots for larger budgets such as
-	// StandaloneCOWMemtableLimits() (512 MiB) within the same 1/16 control cap.
+	// StandaloneCOWMemtableLimits() (1 GiB) within the same 1/16 control cap.
 	if limit > defaultCOWInFlightBudget {
 		for n < maxTxnJournalCapacity && txnJournalControlCharge(n*2) <= maxCharge {
 			n *= 2

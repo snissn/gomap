@@ -150,9 +150,9 @@ concern determines when the gateway acknowledges a write.
 
 The standalone opener owns the shared immutable COW database for its full
 lifetime, including authentication writes and collection reads. Its Mongo
-budget has finite 512 MiB in-flight and 1 GiB total/retired allocation limits;
-the core COW defaults remain unchanged. Half the in-flight allowance is reserved
-for physical maintenance. The producer allowance covers overlapping BSON,
+budget has finite 1 GiB in-flight, 512 MiB per-generation, and 2 GiB
+total/retired allocation limits; the core COW defaults remain unchanged. Half
+the in-flight allowance is reserved for physical maintenance. The producer allowance covers overlapping BSON,
 canonical command and immutable images for ordinary 16 MiB documents and batches
 within the 48 MB wire envelope. Scalar BSON index preparation sizes its work from
 referenced fields; an unrelated large payload does not require a whole-document

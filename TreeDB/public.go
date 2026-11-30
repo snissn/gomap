@@ -59,10 +59,10 @@ func StandaloneCOWMemtableLimits() COWMemtableLimits {
 	limits := DefaultCOWMemtableLimits()
 	limits.MaxSources = 128
 	limits.MaxGenerations = 256
-	limits.MaxInFlightBytes = 512 << 20
-	limits.MaxGenerationBytes = 256 << 20
-	limits.MaxTotalBytes = 1 << 30
-	limits.MaxRetiredBytes = 1 << 30
+	limits.MaxInFlightBytes = 1 << 30
+	limits.MaxGenerationBytes = 512 << 20
+	limits.MaxTotalBytes = 2 << 30
+	limits.MaxRetiredBytes = 2 << 30
 	return limits
 }
 
