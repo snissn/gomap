@@ -130,14 +130,19 @@ const (
 // contract fixes only the candidate budget and source naming consumed by hybrid
 // planning and fusion.
 type HybridTextQuery struct {
-	IndexName          string                 `json:"index_name"`
-	Query              string                 `json:"query"`
-	Fuzzy              TextSearchFuzzyMode    `json:"fuzzy,omitempty"`
-	Phrase             *TextSearchPhraseQuery `json:"phrase,omitempty"`
-	QueryMode          TextSearchQueryMode    `json:"query_mode,omitempty"`
-	Operator           TextSearchOperator     `json:"operator,omitempty"`
-	CandidateLimit     int                    `json:"candidate_limit,omitempty"`
-	MaxPostingsScanned int                    `json:"max_postings_scanned,omitempty"`
+	IndexName      string                 `json:"index_name"`
+	Query          string                 `json:"query"`
+	Fuzzy          TextSearchFuzzyMode    `json:"fuzzy,omitempty"`
+	Phrase         *TextSearchPhraseQuery `json:"phrase,omitempty"`
+	QueryMode      TextSearchQueryMode    `json:"query_mode,omitempty"`
+	Operator       TextSearchOperator     `json:"operator,omitempty"`
+	CandidateLimit int                    `json:"candidate_limit,omitempty"`
+	// ScanCandidateLimit optionally overrides the internal text-v2 candidate
+	// scoring ceiling while keeping CandidateLimit (the returned top-K heap size
+	// used by Block-Max WAND pruning) compact. When 0, TreeDB derives the scan
+	// ceiling from CandidateLimit. Must be non-negative.
+	ScanCandidateLimit int `json:"scan_candidate_limit,omitempty"`
+	MaxPostingsScanned int `json:"max_postings_scanned,omitempty"`
 	// IncludeTextMatches opts into compact field/term attribution on text-source
 	// candidates. The default hybrid candidate path is score-only so candidate
 	// generation does not allocate match details for non-final candidates.
