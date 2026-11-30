@@ -8,7 +8,13 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"runtime"
 	"sort"
+	"sync"
+
+	"github.com/snissn/compress/s2"
+	"github.com/snissn/compress/zstd"
+	"github.com/snissn/gomap/TreeDB/internal/crc"
 )
 
 const (
@@ -32,6 +38,15 @@ const (
 	rawKVZeroOpHeaderSizeV3               = 2
 	rawKVRevisionOffsetInlineCap          = 32
 	rawKVNilRangeBoundLenUint32           = uint32(^uint32(0))
+
+	collectionBatchPayloadVersionRaw = uint16(1)
+	// Note: uint16(2) is reserved by colocated vector mutation V2 envelopes
+	// (command_colocated_vector_mutation_v1.go).
+	collectionBatchPayloadVersionS2  = uint16(3)
+	collectionBatchS2HeaderSize      = 2 + 4
+	collectionBatchS2MinBytes        = 16 << 10
+	collectionBatchS2MaxDecodedBytes = defaultMaxSegmentSize
+	collectionBatchS2PoolMaxCap      = 8 << 20
 
 	collectionRebuildVectorIndexPayloadVersion      = uint16(1)
 	collectionRebuildVectorIndexVersionEnd          = 2
@@ -3068,6 +3083,37 @@ func rawKVRangeBoundEncodedLen(bound []byte) (encoded uint32, bytesLen int, err 
 	return uint32(len(bound)), len(bound), nil
 }
 
+var (
+	collectionBatchRawScratchPool = sync.Pool{
+		New: func() any {
+			b := make([]byte, 0, 64<<10)
+			return &b
+		},
+	}
+	collectionBatchCompScratchPool = sync.Pool{
+		New: func() any {
+			b := make([]byte, 0, 64<<10)
+			return &b
+		},
+	}
+)
+
+func acquireCollectionBatchScratch(pool *sync.Pool, minCap int) *[]byte {
+	bp := pool.Get().(*[]byte)
+	if cap(*bp) < minCap {
+		*bp = make([]byte, 0, minCap)
+	}
+	return bp
+}
+
+func releaseCollectionBatchScratch(pool *sync.Pool, bp *[]byte) {
+	if bp == nil || cap(*bp) > collectionBatchS2PoolMaxCap {
+		return
+	}
+	*bp = (*bp)[:0]
+	pool.Put(bp)
+}
+
 func EncodeCollectionInsertBatchByIDPayload(collection string, docs []CollectionDocument) ([]byte, error) {
 	return EncodeCollectionInsertBatchByIDPayloadTo(nil, collection, docs)
 }
@@ -3080,20 +3126,115 @@ func EncodeCollectionInsertBatchByIDPayloadTo(dst []byte, collection string, doc
 	if err != nil {
 		return nil, err
 	}
-	total, err := collectionBatchPayloadHeaderLen(collection, len(ordered))
+	total, err := collectionInsertBatchRawLen(collection, ordered)
 	if err != nil {
 		return nil, err
+	}
+	return encodeCollectionInsertBatchRawTo(dst, collection, ordered, total), nil
+}
+
+// EncodeCollectionInsertBatchByIDPayloadCompressed encodes a canonical
+// CollectionInsertBatchByIDV1 payload and compresses large multi-document
+// batches (>=16 KiB) with S2 (payload version 3) when compression saves at
+// least 12.5%. Small or incompressible batches emit exact version-1 raw bytes.
+// CollectionInsertBatchByIDCompressionWorkspaceBytes returns the peak transient
+// workspace bytes (raw scratch + S2 compression output buffer) required by
+// EncodeCollectionInsertBatchByIDPayloadCompressed for a batch of docCount
+// documents with canonical version-1 payload size rawPayloadBytes.
+func CollectionInsertBatchByIDCompressionWorkspaceBytes(docCount int, rawPayloadBytes uint64) uint64 {
+	if docCount < 2 || rawPayloadBytes < collectionBatchS2MinBytes || rawPayloadBytes > collectionBatchS2MaxDecodedBytes {
+		return 0
+	}
+	maxComp := s2.MaxEncodedLen(int(rawPayloadBytes))
+	if maxComp <= 0 {
+		return 0
+	}
+	return rawPayloadBytes + uint64(maxComp)
+}
+
+func EncodeCollectionInsertBatchByIDPayloadCompressed(collection string, docs []CollectionDocument) ([]byte, error) {
+	return EncodeCollectionInsertBatchByIDPayloadCompressedTo(nil, collection, docs)
+}
+
+// EncodeCollectionInsertBatchByIDPayloadCompressedTo encodes a canonical
+// CollectionInsertBatchByIDV1 payload into dst, using S2 payload version 3 for
+// large compressible multi-document batches (>=16 KiB, >=12.5% reduction).
+func EncodeCollectionInsertBatchByIDPayloadCompressedTo(dst []byte, collection string, docs []CollectionDocument) ([]byte, error) {
+	if len(docs) < 2 {
+		return EncodeCollectionInsertBatchByIDPayloadTo(dst, collection, docs)
+	}
+	if collection == "" {
+		return nil, fmt.Errorf("%w: empty collection", ErrCorrupt)
+	}
+	ordered, err := canonicalCollectionDocuments(docs)
+	if err != nil {
+		return nil, err
+	}
+	total, err := collectionInsertBatchRawLen(collection, ordered)
+	if err != nil {
+		return nil, err
+	}
+	if total < collectionBatchS2MinBytes || uint64(total) > collectionBatchS2MaxDecodedBytes {
+		return encodeCollectionInsertBatchRawTo(dst, collection, ordered, total), nil
+	}
+
+	rawBuf := acquireCollectionBatchScratch(&collectionBatchRawScratchPool, total)
+	defer releaseCollectionBatchScratch(&collectionBatchRawScratchPool, rawBuf)
+	raw := encodeCollectionInsertBatchRawTo((*rawBuf)[:0], collection, ordered, total)
+	*rawBuf = raw
+
+	maxComp := s2.MaxEncodedLen(total)
+	if maxComp <= 0 {
+		return encodeCollectionInsertBatchRawTo(dst, collection, ordered, total), nil
+	}
+	compBuf := acquireCollectionBatchScratch(&collectionBatchCompScratchPool, maxComp)
+	defer releaseCollectionBatchScratch(&collectionBatchCompScratchPool, compBuf)
+	comp := s2.Encode((*compBuf)[:maxComp], raw)
+	*compBuf = comp
+
+	outLen := collectionBatchS2HeaderSize + len(comp)
+	if outLen <= total-total/8 {
+		var out []byte
+		if cap(dst) >= outLen {
+			out = dst[:outLen]
+		} else {
+			out = make([]byte, outLen)
+		}
+		binary.LittleEndian.PutUint16(out[0:2], collectionBatchPayloadVersionS2)
+		binary.LittleEndian.PutUint32(out[2:6], uint32(total))
+		copy(out[collectionBatchS2HeaderSize:], comp)
+		return out, nil
+	}
+
+	var out []byte
+	if cap(dst) >= total {
+		out = dst[:total]
+	} else {
+		out = make([]byte, total)
+	}
+	copy(out, raw)
+	return out, nil
+}
+
+func collectionInsertBatchRawLen(collection string, ordered []CollectionDocument) (int, error) {
+	total, err := collectionBatchPayloadHeaderLen(collection, len(ordered))
+	if err != nil {
+		return 0, err
 	}
 	for i := range ordered {
 		doc := ordered[i]
 		if commandFrameIntExceedsUint32(len(doc.Document)) {
-			return nil, ErrRecordTooLarge
+			return 0, ErrRecordTooLarge
 		}
 		total, err = addCommandFrameEncodedSectionLen(total, 8+len(doc.ID)+len(doc.Document))
 		if err != nil {
-			return nil, err
+			return 0, err
 		}
 	}
+	return total, nil
+}
+
+func encodeCollectionInsertBatchRawTo(dst []byte, collection string, ordered []CollectionDocument, total int) []byte {
 	var payload []byte
 	if cap(dst) >= total {
 		payload = dst[:total]
@@ -3111,10 +3252,55 @@ func EncodeCollectionInsertBatchByIDPayloadTo(dst []byte, collection string, doc
 		copy(payload[off:], doc.Document)
 		off += len(doc.Document)
 	}
-	return payload, nil
+	return payload
+}
+
+// decompressCollectionBatchPayloadIfS2Borrowed unpacks a version-3
+// S2-compressed CollectionInsertBatchByIDV1 payload into a pooled scratch
+// buffer. When buf is non-nil, the caller must release it via
+// releaseCollectionBatchScratch(&collectionBatchRawScratchPool, buf) after
+// reading from raw. Non-version-3 payloads are returned unchanged with buf == nil.
+func decompressCollectionBatchPayloadIfS2Borrowed(payload []byte) (raw []byte, buf *[]byte, err error) {
+	if len(payload) < 2 || binary.LittleEndian.Uint16(payload[0:2]) != collectionBatchPayloadVersionS2 {
+		return payload, nil, nil
+	}
+	if len(payload) < collectionBatchS2HeaderSize {
+		return nil, nil, ErrCorrupt
+	}
+	rawLen := binary.LittleEndian.Uint32(payload[2:6])
+	if rawLen < 10 {
+		return nil, nil, ErrCorrupt
+	}
+	if uint64(rawLen) > collectionBatchS2MaxDecodedBytes {
+		return nil, nil, ErrRecordTooLarge
+	}
+	decodedLen, err := s2.DecodedLen(payload[collectionBatchS2HeaderSize:])
+	if err != nil || decodedLen != int(rawLen) {
+		return nil, nil, ErrCorrupt
+	}
+	scratch := acquireCollectionBatchScratch(&collectionBatchRawScratchPool, int(rawLen))
+	raw, err = s2.Decode((*scratch)[:int(rawLen)], payload[collectionBatchS2HeaderSize:])
+	if err != nil || len(raw) != int(rawLen) {
+		releaseCollectionBatchScratch(&collectionBatchRawScratchPool, scratch)
+		return nil, nil, ErrCorrupt
+	}
+	*scratch = raw
+	if binary.LittleEndian.Uint16(raw[0:2]) != collectionBatchPayloadVersionRaw {
+		releaseCollectionBatchScratch(&collectionBatchRawScratchPool, scratch)
+		return nil, nil, ErrCorrupt
+	}
+	return raw, scratch, nil
 }
 
 func DecodeCollectionInsertBatchByIDPayload(payload []byte) (CollectionInsertBatchByIDPayload, error) {
+	raw, scratch, err := decompressCollectionBatchPayloadIfS2Borrowed(payload)
+	if err != nil {
+		return CollectionInsertBatchByIDPayload{}, err
+	}
+	if scratch != nil {
+		defer releaseCollectionBatchScratch(&collectionBatchRawScratchPool, scratch)
+	}
+	payload = raw
 	collection, count, off, err := decodeCollectionBatchHeader(payload)
 	if err != nil {
 		return CollectionInsertBatchByIDPayload{}, err
@@ -3159,6 +3345,17 @@ func DecodeCollectionInsertBatchByIDPayload(payload []byte) (CollectionInsertBat
 }
 
 func validateCollectionInsertBatchByIDPayload(payload []byte) error {
+	raw, scratch, err := decompressCollectionBatchPayloadIfS2Borrowed(payload)
+	if err != nil {
+		return err
+	}
+	if scratch != nil {
+		defer releaseCollectionBatchScratch(&collectionBatchRawScratchPool, scratch)
+	}
+	return validateCollectionInsertBatchByIDRawPayload(raw)
+}
+
+func validateCollectionInsertBatchByIDRawPayload(payload []byte) error {
 	_, count, off, err := parseCollectionBatchHeader(payload)
 	if err != nil {
 		return err
@@ -4011,6 +4208,215 @@ func (r *Reader) ReadValidatedCommandFrameLSN() (uint64, error) {
 		return 0, err
 	}
 	return env.LSN, nil
+}
+
+// ScanValidatedCommandFrameLSNs validates every command frame remaining in r
+// and invokes onFrame strictly in segment order with each frame's LSN and
+// ending byte offset. For large closed stream segments (r.fixed == nil) with
+// maxWorkers > 1, frame CRC verification and payload decoding/validation are
+// parallelized across bounded batches while preserving exact sequential error
+// and offset semantics.
+func (r *Reader) ScanValidatedCommandFrameLSNs(maxWorkers int, onFrame func(lsn uint64, endOffset int64) error) error {
+	if r == nil {
+		return ErrCorrupt
+	}
+	currentOffset := func() (int64, error) {
+		if r.f != nil {
+			return r.Offset()
+		}
+		if r.input == nil {
+			return 0, ErrCorrupt
+		}
+		return r.input.Seek(0, io.SeekCurrent)
+	}
+	procs := runtime.GOMAXPROCS(0)
+	if r.fixed != nil || maxWorkers <= 1 || procs <= 1 {
+		for {
+			lsn, err := r.ReadValidatedCommandFrameLSN()
+			if err != nil {
+				return err
+			}
+			endOffset, err := currentOffset()
+			if err != nil {
+				return err
+			}
+			if err := onFrame(lsn, endOffset); err != nil {
+				return err
+			}
+		}
+	}
+
+	const (
+		streamScanMaxBatchBytes    = 16 << 20
+		streamScanMinParallelBytes = 64 << 10
+	)
+	workers := min(maxWorkers, min(procs, 8))
+	type streamScanFrame struct {
+		data       []byte
+		wantCRC    uint32
+		compressed bool
+		endOffset  int64
+		lsn        uint64
+		err        error
+	}
+	slots := make([]streamScanFrame, workers)
+	rawBufs := make([][]byte, workers)
+	defer func() {
+		for i := range rawBufs {
+			if cap(rawBufs[i]) >= fixedWALExtentBufPoolMinSize {
+				releaseFixedWALPendingBuf(rawBufs[i])
+			}
+		}
+	}()
+
+	validateUncompressed := func(slot *streamScanFrame) {
+		if crc.Checksum(slot.data) != slot.wantCRC {
+			slot.err = ErrCorrupt
+			return
+		}
+		env, err := decodeCommandFrame(slot.data, true)
+		if err != nil {
+			slot.err = err
+			return
+		}
+		slot.lsn = env.LSN
+	}
+
+	validateInline := func(slot *streamScanFrame) {
+		if crc.Checksum(slot.data) != slot.wantCRC {
+			slot.err = ErrCorrupt
+			return
+		}
+		payload := slot.data
+		if slot.compressed {
+			if len(payload) < 4 {
+				slot.err = ErrCorrupt
+				return
+			}
+			rawLen := binary.LittleEndian.Uint32(payload[:4])
+			if r.maxSegmentSize > 0 && int64(rawLen) > r.maxSegmentSize {
+				slot.err = ErrCorrupt
+				return
+			}
+			if uint64(rawLen) > uint64(^uint(0)>>1) {
+				slot.err = ErrCorrupt
+				return
+			}
+			if r.dec == nil {
+				dec, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1))
+				if err != nil {
+					slot.err = ErrCorrupt
+					return
+				}
+				r.dec = dec
+			}
+			dst := resizeReaderBuffer(&r.scanDecoded, int(rawLen))[:0]
+			decoded, err := r.dec.DecodeAll(payload[4:], dst)
+			if err != nil || uint32(len(decoded)) != rawLen {
+				slot.err = ErrCorrupt
+				return
+			}
+			r.scanDecoded = decoded
+			payload = decoded
+		}
+		env, err := decodeCommandFrame(payload, true)
+		if err != nil {
+			slot.err = err
+			return
+		}
+		slot.lsn = env.LSN
+	}
+
+	var header [segmentHeaderSize]byte
+	for {
+		batchLen := 0
+		var batchBytes int64
+		anyCompressed := false
+		var readErr error
+
+		for batchLen < workers {
+			n, err := io.ReadFull(r.input, header[:])
+			if err != nil {
+				if n > 0 && (err == io.EOF || err == io.ErrUnexpectedEOF) {
+					readErr = ErrCommandWALTerminalTail
+				} else {
+					readErr = err
+				}
+				break
+			}
+			lengthField := binary.LittleEndian.Uint32(header[0:4])
+			wantCRC := binary.LittleEndian.Uint32(header[4:8])
+			compressed := lengthField&segmentFlagCompressed != 0
+			length := lengthField & segmentLenMask
+			if r.maxSegmentSize > 0 && int64(length) > r.maxSegmentSize {
+				readErr = ErrCorrupt
+				break
+			}
+			if uint64(length) > uint64(^uint(0)>>1) {
+				readErr = ErrCorrupt
+				break
+			}
+			buf := resizeReaderBuffer(&rawBufs[batchLen], int(length))
+			if _, err := io.ReadFull(r.input, buf); err != nil {
+				if err == io.EOF || err == io.ErrUnexpectedEOF {
+					readErr = ErrCommandWALTerminalTail
+				} else {
+					readErr = err
+				}
+				break
+			}
+			endOffset, offErr := currentOffset()
+			if offErr != nil {
+				readErr = offErr
+				break
+			}
+			slots[batchLen] = streamScanFrame{
+				data:       buf,
+				wantCRC:    wantCRC,
+				compressed: compressed,
+				endOffset:  endOffset,
+			}
+			anyCompressed = anyCompressed || compressed
+			batchBytes += int64(length)
+			batchLen++
+			if batchBytes >= streamScanMaxBatchBytes {
+				break
+			}
+		}
+
+		if batchLen == 0 {
+			return readErr
+		}
+
+		if batchLen == 1 || batchBytes < streamScanMinParallelBytes || anyCompressed {
+			for i := 0; i < batchLen; i++ {
+				validateInline(&slots[i])
+			}
+		} else {
+			var wg sync.WaitGroup
+			wg.Add(batchLen)
+			for i := 0; i < batchLen; i++ {
+				go func(idx int) {
+					defer wg.Done()
+					validateUncompressed(&slots[idx])
+				}(i)
+			}
+			wg.Wait()
+		}
+
+		for i := 0; i < batchLen; i++ {
+			if slots[i].err != nil {
+				return slots[i].err
+			}
+			if err := onFrame(slots[i].lsn, slots[i].endOffset); err != nil {
+				return err
+			}
+		}
+
+		if readErr != nil {
+			return readErr
+		}
+	}
 }
 
 func ScanCommandFrames(path string, opts Options) ([]CommandEnvelope, error) {

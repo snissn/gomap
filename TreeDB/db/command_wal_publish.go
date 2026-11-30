@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 
 	batchpkg "github.com/snissn/gomap/TreeDB/batch"
@@ -724,6 +725,7 @@ type commandWALSegmentScanOptions struct {
 	seenLSNs          map[uint64]struct{}
 	seenLSNAppliedLSN uint64
 	seenLSNMax        uint64
+	maxWorkers        int
 }
 
 func requireNoUnappliedCommandWALFrames(dir string, appliedLSN uint64, maxSegmentBytes int64) error {
@@ -810,39 +812,22 @@ func scanCommandWALSegmentFileWithOptions(file *os.File, maxSegmentBytes int64, 
 func scanCommandWALSegmentReader(r *commitlog.Reader, allowTerminalTail bool, opts commandWALSegmentScanOptions) (commandWALSegmentScanResult, error) {
 	var lastLSN uint64
 	scan := commandWALSegmentScanResult{emptyFixed: r.IsEmptyFixedContainer()}
-	for {
-		lsn, err := r.ReadValidatedCommandFrameLSN()
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				return scan, nil
-			}
-			if errors.Is(err, commitlog.ErrCommandWALTerminalTail) {
-				scan.terminalTail = true
-				if allowTerminalTail {
-					return scan, nil
-				}
-				return scan, err
-			}
-			if errors.Is(err, commitlog.ErrCommandWALLegacyPayload) && !scan.typed {
-				return commandWALSegmentScanResult{}, nil
-			}
-			return scan, err
-		}
-		scannedBytes, err := r.Offset()
-		if err != nil {
-			return scan, err
-		}
+	workers := opts.maxWorkers
+	if workers <= 0 {
+		workers = min(runtime.GOMAXPROCS(0), 8)
+	}
+	err := r.ScanValidatedCommandFrameLSNs(workers, func(lsn uint64, scannedBytes int64) error {
 		scan.scannedBytes = scannedBytes
 		if lastLSN != 0 && lsn <= lastLSN {
 			scan.typed = true
-			return scan, commitlog.ErrCommandWALDuplicateLSN
+			return commitlog.ErrCommandWALDuplicateLSN
 		}
 		if opts.seenLSNs != nil &&
 			(opts.seenLSNAppliedLSN == 0 || lsn > opts.seenLSNAppliedLSN) &&
 			(opts.seenLSNMax == 0 || lsn <= opts.seenLSNMax) {
 			if _, ok := opts.seenLSNs[lsn]; ok {
 				scan.typed = true
-				return scan, commitlog.ErrCommandWALDuplicateLSN
+				return commitlog.ErrCommandWALDuplicateLSN
 			}
 			opts.seenLSNs[lsn] = struct{}{}
 		}
@@ -855,7 +840,25 @@ func scanCommandWALSegmentReader(r *commitlog.Reader, allowTerminalTail bool, op
 		if lsn > scan.maxLSN {
 			scan.maxLSN = lsn
 		}
+		return nil
+	})
+	if err != nil {
+		if errors.Is(err, io.EOF) {
+			return scan, nil
+		}
+		if errors.Is(err, commitlog.ErrCommandWALTerminalTail) {
+			scan.terminalTail = true
+			if allowTerminalTail {
+				return scan, nil
+			}
+			return scan, err
+		}
+		if errors.Is(err, commitlog.ErrCommandWALLegacyPayload) && !scan.typed {
+			return commandWALSegmentScanResult{}, nil
+		}
+		return scan, err
 	}
+	return scan, nil
 }
 
 func filterCommandWALSegmentsForLegacyReplay(segments []logSegment, appliedLSN uint64, maxSegmentBytes int64) ([]logSegment, error) {
