@@ -33,7 +33,7 @@ const (
 	privateCOWCheckpointLeafPackDebtGenerations = 2
 	privateCOWCheckpointLeafPackDebtBytes       = 32 << 20
 	privateCOWCheckpointDirtyLeafPackDebtBytes  = 16 << 20
-	privateCOWCheckpointLeafPackMaxGenerations  = 64
+	privateCOWCheckpointLeafPackMaxGenerations  = 12
 	privateCOWCheckpointLeafPackMaxPasses       = 8
 	privateCOWLeafGCFallbackTimeout             = 15 * time.Second
 )

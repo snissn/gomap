@@ -2263,6 +2263,16 @@ This is an ingestion policy: existing files and maintenance rewrite, which can
 group up to 4 MiB of raw payload, retain their formats and remain readable.
 See [compressed grouping tradeoffs](value-log-lifecycle.md#10-ordinary-compressed-frame-read-cost).
 
+For native COW flushes, `PrepareBuild` may encode value-log frames referencing
+a newly trained staged bootstrap dictionary (`DictID != 0`) before that
+dictionary is visible in `SystemRootPageID` on prior snapshots, because the
+accompanying `RootPublicationBuildGroup` commits both the referencing
+collection roots and the staged system-B-tree dictionary operations
+(`dict/bytes/<id>`, active dictionary id) in one atomic backend commit. If
+execution is interrupted before that backend commit completes, no durable root
+references those trailing value-log frames and reopen ignores them cleanly;
+once committed and checkpointed, reopen resolves `DictID` from `SystemRootPageID`.
+
 ### 7.2 Compact split-leaf payload format
 
 When TreeDB writes outer leaf pages into the split `leaf_vlog` directory, it

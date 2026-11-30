@@ -276,3 +276,34 @@ func TestSelectLeafGenerationPackCandidates_MaxBytesOnlyUsesGreedySelection(t *t
 		t.Fatalf("GenerationIDs=%v, want %v", got, want)
 	}
 }
+
+func TestSelectLeafGenerationPackCandidates_BoundedAdversarialFrontier(t *testing.T) {
+	candidates := make([]LeafGenerationPlanGeneration, 25)
+	for i := range candidates {
+		sz := int64(16<<20) + (int64(1) << uint(i))
+		candidates[i] = LeafGenerationPlanGeneration{
+			GenerationID: uint64(100 + i),
+			BytesTotal:   sz * 2,
+			BytesLive:    sz,
+			BytesDead:    sz,
+			BytesToCopy:  sz,
+		}
+	}
+	plan := LeafGenerationPlan{
+		Admission:  leafGenerationPlanAdmissionEligible,
+		Candidates: candidates,
+	}
+	selected, err := SelectLeafGenerationPackCandidates(plan, LeafGenerationPackSelectOptions{
+		MaxGenerations: 14,
+		MaxBytesToCopy: 256 << 20,
+	})
+	if err != nil {
+		t.Fatalf("SelectLeafGenerationPackCandidates(adversarial): %v", err)
+	}
+	if len(selected.GenerationIDs) == 0 || len(selected.GenerationIDs) > 14 {
+		t.Fatalf("unexpected selected count=%d (want 1..14)", len(selected.GenerationIDs))
+	}
+	if selected.BytesToCopy > 256<<20 {
+		t.Fatalf("BytesToCopy=%d exceeds 256 MiB budget", selected.BytesToCopy)
+	}
+}

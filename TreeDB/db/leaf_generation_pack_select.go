@@ -246,6 +246,8 @@ func appendLeafGenerationPackSelection(out *LeafGenerationPackSelection, gen Lea
 	out.LivePages += gen.LivePages
 }
 
+const maxLeafPackFrontierStates = 256
+
 func pruneLeafGenerationPackSelectionStates(states []leafGenerationPackSelectionState) []leafGenerationPackSelectionState {
 	if len(states) <= 1 {
 		return states
@@ -270,7 +272,19 @@ func pruneLeafGenerationPackSelectionStates(states []leafGenerationPackSelection
 		pruned = append(pruned, state)
 		bestDead = state.bytesDead
 	}
-	return pruned
+	if len(pruned) <= maxLeafPackFrontierStates {
+		return pruned
+	}
+	// Bound frontier memory on adversarial equal-ratio inputs while preserving
+	// both endpoints (minimum copy cost and maximum reclaim) plus evenly
+	// distributed intermediate trade-off points.
+	n := len(pruned)
+	capped := make([]leafGenerationPackSelectionState, maxLeafPackFrontierStates)
+	for i := 0; i < maxLeafPackFrontierStates; i++ {
+		srcIdx := i * (n - 1) / (maxLeafPackFrontierStates - 1)
+		capped[i] = pruned[srcIdx]
+	}
+	return capped
 }
 
 func betterLeafGenerationPackSelectionState(a, b leafGenerationPackSelectionState) bool {

@@ -782,17 +782,25 @@ func (db *DB) CollectValueLogDictSamples(values [][]byte) {
 	if db == nil || len(values) == 0 {
 		return
 	}
-	if db.valueLogDictLastAppliedDictID.Load() != 0 || db.valueLogDictStagedHashByClass[vlogDictClassSingleValue].Load() != 0 {
+	if db.valueLogDictLastAppliedDictID.Load() != 0 || db.valueLogDictStagedHashByClass[vlogDictClassSingleValue].Load() != 0 || db.valueLogDictQuiesced.Load() {
 		return
 	}
 	if !db.valueLogDictTrainingEnabled() {
 		return
 	}
-	tr := db.valueLogDictTrainerForClass(vlogDictClassSingleValue)
-	if tr == nil || !tr.ShouldCollect() {
+	if !db.valueLogDictShouldTrainClass(vlogDictClassSingleValue) || db.valueLogDictIncompressibleHoldRemaining.Load() > 0 {
 		return
 	}
-	if !db.valueLogDictShouldTrainClass(vlogDictClassSingleValue) || db.valueLogDictIncompressibleHoldRemaining.Load() > 0 {
+	db.valueLogDictTrainerMu.RLock()
+	defer db.valueLogDictTrainerMu.RUnlock()
+	if db.valueLogDictQuiesced.Load() {
+		return
+	}
+	tr := db.valueLogDictTrainerByClass[vlogDictClassSingleValue]
+	if tr == nil {
+		tr = db.valueLogDictTrainer
+	}
+	if tr == nil || !tr.ShouldCollect() {
 		return
 	}
 	limit := min(len(values), valueLogDictCollectMinPerBatchRecords)
@@ -1087,8 +1095,6 @@ func (db *DB) QuiesceValueLogDictTraining() {
 			db.valueLogDictTrainerByClass[i] = nil
 		}
 	}
-	db.valueLogDictTrainerMu.Unlock()
-
 	closed := make(map[*compression.Trainer]struct{}, len(trainers))
 	for _, trainer := range trainers {
 		if trainer == nil {
@@ -1100,6 +1106,7 @@ func (db *DB) QuiesceValueLogDictTraining() {
 		closed[trainer] = struct{}{}
 		trainer.Close()
 	}
+	db.valueLogDictTrainerMu.Unlock()
 	db.writeMu.Unlock()
 	db.flushMu.Unlock()
 	for trainer := range closed {
