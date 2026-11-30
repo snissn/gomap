@@ -4796,12 +4796,21 @@ is constant time per extent; arbitrary logical seeks use the validated index.
 Neither buffer changes the full reserve scan, frame validation, captured prefix,
 or the reader's ownership of its descriptor.
 
-A relaxed native generation-pressure seal may flush the active file under
-command-journal ownership and retain that exact file through its later data
-sync. Appends can proceed during the sync. Segment rotation leaves the pin on
-the captured file, and Close joins its release. Only the captured COW cut can
-advance DATA coverage. The operation creates no new durable command identity
-or namespace proof.
+A relaxed native pressure-only materialization (`cowGenerationPressureMaterialization`,
+`cowReservationPressureMaterialization`, or `cowSynchronousPressureMaterialization`)
+under `command_wal_relaxed` does not rotate or unlink the active command WAL.
+When `durabilitycut` and checkpoint test hooks are inactive, it drains userspace
+WAL buffers via `FlushCommandWAL(false)` without blocking concurrent producers on
+an active-segment `fsync`, relying on the durable root publication
+(`AppliedCommandLSN`) and command-WAL v2 recovery (which skips frames
+`<= AppliedCommandLSN` and applies its existing relaxed-tail classification above
+the durable frontier). When `durabilitycut` or checkpoint test hooks are active,
+a relaxed native generation-pressure seal retains the captured-sync path: it
+flushes the active file under command-journal ownership and retains that exact
+file through its later data sync (`SyncPrivateCOWGenerationWAL`). Appends can
+proceed during that sync, segment rotation leaves the pin on the captured file,
+and Close joins its release. Only the captured COW cut can advance DATA coverage.
+The operation creates no new durable command identity or namespace proof.
 
 A fully validated, frame-free fixed container may be reclaimed by covered-prefix
 cleanup through the same root, replay-lineage, active-generation, pin and exact

@@ -287,6 +287,15 @@ The fixed consequences are:
   with no error (`!durabilitycut.Enabled()`, `!dirSyncPending`, and default sync
   hook) and avoids double-syncing the parent directory on fixed-container
   publication.
+  Under `command_wal_relaxed`, pressure-only COW materializations
+  (`cowGenerationPressureMaterialization`, `cowReservationPressureMaterialization`,
+  and `cowSynchronousPressureMaterialization`) follow the same pre-publication
+  WAL deferral when `durabilitycut` and checkpoint test hooks are inactive: they
+  drain userspace WAL buffers via `FlushCommandWAL(false)` without issuing an
+  active-segment `fsync` or rotating/unlinking the WAL, relying on the durable
+  root publication (`AppliedCommandLSN`) and command-WAL v2 recovery to skip
+  frames `<= AppliedCommandLSN` and classify any un-fsynced relaxed suffix above
+  the durable frontier.
   Newly rotated empty stream or fixed WAL segments that are already
   directory-synced record `cleanEmptySynced` so redundant empty-segment syncs
   are skipped until bytes are appended, while explicit barrier syncs on
