@@ -89,7 +89,7 @@ func TestNativeServerCommandCOWMaintenanceCapacity(t *testing.T) {
 		profile treedb.Profile
 		wantMiB int
 	}{
-		{"relaxed-default", []string{"-profile", "command_wal_relaxed"}, treedb.ProfileCommandWALRelaxed, 256},
+		{"relaxed-default", []string{"-profile", "command_wal_relaxed"}, treedb.ProfileCommandWALRelaxed, int(treedb.StandaloneCOWMemtableLimits().MaxInFlightBytes / 2 / (1 << 20))},
 		{"relaxed-compact", []string{"-profile", "command_wal_relaxed", "-cow-load-memory=compact"}, treedb.ProfileCommandWALRelaxed, 32},
 		{"implicit-durable", nil, treedb.ProfileCommandWALDurable, 32},
 		{"no-wal", []string{"-profile", "no_wal_fast"}, treedb.ProfileNoWALFast, 32},
