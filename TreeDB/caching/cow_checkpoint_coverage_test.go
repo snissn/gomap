@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	backenddb "github.com/snissn/gomap/TreeDB/db"
@@ -273,7 +274,7 @@ func copyDirForCrashReopenTest(t *testing.T, src, dst string) {
 		if rel == "." {
 			return os.MkdirAll(dst, 0o755)
 		}
-		if d.Name() == "LOCK" {
+		if d.Name() == "LOCK" || strings.HasSuffix(d.Name(), ".lock") {
 			return nil
 		}
 		target := filepath.Join(dst, rel)
