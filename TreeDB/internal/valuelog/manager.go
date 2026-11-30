@@ -3144,7 +3144,7 @@ func (m *Manager) retryZombieDelete(f *File) {
 			m.directDeleteAdmissionHook()
 		}
 
-		deleted, removeErr := closeAndRemoveStableSegmentFileResult(f, identity)
+		deleted, closeFile, removeErr := removeStableSegmentFileForRetirement(f, identity, runtime.GOOS != "windows")
 		if deleted {
 			syncErr := m.syncDeferredDeletion(f.Path)
 			m.mu.Lock()
@@ -3157,8 +3157,12 @@ func (m *Manager) retryZombieDelete(f *File) {
 				unobserveErr = m.unobserveStableFileLocked(f)
 			}
 			m.mu.Unlock()
+			var closeErr error
+			if closeFile != nil {
+				closeErr = closeFile()
+			}
 			m.finishDeletionAdmission(f)
-			if finishErr := m.finishOriginalDeletion(f, errors.Join(removeErr, syncErr, unobserveErr), parent); finishErr != nil {
+			if finishErr := m.finishOriginalDeletion(f, errors.Join(removeErr, closeErr, syncErr, unobserveErr), parent); finishErr != nil {
 				log.Printf("valuelog: removed retired zombie %s with finalization error: %v", f.Path, finishErr)
 			}
 			if onRetired := m.onSegmentRetiredSnapshot(); onRetired != nil {

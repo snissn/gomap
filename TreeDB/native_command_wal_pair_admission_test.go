@@ -13,18 +13,18 @@ import (
 )
 
 func TestNativeCommandWALDurablePairAdmissionHighConcurrency(t *testing.T) {
-	// Keep MaxSources > workers (and <= MaxGenerations) so 8 concurrent durable
-	// workers waking in parallel from O(1) COW group-commit completion cannot
-	// pin more distinct cuts than MaxSources while still wrapping the 100-slot
-	// accepted-prefix ring repeatedly (8*40 = 320 inserts).
-	runNativeCommandWALAdmissionHighConcurrency(t, ProfileCommandWALDurable, 10, 10, 8, 40)
+	// Keep MaxSources well above workers (and <= MaxGenerations) so 8 concurrent
+	// durable workers waking in parallel from O(1) COW group-commit completion
+	// plus asynchronous semantic-cleanup drains cannot exhaust MaxSources while
+	// still wrapping the 256-slot accepted-prefix ring repeatedly (8*64 = 512 inserts).
+	runNativeCommandWALAdmissionHighConcurrency(t, ProfileCommandWALDurable, 16, 16, 8, 64)
 }
 
 func TestNativeCommandWALRelaxedAdmissionHighConcurrency(t *testing.T) {
-	// Keep MaxSources > workers so concurrent workers cannot pin more distinct
-	// cuts than MaxSources while stressing repeated full accepted-prefix ring
-	// refills (8*64 = 512 inserts across a 100-slot ring).
-	runNativeCommandWALAdmissionHighConcurrency(t, ProfileCommandWALRelaxed, 10, 10, 8, 64)
+	// Keep MaxSources well above workers so concurrent workers plus asynchronous
+	// semantic-cleanup drains cannot exhaust MaxSources while stressing repeated
+	// full accepted-prefix ring refills (8*64 = 512 inserts across a 256-slot ring).
+	runNativeCommandWALAdmissionHighConcurrency(t, ProfileCommandWALRelaxed, 16, 16, 8, 64)
 }
 
 func runNativeCommandWALAdmissionHighConcurrency(t *testing.T, profile Profile, maxSources, maxGenerations, workers, perWorker int) {

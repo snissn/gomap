@@ -1071,7 +1071,7 @@ func (m *Manager) finishDirectSegmentDeletion(file *File, identity rootpublicati
 	if m.directDeleteAdmissionHook != nil {
 		m.directDeleteAdmissionHook()
 	}
-	deleted, removeErr := closeAndRemoveStableSegmentFileResult(file, identity)
+	deleted, closeFile, removeErr := removeStableSegmentFileForRetirement(file, identity, runtime.GOOS != "windows")
 	if !deleted {
 		abortStableDeleteLease(lease)
 		return removeErr
@@ -1088,7 +1088,11 @@ func (m *Manager) finishDirectSegmentDeletion(file *File, identity rootpublicati
 		unobserveErr = m.unobserveStableFileLocked(file)
 	}
 	m.mu.Unlock()
-	finishErr := m.finishOriginalDeletion(file, errors.Join(removeErr, unobserveErr), parent)
+	var closeErr error
+	if closeFile != nil {
+		closeErr = closeFile()
+	}
+	finishErr := m.finishOriginalDeletion(file, errors.Join(removeErr, closeErr, unobserveErr), parent)
 	if onRetired := m.onSegmentRetiredSnapshot(); onRetired != nil {
 		onRetired(file.ID)
 	}
@@ -1236,11 +1240,22 @@ func finishStableDeleteLease(lease *rootpublication.IdentityDeleteLease, deleted
 // identity captured before close. The registry lease excludes process-local
 // pin and delete races across this boundary.
 func closeAndRemoveStableSegmentFileResult(file *File, identity rootpublication.StableIdentity) (deleted bool, resultErr error) {
+	deleted, _, resultErr = removeStableSegmentFileForRetirement(file, identity, false)
+	return deleted, resultErr
+}
+
+// removeStableSegmentFileForRetirement closes file and unlinks it after
+// validating its captured identity. When holdInode is true (Unix), a dup'd
+// file descriptor keeps the underlying inode alive until the caller commits
+// the delete lease and drops its registry observation, preventing the kernel
+// from reusing the freed inode for a concurrent segment creation while
+// admitted deletion is active.
+func removeStableSegmentFileForRetirement(file *File, identity rootpublication.StableIdentity, holdInode bool) (deleted bool, releaseInode func() error, resultErr error) {
 	if file == nil {
-		return true, nil
+		return true, nil, nil
 	}
 	if identity == (rootpublication.StableIdentity{}) {
-		return false, fmt.Errorf("%w: missing value-log retirement identity", rootpublication.ErrUnresolvedResource)
+		return false, nil, fmt.Errorf("%w: missing value-log retirement identity", rootpublication.ErrUnresolvedResource)
 	}
 	// All callers release manager.mu before waiting here. In particular, a
 	// second nil-registry caller must not reuse a stale preflight. Physical
@@ -1249,24 +1264,32 @@ func closeAndRemoveStableSegmentFileResult(file *File, identity rootpublication.
 	file.deleteMu.Lock()
 	defer func() { file.deleteMu.Unlock(); file.refundProducerMetadata() }()
 	if file.deleteCompleted {
-		return true, nil
+		return true, nil, nil
 	}
 	// Retain an exact-parent handle across Close and namespace operations. The
 	// configured alias may disappear while the physical target still exists.
 	parent, release, err := borrowRetirementParent(file)
 	if err != nil {
-		return false, err
+		return false, nil, err
 	}
 	defer func() { resultErr = errors.Join(resultErr, release()) }()
 	if err := validateRetirementPath(file, identity); err != nil {
-		return false, err
+		return false, nil, err
+	}
+	var holdRelease func() error
+	if holdInode {
+		holdRelease = retainInodeAcrossUnlink(file.File)
 	}
 	closeErr := file.Close()
 	removed, removeErr := removeSegmentFileWithRetryStable(file.Path, identity, parent)
 	if removed {
 		file.deleteCompleted = true
+		return true, holdRelease, errors.Join(closeErr, removeErr)
 	}
-	return removed, errors.Join(closeErr, removeErr)
+	if holdRelease != nil {
+		_ = holdRelease()
+	}
+	return false, nil, errors.Join(closeErr, removeErr)
 }
 
 const stableDeleteQuarantineMarker = ".delete-"
@@ -1796,7 +1819,7 @@ func (m *Manager) deleteZombieFile(file *File) error {
 		m.directDeleteAdmissionHook()
 	}
 
-	deleted, unlinkErr := closeAndRemoveStableSegmentFileResult(file, identity)
+	deleted, closeFile, unlinkErr := removeStableSegmentFileForRetirement(file, identity, runtime.GOOS != "windows")
 	if !deleted {
 		abortStableDeleteLease(lease)
 		if isWindowsSharingViolationError(unlinkErr) {
@@ -1816,7 +1839,11 @@ func (m *Manager) deleteZombieFile(file *File) error {
 		unobserveErr = m.unobserveStableFileLocked(file)
 	}
 	m.mu.Unlock()
-	finishErr := m.finishOriginalDeletion(file, errors.Join(unlinkErr, syncErr, unobserveErr), parent)
+	var closeErr error
+	if closeFile != nil {
+		closeErr = closeFile()
+	}
+	finishErr := m.finishOriginalDeletion(file, errors.Join(unlinkErr, closeErr, syncErr, unobserveErr), parent)
 	if onRetired := m.onSegmentRetiredSnapshot(); onRetired != nil {
 		onRetired(file.ID)
 	}
