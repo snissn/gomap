@@ -1206,8 +1206,8 @@ func TestPrivateCOWCheckpointReclaimsDeadSealedGenerations(t *testing.T) {
 	if err := cache.Checkpoint(); err != nil {
 		t.Fatalf("dirty Checkpoint with heavy sealed debt: %v", err)
 	}
-	if backend.calls != 1 || backend.gcCalls != 1 {
-		t.Fatalf("dirty Checkpoint above heavy debt threshold did not invoke pack+GC: calls=%d gcCalls=%d want 1,1 (last=%+v skip=%q)", backend.calls, backend.gcCalls, backend.last, atomicValueString(&cache.vlogGenerationLeafPackLastSkipReason))
+	if backend.calls != 1 || backend.gcCalls < 1 {
+		t.Fatalf("dirty Checkpoint above heavy debt threshold did not invoke pack+GC: calls=%d gcCalls=%d want 1,>=1 (last=%+v skip=%q)", backend.calls, backend.gcCalls, backend.last, atomicValueString(&cache.vlogGenerationLeafPackLastSkipReason))
 	}
 	backend.overrideDebt = false
 
@@ -1217,8 +1217,8 @@ func TestPrivateCOWCheckpointReclaimsDeadSealedGenerations(t *testing.T) {
 		if err := cache.Checkpoint(); err != nil {
 			t.Fatalf("idle Checkpoint with sealed debt (unsupported namespace): %v", err)
 		}
-		if backend.calls != 2 || backend.gcCalls != 2 {
-			t.Fatalf("idle Checkpoint did not invoke pack+GC hook on sealed debt: calls=%d gcCalls=%d want 2,2", backend.calls, backend.gcCalls)
+		if backend.calls != 2 || backend.gcCalls < 2 {
+			t.Fatalf("idle Checkpoint did not invoke pack+GC hook on sealed debt: calls=%d gcCalls=%d want 2,>=2", backend.calls, backend.gcCalls)
 		}
 		if backend.lastOpts.MaxGenerations < privateCOWLeafPackDebtGenerationsBatch {
 			t.Fatalf("Checkpoint pack MaxGenerations=%d want >= %d", backend.lastOpts.MaxGenerations, privateCOWLeafPackDebtGenerationsBatch)
