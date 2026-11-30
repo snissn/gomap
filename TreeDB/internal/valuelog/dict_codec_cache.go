@@ -32,12 +32,32 @@ const defaultDictCodecCacheSize = 64
 
 var dictCodecs = newDictCodecCache(defaultDictCodecCacheSize)
 
-type dictCodecsFastEntry struct {
-	key   dictCodecKey
-	entry *dictCodecEntry
+type dictCodecsSnapshot struct {
+	byKey map[dictCodecKey]*dictCodecEntry
+	byID  map[uint64]*dictCodecEntry
 }
 
-var dictCodecsFast atomic.Pointer[dictCodecsFastEntry]
+var dictCodecsSnap atomic.Pointer[dictCodecsSnapshot]
+
+func (c *dictCodecCache) publishSnapshotLocked() {
+	if c != dictCodecs {
+		return
+	}
+	if len(c.items) == 0 {
+		dictCodecsSnap.Store(nil)
+		return
+	}
+	byKey := make(map[dictCodecKey]*dictCodecEntry, len(c.items))
+	byID := make(map[uint64]*dictCodecEntry, len(c.items))
+	for k, elem := range c.items {
+		entry := elem.Value.(*dictCodecEntry)
+		byKey[k] = entry
+		if entry != nil && entry.decPool != nil {
+			byID[k.dictID] = entry
+		}
+	}
+	dictCodecsSnap.Store(&dictCodecsSnapshot{byKey: byKey, byID: byID})
+}
 
 func newDictCodecCache(capacity int) *dictCodecCache {
 	if capacity < 0 {
@@ -61,9 +81,6 @@ func (c *dictCodecCache) getOrAdd(dictID uint64, dict []byte, level zstd.Encoder
 	if elem, ok := c.items[key]; ok {
 		c.ll.MoveToFront(elem)
 		entry := elem.Value.(*dictCodecEntry)
-		if c == dictCodecs {
-			dictCodecsFast.Store(&dictCodecsFastEntry{key: key, entry: entry})
-		}
 		return entry
 	}
 	// Copy dict bytes so pooled encoders/decoders never reference an ephemeral slice.
@@ -85,7 +102,13 @@ func (c *dictCodecCache) getOrAdd(dictID uint64, dict []byte, level zstd.Encoder
 	if err != nil {
 		return nil
 	}
-	dec0, err := zstd.NewReader(nil, zstd.WithDecoderDicts(dictCopy))
+	dec0, err := zstd.NewReader(nil,
+		zstd.WithDecoderDicts(dictCopy),
+		zstd.WithDecodeAllCapLimit(true),
+		zstd.WithDecoderConcurrency(1),
+		zstd.WithDecoderMaxWindow(512<<20),
+		zstd.WithDecoderMaxMemory(1<<30),
+	)
 	if err != nil {
 		enc0.Close()
 		return nil
@@ -105,7 +128,13 @@ func (c *dictCodecCache) getOrAdd(dictID uint64, dict []byte, level zstd.Encoder
 	}
 	entry.decPool = &sync.Pool{
 		New: func() any {
-			dec, _ := zstd.NewReader(nil, zstd.WithDecoderDicts(dictCopy))
+			dec, _ := zstd.NewReader(nil,
+				zstd.WithDecoderDicts(dictCopy),
+				zstd.WithDecodeAllCapLimit(true),
+				zstd.WithDecoderConcurrency(1),
+				zstd.WithDecoderMaxWindow(512<<20),
+				zstd.WithDecoderMaxMemory(1<<30),
+			)
 			return dec
 		},
 	}
@@ -121,9 +150,7 @@ func (c *dictCodecCache) getOrAdd(dictID uint64, dict []byte, level zstd.Encoder
 			delete(c.items, old.key)
 		}
 	}
-	if c == dictCodecs {
-		dictCodecsFast.Store(&dictCodecsFastEntry{key: key, entry: entry})
-	}
+	c.publishSnapshotLocked()
 	return entry
 }
 
@@ -137,9 +164,6 @@ func (c *dictCodecCache) getCachedByID(dictID uint64) *dictCodecEntry {
 		if k.dictID == dictID {
 			c.ll.MoveToFront(elem)
 			entry := elem.Value.(*dictCodecEntry)
-			if c == dictCodecs {
-				dictCodecsFast.Store(&dictCodecsFastEntry{key: k, entry: entry})
-			}
 			return entry
 		}
 	}
@@ -152,8 +176,10 @@ func getCachedDictDecoder(dictID uint64) *dictCodecEntry {
 	if dictID == 0 {
 		return nil
 	}
-	if fast := dictCodecsFast.Load(); fast != nil && fast.entry != nil && fast.key.dictID == dictID && fast.entry.decPool != nil {
-		return fast.entry
+	if snap := dictCodecsSnap.Load(); snap != nil {
+		if entry := snap.byID[dictID]; entry != nil && entry.decPool != nil {
+			return entry
+		}
 	}
 	return dictCodecs.getCachedByID(dictID)
 }
@@ -168,14 +194,16 @@ func getDictCodecsWithOpts(dictID uint64, dict []byte, level zstd.EncoderLevel, 
 	}
 	level = normalizeDictFrameEncodeLevel(level)
 	key := dictCodecKey{dictID: dictID, level: level, noEntropy: noEntropy}
-	if fast := dictCodecsFast.Load(); fast != nil && fast.entry != nil && fast.key == key {
-		return fast.entry
+	if snap := dictCodecsSnap.Load(); snap != nil {
+		if entry := snap.byKey[key]; entry != nil {
+			return entry
+		}
 	}
 	return dictCodecs.getOrAdd(dictID, dict, level, noEntropy)
 }
 
 // EvictDictCodecs removes cached zstd encoder/decoder entries for the given
-// dictionary IDs from the global dict codec cache and single-entry fast slot.
+// dictionary IDs from the global dict codec cache and lock-free snapshot.
 func EvictDictCodecs(dictIDs []uint64) {
 	if len(dictIDs) == 0 || dictCodecs == nil {
 		return
@@ -190,16 +218,16 @@ func EvictDictCodecs(dictIDs []uint64) {
 		return
 	}
 	dictCodecs.mu.Lock()
+	removed := false
 	for k, elem := range dictCodecs.items {
 		if _, ok := idSet[k.dictID]; ok {
 			dictCodecs.ll.Remove(elem)
 			delete(dictCodecs.items, k)
+			removed = true
 		}
 	}
-	if fast := dictCodecsFast.Load(); fast != nil {
-		if _, ok := idSet[fast.key.dictID]; ok {
-			dictCodecsFast.Store(nil)
-		}
+	if removed {
+		dictCodecs.publishSnapshotLocked()
 	}
 	dictCodecs.mu.Unlock()
 }

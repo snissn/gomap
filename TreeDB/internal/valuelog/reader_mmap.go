@@ -61,29 +61,28 @@ func (f *File) ensureMmapRecordInitialRange(data []byte, ptr page.ValuePtr, star
 var MaxDeadMappings = defaultMaxDeadMappings
 
 const (
-	defaultMaxDeadMappings           = 64
-	maxAdaptiveDeadMappings          = 4096
-	deadMappingBytesPerStep          = 256 << 10 // increase cap by 1 per 256KiB mapped
-	maxDeadMappingsEnvKey            = "TREEDB_VLOG_MAX_DEAD_MAPPINGS"
-	enableAdaptiveCapEnvKey          = "TREEDB_VLOG_ADAPTIVE_DEAD_MAPPINGS"
-	enableCurrentWritableEnvKey      = "TREEDB_VLOG_ENABLE_CURRENT_WRITABLE_MMAP"
-	enableCurrentLeafWritableEnvKey  = "TREEDB_VLOG_ENABLE_CURRENT_LEAF_WRITABLE_MMAP"
-	currentWritableMapTargetEnvKey   = "TREEDB_VLOG_CURRENT_WRITABLE_MMAP_TARGET_BYTES"
-	maxMappedSealedEnvKey            = "TREEDB_VLOG_MAX_MAPPED_SEALED_SEGMENTS"
-	maxMappedSealedBytesEnvKey       = "TREEDB_VLOG_MAX_MAPPED_SEALED_BYTES"
-	maxMappedLeafSealedEnvKey        = "TREEDB_VLOG_MAX_MAPPED_LEAF_SEALED_SEGMENTS"
-	maxMappedLeafBytesEnvKey         = "TREEDB_VLOG_MAX_MAPPED_LEAF_SEALED_BYTES"
-	defaultAdaptiveCapEnabled        = true
-	defaultMaxMappedSealed           = 8
-	defaultMaxMappedSealedBytes      = 64 << 20
-	defaultMaxMappedLeafSealed       = defaultMaxMappedSealed * 64
-	defaultLeafSealedBytesMultiplier = 24
+	defaultMaxDeadMappings          = 64
+	maxAdaptiveDeadMappings         = 4096
+	deadMappingBytesPerStep         = 256 << 10 // increase cap by 1 per 256KiB mapped
+	maxDeadMappingsEnvKey           = "TREEDB_VLOG_MAX_DEAD_MAPPINGS"
+	enableAdaptiveCapEnvKey         = "TREEDB_VLOG_ADAPTIVE_DEAD_MAPPINGS"
+	enableCurrentWritableEnvKey     = "TREEDB_VLOG_ENABLE_CURRENT_WRITABLE_MMAP"
+	enableCurrentLeafWritableEnvKey = "TREEDB_VLOG_ENABLE_CURRENT_LEAF_WRITABLE_MMAP"
+	currentWritableMapTargetEnvKey  = "TREEDB_VLOG_CURRENT_WRITABLE_MMAP_TARGET_BYTES"
+	maxMappedSealedEnvKey           = "TREEDB_VLOG_MAX_MAPPED_SEALED_SEGMENTS"
+	maxMappedSealedBytesEnvKey      = "TREEDB_VLOG_MAX_MAPPED_SEALED_BYTES"
+	maxMappedLeafSealedEnvKey       = "TREEDB_VLOG_MAX_MAPPED_LEAF_SEALED_SEGMENTS"
+	maxMappedLeafBytesEnvKey        = "TREEDB_VLOG_MAX_MAPPED_LEAF_SEALED_BYTES"
+	defaultAdaptiveCapEnabled       = true
+	defaultMaxMappedSealed          = 64
+	defaultMaxMappedSealedBytes     = 512 << 20
+	defaultMaxMappedLeafSealed      = 512
 	// Leaf-log reads are on the BTree traversal hot path, but long sync/restore
 	// workloads can keep multiple GiB of sealed leaf generations mapped into the
 	// process RSS. Keep a bounded 1.5GiB sealed-leaf window by default and let
 	// older generations fall back to ReadAt; operators can raise the env cap for
 	// throughput-biased experiments.
-	defaultMaxMappedLeafSealedBytes = defaultMaxMappedSealedBytes * defaultLeafSealedBytesMultiplier
+	defaultMaxMappedLeafSealedBytes = 1536 << 20
 	defaultCurrentWritableMapTarget = 32 << 20
 )
 
