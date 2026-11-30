@@ -26275,6 +26275,12 @@ func (db *DB) maybeVacuumSparseIndexOnCheckpoint(automatic bool) error {
 		if statErr != nil || info.Size() < 64<<20 {
 			return nil
 		}
+		runs := db.checkpointRuns.Load() + 1
+		last := db.checkpointAutoVacuumLastCheckRun.Load()
+		if last != 0 && runs-last < checkpointSparseIndexCheckEveryNoops {
+			return nil
+		}
+		db.checkpointAutoVacuumLastCheckRun.Store(runs)
 		report, err := frag.FragmentationReport()
 		if err != nil {
 			return err
