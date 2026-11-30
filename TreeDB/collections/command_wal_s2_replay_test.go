@@ -90,7 +90,11 @@ func TestCollectionCommandWALS2BatchReplayDurableAndRelaxed(t *testing.T) {
 				_ = d.Close()
 				t.Fatalf("ReadDir(wal): %v", err)
 			}
-			foundS2 := false
+			wantVersion := uint16(3)
+			if tc.durability == backenddb.DurabilityWALOnRelaxed {
+				wantVersion = 1
+			}
+			foundFrame := false
 			for _, ent := range entries {
 				if ent.IsDir() || filepath.Ext(ent.Name()) != ".log" {
 					continue
@@ -107,15 +111,15 @@ func TestCollectionCommandWALS2BatchReplayDurableAndRelaxed(t *testing.T) {
 					if env.Kind == commitlog.CommandKindCollectionInsertBatchByID &&
 						env.PayloadFormat == commitlog.PayloadFormatCollectionInsertBatchByIDV1 &&
 						len(env.Payload) >= 6 &&
-						binary.LittleEndian.Uint16(env.Payload[0:2]) == 3 {
-						foundS2 = true
+						binary.LittleEndian.Uint16(env.Payload[0:2]) == wantVersion {
+						foundFrame = true
 					}
 				}
 				_ = r.Close()
 			}
-			if !foundS2 {
+			if !foundFrame {
 				_ = d.Close()
-				t.Fatalf("expected S2-compressed (version 3) CollectionInsertBatchByID frame in WAL")
+				t.Fatalf("expected version %d CollectionInsertBatchByID frame in WAL for %s", wantVersion, tc.name)
 			}
 
 			// Copy the live DB directory before Close() so the copy has the

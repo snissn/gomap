@@ -77,7 +77,8 @@ func TestCollectionInsertBatchByIDPayloadS2CompressionAndRoundTrip(t *testing.T)
 			}
 		}
 
-		// Also verify buffer-reusing To variant matches identically.
+		// Also verify buffer-reusing To variant matches identically (both
+		// small-cap scratch path and large-cap direct-into-dst path).
 		reuseBuf := make([]byte, 0, len(comp)+128)
 		compTo, err := EncodeCollectionInsertBatchByIDPayloadCompressedTo(reuseBuf, "docs", docs)
 		if err != nil {
@@ -85,6 +86,17 @@ func TestCollectionInsertBatchByIDPayloadS2CompressionAndRoundTrip(t *testing.T)
 		}
 		if !bytes.Equal(compTo, comp) {
 			t.Fatalf("EncodeCompressedTo output differs from EncodeCompressed")
+		}
+		directBuf := make([]byte, 0, collectionBatchS2HeaderSize+s2.MaxEncodedLen(len(raw))+64)
+		compDirect, err := EncodeCollectionInsertBatchByIDPayloadCompressedTo(directBuf, "docs", docs)
+		if err != nil {
+			t.Fatalf("EncodeCompressedTo direct: %v", err)
+		}
+		if !bytes.Equal(compDirect, comp) {
+			t.Fatalf("EncodeCompressedTo direct output differs from EncodeCompressed")
+		}
+		if &compDirect[0] != &directBuf[:1][0] {
+			t.Fatalf("EncodeCompressedTo direct did not reuse caller dst backing array")
 		}
 	})
 
@@ -113,6 +125,17 @@ func TestCollectionInsertBatchByIDPayloadS2CompressionAndRoundTrip(t *testing.T)
 		}
 		if !bytes.Equal(comp, raw) {
 			t.Fatalf("expected incompressible fallback to emit exact raw V1 bytes")
+		}
+		directBuf := make([]byte, 0, collectionBatchS2HeaderSize+s2.MaxEncodedLen(len(raw))+64)
+		compDirect, err := EncodeCollectionInsertBatchByIDPayloadCompressedTo(directBuf, "blobs", docs)
+		if err != nil {
+			t.Fatalf("EncodeCompressedTo direct incompressible: %v", err)
+		}
+		if !bytes.Equal(compDirect, raw) {
+			t.Fatalf("expected direct incompressible fallback to emit exact raw V1 bytes")
+		}
+		if &compDirect[0] != &directBuf[:1][0] {
+			t.Fatalf("EncodeCompressedTo direct incompressible did not reuse caller dst backing array")
 		}
 	})
 }

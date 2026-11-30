@@ -611,7 +611,13 @@ func prepareNativeBulkInsertPreimage(m *NativeJSONManager, name string, ids, doc
 			payloadSize += extra
 		}
 		payloadCharge := memtable.COWAllocationCharge(payloadSize)
-		workspaceBytes := commitlog.CollectionInsertBatchByIDCompressionWorkspaceBytes(len(docs), payloadSize)
+		var workspaceBytes uint64
+		// S2 Command-WAL compression shrinks fsynced disk bandwidth in durable
+		// mode, while relaxed mode writes to OS page cache without fsync where
+		// S2 CPU cost dominates bulk insert latency.
+		if m.db.DurabilityMode() == backenddb.DurabilityDurable {
+			workspaceBytes = commitlog.CollectionInsertBatchByIDCompressionWorkspaceBytes(len(docs), payloadSize)
+		}
 		useCompressed := false
 		admittedCharge := payloadCharge
 		if workspaceBytes > 0 {

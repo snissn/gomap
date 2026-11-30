@@ -147,8 +147,17 @@ func (c *Collection) newCollectionInsertCommandWALIntentForMetaWithPool(meta Col
 		intent, err := c.db.NewTrustedCommandWALIntent(commitlog.CommandKindCollectionInsertBatchByID, commitlog.CommandScopeCollection, commitlog.PayloadFormatCollectionTypedBatchByIDV1, payload)
 		return intent, nil, err
 	}
+	compressWAL := c.db.DurabilityMode() == backenddb.DurabilityDurable
 	if !poolPayload {
-		payload, err := commitlog.EncodeCollectionInsertBatchByIDPayloadCompressed(meta.Name, docs)
+		var (
+			payload []byte
+			err     error
+		)
+		if compressWAL {
+			payload, err = commitlog.EncodeCollectionInsertBatchByIDPayloadCompressed(meta.Name, docs)
+		} else {
+			payload, err = commitlog.EncodeCollectionInsertBatchByIDPayload(meta.Name, docs)
+		}
 		if err != nil {
 			return nil, nil, err
 		}
@@ -161,7 +170,15 @@ func (c *Collection) newCollectionInsertCommandWALIntentForMetaWithPool(meta Col
 		return intent, nil, err
 	}
 	lease := acquireCommandWALPayloadBuf()
-	payload, err := commitlog.EncodeCollectionInsertBatchByIDPayloadCompressedTo(lease.buf[:0], meta.Name, docs)
+	var (
+		payload []byte
+		err     error
+	)
+	if compressWAL {
+		payload, err = commitlog.EncodeCollectionInsertBatchByIDPayloadCompressedTo(lease.buf[:0], meta.Name, docs)
+	} else {
+		payload, err = commitlog.EncodeCollectionInsertBatchByIDPayloadTo(lease.buf[:0], meta.Name, docs)
+	}
 	if err != nil {
 		releaseCommandWALPayloadBuf(lease)
 		return nil, nil, err

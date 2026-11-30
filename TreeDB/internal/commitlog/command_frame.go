@@ -3187,6 +3187,19 @@ func EncodeCollectionInsertBatchByIDPayloadCompressedTo(dst []byte, collection s
 	if maxComp <= 0 {
 		return encodeCollectionInsertBatchRawTo(dst, collection, ordered, total), nil
 	}
+	if cap(dst) >= collectionBatchS2HeaderSize+maxComp {
+		out := dst[:collectionBatchS2HeaderSize+maxComp]
+		comp := s2.Encode(out[collectionBatchS2HeaderSize:], raw)
+		outLen := collectionBatchS2HeaderSize + len(comp)
+		if outLen <= total-total/8 {
+			binary.LittleEndian.PutUint16(out[0:2], collectionBatchPayloadVersionS2)
+			binary.LittleEndian.PutUint32(out[2:6], uint32(total))
+			return out[:outLen], nil
+		}
+		out = dst[:total]
+		copy(out, raw)
+		return out, nil
+	}
 	compBuf := acquireCollectionBatchScratch(&collectionBatchCompScratchPool, maxComp)
 	defer releaseCollectionBatchScratch(&collectionBatchCompScratchPool, compBuf)
 	comp := s2.Encode((*compBuf)[:maxComp], raw)
