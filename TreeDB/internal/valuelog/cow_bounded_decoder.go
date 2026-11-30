@@ -30,7 +30,12 @@ var zstdAliasDetachFrame = [24]byte{
 	0x67, 0x68, 0x01, 0x54, 0x08, 0x03, 0x0d, 0x0b,
 }
 
-const cowFastDecoderFixedRetentionBytes = 256 << 10
+// Conservative retention allowance for a concurrency-1 fast zstd.Decoder:
+// covers decoder control structs, parsed dictionary Huffman/FSE tables, and
+// worst-case retained 128 KiB block.dst + 128 KiB block.literalBuf buffers
+// with Go allocator size-class rounding (in addition to the separately charged
+// dictionary copy).
+const cowFastDecoderFixedRetentionBytes = 512 << 10
 
 type COWBoundedDecoder struct {
 	mu                           sync.Mutex
