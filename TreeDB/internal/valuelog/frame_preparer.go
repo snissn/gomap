@@ -501,6 +501,20 @@ func (p *FramePreparer) encodePayload(enc *zstd.Encoder, records []Record, rawPa
 			}
 			return enc.EncodeAllParts(parts[:k], encDst), nil
 		}
+		// For moderate grouped frames (<= 64 KiB), concatenating into reusable
+		// rawScratch and calling EncodeAll avoids streaming enc.Reset/Write/Close
+		// dict-table resets without EncodeAllParts scatter-gather overhead.
+		if rawPayloadBytes <= (64 << 10) {
+			if cap(p.rawScratch) < rawPayloadBytes {
+				p.rawScratch = make([]byte, rawPayloadBytes)
+			}
+			raw := p.rawScratch[:rawPayloadBytes]
+			off := 0
+			for i := 0; i < k; i++ {
+				off += copy(raw[off:], records[i].Value)
+			}
+			return enc.EncodeAll(raw, encDst), nil
+		}
 		return p.encodePayloadStreaming(enc, records[:k], rawPayloadBytes, encDst)
 	}
 
