@@ -9689,6 +9689,7 @@ type DB struct {
 	splitValueLog              bool
 	memtableValueLogPointers   bool
 	indexOuterLeavesInValueLog bool
+	allowZSTDLeafLogForTest    bool
 
 	inlineThreshold                int
 	valueLogThreshold              int
