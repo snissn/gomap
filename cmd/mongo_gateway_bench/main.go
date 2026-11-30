@@ -661,7 +661,7 @@ func parseConfig(args []string) (config, error) {
 	fs.StringVar(&concurrentWriterSweep, "concurrent-writer-sweep", "", "comma- or space-separated writer counts for concurrent _id update throughput sweep phases; requires -concurrent-writes and cannot be combined with -concurrent-writers")
 	fs.IntVar(&cfg.ConcurrentWrites, "concurrent-writes", 0, "total update operations for the concurrent write phase")
 	fs.StringVar(&pingSweep, "ping-sweep", "", "comma- or space-separated client counts for concurrent ping control sweep phases (e.g. 1,2,4,8,16,32,64)")
-	fs.IntVar(&cfg.PingOps, "ping-ops", 4000, "total ping operations per client count in -ping-sweep")
+	fs.IntVar(&cfg.PingOps, "ping-ops", 20000, "total ping operations per client count in -ping-sweep")
 	fs.StringVar(&cfg.DocumentShape, "document-shape", cfg.DocumentShape, "benchmark document shape: gateway or ycsb")
 	fs.StringVar(&cfg.PointReadProjection, "point-read-projection", cfg.PointReadProjection, "point-read projection shape: full or ycsb")
 	fs.BoolVar(&cfg.UpdateIndexedField, "update-indexed-field", false, "include the city field in update phases; requires -secondary-indexes >= 2 so the city index exists")
@@ -2101,8 +2101,12 @@ func prewarmMongoPool(ctx context.Context, db *mongo.Database, clients int) erro
 		go func() {
 			defer wg.Done()
 			<-start
-			if err := db.RunCommand(ctx, pingCmd).Err(); err != nil {
-				errCh <- err
+			deadline := time.Now().Add(25 * time.Millisecond)
+			for first := true; first || time.Now().Before(deadline); first = false {
+				if err := db.RunCommand(ctx, pingCmd).Err(); err != nil {
+					errCh <- err
+					return
+				}
 			}
 		}()
 	}
