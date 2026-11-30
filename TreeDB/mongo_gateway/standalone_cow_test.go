@@ -317,8 +317,9 @@ func TestStandaloneNativeDictionaryCachePolicy(t *testing.T) {
 	if !s.Backend.HasNativeSemanticBridge() {
 		t.Fatal("standalone did not bind native owner")
 	}
-	if s.Options.COWMemtableLimits.MaxGenerationBytes != 256<<20 || s.Options.COWMemtableLimits.MaxInFlightBytes != 512<<20 {
-		t.Fatal("standalone policy mismatch absent")
+	wantLimits := treedb.StandaloneCOWMemtableLimits()
+	if s.Options.COWMemtableLimits.MaxGenerationBytes != wantLimits.MaxGenerationBytes || s.Options.COWMemtableLimits.MaxInFlightBytes != wantLimits.MaxInFlightBytes {
+		t.Fatalf("standalone policy mismatch: got gen=%d inflight=%d want gen=%d inflight=%d", s.Options.COWMemtableLimits.MaxGenerationBytes, s.Options.COWMemtableLimits.MaxInFlightBytes, wantLimits.MaxGenerationBytes, wantLimits.MaxInFlightBytes)
 	}
 	_, err = s.Collections.CreateCollection(&collections.CollectionMeta{Name: "db.policy", Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON}})
 	if err != nil {

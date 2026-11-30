@@ -637,13 +637,25 @@ func prepareNativeBulkInsertPreimage(m *NativeJSONManager, name string, ids, doc
 		}
 	}
 
-	// Pre-encode primary COW bulk run off-gate so serialized COWWriter.prepare
-	// adopts it in O(1) without allocating arenas or copying payloads under lock.
+	// Pre-encode primary and secondary COW bulk runs off-gate so serialized
+	// COWWriter.prepare adopts them in O(1) without allocating arenas or
+	// copying payloads under lock.
 	var prebuiltPrimary *memtable.COWPrebuiltBulk
 	if payloadCharge, sliceCharge, ok := memtable.MeasureCOWPrebuiltBulk(primary); ok {
 		extraCharge := payloadCharge + sliceCharge
 		if extraCharge >= payloadCharge && p.admit(extraCharge) == nil {
 			prebuiltPrimary = memtable.BuildCOWPrebuiltBulk(primary, payloadCharge)
+		}
+	}
+	for i := range additional {
+		if len(additional[i].entries) == 0 {
+			continue
+		}
+		if payloadCharge, sliceCharge, ok := memtable.MeasureCOWPrebuiltBulk(additional[i].entries); ok {
+			extraCharge := payloadCharge + sliceCharge
+			if extraCharge >= payloadCharge && p.admit(extraCharge) == nil {
+				additional[i].prebuilt = memtable.BuildCOWPrebuiltBulk(additional[i].entries, payloadCharge)
+			}
 		}
 	}
 

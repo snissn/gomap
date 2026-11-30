@@ -256,9 +256,10 @@ func nativeJSONInsertCharge(name string, ids, documents [][]byte) (uint64, error
 // nativeJSONDomainChange is one immutable maintained-planner root delta.
 // Root names are collection-relative; they are never physical root identities.
 type nativeJSONDomainChange struct {
-	name    string
-	policy  backenddb.OrderedRootStoragePolicy
-	entries []memtable.COWMutation
+	name     string
+	policy   backenddb.OrderedRootStoragePolicy
+	entries  []memtable.COWMutation
+	prebuilt *memtable.COWPrebuiltBulk
 }
 
 type nativeJSONPrimaryChange struct {
@@ -566,6 +567,7 @@ func prepareNativeCollectionChanges(base *nativeEngineVersion, changes []nativeJ
 			name           string
 			policy         backenddb.OrderedRootStoragePolicy
 			rows           []memtable.COWMutation
+			prebuilt       *memtable.COWPrebuiltBulk
 			old            *nativeDomainState
 			root           uint64
 			catalogRoot    uint64
@@ -580,15 +582,15 @@ func prepareNativeCollectionChanges(base *nativeEngineVersion, changes []nativeJ
 		totalDomainRows := 0
 		distinctNames := domainCount >= 2
 		for i := 0; i < domainCount; i++ {
-			name, policy, rows := "primary", change.primaryPolicy, entries
+			name, policy, rows, prebuilt := "primary", change.primaryPolicy, entries, change.prebuiltPrimary
 			if primary && i > 0 {
 				delta := change.additional[i-1]
-				name, policy, rows = delta.name, delta.policy, delta.entries
+				name, policy, rows, prebuilt = delta.name, delta.policy, delta.entries, delta.prebuilt
 			}
 			var delta nativeNamedDomainChange
 			if !primary {
 				delta = namedChange.domains[i]
-				name, policy, rows = delta.name, delta.policy, delta.entries
+				name, policy, rows, prebuilt = delta.name, delta.policy, delta.entries, nil
 				if name == "primary" || name == nativeCatalogDomainName || name == "" {
 					return next, backenddb.ErrNativeSemanticUnsupported
 				}
@@ -644,6 +646,7 @@ func prepareNativeCollectionChanges(base *nativeEngineVersion, changes []nativeJ
 				name:           name,
 				policy:         policy,
 				rows:           rows,
+				prebuilt:       prebuilt,
 				old:            old,
 				root:           root,
 				catalogRoot:    catalogRoot,
@@ -679,12 +682,8 @@ func prepareNativeCollectionChanges(base *nativeEngineVersion, changes []nativeJ
 					}
 					in := &inputs[idx]
 					knownBrandNew := change.knownBrandNewKeys && (in.name == "primary" || in.name == "index_state" || strings.HasPrefix(in.name, "index/"))
-					var prebuilt *memtable.COWPrebuiltBulk
-					if in.name == "primary" {
-						prebuilt = change.prebuiltPrimary
-					}
 					preparedDomains[idx], preparedErrs[idx] = prepareNativeDomainUpdateObservedWithAdmit(
-						in.old, in.name, in.root, in.interpretation, in.policy, in.rows, allocator, admit, reportProjection, knownBrandNew, prebuilt,
+						in.old, in.name, in.root, in.interpretation, in.policy, in.rows, allocator, admit, reportProjection, knownBrandNew, in.prebuilt,
 					)
 				}
 			}
@@ -728,11 +727,7 @@ func prepareNativeCollectionChanges(base *nativeEngineVersion, changes []nativeJ
 				domain = preparedDomains[i]
 			} else {
 				knownBrandNew := change.knownBrandNewKeys && (name == "primary" || name == "index_state" || strings.HasPrefix(name, "index/"))
-				var prebuilt *memtable.COWPrebuiltBulk
-				if name == "primary" {
-					prebuilt = change.prebuiltPrimary
-				}
-				domain, err = prepareNativeDomainUpdateObservedWithAdmit(in.old, name, in.root, in.interpretation, in.policy, in.rows, allocator, admit, reportProjection, knownBrandNew, prebuilt)
+				domain, err = prepareNativeDomainUpdateObservedWithAdmit(in.old, name, in.root, in.interpretation, in.policy, in.rows, allocator, admit, reportProjection, knownBrandNew, in.prebuilt)
 				if domain != nil {
 					p.ownedDomains = append(p.ownedDomains, domain)
 				}

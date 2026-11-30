@@ -58,8 +58,8 @@ field and satisfy the consistency checks. It is not a process RSS quota.
 | `MaxRetiredBytes` | 512 MiB | Conservatively reserved potential retirement |
 | `MaxInFlightBytes` | 64 MiB | Preparations and outstanding external leases |
 
-The standalone Mongo opener supplies an explicit product bundle: 512 MiB
-in-flight, 256 MiB per generation, 1 GiB total/retired, 128 sources, and 256
+The standalone Mongo opener supplies an explicit product bundle: 1 GiB
+in-flight, 512 MiB per generation, 2 GiB total/retired, 128 sources, and 256
 generations, with the other limits above. Half the in-flight
 budget remains reserved for physical maintenance; the producer partition covers
 overlapping ordinary BSON/command/COW images for 16 MiB documents and byte-bounded
