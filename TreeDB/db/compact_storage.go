@@ -2012,8 +2012,11 @@ func (db *DB) compactStorageLeafGenerationPackRunOnceWithOwner(ctx context.Conte
 		stats.SkipReason = fmt.Sprintf("plan_admission:%s", plan.Admission)
 		return stats, nil
 	}
-	selection, err := SelectLeafGenerationPackCandidates(plan, leafGenerationPackFromPlanSelectOptions(opts))
+	selection, err := SelectLeafGenerationPackCandidatesWithContext(ctx, plan, leafGenerationPackFromPlanSelectOptions(opts))
 	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return stats, err
+		}
 		stats.SkipReason = fmt.Sprintf("selection:%v", err)
 		return stats, nil
 	}

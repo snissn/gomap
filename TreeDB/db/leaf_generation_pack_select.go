@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"sort"
@@ -42,6 +43,19 @@ type leafGenerationPackSelectionState struct {
 // within the requested generation/copy limits, then emits the chosen
 // generations in their original plan order.
 func SelectLeafGenerationPackCandidates(plan LeafGenerationPlan, opts LeafGenerationPackSelectOptions) (LeafGenerationPackSelection, error) {
+	return SelectLeafGenerationPackCandidatesWithContext(context.Background(), plan, opts)
+}
+
+// SelectLeafGenerationPackCandidatesWithContext behaves like
+// SelectLeafGenerationPackCandidates while honoring ctx cancellation during
+// candidate and frontier evaluation.
+func SelectLeafGenerationPackCandidatesWithContext(ctx context.Context, plan LeafGenerationPlan, opts LeafGenerationPackSelectOptions) (LeafGenerationPackSelection, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return LeafGenerationPackSelection{}, err
+	}
 	if plan.Admission != leafGenerationPlanAdmissionEligible {
 		return LeafGenerationPackSelection{}, fmt.Errorf("leaf generation pack selection: plan admission=%s", plan.Admission)
 	}
@@ -49,16 +63,19 @@ func SelectLeafGenerationPackCandidates(plan LeafGenerationPlan, opts LeafGenera
 		return LeafGenerationPackSelection{}, fmt.Errorf("leaf generation pack selection: plan produced no candidate generations")
 	}
 	if opts.MaxGenerations <= 0 {
-		return selectLeafGenerationPackCandidatesGreedy(plan, opts)
+		return selectLeafGenerationPackCandidatesGreedy(ctx, plan, opts)
 	}
-	return selectLeafGenerationPackCandidatesBounded(plan, opts)
+	return selectLeafGenerationPackCandidatesBounded(ctx, plan, opts)
 }
 
-func selectLeafGenerationPackCandidatesGreedy(plan LeafGenerationPlan, opts LeafGenerationPackSelectOptions) (LeafGenerationPackSelection, error) {
+func selectLeafGenerationPackCandidatesGreedy(ctx context.Context, plan LeafGenerationPlan, opts LeafGenerationPackSelectOptions) (LeafGenerationPackSelection, error) {
 	var out LeafGenerationPackSelection
 	rejectedOversizeActionable := false
 	var rejected leafGenerationPackSelectionThresholdRejections
 	for _, gen := range plan.Candidates {
+		if err := ctx.Err(); err != nil {
+			return LeafGenerationPackSelection{}, err
+		}
 		if opts.MaxGenerations > 0 && len(out.GenerationIDs) >= opts.MaxGenerations {
 			break
 		}
@@ -83,7 +100,7 @@ func selectLeafGenerationPackCandidatesGreedy(plan LeafGenerationPlan, opts Leaf
 	return finalizeLeafGenerationPackSelection(out, opts, rejectedOversizeActionable, rejected)
 }
 
-func selectLeafGenerationPackCandidatesBounded(plan LeafGenerationPlan, opts LeafGenerationPackSelectOptions) (LeafGenerationPackSelection, error) {
+func selectLeafGenerationPackCandidatesBounded(ctx context.Context, plan LeafGenerationPlan, opts LeafGenerationPackSelectOptions) (LeafGenerationPackSelection, error) {
 	maxGenerations := opts.MaxGenerations
 	if maxGenerations <= 0 || maxGenerations > len(plan.Candidates) {
 		maxGenerations = len(plan.Candidates)
@@ -93,7 +110,13 @@ func selectLeafGenerationPackCandidatesBounded(plan LeafGenerationPlan, opts Lea
 	rejectedOversizeActionable := false
 	var rejected leafGenerationPackSelectionThresholdRejections
 	for idx, gen := range plan.Candidates {
+		if err := ctx.Err(); err != nil {
+			return LeafGenerationPackSelection{}, err
+		}
 		for selected := maxGenerations - 1; selected >= 0; selected-- {
+			if err := ctx.Err(); err != nil {
+				return LeafGenerationPackSelection{}, err
+			}
 			if len(frontiers[selected]) == 0 {
 				continue
 			}

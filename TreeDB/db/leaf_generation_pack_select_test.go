@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"errors"
 	"testing"
 )
@@ -305,5 +306,38 @@ func TestSelectLeafGenerationPackCandidates_BoundedAdversarialFrontier(t *testin
 	}
 	if selected.BytesToCopy > 256<<20 {
 		t.Fatalf("BytesToCopy=%d exceeds 256 MiB budget", selected.BytesToCopy)
+	}
+}
+
+func TestSelectLeafGenerationPackCandidatesWithContext_Canceled(t *testing.T) {
+	candidates := make([]LeafGenerationPlanGeneration, 25)
+	for i := range candidates {
+		sz := int64(16<<20) + (int64(1) << uint(i))
+		candidates[i] = LeafGenerationPlanGeneration{
+			GenerationID: uint64(100 + i),
+			BytesTotal:   sz * 2,
+			BytesLive:    sz,
+			BytesDead:    sz,
+			BytesToCopy:  sz,
+		}
+	}
+	plan := LeafGenerationPlan{
+		Admission:  leafGenerationPlanAdmissionEligible,
+		Candidates: candidates,
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	if _, err := SelectLeafGenerationPackCandidatesWithContext(ctx, plan, LeafGenerationPackSelectOptions{
+		MaxGenerations: 0,
+		MaxBytesToCopy: 256 << 20,
+	}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("greedy canceled err=%v want context.Canceled", err)
+	}
+	if _, err := SelectLeafGenerationPackCandidatesWithContext(ctx, plan, LeafGenerationPackSelectOptions{
+		MaxGenerations: 12,
+		MaxBytesToCopy: 256 << 20,
+	}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("bounded canceled err=%v want context.Canceled", err)
 	}
 }
