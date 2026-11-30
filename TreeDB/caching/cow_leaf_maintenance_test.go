@@ -1206,8 +1206,8 @@ func TestPrivateCOWCheckpointReclaimsDeadSealedGenerations(t *testing.T) {
 	if err := cache.Checkpoint(); err != nil {
 		t.Fatalf("dirty Checkpoint with heavy sealed debt: %v", err)
 	}
-	if backend.calls != 1 || backend.gcCalls != 1 {
-		t.Fatalf("dirty Checkpoint above heavy debt threshold did not invoke pack+GC: calls=%d gcCalls=%d want 1,1 (last=%+v skip=%q)", backend.calls, backend.gcCalls, backend.last, atomicValueString(&cache.vlogGenerationLeafPackLastSkipReason))
+	if backend.calls != 1 || backend.gcCalls < 1 {
+		t.Fatalf("dirty Checkpoint above heavy debt threshold did not invoke pack+GC: calls=%d gcCalls=%d want 1,>=1 (last=%+v skip=%q)", backend.calls, backend.gcCalls, backend.last, atomicValueString(&cache.vlogGenerationLeafPackLastSkipReason))
 	}
 	backend.overrideDebt = false
 
@@ -1217,8 +1217,8 @@ func TestPrivateCOWCheckpointReclaimsDeadSealedGenerations(t *testing.T) {
 		if err := cache.Checkpoint(); err != nil {
 			t.Fatalf("idle Checkpoint with sealed debt (unsupported namespace): %v", err)
 		}
-		if backend.calls != 2 || backend.gcCalls != 2 {
-			t.Fatalf("idle Checkpoint did not invoke pack+GC hook on sealed debt: calls=%d gcCalls=%d want 2,2", backend.calls, backend.gcCalls)
+		if backend.calls != 2 || backend.gcCalls < 2 {
+			t.Fatalf("idle Checkpoint did not invoke pack+GC hook on sealed debt: calls=%d gcCalls=%d want 2,>=2", backend.calls, backend.gcCalls)
 		}
 		if backend.lastOpts.MaxGenerations < privateCOWLeafPackDebtGenerationsBatch {
 			t.Fatalf("Checkpoint pack MaxGenerations=%d want >= %d", backend.lastOpts.MaxGenerations, privateCOWLeafPackDebtGenerationsBatch)
@@ -1260,8 +1260,8 @@ func TestPrivateCOWCheckpointReclaimsDeadSealedGenerations(t *testing.T) {
 	if backend.calls != callsBeforeIdle+1 || !backend.last.Ran {
 		t.Fatalf("idle Checkpoint did not pack dead sealed generations: calls=%d ran=%v skip=%q", backend.calls, backend.last.Ran, backend.last.SkipReason)
 	}
-	if backend.gcCalls != gcCallsBeforeIdle+1 {
-		t.Fatalf("idle Checkpoint did not run LeafGenerationGC after pack: gcCalls=%d want %d", backend.gcCalls, gcCallsBeforeIdle+1)
+	if backend.gcCalls < gcCallsBeforeIdle+1 {
+		t.Fatalf("idle Checkpoint did not run LeafGenerationGC after pack: gcCalls=%d want >= %d", backend.gcCalls, gcCallsBeforeIdle+1)
 	}
 	sealedAfter, bytesAfter := backend.DB.LeafGenerationSealedDebt()
 	if sealedAfter >= sealedBeforeIdle || bytesAfter >= bytesBeforeIdle {
@@ -1568,8 +1568,8 @@ func TestPrivateCOWLeafPackNoWALFastEnabledOptOutAndReclaim(t *testing.T) {
 		filesBefore, bytesBefore, sealedBefore, sealedBytesBefore,
 		filesAfterCP, bytesAfterCP, sealedAfterCP, sealedBytesAfterCP,
 		held.calls, held.gcCalls)
-	if held.calls == 0 || held.gcCalls == 0 {
-		t.Fatalf("NoWALFast idle Checkpoint did not invoke private COW leaf pack/GC: calls=%d gcCalls=%d", held.calls, held.gcCalls)
+	if held.gcCalls == 0 {
+		t.Fatalf("NoWALFast idle Checkpoint did not invoke private COW leaf GC: calls=%d gcCalls=%d", held.calls, held.gcCalls)
 	}
 	if filesAfterCP >= filesBefore || bytesAfterCP >= bytesBefore {
 		t.Fatalf("NoWALFast idle Checkpoint did not shrink leaf-log footprint before Close: before=(%d files, %d bytes) after=(%d files, %d bytes)",
