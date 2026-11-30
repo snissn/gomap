@@ -26275,12 +26275,16 @@ func (db *DB) maybeVacuumSparseIndexOnCheckpoint(automatic bool) error {
 		if err != nil {
 			return err
 		}
+		if report["treedb.collection_roots.error"] != "" {
+			return nil
+		}
 		userPages, okUser := parseCheckpointFragUint(report, "treedb.user.pages")
-		sysPages, _ := parseCheckpointFragUint(report, "treedb.sys.pages")
+		sysPages, _ := parseCheckpointFragUint(report, "treedb.system.pages")
+		colPages, _ := parseCheckpointFragUint(report, "treedb.collection_roots.pages")
 		if !okUser {
 			return nil
 		}
-		liveBytes := (userPages + sysPages) * uint64(page.PageSize)
+		liveBytes := (userPages + sysPages + colPages + 2) * uint64(page.PageSize)
 		if liveBytes*3 >= uint64(info.Size()) {
 			return nil
 		}

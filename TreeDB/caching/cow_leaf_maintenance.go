@@ -222,30 +222,50 @@ func (db *DB) maybeRunPrivateCOWLeafPackAtCheckpointLocked(parentCtx context.Con
 		return nil
 	}
 	defer db.vlogGenerationMaintenanceActive.Store(false)
+	var (
+		cumDeletedGens  int64
+		cumDeletedFiles int64
+		cumDeletedBytes int64
+		passesRan       int
+	)
 	for pass := 0; pass < privateCOWCheckpointLeafPackMaxPasses; pass++ {
 		if db.closing.Load() || db.maintenanceActive.Load() || db.suppressBackgroundVlogGenerationForMaintenancePhase() {
-			return nil
+			break
 		}
 		if parentCtx != nil && parentCtx.Err() != nil {
-			return nil
+			break
 		}
 		if pass > 0 {
 			sealedGenerations, sealedBytes = reader.LeafGenerationSealedDebt()
 			if !shouldPack(sealedGenerations, sealedBytes) {
-				return nil
+				break
 			}
 		}
 		maxGenerations := max(privateCOWLeafPackDebtGenerationsBatch, min(sealedGenerations, privateCOWCheckpointLeafPackMaxGenerations))
-		_, madeProgress, err := db.runPrivateCOWLeafPackWithTimeoutLocked(parentCtx, privateCOWCheckpointLeafPackTimeout, maxGenerations, privateCOWCheckpointLeafPackCopyBytes)
+		_, hitSliceCap, err := db.runPrivateCOWLeafPackWithTimeoutLocked(parentCtx, privateCOWCheckpointLeafPackTimeout, maxGenerations, privateCOWCheckpointLeafPackCopyBytes)
+		passesRan++
+		cumDeletedGens += db.vlogGenerationLeafPackGCLastDeletedGenerations.Load()
+		cumDeletedFiles += db.vlogGenerationLeafPackGCLastDeletedFiles.Load()
+		cumDeletedBytes += db.vlogGenerationLeafPackGCLastDeletedBytes.Load()
 		if err != nil {
+			if passesRan > 1 {
+				db.vlogGenerationLeafPackGCLastDeletedGenerations.Store(cumDeletedGens)
+				db.vlogGenerationLeafPackGCLastDeletedFiles.Store(cumDeletedFiles)
+				db.vlogGenerationLeafPackGCLastDeletedBytes.Store(cumDeletedBytes)
+			}
 			if errors.Is(err, rootpublication.ErrNamespacePersistenceUnsupported) && !db.cow.refreshRequired.Load() {
 				return nil
 			}
 			return err
 		}
-		if !madeProgress {
-			return nil
+		if !hitSliceCap {
+			break
 		}
+	}
+	if passesRan > 1 {
+		db.vlogGenerationLeafPackGCLastDeletedGenerations.Store(cumDeletedGens)
+		db.vlogGenerationLeafPackGCLastDeletedFiles.Store(cumDeletedFiles)
+		db.vlogGenerationLeafPackGCLastDeletedBytes.Store(cumDeletedBytes)
 	}
 	return nil
 }
@@ -255,7 +275,7 @@ func (db *DB) runPrivateCOWLeafPackLocked(parentCtx context.Context, maxGenerati
 	return attempted, retErr
 }
 
-func (db *DB) runPrivateCOWLeafPackWithTimeoutLocked(parentCtx context.Context, timeout time.Duration, maxGenerations int, maxCopyBytes int64) (attempted bool, madeProgress bool, retErr error) {
+func (db *DB) runPrivateCOWLeafPackWithTimeoutLocked(parentCtx context.Context, timeout time.Duration, maxGenerations int, maxCopyBytes int64) (attempted bool, hitSliceCap bool, retErr error) {
 	// A failed accepted handoff must not be retried at every scheduler tick.
 	db.vlogGenerationPrivateCOWPackLastAttemptNS.Store(time.Now().UnixNano())
 	defer func() {
@@ -520,28 +540,29 @@ func (db *DB) runPrivateCOWLeafPackWithTimeoutLocked(parentCtx context.Context, 
 				}
 			}
 		}
-		progress := stats.Ran || totalDeletedGens > 0 || totalDeletedFiles > 0 || totalDeletedBytes > 0
+		sliceCapped := packTimedOut || (stats.Ran && (len(stats.Selection.GenerationIDs) >= maxGenerations || stats.Selection.BytesToCopy >= maxCopyBytes/2))
 		gcErr = db.privateCOWLeafMaintenanceError(gcErr)
 		if db.cow.refreshRequired.Load() {
 			db.vlogGenerationLeafPackLastAttemptErrored.Store(true)
-			return true, progress, gcErr
+			return true, sliceCapped, gcErr
 		}
 		if errors.Is(gcErr, context.Canceled) || errors.Is(gcErr, context.DeadlineExceeded) || errors.Is(gcErr, backenddb.ErrLeafGenerationMaintenanceLimit) {
 			db.vlogGenerationLeafPackLastAttemptErrored.Store(true)
-			return true, progress, nil
+			return true, sliceCapped, nil
 		}
 		if gcErr != nil {
-			return true, progress, gcErr
+			return true, sliceCapped, gcErr
 		}
 		db.vlogGenerationLeafPackLastAttemptErrored.Store(packTimedOut)
-		return true, progress, nil
+		return true, sliceCapped, nil
 	}
+	sliceCapped := packTimedOut || (stats.Ran && (len(stats.Selection.GenerationIDs) >= maxGenerations || stats.Selection.BytesToCopy >= maxCopyBytes/2))
 	if gcCtx.Err() != nil {
 		db.vlogGenerationLeafPackLastAttemptErrored.Store(true)
-		return true, stats.Ran, nil
+		return true, sliceCapped, nil
 	}
 	db.vlogGenerationLeafPackLastAttemptErrored.Store(packTimedOut)
-	return true, stats.Ran, nil
+	return true, sliceCapped, nil
 }
 
 // Caller holds flushMu, not maintenanceActive or writerMu. The actual snapshot
