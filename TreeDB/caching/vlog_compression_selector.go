@@ -1619,10 +1619,15 @@ func (db *DB) preferLeafPageBlockCodec(l *lane, unitPayloadBytes int, configured
 	}
 	switch normalizeVlogCompressionMode(db.valueLogCompressionMode) {
 	case vlogCompressionDefault, vlogCompressionAuto:
-		if normalizeVlogAutoPolicy(db.valueLogAutoPolicy) == vlogAutoThroughput {
+		if normalizeVlogAutoPolicy(db.valueLogAutoPolicy) == vlogAutoThroughput && configured != valuelog.BlockCodecZSTD {
 			return configured, false
 		}
 		return valuelog.BlockCodecLZ4, true
+	case vlogCompressionBlock:
+		if configured == valuelog.BlockCodecZSTD {
+			return valuelog.BlockCodecLZ4, true
+		}
+		return configured, false
 	default:
 		return configured, false
 	}
@@ -1962,6 +1967,9 @@ func (db *DB) valueLogBlockRawLimit(l *lane, writeMode vlogCompressionWriteMode,
 	mode := normalizeVlogCompressionMode(db.valueLogCompressionMode)
 	if mode != vlogCompressionAuto && mode != vlogCompressionBlock {
 		return 0
+	}
+	if db.valueLogBlockCodec == valuelog.BlockCodecZSTD {
+		return 8 << 10
 	}
 	return 32 << 10
 }

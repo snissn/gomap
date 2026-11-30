@@ -240,7 +240,7 @@ func NewCOWBoundedDecoder(producerID uint64, definition []byte, dictionaryOwner 
 			err = d.reset(nil, nil, nil)
 		}
 	}
-	if err == nil && producerID != 0 && windowCap >= 1024 {
+	if err == nil && windowCap >= 1024 {
 		fastCharge := retainedalloc.AllocationCharge(uint64(len(definition))) + cowFastDecoderFixedRetentionBytes
 		if !d.work.Retain(fastCharge) {
 			err = d.work.err
@@ -249,13 +249,16 @@ func NewCOWBoundedDecoder(producerID uint64, definition []byte, dictionaryOwner 
 			}
 		} else {
 			maxMem := max(rawCap, windowCap, 1024)
-			if fastDec, fastErr := zstd.NewReader(nil,
+			fastOpts := []zstd.DOption{
 				zstd.WithDecoderConcurrency(1),
 				zstd.WithDecodeAllCapLimit(true),
 				zstd.WithDecoderMaxWindow(windowCap),
 				zstd.WithDecoderMaxMemory(maxMem),
-				zstd.WithDecoderDicts(d.dictionary.Data),
-			); fastErr == nil {
+			}
+			if producerID != 0 {
+				fastOpts = append(fastOpts, zstd.WithDecoderDicts(d.dictionary.Data))
+			}
+			if fastDec, fastErr := zstd.NewReader(nil, fastOpts...); fastErr == nil {
 				d.fast = fastDec
 				d.fastRetained = fastCharge
 			} else {

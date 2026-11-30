@@ -48,15 +48,19 @@ func parseFastPrimaryEqualityFind(command wire.Document) (fastPrimaryFindRequest
 	rem = rem[:len(rem)-1]
 
 	var (
-		colName    string
-		dbName     string
-		filterDoc  bsoncore.Document
-		hasFind    bool
-		hasDB      bool
-		hasFilter  bool
-		hasLimit   bool
-		hasBatch   bool
-		hasSingleB bool
+		colName        string
+		dbName         string
+		filterDoc      bsoncore.Document
+		hasFind        bool
+		hasDB          bool
+		hasFilter      bool
+		hasLimit       bool
+		hasBatch       bool
+		hasSingleB     bool
+		hasLSID        bool
+		hasReadPref    bool
+		hasClusterTime bool
+		hasMaxTimeMS   bool
 	)
 
 	for len(rem) > 0 {
@@ -149,6 +153,49 @@ func parseFastPrimaryEqualityFind(command wire.Document) (fastPrimaryFindRequest
 				return fastPrimaryFindRequest{}, false
 			}
 			hasSingleB = true
+		case "lsid":
+			if hasLSID || valType != bsoncore.TypeEmbeddedDocument {
+				return fastPrimaryFindRequest{}, false
+			}
+			if _, _, ok := bsoncore.ReadDocument(valBytes); !ok {
+				return fastPrimaryFindRequest{}, false
+			}
+			hasLSID = true
+		case "$readPreference":
+			if hasReadPref || valType != bsoncore.TypeEmbeddedDocument {
+				return fastPrimaryFindRequest{}, false
+			}
+			if _, _, ok := bsoncore.ReadDocument(valBytes); !ok {
+				return fastPrimaryFindRequest{}, false
+			}
+			hasReadPref = true
+		case "$clusterTime":
+			if hasClusterTime || valType != bsoncore.TypeEmbeddedDocument {
+				return fastPrimaryFindRequest{}, false
+			}
+			if _, _, ok := bsoncore.ReadDocument(valBytes); !ok {
+				return fastPrimaryFindRequest{}, false
+			}
+			hasClusterTime = true
+		case "maxTimeMS":
+			if hasMaxTimeMS {
+				return fastPrimaryFindRequest{}, false
+			}
+			switch valType {
+			case bsoncore.TypeInt32:
+				v, _, ok := bsoncore.ReadInt32(valBytes)
+				if !ok || v <= 0 {
+					return fastPrimaryFindRequest{}, false
+				}
+			case bsoncore.TypeInt64:
+				v, _, ok := bsoncore.ReadInt64(valBytes)
+				if !ok || v <= 0 {
+					return fastPrimaryFindRequest{}, false
+				}
+			default:
+				return fastPrimaryFindRequest{}, false
+			}
+			hasMaxTimeMS = true
 		default:
 			return fastPrimaryFindRequest{}, false
 		}
@@ -210,8 +257,11 @@ func parseSinglePrimaryIDFilter(filterDoc bsoncore.Document) (bson.RawValue, boo
 // _id equality find commands directly into dst without opening a
 // CollectionReadView, copying CollectionMeta/IndexDefinitions, or allocating
 // intermediate planner/batch structures.
-func (s *Server) tryFastPrimaryEqualityFindMsgResponseInto(_ context.Context, dst []byte, command wire.Document, requestID, responseTo int32) ([]byte, bool, error) {
+func (s *Server) tryFastPrimaryEqualityFindMsgResponseInto(ctx context.Context, dst []byte, command wire.Document, requestID, responseTo int32) ([]byte, bool, error) {
 	if s == nil || s.Collections == nil || s.clusterRouteProviderConfigured() {
+		return dst, false, nil
+	}
+	if ctx != nil && ctx.Err() != nil {
 		return dst, false, nil
 	}
 	req, ok := parseFastPrimaryEqualityFind(command)

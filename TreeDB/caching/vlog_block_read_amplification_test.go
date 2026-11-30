@@ -208,6 +208,25 @@ func TestValueLogBlockRawLimitEligibility(t *testing.T) {
 			}
 		})
 	}
+	t.Run("block_zstd_raw_limit_and_leaf_lz4_override", func(t *testing.T) {
+		db := &DB{
+			valueLogCompressionMode:    uint8(vlogCompressionBlock),
+			valueLogAutoPolicy:         uint8(vlogAutoBalanced),
+			valueLogBlockCodec:         valuelog.BlockCodecZSTD,
+			indexOuterLeavesInValueLog: true,
+		}
+		valueLane := &lane{id: 0}
+		if got := db.valueLogBlockRawLimit(valueLane, vlogWriteBlock, false); got != 8<<10 {
+			t.Fatalf("block zstd raw limit=%d want %d", got, 8<<10)
+		}
+		db.leafLog.id = leafLogLaneID
+		if codec, ok := db.preferLeafPageBlockCodec(&db.leafLog, 4096, valuelog.BlockCodecZSTD); !ok || codec != valuelog.BlockCodecLZ4 {
+			t.Fatalf("preferLeafPageBlockCodec(leaf, zstd)=(%v,%t) want (%v,true)", codec, ok, valuelog.BlockCodecLZ4)
+		}
+		if codec, ok := db.preferLeafPageBlockCodec(valueLane, 1024, valuelog.BlockCodecZSTD); ok || codec != valuelog.BlockCodecZSTD {
+			t.Fatalf("preferLeafPageBlockCodec(value, zstd)=(%v,%t) want (%v,false)", codec, ok, valuelog.BlockCodecZSTD)
+		}
+	})
 }
 
 type vlogHandoffPolicyWriter struct {
