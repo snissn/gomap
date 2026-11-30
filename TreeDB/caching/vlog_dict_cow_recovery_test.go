@@ -209,6 +209,16 @@ func TestCOWStagedDictFramePublicationRecovery(t *testing.T) {
 		}
 		cached.nativeBuildUseStagedDict.Store(false)
 
+		// Flush the value-log lane to disk without publishing roots so the
+		// crash-copy genuinely contains the unreferenced staged-dict frames.
+		cached.lanes[0].vlogMu.Lock()
+		flushErr := cached.lanes[0].vlog.Flush()
+		cached.lanes[0].vlogMu.Unlock()
+		if flushErr != nil {
+			_ = cached.Close()
+			t.Fatalf("flush value-log lane: %v", flushErr)
+		}
+
 		// Crash-copy the live DB directory before any root commit publishes
 		// stagedID or references the pre-written value-log frames.
 		crashDir := t.TempDir()
@@ -238,7 +248,11 @@ func TestCOWStagedDictFramePublicationRecovery(t *testing.T) {
 			t.Fatalf("baseline mismatch: got %q", got)
 		}
 		rstore := dictdb.New(reopened)
-		if cur, err := rstore.GetCurrentForClass(context.Background(), "single_value"); err == nil && cur == stagedID {
+		cur, err := rstore.GetCurrentForClass(context.Background(), "single_value")
+		if err != nil {
+			t.Fatalf("GetCurrentForClass after crash reopen: %v", err)
+		}
+		if cur == stagedID {
 			t.Fatalf("uncommitted staged dict %d unexpectedly published after interrupted crash", stagedID)
 		}
 	})
