@@ -9,6 +9,7 @@ import (
 	"sort"
 	"sync"
 	"sync/atomic"
+	"time"
 	"unsafe"
 
 	backenddb "github.com/snissn/gomap/TreeDB/db"
@@ -952,6 +953,52 @@ func (t *NativeJSONTxn) prefetchNativeUpdateBatchRows(g *nativeJSONTxnBinding, i
 	return true, nil
 }
 
+const nativePrefetchWorkerIdleTTL = 100 * time.Millisecond
+
+type nativePrefetchJob struct {
+	fn func()
+	wg *sync.WaitGroup
+}
+
+// Unbuffered dispatch channel guarantees a non-blocking send only succeeds
+// when a live idle worker actively receives the job, eliminating any chance
+// of a buffered job being orphaned if workers exit on idle timeout.
+var nativePrefetchJobs = make(chan nativePrefetchJob)
+
+func dispatchNativePrefetchWorkers(extraWorkers int, fn func(), wg *sync.WaitGroup) {
+	job := nativePrefetchJob{fn: fn, wg: wg}
+	for i := 0; i < extraWorkers; i++ {
+		select {
+		case nativePrefetchJobs <- job:
+		default:
+			go runNativePrefetchWorker(job)
+		}
+	}
+}
+
+func runNativePrefetchWorker(first nativePrefetchJob) {
+	first.fn()
+	first.wg.Done()
+	timer := time.NewTimer(nativePrefetchWorkerIdleTTL)
+	defer timer.Stop()
+	for {
+		select {
+		case job := <-nativePrefetchJobs:
+			job.fn()
+			job.wg.Done()
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer.Reset(nativePrefetchWorkerIdleTTL)
+		case <-timer.C:
+			return
+		}
+	}
+}
+
 func (t *NativeJSONTxn) prefetchNativeBSONSetBatchRows(g *nativeJSONTxnBinding, items []BSONSetUpdateBatchItem) (bool, error) {
 	n := len(items)
 	if n <= 1 || len(g.rows.rows) != 0 || g.probe.domain.domain == nil {
@@ -1183,12 +1230,7 @@ func (t *NativeJSONTxn) prefetchNativeBSONSetBatchRows(g *nativeJSONTxnBinding, 
 				}
 				var wg sync.WaitGroup
 				wg.Add(workers - 1)
-				for w := 1; w < workers; w++ {
-					go func() {
-						defer wg.Done()
-						runWorker()
-					}()
-				}
+				dispatchNativePrefetchWorkers(workers-1, runWorker, &wg)
 				runWorker()
 				wg.Wait()
 			}
@@ -1397,9 +1439,21 @@ func (t *NativeJSONTxn) updatePrimaryOnlyBSONSetBatchIntoDst(name string, input 
 		if err = t.admitMemberPayload(g, docs, nil); err != nil {
 			return nil, err
 		}
-		payload, err = commitlog.EncodeCollectionUpdateBatchByIDPayload(g.name, docs)
-		if err != nil {
-			return nil, err
+		if t.pooled && !t.rawStaged && len(t.members) == 0 {
+			payload, err = commitlog.EncodeCollectionUpdateBatchByIDPayloadTo(t.updatePayloadBuf[:0], g.name, docs)
+			if err != nil {
+				return nil, err
+			}
+			t.updatePayloadBuf = payload
+			if len(payload) >= 4096 {
+				t.precomputedPayloadCRC = commitlog.ChecksumCommandPayload(payload)
+				t.hasPrecomputedPayloadCRC = true
+			}
+		} else {
+			payload, err = commitlog.EncodeCollectionUpdateBatchByIDPayload(g.name, docs)
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
 	if err = t.appendNativeMember(g, commitlog.CommandKindCollectionUpdateBatchByID, commitlog.PayloadFormatCollectionUpdateBatchByIDV1, payload); err != nil {

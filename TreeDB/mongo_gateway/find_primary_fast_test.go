@@ -2,11 +2,13 @@ package mongogateway
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"sync"
 	"testing"
 	"time"
 
+	treedb "github.com/snissn/gomap/TreeDB"
 	"github.com/snissn/gomap/TreeDB/collections"
 	backenddb "github.com/snissn/gomap/TreeDB/db"
 	"github.com/snissn/gomap/TreeDB/mongo_gateway/wire"
@@ -265,11 +267,228 @@ func TestFastPrimaryEqualityFind_OfficialDriverFindOneHitsFastPath(t *testing.T)
 	}
 
 	mu.Lock()
-	defer mu.Unlock()
 	if len(findCmds) == 0 {
+		mu.Unlock()
 		t.Fatalf("expected captured find command from official driver")
 	}
-	if _, ok := parseFastPrimaryEqualityFind(findCmds[0]); !ok {
-		t.Fatalf("official driver FindOne command missed fast path: %s", bson.Raw(findCmds[0]).String())
+	firstCmd := findCmds[0]
+	mu.Unlock()
+	if _, ok := parseFastPrimaryEqualityFind(firstCmd); !ok {
+		t.Fatalf("official driver FindOne command missed fast path: %s", bson.Raw(firstCmd).String())
 	}
+
+	if _, err := coll.Indexes().CreateOne(ctx, mongo.IndexModel{
+		Keys: bson.D{{Key: "name", Value: 1}},
+	}); err != nil {
+		t.Fatalf("CreateOne index: %v", err)
+	}
+	var outByName bson.M
+	if err := coll.FindOne(ctx, bson.D{{Key: "name", Value: "beta"}}).Decode(&outByName); err != nil {
+		t.Fatalf("FindOne by secondary index: %v", err)
+	}
+	if outByName["_id"] != "k2" {
+		t.Fatalf("FindOne by secondary index _id=%v want k2", outByName["_id"])
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(findCmds) < 2 {
+		t.Fatalf("expected 2 captured find commands from official driver, got %d", len(findCmds))
+	}
+	secReq, ok := parseFastEqualityFind(findCmds[1])
+	if !ok || secReq.field != "name" || !secReq.hasLimit || secReq.limit != 1 {
+		t.Fatalf("official driver secondary FindOne missed fast path: ok=%t req=%+v cmd=%s", ok, secReq, bson.Raw(findCmds[1]).String())
+	}
+}
+
+func TestFastSecondaryEqualityFind_HitMissAndFallbacks(t *testing.T) {
+	standalone, err := OpenStandaloneServer(StandaloneOptions{
+		Dir:                      t.TempDir(),
+		Profile:                  treedb.ProfileCommandWALRelaxed,
+		DefaultCollectionOptions: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+	})
+	if err != nil {
+		t.Fatalf("OpenStandaloneServer: %v", err)
+	}
+	defer func() { _ = standalone.Close() }()
+
+	srv := standalone.Server
+	mgr := srv.Collections
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name: "testdb.users",
+		Options: collections.CollectionOptions{
+			DocumentFormat: collections.DocumentFormatBSON,
+		},
+		Indexes: []collections.IndexDefinition{
+			{Name: "email_1", Field: "email", Unique: true, ValueType: collections.IndexValueString},
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("testdb.users")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	docBytes, err := bson.Marshal(bson.D{
+		{Key: "_id", Value: "u1"},
+		{Key: "email", Value: "alice@example.com"},
+		{Key: "name", Value: "alice"},
+	})
+	if err != nil {
+		t.Fatalf("marshal doc: %v", err)
+	}
+	if _, err := col.Insert([]byte("s:u1"), docBytes); err != nil {
+		t.Fatalf("Insert: %v", err)
+	}
+
+	// Hit on indexed secondary equality with limit=1 + driver metadata.
+	hitCmd, err := bson.Marshal(bson.D{
+		{Key: "find", Value: "users"},
+		{Key: "$db", Value: "testdb"},
+		{Key: "filter", Value: bson.D{{Key: "email", Value: "alice@example.com"}}},
+		{Key: "limit", Value: int64(1)},
+		{Key: "singleBatch", Value: true},
+		{Key: "lsid", Value: bson.D{{Key: "id", Value: "sess-1"}}},
+		{Key: "maxTimeMS", Value: int64(5000)},
+	})
+	if err != nil {
+		t.Fatalf("marshal hitCmd: %v", err)
+	}
+	msg, handled, err := srv.tryFastEqualityFindMsgResponseInto(context.Background(), nil, wire.Document(hitCmd), 1, 1)
+	if err != nil || !handled {
+		t.Fatalf("secondary hit: handled=%t err=%v", handled, err)
+	}
+	body, err := decodeMsgBody(msg)
+	if err != nil {
+		t.Fatalf("decodeMsgBody: %v", err)
+	}
+	vals, err := body.Lookup("cursor", "firstBatch").Array().Values()
+	if err != nil || len(vals) != 1 {
+		t.Fatalf("secondary hit firstBatch len=%d err=%v", len(vals), err)
+	}
+	if got, _ := vals[0].Document().Lookup("name").StringValueOK(); got != "alice" {
+		t.Fatalf("secondary hit name=%q want alice", got)
+	}
+
+	// Miss on indexed secondary equality returns empty firstBatch on fast path.
+	missCmd, err := bson.Marshal(bson.D{
+		{Key: "find", Value: "users"},
+		{Key: "$db", Value: "testdb"},
+		{Key: "filter", Value: bson.D{{Key: "email", Value: "nobody@example.com"}}},
+		{Key: "limit", Value: int32(1)},
+	})
+	if err != nil {
+		t.Fatalf("marshal missCmd: %v", err)
+	}
+	msg, handled, err = srv.tryFastEqualityFindMsgResponseInto(context.Background(), nil, wire.Document(missCmd), 2, 2)
+	if err != nil || !handled {
+		t.Fatalf("secondary miss: handled=%t err=%v", handled, err)
+	}
+	body, err = decodeMsgBody(msg)
+	if err != nil {
+		t.Fatalf("decodeMsgBody miss: %v", err)
+	}
+	vals, err = body.Lookup("cursor", "firstBatch").Array().Values()
+	if err != nil || len(vals) != 0 {
+		t.Fatalf("secondary miss firstBatch len=%d err=%v", len(vals), err)
+	}
+
+	// Fallbacks: limit != 1, unindexed field, cancelled context, projection.
+	for _, tc := range []struct {
+		name string
+		ctx  context.Context
+		cmd  bson.D
+	}{
+		{
+			name: "limit_2",
+			ctx:  context.Background(),
+			cmd: bson.D{
+				{Key: "find", Value: "users"},
+				{Key: "$db", Value: "testdb"},
+				{Key: "filter", Value: bson.D{{Key: "email", Value: "alice@example.com"}}},
+				{Key: "limit", Value: int32(2)},
+			},
+		},
+		{
+			name: "no_limit",
+			ctx:  context.Background(),
+			cmd: bson.D{
+				{Key: "find", Value: "users"},
+				{Key: "$db", Value: "testdb"},
+				{Key: "filter", Value: bson.D{{Key: "email", Value: "alice@example.com"}}},
+			},
+		},
+		{
+			name: "unindexed_field",
+			ctx:  context.Background(),
+			cmd: bson.D{
+				{Key: "find", Value: "users"},
+				{Key: "$db", Value: "testdb"},
+				{Key: "filter", Value: bson.D{{Key: "name", Value: "alice"}}},
+				{Key: "limit", Value: int32(1)},
+			},
+		},
+		{
+			name: "projection_rejected",
+			ctx:  context.Background(),
+			cmd: bson.D{
+				{Key: "find", Value: "users"},
+				{Key: "$db", Value: "testdb"},
+				{Key: "filter", Value: bson.D{{Key: "email", Value: "alice@example.com"}}},
+				{Key: "limit", Value: int32(1)},
+				{Key: "projection", Value: bson.D{{Key: "name", Value: 1}}},
+			},
+		},
+		{
+			name: "dollar_operator_rejected",
+			ctx:  context.Background(),
+			cmd: bson.D{
+				{Key: "find", Value: "missing"},
+				{Key: "$db", Value: "testdb"},
+				{Key: "filter", Value: bson.D{{Key: "$where", Value: "true"}}},
+				{Key: "limit", Value: int32(1)},
+			},
+		},
+		{
+			name: "invalid_dotted_path_rejected",
+			ctx:  context.Background(),
+			cmd: bson.D{
+				{Key: "find", Value: "missing"},
+				{Key: "$db", Value: "testdb"},
+				{Key: "filter", Value: bson.D{{Key: "a..b", Value: "x"}}},
+				{Key: "limit", Value: int32(1)},
+			},
+		},
+		{
+			name: "batchsize_overflow_int32_rejected",
+			ctx:  context.Background(),
+			cmd: bson.D{
+				{Key: "find", Value: "users"},
+				{Key: "$db", Value: "testdb"},
+				{Key: "filter", Value: bson.D{{Key: "email", Value: "alice@example.com"}}},
+				{Key: "limit", Value: int32(1)},
+				{Key: "batchSize", Value: int64(1 << 32)},
+			},
+		},
+	} {
+		raw, err := bson.Marshal(tc.cmd)
+		if err != nil {
+			t.Fatalf("%s: marshal: %v", tc.name, err)
+		}
+		if _, handled, err := srv.tryFastEqualityFindMsgResponseInto(tc.ctx, nil, wire.Document(raw), 3, 3); err != nil || handled {
+			t.Fatalf("%s: expected fallback (handled=false, err=nil), got handled=%t err=%v", tc.name, handled, err)
+		}
+	}
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, handled, err := srv.tryFastEqualityFindMsgResponseInto(canceledCtx, nil, wire.Document(hitCmd), 4, 4); err != nil || handled {
+		t.Fatalf("cancelled ctx: expected fallback, got handled=%t err=%v", handled, err)
+	}
+}
+
+func decodeMsgBody(msg []byte) (bson.Raw, error) {
+	if len(msg) < 21 {
+		return nil, fmt.Errorf("short OP_MSG: %d", len(msg))
+	}
+	return bson.Raw(msg[21:]), nil
 }
