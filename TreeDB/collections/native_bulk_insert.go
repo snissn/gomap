@@ -34,21 +34,22 @@ type nativeBulkUniqueCheck struct {
 // canonical WAL encoding) across cores while opening against the latest cut
 // immediately before CommitNative.
 type nativeBulkInsertPreimage struct {
-	name          string
-	incarnation   uint64
-	schema        weak.Pointer[nativeSchemaState]
-	lease         *memtable.COWExternalLease
-	charge        uint64
-	primaryPolicy backenddb.OrderedRootStoragePolicy
-	primary       []memtable.COWMutation
-	additional    []nativeJSONDomainChange
-	effects       []txnhistory.Effect
-	dependencies  []txnhistory.Dependency
-	payload       []byte
-	payloadCRC    uint32
-	hasPayloadCRC bool
-	direct        *directBufferedInsertPlan
-	uniqueChecks  []nativeBulkUniqueCheck
+	name            string
+	incarnation     uint64
+	schema          weak.Pointer[nativeSchemaState]
+	lease           *memtable.COWExternalLease
+	charge          uint64
+	primaryPolicy   backenddb.OrderedRootStoragePolicy
+	primary         []memtable.COWMutation
+	prebuiltPrimary *memtable.COWPrebuiltBulk
+	additional      []nativeJSONDomainChange
+	effects         []txnhistory.Effect
+	dependencies    []txnhistory.Dependency
+	payload         []byte
+	payloadCRC      uint32
+	hasPayloadCRC   bool
+	direct          *directBufferedInsertPlan
+	uniqueChecks    []nativeBulkUniqueCheck
 }
 
 func (p *nativeBulkInsertPreimage) Close() {
@@ -633,8 +634,19 @@ func prepareNativeBulkInsertPreimage(m *NativeJSONManager, name string, ids, doc
 		}
 	}
 
+	// Pre-encode primary COW bulk run off-gate so serialized COWWriter.prepare
+	// adopts it in O(1) without allocating arenas or copying payloads under lock.
+	var prebuiltPrimary *memtable.COWPrebuiltBulk
+	if payloadCharge, sliceCharge, ok := memtable.MeasureCOWPrebuiltBulk(primary); ok {
+		extraCharge := payloadCharge + sliceCharge
+		if extraCharge >= payloadCharge && p.admit(extraCharge) == nil {
+			prebuiltPrimary = memtable.BuildCOWPrebuiltBulk(primary, payloadCharge)
+		}
+	}
+
 	p.primaryPolicy = nativeInsertRootPolicy(direct, direct.primaryRootName)
 	p.primary = primary
+	p.prebuiltPrimary = prebuiltPrimary
 	p.additional = additional
 	p.effects = effects
 	p.dependencies = dependencies[:len(dependencies):len(dependencies)]
@@ -820,6 +832,7 @@ func (t *NativeJSONTxn) attachNativeBulkInsertPreimage(pre *nativeBulkInsertPrei
 		custody:           t.custody,
 		primaryPolicy:     pre.primaryPolicy,
 		mutations:         pre.primary,
+		prebuiltPrimary:   pre.prebuiltPrimary,
 		additional:        pre.additional,
 	}
 	g.effects = pre.effects

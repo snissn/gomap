@@ -334,9 +334,8 @@ func collectionSchemaCoordinatorForDBCollection(db *backenddb.DB, collection str
 	}
 	coord := dbCoord.collections[collection]
 	if coord == nil {
-		coord = &collectionSchemaCoordinator{}
-		if db.NativeCommandWALGroupCommitActive() {
-			coord.nativeBulkPreimageCap = nativeBulkPreimageMaxConcurrentDurable
+		coord = &collectionSchemaCoordinator{
+			nativeBulkPreimageCap: nativeBulkPreimageMaxConcurrentDurable,
 		}
 		dbCoord.collections[collection] = coord
 	}

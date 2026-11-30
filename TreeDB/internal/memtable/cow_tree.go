@@ -262,6 +262,9 @@ type COWPrepareOptions struct {
 	// proven key non-existence (e.g. pure-insert batches after primary _id
 	// precheck) may set this.
 	KnownBrandNewKeys bool
+	// PrebuiltBulk is an optional off-gate pre-encoded sorted non-delete run
+	// for entries, built via BuildCOWPrebuiltBulk.
+	PrebuiltBulk *COWPrebuiltBulk
 }
 
 type COWCharge struct {
@@ -549,7 +552,11 @@ func (w *COWWriter) canUseBulkRun(entries []COWMutation, opts COWPrepareOptions)
 		len(w.delta) != 0 || w.l1 != nil {
 		return cowBulkAppendPlan{}, false
 	}
-	if !cowEntriesStrictlySortedNonDelete(entries) {
+	pb := opts.PrebuiltBulk
+	if pb != nil && (pb.consumed.Load() || len(pb.entries) != len(entries)) {
+		pb = nil
+	}
+	if pb == nil && !cowEntriesStrictlySortedNonDelete(entries) {
 		return cowBulkAppendPlan{}, false
 	}
 	plan, ok := cowBulkPlanAppend(w.bulk, len(entries))
@@ -595,44 +602,51 @@ func (w *COWWriter) estimateBulkRun(entries []COWMutation, opts COWPrepareOption
 	if h := w.private.Height(); h > c.Height {
 		c.Height = h
 	}
-	var perKeyAdmitted, perValAdmitted, totalKeyBytes, totalValBytes uint64
 	add := func(dst *uint64, n uint64) bool { v, ok := cowAdd(*dst, n); *dst = v; return ok }
-	for _, e := range entries {
-		if e.Flags&node.FlagPointer != 0 && e.Flags&node.FlagTombstone != 0 {
-			return c, fmt.Errorf("COW entry has pointer and tombstone flags")
+	var payload uint64
+	pb := opts.PrebuiltBulk
+	if pb != nil && !pb.consumed.Load() && len(pb.entries) == len(entries) {
+		payload = pb.payloadCharge
+	} else {
+		var perKeyAdmitted, perValAdmitted, totalKeyBytes, totalValBytes uint64
+		for _, e := range entries {
+			if e.Flags&node.FlagPointer != 0 && e.Flags&node.FlagTombstone != 0 {
+				return c, fmt.Errorf("COW entry has pointer and tombstone flags")
+			}
+			valueSize, ok := cowValueSize(len(e.Value))
+			if !ok {
+				return c, ErrCOWCapacity
+			}
+			kLen := uint64(len(e.Key))
+			if !add(&totalKeyBytes, kLen) || !add(&perKeyAdmitted, cowAllocation(kLen)) {
+				return c, ErrCOWCapacity
+			}
+			if _, isConst := cowIsEmptyConstantValue(e); !isConst {
+				vLen := uint64(valueSize)
+				if !add(&totalValBytes, vLen) || !add(&perValAdmitted, cowAllocation(vLen)) {
+					return c, ErrCOWCapacity
+				}
+			}
 		}
-		valueSize, ok := cowValueSize(len(e.Value))
+		keyPayload := perKeyAdmitted
+		valPayload := perValAdmitted
+		if bytesToStringZeroCopy {
+			if totalValBytes > 0 {
+				if vc := cowAllocation(totalValBytes); vc < valPayload {
+					valPayload = vc
+				}
+			}
+			if totalKeyBytes > 0 {
+				if kc := cowAllocation(totalKeyBytes); kc < keyPayload {
+					keyPayload = kc
+				}
+			}
+		}
+		var ok bool
+		payload, ok = cowAdd(keyPayload, valPayload)
 		if !ok {
 			return c, ErrCOWCapacity
 		}
-		kLen := uint64(len(e.Key))
-		if !add(&totalKeyBytes, kLen) || !add(&perKeyAdmitted, cowAllocation(kLen)) {
-			return c, ErrCOWCapacity
-		}
-		if _, isConst := cowIsEmptyConstantValue(e); !isConst {
-			vLen := uint64(valueSize)
-			if !add(&totalValBytes, vLen) || !add(&perValAdmitted, cowAllocation(vLen)) {
-				return c, ErrCOWCapacity
-			}
-		}
-	}
-	keyPayload := perKeyAdmitted
-	valPayload := perValAdmitted
-	if bytesToStringZeroCopy {
-		if totalValBytes > 0 {
-			if vc := cowAllocation(totalValBytes); vc < valPayload {
-				valPayload = vc
-			}
-		}
-		if totalKeyBytes > 0 {
-			if kc := cowAllocation(totalKeyBytes); kc < keyPayload {
-				keyPayload = kc
-			}
-		}
-	}
-	payload, ok := cowAdd(keyPayload, valPayload)
-	if !ok {
-		return c, ErrCOWCapacity
 	}
 	c.Nodes = plan.nodeCharge
 	c.Payload = payload
@@ -1313,7 +1327,7 @@ func (w *COWWriter) prepare(dst *COWPrepared, entries []COWMutation, opts COWPre
 		p.logicalBytes, p.logicalOverflow = logicalDelta.bytes, logicalDelta.overflow
 		p.root = &COWRoot{tree: p.private, delta: p.delta, l1: p.l1, bulk: p.bulk, deltaAdded: p.deltaAdded, generation: g}
 	} else if useBulk {
-		nextBulk, bulkAdded, bulkLogical, bulkNodes := cowBulkBuildAppend(w.private, w.privateMaxKey, w.hasPrivateMax, w.bulk, entries, bulkPlan, c.Payload, opts.KnownBrandNewKeys && !w.hasTombstones)
+		nextBulk, bulkAdded, bulkLogical, bulkNodes := cowBulkBuildAppend(w.private, w.privateMaxKey, w.hasPrivateMax, w.bulk, entries, bulkPlan, c.Payload, opts.KnownBrandNewKeys && !w.hasTombstones, opts.PrebuiltBulk)
 		nextDeltaAdded := w.deltaAdded + bulkAdded
 		if dst != nil {
 			*dst = COWPrepared{

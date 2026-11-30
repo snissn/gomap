@@ -396,6 +396,7 @@ type nativeJSONLogicalInsert struct {
 	incarnation       uint64
 	bootstrap         *nativeEngineVersion // private complete descriptor import only
 	mutations         []memtable.COWMutation
+	prebuiltPrimary   *memtable.COWPrebuiltBulk
 	additional        []nativeJSONDomainChange
 	primaryPolicy     backenddb.OrderedRootStoragePolicy
 	custody           *nativeMutationCustody
@@ -472,7 +473,7 @@ func (p *nativeJSONLogicalGroup) PrepareNativePublication(latest backenddb.Nativ
 			if !ok || !nok || named.incarnation != g.incarnation {
 				return backenddb.NativeFinalizedPublication{}, backenddb.ErrConcurrentModification
 			}
-			next, replacement, err := prepareNativeSinglePrimaryUpdate(base, c, g.plan.mutations, g.plan.primaryPolicy, true, p.reportProjectedGeneration)
+			next, replacement, err := prepareNativeSinglePrimaryUpdate(base, c, g.plan.mutations, g.plan.primaryPolicy, true, p.reportProjectedGeneration, g.plan.knownBrandNewKeys, g.plan.prebuiltPrimary)
 			if err != nil {
 				return backenddb.NativeFinalizedPublication{State: next}, err
 			}
@@ -502,7 +503,7 @@ func (p *nativeJSONLogicalGroup) PrepareNativePublication(latest backenddb.Nativ
 		if err := validateNativeGraphPreparation(c, g.plan.typed); err != nil {
 			return backenddb.NativeFinalizedPublication{}, err
 		}
-		changes[count] = nativeJSONPrimaryChange{collection: c, entries: g.plan.mutations, additional: g.plan.additional, primaryPolicy: g.plan.primaryPolicy, typed: g.plan.typed, knownBrandNewKeys: g.plan.knownBrandNewKeys}
+		changes[count] = nativeJSONPrimaryChange{collection: c, entries: g.plan.mutations, prebuiltPrimary: g.plan.prebuiltPrimary, additional: g.plan.additional, primaryPolicy: g.plan.primaryPolicy, typed: g.plan.typed, knownBrandNewKeys: g.plan.knownBrandNewKeys}
 		count++
 	}
 	var next *nativeEngineVersion
