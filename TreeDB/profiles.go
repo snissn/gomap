@@ -312,6 +312,15 @@ func OptionsFor(profile Profile, dir string) Options {
 func OptionsForSemantic(profile Profile, dir string) Options {
 	opts := OptionsFor(profile, dir)
 	opts.MemtableWorkload = MemtableWorkloadSemantic
+	// Semantic document/collection workloads store structured BSON/JSON
+	// payloads with repeated field names and prefixes. Enable Zstd dictionary
+	// compression (which automatically falls back to LZ4 block compression
+	// while training or on incompressible payloads) while keeping outer-leaf
+	// pages on fast LZ4 block compression.
+	opts.ValueLog.Compression = ValueLogCompressionDict
+	if len(opts.ValueLog.CompressionAutotune.CandidateK) == 0 {
+		opts.ValueLog.CompressionAutotune.CandidateK = []int{16, 32}
+	}
 	if opts.LeafPageReadCacheEntries == 0 && strings.TrimSpace(os.Getenv(db.LeafPageReadCacheEntriesEnvKey)) == "" {
 		opts.LeafPageReadCacheEntries = defaultSemanticLeafPageReadCacheEntries
 	}

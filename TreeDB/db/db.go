@@ -226,6 +226,7 @@ type DB struct {
 	valueLogDictSetCurrentForClass func(context.Context, string, uint64) error
 	valueLogDictSetLeafPayloadMode func(context.Context, uint64, bool) error
 	valueLogDictPublishRewriteLeaf func(context.Context, []byte, string, bool) (uint64, error)
+	valueLogDictSampleCollector    atomic.Pointer[func([][]byte)]
 	systemDictCache                sync.Map
 	systemTemplateCache            sync.Map
 	systemMetaSegIDCache           sync.Map

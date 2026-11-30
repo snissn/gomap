@@ -150,7 +150,19 @@ func (a *cachingValueLogAppender) appendRecordsToLane(l *lane, records []valuelo
 	l.nativeRootAppendCalls.Add(1)
 	l.nativeRootAppendRecords.Add(uint64(len(records)))
 	l.nativeRootAppendBytes.Add(uint64(bytes))
-	ptrs, err := a.db.appendValueLogForRecords(l, records, journalDurabilityNone)
+	var (
+		ptrs []page.ValuePtr
+		err  error
+	)
+	if a.db.nativeBuildUseStagedDict.Load() && a.db.dictCurrentCached.Load() == 0 {
+		if stagedID, stagedBytes := a.db.loadStagedBootstrapDict(); stagedID != 0 && len(stagedBytes) > 0 {
+			ptrs, err = a.db.appendValueLogObserved(l, stagedID, stagedBytes, records, journalDurabilityNone, nil)
+		} else {
+			ptrs, err = a.db.appendValueLogForRecords(l, records, journalDurabilityNone)
+		}
+	} else {
+		ptrs, err = a.db.appendValueLogForRecords(l, records, journalDurabilityNone)
+	}
 	l.nativeRootAppendWallNs.Add(uint64(time.Since(start).Nanoseconds()))
 	if err != nil {
 		l.nativeRootAppendErrors.Add(1)

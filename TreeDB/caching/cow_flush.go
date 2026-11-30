@@ -716,7 +716,23 @@ func (db *DB) flushCOWFrozenCutWithColumnCompaction(syncFlush bool, publish *che
 				err = backenddb.NativeSemanticBuildRetryableRefusal{Cause: backenddb.ErrNativeSemanticUnsupported}
 			}
 		} else {
+			useStagedDict := false
+			if !sealedFallback && db.backendHasPendingStagedSystemOps() {
+				hasTyped := false
+				if obs, ok := captured.(backenddb.NativeSemanticTypedColumnGraphObserver); ok && obs.HasActiveTypedColumnGraph() {
+					hasTyped = true
+				}
+				if !hasTyped {
+					useStagedDict = true
+				}
+			}
+			if useStagedDict {
+				db.nativeBuildUseStagedDict.Store(true)
+			}
 			err = captured.PrepareBuild(group, cut.basis.snapshot, h.guard)
+			if useStagedDict {
+				db.nativeBuildUseStagedDict.Store(false)
+			}
 		}
 		if err != nil {
 			var refusal backenddb.NativeSemanticBuildRetryableRefusal

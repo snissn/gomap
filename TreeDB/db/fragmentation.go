@@ -708,6 +708,7 @@ func (c collectionRootFragmentation) into(out map[string]string) error {
 	if err := c.primaryPages.into(out, "treedb.collection_roots.primary"); err != nil {
 		return err
 	}
+	out["treedb.system.pages"] = fmt.Sprintf("%d", c.systemPages)
 	out["treedb.collection_roots.count"] = fmt.Sprintf("%d", c.roots)
 	out["treedb.collection_roots.leafref_roots"] = fmt.Sprintf("%d", c.leafRefRoots)
 	out["treedb.collection_roots.pager_roots"] = fmt.Sprintf("%d", c.pagerRoots)
