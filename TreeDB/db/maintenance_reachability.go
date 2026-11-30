@@ -58,6 +58,25 @@ type maintenanceReachabilityResult struct {
 	// expensive collector work, not merely selected collectors.
 	recordLengthLookups  uint64
 	leafFrameProjections uint64
+
+	// Scan work counters surfaced for retained value-log prune diagnostics.
+	recordsScanned      int64
+	valuePointerRecords int64
+	outerLeafRecords    int64
+	outerLeafBytes      int64
+	nestedValuePointers int64
+}
+
+// RetainedValueLogLiveIDScanStats summarizes the reachability work performed by
+// CollectRetainedValueLogLiveIDs so caching retained-prune diagnostics remain
+// accurate on the unified scan path.
+type RetainedValueLogLiveIDScanStats struct {
+	FromTracker         bool
+	Records             int64
+	ValuePointerRecords int64
+	OuterLeafRecords    int64
+	OuterLeafBytes      int64
+	NestedValuePointers int64
 }
 
 func maintenanceReachabilityRoots(ctx context.Context, snap *Snapshot, protectedRootIDs, protectedSystemRootIDs []uint64, projectValueLog, projectProtectedValueLog bool) ([]maintenanceRoot, int, error) {
@@ -266,14 +285,20 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 		leafScratch = make([]byte, 0, page.PageSize)
 	}
 
-	scanLeafValues := func(n node.Node, entry *memoEntry) error {
-		for i := uint16(0); i < n.Count(); i++ {
+	scanLeafValues := func(n node.Node, entry *memoEntry, isOuterLeaf bool) error {
+		count := n.Count()
+		result.recordsScanned += int64(count)
+		for i := uint16(0); i < count; i++ {
 			_, ptr, flags, err := n.GetLeafValueView(i)
 			if err != nil {
 				return err
 			}
 			if flags&node.FlagPointer == 0 || !page.IsValueLogFileID(ptr.FileID) {
 				continue
+			}
+			result.valuePointerRecords++
+			if isOuterLeaf {
+				result.nestedValuePointers++
 			}
 			if directValueLogProjection {
 				result.counters.PointerProjections++
@@ -398,7 +423,9 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 		if n.Type() != page.PageTypeLeaf {
 			return fmt.Errorf("maintenance reachability: invalid outer leaf page type %d for file=%d offset=%d", n.Type(), ptr.FileID, ptr.Offset)
 		}
-		if err := scanLeafValues(n, entry); err != nil {
+		result.outerLeafRecords++
+		result.outerLeafBytes += int64(len(data))
+		if err := scanLeafValues(n, entry, true); err != nil {
 			return err
 		}
 		return nil
@@ -530,7 +557,7 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 			}
 		case page.PageTypeLeaf:
 			if valueLogProjection {
-				if err := scanLeafValues(n, &entry); err != nil {
+				if err := scanLeafValues(n, &entry, false); err != nil {
 					return nil, err
 				}
 			}
@@ -692,23 +719,23 @@ func (db *DB) maintenanceReachabilityScan(ctx context.Context, snap *Snapshot, o
 // file IDs reachable from the backend's active roots (user, system, and
 // collection descriptors) plus any additional protected user/system roots
 // sampled by sampleProtectedRoots after acquiring the backend snapshot.
-func (db *DB) CollectRetainedValueLogLiveIDs(ctx context.Context, sampleProtectedRoots func() (protectedRootIDs, protectedSystemRootIDs []uint64)) (map[uint32]struct{}, error) {
+func (db *DB) CollectRetainedValueLogLiveIDs(ctx context.Context, sampleProtectedRoots func() (protectedRootIDs, protectedSystemRootIDs []uint64)) (map[uint32]struct{}, RetainedValueLogLiveIDScanStats, error) {
 	if db == nil {
-		return nil, ErrClosed
+		return nil, RetainedValueLogLiveIDScanStats{}, ErrClosed
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, RetainedValueLogLiveIDScanStats{}, err
 	}
-	scanOnce := func() (map[uint32]struct{}, error) {
+	scanOnce := func() (map[uint32]struct{}, RetainedValueLogLiveIDScanStats, error) {
 		snap := db.AcquireSnapshot()
 		if snap == nil {
-			return nil, ErrClosed
+			return nil, RetainedValueLogLiveIDScanStats{}, ErrClosed
 		}
 		if snap.idx == nil || snap.state == nil {
-			return nil, errors.Join(errors.New("missing db state"), snap.Close())
+			return nil, RetainedValueLogLiveIDScanStats{}, errors.Join(errors.New("missing db state"), snap.Close())
 		}
 		var protectedRootIDs, protectedSystemRootIDs []uint64
 		if sampleProtectedRoots != nil {
@@ -718,9 +745,9 @@ func (db *DB) CollectRetainedValueLogLiveIDs(ctx context.Context, sampleProtecte
 			seq, generation := db.currentValueLogRefView()
 			if refs, ok := db.valueLogRefTracker.referencedSetGeneration(seq, generation); ok {
 				if closeErr := snap.Close(); closeErr != nil {
-					return nil, closeErr
+					return nil, RetainedValueLogLiveIDScanStats{}, closeErr
 				}
-				return refs, nil
+				return refs, RetainedValueLogLiveIDScanStats{FromTracker: true}, nil
 			}
 		}
 		res, err := db.maintenanceReachabilityScan(ctx, snap, maintenanceReachabilityScanOptions{
@@ -732,10 +759,10 @@ func (db *DB) CollectRetainedValueLogLiveIDs(ctx context.Context, sampleProtecte
 		})
 		closeErr := snap.Close()
 		if err != nil {
-			return nil, errors.Join(err, closeErr)
+			return nil, RetainedValueLogLiveIDScanStats{}, errors.Join(err, closeErr)
 		}
 		if closeErr != nil {
-			return nil, closeErr
+			return nil, RetainedValueLogLiveIDScanStats{}, closeErr
 		}
 		live := make(map[uint32]struct{}, len(res.valueLogReferencedSegments)+len(res.leafFileIDs))
 		for id := range res.valueLogReferencedSegments {
@@ -744,17 +771,24 @@ func (db *DB) CollectRetainedValueLogLiveIDs(ctx context.Context, sampleProtecte
 		for id := range res.leafFileIDs {
 			live[page.ValueLogFileID(id)] = struct{}{}
 		}
-		return live, nil
+		stats := RetainedValueLogLiveIDScanStats{
+			Records:             res.recordsScanned,
+			ValuePointerRecords: res.valuePointerRecords,
+			OuterLeafRecords:    res.outerLeafRecords,
+			OuterLeafBytes:      res.outerLeafBytes,
+			NestedValuePointers: res.nestedValuePointers,
+		}
+		return live, stats, nil
 	}
-	live, err := scanOnce()
+	live, stats, err := scanOnce()
 	if err != nil && errors.Is(err, valuelog.ErrFileNotFound) {
 		if refreshErr := db.RefreshValueLogSet(); refreshErr != nil {
-			return nil, refreshErr
+			return nil, RetainedValueLogLiveIDScanStats{}, refreshErr
 		}
-		live, err = scanOnce()
+		live, stats, err = scanOnce()
 	}
 	if err != nil {
-		return nil, err
+		return nil, RetainedValueLogLiveIDScanStats{}, err
 	}
-	return live, nil
+	return live, stats, nil
 }

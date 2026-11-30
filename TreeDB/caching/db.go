@@ -6552,7 +6552,7 @@ func (db *DB) collectValueLogLiveIDsUntilWithContextAndTimeout(ctx context.Conte
 	// every leaf record and walking outer leaves twice.
 	if db.testRetainedPruneScanHook == nil {
 		if fastScanner, ok := db.backend.(interface {
-			CollectRetainedValueLogLiveIDs(context.Context, func() ([]uint64, []uint64)) (map[uint32]struct{}, error)
+			CollectRetainedValueLogLiveIDs(context.Context, func() ([]uint64, []uint64)) (map[uint32]struct{}, backenddb.RetainedValueLogLiveIDScanStats, error)
 		}); ok {
 			if db.foregroundWritesResumedSince(lastWrite) {
 				return nil, errForegroundWritesResumed
@@ -6577,12 +6577,19 @@ func (db *DB) collectValueLogLiveIDsUntilWithContextAndTimeout(ctx context.Conte
 				}
 				return protectedRootIDs, protectedSystemRootIDs
 			}
-			refs, err := fastScanner.CollectRetainedValueLogLiveIDs(ctx, sampleProtectedRoots)
+			refs, fastStats, err := fastScanner.CollectRetainedValueLogLiveIDs(ctx, sampleProtectedRoots)
 			if err != nil {
 				return nil, retainedPruneContextCause(ctx, err)
 			}
 			if db.foregroundWritesResumedSince(lastWrite) {
 				return nil, errForegroundWritesResumed
+			}
+			if scanStats != nil && !fastStats.FromTracker {
+				scanStats.Records += fastStats.Records
+				scanStats.ValuePointerRecords += fastStats.ValuePointerRecords
+				scanStats.OuterLeafRecords += fastStats.OuterLeafRecords
+				scanStats.OuterLeafBytes += fastStats.OuterLeafBytes
+				scanStats.NestedValuePointers += fastStats.NestedValuePointers
 			}
 			for id := range refs {
 				live[id] = struct{}{}

@@ -451,9 +451,12 @@ func TestCollectRetainedValueLogLiveIDs_IncludesValueLogLeafLogAndProtectedRoots
 		t.Fatal("expected at least one leaf_vlog file ID")
 	}
 
-	got, err := db.CollectRetainedValueLogLiveIDs(context.Background(), nil)
+	got, gotStats, err := db.CollectRetainedValueLogLiveIDs(context.Background(), nil)
 	if err != nil {
 		t.Fatalf("CollectRetainedValueLogLiveIDs: %v", err)
+	}
+	if gotStats.FromTracker || gotStats.Records == 0 || gotStats.ValuePointerRecords == 0 || gotStats.OuterLeafRecords == 0 || gotStats.OuterLeafBytes == 0 {
+		t.Fatalf("expected non-zero full-scan stats in outer-leaf mode, got %+v", gotStats)
 	}
 	if _, ok := got[ptr.FileID]; !ok {
 		t.Fatalf("missing value_vlog file ID %d in live set %v", ptr.FileID, got)
@@ -495,14 +498,14 @@ func TestCollectRetainedValueLogLiveIDs_IncludesValueLogLeafLogAndProtectedRoots
 	}
 	_ = b3.Close()
 
-	withoutProtected, err := db.CollectRetainedValueLogLiveIDs(context.Background(), nil)
+	withoutProtected, _, err := db.CollectRetainedValueLogLiveIDs(context.Background(), nil)
 	if err != nil {
 		t.Fatalf("CollectRetainedValueLogLiveIDs(withoutProtected): %v", err)
 	}
 	if _, ok := withoutProtected[detachedPtr.FileID]; ok {
 		t.Fatalf("expected deleted pointer file ID %d to be absent without protected root", detachedPtr.FileID)
 	}
-	withProtected, err := db.CollectRetainedValueLogLiveIDs(context.Background(), func() ([]uint64, []uint64) {
+	withProtected, _, err := db.CollectRetainedValueLogLiveIDs(context.Background(), func() ([]uint64, []uint64) {
 		return []uint64{detachedRoot}, nil
 	})
 	if err != nil {

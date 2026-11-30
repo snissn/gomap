@@ -644,3 +644,58 @@ func TestCollectValueLogLiveIDsUntil_UsesHookFallbackWhenInstalled(t *testing.T)
 		t.Fatalf("expected live set %v to contain file id %d", live, ptr.FileID)
 	}
 }
+
+func TestCollectValueLogLiveIDsUntil_PopulatesScanStatsOnUnifiedPath(t *testing.T) {
+	disableVlogGenerationLoop(t)
+	dir := t.TempDir()
+
+	backend, err := backenddb.Open(backenddb.Options{
+		Dir:                        dir,
+		DisableBackgroundPrune:     true,
+		IndexOuterLeavesInValueLog: true,
+		ValueLog:                   backenddb.ValueLogOptions{PointerThreshold: 1},
+	})
+	if err != nil {
+		t.Fatalf("backend open: %v", err)
+	}
+	db, err := Open(dir, backend, Options{
+		FlushThreshold:             256 << 20,
+		DisableWAL:                 true,
+		RelaxedSync:                true,
+		AllowUnsafe:                true,
+		MemtableShards:             1,
+		JournalLanes:               1,
+		IndexOuterLeavesInValueLog: true,
+		ValueLogPointerThreshold:   1,
+		ValueLogMaxSegmentBytes:    64 << 10,
+		ValueLogGenerationPolicy:   uint8(backenddb.ValueLogGenerationOff),
+	})
+	if err != nil {
+		_ = backend.Close()
+		t.Fatalf("Open: %v", err)
+	}
+	defer db.Close()
+	skipRetainedPrune(db)
+
+	val := bytes.Repeat([]byte("s"), 2<<10)
+	for i := 0; i < 64; i++ {
+		if err := db.Set([]byte(fmt.Sprintf("k-%03d", i)), val); err != nil {
+			t.Fatalf("Set: %v", err)
+		}
+	}
+	if err := db.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+
+	var stats valueLogLiveIDScanStats
+	live, err := db.collectValueLogLiveIDsUntilWithStats(0, &stats)
+	if err != nil {
+		t.Fatalf("collectValueLogLiveIDsUntilWithStats: %v", err)
+	}
+	if len(live) == 0 {
+		t.Fatal("expected non-empty live value-log IDs")
+	}
+	if stats.Records == 0 || stats.ValuePointerRecords == 0 || stats.OuterLeafRecords == 0 || stats.OuterLeafBytes == 0 || stats.NestedValuePointers == 0 {
+		t.Fatalf("expected populated unified scan stats, got %+v", stats)
+	}
+}
