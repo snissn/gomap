@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -1030,6 +1031,66 @@ func TestNativeBulkInsertLargeBatchSlotBoundUnderDurableCap(t *testing.T) {
 	releases[0]()
 	releases[0]()
 	rel := <-extraLarge
+	rel()
+	for _, r := range releases[1:] {
+		r()
+	}
+}
+
+func TestNativeBulkInsertHighIndexWorkCountSlotBound(t *testing.T) {
+	var nilCoord *collectionSchemaCoordinator
+	if got := nilCoord.bulkPreimageWorkCount(1000); got != 1000 {
+		t.Fatalf("nil coord bulkPreimageWorkCount(1000)=%d want 1000", got)
+	}
+	coord := &collectionSchemaCoordinator{
+		nativeBulkPreimageCap: nativeBulkPreimageMaxConcurrentDurable,
+	}
+	if got := coord.bulkPreimageWorkCount(0); got != 0 {
+		t.Fatalf("bulkPreimageWorkCount(0)=%d want 0", got)
+	}
+	if got := coord.bulkPreimageWorkCount(-5); got != -5 {
+		t.Fatalf("bulkPreimageWorkCount(-5)=%d want -5", got)
+	}
+	coord.secondaryIndexCount.Store(math.MaxInt32)
+	if got := coord.bulkPreimageWorkCount(math.MaxInt / 2); got != math.MaxInt {
+		t.Fatalf("bulkPreimageWorkCount(overflow)=%d want math.MaxInt", got)
+	}
+	// With 2 secondary indexes, a 1000-doc batch has 3000 entries (< 4000),
+	// so it keeps the full 16-slot durable cap.
+	coord.secondaryIndexCount.Store(2)
+	if got := coord.bulkPreimageWorkCount(1000); got != 3000 {
+		t.Fatalf("bulkPreimageWorkCount(1000, idx=2)=%d want 3000", got)
+	}
+	lowIdxReleases := make([]func(), 0, nativeBulkPreimageMaxConcurrent+1)
+	for i := 0; i < nativeBulkPreimageMaxConcurrent+1; i++ {
+		lowIdxReleases = append(lowIdxReleases, coord.acquireBulkPreimageSlotForCount(coord.bulkPreimageWorkCount(1000)))
+	}
+	for _, r := range lowIdxReleases {
+		r()
+	}
+
+	// With 8 secondary indexes, a 1000-doc batch has 9000 entries (>= 4000),
+	// so it is bounded to nativeBulkPreimageMaxConcurrent (8).
+	coord.secondaryIndexCount.Store(8)
+	if got := coord.bulkPreimageWorkCount(1000); got != 9000 {
+		t.Fatalf("bulkPreimageWorkCount(1000, idx=8)=%d want 9000", got)
+	}
+	releases := make([]func(), 0, nativeBulkPreimageMaxConcurrent)
+	for i := 0; i < nativeBulkPreimageMaxConcurrent; i++ {
+		releases = append(releases, coord.acquireBulkPreimageSlotForCount(coord.bulkPreimageWorkCount(1000)))
+	}
+	extra := make(chan func(), 1)
+	go func() {
+		extra <- coord.acquireBulkPreimageSlotForCount(coord.bulkPreimageWorkCount(1000))
+	}()
+	select {
+	case rel := <-extra:
+		rel()
+		t.Fatalf("high-index batch exceeded nativeBulkPreimageMaxConcurrent=%d", nativeBulkPreimageMaxConcurrent)
+	case <-time.After(15 * time.Millisecond):
+	}
+	releases[0]()
+	rel := <-extra
 	rel()
 	for _, r := range releases[1:] {
 		r()

@@ -93,6 +93,7 @@ func (m *CollectionManager) openNativeCollection(name string) (collection *Colle
 	if len(meta.VectorIndexes) != 0 {
 		coord.hasNativeVectorIndexes.Store(true)
 	}
+	coord.secondaryIndexCount.Store(int32(len(meta.Indexes)))
 	entry := &nativeOpenCacheEntry{
 		schema: weak.Make(state.schema),
 		meta:   *meta,
@@ -295,7 +296,7 @@ func (c *Collection) nativeInsertPreparedOnceWithJournalTrusted(ids, documents [
 		// queued writers neither hold vectorDDLMutationMu while waiting nor carry
 		// a stale pre-wait pressure observation across intervening commits.
 		coord := c.collectionSchemaCoordinator()
-		releaseSlot := coord.acquireBulkPreimageSlotForCount(len(ids))
+		releaseSlot := coord.acquireBulkPreimageSlotForCount(coord.bulkPreimageWorkCount(len(ids)))
 		defer releaseSlot()
 		var releasePrepWaiter func()
 		if coord != nil && c.nativeJSON != nil && c.nativeJSON.db != nil && c.nativeJSON.db.NativeCommandWALGroupCommitActive() {

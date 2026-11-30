@@ -888,5 +888,11 @@ func (c *Collection) nativeMutateIndexes(create *IndexDefinition, remove map[str
 	}
 	unlock := c.lockVectorIndexMutation()
 	defer unlock()
-	return c.nativeJSON.mutateIndexFamilies(c, c.name, create, remove, all, nil, "", nil)
+	meta, err := c.nativeJSON.mutateIndexFamilies(c, c.name, create, remove, all, nil, "", nil)
+	if meta != nil {
+		if coord := c.collectionSchemaCoordinator(); coord != nil {
+			coord.secondaryIndexCount.Store(int32(len(meta.Indexes)))
+		}
+	}
+	return meta, err
 }
