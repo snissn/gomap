@@ -296,3 +296,147 @@ func TestCOWBoundedDecoderCleanupPhaseYieldAndOversizedUnit(t *testing.T) {
 		t.Fatalf("oversized fresh quantum was retried: %v", err)
 	}
 }
+
+func TestCOWBoundedDecoderDictFastPathBudgetFallbackAndCleanup(t *testing.T) {
+	samples := make([][]byte, 16)
+	for i := range samples {
+		samples[i] = bytes.Repeat([]byte("fast-dict-same-receipt-accounting-payload"), 128)
+		samples[i][0] = byte(i)
+	}
+	def, err := buildBenchDict(419, samples)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest := sha256.Sum256(def)
+	id := binary.BigEndian.Uint64(digest[:8])
+
+	// 1) Roomy budget: fast decoder is admitted on the SAME receipt, decodes
+	// identically, closes cleanly on corrupt payload, and refunds all retained bytes.
+	budget, lease, base := cowBoundedTestOwner(t, 1<<20, 1<<20)
+	d, err := NewCOWBoundedDecoder(id, def, &def, 1<<20, 1<<20, 1<<20, lease, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.fast == nil || d.fastRetained == 0 {
+		t.Fatalf("expected fast dict decoder admitted on roomy budget: fast=%v retained=%d", d.fast != nil, d.fastRetained)
+	}
+	body, header, err := EncodeFrame(id, def, []Record{{RID: 1, Value: samples[0]}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, p, _ := cowTestRecord(t, body, true, 0)
+	shape, err := InspectCOWRecord(f, p, cowTestLimits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cowTestRead(t, f, p, shape, d.Decode); !bytes.Equal(got, samples[0]) {
+		t.Fatal("fast dict decode mismatch")
+	}
+	// Corrupt payload must fail, close decoder, and refund fastRetained + bounded retained.
+	if _, err := d.Decode(header, []byte{0x01, 0x02, 0x03}, make([]byte, len(samples[0]))); err == nil {
+		t.Fatal("corrupt payload accepted by fast dict decoder")
+	}
+	if !d.Closed() || d.fast != nil || d.fastRetained != 0 || d.work.retained != 0 {
+		t.Fatalf("corrupt decode did not cleanly refund: closed=%v fast=%v fastRetained=%d retained=%d",
+			d.Closed(), d.fast != nil, d.fastRetained, d.work.retained)
+	}
+	if got := budget.Stats().ExternalBytes; got < base {
+		t.Fatalf("caller base prematurely refunded: %d < %d", got, base)
+	}
+
+	// 2) Tight budget: bounded decoder fits, fast decoder does not -> constructor
+	// deterministically refuses with ErrCOWCapacity and refunds all retained bytes.
+	budget2, lease2, base2 := cowBoundedTestOwner(t, 1<<20, 1<<20)
+	stats := budget2.Stats()
+	headroom := budget2.Limits().MaxInFlightBytes - stats.ReservedBytes
+	// Leave enough room for bounded control+dict (~160 KiB) but less than bounded + fastCharge (~420 KiB).
+	const keepHeadroom = 200 << 10
+	if headroom > keepHeadroom {
+		blocker, err := budget2.AcquireExternal(headroom - keepHeadroom)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer blocker.Close()
+	}
+	d2, err := NewCOWBoundedDecoder(id, def, &def, 1<<20, 1<<20, 1<<20, lease2, base2)
+	if d2 != nil || !errors.Is(err, memtable.ErrCOWCapacity) {
+		t.Fatalf("tight-budget constructor: d=%v err=%v, want ErrCOWCapacity", d2 != nil, err)
+	}
+}
+
+func TestCOWBoundedDecoderDictFastPathRejectsOverlap(t *testing.T) {
+	samples := make([][]byte, 16)
+	for i := range samples {
+		samples[i] = bytes.Repeat([]byte("overlap-guard-dict-payload-with-extra-width"), 128)
+		samples[i][0] = byte(i)
+	}
+	def, err := buildBenchDict(521, samples)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest := sha256.Sum256(def)
+	id := binary.BigEndian.Uint64(digest[:8])
+	_, lease, base := cowBoundedTestOwner(t, 1<<20, 1<<20)
+	d, err := NewCOWBoundedDecoder(id, def, &def, 1<<20, 1<<20, 1<<20, lease, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	body, header, err := EncodeFrame(id, def, []Record{{RID: 1, Value: samples[0]}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, _, payload, err := DecodeFrame(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Shared backing buffer where payload and dst overlap.
+	buf := make([]byte, max(len(payload), len(samples[0])))
+	copy(buf, payload)
+	if _, err := d.Decode(header, buf[:len(payload)], buf[:len(samples[0])]); err == nil {
+		t.Fatal("overlapping payload/dst accepted")
+	}
+}
+
+func TestDictCodecCacheLockFreeSnapshotAndEviction(t *testing.T) {
+	samplesA := make([][]byte, 16)
+	samplesB := make([][]byte, 16)
+	for i := range samplesA {
+		samplesA[i] = bytes.Repeat([]byte("dict-snapshot-alpha-payload-with-extra-width"), 128)
+		samplesA[i][0] = byte(i)
+		samplesB[i] = bytes.Repeat([]byte("dict-snapshot-beta-payload-with-extra-width"), 128)
+		samplesB[i][0] = byte(i)
+	}
+	dictA, err := buildBenchDict(601, samplesA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dictB, err := buildBenchDict(602, samplesB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const idA, idB = 900001, 900002
+	t.Cleanup(func() { EvictDictCodecs([]uint64{idA, idB}) })
+
+	eA := getDictCodecs(idA, dictA)
+	eB := getDictCodecs(idB, dictB)
+	if eA == nil || eB == nil {
+		t.Fatalf("getDictCodecs returned nil: eA=%v eB=%v", eA != nil, eB != nil)
+	}
+	// Both distinct dictIDs must remain simultaneously present in lock-free snapshot.
+	snap := dictCodecsSnap.Load()
+	if snap == nil || snap.byID[idA] != eA || snap.byID[idB] != eB {
+		t.Fatalf("snapshot missing concurrent dict entries: snap=%v", snap != nil)
+	}
+	if gotA := getCachedDictDecoder(idA); gotA != eA {
+		t.Fatalf("getCachedDictDecoder(idA) mismatch")
+	}
+	if gotB := getCachedDictDecoder(idB); gotB != eB {
+		t.Fatalf("getCachedDictDecoder(idB) mismatch")
+	}
+	EvictDictCodecs([]uint64{idA})
+	snapAfter := dictCodecsSnap.Load()
+	if snapAfter == nil || snapAfter.byID[idA] != nil || snapAfter.byID[idB] != eB {
+		t.Fatalf("EvictDictCodecs did not update snapshot cleanly")
+	}
+}

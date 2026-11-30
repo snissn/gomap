@@ -19,13 +19,45 @@ import (
 // input and raw buffers) and the immutable dictionary until after Close returns.
 // Neither this adapter nor the library closes that receipt or dictionary owner.
 // Generic COWDecoder and its conservative generic retention envelope are unchanged.
+// zstdAliasDetachFrame is a minimal valid 1-block compressed Zstd frame
+// (btype=2, nSeqs=1, 24 raw bytes) decoded into COWBoundedDecoder.fastDetach
+// after DecodeAll so internal decoder fields (block.data, b.dst,
+// hist.decoders.out, hist.decoders.literals) never retain aliases to caller
+// payload or dst slices.
+var zstdAliasDetachFrame = [24]byte{
+	0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x00, 0x7d, 0x00,
+	0x00, 0x40, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66,
+	0x67, 0x68, 0x01, 0x54, 0x08, 0x03, 0x0d, 0x0b,
+}
+
+// Conservative retention allowance for a concurrency-1 fast zstd.Decoder:
+// covers decoder control structs, parsed dictionary Huffman/FSE tables, and
+// worst-case retained 128 KiB block.dst + 128 KiB block.literalBuf buffers
+// with Go allocator size-class rounding (in addition to the separately charged
+// dictionary copy).
+const cowFastDecoderFixedRetentionBytes = 512 << 10
+
 type COWBoundedDecoder struct {
 	mu                           sync.Mutex
 	decoder                      *zstd.Decoder
+	fast                         *zstd.Decoder
+	fastRetained                 uint64
+	fastDetach                   [24]byte
 	work                         cowDecoderWork
 	dictionary                   zstd.BorrowedDictionary
 	producerID, rawCap, inputCap uint64
 	closed                       bool
+}
+
+func slicesOverlap(a, b []byte) bool {
+	if len(a) == 0 || len(b) == 0 {
+		return false
+	}
+	aStart := uintptr(unsafe.Pointer(unsafe.SliceData(a)))
+	bStart := uintptr(unsafe.Pointer(unsafe.SliceData(b)))
+	aEnd := aStart + uintptr(len(a))
+	bEnd := bStart + uintptr(len(b))
+	return aStart < bEnd && bStart < aEnd
 }
 
 type cowDecoderReceipt interface {
@@ -208,6 +240,29 @@ func NewCOWBoundedDecoder(producerID uint64, definition []byte, dictionaryOwner 
 			err = d.reset(nil, nil, nil)
 		}
 	}
+	if err == nil && producerID != 0 && windowCap >= 1024 {
+		fastCharge := retainedalloc.AllocationCharge(uint64(len(definition))) + cowFastDecoderFixedRetentionBytes
+		if !d.work.Retain(fastCharge) {
+			err = d.work.err
+			if err == nil {
+				err = ErrCOWReadCapacity
+			}
+		} else {
+			maxMem := max(rawCap, windowCap, 1024)
+			if fastDec, fastErr := zstd.NewReader(nil,
+				zstd.WithDecoderConcurrency(1),
+				zstd.WithDecodeAllCapLimit(true),
+				zstd.WithDecoderMaxWindow(windowCap),
+				zstd.WithDecoderMaxMemory(maxMem),
+				zstd.WithDecoderDicts(d.dictionary.Data),
+			); fastErr == nil {
+				d.fast = fastDec
+				d.fastRetained = fastCharge
+			} else {
+				d.work.Release(fastCharge)
+			}
+		}
+	}
 	if err != nil {
 		d.Close()
 		return nil, err
@@ -289,6 +344,22 @@ func (d *COWBoundedDecoder) Decode(frame FrameHeader, payload, dst []byte) ([]by
 	}
 	need := len(dst)
 	dst = dst[:need:need]
+	if d.fast != nil && !slicesOverlap(dst, payload) && !slicesOverlap(dst, d.dictionary.Data) {
+		out, err := d.fast.DecodeAll(payload, dst[:0:need])
+		if err == nil && (len(out) != need || (need > 0 && unsafe.SliceData(out) != unsafe.SliceData(dst))) {
+			err = ErrCorrupt
+		}
+		if err != nil {
+			d.closeLocked()
+			return nil, err
+		}
+		// Detach internal decoder slice aliases to caller payload/dst before returning.
+		if _, detachErr := d.fast.DecodeAll(zstdAliasDetachFrame[:], d.fastDetach[:0]); detachErr != nil {
+			d.closeLocked()
+			return nil, detachErr
+		}
+		return out, nil
+	}
 	d.work.beginOperation()
 	err := d.reset(payload, dst, nil)
 	if err == nil {
@@ -311,6 +382,15 @@ func (d *COWBoundedDecoder) Decode(frame FrameHeader, payload, dst []byte) ([]by
 	return out, nil
 }
 func (d *COWBoundedDecoder) closeLocked() {
+	if d.fast != nil {
+		d.fast.Close()
+		d.fast = nil
+	}
+	if d.fastRetained > 0 {
+		retained := d.fastRetained
+		d.fastRetained = 0
+		d.work.Release(retained)
+	}
 	if d.decoder != nil {
 		// Error/refusal never prevents finite, charged cleanup. No Retain occurs
 		// in CloseStep; releases follow engine alias detachment phase by phase.
