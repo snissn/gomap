@@ -147,6 +147,9 @@ func prepareNativeBulkInsertPreimage(m *NativeJSONManager, name string, ids, doc
 	if allocator == nil || !nativeBulkInsertEligibleMeta(m.db, meta) {
 		return nil, nil
 	}
+	if coord := collectionSchemaCoordinatorForDBCollection(m.db, name); coord != nil {
+		coord.secondaryIndexCount.Store(int32(len(meta.Indexes)))
+	}
 	m.db.CollectValueLogDictSamples(documents)
 
 	// Validate inputs before admitting buffers.
@@ -1027,7 +1030,7 @@ func (m *NativeJSONManager) insertBulkBatch(name string, ids, documents [][]byte
 }
 
 func (m *NativeJSONManager) insertBulkBatchOnce(coord *collectionSchemaCoordinator, name string, ids, documents [][]byte, allowBulkPreimage bool) (retry, capacityRetry bool, err error) {
-	releaseSlot := coord.acquireBulkPreimageSlotForCount(len(ids))
+	releaseSlot := coord.acquireBulkPreimageSlotForCount(coord.bulkPreimageWorkCount(len(ids)))
 	defer releaseSlot()
 	var releasePrepWaiter func()
 	if coord != nil && m.db != nil && m.db.NativeCommandWALGroupCommitActive() {

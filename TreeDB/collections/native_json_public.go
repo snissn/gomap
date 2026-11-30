@@ -197,9 +197,15 @@ func (m *NativeJSONManager) createCollectionWithStatus(meta CollectionMeta, appl
 			err = commitAmbiguousError("native collection create completion", err)
 		}
 		if result.LogicalInstalled {
+			if coord := collectionSchemaCoordinatorForDBCollection(m.db, normalized.Name); coord != nil {
+				coord.secondaryIndexCount.Store(int32(len(normalized.Indexes)))
+			}
 			return normalized.copy(), alreadyExisted, err
 		}
 		return nil, false, err
+	}
+	if coord := collectionSchemaCoordinatorForDBCollection(m.db, normalized.Name); coord != nil {
+		coord.secondaryIndexCount.Store(int32(len(normalized.Indexes)))
 	}
 	return normalized.copy(), alreadyExisted, nil
 }

@@ -3,6 +3,7 @@ package collections
 import (
 	"context"
 	"errors"
+	"math"
 	"sync"
 	"sync/atomic"
 
@@ -54,6 +55,7 @@ type collectionSchemaCoordinator struct {
 	nativeVectorAdmissionMu                sync.RWMutex
 	nativeVectorBaseline                   atomic.Pointer[uint64]
 	hasNativeVectorIndexes                 atomic.Bool
+	secondaryIndexCount                    atomic.Int32
 	partitionLiveMu                        sync.RWMutex
 	partitionLiveCarriers                  map[string]*columnGraphPartitionLiveCarrier
 	partitionLiveReplayFinalizerRegistered bool
@@ -84,17 +86,39 @@ const (
 	nativeLargeBulkPreimageMinDocs         = 4000
 )
 
+// bulkPreimageWorkCount scales a bulk insert batch's document count by the
+// collection's known secondary index count (docCount * (1 + secondaryIndexes))
+// so high-index medium batches (e.g. 1000 docs x 8..32 indexes) are bounded
+// just like multi-thousand-doc batches and do not spike COW in-flight bytes
+// into capacity-refusal fallback at high producer counts.
+func (coord *collectionSchemaCoordinator) bulkPreimageWorkCount(docCount int) int {
+	if coord == nil || docCount <= 0 {
+		return docCount
+	}
+	idxCount := int(coord.secondaryIndexCount.Load())
+	if idxCount <= 0 {
+		return docCount
+	}
+	if idxCount >= math.MaxInt {
+		return math.MaxInt
+	}
+	if docCount > math.MaxInt/(1+idxCount) {
+		return math.MaxInt
+	}
+	return docCount * (1 + idxCount)
+}
+
 // acquireBulkPreimageSlotForCount bounds concurrent off-gate bulk insert
 // preimages per collection. Under durable group commit, small batches (<4000
-// docs) may use up to nativeBulkPreimageMaxConcurrentDurable slots to feed
-// high producer counts, while multi-thousand-doc batches stay bounded to
-// nativeBulkPreimageMaxConcurrent so concurrent large multi-index preimages do
-// not spike COW in-flight bytes into capacity-refusal fallback.
-func (coord *collectionSchemaCoordinator) acquireBulkPreimageSlotForCount(docCount int) func() {
+// total doc+index entries) may use up to nativeBulkPreimageMaxConcurrentDurable
+// slots to feed high producer counts, while larger batches stay bounded to
+// nativeBulkPreimageMaxConcurrent so concurrent large or high-index preimages
+// do not spike COW in-flight bytes into capacity-refusal fallback.
+func (coord *collectionSchemaCoordinator) acquireBulkPreimageSlotForCount(workCount int) func() {
 	if coord == nil {
 		return func() {}
 	}
-	if docCount >= nativeLargeBulkPreimageMinDocs && coord.nativeBulkPreimageCap > nativeBulkPreimageMaxConcurrent {
+	if workCount >= nativeLargeBulkPreimageMinDocs && coord.nativeBulkPreimageCap > nativeBulkPreimageMaxConcurrent {
 		coord.nativeLargeBulkPreimageOnce.Do(func() {
 			tokens := make(chan struct{}, nativeBulkPreimageMaxConcurrent)
 			for range nativeBulkPreimageMaxConcurrent {
