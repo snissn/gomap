@@ -2,6 +2,7 @@ package memtable
 
 import (
 	"math/bits"
+	"sync/atomic"
 	"unsafe"
 
 	btree "github.com/snissn/gomap/TreeDB/internal/cowbtree"
@@ -32,6 +33,133 @@ type cowBulkRun struct {
 	maxKey  string
 	entries []cowDeltaEntry
 	tier    uint8
+}
+
+// COWPrebuiltBulk holds an off-gate pre-encoded sorted non-delete bulk run
+// ready to be adopted in O(1) by COWWriter.prepare without allocating arenas
+// or copying payloads inside the serialized writer lock.
+type COWPrebuiltBulk struct {
+	entries       []cowDeltaEntry
+	minKey        string
+	maxKey        string
+	payloadCharge uint64
+	sliceCharge   uint64
+	logicalDelta  cowLogicalDelta
+	consumed      atomic.Bool
+}
+
+// MeasureCOWPrebuiltBulk validates that entries is eligible for bulk-run
+// prebuilding and returns the exact payload and slice allocation charges.
+func MeasureCOWPrebuiltBulk(entries []COWMutation) (payloadCharge, sliceCharge uint64, ok bool) {
+	if len(entries) < cowBulkMinBatchEntries || !cowEntriesStrictlySortedNonDelete(entries) {
+		return 0, 0, false
+	}
+	var perKeyAdmitted, perValAdmitted, totalKeyBytes, totalValBytes uint64
+	add := func(dst *uint64, n uint64) bool { v, ok := cowAdd(*dst, n); *dst = v; return ok }
+	for _, e := range entries {
+		valueSize, vok := cowValueSize(len(e.Value))
+		if !vok {
+			return 0, 0, false
+		}
+		kLen := uint64(len(e.Key))
+		if !add(&totalKeyBytes, kLen) || !add(&perKeyAdmitted, cowAllocation(kLen)) {
+			return 0, 0, false
+		}
+		if _, isConst := cowIsEmptyConstantValue(e); !isConst {
+			vLen := uint64(valueSize)
+			if !add(&totalValBytes, vLen) || !add(&perValAdmitted, cowAllocation(vLen)) {
+				return 0, 0, false
+			}
+		}
+	}
+	keyPayload := perKeyAdmitted
+	valPayload := perValAdmitted
+	if bytesToStringZeroCopy {
+		if totalValBytes > 0 {
+			if vc := cowAllocation(totalValBytes); vc < valPayload {
+				valPayload = vc
+			}
+		}
+		if totalKeyBytes > 0 {
+			if kc := cowAllocation(totalKeyBytes); kc < keyPayload {
+				keyPayload = kc
+			}
+		}
+	}
+	payload, pok := cowAdd(keyPayload, valPayload)
+	if !pok {
+		return 0, 0, false
+	}
+	return payload, cowDeltaCharge(len(entries)), true
+}
+
+// BuildCOWPrebuiltBulk encodes entries into immutable arenas off-gate so
+// COWWriter.prepare can adopt the sorted run without per-entry copies under
+// the writer lock. Callers must first admit payloadCharge + sliceCharge from
+// MeasureCOWPrebuiltBulk.
+func BuildCOWPrebuiltBulk(entries []COWMutation, payloadCharge uint64) *COWPrebuiltBulk {
+	if len(entries) == 0 {
+		return nil
+	}
+	var totalKeyBytes, totalValBytes, perValAdmitted, perKeyAdmitted uint64
+	for _, e := range entries {
+		kLen := uint64(len(e.Key))
+		totalKeyBytes += kLen
+		perKeyAdmitted += cowAllocation(kLen)
+		if _, isConst := cowIsEmptyConstantValue(e); !isConst {
+			vSize := uint64(cowValueMetadataBytes + len(e.Value))
+			totalValBytes += vSize
+			perValAdmitted += cowAllocation(vSize)
+		}
+	}
+	var valArena, keyArena []byte
+	if bytesToStringZeroCopy {
+		valSide := perValAdmitted
+		if totalValBytes > 0 {
+			valCharge := cowAllocation(totalValBytes)
+			if valCharge <= perValAdmitted && valCharge <= payloadCharge {
+				valArena = make([]byte, totalValBytes)
+				valSide = valCharge
+			}
+		}
+		if totalKeyBytes > 0 && valSide < payloadCharge {
+			keyCharge := cowAllocation(totalKeyBytes)
+			if keyCharge <= perKeyAdmitted && keyCharge <= payloadCharge-valSide {
+				keyArena = make([]byte, totalKeyBytes)
+			}
+		}
+	}
+	valOff := 0
+	keyOff := 0
+	runEntries := make([]cowDeltaEntry, len(entries))
+	var logicalDelta cowLogicalDelta
+	for i, e := range entries {
+		var ownedKey string
+		if keyArena != nil && len(e.Key) > 0 {
+			dst := keyArena[keyOff : keyOff+len(e.Key)]
+			copy(dst, e.Key)
+			keyOff += len(e.Key)
+			ownedKey = bytesToStringNoCopy(dst)
+		} else {
+			ownedKey = string(e.Key)
+		}
+		var val cowValue
+		if valArena != nil {
+			val, valOff = cowEncodeValueInto(valArena, valOff, e)
+		} else {
+			val = cowEncodeValue(e)
+		}
+		runEntries[i] = cowDeltaEntry{key: ownedKey, value: val}
+		logicalDelta.replace(len(e.Key), val, "")
+	}
+	return &COWPrebuiltBulk{
+		entries:       runEntries,
+		minKey:        runEntries[0].key,
+		maxKey:        runEntries[len(runEntries)-1].key,
+		payloadCharge: payloadCharge,
+		sliceCharge:   cowDeltaCharge(len(entries)),
+		logicalDelta:  logicalDelta,
+	}
 }
 
 type cowBulkRuns struct {
@@ -188,37 +316,43 @@ func cowBulkBuildAppend(
 	plan cowBulkAppendPlan,
 	admittedPayload uint64,
 	knownBrandNewKeys bool,
+	prebuilt *COWPrebuiltBulk,
 ) (*cowBulkRuns, int, cowLogicalDelta, uint64) {
-	var totalKeyBytes, totalValBytes, perValAdmitted, perKeyAdmitted uint64
-	for _, e := range entries {
-		kLen := uint64(len(e.Key))
-		totalKeyBytes += kLen
-		perKeyAdmitted += cowAllocation(kLen)
-		if _, isConst := cowIsEmptyConstantValue(e); !isConst {
-			vSize := uint64(cowValueMetadataBytes + len(e.Value))
-			totalValBytes += vSize
-			perValAdmitted += cowAllocation(vSize)
-		}
+	if prebuilt != nil && (len(prebuilt.entries) != len(entries) || !prebuilt.consumed.CompareAndSwap(false, true)) {
+		prebuilt = nil
 	}
 	var valArena, keyArena []byte
-	if bytesToStringZeroCopy {
-		valSide := perValAdmitted
-		if totalValBytes > 0 {
-			valCharge := cowAllocation(totalValBytes)
-			if valCharge <= perValAdmitted && valCharge <= admittedPayload {
-				valArena = make([]byte, totalValBytes)
-				valSide = valCharge
+	valOff := 0
+	keyOff := 0
+	if prebuilt == nil {
+		var totalKeyBytes, totalValBytes, perValAdmitted, perKeyAdmitted uint64
+		for _, e := range entries {
+			kLen := uint64(len(e.Key))
+			totalKeyBytes += kLen
+			perKeyAdmitted += cowAllocation(kLen)
+			if _, isConst := cowIsEmptyConstantValue(e); !isConst {
+				vSize := uint64(cowValueMetadataBytes + len(e.Value))
+				totalValBytes += vSize
+				perValAdmitted += cowAllocation(vSize)
 			}
 		}
-		if totalKeyBytes > 0 && valSide < admittedPayload {
-			keyCharge := cowAllocation(totalKeyBytes)
-			if keyCharge <= perKeyAdmitted && keyCharge <= admittedPayload-valSide {
-				keyArena = make([]byte, totalKeyBytes)
+		if bytesToStringZeroCopy {
+			valSide := perValAdmitted
+			if totalValBytes > 0 {
+				valCharge := cowAllocation(totalValBytes)
+				if valCharge <= perValAdmitted && valCharge <= admittedPayload {
+					valArena = make([]byte, totalValBytes)
+					valSide = valCharge
+				}
+			}
+			if totalKeyBytes > 0 && valSide < admittedPayload {
+				keyCharge := cowAllocation(totalKeyBytes)
+				if keyCharge <= perKeyAdmitted && keyCharge <= admittedPayload-valSide {
+					keyArena = make([]byte, totalKeyBytes)
+				}
 			}
 		}
 	}
-	valOff := 0
-	keyOff := 0
 	encodeEntry := func(e COWMutation) cowDeltaEntry {
 		var ownedKey string
 		if keyArena != nil && len(e.Key) > 0 {
@@ -294,21 +428,43 @@ func cowBulkBuildAppend(
 	var builtRun cowBulkRun
 
 	if !plan.compact {
-		runEntries := make([]cowDeltaEntry, len(entries))
-		for i, e := range entries {
-			de := encodeEntry(e)
-			runEntries[i] = de
-			prev := lookupOlderPrev(e.Key)
-			if prev == "" {
-				added++
+		if prebuilt != nil {
+			if disjointStrictlyGreater {
+				added = len(prebuilt.entries)
+				logicalDelta = prebuilt.logicalDelta
+			} else {
+				for i, e := range entries {
+					de := prebuilt.entries[i]
+					prev := lookupOlderPrev(e.Key)
+					if prev == "" {
+						added++
+					}
+					logicalDelta.replace(len(e.Key), de.value, prev)
+				}
 			}
-			logicalDelta.replace(len(e.Key), de.value, prev)
-		}
-		builtRun = cowBulkRun{
-			minKey:  runEntries[0].key,
-			maxKey:  runEntries[len(runEntries)-1].key,
-			entries: runEntries,
-			tier:    plan.outTier,
+			builtRun = cowBulkRun{
+				minKey:  prebuilt.minKey,
+				maxKey:  prebuilt.maxKey,
+				entries: prebuilt.entries,
+				tier:    plan.outTier,
+			}
+		} else {
+			runEntries := make([]cowDeltaEntry, len(entries))
+			for i, e := range entries {
+				de := encodeEntry(e)
+				runEntries[i] = de
+				prev := lookupOlderPrev(e.Key)
+				if prev == "" {
+					added++
+				}
+				logicalDelta.replace(len(e.Key), de.value, prev)
+			}
+			builtRun = cowBulkRun{
+				minKey:  runEntries[0].key,
+				maxKey:  runEntries[len(runEntries)-1].key,
+				entries: runEntries,
+				tier:    plan.outTier,
+			}
 		}
 	} else {
 		// K-way merge oldRuns[plan.mergeStart:] + entries (newest) into one
@@ -376,7 +532,12 @@ func cowBulkBuildAppend(
 
 			if useNew {
 				raw := entries[newIdx]
-				de := encodeEntry(raw)
+				var de cowDeltaEntry
+				if prebuilt != nil {
+					de = prebuilt.entries[newIdx]
+				} else {
+					de = encodeEntry(raw)
+				}
 				var prev cowValue
 				if bestRun >= 0 {
 					prev = bestVal

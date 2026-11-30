@@ -371,8 +371,9 @@ func TestNativeBulkInsertCapacityDrainRunsOutsideVectorGate(t *testing.T) {
 	if !vectorUnlockedInHook {
 		t.Fatal("PrepareNativeProducer capacity drain ran while vectorDDLMutationMu (unlockVector) was still held")
 	}
-	if slotCountInHook != nativeBulkPreimageMaxConcurrent {
-		t.Fatalf("bulk preimage slot was still held during PrepareNativeProducer drain: available=%d want %d", slotCountInHook, nativeBulkPreimageMaxConcurrent)
+	wantSlots := cap(coord.nativeBulkPreimageTokens)
+	if slotCountInHook != wantSlots {
+		t.Fatalf("bulk preimage slot was still held during PrepareNativeProducer drain: available=%d want %d", slotCountInHook, wantSlots)
 	}
 	for _, idx := range []int{0, 100, 199} {
 		got, err := col.Get(ids[idx])

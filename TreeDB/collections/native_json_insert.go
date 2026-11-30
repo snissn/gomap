@@ -264,6 +264,7 @@ type nativeJSONDomainChange struct {
 type nativeJSONPrimaryChange struct {
 	collection        *nativeCollectionState
 	entries           []memtable.COWMutation
+	prebuiltPrimary   *memtable.COWPrebuiltBulk
 	primaryPolicy     backenddb.OrderedRootStoragePolicy
 	additional        []nativeJSONDomainChange
 	typed             *nativeTypedDelta
@@ -307,7 +308,7 @@ func prepareNativeJSONPrimaries(base *nativeEngineVersion, changes []nativeJSONP
 // additional domains, no typed delta). It allocates no OwnedMapBuilders,
 // avoids deferred builder sealing, skips redundant base.collections lookups
 // when verifiedInBase is true, and returns the replacement directly.
-func prepareNativeSinglePrimaryUpdate(base *nativeEngineVersion, c *nativeCollectionState, entries []memtable.COWMutation, primaryPolicy backenddb.OrderedRootStoragePolicy, verifiedInBase, reportProjection bool) (*nativeEngineVersion, *nativeCollectionState, error) {
+func prepareNativeSinglePrimaryUpdate(base *nativeEngineVersion, c *nativeCollectionState, entries []memtable.COWMutation, primaryPolicy backenddb.OrderedRootStoragePolicy, verifiedInBase, reportProjection, knownBrandNewKeys bool, prebuiltBulk *memtable.COWPrebuiltBulk) (*nativeEngineVersion, *nativeCollectionState, error) {
 	if base == nil || base.inventory != nil {
 		return nil, nil, backenddb.ErrNativeSemanticUnsupported
 	}
@@ -363,7 +364,7 @@ func prepareNativeSinglePrimaryUpdate(base *nativeEngineVersion, c *nativeCollec
 		policy = old.storagePolicy
 		interpretation = old.interpretation
 	}
-	domain, err := prepareNativeDomainUpdateObservedWithAdmit(old, "primary", root, interpretation, policy, entries, allocator, admit, reportProjection, false)
+	domain, err := prepareNativeDomainUpdateObservedWithAdmit(old, "primary", root, interpretation, policy, entries, allocator, admit, reportProjection, knownBrandNewKeys, prebuiltBulk)
 	if domain != nil {
 		p.ownedDomains = append(p.ownedDomains, domain)
 	}
@@ -424,7 +425,7 @@ func prepareNativeCollectionChanges(base *nativeEngineVersion, changes []nativeJ
 		return nil, backenddb.ErrNativeSemanticUnsupported
 	}
 	if len(changes) == 1 && len(changes[0].additional) == 0 && changes[0].typed == nil {
-		next, _, err := prepareNativeSinglePrimaryUpdate(base, changes[0].collection, changes[0].entries, changes[0].primaryPolicy, false, reportProjection)
+		next, _, err := prepareNativeSinglePrimaryUpdate(base, changes[0].collection, changes[0].entries, changes[0].primaryPolicy, false, reportProjection, changes[0].knownBrandNewKeys, changes[0].prebuiltPrimary)
 		return next, err
 	}
 	domainCount := len(changes)
@@ -678,8 +679,12 @@ func prepareNativeCollectionChanges(base *nativeEngineVersion, changes []nativeJ
 					}
 					in := &inputs[idx]
 					knownBrandNew := change.knownBrandNewKeys && (in.name == "primary" || in.name == "index_state" || strings.HasPrefix(in.name, "index/"))
+					var prebuilt *memtable.COWPrebuiltBulk
+					if in.name == "primary" {
+						prebuilt = change.prebuiltPrimary
+					}
 					preparedDomains[idx], preparedErrs[idx] = prepareNativeDomainUpdateObservedWithAdmit(
-						in.old, in.name, in.root, in.interpretation, in.policy, in.rows, allocator, admit, reportProjection, knownBrandNew,
+						in.old, in.name, in.root, in.interpretation, in.policy, in.rows, allocator, admit, reportProjection, knownBrandNew, prebuilt,
 					)
 				}
 			}
@@ -723,7 +728,11 @@ func prepareNativeCollectionChanges(base *nativeEngineVersion, changes []nativeJ
 				domain = preparedDomains[i]
 			} else {
 				knownBrandNew := change.knownBrandNewKeys && (name == "primary" || name == "index_state" || strings.HasPrefix(name, "index/"))
-				domain, err = prepareNativeDomainUpdateObservedWithAdmit(in.old, name, in.root, in.interpretation, in.policy, in.rows, allocator, admit, reportProjection, knownBrandNew)
+				var prebuilt *memtable.COWPrebuiltBulk
+				if name == "primary" {
+					prebuilt = change.prebuiltPrimary
+				}
+				domain, err = prepareNativeDomainUpdateObservedWithAdmit(in.old, name, in.root, in.interpretation, in.policy, in.rows, allocator, admit, reportProjection, knownBrandNew, prebuilt)
 				if domain != nil {
 					p.ownedDomains = append(p.ownedDomains, domain)
 				}
