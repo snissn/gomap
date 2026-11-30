@@ -429,7 +429,7 @@ hitting **`711,103 docs/s`** at `idx=0`) and settled (`1.08x–1.91x`) load. In
 `relaxed`, TreeDB wins `idx=1..16` foreground (`1.45x–2.23x`) and `idx=1..8`
 settled (`1.20x–1.48x`); in `durable`, TreeDB wins `idx=2..16` foreground
 (`1.51x–2.30x`) and `idx=0..8` settled (`1.05x–1.58x`). Across all tested `1MM`
-points, TreeDB uses **`0.43x–0.66x`** MongoDB logical `dbStats.totalSize`
+points, TreeDB uses **`0.43x–0.66x`** MongoDB allocated `dbStats.totalSize`
 (`161.30–497.79 MiB` vs. `345.43–892.80 MiB`) and **`0.26x–0.47x`** MongoDB
 physical `du` (`150.26–497.55 MiB` vs. `554.96–1,093.57 MiB`).
 

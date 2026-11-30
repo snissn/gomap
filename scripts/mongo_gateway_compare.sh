@@ -1616,7 +1616,7 @@ cat >"$README" <<EOF
 - TreeDB document formats: \`$TREEDB_DOCUMENT_FORMATS\`
 - TreeDB client modes: \`$TREEDB_CLIENT_MODES\`
 - TreeDB root storage: \`data=$TREEDB_DATA_ROOT_STORAGE index_state=$TREEDB_INDEX_STATE_ROOT_STORAGE index=$TREEDB_INDEX_ROOT_STORAGE\`
-- TreeDB maintenance: \`$TREEDB_MAINTENANCE\`
+- TreeDB maintenance (configured default): \`$TREEDB_MAINTENANCE\`; standalone cells with mutations use \`full\` when \`MONGO_COMPACT=true\` and maintenance is not set explicitly
 - TreeDB read state: \`$TREEDB_READ_STATE\`
 
 Regenerate from the raw run index:
