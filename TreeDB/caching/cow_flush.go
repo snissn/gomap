@@ -625,13 +625,12 @@ func (db *DB) flushCOWFrozenCutWithColumnCompaction(syncFlush bool, publish *che
 		captured, canCapture := db.backend.(interface {
 			SyncPrivateCOWGenerationWAL(*transactionowner.Owner) error
 		})
-		if generationPressure && db.relaxedSync && canCapture && c.txnOwner != nil {
+		if generationPressure && db.relaxedSync && syncCommandWAL && canCapture && c.txnOwner != nil {
 			err = captured.SyncPrivateCOWGenerationWAL(c.txnOwner)
 		} else if syncFlush {
 			// Always drain the writer and surface journal-local failures, even
 			// when the command prefix already has durable root coverage or
-			// explicit relaxed Checkpoint defers active WAL fsync until
-			// WaitThrough proves durableAppliedLSN >= frontier.
+			// relaxed Checkpoint/pressure flush defers active WAL fsync.
 			err = wal.FlushCommandWAL(!sealedFallback && syncCommandWAL)
 		} else {
 			err = wal.CheckCommandWALPublishReady()

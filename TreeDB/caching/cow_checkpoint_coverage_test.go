@@ -1,11 +1,13 @@
 package caching
 
 import (
+	"context"
 	"errors"
 	"testing"
 
 	backenddb "github.com/snissn/gomap/TreeDB/db"
 	"github.com/snissn/gomap/TreeDB/internal/commitlog"
+	"github.com/snissn/gomap/TreeDB/internal/transactionowner"
 )
 
 var errCOWCheckpointWALFence = errors.New("test: COW checkpoint WAL fence refused")
@@ -36,6 +38,11 @@ func (b *cowCheckpointWALBackend) FlushCommandWAL(sync bool) error {
 		return errCOWCheckpointWALFence
 	}
 	return b.DB.FlushCommandWAL(sync)
+}
+
+func (b *cowCheckpointWALBackend) SyncPrivateCOWGenerationWAL(owner *transactionowner.Owner) error {
+	b.syncFlushes++
+	return b.DB.SyncPrivateCOWGenerationWAL(owner)
 }
 
 // There is deliberately no public raw notification for this native-only frame.
@@ -169,5 +176,81 @@ func TestCOWCheckpointRelaxedDefersWALFlushSync(t *testing.T) {
 	}
 	if err := cache.Close(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestCOWPressureMaterializationRelaxedDefersWALFlushSync(t *testing.T) {
+	registerNativeBridgeTestCommand()
+	for _, tc := range []struct {
+		name string
+		mode cowPrefixMaterialization
+	}{
+		{name: "generation", mode: cowGenerationPressureMaterialization},
+		{name: "reservation", mode: cowReservationPressureMaterialization},
+		{name: "synchronous", mode: cowSynchronousPressureMaterialization},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cache, backend := nativeBridgeFixture(t, true)
+			cache.relaxedSync = true
+
+			capture, err := backend.CaptureNativeSemanticState()
+			if err != nil {
+				t.Fatal(err)
+			}
+			payload, err := commitlog.EncodeCollectionInsertBatchByIDPayload("native", []commitlog.CollectionDocument{{ID: []byte("id-" + tc.name), Document: []byte(`{"v":1}`)}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			intent, err := backend.NewCommandWALIntent(commitlog.CommandKindCollectionInsertBatchByID, commitlog.CommandScopeCollection, commitlog.PayloadFormatCollectionInsertBatchByIDV1, payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			publication := &backenddb.NativePreparedPublication{Basis: capture.State(), State: nativeBridgeState(t, capture), StartSequence: capture.LogicalSequence()}
+			result, err := backend.WriteNativePublication(publication, intent, false)
+			if err != nil || !result.LogicalInstalled || result.AssignedLSN != 1 {
+				t.Fatalf("write native relaxed frame=%+v err=%v", result, err)
+			}
+			if err := capture.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if tc.mode == cowGenerationPressureMaterialization {
+				if err := cache.rolloverCOWForFlush(); err != nil {
+					t.Fatalf("rolloverCOWForFlush: %v", err)
+				}
+			}
+
+			wal := &cowCheckpointWALBackend{DB: backend}
+			cache.backend = wal
+			if tc.mode == cowReservationPressureMaterialization {
+				// Bypass materializeCOWPrefixProjected's soft-bytes pressure guard
+				// so this unit fixture exercises the reservation flush WAL path directly.
+				cache.flushMu.Lock()
+				err = cache.materializeCOWPrefixProjectedLocked(context.Background(), false, nil, tc.mode, nil, false)
+				cache.flushMu.Unlock()
+			} else {
+				err = cache.materializeCOWPrefixProjected(context.Background(), false, nil, tc.mode, nil, false)
+			}
+			if err != nil {
+				t.Fatalf("relaxed pressure materialization (%s): %v", tc.name, err)
+			}
+			if wal.flushes == 0 {
+				t.Fatalf("expected relaxed pressure materialization (%s) to drain command WAL userspace buffer via FlushCommandWAL(false)", tc.name)
+			}
+			if wal.syncFlushes != 0 {
+				t.Fatalf("relaxed pressure materialization (%s) unexpectedly synced command WAL: syncFlushes=%d want 0", tc.name, wal.syncFlushes)
+			}
+			if wal.syncRotations != 0 {
+				t.Fatalf("relaxed pressure materialization (%s) unexpectedly rotated command WAL with sync: syncRotations=%d want 0", tc.name, wal.syncRotations)
+			}
+			if backend.State().AppliedCommandLSN != 1 {
+				t.Fatalf("AppliedCommandLSN=%d want 1", backend.State().AppliedCommandLSN)
+			}
+			if err := cache.Checkpoint(); err != nil {
+				t.Fatalf("follow-up Checkpoint: %v", err)
+			}
+			if err := cache.Close(); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }

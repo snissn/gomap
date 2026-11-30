@@ -476,7 +476,18 @@ func (db *DB) materializeCOWPrefixProjectedLocked(ctx context.Context, automatic
 		return err
 	}
 	flushedDirty := frontier != nil && (len(frontier.frozen) > 0 || frontier.frozenLogicalSeq > frontier.basis.logicalSeq)
-	err = db.flushCOWFrozenCutWithColumnCompaction(true, &publish, frontier, operation != nil, operation, generationPressure, !deferRelaxedWALSync)
+	// Pressure-only materializations under command_wal_relaxed publish a frozen
+	// prefix into durable index.db + leaf_vlog without rotating or unlinking the
+	// active command WAL. Command-WAL v2 recovery skips frames <= AppliedCommandLSN
+	// and applies its existing relaxed-tail classification above the durable
+	// frontier, so draining userspace WAL buffers (FlushCommandWAL(false))
+	// surfaces journal-local failures without stalling concurrent producers on
+	// active-segment fsyncs.
+	syncCommandWAL := !deferRelaxedWALSync &&
+		!(pressureOnly && db.relaxedSync && !durabilitycut.Enabled() &&
+			db.testBeforeCheckpointFrontierDrain == nil &&
+			db.testAfterCheckpointFrontierCapture == nil)
+	err = db.flushCOWFrozenCutWithColumnCompaction(true, &publish, frontier, operation != nil, operation, generationPressure, syncCommandWAL)
 	frontier = nil
 	if err != nil {
 		return err

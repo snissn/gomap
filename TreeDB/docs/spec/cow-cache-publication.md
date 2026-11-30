@@ -643,6 +643,13 @@ WAL fsync (`FlushCommandWAL(false)`) until after durable-root
 teardown then rotates the superseded active WAL segment without fsyncing it
 immediately before cleanup unlinks it, falling back to synchronous rotation if
 concurrent post-frontier writes advance `frontier > durableAppliedLSN`.
+Similarly, pressure-only materializations (`cowGenerationPressureMaterialization`,
+`cowReservationPressureMaterialization`, `cowSynchronousPressureMaterialization`)
+under `command_wal_relaxed` (when `durabilitycut` and checkpoint test hooks are
+inactive) drain userspace WAL buffers via `FlushCommandWAL(false)` without
+blocking concurrent producers on active-segment `fsync`, relying on the durable
+root publication (`AppliedCommandLSN`) and command-WAL v2 recovery's
+prefix/relaxed-tail classification.
 Applied-LSN coverage and cleanup use the existing dependency-prefix and sealed
 dual-meta authorities. After durability and WAL cleanup complete on an explicit
 non-automatic user checkpoint (outside internal foreground pressure-relief or
