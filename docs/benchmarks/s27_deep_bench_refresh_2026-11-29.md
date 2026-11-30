@@ -18,11 +18,13 @@ Persistent self-contained HTML reports for this run:
 ### Exact Invocation & Wall-Clock Runtime Comparison
 
 ```sh
-GOWORK=off scripts/treedb_benchmark_run_report.sh \
-  --tier large --durability-tier <relaxed|fast|durable> \
-  --mongo-treedb-open-mode standalone \
-  --skip-raw --skip-load-modes --skip-collection-profiles \
-  --timeout 240m --out /tmp/gomap_deep_bench_s27_<tier>
+for tier in relaxed fast durable; do
+  GOWORK=off scripts/treedb_benchmark_run_report.sh \
+    --tier large --durability-tier "$tier" \
+    --mongo-treedb-open-mode standalone \
+    --skip-raw --skip-load-modes --skip-collection-profiles \
+    --timeout 240m --out "/tmp/gomap_deep_bench_s27_${tier}"
+done
 ```
 
 | Sprint / Suite | Primary Doc Scale | Relaxed | Fast | Durable | Total 3-Tier Runtime |
@@ -109,9 +111,9 @@ Measured via `scripts/mongo_gateway_compare.sh` with `1,000,000` BSON documents,
 
 ### 2.2 Storage Footprint vs. Secondary Indexes (`1,000,000` docs, Data+Index & Physical `du`)
 
-Both logical data+index (`TreeDB Data+index` vs. MongoDB `dbStats.totalSize`) and physical directory `du` are reported side-by-side so MongoDB preallocation is clearly separated from active data+index bytes:
+Both data+index allocated storage (`TreeDB Data+index` vs. MongoDB `dbStats.totalSize`, which reports allocated document and index space including free space) and physical directory `du` are reported side-by-side:
 
-| tier | idx | TreeDB Data+Index | MongoDB `dbStats.totalSize` | Logical Ratio | TreeDB Physical `du` | MongoDB Physical `du` | Physical Ratio |
+| tier | idx | TreeDB Data+Index | MongoDB `dbStats.totalSize` | Allocated Ratio | TreeDB Physical `du` | MongoDB Physical `du` | Physical Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Relaxed | 0 | **170.19 MiB** | 345.43 MiB | **0.49x** | **176.68 MiB** | 611.44 MiB | **0.29x** |
 | Relaxed | 1 | **215.13 MiB** | 367.34 MiB | **0.59x** | **186.91 MiB** | 620.72 MiB | **0.30x** |
