@@ -146,6 +146,7 @@ func prepareNativeBulkInsertPreimage(m *NativeJSONManager, name string, ids, doc
 	if allocator == nil || !nativeBulkInsertEligibleMeta(m.db, meta) {
 		return nil, nil
 	}
+	m.db.CollectValueLogDictSamples(documents)
 
 	// Validate inputs before admitting buffers.
 	var totalIDBytes, totalDocBytes uint64

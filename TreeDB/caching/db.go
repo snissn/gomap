@@ -9706,6 +9706,11 @@ type DB struct {
 	valueLogDictStagedHashByClass [vlogDictClassCount]atomic.Uint64
 	valueLogDictStagedKByClass    [vlogDictClassCount]atomic.Uint32
 	valueLogDictStagedAtUnixNano  atomic.Int64
+	stagedBootstrapDictMu         sync.RWMutex
+	stagedBootstrapDictID         uint64
+	stagedBootstrapDictK          int
+	stagedBootstrapDictBytes      []byte
+	nativeBuildUseStagedDict      atomic.Bool
 	valueLogDictTrainer           *compression.Trainer
 	valueLogDictTrainerByClass    [vlogDictClassCount]*compression.Trainer
 	valueLogDictKickCh            chan struct{}
@@ -26235,16 +26240,7 @@ func parseCheckpointFragUint(report map[string]string, key string) (uint64, bool
 }
 
 func (db *DB) maybeVacuumSparseIndexOnCheckpoint(automatic bool) error {
-	if automatic || db == nil || !db.disableJournal {
-		return nil
-	}
-	// When outer leaves already live in the value log, checkpoint-time online
-	// vacuum is too expensive for the fast profile. Even with leaf-ref-preserving
-	// vacuum, swapping index.db during every catch-up window materially hurts live
-	// progress, and the outer-leaf tree does not need this automatic path to stay
-	// correct. Keep manual/public vacuum available; skip the automatic checkpoint
-	// trigger for this layout.
-	if db.indexOuterLeavesInValueLog {
+	if automatic || db == nil {
 		return nil
 	}
 	if envBool(envDisableCheckpointAutoVacuum) {
@@ -26259,6 +26255,44 @@ func (db *DB) maybeVacuumSparseIndexOnCheckpoint(automatic bool) error {
 	}
 	vacuumer, ok := db.backend.(backendIndexVacuumer)
 	if !ok {
+		return nil
+	}
+	// When outer leaves live in the value log (or command-WAL is enabled),
+	// index.db holds only internal B-tree nodes and system metadata. Skip
+	// routine sparse-fill checks so normal checkpoints stay fast, and only
+	// trigger leaf-ref-preserving online vacuum when index.db has severe
+	// physical bloat (>= 64 MiB on disk with > 66% dead/freelist space, e.g.
+	// after multi-generation COW bulk loads with many secondary indexes).
+	if db.indexOuterLeavesInValueLog || !db.disableJournal {
+		if db.dir == "" {
+			return nil
+		}
+		info, statErr := os.Stat(filepath.Join(db.dir, "index.db"))
+		if statErr != nil || info.Size() < 64<<20 {
+			return nil
+		}
+		report, err := frag.FragmentationReport()
+		if err != nil {
+			return err
+		}
+		userPages, okUser := parseCheckpointFragUint(report, "treedb.user.pages")
+		sysPages, _ := parseCheckpointFragUint(report, "treedb.sys.pages")
+		if !okUser {
+			return nil
+		}
+		liveBytes := (userPages + sysPages) * uint64(page.PageSize)
+		if liveBytes*3 >= uint64(info.Size()) {
+			return nil
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), checkpointAutoVacuumTimeout)
+		defer cancel()
+		if err := vacuumer.VacuumIndexOnline(ctx); err != nil {
+			if errors.Is(err, backenddb.ErrVacuumUnsupported) {
+				return nil
+			}
+			return err
+		}
+		db.checkpointAutoVacuumRuns.Add(1)
 		return nil
 	}
 

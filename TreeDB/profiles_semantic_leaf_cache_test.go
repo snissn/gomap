@@ -204,3 +204,17 @@ func TestOptionsForSemanticGroupedFrameCacheDefaults(t *testing.T) {
 		t.Fatalf("Close(custom): %v", err)
 	}
 }
+
+func TestOptionsForSemanticValueLogDictDefaults(t *testing.T) {
+	for _, profile := range []Profile{ProfileCommandWALRelaxed, ProfileCommandWALDurable, ProfileNoWALFast} {
+		opts := OptionsForSemantic(profile, t.TempDir())
+		if opts.ValueLog.Compression != ValueLogCompressionDict {
+			t.Fatalf("OptionsForSemantic(%s).ValueLog.Compression=%v want %v", profile, opts.ValueLog.Compression, ValueLogCompressionDict)
+		}
+		if len(opts.ValueLog.CompressionAutotune.CandidateK) != 2 ||
+			opts.ValueLog.CompressionAutotune.CandidateK[0] != 16 ||
+			opts.ValueLog.CompressionAutotune.CandidateK[1] != 32 {
+			t.Fatalf("OptionsForSemantic(%s).ValueLog.CompressionAutotune.CandidateK=%v want [16 32]", profile, opts.ValueLog.CompressionAutotune.CandidateK)
+		}
+	}
+}

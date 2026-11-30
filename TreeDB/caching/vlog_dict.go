@@ -725,9 +725,87 @@ func (db *DB) valueLogDictTrainerForClass(class vlogDictClass) *compression.Trai
 	return db.valueLogDictTrainer
 }
 
+func (db *DB) storeStagedBootstrapDict(dictID uint64, k int, dictBytes []byte) {
+	if db == nil || dictID == 0 || len(dictBytes) == 0 {
+		return
+	}
+	if k > 0 {
+		db.valueLogDictKMu.Lock()
+		if db.valueLogDictKCache == nil {
+			db.valueLogDictKCache = make(map[uint64]int)
+		}
+		db.valueLogDictKCache[dictID] = k
+		db.valueLogDictKMu.Unlock()
+	}
+	copied := make([]byte, len(dictBytes))
+	copy(copied, dictBytes)
+	db.stagedBootstrapDictMu.Lock()
+	db.stagedBootstrapDictID = dictID
+	db.stagedBootstrapDictK = k
+	db.stagedBootstrapDictBytes = copied
+	db.stagedBootstrapDictMu.Unlock()
+}
+
+func (db *DB) clearStagedBootstrapDict(dictID uint64) {
+	if db == nil {
+		return
+	}
+	db.stagedBootstrapDictMu.Lock()
+	if dictID == 0 || db.stagedBootstrapDictID == dictID {
+		db.stagedBootstrapDictID = 0
+		db.stagedBootstrapDictK = 0
+		db.stagedBootstrapDictBytes = nil
+	}
+	db.stagedBootstrapDictMu.Unlock()
+}
+
+func (db *DB) loadStagedBootstrapDict() (uint64, []byte) {
+	if db == nil {
+		return 0, nil
+	}
+	db.stagedBootstrapDictMu.RLock()
+	id, b := db.stagedBootstrapDictID, db.stagedBootstrapDictBytes
+	db.stagedBootstrapDictMu.RUnlock()
+	return id, b
+}
+
 func (db *DB) valueLogDictCollectSamples(records []valuelog.Record) {
 	class := db.valueLogDictClassForRecords(records)
 	db.valueLogDictCollectSamplesForClass(records, class)
+}
+
+// CollectValueLogDictSamples feeds early bootstrap samples (e.g. from native
+// COW bulk inserts before the first physical value-log flush) into the
+// single_value dictionary trainer. Once a dictionary has been staged or
+// published, this is a lock-free O(1) no-op.
+func (db *DB) CollectValueLogDictSamples(values [][]byte) {
+	if db == nil || len(values) == 0 {
+		return
+	}
+	if db.valueLogDictLastAppliedDictID.Load() != 0 || db.valueLogDictStagedHashByClass[vlogDictClassSingleValue].Load() != 0 {
+		return
+	}
+	if !db.valueLogDictTrainingEnabled() {
+		return
+	}
+	tr := db.valueLogDictTrainerForClass(vlogDictClassSingleValue)
+	if tr == nil || !tr.ShouldCollect() {
+		return
+	}
+	if !db.valueLogDictShouldTrainClass(vlogDictClassSingleValue) || db.valueLogDictIncompressibleHoldRemaining.Load() > 0 {
+		return
+	}
+	limit := min(len(values), valueLogDictCollectMinPerBatchRecords)
+	for i := 0; i < limit; i++ {
+		v := values[i]
+		if len(v) == 0 || db.valueLogDictIgnoreValueForSignal(v) {
+			continue
+		}
+		if db.valueLogDictClassifierBypass(v, false) {
+			return
+		}
+		tr.Collect(v)
+	}
 }
 
 func (db *DB) valueLogDictCollectSamplesForClass(records []valuelog.Record, class vlogDictClass) {
@@ -1118,7 +1196,7 @@ func (db *DB) valueLogDictLoop() {
 		}
 		remaining := valueLogDictStagedIdleFlushDelay - time.Since(time.Unix(0, stagedAt))
 		if remaining <= 0 {
-			if !db.checkpointing.Load() && !db.closing.Load() {
+			if !db.checkpointing.Load() && !db.closing.Load() && db.cow == nil {
 				if err := stager.FlushStagedOps(true); err != nil {
 					db.reportValueLogDictPublishError(err)
 				}
@@ -1330,6 +1408,9 @@ func (db *DB) applyValueLogDictProfileForClass(class vlogDictClass) {
 		// (currentDictID refreshes only every N uses), so activation updates
 		// the cached current ID atomically.
 		db.valueLogDictStagedHashByClass[class].CompareAndSwap(profile.DictHash, 0)
+		if class == vlogDictClassSingleValue {
+			db.clearStagedBootstrapDict(dictID)
+		}
 		classIdx := int(class)
 		if classIdx < 0 || classIdx >= vlogDictClassCount {
 			classIdx = int(vlogDictClassSingleValue)
@@ -1363,10 +1444,14 @@ func (db *DB) applyValueLogDictProfileForClass(class vlogDictClass) {
 	}
 	if stager, ok := store.(dictStoreStager); ok && db.backend != nil && db.closeCh != nil {
 		db.valueLogDictStagedHashByClass[class].Store(profile.DictHash)
-		if _, err := stager.StagePublishDict(ctx, profile.Dict, publishK, targetClass, alsoSetGlobal, activatePublished); err != nil {
+		stagedID, err := stager.StagePublishDict(ctx, profile.Dict, publishK, targetClass, alsoSetGlobal, activatePublished)
+		if err != nil {
 			db.valueLogDictStagedHashByClass[class].CompareAndSwap(profile.DictHash, 0)
 			db.reportValueLogDictPublishError(err)
 			return
+		}
+		if class == vlogDictClassSingleValue && stagedID != 0 {
+			db.storeStagedBootstrapDict(stagedID, profileK, profile.Dict)
 		}
 		db.valueLogDictStagedAtUnixNano.CompareAndSwap(0, time.Now().UnixNano())
 		return

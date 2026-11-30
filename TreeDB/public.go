@@ -1143,6 +1143,7 @@ func openValidatedWithCacheRole(opts Options, backendOnly bool) (*DB, error) {
 
 	backend.SetSystemRootMutationFence(cached.BeginSystemRootMutation)
 	cached.SetDictStore(dictStore)
+	backend.SetValueLogDictSampleCollector(cached.CollectValueLogDictSamples)
 	cached.SetTemplateStore(templateStore)
 	out := &DB{ownedCloseGuard: backend.OwnedCallbackCloseGuard(), txnOwner: txnOwner, cached: cached, backend: backend, writePath: writePath, commandWALCached: opts.CommandWAL, publicBatchWriteSyncPhaseEnabled: opts.CommandWAL && opts.PublicBatchWriteSyncPhaseStats, notifyError: opts.NotifyError, resolvedProfile: Profile(opts.ResolvedProfile), deprecatedProfileAlias: Profile(opts.DeprecatedProfileAlias), durabilityMode: computeDurabilityMode(opts), valueLogReadIntegrity: valueLogReadIntegrityLabel(opts), dir: rootDir}
 	backend.SetPostValueLogGCHook(func() error {

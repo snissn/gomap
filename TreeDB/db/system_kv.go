@@ -721,6 +721,31 @@ func (db *DB) SetDictCallbacks(
 	}
 }
 
+// SetValueLogDictSampleCollector registers an optional callback that receives
+// early bootstrap document samples from native COW writers before the first
+// physical value-log flush.
+func (db *DB) SetValueLogDictSampleCollector(fn func([][]byte)) {
+	if db == nil {
+		return
+	}
+	if fn == nil {
+		db.valueLogDictSampleCollector.Store(nil)
+		return
+	}
+	db.valueLogDictSampleCollector.Store(&fn)
+}
+
+// CollectValueLogDictSamples forwards early bootstrap samples to the caching
+// layer's dictionary trainer when registered.
+func (db *DB) CollectValueLogDictSamples(values [][]byte) {
+	if db == nil || len(values) == 0 {
+		return
+	}
+	if fn := db.valueLogDictSampleCollector.Load(); fn != nil && *fn != nil {
+		(*fn)(values)
+	}
+}
+
 // AppendRawSystemValueLog appends an uncompressed, non-dictionary-encoded
 // (dictID=0, templateID=0) payload to maindb's dedicated system value-log lane,
 // protects the returned ValuePtr from concurrent ValueLogGC until a subsequent
