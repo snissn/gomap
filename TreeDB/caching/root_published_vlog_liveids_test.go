@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"path/filepath"
 	"sort"
 	"testing"
 
@@ -540,5 +541,106 @@ func TestPruneRetainedValueLogs_PublishedNonSystemRootsKeepClosedSegment(t *test
 	db.pruneRetainedValueLogs(false)
 	if !db.valueLogRetained(path) {
 		t.Fatalf("expected retained path %q to remain pinned by published non-system root", path)
+	}
+}
+
+func TestPruneMissingRetainedValueLogs_RemovesMissingKeepsPresent(t *testing.T) {
+	disableVlogGenerationLoop(t)
+	dir := t.TempDir()
+
+	backend, err := backenddb.Open(backenddb.Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("backend open: %v", err)
+	}
+	db, err := Open(dir, backend, Options{
+		FlushThreshold:           256 << 20,
+		DisableWAL:               true,
+		RelaxedSync:              true,
+		AllowUnsafe:              true,
+		MemtableShards:           1,
+		JournalLanes:             1,
+		ValueLogPointerThreshold: 1,
+		ValueLogMaxSegmentBytes:  4 << 10,
+		ValueLogGenerationPolicy: uint8(backenddb.ValueLogGenerationOff),
+	})
+	if err != nil {
+		_ = backend.Close()
+		t.Fatalf("Open: %v", err)
+	}
+	defer db.Close()
+	skipRetainedPrune(db)
+
+	if err := db.Set([]byte("k1"), bytes.Repeat([]byte("z"), 2<<10)); err != nil {
+		t.Fatalf("Set(k1): %v", err)
+	}
+	if err := db.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	ptr := mustBackendUserPointer(t, backend, []byte("k1"))
+	presentPath := db.valueLogReader.SegmentPath(ptr.FileID)
+	if presentPath == "" {
+		t.Fatalf("missing segment path for file id %d", ptr.FileID)
+	}
+	missingPath := filepath.Join(filepath.Dir(presentPath), "value-l0-999999.log")
+	db.markValueLogRetain(presentPath)
+	db.markValueLogRetain(missingPath)
+
+	db.PruneMissingRetainedValueLogs()
+	if !db.valueLogRetained(presentPath) {
+		t.Fatalf("expected existing segment %q to remain retained", presentPath)
+	}
+	if db.valueLogRetained(missingPath) {
+		t.Fatalf("expected missing segment %q to be pruned", missingPath)
+	}
+}
+
+func TestCollectValueLogLiveIDsUntil_UsesHookFallbackWhenInstalled(t *testing.T) {
+	disableVlogGenerationLoop(t)
+	dir := t.TempDir()
+
+	backend, err := backenddb.Open(backenddb.Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("backend open: %v", err)
+	}
+	db, err := Open(dir, backend, Options{
+		FlushThreshold:           256 << 20,
+		DisableWAL:               true,
+		RelaxedSync:              true,
+		AllowUnsafe:              true,
+		MemtableShards:           1,
+		JournalLanes:             1,
+		ValueLogPointerThreshold: 1,
+		ValueLogMaxSegmentBytes:  4 << 10,
+		ValueLogGenerationPolicy: uint8(backenddb.ValueLogGenerationOff),
+	})
+	if err != nil {
+		_ = backend.Close()
+		t.Fatalf("Open: %v", err)
+	}
+	defer db.Close()
+	skipRetainedPrune(db)
+
+	if err := db.Set([]byte("k1"), bytes.Repeat([]byte("h"), 2<<10)); err != nil {
+		t.Fatalf("Set(k1): %v", err)
+	}
+	if err := db.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	ptr := mustBackendUserPointer(t, backend, []byte("k1"))
+
+	var hookCalls int
+	db.testRetainedPruneScanHook = func(_ context.Context, _ string) error {
+		hookCalls++
+		return nil
+	}
+	live, err := db.collectValueLogLiveIDsUntil(0)
+	if err != nil {
+		t.Fatalf("collectValueLogLiveIDsUntil: %v", err)
+	}
+	if hookCalls == 0 {
+		t.Fatal("expected testRetainedPruneScanHook to be invoked on fallback path")
+	}
+	if _, ok := live[ptr.FileID]; !ok {
+		t.Fatalf("expected live set %v to contain file id %d", live, ptr.FileID)
 	}
 }

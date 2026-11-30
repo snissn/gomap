@@ -2866,7 +2866,7 @@ func (tdb *DB) maybeReclaimPrivateCOWValueLogAtCheckpoint() error {
 		if !ran {
 			completed = false
 		} else {
-			tdb.cached.PruneRetainedValueLogsForMaintenance()
+			tdb.cached.PruneMissingRetainedValueLogs()
 		}
 	}
 

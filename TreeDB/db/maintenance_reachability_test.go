@@ -417,6 +417,102 @@ func TestScanLeafGenerationLiveStatsUsesPublishedViewWhenOptionDisabled(t *testi
 	}
 }
 
+func TestCollectRetainedValueLogLiveIDs_IncludesValueLogLeafLogAndProtectedRoots(t *testing.T) {
+	db, _ := openLeafGenerationGCTestDB(t)
+	ptr := appendPointersInNewSegment(t, db.dir, 0, 1, 450_000, 1, func(int) []byte {
+		return bytes.Repeat([]byte("retained-live-id-value|"), 32)
+	})[0]
+	if err := db.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet: %v", err)
+	}
+	b := db.NewBatch().(*Batch)
+	b.SetPointer([]byte("live-value-key"), ptr)
+	if err := b.WriteSync(); err != nil {
+		_ = b.Close()
+		t.Fatalf("WriteSync: %v", err)
+	}
+	if err := b.Close(); err != nil {
+		t.Fatalf("batch Close: %v", err)
+	}
+	writeLeafGenerationKeys(t, db, "retained-leaf-", 128, 'r')
+
+	snap := db.AcquireSnapshot()
+	if snap == nil {
+		t.Fatal("AcquireSnapshot returned nil")
+	}
+	defer closeNoErr(t, snap)
+	wantScan, err := db.maintenanceReachabilityScan(context.Background(), snap, maintenanceReachabilityScanOptions{
+		Collectors: maintenanceReachabilityValueLogRefCounts | maintenanceReachabilityLeafFileIDs,
+	})
+	if err != nil {
+		t.Fatalf("maintenanceReachabilityScan: %v", err)
+	}
+	if len(wantScan.leafFileIDs) == 0 {
+		t.Fatal("expected at least one leaf_vlog file ID")
+	}
+
+	got, err := db.CollectRetainedValueLogLiveIDs(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("CollectRetainedValueLogLiveIDs: %v", err)
+	}
+	if _, ok := got[ptr.FileID]; !ok {
+		t.Fatalf("missing value_vlog file ID %d in live set %v", ptr.FileID, got)
+	}
+	for leafID := range wantScan.leafFileIDs {
+		wantID := page.ValueLogFileID(leafID)
+		if _, ok := got[wantID]; ok {
+			t.Fatalf("primary root leaf_vlog file ID %d (raw %d) should be excluded in split mode, got %v", wantID, leafID, got)
+		}
+	}
+
+	// Verify a detached protected root's pointer is also preserved when passed.
+	detachedPtr := appendPointersInNewSegment(t, db.dir, 0, 2, 460_000, 1, func(int) []byte {
+		return bytes.Repeat([]byte("detached-protected-root|"), 32)
+	})[0]
+	if err := db.RefreshValueLogSet(); err != nil {
+		t.Fatalf("RefreshValueLogSet(detached): %v", err)
+	}
+	oldRoot := snap.state.RootPageID
+	b2 := db.NewBatch().(*Batch)
+	b2.SetPointer([]byte("detached-only-key"), detachedPtr)
+	if err := b2.WriteSync(); err != nil {
+		_ = b2.Close()
+		t.Fatalf("WriteSync(detached): %v", err)
+	}
+	_ = b2.Close()
+	detachedRoot := db.State().RootPageID
+	if detachedRoot == oldRoot {
+		t.Fatal("expected new root after detached write")
+	}
+	b3 := db.NewBatch().(*Batch)
+	if err := b3.Delete([]byte("detached-only-key")); err != nil {
+		_ = b3.Close()
+		t.Fatalf("Delete(detached): %v", err)
+	}
+	if err := b3.WriteSync(); err != nil {
+		_ = b3.Close()
+		t.Fatalf("WriteSync(delete): %v", err)
+	}
+	_ = b3.Close()
+
+	withoutProtected, err := db.CollectRetainedValueLogLiveIDs(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("CollectRetainedValueLogLiveIDs(withoutProtected): %v", err)
+	}
+	if _, ok := withoutProtected[detachedPtr.FileID]; ok {
+		t.Fatalf("expected deleted pointer file ID %d to be absent without protected root", detachedPtr.FileID)
+	}
+	withProtected, err := db.CollectRetainedValueLogLiveIDs(context.Background(), func() ([]uint64, []uint64) {
+		return []uint64{detachedRoot}, nil
+	})
+	if err != nil {
+		t.Fatalf("CollectRetainedValueLogLiveIDs(withProtected): %v", err)
+	}
+	if _, ok := withProtected[detachedPtr.FileID]; !ok {
+		t.Fatalf("expected protected root %d to keep file ID %d live", detachedRoot, detachedPtr.FileID)
+	}
+}
+
 func BenchmarkMaintenanceReachability(b *testing.B) {
 	db := openCompactStorageAuditBenchmarkFixture(b, 4096, 256)
 	ctx := context.Background()
