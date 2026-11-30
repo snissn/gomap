@@ -10,6 +10,7 @@ import (
 func TestNativeCOWStagedBootstrapDictCheckpointReopen(t *testing.T) {
 	dir := t.TempDir()
 	opts := OptionsForSemantic(ProfileCommandWALRelaxed, dir)
+	opts.ValueLog.Compression = ValueLogCompressionDict
 	opts.ValueLog.PointerThreshold = 64
 	opts.FlushThreshold = 256 << 10
 	db, err := Open(opts)
@@ -81,6 +82,7 @@ func TestNativeCOWStagedBootstrapDictCheckpointReopen(t *testing.T) {
 func TestNativeCOWStagedBootstrapDictInterruptedBeforeRootCommitReopen(t *testing.T) {
 	dir := t.TempDir()
 	opts := OptionsForSemantic(ProfileNoWALFast, dir)
+	opts.ValueLog.Compression = ValueLogCompressionDict
 	opts.ValueLog.PointerThreshold = 64
 	opts.FlushThreshold = 256 << 10
 	db, err := Open(opts)

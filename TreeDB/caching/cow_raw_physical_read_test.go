@@ -40,6 +40,10 @@ func TestCOWRawBasisWorkspaceLifetime(t *testing.T) {
 			}
 		}
 	}()
+	// Explicitly opt into ZSTD outer-leaf writes so this compatibility fixture
+	// continues to exercise generic physical-reader ZSTD leaf decoding under
+	// the default LZ4 leaf-log override.
+	db.allowZSTDLeafLogForTest = true
 	want := bytes.Repeat([]byte("old-inline-value"), 8)
 	pointer := bytes.Repeat([]byte("old-pointer-value"), 256)
 	for i := 0; i < 64; i++ {
@@ -95,9 +99,11 @@ func TestCOWRawBasisWorkspaceLifetime(t *testing.T) {
 	}
 	db.cow.physicalMu.Lock()
 	compressedLeaf := false
-	for _, codec := range db.cow.physicalReader.codecs {
-		if codec != nil && codec.codec == valuelog.BlockCodecZSTD && codec.id == 0 {
-			compressedLeaf = true
+	if db.cow.physicalReader != nil {
+		for _, codec := range db.cow.physicalReader.codecs {
+			if codec != nil && codec.codec == valuelog.BlockCodecZSTD && codec.id == 0 {
+				compressedLeaf = true
+			}
 		}
 	}
 	db.cow.physicalMu.Unlock()

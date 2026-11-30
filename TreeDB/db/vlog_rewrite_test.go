@@ -4389,6 +4389,18 @@ func TestLeafPageBlockCodecFromOptions_ThroughputKeepsConfiguredCodec(t *testing
 	}
 }
 
+func TestLeafPageBlockCodecFromOptions_BlockZSTDOverridesToLZ4(t *testing.T) {
+	if got := leafPageBlockCodecFromOptions(ValueLogCompressionBlock, ValueLogAutoBalanced, ValueLogBlockZSTD, true); got != valuelog.BlockCodecLZ4 {
+		t.Fatalf("leafPageBlockCodecFromOptions block/zstd=%v want lz4", got)
+	}
+	if got := leafPageBlockCodecFromOptions(ValueLogCompressionAuto, ValueLogAutoThroughput, ValueLogBlockZSTD, true); got != valuelog.BlockCodecLZ4 {
+		t.Fatalf("leafPageBlockCodecFromOptions auto/throughput/zstd=%v want lz4", got)
+	}
+	if got := leafPageBlockCodecFromOptions(ValueLogCompressionBlock, ValueLogAutoBalanced, ValueLogBlockSnappy, true); got != valuelog.BlockCodecSnappy {
+		t.Fatalf("leafPageBlockCodecFromOptions block/snappy=%v want snappy", got)
+	}
+}
+
 func TestRewriteWriter_TemplatePrepassEncodesBeforeDict(t *testing.T) {
 	walDir := t.TempDir()
 	cfg, store, lookup, value := buildRewriteTemplateFixture(t)

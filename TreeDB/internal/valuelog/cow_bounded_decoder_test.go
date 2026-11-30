@@ -127,6 +127,15 @@ func TestCOWBoundedDecoderRefusalIsNotQuantumRetry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Exercise the bounded stepping decoder's retained-growth refusal path.
+	if d.fast != nil {
+		d.fast.Close()
+		d.fast = nil
+		if d.fastRetained > 0 {
+			d.work.Release(d.fastRetained)
+			d.fastRetained = 0
+		}
+	}
 	cold := d.work.retained
 	if got, err := d.Decode(FrameHeader{Version: FrameVersion, Flags: FrameFlagCompressed, K: 1, Reserved: byte(BlockCodecZSTD)}, payload, make([]byte, len(want))); err != nil || !bytes.Equal(got, want) {
 		t.Fatalf("unpressured exact-frame witness: %v", err)
@@ -142,6 +151,14 @@ func TestCOWBoundedDecoderRefusalIsNotQuantumRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer d.Close()
+	if d.fast != nil {
+		d.fast.Close()
+		d.fast = nil
+		if d.fastRetained > 0 {
+			d.work.Release(d.fastRetained)
+			d.fastRetained = 0
+		}
+	}
 	stats = budget.Stats()
 	headroom = budget.Limits().MaxInFlightBytes - stats.ReservedBytes
 	blocker, err = budget.AcquireExternal(headroom - 1024)
@@ -438,5 +455,70 @@ func TestDictCodecCacheLockFreeSnapshotAndEviction(t *testing.T) {
 	snapAfter := dictCodecsSnap.Load()
 	if snapAfter == nil || snapAfter.byID[idA] != nil || snapAfter.byID[idB] != eB {
 		t.Fatalf("EvictDictCodecs did not update snapshot cleanly")
+	}
+}
+
+func TestCOWBoundedDecoderBlockZSTDFastPathAndBudgetRefusal(t *testing.T) {
+	want := bytes.Repeat([]byte(`{"_id":"doc-0001","city":"austin","age":42}`), 128)
+	payload, err := encodeBlockPayload(BlockCodecZSTD, want, nil)
+	if err != nil {
+		t.Fatalf("encodeBlockPayload: %v", err)
+	}
+	frame := FrameHeader{Version: FrameVersion, Flags: FrameFlagCompressed, K: 1, Reserved: byte(BlockCodecZSTD)}
+
+	// Normal budget: dictionary-less BlockCodecZSTD activates d.fast.
+	budget, lease, base := cowBoundedTestOwner(t, 1<<20, 1<<20)
+	d, err := NewCOWBoundedDecoder(0, nil, nil, 1<<20, 1<<20, 1<<20, lease, base)
+	if err != nil {
+		t.Fatalf("NewCOWBoundedDecoder(0): %v", err)
+	}
+	if d.fast == nil || d.fastRetained == 0 {
+		d.Close()
+		t.Fatalf("expected BlockCodecZSTD fast decoder active, got fast=%v retained=%d", d.fast != nil, d.fastRetained)
+	}
+	got, err := d.Decode(frame, payload, make([]byte, len(want)))
+	if err != nil || !bytes.Equal(got, want) {
+		d.Close()
+		t.Fatalf("fast BlockCodecZSTD decode mismatch: err=%v len=%d/%d", err, len(got), len(want))
+	}
+	d.Close()
+
+	// Tight budget: cannot fit cowFastDecoderFixedRetentionBytes; refuses with
+	// ErrCOWCapacity uniformly with dictionary decoders and releases its charge.
+	stats := budget.Stats()
+	headroom := budget.Limits().MaxInFlightBytes - stats.ReservedBytes
+	const tightMargin = 128 << 10
+	var blocker *memtable.COWExternalLease
+	if headroom > tightMargin {
+		blocker, err = budget.AcquireExternal(headroom - tightMargin)
+		if err != nil {
+			t.Fatalf("AcquireExternal: %v", err)
+		}
+	}
+	dTight, err := NewCOWBoundedDecoder(0, nil, nil, 64<<10, 64<<10, 64<<10, lease, base)
+	if !errors.Is(err, memtable.ErrCOWCapacity) || dTight != nil {
+		if dTight != nil {
+			dTight.Close()
+		}
+		if blocker != nil {
+			blocker.Close()
+		}
+		t.Fatalf("NewCOWBoundedDecoder(0) tight budget: got (%v, %v), want (nil, ErrCOWCapacity)", dTight, err)
+	}
+	if blocker != nil {
+		blocker.Close()
+	}
+	// After pressure clears, construction and fast decode succeed again.
+	dRetry, err := NewCOWBoundedDecoder(0, nil, nil, 64<<10, 64<<10, 64<<10, lease, base)
+	if err != nil {
+		t.Fatalf("NewCOWBoundedDecoder(0) retry after pressure: %v", err)
+	}
+	defer dRetry.Close()
+	if dRetry.fast == nil || dRetry.fastRetained == 0 {
+		t.Fatalf("expected BlockCodecZSTD fast decoder active after retry")
+	}
+	gotRetry, err := dRetry.Decode(frame, payload, make([]byte, len(want)))
+	if err != nil || !bytes.Equal(gotRetry, want) {
+		t.Fatalf("retry BlockCodecZSTD decode mismatch: err=%v len=%d/%d", err, len(gotRetry), len(want))
 	}
 }
