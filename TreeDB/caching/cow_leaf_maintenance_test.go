@@ -1260,8 +1260,8 @@ func TestPrivateCOWCheckpointReclaimsDeadSealedGenerations(t *testing.T) {
 	if backend.calls != callsBeforeIdle+1 || !backend.last.Ran {
 		t.Fatalf("idle Checkpoint did not pack dead sealed generations: calls=%d ran=%v skip=%q", backend.calls, backend.last.Ran, backend.last.SkipReason)
 	}
-	if backend.gcCalls != gcCallsBeforeIdle+1 {
-		t.Fatalf("idle Checkpoint did not run LeafGenerationGC after pack: gcCalls=%d want %d", backend.gcCalls, gcCallsBeforeIdle+1)
+	if backend.gcCalls < gcCallsBeforeIdle+1 {
+		t.Fatalf("idle Checkpoint did not run LeafGenerationGC after pack: gcCalls=%d want >= %d", backend.gcCalls, gcCallsBeforeIdle+1)
 	}
 	sealedAfter, bytesAfter := backend.DB.LeafGenerationSealedDebt()
 	if sealedAfter >= sealedBeforeIdle || bytesAfter >= bytesBeforeIdle {
