@@ -410,8 +410,8 @@ per doc) payload shape plus the `age_1` range index. Both symmetric windows are
 reported: **Foreground (`fg`)** measures client-ACK load (`w:1` / `w:1,j:true`)
 on both engines; **Settled** includes full `Checkpoint()` drain on TreeDB vs.
 `fsync:1` checkpoint drain on MongoDB (`fast` completed `0..32`; `relaxed` and
-`durable` report `0..16` at `1MM` and `0..32` in the `250k` producer scaling
-sweep).
+`durable` report `0..16` at `1MM` and `0..32` in the `106k–250k` adaptive
+producer scaling sweep).
 
 | secondary indexes | Relaxed Fg TreeDB / MongoDB (Ratio) | Relaxed Settled TreeDB / MongoDB (Ratio) | Fast Fg TreeDB / MongoDB (Ratio) | Fast Settled TreeDB / MongoDB (Ratio) |
 | ---: | ---: | ---: | ---: | ---: |
@@ -446,10 +446,11 @@ at `203–208 us` P50 (`462–600 us` P95 vs. MongoDB `1,596–1,991 us`). On th
 `250k` `0..2`-index Reader/Writer Scaling fixture (`~292 B` inline docs), TreeDB
 reaches **`90.2k–117.7k`** `_id` reads/sec (`2.60x–3.37x` across all three
 tiers) and **`56.9k–84.9k`** `updateOne`/sec (`2.01x–3.00x` in `relaxed`/`fast`;
-`3,649–4,438` `w16` in `durable`, `2.82x–4.21x`). On the `250k` `0..32`-index
-`InsertMany` producer scaling sweep (`~1.0 KB` 32-field payload, `1,000`-doc
-batches, `p=1, 2, 4, 8, 16, 32` in `relaxed`/`fast` and `p=1, 2, 4, 8, 16` in
-`durable`), TreeDB wins **42 of 42** foreground cells in `relaxed`
+`3,649–4,438` `w16` in `durable`, `2.82x–4.21x`). On the adaptive `106k–250k`-doc
+`0..32`-index `InsertMany` producer scaling sweep (`250k` docs at `idx=0..8`,
+`205k` at `idx=16`, `106k` at `idx=32` under `MAX_INDEX_ENTRIES=3,500,000`;
+`~1.0 KB` 32-field payload, `1,000`-doc batches, `p=1, 2, 4, 8, 16, 32` in
+`relaxed`/`fast` and `p=1, 2, 4, 8, 16` in `durable`), TreeDB wins **42 of 42** foreground cells in `relaxed`
 (`1.21x–4.85x`, peaking at **`1,102,241 docs/s`** at `idx=0, p=8`), **42 of
 42** in `fast` (`1.76x–5.22x`, peaking at **`1,493,659 docs/s`** at
 `idx=0, p=16`), and **33 of 35** foreground cells in `durable` (up to

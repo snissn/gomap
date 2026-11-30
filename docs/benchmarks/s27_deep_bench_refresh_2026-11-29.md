@@ -1,6 +1,6 @@
 # Sprint 27 Deep Benchmark Refresh — `1MM` `--tier large` (2026-11-29)
 
-Full 3-tier `--tier large` (`1,000,000` primary docs, `250,000` producer-scaling docs) deep benchmark refresh on `mikers-B560-DS3H-AC-Y1` (Intel Core i5-11400F, 12 threads, `linux/amd64`) at `main` commit `afe7e3dfb` against Docker `mongo:latest` (`v9.0.8`) and SQLite (`sqlite_bench`).
+Full 3-tier `--tier large` (`1,000,000` primary docs, `106,000–250,000` adaptive producer-scaling docs) deep benchmark refresh on `mikers-B560-DS3H-AC-Y1` (Intel Core i5-11400F, 12 threads, `linux/amd64`) at `main` commit `afe7e3dfb` against Docker `mongo:latest` (`v9.0.8`) and SQLite (`sqlite_bench`).
 
 This refresh captures the combined Sprint 25–27 optimization passes, culminating in the four Sprint 27 PRs:
 
@@ -81,7 +81,7 @@ Measured with `scripts/bench_collections_canonical.sh` (`-docs 1000000 -batch-si
 
 ## 2. Mongo API Full Sweep & Secondary-Index Scaling (`1,000,000` docs, standalone COW)
 
-Measured via `scripts/mongo_gateway_compare.sh` with `1,000,000` BSON documents, batch size `2,500`, `8` producers, `driver-command-raw` on both engines, and an identical 32-field (`~1.0 KB` per doc) payload plus the `age_1` range index. `fast` completed all seven index counts (`0, 1, 2, 4, 8, 16, 32`); `relaxed` and `durable` report `0, 1, 2, 4, 8, 16` (`idx=32` at `1MM` exceeded the `300s` per-cell timeout; `idx=32` is covered across all three tiers in the `250k` producer scaling sweep in Section 3.1).
+Measured via `scripts/mongo_gateway_compare.sh` with `1,000,000` BSON documents, batch size `2,500`, `8` producers, `driver-command-raw` on both engines, and an identical 32-field (`~1.0 KB` per doc) payload plus the `age_1` range index. `fast` completed all seven index counts (`0, 1, 2, 4, 8, 16, 32`); `relaxed` and `durable` report `0, 1, 2, 4, 8, 16` (`idx=32` at `1MM` exceeded the `300s` per-cell timeout; `idx=32` is covered across all three tiers in the `106k–250k` adaptive producer scaling sweep in Section 3.1).
 
 ### 2.1 `InsertMany` Load Throughput (Symmetric Foreground & Settled)
 
@@ -157,9 +157,11 @@ Both logical data+index (`TreeDB Data+index` vs. MongoDB `dbStats.totalSize`) an
 
 ---
 
-## 3. Mongo API `0..32` Index Producer Scaling & `0..2` Reader/Writer Scaling (`250k` docs)
+## 3. Mongo API `0..32` Index Producer Scaling (`106k–250k` adaptive) & `0..2` Reader/Writer Scaling (`250k` docs)
 
-### 3.1 `InsertMany` Producer Scaling (`0..32` Indexes, `250k` docs, `1,000`-Doc Batches, Foreground `docs/sec`)
+### 3.1 `InsertMany` Producer Scaling (`0..32` Indexes, `106k–250k` Adaptive Docs, `1,000`-Doc Batches, Foreground `docs/sec`)
+
+Under `MAX_INDEX_ENTRIES=3,500,000`, corpus size scales adaptively by index count: `250,000` docs at `idx=0..8`, `205,000` docs at `idx=16`, and `106,000` docs at `idx=32`.
 
 | tier | idx | p=1 TreeDB / MongoDB | p=4 TreeDB / MongoDB | p=8 TreeDB / MongoDB | p=16 TreeDB / MongoDB | p=32 TreeDB / MongoDB |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -204,5 +206,5 @@ Both logical data+index (`TreeDB Data+index` vs. MongoDB `dbStats.totalSize`) an
 ## Caveats
 
 - Collection insert numbers in Section 1 use `--tier large` (`1,000,000` docs, batch size `16,000`, `-count 1`) across all three durability tiers and `0..2` secondary indexes.
-- Section 2 (`Mongo API Full Sweep`, `1,000,000` docs) and Section 3.1 (`InsertMany Producer Scaling`, `250,000` docs) use `-doc-extra-index-fields 32` (`~1.0 KB` per doc) so all tested index counts share one identical document shape. `fast` completed all seven index counts (`0..32`) at `1,000,000` docs; `relaxed` and `durable` report `0..16` at `1,000,000` docs and `0..32` in the `250,000`-doc producer scaling sweep (`p=1..32` for `relaxed`/`fast`, `p=1..16` for `durable`).
+- Section 2 (`Mongo API Full Sweep`, `1,000,000` docs) and Section 3.1 (`InsertMany Producer Scaling`, adaptive `106,000–250,000` docs: `250k` at `idx=0..8`, `205k` at `idx=16`, `106k` at `idx=32` under `MAX_INDEX_ENTRIES=3,500,000`) use `-doc-extra-index-fields 32` (`~1.0 KB` per doc) so all tested index counts share one identical document shape. `fast` completed all seven index counts (`0..32`) at `1,000,000` docs; `relaxed` and `durable` report `0..16` at `1,000,000` docs and `0..32` in the adaptive producer scaling sweep (`p=1..32` for `relaxed`/`fast`, `p=1..16` for `durable`).
 - Other README benchmark sections (Qdrant 500K, VectorDBBench, YCSB, Collection Read/Lookup, Collection Concurrency, Typed Metadata Mutation, Vector Search Serving, Client-Shape Matrix, Matched-Recall Vector Server, and Indexed Text/Vector/Hybrid) were not re-run in this `deep_bench` pass and retain their existing linked sources.
