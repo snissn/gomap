@@ -17220,8 +17220,8 @@ func (db *DB) flushVlogRequests(l *lane, requests []vlogWriteRequest) {
 			dictID:               dictID,
 			dict:                 dict,
 			k:                    k,
-			rawLimit:             db.valueLogBlockRawLimit(l, writeMode, retainedStorageFirst || valueLogRecordsLookRetainedJSONLike(records[i:end])),
-			recordBlockK:         !retainedStorageFirst && db.valueLogBlockRawLimit(l, writeMode, false) > 0,
+			rawLimit:             db.valueLogBlockRawLimit(l, writeMode, blockCodec, retainedStorageFirst || valueLogRecordsLookRetainedJSONLike(records[i:end])),
+			recordBlockK:         !retainedStorageFirst && db.valueLogBlockRawLimit(l, writeMode, blockCodec, false) > 0,
 			probe:                probe,
 			rawBytes:             rawBytes,
 			retainedStorageFirst: retainedStorageFirst,
@@ -18709,8 +18709,8 @@ func (db *DB) appendValueLogInternalObserved(l *lane, dictID uint64, dict []byte
 		// the bounded preparers below.
 		prepareWriteMode = vlogWriteOff
 	}
-	rawLimit := db.valueLogBlockRawLimit(l, finalWriteMode, retainedStorageFirstBatch || valueLogRecordsLookRetainedJSONLike(records))
-	recordBlockK := !retainedStorageFirstBatch && db.valueLogBlockRawLimit(l, finalWriteMode, false) > 0
+	rawLimit := db.valueLogBlockRawLimit(l, finalWriteMode, finalBlockCodec, retainedStorageFirstBatch || valueLogRecordsLookRetainedJSONLike(records))
+	recordBlockK := !retainedStorageFirstBatch && db.valueLogBlockRawLimit(l, finalWriteMode, finalBlockCodec, false) > 0
 	preparedDictFrames, prepEncodeWallNs, prepareErr := db.prepareAppendFrames(
 		l,
 		dictID,

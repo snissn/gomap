@@ -1959,7 +1959,7 @@ func (db *DB) chooseValueLogRawWriteK(l *lane, records, maxPayloadBytes int, aut
 // Ordinary balanced compressed ingestion (both block and auto modes) bounds
 // cold point-read decode work to 32 KiB raw frames. Retained/template streams,
 // leaf pages, and size/throughput policies keep their uncapped storage policies.
-func (db *DB) valueLogBlockRawLimit(l *lane, writeMode vlogCompressionWriteMode, retained bool) int {
+func (db *DB) valueLogBlockRawLimit(l *lane, writeMode vlogCompressionWriteMode, codec valuelog.BlockCodec, retained bool) int {
 	if db == nil || writeMode != vlogWriteBlock || retained || db.valueLogTemplateEnabled ||
 		normalizeVlogAutoPolicy(db.valueLogAutoPolicy) != vlogAutoBalanced || db.isLeafLogAppendLane(l) {
 		return 0
@@ -1968,7 +1968,7 @@ func (db *DB) valueLogBlockRawLimit(l *lane, writeMode vlogCompressionWriteMode,
 	if mode != vlogCompressionAuto && mode != vlogCompressionBlock {
 		return 0
 	}
-	if db.valueLogBlockCodec == valuelog.BlockCodecZSTD {
+	if codec == valuelog.BlockCodecZSTD {
 		return 8 << 10
 	}
 	return 32 << 10
@@ -1994,7 +1994,7 @@ func nextValueLogFrameEnd(records []valuelog.Record, start, k, rawLimit int) int
 
 func (db *DB) chooseValueLogBlockWriteK(l *lane, records, rawPayloadBytes int, codec valuelog.BlockCodec) int {
 	if records <= 1 {
-		if db.valueLogBlockRawLimit(l, vlogWriteBlock, false) == 0 {
+		if db.valueLogBlockRawLimit(l, vlogWriteBlock, codec, false) == 0 {
 			recordLaneVlogBlockK(l, codec, 1)
 		}
 		return 1
@@ -2072,7 +2072,7 @@ func (db *DB) chooseValueLogBlockWriteK(l *lane, records, rawPayloadBytes int, c
 		k = valuelog.MaxFrameK
 	}
 	k = db.clampLiveLeafLogFrameK(l, k)
-	if db.valueLogBlockRawLimit(l, vlogWriteBlock, false) == 0 {
+	if db.valueLogBlockRawLimit(l, vlogWriteBlock, codec, false) == 0 {
 		recordLaneVlogBlockK(l, codec, k)
 	}
 	return k
