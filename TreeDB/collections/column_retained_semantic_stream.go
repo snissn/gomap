@@ -1979,8 +1979,12 @@ func acquireColumnDeclaredValueSlab(n int) []columnDeclaredValue {
 	if n <= columnDeclaredValueSlabPoolMaxElements {
 		select {
 		case pooled := <-columnDeclaredValueSlabPool:
-			if cap(pooled) >= n {
+			if cap(pooled) == n {
 				return pooled[:n]
+			}
+			select {
+			case columnDeclaredValueSlabPool <- pooled[:0]:
+			default:
 			}
 		default:
 		}

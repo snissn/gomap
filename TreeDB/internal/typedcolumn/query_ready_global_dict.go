@@ -16,6 +16,8 @@ const (
 	queryReadyGlobalDictHeader  = 16
 )
 
+var errQueryReadyGlobalDictSkipSparse = errors.New("typedcolumn: skip sparse global dictionary")
+
 type queryReadyPersistedGlobalDictView struct {
 	name        string
 	emptyGlobal int
@@ -94,18 +96,24 @@ func buildQueryReadyGlobalDictSection(partImages []ColumnPartImage) ([]byte, err
 		values      []string
 		byPart      [][]int32
 	}
-	encodedCols := make([]encodedCol, len(colNames))
-	for ci, colName := range colNames {
+	encodedCols := make([]encodedCol, 0, len(colNames))
+	for _, colName := range colNames {
 		vals, byPart, emptyGlobal, err := buildGlobalDictColumnForPartImages(partImages, colName, hasNullable[colName])
+		if errors.Is(err, errQueryReadyGlobalDictSkipSparse) {
+			continue
+		}
 		if err != nil {
 			return nil, err
 		}
-		encodedCols[ci] = encodedCol{
+		encodedCols = append(encodedCols, encodedCol{
 			name:        colName,
 			emptyGlobal: int32(emptyGlobal),
 			values:      vals,
 			byPart:      byPart,
-		}
+		})
+	}
+	if len(encodedCols) == 0 {
+		return nil, nil
 	}
 
 	// Calculate total size: header + column directory + payloads.
@@ -243,7 +251,7 @@ func buildGlobalDictColumnForPartImages(partImages []ColumnPartImage, column str
 		}
 		shardMaps := make([]map[string]int, numShards)
 		shardVals := make([][]string, numShards)
-		shardHint := max(1024, (len(firstEntries)*numParts)/(numShards*4))
+		shardHint := min(max(1024, len(firstEntries)/numShards), 65536)
 		for s := 0; s < numShards; s++ {
 			shardMaps[s] = make(map[string]int, shardHint)
 			shardVals[s] = make([]string, 0, shardHint)
@@ -291,6 +299,10 @@ func buildGlobalDictColumnForPartImages(partImages []ColumnPartImage, column str
 							if e.code > maxCode {
 								maxCode = e.code
 							}
+						}
+						if maxCode >= 0 && maxCode+1 > int64(len(entries))*4+256 {
+							decErrs[worker] = errQueryReadyGlobalDictSkipSparse
+							return
 						}
 						packed := make([]uint32, int(maxCode)+1)
 						for i := range packed {
@@ -429,6 +441,9 @@ func buildGlobalDictColumnForPartImages(partImages []ColumnPartImage, column str
 				maxCode = e.code
 			}
 		}
+		if maxCode >= 0 && maxCode+1 > int64(len(entries))*4+256 {
+			return nil, nil, -1, errQueryReadyGlobalDictSkipSparse
+		}
 		translation := make([]int32, int(maxCode)+1)
 		for i := range translation {
 			translation[i] = -1
@@ -467,60 +482,79 @@ func parseQueryReadyGlobalDictSection(data []byte, expectedParts int) (map[strin
 	if binary.LittleEndian.Uint16(data[6:8]) != 0 {
 		return nil, errors.New("typedcolumn: global dict reserved header bytes are nonzero")
 	}
-	numCols := int(binary.LittleEndian.Uint32(data[8:12]))
-	numParts := int(binary.LittleEndian.Uint32(data[12:16]))
-	if numParts != expectedParts {
-		return nil, fmt.Errorf("typedcolumn: global dict parts=%d want %d", numParts, expectedParts)
+	dataLen := uint64(len(data))
+	numColsU64 := uint64(binary.LittleEndian.Uint32(data[8:12]))
+	numPartsU64 := uint64(binary.LittleEndian.Uint32(data[12:16]))
+	if expectedParts < 0 || numPartsU64 != uint64(expectedParts) {
+		return nil, fmt.Errorf("typedcolumn: global dict parts=%d want %d", numPartsU64, expectedParts)
 	}
+	if numColsU64 > (dataLen-uint64(queryReadyGlobalDictHeader))/56 {
+		return nil, fmt.Errorf("typedcolumn: global dict cols=%d exceed section size=%d", numColsU64, len(data))
+	}
+	numCols := int(numColsU64)
+	numParts := int(numPartsU64)
 	out := make(map[string]queryReadyPersistedGlobalDictView, numCols)
-	pos := queryReadyGlobalDictHeader
+	pos := uint64(queryReadyGlobalDictHeader)
 	for i := 0; i < numCols; i++ {
-		if pos+4 > len(data) {
+		if dataLen-pos < 4 {
 			return nil, errors.New("typedcolumn: truncated global dict column name length")
 		}
-		nameLen := int(binary.LittleEndian.Uint32(data[pos : pos+4]))
+		nameLenU64 := uint64(binary.LittleEndian.Uint32(data[pos : pos+4]))
 		pos += 4
-		if pos+nameLen+48 > len(data) {
+		if nameLenU64 > dataLen-pos || dataLen-pos-nameLenU64 < 52 {
 			return nil, errors.New("typedcolumn: truncated global dict column entry")
 		}
-		name := string(data[pos : pos+nameLen])
-		pos += nameLen
+		name := string(data[pos : pos+nameLenU64])
+		pos += nameLenU64
 		emptyGlobal := int(int32(binary.LittleEndian.Uint32(data[pos : pos+4])))
 		pos += 4
-		numValues := int(binary.LittleEndian.Uint32(data[pos : pos+4]))
+		numValuesU64 := uint64(binary.LittleEndian.Uint32(data[pos : pos+4]))
 		pos += 4
-		stringsOff := int(binary.LittleEndian.Uint64(data[pos : pos+8]))
+		stringsOffU64 := binary.LittleEndian.Uint64(data[pos : pos+8])
 		pos += 8
-		stringsLen := int(binary.LittleEndian.Uint64(data[pos : pos+8]))
+		stringsLenU64 := binary.LittleEndian.Uint64(data[pos : pos+8])
 		pos += 8
-		strEndsOff := int(binary.LittleEndian.Uint64(data[pos : pos+8]))
+		strEndsOffU64 := binary.LittleEndian.Uint64(data[pos : pos+8])
 		pos += 8
-		partOffsOff := int(binary.LittleEndian.Uint64(data[pos : pos+8]))
+		partOffsOffU64 := binary.LittleEndian.Uint64(data[pos : pos+8])
 		pos += 8
-		remapsOff := int(binary.LittleEndian.Uint64(data[pos : pos+8]))
+		remapsOffU64 := binary.LittleEndian.Uint64(data[pos : pos+8])
 		pos += 8
-		remapsCount := int(binary.LittleEndian.Uint32(data[pos : pos+4]))
+		remapsCountU64 := uint64(binary.LittleEndian.Uint32(data[pos : pos+4]))
 		pos += 4
 
-		if stringsOff < 0 || stringsLen < 0 || stringsOff+stringsLen > len(data) {
-			return nil, fmt.Errorf("typedcolumn: global dict %s strings range out of bounds", name)
+		if stringsOffU64 > dataLen || stringsLenU64 > dataLen-stringsOffU64 {
+			return nil, fmt.Errorf("typedcolumn: global dict %s strings out of bounds", name)
 		}
-		strEndsLen := numValues * 4
-		if strEndsOff < 0 || strEndsOff+strEndsLen > len(data) {
-			return nil, fmt.Errorf("typedcolumn: global dict %s str ends out of bounds", name)
+		if numValuesU64 > dataLen/4 {
+			return nil, fmt.Errorf("typedcolumn: global dict %s strEnds count overflow", name)
 		}
-		partOffsLen := (numParts + 1) * 4
-		if partOffsOff < 0 || partOffsOff+partOffsLen > len(data) {
-			return nil, fmt.Errorf("typedcolumn: global dict %s part offsets out of bounds", name)
+		strEndsLenU64 := numValuesU64 * 4
+		if strEndsOffU64 > dataLen || strEndsLenU64 > dataLen-strEndsOffU64 {
+			return nil, fmt.Errorf("typedcolumn: global dict %s strEnds out of bounds", name)
 		}
-		remapsLen := remapsCount * 4
-		if remapsOff < 0 || remapsOff+remapsLen > len(data) {
+		if numPartsU64+1 > dataLen/4 {
+			return nil, fmt.Errorf("typedcolumn: global dict %s partOffs count overflow", name)
+		}
+		partOffsLenU64 := (numPartsU64 + 1) * 4
+		if partOffsOffU64 > dataLen || partOffsLenU64 > dataLen-partOffsOffU64 {
+			return nil, fmt.Errorf("typedcolumn: global dict %s partOffs out of bounds", name)
+		}
+		if remapsCountU64 > dataLen/4 {
+			return nil, fmt.Errorf("typedcolumn: global dict %s remaps count overflow", name)
+		}
+		remapsLenU64 := remapsCountU64 * 4
+		if remapsOffU64 > dataLen || remapsLenU64 > dataLen-remapsOffU64 {
 			return nil, fmt.Errorf("typedcolumn: global dict %s remaps out of bounds", name)
 		}
+		stringsOff, stringsLen := int(stringsOffU64), int(stringsLenU64)
+		strEndsOff, strEndsLen := int(strEndsOffU64), int(strEndsLenU64)
+		partOffsOff, partOffsLen := int(partOffsOffU64), int(partOffsLenU64)
+		remapsOff, remapsLen := int(remapsOffU64), int(remapsLenU64)
 		out[name] = queryReadyPersistedGlobalDictView{
 			name:        name,
 			emptyGlobal: emptyGlobal,
-			numValues:   numValues,
+			numValues:   int(numValuesU64),
 			numParts:    numParts,
 			strings:     data[stringsOff : stringsOff+stringsLen],
 			strEndOffs:  data[strEndsOff : strEndsOff+strEndsLen],

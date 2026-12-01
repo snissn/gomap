@@ -182,7 +182,22 @@ func BuildQueryReadyBaseGeneration(identity QueryReadyBaseIdentity, inputs []Que
 	if err != nil {
 		return QueryReadyBaseBuildResult{}, err
 	}
-	out := make([]byte, plan.totalBytes)
+	var maxGlobalDict int64
+	for i := range plan.parts {
+		if b := EstimateQueryReadyGlobalDictUpperBound(plan.parts[i].parsed); b > 0 {
+			if b <= math.MaxInt64-maxGlobalDict {
+				maxGlobalDict += b
+			}
+		}
+	}
+	if maxGlobalDict > 0 {
+		maxGlobalDict += int64(8 + queryReadyGlobalDictHeader + len(plan.parts)*16 + 256)
+	}
+	outCap := plan.totalBytes
+	if maxGlobalDict > 0 && maxGlobalDict <= int64(math.MaxInt-plan.totalBytes) {
+		outCap = plan.totalBytes + int(maxGlobalDict)
+	}
+	out := make([]byte, plan.totalBytes, outCap)
 	result := encodeQueryReadyBaseGeneration(identity, plan, out)
 	if len(plan.parts) > 0 {
 		partImages := make([]ColumnPartImage, len(plan.parts))
@@ -198,18 +213,27 @@ func BuildQueryReadyBaseGeneration(identity QueryReadyBaseIdentity, inputs []Que
 			if err != nil {
 				return QueryReadyBaseBuildResult{}, err
 			}
-			grown := make([]byte, gdOffset+len(globalDictBytes))
-			copy(grown, result.Bytes)
-			copy(grown[gdOffset:], globalDictBytes)
+			newTotal := gdOffset + len(globalDictBytes)
+			var dst []byte
+			if newTotal <= cap(result.Bytes) {
+				oldLen := len(result.Bytes)
+				dst = result.Bytes[:newTotal]
+				clear(dst[oldLen:gdOffset])
+				copy(dst[gdOffset:], globalDictBytes)
+			} else {
+				dst = make([]byte, newTotal)
+				copy(dst, result.Bytes)
+				copy(dst[gdOffset:], globalDictBytes)
+			}
 			gdCRC := crc32.Checksum(globalDictBytes, queryReadyBaseCRCTable)
-			binary.LittleEndian.PutUint64(grown[72:80], uint64(len(grown)))
-			binary.LittleEndian.PutUint64(grown[80:88], uint64(gdOffset))
-			binary.LittleEndian.PutUint64(grown[88:96], uint64(len(globalDictBytes)))
-			binary.LittleEndian.PutUint32(grown[96:100], gdCRC)
-			clear(grown[100:128])
-			binary.LittleEndian.PutUint32(grown[52:56], queryReadyBaseHeaderChecksum(grown[:queryReadyBaseHeaderBytes]))
-			result.Bytes = grown
-			result.Stats.OutputBytes = int64(len(grown))
+			binary.LittleEndian.PutUint64(dst[72:80], uint64(len(dst)))
+			binary.LittleEndian.PutUint64(dst[80:88], uint64(gdOffset))
+			binary.LittleEndian.PutUint64(dst[88:96], uint64(len(globalDictBytes)))
+			binary.LittleEndian.PutUint32(dst[96:100], gdCRC)
+			clear(dst[100:128])
+			binary.LittleEndian.PutUint32(dst[52:56], queryReadyBaseHeaderChecksum(dst[:queryReadyBaseHeaderBytes]))
+			result.Bytes = dst
+			result.Stats.OutputBytes = int64(len(dst))
 		}
 	}
 	result.Stats.BuildTime = time.Since(started)
@@ -488,14 +512,7 @@ func (p *QueryReadyBaseStreamingPlan) Emit(load func(int) (QueryReadyBasePartInp
 		return QueryReadyBaseBuildResult{}, errors.New("typedcolumn: invalid query-ready streaming emit")
 	}
 	started := time.Now()
-	gdReserve := p.maxGlobalDictBytes
-	if gdReserve > 16<<20 {
-		gdReserve = gdReserve/4 + 4<<20
-		if gdReserve > p.maxGlobalDictBytes {
-			gdReserve = p.maxGlobalDictBytes
-		}
-	}
-	out := make([]byte, p.totalBytes, p.totalBytes+gdReserve)
+	out := make([]byte, p.totalBytes, p.totalBytes+p.maxGlobalDictBytes)
 	binary.LittleEndian.PutUint32(out[0:4], queryReadyBaseMagic)
 	binary.LittleEndian.PutUint16(out[4:6], queryReadyBaseVersion)
 	binary.LittleEndian.PutUint64(out[8:16], p.identity.Generation)
@@ -1245,6 +1262,7 @@ func openQueryReadyBaseGeneration(data []byte, expected QueryReadyBaseIdentity, 
 			globalDicts, gdErr = parseQueryReadyGlobalDictSection(globalDictBytes, len(parts))
 		}()
 	}
+	defer gdWG.Wait()
 	workers := runtime.GOMAXPROCS(0)
 	if workers > 12 {
 		workers = 12

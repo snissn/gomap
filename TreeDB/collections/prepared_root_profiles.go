@@ -166,6 +166,13 @@ func (c *Collection) profilePreparedColumnLateRoots(input columnWritePublishInpu
 	if err != nil {
 		return nil, empty, err
 	}
+	if locatorRoot != 0 {
+		for i := range input.documents {
+			if isColumnPrimaryRowLocatorRangeKey(input.documents[i].ID) {
+				return nil, empty, fmt.Errorf("%w: document ID collides with range locator prefix", ErrPreparedInsertIneligible)
+			}
+		}
+	}
 	var locatorKeys [][]byte
 	useRangeLocator := false
 	if columnMetaAllowsRangeLocators(input.meta) {

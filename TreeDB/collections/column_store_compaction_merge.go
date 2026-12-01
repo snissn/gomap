@@ -54,7 +54,7 @@ func planInsertOnlyCompactionMergeWindows(records []columnManifestRecord, target
 		if rows <= 0 {
 			continue
 		}
-		if rows < targetRows || forceRecompress {
+		if rows < targetRows || (forceRecompress && rows <= targetRows) {
 			candidates = append(candidates, insertOnlyMergeCandidate{generation: gen, rows: rows})
 		}
 	}

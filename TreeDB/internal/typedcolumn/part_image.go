@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"sort"
 	"time"
+	"unsafe"
 )
 
 const columnPartImageVersion uint16 = 4
@@ -170,6 +171,8 @@ func (p *PreparedColumnPartImage) EstimatedBytes() int64 {
 	for i := range p.builder.sections {
 		total += int64(p.builder.sections[i].payloadLen())
 	}
+	total += int64(cap(p.pruningRaw))
+	total += int64(cap(p.pruningPartIDOffset)) * int64(unsafe.Sizeof(int(0)))
 	return total
 }
 

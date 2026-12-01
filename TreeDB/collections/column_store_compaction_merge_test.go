@@ -114,3 +114,30 @@ func TestColumnStoreCompactMergesInsertOnlyPartsBoundedMemory(t *testing.T) {
 		t.Fatalf("Get(evt-0009) after delete: len=%d err=%v", len(doc), err)
 	}
 }
+
+func TestPlanInsertOnlyMergeWindowsSkipsOversizedForceRecompress(t *testing.T) {
+	val, err := encodeColumnManifestPartRecord(ColumnPreparedAsset{
+		PartRole: ColumnManifestPartRoleBase,
+		Rows:     500000,
+		Bytes:    64,
+		Reason:   string(ColumnPublishOperationInsert),
+		Ref:      ColumnAssetRef{Namespace: "test", Kind: ColumnAssetKindTCS1PartImage, Generation: 1, PartID: 1, FileID: 1, Length: 64, Checksum: 1},
+	})
+	if err != nil {
+		t.Fatalf("encodeColumnManifestPartRecord: %v", err)
+	}
+	rec := columnManifestRecord{
+		key:   append([]byte(nil), columnManifestPartRecordPrefixBytes...),
+		value: val,
+	}
+	windows, hasMut, err := planInsertOnlyCompactionMergeWindows([]columnManifestRecord{rec}, 128000, true)
+	if err != nil {
+		t.Fatalf("planInsertOnlyCompactionMergeWindows: %v", err)
+	}
+	if hasMut {
+		t.Fatalf("unexpected hasMutation=true")
+	}
+	if len(windows) != 0 {
+		t.Fatalf("expected oversized 500k generation to be skipped under targetRows=128k, got windows=%v", windows)
+	}
+}

@@ -388,6 +388,38 @@ func buildInt64ValueRowIndex(desc ColumnPartDescriptor, columnDesc ColumnPartCol
 	if maxDistinct > 0 && column.Definition.Type == ColumnTypeLowCardinalityCode && column.Definition.Cardinality > uint32(maxDistinct) {
 		return Int64ValueRowIndex{}, false, nil
 	}
+	var reader GranuleReader
+	if maxDistinct > 0 {
+		seen := make(map[int64]struct{}, min(maxDistinct+1, desc.RowCount))
+		for i, block := range column.Blocks {
+			if i >= len(columnDesc.Blocks) {
+				return Int64ValueRowIndex{}, false, fmt.Errorf("typedcolumn: pruning column %s block %d missing descriptor", columnDesc.Name, i)
+			}
+			if block.Descriptor != columnDesc.Blocks[i] {
+				return Int64ValueRowIndex{}, false, fmt.Errorf("typedcolumn: pruning column %s block %d descriptor mismatch", columnDesc.Name, i)
+			}
+			g := block.Granule
+			if g.NullCount != 0 || g.DefaultCount != 0 {
+				return Int64ValueRowIndex{}, false, nil
+			}
+			values, err := reader.DecodeIntegerAsInt64Into(reader.values[:0], column.Definition.Type, g)
+			if err != nil {
+				return Int64ValueRowIndex{}, false, fmt.Errorf("typedcolumn: pruning column %s block %d decode: %w", columnDesc.Name, i, err)
+			}
+			reader.values = values
+			if len(values) != block.Descriptor.RowCount {
+				return Int64ValueRowIndex{}, false, fmt.Errorf("typedcolumn: pruning column %s block %d values=%d want rows=%d", columnDesc.Name, i, len(values), block.Descriptor.RowCount)
+			}
+			for _, value := range values {
+				if _, ok := seen[value]; !ok {
+					if len(seen) >= maxDistinct {
+						return Int64ValueRowIndex{}, false, nil
+					}
+					seen[value] = struct{}{}
+				}
+			}
+		}
+	}
 	index := Int64ValueRowIndex{
 		Envelope: ColumnPruningEnvelope{
 			Version:     ColumnPruningEnvelopeVersion,
@@ -405,8 +437,7 @@ func buildInt64ValueRowIndex(desc ColumnPartDescriptor, columnDesc ColumnPartCol
 		Blocks:  make([]Int64PruningBlock, 0, len(column.Blocks)),
 		Entries: make([]Int64PruningEntry, 0, desc.RowCount),
 	}
-	var reader GranuleReader
-	var seen map[int64]struct{}
+
 	for i, block := range column.Blocks {
 		if i >= len(columnDesc.Blocks) {
 			return Int64ValueRowIndex{}, false, fmt.Errorf("typedcolumn: pruning column %s block %d missing descriptor", columnDesc.Name, i)
@@ -428,17 +459,7 @@ func buildInt64ValueRowIndex(desc ColumnPartDescriptor, columnDesc ColumnPartCol
 		}
 		index.Blocks = append(index.Blocks, Int64PruningBlock{Index: i, FirstRow: block.Descriptor.FirstRow, RowCount: block.Descriptor.RowCount, HasMinMax: g.HasMinMax, Min: g.Min, Max: g.Max})
 		for row, value := range values {
-			if maxDistinct > 0 {
-				if seen == nil {
-					seen = make(map[int64]struct{}, min(maxDistinct+1, desc.RowCount))
-				}
-				if _, ok := seen[value]; !ok {
-					if len(seen) >= maxDistinct {
-						return Int64ValueRowIndex{}, false, nil
-					}
-					seen[value] = struct{}{}
-				}
-			}
+
 			index.Entries = append(index.Entries, Int64PruningEntry{Value: value, Row: block.Descriptor.FirstRow + row})
 		}
 	}

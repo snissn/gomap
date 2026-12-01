@@ -301,3 +301,28 @@ func TestQueryReadyStreamingPlanReservesConcurrentEmitterWorkspace(t *testing.T)
 		t.Fatalf("expected peak with 4 emit workers (%d) > peak with 1 emit worker (%d)", peak4, peak1)
 	}
 }
+
+func TestParseQueryReadyGlobalDictSectionRejectsOverflowRanges(t *testing.T) {
+	// Build a minimal header + 1 column entry whose stringsOff+stringsLen overflows uint64/int.
+	buf := make([]byte, queryReadyGlobalDictHeader+4+1+52)
+	binary.LittleEndian.PutUint32(buf[0:4], queryReadyGlobalDictMagic)
+	binary.LittleEndian.PutUint16(buf[4:6], queryReadyGlobalDictVersion)
+	binary.LittleEndian.PutUint32(buf[8:12], 1)
+	binary.LittleEndian.PutUint32(buf[12:16], 1)
+	pos := queryReadyGlobalDictHeader
+	binary.LittleEndian.PutUint32(buf[pos:pos+4], 1)
+	pos += 4
+	buf[pos] = 'a'
+	pos++
+	binary.LittleEndian.PutUint32(buf[pos:pos+4], 0)
+	pos += 4
+	binary.LittleEndian.PutUint32(buf[pos:pos+4], 1)
+	pos += 4
+	// stringsOff = math.MaxUint64 - 4, stringsLen = 16 -> addition wraps if unchecked
+	binary.LittleEndian.PutUint64(buf[pos:pos+8], ^uint64(0)-4)
+	pos += 8
+	binary.LittleEndian.PutUint64(buf[pos:pos+8], 16)
+	if _, err := parseQueryReadyGlobalDictSection(buf, 1); err == nil {
+		t.Fatalf("expected overflow range error, got nil")
+	}
+}

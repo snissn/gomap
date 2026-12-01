@@ -267,6 +267,9 @@ func (c *Collection) PrepareQueryReadyColumnGeneration(ctx context.Context, opti
 	primaryBases := make([]int64, len(refs))
 	var runningRows int64
 	for index, source := range refs {
+		if source.Role != ColumnManifestPartRoleBase || (source.Reason != "" && source.Reason != ColumnPublishOperationInsert) {
+			return nil, fmt.Errorf("%w: query-ready preparation requires insert-only base typed-column parts", ErrColumnQueryPlanUnsupported)
+		}
 		if source.Ref.Length <= 0 {
 			return nil, fmt.Errorf("collections: query-ready source[%d] has invalid length %d", index, source.Ref.Length)
 		}

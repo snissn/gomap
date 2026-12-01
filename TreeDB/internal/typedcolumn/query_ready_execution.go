@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unsafe"
 )
 
 // QueryReadyOperatorKind names the shared encoded reductions used by the
@@ -695,7 +696,7 @@ func buildQueryReadyExecutionDomainFromPartImages(reader *QueryReadyBaseDeltaRea
 				defer wg.Done()
 				m := make(map[string]int, totalEntries/(numShards*4)+16)
 				vals := make([]string, 0, totalEntries/(numShards*4)+16)
-				if shard == 0 && hasNullable {
+				if shard == shardHash("") && hasNullable {
 					m[""] = 0
 					vals = append(vals, "")
 				}
@@ -1935,7 +1936,7 @@ func (r *QueryReadyOperator) runDirectAnalyticParallel(stats QueryReadyExecution
 		if len(r.predicates) != 0 {
 			return queryReadyFusedParallelResult{}, false
 		}
-		return r.runDirectGroupCountParallel(stats, workers), true
+		return r.runDirectGroupCountParallel(stats, workers)
 	case QueryReadyOperatorSumSecondOfDaySquare:
 		if len(r.predicates) != 0 {
 			return queryReadyFusedParallelResult{}, false
@@ -1950,9 +1951,19 @@ func (r *QueryReadyOperator) runDirectAnalyticParallel(stats QueryReadyExecution
 	}
 }
 
-func (r *QueryReadyOperator) runDirectGroupCountParallel(stats QueryReadyExecutionStats, workers int) queryReadyFusedParallelResult {
-	started := time.Now()
+func (r *QueryReadyOperator) runDirectGroupCountParallel(stats QueryReadyExecutionStats, workers int) (queryReadyFusedParallelResult, bool) {
 	groups := len(r.counts)
+	const maxParallelGroupCountBytes = int64(64 << 20)
+	if perWorkerBytes := int64(groups) * int64(unsafe.Sizeof(int(0))); perWorkerBytes > 0 {
+		maxWorkers := int(maxParallelGroupCountBytes / perWorkerBytes)
+		if workers > maxWorkers {
+			workers = maxWorkers
+		}
+	}
+	if workers < 2 {
+		return queryReadyFusedParallelResult{}, false
+	}
+	started := time.Now()
 	workerCounts := make([][]int, workers)
 	workerErrs := make([]error, workers)
 	workerCodes := make([]int, workers)
@@ -2016,7 +2027,7 @@ func (r *QueryReadyOperator) runDirectGroupCountParallel(stats QueryReadyExecuti
 	elapsed := time.Since(started).Nanoseconds()
 	for w := range workerErrs {
 		if workerErrs[w] != nil {
-			return queryReadyFusedParallelResult{result: QueryReadyOperatorResult{Stats: stats}, err: workerErrs[w]}
+			return queryReadyFusedParallelResult{result: QueryReadyOperatorResult{Stats: stats}, err: workerErrs[w]}, true
 		}
 		for g, c := range workerCounts[w] {
 			r.counts[g] += c
@@ -2042,7 +2053,7 @@ func (r *QueryReadyOperator) runDirectGroupCountParallel(stats QueryReadyExecuti
 	shapeStart := time.Now()
 	if err := r.shapeGroups(0, &stats); err != nil {
 		stats.GroupingNanos = time.Since(shapeStart).Nanoseconds()
-		return queryReadyFusedParallelResult{result: QueryReadyOperatorResult{Stats: stats}, err: err}
+		return queryReadyFusedParallelResult{result: QueryReadyOperatorResult{Stats: stats}, err: err}, true
 	}
 	stats.GroupingNanos = time.Since(shapeStart).Nanoseconds()
 	orderStart := time.Now()
@@ -2050,7 +2061,7 @@ func (r *QueryReadyOperator) runDirectGroupCountParallel(stats QueryReadyExecuti
 	stats.OrderingTopKNanos = time.Since(orderStart).Nanoseconds()
 	stats.GroupsReturned = len(r.resultGroups)
 	stats.ScratchBytes = r.scratchBytes()
-	return queryReadyFusedParallelResult{result: QueryReadyOperatorResult{Groups: r.resultGroups, Stats: stats}}
+	return queryReadyFusedParallelResult{result: QueryReadyOperatorResult{Groups: r.resultGroups, Stats: stats}}, true
 }
 
 func (r *QueryReadyOperator) runDirectSumSecondOfDaySquareParallel(stats QueryReadyExecutionStats, workers int) queryReadyFusedParallelResult {
@@ -2137,8 +2148,18 @@ func (r *QueryReadyOperator) runDirectGroupHourCountParallel(stats QueryReadyExe
 			return queryReadyFusedParallelResult{}, false
 		}
 	}
-	started := time.Now()
 	hourLen := len(r.hourCounts)
+	const maxParallelHourHistBytes = int64(64 << 20)
+	if perWorkerBytes := int64(hourLen) * int64(unsafe.Sizeof(int(0))); perWorkerBytes > 0 {
+		maxWorkers := int(maxParallelHourHistBytes / perWorkerBytes)
+		if workers > maxWorkers {
+			workers = maxWorkers
+		}
+	}
+	if workers < 2 {
+		return queryReadyFusedParallelResult{}, false
+	}
+	started := time.Now()
 	workerHours := make([][]int, workers)
 	workerErrs := make([]error, workers)
 	workerRows := make([]int, workers)

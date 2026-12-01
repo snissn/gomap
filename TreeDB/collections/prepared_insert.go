@@ -445,21 +445,26 @@ func (c *Collection) PrepareInsertBatchOwned(ids, documents [][]byte, maxOwnedBy
 		err        error
 	}
 	var walDone chan preparedWALResult
+	semanticMaxOwned := maxOwnedBytes
 	if c.db != nil && c.db.CommandWALEnabled() {
-		walDurability := c.db.DurabilityMode()
-		walName := meta.Name
-		walDone = make(chan preparedWALResult, 1)
-		go func() {
-			docs := collectionDocumentsFromNoIndexEntries(entries)
-			var payload []byte
-			var encodeErr error
-			if walDurability == backenddb.DurabilityDurable {
-				payload, encodeErr = commitlog.EncodeCollectionInsertBatchByIDPayloadCompressed(walName, docs)
-			} else {
-				payload, encodeErr = commitlog.EncodeCollectionInsertBatchByIDPayload(walName, docs)
-			}
-			walDone <- preparedWALResult{payload: payload, durability: walDurability, err: encodeErr}
-		}()
+		walReserveBytes := saturatingAddNonNegativeInt64(inputBytes, int64(len(orderedIDs))*64+4096)
+		if walReserveBytes < maxOwnedBytes/2 {
+			semanticMaxOwned = maxOwnedBytes - walReserveBytes
+			walDurability := c.db.DurabilityMode()
+			walName := meta.Name
+			walDone = make(chan preparedWALResult, 1)
+			go func() {
+				docs := collectionDocumentsFromNoIndexEntries(entries)
+				var payload []byte
+				var encodeErr error
+				if walDurability == backenddb.DurabilityDurable {
+					payload, encodeErr = commitlog.EncodeCollectionInsertBatchByIDPayloadCompressed(walName, docs)
+				} else {
+					payload, encodeErr = commitlog.EncodeCollectionInsertBatchByIDPayload(walName, docs)
+				}
+				walDone <- preparedWALResult{payload: payload, durability: walDurability, err: encodeErr}
+			}()
+		}
 	}
 	waitWAL := func() preparedWALResult {
 		if walDone == nil {
@@ -470,7 +475,7 @@ func (c *Collection) PrepareInsertBatchOwned(ids, documents [][]byte, maxOwnedBy
 		return res
 	}
 	defer func() { _ = waitWAL() }()
-	retained, err := prepareColumnRetainedSemanticStreamV1StorageDocumentsWithIDsBudget(*cfg, orderedIDs, orderedDocs, maxOwnedBytes)
+	retained, err := prepareColumnRetainedSemanticStreamV1StorageDocumentsWithIDsBudget(*cfg, orderedIDs, orderedDocs, semanticMaxOwned)
 	if err != nil {
 		waitWAL()
 		return nil, err
@@ -518,7 +523,7 @@ func (c *Collection) PrepareInsertBatchOwned(ids, documents [][]byte, maxOwnedBy
 		}
 	}
 	var preparedTypedImage *preparedTypedColumnPartImage
-	if typedBatch != nil {
+	if typedBatch != nil && ownedBeforeTyped <= maxOwnedBytes && preparedTypedBatchBackingBytes(typedBatch) <= (maxOwnedBytes-ownedBeforeTyped)/2 {
 		preparedTypedImage, err = prepareTypedColumnPartImageFromPreparedBatch(typedBatch)
 		if err != nil {
 			if retained.semanticStreamBlocks != nil {
