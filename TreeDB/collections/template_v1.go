@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"math"
 	"runtime"
 	"slices"
@@ -1125,10 +1124,11 @@ func EncodeTemplateV1Document(fields []string, values []any) ([]byte, error) {
 }
 
 type TemplateV1Encoder struct {
-	emitted  map[[32]byte]struct{}
-	ids      map[[32]byte]uint64
-	scope    templateV1EncoderScope
-	hasScope bool
+	emitted    map[[32]byte]struct{}
+	ids        map[[32]byte]uint64
+	scope      templateV1EncoderScope
+	hasScope   bool
+	shapeCache *templateV1EncoderShapeCache
 }
 
 type templateV1EncoderScope struct {
@@ -1141,6 +1141,18 @@ func (e *TemplateV1Encoder) Reset() {
 	e.ids = nil
 	e.scope = templateV1EncoderScope{}
 	e.hasScope = false
+	e.shapeCache = nil
+}
+
+// EncodeDocumentJSON parses a JSON object document and encodes it directly to
+// template-v1 wire format using pooled streaming scratch. When all object
+// shapes in the document have learned template IDs, it emits TD1D directly in
+// one pass without TD1H conversion; otherwise it falls back to TD1I/TD1H.
+func (e *TemplateV1Encoder) EncodeDocumentJSON(raw []byte) ([]byte, error) {
+	s := getTemplateV1JSONStreamEncoder()
+	out, err := s.encodeDocument(raw, e)
+	putTemplateV1JSONStreamEncoder(s)
+	return out, err
 }
 
 func (e *TemplateV1Encoder) EncodeDocument(fields []string, values []any) ([]byte, error) {
@@ -1191,6 +1203,7 @@ func (e *TemplateV1Encoder) learnTemplateV1Templates(collection *Collection, tem
 	if e.hasScope && e.scope != scope {
 		e.emitted = nil
 		e.ids = nil
+		e.shapeCache = nil
 	}
 	e.scope = scope
 	e.hasScope = true
@@ -1200,6 +1213,9 @@ func (e *TemplateV1Encoder) learnTemplateV1Templates(collection *Collection, tem
 	for _, tpl := range templates {
 		if tpl.id == 0 {
 			continue
+		}
+		if prev := e.ids[tpl.hash]; prev != 0 && prev != tpl.id {
+			e.shapeCache = nil
 		}
 		e.ids[tpl.hash] = tpl.id
 	}
@@ -1253,24 +1269,10 @@ func (e *TemplateV1Encoder) encodeStoredDocumentWithLearnedTemplates(root []byte
 }
 
 func EncodeTemplateV1DocumentJSON(raw []byte) ([]byte, error) {
-	decoder := json.NewDecoder(bytes.NewReader(raw))
-	decoder.UseNumber()
-	var decoded any
-	if err := decoder.Decode(&decoded); err != nil {
-		return nil, fmt.Errorf("collections: template-v1 JSON input: %w", err)
-	}
-	var trailing any
-	if err := decoder.Decode(&trailing); err != io.EOF {
-		if err == nil {
-			err = errors.New("trailing JSON value")
-		}
-		return nil, fmt.Errorf("collections: template-v1 JSON input: %w", err)
-	}
-	obj, ok := decoded.(map[string]any)
-	if !ok {
-		return nil, errors.New("collections: template-v1 JSON input must be an object")
-	}
-	return encodeTemplateV1ObjectMap(obj)
+	s := getTemplateV1JSONStreamEncoder()
+	out, err := s.encodeDocument(raw, nil)
+	putTemplateV1JSONStreamEncoder(s)
+	return out, err
 }
 
 func templateV1StoredDocumentJSON(raw []byte, resolver templateV1Resolver) ([]byte, error) {
