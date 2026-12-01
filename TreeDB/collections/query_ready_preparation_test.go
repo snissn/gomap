@@ -518,6 +518,9 @@ func TestQueryReadyPassOneWorkerCountRespectsMaxWorkers(t *testing.T) {
 }
 
 func TestPrepareQueryReadyColumnGenerationBoundedMultiWorkerInspection(t *testing.T) {
+	if !typedcolumn.QueryReadyGenerationFileOpenSupported() {
+		t.Skip("query-ready generation file open requires read-only mmap support")
+	}
 	batches := make([][]columnPhysicalJSONBenchParityEventP0, 6)
 	for b := range batches {
 		batch := make([]columnPhysicalJSONBenchParityEventP0, 128)

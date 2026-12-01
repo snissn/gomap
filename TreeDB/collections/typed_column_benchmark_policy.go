@@ -24,6 +24,10 @@ const (
 )
 
 func typedColumnPublicationAdapterOptionsFromConfig(cfg ColumnStoreConfig, partID uint64, fields []TypedStorageField, sortKey []ColumnSortKey) (typedColumnAdapterOptions, error) {
+	return typedColumnPublicationAdapterOptionsFromConfigWithCompactionZSTD(cfg, partID, fields, sortKey, false)
+}
+
+func typedColumnPublicationAdapterOptionsFromConfigWithCompactionZSTD(cfg ColumnStoreConfig, partID uint64, fields []TypedStorageField, sortKey []ColumnSortKey, allowCompactionZSTD bool) (typedColumnAdapterOptions, error) {
 	opts := typedColumnAdapterOptions{
 		Collection:    "",
 		Namespace:     cfg.AssetManager.Namespace,
@@ -32,7 +36,7 @@ func typedColumnPublicationAdapterOptionsFromConfig(cfg ColumnStoreConfig, partI
 		Fields:        fields,
 		SortKey:       sortKey,
 	}
-	if err := applyTypedColumnProductionCompressionPolicy(cfg, &opts); err != nil {
+	if err := applyTypedColumnProductionCompressionPolicy(cfg, allowCompactionZSTD, &opts); err != nil {
 		return typedColumnAdapterOptions{}, err
 	}
 	if err := applyTypedColumnBenchmarkPolicyFromEnv(cfg, &opts); err != nil {
@@ -41,12 +45,12 @@ func typedColumnPublicationAdapterOptionsFromConfig(cfg ColumnStoreConfig, partI
 	return opts, nil
 }
 
-func applyTypedColumnProductionCompressionPolicy(cfg ColumnStoreConfig, opts *typedColumnAdapterOptions) error {
+func applyTypedColumnProductionCompressionPolicy(cfg ColumnStoreConfig, allowCompactionZSTD bool, opts *typedColumnAdapterOptions) error {
 	if opts == nil {
 		return nil
 	}
 	var compression typedcolumn.Compression
-	if cfg.allowCompactionZSTD && cfg.TypedColumnCompression == ColumnStoreTypedColumnCompressionZSTD {
+	if allowCompactionZSTD {
 		compression = typedcolumn.CompressionZSTD
 	} else {
 		var err error

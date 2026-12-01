@@ -348,10 +348,14 @@ func buildTypedColumnPartImageFromSourceWithResult(cfg ColumnStoreConfig, genera
 type typedColumnPartOptionsValidator func(ColumnStoreConfig, typedColumnAdapterOptions, []typedColumnAdapterColumn) error
 
 func prepareTypedColumnPartBatchFromSource(cfg ColumnStoreConfig, partID uint64, rows typedColumnAdapterRowSource) (*typedColumnAdapterPreparedBatch, error) {
-	return prepareTypedColumnPartBatchFromSourceWithOptionsValidator(cfg, partID, rows, nil)
+	return prepareTypedColumnPartBatchFromSourceWithOptionsValidatorAndCompactionZSTD(cfg, partID, rows, nil, false)
 }
 
 func prepareTypedColumnPartBatchFromSourceWithOptionsValidator(cfg ColumnStoreConfig, partID uint64, rows typedColumnAdapterRowSource, validate typedColumnPartOptionsValidator) (*typedColumnAdapterPreparedBatch, error) {
+	return prepareTypedColumnPartBatchFromSourceWithOptionsValidatorAndCompactionZSTD(cfg, partID, rows, validate, false)
+}
+
+func prepareTypedColumnPartBatchFromSourceWithOptionsValidatorAndCompactionZSTD(cfg ColumnStoreConfig, partID uint64, rows typedColumnAdapterRowSource, validate typedColumnPartOptionsValidator, allowCompactionZSTD bool) (*typedColumnAdapterPreparedBatch, error) {
 	if !columnStoreHasTypedColumnPartOwners(cfg) {
 		return nil, nil
 	}
@@ -363,7 +367,7 @@ func prepareTypedColumnPartBatchFromSourceWithOptionsValidator(cfg ColumnStoreCo
 	if err != nil {
 		return nil, err
 	}
-	adapterOpts, err := typedColumnPublicationAdapterOptionsFromConfig(cfg, partID, fields, sortKey)
+	adapterOpts, err := typedColumnPublicationAdapterOptionsFromConfigWithCompactionZSTD(cfg, partID, fields, sortKey, allowCompactionZSTD)
 	if err != nil {
 		return nil, err
 	}
@@ -381,7 +385,11 @@ func prepareTypedColumnPartBatchFromSourceWithOptionsValidator(cfg ColumnStoreCo
 }
 
 func buildTypedColumnPartImageForDeclaredRowsWithCodec(cfg ColumnStoreConfig, generation, partID uint64, rows []columnDeclaredRow, codec *typedcolumn.BuildCodec) (typedColumnPartImageBuildResult, error) {
-	prepared, err := prepareTypedColumnPartBatchFromSource(cfg, partID, newTypedColumnDeclaredRowSource(cfg.Columns, rows))
+	return buildTypedColumnPartImageForDeclaredRowsWithCodecAndCompactionZSTD(cfg, generation, partID, rows, codec, false)
+}
+
+func buildTypedColumnPartImageForDeclaredRowsWithCodecAndCompactionZSTD(cfg ColumnStoreConfig, generation, partID uint64, rows []columnDeclaredRow, codec *typedcolumn.BuildCodec, allowCompactionZSTD bool) (typedColumnPartImageBuildResult, error) {
+	prepared, err := prepareTypedColumnPartBatchFromSourceWithOptionsValidatorAndCompactionZSTD(cfg, partID, newTypedColumnDeclaredRowSource(cfg.Columns, rows), nil, allowCompactionZSTD)
 	if err != nil {
 		return typedColumnPartImageBuildResult{}, err
 	}

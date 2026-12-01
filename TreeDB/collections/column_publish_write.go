@@ -47,6 +47,7 @@ type columnWritePublishInput struct {
 	preparedInsert       bool
 	preparedTypedBatch   *typedColumnAdapterPreparedBatch
 	preparedTypedImage   *preparedTypedColumnPartImage
+	allowCompactionZSTD  bool
 	metadataOnly         bool
 	candidateAdmission   *typedGraphFoldAssetAdmission
 	selectStableResource func(rootpublication.StableResourceSelector) (*rootpublication.StableResourceSet, error)
@@ -1978,7 +1979,7 @@ func (context columnPhysicalAssetBuildContext) prepareRows(prepared ColumnPublis
 				} else if input.preparedTypedBatch != nil {
 					build, err = buildTypedColumnPartImageFromPreparedBatchWithCodec(input.preparedTypedBatch, typedPartID, context.codec)
 				} else if typedSource == nil {
-					build, err = buildTypedColumnPartImageForDeclaredRowsWithCodec(hookInput.ColumnStore, generation, typedPartID, rows, context.codec)
+					build, err = buildTypedColumnPartImageForDeclaredRowsWithCodecAndCompactionZSTD(hookInput.ColumnStore, generation, typedPartID, rows, context.codec, input.allowCompactionZSTD)
 				} else {
 					build, err = buildTypedColumnPartImageFromSourceWithResult(hookInput.ColumnStore, generation, typedPartID, typedSource)
 				}
@@ -1996,7 +1997,7 @@ func (context columnPhysicalAssetBuildContext) prepareRows(prepared ColumnPublis
 						// codec locally; validation does not change that owner.
 						codec = nil
 					}
-					preparedBatch, err = prepareTypedColumnPartBatchFromSourceWithOptionsValidator(hookInput.ColumnStore, typedPartID, source, context.typedColumnOptionsValidator)
+					preparedBatch, err = prepareTypedColumnPartBatchFromSourceWithOptionsValidatorAndCompactionZSTD(hookInput.ColumnStore, typedPartID, source, context.typedColumnOptionsValidator, input.allowCompactionZSTD)
 				}
 				if err == nil {
 					if input.preparedTypedImage != nil && preparedBatch == input.preparedTypedBatch {
