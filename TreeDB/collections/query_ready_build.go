@@ -420,7 +420,7 @@ func estimateQueryReadyBuildWorkingBytes(request queryReadyBuildRequest) (int64,
 		if err != nil {
 			return err
 		}
-		partBytes, err = add(partBytes, perPartAlignmentBytes+perPartMetadataBytes)
+		partBytes, err = add(partBytes, typedcolumn.EstimateQueryReadyGlobalDictUpperBound(image)+perPartAlignmentBytes+perPartMetadataBytes)
 		if err != nil {
 			return err
 		}

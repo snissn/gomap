@@ -440,6 +440,13 @@ func openQueryReadyPreparedGeneration(key QueryReadyGenerationOpenKey, files Que
 		closePartial(deltas)
 		return nil, stats, fmt.Errorf("prepare query-independent execution state: %w", err)
 	}
+	if base != nil && len(base.GlobalDicts) > 0 {
+		execution.baseGlobalDicts = base.GlobalDicts
+		execution.basePartCount = len(base.Parts)
+	} else if consolidated != nil && consolidated.Base != nil && len(consolidated.Base.GlobalDicts) > 0 {
+		execution.baseGlobalDicts = consolidated.Base.GlobalDicts
+		execution.basePartCount = len(consolidated.Base.Parts)
+	}
 	prepared := &QueryReadyPreparedGeneration{key: key, base: base, consolidated: consolidated, deltas: deltas, parts: parts, tombstones: tombstones, execution: execution}
 	stats.PayloadBytesDecoded = executionStats.PayloadBytesDecoded
 	stats.PayloadBytesCopied = executionStats.PayloadBytesCopied

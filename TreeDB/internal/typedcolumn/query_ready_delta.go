@@ -582,7 +582,8 @@ type QueryReadyBaseDeltaStats struct {
 	BytesDecoded                  int64
 	BytesCopied                   int64
 	LocalDictionaryDecodes        int
-	GlobalDictionaryConstructions int
+	GlobalDictionaryConstructions  int
+	PersistedGlobalDictionaryLoads int
 	CodeTranslations              int
 	ThresholdTriggers             int
 	GenerationLimitTriggers       int
@@ -597,8 +598,10 @@ type QueryReadyBaseDeltaReader struct {
 	dictionaries []map[string]map[int64]string
 	partImages   []ColumnPartImage
 	executions   []QueryReadyExecutionPartView
-	domainMu     sync.Mutex
-	domains      map[string]queryReadyExecutionDomain
+	baseGlobalDicts map[string]queryReadyPersistedGlobalDictView
+	basePartCount   int
+	domainMu        sync.Mutex
+	domains         map[string]queryReadyExecutionDomain
 	stats        QueryReadyBaseDeltaStats
 }
 

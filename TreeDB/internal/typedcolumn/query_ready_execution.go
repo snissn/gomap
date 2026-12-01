@@ -112,8 +112,35 @@ type QueryReadyOperatorResult struct {
 
 type queryReadyExecutionDomain struct {
 	values      []string
+	persisted   *queryReadyPersistedGlobalDictView
 	byPart      [][]int
 	emptyGlobal int
+}
+
+func (d *queryReadyExecutionDomain) len() int {
+	if d.persisted != nil && d.values == nil {
+		return d.persisted.numValues
+	}
+	return len(d.values)
+}
+
+func (d *queryReadyExecutionDomain) valueAt(code int) string {
+	if d.persisted != nil && d.values == nil {
+		return d.persisted.valueAt(code)
+	}
+	return d.values[code]
+}
+
+func (d *queryReadyExecutionDomain) findValue(target string) (int, bool) {
+	if d.persisted != nil && d.values == nil {
+		return d.persisted.findValue(target)
+	}
+	for i, v := range d.values {
+		if v == target {
+			return i, true
+		}
+	}
+	return 0, false
 }
 
 type queryReadyExecutionPredicate struct {
@@ -238,9 +265,9 @@ func PrepareQueryReadyOperator(reader *QueryReadyBaseDeltaReader, request QueryR
 	}
 	for _, predicate := range request.Predicates {
 		domain := runner.domains[predicate.Column]
-		allowed := make([]bool, len(domain.values))
+		allowed := make([]bool, domain.len())
 		for _, value := range predicate.Values {
-			index, ok := slices.BinarySearch(domain.values, value)
+			index, ok := domain.findValue(value)
 			if ok {
 				allowed[index] = true
 			}
@@ -313,12 +340,12 @@ func PrepareQueryReadyOperator(reader *QueryReadyBaseDeltaReader, request QueryR
 		})
 	}
 	runner.matchedRows = make([]int, 0, maxVisibleRows)
-	groups := len(runner.groupDomain.values)
+	groups := runner.groupDomain.len()
 	switch request.Kind {
 	case QueryReadyOperatorGroupCount:
 		runner.counts = make([]int, groups)
 	case QueryReadyOperatorGroupCountDistinct, QueryReadyOperatorGroupCountAndDistinct:
-		distinct := len(runner.distinctDomain.values)
+		distinct := runner.distinctDomain.len()
 		if groups > 0 && distinct > queryReadyMaxGroupDistinctCells/groups {
 			return nil, fmt.Errorf("typedcolumn: query-ready group-distinct dimensions=%dx%d exceed cell bound=%d", groups, distinct, queryReadyMaxGroupDistinctCells)
 		}
@@ -525,7 +552,21 @@ func buildQueryReadyExecutionDomain(reader *QueryReadyBaseDeltaReader, column st
 
 	var domain queryReadyExecutionDomain
 	var err error
-	if len(reader.partImages) > 0 {
+	usedPersisted := false
+	if view, ok := reader.baseGlobalDicts[column]; ok && reader.basePartCount <= len(reader.partImages) && view.numParts == reader.basePartCount {
+		var deltaImages []ColumnPartImage
+		deltaHasNullable := false
+		if len(reader.partImages) > reader.basePartCount {
+			deltaImages = reader.partImages[reader.basePartCount:]
+			for idx := reader.basePartCount; idx < len(reader.partImages); idx++ {
+				if pc, ok := reader.reader.parts[idx].Part.Columns[column]; ok && pc.Definition.Encoding == EncodingNullableInt64 {
+					deltaHasNullable = true
+				}
+			}
+		}
+		domain, err = materializePersistedQueryReadyDomain(view, len(reader.partImages), deltaImages, deltaHasNullable)
+		usedPersisted = err == nil
+	} else if len(reader.partImages) > 0 {
 		domain, err = buildQueryReadyExecutionDomainFromPartImages(reader, column)
 	} else {
 		domain, err = buildQueryReadyExecutionDomainFromMaps(reader, column)
@@ -540,6 +581,9 @@ func buildQueryReadyExecutionDomain(reader *QueryReadyBaseDeltaReader, column st
 	if _, exists := reader.domains[column]; !exists {
 		reader.domains[column] = domain
 		reader.stats.GlobalDictionaryConstructions++
+		if usedPersisted {
+			reader.stats.PersistedGlobalDictionaryLoads++
+		}
 	}
 	reader.domainMu.Unlock()
 	return domain, nil
@@ -1150,10 +1194,10 @@ func (r *QueryReadyOperator) runDirectFusedParallel(stats QueryReadyExecutionSta
 		return queryReadyFusedParallelResult{}, false
 	}
 	workers := len(r.fusedWorkerRows)
-	if workers < 2 || len(r.fusedMin) != len(r.groupDomain.values) || len(r.fusedSeen) != len(r.groupDomain.values) {
+	if workers < 2 || len(r.fusedMin) != r.groupDomain.len() || len(r.fusedSeen) != r.groupDomain.len() {
 		return queryReadyFusedParallelResult{}, false
 	}
-	if (r.request.Kind == QueryReadyOperatorGroupMaxInt64 || r.request.Kind == QueryReadyOperatorGroupInt64Span) && len(r.fusedMax) != len(r.groupDomain.values) {
+	if (r.request.Kind == QueryReadyOperatorGroupMaxInt64 || r.request.Kind == QueryReadyOperatorGroupInt64Span) && len(r.fusedMax) != r.groupDomain.len() {
 		return queryReadyFusedParallelResult{}, false
 	}
 	for partIndex := range r.parts {
@@ -1479,7 +1523,7 @@ func (r *QueryReadyOperator) reduceDirectPart(partIndex int, part *queryReadyExe
 				return errors.New("typedcolumn: query-ready direct nullable distinct has no empty domain")
 			}
 			r.counts[group]++
-			cell := group*len(r.distinctDomain.values) + distinct
+			cell := group*r.distinctDomain.len() + distinct
 			r.distinctBits[cell/64] |= uint64(1) << uint(cell%64)
 		case QueryReadyOperatorGroupHourCount:
 			secondOfDay := floorUnixSeconds(part.direct[r.valueProjected].int64AtUnchecked(row)) % 86_400
@@ -1592,7 +1636,7 @@ func (r *QueryReadyOperator) reduceRow(partIndex int, part *queryReadyExecutionP
 			return err
 		}
 		r.counts[group]++
-		cell := group*len(r.distinctDomain.values) + distinct
+		cell := group*r.distinctDomain.len() + distinct
 		r.distinctBits[cell/64] |= uint64(1) << uint(cell%64)
 	case QueryReadyOperatorGroupHourCount:
 		secondOfDay := floorUnixSeconds(part.values[r.valueProjected][row]) % 86_400
@@ -1643,17 +1687,17 @@ func (r *QueryReadyOperator) shapeGroups(expressionSum int64, stats *QueryReadyE
 	case QueryReadyOperatorGroupCount:
 		for group, count := range r.counts {
 			if count != 0 {
-				r.resultGroups = append(r.resultGroups, QueryReadyOperatorGroup{Key: r.groupDomain.values[group], Count: count})
+				r.resultGroups = append(r.resultGroups, QueryReadyOperatorGroup{Key: r.groupDomain.valueAt(group), Count: count})
 			}
 		}
 	case QueryReadyOperatorGroupCountDistinct, QueryReadyOperatorGroupCountAndDistinct:
-		cardinality := len(r.distinctDomain.values)
+		cardinality := r.distinctDomain.len()
 		for group, count := range r.counts {
 			if count == 0 {
 				continue
 			}
 			distinct := countBitRange(r.distinctBits, group*cardinality, cardinality)
-			groupResult := QueryReadyOperatorGroup{Key: r.groupDomain.values[group], Count: count, DistinctCount: distinct}
+			groupResult := QueryReadyOperatorGroup{Key: r.groupDomain.valueAt(group), Count: count, DistinctCount: distinct}
 			if r.request.Kind == QueryReadyOperatorGroupCountDistinct {
 				groupResult.Count, groupResult.DistinctCount = distinct, 0
 			}
@@ -1666,7 +1710,8 @@ func (r *QueryReadyOperator) shapeGroups(expressionSum int64, stats *QueryReadyE
 			}
 		}
 	case QueryReadyOperatorGroupHourCount:
-		for group, key := range r.groupDomain.values {
+		for group := 0; group < r.groupDomain.len(); group++ {
+			key := r.groupDomain.valueAt(group)
 			for hour := 0; hour < 24; hour++ {
 				if count := r.hourCounts[group*24+hour]; count != 0 {
 					r.resultGroups = append(r.resultGroups, QueryReadyOperatorGroup{Key: key, Hour: hour, Count: count})
@@ -1675,8 +1720,20 @@ func (r *QueryReadyOperator) shapeGroups(expressionSum int64, stats *QueryReadyE
 		}
 	case QueryReadyOperatorGroupMinInt64, QueryReadyOperatorGroupMaxInt64:
 		for group, seen := range r.seen {
-			if seen && (!r.request.SkipEmptyGroupKey || r.groupDomain.values[group] != "") {
-				candidate := QueryReadyOperatorGroup{Key: r.groupDomain.values[group], Int64: r.int64Values[group]}
+			if seen && (!r.request.SkipEmptyGroupKey || group != r.groupDomain.emptyGlobal) {
+				val := r.int64Values[group]
+				if r.usesBoundedTopKShape() {
+					groupsConsidered++
+					if len(r.resultGroups) == r.request.TopK {
+						worst := r.resultGroups[len(r.resultGroups)-1].Int64
+						if ((r.request.Order == QueryReadyOrderInt64Desc) && val < worst) || (!(r.request.Order == QueryReadyOrderInt64Desc) && val > worst) {
+							continue
+						}
+					}
+					r.insertBoundedTopK(QueryReadyOperatorGroup{Key: r.groupDomain.valueAt(group), Int64: val})
+					continue
+				}
+				candidate := QueryReadyOperatorGroup{Key: r.groupDomain.valueAt(group), Int64: val}
 				if r.usesBoundedTopKShape() {
 					groupsConsidered++
 					r.insertBoundedTopK(candidate)
@@ -1687,12 +1744,24 @@ func (r *QueryReadyOperator) shapeGroups(expressionSum int64, stats *QueryReadyE
 		}
 	case QueryReadyOperatorGroupInt64Span:
 		for group, seen := range r.seen {
-			if seen && (!r.request.SkipEmptyGroupKey || r.groupDomain.values[group] != "") {
+			if seen && (!r.request.SkipEmptyGroupKey || group != r.groupDomain.emptyGlobal) {
 				minimum, maximum := r.int64Values[group], r.int64Max[group]
 				if minimum < 0 && maximum > math.MaxInt64+minimum {
 					return fmt.Errorf("typedcolumn: query-ready int64 span overflow minimum=%d maximum=%d", minimum, maximum)
 				}
-				candidate := QueryReadyOperatorGroup{Key: r.groupDomain.values[group], Int64: maximum - minimum}
+				span := maximum - minimum
+				if r.usesBoundedTopKShape() {
+					groupsConsidered++
+					if len(r.resultGroups) == r.request.TopK {
+						worst := r.resultGroups[len(r.resultGroups)-1].Int64
+						if ((r.request.Order == QueryReadyOrderInt64Desc) && span < worst) || (!(r.request.Order == QueryReadyOrderInt64Desc) && span > worst) {
+							continue
+						}
+					}
+					r.insertBoundedTopK(QueryReadyOperatorGroup{Key: r.groupDomain.valueAt(group), Int64: span})
+					continue
+				}
+				candidate := QueryReadyOperatorGroup{Key: r.groupDomain.valueAt(group), Int64: span}
 				if r.usesBoundedTopKShape() {
 					groupsConsidered++
 					r.insertBoundedTopK(candidate)
@@ -2212,7 +2281,7 @@ func (r *QueryReadyOperator) runDirectGroupDistinctParallel(stats QueryReadyExec
 	}
 	started := time.Now()
 	groups := len(r.counts)
-	distinctCard := len(r.distinctDomain.values)
+	distinctCard := r.distinctDomain.len()
 	workerCounts := make([][]int, workers)
 	workerBits := make([][]uint64, workers)
 	workerErrs := make([]error, workers)
