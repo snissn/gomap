@@ -138,7 +138,9 @@ func BuildColumnPartImage(part *ColumnPart, opts ColumnPartImageOptions) (Column
 // RowLocators, Manifest, LayoutContract) and emits a byte-for-byte identical
 // ColumnPartImage to BuildColumnPartImage built directly with partID.
 type PreparedColumnPartImage struct {
-	builder columnPartImageBuilder
+	builder             columnPartImageBuilder
+	pruningRaw          []byte
+	pruningPartIDOffset []int
 }
 
 func PrepareColumnPartImage(part *ColumnPart, opts ColumnPartImageOptions) (*PreparedColumnPartImage, error) {
@@ -150,10 +152,14 @@ func PrepareColumnPartImage(part *ColumnPart, opts ColumnPartImageOptions) (*Pre
 		return nil, err
 	}
 	builder := columnPartImageBuilder{part: part, opts: opts, sectionAlignment: sectionAlignment}
-	if err := builder.encodeSections(); err != nil {
+	if err := builder.encodeSectionsForPrepare(); err != nil {
 		return nil, err
 	}
-	return &PreparedColumnPartImage{builder: builder}, nil
+	return &PreparedColumnPartImage{
+		builder:             builder,
+		pruningRaw:          builder.preparedPruningRaw,
+		pruningPartIDOffset: builder.preparedPruningOffsets,
+	}, nil
 }
 
 func (p *PreparedColumnPartImage) EstimatedBytes() int64 {
@@ -174,22 +180,11 @@ func (p *PreparedColumnPartImage) Finalize(partID uint64) (ColumnPartImage, erro
 	b := &p.builder
 	if b.part.Descriptor.PartID != partID {
 		b.part.Descriptor.PartID = partID
-		for k, loc := range b.part.Locators {
-			loc.PartID = partID
-			b.part.Locators[k] = loc
-		}
 		if !b.part.ColumnStats.Empty() {
 			b.part.ColumnStats.PartID = partID
 			for name, st := range b.part.ColumnStats.Int64 {
 				st.Envelope.PartID = partID
 				b.part.ColumnStats.Int64[name] = st
-			}
-		}
-		if !b.part.PruningMetadata.Empty() {
-			b.part.PruningMetadata.PartID = partID
-			for name, pr := range b.part.PruningMetadata.Int64 {
-				pr.Envelope.PartID = partID
-				b.part.PruningMetadata.Int64[name] = pr
 			}
 		}
 		newTmp := func() columnPartImageBuilder {
@@ -204,11 +199,22 @@ func (p *PreparedColumnPartImage) Finalize(partID uint64) (ColumnPartImage, erro
 				}
 				b.sections[i] = tmp.sections[0]
 			case ColumnPartImageSectionRowLocators:
-				tmp := newTmp()
-				if err := tmp.addRowLocatorsSection(); err != nil {
-					return ColumnPartImage{}, err
+				sec := &b.sections[i]
+				if sec.section.Encoding == EncodingRowLocatorContiguous &&
+					sec.section.Compression == CompressionNone &&
+					len(sec.data) == rowLocatorContiguousPayloadBytes {
+					binary.LittleEndian.PutUint64(sec.data[8:16], partID)
+				} else {
+					for k, loc := range b.part.Locators {
+						loc.PartID = partID
+						b.part.Locators[k] = loc
+					}
+					tmp := newTmp()
+					if err := tmp.addRowLocatorsSection(); err != nil {
+						return ColumnPartImage{}, err
+					}
+					b.sections[i] = tmp.sections[0]
 				}
-				b.sections[i] = tmp.sections[0]
 			case ColumnPartImageSectionColumnStats:
 				tmp := newTmp()
 				if err := tmp.addColumnStatsSection(); err != nil {
@@ -216,11 +222,42 @@ func (p *PreparedColumnPartImage) Finalize(partID uint64) (ColumnPartImage, erro
 				}
 				b.sections[i] = tmp.sections[0]
 			case ColumnPartImageSectionPruningMetadata:
-				tmp := newTmp()
-				if err := tmp.addPruningMetadataSection(); err != nil {
-					return ColumnPartImage{}, err
+				sec := &b.sections[i]
+				if len(p.pruningPartIDOffset) > 0 && sec.section.Compression == CompressionNone && len(sec.data) > 0 {
+					for _, off := range p.pruningPartIDOffset {
+						binary.LittleEndian.PutUint64(sec.data[off:off+8], partID)
+					}
+				} else if len(p.pruningPartIDOffset) > 0 && len(p.pruningRaw) > 0 {
+					for _, off := range p.pruningPartIDOffset {
+						binary.LittleEndian.PutUint64(p.pruningRaw[off:off+8], partID)
+					}
+					section := ColumnPartImageSection{
+						Kind:     ColumnPartImageSectionPruningMetadata,
+						Category: ColumnPartImageCategoryPruningMetadata,
+						Name:     "column_pruning",
+						Rows:     b.part.Descriptor.RowCount,
+						Granules: len(b.part.Descriptor.Granules),
+						Blocks:   countColumnBlocks(b.part.Descriptor),
+					}
+					selected, err := selectImageSectionPayloadWithCodec(section, p.pruningRaw, b.sectionCompression(section.Kind), b.opts.BuildCodec)
+					if err != nil {
+						return ColumnPartImage{}, err
+					}
+					b.sections[i] = selected
+				} else {
+					if !b.part.PruningMetadata.Empty() {
+						b.part.PruningMetadata.PartID = partID
+						for name, pr := range b.part.PruningMetadata.Int64 {
+							pr.Envelope.PartID = partID
+							b.part.PruningMetadata.Int64[name] = pr
+						}
+					}
+					tmp := newTmp()
+					if err := tmp.addPruningMetadataSection(); err != nil {
+						return ColumnPartImage{}, err
+					}
+					b.sections[i] = tmp.sections[0]
 				}
-				b.sections[i] = tmp.sections[0]
 			}
 		}
 	}
@@ -492,7 +529,9 @@ type columnPartImageBuilder struct {
 	sectionAlignment int
 	sections         []columnPartImageSectionData
 	// Nonzero only for the allocation-planned raw ordinal constructor.
-	encoderCapacity int
+	encoderCapacity        int
+	preparedPruningRaw     []byte
+	preparedPruningOffsets []int
 }
 
 type columnPartImageSectionData struct {
@@ -503,6 +542,64 @@ type columnPartImageSectionData struct {
 
 func (b *columnPartImageBuilder) newEncoder() columnPartImageEncoder {
 	return columnPartImageEncoder{buf: make([]byte, 0, b.encoderCapacity)}
+}
+
+func (b *columnPartImageBuilder) encodeSectionsForPrepare() error {
+	if err := b.addDescriptorSection(); err != nil {
+		return err
+	}
+	if err := b.addSortKeyMetadataSection(); err != nil {
+		return err
+	}
+	if err := b.addSortKeyMarksSection(); err != nil {
+		return err
+	}
+	if err := b.addRowLocatorsSection(); err != nil {
+		return err
+	}
+	if err := b.addAggregateMetadataSections(); err != nil {
+		return err
+	}
+	if err := b.addColumnStatsSection(); err != nil {
+		return err
+	}
+	if err := b.addPruningMetadataSectionRecordingOffsets(); err != nil {
+		return err
+	}
+	if err := b.addDictionarySection(); err != nil {
+		return err
+	}
+	if err := b.addColumnDataSections(); err != nil {
+		return err
+	}
+	if err := b.addLayoutContractSection(); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (b *columnPartImageBuilder) addPruningMetadataSectionRecordingOffsets() error {
+	data, offsets, err := encodeColumnPartPruningSectionWithPartIDOffsets(b.part.PruningMetadata, b.encoderCapacity)
+	if err != nil {
+		return err
+	}
+	if len(data) == 0 {
+		return nil
+	}
+	b.preparedPruningOffsets = offsets
+	section := ColumnPartImageSection{
+		Kind:     ColumnPartImageSectionPruningMetadata,
+		Category: ColumnPartImageCategoryPruningMetadata,
+		Name:     "column_pruning",
+		Rows:     b.part.Descriptor.RowCount,
+		Granules: len(b.part.Descriptor.Granules),
+		Blocks:   countColumnBlocks(b.part.Descriptor),
+	}
+	compression := b.sectionCompression(section.Kind)
+	if compression != CompressionNone {
+		b.preparedPruningRaw = data
+	}
+	return b.appendSectionWithOptionalCompression(section, data, compression)
 }
 
 func (b *columnPartImageBuilder) encodeSections() error {

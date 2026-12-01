@@ -433,13 +433,20 @@ func encodeColumnPartPruningSection(pruning ColumnPartPruning) ([]byte, error) {
 }
 
 func encodeColumnPartPruningSectionWithCapacity(pruning ColumnPartPruning, capacity int) ([]byte, error) {
+	data, _, err := encodeColumnPartPruningSectionWithPartIDOffsets(pruning, capacity)
+	return data, err
+}
+
+func encodeColumnPartPruningSectionWithPartIDOffsets(pruning ColumnPartPruning, capacity int) ([]byte, []int, error) {
 	if pruning.Empty() {
-		return nil, nil
+		return nil, nil, nil
 	}
 	enc := columnPartImageEncoder{buf: make([]byte, 0, capacity)}
 	enc.u32(columnPartPruningSectionMagic)
 	enc.u16(columnPartPruningSectionVersion)
 	enc.u16(0)
+	offsets := make([]int, 0, 1+len(pruning.Int64))
+	offsets = append(offsets, len(enc.buf))
 	enc.u64(pruning.PartID)
 	enc.i64(int64(pruning.Rows))
 	names := make([]string, 0, len(pruning.Int64))
@@ -452,17 +459,18 @@ func encodeColumnPartPruningSectionWithCapacity(pruning ColumnPartPruning, capac
 		index := pruning.Int64[name]
 		payload, err := encodeInt64PruningPayload(index)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		envelope := index.Envelope
 		envelope.PayloadLength = len(payload)
 		envelope.PayloadChecksum = crc.Checksum(payload)
+		offsets = append(offsets, len(enc.buf)+4)
 		if err := encodeColumnPruningEnvelope(&enc, envelope); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		enc.buf = append(enc.buf, payload...)
 	}
-	return enc.bytes(), nil
+	return enc.bytes(), offsets, nil
 }
 
 func (i ColumnPartImage) PruningMetadataSection() (ColumnPartImageSection, bool, error) {
