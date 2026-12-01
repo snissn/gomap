@@ -2041,6 +2041,162 @@ func validateColumnDataSectionsForColumns(image ColumnPartImage, columns map[str
 	return nil
 }
 
+type dictCodeValue struct {
+	code  int64
+	value string
+}
+
+func (d *columnPartImageDecoder) skipStr() error {
+	length, err := d.u32()
+	if err != nil {
+		return err
+	}
+	if int(length) > len(d.data)-d.offset {
+		return fmt.Errorf("typedcolumn: truncated string")
+	}
+	d.offset += int(length)
+	return nil
+}
+
+func (i ColumnPartImage) DictionaryEntriesForColumn(target string) ([]dictCodeValue, bool, error) {
+	if err := i.validateForRead(); err != nil {
+		return nil, false, err
+	}
+	sections := i.sectionsByKind(ColumnPartImageSectionDictionaries)
+	if len(sections) == 0 {
+		return nil, false, nil
+	}
+	if len(sections) != 1 {
+		return nil, false, fmt.Errorf("typedcolumn: image has %d dictionary sections, want 1", len(sections))
+	}
+	dictionaryBytes, err := i.dictionarySectionBytes(sections[0])
+	if err != nil {
+		return nil, false, err
+	}
+	switch sections[0].Encoding {
+	case 0:
+		return decodeRawDictionarySectionForColumn(dictionaryBytes, target)
+	case EncodingDictionaryDense:
+		return decodeDenseDictionarySectionForColumn(dictionaryBytes, target)
+	default:
+		return nil, false, fmt.Errorf("typedcolumn: dictionaries encoding=%s is unsupported", sections[0].Encoding)
+	}
+}
+
+func decodeRawDictionarySectionForColumn(dictionaryBytes []byte, target string) ([]dictCodeValue, bool, error) {
+	dec := columnPartImageDecoder{data: dictionaryBytes}
+	count, err := dec.u32()
+	if err != nil {
+		return nil, false, err
+	}
+	total, err := dec.boundedCount(count, 8, "dictionaries")
+	if err != nil {
+		return nil, false, err
+	}
+	for idx := 0; idx < total; idx++ {
+		name, err := dec.str()
+		if err != nil {
+			return nil, false, err
+		}
+		entryCount, err := dec.u32()
+		if err != nil {
+			return nil, false, err
+		}
+		entries, err := dec.boundedCount(entryCount, 12, "dictionary entries")
+		if err != nil {
+			return nil, false, err
+		}
+		if name != target {
+			for j := 0; j < entries; j++ {
+				if _, err := dec.i64(); err != nil {
+					return nil, false, err
+				}
+				if err := dec.skipStr(); err != nil {
+					return nil, false, err
+				}
+			}
+			continue
+		}
+		out := make([]dictCodeValue, entries)
+		for j := 0; j < entries; j++ {
+			code, err := dec.i64()
+			if err != nil {
+				return nil, false, err
+			}
+			value, err := dec.str()
+			if err != nil {
+				return nil, false, err
+			}
+			out[j] = dictCodeValue{code: code, value: value}
+		}
+		return out, true, nil
+	}
+	return nil, false, nil
+}
+
+func decodeDenseDictionarySectionForColumn(dictionaryBytes []byte, target string) ([]dictCodeValue, bool, error) {
+	dec := columnPartImageDecoder{data: dictionaryBytes}
+	magic, err := dec.u32()
+	if err != nil {
+		return nil, false, err
+	}
+	if magic != dictionaryDenseMagic {
+		return nil, false, fmt.Errorf("typedcolumn: invalid dense dictionary magic 0x%x", magic)
+	}
+	version, err := dec.u16()
+	if err != nil {
+		return nil, false, err
+	}
+	if version != dictionaryDenseVersion {
+		return nil, false, fmt.Errorf("typedcolumn: unsupported dense dictionary version %d", version)
+	}
+	if reserved, err := dec.u16(); err != nil {
+		return nil, false, err
+	} else if reserved != 0 {
+		return nil, false, fmt.Errorf("typedcolumn: dense dictionary reserved=%d want 0", reserved)
+	}
+	count, err := dec.u32()
+	if err != nil {
+		return nil, false, err
+	}
+	total, err := dec.boundedCount(count, 8, "dictionaries")
+	if err != nil {
+		return nil, false, err
+	}
+	for idx := 0; idx < total; idx++ {
+		name, err := dec.str()
+		if err != nil {
+			return nil, false, err
+		}
+		entryCount, err := dec.u32()
+		if err != nil {
+			return nil, false, err
+		}
+		entries, err := dec.boundedCount(entryCount, 4, "dictionary entries")
+		if err != nil {
+			return nil, false, err
+		}
+		if name != target {
+			for j := 0; j < entries; j++ {
+				if err := dec.skipStr(); err != nil {
+					return nil, false, err
+				}
+			}
+			continue
+		}
+		out := make([]dictCodeValue, entries)
+		for j := 0; j < entries; j++ {
+			value, err := dec.str()
+			if err != nil {
+				return nil, false, err
+			}
+			out[j] = dictCodeValue{code: int64(j), value: value}
+		}
+		return out, true, nil
+	}
+	return nil, false, nil
+}
+
 func (i ColumnPartImage) Dictionaries() (map[string]map[string]int64, error) {
 	if err := i.validateForRead(); err != nil {
 		return nil, err

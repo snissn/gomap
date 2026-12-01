@@ -595,7 +595,9 @@ type QueryReadyBaseDeltaStats struct {
 type QueryReadyBaseDeltaReader struct {
 	reader       *PartSetReader
 	dictionaries []map[string]map[int64]string
+	partImages   []ColumnPartImage
 	executions   []QueryReadyExecutionPartView
+	domainMu     sync.Mutex
 	domains      map[string]queryReadyExecutionDomain
 	stats        QueryReadyBaseDeltaStats
 }

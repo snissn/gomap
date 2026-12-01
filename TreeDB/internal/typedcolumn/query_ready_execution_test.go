@@ -46,7 +46,7 @@ func TestQueryReadyGenerationOpenBuildsExecutionDomainsExactlyOnce(t *testing.T)
 		t.Fatal(err)
 	}
 	before := cache.Stats()
-	if before.PartsDecoded != 1 || before.DomainsConstructed != 4 || before.PayloadBytesDecoded == 0 || before.WholePartDecodesDuringOpen != 0 {
+	if before.PartsDecoded != 1 || before.DomainsConstructed != 0 || before.PayloadBytesDecoded != 0 || before.WholePartDecodesDuringOpen != 0 {
 		t.Fatalf("open stats=%+v", before)
 	}
 	requests := []QueryReadyOperatorRequest{
@@ -67,6 +67,9 @@ func TestQueryReadyGenerationOpenBuildsExecutionDomainsExactlyOnce(t *testing.T)
 	after := cache.Stats()
 	if after.PartsDecoded != before.PartsDecoded || after.PayloadBytesDecoded != before.PayloadBytesDecoded || after.DomainsConstructed != before.DomainsConstructed || after.WholePartDecodesAfterOpen != 0 {
 		t.Fatalf("query preparation rebuilt open state: before=%+v after=%+v", before, after)
+	}
+	if got := prepared.execution.Stats().GlobalDictionaryConstructions; got != 1 {
+		t.Fatalf("lazy GlobalDictionaryConstructions=%d want 1 (only event, cached across repeats)", got)
 	}
 }
 

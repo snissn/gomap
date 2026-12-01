@@ -385,9 +385,9 @@ func (p *QueryReadyPreparedGeneration) PrepareOperator(request QueryReadyOperato
 }
 
 func prepareQueryReadyGenerationExecutionState(parts []QueryReadyPreparedPartView, tombstones []Tombstone) (*QueryReadyBaseDeltaReader, QueryReadyGenerationOpenStats, error) {
-	refs := make([]PartRef, 0, len(parts))
-	dictionaries := make([]map[string]map[int64]string, 0, len(parts))
-	executions := make([]QueryReadyExecutionPartView, 0, len(parts))
+	refs := make([]PartRef, len(parts))
+	partImages := make([]ColumnPartImage, len(parts))
+	executions := make([]QueryReadyExecutionPartView, len(parts))
 	readerStats := QueryReadyBaseDeltaStats{TotalParts: len(parts), TombstonesApplied: len(tombstones)}
 	openStats := QueryReadyGenerationOpenStats{}
 	denseDisjointScan := len(tombstones) == 0
@@ -397,49 +397,59 @@ func prepareQueryReadyGenerationExecutionState(parts []QueryReadyPreparedPartVie
 			break
 		}
 	}
-	for index, preparedPart := range parts {
-		readOptions := ColumnPartImageReadOptions{}
-		if !denseDisjointScan {
-			readOptions.IncludeRowLocators = true
-			readOptions.ValidateRowLocators = true
-		}
-		part, err := ColumnPartFromImageWithOptions(preparedPart.View.Image, readOptions)
-		if err != nil {
-			return nil, QueryReadyGenerationOpenStats{}, fmt.Errorf("typedcolumn: prepare query-ready operator part[%d]: %w", index, err)
-		}
-		refs = append(refs, PartRef{Role: preparedPart.Role, GenerationID: preparedPart.Generation, Part: part, PrimaryIDMode: preparedPart.View.Dependency.PrimaryIDMode, PrimaryIDBase: preparedPart.View.Dependency.PrimaryIDBase})
-		executions = append(executions, preparedPart.View.Execution)
-		decoded, err := preparedPart.View.Image.Dictionaries()
-		if err != nil {
-			return nil, QueryReadyGenerationOpenStats{}, fmt.Errorf("typedcolumn: prepare query-ready operator dictionaries part[%d]: %w", index, err)
-		}
-		inverse := make(map[string]map[int64]string, len(decoded))
-		for column, values := range decoded {
-			byCode := make(map[int64]string, len(values))
-			for value, code := range values {
-				byCode[code] = value
+	readOptions := ColumnPartImageReadOptions{}
+	if !denseDisjointScan {
+		readOptions.IncludeRowLocators = true
+		readOptions.ValidateRowLocators = true
+	}
+	workers := min(runtime.GOMAXPROCS(0), len(parts), 8)
+	if workers <= 1 {
+		for index, preparedPart := range parts {
+			part, err := ColumnPartFromImageWithOptions(preparedPart.View.Image, readOptions)
+			if err != nil {
+				return nil, QueryReadyGenerationOpenStats{}, fmt.Errorf("typedcolumn: prepare query-ready operator part[%d]: %w", index, err)
 			}
-			inverse[column] = byCode
-			readerStats.LocalDictionaryDecodes++
+			refs[index] = PartRef{Role: preparedPart.Role, GenerationID: preparedPart.Generation, Part: part, PrimaryIDMode: preparedPart.View.Dependency.PrimaryIDMode, PrimaryIDBase: preparedPart.View.Dependency.PrimaryIDBase}
+			partImages[index] = preparedPart.View.Image
+			executions[index] = preparedPart.View.Execution
 		}
-		dictionaries = append(dictionaries, inverse)
+	} else {
+		var nextPart atomic.Int64
+		workerErrs := make([]error, workers)
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for w := 0; w < workers; w++ {
+			go func(worker int) {
+				defer wg.Done()
+				for {
+					index := int(nextPart.Add(1) - 1)
+					if index >= len(parts) {
+						return
+					}
+					preparedPart := parts[index]
+					part, err := ColumnPartFromImageWithOptions(preparedPart.View.Image, readOptions)
+					if err != nil {
+						workerErrs[worker] = fmt.Errorf("typedcolumn: prepare query-ready operator part[%d]: %w", index, err)
+						return
+					}
+					refs[index] = PartRef{Role: preparedPart.Role, GenerationID: preparedPart.Generation, Part: part, PrimaryIDMode: preparedPart.View.Dependency.PrimaryIDMode, PrimaryIDBase: preparedPart.View.Dependency.PrimaryIDBase}
+					partImages[index] = preparedPart.View.Image
+					executions[index] = preparedPart.View.Execution
+				}
+			}(w)
+		}
+		wg.Wait()
+		for _, err := range workerErrs {
+			if err != nil {
+				return nil, QueryReadyGenerationOpenStats{}, err
+			}
+		}
+	}
+	for _, preparedPart := range parts {
 		readerStats.PartsDecoded++
 		readerStats.RowsMerged += preparedPart.View.Dependency.Rows
 		readerStats.BytesDecoded += int64(preparedPart.View.Dependency.ImageBytes)
 		openStats.PartsDecoded++
-		for _, section := range preparedPart.View.Image.Sections {
-			if section.Kind != ColumnPartImageSectionDictionaries {
-				continue
-			}
-			decodedBytes := section.RawBytes
-			if decodedBytes == 0 {
-				decodedBytes = section.Length
-			}
-			if decodedBytes < 0 || int64(decodedBytes) > math.MaxInt64-openStats.PayloadBytesDecoded {
-				return nil, QueryReadyGenerationOpenStats{}, errors.New("typedcolumn: query-ready dictionary byte accounting overflow")
-			}
-			openStats.PayloadBytesDecoded += int64(decodedBytes)
-		}
 		if preparedPart.Role == PartRoleBase {
 			readerStats.BaseInternalParts++
 		} else {
@@ -456,29 +466,7 @@ func prepareQueryReadyGenerationExecutionState(parts []QueryReadyPreparedPartVie
 	if err != nil {
 		return nil, QueryReadyGenerationOpenStats{}, err
 	}
-	reader := &QueryReadyBaseDeltaReader{reader: partSet, dictionaries: dictionaries, executions: executions, domains: make(map[string]queryReadyExecutionDomain), stats: readerStats}
-	domainColumns := make(map[string]struct{})
-	for _, execution := range executions {
-		for name, column := range execution.columns {
-			if column.kind == QueryReadyExecutionColumnCode {
-				domainColumns[name] = struct{}{}
-			}
-		}
-	}
-	names := make([]string, 0, len(domainColumns))
-	for name := range domainColumns {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	for _, name := range names {
-		domain, err := buildQueryReadyExecutionDomain(reader, name)
-		if err != nil {
-			return nil, QueryReadyGenerationOpenStats{}, fmt.Errorf("typedcolumn: prepare query-ready domain %s: %w", name, err)
-		}
-		reader.domains[name] = domain
-		reader.stats.GlobalDictionaryConstructions++
-		openStats.DomainsConstructed++
-	}
+	reader := &QueryReadyBaseDeltaReader{reader: partSet, partImages: partImages, executions: executions, domains: make(map[string]queryReadyExecutionDomain), stats: readerStats}
 	return reader, openStats, nil
 }
 
@@ -522,19 +510,160 @@ func validateQueryReadyOperatorRequest(request QueryReadyOperatorRequest) error 
 }
 
 func buildQueryReadyExecutionDomain(reader *QueryReadyBaseDeltaReader, column string) (queryReadyExecutionDomain, error) {
-	if reader != nil && reader.domains != nil {
+	if reader == nil {
+		return queryReadyExecutionDomain{}, errors.New("typedcolumn: nil query-ready reader")
+	}
+	reader.domainMu.Lock()
+	if reader.domains != nil {
 		if domain, ok := reader.domains[column]; ok {
+			reader.domainMu.Unlock()
 			return domain, nil
 		}
 	}
-	set := make(map[string]struct{})
+	reader.domainMu.Unlock()
+
+	var domain queryReadyExecutionDomain
+	var err error
+	if len(reader.partImages) > 0 {
+		domain, err = buildQueryReadyExecutionDomainFromPartImages(reader, column)
+	} else {
+		domain, err = buildQueryReadyExecutionDomainFromMaps(reader, column)
+	}
+	if err != nil {
+		return queryReadyExecutionDomain{}, err
+	}
+	reader.domainMu.Lock()
+	if reader.domains == nil {
+		reader.domains = make(map[string]queryReadyExecutionDomain)
+	}
+	if _, exists := reader.domains[column]; !exists {
+		reader.domains[column] = domain
+		reader.stats.GlobalDictionaryConstructions++
+	}
+	reader.domainMu.Unlock()
+	return domain, nil
+}
+
+func buildQueryReadyExecutionDomainFromPartImages(reader *QueryReadyBaseDeltaReader, column string) (queryReadyExecutionDomain, error) {
+	numParts := len(reader.partImages)
+	perPart := make([][]dictCodeValue, numParts)
+	hasNullable := false
+	for partIndex := 0; partIndex < numParts; partIndex++ {
+		partColumn, ok := reader.reader.parts[partIndex].Part.Columns[column]
+		if !ok {
+			return queryReadyExecutionDomain{}, fmt.Errorf("typedcolumn: query-ready part %d missing column %s", partIndex, column)
+		}
+		if partColumn.Definition.Encoding == EncodingNullableInt64 {
+			hasNullable = true
+		}
+	}
+	workers := min(runtime.GOMAXPROCS(0), numParts, 8)
+	if workers <= 1 {
+		for partIndex := 0; partIndex < numParts; partIndex++ {
+			entries, found, err := reader.partImages[partIndex].DictionaryEntriesForColumn(column)
+			if err != nil {
+				return queryReadyExecutionDomain{}, fmt.Errorf("typedcolumn: query-ready part %d decode dictionary %s: %w", partIndex, column, err)
+			}
+			if !found {
+				def := reader.reader.parts[partIndex].Part.Columns[column].Definition
+				if def.Type != ColumnTypeLowCardinalityCode || def.Encoding != EncodingNullableInt64 || def.Cardinality != 0 {
+					return queryReadyExecutionDomain{}, fmt.Errorf("typedcolumn: query-ready part %d missing dictionary for %s", partIndex, column)
+				}
+			}
+			perPart[partIndex] = entries
+		}
+	} else {
+		var nextPart atomic.Int64
+		workerErrs := make([]error, workers)
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for w := 0; w < workers; w++ {
+			go func(worker int) {
+				defer wg.Done()
+				for {
+					partIndex := int(nextPart.Add(1) - 1)
+					if partIndex >= numParts {
+						return
+					}
+					entries, found, err := reader.partImages[partIndex].DictionaryEntriesForColumn(column)
+					if err != nil {
+						workerErrs[worker] = fmt.Errorf("typedcolumn: query-ready part %d decode dictionary %s: %w", partIndex, column, err)
+						return
+					}
+					if !found {
+						def := reader.reader.parts[partIndex].Part.Columns[column].Definition
+						if def.Type != ColumnTypeLowCardinalityCode || def.Encoding != EncodingNullableInt64 || def.Cardinality != 0 {
+							workerErrs[worker] = fmt.Errorf("typedcolumn: query-ready part %d missing dictionary for %s", partIndex, column)
+							return
+						}
+					}
+					perPart[partIndex] = entries
+				}
+			}(w)
+		}
+		wg.Wait()
+		for _, err := range workerErrs {
+			if err != nil {
+				return queryReadyExecutionDomain{}, err
+			}
+		}
+	}
+
+	initialCap := 16
+	if numParts > 0 && len(perPart[0]) > initialCap {
+		initialCap = len(perPart[0]) * 4
+	}
+	valueToGlobal := make(map[string]int, initialCap)
+	domain := queryReadyExecutionDomain{
+		values:      make([]string, 0, initialCap),
+		byPart:      make([][]int, numParts),
+		emptyGlobal: -1,
+	}
+	if hasNullable {
+		valueToGlobal[""] = 0
+		domain.values = append(domain.values, "")
+		domain.emptyGlobal = 0
+	}
+	for partIndex, entries := range perPart {
+		maxCode := int64(-1)
+		for _, e := range entries {
+			if e.code > maxCode {
+				maxCode = e.code
+			}
+		}
+		translation := make([]int, int(maxCode)+1)
+		for i := range translation {
+			translation[i] = -1
+		}
+		for _, e := range entries {
+			if e.code < 0 || int(e.code) >= len(translation) {
+				return queryReadyExecutionDomain{}, errors.New("typedcolumn: invalid query-ready dictionary translation")
+			}
+			global, ok := valueToGlobal[e.value]
+			if !ok {
+				global = len(domain.values)
+				valueToGlobal[e.value] = global
+				domain.values = append(domain.values, e.value)
+				if e.value == "" {
+					domain.emptyGlobal = global
+				}
+			}
+			translation[e.code] = global
+		}
+		domain.byPart[partIndex] = translation
+	}
+	return domain, nil
+}
+
+func buildQueryReadyExecutionDomainFromMaps(reader *QueryReadyBaseDeltaReader, column string) (queryReadyExecutionDomain, error) {
+	valueToGlobal := make(map[string]int)
 	for partIndex, dictionaries := range reader.dictionaries {
 		partColumn, ok := reader.reader.parts[partIndex].Part.Columns[column]
 		if !ok {
 			return queryReadyExecutionDomain{}, fmt.Errorf("typedcolumn: query-ready part %d missing column %s", partIndex, column)
 		}
 		if partColumn.Definition.Encoding == EncodingNullableInt64 {
-			set[""] = struct{}{}
+			valueToGlobal[""] = 0
 		}
 		values, ok := dictionaries[column]
 		if !ok {
@@ -545,16 +674,19 @@ func buildQueryReadyExecutionDomain(reader *QueryReadyBaseDeltaReader, column st
 			values = map[int64]string{}
 		}
 		for _, value := range values {
-			set[value] = struct{}{}
+			valueToGlobal[value] = 0
 		}
 	}
-	domain := queryReadyExecutionDomain{values: make([]string, 0, len(set)), byPart: make([][]int, len(reader.dictionaries)), emptyGlobal: -1}
-	for value := range set {
+	domain := queryReadyExecutionDomain{values: make([]string, 0, len(valueToGlobal)), byPart: make([][]int, len(reader.dictionaries)), emptyGlobal: -1}
+	for value := range valueToGlobal {
 		domain.values = append(domain.values, value)
 	}
 	sort.Strings(domain.values)
-	if empty, ok := slices.BinarySearch(domain.values, ""); ok {
-		domain.emptyGlobal = empty
+	for idx, value := range domain.values {
+		valueToGlobal[value] = idx
+	}
+	if emptyIdx, ok := valueToGlobal[""]; ok {
+		domain.emptyGlobal = emptyIdx
 	}
 	for partIndex, dictionaries := range reader.dictionaries {
 		local := dictionaries[column]
@@ -569,7 +701,7 @@ func buildQueryReadyExecutionDomain(reader *QueryReadyBaseDeltaReader, column st
 			translation[i] = -1
 		}
 		for code, value := range local {
-			global, ok := slices.BinarySearch(domain.values, value)
+			global, ok := valueToGlobal[value]
 			if !ok || code < 0 || int(code) >= len(translation) {
 				return queryReadyExecutionDomain{}, errors.New("typedcolumn: invalid query-ready dictionary translation")
 			}
