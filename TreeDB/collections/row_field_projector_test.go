@@ -312,6 +312,91 @@ func TestRowFieldProjector_JSONRequiredSubstringsEscapeSafety(t *testing.T) {
 	}
 }
 
+func TestRowFieldProjector_JSONNestedNonObjectMissingPaths(t *testing.T) {
+	owner, mgr, col := openBorrowedScanFixture(t, t.TempDir(), false, 64, DocumentFormatJSON, true)
+	defer func() {
+		_ = mgr.Close()
+		_ = owner.Close()
+	}()
+
+	cases := []struct {
+		name  string
+		paths []string
+		doc   string
+		check func(t *testing.T, out []ProjectedScalar)
+	}{
+		{
+			name:  "single_nested_scalar_leaf",
+			paths: []string{"a.b.c"},
+			doc:   `{"a":{"b":1}}`,
+			check: func(t *testing.T, out []ProjectedScalar) {
+				if out[0].Kind != ProjectedScalarMissing {
+					t.Fatalf("out[0]=%+v, want Missing", out[0])
+				}
+			},
+		},
+		{
+			name:  "nested_scalar_with_sibling_and_parent_target",
+			paths: []string{"a.b.c", "d"},
+			doc:   `{"a":{"b":1,"x":2},"d":"ok"}`,
+			check: func(t *testing.T, out []ProjectedScalar) {
+				if out[0].Kind != ProjectedScalarMissing {
+					t.Fatalf("out[0]=%+v, want Missing", out[0])
+				}
+				if out[1].Kind != ProjectedScalarString || string(out[1].Bytes) != "ok" {
+					t.Fatalf("out[1]=%+v, want string(ok)", out[1])
+				}
+			},
+		},
+		{
+			name:  "null_intermediate_with_parent_target",
+			paths: []string{"a.b.c", "d"},
+			doc:   `{"a":null,"d":"ok"}`,
+			check: func(t *testing.T, out []ProjectedScalar) {
+				if out[0].Kind != ProjectedScalarMissing {
+					t.Fatalf("out[0]=%+v, want Missing", out[0])
+				}
+				if out[1].Kind != ProjectedScalarString || string(out[1].Bytes) != "ok" {
+					t.Fatalf("out[1]=%+v, want string(ok)", out[1])
+				}
+			},
+		},
+		{
+			name:  "prefix_and_missing_descendant_with_parent_target",
+			paths: []string{"a.b", "a.b.c", "d"},
+			doc:   `{"a":{"b":1,"x":2},"d":"ok"}`,
+			check: func(t *testing.T, out []ProjectedScalar) {
+				if out[0].Kind != ProjectedScalarInt64 || out[0].Int64 != 1 {
+					t.Fatalf("out[0]=%+v, want int64(1)", out[0])
+				}
+				if out[1].Kind != ProjectedScalarMissing {
+					t.Fatalf("out[1]=%+v, want Missing", out[1])
+				}
+				if out[2].Kind != ProjectedScalarString || string(out[2].Bytes) != "ok" {
+					t.Fatalf("out[2]=%+v, want string(ok)", out[2])
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			proj, err := col.NewRowFieldProjector(tc.paths, RowFieldProjectorOptions{})
+			if err != nil {
+				t.Fatalf("NewRowFieldProjector: %v", err)
+			}
+			defer func() { _ = proj.Close() }()
+
+			out := make([]ProjectedScalar, len(tc.paths))
+			matched, err := proj.Extract([]byte(tc.doc), out)
+			if err != nil || !matched {
+				t.Fatalf("Extract(%s): matched=%v err=%v", tc.doc, matched, err)
+			}
+			tc.check(t, out)
+		})
+	}
+}
+
 func TestNativeTemplateCacheReuse(t *testing.T) {
 	owner, mgr, col := openBorrowedScanFixture(t, t.TempDir(), true, 64, DocumentFormatTemplateV1, true)
 	defer func() {

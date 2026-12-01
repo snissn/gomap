@@ -473,13 +473,21 @@ func (p *RowFieldProjector) scanJSONObject(doc []byte, pos *int, node *projector
 					out[slot] = ProjectedScalar{Kind: ProjectedScalarOther}
 				}
 				if len(child.children) > 0 {
-					subAdvance := needAdvance || remaining > child.totalSlots-len(child.slotIndices)
+					subSlots := child.totalSlots - len(child.slotIndices)
+					subAdvance := needAdvance || remaining > subSlots
 					subFound, err := p.scanJSONObject(doc, &i, child, out, subAdvance)
 					if err != nil {
 						return foundTotal, err
 					}
 					foundTotal += subFound
 					remaining -= subFound
+					if !subAdvance {
+						// No more targets exist outside child and caller does not
+						// require *pos to advance past this object; return now so
+						// we never inspect a mid-object position left by child.
+						*pos = i
+						return foundTotal, nil
+					}
 				} else if needAdvance || remaining > 0 {
 					next, err := skipJSONValue(doc, i)
 					if err != nil {
@@ -488,7 +496,8 @@ func (p *RowFieldProjector) scanJSONObject(doc []byte, pos *int, node *projector
 					i = next
 				}
 			} else if len(child.slotIndices) > 0 {
-				val, next, err := p.parseJSONScalar(doc, i, needAdvance || remaining > len(child.slotIndices))
+				descSlots := child.totalSlots - len(child.slotIndices)
+				val, next, err := p.parseJSONScalar(doc, i, needAdvance || remaining > child.totalSlots)
 				if err != nil {
 					return foundTotal, err
 				}
@@ -500,9 +509,14 @@ func (p *RowFieldProjector) scanJSONObject(doc []byte, pos *int, node *projector
 					}
 					out[slot] = val
 				}
+				if descSlots > 0 {
+					foundTotal += descSlots
+					remaining -= descSlots
+				}
 			} else {
 				// Target expected nested object fields, but value is not an object.
-				// Remaining slots under child stay Missing.
+				// Descendant slots under child are resolved as Missing.
+				foundTotal += child.totalSlots
 				remaining -= child.totalSlots
 				if needAdvance || remaining > 0 {
 					next, err := skipJSONValue(doc, i)
