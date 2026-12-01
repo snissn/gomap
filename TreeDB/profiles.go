@@ -454,6 +454,12 @@ func applyNoWALFastProfile(opts *Options) {
 }
 
 func applyCommandWALDurableProfile(opts *Options) {
+	if opts.ValueLog.Compression == 0 {
+		opts.ValueLog.Compression = ValueLogCompressionAuto
+	}
+	if opts.ValueLog.BlockCodec == 0 {
+		opts.ValueLog.BlockCodec = ValueLogBlockZSTD
+	}
 	applyNoWALFastProfile(opts)
 	opts.CommandWAL = true
 	opts.Durability = DurabilityDurable
