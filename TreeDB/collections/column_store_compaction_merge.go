@@ -454,11 +454,7 @@ func (c *Collection) AdvanceColumnAssetDurableFallback(ctx context.Context) erro
 	if err := c.db.Checkpoint(); err != nil {
 		return err
 	}
-	payload, err := commitlog.EncodeRawKVBatchPayload([]commitlog.RawKVOperation{{
-		Op:    commitlog.RawKVOpSet,
-		Key:   []byte("column/rewrite/durable-fallback-advance"),
-		Value: []byte("1"),
-	}})
+	payload, err := commitlog.EncodeRawKVBatchPayload(nil)
 	if err != nil {
 		return err
 	}
