@@ -1202,15 +1202,3 @@ func parseJSONHex4(raw []byte, pos int) (rune, bool) {
 	}
 	return r, true
 }
-
-func skipJSONWhitespace(raw []byte, pos int) int {
-	for pos < len(raw) {
-		switch raw[pos] {
-		case ' ', '\t', '\r', '\n':
-			pos++
-		default:
-			return pos
-		}
-	}
-	return pos
-}
