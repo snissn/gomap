@@ -2,10 +2,8 @@ package collections
 
 import (
 	"bytes"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"runtime"
 	"sort"
 	"strings"
@@ -232,40 +230,51 @@ func prepHybridExtractDeclaredRowsChunk(
 		return stringBackingBytes, nil
 	}
 
+	pathSegments := make([][]string, numCols)
+	for colIdx, col := range cfg.Columns {
+		pathSegments[colIdx] = strings.Split(col.Path, ".")
+	}
+	var scratch []byte
 	for docIdx := lo; docIdx < hi; docIdx++ {
 		workstats.IndexedJSON.ColumnRows.Add(1)
 		doc := orderedDocs[docIdx]
-		decoder := json.NewDecoder(bytes.NewReader(doc))
-		decoder.UseNumber()
-		var root any
-		if err := decoder.Decode(&root); err != nil {
-			return 0, fmt.Errorf("%w: document[%d] invalid JSON: %v", ErrColumnDeclaredValueUnsupported, docIdx, err)
+		if !gjson.ValidBytes(doc) {
+			return 0, fmt.Errorf("%w: document[%d] invalid JSON: invalid JSON", ErrColumnDeclaredValueUnsupported, docIdx)
 		}
-		var trailing any
-		if err := decoder.Decode(&trailing); err != io.EOF {
-			if err == nil {
-				err = errors.New("trailing JSON value")
-			}
-			return 0, fmt.Errorf("%w: document[%d] invalid JSON: %v", ErrColumnDeclaredValueUnsupported, docIdx, err)
-		}
-		obj, ok := root.(map[string]any)
-		if !ok {
+		if !jsonDocumentLooksObject(doc) {
 			return 0, fmt.Errorf("%w: document[%d] root is not object", ErrColumnDeclaredValueUnsupported, docIdx)
 		}
 		off := docIdx * numCols
 		rowVals := dstValues[off : off+numCols : off+numCols]
 		for colIdx, col := range cfg.Columns {
-			raw, exists := lookupColumnJSONPath(obj, col.Path)
-			value, err := convertColumnDeclaredValue(col, raw, exists)
+			var rawVal jsonParserIndexValue
+			val, dt, _, getErr := jsonparser.Get(doc, pathSegments[colIdx]...)
+			if getErr != nil {
+				if !errors.Is(getErr, jsonparser.KeyPathNotFoundError) {
+					return 0, fmt.Errorf("%w: document[%d] column[%d] %q: %v", ErrColumnDeclaredValueUnsupported, docIdx, colIdx, col.Name, getErr)
+				}
+			} else {
+				rawVal = jsonParserIndexValue{raw: val, valueType: dt}
+			}
+			value, err := convertColumnDeclaredJSONParserValue(col, rawVal, &scratch)
 			if err != nil {
 				return 0, fmt.Errorf("%w: document[%d] column[%d] %q: %v", ErrColumnDeclaredValueUnsupported, docIdx, colIdx, col.Name, err)
 			}
-			if col.ValueType == ColumnStoreValueString && value.Present && !value.Null && value.String != "" {
-				s, err := internString(value.String)
-				if err != nil {
-					return 0, err
+			if col.ValueType == ColumnStoreValueString && value.Present && !value.Null {
+				if value.String != "" {
+					s, err := internString(value.String)
+					if err != nil {
+						return 0, err
+					}
+					value.String = s
+				} else if len(value.StringBytes) > 0 {
+					s, err := internString(string(value.StringBytes))
+					if err != nil {
+						return 0, err
+					}
+					value.String = s
+					value.StringBytes = nil
 				}
-				value.String = s
 			}
 			rowVals[colIdx] = value
 		}

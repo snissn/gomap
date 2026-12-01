@@ -964,3 +964,78 @@ func TestPreparedInsertRowStore_TemplateV1RejectsStoredTD1D(t *testing.T) {
 		}
 	}
 }
+
+func TestPreparedInsertHybridHTAP_NestedPathBoundedDecode(t *testing.T) {
+	dir := t.TempDir()
+	enableColumnRetainedPlacementCommandWAL(t, dir)
+	d, err := backenddb.Open(backenddb.Options{
+		Dir:        dir,
+		Durability: backenddb.DurabilityDurable,
+	})
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	cols := []ColumnStoreColumn{
+		{Name: "a_n", Path: "a.n", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+	}
+	cfg := NewProjectedColumnSidecarConfig(cols, nil, nil)
+	mgr := NewCollectionManager(d)
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name: "hybrid_nested",
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatJSON,
+			ColumnStore:    cfg,
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("hybrid_nested")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	// Build a ~120 KiB JSON document with nested column a.n and an undeclared 60,001-element array.
+	var sb strings.Builder
+	sb.Grow(122 << 10)
+	sb.WriteString(`{"a":{"n":1},"arr":[0`)
+	for i := 0; i < 60000; i++ {
+		sb.WriteString(",0")
+	}
+	sb.WriteString("]}")
+	largeDoc := []byte(sb.String())
+	if len(largeDoc) > preparedInsertMaxDocumentBytes {
+		t.Fatalf("test doc size %d exceeds preparedInsertMaxDocumentBytes %d", len(largeDoc), preparedInsertMaxDocumentBytes)
+	}
+
+	// 1. Direct nested extraction must succeed with bounded zero-tree-alloc scanning under a tight 1,500 KiB budget.
+	rows, strBytes, err := prepHybridExtractDeclaredRowsParallel(*cfg, [][]byte{[]byte("k1")}, [][]byte{largeDoc}, 1500<<10)
+	if err != nil {
+		t.Fatalf("prepHybridExtractDeclaredRowsParallel: %v", err)
+	}
+	if len(rows) != 1 || !rows[0].Values[0].Present || rows[0].Values[0].Int64 != 1 || strBytes != 0 {
+		t.Fatalf("extracted=(%+v, strBytes=%d), want a.n=1, strBytes=0", rows, strBytes)
+	}
+
+	// 2. Under a 1,500 KiB total request budget, PrepareInsertBatchOwned must fail closed with ErrPreparedInsertResourceLimit.
+	if p, err := col.PrepareInsertBatchOwned([][]byte{[]byte("k1")}, [][]byte{largeDoc}, 1500<<10); p != nil || !errors.Is(err, ErrPreparedInsertResourceLimit) {
+		if p != nil {
+			p.Abandon()
+		}
+		t.Fatalf("PrepareInsertBatchOwned(1500KiB)=(%v,%v), want ErrPreparedInsertResourceLimit", p, err)
+	}
+
+	// 3. Under preparedInsertTestRequestLimit, PrepareInsertBatchOwned + CommitPreparedInsertBatch succeeds and preserves full JSON.
+	prepared, err := col.PrepareInsertBatchOwned([][]byte{[]byte("k1")}, [][]byte{largeDoc}, preparedInsertTestRequestLimit)
+	if err != nil {
+		t.Fatalf("PrepareInsertBatchOwned: %v", err)
+	}
+	if _, err := col.CommitPreparedInsertBatch(prepared); err != nil {
+		t.Fatalf("CommitPreparedInsertBatch: %v", err)
+	}
+	got, err := col.Get([]byte("k1"))
+	if err != nil || !bytes.Equal(got, largeDoc) {
+		t.Fatalf("Get(k1) mismatch: len=%d err=%v", len(got), err)
+	}
+}
