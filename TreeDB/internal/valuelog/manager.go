@@ -465,6 +465,7 @@ func (f *File) tryReleaseDecodeScratch(buf []byte) {
 	}
 	buf = buf[:0]
 	if !f.scratchMu.TryLock() {
+		putDecodeScratch(buf)
 		return
 	}
 	f.stashDecodeScratchLocked(buf)
@@ -2045,7 +2046,7 @@ func (m *Manager) evictGroupedFrameCacheBytes(_ *groupedFrameCache, need int) bo
 		evicted := 0
 		for i := 0; i < n && evicted < 8; i++ {
 			idx := (start + i) % n
-			if !cache.shards[idx].allocated.Load() {
+			if !cache.shards[idx].allocated.Load() || cache.shards[idx].liveCount.Load() <= 0 {
 				continue
 			}
 			if got := cache.tryEvictOldestFromShard(idx); got > 0 {

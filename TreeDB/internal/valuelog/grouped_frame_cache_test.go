@@ -619,3 +619,146 @@ func TestGroupedFrameCache_ConcurrentReadsAndEvictions(t *testing.T) {
 		t.Fatalf("retained bytes exceed budget: %+v", stats)
 	}
 }
+
+func BenchmarkGroupedFrameCache_PeerEvictSparseShards(b *testing.B) {
+	// Populate a cache with 512 allocated shards where almost all shards are
+	// empty (evicted) and only a handful of shards retain live entries, matching
+	// sparse peer eviction under a saturated manager byte budget.
+	const totalEntries = 2048
+	const rawSize = 1024
+	f := newTestGroupedCacheFile(totalEntries, 4096, 1<<30)
+	cache := f.ensureGroupedFrameCache()
+	offsets := groupedCacheOffsets(rawSize)
+
+	// Allocate every shard by storing one entry per shard, then clear all but 2 shards.
+	seen := make([]bool, len(cache.shards))
+	remaining := len(cache.shards)
+	for start := int64(1); remaining > 0; start++ {
+		s := cache.shardFor(start, false)
+		idx := int(groupedFrameCacheHash(start, false) & uint64(len(cache.shards)-1))
+		if seen[idx] {
+			continue
+		}
+		seen[idx] = true
+		remaining--
+		raw := make([]byte, rawSize)
+		if !cache.store(start, false, 1, offsets, raw, false) {
+			b.Fatalf("failed to seed shard %d (ptr=%p)", idx, s)
+		}
+	}
+	for i := range cache.shards {
+		if i == 0 || i == len(cache.shards)/2 {
+			continue
+		}
+		_ = cache.tryEvictOldestFromShard(i)
+	}
+
+	m := &Manager{
+		files: map[uint32]*File{1: f},
+	}
+
+	// Keep the 2 populated shards refilled on eviction so evictGroupedFrameCacheBytes
+	// always scans across hundreds of empty allocated shards.
+	seedStarts := make([]int64, 0, 2)
+	for start := int64(1); len(seedStarts) < 2; start++ {
+		idx := int(groupedFrameCacheHash(start, false) & uint64(len(cache.shards)-1))
+		if (len(seedStarts) == 0 && idx == 0) || (len(seedStarts) == 1 && idx == len(cache.shards)/2) {
+			seedStarts = append(seedStarts, start)
+		}
+	}
+	reusableRaw := make([]byte, rawSize)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = m.evictGroupedFrameCacheBytes(nil, rawSize)
+		// Refill the sparse live shards so the next eviction scan stays sparse.
+		_ = cache.store(seedStarts[i&1], false, 1, offsets, reusableRaw, false)
+	}
+}
+
+func TestGroupedFrameCache_ShardLiveCountExact(t *testing.T) {
+	assertLiveCounts := func(c *groupedFrameCache, label string) {
+		t.Helper()
+		totalLive := 0
+		for i := range c.shards {
+			s := &c.shards[i]
+			s.mu.Lock()
+			actual := 0
+			for j := range s.slots {
+				if s.slots[j].valid {
+					actual++
+				}
+			}
+			got := int(s.liveCount.Load())
+			s.mu.Unlock()
+			if got != actual {
+				t.Fatalf("%s: shard %d liveCount=%d want %d", label, i, got, actual)
+			}
+			totalLive += actual
+		}
+		if stats := c.stats(); stats.Entries != totalLive {
+			t.Fatalf("%s: stats.Entries=%d want %d", label, stats.Entries, totalLive)
+		}
+	}
+
+	// Single shard with 2 slots to exercise store, replace, capacity evict,
+	// peer evict, and clear deterministically.
+	f := newTestGroupedCacheFile(2, 1024, 1024)
+	c := f.ensureGroupedFrameCache()
+	offsets := groupedCacheOffsets(16)
+	raw := bytes.Repeat([]byte{0x61}, 16)
+
+	assertLiveCounts(c, "initial")
+
+	// Store 1
+	if !c.store(1, false, 1, offsets, append([]byte(nil), raw...), false) {
+		t.Fatalf("store 1 failed")
+	}
+	assertLiveCounts(c, "after store 1")
+
+	// Replace same key (must evict old slot and add new slot -> net 1)
+	if !c.store(1, false, 1, offsets, append([]byte(nil), raw...), false) {
+		t.Fatalf("replace 1 failed")
+	}
+	assertLiveCounts(c, "after replace 1")
+
+	// Store 2 (fills shard)
+	if !c.store(2, false, 1, offsets, append([]byte(nil), raw...), false) {
+		t.Fatalf("store 2 failed")
+	}
+	assertLiveCounts(c, "after store 2")
+
+	// Store 3 (evicts oldest in full shard -> net 2)
+	if !c.store(3, false, 1, offsets, append([]byte(nil), raw...), false) {
+		t.Fatalf("store 3 failed")
+	}
+	assertLiveCounts(c, "after store 3 (capacity evict)")
+
+	// Peer evict via tryEvictOldestFromShard
+	evictedBytes := 0
+	for i := range c.shards {
+		if got := c.tryEvictOldestFromShard(i); got > 0 {
+			evictedBytes += got
+		}
+	}
+	if evictedBytes == 0 {
+		t.Fatalf("expected peer evict to free bytes")
+	}
+	assertLiveCounts(c, "after peer evict")
+
+	// Clear must zero all shard liveCounts
+	c.clear()
+	assertLiveCounts(c, "after clear")
+	for i := range c.shards {
+		if got := c.shards[i].liveCount.Load(); got != 0 {
+			t.Fatalf("after clear: shard %d liveCount=%d want 0", i, got)
+		}
+	}
+	// Evicting from empty allocated shards must return 0 immediately.
+	for i := range c.shards {
+		if got := c.tryEvictOldestFromShard(i); got != 0 {
+			t.Fatalf("expected 0 from empty shard %d, got %d", i, got)
+		}
+	}
+}

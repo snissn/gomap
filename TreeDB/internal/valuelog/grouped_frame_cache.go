@@ -169,6 +169,7 @@ type groupedFrameCacheShard struct {
 	cap       int
 	clock     uint64
 	allocated atomic.Bool
+	liveCount atomic.Int32
 	slots     []groupedFrameCacheSlot
 }
 
@@ -712,6 +713,7 @@ func (c *groupedFrameCache) storeEntry(start int64, verifyCRC bool, k int, offse
 		slot.cowLimits = COWReadLimits{}
 	}
 	slot.valid = true
+	s.liveCount.Add(1)
 	slot.fp.Store(groupedFrameCacheHash(start, verifyCRC) | 1)
 	slot.mu.Unlock()
 	c.stores.Add(1)
@@ -744,7 +746,7 @@ func (c *groupedFrameCache) tryEvictOldestFromShard(shardIdx int) int {
 		return 0
 	}
 	s := &c.shards[shardIdx]
-	if !s.allocated.Load() || !s.mu.TryLock() {
+	if !s.allocated.Load() || s.liveCount.Load() <= 0 || !s.mu.TryLock() {
 		return 0
 	}
 	idx := s.oldestIndexLocked()
@@ -766,6 +768,7 @@ func (c *groupedFrameCache) tryEvictOldestFromShard(shardIdx int) int {
 	pooled := slot.rawPooled
 	freed := len(raw)
 	slot.valid = false
+	s.liveCount.Add(-1)
 	slot.start = 0
 	slot.verifyCRC = false
 	slot.k = 0
@@ -827,6 +830,7 @@ func (s *groupedFrameCacheShard) evictSlotLocked(c *groupedFrameCache, idx int) 
 	raw := slot.raw
 	pooled := slot.rawPooled
 	slot.valid = false
+	s.liveCount.Add(-1)
 	slot.start = 0
 	slot.verifyCRC = false
 	slot.k = 0

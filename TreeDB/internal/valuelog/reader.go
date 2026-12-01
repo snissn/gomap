@@ -5,8 +5,10 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"math/bits"
 	"os"
 	"sync"
+	"sync/atomic"
 	"unsafe"
 
 	"github.com/snissn/compress/zstd"
@@ -24,18 +26,142 @@ const (
 
 const (
 	smallDecodeScratchPoolEntries = 128
-	largeDecodeScratchPoolEntries = 8
+	largeDecodeScratchPoolEntries = 16
+
+	smallDecodeScratchClassCount = 6 // 8KiB, 16KiB, 32KiB, 64KiB, 128KiB, 256KiB
+	largeDecodeScratchClassCount = 4 // 512KiB, 1MiB, 2MiB, 4MiB
 )
 
 const discardScratchSize = 32 << 10 // 32KiB
 
-// smallDecodeScratchPool is bounded because Celestia opens many value-log
-// segments; an unbounded sync.Pool can retain large final-heap plateaus.
-var smallDecodeScratchPool = make(chan []byte, smallDecodeScratchPoolEntries)
+var smallDecodeScratchClassCaps = [smallDecodeScratchClassCount]int{
+	8 << 10,
+	16 << 10,
+	32 << 10,
+	64 << 10,
+	128 << 10,
+	256 << 10,
+}
 
-// largeDecodeScratchPool is a bounded pool for larger decode scratch buffers.
-// We avoid sync.Pool here to keep a hard cap on retained multi-MiB slices.
-var largeDecodeScratchPool = make(chan []byte, largeDecodeScratchPoolEntries)
+var largeDecodeScratchClassCaps = [largeDecodeScratchClassCount]int{
+	512 << 10,
+	1 << 20,
+	2 << 20,
+	4 << 20,
+}
+
+// smallDecodeScratchPools is size-classed and bounded because Celestia opens
+// many value-log segments; an unbounded sync.Pool can retain large final-heap
+// plateaus, while a single unbucketed channel causes FIFO size-mismatch churn.
+var smallDecodeScratchPools [smallDecodeScratchClassCount]chan []byte
+var smallDecodeScratchEntries atomic.Int32
+
+// largeDecodeScratchPools is a size-classed bounded pool for larger decode
+// scratch buffers. We avoid sync.Pool here to keep a hard cap on retained
+// multi-MiB slices.
+var largeDecodeScratchPools [largeDecodeScratchClassCount]chan []byte
+var largeDecodeScratchEntries atomic.Int32
+
+func init() {
+	for i := range smallDecodeScratchPools {
+		smallDecodeScratchPools[i] = make(chan []byte, smallDecodeScratchPoolEntries)
+	}
+	for i := range largeDecodeScratchPools {
+		largeDecodeScratchPools[i] = make(chan []byte, largeDecodeScratchPoolEntries)
+	}
+}
+
+func smallDecodeScratchClassForGet(minCap int) (cls int, classCap int) {
+	if minCap <= decodeScratchDefaultCap {
+		return 0, smallDecodeScratchClassCaps[0]
+	}
+	cls = bits.Len(uint(minCap-1)) - 13
+	if cls >= smallDecodeScratchClassCount {
+		cls = smallDecodeScratchClassCount - 1
+	}
+	return cls, smallDecodeScratchClassCaps[cls]
+}
+
+func largeDecodeScratchClassForGet(minCap int) (cls int, classCap int) {
+	if minCap <= largeDecodeScratchClassCaps[0] {
+		return 0, largeDecodeScratchClassCaps[0]
+	}
+	cls = bits.Len(uint(minCap-1)) - 19
+	if cls >= largeDecodeScratchClassCount {
+		cls = largeDecodeScratchClassCount - 1
+	}
+	return cls, largeDecodeScratchClassCaps[cls]
+}
+
+func smallDecodeScratchClassForPut(capacity int) int {
+	if capacity < smallDecodeScratchClassCaps[0] {
+		return -1
+	}
+	cls := bits.Len(uint(capacity)) - 14
+	if cls >= smallDecodeScratchClassCount {
+		cls = smallDecodeScratchClassCount - 1
+	}
+	return cls
+}
+
+func largeDecodeScratchClassForPut(capacity int) int {
+	if capacity < largeDecodeScratchClassCaps[0] {
+		return -1
+	}
+	cls := bits.Len(uint(capacity)) - 20
+	if cls >= largeDecodeScratchClassCount {
+		cls = largeDecodeScratchClassCount - 1
+	}
+	return cls
+}
+
+func roundUpDecodeScratchCap(minCap int) int {
+	if minCap <= 0 {
+		return 0
+	}
+	if minCap <= maxDecodeScratchKeep {
+		_, classCap := smallDecodeScratchClassForGet(minCap)
+		return classCap
+	}
+	if minCap <= maxLargeDecodeScratchKeep {
+		_, classCap := largeDecodeScratchClassForGet(minCap)
+		return classCap
+	}
+	return minCap
+}
+
+func tryClaimDecodeScratchPoolSlot(counter *atomic.Int32, limit int32) bool {
+	for {
+		cur := counter.Load()
+		if cur >= limit {
+			return false
+		}
+		if counter.CompareAndSwap(cur, cur+1) {
+			return true
+		}
+	}
+}
+
+func tryReclaimOtherDecodeScratchClass(pools []chan []byte, excludeCls int) (evictedCap int, ok bool) {
+	// Prefer reclaiming from smaller classes first (0..excludeCls-1) since smaller
+	// buffers cannot satisfy requests for larger classes, then fall back to larger
+	// classes (excludeCls+1..len-1) so saturation in one class never starves others.
+	for i := 0; i < excludeCls; i++ {
+		select {
+		case evicted := <-pools[i]:
+			return cap(evicted), true
+		default:
+		}
+	}
+	for i := excludeCls + 1; i < len(pools); i++ {
+		select {
+		case evicted := <-pools[i]:
+			return cap(evicted), true
+		default:
+		}
+	}
+	return 0, false
+}
 
 var noDictDecoderPool sync.Pool
 var headerScratchPool = sync.Pool{
@@ -99,31 +225,35 @@ func getDecodeScratch(minCap int) []byte {
 			if HotPathStatsCompiledIn {
 				decodeScratchLargePoolGetsTotal.Add(1)
 			}
-			select {
-			case buf := <-largeDecodeScratchPool:
-				if HotPathStatsCompiledIn {
-					noteDecodeScratchLargePoolTake(cap(buf))
-				}
-				if cap(buf) < minCap {
+			cls, classCap := largeDecodeScratchClassForGet(minCap)
+			for i := cls; i < largeDecodeScratchClassCount; i++ {
+				select {
+				case buf := <-largeDecodeScratchPools[i]:
+					largeDecodeScratchEntries.Add(-1)
 					if HotPathStatsCompiledIn {
-						decodeScratchLargePoolTooSmallTotal.Add(1)
-						decodeScratchLargePoolMissesTotal.Add(1)
-						decodeScratchLargeAllocCallsTotal.Add(1)
-						decodeScratchLargeAllocatedBytesTotal.Add(uint64(minCap))
+						noteDecodeScratchLargePoolTake(cap(buf))
 					}
-					buf = make([]byte, 0, minCap)
-				} else if HotPathStatsCompiledIn {
-					decodeScratchLargePoolHitsTotal.Add(1)
+					if cap(buf) < minCap {
+						if HotPathStatsCompiledIn {
+							decodeScratchLargePoolTooSmallTotal.Add(1)
+							decodeScratchLargePoolMissesTotal.Add(1)
+							decodeScratchLargeAllocCallsTotal.Add(1)
+							decodeScratchLargeAllocatedBytesTotal.Add(uint64(classCap))
+						}
+						buf = make([]byte, 0, classCap)
+					} else if HotPathStatsCompiledIn {
+						decodeScratchLargePoolHitsTotal.Add(1)
+					}
+					return buf[:0]
+				default:
 				}
-				return buf[:0]
-			default:
-				if HotPathStatsCompiledIn {
-					decodeScratchLargePoolMissesTotal.Add(1)
-					decodeScratchLargeAllocCallsTotal.Add(1)
-					decodeScratchLargeAllocatedBytesTotal.Add(uint64(minCap))
-				}
-				return make([]byte, 0, minCap)
 			}
+			if HotPathStatsCompiledIn {
+				decodeScratchLargePoolMissesTotal.Add(1)
+				decodeScratchLargeAllocCallsTotal.Add(1)
+				decodeScratchLargeAllocatedBytesTotal.Add(uint64(classCap))
+			}
+			return make([]byte, 0, classCap)
 		}
 		if HotPathStatsCompiledIn {
 			decodeScratchOversizeAllocCallsTotal.Add(1)
@@ -131,41 +261,38 @@ func getDecodeScratch(minCap int) []byte {
 		}
 		return make([]byte, 0, minCap)
 	}
-	var buf []byte
 	if HotPathStatsCompiledIn {
 		decodeScratchSmallPoolGetsTotal.Add(1)
 	}
-	select {
-	case buf = <-smallDecodeScratchPool:
-		if HotPathStatsCompiledIn {
-			noteDecodeScratchSmallPoolTake(cap(buf))
-		}
-		if cap(buf) < minCap {
+	cls, classCap := smallDecodeScratchClassForGet(minCap)
+	for i := cls; i < smallDecodeScratchClassCount; i++ {
+		select {
+		case buf := <-smallDecodeScratchPools[i]:
+			smallDecodeScratchEntries.Add(-1)
 			if HotPathStatsCompiledIn {
-				decodeScratchSmallPoolTooSmallTotal.Add(1)
-				decodeScratchSmallPoolMissesTotal.Add(1)
+				noteDecodeScratchSmallPoolTake(cap(buf))
 			}
-			buf = nil
-		} else if HotPathStatsCompiledIn {
-			decodeScratchSmallPoolHitsTotal.Add(1)
-		}
-	default:
-		if HotPathStatsCompiledIn {
-			decodeScratchSmallPoolMissesTotal.Add(1)
+			if cap(buf) < minCap {
+				if HotPathStatsCompiledIn {
+					decodeScratchSmallPoolTooSmallTotal.Add(1)
+					decodeScratchSmallPoolMissesTotal.Add(1)
+					decodeScratchSmallAllocCallsTotal.Add(1)
+					decodeScratchSmallAllocatedBytesTotal.Add(uint64(classCap))
+				}
+				buf = make([]byte, 0, classCap)
+			} else if HotPathStatsCompiledIn {
+				decodeScratchSmallPoolHitsTotal.Add(1)
+			}
+			return buf[:0]
+		default:
 		}
 	}
-	if cap(buf) < minCap {
-		capHint := minCap
-		if capHint < decodeScratchDefaultCap {
-			capHint = decodeScratchDefaultCap
-		}
-		if HotPathStatsCompiledIn {
-			decodeScratchSmallAllocCallsTotal.Add(1)
-			decodeScratchSmallAllocatedBytesTotal.Add(uint64(capHint))
-		}
-		buf = make([]byte, 0, capHint)
+	if HotPathStatsCompiledIn {
+		decodeScratchSmallPoolMissesTotal.Add(1)
+		decodeScratchSmallAllocCallsTotal.Add(1)
+		decodeScratchSmallAllocatedBytesTotal.Add(uint64(classCap))
 	}
-	return buf[:0]
+	return make([]byte, 0, classCap)
 }
 
 func putDecodeScratch(buf []byte) {
@@ -180,11 +307,37 @@ func putDecodeScratch(buf []byte) {
 	if c <= maxDecodeScratchKeep {
 		if HotPathStatsCompiledIn {
 			decodeScratchSmallPoolPutsTotal.Add(1)
+		}
+		cls := smallDecodeScratchClassForPut(c)
+		if cls < 0 {
+			if HotPathStatsCompiledIn {
+				decodeScratchSmallPoolDropsTotal.Add(1)
+				decodeScratchSmallPoolDroppedBytesTotal.Add(uint64(c))
+			}
+			return
+		}
+		if !tryClaimDecodeScratchPoolSlot(&smallDecodeScratchEntries, smallDecodeScratchPoolEntries) {
+			evictedCap, reclaimed := tryReclaimOtherDecodeScratchClass(smallDecodeScratchPools[:], cls)
+			if !reclaimed {
+				if HotPathStatsCompiledIn {
+					decodeScratchSmallPoolDropsTotal.Add(1)
+					decodeScratchSmallPoolDroppedBytesTotal.Add(uint64(c))
+				}
+				return
+			}
+			if HotPathStatsCompiledIn {
+				noteDecodeScratchSmallPoolTake(evictedCap)
+				decodeScratchSmallPoolDropsTotal.Add(1)
+				decodeScratchSmallPoolDroppedBytesTotal.Add(uint64(evictedCap))
+			}
+		}
+		if HotPathStatsCompiledIn {
 			noteDecodeScratchSmallPoolPut(c)
 		}
 		select {
-		case smallDecodeScratchPool <- buf:
+		case smallDecodeScratchPools[cls] <- buf:
 		default:
+			smallDecodeScratchEntries.Add(-1)
 			if HotPathStatsCompiledIn {
 				noteDecodeScratchSmallPoolTake(c)
 				decodeScratchSmallPoolDropsTotal.Add(1)
@@ -196,11 +349,37 @@ func putDecodeScratch(buf []byte) {
 	if c <= maxLargeDecodeScratchKeep {
 		if HotPathStatsCompiledIn {
 			decodeScratchLargePoolPutsTotal.Add(1)
+		}
+		cls := largeDecodeScratchClassForPut(c)
+		if cls < 0 {
+			if HotPathStatsCompiledIn {
+				decodeScratchLargePoolDropsTotal.Add(1)
+				decodeScratchLargePoolDroppedBytesTotal.Add(uint64(c))
+			}
+			return
+		}
+		if !tryClaimDecodeScratchPoolSlot(&largeDecodeScratchEntries, largeDecodeScratchPoolEntries) {
+			evictedCap, reclaimed := tryReclaimOtherDecodeScratchClass(largeDecodeScratchPools[:], cls)
+			if !reclaimed {
+				if HotPathStatsCompiledIn {
+					decodeScratchLargePoolDropsTotal.Add(1)
+					decodeScratchLargePoolDroppedBytesTotal.Add(uint64(c))
+				}
+				return
+			}
+			if HotPathStatsCompiledIn {
+				noteDecodeScratchLargePoolTake(evictedCap)
+				decodeScratchLargePoolDropsTotal.Add(1)
+				decodeScratchLargePoolDroppedBytesTotal.Add(uint64(evictedCap))
+			}
+		}
+		if HotPathStatsCompiledIn {
 			noteDecodeScratchLargePoolPut(c)
 		}
 		select {
-		case largeDecodeScratchPool <- buf:
+		case largeDecodeScratchPools[cls] <- buf:
 		default:
+			largeDecodeScratchEntries.Add(-1)
 			if HotPathStatsCompiledIn {
 				noteDecodeScratchLargePoolTake(c)
 				decodeScratchLargePoolDropsTotal.Add(1)

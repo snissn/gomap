@@ -80,7 +80,7 @@ var decodeScratchOversizeDroppedBytesTotal atomic.Uint64
 func DecodeScratchStatsSnapshot() DecodeScratchStats {
 	return DecodeScratchStats{
 		SmallPoolMaxEntries:      smallDecodeScratchPoolEntries,
-		SmallPoolEntries:         len(smallDecodeScratchPool),
+		SmallPoolEntries:         int(smallDecodeScratchEntries.Load()),
 		SmallPoolRetainedBuffers: decodeScratchSmallPoolRetainedBuffers.Load(),
 		SmallPoolRetainedBytes:   decodeScratchSmallPoolRetainedBytes.Load(),
 		SmallPoolGetsTotal:       decodeScratchSmallPoolGetsTotal.Load(),
@@ -94,7 +94,7 @@ func DecodeScratchStatsSnapshot() DecodeScratchStats {
 		SmallAllocatedBytesTotal: decodeScratchSmallAllocatedBytesTotal.Load(),
 
 		LargePoolMaxEntries:      largeDecodeScratchPoolEntries,
-		LargePoolEntries:         len(largeDecodeScratchPool),
+		LargePoolEntries:         int(largeDecodeScratchEntries.Load()),
 		LargePoolRetainedBuffers: decodeScratchLargePoolRetainedBuffers.Load(),
 		LargePoolRetainedBytes:   decodeScratchLargePoolRetainedBytes.Load(),
 		LargePoolGetsTotal:       decodeScratchLargePoolGetsTotal.Load(),
