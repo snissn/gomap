@@ -276,9 +276,34 @@ func (c *Collection) PrepareQueryReadyColumnGeneration(ctx context.Context, opti
 		primaryBases[index] = runningRows
 		runningRows += int64(source.Rows)
 	}
-	pass1Workers := min(runtime.GOMAXPROCS(0), len(refs), 8)
-	if len(refs) < 4 || pass1Workers <= 1 {
-		pass1Workers = 1
+	pass1Workers := queryReadyPassOneWorkerCount(options.MaxWorkers, len(refs))
+	var pass1Mu sync.Mutex
+	var pass1InFlight int64
+	reservePassOne := func(delta int64) error {
+		if delta <= 0 {
+			return nil
+		}
+		pass1Mu.Lock()
+		defer pass1Mu.Unlock()
+		if delta > options.MaxInFlightBytes-pass1InFlight {
+			required := options.MaxInFlightBytes
+			if delta <= math.MaxInt64-pass1InFlight {
+				required = pass1InFlight + delta
+			} else {
+				required = math.MaxInt64
+			}
+			return &QueryReadyColumnPreparationBoundError{RequiredBytes: required, MaxBytes: options.MaxInFlightBytes}
+		}
+		pass1InFlight += delta
+		return nil
+	}
+	releasePassOne := func(bytes int64) {
+		if bytes <= 0 {
+			return
+		}
+		pass1Mu.Lock()
+		pass1InFlight -= bytes
+		pass1Mu.Unlock()
 	}
 	type pass1Item struct {
 		inspected typedcolumn.QueryReadyBaseInspectedPart
@@ -294,6 +319,11 @@ func (c *Collection) PrepareQueryReadyColumnGeneration(ctx context.Context, opti
 		}
 		source := refs[index]
 		ref := source.Ref
+		reserved := ref.Length
+		if err := reservePassOne(reserved); err != nil {
+			return pass1Item{err: err}
+		}
+		defer func() { releasePassOne(reserved) }()
 		readStarted := time.Now()
 		raw, err := readColumnPhysicalAssetFromManager(view.ColumnAssetRootDir, ref)
 		readDur := time.Since(readStarted)
@@ -329,6 +359,12 @@ func (c *Collection) PrepareQueryReadyColumnGeneration(ctx context.Context, opti
 		livePassOne += metadataBytes
 		if livePassOne > preparationBudget {
 			return pass1Item{err: &QueryReadyColumnPreparationBoundError{RequiredBytes: livePassOne, MaxBytes: preparationBudget}}
+		}
+		if extra := livePassOne - reserved; extra > 0 {
+			if err := reservePassOne(extra); err != nil {
+				return pass1Item{err: err}
+			}
+			reserved += extra
 		}
 		inspected, err := planner.InspectPart(typedcolumn.QueryReadyBasePartInput{
 			SourceGeneration: ref.Generation,
@@ -487,4 +523,15 @@ func (c *Collection) PrepareQueryReadyColumnGeneration(ctx context.Context, opti
 	files.lifetime = lifetime
 	cleanup = false
 	return &QueryReadyColumnPreparedGeneration{files: files, stats: stats, identity: identity, lifetime: lifetime}, nil
+}
+
+func queryReadyPassOneWorkerCount(maxWorkers, sourceParts int) int {
+	if maxWorkers <= 1 || sourceParts < 4 {
+		return 1
+	}
+	workers := min(maxWorkers, runtime.GOMAXPROCS(0), sourceParts, 8)
+	if workers <= 1 {
+		return 1
+	}
+	return workers
 }
