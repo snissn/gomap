@@ -642,7 +642,7 @@ func (c *Collection) prepRowPrepareInsertBatchOwned(meta CollectionMeta, ids, do
 			for i := lo; i < hi; i++ {
 				doc := entries[i].document
 				if prepRowHasTemplateV1Prefix(doc) {
-					if _, err := parseTemplateV1InsertDocument(doc, true); err != nil {
+					if _, err := parseTemplateV1InsertDocument(doc, false); err != nil {
 						return err
 					}
 					continue
@@ -1094,7 +1094,7 @@ func (p *PreparedInsertBatch) prepRowCommitWithSealReceipt() ([][]byte, Prepared
 			var storedDocs [][]byte
 			var templateRecords []templateV1Record
 			if normalizedDocumentFormat(meta.Options.DocumentFormat) == DocumentFormatTemplateV1 {
-				plannerOptions.allowTemplateV1Stored = true
+				plannerOptions.allowTemplateV1Stored = false
 				plannerOptions = collectionOptionsWithTemplateV1Resolver(plannerOptions, snap, catalog)
 				sortedDocs := make([][]byte, len(p.entries))
 				for i := range p.entries {
@@ -1104,7 +1104,7 @@ func (p *PreparedInsertBatch) prepRowCommitWithSealReceipt() ([][]byte, Prepared
 				defer releaseInsertBatchPlanScratch(planScratch)
 				var prepErr error
 				storedDocs, templateRecords, _, _, prepErr = prepareTemplateV1InsertDocumentsWithScratch(
-					sortedDocs, plannerOptions.templateResolver, false, true, planScratch,
+					sortedDocs, plannerOptions.templateResolver, false, false, planScratch,
 				)
 				if prepErr != nil {
 					return nil, prepErr

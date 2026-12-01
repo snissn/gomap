@@ -906,3 +906,61 @@ func TestPreparedInsertHybridHTAP_ForeignWALPrefixDrainRetriesCleanly(t *testing
 		t.Fatalf("foreignCol.Get(f1) mismatch: err=%v", err)
 	}
 }
+
+func TestPreparedInsertRowStore_TemplateV1RejectsStoredTD1D(t *testing.T) {
+	dir := t.TempDir()
+	d, err := backenddb.Open(backenddb.Options{
+		Dir:        dir,
+		Durability: backenddb.DurabilityWALOffRelaxed,
+	})
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	mgr := NewCollectionManager(d)
+	for _, name := range []string{"col_a", "col_b"} {
+		if _, err := mgr.CreateCollection(&CollectionMeta{
+			Name:    name,
+			Options: CollectionOptions{DocumentFormat: DocumentFormatTemplateV1},
+		}); err != nil {
+			t.Fatalf("CreateCollection(%s): %v", name, err)
+		}
+	}
+	colA, err := mgr.OpenCollection("col_a")
+	if err != nil {
+		t.Fatalf("OpenCollection(col_a): %v", err)
+	}
+	colB, err := mgr.OpenCollection("col_b")
+	if err != nil {
+		t.Fatalf("OpenCollection(col_b): %v", err)
+	}
+
+	// Learn template IDs on col_a and encode a collection-local TD1D stored document.
+	encA := &TemplateV1Encoder{}
+	firstDoc, err := encA.EncodeDocument([]string{"alpha"}, []any{"one"})
+	if err != nil {
+		t.Fatalf("encA.EncodeDocument first: %v", err)
+	}
+	if _, err := colA.InsertBatchWithTemplateV1Encoder([][]byte{[]byte("a1")}, [][]byte{firstDoc}, encA); err != nil {
+		t.Fatalf("colA.InsertBatchWithTemplateV1Encoder: %v", err)
+	}
+	storedTD1D, err := encA.EncodeDocument([]string{"alpha"}, []any{"two"})
+	if err != nil {
+		t.Fatalf("encA.EncodeDocument second: %v", err)
+	}
+	if !bytes.HasPrefix(storedTD1D, []byte("TD1D")) {
+		t.Fatalf("expected TD1D stored document, got prefix %q", storedTD1D[:min(4, len(storedTD1D))])
+	}
+
+	// PrepareInsertBatchOwned on col_b (and even col_a without a bound encoder) must reject TD1D.
+	for _, target := range []*Collection{colA, colB} {
+		prepared, err := target.PrepareInsertBatchOwned([][]byte{[]byte("x1")}, [][]byte{storedTD1D}, preparedInsertTestRequestLimit)
+		if prepared != nil {
+			prepared.Abandon()
+		}
+		if err == nil || !strings.Contains(err.Error(), "InsertBatchWithTemplateV1Encoder") {
+			t.Fatalf("PrepareInsertBatchOwned(TD1D)=(%v,%v), want InsertBatchWithTemplateV1Encoder error", prepared, err)
+		}
+	}
+}
