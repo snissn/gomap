@@ -60,6 +60,8 @@ var (
 )
 
 var columnRetainedSemanticStreamV1RawBlockScratchPool = make(chan []byte, columnRetainedSemanticStreamV1RawBlockScratchPoolSlots)
+var columnRetainedSemanticStreamV1ZSTDEncoderPool     = make(chan *zstd.Encoder, columnRetainedSemanticStreamV1RawBlockScratchPoolSlots)
+var columnDeclaredValueSlabPool                       = make(chan []columnDeclaredValue, 8)
 
 type columnRetainedSemanticStreamPath struct {
 	segments                []string
@@ -315,6 +317,7 @@ type columnRetainedSemanticStreamV1PreparedBlock struct {
 	block                      []byte
 	locators                   [][]byte
 	declared                   []columnDeclaredRow
+	declaredValues             []columnDeclaredValue
 	declaredStringBackingBytes int64
 	metrics                    columnRetainedSemanticStreamV1PrepareMetrics
 }
@@ -830,6 +833,9 @@ func prepareColumnRetainedSemanticStreamV1StorageDocumentsWithIDsConstruction(cf
 		copy(out.documents[prepared.start:prepared.start+prepared.rows], prepared.locators)
 		if len(prepared.declared) > 0 {
 			copy(out.declaredRows[prepared.start:prepared.start+prepared.rows], prepared.declared)
+			if len(prepared.declaredValues) > 0 {
+				out.declaredValueSlabs = append(out.declaredValueSlabs, prepared.declaredValues)
+			}
 		}
 		if localScratch {
 			// The immutable encoded block already belongs to this construction
@@ -1060,7 +1066,11 @@ func collectColumnRetainedSemanticStreamV1StorageBlockWithIDsConstruction(
 	if rootPlan.declaredRowsReady || useSemanticParserDeclaredRows {
 		declaredStringInterner = &columnDeclaredStringInterner{quota: quota}
 		declaredRows = make([]columnDeclaredRow, rows)
-		declaredValues = make([]columnDeclaredValue, rows*len(cfg.Columns))
+		if !localScratch {
+			declaredValues = acquireColumnDeclaredValueSlab(rows * len(cfg.Columns))
+		} else {
+			declaredValues = make([]columnDeclaredValue, rows*len(cfg.Columns))
+		}
 		declaredRowIDBytes = make([]byte, 0, columnRetainedSemanticStreamV1DeclaredRowIDArenaCapacity(ids[start:end]))
 	}
 	collectStart := time.Now()
@@ -1139,6 +1149,7 @@ func collectColumnRetainedSemanticStreamV1StorageBlockWithIDsConstruction(
 		start:                      start,
 		rows:                       rows,
 		declared:                   declaredRows,
+		declaredValues:             declaredValues,
 		declaredStringBackingBytes: declaredStringInterner.ownedStringBytes(),
 		metrics:                    metrics,
 	}, streams, checkedRawHint, nil
@@ -1958,16 +1969,57 @@ func encodeColumnRetainedSemanticStreamV1StoredBlockWithRawLimit(raw []byte, com
 func newColumnRetainedSemanticStreamV1StoredBlockEncoder() (*columnRetainedSemanticStreamV1StoredBlockEncoder, error) {
 	return newColumnRetainedSemanticStreamV1StoredBlockEncoderConstruction(false)
 }
+const columnDeclaredValueSlabPoolMaxElements = 25000
+
+func acquireColumnDeclaredValueSlab(n int) []columnDeclaredValue {
+	if n <= 0 {
+		return nil
+	}
+	if n <= columnDeclaredValueSlabPoolMaxElements {
+		select {
+		case pooled := <-columnDeclaredValueSlabPool:
+			if cap(pooled) >= n {
+				return pooled[:n]
+			}
+		default:
+		}
+	}
+	return make([]columnDeclaredValue, n)
+}
+
+func releaseColumnDeclaredValueSlabs(slabs [][]columnDeclaredValue) {
+	for _, slab := range slabs {
+		if len(slab) == 0 || cap(slab) > columnDeclaredValueSlabPoolMaxElements {
+			continue
+		}
+		clear(slab)
+		select {
+		case columnDeclaredValueSlabPool <- slab[:0]:
+		default:
+		}
+	}
+}
+
 func newColumnRetainedSemanticStreamV1StoredBlockEncoderConstruction(localScratch bool) (*columnRetainedSemanticStreamV1StoredBlockEncoder, error) {
-	enc, err := zstd.NewWriter(nil,
-		zstd.WithEncoderLevel(zstd.SpeedFastest),
-		zstd.WithEncoderCRC(false),
-		zstd.WithEncoderConcurrency(1),
-		zstd.WithWindowSize(columnRetainedSemanticStreamV1ZSTDWindowSize),
-		zstd.WithLowerEncoderMem(true),
-	)
-	if err != nil {
-		return nil, fmt.Errorf("collections: create semantic-stream-v1 retained block zstd encoder: %w", err)
+	var enc *zstd.Encoder
+	if !localScratch {
+		select {
+		case enc = <-columnRetainedSemanticStreamV1ZSTDEncoderPool:
+		default:
+		}
+	}
+	if enc == nil {
+		var err error
+		enc, err = zstd.NewWriter(nil,
+			zstd.WithEncoderLevel(zstd.SpeedFastest),
+			zstd.WithEncoderCRC(false),
+			zstd.WithEncoderConcurrency(1),
+			zstd.WithWindowSize(columnRetainedSemanticStreamV1ZSTDWindowSize),
+			zstd.WithLowerEncoderMem(true),
+		)
+		if err != nil {
+			return nil, fmt.Errorf("collections: create semantic-stream-v1 retained block zstd encoder: %w", err)
+		}
 	}
 	var scratch []byte
 	if !localScratch {
@@ -1988,6 +2040,14 @@ func (e *columnRetainedSemanticStreamV1StoredBlockEncoder) close() {
 	}
 	e.rawBlockScratch = nil
 	if e.enc != nil {
+		if !e.localScratch {
+			select {
+			case columnRetainedSemanticStreamV1ZSTDEncoderPool <- e.enc:
+				e.enc = nil
+				return
+			default:
+			}
+		}
 		e.enc.Close()
 		e.enc = nil
 	}

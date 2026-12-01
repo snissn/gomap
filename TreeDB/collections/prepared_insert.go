@@ -664,6 +664,9 @@ func (p *PreparedInsertBatch) release() {
 	if p.retained.semanticStreamBlocks != nil {
 		resetCollectionRunTable(p.retained.semanticStreamBlocks)
 	}
+	if len(p.retained.declaredValueSlabs) > 0 {
+		releaseColumnDeclaredValueSlabs(p.retained.declaredValueSlabs)
+	}
 	p.ids, p.documents, p.entries, p.retained, p.typedBatch, p.preparedTypedImage, p.walPayload = nil, nil, nil, columnRetainedPayloadStorageDocuments{}, nil, nil, nil
 	p.meta = CollectionMeta{}
 	p.collection = nil
