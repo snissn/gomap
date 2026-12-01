@@ -598,6 +598,70 @@ func BenchmarkRowFieldProjector_TemplateV1(b *testing.B) {
 					b.Fatal("zero sink")
 				}
 			})
+
+			b.Run("RowFieldProjector_SkipNestedCommit", func(b *testing.B) {
+				skipPaths := []string{"did", "kind", "time_us"}
+				proj, err := col.NewRowFieldProjector(skipPaths, RowFieldProjectorOptions{})
+				if err != nil {
+					b.Fatal(err)
+				}
+				defer func() { _ = proj.Close() }()
+				out := make([]ProjectedScalar, len(skipPaths))
+				if _, err := proj.Extract(stored, out); err != nil {
+					b.Fatal(err)
+				}
+				b.ReportAllocs()
+				b.ResetTimer()
+				var sink int64
+				for i := 0; i < b.N; i++ {
+					matched, err := proj.Extract(stored, out)
+					if err != nil || !matched {
+						b.Fatal(err)
+					}
+					sink += int64(len(out[0].Bytes)) + int64(len(out[1].Bytes)) + out[2].Int64
+				}
+				if sink == 0 {
+					b.Fatal("zero sink")
+				}
+			})
 		})
+	}
+}
+
+func TestRowFieldProjectorSlottedSkipAvoidsNestedTemplateLookup(t *testing.T) {
+	owner, mgr, col := openBorrowedScanFixture(t, t.TempDir(), false, 64, DocumentFormatTemplateV1, true)
+	defer func() {
+		_ = mgr.Close()
+		_ = owner.Close()
+	}()
+	rawJSON := []byte(`{"did":"did:plc:user000123","time_us":1730000000123456,"kind":"commit","commit":{"rev":"3l7xabc","operation":"create","collection":"app.bsky.feed.post","rkey":"3l7xdef","record":{"$type":"app.bsky.feed.post","createdAt":"2024-11-01T12:00:00Z","langs":["en"],"text":"hello bluesky"},"cid":"bafyreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku"}}`)
+	enc, err := EncodeTemplateV1DocumentJSON(rawJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := col.Insert([]byte("doc-1"), enc); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := col.Get([]byte("doc-1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	proj, err := col.NewRowFieldProjector([]string{"did", "kind", "time_us"}, RowFieldProjectorOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = proj.Close() }()
+	out := make([]ProjectedScalar, 3)
+	matched, err := proj.Extract(stored, out)
+	if err != nil || !matched {
+		t.Fatalf("Extract: matched=%v err=%v", matched, err)
+	}
+	if string(out[0].Bytes) != "did:plc:user000123" || string(out[1].Bytes) != "commit" || out[2].Int64 != 1730000000123456 {
+		t.Fatalf("unexpected projected values: %+v", out)
+	}
+	// Only the root template should have been looked up; nested commit/record templates were skipped in O(1).
+	if got := len(proj.templateByID); got != 1 {
+		t.Fatalf("templateByID len=%d want 1 (only root template looked up)", got)
 	}
 }

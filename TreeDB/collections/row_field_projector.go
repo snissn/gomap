@@ -47,12 +47,34 @@ type ProjectedScalar struct {
 // RowFieldProjectorOptions configures NewRowFieldProjector.
 type RowFieldProjectorOptions struct {
 	// RequiredRawJSONSubstrings specifies optional raw byte substrings that
-	// must appear in a JSON document for Extract to parse it. Empty needles
+	// must all appear in a JSON document for Extract to parse it. Empty needles
 	// are ignored. On non-JSON formats (template-v1, bson) this option is a
-	// no-op. On JSON documents, a document is fast-rejected only when a
-	// needle is absent AND the document contains no backslash escape byte,
-	// preserving exact equivalence with escaped JSON strings.
+	// no-op. For printable ASCII needles without '"', '\', or '/', fast
+	// rejection only falls back when the document contains "\\u"; for other
+	// needles it falls back when the document contains any '\' byte.
 	RequiredRawJSONSubstrings [][]byte
+
+	// RequiredAnyRawJSONSubstrings specifies optional raw byte substrings of
+	// which at least one non-empty needle must appear in a JSON document for
+	// Extract to parse it (disjunctive prefilter). Empty needles are ignored;
+	// if no non-empty needles remain, this option is a no-op.
+	RequiredAnyRawJSONSubstrings [][]byte
+}
+
+type projNeedle struct {
+	bytes                 []byte
+	safeFromSimpleEscapes bool
+}
+
+var projUnicodeEscapeSeq = []byte(`\u`)
+
+func projNeedleSafeFromSimpleEscapes(needle []byte) bool {
+	for _, b := range needle {
+		if b < 0x20 || b > 0x7E || b == '"' || b == '\\' || b == '/' {
+			return false
+		}
+	}
+	return true
 }
 
 type projectorPathEdge struct {
@@ -76,10 +98,17 @@ type templateV1PlanStep struct {
 	child *projectorPathNode // nil means skip this field
 }
 
+type projSlottedStep struct {
+	slotIdx int
+	child   *projectorPathNode
+}
+
 type templateV1NodePlan struct {
 	fieldCount int
 	// steps has length lastRelevantSlot+1 (or 0 if no fields match node).
 	steps []templateV1PlanStep
+	// slottedSteps holds only the non-nil projected slots for O(k) jumps.
+	slottedSteps []projSlottedStep
 }
 
 // RowFieldProjector extracts a fixed set of dotted field paths directly from
@@ -121,18 +150,66 @@ func (st *sharedProjectorTemplateState) release() error {
 // must be called on the parent and each clone when finished to release any
 // retained snapshot or native capture.
 type RowFieldProjector struct {
-	format          DocumentFormat
-	numPaths        int
-	root            *projectorPathNode
-	requiredNeedles [][]byte
-	unescapeBuf     []byte
-	keyBuf          []byte
-	shared          *sharedProjectorTemplateState
-	templateByID    map[uint64]*templateV1Template
-	templatePlans   map[templateV1PlanKey]*templateV1NodePlan
-	lastRootID      uint64
-	lastRootPlan    *templateV1NodePlan
-	closed          bool
+	format             DocumentFormat
+	numPaths           int
+	root               *projectorPathNode
+	requiredNeedles    []projNeedle
+	requiredAnyNeedles []projNeedle
+	unescapeBuf        []byte
+	keyBuf             []byte
+	shared             *sharedProjectorTemplateState
+	templateByID       map[uint64]*templateV1Template
+	templatePlans      map[templateV1PlanKey]*templateV1NodePlan
+	lastRootID         uint64
+	lastRootPlan       *templateV1NodePlan
+	closed             bool
+}
+
+func projSplitEscapedFieldPath(rawPath string) ([]string, error) {
+	if rawPath == "" {
+		return nil, errors.New("collections: invalid empty field path")
+	}
+	if strings.IndexByte(rawPath, '\\') < 0 {
+		segs := strings.Split(rawPath, ".")
+		for _, seg := range segs {
+			if seg == "" {
+				return nil, fmt.Errorf("collections: invalid field path %q", rawPath)
+			}
+		}
+		return segs, nil
+	}
+	var segs []string
+	var buf strings.Builder
+	buf.Grow(len(rawPath))
+	for i := 0; i < len(rawPath); i++ {
+		c := rawPath[i]
+		switch c {
+		case '.':
+			if buf.Len() == 0 {
+				return nil, fmt.Errorf("collections: invalid field path %q", rawPath)
+			}
+			segs = append(segs, buf.String())
+			buf.Reset()
+		case '\\':
+			i++
+			if i >= len(rawPath) {
+				return nil, fmt.Errorf("collections: invalid field path %q: trailing escape", rawPath)
+			}
+			switch rawPath[i] {
+			case '.', '\\':
+				buf.WriteByte(rawPath[i])
+			default:
+				return nil, fmt.Errorf("collections: invalid field path %q: unknown escape \\%c", rawPath, rawPath[i])
+			}
+		default:
+			buf.WriteByte(c)
+		}
+	}
+	if buf.Len() == 0 {
+		return nil, fmt.Errorf("collections: invalid field path %q", rawPath)
+	}
+	segs = append(segs, buf.String())
+	return segs, nil
 }
 
 func buildProjectorTrie(paths []string) (*projectorPathNode, error) {
@@ -141,13 +218,13 @@ func buildProjectorTrie(paths []string) (*projectorPathNode, error) {
 		if rawPath == "" {
 			return nil, fmt.Errorf("collections: invalid empty field path at index %d", slotIdx)
 		}
-		segs := strings.Split(rawPath, ".")
+		segs, err := projSplitEscapedFieldPath(rawPath)
+		if err != nil {
+			return nil, err
+		}
 		cur := root
 		cur.totalSlots++
 		for _, seg := range segs {
-			if seg == "" {
-				return nil, fmt.Errorf("collections: invalid field path %q", rawPath)
-			}
 			var next *projectorPathNode
 			for i := range cur.children {
 				if cur.children[i].key == seg {
@@ -264,21 +341,37 @@ func (c *Collection) NewRowFieldProjector(paths []string, opts RowFieldProjector
 		}
 	}
 
-	var needles [][]byte
-	if format == DocumentFormatJSON && len(opts.RequiredRawJSONSubstrings) > 0 {
+	var needles []projNeedle
+	var anyNeedles []projNeedle
+	if format == DocumentFormatJSON {
 		for _, needle := range opts.RequiredRawJSONSubstrings {
 			if len(needle) == 0 {
 				continue
 			}
-			needles = append(needles, bytes.Clone(needle))
+			cloned := bytes.Clone(needle)
+			needles = append(needles, projNeedle{
+				bytes:                 cloned,
+				safeFromSimpleEscapes: projNeedleSafeFromSimpleEscapes(cloned),
+			})
+		}
+		for _, needle := range opts.RequiredAnyRawJSONSubstrings {
+			if len(needle) == 0 {
+				continue
+			}
+			cloned := bytes.Clone(needle)
+			anyNeedles = append(anyNeedles, projNeedle{
+				bytes:                 cloned,
+				safeFromSimpleEscapes: projNeedleSafeFromSimpleEscapes(cloned),
+			})
 		}
 	}
 
 	proj := &RowFieldProjector{
-		format:          format,
-		numPaths:        len(paths),
-		root:            root,
-		requiredNeedles: needles,
+		format:             format,
+		numPaths:           len(paths),
+		root:               root,
+		requiredNeedles:    needles,
+		requiredAnyNeedles: anyNeedles,
 	}
 	if format == DocumentFormatTemplateV1 {
 		shared := &sharedProjectorTemplateState{
@@ -310,10 +403,11 @@ func (p *RowFieldProjector) Clone() (*RowFieldProjector, error) {
 		return nil, backenddb.ErrClosed
 	}
 	clone := &RowFieldProjector{
-		format:          p.format,
-		numPaths:        p.numPaths,
-		root:            p.root,
-		requiredNeedles: p.requiredNeedles,
+		format:             p.format,
+		numPaths:           p.numPaths,
+		root:               p.root,
+		requiredNeedles:    p.requiredNeedles,
+		requiredAnyNeedles: p.requiredAnyNeedles,
 	}
 	if p.shared != nil {
 		if !p.shared.retain() {
@@ -436,19 +530,71 @@ func parseASCIIInt64(b []byte) (int64, bool) {
 // --- JSON projector ---
 
 func (p *RowFieldProjector) extractJSON(doc []byte, out []ProjectedScalar) (bool, error) {
-	if len(p.requiredNeedles) > 0 {
+	if len(p.requiredNeedles) > 0 || len(p.requiredAnyNeedles) > 0 {
 		hasBackslash := -1
+		hasUnicodeEscape := -1
 		for _, needle := range p.requiredNeedles {
-			if bytes.Index(doc, needle) < 0 {
-				if hasBackslash < 0 {
-					if bytes.IndexByte(doc, '\\') < 0 {
-						hasBackslash = 0
-					} else {
-						hasBackslash = 1
+			if bytes.Index(doc, needle.bytes) < 0 {
+				if needle.safeFromSimpleEscapes {
+					if hasUnicodeEscape < 0 {
+						if bytes.Index(doc, projUnicodeEscapeSeq) < 0 {
+							hasUnicodeEscape = 0
+						} else {
+							hasUnicodeEscape = 1
+						}
+					}
+					if hasUnicodeEscape == 0 {
+						return false, nil
+					}
+				} else {
+					if hasBackslash < 0 {
+						if bytes.IndexByte(doc, '\\') < 0 {
+							hasBackslash = 0
+						} else {
+							hasBackslash = 1
+						}
+					}
+					if hasBackslash == 0 {
+						return false, nil
 					}
 				}
-				if hasBackslash == 0 {
-					return false, nil
+			}
+		}
+		if len(p.requiredAnyNeedles) > 0 {
+			matched := false
+			anyUnsafe := false
+			for _, needle := range p.requiredAnyNeedles {
+				if bytes.Index(doc, needle.bytes) >= 0 {
+					matched = true
+					break
+				}
+				if !needle.safeFromSimpleEscapes {
+					anyUnsafe = true
+				}
+			}
+			if !matched {
+				if anyUnsafe {
+					if hasBackslash < 0 {
+						if bytes.IndexByte(doc, '\\') < 0 {
+							hasBackslash = 0
+						} else {
+							hasBackslash = 1
+						}
+					}
+					if hasBackslash == 0 {
+						return false, nil
+					}
+				} else {
+					if hasUnicodeEscape < 0 {
+						if bytes.Index(doc, projUnicodeEscapeSeq) < 0 {
+							hasUnicodeEscape = 0
+						} else {
+							hasUnicodeEscape = 1
+						}
+					}
+					if hasUnicodeEscape == 0 {
+						return false, nil
+					}
 				}
 			}
 		}
@@ -947,6 +1093,7 @@ func (p *RowFieldProjector) planForTemplate(templateID uint64, node *projectorPa
 	}
 	lastRelevant := -1
 	var steps []templateV1PlanStep
+	var slottedSteps []projSlottedStep
 	for i, fieldName := range tpl.fields {
 		var matchedChild *projectorPathNode
 		for j := range node.children {
@@ -960,6 +1107,7 @@ func (p *RowFieldProjector) planForTemplate(templateID uint64, node *projectorPa
 				steps = make([]templateV1PlanStep, len(tpl.fields))
 			}
 			steps[i].child = matchedChild
+			slottedSteps = append(slottedSteps, projSlottedStep{slotIdx: i, child: matchedChild})
 			lastRelevant = i
 		}
 	}
@@ -967,8 +1115,9 @@ func (p *RowFieldProjector) planForTemplate(templateID uint64, node *projectorPa
 		steps = steps[:lastRelevant+1]
 	}
 	plan := &templateV1NodePlan{
-		fieldCount: len(tpl.fields),
-		steps:      steps,
+		fieldCount:   len(tpl.fields),
+		steps:        steps,
+		slottedSteps: slottedSteps,
 	}
 	p.templatePlans[key] = plan
 	if node == p.root {
@@ -986,11 +1135,70 @@ func (p *RowFieldProjector) extractTemplateV1(doc []byte, out []ProjectedScalar)
 	if err != nil {
 		return false, err
 	}
+	if rootRef.slotted {
+		if err := p.projExtractSlottedObject(rootRef.templateID, rootRef.values, rootRef.wide, p.root, out); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
 	pos := 0
 	if err := p.extractTemplateV1Object(rootRef.templateID, rootRef.values, &pos, p.root, out, false); err != nil {
 		return false, err
 	}
 	return true, nil
+}
+
+func (p *RowFieldProjector) projExtractSlottedObject(templateID uint64, body []byte, wide bool, node *projectorPathNode, out []ProjectedScalar) error {
+	plan, err := p.planForTemplate(templateID, node)
+	if err != nil {
+		return err
+	}
+	if len(plan.slottedSteps) == 0 {
+		return nil
+	}
+	nFields := plan.fieldCount
+	table, fieldValues, err := td1sSplitSlottedBody(body, wide, nFields)
+	if err != nil {
+		return err
+	}
+	vLen := len(fieldValues)
+	lastSlot := nFields - 1
+	if !wide {
+		for i := range plan.slottedSteps {
+			step := plan.slottedSteps[i]
+			slot := step.slotIdx
+			start := 0
+			if slot > 0 {
+				off := (slot - 1) * 2
+				start = int(binary.LittleEndian.Uint16(table[off : off+2]))
+			}
+			end := vLen
+			if slot < lastSlot {
+				off := slot * 2
+				end = int(binary.LittleEndian.Uint16(table[off : off+2]))
+			}
+			if start > end || end > vLen {
+				return errors.New("collections: malformed slotted template-v1 offset table")
+			}
+			pos := start
+			if err := p.extractTemplateV1Value(fieldValues[:end], &pos, step.child, out, false); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	for i := range plan.slottedSteps {
+		step := plan.slottedSteps[i]
+		start, end, err := td1sSlotRange(table, fieldValues, true, nFields, step.slotIdx)
+		if err != nil {
+			return err
+		}
+		pos := start
+		if err := p.extractTemplateV1Value(fieldValues[:end], &pos, step.child, out, false); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (p *RowFieldProjector) extractTemplateV1Object(templateID uint64, raw []byte, pos *int, node *projectorPathNode, out []ProjectedScalar, needAdvance bool) error {
@@ -1146,6 +1354,18 @@ func (p *RowFieldProjector) extractTemplateV1Value(raw []byte, pos *int, child *
 			}
 		}
 		return nil
+	case templateV1KindSlottedObject:
+		for _, slot := range child.slotIndices {
+			out[slot] = ProjectedScalar{Kind: ProjectedScalarOther}
+		}
+		ref, err := td1sReadStoredSlottedObject(raw, pos)
+		if err != nil {
+			return err
+		}
+		if len(child.children) > 0 {
+			return p.projExtractSlottedObject(ref.templateID, ref.values, ref.wide, child, out)
+		}
+		return nil
 	default:
 		return fmt.Errorf("collections: unknown template-v1 value kind %d", kind)
 	}
@@ -1212,6 +1432,11 @@ func (p *RowFieldProjector) skipTemplateV1ValueFast(raw []byte, pos *int) error 
 			if err := p.skipTemplateV1ValueFast(raw, pos); err != nil {
 				return err
 			}
+		}
+		return nil
+	case templateV1KindSlottedObject:
+		if _, err := td1sReadStoredSlottedObject(raw, pos); err != nil {
+			return err
 		}
 		return nil
 	default:

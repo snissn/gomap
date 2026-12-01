@@ -35,6 +35,7 @@ const (
 	templateV1KindObject
 	templateV1KindArray
 	templateV1KindJSONNumber
+	templateV1KindSlottedObject
 
 	templateV1MaxArrayElements uint64 = 1 << 20
 	templateV1ArrayPreallocCap        = 4096
@@ -98,6 +99,8 @@ type templateV1BufferedRunsResolver struct {
 type templateV1ObjectRef struct {
 	templateID uint64
 	values     []byte
+	slotted    bool
+	wide       bool
 }
 
 type templateV1HashObjectRef struct {
@@ -672,10 +675,24 @@ func validateTemplateV1PreparedDocuments(documents [][]byte, resolver templateV1
 			lastID = root.templateID
 			lastTpl = tpl
 		}
-		pos := 0
+		var table []byte
 		raw := root.values
+		if root.slotted {
+			var splitErr error
+			table, raw, splitErr = td1sSplitSlottedBody(root.values, root.wide, len(tpl.fields))
+			if splitErr != nil {
+				return splitErr
+			}
+			if err := td1sValidateOffsets(table, raw, root.wide, len(tpl.fields)); err != nil {
+				return err
+			}
+		}
+		pos := 0
 		nRaw := len(raw)
-		for range tpl.fields {
+		for fieldIdx := range tpl.fields {
+			if root.slotted && fieldIdx > 0 && pos != td1sReadOffset(table, root.wide, fieldIdx-1) {
+				return errors.New("collections: malformed slotted template-v1 offset table")
+			}
 			if pos >= nRaw {
 				return errors.New("collections: malformed template-v1 value")
 			}
@@ -719,6 +736,9 @@ func validateTemplateV1StoredDocumentTemplates(document []byte, resolver templat
 	root, err := parseTemplateV1StoredDocument(document)
 	if err != nil {
 		return err
+	}
+	if root.slotted {
+		return td1sValidateSlottedObjectValues(root.templateID, root.values, root.wide, resolver)
 	}
 	tpl, err := resolver.lookupTemplateV1(root.templateID)
 	if err != nil {
@@ -1241,19 +1261,53 @@ func (e *TemplateV1Encoder) encodeStoredDocumentWithLearnedTemplates(root []byte
 		return nil, false, errors.New("collections: malformed template-v1 insert document")
 	}
 	values := root[len(templateV1InsertDocumentMagic)+32:]
-	out := make([]byte, 0, len(root)-32+binary.MaxVarintLen64)
-	out = append(out, templateV1StoredMagic...)
-	out = appendTemplateV1Uvarint(out, rootID)
-	needsConversion, err := templateV1ValuesNeedHashConversion(values, state.firstRecord.fieldCount)
+	fieldCount := state.firstRecord.fieldCount
+	if fieldCount >= td1sSlottedMinFields {
+		var stackOffsets [64]int
+		needsConversion, offsets, err := td1sScanValuesAndOffsets(values, fieldCount, stackOffsets[:0])
+		if err != nil {
+			return nil, false, err
+		}
+		var valBytes []byte
+		if !needsConversion {
+			valBytes = values
+		} else {
+			valBytes = make([]byte, 0, len(values))
+			pos := 0
+			for i := 0; i < fieldCount; i++ {
+				if i > 0 {
+					offsets[i-1] = len(valBytes)
+				}
+				valBytes, err = state.appendKnownIDValue(valBytes, values, &pos, e.ids)
+				if err != nil {
+					return nil, false, err
+				}
+			}
+			if pos != len(values) {
+				return nil, false, errors.New("collections: trailing template-v1 object values")
+			}
+		}
+		_, _, tableLen := td1sMeta(fieldCount, len(valBytes))
+		out := make([]byte, 0, len(templateV1StoredMagic)+1+2*binary.MaxVarintLen64+tableLen+len(valBytes))
+		out = append(out, templateV1StoredMagic...)
+		out = append(out, td1sSlottedRootSentinel)
+		out = appendTemplateV1Uvarint(out, rootID)
+		out = td1sAppendSlottedPayload(out, fieldCount, offsets, valBytes)
+		return out, true, nil
+	}
+	needsConversion, err := templateV1ValuesNeedHashConversion(values, fieldCount)
 	if err != nil {
 		return nil, false, err
 	}
+	out := make([]byte, 0, len(root)-32+binary.MaxVarintLen64)
+	out = append(out, templateV1StoredMagic...)
+	out = appendTemplateV1Uvarint(out, rootID)
 	if !needsConversion {
 		out = append(out, values...)
 		return out, true, nil
 	}
 	pos := 0
-	for i := 0; i < state.firstRecord.fieldCount; i++ {
+	for i := 0; i < fieldCount; i++ {
 		out, err = state.appendKnownIDValue(out, values, &pos, e.ids)
 		if err != nil {
 			return nil, false, err
@@ -1288,6 +1342,9 @@ func templateV1StoredDocumentObject(raw []byte, resolver templateV1Resolver) (ma
 	root, err := parseTemplateV1StoredDocument(raw)
 	if err != nil {
 		return nil, err
+	}
+	if root.slotted {
+		return td1sDecodeSlottedObjectFields(root.templateID, root.values, root.wide, resolver)
 	}
 	pos := 0
 	obj, err := decodeTemplateV1ObjectFields(root.templateID, root.values, &pos, resolver)
@@ -1376,6 +1433,12 @@ func decodeTemplateV1Value(raw []byte, pos *int, resolver templateV1Resolver) (a
 			return nil, fmt.Errorf("collections: malformed template-v1 object: %w", err)
 		}
 		return decodeTemplateV1ObjectFields(id, raw, pos, resolver)
+	case templateV1KindSlottedObject:
+		ref, err := td1sReadStoredSlottedObject(raw, pos)
+		if err != nil {
+			return nil, err
+		}
+		return td1sDecodeSlottedObjectFields(ref.templateID, ref.values, ref.wide, resolver)
 	default:
 		return nil, fmt.Errorf("collections: unknown template-v1 value kind %d", kind)
 	}
@@ -1584,6 +1647,50 @@ func (s *templateV1BuildState) appendKnownIDValue(dst []byte, raw []byte, pos *i
 			}
 		}
 		return dst, nil
+	case templateV1KindSlottedObject:
+		hash, body, wide, err := td1sReadHashSlottedObject(raw, pos)
+		if err != nil {
+			return nil, err
+		}
+		id := ids[hash]
+		if id == 0 {
+			return nil, errTemplateV1TemplateNotFound
+		}
+		record, ok := s.recordByHash(hash)
+		if !ok {
+			return nil, errTemplateV1TemplateNotFound
+		}
+		table, fieldValues, err := td1sSplitSlottedBody(body, wide, record.fieldCount)
+		if err != nil {
+			return nil, err
+		}
+		if err := td1sValidateOffsets(table, fieldValues, wide, record.fieldCount); err != nil {
+			return nil, err
+		}
+		var stackOffsets [16]int
+		var offsets []int
+		if record.fieldCount-1 <= len(stackOffsets) {
+			offsets = stackOffsets[:record.fieldCount-1]
+		} else {
+			offsets = make([]int, record.fieldCount-1)
+		}
+		valBuf := make([]byte, 0, len(fieldValues))
+		subPos := 0
+		for i := 0; i < record.fieldCount; i++ {
+			if i > 0 {
+				offsets[i-1] = len(valBuf)
+			}
+			valBuf, err = s.appendKnownIDValue(valBuf, fieldValues, &subPos, ids)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if subPos != len(fieldValues) {
+			return nil, errors.New("collections: trailing template-v1 object values")
+		}
+		dst = append(dst, templateV1KindSlottedObject)
+		dst = appendTemplateV1Uvarint(dst, id)
+		return td1sAppendSlottedPayload(dst, record.fieldCount, offsets, valBuf), nil
 	default:
 		return nil, fmt.Errorf("collections: unknown template-v1 value kind %d", kind)
 	}
@@ -1680,6 +1787,28 @@ func (s *templateV1BuildState) appendObjectValue(dst []byte, obj map[string]any)
 		return nil, err
 	}
 	s.addRecord(record)
+	if len(fields) >= td1sSlottedMinFields {
+		var stackOffsets [16]int
+		var offsets []int
+		if len(fields)-1 <= len(stackOffsets) {
+			offsets = stackOffsets[:len(fields)-1]
+		} else {
+			offsets = make([]int, len(fields)-1)
+		}
+		valBuf := make([]byte, 0, len(fields)*8)
+		for i, field := range fields {
+			if i > 0 {
+				offsets[i-1] = len(valBuf)
+			}
+			valBuf, err = s.appendValue(valBuf, obj[field])
+			if err != nil {
+				return nil, fmt.Errorf("collections: template-v1 field %q: %w", field, err)
+			}
+		}
+		dst = append(dst, templateV1KindSlottedObject)
+		dst = append(dst, record.hash[:]...)
+		return td1sAppendSlottedPayload(dst, len(fields), offsets, valBuf), nil
+	}
 	dst = append(dst, templateV1KindObject)
 	dst = append(dst, record.hash[:]...)
 	for _, field := range fields {
@@ -1920,12 +2049,44 @@ func appendTemplateV1InsertDocumentToStoredCached(dst []byte, raw []byte, resolv
 		learned = appendTemplateV1LearnedTemplate(learned, learnedSet, tpl)
 	}
 	start := len(dst)
-	dst = append(dst, templateV1StoredMagic...)
-	dst = appendTemplateV1Uvarint(dst, tpl.id)
-	needsConversion, err := templateV1ValuesNeedHashConversion(root.values, len(tpl.fields))
+	fieldCount := len(tpl.fields)
+	if fieldCount >= td1sSlottedMinFields {
+		var stackOffsets [64]int
+		needsConversion, offsets, err := td1sScanValuesAndOffsets(root.values, fieldCount, stackOffsets[:0])
+		if err != nil {
+			return dst, nil, learned, nil, err
+		}
+		var valBytes []byte
+		if !needsConversion {
+			valBytes = root.values
+		} else {
+			valBytes = make([]byte, 0, len(root.values))
+			pos := 0
+			for i := 0; i < fieldCount; i++ {
+				if i > 0 {
+					offsets[i-1] = len(valBytes)
+				}
+				valBytes, learned, err = appendTemplateV1ConvertedValue(valBytes, root.values, &pos, resolver, learned, learnedSet, collectLearned)
+				if err != nil {
+					return dst, nil, learned, nil, err
+				}
+			}
+			if pos != len(root.values) {
+				return dst, nil, learned, nil, errors.New("collections: trailing template-v1 object values")
+			}
+		}
+		dst = append(dst, templateV1StoredMagic...)
+		dst = append(dst, td1sSlottedRootSentinel)
+		dst = appendTemplateV1Uvarint(dst, tpl.id)
+		dst = td1sAppendSlottedPayload(dst, fieldCount, offsets, valBytes)
+		return dst, dst[start:len(dst):len(dst)], learned, tpl, nil
+	}
+	needsConversion, err := templateV1ValuesNeedHashConversion(root.values, fieldCount)
 	if err != nil {
 		return dst, nil, learned, nil, err
 	}
+	dst = append(dst, templateV1StoredMagic...)
+	dst = appendTemplateV1Uvarint(dst, tpl.id)
 	if !needsConversion {
 		dst = append(dst, root.values...)
 		return dst, dst[start:len(dst):len(dst)], learned, tpl, nil
@@ -2048,7 +2209,7 @@ func templateV1ValueNeedsHashConversion(raw []byte, pos *int) (bool, error) {
 			}
 		}
 		return false, nil
-	case templateV1KindObject:
+	case templateV1KindObject, templateV1KindSlottedObject:
 		return true, nil
 	default:
 		return false, fmt.Errorf("collections: unknown template-v1 value kind %d", kind)
@@ -2125,6 +2286,50 @@ func appendTemplateV1ConvertedValue(dst []byte, raw []byte, pos *int, resolver t
 			}
 		}
 		return dst, learned, nil
+	case templateV1KindSlottedObject:
+		hash, body, wide, err := td1sReadHashSlottedObject(raw, pos)
+		if err != nil {
+			return nil, learned, err
+		}
+		tpl, err := resolver.lookupTemplateV1ByHash(hash)
+		if err != nil {
+			return nil, learned, err
+		}
+		if collectLearned {
+			learned = appendTemplateV1LearnedTemplate(learned, learnedSet, tpl)
+		}
+		fieldCount := len(tpl.fields)
+		table, fieldValues, err := td1sSplitSlottedBody(body, wide, fieldCount)
+		if err != nil {
+			return nil, learned, err
+		}
+		if err := td1sValidateOffsets(table, fieldValues, wide, fieldCount); err != nil {
+			return nil, learned, err
+		}
+		var stackOffsets [16]int
+		var offsets []int
+		if fieldCount-1 <= len(stackOffsets) {
+			offsets = stackOffsets[:fieldCount-1]
+		} else {
+			offsets = make([]int, fieldCount-1)
+		}
+		valBuf := make([]byte, 0, len(fieldValues))
+		subPos := 0
+		for i := 0; i < fieldCount; i++ {
+			if i > 0 {
+				offsets[i-1] = len(valBuf)
+			}
+			valBuf, learned, err = appendTemplateV1ConvertedValue(valBuf, fieldValues, &subPos, resolver, learned, learnedSet, collectLearned)
+			if err != nil {
+				return nil, learned, err
+			}
+		}
+		if subPos != len(fieldValues) {
+			return nil, learned, errors.New("collections: trailing template-v1 object values")
+		}
+		dst = append(dst, templateV1KindSlottedObject)
+		dst = appendTemplateV1Uvarint(dst, tpl.id)
+		return td1sAppendSlottedPayload(dst, fieldCount, offsets, valBuf), learned, nil
 	default:
 		return nil, learned, fmt.Errorf("collections: unknown template-v1 value kind %d", kind)
 	}
@@ -2134,6 +2339,23 @@ func parseTemplateV1StoredDocument(raw []byte) (templateV1ObjectRef, error) {
 	pos := 0
 	if !consumeMagic(raw, &pos, templateV1StoredMagic) {
 		return templateV1ObjectRef{}, errors.New("collections: malformed template-v1 stored document")
+	}
+	if pos < len(raw) && raw[pos] == td1sSlottedRootSentinel {
+		pos++
+		id, err := readTemplateV1TemplateID(raw, &pos)
+		if err != nil {
+			return templateV1ObjectRef{}, fmt.Errorf("collections: malformed template-v1 root template id: %w", err)
+		}
+		meta, err := readTemplateV1Uvarint(raw, &pos)
+		if err != nil {
+			return templateV1ObjectRef{}, fmt.Errorf("collections: malformed template-v1 slotted root meta: %w", err)
+		}
+		wide := (meta & 1) != 0
+		bodyLen := meta >> 1
+		if bodyLen > uint64(len(raw)-pos) || pos+int(bodyLen) != len(raw) {
+			return templateV1ObjectRef{}, errors.New("collections: malformed template-v1 slotted root length")
+		}
+		return templateV1ObjectRef{templateID: id, values: raw[pos:], slotted: true, wide: wide}, nil
 	}
 	id, err := readTemplateV1TemplateID(raw, &pos)
 	if err != nil {
@@ -2287,6 +2509,16 @@ func templateV1RootIndexStateForDocumentWithArena(root templateV1ObjectRef, runt
 	fieldPlans := encoder.tplRootPlan.fields
 	state := encoder.appendState(len(runtimes))
 	raw := root.values
+	if root.slotted {
+		table, fieldValues, splitErr := td1sSplitSlottedBody(root.values, root.wide, len(tpl.fields))
+		if splitErr != nil {
+			return nil, true, splitErr
+		}
+		if err := td1sValidateOffsets(table, fieldValues, root.wide, len(tpl.fields)); err != nil {
+			return nil, true, err
+		}
+		raw = fieldValues
+	}
 	nRaw := len(raw)
 	pos := 0
 	for i := range fieldPlans {
@@ -2533,6 +2765,17 @@ func templateV1ObjectFieldValue(obj templateV1ObjectRef, field string, resolver 
 	if ord >= len(tpl.fields) || tpl.fields[ord] != field {
 		return nil, false, nil
 	}
+	if obj.slotted {
+		table, fieldValues, err := td1sSplitSlottedBody(obj.values, obj.wide, len(tpl.fields))
+		if err != nil {
+			return nil, false, err
+		}
+		start, end, err := td1sSlotRange(table, fieldValues, obj.wide, len(tpl.fields), ord)
+		if err != nil {
+			return nil, false, err
+		}
+		return fieldValues[start:end:end], true, nil
+	}
 	pos := 0
 	for i := range tpl.fields {
 		start := pos
@@ -2550,15 +2793,30 @@ func templateV1ObjectFieldValue(obj templateV1ObjectRef, field string, resolver 
 }
 
 func templateV1ObjectValue(raw []byte) (templateV1ObjectRef, error) {
-	if len(raw) == 0 || raw[0] != templateV1KindObject {
+	if len(raw) == 0 {
 		return templateV1ObjectRef{}, errors.New("collections: template-v1 value is not an object")
 	}
-	pos := 1
-	id, err := readTemplateV1TemplateID(raw, &pos)
-	if err != nil {
-		return templateV1ObjectRef{}, fmt.Errorf("collections: malformed template-v1 object value: %w", err)
+	switch raw[0] {
+	case templateV1KindObject:
+		pos := 1
+		id, err := readTemplateV1TemplateID(raw, &pos)
+		if err != nil {
+			return templateV1ObjectRef{}, fmt.Errorf("collections: malformed template-v1 object value: %w", err)
+		}
+		return templateV1ObjectRef{templateID: id, values: raw[pos:]}, nil
+	case templateV1KindSlottedObject:
+		pos := 1
+		ref, err := td1sReadStoredSlottedObject(raw, &pos)
+		if err != nil {
+			return templateV1ObjectRef{}, err
+		}
+		if pos != len(raw) {
+			return templateV1ObjectRef{}, errors.New("collections: trailing template-v1 slotted object bytes")
+		}
+		return ref, nil
+	default:
+		return templateV1ObjectRef{}, errors.New("collections: template-v1 value is not an object")
 	}
-	return templateV1ObjectRef{templateID: id, values: raw[pos:]}, nil
 }
 
 func templateV1AppendArrayIndexValues(raw []byte, valueType IndexValueType, encoder *indexEncodeArena) ([][]byte, error) {
@@ -2631,7 +2889,7 @@ func appendTemplateV1ExtendedJSONIndexScalar(dst []byte, valueType IndexValueTyp
 }
 
 func templateV1ExtendedJSONNumberString(raw []byte, resolver templateV1Resolver) (string, string, bool, error) {
-	if len(raw) == 0 || raw[0] != templateV1KindObject {
+	if len(raw) == 0 || (raw[0] != templateV1KindObject && raw[0] != templateV1KindSlottedObject) {
 		return "", "", false, nil
 	}
 	obj, err := templateV1ObjectValue(raw)
@@ -2809,6 +3067,15 @@ func skipTemplateV1Value(raw []byte, pos *int, resolver templateV1Resolver) erro
 			}
 		}
 		return nil
+	case templateV1KindSlottedObject:
+		ref, err := td1sReadStoredSlottedObject(raw, pos)
+		if err != nil {
+			return err
+		}
+		if resolver == nil {
+			return nil
+		}
+		return td1sValidateSlottedObjectValues(ref.templateID, ref.values, ref.wide, resolver)
 	default:
 		return fmt.Errorf("collections: unknown template-v1 value kind %d", kind)
 	}
@@ -2887,11 +3154,8 @@ func validateTemplateV1FieldName(field string) error {
 	if field == "" {
 		return errors.New("collections: template-v1 field name cannot be empty")
 	}
-	for i := 0; i < len(field); i++ {
-		switch field[i] {
-		case 0, '.':
-			return fmt.Errorf("collections: template-v1 field %q contains reserved punctuation", field)
-		}
+	if strings.IndexByte(field, 0) >= 0 {
+		return fmt.Errorf("collections: template-v1 field %q contains NUL byte", field)
 	}
 	return nil
 }

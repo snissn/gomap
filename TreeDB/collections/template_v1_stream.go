@@ -286,6 +286,34 @@ func (s *templateV1JSONStreamEncoder) encodeDocumentDirectStored(raw []byte, enc
 		valuesLen += entry.valEnd - entry.valStart
 	}
 	_ = rootRec
+	if len(entries) >= td1sSlottedMinFields {
+		meta, wide, tableLen := td1sMeta(len(entries), valuesLen)
+		out := make([]byte, 0, len(templateV1StoredMagic)+1+2*binary.MaxVarintLen64+tableLen+valuesLen)
+		out = append(out, templateV1StoredMagic...)
+		out = append(out, td1sSlottedRootSentinel)
+		out = appendTemplateV1Uvarint(out, rootID)
+		out = appendTemplateV1Uvarint(out, meta)
+		cur := entries[0].valEnd - entries[0].valStart
+		if !wide {
+			var buf [2]byte
+			for i := 1; i < len(entries); i++ {
+				binary.LittleEndian.PutUint16(buf[:], uint16(cur))
+				out = append(out, buf[:]...)
+				cur += entries[i].valEnd - entries[i].valStart
+			}
+		} else {
+			var buf [4]byte
+			for i := 1; i < len(entries); i++ {
+				binary.LittleEndian.PutUint32(buf[:], uint32(cur))
+				out = append(out, buf[:]...)
+				cur += entries[i].valEnd - entries[i].valStart
+			}
+		}
+		for _, entry := range entries {
+			out = append(out, s.valBuf[entry.valStart:entry.valEnd]...)
+		}
+		return out, true, nil
+	}
 	out := make([]byte, 0, len(templateV1StoredMagic)+binary.MaxVarintLen64+valuesLen)
 	out = append(out, templateV1StoredMagic...)
 	out = appendTemplateV1Uvarint(out, rootID)
@@ -700,7 +728,42 @@ func (s *templateV1JSONStreamEncoder) parseNestedObject(raw []byte, pos int, dep
 	}
 	s.pendingErr = savedParentErr
 
-	if alreadySorted {
+	if len(entries) >= td1sSlottedMinFields {
+		valuesLen := 0
+		for _, entry := range entries {
+			valuesLen += entry.valEnd - entry.valStart
+		}
+		meta, wide, _ := td1sMeta(len(entries), valuesLen)
+		s.tmpBuf = s.tmpBuf[:0]
+		s.tmpBuf = append(s.tmpBuf, templateV1KindSlottedObject)
+		if storedMode {
+			s.tmpBuf = appendTemplateV1Uvarint(s.tmpBuf, id)
+		} else {
+			s.tmpBuf = append(s.tmpBuf, rec.hash[:]...)
+			s.objRecs = append(s.objRecs, rec)
+		}
+		s.tmpBuf = appendTemplateV1Uvarint(s.tmpBuf, meta)
+		cur := entries[0].valEnd - entries[0].valStart
+		if !wide {
+			var buf [2]byte
+			for i := 1; i < len(entries); i++ {
+				binary.LittleEndian.PutUint16(buf[:], uint16(cur))
+				s.tmpBuf = append(s.tmpBuf, buf[:]...)
+				cur += entries[i].valEnd - entries[i].valStart
+			}
+		} else {
+			var buf [4]byte
+			for i := 1; i < len(entries); i++ {
+				binary.LittleEndian.PutUint32(buf[:], uint32(cur))
+				s.tmpBuf = append(s.tmpBuf, buf[:]...)
+				cur += entries[i].valEnd - entries[i].valStart
+			}
+		}
+		for _, entry := range entries {
+			s.tmpBuf = append(s.tmpBuf, s.valBuf[entry.valStart:entry.valEnd]...)
+		}
+		s.valBuf = append(s.valBuf[:valBufBase], s.tmpBuf...)
+	} else if alreadySorted {
 		// Fast in-place header patch: child values are already contiguous and in
 		// sorted field order starting at valBufBase + reservedHeaderLen.
 		s.valBuf[valBufBase] = templateV1KindObject
@@ -819,8 +882,8 @@ func (s *templateV1JSONStreamEncoder) resolveObjectShape(raw []byte, entries []t
 		}
 		for i := 0; i < len(kb); i++ {
 			b := kb[i]
-			if b == 0 || b == '.' {
-				return templateV1Record{}, 0, false, fmt.Errorf("collections: template-v1 field %q contains reserved punctuation", string(kb))
+			if b == 0 {
+				return templateV1Record{}, 0, false, fmt.Errorf("collections: template-v1 field %q contains NUL byte", string(kb))
 			}
 			fp ^= uint64(b)
 			fp *= templateV1FNVPrime64
