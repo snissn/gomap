@@ -11,6 +11,7 @@ import (
 	"unsafe"
 
 	backenddb "github.com/snissn/gomap/TreeDB/db"
+	"github.com/snissn/gomap/TreeDB/internal/commitlog"
 	"github.com/snissn/gomap/TreeDB/internal/memtable"
 )
 
@@ -63,6 +64,8 @@ type PreparedInsertBatch struct {
 	entries            []noIndexBatchEntry
 	retained           columnRetainedPayloadStorageDocuments
 	typedBatch         *typedColumnAdapterPreparedBatch
+	walPayload         []byte
+	walDurability      backenddb.DurabilityMode
 	prepareElapsed     time.Duration
 	ownedBytes         int64
 	commitReserve      int64
@@ -434,8 +437,40 @@ func (c *Collection) PrepareInsertBatchOwned(ids, documents [][]byte, maxOwnedBy
 		orderedIDs[i], orderedDocs[i] = entries[i].id, entries[i].document
 	}
 	start := time.Now()
+	type preparedWALResult struct {
+		payload    []byte
+		durability backenddb.DurabilityMode
+		err        error
+	}
+	var walDone chan preparedWALResult
+	if c.db != nil && c.db.CommandWALEnabled() {
+		walDurability := c.db.DurabilityMode()
+		walName := meta.Name
+		walDone = make(chan preparedWALResult, 1)
+		go func() {
+			docs := collectionDocumentsFromNoIndexEntries(entries)
+			var payload []byte
+			var encodeErr error
+			if walDurability == backenddb.DurabilityDurable {
+				payload, encodeErr = commitlog.EncodeCollectionInsertBatchByIDPayloadCompressed(walName, docs)
+			} else {
+				payload, encodeErr = commitlog.EncodeCollectionInsertBatchByIDPayload(walName, docs)
+			}
+			walDone <- preparedWALResult{payload: payload, durability: walDurability, err: encodeErr}
+		}()
+	}
+	waitWAL := func() preparedWALResult {
+		if walDone == nil {
+			return preparedWALResult{}
+		}
+		res := <-walDone
+		walDone = nil
+		return res
+	}
+	defer func() { _ = waitWAL() }()
 	retained, err := prepareColumnRetainedSemanticStreamV1StorageDocumentsWithIDsBudget(*cfg, orderedIDs, orderedDocs, maxOwnedBytes)
 	if err != nil {
+		waitWAL()
 		return nil, err
 	}
 	// Count every retained owner before the typed builder allocates its batch and
@@ -509,6 +544,23 @@ func (c *Collection) PrepareInsertBatchOwned(ids, documents [][]byte, maxOwnedBy
 	commitBudget := preparedInsertCommitReserveBytes(publishedBytes, keyBytes, preparedTypedDictionaryStringBytes(typedBatch), rowAssetStringBytes, aggregateGroupBytes,
 		len(ids), len(cfg.Columns), typedColumns, granules)
 	commitBudget.total = saturatingAddNonNegativeInt64(commitBudget.total, preparedInsertPublisherReserveBytes())
+	walRes := waitWAL()
+	if walRes.err != nil {
+		if retained.semanticStreamBlocks != nil {
+			resetCollectionRunTable(retained.semanticStreamBlocks)
+		}
+		return nil, walRes.err
+	}
+	var walPayload []byte
+	var walDurability backenddb.DurabilityMode
+	if walPayloadBytes := int64(cap(walRes.payload)); walPayloadBytes > 0 {
+		candidateOwned := saturatingAddNonNegativeInt64(ownedBytes, walPayloadBytes)
+		if candidateOwned <= maxOwnedBytes && commitBudget.total <= maxOwnedBytes-candidateOwned {
+			ownedBytes = candidateOwned
+			walPayload = walRes.payload
+			walDurability = walRes.durability
+		}
+	}
 	if ownedBytes > maxOwnedBytes || commitBudget.total > maxOwnedBytes-ownedBytes {
 		if retained.semanticStreamBlocks != nil {
 			resetCollectionRunTable(retained.semanticStreamBlocks)
@@ -516,8 +568,9 @@ func (c *Collection) PrepareInsertBatchOwned(ids, documents [][]byte, maxOwnedBy
 		return nil, fmt.Errorf("%w: prepared bytes %d plus commit reserve %d exceed %d", ErrPreparedInsertResourceLimit, ownedBytes, commitBudget.total, maxOwnedBytes)
 	}
 	return &PreparedInsertBatch{collection: c, meta: preparedInsertSchemaMeta(meta), ids: ids, documents: documents,
-		entries: entries, retained: retained, typedBatch: typedBatch, prepareElapsed: time.Since(start),
-		ownedBytes: ownedBytes, commitReserve: commitBudget.total, materializeReserve: commitBudget.materialization}, nil
+		entries: entries, retained: retained, typedBatch: typedBatch, walPayload: walPayload, walDurability: walDurability,
+		prepareElapsed: time.Since(start), ownedBytes: ownedBytes, commitReserve: commitBudget.total,
+		materializeReserve: commitBudget.materialization}, nil
 }
 
 // Shared eligibility and input gates precede either engine's preparation.
@@ -592,7 +645,7 @@ func (p *PreparedInsertBatch) release() {
 	if p.retained.semanticStreamBlocks != nil {
 		resetCollectionRunTable(p.retained.semanticStreamBlocks)
 	}
-	p.ids, p.documents, p.entries, p.retained, p.typedBatch = nil, nil, nil, columnRetainedPayloadStorageDocuments{}, nil
+	p.ids, p.documents, p.entries, p.retained, p.typedBatch, p.walPayload = nil, nil, nil, columnRetainedPayloadStorageDocuments{}, nil, nil
 	p.meta = CollectionMeta{}
 	p.collection = nil
 }
@@ -637,7 +690,17 @@ func (p *PreparedInsertBatch) Commit() ([][]byte, error) {
 		admission := &admissionState
 		defer admission.unlock()
 		var err error
-		intent, err = c.newCollectionInsertCommandWALIntent(collectionDocumentsFromNoIndexEntries(p.entries), nil, nil)
+		if p.walPayload != nil && c.db != nil && c.db.CommandWALEnabled() &&
+			c.db.DurabilityMode() == p.walDurability && c.currentMeta().Name == p.meta.Name {
+			intent, err = c.db.NewTrustedCommandWALIntent(
+				commitlog.CommandKindCollectionInsertBatchByID,
+				commitlog.CommandScopeCollection,
+				commitlog.PayloadFormatCollectionInsertBatchByIDV1,
+				p.walPayload,
+			)
+		} else {
+			intent, err = c.newCollectionInsertCommandWALIntent(collectionDocumentsFromNoIndexEntries(p.entries), nil, nil)
+		}
 		if err != nil {
 			return nil, err
 		}
