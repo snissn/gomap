@@ -5171,4 +5171,16 @@ are persistent compression metadata and may be reclaimed only by
    leaf-generation GC (chaining a follow-up `value-log-gc` pass when pointer
    entries were deleted).
 
+### Collection Template-V1 Slotted Document Records
 
+Collections configured with `DocumentFormat="template-v1"` store primary-root
+documents as compact `TD1D` records referencing collection-local numeric
+template IDs in `<collection>/templates`. Objects with 4 or more fields use
+slotted encoding: root `TD1D` documents carry a leading `0x00` sentinel byte
+immediately after `"TD1D"` followed by `uvarint(root_id)`, `uvarint(meta)`,
+a `(field_count-1)` little-endian `uint16`/`uint32` offset table, and
+concatenated field values; nested objects with 4 or more fields use value kind
+`12` (`templateV1KindSlottedObject`) with the same `meta` + offset-table layout.
+See [collections-document-formats.md](collections-document-formats.md) for the
+complete wire and storage specification, including arbitrary non-NUL UTF-8 field
+names and backward compatibility with unslotted `TD1D` and `kind = 9` objects.

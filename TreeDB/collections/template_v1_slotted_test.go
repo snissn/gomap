@@ -507,3 +507,101 @@ func TestRowFieldProjectorUnicodeAwareAndAnySubstrings(t *testing.T) {
 		}
 	}
 }
+
+func TestTemplateV1SlottedCheckpointAndReopen(t *testing.T) {
+	dir := t.TempDir()
+	rawJSON := []byte(`{
+		"did": "did:plc:reopen123",
+		"time_us": 1732206708241000,
+		"kind": "commit",
+		"meta": {
+			"2024-11-21T16:31:48.241Z": "ts-reopen",
+			"a": 1,
+			"b": 2,
+			"c": 3
+		}
+	}`)
+	enc, err := EncodeTemplateV1DocumentJSON(rawJSON)
+	if err != nil {
+		t.Fatalf("EncodeTemplateV1DocumentJSON: %v", err)
+	}
+
+	// Write, checkpoint, and close.
+	d1, err := backenddb.Open(backenddb.Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("open db1: %v", err)
+	}
+	mgr1 := NewCollectionManager(d1)
+	if _, err := mgr1.CreateCollection(&CollectionMeta{
+		Name: "reopen_slotted",
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatTemplateV1,
+		},
+	}); err != nil {
+		_ = d1.Close()
+		t.Fatalf("create collection: %v", err)
+	}
+	col1, err := mgr1.OpenCollection("reopen_slotted")
+	if err != nil {
+		_ = d1.Close()
+		t.Fatalf("open collection1: %v", err)
+	}
+	if _, err := col1.Insert([]byte("doc-1"), enc); err != nil {
+		_ = d1.Close()
+		t.Fatalf("insert: %v", err)
+	}
+	if err := d1.Checkpoint(); err != nil {
+		_ = d1.Close()
+		t.Fatalf("checkpoint: %v", err)
+	}
+	if err := d1.Close(); err != nil {
+		t.Fatalf("close db1: %v", err)
+	}
+
+	// Reopen fresh DB + Collection (fresh template resolver).
+	d2, err := backenddb.Open(backenddb.Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("reopen db2: %v", err)
+	}
+	defer func() { _ = d2.Close() }()
+	mgr2 := NewCollectionManager(d2)
+	col2, err := mgr2.OpenCollection("reopen_slotted")
+	if err != nil {
+		t.Fatalf("reopen collection2: %v", err)
+	}
+	stored, err := col2.Get([]byte("doc-1"))
+	if err != nil {
+		t.Fatalf("Get after reopen: %v", err)
+	}
+	if len(stored) < 5 || !bytes.HasPrefix(stored, []byte(templateV1StoredMagic)) || stored[4] != td1sSlottedRootSentinel {
+		t.Fatalf("expected slotted TD1D after reopen, got %x", stored[:min(8, len(stored))])
+	}
+	roundTripJSON, err := col2.StoredDocumentJSON(stored)
+	if err != nil {
+		t.Fatalf("StoredDocumentJSON after reopen: %v", err)
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(roundTripJSON, &obj); err != nil {
+		t.Fatalf("unmarshal reopened JSON: %v", err)
+	}
+	meta, ok := obj["meta"].(map[string]any)
+	if !ok || meta["2024-11-21T16:31:48.241Z"] != "ts-reopen" {
+		t.Fatalf("unexpected reopened meta: %+v", obj["meta"])
+	}
+
+	// Verify RowFieldProjector with both escaped dot-key path and O(1) nested skip.
+	paths := []string{"did", "time_us", `meta.2024-11-21T16:31:48\.241Z`, "meta.c"}
+	proj, err := col2.NewRowFieldProjector(paths, RowFieldProjectorOptions{})
+	if err != nil {
+		t.Fatalf("NewRowFieldProjector after reopen: %v", err)
+	}
+	defer func() { _ = proj.Close() }()
+	out := make([]ProjectedScalar, len(paths))
+	matched, err := proj.Extract(stored, out)
+	if err != nil || !matched {
+		t.Fatalf("Extract after reopen: matched=%v err=%v", matched, err)
+	}
+	if string(out[0].Bytes) != "did:plc:reopen123" || out[1].Int64 != 1732206708241000 || string(out[2].Bytes) != "ts-reopen" || out[3].Int64 != 3 {
+		t.Fatalf("unexpected reopened projected values: %+v", out)
+	}
+}

@@ -124,24 +124,24 @@ relative to the start of `field_values` (field `0` starts at offset `0`).
 
 Values are encoded with a one-byte kind followed by kind-specific payload:
 
-- `0`: null
-- `1`: false
-- `2`: true
-- `3`: float64
-- `4`: string
-- `5`: object (unslotted; used when nested `field_count < 4`)
-- `6`: array
-- `7`: json_number
-- `8`: slotted_object (used when nested `field_count >= 4`)
+- `4`: null
+- `5`: false
+- `6`: true
+- `7`: float64
+- `8`: string
+- `9`: object (unslotted; used when nested `field_count < 4`)
+- `10`: array
+- `11`: json_number
+- `12`: slotted_object (used when nested `field_count >= 4`)
 
-Unslotted object values (`kind = 5`) store a nested template reference
+Unslotted object values (`kind = 9`) store a nested template reference
 (numeric template ID in `TD1D`, 32-byte template hash in `TD1H`) followed by
 values in that nested template's field order.
 
-Slotted object values (`kind = 8`) store:
+Slotted object values (`kind = 12`) store:
 
 ```text
-byte    8
+byte    12
 ref     nested_template_ref        # uvarint ID in TD1D, 32-byte hash in TD1H
 uvarint meta                       # (body_len << 1) | wide_flag
 bytes   offsets[(field_count-1) * offset_width]

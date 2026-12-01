@@ -1399,6 +1399,12 @@ func TestDeterministicEntryAcceptsCurrentTemplateEncoder(t *testing.T) {
 		{"values", func() ([]byte, error) {
 			return collections.EncodeTemplateV1Document([]string{"a", "b"}, []any{float64(1.25), []any{nil, false, true, "value", json.Number("1e+100"), map[string]any{"nested": "value"}}})
 		}},
+		{"slotted_nested", func() ([]byte, error) {
+			return collections.EncodeTemplateV1DocumentJSON([]byte(`{"obj":{"a":1,"b":2,"c":3,"d":4}}`))
+		}},
+		{"dot_key", func() ([]byte, error) {
+			return collections.EncodeTemplateV1DocumentJSON([]byte(`{"a.b":1}`))
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			doc, err := tc.encode()
