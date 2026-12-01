@@ -151,6 +151,18 @@ func TestEncodeTemplateV1DocumentJSONStreamParity(t *testing.T) {
 			raw:  []byte(`{"outer":{"k":1,"\u006b":2,"m":3}}`),
 		},
 		{
+			name: "duplicate_key_overwrites_nested_object_with_invalid_field_name",
+			raw:  []byte(`{"a":{"bad.key":1},"a":1}`),
+		},
+		{
+			name: "duplicate_key_overwrites_nested_array_object_with_invalid_field_name",
+			raw:  []byte(`{"a":[{"bad.key":1}],"a":1}`),
+		},
+		{
+			name: "duplicate_key_overwrites_deep_nested_object_with_invalid_field_name",
+			raw:  []byte(`{"a":{"x":{"bad.key":1}},"\u0061":1}`),
+		},
+		{
 			name: "nested_arrays_and_objects",
 			raw:  []byte(`{"arr":[null,true,false,0,"s",[],{},[1,[2,{"x":3,"a":4}]]]}`),
 		},
@@ -240,6 +252,10 @@ func TestEncodeTemplateV1DocumentJSONStreamMalformed(t *testing.T) {
 		{name: "dot_in_field_name", raw: []byte(`{"a.b":1}`)},
 		{name: "escaped_dot_in_field_name", raw: []byte(`{"a\u002eb":1}`)},
 		{name: "nul_in_field_name", raw: []byte(`{"a\u0000b":1}`)},
+		{name: "non_ascii_key_followed_by_invalid_value_escape", raw: []byte(`{"é":"\q"}`)},
+		{name: "non_ascii_key_followed_by_invalid_key_escape", raw: []byte(`{"é":1,"\q":2}`)},
+		{name: "duplicate_key_winner_has_invalid_nested_field_name", raw: []byte(`{"a":1,"a":{"bad.key":1}}`)},
+		{name: "duplicate_key_winner_has_invalid_nested_array_field_name", raw: []byte(`{"a":1,"a":[{"bad.key":1}]}`)},
 		{name: "deep_nesting", raw: []byte(deepNesting)},
 	}
 
@@ -389,9 +405,32 @@ func TestTemplateV1EncoderEncodeDocumentJSON(t *testing.T) {
 		t.Fatalf("dup-overwritten unseen nested doc mismatch vs legacy encoder")
 	}
 
-	// 7. Malformed JSON must not pollute encoder emitted set.
-	if _, err := streamEnc.EncodeDocumentJSON([]byte(`{"fresh_key_before_err":1, bad}`)); err == nil {
-		t.Fatal("expected malformed JSON error")
+	// 6b. Duplicate key overwriting invalid nested field name on learned root still emits TD1D.
+	dupInvalidNestedRaw := []byte(`{"did":"did:plc:x","time_us":1,"kind":"commit","commit":{"bad.key":1},"commit":"scalar_wins"}`)
+	got5b, err := streamEnc.EncodeDocumentJSON(dupInvalidNestedRaw)
+	if err != nil {
+		t.Fatalf("stream EncodeDocumentJSON dup invalid nested: %v", err)
+	}
+	want5b, err := encodeTemplateV1DocumentJSONLegacyWithEncoder(&legacyEnc, dupInvalidNestedRaw)
+	if err != nil {
+		t.Fatalf("legacy EncodeDocumentJSON dup invalid nested: %v", err)
+	}
+	if !hasTemplateV1Magic(got5b, templateV1StoredMagic) {
+		t.Fatalf("expected dup-overwritten invalid nested doc to emit %q, got %q", templateV1StoredMagic, got5b[:min(4, len(got5b))])
+	}
+	if !bytes.Equal(got5b, want5b) {
+		t.Fatalf("dup-overwritten invalid nested doc mismatch vs legacy encoder")
+	}
+
+	// 7. Malformed JSON (including invalid escapes after non-ASCII keys) must return clean error without panicking or polluting emitted set.
+	for _, badRaw := range [][]byte{
+		[]byte(`{"fresh_key_before_err":1, bad}`),
+		[]byte(`{"é":"\q"}`),
+		[]byte(`{"é":1,"\q":2}`),
+	} {
+		if _, err := streamEnc.EncodeDocumentJSON(badRaw); err == nil {
+			t.Fatalf("expected malformed JSON error for %s", string(badRaw))
+		}
 	}
 
 	// 8. Reset clears learned IDs, emitted set, and shape cache -> emits TD1I again.

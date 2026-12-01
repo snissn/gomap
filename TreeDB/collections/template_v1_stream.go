@@ -24,14 +24,15 @@ const (
 )
 
 type templateV1StreamFieldEntry struct {
-	keyStart int
-	keyLen   int
-	keyInBuf bool
-	valStart int
-	valEnd   int
-	recStart int
-	recEnd   int
-	order    int
+	keyStart    int
+	keyLen      int
+	keyInBuf    bool
+	valStart    int
+	valEnd      int
+	recStart    int
+	recEnd      int
+	order       int
+	deferredErr error
 }
 
 type templateV1ShapeCacheEntry struct {
@@ -146,6 +147,7 @@ type templateV1JSONStreamEncoder struct {
 	fieldEntries []templateV1StreamFieldEntry
 	objRecs      []templateV1Record
 	uniqueRecs   []templateV1Record
+	pendingErr   error
 	shapeCache   templateV1StreamPoolShapeCache
 }
 
@@ -170,6 +172,8 @@ func putTemplateV1JSONStreamEncoder(s *templateV1JSONStreamEncoder) {
 	if s == nil {
 		return
 	}
+	s.pendingErr = nil
+	clear(s.fieldEntries)
 	clear(s.objRecs)
 	clear(s.uniqueRecs)
 	if cap(s.valBuf) > templateV1StreamMaxPoolBufCap {
@@ -212,6 +216,7 @@ func (s *templateV1JSONStreamEncoder) resetScratch() {
 	s.fieldEntries = s.fieldEntries[:0]
 	s.objRecs = s.objRecs[:0]
 	s.uniqueRecs = s.uniqueRecs[:0]
+	s.pendingErr = nil
 }
 
 func (s *templateV1JSONStreamEncoder) entryKeyBytes(raw []byte, e templateV1StreamFieldEntry) []byte {
@@ -457,25 +462,31 @@ func (s *templateV1JSONStreamEncoder) parseRootObject(raw []byte, pos int, enc *
 
 		valStart := len(s.valBuf)
 		recStart := len(s.objRecs)
+		s.pendingErr = nil
 		nextPos, ok, err := s.parseValue(raw, pos, 1, enc, storedMode)
 		if err != nil {
+			s.pendingErr = nil
 			return 0, templateV1Record{}, 0, false, err
 		}
 		if !ok {
+			s.pendingErr = nil
 			return 0, templateV1Record{}, 0, false, nil
 		}
+		deferredErr := s.pendingErr
+		s.pendingErr = nil
 		valEnd := len(s.valBuf)
 		recEnd := len(s.objRecs)
 
 		entry := templateV1StreamFieldEntry{
-			keyStart: keyStart,
-			keyLen:   keyLen,
-			keyInBuf: keyInBuf,
-			valStart: valStart,
-			valEnd:   valEnd,
-			recStart: recStart,
-			recEnd:   recEnd,
-			order:    order,
+			keyStart:    keyStart,
+			keyLen:      keyLen,
+			keyInBuf:    keyInBuf,
+			valStart:    valStart,
+			valEnd:      valEnd,
+			recStart:    recStart,
+			recEnd:      recEnd,
+			order:       order,
+			deferredErr: deferredErr,
 		}
 		if order > 0 && alreadySorted {
 			prev := s.fieldEntries[len(s.fieldEntries)-1]
@@ -506,6 +517,11 @@ func (s *templateV1JSONStreamEncoder) parseRootObject(raw []byte, pos int, enc *
 
 	if !alreadySorted {
 		s.fieldEntries = s.sortAndDedupeEntries(raw, s.fieldEntries, 0, storedMode)
+	}
+	for _, entry := range s.fieldEntries {
+		if entry.deferredErr != nil {
+			return 0, templateV1Record{}, 0, false, entry.deferredErr
+		}
 	}
 
 	rec, id, ok, err := s.resolveObjectShape(raw, s.fieldEntries, enc, storedMode)
@@ -544,47 +560,58 @@ func (s *templateV1JSONStreamEncoder) parseNestedObject(raw []byte, pos int, dep
 	keyBufBase := len(s.keyBuf)
 	valBufBase := len(s.valBuf)
 	recBase := len(s.objRecs)
+	savedParentErr := s.pendingErr
 
 	alreadySorted := true
 	order := 0
 	for {
 		if raw[pos] != '"' {
+			s.pendingErr = savedParentErr
 			return 0, false, errors.New("collections: template-v1 JSON input: expected string object key")
 		}
 		keyStart, keyLen, keyInBuf, nextPos, err := s.parseObjectKey(raw, pos)
 		if err != nil {
+			s.pendingErr = savedParentErr
 			return 0, false, err
 		}
 		pos = skipJSONWhitespace(raw, nextPos)
 		if pos >= len(raw) || raw[pos] != ':' {
+			s.pendingErr = savedParentErr
 			return 0, false, errors.New("collections: template-v1 JSON input: expected ':' after object key")
 		}
 		pos = skipJSONWhitespace(raw, pos+1)
 		if pos >= len(raw) {
+			s.pendingErr = savedParentErr
 			return 0, false, errors.New("collections: template-v1 JSON input: unexpected EOF after ':'")
 		}
 
 		valStart := len(s.valBuf)
 		recStart := len(s.objRecs)
+		s.pendingErr = nil
 		nextPos, ok, err := s.parseValue(raw, pos, depth+1, enc, storedMode)
 		if err != nil {
+			s.pendingErr = savedParentErr
 			return 0, false, err
 		}
 		if !ok {
+			s.pendingErr = savedParentErr
 			return 0, false, nil
 		}
+		deferredErr := s.pendingErr
+		s.pendingErr = nil
 		valEnd := len(s.valBuf)
 		recEnd := len(s.objRecs)
 
 		entry := templateV1StreamFieldEntry{
-			keyStart: keyStart,
-			keyLen:   keyLen,
-			keyInBuf: keyInBuf,
-			valStart: valStart,
-			valEnd:   valEnd,
-			recStart: recStart,
-			recEnd:   recEnd,
-			order:    order,
+			keyStart:    keyStart,
+			keyLen:      keyLen,
+			keyInBuf:    keyInBuf,
+			valStart:    valStart,
+			valEnd:      valEnd,
+			recStart:    recStart,
+			recEnd:      recEnd,
+			order:       order,
+			deferredErr: deferredErr,
 		}
 		if order > 0 && alreadySorted {
 			prev := s.fieldEntries[len(s.fieldEntries)-1]
@@ -618,10 +645,42 @@ func (s *templateV1JSONStreamEncoder) parseNestedObject(raw []byte, pos int, dep
 		entries = s.sortAndDedupeEntries(raw, entries, recBase, storedMode)
 	}
 
-	rec, id, ok, err := s.resolveObjectShape(raw, entries, enc, storedMode)
-	if err != nil || !ok {
-		return 0, ok, err
+	var nestedErr error
+	for _, entry := range entries {
+		if entry.deferredErr != nil {
+			nestedErr = entry.deferredErr
+			break
+		}
 	}
+
+	var rec templateV1Record
+	var id uint64
+	if nestedErr == nil {
+		var ok bool
+		var err error
+		rec, id, ok, err = s.resolveObjectShape(raw, entries, enc, storedMode)
+		if err != nil {
+			// Defer template-v1 field-name validation errors on nested objects
+			// until enclosing duplicate-key winners are resolved.
+			nestedErr = err
+		} else if !ok {
+			s.pendingErr = savedParentErr
+			return 0, false, nil
+		}
+	}
+	if nestedErr != nil {
+		s.valBuf = s.valBuf[:valBufBase]
+		s.fieldEntries = s.fieldEntries[:entryBase]
+		s.keyBuf = s.keyBuf[:keyBufBase]
+		s.objRecs = s.objRecs[:recBase]
+		if savedParentErr != nil {
+			s.pendingErr = savedParentErr
+		} else {
+			s.pendingErr = nestedErr
+		}
+		return pos, true, nil
+	}
+	s.pendingErr = savedParentErr
 
 	// Assemble encoded nested object into tmpBuf, then copy back into valBuf[valBufBase:].
 	s.tmpBuf = s.tmpBuf[:0]
@@ -940,13 +999,14 @@ func (s *templateV1JSONStreamEncoder) parseObjectKey(raw []byte, pos int) (keySt
 
 	// Slow path: non-ASCII UTF-8 or escape sequence.
 	bufStart := len(s.keyBuf)
-	s.keyBuf = append(s.keyBuf, raw[start:pos]...)
+	buf := append(s.keyBuf, raw[start:pos]...)
 	var unescErr error
-	s.keyBuf, nextPos, unescErr = unescapeJSONStringTail(s.keyBuf, raw, pos)
+	buf, nextPos, unescErr = unescapeJSONStringTail(buf, raw, pos)
 	if unescErr != nil {
-		s.keyBuf = s.keyBuf[:bufStart]
+		s.keyBuf = buf[:bufStart]
 		return 0, 0, false, 0, unescErr
 	}
+	s.keyBuf = buf
 	return bufStart, len(s.keyBuf) - bufStart, true, nextPos, nil
 }
 
@@ -976,19 +1036,19 @@ func (s *templateV1JSONStreamEncoder) parseStringValue(raw []byte, pos int) (int
 
 	// Slow path: unescape into keyBuf scratch tail, then emit into valBuf and restore keyBuf.
 	mark := len(s.keyBuf)
-	s.keyBuf = append(s.keyBuf, raw[start:pos]...)
+	buf := append(s.keyBuf, raw[start:pos]...)
 	var nextPos int
 	var err error
-	s.keyBuf, nextPos, err = unescapeJSONStringTail(s.keyBuf, raw, pos)
+	buf, nextPos, err = unescapeJSONStringTail(buf, raw, pos)
 	if err != nil {
-		s.keyBuf = s.keyBuf[:mark]
+		s.keyBuf = buf[:mark]
 		return 0, err
 	}
-	strBytes := s.keyBuf[mark:]
+	strBytes := buf[mark:]
 	s.valBuf = append(s.valBuf, templateV1KindString)
 	s.valBuf = appendTemplateV1Uvarint(s.valBuf, uint64(len(strBytes)))
 	s.valBuf = append(s.valBuf, strBytes...)
-	s.keyBuf = s.keyBuf[:mark]
+	s.keyBuf = buf[:mark]
 	return nextPos, nil
 }
 
@@ -999,12 +1059,12 @@ func unescapeJSONStringTail(dst []byte, raw []byte, pos int) ([]byte, int, error
 			return dst, pos + 1, nil
 		}
 		if c < 0x20 {
-			return nil, 0, errors.New("collections: template-v1 JSON input: invalid control character in string")
+			return dst, 0, errors.New("collections: template-v1 JSON input: invalid control character in string")
 		}
 		if c == '\\' {
 			pos++
 			if pos >= len(raw) {
-				return nil, 0, errors.New("collections: template-v1 JSON input: unterminated escape sequence")
+				return dst, 0, errors.New("collections: template-v1 JSON input: unterminated escape sequence")
 			}
 			switch raw[pos] {
 			case '"', '\\', '/':
@@ -1029,7 +1089,7 @@ func unescapeJSONStringTail(dst []byte, raw []byte, pos int) ([]byte, int, error
 				pos++
 				r1, ok := parseJSONHex4(raw, pos)
 				if !ok {
-					return nil, 0, errors.New("collections: template-v1 JSON input: invalid unicode escape")
+					return dst, 0, errors.New("collections: template-v1 JSON input: invalid unicode escape")
 				}
 				pos += 4
 				if utf16.IsSurrogate(r1) {
@@ -1047,7 +1107,7 @@ func unescapeJSONStringTail(dst []byte, raw []byte, pos int) ([]byte, int, error
 				}
 				dst = utf8.AppendRune(dst, r1)
 			default:
-				return nil, 0, fmt.Errorf("collections: template-v1 JSON input: invalid escape character %q", raw[pos])
+				return dst, 0, fmt.Errorf("collections: template-v1 JSON input: invalid escape character %q", raw[pos])
 			}
 			continue
 		}
@@ -1065,7 +1125,7 @@ func unescapeJSONStringTail(dst []byte, raw []byte, pos int) ([]byte, int, error
 		dst = append(dst, raw[pos:pos+size]...)
 		pos += size
 	}
-	return nil, 0, errors.New("collections: template-v1 JSON input: unterminated string")
+	return dst, 0, errors.New("collections: template-v1 JSON input: unterminated string")
 }
 
 func parseJSONHex4(raw []byte, pos int) (rune, bool) {
