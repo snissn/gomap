@@ -10,6 +10,7 @@ import (
 	"time"
 
 	backenddb "github.com/snissn/gomap/TreeDB/db"
+	"github.com/snissn/gomap/TreeDB/tree"
 )
 
 // textV2PhrasePositionMatchBudget bounds recursive per-candidate phrase
@@ -141,6 +142,15 @@ func executeTextV2PhraseBlockMaxSearchAtSnapshot(
 	cache := textV2SearchBlockCache{allowed: allowSet, maxBlocks: 2}
 	top := textV2SearchTopK{limit: opts.TopK, candidates: make([]textV2SearchTopCandidate, 0, opts.TopK)}
 	positionScratch := make([]textV2PositionValue, len(scanTerms))
+	posBufs := make([][]uint32, len(scanTerms))
+	var posReader *backenddb.SnapshotRootReader
+	if snap != nil && (catalog == nil || catalog.nativeText == nil) && catalog != nil && len(catalog.overlayRootIDs(ctx.positionsRootName)) == 0 {
+		if posRootID := catalog.rootID(ctx.positionsRootName); posRootID != 0 {
+			if r, err := snap.NativeReaderAtRoot(posRootID); err == nil {
+				posReader = &r
+			}
+		}
+	}
 	var posKeyScratch []byte
 	var posValScratch []byte
 	var hasLastOrdinal bool
@@ -214,9 +224,9 @@ func executeTextV2PhraseBlockMaxSearchAtSnapshot(
 			}
 		}
 
-		truncated, stale, err := visitTextV2PhraseBlockMaxOverlap(
+		truncated, stale, err := visitTextV2PhraseBlockMaxOverlapWithBuffers(
 			snap, catalog, ctx, idx, states, canonicalStates, &cache, allowSet,
-			phraseTermIndexes, phrase.gaps, positionScratch, &posKeyScratch, &posValScratch,
+			phraseTermIndexes, phrase.gaps, positionScratch, posBufs, posReader, &posKeyScratch, &posValScratch,
 			slop, maxPostingsScanned, retainDetail, first, last, &top,
 			&hasLastOrdinal, &lastOrdinal, &response.Stats,
 		)
@@ -311,6 +321,38 @@ func visitTextV2PhraseBlockMaxOverlap(
 	lastOrdinal *uint64,
 	stats *TextSearchStats,
 ) (bool, bool, error) {
+	return visitTextV2PhraseBlockMaxOverlapWithBuffers(
+		snap, catalog, ctx, idx, states, canonicalStates, cache, allowSet,
+		phraseTermIndexes, phraseGaps, positionScratch, nil, nil, posKeyScratch, posValScratch,
+		slop, maxPostingsScanned, retainDetail, first, last, top,
+		hasLastOrdinal, lastOrdinal, stats,
+	)
+}
+
+func visitTextV2PhraseBlockMaxOverlapWithBuffers(
+	snap *backenddb.Snapshot,
+	catalog *collectionCatalog,
+	ctx *textV2SearchContext,
+	idx TextIndexDefinition,
+	states []*textV2ANDBlockMaxTermState,
+	canonicalStates []*textV2ANDBlockMaxTermState,
+	cache *textV2SearchBlockCache,
+	allowSet *textV2SearchOrdinalAllowSet,
+	phraseTermIndexes []int,
+	phraseGaps []int,
+	positionScratch []textV2PositionValue,
+	posBufs [][]uint32,
+	posReader *backenddb.SnapshotRootReader,
+	posKeyScratch, posValScratch *[]byte,
+	slop int,
+	maxPostingsScanned int,
+	retainDetail bool,
+	first, last uint64,
+	top *textV2SearchTopK,
+	hasLastOrdinal *bool,
+	lastOrdinal *uint64,
+	stats *TextSearchStats,
+) (bool, bool, error) {
 	fieldCount := len(ctx.fieldNames)
 	for _, state := range states {
 		truncated, err := state.ensureDecoded(ctx, fieldCount, maxPostingsScanned, allowSet, stats)
@@ -340,8 +382,17 @@ func visitTextV2PhraseBlockMaxOverlap(
 		}
 		advanced := false
 		for _, state := range states {
-			for state.entryIdx < len(state.entries) && state.entries[state.entryIdx].ordinal < target {
-				state.entryIdx++
+			if state.entryIdx < len(state.entries) && state.entries[state.entryIdx].ordinal < target {
+				rem := len(state.entries) - state.entryIdx
+				if rem > 8 {
+					state.entryIdx += sort.Search(rem, func(i int) bool {
+						return state.entries[state.entryIdx+i].ordinal >= target
+					})
+				} else {
+					for state.entryIdx < len(state.entries) && state.entries[state.entryIdx].ordinal < target {
+						state.entryIdx++
+					}
+				}
 				advanced = true
 			}
 			if state.entryIdx >= len(state.entries) || state.entries[state.entryIdx].ordinal > last {
@@ -419,7 +470,7 @@ func visitTextV2PhraseBlockMaxOverlap(
 						}
 						matched, err := textV2StatesMatchPhraseAtSnapshot(
 							snap, catalog, ctx, idx, states,
-							phraseTermIndexes, phraseGaps, positionScratch,
+							phraseTermIndexes, phraseGaps, positionScratch, posBufs, posReader,
 							posKeyScratch, posValScratch,
 							slop, target, norm.Generation, stats,
 						)
@@ -647,6 +698,8 @@ func textV2StatesMatchPhraseAtSnapshot(
 	phraseTermIndexes []int,
 	phraseGaps []int,
 	positions []textV2PositionValue,
+	posBufs [][]uint32,
+	posReader *backenddb.SnapshotRootReader,
 	keyScratch, valScratch *[]byte,
 	slop int,
 	ordinal, generation uint64,
@@ -655,16 +708,88 @@ func textV2StatesMatchPhraseAtSnapshot(
 	if len(states) == 0 || len(phraseTermIndexes) == 0 || len(positions) < len(states) {
 		return false, nil
 	}
-	for i, state := range states {
+	// Pre-check: all phrase terms must share at least one common field with
+	// non-zero term frequency; otherwise no single field can contain the phrase.
+	fieldCount := len(ctx.fieldNames)
+	if fieldCount > 0 && fieldCount <= 64 {
+		sharedMask := ^uint64(0)
+		for _, state := range states {
+			posting := state.entries[state.entryIdx].value
+			if posting.generation != generation {
+				return false, nil
+			}
+			var mask uint64
+			for fi := 0; fi < posting.fieldCount && fi < 64; fi++ {
+				if posting.fieldFrequency(fi) > 0 {
+					mask |= uint64(1) << uint(fi)
+				}
+			}
+			sharedMask &= mask
+			if sharedMask == 0 {
+				return false, nil
+			}
+		}
+	} else {
+		for _, state := range states {
+			if state.entries[state.entryIdx].value.generation != generation {
+				return false, nil
+			}
+		}
+	}
+
+	var loadedInline [textSearchMaxPhraseTerms]bool
+	var loaded []bool
+	if len(states) <= len(loadedInline) {
+		loaded = loadedInline[:len(states)]
+	} else {
+		loaded = make([]bool, len(states))
+	}
+	loadState := func(stateIdx int) error {
+		if loaded[stateIdx] {
+			return nil
+		}
+		state := states[stateIdx]
 		posting := state.entries[state.entryIdx].value
-		if posting.generation != generation {
+		var posBuf *[]uint32
+		if stateIdx < len(posBufs) {
+			posBuf = &posBufs[stateIdx]
+		}
+		if err := readTextV2PhrasePositionValueAtSnapshotInto(snap, catalog, ctx, idx, posReader, ordinal, generation, state.term, posting, keyScratch, valScratch, &positions[stateIdx], posBuf, stats); err != nil {
+			return err
+		}
+		loaded[stateIdx] = true
+		return nil
+	}
+
+	// Incremental fail-fast: for phrases with >= 3 positions, verify the first
+	// adjacent pair before reading positions for the remaining terms. If the
+	// 2-term pre-check hits the bounded work limit on a non-shared field, fall
+	// through to the full matcher so only the full check can trip fail-closed.
+	if len(phraseTermIndexes) >= 3 && len(phraseGaps) >= 1 {
+		i0, i1 := phraseTermIndexes[0], phraseTermIndexes[1]
+		if i0 < 0 || i0 >= len(states) || i1 < 0 || i1 >= len(states) {
 			return false, nil
 		}
-		value, err := readTextV2PhrasePositionValueAtSnapshot(snap, catalog, ctx, idx, ordinal, generation, state.term, posting, keyScratch, valScratch, stats)
-		if err != nil {
+		if err := loadState(i0); err != nil {
 			return false, err
 		}
-		positions[i] = value
+		if err := loadState(i1); err != nil {
+			return false, err
+		}
+		pairMatched, err := textV2PhrasePositionValuesMatch(phraseTermIndexes[:2], phraseGaps[:1], positions, slop)
+		if err != nil {
+			if !errors.Is(err, ErrTextIndexUnavailable) {
+				return false, err
+			}
+		} else if !pairMatched {
+			return false, nil
+		}
+	}
+
+	for i := range states {
+		if err := loadState(i); err != nil {
+			return false, err
+		}
 	}
 	matched, err := textV2PhrasePositionValuesMatch(phraseTermIndexes, phraseGaps, positions, slop)
 	if err != nil && errors.Is(err, ErrTextIndexUnavailable) && stats != nil {
@@ -728,6 +853,27 @@ func readTextV2PhrasePositionValueAtSnapshot(
 	keyScratch, valScratch *[]byte,
 	stats *TextSearchStats,
 ) (textV2PositionValue, error) {
+	var out textV2PositionValue
+	if err := readTextV2PhrasePositionValueAtSnapshotInto(snap, catalog, ctx, idx, nil, ordinal, generation, term, posting, keyScratch, valScratch, &out, nil, stats); err != nil {
+		return textV2PositionValue{}, err
+	}
+	return out, nil
+}
+
+func readTextV2PhrasePositionValueAtSnapshotInto(
+	snap *backenddb.Snapshot,
+	catalog *collectionCatalog,
+	ctx *textV2SearchContext,
+	idx TextIndexDefinition,
+	posReader *backenddb.SnapshotRootReader,
+	ordinal, generation uint64,
+	term string,
+	posting textV2SearchPostingValue,
+	keyScratch, valScratch *[]byte,
+	dstVal *textV2PositionValue,
+	posBuf *[]uint32,
+	stats *TextSearchStats,
+) error {
 	if stats != nil {
 		stats.TextPositionLookups++
 	}
@@ -742,27 +888,40 @@ func readTextV2PhrasePositionValueAtSnapshot(
 	if valScratch != nil {
 		dst = (*valScratch)[:0]
 	}
-	raw, found, err := collectionGetAppendAtCatalogRoot(snap, catalog, ctx.positionsRootName, key, dst)
+	var raw []byte
+	var found bool
+	var err error
+	if posReader != nil {
+		raw, err = posReader.GetAppend(key, dst)
+		if errors.Is(err, tree.ErrKeyNotFound) {
+			err = nil
+			found = false
+			raw = dst[:0]
+		} else if err == nil {
+			found = true
+		}
+	} else {
+		raw, found, err = collectionGetAppendAtCatalogRoot(snap, catalog, ctx.positionsRootName, key, dst)
+	}
 	if valScratch != nil {
 		*valScratch = raw
 	}
 	if err != nil {
-		return textV2PositionValue{}, err
+		return err
 	}
 	if !found {
-		return textV2PositionValue{}, errMalformedTextStorage("missing text-v2 position entry for phrase ordinal %d term %q", ordinal, term)
+		return errMalformedTextStorage("missing text-v2 position entry for phrase ordinal %d term %q", ordinal, term)
 	}
-	value, err := decodeTextV2PositionValueForTerm(raw, term)
-	if err != nil {
-		return textV2PositionValue{}, err
+	if err := decodeTextV2PositionValueForTermInto(dstVal, posBuf, raw, term); err != nil {
+		return err
 	}
-	if value.Ordinal != ordinal || value.Generation != generation || value.Term != term {
-		return textV2PositionValue{}, errMalformedTextStorage("text-v2 phrase position key/value identity mismatch for ordinal %d term %q", ordinal, term)
+	if dstVal.Ordinal != ordinal || dstVal.Generation != generation || dstVal.Term != term {
+		return errMalformedTextStorage("text-v2 phrase position key/value identity mismatch for ordinal %d term %q", ordinal, term)
 	}
-	if err := validateTextV2PositionValueMatchesPosting(value, idx, posting); err != nil {
-		return textV2PositionValue{}, err
+	if err := validateTextV2PositionValueMatchesPosting(*dstVal, idx, posting); err != nil {
+		return err
 	}
-	return value, nil
+	return nil
 }
 
 func textV2PhraseTermIndexes(phraseTerms, uniqueTerms []string) []int {

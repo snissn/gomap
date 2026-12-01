@@ -2,6 +2,8 @@ package collections
 
 import (
 	"bytes"
+	"encoding/binary"
+	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -11,6 +13,7 @@ import (
 
 	backenddb "github.com/snissn/gomap/TreeDB/db"
 	"github.com/snissn/gomap/TreeDB/internal/iterator"
+	"github.com/snissn/gomap/TreeDB/tree"
 )
 
 type textV2SearchContext struct {
@@ -140,15 +143,48 @@ func (c *textV2SearchCandidate) addPostingValue(term string, value textV2SearchP
 	return nil
 }
 
+type textV2NormBlockMinSummary struct {
+	hasLive  bool
+	complete bool
+	mins     []uint32
+}
+
 type textV2SearchBlockCache struct {
-	normBlocks   map[uint64]textV2SearchNormBlock
-	docMapBlocks map[uint64]textV2SearchDocMapBlock
+	normBlocks     map[uint64]textV2SearchNormBlock
+	normBlockMins  map[uint64]textV2NormBlockMinSummary
+	normBlockPool  []textV2SearchNormBlock
+	normRawScratch []byte
+	normReaderInit bool
+	normReader     *backenddb.SnapshotRootReader
+	docMapBlocks   map[uint64]textV2SearchDocMapBlock
 	// Immutable for this query. Nil/all retain complete blocks, including
 	// historical entries; strict filters retain only their selected ordinals.
 	allowed *textV2SearchOrdinalAllowSet
 	// Optional hard cap on retained sidecar blocks per map during monotonic
 	// streaming scans (0 = unbounded).
 	maxBlocks int
+}
+
+func (cache *textV2SearchBlockCache) recycleNormBlock(block textV2SearchNormBlock) {
+	if cache == nil || len(cache.normBlockPool) >= 4 {
+		return
+	}
+	if cap(block.Entries) == 0 && cap(block.FieldLengths) == 0 {
+		return
+	}
+	block.Entries = block.Entries[:0]
+	block.FieldLengths = block.FieldLengths[:0]
+	cache.normBlockPool = append(cache.normBlockPool, block)
+}
+
+func (cache *textV2SearchBlockCache) borrowNormBlock() textV2SearchNormBlock {
+	if cache == nil || len(cache.normBlockPool) == 0 {
+		return textV2SearchNormBlock{}
+	}
+	n := len(cache.normBlockPool) - 1
+	b := cache.normBlockPool[n]
+	cache.normBlockPool = cache.normBlockPool[:n]
+	return b
 }
 
 func (cache *textV2SearchBlockCache) evictBefore(ordinal uint64) {
@@ -158,6 +194,12 @@ func (cache *textV2SearchBlockCache) evictBefore(ordinal uint64) {
 	for blockStart, block := range cache.normBlocks {
 		if block.BlockSize > 0 && blockStart <= math.MaxUint64-uint64(block.BlockSize) && blockStart+uint64(block.BlockSize) <= ordinal {
 			delete(cache.normBlocks, blockStart)
+			cache.recycleNormBlock(block)
+		}
+	}
+	for blockStart := range cache.normBlockMins {
+		if blockStart <= math.MaxUint64-uint64(textV2DefaultNormBlockSize) && blockStart+uint64(textV2DefaultNormBlockSize) <= ordinal {
+			delete(cache.normBlockMins, blockStart)
 		}
 	}
 	for blockStart, block := range cache.docMapBlocks {
@@ -2825,6 +2867,10 @@ func decodeTextV2SearchNormBlock(raw []byte) (textV2SearchNormBlock, error) {
 // Retained descriptors and field lengths own their arrays; raw is needed only
 // for this synchronous decode. Docmap decoding below has a different lifetime.
 func decodeTextV2SearchNormBlockSelected(raw []byte, allowed *textV2SearchOrdinalAllowSet) (textV2SearchNormBlock, error) {
+	return decodeTextV2SearchNormBlockSelectedInto(textV2SearchNormBlock{}, raw, allowed)
+}
+
+func decodeTextV2SearchNormBlockSelectedInto(reuse textV2SearchNormBlock, raw []byte, allowed *textV2SearchOrdinalAllowSet) (textV2SearchNormBlock, error) {
 	cur, err := textV2ValueCursor(raw, textV2NormBlockValueVersion, "norm block")
 	if err != nil {
 		return textV2SearchNormBlock{}, err
@@ -2863,12 +2909,21 @@ func decodeTextV2SearchNormBlockSelected(raw []byte, allowed *textV2SearchOrdina
 		return textV2SearchNormBlock{}, errMalformedTextStorage("text-v2 norm block too large")
 	}
 	selection, retained := newTextV2SearchBlockSelection(allowed, blockStart, blockSize, entryCount)
+	entries := reuse.Entries[:0]
+	if cap(entries) < retained {
+		entries = make([]textV2SearchNormEntry, 0, retained)
+	}
+	needLengths := retained * int(fieldCountRaw)
+	fieldLengths := reuse.FieldLengths[:0]
+	if cap(fieldLengths) < needLengths {
+		fieldLengths = make([]uint32, 0, needLengths)
+	}
 	block := textV2SearchNormBlock{
 		BlockStart:   blockStart,
 		BlockSize:    blockSize,
 		FieldCount:   fieldCount,
-		Entries:      make([]textV2SearchNormEntry, 0, retained),
-		FieldLengths: make([]uint32, 0, retained*int(fieldCountRaw)),
+		Entries:      entries,
+		FieldLengths: fieldLengths,
 	}
 	var prev uint64
 	for i := uint64(0); i < entryCount; i++ {
@@ -3009,11 +3064,15 @@ func (cache *textV2SearchBlockCache) normBlockAtOptional(snap *backenddb.Snapsho
 	if ok {
 		return block, true, nil
 	}
+	var blockKeyBuf [10]byte
+	blockKeyBuf[0] = textV2KeyVersion
+	blockKeyBuf[1] = textV2KeyKindBlock
+	binary.BigEndian.PutUint64(blockKeyBuf[2:], blockStart)
 	var decoded textV2SearchNormBlock
 	if catalog != nil && catalog.nativeText != nil {
 		var found bool
 		var err error
-		decoded, found, err = catalog.nativeText.normBlockSelected(ctx.normBlocksRootName, encodeTextV2BlockKey(blockStart), cache.allowed)
+		decoded, found, err = catalog.nativeText.normBlockSelected(ctx.normBlocksRootName, blockKeyBuf[:], cache.allowed)
 		// A codec error follows a successful lookup; lookup/admission errors
 		// precede this counter, exactly as on the owned fetch path.
 		if stats != nil && (err == nil || found) {
@@ -3026,7 +3085,32 @@ func (cache *textV2SearchBlockCache) normBlockAtOptional(snap *backenddb.Snapsho
 			return textV2SearchNormBlock{}, false, nil
 		}
 	} else {
-		raw, found, err := collectionGetAppendAtCatalogRoot(snap, catalog, ctx.normBlocksRootName, encodeTextV2BlockKey(blockStart), nil)
+		if !cache.normReaderInit {
+			cache.normReaderInit = true
+			if snap != nil && catalog != nil && len(catalog.overlayRootIDs(ctx.normBlocksRootName)) == 0 {
+				if rootID := catalog.rootID(ctx.normBlocksRootName); rootID != 0 {
+					if r, rErr := snap.NativeReaderAtRoot(rootID); rErr == nil {
+						cache.normReader = &r
+					}
+				}
+			}
+		}
+		var raw []byte
+		var found bool
+		var err error
+		if cache.normReader != nil {
+			raw, err = cache.normReader.GetAppend(blockKeyBuf[:], cache.normRawScratch[:0])
+			if errors.Is(err, tree.ErrKeyNotFound) {
+				err = nil
+				found = false
+				raw = cache.normRawScratch[:0]
+			} else if err == nil {
+				found = true
+			}
+		} else {
+			raw, found, err = collectionGetAppendAtCatalogRoot(snap, catalog, ctx.normBlocksRootName, blockKeyBuf[:], cache.normRawScratch[:0])
+		}
+		cache.normRawScratch = raw
 		if err != nil {
 			return textV2SearchNormBlock{}, false, err
 		}
@@ -3036,8 +3120,10 @@ func (cache *textV2SearchBlockCache) normBlockAtOptional(snap *backenddb.Snapsho
 		if !found {
 			return textV2SearchNormBlock{}, false, nil
 		}
-		decoded, err = decodeTextV2SearchNormBlockSelected(raw, cache.allowed)
+		reuse := cache.borrowNormBlock()
+		decoded, err = decodeTextV2SearchNormBlockSelectedInto(reuse, raw, cache.allowed)
 		if err != nil {
+			cache.recycleNormBlock(reuse)
 			return textV2SearchNormBlock{}, false, err
 		}
 	}
@@ -3056,7 +3142,19 @@ func (cache *textV2SearchBlockCache) normBlockAtOptional(snap *backenddb.Snapsho
 		}
 	}
 	if cache.maxBlocks > 0 && len(cache.normBlocks) >= cache.maxBlocks {
-		evictTextV2SmallestBlockKey(cache.normBlocks)
+		var oldest uint64
+		hasOldest := false
+		for k := range cache.normBlocks {
+			if !hasOldest || k < oldest {
+				oldest = k
+				hasOldest = true
+			}
+		}
+		if hasOldest {
+			evicted := cache.normBlocks[oldest]
+			delete(cache.normBlocks, oldest)
+			cache.recycleNormBlock(evicted)
+		}
 	}
 	cache.normBlocks[blockStart] = decoded
 	return decoded, true, nil
@@ -3107,6 +3205,28 @@ func (cache *textV2SearchBlockCache) minFieldLengthsInRange(snap *backenddb.Snap
 		return false, false, errMalformedTextStorage("text-v2 invalid norm range start %d", first)
 	}
 	for blockStart <= last {
+		blockEnd := blockStart + uint64(textV2DefaultNormBlockSize) - 1
+		fullBlock := first <= blockStart && last >= blockEnd
+		if fullBlock && cache.normBlockMins != nil {
+			if summary, ok := cache.normBlockMins[blockStart]; ok {
+				if !summary.complete {
+					return hasLive || summary.hasLive, false, nil
+				}
+				if summary.hasLive {
+					for fieldIdx, length := range summary.mins {
+						if length < mins[fieldIdx] {
+							mins[fieldIdx] = length
+						}
+					}
+					hasLive = true
+				}
+				if blockStart > math.MaxUint64-uint64(textV2DefaultNormBlockSize) {
+					break
+				}
+				blockStart += uint64(textV2DefaultNormBlockSize)
+				continue
+			}
+		}
 		block, found, err := cache.normBlockAtOptional(snap, catalog, ctx, blockStart, stats)
 		if err != nil {
 			return false, false, err
@@ -3119,7 +3239,15 @@ func (cache *textV2SearchBlockCache) minFieldLengthsInRange(snap *backenddb.Snap
 			return hasLive, false, nil
 		}
 		overlapFirst := max(first, blockStart)
-		overlapLast := min(last, blockStart+uint64(textV2DefaultNormBlockSize)-1)
+		overlapLast := min(last, blockEnd)
+		var blockMins []uint32
+		var blockHasLive bool
+		if fullBlock {
+			blockMins = make([]uint32, len(ctx.fieldNames))
+			for i := range blockMins {
+				blockMins[i] = math.MaxUint32
+			}
+		}
 		idx := sort.Search(len(block.Entries), func(i int) bool { return block.Entries[i].Ordinal >= overlapFirst })
 		expectedOrdinal := overlapFirst
 		for idx < len(block.Entries) && block.Entries[idx].Ordinal <= overlapLast {
@@ -3129,6 +3257,12 @@ func (cache *textV2SearchBlockCache) minFieldLengthsInRange(snap *backenddb.Snap
 				// does not prove the range is empty or fully bounded: the posting block
 				// may still reference a corrupt/missing norm entry that the exact scorer
 				// must fail closed on.
+				if fullBlock {
+					if cache.normBlockMins == nil {
+						cache.normBlockMins = make(map[uint64]textV2NormBlockMinSummary)
+					}
+					cache.normBlockMins[blockStart] = textV2NormBlockMinSummary{hasLive: blockHasLive, complete: false}
+				}
 				return hasLive, false, nil
 			}
 			if len(entry.FieldLengths) != len(ctx.fieldNames) {
@@ -3142,14 +3276,30 @@ func (cache *textV2SearchBlockCache) minFieldLengthsInRange(snap *backenddb.Snap
 					if length < mins[fieldIdx] {
 						mins[fieldIdx] = length
 					}
+					if fullBlock && length < blockMins[fieldIdx] {
+						blockMins[fieldIdx] = length
+					}
 				}
 				hasLive = true
+				blockHasLive = true
 			}
 			expectedOrdinal++
 			idx++
 		}
 		if expectedOrdinal <= overlapLast {
+			if fullBlock {
+				if cache.normBlockMins == nil {
+					cache.normBlockMins = make(map[uint64]textV2NormBlockMinSummary)
+				}
+				cache.normBlockMins[blockStart] = textV2NormBlockMinSummary{hasLive: blockHasLive, complete: false}
+			}
 			return hasLive, false, nil
+		}
+		if fullBlock {
+			if cache.normBlockMins == nil {
+				cache.normBlockMins = make(map[uint64]textV2NormBlockMinSummary)
+			}
+			cache.normBlockMins[blockStart] = textV2NormBlockMinSummary{hasLive: blockHasLive, complete: true, mins: blockMins}
 		}
 		if blockStart > math.MaxUint64-uint64(textV2DefaultNormBlockSize) {
 			break

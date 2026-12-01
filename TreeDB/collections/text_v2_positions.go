@@ -119,107 +119,150 @@ func decodeTextV2PositionValue(raw []byte) (textV2PositionValue, error) {
 }
 
 func decodeTextV2PositionValueForTerm(raw []byte, keyTerm string) (textV2PositionValue, error) {
+	var out textV2PositionValue
+	if err := decodeTextV2PositionValueForTermInto(&out, nil, raw, keyTerm); err != nil {
+		return textV2PositionValue{}, err
+	}
+	return out, nil
+}
+
+// decodeTextV2PositionValueForTermInto decodes a text-v2 position record into
+// dst, reusing dst.Fields and posScratch (when non-nil) to avoid per-lookup
+// slice allocations on hot phrase verification paths.
+func decodeTextV2PositionValueForTermInto(dst *textV2PositionValue, posScratch *[]uint32, raw []byte, keyTerm string) error {
+	if dst == nil {
+		return errMalformedTextStorage("nil text-v2 position destination")
+	}
 	if len(raw) == 0 {
-		return textV2PositionValue{}, errMalformedTextStorage("empty text-v2 position value")
+		return errMalformedTextStorage("empty text-v2 position value")
 	}
 	valueVersion := raw[0]
 	if valueVersion != textV2PositionValueVersion && valueVersion != textV2PositionValueVersionV1 {
-		return textV2PositionValue{}, errUnsupportedTextStorageVersion("text-v2 position value", raw[0])
+		return errUnsupportedTextStorageVersion("text-v2 position value", raw[0])
 	}
 	if valueVersion == textV2PositionValueVersion && keyTerm == "" {
-		return textV2PositionValue{}, errMalformedTextStorage("text-v2 position value v2 requires key term")
+		return errMalformedTextStorage("text-v2 position value v2 requires key term")
 	}
 	cur := textCursor{buf: raw[1:]}
 	formatVersion, err := cur.readUvarint()
 	if err != nil {
-		return textV2PositionValue{}, errMalformedTextStorage("text-v2 position format version: %v", err)
+		return errMalformedTextStorage("text-v2 position format version: %v", err)
 	}
 	if formatVersion != uint64(textV2FormatVersion) {
-		return textV2PositionValue{}, errMalformedTextStorage("unsupported text-v2 position format version %d", formatVersion)
+		return errMalformedTextStorage("unsupported text-v2 position format version %d", formatVersion)
 	}
 	ordinal, err := cur.readUvarint()
 	if err != nil {
-		return textV2PositionValue{}, errMalformedTextStorage("text-v2 position ordinal: %v", err)
+		return errMalformedTextStorage("text-v2 position ordinal: %v", err)
 	}
 	generation, err := cur.readUvarint()
 	if err != nil {
-		return textV2PositionValue{}, errMalformedTextStorage("text-v2 position generation: %v", err)
+		return errMalformedTextStorage("text-v2 position generation: %v", err)
 	}
 	term := keyTerm
 	if valueVersion == textV2PositionValueVersion {
 		if err := readTextV2PositionTermBinding(&cur, keyTerm); err != nil {
-			return textV2PositionValue{}, err
+			return err
 		}
 	}
 	if valueVersion == textV2PositionValueVersionV1 {
 		term, err = cur.readString()
 		if err != nil {
-			return textV2PositionValue{}, errMalformedTextStorage("text-v2 position term: %v", err)
+			return errMalformedTextStorage("text-v2 position term: %v", err)
 		}
 		if keyTerm != "" && term != keyTerm {
-			return textV2PositionValue{}, errMalformedTextStorage("text-v2 position key/value term mismatch")
+			return errMalformedTextStorage("text-v2 position key/value term mismatch")
 		}
 	}
 	fieldCount, err := cur.readUvarint()
 	if err != nil {
-		return textV2PositionValue{}, errMalformedTextStorage("text-v2 position field count: %v", err)
+		return errMalformedTextStorage("text-v2 position field count: %v", err)
 	}
 	if ordinal == 0 || generation == 0 || term == "" {
-		return textV2PositionValue{}, errMalformedTextStorage("text-v2 position value missing ordinal/generation/term")
+		return errMalformedTextStorage("text-v2 position value missing ordinal/generation/term")
 	}
 	if fieldCount == 0 || fieldCount > uint64(textV2PostingBlockMaxFieldCount) || fieldCount > uint64(cur.remaining()+1) {
-		return textV2PositionValue{}, errMalformedTextStorage("text-v2 position field count invalid")
+		return errMalformedTextStorage("text-v2 position field count invalid")
 	}
-	value := textV2PositionValue{FormatVersion: uint32(formatVersion), Ordinal: ordinal, Generation: generation, Term: term, Fields: make([]textV2PositionFieldValue, 0, int(fieldCount))}
+	fields := dst.Fields[:0]
+	if cap(fields) < int(fieldCount) {
+		fields = make([]textV2PositionFieldValue, 0, int(fieldCount))
+	}
+	if posScratch != nil {
+		*posScratch = (*posScratch)[:0]
+	}
 	var prevField uint32
 	for i := uint64(0); i < fieldCount; i++ {
 		fieldIndexRaw, err := cur.readUvarint()
 		if err != nil {
-			return textV2PositionValue{}, errMalformedTextStorage("text-v2 position field[%d] index: %v", i, err)
+			return errMalformedTextStorage("text-v2 position field[%d] index: %v", i, err)
 		}
 		frequencyRaw, err := cur.readUvarint()
 		if err != nil {
-			return textV2PositionValue{}, errMalformedTextStorage("text-v2 position field[%d] frequency: %v", i, err)
+			return errMalformedTextStorage("text-v2 position field[%d] frequency: %v", i, err)
 		}
 		var positions []uint32
 		if valueVersion == textV2PositionValueVersionV1 {
 			positions, err = cur.readUint32Slice()
+		} else if posScratch != nil {
+			start := len(*posScratch)
+			err = cur.readTextV2PositionDeltasInto(posScratch)
+			if err == nil {
+				positions = (*posScratch)[start:]
+			}
 		} else {
 			positions, err = cur.readTextV2PositionDeltas()
 		}
 		if err != nil {
-			return textV2PositionValue{}, errMalformedTextStorage("text-v2 position field[%d] positions: %v", i, err)
+			return errMalformedTextStorage("text-v2 position field[%d] positions: %v", i, err)
 		}
 		offsets, err := cur.readOffsetSlice()
 		if err != nil {
-			return textV2PositionValue{}, errMalformedTextStorage("text-v2 position field[%d] offsets: %v", i, err)
+			return errMalformedTextStorage("text-v2 position field[%d] offsets: %v", i, err)
 		}
 		fieldIndex := checkedTextUint32(fieldIndexRaw)
 		frequency := checkedTextUint32(frequencyRaw)
 		if uint64(fieldIndex) != fieldIndexRaw || uint64(frequency) != frequencyRaw || frequency == 0 {
-			return textV2PositionValue{}, errMalformedTextStorage("text-v2 position field[%d] invalid index/frequency", i)
+			return errMalformedTextStorage("text-v2 position field[%d] invalid index/frequency", i)
 		}
 		if i > 0 && fieldIndex <= prevField {
-			return textV2PositionValue{}, errMalformedTextStorage("text-v2 position fields not strictly increasing")
+			return errMalformedTextStorage("text-v2 position fields not strictly increasing")
 		}
 		if uint32(len(positions)) != frequency {
-			return textV2PositionValue{}, errMalformedTextStorage("text-v2 position field[%d] position count %d does not match frequency %d", i, len(positions), frequency)
+			return errMalformedTextStorage("text-v2 position field[%d] position count %d does not match frequency %d", i, len(positions), frequency)
 		}
 		if len(offsets) != 0 && len(offsets) != len(positions) {
-			return textV2PositionValue{}, errMalformedTextStorage("text-v2 position field[%d] offsets/positions length mismatch", i)
+			return errMalformedTextStorage("text-v2 position field[%d] offsets/positions length mismatch", i)
 		}
 		for j := 1; j < len(positions); j++ {
 			if positions[j] <= positions[j-1] {
-				return textV2PositionValue{}, errMalformedTextStorage("text-v2 position field[%d] positions not strictly increasing", i)
+				return errMalformedTextStorage("text-v2 position field[%d] positions not strictly increasing", i)
 			}
 		}
-		value.Fields = append(value.Fields, textV2PositionFieldValue{FieldIndex: fieldIndex, Frequency: frequency, Positions: positions, Offsets: offsets})
+		fields = append(fields, textV2PositionFieldValue{FieldIndex: fieldIndex, Frequency: frequency, Positions: positions, Offsets: offsets})
 		prevField = fieldIndex
 	}
 	if cur.remaining() != 0 {
-		return textV2PositionValue{}, errMalformedTextStorage("text-v2 position trailing bytes")
+		return errMalformedTextStorage("text-v2 position trailing bytes")
 	}
-	return value, nil
+	// When posScratch is reused across multiple fields, re-slice after all
+	// appends so any backing-array growth cannot leave earlier fields pointing
+	// to stale slices.
+	if valueVersion != textV2PositionValueVersionV1 && posScratch != nil && len(fields) > 1 {
+		off := 0
+		base := *posScratch
+		for i := range fields {
+			n := len(fields[i].Positions)
+			fields[i].Positions = base[off : off+n : off+n]
+			off += n
+		}
+	}
+	dst.FormatVersion = uint32(formatVersion)
+	dst.Ordinal = ordinal
+	dst.Generation = generation
+	dst.Term = term
+	dst.Fields = fields
+	return nil
 }
 
 func deleteTextV2PositionEntriesForDocument(table memtable.Table, def TextIndexDefinition, ordinal uint64, state textDocumentStateValue) int {
@@ -952,37 +995,51 @@ func appendTextV2PositionDeltas(dst []byte, values []uint32) []byte {
 }
 
 func (c *textCursor) readTextV2PositionDeltas() ([]uint32, error) {
-	count, err := c.readUvarint()
-	if err != nil {
+	var out []uint32
+	if err := c.readTextV2PositionDeltasInto(&out); err != nil {
 		return nil, err
 	}
-	if count > uint64(c.remaining()+1) {
-		return nil, errors.New("count too large")
+	return out, nil
+}
+
+func (c *textCursor) readTextV2PositionDeltasInto(dst *[]uint32) error {
+	count, err := c.readUvarint()
+	if err != nil {
+		return err
 	}
-	out := make([]uint32, 0, count)
+	if count > uint64(c.remaining()+1) {
+		return errors.New("count too large")
+	}
+	out := *dst
+	if cap(out)-len(out) < int(count) {
+		grown := make([]uint32, len(out), len(out)+int(count))
+		copy(grown, out)
+		out = grown
+	}
 	var prev uint32
 	for i := uint64(0); i < count; i++ {
 		delta, err := c.readUvarint()
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if delta > uint64(^uint32(0)) {
-			return nil, errors.New("uint32 overflow")
+			return errors.New("uint32 overflow")
 		}
 		var value uint32
 		if i == 0 {
 			value = uint32(delta)
 		} else {
 			if delta == 0 {
-				return nil, errors.New("non-increasing position delta")
+				return errors.New("non-increasing position delta")
 			}
 			if delta > uint64(^uint32(0)-prev) {
-				return nil, errors.New("uint32 overflow")
+				return errors.New("uint32 overflow")
 			}
 			value = prev + uint32(delta)
 		}
 		out = append(out, value)
 		prev = value
 	}
-	return out, nil
+	*dst = out
+	return nil
 }
