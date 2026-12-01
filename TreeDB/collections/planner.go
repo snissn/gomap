@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/bits"
 	"runtime"
 	"sort"
 	"strconv"
@@ -2630,9 +2631,13 @@ func orderedJSONRootIndexStateForDocumentFastPath(document []byte, runtimes []in
 	if len(runtimes) == 0 {
 		return nil, true, nil
 	}
+	hasNested := false
 	for _, runtime := range runtimes {
-		if len(runtime.path) != 1 {
+		if len(runtime.path) == 0 {
 			return nil, false, nil
+		}
+		if len(runtime.path) > 1 {
+			hasNested = true
 		}
 	}
 	var stackValues [8]jsonParserIndexValue
@@ -2662,18 +2667,104 @@ func orderedJSONRootIndexStateForDocumentFastPath(document []byte, runtimes []in
 			}
 			return nil
 		}); err != nil {
+			if hasNested {
+				return nil, false, nil
+			}
 			return nil, true, fmt.Errorf("collections: index extraction requires JSON document: %w", err)
 		}
 	} else if err != nil {
 		return nil, true, err
 	}
+	if hasNested {
+		if err := resolveNestedJSONIndexValues(runtimes, values); err != nil {
+			// Fall back to encoding/json if jsonparser.ObjectEach rejects
+			// nested escapes (e.g. unpaired UTF-16 surrogates in sibling keys)
+			// that encoding/json accepts via U+FFFD replacement.
+			return nil, false, nil
+		}
+	}
+	bufMark := len(encoder.buf)
+	refMark := len(encoder.valueRefs)
+	stateMark := len(encoder.states)
 	state := encoder.appendState(len(runtimes))
 	for runtimeIdx, runtime := range runtimes {
 		if err := appendJSONParserIndexValueToState(state, runtimeIdx, runtime, values[runtimeIdx], opts, encoder); err != nil {
+			if hasNested {
+				encoder.buf = encoder.buf[:bufMark]
+				encoder.valueRefs = encoder.valueRefs[:refMark]
+				encoder.states = encoder.states[:stateMark]
+				return nil, false, nil
+			}
 			return nil, true, err
 		}
 	}
 	return state, true, nil
+}
+
+func resolveNestedJSONIndexValues(runtimes []indexRuntime, values []jsonParserIndexValue) error {
+	var doneMask uint64
+	for runtimeIdx, runtime := range runtimes {
+		if len(runtime.path) <= 1 {
+			continue
+		}
+		if runtimeIdx < 64 && (doneMask&(1<<uint(runtimeIdx))) != 0 {
+			continue
+		}
+		parent := values[runtimeIdx]
+		if parent.valueType != jsonparser.Object {
+			values[runtimeIdx] = jsonParserIndexValue{}
+			continue
+		}
+		if len(runtime.path) == 2 && runtimeIdx < 64 {
+			rootKey := runtime.path[0]
+			var groupMask uint64
+			for j := runtimeIdx; j < len(runtimes) && j < 64; j++ {
+				if len(runtimes[j].path) == 2 && runtimes[j].path[0] == rootKey {
+					groupMask |= 1 << uint(j)
+					values[j] = jsonParserIndexValue{}
+				}
+			}
+			doneMask |= groupMask
+			if err := jsonparser.ObjectEach(parent.raw, func(key, value []byte, dataType jsonparser.ValueType, _ int) error {
+				for m := groupMask; m != 0; {
+					j := bits.TrailingZeros64(m)
+					m &= m - 1
+					if len(key) == len(runtimes[j].path[1]) && string(key) == runtimes[j].path[1] {
+						values[j] = jsonParserIndexValue{
+							raw:       value,
+							valueType: dataType,
+						}
+					}
+				}
+				return nil
+			}); err != nil {
+				return fmt.Errorf("collections: index extraction requires JSON document: %w", err)
+			}
+			continue
+		}
+		cur := parent
+		for _, segment := range runtime.path[1:] {
+			if cur.valueType != jsonparser.Object {
+				cur = jsonParserIndexValue{}
+				break
+			}
+			var found jsonParserIndexValue
+			if err := jsonparser.ObjectEach(cur.raw, func(key, value []byte, dataType jsonparser.ValueType, _ int) error {
+				if len(key) == len(segment) && string(key) == segment {
+					found = jsonParserIndexValue{
+						raw:       value,
+						valueType: dataType,
+					}
+				}
+				return nil
+			}); err != nil {
+				return fmt.Errorf("collections: index extraction requires JSON document: %w", err)
+			}
+			cur = found
+		}
+		values[runtimeIdx] = cur
+	}
+	return nil
 }
 
 const maxFastJSONNestingDepth = 64

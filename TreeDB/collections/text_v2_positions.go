@@ -8,6 +8,7 @@ import (
 	"io"
 	"math"
 	"sort"
+	"sync"
 
 	backenddb "github.com/snissn/gomap/TreeDB/db"
 	"github.com/snissn/gomap/TreeDB/internal/memtable"
@@ -302,6 +303,57 @@ type encodedTextV2DocumentPositions struct {
 	entries []encodedTextV2PositionEntry
 }
 
+const (
+	textV2PositionScratchMaxMapEntries = 8192
+	textV2PositionScratchMaxSliceCap   = 16384
+)
+
+type textV2PositionEncodeScratch struct {
+	fieldIndices []int
+	byTerm       map[string][]textV2PositionFieldValue
+	singleSlab   []textV2PositionFieldValue
+	terms        []string
+}
+
+var textV2PositionEncodeScratchPool = sync.Pool{
+	New: func() any {
+		return &textV2PositionEncodeScratch{}
+	},
+}
+
+func getTextV2PositionEncodeScratch() *textV2PositionEncodeScratch {
+	return textV2PositionEncodeScratchPool.Get().(*textV2PositionEncodeScratch)
+}
+
+func putTextV2PositionEncodeScratch(s *textV2PositionEncodeScratch) {
+	if s == nil {
+		return
+	}
+	if len(s.byTerm) > textV2PositionScratchMaxMapEntries {
+		s.byTerm = nil
+	} else if s.byTerm != nil {
+		clear(s.byTerm)
+	}
+	if cap(s.singleSlab) > textV2PositionScratchMaxSliceCap {
+		s.singleSlab = nil
+	} else if len(s.singleSlab) > 0 {
+		clear(s.singleSlab)
+		s.singleSlab = s.singleSlab[:0]
+	}
+	if cap(s.terms) > textV2PositionScratchMaxSliceCap {
+		s.terms = nil
+	} else if len(s.terms) > 0 {
+		clear(s.terms)
+		s.terms = s.terms[:0]
+	}
+	if cap(s.fieldIndices) > 256 {
+		s.fieldIndices = nil
+	} else {
+		s.fieldIndices = s.fieldIndices[:0]
+	}
+	textV2PositionEncodeScratchPool.Put(s)
+}
+
 func encodeTextV2PositionEntriesForDocument(def TextIndexDefinition, ordinal, generation uint64, analysis textAnalyzedDocument) (encodedTextV2DocumentPositions, error) {
 	if !def.StorePositions {
 		return encodedTextV2DocumentPositions{}, nil
@@ -309,12 +361,20 @@ func encodeTextV2PositionEntriesForDocument(def TextIndexDefinition, ordinal, ge
 	if ordinal == 0 || generation == 0 {
 		return encodedTextV2DocumentPositions{}, errMalformedTextStorage("text-v2 position document ordinal/generation cannot be zero")
 	}
+	scratch := getTextV2PositionEncodeScratch()
+	defer putTextV2PositionEncodeScratch(scratch)
+
 	maxFieldTerms := 0
 	totalTermFields := 0
 	nonEmptyFields := 0
 	singleFieldIdx := -1
 	singleFieldDefIdx := -1
-	fieldIndices := make([]int, len(analysis.Fields))
+	if cap(scratch.fieldIndices) < len(analysis.Fields) {
+		scratch.fieldIndices = make([]int, len(analysis.Fields))
+	} else {
+		scratch.fieldIndices = scratch.fieldIndices[:len(analysis.Fields)]
+	}
+	fieldIndices := scratch.fieldIndices
 	for i, field := range analysis.Fields {
 		fieldIndex := textV2FieldIndex(def, field.Field)
 		if fieldIndex < 0 {
@@ -337,19 +397,25 @@ func encodeTextV2PositionEntriesForDocument(def TextIndexDefinition, ordinal, ge
 
 	if nonEmptyFields == 1 {
 		field := analysis.Fields[singleFieldIdx]
-		terms := make([]string, 0, len(field.Terms))
+		terms := scratch.terms[:0]
+		if cap(terms) < len(field.Terms) {
+			terms = make([]string, 0, len(field.Terms))
+		}
 		for termName, term := range field.Terms {
 			if term == nil || term.Frequency == 0 {
 				continue
 			}
 			if uint32(len(term.Positions)) != term.Frequency {
+				scratch.terms = terms
 				return encodedTextV2DocumentPositions{}, errMalformedTextStorage("text-v2 position term %q field %q positions=%d frequency=%d", termName, field.Field, len(term.Positions), term.Frequency)
 			}
 			if def.StoreOffsets && uint32(len(term.Offsets)) != term.Frequency {
+				scratch.terms = terms
 				return encodedTextV2DocumentPositions{}, errMalformedTextStorage("text-v2 position term %q field %q offsets=%d frequency=%d", termName, field.Field, len(term.Offsets), term.Frequency)
 			}
 			terms = append(terms, termName)
 		}
+		scratch.terms = terms
 		if len(terms) == 0 {
 			return encodedTextV2DocumentPositions{}, nil
 		}
@@ -394,8 +460,17 @@ func encodeTextV2PositionEntriesForDocument(def TextIndexDefinition, ordinal, ge
 		return encodedTextV2DocumentPositions{slab: slab, entries: entries}, nil
 	}
 
-	byTerm := make(map[string][]textV2PositionFieldValue, maxFieldTerms)
-	singleSlab := make([]textV2PositionFieldValue, totalTermFields)
+	byTerm := scratch.byTerm
+	if byTerm == nil {
+		byTerm = make(map[string][]textV2PositionFieldValue, maxFieldTerms)
+		scratch.byTerm = byTerm
+	}
+	if cap(scratch.singleSlab) < totalTermFields {
+		scratch.singleSlab = make([]textV2PositionFieldValue, totalTermFields)
+	} else {
+		scratch.singleSlab = scratch.singleSlab[:totalTermFields]
+	}
+	singleSlab := scratch.singleSlab
 	slabUsed := 0
 	for i, field := range analysis.Fields {
 		if len(field.Terms) == 0 {
@@ -433,10 +508,14 @@ func encodeTextV2PositionEntriesForDocument(def TextIndexDefinition, ordinal, ge
 	if len(byTerm) == 0 {
 		return encodedTextV2DocumentPositions{}, nil
 	}
-	terms := make([]string, 0, len(byTerm))
+	terms := scratch.terms[:0]
+	if cap(terms) < len(byTerm) {
+		terms = make([]string, 0, len(byTerm))
+	}
 	for termName := range byTerm {
 		terms = append(terms, termName)
 	}
+	scratch.terms = terms
 	sort.Strings(terms)
 	slab := make([]byte, 0, len(terms)*48)
 	entries := make([]encodedTextV2PositionEntry, 0, len(terms))

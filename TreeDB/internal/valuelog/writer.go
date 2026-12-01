@@ -35,6 +35,12 @@ const headerWithoutCRC = HeaderSize - 4
 // (e.g. sharded cached mode under state-sync restore).
 const defaultBufferSize = 4 << 20
 
+// minAppendBufCap is the initial capacity allocated for a writer's appendBuf
+// when buffering small writes. It grows geometrically up to appendMax (default
+// defaultBufferSize) as buffered bytes accumulate, avoiding eager 4 MiB
+// allocations for lightly-written shards or small databases.
+const minAppendBufCap = 64 << 10
+
 const (
 	// Retain up to one normal writer buffer of scratch across explicit flush-style
 	// boundaries, but trim larger transient spikes back down once the writer cools.
@@ -49,6 +55,7 @@ const (
 
 var syncDirFn = syncDir
 var writerAppendBufPool = make(chan []byte, writerAppendBufPoolEntries)
+var writerSmallAppendBufPool = make(chan []byte, writerAppendBufPoolEntries)
 
 func openLogFile(path string) (*os.File, bool, error) {
 	// Stable-resource publication retains this exact descriptor for both
@@ -413,6 +420,20 @@ func getWriterAppendBuf(capacity int) []byte {
 		if HotPathStatsCompiledIn {
 			writerAppendBufMissesTotal.Add(1)
 		}
+	} else if capacity == minAppendBufCap {
+		select {
+		case buf := <-writerSmallAppendBufPool:
+			if cap(buf) >= capacity {
+				if HotPathStatsCompiledIn {
+					writerAppendBufHitsTotal.Add(1)
+				}
+				return buf[:0]
+			}
+		default:
+		}
+		if HotPathStatsCompiledIn {
+			writerAppendBufMissesTotal.Add(1)
+		}
 	}
 	if HotPathStatsCompiledIn {
 		writerAppendBufAllocCallsTotal.Add(1)
@@ -424,6 +445,13 @@ func getWriterAppendBuf(capacity int) []byte {
 func putWriterAppendBuf(buf []byte) {
 	c := cap(buf)
 	if c == 0 {
+		return
+	}
+	if c == minAppendBufCap {
+		select {
+		case writerSmallAppendBufPool <- buf[:0]:
+		default:
+		}
 		return
 	}
 	if c != defaultBufferSize {
@@ -447,6 +475,29 @@ func putWriterAppendBuf(buf []byte) {
 			writerAppendBufDroppedBytesTotal.Add(uint64(c))
 		}
 	}
+}
+
+func (w *Writer) nextAppendBufCap(needed, max int) int {
+	if needed <= 0 {
+		return 0
+	}
+	if max <= 0 {
+		max = defaultBufferSize
+	}
+	if needed >= max {
+		return max
+	}
+	target := cap(w.appendBuf)
+	if target < minAppendBufCap {
+		target = minAppendBufCap
+	}
+	for target < needed && target < max {
+		target *= 4
+	}
+	if target > max {
+		target = max
+	}
+	return target
 }
 
 func (w *Writer) releaseAppendBuf() {
@@ -516,8 +567,8 @@ func (w *Writer) writeBytes(buf []byte) error {
 			return w.writeAllToFile(buf)
 		}
 	}
-	if cap(w.appendBuf) < max {
-		w.ensureAppendBufCap(max)
+	if needed := len(w.appendBuf) + len(buf); cap(w.appendBuf) < needed {
+		w.ensureAppendBufCap(w.nextAppendBufCap(needed, max))
 	}
 	w.appendBuf = append(w.appendBuf, buf...)
 	if len(w.appendBuf) >= max {
@@ -555,8 +606,12 @@ func (w *Writer) writeBytesBuffered(buf []byte) error {
 		if avail <= 0 {
 			continue
 		}
-		if cap(w.appendBuf) < max {
-			w.ensureAppendBufCap(max)
+		chunk := len(buf)
+		if chunk > avail {
+			chunk = avail
+		}
+		if needed := len(w.appendBuf) + chunk; cap(w.appendBuf) < needed {
+			w.ensureAppendBufCap(w.nextAppendBufCap(needed, max))
 		}
 		if len(buf) <= avail {
 			w.appendBuf = append(w.appendBuf, buf...)

@@ -470,3 +470,45 @@ func TestFramePreparerBlockCompressionSingleRecordAvoidsRawConcatScratch(t *test
 		t.Fatal("single-record block compression mutated source value")
 	}
 }
+
+func TestWriterLazyAppendBufGrowth(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "value-000001.log")
+
+	writer, err := NewWriter(path, page.ValueLogFileID(1))
+	if err != nil {
+		t.Fatalf("NewWriter: %v", err)
+	}
+	defer func() { _ = writer.Close() }()
+
+	small := bytes.Repeat([]byte("a"), 1024)
+	if err := writer.writeBytes(small); err != nil {
+		t.Fatalf("writeBytes(small): %v", err)
+	}
+	if got := cap(writer.appendBuf); got != minAppendBufCap {
+		t.Fatalf("cap(appendBuf) after 1KiB write = %d, want %d", got, minAppendBufCap)
+	}
+
+	// Accumulate > minAppendBufCap via buffered writes to verify progressive growth.
+	chunk := bytes.Repeat([]byte("b"), 40<<10)
+	for i := 0; i < 3; i++ {
+		if err := writer.writeBytesBuffered(chunk); err != nil {
+			t.Fatalf("writeBytesBuffered(%d): %v", i, err)
+		}
+	}
+	if got := cap(writer.appendBuf); got < len(small)+3*len(chunk) || got >= defaultBufferSize {
+		t.Fatalf("cap(appendBuf) after 121KiB buffered = %d, want in [%d, %d)", got, len(small)+3*len(chunk), defaultBufferSize)
+	}
+
+	if err := writer.Sync(); err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	want := append(append([]byte(nil), small...), bytes.Repeat(chunk, 3)...)
+	if !bytes.Equal(data, want) {
+		t.Fatalf("persisted bytes len=%d want=%d", len(data), len(want))
+	}
+}

@@ -154,6 +154,124 @@ func decodeStrictJSONObject(doc []byte, out *any) error {
 	return dec.Decode(out)
 }
 
+func TestScanStrictJSONNestedPathsParityAndErrors(t *testing.T) {
+	runtimes := mustCompileIndexRuntimes(t, []IndexDefinition{
+		{Name: "path", Field: "path", ValueType: IndexValueString},
+		{Name: "top_dir", Field: "meta.top_dir", ValueType: IndexValueString},
+		{Name: "sub_dir", Field: "meta.sub_dir", ValueType: IndexValueString},
+		{Name: "ext", Field: "meta.ext", ValueType: IndexValueString},
+		{Name: "lang", Field: "meta.lang", ValueType: IndexValueString},
+		{Name: "updated_at", Field: "meta.updated_at", ValueType: IndexValueInt64},
+		{Name: "deep", Field: "a.b.c", ValueType: IndexValueString},
+	})
+	opts := collectionOptions{documentFormat: DocumentFormatJSON}
+
+	validCases := []struct {
+		name string
+		doc  string
+	}{
+		{"all_nested_fields", `{"path":"internal/store/store.go","body":"func Open() {}","meta":{"top_dir":"internal","sub_dir":"store","ext":".go","lang":"go","updated_at":1700000000},"a":{"b":{"c":"leaf"}}}`},
+		{"missing_meta", `{"path":"README.md","body":"hello"}`},
+		{"null_meta", `{"path":"README.md","meta":null,"a":{"b":null}}`},
+		{"non_object_meta", `{"path":"README.md","meta":"not-an-object","a":{"b":[1,2,3]}}`},
+		{"duplicate_nested_keys_last_wins", `{"path":"x.go","meta":{"lang":"py","lang":"go","ext":".py","ext":".go","updated_at":1,"updated_at":2}}`},
+		{"duplicate_parent_object_last_wins", `{"path":"x.go","meta":{"lang":"py","ext":".py"},"meta":{"lang":"go"}}`},
+		{"escaped_nested_key", `{"path":"x.go","meta":{"la\u006eg":"go","ext":".go"}}`},
+		{"escaped_nested_value", `{"path":"x.go","meta":{"top_dir":"a\/b\"c","lang":"go"}}`},
+	}
+
+	for _, tc := range validCases {
+		t.Run("valid/"+tc.name, func(t *testing.T) {
+			var fastEnc indexEncodeArena
+			got, ok, err := orderedJSONRootIndexStateForDocumentFastPath([]byte(tc.doc), runtimes, opts, &fastEnc)
+			if !ok || err != nil {
+				t.Fatalf("fast path ok=%t err=%v", ok, err)
+			}
+			var refEnc indexEncodeArena
+			want, err := decodeReferenceJSONIndexState([]byte(tc.doc), runtimes, opts, &refEnc)
+			if err != nil {
+				t.Fatalf("reference decode failed: %v", err)
+			}
+			for i := range runtimes {
+				gv := got.valuesAt(i)
+				wv := want.valuesAt(i)
+				if len(gv) != len(wv) {
+					t.Fatalf("runtime[%d] (%s) len=%d want %d", i, runtimes[i].def.name, len(gv), len(wv))
+				}
+				for j := range gv {
+					if !bytes.Equal(gv[j], wv[j]) {
+						t.Fatalf("runtime[%d] (%s)[%d] got=%x want=%x", i, runtimes[i].def.name, j, gv[j], wv[j])
+					}
+				}
+			}
+		})
+	}
+
+	t.Run("unpaired_surrogate_sibling_key_falls_back_to_decoder", func(t *testing.T) {
+		for _, rawDoc := range []string{
+			`{"path":"x.go","meta":{"lang":"go","\ud800":"ignored"}}`,
+			`{"path":"x.go","meta":{"lang":"\ud800"}}`,
+		} {
+			doc := []byte(rawDoc)
+			var enc indexEncodeArena
+			got, err := orderedJSONIndexStateForDocumentWithArena(doc, runtimes, opts, &enc)
+			if err != nil {
+				t.Fatalf("orderedJSONIndexStateForDocumentWithArena(%s): %v", rawDoc, err)
+			}
+			var refEnc indexEncodeArena
+			want, err := decodeReferenceJSONIndexState(doc, runtimes, opts, &refEnc)
+			if err != nil {
+				t.Fatalf("reference decode(%s): %v", rawDoc, err)
+			}
+			for i := range runtimes {
+				gv := got.valuesAt(i)
+				wv := want.valuesAt(i)
+				if len(gv) != len(wv) {
+					t.Fatalf("doc %s runtime[%d] (%s) len=%d want %d", rawDoc, i, runtimes[i].def.name, len(gv), len(wv))
+				}
+				for j := range gv {
+					if !bytes.Equal(gv[j], wv[j]) {
+						t.Fatalf("doc %s runtime[%d] (%s)[%d] got=%x want=%x", rawDoc, i, runtimes[i].def.name, j, gv[j], wv[j])
+					}
+				}
+			}
+		}
+	})
+}
+
+func BenchmarkOrderedJSONNestedIndexStateFastPath(b *testing.B) {
+	defs := []IndexDefinition{
+		{Name: "path", Field: "path", ValueType: IndexValueString},
+		{Name: "top_dir", Field: "meta.top_dir", ValueType: IndexValueString},
+		{Name: "sub_dir", Field: "meta.sub_dir", ValueType: IndexValueString},
+		{Name: "ext", Field: "meta.ext", ValueType: IndexValueString},
+		{Name: "lang", Field: "meta.lang", ValueType: IndexValueString},
+		{Name: "updated_at", Field: "meta.updated_at", ValueType: IndexValueInt64},
+	}
+	runtimes := make([]indexRuntime, len(defs))
+	for i, def := range defs {
+		rt, err := singleIndexRuntime(def)
+		if err != nil {
+			b.Fatalf("singleIndexRuntime(%q): %v", def.Name, err)
+		}
+		runtimes[i] = rt
+	}
+	opts := collectionOptions{documentFormat: DocumentFormatJSON}
+	doc := []byte(fmt.Sprintf(`{"path":"internal/store/store.go","body":%q,"meta":{"top_dir":"internal","sub_dir":"store","ext":".go","lang":"go","updated_at":1700000000}}`, strings.Repeat("func Open() error { return nil }\n", 80)))
+	var enc indexEncodeArena
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		enc.buf = enc.buf[:0]
+		enc.valueRefs = enc.valueRefs[:0]
+		enc.states = enc.states[:0]
+		_, ok, err := orderedJSONRootIndexStateForDocumentFastPath(doc, runtimes, opts, &enc)
+		if !ok || err != nil {
+			b.Fatalf("fast path ok=%t err=%v", ok, err)
+		}
+	}
+}
+
 func TestParallelPlanIndexStateAndEmitIndexStateRunParity(t *testing.T) {
 	for _, format := range []DocumentFormat{DocumentFormatJSON, DocumentFormatBSON} {
 		t.Run(string(format), func(t *testing.T) {
