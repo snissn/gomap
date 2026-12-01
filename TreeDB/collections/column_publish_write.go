@@ -46,6 +46,7 @@ type columnWritePublishInput struct {
 	sourceImportV2       *sourceImportPublicationV2
 	preparedInsert       bool
 	preparedTypedBatch   *typedColumnAdapterPreparedBatch
+	preparedTypedImage   *preparedTypedColumnPartImage
 	metadataOnly         bool
 	candidateAdmission   *typedGraphFoldAssetAdmission
 	selectStableResource func(rootpublication.StableResourceSelector) (*rootpublication.StableResourceSet, error)
@@ -1944,7 +1945,9 @@ func (context columnPhysicalAssetBuildContext) prepareRows(prepared ColumnPublis
 			var build typedColumnPartImageBuildResult
 			var err error
 			if context.typedColumnOptionsValidator == nil {
-				if input.preparedTypedBatch != nil {
+				if input.preparedTypedImage != nil {
+					build, err = input.preparedTypedImage.finalize(typedPartID)
+				} else if input.preparedTypedBatch != nil {
 					build, err = buildTypedColumnPartImageFromPreparedBatchWithCodec(input.preparedTypedBatch, typedPartID, context.codec)
 				} else if typedSource == nil {
 					build, err = buildTypedColumnPartImageForDeclaredRowsWithCodec(hookInput.ColumnStore, generation, typedPartID, rows, context.codec)
@@ -1968,7 +1971,11 @@ func (context columnPhysicalAssetBuildContext) prepareRows(prepared ColumnPublis
 					preparedBatch, err = prepareTypedColumnPartBatchFromSourceWithOptionsValidator(hookInput.ColumnStore, typedPartID, source, context.typedColumnOptionsValidator)
 				}
 				if err == nil {
-					build, err = buildTypedColumnPartImageFromPreparedBatchWithCodec(preparedBatch, typedPartID, codec)
+					if input.preparedTypedImage != nil && preparedBatch == input.preparedTypedBatch {
+						build, err = input.preparedTypedImage.finalize(typedPartID)
+					} else {
+						build, err = buildTypedColumnPartImageFromPreparedBatchWithCodec(preparedBatch, typedPartID, codec)
+					}
 				}
 			}
 			done <- typedColumnPrepareResult{

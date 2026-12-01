@@ -131,6 +131,102 @@ func BuildColumnPartImage(part *ColumnPart, opts ColumnPartImageOptions) (Column
 	return builder.build()
 }
 
+// PreparedColumnPartImage holds pre-encoded ColumnPartImage sections whose
+// heavy payloads (dictionaries, column granules, marks, stats, pruning) are
+// independent of the final commit-assigned PartID. Calling Finalize(partID)
+// re-encodes only the small PartID-bearing metadata sections (Descriptor,
+// RowLocators, Manifest, LayoutContract) and emits a byte-for-byte identical
+// ColumnPartImage to BuildColumnPartImage built directly with partID.
+type PreparedColumnPartImage struct {
+	builder columnPartImageBuilder
+}
+
+func PrepareColumnPartImage(part *ColumnPart, opts ColumnPartImageOptions) (*PreparedColumnPartImage, error) {
+	if part == nil {
+		return nil, fmt.Errorf("typedcolumn: nil part")
+	}
+	sectionAlignment, err := columnPartImageAlignment(opts.SectionAlignment)
+	if err != nil {
+		return nil, err
+	}
+	builder := columnPartImageBuilder{part: part, opts: opts, sectionAlignment: sectionAlignment}
+	if err := builder.encodeSections(); err != nil {
+		return nil, err
+	}
+	return &PreparedColumnPartImage{builder: builder}, nil
+}
+
+func (p *PreparedColumnPartImage) EstimatedBytes() int64 {
+	if p == nil {
+		return 0
+	}
+	var total int64
+	for i := range p.builder.sections {
+		total += int64(p.builder.sections[i].payloadLen())
+	}
+	return total
+}
+
+func (p *PreparedColumnPartImage) Finalize(partID uint64) (ColumnPartImage, error) {
+	if p == nil || p.builder.part == nil {
+		return ColumnPartImage{}, fmt.Errorf("typedcolumn: nil prepared part image")
+	}
+	b := &p.builder
+	if b.part.Descriptor.PartID != partID {
+		b.part.Descriptor.PartID = partID
+		for k, loc := range b.part.Locators {
+			loc.PartID = partID
+			b.part.Locators[k] = loc
+		}
+		if !b.part.ColumnStats.Empty() {
+			b.part.ColumnStats.PartID = partID
+			for name, st := range b.part.ColumnStats.Int64 {
+				st.Envelope.PartID = partID
+				b.part.ColumnStats.Int64[name] = st
+			}
+		}
+		if !b.part.PruningMetadata.Empty() {
+			b.part.PruningMetadata.PartID = partID
+			for name, pr := range b.part.PruningMetadata.Int64 {
+				pr.Envelope.PartID = partID
+				b.part.PruningMetadata.Int64[name] = pr
+			}
+		}
+		newTmp := func() columnPartImageBuilder {
+			return columnPartImageBuilder{part: b.part, opts: b.opts, sectionAlignment: b.sectionAlignment, encoderCapacity: b.encoderCapacity}
+		}
+		for i := range b.sections {
+			switch b.sections[i].section.Kind {
+			case ColumnPartImageSectionDescriptor:
+				tmp := newTmp()
+				if err := tmp.addDescriptorSection(); err != nil {
+					return ColumnPartImage{}, err
+				}
+				b.sections[i] = tmp.sections[0]
+			case ColumnPartImageSectionRowLocators:
+				tmp := newTmp()
+				if err := tmp.addRowLocatorsSection(); err != nil {
+					return ColumnPartImage{}, err
+				}
+				b.sections[i] = tmp.sections[0]
+			case ColumnPartImageSectionColumnStats:
+				tmp := newTmp()
+				if err := tmp.addColumnStatsSection(); err != nil {
+					return ColumnPartImage{}, err
+				}
+				b.sections[i] = tmp.sections[0]
+			case ColumnPartImageSectionPruningMetadata:
+				tmp := newTmp()
+				if err := tmp.addPruningMetadataSection(); err != nil {
+					return ColumnPartImage{}, err
+				}
+				b.sections[i] = tmp.sections[0]
+			}
+		}
+	}
+	return b.assemble()
+}
+
 func (p *ColumnPart) WithImagePayloads(image ColumnPartImage) (*ColumnPart, error) {
 	if p == nil {
 		return nil, fmt.Errorf("typedcolumn: nil part")
@@ -409,38 +505,48 @@ func (b *columnPartImageBuilder) newEncoder() columnPartImageEncoder {
 	return columnPartImageEncoder{buf: make([]byte, 0, b.encoderCapacity)}
 }
 
-func (b *columnPartImageBuilder) build() (ColumnPartImage, error) {
+func (b *columnPartImageBuilder) encodeSections() error {
 	if err := b.addDescriptorSection(); err != nil {
-		return ColumnPartImage{}, err
+		return err
 	}
 	if err := b.addSortKeyMetadataSection(); err != nil {
-		return ColumnPartImage{}, err
+		return err
 	}
 	if err := b.addSortKeyMarksSection(); err != nil {
-		return ColumnPartImage{}, err
+		return err
 	}
 	if err := b.addRowLocatorsSection(); err != nil {
-		return ColumnPartImage{}, err
+		return err
 	}
 	if err := b.addAggregateMetadataSections(); err != nil {
-		return ColumnPartImage{}, err
+		return err
 	}
 	if err := b.addColumnStatsSection(); err != nil {
-		return ColumnPartImage{}, err
+		return err
 	}
 	if err := b.addPruningMetadataSection(); err != nil {
-		return ColumnPartImage{}, err
+		return err
 	}
 	if err := b.addDictionarySection(); err != nil {
-		return ColumnPartImage{}, err
+		return err
 	}
 	if err := b.addColumnDataSections(); err != nil {
-		return ColumnPartImage{}, err
+		return err
 	}
 	if err := b.addLayoutContractSection(); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (b *columnPartImageBuilder) build() (ColumnPartImage, error) {
+	if err := b.encodeSections(); err != nil {
 		return ColumnPartImage{}, err
 	}
+	return b.assemble()
+}
 
+func (b *columnPartImageBuilder) assemble() (ColumnPartImage, error) {
 	sections, manifest, err := b.layoutManifestAndSections()
 	if err != nil {
 		return ColumnPartImage{}, err

@@ -14712,6 +14712,12 @@ func (c *Collection) insertBatchNoIndex(
 					}
 					return nil
 				}(),
+				preparedTypedImage: func() *preparedTypedColumnPartImage {
+					if execOpts.prepared != nil {
+						return execOpts.prepared.preparedTypedImage
+					}
+					return nil
+				}(),
 				meta:              c.currentMeta(),
 				catalog:           catalog,
 				baseCommitSeq:     baseCommitSeq,

@@ -64,6 +64,7 @@ type PreparedInsertBatch struct {
 	entries            []noIndexBatchEntry
 	retained           columnRetainedPayloadStorageDocuments
 	typedBatch         *typedColumnAdapterPreparedBatch
+	preparedTypedImage *preparedTypedColumnPartImage
 	walPayload         []byte
 	walDurability      backenddb.DurabilityMode
 	prepareElapsed     time.Duration
@@ -515,6 +516,16 @@ func (c *Collection) PrepareInsertBatchOwned(ids, documents [][]byte, maxOwnedBy
 			return nil, fmt.Errorf("%w: ZSTD typed granules are outside prepared insert eligibility", ErrPreparedInsertIneligible)
 		}
 	}
+	var preparedTypedImage *preparedTypedColumnPartImage
+	if typedBatch != nil {
+		preparedTypedImage, err = prepareTypedColumnPartImageFromPreparedBatch(typedBatch)
+		if err != nil {
+			if retained.semanticStreamBlocks != nil {
+				resetCollectionRunTable(retained.semanticStreamBlocks)
+			}
+			return nil, err
+		}
+	}
 	// Charge backing capacities, including the semantic block arena. The caller
 	// controls the size of the one batch admitted to this preparation path.
 	ownedBytes := saturatingAddNonNegativeInt64(ownedBeforeTyped, preparedTypedBatchBackingBytes(typedBatch))
@@ -561,6 +572,14 @@ func (c *Collection) PrepareInsertBatchOwned(ids, documents [][]byte, maxOwnedBy
 			walDurability = walRes.durability
 		}
 	}
+	if imgBytes := preparedTypedImage.estimatedBytes(); imgBytes > 0 {
+		candidateOwned := saturatingAddNonNegativeInt64(ownedBytes, imgBytes)
+		if candidateOwned <= maxOwnedBytes && commitBudget.total <= maxOwnedBytes-candidateOwned {
+			ownedBytes = candidateOwned
+		} else {
+			preparedTypedImage = nil
+		}
+	}
 	if ownedBytes > maxOwnedBytes || commitBudget.total > maxOwnedBytes-ownedBytes {
 		if retained.semanticStreamBlocks != nil {
 			resetCollectionRunTable(retained.semanticStreamBlocks)
@@ -568,7 +587,7 @@ func (c *Collection) PrepareInsertBatchOwned(ids, documents [][]byte, maxOwnedBy
 		return nil, fmt.Errorf("%w: prepared bytes %d plus commit reserve %d exceed %d", ErrPreparedInsertResourceLimit, ownedBytes, commitBudget.total, maxOwnedBytes)
 	}
 	return &PreparedInsertBatch{collection: c, meta: preparedInsertSchemaMeta(meta), ids: ids, documents: documents,
-		entries: entries, retained: retained, typedBatch: typedBatch, walPayload: walPayload, walDurability: walDurability,
+		entries: entries, retained: retained, typedBatch: typedBatch, preparedTypedImage: preparedTypedImage, walPayload: walPayload, walDurability: walDurability,
 		prepareElapsed: time.Since(start), ownedBytes: ownedBytes, commitReserve: commitBudget.total,
 		materializeReserve: commitBudget.materialization}, nil
 }
@@ -645,7 +664,7 @@ func (p *PreparedInsertBatch) release() {
 	if p.retained.semanticStreamBlocks != nil {
 		resetCollectionRunTable(p.retained.semanticStreamBlocks)
 	}
-	p.ids, p.documents, p.entries, p.retained, p.typedBatch, p.walPayload = nil, nil, nil, columnRetainedPayloadStorageDocuments{}, nil, nil
+	p.ids, p.documents, p.entries, p.retained, p.typedBatch, p.preparedTypedImage, p.walPayload = nil, nil, nil, columnRetainedPayloadStorageDocuments{}, nil, nil, nil
 	p.meta = CollectionMeta{}
 	p.collection = nil
 }
