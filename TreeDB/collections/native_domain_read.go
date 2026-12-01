@@ -46,6 +46,25 @@ func nativeDomainRecordEntry(row memtable.COWRecord) node.LeafEntry {
 	return node.LeafEntry{Key: nativeBorrowedStringBytes(row.Key), Value: nativeBorrowedStringBytes(row.Value), ValuePtr: row.Ptr, Flags: row.Flags, Revision: row.Revision}
 }
 
+// nativeParHasMemoryLayers reports whether this domain has any in-memory
+// delta layers (pending, captured, or pending typed deltas) that must be
+// merged with the physical base root.
+func (d *nativeDomainState) nativeParHasMemoryLayers() bool {
+	if d == nil {
+		return true
+	}
+	if d.pending != nil && d.pending.Len() > 0 {
+		return true
+	}
+	if d.captured != nil {
+		return true
+	}
+	if d.typed != nil {
+		return true
+	}
+	return false
+}
+
 // seekMemoryGE resolves the smallest key in [start, end) across newest-first
 // in-memory layers (pending, then captured newest-to-oldest). Equal-key
 // candidates preserve the newest layer's entry, including tombstones.
