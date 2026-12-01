@@ -18,9 +18,12 @@ import (
 
 var ErrPreparedInsertIneligible = errors.New("collections: prepared insert ineligible")
 
-// ErrPreparedInsertResourceLimit identifies a size or structural limit. It is
-// distinct from ineligibility so callers cannot accidentally retry a rejected
-// batch through ordinary InsertBatch.
+// ErrPreparedInsertResourceLimit identifies a size, structural, or admission
+// precondition limit (including pending buffered collection writes that must
+// drain before a prepared commit). It is distinct from ineligibility so callers
+// cannot accidentally retry a rejected batch through ordinary InsertBatch; when
+// returned due to buffered writes, callers must drain buffered writes and
+// prepare again rather than shrinking the batch.
 var ErrPreparedInsertResourceLimit = errors.New("collections: prepared insert resource limit")
 
 const preparedInsertMaxRows = 16 << 10
