@@ -1,9 +1,13 @@
 package typedcolumn
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/crc32"
+	"io"
+	"math"
 	"runtime"
 	"sort"
 	"sync"
@@ -11,9 +15,10 @@ import (
 )
 
 const (
-	queryReadyGlobalDictMagic   = uint32(0x44475251) // "QRGD", little-endian.
-	queryReadyGlobalDictVersion = uint16(1)
-	queryReadyGlobalDictHeader  = 16
+	queryReadyGlobalDictMagic         = uint32(0x44475251) // "QRGD", little-endian.
+	queryReadyGlobalDictVersion       = uint16(1)
+	queryReadyGlobalDictHeader        = 16
+	queryReadyGlobalDictFlagLexSorted = uint16(1 << 0)
 )
 
 var errQueryReadyGlobalDictSkipSparse = errors.New("typedcolumn: skip sparse global dictionary")
@@ -23,6 +28,7 @@ type queryReadyPersistedGlobalDictView struct {
 	emptyGlobal int
 	numValues   int
 	numParts    int
+	lexSorted   bool
 	strings     []byte
 	strEndOffs  []byte // numValues * 4 bytes (uint32 cumulative end offsets)
 	partOffs    []byte // (numParts+1) * 4 bytes (uint32 remap offsets)
@@ -42,8 +48,37 @@ func (v *queryReadyPersistedGlobalDictView) valueAt(code int) string {
 }
 
 func (v *queryReadyPersistedGlobalDictView) findValue(target string) (int, bool) {
-	// Persisted global values are not necessarily lexicographically sorted when
-	// sharded; scan directly (only used by predicate columns or rare lookups).
+	if v.lexSorted {
+		lo, hi := 0, v.numValues
+		for lo < hi {
+			mid := int(uint(lo+hi) >> 1)
+			start := 0
+			if mid > 0 {
+				start = int(binary.LittleEndian.Uint32(v.strEndOffs[(mid-1)*4 : mid*4]))
+			}
+			end := int(binary.LittleEndian.Uint32(v.strEndOffs[mid*4 : (mid+1)*4]))
+			if end < start || end > len(v.strings) {
+				return 0, false
+			}
+			if string(v.strings[start:end]) < target {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		if lo < v.numValues {
+			start := 0
+			if lo > 0 {
+				start = int(binary.LittleEndian.Uint32(v.strEndOffs[(lo-1)*4 : lo*4]))
+			}
+			end := int(binary.LittleEndian.Uint32(v.strEndOffs[lo*4 : (lo+1)*4]))
+			if start <= end && end <= len(v.strings) && end-start == len(target) && string(v.strings[start:end]) == target {
+				return lo, true
+			}
+		}
+		return 0, false
+	}
+	// Legacy unsorted QRGD (flags == 0) fallback: linear scan.
 	prev := 0
 	for i := 0; i < v.numValues; i++ {
 		end := int(binary.LittleEndian.Uint32(v.strEndOffs[i*4 : i*4+4]))
@@ -55,12 +90,623 @@ func (v *queryReadyPersistedGlobalDictView) findValue(target string) (int, bool)
 	return 0, false
 }
 
+type partDictCursor struct {
+	buf      []byte
+	offs     []uint32 // offset of [u32 len][bytes] in buf for each sorted entry
+	codes    []int32  // nil when dense and originally sorted (localCode == idx)
+	remapLen int
+}
+
+func (c *partDictCursor) entryBytes(idx int) []byte {
+	off := c.offs[idx]
+	n := binary.LittleEndian.Uint32(c.buf[off : off+4])
+	return c.buf[off+4 : off+4+n]
+}
+
+func (c *partDictCursor) localCode(idx int) int32 {
+	if c.codes == nil {
+		return int32(idx)
+	}
+	return c.codes[idx]
+}
+
+func (c *partDictCursor) memoryBytes() int64 {
+	return int64(len(c.buf)) + int64(len(c.offs))*4 + int64(len(c.codes))*4
+}
+
+type partDictCursorSorter struct {
+	c *partDictCursor
+}
+
+func (s partDictCursorSorter) Len() int { return len(s.c.offs) }
+func (s partDictCursorSorter) Less(i, j int) bool {
+	cmp := bytes.Compare(s.c.entryBytes(i), s.c.entryBytes(j))
+	if cmp != 0 {
+		return cmp < 0
+	}
+	return s.c.codes[i] < s.c.codes[j]
+}
+func (s partDictCursorSorter) Swap(i, j int) {
+	s.c.offs[i], s.c.offs[j] = s.c.offs[j], s.c.offs[i]
+	s.c.codes[i], s.c.codes[j] = s.c.codes[j], s.c.codes[i]
+}
+
+func decodeDictionarySectionPayloadInto(section ColumnPartImageSection, payload []byte, scratch []byte) ([]byte, []byte, error) {
+	switch section.Encoding {
+	case 0, EncodingDictionaryDense:
+	default:
+		return nil, scratch, fmt.Errorf("typedcolumn: dictionaries encoding=%s is unsupported", section.Encoding)
+	}
+	rawBytes := section.RawBytes
+	if rawBytes == 0 && section.Compression == CompressionNone {
+		rawBytes = section.Length
+	}
+	if section.Compression == CompressionZSTD {
+		if len(payload) != section.Length {
+			return nil, scratch, fmt.Errorf("typedcolumn: dictionaries section payload bytes=%d want section length=%d", len(payload), section.Length)
+		}
+		if rawBytes <= 0 || rawBytes > maxCompressedDictionarySectionRawBytes {
+			return nil, scratch, fmt.Errorf("typedcolumn: dictionaries compressed raw bytes=%d invalid or exceeds max=%d", rawBytes, maxCompressedDictionarySectionRawBytes)
+		}
+		out, err := decodeZstdPayload("dictionaries", payload, rawBytes, scratch)
+		if err != nil {
+			return nil, scratch, err
+		}
+		nextScratch := scratch
+		if cap(out) <= zstdDecoderRingMaxMemory {
+			nextScratch = out[:0]
+		}
+		return out, nextScratch, nil
+	}
+	out, err := sectionPayloadBytesWithKnownRawLength(section, payload, rawBytes, maxCompressedDictionarySectionRawBytes, "dictionaries")
+	return out, scratch, err
+}
+
+func extractPartDictCursorFromDictionaryBytes(dictionaryBytes []byte, encoding Encoding, target string, copyOut bool) (partDictCursor, bool, error) {
+	dec := columnPartImageDecoder{data: dictionaryBytes}
+	var total int
+	var err error
+	dense := false
+	switch encoding {
+	case 0:
+		count, cerr := dec.u32()
+		if cerr != nil {
+			return partDictCursor{}, false, cerr
+		}
+		total, err = dec.boundedCount(count, 8, "dictionaries")
+		if err != nil {
+			return partDictCursor{}, false, err
+		}
+	case EncodingDictionaryDense:
+		dense = true
+		magic, merr := dec.u32()
+		if merr != nil {
+			return partDictCursor{}, false, merr
+		}
+		if magic != dictionaryDenseMagic {
+			return partDictCursor{}, false, fmt.Errorf("typedcolumn: invalid dense dictionary magic 0x%x", magic)
+		}
+		version, verr := dec.u16()
+		if verr != nil {
+			return partDictCursor{}, false, verr
+		}
+		if version != dictionaryDenseVersion {
+			return partDictCursor{}, false, fmt.Errorf("typedcolumn: unsupported dense dictionary version %d", version)
+		}
+		if reserved, rerr := dec.u16(); rerr != nil {
+			return partDictCursor{}, false, rerr
+		} else if reserved != 0 {
+			return partDictCursor{}, false, fmt.Errorf("typedcolumn: dense dictionary reserved=%d want 0", reserved)
+		}
+		count, cerr := dec.u32()
+		if cerr != nil {
+			return partDictCursor{}, false, cerr
+		}
+		total, err = dec.boundedCount(count, 8, "dictionaries")
+		if err != nil {
+			return partDictCursor{}, false, err
+		}
+	default:
+		return partDictCursor{}, false, fmt.Errorf("typedcolumn: dictionaries encoding=%s is unsupported", encoding)
+	}
+
+	minEntryBytes := 12
+	if dense {
+		minEntryBytes = 4
+	}
+	for idx := 0; idx < total; idx++ {
+		name, nerr := dec.str()
+		if nerr != nil {
+			return partDictCursor{}, false, nerr
+		}
+		entryCount, eerr := dec.u32()
+		if eerr != nil {
+			return partDictCursor{}, false, eerr
+		}
+		entries, berr := dec.boundedCount(entryCount, minEntryBytes, "dictionary entries")
+		if berr != nil {
+			return partDictCursor{}, false, berr
+		}
+		if name != target {
+			for j := 0; j < entries; j++ {
+				if !dense {
+					if _, ierr := dec.i64(); ierr != nil {
+						return partDictCursor{}, false, ierr
+					}
+				}
+				if serr := dec.skipStr(); serr != nil {
+					return partDictCursor{}, false, serr
+				}
+			}
+			continue
+		}
+		if entries == 0 {
+			return partDictCursor{}, true, nil
+		}
+		colStart := dec.offset
+		offs := make([]uint32, entries)
+		var codes []int32
+		if !dense {
+			codes = make([]int32, entries)
+		}
+		maxCode := int64(-1)
+		sorted := true
+		var prevVal []byte
+		for j := 0; j < entries; j++ {
+			var code int64
+			if dense {
+				code = int64(j)
+			} else {
+				var ierr error
+				code, ierr = dec.i64()
+				if ierr != nil {
+					return partDictCursor{}, false, ierr
+				}
+				if code < 0 || code > math.MaxInt32 {
+					return partDictCursor{}, false, errors.New("typedcolumn: invalid global dictionary translation")
+				}
+				codes[j] = int32(code)
+			}
+			if code > maxCode {
+				maxCode = code
+			}
+			strOff := dec.offset
+			strLenU32, lerr := dec.u32()
+			if lerr != nil {
+				return partDictCursor{}, false, lerr
+			}
+			strLen := int(strLenU32)
+			if strLen < 0 || strLen > len(dec.data)-dec.offset {
+				return partDictCursor{}, false, io.ErrUnexpectedEOF
+			}
+			val := dec.data[dec.offset : dec.offset+strLen]
+			dec.offset += strLen
+			if strOff-colStart > math.MaxUint32 {
+				return partDictCursor{}, false, errors.New("typedcolumn: global dict column offset overflow")
+			}
+			offs[j] = uint32(strOff - colStart)
+			if j > 0 && sorted && bytes.Compare(prevVal, val) >= 0 {
+				sorted = false
+			}
+			prevVal = val
+		}
+		if maxCode >= 0 && maxCode+1 > int64(entries)*4+256 {
+			return partDictCursor{}, false, errQueryReadyGlobalDictSkipSparse
+		}
+		colEnd := dec.offset
+		var buf []byte
+		if copyOut {
+			buf = make([]byte, colEnd-colStart)
+			copy(buf, dictionaryBytes[colStart:colEnd])
+		} else {
+			buf = dictionaryBytes[colStart:colEnd]
+		}
+		cursor := partDictCursor{
+			buf:      buf,
+			offs:     offs,
+			codes:    codes,
+			remapLen: int(maxCode) + 1,
+		}
+		if dense && !sorted {
+			// Unsorted dense dictionary (e.g. synthetic test fixture): materialize
+			// explicit local codes and sort in place so the loser tree sees sorted order.
+			cursor.codes = make([]int32, entries)
+			for j := 0; j < entries; j++ {
+				cursor.codes[j] = int32(j)
+			}
+			sort.Sort(partDictCursorSorter{c: &cursor})
+		} else if !dense && !sorted {
+			sort.Sort(partDictCursorSorter{c: &cursor})
+		} else if !dense {
+			// Raw encoding may have equal values under distinct codes or non-contiguous codes;
+			// already verified strictly increasing by value above, codes slice stays populated.
+		}
+		return cursor, true, nil
+	}
+	return partDictCursor{}, false, nil
+}
+
+func extractPartDictCursorFromImage(img ColumnPartImage, target string, scratch []byte) (partDictCursor, []byte, bool, error) {
+	if err := img.validateForRead(); err != nil {
+		return partDictCursor{}, scratch, false, err
+	}
+	sections := img.sectionsByKind(ColumnPartImageSectionDictionaries)
+	if len(sections) == 0 {
+		return partDictCursor{}, scratch, false, nil
+	}
+	if len(sections) != 1 {
+		return partDictCursor{}, scratch, false, fmt.Errorf("typedcolumn: image has %d dictionary sections, want 1", len(sections))
+	}
+	sec := sections[0]
+	dictBytes, nextScratch, err := decodeDictionarySectionPayloadInto(sec, img.sectionBytes(sec), scratch)
+	if err != nil {
+		return partDictCursor{}, nextScratch, false, err
+	}
+	copyOut := sec.Compression != CompressionNone
+	cursor, found, err := extractPartDictCursorFromDictionaryBytes(dictBytes, sec.Encoding, target, copyOut)
+	return cursor, nextScratch, found, err
+}
+
+func cursorLowerBound(c *partDictCursor, target []byte) int {
+	lo, hi := 0, len(c.offs)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if bytes.Compare(c.entryBytes(mid), target) < 0 {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return lo
+}
+
+type mergedGlobalDictColumn struct {
+	name             string
+	emptyGlobal      int32
+	numValues        int
+	totalStringBytes int
+	workerStrings    [][]byte
+	workerEnds       [][]uint32
+	workerByteBase   []uint32
+	partOffs         []uint32
+	partRemaps       []int32
+}
+
+func (m *mergedGlobalDictColumn) memoryBytes() int64 {
+	var total int64
+	for _, s := range m.workerStrings {
+		total += int64(len(s))
+	}
+	for _, e := range m.workerEnds {
+		total += int64(len(e)) * 4
+	}
+	total += int64(len(m.partOffs))*4 + int64(len(m.partRemaps))*4
+	return total
+}
+
+func mergeGlobalDictColumnFromCursors(colName string, cursors []partDictCursor, hasNullable bool, maxWorkers int) (mergedGlobalDictColumn, error) {
+	numParts := len(cursors)
+	partOffs := make([]uint32, numParts+1)
+	var totalRemapLen uint64
+	var totalEntries int64
+	for p := 0; p < numParts; p++ {
+		partOffs[p] = uint32(totalRemapLen)
+		totalRemapLen += uint64(cursors[p].remapLen)
+		if totalRemapLen > math.MaxUint32 {
+			return mergedGlobalDictColumn{}, fmt.Errorf("typedcolumn: global dict %s remaps overflow", colName)
+		}
+		totalEntries += int64(len(cursors[p].offs))
+	}
+	partOffs[numParts] = uint32(totalRemapLen)
+
+	partRemaps := make([]int32, totalRemapLen)
+	for p := 0; p < numParts; p++ {
+		if cursors[p].codes != nil {
+			start, end := partOffs[p], partOffs[p+1]
+			for i := start; i < end; i++ {
+				partRemaps[i] = -1
+			}
+		}
+	}
+
+	if maxWorkers < 1 {
+		maxWorkers = 1
+	}
+	workers := 1
+	if totalEntries >= 4096 && numParts >= 8 && maxWorkers >= 2 {
+		workers = min(maxWorkers, runtime.GOMAXPROCS(0), 8)
+		if workers < 1 {
+			workers = 1
+		}
+	}
+
+	// Build deterministic keyspace splitters for range-partitioned parallel merging.
+	var splitters [][]byte
+	if workers > 1 {
+		const targetSamples = 1024
+		step := totalEntries / targetSamples
+		if step < 1 {
+			step = 1
+		}
+		samples := make([][]byte, 0, targetSamples+16)
+		var seen int64
+		for p := 0; p < numParts; p++ {
+			n := int64(len(cursors[p].offs))
+			if n == 0 {
+				continue
+			}
+			offset := (step - (seen % step)) % step
+			for idx := offset; idx < n; idx += step {
+				samples = append(samples, cursors[p].entryBytes(int(idx)))
+			}
+			seen += n
+		}
+		if len(samples) > 1 {
+			sort.Slice(samples, func(i, j int) bool {
+				return bytes.Compare(samples[i], samples[j]) < 0
+			})
+			// Deduplicate samples in place.
+			uniq := samples[:0]
+			for _, s := range samples {
+				if len(uniq) == 0 || !bytes.Equal(uniq[len(uniq)-1], s) {
+					uniq = append(uniq, s)
+				}
+			}
+			samples = uniq
+		}
+		if len(samples) >= workers {
+			splitters = make([][]byte, workers-1)
+			for w := 1; w < workers; w++ {
+				splitters[w-1] = samples[(w*len(samples))/workers]
+			}
+		} else {
+			workers = 1
+		}
+	}
+
+	bounds := make([][]int, numParts)
+	for p := 0; p < numParts; p++ {
+		b := make([]int, workers+1)
+		b[0] = 0
+		b[workers] = len(cursors[p].offs)
+		for w := 1; w < workers; w++ {
+			b[w] = cursorLowerBound(&cursors[p], splitters[w-1])
+		}
+		bounds[p] = b
+	}
+
+	workerStrings := make([][]byte, workers)
+	workerEnds := make([][]uint32, workers)
+	var worker0HasEmpty bool
+
+	runWorker := func(w int) {
+		activeParts := make([]int, 0, numParts)
+		var activeEntries int
+		for p := 0; p < numParts; p++ {
+			if bounds[p][w] < bounds[p][w+1] {
+				activeParts = append(activeParts, p)
+				activeEntries += bounds[p][w+1] - bounds[p][w]
+			}
+		}
+		m := len(activeParts)
+		if m == 0 {
+			if w == 0 && hasNullable {
+				workerEnds[0] = []uint32{0}
+				worker0HasEmpty = true
+			}
+			return
+		}
+
+		// Estimate initial capacities conservatively to avoid repeated slice growth.
+		estUnique := min(activeEntries, max(64, activeEntries/2))
+		endsBuf := make([]uint32, 0, estUnique)
+		stringsBuf := make([]byte, 0, min(estUnique*24, 16<<20))
+
+		// Power-of-2 tournament loser tree over m active part cursors.
+		k := 1
+		for k < m {
+			k <<= 1
+		}
+		curIdx := make([]int, k)
+		endIdx := make([]int, k)
+		exhausted := make([]bool, k)
+		for i := 0; i < m; i++ {
+			p := activeParts[i]
+			curIdx[i] = bounds[p][w]
+			endIdx[i] = bounds[p][w+1]
+		}
+		for i := m; i < k; i++ {
+			exhausted[i] = true
+		}
+
+		lessSlot := func(a, b int) bool {
+			ea, eb := exhausted[a], exhausted[b]
+			if ea != eb {
+				return !ea
+			}
+			if ea {
+				return a < b
+			}
+			cmp := bytes.Compare(
+				cursors[activeParts[a]].entryBytes(curIdx[a]),
+				cursors[activeParts[b]].entryBytes(curIdx[b]),
+			)
+			if cmp != 0 {
+				return cmp < 0
+			}
+			return a < b
+		}
+
+		// Build loser tree: tree[1..k-1] store losers, winner holds overall minimum.
+		tree := make([]int, k)
+		for i := range tree {
+			tree[i] = -1
+		}
+		winner := 0
+		if k > 1 {
+			// Initialize bottom-up using tournament pass from each leaf.
+			winners := make([]int, k)
+			for i := 0; i < k; i++ {
+				winners[i] = i
+			}
+			size := k
+			offset := k >> 1
+			for size > 1 {
+				for i := 0; i < offset; i++ {
+					left := winners[2*i]
+					right := winners[2*i+1]
+					if lessSlot(left, right) {
+						winners[i] = left
+						tree[offset+i] = right
+					} else {
+						winners[i] = right
+						tree[offset+i] = left
+					}
+				}
+				size = offset
+				offset >>= 1
+			}
+			winner = winners[0]
+		}
+
+		hasPrev := false
+		var prevVal []byte
+		var localIdx int32
+		if w == 0 && hasNullable {
+			endsBuf = append(endsBuf, 0)
+			hasPrev = true
+			prevVal = nil
+			localIdx = 0
+			worker0HasEmpty = true
+		}
+
+		for !exhausted[winner] {
+			p := activeParts[winner]
+			idx := curIdx[winner]
+			val := cursors[p].entryBytes(idx)
+			if !hasPrev || !bytes.Equal(val, prevVal) {
+				if w == 0 && len(val) == 0 {
+					worker0HasEmpty = true
+				}
+				stringsBuf = append(stringsBuf, val...)
+				endsBuf = append(endsBuf, uint32(len(stringsBuf)))
+				localIdx = int32(len(endsBuf) - 1)
+				hasPrev = true
+				prevVal = val
+			}
+			lc := cursors[p].localCode(idx)
+			partRemaps[partOffs[p]+uint32(lc)] = localIdx
+
+			curIdx[winner]++
+			if curIdx[winner] >= endIdx[winner] {
+				exhausted[winner] = true
+			}
+			// Replay tournament from leaf `winner` up to root.
+			cur := winner
+			for node := (winner + k) >> 1; node > 0; node >>= 1 {
+				opp := tree[node]
+				if !lessSlot(cur, opp) {
+					tree[node] = cur
+					cur = opp
+				}
+			}
+			winner = cur
+		}
+
+		workerStrings[w] = stringsBuf
+		workerEnds[w] = endsBuf
+	}
+
+	if workers == 1 {
+		runWorker(0)
+	} else {
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for w := 0; w < workers; w++ {
+			go func(worker int) {
+				defer wg.Done()
+				runWorker(worker)
+			}(w)
+		}
+		wg.Wait()
+	}
+
+	workerValueBase := make([]int32, workers)
+	workerByteBase := make([]uint32, workers)
+	var totalValues uint64
+	var totalStringBytes uint64
+	for w := 0; w < workers; w++ {
+		if totalValues > math.MaxInt32 {
+			return mergedGlobalDictColumn{}, fmt.Errorf("typedcolumn: global dict %s value count overflow", colName)
+		}
+		if totalStringBytes > math.MaxUint32 {
+			return mergedGlobalDictColumn{}, fmt.Errorf("typedcolumn: global dict %s string bytes overflow", colName)
+		}
+		workerValueBase[w] = int32(totalValues)
+		workerByteBase[w] = uint32(totalStringBytes)
+		totalValues += uint64(len(workerEnds[w]))
+		totalStringBytes += uint64(len(workerStrings[w]))
+	}
+	if totalValues > math.MaxInt32 || totalStringBytes > math.MaxUint32 {
+		return mergedGlobalDictColumn{}, fmt.Errorf("typedcolumn: global dict %s output size overflow", colName)
+	}
+
+	// Shift worker-local global codes by workerValueBase[w] for w > 0.
+	if workers > 1 {
+		var wg sync.WaitGroup
+		wg.Add(workers - 1)
+		for w := 1; w < workers; w++ {
+			go func(worker int) {
+				defer wg.Done()
+				base := workerValueBase[worker]
+				if base == 0 {
+					return
+				}
+				for p := 0; p < numParts; p++ {
+					start, end := bounds[p][worker], bounds[p][worker+1]
+					if start >= end {
+						continue
+					}
+					pOff := partOffs[p]
+					if cursors[p].codes == nil {
+						s := partRemaps[pOff+uint32(start) : pOff+uint32(end)]
+						for i := range s {
+							s[i] += base
+						}
+					} else {
+						for idx := start; idx < end; idx++ {
+							lc := cursors[p].codes[idx]
+							partRemaps[pOff+uint32(lc)] += base
+						}
+					}
+				}
+			}(w)
+		}
+		wg.Wait()
+	}
+
+	emptyGlobal := int32(-1)
+	if worker0HasEmpty {
+		emptyGlobal = 0
+	}
+	return mergedGlobalDictColumn{
+		name:             colName,
+		emptyGlobal:      emptyGlobal,
+		numValues:        int(totalValues),
+		totalStringBytes: int(totalStringBytes),
+		workerStrings:    workerStrings,
+		workerEnds:       workerEnds,
+		workerByteBase:   workerByteBase,
+		partOffs:         partOffs,
+		partRemaps:       partRemaps,
+	}, nil
+}
+
 func buildQueryReadyGlobalDictSection(partImages []ColumnPartImage) ([]byte, error) {
 	numParts := len(partImages)
 	if numParts == 0 {
 		return nil, nil
 	}
-	// Discover all dictionary-encoded string columns across all parts.
 	colSet := make(map[string]bool)
 	hasNullable := make(map[string]bool)
 	for partIdx := range partImages {
@@ -90,38 +736,97 @@ func buildQueryReadyGlobalDictSection(partImages []ColumnPartImage) ([]byte, err
 	}
 	sort.Strings(colNames)
 
-	type encodedCol struct {
-		name        string
-		emptyGlobal int32
-		values      []string
-		byPart      [][]int32
+	workers := min(runtime.GOMAXPROCS(0), numParts, 8)
+	if workers < 1 {
+		workers = 1
 	}
-	encodedCols := make([]encodedCol, 0, len(colNames))
+
+	encodedCols := make([]mergedGlobalDictColumn, 0, len(colNames))
 	for _, colName := range colNames {
-		vals, byPart, emptyGlobal, err := buildGlobalDictColumnForPartImages(partImages, colName, hasNullable[colName])
-		if errors.Is(err, errQueryReadyGlobalDictSkipSparse) {
-			continue
+		cursors := make([]partDictCursor, numParts)
+		if numParts < 8 || workers == 1 {
+			var scratch []byte
+			var skipSparse bool
+			for p := 0; p < numParts; p++ {
+				cur, nextScratch, _, err := extractPartDictCursorFromImage(partImages[p], colName, scratch)
+				scratch = nextScratch
+				if errors.Is(err, errQueryReadyGlobalDictSkipSparse) {
+					skipSparse = true
+					break
+				}
+				if err != nil {
+					return nil, fmt.Errorf("typedcolumn: global dict part %d decode %s: %w", p, colName, err)
+				}
+				cursors[p] = cur
+			}
+			if skipSparse {
+				continue
+			}
+		} else {
+			var nextPart atomic.Int64
+			var failed atomic.Bool
+			workerErrs := make([]error, workers)
+			var wg sync.WaitGroup
+			wg.Add(workers)
+			for w := 0; w < workers; w++ {
+				go func(worker int) {
+					defer wg.Done()
+					var scratch []byte
+					for {
+						if failed.Load() {
+							return
+						}
+						p := int(nextPart.Add(1) - 1)
+						if p >= numParts {
+							return
+						}
+						cur, nextScratch, _, err := extractPartDictCursorFromImage(partImages[p], colName, scratch)
+						scratch = nextScratch
+						if err != nil {
+							if errors.Is(err, errQueryReadyGlobalDictSkipSparse) {
+								workerErrs[worker] = errQueryReadyGlobalDictSkipSparse
+							} else {
+								workerErrs[worker] = fmt.Errorf("typedcolumn: global dict part %d decode %s: %w", p, colName, err)
+							}
+							failed.Store(true)
+							return
+						}
+						cursors[p] = cur
+					}
+				}(w)
+			}
+			wg.Wait()
+			var skipSparse bool
+			for _, werr := range workerErrs {
+				if werr != nil {
+					if errors.Is(werr, errQueryReadyGlobalDictSkipSparse) {
+						skipSparse = true
+						continue
+					}
+					return nil, werr
+				}
+			}
+			if skipSparse {
+				continue
+			}
 		}
+
+		merged, err := mergeGlobalDictColumnFromCursors(colName, cursors, hasNullable[colName], workers)
+		cursors = nil
 		if err != nil {
 			return nil, err
 		}
-		encodedCols = append(encodedCols, encodedCol{
-			name:        colName,
-			emptyGlobal: int32(emptyGlobal),
-			values:      vals,
-			byPart:      byPart,
-		})
+		encodedCols = append(encodedCols, merged)
 	}
 	if len(encodedCols) == 0 {
 		return nil, nil
 	}
 
-	// Calculate total size: header + column directory + payloads.
 	dirBytes := 0
 	for _, c := range encodedCols {
 		dirBytes += 4 + len(c.name) + 4 + 4 + 8 + 8 + 8 + 8 + 8 + 4
 	}
-	payloadOff := queryReadyGlobalDictHeader + dirBytes
+	payloadOff := (queryReadyGlobalDictHeader + dirBytes + 7) &^ 7
 	type colLayout struct {
 		stringsOff  int
 		stringsLen  int
@@ -133,34 +838,26 @@ func buildQueryReadyGlobalDictSection(partImages []ColumnPartImage) ([]byte, err
 	layouts := make([]colLayout, len(encodedCols))
 	cursor := payloadOff
 	for ci, c := range encodedCols {
-		strBytes := 0
-		for _, v := range c.values {
-			strBytes += len(v)
-		}
-		remapsCount := 0
-		for _, bp := range c.byPart {
-			remapsCount += len(bp)
-		}
 		l := colLayout{
 			stringsOff:  cursor,
-			stringsLen:  strBytes,
-			remapsCount: remapsCount,
+			stringsLen:  c.totalStringBytes,
+			remapsCount: len(c.partRemaps),
 		}
-		cursor += strBytes
+		cursor += c.totalStringBytes
 		cursor = (cursor + 3) &^ 3
 		l.strEndsOff = cursor
-		cursor += len(c.values) * 4
+		cursor += c.numValues * 4
 		l.partOffsOff = cursor
 		cursor += (numParts + 1) * 4
 		l.remapsOff = cursor
-		cursor += remapsCount * 4
+		cursor += len(c.partRemaps) * 4
 		layouts[ci] = l
 	}
 
 	out := make([]byte, cursor)
 	binary.LittleEndian.PutUint32(out[0:4], queryReadyGlobalDictMagic)
 	binary.LittleEndian.PutUint16(out[4:6], queryReadyGlobalDictVersion)
-	binary.LittleEndian.PutUint16(out[6:8], 0)
+	binary.LittleEndian.PutUint16(out[6:8], queryReadyGlobalDictFlagLexSorted)
 	binary.LittleEndian.PutUint32(out[8:12], uint32(len(encodedCols)))
 	binary.LittleEndian.PutUint32(out[12:16], uint32(numParts))
 
@@ -173,7 +870,7 @@ func buildQueryReadyGlobalDictSection(partImages []ColumnPartImage) ([]byte, err
 		dirPos += len(c.name)
 		binary.LittleEndian.PutUint32(out[dirPos:dirPos+4], uint32(c.emptyGlobal))
 		dirPos += 4
-		binary.LittleEndian.PutUint32(out[dirPos:dirPos+4], uint32(len(c.values)))
+		binary.LittleEndian.PutUint32(out[dirPos:dirPos+4], uint32(c.numValues))
 		dirPos += 4
 		binary.LittleEndian.PutUint64(out[dirPos:dirPos+8], uint64(l.stringsOff))
 		dirPos += 8
@@ -188,285 +885,400 @@ func buildQueryReadyGlobalDictSection(partImages []ColumnPartImage) ([]byte, err
 		binary.LittleEndian.PutUint32(out[dirPos:dirPos+4], uint32(l.remapsCount))
 		dirPos += 4
 
-		// Write strings + cumulative end offsets.
 		sPos := l.stringsOff
 		ePos := l.strEndsOff
-		cum := 0
-		for _, v := range c.values {
-			copy(out[sPos:sPos+len(v)], v)
-			sPos += len(v)
-			cum += len(v)
-			binary.LittleEndian.PutUint32(out[ePos:ePos+4], uint32(cum))
-			ePos += 4
-		}
-		// Write part offsets + remaps.
-		pPos := l.partOffsOff
-		rPos := l.remapsOff
-		remapIdx := 0
-		for _, bp := range c.byPart {
-			binary.LittleEndian.PutUint32(out[pPos:pPos+4], uint32(remapIdx))
-			pPos += 4
-			for _, gCode := range bp {
-				binary.LittleEndian.PutUint32(out[rPos:rPos+4], uint32(gCode))
-				rPos += 4
+		for w := range c.workerStrings {
+			copy(out[sPos:sPos+len(c.workerStrings[w])], c.workerStrings[w])
+			sPos += len(c.workerStrings[w])
+			base := c.workerByteBase[w]
+			for _, endOff := range c.workerEnds[w] {
+				binary.LittleEndian.PutUint32(out[ePos:ePos+4], base+endOff)
+				ePos += 4
 			}
-			remapIdx += len(bp)
 		}
-		binary.LittleEndian.PutUint32(out[pPos:pPos+4], uint32(remapIdx))
+		pPos := l.partOffsOff
+		for _, po := range c.partOffs {
+			binary.LittleEndian.PutUint32(out[pPos:pPos+4], po)
+			pPos += 4
+		}
+		rPos := l.remapsOff
+		for _, gCode := range c.partRemaps {
+			binary.LittleEndian.PutUint32(out[rPos:rPos+4], uint32(gCode))
+			rPos += 4
+		}
 	}
 	return out, nil
 }
 
-func buildGlobalDictColumnForPartImages(partImages []ColumnPartImage, column string, hasNullable bool) ([]string, [][]int32, int, error) {
-	numParts := len(partImages)
-	workers := min(runtime.GOMAXPROCS(0), numParts, 12)
-	const numShards = 8
-	const packedUnset = uint32(0xFFFFFFFF)
-	const localMask = uint32((1 << 29) - 1)
+type streamPartDictMeta struct {
+	imageOffset int
+	hasDictSec  bool
+	dictSec     ColumnPartImageSection
+	stringCols  []string
+	nullableCol []string
+}
 
-	// Peek part 0 to decide whether this column is high-cardinality enough to
-	// benefit from parallel 8-shard bounded-wave merging.
-	firstEntries, firstScratch, _, err := partImages[0].DictionaryEntriesForColumnInto(column, nil)
-	if err != nil {
-		return nil, nil, -1, fmt.Errorf("typedcolumn: global dict part 0 decode %s: %w", column, err)
+type queryReadyStreamReadWriterAt interface {
+	io.ReaderAt
+	io.WriterAt
+}
+
+func writeAllAt(w io.WriterAt, data []byte, off int64) error {
+	for len(data) > 0 {
+		n, err := w.WriteAt(data, off)
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return io.ErrShortWrite
+		}
+		data = data[n:]
+		off += int64(n)
 	}
-	if numParts >= 16 && workers >= 2 && len(firstEntries) >= 128 {
-		shardHash := func(s string) int {
-			var h uint64 = 14695981039346656037
-			n := len(s)
-			if n <= 16 {
-				for i := 0; i < n; i++ {
-					h ^= uint64(s[i])
-					h *= 1099511628211
-				}
-			} else {
-				for i := n - 12; i < n; i++ {
-					h ^= uint64(s[i])
-					h *= 1099511628211
-				}
-				h ^= uint64(s[0]) ^ (uint64(n) << 8)
-				h *= 1099511628211
-			}
-			return int((h ^ (h >> 33)) & (numShards - 1))
-		}
-		shardMaps := make([]map[string]int, numShards)
-		shardVals := make([][]string, numShards)
-		shardHint := min(max(1024, len(firstEntries)/numShards), 65536)
-		for s := 0; s < numShards; s++ {
-			shardMaps[s] = make(map[string]int, shardHint)
-			shardVals[s] = make([]string, 0, shardHint)
-			if s == shardHash("") && hasNullable {
-				shardMaps[s][""] = 0
-				shardVals[s] = append(shardVals[s], "")
-			}
-		}
+	return nil
+}
 
-		// Single-pass bounded-wave decode + shard insert + packed (shard<<29|localIdx) remap.
-		packedByPart := make([][]uint32, numParts)
-		const waveSize = 64
-		waveEntries := make([][]dictCodeValue, waveSize)
-		for waveStart := 0; waveStart < numParts; waveStart += waveSize {
-			waveEnd := min(waveStart+waveSize, numParts)
-			waveLen := waveEnd - waveStart
-			var nextIdx atomic.Int64
-			decErrs := make([]error, min(workers, waveLen))
-			var dwg sync.WaitGroup
-			dwg.Add(len(decErrs))
-			for w := 0; w < len(decErrs); w++ {
-				go func(worker int) {
-					defer dwg.Done()
-					var scratch []byte
-					for {
-						idx := int(nextIdx.Add(1) - 1)
-						if idx >= waveLen {
-							return
-						}
-						partIndex := waveStart + idx
-						var entries []dictCodeValue
-						if partIndex == 0 {
-							entries = firstEntries
-							firstEntries = nil
-						} else {
-							var derr error
-							entries, scratch, _, derr = partImages[partIndex].DictionaryEntriesForColumnInto(column, scratch)
-							if derr != nil {
-								decErrs[worker] = fmt.Errorf("typedcolumn: global dict part %d decode %s: %w", partIndex, column, derr)
-								return
-							}
-						}
-						maxCode := int64(-1)
-						for _, e := range entries {
-							if e.code > maxCode {
-								maxCode = e.code
-							}
-						}
-						if maxCode >= 0 && maxCode+1 > int64(len(entries))*4+256 {
-							decErrs[worker] = errQueryReadyGlobalDictSkipSparse
-							return
-						}
-						packed := make([]uint32, int(maxCode)+1)
-						for i := range packed {
-							packed[i] = packedUnset
-						}
-						packedByPart[partIndex] = packed
-						waveEntries[idx] = entries
-					}
-				}(w)
-			}
-			dwg.Wait()
-			for _, derr := range decErrs {
-				if derr != nil {
-					return nil, nil, -1, derr
-				}
-			}
-			// Phase A: 8 shard goroutines insert unique strings into shardMaps (zero false sharing).
-			var swg sync.WaitGroup
-			swg.Add(numShards)
-			for s := 0; s < numShards; s++ {
-				go func(shard int) {
-					defer swg.Done()
-					m := shardMaps[shard]
-					vals := shardVals[shard]
-					for idx := 0; idx < waveLen; idx++ {
-						for _, e := range waveEntries[idx] {
-							if shardHash(e.value) != shard {
-								continue
-							}
-							if _, ok := m[e.value]; !ok {
-								m[e.value] = len(vals)
-								vals = append(vals, e.value)
-							}
-						}
-					}
-					shardVals[shard] = vals
-				}(s)
-			}
-			swg.Wait()
-			// Phase B: per-part workers fill packedByPart[waveStart+idx] with read-only shardMaps (zero false sharing, zero 2nd decode).
-			var nextMapIdx atomic.Int64
-			mapWorkers := min(workers, waveLen)
-			mapErrs := make([]error, mapWorkers)
-			var mwg sync.WaitGroup
-			mwg.Add(mapWorkers)
-			for w := 0; w < mapWorkers; w++ {
-				go func(worker int) {
-					defer mwg.Done()
-					for {
-						idx := int(nextMapIdx.Add(1) - 1)
-						if idx >= waveLen {
-							return
-						}
-						packed := packedByPart[waveStart+idx]
-						for _, e := range waveEntries[idx] {
-							if e.code < 0 || int(e.code) >= len(packed) {
-								mapErrs[worker] = errors.New("typedcolumn: invalid global dictionary translation")
-								return
-							}
-							sh := shardHash(e.value)
-							localIdx := shardMaps[sh][e.value]
-							packed[e.code] = (uint32(sh) << 29) | uint32(localIdx)
-						}
-					}
-				}(w)
-			}
-			mwg.Wait()
-			for _, merr := range mapErrs {
-				if merr != nil {
-					return nil, nil, -1, merr
-				}
-			}
-			for idx := 0; idx < waveLen; idx++ {
-				waveEntries[idx] = nil
-			}
+func writeZerosAt(w io.WriterAt, off int64, n int) error {
+	if n <= 0 {
+		return nil
+	}
+	var zeros [4096]byte
+	for n > 0 {
+		chunk := min(n, len(zeros))
+		if err := writeAllAt(w, zeros[:chunk], off); err != nil {
+			return err
 		}
+		off += int64(chunk)
+		n -= chunk
+	}
+	return nil
+}
 
-		shardBases := make([]int32, numShards)
-		totalUnique := 0
-		for s := 0; s < numShards; s++ {
-			shardBases[s] = int32(totalUnique)
-			totalUnique += len(shardVals[s])
-		}
-		emptyGlobal := -1
-		if emptyLocal, ok := shardMaps[shardHash("")][""]; ok {
-			emptyGlobal = int(shardBases[shardHash("")]) + emptyLocal
-		}
-		// Release shard maps immediately before allocating final values/remaps.
-		shardMaps = nil
-
-		values := make([]string, totalUnique)
-		for s := 0; s < numShards; s++ {
-			copy(values[shardBases[s]:], shardVals[s])
-			shardVals[s] = nil
-		}
-		byPart := make([][]int32, numParts)
-		for partIndex, packed := range packedByPart {
-			translation := make([]int32, len(packed))
-			for i, p := range packed {
-				if p == packedUnset {
-					translation[i] = -1
-				} else {
-					translation[i] = shardBases[p>>29] + int32(p&localMask)
-				}
+func readFullAt(r io.ReaderAt, buf []byte, off int64) error {
+	for len(buf) > 0 {
+		n, err := r.ReadAt(buf, off)
+		buf = buf[n:]
+		off += int64(n)
+		if err != nil {
+			if errors.Is(err, io.EOF) && len(buf) == 0 {
+				return nil
 			}
-			byPart[partIndex] = translation
-			packedByPart[partIndex] = nil
+			return err
 		}
-		return values, byPart, emptyGlobal, nil
+		if n == 0 {
+			return io.ErrUnexpectedEOF
+		}
+	}
+	return nil
+}
+
+// streamQueryReadyGlobalDictSection merges and streams QRGD V1 one string column
+// at a time directly to rw starting at gdBaseOffset, freeing each column's
+// cursors and buffers before starting the next column.
+func streamQueryReadyGlobalDictSection(rw queryReadyStreamReadWriterAt, gdBaseOffset int64, parts []streamPartDictMeta, maxWorkers int) (int, uint32, int64, error) {
+	numParts := len(parts)
+	if numParts == 0 {
+		return 0, 0, 0, nil
+	}
+	colSet := make(map[string]bool)
+	hasNullable := make(map[string]bool)
+	for i := range parts {
+		for _, name := range parts[i].stringCols {
+			colSet[name] = true
+		}
+		for _, name := range parts[i].nullableCol {
+			hasNullable[name] = true
+		}
+	}
+	if len(colSet) == 0 {
+		return 0, 0, 0, nil
+	}
+	colNames := make([]string, 0, len(colSet))
+	for name := range colSet {
+		colNames = append(colNames, name)
+	}
+	sort.Strings(colNames)
+
+	maxDirBytes := 0
+	for _, name := range colNames {
+		maxDirBytes += 4 + len(name) + 4 + 4 + 8 + 8 + 8 + 8 + 8 + 4
+	}
+	payloadStart := (queryReadyGlobalDictHeader + maxDirBytes + 7) &^ 7
+	cursor := payloadStart
+
+	workers := min(maxWorkers, runtime.GOMAXPROCS(0), numParts, 8)
+	if workers < 1 {
+		workers = 1
 	}
 
-	// Fast single-threaded path for low-cardinality columns (e.g. event/kind/operation).
-	unique := make(map[string]int32, len(firstEntries)+16)
-	values := make([]string, 0, len(firstEntries)+16)
-	if hasNullable {
-		unique[""] = 0
-		values = append(values, "")
+	type streamedDirEntry struct {
+		name        string
+		emptyGlobal int32
+		numValues   int
+		stringsOff  int
+		stringsLen  int
+		strEndsOff  int
+		partOffsOff int
+		remapsOff   int
+		remapsCount int
 	}
-	byPart := make([][]int32, numParts)
-	scratch := firstScratch
-	for partIndex := 0; partIndex < numParts; partIndex++ {
-		var entries []dictCodeValue
-		if partIndex == 0 {
-			entries = firstEntries
-			firstEntries = nil
+	dirEntries := make([]streamedDirEntry, 0, len(colNames))
+	var peakBufBytes int64
+	const chunkCap = 64 << 10
+	ioBuf := make([]byte, chunkCap)
+
+	for _, colName := range colNames {
+		cursors := make([]partDictCursor, numParts)
+		readPart := func(p int, compScratch, decompScratch []byte) ([]byte, []byte, error) {
+			meta := parts[p]
+			if !meta.hasDictSec || meta.dictSec.Length == 0 {
+				return compScratch, decompScratch, nil
+			}
+			secLen := meta.dictSec.Length
+			if cap(compScratch) < secLen {
+				compScratch = make([]byte, secLen)
+			}
+			compBuf := compScratch[:secLen]
+			if err := readFullAt(rw, compBuf, int64(meta.imageOffset)+int64(meta.dictSec.Offset)); err != nil {
+				return compScratch, decompScratch, err
+			}
+			dictBytes, nextDecomp, err := decodeDictionarySectionPayloadInto(meta.dictSec, compBuf, decompScratch)
+			if err != nil {
+				return compScratch, nextDecomp, err
+			}
+			// Always copyOut because compBuf/decompScratch are reused across parts.
+			cur, _, err := extractPartDictCursorFromDictionaryBytes(dictBytes, meta.dictSec.Encoding, colName, true)
+			if err != nil {
+				return compScratch, nextDecomp, err
+			}
+			cursors[p] = cur
+			return compScratch, nextDecomp, nil
+		}
+
+		if numParts < 8 || workers == 1 {
+			var compScratch, decompScratch []byte
+			var skipSparse bool
+			for p := 0; p < numParts; p++ {
+				var err error
+				compScratch, decompScratch, err = readPart(p, compScratch, decompScratch)
+				if errors.Is(err, errQueryReadyGlobalDictSkipSparse) {
+					skipSparse = true
+					break
+				}
+				if err != nil {
+					return 0, 0, 0, fmt.Errorf("typedcolumn: global dict part %d decode %s: %w", p, colName, err)
+				}
+			}
+			if skipSparse {
+				continue
+			}
 		} else {
-			var derr error
-			entries, scratch, _, derr = partImages[partIndex].DictionaryEntriesForColumnInto(column, scratch)
-			if derr != nil {
-				return nil, nil, -1, fmt.Errorf("typedcolumn: global dict part %d decode %s: %w", partIndex, column, derr)
+			var nextPart atomic.Int64
+			var failed atomic.Bool
+			workerErrs := make([]error, workers)
+			var wg sync.WaitGroup
+			wg.Add(workers)
+			for w := 0; w < workers; w++ {
+				go func(worker int) {
+					defer wg.Done()
+					var compScratch, decompScratch []byte
+					for {
+						if failed.Load() {
+							return
+						}
+						p := int(nextPart.Add(1) - 1)
+						if p >= numParts {
+							return
+						}
+						var err error
+						compScratch, decompScratch, err = readPart(p, compScratch, decompScratch)
+						if err != nil {
+							if errors.Is(err, errQueryReadyGlobalDictSkipSparse) {
+								workerErrs[worker] = errQueryReadyGlobalDictSkipSparse
+							} else {
+								workerErrs[worker] = fmt.Errorf("typedcolumn: global dict part %d decode %s: %w", p, colName, err)
+							}
+							failed.Store(true)
+							return
+						}
+					}
+				}(w)
+			}
+			wg.Wait()
+			var skipSparse bool
+			for _, werr := range workerErrs {
+				if werr != nil {
+					if errors.Is(werr, errQueryReadyGlobalDictSkipSparse) {
+						skipSparse = true
+						continue
+					}
+					return 0, 0, 0, werr
+				}
+			}
+			if skipSparse {
+				continue
 			}
 		}
-		maxCode := int64(-1)
-		for _, e := range entries {
-			if e.code > maxCode {
-				maxCode = e.code
+
+		var cursorBytes int64
+		for p := range cursors {
+			cursorBytes += cursors[p].memoryBytes()
+		}
+
+		merged, err := mergeGlobalDictColumnFromCursors(colName, cursors, hasNullable[colName], workers)
+		cursors = nil
+		if err != nil {
+			return 0, 0, 0, err
+		}
+		if colPeak := cursorBytes + merged.memoryBytes() + int64(chunkCap); colPeak > peakBufBytes {
+			peakBufBytes = colPeak
+		}
+
+		stringsOff := cursor
+		sPos := int64(stringsOff)
+		for w := range merged.workerStrings {
+			if len(merged.workerStrings[w]) > 0 {
+				if err := writeAllAt(rw, merged.workerStrings[w], gdBaseOffset+sPos); err != nil {
+					return 0, 0, 0, err
+				}
+				sPos += int64(len(merged.workerStrings[w]))
 			}
 		}
-		if maxCode >= 0 && maxCode+1 > int64(len(entries))*4+256 {
-			return nil, nil, -1, errQueryReadyGlobalDictSkipSparse
-		}
-		translation := make([]int32, int(maxCode)+1)
-		for i := range translation {
-			translation[i] = -1
-		}
-		for _, e := range entries {
-			if e.code < 0 || int(e.code) >= len(translation) {
-				return nil, nil, -1, errors.New("typedcolumn: invalid global dictionary translation")
+		cursor += merged.totalStringBytes
+		alignedEnds := (cursor + 3) &^ 3
+		if pad := alignedEnds - cursor; pad > 0 {
+			if err := writeZerosAt(rw, gdBaseOffset+int64(cursor), pad); err != nil {
+				return 0, 0, 0, err
 			}
-			gCode, ok := unique[e.value]
-			if !ok {
-				gCode = int32(len(values))
-				unique[e.value] = gCode
-				values = append(values, e.value)
-			}
-			translation[e.code] = gCode
 		}
-		byPart[partIndex] = translation
+		cursor = alignedEnds
+
+		strEndsOff := cursor
+		ePos := int64(strEndsOff)
+		bufPos := 0
+		flushIOBuf := func() error {
+			if bufPos == 0 {
+				return nil
+			}
+			if err := writeAllAt(rw, ioBuf[:bufPos], gdBaseOffset+ePos); err != nil {
+				return err
+			}
+			ePos += int64(bufPos)
+			bufPos = 0
+			return nil
+		}
+		for w := range merged.workerEnds {
+			base := merged.workerByteBase[w]
+			for _, endOff := range merged.workerEnds[w] {
+				if bufPos+4 > len(ioBuf) {
+					if err := flushIOBuf(); err != nil {
+						return 0, 0, 0, err
+					}
+				}
+				binary.LittleEndian.PutUint32(ioBuf[bufPos:bufPos+4], base+endOff)
+				bufPos += 4
+			}
+		}
+		if err := flushIOBuf(); err != nil {
+			return 0, 0, 0, err
+		}
+		cursor += merged.numValues * 4
+
+		partOffsOff := cursor
+		ePos = int64(partOffsOff)
+		for _, po := range merged.partOffs {
+			if bufPos+4 > len(ioBuf) {
+				if err := flushIOBuf(); err != nil {
+					return 0, 0, 0, err
+				}
+			}
+			binary.LittleEndian.PutUint32(ioBuf[bufPos:bufPos+4], po)
+			bufPos += 4
+		}
+		if err := flushIOBuf(); err != nil {
+			return 0, 0, 0, err
+		}
+		cursor += (numParts + 1) * 4
+
+		remapsOff := cursor
+		ePos = int64(remapsOff)
+		for _, gCode := range merged.partRemaps {
+			if bufPos+4 > len(ioBuf) {
+				if err := flushIOBuf(); err != nil {
+					return 0, 0, 0, err
+				}
+			}
+			binary.LittleEndian.PutUint32(ioBuf[bufPos:bufPos+4], uint32(gCode))
+			bufPos += 4
+		}
+		if err := flushIOBuf(); err != nil {
+			return 0, 0, 0, err
+		}
+		cursor += len(merged.partRemaps) * 4
+
+		dirEntries = append(dirEntries, streamedDirEntry{
+			name:        colName,
+			emptyGlobal: merged.emptyGlobal,
+			numValues:   merged.numValues,
+			stringsOff:  stringsOff,
+			stringsLen:  merged.totalStringBytes,
+			strEndsOff:  strEndsOff,
+			partOffsOff: partOffsOff,
+			remapsOff:   remapsOff,
+			remapsCount: len(merged.partRemaps),
+		})
 	}
-	emptyGlobal := -1
-	if emptyCode, ok := unique[""]; ok {
-		emptyGlobal = int(emptyCode)
+
+	if len(dirEntries) == 0 {
+		return 0, 0, 0, nil
 	}
-	return values, byPart, emptyGlobal, nil
+
+	headerBuf := make([]byte, payloadStart)
+	binary.LittleEndian.PutUint32(headerBuf[0:4], queryReadyGlobalDictMagic)
+	binary.LittleEndian.PutUint16(headerBuf[4:6], queryReadyGlobalDictVersion)
+	binary.LittleEndian.PutUint16(headerBuf[6:8], queryReadyGlobalDictFlagLexSorted)
+	binary.LittleEndian.PutUint32(headerBuf[8:12], uint32(len(dirEntries)))
+	binary.LittleEndian.PutUint32(headerBuf[12:16], uint32(numParts))
+	dirPos := queryReadyGlobalDictHeader
+	for _, d := range dirEntries {
+		binary.LittleEndian.PutUint32(headerBuf[dirPos:dirPos+4], uint32(len(d.name)))
+		dirPos += 4
+		copy(headerBuf[dirPos:dirPos+len(d.name)], d.name)
+		dirPos += len(d.name)
+		binary.LittleEndian.PutUint32(headerBuf[dirPos:dirPos+4], uint32(d.emptyGlobal))
+		dirPos += 4
+		binary.LittleEndian.PutUint32(headerBuf[dirPos:dirPos+4], uint32(d.numValues))
+		dirPos += 4
+		binary.LittleEndian.PutUint64(headerBuf[dirPos:dirPos+8], uint64(d.stringsOff))
+		dirPos += 8
+		binary.LittleEndian.PutUint64(headerBuf[dirPos:dirPos+8], uint64(d.stringsLen))
+		dirPos += 8
+		binary.LittleEndian.PutUint64(headerBuf[dirPos:dirPos+8], uint64(d.strEndsOff))
+		dirPos += 8
+		binary.LittleEndian.PutUint64(headerBuf[dirPos:dirPos+8], uint64(d.partOffsOff))
+		dirPos += 8
+		binary.LittleEndian.PutUint64(headerBuf[dirPos:dirPos+8], uint64(d.remapsOff))
+		dirPos += 8
+		binary.LittleEndian.PutUint32(headerBuf[dirPos:dirPos+4], uint32(d.remapsCount))
+		dirPos += 4
+	}
+	if err := writeAllAt(rw, headerBuf, gdBaseOffset); err != nil {
+		return 0, 0, 0, err
+	}
+
+	// Compute QRGD Castagnoli CRC-32C sequentially via ReadAt in a 256 KiB scratch buffer.
+	const crcBufSize = 256 << 10
+	crcBuf := make([]byte, min(cursor, crcBufSize))
+	var gdCRC uint32
+	for off := 0; off < cursor; {
+		n := min(len(crcBuf), cursor-off)
+		if err := readFullAt(rw, crcBuf[:n], gdBaseOffset+int64(off)); err != nil {
+			return 0, 0, 0, err
+		}
+		gdCRC = crc32.Update(gdCRC, queryReadyBaseCRCTable, crcBuf[:n])
+		off += n
+	}
+	return cursor, gdCRC, peakBufBytes, nil
 }
 
 func parseQueryReadyGlobalDictSection(data []byte, expectedParts int) (map[string]queryReadyPersistedGlobalDictView, error) {
@@ -479,9 +1291,11 @@ func parseQueryReadyGlobalDictSection(data []byte, expectedParts int) (map[strin
 	if got := binary.LittleEndian.Uint16(data[4:6]); got != queryReadyGlobalDictVersion {
 		return nil, fmt.Errorf("typedcolumn: unsupported global dict version %d", got)
 	}
-	if binary.LittleEndian.Uint16(data[6:8]) != 0 {
-		return nil, errors.New("typedcolumn: global dict reserved header bytes are nonzero")
+	flags := binary.LittleEndian.Uint16(data[6:8])
+	if flags&^queryReadyGlobalDictFlagLexSorted != 0 {
+		return nil, fmt.Errorf("typedcolumn: global dict unsupported flags 0x%x", flags)
 	}
+	lexSorted := flags&queryReadyGlobalDictFlagLexSorted != 0
 	dataLen := uint64(len(data))
 	numColsU64 := uint64(binary.LittleEndian.Uint32(data[8:12]))
 	numPartsU64 := uint64(binary.LittleEndian.Uint32(data[12:16]))
@@ -556,6 +1370,7 @@ func parseQueryReadyGlobalDictSection(data []byte, expectedParts int) (map[strin
 			emptyGlobal: emptyGlobal,
 			numValues:   int(numValuesU64),
 			numParts:    numParts,
+			lexSorted:   lexSorted,
 			strings:     data[stringsOff : stringsOff+stringsLen],
 			strEndOffs:  data[strEndsOff : strEndsOff+strEndsLen],
 			partOffs:    data[partOffsOff : partOffsOff+partOffsLen],

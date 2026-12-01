@@ -274,27 +274,63 @@ func (c *queryReadyBuildCoordinator) prepare(ctx context.Context, request queryR
 		QueueCapacity: 0, QueueWaitTime: queueWait,
 	}
 	var payload []byte
+	var streamedRef ColumnAssetRef
+	var streamedToManager bool
 	var dependencies []typedcolumn.QueryReadyBaseDependency
 	var kind ColumnAssetKind
 	var partID uint64
 	switch request.Kind {
 	case queryReadyBuildBase:
+		kind, partID = ColumnAssetKindQueryReadyBase, queryReadyBaseAssetPartID
 		var built typedcolumn.QueryReadyBaseBuildResult
 		var err error
 		if request.StreamingBasePlan != nil {
-			built, err = request.StreamingBasePlan.Emit(request.StreamingBaseLoad)
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			meta := c.collection.Meta()
+			if meta.Options.ColumnStore == nil || meta.Options.ColumnStore.AssetManager == nil {
+				return nil, errors.New("collections: query-ready build requires existing column asset manager")
+			}
+			prepareStarted := time.Now()
+			streamedRef, err = writeColumnAssetStreamToManager(
+				c.collection.db.ColumnAssetRootDir(),
+				*meta.Options.ColumnStore,
+				kind,
+				request.Identity.Generation,
+				partID,
+				func(rw ColumnAssetStreamReadWriter) (int64, error) {
+					var emitErr error
+					built, emitErr = request.StreamingBasePlan.EmitToReadWriterAt(rw, request.StreamingBaseLoad)
+					if emitErr != nil {
+						return 0, emitErr
+					}
+					return built.Stats.OutputBytes, nil
+				},
+			)
+			if err != nil {
+				return nil, err
+			}
+			streamedToManager = true
+			totalStreamElapsed := time.Since(prepareStarted)
+			if totalStreamElapsed > built.Stats.BuildTime {
+				stats.AssetPreparationTime = totalStreamElapsed - built.Stats.BuildTime
+			}
 		} else {
 			built, err = typedcolumn.BuildQueryReadyBaseGeneration(request.Identity, request.Parts)
-		}
-		if err != nil {
-			return nil, err
+			if err != nil {
+				return nil, err
+			}
 		}
 		payload, dependencies = built.Bytes, built.Dependencies
-		kind, partID = ColumnAssetKindQueryReadyBase, queryReadyBaseAssetPartID
 		stats.Rows, stats.InputBytes, stats.OutputBytes = built.Stats.Rows, built.Stats.InputBytes, built.Stats.OutputBytes
 		stats.BytesCopied, stats.BytesHashed, stats.BytesChecksummed = built.Stats.BytesCopied, built.Stats.BytesHashed, built.Stats.BytesChecksummed
 		stats.ExecutionBytes, stats.ExecutionColumns = built.Stats.ExecutionBytes, built.Stats.ExecutionColumns
-		stats.EncodedBufferPeakBytes, stats.BaseBuildTime = built.Stats.OutputBytes, built.Stats.BuildTime
+		peakEncoded := built.Stats.PeakEncodedBufferBytes
+		if peakEncoded == 0 {
+			peakEncoded = built.Stats.OutputBytes
+		}
+		stats.EncodedBufferPeakBytes, stats.BaseBuildTime = peakEncoded, built.Stats.BuildTime
 	case queryReadyBuildDelta:
 		built, err := typedcolumn.BuildQueryReadyDeltaGeneration(request.Identity, request.Parts, request.Tombstones)
 		if err != nil {
@@ -338,22 +374,31 @@ func (c *queryReadyBuildCoordinator) prepare(ctx context.Context, request queryR
 		return nil, err
 	}
 
-	meta := c.collection.Meta()
-	if meta.Options.ColumnStore == nil || meta.Options.ColumnStore.AssetManager == nil {
-		return nil, errors.New("collections: query-ready build requires existing column asset manager")
+	var ref ColumnAssetRef
+	var assetBytes int64
+	if streamedToManager {
+		ref = streamedRef
+		assetBytes = stats.OutputBytes
+	} else {
+		meta := c.collection.Meta()
+		if meta.Options.ColumnStore == nil || meta.Options.ColumnStore.AssetManager == nil {
+			return nil, errors.New("collections: query-ready build requires existing column asset manager")
+		}
+		prepareStarted := time.Now()
+		var err error
+		ref, err = writeColumnAssetToManager(c.collection.db.ColumnAssetRootDir(), *meta.Options.ColumnStore, payload, kind, request.Identity.Generation, partID)
+		stats.AssetPreparationTime = time.Since(prepareStarted)
+		if err != nil {
+			return nil, err
+		}
+		assetBytes = int64(len(payload))
 	}
-	prepareStarted := time.Now()
-	ref, err := writeColumnAssetToManager(c.collection.db.ColumnAssetRootDir(), *meta.Options.ColumnStore, payload, kind, request.Identity.Generation, partID)
-	stats.AssetPreparationTime = time.Since(prepareStarted)
-	if err != nil {
-		return nil, err
-	}
-	asset := ColumnPreparedAsset{Ref: ref, Rows: queryReadyRowsAsInt(stats.Rows), Bytes: int64(len(payload)), GenerationID: request.Identity.Generation, Reason: "query_ready_build"}
+	asset := ColumnPreparedAsset{Ref: ref, Rows: queryReadyRowsAsInt(stats.Rows), Bytes: assetBytes, GenerationID: request.Identity.Generation, Reason: "query_ready_build"}
 	assetPath, err := columnAssetSegmentPath(c.collection.db.ColumnAssetRootDir(), ref)
 	if err != nil {
 		return nil, err
 	}
-	stats.BytesChecksummed += int64(len(payload))
+	stats.BytesChecksummed += assetBytes
 	cleanup := true
 	defer func() {
 		if retErr != nil && cleanup {
@@ -383,7 +428,7 @@ func (c *queryReadyBuildCoordinator) prepare(ctx context.Context, request queryR
 
 func estimateQueryReadyBuildWorkingBytes(request queryReadyBuildRequest) (int64, error) {
 	if request.Kind == queryReadyBuildBase && request.StreamingBasePlan != nil {
-		return request.StreamingBasePlan.EstimatedPeakBytes()
+		return request.StreamingBasePlan.EstimatedStreamingFilePeakBytes()
 	}
 	// These estimates intentionally cover allocations created after admission,
 	// not the immutable input images already owned by the caller. In addition to

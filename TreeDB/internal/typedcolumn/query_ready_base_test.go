@@ -743,7 +743,7 @@ func TestQueryReadyStreamingPlanReservesGlobalDictMergeWorkspace(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EstimatedPeakBytes: %v", err)
 	}
-	minExpected := plan.OutputBytes() + int64(plan.maxGlobalDictBytes)*8
+	minExpected := plan.OutputBytes() + int64(plan.maxGlobalDictBytes)*QueryReadyGlobalDictMergeWorkspaceMultiplier
 	if peak < minExpected {
 		t.Fatalf("EstimatedPeakBytes=%d < minExpected=%d (global dict merge workspace not reserved)", peak, minExpected)
 	}
