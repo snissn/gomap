@@ -38,9 +38,12 @@ type ParallelRowScanOptions struct {
 // returns. Callers must not mutate or retain borrowed slices and must not
 // reenter Collection from within workerFn.
 //
-// When the collection uses native JSON mode, column-reconstructed documents,
-// primary overlay roots, a single partition, or Workers == 1, the scan cleanly
-// falls back to a single worker (workerID == 0).
+// When the collection uses native JSON mode with clean persisted cuts (no
+// in-memory delta layers, no column reconstruction, and multiple partitions),
+// it scans partitions concurrently across up to opts.Workers workers. When
+// in-memory layers exist, column-reconstructed documents, primary overlay roots,
+// a single partition, or Workers == 1 apply, the scan cleanly falls back to a
+// single worker (workerID == 0).
 func (c *Collection) ScanBorrowedDocumentsParallel(
 	ctx context.Context,
 	opts ParallelRowScanOptions,
@@ -70,7 +73,7 @@ func (c *Collection) ScanBorrowedDocumentsParallel(
 		if len(opts.StartID) > 0 && len(opts.EndID) > 0 && bytes.Compare(opts.StartID, opts.EndID) >= 0 {
 			return nil
 		}
-		return c.nativeScanBorrowedDocumentsParallelFallback(ctx, opts.StartID, opts.EndID, workerFn)
+		return c.nativeScanBorrowedDocumentsParallel(ctx, workers, opts.StartID, opts.EndID, workerFn)
 	}
 	if c.db == nil {
 		return errCollectionDBNil
@@ -400,8 +403,9 @@ func runSingleWorkerColumnReconstructFallback(
 	return workerFn(0, next)
 }
 
-func (c *Collection) nativeScanBorrowedDocumentsParallelFallback(
+func (c *Collection) nativeScanBorrowedDocumentsParallel(
 	ctx context.Context,
+	workers int,
 	startID, endID []byte,
 	workerFn func(workerID int, next func() (BorrowedDocumentRecord, bool, error)) error,
 ) (resultErr error) {
@@ -413,25 +417,288 @@ func (c *Collection) nativeScanBorrowedDocumentsParallelFallback(
 		return err
 	}
 	defer func() { resultErr = errors.Join(resultErr, read.Close()) }()
-	return read.scanBorrowedDocumentsRange(ctx, startID, endID, workerFn)
+	return read.scanBorrowedDocumentsRange(ctx, workers, startID, endID, workerFn)
+}
+
+func nativeParReadLeafFunc(capture backenddb.NativeSemanticCapture, snap *backenddb.Snapshot) func(page.LeafLogPtr, []byte) ([]byte, error) {
+	if physical, ok := capture.(backenddb.NativePhysicalLeafReader); ok {
+		return physical.NativeLeafPage
+	}
+	allocator := capture.NativeAllocator()
+	return func(ptr page.LeafLogPtr, dst []byte) ([]byte, error) {
+		return readNativeSnapshotLeaf(snap, allocator, ptr, dst)
+	}
+}
+
+func nativeParRunRanges(
+	ctx context.Context,
+	capture backenddb.NativeSemanticCapture,
+	snap *backenddb.Snapshot,
+	baseRoot uint64,
+	ranges []tree.KeyRange,
+	workers int,
+	workerFn func(workerID int, next func() (BorrowedDocumentRecord, bool, error)) error,
+) error {
+	n := workers
+	if len(ranges) < n {
+		n = len(ranges)
+	}
+	allocator := capture.NativeAllocator()
+	const initialValueScratchCap = 512
+	initialValueScratchCharge := memtable.COWAllocationCharge(initialValueScratchCap)
+	projWorkspaceCharge := memtable.COWAllocationCharge(uint64(unsafe.Sizeof(tree.OwnedPointerProjectionWorkspace{})))
+	projStorageCharge := memtable.COWAllocationCharge(tree.OwnedPointerProjectionAllocationSize())
+	initialCharge := projWorkspaceCharge + projStorageCharge + initialValueScratchCharge
+
+	leases := make([]*memtable.COWExternalLease, 0, n)
+	for i := 0; i < n; i++ {
+		lease, err := allocator.AdmitNativeBytes(initialCharge)
+		if err != nil {
+			if len(leases) == 0 {
+				return err
+			}
+			break
+		}
+		leases = append(leases, lease)
+	}
+	n = len(leases)
+
+	readLeaf := nativeParReadLeafFunc(capture, snap)
+	physicalValInto, hasValInto := capture.(nativePhysicalValueIntoReader)
+	physicalVal, _ := capture.(backenddb.NativePhysicalValueReader)
+
+	scanCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var nextRangeIdx atomic.Uint64
+	var cancelled atomic.Bool
+	var errMu sync.Mutex
+	var firstErr error
+	recordErr := func(err error) {
+		if err == nil {
+			return
+		}
+		errMu.Lock()
+		if firstErr == nil {
+			firstErr = err
+		}
+		errMu.Unlock()
+		cancelled.Store(true)
+		cancel()
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(n)
+	for workerID := 0; workerID < n; workerID++ {
+		go func(id int, lease *memtable.COWExternalLease) {
+			defer wg.Done()
+			var curIt iterator.UnsafeIterator
+			var needAdvance bool
+			var rowsSinceCtxCheck int
+			var projection tree.OwnedPointerProjectionWorkspace
+			var projAdmitted bool
+			charge := initialCharge
+			valueScratchCharge := initialValueScratchCharge
+			valueScratch := make([]byte, 0, initialValueScratchCap)
+
+			closeCur := func() error {
+				if curIt == nil {
+					return nil
+				}
+				err := curIt.Close()
+				curIt = nil
+				needAdvance = false
+				projection.Reset()
+				return err
+			}
+			defer func() {
+				if err := closeCur(); err != nil {
+					recordErr(err)
+				}
+				projection = tree.OwnedPointerProjectionWorkspace{}
+				valueScratch = nil
+				lease.Close()
+			}()
+
+			base, err := snap.NativeReaderAtRoot(baseRoot)
+			if err != nil {
+				recordErr(err)
+				return
+			}
+
+			admit := func(delta uint64) error {
+				if delta > ^uint64(0)-charge {
+					return memtable.ErrCOWCapacity
+				}
+				if err := lease.Resize(charge + delta); err != nil {
+					return err
+				}
+				charge += delta
+				return nil
+			}
+			admitProj := func(rawBytes uint64) error {
+				chargeBytes := memtable.COWAllocationCharge(rawBytes)
+				if !projAdmitted && chargeBytes <= projStorageCharge {
+					projAdmitted = true
+					return nil
+				}
+				return admit(chargeBytes)
+			}
+
+			next := func() (BorrowedDocumentRecord, bool, error) {
+				if cancelled.Load() {
+					_ = closeCur()
+					return BorrowedDocumentRecord{}, false, scanCtx.Err()
+				}
+				rowsSinceCtxCheck++
+				if rowsSinceCtxCheck >= 256 {
+					rowsSinceCtxCheck = 0
+					if err := scanCtx.Err(); err != nil {
+						cancelled.Store(true)
+						_ = closeCur()
+						return BorrowedDocumentRecord{}, false, err
+					}
+				}
+				for {
+					if curIt == nil {
+						if err := scanCtx.Err(); err != nil {
+							cancelled.Store(true)
+							return BorrowedDocumentRecord{}, false, err
+						}
+						idx := int(nextRangeIdx.Add(1) - 1)
+						if idx >= len(ranges) {
+							return BorrowedDocumentRecord{}, false, nil
+						}
+						kr := ranges[idx]
+						it, err := base.OwnedPointerProjectionIteratorWithWorkspace(kr.Start, kr.End, readLeaf, &projection, admitProj)
+						if err != nil {
+							return BorrowedDocumentRecord{}, false, err
+						}
+						curIt = it
+						needAdvance = false
+					} else if needAdvance {
+						curIt.Next()
+						needAdvance = false
+					}
+					for curIt.Valid() {
+						value, ptr, flags, _ := iterator.UnsafeEntryWithRevision(curIt)
+						if err := curIt.Error(); err != nil {
+							_ = closeCur()
+							return BorrowedDocumentRecord{}, false, err
+						}
+						if flags&node.FlagTombstone != 0 {
+							curIt.Next()
+							continue
+						}
+						recID := curIt.UnsafeKey()
+						var doc []byte
+						if flags&node.FlagPointer != 0 {
+							if hasValInto {
+								val, err := physicalValInto.NativeValueAtPointerInto(ptr, valueScratch[:0], nil)
+								if err != nil {
+									_ = closeCur()
+									return BorrowedDocumentRecord{}, false, err
+								}
+								if newCharge := memtable.COWAllocationCharge(uint64(cap(val))); newCharge > valueScratchCharge {
+									if err := admit(newCharge - valueScratchCharge); err != nil {
+										_ = closeCur()
+										return BorrowedDocumentRecord{}, false, err
+									}
+									valueScratchCharge = newCharge
+								}
+								valueScratch = val
+								doc = val
+							} else {
+								val, err := physicalVal.NativeValueAtPointer(ptr, nil)
+								if err != nil {
+									_ = closeCur()
+									return BorrowedDocumentRecord{}, false, err
+								}
+								doc = val
+							}
+						} else {
+							doc = value
+						}
+						needAdvance = true
+						return BorrowedDocumentRecord{ID: recID, Document: doc}, true, nil
+					}
+					itErr := curIt.Error()
+					closeErr := closeCur()
+					if itErr != nil {
+						return BorrowedDocumentRecord{}, false, itErr
+					}
+					if closeErr != nil {
+						return BorrowedDocumentRecord{}, false, closeErr
+					}
+				}
+			}
+
+			if err := workerFn(id, next); err != nil {
+				recordErr(err)
+			}
+		}(workerID, leases[workerID])
+	}
+
+	wg.Wait()
+	if firstErr != nil {
+		return firstErr
+	}
+	return ctx.Err()
 }
 
 func (r *NativeJSONRead) scanBorrowedDocumentsRange(
 	ctx context.Context,
+	workers int,
 	startID, endID []byte,
 	workerFn func(workerID int, next func() (BorrowedDocumentRecord, bool, error)) error,
 ) (resultErr error) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if r.capture == nil || r.failure != nil || r.closing || r.visits == ^uint32(0) {
+		r.mu.Unlock()
 		return backenddb.ErrClosed
 	}
 	if r.domain.domain == nil {
+		r.mu.Unlock()
 		return nil
 	}
 	if len(startID) > page.PageSize || len(endID) > page.PageSize {
+		r.mu.Unlock()
 		return memtable.ErrCOWCapacity
 	}
+	typed := nativeTypedMeta(r.meta)
+	reconstruct := nativeScanNeedsReconstruct(r.meta, typed)
+	if workers > 1 && !reconstruct && r.domain.hasBase && r.domain.domain.baseRoot != 0 && !r.domain.domain.nativeParHasMemoryLayers() {
+		_, hasValInto := r.capture.(nativePhysicalValueIntoReader)
+		_, hasVal := r.capture.(backenddb.NativePhysicalValueReader)
+		snap := r.capture.Snapshot()
+		if snap != nil && (hasValInto || hasVal) {
+			ranges, err := snap.PartitionRootKeyRanges(r.domain.domain.baseRoot, startID, endID, workers*4)
+			if err != nil {
+				r.mu.Unlock()
+				return err
+			}
+			if len(ranges) == 0 {
+				r.mu.Unlock()
+				return nil
+			}
+			if len(ranges) > 1 {
+				r.visits++
+				capture := r.capture
+				baseRoot := r.domain.domain.baseRoot
+				r.mu.Unlock()
+				runErr := nativeParRunRanges(ctx, capture, snap, baseRoot, ranges, workers, workerFn)
+				r.mu.Lock()
+				r.visits--
+				closeRequested := r.closing && r.visits == 0
+				r.mu.Unlock()
+				if closeRequested {
+					runErr = errors.Join(runErr, r.Close())
+				}
+				return runErr
+			}
+		}
+	}
+	defer r.mu.Unlock()
 	const initialValueScratchCap = 512
 	valueScratchCharge := memtable.COWAllocationCharge(initialValueScratchCap)
 	charge := memtable.COWAllocationCharge(page.PageSize+1) +
@@ -467,8 +734,6 @@ func (r *NativeJSONRead) scanBorrowedDocumentsRange(
 			return nil
 		}
 		readLeaf := r.cursorReadLeaf()
-		typed := nativeTypedMeta(r.meta)
-		reconstruct := nativeScanNeedsReconstruct(r.meta, typed)
 		physicalValInto, hasValInto := r.capture.(nativePhysicalValueIntoReader)
 		forward := false
 		done := false
