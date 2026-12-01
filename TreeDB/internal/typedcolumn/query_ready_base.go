@@ -808,8 +808,6 @@ func openQueryReadyBaseGeneration(data []byte, expected QueryReadyBaseIdentity, 
 	if err := queryReadyBaseValidateZeroPadding(data[tableEnd:int(payloadOffset64)], "header"); err != nil {
 		return nil, err
 	}
-	parts := make([]QueryReadyBasePartView, 0, int(partCount))
-	dependencies := make([]QueryReadyBaseDependency, 0, int(partCount))
 	stats := QueryReadyBaseOpenStats{
 		Mapped:         mapped,
 		BytesRead:      int64(len(data)),
@@ -819,6 +817,20 @@ func openQueryReadyBaseGeneration(data []byte, expected QueryReadyBaseIdentity, 
 	if mapped {
 		stats.BytesMapped = int64(len(data))
 	}
+	type partOpenSpec struct {
+		sourceGeneration      uint64
+		partID                uint64
+		offset                int
+		rows                  int
+		manifestBytes         int
+		primaryIDBase         int64
+		primaryIDMode         QueryReadyPrimaryIDMode
+		partBytes             []byte
+		wantChecksum          [sha256.Size]byte
+		executionBytes        []byte
+		wantExecutionChecksum [sha256.Size]byte
+	}
+	specs := make([]partOpenSpec, int(partCount))
 	previousEnd := int(payloadOffset64)
 	var previousSource, previousPart uint64
 	for i := 0; i < int(partCount); i++ {
@@ -855,33 +867,6 @@ func openQueryReadyBaseGeneration(data []byte, expected QueryReadyBaseIdentity, 
 		if err := queryReadyBaseValidateZeroPadding(data[previousEnd:offset], fmt.Sprintf("before part[%d]", i)); err != nil {
 			return nil, err
 		}
-		partBytes := data[offset : offset+length]
-		var wantChecksum [sha256.Size]byte
-		copy(wantChecksum[:], entry[48:80])
-		gotChecksum := sha256.Sum256(partBytes)
-		if gotChecksum != wantChecksum {
-			return nil, fmt.Errorf("typedcolumn: query-ready base part[%d] checksum=%x want %x", i, gotChecksum, wantChecksum)
-		}
-		manifestLength, err := ColumnPartImageManifestLength(partBytes[:ColumnPartImageManifestHeaderBytes])
-		if err != nil {
-			return nil, fmt.Errorf("typedcolumn: query-ready base part[%d] manifest header: %w", i, err)
-		}
-		if manifestLength != int(manifest64) || manifestLength > len(partBytes) {
-			return nil, fmt.Errorf("typedcolumn: query-ready base part[%d] manifest bytes=%d want %d", i, manifestLength, manifest64)
-		}
-		image, err := ParseColumnPartImageManifest(partBytes[:manifestLength], len(partBytes))
-		if err != nil {
-			return nil, fmt.Errorf("typedcolumn: query-ready base part[%d] manifest: %w", i, err)
-		}
-		image.Bytes = partBytes
-		if image.PartID != partID || image.Rows != int(rows64) {
-			return nil, fmt.Errorf("typedcolumn: query-ready base part[%d] identity part/rows=%d/%d want %d/%d", i, image.PartID, image.Rows, partID, rows64)
-		}
-		// Decode only bounded structural metadata. Encoded column payloads and
-		// dictionaries remain mmap-backed and are not decoded or copied.
-		if err := validateQueryReadyBasePartStructures(image); err != nil {
-			return nil, fmt.Errorf("typedcolumn: query-ready base part[%d] validate structures: %w", i, err)
-		}
 		executionOffset, executionLength := int(executionOffset64), int(executionLength64)
 		imageEnd := offset + length
 		if executionOffset < imageEnd || executionOffset%queryReadyExecutionImagePayloadAlign != 0 || executionLength < queryReadyExecutionImageHeaderBytes || executionLength > len(data)-executionOffset {
@@ -890,29 +875,113 @@ func openQueryReadyBaseGeneration(data []byte, expected QueryReadyBaseIdentity, 
 		if err := queryReadyBaseValidateZeroPadding(data[imageEnd:executionOffset], fmt.Sprintf("before part[%d] execution", i)); err != nil {
 			return nil, err
 		}
-		executionBytes := data[executionOffset : executionOffset+executionLength]
-		var wantExecutionChecksum [sha256.Size]byte
-		copy(wantExecutionChecksum[:], entry[112:144])
-		if got := sha256.Sum256(executionBytes); got != wantExecutionChecksum {
-			return nil, fmt.Errorf("typedcolumn: query-ready base part[%d] execution checksum=%x want %x", i, got, wantExecutionChecksum)
+		spec := partOpenSpec{
+			sourceGeneration: sourceGeneration,
+			partID:           partID,
+			offset:           offset,
+			rows:             int(rows64),
+			manifestBytes:    int(manifest64),
+			primaryIDBase:    primaryIDBase,
+			primaryIDMode:    primaryIDMode,
+			partBytes:        data[offset : offset+length],
+			executionBytes:   data[executionOffset : executionOffset+executionLength],
 		}
-		execution, err := parseQueryReadyExecutionImage(executionBytes, image.Rows)
-		if err != nil {
-			return nil, fmt.Errorf("typedcolumn: query-ready base part[%d] execution image: %w", i, err)
-		}
-		dependency := QueryReadyBaseDependency{SourceGeneration: sourceGeneration, PartID: partID, Rows: image.Rows, ImageBytes: len(partBytes), ImageChecksum: wantChecksum, PrimaryIDMode: primaryIDMode, PrimaryIDBase: primaryIDBase}
-		dependencies = append(dependencies, dependency)
-		parts = append(parts, QueryReadyBasePartView{Dependency: dependency, Offset: offset, Image: image, Execution: execution})
-		stats.Parts++
-		stats.Rows += int64(image.Rows)
-		stats.BytesDecoded += int64(manifestLength + queryReadyBaseStructuralBytes(image))
-		stats.ExecutionBytes += int64(executionLength)
-		stats.ExecutionColumns += len(execution.columns)
+		copy(spec.wantChecksum[:], entry[48:80])
+		copy(spec.wantExecutionChecksum[:], entry[112:144])
+		specs[i] = spec
 		previousSource, previousPart = sourceGeneration, partID
 		previousEnd = executionOffset + executionLength
 	}
 	if previousEnd != len(data) {
 		return nil, fmt.Errorf("typedcolumn: query-ready base has %d trailing bytes after final part", len(data)-previousEnd)
+	}
+	parts := make([]QueryReadyBasePartView, len(specs))
+	dependencies := make([]QueryReadyBaseDependency, len(specs))
+	decodedBytes := make([]int64, len(specs))
+	validatePart := func(i int) error {
+		spec := &specs[i]
+		gotChecksum := sha256.Sum256(spec.partBytes)
+		if gotChecksum != spec.wantChecksum {
+			return fmt.Errorf("typedcolumn: query-ready base part[%d] checksum=%x want %x", i, gotChecksum, spec.wantChecksum)
+		}
+		manifestLength, err := ColumnPartImageManifestLength(spec.partBytes[:ColumnPartImageManifestHeaderBytes])
+		if err != nil {
+			return fmt.Errorf("typedcolumn: query-ready base part[%d] manifest header: %w", i, err)
+		}
+		if manifestLength != spec.manifestBytes || manifestLength > len(spec.partBytes) {
+			return fmt.Errorf("typedcolumn: query-ready base part[%d] manifest bytes=%d want %d", i, manifestLength, spec.manifestBytes)
+		}
+		image, err := ParseColumnPartImageManifest(spec.partBytes[:manifestLength], len(spec.partBytes))
+		if err != nil {
+			return fmt.Errorf("typedcolumn: query-ready base part[%d] manifest: %w", i, err)
+		}
+		image.Bytes = spec.partBytes
+		if image.PartID != spec.partID || image.Rows != spec.rows {
+			return fmt.Errorf("typedcolumn: query-ready base part[%d] identity part/rows=%d/%d want %d/%d", i, image.PartID, image.Rows, spec.partID, spec.rows)
+		}
+		// Decode only bounded structural metadata. Encoded column payloads and
+		// dictionaries remain mmap-backed and are not decoded or copied.
+		if err := validateQueryReadyBasePartStructures(image); err != nil {
+			return fmt.Errorf("typedcolumn: query-ready base part[%d] validate structures: %w", i, err)
+		}
+		if got := sha256.Sum256(spec.executionBytes); got != spec.wantExecutionChecksum {
+			return fmt.Errorf("typedcolumn: query-ready base part[%d] execution checksum=%x want %x", i, got, spec.wantExecutionChecksum)
+		}
+		execution, err := parseQueryReadyExecutionImage(spec.executionBytes, image.Rows)
+		if err != nil {
+			return fmt.Errorf("typedcolumn: query-ready base part[%d] execution image: %w", i, err)
+		}
+		dependency := QueryReadyBaseDependency{SourceGeneration: spec.sourceGeneration, PartID: spec.partID, Rows: image.Rows, ImageBytes: len(spec.partBytes), ImageChecksum: spec.wantChecksum, PrimaryIDMode: spec.primaryIDMode, PrimaryIDBase: spec.primaryIDBase}
+		dependencies[i] = dependency
+		parts[i] = QueryReadyBasePartView{Dependency: dependency, Offset: spec.offset, Image: image, Execution: execution}
+		decodedBytes[i] = int64(manifestLength + queryReadyBaseStructuralBytes(image))
+		return nil
+	}
+	workers := runtime.GOMAXPROCS(0)
+	if workers > 12 {
+		workers = 12
+	}
+	if workers > len(specs) {
+		workers = len(specs)
+	}
+	if workers <= 1 {
+		for i := range specs {
+			if err := validatePart(i); err != nil {
+				return nil, err
+			}
+		}
+	} else {
+		errs := make([]error, len(specs))
+		var nextIdx atomic.Int64
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for w := 0; w < workers; w++ {
+			go func() {
+				defer wg.Done()
+				for {
+					i := int(nextIdx.Add(1) - 1)
+					if i >= len(specs) {
+						return
+					}
+					if err := validatePart(i); err != nil {
+						errs[i] = err
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		for _, err := range errs {
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	for i := range parts {
+		stats.Parts++
+		stats.Rows += int64(parts[i].Image.Rows)
+		stats.BytesDecoded += decodedBytes[i]
+		stats.ExecutionBytes += int64(len(specs[i].executionBytes))
+		stats.ExecutionColumns += len(parts[i].Execution.columns)
 	}
 	stats.ValidationTime = time.Since(started)
 	stats.OpenTime = stats.ValidationTime
