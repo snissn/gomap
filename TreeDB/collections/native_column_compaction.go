@@ -32,7 +32,7 @@ func (c *Collection) nativeColumnStoreCompact(ctx context.Context, options Colum
 	if c.manager.isClosing() {
 		return ColumnStoreCompactStats{}, backenddb.ErrClosed
 	}
-	if !nativeTypedMeta(c.currentMeta()) {
+	if !nativeTypedMeta(c.currentMeta()) || options.MergeInsertOnlyParts {
 		return ColumnStoreCompactStats{}, backenddb.ErrNativeSemanticUnsupported
 	}
 	operation := &nativeColumnCompaction{collection: c, ctx: ctx, options: options}

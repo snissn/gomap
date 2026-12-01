@@ -168,7 +168,7 @@ func canonicalColumnStoreTypedColumnCompression(name string, raw ColumnStoreType
 	case "lz4":
 		return ColumnStoreTypedColumnCompressionLZ4, nil
 	case "zstd":
-		if name == "typed_column_section_compression" {
+		if name == "typed_column_section_compression" || name == "typed_column_compression" {
 			return ColumnStoreTypedColumnCompressionZSTD, nil
 		}
 		return "", fmt.Errorf("%w: unsupported %s zstd (zstd is currently benchmark-relaxed/internal only)", errTypedColumnProductionLayoutUnsupported, name)

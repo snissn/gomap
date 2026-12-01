@@ -445,7 +445,7 @@ func (c *Collection) PrepareQueryReadyColumnGeneration(ctx context.Context, opti
 	if err != nil {
 		return nil, err
 	}
-	if descriptor.Offset <= 0 || descriptor.Length <= 0 || descriptor.Identity.Generation == 0 || descriptor.Kind != typedcolumn.QueryReadyGenerationBase {
+	if descriptor.Offset < 0 || descriptor.Length <= 0 || descriptor.Identity.Generation == 0 || descriptor.Kind != typedcolumn.QueryReadyGenerationBase {
 		return nil, fmt.Errorf("collections: query-ready preparation produced invalid M3 descriptor %+v", descriptor)
 	}
 	files := QueryReadyColumnGenerationFiles{Base: QueryReadyColumnGenerationFile{

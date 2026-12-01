@@ -22,6 +22,15 @@ type ColumnStoreCompactOptions struct {
 	// materialize the latest-visible row set. The zero value uses the default
 	// column-asset read policy.
 	ReadIntegrity ColumnAssetReadIntegrity
+	// MergeInsertOnlyParts merges small insert-only typed-column generations
+	// into bounded-memory merged generations even when there are no mutation parts.
+	MergeInsertOnlyParts bool
+	// TargetMergedPartRows targets this many rows per merged generation when
+	// MergeInsertOnlyParts is enabled. Zero defaults to DefaultTargetMergedPartRows.
+	TargetMergedPartRows int
+	// TypedColumnCompression optionally overrides declared-column granule
+	// compression (e.g. zstd) for merged parts built during compaction.
+	TypedColumnCompression ColumnStoreTypedColumnCompression
 }
 
 var (
@@ -132,6 +141,19 @@ func (c *Collection) columnStoreCompact(ctx context.Context, opts ColumnStoreCom
 
 	if err := columnStoreCompactionRejectUnsupportedManifestRecords(state.records); err != nil {
 		return stats, err
+	}
+
+	if opts.MergeInsertOnlyParts && state.cfg.PhysicalMutationParts == 0 {
+		forceRecompress := opts.TypedColumnCompression != "" && opts.TypedColumnCompression != state.cfg.TypedColumnCompression
+		windows, hasMutation, err := planInsertOnlyCompactionMergeWindows(state.records, opts.TargetMergedPartRows, forceRecompress)
+		if err != nil {
+			return stats, err
+		}
+		if !hasMutation {
+			closeState()
+			closeState = nil
+			return c.columnStoreCompactInsertOnlyMerge(ctx, windows, opts, stats)
+		}
 	}
 
 	rows, visibilityDiag, err := c.materializeColumnStoreCompactionRows(ctx, state, opts.ReadIntegrity)
