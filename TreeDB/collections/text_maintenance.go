@@ -345,6 +345,17 @@ func appendSingleTextV2IndexMutationDeltas(
 		}
 	}
 
+	type pendingTextV2PositionDoc struct {
+		ordinal    uint64
+		generation uint64
+		analysis   textAnalyzedDocument
+	}
+	var pendingPositionDocs []pendingTextV2PositionDoc
+	parallelPositions := def.StorePositions && opts.textMaterializationAdmit == nil && len(orderedMutations) >= parallelTextV2AnalysisMin
+	if parallelPositions {
+		pendingPositionDocs = make([]pendingTextV2PositionDoc, 0, len(orderedMutations))
+	}
+
 	for mutationIndex, mutation := range orderedMutations {
 		if len(mutation.documentID) == 0 {
 			return errors.New("collections: text-v2 index maintenance document id cannot be empty")
@@ -475,7 +486,57 @@ func appendSingleTextV2IndexMutationDeltas(
 				if err := postingBuilder.addDocument(def, nextDoc.Ordinal, nextDoc.Generation, newAnalysis); err != nil {
 					return err
 				}
-				if _, _, err := addTextV2PositionEntriesForDocument(positionsTable, def, nextDoc.Ordinal, nextDoc.Generation, newAnalysis); err != nil {
+				if parallelPositions {
+					pendingPositionDocs = append(pendingPositionDocs, pendingTextV2PositionDoc{
+						ordinal:    nextDoc.Ordinal,
+						generation: nextDoc.Generation,
+						analysis:   newAnalysis,
+					})
+				} else if _, _, err := addTextV2PositionEntriesForDocument(positionsTable, def, nextDoc.Ordinal, nextDoc.Generation, newAnalysis); err != nil {
+					return err
+				}
+			}
+		}
+	}
+
+	if len(pendingPositionDocs) > 0 {
+		workers := min(runtime.GOMAXPROCS(0), 12)
+		if workers > len(pendingPositionDocs) {
+			workers = len(pendingPositionDocs)
+		}
+		if workers > 1 {
+			encodedDocs := make([]encodedTextV2DocumentPositions, len(pendingPositionDocs))
+			encodedErrs := make([]error, len(pendingPositionDocs))
+			var nextIdx atomic.Int64
+			var wg sync.WaitGroup
+			wg.Add(workers)
+			for range workers {
+				go func() {
+					defer wg.Done()
+					for {
+						i := int(nextIdx.Add(1) - 1)
+						if i >= len(pendingPositionDocs) {
+							return
+						}
+						p := pendingPositionDocs[i]
+						encoded, err := encodeTextV2PositionEntriesForDocument(def, p.ordinal, p.generation, p.analysis)
+						encodedDocs[i] = encoded
+						encodedErrs[i] = err
+					}
+				}()
+			}
+			wg.Wait()
+			for _, err := range encodedErrs {
+				if err != nil {
+					return err
+				}
+			}
+			if _, _, err := applyEncodedTextV2DocumentPositions(positionsTable, encodedDocs); err != nil {
+				return err
+			}
+		} else {
+			for _, p := range pendingPositionDocs {
+				if _, _, err := addTextV2PositionEntriesForDocument(positionsTable, def, p.ordinal, p.generation, p.analysis); err != nil {
 					return err
 				}
 			}
