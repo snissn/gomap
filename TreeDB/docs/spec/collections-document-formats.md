@@ -150,8 +150,9 @@ bytes.
 records the first time a shape is seen and then emits hash-addressed `TD1H`
 insert documents for the same shape. `Collection.InsertBatchWithTemplateV1Encoder`
 teaches the encoder the numeric template IDs resolved by a successful insert, so
-later `EncodeDocument` calls can emit compact `TD1D` bytes directly when all
-templates in the document are already known. Learned numeric IDs are scoped to
+later `EncodeDocument` and `EncodeDocumentJSON` calls can emit compact `TD1D`
+bytes directly when all templates in the document are already known (falling
+back to `TD1I`/`TD1H` when an unseen shape appears). Learned numeric IDs are scoped to
 one logical collection because template IDs are collection-local. Do not reuse
 an encoder with learned IDs across collections; `InsertBatchWithTemplateV1Encoder`
 rejects a learned encoder bound to a different collection. Call `Reset` before
