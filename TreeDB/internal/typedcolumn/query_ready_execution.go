@@ -348,7 +348,7 @@ func PrepareQueryReadyOperator(reader *QueryReadyBaseDeltaReader, request QueryR
 		resultCapacity = request.TopK
 	}
 	if len(request.Predicates) == 3 && (request.Kind == QueryReadyOperatorGroupMinInt64 || request.Kind == QueryReadyOperatorGroupMaxInt64 || request.Kind == QueryReadyOperatorGroupInt64Span) {
-		workers := min(runtime.GOMAXPROCS(0), len(runner.parts), 8)
+		workers := min(runtime.GOMAXPROCS(0), len(runner.parts), 12)
 		if workers > 1 {
 			runner.fusedMin = make([]atomic.Int64, groups)
 			runner.fusedSeen = make([]atomic.Bool, groups)
@@ -403,7 +403,7 @@ func prepareQueryReadyGenerationExecutionState(parts []QueryReadyPreparedPartVie
 		readOptions.IncludeRowLocators = true
 		readOptions.ValidateRowLocators = true
 	}
-	workers := min(runtime.GOMAXPROCS(0), len(parts), 8)
+	workers := min(runtime.GOMAXPROCS(0), len(parts), 12)
 	if workers <= 1 {
 		for index, preparedPart := range parts {
 			part, err := ColumnPartFromImageWithOptions(preparedPart.View.Image, readOptions)
@@ -1857,7 +1857,7 @@ func (r *QueryReadyOperator) runDirectAnalyticParallel(stats QueryReadyExecution
 	if len(r.parts) < 4 {
 		return queryReadyFusedParallelResult{}, false
 	}
-	workers := min(runtime.GOMAXPROCS(0), len(r.parts), 8)
+	workers := min(runtime.GOMAXPROCS(0), len(r.parts), 12)
 	if workers < 2 {
 		return queryReadyFusedParallelResult{}, false
 	}
