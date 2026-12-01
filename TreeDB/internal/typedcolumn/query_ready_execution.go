@@ -558,10 +558,14 @@ func buildQueryReadyExecutionDomainFromPartImages(reader *QueryReadyBaseDeltaRea
 			hasNullable = true
 		}
 	}
-	workers := min(runtime.GOMAXPROCS(0), numParts, 8)
+	workers := min(runtime.GOMAXPROCS(0), numParts, 12)
 	if workers <= 1 {
+		var scratch []byte
 		for partIndex := 0; partIndex < numParts; partIndex++ {
-			entries, found, err := reader.partImages[partIndex].DictionaryEntriesForColumn(column)
+			var entries []dictCodeValue
+			var found bool
+			var err error
+			entries, scratch, found, err = reader.partImages[partIndex].DictionaryEntriesForColumnInto(column, scratch)
 			if err != nil {
 				return queryReadyExecutionDomain{}, fmt.Errorf("typedcolumn: query-ready part %d decode dictionary %s: %w", partIndex, column, err)
 			}
@@ -581,12 +585,16 @@ func buildQueryReadyExecutionDomainFromPartImages(reader *QueryReadyBaseDeltaRea
 		for w := 0; w < workers; w++ {
 			go func(worker int) {
 				defer wg.Done()
+				var scratch []byte
 				for {
 					partIndex := int(nextPart.Add(1) - 1)
 					if partIndex >= numParts {
 						return
 					}
-					entries, found, err := reader.partImages[partIndex].DictionaryEntriesForColumn(column)
+					var entries []dictCodeValue
+					var found bool
+					var err error
+					entries, scratch, found, err = reader.partImages[partIndex].DictionaryEntriesForColumnInto(column, scratch)
 					if err != nil {
 						workerErrs[worker] = fmt.Errorf("typedcolumn: query-ready part %d decode dictionary %s: %w", partIndex, column, err)
 						return

@@ -2059,28 +2059,36 @@ func (d *columnPartImageDecoder) skipStr() error {
 }
 
 func (i ColumnPartImage) DictionaryEntriesForColumn(target string) ([]dictCodeValue, bool, error) {
+	entries, _, found, err := i.DictionaryEntriesForColumnInto(target, nil)
+	return entries, found, err
+}
+
+func (i ColumnPartImage) DictionaryEntriesForColumnInto(target string, scratch []byte) ([]dictCodeValue, []byte, bool, error) {
 	if err := i.validateForRead(); err != nil {
-		return nil, false, err
+		return nil, scratch, false, err
 	}
 	sections := i.sectionsByKind(ColumnPartImageSectionDictionaries)
 	if len(sections) == 0 {
-		return nil, false, nil
+		return nil, scratch, false, nil
 	}
 	if len(sections) != 1 {
-		return nil, false, fmt.Errorf("typedcolumn: image has %d dictionary sections, want 1", len(sections))
+		return nil, scratch, false, fmt.Errorf("typedcolumn: image has %d dictionary sections, want 1", len(sections))
 	}
-	dictionaryBytes, err := i.dictionarySectionBytes(sections[0])
+	dictionaryBytes, nextScratch, err := i.dictionarySectionBytesInto(sections[0], scratch)
 	if err != nil {
-		return nil, false, err
+		return nil, nextScratch, false, err
 	}
+	var entries []dictCodeValue
+	var found bool
 	switch sections[0].Encoding {
 	case 0:
-		return decodeRawDictionarySectionForColumn(dictionaryBytes, target)
+		entries, found, err = decodeRawDictionarySectionForColumn(dictionaryBytes, target)
 	case EncodingDictionaryDense:
-		return decodeDenseDictionarySectionForColumn(dictionaryBytes, target)
+		entries, found, err = decodeDenseDictionarySectionForColumn(dictionaryBytes, target)
 	default:
-		return nil, false, fmt.Errorf("typedcolumn: dictionaries encoding=%s is unsupported", sections[0].Encoding)
+		return nil, nextScratch, false, fmt.Errorf("typedcolumn: dictionaries encoding=%s is unsupported", sections[0].Encoding)
 	}
+	return entries, nextScratch, found, err
 }
 
 func decodeRawDictionarySectionForColumn(dictionaryBytes []byte, target string) ([]dictCodeValue, bool, error) {
@@ -2818,6 +2826,38 @@ func (i ColumnPartImage) dictionarySectionBytes(section ColumnPartImageSection) 
 		rawBytes = section.Length
 	}
 	return i.sectionBytesWithKnownRawLength(section, rawBytes, maxCompressedDictionarySectionRawBytes, "dictionaries")
+}
+
+func (i ColumnPartImage) dictionarySectionBytesInto(section ColumnPartImageSection, scratch []byte) ([]byte, []byte, error) {
+	switch section.Encoding {
+	case 0, EncodingDictionaryDense:
+	default:
+		return nil, scratch, fmt.Errorf("typedcolumn: dictionaries encoding=%s is unsupported", section.Encoding)
+	}
+	rawBytes := section.RawBytes
+	if rawBytes == 0 && section.Compression == CompressionNone {
+		rawBytes = section.Length
+	}
+	payload := i.sectionBytes(section)
+	if section.Compression == CompressionZSTD {
+		if len(payload) != section.Length {
+			return nil, scratch, fmt.Errorf("typedcolumn: dictionaries section payload bytes=%d want section length=%d", len(payload), section.Length)
+		}
+		if rawBytes <= 0 || rawBytes > maxCompressedDictionarySectionRawBytes {
+			return nil, scratch, fmt.Errorf("typedcolumn: dictionaries compressed raw bytes=%d invalid or exceeds max=%d", rawBytes, maxCompressedDictionarySectionRawBytes)
+		}
+		out, err := decodeZstdPayload("dictionaries", payload, rawBytes, scratch)
+		if err != nil {
+			return nil, scratch, err
+		}
+		nextScratch := scratch
+		if cap(out) <= zstdDecoderRingMaxMemory {
+			nextScratch = out[:0]
+		}
+		return out, nextScratch, nil
+	}
+	out, err := sectionPayloadBytesWithKnownRawLength(section, payload, rawBytes, maxCompressedDictionarySectionRawBytes, "dictionaries")
+	return out, scratch, err
 }
 
 func (i ColumnPartImage) pruningMetadataSectionBytes(section ColumnPartImageSection) ([]byte, error) {
