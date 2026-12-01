@@ -610,6 +610,125 @@ func buildQueryReadyExecutionDomainFromPartImages(reader *QueryReadyBaseDeltaRea
 		}
 	}
 
+	totalEntries := 0
+	for _, entries := range perPart {
+		totalEntries += len(entries)
+	}
+	const numShards = 8
+	if totalEntries >= 16384 && workers >= 2 {
+		shardHash := func(s string) int {
+			var h uint64 = 14695981039346656037
+			n := len(s)
+			if n <= 16 {
+				for i := 0; i < n; i++ {
+					h ^= uint64(s[i])
+					h *= 1099511628211
+				}
+			} else {
+				for i := n - 12; i < n; i++ {
+					h ^= uint64(s[i])
+					h *= 1099511628211
+				}
+				h ^= uint64(s[0]) ^ (uint64(n) << 8)
+				h *= 1099511628211
+			}
+			return int((h ^ (h >> 33)) & (numShards - 1))
+		}
+		shardMaps := make([]map[string]int, numShards)
+		shardVals := make([][]string, numShards)
+		var wg sync.WaitGroup
+		wg.Add(numShards)
+		for s := 0; s < numShards; s++ {
+			go func(shard int) {
+				defer wg.Done()
+				m := make(map[string]int, totalEntries/(numShards*4)+16)
+				vals := make([]string, 0, totalEntries/(numShards*4)+16)
+				if shard == 0 && hasNullable {
+					m[""] = 0
+					vals = append(vals, "")
+				}
+				for _, entries := range perPart {
+					for _, e := range entries {
+						if shardHash(e.value) != shard {
+							continue
+						}
+						if _, ok := m[e.value]; !ok {
+							m[e.value] = len(vals)
+							vals = append(vals, e.value)
+						}
+					}
+				}
+				shardMaps[shard] = m
+				shardVals[shard] = vals
+			}(s)
+		}
+		wg.Wait()
+		shardBases := [numShards]int{}
+		totalUnique := 0
+		for s := 0; s < numShards; s++ {
+			shardBases[s] = totalUnique
+			totalUnique += len(shardVals[s])
+		}
+		domain := queryReadyExecutionDomain{
+			values:      make([]string, totalUnique),
+			byPart:      make([][]int, numParts),
+			emptyGlobal: -1,
+		}
+		for s := 0; s < numShards; s++ {
+			copy(domain.values[shardBases[s]:], shardVals[s])
+		}
+		emptyShard := shardHash("")
+		if localEmpty, ok := shardMaps[emptyShard][""]; ok {
+			domain.emptyGlobal = shardBases[emptyShard] + localEmpty
+		}
+		var nextPart atomic.Int64
+		workerErrs := make([]error, workers)
+		wg.Add(workers)
+		for w := 0; w < workers; w++ {
+			go func(worker int) {
+				defer wg.Done()
+				for {
+					partIndex := int(nextPart.Add(1) - 1)
+					if partIndex >= numParts {
+						return
+					}
+					entries := perPart[partIndex]
+					maxCode := int64(-1)
+					for _, e := range entries {
+						if e.code > maxCode {
+							maxCode = e.code
+						}
+					}
+					translation := make([]int, int(maxCode)+1)
+					for i := range translation {
+						translation[i] = -1
+					}
+					for _, e := range entries {
+						if e.code < 0 || int(e.code) >= len(translation) {
+							workerErrs[worker] = errors.New("typedcolumn: invalid query-ready dictionary translation")
+							return
+						}
+						sh := shardHash(e.value)
+						localIdx, ok := shardMaps[sh][e.value]
+						if !ok {
+							workerErrs[worker] = errors.New("typedcolumn: invalid query-ready dictionary translation")
+							return
+						}
+						translation[e.code] = shardBases[sh] + localIdx
+					}
+					domain.byPart[partIndex] = translation
+				}
+			}(w)
+		}
+		wg.Wait()
+		for _, err := range workerErrs {
+			if err != nil {
+				return queryReadyExecutionDomain{}, err
+			}
+		}
+		return domain, nil
+	}
+
 	initialCap := 16
 	if numParts > 0 && len(perPart[0]) > initialCap {
 		initialCap = len(perPart[0]) * 4

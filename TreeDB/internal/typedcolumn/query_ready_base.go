@@ -7,10 +7,12 @@ import (
 	"fmt"
 	"hash/crc32"
 	"math"
+	"runtime"
+	"sync"
+	"sync/atomic"
 	"os"
 	"slices"
 	"sort"
-	"sync"
 	"time"
 )
 
@@ -234,28 +236,52 @@ func NewQueryReadyBaseStreamingPlanner(identity QueryReadyBaseIdentity, capacity
 }
 
 // Add validates one source and records only its deterministic output metadata.
-func (p *QueryReadyBaseStreamingPlanner) Add(input QueryReadyBasePartInput) error {
+type QueryReadyBaseInspectedPart struct {
+	part           queryReadyBaseStreamingPart
+	validationTime time.Duration
+}
+
+func (p *QueryReadyBaseStreamingPlanner) InspectPart(input QueryReadyBasePartInput) (QueryReadyBaseInspectedPart, error) {
 	if p == nil {
-		return errors.New("typedcolumn: nil query-ready streaming planner")
+		return QueryReadyBaseInspectedPart{}, errors.New("typedcolumn: nil query-ready streaming planner")
 	}
 	started := time.Now()
 	parsed, execution, executionColumns, err := inspectQueryReadyBasePart(p.identity, input)
-	p.validationTime += time.Since(started)
+	dur := time.Since(started)
 	if err != nil {
-		return err
+		return QueryReadyBaseInspectedPart{}, err
 	}
 	executionUpper, err := EstimateQueryReadyExecutionImageUpperBound(parsed)
 	if err != nil {
-		return err
+		return QueryReadyBaseInspectedPart{}, err
 	}
-	part := queryReadyBaseStreamingPart{
-		ordinal:          len(p.parts),
-		sourceGeneration: input.SourceGeneration, primaryIDMode: input.PrimaryIDMode, primaryIDBase: input.PrimaryIDBase,
-		partID: parsed.PartID, rows: parsed.Rows, imageBytes: len(input.Image.Bytes), imageChecksum: sha256.Sum256(input.Image.Bytes),
-		executionBytes: len(execution), executionUpper: executionUpper, executionChecksum: sha256.Sum256(execution), executionColumns: executionColumns,
+	return QueryReadyBaseInspectedPart{
+		part: queryReadyBaseStreamingPart{
+			sourceGeneration: input.SourceGeneration, primaryIDMode: input.PrimaryIDMode, primaryIDBase: input.PrimaryIDBase,
+			partID: parsed.PartID, rows: parsed.Rows, imageBytes: len(input.Image.Bytes), imageChecksum: sha256.Sum256(input.Image.Bytes),
+			executionBytes: len(execution), executionUpper: executionUpper, executionChecksum: sha256.Sum256(execution), executionColumns: executionColumns,
+		},
+		validationTime: dur,
+	}, nil
+}
+
+func (p *QueryReadyBaseStreamingPlanner) AddInspected(inspected QueryReadyBaseInspectedPart) error {
+	if p == nil {
+		return errors.New("typedcolumn: nil query-ready streaming planner")
 	}
+	part := inspected.part
+	part.ordinal = len(p.parts)
+	p.validationTime += inspected.validationTime
 	p.parts = append(p.parts, part)
 	return nil
+}
+
+func (p *QueryReadyBaseStreamingPlanner) Add(input QueryReadyBasePartInput) error {
+	inspected, err := p.InspectPart(input)
+	if err != nil {
+		return err
+	}
+	return p.AddInspected(inspected)
 }
 
 func (p *QueryReadyBaseStreamingPlanner) Finish() (*QueryReadyBaseStreamingPlan, error) {
@@ -349,21 +375,21 @@ func (p *QueryReadyBaseStreamingPlan) Emit(load func(int) (QueryReadyBasePartInp
 	binary.LittleEndian.PutUint64(out[64:72], uint64(p.payloadOffset))
 	binary.LittleEndian.PutUint64(out[72:80], uint64(p.totalBytes))
 	dependencies := make([]QueryReadyBaseDependency, len(p.parts))
-	var rows, inputBytes, executionBytes int64
-	var executionColumns int
-	for i, expected := range p.parts {
+	emitOne := func(i int) error {
+		expected := p.parts[i]
 		input, err := load(expected.ordinal)
 		if err != nil {
-			return QueryReadyBaseBuildResult{}, err
+			return err
 		}
 		parsed, execution, columns, err := inspectQueryReadyBasePart(p.identity, input)
 		if err != nil {
-			return QueryReadyBaseBuildResult{}, err
+			return err
 		}
 		if input.SourceGeneration != expected.sourceGeneration || input.PrimaryIDMode != expected.primaryIDMode || input.PrimaryIDBase != expected.primaryIDBase || parsed.PartID != expected.partID || parsed.Rows != expected.rows || len(input.Image.Bytes) != expected.imageBytes || sha256.Sum256(input.Image.Bytes) != expected.imageChecksum || len(execution) != expected.executionBytes || sha256.Sum256(execution) != expected.executionChecksum || columns != expected.executionColumns {
-			return QueryReadyBaseBuildResult{}, fmt.Errorf("typedcolumn: query-ready streaming source[%d] changed between plan and emit", i)
+			return fmt.Errorf("typedcolumn: query-ready streaming source[%d] changed between plan and emit", i)
 		}
-		entry := out[queryReadyBaseHeaderBytes+i*queryReadyBasePartEntryBytes:]
+		entryOff := queryReadyBaseHeaderBytes + i*queryReadyBasePartEntryBytes
+		entry := out[entryOff : entryOff+queryReadyBasePartEntryBytes]
 		binary.LittleEndian.PutUint64(entry[0:8], expected.sourceGeneration)
 		binary.LittleEndian.PutUint64(entry[8:16], expected.partID)
 		binary.LittleEndian.PutUint64(entry[16:24], uint64(expected.imageOffset))
@@ -376,9 +402,53 @@ func (p *QueryReadyBaseStreamingPlan) Emit(load func(int) (QueryReadyBasePartInp
 		binary.LittleEndian.PutUint64(entry[96:104], uint64(expected.executionOffset))
 		binary.LittleEndian.PutUint64(entry[104:112], uint64(expected.executionBytes))
 		copy(entry[112:144], expected.executionChecksum[:])
-		copy(out[expected.imageOffset:], input.Image.Bytes)
-		copy(out[expected.executionOffset:], execution)
+		copy(out[expected.imageOffset:expected.imageOffset+expected.imageBytes], input.Image.Bytes)
+		copy(out[expected.executionOffset:expected.executionOffset+expected.executionBytes], execution)
 		dependencies[i] = QueryReadyBaseDependency{SourceGeneration: expected.sourceGeneration, PartID: expected.partID, Rows: expected.rows, ImageBytes: expected.imageBytes, ImageChecksum: expected.imageChecksum, PrimaryIDMode: expected.primaryIDMode, PrimaryIDBase: expected.primaryIDBase}
+		return nil
+	}
+	workers := min(runtime.GOMAXPROCS(0), len(p.parts), 8)
+	if len(p.parts) < 4 || workers <= 1 {
+		for i := range p.parts {
+			if err := emitOne(i); err != nil {
+				return QueryReadyBaseBuildResult{}, err
+			}
+		}
+	} else {
+		var nextPart atomic.Int64
+		var failed atomic.Bool
+		workerErrs := make([]error, workers)
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for w := 0; w < workers; w++ {
+			go func(worker int) {
+				defer wg.Done()
+				for {
+					if failed.Load() {
+						return
+					}
+					i := int(nextPart.Add(1) - 1)
+					if i >= len(p.parts) {
+						return
+					}
+					if err := emitOne(i); err != nil {
+						workerErrs[worker] = err
+						failed.Store(true)
+						return
+					}
+				}
+			}(w)
+		}
+		wg.Wait()
+		for _, err := range workerErrs {
+			if err != nil {
+				return QueryReadyBaseBuildResult{}, err
+			}
+		}
+	}
+	var rows, inputBytes, executionBytes int64
+	var executionColumns int
+	for _, expected := range p.parts {
 		rows += int64(expected.rows)
 		inputBytes += int64(expected.imageBytes)
 		executionBytes += int64(expected.executionBytes)
