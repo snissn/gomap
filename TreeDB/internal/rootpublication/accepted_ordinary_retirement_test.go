@@ -105,6 +105,13 @@ func TestAcceptedOrdinaryRecheckNeedsOriginalRetirement(t *testing.T) {
 	if !relaxedOK.HasPending() || !pairDenied.HasPending() {
 		t.Fatalf("refusal lost atomic pending snapshot after drain: ordinary=%t pair=%t", relaxedOK.HasPending(), pairDenied.HasPending())
 	}
+	wantDeniedFrontiers := LogicalFrontiers{V: 1, C: 1}
+	if relaxedOK.Frontiers() != wantDeniedFrontiers || pairDenied.Frontiers() != wantDeniedFrontiers {
+		t.Fatalf("refusal lost atomic frontiers after drain: ordinary=%+v pair=%+v want=%+v", relaxedOK.Frontiers(), pairDenied.Frontiers(), wantDeniedFrontiers)
+	}
+	if (AcceptedOrdinaryRefusal{}).Frontiers() != (LogicalFrontiers{}) || (AcceptedOrdinaryPairRefusal{}).Frontiers() != (LogicalFrontiers{}) {
+		t.Fatalf("zero refusal frontiers must be zero")
+	}
 
 	// Durable callers require W >= before.C; relaxed callers rely on S covering (before.V, before.C).
 	miss(durableNoWAL, true)

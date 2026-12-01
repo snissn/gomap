@@ -440,6 +440,21 @@ func (db *DB) PrepareNativeProducer() error {
 	return db.nativeSemanticBridge.PrepareNativeProducer()
 }
 
+// JoinNativeSemanticCleanup waits for the existing cache worker's fixed
+// cleanup frontier so already-queued semantic refunds settle before retrying
+// producer capacity relief. It performs no checkpoint and releases no retained
+// read cut.
+func (db *DB) JoinNativeSemanticCleanup() error {
+	if db == nil {
+		return ErrClosed
+	}
+	bridge, ok := db.nativeSemanticBridge.(interface{ JoinNativeSemanticCleanup() error })
+	if !ok {
+		return ErrNativeSemanticUnsupported
+	}
+	return bridge.JoinNativeSemanticCleanup()
+}
+
 // ObserveNativeProducer borrows and releases the original cut to inspect its
 // current inventory. It never takes the producer maintenance mutex, checkpoints
 // or joins cleanup, and can be called under a consumer mutation gate.
