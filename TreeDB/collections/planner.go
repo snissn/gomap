@@ -2674,7 +2674,10 @@ func orderedJSONRootIndexStateForDocumentFastPath(document []byte, runtimes []in
 	}
 	if hasNested {
 		if err := resolveNestedJSONIndexValues(runtimes, values); err != nil {
-			return nil, true, err
+			// Fall back to encoding/json if jsonparser.ObjectEach rejects
+			// nested escapes (e.g. unpaired UTF-16 surrogates in sibling keys)
+			// that encoding/json accepts via U+FFFD replacement.
+			return nil, false, nil
 		}
 	}
 	state := encoder.appendState(len(runtimes))

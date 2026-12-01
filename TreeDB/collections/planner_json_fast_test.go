@@ -206,6 +206,32 @@ func TestScanStrictJSONNestedPathsParityAndErrors(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("unpaired_surrogate_sibling_key_falls_back_to_decoder", func(t *testing.T) {
+		doc := []byte(`{"path":"x.go","meta":{"lang":"go","\ud800":"ignored"}}`)
+		var enc indexEncodeArena
+		got, err := orderedJSONIndexStateForDocumentWithArena(doc, runtimes, opts, &enc)
+		if err != nil {
+			t.Fatalf("orderedJSONIndexStateForDocumentWithArena: %v", err)
+		}
+		var refEnc indexEncodeArena
+		want, err := decodeReferenceJSONIndexState(doc, runtimes, opts, &refEnc)
+		if err != nil {
+			t.Fatalf("reference decode: %v", err)
+		}
+		for i := range runtimes {
+			gv := got.valuesAt(i)
+			wv := want.valuesAt(i)
+			if len(gv) != len(wv) {
+				t.Fatalf("runtime[%d] (%s) len=%d want %d", i, runtimes[i].def.name, len(gv), len(wv))
+			}
+			for j := range gv {
+				if !bytes.Equal(gv[j], wv[j]) {
+					t.Fatalf("runtime[%d] (%s)[%d] got=%x want=%x", i, runtimes[i].def.name, j, gv[j], wv[j])
+				}
+			}
+		}
+	})
 }
 
 func BenchmarkOrderedJSONNestedIndexStateFastPath(b *testing.B) {
