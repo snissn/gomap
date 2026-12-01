@@ -748,7 +748,7 @@ var typedStorageLegacyNameAllowlist = []typedStorageLegacyNameAllowlistEntry{
 	{path: "TreeDB/collections/native_prepared_insert.go", classification: typedStorageLegacyCompatibility, matchingLines: 9, occurrences: 9},
 	{path: "TreeDB/collections/column_store_sidecar_helper.go", classification: typedStorageLegacyCompatibility, matchingLines: 4, occurrences: 4},
 	{path: "TreeDB/collections/prepared_insert_row_hybrid.go", classification: typedStorageLegacyCompatibility, matchingLines: 13, occurrences: 13},
-	{path: "TreeDB/collections/prepared_insert_row_hybrid_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 8, occurrences: 8},
+	{path: "TreeDB/collections/prepared_insert_row_hybrid_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 18, occurrences: 18},
 	{path: "TreeDB/native_prepared_insert_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 1, occurrences: 2},
 	{path: "TreeDB/collections/prepared_insert_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 37, occurrences: 47},
 	{path: "TreeDB/collections/column_retained_semantic_stream_raw_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 16, occurrences: 16},

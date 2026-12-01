@@ -655,3 +655,113 @@ func BenchmarkPreparedInsertRowStoreVsInsertBatch(b *testing.B) {
 		})
 	}
 }
+
+func TestPreparedInsertHybridHTAP_LinearDeclaredValueCapAccounting(t *testing.T) {
+	dir := t.TempDir()
+	enableColumnRetainedPlacementCommandWAL(t, dir)
+	d, err := backenddb.Open(backenddb.Options{
+		Dir:        dir,
+		Durability: backenddb.DurabilityDurable,
+	})
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	cols := []ColumnStoreColumn{
+		{Name: "n", Path: "n", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+	}
+	mgr := NewCollectionManager(d)
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name: "hybrid_5k",
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatJSON,
+			ColumnStore:    NewProjectedColumnSidecarConfig(cols, nil, nil),
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("hybrid_5k")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	const n = 5000
+	ids := make([][]byte, n)
+	docs := make([][]byte, n)
+	for i := 0; i < n; i++ {
+		ids[i] = []byte(fmt.Sprintf("id-%05d", i))
+		docs[i] = []byte(`{"n":1}`)
+	}
+
+	prepared, err := col.PrepareInsertBatchOwned(ids, docs, preparedInsertTestRequestLimit)
+	if err != nil {
+		t.Fatalf("PrepareInsertBatchOwned(5000 rows): %v", err)
+	}
+	if gotCap := cap(prepared.retained.declaredRows[0].Values); gotCap != 1 {
+		prepared.Abandon()
+		t.Fatalf("cap(declaredRows[0].Values)=%d, want 1", gotCap)
+	}
+	if prepared.OwnedBytes() >= 16<<20 {
+		prepared.Abandon()
+		t.Fatalf("OwnedBytes()=%d, want < %d (linear accounting)", prepared.OwnedBytes(), 16<<20)
+	}
+	if _, err := col.CommitPreparedInsertBatch(prepared); err != nil {
+		t.Fatalf("CommitPreparedInsertBatch: %v", err)
+	}
+	got, err := col.Get([]byte("id-04999"))
+	if err != nil || string(got) != `{"n":1}` {
+		t.Fatalf("Get(id-04999)=(%q,%v), want ({n:1},nil)", got, err)
+	}
+}
+
+func TestPreparedInsertHybridHTAP_RejectsOversizedDeclaredRowSlabBeforeAllocation(t *testing.T) {
+	dir := t.TempDir()
+	enableColumnRetainedPlacementCommandWAL(t, dir)
+	d, err := backenddb.Open(backenddb.Options{
+		Dir:        dir,
+		Durability: backenddb.DurabilityDurable,
+	})
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	cols := []ColumnStoreColumn{
+		{Name: "c0", Path: "c0", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+		{Name: "c1", Path: "c1", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+		{Name: "c2", Path: "c2", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+		{Name: "c3", Path: "c3", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart},
+		{Name: "c4", Path: "c4", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart},
+	}
+	mgr := NewCollectionManager(d)
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name: "hybrid_16k_reject",
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatJSON,
+			ColumnStore:    NewProjectedColumnSidecarConfig(cols, nil, nil),
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("hybrid_16k_reject")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	const n = 16384
+	ids := make([][]byte, n)
+	docs := make([][]byte, n)
+	for i := 0; i < n; i++ {
+		ids[i] = []byte(fmt.Sprintf("k%05d", i))
+		docs[i] = []byte(`{}`)
+	}
+
+	prepared, err := col.PrepareInsertBatchOwned(ids, docs, 5<<20)
+	if prepared != nil || !errors.Is(err, ErrPreparedInsertResourceLimit) {
+		if prepared != nil {
+			prepared.Abandon()
+		}
+		t.Fatalf("PrepareInsertBatchOwned(16384x5 under 5MiB)=(%v,%v), want ErrPreparedInsertResourceLimit", prepared, err)
+	}
+}

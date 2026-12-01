@@ -147,21 +147,27 @@ func prepHybridExtractDeclaredRowsChunk(
 	fastRoot bool,
 	dstRows []columnDeclaredRow,
 	dstValues []columnDeclaredValue,
+	usedStrBytes *atomic.Int64,
+	strBudget int64,
 ) (int64, error) {
 	numCols := len(cfg.Columns)
 	intern := make(map[string]string, 64)
 	var stringBackingBytes int64
-	internString := func(s string) string {
+	internString := func(s string) (string, error) {
 		if s == "" {
-			return ""
+			return "", nil
 		}
 		if existing, ok := intern[s]; ok {
-			return existing
+			return existing, nil
+		}
+		charge := int64(len(s))
+		if usedStrBytes.Add(charge) > strBudget {
+			return "", fmt.Errorf("%w: declared string backing exceeds remaining credit %d", ErrPreparedInsertResourceLimit, strBudget)
 		}
 		cloned := strings.Clone(s)
 		intern[cloned] = cloned
-		stringBackingBytes = saturatingAddNonNegativeInt64(stringBackingBytes, int64(len(cloned)))
-		return cloned
+		stringBackingBytes = saturatingAddNonNegativeInt64(stringBackingBytes, charge)
+		return cloned, nil
 	}
 
 	if fastRoot {
@@ -193,7 +199,8 @@ func prepHybridExtractDeclaredRowsChunk(
 			}); err != nil {
 				return 0, fmt.Errorf("%w: document[%d] invalid JSON: %v", ErrColumnDeclaredValueUnsupported, docIdx, err)
 			}
-			rowVals := dstValues[docIdx*numCols : (docIdx+1)*numCols]
+			off := docIdx * numCols
+			rowVals := dstValues[off : off+numCols : off+numCols]
 			for colIdx, col := range cfg.Columns {
 				value, err := convertColumnDeclaredJSONParserValue(col, valuesRaw[colIdx], &scratch)
 				if err != nil {
@@ -201,9 +208,17 @@ func prepHybridExtractDeclaredRowsChunk(
 				}
 				if col.ValueType == ColumnStoreValueString && value.Present && !value.Null {
 					if value.String != "" {
-						value.String = internString(value.String)
+						s, err := internString(value.String)
+						if err != nil {
+							return 0, err
+						}
+						value.String = s
 					} else if len(value.StringBytes) > 0 {
-						value.String = internString(string(value.StringBytes))
+						s, err := internString(string(value.StringBytes))
+						if err != nil {
+							return 0, err
+						}
+						value.String = s
 						value.StringBytes = nil
 					}
 				}
@@ -237,7 +252,8 @@ func prepHybridExtractDeclaredRowsChunk(
 		if !ok {
 			return 0, fmt.Errorf("%w: document[%d] root is not object", ErrColumnDeclaredValueUnsupported, docIdx)
 		}
-		rowVals := dstValues[docIdx*numCols : (docIdx+1)*numCols]
+		off := docIdx * numCols
+		rowVals := dstValues[off : off+numCols : off+numCols]
 		for colIdx, col := range cfg.Columns {
 			raw, exists := lookupColumnJSONPath(obj, col.Path)
 			value, err := convertColumnDeclaredValue(col, raw, exists)
@@ -245,7 +261,11 @@ func prepHybridExtractDeclaredRowsChunk(
 				return 0, fmt.Errorf("%w: document[%d] column[%d] %q: %v", ErrColumnDeclaredValueUnsupported, docIdx, colIdx, col.Name, err)
 			}
 			if col.ValueType == ColumnStoreValueString && value.Present && !value.Null && value.String != "" {
-				value.String = internString(value.String)
+				s, err := internString(value.String)
+				if err != nil {
+					return 0, err
+				}
+				value.String = s
 			}
 			rowVals[colIdx] = value
 		}
@@ -257,12 +277,26 @@ func prepHybridExtractDeclaredRowsChunk(
 	return stringBackingBytes, nil
 }
 
+func prepHybridDeclaredRowsBackingBytes(rows, numCols int) int64 {
+	rowSliceBytes := preparedInsertMul(int64(rows), int64(unsafe.Sizeof(columnDeclaredRow{})))
+	valSliceBytes := preparedInsertMul(preparedInsertMul(int64(rows), int64(numCols)), int64(unsafe.Sizeof(columnDeclaredValue{})))
+	return saturatingAddNonNegativeInt64(rowSliceBytes, valSliceBytes)
+}
+
 func prepHybridExtractDeclaredRowsParallel(
 	cfg ColumnStoreConfig,
 	orderedIDs, orderedDocs [][]byte,
+	remainingCredit int64,
 ) ([]columnDeclaredRow, int64, error) {
 	n := len(orderedDocs)
 	numCols := len(cfg.Columns)
+	declaredBacking := prepHybridDeclaredRowsBackingBytes(n, numCols)
+	if declaredBacking > remainingCredit {
+		return nil, 0, fmt.Errorf("%w: declared rows backing %d exceeds remaining credit %d", ErrPreparedInsertResourceLimit, declaredBacking, remainingCredit)
+	}
+	strBudget := remainingCredit - declaredBacking
+	var usedStrBytes atomic.Int64
+
 	rows := make([]columnDeclaredRow, n)
 	valueSlab := make([]columnDeclaredValue, n*numCols)
 
@@ -276,7 +310,7 @@ func prepHybridExtractDeclaredRowsParallel(
 
 	workers := prepRowWorkerCount(n)
 	if workers <= 1 {
-		strBytes, err := prepHybridExtractDeclaredRowsChunk(cfg, orderedIDs, orderedDocs, 0, n, fastRoot, rows, valueSlab)
+		strBytes, err := prepHybridExtractDeclaredRowsChunk(cfg, orderedIDs, orderedDocs, 0, n, fastRoot, rows, valueSlab, &usedStrBytes, strBudget)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -297,12 +331,12 @@ func prepHybridExtractDeclaredRowsParallel(
 		go func(workerIdx, start, end int) {
 			defer wg.Done()
 			strBytesPerWorker[workerIdx], errs[workerIdx] = prepHybridExtractDeclaredRowsChunk(
-				cfg, orderedIDs, orderedDocs, start, end, fastRoot, rows, valueSlab,
+				cfg, orderedIDs, orderedDocs, start, end, fastRoot, rows, valueSlab, &usedStrBytes, strBudget,
 			)
 		}(w, lo, hi)
 	}
 	strBytesPerWorker[0], errs[0] = prepHybridExtractDeclaredRowsChunk(
-		cfg, orderedIDs, orderedDocs, 0, min(chunkSize, n), fastRoot, rows, valueSlab,
+		cfg, orderedIDs, orderedDocs, 0, min(chunkSize, n), fastRoot, rows, valueSlab, &usedStrBytes, strBudget,
 	)
 	wg.Wait()
 
@@ -324,8 +358,9 @@ func (c *Collection) prepHybridPrepareInsertBatchOwned(meta CollectionMeta, ids,
 	inputBytes := preparedInsertInputBytes(ids, documents)
 	batchHeaderCredit := saturatingAddNonNegativeInt64(inputBytes, preparedInsertMul(preparedSemanticStreamBatchHeaderBytesPerRow, int64(len(ids))))
 	batchHeaderCredit = saturatingAddNonNegativeInt64(batchHeaderCredit, preparedSemanticStreamBatchReserveBytes)
-	if batchHeaderCredit >= maxOwnedBytes {
-		return nil, fmt.Errorf("%w: batch header credit %d leaves no retained credit under %d", ErrPreparedInsertResourceLimit, batchHeaderCredit, maxOwnedBytes)
+	declaredReserve := prepHybridDeclaredRowsBackingBytes(len(ids), len(cfg.Columns))
+	if batchHeaderCredit >= maxOwnedBytes || declaredReserve > maxOwnedBytes-batchHeaderCredit {
+		return nil, fmt.Errorf("%w: batch header credit %d plus declared rows backing %d exceeds limit %d", ErrPreparedInsertResourceLimit, batchHeaderCredit, declaredReserve, maxOwnedBytes)
 	}
 	if err := c.requireColumnStoreCommandWAL(meta, nil); err != nil {
 		return nil, err
@@ -358,9 +393,11 @@ func (c *Collection) prepHybridPrepareInsertBatchOwned(meta CollectionMeta, ids,
 		err        error
 	}
 	var walDone chan prepHybridWALResult
+	extractMaxOwned := maxOwnedBytes
 	if c.db != nil && c.db.CommandWALEnabled() {
 		walReserveBytes := saturatingAddNonNegativeInt64(inputBytes, int64(len(orderedIDs))*64+4096)
 		if walReserveBytes < maxOwnedBytes/2 {
+			extractMaxOwned = maxOwnedBytes - walReserveBytes
 			walDurability := c.db.DurabilityMode()
 			walName := meta.Name
 			walDone = make(chan prepHybridWALResult, 1)
@@ -387,7 +424,17 @@ func (c *Collection) prepHybridPrepareInsertBatchOwned(meta CollectionMeta, ids,
 	}
 	defer func() { _ = waitWAL() }()
 
-	declaredRows, declaredStrBytes, err := prepHybridExtractDeclaredRowsParallel(*cfg, orderedIDs, orderedDocs)
+	baseOwned := saturatingAddNonNegativeInt64(inputBytes,
+		saturatingAddNonNegativeInt64(
+			int64(cap(entries))*int64(unsafe.Sizeof(noIndexBatchEntry{})),
+			int64(cap(orderedIDs)+cap(orderedDocs))*int64(unsafe.Sizeof([]byte{})),
+		),
+	)
+	if baseOwned > extractMaxOwned {
+		waitWAL()
+		return nil, fmt.Errorf("%w: base owned bytes %d exceed extract limit %d", ErrPreparedInsertResourceLimit, baseOwned, extractMaxOwned)
+	}
+	declaredRows, declaredStrBytes, err := prepHybridExtractDeclaredRowsParallel(*cfg, orderedIDs, orderedDocs, extractMaxOwned-baseOwned)
 	if err != nil {
 		waitWAL()
 		return nil, err
