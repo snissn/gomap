@@ -8,9 +8,11 @@ import (
 	"hash/crc32"
 	"math"
 	"os"
+	"runtime"
 	"slices"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -19,8 +21,8 @@ import (
 // publication, recovery selection, or garbage collection.
 const (
 	queryReadyBaseMagic            = uint32(0x47425251) // "QRBG", little-endian.
-	queryReadyBaseVersion          = uint16(3)
-	queryReadyBaseHeaderBytes      = 80
+	queryReadyBaseVersion          = uint16(4)
+	queryReadyBaseHeaderBytes      = 128
 	queryReadyBasePartEntryBytes   = 144
 	queryReadyBasePayloadAlignment = 4096
 )
@@ -119,6 +121,7 @@ type QueryReadyBaseGeneration struct {
 	Identity     QueryReadyBaseIdentity
 	Dependencies []QueryReadyBaseDependency
 	Parts        []QueryReadyBasePartView
+	GlobalDicts  map[string]queryReadyPersistedGlobalDictView
 	Stats        QueryReadyBaseOpenStats
 
 	data      []byte
@@ -179,8 +182,60 @@ func BuildQueryReadyBaseGeneration(identity QueryReadyBaseIdentity, inputs []Que
 	if err != nil {
 		return QueryReadyBaseBuildResult{}, err
 	}
-	out := make([]byte, plan.totalBytes)
+	var maxGlobalDict int64
+	for i := range plan.parts {
+		if b := EstimateQueryReadyGlobalDictUpperBound(plan.parts[i].parsed); b > 0 {
+			if b <= math.MaxInt64-maxGlobalDict {
+				maxGlobalDict += b
+			}
+		}
+	}
+	if maxGlobalDict > 0 {
+		maxGlobalDict += int64(8 + queryReadyGlobalDictHeader + len(plan.parts)*16 + 256)
+	}
+	outCap := plan.totalBytes
+	if maxGlobalDict > 0 && maxGlobalDict <= int64(math.MaxInt-plan.totalBytes) {
+		outCap = plan.totalBytes + int(maxGlobalDict)
+	}
+	out := make([]byte, plan.totalBytes, outCap)
 	result := encodeQueryReadyBaseGeneration(identity, plan, out)
+	if len(plan.parts) > 0 {
+		partImages := make([]ColumnPartImage, len(plan.parts))
+		for i := range plan.parts {
+			img := plan.parts[i].parsed
+			img.Bytes = result.Bytes[plan.parts[i].offset : plan.parts[i].offset+len(plan.parts[i].input.Image.Bytes)]
+			partImages[i] = img
+		}
+		if globalDictBytes, err := buildQueryReadyGlobalDictSection(partImages); err != nil {
+			return QueryReadyBaseBuildResult{}, err
+		} else if len(globalDictBytes) > 0 {
+			gdOffset, err := queryReadyBaseAlign(len(result.Bytes), queryReadyBasePayloadAlignment)
+			if err != nil {
+				return QueryReadyBaseBuildResult{}, err
+			}
+			newTotal := gdOffset + len(globalDictBytes)
+			var dst []byte
+			if newTotal <= cap(result.Bytes) {
+				oldLen := len(result.Bytes)
+				dst = result.Bytes[:newTotal]
+				clear(dst[oldLen:gdOffset])
+				copy(dst[gdOffset:], globalDictBytes)
+			} else {
+				dst = make([]byte, newTotal)
+				copy(dst, result.Bytes)
+				copy(dst[gdOffset:], globalDictBytes)
+			}
+			gdCRC := crc32.Checksum(globalDictBytes, queryReadyBaseCRCTable)
+			binary.LittleEndian.PutUint64(dst[72:80], uint64(len(dst)))
+			binary.LittleEndian.PutUint64(dst[80:88], uint64(gdOffset))
+			binary.LittleEndian.PutUint64(dst[88:96], uint64(len(globalDictBytes)))
+			binary.LittleEndian.PutUint32(dst[96:100], gdCRC)
+			clear(dst[100:128])
+			binary.LittleEndian.PutUint32(dst[52:56], queryReadyBaseHeaderChecksum(dst[:queryReadyBaseHeaderBytes]))
+			result.Bytes = dst
+			result.Stats.OutputBytes = int64(len(dst))
+		}
+	}
 	result.Stats.BuildTime = time.Since(started)
 	return result, nil
 }
@@ -188,10 +243,49 @@ func BuildQueryReadyBaseGeneration(identity QueryReadyBaseIdentity, inputs []Que
 // QueryReadyBaseStreamingPlanner retains only deterministic QRBG layout
 // metadata between source passes. It deliberately never retains a source image
 // or execution sidecar after Add returns.
+
+// EstimateQueryReadyGlobalDictUpperBound returns a conservative upper bound on
+// one part's contribution to the QRBG v4 persisted global dictionary section.
+func EstimateQueryReadyGlobalDictUpperBound(image ColumnPartImage) int64 {
+	var total int64
+	for _, sec := range image.sectionsByKind(ColumnPartImageSectionDictionaries) {
+		raw := int64(sec.RawBytes)
+		if int64(sec.Length) > raw {
+			raw = int64(sec.Length)
+		}
+		if raw < 0 {
+			raw = 0
+		}
+		// Each serialized dictionary entry occupies at least 4 bytes (offset/len)
+		// in RawBytes, so codeCount*4 <= raw. QRGD stores unique string bytes +
+		// 4-byte end offsets (<= raw) plus a 4-byte local-to-global remap per
+		// code (<= raw) plus per-column/per-part directory headers.
+		total += raw*2 + 256
+	}
+	return total
+}
+
 type QueryReadyBaseStreamingPlanner struct {
 	identity       QueryReadyBaseIdentity
 	parts          []queryReadyBaseStreamingPart
 	validationTime time.Duration
+	maxEmitWorkers int
+}
+
+// SetMaxEmitWorkers bounds the number of concurrent source-image emitters used
+// by Emit and accounted for in EstimatedPeakBytes. Values <= 1 run Emit
+// sequentially with 1x per-part workspace reservation.
+func (p *QueryReadyBaseStreamingPlanner) SetMaxEmitWorkers(workers int) {
+	if p == nil {
+		return
+	}
+	if workers < 1 {
+		workers = 1
+	}
+	if workers > 8 {
+		workers = 8
+	}
+	p.maxEmitWorkers = workers
 }
 
 type queryReadyBaseStreamingPart struct {
@@ -209,18 +303,21 @@ type queryReadyBaseStreamingPart struct {
 	executionColumns  int
 	imageOffset       int
 	executionOffset   int
+	dictUpperBytes    int64
 }
 
 // QueryReadyBaseStreamingPlan is a completed two-pass QRBG layout. Its
 // methods retain only fixed plan metadata; callers supply each source again to
 // Emit so source images and sidecars have bounded lifetimes.
 type QueryReadyBaseStreamingPlan struct {
-	identity       QueryReadyBaseIdentity
-	parts          []queryReadyBaseStreamingPart
-	payloadOffset  int
-	totalBytes     int
-	maxLiveBytes   int64
-	validationTime time.Duration
+	identity           QueryReadyBaseIdentity
+	parts              []queryReadyBaseStreamingPart
+	payloadOffset      int
+	totalBytes         int
+	maxLiveBytes       int64
+	maxGlobalDictBytes int
+	emitWorkers        int
+	validationTime     time.Duration
 }
 
 func NewQueryReadyBaseStreamingPlanner(identity QueryReadyBaseIdentity, capacity int) (*QueryReadyBaseStreamingPlanner, error) {
@@ -234,28 +331,53 @@ func NewQueryReadyBaseStreamingPlanner(identity QueryReadyBaseIdentity, capacity
 }
 
 // Add validates one source and records only its deterministic output metadata.
-func (p *QueryReadyBaseStreamingPlanner) Add(input QueryReadyBasePartInput) error {
+type QueryReadyBaseInspectedPart struct {
+	part           queryReadyBaseStreamingPart
+	validationTime time.Duration
+}
+
+func (p *QueryReadyBaseStreamingPlanner) InspectPart(input QueryReadyBasePartInput) (QueryReadyBaseInspectedPart, error) {
 	if p == nil {
-		return errors.New("typedcolumn: nil query-ready streaming planner")
+		return QueryReadyBaseInspectedPart{}, errors.New("typedcolumn: nil query-ready streaming planner")
 	}
 	started := time.Now()
 	parsed, execution, executionColumns, err := inspectQueryReadyBasePart(p.identity, input)
-	p.validationTime += time.Since(started)
+	dur := time.Since(started)
 	if err != nil {
-		return err
+		return QueryReadyBaseInspectedPart{}, err
 	}
 	executionUpper, err := EstimateQueryReadyExecutionImageUpperBound(parsed)
 	if err != nil {
-		return err
+		return QueryReadyBaseInspectedPart{}, err
 	}
-	part := queryReadyBaseStreamingPart{
-		ordinal:          len(p.parts),
-		sourceGeneration: input.SourceGeneration, primaryIDMode: input.PrimaryIDMode, primaryIDBase: input.PrimaryIDBase,
-		partID: parsed.PartID, rows: parsed.Rows, imageBytes: len(input.Image.Bytes), imageChecksum: sha256.Sum256(input.Image.Bytes),
-		executionBytes: len(execution), executionUpper: executionUpper, executionChecksum: sha256.Sum256(execution), executionColumns: executionColumns,
+	return QueryReadyBaseInspectedPart{
+		part: queryReadyBaseStreamingPart{
+			sourceGeneration: input.SourceGeneration, primaryIDMode: input.PrimaryIDMode, primaryIDBase: input.PrimaryIDBase,
+			partID: parsed.PartID, rows: parsed.Rows, imageBytes: len(input.Image.Bytes), imageChecksum: sha256.Sum256(input.Image.Bytes),
+			executionBytes: len(execution), executionUpper: executionUpper, executionChecksum: sha256.Sum256(execution), executionColumns: executionColumns,
+			dictUpperBytes: EstimateQueryReadyGlobalDictUpperBound(parsed),
+		},
+		validationTime: dur,
+	}, nil
+}
+
+func (p *QueryReadyBaseStreamingPlanner) AddInspected(inspected QueryReadyBaseInspectedPart) error {
+	if p == nil {
+		return errors.New("typedcolumn: nil query-ready streaming planner")
 	}
+	part := inspected.part
+	part.ordinal = len(p.parts)
+	p.validationTime += inspected.validationTime
 	p.parts = append(p.parts, part)
 	return nil
+}
+
+func (p *QueryReadyBaseStreamingPlanner) Add(input QueryReadyBasePartInput) error {
+	inspected, err := p.InspectPart(input)
+	if err != nil {
+		return err
+	}
+	return p.AddInspected(inspected)
 }
 
 func (p *QueryReadyBaseStreamingPlanner) Finish() (*QueryReadyBaseStreamingPlan, error) {
@@ -304,14 +426,41 @@ func (p *QueryReadyBaseStreamingPlanner) Finish() (*QueryReadyBaseStreamingPlan,
 			maxLive = live
 		}
 	}
-	return &QueryReadyBaseStreamingPlan{identity: p.identity, parts: parts, payloadOffset: payloadOffset, totalBytes: total, maxLiveBytes: maxLive, validationTime: p.validationTime}, nil
+	var maxGlobalDict int64
+	for i := range parts {
+		if parts[i].dictUpperBytes > 0 {
+			if parts[i].dictUpperBytes > math.MaxInt64-maxGlobalDict {
+				return nil, errors.New("typedcolumn: query-ready global dictionary upper bound overflow")
+			}
+			maxGlobalDict += parts[i].dictUpperBytes
+		}
+	}
+	if maxGlobalDict > 0 {
+		maxGlobalDict += int64(8 + queryReadyGlobalDictHeader + len(parts)*16 + 256)
+	}
+	if maxGlobalDict > int64(math.MaxInt-total) {
+		return nil, errors.New("typedcolumn: query-ready base with global dictionary exceeds host size")
+	}
+	emitWorkers := p.maxEmitWorkers
+	if emitWorkers <= 0 {
+		emitWorkers = 1
+	}
+	if len(parts) < 4 {
+		emitWorkers = 1
+	} else {
+		emitWorkers = min(emitWorkers, runtime.GOMAXPROCS(0), len(parts), 8)
+		if emitWorkers < 1 {
+			emitWorkers = 1
+		}
+	}
+	return &QueryReadyBaseStreamingPlan{identity: p.identity, parts: parts, payloadOffset: payloadOffset, totalBytes: total, maxLiveBytes: maxLive, maxGlobalDictBytes: int(maxGlobalDict), emitWorkers: emitWorkers, validationTime: p.validationTime}, nil
 }
 
 func (p *QueryReadyBaseStreamingPlan) OutputBytes() int64 {
 	if p == nil {
 		return 0
 	}
-	return int64(p.totalBytes)
+	return int64(p.totalBytes) + int64(p.maxGlobalDictBytes)
 }
 
 // EstimatedPeakBytes covers the final output, one live source image, its
@@ -326,10 +475,33 @@ func (p *QueryReadyBaseStreamingPlan) EstimatedPeakBytes() (int64, error) {
 	if len(p.parts) != 0 && metadata/int64(len(p.parts)) != 1088 {
 		return 0, errors.New("typedcolumn: query-ready streaming metadata size overflow")
 	}
-	if int64(p.totalBytes) > math.MaxInt64-p.maxLiveBytes || int64(p.totalBytes)+p.maxLiveBytes > math.MaxInt64-fixedBuildBytes || int64(p.totalBytes)+p.maxLiveBytes+fixedBuildBytes > math.MaxInt64-metadata {
+	emitWorkers := int64(p.emitWorkers)
+	if emitWorkers < 1 {
+		emitWorkers = 1
+	}
+	if p.maxLiveBytes > 0 && p.maxLiveBytes > math.MaxInt64/emitWorkers {
+		return 0, errors.New("typedcolumn: query-ready streaming live workspace overflow")
+	}
+	liveWorkspace := p.maxLiveBytes * emitWorkers
+	// Global dictionary merge runs sequentially after per-part emission completes
+	// and allocates per-shard Go maps, string headers, remap tables, and the
+	// encoded QRGD buffer while out remains resident.
+	var dictMergeWorkspace int64
+	if p.maxGlobalDictBytes > 0 {
+		if int64(p.maxGlobalDictBytes) > math.MaxInt64/QueryReadyGlobalDictMergeWorkspaceMultiplier {
+			return 0, errors.New("typedcolumn: query-ready streaming global dictionary workspace overflow")
+		}
+		dictMergeWorkspace = int64(p.maxGlobalDictBytes) * QueryReadyGlobalDictMergeWorkspaceMultiplier
+	}
+	if liveWorkspace > math.MaxInt64-dictMergeWorkspace {
+		return 0, errors.New("typedcolumn: query-ready streaming workspace overflow")
+	}
+	peakWorkspace := liveWorkspace + dictMergeWorkspace
+	outputBound := int64(p.totalBytes) + int64(p.maxGlobalDictBytes)
+	if outputBound > math.MaxInt64-peakWorkspace || outputBound+peakWorkspace > math.MaxInt64-fixedBuildBytes || outputBound+peakWorkspace+fixedBuildBytes > math.MaxInt64-metadata {
 		return 0, errors.New("typedcolumn: query-ready streaming peak size overflow")
 	}
-	return int64(p.totalBytes) + p.maxLiveBytes + fixedBuildBytes + metadata, nil
+	return outputBound + peakWorkspace + fixedBuildBytes + metadata, nil
 }
 
 // Emit rereads every source through load, validates it against pass-one
@@ -340,7 +512,7 @@ func (p *QueryReadyBaseStreamingPlan) Emit(load func(int) (QueryReadyBasePartInp
 		return QueryReadyBaseBuildResult{}, errors.New("typedcolumn: invalid query-ready streaming emit")
 	}
 	started := time.Now()
-	out := make([]byte, p.totalBytes)
+	out := make([]byte, p.totalBytes, p.totalBytes+p.maxGlobalDictBytes)
 	binary.LittleEndian.PutUint32(out[0:4], queryReadyBaseMagic)
 	binary.LittleEndian.PutUint16(out[4:6], queryReadyBaseVersion)
 	binary.LittleEndian.PutUint64(out[8:16], p.identity.Generation)
@@ -349,21 +521,21 @@ func (p *QueryReadyBaseStreamingPlan) Emit(load func(int) (QueryReadyBasePartInp
 	binary.LittleEndian.PutUint64(out[64:72], uint64(p.payloadOffset))
 	binary.LittleEndian.PutUint64(out[72:80], uint64(p.totalBytes))
 	dependencies := make([]QueryReadyBaseDependency, len(p.parts))
-	var rows, inputBytes, executionBytes int64
-	var executionColumns int
-	for i, expected := range p.parts {
+	emitOne := func(i int) error {
+		expected := p.parts[i]
 		input, err := load(expected.ordinal)
 		if err != nil {
-			return QueryReadyBaseBuildResult{}, err
+			return err
 		}
 		parsed, execution, columns, err := inspectQueryReadyBasePart(p.identity, input)
 		if err != nil {
-			return QueryReadyBaseBuildResult{}, err
+			return err
 		}
 		if input.SourceGeneration != expected.sourceGeneration || input.PrimaryIDMode != expected.primaryIDMode || input.PrimaryIDBase != expected.primaryIDBase || parsed.PartID != expected.partID || parsed.Rows != expected.rows || len(input.Image.Bytes) != expected.imageBytes || sha256.Sum256(input.Image.Bytes) != expected.imageChecksum || len(execution) != expected.executionBytes || sha256.Sum256(execution) != expected.executionChecksum || columns != expected.executionColumns {
-			return QueryReadyBaseBuildResult{}, fmt.Errorf("typedcolumn: query-ready streaming source[%d] changed between plan and emit", i)
+			return fmt.Errorf("typedcolumn: query-ready streaming source[%d] changed between plan and emit", i)
 		}
-		entry := out[queryReadyBaseHeaderBytes+i*queryReadyBasePartEntryBytes:]
+		entryOff := queryReadyBaseHeaderBytes + i*queryReadyBasePartEntryBytes
+		entry := out[entryOff : entryOff+queryReadyBasePartEntryBytes]
 		binary.LittleEndian.PutUint64(entry[0:8], expected.sourceGeneration)
 		binary.LittleEndian.PutUint64(entry[8:16], expected.partID)
 		binary.LittleEndian.PutUint64(entry[16:24], uint64(expected.imageOffset))
@@ -376,18 +548,183 @@ func (p *QueryReadyBaseStreamingPlan) Emit(load func(int) (QueryReadyBasePartInp
 		binary.LittleEndian.PutUint64(entry[96:104], uint64(expected.executionOffset))
 		binary.LittleEndian.PutUint64(entry[104:112], uint64(expected.executionBytes))
 		copy(entry[112:144], expected.executionChecksum[:])
-		copy(out[expected.imageOffset:], input.Image.Bytes)
-		copy(out[expected.executionOffset:], execution)
+		copy(out[expected.imageOffset:expected.imageOffset+expected.imageBytes], input.Image.Bytes)
+		copy(out[expected.executionOffset:expected.executionOffset+expected.executionBytes], execution)
 		dependencies[i] = QueryReadyBaseDependency{SourceGeneration: expected.sourceGeneration, PartID: expected.partID, Rows: expected.rows, ImageBytes: expected.imageBytes, ImageChecksum: expected.imageChecksum, PrimaryIDMode: expected.primaryIDMode, PrimaryIDBase: expected.primaryIDBase}
+		return nil
+	}
+	workers := p.emitWorkers
+	if workers <= 0 {
+		workers = 1
+	}
+	workers = min(workers, runtime.GOMAXPROCS(0), len(p.parts), 8)
+	if len(p.parts) < 4 || workers <= 1 {
+		for i := range p.parts {
+			if err := emitOne(i); err != nil {
+				return QueryReadyBaseBuildResult{}, err
+			}
+		}
+	} else {
+		var nextPart atomic.Int64
+		var failed atomic.Bool
+		workerErrs := make([]error, workers)
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for w := 0; w < workers; w++ {
+			go func(worker int) {
+				defer wg.Done()
+				for {
+					if failed.Load() {
+						return
+					}
+					i := int(nextPart.Add(1) - 1)
+					if i >= len(p.parts) {
+						return
+					}
+					if err := emitOne(i); err != nil {
+						workerErrs[worker] = err
+						failed.Store(true)
+						return
+					}
+				}
+			}(w)
+		}
+		wg.Wait()
+		for _, err := range workerErrs {
+			if err != nil {
+				return QueryReadyBaseBuildResult{}, err
+			}
+		}
+	}
+	var rows, inputBytes, executionBytes int64
+	var executionColumns int
+	for _, expected := range p.parts {
 		rows += int64(expected.rows)
 		inputBytes += int64(expected.imageBytes)
 		executionBytes += int64(expected.executionBytes)
 		executionColumns += expected.executionColumns
 	}
+	partImages := make([]ColumnPartImage, len(p.parts))
+	for i := range p.parts {
+		expected := p.parts[i]
+		partBytes := out[expected.imageOffset : expected.imageOffset+expected.imageBytes]
+		manifestLen, err := ColumnPartImageManifestLength(partBytes[:ColumnPartImageManifestHeaderBytes])
+		if err != nil {
+			return QueryReadyBaseBuildResult{}, err
+		}
+		img, err := ParseColumnPartImageManifest(partBytes[:manifestLen], len(partBytes))
+		if err != nil {
+			return QueryReadyBaseBuildResult{}, err
+		}
+		img.Bytes = partBytes
+		partImages[i] = img
+	}
+	if globalDictBytes, err := buildQueryReadyGlobalDictSection(partImages); err != nil {
+		return QueryReadyBaseBuildResult{}, err
+	} else if len(globalDictBytes) > 0 {
+		gdOffset, err := queryReadyBaseAlign(len(out), queryReadyBasePayloadAlignment)
+		if err != nil {
+			return QueryReadyBaseBuildResult{}, err
+		}
+		newTotal := gdOffset + len(globalDictBytes)
+		if newTotal <= cap(out) {
+			oldLen := len(out)
+			out = out[:newTotal]
+			clear(out[oldLen:gdOffset])
+			copy(out[gdOffset:], globalDictBytes)
+		} else {
+			grown := make([]byte, newTotal)
+			copy(grown, out)
+			copy(grown[gdOffset:], globalDictBytes)
+			out = grown
+		}
+		gdCRC := crc32.Checksum(globalDictBytes, queryReadyBaseCRCTable)
+		binary.LittleEndian.PutUint64(out[72:80], uint64(len(out)))
+		binary.LittleEndian.PutUint64(out[80:88], uint64(gdOffset))
+		binary.LittleEndian.PutUint64(out[88:96], uint64(len(globalDictBytes)))
+		binary.LittleEndian.PutUint32(out[96:100], gdCRC)
+		clear(out[100:128])
+	}
 	table := out[queryReadyBaseHeaderBytes : queryReadyBaseHeaderBytes+len(p.parts)*queryReadyBasePartEntryBytes]
 	binary.LittleEndian.PutUint32(out[56:60], crc32.Checksum(table, queryReadyBaseCRCTable))
 	binary.LittleEndian.PutUint32(out[52:56], queryReadyBaseHeaderChecksum(out[:queryReadyBaseHeaderBytes]))
 	return QueryReadyBaseBuildResult{Bytes: out, Dependencies: dependencies, Stats: QueryReadyBaseBuildStats{Parts: len(p.parts), Rows: rows, InputBytes: inputBytes, OutputBytes: int64(len(out)), BytesCopied: inputBytes + executionBytes, BytesHashed: inputBytes + executionBytes, BytesChecksummed: int64(len(table) + queryReadyBaseHeaderBytes), ExecutionBytes: executionBytes, ExecutionColumns: executionColumns, ValidationTime: p.validationTime, BuildTime: time.Since(started) + p.validationTime}}, nil
+}
+
+func validateContiguousRowLocatorForDensePartLocal(image ColumnPartImage, desc ColumnPartDescriptor) (bool, error) {
+	sections := image.sectionsByKind(ColumnPartImageSectionRowLocators)
+	if len(sections) != 1 {
+		return false, nil
+	}
+	section := sections[0]
+	if section.Encoding != EncodingRowLocatorContiguous || section.Compression != CompressionNone {
+		return false, nil
+	}
+	data := image.sectionBytes(section)
+	if len(data) != rowLocatorContiguousPayloadBytes {
+		return true, fmt.Errorf("typedcolumn: contiguous row locator section bytes=%d want %d", len(data), rowLocatorContiguousPayloadBytes)
+	}
+	dec := columnPartImageDecoder{data: data}
+	magic, err := dec.u32()
+	if err != nil {
+		return true, err
+	}
+	if magic != rowLocatorContiguousMagic {
+		return true, fmt.Errorf("typedcolumn: invalid contiguous row locator magic 0x%x", magic)
+	}
+	version, err := dec.u16()
+	if err != nil {
+		return true, err
+	}
+	if version != rowLocatorContiguousVersion {
+		return true, fmt.Errorf("typedcolumn: unsupported contiguous row locator version %d", version)
+	}
+	reserved, err := dec.u16()
+	if err != nil {
+		return true, err
+	}
+	if reserved != 0 {
+		return true, fmt.Errorf("typedcolumn: contiguous row locator reserved=%d want 0", reserved)
+	}
+	partID, err := dec.u64()
+	if err != nil {
+		return true, err
+	}
+	if partID != desc.PartID {
+		return true, fmt.Errorf("typedcolumn: contiguous row locator part id=%d want %d", partID, desc.PartID)
+	}
+	rows, err := dec.u64()
+	if err != nil {
+		return true, err
+	}
+	if uint64(int(rows)) != rows {
+		return true, fmt.Errorf("typedcolumn: contiguous row locator rows=%d exceed host int", rows)
+	}
+	rowCount := int(rows)
+	if rowCount != desc.RowCount || rowCount != section.Rows {
+		return true, fmt.Errorf("typedcolumn: contiguous row locator rows=%d want descriptor=%d section=%d", rowCount, desc.RowCount, section.Rows)
+	}
+	base, err := dec.i64()
+	if err != nil {
+		return true, err
+	}
+	if rowCount > 0 && base > math.MaxInt64-int64(rowCount-1) {
+		return true, fmt.Errorf("typedcolumn: contiguous row locator base=%d rows=%d exceeds int64 primary id range", base, rowCount)
+	}
+	expectedRow := 0
+	for _, granule := range desc.Granules {
+		if granule.FirstRow != expectedRow || granule.RowCount < 0 {
+			return false, nil
+		}
+		expectedRow += granule.RowCount
+	}
+	if expectedRow != rowCount {
+		return false, nil
+	}
+	if rowCount > 0 && base != 0 {
+		return true, fmt.Errorf("dense part-local ID %d outside [0,%d)", base, rowCount)
+	}
+	return true, nil
 }
 
 func inspectQueryReadyBasePart(identity QueryReadyBaseIdentity, input QueryReadyBasePartInput) (ColumnPartImage, []byte, int, error) {
@@ -398,15 +735,28 @@ func inspectQueryReadyBasePart(identity QueryReadyBaseIdentity, input QueryReady
 	if err != nil {
 		return ColumnPartImage{}, nil, 0, err
 	}
-	readOptions := ColumnPartImageReadOptions{}
-	if input.PrimaryIDMode == QueryReadyPrimaryIDDensePartLocal {
-		readOptions.IncludeRowLocators, readOptions.ValidateRowLocators = true, true
-	}
-	decoded, err := ColumnPartFromImageWithOptions(parsed, readOptions)
+	decoded, err := ColumnPartFromImageWithOptions(parsed, ColumnPartImageReadOptions{})
 	if err != nil {
 		return ColumnPartImage{}, nil, 0, err
 	}
-	if err := validateQueryReadyPrimaryIDInput(input, decoded); err != nil {
+	if input.PrimaryIDMode == QueryReadyPrimaryIDDensePartLocal {
+		if err := validateQueryReadyPrimaryIDMetadata(input.PrimaryIDMode, input.PrimaryIDBase, int64(decoded.Descriptor.RowCount)); err != nil {
+			return ColumnPartImage{}, nil, 0, err
+		}
+		handled, fastErr := validateContiguousRowLocatorForDensePartLocal(parsed, decoded.Descriptor)
+		if fastErr != nil {
+			return ColumnPartImage{}, nil, 0, fastErr
+		}
+		if !handled {
+			decodedWithLoc, err := ColumnPartFromImageWithOptions(parsed, ColumnPartImageReadOptions{IncludeRowLocators: true, ValidateRowLocators: true})
+			if err != nil {
+				return ColumnPartImage{}, nil, 0, err
+			}
+			if err := validateQueryReadyPrimaryIDInput(input, decodedWithLoc); err != nil {
+				return ColumnPartImage{}, nil, 0, err
+			}
+		}
+	} else if err := validateQueryReadyPrimaryIDInput(input, decoded); err != nil {
 		return ColumnPartImage{}, nil, 0, err
 	}
 	if _, err := CertifyColumnPartLayoutContractFromImage(parsed); err != nil {
@@ -738,8 +1088,6 @@ func openQueryReadyBaseGeneration(data []byte, expected QueryReadyBaseIdentity, 
 	if err := queryReadyBaseValidateZeroPadding(data[tableEnd:int(payloadOffset64)], "header"); err != nil {
 		return nil, err
 	}
-	parts := make([]QueryReadyBasePartView, 0, int(partCount))
-	dependencies := make([]QueryReadyBaseDependency, 0, int(partCount))
 	stats := QueryReadyBaseOpenStats{
 		Mapped:         mapped,
 		BytesRead:      int64(len(data)),
@@ -749,6 +1097,20 @@ func openQueryReadyBaseGeneration(data []byte, expected QueryReadyBaseIdentity, 
 	if mapped {
 		stats.BytesMapped = int64(len(data))
 	}
+	type partOpenSpec struct {
+		sourceGeneration      uint64
+		partID                uint64
+		offset                int
+		rows                  int
+		manifestBytes         int
+		primaryIDBase         int64
+		primaryIDMode         QueryReadyPrimaryIDMode
+		partBytes             []byte
+		wantChecksum          [sha256.Size]byte
+		executionBytes        []byte
+		wantExecutionChecksum [sha256.Size]byte
+	}
+	specs := make([]partOpenSpec, int(partCount))
 	previousEnd := int(payloadOffset64)
 	var previousSource, previousPart uint64
 	for i := 0; i < int(partCount); i++ {
@@ -785,33 +1147,6 @@ func openQueryReadyBaseGeneration(data []byte, expected QueryReadyBaseIdentity, 
 		if err := queryReadyBaseValidateZeroPadding(data[previousEnd:offset], fmt.Sprintf("before part[%d]", i)); err != nil {
 			return nil, err
 		}
-		partBytes := data[offset : offset+length]
-		var wantChecksum [sha256.Size]byte
-		copy(wantChecksum[:], entry[48:80])
-		gotChecksum := sha256.Sum256(partBytes)
-		if gotChecksum != wantChecksum {
-			return nil, fmt.Errorf("typedcolumn: query-ready base part[%d] checksum=%x want %x", i, gotChecksum, wantChecksum)
-		}
-		manifestLength, err := ColumnPartImageManifestLength(partBytes[:ColumnPartImageManifestHeaderBytes])
-		if err != nil {
-			return nil, fmt.Errorf("typedcolumn: query-ready base part[%d] manifest header: %w", i, err)
-		}
-		if manifestLength != int(manifest64) || manifestLength > len(partBytes) {
-			return nil, fmt.Errorf("typedcolumn: query-ready base part[%d] manifest bytes=%d want %d", i, manifestLength, manifest64)
-		}
-		image, err := ParseColumnPartImageManifest(partBytes[:manifestLength], len(partBytes))
-		if err != nil {
-			return nil, fmt.Errorf("typedcolumn: query-ready base part[%d] manifest: %w", i, err)
-		}
-		image.Bytes = partBytes
-		if image.PartID != partID || image.Rows != int(rows64) {
-			return nil, fmt.Errorf("typedcolumn: query-ready base part[%d] identity part/rows=%d/%d want %d/%d", i, image.PartID, image.Rows, partID, rows64)
-		}
-		// Decode only bounded structural metadata. Encoded column payloads and
-		// dictionaries remain mmap-backed and are not decoded or copied.
-		if err := validateQueryReadyBasePartStructures(image); err != nil {
-			return nil, fmt.Errorf("typedcolumn: query-ready base part[%d] validate structures: %w", i, err)
-		}
 		executionOffset, executionLength := int(executionOffset64), int(executionLength64)
 		imageEnd := offset + length
 		if executionOffset < imageEnd || executionOffset%queryReadyExecutionImagePayloadAlign != 0 || executionLength < queryReadyExecutionImageHeaderBytes || executionLength > len(data)-executionOffset {
@@ -820,33 +1155,167 @@ func openQueryReadyBaseGeneration(data []byte, expected QueryReadyBaseIdentity, 
 		if err := queryReadyBaseValidateZeroPadding(data[imageEnd:executionOffset], fmt.Sprintf("before part[%d] execution", i)); err != nil {
 			return nil, err
 		}
-		executionBytes := data[executionOffset : executionOffset+executionLength]
-		var wantExecutionChecksum [sha256.Size]byte
-		copy(wantExecutionChecksum[:], entry[112:144])
-		if got := sha256.Sum256(executionBytes); got != wantExecutionChecksum {
-			return nil, fmt.Errorf("typedcolumn: query-ready base part[%d] execution checksum=%x want %x", i, got, wantExecutionChecksum)
+		spec := partOpenSpec{
+			sourceGeneration: sourceGeneration,
+			partID:           partID,
+			offset:           offset,
+			rows:             int(rows64),
+			manifestBytes:    int(manifest64),
+			primaryIDBase:    primaryIDBase,
+			primaryIDMode:    primaryIDMode,
+			partBytes:        data[offset : offset+length],
+			executionBytes:   data[executionOffset : executionOffset+executionLength],
 		}
-		execution, err := parseQueryReadyExecutionImage(executionBytes, image.Rows)
-		if err != nil {
-			return nil, fmt.Errorf("typedcolumn: query-ready base part[%d] execution image: %w", i, err)
-		}
-		dependency := QueryReadyBaseDependency{SourceGeneration: sourceGeneration, PartID: partID, Rows: image.Rows, ImageBytes: len(partBytes), ImageChecksum: wantChecksum, PrimaryIDMode: primaryIDMode, PrimaryIDBase: primaryIDBase}
-		dependencies = append(dependencies, dependency)
-		parts = append(parts, QueryReadyBasePartView{Dependency: dependency, Offset: offset, Image: image, Execution: execution})
-		stats.Parts++
-		stats.Rows += int64(image.Rows)
-		stats.BytesDecoded += int64(manifestLength + queryReadyBaseStructuralBytes(image))
-		stats.ExecutionBytes += int64(executionLength)
-		stats.ExecutionColumns += len(execution.columns)
+		copy(spec.wantChecksum[:], entry[48:80])
+		copy(spec.wantExecutionChecksum[:], entry[112:144])
+		specs[i] = spec
 		previousSource, previousPart = sourceGeneration, partID
 		previousEnd = executionOffset + executionLength
 	}
-	if previousEnd != len(data) {
-		return nil, fmt.Errorf("typedcolumn: query-ready base has %d trailing bytes after final part", len(data)-previousEnd)
+	gdOffset64 := binary.LittleEndian.Uint64(data[80:88])
+	gdLength64 := binary.LittleEndian.Uint64(data[88:96])
+	wantGDCRC := binary.LittleEndian.Uint32(data[96:100])
+	for _, b := range data[100:128] {
+		if b != 0 {
+			return nil, errors.New("typedcolumn: query-ready base reserved global dict header bytes are nonzero")
+		}
+	}
+	var globalDictBytes []byte
+	if gdLength64 == 0 {
+		if gdOffset64 != 0 || wantGDCRC != 0 {
+			return nil, errors.New("typedcolumn: query-ready base nonzero global dict metadata for empty section")
+		}
+		if previousEnd != len(data) {
+			return nil, fmt.Errorf("typedcolumn: query-ready base has %d trailing bytes after final part", len(data)-previousEnd)
+		}
+	} else {
+		if gdOffset64 > math.MaxInt || gdLength64 > math.MaxInt {
+			return nil, errors.New("typedcolumn: query-ready base global dict fields exceed host bounds")
+		}
+		gdOffset, gdLength := int(gdOffset64), int(gdLength64)
+		if gdOffset < previousEnd || gdOffset%queryReadyBasePayloadAlignment != 0 || gdLength > len(data)-gdOffset {
+			return nil, fmt.Errorf("typedcolumn: query-ready base global dict offset=%d length=%d invalid for previous_end=%d total=%d", gdOffset, gdLength, previousEnd, len(data))
+		}
+		if err := queryReadyBaseValidateZeroPadding(data[previousEnd:gdOffset], "before global dict"); err != nil {
+			return nil, err
+		}
+		if gdOffset+gdLength != len(data) {
+			return nil, fmt.Errorf("typedcolumn: query-ready base has %d trailing bytes after global dict", len(data)-(gdOffset+gdLength))
+		}
+		globalDictBytes = data[gdOffset : gdOffset+gdLength]
+	}
+	parts := make([]QueryReadyBasePartView, len(specs))
+	dependencies := make([]QueryReadyBaseDependency, len(specs))
+	decodedBytes := make([]int64, len(specs))
+	validatePart := func(i int) error {
+		spec := &specs[i]
+		gotChecksum := sha256.Sum256(spec.partBytes)
+		if gotChecksum != spec.wantChecksum {
+			return fmt.Errorf("typedcolumn: query-ready base part[%d] checksum=%x want %x", i, gotChecksum, spec.wantChecksum)
+		}
+		manifestLength, err := ColumnPartImageManifestLength(spec.partBytes[:ColumnPartImageManifestHeaderBytes])
+		if err != nil {
+			return fmt.Errorf("typedcolumn: query-ready base part[%d] manifest header: %w", i, err)
+		}
+		if manifestLength != spec.manifestBytes || manifestLength > len(spec.partBytes) {
+			return fmt.Errorf("typedcolumn: query-ready base part[%d] manifest bytes=%d want %d", i, manifestLength, spec.manifestBytes)
+		}
+		image, err := ParseColumnPartImageManifest(spec.partBytes[:manifestLength], len(spec.partBytes))
+		if err != nil {
+			return fmt.Errorf("typedcolumn: query-ready base part[%d] manifest: %w", i, err)
+		}
+		image.Bytes = spec.partBytes
+		if image.PartID != spec.partID || image.Rows != spec.rows {
+			return fmt.Errorf("typedcolumn: query-ready base part[%d] identity part/rows=%d/%d want %d/%d", i, image.PartID, image.Rows, spec.partID, spec.rows)
+		}
+		// Decode only bounded structural metadata. Encoded column payloads and
+		// dictionaries remain mmap-backed and are not decoded or copied.
+		if err := validateQueryReadyBasePartStructures(image); err != nil {
+			return fmt.Errorf("typedcolumn: query-ready base part[%d] validate structures: %w", i, err)
+		}
+		if got := sha256.Sum256(spec.executionBytes); got != spec.wantExecutionChecksum {
+			return fmt.Errorf("typedcolumn: query-ready base part[%d] execution checksum=%x want %x", i, got, spec.wantExecutionChecksum)
+		}
+		execution, err := parseQueryReadyExecutionImage(spec.executionBytes, image.Rows)
+		if err != nil {
+			return fmt.Errorf("typedcolumn: query-ready base part[%d] execution image: %w", i, err)
+		}
+		dependency := QueryReadyBaseDependency{SourceGeneration: spec.sourceGeneration, PartID: spec.partID, Rows: image.Rows, ImageBytes: len(spec.partBytes), ImageChecksum: spec.wantChecksum, PrimaryIDMode: spec.primaryIDMode, PrimaryIDBase: spec.primaryIDBase}
+		dependencies[i] = dependency
+		parts[i] = QueryReadyBasePartView{Dependency: dependency, Offset: spec.offset, Image: image, Execution: execution}
+		decodedBytes[i] = int64(manifestLength + queryReadyBaseStructuralBytes(image))
+		return nil
+	}
+	var (
+		globalDicts map[string]queryReadyPersistedGlobalDictView
+		gdErr       error
+		gdWG        sync.WaitGroup
+	)
+	if len(globalDictBytes) > 0 {
+		gdWG.Add(1)
+		go func() {
+			defer gdWG.Done()
+			if got := crc32.Checksum(globalDictBytes, queryReadyBaseCRCTable); got != wantGDCRC {
+				gdErr = fmt.Errorf("typedcolumn: query-ready base global dict checksum=%08x want %08x", got, wantGDCRC)
+				return
+			}
+			globalDicts, gdErr = parseQueryReadyGlobalDictSection(globalDictBytes, len(parts))
+		}()
+	}
+	defer gdWG.Wait()
+	workers := runtime.GOMAXPROCS(0)
+	if workers > 12 {
+		workers = 12
+	}
+	if workers > len(specs) {
+		workers = len(specs)
+	}
+	if workers <= 1 {
+		for i := range specs {
+			if err := validatePart(i); err != nil {
+				return nil, err
+			}
+		}
+	} else {
+		errs := make([]error, len(specs))
+		var nextIdx atomic.Int64
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for w := 0; w < workers; w++ {
+			go func() {
+				defer wg.Done()
+				for {
+					i := int(nextIdx.Add(1) - 1)
+					if i >= len(specs) {
+						return
+					}
+					if err := validatePart(i); err != nil {
+						errs[i] = err
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		for _, err := range errs {
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	for i := range parts {
+		stats.Parts++
+		stats.Rows += int64(parts[i].Image.Rows)
+		stats.BytesDecoded += decodedBytes[i]
+		stats.ExecutionBytes += int64(len(specs[i].executionBytes))
+		stats.ExecutionColumns += len(parts[i].Execution.columns)
+	}
+	gdWG.Wait()
+	if gdErr != nil {
+		return nil, gdErr
 	}
 	stats.ValidationTime = time.Since(started)
 	stats.OpenTime = stats.ValidationTime
-	return &QueryReadyBaseGeneration{Identity: identity, Dependencies: dependencies, Parts: parts, Stats: stats, data: data, release: release}, nil
+	return &QueryReadyBaseGeneration{Identity: identity, Dependencies: dependencies, Parts: parts, GlobalDicts: globalDicts, Stats: stats, data: data, release: release}, nil
 }
 
 // validateQueryReadyBasePartStructures validates the metadata and physical
@@ -1012,3 +1481,8 @@ func queryReadyBaseValidateZeroPadding(data []byte, label string) error {
 	}
 	return nil
 }
+
+// QueryReadyGlobalDictMergeWorkspaceMultiplier bounds the temporary Go map,
+// string slice, remap table, and encoded buffer workspace allocated by
+// buildQueryReadyGlobalDictSection relative to EstimateQueryReadyGlobalDictUpperBound.
+const QueryReadyGlobalDictMergeWorkspaceMultiplier = int64(8)

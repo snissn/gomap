@@ -432,6 +432,81 @@ func buildTypedColumnPartImageFromPreparedBatchWithCodec(prepared *typedColumnAd
 	return typedColumnPartImageBuildResult{Bytes: image.Bytes, Rows: image.Rows, TypedGranuleRowOrder: rowOrder, Metrics: metrics, ordinaryGraphSourceCodecs: sourceCodecs}, nil
 }
 
+type preparedTypedColumnPartImage struct {
+	image                     *typedcolumn.PreparedColumnPartImage
+	rows                      int
+	rowOrder                  []int
+	metrics                   typedColumnPartImageBuildMetrics
+	ordinaryGraphSourceCodecs nativeOrdinaryGraphSourceCodecs
+}
+
+func (p *preparedTypedColumnPartImage) estimatedBytes() int64 {
+	if p == nil || p.image == nil {
+		return 0
+	}
+	return p.image.EstimatedBytes() + int64(cap(p.rowOrder))*8
+}
+
+func prepareTypedColumnPartImageFromPreparedBatch(prepared *typedColumnAdapterPreparedBatch) (*preparedTypedColumnPartImage, error) {
+	if prepared == nil {
+		return nil, nil
+	}
+	local := *prepared
+	local.Options = prepared.Options
+	var sourceCodecs nativeOrdinaryGraphSourceCodecs
+	if len(local.Columns) == 1 && local.Columns[0].Field.ValueType == ColumnStoreValueFloat32Vector {
+		if bound, err := nativeOrdinaryGraphPendingSourceCodecForOptions(local.Options, local.Columns); err == nil {
+			sourceCodecs = bound.sourceCodecs()
+		}
+	}
+	part, err := buildTypedColumnAdapterPartFromPreparedBatch(&local, 1)
+	if err != nil {
+		return nil, err
+	}
+	metrics := typedColumnPartImageBuildMetrics{
+		DictionaryBuild:    part.Metrics.DictionaryBuild,
+		RowMaterialization: part.Metrics.BatchAllocation + part.Metrics.BatchFill,
+		PartBuild:          part.Metrics.PartBuild,
+	}
+	imageStart := time.Now()
+	img, err := typedcolumn.PrepareColumnPartImage(part.Part, part.imageOptions())
+	if err != nil {
+		return nil, err
+	}
+	metrics.ImageBuild += time.Since(imageStart)
+	rowOrder, err := typedColumnPartDeclaredRowOrder(part, part.Part.Descriptor.RowCount)
+	if err != nil {
+		return nil, err
+	}
+	return &preparedTypedColumnPartImage{
+		image:                     img,
+		rows:                      part.Part.Descriptor.RowCount,
+		rowOrder:                  rowOrder,
+		metrics:                   metrics,
+		ordinaryGraphSourceCodecs: sourceCodecs,
+	}, nil
+}
+
+func (p *preparedTypedColumnPartImage) finalize(partID uint64) (typedColumnPartImageBuildResult, error) {
+	if p == nil || p.image == nil {
+		return typedColumnPartImageBuildResult{}, errors.New("collections: nil prepared typed-column part image")
+	}
+	imageStart := time.Now()
+	image, err := p.image.Finalize(partID)
+	if err != nil {
+		return typedColumnPartImageBuildResult{}, err
+	}
+	metrics := p.metrics
+	metrics.ImageBuild = time.Since(imageStart)
+	return typedColumnPartImageBuildResult{
+		Bytes:                     image.Bytes,
+		Rows:                      image.Rows,
+		TypedGranuleRowOrder:      p.rowOrder,
+		Metrics:                   metrics,
+		ordinaryGraphSourceCodecs: p.ordinaryGraphSourceCodecs,
+	}, nil
+}
+
 func typedColumnPublicationDictionaryModes(fields []TypedStorageField) map[string]typedColumnAdapterDictionaryMode {
 	modes := make(map[string]typedColumnAdapterDictionaryMode)
 	for _, field := range fields {

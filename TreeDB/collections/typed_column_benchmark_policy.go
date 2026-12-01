@@ -45,9 +45,15 @@ func applyTypedColumnProductionCompressionPolicy(cfg ColumnStoreConfig, opts *ty
 	if opts == nil {
 		return nil
 	}
-	compression, err := parseColumnStoreTypedColumnCompression("typed_column_compression", cfg.TypedColumnCompression)
-	if err != nil {
-		return err
+	var compression typedcolumn.Compression
+	if cfg.allowCompactionZSTD && cfg.TypedColumnCompression == ColumnStoreTypedColumnCompressionZSTD {
+		compression = typedcolumn.CompressionZSTD
+	} else {
+		var err error
+		compression, err = parseColumnStoreTypedColumnCompression("typed_column_compression", cfg.TypedColumnCompression)
+		if err != nil {
+			return err
+		}
 	}
 	sectionCompression, err := parseColumnStoreTypedColumnCompression("typed_column_section_compression", cfg.TypedColumnSectionCompression)
 	if err != nil {

@@ -4,12 +4,14 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/bits"
 	"runtime"
 	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unsafe"
 )
 
 // QueryReadyOperatorKind names the shared encoded reductions used by the
@@ -111,8 +113,35 @@ type QueryReadyOperatorResult struct {
 
 type queryReadyExecutionDomain struct {
 	values      []string
+	persisted   *queryReadyPersistedGlobalDictView
 	byPart      [][]int
 	emptyGlobal int
+}
+
+func (d *queryReadyExecutionDomain) len() int {
+	if d.persisted != nil && d.values == nil {
+		return d.persisted.numValues
+	}
+	return len(d.values)
+}
+
+func (d *queryReadyExecutionDomain) valueAt(code int) string {
+	if d.persisted != nil && d.values == nil {
+		return d.persisted.valueAt(code)
+	}
+	return d.values[code]
+}
+
+func (d *queryReadyExecutionDomain) findValue(target string) (int, bool) {
+	if d.persisted != nil && d.values == nil {
+		return d.persisted.findValue(target)
+	}
+	for i, v := range d.values {
+		if v == target {
+			return i, true
+		}
+	}
+	return 0, false
 }
 
 type queryReadyExecutionPredicate struct {
@@ -237,9 +266,9 @@ func PrepareQueryReadyOperator(reader *QueryReadyBaseDeltaReader, request QueryR
 	}
 	for _, predicate := range request.Predicates {
 		domain := runner.domains[predicate.Column]
-		allowed := make([]bool, len(domain.values))
+		allowed := make([]bool, domain.len())
 		for _, value := range predicate.Values {
-			index, ok := slices.BinarySearch(domain.values, value)
+			index, ok := domain.findValue(value)
 			if ok {
 				allowed[index] = true
 			}
@@ -312,12 +341,12 @@ func PrepareQueryReadyOperator(reader *QueryReadyBaseDeltaReader, request QueryR
 		})
 	}
 	runner.matchedRows = make([]int, 0, maxVisibleRows)
-	groups := len(runner.groupDomain.values)
+	groups := runner.groupDomain.len()
 	switch request.Kind {
 	case QueryReadyOperatorGroupCount:
 		runner.counts = make([]int, groups)
 	case QueryReadyOperatorGroupCountDistinct, QueryReadyOperatorGroupCountAndDistinct:
-		distinct := len(runner.distinctDomain.values)
+		distinct := runner.distinctDomain.len()
 		if groups > 0 && distinct > queryReadyMaxGroupDistinctCells/groups {
 			return nil, fmt.Errorf("typedcolumn: query-ready group-distinct dimensions=%dx%d exceed cell bound=%d", groups, distinct, queryReadyMaxGroupDistinctCells)
 		}
@@ -347,7 +376,7 @@ func PrepareQueryReadyOperator(reader *QueryReadyBaseDeltaReader, request QueryR
 		resultCapacity = request.TopK
 	}
 	if len(request.Predicates) == 3 && (request.Kind == QueryReadyOperatorGroupMinInt64 || request.Kind == QueryReadyOperatorGroupMaxInt64 || request.Kind == QueryReadyOperatorGroupInt64Span) {
-		workers := min(runtime.GOMAXPROCS(0), len(runner.parts), 8)
+		workers := min(runtime.GOMAXPROCS(0), len(runner.parts), 12)
 		if workers > 1 {
 			runner.fusedMin = make([]atomic.Int64, groups)
 			runner.fusedSeen = make([]atomic.Bool, groups)
@@ -385,9 +414,9 @@ func (p *QueryReadyPreparedGeneration) PrepareOperator(request QueryReadyOperato
 }
 
 func prepareQueryReadyGenerationExecutionState(parts []QueryReadyPreparedPartView, tombstones []Tombstone) (*QueryReadyBaseDeltaReader, QueryReadyGenerationOpenStats, error) {
-	refs := make([]PartRef, 0, len(parts))
-	dictionaries := make([]map[string]map[int64]string, 0, len(parts))
-	executions := make([]QueryReadyExecutionPartView, 0, len(parts))
+	refs := make([]PartRef, len(parts))
+	partImages := make([]ColumnPartImage, len(parts))
+	executions := make([]QueryReadyExecutionPartView, len(parts))
 	readerStats := QueryReadyBaseDeltaStats{TotalParts: len(parts), TombstonesApplied: len(tombstones)}
 	openStats := QueryReadyGenerationOpenStats{}
 	denseDisjointScan := len(tombstones) == 0
@@ -397,49 +426,59 @@ func prepareQueryReadyGenerationExecutionState(parts []QueryReadyPreparedPartVie
 			break
 		}
 	}
-	for index, preparedPart := range parts {
-		readOptions := ColumnPartImageReadOptions{}
-		if !denseDisjointScan {
-			readOptions.IncludeRowLocators = true
-			readOptions.ValidateRowLocators = true
-		}
-		part, err := ColumnPartFromImageWithOptions(preparedPart.View.Image, readOptions)
-		if err != nil {
-			return nil, QueryReadyGenerationOpenStats{}, fmt.Errorf("typedcolumn: prepare query-ready operator part[%d]: %w", index, err)
-		}
-		refs = append(refs, PartRef{Role: preparedPart.Role, GenerationID: preparedPart.Generation, Part: part, PrimaryIDMode: preparedPart.View.Dependency.PrimaryIDMode, PrimaryIDBase: preparedPart.View.Dependency.PrimaryIDBase})
-		executions = append(executions, preparedPart.View.Execution)
-		decoded, err := preparedPart.View.Image.Dictionaries()
-		if err != nil {
-			return nil, QueryReadyGenerationOpenStats{}, fmt.Errorf("typedcolumn: prepare query-ready operator dictionaries part[%d]: %w", index, err)
-		}
-		inverse := make(map[string]map[int64]string, len(decoded))
-		for column, values := range decoded {
-			byCode := make(map[int64]string, len(values))
-			for value, code := range values {
-				byCode[code] = value
+	readOptions := ColumnPartImageReadOptions{}
+	if !denseDisjointScan {
+		readOptions.IncludeRowLocators = true
+		readOptions.ValidateRowLocators = true
+	}
+	workers := min(runtime.GOMAXPROCS(0), len(parts), 12)
+	if workers <= 1 {
+		for index, preparedPart := range parts {
+			part, err := ColumnPartFromImageWithOptions(preparedPart.View.Image, readOptions)
+			if err != nil {
+				return nil, QueryReadyGenerationOpenStats{}, fmt.Errorf("typedcolumn: prepare query-ready operator part[%d]: %w", index, err)
 			}
-			inverse[column] = byCode
-			readerStats.LocalDictionaryDecodes++
+			refs[index] = PartRef{Role: preparedPart.Role, GenerationID: preparedPart.Generation, Part: part, PrimaryIDMode: preparedPart.View.Dependency.PrimaryIDMode, PrimaryIDBase: preparedPart.View.Dependency.PrimaryIDBase}
+			partImages[index] = preparedPart.View.Image
+			executions[index] = preparedPart.View.Execution
 		}
-		dictionaries = append(dictionaries, inverse)
+	} else {
+		var nextPart atomic.Int64
+		workerErrs := make([]error, workers)
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for w := 0; w < workers; w++ {
+			go func(worker int) {
+				defer wg.Done()
+				for {
+					index := int(nextPart.Add(1) - 1)
+					if index >= len(parts) {
+						return
+					}
+					preparedPart := parts[index]
+					part, err := ColumnPartFromImageWithOptions(preparedPart.View.Image, readOptions)
+					if err != nil {
+						workerErrs[worker] = fmt.Errorf("typedcolumn: prepare query-ready operator part[%d]: %w", index, err)
+						return
+					}
+					refs[index] = PartRef{Role: preparedPart.Role, GenerationID: preparedPart.Generation, Part: part, PrimaryIDMode: preparedPart.View.Dependency.PrimaryIDMode, PrimaryIDBase: preparedPart.View.Dependency.PrimaryIDBase}
+					partImages[index] = preparedPart.View.Image
+					executions[index] = preparedPart.View.Execution
+				}
+			}(w)
+		}
+		wg.Wait()
+		for _, err := range workerErrs {
+			if err != nil {
+				return nil, QueryReadyGenerationOpenStats{}, err
+			}
+		}
+	}
+	for _, preparedPart := range parts {
 		readerStats.PartsDecoded++
 		readerStats.RowsMerged += preparedPart.View.Dependency.Rows
 		readerStats.BytesDecoded += int64(preparedPart.View.Dependency.ImageBytes)
 		openStats.PartsDecoded++
-		for _, section := range preparedPart.View.Image.Sections {
-			if section.Kind != ColumnPartImageSectionDictionaries {
-				continue
-			}
-			decodedBytes := section.RawBytes
-			if decodedBytes == 0 {
-				decodedBytes = section.Length
-			}
-			if decodedBytes < 0 || int64(decodedBytes) > math.MaxInt64-openStats.PayloadBytesDecoded {
-				return nil, QueryReadyGenerationOpenStats{}, errors.New("typedcolumn: query-ready dictionary byte accounting overflow")
-			}
-			openStats.PayloadBytesDecoded += int64(decodedBytes)
-		}
 		if preparedPart.Role == PartRoleBase {
 			readerStats.BaseInternalParts++
 		} else {
@@ -456,29 +495,7 @@ func prepareQueryReadyGenerationExecutionState(parts []QueryReadyPreparedPartVie
 	if err != nil {
 		return nil, QueryReadyGenerationOpenStats{}, err
 	}
-	reader := &QueryReadyBaseDeltaReader{reader: partSet, dictionaries: dictionaries, executions: executions, domains: make(map[string]queryReadyExecutionDomain), stats: readerStats}
-	domainColumns := make(map[string]struct{})
-	for _, execution := range executions {
-		for name, column := range execution.columns {
-			if column.kind == QueryReadyExecutionColumnCode {
-				domainColumns[name] = struct{}{}
-			}
-		}
-	}
-	names := make([]string, 0, len(domainColumns))
-	for name := range domainColumns {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	for _, name := range names {
-		domain, err := buildQueryReadyExecutionDomain(reader, name)
-		if err != nil {
-			return nil, QueryReadyGenerationOpenStats{}, fmt.Errorf("typedcolumn: prepare query-ready domain %s: %w", name, err)
-		}
-		reader.domains[name] = domain
-		reader.stats.GlobalDictionaryConstructions++
-		openStats.DomainsConstructed++
-	}
+	reader := &QueryReadyBaseDeltaReader{reader: partSet, partImages: partImages, executions: executions, domains: make(map[string]queryReadyExecutionDomain), stats: readerStats}
 	return reader, openStats, nil
 }
 
@@ -522,19 +539,304 @@ func validateQueryReadyOperatorRequest(request QueryReadyOperatorRequest) error 
 }
 
 func buildQueryReadyExecutionDomain(reader *QueryReadyBaseDeltaReader, column string) (queryReadyExecutionDomain, error) {
-	if reader != nil && reader.domains != nil {
+	if reader == nil {
+		return queryReadyExecutionDomain{}, errors.New("typedcolumn: nil query-ready reader")
+	}
+	reader.domainMu.Lock()
+	if reader.domains != nil {
 		if domain, ok := reader.domains[column]; ok {
+			reader.domainMu.Unlock()
 			return domain, nil
 		}
 	}
-	set := make(map[string]struct{})
+	reader.domainMu.Unlock()
+
+	var domain queryReadyExecutionDomain
+	var err error
+	usedPersisted := false
+	if view, ok := reader.baseGlobalDicts[column]; ok && reader.basePartCount <= len(reader.partImages) && view.numParts == reader.basePartCount {
+		var deltaImages []ColumnPartImage
+		deltaHasNullable := false
+		if len(reader.partImages) > reader.basePartCount {
+			deltaImages = reader.partImages[reader.basePartCount:]
+			for idx := reader.basePartCount; idx < len(reader.partImages); idx++ {
+				if pc, ok := reader.reader.parts[idx].Part.Columns[column]; ok && pc.Definition.Encoding == EncodingNullableInt64 {
+					deltaHasNullable = true
+				}
+			}
+		}
+		domain, err = materializePersistedQueryReadyDomain(view, len(reader.partImages), deltaImages, deltaHasNullable)
+		usedPersisted = err == nil
+	} else if len(reader.partImages) > 0 {
+		domain, err = buildQueryReadyExecutionDomainFromPartImages(reader, column)
+	} else {
+		domain, err = buildQueryReadyExecutionDomainFromMaps(reader, column)
+	}
+	if err != nil {
+		return queryReadyExecutionDomain{}, err
+	}
+	reader.domainMu.Lock()
+	if reader.domains == nil {
+		reader.domains = make(map[string]queryReadyExecutionDomain)
+	}
+	if _, exists := reader.domains[column]; !exists {
+		reader.domains[column] = domain
+		reader.stats.GlobalDictionaryConstructions++
+		if usedPersisted {
+			reader.stats.PersistedGlobalDictionaryLoads++
+		}
+	}
+	reader.domainMu.Unlock()
+	return domain, nil
+}
+
+func buildQueryReadyExecutionDomainFromPartImages(reader *QueryReadyBaseDeltaReader, column string) (queryReadyExecutionDomain, error) {
+	numParts := len(reader.partImages)
+	perPart := make([][]dictCodeValue, numParts)
+	hasNullable := false
+	for partIndex := 0; partIndex < numParts; partIndex++ {
+		partColumn, ok := reader.reader.parts[partIndex].Part.Columns[column]
+		if !ok {
+			return queryReadyExecutionDomain{}, fmt.Errorf("typedcolumn: query-ready part %d missing column %s", partIndex, column)
+		}
+		if partColumn.Definition.Encoding == EncodingNullableInt64 {
+			hasNullable = true
+		}
+	}
+	workers := min(runtime.GOMAXPROCS(0), numParts, 12)
+	if workers <= 1 {
+		var scratch []byte
+		for partIndex := 0; partIndex < numParts; partIndex++ {
+			var entries []dictCodeValue
+			var found bool
+			var err error
+			entries, scratch, found, err = reader.partImages[partIndex].DictionaryEntriesForColumnInto(column, scratch)
+			if err != nil {
+				return queryReadyExecutionDomain{}, fmt.Errorf("typedcolumn: query-ready part %d decode dictionary %s: %w", partIndex, column, err)
+			}
+			if !found {
+				def := reader.reader.parts[partIndex].Part.Columns[column].Definition
+				if def.Type != ColumnTypeLowCardinalityCode || def.Encoding != EncodingNullableInt64 || def.Cardinality != 0 {
+					return queryReadyExecutionDomain{}, fmt.Errorf("typedcolumn: query-ready part %d missing dictionary for %s", partIndex, column)
+				}
+			}
+			perPart[partIndex] = entries
+		}
+	} else {
+		var nextPart atomic.Int64
+		workerErrs := make([]error, workers)
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for w := 0; w < workers; w++ {
+			go func(worker int) {
+				defer wg.Done()
+				var scratch []byte
+				for {
+					partIndex := int(nextPart.Add(1) - 1)
+					if partIndex >= numParts {
+						return
+					}
+					var entries []dictCodeValue
+					var found bool
+					var err error
+					entries, scratch, found, err = reader.partImages[partIndex].DictionaryEntriesForColumnInto(column, scratch)
+					if err != nil {
+						workerErrs[worker] = fmt.Errorf("typedcolumn: query-ready part %d decode dictionary %s: %w", partIndex, column, err)
+						return
+					}
+					if !found {
+						def := reader.reader.parts[partIndex].Part.Columns[column].Definition
+						if def.Type != ColumnTypeLowCardinalityCode || def.Encoding != EncodingNullableInt64 || def.Cardinality != 0 {
+							workerErrs[worker] = fmt.Errorf("typedcolumn: query-ready part %d missing dictionary for %s", partIndex, column)
+							return
+						}
+					}
+					perPart[partIndex] = entries
+				}
+			}(w)
+		}
+		wg.Wait()
+		for _, err := range workerErrs {
+			if err != nil {
+				return queryReadyExecutionDomain{}, err
+			}
+		}
+	}
+
+	totalEntries := 0
+	for _, entries := range perPart {
+		totalEntries += len(entries)
+	}
+	const numShards = 8
+	if totalEntries >= 16384 && workers >= 2 {
+		shardHash := func(s string) int {
+			var h uint64 = 14695981039346656037
+			n := len(s)
+			if n <= 16 {
+				for i := 0; i < n; i++ {
+					h ^= uint64(s[i])
+					h *= 1099511628211
+				}
+			} else {
+				for i := n - 12; i < n; i++ {
+					h ^= uint64(s[i])
+					h *= 1099511628211
+				}
+				h ^= uint64(s[0]) ^ (uint64(n) << 8)
+				h *= 1099511628211
+			}
+			return int((h ^ (h >> 33)) & (numShards - 1))
+		}
+		shardMaps := make([]map[string]int, numShards)
+		shardVals := make([][]string, numShards)
+		var wg sync.WaitGroup
+		wg.Add(numShards)
+		for s := 0; s < numShards; s++ {
+			go func(shard int) {
+				defer wg.Done()
+				m := make(map[string]int, totalEntries/(numShards*4)+16)
+				vals := make([]string, 0, totalEntries/(numShards*4)+16)
+				if shard == shardHash("") && hasNullable {
+					m[""] = 0
+					vals = append(vals, "")
+				}
+				for _, entries := range perPart {
+					for _, e := range entries {
+						if shardHash(e.value) != shard {
+							continue
+						}
+						if _, ok := m[e.value]; !ok {
+							m[e.value] = len(vals)
+							vals = append(vals, e.value)
+						}
+					}
+				}
+				shardMaps[shard] = m
+				shardVals[shard] = vals
+			}(s)
+		}
+		wg.Wait()
+		shardBases := [numShards]int{}
+		totalUnique := 0
+		for s := 0; s < numShards; s++ {
+			shardBases[s] = totalUnique
+			totalUnique += len(shardVals[s])
+		}
+		domain := queryReadyExecutionDomain{
+			values:      make([]string, totalUnique),
+			byPart:      make([][]int, numParts),
+			emptyGlobal: -1,
+		}
+		for s := 0; s < numShards; s++ {
+			copy(domain.values[shardBases[s]:], shardVals[s])
+		}
+		emptyShard := shardHash("")
+		if localEmpty, ok := shardMaps[emptyShard][""]; ok {
+			domain.emptyGlobal = shardBases[emptyShard] + localEmpty
+		}
+		var nextPart atomic.Int64
+		workerErrs := make([]error, workers)
+		wg.Add(workers)
+		for w := 0; w < workers; w++ {
+			go func(worker int) {
+				defer wg.Done()
+				for {
+					partIndex := int(nextPart.Add(1) - 1)
+					if partIndex >= numParts {
+						return
+					}
+					entries := perPart[partIndex]
+					maxCode := int64(-1)
+					for _, e := range entries {
+						if e.code > maxCode {
+							maxCode = e.code
+						}
+					}
+					translation := make([]int, int(maxCode)+1)
+					for i := range translation {
+						translation[i] = -1
+					}
+					for _, e := range entries {
+						if e.code < 0 || int(e.code) >= len(translation) {
+							workerErrs[worker] = errors.New("typedcolumn: invalid query-ready dictionary translation")
+							return
+						}
+						sh := shardHash(e.value)
+						localIdx, ok := shardMaps[sh][e.value]
+						if !ok {
+							workerErrs[worker] = errors.New("typedcolumn: invalid query-ready dictionary translation")
+							return
+						}
+						translation[e.code] = shardBases[sh] + localIdx
+					}
+					domain.byPart[partIndex] = translation
+				}
+			}(w)
+		}
+		wg.Wait()
+		for _, err := range workerErrs {
+			if err != nil {
+				return queryReadyExecutionDomain{}, err
+			}
+		}
+		return domain, nil
+	}
+
+	initialCap := 16
+	if numParts > 0 && len(perPart[0]) > initialCap {
+		initialCap = len(perPart[0]) * 4
+	}
+	valueToGlobal := make(map[string]int, initialCap)
+	domain := queryReadyExecutionDomain{
+		values:      make([]string, 0, initialCap),
+		byPart:      make([][]int, numParts),
+		emptyGlobal: -1,
+	}
+	if hasNullable {
+		valueToGlobal[""] = 0
+		domain.values = append(domain.values, "")
+		domain.emptyGlobal = 0
+	}
+	for partIndex, entries := range perPart {
+		maxCode := int64(-1)
+		for _, e := range entries {
+			if e.code > maxCode {
+				maxCode = e.code
+			}
+		}
+		translation := make([]int, int(maxCode)+1)
+		for i := range translation {
+			translation[i] = -1
+		}
+		for _, e := range entries {
+			if e.code < 0 || int(e.code) >= len(translation) {
+				return queryReadyExecutionDomain{}, errors.New("typedcolumn: invalid query-ready dictionary translation")
+			}
+			global, ok := valueToGlobal[e.value]
+			if !ok {
+				global = len(domain.values)
+				valueToGlobal[e.value] = global
+				domain.values = append(domain.values, e.value)
+				if e.value == "" {
+					domain.emptyGlobal = global
+				}
+			}
+			translation[e.code] = global
+		}
+		domain.byPart[partIndex] = translation
+	}
+	return domain, nil
+}
+
+func buildQueryReadyExecutionDomainFromMaps(reader *QueryReadyBaseDeltaReader, column string) (queryReadyExecutionDomain, error) {
+	valueToGlobal := make(map[string]int)
 	for partIndex, dictionaries := range reader.dictionaries {
 		partColumn, ok := reader.reader.parts[partIndex].Part.Columns[column]
 		if !ok {
 			return queryReadyExecutionDomain{}, fmt.Errorf("typedcolumn: query-ready part %d missing column %s", partIndex, column)
 		}
 		if partColumn.Definition.Encoding == EncodingNullableInt64 {
-			set[""] = struct{}{}
+			valueToGlobal[""] = 0
 		}
 		values, ok := dictionaries[column]
 		if !ok {
@@ -545,16 +847,19 @@ func buildQueryReadyExecutionDomain(reader *QueryReadyBaseDeltaReader, column st
 			values = map[int64]string{}
 		}
 		for _, value := range values {
-			set[value] = struct{}{}
+			valueToGlobal[value] = 0
 		}
 	}
-	domain := queryReadyExecutionDomain{values: make([]string, 0, len(set)), byPart: make([][]int, len(reader.dictionaries)), emptyGlobal: -1}
-	for value := range set {
+	domain := queryReadyExecutionDomain{values: make([]string, 0, len(valueToGlobal)), byPart: make([][]int, len(reader.dictionaries)), emptyGlobal: -1}
+	for value := range valueToGlobal {
 		domain.values = append(domain.values, value)
 	}
 	sort.Strings(domain.values)
-	if empty, ok := slices.BinarySearch(domain.values, ""); ok {
-		domain.emptyGlobal = empty
+	for idx, value := range domain.values {
+		valueToGlobal[value] = idx
+	}
+	if emptyIdx, ok := valueToGlobal[""]; ok {
+		domain.emptyGlobal = emptyIdx
 	}
 	for partIndex, dictionaries := range reader.dictionaries {
 		local := dictionaries[column]
@@ -569,7 +874,7 @@ func buildQueryReadyExecutionDomain(reader *QueryReadyBaseDeltaReader, column st
 			translation[i] = -1
 		}
 		for code, value := range local {
-			global, ok := slices.BinarySearch(domain.values, value)
+			global, ok := valueToGlobal[value]
 			if !ok || code < 0 || int(code) >= len(translation) {
 				return queryReadyExecutionDomain{}, errors.New("typedcolumn: invalid query-ready dictionary translation")
 			}
@@ -822,6 +1127,9 @@ func (r *QueryReadyOperator) runDirect(stats QueryReadyExecutionStats) (QueryRea
 	if result, handled := r.runDirectFusedParallel(stats); handled {
 		return result.result, result.err
 	}
+	if result, handled := r.runDirectAnalyticParallel(stats); handled {
+		return result.result, result.err
+	}
 	var expressionSum int64
 	for partIndex := range r.parts {
 		part := &r.parts[partIndex]
@@ -887,10 +1195,10 @@ func (r *QueryReadyOperator) runDirectFusedParallel(stats QueryReadyExecutionSta
 		return queryReadyFusedParallelResult{}, false
 	}
 	workers := len(r.fusedWorkerRows)
-	if workers < 2 || len(r.fusedMin) != len(r.groupDomain.values) || len(r.fusedSeen) != len(r.groupDomain.values) {
+	if workers < 2 || len(r.fusedMin) != r.groupDomain.len() || len(r.fusedSeen) != r.groupDomain.len() {
 		return queryReadyFusedParallelResult{}, false
 	}
-	if (r.request.Kind == QueryReadyOperatorGroupMaxInt64 || r.request.Kind == QueryReadyOperatorGroupInt64Span) && len(r.fusedMax) != len(r.groupDomain.values) {
+	if (r.request.Kind == QueryReadyOperatorGroupMaxInt64 || r.request.Kind == QueryReadyOperatorGroupInt64Span) && len(r.fusedMax) != r.groupDomain.len() {
 		return queryReadyFusedParallelResult{}, false
 	}
 	for partIndex := range r.parts {
@@ -1216,7 +1524,7 @@ func (r *QueryReadyOperator) reduceDirectPart(partIndex int, part *queryReadyExe
 				return errors.New("typedcolumn: query-ready direct nullable distinct has no empty domain")
 			}
 			r.counts[group]++
-			cell := group*len(r.distinctDomain.values) + distinct
+			cell := group*r.distinctDomain.len() + distinct
 			r.distinctBits[cell/64] |= uint64(1) << uint(cell%64)
 		case QueryReadyOperatorGroupHourCount:
 			secondOfDay := floorUnixSeconds(part.direct[r.valueProjected].int64AtUnchecked(row)) % 86_400
@@ -1329,7 +1637,7 @@ func (r *QueryReadyOperator) reduceRow(partIndex int, part *queryReadyExecutionP
 			return err
 		}
 		r.counts[group]++
-		cell := group*len(r.distinctDomain.values) + distinct
+		cell := group*r.distinctDomain.len() + distinct
 		r.distinctBits[cell/64] |= uint64(1) << uint(cell%64)
 	case QueryReadyOperatorGroupHourCount:
 		secondOfDay := floorUnixSeconds(part.values[r.valueProjected][row]) % 86_400
@@ -1380,23 +1688,17 @@ func (r *QueryReadyOperator) shapeGroups(expressionSum int64, stats *QueryReadyE
 	case QueryReadyOperatorGroupCount:
 		for group, count := range r.counts {
 			if count != 0 {
-				r.resultGroups = append(r.resultGroups, QueryReadyOperatorGroup{Key: r.groupDomain.values[group], Count: count})
+				r.resultGroups = append(r.resultGroups, QueryReadyOperatorGroup{Key: r.groupDomain.valueAt(group), Count: count})
 			}
 		}
 	case QueryReadyOperatorGroupCountDistinct, QueryReadyOperatorGroupCountAndDistinct:
-		cardinality := len(r.distinctDomain.values)
+		cardinality := r.distinctDomain.len()
 		for group, count := range r.counts {
 			if count == 0 {
 				continue
 			}
-			distinct := 0
-			for value := 0; value < cardinality; value++ {
-				cell := group*cardinality + value
-				if r.distinctBits[cell/64]&(uint64(1)<<uint(cell%64)) != 0 {
-					distinct++
-				}
-			}
-			groupResult := QueryReadyOperatorGroup{Key: r.groupDomain.values[group], Count: count, DistinctCount: distinct}
+			distinct := countBitRange(r.distinctBits, group*cardinality, cardinality)
+			groupResult := QueryReadyOperatorGroup{Key: r.groupDomain.valueAt(group), Count: count, DistinctCount: distinct}
 			if r.request.Kind == QueryReadyOperatorGroupCountDistinct {
 				groupResult.Count, groupResult.DistinctCount = distinct, 0
 			}
@@ -1409,7 +1711,8 @@ func (r *QueryReadyOperator) shapeGroups(expressionSum int64, stats *QueryReadyE
 			}
 		}
 	case QueryReadyOperatorGroupHourCount:
-		for group, key := range r.groupDomain.values {
+		for group := 0; group < r.groupDomain.len(); group++ {
+			key := r.groupDomain.valueAt(group)
 			for hour := 0; hour < 24; hour++ {
 				if count := r.hourCounts[group*24+hour]; count != 0 {
 					r.resultGroups = append(r.resultGroups, QueryReadyOperatorGroup{Key: key, Hour: hour, Count: count})
@@ -1418,8 +1721,20 @@ func (r *QueryReadyOperator) shapeGroups(expressionSum int64, stats *QueryReadyE
 		}
 	case QueryReadyOperatorGroupMinInt64, QueryReadyOperatorGroupMaxInt64:
 		for group, seen := range r.seen {
-			if seen && (!r.request.SkipEmptyGroupKey || r.groupDomain.values[group] != "") {
-				candidate := QueryReadyOperatorGroup{Key: r.groupDomain.values[group], Int64: r.int64Values[group]}
+			if seen && (!r.request.SkipEmptyGroupKey || group != r.groupDomain.emptyGlobal) {
+				val := r.int64Values[group]
+				if r.usesBoundedTopKShape() {
+					groupsConsidered++
+					if len(r.resultGroups) == r.request.TopK {
+						worst := r.resultGroups[len(r.resultGroups)-1].Int64
+						if ((r.request.Order == QueryReadyOrderInt64Desc) && val < worst) || (!(r.request.Order == QueryReadyOrderInt64Desc) && val > worst) {
+							continue
+						}
+					}
+					r.insertBoundedTopK(QueryReadyOperatorGroup{Key: r.groupDomain.valueAt(group), Int64: val})
+					continue
+				}
+				candidate := QueryReadyOperatorGroup{Key: r.groupDomain.valueAt(group), Int64: val}
 				if r.usesBoundedTopKShape() {
 					groupsConsidered++
 					r.insertBoundedTopK(candidate)
@@ -1430,12 +1745,24 @@ func (r *QueryReadyOperator) shapeGroups(expressionSum int64, stats *QueryReadyE
 		}
 	case QueryReadyOperatorGroupInt64Span:
 		for group, seen := range r.seen {
-			if seen && (!r.request.SkipEmptyGroupKey || r.groupDomain.values[group] != "") {
+			if seen && (!r.request.SkipEmptyGroupKey || group != r.groupDomain.emptyGlobal) {
 				minimum, maximum := r.int64Values[group], r.int64Max[group]
 				if minimum < 0 && maximum > math.MaxInt64+minimum {
 					return fmt.Errorf("typedcolumn: query-ready int64 span overflow minimum=%d maximum=%d", minimum, maximum)
 				}
-				candidate := QueryReadyOperatorGroup{Key: r.groupDomain.values[group], Int64: maximum - minimum}
+				span := maximum - minimum
+				if r.usesBoundedTopKShape() {
+					groupsConsidered++
+					if len(r.resultGroups) == r.request.TopK {
+						worst := r.resultGroups[len(r.resultGroups)-1].Int64
+						if ((r.request.Order == QueryReadyOrderInt64Desc) && span < worst) || (!(r.request.Order == QueryReadyOrderInt64Desc) && span > worst) {
+							continue
+						}
+					}
+					r.insertBoundedTopK(QueryReadyOperatorGroup{Key: r.groupDomain.valueAt(group), Int64: span})
+					continue
+				}
+				candidate := QueryReadyOperatorGroup{Key: r.groupDomain.valueAt(group), Int64: span}
 				if r.usesBoundedTopKShape() {
 					groupsConsidered++
 					r.insertBoundedTopK(candidate)
@@ -1570,4 +1897,538 @@ func (r *QueryReadyOperator) scratchBytes() int64 {
 		}
 	}
 	return bytes
+}
+
+func countBitRange(words []uint64, startBit, bitCount int) int {
+	if bitCount <= 0 {
+		return 0
+	}
+	endBit := startBit + bitCount
+	firstWord := startBit / 64
+	lastWord := (endBit - 1) / 64
+	firstMask := ^uint64(0) << uint(startBit%64)
+	lastShift := uint(endBit % 64)
+	lastMask := ^uint64(0)
+	if lastShift != 0 {
+		lastMask = (uint64(1) << lastShift) - 1
+	}
+	if firstWord == lastWord {
+		return bits.OnesCount64(words[firstWord] & firstMask & lastMask)
+	}
+	total := bits.OnesCount64(words[firstWord] & firstMask)
+	for w := firstWord + 1; w < lastWord; w++ {
+		total += bits.OnesCount64(words[w])
+	}
+	total += bits.OnesCount64(words[lastWord] & lastMask)
+	return total
+}
+
+func (r *QueryReadyOperator) runDirectAnalyticParallel(stats QueryReadyExecutionStats) (queryReadyFusedParallelResult, bool) {
+	if len(r.parts) < 4 {
+		return queryReadyFusedParallelResult{}, false
+	}
+	workers := min(runtime.GOMAXPROCS(0), len(r.parts), 12)
+	if workers < 2 {
+		return queryReadyFusedParallelResult{}, false
+	}
+	switch r.request.Kind {
+	case QueryReadyOperatorGroupCount:
+		if len(r.predicates) != 0 {
+			return queryReadyFusedParallelResult{}, false
+		}
+		return r.runDirectGroupCountParallel(stats, workers)
+	case QueryReadyOperatorSumSecondOfDaySquare:
+		if len(r.predicates) != 0 {
+			return queryReadyFusedParallelResult{}, false
+		}
+		return r.runDirectSumSecondOfDaySquareParallel(stats, workers), true
+	case QueryReadyOperatorGroupHourCount:
+		return r.runDirectGroupHourCountParallel(stats, workers)
+	case QueryReadyOperatorGroupCountDistinct, QueryReadyOperatorGroupCountAndDistinct:
+		return r.runDirectGroupDistinctParallel(stats, workers)
+	default:
+		return queryReadyFusedParallelResult{}, false
+	}
+}
+
+func (r *QueryReadyOperator) runDirectGroupCountParallel(stats QueryReadyExecutionStats, workers int) (queryReadyFusedParallelResult, bool) {
+	groups := len(r.counts)
+	const maxParallelGroupCountBytes = int64(64 << 20)
+	if perWorkerBytes := int64(groups) * int64(unsafe.Sizeof(int(0))); perWorkerBytes > 0 {
+		maxWorkers := int(maxParallelGroupCountBytes / perWorkerBytes)
+		if workers > maxWorkers {
+			workers = maxWorkers
+		}
+	}
+	if workers < 2 {
+		return queryReadyFusedParallelResult{}, false
+	}
+	started := time.Now()
+	workerCounts := make([][]int, workers)
+	workerErrs := make([]error, workers)
+	workerCodes := make([]int, workers)
+	var wg sync.WaitGroup
+	wg.Add(workers - 1)
+	runWorker := func(worker int) {
+		if worker != 0 {
+			defer wg.Done()
+		}
+		localCounts := make([]int, groups)
+		translated := 0
+		for partIndex := worker; partIndex < len(r.parts); partIndex += workers {
+			part := &r.parts[partIndex]
+			rows := part.part.Descriptor.RowCount
+			groupColumn := part.direct[r.groupProjected]
+			groupTranslation := r.groupDomain.byPart[partIndex]
+			if groupColumn.codeWidth == 1 {
+				values := groupColumn.values[:rows]
+				for row, localCode := range values {
+					group := r.groupDomain.emptyGlobal
+					if !groupColumn.absentAtUnchecked(row) {
+						if int(localCode) >= len(groupTranslation) || groupTranslation[localCode] < 0 {
+							workerErrs[worker] = fmt.Errorf("typedcolumn: query-ready direct group code=%d outside domain", localCode)
+							return
+						}
+						group = groupTranslation[localCode]
+						translated++
+					} else if group < 0 {
+						workerErrs[worker] = errors.New("typedcolumn: query-ready direct nullable group has no empty domain")
+						return
+					}
+					localCounts[group]++
+				}
+			} else {
+				for row := 0; row < rows; row++ {
+					group := r.groupDomain.emptyGlobal
+					if !groupColumn.absentAtUnchecked(row) {
+						local := groupColumn.codeAtUnchecked(row)
+						if int(local) >= len(groupTranslation) || groupTranslation[local] < 0 {
+							workerErrs[worker] = fmt.Errorf("typedcolumn: query-ready direct group code=%d outside domain", local)
+							return
+						}
+						group = groupTranslation[local]
+						translated++
+					} else if group < 0 {
+						workerErrs[worker] = errors.New("typedcolumn: query-ready direct nullable group has no empty domain")
+						return
+					}
+					localCounts[group]++
+				}
+			}
+		}
+		workerCounts[worker] = localCounts
+		workerCodes[worker] = translated
+	}
+	for w := 1; w < workers; w++ {
+		go runWorker(w)
+	}
+	runWorker(0)
+	wg.Wait()
+	elapsed := time.Since(started).Nanoseconds()
+	for w := range workerErrs {
+		if workerErrs[w] != nil {
+			return queryReadyFusedParallelResult{result: QueryReadyOperatorResult{Stats: stats}, err: workerErrs[w]}, true
+		}
+		for g, c := range workerCounts[w] {
+			r.counts[g] += c
+		}
+		stats.CodeTranslations += workerCodes[w]
+	}
+	for i := range r.parts {
+		part := &r.parts[i]
+		rows := part.part.Descriptor.RowCount
+		stats.RowsScanned += rows
+		stats.RowsMatched += rows
+		if part.role == PartRoleBase {
+			stats.BaseRowsScanned += rows
+		} else {
+			stats.DeltaRowsScanned += rows
+		}
+		for _, col := range part.direct {
+			stats.DecodedBytes += int64(len(col.values) + len(col.absent))
+		}
+	}
+	stats.ReductionNanos += elapsed
+	stats.BaseScanNanos += elapsed
+	shapeStart := time.Now()
+	if err := r.shapeGroups(0, &stats); err != nil {
+		stats.GroupingNanos = time.Since(shapeStart).Nanoseconds()
+		return queryReadyFusedParallelResult{result: QueryReadyOperatorResult{Stats: stats}, err: err}, true
+	}
+	stats.GroupingNanos = time.Since(shapeStart).Nanoseconds()
+	orderStart := time.Now()
+	r.orderAndLimit()
+	stats.OrderingTopKNanos = time.Since(orderStart).Nanoseconds()
+	stats.GroupsReturned = len(r.resultGroups)
+	stats.ScratchBytes = r.scratchBytes()
+	return queryReadyFusedParallelResult{result: QueryReadyOperatorResult{Groups: r.resultGroups, Stats: stats}}, true
+}
+
+func (r *QueryReadyOperator) runDirectSumSecondOfDaySquareParallel(stats QueryReadyExecutionStats, workers int) queryReadyFusedParallelResult {
+	started := time.Now()
+	workerSums := make([]int64, workers)
+	var wg sync.WaitGroup
+	wg.Add(workers - 1)
+	runWorker := func(worker int) {
+		if worker != 0 {
+			defer wg.Done()
+		}
+		var sum int64
+		for partIndex := worker; partIndex < len(r.parts); partIndex += workers {
+			part := &r.parts[partIndex]
+			rows := part.part.Descriptor.RowCount
+			valueColumn := part.direct[r.valueProjected]
+			for row := 0; row < rows; row++ {
+				secondOfDay := floorUnixSeconds(valueColumn.int64AtUnchecked(row)) % 86_400
+				if secondOfDay < 0 {
+					secondOfDay += 86_400
+				}
+				sum += secondOfDay * secondOfDay
+			}
+		}
+		workerSums[worker] = sum
+	}
+	for w := 1; w < workers; w++ {
+		go runWorker(w)
+	}
+	runWorker(0)
+	wg.Wait()
+	elapsed := time.Since(started).Nanoseconds()
+	var totalSum int64
+	for _, s := range workerSums {
+		totalSum += s
+	}
+	for i := range r.parts {
+		part := &r.parts[i]
+		rows := part.part.Descriptor.RowCount
+		stats.RowsScanned += rows
+		stats.RowsMatched += rows
+		if part.role == PartRoleBase {
+			stats.BaseRowsScanned += rows
+		} else {
+			stats.DeltaRowsScanned += rows
+		}
+		for _, col := range part.direct {
+			stats.DecodedBytes += int64(len(col.values) + len(col.absent))
+		}
+	}
+	stats.ReductionNanos += elapsed
+	stats.BaseScanNanos += elapsed
+	shapeStart := time.Now()
+	if err := r.shapeGroups(totalSum, &stats); err != nil {
+		stats.GroupingNanos = time.Since(shapeStart).Nanoseconds()
+		return queryReadyFusedParallelResult{result: QueryReadyOperatorResult{Stats: stats}, err: err}
+	}
+	stats.GroupingNanos = time.Since(shapeStart).Nanoseconds()
+	orderStart := time.Now()
+	r.orderAndLimit()
+	stats.OrderingTopKNanos = time.Since(orderStart).Nanoseconds()
+	stats.GroupsReturned = len(r.resultGroups)
+	stats.ScratchBytes = r.scratchBytes()
+	return queryReadyFusedParallelResult{result: QueryReadyOperatorResult{Groups: r.resultGroups, Stats: stats}}
+}
+
+func (r *QueryReadyOperator) runDirectGroupHourCountParallel(stats QueryReadyExecutionStats, workers int) (queryReadyFusedParallelResult, bool) {
+	numPreds := len(r.predicates)
+	if numPreds == 0 || numPreds > 3 {
+		return queryReadyFusedParallelResult{}, false
+	}
+	for partIndex := range r.parts {
+		part := &r.parts[partIndex]
+		rows := part.part.Descriptor.RowCount
+		if len(part.predicates) != numPreds || partIndex >= len(r.groupDomain.byPart) {
+			return queryReadyFusedParallelResult{}, false
+		}
+		for pi := range part.predicates {
+			if part.predicates[pi].allowed8 == nil || len(part.predicates[pi].column.values) < rows {
+				return queryReadyFusedParallelResult{}, false
+			}
+		}
+		if part.direct[r.groupProjected].kind != QueryReadyExecutionColumnCode || part.direct[r.valueProjected].kind != QueryReadyExecutionColumnInt64 {
+			return queryReadyFusedParallelResult{}, false
+		}
+	}
+	hourLen := len(r.hourCounts)
+	const maxParallelHourHistBytes = int64(64 << 20)
+	if perWorkerBytes := int64(hourLen) * int64(unsafe.Sizeof(int(0))); perWorkerBytes > 0 {
+		maxWorkers := int(maxParallelHourHistBytes / perWorkerBytes)
+		if workers > maxWorkers {
+			workers = maxWorkers
+		}
+	}
+	if workers < 2 {
+		return queryReadyFusedParallelResult{}, false
+	}
+	started := time.Now()
+	workerHours := make([][]int, workers)
+	workerErrs := make([]error, workers)
+	workerRows := make([]int, workers)
+	workerCodes := make([]int, workers)
+	var wg sync.WaitGroup
+	wg.Add(workers - 1)
+	runWorker := func(worker int) {
+		if worker != 0 {
+			defer wg.Done()
+		}
+		localHours := make([]int, hourLen)
+		matched, translated := 0, 0
+		for partIndex := worker; partIndex < len(r.parts); partIndex += workers {
+			part := &r.parts[partIndex]
+			rows := part.part.Descriptor.RowCount
+			groupColumn := part.direct[r.groupProjected]
+			valueColumn := part.direct[r.valueProjected]
+			groupTranslation := r.groupDomain.byPart[partIndex]
+			var p0, p1, p2 *queryReadyDirectPredicatePart
+			p0 = &part.predicates[0]
+			if numPreds >= 2 {
+				p1 = &part.predicates[1]
+			}
+			if numPreds == 3 {
+				p2 = &part.predicates[2]
+			}
+			for row := 0; row < rows; row++ {
+				if !p0.matches8(row) {
+					continue
+				}
+				if p1 != nil && !p1.matches8(row) {
+					continue
+				}
+				if p2 != nil && !p2.matches8(row) {
+					continue
+				}
+				group := r.groupDomain.emptyGlobal
+				if !groupColumn.absentAtUnchecked(row) {
+					local := groupColumn.codeAtUnchecked(row)
+					if int(local) >= len(groupTranslation) || groupTranslation[local] < 0 {
+						workerErrs[worker] = fmt.Errorf("typedcolumn: query-ready direct group code=%d outside domain", local)
+						return
+					}
+					group = groupTranslation[local]
+					translated++
+				} else if group < 0 {
+					workerErrs[worker] = errors.New("typedcolumn: query-ready direct nullable group has no empty domain")
+					return
+				}
+				secondOfDay := floorUnixSeconds(valueColumn.int64AtUnchecked(row)) % 86_400
+				if secondOfDay < 0 {
+					secondOfDay += 86_400
+				}
+				localHours[group*24+int(secondOfDay/3_600)]++
+				matched++
+			}
+		}
+		workerHours[worker] = localHours
+		workerRows[worker] = matched
+		workerCodes[worker] = translated
+	}
+	for w := 1; w < workers; w++ {
+		go runWorker(w)
+	}
+	runWorker(0)
+	wg.Wait()
+	elapsed := time.Since(started).Nanoseconds()
+	for w := range workerErrs {
+		if workerErrs[w] != nil {
+			return queryReadyFusedParallelResult{result: QueryReadyOperatorResult{Stats: stats}, err: workerErrs[w]}, true
+		}
+		for idx, c := range workerHours[w] {
+			r.hourCounts[idx] += c
+		}
+		stats.RowsMatched += workerRows[w]
+		stats.CodeTranslations += workerCodes[w]
+	}
+	for i := range r.parts {
+		part := &r.parts[i]
+		rows := part.part.Descriptor.RowCount
+		stats.RowsScanned += rows
+		if part.role == PartRoleBase {
+			stats.BaseRowsScanned += rows
+		} else {
+			stats.DeltaRowsScanned += rows
+		}
+		for _, col := range part.direct {
+			stats.DecodedBytes += int64(len(col.values) + len(col.absent))
+		}
+	}
+	stats.FusedPredicateReductionExecutions = 1
+	stats.FusedPredicateReductionWorkers = workers
+	stats.FusedPredicateReductionNanos = elapsed
+	stats.ReductionNanos += elapsed
+	stats.BaseScanNanos += elapsed
+	shapeStart := time.Now()
+	if err := r.shapeGroups(0, &stats); err != nil {
+		stats.GroupingNanos = time.Since(shapeStart).Nanoseconds()
+		return queryReadyFusedParallelResult{result: QueryReadyOperatorResult{Stats: stats}, err: err}, true
+	}
+	stats.GroupingNanos = time.Since(shapeStart).Nanoseconds()
+	orderStart := time.Now()
+	r.orderAndLimit()
+	stats.OrderingTopKNanos = time.Since(orderStart).Nanoseconds()
+	stats.GroupsReturned = len(r.resultGroups)
+	stats.ScratchBytes = r.scratchBytes()
+	return queryReadyFusedParallelResult{result: QueryReadyOperatorResult{Groups: r.resultGroups, Stats: stats}}, true
+}
+
+func (r *QueryReadyOperator) runDirectGroupDistinctParallel(stats QueryReadyExecutionStats, workers int) (queryReadyFusedParallelResult, bool) {
+	numPreds := len(r.predicates)
+	if numPreds > 3 {
+		return queryReadyFusedParallelResult{}, false
+	}
+	bitWords := len(r.distinctBits)
+	// Bound per-worker bitset memory to <= 32 MiB total.
+	if bitWords > 0 {
+		maxWorkersByMem := (32 << 20) / (bitWords * 8)
+		if maxWorkersByMem < 2 {
+			return queryReadyFusedParallelResult{}, false
+		}
+		if workers > maxWorkersByMem {
+			workers = maxWorkersByMem
+		}
+	}
+	for partIndex := range r.parts {
+		part := &r.parts[partIndex]
+		rows := part.part.Descriptor.RowCount
+		if len(part.predicates) != numPreds || partIndex >= len(r.groupDomain.byPart) || partIndex >= len(r.distinctDomain.byPart) {
+			return queryReadyFusedParallelResult{}, false
+		}
+		for pi := range part.predicates {
+			if part.predicates[pi].allowed8 == nil || len(part.predicates[pi].column.values) < rows {
+				return queryReadyFusedParallelResult{}, false
+			}
+		}
+		if part.direct[r.groupProjected].kind != QueryReadyExecutionColumnCode || part.direct[r.distinctProjected].kind != QueryReadyExecutionColumnCode {
+			return queryReadyFusedParallelResult{}, false
+		}
+	}
+	started := time.Now()
+	groups := len(r.counts)
+	distinctCard := r.distinctDomain.len()
+	workerCounts := make([][]int, workers)
+	workerBits := make([][]uint64, workers)
+	workerErrs := make([]error, workers)
+	workerRows := make([]int, workers)
+	workerCodes := make([]int, workers)
+	var wg sync.WaitGroup
+	wg.Add(workers - 1)
+	runWorker := func(worker int) {
+		if worker != 0 {
+			defer wg.Done()
+		}
+		localCounts := make([]int, groups)
+		localBits := make([]uint64, bitWords)
+		matched, translated := 0, 0
+		for partIndex := worker; partIndex < len(r.parts); partIndex += workers {
+			part := &r.parts[partIndex]
+			rows := part.part.Descriptor.RowCount
+			groupColumn := part.direct[r.groupProjected]
+			distinctColumn := part.direct[r.distinctProjected]
+			groupTranslation := r.groupDomain.byPart[partIndex]
+			distinctTranslation := r.distinctDomain.byPart[partIndex]
+			var p0, p1, p2 *queryReadyDirectPredicatePart
+			if numPreds >= 1 {
+				p0 = &part.predicates[0]
+			}
+			if numPreds >= 2 {
+				p1 = &part.predicates[1]
+			}
+			if numPreds == 3 {
+				p2 = &part.predicates[2]
+			}
+			for row := 0; row < rows; row++ {
+				if p0 != nil && !p0.matches8(row) {
+					continue
+				}
+				if p1 != nil && !p1.matches8(row) {
+					continue
+				}
+				if p2 != nil && !p2.matches8(row) {
+					continue
+				}
+				group := r.groupDomain.emptyGlobal
+				if !groupColumn.absentAtUnchecked(row) {
+					local := groupColumn.codeAtUnchecked(row)
+					if int(local) >= len(groupTranslation) || groupTranslation[local] < 0 {
+						workerErrs[worker] = fmt.Errorf("typedcolumn: query-ready direct group code=%d outside domain", local)
+						return
+					}
+					group = groupTranslation[local]
+					translated++
+				} else if group < 0 {
+					workerErrs[worker] = errors.New("typedcolumn: query-ready direct nullable group has no empty domain")
+					return
+				}
+				distinct := r.distinctDomain.emptyGlobal
+				if !distinctColumn.absentAtUnchecked(row) {
+					local := distinctColumn.codeAtUnchecked(row)
+					if int(local) >= len(distinctTranslation) || distinctTranslation[local] < 0 {
+						workerErrs[worker] = fmt.Errorf("typedcolumn: query-ready direct distinct code=%d outside domain", local)
+						return
+					}
+					distinct = distinctTranslation[local]
+					translated++
+				} else if distinct < 0 {
+					workerErrs[worker] = errors.New("typedcolumn: query-ready direct nullable distinct has no empty domain")
+					return
+				}
+				localCounts[group]++
+				cell := group*distinctCard + distinct
+				localBits[cell/64] |= uint64(1) << uint(cell%64)
+				matched++
+			}
+		}
+		workerCounts[worker] = localCounts
+		workerBits[worker] = localBits
+		workerRows[worker] = matched
+		workerCodes[worker] = translated
+	}
+	for w := 1; w < workers; w++ {
+		go runWorker(w)
+	}
+	runWorker(0)
+	wg.Wait()
+	elapsed := time.Since(started).Nanoseconds()
+	for w := range workerErrs {
+		if workerErrs[w] != nil {
+			return queryReadyFusedParallelResult{result: QueryReadyOperatorResult{Stats: stats}, err: workerErrs[w]}, true
+		}
+		for g, c := range workerCounts[w] {
+			r.counts[g] += c
+		}
+		lb := workerBits[w]
+		for i := range r.distinctBits {
+			r.distinctBits[i] |= lb[i]
+		}
+		stats.RowsMatched += workerRows[w]
+		stats.CodeTranslations += workerCodes[w]
+	}
+	for i := range r.parts {
+		part := &r.parts[i]
+		rows := part.part.Descriptor.RowCount
+		stats.RowsScanned += rows
+		if part.role == PartRoleBase {
+			stats.BaseRowsScanned += rows
+		} else {
+			stats.DeltaRowsScanned += rows
+		}
+		for _, col := range part.direct {
+			stats.DecodedBytes += int64(len(col.values) + len(col.absent))
+		}
+	}
+	stats.FusedPredicateReductionExecutions = 1
+	stats.FusedPredicateReductionWorkers = workers
+	stats.FusedPredicateReductionNanos = elapsed
+	stats.ReductionNanos += elapsed
+	stats.BaseScanNanos += elapsed
+	shapeStart := time.Now()
+	if err := r.shapeGroups(0, &stats); err != nil {
+		stats.GroupingNanos = time.Since(shapeStart).Nanoseconds()
+		return queryReadyFusedParallelResult{result: QueryReadyOperatorResult{Stats: stats}, err: err}, true
+	}
+	stats.GroupingNanos = time.Since(shapeStart).Nanoseconds()
+	orderStart := time.Now()
+	r.orderAndLimit()
+	stats.OrderingTopKNanos = time.Since(orderStart).Nanoseconds()
+	stats.GroupsReturned = len(r.resultGroups)
+	stats.ScratchBytes = r.scratchBytes()
+	return queryReadyFusedParallelResult{result: QueryReadyOperatorResult{Groups: r.resultGroups, Stats: stats}}, true
 }

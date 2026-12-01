@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"runtime"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/snissn/gomap/TreeDB/internal/typedcolumn"
@@ -259,70 +261,177 @@ func (c *Collection) PrepareQueryReadyColumnGeneration(ctx context.Context, opti
 	if err != nil {
 		return nil, err
 	}
+	if options.MaxWorkers > 1 {
+		planner.SetMaxEmitWorkers(options.MaxWorkers)
+	}
 	primaryBases := make([]int64, len(refs))
+	var runningRows int64
 	for index, source := range refs {
+		if source.Role != ColumnManifestPartRoleBase || (source.Reason != "" && source.Reason != ColumnPublishOperationInsert) {
+			return nil, fmt.Errorf("%w: query-ready preparation requires insert-only base typed-column parts", ErrColumnQueryPlanUnsupported)
+		}
+		if source.Ref.Length <= 0 {
+			return nil, fmt.Errorf("collections: query-ready source[%d] has invalid length %d", index, source.Ref.Length)
+		}
+		if source.Ref.Length > preparationBudget {
+			return nil, &QueryReadyColumnPreparationBoundError{RequiredBytes: source.Ref.Length, MaxBytes: preparationBudget}
+		}
+		primaryBases[index] = runningRows
+		runningRows += int64(source.Rows)
+	}
+	pass1Workers := queryReadyPassOneWorkerCount(options.MaxWorkers, len(refs))
+	var pass1Mu sync.Mutex
+	var pass1InFlight int64
+	reservePassOne := func(delta int64) error {
+		if delta <= 0 {
+			return nil
+		}
+		pass1Mu.Lock()
+		defer pass1Mu.Unlock()
+		if delta > options.MaxInFlightBytes-pass1InFlight {
+			required := options.MaxInFlightBytes
+			if delta <= math.MaxInt64-pass1InFlight {
+				required = pass1InFlight + delta
+			} else {
+				required = math.MaxInt64
+			}
+			return &QueryReadyColumnPreparationBoundError{RequiredBytes: required, MaxBytes: options.MaxInFlightBytes}
+		}
+		pass1InFlight += delta
+		return nil
+	}
+	releasePassOne := func(bytes int64) {
+		if bytes <= 0 {
+			return
+		}
+		pass1Mu.Lock()
+		pass1InFlight -= bytes
+		pass1Mu.Unlock()
+	}
+	type pass1Item struct {
+		inspected typedcolumn.QueryReadyBaseInspectedPart
+		rows      int64
+		rawBytes  int64
+		readDur   time.Duration
+		decodeDur time.Duration
+		err       error
+	}
+	inspectOne := func(index int) pass1Item {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return pass1Item{err: err}
 		}
+		source := refs[index]
 		ref := source.Ref
-		if ref.Kind != ColumnAssetKindTCS1TypedColumnPart || source.Reason != ColumnPublishOperationInsert || source.Role != ColumnManifestPartRoleBase {
-			return nil, fmt.Errorf("%w: query-ready source[%d] kind=%q reason=%q role=%q is not an insert-only typed-column base", ErrColumnQueryPlanUnsupported, index, ref.Kind, source.Reason, source.Role)
+		reserved := ref.Length
+		if err := reservePassOne(reserved); err != nil {
+			return pass1Item{err: err}
 		}
-		if ref.Generation == 0 || ref.Generation > identity.ManifestGeneration || source.Rows < 0 {
-			return nil, fmt.Errorf("collections: invalid query-ready source[%d] generation=%d rows=%d", index, ref.Generation, source.Rows)
-		}
-		if ref.Length <= 0 {
-			return nil, fmt.Errorf("collections: invalid query-ready source[%d] length=%d", index, ref.Length)
-		}
-		if ref.Length > preparationBudget {
-			return nil, &QueryReadyColumnPreparationBoundError{RequiredBytes: ref.Length, MaxBytes: preparationBudget}
-		}
+		defer func() { releasePassOne(reserved) }()
 		readStarted := time.Now()
 		raw, err := readColumnPhysicalAssetFromManager(view.ColumnAssetRootDir, ref)
-		stats.SourceReadTime += time.Since(readStarted)
+		readDur := time.Since(readStarted)
 		if err != nil {
-			return nil, fmt.Errorf("collections: read query-ready source[%d]: %w", index, err)
+			return pass1Item{err: fmt.Errorf("collections: read query-ready source[%d]: %w", index, err)}
 		}
 		decodeStarted := time.Now()
 		image, err := typedcolumn.ParseColumnPartImage(raw)
-		stats.SourceDecodeTime += time.Since(decodeStarted)
+		decodeDur := time.Since(decodeStarted)
 		if err != nil {
-			return nil, fmt.Errorf("collections: decode query-ready source[%d]: %w", index, err)
+			return pass1Item{err: fmt.Errorf("collections: decode query-ready source[%d]: %w", index, err)}
 		}
 		if image.PartID != ref.PartID || image.Rows != source.Rows {
-			return nil, fmt.Errorf("collections: query-ready source[%d] image identity part_id=%d rows=%d want part_id=%d rows=%d", index, image.PartID, image.Rows, ref.PartID, source.Rows)
+			return pass1Item{err: fmt.Errorf("collections: query-ready source[%d] image identity part_id=%d rows=%d want part_id=%d rows=%d", index, image.PartID, image.Rows, ref.PartID, source.Rows)}
 		}
 		executionUpper, err := typedcolumn.EstimateQueryReadyExecutionImageUpperBound(image)
 		if err != nil {
-			return nil, fmt.Errorf("collections: estimate query-ready source[%d] execution: %w", index, err)
+			return pass1Item{err: fmt.Errorf("collections: estimate query-ready source[%d] execution: %w", index, err)}
 		}
 		if executionUpper < 0 || executionUpper > math.MaxInt64/2 || int64(len(raw)) > math.MaxInt64-executionUpper*2 {
-			return nil, &QueryReadyColumnPreparationBoundError{RequiredBytes: math.MaxInt64, MaxBytes: preparationBudget}
+			return pass1Item{err: &QueryReadyColumnPreparationBoundError{RequiredBytes: math.MaxInt64, MaxBytes: preparationBudget}}
 		}
 		livePassOne := int64(len(raw)) + executionUpper*2
 		metadataBytes := int64(64 << 10)
 		index64 := int64(index)
 		if index64 > (math.MaxInt64-metadataBytes)/(1024+64)-1 {
-			return nil, &QueryReadyColumnPreparationBoundError{RequiredBytes: math.MaxInt64, MaxBytes: preparationBudget}
+			return pass1Item{err: &QueryReadyColumnPreparationBoundError{RequiredBytes: math.MaxInt64, MaxBytes: preparationBudget}}
 		}
 		metadataBytes += (index64 + 1) * (1024 + 64)
 		if livePassOne > math.MaxInt64-metadataBytes {
-			return nil, &QueryReadyColumnPreparationBoundError{RequiredBytes: math.MaxInt64, MaxBytes: preparationBudget}
+			return pass1Item{err: &QueryReadyColumnPreparationBoundError{RequiredBytes: math.MaxInt64, MaxBytes: preparationBudget}}
 		}
 		livePassOne += metadataBytes
 		if livePassOne > preparationBudget {
-			return nil, &QueryReadyColumnPreparationBoundError{RequiredBytes: livePassOne, MaxBytes: preparationBudget}
+			return pass1Item{err: &QueryReadyColumnPreparationBoundError{RequiredBytes: livePassOne, MaxBytes: preparationBudget}}
 		}
-		primaryBases[index] = stats.SourceRows
-		stats.SourceRows += int64(image.Rows)
-		stats.SourceBytes += int64(len(raw))
-		if err := planner.Add(typedcolumn.QueryReadyBasePartInput{
+		if extra := livePassOne - reserved; extra > 0 {
+			if err := reservePassOne(extra); err != nil {
+				return pass1Item{err: err}
+			}
+			reserved += extra
+		}
+		inspected, err := planner.InspectPart(typedcolumn.QueryReadyBasePartInput{
 			SourceGeneration: ref.Generation,
 			Image:            image,
 			PrimaryIDMode:    typedcolumn.QueryReadyPrimaryIDDensePartLocal,
-			PrimaryIDBase:    stats.SourceRows - int64(image.Rows),
-		}); err != nil {
-			return nil, fmt.Errorf("collections: plan query-ready source[%d]: %w", index, err)
+			PrimaryIDBase:    primaryBases[index],
+		})
+		if err != nil {
+			return pass1Item{err: fmt.Errorf("collections: plan query-ready source[%d]: %w", index, err)}
+		}
+		return pass1Item{inspected: inspected, rows: int64(image.Rows), rawBytes: int64(len(raw)), readDur: readDur, decodeDur: decodeDur}
+	}
+	if pass1Workers == 1 {
+		for index := range refs {
+			item := inspectOne(index)
+			if item.err != nil {
+				return nil, item.err
+			}
+			stats.SourceReadTime += item.readDur
+			stats.SourceDecodeTime += item.decodeDur
+			stats.SourceRows += item.rows
+			stats.SourceBytes += item.rawBytes
+			if err := planner.AddInspected(item.inspected); err != nil {
+				return nil, fmt.Errorf("collections: plan query-ready source[%d]: %w", index, err)
+			}
+		}
+	} else {
+		results := make([]pass1Item, len(refs))
+		var nextIdx atomic.Int64
+		var failed atomic.Bool
+		var wg sync.WaitGroup
+		wg.Add(pass1Workers)
+		for w := 0; w < pass1Workers; w++ {
+			go func() {
+				defer wg.Done()
+				for {
+					if failed.Load() {
+						return
+					}
+					idx := int(nextIdx.Add(1) - 1)
+					if idx >= len(refs) {
+						return
+					}
+					item := inspectOne(idx)
+					results[idx] = item
+					if item.err != nil {
+						failed.Store(true)
+						return
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		for index, item := range results {
+			if item.err != nil {
+				return nil, item.err
+			}
+			stats.SourceReadTime += item.readDur
+			stats.SourceDecodeTime += item.decodeDur
+			stats.SourceRows += item.rows
+			stats.SourceBytes += item.rawBytes
+			if err := planner.AddInspected(item.inspected); err != nil {
+				return nil, fmt.Errorf("collections: plan query-ready source[%d]: %w", index, err)
+			}
 		}
 	}
 	plan, err := planner.Finish()
@@ -336,6 +445,7 @@ func (c *Collection) PrepareQueryReadyColumnGeneration(ctx context.Context, opti
 	if buildWorkingBytes > preparationBudget {
 		return nil, &QueryReadyColumnPreparationBoundError{RequiredBytes: buildWorkingBytes, MaxBytes: preparationBudget}
 	}
+	var emitReadNanos, emitDecodeNanos atomic.Int64
 	request := queryReadyBuildRequest{Kind: queryReadyBuildBase, Identity: key.Identity, StreamingBasePlan: plan, StreamingBaseLoad: func(index int) (typedcolumn.QueryReadyBasePartInput, error) {
 		if err := ctx.Err(); err != nil {
 			return typedcolumn.QueryReadyBasePartInput{}, err
@@ -346,13 +456,13 @@ func (c *Collection) PrepareQueryReadyColumnGeneration(ctx context.Context, opti
 		source := refs[index]
 		readStarted := time.Now()
 		raw, err := readColumnPhysicalAssetFromManager(view.ColumnAssetRootDir, source.Ref)
-		stats.SourceReadTime += time.Since(readStarted)
+		emitReadNanos.Add(time.Since(readStarted).Nanoseconds())
 		if err != nil {
 			return typedcolumn.QueryReadyBasePartInput{}, fmt.Errorf("collections: reread query-ready source[%d]: %w", index, err)
 		}
 		decodeStarted := time.Now()
 		image, err := typedcolumn.ParseColumnPartImage(raw)
-		stats.SourceDecodeTime += time.Since(decodeStarted)
+		emitDecodeNanos.Add(time.Since(decodeStarted).Nanoseconds())
 		if err != nil {
 			return typedcolumn.QueryReadyBasePartInput{}, fmt.Errorf("collections: redecode query-ready source[%d]: %w", index, err)
 		}
@@ -362,6 +472,8 @@ func (c *Collection) PrepareQueryReadyColumnGeneration(ctx context.Context, opti
 		return typedcolumn.QueryReadyBasePartInput{SourceGeneration: source.Ref.Generation, Image: image, PrimaryIDMode: typedcolumn.QueryReadyPrimaryIDDensePartLocal, PrimaryIDBase: primaryBases[index]}, nil
 	}}
 	prepared, err := coordinator.prepare(ctx, request)
+	stats.SourceReadTime += time.Duration(emitReadNanos.Load())
+	stats.SourceDecodeTime += time.Duration(emitDecodeNanos.Load())
 	if err != nil {
 		return nil, err
 	}
@@ -375,7 +487,7 @@ func (c *Collection) PrepareQueryReadyColumnGeneration(ctx context.Context, opti
 	if err != nil {
 		return nil, err
 	}
-	if descriptor.Offset <= 0 || descriptor.Length <= 0 || descriptor.Identity.Generation == 0 || descriptor.Kind != typedcolumn.QueryReadyGenerationBase {
+	if descriptor.Offset < 0 || descriptor.Length <= 0 || descriptor.Identity.Generation == 0 || descriptor.Kind != typedcolumn.QueryReadyGenerationBase {
 		return nil, fmt.Errorf("collections: query-ready preparation produced invalid M3 descriptor %+v", descriptor)
 	}
 	files := QueryReadyColumnGenerationFiles{Base: QueryReadyColumnGenerationFile{
@@ -414,4 +526,15 @@ func (c *Collection) PrepareQueryReadyColumnGeneration(ctx context.Context, opti
 	files.lifetime = lifetime
 	cleanup = false
 	return &QueryReadyColumnPreparedGeneration{files: files, stats: stats, identity: identity, lifetime: lifetime}, nil
+}
+
+func queryReadyPassOneWorkerCount(maxWorkers, sourceParts int) int {
+	if maxWorkers <= 1 || sourceParts < 4 {
+		return 1
+	}
+	workers := min(maxWorkers, runtime.GOMAXPROCS(0), sourceParts, 8)
+	if workers <= 1 {
+		return 1
+	}
+	return workers
 }

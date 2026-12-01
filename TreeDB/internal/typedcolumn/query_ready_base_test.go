@@ -730,3 +730,21 @@ func queryReadyBaseReplaceFinalPartWithShorterImage(tb testing.TB, data []byte, 
 }
 
 var queryReadyBaseGenerationSink *QueryReadyBaseGeneration
+
+func TestQueryReadyStreamingPlanReservesGlobalDictMergeWorkspace(t *testing.T) {
+	plan := &QueryReadyBaseStreamingPlan{
+		parts:              make([]queryReadyBaseStreamingPart, 64),
+		totalBytes:         10 << 20,
+		maxLiveBytes:       512 << 10,
+		maxGlobalDictBytes: 12 << 20,
+		emitWorkers:        1,
+	}
+	peak, err := plan.EstimatedPeakBytes()
+	if err != nil {
+		t.Fatalf("EstimatedPeakBytes: %v", err)
+	}
+	minExpected := plan.OutputBytes() + int64(plan.maxGlobalDictBytes)*8
+	if peak < minExpected {
+		t.Fatalf("EstimatedPeakBytes=%d < minExpected=%d (global dict merge workspace not reserved)", peak, minExpected)
+	}
+}

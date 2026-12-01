@@ -11,7 +11,9 @@ import (
 	"unsafe"
 
 	backenddb "github.com/snissn/gomap/TreeDB/db"
+	"github.com/snissn/gomap/TreeDB/internal/commitlog"
 	"github.com/snissn/gomap/TreeDB/internal/memtable"
+	"github.com/snissn/gomap/TreeDB/internal/rootpublication"
 )
 
 var ErrPreparedInsertIneligible = errors.New("collections: prepared insert ineligible")
@@ -63,6 +65,9 @@ type PreparedInsertBatch struct {
 	entries            []noIndexBatchEntry
 	retained           columnRetainedPayloadStorageDocuments
 	typedBatch         *typedColumnAdapterPreparedBatch
+	preparedTypedImage *preparedTypedColumnPartImage
+	walPayload         []byte
+	walDurability      backenddb.DurabilityMode
 	prepareElapsed     time.Duration
 	ownedBytes         int64
 	commitReserve      int64
@@ -434,8 +439,45 @@ func (c *Collection) PrepareInsertBatchOwned(ids, documents [][]byte, maxOwnedBy
 		orderedIDs[i], orderedDocs[i] = entries[i].id, entries[i].document
 	}
 	start := time.Now()
-	retained, err := prepareColumnRetainedSemanticStreamV1StorageDocumentsWithIDsBudget(*cfg, orderedIDs, orderedDocs, maxOwnedBytes)
+	type preparedWALResult struct {
+		payload    []byte
+		durability backenddb.DurabilityMode
+		err        error
+	}
+	var walDone chan preparedWALResult
+	semanticMaxOwned := maxOwnedBytes
+	if c.db != nil && c.db.CommandWALEnabled() {
+		walReserveBytes := saturatingAddNonNegativeInt64(inputBytes, int64(len(orderedIDs))*64+4096)
+		if walReserveBytes < maxOwnedBytes/2 {
+			semanticMaxOwned = maxOwnedBytes - walReserveBytes
+			walDurability := c.db.DurabilityMode()
+			walName := meta.Name
+			walDone = make(chan preparedWALResult, 1)
+			go func() {
+				docs := collectionDocumentsFromNoIndexEntries(entries)
+				var payload []byte
+				var encodeErr error
+				if walDurability == backenddb.DurabilityDurable {
+					payload, encodeErr = commitlog.EncodeCollectionInsertBatchByIDPayloadCompressed(walName, docs)
+				} else {
+					payload, encodeErr = commitlog.EncodeCollectionInsertBatchByIDPayload(walName, docs)
+				}
+				walDone <- preparedWALResult{payload: payload, durability: walDurability, err: encodeErr}
+			}()
+		}
+	}
+	waitWAL := func() preparedWALResult {
+		if walDone == nil {
+			return preparedWALResult{}
+		}
+		res := <-walDone
+		walDone = nil
+		return res
+	}
+	defer func() { _ = waitWAL() }()
+	retained, err := prepareColumnRetainedSemanticStreamV1StorageDocumentsWithIDsBudget(*cfg, orderedIDs, orderedDocs, semanticMaxOwned)
 	if err != nil {
+		waitWAL()
 		return nil, err
 	}
 	// Count every retained owner before the typed builder allocates its batch and
@@ -480,6 +522,16 @@ func (c *Collection) PrepareInsertBatchOwned(ids, documents [][]byte, maxOwnedBy
 			return nil, fmt.Errorf("%w: ZSTD typed granules are outside prepared insert eligibility", ErrPreparedInsertIneligible)
 		}
 	}
+	var preparedTypedImage *preparedTypedColumnPartImage
+	if typedBatch != nil && ownedBeforeTyped <= maxOwnedBytes && preparedTypedBatchBackingBytes(typedBatch) <= (maxOwnedBytes-ownedBeforeTyped)/2 {
+		preparedTypedImage, err = prepareTypedColumnPartImageFromPreparedBatch(typedBatch)
+		if err != nil {
+			if retained.semanticStreamBlocks != nil {
+				resetCollectionRunTable(retained.semanticStreamBlocks)
+			}
+			return nil, err
+		}
+	}
 	// Charge backing capacities, including the semantic block arena. The caller
 	// controls the size of the one batch admitted to this preparation path.
 	ownedBytes := saturatingAddNonNegativeInt64(ownedBeforeTyped, preparedTypedBatchBackingBytes(typedBatch))
@@ -509,6 +561,31 @@ func (c *Collection) PrepareInsertBatchOwned(ids, documents [][]byte, maxOwnedBy
 	commitBudget := preparedInsertCommitReserveBytes(publishedBytes, keyBytes, preparedTypedDictionaryStringBytes(typedBatch), rowAssetStringBytes, aggregateGroupBytes,
 		len(ids), len(cfg.Columns), typedColumns, granules)
 	commitBudget.total = saturatingAddNonNegativeInt64(commitBudget.total, preparedInsertPublisherReserveBytes())
+	walRes := waitWAL()
+	if walRes.err != nil {
+		if retained.semanticStreamBlocks != nil {
+			resetCollectionRunTable(retained.semanticStreamBlocks)
+		}
+		return nil, walRes.err
+	}
+	var walPayload []byte
+	var walDurability backenddb.DurabilityMode
+	if walPayloadBytes := int64(cap(walRes.payload)); walPayloadBytes > 0 {
+		candidateOwned := saturatingAddNonNegativeInt64(ownedBytes, walPayloadBytes)
+		if candidateOwned <= maxOwnedBytes && commitBudget.total <= maxOwnedBytes-candidateOwned {
+			ownedBytes = candidateOwned
+			walPayload = walRes.payload
+			walDurability = walRes.durability
+		}
+	}
+	if imgBytes := preparedTypedImage.estimatedBytes(); imgBytes > 0 {
+		candidateOwned := saturatingAddNonNegativeInt64(ownedBytes, imgBytes)
+		if candidateOwned <= maxOwnedBytes && commitBudget.total <= maxOwnedBytes-candidateOwned {
+			ownedBytes = candidateOwned
+		} else {
+			preparedTypedImage = nil
+		}
+	}
 	if ownedBytes > maxOwnedBytes || commitBudget.total > maxOwnedBytes-ownedBytes {
 		if retained.semanticStreamBlocks != nil {
 			resetCollectionRunTable(retained.semanticStreamBlocks)
@@ -516,8 +593,9 @@ func (c *Collection) PrepareInsertBatchOwned(ids, documents [][]byte, maxOwnedBy
 		return nil, fmt.Errorf("%w: prepared bytes %d plus commit reserve %d exceed %d", ErrPreparedInsertResourceLimit, ownedBytes, commitBudget.total, maxOwnedBytes)
 	}
 	return &PreparedInsertBatch{collection: c, meta: preparedInsertSchemaMeta(meta), ids: ids, documents: documents,
-		entries: entries, retained: retained, typedBatch: typedBatch, prepareElapsed: time.Since(start),
-		ownedBytes: ownedBytes, commitReserve: commitBudget.total, materializeReserve: commitBudget.materialization}, nil
+		entries: entries, retained: retained, typedBatch: typedBatch, preparedTypedImage: preparedTypedImage, walPayload: walPayload, walDurability: walDurability,
+		prepareElapsed: time.Since(start), ownedBytes: ownedBytes, commitReserve: commitBudget.total,
+		materializeReserve: commitBudget.materialization}, nil
 }
 
 // Shared eligibility and input gates precede either engine's preparation.
@@ -592,7 +670,10 @@ func (p *PreparedInsertBatch) release() {
 	if p.retained.semanticStreamBlocks != nil {
 		resetCollectionRunTable(p.retained.semanticStreamBlocks)
 	}
-	p.ids, p.documents, p.entries, p.retained, p.typedBatch = nil, nil, nil, columnRetainedPayloadStorageDocuments{}, nil
+	if len(p.retained.declaredValueSlabs) > 0 {
+		releaseColumnDeclaredValueSlabs(p.retained.declaredValueSlabs)
+	}
+	p.ids, p.documents, p.entries, p.retained, p.typedBatch, p.preparedTypedImage, p.walPayload = nil, nil, nil, columnRetainedPayloadStorageDocuments{}, nil, nil, nil
 	p.meta = CollectionMeta{}
 	p.collection = nil
 }
@@ -606,19 +687,57 @@ func (p *PreparedInsertBatch) Abandon() {
 
 // Commit consumes the prepared batch once and returns only after its original
 // exact physical seal receipt completes.
+// PreparedInsertSealReceipt tracks physical root sealing for an accepted
+// durable PreparedInsertBatch commit. Command-WAL durability and column asset
+// stability are already guaranteed when CommitWithSealReceipt returns; callers
+// may pipeline subsequent batches while awaiting Wait(ctx) so the
+// root-publication coordinator coalesces physical root seals.
+type PreparedInsertSealReceipt struct {
+	receipt rootpublication.PhysicalSealReceipt
+	sealed  bool
+}
+
+func (r PreparedInsertSealReceipt) Valid() bool {
+	return r.sealed || r.receipt.Valid()
+}
+
+func (r PreparedInsertSealReceipt) Wait(ctx context.Context) error {
+	if r.sealed {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := r.receipt.Wait(ctx); err != nil {
+		return commitAmbiguousError("PreparedInsertBatch sealed completion", err)
+	}
+	return nil
+}
+
 func (p *PreparedInsertBatch) Commit() ([][]byte, error) {
+	resultIDs, receipt, err := p.CommitWithSealReceipt()
+	if err != nil {
+		return resultIDs, err
+	}
+	if err := receipt.Wait(context.Background()); err != nil {
+		return resultIDs, err
+	}
+	return resultIDs, nil
+}
+
+func (p *PreparedInsertBatch) CommitWithSealReceipt() ([][]byte, PreparedInsertSealReceipt, error) {
 	if p == nil || !p.state.CompareAndSwap(0, 1) {
-		return nil, errors.New("collections: prepared insert already consumed")
+		return nil, PreparedInsertSealReceipt{}, errors.New("collections: prepared insert already consumed")
 	}
 	if p.nativeTxn != nil {
 		defer p.release()
 		if p.collection.manager.isClosing() {
-			return nil, errors.Join(backenddb.ErrClosed, p.nativeTxn.Close())
+			return nil, PreparedInsertSealReceipt{}, errors.Join(backenddb.ErrClosed, p.nativeTxn.Close())
 		}
 		if err := p.nativeTxn.commit(true); err != nil {
-			return nil, err
+			return nil, PreparedInsertSealReceipt{}, err
 		}
-		return p.ids, nil
+		return p.ids, PreparedInsertSealReceipt{sealed: true}, nil
 	}
 	var intent *backenddb.CommandWALIntent
 	defer func() {
@@ -637,7 +756,17 @@ func (p *PreparedInsertBatch) Commit() ([][]byte, error) {
 		admission := &admissionState
 		defer admission.unlock()
 		var err error
-		intent, err = c.newCollectionInsertCommandWALIntent(collectionDocumentsFromNoIndexEntries(p.entries), nil, nil)
+		if p.walPayload != nil && c.db != nil && c.db.CommandWALEnabled() &&
+			c.db.DurabilityMode() == p.walDurability && c.currentMeta().Name == p.meta.Name {
+			intent, err = c.db.NewTrustedCommandWALIntent(
+				commitlog.CommandKindCollectionInsertBatchByID,
+				commitlog.CommandScopeCollection,
+				commitlog.PayloadFormatCollectionInsertBatchByIDV1,
+				p.walPayload,
+			)
+		} else {
+			intent, err = c.newCollectionInsertCommandWALIntent(collectionDocumentsFromNoIndexEntries(p.entries), nil, nil)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -655,10 +784,7 @@ func (p *PreparedInsertBatch) Commit() ([][]byte, error) {
 		return resultIDs, c.invalidateVectorIndexCoverageOnAcceptedMutation(err)
 	}()
 	if err != nil {
-		return resultIDs, err
+		return resultIDs, PreparedInsertSealReceipt{}, err
 	}
-	if err = intent.ExactSealedReceipt().Wait(context.Background()); err != nil {
-		return resultIDs, commitAmbiguousError("PreparedInsertBatch sealed completion", err)
-	}
-	return resultIDs, nil
+	return resultIDs, PreparedInsertSealReceipt{receipt: intent.ExactSealedReceipt()}, nil
 }

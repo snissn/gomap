@@ -1136,6 +1136,13 @@ func columnVectorGraphRowsFromTypedColumnSnapshotWithRoots(c *Collection, rootDi
 	}
 	locatorRoot := collectionColumnRowLocatorRootName(catalog.meta.Name)
 	useLocator := supplied || catalog.rootID(locatorRoot) != 0
+	locatorHasRanges := false
+	if useLocator && !supplied {
+		locatorHasRanges, err = rootHasColumnPrimaryRowLocatorRanges(snap, catalog.rootStack(locatorRoot))
+		if err != nil {
+			return nil, nil, false, err
+		}
+	}
 	var physicalLocations map[string]columnVectorGraphTypedColumnPhysicalLocation
 	if !useLocator {
 		if c == nil {
@@ -1167,7 +1174,7 @@ func columnVectorGraphRowsFromTypedColumnSnapshotWithRoots(c *Collection, rootDi
 	var locator iterator.UnsafeIterator
 	if supplied {
 		locator = suppliedLocator
-	} else if useLocator {
+	} else if useLocator && !locatorHasRanges {
 		locator, err = collectionIteratorAtCatalogRoot(snap, catalog, locatorRoot, nil, nil, false)
 		if err != nil {
 			return nil, nil, false, err
@@ -1201,6 +1208,53 @@ func columnVectorGraphRowsFromTypedColumnSnapshotWithRoots(c *Collection, rootDi
 		capacity = rowCapacity
 	}
 	rows := make([]columnVectorGraphAssetRow, 0, capacity)
+	var (
+		suppliedFallback bool
+		suppliedExact    map[string]DocumentRowRef
+		suppliedRanges   []columnPrimaryRowLocatorRange
+	)
+	drainSuppliedLocator := func() error {
+		if suppliedFallback {
+			return nil
+		}
+		suppliedFallback = true
+		if locator == nil {
+			return nil
+		}
+		for locator.Valid() {
+			k := locator.UnsafeKey()
+			v := locator.UnsafeValue()
+			if isColumnPrimaryRowLocatorRangeKey(k) && isColumnPrimaryRowLocatorRangeValue(v) {
+				r, rerr := decodeColumnPrimaryRowLocatorRangeValue(v)
+				if rerr != nil {
+					return rerr
+				}
+				suppliedRanges = append(suppliedRanges, r)
+			} else if !isColumnPrimaryRowLocatorTombstoneValue(v) {
+				if suppliedExact == nil {
+					suppliedExact = make(map[string]DocumentRowRef)
+				}
+				ref, derr := decodeColumnScoringRowLocatorBorrowedID(k, v)
+				if derr != nil {
+					return derr
+				}
+				suppliedExact[string(k)] = ref
+			}
+			locator.Next()
+		}
+		return locator.Error()
+	}
+	lookupSupplied := func(id []byte) (DocumentRowRef, bool) {
+		if ref, ok := suppliedExact[string(id)]; ok {
+			return ref, true
+		}
+		for i := range suppliedRanges {
+			if ref, ok := suppliedRanges[i].lookup(id); ok {
+				return ref, true
+			}
+		}
+		return DocumentRowRef{}, false
+	}
 	// Locator values are consumed synchronously; only builder IDs are owned.
 	// The caller holds the snapshot throughout construction and source mappings
 	// remain pinned until the existing construction-matrix staging completes.
@@ -1215,16 +1269,50 @@ func columnVectorGraphRowsFromTypedColumnSnapshotWithRoots(c *Collection, rootDi
 		id := bytes.Clone(it.UnsafeKey())
 		location, exists := physicalLocations[string(id)]
 		if useLocator {
-			if locator == nil || !locator.Valid() || !bytes.Equal(locator.UnsafeKey(), id) {
-				return nil, nil, false, fmt.Errorf("collections: column_graph rebuild primary/locator ID mismatch at %q", id)
-			}
-			ref, decodeErr := decodeColumnScoringRowLocatorBorrowedID(id, locator.UnsafeValue())
-			if decodeErr != nil {
-				return nil, nil, false, decodeErr
+			var ref DocumentRowRef
+			if locatorHasRanges {
+				var found bool
+				var lookupErr error
+				ref, found, _, _, lookupErr = lookupColumnPrimaryRowLocatorAtCatalogRoot(snap, catalog, locatorRoot, id, nil, nil, true)
+				if lookupErr != nil {
+					return nil, nil, false, lookupErr
+				}
+				if !found {
+					return nil, nil, false, fmt.Errorf("collections: column_graph rebuild primary/locator ID mismatch at %q", id)
+				}
+			} else if suppliedFallback {
+				var found bool
+				ref, found = lookupSupplied(id)
+				if !found {
+					return nil, nil, false, fmt.Errorf("collections: column_graph rebuild primary/locator ID mismatch at %q", id)
+				}
+			} else {
+				if supplied && (locator == nil || !locator.Valid() || !bytes.Equal(locator.UnsafeKey(), id) || isColumnPrimaryRowLocatorRangeValue(locator.UnsafeValue())) {
+					if drainErr := drainSuppliedLocator(); drainErr != nil {
+						return nil, nil, false, drainErr
+					}
+					if len(suppliedRanges) == 0 {
+						return nil, nil, false, fmt.Errorf("collections: column_graph rebuild primary/locator ID mismatch at %q", id)
+					}
+					var found bool
+					ref, found = lookupSupplied(id)
+					if !found {
+						return nil, nil, false, fmt.Errorf("collections: column_graph rebuild primary/locator ID mismatch at %q", id)
+					}
+				} else {
+					if locator == nil || !locator.Valid() || !bytes.Equal(locator.UnsafeKey(), id) {
+						return nil, nil, false, fmt.Errorf("collections: column_graph rebuild primary/locator ID mismatch at %q", id)
+					}
+					var decodeErr error
+					ref, decodeErr = decodeColumnScoringRowLocatorBorrowedID(id, locator.UnsafeValue())
+					if decodeErr != nil {
+						return nil, nil, false, decodeErr
+					}
+					locator.Next()
+				}
 			}
 			exists = true
 			location = columnVectorGraphTypedColumnPhysicalLocation{generation: ref.Generation, partID: ref.PartID, rowIndex: ref.RowIndex, appliedCommandLSN: ref.AppliedCommandLSN}
-			locator.Next()
 		}
 		if !exists {
 			return nil, nil, false, fmt.Errorf("collections: column_graph rebuild missing physical row for document id %q", string(id))
@@ -1282,7 +1370,7 @@ func columnVectorGraphRowsFromTypedColumnSnapshotWithRoots(c *Collection, rootDi
 	if err := it.Error(); err != nil {
 		return nil, nil, false, err
 	}
-	if locator != nil {
+	if locator != nil && !suppliedFallback {
 		if err := locator.Error(); err != nil {
 			return nil, nil, false, err
 		}

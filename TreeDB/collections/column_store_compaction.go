@@ -22,6 +22,15 @@ type ColumnStoreCompactOptions struct {
 	// materialize the latest-visible row set. The zero value uses the default
 	// column-asset read policy.
 	ReadIntegrity ColumnAssetReadIntegrity
+	// MergeInsertOnlyParts merges small insert-only typed-column generations
+	// into bounded-memory merged generations even when there are no mutation parts.
+	MergeInsertOnlyParts bool
+	// TargetMergedPartRows targets this many rows per merged generation when
+	// MergeInsertOnlyParts is enabled. Zero defaults to DefaultTargetMergedPartRows.
+	TargetMergedPartRows int
+	// TypedColumnCompression optionally overrides declared-column granule
+	// compression (e.g. zstd) for merged parts built during compaction.
+	TypedColumnCompression ColumnStoreTypedColumnCompression
 }
 
 var (
@@ -134,6 +143,19 @@ func (c *Collection) columnStoreCompact(ctx context.Context, opts ColumnStoreCom
 		return stats, err
 	}
 
+	if opts.MergeInsertOnlyParts && state.cfg.PhysicalMutationParts == 0 {
+		forceRecompress := opts.TypedColumnCompression != "" && opts.TypedColumnCompression != state.cfg.TypedColumnCompression
+		windows, hasMutation, err := planInsertOnlyCompactionMergeWindows(state.records, opts.TargetMergedPartRows, forceRecompress)
+		if err != nil {
+			return stats, err
+		}
+		if !hasMutation {
+			closeState()
+			closeState = nil
+			return c.columnStoreCompactInsertOnlyMerge(ctx, windows, opts, stats)
+		}
+	}
+
 	rows, visibilityDiag, err := c.materializeColumnStoreCompactionRows(ctx, state, opts.ReadIntegrity)
 	if err != nil {
 		return stats, err
@@ -239,12 +261,23 @@ func (c *Collection) columnStoreCompact(ctx context.Context, opts ColumnStoreCom
 		for i := range rows {
 			locatorDocuments[i].ID = rows[i].ID
 		}
-		locatorTable, err := buildColumnPrimaryRowLocatorTable(ColumnPublishPlan{
+		supersededGens := make(map[uint64]struct{}, len(state.manifest.Parts))
+		for _, part := range state.manifest.Parts {
+			if part.GenerationID != 0 {
+				supersededGens[part.GenerationID] = struct{}{}
+			}
+		}
+		locatorTable, err := buildColumnPrimaryRowLocatorTableWithOptions(ColumnPublishPlan{
 			Operation:             ColumnPublishOperationInsert,
 			AppliedCommandLSN:     state.cfg.RecoveryAuthoritativeAppliedCommandLSN,
 			UpdatedActiveManifest: manifest.Identity,
 			Rows:                  len(rows),
-		}, locatorDocuments)
+		}, locatorDocuments, columnPrimaryRowLocatorBuildOptions{
+			snap:                  state.snap,
+			roots:                 state.catalog.rootStack(locatorRootName),
+			allowRange:            columnMetaAllowsRangeLocators(state.meta),
+			supersededGenerations: supersededGens,
+		})
 		if err != nil {
 			_ = deltaIter.Close()
 			return stats, cleanupPrepared(err)

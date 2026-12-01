@@ -447,6 +447,17 @@ func (db *DB) VacuumIndexOnlineWithStats(ctx context.Context) (VacuumOnlineStats
 	return db.vacuumIndexOnlineWithStats(ctx, true)
 }
 
+// VacuumIndexOnlineWithStatsAndPostMaintenanceHook runs an online vacuum and
+// invokes afterMaintenanceLock (if non-nil) immediately after acquiring
+// maintenanceMu, releasing the returned unlock closure before unlocking
+// maintenanceMu. This preserves the global maintenanceMu -> command-WAL
+// admission lock order shared with CompactStorage.
+func (db *DB) VacuumIndexOnlineWithStatsAndPostMaintenanceHook(ctx context.Context, afterMaintenanceLock func() (func(), error)) (VacuumOnlineStats, error) {
+	var stats VacuumOnlineStats
+	err := db.vacuumIndexOnlineProductionV1WithHook(ctx, true, afterMaintenanceLock, &stats)
+	return stats, err
+}
+
 func vacuumReplacementChunkSize(configuredChunkSize int64, gen *indexGen) int64 {
 	if configuredChunkSize <= 0 {
 		return defaultChunkSize
@@ -477,11 +488,11 @@ func vacuumReplacementChunkSize(configuredChunkSize int64, gen *indexGen) int64 
 
 func (db *DB) vacuumIndexOnlineWithStats(ctx context.Context, lockMaintenance bool) (VacuumOnlineStats, error) {
 	var stats VacuumOnlineStats
-	err := db.vacuumIndexOnlineProductionV1(ctx, lockMaintenance, &stats)
+	err := db.vacuumIndexOnlineProductionV1WithHook(ctx, lockMaintenance, nil, &stats)
 	return stats, err
 }
 
-func (db *DB) vacuumIndexOnlineProductionV1(ctx context.Context, lockMaintenance bool, result *VacuumOnlineStats) (retErr error) {
+func (db *DB) vacuumIndexOnlineProductionV1WithHook(ctx context.Context, lockMaintenance bool, afterMaintenanceLock func() (func(), error), result *VacuumOnlineStats) (retErr error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -506,6 +517,15 @@ func (db *DB) vacuumIndexOnlineProductionV1(ctx context.Context, lockMaintenance
 			return err
 		}
 		defer db.maintenanceMu.Unlock()
+		if afterMaintenanceLock != nil {
+			unlockHook, hookErr := afterMaintenanceLock()
+			if hookErr != nil {
+				return hookErr
+			}
+			if unlockHook != nil {
+				defer unlockHook()
+			}
+		}
 	}
 	attemptID := db.vacuumOnlineAttemptID.Add(1)
 	attemptStarted := time.Now()

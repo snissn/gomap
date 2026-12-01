@@ -132,6 +132,7 @@ type columnRetainedPayloadStorageDocuments struct {
 	semanticStreamBlocks         memtable.Table
 	semanticStreamPrepareMetrics columnRetainedSemanticStreamV1PrepareMetrics
 	declaredRows                 []columnDeclaredRow
+	declaredValueSlabs           [][]columnDeclaredValue
 	declaredRowsReady            bool
 	declaredStringBackingBytes   int64
 }

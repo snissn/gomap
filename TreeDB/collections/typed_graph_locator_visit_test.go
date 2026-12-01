@@ -107,7 +107,7 @@ func openTypedLocatorGroupedFixture(t testing.TB, policy RootStoragePolicy) (*Co
 	const rows = 2048
 	ids, docs := make([][]byte, rows), make([][]byte, rows)
 	for i := range ids {
-		ids[i] = []byte(fmt.Sprintf("row-%05d", i))
+		ids[i] = []byte(fmt.Sprintf("row-%05d", i*2))
 		docs[i] = []byte(fmt.Sprintf(`{"row_id":%d}`, i))
 	}
 	if _, err := col.InsertBatch(ids, docs); err != nil {

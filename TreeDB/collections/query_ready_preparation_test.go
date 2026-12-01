@@ -501,3 +501,58 @@ func TestPrepareQueryReadyColumnGenerationRejectsMutationAndTombstoneState(t *te
 		})
 	}
 }
+
+func TestQueryReadyPassOneWorkerCountRespectsMaxWorkers(t *testing.T) {
+	if got := queryReadyPassOneWorkerCount(1, 16); got != 1 {
+		t.Fatalf("MaxWorkers=1 with 16 parts: got %d, want 1", got)
+	}
+	if got := queryReadyPassOneWorkerCount(2, 16); got > 2 || got < 1 {
+		t.Fatalf("MaxWorkers=2 with 16 parts: got %d, want in [1,2]", got)
+	}
+	if got := queryReadyPassOneWorkerCount(8, 3); got != 1 {
+		t.Fatalf("MaxWorkers=8 with 3 parts: got %d, want 1", got)
+	}
+	if got := queryReadyPassOneWorkerCount(16, 32); got > 8 {
+		t.Fatalf("MaxWorkers=16 with 32 parts: got %d, want <= 8", got)
+	}
+}
+
+func TestPrepareQueryReadyColumnGenerationBoundedMultiWorkerInspection(t *testing.T) {
+	batches := make([][]columnPhysicalJSONBenchParityEventP0, 6)
+	for b := range batches {
+		batch := make([]columnPhysicalJSONBenchParityEventP0, 128)
+		for i := range batch {
+			idx := b*128 + i
+			batch[i] = columnPhysicalJSONBenchParityEventP0{
+				ID:         fmt.Sprintf("mw%05d", idx),
+				TimeUS:     1_700_000_000_000_000 + int64(idx),
+				Kind:       fmt.Sprintf("kind_%02d", idx%4),
+				Operation:  "create",
+				Collection: fmt.Sprintf("collection_%02d", idx%4),
+				Did:        fmt.Sprintf("did_%02d", idx%12),
+			}
+		}
+		batches[b] = batch
+	}
+	_, collection, closeFn, refs := openColumnPhysicalJSONBenchTypedColumnPartBatches1947(t, batches)
+	defer closeFn()
+	if len(refs) != len(batches) {
+		t.Fatalf("typed source refs=%d want %d", len(refs), len(batches))
+	}
+	for _, workers := range []int{1, 2, 4} {
+		prepared, err := collection.PrepareQueryReadyColumnGeneration(context.Background(), QueryReadyColumnPreparationOptions{
+			MaxWorkers:       workers,
+			MaxInFlightBytes: 64 << 20,
+		})
+		if err != nil {
+			t.Fatalf("PrepareQueryReadyColumnGeneration(MaxWorkers=%d) err=%v", workers, err)
+		}
+		stats := prepared.Stats()
+		if err := prepared.Close(); err != nil {
+			t.Fatalf("Close(MaxWorkers=%d) err=%v", workers, err)
+		}
+		if stats.SourceParts != len(batches) {
+			t.Fatalf("MaxWorkers=%d SourceParts=%d, want %d", workers, stats.SourceParts, len(batches))
+		}
+	}
+}

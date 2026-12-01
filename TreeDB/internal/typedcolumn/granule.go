@@ -819,10 +819,18 @@ type CompressionSelection struct {
 }
 
 var (
+	zstdEncoderRing = make(chan *zstd.Encoder, 4)
 	zstdEncoderPool sync.Pool
 )
 
 func getZstdEncoder() (*zstd.Encoder, error) {
+	select {
+	case enc := <-zstdEncoderRing:
+		if enc != nil {
+			return enc, nil
+		}
+	default:
+	}
 	if v := zstdEncoderPool.Get(); v != nil {
 		if enc, ok := v.(*zstd.Encoder); ok && enc != nil {
 			return enc, nil
@@ -839,25 +847,49 @@ func putZstdEncoder(enc *zstd.Encoder) {
 	if enc == nil {
 		return
 	}
-	enc.Reset(nil)
-	zstdEncoderPool.Put(enc)
+	select {
+	case zstdEncoderRing <- enc:
+	default:
+		zstdEncoderPool.Put(enc)
+	}
 }
 
-func getZstdDecoder(rawBytes int) (*zstd.Decoder, error) {
-	maxDecodedBytes := rawBytes
-	if maxDecodedBytes < 1<<20 {
-		maxDecodedBytes = 1 << 20
+const zstdDecoderRingMaxMemory = 8 << 20
+
+var zstdDecoderRing = make(chan *zstd.Decoder, 12)
+
+func getZstdDecoder(rawBytes int) (*zstd.Decoder, bool, error) {
+	if rawBytes <= zstdDecoderRingMaxMemory {
+		select {
+		case dec := <-zstdDecoderRing:
+			return dec, true, nil
+		default:
+		}
+		dec, err := zstd.NewReader(nil,
+			zstd.WithDecoderConcurrency(1),
+			zstd.WithDecoderMaxMemory(zstdDecoderRingMaxMemory),
+			zstd.WithDecodeAllCapLimit(true),
+		)
+		return dec, err == nil, err
 	}
-	return zstd.NewReader(nil,
+	dec, err := zstd.NewReader(nil,
 		zstd.WithDecoderConcurrency(1),
-		zstd.WithDecoderMaxMemory(uint64(maxDecodedBytes)),
+		zstd.WithDecoderMaxMemory(uint64(rawBytes)),
 		zstd.WithDecodeAllCapLimit(true),
 	)
+	return dec, false, err
 }
 
-func putZstdDecoder(dec *zstd.Decoder) {
+func putZstdDecoder(dec *zstd.Decoder, pooled bool) {
 	if dec == nil {
 		return
+	}
+	if pooled {
+		select {
+		case zstdDecoderRing <- dec:
+			return
+		default:
+		}
 	}
 	dec.Close()
 }
@@ -866,11 +898,11 @@ func decodeZstdPayload(label string, payload []byte, rawBytes int, dst []byte) (
 	if rawBytes < 0 {
 		return nil, fmt.Errorf("typedcolumn: %s zstd raw bytes=%d is invalid", label, rawBytes)
 	}
-	dec, err := getZstdDecoder(rawBytes)
+	dec, pooled, err := getZstdDecoder(rawBytes)
 	if err != nil {
 		return nil, fmt.Errorf("typedcolumn: %s zstd decoder: %w", label, err)
 	}
-	defer putZstdDecoder(dec)
+	defer putZstdDecoder(dec, pooled)
 	decodeDst := dst[:0]
 	if rawBytes >= 0 {
 		if cap(decodeDst) >= rawBytes {

@@ -46,7 +46,7 @@ const (
 	collectionBatchS2HeaderSize      = 2 + 4
 	collectionBatchS2MinBytes        = 16 << 10
 	collectionBatchS2MaxDecodedBytes = defaultMaxSegmentSize
-	collectionBatchS2PoolMaxCap      = 8 << 20
+	collectionBatchS2PoolMaxCap      = 32 << 20
 
 	collectionRebuildVectorIndexPayloadVersion      = uint16(1)
 	collectionRebuildVectorIndexVersionEnd          = 2
@@ -3098,8 +3098,26 @@ var (
 	}
 )
 
+var (
+	collectionBatchRawScratchRing  = make(chan *[]byte, 2)
+	collectionBatchCompScratchRing = make(chan *[]byte, 2)
+)
+
+func collectionBatchScratchRing(pool *sync.Pool) chan *[]byte {
+	if pool == &collectionBatchCompScratchPool {
+		return collectionBatchCompScratchRing
+	}
+	return collectionBatchRawScratchRing
+}
+
 func acquireCollectionBatchScratch(pool *sync.Pool, minCap int) *[]byte {
-	bp := pool.Get().(*[]byte)
+	ring := collectionBatchScratchRing(pool)
+	var bp *[]byte
+	select {
+	case bp = <-ring:
+	default:
+		bp = pool.Get().(*[]byte)
+	}
 	if cap(*bp) < minCap {
 		*bp = make([]byte, 0, minCap)
 	}
@@ -3111,7 +3129,12 @@ func releaseCollectionBatchScratch(pool *sync.Pool, bp *[]byte) {
 		return
 	}
 	*bp = (*bp)[:0]
-	pool.Put(bp)
+	ring := collectionBatchScratchRing(pool)
+	select {
+	case ring <- bp:
+	default:
+		pool.Put(bp)
+	}
 }
 
 func EncodeCollectionInsertBatchByIDPayload(collection string, docs []CollectionDocument) ([]byte, error) {

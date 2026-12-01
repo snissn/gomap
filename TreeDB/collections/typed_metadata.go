@@ -378,17 +378,16 @@ func (c *Collection) buildTypedMetadataPlan(ids [][]byte, set map[string]any, un
 		}
 		result.MatchedCount++
 		plan.results[pos].Matched = true
-		locator, found, err := collectionGetAppendAtCatalogRoot(plan.snap, catalog, collectionColumnRowLocatorRootName(plan.meta.Name), id, nil)
+		latest, found, locator, _, err := lookupColumnPrimaryRowLocatorAtCatalogRoot(plan.snap, catalog, collectionColumnRowLocatorRootName(plan.meta.Name), id, nil, nil, false)
 		if err != nil || !found {
 			return nil, payload, result, errors.Join(err, errors.New("collections: metadata update missing row locator"))
 		}
-		latest, err := decodeColumnPrimaryRowLocatorBorrowedID(id, locator)
-		if err != nil {
-			return nil, payload, result, err
-		}
-		scoring, err := decodeColumnScoringRowLocatorBorrowedID(id, locator)
-		if err != nil {
-			return nil, payload, result, err
+		scoring := latest
+		if len(locator) == columnPrimaryRowLocatorValueSize+32 {
+			scoring, err = decodeColumnRowCoordinates(id, locator[36:])
+			if err != nil {
+				return nil, payload, result, err
+			}
 		}
 		row, err := view.fetchDocumentPointRow(physical, latest, projection, &scratch, nil)
 		if err != nil {

@@ -166,14 +166,43 @@ func (c *Collection) profilePreparedColumnLateRoots(input columnWritePublishInpu
 	if err != nil {
 		return nil, empty, err
 	}
-	locatorKeys := make([][]byte, len(input.documents))
-	for i := range input.documents {
-		if n := len(input.documents[i].ID); n == 0 || n > preparedInsertMaxIDBytes {
-			return nil, empty, fmt.Errorf("%w: prepared locator key width", ErrPreparedInsertResourceLimit)
+	if locatorRoot != 0 {
+		for i := range input.documents {
+			if isColumnPrimaryRowLocatorRangeKey(input.documents[i].ID) {
+				return nil, empty, fmt.Errorf("%w: document ID collides with range locator prefix", ErrPreparedInsertIneligible)
+			}
 		}
-		locatorKeys[i] = input.documents[i].ID
 	}
-	sort.Slice(locatorKeys, func(i, j int) bool { return bytes.Compare(locatorKeys[i], locatorKeys[j]) < 0 })
+	var locatorKeys [][]byte
+	useRangeLocator := false
+	if columnMetaAllowsRangeLocators(input.meta) {
+		if _, firstKey, lastKey, ok := detectColumnPrimaryRowLocatorRangeForDocs(input.operation, input.documents); ok && len(firstKey) <= preparedInsertMaxIDBytes {
+			canEmit := true
+			if locatorRoot != 0 {
+				snap := c.db.AcquireSnapshot()
+				var rangeErr error
+				canEmit, rangeErr = columnPrimaryRowLocatorRangeCanEmit(snap, []uint64{locatorRoot}, firstKey, lastKey, nil)
+				_ = snap.Close()
+				if rangeErr != nil {
+					return nil, empty, fmt.Errorf("%w: prepared locator range probe: %v", ErrPreparedInsertResourceLimit, rangeErr)
+				}
+			}
+			if canEmit {
+				useRangeLocator = true
+				locatorKeys = [][]byte{encodeColumnPrimaryRowLocatorRangeKey(lastKey)}
+			}
+		}
+	}
+	if !useRangeLocator {
+		locatorKeys = make([][]byte, len(input.documents))
+		for i := range input.documents {
+			if n := len(input.documents[i].ID); n == 0 || n > preparedInsertMaxIDBytes {
+				return nil, empty, fmt.Errorf("%w: prepared locator key width", ErrPreparedInsertResourceLimit)
+			}
+			locatorKeys[i] = input.documents[i].ID
+		}
+		sort.Slice(locatorKeys, func(i, j int) bool { return bytes.Compare(locatorKeys[i], locatorKeys[j]) < 0 })
+	}
 	locator, err := c.db.ProfilePreparedRootPointKeys(locatorRoot, locatorPolicy, locatorKeys, limit)
 	if err != nil {
 		return nil, empty, fmt.Errorf("%w: prepared locator root profile: %v", ErrPreparedInsertResourceLimit, err)

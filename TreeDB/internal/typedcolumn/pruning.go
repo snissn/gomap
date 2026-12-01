@@ -342,10 +342,21 @@ func pruningSelectionFromSortedRows(rows int, selected []int) (RowSelection, err
 
 const typedColumnPruningSelectionRangeLimit = 8
 
+func effectiveMaxPruningValueRowIndexDistinct(policy ColumnPartPolicy) int {
+	if policy.MaxPruningValueRowIndexDistinct < 0 {
+		return 0 // unbounded
+	}
+	if policy.MaxPruningValueRowIndexDistinct == 0 {
+		return DefaultMaxPruningValueRowIndexDistinct
+	}
+	return policy.MaxPruningValueRowIndexDistinct
+}
+
 func buildColumnPartPruning(part *ColumnPart) (ColumnPartPruning, error) {
 	if part == nil {
 		return ColumnPartPruning{}, fmt.Errorf("typedcolumn: nil part")
 	}
+	maxDistinct := effectiveMaxPruningValueRowIndexDistinct(part.Options.PartPolicy)
 	out := ColumnPartPruning{Version: columnPartPruningSectionVersion, PartID: part.Descriptor.PartID, Rows: part.Descriptor.RowCount}
 	for _, columnDesc := range part.Descriptor.Columns {
 		if !integerStatsPayloadColumnType(columnDesc.Type) {
@@ -355,7 +366,7 @@ func buildColumnPartPruning(part *ColumnPart) (ColumnPartPruning, error) {
 		if !ok {
 			return ColumnPartPruning{}, fmt.Errorf("typedcolumn: pruning missing column %s", columnDesc.Name)
 		}
-		index, ok, err := buildInt64ValueRowIndex(part.Descriptor, columnDesc, column)
+		index, ok, err := buildInt64ValueRowIndex(part.Descriptor, columnDesc, column, maxDistinct)
 		if err != nil {
 			return ColumnPartPruning{}, err
 		}
@@ -370,9 +381,44 @@ func buildColumnPartPruning(part *ColumnPart) (ColumnPartPruning, error) {
 	return out, nil
 }
 
-func buildInt64ValueRowIndex(desc ColumnPartDescriptor, columnDesc ColumnPartColumnDescriptor, column ColumnPartColumn) (Int64ValueRowIndex, bool, error) {
+func buildInt64ValueRowIndex(desc ColumnPartDescriptor, columnDesc ColumnPartColumnDescriptor, column ColumnPartColumn, maxDistinct int) (Int64ValueRowIndex, bool, error) {
 	if column.Definition.StatsDisabled || !integerStatsPayloadColumnType(column.Definition.Type) || column.Definition.Encoding == EncodingNullableInt64 {
 		return Int64ValueRowIndex{}, false, nil
+	}
+	if maxDistinct > 0 && column.Definition.Type == ColumnTypeLowCardinalityCode && column.Definition.Cardinality > uint32(maxDistinct) {
+		return Int64ValueRowIndex{}, false, nil
+	}
+	var reader GranuleReader
+	if maxDistinct > 0 {
+		seen := make(map[int64]struct{}, min(maxDistinct+1, desc.RowCount))
+		for i, block := range column.Blocks {
+			if i >= len(columnDesc.Blocks) {
+				return Int64ValueRowIndex{}, false, fmt.Errorf("typedcolumn: pruning column %s block %d missing descriptor", columnDesc.Name, i)
+			}
+			if block.Descriptor != columnDesc.Blocks[i] {
+				return Int64ValueRowIndex{}, false, fmt.Errorf("typedcolumn: pruning column %s block %d descriptor mismatch", columnDesc.Name, i)
+			}
+			g := block.Granule
+			if g.NullCount != 0 || g.DefaultCount != 0 {
+				return Int64ValueRowIndex{}, false, nil
+			}
+			values, err := reader.DecodeIntegerAsInt64Into(reader.values[:0], column.Definition.Type, g)
+			if err != nil {
+				return Int64ValueRowIndex{}, false, fmt.Errorf("typedcolumn: pruning column %s block %d decode: %w", columnDesc.Name, i, err)
+			}
+			reader.values = values
+			if len(values) != block.Descriptor.RowCount {
+				return Int64ValueRowIndex{}, false, fmt.Errorf("typedcolumn: pruning column %s block %d values=%d want rows=%d", columnDesc.Name, i, len(values), block.Descriptor.RowCount)
+			}
+			for _, value := range values {
+				if _, ok := seen[value]; !ok {
+					if len(seen) >= maxDistinct {
+						return Int64ValueRowIndex{}, false, nil
+					}
+					seen[value] = struct{}{}
+				}
+			}
+		}
 	}
 	index := Int64ValueRowIndex{
 		Envelope: ColumnPruningEnvelope{
@@ -391,7 +437,7 @@ func buildInt64ValueRowIndex(desc ColumnPartDescriptor, columnDesc ColumnPartCol
 		Blocks:  make([]Int64PruningBlock, 0, len(column.Blocks)),
 		Entries: make([]Int64PruningEntry, 0, desc.RowCount),
 	}
-	var reader GranuleReader
+
 	for i, block := range column.Blocks {
 		if i >= len(columnDesc.Blocks) {
 			return Int64ValueRowIndex{}, false, fmt.Errorf("typedcolumn: pruning column %s block %d missing descriptor", columnDesc.Name, i)
@@ -413,6 +459,7 @@ func buildInt64ValueRowIndex(desc ColumnPartDescriptor, columnDesc ColumnPartCol
 		}
 		index.Blocks = append(index.Blocks, Int64PruningBlock{Index: i, FirstRow: block.Descriptor.FirstRow, RowCount: block.Descriptor.RowCount, HasMinMax: g.HasMinMax, Min: g.Min, Max: g.Max})
 		for row, value := range values {
+
 			index.Entries = append(index.Entries, Int64PruningEntry{Value: value, Row: block.Descriptor.FirstRow + row})
 		}
 	}
@@ -433,13 +480,20 @@ func encodeColumnPartPruningSection(pruning ColumnPartPruning) ([]byte, error) {
 }
 
 func encodeColumnPartPruningSectionWithCapacity(pruning ColumnPartPruning, capacity int) ([]byte, error) {
+	data, _, err := encodeColumnPartPruningSectionWithPartIDOffsets(pruning, capacity)
+	return data, err
+}
+
+func encodeColumnPartPruningSectionWithPartIDOffsets(pruning ColumnPartPruning, capacity int) ([]byte, []int, error) {
 	if pruning.Empty() {
-		return nil, nil
+		return nil, nil, nil
 	}
 	enc := columnPartImageEncoder{buf: make([]byte, 0, capacity)}
 	enc.u32(columnPartPruningSectionMagic)
 	enc.u16(columnPartPruningSectionVersion)
 	enc.u16(0)
+	offsets := make([]int, 0, 1+len(pruning.Int64))
+	offsets = append(offsets, len(enc.buf))
 	enc.u64(pruning.PartID)
 	enc.i64(int64(pruning.Rows))
 	names := make([]string, 0, len(pruning.Int64))
@@ -452,17 +506,18 @@ func encodeColumnPartPruningSectionWithCapacity(pruning ColumnPartPruning, capac
 		index := pruning.Int64[name]
 		payload, err := encodeInt64PruningPayload(index)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		envelope := index.Envelope
 		envelope.PayloadLength = len(payload)
 		envelope.PayloadChecksum = crc.Checksum(payload)
+		offsets = append(offsets, len(enc.buf)+4)
 		if err := encodeColumnPruningEnvelope(&enc, envelope); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		enc.buf = append(enc.buf, payload...)
 	}
-	return enc.bytes(), nil
+	return enc.bytes(), offsets, nil
 }
 
 func (i ColumnPartImage) PruningMetadataSection() (ColumnPartImageSection, bool, error) {

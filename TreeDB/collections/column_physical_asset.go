@@ -10,6 +10,7 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"unsafe"
 
 	"github.com/buger/jsonparser"
 	"github.com/snissn/gomap/TreeDB/internal/commitlog"
@@ -521,29 +522,56 @@ func columnDeclaredJSONParserValueSupported(valueType ColumnStoreValueType) bool
 }
 
 type columnDeclaredStringInterner struct {
-	values []string
-	lookup map[string]string
-	quota  *preparedSemanticStreamBlockQuota
-	err    error
+	values     []string
+	lookup     map[string]string
+	arena      []byte
+	arenaBytes int64
+	largeBytes int64
+	quota      *preparedSemanticStreamBlockQuota
+	err        error
+}
+
+const columnDeclaredStringArenaChunkSize = 64 << 10
+
+func (i *columnDeclaredStringInterner) cloneIntoArena(value []byte) (string, bool) {
+	n := len(value)
+	if n == 0 {
+		return "", true
+	}
+	if i.lookup == nil || n > columnDeclaredStringArenaChunkSize/2 {
+		if !i.quota.reserve(int64(n)) {
+			i.err = fmt.Errorf("%w: declared string interner exceeds block credit", ErrPreparedInsertResourceLimit)
+			return "", false
+		}
+		i.largeBytes += int64(n)
+		return string(value), true
+	}
+	if cap(i.arena)-len(i.arena) < n {
+		if i.quota.reserve(columnDeclaredStringArenaChunkSize) {
+			i.arena = make([]byte, 0, columnDeclaredStringArenaChunkSize)
+			i.arenaBytes += columnDeclaredStringArenaChunkSize
+		} else {
+			if !i.quota.reserve(int64(n)) {
+				i.err = fmt.Errorf("%w: declared string interner exceeds block credit", ErrPreparedInsertResourceLimit)
+				return "", false
+			}
+			i.largeBytes += int64(n)
+			return string(value), true
+		}
+	}
+	off := len(i.arena)
+	i.arena = append(i.arena, value...)
+	return unsafe.String(&i.arena[off], n), true
 }
 
 // Each interned string has one cloned backing even when many declared rows
-// refer to it. The lookup map uses those same strings as keys and values.
+// refer to it. Arena chunks are charged at full chunk capacity and large
+// standalone strings are charged at their exact byte length.
 func (i *columnDeclaredStringInterner) ownedStringBytes() int64 {
 	if i == nil {
 		return 0
 	}
-	var owned int64
-	if i.lookup != nil {
-		for value := range i.lookup {
-			owned += int64(len(value))
-		}
-	} else {
-		for _, value := range i.values {
-			owned += int64(len(value))
-		}
-	}
-	return owned
+	return i.arenaBytes + i.largeBytes
 }
 
 const columnDeclaredStringInternerLinearLimit = 16
@@ -562,10 +590,13 @@ func (i *columnDeclaredStringInterner) intern(value []byte) string {
 		if interned, ok := i.lookup[string(value)]; ok {
 			return interned
 		}
-		if !i.reserve(len(value)) {
+		if !i.reserveOverhead() {
 			return ""
 		}
-		interned := string(value)
+		interned, ok := i.cloneIntoArena(value)
+		if !ok {
+			return ""
+		}
 		i.lookup[interned] = interned
 		return interned
 	}
@@ -574,10 +605,13 @@ func (i *columnDeclaredStringInterner) intern(value []byte) string {
 			return interned
 		}
 	}
-	if !i.reserve(len(value)) {
+	if !i.reserveOverhead() {
 		return ""
 	}
-	interned := string(value)
+	interned, ok := i.cloneIntoArena(value)
+	if !ok {
+		return ""
+	}
 	i.values = append(i.values, interned)
 	if len(i.values) > columnDeclaredStringInternerLinearLimit {
 		i.lookup = make(map[string]string, len(i.values)*2)
@@ -589,10 +623,10 @@ func (i *columnDeclaredStringInterner) intern(value []byte) string {
 	return interned
 }
 
-func (i *columnDeclaredStringInterner) reserve(length int) bool {
-	// The one owned string copy, old/new []string growth, and lookup map
-	// insertion or initial conversion are charged before string(value).
-	if i.quota.reserve(int64(length) + preparedSemanticStreamMapEntryReserveBytes) {
+func (i *columnDeclaredStringInterner) reserveOverhead() bool {
+	// Old/new []string growth and lookup map insertion or initial conversion are
+	// charged before cloning; string backing itself is charged in cloneIntoArena.
+	if i.quota.reserve(preparedSemanticStreamMapEntryReserveBytes) {
 		return true
 	}
 	i.err = fmt.Errorf("%w: declared string interner exceeds block credit", ErrPreparedInsertResourceLimit)
