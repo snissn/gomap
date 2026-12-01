@@ -3,23 +3,30 @@ package valuelog
 import "testing"
 
 func drainDecodeScratchPoolsForTest() {
-	for {
-		select {
-		case buf := <-smallDecodeScratchPool:
-			noteDecodeScratchSmallPoolTake(cap(buf))
-		default:
-			goto drainLarge
+	for i := range smallDecodeScratchPools {
+		for {
+			select {
+			case buf := <-smallDecodeScratchPools[i]:
+				smallDecodeScratchEntries.Add(-1)
+				noteDecodeScratchSmallPoolTake(cap(buf))
+			default:
+				goto nextSmall
+			}
 		}
+	nextSmall:
 	}
 
-drainLarge:
-	for {
-		select {
-		case buf := <-largeDecodeScratchPool:
-			noteDecodeScratchLargePoolTake(cap(buf))
-		default:
-			return
+	for i := range largeDecodeScratchPools {
+		for {
+			select {
+			case buf := <-largeDecodeScratchPools[i]:
+				largeDecodeScratchEntries.Add(-1)
+				noteDecodeScratchLargePoolTake(cap(buf))
+			default:
+				goto nextLarge
+			}
 		}
+	nextLarge:
 	}
 }
 
@@ -224,5 +231,169 @@ func TestFileDecodeScratch_ReusesLargeBuffer(t *testing.T) {
 	})
 	if allocs != 0 {
 		t.Fatalf("expected 0 allocs after warm-up, got %f", allocs)
+	}
+}
+
+func TestDecodeScratchPool_MixedGroupedFrameSizesZeroAllocsAfterWarmup(t *testing.T) {
+	drainDecodeScratchPoolsForTest()
+	t.Cleanup(drainDecodeScratchPoolsForTest)
+
+	warmSizes := []int{
+		12 << 10,
+		48 << 10,
+		180 << 10,
+		240 << 10,
+		380 << 10,
+	}
+
+	// Warm up one buffer per requested size.
+	held := make([][]byte, len(warmSizes))
+	for i, sz := range warmSizes {
+		b := getDecodeScratch(sz)
+		if cap(b) < sz {
+			t.Fatalf("warmup cap(b)=%d < minCap=%d", cap(b), sz)
+		}
+		held[i] = b
+	}
+	for i, b := range held {
+		putDecodeScratch(b)
+		held[i] = nil
+	}
+
+	// Step requested capacities upward within each power-of-2 class across runs
+	// (12->15 KiB, 48->63 KiB, 180->252 KiB, 240->255 KiB, 380->508 KiB) while
+	// keeping all 5 classes concurrently in flight and alternating order.
+	iter := 0
+	allocs := testing.AllocsPerRun(16, func() {
+		iter++
+		step := iter
+		sizes := [5]int{
+			(12 << 10) + (step * 192),
+			(48 << 10) + (step * 768),
+			(180 << 10) + (step * 4096),
+			(240 << 10) + (step * 896),
+			(380 << 10) + (step * 7168),
+		}
+		for j := 0; j < len(sizes); j++ {
+			idx := j
+			if iter&1 == 1 {
+				idx = len(sizes) - 1 - j
+			}
+			sz := sizes[idx]
+			b := getDecodeScratch(sz)
+			if cap(b) < sz {
+				t.Fatalf("cap(b)=%d < minCap=%d", cap(b), sz)
+			}
+			held[j] = b
+		}
+		for j, b := range held {
+			putDecodeScratch(b)
+			held[j] = nil
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("expected 0 allocs across mixed grouped frame sizes after warm-up, got %f", allocs)
+	}
+}
+
+func BenchmarkDecodeScratch_MixedGroupedFrameSizes(b *testing.B) {
+	drainDecodeScratchPoolsForTest()
+	b.Cleanup(drainDecodeScratchPoolsForTest)
+
+	baseSizes := []int{
+		12 << 10,
+		48 << 10,
+		180 << 10,
+		240 << 10,
+		380 << 10,
+	}
+	held := make([][]byte, len(baseSizes))
+	for i, sz := range baseSizes {
+		held[i] = getDecodeScratch(sz)
+	}
+	for i, buf := range held {
+		putDecodeScratch(buf)
+		held[i] = nil
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		jitter := (i * 131) & 1023
+		for j := 0; j < len(baseSizes); j++ {
+			idx := j
+			if i&1 == 1 {
+				idx = len(baseSizes) - 1 - j
+			}
+			held[j] = getDecodeScratch(baseSizes[idx] + jitter)
+		}
+		for j, buf := range held {
+			putDecodeScratch(buf)
+			held[j] = nil
+		}
+	}
+}
+
+func TestDecodeScratchPool_RoundUpCapAndTotalEntryBound(t *testing.T) {
+	drainDecodeScratchPoolsForTest()
+	t.Cleanup(drainDecodeScratchPoolsForTest)
+
+	cases := [][2]int{
+		{0, 0},
+		{1, 8 << 10},
+		{8 << 10, 8 << 10},
+		{(8 << 10) + 1, 16 << 10},
+		{180 << 10, 256 << 10},
+		{256 << 10, 256 << 10},
+		{(256 << 10) + 1, 512 << 10},
+		{380 << 10, 512 << 10},
+		{(512 << 10) + 1, 1 << 20},
+		{(1 << 20) + 1, 2 << 20},
+		{(2 << 20) + 1, 4 << 20},
+		{(4 << 20) + 123, (4 << 20) + 123},
+	}
+	for _, tc := range cases {
+		if got := roundUpDecodeScratchCap(tc[0]); got != tc[1] {
+			t.Fatalf("roundUpDecodeScratchCap(%d)=%d want %d", tc[0], got, tc[1])
+		}
+	}
+
+	// Fill across all 6 small classes and confirm total retained entries never
+	// exceeds smallDecodeScratchPoolEntries.
+	for i := 0; i < smallDecodeScratchPoolEntries+24; i++ {
+		c := smallDecodeScratchClassCaps[i%len(smallDecodeScratchClassCaps)]
+		putDecodeScratch(make([]byte, 0, c))
+	}
+	snap := DecodeScratchStatsSnapshot()
+	if snap.SmallPoolEntries != smallDecodeScratchPoolEntries {
+		t.Fatalf("small pool entries=%d want %d", snap.SmallPoolEntries, smallDecodeScratchPoolEntries)
+	}
+
+	// Fill across all 4 large classes and confirm total retained entries never
+	// exceeds largeDecodeScratchPoolEntries.
+	for i := 0; i < largeDecodeScratchPoolEntries+8; i++ {
+		c := largeDecodeScratchClassCaps[i%len(largeDecodeScratchClassCaps)]
+		putDecodeScratch(make([]byte, 0, c))
+	}
+	snap = DecodeScratchStatsSnapshot()
+	if snap.LargePoolEntries != largeDecodeScratchPoolEntries {
+		t.Fatalf("large pool entries=%d want %d", snap.LargePoolEntries, largeDecodeScratchPoolEntries)
+	}
+}
+
+func TestFileDecodeScratch_TryReleaseFallsBackToPoolWhenContended(t *testing.T) {
+	drainDecodeScratchPoolsForTest()
+	t.Cleanup(drainDecodeScratchPoolsForTest)
+
+	f := &File{}
+	f.scratchMu.Lock()
+	defer f.scratchMu.Unlock()
+
+	buf := make([]byte, 0, 64<<10)
+	f.tryReleaseDecodeScratch(buf)
+
+	snap := DecodeScratchStatsSnapshot()
+	if snap.SmallPoolEntries != 1 {
+		t.Fatalf("expected contended tryReleaseDecodeScratch to return buffer to global pool, got SmallPoolEntries=%d", snap.SmallPoolEntries)
 	}
 }
