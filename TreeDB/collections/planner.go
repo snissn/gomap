@@ -2667,6 +2667,9 @@ func orderedJSONRootIndexStateForDocumentFastPath(document []byte, runtimes []in
 			}
 			return nil
 		}); err != nil {
+			if hasNested {
+				return nil, false, nil
+			}
 			return nil, true, fmt.Errorf("collections: index extraction requires JSON document: %w", err)
 		}
 	} else if err != nil {
@@ -2680,9 +2683,18 @@ func orderedJSONRootIndexStateForDocumentFastPath(document []byte, runtimes []in
 			return nil, false, nil
 		}
 	}
+	bufMark := len(encoder.buf)
+	refMark := len(encoder.valueRefs)
+	stateMark := len(encoder.states)
 	state := encoder.appendState(len(runtimes))
 	for runtimeIdx, runtime := range runtimes {
 		if err := appendJSONParserIndexValueToState(state, runtimeIdx, runtime, values[runtimeIdx], opts, encoder); err != nil {
+			if hasNested {
+				encoder.buf = encoder.buf[:bufMark]
+				encoder.valueRefs = encoder.valueRefs[:refMark]
+				encoder.states = encoder.states[:stateMark]
+				return nil, false, nil
+			}
 			return nil, true, err
 		}
 	}
