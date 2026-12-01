@@ -244,7 +244,6 @@ type ColumnStoreConfig struct {
 	Locator                                *ColumnLocatorConfig              `json:"locator,omitempty"`
 	ControlRootStoragePolicy               RootStoragePolicy                 `json:"control_root_storage_policy,omitempty"`
 	SchemaHash                             uint64                            `json:"schema_hash,omitempty"`
-	allowCompactionZSTD                    bool
 }
 
 type ColumnStoreColumn struct {
@@ -512,15 +511,9 @@ func normalizeColumnStoreConfig(collection string, in *ColumnStoreConfig) (*Colu
 		out.ProfileSupport = ColumnStoreProfileDurableOnly
 	}
 	typedColumnCompressionDefault := isDefaultColumnStoreTypedColumnCompression(out.TypedColumnCompression)
-	var typedColumnCompression ColumnStoreTypedColumnCompression
-	if out.allowCompactionZSTD && out.TypedColumnCompression == ColumnStoreTypedColumnCompressionZSTD {
-		typedColumnCompression = ColumnStoreTypedColumnCompressionZSTD
-	} else {
-		var err error
-		typedColumnCompression, err = canonicalColumnStoreTypedColumnCompression("typed_column_compression", out.TypedColumnCompression)
-		if err != nil {
-			return nil, err
-		}
+	typedColumnCompression, err := canonicalColumnStoreTypedColumnCompression("typed_column_compression", out.TypedColumnCompression)
+	if err != nil {
+		return nil, err
 	}
 	out.TypedColumnCompression = typedColumnCompression
 	if isDefaultColumnStoreTypedColumnCompression(out.TypedColumnSectionCompression) {
@@ -917,10 +910,8 @@ func validateColumnStoreConfig(collection string, cfg ColumnStoreConfig) error {
 	default:
 		return fmt.Errorf("collections: unsupported column profile support %q", cfg.ProfileSupport)
 	}
-	if !(cfg.allowCompactionZSTD && cfg.TypedColumnCompression == ColumnStoreTypedColumnCompressionZSTD) {
-		if _, err := parseColumnStoreTypedColumnCompression("typed_column_compression", cfg.TypedColumnCompression); err != nil {
-			return err
-		}
+	if _, err := parseColumnStoreTypedColumnCompression("typed_column_compression", cfg.TypedColumnCompression); err != nil {
+		return err
 	}
 	if _, err := parseColumnStoreTypedColumnCompression("typed_column_section_compression", cfg.TypedColumnSectionCompression); err != nil {
 		return err

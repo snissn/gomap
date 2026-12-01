@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -705,7 +706,8 @@ func copyDirTreeForCrashTest(t *testing.T, src, dst string) {
 		if d.IsDir() {
 			return os.MkdirAll(target, 0o755)
 		}
-		if filepath.Base(path) == "LOCK" {
+		base := d.Name()
+		if base == "LOCK" || base == "INIT.LOCK" || strings.HasSuffix(base, ".lock") {
 			return nil
 		}
 		in, err := os.Open(path)
@@ -741,12 +743,23 @@ func TestNativeBulkInsertDurableGroupCommitOverlapAndCrashRecovery(t *testing.T)
 	if err != nil {
 		t.Fatalf("open durable treedb: %v", err)
 	}
+	ownerClosed := false
+	t.Cleanup(func() {
+		if !ownerClosed {
+			_ = owner.Close()
+		}
+	})
 	backend, err := owner.NativeSemanticBackend()
 	if err != nil {
-		_ = owner.Close()
 		t.Fatalf("native semantic backend: %v", err)
 	}
 	manager := NewCollectionManager(backend)
+	managerClosed := false
+	t.Cleanup(func() {
+		if !managerClosed {
+			_ = manager.Close()
+		}
+	})
 	meta := &CollectionMeta{
 		Name: "durable_bulk",
 		Options: CollectionOptions{
@@ -870,9 +883,11 @@ func TestNativeBulkInsertDurableGroupCommitOverlapAndCrashRecovery(t *testing.T)
 	crashDir := t.TempDir()
 	copyDirTreeForCrashTest(t, dir, crashDir)
 
+	managerClosed = true
 	if err := manager.Close(); err != nil {
 		t.Fatalf("close manager: %v", err)
 	}
+	ownerClosed = true
 	if err := owner.Close(); err != nil {
 		t.Fatalf("close owner: %v", err)
 	}

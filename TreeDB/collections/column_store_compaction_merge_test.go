@@ -2,8 +2,12 @@ package collections
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
+
+	"github.com/snissn/gomap/TreeDB/internal/rootpublication"
+	"github.com/snissn/gomap/TreeDB/internal/typedcolumn"
 )
 
 func TestColumnStoreCompactMergesInsertOnlyPartsBoundedMemory(t *testing.T) {
@@ -78,12 +82,25 @@ func TestColumnStoreCompactMergesInsertOnlyPartsBoundedMemory(t *testing.T) {
 	}
 	advanceColumnAssetDurableFallbackM15C(t, d)
 	allSuperseded := append(append([]ColumnAssetRef(nil), stats.SupersededRefs...), rwStats.SupersededRefs...)
-	gcStats, err := col.ColumnAssetGC(context.Background(), ColumnAssetGCOptions{CandidateRefs: allSuperseded})
-	if err != nil {
-		t.Fatalf("ColumnAssetGC: %v", err)
-	}
-	if gcStats.SegmentsDeleted < 1 || gcStats.BytesDeleted == 0 {
-		t.Fatalf("expected GC to delete superseded segment, got %+v", gcStats)
+	if rootpublication.StableRelativeNamespaceSupported() {
+		gcStats, err := col.ColumnAssetGC(context.Background(), ColumnAssetGCOptions{CandidateRefs: allSuperseded})
+		if err != nil {
+			t.Fatalf("ColumnAssetGC: %v", err)
+		}
+		if gcStats.SegmentsDeleted < 1 || gcStats.BytesDeleted == 0 {
+			t.Fatalf("expected GC to delete superseded segment, got %+v", gcStats)
+		}
+	} else {
+		dryStats, err := col.ColumnAssetGC(context.Background(), ColumnAssetGCOptions{DryRun: true, CandidateRefs: allSuperseded})
+		if err != nil {
+			t.Fatalf("ColumnAssetGC dry-run: %v", err)
+		}
+		if dryStats.SegmentsEligible < 1 || dryStats.BytesEligible == 0 {
+			t.Fatalf("expected dry-run GC to identify eligible superseded segments, got %+v", dryStats)
+		}
+		if gcStats, err := col.ColumnAssetGC(context.Background(), ColumnAssetGCOptions{CandidateRefs: allSuperseded}); !errors.Is(err, rootpublication.ErrNamespacePersistenceUnsupported) || gcStats.SegmentsDeleted != 0 {
+			t.Fatalf("destructive ColumnAssetGC without stable relative namespace stats=%+v err=%v want ErrNamespacePersistenceUnsupported", gcStats, err)
+		}
 	}
 
 	// Re-verify point lookups after rewrite + GC.
@@ -95,13 +112,15 @@ func TestColumnStoreCompactMergesInsertOnlyPartsBoundedMemory(t *testing.T) {
 	}
 
 	// Verify query-ready preparation succeeds over the merged ZSTD generations.
-	prep, err := col.PrepareQueryReadyColumnGeneration(context.Background(), QueryReadyColumnPreparationOptions{})
-	if err != nil {
-		t.Fatalf("PrepareQueryReadyColumnGeneration after merge: %v", err)
-	}
-	defer func() { _ = prep.Close() }()
-	if prep.Stats().SourceParts != 3 {
-		t.Fatalf("expected 3 merged source parts in query-ready prep, got %d", prep.Stats().SourceParts)
+	if typedcolumn.QueryReadyGenerationFileOpenSupported() {
+		prep, err := col.PrepareQueryReadyColumnGeneration(context.Background(), QueryReadyColumnPreparationOptions{})
+		if err != nil {
+			t.Fatalf("PrepareQueryReadyColumnGeneration after merge: %v", err)
+		}
+		defer func() { _ = prep.Close() }()
+		if prep.Stats().SourceParts != 3 {
+			t.Fatalf("expected 3 merged source parts in query-ready prep, got %d", prep.Stats().SourceParts)
+		}
 	}
 
 	// Verify post-merge DeleteBatch works cleanly over merged generations.

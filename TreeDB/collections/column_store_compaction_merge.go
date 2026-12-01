@@ -220,17 +220,18 @@ func (c *Collection) materializeInsertOnlyWindowRows(ctx context.Context, state 
 	return rows, diag.PhysicalBytesScanned, nil
 }
 
-func (c *Collection) prepareColumnStoreCompactionAssetsWithConfig(state columnStoreCompactionState, cfg ColumnStoreConfig, rows []columnDeclaredRow) (ColumnPublishPreparedAssets, error) {
+func (c *Collection) prepareColumnStoreCompactionAssetsWithConfig(state columnStoreCompactionState, cfg ColumnStoreConfig, allowCompactionZSTD bool, rows []columnDeclaredRow) (ColumnPublishPreparedAssets, error) {
 	prepared := ColumnPublishPreparedAssets{RowCount: len(rows)}
 	if len(rows) == 0 {
 		return prepared, nil
 	}
 	input := columnWritePublishInput{
-		meta:              state.meta,
-		operation:         ColumnPublishOperationInsert,
-		rows:              len(rows),
-		declaredRows:      rows,
-		declaredRowsReady: true,
+		allowCompactionZSTD: allowCompactionZSTD,
+		meta:                state.meta,
+		operation:           ColumnPublishOperationInsert,
+		rows:                len(rows),
+		declaredRows:        rows,
+		declaredRowsReady:   true,
 	}
 	return c.prepareColumnPhysicalAssetRowsForCommand(prepared, input, ColumnPublishAssetPrepareInput{
 		Collection:        state.meta.Name,
@@ -270,13 +271,15 @@ func (c *Collection) columnStoreCompactInsertOnlyMerge(ctx context.Context, wind
 			continue
 		}
 		prepCfg := state.cfg.copy()
+		allowCompactionZSTD := false
 		if opts.TypedColumnCompression != "" {
-			prepCfg.TypedColumnCompression = opts.TypedColumnCompression
 			if opts.TypedColumnCompression == ColumnStoreTypedColumnCompressionZSTD {
-				prepCfg.allowCompactionZSTD = true
+				allowCompactionZSTD = true
+			} else {
+				prepCfg.TypedColumnCompression = opts.TypedColumnCompression
 			}
 		}
-		prepared, err := c.prepareColumnStoreCompactionAssetsWithConfig(state, prepCfg, windowRows)
+		prepared, err := c.prepareColumnStoreCompactionAssetsWithConfig(state, prepCfg, allowCompactionZSTD, windowRows)
 		if err != nil {
 			closeState()
 			return stats, err

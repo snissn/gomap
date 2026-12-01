@@ -811,6 +811,17 @@ def build_plan(
                     surgical_tests.append(pkg)
                 continue
             surgical_tests.append(pkg)
+        # TreeDB/internal/authorityinventory parses TreeDB source files via go/parser
+        # without importing those packages, so include it in surgical PR runs whenever
+        # any TreeDB/ file changes (runs in <0.1s).
+        authority_pkg = f"{MODULE_PREFIX}/TreeDB/internal/authorityinventory"
+        if (
+            authority_pkg in pkg_to_dir
+            and authority_pkg not in surgical_tests
+            and any(f.startswith("TreeDB/") for f in files)
+        ):
+            surgical_tests.append(authority_pkg)
+            surgical_tests.sort()
         test_packages = surgical_tests
         race_packages = [p for p in touched_packages if p not in RACE_EXCLUDED_PACKAGES]
         escalate_os = (bool(os_escalated_packages_set) or has_unmapped_os_escalation) and bool(touched_packages)

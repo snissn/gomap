@@ -243,6 +243,26 @@ class TestCIScopeRouter(unittest.TestCase):
         self.assertTrue(plan["run_docs_check"])
         self.assertIn("github.com/snissn/gomap/TreeDB/collections", plan["touched_packages"])
 
+    def test_surgical_treedb_change_includes_authorityinventory(self) -> None:
+        pkg_to_dir = dict(
+            SAMPLE_PKG_TO_DIR,
+            **{"github.com/snissn/gomap/TreeDB/internal/authorityinventory": "TreeDB/internal/authorityinventory"},
+        )
+        pkg_to_imports = dict(
+            SAMPLE_PKG_TO_IMPORTS,
+            **{"github.com/snissn/gomap/TreeDB/internal/authorityinventory": []},
+        )
+        plan = self._plan(
+            changed_files=["TreeDB/collections/column_store.go"],
+            pkg_to_dir=pkg_to_dir,
+            pkg_to_imports=pkg_to_imports,
+        )
+        self.assertEqual(plan["tier"], "surgical")
+        self.assertIn(
+            "github.com/snissn/gomap/TreeDB/internal/authorityinventory",
+            plan["test_packages"],
+        )
+
     def test_tier05_draft_pr_preflight_only(self) -> None:
         plan = self._plan(
             changed_files=["TreeDB/db/db.go"],
