@@ -60,8 +60,8 @@ var (
 )
 
 var columnRetainedSemanticStreamV1RawBlockScratchPool = make(chan []byte, columnRetainedSemanticStreamV1RawBlockScratchPoolSlots)
-var columnRetainedSemanticStreamV1ZSTDEncoderPool     = make(chan *zstd.Encoder, columnRetainedSemanticStreamV1RawBlockScratchPoolSlots)
-var columnDeclaredValueSlabPool                       = make(chan []columnDeclaredValue, 8)
+var columnRetainedSemanticStreamV1ZSTDEncoderPool = make(chan *zstd.Encoder, columnRetainedSemanticStreamV1RawBlockScratchPoolSlots)
+var columnDeclaredValueSlabPool = make(chan []columnDeclaredValue, 8)
 
 type columnRetainedSemanticStreamPath struct {
 	segments                []string
@@ -1969,6 +1969,7 @@ func encodeColumnRetainedSemanticStreamV1StoredBlockWithRawLimit(raw []byte, com
 func newColumnRetainedSemanticStreamV1StoredBlockEncoder() (*columnRetainedSemanticStreamV1StoredBlockEncoder, error) {
 	return newColumnRetainedSemanticStreamV1StoredBlockEncoderConstruction(false)
 }
+
 const columnDeclaredValueSlabPoolMaxElements = 25000
 
 func acquireColumnDeclaredValueSlab(n int) []columnDeclaredValue {

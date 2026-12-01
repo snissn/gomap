@@ -18,12 +18,12 @@ func TestColumnStoreCompactMergesInsertOnlyPartsBoundedMemory(t *testing.T) {
 			id := fmt.Sprintf("evt-%04d", idx)
 			expectedIDs = append(expectedIDs, id)
 			batch[r] = columnPhysicalJSONBenchParityEventP0{
-				ID:        id,
-				Kind:      "commit",
-				Operation: "create",
+				ID:         id,
+				Kind:       "commit",
+				Operation:  "create",
 				Collection: "app.bsky.feed.post",
 				Did:        fmt.Sprintf("did:plc:user%02d", idx%4),
-				TimeUS:    int64(1732200000000000 + idx*1000),
+				TimeUS:     int64(1732200000000000 + idx*1000),
 			}
 		}
 		batches[b] = batch

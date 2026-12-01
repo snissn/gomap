@@ -27,7 +27,6 @@ type queryReadyPersistedGlobalDictView struct {
 	remaps      []byte // remapsCount * 4 bytes (int32 partCode -> globalCode)
 }
 
-
 func (v *queryReadyPersistedGlobalDictView) valueAt(code int) string {
 	if code < 0 || code >= v.numValues {
 		return ""
@@ -116,12 +115,12 @@ func buildQueryReadyGlobalDictSection(partImages []ColumnPartImage) ([]byte, err
 	}
 	payloadOff := queryReadyGlobalDictHeader + dirBytes
 	type colLayout struct {
-		stringsOff   int
-		stringsLen   int
-		strEndsOff   int
-		partOffsOff  int
-		remapsOff    int
-		remapsCount  int
+		stringsOff  int
+		stringsLen  int
+		strEndsOff  int
+		partOffsOff int
+		remapsOff   int
+		remapsCount int
 	}
 	layouts := make([]colLayout, len(encodedCols))
 	cursor := payloadOff

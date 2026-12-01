@@ -568,41 +568,41 @@ type QueryReadyBaseDeltaOptions struct {
 }
 
 type QueryReadyBaseDeltaStats struct {
-	VisibleBaseGenerations        int
-	VisibleDeltaGenerations       int
-	BaseInternalParts             int
-	OriginBaseParts               int
-	BaseDeltaDerivedParts         int
-	DeltaParts                    int
-	TotalParts                    int
-	AccumulatedDeltaParts         int
-	RowsMerged                    int
-	TombstonesApplied             int
-	PartsDecoded                  int
-	BytesDecoded                  int64
-	BytesCopied                   int64
-	LocalDictionaryDecodes        int
+	VisibleBaseGenerations         int
+	VisibleDeltaGenerations        int
+	BaseInternalParts              int
+	OriginBaseParts                int
+	BaseDeltaDerivedParts          int
+	DeltaParts                     int
+	TotalParts                     int
+	AccumulatedDeltaParts          int
+	RowsMerged                     int
+	TombstonesApplied              int
+	PartsDecoded                   int
+	BytesDecoded                   int64
+	BytesCopied                    int64
+	LocalDictionaryDecodes         int
 	GlobalDictionaryConstructions  int
 	PersistedGlobalDictionaryLoads int
-	CodeTranslations              int
-	ThresholdTriggers             int
-	GenerationLimitTriggers       int
-	PartLimitTriggers             int
-	RowLimitTriggers              int
-	ByteLimitTriggers             int
-	Fallbacks                     int
+	CodeTranslations               int
+	ThresholdTriggers              int
+	GenerationLimitTriggers        int
+	PartLimitTriggers              int
+	RowLimitTriggers               int
+	ByteLimitTriggers              int
+	Fallbacks                      int
 }
 
 type QueryReadyBaseDeltaReader struct {
-	reader       *PartSetReader
-	dictionaries []map[string]map[int64]string
-	partImages   []ColumnPartImage
-	executions   []QueryReadyExecutionPartView
+	reader          *PartSetReader
+	dictionaries    []map[string]map[int64]string
+	partImages      []ColumnPartImage
+	executions      []QueryReadyExecutionPartView
 	baseGlobalDicts map[string]queryReadyPersistedGlobalDictView
 	basePartCount   int
 	domainMu        sync.Mutex
 	domains         map[string]queryReadyExecutionDomain
-	stats        QueryReadyBaseDeltaStats
+	stats           QueryReadyBaseDeltaStats
 }
 
 func (r *QueryReadyBaseDeltaReader) Stats() QueryReadyBaseDeltaStats {

@@ -219,7 +219,9 @@ func TestColumnPrimaryRowLocatorRangeEndToEndAndCompaction(t *testing.T) {
 	// Update row 10 (exact CRL1 shadows CRLR) and Delete row 20 (CRLD shadows CRLR).
 	id10 := allIDs[10]
 	id20 := allIDs[20]
-	if _, _, err := col.Update(id10, func([]byte) ([]byte, bool, error) { return []byte(`{"kind":"commit","operation":"update","collection":"app.bsky.feed.post","did":"did:plc:updated","time_us":1732200999999999}`), true, nil }); err != nil {
+	if _, _, err := col.Update(id10, func([]byte) ([]byte, bool, error) {
+		return []byte(`{"kind":"commit","operation":"update","collection":"app.bsky.feed.post","did":"did:plc:updated","time_us":1732200999999999}`), true, nil
+	}); err != nil {
 		t.Fatalf("Update row 10: %v", err)
 	}
 	if err := col.Delete(id20); err != nil {

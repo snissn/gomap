@@ -654,21 +654,22 @@ version iterators cannot surface it as a logical record. The zero marker plus
 `M` identifies metadata and leaves nonzero codec version markers available for
 future versioned-key formats.
 
-## 1.2 Query-Ready Typed-Column Base Generation V3
+## 1.2 Query-Ready Typed-Column Base Generation V4
 
-A query-ready base generation (`QRBG` V3) is a rebuildable, non-authoritative
-container for a snapshot-visible set of immutable typed-column part images. It
+A query-ready base generation (`QRBG` V4) is a rebuildable, non-authoritative
+container for a snapshot-visible set of immutable typed-column part images plus
+an optional persisted merged global string dictionary section (`QRGD` V1). It
 is a local derived format: it is not an index root, WAL record, recovery
 selector, primary document store, or GC/rewrite owner. Until the authoritative
 asset-root lifecycle publishes this format, the embedded typed-column images
 remain the recoverable source state and a missing QRBG may be rebuilt.
 
-All integer fields are little-endian. The 80-byte header is:
+All integer fields are little-endian. The 128-byte header is:
 
 ```text
 offset  size  field
 0       4     magic = "QRBG" (bytes 51 52 42 47)
-4       2     version = 3
+4       2     version = 4
 6       2     reserved = 0
 8       8     exact base generation (nonzero)
 16      32    exact collection schema SHA-256 (nonzero)
@@ -678,11 +679,18 @@ offset  size  field
 60      4     reserved = 0
 64      8     payload offset
 72      8     total container bytes
+80      8     global-dict section offset (0 if absent)
+88      8     global-dict section byte length (0 if absent)
+96      4     global-dict section CRC-32C (Castagnoli)
+100     28    reserved = 0
 ```
 
-The header checksum is CRC-32C (Castagnoli) over all 80 header bytes with
+The header checksum is CRC-32C (Castagnoli) over all 128 header bytes with
 bytes `[52,56)` zeroed. The table checksum is CRC-32C over exactly
-`part_count * 144` bytes beginning at offset 80.
+`part_count * 144` bytes beginning at offset 128. When `global_dict_bytes > 0`,
+the 8-byte-aligned `QRGD` V1 section begins at `global_dict_offset` after the
+final part sidecar, stores per-string-column deduplicated global value tables
+and per-part local-to-global remap arrays, and is verified by `global_dict_crc32c`.
 
 Each 144-byte part-table entry is:
 
@@ -725,6 +733,26 @@ beyond `total_container_bytes`; that field must equal the exact file length, so
 unaccounted trailing bytes are invalid. The final sidecar ends at the end of
 the container. An empty base is represented by a zero-entry table, 4096-byte
 payload offset, zero padding, and total length equal to that payload offset.
+
+### 1.2.1 Compact Range Row-Locator (`CRLR` V1 / `CRLD`)
+
+In a collection `column/row-locator` root, dense contiguous insert-only batches
+(at least 16 rows with no metadata-preserved coordinates and disjoint from
+existing keys/ranges) may be stored as a single `CRLR` V1 entry instead of one
+`CRL1` entry per row:
+
+- **Key:** `\xff\xff\x00CRLR/` followed by `last_key` (ordered by `last_key`
+  so a single `Seek("\xff\xff\x00CRLR/" || id)` locates the unique covering
+  range in `O(log R)`).
+- **Value:** 4-byte magic `"CRLR"`, 1-byte version `1`, 1-byte codec (`1` =
+  optional prefix + 8-byte big-endian `uint64`; `2` = optional prefix +
+  fixed-width zero-padded ASCII decimal `1..20` digits), 1-byte width, 1-byte
+  reserved `0`, 4-byte BE `prefix_len`, `prefix` bytes, 8-byte BE `base_num`,
+  4-byte BE `row_count`, 8-byte BE `generation`, 8-byte BE `part_id`, and
+  8-byte BE `applied_command_lsn`.
+- **Shadowing:** Exact-key `CRL1`/`CRL2` entries take precedence over `CRLR`
+  for updates and re-inserts; a 4-byte `"CRLD"` value at the exact document ID
+  shadows a deleted row within a `CRLR` range.
 
 The execution sidecar (`QRXS` V1) is query-independent physical state, not a
 stored operator or answer. Its 48-byte little-endian header is:

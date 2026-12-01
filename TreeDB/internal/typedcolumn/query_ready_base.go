@@ -7,12 +7,12 @@ import (
 	"fmt"
 	"hash/crc32"
 	"math"
-	"runtime"
-	"sync"
-	"sync/atomic"
 	"os"
+	"runtime"
 	"slices"
 	"sort"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -265,10 +265,10 @@ type queryReadyBaseStreamingPart struct {
 // methods retain only fixed plan metadata; callers supply each source again to
 // Emit so source images and sidecars have bounded lifetimes.
 type QueryReadyBaseStreamingPlan struct {
-	identity       QueryReadyBaseIdentity
-	parts          []queryReadyBaseStreamingPart
-	payloadOffset  int
-	totalBytes     int
+	identity           QueryReadyBaseIdentity
+	parts              []queryReadyBaseStreamingPart
+	payloadOffset      int
+	totalBytes         int
 	maxLiveBytes       int64
 	maxGlobalDictBytes int
 	validationTime     time.Duration
