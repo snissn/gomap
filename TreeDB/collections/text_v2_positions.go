@@ -257,6 +257,9 @@ func decodeTextV2PositionValueForTermInto(dst *textV2PositionValue, posScratch *
 			off += n
 		}
 	}
+	if len(dst.Fields) > len(fields) {
+		clear(dst.Fields[len(fields):])
+	}
 	dst.FormatVersion = uint32(formatVersion)
 	dst.Ordinal = ordinal
 	dst.Generation = generation
@@ -1011,8 +1014,12 @@ func (c *textCursor) readTextV2PositionDeltasInto(dst *[]uint32) error {
 		return errors.New("count too large")
 	}
 	out := *dst
-	if cap(out)-len(out) < int(count) {
-		grown := make([]uint32, len(out), len(out)+int(count))
+	if need := len(out) + int(count); cap(out) < need {
+		newCap := cap(out) * 2
+		if newCap < need {
+			newCap = need
+		}
+		grown := make([]uint32, len(out), newCap)
 		copy(grown, out)
 		out = grown
 	}
