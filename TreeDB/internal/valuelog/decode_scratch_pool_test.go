@@ -103,11 +103,15 @@ func TestDecodeScratchPool_DropRollsBackRetainedGauge(t *testing.T) {
 	}
 
 	drainDecodeScratchPoolsForTest()
+	largeCap := largeDecodeScratchClassCaps[0]
 	for i := 0; i < largeDecodeScratchPoolEntries; i++ {
-		putDecodeScratch(make([]byte, 0, maxDecodeScratchKeep+1))
+		putDecodeScratch(make([]byte, 0, largeCap))
 	}
 	before = DecodeScratchStatsSnapshot()
-	putDecodeScratch(make([]byte, 0, maxDecodeScratchKeep+1))
+	if before.LargePoolRetainedBuffers != uint64(largeDecodeScratchPoolEntries) {
+		t.Fatalf("large pool not saturated before drop check: retained=%d want %d", before.LargePoolRetainedBuffers, largeDecodeScratchPoolEntries)
+	}
+	putDecodeScratch(make([]byte, 0, largeCap))
 	after = DecodeScratchStatsSnapshot()
 
 	if got := after.LargePoolRetainedBuffers; got != before.LargePoolRetainedBuffers {
