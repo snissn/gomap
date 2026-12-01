@@ -775,21 +775,18 @@ func (v *CollectionReadView) visitDocumentRowRefsByIDMode(ids [][]byte, visit fu
 	if len(ids) >= 64 && len(v.catalog.overlayRootIDs(locatorRootName)) == 0 {
 		return v.visitGroupedDocumentRowRefsByID(locatorRootName, ids, visit, stats, scoring)
 	}
+	_ = decode
 	var scratch []byte
+	var seekScratch []byte
 	for _, id := range ids {
 		stats.RowLocatorLookups++
-		value, found, err := collectionGetAppendAtCatalogRoot(v.snapshot, v.catalog, locatorRootName, id, scratch[:0])
+		ref, found, nextScratch, nextSeek, err := lookupColumnPrimaryRowLocatorAtCatalogRoot(v.snapshot, v.catalog, locatorRootName, id, scratch[:0], seekScratch[:0], scoring)
+		scratch = nextScratch
+		seekScratch = nextSeek
 		if err != nil {
 			return stats, fmt.Errorf("collections: primary row locator lookup for id %q: %w", string(id), err)
 		}
-		var ref DocumentRowRef
-		if found {
-			scratch = value
-			ref, err = decode(id, value)
-			if err != nil {
-				return stats, err
-			}
-		} else {
+		if !found {
 			stats.RowLocatorMisses++
 		}
 		// Neither the borrowed ID nor the reusable locator value escapes through
@@ -816,15 +813,27 @@ func (v *CollectionReadView) visitGroupedDocumentRowRefsByID(root string, ids []
 		rowIndex           int
 		appliedCommandLSN  uint64
 	}
+	rootID := v.catalog.rootID(root)
+	rangeChecked := false
+	hasRanges := false
 	refs := make([]coordinates, min(512, len(ids)))
+	tombstones := make([]bool, len(refs))
+	var seekScratch []byte
 	for start := 0; start < len(ids); start += len(refs) {
 		chunk := ids[start:min(start+len(refs), len(ids))]
 		clear(refs)
+		clear(tombstones)
+		chunkMisses := 0
 		var decodeErr error
 		decodeErrIndex := len(chunk)
 		err := collectionGetManyViewAtCatalogRoot(v.snapshot, v.catalog, root, chunk, func(i int, id, value []byte, found bool) error {
 			stats.RowLocatorLookups++
 			if !found {
+				chunkMisses++
+				return nil
+			}
+			if isColumnPrimaryRowLocatorTombstoneValue(value) {
+				tombstones[i] = true
 				stats.RowLocatorMisses++
 				return nil
 			}
@@ -844,6 +853,17 @@ func (v *CollectionReadView) visitGroupedDocumentRowRefsByID(root string, ids []
 		if err != nil {
 			return stats, fmt.Errorf("collections: primary row locator batch lookup: %w", err)
 		}
+		if chunkMisses > 0 && !rangeChecked {
+			var rangeErr error
+			hasRanges, rangeErr = rootHasColumnPrimaryRowLocatorRanges(v.snapshot, []uint64{rootID})
+			if rangeErr != nil {
+				return stats, fmt.Errorf("collections: primary row locator range probe: %w", rangeErr)
+			}
+			rangeChecked = true
+		}
+		if chunkMisses > 0 && !hasRanges {
+			stats.RowLocatorMisses += uint64(chunkMisses)
+		}
 		for i, id := range chunk {
 			if i == decodeErrIndex {
 				return stats, decodeErr
@@ -853,6 +873,15 @@ func (v *CollectionReadView) visitGroupedDocumentRowRefsByID(root string, ids []
 			var ref DocumentRowRef
 			if found {
 				ref = DocumentRowRef{DocumentID: id, Generation: c.generation, PartID: c.partID, RowIndex: c.rowIndex, AppliedCommandLSN: c.appliedCommandLSN}
+			} else if hasRanges && !tombstones[i] {
+				var rErr error
+				ref, found, seekScratch, rErr = lookupColumnPrimaryRowLocatorRangeAtRoot(v.snapshot, rootID, id, seekScratch[:0])
+				if rErr != nil {
+					return stats, fmt.Errorf("collections: primary row locator range lookup for id %q: %w", string(id), rErr)
+				}
+				if !found {
+					stats.RowLocatorMisses++
+				}
 			}
 			if err := visit(id, ref, found); err != nil {
 				return stats, err
@@ -1004,23 +1033,19 @@ func (v *CollectionReadView) resolveDocumentRowRefLatest(ref DocumentRowRef, sta
 	if v.catalog.rootID(locatorRootName) == 0 {
 		return DocumentRowRef{}, fmt.Errorf("collections: primary row locator root is absent for collection %q", v.catalog.meta.Name)
 	}
-	value, found, err := collectionGetAppendAtCatalogRoot(v.snapshot, v.catalog, locatorRootName, ref.DocumentID, nil)
+	latest, found, value, _, err := lookupColumnPrimaryRowLocatorAtCatalogRoot(v.snapshot, v.catalog, locatorRootName, ref.DocumentID, nil, nil, false)
 	if err != nil {
 		return DocumentRowRef{}, fmt.Errorf("collections: primary row locator validation for id %q: %w", string(ref.DocumentID), err)
 	}
-	if !found || len(value) == 0 {
+	if !found {
 		if stats != nil {
 			stats.RowLocatorMisses++
 			stats.RowRefValidationFailures++
 		}
 		return DocumentRowRef{}, fmt.Errorf("collections: document row ref for id %q is not visible in primary root", string(ref.DocumentID))
 	}
-	latest, err := decodeColumnPrimaryRowLocatorBorrowedID(ref.DocumentID, value)
-	if err != nil {
-		return DocumentRowRef{}, err
-	}
 	expected := latest
-	if scoringRef && len(value) != columnPrimaryRowLocatorValueSize {
+	if scoringRef && len(value) == columnPrimaryRowLocatorValueSize+32 {
 		// The complete CRL2 value was validated above.
 		expected, err = decodeColumnRowCoordinates(ref.DocumentID, value[36:])
 		if err != nil {

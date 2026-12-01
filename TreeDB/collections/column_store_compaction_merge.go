@@ -359,12 +359,17 @@ func (c *Collection) columnStoreCompactInsertOnlyMerge(ctx context.Context, wind
 		for i := range windowRows {
 			locatorDocuments[i].ID = windowRows[i].ID
 		}
-		locatorTable, err := buildColumnPrimaryRowLocatorTable(ColumnPublishPlan{
+		locatorTable, err := buildColumnPrimaryRowLocatorTableWithOptions(ColumnPublishPlan{
 			Operation:             ColumnPublishOperationInsert,
 			AppliedCommandLSN:     state.cfg.RecoveryAuthoritativeAppliedCommandLSN,
 			UpdatedActiveManifest: manifest.Identity,
 			Rows:                  len(windowRows),
-		}, locatorDocuments)
+		}, locatorDocuments, columnPrimaryRowLocatorBuildOptions{
+			snap:                  state.snap,
+			roots:                 state.catalog.rootStack(locatorRootName),
+			allowRange:            columnMetaAllowsRangeLocators(state.meta),
+			supersededGenerations: genSet,
+		})
 		if err != nil {
 			_ = deltaIter.Close()
 			closeState()

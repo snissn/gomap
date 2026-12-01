@@ -109,8 +109,19 @@ func decodeColumnPrimaryRowLocatorBorrowedID(id, value []byte) (DocumentRowRef, 
 	return ref, nil
 }
 
+type columnPrimaryRowLocatorBuildOptions struct {
+	snap                  *backenddb.Snapshot
+	roots                 []uint64
+	allowRange            bool
+	supersededGenerations map[uint64]struct{}
+}
+
 func buildColumnPrimaryRowLocatorDelta(plan ColumnPublishPlan, documents []columnWriteDocument, baseRoot uint64, policy backenddb.OrderedRootStoragePolicy) (backenddb.OrderedRootDeltaPublishInput, error) {
-	table, err := buildColumnPrimaryRowLocatorTable(plan, documents)
+	return buildColumnPrimaryRowLocatorDeltaWithOptions(plan, documents, baseRoot, policy, columnPrimaryRowLocatorBuildOptions{})
+}
+
+func buildColumnPrimaryRowLocatorDeltaWithOptions(plan ColumnPublishPlan, documents []columnWriteDocument, baseRoot uint64, policy backenddb.OrderedRootStoragePolicy, opts columnPrimaryRowLocatorBuildOptions) (backenddb.OrderedRootDeltaPublishInput, error) {
+	table, err := buildColumnPrimaryRowLocatorTableWithOptions(plan, documents, opts)
 	if err != nil {
 		return backenddb.OrderedRootDeltaPublishInput{}, err
 	}
@@ -118,7 +129,11 @@ func buildColumnPrimaryRowLocatorDelta(plan ColumnPublishPlan, documents []colum
 }
 
 func buildColumnPrimaryRowLocatorDeltaBatch(plan ColumnPublishPlan, documents []columnWriteDocument, baseRoot uint64, policy backenddb.OrderedRootStoragePolicy) (backenddb.OrderedRootDeltaBatchPublishInput, func(), error) {
-	table, err := buildColumnPrimaryRowLocatorTable(plan, documents)
+	return buildColumnPrimaryRowLocatorDeltaBatchWithOptions(plan, documents, baseRoot, policy, columnPrimaryRowLocatorBuildOptions{})
+}
+
+func buildColumnPrimaryRowLocatorDeltaBatchWithOptions(plan ColumnPublishPlan, documents []columnWriteDocument, baseRoot uint64, policy backenddb.OrderedRootStoragePolicy, opts columnPrimaryRowLocatorBuildOptions) (backenddb.OrderedRootDeltaBatchPublishInput, func(), error) {
+	table, err := buildColumnPrimaryRowLocatorTableWithOptions(plan, documents, opts)
 	if err != nil {
 		return backenddb.OrderedRootDeltaBatchPublishInput{}, func() {}, err
 	}
@@ -145,8 +160,37 @@ func encodeColumnPrimaryRowLocatorInto(dst []byte, ref DocumentRowRef) []byte {
 }
 
 func buildColumnPrimaryRowLocatorTable(plan ColumnPublishPlan, documents []columnWriteDocument) (memtable.Table, error) {
+	return buildColumnPrimaryRowLocatorTableWithOptions(plan, documents, columnPrimaryRowLocatorBuildOptions{})
+}
+
+func buildColumnPrimaryRowLocatorTableWithOptions(plan ColumnPublishPlan, documents []columnWriteDocument, opts columnPrimaryRowLocatorBuildOptions) (memtable.Table, error) {
 	if len(documents) != plan.Rows {
 		return nil, fmt.Errorf("collections: row locator documents=%d rows=%d", len(documents), plan.Rows)
+	}
+	if opts.allowRange {
+		if r, firstKey, lastKey, ok := detectColumnPrimaryRowLocatorRange(plan, documents); ok {
+			canEmit, err := columnPrimaryRowLocatorRangeCanEmit(opts.snap, opts.roots, firstKey, lastKey, opts.supersededGenerations)
+			if err != nil {
+				return nil, err
+			}
+			if canEmit {
+				table := newCollectionRunTable(1 + len(opts.supersededGenerations))
+				if err := deleteSupersededColumnPrimaryRowLocatorRanges(table, opts.snap, opts.roots, opts.supersededGenerations); err != nil {
+					return nil, err
+				}
+				setCollectionRunValue(table, encodeColumnPrimaryRowLocatorRangeKey(lastKey), encodeColumnPrimaryRowLocatorRangeValue(r))
+				table.Freeze()
+				return table, nil
+			}
+		}
+	}
+	useRangeTombstone := false
+	if plan.Operation == ColumnPublishOperationDelete && len(opts.roots) > 0 && opts.snap != nil {
+		var err error
+		useRangeTombstone, err = rootHasColumnPrimaryRowLocatorRanges(opts.snap, opts.roots)
+		if err != nil {
+			return nil, err
+		}
 	}
 	totalIDBytes := 0
 	plainLocators := 0
@@ -166,14 +210,23 @@ func buildColumnPrimaryRowLocatorTable(plan ColumnPublishPlan, documents []colum
 		locSlab = make([]byte, plainLocators*columnPrimaryRowLocatorValueSize)
 	}
 	locOffset := 0
-	table := newCollectionRunTable(len(documents))
+	table := newCollectionRunTable(len(documents) + len(opts.supersededGenerations))
+	if len(opts.supersededGenerations) > 0 {
+		if err := deleteSupersededColumnPrimaryRowLocatorRanges(table, opts.snap, opts.roots, opts.supersededGenerations); err != nil {
+			return nil, err
+		}
+	}
 	for row, document := range documents {
 		idEnd := idOffset + len(document.ID)
 		idCopy := idSlab[idOffset:idEnd:idEnd]
 		copy(idCopy, document.ID)
 		idOffset = idEnd
 		if plan.Operation == ColumnPublishOperationDelete {
-			table.DeleteSteal(idCopy)
+			if useRangeTombstone {
+				setCollectionRunValue(table, idCopy, columnPrimaryRowLocatorTombstoneMagic[:])
+			} else {
+				table.DeleteSteal(idCopy)
+			}
 			continue
 		}
 		ref := DocumentRowRef{Generation: plan.UpdatedActiveManifest.Generation, PartID: columnPhysicalRowAssetPartID, RowIndex: row, AppliedCommandLSN: plan.AppliedCommandLSN}

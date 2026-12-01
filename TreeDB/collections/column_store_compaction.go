@@ -261,12 +261,23 @@ func (c *Collection) columnStoreCompact(ctx context.Context, opts ColumnStoreCom
 		for i := range rows {
 			locatorDocuments[i].ID = rows[i].ID
 		}
-		locatorTable, err := buildColumnPrimaryRowLocatorTable(ColumnPublishPlan{
+		supersededGens := make(map[uint64]struct{}, len(state.manifest.Parts))
+		for _, part := range state.manifest.Parts {
+			if part.GenerationID != 0 {
+				supersededGens[part.GenerationID] = struct{}{}
+			}
+		}
+		locatorTable, err := buildColumnPrimaryRowLocatorTableWithOptions(ColumnPublishPlan{
 			Operation:             ColumnPublishOperationInsert,
 			AppliedCommandLSN:     state.cfg.RecoveryAuthoritativeAppliedCommandLSN,
 			UpdatedActiveManifest: manifest.Identity,
 			Rows:                  len(rows),
-		}, locatorDocuments)
+		}, locatorDocuments, columnPrimaryRowLocatorBuildOptions{
+			snap:                  state.snap,
+			roots:                 state.catalog.rootStack(locatorRootName),
+			allowRange:            columnMetaAllowsRangeLocators(state.meta),
+			supersededGenerations: supersededGens,
+		})
 		if err != nil {
 			_ = deltaIter.Close()
 			return stats, cleanupPrepared(err)

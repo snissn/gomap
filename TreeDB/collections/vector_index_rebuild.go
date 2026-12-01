@@ -1136,6 +1136,13 @@ func columnVectorGraphRowsFromTypedColumnSnapshotWithRoots(c *Collection, rootDi
 	}
 	locatorRoot := collectionColumnRowLocatorRootName(catalog.meta.Name)
 	useLocator := supplied || catalog.rootID(locatorRoot) != 0
+	locatorHasRanges := false
+	if useLocator && !supplied {
+		locatorHasRanges, err = rootHasColumnPrimaryRowLocatorRanges(snap, catalog.rootStack(locatorRoot))
+		if err != nil {
+			return nil, nil, false, err
+		}
+	}
 	var physicalLocations map[string]columnVectorGraphTypedColumnPhysicalLocation
 	if !useLocator {
 		if c == nil {
@@ -1215,16 +1222,30 @@ func columnVectorGraphRowsFromTypedColumnSnapshotWithRoots(c *Collection, rootDi
 		id := bytes.Clone(it.UnsafeKey())
 		location, exists := physicalLocations[string(id)]
 		if useLocator {
-			if locator == nil || !locator.Valid() || !bytes.Equal(locator.UnsafeKey(), id) {
-				return nil, nil, false, fmt.Errorf("collections: column_graph rebuild primary/locator ID mismatch at %q", id)
-			}
-			ref, decodeErr := decodeColumnScoringRowLocatorBorrowedID(id, locator.UnsafeValue())
-			if decodeErr != nil {
-				return nil, nil, false, decodeErr
+			var ref DocumentRowRef
+			if locatorHasRanges {
+				var found bool
+				var lookupErr error
+				ref, found, _, _, lookupErr = lookupColumnPrimaryRowLocatorAtCatalogRoot(snap, catalog, locatorRoot, id, nil, nil, true)
+				if lookupErr != nil {
+					return nil, nil, false, lookupErr
+				}
+				if !found {
+					return nil, nil, false, fmt.Errorf("collections: column_graph rebuild primary/locator ID mismatch at %q", id)
+				}
+			} else {
+				if locator == nil || !locator.Valid() || !bytes.Equal(locator.UnsafeKey(), id) {
+					return nil, nil, false, fmt.Errorf("collections: column_graph rebuild primary/locator ID mismatch at %q", id)
+				}
+				var decodeErr error
+				ref, decodeErr = decodeColumnScoringRowLocatorBorrowedID(id, locator.UnsafeValue())
+				if decodeErr != nil {
+					return nil, nil, false, decodeErr
+				}
+				locator.Next()
 			}
 			exists = true
 			location = columnVectorGraphTypedColumnPhysicalLocation{generation: ref.Generation, partID: ref.PartID, rowIndex: ref.RowIndex, appliedCommandLSN: ref.AppliedCommandLSN}
-			locator.Next()
 		}
 		if !exists {
 			return nil, nil, false, fmt.Errorf("collections: column_graph rebuild missing physical row for document id %q", string(id))

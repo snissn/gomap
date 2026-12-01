@@ -336,7 +336,21 @@ func (c *Collection) publishRootDeltaGroupMaybeColumn(ordered []backenddb.Ordere
 			_ = columnDelta.Iter.Close()
 			return nil, err
 		}
-		locatorDelta, err := buildColumnPrimaryRowLocatorDelta(plan, input.documents, locatorBaseRoot, locatorPolicy)
+		locatorOpts := columnPrimaryRowLocatorBuildOptions{allowRange: columnMetaAllowsRangeLocators(input.meta)}
+		if input.catalog != nil {
+			locatorOpts.roots = input.catalog.rootStack(locatorRootName)
+		} else if locatorBaseRoot != 0 {
+			locatorOpts.roots = []uint64{locatorBaseRoot}
+		}
+		var locatorSnap *backenddb.Snapshot
+		if len(locatorOpts.roots) > 0 && c.db != nil {
+			locatorSnap = c.db.AcquireSnapshot()
+			locatorOpts.snap = locatorSnap
+		}
+		locatorDelta, err := buildColumnPrimaryRowLocatorDeltaWithOptions(plan, input.documents, locatorBaseRoot, locatorPolicy, locatorOpts)
+		if locatorSnap != nil {
+			_ = locatorSnap.Close()
+		}
 		if err != nil {
 			_ = columnDelta.Iter.Close()
 			return nil, err
@@ -611,7 +625,21 @@ func (c *Collection) publishRootDeltaBatchGroupMaybeColumn(ordered []backenddb.O
 		if len(input.sourceDeleteDocuments) != 0 {
 			locatorDelta, locatorCleanup, err = buildColumnSourceReplacementRowLocatorDeltaBatch(plan, input.sourceDeleteDocuments, input.documents, locatorBaseRoot, locatorPolicy)
 		} else {
-			locatorDelta, locatorCleanup, err = buildColumnPrimaryRowLocatorDeltaBatch(plan, input.documents, locatorBaseRoot, locatorPolicy)
+			locatorOpts := columnPrimaryRowLocatorBuildOptions{allowRange: columnMetaAllowsRangeLocators(input.meta)}
+			if input.catalog != nil {
+				locatorOpts.roots = input.catalog.rootStack(locatorRootName)
+			} else if locatorBaseRoot != 0 {
+				locatorOpts.roots = []uint64{locatorBaseRoot}
+			}
+			var locatorSnap *backenddb.Snapshot
+			if len(locatorOpts.roots) > 0 && c.db != nil {
+				locatorSnap = c.db.AcquireSnapshot()
+				locatorOpts.snap = locatorSnap
+			}
+			locatorDelta, locatorCleanup, err = buildColumnPrimaryRowLocatorDeltaBatchWithOptions(plan, input.documents, locatorBaseRoot, locatorPolicy, locatorOpts)
+			if locatorSnap != nil {
+				_ = locatorSnap.Close()
+			}
 		}
 		if err != nil {
 			if cleanupColumnDelta != nil {

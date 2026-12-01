@@ -437,17 +437,14 @@ func (c *Collection) sourceDirectoryVisibleRowAtSnapshotV2(snap *backenddb.Snaps
 	var zero columnPhysicalVisibleRow
 	var diag columnPhysicalScanDiagnostics
 	cfg := catalog.meta.Options.ColumnStore.copy()
-	entry, _, err := collectionGetEntryAtCatalogRoot(snap, catalog, collectionColumnRowLocatorRootName(catalog.meta.Name), id)
+	ref, found, _, _, err := lookupColumnPrimaryRowLocatorAtCatalogRoot(snap, catalog, collectionColumnRowLocatorRootName(catalog.meta.Name), id, nil, nil, false)
 	if err != nil {
 		return zero, diag, false, err
 	}
-	if entry.Flags&node.FlagTombstone != 0 {
+	if !found {
 		return zero, diag, false, errors.New("collections: deleted source row locator")
 	}
-	ref, err := decodeColumnPrimaryRowLocator(id, entry.Value)
-	if err != nil {
-		return zero, diag, false, err
-	}
+	ref.DocumentID = append([]byte(nil), id...)
 	root := catalog.rootID(collectionColumnManifestRootName(catalog.meta.Name))
 	part, err := sourceDirectoryPartRefAtSnapshotV2(snap, root, cfg, ref.Generation, ref.PartID, ColumnAssetKindTCS1PartImage)
 	if err != nil {

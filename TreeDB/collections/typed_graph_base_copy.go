@@ -62,6 +62,9 @@ func scanTypedGraphCaptureRoot(snap *backenddb.Snapshot, root uint64, budget *ty
 					return 0, err
 				}
 			}
+			if isColumnPrimaryRowLocatorRangeKey(it.UnsafeKey()) || isColumnPrimaryRowLocatorTombstoneValue(value) {
+				continue
+			}
 			ref, err := decodeColumnPrimaryRowLocatorBorrowedID(it.UnsafeKey(), value)
 			if err != nil {
 				return 0, err
