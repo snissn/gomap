@@ -135,25 +135,57 @@ func buildColumnPrimaryRowLocatorDeltaBatch(plan ColumnPublishPlan, documents []
 	return backenddb.OrderedRootDeltaBatchPublishInput{BaseRoot: baseRoot, Delta: delta, StoragePolicy: policy}, cleanup, nil
 }
 
+func encodeColumnPrimaryRowLocatorInto(dst []byte, ref DocumentRowRef) []byte {
+	copy(dst, columnPrimaryRowLocatorMagic[:])
+	binary.BigEndian.PutUint64(dst[4:], ref.Generation)
+	binary.BigEndian.PutUint64(dst[12:], ref.PartID)
+	binary.BigEndian.PutUint64(dst[20:], uint64(ref.RowIndex))
+	binary.BigEndian.PutUint64(dst[28:], ref.AppliedCommandLSN)
+	return dst[:columnPrimaryRowLocatorValueSize:columnPrimaryRowLocatorValueSize]
+}
+
 func buildColumnPrimaryRowLocatorTable(plan ColumnPublishPlan, documents []columnWriteDocument) (memtable.Table, error) {
 	if len(documents) != plan.Rows {
 		return nil, fmt.Errorf("collections: row locator documents=%d rows=%d", len(documents), plan.Rows)
 	}
-	table := newCollectionRunTable(len(documents))
+	totalIDBytes := 0
+	plainLocators := 0
 	for row, document := range documents {
 		if len(document.ID) == 0 {
 			return nil, fmt.Errorf("collections: row locator row %d missing document id", row)
 		}
+		totalIDBytes += len(document.ID)
+		if plan.Operation != ColumnPublishOperationDelete && document.preserved == nil {
+			plainLocators++
+		}
+	}
+	idSlab := make([]byte, totalIDBytes)
+	idOffset := 0
+	var locSlab []byte
+	if plainLocators > 0 {
+		locSlab = make([]byte, plainLocators*columnPrimaryRowLocatorValueSize)
+	}
+	locOffset := 0
+	table := newCollectionRunTable(len(documents))
+	for row, document := range documents {
+		idEnd := idOffset + len(document.ID)
+		idCopy := idSlab[idOffset:idEnd:idEnd]
+		copy(idCopy, document.ID)
+		idOffset = idEnd
 		if plan.Operation == ColumnPublishOperationDelete {
-			table.DeleteSteal(append([]byte(nil), document.ID...))
+			table.DeleteSteal(idCopy)
 			continue
 		}
 		ref := DocumentRowRef{Generation: plan.UpdatedActiveManifest.Generation, PartID: columnPhysicalRowAssetPartID, RowIndex: row, AppliedCommandLSN: plan.AppliedCommandLSN}
-		encoded := encodeColumnPrimaryRowLocator(ref)
+		var encoded []byte
 		if document.preserved != nil {
 			encoded = encodeColumnMetadataRowLocator(ref, *document.preserved)
+		} else {
+			locEnd := locOffset + columnPrimaryRowLocatorValueSize
+			encoded = encodeColumnPrimaryRowLocatorInto(locSlab[locOffset:locEnd:locEnd], ref)
+			locOffset = locEnd
 		}
-		setCollectionRunValue(table, append([]byte(nil), document.ID...), encoded)
+		setCollectionRunValue(table, idCopy, encoded)
 	}
 	table.Freeze()
 	return table, nil
