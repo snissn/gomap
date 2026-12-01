@@ -162,8 +162,8 @@ func runParallelPrimaryRanges(
 			firstErr = err
 		}
 		errMu.Unlock()
-		cancelled.Store(true)
 		cancel()
+		cancelled.Store(true)
 	}
 
 	var wg sync.WaitGroup
@@ -483,8 +483,8 @@ func nativeParRunRanges(
 			firstErr = err
 		}
 		errMu.Unlock()
-		cancelled.Store(true)
 		cancel()
+		cancelled.Store(true)
 	}
 
 	var wg sync.WaitGroup
@@ -587,6 +587,19 @@ func nativeParRunRanges(
 							return BorrowedDocumentRecord{}, false, err
 						}
 						if flags&node.FlagTombstone != 0 {
+							rowsSinceCtxCheck++
+							if rowsSinceCtxCheck >= 256 {
+								rowsSinceCtxCheck = 0
+								if cancelled.Load() {
+									_ = closeCur()
+									return BorrowedDocumentRecord{}, false, scanCtx.Err()
+								}
+								if err := scanCtx.Err(); err != nil {
+									cancelled.Store(true)
+									_ = closeCur()
+									return BorrowedDocumentRecord{}, false, err
+								}
+							}
 							curIt.Next()
 							continue
 						}

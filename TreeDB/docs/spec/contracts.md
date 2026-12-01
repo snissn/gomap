@@ -1056,9 +1056,13 @@ yielding live borrowed records through each worker's `next()` pull callback.
 Borrowed `ID` and `Document` views remain valid only until the subsequent
 `next()` call or `workerFn` return. Context cancellation or a worker error
 cancels remaining partitions, and all worker goroutines and their iterators
-exit before the shared snapshot closes. Collections using native JSON mode,
-column-reconstructed documents, primary overlay roots, or a single partition
-fall back cleanly to a single worker (`workerID == 0`).
+exit before the shared snapshot closes. Collections using native JSON mode (`ProfileCommandWALDurable`) scan in
+parallel on clean persisted cuts (no in-memory delta layers, no column
+reconstruction, non-zero `baseRoot`, multiple partitions, and `Workers > 1`)
+using pre-admitted per-worker native projection workspaces and value scratch
+buffers. Native cuts with in-memory delta layers, column-reconstructed
+documents, primary overlay roots, a single partition, or `Workers == 1` fall
+back cleanly to a single worker (`workerID == 0`).
 
 `RowFieldProjector.Clone` returns an independent single-goroutine projector
 sharing the immutable path trie and, for `template-v1` collections, a

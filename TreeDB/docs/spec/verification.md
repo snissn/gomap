@@ -5323,3 +5323,16 @@ byte-for-byte parity between buffered `Emit` and streaming `EmitToReadWriterAt`
 high-cardinality and repeated short-string inputs, streaming `.tca` checksum
 parity and rollback/cleanup on mid-stream or post-stream cancellation, and
 public `PrepareQueryReadyColumnGeneration` admission under streaming budgets.
+
+### Parallel borrowed primary scans on clean NativeJSONRead cuts (#6035)
+
+`collections/row_scan_parallel_native_test.go`
+(`collections/TestScanBorrowedDocumentsParallel_NativeCommandWAL_ParityBoundsTombstonesAndTemplateClone`,
+`collections/TestScanBorrowedDocumentsParallel_NativeCommandWAL_MemoryLayersFallback`,
+`collections/TestScanBorrowedDocumentsParallel_NativeCommandWAL_ContextCancellation`,
+and `collections/BenchmarkScanBorrowedDocumentsParallel_NativeCommandWAL`)
+verifies `-race` parity between `Workers=1` and `Workers=8` across inline and
+value-log-backed `DocumentFormatJSON` and `DocumentFormatTemplateV1` cuts
+(including concurrent `RowFieldProjector.Clone()` template resolution),
+`StartID`/`EndID` bounds, persisted tombstones, single-worker fallback when
+in-memory delta layers are present, and prompt context/error cancellation.
