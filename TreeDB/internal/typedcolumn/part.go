@@ -95,10 +95,16 @@ type Options struct {
 	AggregateMetadata []AggregateMetadataDefinition
 }
 
+const DefaultMaxPruningValueRowIndexDistinct = 256
+
 type ColumnPartPolicy struct {
 	RowsPerGranule        int
 	DefaultCodecBlockRows int
 	AdaptiveMarkSizing    ColumnAdaptiveMarkSizing
+	// MaxPruningValueRowIndexDistinct caps the per-row Int64ValueRowIndex
+	// inverted pruning index to low-cardinality columns. Zero uses
+	// DefaultMaxPruningValueRowIndexDistinct (256); negative disables the cap.
+	MaxPruningValueRowIndexDistinct int
 }
 
 type ColumnCompressionPolicy struct {
