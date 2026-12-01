@@ -276,6 +276,13 @@ func (c *queryReadyBuildCoordinator) prepare(ctx context.Context, request queryR
 	var payload []byte
 	var streamedRef ColumnAssetRef
 	var streamedToManager bool
+	var streamedCleanupAsset ColumnPreparedAsset
+	cleanup := true
+	defer func() {
+		if retErr != nil && cleanup && streamedToManager {
+			retErr = errors.Join(retErr, cleanupColumnPreparedAssets(c.collection.db.ColumnAssetRootDir(), []ColumnPreparedAsset{streamedCleanupAsset}))
+		}
+	}()
 	var dependencies []typedcolumn.QueryReadyBaseDependency
 	var kind ColumnAssetKind
 	var partID uint64
@@ -312,6 +319,7 @@ func (c *queryReadyBuildCoordinator) prepare(ctx context.Context, request queryR
 				return nil, err
 			}
 			streamedToManager = true
+			streamedCleanupAsset = ColumnPreparedAsset{Ref: streamedRef, Rows: queryReadyRowsAsInt(built.Stats.Rows), Bytes: built.Stats.OutputBytes, GenerationID: request.Identity.Generation, Reason: "query_ready_build"}
 			totalStreamElapsed := time.Since(prepareStarted)
 			if totalStreamElapsed > built.Stats.BuildTime {
 				stats.AssetPreparationTime = totalStreamElapsed - built.Stats.BuildTime
@@ -399,9 +407,8 @@ func (c *queryReadyBuildCoordinator) prepare(ctx context.Context, request queryR
 		return nil, err
 	}
 	stats.BytesChecksummed += assetBytes
-	cleanup := true
 	defer func() {
-		if retErr != nil && cleanup {
+		if retErr != nil && cleanup && !streamedToManager {
 			retErr = errors.Join(retErr, cleanupColumnPreparedAssets(c.collection.db.ColumnAssetRootDir(), []ColumnPreparedAsset{asset}))
 		}
 	}()

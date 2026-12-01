@@ -2,10 +2,13 @@ package collections
 
 import (
 	"bytes"
+	"context"
 	"errors"
+	"fmt"
 	"os"
 	"testing"
 
+	"github.com/snissn/gomap/TreeDB/internal/typedcolumn"
 	"github.com/snissn/gomap/TreeDB/page"
 )
 
@@ -86,5 +89,122 @@ func TestWriteColumnAssetStreamToManagerChecksumParityAndRollback(t *testing.T) 
 	}
 	if infoAfter.Size() != infoBefore.Size() {
 		t.Fatalf("existing segment size after rollback=%d want %d", infoAfter.Size(), infoBefore.Size())
+	}
+}
+
+func TestPrepareQueryReadyColumnGenerationAdmitsStreamingBudgetBelowInMemoryPeak(t *testing.T) {
+	if !typedcolumn.QueryReadyGenerationFileOpenSupported() {
+		t.Skip("query-ready generation file open requires read-only mmap support")
+	}
+	batches := make([][]columnPhysicalJSONBenchParityEventP0, 6)
+	for b := range batches {
+		batch := make([]columnPhysicalJSONBenchParityEventP0, 200)
+		for i := range batch {
+			batch[i] = columnPhysicalJSONBenchParityEventP0{
+				ID:         fmt.Sprintf("doc-%02d-%04d", b, i),
+				Kind:       "commit",
+				Operation:  "create",
+				Collection: "app.bsky.feed.post",
+				Did:        fmt.Sprintf("did:plc:batch-%02d-user-%06d-padding-for-dict", b, i),
+				TimeUS:     int64(1_700_000_000_000_000 + b*1000 + i),
+			}
+		}
+		batches[b] = batch
+	}
+	_, collection, closeFn, refs := openColumnPhysicalJSONBenchTypedColumnPartBatches1947(t, batches)
+	defer closeFn()
+
+	// Measure both streaming and in-memory estimates directly from the same parts.
+	baseline, err := collection.PrepareQueryReadyColumnGeneration(context.Background(), QueryReadyColumnPreparationOptions{
+		MaxWorkers: 1, MaxInFlightBytes: 64 << 20,
+	})
+	if err != nil {
+		t.Fatalf("baseline PrepareQueryReadyColumnGeneration: %v", err)
+	}
+	streamingPeak := baseline.Stats().EstimatedPeakInFlightBytes
+	outputBytes := baseline.Stats().OutputBytes
+	if err := baseline.Close(); err != nil {
+		t.Fatalf("close baseline: %v", err)
+	}
+	// In-memory peak includes outputBytes + workspace, which is strictly larger than streamingPeak.
+	budget := streamingPeak + 1024
+	if budget >= streamingPeak+outputBytes {
+		t.Fatalf("unexpectedly small outputBytes=%d relative to streamingPeak=%d", outputBytes, streamingPeak)
+	}
+	// Ensure source refs fit inside budget too.
+	for _, ref := range refs {
+		if ref.Length > budget {
+			budget = ref.Length
+		}
+	}
+	prepared, err := collection.PrepareQueryReadyColumnGeneration(context.Background(), QueryReadyColumnPreparationOptions{
+		MaxWorkers: 1, MaxInFlightBytes: budget,
+	})
+	if err != nil {
+		t.Fatalf("PrepareQueryReadyColumnGeneration at streaming budget=%d (streamingPeak=%d, outputBytes=%d): %v", budget, streamingPeak, outputBytes, err)
+	}
+	defer func() { _ = prepared.Close() }()
+	if got := prepared.Stats().EstimatedPeakInFlightBytes; got > budget {
+		t.Fatalf("EstimatedPeakInFlightBytes=%d > budget=%d", got, budget)
+	}
+}
+
+func TestQueryReadyBuildStreamingCancelDuringFinalLoadCleansUpAsset(t *testing.T) {
+	d, col, identity, parts := queryReadyBuildFixture(t, 12)
+	defer func() { _ = d.Close() }()
+	planner, err := typedcolumn.NewQueryReadyBaseStreamingPlanner(identity, len(parts))
+	if err != nil {
+		t.Fatalf("NewQueryReadyBaseStreamingPlanner: %v", err)
+	}
+	for _, part := range parts {
+		if err := planner.Add(part); err != nil {
+			t.Fatalf("planner.Add: %v", err)
+		}
+	}
+	plan, err := planner.Finish()
+	if err != nil {
+		t.Fatalf("planner.Finish: %v", err)
+	}
+	coordinator, err := newQueryReadyBuildCoordinator(col, queryReadyBuildLimits{MaxWorkers: 1, MaxInFlightBytes: 64 << 20})
+	if err != nil {
+		t.Fatalf("newQueryReadyBuildCoordinator: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	segPath, err := columnAssetSegmentPath(d.ColumnAssetRootDir(), ColumnAssetRef{
+		Kind:       ColumnAssetKindQueryReadyBase,
+		Namespace:  col.Meta().Options.ColumnStore.AssetManager.Namespace,
+		Generation: identity.Generation,
+		PartID:     queryReadyBaseAssetPartID,
+		FileID:     columnAssetM12ASegmentFileID,
+	})
+	if err != nil {
+		t.Fatalf("columnAssetSegmentPath: %v", err)
+	}
+	var beforeSize int64
+	if info, statErr := os.Stat(segPath); statErr == nil {
+		beforeSize = info.Size()
+	}
+	_, err = coordinator.prepare(ctx, queryReadyBuildRequest{
+		Kind:              queryReadyBuildBase,
+		Identity:          identity,
+		StreamingBasePlan: plan,
+		StreamingBaseLoad: func(index int) (typedcolumn.QueryReadyBasePartInput, error) {
+			if index == len(parts)-1 {
+				// Cancel context during final load so stream finishes and hits post-stream ctx.Err() check.
+				cancel()
+			}
+			return parts[index], nil
+		},
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if info, statErr := os.Stat(segPath); statErr == nil {
+		if info.Size() != beforeSize {
+			t.Fatalf("streamed asset was not cleaned up on post-stream cancel: size=%d want %d", info.Size(), beforeSize)
+		}
+	} else if !os.IsNotExist(statErr) {
+		t.Fatalf("stat segment: %v", statErr)
 	}
 }
