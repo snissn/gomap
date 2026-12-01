@@ -1482,7 +1482,10 @@ func verifyReopen(cfg config) (int, error) {
 		if len(got) == 0 {
 			return 0, fmt.Errorf("reopen verify get %s returned an empty document", id)
 		}
-		if cfg.DocumentFormat == collections.DocumentFormatTemplateV1 && cfg.DocumentShape == documentShapeHetero {
+		if cfg.DocumentFormat == collections.DocumentFormatTemplateV1 {
+			if !bytes.HasPrefix(got, []byte("TD1D")) {
+				return 0, fmt.Errorf("reopen verify get %s returned non-TD1D stored document", id)
+			}
 			gotJSON, err := collection.StoredDocumentJSON(got)
 			if err != nil {
 				return 0, fmt.Errorf("reopen verify materialize %s: %w", id, err)
