@@ -6,10 +6,13 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"math"
 	"sort"
 
 	backenddb "github.com/snissn/gomap/TreeDB/db"
 	"github.com/snissn/gomap/TreeDB/internal/memtable"
+	"github.com/snissn/gomap/TreeDB/node"
+	"github.com/snissn/gomap/TreeDB/page"
 )
 
 const (
@@ -36,6 +39,10 @@ type textV2PositionValue struct {
 
 func encodeTextV2PositionKey(ordinal uint64, term string) []byte {
 	out := make([]byte, 0, 2+8+binary.MaxVarintLen64+len(term))
+	return appendEncodedTextV2PositionKey(out, ordinal, term)
+}
+
+func appendEncodedTextV2PositionKey(out []byte, ordinal uint64, term string) []byte {
 	out = append(out, textV2KeyVersion, textV2KeyKindPosition)
 	var buf [8]byte
 	binary.BigEndian.PutUint64(buf[:], ordinal)
@@ -72,10 +79,26 @@ func decodeTextV2PositionKey(raw []byte) (uint64, string, error) {
 	return ordinal, term, nil
 }
 
+func textV2PositionFieldsSorted(fields []textV2PositionFieldValue) bool {
+	for i := 1; i < len(fields); i++ {
+		if fields[i].FieldIndex < fields[i-1].FieldIndex {
+			return false
+		}
+	}
+	return true
+}
+
 func encodeTextV2PositionValue(value textV2PositionValue) []byte {
-	fields := cloneTextV2PositionFields(value.Fields)
-	sort.Slice(fields, func(i, j int) bool { return fields[i].FieldIndex < fields[j].FieldIndex })
-	out := make([]byte, 0, estimateTextV2PositionValueLen(value, fields))
+	out := make([]byte, 0, estimateTextV2PositionValueLen(value, value.Fields))
+	return appendEncodedTextV2PositionValue(out, value)
+}
+
+func appendEncodedTextV2PositionValue(out []byte, value textV2PositionValue) []byte {
+	fields := value.Fields
+	if len(fields) > 1 && !textV2PositionFieldsSorted(fields) {
+		fields = append([]textV2PositionFieldValue(nil), fields...)
+		sort.Slice(fields, func(i, j int) bool { return fields[i].FieldIndex < fields[j].FieldIndex })
+	}
 	out = append(out, textV2PositionValueVersion)
 	out = appendTextUvarint(out, uint64(value.FormatVersion))
 	out = appendTextUvarint(out, value.Ordinal)
@@ -221,44 +244,130 @@ func deleteTextV2PositionEntriesForDocumentAdmitted(table memtable.Table, def Te
 	return count, nil
 }
 
-func addTextV2PositionEntriesForDocument(table memtable.Table, def TextIndexDefinition, ordinal, generation uint64, analysis textAnalyzedDocument) (int, uint64, error) {
-	if table == nil || !def.StorePositions {
-		return 0, 0, nil
+type encodedTextV2PositionEntry struct {
+	keyOff uint32
+	keyLen uint32
+	valOff uint32
+	valLen uint32
+}
+
+type encodedTextV2DocumentPositions struct {
+	slab    []byte
+	entries []encodedTextV2PositionEntry
+}
+
+func encodeTextV2PositionEntriesForDocument(def TextIndexDefinition, ordinal, generation uint64, analysis textAnalyzedDocument) (encodedTextV2DocumentPositions, error) {
+	if !def.StorePositions {
+		return encodedTextV2DocumentPositions{}, nil
 	}
 	if ordinal == 0 || generation == 0 {
-		return 0, 0, errMalformedTextStorage("text-v2 position document ordinal/generation cannot be zero")
+		return encodedTextV2DocumentPositions{}, errMalformedTextStorage("text-v2 position document ordinal/generation cannot be zero")
 	}
 	maxFieldTerms := 0
 	totalTermFields := 0
-	for _, field := range analysis.Fields {
-		if len(field.Terms) > maxFieldTerms {
-			maxFieldTerms = len(field.Terms)
-		}
-		totalTermFields += len(field.Terms)
-	}
-	byTerm := make(map[string][]textV2PositionFieldValue, maxFieldTerms)
-	var singleSlab []textV2PositionFieldValue
-	if totalTermFields > 0 {
-		singleSlab = make([]textV2PositionFieldValue, totalTermFields)
-	}
-	slabUsed := 0
-	for _, field := range analysis.Fields {
+	nonEmptyFields := 0
+	singleFieldIdx := -1
+	singleFieldDefIdx := -1
+	fieldIndices := make([]int, len(analysis.Fields))
+	for i, field := range analysis.Fields {
 		fieldIndex := textV2FieldIndex(def, field.Field)
 		if fieldIndex < 0 {
-			return 0, 0, errMalformedTextStorage("text-v2 position field %q missing from definition", field.Field)
+			return encodedTextV2DocumentPositions{}, errMalformedTextStorage("text-v2 position field %q missing from definition", field.Field)
 		}
+		fieldIndices[i] = fieldIndex
+		if len(field.Terms) > 0 {
+			nonEmptyFields++
+			singleFieldIdx = i
+			singleFieldDefIdx = fieldIndex
+			if len(field.Terms) > maxFieldTerms {
+				maxFieldTerms = len(field.Terms)
+			}
+			totalTermFields += len(field.Terms)
+		}
+	}
+	if totalTermFields == 0 {
+		return encodedTextV2DocumentPositions{}, nil
+	}
+
+	if nonEmptyFields == 1 {
+		field := analysis.Fields[singleFieldIdx]
+		terms := make([]string, 0, len(field.Terms))
 		for termName, term := range field.Terms {
 			if term == nil || term.Frequency == 0 {
 				continue
 			}
 			if uint32(len(term.Positions)) != term.Frequency {
-				return 0, 0, errMalformedTextStorage("text-v2 position term %q field %q positions=%d frequency=%d", termName, field.Field, len(term.Positions), term.Frequency)
+				return encodedTextV2DocumentPositions{}, errMalformedTextStorage("text-v2 position term %q field %q positions=%d frequency=%d", termName, field.Field, len(term.Positions), term.Frequency)
+			}
+			if def.StoreOffsets && uint32(len(term.Offsets)) != term.Frequency {
+				return encodedTextV2DocumentPositions{}, errMalformedTextStorage("text-v2 position term %q field %q offsets=%d frequency=%d", termName, field.Field, len(term.Offsets), term.Frequency)
+			}
+			terms = append(terms, termName)
+		}
+		if len(terms) == 0 {
+			return encodedTextV2DocumentPositions{}, nil
+		}
+		sort.Strings(terms)
+		slab := make([]byte, 0, len(terms)*48)
+		entries := make([]encodedTextV2PositionEntry, 0, len(terms))
+		var oneField [1]textV2PositionFieldValue
+		for _, termName := range terms {
+			term := field.Terms[termName]
+			offsets := term.Offsets
+			if !def.StoreOffsets {
+				offsets = nil
+			}
+			oneField[0] = textV2PositionFieldValue{
+				FieldIndex: uint32(singleFieldDefIdx),
+				Frequency:  term.Frequency,
+				Positions:  term.Positions,
+				Offsets:    offsets,
+			}
+			keyOff := len(slab)
+			slab = appendEncodedTextV2PositionKey(slab, ordinal, termName)
+			keyLen := len(slab) - keyOff
+			valOff := len(slab)
+			slab = appendEncodedTextV2PositionValue(slab, textV2PositionValue{
+				FormatVersion: textV2FormatVersion,
+				Ordinal:       ordinal,
+				Generation:    generation,
+				Term:          termName,
+				Fields:        oneField[:],
+			})
+			valLen := len(slab) - valOff
+			if uint64(len(slab)) > math.MaxUint32 {
+				return encodedTextV2DocumentPositions{}, errMalformedTextStorage("text-v2 position slab overflow")
+			}
+			entries = append(entries, encodedTextV2PositionEntry{
+				keyOff: uint32(keyOff),
+				keyLen: uint32(keyLen),
+				valOff: uint32(valOff),
+				valLen: uint32(valLen),
+			})
+		}
+		return encodedTextV2DocumentPositions{slab: slab, entries: entries}, nil
+	}
+
+	byTerm := make(map[string][]textV2PositionFieldValue, maxFieldTerms)
+	singleSlab := make([]textV2PositionFieldValue, totalTermFields)
+	slabUsed := 0
+	for i, field := range analysis.Fields {
+		if len(field.Terms) == 0 {
+			continue
+		}
+		fieldIndex := fieldIndices[i]
+		for termName, term := range field.Terms {
+			if term == nil || term.Frequency == 0 {
+				continue
+			}
+			if uint32(len(term.Positions)) != term.Frequency {
+				return encodedTextV2DocumentPositions{}, errMalformedTextStorage("text-v2 position term %q field %q positions=%d frequency=%d", termName, field.Field, len(term.Positions), term.Frequency)
 			}
 			offsets := term.Offsets
 			if !def.StoreOffsets {
 				offsets = nil
 			} else if uint32(len(offsets)) != term.Frequency {
-				return 0, 0, errMalformedTextStorage("text-v2 position term %q field %q offsets=%d frequency=%d", termName, field.Field, len(offsets), term.Frequency)
+				return encodedTextV2DocumentPositions{}, errMalformedTextStorage("text-v2 position term %q field %q offsets=%d frequency=%d", termName, field.Field, len(offsets), term.Frequency)
 			}
 			fv := textV2PositionFieldValue{
 				FieldIndex: uint32(fieldIndex),
@@ -275,8 +384,110 @@ func addTextV2PositionEntriesForDocument(table memtable.Table, def TextIndexDefi
 			}
 		}
 	}
-	entries, bytesWritten, err := writeTextV2PositionEntriesForDocument(table, ordinal, generation, textValues[[]textV2PositionFieldValue]{legacy: byTerm})
-	return entries, bytesWritten, err
+	if len(byTerm) == 0 {
+		return encodedTextV2DocumentPositions{}, nil
+	}
+	terms := make([]string, 0, len(byTerm))
+	for termName := range byTerm {
+		terms = append(terms, termName)
+	}
+	sort.Strings(terms)
+	slab := make([]byte, 0, len(terms)*48)
+	entries := make([]encodedTextV2PositionEntry, 0, len(terms))
+	for _, termName := range terms {
+		keyOff := len(slab)
+		slab = appendEncodedTextV2PositionKey(slab, ordinal, termName)
+		keyLen := len(slab) - keyOff
+		valOff := len(slab)
+		slab = appendEncodedTextV2PositionValue(slab, textV2PositionValue{
+			FormatVersion: textV2FormatVersion,
+			Ordinal:       ordinal,
+			Generation:    generation,
+			Term:          termName,
+			Fields:        byTerm[termName],
+		})
+		valLen := len(slab) - valOff
+		if uint64(len(slab)) > math.MaxUint32 {
+			return encodedTextV2DocumentPositions{}, errMalformedTextStorage("text-v2 position slab overflow")
+		}
+		entries = append(entries, encodedTextV2PositionEntry{
+			keyOff: uint32(keyOff),
+			keyLen: uint32(keyLen),
+			valOff: uint32(valOff),
+			valLen: uint32(valLen),
+		})
+	}
+	return encodedTextV2DocumentPositions{slab: slab, entries: entries}, nil
+}
+
+func applyEncodedTextV2DocumentPositions(table memtable.Table, docs []encodedTextV2DocumentPositions) (int, uint64, error) {
+	if table == nil || len(docs) == 0 {
+		return 0, 0, nil
+	}
+	totalEntries := 0
+	for i := range docs {
+		totalEntries += len(docs[i].entries)
+	}
+	if totalEntries == 0 {
+		return 0, 0, nil
+	}
+	var bytesWritten uint64
+	if appender, ok := table.(interface {
+		ApplyStealEntryFunc(count int, emit func(i int) (key, value []byte, ptr page.ValuePtr, flags byte, err error)) error
+	}); ok {
+		docIdx := 0
+		entryIdx := 0
+		for docIdx < len(docs) && len(docs[docIdx].entries) == 0 {
+			docIdx++
+		}
+		err := appender.ApplyStealEntryFunc(totalEntries, func(_ int) ([]byte, []byte, page.ValuePtr, byte, error) {
+			doc := &docs[docIdx]
+			e := doc.entries[entryIdx]
+			kEnd := e.keyOff + e.keyLen
+			vEnd := e.valOff + e.valLen
+			key := doc.slab[e.keyOff:kEnd:kEnd]
+			val := doc.slab[e.valOff:vEnd:vEnd]
+			bytesWritten += uint64(e.keyLen) + uint64(e.valLen)
+			entryIdx++
+			if entryIdx >= len(doc.entries) {
+				entryIdx = 0
+				docIdx++
+				for docIdx < len(docs) && len(docs[docIdx].entries) == 0 {
+					docIdx++
+				}
+			}
+			return key, val, page.ValuePtr{}, node.FlagInline, nil
+		})
+		if err != nil {
+			return 0, 0, err
+		}
+		return totalEntries, bytesWritten, nil
+	}
+	for i := range docs {
+		slab := docs[i].slab
+		for _, e := range docs[i].entries {
+			kEnd := e.keyOff + e.keyLen
+			vEnd := e.valOff + e.valLen
+			table.SetSteal(slab[e.keyOff:kEnd:kEnd], slab[e.valOff:vEnd:vEnd])
+			bytesWritten += uint64(e.keyLen) + uint64(e.valLen)
+		}
+	}
+	return totalEntries, bytesWritten, nil
+}
+
+func addTextV2PositionEntriesForDocument(table memtable.Table, def TextIndexDefinition, ordinal, generation uint64, analysis textAnalyzedDocument) (int, uint64, error) {
+	if table == nil || !def.StorePositions {
+		return 0, 0, nil
+	}
+	encoded, err := encodeTextV2PositionEntriesForDocument(def, ordinal, generation, analysis)
+	if err != nil {
+		return 0, 0, err
+	}
+	if len(encoded.entries) == 0 {
+		return 0, 0, nil
+	}
+	docs := [1]encodedTextV2DocumentPositions{encoded}
+	return applyEncodedTextV2DocumentPositions(table, docs[:])
 }
 
 func addTextV2PositionEntriesForState(table memtable.Table, def TextIndexDefinition, ordinal, generation uint64, state textDocumentStateValue, admission ...func(uint64) error) (int, uint64, error) {

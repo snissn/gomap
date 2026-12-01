@@ -128,6 +128,29 @@ func newTextTermAccumulator(storePositions, storeOffsets bool) textTermAccumulat
 	return acc
 }
 
+func newTextTermAccumulatorSized(storePositions, storeOffsets bool, estTerms int) textTermAccumulator {
+	if estTerms <= textTermAccumulatorInlineTerms {
+		return newTextTermAccumulator(storePositions, storeOffsets)
+	}
+	if estTerms > 512 {
+		estTerms = 512
+	}
+	acc := textTermAccumulator{
+		storePositions: storePositions,
+		storeOffsets:   storeOffsets,
+		terms:          make([]textAnalyzedTerm, 0, estTerms),
+		lookup:         make(map[string]int, estTerms),
+	}
+	if storePositions {
+		slabCap := estTerms
+		if slabCap < 64 {
+			slabCap = 64
+		}
+		acc.posSlab = make([]uint32, slabCap)
+	}
+	return acc
+}
+
 func (a *textTermAccumulator) allocSinglePosition(pos uint32) []uint32 {
 	if len(a.posSlab) == 0 {
 		if a.posSlab == nil {
@@ -789,7 +812,7 @@ func textJSONParserStringBytes(raw []byte, scratch *[]byte) ([]byte, error) {
 }
 
 func analyzeTextIndexField(def TextIndexDefinition, fieldName, text string) (textAnalyzedField, bool, error) {
-	acc := newTextTermAccumulator(def.StorePositions, def.StoreOffsets)
+	acc := newTextTermAccumulatorSized(def.StorePositions, def.StoreOffsets, len(text)/16)
 	if err := analyzeTextToTermAccumulator(def.Analyzer, def.AnalyzerOptions, text, &acc); err != nil {
 		return textAnalyzedField{}, false, err
 	}
