@@ -152,15 +152,19 @@ func TestEncodeTemplateV1DocumentJSONStreamParity(t *testing.T) {
 		},
 		{
 			name: "duplicate_key_overwrites_nested_object_with_invalid_field_name",
-			raw:  []byte(`{"a":{"bad.key":1},"a":1}`),
+			raw:  []byte(`{"a":{"bad\u0000key":1},"a":1}`),
 		},
 		{
 			name: "duplicate_key_overwrites_nested_array_object_with_invalid_field_name",
-			raw:  []byte(`{"a":[{"bad.key":1}],"a":1}`),
+			raw:  []byte(`{"a":[{"bad\u0000key":1}],"a":1}`),
 		},
 		{
 			name: "duplicate_key_overwrites_deep_nested_object_with_invalid_field_name",
-			raw:  []byte(`{"a":{"x":{"bad.key":1}},"\u0061":1}`),
+			raw:  []byte(`{"a":{"x":{"bad\u0000key":1}},"\u0061":1}`),
+		},
+		{
+			name: "dot_and_timestamp_keys",
+			raw:  []byte(`{"a.b":1,"a\u002eb2":2,"2024-11-21T16:31:48.241Z":"ts","nested":{"k.1":true,"k.2":false,"k.3":null,"k.4":"v"}}`),
 		},
 		{
 			name: "nested_arrays_and_objects",
@@ -249,13 +253,11 @@ func TestEncodeTemplateV1DocumentJSONStreamMalformed(t *testing.T) {
 		{name: "bad_null", raw: []byte(`{"a":nul}`)},
 		{name: "upper_true", raw: []byte(`{"a":True}`)},
 		{name: "empty_field_name", raw: []byte(`{"":1}`)},
-		{name: "dot_in_field_name", raw: []byte(`{"a.b":1}`)},
-		{name: "escaped_dot_in_field_name", raw: []byte(`{"a\u002eb":1}`)},
 		{name: "nul_in_field_name", raw: []byte(`{"a\u0000b":1}`)},
 		{name: "non_ascii_key_followed_by_invalid_value_escape", raw: []byte(`{"é":"\q"}`)},
 		{name: "non_ascii_key_followed_by_invalid_key_escape", raw: []byte(`{"é":1,"\q":2}`)},
-		{name: "duplicate_key_winner_has_invalid_nested_field_name", raw: []byte(`{"a":1,"a":{"bad.key":1}}`)},
-		{name: "duplicate_key_winner_has_invalid_nested_array_field_name", raw: []byte(`{"a":1,"a":[{"bad.key":1}]}`)},
+		{name: "duplicate_key_winner_has_invalid_nested_field_name", raw: []byte(`{"a":1,"a":{"bad\u0000key":1}}`)},
+		{name: "duplicate_key_winner_has_invalid_nested_array_field_name", raw: []byte(`{"a":1,"a":[{"bad\u0000key":1}]}`)},
 		{name: "deep_nesting", raw: []byte(deepNesting)},
 	}
 
@@ -406,7 +408,7 @@ func TestTemplateV1EncoderEncodeDocumentJSON(t *testing.T) {
 	}
 
 	// 6b. Duplicate key overwriting invalid nested field name on learned root still emits TD1D.
-	dupInvalidNestedRaw := []byte(`{"did":"did:plc:x","time_us":1,"kind":"commit","commit":{"bad.key":1},"commit":"scalar_wins"}`)
+	dupInvalidNestedRaw := []byte(`{"did":"did:plc:x","time_us":1,"kind":"commit","commit":{"bad\u0000key":1},"commit":"scalar_wins"}`)
 	got5b, err := streamEnc.EncodeDocumentJSON(dupInvalidNestedRaw)
 	if err != nil {
 		t.Fatalf("stream EncodeDocumentJSON dup invalid nested: %v", err)

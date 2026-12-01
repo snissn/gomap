@@ -34,22 +34,23 @@ const (
 	deterministicTemplateV1RecordMagic  = "TD1T"
 	// Match the maintained collections encoder, including its original magic-prefixed
 	// iota block. These values are not a separate wire-only template grammar.
-	deterministicTemplateV1KindNull       = byte(4)
-	deterministicTemplateV1KindFalse      = byte(5)
-	deterministicTemplateV1KindTrue       = byte(6)
-	deterministicTemplateV1KindFloat64    = byte(7)
-	deterministicTemplateV1KindString     = byte(8)
-	deterministicTemplateV1KindObject     = byte(9)
-	deterministicTemplateV1KindArray      = byte(10)
-	deterministicTemplateV1KindJSONNumber = byte(11)
-	deterministicTemplateV1MaxArray       = 1 << 20
-	deterministicTemplateV1MaxTemplates   = 1 << 16
-	deterministicTemplateV1MaxDepth       = 64
-	minDeterministicIndexDefinitionLen    = 6
-	minDeterministicVectorDefinitionLen   = 7
-	maxDeterministicCollectionMetaVersion = 7
-	maxDeterministicCollectionIndexes     = 1 << 16
-	maxDeterministicUint32                = uint64(^uint32(0))
+	deterministicTemplateV1KindNull          = byte(4)
+	deterministicTemplateV1KindFalse         = byte(5)
+	deterministicTemplateV1KindTrue          = byte(6)
+	deterministicTemplateV1KindFloat64       = byte(7)
+	deterministicTemplateV1KindString        = byte(8)
+	deterministicTemplateV1KindObject        = byte(9)
+	deterministicTemplateV1KindArray         = byte(10)
+	deterministicTemplateV1KindJSONNumber    = byte(11)
+	deterministicTemplateV1KindSlottedObject = byte(12)
+	deterministicTemplateV1MaxArray          = 1 << 20
+	deterministicTemplateV1MaxTemplates      = 1 << 16
+	deterministicTemplateV1MaxDepth          = 64
+	minDeterministicIndexDefinitionLen       = 6
+	minDeterministicVectorDefinitionLen      = 7
+	maxDeterministicCollectionMetaVersion    = 7
+	maxDeterministicCollectionIndexes        = 1 << 16
+	maxDeterministicUint32                   = uint64(^uint32(0))
 )
 
 var (
@@ -818,7 +819,7 @@ func deterministicTemplateRecordFieldCount(raw []byte) (int, error) {
 		}
 		field := raw[pos : pos+int(fieldLen)]
 		pos += int(fieldLen)
-		if len(field) == 0 || bytes.IndexAny(field, "\x00.") >= 0 {
+		if len(field) == 0 || bytes.IndexByte(field, 0) >= 0 {
 			return 0, protocolError(ErrInvalidCommand, "invalid template-v1 field %q", field)
 		}
 		if !utf8.Valid(field) {
@@ -897,6 +898,82 @@ func skipDeterministicTemplateValue(raw []byte, pos *int, templates deterministi
 			if err := skipDeterministicTemplateValue(raw, pos, templates, depth+1, allowUnresolved); err != nil {
 				return err
 			}
+		}
+		return nil
+	case deterministicTemplateV1KindSlottedObject:
+		var id [sha256.Size]byte
+		if len(raw)-*pos < len(id) {
+			return protocolError(ErrMalformedFrame, "malformed template-v1 slotted object")
+		}
+		copy(id[:], raw[*pos:*pos+len(id)])
+		*pos += len(id)
+		meta, err := readDeterministicTemplateUvarint(raw, pos, "template slotted object meta")
+		if err != nil {
+			return err
+		}
+		wide := (meta & 1) != 0
+		bodyLen := meta >> 1
+		if bodyLen > uint64(len(raw)-*pos) {
+			return protocolError(ErrMalformedFrame, "malformed template-v1 slotted object length")
+		}
+		bodyStart := *pos
+		bodyEnd := bodyStart + int(bodyLen)
+		*pos = bodyEnd
+		fieldCount, ok := templates.lookup(id)
+		if !ok {
+			if allowUnresolved {
+				return nil
+			}
+			return protocolError(ErrInvalidCommand, "template-v1 slotted object template id is not included")
+		}
+		if fieldCount < 1 {
+			return protocolError(ErrMalformedFrame, "malformed template-v1 slotted object")
+		}
+		offsetWidth := 2
+		if wide {
+			offsetWidth = 4
+		}
+		tableLen := (fieldCount - 1) * offsetWidth
+		if tableLen > int(bodyLen) {
+			return protocolError(ErrMalformedFrame, "malformed template-v1 slotted object offset table")
+		}
+		table := raw[bodyStart : bodyStart+tableLen]
+		fieldValues := raw[bodyStart+tableLen : bodyEnd]
+		prev := 0
+		for i := 0; i < fieldCount-1; i++ {
+			var cur int
+			if !wide {
+				cur = int(binary.LittleEndian.Uint16(table[i*2 : i*2+2]))
+			} else {
+				cur = int(binary.LittleEndian.Uint32(table[i*4 : i*4+4]))
+			}
+			if cur < prev || cur > len(fieldValues) {
+				return protocolError(ErrMalformedFrame, "malformed template-v1 slotted object offset table")
+			}
+			prev = cur
+		}
+		subPos := 0
+		for i := 0; i < fieldCount; i++ {
+			if i > 0 {
+				var expected int
+				if !wide {
+					expected = int(binary.LittleEndian.Uint16(table[(i-1)*2 : i*2]))
+				} else {
+					expected = int(binary.LittleEndian.Uint32(table[(i-1)*4 : i*4]))
+				}
+				if subPos != expected {
+					return protocolError(ErrMalformedFrame, "malformed template-v1 slotted object offset table")
+				}
+			}
+			if err := skipDeterministicTemplateValue(fieldValues, &subPos, templates, depth+1, allowUnresolved); err != nil {
+				if allowUnresolved && err == errDeterministicTemplateUnresolved {
+					return nil
+				}
+				return err
+			}
+		}
+		if subPos != len(fieldValues) {
+			return protocolError(ErrMalformedFrame, "trailing template-v1 slotted object values")
 		}
 		return nil
 	default:

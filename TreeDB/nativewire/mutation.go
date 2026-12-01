@@ -202,7 +202,7 @@ func validateTemplateRecord(raw []byte) error {
 		}
 		field := string(raw[pos : pos+int(fieldLen)])
 		pos += int(fieldLen)
-		if field == "" || strings.ContainsAny(field, "\x00.") {
+		if field == "" || strings.IndexByte(field, 0) >= 0 {
 			return protocolError(iwire.ErrInvalidCommand, "invalid template-v1 field %q", field)
 		}
 		if i > 0 && previous >= field {

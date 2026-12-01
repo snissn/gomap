@@ -1144,6 +1144,58 @@ func TestMutationTemplateRecordsSectionFeedsTemplateV1Insert(t *testing.T) {
 	}
 }
 
+func TestMutationTemplateRecordsAllowsDotKeysAndSlottedNestedObjects(t *testing.T) {
+	client, mgr, _ := serveCollectionPipe(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := client.Hello(ctx); err != nil {
+		t.Fatalf("Hello: %v", err)
+	}
+	if _, err := client.CreateCollection(ctx, collections.CollectionMeta{
+		Name: "dot_slotted",
+		Options: collections.CollectionOptions{
+			DocumentFormat: collections.DocumentFormatTemplateV1,
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	doc1, err := collections.EncodeTemplateV1DocumentJSON([]byte(`{"a.b":1,"obj":{"a":1,"b":2,"c":3,"d":4}}`))
+	if err != nil {
+		t.Fatalf("encode doc1: %v", err)
+	}
+	templateRecords, stored1 := splitTemplateInputEnvelopeForTest(t, doc1)
+
+	guard, err := client.replicatedMutationGuard(ctx, "insert_batch_dot_slotted")
+	if err != nil {
+		t.Fatalf("mutation guard: %v", err)
+	}
+	req := append(guard,
+		collectionNameRef("dot_slotted"),
+		documentFormatSection(collections.DocumentFormatTemplateV1),
+		iwire.Section{ID: iwire.SectionDocumentIDs, Bytes: iwire.AppendByteVector(nil, []byte("d1"))},
+		iwire.Section{ID: iwire.SectionDocuments, Bytes: iwire.AppendByteVector(nil, stored1)},
+		iwire.Section{ID: iwire.SectionTemplateRecords, Bytes: iwire.AppendByteVector(nil, templateRecords...)},
+	)
+	if _, err := client.commandSections(ctx, iwire.CommandInsertBatch, req...); err != nil {
+		t.Fatalf("InsertBatch dot+slotted: %v", err)
+	}
+	col, err := mgr.OpenCollection("dot_slotted")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	got, err := col.Get([]byte("d1"))
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	gotJSON, err := col.StoredDocumentJSON(got)
+	if err != nil {
+		t.Fatalf("StoredDocumentJSON: %v", err)
+	}
+	if !bytes.Contains(gotJSON, []byte(`"a.b":1`)) {
+		t.Fatalf("unexpected materialized JSON: %s", string(gotJSON))
+	}
+}
+
 func TestMutationInvalidBSONRejectedBeforeTrustedInsert(t *testing.T) {
 	client, mgr, _ := serveCollectionPipe(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)

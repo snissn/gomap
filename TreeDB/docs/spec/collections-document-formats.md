@@ -68,9 +68,12 @@ repeat field_count:
   bytes   field_name
 ```
 
-Field names are sorted lexicographically and must be unique. Empty field names,
-NUL bytes, and `.` are rejected. The `.` byte is reserved because collection
-index paths use dot-separated segments.
+Field names are sorted lexicographically and must be unique. Arbitrary
+non-empty, non-NUL UTF-8 field names (including literal `.` characters such as
+ISO timestamps) are allowed; only empty field names and NUL (`0x00`) bytes are
+rejected. Path extractors (`RowFieldProjector` and template-v1 path helpers)
+support backslash-escaped segments (`\.` for literal `.` and `\\` for literal
+`\`) when addressing keys containing `.` or `\`.
 
 The template hash is:
 
@@ -87,27 +90,68 @@ Nested objects get their own template records.
 ### 2.3 Stored document bytes
 
 The primary collection root stores compact template-v1 document bytes beginning
-with `TD1D`:
+with `TD1D`.
+
+For root objects with fewer than 4 fields (and legacy unslotted documents), the
+root is encoded directly without a slot table:
 
 ```text
 bytes  "TD1D"
-uvarint root_numeric_template_id
+uvarint root_numeric_template_id   # always >= 1
 repeat fields in root template order:
   value
 ```
 
+For root objects with 4 or more fields, the root is encoded in slotted form
+using a leading `0x00` sentinel byte (unambiguous because valid numeric
+template IDs are always `>= 1`):
+
+```text
+bytes   "TD1D"
+byte    0x00
+uvarint root_numeric_template_id   # always >= 1
+uvarint meta                       # (body_len << 1) | wide_flag
+bytes   offsets[(field_count-1) * offset_width]
+bytes   field_values               # concatenated values in root template order
+```
+
+where `body_len = len(offsets) + len(field_values)`, `wide_flag = 0` uses
+little-endian `uint16` offsets (`offset_width = 2`) when
+`len(field_values) <= 65535`, and `wide_flag = 1` uses little-endian `uint32`
+offsets (`offset_width = 4`) when `len(field_values) > 65535`. Each entry
+`offsets[i-1]` (`1 <= i < field_count`) gives the byte offset of field `i`
+relative to the start of `field_values` (field `0` starts at offset `0`).
+
 Values are encoded with a one-byte kind followed by kind-specific payload:
 
-- null
-- false
-- true
-- float64
-- string
-- object
-- array
+- `4`: null
+- `5`: false
+- `6`: true
+- `7`: float64
+- `8`: string
+- `9`: object (unslotted; used when nested `field_count < 4`)
+- `10`: array
+- `11`: json_number
+- `12`: slotted_object (used when nested `field_count >= 4`)
 
-Object values store a nested numeric template ID followed by values in that
-nested template's field order.
+Unslotted object values (`kind = 9`) store a nested template reference
+(numeric template ID in `TD1D`, 32-byte template hash in `TD1H`) followed by
+values in that nested template's field order.
+
+Slotted object values (`kind = 12`) store:
+
+```text
+byte    12
+ref     nested_template_ref        # uvarint ID in TD1D, 32-byte hash in TD1H
+uvarint meta                       # (body_len << 1) | wide_flag
+bytes   offsets[(field_count-1) * offset_width]
+bytes   field_values
+```
+
+Readers support both unslotted and slotted roots and nested objects. Because
+`meta` encodes `body_len`, projectors can jump to projected fields in
+`O(k_projected)` and skip unneeded nested slotted objects in `O(1)` without
+looking up their templates or scanning child values.
 
 `Collection.Get` currently returns these stored `TD1D` bytes for template-v1
 collections. It does not reconstruct caller JSON.
