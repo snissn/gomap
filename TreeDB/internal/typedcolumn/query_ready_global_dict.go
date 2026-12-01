@@ -111,7 +111,7 @@ func (c *partDictCursor) localCode(idx int) int32 {
 }
 
 func (c *partDictCursor) memoryBytes() int64 {
-	return int64(len(c.buf)) + int64(len(c.offs))*4 + int64(len(c.codes))*4
+	return int64(cap(c.buf)) + int64(cap(c.offs))*4 + int64(cap(c.codes))*4
 }
 
 type partDictCursorSorter struct {
@@ -293,6 +293,15 @@ func extractPartDictCursorFromDictionaryBytes(dictionaryBytes []byte, encoding E
 		if maxCode >= 0 && maxCode+1 > int64(entries)*4+256 {
 			return partDictCursor{}, false, errQueryReadyGlobalDictSkipSparse
 		}
+		if !dense && maxCode >= 0 {
+			seen := make([]bool, maxCode+1)
+			for _, code := range codes {
+				if seen[code] {
+					return partDictCursor{}, false, fmt.Errorf("typedcolumn: duplicate dictionary code %d in %s", code, target)
+				}
+				seen[code] = true
+			}
+		}
 		colEnd := dec.offset
 		var buf []byte
 		if copyOut {
@@ -375,12 +384,12 @@ type mergedGlobalDictColumn struct {
 func (m *mergedGlobalDictColumn) memoryBytes() int64 {
 	var total int64
 	for _, s := range m.workerStrings {
-		total += int64(len(s))
+		total += int64(cap(s))
 	}
 	for _, e := range m.workerEnds {
-		total += int64(len(e)) * 4
+		total += int64(cap(e)) * 4
 	}
-	total += int64(len(m.partOffs))*4 + int64(len(m.partRemaps))*4
+	total += int64(cap(m.partOffs))*4 + int64(cap(m.partRemaps))*4
 	return total
 }
 
@@ -497,10 +506,21 @@ func mergeGlobalDictColumnFromCursors(colName string, cursors []partDictCursor, 
 			return
 		}
 
-		// Estimate initial capacities conservatively to avoid repeated slice growth.
-		estUnique := min(activeEntries, max(64, activeEntries/2))
+		// Estimate initial capacities conservatively from actual raw string bytes
+		// so repeated short strings never over-allocate backing arrays.
+		var activeBufBytes int
+		for _, p := range activeParts {
+			activeBufBytes += len(cursors[p].buf)
+		}
+		activeRawStringBytes := activeBufBytes - 4*activeEntries
+		if activeRawStringBytes < 0 {
+			activeRawStringBytes = 0
+		}
+		denom := max(2, m)
+		estUnique := min(activeEntries, max(64, activeEntries/denom))
+		estStringBytes := min(activeRawStringBytes, max(256, activeRawStringBytes/denom), 4<<20)
 		endsBuf := make([]uint32, 0, estUnique)
-		stringsBuf := make([]byte, 0, min(estUnique*24, 16<<20))
+		stringsBuf := make([]byte, 0, estStringBytes)
 
 		// Power-of-2 tournament loser tree over m active part cursors.
 		k := 1
@@ -999,6 +1019,64 @@ func streamQueryReadyGlobalDictSection(rw queryReadyStreamReadWriterAt, gdBaseOf
 	}
 	sort.Strings(colNames)
 
+	// Dense dictionaries always have maxCode == entries-1 and can never be
+	// sparse. If any part uses raw dictionary encoding (Encoding == 0), pre-check
+	// sparse-skip decisions so payloadStart matches buildQueryReadyGlobalDictSection
+	// byte-for-byte even when some columns are skipped.
+	hasRawDict := false
+	for i := range parts {
+		if parts[i].hasDictSec && parts[i].dictSec.Encoding == 0 && parts[i].dictSec.Length > 0 {
+			hasRawDict = true
+			break
+		}
+	}
+	if hasRawDict {
+		sparseCols := make(map[string]bool)
+		var compScratch, decompScratch []byte
+		for p := range parts {
+			meta := parts[p]
+			if !meta.hasDictSec || meta.dictSec.Encoding != 0 || meta.dictSec.Length == 0 {
+				continue
+			}
+			secLen := meta.dictSec.Length
+			if cap(compScratch) < secLen {
+				compScratch = make([]byte, secLen)
+			}
+			compBuf := compScratch[:secLen]
+			if err := readFullAt(rw, compBuf, int64(meta.imageOffset)+int64(meta.dictSec.Offset)); err != nil {
+				return 0, 0, 0, fmt.Errorf("typedcolumn: global dict part %d sparse precheck: %w", p, err)
+			}
+			dictBytes, nextDecomp, err := decodeDictionarySectionPayloadInto(meta.dictSec, compBuf, decompScratch)
+			decompScratch = nextDecomp
+			if err != nil {
+				return 0, 0, 0, fmt.Errorf("typedcolumn: global dict part %d sparse precheck: %w", p, err)
+			}
+			for _, colName := range colNames {
+				if sparseCols[colName] {
+					continue
+				}
+				_, _, cerr := extractPartDictCursorFromDictionaryBytes(dictBytes, meta.dictSec.Encoding, colName, false)
+				if errors.Is(cerr, errQueryReadyGlobalDictSkipSparse) {
+					sparseCols[colName] = true
+				} else if cerr != nil {
+					return 0, 0, 0, fmt.Errorf("typedcolumn: global dict part %d decode %s: %w", p, colName, cerr)
+				}
+			}
+		}
+		if len(sparseCols) > 0 {
+			retained := colNames[:0]
+			for _, name := range colNames {
+				if !sparseCols[name] {
+					retained = append(retained, name)
+				}
+			}
+			colNames = retained
+			if len(colNames) == 0 {
+				return 0, 0, 0, nil
+			}
+		}
+	}
+
 	maxDirBytes := 0
 	for _, name := range colNames {
 		maxDirBytes += 4 + len(name) + 4 + 4 + 8 + 8 + 8 + 8 + 8 + 4
@@ -1365,6 +1443,24 @@ func parseQueryReadyGlobalDictSection(data []byte, expectedParts int) (map[strin
 		strEndsOff, strEndsLen := int(strEndsOffU64), int(strEndsLenU64)
 		partOffsOff, partOffsLen := int(partOffsOffU64), int(partOffsLenU64)
 		remapsOff, remapsLen := int(remapsOffU64), int(remapsLenU64)
+		colStrings := data[stringsOff : stringsOff+stringsLen]
+		colStrEndOffs := data[strEndsOff : strEndsOff+strEndsLen]
+		if lexSorted && numValuesU64 > 0 {
+			prevEnd := uint32(0)
+			var prevSlice []byte
+			for j := 0; j < int(numValuesU64); j++ {
+				end := binary.LittleEndian.Uint32(colStrEndOffs[j*4 : j*4+4])
+				if end < prevEnd || int(end) > stringsLen {
+					return nil, fmt.Errorf("typedcolumn: global dict %s invalid string end offset %d at index %d", name, end, j)
+				}
+				curSlice := colStrings[prevEnd:end]
+				if j > 0 && bytes.Compare(prevSlice, curSlice) >= 0 {
+					return nil, fmt.Errorf("typedcolumn: global dict %s not strictly lex-sorted at index %d", name, j)
+				}
+				prevSlice = curSlice
+				prevEnd = end
+			}
+		}
 		out[name] = queryReadyPersistedGlobalDictView{
 			name:        name,
 			emptyGlobal: emptyGlobal,

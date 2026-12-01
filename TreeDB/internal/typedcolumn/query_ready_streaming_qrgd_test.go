@@ -8,7 +8,9 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"testing"
+	"time"
 )
 
 func buildTestStringDictPart(t *testing.T, partID uint64, nullable bool, values []string, codes []int64, compress Compression) ColumnPartImage {
@@ -356,18 +358,47 @@ func TestQueryReadyStreamingFilePeakEstimateCoversHighCardinalityHeapDelta(t *te
 	runtime.GC()
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
+	var peakHeapAlloc uint64 = before.HeapAlloc
+	var stopOnce sync.Once
+	stopCh := make(chan struct{})
+	var sampleWG sync.WaitGroup
+	if !queryReadyTestRaceEnabled {
+		sampleWG.Add(1)
+		go func() {
+			defer sampleWG.Done()
+			ticker := time.NewTicker(2 * time.Millisecond)
+			defer ticker.Stop()
+			var sample runtime.MemStats
+			for {
+				select {
+				case <-stopCh:
+					return
+				case <-ticker.C:
+					runtime.ReadMemStats(&sample)
+					if sample.HeapAlloc > peakHeapAlloc {
+						peakHeapAlloc = sample.HeapAlloc
+					}
+				}
+			}
+		}()
+	}
 	streamRes, err := plan.EmitToReadWriterAt(f, func(i int) (QueryReadyBasePartInput, error) { return parts[i], nil })
+	stopOnce.Do(func() { close(stopCh) })
+	sampleWG.Wait()
 	runtime.ReadMemStats(&after)
+	if after.HeapAlloc > peakHeapAlloc {
+		peakHeapAlloc = after.HeapAlloc
+	}
 	if err != nil {
 		t.Fatalf("EmitToReadWriterAt: %v", err)
 	}
 	if streamRes.Stats.PeakEncodedBufferBytes > filePeakEst {
 		t.Fatalf("PeakEncodedBufferBytes=%d exceeds EstimatedStreamingFilePeakBytes=%d", streamRes.Stats.PeakEncodedBufferBytes, filePeakEst)
 	}
-	if !queryReadyTestRaceEnabled && after.HeapAlloc > before.HeapAlloc {
-		delta := int64(after.HeapAlloc - before.HeapAlloc)
+	if !queryReadyTestRaceEnabled && peakHeapAlloc > before.HeapAlloc {
+		delta := int64(peakHeapAlloc - before.HeapAlloc)
 		if delta > filePeakEst {
-			t.Fatalf("actual heap delta=%d exceeds EstimatedStreamingFilePeakBytes=%d", delta, filePeakEst)
+			t.Fatalf("in-flight peak heap delta=%d exceeds EstimatedStreamingFilePeakBytes=%d", delta, filePeakEst)
 		}
 	}
 }
@@ -415,5 +446,168 @@ func TestQueryReadyStreamingPlanTenMillionScaleAdmitsUnderDefaultOneGiB(t *testi
 				t.Fatalf("%s EstimatedStreamingFilePeakBytes=%d exceeds default 1 GiB (%d)", tc.name, peak, defaultOneGiB)
 			}
 		})
+	}
+}
+
+func TestQueryReadyGlobalDictRejectsOutOfOrderLexSortedAndDuplicateRawCodes(t *testing.T) {
+	// 1. Out-of-order entries in a lex_sorted-flagged QRGD section must fail closed at open.
+	part := buildTestStringDictPart(t, 1, false, []string{"aa", "bb", "cc", "dd", "ee"}, []int64{0, 1, 2, 3, 4}, CompressionNone)
+	qrgd, err := buildQueryReadyGlobalDictSection([]ColumnPartImage{part})
+	if err != nil {
+		t.Fatalf("buildQueryReadyGlobalDictSection: %v", err)
+	}
+	mutated := append([]byte(nil), qrgd...)
+	// Swap "dd" and "ee" in the strings table so entries become aa, bb, cc, ee, dd.
+	idxDD := bytes.Index(mutated, []byte("ddee"))
+	if idxDD < 0 {
+		t.Fatalf("expected contiguous ddee in QRGD strings table")
+	}
+	copy(mutated[idxDD:idxDD+4], []byte("eedd"))
+	if _, err := parseQueryReadyGlobalDictSection(mutated, 1); err == nil {
+		t.Fatalf("expected out-of-order lex_sorted QRGD section to fail closed")
+	}
+
+	// 2. Duplicate raw dictionary codes in a raw (Encoding == 0) dictionary section must be rejected.
+	var enc columnPartImageEncoder
+	enc.u32(1)   // 1 column
+	enc.str("s") // column name
+	enc.u32(2)   // 2 entries
+	enc.i64(7)   // code 7 -> "alpha"
+	enc.str("alpha")
+	enc.i64(7) // duplicate code 7 -> "beta"
+	enc.str("beta")
+	if _, _, err := extractPartDictCursorFromDictionaryBytes(enc.bytes(), 0, "s", true); err == nil {
+		t.Fatalf("expected duplicate raw dictionary code to be rejected")
+	}
+}
+
+func TestQueryReadyStreamingSparseSkippedColumnByteParity(t *testing.T) {
+	opts := Options{
+		SchemaVersion: 1,
+		SchemaMode:    ColumnSchemaFixed,
+		Columns: []ColumnDefinition{
+			{Name: "id", Type: ColumnTypeInt64, Encoding: EncodingRawInt64, Compression: CompressionNone, CompressionSet: true},
+			{Name: "dense_col", Type: ColumnTypeLowCardinalityCode, Encoding: EncodingLowCardinalityUint32, Compression: CompressionNone, CompressionSet: true, Cardinality: 16},
+			{Name: "sparse_col", Type: ColumnTypeLowCardinalityCode, Encoding: EncodingLowCardinalityUint32, Compression: CompressionNone, CompressionSet: true, Cardinality: 10000},
+		},
+		LogicalPrimaryKey: LogicalPrimaryKey{Columns: []string{"id"}},
+		SortKey:           SortKey{Columns: []SortKeyColumn{{Column: "id"}}},
+		PartPolicy:        ColumnPartPolicy{RowsPerGranule: 64},
+		Compression:       ColumnCompressionPolicy{Default: CompressionNone},
+	}
+	parts := make([]QueryReadyBasePartInput, 2)
+	for p := range parts {
+		part, err := BuildColumnPart(uint64(p+1), opts, Batch{
+			Rows: 2,
+			Columns: map[string][]int64{
+				"id":         {int64(p*10 + 1), int64(p*10 + 2)},
+				"dense_col":  {0, 1},
+				"sparse_col": {0, 5000}, // maxCode+1 = 5001 > 2*4 + 256 -> sparse skipped
+			},
+		})
+		if err != nil {
+			t.Fatalf("BuildColumnPart(%d): %v", p, err)
+		}
+		img, err := BuildColumnPartImage(part, ColumnPartImageOptions{
+			Dictionaries: map[string]map[string]int64{
+				"dense_col":  {fmt.Sprintf("d%d-a", p): 0, fmt.Sprintf("d%d-b", p): 1},
+				"sparse_col": {"s-zero": 0, "s-huge": 5000},
+			},
+			LayoutLogicalTypes: map[string]string{"id": "int64", "dense_col": "string", "sparse_col": "string"},
+		})
+		if err != nil {
+			t.Fatalf("BuildColumnPartImage(%d): %v", p, err)
+		}
+		parts[p] = QueryReadyBasePartInput{SourceGeneration: uint64(p + 1), Image: img}
+	}
+	id := QueryReadyBaseIdentity{Generation: 2, SchemaHash: sha256.Sum256([]byte("sparse-parity"))}
+	planner, err := NewQueryReadyBaseStreamingPlanner(id, len(parts))
+	if err != nil {
+		t.Fatalf("NewQueryReadyBaseStreamingPlanner: %v", err)
+	}
+	for _, pt := range parts {
+		if err := planner.Add(pt); err != nil {
+			t.Fatalf("Add: %v", err)
+		}
+	}
+	plan, err := planner.Finish()
+	if err != nil {
+		t.Fatalf("Finish: %v", err)
+	}
+	load := func(i int) (QueryReadyBasePartInput, error) { return parts[i], nil }
+	memRes, err := plan.Emit(load)
+	if err != nil {
+		t.Fatalf("Emit: %v", err)
+	}
+	tmpPath := filepath.Join(t.TempDir(), "sparse_parity.qrbg")
+	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
+	if err != nil {
+		t.Fatalf("open temp file: %v", err)
+	}
+	_, err = plan.EmitToReadWriterAt(f, load)
+	if err != nil {
+		_ = f.Close()
+		t.Fatalf("EmitToReadWriterAt: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("close temp file: %v", err)
+	}
+	diskBytes, err := os.ReadFile(tmpPath)
+	if err != nil {
+		t.Fatalf("read streamed file: %v", err)
+	}
+	if !bytes.Equal(diskBytes, memRes.Bytes) {
+		t.Fatalf("sparse-skipped streamed QRBG (%d bytes) differs from buffered Emit (%d bytes)", len(diskBytes), len(memRes.Bytes))
+	}
+}
+
+func TestQueryReadyStreamingRepeatedShortStringsWorkspaceBound(t *testing.T) {
+	const (
+		numParts = 64
+		numVals  = 4096
+	)
+	// Build 4096 distinct 2-byte strings repeated identically across all 64 parts.
+	sharedVals := make([]string, numVals)
+	sharedCodes := make([]int64, numVals)
+	for i := 0; i < numVals; i++ {
+		sharedVals[i] = string([]byte{byte(33 + (i / 90)), byte(33 + (i % 90))})
+		sharedCodes[i] = int64(i)
+	}
+	parts := make([]QueryReadyBasePartInput, numParts)
+	for p := 0; p < numParts; p++ {
+		img := buildTestStringDictPart(t, uint64(p+1), false, sharedVals, sharedCodes, CompressionNone)
+		parts[p] = QueryReadyBasePartInput{SourceGeneration: uint64(p + 1), Image: img}
+	}
+	id := QueryReadyBaseIdentity{Generation: numParts, SchemaHash: sha256.Sum256([]byte("short-repeated"))}
+	planner, err := NewQueryReadyBaseStreamingPlanner(id, len(parts))
+	if err != nil {
+		t.Fatalf("NewQueryReadyBaseStreamingPlanner: %v", err)
+	}
+	planner.SetMaxEmitWorkers(1)
+	for _, pt := range parts {
+		if err := planner.Add(pt); err != nil {
+			t.Fatalf("Add: %v", err)
+		}
+	}
+	plan, err := planner.Finish()
+	if err != nil {
+		t.Fatalf("Finish: %v", err)
+	}
+	filePeakEst, err := plan.EstimatedStreamingFilePeakBytes()
+	if err != nil {
+		t.Fatalf("EstimatedStreamingFilePeakBytes: %v", err)
+	}
+	tmpPath := filepath.Join(t.TempDir(), "short_repeated.qrbg")
+	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
+	if err != nil {
+		t.Fatalf("open temp file: %v", err)
+	}
+	defer func() { _ = f.Close() }()
+	res, err := plan.EmitToReadWriterAt(f, func(i int) (QueryReadyBasePartInput, error) { return parts[i], nil })
+	if err != nil {
+		t.Fatalf("EmitToReadWriterAt: %v", err)
+	}
+	if res.Stats.PeakEncodedBufferBytes > filePeakEst {
+		t.Fatalf("repeated short strings PeakEncodedBufferBytes=%d exceeds EstimatedStreamingFilePeakBytes=%d", res.Stats.PeakEncodedBufferBytes, filePeakEst)
 	}
 }

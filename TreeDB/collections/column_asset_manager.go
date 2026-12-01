@@ -679,7 +679,16 @@ func writeColumnAssetStreamToManagerSegmentWithStats(rootDir string, cfg ColumnS
 			}
 			clearColumnAssetSegmentDirSyncKnown(assetPath)
 		} else if rollbackOffset >= 0 {
-			cleanupErr = errors.Join(cleanupErr, file.Truncate(rollbackOffset), file.Sync())
+			if closeFile {
+				cleanupErr = errors.Join(cleanupErr, file.Truncate(rollbackOffset), file.Sync())
+			} else {
+				reopened, roErr := os.OpenFile(assetPath, os.O_RDWR, 0o600)
+				if roErr != nil {
+					cleanupErr = errors.Join(cleanupErr, roErr)
+				} else {
+					cleanupErr = errors.Join(cleanupErr, reopened.Truncate(rollbackOffset), reopened.Sync(), reopened.Close())
+				}
+			}
 		}
 		return ColumnAssetRef{}, closeStats, errors.Join(cause, cleanupErr)
 	}
@@ -762,12 +771,12 @@ func writeColumnAssetStreamToManagerSegmentWithStats(rootDir string, cfg ColumnS
 		closeStats.DirSync += time.Since(start)
 	}
 	start = time.Now()
+	closeFile = false
 	if err := file.Close(); err != nil {
 		closeStats.FileClose += time.Since(start)
 		return fail(err)
 	}
 	closeStats.FileClose += time.Since(start)
-	closeFile = false
 	if needsDirSync {
 		markColumnAssetSegmentDirSynced(assetPath)
 	}

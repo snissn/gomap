@@ -3,6 +3,7 @@ package collections
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"os"
@@ -114,34 +115,65 @@ func TestPrepareQueryReadyColumnGenerationAdmitsStreamingBudgetBelowInMemoryPeak
 	_, collection, closeFn, refs := openColumnPhysicalJSONBenchTypedColumnPartBatches1947(t, batches)
 	defer closeFn()
 
-	// Measure both streaming and in-memory estimates directly from the same parts.
-	baseline, err := collection.PrepareQueryReadyColumnGeneration(context.Background(), QueryReadyColumnPreparationOptions{
-		MaxWorkers: 1, MaxInFlightBytes: 64 << 20,
-	})
-	if err != nil {
-		t.Fatalf("baseline PrepareQueryReadyColumnGeneration: %v", err)
-	}
-	streamingPeak := baseline.Stats().EstimatedPeakInFlightBytes
-	outputBytes := baseline.Stats().OutputBytes
-	if err := baseline.Close(); err != nil {
-		t.Fatalf("close baseline: %v", err)
-	}
-	// In-memory peak includes outputBytes + workspace, which is strictly larger than streamingPeak.
-	budget := streamingPeak + 1024
-	if budget >= streamingPeak+outputBytes {
-		t.Fatalf("unexpectedly small outputBytes=%d relative to streamingPeak=%d", outputBytes, streamingPeak)
-	}
-	// Ensure source refs fit inside budget too.
+	// Compute independent streamed and buffered estimates directly from the source refs.
+	rootDir := collection.db.ColumnAssetRootDir()
+	var maxGen uint64
 	for _, ref := range refs {
-		if ref.Length > budget {
-			budget = ref.Length
+		if ref.Generation > maxGen {
+			maxGen = ref.Generation
 		}
+	}
+	id := typedcolumn.QueryReadyBaseIdentity{Generation: maxGen, SchemaHash: sha256.Sum256([]byte("independent-streaming-budget"))}
+	planner, err := typedcolumn.NewQueryReadyBaseStreamingPlanner(id, len(refs))
+	if err != nil {
+		t.Fatalf("NewQueryReadyBaseStreamingPlanner: %v", err)
+	}
+	planner.SetMaxEmitWorkers(1)
+	var maxRefLen int64
+	var rowBase int64
+	for _, ref := range refs {
+		if ref.Length > maxRefLen {
+			maxRefLen = ref.Length
+		}
+		payload, rerr := readColumnPhysicalAssetFromManager(rootDir, ref)
+		if rerr != nil {
+			t.Fatalf("readColumnPhysicalAssetFromManager: %v", rerr)
+		}
+		img, derr := typedcolumn.ParseColumnPartImage(payload)
+		if derr != nil {
+			t.Fatalf("ParseColumnPartImage: %v", derr)
+		}
+		if aerr := planner.Add(typedcolumn.QueryReadyBasePartInput{
+			SourceGeneration: ref.Generation,
+			Image:            img,
+			PrimaryIDMode:    typedcolumn.QueryReadyPrimaryIDDensePartLocal,
+			PrimaryIDBase:    rowBase,
+		}); aerr != nil {
+			t.Fatalf("planner.Add: %v", aerr)
+		}
+		rowBase += int64(img.Rows)
+	}
+	plan, err := planner.Finish()
+	if err != nil {
+		t.Fatalf("planner.Finish: %v", err)
+	}
+	streamedEst, err := plan.EstimatedStreamingFilePeakBytes()
+	if err != nil {
+		t.Fatalf("EstimatedStreamingFilePeakBytes: %v", err)
+	}
+	bufferedEst, err := plan.EstimatedPeakBytes()
+	if err != nil {
+		t.Fatalf("EstimatedPeakBytes: %v", err)
+	}
+	budget := max(maxRefLen, streamedEst+1024)
+	if budget < streamedEst || budget >= bufferedEst {
+		t.Fatalf("expected streamedEst (%d) <= budget (%d) < bufferedEst (%d)", streamedEst, budget, bufferedEst)
 	}
 	prepared, err := collection.PrepareQueryReadyColumnGeneration(context.Background(), QueryReadyColumnPreparationOptions{
 		MaxWorkers: 1, MaxInFlightBytes: budget,
 	})
 	if err != nil {
-		t.Fatalf("PrepareQueryReadyColumnGeneration at streaming budget=%d (streamingPeak=%d, outputBytes=%d): %v", budget, streamingPeak, outputBytes, err)
+		t.Fatalf("PrepareQueryReadyColumnGeneration at budget=%d (streamedEst=%d, bufferedEst=%d): %v", budget, streamedEst, bufferedEst, err)
 	}
 	defer func() { _ = prepared.Close() }()
 	if got := prepared.Stats().EstimatedPeakInFlightBytes; got > budget {

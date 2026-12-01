@@ -1761,4 +1761,4 @@ func queryReadyBaseValidateZeroPadding(data []byte, label string) error {
 // dictionary cursors, remap arrays, and merged column buffers allocated by the
 // range-partitioned K-way loser-tree QRGD merger relative to
 // EstimateQueryReadyGlobalDictUpperBound.
-const QueryReadyGlobalDictMergeWorkspaceMultiplier = int64(2)
+const QueryReadyGlobalDictMergeWorkspaceMultiplier = int64(3)
