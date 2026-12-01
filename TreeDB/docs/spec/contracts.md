@@ -1041,3 +1041,28 @@ collections, `RowFieldProjectorOptions.RequiredRawJSONSubstrings` ignores empty
 needles and fast-rejects a document (`matched == false`) only when a required
 needle is absent and the raw JSON contains no backslash escape byte; on
 `template-v1` and BSON collections the option is a no-op.
+
+`Tree.PartitionKeyRanges` and `Snapshot.PartitionRootKeyRanges` partition a
+half-open key interval `[start, end)` into at most `maxPartitions` contiguous,
+non-empty `tree.KeyRange` slices by bounded BFS over internal routing pages
+only (never reading outer-leaf / `leaf_vlog` pages). The union of returned
+ranges covers every key in `[start, end)` exactly once, including keys sorting
+strictly before the first separator `sep[0]`.
+
+`Collection.ScanBorrowedDocumentsParallel` partitions a primary collection scan
+over `[opts.StartID, opts.EndID)` across up to `opts.Workers` concurrent
+goroutines (defaulting to `runtime.GOMAXPROCS(0)` when `opts.Workers <= 0`),
+yielding live borrowed records through each worker's `next()` pull callback.
+Borrowed `ID` and `Document` views remain valid only until the subsequent
+`next()` call or `workerFn` return. Context cancellation or a worker error
+cancels remaining partitions, and all worker goroutines and their iterators
+exit before the shared snapshot closes. Collections using native JSON mode,
+column-reconstructed documents, primary overlay roots, or a single partition
+fall back cleanly to a single worker (`workerID == 0`).
+
+`RowFieldProjector.Clone` returns an independent single-goroutine projector
+sharing the immutable path trie and, for `template-v1` collections, a
+thread-safe shared template cache and reference-counted snapshot/native-read
+lifetime while giving each worker its own zero-lock plan cache and scratch
+buffers. Both the parent projector and every clone must be closed when
+finished.

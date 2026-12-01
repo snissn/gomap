@@ -1,0 +1,566 @@
+package collections
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"runtime"
+	"sync"
+	"sync/atomic"
+	"unsafe"
+
+	backenddb "github.com/snissn/gomap/TreeDB/db"
+	"github.com/snissn/gomap/TreeDB/internal/iterator"
+	"github.com/snissn/gomap/TreeDB/internal/memtable"
+	"github.com/snissn/gomap/TreeDB/node"
+	"github.com/snissn/gomap/TreeDB/page"
+	"github.com/snissn/gomap/TreeDB/tree"
+)
+
+// ParallelRowScanOptions configures Collection.ScanBorrowedDocumentsParallel.
+type ParallelRowScanOptions struct {
+	// Workers controls the maximum number of concurrent scan workers.
+	// Values <= 0 default to runtime.GOMAXPROCS(0).
+	Workers int
+	// StartID is the inclusive lower bound on document IDs (empty means unbounded).
+	StartID []byte
+	// EndID is the exclusive upper bound on document IDs (empty means unbounded).
+	EndID []byte
+}
+
+// ScanBorrowedDocumentsParallel scans live primary collection documents in
+// [opts.StartID, opts.EndID) across up to opts.Workers concurrent goroutines.
+//
+// Each worker goroutine invokes workerFn(workerID, next) once. Repeated calls
+// to next() yield live BorrowedDocumentRecord values whose ID and Document
+// slices remain valid only until the subsequent next() call or until workerFn
+// returns. Callers must not mutate or retain borrowed slices and must not
+// reenter Collection from within workerFn.
+//
+// When the collection uses native JSON mode, column-reconstructed documents,
+// primary overlay roots, a single partition, or Workers == 1, the scan cleanly
+// falls back to a single worker (workerID == 0).
+func (c *Collection) ScanBorrowedDocumentsParallel(
+	ctx context.Context,
+	opts ParallelRowScanOptions,
+	workerFn func(workerID int, next func() (BorrowedDocumentRecord, bool, error)) error,
+) error {
+	if c == nil {
+		return errCollectionNil
+	}
+	if workerFn == nil {
+		return errors.New("collections: parallel scan worker callback is nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	workers := opts.Workers
+	if workers <= 0 {
+		workers = runtime.GOMAXPROCS(0)
+		if workers < 1 {
+			workers = 1
+		}
+	}
+
+	if c.nativeJSON != nil {
+		if len(opts.StartID) > 0 && len(opts.EndID) > 0 && bytes.Compare(opts.StartID, opts.EndID) >= 0 {
+			return nil
+		}
+		return c.nativeScanBorrowedDocumentsParallelFallback(ctx, opts.StartID, opts.EndID, workerFn)
+	}
+	if c.db == nil {
+		return errCollectionDBNil
+	}
+	if len(opts.StartID) > 0 && len(opts.EndID) > 0 && bytes.Compare(opts.StartID, opts.EndID) >= 0 {
+		return nil
+	}
+
+	if err := c.flushBufferedWrites(); err != nil {
+		return err
+	}
+	snap := c.db.AcquireSnapshot()
+	if snap == nil {
+		return backenddb.ErrClosed
+	}
+	defer func() { _ = snap.Close() }()
+
+	catalog, err := c.catalogForSnapshot(snap)
+	if err != nil {
+		return err
+	}
+	if catalog == nil {
+		return errCollectionNotFound
+	}
+
+	primaryRootName := collectionPrimaryRootName(catalog.meta.Name)
+	primaryRootID := catalog.rootID(primaryRootName)
+	canColumnReconstruct := columnStoreCanReconstructDocument(catalog.meta)
+	hasOverlays := len(catalog.overlayRootIDs(primaryRootName)) > 0
+
+	if !canColumnReconstruct && !hasOverlays && primaryRootID != 0 && workers > 1 {
+		ranges, err := snap.PartitionRootKeyRanges(primaryRootID, opts.StartID, opts.EndID, workers*4)
+		if err != nil {
+			return err
+		}
+		if len(ranges) == 0 {
+			return nil
+		}
+		if len(ranges) > 1 {
+			return runParallelPrimaryRanges(ctx, snap, catalog, primaryRootName, ranges, workers, workerFn)
+		}
+	}
+
+	// Single-worker fallback (overlay roots, column reconstruction, single-range, or workers == 1).
+	it, err := collectionIteratorAtCatalogRoot(snap, catalog, primaryRootName, opts.StartID, opts.EndID, false)
+	if err != nil {
+		return err
+	}
+	if it == nil {
+		return nil
+	}
+	defer func() { _ = it.Close() }()
+
+	if canColumnReconstruct {
+		return runSingleWorkerColumnReconstructFallback(ctx, c, snap, catalog, it, workerFn)
+	}
+	return runSingleWorkerIteratorFallback(ctx, it, workerFn)
+}
+
+func runParallelPrimaryRanges(
+	ctx context.Context,
+	snap *backenddb.Snapshot,
+	catalog *collectionCatalog,
+	primaryRootName string,
+	ranges []tree.KeyRange,
+	workers int,
+	workerFn func(workerID int, next func() (BorrowedDocumentRecord, bool, error)) error,
+) error {
+	n := workers
+	if len(ranges) < n {
+		n = len(ranges)
+	}
+	scanCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var nextRangeIdx atomic.Uint64
+	var cancelled atomic.Bool
+	var errMu sync.Mutex
+	var firstErr error
+	recordErr := func(err error) {
+		if err == nil {
+			return
+		}
+		errMu.Lock()
+		if firstErr == nil {
+			firstErr = err
+		}
+		errMu.Unlock()
+		cancelled.Store(true)
+		cancel()
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(n)
+	for workerID := 0; workerID < n; workerID++ {
+		go func(id int) {
+			defer wg.Done()
+			var curIt iterator.UnsafeIterator
+			var needAdvance bool
+			var rowsSinceCtxCheck int
+
+			closeCur := func() error {
+				if curIt == nil {
+					return nil
+				}
+				err := curIt.Close()
+				curIt = nil
+				needAdvance = false
+				return err
+			}
+			defer func() {
+				if err := closeCur(); err != nil {
+					recordErr(err)
+				}
+			}()
+
+			next := func() (BorrowedDocumentRecord, bool, error) {
+				if cancelled.Load() {
+					_ = closeCur()
+					return BorrowedDocumentRecord{}, false, scanCtx.Err()
+				}
+				rowsSinceCtxCheck++
+				if rowsSinceCtxCheck >= 256 {
+					rowsSinceCtxCheck = 0
+					if err := scanCtx.Err(); err != nil {
+						cancelled.Store(true)
+						_ = closeCur()
+						return BorrowedDocumentRecord{}, false, err
+					}
+				}
+				for {
+					if curIt == nil {
+						if err := scanCtx.Err(); err != nil {
+							cancelled.Store(true)
+							return BorrowedDocumentRecord{}, false, err
+						}
+						idx := int(nextRangeIdx.Add(1) - 1)
+						if idx >= len(ranges) {
+							return BorrowedDocumentRecord{}, false, nil
+						}
+						kr := ranges[idx]
+						it, err := collectionIteratorAtCatalogRoot(snap, catalog, primaryRootName, kr.Start, kr.End, false)
+						if err != nil {
+							return BorrowedDocumentRecord{}, false, err
+						}
+						if it == nil {
+							continue
+						}
+						curIt = it
+						needAdvance = false
+					} else if needAdvance {
+						curIt.Next()
+						needAdvance = false
+					}
+					for curIt.Valid() {
+						if curIt.IsDeleted() {
+							curIt.Next()
+							continue
+						}
+						recID := curIt.UnsafeKey()
+						doc := curIt.UnsafeValue()
+						if doc == nil {
+							if err := curIt.Error(); err != nil {
+								_ = closeCur()
+								return BorrowedDocumentRecord{}, false, err
+							}
+						}
+						needAdvance = true
+						return BorrowedDocumentRecord{ID: recID, Document: doc}, true, nil
+					}
+					itErr := curIt.Error()
+					closeErr := closeCur()
+					if itErr != nil {
+						return BorrowedDocumentRecord{}, false, itErr
+					}
+					if closeErr != nil {
+						return BorrowedDocumentRecord{}, false, closeErr
+					}
+				}
+			}
+
+			if err := workerFn(id, next); err != nil {
+				recordErr(err)
+			}
+		}(workerID)
+	}
+
+	// Always wait for all worker goroutines (and their iterators) to exit
+	// before returning so the caller's defer snap.Close() is strictly safe.
+	wg.Wait()
+	return firstErr
+}
+
+func runSingleWorkerIteratorFallback(
+	ctx context.Context,
+	it iterator.UnsafeIterator,
+	workerFn func(workerID int, next func() (BorrowedDocumentRecord, bool, error)) error,
+) error {
+	var needAdvance bool
+	var done bool
+	var rowsSinceCtxCheck int
+
+	next := func() (BorrowedDocumentRecord, bool, error) {
+		if done {
+			return BorrowedDocumentRecord{}, false, nil
+		}
+		rowsSinceCtxCheck++
+		if rowsSinceCtxCheck >= 256 {
+			rowsSinceCtxCheck = 0
+			if err := ctx.Err(); err != nil {
+				done = true
+				return BorrowedDocumentRecord{}, false, err
+			}
+		}
+		if needAdvance {
+			it.Next()
+			needAdvance = false
+		}
+		for it.Valid() {
+			if it.IsDeleted() {
+				it.Next()
+				continue
+			}
+			id := it.UnsafeKey()
+			doc := it.UnsafeValue()
+			if doc == nil {
+				if err := it.Error(); err != nil {
+					done = true
+					return BorrowedDocumentRecord{}, false, err
+				}
+			}
+			needAdvance = true
+			return BorrowedDocumentRecord{ID: id, Document: doc}, true, nil
+		}
+		done = true
+		if err := it.Error(); err != nil {
+			return BorrowedDocumentRecord{}, false, err
+		}
+		return BorrowedDocumentRecord{}, false, nil
+	}
+
+	return workerFn(0, next)
+}
+
+func runSingleWorkerColumnReconstructFallback(
+	ctx context.Context,
+	c *Collection,
+	snap *backenddb.Snapshot,
+	catalog *collectionCatalog,
+	it iterator.UnsafeIterator,
+	workerFn func(workerID int, next func() (BorrowedDocumentRecord, bool, error)) error,
+) error {
+	const batchCap = 256
+	var batch []DocumentRecord
+	var batchIdx int
+	var done bool
+
+	next := func() (BorrowedDocumentRecord, bool, error) {
+		for {
+			if batchIdx < len(batch) {
+				rec := batch[batchIdx]
+				batchIdx++
+				return BorrowedDocumentRecord{ID: rec.ID, Document: rec.Document}, true, nil
+			}
+			if done {
+				return BorrowedDocumentRecord{}, false, nil
+			}
+			if err := ctx.Err(); err != nil {
+				done = true
+				return BorrowedDocumentRecord{}, false, err
+			}
+			ids := make([][]byte, 0, batchCap)
+			for it.Valid() && len(ids) < batchCap {
+				if !it.IsDeleted() {
+					ids = append(ids, bytes.Clone(it.UnsafeKey()))
+				}
+				it.Next()
+			}
+			if err := it.Error(); err != nil {
+				done = true
+				return BorrowedDocumentRecord{}, false, err
+			}
+			if len(ids) == 0 {
+				done = true
+				return BorrowedDocumentRecord{}, false, nil
+			}
+			view := newCollectionReadViewAtSnapshot(c, snap, catalog, false, "")
+			refs, err := view.LookupDocumentRowRefsByID(ids, DocumentFetchOptions{})
+			if err != nil {
+				_ = view.Close()
+				done = true
+				return BorrowedDocumentRecord{}, false, err
+			}
+			rowRefs := make([]DocumentRowRef, len(refs.Results))
+			for i, result := range refs.Results {
+				if !result.Found {
+					_ = view.Close()
+					done = true
+					return BorrowedDocumentRecord{}, false, fmt.Errorf("collections: column reconstruction missing primary row locator for id %q", string(ids[i]))
+				}
+				rowRefs[i] = result.RowRef
+			}
+			fetched, err := view.fetchDocumentsByResolvedRowRef(rowRefs, DocumentFetchOptions{})
+			if err != nil {
+				_ = view.Close()
+				done = true
+				return BorrowedDocumentRecord{}, false, err
+			}
+			if err := view.Close(); err != nil {
+				done = true
+				return BorrowedDocumentRecord{}, false, err
+			}
+			batch = batch[:0]
+			for i, result := range fetched.Results {
+				if !result.Found {
+					continue
+				}
+				batch = append(batch, DocumentRecord{
+					ID:       ids[i],
+					Document: result.Document,
+				})
+			}
+			batchIdx = 0
+		}
+	}
+
+	return workerFn(0, next)
+}
+
+func (c *Collection) nativeScanBorrowedDocumentsParallelFallback(
+	ctx context.Context,
+	startID, endID []byte,
+	workerFn func(workerID int, next func() (BorrowedDocumentRecord, bool, error)) error,
+) (resultErr error) {
+	if c.manager.isClosing() {
+		return backenddb.ErrClosed
+	}
+	read, err := c.nativeJSON.Capture(c.name)
+	if err != nil {
+		return err
+	}
+	defer func() { resultErr = errors.Join(resultErr, read.Close()) }()
+	return read.scanBorrowedDocumentsRange(ctx, startID, endID, workerFn)
+}
+
+func (r *NativeJSONRead) scanBorrowedDocumentsRange(
+	ctx context.Context,
+	startID, endID []byte,
+	workerFn func(workerID int, next func() (BorrowedDocumentRecord, bool, error)) error,
+) (resultErr error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.capture == nil || r.failure != nil || r.closing || r.visits == ^uint32(0) {
+		return backenddb.ErrClosed
+	}
+	if r.domain.domain == nil {
+		return nil
+	}
+	if len(startID) > page.PageSize || len(endID) > page.PageSize {
+		return memtable.ErrCOWCapacity
+	}
+	const initialValueScratchCap = 512
+	valueScratchCharge := memtable.COWAllocationCharge(initialValueScratchCap)
+	charge := memtable.COWAllocationCharge(page.PageSize+1) +
+		memtable.COWAllocationCharge(uint64(unsafe.Sizeof(nativeDomainCursor{}))) +
+		memtable.COWAllocationCharge(2*uint64(unsafe.Sizeof(uintptr(0)))) +
+		valueScratchCharge
+	lease, err := r.capture.NativeAllocator().AdmitNativeBytes(charge)
+	if err != nil {
+		return err
+	}
+
+	operation := func() (operationErr error) {
+		cursor := make([]byte, page.PageSize+1)
+		valueScratch := make([]byte, 0, initialValueScratchCap)
+		var start []byte
+		if len(startID) != 0 {
+			n := copy(cursor, startID)
+			start = cursor[:n]
+		}
+		physical := nativeDomainCursor{read: r.domain}
+		defer func() {
+			operationErr = errors.Join(operationErr, physical.close())
+			cursor, start, valueScratch = nil, nil, nil
+		}()
+		admit := func(n uint64) error {
+			if n > ^uint64(0)-charge {
+				return memtable.ErrCOWCapacity
+			}
+			if err := lease.Resize(charge + n); err != nil {
+				return err
+			}
+			charge += n
+			return nil
+		}
+		readLeaf := r.cursorReadLeaf()
+		typed := nativeTypedMeta(r.meta)
+		reconstruct := nativeScanNeedsReconstruct(r.meta, typed)
+		physicalValInto, hasValInto := r.capture.(nativePhysicalValueIntoReader)
+		forward := false
+		done := false
+		rowsSinceCtxCheck := 0
+
+		next := func() (BorrowedDocumentRecord, bool, error) {
+			if done {
+				return BorrowedDocumentRecord{}, false, nil
+			}
+			rowsSinceCtxCheck++
+			if rowsSinceCtxCheck >= 256 {
+				rowsSinceCtxCheck = 0
+				if err := ctx.Err(); err != nil {
+					done = true
+					return BorrowedDocumentRecord{}, false, err
+				}
+			}
+			for {
+				if r.closing || r.capture == nil || r.failure != nil {
+					done = true
+					return BorrowedDocumentRecord{}, false, backenddb.ErrClosed
+				}
+				entry, found, err := physical.read.seekWithCursor(start, endID, nil, readLeaf, false, nil, &physical, forward, admit)
+				if err != nil || !found {
+					done = true
+					return BorrowedDocumentRecord{}, false, err
+				}
+				if len(entry.Key) >= len(cursor) {
+					done = true
+					return BorrowedDocumentRecord{}, false, memtable.ErrCOWCapacity
+				}
+				n := copy(cursor, entry.Key)
+				cursor[n] = 0
+				start = cursor[:n+1]
+				forward = true
+				if entry.Flags&node.FlagTombstone != 0 {
+					continue
+				}
+				id := cursor[:n]
+				var doc []byte
+				var handled bool
+				doc, handled, err = r.pendingTypedValueLocked(id, typed, nil)
+				if err != nil {
+					done = true
+					return BorrowedDocumentRecord{}, false, err
+				}
+				if !handled {
+					if !reconstruct {
+						if entry.Flags&node.FlagPointer != 0 {
+							if hasValInto {
+								var val []byte
+								val, err = physicalValInto.NativeValueAtPointerInto(entry.ValuePtr, valueScratch[:0], nil)
+								if err != nil {
+									done = true
+									return BorrowedDocumentRecord{}, false, err
+								}
+								if newCharge := memtable.COWAllocationCharge(uint64(cap(val))); newCharge > valueScratchCharge {
+									if err := admit(newCharge - valueScratchCharge); err != nil {
+										done = true
+										return BorrowedDocumentRecord{}, false, err
+									}
+									valueScratchCharge = newCharge
+								}
+								valueScratch = val
+								doc = val
+							} else {
+								doc, err = r.readValue(entry.ValuePtr, nil)
+								if err != nil {
+									done = true
+									return BorrowedDocumentRecord{}, false, err
+								}
+							}
+						} else {
+							doc = entry.Value
+						}
+					} else {
+						doc, err = r.materializeEntryLocked(id, entry, false, nil, true)
+						if err != nil {
+							done = true
+							return BorrowedDocumentRecord{}, false, err
+						}
+					}
+				}
+				return BorrowedDocumentRecord{ID: id, Document: doc}, true, nil
+			}
+		}
+
+		return workerFn(0, next)
+	}
+
+	resultErr = operation()
+	operation = nil
+	lease.Close()
+	return resultErr
+}
