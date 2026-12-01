@@ -819,10 +819,18 @@ type CompressionSelection struct {
 }
 
 var (
+	zstdEncoderRing = make(chan *zstd.Encoder, 4)
 	zstdEncoderPool sync.Pool
 )
 
 func getZstdEncoder() (*zstd.Encoder, error) {
+	select {
+	case enc := <-zstdEncoderRing:
+		if enc != nil {
+			return enc, nil
+		}
+	default:
+	}
 	if v := zstdEncoderPool.Get(); v != nil {
 		if enc, ok := v.(*zstd.Encoder); ok && enc != nil {
 			return enc, nil
@@ -839,8 +847,11 @@ func putZstdEncoder(enc *zstd.Encoder) {
 	if enc == nil {
 		return
 	}
-	enc.Reset(nil)
-	zstdEncoderPool.Put(enc)
+	select {
+	case zstdEncoderRing <- enc:
+	default:
+		zstdEncoderPool.Put(enc)
+	}
 }
 
 func getZstdDecoder(rawBytes int) (*zstd.Decoder, error) {
