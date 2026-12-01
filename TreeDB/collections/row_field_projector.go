@@ -8,6 +8,8 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"unicode/utf16"
 	"unicode/utf8"
 	"unsafe"
@@ -83,26 +85,54 @@ type templateV1NodePlan struct {
 // RowFieldProjector extracts a fixed set of dotted field paths directly from
 // stored collection documents (JSON, template-v1, or BSON) into caller-owned
 // ProjectedScalar slices without materializing intermediate maps or JSON.
-//
-// RowFieldProjector is single-goroutine owned; concurrent workers should each
-// create their own projector. Close must be called when finished to release
-// any retained snapshot or native capture.
-type RowFieldProjector struct {
-	format              DocumentFormat
-	numPaths            int
-	root                *projectorPathNode
-	requiredNeedles     [][]byte
-	unescapeBuf         []byte
-	keyBuf              []byte
+type sharedProjectorTemplateState struct {
+	refs                atomic.Int32
+	mu                  sync.RWMutex
+	templates           map[uint64]*templateV1Template
 	nativeRead          *NativeJSONRead
 	templateResolver    templateV1Resolver
 	beginForegroundRead func() func()
 	closeFn             func() error
-	templateByID        map[uint64]*templateV1Template
-	templatePlans       map[templateV1PlanKey]*templateV1NodePlan
-	lastRootID          uint64
-	lastRootPlan        *templateV1NodePlan
-	closed              bool
+}
+
+func (st *sharedProjectorTemplateState) retain() bool {
+	for {
+		cur := st.refs.Load()
+		if cur <= 0 {
+			return false
+		}
+		if st.refs.CompareAndSwap(cur, cur+1) {
+			return true
+		}
+	}
+}
+
+func (st *sharedProjectorTemplateState) release() error {
+	if st.refs.Add(-1) == 0 {
+		if st.closeFn != nil {
+			return st.closeFn()
+		}
+	}
+	return nil
+}
+
+// RowFieldProjector is single-goroutine owned; concurrent workers should each
+// create their own projector or call Clone on a shared parent projector. Close
+// must be called on the parent and each clone when finished to release any
+// retained snapshot or native capture.
+type RowFieldProjector struct {
+	format          DocumentFormat
+	numPaths        int
+	root            *projectorPathNode
+	requiredNeedles [][]byte
+	unescapeBuf     []byte
+	keyBuf          []byte
+	shared          *sharedProjectorTemplateState
+	templateByID    map[uint64]*templateV1Template
+	templatePlans   map[templateV1PlanKey]*templateV1NodePlan
+	lastRootID      uint64
+	lastRootPlan    *templateV1NodePlan
+	closed          bool
 }
 
 func buildProjectorTrie(paths []string) (*projectorPathNode, error) {
@@ -245,20 +275,61 @@ func (c *Collection) NewRowFieldProjector(paths []string, opts RowFieldProjector
 	}
 
 	proj := &RowFieldProjector{
-		format:              format,
-		numPaths:            len(paths),
-		root:                root,
-		requiredNeedles:     needles,
-		nativeRead:          nativeRead,
-		templateResolver:    templateResolver,
-		beginForegroundRead: beginForegroundRead,
-		closeFn:             closeFn,
+		format:          format,
+		numPaths:        len(paths),
+		root:            root,
+		requiredNeedles: needles,
 	}
 	if format == DocumentFormatTemplateV1 {
+		shared := &sharedProjectorTemplateState{
+			templates:           make(map[uint64]*templateV1Template, 16),
+			nativeRead:          nativeRead,
+			templateResolver:    templateResolver,
+			beginForegroundRead: beginForegroundRead,
+			closeFn:             closeFn,
+		}
+		shared.refs.Store(1)
+		proj.shared = shared
 		proj.templateByID = make(map[uint64]*templateV1Template, 16)
 		proj.templatePlans = make(map[templateV1PlanKey]*templateV1NodePlan, 16)
 	}
 	return proj, nil
+}
+
+// Clone returns an independent single-goroutine RowFieldProjector sharing the
+// immutable path trie and (for template-v1 collections) a thread-safe shared
+// template cache and reference-counted snapshot/native-read lifetime. Each
+// clone owns its own zero-lock plan cache and scratch buffers. Clone is safe
+// to call concurrently from multiple worker goroutines on an open parent
+// projector that is not being closed or concurrently used for Extract.
+func (p *RowFieldProjector) Clone() (*RowFieldProjector, error) {
+	if p == nil {
+		return nil, errors.New("collections: row field projector is nil")
+	}
+	if p.closed {
+		return nil, backenddb.ErrClosed
+	}
+	clone := &RowFieldProjector{
+		format:          p.format,
+		numPaths:        p.numPaths,
+		root:            p.root,
+		requiredNeedles: p.requiredNeedles,
+	}
+	if p.shared != nil {
+		if !p.shared.retain() {
+			return nil, backenddb.ErrClosed
+		}
+		clone.shared = p.shared
+		p.shared.mu.RLock()
+		localTpls := make(map[uint64]*templateV1Template, max(16, len(p.shared.templates)))
+		for id, tpl := range p.shared.templates {
+			localTpls[id] = tpl
+		}
+		p.shared.mu.RUnlock()
+		clone.templateByID = localTpls
+		clone.templatePlans = make(map[templateV1PlanKey]*templateV1NodePlan, 16)
+	}
+	return clone, nil
 }
 
 // Close releases any snapshot or native capture held by the projector.
@@ -274,13 +345,10 @@ func (p *RowFieldProjector) Close() error {
 	p.templatePlans = nil
 	p.lastRootID = 0
 	p.lastRootPlan = nil
-	p.nativeRead = nil
-	p.templateResolver = nil
-	p.beginForegroundRead = nil
-	closeFn := p.closeFn
-	p.closeFn = nil
-	if closeFn != nil {
-		return closeFn()
+	shared := p.shared
+	p.shared = nil
+	if shared != nil {
+		return shared.release()
 	}
 	return nil
 }
@@ -819,22 +887,44 @@ func (p *RowFieldProjector) lookupTemplate(id uint64) (*templateV1Template, erro
 	if tpl, ok := p.templateByID[id]; ok {
 		return tpl, nil
 	}
+	shared := p.shared
+	if shared == nil {
+		return nil, errTemplateV1MissingResolver
+	}
+	shared.mu.RLock()
+	if tpl, ok := shared.templates[id]; ok {
+		shared.mu.RUnlock()
+		p.templateByID[id] = tpl
+		return tpl, nil
+	}
+	shared.mu.RUnlock()
+
+	shared.mu.Lock()
+	if tpl, ok := shared.templates[id]; ok {
+		shared.mu.Unlock()
+		p.templateByID[id] = tpl
+		return tpl, nil
+	}
 	var tpl *templateV1Template
 	var err error
-	if p.nativeRead != nil {
-		tpl, err = p.nativeRead.lookupTemplateV1(id)
-	} else if p.templateResolver != nil {
-		if p.beginForegroundRead != nil {
-			endRead := p.beginForegroundRead()
+	if shared.nativeRead != nil {
+		tpl, err = shared.nativeRead.lookupTemplateV1(id)
+	} else if shared.templateResolver != nil {
+		if shared.beginForegroundRead != nil {
+			endRead := shared.beginForegroundRead()
 			defer endRead()
 		}
-		tpl, err = p.templateResolver.lookupTemplateV1(id)
+		tpl, err = shared.templateResolver.lookupTemplateV1(id)
 	} else {
+		shared.mu.Unlock()
 		return nil, errTemplateV1MissingResolver
 	}
 	if err != nil {
+		shared.mu.Unlock()
 		return nil, err
 	}
+	shared.templates[id] = tpl
+	shared.mu.Unlock()
 	p.templateByID[id] = tpl
 	return tpl, nil
 }

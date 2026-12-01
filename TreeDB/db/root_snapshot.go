@@ -238,3 +238,21 @@ func (s *Snapshot) HasPrefixesAtRoot(rootID uint64, prefixes [][]byte) ([]bool, 
 	}
 	return out, err
 }
+
+// PartitionRootKeyRanges splits [start, end) for the given rootID into at most
+// maxPartitions contiguous, non-empty key ranges by inspecting internal routing
+// pages only.
+func (s *Snapshot) PartitionRootKeyRanges(rootID uint64, start, end []byte, maxPartitions int) ([]tree.KeyRange, error) {
+	if err := s.beginRead(); err != nil {
+		return nil, err
+	}
+	defer s.endRead()
+	tr, err := s.treeAtRoot(rootID)
+	if errors.Is(err, tree.ErrKeyNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return tr.PartitionKeyRanges(start, end, maxPartitions)
+}
