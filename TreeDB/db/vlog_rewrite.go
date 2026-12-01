@@ -437,15 +437,13 @@ func leafPageBlockCodecFromOptions(compressionMode ValueLogCompressionMode, auto
 	}
 	switch compressionMode {
 	case ValueLogCompressionAuto:
-		if autoPolicy == ValueLogAutoThroughput {
-			if codec == valuelog.BlockCodecZSTD {
-				return valuelog.BlockCodecLZ4
-			}
-			return codec
+		if autoPolicy != ValueLogAutoThroughput || codec == valuelog.BlockCodecZSTD {
+			return valuelog.BlockCodecLZ4
 		}
-		return valuelog.BlockCodecZSTD
 	case ValueLogCompressionBlock:
-		return codec
+		if codec == valuelog.BlockCodecZSTD {
+			return valuelog.BlockCodecLZ4
+		}
 	}
 	return codec
 }

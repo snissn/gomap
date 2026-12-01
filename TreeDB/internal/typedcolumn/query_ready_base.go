@@ -232,7 +232,11 @@ func EstimateQueryReadyGlobalDictUpperBound(image ColumnPartImage) int64 {
 		if raw < 0 {
 			raw = 0
 		}
-		total += raw + 256
+		// Each serialized dictionary entry occupies at least 4 bytes (offset/len)
+		// in RawBytes, so codeCount*4 <= raw. QRGD stores unique string bytes +
+		// 4-byte end offsets (<= raw) plus a 4-byte local-to-global remap per
+		// code (<= raw) plus per-column/per-part directory headers.
+		total += raw*2 + 256
 	}
 	return total
 }
@@ -241,6 +245,23 @@ type QueryReadyBaseStreamingPlanner struct {
 	identity       QueryReadyBaseIdentity
 	parts          []queryReadyBaseStreamingPart
 	validationTime time.Duration
+	maxEmitWorkers int
+}
+
+// SetMaxEmitWorkers bounds the number of concurrent source-image emitters used
+// by Emit and accounted for in EstimatedPeakBytes. Values <= 1 run Emit
+// sequentially with 1x per-part workspace reservation.
+func (p *QueryReadyBaseStreamingPlanner) SetMaxEmitWorkers(workers int) {
+	if p == nil {
+		return
+	}
+	if workers < 1 {
+		workers = 1
+	}
+	if workers > 8 {
+		workers = 8
+	}
+	p.maxEmitWorkers = workers
 }
 
 type queryReadyBaseStreamingPart struct {
@@ -271,6 +292,7 @@ type QueryReadyBaseStreamingPlan struct {
 	totalBytes         int
 	maxLiveBytes       int64
 	maxGlobalDictBytes int
+	emitWorkers        int
 	validationTime     time.Duration
 }
 
@@ -390,12 +412,24 @@ func (p *QueryReadyBaseStreamingPlanner) Finish() (*QueryReadyBaseStreamingPlan,
 		}
 	}
 	if maxGlobalDict > 0 {
-		maxGlobalDict += int64(queryReadyBasePayloadAlignment + queryReadyGlobalDictHeader + len(parts)*16 + 4096)
+		maxGlobalDict += int64(8 + queryReadyGlobalDictHeader + len(parts)*16 + 256)
 	}
 	if maxGlobalDict > int64(math.MaxInt-total) {
 		return nil, errors.New("typedcolumn: query-ready base with global dictionary exceeds host size")
 	}
-	return &QueryReadyBaseStreamingPlan{identity: p.identity, parts: parts, payloadOffset: payloadOffset, totalBytes: total, maxLiveBytes: maxLive, maxGlobalDictBytes: int(maxGlobalDict), validationTime: p.validationTime}, nil
+	emitWorkers := p.maxEmitWorkers
+	if emitWorkers <= 0 {
+		emitWorkers = 1
+	}
+	if len(parts) < 4 {
+		emitWorkers = 1
+	} else {
+		emitWorkers = min(emitWorkers, runtime.GOMAXPROCS(0), len(parts), 8)
+		if emitWorkers < 1 {
+			emitWorkers = 1
+		}
+	}
+	return &QueryReadyBaseStreamingPlan{identity: p.identity, parts: parts, payloadOffset: payloadOffset, totalBytes: total, maxLiveBytes: maxLive, maxGlobalDictBytes: int(maxGlobalDict), emitWorkers: emitWorkers, validationTime: p.validationTime}, nil
 }
 
 func (p *QueryReadyBaseStreamingPlan) OutputBytes() int64 {
@@ -417,11 +451,19 @@ func (p *QueryReadyBaseStreamingPlan) EstimatedPeakBytes() (int64, error) {
 	if len(p.parts) != 0 && metadata/int64(len(p.parts)) != 1088 {
 		return 0, errors.New("typedcolumn: query-ready streaming metadata size overflow")
 	}
+	emitWorkers := int64(p.emitWorkers)
+	if emitWorkers < 1 {
+		emitWorkers = 1
+	}
+	if p.maxLiveBytes > 0 && p.maxLiveBytes > math.MaxInt64/emitWorkers {
+		return 0, errors.New("typedcolumn: query-ready streaming live workspace overflow")
+	}
+	liveWorkspace := p.maxLiveBytes * emitWorkers
 	outputBound := int64(p.totalBytes) + int64(p.maxGlobalDictBytes)
-	if outputBound > math.MaxInt64-p.maxLiveBytes || outputBound+p.maxLiveBytes > math.MaxInt64-fixedBuildBytes || outputBound+p.maxLiveBytes+fixedBuildBytes > math.MaxInt64-metadata {
+	if outputBound > math.MaxInt64-liveWorkspace || outputBound+liveWorkspace > math.MaxInt64-fixedBuildBytes || outputBound+liveWorkspace+fixedBuildBytes > math.MaxInt64-metadata {
 		return 0, errors.New("typedcolumn: query-ready streaming peak size overflow")
 	}
-	return outputBound + p.maxLiveBytes + fixedBuildBytes + metadata, nil
+	return outputBound + liveWorkspace + fixedBuildBytes + metadata, nil
 }
 
 // Emit rereads every source through load, validates it against pass-one
@@ -480,7 +522,11 @@ func (p *QueryReadyBaseStreamingPlan) Emit(load func(int) (QueryReadyBasePartInp
 		dependencies[i] = QueryReadyBaseDependency{SourceGeneration: expected.sourceGeneration, PartID: expected.partID, Rows: expected.rows, ImageBytes: expected.imageBytes, ImageChecksum: expected.imageChecksum, PrimaryIDMode: expected.primaryIDMode, PrimaryIDBase: expected.primaryIDBase}
 		return nil
 	}
-	workers := min(runtime.GOMAXPROCS(0), len(p.parts), 8)
+	workers := p.emitWorkers
+	if workers <= 0 {
+		workers = 1
+	}
+	workers = min(workers, runtime.GOMAXPROCS(0), len(p.parts), 8)
 	if len(p.parts) < 4 || workers <= 1 {
 		for i := range p.parts {
 			if err := emitOne(i); err != nil {

@@ -272,6 +272,9 @@ func (c *Collection) columnStoreCompactInsertOnlyMerge(ctx context.Context, wind
 		prepCfg := state.cfg.copy()
 		if opts.TypedColumnCompression != "" {
 			prepCfg.TypedColumnCompression = opts.TypedColumnCompression
+			if opts.TypedColumnCompression == ColumnStoreTypedColumnCompressionZSTD {
+				prepCfg.allowCompactionZSTD = true
+			}
 		}
 		prepared, err := c.prepareColumnStoreCompactionAssetsWithConfig(state, prepCfg, windowRows)
 		if err != nil {

@@ -1619,15 +1619,14 @@ func (db *DB) preferLeafPageBlockCodec(l *lane, unitPayloadBytes int, configured
 	}
 	switch normalizeVlogCompressionMode(db.valueLogCompressionMode) {
 	case vlogCompressionDefault, vlogCompressionAuto:
-		if normalizeVlogAutoPolicy(db.valueLogAutoPolicy) == vlogAutoThroughput {
-			if configured == valuelog.BlockCodecZSTD {
-				return valuelog.BlockCodecLZ4, true
-			}
+		if normalizeVlogAutoPolicy(db.valueLogAutoPolicy) == vlogAutoThroughput && configured != valuelog.BlockCodecZSTD {
 			return configured, false
 		}
-		// Allow TreeDB auto compressor (ZSTD/LZ4/Snappy adaptive selection) on leaf_vlog.
-		return configured, false
+		return valuelog.BlockCodecLZ4, true
 	case vlogCompressionBlock:
+		if configured == valuelog.BlockCodecZSTD {
+			return valuelog.BlockCodecLZ4, true
+		}
 		return configured, false
 	default:
 		return configured, false

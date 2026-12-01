@@ -181,3 +181,123 @@ func TestQueryReadyBaseGlobalDictionaryShardedPredicateLookup(t *testing.T) {
 		t.Fatalf("unexpected sharded filter result: %+v (want key=app.bsky.feed.post count=%d)", out.Groups, numParts)
 	}
 }
+
+func TestQueryReadyGlobalDictOutputUpperBoundDense20K(t *testing.T) {
+	const n = 20000
+	opts := Options{
+		SchemaVersion: 1,
+		SchemaMode:    ColumnSchemaFixed,
+		Columns: []ColumnDefinition{
+			{Name: "id", Type: ColumnTypeInt64, Encoding: EncodingRawInt64, Compression: CompressionNone, CompressionSet: true},
+			{Name: "s", Type: ColumnTypeLowCardinalityCode, Encoding: EncodingLowCardinalityUint32, Compression: CompressionLZ4, CompressionSet: true, Cardinality: n},
+		},
+		LogicalPrimaryKey: LogicalPrimaryKey{Columns: []string{"id"}},
+		SortKey:           SortKey{Columns: []SortKeyColumn{{Column: "id"}}},
+		PartPolicy:        ColumnPartPolicy{RowsPerGranule: 4096},
+		Compression:       ColumnCompressionPolicy{Default: CompressionNone},
+	}
+	ids := make([]int64, n)
+	codes := make([]int64, n)
+	dict := make(map[string]int64, n)
+	for i := 0; i < n; i++ {
+		ids[i] = int64(i)
+		codes[i] = int64(i)
+		dict[fmt.Sprintf("%d", i)] = int64(i)
+	}
+	part, err := BuildColumnPart(1, opts, Batch{Rows: n, Columns: map[string][]int64{"id": ids, "s": codes}})
+	if err != nil {
+		t.Fatalf("BuildColumnPart: %v", err)
+	}
+	img, err := BuildColumnPartImage(part, ColumnPartImageOptions{
+		Dictionaries:       map[string]map[string]int64{"s": dict},
+		LayoutLogicalTypes: map[string]string{"id": "int64", "s": "string"},
+	})
+	if err != nil {
+		t.Fatalf("BuildColumnPartImage: %v", err)
+	}
+	id := QueryReadyBaseIdentity{Generation: 1, SchemaHash: sha256.Sum256([]byte("dense20k"))}
+	planner, err := NewQueryReadyBaseStreamingPlanner(id, 1)
+	if err != nil {
+		t.Fatalf("NewQueryReadyBaseStreamingPlanner: %v", err)
+	}
+	partInput := QueryReadyBasePartInput{SourceGeneration: 1, Image: img}
+	if err := planner.Add(partInput); err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+	plan, err := planner.Finish()
+	if err != nil {
+		t.Fatalf("Finish: %v", err)
+	}
+	res, err := plan.Emit(func(int) (QueryReadyBasePartInput, error) { return partInput, nil })
+	if err != nil {
+		t.Fatalf("Emit: %v", err)
+	}
+	if int64(len(res.Bytes)) > plan.OutputBytes() {
+		t.Fatalf("actual output %d exceeds plan.OutputBytes() %d", len(res.Bytes), plan.OutputBytes())
+	}
+}
+
+func TestQueryReadyStreamingPlanReservesConcurrentEmitterWorkspace(t *testing.T) {
+	opts := Options{
+		SchemaVersion: 1,
+		SchemaMode:    ColumnSchemaFixed,
+		Columns: []ColumnDefinition{
+			{Name: "id", Type: ColumnTypeInt64, Encoding: EncodingRawInt64, Compression: CompressionNone, CompressionSet: true},
+			{Name: "s", Type: ColumnTypeLowCardinalityCode, Encoding: EncodingLowCardinalityUint32, Compression: CompressionLZ4, CompressionSet: true, Cardinality: 64},
+		},
+		LogicalPrimaryKey: LogicalPrimaryKey{Columns: []string{"id"}},
+		SortKey:           SortKey{Columns: []SortKeyColumn{{Column: "id"}}},
+		PartPolicy:        ColumnPartPolicy{RowsPerGranule: 64},
+		Compression:       ColumnCompressionPolicy{Default: CompressionNone},
+	}
+	parts := make([]QueryReadyBasePartInput, 6)
+	for pIdx := range parts {
+		ids := make([]int64, 64)
+		codes := make([]int64, 64)
+		dict := make(map[string]int64, 64)
+		for i := 0; i < 64; i++ {
+			ids[i] = int64(pIdx*64 + i)
+			codes[i] = int64(i)
+			dict[fmt.Sprintf("p%d-v%d", pIdx, i)] = int64(i)
+		}
+		part, err := BuildColumnPart(uint64(pIdx+1), opts, Batch{Rows: 64, Columns: map[string][]int64{"id": ids, "s": codes}})
+		if err != nil {
+			t.Fatalf("BuildColumnPart %d: %v", pIdx, err)
+		}
+		img, err := BuildColumnPartImage(part, ColumnPartImageOptions{
+			Dictionaries:       map[string]map[string]int64{"s": dict},
+			LayoutLogicalTypes: map[string]string{"id": "int64", "s": "string"},
+		})
+		if err != nil {
+			t.Fatalf("BuildColumnPartImage %d: %v", pIdx, err)
+		}
+		parts[pIdx] = QueryReadyBasePartInput{SourceGeneration: uint64(pIdx + 1), Image: img}
+	}
+	id := QueryReadyBaseIdentity{Generation: 6, SchemaHash: sha256.Sum256([]byte("emit-workers"))}
+	makePeak := func(workers int) int64 {
+		pl, err := NewQueryReadyBaseStreamingPlanner(id, len(parts))
+		if err != nil {
+			t.Fatalf("planner: %v", err)
+		}
+		pl.SetMaxEmitWorkers(workers)
+		for _, pt := range parts {
+			if err := pl.Add(pt); err != nil {
+				t.Fatalf("Add: %v", err)
+			}
+		}
+		plan, err := pl.Finish()
+		if err != nil {
+			t.Fatalf("Finish: %v", err)
+		}
+		peak, err := plan.EstimatedPeakBytes()
+		if err != nil {
+			t.Fatalf("EstimatedPeakBytes: %v", err)
+		}
+		return peak
+	}
+	peak1 := makePeak(1)
+	peak4 := makePeak(4)
+	if peak4 <= peak1 {
+		t.Fatalf("expected peak with 4 emit workers (%d) > peak with 1 emit worker (%d)", peak4, peak1)
+	}
+}

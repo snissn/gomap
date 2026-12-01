@@ -221,6 +221,16 @@ func buildColumnPrimaryRowLocatorTableWithOptions(plan ColumnPublishPlan, docume
 		idCopy := idSlab[idOffset:idEnd:idEnd]
 		copy(idCopy, document.ID)
 		idOffset = idEnd
+		if isColumnPrimaryRowLocatorRangeKey(idCopy) && opts.snap != nil && len(opts.roots) > 0 {
+			collided, colErr := expandCollidingColumnPrimaryRowLocatorRange(table, opts.snap, opts.roots, idCopy)
+			if colErr != nil {
+				return nil, colErr
+			}
+			if collided && plan.Operation == ColumnPublishOperationDelete {
+				table.DeleteSteal(idCopy)
+				continue
+			}
+		}
 		if plan.Operation == ColumnPublishOperationDelete {
 			if useRangeTombstone {
 				setCollectionRunValue(table, idCopy, columnPrimaryRowLocatorTombstoneMagic[:])

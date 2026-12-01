@@ -261,6 +261,9 @@ func (c *Collection) PrepareQueryReadyColumnGeneration(ctx context.Context, opti
 	if err != nil {
 		return nil, err
 	}
+	if options.MaxWorkers > 1 {
+		planner.SetMaxEmitWorkers(options.MaxWorkers)
+	}
 	primaryBases := make([]int64, len(refs))
 	var runningRows int64
 	for index, source := range refs {

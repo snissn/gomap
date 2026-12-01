@@ -832,7 +832,7 @@ func (v *CollectionReadView) visitGroupedDocumentRowRefsByID(root string, ids []
 				chunkMisses++
 				return nil
 			}
-			if isColumnPrimaryRowLocatorTombstoneValue(value) {
+			if isColumnPrimaryRowLocatorTombstoneValue(value) || isColumnPrimaryRowLocatorRangeValue(value) {
 				tombstones[i] = true
 				stats.RowLocatorMisses++
 				return nil

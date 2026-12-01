@@ -520,7 +520,7 @@ func TestChooseValueLogBlockWriteK_LiveLeafLogKeepsLeafTargetAfterObservedRatio(
 	}
 }
 
-func TestPreferLeafPageBlockCodec_AllowsAutoAndZSTD(t *testing.T) {
+func TestPreferLeafPageBlockCodec_CompactedLeafPayloadsPreferLZ4(t *testing.T) {
 	db := &DB{
 		valueLogCompressionMode:    uint8(vlogCompressionAuto),
 		valueLogAutoPolicy:         uint8(vlogAutoBalanced),
@@ -528,16 +528,12 @@ func TestPreferLeafPageBlockCodec_AllowsAutoAndZSTD(t *testing.T) {
 	}
 	db.leafLog = lane{id: leafLogLaneID}
 
-	got, ok := db.preferLeafPageBlockCodec(&db.leafLog, 1024, valuelog.BlockCodecZSTD)
-	if ok || got != valuelog.BlockCodecZSTD {
-		t.Fatalf("auto balanced leaf payload codec=%v ok=%t, want no forced lz4 override", got, ok)
+	got, ok := db.preferLeafPageBlockCodec(&db.leafLog, 1024, valuelog.BlockCodecSnappy)
+	if !ok || got != valuelog.BlockCodecLZ4 {
+		t.Fatalf("compacted leaf payload codec=%v ok=%t, want lz4 override", got, ok)
 	}
 
 	db.valueLogAutoPolicy = uint8(vlogAutoThroughput)
-	got, ok = db.preferLeafPageBlockCodec(&db.leafLog, 1024, valuelog.BlockCodecZSTD)
-	if !ok || got != valuelog.BlockCodecLZ4 {
-		t.Fatalf("throughput leaf payload zstd codec=%v ok=%t, want lz4 override", got, ok)
-	}
 	got, ok = db.preferLeafPageBlockCodec(&db.leafLog, 1024, valuelog.BlockCodecSnappy)
 	if ok || got != valuelog.BlockCodecSnappy {
 		t.Fatalf("throughput compacted leaf codec=%v ok=%t, want configured snappy without override", got, ok)

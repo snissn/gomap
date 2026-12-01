@@ -45,6 +45,14 @@ func isColumnPrimaryRowLocatorRangeKey(key []byte) bool {
 	return bytes.HasPrefix(key, columnPrimaryRowLocatorRangePrefixBytes)
 }
 
+func isColumnPrimaryRowLocatorRangeValue(value []byte) bool {
+	return len(value) >= 4 &&
+		value[0] == columnPrimaryRowLocatorRangeMagic[0] &&
+		value[1] == columnPrimaryRowLocatorRangeMagic[1] &&
+		value[2] == columnPrimaryRowLocatorRangeMagic[2] &&
+		value[3] == columnPrimaryRowLocatorRangeMagic[3]
+}
+
 func isColumnPrimaryRowLocatorTombstoneValue(value []byte) bool {
 	return len(value) == 4 &&
 		value[0] == columnPrimaryRowLocatorTombstoneMagic[0] &&
@@ -369,7 +377,7 @@ func rootHasColumnPrimaryRowLocatorRanges(snap *backenddb.Snapshot, roots []uint
 		}
 		found := false
 		for it.Valid() {
-			if !it.IsDeleted() {
+			if !it.IsDeleted() && isColumnPrimaryRowLocatorRangeValue(it.UnsafeValue()) {
 				found = true
 				break
 			}
@@ -392,9 +400,31 @@ func columnPrimaryRowLocatorRangeCanEmit(snap *backenddb.Snapshot, roots []uint6
 		return true, nil
 	}
 	seekRangeKey := encodeColumnPrimaryRowLocatorRangeKey(firstKey)
+	newRangeKey := encodeColumnPrimaryRowLocatorRangeKey(lastKey)
 	for _, rootID := range roots {
 		if rootID == 0 {
 			continue
+		}
+		// 0. Reject if a user document already occupies the exact CRLR key slot.
+		if entry, getErr := snap.GetEntryAtRoot(rootID, newRangeKey); getErr == nil {
+			if entry.Flags&node.FlagTombstone == 0 {
+				val, vErr := snap.GetAppendAtRoot(rootID, newRangeKey, nil)
+				if vErr != nil {
+					return false, vErr
+				}
+				if !isColumnPrimaryRowLocatorRangeValue(val) {
+					return false, nil
+				}
+				existing, decErr := decodeColumnPrimaryRowLocatorRangeValue(val)
+				if decErr != nil {
+					return false, decErr
+				}
+				if _, ignored := ignoreGenerations[existing.Generation]; !ignored {
+					return false, nil
+				}
+			}
+		} else if !errors.Is(getErr, tree.ErrKeyNotFound) {
+			return false, getErr
 		}
 		// 1. Check whether any non-superseded CRLR range overlaps [firstKey, lastKey].
 		it, err := snap.IteratorAtRoot(rootID, seekRangeKey, columnPrimaryRowLocatorRangeEndBytes)
@@ -403,7 +433,7 @@ func columnPrimaryRowLocatorRangeCanEmit(snap *backenddb.Snapshot, roots []uint6
 		}
 		overlap := false
 		for it.Valid() {
-			if it.IsDeleted() {
+			if it.IsDeleted() || !isColumnPrimaryRowLocatorRangeValue(it.UnsafeValue()) {
 				it.Next()
 				continue
 			}
@@ -473,7 +503,7 @@ func deleteSupersededColumnPrimaryRowLocatorRanges(table memtable.Table, snap *b
 			return err
 		}
 		for it.Valid() {
-			if it.IsDeleted() {
+			if it.IsDeleted() || !isColumnPrimaryRowLocatorRangeValue(it.UnsafeValue()) {
 				it.Next()
 				continue
 			}
@@ -506,7 +536,7 @@ func lookupColumnPrimaryRowLocatorRangeAtRoot(snap *backenddb.Snapshot, rootID u
 	var ref DocumentRowRef
 	var found bool
 	for it.Valid() {
-		if it.IsDeleted() {
+		if it.IsDeleted() || !isColumnPrimaryRowLocatorRangeValue(it.UnsafeValue()) {
 			it.Next()
 			continue
 		}
@@ -553,8 +583,12 @@ func lookupColumnPrimaryRowLocatorAtCatalogRoot(snap *backenddb.Snapshot, catalo
 			if isColumnPrimaryRowLocatorTombstoneValue(val) {
 				return DocumentRowRef{}, false, val, seekScratch, nil
 			}
-			ref, decErr := decode(id, val)
-			return ref, decErr == nil, val, seekScratch, decErr
+			if !isColumnPrimaryRowLocatorRangeValue(val) {
+				ref, decErr := decode(id, val)
+				return ref, decErr == nil, val, seekScratch, decErr
+			}
+			// Existing key is a CRLR range metadata slot, not a user document.
+			return DocumentRowRef{}, false, val, seekScratch, nil
 		}
 		if !errors.Is(err, tree.ErrKeyNotFound) {
 			return DocumentRowRef{}, false, valueScratch, seekScratch, err
@@ -581,8 +615,10 @@ func lookupColumnPrimaryRowLocatorAtCatalogRoot(snap *backenddb.Snapshot, catalo
 				if isColumnPrimaryRowLocatorTombstoneValue(val) {
 					return DocumentRowRef{}, false, val, seekScratch, nil
 				}
-				ref, decErr := decode(id, val)
-				return ref, decErr == nil, val, seekScratch, decErr
+				if !isColumnPrimaryRowLocatorRangeValue(val) {
+					ref, decErr := decode(id, val)
+					return ref, decErr == nil, val, seekScratch, decErr
+				}
 			}
 			if !errors.Is(err, tree.ErrKeyNotFound) {
 				return DocumentRowRef{}, false, valueScratch, seekScratch, err
@@ -598,4 +634,80 @@ func lookupColumnPrimaryRowLocatorAtCatalogRoot(snap *backenddb.Snapshot, catalo
 		}
 	}
 	return DocumentRowRef{}, false, valueScratch, seekScratch, nil
+}
+
+// expandCollidingColumnPrimaryRowLocatorRange checks whether exactKey currently
+// holds a CRLR range metadata entry in roots. If so, it materializes every
+// unshadowed row of that range into exact CRL1 entries in table so that writing
+// a user document whose binary ID equals exactKey never destroys existing rows.
+func expandCollidingColumnPrimaryRowLocatorRange(table memtable.Table, snap *backenddb.Snapshot, roots []uint64, exactKey []byte) (bool, error) {
+	if snap == nil || len(roots) == 0 || !isColumnPrimaryRowLocatorRangeKey(exactKey) {
+		return false, nil
+	}
+	var existing columnPrimaryRowLocatorRange
+	found := false
+	for _, rootID := range roots {
+		if rootID == 0 {
+			continue
+		}
+		entry, err := snap.GetEntryAtRoot(rootID, exactKey)
+		if errors.Is(err, tree.ErrKeyNotFound) {
+			continue
+		}
+		if err != nil {
+			return false, err
+		}
+		if entry.Flags&node.FlagTombstone != 0 {
+			return false, nil
+		}
+		val, err := snap.GetAppendAtRoot(rootID, exactKey, nil)
+		if err != nil {
+			return false, err
+		}
+		if !isColumnPrimaryRowLocatorRangeValue(val) {
+			return false, nil
+		}
+		existing, err = decodeColumnPrimaryRowLocatorRangeValue(val)
+		if err != nil {
+			return false, err
+		}
+		found = true
+		break
+	}
+	if !found {
+		return false, nil
+	}
+	var keyBuf []byte
+	for i := uint32(0); i < existing.RowCount; i++ {
+		keyBuf = existing.formatKey(i, keyBuf[:0])
+		// Skip rows already shadowed by an exact CRL1/CRL2/CRLD entry.
+		shadowed := false
+		for _, rootID := range roots {
+			if rootID == 0 {
+				continue
+			}
+			entry, err := snap.GetEntryAtRoot(rootID, keyBuf)
+			if errors.Is(err, tree.ErrKeyNotFound) {
+				continue
+			}
+			if err != nil {
+				return false, err
+			}
+			if entry.Flags&node.FlagTombstone == 0 {
+				shadowed = true
+			}
+			break
+		}
+		if shadowed {
+			continue
+		}
+		ref := DocumentRowRef{
+			Generation:        existing.Generation,
+			PartID:            existing.PartID,
+			RowIndex:          int(i),
+			AppliedCommandLSN: existing.AppliedCommandLSN,
+		}
+		setCollectionRunValue(table, bytes.Clone(keyBuf), encodeColumnPrimaryRowLocator(ref))
+	}
+	return true, nil
 }

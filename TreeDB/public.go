@@ -2992,13 +2992,9 @@ func (db *DB) vacuumIndexOnlineStats(ctx context.Context) (VacuumOnlineStats, er
 	// index generation until the replacement generation is installed.
 	// ponytail: this blocks those writers for one vacuum; add generation-aware
 	// buffer rebasing only if the measured maintenance pause requires it.
-	var unlockCommandWALPublish func()
+	var postMaintenanceGuard func() (func(), error)
 	if db.commandWALCached && (db.cached == nil || !db.cached.COWMode()) {
-		unlockCommandWALPublish, err = db.backend.LockCommandWALPublishWithBarriers()
-		if err != nil {
-			return VacuumOnlineStats{}, err
-		}
-		defer unlockCommandWALPublish()
+		postMaintenanceGuard = db.backend.LockCommandWALPublishWithBarriers
 	}
 
 	var onlineStats VacuumOnlineStats
@@ -3018,7 +3014,11 @@ func (db *DB) vacuumIndexOnlineStats(ctx context.Context) (VacuumOnlineStats, er
 			}
 		}
 		var runErr error
-		onlineStats, runErr = db.backend.VacuumIndexOnlineWithStats(ctx)
+		if postMaintenanceGuard != nil {
+			onlineStats, runErr = db.backend.VacuumIndexOnlineWithStatsAndPostMaintenanceHook(ctx, postMaintenanceGuard)
+		} else {
+			onlineStats, runErr = db.backend.VacuumIndexOnlineWithStats(ctx)
+		}
 		return runErr
 	})
 	if err != nil {

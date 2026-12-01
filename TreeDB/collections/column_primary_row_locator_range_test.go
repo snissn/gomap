@@ -314,3 +314,77 @@ func TestColumnPrimaryRowLocatorRangePreparedInsert(t *testing.T) {
 		}
 	}
 }
+
+func TestColumnPrimaryRowLocatorRangeBinaryIDCollision(t *testing.T) {
+	dir := t.TempDir()
+	enableColumnRetainedPlacementCommandWAL(t, dir)
+	d := openColumnRetainedPlacementDB(t, dir, backenddb.Options{})
+	defer func() { _ = d.Close() }()
+	col := createColumnRetainedSemanticStreamCollection(t, d, "events")
+
+	// 1. Insert contiguous batch of uint64BE IDs 0..31 -> emits 1 CRLR entry at prefix || uint64BE(31).
+	ids := make([][]byte, 32)
+	docs := make([][]byte, 32)
+	for i := 0; i < 32; i++ {
+		id := make([]byte, 8)
+		binary.BigEndian.PutUint64(id, uint64(i))
+		ids[i] = id
+		docs[i] = []byte(fmt.Sprintf(`{"row_id":%d,"kind":"orig"}`, i))
+	}
+	if _, err := col.InsertBatch(ids, docs); err != nil {
+		t.Fatalf("InsertBatch 0..31: %v", err)
+	}
+	total, ranges, _ := countLocatorRootEntries(t, col)
+	if total != 1 || ranges != 1 {
+		t.Fatalf("expected 1 CRLR entry before collision, got total=%d ranges=%d", total, ranges)
+	}
+
+	// 2. Insert a document whose binary ID literally equals the CRLR key for batch 0..31!
+	collidingID := encodeColumnPrimaryRowLocatorRangeKey(ids[31])
+	// Before insertion, Get(collidingID) must return nil, nil (not decode error).
+	if got, err := col.Get(collidingID); err != nil || got != nil {
+		t.Fatalf("Get(collidingID) before insert: got=%q err=%v", string(got), err)
+	}
+	if _, err := col.Insert(collidingID, []byte(`{"row_id":999,"kind":"colliding"}`)); err != nil {
+		t.Fatalf("Insert(collidingID): %v", err)
+	}
+
+	// 3. Both the colliding doc AND every original doc 0..31 must fetch cleanly!
+	gotColliding, err := col.Get(collidingID)
+	if err != nil || !bytes.Contains(gotColliding, []byte(`"colliding"`)) {
+		t.Fatalf("Get(collidingID) after insert: got=%q err=%v", string(gotColliding), err)
+	}
+	for i := 0; i < 32; i++ {
+		got, err := col.Get(ids[i])
+		if err != nil || !bytes.Contains(got, []byte(fmt.Sprintf(`"row_id":%d`, i))) {
+			t.Fatalf("Get(%d) after collision: got=%q err=%v", i, string(got), err)
+		}
+	}
+
+	// 4. Reverse order: insert a doc at prefix || uint64BE(63) BEFORE inserting contiguous 32..63.
+	ids2 := make([][]byte, 32)
+	docs2 := make([][]byte, 32)
+	for i := 0; i < 32; i++ {
+		id := make([]byte, 8)
+		binary.BigEndian.PutUint64(id, uint64(32+i))
+		ids2[i] = id
+		docs2[i] = []byte(fmt.Sprintf(`{"row_id":%d,"kind":"batch2"}`, 32+i))
+	}
+	preExisting := encodeColumnPrimaryRowLocatorRangeKey(ids2[31])
+	if _, err := col.Insert(preExisting, []byte(`{"row_id":888,"kind":"preexisting"}`)); err != nil {
+		t.Fatalf("Insert(preExisting): %v", err)
+	}
+	if _, err := col.InsertBatch(ids2, docs2); err != nil {
+		t.Fatalf("InsertBatch 32..63: %v", err)
+	}
+	gotPre, err := col.Get(preExisting)
+	if err != nil || !bytes.Contains(gotPre, []byte(`"preexisting"`)) {
+		t.Fatalf("Get(preExisting) after batch2: got=%q err=%v", string(gotPre), err)
+	}
+	for i := 0; i < 32; i++ {
+		got, err := col.Get(ids2[i])
+		if err != nil || !bytes.Contains(got, []byte(fmt.Sprintf(`"row_id":%d`, 32+i))) {
+			t.Fatalf("Get(%d) after batch2: got=%q err=%v", 32+i, string(got), err)
+		}
+	}
+}
