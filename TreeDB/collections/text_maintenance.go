@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"runtime"
 	"slices"
 	"sort"
+	"sync"
+	"sync/atomic"
 	"unsafe"
 
 	backenddb "github.com/snissn/gomap/TreeDB/db"
@@ -285,6 +288,63 @@ func appendSingleTextV2IndexMutationDeltas(
 		return errMalformedTextStorage("text-v2 root generation overflow")
 	}
 
+	const parallelTextV2AnalysisMin = 64
+	var (
+		preStates   []textDocumentStateValue
+		preAnalyses []textAnalyzedDocument
+		preHas      []bool
+		preErrs     []error
+	)
+	if len(orderedMutations) >= parallelTextV2AnalysisMin && opts.textMaterializationAdmit == nil {
+		workers := min(runtime.GOMAXPROCS(0), 12)
+		if workers > 1 {
+			eligible := 0
+			for i := range orderedMutations {
+				m := orderedMutations[i]
+				if m.setNew && m.preparedNew == nil && len(m.documentID) > 0 {
+					eligible++
+				}
+			}
+			if eligible > 1 {
+				if workers > eligible {
+					workers = eligible
+				}
+				preStates = make([]textDocumentStateValue, len(orderedMutations))
+				preAnalyses = make([]textAnalyzedDocument, len(orderedMutations))
+				preHas = make([]bool, len(orderedMutations))
+				preErrs = make([]error, len(orderedMutations))
+				workerOpts := opts
+				if workerOpts.templateResolver != nil {
+					workerOpts.templateResolver = &lockedTemplateV1Resolver{delegate: workerOpts.templateResolver}
+				}
+				var nextIdx atomic.Int64
+				var wg sync.WaitGroup
+				wg.Add(workers)
+				for range workers {
+					go func() {
+						defer wg.Done()
+						for {
+							i := int(nextIdx.Add(1) - 1)
+							if i >= len(orderedMutations) {
+								return
+							}
+							m := orderedMutations[i]
+							if !m.setNew || m.preparedNew != nil || len(m.documentID) == 0 {
+								continue
+							}
+							state, analysis, err := textMutationNewStateAndAnalysis(def, m, workerOpts)
+							preStates[i] = state
+							preAnalyses[i] = analysis
+							preErrs[i] = err
+							preHas[i] = true
+						}
+					}()
+				}
+				wg.Wait()
+			}
+		}
+	}
+
 	for mutationIndex, mutation := range orderedMutations {
 		if len(mutation.documentID) == 0 {
 			return errors.New("collections: text-v2 index maintenance document id cannot be empty")
@@ -317,6 +377,12 @@ func appendSingleTextV2IndexMutationDeltas(
 		if mutation.setNew {
 			if mutation.preparedNew != nil {
 				newState = *mutation.preparedNew
+			} else if preHas != nil && preHas[mutationIndex] {
+				if preErrs[mutationIndex] != nil {
+					return preErrs[mutationIndex]
+				}
+				newState = preStates[mutationIndex]
+				newAnalysis = preAnalyses[mutationIndex]
 			} else {
 				newState, newAnalysis, err = textMutationNewStateAndAnalysis(def, mutation, opts)
 				if err != nil {
