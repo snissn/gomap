@@ -58,6 +58,7 @@ const preparedInsertSchemaCopyReserveBytes = 32 << 10
 // view into a larger allocation does not meet that ownership contract.
 // It owns no durable identity or asset; only Commit may publish the batch.
 type PreparedInsertBatch struct {
+	mode               prepRowInsertMode
 	collection         *Collection
 	nativeTxn          *NativeJSONTxn
 	meta               CollectionMeta
@@ -404,6 +405,12 @@ func (c *Collection) PrepareInsertBatchOwned(ids, documents [][]byte, maxOwnedBy
 		return nil, fmt.Errorf("%w: collection catalog is not cached", ErrPreparedInsertResourceLimit)
 	}
 	meta := catalog.meta
+	if prepHybridIsEligibleMeta(meta) {
+		return c.prepHybridPrepareInsertBatchOwned(meta, ids, documents, maxOwnedBytes)
+	}
+	if prepRowIsEligibleMeta(meta) {
+		return c.prepRowPrepareInsertBatchOwned(meta, ids, documents, maxOwnedBytes)
+	}
 	if err := validatePreparedInsert(meta, ids, documents, maxOwnedBytes); err != nil {
 		return nil, err
 	}
@@ -714,6 +721,21 @@ func (r PreparedInsertSealReceipt) Wait(ctx context.Context) error {
 	return nil
 }
 
+// CommitPreparedInsertBatch consumes a PreparedInsertBatch created by
+// PrepareInsertBatchOwned on this collection and commits it atomically.
+func (c *Collection) CommitPreparedInsertBatch(prepared *PreparedInsertBatch) ([][]byte, error) {
+	if c == nil {
+		return nil, errCollectionNil
+	}
+	if prepared == nil {
+		return nil, errors.New("collections: prepared insert is nil")
+	}
+	if prepared.collection != c {
+		return nil, errors.New("collections: prepared insert belongs to a different collection")
+	}
+	return prepared.Commit()
+}
+
 func (p *PreparedInsertBatch) Commit() ([][]byte, error) {
 	resultIDs, receipt, err := p.CommitWithSealReceipt()
 	if err != nil {
@@ -728,6 +750,12 @@ func (p *PreparedInsertBatch) Commit() ([][]byte, error) {
 func (p *PreparedInsertBatch) CommitWithSealReceipt() ([][]byte, PreparedInsertSealReceipt, error) {
 	if p == nil || !p.state.CompareAndSwap(0, 1) {
 		return nil, PreparedInsertSealReceipt{}, errors.New("collections: prepared insert already consumed")
+	}
+	switch p.mode {
+	case prepRowInsertModeHybridHTAP:
+		return p.prepHybridCommitWithSealReceipt()
+	case prepRowInsertModeRowStore:
+		return p.prepRowCommitWithSealReceipt()
 	}
 	if p.nativeTxn != nil {
 		defer p.release()

@@ -1,0 +1,657 @@
+package collections
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	backenddb "github.com/snissn/gomap/TreeDB/db"
+	"go.mongodb.org/mongo-driver/v2/bson"
+)
+
+func TestRowGroupValueLogHelper(t *testing.T) {
+	// Nil safety.
+	ConfigureRowGroupValueLog(nil, 0)
+
+	// Default target + zero compression -> Block + LZ4.
+	var vlog backenddb.ValueLogOptions
+	ConfigureRowGroupValueLog(&vlog, 0)
+	if !vlog.ForcePointers {
+		t.Fatalf("ForcePointers=%v, want true", vlog.ForcePointers)
+	}
+	if vlog.PointerThreshold != 1 {
+		t.Fatalf("PointerThreshold=%d, want 1", vlog.PointerThreshold)
+	}
+	if vlog.BlockTargetCompressedBytes != 32<<10 {
+		t.Fatalf("BlockTargetCompressedBytes=%d, want %d", vlog.BlockTargetCompressedBytes, 32<<10)
+	}
+	if vlog.Compression != backenddb.ValueLogCompressionBlock || vlog.BlockCodec != backenddb.ValueLogBlockLZ4 {
+		t.Fatalf("compression=(%v,%v), want (Block,LZ4)", vlog.Compression, vlog.BlockCodec)
+	}
+
+	// Custom target + Auto compression -> AutoPolicy=ValueLogAutoSize.
+	autoVlog := backenddb.ValueLogOptions{
+		Compression: backenddb.ValueLogCompressionAuto,
+	}
+	ConfigureRowGroupValueLog(&autoVlog, 64<<10)
+	if autoVlog.BlockTargetCompressedBytes != 64<<10 {
+		t.Fatalf("BlockTargetCompressedBytes=%d, want %d", autoVlog.BlockTargetCompressedBytes, 64<<10)
+	}
+	if autoVlog.Compression != backenddb.ValueLogCompressionAuto || autoVlog.AutoPolicy != backenddb.ValueLogAutoSize {
+		t.Fatalf("auto=(%v,%v), want (Auto,AutoSize)", autoVlog.Compression, autoVlog.AutoPolicy)
+	}
+
+	// Smoke test: open DB with ConfigureRowGroupValueLog, insert, reopen, verify durability.
+	dir := t.TempDir()
+	opts := backenddb.Options{Dir: dir}
+	ConfigureRowGroupValueLog(&opts.ValueLog, 0)
+	d, err := backenddb.Open(opts)
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	mgr := NewCollectionManager(d)
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name:    "rowgroup_smoke",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+	}); err != nil {
+		_ = d.Close()
+		t.Fatalf("create collection: %v", err)
+	}
+	col, err := mgr.OpenCollection("rowgroup_smoke")
+	if err != nil {
+		_ = d.Close()
+		t.Fatalf("open collection: %v", err)
+	}
+	ids := make([][]byte, 64)
+	docs := make([][]byte, 64)
+	for i := range ids {
+		ids[i] = []byte(fmt.Sprintf("k-%04d", i))
+		docs[i] = []byte(fmt.Sprintf(`{"id":%d,"payload":"%s"}`, i, strings.Repeat("abc123", 16)))
+	}
+	if _, err := col.InsertBatch(ids, docs); err != nil {
+		_ = d.Close()
+		t.Fatalf("InsertBatch: %v", err)
+	}
+	if err := d.Checkpoint(); err != nil {
+		_ = d.Close()
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	reopened, err := backenddb.Open(opts)
+	if err != nil {
+		t.Fatalf("reopen db: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+	reopenedCol, err := NewCollectionManager(reopened).OpenCollection("rowgroup_smoke")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	for i := range ids {
+		got, err := reopenedCol.Get(ids[i])
+		if err != nil {
+			t.Fatalf("Get(%q): %v", ids[i], err)
+		}
+		if !bytes.Equal(got, docs[i]) {
+			t.Fatalf("Get(%q)=%q, want %q", ids[i], got, docs[i])
+		}
+	}
+}
+
+func TestHybridSidecarConfigHelper(t *testing.T) {
+	cols := []ColumnStoreColumn{
+		{Name: "row_id", Path: "row_id", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+		{Name: "kind", Path: "kind", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+	}
+	sortKey := []ColumnSortKey{{Column: "row_id", Direction: ColumnSortAscending}}
+	aggs := []ColumnAggregateMetadata{
+		{
+			Name: "count_commit",
+			Kind: ColumnAggregateCount,
+			Predicates: []ColumnPhysicalQueryPredicate{
+				{Column: "kind", Kind: ColumnPhysicalQueryPredicateEqual, Value: "commit"},
+			},
+		},
+	}
+	cfg := NewProjectedColumnSidecarConfig(cols, sortKey, aggs)
+	if !cfg.Enabled {
+		t.Fatalf("Enabled=false, want true")
+	}
+	if cfg.RetainedPayload != ColumnRetainedPayloadFull {
+		t.Fatalf("RetainedPayload=%q, want %q", cfg.RetainedPayload, ColumnRetainedPayloadFull)
+	}
+	if cfg.RetainedPayloadEncoding != ColumnRetainedPayloadEncodingJSON {
+		t.Fatalf("RetainedPayloadEncoding=%q, want %q", cfg.RetainedPayloadEncoding, ColumnRetainedPayloadEncodingJSON)
+	}
+	if cfg.Reconstruction != ColumnReconstructionRetainedPayloadAndColumns {
+		t.Fatalf("Reconstruction=%q, want %q", cfg.Reconstruction, ColumnReconstructionRetainedPayloadAndColumns)
+	}
+	if cfg.AssetManager == nil || cfg.AssetManager.Kind != ColumnAssetManagerValueLogShaped {
+		t.Fatalf("AssetManager=%+v, want Kind=%q", cfg.AssetManager, ColumnAssetManagerValueLogShaped)
+	}
+	if cfg.Locator == nil || cfg.Locator.Strategy != ColumnLocatorStrategyRoot {
+		t.Fatalf("Locator=%+v, want Strategy=%q", cfg.Locator, ColumnLocatorStrategyRoot)
+	}
+
+	// Mutating caller slices must not mutate cfg.
+	cols[0].Name = "mutated"
+	sortKey[0].Column = "mutated"
+	aggs[0].Name = "mutated"
+	aggs[0].Predicates[0].Value = "mutated"
+	if cfg.Columns[0].Name != "row_id" || cfg.SortKey[0].Column != "row_id" ||
+		cfg.AggregateMetadata[0].Name != "count_commit" || cfg.AggregateMetadata[0].Predicates[0].Value != "commit" {
+		t.Fatalf("NewProjectedColumnSidecarConfig aliased caller slices: %+v", cfg)
+	}
+}
+
+func TestPreparedInsertRowStore_JSON_TemplateV1_BSON(t *testing.T) {
+	formats := []struct {
+		name     string
+		format   DocumentFormat
+		walOff   bool
+		rawInput bool
+	}{
+		{name: "json_wal_on", format: DocumentFormatJSON, walOff: false},
+		{name: "json_wal_off", format: DocumentFormatJSON, walOff: true},
+		{name: "template_v1_raw_json_wal_on", format: DocumentFormatTemplateV1, walOff: false, rawInput: true},
+		{name: "template_v1_encoded_wal_on", format: DocumentFormatTemplateV1, walOff: false, rawInput: false},
+		{name: "template_v1_raw_json_wal_off", format: DocumentFormatTemplateV1, walOff: true, rawInput: true},
+		{name: "bson_wal_on", format: DocumentFormatBSON, walOff: false},
+		{name: "bson_wal_off", format: DocumentFormatBSON, walOff: true},
+	}
+
+	for _, tc := range formats {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			openOpts := backenddb.Options{Dir: dir}
+			if tc.walOff {
+				openOpts.Durability = backenddb.DurabilityWALOffRelaxed
+			} else {
+				enableColumnRetainedPlacementCommandWAL(t, dir)
+				openOpts.Durability = backenddb.DurabilityDurable
+			}
+			d, err := backenddb.Open(openOpts)
+			if err != nil {
+				t.Fatalf("open db: %v", err)
+			}
+			mgr := NewCollectionManager(d)
+			if _, err := mgr.CreateCollection(&CollectionMeta{
+				Name:    "rows",
+				Options: CollectionOptions{DocumentFormat: tc.format},
+			}); err != nil {
+				_ = d.Close()
+				t.Fatalf("CreateCollection: %v", err)
+			}
+			col, err := mgr.OpenCollection("rows")
+			if err != nil {
+				_ = d.Close()
+				t.Fatalf("OpenCollection: %v", err)
+			}
+
+			const n = 320 // >= 256 to exercise parallel chunking
+			ids := make([][]byte, n)
+			docs := make([][]byte, n)
+			for i := 0; i < n; i++ {
+				// Intentionally unsorted IDs to verify sorting.
+				idx := n - 1 - i
+				ids[i] = []byte(fmt.Sprintf("doc-%05d", idx))
+				jsonDoc := []byte(fmt.Sprintf(`{"row":%d,"kind":"evt","note":"payload-%05d"}`, idx, idx))
+				switch tc.format {
+				case DocumentFormatJSON:
+					docs[i] = jsonDoc
+				case DocumentFormatTemplateV1:
+					if tc.rawInput {
+						docs[i] = jsonDoc
+					} else {
+						enc, err := EncodeTemplateV1DocumentJSON(jsonDoc)
+						if err != nil {
+							_ = d.Close()
+							t.Fatalf("EncodeTemplateV1DocumentJSON: %v", err)
+						}
+						docs[i] = enc
+					}
+				case DocumentFormatBSON:
+					raw, err := bson.Marshal(bson.D{
+						{Key: "row", Value: int64(idx)},
+						{Key: "kind", Value: "evt"},
+						{Key: "note", Value: fmt.Sprintf("payload-%05d", idx)},
+					})
+					if err != nil {
+						_ = d.Close()
+						t.Fatalf("bson.Marshal: %v", err)
+					}
+					docs[i] = raw
+				}
+			}
+
+			// 1. maxOwnedBytes rejection.
+			if p, err := col.PrepareInsertBatchOwned(ids, docs, 64); p != nil || !errors.Is(err, ErrPreparedInsertResourceLimit) {
+				_ = d.Close()
+				t.Fatalf("small maxOwnedBytes=(%v,%v), want ErrPreparedInsertResourceLimit", p, err)
+			}
+
+			// 2. Duplicate ID rejection.
+			dupIDs := [][]byte{[]byte("dup-1"), []byte("dup-1")}
+			dupDocs := [][]byte{docs[0], docs[1]}
+			if p, err := col.PrepareInsertBatchOwned(dupIDs, dupDocs, preparedInsertTestRequestLimit); p != nil || !errors.Is(err, ErrDuplicateDocumentID) {
+				_ = d.Close()
+				t.Fatalf("duplicate ID=(%v,%v), want ErrDuplicateDocumentID", p, err)
+			}
+
+			// 3. Valid Prepare + CommitPreparedInsertBatch.
+			prepared, err := col.PrepareInsertBatchOwned(ids, docs, preparedInsertTestRequestLimit)
+			if err != nil {
+				_ = d.Close()
+				t.Fatalf("PrepareInsertBatchOwned: %v", err)
+			}
+			if prepared.OwnedBytes() <= 0 || prepared.ReservedBytes() < prepared.OwnedBytes() {
+				prepared.Abandon()
+				_ = d.Close()
+				t.Fatalf("unexpected accounting: owned=%d reserved=%d", prepared.OwnedBytes(), prepared.ReservedBytes())
+			}
+			gotIDs, err := col.CommitPreparedInsertBatch(prepared)
+			if err != nil {
+				_ = d.Close()
+				t.Fatalf("CommitPreparedInsertBatch: %v", err)
+			}
+			if len(gotIDs) != n {
+				_ = d.Close()
+				t.Fatalf("len(gotIDs)=%d, want %d", len(gotIDs), n)
+			}
+
+			// 4. Schema-change conflict rejection: prepare a second batch, mutate schema, commit must fail.
+			extraIDs := [][]byte{[]byte("extra-1")}
+			extraDocs := [][]byte{docs[0]}
+			stalePrepared, err := col.PrepareInsertBatchOwned(extraIDs, extraDocs, preparedInsertTestRequestLimit)
+			if err != nil {
+				_ = d.Close()
+				t.Fatalf("PrepareInsertBatchOwned extra: %v", err)
+			}
+			if tc.walOff {
+				if _, err := col.CreateIndex(IndexDefinition{Name: "by_kind", Field: "kind", ValueType: IndexValueString}); err != nil {
+					stalePrepared.Abandon()
+					_ = d.Close()
+					t.Fatalf("CreateIndex: %v", err)
+				}
+			} else {
+				// Under command_wal_v2, catalog index mutations are rejected; simulate
+				// a concurrent schema change by altering the captured prepared meta.
+				stalePrepared.meta.Indexes = append(stalePrepared.meta.Indexes, IndexDefinition{Name: "by_kind", Field: "kind", ValueType: IndexValueString})
+			}
+			if _, err := col.CommitPreparedInsertBatch(stalePrepared); err == nil {
+				_ = d.Close()
+				t.Fatalf("CommitPreparedInsertBatch after schema change succeeded, want error")
+			}
+
+			if err := d.Checkpoint(); err != nil {
+				_ = d.Close()
+				t.Fatalf("Checkpoint: %v", err)
+			}
+			if err := d.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+
+			// 5. Reopen durability check.
+			reopened, err := backenddb.Open(openOpts)
+			if err != nil {
+				t.Fatalf("reopen db: %v", err)
+			}
+			defer func() { _ = reopened.Close() }()
+			reopenedCol, err := NewCollectionManager(reopened).OpenCollection("rows")
+			if err != nil {
+				t.Fatalf("OpenCollection: %v", err)
+			}
+			for i := 0; i < n; i += 17 {
+				got, err := reopenedCol.Get(ids[i])
+				if err != nil {
+					t.Fatalf("Get(%q): %v", ids[i], err)
+				}
+				switch tc.format {
+				case DocumentFormatJSON:
+					if !bytes.Equal(got, docs[i]) {
+						t.Fatalf("Get(%q)=%q, want %q", ids[i], got, docs[i])
+					}
+				case DocumentFormatTemplateV1:
+					if !strings.Contains(string(got), fmt.Sprintf("payload-%05d", n-1-i)) {
+						t.Fatalf("Get(%q)=%q, missing expected payload", ids[i], got)
+					}
+				case DocumentFormatBSON:
+					if !bytes.Equal(got, docs[i]) {
+						t.Fatalf("Get(%q) BSON mismatch", ids[i])
+					}
+				}
+			}
+			if got, err := reopenedCol.Get([]byte("extra-1")); err != nil || got != nil {
+				t.Fatalf("Get(extra-1)=(%q,%v), want (nil,nil)", got, err)
+			}
+		})
+	}
+}
+
+func TestPreparedInsertHybridHTAP_RoundTripAndReopen(t *testing.T) {
+	dir := t.TempDir()
+	enableColumnRetainedPlacementCommandWAL(t, dir)
+	openOpts := backenddb.Options{
+		Dir:        dir,
+		Durability: backenddb.DurabilityDurable,
+	}
+	ConfigureRowGroupValueLog(&openOpts.ValueLog, 32<<10)
+	d, err := backenddb.Open(openOpts)
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+
+	cols := []ColumnStoreColumn{
+		{Name: "row_id", Path: "row_id", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+		{Name: "kind", Path: "kind", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+		{Name: "time_us", Path: "time_us", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+	}
+	sortKey := []ColumnSortKey{{Column: "time_us", Direction: ColumnSortAscending}}
+	aggs := []ColumnAggregateMetadata{
+		{
+			Name:        "count_by_kind",
+			GroupColumn: "kind",
+			Kind:        ColumnAggregateCount,
+		},
+		{
+			Name:        "min_time_us_by_kind",
+			GroupColumn: "kind",
+			Column:      "time_us",
+			Kind:        ColumnAggregateMin,
+		},
+	}
+	sidecarCfg := NewProjectedColumnSidecarConfig(cols, sortKey, aggs)
+	mgr := NewCollectionManager(d)
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name: "hybrid_events",
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatJSON,
+			ColumnStore:    sidecarCfg,
+		},
+	}); err != nil {
+		_ = d.Close()
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("hybrid_events")
+	if err != nil {
+		_ = d.Close()
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	const totalRows = 400
+	const batchSize = 200
+	wantCommitCount := 0
+	wantMinCommitTime := int64(1_700_000_000_000_000)
+
+	for b := 0; b < totalRows/batchSize; b++ {
+		ids := make([][]byte, batchSize)
+		docs := make([][]byte, batchSize)
+		for i := 0; i < batchSize; i++ {
+			row := b*batchSize + i
+			kind := "identity"
+			if row%2 == 0 {
+				kind = "commit"
+				wantCommitCount++
+			}
+			ts := wantMinCommitTime + int64(row)*1000
+			ids[i] = []byte(fmt.Sprintf("ev-%06d", row))
+			docs[i] = []byte(fmt.Sprintf(`{"row_id":%d,"kind":%q,"time_us":%d,"extra_payload":"non-projected-%06d"}`, row, kind, ts, row))
+		}
+		prepared, err := col.PrepareInsertBatchOwned(ids, docs, preparedInsertTestRequestLimit)
+		if err != nil {
+			_ = d.Close()
+			t.Fatalf("batch %d PrepareInsertBatchOwned: %v", b, err)
+		}
+		if _, err := col.CommitPreparedInsertBatch(prepared); err != nil {
+			_ = d.Close()
+			t.Fatalf("batch %d CommitPreparedInsertBatch: %v", b, err)
+		}
+	}
+
+	// Verify duplicate ID and maxOwnedBytes rejection on Hybrid HTAP.
+	if p, err := col.PrepareInsertBatchOwned([][]byte{[]byte("d1"), []byte("d1")}, [][]byte{[]byte(`{"row_id":1,"kind":"commit","time_us":1}`), []byte(`{"row_id":2,"kind":"commit","time_us":2}`)}, preparedInsertTestRequestLimit); p != nil || !errors.Is(err, ErrDuplicateDocumentID) {
+		_ = d.Close()
+		t.Fatalf("hybrid duplicate ID=(%v,%v), want ErrDuplicateDocumentID", p, err)
+	}
+	if p, err := col.PrepareInsertBatchOwned([][]byte{[]byte("x1")}, [][]byte{[]byte(`{"row_id":1,"kind":"commit","time_us":1}`)}, 16); p != nil || !errors.Is(err, ErrPreparedInsertResourceLimit) {
+		_ = d.Close()
+		t.Fatalf("hybrid small maxOwnedBytes=(%v,%v), want ErrPreparedInsertResourceLimit", p, err)
+	}
+
+	verifyHybrid := func(target *Collection, label string) {
+		// 1. Get(id) returns full JSON directly from primary B+Tree (including non-projected field).
+		for _, row := range []int{0, 137, 399} {
+			id := []byte(fmt.Sprintf("ev-%06d", row))
+			got, err := target.Get(id)
+			if err != nil {
+				t.Fatalf("%s Get(%q): %v", label, id, err)
+			}
+			wantExtra := fmt.Sprintf(`"extra_payload":"non-projected-%06d"`, row)
+			if !strings.Contains(string(got), wantExtra) {
+				t.Fatalf("%s Get(%q)=%q, missing %s", label, id, got, wantExtra)
+			}
+		}
+
+		// 2. PrepareQueryReadyColumnGeneration + RunQueryReadyColumnPhysicalQuery returns exact aggregates.
+		prepGen, err := target.PrepareQueryReadyColumnGeneration(context.Background(), QueryReadyColumnPreparationOptions{})
+		if err != nil {
+			t.Fatalf("%s PrepareQueryReadyColumnGeneration: %v", label, err)
+		}
+		defer func() { _ = prepGen.Close() }()
+
+		countRes, err := target.RunQueryReadyColumnPhysicalQuery(prepGen.Files(), ColumnPhysicalQueryRequest{
+			Kind:        ColumnPhysicalQueryGroupCount,
+			GroupColumn: "kind",
+			Predicates: []ColumnPhysicalQueryPredicate{
+				{Column: "kind", Kind: ColumnPhysicalQueryPredicateEqual, Value: "commit"},
+			},
+		})
+		if err != nil {
+			t.Fatalf("%s RunQueryReadyColumnPhysicalQuery(count): %v", label, err)
+		}
+		if len(countRes.Groups) != 1 || countRes.Groups[0].Key != "commit" || countRes.Groups[0].Count != wantCommitCount {
+			t.Fatalf("%s count groups=%+v, want [{Key:commit Count:%d}]", label, countRes.Groups, wantCommitCount)
+		}
+
+		minRes, err := target.RunQueryReadyColumnPhysicalQuery(prepGen.Files(), ColumnPhysicalQueryRequest{
+			Kind:        ColumnPhysicalQueryGroupMinInt64,
+			GroupColumn: "kind",
+			ValueColumn: "time_us",
+			Predicates: []ColumnPhysicalQueryPredicate{
+				{Column: "kind", Kind: ColumnPhysicalQueryPredicateEqual, Value: "commit"},
+			},
+		})
+		if err != nil {
+			t.Fatalf("%s RunQueryReadyColumnPhysicalQuery(min): %v", label, err)
+		}
+		if len(minRes.Groups) != 1 || minRes.Groups[0].Key != "commit" || minRes.Groups[0].Int64 != wantMinCommitTime {
+			t.Fatalf("%s min groups=%+v, want [{Key:commit Int64:%d}]", label, minRes.Groups, wantMinCommitTime)
+		}
+
+		// 3. ScanBorrowedDocumentsParallel scans non-projected fields across all rows.
+		var scanned atomic.Int64
+		var matchedExtra atomic.Int64
+		if err := target.ScanBorrowedDocumentsParallel(context.Background(), ParallelRowScanOptions{Workers: 4}, func(_ int, next func() (BorrowedDocumentRecord, bool, error)) error {
+			for {
+				rec, ok, err := next()
+				if err != nil {
+					return err
+				}
+				if !ok {
+					return nil
+				}
+				scanned.Add(1)
+				if bytes.Contains(rec.Document, []byte("non-projected-")) {
+					matchedExtra.Add(1)
+				}
+			}
+		}); err != nil {
+			t.Fatalf("%s ScanBorrowedDocumentsParallel: %v", label, err)
+		}
+		if scanned.Load() != totalRows || matchedExtra.Load() != totalRows {
+			t.Fatalf("%s parallel scan=(scanned=%d, matchedExtra=%d), want %d", label, scanned.Load(), matchedExtra.Load(), totalRows)
+		}
+	}
+
+	verifyHybrid(col, "before_reopen")
+
+	if err := d.Checkpoint(); err != nil {
+		_ = d.Close()
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	reopened, err := backenddb.Open(openOpts)
+	if err != nil {
+		t.Fatalf("reopen db: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+	reopenedCol, err := NewCollectionManager(reopened).OpenCollection("hybrid_events")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	verifyHybrid(reopenedCol, "after_reopen")
+}
+
+func BenchmarkPreparedInsertRowStoreVsInsertBatch(b *testing.B) {
+	const totalDocs = 50_000
+	const batchSize = 5_000
+
+	makeDocs := func() ([][][]byte, [][][]byte) {
+		numBatches := totalDocs / batchSize
+		batchIDs := make([][][]byte, numBatches)
+		batchDocs := make([][][]byte, numBatches)
+		for bi := 0; bi < numBatches; bi++ {
+			ids := make([][]byte, batchSize)
+			docs := make([][]byte, batchSize)
+			for i := 0; i < batchSize; i++ {
+				row := bi*batchSize + i
+				ids[i] = []byte(fmt.Sprintf("k-%07d", row))
+				docs[i] = []byte(fmt.Sprintf(`{"row":%d,"kind":"commit","did":"did:plc:user%05d","text":"hello world event payload %07d"}`, row, row%1000, row))
+			}
+			batchIDs[bi] = ids
+			batchDocs[bi] = docs
+		}
+		return batchIDs, batchDocs
+	}
+
+	batchIDs, batchDocs := makeDocs()
+
+	for _, format := range []DocumentFormat{DocumentFormatJSON, DocumentFormatTemplateV1} {
+		b.Run(fmt.Sprintf("%s/InsertBatch", format), func(b *testing.B) {
+			b.ReportAllocs()
+			for iter := 0; iter < b.N; iter++ {
+				b.StopTimer()
+				dir := b.TempDir()
+				opts := backenddb.Options{
+					Dir:        dir,
+					Durability: backenddb.DurabilityWALOffRelaxed,
+				}
+				ConfigureRowGroupValueLog(&opts.ValueLog, 32<<10)
+				d, err := backenddb.Open(opts)
+				if err != nil {
+					b.Fatal(err)
+				}
+				mgr := NewCollectionManager(d)
+				if _, err := mgr.CreateCollection(&CollectionMeta{
+					Name:    "bench",
+					Options: CollectionOptions{DocumentFormat: format},
+				}); err != nil {
+					_ = d.Close()
+					b.Fatal(err)
+				}
+				col, err := mgr.OpenCollection("bench")
+				if err != nil {
+					_ = d.Close()
+					b.Fatal(err)
+				}
+				b.StartTimer()
+				for bi := range batchIDs {
+					docs := batchDocs[bi]
+					if format == DocumentFormatTemplateV1 {
+						encoded := make([][]byte, len(docs))
+						for i, raw := range docs {
+							enc, err := EncodeTemplateV1DocumentJSON(raw)
+							if err != nil {
+								b.Fatal(err)
+							}
+							encoded[i] = enc
+						}
+						docs = encoded
+					}
+					if _, err := col.InsertBatch(batchIDs[bi], docs); err != nil {
+						b.Fatal(err)
+					}
+				}
+				b.StopTimer()
+				_ = d.Close()
+			}
+			b.ReportMetric(float64(totalDocs*b.N)/b.Elapsed().Seconds(), "docs/sec")
+		})
+
+		b.Run(fmt.Sprintf("%s/PreparedPipelined", format), func(b *testing.B) {
+			b.ReportAllocs()
+			for iter := 0; iter < b.N; iter++ {
+				b.StopTimer()
+				dir := b.TempDir()
+				opts := backenddb.Options{
+					Dir:        dir,
+					Durability: backenddb.DurabilityWALOffRelaxed,
+				}
+				ConfigureRowGroupValueLog(&opts.ValueLog, 32<<10)
+				d, err := backenddb.Open(opts)
+				if err != nil {
+					b.Fatal(err)
+				}
+				mgr := NewCollectionManager(d)
+				if _, err := mgr.CreateCollection(&CollectionMeta{
+					Name:    "bench",
+					Options: CollectionOptions{DocumentFormat: format},
+				}); err != nil {
+					_ = d.Close()
+					b.Fatal(err)
+				}
+				col, err := mgr.OpenCollection("bench")
+				if err != nil {
+					_ = d.Close()
+					b.Fatal(err)
+				}
+				b.StartTimer()
+				type prepRes struct {
+					p   *PreparedInsertBatch
+					err error
+				}
+				ch := make(chan prepRes, 2)
+				go func() {
+					defer close(ch)
+					for bi := range batchIDs {
+						p, err := col.PrepareInsertBatchOwned(batchIDs[bi], batchDocs[bi], preparedInsertTestRequestLimit)
+						ch <- prepRes{p: p, err: err}
+						if err != nil {
+							return
+						}
+					}
+				}()
+				for res := range ch {
+					if res.err != nil {
+						b.Fatal(res.err)
+					}
+					if _, err := col.CommitPreparedInsertBatch(res.p); err != nil {
+						b.Fatal(err)
+					}
+				}
+				b.StopTimer()
+				_ = d.Close()
+			}
+			b.ReportMetric(float64(totalDocs*b.N)/b.Elapsed().Seconds(), "docs/sec")
+		})
+	}
+}
