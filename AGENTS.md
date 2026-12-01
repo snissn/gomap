@@ -19,6 +19,19 @@
   adjacent tests enforce compression effectiveness. See `TreeDB/AGENTS.md` and
   the [TreeDB specs](TreeDB/docs/spec/README.md) for storage and recovery details.
 
+## TreeDB-Native Storage Rule (No Sidecar Indexes)
+
+- **All persistent search, index, and graph structures built on TreeDB MUST live
+  natively inside TreeDB data structures** (B+Tree roots, `collections`,
+  `text_v2`, `vector`/`column_store`) and rely on TreeDB's own bounded
+  `LeafPageReadCache` and `GroupedFrameCache`.
+- **Never** build unbounded full-dataset in-memory sidecar indexes (such as
+  duplicate Go-heap inverted indexes or full-dataset CSR graphs) outside TreeDB
+  to work around query latency. When a query path is slow, profile and fix it
+  natively inside TreeDB (`TreeDB/collections`, `TreeDB/db`, or native B+Tree
+  key layouts) so bounded laptop memory and disk compression hold at 100k+ file
+  scale.
+
 ## Benchmark profiling contract
 
 Use `unified-bench -profile-dir` and the [profile workflow](cmd/unified_bench/README.md#standard-profile-workflow-benchprof);
