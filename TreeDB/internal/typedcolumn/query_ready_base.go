@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc32"
+	"io"
 	"math"
 	"os"
 	"runtime"
@@ -71,17 +72,18 @@ type QueryReadyBaseDependency struct {
 }
 
 type QueryReadyBaseBuildStats struct {
-	Parts            int
-	Rows             int64
-	InputBytes       int64
-	OutputBytes      int64
-	BytesCopied      int64
-	BytesHashed      int64
-	BytesChecksummed int64
-	ExecutionBytes   int64
-	ExecutionColumns int
-	ValidationTime   time.Duration
-	BuildTime        time.Duration
+	Parts                  int
+	Rows                   int64
+	InputBytes             int64
+	OutputBytes            int64
+	PeakEncodedBufferBytes int64
+	BytesCopied            int64
+	BytesHashed            int64
+	BytesChecksummed       int64
+	ExecutionBytes         int64
+	ExecutionColumns       int
+	ValidationTime         time.Duration
+	BuildTime              time.Duration
 }
 
 type QueryReadyBaseBuildResult struct {
@@ -236,6 +238,7 @@ func BuildQueryReadyBaseGeneration(identity QueryReadyBaseIdentity, inputs []Que
 			result.Stats.OutputBytes = int64(len(dst))
 		}
 	}
+	result.Stats.PeakEncodedBufferBytes = int64(len(result.Bytes))
 	result.Stats.BuildTime = time.Since(started)
 	return result, nil
 }
@@ -504,6 +507,46 @@ func (p *QueryReadyBaseStreamingPlan) EstimatedPeakBytes() (int64, error) {
 	return outputBound + peakWorkspace + fixedBuildBytes + metadata, nil
 }
 
+// EstimatedStreamingFilePeakBytes bounds the peak Go heap required by
+// EmitToReadWriterAt when streaming part images, execution sidecars, and QRGD
+// directly to a segment file without allocating a monolithic output buffer.
+func (p *QueryReadyBaseStreamingPlan) EstimatedStreamingFilePeakBytes() (int64, error) {
+	if p == nil || p.totalBytes < 0 {
+		return 0, errors.New("typedcolumn: invalid query-ready streaming plan")
+	}
+	const fixedBuildBytes = int64(64 << 10)
+	metadata := int64(len(p.parts)) * (1024 + 64)
+	if len(p.parts) != 0 && metadata/int64(len(p.parts)) != 1088 {
+		return 0, errors.New("typedcolumn: query-ready streaming metadata size overflow")
+	}
+	headerAndTable := int64(queryReadyBaseHeaderBytes) + int64(len(p.parts))*int64(queryReadyBasePartEntryBytes)
+	emitWorkers := int64(p.emitWorkers)
+	if emitWorkers < 1 {
+		emitWorkers = 1
+	}
+	if p.maxLiveBytes > 0 && p.maxLiveBytes > math.MaxInt64/emitWorkers {
+		return 0, errors.New("typedcolumn: query-ready streaming live workspace overflow")
+	}
+	liveWorkspace := p.maxLiveBytes * emitWorkers
+	// Phase 2 (column-at-a-time QRGD loser-tree merge + streaming WriteAt) runs
+	// strictly after Phase 1 emitter buffers are released.
+	var dictMergeWorkspace int64
+	if p.maxGlobalDictBytes > 0 {
+		if int64(p.maxGlobalDictBytes) > math.MaxInt64/QueryReadyGlobalDictMergeWorkspaceMultiplier {
+			return 0, errors.New("typedcolumn: query-ready streaming global dictionary workspace overflow")
+		}
+		dictMergeWorkspace = int64(p.maxGlobalDictBytes) * QueryReadyGlobalDictMergeWorkspaceMultiplier
+	}
+	phasePeak := liveWorkspace
+	if dictMergeWorkspace > phasePeak {
+		phasePeak = dictMergeWorkspace
+	}
+	if phasePeak > math.MaxInt64-headerAndTable || phasePeak+headerAndTable > math.MaxInt64-fixedBuildBytes || phasePeak+headerAndTable+fixedBuildBytes > math.MaxInt64-metadata {
+		return 0, errors.New("typedcolumn: query-ready streaming file peak size overflow")
+	}
+	return phasePeak + headerAndTable + fixedBuildBytes + metadata, nil
+}
+
 // Emit rereads every source through load, validates it against pass-one
 // metadata, and writes the deterministic QRBG payload without retaining prior
 // sources. A mismatch fails closed before that source is emitted.
@@ -648,7 +691,239 @@ func (p *QueryReadyBaseStreamingPlan) Emit(load func(int) (QueryReadyBasePartInp
 	table := out[queryReadyBaseHeaderBytes : queryReadyBaseHeaderBytes+len(p.parts)*queryReadyBasePartEntryBytes]
 	binary.LittleEndian.PutUint32(out[56:60], crc32.Checksum(table, queryReadyBaseCRCTable))
 	binary.LittleEndian.PutUint32(out[52:56], queryReadyBaseHeaderChecksum(out[:queryReadyBaseHeaderBytes]))
-	return QueryReadyBaseBuildResult{Bytes: out, Dependencies: dependencies, Stats: QueryReadyBaseBuildStats{Parts: len(p.parts), Rows: rows, InputBytes: inputBytes, OutputBytes: int64(len(out)), BytesCopied: inputBytes + executionBytes, BytesHashed: inputBytes + executionBytes, BytesChecksummed: int64(len(table) + queryReadyBaseHeaderBytes), ExecutionBytes: executionBytes, ExecutionColumns: executionColumns, ValidationTime: p.validationTime, BuildTime: time.Since(started) + p.validationTime}}, nil
+	return QueryReadyBaseBuildResult{Bytes: out, Dependencies: dependencies, Stats: QueryReadyBaseBuildStats{Parts: len(p.parts), Rows: rows, InputBytes: inputBytes, OutputBytes: int64(len(out)), PeakEncodedBufferBytes: int64(len(out)), BytesCopied: inputBytes + executionBytes, BytesHashed: inputBytes + executionBytes, BytesChecksummed: int64(len(table) + queryReadyBaseHeaderBytes), ExecutionBytes: executionBytes, ExecutionColumns: executionColumns, ValidationTime: p.validationTime, BuildTime: time.Since(started) + p.validationTime}}, nil
+}
+
+// EmitToReadWriterAt streams the deterministic QRBG v4 container directly to rw
+// using concurrent WriteAt calls without allocating a monolithic output buffer.
+// Returned QueryReadyBaseBuildResult.Bytes is nil; OutputBytes reports the exact
+// container length written to rw, and PeakEncodedBufferBytes bounds the in-memory
+// buffers held during emission.
+func (p *QueryReadyBaseStreamingPlan) EmitToReadWriterAt(rw interface {
+	io.ReaderAt
+	io.WriterAt
+}, load func(int) (QueryReadyBasePartInput, error)) (QueryReadyBaseBuildResult, error) {
+	if p == nil || rw == nil || load == nil {
+		return QueryReadyBaseBuildResult{}, errors.New("typedcolumn: invalid query-ready streaming file emit")
+	}
+	started := time.Now()
+	headerAndTableLen := queryReadyBaseHeaderBytes + len(p.parts)*queryReadyBasePartEntryBytes
+	headerAndTable := make([]byte, headerAndTableLen)
+	binary.LittleEndian.PutUint32(headerAndTable[0:4], queryReadyBaseMagic)
+	binary.LittleEndian.PutUint16(headerAndTable[4:6], queryReadyBaseVersion)
+	binary.LittleEndian.PutUint64(headerAndTable[8:16], p.identity.Generation)
+	copy(headerAndTable[16:48], p.identity.SchemaHash[:])
+	binary.LittleEndian.PutUint32(headerAndTable[48:52], uint32(len(p.parts)))
+	binary.LittleEndian.PutUint64(headerAndTable[64:72], uint64(p.payloadOffset))
+	binary.LittleEndian.PutUint64(headerAndTable[72:80], uint64(p.totalBytes))
+
+	if pad := p.payloadOffset - headerAndTableLen; pad > 0 {
+		if err := writeZerosAt(rw, int64(headerAndTableLen), pad); err != nil {
+			return QueryReadyBaseBuildResult{}, err
+		}
+	}
+
+	dependencies := make([]QueryReadyBaseDependency, len(p.parts))
+	partDictMetas := make([]streamPartDictMeta, len(p.parts))
+	emitOne := func(i int) error {
+		expected := p.parts[i]
+		input, err := load(expected.ordinal)
+		if err != nil {
+			return err
+		}
+		parsed, execution, columns, err := inspectQueryReadyBasePart(p.identity, input)
+		if err != nil {
+			return err
+		}
+		if input.SourceGeneration != expected.sourceGeneration || input.PrimaryIDMode != expected.primaryIDMode || input.PrimaryIDBase != expected.primaryIDBase || parsed.PartID != expected.partID || parsed.Rows != expected.rows || len(input.Image.Bytes) != expected.imageBytes || sha256.Sum256(input.Image.Bytes) != expected.imageChecksum || len(execution) != expected.executionBytes || sha256.Sum256(execution) != expected.executionChecksum || columns != expected.executionColumns {
+			return fmt.Errorf("typedcolumn: query-ready streaming source[%d] changed between plan and emit", i)
+		}
+		// Zero alignment gaps preceding image and execution sidecar.
+		prevEnd := p.payloadOffset
+		if i > 0 {
+			prevEnd = p.parts[i-1].executionOffset + p.parts[i-1].executionBytes
+		}
+		if gap := expected.imageOffset - prevEnd; gap > 0 {
+			if err := writeZerosAt(rw, int64(prevEnd), gap); err != nil {
+				return err
+			}
+		}
+		if err := writeAllAt(rw, input.Image.Bytes, int64(expected.imageOffset)); err != nil {
+			return err
+		}
+		imgEnd := expected.imageOffset + expected.imageBytes
+		if gap := expected.executionOffset - imgEnd; gap > 0 {
+			if err := writeZerosAt(rw, int64(imgEnd), gap); err != nil {
+				return err
+			}
+		}
+		if err := writeAllAt(rw, execution, int64(expected.executionOffset)); err != nil {
+			return err
+		}
+
+		// Record lightweight dictionary metadata for Phase 2 without retaining image bytes.
+		meta := streamPartDictMeta{imageOffset: expected.imageOffset}
+		if descSec, derr := parsed.singleSection(ColumnPartImageSectionDescriptor); derr == nil {
+			_, descCols, cerr := decodeColumnPartDescriptorSection(input.Image.Bytes[descSec.Offset : descSec.Offset+descSec.Length])
+			if cerr != nil {
+				return cerr
+			}
+			for _, c := range descCols {
+				if c.Definition.Type == ColumnTypeLowCardinalityCode {
+					meta.stringCols = append(meta.stringCols, c.Definition.Name)
+					if c.Definition.Encoding == EncodingNullableInt64 {
+						meta.nullableCol = append(meta.nullableCol, c.Definition.Name)
+					}
+				}
+			}
+		} else {
+			return derr
+		}
+		dictSecs := parsed.sectionsByKind(ColumnPartImageSectionDictionaries)
+		if len(dictSecs) > 1 {
+			return fmt.Errorf("typedcolumn: image has %d dictionary sections, want 1", len(dictSecs))
+		}
+		if len(dictSecs) == 1 {
+			meta.hasDictSec = true
+			meta.dictSec = dictSecs[0]
+		}
+		partDictMetas[i] = meta
+
+		entryOff := queryReadyBaseHeaderBytes + i*queryReadyBasePartEntryBytes
+		entry := headerAndTable[entryOff : entryOff+queryReadyBasePartEntryBytes]
+		binary.LittleEndian.PutUint64(entry[0:8], expected.sourceGeneration)
+		binary.LittleEndian.PutUint64(entry[8:16], expected.partID)
+		binary.LittleEndian.PutUint64(entry[16:24], uint64(expected.imageOffset))
+		binary.LittleEndian.PutUint64(entry[24:32], uint64(expected.imageBytes))
+		binary.LittleEndian.PutUint64(entry[32:40], uint64(expected.rows))
+		binary.LittleEndian.PutUint64(entry[40:48], uint64(parsed.ManifestBytes))
+		copy(entry[48:80], expected.imageChecksum[:])
+		binary.LittleEndian.PutUint64(entry[80:88], uint64(expected.primaryIDBase))
+		entry[88] = byte(expected.primaryIDMode)
+		binary.LittleEndian.PutUint64(entry[96:104], uint64(expected.executionOffset))
+		binary.LittleEndian.PutUint64(entry[104:112], uint64(expected.executionBytes))
+		copy(entry[112:144], expected.executionChecksum[:])
+		dependencies[i] = QueryReadyBaseDependency{SourceGeneration: expected.sourceGeneration, PartID: expected.partID, Rows: expected.rows, ImageBytes: expected.imageBytes, ImageChecksum: expected.imageChecksum, PrimaryIDMode: expected.primaryIDMode, PrimaryIDBase: expected.primaryIDBase}
+		return nil
+	}
+
+	workers := p.emitWorkers
+	if workers <= 0 {
+		workers = 1
+	}
+	workers = min(workers, runtime.GOMAXPROCS(0), len(p.parts), 8)
+	if len(p.parts) < 4 || workers <= 1 {
+		for i := range p.parts {
+			if err := emitOne(i); err != nil {
+				return QueryReadyBaseBuildResult{}, err
+			}
+		}
+	} else {
+		var nextPart atomic.Int64
+		var failed atomic.Bool
+		workerErrs := make([]error, workers)
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for w := 0; w < workers; w++ {
+			go func(worker int) {
+				defer wg.Done()
+				for {
+					if failed.Load() {
+						return
+					}
+					i := int(nextPart.Add(1) - 1)
+					if i >= len(p.parts) {
+						return
+					}
+					if err := emitOne(i); err != nil {
+						workerErrs[worker] = err
+						failed.Store(true)
+						return
+					}
+				}
+			}(w)
+		}
+		wg.Wait()
+		for _, err := range workerErrs {
+			if err != nil {
+				return QueryReadyBaseBuildResult{}, err
+			}
+		}
+	}
+
+	var rows, inputBytes, executionBytes int64
+	var executionColumns int
+	for _, expected := range p.parts {
+		rows += int64(expected.rows)
+		inputBytes += int64(expected.imageBytes)
+		executionBytes += int64(expected.executionBytes)
+		executionColumns += expected.executionColumns
+	}
+
+	finalTotalBytes := p.totalBytes
+	var dictPeakBytes int64
+	var gdChecksummed int64
+	if len(p.parts) > 0 {
+		gdOffset, err := queryReadyBaseAlign(p.totalBytes, queryReadyBasePayloadAlignment)
+		if err != nil {
+			return QueryReadyBaseBuildResult{}, err
+		}
+		gdWorkers := p.emitWorkers
+		if gdWorkers < 1 {
+			gdWorkers = 1
+		}
+		gdLen, gdCRC, peakBuf, err := streamQueryReadyGlobalDictSection(rw, int64(gdOffset), partDictMetas, gdWorkers)
+		if err != nil {
+			return QueryReadyBaseBuildResult{}, err
+		}
+		dictPeakBytes = peakBuf
+		if gdLen > 0 {
+			if pad := gdOffset - p.totalBytes; pad > 0 {
+				if err := writeZerosAt(rw, int64(p.totalBytes), pad); err != nil {
+					return QueryReadyBaseBuildResult{}, err
+				}
+			}
+			finalTotalBytes = gdOffset + gdLen
+			gdChecksummed = int64(gdLen)
+			binary.LittleEndian.PutUint64(headerAndTable[72:80], uint64(finalTotalBytes))
+			binary.LittleEndian.PutUint64(headerAndTable[80:88], uint64(gdOffset))
+			binary.LittleEndian.PutUint64(headerAndTable[88:96], uint64(gdLen))
+			binary.LittleEndian.PutUint32(headerAndTable[96:100], gdCRC)
+			clear(headerAndTable[100:128])
+		}
+	}
+
+	table := headerAndTable[queryReadyBaseHeaderBytes:headerAndTableLen]
+	binary.LittleEndian.PutUint32(headerAndTable[56:60], crc32.Checksum(table, queryReadyBaseCRCTable))
+	binary.LittleEndian.PutUint32(headerAndTable[52:56], queryReadyBaseHeaderChecksum(headerAndTable[:queryReadyBaseHeaderBytes]))
+	if err := writeAllAt(rw, headerAndTable, 0); err != nil {
+		return QueryReadyBaseBuildResult{}, err
+	}
+
+	emitWorkerCount := int64(max(1, workers))
+	phasePeak := p.maxLiveBytes * emitWorkerCount
+	if dictPeakBytes > phasePeak {
+		phasePeak = dictPeakBytes
+	}
+	peakBufBytes := int64(headerAndTableLen) + phasePeak
+
+	return QueryReadyBaseBuildResult{
+		Dependencies: dependencies,
+		Stats: QueryReadyBaseBuildStats{
+			Parts:                  len(p.parts),
+			Rows:                   rows,
+			InputBytes:             inputBytes,
+			OutputBytes:            int64(finalTotalBytes),
+			PeakEncodedBufferBytes: peakBufBytes,
+			BytesCopied:            inputBytes + executionBytes,
+			BytesHashed:            inputBytes + executionBytes,
+			BytesChecksummed:       int64(headerAndTableLen) + gdChecksummed,
+			ExecutionBytes:         executionBytes,
+			ExecutionColumns:       executionColumns,
+			ValidationTime:         p.validationTime,
+			BuildTime:              time.Since(started) + p.validationTime,
+		},
+	}, nil
 }
 
 func validateContiguousRowLocatorForDensePartLocal(image ColumnPartImage, desc ColumnPartDescriptor) (bool, error) {
@@ -1482,7 +1757,8 @@ func queryReadyBaseValidateZeroPadding(data []byte, label string) error {
 	return nil
 }
 
-// QueryReadyGlobalDictMergeWorkspaceMultiplier bounds the temporary Go map,
-// string slice, remap table, and encoded buffer workspace allocated by
-// buildQueryReadyGlobalDictSection relative to EstimateQueryReadyGlobalDictUpperBound.
-const QueryReadyGlobalDictMergeWorkspaceMultiplier = int64(8)
+// QueryReadyGlobalDictMergeWorkspaceMultiplier bounds the pointer-free raw
+// dictionary cursors, remap arrays, and merged column buffers allocated by the
+// range-partitioned K-way loser-tree QRGD merger relative to
+// EstimateQueryReadyGlobalDictUpperBound.
+const QueryReadyGlobalDictMergeWorkspaceMultiplier = int64(3)

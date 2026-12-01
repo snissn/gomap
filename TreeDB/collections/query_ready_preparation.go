@@ -438,7 +438,7 @@ func (c *Collection) PrepareQueryReadyColumnGeneration(ctx context.Context, opti
 	if err != nil {
 		return nil, err
 	}
-	buildWorkingBytes, err := plan.EstimatedPeakBytes()
+	buildWorkingBytes, err := plan.EstimatedStreamingFilePeakBytes()
 	if err != nil {
 		return nil, err
 	}

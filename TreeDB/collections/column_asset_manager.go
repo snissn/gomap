@@ -575,6 +575,215 @@ func writeColumnAssetToManagerWithStats(rootDir string, cfg ColumnStoreConfig, p
 	return writeColumnAssetToManagerSegmentWithStats(rootDir, cfg, payload, kind, generation, partID, columnAssetM12ASegmentFileID)
 }
 
+// ColumnAssetStreamReadWriter exposes offset-relative WriteAt/ReadAt access
+// anchored at an aligned segment payload offset for streaming large column
+// assets directly to disk without materializing a monolithic Go byte slice.
+type ColumnAssetStreamReadWriter interface {
+	io.ReaderAt
+	io.WriterAt
+}
+
+type columnAssetBoundedSegmentRW struct {
+	file       *os.File
+	baseOffset int64
+}
+
+func (b *columnAssetBoundedSegmentRW) WriteAt(p []byte, off int64) (int, error) {
+	if off < 0 || off > math.MaxInt64-b.baseOffset {
+		return 0, errors.New("collections: column asset stream write offset out of range")
+	}
+	return b.file.WriteAt(p, b.baseOffset+off)
+}
+
+func (b *columnAssetBoundedSegmentRW) ReadAt(p []byte, off int64) (int, error) {
+	if off < 0 || off > math.MaxInt64-b.baseOffset {
+		return 0, errors.New("collections: column asset stream read offset out of range")
+	}
+	return b.file.ReadAt(p, b.baseOffset+off)
+}
+
+func writeColumnAssetStreamToManager(rootDir string, cfg ColumnStoreConfig, kind ColumnAssetKind, generation, partID uint64, writeFn func(ColumnAssetStreamReadWriter) (int64, error)) (ColumnAssetRef, error) {
+	ref, _, err := writeColumnAssetStreamToManagerSegmentWithStats(rootDir, cfg, kind, generation, partID, columnAssetM12ASegmentFileID, writeFn)
+	return ref, err
+}
+
+func writeColumnAssetStreamToManagerSegmentWithStats(rootDir string, cfg ColumnStoreConfig, kind ColumnAssetKind, generation, partID uint64, fileID uint32, writeFn func(ColumnAssetStreamReadWriter) (int64, error)) (ColumnAssetRef, columnPhysicalAssetSegmentCloseStats, error) {
+	if cfg.AssetManager == nil {
+		return ColumnAssetRef{}, columnPhysicalAssetSegmentCloseStats{}, errors.New("collections: column physical asset write requires asset manager")
+	}
+	if cfg.AssetManager.Kind != ColumnAssetManagerValueLogShaped {
+		return ColumnAssetRef{}, columnPhysicalAssetSegmentCloseStats{}, fmt.Errorf("collections: unsupported column asset manager %q", cfg.AssetManager.Kind)
+	}
+	if !cfg.AssetManager.IsolatedNamespace {
+		return ColumnAssetRef{}, columnPhysicalAssetSegmentCloseStats{}, errors.New("collections: column physical asset write requires isolated namespace")
+	}
+	if writeFn == nil {
+		return ColumnAssetRef{}, columnPhysicalAssetSegmentCloseStats{}, errors.New("collections: column physical asset stream writer is nil")
+	}
+	if generation == 0 || partID == 0 {
+		return ColumnAssetRef{}, columnPhysicalAssetSegmentCloseStats{}, errors.New("collections: column physical asset write requires generation and part_id")
+	}
+	if fileID == 0 {
+		return ColumnAssetRef{}, columnPhysicalAssetSegmentCloseStats{}, errors.New("collections: column physical asset write requires file_id")
+	}
+	namespace, err := columnAssetManagerNamespaceForRoot(rootDir, cfg.AssetManager.Namespace)
+	if err != nil {
+		return ColumnAssetRef{}, columnPhysicalAssetSegmentCloseStats{}, err
+	}
+	if err := ensureColumnAssetManagerNamespace(namespace); err != nil {
+		return ColumnAssetRef{}, columnPhysicalAssetSegmentCloseStats{}, err
+	}
+	ref := ColumnAssetRef{
+		Kind:       kind,
+		Namespace:  cfg.AssetManager.Namespace,
+		Generation: generation,
+		PartID:     partID,
+		FileID:     fileID,
+	}
+	assetPath, err := columnAssetSegmentPath(rootDir, ref)
+	if err != nil {
+		return ColumnAssetRef{}, columnPhysicalAssetSegmentCloseStats{}, err
+	}
+	segmentLock := columnAssetSegmentWriteLock(assetPath)
+	segmentLock.Lock()
+	defer segmentLock.Unlock()
+	file, needsDirSync, created, err := openColumnAssetSegmentStreamFile(assetPath)
+	if err != nil {
+		return ColumnAssetRef{}, columnPhysicalAssetSegmentCloseStats{}, err
+	}
+	if created {
+		if err := durabilitycut.EmitNamespace(durabilitycut.NamespaceCreate, durabilitycut.ResourceAuxiliary, namespace.SegmentDir, "", assetPath); err != nil {
+			_ = file.Close()
+			_ = os.Remove(assetPath)
+			return ColumnAssetRef{}, columnPhysicalAssetSegmentCloseStats{}, err
+		}
+		clearColumnAssetSegmentDirSyncKnown(assetPath)
+	}
+	var closeStats columnPhysicalAssetSegmentCloseStats
+	closeFile := true
+	defer func() {
+		if closeFile {
+			_ = file.Close()
+		}
+	}()
+	rollbackOffset := int64(-1)
+	fail := func(cause error) (ColumnAssetRef, columnPhysicalAssetSegmentCloseStats, error) {
+		var cleanupErr error
+		if created {
+			if closeFile {
+				cleanupErr = errors.Join(cleanupErr, file.Close())
+				closeFile = false
+			}
+			if rmErr := os.Remove(assetPath); rmErr != nil && !os.IsNotExist(rmErr) {
+				cleanupErr = errors.Join(cleanupErr, rmErr)
+			}
+			clearColumnAssetSegmentDirSyncKnown(assetPath)
+		} else if rollbackOffset >= 0 {
+			if closeFile {
+				cleanupErr = errors.Join(cleanupErr, file.Truncate(rollbackOffset), file.Sync())
+			} else {
+				reopened, roErr := os.OpenFile(assetPath, os.O_RDWR, 0o600)
+				if roErr != nil {
+					cleanupErr = errors.Join(cleanupErr, roErr)
+				} else {
+					cleanupErr = errors.Join(cleanupErr, reopened.Truncate(rollbackOffset), reopened.Sync(), reopened.Close())
+				}
+			}
+		}
+		return ColumnAssetRef{}, closeStats, errors.Join(cause, cleanupErr)
+	}
+	offset, err := file.Seek(0, io.SeekEnd)
+	if err != nil {
+		return fail(err)
+	}
+	rollbackOffset = offset
+	alignment := columnAssetSegmentPayloadAlignment(kind, cfg)
+	padding := columnAssetSegmentPrefixPadding(offset, alignment)
+	if padding > 0 {
+		written, err := writeColumnAssetSegmentZeroPadding(file, padding)
+		if err != nil {
+			return fail(err)
+		}
+		if written != padding {
+			return fail(io.ErrShortWrite)
+		}
+		offset += int64(padding)
+	}
+	rw := &columnAssetBoundedSegmentRW{file: file, baseOffset: offset}
+	length, err := writeFn(rw)
+	if err != nil {
+		return fail(err)
+	}
+	if length <= 0 {
+		return fail(errors.New("collections: column physical asset stream payload is empty"))
+	}
+	if err := file.Truncate(offset + length); err != nil {
+		return fail(err)
+	}
+	// Compute CRC-32C sequentially via ReadAt without mapping the open file
+	// (Windows-safe: avoids mmap/truncate conflicts on active write handles).
+	const crcChunkBytes = int64(256 << 10)
+	bufLen := crcChunkBytes
+	if length < bufLen {
+		bufLen = length
+	}
+	crcBuf := make([]byte, int(bufLen))
+	var checksum uint32
+	for pos := int64(0); pos < length; {
+		chunk := length - pos
+		if chunk > int64(len(crcBuf)) {
+			chunk = int64(len(crcBuf))
+		}
+		readBuf := crcBuf[:int(chunk)]
+		var filled int
+		for filled < len(readBuf) {
+			n, rerr := file.ReadAt(readBuf[filled:], offset+pos+int64(filled))
+			filled += n
+			if rerr != nil {
+				if errors.Is(rerr, io.EOF) && filled == len(readBuf) {
+					break
+				}
+				return fail(rerr)
+			}
+			if n == 0 {
+				return fail(io.ErrUnexpectedEOF)
+			}
+		}
+		checksum = crc.Update(checksum, readBuf)
+		pos += chunk
+	}
+	ref.Offset = offset
+	ref.Length = length
+	ref.Checksum = checksum
+	start := time.Now()
+	closeStats.FileSyncCount++
+	if err := syncColumnAssetSegmentFileObserved(file, namespace.SegmentDir); err != nil {
+		closeStats.FileSync += time.Since(start)
+		return fail(err)
+	}
+	closeStats.FileSync += time.Since(start)
+	if needsDirSync {
+		start = time.Now()
+		if err := syncColumnAssetSegmentDirForPublish(namespace.SegmentDir); err != nil {
+			closeStats.DirSync += time.Since(start)
+			return fail(err)
+		}
+		closeStats.DirSync += time.Since(start)
+	}
+	start = time.Now()
+	closeFile = false
+	if err := file.Close(); err != nil {
+		closeStats.FileClose += time.Since(start)
+		return fail(err)
+	}
+	closeStats.FileClose += time.Since(start)
+	if needsDirSync {
+		markColumnAssetSegmentDirSynced(assetPath)
+	}
+	closeStats.SyncEpochCount = 1
+	return ref, closeStats, nil
+}
+
 func writeColumnAssetToManagerWithStableResource(rootDir string, cfg ColumnStoreConfig, payload []byte, kind ColumnAssetKind, generation, partID uint64) (ColumnAssetRef, *rootpublication.StableResourceToken, error) {
 	var token *rootpublication.StableResourceToken
 	capture := func(file, parent *os.File, ref ColumnAssetRef, namespace columnAssetManagerNamespace, namespaceNeedsSync bool) (bool, error) {
@@ -1846,6 +2055,23 @@ func initializeColumnPhysicalAssetSegmentAppenderStableOpen(appender *columnPhys
 		hook(appender.fileID)
 	}
 	return appender, nil
+}
+
+func openColumnAssetSegmentStreamFile(assetPath string) (*os.File, bool, bool, error) {
+	// Stream writers hold the segment lock and use offset-explicit WriteAt,
+	// which Go rejects on O_APPEND handles.
+	file, err := os.OpenFile(assetPath, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+	if err == nil {
+		return file, true, true, nil
+	}
+	if !errors.Is(err, os.ErrExist) {
+		return nil, false, false, err
+	}
+	file, err = os.OpenFile(assetPath, os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, false, false, err
+	}
+	return file, !columnAssetSegmentDirSyncKnown(assetPath), false, nil
 }
 
 func openColumnAssetSegmentAppendFile(assetPath string) (*os.File, bool, bool, error) {

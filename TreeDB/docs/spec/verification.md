@@ -5291,3 +5291,26 @@ vs `Slop: 1` and embedded oversized query tokens), oversized-only query and
 snippet handling, `MaxTokenBytes` persistence across reopen with empty
 `StopWords`, and identical fail-closed rejection of invalid `MaxTokenBytes`
 and oversized stopwords across both ordinary and admitted native COW paths.
+
+### Streaming QRBG and order-preserving QRGD V1 controls (#6014)
+
+`typedcolumn/TestQueryReadyStreamingEmitToReadWriterAtByteParityAndReopen`,
+`typedcolumn/TestQueryReadyGlobalDictLexSortedAndZeroAllocFindValue`,
+`typedcolumn/TestQueryReadyGlobalDictLoserTreeDeterminismNullableAndUnsortedFallback`,
+`typedcolumn/TestQueryReadyGlobalDictRejectsOutOfOrderLexSortedAndDuplicateRawCodes`,
+`typedcolumn/TestQueryReadyStreamingSparseSkippedColumnByteParity`,
+`typedcolumn/TestQueryReadyStreamingRepeatedShortStringsWorkspaceBound`,
+`typedcolumn/TestQueryReadyStreamingFilePeakEstimateCoversHighCardinalityHeapDelta`,
+`typedcolumn/TestQueryReadyStreamingPlanTenMillionScaleAdmitsUnderDefaultOneGiB`,
+`collections/TestWriteColumnAssetStreamToManagerChecksumParityAndRollback`,
+`collections/TestPrepareQueryReadyColumnGenerationAdmitsStreamingBudgetBelowInMemoryPeak`,
+and `collections/TestQueryReadyBuildStreamingCancelDuringFinalLoadCleansUpAsset`
+verify `QRGD` V1 `lex_sorted` (`0x0001`) header flag emission and open-time
+strict lexical-order validation, zero-allocation `O(log N)` binary-search
+`findValue`, legacy `flags == 0` backward-compatible linear lookup, fail-closed
+rejection of unknown flag bits and duplicate raw dictionary codes, exact
+byte-for-byte parity between buffered `Emit` and streaming `EmitToReadWriterAt`
+(including reopen and skipped sparse columns), live capacity reservation across
+high-cardinality and repeated short-string inputs, streaming `.tca` checksum
+parity and rollback/cleanup on mid-stream or post-stream cancellation, and
+public `PrepareQueryReadyColumnGeneration` admission under streaming budgets.

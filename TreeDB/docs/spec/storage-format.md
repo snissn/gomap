@@ -730,8 +730,9 @@ the embedded typed-column image begins at its section alignment and is followed
 by an 8-byte-aligned query-ready execution sidecar. Bytes between the part
 table, images, and sidecars must be zero. Ranges may not overlap or extend
 beyond `total_container_bytes`; that field must equal the exact file length, so
-unaccounted trailing bytes are invalid. The final sidecar ends at the end of
-the container. An empty base is represented by a zero-entry table, 4096-byte
+unaccounted trailing bytes are invalid. The final sidecar (or the `QRGD`
+section when `global_dict_bytes > 0`) ends at the end of the container. An empty
+base is represented by a zero-entry table, 4096-byte
 payload offset, zero padding, and total length equal to that payload offset.
 
 ### 1.2.1 Compact Range Row-Locator (`CRLR` V1 / `CRLD`)
@@ -803,6 +804,28 @@ Encoded source payloads, direct vectors, and absence bitmaps remain slices of
 that mapping. Format validation must not require whole-part payload attachment,
 re-encoding, or a query-shaped dictionary/rank/offset reconstruction.
 File-backed views must be closed before their files are replaced or deleted.
+
+### 1.2.2 Query-Ready Global Dictionary (`QRGD` V1)
+
+When `global_dict_bytes > 0`, the 8-byte-aligned `QRGD` V1 section at
+`global_dict_offset` stores deduplicated string dictionaries and per-part
+local-to-global code remaps across all embedded parts. Its 16-byte little-endian
+header is:
+
+```text
+offset  size  field
+0       4     magic = "QRGD" (bytes 51 52 47 44)
+4       2     version = 1
+6       2     flags (bit 0 = 0x0001 lex_sorted; unknown bits fail closed)
+8       4     column count
+12      4     part count (must match QRBG part count)
+```
+
+When `flags & 0x0001` (`lex_sorted`) is set, each column's global string table
+is strictly ordered by unsigned byte comparison (`bytes.Compare`), enabling
+`O(log N)` zero-allocation binary-search lookup by value (with `""` at global
+code `0` when present). Legacy sections with `flags == 0` remain readable via
+linear scan; unknown flag bits fail closed.
 
 The implementation and format tests are in
 `TreeDB/internal/typedcolumn/query_ready_base.go` and
