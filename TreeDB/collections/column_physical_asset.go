@@ -10,6 +10,7 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"unsafe"
 
 	"github.com/buger/jsonparser"
 	"github.com/snissn/gomap/TreeDB/internal/commitlog"
@@ -523,8 +524,27 @@ func columnDeclaredJSONParserValueSupported(valueType ColumnStoreValueType) bool
 type columnDeclaredStringInterner struct {
 	values []string
 	lookup map[string]string
+	arena  []byte
 	quota  *preparedSemanticStreamBlockQuota
 	err    error
+}
+
+const columnDeclaredStringArenaChunkSize = 64 << 10
+
+func (i *columnDeclaredStringInterner) cloneIntoArena(value []byte) string {
+	n := len(value)
+	if n == 0 {
+		return ""
+	}
+	if n > columnDeclaredStringArenaChunkSize/2 {
+		return string(value)
+	}
+	if cap(i.arena)-len(i.arena) < n {
+		i.arena = make([]byte, 0, columnDeclaredStringArenaChunkSize)
+	}
+	off := len(i.arena)
+	i.arena = append(i.arena, value...)
+	return unsafe.String(&i.arena[off], n)
 }
 
 // Each interned string has one cloned backing even when many declared rows
@@ -565,7 +585,7 @@ func (i *columnDeclaredStringInterner) intern(value []byte) string {
 		if !i.reserve(len(value)) {
 			return ""
 		}
-		interned := string(value)
+		interned := i.cloneIntoArena(value)
 		i.lookup[interned] = interned
 		return interned
 	}
@@ -577,7 +597,7 @@ func (i *columnDeclaredStringInterner) intern(value []byte) string {
 	if !i.reserve(len(value)) {
 		return ""
 	}
-	interned := string(value)
+	interned := i.cloneIntoArena(value)
 	i.values = append(i.values, interned)
 	if len(i.values) > columnDeclaredStringInternerLinearLimit {
 		i.lookup = make(map[string]string, len(i.values)*2)
