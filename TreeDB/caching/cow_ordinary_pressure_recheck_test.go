@@ -481,3 +481,92 @@ func TestAcceptedPressureConcurrentDrainTOCTOU(t *testing.T) {
 		}
 	})
 }
+
+func TestCOWOrdinaryPressureRecheckUsesDeniedFrontiers(t *testing.T) {
+	if got := (rootpublication.AcceptedOrdinaryRefusal{}).Frontiers(); got != (rootpublication.LogicalFrontiers{}) {
+		t.Fatalf("zero ordinary refusal frontiers=%+v, want zero", got)
+	}
+	if got := (rootpublication.AcceptedOrdinaryPairRefusal{}).Frontiers(); got != (rootpublication.LogicalFrontiers{}) {
+		t.Fatalf("zero pair refusal frontiers=%+v, want zero", got)
+	}
+
+	t.Run("ordinary", func(t *testing.T) {
+		t.Setenv(envDisableVlogGenerationLoop, "1")
+		cache, backend := cowAutomaticFallbackFixture(t, "cow_btree")
+		cache.relaxedSync = true
+		cache.SetCommandWALCheckpointCutoverHook(func() {})
+
+		writeCOWAutoFallbackRaw(t, cache, backend, "initial")
+		denied := realOrdinaryPressureRefusal(t, cache)
+		if f := denied.Frontiers(); f.V == 0 || f.S.LogicalSequence != 0 {
+			t.Fatalf("unexpected initial ordinary denied frontiers: %+v", f)
+		}
+
+		// Retirement completes before entering reserveCOWAcceptedOrdinaryAfterPressure,
+		// and a concurrent writer immediately refills the ring with a new unsealed entry.
+		if err := cache.Checkpoint(); err != nil {
+			t.Fatal(err)
+		}
+		writeCOWAutoFallbackRaw(t, cache, backend, "refill")
+		hold := holdAllOrdinarySlots(t, cache.cow.prefix)
+		ticket, nextDenied, err := cache.cow.prefix.ReserveAcceptedOrdinaryWithRefusal()
+		releaseOrdinarySlots(t, hold)
+		if ticket.Valid() || !nextDenied.Valid() || !nextDenied.HasPending() || err != rootpublication.ErrAcceptedCapacity {
+			t.Fatalf("expected refilled ordinary denial: valid=%t denied=%t pending=%t err=%v", ticket.Valid(), nextDenied.Valid(), nextDenied.HasPending(), err)
+		}
+
+		staleBefore := cache.cow.prefix.LogicalFrontiers()
+		after := nextDenied.Frontiers()
+		if cowAcceptedPressureShouldRetry(staleBefore, after, nextDenied.HasPending()) {
+			t.Fatalf("expected stale pre-entry frontier %+v to miss pre-entry retirement against %+v", staleBefore, after)
+		}
+		if !cowAcceptedPressureShouldRetry(denied.Frontiers(), after, nextDenied.HasPending()) {
+			t.Fatalf("denied.Frontiers() %+v failed to detect pre-entry retirement against %+v", denied.Frontiers(), after)
+		}
+
+		got, err := cache.reserveCOWAcceptedOrdinaryAfterPressure(cache.cow, denied, rootpublication.ErrAcceptedCapacity)
+		if err != nil || !got.Valid() {
+			t.Fatalf("reserveCOWAcceptedOrdinaryAfterPressure failed after pre-entry retirement+refill: valid=%t err=%v", got.Valid(), err)
+		}
+		defer got.CancelAccepted()
+	})
+
+	t.Run("pair", func(t *testing.T) {
+		t.Setenv(envDisableVlogGenerationLoop, "1")
+		cache, backend := cowAutomaticFallbackFixture(t, "cow_btree")
+		cache.SetCommandWALCheckpointCutoverHook(func() {})
+
+		writeCOWAutoFallbackRaw(t, cache, backend, "initial")
+		denied := realRawTxnPressureRefusal(t, cache)
+		if f := denied.Frontiers(); f.V == 0 || f.S.LogicalSequence != 0 {
+			t.Fatalf("unexpected initial pair denied frontiers: %+v", f)
+		}
+
+		if err := cache.Checkpoint(); err != nil {
+			t.Fatal(err)
+		}
+		writeCOWAutoFallbackRaw(t, cache, backend, "refill")
+		hold := holdAllOrdinarySlots(t, cache.cow.prefix)
+		a, b, nextDenied, err := cache.cow.prefix.ReserveAcceptedOrdinaryPairWithRefusal()
+		releaseOrdinarySlots(t, hold)
+		if a.Valid() || b.Valid() || !nextDenied.Valid() || !nextDenied.HasPending() || err != rootpublication.ErrAcceptedCapacity {
+			t.Fatalf("expected refilled pair denial: %t/%t denied=%t pending=%t err=%v", a.Valid(), b.Valid(), nextDenied.Valid(), nextDenied.HasPending(), err)
+		}
+
+		staleBefore := cache.cow.prefix.LogicalFrontiers()
+		after := nextDenied.Frontiers()
+		if cowAcceptedPressureShouldRetry(staleBefore, after, nextDenied.HasPending()) {
+			t.Fatalf("expected stale pre-entry pair frontier %+v to miss pre-entry retirement against %+v", staleBefore, after)
+		}
+		if !cowAcceptedPressureShouldRetry(denied.Frontiers(), after, nextDenied.HasPending()) {
+			t.Fatalf("pair denied.Frontiers() %+v failed to detect pre-entry retirement against %+v", denied.Frontiers(), after)
+		}
+
+		gotA, gotB, err := cache.reserveRawTxnPairAfterPressure(denied)
+		if err != nil || !gotA.Valid() || !gotB.Valid() {
+			t.Fatalf("reserveRawTxnPairAfterPressure failed after pre-entry retirement+refill: %t/%t err=%v", gotA.Valid(), gotB.Valid(), err)
+		}
+		defer gotA.CancelAccepted()
+		defer gotB.CancelAccepted()
+	})
+}

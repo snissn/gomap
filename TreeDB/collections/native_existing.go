@@ -229,6 +229,9 @@ func (c *Collection) nativeInsertBatchWithJournalTrusted(ids, documents [][]byte
 			if hook := nativeBulkCapacityDrainHook.Load(); hook != nil && *hook != nil {
 				(*hook)()
 			}
+			if joinErr := c.nativeJSON.db.JoinNativeSemanticCleanup(); joinErr != nil && !errors.Is(joinErr, backenddb.ErrNativeSemanticUnsupported) {
+				return nil, errors.Join(err, joinErr)
+			}
 			if reliefErr := c.nativeJSON.db.PrepareNativeProducer(); reliefErr != nil {
 				return nil, errors.Join(err, reliefErr)
 			}
@@ -342,7 +345,8 @@ func (c *Collection) nativeInsertPreparedOnceWithJournalTrusted(ids, documents [
 	}
 	defer unlockVector()
 	recordStats, retry, err := c.nativeJSON.insertPreparedTrusted(c.name, ids, documents, stats, ordinaryOnly, projection, projected, journal, trustedBSON)
-	return recordStats, retry, false, err
+	capacityRetry := err != nil && !retry && (projected == nil || *projected == nil) && isRetryableBulkCapacityRefusal(err, journal)
+	return recordStats, retry, capacityRetry, err
 }
 
 func (c *Collection) nativeGetInto(id, dst []byte) ([]byte, bool, error) {

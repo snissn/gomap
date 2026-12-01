@@ -79,7 +79,7 @@ func cowAcceptedPressureShouldRetry(before, after rootpublication.LogicalFrontie
 // accumulates new unsealed entries) and pending entries existed at denial time.
 func (db *DB) reserveRawTxnPairAfterPressure(denied rootpublication.AcceptedOrdinaryPairRefusal) (rootpublication.AcceptedTicket, rootpublication.AcceptedTicket, error) {
 	for {
-		before := db.cow.prefix.LogicalFrontiers()
+		before := denied.Frontiers()
 		ticket, spare, err := db.joinRawTxnPressureCheckpoint(denied)
 		if err != nil || ticket.Valid() {
 			return ticket, spare, err
@@ -111,7 +111,7 @@ func (db *DB) reserveCOWAcceptedOrdinaryAfterPressure(c *cowCache, denied rootpu
 		return rootpublication.AcceptedTicket{}, acceptedAdmissionError(cause)
 	}
 	for {
-		before := c.prefix.LogicalFrontiers()
+		before := denied.Frontiers()
 		ticket, err := db.joinCOWAcceptedOrdinaryPressureCheckpoint(denied)
 		if err != nil || ticket.Valid() {
 			return ticket, err

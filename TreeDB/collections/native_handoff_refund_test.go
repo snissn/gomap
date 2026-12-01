@@ -112,6 +112,9 @@ func TestNativeHandoffRefundsUnusedPromiseWhileReadersRetainOldCuts(t *testing.T
 		if err := database.Checkpoint(); err != nil {
 			t.Fatalf("round %d Checkpoint with %d retained cuts (maintUsed=%d) failed: %v", round, len(heldReads), maintUsed(), err)
 		}
+		if err := handle.JoinNativeSemanticCleanupForTest(); err != nil {
+			t.Fatalf("round %d join semantic cleanup: %v", round, err)
+		}
 		used := maintUsed()
 		// Without immediate handoff promise refund, each retained cut holds an
 		// extra ~1.2 MiB unused handoff promise (~1.8 MiB/cut total), exhausting

@@ -222,6 +222,15 @@ func (r AcceptedOrdinaryRefusal) Valid() bool { return r.state != nil }
 // retirement when this refusal was minted under accepted.mu.
 func (r AcceptedOrdinaryRefusal) HasPending() bool { return r.state != nil && r.state.pending }
 
+// Frontiers reports the logical frontiers observed atomically under accepted.mu
+// when this refusal was minted.
+func (r AcceptedOrdinaryRefusal) Frontiers() LogicalFrontiers {
+	if r.state == nil {
+		return LogicalFrontiers{}
+	}
+	return r.state.denied
+}
+
 // ReserveAcceptedOrdinaryWithRefusal performs bounded single-slot ordinary
 // preaccept admission, returning a one-shot refusal witness only on true
 // capacity denial. Healthy success allocates nothing.
@@ -301,6 +310,15 @@ func (r AcceptedOrdinaryPairRefusal) Valid() bool { return r.state != nil }
 // HasPending reports whether at least one ordered accepted entry was pending
 // retirement when this refusal was minted under accepted.mu.
 func (r AcceptedOrdinaryPairRefusal) HasPending() bool { return r.state != nil && r.state.pending }
+
+// Frontiers reports the logical frontiers observed atomically under accepted.mu
+// when this refusal was minted.
+func (r AcceptedOrdinaryPairRefusal) Frontiers() LogicalFrontiers {
+	if r.state == nil {
+		return LogicalFrontiers{}
+	}
+	return r.state.denied
+}
 
 type acceptedPairRefusal struct {
 	owner   *Coordinator

@@ -379,6 +379,24 @@ func (db *DB) COWPressureDrainEnabled() bool {
 	return db.nativePressureDrainEnabled()
 }
 
+// JoinNativeSemanticCleanup waits for the existing cache worker's fixed
+// cleanup frontier so already-queued semantic refunds settle before retrying
+// producer capacity relief. It does not add a worker, force maintenance, or
+// release retained read cuts.
+func (db *DB) JoinNativeSemanticCleanup() error {
+	if db == nil {
+		return backenddb.ErrClosed
+	}
+	if db.cow == nil {
+		return ErrCOWUnsupported
+	}
+	// A Finish/cleanup callback must never wait for its own original worker.
+	if err := db.ownedCloseGuard.CheckClose(); err != nil {
+		return err
+	}
+	return db.joinSemanticCleanupFrontier()
+}
+
 // nativePressureDrainEnabled reports whether an asynchronous background worker
 // is running to drain COW generation and soft-reservation pressure.
 //
