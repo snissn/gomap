@@ -397,3 +397,85 @@ func TestFileDecodeScratch_TryReleaseFallsBackToPoolWhenContended(t *testing.T) 
 		t.Fatalf("expected contended tryReleaseDecodeScratch to return buffer to global pool, got SmallPoolEntries=%d", snap.SmallPoolEntries)
 	}
 }
+
+func TestDecodeScratchPool_ReclaimsOtherClassWhenSaturated(t *testing.T) {
+	drainDecodeScratchPoolsForTest()
+	t.Cleanup(drainDecodeScratchPoolsForTest)
+
+	// 1. Small pool: saturate all 128 slots with 8 KiB buffers, then request
+	// and return 180 KiB (256 KiB class) buffers and verify 0 allocs/op after
+	// warm-up plus exact retained gauges.
+	smallCap := smallDecodeScratchClassCaps[0]
+	for i := 0; i < smallDecodeScratchPoolEntries; i++ {
+		putDecodeScratch(make([]byte, 0, smallCap))
+	}
+	warmSmall := getDecodeScratch(180 << 10)
+	if cap(warmSmall) != 256<<10 {
+		t.Fatalf("warmSmall cap=%d want %d", cap(warmSmall), 256<<10)
+	}
+	putDecodeScratch(warmSmall)
+
+	snap := DecodeScratchStatsSnapshot()
+	if snap.SmallPoolEntries != smallDecodeScratchPoolEntries {
+		t.Fatalf("small pool entries=%d want %d", snap.SmallPoolEntries, smallDecodeScratchPoolEntries)
+	}
+	if HotPathStatsCompiledIn {
+		if snap.SmallPoolRetainedBuffers != uint64(smallDecodeScratchPoolEntries) {
+			t.Fatalf("small retained buffers=%d want %d", snap.SmallPoolRetainedBuffers, smallDecodeScratchPoolEntries)
+		}
+		wantBytes := uint64((smallDecodeScratchPoolEntries-1)*smallCap + (256 << 10))
+		if snap.SmallPoolRetainedBytes != wantBytes {
+			t.Fatalf("small retained bytes=%d want %d", snap.SmallPoolRetainedBytes, wantBytes)
+		}
+	}
+
+	allocs := testing.AllocsPerRun(200, func() {
+		b := getDecodeScratch(180 << 10)
+		if cap(b) < 180<<10 {
+			t.Fatalf("cap(b)=%d < 180KiB", cap(b))
+		}
+		putDecodeScratch(b)
+	})
+	if allocs != 0 {
+		t.Fatalf("small pool saturated by 8KiB buffers: expected 0 allocs for 180KiB, got %f", allocs)
+	}
+
+	// 2. Large pool: saturate all 16 slots with 512 KiB buffers, then request
+	// and return 2 MiB buffers and verify 0 allocs/op after warm-up plus exact
+	// retained gauges.
+	drainDecodeScratchPoolsForTest()
+	largeBaseCap := largeDecodeScratchClassCaps[0]
+	for i := 0; i < largeDecodeScratchPoolEntries; i++ {
+		putDecodeScratch(make([]byte, 0, largeBaseCap))
+	}
+	warmLarge := getDecodeScratch(2 << 20)
+	if cap(warmLarge) != 2<<20 {
+		t.Fatalf("warmLarge cap=%d want %d", cap(warmLarge), 2<<20)
+	}
+	putDecodeScratch(warmLarge)
+
+	snap = DecodeScratchStatsSnapshot()
+	if snap.LargePoolEntries != largeDecodeScratchPoolEntries {
+		t.Fatalf("large pool entries=%d want %d", snap.LargePoolEntries, largeDecodeScratchPoolEntries)
+	}
+	if HotPathStatsCompiledIn {
+		if snap.LargePoolRetainedBuffers != uint64(largeDecodeScratchPoolEntries) {
+			t.Fatalf("large retained buffers=%d want %d", snap.LargePoolRetainedBuffers, largeDecodeScratchPoolEntries)
+		}
+		wantBytes := uint64((largeDecodeScratchPoolEntries-1)*largeBaseCap + (2 << 20))
+		if snap.LargePoolRetainedBytes != wantBytes {
+			t.Fatalf("large retained bytes=%d want %d", snap.LargePoolRetainedBytes, wantBytes)
+		}
+	}
+
+	allocs = testing.AllocsPerRun(200, func() {
+		b := getDecodeScratch(2 << 20)
+		if cap(b) < 2<<20 {
+			t.Fatalf("cap(b)=%d < 2MiB", cap(b))
+		}
+		putDecodeScratch(b)
+	})
+	if allocs != 0 {
+		t.Fatalf("large pool saturated by 512KiB buffers: expected 0 allocs for 2MiB, got %f", allocs)
+	}
+}

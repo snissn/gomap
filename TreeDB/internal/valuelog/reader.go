@@ -142,6 +142,27 @@ func tryClaimDecodeScratchPoolSlot(counter *atomic.Int32, limit int32) bool {
 	}
 }
 
+func tryReclaimOtherDecodeScratchClass(pools []chan []byte, excludeCls int) (evictedCap int, ok bool) {
+	// Prefer reclaiming from smaller classes first (0..excludeCls-1) since smaller
+	// buffers cannot satisfy requests for larger classes, then fall back to larger
+	// classes (excludeCls+1..len-1) so saturation in one class never starves others.
+	for i := 0; i < excludeCls; i++ {
+		select {
+		case evicted := <-pools[i]:
+			return cap(evicted), true
+		default:
+		}
+	}
+	for i := excludeCls + 1; i < len(pools); i++ {
+		select {
+		case evicted := <-pools[i]:
+			return cap(evicted), true
+		default:
+		}
+	}
+	return 0, false
+}
+
 var noDictDecoderPool sync.Pool
 var headerScratchPool = sync.Pool{
 	New: func() any { return &[HeaderSize]byte{} },
@@ -288,12 +309,27 @@ func putDecodeScratch(buf []byte) {
 			decodeScratchSmallPoolPutsTotal.Add(1)
 		}
 		cls := smallDecodeScratchClassForPut(c)
-		if cls < 0 || !tryClaimDecodeScratchPoolSlot(&smallDecodeScratchEntries, smallDecodeScratchPoolEntries) {
+		if cls < 0 {
 			if HotPathStatsCompiledIn {
 				decodeScratchSmallPoolDropsTotal.Add(1)
 				decodeScratchSmallPoolDroppedBytesTotal.Add(uint64(c))
 			}
 			return
+		}
+		if !tryClaimDecodeScratchPoolSlot(&smallDecodeScratchEntries, smallDecodeScratchPoolEntries) {
+			evictedCap, reclaimed := tryReclaimOtherDecodeScratchClass(smallDecodeScratchPools[:], cls)
+			if !reclaimed {
+				if HotPathStatsCompiledIn {
+					decodeScratchSmallPoolDropsTotal.Add(1)
+					decodeScratchSmallPoolDroppedBytesTotal.Add(uint64(c))
+				}
+				return
+			}
+			if HotPathStatsCompiledIn {
+				noteDecodeScratchSmallPoolTake(evictedCap)
+				decodeScratchSmallPoolDropsTotal.Add(1)
+				decodeScratchSmallPoolDroppedBytesTotal.Add(uint64(evictedCap))
+			}
 		}
 		if HotPathStatsCompiledIn {
 			noteDecodeScratchSmallPoolPut(c)
@@ -315,12 +351,27 @@ func putDecodeScratch(buf []byte) {
 			decodeScratchLargePoolPutsTotal.Add(1)
 		}
 		cls := largeDecodeScratchClassForPut(c)
-		if cls < 0 || !tryClaimDecodeScratchPoolSlot(&largeDecodeScratchEntries, largeDecodeScratchPoolEntries) {
+		if cls < 0 {
 			if HotPathStatsCompiledIn {
 				decodeScratchLargePoolDropsTotal.Add(1)
 				decodeScratchLargePoolDroppedBytesTotal.Add(uint64(c))
 			}
 			return
+		}
+		if !tryClaimDecodeScratchPoolSlot(&largeDecodeScratchEntries, largeDecodeScratchPoolEntries) {
+			evictedCap, reclaimed := tryReclaimOtherDecodeScratchClass(largeDecodeScratchPools[:], cls)
+			if !reclaimed {
+				if HotPathStatsCompiledIn {
+					decodeScratchLargePoolDropsTotal.Add(1)
+					decodeScratchLargePoolDroppedBytesTotal.Add(uint64(c))
+				}
+				return
+			}
+			if HotPathStatsCompiledIn {
+				noteDecodeScratchLargePoolTake(evictedCap)
+				decodeScratchLargePoolDropsTotal.Add(1)
+				decodeScratchLargePoolDroppedBytesTotal.Add(uint64(evictedCap))
+			}
 		}
 		if HotPathStatsCompiledIn {
 			noteDecodeScratchLargePoolPut(c)
