@@ -27,13 +27,16 @@ type NativeJSONRead struct {
 	collection    *nativeCollectionState
 	// engine borrows the resolved immutable catalog from capture or privateEngine.
 	// Only private successor preparation may produce mutation/publication state.
-	engine        *nativeEngineVersion
-	privateEngine *nativeEngineVersion
-	scratch       *nativeDomainReadScratch
-	scratchLease  *memtable.COWExternalLease
-	lease         *memtable.COWExternalLease
-	failure       error
-	oneShot       bool
+	engine             *nativeEngineVersion
+	privateEngine      *nativeEngineVersion
+	scratch            *nativeDomainReadScratch
+	scratchLease       *memtable.COWExternalLease
+	templateCache      map[uint64]*templateV1Template
+	templateCacheLease *memtable.COWExternalLease
+	templateCacheBytes uint64
+	lease              *memtable.COWExternalLease
+	failure            error
+	oneShot            bool
 }
 
 type nativePhysicalEntryIntoReader interface {
@@ -454,6 +457,7 @@ func (m *NativeJSONManager) withOneShotRead(name string, fn func(*NativeJSONRead
 	defer func() {
 		r.domain = nativeDomainRead{}
 		scratchLease := r.detachScratch()
+		templateCacheLease := r.detachTemplateCache()
 		r.meta = CollectionMeta{}
 		r.database = nil
 		metadataLease := r.metadataLease
@@ -467,6 +471,9 @@ func (m *NativeJSONManager) withOneShotRead(name string, fn func(*NativeJSONRead
 		resultErr = errors.Join(resultErr, closeNativeCatalog(capToClose, privateEngine))
 		if scratchLease != nil {
 			scratchLease.Close()
+		}
+		if templateCacheLease != nil {
+			templateCacheLease.Close()
 		}
 		if metadataLease != nil {
 			metadataLease.Close()
@@ -539,6 +546,14 @@ func (r *NativeJSONRead) detachScratch() *memtable.COWExternalLease {
 	r.scratch = nil
 	lease := r.scratchLease
 	r.scratchLease = nil
+	return lease
+}
+
+func (r *NativeJSONRead) detachTemplateCache() *memtable.COWExternalLease {
+	lease := r.templateCacheLease
+	r.templateCacheLease = nil
+	r.templateCache = nil
+	r.templateCacheBytes = 0
 	return lease
 }
 
@@ -872,6 +887,7 @@ func (r *NativeJSONRead) Close() error {
 	}
 	r.domain = nativeDomainRead{}
 	scratchLease := r.detachScratch()
+	templateCacheLease := r.detachTemplateCache()
 	r.meta = CollectionMeta{}
 	r.database = nil
 	metadataLease := r.metadataLease
@@ -890,6 +906,9 @@ func (r *NativeJSONRead) Close() error {
 	r = nil
 	if scratchLease != nil {
 		scratchLease.Close()
+	}
+	if templateCacheLease != nil {
+		templateCacheLease.Close()
 	}
 	if metadataLease != nil {
 		metadataLease.Close()

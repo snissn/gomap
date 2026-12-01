@@ -263,8 +263,120 @@ func nativeTemplateMaterializationCharge(source uint64) (uint64, error) {
 	return memtable.COWAllocationCharge(source * 768), nil
 }
 
-// The materializer retains the original exact read capture, never a template
-// cache. All parser/object/output working storage is operation-owned. Returned
+type nativeCachedTemplateResolver struct {
+	read  *NativeJSONRead
+	admit func(uint64) error
+}
+
+func (c *nativeCachedTemplateResolver) lookupTemplateV1(id uint64) (*templateV1Template, error) {
+	tpl, err := c.read.cachedTemplateV1Locked(id, c.admit)
+	if err != nil {
+		return nil, err
+	}
+	var nameBytes uint64
+	for _, field := range tpl.fields {
+		nameBytes += uint64(len(field)) + 1
+	}
+	amount, err := nativeTemplateMaterializationCharge(nameBytes)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.admit(amount); err != nil {
+		return nil, err
+	}
+	return tpl, nil
+}
+
+func (c *nativeCachedTemplateResolver) lookupTemplateV1ByHash(hash [32]byte) (*templateV1Template, error) {
+	base := c.read.templateResolver(c.admit)
+	return base.lookupTemplateV1ByHash(hash)
+}
+
+func (c *nativeCachedTemplateResolver) nextTemplateV1ID() (uint64, error) {
+	base := c.read.templateResolver(c.admit)
+	return base.nextTemplateV1ID()
+}
+
+func nativeTemplateRetainedCharge(tpl *templateV1Template) uint64 {
+	size := uint64(unsafe.Sizeof(templateV1Template{})) + 32 // map bucket overhead
+	size += uint64(len(tpl.fields)) * uint64(unsafe.Sizeof(string("")))
+	for _, f := range tpl.fields {
+		size += uint64(len(f))
+	}
+	return memtable.COWAllocationCharge(size)
+}
+
+// cachedTemplateV1Locked resolves id from the capture-scoped immutable template
+// cache, falling back to the captured templates domain on miss and caching the
+// parsed template under r.templateCacheLease. Caller must hold r.mu.
+func (r *NativeJSONRead) cachedTemplateV1Locked(id uint64, admit func(uint64) error) (*templateV1Template, error) {
+	if r.templateCache != nil {
+		if tpl, ok := r.templateCache[id]; ok {
+			return tpl, nil
+		}
+	}
+	base := r.templateResolver(admit)
+	tpl, err := base.lookupTemplateV1(id)
+	if err != nil {
+		return nil, err
+	}
+	entryCharge := nativeTemplateRetainedCharge(tpl)
+	if r.templateCache == nil {
+		initCharge := memtable.COWAllocationCharge(128) + entryCharge
+		lease, leaseErr := r.capture.NativeAllocator().AdmitNativeBytes(initCharge)
+		if leaseErr == nil {
+			r.templateCacheLease = lease
+			r.templateCacheBytes = initCharge
+			r.templateCache = make(map[uint64]*templateV1Template, 8)
+			r.templateCache[id] = tpl
+		}
+		return tpl, nil
+	}
+	if entryCharge <= ^uint64(0)-r.templateCacheBytes {
+		newTotal := r.templateCacheBytes + entryCharge
+		if resizeErr := r.templateCacheLease.Resize(newTotal); resizeErr == nil {
+			r.templateCacheBytes = newTotal
+			r.templateCache[id] = tpl
+		}
+	}
+	return tpl, nil
+}
+
+// lookupTemplateV1 resolves an immutable template definition from this capture,
+// reusing the per-capture templateCache on repeated calls.
+func (r *NativeJSONRead) lookupTemplateV1(id uint64) (*templateV1Template, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.capture == nil || r.closing || r.failure != nil {
+		return nil, backenddb.ErrClosed
+	}
+	if r.templateCache != nil {
+		if tpl, ok := r.templateCache[id]; ok {
+			return tpl, nil
+		}
+	}
+	lease, err := r.capture.NativeAllocator().AdmitNativeBytes(0)
+	if err != nil {
+		return nil, err
+	}
+	var charge uint64
+	admit := func(n uint64) error {
+		if n > ^uint64(0)-charge {
+			return memtable.ErrCOWCapacity
+		}
+		if err := lease.Resize(charge + n); err != nil {
+			return err
+		}
+		charge += n
+		return nil
+	}
+	defer lease.Close()
+	return r.cachedTemplateV1Locked(id, admit)
+}
+
+// The materializer retains the original exact read capture and caches immutable
+// template definitions for the lifetime of this capture under r.templateCacheLease.
+// All per-call parser/object/output working storage is operation-owned. Returned
 // JSON is an independent caller-owned byte slice before this receipt refunds.
 func (r *NativeJSONRead) templateJSON(document []byte) (out []byte, resultErr error) {
 	r.mu.Lock()
@@ -299,22 +411,7 @@ func (r *NativeJSONRead) templateJSON(document []byte) (out []byte, resultErr er
 		lease.Close()
 		return nil, err
 	}
-	// Resolve names for every occurrence (including repeated nested templates),
-	// admitting decoded map cells and escaped JSON field names before parsing.
-	wrapped := &nativeTemplateResolver{read: func(key []byte) ([]byte, error) {
-		raw, err := r.templateValue(key, admit)
-		if err != nil {
-			return nil, err
-		}
-		amount, err := nativeTemplateMaterializationCharge(uint64(len(raw)))
-		if err != nil {
-			return nil, err
-		}
-		if err = admit(amount); err != nil {
-			return nil, err
-		}
-		return raw, nil
-	}, admit: admit}
+	wrapped := &nativeCachedTemplateResolver{read: r, admit: admit}
 	defer func() { wrapped = nil; lease.Close() }()
 	return templateV1StoredDocumentJSON(document, wrapped)
 }

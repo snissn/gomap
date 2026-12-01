@@ -1019,3 +1019,25 @@ the DB pointer after receiver CURRENT publication. A separate durable log must
 persist accepted install intent before that publication and resolve it before
 replay/health; see the
 [transfer lifecycle contract](external-recovery.md#authorized-portable-snapshot-transfer).
+
+## Borrowed row-store scans and field projection
+
+`Collection.ScanBorrowedDocumentsFunc` and `Collection.ScanBorrowedDocumentsAfterFunc`
+iterate live primary records in ID order with bounded limits without per-row
+key/value cloning. `maxDocuments <= 0` and `fn == nil` return errors; early stop
+(`fn` returning `(false, nil)`) returns `(false, nil)`, and `truncated == true`
+is reported only when at least one additional live document exists beyond
+`maxDocuments`. `BorrowedDocumentRecord.ID` and `BorrowedDocumentRecord.Document`
+are borrowed views valid only until `fn` returns; callbacks must not mutate or
+retain either slice and must not reenter `Collection`.
+
+`Collection.NewRowFieldProjector` builds a single-goroutine-owned
+`RowFieldProjector` that extracts dotted field paths directly from stored JSON,
+`template-v1`, or BSON documents into caller-owned `[]ProjectedScalar` buffers.
+`Extract` returns an error when `len(out) < len(paths)` or after `Close`.
+`ProjectedScalar.Bytes` is a borrowed slice valid only until the next `Extract`
+or `Close` call and while the input `doc` slice remains valid. On JSON
+collections, `RowFieldProjectorOptions.RequiredRawJSONSubstrings` ignores empty
+needles and fast-rejects a document (`matched == false`) only when a required
+needle is absent and the raw JSON contains no backslash escape byte; on
+`template-v1` and BSON collections the option is a no-op.

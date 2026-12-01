@@ -12,6 +12,10 @@ import (
 	"github.com/snissn/gomap/TreeDB/page"
 )
 
+func nativeScanNeedsReconstruct(meta CollectionMeta, typed bool) bool {
+	return typed && meta.Options.ColumnStore.RetainedPayload != ColumnRetainedPayloadFull
+}
+
 // Native scans retain one complete cut for traversal and document resolution.
 // The original native owner has no mutable buffered writes to flush.
 func (c *Collection) nativeScanDocuments(afterID []byte, maxDocuments int, documents bool, fn func(DocumentRecord) (bool, error)) (truncated bool, resultErr error) {
@@ -85,7 +89,7 @@ func (r *NativeJSONRead) scanDocuments(afterID []byte, maxDocuments int, documen
 		// cohort was admitted alongside the cursor, as for native text scans.
 		readLeaf := r.cursorReadLeaf()
 		typed := nativeTypedMeta(r.meta)
-		reconstruct := typed && r.meta.Options.ColumnStore.RetainedPayload != ColumnRetainedPayloadFull
+		reconstruct := nativeScanNeedsReconstruct(r.meta, typed)
 		scanned := 0
 		forward := false
 		for {
@@ -138,6 +142,155 @@ func (r *NativeJSONRead) scanDocuments(afterID []byte, maxDocuments int, documen
 	}
 	truncated, resultErr = operation()
 	operation = nil // detach cursor/start aliases before the original refund
+	lease.Close()
+	return truncated, resultErr
+}
+
+// nativeScanBorrowedDocuments scans primary records on one captured cut without
+// per-row key/value cloning. The callback runs while r.mu is held and must not
+// mutate or retain the borrowed slices or reenter Collection.
+func (c *Collection) nativeScanBorrowedDocuments(afterID []byte, maxDocuments int, fn func(BorrowedDocumentRecord) (bool, error)) (truncated bool, resultErr error) {
+	if maxDocuments <= 0 {
+		return false, errors.New("collections: max documents must be positive")
+	}
+	if fn == nil {
+		return false, errors.New("collections: scan callback is nil")
+	}
+	if c.manager.isClosing() {
+		return false, backenddb.ErrClosed
+	}
+	read, err := c.nativeJSON.Capture(c.name)
+	if err != nil {
+		return false, err
+	}
+	defer func() { resultErr = errors.Join(resultErr, read.Close()) }()
+	return read.scanBorrowedDocuments(afterID, maxDocuments, fn)
+}
+
+func (r *NativeJSONRead) scanBorrowedDocuments(afterID []byte, maxDocuments int, fn func(BorrowedDocumentRecord) (bool, error)) (truncated bool, resultErr error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.capture == nil || r.failure != nil || r.closing || r.visits == ^uint32(0) {
+		return false, backenddb.ErrClosed
+	}
+	if r.domain.domain == nil {
+		return false, nil
+	}
+	if len(afterID) > page.PageSize {
+		return false, memtable.ErrCOWCapacity
+	}
+	const initialValueScratchCap = 512
+	valueScratchCharge := memtable.COWAllocationCharge(initialValueScratchCap)
+	charge := memtable.COWAllocationCharge(page.PageSize+1) +
+		memtable.COWAllocationCharge(uint64(unsafe.Sizeof(nativeDomainCursor{}))) +
+		memtable.COWAllocationCharge(2*uint64(unsafe.Sizeof(uintptr(0)))) +
+		valueScratchCharge
+	lease, err := r.capture.NativeAllocator().AdmitNativeBytes(charge)
+	if err != nil {
+		return false, err
+	}
+	operation := func() (truncated bool, operationErr error) {
+		cursor := make([]byte, page.PageSize+1)
+		valueScratch := make([]byte, 0, initialValueScratchCap)
+		var start []byte
+		if len(afterID) != 0 {
+			n := copy(cursor, afterID)
+			cursor[n] = 0
+			start = cursor[:n+1]
+		}
+		physical := nativeDomainCursor{read: r.domain}
+		defer func() {
+			operationErr = errors.Join(operationErr, physical.close())
+			cursor, start, valueScratch = nil, nil, nil
+		}()
+		admit := func(n uint64) error {
+			if n > ^uint64(0)-charge {
+				return memtable.ErrCOWCapacity
+			}
+			if err := lease.Resize(charge + n); err != nil {
+				return err
+			}
+			charge += n
+			return nil
+		}
+		readLeaf := r.cursorReadLeaf()
+		typed := nativeTypedMeta(r.meta)
+		reconstruct := nativeScanNeedsReconstruct(r.meta, typed)
+		physicalValInto, hasValInto := r.capture.(nativePhysicalValueIntoReader)
+		scanned := 0
+		forward := false
+		for {
+			if r.closing || r.capture == nil || r.failure != nil {
+				return false, backenddb.ErrClosed
+			}
+			entry, found, err := physical.read.seekWithCursor(start, nil, nil, readLeaf, false, nil, &physical, forward, admit)
+			if err != nil || !found {
+				return false, err
+			}
+			if entry.Flags&node.FlagTombstone == 0 && scanned == maxDocuments {
+				return true, nil
+			}
+			if len(entry.Key) >= len(cursor) {
+				return false, memtable.ErrCOWCapacity
+			}
+			n := copy(cursor, entry.Key)
+			cursor[n] = 0
+			start = cursor[:n+1]
+			forward = true
+			if entry.Flags&node.FlagTombstone != 0 {
+				continue
+			}
+			id := cursor[:n]
+			var doc []byte
+			var handled bool
+			doc, handled, err = r.pendingTypedValueLocked(id, typed, nil)
+			if err != nil {
+				return false, err
+			}
+			if !handled {
+				if !reconstruct {
+					if entry.Flags&node.FlagPointer != 0 {
+						if hasValInto {
+							var val []byte
+							val, err = physicalValInto.NativeValueAtPointerInto(entry.ValuePtr, valueScratch[:0], nil)
+							if err != nil {
+								return false, err
+							}
+							if newCharge := memtable.COWAllocationCharge(uint64(cap(val))); newCharge > valueScratchCharge {
+								if err := admit(newCharge - valueScratchCharge); err != nil {
+									return false, err
+								}
+								valueScratchCharge = newCharge
+							}
+							valueScratch = val
+							doc = val
+						} else {
+							doc, err = r.readValue(entry.ValuePtr, nil)
+							if err != nil {
+								return false, err
+							}
+						}
+					} else {
+						doc = entry.Value
+					}
+				} else {
+					doc, err = r.materializeEntryLocked(id, entry, false, nil, true)
+					if err != nil {
+						return false, err
+					}
+				}
+			}
+			entry = node.LeafEntry{}
+			scanned++
+			next, err := fn(BorrowedDocumentRecord{ID: id, Document: doc})
+			doc = nil
+			if err != nil || !next {
+				return false, err
+			}
+		}
+	}
+	truncated, resultErr = operation()
+	operation = nil // detach cursor/start/valueScratch aliases before refund
 	lease.Close()
 	return truncated, resultErr
 }
