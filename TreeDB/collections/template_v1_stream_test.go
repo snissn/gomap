@@ -544,6 +544,133 @@ func TestEncodeTemplateV1DocumentJSONCallerOwnedOutputAndPoolSafety(t *testing.T
 	}
 }
 
+func TestTemplateV1EncoderCopyDoesNotLeakLearnedIDs(t *testing.T) {
+	raw := []byte(`{"a":{"b":1}}`)
+
+	rootRec, err := buildTemplateV1Record([]string{"a"})
+	if err != nil {
+		t.Fatalf("build root record: %v", err)
+	}
+	nestedRec, err := buildTemplateV1Record([]string{"b"})
+	if err != nil {
+		t.Fatalf("build nested record: %v", err)
+	}
+
+	var enc1 TemplateV1Encoder
+	enc1.learnTemplateV1Templates(nil, []templateV1LearnedTemplate{
+		{hash: rootRec.hash, id: 1},
+		{hash: nestedRec.hash, id: 2},
+	})
+	doc1, err := enc1.EncodeDocumentJSON(raw)
+	if err != nil {
+		t.Fatalf("enc1 EncodeDocumentJSON: %v", err)
+	}
+	want1, err := encodeTemplateV1DocumentJSONLegacyWithEncoder(&enc1, raw)
+	if err != nil {
+		t.Fatalf("legacy enc1: %v", err)
+	}
+	if !bytes.Equal(doc1, want1) {
+		t.Fatalf("enc1 TD1D mismatch")
+	}
+
+	// Copy enc1 (sharing the original shapeCache pointer) and rebind to different
+	// learned IDs (including a multi-byte varint ID >= 128 on the nested object).
+	enc2 := enc1
+	enc2.ids = map[[32]byte]uint64{
+		rootRec.hash:   10,
+		nestedRec.hash: 300,
+	}
+	doc2, err := enc2.EncodeDocumentJSON(raw)
+	if err != nil {
+		t.Fatalf("enc2 EncodeDocumentJSON: %v", err)
+	}
+	want2, err := encodeTemplateV1DocumentJSONLegacyWithEncoder(&enc2, raw)
+	if err != nil {
+		t.Fatalf("legacy enc2: %v", err)
+	}
+	if !bytes.Equal(doc2, want2) {
+		t.Fatalf("enc2 TD1D mismatch: copied encoder leaked enc1 learned IDs")
+	}
+	if bytes.Equal(doc1, doc2) {
+		t.Fatalf("expected enc1 and enc2 to emit distinct TD1D IDs")
+	}
+
+	// Re-encoding on enc1 must still emit enc1's IDs.
+	doc1Again, err := enc1.EncodeDocumentJSON(raw)
+	if err != nil {
+		t.Fatalf("enc1 re-encode: %v", err)
+	}
+	if !bytes.Equal(doc1Again, want1) {
+		t.Fatalf("enc1 re-encode corrupted by enc2")
+	}
+}
+
+func TestEncodeTemplateV1DocumentJSONDepthBoundary(t *testing.T) {
+	// Exactly 10,000 nested objects (root + 9,999 nested) must succeed and match legacy.
+	okObj := []byte(strings.Repeat(`{"a":`, 10000) + `1` + strings.Repeat(`}`, 10000))
+	wantObj, err := encodeTemplateV1DocumentJSONLegacy(okObj)
+	if err != nil {
+		t.Fatalf("legacy 10000-depth object failed unexpectedly: %v", err)
+	}
+	gotObj, err := EncodeTemplateV1DocumentJSON(okObj)
+	if err != nil {
+		t.Fatalf("stream 10000-depth object failed unexpectedly: %v", err)
+	}
+	if !bytes.Equal(gotObj, wantObj) {
+		t.Fatalf("10000-depth object mismatch vs legacy")
+	}
+
+	// 10,001 nested objects must be rejected by both legacy and stream.
+	badObj := []byte(strings.Repeat(`{"a":`, 10001) + `1` + strings.Repeat(`}`, 10001))
+	if _, err := encodeTemplateV1DocumentJSONLegacy(badObj); err == nil {
+		t.Fatal("expected legacy to reject 10001-depth object")
+	}
+	if _, err := EncodeTemplateV1DocumentJSON(badObj); err == nil {
+		t.Fatal("expected stream to reject 10001-depth object")
+	}
+
+	// Exactly 10,000 total containers (1 root object + 9,999 nested arrays) must succeed.
+	okArr := []byte(`{"a":` + strings.Repeat(`[`, 9999) + `1` + strings.Repeat(`]`, 9999) + `}`)
+	wantArr, err := encodeTemplateV1DocumentJSONLegacy(okArr)
+	if err != nil {
+		t.Fatalf("legacy 10000-depth array failed unexpectedly: %v", err)
+	}
+	gotArr, err := EncodeTemplateV1DocumentJSON(okArr)
+	if err != nil {
+		t.Fatalf("stream 10000-depth array failed unexpectedly: %v", err)
+	}
+	if !bytes.Equal(gotArr, wantArr) {
+		t.Fatalf("10000-depth array mismatch vs legacy")
+	}
+
+	// 10,001 total containers (1 root object + 10,000 nested arrays) must be rejected.
+	badArr := []byte(`{"a":` + strings.Repeat(`[`, 10000) + `1` + strings.Repeat(`]`, 10000) + `}`)
+	if _, err := encodeTemplateV1DocumentJSONLegacy(badArr); err == nil {
+		t.Fatal("expected legacy to reject 10001-depth array")
+	}
+	if _, err := EncodeTemplateV1DocumentJSON(badArr); err == nil {
+		t.Fatal("expected stream to reject 10001-depth array")
+	}
+}
+
+func TestEncodeTemplateV1DocumentJSONDeepNestedLargeString(t *testing.T) {
+	const depth = 1500
+	payload := strings.Repeat("z", 16<<10)
+	raw := []byte(strings.Repeat(`{"a":`, depth) + `"` + payload + `"` + strings.Repeat(`}`, depth))
+
+	want, err := encodeTemplateV1DocumentJSONLegacy(raw)
+	if err != nil {
+		t.Fatalf("legacy deep nested large string: %v", err)
+	}
+	got, err := EncodeTemplateV1DocumentJSON(raw)
+	if err != nil {
+		t.Fatalf("stream deep nested large string: %v", err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("deep nested large string mismatch vs legacy")
+	}
+}
+
 var templateV1StreamBenchSink []byte
 
 func BenchmarkEncodeTemplateV1DocumentJSON(b *testing.B) {

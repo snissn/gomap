@@ -3026,6 +3026,15 @@ Coverage:
   - `TestTemplateV1CreateIndexBackfillsFromTemplateRoot`
   - `TestTemplateV1MultiKeyIndex`
   - `TestTemplateV1NestedIndexExtraction`
+- `TreeDB/collections/template_v1_stream_test.go`:
+  - `TestEncodeTemplateV1DocumentJSONStreamParity`
+  - `TestEncodeTemplateV1DocumentJSONStreamMalformed`
+  - `TestTemplateV1EncoderEncodeDocumentJSON`
+  - `TestTemplateV1EncoderCopyDoesNotLeakLearnedIDs`
+  - `TestEncodeTemplateV1DocumentJSONDepthBoundary`
+  - `TestEncodeTemplateV1DocumentJSONDeepNestedLargeString`
+  - `TestEncodeTemplateV1DocumentJSONCallerOwnedOutputAndPoolSafety`
+  - `BenchmarkEncodeTemplateV1DocumentJSON`
 - `TreeDB/collections/overhead_bench_test.go`:
   - `BenchmarkCollectionOverheadPlanIndexedTemplateV1`
   - `BenchmarkCollectionOverheadIndexStateTemplateV1Extraction`

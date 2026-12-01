@@ -1214,9 +1214,6 @@ func (e *TemplateV1Encoder) learnTemplateV1Templates(collection *Collection, tem
 		if tpl.id == 0 {
 			continue
 		}
-		if prev := e.ids[tpl.hash]; prev != 0 && prev != tpl.id {
-			e.shapeCache = nil
-		}
 		e.ids[tpl.hash] = tpl.id
 	}
 }

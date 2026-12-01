@@ -12,12 +12,14 @@ import (
 )
 
 const (
-	templateV1StreamMaxPoolBufCap         = 256 << 10
-	templateV1StreamMaxPoolEntriesCap     = 4096
-	templateV1StreamMaxPoolRecsCap        = 1024
-	templateV1StreamMaxCachedRecordRawLen = 4096
-	templateV1EncoderShapeCacheMaxEntries = 4096
-	templateV1JSONMaxDepth                = 10000
+	templateV1StreamMaxPoolBufCap              = 256 << 10
+	templateV1StreamMaxPoolEntriesCap          = 4096
+	templateV1StreamMaxPoolRecsCap             = 1024
+	templateV1StreamMaxCachedRecordRawLen      = 4096
+	templateV1EncoderShapeCacheMaxEntries      = 4096
+	templateV1EncoderShapeCacheMaxRecordRawLen = 4096
+	templateV1EncoderShapeCacheMaxBytes        = 2 << 20
+	templateV1JSONMaxDepth                     = 10000
 
 	templateV1FNVOffset64 uint64 = 14695981039346656037
 	templateV1FNVPrime64  uint64 = 1099511628211
@@ -39,7 +41,6 @@ type templateV1ShapeCacheEntry struct {
 	fingerprint uint64
 	record      templateV1Record
 	fields      []string
-	learnedID   uint64
 	valid       bool
 }
 
@@ -79,65 +80,58 @@ func (c *templateV1StreamPoolShapeCache) insert(fp uint64, record templateV1Reco
 }
 
 // templateV1EncoderShapeCache caches shape fingerprint -> templateV1Record
-// (and learned ID when available) on a TemplateV1Encoder.
+// on a TemplateV1Encoder. Learned template IDs are never cached inside the
+// shape cache and are always resolved from the calling encoder's ids map;
+// owner tracks the owning encoder pointer so a copied TemplateV1Encoder
+// detaches into its own cache.
 type templateV1EncoderShapeCache struct {
-	last    templateV1ShapeCacheEntry
-	buckets map[uint64][]templateV1ShapeCacheEntry
-	count   int
+	owner         *TemplateV1Encoder
+	last          templateV1ShapeCacheEntry
+	buckets       map[uint64][]templateV1ShapeCacheEntry
+	count         int
+	retainedBytes int
 }
 
-func (c *templateV1EncoderShapeCache) lookup(s *templateV1JSONStreamEncoder, raw []byte, entries []templateV1StreamFieldEntry, fp uint64, ids map[[32]byte]uint64) (templateV1Record, uint64, bool) {
-	if c == nil {
-		return templateV1Record{}, 0, false
+func (c *templateV1EncoderShapeCache) lookup(owner *TemplateV1Encoder, s *templateV1JSONStreamEncoder, raw []byte, entries []templateV1StreamFieldEntry, fp uint64) (templateV1Record, bool) {
+	if c == nil || c.owner != owner {
+		return templateV1Record{}, false
 	}
 	if c.last.valid && c.last.fingerprint == fp && s.matchesFields(raw, entries, c.last.fields) {
-		id := c.last.learnedID
-		if id == 0 && len(ids) > 0 {
-			if learned := ids[c.last.record.hash]; learned != 0 {
-				c.last.learnedID = learned
-				id = learned
-			}
-		}
-		return c.last.record, id, true
+		return c.last.record, true
 	}
 	bucket := c.buckets[fp]
 	for i := range bucket {
 		if s.matchesFields(raw, entries, bucket[i].fields) {
-			id := bucket[i].learnedID
-			if id == 0 && len(ids) > 0 {
-				if learned := ids[bucket[i].record.hash]; learned != 0 {
-					bucket[i].learnedID = learned
-					id = learned
-				}
-			}
 			c.last = bucket[i]
-			return bucket[i].record, id, true
+			return bucket[i].record, true
 		}
 	}
-	return templateV1Record{}, 0, false
+	return templateV1Record{}, false
 }
 
-func (c *templateV1EncoderShapeCache) insert(fp uint64, record templateV1Record, fields []string, learnedID uint64) {
-	if c == nil {
+func (c *templateV1EncoderShapeCache) insert(fp uint64, record templateV1Record, fields []string) {
+	if c == nil || len(record.raw) > templateV1EncoderShapeCacheMaxRecordRawLen {
 		return
 	}
+	entryBytes := len(record.raw)*2 + len(fields)*16
 	entry := templateV1ShapeCacheEntry{
 		fingerprint: fp,
 		record:      record,
 		fields:      fields,
-		learnedID:   learnedID,
 		valid:       true,
 	}
 	c.last = entry
-	if c.count >= templateV1EncoderShapeCacheMaxEntries {
+	if c.count >= templateV1EncoderShapeCacheMaxEntries || c.retainedBytes+entryBytes > templateV1EncoderShapeCacheMaxBytes {
 		c.buckets = nil
 		c.count = 0
+		c.retainedBytes = 0
 	}
 	if c.buckets == nil {
 		c.buckets = make(map[uint64][]templateV1ShapeCacheEntry, 16)
 	}
 	c.buckets[fp] = append(c.buckets[fp], entry)
 	c.count++
+	c.retainedBytes += entryBytes
 }
 
 type templateV1JSONStreamEncoder struct {
@@ -213,10 +207,20 @@ func (s *templateV1JSONStreamEncoder) resetScratch() {
 	s.valBuf = s.valBuf[:0]
 	s.keyBuf = s.keyBuf[:0]
 	s.tmpBuf = s.tmpBuf[:0]
+	clear(s.fieldEntries)
 	s.fieldEntries = s.fieldEntries[:0]
+	clear(s.objRecs)
 	s.objRecs = s.objRecs[:0]
+	clear(s.uniqueRecs)
 	s.uniqueRecs = s.uniqueRecs[:0]
 	s.pendingErr = nil
+}
+
+func (s *templateV1JSONStreamEncoder) truncateObjRecs(newLen int) {
+	if newLen < len(s.objRecs) {
+		clear(s.objRecs[newLen:])
+		s.objRecs = s.objRecs[:newLen]
+	}
 }
 
 func (s *templateV1JSONStreamEncoder) entryKeyBytes(raw []byte, e templateV1StreamFieldEntry) []byte {
@@ -531,8 +535,10 @@ func (s *templateV1JSONStreamEncoder) parseRootObject(raw []byte, pos int, enc *
 	return pos, rec, id, true, nil
 }
 
+var templateV1ZeroHashHeader [1 + 32]byte
+
 func (s *templateV1JSONStreamEncoder) parseNestedObject(raw []byte, pos int, depth int, enc *TemplateV1Encoder, storedMode bool) (int, bool, error) {
-	if depth > templateV1JSONMaxDepth {
+	if depth >= templateV1JSONMaxDepth {
 		return 0, false, errors.New("collections: template-v1 JSON input: exceeded max depth")
 	}
 	pos++ // consume '{'
@@ -561,6 +567,17 @@ func (s *templateV1JSONStreamEncoder) parseNestedObject(raw []byte, pos int, dep
 	valBufBase := len(s.valBuf)
 	recBase := len(s.objRecs)
 	savedParentErr := s.pendingErr
+
+	// Reserve the object header slot upfront so single-field and already-sorted
+	// nested objects write their header in place with zero payload recopying
+	// (avoiding O(depth * payload) copies on deeply nested objects).
+	reservedHeaderLen := 1 + 32
+	if storedMode {
+		reservedHeaderLen = 2
+		s.valBuf = append(s.valBuf, templateV1KindObject, 0)
+	} else {
+		s.valBuf = append(s.valBuf, templateV1ZeroHashHeader[:]...)
+	}
 
 	alreadySorted := true
 	order := 0
@@ -670,9 +687,10 @@ func (s *templateV1JSONStreamEncoder) parseNestedObject(raw []byte, pos int, dep
 	}
 	if nestedErr != nil {
 		s.valBuf = s.valBuf[:valBufBase]
+		clear(s.fieldEntries[entryBase:])
 		s.fieldEntries = s.fieldEntries[:entryBase]
 		s.keyBuf = s.keyBuf[:keyBufBase]
-		s.objRecs = s.objRecs[:recBase]
+		s.truncateObjRecs(recBase)
 		if savedParentErr != nil {
 			s.pendingErr = savedParentErr
 		} else {
@@ -682,19 +700,42 @@ func (s *templateV1JSONStreamEncoder) parseNestedObject(raw []byte, pos int, dep
 	}
 	s.pendingErr = savedParentErr
 
-	// Assemble encoded nested object into tmpBuf, then copy back into valBuf[valBufBase:].
-	s.tmpBuf = s.tmpBuf[:0]
-	s.tmpBuf = append(s.tmpBuf, templateV1KindObject)
-	if storedMode {
-		s.tmpBuf = appendTemplateV1Uvarint(s.tmpBuf, id)
+	if alreadySorted {
+		// Fast in-place header patch: child values are already contiguous and in
+		// sorted field order starting at valBufBase + reservedHeaderLen.
+		s.valBuf[valBufBase] = templateV1KindObject
+		if storedMode {
+			if id < 0x80 {
+				s.valBuf[valBufBase+1] = byte(id)
+			} else {
+				var varintBuf [binary.MaxVarintLen64]byte
+				n := binary.PutUvarint(varintBuf[:], id)
+				extra := n - (reservedHeaderLen - 1)
+				oldLen := len(s.valBuf)
+				s.valBuf = append(s.valBuf, varintBuf[:extra]...)
+				copy(s.valBuf[valBufBase+1+n:], s.valBuf[valBufBase+reservedHeaderLen:oldLen])
+				copy(s.valBuf[valBufBase+1:valBufBase+1+n], varintBuf[:n])
+			}
+		} else {
+			copy(s.valBuf[valBufBase+1:valBufBase+1+32], rec.hash[:])
+			s.objRecs = append(s.objRecs, rec)
+		}
 	} else {
-		s.tmpBuf = append(s.tmpBuf, rec.hash[:]...)
-		s.objRecs = append(s.objRecs, rec)
+		// Reordered or deduplicated object: assemble into tmpBuf, then copy back.
+		s.tmpBuf = s.tmpBuf[:0]
+		s.tmpBuf = append(s.tmpBuf, templateV1KindObject)
+		if storedMode {
+			s.tmpBuf = appendTemplateV1Uvarint(s.tmpBuf, id)
+		} else {
+			s.tmpBuf = append(s.tmpBuf, rec.hash[:]...)
+			s.objRecs = append(s.objRecs, rec)
+		}
+		for _, entry := range entries {
+			s.tmpBuf = append(s.tmpBuf, s.valBuf[entry.valStart:entry.valEnd]...)
+		}
+		s.valBuf = append(s.valBuf[:valBufBase], s.tmpBuf...)
 	}
-	for _, entry := range entries {
-		s.tmpBuf = append(s.tmpBuf, s.valBuf[entry.valStart:entry.valEnd]...)
-	}
-	s.valBuf = append(s.valBuf[:valBufBase], s.tmpBuf...)
+	clear(s.fieldEntries[entryBase:])
 	s.fieldEntries = s.fieldEntries[:entryBase]
 	s.keyBuf = s.keyBuf[:keyBufBase]
 	return pos, true, nil
@@ -753,13 +794,17 @@ func (s *templateV1JSONStreamEncoder) sortAndDedupeEntries(raw []byte, entries [
 	if hasOverwrittenRecs && !storedMode {
 		// Copy surviving records into a temporary slice and write back to recBase.
 		// Overwritten nested objects are rare, so a small allocation here is fine.
-		surviving := make([]templateV1Record, 0, len(s.objRecs)-recBase)
+		oldLen := len(s.objRecs)
+		surviving := make([]templateV1Record, 0, oldLen-recBase)
 		for _, entry := range entries {
 			if entry.recEnd > entry.recStart {
 				surviving = append(surviving, s.objRecs[entry.recStart:entry.recEnd]...)
 			}
 		}
 		s.objRecs = append(s.objRecs[:recBase], surviving...)
+		if len(s.objRecs) < oldLen {
+			clear(s.objRecs[len(s.objRecs):oldLen])
+		}
 	}
 
 	return entries
@@ -784,7 +829,11 @@ func (s *templateV1JSONStreamEncoder) resolveObjectShape(raw []byte, entries []t
 	}
 
 	if enc != nil {
-		if rec, id, hit := enc.shapeCache.lookup(s, raw, entries, fp, enc.ids); hit {
+		if rec, hit := enc.shapeCache.lookup(enc, s, raw, entries, fp); hit {
+			var id uint64
+			if len(enc.ids) > 0 {
+				id = enc.ids[rec.hash]
+			}
 			if storedMode && id == 0 {
 				return templateV1Record{}, 0, false, nil
 			}
@@ -810,10 +859,10 @@ func (s *templateV1JSONStreamEncoder) resolveObjectShape(raw []byte, entries []t
 		if len(enc.ids) > 0 {
 			id = enc.ids[rec.hash]
 		}
-		if enc.shapeCache == nil {
-			enc.shapeCache = &templateV1EncoderShapeCache{}
+		if enc.shapeCache == nil || enc.shapeCache.owner != enc {
+			enc.shapeCache = &templateV1EncoderShapeCache{owner: enc}
 		}
-		enc.shapeCache.insert(fp, rec, fields, id)
+		enc.shapeCache.insert(fp, rec, fields)
 		if storedMode && id == 0 {
 			return templateV1Record{}, 0, false, nil
 		}
@@ -869,7 +918,7 @@ func (s *templateV1JSONStreamEncoder) parseValue(raw []byte, pos int, depth int,
 }
 
 func (s *templateV1JSONStreamEncoder) parseArray(raw []byte, pos int, depth int, enc *TemplateV1Encoder, storedMode bool) (int, bool, error) {
-	if depth > templateV1JSONMaxDepth {
+	if depth >= templateV1JSONMaxDepth {
 		return 0, false, errors.New("collections: template-v1 JSON input: exceeded max depth")
 	}
 	pos++ // consume '['
@@ -894,6 +943,9 @@ func (s *templateV1JSONStreamEncoder) parseArray(raw []byte, pos int, depth int,
 			return 0, false, nil
 		}
 		count++
+		if count > templateV1MaxArrayElements {
+			return 0, false, fmt.Errorf("collections: template-v1 array length exceeds maximum %d", templateV1MaxArrayElements)
+		}
 		pos = skipJSONWhitespace(raw, nextPos)
 		if pos >= len(raw) {
 			return 0, false, errors.New("collections: template-v1 JSON input: unexpected EOF in array")
