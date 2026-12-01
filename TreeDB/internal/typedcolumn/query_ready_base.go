@@ -459,11 +459,25 @@ func (p *QueryReadyBaseStreamingPlan) EstimatedPeakBytes() (int64, error) {
 		return 0, errors.New("typedcolumn: query-ready streaming live workspace overflow")
 	}
 	liveWorkspace := p.maxLiveBytes * emitWorkers
+	// Global dictionary merge runs sequentially after per-part emission completes
+	// and allocates per-shard Go maps, string headers, remap tables, and the
+	// encoded QRGD buffer while out remains resident.
+	var dictMergeWorkspace int64
+	if p.maxGlobalDictBytes > 0 {
+		if int64(p.maxGlobalDictBytes) > math.MaxInt64/QueryReadyGlobalDictMergeWorkspaceMultiplier {
+			return 0, errors.New("typedcolumn: query-ready streaming global dictionary workspace overflow")
+		}
+		dictMergeWorkspace = int64(p.maxGlobalDictBytes) * QueryReadyGlobalDictMergeWorkspaceMultiplier
+	}
+	if liveWorkspace > math.MaxInt64-dictMergeWorkspace {
+		return 0, errors.New("typedcolumn: query-ready streaming workspace overflow")
+	}
+	peakWorkspace := liveWorkspace + dictMergeWorkspace
 	outputBound := int64(p.totalBytes) + int64(p.maxGlobalDictBytes)
-	if outputBound > math.MaxInt64-liveWorkspace || outputBound+liveWorkspace > math.MaxInt64-fixedBuildBytes || outputBound+liveWorkspace+fixedBuildBytes > math.MaxInt64-metadata {
+	if outputBound > math.MaxInt64-peakWorkspace || outputBound+peakWorkspace > math.MaxInt64-fixedBuildBytes || outputBound+peakWorkspace+fixedBuildBytes > math.MaxInt64-metadata {
 		return 0, errors.New("typedcolumn: query-ready streaming peak size overflow")
 	}
-	return outputBound + liveWorkspace + fixedBuildBytes + metadata, nil
+	return outputBound + peakWorkspace + fixedBuildBytes + metadata, nil
 }
 
 // Emit rereads every source through load, validates it against pass-one
@@ -1449,3 +1463,8 @@ func queryReadyBaseValidateZeroPadding(data []byte, label string) error {
 	}
 	return nil
 }
+
+// QueryReadyGlobalDictMergeWorkspaceMultiplier bounds the temporary Go map,
+// string slice, remap table, and encoded buffer workspace allocated by
+// buildQueryReadyGlobalDictSection relative to EstimateQueryReadyGlobalDictUpperBound.
+const QueryReadyGlobalDictMergeWorkspaceMultiplier = int64(8)

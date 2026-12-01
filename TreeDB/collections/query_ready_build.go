@@ -420,7 +420,12 @@ func estimateQueryReadyBuildWorkingBytes(request queryReadyBuildRequest) (int64,
 		if err != nil {
 			return err
 		}
-		partBytes, err = add(partBytes, typedcolumn.EstimateQueryReadyGlobalDictUpperBound(image)+perPartAlignmentBytes+perPartMetadataBytes)
+		dictBound := typedcolumn.EstimateQueryReadyGlobalDictUpperBound(image)
+		if dictBound > math.MaxInt64/(typedcolumn.QueryReadyGlobalDictMergeWorkspaceMultiplier+1) {
+			return errors.New("collections: query-ready global dictionary build size overflow")
+		}
+		dictTotal := dictBound * (typedcolumn.QueryReadyGlobalDictMergeWorkspaceMultiplier + 1)
+		partBytes, err = add(partBytes, dictTotal+perPartAlignmentBytes+perPartMetadataBytes)
 		if err != nil {
 			return err
 		}
