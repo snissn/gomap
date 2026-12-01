@@ -13,6 +13,7 @@ import (
 	backenddb "github.com/snissn/gomap/TreeDB/db"
 	"github.com/snissn/gomap/TreeDB/internal/commitlog"
 	"github.com/snissn/gomap/TreeDB/internal/memtable"
+	"github.com/snissn/gomap/TreeDB/internal/rootpublication"
 )
 
 var ErrPreparedInsertIneligible = errors.New("collections: prepared insert ineligible")
@@ -681,19 +682,57 @@ func (p *PreparedInsertBatch) Abandon() {
 
 // Commit consumes the prepared batch once and returns only after its original
 // exact physical seal receipt completes.
+// PreparedInsertSealReceipt tracks physical root sealing for an accepted
+// durable PreparedInsertBatch commit. Command-WAL durability and column asset
+// stability are already guaranteed when CommitWithSealReceipt returns; callers
+// may pipeline subsequent batches while awaiting Wait(ctx) so the
+// root-publication coordinator coalesces physical root seals.
+type PreparedInsertSealReceipt struct {
+	receipt rootpublication.PhysicalSealReceipt
+	sealed  bool
+}
+
+func (r PreparedInsertSealReceipt) Valid() bool {
+	return r.sealed || r.receipt.Valid()
+}
+
+func (r PreparedInsertSealReceipt) Wait(ctx context.Context) error {
+	if r.sealed {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := r.receipt.Wait(ctx); err != nil {
+		return commitAmbiguousError("PreparedInsertBatch sealed completion", err)
+	}
+	return nil
+}
+
 func (p *PreparedInsertBatch) Commit() ([][]byte, error) {
+	resultIDs, receipt, err := p.CommitWithSealReceipt()
+	if err != nil {
+		return resultIDs, err
+	}
+	if err := receipt.Wait(context.Background()); err != nil {
+		return resultIDs, err
+	}
+	return resultIDs, nil
+}
+
+func (p *PreparedInsertBatch) CommitWithSealReceipt() ([][]byte, PreparedInsertSealReceipt, error) {
 	if p == nil || !p.state.CompareAndSwap(0, 1) {
-		return nil, errors.New("collections: prepared insert already consumed")
+		return nil, PreparedInsertSealReceipt{}, errors.New("collections: prepared insert already consumed")
 	}
 	if p.nativeTxn != nil {
 		defer p.release()
 		if p.collection.manager.isClosing() {
-			return nil, errors.Join(backenddb.ErrClosed, p.nativeTxn.Close())
+			return nil, PreparedInsertSealReceipt{}, errors.Join(backenddb.ErrClosed, p.nativeTxn.Close())
 		}
 		if err := p.nativeTxn.commit(true); err != nil {
-			return nil, err
+			return nil, PreparedInsertSealReceipt{}, err
 		}
-		return p.ids, nil
+		return p.ids, PreparedInsertSealReceipt{sealed: true}, nil
 	}
 	var intent *backenddb.CommandWALIntent
 	defer func() {
@@ -740,10 +779,7 @@ func (p *PreparedInsertBatch) Commit() ([][]byte, error) {
 		return resultIDs, c.invalidateVectorIndexCoverageOnAcceptedMutation(err)
 	}()
 	if err != nil {
-		return resultIDs, err
+		return resultIDs, PreparedInsertSealReceipt{}, err
 	}
-	if err = intent.ExactSealedReceipt().Wait(context.Background()); err != nil {
-		return resultIDs, commitAmbiguousError("PreparedInsertBatch sealed completion", err)
-	}
-	return resultIDs, nil
+	return resultIDs, PreparedInsertSealReceipt{receipt: intent.ExactSealedReceipt()}, nil
 }
