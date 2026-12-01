@@ -765,3 +765,144 @@ func TestPreparedInsertHybridHTAP_RejectsOversizedDeclaredRowSlabBeforeAllocatio
 		t.Fatalf("PrepareInsertBatchOwned(16384x5 under 5MiB)=(%v,%v), want ErrPreparedInsertResourceLimit", prepared, err)
 	}
 }
+
+func TestPreparedInsertRowStore_ForeignWALPrefixDrainRetriesCleanly(t *testing.T) {
+	dir := t.TempDir()
+	enableColumnRetainedPlacementCommandWAL(t, dir)
+	d, err := backenddb.Open(backenddb.Options{
+		Dir:        dir,
+		Durability: backenddb.DurabilityDurable,
+	})
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	mgr1 := NewCollectionManager(d)
+	if _, err := mgr1.CreateCollection(&CollectionMeta{
+		Name:    "bson_two_handles",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatBSON},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col1, err := mgr1.OpenCollection("bson_two_handles")
+	if err != nil {
+		t.Fatalf("mgr1.OpenCollection: %v", err)
+	}
+	mgr2 := NewCollectionManager(d)
+	col2, err := mgr2.OpenCollection("bson_two_handles")
+	if err != nil {
+		t.Fatalf("mgr2.OpenCollection: %v", err)
+	}
+
+	doc1, err := bson.Marshal(bson.D{{Key: "name", Value: "u1"}})
+	if err != nil {
+		t.Fatalf("bson.Marshal doc1: %v", err)
+	}
+	doc2, err := bson.Marshal(bson.D{{Key: "name", Value: "u2"}})
+	if err != nil {
+		t.Fatalf("bson.Marshal doc2: %v", err)
+	}
+
+	// Buffered insert on handle 1 leaves a pending foreign WAL prefix for handle 2.
+	if _, err := col1.InsertBatchValidatedBSON([][]byte{[]byte("u1")}, [][]byte{doc1}); err != nil {
+		t.Fatalf("col1.InsertBatchValidatedBSON: %v", err)
+	}
+
+	// Prepare + commit disjoint ID u2 on handle 2 must drain handle 1 prefix and retry cleanly.
+	prepared, err := col2.PrepareInsertBatchOwned([][]byte{[]byte("u2")}, [][]byte{doc2}, preparedInsertTestRequestLimit)
+	if err != nil {
+		t.Fatalf("col2.PrepareInsertBatchOwned: %v", err)
+	}
+	if _, err := col2.CommitPreparedInsertBatch(prepared); err != nil {
+		t.Fatalf("col2.CommitPreparedInsertBatch: %v", err)
+	}
+
+	for _, tc := range []struct {
+		id   []byte
+		want []byte
+	}{
+		{id: []byte("u1"), want: doc1},
+		{id: []byte("u2"), want: doc2},
+	} {
+		got, err := col2.Get(tc.id)
+		if err != nil {
+			t.Fatalf("col2.Get(%q): %v", tc.id, err)
+		}
+		if !bytes.Equal(got, tc.want) {
+			t.Fatalf("col2.Get(%q) mismatch", tc.id)
+		}
+	}
+}
+
+func TestPreparedInsertHybridHTAP_ForeignWALPrefixDrainRetriesCleanly(t *testing.T) {
+	dir := t.TempDir()
+	enableColumnRetainedPlacementCommandWAL(t, dir)
+	d, err := backenddb.Open(backenddb.Options{
+		Dir:        dir,
+		Durability: backenddb.DurabilityDurable,
+	})
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	mgr1 := NewCollectionManager(d)
+	// Create a BSON collection on handle 1 to generate a buffered foreign WAL prefix,
+	// and a Hybrid HTAP collection on handle 2 that drains handle 1 before committing.
+	if _, err := mgr1.CreateCollection(&CollectionMeta{
+		Name:    "foreign_bson",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatBSON},
+	}); err != nil {
+		t.Fatalf("CreateCollection foreign_bson: %v", err)
+	}
+	foreignCol, err := mgr1.OpenCollection("foreign_bson")
+	if err != nil {
+		t.Fatalf("mgr1.OpenCollection foreign_bson: %v", err)
+	}
+
+	cols := []ColumnStoreColumn{
+		{Name: "row_id", Path: "row_id", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+		{Name: "kind", Path: "kind", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+	}
+	if _, err := mgr1.CreateCollection(&CollectionMeta{
+		Name: "hybrid_two_handles",
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatJSON,
+			ColumnStore:    NewProjectedColumnSidecarConfig(cols, nil, nil),
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection hybrid_two_handles: %v", err)
+	}
+	mgr2 := NewCollectionManager(d)
+	hybridCol2, err := mgr2.OpenCollection("hybrid_two_handles")
+	if err != nil {
+		t.Fatalf("mgr2.OpenCollection hybrid_two_handles: %v", err)
+	}
+
+	bsonDoc, err := bson.Marshal(bson.D{{Key: "name", Value: "foreign-u1"}})
+	if err != nil {
+		t.Fatalf("bson.Marshal: %v", err)
+	}
+	if _, err := foreignCol.InsertBatchValidatedBSON([][]byte{[]byte("f1")}, [][]byte{bsonDoc}); err != nil {
+		t.Fatalf("foreignCol.InsertBatchValidatedBSON: %v", err)
+	}
+
+	jsonDoc := []byte(`{"row_id":42,"kind":"commit","extra":"kept"}`)
+	prepared, err := hybridCol2.PrepareInsertBatchOwned([][]byte{[]byte("h1")}, [][]byte{jsonDoc}, preparedInsertTestRequestLimit)
+	if err != nil {
+		t.Fatalf("hybridCol2.PrepareInsertBatchOwned: %v", err)
+	}
+	if _, err := hybridCol2.CommitPreparedInsertBatch(prepared); err != nil {
+		t.Fatalf("hybridCol2.CommitPreparedInsertBatch: %v", err)
+	}
+
+	gotHybrid, err := hybridCol2.Get([]byte("h1"))
+	if err != nil || !bytes.Equal(gotHybrid, jsonDoc) {
+		t.Fatalf("hybridCol2.Get(h1)=(%q,%v), want (%q,nil)", gotHybrid, err, jsonDoc)
+	}
+	gotForeign, err := foreignCol.Get([]byte("f1"))
+	if err != nil || !bytes.Equal(gotForeign, bsonDoc) {
+		t.Fatalf("foreignCol.Get(f1) mismatch: err=%v", err)
+	}
+}

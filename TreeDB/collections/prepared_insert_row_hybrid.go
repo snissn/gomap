@@ -739,6 +739,23 @@ func (c *Collection) prepRowPrepareInsertBatchOwned(meta CollectionMeta, ids, do
 	}, nil
 }
 
+func prepRowRetryCommit(intent *backenddb.CommandWALIntent, run func() ([][]byte, error)) ([][]byte, error) {
+	if intent != nil && intent.AssignedLSN() != 0 {
+		return run()
+	}
+	var lastErr error
+	for attempt := 0; attempt < maxCollectionMutationRetries; attempt++ {
+		resultIDs, err := run()
+		if (intent == nil || intent.AssignedLSN() == 0) && isRetriableCollectionMutationError(err) {
+			lastErr = err
+			waitBeforeCollectionMutationRetry(attempt)
+			continue
+		}
+		return resultIDs, err
+	}
+	return nil, collectionMutationRetryExhausted(lastErr)
+}
+
 func (p *PreparedInsertBatch) prepHybridCommitWithSealReceipt() ([][]byte, PreparedInsertSealReceipt, error) {
 	var intent *backenddb.CommandWALIntent
 	defer func() {
@@ -778,189 +795,199 @@ func (p *PreparedInsertBatch) prepHybridCommitWithSealReceipt() ([][]byte, Prepa
 			return nil, err
 		}
 
-		unlockMutation := c.lockMutation()
-		defer unlockMutation.Unlock()
-
-		if c.writeDomain != nil {
-			domain := c.writeDomain
-			domain.mu.RLock()
-			pending := domain.count != 0 || hasBufferedNoIndexTableWritesLocked(domain) ||
-				hasBufferedIndexedPendingWrites(domain) || domain.indexedAsyncFlushRunning()
-			domain.mu.RUnlock()
-			if pending {
-				return nil, fmt.Errorf("%w: buffered collection writes must drain before prepared commit", ErrPreparedInsertResourceLimit)
-			}
-		}
-
-		snap := c.db.AcquireSnapshot()
-		if snap == nil {
-			return nil, backenddb.ErrClosed
-		}
-		defer func() { _ = snap.Close() }()
-
-		catalog, err := c.catalogForPreparedInsertSnapshot(snap, p.meta)
-		if err != nil {
-			return nil, err
-		}
-		if catalog == nil {
-			return nil, errCollectionNotFound
-		}
-		meta := catalog.meta
-		c.setMeta(meta)
-		if !sameCollectionMeta(preparedInsertSchemaMeta(meta), p.meta) {
-			return nil, fmt.Errorf("collections: concurrent schema modification detected for %q", p.meta.Name)
-		}
-		if err := c.requireColumnStoreCommandWAL(meta, intent); err != nil {
-			return nil, err
-		}
-		if err := requireColumnStoreWriteOperationSupported(meta, ColumnPublishOperationInsert); err != nil {
-			return nil, err
-		}
-		plannerOptions, err := collectionPlannerOptionsForDB(c.db, meta)
-		if err != nil {
-			return nil, err
-		}
-		resultIDs, err := cloneBatchDocumentIDs(p.ids)
-		if err != nil {
-			return nil, err
-		}
-
-		rootName := collectionPrimaryRootName(meta.Name)
-		if err := rejectNoIndexBatchDocumentConflicts(snap, catalog, rootName, p.entries, nil); err != nil {
-			return nil, err
-		}
-
-		stats := CollectionInsertStats{
-			Documents:                   len(p.entries),
-			RetainedPayloadPrepare:      p.prepareElapsed,
-			RetainedPayloadRows:         len(p.entries),
-			RetainedPayloadDeclaredRows: len(p.retained.declaredRows),
-		}
-
-		phaseStart := time.Now()
-		table := newCollectionRunTable(len(p.entries))
-		var rowRemainderBytes int64
-		if err := applyCollectionRunEntries(table, len(p.entries), func(i int) (key, value []byte, err error) {
-			rowRemainderBytes = saturatingAddNonNegativeInt64(rowRemainderBytes, int64(len(p.entries[i].id)+len(p.entries[i].document)))
-			return p.entries[i].id, p.entries[i].document, nil
-		}); err != nil {
-			resetCollectionRunTable(table)
-			return nil, err
-		}
-		table.Freeze()
-		stats.PrimaryRunBuild = time.Since(phaseStart)
-
-		publishTable, pointerized, _, err := pointerizeCollectionRunTableValuesForRootWithStats(c.db, meta, rootName, table)
-		if err != nil {
-			resetCollectionRunTable(table)
-			return nil, err
-		}
-		if pointerized {
-			defer resetCollectionRunTable(publishTable)
-		}
-		iter := publishTable.NewIterator(nil, nil)
-		defer func() {
-			_ = iter.Close()
-			resetCollectionRunTable(table)
-		}()
-
-		baseRoot := catalog.rootID(rootName)
-		baseCommitSeq := snapshotCommitSeq(snap)
-		baseSystemRoot := snapshotSystemRoot(snap)
-		rootNames := []string{rootName}
-		baseRootIDs := map[string]uint64{rootName: baseRoot}
-		materializeBudget := &backenddb.OrderedRootDeltaMaterializationBudget{RemainingBytes: p.materializeReserve}
-		ordered := []backenddb.OrderedRootDeltaPublishInput{
-			{
-				BaseRoot:              baseRoot,
-				Iter:                  iter,
-				StoragePolicy:         plannerOptions.dataStoragePolicy,
-				MaterializeMaxEntries: len(p.entries),
-				MaterializeBudget:     materializeBudget,
-			},
-		}
-
-		columnDocuments := columnWriteDocumentsFromNoIndexEntries(p.entries)
-		var newSystemRoot uint64
-		var rootIDs []uint64
-		var publishMeta CollectionMeta
-		var publishRootNames []string
-		publishStart := time.Now()
-		err = c.withCommandWALPublishCoordinatorAdmission(intent, admission, func() error {
-			return c.validateMutationRootDescriptors(snap.Pager(), snapshotUserRoot(snap), baseSystemRoot, baseCommitSeq)
-		}, func() error {
-			current := c.db.AcquireSnapshot()
-			if current == nil {
-				return backenddb.ErrClosed
-			}
-			defer func() { _ = current.Close() }()
-			currentCatalog, refreshErr := c.catalogForPreparedInsertSnapshot(current, p.meta)
-			if refreshErr != nil {
-				return refreshErr
-			}
-			if currentCatalog == nil {
-				return errCollectionNotFound
-			}
-			if !sameCollectionMeta(currentCatalog.meta, c.currentMeta()) {
-				if !columnStoreWriteEnabled(currentCatalog.meta) ||
-					!sameCollectionMetaIgnoringColumnManifestProgress(currentCatalog.meta, c.currentMeta()) {
-					return fmt.Errorf("collections: concurrent schema modification detected for %q", c.currentMeta().Name)
+		return prepRowRetryCommit(intent, func() ([][]byte, error) {
+			unlockMutation := c.lockMutation()
+			mutationLocked := true
+			defer func() {
+				if mutationLocked {
+					unlockMutation.Unlock()
+					mutationLocked = false
 				}
-				if err := rejectNoIndexBatchDocumentConflicts(current, currentCatalog, rootName, p.entries, nil); err != nil {
-					return err
-				}
-				c.setMeta(currentCatalog.meta)
-			}
-			for i, rn := range rootNames {
-				rid := currentCatalog.rootID(rn)
-				baseRootIDs[rn] = rid
-				ordered[i].BaseRoot = rid
-			}
-			catalog = currentCatalog
-			baseCommitSeq = snapshotCommitSeq(current)
-			baseSystemRoot = snapshotSystemRoot(current)
+			}()
+			prevMutation, prevHeld := admission.bindMutation(&unlockMutation, &mutationLocked)
+			defer admission.restoreMutation(prevMutation, prevHeld)
 
-			newSystemRoot, rootIDs, publishMeta, publishRootNames, err = c.publishRootDeltaGroupMaybeColumn(ordered, columnWritePublishInput{
-				preparedInsert:     true,
-				preparedTypedBatch: p.typedBatch,
-				preparedTypedImage: p.preparedTypedImage,
-				meta:               c.currentMeta(),
-				catalog:            catalog,
-				baseCommitSeq:      baseCommitSeq,
-				baseSystemRoot:     baseSystemRoot,
-				rootNames:          cloneColumnPublishRootNames(rootNames),
-				baseRootIDs:        cloneColumnPublishBaseRootIDs(baseRootIDs),
-				commandWALIntent:   intent,
-				rawPublishLocked:   true,
-				operation:          ColumnPublishOperationInsert,
-				documents:          columnDocuments,
-				rows:               len(p.entries),
-				declaredRows:       p.retained.declaredRows,
-				declaredRowsReady:  p.retained.declaredRowsReady,
-				rowRemainderBytes:  rowRemainderBytes,
-				insertStats:        &stats,
+			if c.writeDomain != nil {
+				domain := c.writeDomain
+				domain.mu.RLock()
+				pending := domain.count != 0 || hasBufferedNoIndexTableWritesLocked(domain) ||
+					hasBufferedIndexedPendingWrites(domain) || domain.indexedAsyncFlushRunning()
+				domain.mu.RUnlock()
+				if pending {
+					return nil, fmt.Errorf("%w: buffered collection writes must drain before prepared commit", ErrPreparedInsertResourceLimit)
+				}
+			}
+
+			snap := c.db.AcquireSnapshot()
+			if snap == nil {
+				return nil, backenddb.ErrClosed
+			}
+			defer func() { _ = snap.Close() }()
+
+			catalog, err := c.catalogForPreparedInsertSnapshot(snap, p.meta)
+			if err != nil {
+				return nil, err
+			}
+			if catalog == nil {
+				return nil, errCollectionNotFound
+			}
+			meta := catalog.meta
+			c.setMeta(meta)
+			if !sameCollectionMeta(preparedInsertSchemaMeta(meta), p.meta) {
+				return nil, fmt.Errorf("collections: concurrent schema modification detected for %q", p.meta.Name)
+			}
+			if err := c.requireColumnStoreCommandWAL(meta, intent); err != nil {
+				return nil, err
+			}
+			if err := requireColumnStoreWriteOperationSupported(meta, ColumnPublishOperationInsert); err != nil {
+				return nil, err
+			}
+			plannerOptions, err := collectionPlannerOptionsForDB(c.db, meta)
+			if err != nil {
+				return nil, err
+			}
+			resultIDs, err := cloneBatchDocumentIDs(p.ids)
+			if err != nil {
+				return nil, err
+			}
+
+			rootName := collectionPrimaryRootName(meta.Name)
+			if err := rejectNoIndexBatchDocumentConflicts(snap, catalog, rootName, p.entries, nil); err != nil {
+				return nil, err
+			}
+
+			stats := CollectionInsertStats{
+				Documents:                   len(p.entries),
+				RetainedPayloadPrepare:      p.prepareElapsed,
+				RetainedPayloadRows:         len(p.entries),
+				RetainedPayloadDeclaredRows: len(p.retained.declaredRows),
+			}
+
+			phaseStart := time.Now()
+			table := newCollectionRunTable(len(p.entries))
+			var rowRemainderBytes int64
+			if err := applyCollectionRunEntries(table, len(p.entries), func(i int) (key, value []byte, err error) {
+				rowRemainderBytes = saturatingAddNonNegativeInt64(rowRemainderBytes, int64(len(p.entries[i].id)+len(p.entries[i].document)))
+				return p.entries[i].id, p.entries[i].document, nil
+			}); err != nil {
+				resetCollectionRunTable(table)
+				return nil, err
+			}
+			table.Freeze()
+			stats.PrimaryRunBuild = time.Since(phaseStart)
+
+			publishTable, pointerized, _, err := pointerizeCollectionRunTableValuesForRootWithStats(c.db, meta, rootName, table)
+			if err != nil {
+				resetCollectionRunTable(table)
+				return nil, err
+			}
+			if pointerized {
+				defer resetCollectionRunTable(publishTable)
+			}
+			iter := publishTable.NewIterator(nil, nil)
+			defer func() {
+				_ = iter.Close()
+				resetCollectionRunTable(table)
+			}()
+
+			baseRoot := catalog.rootID(rootName)
+			baseCommitSeq := snapshotCommitSeq(snap)
+			baseSystemRoot := snapshotSystemRoot(snap)
+			rootNames := []string{rootName}
+			baseRootIDs := map[string]uint64{rootName: baseRoot}
+			materializeBudget := &backenddb.OrderedRootDeltaMaterializationBudget{RemainingBytes: p.materializeReserve}
+			ordered := []backenddb.OrderedRootDeltaPublishInput{
+				{
+					BaseRoot:              baseRoot,
+					Iter:                  iter,
+					StoragePolicy:         plannerOptions.dataStoragePolicy,
+					MaterializeMaxEntries: len(p.entries),
+					MaterializeBudget:     materializeBudget,
+				},
+			}
+
+			columnDocuments := columnWriteDocumentsFromNoIndexEntries(p.entries)
+			var newSystemRoot uint64
+			var rootIDs []uint64
+			var publishMeta CollectionMeta
+			var publishRootNames []string
+			publishStart := time.Now()
+			err = c.withCommandWALPublishCoordinatorAdmission(intent, admission, func() error {
+				return c.validateMutationRootDescriptors(snap.Pager(), snapshotUserRoot(snap), baseSystemRoot, baseCommitSeq)
+			}, func() error {
+				current := c.db.AcquireSnapshot()
+				if current == nil {
+					return backenddb.ErrClosed
+				}
+				defer func() { _ = current.Close() }()
+				currentCatalog, refreshErr := c.catalogForPreparedInsertSnapshot(current, p.meta)
+				if refreshErr != nil {
+					return refreshErr
+				}
+				if currentCatalog == nil {
+					return errCollectionNotFound
+				}
+				if !sameCollectionMeta(currentCatalog.meta, c.currentMeta()) {
+					if !columnStoreWriteEnabled(currentCatalog.meta) ||
+						!sameCollectionMetaIgnoringColumnManifestProgress(currentCatalog.meta, c.currentMeta()) {
+						return fmt.Errorf("collections: concurrent schema modification detected for %q", c.currentMeta().Name)
+					}
+					if err := rejectNoIndexBatchDocumentConflicts(current, currentCatalog, rootName, p.entries, nil); err != nil {
+						return err
+					}
+					c.setMeta(currentCatalog.meta)
+				}
+				for i, rn := range rootNames {
+					rid := currentCatalog.rootID(rn)
+					baseRootIDs[rn] = rid
+					ordered[i].BaseRoot = rid
+				}
+				catalog = currentCatalog
+				baseCommitSeq = snapshotCommitSeq(current)
+				baseSystemRoot = snapshotSystemRoot(current)
+
+				newSystemRoot, rootIDs, publishMeta, publishRootNames, err = c.publishRootDeltaGroupMaybeColumn(ordered, columnWritePublishInput{
+					preparedInsert:     true,
+					preparedTypedBatch: p.typedBatch,
+					preparedTypedImage: p.preparedTypedImage,
+					meta:               c.currentMeta(),
+					catalog:            catalog,
+					baseCommitSeq:      baseCommitSeq,
+					baseSystemRoot:     baseSystemRoot,
+					rootNames:          cloneColumnPublishRootNames(rootNames),
+					baseRootIDs:        cloneColumnPublishBaseRootIDs(baseRootIDs),
+					commandWALIntent:   intent,
+					rawPublishLocked:   true,
+					operation:          ColumnPublishOperationInsert,
+					documents:          columnDocuments,
+					rows:               len(p.entries),
+					declaredRows:       p.retained.declaredRows,
+					declaredRowsReady:  p.retained.declaredRowsReady,
+					rowRemainderBytes:  rowRemainderBytes,
+					insertStats:        &stats,
+				})
+				return err
 			})
-			return err
-		})
-		stats.Publish = time.Since(publishStart)
-		if err != nil {
-			if errors.Is(err, backenddb.ErrOrderedRootDeltaMaterializationLimit) {
-				return nil, fmt.Errorf("%w: ordered root delta: %v", ErrPreparedInsertResourceLimit, err)
+			stats.Publish = time.Since(publishStart)
+			if err != nil {
+				if errors.Is(err, backenddb.ErrOrderedRootDeltaMaterializationLimit) {
+					return nil, fmt.Errorf("%w: ordered root delta: %v", ErrPreparedInsertResourceLimit, err)
+				}
+				return nil, err
 			}
-			return nil, err
-		}
-		if len(rootIDs) != len(publishRootNames) {
-			return nil, unexpectedOrderedRootCountError(c.currentMeta().Name, len(publishRootNames), len(rootIDs))
-		}
-		stats.Runs = len(rootNames)
-		nextCatalog := cloneCatalogWithRootUpdates(catalog, publishMeta, publishRootNames, rootIDs)
-		c.setMeta(publishMeta)
-		c.rememberCatalogAtSystemRoot(newSystemRoot, nextCatalog)
-		c.noteWriteDomainCatalog(newSystemRoot, nextCatalog)
-		c.replacePrimaryDocumentCacheAfterInsert(newSystemRoot, publishMeta, p.entries)
-		c.recordInsertBatchStats(stats, insertBatchExecutionOptions{})
-		err = commitAmbiguousError("PreparedInsertBatch vector index maintenance", c.notifyVectorIndexesUpsert(resultIDs))
-		return resultIDs, c.invalidateVectorIndexCoverageOnAcceptedMutation(err)
+			if len(rootIDs) != len(publishRootNames) {
+				return nil, unexpectedOrderedRootCountError(c.currentMeta().Name, len(publishRootNames), len(rootIDs))
+			}
+			stats.Runs = len(rootNames)
+			nextCatalog := cloneCatalogWithRootUpdates(catalog, publishMeta, publishRootNames, rootIDs)
+			c.setMeta(publishMeta)
+			c.rememberCatalogAtSystemRoot(newSystemRoot, nextCatalog)
+			c.noteWriteDomainCatalog(newSystemRoot, nextCatalog)
+			c.replacePrimaryDocumentCacheAfterInsert(newSystemRoot, publishMeta, p.entries)
+			c.recordInsertBatchStats(stats, insertBatchExecutionOptions{})
+			err = commitAmbiguousError("PreparedInsertBatch vector index maintenance", c.notifyVectorIndexesUpsert(resultIDs))
+			return resultIDs, c.invalidateVectorIndexCoverageOnAcceptedMutation(err)
+		})
 	}()
 	if err != nil {
 		return resultIDs, PreparedInsertSealReceipt{}, err
@@ -1008,230 +1035,240 @@ func (p *PreparedInsertBatch) prepRowCommitWithSealReceipt() ([][]byte, Prepared
 			}
 		}
 
-		unlockMutation := c.lockMutation()
-		defer unlockMutation.Unlock()
+		return prepRowRetryCommit(intent, func() ([][]byte, error) {
+			unlockMutation := c.lockMutation()
+			mutationLocked := true
+			defer func() {
+				if mutationLocked {
+					unlockMutation.Unlock()
+					mutationLocked = false
+				}
+			}()
+			prevMutation, prevHeld := admission.bindMutation(&unlockMutation, &mutationLocked)
+			defer admission.restoreMutation(prevMutation, prevHeld)
 
-		if c.writeDomain != nil {
-			domain := c.writeDomain
-			domain.mu.RLock()
-			pending := domain.count != 0 || hasBufferedNoIndexTableWritesLocked(domain) ||
-				hasBufferedIndexedPendingWrites(domain) || domain.indexedAsyncFlushRunning()
-			domain.mu.RUnlock()
-			if pending {
-				return nil, fmt.Errorf("%w: buffered collection writes must drain before prepared commit", ErrPreparedInsertResourceLimit)
+			if c.writeDomain != nil {
+				domain := c.writeDomain
+				domain.mu.RLock()
+				pending := domain.count != 0 || hasBufferedNoIndexTableWritesLocked(domain) ||
+					hasBufferedIndexedPendingWrites(domain) || domain.indexedAsyncFlushRunning()
+				domain.mu.RUnlock()
+				if pending {
+					return nil, fmt.Errorf("%w: buffered collection writes must drain before prepared commit", ErrPreparedInsertResourceLimit)
+				}
 			}
-		}
 
-		snap := c.db.AcquireSnapshot()
-		if snap == nil {
-			return nil, backenddb.ErrClosed
-		}
-		defer func() { _ = snap.Close() }()
-
-		catalog, err := c.catalogForPreparedInsertSnapshot(snap, p.meta)
-		if err != nil {
-			return nil, err
-		}
-		if catalog == nil {
-			return nil, errCollectionNotFound
-		}
-		meta := catalog.meta
-		c.setMeta(meta)
-		if !sameCollectionMeta(preparedInsertSchemaMeta(meta), p.meta) {
-			return nil, fmt.Errorf("collections: concurrent schema modification detected for %q", p.meta.Name)
-		}
-
-		plannerOptions, err := collectionPlannerOptionsForDB(c.db, meta)
-		if err != nil {
-			return nil, err
-		}
-		resultIDs, err := cloneBatchDocumentIDs(p.ids)
-		if err != nil {
-			return nil, err
-		}
-
-		rootName := collectionPrimaryRootName(meta.Name)
-		if err := rejectNoIndexBatchDocumentConflicts(snap, catalog, rootName, p.entries, nil); err != nil {
-			return nil, err
-		}
-
-		var storedDocs [][]byte
-		var templateRecords []templateV1Record
-		if normalizedDocumentFormat(meta.Options.DocumentFormat) == DocumentFormatTemplateV1 {
-			plannerOptions.allowTemplateV1Stored = true
-			plannerOptions = collectionOptionsWithTemplateV1Resolver(plannerOptions, snap, catalog)
-			sortedDocs := make([][]byte, len(p.entries))
-			for i := range p.entries {
-				sortedDocs[i] = p.entries[i].document
+			snap := c.db.AcquireSnapshot()
+			if snap == nil {
+				return nil, backenddb.ErrClosed
 			}
-			planScratch := acquireInsertBatchPlanScratch()
-			defer releaseInsertBatchPlanScratch(planScratch)
-			var prepErr error
-			storedDocs, templateRecords, _, _, prepErr = prepareTemplateV1InsertDocumentsWithScratch(
-				sortedDocs, plannerOptions.templateResolver, false, true, planScratch,
-			)
-			if prepErr != nil {
-				return nil, prepErr
-			}
-		}
+			defer func() { _ = snap.Close() }()
 
-		stats := CollectionInsertStats{
-			Documents:        len(p.entries),
-			PrepareDocuments: p.prepareElapsed,
-		}
-		phaseStart := time.Now()
-		table := newCollectionRunTable(len(p.entries))
-		if err := applyCollectionRunEntries(table, len(p.entries), func(i int) (key, value []byte, err error) {
-			doc := p.entries[i].document
-			if storedDocs != nil {
-				doc = storedDocs[i]
-			}
-			return p.entries[i].id, doc, nil
-		}); err != nil {
-			resetCollectionRunTable(table)
-			return nil, err
-		}
-		table.Freeze()
-		stats.PrimaryRunBuild = time.Since(phaseStart)
-
-		publishTable, pointerized, _, err := pointerizeCollectionRunTableValuesForRootWithStats(c.db, meta, rootName, table)
-		if err != nil {
-			resetCollectionRunTable(table)
-			return nil, err
-		}
-		if pointerized {
-			defer resetCollectionRunTable(publishTable)
-		}
-		iter := publishTable.NewIterator(nil, nil)
-		defer func() {
-			_ = iter.Close()
-			resetCollectionRunTable(table)
-		}()
-
-		baseRoot := catalog.rootID(rootName)
-		baseCommitSeq := snapshotCommitSeq(snap)
-		baseSystemRoot := snapshotSystemRoot(snap)
-		var rootNamesBuf [2]string
-		rootNames := append(rootNamesBuf[:0], rootName)
-		baseRootIDs := map[string]uint64{rootName: baseRoot}
-		materializeBudget := &backenddb.OrderedRootDeltaMaterializationBudget{RemainingBytes: p.materializeReserve}
-		var orderedBuf [2]backenddb.OrderedRootDeltaPublishInput
-		ordered := append(orderedBuf[:0], backenddb.OrderedRootDeltaPublishInput{
-			BaseRoot:              baseRoot,
-			Iter:                  iter,
-			StoragePolicy:         plannerOptions.dataStoragePolicy,
-			MaterializeMaxEntries: len(p.entries),
-			MaterializeBudget:     materializeBudget,
-		})
-
-		var templateTables []memtable.Table
-		var templateIters []iterator.UnsafeIterator
-		defer func() {
-			for _, it := range templateIters {
-				_ = it.Close()
-			}
-			resetCollectionTables(templateTables)
-		}()
-		if len(templateRecords) > 0 {
-			templatePlan := &insertBatchPlan{}
-			if err := (insertBatchPlanner{
-				collection:             meta.Name,
-				templateRoot:           collectionTemplateRootName(meta.Name),
-				options:                plannerOptions,
-				cloneTemplateRunValues: true,
-			}).emitTemplateRun(templatePlan, templateRecords); err != nil {
+			catalog, err := c.catalogForPreparedInsertSnapshot(snap, p.meta)
+			if err != nil {
 				return nil, err
 			}
-			for _, run := range templatePlan.runs {
-				templateTables = append(templateTables, run.table)
-				templateIter := run.table.NewIterator(nil, nil)
-				templateIters = append(templateIters, templateIter)
-				rootNames = append(rootNames, run.name)
-				baseRootIDs[run.name] = catalog.rootID(run.name)
-				ordered = append(ordered, backenddb.OrderedRootDeltaPublishInput{
-					BaseRoot:      catalog.rootID(run.name),
-					Iter:          templateIter,
-					StoragePolicy: run.storagePolicy,
-				})
+			if catalog == nil {
+				return nil, errCollectionNotFound
 			}
-		}
+			meta := catalog.meta
+			c.setMeta(meta)
+			if !sameCollectionMeta(preparedInsertSchemaMeta(meta), p.meta) {
+				return nil, fmt.Errorf("collections: concurrent schema modification detected for %q", p.meta.Name)
+			}
 
-		var newSystemRoot uint64
-		var rootIDs []uint64
-		publishStart := time.Now()
-		if intent != nil {
-			err = c.withCommandWALPublishCoordinatorAdmission(intent, admission, func() error {
-				return c.validateMutationRootDescriptors(snap.Pager(), snapshotUserRoot(snap), baseSystemRoot, baseCommitSeq)
-			}, func() error {
-				current := c.db.AcquireSnapshot()
-				if current == nil {
-					return backenddb.ErrClosed
-				}
-				defer func() { _ = current.Close() }()
-				currentCatalog, refreshErr := c.catalogForPreparedInsertSnapshot(current, p.meta)
-				if refreshErr != nil {
-					return refreshErr
-				}
-				if currentCatalog == nil {
-					return errCollectionNotFound
-				}
-				if !sameCollectionMeta(currentCatalog.meta, c.currentMeta()) {
-					return fmt.Errorf("collections: concurrent schema modification detected for %q", c.currentMeta().Name)
-				}
-				for i, rn := range rootNames {
-					rid := currentCatalog.rootID(rn)
-					baseRootIDs[rn] = rid
-					ordered[i].BaseRoot = rid
-				}
-				catalog = currentCatalog
-				baseCommitSeq = snapshotCommitSeq(current)
-				baseSystemRoot = snapshotSystemRoot(current)
+			plannerOptions, err := collectionPlannerOptionsForDB(c.db, meta)
+			if err != nil {
+				return nil, err
+			}
+			resultIDs, err := cloneBatchDocumentIDs(p.ids)
+			if err != nil {
+				return nil, err
+			}
 
+			rootName := collectionPrimaryRootName(meta.Name)
+			if err := rejectNoIndexBatchDocumentConflicts(snap, catalog, rootName, p.entries, nil); err != nil {
+				return nil, err
+			}
+
+			var storedDocs [][]byte
+			var templateRecords []templateV1Record
+			if normalizedDocumentFormat(meta.Options.DocumentFormat) == DocumentFormatTemplateV1 {
+				plannerOptions.allowTemplateV1Stored = true
+				plannerOptions = collectionOptionsWithTemplateV1Resolver(plannerOptions, snap, catalog)
+				sortedDocs := make([][]byte, len(p.entries))
+				for i := range p.entries {
+					sortedDocs[i] = p.entries[i].document
+				}
+				planScratch := acquireInsertBatchPlanScratch()
+				defer releaseInsertBatchPlanScratch(planScratch)
+				var prepErr error
+				storedDocs, templateRecords, _, _, prepErr = prepareTemplateV1InsertDocumentsWithScratch(
+					sortedDocs, plannerOptions.templateResolver, false, true, planScratch,
+				)
+				if prepErr != nil {
+					return nil, prepErr
+				}
+			}
+
+			stats := CollectionInsertStats{
+				Documents:        len(p.entries),
+				PrepareDocuments: p.prepareElapsed,
+			}
+			phaseStart := time.Now()
+			table := newCollectionRunTable(len(p.entries))
+			if err := applyCollectionRunEntries(table, len(p.entries), func(i int) (key, value []byte, err error) {
+				doc := p.entries[i].document
+				if storedDocs != nil {
+					doc = storedDocs[i]
+				}
+				return p.entries[i].id, doc, nil
+			}); err != nil {
+				resetCollectionRunTable(table)
+				return nil, err
+			}
+			table.Freeze()
+			stats.PrimaryRunBuild = time.Since(phaseStart)
+
+			publishTable, pointerized, _, err := pointerizeCollectionRunTableValuesForRootWithStats(c.db, meta, rootName, table)
+			if err != nil {
+				resetCollectionRunTable(table)
+				return nil, err
+			}
+			if pointerized {
+				defer resetCollectionRunTable(publishTable)
+			}
+			iter := publishTable.NewIterator(nil, nil)
+			defer func() {
+				_ = iter.Close()
+				resetCollectionRunTable(table)
+			}()
+
+			baseRoot := catalog.rootID(rootName)
+			baseCommitSeq := snapshotCommitSeq(snap)
+			baseSystemRoot := snapshotSystemRoot(snap)
+			var rootNamesBuf [2]string
+			rootNames := append(rootNamesBuf[:0], rootName)
+			baseRootIDs := map[string]uint64{rootName: baseRoot}
+			materializeBudget := &backenddb.OrderedRootDeltaMaterializationBudget{RemainingBytes: p.materializeReserve}
+			var orderedBuf [2]backenddb.OrderedRootDeltaPublishInput
+			ordered := append(orderedBuf[:0], backenddb.OrderedRootDeltaPublishInput{
+				BaseRoot:              baseRoot,
+				Iter:                  iter,
+				StoragePolicy:         plannerOptions.dataStoragePolicy,
+				MaterializeMaxEntries: len(p.entries),
+				MaterializeBudget:     materializeBudget,
+			})
+
+			var templateTables []memtable.Table
+			var templateIters []iterator.UnsafeIterator
+			defer func() {
+				for _, it := range templateIters {
+					_ = it.Close()
+				}
+				resetCollectionTables(templateTables)
+			}()
+			if len(templateRecords) > 0 {
+				templatePlan := &insertBatchPlan{}
+				if err := (insertBatchPlanner{
+					collection:             meta.Name,
+					templateRoot:           collectionTemplateRootName(meta.Name),
+					options:                plannerOptions,
+					cloneTemplateRunValues: true,
+				}).emitTemplateRun(templatePlan, templateRecords); err != nil {
+					return nil, err
+				}
+				for _, run := range templatePlan.runs {
+					templateTables = append(templateTables, run.table)
+					templateIter := run.table.NewIterator(nil, nil)
+					templateIters = append(templateIters, templateIter)
+					rootNames = append(rootNames, run.name)
+					baseRootIDs[run.name] = catalog.rootID(run.name)
+					ordered = append(ordered, backenddb.OrderedRootDeltaPublishInput{
+						BaseRoot:      catalog.rootID(run.name),
+						Iter:          templateIter,
+						StoragePolicy: run.storagePolicy,
+					})
+				}
+			}
+
+			var newSystemRoot uint64
+			var rootIDs []uint64
+			publishStart := time.Now()
+			if intent != nil {
+				err = c.withCommandWALPublishCoordinatorAdmission(intent, admission, func() error {
+					return c.validateMutationRootDescriptors(snap.Pager(), snapshotUserRoot(snap), baseSystemRoot, baseCommitSeq)
+				}, func() error {
+					current := c.db.AcquireSnapshot()
+					if current == nil {
+						return backenddb.ErrClosed
+					}
+					defer func() { _ = current.Close() }()
+					currentCatalog, refreshErr := c.catalogForPreparedInsertSnapshot(current, p.meta)
+					if refreshErr != nil {
+						return refreshErr
+					}
+					if currentCatalog == nil {
+						return errCollectionNotFound
+					}
+					if !sameCollectionMeta(currentCatalog.meta, c.currentMeta()) {
+						return fmt.Errorf("collections: concurrent schema modification detected for %q", c.currentMeta().Name)
+					}
+					for i, rn := range rootNames {
+						rid := currentCatalog.rootID(rn)
+						baseRootIDs[rn] = rid
+						ordered[i].BaseRoot = rid
+					}
+					catalog = currentCatalog
+					baseCommitSeq = snapshotCommitSeq(current)
+					baseSystemRoot = snapshotSystemRoot(current)
+
+					preflight := func() error {
+						return c.validateMutationRootDescriptors(current.Pager(), snapshotUserRoot(current), baseSystemRoot, baseCommitSeq)
+					}
+					newSystemRoot, rootIDs, err = c.db.PublishStagedOrderedRootDeltaGroupWithPreflightCommandWALContextAndSystemDeltaBuilder(
+						ordered, preflight, intent,
+						func(_ backenddb.CommandWALPublishContext, rootIDs []uint64) (iterator.UnsafeIterator, error) {
+							return c.buildRootDescriptorSystemDeltaIterator(baseCommitSeq, baseSystemRoot, rootNames, baseRootIDs, rootIDs)
+						},
+					)
+					return err
+				})
+			} else {
 				preflight := func() error {
-					return c.validateMutationRootDescriptors(current.Pager(), snapshotUserRoot(current), baseSystemRoot, baseCommitSeq)
+					return c.validateMutationRootDescriptors(snap.Pager(), snapshotUserRoot(snap), baseSystemRoot, baseCommitSeq)
 				}
-				newSystemRoot, rootIDs, err = c.db.PublishStagedOrderedRootDeltaGroupWithPreflightCommandWALContextAndSystemDeltaBuilder(
-					ordered, preflight, intent,
-					func(_ backenddb.CommandWALPublishContext, rootIDs []uint64) (iterator.UnsafeIterator, error) {
+				newSystemRoot, rootIDs, err = c.db.PublishOrderedRootDeltaGroupWithPreflightAndSystemDeltaBuilder(
+					ordered, preflight,
+					func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
 						return c.buildRootDescriptorSystemDeltaIterator(baseCommitSeq, baseSystemRoot, rootNames, baseRootIDs, rootIDs)
 					},
 				)
-				return err
-			})
-		} else {
-			preflight := func() error {
-				return c.validateMutationRootDescriptors(snap.Pager(), snapshotUserRoot(snap), baseSystemRoot, baseCommitSeq)
 			}
-			newSystemRoot, rootIDs, err = c.db.PublishOrderedRootDeltaGroupWithPreflightAndSystemDeltaBuilder(
-				ordered, preflight,
-				func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
-					return c.buildRootDescriptorSystemDeltaIterator(baseCommitSeq, baseSystemRoot, rootNames, baseRootIDs, rootIDs)
-				},
-			)
-		}
-		stats.Publish = time.Since(publishStart)
-		if err != nil {
-			if errors.Is(err, backenddb.ErrOrderedRootDeltaMaterializationLimit) {
-				return nil, fmt.Errorf("%w: ordered root delta: %v", ErrPreparedInsertResourceLimit, err)
+			stats.Publish = time.Since(publishStart)
+			if err != nil {
+				if errors.Is(err, backenddb.ErrOrderedRootDeltaMaterializationLimit) {
+					return nil, fmt.Errorf("%w: ordered root delta: %v", ErrPreparedInsertResourceLimit, err)
+				}
+				return nil, err
 			}
-			return nil, err
-		}
-		if len(rootIDs) != len(rootNames) {
-			return nil, unexpectedOrderedRootCountError(meta.Name, len(rootNames), len(rootIDs))
-		}
-		stats.Runs = len(rootNames)
-		nextCatalog := cloneCatalogWithRootUpdates(catalog, meta, rootNames, rootIDs)
-		c.rememberCatalogAtSystemRoot(newSystemRoot, nextCatalog)
-		c.noteWriteDomainCatalog(newSystemRoot, nextCatalog)
-		if storedDocs != nil {
-			for i := range p.entries {
-				p.entries[i].document = storedDocs[i]
+			if len(rootIDs) != len(rootNames) {
+				return nil, unexpectedOrderedRootCountError(meta.Name, len(rootNames), len(rootIDs))
 			}
-		}
-		c.replacePrimaryDocumentCacheAfterInsert(newSystemRoot, meta, p.entries)
-		c.recordInsertBatchStats(stats, insertBatchExecutionOptions{})
-		err = commitAmbiguousError("PreparedInsertBatch vector index maintenance", c.notifyVectorIndexesUpsert(resultIDs))
-		return resultIDs, c.invalidateVectorIndexCoverageOnAcceptedMutation(err)
+			stats.Runs = len(rootNames)
+			nextCatalog := cloneCatalogWithRootUpdates(catalog, meta, rootNames, rootIDs)
+			c.rememberCatalogAtSystemRoot(newSystemRoot, nextCatalog)
+			c.noteWriteDomainCatalog(newSystemRoot, nextCatalog)
+			if storedDocs != nil {
+				for i := range p.entries {
+					p.entries[i].document = storedDocs[i]
+				}
+			}
+			c.replacePrimaryDocumentCacheAfterInsert(newSystemRoot, meta, p.entries)
+			c.recordInsertBatchStats(stats, insertBatchExecutionOptions{})
+			err = commitAmbiguousError("PreparedInsertBatch vector index maintenance", c.notifyVectorIndexesUpsert(resultIDs))
+			return resultIDs, c.invalidateVectorIndexCoverageOnAcceptedMutation(err)
+		})
 	}()
 	if err != nil {
 		return resultIDs, PreparedInsertSealReceipt{}, err
