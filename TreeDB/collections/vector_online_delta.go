@@ -937,7 +937,7 @@ func (c *Collection) recordOnlineVectorDelete(docID []byte) {
 }
 
 func (c *Collection) recordOnlineVectorDeletes(docIDs [][]byte) {
-	if c == nil || len(docIDs) == 0 {
+	if c == nil || c.db == nil || len(docIDs) == 0 {
 		return
 	}
 	defs, _ := c.currentVectorIndexDefinitions()
@@ -948,6 +948,12 @@ func (c *Collection) recordOnlineVectorDeletes(docIDs [][]byte) {
 	if cs == nil {
 		return
 	}
+	type activeIndex struct {
+		def       VectorIndexDefinition
+		st        *onlineVectorIndexState
+		fieldPath []string
+	}
+	var active []activeIndex
 	for _, def := range defs {
 		if def.Strategy != "" && def.Strategy != VectorIndexStrategyColumnGraph {
 			continue
@@ -962,26 +968,89 @@ func (c *Collection) recordOnlineVectorDeletes(docIDs [][]byte) {
 			st.mu.Unlock()
 			continue
 		}
-		if !st.hydrated {
-			st.mu.Unlock()
+		hydrated := st.hydrated
+		st.mu.Unlock()
+		if !hydrated {
+			continue
+		}
+		fieldPath, err := parseVectorFieldPath(def.Field)
+		if err != nil {
+			continue
+		}
+		active = append(active, activeIndex{def: def, st: st, fieldPath: fieldPath})
+	}
+	if len(active) == 0 {
+		return
+	}
+
+	// Reconcile against current primary documents so a delayed delete
+	// notification cannot hide a concurrent reinsert of the same ID.
+	docs := make([][]byte, len(docIDs))
+	found := make([]bool, len(docIDs))
+	anyPresent := false
+	var scratch []byte
+	for i, id := range docIDs {
+		if len(id) == 0 {
+			continue
+		}
+		raw, ok, getErr := c.GetInto(id, scratch[:0])
+		if getErr != nil {
+			cs.markAllUnhydrated()
+			return
+		}
+		if ok {
+			docs[i] = bytes.Clone(raw)
+			found[i] = true
+			anyPresent = true
+			scratch = raw
+		}
+	}
+
+	var materializer *StoredDocumentJSONMaterializer
+	if anyPresent {
+		var err error
+		materializer, err = c.NewStoredDocumentJSONMaterializer()
+		if err != nil {
+			cs.markAllUnhydrated()
+			return
+		}
+		defer func() { _ = materializer.Close() }()
+	}
+
+	const enforceBound = true
+	for _, idx := range active {
+		idx.st.mu.Lock()
+		if !idx.st.hydrated {
+			idx.st.mu.Unlock()
 			continue
 		}
 		changed := false
-		for _, id := range docIDs {
+		for i, id := range docIDs {
 			if len(id) == 0 {
 				continue
 			}
-			if st.deleteLocked(id) {
+			if !found[i] {
+				if idx.st.deleteLocked(id) {
+					changed = true
+				}
+				continue
+			}
+			vec, ok, vecErr := vectorFromStoredDocument(materializer, docs[i], idx.fieldPath)
+			if vecErr != nil || !ok {
+				if idx.st.deleteLocked(id) {
+					changed = true
+				}
+			} else if idx.st.upsertLocked(id, vec, enforceBound) {
 				changed = true
 			}
 		}
 		if changed {
-			st.publishLocked()
+			idx.st.publishLocked()
 		}
-		shouldCompact := st.shouldAutoCompactLocked()
-		st.mu.Unlock()
+		shouldCompact := idx.st.shouldAutoCompactLocked()
+		idx.st.mu.Unlock()
 		if shouldCompact {
-			c.maybeTriggerAutoCompaction(cs, st)
+			c.maybeTriggerAutoCompaction(cs, idx.st)
 		}
 	}
 }
@@ -1077,6 +1146,9 @@ func (c *Collection) onlineVectorSnapshot(indexName string) (*onlineVectorIndexS
 	}
 	if catalog == nil {
 		return nil, VectorIndexStatus{}, errCollectionNotFound
+	}
+	if columnStoreTypedScalarIndexesSupported(catalog.meta) {
+		return nil, VectorIndexStatus{}, nil
 	}
 	def, ok := findVectorIndex(catalog.meta.VectorIndexes, indexName)
 	if !ok {

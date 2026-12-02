@@ -237,14 +237,18 @@ func (v *columnHNSWSearchPackPreparedView) searchCosineWithContextFast(ctx conte
 	if err := scratch.prepareHNSWSearchPack(rowCount, v.Header.VectorStride, degree, topK, efSearch, 0, 0, 0); err != nil {
 		return nil, stats, fmt.Errorf("collections: hnsw_search_pack_v1 search scratch prepare: %w", err)
 	}
-	scratch.tombstonedOrdinals = opts.TombstonedOrdinals
-	scratch.tombstonedDocIDs = opts.TombstonedDocIDs
-	scratch.tombstoneDocIDFn = v.documentIDForOrdinal
-	defer func() {
-		scratch.tombstonedOrdinals = nil
-		scratch.tombstonedDocIDs = nil
-		scratch.tombstoneDocIDFn = nil
-	}()
+	if len(opts.TombstonedOrdinals) > 0 || len(opts.TombstonedDocIDs) > 0 {
+		scratch.tombstonedOrdinals = opts.TombstonedOrdinals
+		scratch.tombstonedDocIDs = opts.TombstonedDocIDs
+		if len(opts.TombstonedDocIDs) > 0 {
+			scratch.tombstoneDocIDFn = v.documentIDForOrdinal
+		}
+		defer func() {
+			scratch.tombstonedOrdinals = nil
+			scratch.tombstonedDocIDs = nil
+			scratch.tombstoneDocIDFn = nil
+		}()
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, stats, err
 	}
@@ -600,14 +604,18 @@ func (v *columnHNSWSearchPackPreparedView) searchCosineWithContextTrace(ctx cont
 	if err := scratch.prepareHNSWSearchPack(rowCount, v.Header.VectorStride, degree, topK, efSearch, 0, 0, 0); err != nil {
 		return nil, stats, fmt.Errorf("collections: hnsw_search_pack_v1 search scratch prepare: %w", err)
 	}
-	scratch.tombstonedOrdinals = opts.TombstonedOrdinals
-	scratch.tombstonedDocIDs = opts.TombstonedDocIDs
-	scratch.tombstoneDocIDFn = v.documentIDForOrdinal
-	defer func() {
-		scratch.tombstonedOrdinals = nil
-		scratch.tombstonedDocIDs = nil
-		scratch.tombstoneDocIDFn = nil
-	}()
+	if len(opts.TombstonedOrdinals) > 0 || len(opts.TombstonedDocIDs) > 0 {
+		scratch.tombstonedOrdinals = opts.TombstonedOrdinals
+		scratch.tombstonedDocIDs = opts.TombstonedDocIDs
+		if len(opts.TombstonedDocIDs) > 0 {
+			scratch.tombstoneDocIDFn = v.documentIDForOrdinal
+		}
+		defer func() {
+			scratch.tombstonedOrdinals = nil
+			scratch.tombstonedDocIDs = nil
+			scratch.tombstoneDocIDFn = nil
+		}()
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, stats, err
 	}

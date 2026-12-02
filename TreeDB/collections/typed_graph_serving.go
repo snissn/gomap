@@ -98,7 +98,7 @@ func (c *Collection) EnsureColumnGraphServing(ctx context.Context, index string,
 	if err != nil {
 		return err
 	}
-	if def.Strategy != VectorIndexStrategyColumnGraph {
+	if def.Strategy != VectorIndexStrategyColumnGraph || def.Metric != VectorMetricCosine {
 		return ErrHybridSearchUnsupported
 	}
 	if !coord.typedGraphServing.CompareAndSwap(nil, policy) {
