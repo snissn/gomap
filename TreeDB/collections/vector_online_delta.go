@@ -683,7 +683,9 @@ func (cs *onlineVectorCollectionState) markAllUnhydrated() {
 	for _, st := range states {
 		st.cleanBase.Store(nil)
 		st.mu.Lock()
+		st.mutationEpoch++
 		st.hydrated = false
+		st.overflowed = false
 		st.publishLocked()
 		st.mu.Unlock()
 	}
