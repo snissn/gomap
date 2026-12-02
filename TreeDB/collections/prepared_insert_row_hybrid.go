@@ -138,6 +138,61 @@ func prepRowCommitReserveBytes(publishedBytes int64, rows int, isTemplateV1 bool
 	return preparedInsertCommitBudget{materialization: materialization, total: total}
 }
 
+type prepHybridPathTrieNode struct {
+	leafCols       []int
+	descendantCols []int
+	children       map[string]*prepHybridPathTrieNode
+}
+
+func prepHybridBuildPathTrie(columns []ColumnStoreColumn) *prepHybridPathTrieNode {
+	root := &prepHybridPathTrieNode{}
+	for colIdx, col := range columns {
+		curr := root
+		for _, seg := range strings.Split(col.Path, ".") {
+			if curr.children == nil {
+				curr.children = make(map[string]*prepHybridPathTrieNode, 2)
+			}
+			next := curr.children[seg]
+			if next == nil {
+				next = &prepHybridPathTrieNode{}
+				curr.children[seg] = next
+			}
+			next.descendantCols = append(next.descendantCols, colIdx)
+			curr = next
+		}
+		curr.leafCols = append(curr.leafCols, colIdx)
+	}
+	return root
+}
+
+func prepHybridWalkJSONObjectLastKey(obj []byte, node *prepHybridPathTrieNode, out []jsonParserIndexValue, keyScratch *[]byte) error {
+	return jsonparser.ObjectEach(obj, func(key, value []byte, dataType jsonparser.ValueType, _ int) error {
+		lookupKey := key
+		if bytes.IndexByte(key, 0x5c) >= 0 { // backslash escape
+			unescaped, err := jsonparser.Unescape(key, (*keyScratch)[:0])
+			if err != nil {
+				return err
+			}
+			*keyScratch = unescaped
+			lookupKey = unescaped
+		}
+		child := node.children[string(lookupKey)]
+		if child == nil {
+			return nil
+		}
+		for _, colIdx := range child.descendantCols {
+			out[colIdx] = jsonParserIndexValue{}
+		}
+		for _, colIdx := range child.leafCols {
+			out[colIdx] = jsonParserIndexValue{raw: value, valueType: dataType}
+		}
+		if dataType == jsonparser.Object && len(child.children) > 0 {
+			return prepHybridWalkJSONObjectLastKey(value, child, out, keyScratch)
+		}
+		return nil
+	})
+}
+
 func prepHybridExtractDeclaredRowsChunk(
 	cfg ColumnStoreConfig,
 	orderedIDs, orderedDocs [][]byte,
@@ -230,11 +285,16 @@ func prepHybridExtractDeclaredRowsChunk(
 		return stringBackingBytes, nil
 	}
 
-	pathSegments := make([][]string, numCols)
-	for colIdx, col := range cfg.Columns {
-		pathSegments[colIdx] = strings.Split(col.Path, ".")
+	pathTrie := prepHybridBuildPathTrie(cfg.Columns)
+	var stackValues [8]jsonParserIndexValue
+	var valuesRaw []jsonParserIndexValue
+	if numCols <= len(stackValues) {
+		valuesRaw = stackValues[:numCols]
+	} else {
+		valuesRaw = make([]jsonParserIndexValue, numCols)
 	}
 	var scratch []byte
+	var keyScratch []byte
 	for docIdx := lo; docIdx < hi; docIdx++ {
 		workstats.IndexedJSON.ColumnRows.Add(1)
 		doc := orderedDocs[docIdx]
@@ -244,19 +304,14 @@ func prepHybridExtractDeclaredRowsChunk(
 		if !jsonDocumentLooksObject(doc) {
 			return 0, fmt.Errorf("%w: document[%d] root is not object", ErrColumnDeclaredValueUnsupported, docIdx)
 		}
+		clear(valuesRaw)
+		if err := prepHybridWalkJSONObjectLastKey(doc, pathTrie, valuesRaw, &keyScratch); err != nil {
+			return 0, fmt.Errorf("%w: document[%d] invalid JSON: %v", ErrColumnDeclaredValueUnsupported, docIdx, err)
+		}
 		off := docIdx * numCols
 		rowVals := dstValues[off : off+numCols : off+numCols]
 		for colIdx, col := range cfg.Columns {
-			var rawVal jsonParserIndexValue
-			val, dt, _, getErr := jsonparser.Get(doc, pathSegments[colIdx]...)
-			if getErr != nil {
-				if !errors.Is(getErr, jsonparser.KeyPathNotFoundError) {
-					return 0, fmt.Errorf("%w: document[%d] column[%d] %q: %v", ErrColumnDeclaredValueUnsupported, docIdx, colIdx, col.Name, getErr)
-				}
-			} else {
-				rawVal = jsonParserIndexValue{raw: val, valueType: dt}
-			}
-			value, err := convertColumnDeclaredJSONParserValue(col, rawVal, &scratch)
+			value, err := convertColumnDeclaredJSONParserValue(col, valuesRaw[colIdx], &scratch)
 			if err != nil {
 				return 0, fmt.Errorf("%w: document[%d] column[%d] %q: %v", ErrColumnDeclaredValueUnsupported, docIdx, colIdx, col.Name, err)
 			}

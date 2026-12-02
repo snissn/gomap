@@ -1140,3 +1140,45 @@ func TestPreparedInsertRowStore_EnforcesPreparedPublicationLimits(t *testing.T) 
 		})
 	}
 }
+
+func TestPreparedInsertHybridHTAP_NestedPathLastKeySemantics(t *testing.T) {
+	cols := []ColumnStoreColumn{
+		{Name: "a_n", Path: "a.n", ValueType: ColumnStoreValueInt64, Nullable: true, Owner: TypedStorageOwnerColumnPart},
+	}
+	cfg := NewProjectedColumnSidecarConfig(cols, nil, nil)
+
+	cases := []struct {
+		name        string
+		doc         string
+		wantPresent bool
+		wantInt64   int64
+	}{
+		{name: "duplicate_leaf_key", doc: `{"a":{"n":1,"n":2}}`, wantPresent: true, wantInt64: 2},
+		{name: "duplicate_parent_key", doc: `{"a":{"n":1},"a":{"n":2}}`, wantPresent: true, wantInt64: 2},
+		{name: "duplicate_parent_replaces_sibling", doc: `{"a":{"n":1},"a":{"m":2}}`, wantPresent: false},
+		{name: "duplicate_parent_null_clears_descendant", doc: `{"a":{"n":1},"a":null}`, wantPresent: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			id := []byte("k1")
+			doc := []byte(tc.doc)
+			gotRows, _, err := prepHybridExtractDeclaredRowsParallel(*cfg, [][]byte{id}, [][]byte{doc}, 1<<20)
+			if err != nil {
+				t.Fatalf("prepHybridExtractDeclaredRowsParallel: %v", err)
+			}
+			refRows, err := extractColumnDeclaredRowsFromJSONDocuments(*cfg, []columnWriteDocument{{ID: id, Document: doc}})
+			if err != nil {
+				t.Fatalf("extractColumnDeclaredRowsFromJSONDocuments: %v", err)
+			}
+			got := gotRows[0].Values[0]
+			ref := refRows[0].Values[0]
+			if got.Present != tc.wantPresent || (tc.wantPresent && got.Int64 != tc.wantInt64) {
+				t.Fatalf("got=(Present:%v, Int64:%d), want=(Present:%v, Int64:%d)", got.Present, got.Int64, tc.wantPresent, tc.wantInt64)
+			}
+			if got.Present != ref.Present || got.Null != ref.Null || got.Int64 != ref.Int64 {
+				t.Fatalf("parity mismatch vs extractColumnDeclaredRowsFromJSONDocuments: got=%+v ref=%+v", got, ref)
+			}
+		})
+	}
+}
