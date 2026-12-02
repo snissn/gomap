@@ -598,46 +598,35 @@ func (f *compiledPartialFilter) matchesJSONObject(obj map[string]any) bool {
 		return true
 	}
 	for _, cond := range f.conditions {
-		val, found := extractIndexPathValue(obj, cond.path)
+		vals, found := extractPartialValuesFromAny(obj, cond.path)
 		if !found {
 			if !cond.matchesScalar(partialScalarValue{kind: partialScalarMissing}, false) {
 				return false
 			}
 			continue
 		}
-		if arr, ok := val.([]any); ok {
-			if cond.op == IndexPartialOpExists {
-				if !cond.value.b {
-					return false
-				}
-				continue
-			}
-			matched := false
-			for _, elem := range arr {
-				if sv, ok := toPartialScalar(elem); ok && cond.matchesScalar(sv, true) {
-					matched = true
-					break
-				}
-			}
-			if !matched {
+		if cond.op == IndexPartialOpExists {
+			if !cond.value.b {
 				return false
 			}
 			continue
 		}
-		sv, ok := toPartialScalar(val)
-		if !ok {
-			if cond.op == IndexPartialOpExists {
-				if !cond.value.b {
-					return false
+		matched := false
+		for _, elem := range vals {
+			sv, ok := toPartialScalar(elem)
+			if !ok {
+				if cond.op == IndexPartialOpNe {
+					matched = true
+					break
 				}
 				continue
 			}
-			if cond.op == IndexPartialOpNe {
-				continue
+			if cond.matchesScalar(sv, true) {
+				matched = true
+				break
 			}
-			return false
 		}
-		if !cond.matchesScalar(sv, true) {
+		if !matched {
 			return false
 		}
 	}
@@ -822,9 +811,9 @@ func (f *compiledPartialFilter) matchesProjectedSlots(slots []ProjectedScalar, f
 			return false, false
 		}
 		ps := slots[slotIdx]
-		if ps.Kind == ProjectedScalarOther {
-			// Field is an array or nested object; fall back to full document evaluation
-			// so array elements and dotted array paths match accurately.
+		if ps.Kind == ProjectedScalarOther || (ps.Kind == ProjectedScalarMissing && len(cond.path) > 1) {
+			// Field is an array/object or a multi-segment path that may traverse
+			// an intermediate array; fall back to full document evaluation.
 			return false, true
 		}
 		present := ps.Kind != ProjectedScalarMissing

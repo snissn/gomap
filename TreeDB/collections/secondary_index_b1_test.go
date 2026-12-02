@@ -3,6 +3,7 @@ package collections
 import (
 	"context"
 	"encoding/json"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -1834,4 +1835,119 @@ func TestCoveringLegacyCountRequiresOptInAndMixedTypeMinMax(t *testing.T) {
 	if err != nil || !maxRes.HasScalar || maxRes.Scalar.Kind != ProjectedScalarBool || !maxRes.Scalar.Bool {
 		t.Fatalf("mixed MAX=%+v err=%v want bool(true)", maxRes, err)
 	}
+}
+
+func TestResidualDottedArrayAndDecimal128HugeExponentAndNaNGroupBy(t *testing.T) {
+	// 1. Residual filter dotted path traversing intermediate array: items: [{v: "yes"}]
+	for _, format := range b1Formats() {
+		t.Run("residual_dotted_array/"+string(format), func(t *testing.T) {
+			db, err := backenddb.Open(backenddb.Options{Dir: t.TempDir()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = db.Close() }()
+			mgr := NewCollectionManager(db)
+			defer func() { _ = mgr.Close() }()
+
+			_, err = mgr.CreateCollection(&CollectionMeta{
+				Name:    "orders_arr",
+				Options: CollectionOptions{DocumentFormat: format},
+				Indexes: []IndexDefinition{{Name: "by_k", Field: "k", ValueType: IndexValueString}},
+			})
+			if err != nil {
+				t.Fatalf("CreateCollection: %v", err)
+			}
+			col, err := mgr.OpenCollection("orders_arr")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := col.InsertBatch(
+				[][]byte{[]byte("d1"), []byte("d2")},
+				[][]byte{
+					b1MarshalDoc(t, format, map[string]any{"_id": "d1", "k": "a", "items": []any{map[string]any{"v": "yes"}}}),
+					b1MarshalDoc(t, format, map[string]any{"_id": "d2", "k": "a", "items": []any{map[string]any{"v": "no"}}}),
+				},
+			); err != nil {
+				t.Fatalf("InsertBatch: %v", err)
+			}
+			res, err := col.QueryRowsWithIndexes(context.Background(), IndexedRowQueryRequest{
+				Predicates:    []IndexedScalarPredicate{{IndexName: "by_k", Op: IndexedPredicateEq, Value: "a"}},
+				ProjectFields: []string{"k"},
+				ResidualFilter: &IndexPartialFilter{
+					Conditions: []IndexPartialCondition{{Field: "items.v", Op: IndexPartialOpEq, Value: "yes"}},
+				},
+			})
+			if err != nil || len(res.Rows) != 1 || string(res.Rows[0].ID) != "d1" {
+				t.Fatalf("dotted array residual filter got=%+v err=%v want [d1]", res.Rows, err)
+			}
+		})
+	}
+
+	// 2. Decimal128 1e6000 / 1e6001 (outside float64 range) + NaN DISTINCT/GROUP BY
+	t.Run("decimal128_huge_and_nan", func(t *testing.T) {
+		db, err := backenddb.Open(backenddb.Options{Dir: t.TempDir()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = db.Close() }()
+		mgr := NewCollectionManager(db)
+		defer func() { _ = mgr.Close() }()
+
+		_, err = mgr.CreateCollection(&CollectionMeta{
+			Name:    "huge_dec_nan",
+			Options: CollectionOptions{DocumentFormat: DocumentFormatBSON},
+			Indexes: []IndexDefinition{
+				{Name: "by_huge", Field: "huge", ValueType: IndexValueBSONOrderedV2},
+				{Name: "by_nan", Field: "nan", ValueType: IndexValueBSONOrderedV2},
+			},
+		})
+		if err != nil {
+			t.Fatalf("CreateCollection: %v", err)
+		}
+		col, err := mgr.OpenCollection("huge_dec_nan")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		d1, err := bson.ParseDecimal128("1e6000")
+		if err != nil {
+			t.Fatal(err)
+		}
+		d2, err := bson.ParseDecimal128("1e6001")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := col.InsertBatch(
+			[][]byte{[]byte("h1"), []byte("h2")},
+			[][]byte{
+				b1MarshalDoc(t, DocumentFormatBSON, map[string]any{"_id": "h1", "huge": d1, "nan": math.NaN()}),
+				b1MarshalDoc(t, DocumentFormatBSON, map[string]any{"_id": "h2", "huge": d2, "nan": math.NaN()}),
+			},
+		); err != nil {
+			t.Fatalf("InsertBatch: %v", err)
+		}
+
+		ctx := context.Background()
+		distHuge, err := col.RunCoveringIndexQuery(ctx, CoveringIndexQueryRequest{IndexName: "by_huge", Kind: CoveringIndexQueryDistinct})
+		if err != nil || len(distHuge.DistinctValues) != 2 {
+			t.Fatalf("huge Decimal128 DISTINCT got=%+v err=%v want 2", distHuge.DistinctValues, err)
+		}
+		minHuge, err := col.RunCoveringIndexQuery(ctx, CoveringIndexQueryRequest{IndexName: "by_huge", Kind: CoveringIndexQueryMin})
+		maxHuge, err := col.RunCoveringIndexQuery(ctx, CoveringIndexQueryRequest{IndexName: "by_huge", Kind: CoveringIndexQueryMax})
+		if err != nil || !minHuge.HasScalar || !maxHuge.HasScalar || minHuge.Scalar.equal(maxHuge.Scalar) {
+			t.Fatalf("huge Decimal128 MIN=%+v MAX=%+v err=%v", minHuge, maxHuge, err)
+		}
+		if cmp, ok := compareCoveringIndexValues(minHuge.Scalar, maxHuge.Scalar); !ok || cmp >= 0 {
+			t.Fatalf("expected 1e6000 < 1e6001, got cmp=%d ok=%v", cmp, ok)
+		}
+
+		distNaN, err := col.RunCoveringIndexQuery(ctx, CoveringIndexQueryRequest{IndexName: "by_nan", Kind: CoveringIndexQueryDistinct})
+		if err != nil || len(distNaN.DistinctValues) != 1 || !math.IsNaN(distNaN.DistinctValues[0].Float64) {
+			t.Fatalf("NaN DISTINCT got=%+v err=%v want 1 NaN", distNaN.DistinctValues, err)
+		}
+		grpNaN, err := col.RunCoveringIndexQuery(ctx, CoveringIndexQueryRequest{IndexName: "by_nan", Kind: CoveringIndexQueryGroupBy, GroupByComponents: 1})
+		if err != nil || len(grpNaN.Groups) != 1 || grpNaN.Groups[0].Count != 2 {
+			t.Fatalf("NaN GROUP BY got=%+v err=%v want 1 group of count 2", grpNaN.Groups, err)
+		}
+	})
 }

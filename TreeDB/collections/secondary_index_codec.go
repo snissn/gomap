@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"math/big"
 	"strconv"
 	"time"
 	"unicode/utf8"
@@ -61,6 +60,9 @@ func (v CoveringIndexValue) equal(other CoveringIndexValue) bool {
 	case ProjectedScalarInt64:
 		return v.Int64 == other.Int64
 	case ProjectedScalarFloat64:
+		if math.IsNaN(v.Float64) && math.IsNaN(other.Float64) {
+			return true
+		}
 		return v.Float64 == other.Float64
 	case ProjectedScalarString:
 		return v.String == other.String
@@ -69,40 +71,119 @@ func (v CoveringIndexValue) equal(other CoveringIndexValue) bool {
 	}
 }
 
-func coveringNumericRat(v CoveringIndexValue) (*big.Rat, bool) {
+type normalizedDecimal struct {
+	sign   int    // -1, 0, +1
+	digits string // significant digits without leading or trailing zeros
+	exp    int    // base-10 scientific exponent: value = sign * 0.<digits> * 10^exp
+}
+
+func parseNormalizedDecimal(s string) (normalizedDecimal, bool) {
+	if len(s) == 0 {
+		return normalizedDecimal{}, false
+	}
+	neg := false
+	switch s[0] {
+	case '-':
+		neg = true
+		s = s[1:]
+	case '+':
+		s = s[1:]
+	}
+	if len(s) == 0 {
+		return normalizedDecimal{}, false
+	}
+	mantissa := s
+	exp := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] == 'e' || s[i] == 'E' {
+			mantissa = s[:i]
+			var err error
+			exp, err = strconv.Atoi(s[i+1:])
+			if err != nil {
+				return normalizedDecimal{}, false
+			}
+			break
+		}
+	}
+	if len(mantissa) == 0 {
+		return normalizedDecimal{}, false
+	}
+	digits := make([]byte, 0, len(mantissa))
+	dotSeen := false
+	fracDigits := 0
+	for i := 0; i < len(mantissa); i++ {
+		ch := mantissa[i]
+		if ch == '.' {
+			if dotSeen {
+				return normalizedDecimal{}, false
+			}
+			dotSeen = true
+			continue
+		}
+		if ch < '0' || ch > '9' {
+			return normalizedDecimal{}, false
+		}
+		if dotSeen {
+			fracDigits++
+		}
+		if len(digits) == 0 && ch == '0' {
+			continue
+		}
+		digits = append(digits, ch)
+	}
+	// Trim trailing zeros; each digit in digits contributes to sciExp = exp - fracDigits + len(digits).
+	sciExp := exp - fracDigits + len(digits)
+	for len(digits) > 0 && digits[len(digits)-1] == '0' {
+		digits = digits[:len(digits)-1]
+	}
+	if len(digits) == 0 {
+		return normalizedDecimal{sign: 0}, true
+	}
+	sign := 1
+	if neg {
+		sign = -1
+	}
+	return normalizedDecimal{sign: sign, digits: string(digits), exp: sciExp}, true
+}
+
+func coveringNumericDecimal(v CoveringIndexValue) (normalizedDecimal, bool) {
 	if v.IsTime || v.IsBSONTimestamp || v.IsObjectID {
-		return nil, false
+		return normalizedDecimal{}, false
 	}
 	if v.IsDecimal && v.Decimal != "" {
-		r, ok := new(big.Rat).SetString(v.Decimal)
-		return r, ok
+		return parseNormalizedDecimal(v.Decimal)
 	}
 	switch v.Kind {
 	case ProjectedScalarInt64:
-		return new(big.Rat).SetInt64(v.Int64), true
+		return parseNormalizedDecimal(strconv.FormatInt(v.Int64, 10))
 	case ProjectedScalarFloat64:
 		if math.IsNaN(v.Float64) || math.IsInf(v.Float64, 0) {
-			return nil, false
+			return normalizedDecimal{}, false
 		}
-		return new(big.Rat).SetFloat64(v.Float64), true
+		return parseNormalizedDecimal(strconv.FormatFloat(v.Float64, 'e', -1, 64))
 	default:
-		return nil, false
+		return normalizedDecimal{}, false
 	}
 }
 
 func compareCoveringNumericValues(a, b CoveringIndexValue) (int, bool) {
-	// Fast path for infinities/NaN before exact rational comparison.
-	if a.Kind == ProjectedScalarFloat64 && (math.IsNaN(a.Float64) || math.IsInf(a.Float64, 0)) {
-		if math.IsNaN(a.Float64) {
-			if b.Kind == ProjectedScalarFloat64 && math.IsNaN(b.Float64) {
+	// Handle non-decimal NaN / +-Inf (decimal values outside float64 range set
+	// IsDecimal=true and compare via exact decimal string, not float64 +-Inf).
+	aSpecial := !a.IsDecimal && a.Kind == ProjectedScalarFloat64 && (math.IsNaN(a.Float64) || math.IsInf(a.Float64, 0))
+	bSpecial := !b.IsDecimal && b.Kind == ProjectedScalarFloat64 && (math.IsNaN(b.Float64) || math.IsInf(b.Float64, 0))
+	if aSpecial || bSpecial {
+		aNaN := aSpecial && math.IsNaN(a.Float64)
+		bNaN := bSpecial && math.IsNaN(b.Float64)
+		if aNaN || bNaN {
+			if aNaN && bNaN {
 				return 0, true
 			}
-			return -1, true
-		}
-		if b.Kind == ProjectedScalarFloat64 && math.IsNaN(b.Float64) {
+			if aNaN {
+				return -1, true
+			}
 			return 1, true
 		}
-		if b.Kind == ProjectedScalarFloat64 && math.IsInf(b.Float64, 0) {
+		if aSpecial && bSpecial {
 			if a.Float64 < b.Float64 {
 				return -1, true
 			}
@@ -111,26 +192,45 @@ func compareCoveringNumericValues(a, b CoveringIndexValue) (int, bool) {
 			}
 			return 0, true
 		}
-		if math.IsInf(a.Float64, 1) {
-			return 1, true
-		}
-		return -1, true
-	}
-	if b.Kind == ProjectedScalarFloat64 && (math.IsNaN(b.Float64) || math.IsInf(b.Float64, 0)) {
-		if math.IsNaN(b.Float64) {
-			return 1, true
+		if aSpecial {
+			if math.IsInf(a.Float64, 1) {
+				return 1, true
+			}
+			return -1, true
 		}
 		if math.IsInf(b.Float64, 1) {
 			return -1, true
 		}
 		return 1, true
 	}
-	ra, okA := coveringNumericRat(a)
-	rb, okB := coveringNumericRat(b)
+	da, okA := coveringNumericDecimal(a)
+	db, okB := coveringNumericDecimal(b)
 	if !okA || !okB {
 		return 0, false
 	}
-	return ra.Cmp(rb), true
+	if da.sign != db.sign {
+		if da.sign < db.sign {
+			return -1, true
+		}
+		return 1, true
+	}
+	if da.sign == 0 {
+		return 0, true
+	}
+	cmp := 0
+	if da.exp < db.exp {
+		cmp = -1
+	} else if da.exp > db.exp {
+		cmp = 1
+	} else if da.digits < db.digits {
+		cmp = -1
+	} else if da.digits > db.digits {
+		cmp = 1
+	}
+	if da.sign < 0 {
+		cmp = -cmp
+	}
+	return cmp, true
 }
 
 // coveringValueTypeRank returns the canonical BSON ordered-v2 cross-type sort
@@ -829,7 +929,7 @@ func decodeBSONIndexKeyValueV2(encoded []byte) (CoveringIndexValue, int, error) 
 			return CoveringIndexValue{Kind: ProjectedScalarInt64, Int64: i}, consumed, nil
 		}
 		f, err := strconv.ParseFloat(decoded.Canonical, 64)
-		if err != nil {
+		if err != nil && !errors.Is(err, strconv.ErrRange) {
 			return CoveringIndexValue{}, 0, err
 		}
 		return CoveringIndexValue{
