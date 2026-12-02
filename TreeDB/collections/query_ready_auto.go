@@ -965,6 +965,9 @@ func (c *Collection) runColumnAnalyticalQueryRowFallback(ctx context.Context, re
 	}
 	preds := make([]compiledPred, len(req.Predicates))
 	for i, p := range req.Predicates {
+		if p.Column == "" {
+			return ColumnPhysicalQueryResult{}, fmt.Errorf("%w: predicate[%d] requires Column", ErrColumnQueryPlanUnsupported, i)
+		}
 		kind := columnPhysicalQueryPredicateKindOrDefault(p.Kind)
 		cp := compiledPred{fieldIdx: addPath(p.Column), kind: kind, eq: p.Value}
 		if kind == ColumnPhysicalQueryPredicateInList {

@@ -440,6 +440,13 @@ func TestRunColumnAnalyticalQueryRowFallbackGroupCountDistinctContract(t *testin
 	if res.Groups[1].Key != "post" || res.Groups[1].Count != 2 || res.Groups[1].DistinctCount != 0 {
 		t.Fatalf("group[1]=%+v want Key=post Count=2 DistinctCount=0", res.Groups[1])
 	}
+	if _, err := col.RunColumnAnalyticalQuery(context.Background(), ColumnPhysicalQueryRequest{
+		Kind:        ColumnPhysicalQueryGroupCount,
+		GroupColumn: "collection",
+		Predicates:  []ColumnPhysicalQueryPredicate{{Column: "", Value: "x"}},
+	}); err == nil {
+		t.Fatal("expected error for empty predicate Column")
+	}
 }
 
 func TestRunColumnAnalyticalQueryConcurrentWithGenerationReplacement(t *testing.T) {
