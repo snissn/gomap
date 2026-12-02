@@ -435,7 +435,7 @@ func prepareQueryReadyBaseAssetFromRefs(
 			return nil, stats, nil, false, fmt.Errorf("collections: query-ready source[%d] has invalid length %d", index, source.Ref.Length)
 		}
 		if source.Ref.Length > preparationBudget {
-			return nil, stats, nil, false, &QueryReadyColumnPreparationBoundError{RequiredBytes: source.Ref.Length, MaxBytes: preparationBudget}
+			return nil, stats, nil, true, &QueryReadyColumnPreparationBoundError{RequiredBytes: source.Ref.Length, MaxBytes: preparationBudget}
 		}
 		primaryBases[index] = runningRows
 		runningRows += int64(source.Rows)

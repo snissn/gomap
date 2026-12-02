@@ -1128,7 +1128,7 @@ post-base inserts and tombstones for `Update`/`Delete` mutations within delta
 bounds (rebuilding when bounds are exceeded), protects active runners with
 reference-counted snapshot lifetimes, and releases all prepared leases and
 cache entries on `CollectionManager.Close` (or explicit
-`Collection.CloseQueryReadyColumnGenerationCache`).
+`Collection.CloseQueryReadyColumnGenerationCache`); if runners are still active when a cached generation is retired or closed, asset release is deferred until the last runner lease closes.
 `Collection.RunColumnAnalyticalQuery` executes analytical queries across
 insert-only, post-base insert, and mutated collections via aggregate metadata
 (insert-only only), pinned query-ready `QRBG`/`QRDG` execution, or parallel

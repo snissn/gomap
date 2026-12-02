@@ -251,6 +251,10 @@ func buildProjectorTrie(paths []string) (*projectorPathNode, error) {
 // NewRowFieldProjector constructs a reusable single-goroutine field projector
 // for the collection's document format.
 func (c *Collection) NewRowFieldProjector(paths []string, opts RowFieldProjectorOptions) (*RowFieldProjector, error) {
+	return c.newRowFieldProjectorWithSnapshot(paths, opts, nil, nil)
+}
+
+func (c *Collection) newRowFieldProjectorWithSnapshot(paths []string, opts RowFieldProjectorOptions, externalSnap *backenddb.Snapshot, externalCatalog *collectionCatalog) (*RowFieldProjector, error) {
 	if c == nil {
 		return nil, errCollectionNil
 	}
@@ -294,24 +298,34 @@ func (c *Collection) NewRowFieldProjector(paths []string, opts RowFieldProjector
 		switch format {
 		case DocumentFormatJSON, DocumentFormatBSON:
 		case DocumentFormatTemplateV1:
-			snap := c.db.AcquireSnapshot()
-			if snap == nil {
-				return nil, backenddb.ErrClosed
+			ownsSnap := externalSnap == nil
+			snap := externalSnap
+			if ownsSnap {
+				snap = c.db.AcquireSnapshot()
+				if snap == nil {
+					return nil, backenddb.ErrClosed
+				}
 			}
 			closeOnErr := true
 			var bufferedTemplateRuns []memtable.Table
 			defer func() {
 				if closeOnErr {
 					resetCollectionTables(bufferedTemplateRuns)
-					_ = snap.Close()
+					if ownsSnap {
+						_ = snap.Close()
+					}
 				}
 			}()
-			catalog, err := c.catalogForSnapshot(snap)
-			if err != nil {
-				return nil, err
-			}
+			catalog := externalCatalog
 			if catalog == nil {
-				return nil, errCollectionNotFound
+				var err error
+				catalog, err = c.catalogForSnapshot(snap)
+				if err != nil {
+					return nil, err
+				}
+				if catalog == nil {
+					return nil, errCollectionNotFound
+				}
 			}
 			plannerOptions, err := collectionPlannerOptionsForDB(c.db, meta)
 			if err != nil {
@@ -322,19 +336,24 @@ func (c *Collection) NewRowFieldProjector(paths []string, opts RowFieldProjector
 			if err != nil {
 				return nil, err
 			}
-			if templateV1PlanningSnapshotNeedsRefresh(c.writeDomain, snap, bufferedTemplateRuns) {
+			if ownsSnap && templateV1PlanningSnapshotNeedsRefresh(c.writeDomain, snap, bufferedTemplateRuns) {
 				_, _, plannerOptions, err = c.refreshTemplateV1PlanningSnapshot(&snap, false, bufferedTemplateRuns, false)
 				if err != nil {
 					return nil, err
 				}
 			}
-			snap.DetachForegroundRead()
+			if ownsSnap {
+				snap.DetachForegroundRead()
+			}
 			closeOnErr = false
 			templateResolver = plannerOptions.templateResolver
 			beginForegroundRead = c.db.BeginForegroundRead
 			closeFn = func() error {
 				resetCollectionTables(bufferedTemplateRuns)
-				return snap.Close()
+				if ownsSnap {
+					return snap.Close()
+				}
+				return nil
 			}
 		default:
 			return nil, fmt.Errorf("collections: unsupported document format %q", meta.Options.DocumentFormat)

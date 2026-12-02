@@ -3,6 +3,7 @@ package collections
 import (
 	"context"
 	"fmt"
+	"math"
 	"reflect"
 	"runtime"
 	"sync"
@@ -587,6 +588,13 @@ func TestRunColumnAnalyticalQueryPrimaryLayoutRowFormatsMatrix(t *testing.T) {
 				t.Fatalf("Open DB: %v", err)
 			}
 			mgr := NewCollectionManager(d)
+			initialClosed := false
+			t.Cleanup(func() {
+				if !initialClosed {
+					_ = mgr.Close()
+					_ = d.Close()
+				}
+			})
 			if _, err := mgr.CreateCollection(&CollectionMeta{
 				Name: "events",
 				Options: CollectionOptions{
@@ -657,6 +665,7 @@ func TestRunColumnAnalyticalQueryPrimaryLayoutRowFormatsMatrix(t *testing.T) {
 			})
 
 			// 3. Close & reopen DB -> RunColumnAnalyticalQuery
+			initialClosed = true
 			if err := mgr.Close(); err != nil {
 				t.Fatalf("mgr.Close(%s): %v", tc.name, err)
 			}
@@ -678,5 +687,37 @@ func TestRunColumnAnalyticalQueryPrimaryLayoutRowFormatsMatrix(t *testing.T) {
 				assertQueryReadyAutoParityVsRowScan(t, reopenedCol)
 			})
 		})
+	}
+}
+
+func TestRunColumnAnalyticalQueryRowFallbackInt64SpanOverflow(t *testing.T) {
+	dir := t.TempDir()
+	d, err := backenddb.Open(backenddb.Options{Dir: dir, DisableBackgroundPrune: true})
+	if err != nil {
+		t.Fatalf("open DB: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+	mgr := NewCollectionManager(d)
+	defer func() { _ = mgr.Close() }()
+	if _, err := mgr.CreateCollection(&CollectionMeta{Name: "rows_span_ovf"}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("rows_span_ovf")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	docs := [][]byte{
+		[]byte(fmt.Sprintf(`{"g":"a","v":%d}`, -1)),
+		[]byte(fmt.Sprintf(`{"g":"a","v":%d}`, math.MaxInt64)),
+	}
+	if _, err := col.InsertBatch([][]byte{[]byte("1"), []byte("2")}, docs); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+	if _, err := col.RunColumnAnalyticalQuery(context.Background(), ColumnPhysicalQueryRequest{
+		Kind:        ColumnPhysicalQueryGroupInt64Span,
+		GroupColumn: "g",
+		ValueColumn: "v",
+	}); err == nil {
+		t.Fatal("expected int64 span overflow error for [-1, math.MaxInt64]")
 	}
 }

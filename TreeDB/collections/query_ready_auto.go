@@ -5,10 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"runtime"
 	"sort"
 	"sync"
 	"time"
 
+	backenddb "github.com/snissn/gomap/TreeDB/db"
 	"github.com/snissn/gomap/TreeDB/internal/typedcolumn"
 )
 
@@ -431,7 +433,7 @@ func (c *Collection) ensureQueryReadyColumnGeneration(ctx context.Context, opts 
 		return QueryReadyColumnGenerationFiles{}, ColumnStoreCacheIdentity{}, QueryReadyColumnPreparationStats{}, nil, fmt.Errorf("%w: %v", ErrColumnQueryPlanUnsupported, err)
 	}
 	groups := []queryReadyAutoGenGroup{{generation: identity.ManifestGeneration, refs: deltaRefs}}
-	deltaAssets, deltaFiles, deltaDescs, _, _, err := buildQueryReadyAutoDeltaChain(
+	deltaAssets, deltaFiles, deltaDescs, _, deltaStats, err := buildQueryReadyAutoDeltaChain(
 		ctx, coordinator, view.ColumnAssetRootDir, key.Identity.SchemaHash, groups, baseNextPrimaryID, tombstones, preparationBudget,
 	)
 	if err != nil {
@@ -439,6 +441,17 @@ func (c *Collection) ensureQueryReadyColumnGeneration(ctx context.Context, opts 
 		return QueryReadyColumnGenerationFiles{}, ColumnStoreCacheIdentity{}, QueryReadyColumnPreparationStats{}, nil, err
 	}
 	applyQueryReadyBuildStats(&stats, preparedBase.Stats)
+	stats.SourceParts += deltaStats.SourceParts
+	stats.SourceRows += deltaStats.SourceRows
+	stats.SourceBytes += deltaStats.SourceBytes
+	stats.SourceReadTime += deltaStats.SourceReadTime
+	stats.SourceDecodeTime += deltaStats.SourceDecodeTime
+	stats.Rows += deltaStats.Rows
+	stats.InputBytes += deltaStats.InputBytes
+	stats.OutputBytes += deltaStats.OutputBytes
+	stats.AssetsProduced += deltaStats.AssetsProduced
+	stats.PartsProduced += deltaStats.PartsProduced
+	stats.BuildTime += deltaStats.BuildTime
 	stats.TotalTime = time.Since(started)
 	files, err := c.installQueryReadyAutoSnapshotLocked(
 		state, identity, key, identity, baseGen, baseAsset, baseFile, baseDesc, baseParts, baseNextPrimaryID,
@@ -869,8 +882,14 @@ func (c *Collection) RunColumnAnalyticalQuery(ctx context.Context, req ColumnPhy
 	// Primary path: auto-prepared query-ready base + bounded delta execution.
 	// Pin the snapshot lifetime under state.mu so concurrent cache replacement
 	// cannot retire it before RunQueryReadyColumnPhysicalQuery acquires its runner lease.
-	files, pinnedIdentity, _, releasePin, prepErr := c.ensurePinnedQueryReadyFiles(ctx, QueryReadyColumnPreparationOptions{})
-	if prepErr == nil {
+	for attempt := 0; attempt < 2; attempt++ {
+		files, pinnedIdentity, _, releasePin, prepErr := c.ensurePinnedQueryReadyFiles(ctx, QueryReadyColumnPreparationOptions{})
+		if prepErr != nil {
+			if ctx.Err() != nil {
+				return ColumnPhysicalQueryResult{}, ctx.Err()
+			}
+			break
+		}
 		var runErr error
 		var res ColumnPhysicalQueryResult
 		var runner *QueryReadyColumnPhysicalQueryRunner
@@ -889,11 +908,15 @@ func (c *Collection) RunColumnAnalyticalQuery(ctx context.Context, req ColumnPhy
 		if ctx.Err() != nil {
 			return ColumnPhysicalQueryResult{}, ctx.Err()
 		}
-		if !fullPayloadAvailable && !errors.Is(runErr, ErrColumnQueryPlanUnsupported) {
-			return res, runErr
+		if errors.Is(runErr, ErrColumnQueryPlanUnsupported) || fullPayloadAvailable {
+			break
 		}
-	} else if ctx.Err() != nil {
-		return ColumnPhysicalQueryResult{}, ctx.Err()
+		// If the pinned lifetime was concurrently retired before runner admission,
+		// retry once against the refreshed generation before falling back cleanly.
+		if attempt == 0 {
+			continue
+		}
+		break
 	}
 
 	// Clean fallback: full-payload collections use parallel borrowed row scan +
@@ -979,7 +1002,34 @@ func (c *Collection) runColumnAnalyticalQueryRowFallback(ctx context.Context, re
 		preds[i] = cp
 	}
 
-	baseProj, err := c.NewRowFieldProjector(paths, RowFieldProjectorOptions{})
+	var sharedSnap *backenddb.Snapshot
+	var sharedCatalog *collectionCatalog
+	if c.nativeJSON == nil && c.db != nil {
+		if err := c.flushBufferedWrites(); err != nil {
+			return ColumnPhysicalQueryResult{}, err
+		}
+		sharedSnap = c.db.AcquireSnapshot()
+		if sharedSnap == nil {
+			return ColumnPhysicalQueryResult{}, backenddb.ErrClosed
+		}
+		defer func() { _ = sharedSnap.Close() }()
+		var catErr error
+		sharedCatalog, catErr = c.catalogForSnapshot(sharedSnap)
+		if catErr != nil {
+			return ColumnPhysicalQueryResult{}, catErr
+		}
+		if sharedCatalog == nil {
+			return ColumnPhysicalQueryResult{}, errCollectionNotFound
+		}
+	}
+
+	var baseProj *RowFieldProjector
+	var err error
+	if sharedSnap != nil {
+		baseProj, err = c.newRowFieldProjectorWithSnapshot(paths, RowFieldProjectorOptions{}, sharedSnap, sharedCatalog)
+	} else {
+		baseProj, err = c.NewRowFieldProjector(paths, RowFieldProjectorOptions{})
+	}
 	if err != nil {
 		return ColumnPhysicalQueryResult{}, err
 	}
@@ -1000,7 +1050,7 @@ func (c *Collection) runColumnAnalyticalQueryRowFallback(ctx context.Context, re
 	var accMu sync.Mutex
 	var workerAccs []*rowFallbackWorkerAcc
 
-	err = c.ScanBorrowedDocumentsParallel(ctx, ParallelRowScanOptions{}, func(workerID int, next func() (BorrowedDocumentRecord, bool, error)) error {
+	scanWorker := func(workerID int, next func() (BorrowedDocumentRecord, bool, error)) error {
 		proj, cloneErr := baseProj.Clone()
 		if cloneErr != nil {
 			return cloneErr
@@ -1157,7 +1207,29 @@ func (c *Collection) runColumnAnalyticalQueryRowFallback(ctx context.Context, re
 		workerAccs = append(workerAccs, acc)
 		accMu.Unlock()
 		return nil
-	})
+	}
+	if sharedSnap != nil {
+		workers := runtime.GOMAXPROCS(0)
+		if workers < 1 {
+			workers = 1
+		}
+		err = c.scanBorrowedDocumentsParallelWithSnapshot(ctx, sharedSnap, sharedCatalog, workers, nil, nil, scanWorker)
+	} else {
+		for attempt := 0; attempt < 3; attempt++ {
+			workerAccs = nil
+			err = c.ScanBorrowedDocumentsParallel(ctx, ParallelRowScanOptions{}, scanWorker)
+			if !errors.Is(err, errTemplateV1TemplateNotFound) || attempt == 2 {
+				break
+			}
+			refreshed, refErr := c.NewRowFieldProjector(paths, RowFieldProjectorOptions{})
+			if refErr != nil {
+				err = refErr
+				break
+			}
+			_ = baseProj.Close()
+			baseProj = refreshed
+		}
+	}
 	if err != nil {
 		return ColumnPhysicalQueryResult{}, err
 	}
@@ -1287,6 +1359,9 @@ func (c *Collection) runColumnAnalyticalQueryRowFallback(ctx context.Context, re
 		}
 		mergedVals := make(map[string]int64, len(mergedSpans))
 		for k, sp := range mergedSpans {
+			if uint64(sp.max)-uint64(sp.min) > math.MaxInt64 {
+				return ColumnPhysicalQueryResult{}, fmt.Errorf("collections: int64 span overflow for group %q (%d..%d)", k, sp.min, sp.max)
+			}
 			mergedVals[k] = sp.max - sp.min
 		}
 		groups = shapeRowFallbackInt64Groups(mergedVals, req)
