@@ -127,8 +127,8 @@ func TestFileReadAppend_VerifiedCompressedGroupedFallbackUsesFrameCache(t *testi
 	if hitsAfter != hitsBefore+1 {
 		t.Fatalf("second ReadAppend cache hits=%d want %d", hitsAfter, hitsBefore+1)
 	}
-	if gotCRC := f.ReadStats().RecordCRCChecks - crcBefore; gotCRC != 2 {
-		t.Fatalf("record CRC checks=%d want 2", gotCRC)
+	if gotCRC := f.ReadStats().RecordCRCChecks - crcBefore; gotCRC != 1 {
+		t.Fatalf("record CRC checks=%d want 1", gotCRC)
 	}
 	if !bytes.Equal(got, append(prefix, want[1]...)) || &got[0] != &backing[0] {
 		t.Fatalf("second ReadAppend did not preserve prefix/dst ownership")
@@ -152,11 +152,15 @@ func TestFileReadAppend_VerifiedCompressedGroupedFallbackUsesFrameCache(t *testi
 	if err := corrupt.Close(); err != nil {
 		t.Fatalf("close corrupt source: %v", err)
 	}
-	if _, err := f.ReadAppend(ptrs[0], true, backing[:len(prefix)]); !errors.Is(err, ErrCorrupt) {
-		t.Fatalf("ReadAppend after cache warmup error=%v want ErrCorrupt", err)
+	// Clear the immutable-segment cache so the next read goes back to disk and detects corruption.
+	if cache := f.groupedFrameCache.Load(); cache != nil {
+		cache.clear()
 	}
-	if gotCRC := f.ReadStats().RecordCRCChecks - crcBefore; gotCRC != 3 {
-		t.Fatalf("record CRC checks after corruption=%d want 3", gotCRC)
+	if _, err := f.ReadAppend(ptrs[0], true, backing[:len(prefix)]); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("ReadAppend after cache clear error=%v want ErrCorrupt", err)
+	}
+	if gotCRC := f.ReadStats().RecordCRCChecks - crcBefore; gotCRC != 2 {
+		t.Fatalf("record CRC checks after corruption=%d want 2", gotCRC)
 	}
 }
 
@@ -193,6 +197,10 @@ func TestFileReadAppend_VerifiedGroupedFallbackRejectsZeroRIDAfterCacheWarmup(t 
 	}
 	if err := corrupt.Close(); err != nil {
 		t.Fatalf("close corrupt source: %v", err)
+	}
+	// Clear the immutable-segment cache so the mutated on-disk frame is re-parsed.
+	if cache := f.groupedFrameCache.Load(); cache != nil {
+		cache.clear()
 	}
 
 	if _, err := f.ReadAppend(ptrs[0], true, nil); !errors.Is(err, ErrCorrupt) {
@@ -295,4 +303,111 @@ func BenchmarkFileReadAppend_VerifiedCompressedGroupedFallback(b *testing.B) {
 			b.ReportMetric(float64(hitsAfter-hitsBefore)/float64(b.N), "cache_hits/op")
 		})
 	}
+}
+
+func openGroupedCompressedK32FallbackFixture(tb testing.TB) (*File, []page.ValuePtr, [][]byte) {
+	tb.Helper()
+	dir := tb.TempDir()
+	fileID, err := EncodeFileID(0, 1)
+	if err != nil {
+		tb.Fatalf("EncodeFileID: %v", err)
+	}
+	path := filepath.Join(dir, "value-l0-000001.log")
+
+	writer, err := NewWriter(path, fileID)
+	if err != nil {
+		tb.Fatalf("NewWriter: %v", err)
+	}
+	writer.SetBlockCompression(BlockCodecZSTD, true)
+
+	const k = 32
+	records := make([]Record, k)
+	want := make([][]byte, k)
+	for i := range records {
+		v := make([]byte, 1024)
+		copy(v, []byte(fmt.Sprintf("k32-compressed-record-%02d:", i)))
+		for j := 32; j < len(v); j++ {
+			v[j] = byte('a' + (i+j)%4)
+		}
+		records[i] = Record{RID: uint64(i + 1), Value: v}
+		want[i] = v
+	}
+	ptrs, stats, err := writer.AppendFrameWithStatsInto(0, nil, records, make([]page.ValuePtr, k))
+	if err != nil {
+		_ = writer.Close()
+		tb.Fatalf("AppendFrameWithStatsInto: %v", err)
+	}
+	if !stats.Kept {
+		_ = writer.Close()
+		tb.Fatalf("expected compressed K=32 frame to be kept")
+	}
+	if err := writer.Close(); err != nil {
+		tb.Fatalf("Close writer: %v", err)
+	}
+
+	m, err := NewManager(dir)
+	if err != nil {
+		tb.Fatalf("NewManager: %v", err)
+	}
+	tb.Cleanup(func() { _ = m.Close() })
+	f := m.files[fileID]
+	f.setGroupedFrameCacheEntries(64)
+	// Force non-mmap fallback path with nil mmapData and disabled lazy mmap.
+	f.mmapData.Store([]byte(nil))
+	f.currentWritable.Store(true)
+	return f, ptrs, want
+}
+
+func TestFileReadAppend_VerifiedCompressedGroupedFallbackK32ChecksCRCOnce(t *testing.T) {
+	f, ptrs, want := openGroupedCompressedK32FallbackFixture(t)
+	crcBefore := f.ReadStats().RecordCRCChecks
+	hitsBefore, _, _, _ := f.groupedFrameCacheStats()
+
+	dst := make([]byte, 0, len(want[0]))
+	for i, ptr := range ptrs {
+		got, err := f.ReadAppend(ptr, true, dst[:0])
+		if err != nil {
+			t.Fatalf("ReadAppend[%d]: %v", i, err)
+		}
+		if !bytes.Equal(got, want[i]) {
+			t.Fatalf("ReadAppend[%d] mismatch", i)
+		}
+	}
+
+	if gotCRC := f.ReadStats().RecordCRCChecks - crcBefore; gotCRC != 1 {
+		t.Fatalf("record CRC checks=%d want 1 (not %d)", gotCRC, len(ptrs))
+	}
+	hitsAfter, _, entries, _ := f.groupedFrameCacheStats()
+	if entries != 1 {
+		t.Fatalf("grouped-frame cache entries=%d want 1", entries)
+	}
+	if gotHits := hitsAfter - hitsBefore; gotHits != uint64(len(ptrs)-1) {
+		t.Fatalf("grouped-frame cache hits=%d want %d", gotHits, len(ptrs)-1)
+	}
+}
+
+func BenchmarkFileReadAppend_VerifiedCompressedGroupedFallbackK32(b *testing.B) {
+	f, ptrs, want := openGroupedCompressedK32FallbackFixture(b)
+	dst := make([]byte, 0, len(want[0]))
+	if _, err := f.ReadAppend(ptrs[0], true, dst[:0]); err != nil {
+		b.Fatalf("warm ReadAppend: %v", err)
+	}
+	crcBefore := f.ReadStats().RecordCRCChecks
+	hitsBefore, _, _, _ := f.groupedFrameCacheStats()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		got, err := f.ReadAppend(ptrs[i%len(ptrs)], true, dst[:0])
+		if err != nil {
+			b.Fatalf("ReadAppend: %v", err)
+		}
+		if len(got) != len(want[0]) {
+			b.Fatalf("ReadAppend len=%d want %d", len(got), len(want[0]))
+		}
+	}
+	b.StopTimer()
+	hitsAfter, _, _, _ := f.groupedFrameCacheStats()
+	crcAfter := f.ReadStats().RecordCRCChecks
+	b.ReportMetric(float64(hitsAfter-hitsBefore)/float64(b.N), "cache_hits/op")
+	b.ReportMetric(float64(crcAfter-crcBefore)/float64(b.N), "crc_checks/op")
 }

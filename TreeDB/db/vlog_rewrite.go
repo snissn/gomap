@@ -428,6 +428,10 @@ func valuelogBlockCodecFromDB(codec ValueLogBlockCodec) valuelog.BlockCodec {
 }
 
 func leafPageBlockCodecFromOptions(compressionMode ValueLogCompressionMode, autoPolicy ValueLogAutoPolicy, configured ValueLogBlockCodec, splitLeafLog bool) valuelog.BlockCodec {
+	return leafPageBlockCodecFromOptionsWithZSTD(compressionMode, autoPolicy, configured, splitLeafLog, false)
+}
+
+func leafPageBlockCodecFromOptionsWithZSTD(compressionMode ValueLogCompressionMode, autoPolicy ValueLogAutoPolicy, configured ValueLogBlockCodec, splitLeafLog bool, allowOuterLeafZSTD bool) valuelog.BlockCodec {
 	codec := valuelogBlockCodecFromDB(configured)
 	if !splitLeafLog {
 		return codec
@@ -437,12 +441,19 @@ func leafPageBlockCodecFromOptions(compressionMode ValueLogCompressionMode, auto
 	}
 	switch compressionMode {
 	case ValueLogCompressionAuto:
+		if allowOuterLeafZSTD && codec == valuelog.BlockCodecZSTD {
+			return valuelog.BlockCodecZSTD
+		}
 		if autoPolicy != ValueLogAutoThroughput || codec == valuelog.BlockCodecZSTD {
 			return valuelog.BlockCodecLZ4
 		}
 	case ValueLogCompressionBlock:
-		if codec == valuelog.BlockCodecZSTD {
+		if codec == valuelog.BlockCodecZSTD && !allowOuterLeafZSTD {
 			return valuelog.BlockCodecLZ4
+		}
+	case ValueLogCompressionDict:
+		if allowOuterLeafZSTD && codec == valuelog.BlockCodecZSTD {
+			return valuelog.BlockCodecZSTD
 		}
 	}
 	return codec
@@ -1836,7 +1847,7 @@ func (db *DB) valueLogRewriteOnlineWithOwner(ctx context.Context, opts ValueLogR
 	}
 	writer.blockCompression = db.valueLogCompression != ValueLogCompressionOff
 	writer.blockCodec = valuelogBlockCodecFromDB(db.valueLogBlockCodec)
-	writer.leafBlockCodec = leafPageBlockCodecFromOptions(db.valueLogCompression, db.valueLogAutoPolicy, db.valueLogBlockCodec, db.indexOuterLeavesInValueLog)
+	writer.leafBlockCodec = leafPageBlockCodecFromOptionsWithZSTD(db.valueLogCompression, db.valueLogAutoPolicy, db.valueLogBlockCodec, db.indexOuterLeavesInValueLog, db.allowOuterLeafZSTD)
 	if writer.blockCompression &&
 		db.valueLogCompression != ValueLogCompressionOff &&
 		db.valueLogCompression != ValueLogCompressionBlock &&
@@ -3421,7 +3432,7 @@ func ValueLogRewriteOffline(opts Options) (stats ValueLogRewriteStats, retErr er
 	}
 	writer.blockCompression = compressionMode != ValueLogCompressionOff
 	writer.blockCodec = valuelogBlockCodecFromDB(opts.ValueLog.BlockCodec)
-	writer.leafBlockCodec = leafPageBlockCodecFromOptions(compressionMode, opts.ValueLog.AutoPolicy, opts.ValueLog.BlockCodec, rewriteUsesLeafLog)
+	writer.leafBlockCodec = leafPageBlockCodecFromOptionsWithZSTD(compressionMode, opts.ValueLog.AutoPolicy, opts.ValueLog.BlockCodec, rewriteUsesLeafLog, opts.ValueLog.AllowOuterLeafZSTD)
 	if err := writer.ensureWriter(); err != nil {
 		return stats, err
 	}

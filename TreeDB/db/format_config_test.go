@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/snissn/gomap/TreeDB/internal/valuelog"
 )
 
 func TestFormatConfig_SaveLoadApply_RoundTrip(t *testing.T) {
@@ -273,5 +275,70 @@ func TestOpen_AppliesPersistedIndexFormatConfig(t *testing.T) {
 	}
 	if reopen.leafGenerationManifest == nil {
 		t.Fatalf("leafGenerationManifest=nil, want manifest loaded from persisted format config")
+	}
+}
+
+func TestFormatConfig_AllowOuterLeafZSTD_RoundTripAndOmitEmpty(t *testing.T) {
+	// Default false must omit allow_outer_leaf_zstd from format.json.
+	defaultDir := t.TempDir()
+	defaultCfg := formatConfigFromOptions(Options{
+		IndexOuterLeavesInValueLog: true,
+		ValueLog: ValueLogOptions{
+			Compression: ValueLogCompressionBlock,
+			BlockCodec:  ValueLogBlockZSTD,
+		},
+	})
+	if err := SaveFormatConfig(defaultDir, defaultCfg); err != nil {
+		t.Fatalf("SaveFormatConfig(default): %v", err)
+	}
+	rawDefault, err := os.ReadFile(filepath.Join(defaultDir, formatConfigFileName))
+	if err != nil {
+		t.Fatalf("ReadFile(default): %v", err)
+	}
+	if strings.Contains(string(rawDefault), "allow_outer_leaf_zstd") {
+		t.Fatalf("expected default format.json to omit allow_outer_leaf_zstd, got %s", rawDefault)
+	}
+
+	// Explicit true must persist and round-trip through LoadFormatConfig + ApplyToOptions.
+	dir := t.TempDir()
+	cfg := formatConfigFromOptions(Options{
+		IndexOuterLeavesInValueLog: true,
+		ValueLog: ValueLogOptions{
+			Compression:        ValueLogCompressionBlock,
+			BlockCodec:         ValueLogBlockZSTD,
+			AllowOuterLeafZSTD: true,
+		},
+	})
+	if err := SaveFormatConfig(dir, cfg); err != nil {
+		t.Fatalf("SaveFormatConfig(zstd): %v", err)
+	}
+	loaded, ok, err := LoadFormatConfig(dir)
+	if err != nil || !ok {
+		t.Fatalf("LoadFormatConfig: ok=%v err=%v", ok, err)
+	}
+	if !loaded.AllowOuterLeafZSTD {
+		t.Fatalf("loaded.AllowOuterLeafZSTD=false, want true")
+	}
+	var applied Options
+	loaded.ApplyToOptions(&applied)
+	if !applied.ValueLog.AllowOuterLeafZSTD {
+		t.Fatalf("applied.ValueLog.AllowOuterLeafZSTD=false, want true")
+	}
+}
+
+func TestLeafPageBlockCodecFromOptionsWithZSTD(t *testing.T) {
+	// Default (allowOuterLeafZSTD=false) still falls back to LZ4.
+	if got := leafPageBlockCodecFromOptionsWithZSTD(ValueLogCompressionBlock, ValueLogAutoBalanced, ValueLogBlockZSTD, true, false); got != valuelog.BlockCodecLZ4 {
+		t.Fatalf("block/zstd allow=false got %v want lz4", got)
+	}
+	if got := leafPageBlockCodecFromOptionsWithZSTD(ValueLogCompressionAuto, ValueLogAutoBalanced, ValueLogBlockZSTD, true, false); got != valuelog.BlockCodecLZ4 {
+		t.Fatalf("auto/zstd allow=false got %v want lz4", got)
+	}
+
+	// Opt-in (allowOuterLeafZSTD=true) preserves ZSTD for block, dict, and auto modes.
+	for _, mode := range []ValueLogCompressionMode{ValueLogCompressionBlock, ValueLogCompressionDict, ValueLogCompressionAuto} {
+		if got := leafPageBlockCodecFromOptionsWithZSTD(mode, ValueLogAutoBalanced, ValueLogBlockZSTD, true, true); got != valuelog.BlockCodecZSTD {
+			t.Fatalf("mode=%v/zstd allow=true got %v want zstd", mode, got)
+		}
 	}
 }

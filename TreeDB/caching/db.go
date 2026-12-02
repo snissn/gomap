@@ -9162,6 +9162,9 @@ type Options struct {
 	// ValueLogBlockCodec selects block codec when block compression is enabled:
 	// 0=snappy, 1=lz4.
 	ValueLogBlockCodec uint8
+	// ValueLogAllowOuterLeafZSTD opts live outer-leaf (leaf_vlog) writes into
+	// ZSTD / Dict-ZSTD when ValueLogBlockCodec is ZSTD.
+	ValueLogAllowOuterLeafZSTD bool
 	// ValueLogBlockTargetCompressedBytes controls block-mode grouped frame K
 	// adaptation target (0=default).
 	ValueLogBlockTargetCompressedBytes int
@@ -9689,6 +9692,7 @@ type DB struct {
 	splitValueLog              bool
 	memtableValueLogPointers   bool
 	indexOuterLeavesInValueLog bool
+	valueLogAllowOuterLeafZSTD bool
 	allowZSTDLeafLogForTest    bool
 
 	inlineThreshold                int
@@ -13797,6 +13801,7 @@ func Open(dir string, backend BackendDB, opts Options) (*DB, error) {
 		valueLogRawWritevMinRecords:                valueLogRawWritevMinRecords,
 		valueLogCompressionMode:                    uint8(valueLogCompressionMode),
 		valueLogBlockCodec:                         valueLogBlockCodec,
+		valueLogAllowOuterLeafZSTD:                 opts.ValueLogAllowOuterLeafZSTD,
 		valueLogBlockTargetBytes:                   valueLogBlockTargetBytes,
 		valueLogIncompressibleHold:                 uint64(valueLogIncompressibleHold),
 		valueLogIncompressibleProbe:                uint64(valueLogIncompressibleProbe),

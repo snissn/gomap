@@ -58,6 +58,7 @@ type FormatConfig struct {
 	ValueLogCompression string `json:"vlog_compression"`
 	ValueLogBlockCodec  string `json:"vlog_block_codec"`
 	ValueLogAutoPolicy  string `json:"vlog_auto_policy"`
+	AllowOuterLeafZSTD  bool   `json:"allow_outer_leaf_zstd,omitempty"`
 }
 
 func (cfg FormatConfig) RequiresCommandWALV1() bool {
@@ -125,6 +126,7 @@ func formatConfigFromOptions(opts Options) FormatConfig {
 		ValueLogCompression: normalizeFormatConfigMode(formatValueLogCompressionMode(opts.ValueLog.Compression)),
 		ValueLogBlockCodec:  normalizeFormatConfigMode(formatValueLogBlockCodec(opts.ValueLog.BlockCodec)),
 		ValueLogAutoPolicy:  normalizeFormatConfigMode(formatValueLogAutoPolicy(opts.ValueLog.AutoPolicy)),
+		AllowOuterLeafZSTD:  opts.ValueLog.AllowOuterLeafZSTD,
 	}
 	// Leaf-log child pages use an explicit LogRecordRef layout instead of page
 	// child IDs, so keep base-delta disabled for outer-leaf-in-vlog roots until
@@ -200,6 +202,7 @@ func (cfg FormatConfig) ApplyToOptions(opts *Options) {
 	if p, ok := parseValueLogAutoPolicy(cfg.ValueLogAutoPolicy); ok {
 		opts.ValueLog.AutoPolicy = p
 	}
+	opts.ValueLog.AllowOuterLeafZSTD = cfg.AllowOuterLeafZSTD
 }
 
 // ApplyIndexFormatToOptions overwrites index-format-affecting knobs in opts

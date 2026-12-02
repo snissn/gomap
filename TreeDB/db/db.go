@@ -219,6 +219,7 @@ type DB struct {
 	valueLogCompression            ValueLogCompressionMode
 	valueLogAutoPolicy             ValueLogAutoPolicy
 	valueLogBlockCodec             ValueLogBlockCodec
+	allowOuterLeafZSTD             bool
 	valueLogDictLookup             valuelog.DictLookup
 	valueLogDictCurrentForClass    func(context.Context, string) (uint64, error)
 	valueLogDictLeafPayloadMode    func(context.Context, uint64) (bool, bool, error)
@@ -1110,6 +1111,10 @@ type ValueLogOptions struct {
 	Compression ValueLogCompressionMode
 	// BlockCodec selects the block codec for block compression.
 	BlockCodec ValueLogBlockCodec
+	// AllowOuterLeafZSTD opts outer-leaf (leaf_vlog) pages into ZSTD / Dict-ZSTD
+	// compression when BlockCodec is ValueLogBlockZSTD instead of silently
+	// falling back to LZ4.
+	AllowOuterLeafZSTD bool
 	// BlockTargetCompressedBytes guides grouped block size adaptation.
 	//
 	// 0 uses a default.
@@ -2972,6 +2977,7 @@ func openWithLock(opts Options, lock *lockfile.Lock, nativeSemanticOwner bool) (
 		valueLogCompression:            opts.ValueLog.Compression,
 		valueLogAutoPolicy:             opts.ValueLog.AutoPolicy,
 		valueLogBlockCodec:             opts.ValueLog.BlockCodec,
+		allowOuterLeafZSTD:             opts.ValueLog.AllowOuterLeafZSTD,
 		valueLogDictLookup:             dictLookup,
 		valueLogDictCurrentForClass:    opts.ValueLog.DictCurrentForClass,
 		valueLogDictLeafPayloadMode:    opts.ValueLog.DictLeafPayloadMode,

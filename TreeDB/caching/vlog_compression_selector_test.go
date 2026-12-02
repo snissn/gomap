@@ -1573,3 +1573,28 @@ func TestChooseValueLogRawWriteK_ExternalCommandWAL(t *testing.T) {
 		})
 	}
 }
+
+func TestChooseValueLogLeafBlockCodec_AllowOuterLeafZSTDOptIn(t *testing.T) {
+	db := &DB{
+		valueLogCompressionMode:    uint8(vlogCompressionBlock),
+		valueLogAutoPolicy:         uint8(vlogAutoBalanced),
+		valueLogBlockCodec:         valuelog.BlockCodecZSTD,
+		indexOuterLeavesInValueLog: true,
+	}
+	db.leafLog = lane{id: leafLogLaneID}
+
+	// Without opt-in, outer-leaf block ZSTD downgrades to LZ4.
+	if got, ok := db.preferLeafPageBlockCodec(&db.leafLog, 4096, valuelog.BlockCodecZSTD); !ok || got != valuelog.BlockCodecLZ4 {
+		t.Fatalf("without opt-in: codec=%v ok=%t want (lz4, true)", got, ok)
+	}
+
+	// With AllowOuterLeafZSTD opt-in, ZSTD is preserved for block and dict modes.
+	db.valueLogAllowOuterLeafZSTD = true
+	if got, ok := db.preferLeafPageBlockCodec(&db.leafLog, 4096, valuelog.BlockCodecZSTD); ok || got != valuelog.BlockCodecZSTD {
+		t.Fatalf("with opt-in block: codec=%v ok=%t want (zstd, false)", got, ok)
+	}
+	db.valueLogCompressionMode = uint8(vlogCompressionDict)
+	if !db.valueLogDictAllowOuterLeaf() {
+		t.Fatalf("with opt-in dict: valueLogDictAllowOuterLeaf()=false want true")
+	}
+}

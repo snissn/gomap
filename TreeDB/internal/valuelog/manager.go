@@ -565,6 +565,14 @@ func (f *File) ensureGroupedFrameCache() *groupedFrameCache {
 	return cache
 }
 
+func (f *File) groupedFrameCacheReadByOffsetTo(start int64, verifyCRC bool, ptr page.ValuePtr, subIndex int, dst []byte) (out []byte, usedDst bool, err error, hit bool) {
+	if f == nil || f.closed.Load() {
+		return nil, false, nil, false
+	}
+	cache := f.groupedFrameCache.Load()
+	return cache.readByOffsetTo(start, verifyCRC, ptr, subIndex, dst, f)
+}
+
 func (f *File) groupedFrameCacheReadTo(start int64, verifyCRC bool, expectedK int, expectedOffsets *[MaxFrameK + 1]uint32, expectedRawLen uint32, subIndex int, dst []byte) (out []byte, usedDst bool, err error, hit bool) {
 	if f == nil || f.closed.Load() {
 		return nil, false, nil, false
@@ -582,11 +590,15 @@ func (f *File) groupedFrameCacheReadAppend(start int64, verifyCRC bool, expected
 }
 
 func (f *File) groupedFrameCacheStore(start int64, verifyCRC bool, k int, offsets [MaxFrameK + 1]uint32, raw []byte, pooled bool) bool {
+	return f.groupedFrameCacheStoreWithRecordLen(start, verifyCRC, 0, k, offsets, raw, pooled)
+}
+
+func (f *File) groupedFrameCacheStoreWithRecordLen(start int64, verifyCRC bool, expectedRecordLen uint32, k int, offsets [MaxFrameK + 1]uint32, raw []byte, pooled bool) bool {
 	if f == nil || f.closed.Load() {
 		return false
 	}
 	cache := f.ensureGroupedFrameCache()
-	stored := cache.store(start, verifyCRC, k, offsets, raw, pooled)
+	stored := cache.storeWithRecordLen(start, verifyCRC, expectedRecordLen, k, offsets, raw, pooled)
 	if stored && (f.closed.Load() || f.groupedFrameCache.Load() != cache) {
 		// A rare configuration reset/close raced with admission. The cache took
 		// ownership of raw; clear the now-unpublished/closed cache so pooled buffers
@@ -951,6 +963,10 @@ func (f *File) readGroupedCompressedFromFileToVerify(ptr page.ValuePtr, verifyCR
 	}
 
 	start := int64(ptr.Offset - 4)
+	subIndex := int(page.ValuePtrSubIndex(ptr))
+	if out, usedDst, err, hit := f.groupedFrameCacheReadByOffsetTo(start, verifyCRC, ptr, subIndex, dst); hit {
+		return out, usedDst, err, true
+	}
 	header := getHeaderScratch()
 	defer putHeaderScratch(header)
 	if _, err := f.File.ReadAt(header[:], start); err != nil {
@@ -1008,7 +1024,6 @@ func (f *File) readGroupedCompressedFromFileToVerify(ptr page.ValuePtr, verifyCR
 		return nil, false, nil, false
 	}
 
-	subIndex := int(page.ValuePtrSubIndex(ptr))
 	if subIndex < 0 || subIndex >= k {
 		return nil, false, ErrCorrupt, true
 	}
@@ -1115,7 +1130,7 @@ func (f *File) readGroupedCompressedFromFileToVerify(ptr page.ValuePtr, verifyCR
 		encoded := append([]byte(nil), val...)
 		cachedRaw := false
 		if cacheableRaw {
-			cachedRaw = f.groupedFrameCacheStore(start, verifyCRC, k, offsets, raw, pooledRaw)
+			cachedRaw = f.groupedFrameCacheStoreWithRecordLen(start, verifyCRC, expectedLen, k, offsets, raw, pooledRaw)
 		}
 		if pooledRaw && !cachedRaw {
 			f.releaseDecodeScratch(raw)
@@ -1134,7 +1149,7 @@ func (f *File) readGroupedCompressedFromFileToVerify(ptr page.ValuePtr, verifyCR
 		copy(out, val)
 		cachedRaw := false
 		if cacheableRaw {
-			cachedRaw = f.groupedFrameCacheStore(start, verifyCRC, k, offsets, raw, pooledRaw)
+			cachedRaw = f.groupedFrameCacheStoreWithRecordLen(start, verifyCRC, expectedLen, k, offsets, raw, pooledRaw)
 		}
 		if pooledRaw && !cachedRaw {
 			f.releaseDecodeScratch(raw)
@@ -1145,7 +1160,7 @@ func (f *File) readGroupedCompressedFromFileToVerify(ptr page.ValuePtr, verifyCR
 	copy(out, val)
 	cachedRaw := false
 	if cacheableRaw {
-		cachedRaw = f.groupedFrameCacheStore(start, verifyCRC, k, offsets, raw, pooledRaw)
+		cachedRaw = f.groupedFrameCacheStoreWithRecordLen(start, verifyCRC, expectedLen, k, offsets, raw, pooledRaw)
 	}
 	if pooledRaw && !cachedRaw {
 		f.releaseDecodeScratch(raw)
