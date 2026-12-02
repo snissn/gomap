@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"runtime"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -2223,16 +2224,81 @@ func nativeBSONCompoundMultiKeyElemBound(document []byte, index IndexDefinition)
 	raw := bson.Raw(document)
 	maxElems := 1
 	for _, comp := range index.Components {
-		vals, found, fromArray, err := bsonIndexValuesForPath(raw, splitIndexPath(comp.Field))
-		if err != nil {
-			// Fall back to a safe bounded estimate on malformed BSON; extraction will reject it.
-			return max(maxElems, 1)
-		}
-		if found && fromArray && len(vals) > maxElems {
-			maxElems = len(vals)
+		count, fromArray := bsonCountPathValues(raw, comp.Field)
+		if fromArray && count > maxElems {
+			maxElems = count
 		}
 	}
 	return maxElems
+}
+
+func bsonCountPathValues(raw bson.Raw, fieldPath string) (int, bool) {
+	if fieldPath == "" {
+		return 0, false
+	}
+	head, rest, hasDot := strings.Cut(fieldPath, ".")
+	v := raw.Lookup(head)
+	if v.IsZero() {
+		return 0, false
+	}
+	if !hasDot {
+		return bsonCountLeafValue(v)
+	}
+	return bsonCountDescendantValues(v, rest)
+}
+
+func bsonCountLeafValue(v bson.RawValue) (int, bool) {
+	if v.Type != bson.TypeArray {
+		return 1, false
+	}
+	arr, ok := v.ArrayOK()
+	if !ok {
+		return 1, true
+	}
+	count := 0
+	rem := []byte(arr)
+	if len(rem) < 5 {
+		return 0, true
+	}
+	rem = rem[4 : len(rem)-1]
+	for len(rem) > 0 {
+		_, _, _, nextRem, ok := readBSONElementFast(rem)
+		if !ok {
+			return max(count, 1), true
+		}
+		count++
+		rem = nextRem
+	}
+	return count, true
+}
+
+func bsonCountDescendantValues(v bson.RawValue, rest string) (int, bool) {
+	if doc, ok := v.DocumentOK(); ok {
+		return bsonCountPathValues(doc, rest)
+	}
+	if v.Type != bson.TypeArray {
+		return 0, false
+	}
+	arr, ok := v.ArrayOK()
+	if !ok {
+		return 0, true
+	}
+	rem := []byte(arr)
+	if len(rem) < 5 {
+		return 0, true
+	}
+	rem = rem[4 : len(rem)-1]
+	total := 0
+	for len(rem) > 0 {
+		elemType, _, valBytes, nextRem, ok := readBSONElementFast(rem)
+		if !ok {
+			return max(total, 1), true
+		}
+		c, _ := bsonCountDescendantValues(bson.RawValue{Type: bson.Type(elemType), Value: valBytes}, rest)
+		total += c
+		rem = nextRem
+	}
+	return total, true
 }
 
 // nativeTemplateV1MultiKeyBounds computes conservative, allocation-free upper

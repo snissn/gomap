@@ -146,6 +146,32 @@ func parseNormalizedDecimal(s string) (normalizedDecimal, bool) {
 	return normalizedDecimal{sign: sign, digits: string(digits), exp: sciExp}, true
 }
 
+func compareNormalizedDecimals(da, db normalizedDecimal) int {
+	if da.sign != db.sign {
+		if da.sign < db.sign {
+			return -1
+		}
+		return 1
+	}
+	if da.sign == 0 {
+		return 0
+	}
+	cmp := 0
+	if da.exp < db.exp {
+		cmp = -1
+	} else if da.exp > db.exp {
+		cmp = 1
+	} else if da.digits < db.digits {
+		cmp = -1
+	} else if da.digits > db.digits {
+		cmp = 1
+	}
+	if da.sign < 0 {
+		cmp = -cmp
+	}
+	return cmp
+}
+
 func coveringNumericDecimal(v CoveringIndexValue) (normalizedDecimal, bool) {
 	if v.IsTime || v.IsBSONTimestamp || v.IsObjectID {
 		return normalizedDecimal{}, false
@@ -426,7 +452,7 @@ func appendAnyIndexKeyComponentV2(dst []byte, value any, found bool) ([]byte, []
 		if uint64(v) <= math.MaxInt64 {
 			return appendInt64IndexKeyComponentV2(dst, int64(v))
 		}
-		return appendFloat64IndexKeyComponentV2(dst, float64(v))
+		return appendUint64IndexKeyComponentV2(dst, uint64(v))
 	case uint8:
 		return appendInt64IndexKeyComponentV2(dst, int64(v))
 	case uint16:
@@ -437,7 +463,7 @@ func appendAnyIndexKeyComponentV2(dst []byte, value any, found bool) ([]byte, []
 		if v <= math.MaxInt64 {
 			return appendInt64IndexKeyComponentV2(dst, int64(v))
 		}
-		return appendFloat64IndexKeyComponentV2(dst, float64(v))
+		return appendUint64IndexKeyComponentV2(dst, v)
 	case float32:
 		return appendFloat64IndexKeyComponentV2(dst, float64(v))
 	case float64:
@@ -476,6 +502,17 @@ func appendInt64IndexKeyComponentV2(dst []byte, v int64) ([]byte, []byte, error)
 	dst = append(dst, bsonIndexKeyComponentV2AscendingMarker, bsonIndexKeyTagNumberV2)
 	var err error
 	dst, err = appendBSONIndexIntegerV2(dst, v)
+	if err != nil {
+		return dst[:start], nil, err
+	}
+	return dst, dst[start:len(dst):len(dst)], nil
+}
+
+func appendUint64IndexKeyComponentV2(dst []byte, v uint64) ([]byte, []byte, error) {
+	start := len(dst)
+	dst = append(dst, bsonIndexKeyComponentV2AscendingMarker, bsonIndexKeyTagNumberV2)
+	var err error
+	dst, err = appendBSONIndexUintV2(dst, v, false, 0)
 	if err != nil {
 		return dst[:start], nil, err
 	}
@@ -973,8 +1010,9 @@ func parseCanonicalDecimalInt64(s string) (int64, bool) {
 	if len(mantissa) == 0 {
 		return 0, false
 	}
-	var digits [32]byte
+	var digits [20]byte
 	nDigits := 0
+	pendingZeros := 0
 	dotSeen := false
 	fracDigits := 0
 	for i := 0; i < len(mantissa); i++ {
@@ -992,11 +1030,19 @@ func parseCanonicalDecimalInt64(s string) (int64, bool) {
 		if dotSeen {
 			fracDigits++
 		}
-		if nDigits == 0 && ch == '0' {
+		if ch == '0' {
+			if nDigits > 0 {
+				pendingZeros++
+			}
 			continue
 		}
-		if nDigits >= len(digits) {
+		if nDigits+pendingZeros+1 > 19 {
 			return 0, false
+		}
+		for pendingZeros > 0 {
+			digits[nDigits] = '0'
+			nDigits++
+			pendingZeros--
 		}
 		digits[nDigits] = ch
 		nDigits++
@@ -1004,14 +1050,14 @@ func parseCanonicalDecimalInt64(s string) (int64, bool) {
 	if nDigits == 0 {
 		return 0, true
 	}
+	if exp > math.MaxInt-pendingZeros {
+		return 0, false
+	}
+	exp += pendingZeros
 	if exp < math.MinInt+fracDigits {
 		return 0, false
 	}
 	exp -= fracDigits
-	for exp < 0 && nDigits > 0 && digits[nDigits-1] == '0' {
-		nDigits--
-		exp++
-	}
 	if exp < 0 || nDigits > 19 || exp > 19-nDigits {
 		return 0, false
 	}

@@ -54,7 +54,7 @@ func (c *IndexPartialCondition) UnmarshalJSON(data []byte) error {
 	c.Op = raw.Op
 	if raw.Value != nil {
 		if n, ok := raw.Value.(json.Number); ok {
-			if i, err := n.Int64(); err == nil {
+			if i, ok := parseCanonicalDecimalInt64(n.String()); ok {
 				c.Value = i
 			} else if f, err := n.Float64(); err == nil {
 				c.Value = f
@@ -71,7 +71,7 @@ func (c *IndexPartialCondition) UnmarshalJSON(data []byte) error {
 		c.Values = make([]any, len(raw.Values))
 		for i, v := range raw.Values {
 			if n, ok := v.(json.Number); ok {
-				if iv, err := n.Int64(); err == nil {
+				if iv, ok := parseCanonicalDecimalInt64(n.String()); ok {
 					c.Values[i] = iv
 				} else if fv, err := n.Float64(); err == nil {
 					c.Values[i] = fv
@@ -238,9 +238,9 @@ func normalizePartialFilterScalar(v any) (any, error) {
 		if math.IsNaN(x) || math.IsInf(x, 0) {
 			return nil, errors.New("non-finite float value is unsupported")
 		}
-		// Normalize exact integral float64 (e.g. from JSON unmarshaling) to int64
-		// so persisted metadata round-trips deterministically.
-		if math.Trunc(x) == x && x >= -9007199254740992 && x <= 9007199254740992 {
+		// Normalize finite integral float64 in [-2^63, 2^63) to int64 so
+		// persisted metadata round-trips exact integer values deterministically.
+		if math.Trunc(x) == x && x >= -9223372036854775808.0 && x < 9223372036854775808.0 {
 			return int64(x), nil
 		}
 		return x, nil

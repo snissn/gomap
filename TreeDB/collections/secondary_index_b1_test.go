@@ -4,7 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io/fs"
 	"math"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -1619,7 +1622,12 @@ func TestPartialAndTTLIndexesSurviveWALReplayWithoutCheckpoint(t *testing.T) {
 		},
 	}
 
-	db, err := backenddb.Open(backenddb.Options{Dir: dir})
+	db, err := backenddb.Open(backenddb.Options{
+		Dir:                    dir,
+		CommandWAL:             true,
+		Durability:             backenddb.DurabilityDurable,
+		DisableBackgroundPrune: true,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1637,6 +1645,10 @@ func TestPartialAndTTLIndexesSurviveWALReplayWithoutCheckpoint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := db.Checkpoint(); err != nil {
+		t.Fatalf("initial Checkpoint: %v", err)
+	}
+	checkpointedLSN := db.State().AppliedCommandLSN
 
 	// Insert expired (with fractional unix seconds) + fresh docs WITHOUT Checkpoint().
 	expiredFrac := float64(now.Add(-60*time.Second).Unix()) - 0.5
@@ -1657,18 +1669,27 @@ func TestPartialAndTTLIndexesSurviveWALReplayWithoutCheckpoint(t *testing.T) {
 	if err != nil || st.DocsDeleted != 1 {
 		t.Fatalf("PurgeExpiredTTL st=%+v err=%v want 1", st, err)
 	}
-
-	// Close without Checkpoint() and reopen to exercise WAL replay.
-	if err := mgr.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Close(); err != nil {
-		t.Fatal(err)
+	if nextLSN := db.CommandWALNextLSN(); nextLSN <= checkpointedLSN+1 {
+		t.Fatalf("expected uncheckpointed CommandWAL records above LSN %d, got next=%d", checkpointedLSN, nextLSN)
 	}
 
-	db, err = backenddb.Open(backenddb.Options{Dir: dir})
+	// Copy the live DB directory (including uncheckpointed CommandWAL) BEFORE clean Close()
+	// to simulate a crash without Checkpoint/clean-close flush, then reopen the copy.
+	crashDir := t.TempDir()
+	if err := b1CopyDir(dir, crashDir); err != nil {
+		t.Fatalf("copy live dir for crash replay: %v", err)
+	}
+	_ = mgr.Close()
+	_ = db.Close()
+
+	db, err = backenddb.Open(backenddb.Options{
+		Dir:                    crashDir,
+		CommandWAL:             true,
+		Durability:             backenddb.DurabilityDurable,
+		DisableBackgroundPrune: true,
+	})
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("reopen crashDir: %v", err)
 	}
 	defer func() { _ = db.Close() }()
 	mgr = NewCollectionManager(db)
@@ -2202,5 +2223,94 @@ func TestNativeTemplateV1CompoundMultiKeyCapacityBound(t *testing.T) {
 	minActual := len(nums) * len(fixedStr)
 	if capBound < minActual {
 		t.Fatalf("nativeJSONDocumentEncodedCapacity=%d < actual compound multikey state size >= %d", capBound, minActual)
+	}
+}
+
+func b1CopyDir(src, dst string) error {
+	return filepath.WalkDir(src, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(src, path)
+		if err != nil {
+			return err
+		}
+		if d.Name() == "LOCK" || strings.HasSuffix(d.Name(), ".lock") {
+			return nil
+		}
+		target := filepath.Join(dst, rel)
+		if d.IsDir() {
+			return os.MkdirAll(target, 0o755)
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(target, data, 0o644)
+	})
+}
+
+func TestCodeRabbitRound2Regressions(t *testing.T) {
+	u1 := uint64(math.MaxInt64) + 1
+	u2 := uint64(math.MaxInt64) + 2
+	_, k1, err := appendAnyIndexKeyComponentV2(nil, u1, true)
+	if err != nil {
+		t.Fatalf("encode u1: %v", err)
+	}
+	_, k2, err := appendAnyIndexKeyComponentV2(nil, u2, true)
+	if err != nil {
+		t.Fatalf("encode u2: %v", err)
+	}
+	if bytes.Compare(k1, k2) >= 0 {
+		t.Fatalf("expected u1 < u2 in v2 key order")
+	}
+
+	if v, ok := parseCanonicalDecimalInt64("9007199254740993.000000000000000000"); !ok || v != 9007199254740993 {
+		t.Fatalf("parseCanonicalDecimalInt64 trailing zeros=(%d,%v) want (9007199254740993,true)", v, ok)
+	}
+	if _, ok := parseCanonicalDecimalInt64("1.50"); ok {
+		t.Fatal("parseCanonicalDecimalInt64(1.50) unexpectedly succeeded")
+	}
+
+	var cond IndexPartialCondition
+	if err := json.Unmarshal([]byte(`{"field":"n","op":"in","values":[9007199254740993e0,9007199254740993.0]}`), &cond); err != nil {
+		t.Fatalf("UnmarshalJSON: %v", err)
+	}
+	for i, v := range cond.Values {
+		iv, ok := v.(int64)
+		if !ok || iv != 9007199254740993 {
+			t.Fatalf("Values[%d]=%T(%v) want int64(9007199254740993)", i, v, v)
+		}
+	}
+
+	normVal, err := normalizePartialFilterScalar(float64(1000000000000000128))
+	if err != nil {
+		t.Fatalf("normalizePartialFilterScalar: %v", err)
+	}
+	if iv, ok := normVal.(int64); !ok || iv != 1000000000000000128 {
+		t.Fatalf("normVal=%T(%v) want int64(1000000000000000128)", normVal, normVal)
+	}
+
+	cutoff := time.Unix(1700000000, 0).UTC()
+	dAfter, _ := bson.ParseDecimal128("1700000000.000000100")
+	dExact, _ := bson.ParseDecimal128("1700000000.000000000")
+	if ttlCoveringValueExpiredAtCutoff(CoveringIndexValue{Kind: ProjectedScalarFloat64, IsDecimal: true, Decimal: dAfter.String()}, cutoff) {
+		t.Fatal("Decimal128 1700000000.000000100 erroneously expired at cutoff 1700000000")
+	}
+	if !ttlCoveringValueExpiredAtCutoff(CoveringIndexValue{Kind: ProjectedScalarFloat64, IsDecimal: true, Decimal: dExact.String()}, cutoff) {
+		t.Fatal("Decimal128 1700000000.000000000 did not expire at cutoff 1700000000")
+	}
+
+	tDbl, bDbl, _ := bson.MarshalValue(float64(100000000000.0))
+	tInt, bInt, _ := bson.MarshalValue(int64(100000000000))
+	if bsonRawValueTTLExpiredAtCutoff(bson.RawValue{Type: tDbl, Value: bDbl}, cutoff) {
+		t.Fatal("BSON double 100000000000.0 erroneously expired")
+	}
+	if !bsonRawValueTTLExpiredAtCutoff(bson.RawValue{Type: tInt, Value: bInt}, cutoff) {
+		t.Fatal("BSON int64 100000000000 did not expire")
+	}
+
+	if _, ok := ttlCutoffTime(time.Unix(-10, 0).UTC(), math.MaxInt64); ok {
+		t.Fatal("expected ttlCutoffTime underflow to return ok=false")
 	}
 }

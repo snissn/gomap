@@ -115,7 +115,10 @@ func (c *Collection) PurgeExpiredTTL(ctx context.Context, now time.Time, maxDele
 			return stats, err
 		}
 		stats.IndexesScanned++
-		cutoff := ttlCutoffTime(now, *idx.ExpireAfterSeconds)
+		cutoff, cutoffOK := ttlCutoffTime(now, *idx.ExpireAfterSeconds)
+		if !cutoffOK {
+			continue
+		}
 		ranges, err := ttlIndexScanRanges(idx, cutoff)
 		if err != nil {
 			return stats, err
@@ -130,8 +133,7 @@ func (c *Collection) PurgeExpiredTTL(ctx context.Context, now time.Time, maxDele
 				if err != nil || len(vals) == 0 {
 					return true, err
 				}
-				ts, ok := ParseTTLTimestamp(vals[0])
-				if !ok || ts.After(cutoff) {
+				if !ttlCoveringValueExpiredAtCutoff(vals[0], cutoff) {
 					return true, nil
 				}
 				if _, dup := seen[string(docID)]; dup {
@@ -347,6 +349,78 @@ func compileTTLIndexRuntimes(meta CollectionMeta) ([]IndexDefinition, []indexRun
 	return ttlIndexes, runtimes, nil
 }
 
+func ttlCutoffDecimal(cutoff time.Time) normalizedDecimal {
+	sec := cutoff.Unix()
+	nsec := cutoff.Nanosecond()
+	var s string
+	if sec < 0 && nsec > 0 {
+		s = fmt.Sprintf("-%d.%09d", -(sec + 1), 1_000_000_000-nsec)
+	} else if nsec == 0 {
+		s = fmt.Sprintf("%d", sec)
+	} else {
+		s = fmt.Sprintf("%d.%09d", sec, nsec)
+	}
+	d, _ := parseNormalizedDecimal(s)
+	return d
+}
+
+func ttlCoveringValueExpiredAtCutoff(v CoveringIndexValue, cutoff time.Time) bool {
+	if v.IsDecimal && v.Decimal != "" {
+		d, ok := parseNormalizedDecimal(v.Decimal)
+		if !ok {
+			return false
+		}
+		return compareNormalizedDecimals(d, ttlCutoffDecimal(cutoff)) <= 0
+	}
+	ts, ok := ParseTTLTimestamp(v)
+	return ok && !ts.After(cutoff)
+}
+
+func bsonRawValueTTLExpiredAtCutoff(v bson.RawValue, cutoff time.Time) bool {
+	switch v.Type {
+	case bson.TypeDateTime:
+		dt, ok := v.DateTimeOK()
+		return ok && !time.UnixMilli(dt).UTC().After(cutoff)
+	case bson.TypeTimestamp:
+		tSec, _, ok := v.TimestampOK()
+		return ok && !time.Unix(int64(tSec), 0).UTC().After(cutoff)
+	case bson.TypeInt32:
+		i, ok := v.Int32OK()
+		if !ok {
+			return false
+		}
+		return ttlCoveringValueExpiredAtCutoff(CoveringIndexValue{Kind: ProjectedScalarInt64, Int64: int64(i)}, cutoff)
+	case bson.TypeInt64:
+		i, ok := v.Int64OK()
+		if !ok {
+			return false
+		}
+		return ttlCoveringValueExpiredAtCutoff(CoveringIndexValue{Kind: ProjectedScalarInt64, Int64: i}, cutoff)
+	case bson.TypeDouble:
+		f, ok := v.DoubleOK()
+		if !ok || math.IsNaN(f) || math.IsInf(f, 0) {
+			return false
+		}
+		d, ok := parseNormalizedDecimal(fmt.Sprintf("%.17g", f))
+		return ok && compareNormalizedDecimals(d, ttlCutoffDecimal(cutoff)) <= 0
+	case bson.TypeDecimal128:
+		d128, ok := v.Decimal128OK()
+		if !ok {
+			return false
+		}
+		d, ok := parseNormalizedDecimal(d128.String())
+		return ok && compareNormalizedDecimals(d, ttlCutoffDecimal(cutoff)) <= 0
+	case bson.TypeString:
+		s, ok := v.StringValueOK()
+		if !ok {
+			return false
+		}
+		return ttlCoveringValueExpiredAtCutoff(CoveringIndexValue{Kind: ProjectedScalarString, String: s}, cutoff)
+	default:
+		return false
+	}
+}
+
 func isDocumentTTLExpired(
 	doc []byte,
 	ttlIndexes []IndexDefinition,
@@ -354,12 +428,47 @@ func isDocumentTTLExpired(
 	opts collectionOptions,
 	now time.Time,
 ) (bool, error) {
+	format := normalizedDocumentFormat(opts.documentFormat)
+	if format == DocumentFormatBSON {
+		raw := bson.Raw(doc)
+		for i, idx := range ttlIndexes {
+			cutoff, cutoffOK := ttlCutoffTime(now, *idx.ExpireAfterSeconds)
+			if !cutoffOK {
+				continue
+			}
+			rt := ttlRuntimes[i]
+			if rt.compiledPartial != nil {
+				matched, err := rt.compiledPartial.matchesBSON(raw)
+				if err != nil {
+					return false, err
+				}
+				if !matched {
+					continue
+				}
+			}
+			vals, found, _, err := bsonIndexValuesForPath(raw, rt.path)
+			if err != nil {
+				return false, err
+			}
+			if !found || len(vals) == 0 {
+				continue
+			}
+			if bsonRawValueTTLExpiredAtCutoff(vals[0], cutoff) {
+				return true, nil
+			}
+		}
+		return false, nil
+	}
+
 	state, err := orderedIndexStateForDocument(doc, ttlRuntimes, opts)
 	if err != nil {
 		return false, err
 	}
 	for i, idx := range ttlIndexes {
-		cutoff := ttlCutoffTime(now, *idx.ExpireAfterSeconds)
+		cutoff, cutoffOK := ttlCutoffTime(now, *idx.ExpireAfterSeconds)
+		if !cutoffOK {
+			continue
+		}
 		for _, encodedComp := range state.valuesAt(i) {
 			var val CoveringIndexValue
 			if idx.ValueType == IndexValueBSONOrderedV2 {
@@ -370,7 +479,7 @@ func isDocumentTTLExpired(
 			if err != nil {
 				return false, err
 			}
-			if ts, ok := ParseTTLTimestamp(val); ok && !ts.After(cutoff) {
+			if ttlCoveringValueExpiredAtCutoff(val, cutoff) {
 				return true, nil
 			}
 		}
@@ -408,7 +517,8 @@ func ttlIndexScanRanges(idx IndexDefinition, cutoff time.Time) ([]rawKeyRange, e
 		}
 		return out, nil
 	case IndexValueDouble:
-		secEnd, err := encodeIndexScalar(IndexValueDouble, float64(cutoff.UnixNano())/1e9)
+		bound := math.Nextafter(float64(cutoff.Unix())+float64(cutoff.Nanosecond())/1e9, math.Inf(1))
+		secEnd, err := encodeIndexScalar(IndexValueDouble, bound)
 		if err != nil {
 			return nil, err
 		}
@@ -473,20 +583,21 @@ func ttlIndexScanRanges(idx IndexDefinition, cutoff time.Time) ([]rawKeyRange, e
 }
 
 // ttlCutoffTime computes (now - expireAfterSeconds) without overflowing time.Duration.
-func ttlCutoffTime(now time.Time, expireAfterSeconds int64) time.Time {
+// Returns (zero, false) when (now.Unix() - expireAfterSeconds) underflows int64,
+// meaning no timestamp can qualify as expired.
+func ttlCutoffTime(now time.Time, expireAfterSeconds int64) (time.Time, bool) {
 	const maxDurSeconds = int64(math.MaxInt64 / int64(time.Second))
 	if expireAfterSeconds <= 0 {
-		return now.UTC()
+		return now.UTC(), true
 	}
 	if expireAfterSeconds < maxDurSeconds {
-		return now.Add(-time.Duration(expireAfterSeconds) * time.Second).UTC()
+		return now.Add(-time.Duration(expireAfterSeconds) * time.Second).UTC(), true
 	}
 	nowSec := now.Unix()
-	// Clamp on int64 subtraction underflow.
 	if nowSec < math.MinInt64+expireAfterSeconds {
-		return time.Unix(math.MinInt64/2, 0).UTC()
+		return time.Time{}, false
 	}
-	return time.Unix(nowSec-expireAfterSeconds, int64(now.Nanosecond())).UTC()
+	return time.Unix(nowSec-expireAfterSeconds, int64(now.Nanosecond())).UTC(), true
 }
 
 // StartTTLSweeper starts a background goroutine on CollectionManager that
