@@ -267,6 +267,7 @@ func (c *Collection) closeCollectionQueryReadyGenerationCache() error {
 	if cache != nil {
 		err = cache.Close()
 	}
+	err = errors.Join(err, c.closeQueryReadyAutoCache())
 	if c.manager != nil && (entry == nil || cache != nil) && !c.hasDirtyNativeVectorIndex() && !c.hasCollectionVectorIndexPreparedSearchCacheEntries() && !c.hasCollectionTypedColumnOneShotCacheEntries() && !c.hasCollectionQueryReadyGenerationCache() {
 		c.manager.unregisterCollectionHandle(c)
 	}

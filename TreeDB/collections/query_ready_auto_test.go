@@ -1,0 +1,373 @@
+package collections
+
+import (
+	"context"
+	"fmt"
+	"runtime"
+	"testing"
+
+	backenddb "github.com/snissn/gomap/TreeDB/db"
+	"github.com/snissn/gomap/TreeDB/internal/typedcolumn"
+)
+
+func queryReadyAutoAllSixCases() []struct {
+	name string
+	req  ColumnPhysicalQueryRequest
+} {
+	commitCreate := []ColumnPhysicalQueryPredicate{{Column: "kind", Value: "commit"}, {Column: "operation", Value: "create"}}
+	postCreate := append(append([]ColumnPhysicalQueryPredicate(nil), commitCreate...), ColumnPhysicalQueryPredicate{Column: "collection", Value: "app.bsky.feed.post"})
+	feedCreate := append(append([]ColumnPhysicalQueryPredicate(nil), commitCreate...), ColumnPhysicalQueryPredicate{Column: "collection", Kind: ColumnPhysicalQueryPredicateInList, Values: []string{"app.bsky.feed.post", "app.bsky.feed.repost", "app.bsky.feed.like"}})
+	return []struct {
+		name string
+		req  ColumnPhysicalQueryRequest
+	}{
+		{"q1", ColumnPhysicalQueryRequest{Kind: ColumnPhysicalQueryGroupCount, GroupColumn: "collection"}},
+		{"q2", ColumnPhysicalQueryRequest{Kind: ColumnPhysicalQueryGroupCountAndDistinct, GroupColumn: "collection", DistinctColumn: "did", Predicates: commitCreate}},
+		{"q3", ColumnPhysicalQueryRequest{Kind: ColumnPhysicalQueryGroupHourCount, GroupColumn: "collection", ValueColumn: "time_us", Predicates: feedCreate}},
+		{"q4a", ColumnPhysicalQueryRequest{Kind: ColumnPhysicalQueryGroupMinInt64, GroupColumn: "did", ValueColumn: "time_us", Predicates: postCreate}},
+		{"q5", ColumnPhysicalQueryRequest{Kind: ColumnPhysicalQueryGroupInt64Span, GroupColumn: "did", ValueColumn: "time_us", Predicates: postCreate}},
+		{"sum_time_second_of_day_square", ColumnPhysicalQueryRequest{Kind: ColumnPhysicalQuerySumSecondOfDaySquare, ValueColumn: "time_us"}},
+	}
+}
+
+func assertQueryReadyAutoParityAllSix(t *testing.T, col *Collection, expectedCount int) []ColumnPhysicalQueryDiagnostics {
+	t.Helper()
+	scanned := scanColumnPhysicalJSONBenchParityEventsP0(t, col, expectedCount)
+	cases := queryReadyAutoAllSixCases()
+	diags := make([]ColumnPhysicalQueryDiagnostics, 0, len(cases))
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := col.RunColumnAnalyticalQuery(context.Background(), tc.req)
+			if err != nil {
+				t.Fatalf("RunColumnAnalyticalQuery(%s): %v", tc.name, err)
+			}
+			wantHash := columnPhysicalJSONBenchHashLinesP0(columnPhysicalJSONBenchReferenceLinesP0(tc.name, scanned))
+			gotHash := columnPhysicalJSONBenchHashLinesP0(columnPhysicalJSONBenchPhysicalLinesP0(tc.name, res.Groups))
+			if gotHash != wantHash {
+				t.Fatalf("hash=%016x want=%016x groups=%+v", gotHash, wantHash, res.Groups)
+			}
+			diags = append(diags, res.Diagnostics)
+		})
+	}
+	return diags
+}
+
+func TestPrepareQueryReadyColumnGenerationDefaultWorkersByBudget(t *testing.T) {
+	wantParallel := min(runtime.GOMAXPROCS(0), 4)
+	if wantParallel < 1 {
+		wantParallel = 1
+	}
+	if got := defaultQueryReadyColumnPreparationWorkerCount(256 << 20); got != wantParallel {
+		t.Fatalf("default workers at 256MiB=%d want %d", got, wantParallel)
+	}
+	if got := defaultQueryReadyColumnPreparationWorkerCount(1 << 30); got != wantParallel {
+		t.Fatalf("default workers at 1GiB=%d want %d", got, wantParallel)
+	}
+	if got := defaultQueryReadyColumnPreparationWorkerCount((256 << 20) - 1); got != 1 {
+		t.Fatalf("default workers below 256MiB=%d want 1", got)
+	}
+	if got := defaultQueryReadyColumnPreparationWorkerCount(64 << 20); got != 1 {
+		t.Fatalf("default workers at 64MiB=%d want 1", got)
+	}
+
+	if !typedcolumn.QueryReadyGenerationFileOpenSupported() {
+		t.Skip("query-ready generation file open requires read-only mmap support")
+	}
+	batches := make([][]columnPhysicalJSONBenchParityEventP0, 4)
+	for b := range batches {
+		batch := make([]columnPhysicalJSONBenchParityEventP0, 64)
+		for i := range batch {
+			idx := b*64 + i
+			batch[i] = columnPhysicalJSONBenchParityEventP0{
+				ID:         fmt.Sprintf("dw%05d", idx),
+				TimeUS:     1_700_000_000_000_000 + int64(idx*1000),
+				Kind:       "commit",
+				Operation:  "create",
+				Collection: fmt.Sprintf("app.bsky.feed.%d", idx%3),
+				Did:        fmt.Sprintf("did:plc:%02d", idx%8),
+			}
+		}
+		batches[b] = batch
+	}
+	_, col, closeFn, _ := openColumnPhysicalJSONBenchTypedColumnPartBatches1947(t, batches)
+	defer closeFn()
+
+	preparedDefault, err := col.PrepareQueryReadyColumnGeneration(context.Background(), QueryReadyColumnPreparationOptions{})
+	if err != nil {
+		t.Fatalf("PrepareQueryReadyColumnGeneration(default): %v", err)
+	}
+	if got := preparedDefault.Stats().WorkerLimit; got != wantParallel {
+		_ = preparedDefault.Close()
+		t.Fatalf("default options WorkerLimit=%d want %d", got, wantParallel)
+	}
+	if err := preparedDefault.Close(); err != nil {
+		t.Fatalf("close default prepared: %v", err)
+	}
+
+	preparedTight, err := col.PrepareQueryReadyColumnGeneration(context.Background(), QueryReadyColumnPreparationOptions{
+		MaxInFlightBytes: 64 << 20,
+	})
+	if err != nil {
+		t.Fatalf("PrepareQueryReadyColumnGeneration(tight): %v", err)
+	}
+	if got := preparedTight.Stats().WorkerLimit; got != 1 {
+		_ = preparedTight.Close()
+		t.Fatalf("tight budget WorkerLimit=%d want 1", got)
+	}
+	if err := preparedTight.Close(); err != nil {
+		t.Fatalf("close tight prepared: %v", err)
+	}
+}
+
+func TestRunColumnAnalyticalQueryInsertOnlyAllSixShapes(t *testing.T) {
+	if !typedcolumn.QueryReadyGenerationFileOpenSupported() {
+		t.Skip("query-ready generation file open requires read-only mmap support")
+	}
+	events := columnPhysicalJSONBenchParityEventsP0()
+	_, col, closeFn, _ := openColumnPhysicalJSONBenchTypedColumnPartFixture1947(t, events)
+	defer closeFn()
+
+	diags := assertQueryReadyAutoParityAllSix(t, col, len(events))
+	for i, d := range diags {
+		if d.StorageSource != ColumnPhysicalQueryStorageSourceQueryReadyBaseDelta || d.QueryReadyEncodedExecutions != 1 || d.DocumentMaterializations != 0 {
+			t.Fatalf("case[%d] diag=%+v want encoded query-ready execution", i, d)
+		}
+	}
+	files, _, err := col.EnsureQueryReadyColumnGeneration(context.Background(), QueryReadyColumnPreparationOptions{})
+	if err != nil {
+		t.Fatalf("EnsureQueryReadyColumnGeneration(cached): %v", err)
+	}
+	if len(files.Deltas) != 0 {
+		t.Fatalf("insert-only cached deltas=%d want 0", len(files.Deltas))
+	}
+}
+
+func TestRunColumnAnalyticalQueryPostBaseIncrementalInsert(t *testing.T) {
+	if !typedcolumn.QueryReadyGenerationFileOpenSupported() {
+		t.Skip("query-ready generation file open requires read-only mmap support")
+	}
+	events := columnPhysicalJSONBenchParityEventsP0()
+	mid := len(events) / 2
+	_, col, closeFn, _ := openColumnPhysicalJSONBenchTypedColumnPartBatches1947(t, [][]columnPhysicalJSONBenchParityEventP0{events[:mid]})
+	defer closeFn()
+
+	// Warm initial base.
+	baseFiles, _, err := col.EnsureQueryReadyColumnGeneration(context.Background(), QueryReadyColumnPreparationOptions{})
+	if err != nil {
+		t.Fatalf("EnsureQueryReadyColumnGeneration(base): %v", err)
+	}
+	if len(baseFiles.Deltas) != 0 {
+		t.Fatalf("initial base deltas=%d want 0", len(baseFiles.Deltas))
+	}
+
+	// Append post-base batch via InsertBatch.
+	tail := events[mid:]
+	ids := make([][]byte, len(tail))
+	docs := make([][]byte, len(tail))
+	for i, ev := range tail {
+		ids[i] = []byte(ev.ID)
+		docs[i] = typedColumnEventDocument1953(ev)
+	}
+	if _, err := col.InsertBatch(ids, docs); err != nil {
+		t.Fatalf("post-base InsertBatch: %v", err)
+	}
+
+	deltaFiles, _, err := col.EnsureQueryReadyColumnGeneration(context.Background(), QueryReadyColumnPreparationOptions{})
+	if err != nil {
+		t.Fatalf("EnsureQueryReadyColumnGeneration(post-base): %v", err)
+	}
+	if deltaFiles.Base.Generation != baseFiles.Base.Generation || len(deltaFiles.Deltas) != 1 {
+		t.Fatalf("expected incremental delta over cached base: baseGen=%d want %d deltas=%d want 1", deltaFiles.Base.Generation, baseFiles.Base.Generation, len(deltaFiles.Deltas))
+	}
+
+	diags := assertQueryReadyAutoParityAllSix(t, col, len(events))
+	for i, d := range diags {
+		if d.StorageSource != ColumnPhysicalQueryStorageSourceQueryReadyBaseDelta || d.QueryReadyDeltaParts == 0 {
+			t.Fatalf("case[%d] diag=%+v want query-ready base+delta execution", i, d)
+		}
+	}
+
+	// Exceed MaxVisibleGenerations (default 4 => max 3 deltas) to verify automatic full QRBG rebuild.
+	total := len(events)
+	for extra := 0; extra < 4; extra++ {
+		ev := columnPhysicalJSONBenchParityEventP0{
+			ID:         fmt.Sprintf("extra-%02d", extra),
+			TimeUS:     1_700_000_000_000_000 + int64((extra+1)*3_600_000_000),
+			Kind:       "commit",
+			Operation:  "create",
+			Collection: "app.bsky.feed.post",
+			Did:        fmt.Sprintf("did:extra:%02d", extra),
+		}
+		if _, err := col.InsertBatch([][]byte{[]byte(ev.ID)}, [][]byte{typedColumnEventDocument1953(ev)}); err != nil {
+			t.Fatalf("extra InsertBatch[%d]: %v", extra, err)
+		}
+		total++
+		if _, _, err := col.EnsureQueryReadyColumnGeneration(context.Background(), QueryReadyColumnPreparationOptions{}); err != nil {
+			t.Fatalf("EnsureQueryReadyColumnGeneration(extra=%d): %v", extra, err)
+		}
+	}
+	assertQueryReadyAutoParityAllSix(t, col, total)
+}
+
+func TestRunColumnAnalyticalQueryUpdateAndDeleteWithReopen(t *testing.T) {
+	if !typedcolumn.QueryReadyGenerationFileOpenSupported() {
+		t.Skip("query-ready generation file open requires read-only mmap support")
+	}
+	events := columnPhysicalJSONBenchParityEventsP0()
+	mid := len(events) / 2
+	dir, _, col, closeFn := openTypedColumnLatestVisibleFixture1953(t, nil, [][]columnPhysicalJSONBenchParityEventP0{
+		events[:mid],
+		events[mid:],
+	})
+	closed := false
+	defer func() {
+		if !closed {
+			closeFn()
+		}
+	}()
+
+	// Warm insert-only base first.
+	if _, _, err := col.EnsureQueryReadyColumnGeneration(context.Background(), QueryReadyColumnPreparationOptions{}); err != nil {
+		t.Fatalf("EnsureQueryReadyColumnGeneration(initial): %v", err)
+	}
+
+	// Perform Update + Delete mutations.
+	updated := events[0]
+	updated.TimeUS += 7_200_000_000
+	updated.Collection = "app.bsky.feed.repost"
+	updated.Did = "did:updated:0"
+	updateTypedColumnEvent1953(t, col, updated)
+	deleteTypedColumnEvent1953(t, col, events[1].ID)
+	deleteTypedColumnEvent1953(t, col, events[mid].ID)
+
+	expectedLive := len(events) - 2
+	diags := assertQueryReadyAutoParityAllSix(t, col, expectedLive)
+	for i, d := range diags {
+		if d.StorageSource != ColumnPhysicalQueryStorageSourceQueryReadyBaseDelta || d.QueryReadyEncodedExecutions != 1 {
+			t.Fatalf("post-mutation case[%d] diag=%+v want encoded query-ready base+delta execution", i, d)
+		}
+	}
+
+	// Verify AggregateMetadataName does not fail or return stale insert-only results after mutation.
+	reqWithMeta := ColumnPhysicalQueryRequest{
+		Kind:                  ColumnPhysicalQueryGroupCount,
+		GroupColumn:           "collection",
+		AggregateMetadataName: "stale_rollup",
+	}
+	resWithMeta, err := col.RunColumnAnalyticalQuery(context.Background(), reqWithMeta)
+	if err != nil {
+		t.Fatalf("RunColumnAnalyticalQuery(with AggregateMetadataName after mutation): %v", err)
+	}
+	scanned := scanColumnPhysicalJSONBenchParityEventsP0(t, col, expectedLive)
+	wantHash := columnPhysicalJSONBenchHashLinesP0(columnPhysicalJSONBenchReferenceLinesP0("q1", scanned))
+	gotHash := columnPhysicalJSONBenchHashLinesP0(columnPhysicalJSONBenchPhysicalLinesP0("q1", resWithMeta.Groups))
+	if gotHash != wantHash {
+		t.Fatalf("with AggregateMetadataName hash=%016x want=%016x", gotHash, wantHash)
+	}
+
+	// Close and reopen DB to verify post-reopen mutable query readiness durability!
+	closeFn()
+	closed = true
+	if queryReadyAutoHasEntryForTest(col) {
+		t.Fatal("auto query-ready cache entry leaked after CollectionManager.Close()")
+	}
+
+	reopenedDB, err := backenddb.Open(backenddb.Options{Dir: dir, DisableBackgroundPrune: true})
+	if err != nil {
+		t.Fatalf("reopen DB: %v", err)
+	}
+	defer func() { _ = reopenedDB.Close() }()
+	reopenedMgr := NewCollectionManager(reopenedDB)
+	defer func() { _ = reopenedMgr.Close() }()
+	reopenedCol, err := reopenedMgr.OpenCollection("events")
+	if err != nil {
+		t.Fatalf("reopen collection: %v", err)
+	}
+
+	reopenDiags := assertQueryReadyAutoParityAllSix(t, reopenedCol, expectedLive)
+	for i, d := range reopenDiags {
+		if d.StorageSource != ColumnPhysicalQueryStorageSourceQueryReadyBaseDelta || d.QueryReadyEncodedExecutions != 1 {
+			t.Fatalf("reopened post-mutation case[%d] diag=%+v want encoded query-ready base+delta execution", i, d)
+		}
+	}
+}
+
+func TestRunColumnAnalyticalQueryFullPayloadFallback(t *testing.T) {
+	dir := t.TempDir()
+	d, err := backenddb.Open(backenddb.Options{Dir: dir, DisableBackgroundPrune: true})
+	if err != nil {
+		t.Fatalf("open DB: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+	mgr := NewCollectionManager(d)
+	defer func() { _ = mgr.Close() }()
+	// Plain row-backed collection with no typed-column parts exercises parallel row fallback.
+	if _, err := mgr.CreateCollection(&CollectionMeta{Name: "rows_only"}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("rows_only")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	events := columnPhysicalJSONBenchParityEventsP0()
+	ids := make([][]byte, len(events))
+	docs := make([][]byte, len(events))
+	for i, ev := range events {
+		ids[i] = []byte(ev.ID)
+		docs[i] = typedColumnEventDocument1953(ev)
+	}
+	if _, err := col.InsertBatch(ids, docs); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+	updated := events[0]
+	updated.TimeUS += 3_600_000_000
+	updated.Collection = "app.bsky.feed.like"
+	updateTypedColumnEvent1953(t, col, updated)
+	if err := col.Delete([]byte(events[1].ID)); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+
+	assertQueryReadyAutoParityAllSix(t, col, len(events)-1)
+}
+
+func BenchmarkPrepareQueryReadyColumnGenerationParallel(b *testing.B) {
+	if !typedcolumn.QueryReadyGenerationFileOpenSupported() {
+		b.Skip("query-ready generation file open requires read-only mmap support")
+	}
+	batches := make([][]columnPhysicalJSONBenchParityEventP0, 8)
+	for batchIdx := range batches {
+		batch := make([]columnPhysicalJSONBenchParityEventP0, 512)
+		for i := range batch {
+			idx := batchIdx*512 + i
+			batch[i] = columnPhysicalJSONBenchParityEventP0{
+				ID:         fmt.Sprintf("bench%06d", idx),
+				TimeUS:     1_700_000_000_000_000 + int64(idx*1000),
+				Kind:       "commit",
+				Operation:  "create",
+				Collection: fmt.Sprintf("app.bsky.feed.%d", idx%5),
+				Did:        fmt.Sprintf("did:plc:%04d", idx%64),
+			}
+		}
+		batches[batchIdx] = batch
+	}
+	_, col, closeFn, _ := openColumnPhysicalJSONBenchTypedColumnPartBatches1947(b, batches)
+	defer closeFn()
+
+	for _, workers := range []int{1, 4} {
+		b.Run(fmt.Sprintf("workers=%d", workers), func(b *testing.B) {
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				prepared, err := col.PrepareQueryReadyColumnGeneration(context.Background(), QueryReadyColumnPreparationOptions{
+					MaxWorkers:       workers,
+					MaxInFlightBytes: 1 << 30,
+				})
+				if err != nil {
+					b.Fatal(err)
+				}
+				if err := prepared.Close(); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
