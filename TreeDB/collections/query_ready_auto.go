@@ -189,6 +189,9 @@ func (c *Collection) ensureQueryReadyColumnGeneration(ctx context.Context, opts 
 	if !typedcolumn.QueryReadyGenerationFileOpenSupported() {
 		return QueryReadyColumnGenerationFiles{}, ColumnStoreCacheIdentity{}, QueryReadyColumnPreparationStats{}, nil, fmt.Errorf("%w: query-ready generation file open requires read-only mmap support", ErrColumnQueryPlanUnsupported)
 	}
+	if err := c.flushBufferedWrites(); err != nil {
+		return QueryReadyColumnGenerationFiles{}, ColumnStoreCacheIdentity{}, QueryReadyColumnPreparationStats{}, nil, err
+	}
 	autoWorkers := opts.MaxWorkers <= 0
 	if opts.MaxInFlightBytes == 0 {
 		opts.MaxInFlightBytes = defaultQueryReadyColumnPreparationInFlightBytes
@@ -847,6 +850,9 @@ func (c *Collection) RunColumnAnalyticalQuery(ctx context.Context, req ColumnPhy
 		return ColumnPhysicalQueryResult{}, errCollectionNil
 	}
 	if err := validateColumnPhysicalQueryRequest(req); err != nil {
+		return ColumnPhysicalQueryResult{}, err
+	}
+	if err := c.flushBufferedWrites(); err != nil {
 		return ColumnPhysicalQueryResult{}, err
 	}
 

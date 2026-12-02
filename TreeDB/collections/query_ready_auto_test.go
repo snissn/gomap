@@ -791,3 +791,65 @@ func TestRunColumnAnalyticalQueryRowFallbackEdgeCases(t *testing.T) {
 		t.Fatal("expected error for unsupported predicate kind")
 	}
 }
+
+func TestRunColumnAnalyticalQueryFlushesBufferedIndexedWrites(t *testing.T) {
+	if !typedcolumn.QueryReadyGenerationFileOpenSupported() {
+		t.Skip("query-ready generation file open requires read-only mmap support")
+	}
+	dir := t.TempDir()
+	if err := backenddb.SaveFormatConfig(dir, backenddb.FormatConfig{RequiredFeatures: []string{backenddb.RequiredFeatureCommandWALV1}}); err != nil {
+		t.Fatalf("SaveFormatConfig: %v", err)
+	}
+	d, err := backenddb.Open(backenddb.Options{Dir: dir, DisableBackgroundPrune: true})
+	if err != nil {
+		t.Fatalf("Open DB: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+	mgr := NewCollectionManager(d)
+	defer func() { _ = mgr.Close() }()
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name: "buffered_events",
+		Options: CollectionOptions{
+			BufferedIndexedWrites: true,
+			PrimaryLayout:         PrimaryLayoutRow,
+			ColumnSidecars: &ProjectedColumnSidecarsConfig{
+				Columns: []ColumnStoreColumn{
+					{Name: "collection", Path: "collection", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart},
+				},
+				ProfileSupport: ColumnStoreProfileDurableOnly,
+			},
+		},
+		Indexes: []IndexDefinition{{Name: "col_idx", Field: "collection", ValueType: IndexValueString}},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("buffered_events")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	req := ColumnPhysicalQueryRequest{Kind: ColumnPhysicalQueryGroupCount, GroupColumn: "collection"}
+	if _, err := col.InsertBatch([][]byte{[]byte("id-a")}, [][]byte{[]byte(`{"collection":"a"}`)}); err != nil {
+		t.Fatalf("InsertBatch(a): %v", err)
+	}
+	resA, err := col.RunColumnAnalyticalQuery(context.Background(), req)
+	if err != nil {
+		t.Fatalf("RunColumnAnalyticalQuery(a): %v", err)
+	}
+	wantA := []ColumnPhysicalQueryGroup{{Key: "a", Count: 1}}
+	if !reflect.DeepEqual(resA.Groups, wantA) {
+		t.Fatalf("after insert a: groups=%+v want %+v", resA.Groups, wantA)
+	}
+
+	if _, err := col.InsertBatch([][]byte{[]byte("id-b")}, [][]byte{[]byte(`{"collection":"b"}`)}); err != nil {
+		t.Fatalf("InsertBatch(b): %v", err)
+	}
+	resAB, err := col.RunColumnAnalyticalQuery(context.Background(), req)
+	if err != nil {
+		t.Fatalf("RunColumnAnalyticalQuery(a+b): %v", err)
+	}
+	wantAB := []ColumnPhysicalQueryGroup{{Key: "a", Count: 1}, {Key: "b", Count: 1}}
+	if !reflect.DeepEqual(resAB.Groups, wantAB) {
+		t.Fatalf("after insert b: groups=%+v want %+v", resAB.Groups, wantAB)
+	}
+}
