@@ -106,7 +106,62 @@ func (c *Collection) RunCoveringIndexQuery(ctx context.Context, req CoveringInde
 		return CoveringIndexQueryResult{}, errors.New("collections: covering index query limit cannot be negative")
 	}
 
-	meta := c.Meta()
+	if c.nativeJSON != nil {
+		return c.runNativeCoveringIndexQuery(ctx, req)
+	}
+	return c.runLegacyCoveringIndexQuery(ctx, req)
+}
+
+type coveringIndexVisitFn func(indexName string, start, end []byte, desc bool, visit func(key []byte) (bool, error)) error
+
+func (c *Collection) runNativeCoveringIndexQuery(ctx context.Context, req CoveringIndexQueryRequest) (res CoveringIndexQueryResult, resultErr error) {
+	r, err := c.nativeJSON.Capture(c.name)
+	if err != nil {
+		return res, err
+	}
+	defer func() { resultErr = errors.Join(resultErr, r.Close()) }()
+	r.mu.Lock()
+	if r.capture == nil || r.failure != nil || r.closing || r.visits == ^uint32(0) {
+		r.mu.Unlock()
+		return res, backenddb.ErrClosed
+	}
+	r.visits++
+	defer func() { r.visits--; r.mu.Unlock() }()
+	if r.collection == nil {
+		return res, backenddb.ErrNativeSemanticUnsupported
+	}
+	return runCoveringIndexQueryAtSnapshot(ctx, req, r.meta, func(indexName string, start, end []byte, desc bool, visit func(key []byte) (bool, error)) error {
+		return visitNativeReadSecondaryIndexRangeLocked(ctx, r, indexName, start, end, desc, visit)
+	})
+}
+
+func (c *Collection) runLegacyCoveringIndexQuery(ctx context.Context, req CoveringIndexQueryRequest) (CoveringIndexQueryResult, error) {
+	if err := c.flushBufferedNoIndex(); err != nil {
+		return CoveringIndexQueryResult{}, err
+	}
+	domain := c.writeDomain
+	if domain != nil {
+		domain.mu.RLock()
+		defer domain.mu.RUnlock()
+	}
+	snap := c.db.AcquireSnapshot()
+	if snap == nil {
+		return CoveringIndexQueryResult{}, backenddb.ErrClosed
+	}
+	defer func() { _ = snap.Close() }()
+	catalog, err := c.catalogForSnapshotWithWriteDomainLocked(snap)
+	if err != nil {
+		return CoveringIndexQueryResult{}, err
+	}
+	if catalog == nil {
+		return CoveringIndexQueryResult{}, errCollectionNotFound
+	}
+	return runCoveringIndexQueryAtSnapshot(ctx, req, catalog.meta, func(indexName string, start, end []byte, desc bool, visit func(key []byte) (bool, error)) error {
+		return visitLegacySecondaryIndexRangeWithSnapshotLocked(ctx, snap, catalog, domain, indexName, start, end, desc, visit)
+	})
+}
+
+func runCoveringIndexQueryAtSnapshot(ctx context.Context, req CoveringIndexQueryRequest, meta CollectionMeta, visitRange coveringIndexVisitFn) (CoveringIndexQueryResult, error) {
 	idx, ok := findIndex(meta.Indexes, req.IndexName)
 	if !ok {
 		return CoveringIndexQueryResult{}, fmt.Errorf("collections: index %q not found", req.IndexName)
@@ -190,7 +245,7 @@ func (c *Collection) RunCoveringIndexQuery(ctx context.Context, req CoveringInde
 	var res CoveringIndexQueryResult
 	switch req.Kind {
 	case CoveringIndexQueryCount:
-		err = c.visitSecondaryIndexRange(ctx, idx.Name, start, end, false, func(key []byte) (bool, error) {
+		err = visitRange(idx.Name, start, end, false, func(key []byte) (bool, error) {
 			res.Diagnostics.IndexEntriesScanned++
 			res.Count++
 			return true, nil
@@ -199,7 +254,7 @@ func (c *Collection) RunCoveringIndexQuery(ctx context.Context, req CoveringInde
 
 	case CoveringIndexQueryMin, CoveringIndexQueryMax:
 		wantMax := req.Kind == CoveringIndexQueryMax
-		err = c.visitSecondaryIndexRange(ctx, idx.Name, start, end, false, func(key []byte) (bool, error) {
+		err = visitRange(idx.Name, start, end, false, func(key []byte) (bool, error) {
 			res.Diagnostics.IndexEntriesScanned++
 			vals, _, decErr := decodeSecondaryIndexKeyComponents(idx, key)
 			if decErr != nil {
@@ -233,7 +288,7 @@ func (c *Collection) RunCoveringIndexQuery(ctx context.Context, req CoveringInde
 		var lastVal CoveringIndexValue
 		hasLast := false
 		var seen []CoveringIndexValue
-		err = c.visitSecondaryIndexRange(ctx, idx.Name, start, end, false, func(key []byte) (bool, error) {
+		err = visitRange(idx.Name, start, end, false, func(key []byte) (bool, error) {
 			res.Diagnostics.IndexEntriesScanned++
 			vals, _, decErr := decodeSecondaryIndexKeyComponents(idx, key)
 			if decErr != nil {
@@ -272,7 +327,7 @@ func (c *Collection) RunCoveringIndexQuery(ctx context.Context, req CoveringInde
 	case CoveringIndexQueryGroupBy:
 		groupComps := req.GroupByComponents
 		var curGroup *CoveringIndexGroup
-		err = c.visitSecondaryIndexRange(ctx, idx.Name, start, end, false, func(key []byte) (bool, error) {
+		err = visitRange(idx.Name, start, end, false, func(key []byte) (bool, error) {
 			res.Diagnostics.IndexEntriesScanned++
 			vals, _, decErr := decodeSecondaryIndexKeyComponents(idx, key)
 			if decErr != nil {
