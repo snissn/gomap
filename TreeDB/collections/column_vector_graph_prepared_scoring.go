@@ -305,17 +305,32 @@ func (s *columnVectorGraphSearchSource) scorePreparedOrdinal(plan *columnVectorG
 		}
 	}
 	scoreStart := columnVectorGraphNativeSearchStartDistanceKernel(stats)
-	dot := float64(vectorDotProductFloat32(query, vector))
-	if math.IsInf(dot, 0) || math.IsNaN(dot) {
-		if stats != nil {
-			stats.ScoreFloat64Fallbacks++
+	var score float64
+	switch s.reader.def.Metric {
+	case VectorMetricL2:
+		score = -columnVectorGraphNativeL2SquaredFloat64(query, vector)
+	case VectorMetricInnerProduct:
+		dot := float64(vectorDotProductFloat32(query, vector))
+		if math.IsInf(dot, 0) || math.IsNaN(dot) {
+			if stats != nil {
+				stats.ScoreFloat64Fallbacks++
+			}
+			dot = columnVectorGraphNativeDotProductFloat64(query, vector)
 		}
-		dot = columnVectorGraphNativeDotProductFloat64(query, vector)
+		score = dot
+	default:
+		dot := float64(vectorDotProductFloat32(query, vector))
+		if math.IsInf(dot, 0) || math.IsNaN(dot) {
+			if stats != nil {
+				stats.ScoreFloat64Fallbacks++
+			}
+			dot = columnVectorGraphNativeDotProductFloat64(query, vector)
+		}
+		score = dot * float64(queryInvNorm) * float64(invNorm)
 	}
 	columnVectorGraphNativeSearchFinishDistanceKernel(stats, scoreStart)
-	score := dot * float64(queryInvNorm) * float64(invNorm)
 	if math.IsNaN(score) || math.IsInf(score, 0) {
-		return 0, true, fmt.Errorf("collections: column_graph %q candidate ordinal=%d cosine score is not finite", s.reader.def.Name, ordinal)
+		return 0, true, fmt.Errorf("collections: column_graph %q candidate ordinal=%d score is not finite", s.reader.def.Name, ordinal)
 	}
 	return score, true, nil
 }

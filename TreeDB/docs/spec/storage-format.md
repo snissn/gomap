@@ -352,6 +352,13 @@ borrowed slice. Empty bases use a fixed empty-owner digest and have no
 normalized-vector row asset. Versions 1 through 3 retain the legacy
 embedded-vector layouts.
 
+`hnsw_search_pack_v1` header metric codes at offset 48 support three float32
+vector metrics: `1` (`cosine_normalized_dot`, storing unit-normalized vectors),
+`2` (`l2`, storing raw float32 vectors scored by negative squared L2 distance),
+and `3` (`inner_product`, storing raw float32 vectors scored by inner product).
+The `cosine_normalized_f32_v1` representation and derived quantized score planes
+remain restricted to metric `1` (`cosine`).
+
 For M3 bounded-overlap manifests, the canonical balance-policy grammar is
 `m3_bounded_overlap_v1:capacity=<u64>,budget=<u64>,realized=<u64>,unspent=<u64>`
 followed by the optional suffix `,build_identity=<64-lowercase-hex-sha256>`.

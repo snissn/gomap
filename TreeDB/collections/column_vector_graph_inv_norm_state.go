@@ -135,8 +135,14 @@ func prepareColumnVectorGraphInvNormStatePayload(collection string, base ColumnS
 	}
 	invNorms := make([]float32, len(rows))
 	for ordinal, row := range rows {
-		invNorm, err := columnVectorGraphInvNorm(row.Vector)
-		if err != nil {
+		invNorm := float32(1)
+		if def.Metric == VectorMetricCosine {
+			var err error
+			invNorm, err = columnVectorGraphInvNorm(row.Vector)
+			if err != nil {
+				return columnVectorGraphPreparedInvNormStatePayload{}, fmt.Errorf("collections: column_graph inv_norm state ordinal=%d: %w", ordinal, err)
+			}
+		} else if err := validateFloat32Vector(row.Vector); err != nil {
 			return columnVectorGraphPreparedInvNormStatePayload{}, fmt.Errorf("collections: column_graph inv_norm state ordinal=%d: %w", ordinal, err)
 		}
 		if err := validateColumnVectorGraphInvNormValue(def.Name, ordinal, invNorm); err != nil {

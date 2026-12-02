@@ -4620,19 +4620,23 @@ func TestSearchVectorIndexColumnGraphUnavailableStatusV4(t *testing.T) {
 	_, d, col, def := openColumnGraphRebuildTestCollectionV2A(t, 3, 1, rows)
 	defer func() { _ = d.Close() }()
 
+	status, err := col.VectorIndexStatus(def.Name)
+	if err != nil {
+		t.Fatalf("VectorIndexStatus: %v", err)
+	}
+	if status.State != VectorIndexStateColumnGraphRebuildNeeded || !status.RebuildNeeded || status.Loaded {
+		t.Fatalf("status=%+v want rebuild-needed status before first build", status)
+	}
 	got, err := col.SearchVectorIndex(VectorIndexSearchOptions{
 		IndexName: def.Name,
 		Query:     []float32{1, 0, 0},
 		TopK:      1,
 	})
-	if err == nil {
-		t.Fatalf("SearchVectorIndex err=nil want rebuild-needed failure")
+	if err != nil {
+		t.Fatalf("SearchVectorIndex online delta err=%v want success", err)
 	}
-	if got.Status.State != VectorIndexStateColumnGraphRebuildNeeded || !got.Status.RebuildNeeded || got.Status.Loaded {
-		t.Fatalf("status=%+v want rebuild-needed fail-closed status", got.Status)
-	}
-	if got.Path != "" || len(got.Results) != 0 {
-		t.Fatalf("response path=%q results=%d want no search path/results on unavailable index", got.Path, len(got.Results))
+	if got.Path != VectorIndexSearchPathOnlineDelta || len(got.Results) != 1 || string(got.Results[0].ID) != "doc-a" {
+		t.Fatalf("response path=%q results=%+v want online_delta with doc-a", got.Path, got.Results)
 	}
 }
 
@@ -4741,22 +4745,23 @@ func TestSearchVectorIndexColumnGraphStaleAfterMutationV4(t *testing.T) {
 		{id: "doc-c", vector: []float32{0, 0, 1}},
 	})
 
+	status, err := col.VectorIndexStatus(def.Name)
+	if err != nil {
+		t.Fatalf("VectorIndexStatus: %v", err)
+	}
+	if status.State != VectorIndexStateColumnGraphRebuildNeeded || !status.RebuildNeeded || status.Reason != VectorIndexReasonColumnGraphUnsupportedVisibility {
+		t.Fatalf("status=%+v want stale base status after mutation", status)
+	}
 	got, err := col.SearchVectorIndex(VectorIndexSearchOptions{
 		IndexName: def.Name,
 		Query:     []float32{0, 0, 1},
 		TopK:      1,
 	})
-	if err == nil {
-		t.Fatalf("SearchVectorIndex err=nil want stale/rebuild-needed failure")
+	if err != nil {
+		t.Fatalf("SearchVectorIndex online hybrid err=%v want immediate visibility", err)
 	}
-	if !errors.Is(err, errColumnVectorGraphManifestMismatch) {
-		t.Fatalf("SearchVectorIndex stale err=%v want manifest mismatch wrapping", err)
-	}
-	if got.Status.State != VectorIndexStateColumnGraphRebuildNeeded || !got.Status.RebuildNeeded {
-		t.Fatalf("status=%+v want stale graph to require rebuild", got.Status)
-	}
-	if got.Status.Reason != VectorIndexReasonColumnGraphUnsupportedVisibility {
-		t.Fatalf("status reason=%q want %q", got.Status.Reason, VectorIndexReasonColumnGraphUnsupportedVisibility)
+	if got.Path != VectorIndexSearchPathOnlineHybridHNSW || len(got.Results) != 1 || string(got.Results[0].ID) != "doc-c" {
+		t.Fatalf("response path=%q results=%+v want online_hybrid_hnsw with doc-c", got.Path, got.Results)
 	}
 }
 
@@ -4846,13 +4851,12 @@ func TestSearchVectorIndexColumnGraphMutationMatrixFailsClosedV5(t *testing.T) {
 				IncludeDocuments: true,
 				MaxDecodedBlocks: 1,
 			})
-			if !errors.Is(err, ErrVectorIndexSearchUnavailable) || !errors.Is(err, errColumnVectorGraphManifestMismatch) {
-				t.Fatalf("SearchVectorIndex err=%v want unavailable stale manifest mismatch", err)
+			if err != nil {
+				t.Fatalf("SearchVectorIndex online hybrid err=%v want immediate visibility", err)
 			}
-			if got.Path != "" || len(got.Results) != 0 || got.Stats.DocumentsFetched != 0 {
-				t.Fatalf("response path=%q results=%d docs=%d want no search results before rebuild", got.Path, len(got.Results), got.Stats.DocumentsFetched)
+			if got.Path != VectorIndexSearchPathOnlineHybridHNSW || len(got.Results) == 0 {
+				t.Fatalf("response path=%q results=%d want online_hybrid_hnsw with results", got.Path, len(got.Results))
 			}
-			assertColumnGraphUnsupportedVisibilitySearchStatusV5(t, got.Status, def.Name)
 		})
 	}
 }
@@ -4891,10 +4895,12 @@ func TestSearchVectorIndexColumnGraphMutationStaleStatusSurvivesReopenV5(t *test
 		EfSearch:         len(rows),
 		MaxDecodedBlocks: 1,
 	})
-	if !errors.Is(err, ErrVectorIndexSearchUnavailable) || !errors.Is(err, errColumnVectorGraphManifestMismatch) {
-		t.Fatalf("SearchVectorIndex reopen err=%v want unavailable stale manifest mismatch", err)
+	if err != nil {
+		t.Fatalf("SearchVectorIndex reopen online hybrid err=%v want immediate visibility", err)
 	}
-	assertColumnGraphUnsupportedVisibilitySearchStatusV5(t, got.Status, def.Name)
+	if got.Path != VectorIndexSearchPathOnlineHybridHNSW || len(got.Results) != 1 || string(got.Results[0].ID) != "doc-a" {
+		t.Fatalf("reopen response path=%q results=%+v want online_hybrid_hnsw with updated doc-a", got.Path, got.Results)
+	}
 }
 
 func TestSearchVectorIndexColumnGraphSnapshotBoundSearcherSurvivesLaterMutationV5(t *testing.T) {
@@ -5205,7 +5211,7 @@ func TestSearchVectorIndexColumnGraphRejectsUnsupportedMetricV4(t *testing.T) {
 		Query:     []float32{1, 0, 0},
 		TopK:      1,
 	})
-	if !errors.Is(err, ErrVectorIndexSearchUnavailable) || !strings.Contains(err.Error(), "supports only \"cosine\"") {
+	if !errors.Is(err, ErrVectorIndexSearchUnavailable) || !strings.Contains(err.Error(), "unsupported metric") {
 		t.Fatalf("SearchVectorIndex err=%v want unsupported metric search-unavailable error", err)
 	}
 	if got.Status.State != VectorIndexStateColumnGraphUnavailable || got.Status.Reason != VectorIndexReasonColumnGraphUnsupportedMetric {

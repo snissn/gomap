@@ -803,8 +803,8 @@ func TestSearchVectorIndexColumnGraphL2RemainsFailClosed1782(t *testing.T) {
 	if !errors.Is(err, ErrVectorIndexSearchUnavailable) {
 		t.Fatalf("SearchVectorIndex L2 err=%v want unavailable fail-closed", err)
 	}
-	if got.Path != "" || got.Status.Reason != VectorIndexReasonColumnGraphUnsupportedMetric {
-		t.Fatalf("response=%+v want no path and unsupported-metric status", got)
+	if got.Path != "" || got.Status.Reason != VectorIndexReasonColumnGraphAssetMismatch {
+		t.Fatalf("response=%+v want no path and asset-mismatch fail-closed status", got)
 	}
 }
 

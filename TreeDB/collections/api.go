@@ -506,6 +506,9 @@ type Collection struct {
 	queryReadyGenerationHits          uint64
 	queryReadyGenerationBuilds        uint64
 	queryReadyGenerationInvalidations uint64
+
+	onlineVectorStateMu sync.Mutex
+	onlineVectorState   *onlineVectorCollectionState
 }
 
 // CollectionDocumentScanStats describes the most recent ScanDocumentsFunc
@@ -1308,18 +1311,19 @@ type IndexDefinition struct {
 // collection index. PRs after the metadata/API step persist and maintain the
 // HNSW graph through collection index roots.
 type VectorIndexDefinition struct {
-	Name             string                           `json:"name"`
-	Field            string                           `json:"field"`
-	Metric           VectorMetric                     `json:"metric"`
-	Dimensions       int                              `json:"dimensions"`
-	M                int                              `json:"m,omitempty"`
-	EfConstruction   int                              `json:"ef_construction,omitempty"`
-	EfSearch         int                              `json:"ef_search,omitempty"`
-	Encoding         VectorIndexEncoding              `json:"encoding,omitempty"`
-	Strategy         VectorIndexStrategy              `json:"strategy,omitempty"`
-	Representation   VectorIndexRepresentation        `json:"representation,omitempty"`
-	SchemaGeneration uint64                           `json:"schema_generation,omitempty"`
-	QuantizedIndexes []QuantizedVectorIndexDefinition `json:"quantized_indexes,omitempty"`
+	Name                  string                           `json:"name"`
+	Field                 string                           `json:"field"`
+	Metric                VectorMetric                     `json:"metric"`
+	Dimensions            int                              `json:"dimensions"`
+	M                     int                              `json:"m,omitempty"`
+	EfConstruction        int                              `json:"ef_construction,omitempty"`
+	EfSearch              int                              `json:"ef_search,omitempty"`
+	Encoding              VectorIndexEncoding              `json:"encoding,omitempty"`
+	Strategy              VectorIndexStrategy              `json:"strategy,omitempty"`
+	Representation        VectorIndexRepresentation        `json:"representation,omitempty"`
+	SchemaGeneration      uint64                           `json:"schema_generation,omitempty"`
+	QuantizedIndexes      []QuantizedVectorIndexDefinition `json:"quantized_indexes,omitempty"`
+	OnlineDeltaMaxVectors int                              `json:"online_delta_max_vectors,omitempty"`
 }
 
 // QuantizedVectorIndexDefinition declares a named derived score plane attached
@@ -1595,6 +1599,8 @@ type collectionWriteDomain struct {
 	updateCombineTTL          time.Duration
 	updateCombineShards       int
 	updateCombineLaneWorkers  bool
+	onlineVectorStateMu       sync.Mutex
+	onlineVectorState         *onlineVectorCollectionState
 	closingWrites             atomic.Bool
 	loaded                    bool
 	meta                      CollectionMeta
@@ -1903,6 +1909,7 @@ func (m *CollectionManager) closeManagerOwned() error {
 		}
 	}()
 	m.stopUpdateCombiners()
+	m.closeOnlineVectorStates()
 	var nativeFlushErr error
 	if m.nativeJSON != nil {
 		nativeFlushErr = m.FlushAll()
@@ -27783,7 +27790,9 @@ func normalizeCollectionMeta(meta CollectionMeta) (CollectionMeta, error) {
 		return CollectionMeta{}, err
 	}
 	if len(normalized.VectorIndexes) != 0 && normalizedDocumentFormat(normalized.Options.DocumentFormat) == DocumentFormatBSON {
-		return CollectionMeta{}, fmt.Errorf("%w: BSON vector indexes are unsupported; ColumnGraph BSON support is not implemented", backenddb.ErrNativeSemanticUnsupported)
+		if layout, err := ResolveTypedStorageLayout(normalized); err == nil && layout.Enabled {
+			return CollectionMeta{}, fmt.Errorf("%w: BSON vector indexes with physical typed-column assets are unsupported", backenddb.ErrNativeSemanticUnsupported)
+		}
 	}
 	return normalized, nil
 }
@@ -28104,6 +28113,9 @@ func normalizeVectorIndexDefinitionSyntax(def VectorIndexDefinition) (VectorInde
 	if def.EfSearch < 0 {
 		return VectorIndexDefinition{}, errors.New("ef_search cannot be negative")
 	}
+	if def.OnlineDeltaMaxVectors < 0 {
+		return VectorIndexDefinition{}, errors.New("online_delta_max_vectors cannot be negative")
+	}
 	metric, err := normalizeVectorMetric(def.Metric)
 	if err != nil {
 		return VectorIndexDefinition{}, err
@@ -28151,9 +28163,12 @@ func validateVectorIndexCapabilities(def VectorIndexDefinition) error {
 	if len(def.QuantizedIndexes) > 0 && def.Strategy != VectorIndexStrategyColumnGraph {
 		return fmt.Errorf("collections: quantized vector indexes require strategy %q", VectorIndexStrategyColumnGraph)
 	}
+	if len(def.QuantizedIndexes) > 0 && def.Metric != VectorMetricCosine {
+		return fmt.Errorf("%w: quantized vector indexes require metric %q", backenddb.ErrNativeSemanticUnsupported, VectorMetricCosine)
+	}
 	if def.Strategy == VectorIndexStrategyColumnGraph {
-		if def.Metric != VectorMetricCosine {
-			return fmt.Errorf("%w: column_graph vector index %q supports only metric %q", backenddb.ErrNativeSemanticUnsupported, def.Name, VectorMetricCosine)
+		if _, err := normalizeVectorMetric(def.Metric); err != nil {
+			return fmt.Errorf("%w: column_graph vector index %q: %v", backenddb.ErrNativeSemanticUnsupported, def.Name, err)
 		}
 		if def.Encoding != VectorIndexEncodingFloat32 {
 			return fmt.Errorf("%w: column_graph vector index %q supports only encoding %q", backenddb.ErrNativeSemanticUnsupported, def.Name, VectorIndexEncodingFloat32)
@@ -28161,7 +28176,7 @@ func validateVectorIndexCapabilities(def VectorIndexDefinition) error {
 	}
 	if vectorIndexUsesCosineNormalizedF32V1(def) {
 		if def.Strategy != VectorIndexStrategyColumnGraph || def.Metric != VectorMetricCosine || def.Encoding != VectorIndexEncodingFloat32 {
-			return fmt.Errorf("collections: representation %q requires strategy=%q metric=%q encoding=%q", def.Representation, VectorIndexStrategyColumnGraph, VectorMetricCosine, VectorIndexEncodingFloat32)
+			return fmt.Errorf("%w: representation %q requires strategy=%q metric=%q encoding=%q", backenddb.ErrNativeSemanticUnsupported, def.Representation, VectorIndexStrategyColumnGraph, VectorMetricCosine, VectorIndexEncodingFloat32)
 		}
 	}
 	return nil

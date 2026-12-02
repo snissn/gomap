@@ -116,7 +116,7 @@ func TestVectorIndexDDLOwnerRefusesUnsupportedBeforeCallback(t *testing.T) {
 		t.Fatal(err)
 	}
 	called := false
-	err = collection.WithVectorIndexDDL([]VectorIndexDefinition{{Name: "embedding", Field: "embedding", Dimensions: 2}}, func(*CollectionIndexDDL) error { called = true; return nil })
+	err = collection.WithVectorIndexDDL([]VectorIndexDefinition{{Name: "embedding", Field: "embedding", Dimensions: 2, Encoding: VectorIndexEncodingInt8}}, func(*CollectionIndexDDL) error { called = true; return nil })
 	if !errors.Is(err, backenddb.ErrNativeSemanticUnsupported) || called {
 		t.Fatalf("unsupported vector reached callback: called=%v err=%v", called, err)
 	}

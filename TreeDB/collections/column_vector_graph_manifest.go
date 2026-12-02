@@ -787,14 +787,27 @@ func (c *Collection) columnGraphVectorIndexStatus(name string) (VectorIndexStatu
 }
 
 func (c *Collection) columnGraphVectorIndexStatusAtSnapshot(name string, snap *backenddb.Snapshot) (VectorIndexStatus, error) {
+	status, _, _, err := c.columnGraphVectorIndexStatusAndOptionalPackAtSnapshot(name, snap, false)
+	return status, err
+}
+
+func (c *Collection) openOnlineBaseHNSWSearchPackAtSnapshot(def VectorIndexDefinition, snap *backenddb.Snapshot) (*columnHNSWSearchPackPreparedView, uint64, bool) {
+	_, pack, gen, err := c.columnGraphVectorIndexStatusAndOptionalPackAtSnapshot(def.Name, snap, true)
+	if err != nil || pack == nil {
+		return nil, 0, false
+	}
+	return pack, gen, true
+}
+
+func (c *Collection) columnGraphVectorIndexStatusAndOptionalPackAtSnapshot(name string, snap *backenddb.Snapshot, openPack bool) (VectorIndexStatus, *columnHNSWSearchPackPreparedView, uint64, error) {
 	if c == nil {
-		return VectorIndexStatus{}, errCollectionNil
+		return VectorIndexStatus{}, nil, 0, errCollectionNil
 	}
 	if c.db == nil {
-		return VectorIndexStatus{}, errCollectionDBNil
+		return VectorIndexStatus{}, nil, 0, errCollectionDBNil
 	}
 	if snap == nil {
-		return VectorIndexStatus{}, backenddb.ErrClosed
+		return VectorIndexStatus{}, nil, 0, backenddb.ErrClosed
 	}
 	status := VectorIndexStatus{
 		Name:     name,
@@ -802,78 +815,97 @@ func (c *Collection) columnGraphVectorIndexStatusAtSnapshot(name string, snap *b
 	}
 	catalog, err := c.catalogForSnapshot(snap)
 	if err != nil {
-		return VectorIndexStatus{}, err
+		return VectorIndexStatus{}, nil, 0, err
 	}
 	if catalog == nil {
-		return VectorIndexStatus{}, errCollectionNotFound
+		return VectorIndexStatus{}, nil, 0, errCollectionNotFound
 	}
 	def, ok := findVectorIndex(catalog.meta.VectorIndexes, name)
 	if ok {
 		status.Name = def.Name
 		status.Strategy = def.Strategy
 	} else {
-		return VectorIndexStatus{}, ErrIndexNotFound
+		return VectorIndexStatus{}, nil, 0, ErrIndexNotFound
 	}
 	switch def.Strategy {
 	case VectorIndexStrategyColumnGraph:
 	default:
-		return VectorIndexStatus{}, fmt.Errorf("collections: unsupported vector index strategy %q", def.Strategy)
+		return VectorIndexStatus{}, nil, 0, fmt.Errorf("collections: unsupported vector index strategy %q", def.Strategy)
 	}
 	cfg := catalog.meta.Options.ColumnStore
 	if cfg == nil || !cfg.Enabled || cfg.AssetManager == nil {
 		status.State = VectorIndexStateColumnGraphUnavailable
 		status.Reason = VectorIndexReasonPhysicalColumnAssetSupportMissing
 		status.RebuildNeeded = true
-		return status, nil
+		return status, nil, 0, nil
 	}
 	if cfg.ActiveManifest == nil || cfg.RecoveryAuthoritativeManifest == nil {
 		status.State = VectorIndexStateColumnGraphRebuildNeeded
 		status.Reason = VectorIndexReasonColumnGraphRebuildNeeded
 		status.RebuildNeeded = true
-		return status, nil
+		return status, nil, 0, nil
 	}
 	if !columnManifestIdentityValueEqual(*cfg.ActiveManifest, *cfg.RecoveryAuthoritativeManifest) {
 		status.State = VectorIndexStateColumnGraphRebuildNeeded
 		status.Reason = VectorIndexReasonColumnGraphRebuildNeeded
 		status.RebuildNeeded = true
-		return status, nil
+		return status, nil, 0, nil
 	}
 	rootID := catalog.rootID(collectionColumnManifestRootName(catalog.meta.Name))
 	if rootID == 0 {
 		status.State = VectorIndexStateColumnGraphRebuildNeeded
 		status.Reason = VectorIndexReasonColumnGraphRebuildNeeded
 		status.RebuildNeeded = true
-		return status, nil
+		return status, nil, 0, nil
 	}
 	if err := validateColumnManifestIdentityAtRoot(snap, rootID, *cfg.ActiveManifest); err != nil {
 		status.State = VectorIndexStateColumnGraphUnavailable
 		status.Reason = VectorIndexReasonColumnGraphCorrupt
 		status.RebuildNeeded = true
-		return columnGraphVectorIndexStatusError(status, err)
+		stErr, rErr := columnGraphVectorIndexStatusError(status, err)
+		return stErr, nil, 0, rErr
 	}
 	records, err := loadColumnManifestRecordsFromRoot(snap, rootID)
 	if err != nil {
-		return VectorIndexStatus{}, err
+		return VectorIndexStatus{}, nil, 0, err
 	}
 	manifest, err := decodeColumnManifestSnapshotForScan(records)
 	if err != nil {
 		status.State = VectorIndexStateColumnGraphUnavailable
 		status.Reason = VectorIndexReasonColumnGraphCorrupt
 		status.RebuildNeeded = true
-		return columnGraphVectorIndexStatusError(status, err)
+		stErr, rErr := columnGraphVectorIndexStatusError(status, err)
+		return stErr, nil, 0, rErr
 	}
 	if err := validateColumnManifestSnapshot(manifest, records, *cfg, *cfg.ActiveManifest, catalog.meta.Name, "column vector graph status"); err != nil {
 		status.State = VectorIndexStateColumnGraphUnavailable
 		status.Reason = VectorIndexReasonColumnGraphCorrupt
 		status.RebuildNeeded = true
-		return columnGraphVectorIndexStatusError(status, err)
+		stErr, rErr := columnGraphVectorIndexStatusError(status, err)
+		return stErr, nil, 0, rErr
 	}
 	baseChecksum, baseChecksumOK := uint64(0), false
 	if computed, err := columnVectorGraphBaseManifestChecksum(manifest, records, *cfg); err == nil {
 		baseChecksum = computed
 		baseChecksumOK = true
 	}
-	return columnGraphVectorIndexStatusForRecords(c.db.ColumnAssetRootDir(), catalog.meta.Name, cfg, def, records, baseChecksum, baseChecksumOK)
+	if openPack {
+		graphRec, ok := findColumnVectorGraphManifestRecord(records, def.Name)
+		if ok {
+			if graph, gErr := decodeColumnVectorGraphManifestRecord(graphRec.value); gErr == nil && columnVectorGraphDefinitionParametersMatch(&graph, &def) {
+				if stateRec, sOK := findColumnVectorIndexStateRecord(records, def.Name); sOK {
+					if state, sErr := decodeColumnVectorIndexStateRecord(stateRec.value); sErr == nil {
+						if pack, _, pErr := c.openColumnHNSWSearchPackPreparedViewForReaderNoTimer(catalog.meta.Name, *cfg, def, graph, state); pErr == nil && pack != nil {
+							return status, pack, graph.BaseManifestGeneration, nil
+						}
+					}
+				}
+			}
+		}
+		return status, nil, 0, nil
+	}
+	stOut, rErr := columnGraphVectorIndexStatusForRecords(c.db.ColumnAssetRootDir(), catalog.meta.Name, cfg, def, records, baseChecksum, baseChecksumOK)
+	return stOut, nil, 0, rErr
 }
 
 // Both manifest formats share the original graph/TVIS and physical asset validator.
