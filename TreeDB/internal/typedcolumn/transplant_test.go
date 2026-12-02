@@ -707,6 +707,10 @@ func TestTypedColumnTransplantNoProductionPublication(t *testing.T) {
 		// inventory through the approved M5 asset-manager bridge. The QRBG stays
 		// rebuildable and non-authoritative and owns no publication root.
 		filepath.Clean(filepath.Join(collectionsDir, "query_ready_preparation.go")): {},
+		// #6046 caches rebuildable query-ready base-plus-delta generations and
+		// executes analytical queries through the existing #3698/#3699/#3700 seams
+		// without owning publication or introducing another recovery data plane.
+		filepath.Clean(filepath.Join(collectionsDir, "query_ready_auto.go")): {},
 		// #5238 uses maintained image metadata and codec bounds for admitted
 		// ordinary graph construction and source-read planning. These seams
 		// do not add a typed-column writer or publication authority.
