@@ -41,3 +41,7 @@ census and reopen correctness on a released independent copy.
 describes raw receipt binding, matched endpoint controls, completed baseline
 calibration and whole-command timing/RSS, including every operation and cleanup.
 Native full-fixture rehearsal remains required before qualifying performance.
+
+For collection-aware portable NDJSON export/import (`collections-export-jsonl`
+and `collections-import-jsonl`), see
+[TreeDB/docs/guides/jsonl-migration.md](../../docs/guides/jsonl-migration.md).

@@ -54,6 +54,11 @@ declarations from source documents in a fresh directory.
 - [Hybrid search guide](hybrid-search.md) — create text, vector, and scalar
   indexes for `SearchHybrid`, issue bounded hybrid queries, interpret counters,
   and keep score-fusion/analyzer/vector-route/reranking caveats explicit.
+- [Collection JSONL migration runbook](jsonl-migration.md) — portable,
+  checksummed NDJSON export/import (`ExportManagerJSONL` / `ImportManagerJSONL`
+  and `treemap collections-export-jsonl` / `collections-import-jsonl`) for
+  cross-version `gomap` upgrades, `JSON -> template-v1` upgrades, BSON/ColumnStore
+  preservation, and rollback verification.
 
 ## Deeper specs
 

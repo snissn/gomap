@@ -616,6 +616,44 @@ func (m *StoredDocumentJSONMaterializer) StoredDocumentJSON(document []byte) ([]
 	}
 }
 
+// MaterializeJSONInto materializes one stored collection document as JSON bytes
+// into dst[:0], reusing dst's backing capacity when sufficient.
+func (m *StoredDocumentJSONMaterializer) MaterializeJSONInto(dst, document []byte) ([]byte, error) {
+	return m.appendMaterializedJSON(dst[:0], document)
+}
+
+func (m *StoredDocumentJSONMaterializer) appendMaterializedJSON(dst, document []byte) ([]byte, error) {
+	if m == nil {
+		return nil, errCollectionNil
+	}
+	if m.nativeRead != nil && m.documentFormat == DocumentFormatTemplateV1 {
+		return m.nativeRead.templateJSONAppend(dst, document)
+	}
+	endForegroundRead := noCollectionForegroundReadEnd
+	if m.beginForegroundRead != nil {
+		endForegroundRead = m.beginForegroundRead()
+	}
+	defer endForegroundRead()
+	switch m.documentFormat {
+	case DocumentFormatJSON:
+		return append(dst, document...), nil
+	case DocumentFormatBSON:
+		raw := bson.Raw(document)
+		if err := raw.Validate(); err != nil {
+			return nil, fmt.Errorf("collections: BSON stored document: %w", err)
+		}
+		ext, err := bson.MarshalExtJSON(raw, true, false)
+		if err != nil {
+			return nil, err
+		}
+		return append(dst, ext...), nil
+	case DocumentFormatTemplateV1:
+		return appendTemplateV1StoredDocumentJSON(dst, document, m.templateResolver)
+	default:
+		return nil, fmt.Errorf("collections: unsupported document format %q", m.documentFormat)
+	}
+}
+
 // ColumnPublishCandidateResourceWork distinguishes physical resource-entry
 // work from logical-obligation and persistent-index work while constructing
 // ordered-root publication candidates.
