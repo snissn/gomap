@@ -3303,3 +3303,130 @@ func tamperDurableMetaProjectionBytes(t *testing.T, dir string, pageID uint64, v
 		t.Fatalf("WriteAt meta page: %v", err)
 	}
 }
+
+func TestCommandWALSegmentRemoveWithRetry(t *testing.T) {
+	transientErr := errors.New("windows sharing violation")
+
+	t.Run("retries transient error until success", func(t *testing.T) {
+		var attempts int
+		var sleeps []time.Duration
+		err := removeCommandWALSegmentWithRetryPolicy(
+			"wal-0001.log",
+			true,
+			commandWALSegmentRemoveWindowsAttempts,
+			commandWALSegmentRemoveWindowsBackoff,
+			func(gotPath string) error {
+				if gotPath != "wal-0001.log" {
+					t.Fatalf("path=%q, want wal-0001.log", gotPath)
+				}
+				attempts++
+				if attempts < 4 {
+					return transientErr
+				}
+				return nil
+			},
+			func(d time.Duration) {
+				sleeps = append(sleeps, d)
+			},
+		)
+		if err != nil {
+			t.Fatalf("removeCommandWALSegmentWithRetryPolicy err=%v, want nil", err)
+		}
+		if attempts != 4 {
+			t.Fatalf("attempts=%d, want 4", attempts)
+		}
+		if len(sleeps) != 3 {
+			t.Fatalf("sleeps=%d, want 3", len(sleeps))
+		}
+		for i, d := range sleeps {
+			if d != commandWALSegmentRemoveWindowsBackoff {
+				t.Fatalf("sleeps[%d]=%v, want %v", i, d, commandWALSegmentRemoveWindowsBackoff)
+			}
+		}
+	})
+
+	t.Run("does not retry os.ErrNotExist", func(t *testing.T) {
+		var attempts int
+		var sleeps int
+		err := removeCommandWALSegmentWithRetryPolicy(
+			"wal-missing.log",
+			true,
+			commandWALSegmentRemoveWindowsAttempts,
+			commandWALSegmentRemoveWindowsBackoff,
+			func(string) error {
+				attempts++
+				return os.ErrNotExist
+			},
+			func(time.Duration) { sleeps++ },
+		)
+		if !os.IsNotExist(err) {
+			t.Fatalf("err=%v, want os.ErrNotExist", err)
+		}
+		if attempts != 1 || sleeps != 0 {
+			t.Fatalf("attempts=%d sleeps=%d, want 1 and 0", attempts, sleeps)
+		}
+	})
+
+	t.Run("exhausts retries and returns last error", func(t *testing.T) {
+		var attempts int
+		var sleeps int
+		err := removeCommandWALSegmentWithRetryPolicy(
+			"wal-stuck.log",
+			true,
+			commandWALSegmentRemoveWindowsAttempts,
+			commandWALSegmentRemoveWindowsBackoff,
+			func(string) error {
+				attempts++
+				return transientErr
+			},
+			func(time.Duration) { sleeps++ },
+		)
+		if !errors.Is(err, transientErr) {
+			t.Fatalf("err=%v, want %v", err, transientErr)
+		}
+		if attempts != commandWALSegmentRemoveWindowsAttempts {
+			t.Fatalf("attempts=%d, want %d", attempts, commandWALSegmentRemoveWindowsAttempts)
+		}
+		if sleeps != commandWALSegmentRemoveWindowsAttempts-1 {
+			t.Fatalf("sleeps=%d, want %d", sleeps, commandWALSegmentRemoveWindowsAttempts-1)
+		}
+	})
+
+	t.Run("single attempt when retry disabled", func(t *testing.T) {
+		var attempts int
+		var sleeps int
+		err := removeCommandWALSegmentWithRetryPolicy(
+			"wal-unix.log",
+			false,
+			commandWALSegmentRemoveWindowsAttempts,
+			commandWALSegmentRemoveWindowsBackoff,
+			func(string) error {
+				attempts++
+				return transientErr
+			},
+			func(time.Duration) { sleeps++ },
+		)
+		if !errors.Is(err, transientErr) {
+			t.Fatalf("err=%v, want %v", err, transientErr)
+		}
+		if attempts != 1 || sleeps != 0 {
+			t.Fatalf("attempts=%d sleeps=%d, want 1 and 0", attempts, sleeps)
+		}
+	})
+
+	t.Run("uses injectable commandWALSegmentRemoveFn", func(t *testing.T) {
+		orig := commandWALSegmentRemoveFn
+		t.Cleanup(func() { commandWALSegmentRemoveFn = orig })
+		var called string
+		commandWALSegmentRemoveFn = func(path string) error {
+			called = path
+			return nil
+		}
+		if err := removeCommandWALSegmentWithRetry("wal-hook.log"); err != nil {
+			t.Fatalf("removeCommandWALSegmentWithRetry err=%v", err)
+		}
+		if called != "wal-hook.log" {
+			t.Fatalf("called=%q, want wal-hook.log", called)
+		}
+	})
+}

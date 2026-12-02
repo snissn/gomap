@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	backenddb "github.com/snissn/gomap/TreeDB/db"
+	"github.com/snissn/gomap/TreeDB/internal/typedcolumn"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
@@ -334,6 +335,12 @@ func TestStorageLayoutColumnSidecarsInsertSecondaryIndexAndColumnQuery(t *testin
 			if err != nil {
 				t.Fatalf("open db: %v", err)
 			}
+			currentDB := d
+			t.Cleanup(func() {
+				if currentDB != nil {
+					_ = currentDB.Close()
+				}
+			})
 			mgr := NewCollectionManager(d)
 			idxDef := IndexDefinition{Name: "by_kind", Field: "kind", ValueType: IndexValueString}
 			if format == DocumentFormatBSON {
@@ -447,40 +454,65 @@ func TestStorageLayoutColumnSidecarsInsertSecondaryIndexAndColumnQuery(t *testin
 					t.Fatalf("%s FindByIndex(by_kind=commit) len=%d, want %d", label, len(indexedIDs), wantCommitCount)
 				}
 
-				// 3. Column physical query returns exact aggregates.
-				prepGen, err := target.PrepareQueryReadyColumnGeneration(context.Background(), QueryReadyColumnPreparationOptions{})
-				if err != nil {
-					t.Fatalf("%s PrepareQueryReadyColumnGeneration: %v", label, err)
-				}
-				defer func() { _ = prepGen.Close() }()
-
-				countRes, err := target.RunQueryReadyColumnPhysicalQuery(prepGen.Files(), ColumnPhysicalQueryRequest{
+				// 3. Column analytical & query-ready physical queries return exact aggregates.
+				countReq := ColumnPhysicalQueryRequest{
 					Kind:        ColumnPhysicalQueryGroupCount,
 					GroupColumn: "kind",
 					Predicates: []ColumnPhysicalQueryPredicate{
 						{Column: "kind", Kind: ColumnPhysicalQueryPredicateEqual, Value: "commit"},
 					},
-				})
-				if err != nil {
-					t.Fatalf("%s RunQueryReadyColumnPhysicalQuery(count): %v", label, err)
 				}
-				if len(countRes.Groups) != 1 || countRes.Groups[0].Key != "commit" || countRes.Groups[0].Count != wantCommitCount {
-					t.Fatalf("%s count groups=%+v, want [{Key:commit Count:%d}]", label, countRes.Groups, wantCommitCount)
-				}
-
-				minRes, err := target.RunQueryReadyColumnPhysicalQuery(prepGen.Files(), ColumnPhysicalQueryRequest{
+				minReq := ColumnPhysicalQueryRequest{
 					Kind:        ColumnPhysicalQueryGroupMinInt64,
 					GroupColumn: "kind",
 					ValueColumn: "time_us",
 					Predicates: []ColumnPhysicalQueryPredicate{
 						{Column: "kind", Kind: ColumnPhysicalQueryPredicateEqual, Value: "commit"},
 					},
-				})
-				if err != nil {
-					t.Fatalf("%s RunQueryReadyColumnPhysicalQuery(min): %v", label, err)
 				}
-				if len(minRes.Groups) != 1 || minRes.Groups[0].Key != "commit" || minRes.Groups[0].Int64 != wantMinCommitTime {
-					t.Fatalf("%s min groups=%+v, want [{Key:commit Int64:%d}]", label, minRes.Groups, wantMinCommitTime)
+
+				anaCountRes, err := target.RunColumnAnalyticalQuery(context.Background(), countReq)
+				if err != nil {
+					t.Fatalf("%s RunColumnAnalyticalQuery(count): %v", label, err)
+				}
+				if len(anaCountRes.Groups) != 1 || anaCountRes.Groups[0].Key != "commit" || anaCountRes.Groups[0].Count != wantCommitCount {
+					t.Fatalf("%s analytical count groups=%+v, want [{Key:commit Count:%d}]", label, anaCountRes.Groups, wantCommitCount)
+				}
+
+				anaMinRes, err := target.RunColumnAnalyticalQuery(context.Background(), minReq)
+				if err != nil {
+					t.Fatalf("%s RunColumnAnalyticalQuery(min): %v", label, err)
+				}
+				if len(anaMinRes.Groups) != 1 || anaMinRes.Groups[0].Key != "commit" || anaMinRes.Groups[0].Int64 != wantMinCommitTime {
+					t.Fatalf("%s analytical min groups=%+v, want [{Key:commit Int64:%d}]", label, anaMinRes.Groups, wantMinCommitTime)
+				}
+
+				if typedcolumn.QueryReadyGenerationFileOpenSupported() {
+					prepGen, err := target.PrepareQueryReadyColumnGeneration(context.Background(), QueryReadyColumnPreparationOptions{})
+					if err != nil {
+						t.Fatalf("%s PrepareQueryReadyColumnGeneration: %v", label, err)
+					}
+					defer func() { _ = prepGen.Close() }()
+
+					countRes, err := target.RunQueryReadyColumnPhysicalQuery(prepGen.Files(), countReq)
+					if err != nil {
+						t.Fatalf("%s RunQueryReadyColumnPhysicalQuery(count): %v", label, err)
+					}
+					if len(countRes.Groups) != 1 || countRes.Groups[0].Key != "commit" || countRes.Groups[0].Count != wantCommitCount {
+						t.Fatalf("%s count groups=%+v, want [{Key:commit Count:%d}]", label, countRes.Groups, wantCommitCount)
+					}
+
+					minRes, err := target.RunQueryReadyColumnPhysicalQuery(prepGen.Files(), minReq)
+					if err != nil {
+						t.Fatalf("%s RunQueryReadyColumnPhysicalQuery(min): %v", label, err)
+					}
+					if len(minRes.Groups) != 1 || minRes.Groups[0].Key != "commit" || minRes.Groups[0].Int64 != wantMinCommitTime {
+						t.Fatalf("%s min groups=%+v, want [{Key:commit Int64:%d}]", label, minRes.Groups, wantMinCommitTime)
+					}
+				} else {
+					if _, err := target.PrepareQueryReadyColumnGeneration(context.Background(), QueryReadyColumnPreparationOptions{}); err == nil || !strings.Contains(err.Error(), "mmap") {
+						t.Fatalf("%s PrepareQueryReadyColumnGeneration err=%v, want mmap-unsupported error", label, err)
+					}
 				}
 			}
 
@@ -490,6 +522,7 @@ func TestStorageLayoutColumnSidecarsInsertSecondaryIndexAndColumnQuery(t *testin
 				_ = d.Close()
 				t.Fatalf("Checkpoint: %v", err)
 			}
+			currentDB = nil
 			if err := d.Close(); err != nil {
 				t.Fatalf("Close: %v", err)
 			}
@@ -498,7 +531,7 @@ func TestStorageLayoutColumnSidecarsInsertSecondaryIndexAndColumnQuery(t *testin
 			if err != nil {
 				t.Fatalf("reopen db: %v", err)
 			}
-			defer func() { _ = reopened.Close() }()
+			currentDB = reopened
 			reopenedCol, err := NewCollectionManager(reopened).OpenCollection("events")
 			if err != nil {
 				t.Fatalf("OpenCollection after reopen: %v", err)
@@ -524,6 +557,12 @@ func TestStorageLayoutColumnSidecarsCRUDAndCommandWALReplay(t *testing.T) {
 			if err != nil {
 				t.Fatalf("open db: %v", err)
 			}
+			currentDB := d
+			t.Cleanup(func() {
+				if currentDB != nil {
+					_ = currentDB.Close()
+				}
+			})
 			mgr := NewCollectionManager(d)
 			idxDef := IndexDefinition{Name: "by_kind", Field: "kind", ValueType: IndexValueString}
 			if format == DocumentFormatBSON {
@@ -578,6 +617,7 @@ func TestStorageLayoutColumnSidecarsCRUDAndCommandWALReplay(t *testing.T) {
 			}
 
 			// Close without Checkpoint so reopen exercises Command-WAL replay/recovery.
+			currentDB = nil
 			if err := d.Close(); err != nil {
 				t.Fatalf("Close: %v", err)
 			}
@@ -586,7 +626,7 @@ func TestStorageLayoutColumnSidecarsCRUDAndCommandWALReplay(t *testing.T) {
 			if err != nil {
 				t.Fatalf("reopen db: %v", err)
 			}
-			defer func() { _ = reopened.Close() }()
+			currentDB = reopened
 			reopenedCol, err := NewCollectionManager(reopened).OpenCollection("events")
 			if err != nil {
 				t.Fatalf("OpenCollection after reopen: %v", err)
@@ -649,6 +689,12 @@ func TestStorageLayoutTemplateV1SharedEncoderBatchTD1IAndTD1H(t *testing.T) {
 			if err != nil {
 				t.Fatalf("open db: %v", err)
 			}
+			currentDB := d
+			t.Cleanup(func() {
+				if currentDB != nil {
+					_ = currentDB.Close()
+				}
+			})
 			meta := &CollectionMeta{
 				Name: "shared_enc_events",
 				Options: CollectionOptions{
@@ -770,39 +816,64 @@ func TestStorageLayoutTemplateV1SharedEncoderBatchTD1IAndTD1H(t *testing.T) {
 					}
 				}
 
-				prepGen, err := target.PrepareQueryReadyColumnGeneration(context.Background(), QueryReadyColumnPreparationOptions{})
-				if err != nil {
-					t.Fatalf("%s PrepareQueryReadyColumnGeneration: %v", label, err)
-				}
-				defer func() { _ = prepGen.Close() }()
-
-				countRes, err := target.RunQueryReadyColumnPhysicalQuery(prepGen.Files(), ColumnPhysicalQueryRequest{
+				countReq := ColumnPhysicalQueryRequest{
 					Kind:        ColumnPhysicalQueryGroupCount,
 					GroupColumn: "kind",
 					Predicates: []ColumnPhysicalQueryPredicate{
 						{Column: "kind", Kind: ColumnPhysicalQueryPredicateEqual, Value: "commit"},
 					},
-				})
-				if err != nil {
-					t.Fatalf("%s RunQueryReadyColumnPhysicalQuery(count): %v", label, err)
 				}
-				if len(countRes.Groups) != 1 || countRes.Groups[0].Key != "commit" || countRes.Groups[0].Count != wantCommitCount {
-					t.Fatalf("%s count groups=%+v, want [{Key:commit Count:%d}]", label, countRes.Groups, wantCommitCount)
-				}
-
-				minRes, err := target.RunQueryReadyColumnPhysicalQuery(prepGen.Files(), ColumnPhysicalQueryRequest{
+				minReq := ColumnPhysicalQueryRequest{
 					Kind:        ColumnPhysicalQueryGroupMinInt64,
 					GroupColumn: "kind",
 					ValueColumn: "time_us",
 					Predicates: []ColumnPhysicalQueryPredicate{
 						{Column: "kind", Kind: ColumnPhysicalQueryPredicateEqual, Value: "commit"},
 					},
-				})
-				if err != nil {
-					t.Fatalf("%s RunQueryReadyColumnPhysicalQuery(min): %v", label, err)
 				}
-				if len(minRes.Groups) != 1 || minRes.Groups[0].Key != "commit" || minRes.Groups[0].Int64 != wantMinCommitTime {
-					t.Fatalf("%s min groups=%+v, want [{Key:commit Int64:%d}]", label, minRes.Groups, wantMinCommitTime)
+
+				anaCountRes, err := target.RunColumnAnalyticalQuery(context.Background(), countReq)
+				if err != nil {
+					t.Fatalf("%s RunColumnAnalyticalQuery(count): %v", label, err)
+				}
+				if len(anaCountRes.Groups) != 1 || anaCountRes.Groups[0].Key != "commit" || anaCountRes.Groups[0].Count != wantCommitCount {
+					t.Fatalf("%s analytical count groups=%+v, want [{Key:commit Count:%d}]", label, anaCountRes.Groups, wantCommitCount)
+				}
+
+				anaMinRes, err := target.RunColumnAnalyticalQuery(context.Background(), minReq)
+				if err != nil {
+					t.Fatalf("%s RunColumnAnalyticalQuery(min): %v", label, err)
+				}
+				if len(anaMinRes.Groups) != 1 || anaMinRes.Groups[0].Key != "commit" || anaMinRes.Groups[0].Int64 != wantMinCommitTime {
+					t.Fatalf("%s analytical min groups=%+v, want [{Key:commit Int64:%d}]", label, anaMinRes.Groups, wantMinCommitTime)
+				}
+
+				if typedcolumn.QueryReadyGenerationFileOpenSupported() {
+					prepGen, err := target.PrepareQueryReadyColumnGeneration(context.Background(), QueryReadyColumnPreparationOptions{})
+					if err != nil {
+						t.Fatalf("%s PrepareQueryReadyColumnGeneration: %v", label, err)
+					}
+					defer func() { _ = prepGen.Close() }()
+
+					countRes, err := target.RunQueryReadyColumnPhysicalQuery(prepGen.Files(), countReq)
+					if err != nil {
+						t.Fatalf("%s RunQueryReadyColumnPhysicalQuery(count): %v", label, err)
+					}
+					if len(countRes.Groups) != 1 || countRes.Groups[0].Key != "commit" || countRes.Groups[0].Count != wantCommitCount {
+						t.Fatalf("%s count groups=%+v, want [{Key:commit Count:%d}]", label, countRes.Groups, wantCommitCount)
+					}
+
+					minRes, err := target.RunQueryReadyColumnPhysicalQuery(prepGen.Files(), minReq)
+					if err != nil {
+						t.Fatalf("%s RunQueryReadyColumnPhysicalQuery(min): %v", label, err)
+					}
+					if len(minRes.Groups) != 1 || minRes.Groups[0].Key != "commit" || minRes.Groups[0].Int64 != wantMinCommitTime {
+						t.Fatalf("%s min groups=%+v, want [{Key:commit Int64:%d}]", label, minRes.Groups, wantMinCommitTime)
+					}
+				} else {
+					if _, err := target.PrepareQueryReadyColumnGeneration(context.Background(), QueryReadyColumnPreparationOptions{}); err == nil || !strings.Contains(err.Error(), "mmap") {
+						t.Fatalf("%s PrepareQueryReadyColumnGeneration err=%v, want mmap-unsupported error", label, err)
+					}
 				}
 			}
 
@@ -812,6 +883,7 @@ func TestStorageLayoutTemplateV1SharedEncoderBatchTD1IAndTD1H(t *testing.T) {
 				_ = d.Close()
 				t.Fatalf("Checkpoint: %v", err)
 			}
+			currentDB = nil
 			if err := d.Close(); err != nil {
 				t.Fatalf("Close: %v", err)
 			}
@@ -820,7 +892,7 @@ func TestStorageLayoutTemplateV1SharedEncoderBatchTD1IAndTD1H(t *testing.T) {
 			if err != nil {
 				t.Fatalf("reopen db: %v", err)
 			}
-			defer func() { _ = reopened.Close() }()
+			currentDB = reopened
 			reopenedCol, err := NewCollectionManager(reopened).OpenCollection("shared_enc_events")
 			if err != nil {
 				t.Fatalf("OpenCollection after reopen: %v", err)
@@ -841,6 +913,12 @@ func TestStorageLayoutTemplateV1UpdateBatchTD1HWithColumnSidecars(t *testing.T) 
 	if err != nil {
 		t.Fatalf("open db: %v", err)
 	}
+	currentDB := d
+	t.Cleanup(func() {
+		if currentDB != nil {
+			_ = currentDB.Close()
+		}
+	})
 	mgr := NewCollectionManager(d)
 	if _, err := mgr.CreateCollection(&CollectionMeta{
 		Name: "update_batch_td1h",
@@ -931,6 +1009,7 @@ func TestStorageLayoutTemplateV1UpdateBatchTD1HWithColumnSidecars(t *testing.T) 
 		_ = d.Close()
 		t.Fatalf("Checkpoint: %v", err)
 	}
+	currentDB = nil
 	if err := d.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
@@ -939,7 +1018,7 @@ func TestStorageLayoutTemplateV1UpdateBatchTD1HWithColumnSidecars(t *testing.T) 
 	if err != nil {
 		t.Fatalf("reopen db: %v", err)
 	}
-	defer func() { _ = reopened.Close() }()
+	currentDB = reopened
 	reopenedCol, err := NewCollectionManager(reopened).OpenCollection("update_batch_td1h")
 	if err != nil {
 		t.Fatalf("OpenCollection after reopen: %v", err)

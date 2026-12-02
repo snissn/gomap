@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	backenddb "github.com/snissn/gomap/TreeDB/db"
+	"github.com/snissn/gomap/TreeDB/internal/typedcolumn"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
@@ -53,6 +54,12 @@ func TestRowGroupValueLogHelper(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open db: %v", err)
 	}
+	currentDB := d
+	t.Cleanup(func() {
+		if currentDB != nil {
+			_ = currentDB.Close()
+		}
+	})
 	mgr := NewCollectionManager(d)
 	if _, err := mgr.CreateCollection(&CollectionMeta{
 		Name:    "rowgroup_smoke",
@@ -80,6 +87,7 @@ func TestRowGroupValueLogHelper(t *testing.T) {
 		_ = d.Close()
 		t.Fatalf("Checkpoint: %v", err)
 	}
+	currentDB = nil
 	if err := d.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
@@ -88,7 +96,7 @@ func TestRowGroupValueLogHelper(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reopen db: %v", err)
 	}
-	defer func() { _ = reopened.Close() }()
+	currentDB = reopened
 	reopenedCol, err := NewCollectionManager(reopened).OpenCollection("rowgroup_smoke")
 	if err != nil {
 		t.Fatalf("OpenCollection: %v", err)
@@ -180,6 +188,12 @@ func TestPreparedInsertRowStore_JSON_TemplateV1_BSON(t *testing.T) {
 			if err != nil {
 				t.Fatalf("open db: %v", err)
 			}
+			currentDB := d
+			t.Cleanup(func() {
+				if currentDB != nil {
+					_ = currentDB.Close()
+				}
+			})
 			mgr := NewCollectionManager(d)
 			if _, err := mgr.CreateCollection(&CollectionMeta{
 				Name:    "rows",
@@ -293,6 +307,7 @@ func TestPreparedInsertRowStore_JSON_TemplateV1_BSON(t *testing.T) {
 				_ = d.Close()
 				t.Fatalf("Checkpoint: %v", err)
 			}
+			currentDB = nil
 			if err := d.Close(); err != nil {
 				t.Fatalf("Close: %v", err)
 			}
@@ -302,7 +317,7 @@ func TestPreparedInsertRowStore_JSON_TemplateV1_BSON(t *testing.T) {
 			if err != nil {
 				t.Fatalf("reopen db: %v", err)
 			}
-			defer func() { _ = reopened.Close() }()
+			currentDB = reopened
 			reopenedCol, err := NewCollectionManager(reopened).OpenCollection("rows")
 			if err != nil {
 				t.Fatalf("OpenCollection: %v", err)
@@ -346,6 +361,12 @@ func TestPreparedInsertHybridHTAP_RoundTripAndReopen(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open db: %v", err)
 	}
+	currentDB := d
+	t.Cleanup(func() {
+		if currentDB != nil {
+			_ = currentDB.Close()
+		}
+	})
 
 	cols := []ColumnStoreColumn{
 		{Name: "row_id", Path: "row_id", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
@@ -388,6 +409,7 @@ func TestPreparedInsertHybridHTAP_RoundTripAndReopen(t *testing.T) {
 	const batchSize = 200
 	wantCommitCount := 0
 	wantMinCommitTime := int64(1_700_000_000_000_000)
+	wantMaxCommitTime := int64(0)
 
 	for b := 0; b < totalRows/batchSize; b++ {
 		ids := make([][]byte, batchSize)
@@ -395,11 +417,14 @@ func TestPreparedInsertHybridHTAP_RoundTripAndReopen(t *testing.T) {
 		for i := 0; i < batchSize; i++ {
 			row := b*batchSize + i
 			kind := "identity"
+			ts := wantMinCommitTime + int64(row)*1000
 			if row%2 == 0 {
 				kind = "commit"
 				wantCommitCount++
+				if ts > wantMaxCommitTime {
+					wantMaxCommitTime = ts
+				}
 			}
-			ts := wantMinCommitTime + int64(row)*1000
 			ids[i] = []byte(fmt.Sprintf("ev-%06d", row))
 			docs[i] = []byte(fmt.Sprintf(`{"row_id":%d,"kind":%q,"time_us":%d,"extra_payload":"non-projected-%06d"}`, row, kind, ts, row))
 		}
@@ -438,40 +463,83 @@ func TestPreparedInsertHybridHTAP_RoundTripAndReopen(t *testing.T) {
 			}
 		}
 
-		// 2. PrepareQueryReadyColumnGeneration + RunQueryReadyColumnPhysicalQuery returns exact aggregates.
-		prepGen, err := target.PrepareQueryReadyColumnGeneration(context.Background(), QueryReadyColumnPreparationOptions{})
-		if err != nil {
-			t.Fatalf("%s PrepareQueryReadyColumnGeneration: %v", label, err)
-		}
-		defer func() { _ = prepGen.Close() }()
-
-		countRes, err := target.RunQueryReadyColumnPhysicalQuery(prepGen.Files(), ColumnPhysicalQueryRequest{
+		wantCommitSpan := wantMaxCommitTime - wantMinCommitTime
+		countReq := ColumnPhysicalQueryRequest{
 			Kind:        ColumnPhysicalQueryGroupCount,
 			GroupColumn: "kind",
 			Predicates: []ColumnPhysicalQueryPredicate{
 				{Column: "kind", Kind: ColumnPhysicalQueryPredicateEqual, Value: "commit"},
 			},
-		})
-		if err != nil {
-			t.Fatalf("%s RunQueryReadyColumnPhysicalQuery(count): %v", label, err)
 		}
-		if len(countRes.Groups) != 1 || countRes.Groups[0].Key != "commit" || countRes.Groups[0].Count != wantCommitCount {
-			t.Fatalf("%s count groups=%+v, want [{Key:commit Count:%d}]", label, countRes.Groups, wantCommitCount)
-		}
-
-		minRes, err := target.RunQueryReadyColumnPhysicalQuery(prepGen.Files(), ColumnPhysicalQueryRequest{
+		minReq := ColumnPhysicalQueryRequest{
 			Kind:        ColumnPhysicalQueryGroupMinInt64,
 			GroupColumn: "kind",
 			ValueColumn: "time_us",
 			Predicates: []ColumnPhysicalQueryPredicate{
 				{Column: "kind", Kind: ColumnPhysicalQueryPredicateEqual, Value: "commit"},
 			},
-		})
-		if err != nil {
-			t.Fatalf("%s RunQueryReadyColumnPhysicalQuery(min): %v", label, err)
 		}
-		if len(minRes.Groups) != 1 || minRes.Groups[0].Key != "commit" || minRes.Groups[0].Int64 != wantMinCommitTime {
-			t.Fatalf("%s min groups=%+v, want [{Key:commit Int64:%d}]", label, minRes.Groups, wantMinCommitTime)
+		spanReq := ColumnPhysicalQueryRequest{
+			Kind:        ColumnPhysicalQueryGroupInt64Span,
+			GroupColumn: "kind",
+			ValueColumn: "time_us",
+			Predicates: []ColumnPhysicalQueryPredicate{
+				{Column: "kind", Kind: ColumnPhysicalQueryPredicateEqual, Value: "commit"},
+			},
+		}
+
+		// 2a. RunColumnAnalyticalQuery returns exact aggregates on all platforms.
+		anaCountRes, err := target.RunColumnAnalyticalQuery(context.Background(), countReq)
+		if err != nil {
+			t.Fatalf("%s RunColumnAnalyticalQuery(count): %v", label, err)
+		}
+		if len(anaCountRes.Groups) != 1 || anaCountRes.Groups[0].Key != "commit" || anaCountRes.Groups[0].Count != wantCommitCount {
+			t.Fatalf("%s analytical count groups=%+v, want [{Key:commit Count:%d}]", label, anaCountRes.Groups, wantCommitCount)
+		}
+
+		anaMinRes, err := target.RunColumnAnalyticalQuery(context.Background(), minReq)
+		if err != nil {
+			t.Fatalf("%s RunColumnAnalyticalQuery(min): %v", label, err)
+		}
+		if len(anaMinRes.Groups) != 1 || anaMinRes.Groups[0].Key != "commit" || anaMinRes.Groups[0].Int64 != wantMinCommitTime {
+			t.Fatalf("%s analytical min groups=%+v, want [{Key:commit Int64:%d}]", label, anaMinRes.Groups, wantMinCommitTime)
+		}
+
+		anaSpanRes, err := target.RunColumnAnalyticalQuery(context.Background(), spanReq)
+		if err != nil {
+			t.Fatalf("%s RunColumnAnalyticalQuery(span): %v", label, err)
+		}
+		if len(anaSpanRes.Groups) != 1 || anaSpanRes.Groups[0].Key != "commit" || anaSpanRes.Groups[0].Int64 != wantCommitSpan {
+			t.Fatalf("%s analytical span groups=%+v, want [{Key:commit Int64:%d}]", label, anaSpanRes.Groups, wantCommitSpan)
+		}
+
+		// 2b. PrepareQueryReadyColumnGeneration + RunQueryReadyColumnPhysicalQuery returns exact aggregates where mmap is supported.
+		if typedcolumn.QueryReadyGenerationFileOpenSupported() {
+			prepGen, err := target.PrepareQueryReadyColumnGeneration(context.Background(), QueryReadyColumnPreparationOptions{})
+			if err != nil {
+				t.Fatalf("%s PrepareQueryReadyColumnGeneration: %v", label, err)
+			}
+			defer func() { _ = prepGen.Close() }()
+
+			countRes, err := target.RunQueryReadyColumnPhysicalQuery(prepGen.Files(), countReq)
+			if err != nil {
+				t.Fatalf("%s RunQueryReadyColumnPhysicalQuery(count): %v", label, err)
+			}
+			if len(countRes.Groups) != 1 || countRes.Groups[0].Key != "commit" || countRes.Groups[0].Count != wantCommitCount {
+				t.Fatalf("%s count groups=%+v, want [{Key:commit Count:%d}]", label, countRes.Groups, wantCommitCount)
+			}
+
+			minRes, err := target.RunQueryReadyColumnPhysicalQuery(prepGen.Files(), minReq)
+			if err != nil {
+				t.Fatalf("%s RunQueryReadyColumnPhysicalQuery(min): %v", label, err)
+			}
+			if len(minRes.Groups) != 1 || minRes.Groups[0].Key != "commit" || minRes.Groups[0].Int64 != wantMinCommitTime {
+				t.Fatalf("%s min groups=%+v, want [{Key:commit Int64:%d}]", label, minRes.Groups, wantMinCommitTime)
+			}
+		} else {
+			if _, err := target.PrepareQueryReadyColumnGeneration(context.Background(), QueryReadyColumnPreparationOptions{}); err == nil || !strings.Contains(err.Error(), "mmap") {
+				t.Fatalf("%s PrepareQueryReadyColumnGeneration err=%v, want mmap-unsupported error", label, err)
+			}
 		}
 
 		// 3. ScanBorrowedDocumentsParallel scans non-projected fields across all rows.
@@ -505,6 +573,7 @@ func TestPreparedInsertHybridHTAP_RoundTripAndReopen(t *testing.T) {
 		_ = d.Close()
 		t.Fatalf("Checkpoint: %v", err)
 	}
+	currentDB = nil
 	if err := d.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
@@ -513,7 +582,7 @@ func TestPreparedInsertHybridHTAP_RoundTripAndReopen(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reopen db: %v", err)
 	}
-	defer func() { _ = reopened.Close() }()
+	currentDB = reopened
 	reopenedCol, err := NewCollectionManager(reopened).OpenCollection("hybrid_events")
 	if err != nil {
 		t.Fatalf("OpenCollection: %v", err)
@@ -1197,6 +1266,12 @@ func TestPreparedInsertHybridBinaryRowSidecars(t *testing.T) {
 			if err != nil {
 				t.Fatalf("open db: %v", err)
 			}
+			currentDB := d
+			t.Cleanup(func() {
+				if currentDB != nil {
+					_ = currentDB.Close()
+				}
+			})
 
 			cols := []ColumnStoreColumn{
 				{Name: "row_id", Path: "row_id", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
@@ -1247,6 +1322,7 @@ func TestPreparedInsertHybridBinaryRowSidecars(t *testing.T) {
 			const totalRows = 600
 			var wantCommitCount int
 			var wantMinCommitTime int64 = 1 << 60
+			var wantMaxCommitTime int64
 			rawDocs := make([][]byte, totalRows)
 
 			for b := 0; b < 2; b++ {
@@ -1265,6 +1341,9 @@ func TestPreparedInsertHybridBinaryRowSidecars(t *testing.T) {
 						wantCommitCount++
 						if timeUS < wantMinCommitTime {
 							wantMinCommitTime = timeUS
+						}
+						if timeUS > wantMaxCommitTime {
+							wantMaxCommitTime = timeUS
 						}
 					}
 					ids[i] = []byte(fmt.Sprintf("ev-%06d", row))
@@ -1334,39 +1413,81 @@ func TestPreparedInsertHybridBinaryRowSidecars(t *testing.T) {
 					}
 				}
 
-				prepGen, err := target.PrepareQueryReadyColumnGeneration(context.Background(), QueryReadyColumnPreparationOptions{})
-				if err != nil {
-					t.Fatalf("%s PrepareQueryReadyColumnGeneration: %v", label, err)
-				}
-				defer func() { _ = prepGen.Close() }()
-
-				countRes, err := target.RunQueryReadyColumnPhysicalQuery(prepGen.Files(), ColumnPhysicalQueryRequest{
+				wantCommitSpan := wantMaxCommitTime - wantMinCommitTime
+				countReq := ColumnPhysicalQueryRequest{
 					Kind:        ColumnPhysicalQueryGroupCount,
 					GroupColumn: "kind",
 					Predicates: []ColumnPhysicalQueryPredicate{
 						{Column: "kind", Kind: ColumnPhysicalQueryPredicateEqual, Value: "commit"},
 					},
-				})
-				if err != nil {
-					t.Fatalf("%s RunQueryReadyColumnPhysicalQuery(count): %v", label, err)
 				}
-				if len(countRes.Groups) != 1 || countRes.Groups[0].Key != "commit" || countRes.Groups[0].Count != wantCommitCount {
-					t.Fatalf("%s count groups=%+v, want [{Key:commit Count:%d}]", label, countRes.Groups, wantCommitCount)
-				}
-
-				minRes, err := target.RunQueryReadyColumnPhysicalQuery(prepGen.Files(), ColumnPhysicalQueryRequest{
+				minReq := ColumnPhysicalQueryRequest{
 					Kind:        ColumnPhysicalQueryGroupMinInt64,
 					GroupColumn: "kind",
 					ValueColumn: "time_us",
 					Predicates: []ColumnPhysicalQueryPredicate{
 						{Column: "kind", Kind: ColumnPhysicalQueryPredicateEqual, Value: "commit"},
 					},
-				})
-				if err != nil {
-					t.Fatalf("%s RunQueryReadyColumnPhysicalQuery(min): %v", label, err)
 				}
-				if len(minRes.Groups) != 1 || minRes.Groups[0].Key != "commit" || minRes.Groups[0].Int64 != wantMinCommitTime {
-					t.Fatalf("%s min groups=%+v, want [{Key:commit Int64:%d}]", label, minRes.Groups, wantMinCommitTime)
+				spanReq := ColumnPhysicalQueryRequest{
+					Kind:        ColumnPhysicalQueryGroupInt64Span,
+					GroupColumn: "kind",
+					ValueColumn: "time_us",
+					Predicates: []ColumnPhysicalQueryPredicate{
+						{Column: "kind", Kind: ColumnPhysicalQueryPredicateEqual, Value: "commit"},
+					},
+				}
+
+				anaCountRes, err := target.RunColumnAnalyticalQuery(context.Background(), countReq)
+				if err != nil {
+					t.Fatalf("%s RunColumnAnalyticalQuery(count): %v", label, err)
+				}
+				if len(anaCountRes.Groups) != 1 || anaCountRes.Groups[0].Key != "commit" || anaCountRes.Groups[0].Count != wantCommitCount {
+					t.Fatalf("%s analytical count groups=%+v, want [{Key:commit Count:%d}]", label, anaCountRes.Groups, wantCommitCount)
+				}
+
+				anaMinRes, err := target.RunColumnAnalyticalQuery(context.Background(), minReq)
+				if err != nil {
+					t.Fatalf("%s RunColumnAnalyticalQuery(min): %v", label, err)
+				}
+				if len(anaMinRes.Groups) != 1 || anaMinRes.Groups[0].Key != "commit" || anaMinRes.Groups[0].Int64 != wantMinCommitTime {
+					t.Fatalf("%s analytical min groups=%+v, want [{Key:commit Int64:%d}]", label, anaMinRes.Groups, wantMinCommitTime)
+				}
+
+				anaSpanRes, err := target.RunColumnAnalyticalQuery(context.Background(), spanReq)
+				if err != nil {
+					t.Fatalf("%s RunColumnAnalyticalQuery(span): %v", label, err)
+				}
+				if len(anaSpanRes.Groups) != 1 || anaSpanRes.Groups[0].Key != "commit" || anaSpanRes.Groups[0].Int64 != wantCommitSpan {
+					t.Fatalf("%s analytical span groups=%+v, want [{Key:commit Int64:%d}]", label, anaSpanRes.Groups, wantCommitSpan)
+				}
+
+				if typedcolumn.QueryReadyGenerationFileOpenSupported() {
+					prepGen, err := target.PrepareQueryReadyColumnGeneration(context.Background(), QueryReadyColumnPreparationOptions{})
+					if err != nil {
+						t.Fatalf("%s PrepareQueryReadyColumnGeneration: %v", label, err)
+					}
+					defer func() { _ = prepGen.Close() }()
+
+					countRes, err := target.RunQueryReadyColumnPhysicalQuery(prepGen.Files(), countReq)
+					if err != nil {
+						t.Fatalf("%s RunQueryReadyColumnPhysicalQuery(count): %v", label, err)
+					}
+					if len(countRes.Groups) != 1 || countRes.Groups[0].Key != "commit" || countRes.Groups[0].Count != wantCommitCount {
+						t.Fatalf("%s count groups=%+v, want [{Key:commit Count:%d}]", label, countRes.Groups, wantCommitCount)
+					}
+
+					minRes, err := target.RunQueryReadyColumnPhysicalQuery(prepGen.Files(), minReq)
+					if err != nil {
+						t.Fatalf("%s RunQueryReadyColumnPhysicalQuery(min): %v", label, err)
+					}
+					if len(minRes.Groups) != 1 || minRes.Groups[0].Key != "commit" || minRes.Groups[0].Int64 != wantMinCommitTime {
+						t.Fatalf("%s min groups=%+v, want [{Key:commit Int64:%d}]", label, minRes.Groups, wantMinCommitTime)
+					}
+				} else {
+					if _, err := target.PrepareQueryReadyColumnGeneration(context.Background(), QueryReadyColumnPreparationOptions{}); err == nil || !strings.Contains(err.Error(), "mmap") {
+						t.Fatalf("%s PrepareQueryReadyColumnGeneration err=%v, want mmap-unsupported error", label, err)
+					}
 				}
 			}
 
@@ -1376,6 +1497,7 @@ func TestPreparedInsertHybridBinaryRowSidecars(t *testing.T) {
 				_ = d.Close()
 				t.Fatalf("Checkpoint: %v", err)
 			}
+			currentDB = nil
 			if err := d.Close(); err != nil {
 				t.Fatalf("Close: %v", err)
 			}
@@ -1384,7 +1506,7 @@ func TestPreparedInsertHybridBinaryRowSidecars(t *testing.T) {
 			if err != nil {
 				t.Fatalf("reopen db: %v", err)
 			}
-			defer func() { _ = reopened.Close() }()
+			currentDB = reopened
 			reopenedCol, err := NewCollectionManager(reopened).OpenCollection("hybrid_binary")
 			if err != nil {
 				t.Fatalf("OpenCollection after reopen: %v", err)
