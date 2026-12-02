@@ -18824,6 +18824,7 @@ type preparedBatchUpdate struct {
 type updateBatchPlan struct {
 	metadataDocuments           []columnWriteDocument
 	typedProjection             *trustedFloat32Projection
+	templateResolver            templateV1Resolver
 	results                     []UpdateBatchResult
 	stats                       CollectionUpdateStats
 	meta                        CollectionMeta
@@ -21144,6 +21145,7 @@ func (c *Collection) buildUpdateBatchPlan(items []updateBatchItem, mode updateBa
 	*plan = updateBatchPlan{
 		results:                     results,
 		typedProjection:             plannerOptions.typedProjection,
+		templateResolver:            plannerOptions.templateResolver,
 		stats:                       stats,
 		meta:                        meta,
 		catalog:                     catalog,
@@ -21203,12 +21205,16 @@ func (c *Collection) publishUpdateBatchPlanLocked(plan *updateBatchPlan, command
 				return nil, err
 			}
 		}
+		updateTemplateResolver := plan.templateResolver
+		if updateTemplateResolver == nil && normalizedDocumentFormat(plan.meta.Options.DocumentFormat) == DocumentFormatTemplateV1 && plan.snap != nil && plan.catalog != nil {
+			updateTemplateResolver = collectionOptionsWithTemplateV1Resolver(collectionOptions{}, plan.snap, plan.catalog).templateResolver
+		}
 		immediateColumnInput = columnWritePublishInput{
 			colocated: colocatedVectorMutationAdmissionV1(admission),
 			meta:      plan.meta, catalog: plan.catalog, baseCommitSeq: plan.baseCommitSeq, baseSystemRoot: plan.baseSystemRoot,
 			rootNames: cloneColumnPublishRootNames(coalescedRootNames), baseRootIDs: cloneColumnPublishBaseRootIDs(plan.baseRootIDs),
 			commandWALIntent: commandWALIntent, rawPublishLocked: true, operation: ColumnPublishOperationUpdate,
-			documents: columnDocuments, rows: plan.stats.Modified, rowRemainderBytes: plan.rowRemainderBytes,
+			documents: columnDocuments, rows: plan.stats.Modified, templateResolver: updateTemplateResolver, rowRemainderBytes: plan.rowRemainderBytes,
 		}
 		if plan.metadataDocuments != nil {
 			immediateColumnInput.metadataOnly = true

@@ -829,3 +829,219 @@ func TestStorageLayoutTemplateV1SharedEncoderBatchTD1IAndTD1H(t *testing.T) {
 		})
 	}
 }
+
+func TestStorageLayoutTemplateV1UpdateBatchTD1HWithColumnSidecars(t *testing.T) {
+	dir := t.TempDir()
+	enableColumnRetainedPlacementCommandWAL(t, dir)
+	openOpts := backenddb.Options{
+		Dir:        dir,
+		Durability: backenddb.DurabilityDurable,
+	}
+	d, err := backenddb.Open(openOpts)
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	mgr := NewCollectionManager(d)
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name: "update_batch_td1h",
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatTemplateV1,
+			PrimaryLayout:  PrimaryLayoutRow,
+			ColumnSidecars: &ProjectedColumnSidecarsConfig{
+				Columns: testStorageLayoutSampleColumns(),
+			},
+		},
+	}); err != nil {
+		_ = d.Close()
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("update_batch_td1h")
+	if err != nil {
+		_ = d.Close()
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	enc := &TemplateV1Encoder{}
+	doc1, err := enc.EncodeDocumentJSON([]byte(`{"row_id":1,"kind":"commit","meta":{"time_us":1000},"extra":"v1"}`))
+	if err != nil {
+		_ = d.Close()
+		t.Fatalf("EncodeDocumentJSON doc1: %v", err)
+	}
+	if !bytes.HasPrefix(doc1, []byte("TD1I")) {
+		_ = d.Close()
+		t.Fatalf("doc1 prefix=%q, want TD1I", doc1[:min(4, len(doc1))])
+	}
+	if _, err := col.InsertBatch([][]byte{[]byte("ev-1")}, [][]byte{doc1}); err != nil {
+		_ = d.Close()
+		t.Fatalf("InsertBatch doc1: %v", err)
+	}
+
+	// Same encoder (not bound via InsertBatchWithTemplateV1Encoder) emits TD1H
+	// referencing the already-stored template in the collection template root.
+	doc2, err := enc.EncodeDocumentJSON([]byte(`{"row_id":1,"kind":"identity","meta":{"time_us":2500},"extra":"v2"}`))
+	if err != nil {
+		_ = d.Close()
+		t.Fatalf("EncodeDocumentJSON doc2: %v", err)
+	}
+	if !bytes.HasPrefix(doc2, []byte("TD1H")) {
+		_ = d.Close()
+		t.Fatalf("doc2 prefix=%q, want TD1H", doc2[:min(4, len(doc2))])
+	}
+	results, err := col.UpdateBatch([]UpdateBatchItem{
+		{
+			DocumentID: []byte("ev-1"),
+			Update: func(_ []byte) ([]byte, bool, error) {
+				return doc2, true, nil
+			},
+		},
+	})
+	if err != nil {
+		_ = d.Close()
+		t.Fatalf("UpdateBatch(TD1H): %v", err)
+	}
+	if len(results) != 1 || !results[0].Matched || !results[0].Modified {
+		_ = d.Close()
+		t.Fatalf("UpdateBatch results=%+v, want [{Matched:true Modified:true}]", results)
+	}
+
+	verify := func(target *Collection, label string) {
+		got, err := target.Get([]byte("ev-1"))
+		if err != nil || got == nil {
+			t.Fatalf("%s Get(ev-1)=(%v,%v)", label, got, err)
+		}
+		if !bytes.HasPrefix(got, []byte("TD1D")) {
+			t.Fatalf("%s Get prefix=%q, want TD1D", label, got[:min(4, len(got))])
+		}
+		mat, err := target.NewStoredDocumentJSONMaterializer()
+		if err != nil {
+			t.Fatalf("%s NewStoredDocumentJSONMaterializer: %v", label, err)
+		}
+		jsonDoc, err := mat.StoredDocumentJSON(got)
+		_ = mat.Close()
+		if err != nil {
+			t.Fatalf("%s StoredDocumentJSON: %v", label, err)
+		}
+		if !strings.Contains(string(jsonDoc), `"extra":"v2"`) || !strings.Contains(string(jsonDoc), `"kind":"identity"`) {
+			t.Fatalf("%s StoredDocumentJSON=%q, want updated v2/identity", label, jsonDoc)
+		}
+	}
+
+	verify(col, "before_reopen")
+	if err := d.Checkpoint(); err != nil {
+		_ = d.Close()
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	reopened, err := backenddb.Open(openOpts)
+	if err != nil {
+		t.Fatalf("reopen db: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+	reopenedCol, err := NewCollectionManager(reopened).OpenCollection("update_batch_td1h")
+	if err != nil {
+		t.Fatalf("OpenCollection after reopen: %v", err)
+	}
+	verify(reopenedCol, "after_reopen")
+}
+
+func TestStorageLayoutTypedColumnInt64DocumentFallbackBinaryRows(t *testing.T) {
+	for _, format := range []DocumentFormat{DocumentFormatTemplateV1, DocumentFormatBSON} {
+		t.Run(string(format), func(t *testing.T) {
+			dir := t.TempDir()
+			enableColumnRetainedPlacementCommandWAL(t, dir)
+			openOpts := backenddb.Options{
+				Dir:        dir,
+				Durability: backenddb.DurabilityDurable,
+			}
+			d, err := backenddb.Open(openOpts)
+			if err != nil {
+				t.Fatalf("open db: %v", err)
+			}
+			defer func() { _ = d.Close() }()
+			mgr := NewCollectionManager(d)
+			if _, err := mgr.CreateCollection(&CollectionMeta{
+				Name: "fallback_int64",
+				Options: CollectionOptions{
+					DocumentFormat: format,
+					PrimaryLayout:  PrimaryLayoutRow,
+					ColumnSidecars: &ProjectedColumnSidecarsConfig{
+						Columns: testStorageLayoutSampleColumns(),
+					},
+				},
+			}); err != nil {
+				t.Fatalf("CreateCollection: %v", err)
+			}
+			col, err := mgr.OpenCollection("fallback_int64")
+			if err != nil {
+				t.Fatalf("OpenCollection: %v", err)
+			}
+
+			// Insert rows with an undeclared retained int64 field "other".
+			ids := make([][]byte, 6)
+			docs := make([][]byte, 6)
+			for i := 0; i < 6; i++ {
+				ids[i] = []byte(fmt.Sprintf("ev-%02d", i))
+				otherVal := int64((i + 1) * 10) // 10, 20, 30, 40, 50, 60
+				if format == DocumentFormatTemplateV1 {
+					raw := []byte(fmt.Sprintf(`{"row_id":%d,"kind":"commit","meta":{"time_us":%d},"other":%d}`, i, 1000+i, otherVal))
+					enc, err := EncodeTemplateV1DocumentJSON(raw)
+					if err != nil {
+						t.Fatalf("EncodeTemplateV1DocumentJSON: %v", err)
+					}
+					docs[i] = enc
+				} else {
+					raw, err := bson.Marshal(bson.D{
+						{Key: "row_id", Value: int64(i)},
+						{Key: "kind", Value: "commit"},
+						{Key: "meta", Value: bson.D{{Key: "time_us", Value: int64(1000 + i)}}},
+						{Key: "other", Value: otherVal},
+					})
+					if err != nil {
+						t.Fatalf("bson.Marshal: %v", err)
+					}
+					docs[i] = raw
+				}
+			}
+			if _, err := col.InsertBatch(ids, docs); err != nil {
+				t.Fatalf("InsertBatch: %v", err)
+			}
+
+			// Aggregate undeclared retained int64 field "other" in [20, 50] -> {20, 30, 40, 50}: count=4, sum=140, min=20, max=50.
+			aggRes, err := col.RunTypedColumnInt64PredicateAggregate(TypedColumnInt64PredicateAggregateRequest{
+				Column:     "other",
+				Kind:       TypedColumnInt64PredicateRange,
+				Low:        20,
+				High:       50,
+				Expression: TypedColumnInt64AggregateIdentity,
+			})
+			if err != nil {
+				t.Fatalf("RunTypedColumnInt64PredicateAggregate: %v", err)
+			}
+			if !aggRes.Diagnostics.Fallback {
+				t.Fatalf("expected Fallback=true for undeclared column")
+			}
+			if aggRes.Count != 4 || aggRes.Sum != 140 || aggRes.Avg != 35 {
+				t.Fatalf("aggRes=(count=%d sum=%d avg=%v), want (4, 140, 35)", aggRes.Count, aggRes.Sum, aggRes.Avg)
+			}
+
+			// Scan undeclared retained int64 field "other" == 40 -> ev-03.
+			scanRes, err := col.RunTypedColumnInt64PredicateScan(TypedColumnInt64PredicateScanRequest{
+				Column: "other",
+				Kind:   TypedColumnInt64PredicateEqual,
+				Value:  40,
+			})
+			if err != nil {
+				t.Fatalf("RunTypedColumnInt64PredicateScan: %v", err)
+			}
+			if !scanRes.Diagnostics.Fallback {
+				t.Fatalf("expected Fallback=true for undeclared column scan")
+			}
+			if len(scanRes.Rows) != 1 || string(scanRes.Rows[0].DocumentID) != "ev-03" || scanRes.Rows[0].Value != 40 {
+				t.Fatalf("scanRes.Rows=%+v, want [{DocumentID:ev-03 Value:40}]", scanRes.Rows)
+			}
+		})
+	}
+}

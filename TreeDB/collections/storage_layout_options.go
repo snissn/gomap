@@ -437,3 +437,23 @@ func convertColumnDeclaredBSONRawValue(col ColumnStoreColumn, rv bson.RawValue) 
 	}
 	return val, nil
 }
+
+func extractColumnDeclaredRowsForStoredDocumentFallback(format DocumentFormat, cfg ColumnStoreConfig, mat *StoredDocumentJSONMaterializer, doc columnWriteDocument) ([]columnDeclaredRow, error) {
+	switch normalizedDocumentFormat(format) {
+	case DocumentFormatJSON:
+		return extractColumnDeclaredRowsFromJSONDocuments(cfg, []columnWriteDocument{doc})
+	case DocumentFormatBSON:
+		return extractColumnDeclaredRowsFromBSONDocuments(cfg, []columnWriteDocument{doc})
+	case DocumentFormatTemplateV1:
+		if mat == nil {
+			return nil, errors.New("collections: template-v1 document fallback requires JSON materializer")
+		}
+		jsonDoc, err := mat.StoredDocumentJSON(doc.Document)
+		if err != nil {
+			return nil, err
+		}
+		return extractColumnDeclaredRowsFromJSONDocuments(cfg, []columnWriteDocument{{ID: doc.ID, Document: jsonDoc}})
+	default:
+		return nil, fmt.Errorf("collections: unsupported document_format %q for document fallback", format)
+	}
+}
