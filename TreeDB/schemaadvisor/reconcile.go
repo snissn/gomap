@@ -345,13 +345,22 @@ func Diff(mgr *collections.CollectionManager, spec SchemaSpec) (*DiffPlan, error
 		wantIdx := make(map[string]collections.IndexDefinition, len(wantMeta.Indexes))
 		for _, idx := range wantMeta.Indexes {
 			wantIdx[idx.Name] = idx
-			if _, ok := curIdx[idx.Name]; !ok {
+			existing, ok := curIdx[idx.Name]
+			if !ok {
 				plan.InSync = false
 				plan.Actions = append(plan.Actions, DiffAction{
 					Kind:       "create_index",
 					Collection: wantMeta.Name,
 					Index:      idx.Name,
 					Detail:     fmt.Sprintf("online backfill index %q (%s)", idx.Name, indexKeySignature(idx)),
+				})
+			} else if indexKeySignature(existing) != indexKeySignature(idx) || existing.Unique != idx.Unique {
+				plan.InSync = false
+				plan.Actions = append(plan.Actions, DiffAction{
+					Kind:       "index_mismatch",
+					Collection: wantMeta.Name,
+					Index:      idx.Name,
+					Detail:     fmt.Sprintf("live index %q (%s, unique=%v) differs from schema (%s, unique=%v); drop and recreate required", idx.Name, indexKeySignature(existing), existing.Unique, indexKeySignature(idx), idx.Unique),
 				})
 			}
 		}
@@ -363,6 +372,21 @@ func Diff(mgr *collections.CollectionManager, spec SchemaSpec) (*DiffPlan, error
 					Collection: wantMeta.Name,
 					Index:      idx.Name,
 					Detail:     fmt.Sprintf("live index %q (%s) is not declared in schema", idx.Name, indexKeySignature(idx)),
+				})
+			}
+		}
+		curText := make(map[string]collections.TextIndexDefinition, len(cur.TextIndexes))
+		for _, ti := range cur.TextIndexes {
+			curText[ti.Name] = ti
+		}
+		for _, ti := range wantMeta.TextIndexes {
+			if _, ok := curText[ti.Name]; !ok {
+				plan.InSync = false
+				plan.Actions = append(plan.Actions, DiffAction{
+					Kind:       "create_text_index",
+					Collection: wantMeta.Name,
+					Index:      ti.Name,
+					Detail:     fmt.Sprintf("online backfill text-v2 index %q (%d field(s))", ti.Name, len(ti.Fields)),
 				})
 			}
 		}
@@ -439,6 +463,35 @@ func Apply(mgr *collections.CollectionManager, spec SchemaSpec, opts ApplyOption
 				return res, fmt.Errorf("create index %s.%s: %w", act.Collection, act.Index, err)
 			}
 			res.IndexesCreated = append(res.IndexesCreated, act.Collection+"."+act.Index)
+
+		case "create_text_index":
+			meta, err := specByName[act.Collection].ToCollectionMeta()
+			if err != nil {
+				return res, err
+			}
+			var tiDef collections.TextIndexDefinition
+			found := false
+			for _, ti := range meta.TextIndexes {
+				if ti.Name == act.Index {
+					tiDef = ti
+					found = true
+					break
+				}
+			}
+			if !found {
+				continue
+			}
+			col, err := mgr.OpenCollection(act.Collection)
+			if err != nil {
+				return res, fmt.Errorf("open collection %q: %w", act.Collection, err)
+			}
+			if _, _, err := col.CreateTextIndex(tiDef); err != nil {
+				return res, fmt.Errorf("create text index %s.%s: %w", act.Collection, act.Index, err)
+			}
+			res.IndexesCreated = append(res.IndexesCreated, act.Collection+"."+act.Index)
+
+		case "index_mismatch":
+			return res, fmt.Errorf("schema conflict on %s.%s: %s", act.Collection, act.Index, act.Detail)
 
 		case "extra_index":
 			if !opts.DropExtraIndexes {

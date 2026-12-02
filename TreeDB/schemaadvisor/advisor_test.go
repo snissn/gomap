@@ -260,3 +260,109 @@ func TestAdviseAndLoadTestCompareJSONAndBSON(t *testing.T) {
 		t.Fatalf("expected compound_index_range candidate path, got %+v", bsonComp.QueryComparisons[0])
 	}
 }
+
+func TestDiffDetectsIndexMismatchAndReconcilesTextIndexes(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+
+	v1 := SchemaSpec{
+		Name: "reconcile-v1",
+		Collections: []CollectionSpec{{
+			Name:           "items",
+			DocumentFormat: "json",
+			Indexes: []IndexSpec{
+				{Name: "by_code", Field: "code", ValueType: "string", Unique: false},
+			},
+		}},
+	}
+	if _, err := Apply(mgr, v1, ApplyOptions{}); err != nil {
+		t.Fatalf("Apply v1: %v", err)
+	}
+
+	// Changing Unique on an existing index must report index_mismatch, not InSync.
+	vMismatch := CloneSchema(v1)
+	vMismatch.Collections[0].Indexes[0].Unique = true
+	plan, err := Diff(mgr, vMismatch)
+	if err != nil || plan.InSync || len(plan.Actions) != 1 || plan.Actions[0].Kind != "index_mismatch" {
+		t.Fatalf("expected index_mismatch diff, got %+v err=%v", plan, err)
+	}
+	if _, err := Apply(mgr, vMismatch, ApplyOptions{}); err == nil {
+		t.Fatalf("expected Apply to refuse silent index_mismatch")
+	}
+
+	// Adding a TextIndex on an existing collection must be diffed and backfilled via CreateTextIndex.
+	vText := CloneSchema(v1)
+	vText.Collections[0].TextIndexes = []TextIndexSpec{{
+		Name:   "text_v2",
+		Fields: []TextIndexFieldSpec{{Field: "body", Weight: 2.0}},
+	}}
+	planT, err := Diff(mgr, vText)
+	if err != nil || planT.InSync || len(planT.Actions) != 1 || planT.Actions[0].Kind != "create_text_index" {
+		t.Fatalf("expected create_text_index diff, got %+v err=%v", planT, err)
+	}
+	resT, err := Apply(mgr, vText, ApplyOptions{})
+	if err != nil || len(resT.IndexesCreated) != 1 || resT.IndexesCreated[0] != "items.text_v2" {
+		t.Fatalf("Apply create_text_index: %+v err=%v", resT, err)
+	}
+	planT2, err := Diff(mgr, vText)
+	if err != nil || !planT2.InSync {
+		t.Fatalf("expected InSync after CreateTextIndex, got %+v err=%v", planT2, err)
+	}
+}
+
+func TestLoadTestNamedIndexAndResidualFiltersMatchBaseline(t *testing.T) {
+	schema := SchemaSpec{
+		Name: "named-index",
+		Collections: []CollectionSpec{{
+			Name:           "records",
+			DocumentFormat: "json",
+			Fields: []FieldSpec{
+				{Name: "repo", Type: "string", Cardinality: 5, SampleVals: []string{"r0", "r1", "r2", "r3", "r4"}},
+				{Name: "status", Type: "string", Cardinality: 2, SampleVals: []string{"ok", "err"}},
+				{Name: "tag", Type: "string", Cardinality: 3, SampleVals: []string{"t0", "t1", "t2"}},
+				{Name: "created_at", Type: "int64"},
+			},
+			Indexes: []IndexSpec{
+				{Name: "by_repo", Field: "repo", ValueType: "string"},
+				{Name: "by_status", Field: "status", ValueType: "string"},
+				{Name: "by_created", Field: "created_at", ValueType: "int64"},
+			},
+		}},
+	}
+	wl := WorkloadSpec{
+		Name:      "named-index-wl",
+		ScaleDocs: map[string]int{"records": 200},
+		Queries: []QuerySpec{
+			{
+				Name:       "named_eq",
+				Collection: "records",
+				Filters:    []FilterSpec{{Field: "repo", Op: "eq", Value: "r1"}},
+				Limit:      50,
+			},
+			{
+				Name:       "intersection_with_residual",
+				Collection: "records",
+				Filters: []FilterSpec{
+					{Field: "repo", Op: "eq", Value: "r1"},
+					{Field: "status", Op: "eq", Value: "ok"},
+					{Field: "tag", Op: "eq", Value: "t0"},
+				},
+				Limit: 50,
+			},
+		},
+	}
+	base, err := RunLoadTest(schema, wl, LoadTestOptions{DefaultDocsPerCollection: 200, IterationsPerQuery: 5, Seed: 11, ForceFullScan: true})
+	if err != nil {
+		t.Fatalf("baseline: %v", err)
+	}
+	idx, err := RunLoadTest(schema, wl, LoadTestOptions{DefaultDocsPerCollection: 200, IterationsPerQuery: 5, Seed: 11, ForceFullScan: false})
+	if err != nil {
+		t.Fatalf("indexed: %v", err)
+	}
+	for i := range base.QueryResults {
+		if base.QueryResults[i].DocsReturnedAvg != idx.QueryResults[i].DocsReturnedAvg || idx.QueryResults[i].DocsReturnedAvg == 0 {
+			t.Fatalf("query %q returned mismatch: full_scan=%.1f indexed=%.1f",
+				base.QueryResults[i].QueryName, base.QueryResults[i].DocsReturnedAvg, idx.QueryResults[i].DocsReturnedAvg)
+		}
+	}
+}

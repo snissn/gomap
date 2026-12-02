@@ -482,14 +482,14 @@ func executeBenchQuery(col *collections.Collection, cs CollectionSpec, q QuerySp
 		return len(ids), len(ids), nil
 
 	case "index_intersection":
+		f1Name := resolveIndexField(cs, plan.IndexUsed)
+		f2Name := resolveIndexField(cs, plan.SecondaryIndexUsed)
 		var f1, f2 FilterSpec
 		for _, ef := range eqFilters {
-			if ef.Field == plan.IndexUsed || (f1.Field == "" && ef.Field != "") {
-				if ef.Field == plan.IndexUsed {
-					f1 = ef
-				}
+			if ef.Field == f1Name {
+				f1 = ef
 			}
-			if ef.Field == plan.SecondaryIndexUsed {
+			if ef.Field == f2Name {
 				f2 = ef
 			}
 		}
@@ -505,22 +505,32 @@ func executeBenchQuery(col *collections.Collection, cs CollectionSpec, q QuerySp
 		for _, id := range ids2 {
 			set[string(id)] = struct{}{}
 		}
-		var matched [][]byte
 		for _, id := range ids1 {
-			if _, ok := set[string(id)]; ok {
-				matched = append(matched, id)
+			if _, ok := set[string(id)]; !ok {
+				continue
+			}
+			raw, gErr := col.Get(id)
+			if gErr != nil || len(raw) == 0 {
+				continue
+			}
+			scanned++
+			if matchesRemainingFilters(raw, docFmt, q.Filters, sample, resolveEqVal) {
+				returned++
+				if returned >= limit && q.SortField == "" {
+					break
+				}
 			}
 		}
-		fetched := minInt(len(matched), limit)
-		for i := 0; i < fetched; i++ {
-			_, _ = col.Get(matched[i])
+		if returned > limit {
+			returned = limit
 		}
-		return len(ids1) + len(ids2), fetched, nil
+		return scanned, returned, nil
 
 	case "index_eq":
+		fieldName := resolveIndexField(cs, plan.IndexUsed)
 		var target FilterSpec
 		for _, ef := range eqFilters {
-			if ef.Field == plan.IndexUsed {
+			if ef.Field == fieldName {
 				target = ef
 				break
 			}
@@ -567,15 +577,28 @@ func executeBenchQuery(col *collections.Collection, cs CollectionSpec, q QuerySp
 				opts.Upper = collections.IndexRangeBound{Value: normalizeFilterVal(rf.Max), Inclusive: true}
 			}
 		}
-		docs, _, err := col.FindDocumentsByIndexRange(plan.IndexUsed, opts)
-		if err != nil {
-			return 0, 0, err
-		}
-		for _, d := range docs {
-			scanned++
-			if len(eqFilters) == 0 || matchesRemainingFilters(d.Document, docFmt, q.Filters, sample, resolveEqVal) {
-				returned++
+		hasResidual := len(eqFilters) > 0 || len(textFilters) > 0 || len(rangeFilters) > 1
+		if !hasResidual {
+			docs, _, err := col.FindDocumentsByIndexRange(plan.IndexUsed, opts)
+			if err != nil {
+				return 0, 0, err
 			}
+			return len(docs), len(docs), nil
+		}
+		// When residual filters exist, scan range entries until limit matching docs are collected.
+		opts.Limit = 1 << 20
+		_, err := col.ScanBorrowedDocumentsByIndexRange(plan.IndexUsed, opts, func(rec collections.BorrowedDocumentRecord) (bool, error) {
+			scanned++
+			if matchesRemainingFilters(rec.Document, docFmt, q.Filters, sample, resolveEqVal) {
+				returned++
+				if returned >= limit {
+					return false, nil
+				}
+			}
+			return true, nil
+		})
+		if err != nil {
+			return scanned, returned, err
 		}
 		return scanned, returned, nil
 
@@ -747,4 +770,19 @@ func minInt(a, b int) int {
 		return a
 	}
 	return b
+}
+
+func resolveIndexField(cs CollectionSpec, indexName string) string {
+	for _, idx := range cs.Indexes {
+		if idx.Name == indexName {
+			if idx.Field != "" {
+				return idx.Field
+			}
+			if len(idx.Components) > 0 {
+				return idx.Components[0].Field
+			}
+			return idx.Name
+		}
+	}
+	return indexName
 }
