@@ -1419,6 +1419,18 @@ func (c *Collection) SearchVectorIndexWithBuffer(opts VectorIndexSearchOptions, 
 }
 
 func (c *Collection) searchVectorIndexWithBuffer(opts VectorIndexSearchOptions, buffer *VectorIndexSearchBuffer, coverageLocked bool) (VectorIndexSearchResponse, error) {
+	if opts.AllowedDocIDs != nil {
+		if buffer == nil {
+			return VectorIndexSearchResponse{}, errors.New("collections: vector index search buffer is nil")
+		}
+		buffer.Reset()
+		resp, err := c.SearchVectorIndexFiltered(opts.Context, opts, *opts.AllowedDocIDs)
+		if err != nil {
+			return resp, err
+		}
+		resp.Results = copyOnlineVectorResultsToBuffer(resp.Results, buffer)
+		return resp, nil
+	}
 	if c != nil && c.nativeJSON != nil && c.typedGraphServingPolicy() == nil {
 		response, view, err := c.searchNativeVectorWithBufferReadView(opts, buffer)
 		if view != nil {

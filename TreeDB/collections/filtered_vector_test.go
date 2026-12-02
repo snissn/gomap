@@ -520,3 +520,87 @@ func TestFilteredHybridBM25FAnd3RouteANN(t *testing.T) {
 		})
 	}
 }
+
+func TestSearchVectorIndexWithBufferAllowedDocIDs(t *testing.T) {
+	db, err := backenddb.Open(backenddb.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	mgr := NewCollectionManager(db)
+	t.Cleanup(func() { _ = mgr.Close() })
+
+	meta := CollectionMeta{
+		Name: "buf_filtered",
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatJSON,
+		},
+		VectorIndexes: []VectorIndexDefinition{
+			{
+				Name:           "vec_emb",
+				Field:          "embedding",
+				Dimensions:     4,
+				Metric:         VectorMetricCosine,
+				Strategy:       VectorIndexStrategyColumnGraph,
+				Encoding:       VectorIndexEncodingFloat32,
+				M:              8,
+				EfConstruction: 32,
+				EfSearch:       16,
+			},
+		},
+	}
+	if _, err := mgr.CreateCollection(&meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection(meta.Name)
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	for i := 0; i < 6; i++ {
+		id := fmt.Sprintf("doc-%02d", i)
+		doc := encodeFilteredVectorTestDoc(t, DocumentFormatJSON, id, "all", i, "sample", makeDeterministicUnitVec(i, 4))
+		if _, err := col.Insert([]byte(id), doc); err != nil {
+			t.Fatalf("Insert %s: %v", id, err)
+		}
+	}
+
+	var buf VectorIndexSearchBuffer
+	defer buf.Reset()
+
+	// Non-nil empty AllowedDocIDs MUST return 0 results (never unfiltered neighbors).
+	emptySet := SortedDocIDSet{}
+	emptyResp, err := col.SearchVectorIndexWithBuffer(VectorIndexSearchOptions{
+		Context:       context.Background(),
+		IndexName:     "vec_emb",
+		Query:         makeDeterministicUnitVec(0, 4),
+		TopK:          3,
+		AllowedDocIDs: &emptySet,
+	}, &buf)
+	if err != nil {
+		t.Fatalf("SearchVectorIndexWithBuffer empty allowSet: %v", err)
+	}
+	if len(emptyResp.Results) != 0 || emptyResp.Stats.FilteredRoute != FilteredVectorRouteExactBitmap {
+		t.Fatalf("expected 0 results on empty allowSet, got len=%d route=%q", len(emptyResp.Results), emptyResp.Stats.FilteredRoute)
+	}
+
+	// Non-empty AllowedDocIDs MUST return only allowed doc IDs in buffer.
+	allow := NewSortedDocIDSet([][]byte{[]byte("doc-02"), []byte("doc-04")})
+	filteredResp, err := col.SearchVectorIndexWithBuffer(VectorIndexSearchOptions{
+		Context:       context.Background(),
+		IndexName:     "vec_emb",
+		Query:         makeDeterministicUnitVec(0, 4),
+		TopK:          5,
+		AllowedDocIDs: &allow,
+	}, &buf)
+	if err != nil {
+		t.Fatalf("SearchVectorIndexWithBuffer filtered allowSet: %v", err)
+	}
+	if len(filteredResp.Results) != 2 || filteredResp.Stats.FilteredRoute != FilteredVectorRouteExactBitmap {
+		t.Fatalf("expected 2 filtered results, got len=%d route=%q", len(filteredResp.Results), filteredResp.Stats.FilteredRoute)
+	}
+	for _, hit := range filteredResp.Results {
+		if !sortedDocIDSetContains(allow, hit.ID) {
+			t.Fatalf("SearchVectorIndexWithBuffer returned disallowed doc %q", string(hit.ID))
+		}
+	}
+}
