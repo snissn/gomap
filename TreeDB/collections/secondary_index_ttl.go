@@ -8,6 +8,11 @@ import (
 	"math"
 	"sort"
 	"time"
+
+	backenddb "github.com/snissn/gomap/TreeDB/db"
+	"github.com/snissn/gomap/TreeDB/internal/rootpublication"
+	"github.com/snissn/gomap/TreeDB/tree"
+	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 const (
@@ -16,6 +21,7 @@ const (
 	ttlUnixMillisThreshold = int64(100_000_000_000)
 
 	defaultTTLSweepBatchLimit = 1024
+	ttlDeleteMaxRetries       = 4
 )
 
 // TTLPurgeStats reports work performed by Collection.PurgeExpiredTTL.
@@ -63,9 +69,9 @@ func ParseTTLTimestamp(v CoveringIndexValue) (time.Time, bool) {
 }
 
 // PurgeExpiredTTL scans every TTL secondary index (ExpireAfterSeconds != nil)
-// on the collection for entries whose timestamp is <= (now - ExpireAfterSeconds)
-// and deletes matching documents atomically through the collection delete path
-// (updating primary, all secondary, text, vector, and projected roots).
+// on the collection for entries whose timestamp is <= (now - ExpireAfterSeconds),
+// then revalidates each candidate document inside the deletion transaction
+// before deleting only documents that remain expired at commit time.
 //
 // If maxDeletes > 0, at most maxDeletes documents are deleted and
 // TTLPurgeStats.Truncated is set to true if additional expired documents remain.
@@ -101,7 +107,7 @@ func (c *Collection) PurgeExpiredTTL(ctx context.Context, now time.Time, maxDele
 
 	var stats TTLPurgeStats
 	seen := make(map[string]struct{})
-	var expiredIDs [][]byte
+	var candidateIDs [][]byte
 	hitLimit := false
 
 	for _, idx := range ttlIndexes {
@@ -131,14 +137,14 @@ func (c *Collection) PurgeExpiredTTL(ctx context.Context, now time.Time, maxDele
 				if _, dup := seen[string(docID)]; dup {
 					return true, nil
 				}
-				if maxDeletes > 0 && len(expiredIDs) >= maxDeletes {
+				if maxDeletes > 0 && len(candidateIDs) >= maxDeletes {
 					hitLimit = true
 					stats.Truncated = true
 					return false, nil
 				}
 				idCopy := bytes.Clone(docID)
 				seen[string(idCopy)] = struct{}{}
-				expiredIDs = append(expiredIDs, idCopy)
+				candidateIDs = append(candidateIDs, idCopy)
 				return true, nil
 			})
 			if err != nil {
@@ -147,18 +153,227 @@ func (c *Collection) PurgeExpiredTTL(ctx context.Context, now time.Time, maxDele
 		}
 	}
 
-	if len(expiredIDs) == 0 {
+	if len(candidateIDs) == 0 {
 		return stats, nil
 	}
-	sort.Slice(expiredIDs, func(i, j int) bool {
-		return bytes.Compare(expiredIDs[i], expiredIDs[j]) < 0
+	sort.Slice(candidateIDs, func(i, j int) bool {
+		return bytes.Compare(candidateIDs[i], candidateIDs[j]) < 0
 	})
-	deleted, err := c.DeleteBatch(expiredIDs)
+
+	if hook := c.testPurgeTTLBeforeDeleteHook.Load(); hook != nil && *hook != nil {
+		(*hook)()
+	}
+
+	deleted, err := c.deleteVerifiedExpiredTTL(ctx, candidateIDs, now)
 	if err != nil {
 		return stats, err
 	}
 	stats.DocsDeleted = deleted
 	return stats, nil
+}
+
+func (c *Collection) deleteVerifiedExpiredTTL(ctx context.Context, candidateIDs [][]byte, now time.Time) (int, error) {
+	if c.nativeJSON != nil {
+		return c.deleteNativeVerifiedExpiredTTL(ctx, candidateIDs, now)
+	}
+	return c.deleteLegacyVerifiedExpiredTTL(ctx, candidateIDs, now)
+}
+
+func (c *Collection) deleteNativeVerifiedExpiredTTL(ctx context.Context, candidateIDs [][]byte, now time.Time) (int, error) {
+	if c.manager.isClosing() {
+		return 0, backenddb.ErrClosed
+	}
+	for attempt := 0; attempt < ttlDeleteMaxRetries; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		deleted, retry, err := c.tryDeleteNativeVerifiedExpiredTTLOnce(candidateIDs, now)
+		if err == nil {
+			return deleted, nil
+		}
+		if !retry {
+			return 0, err
+		}
+	}
+	return 0, errors.New("collections: TTL purge aborted after repeated concurrent write conflicts")
+}
+
+func (c *Collection) tryDeleteNativeVerifiedExpiredTTLOnce(candidateIDs [][]byte, now time.Time) (count int, retry bool, resultErr error) {
+	unlockVector, _, err := c.prepareNativeProducerMutation()
+	if err != nil {
+		return 0, false, err
+	}
+	defer unlockVector()
+
+	tx, err := c.nativeJSON.beginPreparedPooled(c.name)
+	if err != nil {
+		return 0, false, err
+	}
+	defer func() { resultErr = errors.Join(resultErr, tx.releasePooled()) }()
+
+	g := tx.binding("")
+	if g == nil {
+		return 0, false, backenddb.ErrNativeSemanticUnsupported
+	}
+	meta := g.probe.meta
+	ttlIndexes, ttlRuntimes, err := compileTTLIndexRuntimes(meta)
+	if err != nil || len(ttlIndexes) == 0 {
+		return 0, false, err
+	}
+
+	format := normalizedDocumentFormat(meta.Options.DocumentFormat)
+	opts := collectionOptions{
+		allowArrayValuesInIndex: meta.Options.AllowArrayValuesInIndex,
+		documentFormat:          format,
+	}
+	if format == DocumentFormatTemplateV1 {
+		opts, err = tx.templateOptions(g, opts)
+		if err != nil {
+			return 0, false, err
+		}
+	}
+
+	stillExpired := make([][]byte, 0, len(candidateIDs))
+	for _, id := range candidateIDs {
+		doc, err := tx.Get(id)
+		if err != nil {
+			if errors.Is(err, tree.ErrKeyNotFound) {
+				continue
+			}
+			return 0, false, err
+		}
+		expired, err := isDocumentTTLExpired(doc, ttlIndexes, ttlRuntimes, opts, now)
+		if err != nil {
+			return 0, false, err
+		}
+		if expired {
+			stillExpired = append(stillExpired, id)
+		}
+	}
+	if len(stillExpired) == 0 {
+		return 0, false, nil
+	}
+	count, err = tx.DeleteBatch(stillExpired)
+	if err != nil {
+		return 0, false, err
+	}
+	if len(tx.members) == 0 {
+		return 0, false, nil
+	}
+	if err = tx.Commit(); err != nil {
+		if errors.Is(err, rootpublication.ErrResourceConflict) {
+			return 0, true, err
+		}
+		return 0, false, err
+	}
+	return count, false, nil
+}
+
+func (c *Collection) deleteLegacyVerifiedExpiredTTL(ctx context.Context, candidateIDs [][]byte, now time.Time) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if err := c.flushBufferedWrites(); err != nil {
+		return 0, err
+	}
+	meta := c.Meta()
+	ttlIndexes, ttlRuntimes, err := compileTTLIndexRuntimes(meta)
+	if err != nil || len(ttlIndexes) == 0 {
+		return 0, err
+	}
+	format := normalizedDocumentFormat(meta.Options.DocumentFormat)
+	opts := collectionOptions{
+		allowArrayValuesInIndex: meta.Options.AllowArrayValuesInIndex,
+		documentFormat:          format,
+	}
+	if format == DocumentFormatTemplateV1 {
+		snap := c.db.AcquireSnapshot()
+		if snap == nil {
+			return 0, backenddb.ErrClosed
+		}
+		defer func() { _ = snap.Close() }()
+		catalog, err := c.catalogForSnapshot(snap)
+		if err != nil {
+			return 0, err
+		}
+		if catalog != nil {
+			opts.templateResolver = &templateV1SnapshotResolver{
+				snap:   snap,
+				rootID: catalog.rootID(collectionTemplateRootName(catalog.meta.Name)),
+			}
+		}
+	}
+	stillExpired := make([][]byte, 0, len(candidateIDs))
+	for _, id := range candidateIDs {
+		doc, err := c.Get(id)
+		if err != nil {
+			return 0, err
+		}
+		if doc == nil {
+			continue
+		}
+		expired, err := isDocumentTTLExpired(doc, ttlIndexes, ttlRuntimes, opts, now)
+		if err != nil {
+			return 0, err
+		}
+		if expired {
+			stillExpired = append(stillExpired, id)
+		}
+	}
+	if len(stillExpired) == 0 {
+		return 0, nil
+	}
+	return c.DeleteBatch(stillExpired)
+}
+
+func compileTTLIndexRuntimes(meta CollectionMeta) ([]IndexDefinition, []indexRuntime, error) {
+	var ttlIndexes []IndexDefinition
+	for _, idx := range meta.Indexes {
+		if idx.ExpireAfterSeconds != nil {
+			ttlIndexes = append(ttlIndexes, idx)
+		}
+	}
+	if len(ttlIndexes) == 0 {
+		return nil, nil, nil
+	}
+	runtimes, err := (insertBatchPlanner{
+		indexes: plannerIndexes(ttlIndexes),
+	}).indexRuntimes()
+	if err != nil {
+		return nil, nil, err
+	}
+	return ttlIndexes, runtimes, nil
+}
+
+func isDocumentTTLExpired(
+	doc []byte,
+	ttlIndexes []IndexDefinition,
+	ttlRuntimes []indexRuntime,
+	opts collectionOptions,
+	now time.Time,
+) (bool, error) {
+	state, err := orderedIndexStateForDocument(doc, ttlRuntimes, opts)
+	if err != nil {
+		return false, err
+	}
+	for i, idx := range ttlIndexes {
+		cutoff := now.Add(-time.Duration(*idx.ExpireAfterSeconds) * time.Second)
+		for _, encodedComp := range state.valuesAt(i) {
+			var val CoveringIndexValue
+			if idx.ValueType == IndexValueBSONOrderedV2 {
+				val, _, err = decodeBSONIndexKeyValueV2(encodedComp)
+			} else {
+				val, _, err = decodeLegacyIndexKeyComponent(idx.ValueType, encodedComp)
+			}
+			if err != nil {
+				return false, err
+			}
+			if ts, ok := ParseTTLTimestamp(val); ok && !ts.After(cutoff) {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
 }
 
 type rawKeyRange struct {
@@ -167,7 +382,7 @@ type rawKeyRange struct {
 }
 
 func ttlIndexScanRanges(idx IndexDefinition, cutoff time.Time) ([]rawKeyRange, error) {
-	// Descending TTL indexes scan the full range (or suffix); keep it simple and exact.
+	// Descending TTL indexes scan the full range; verify exact timestamp <= cutoff.
 	if len(idx.Components) == 1 && idx.Components[0].Direction == IndexDirectionDescending {
 		return []rawKeyRange{{start: nil, end: nil}}, nil
 	}
@@ -223,13 +438,26 @@ func ttlIndexScanRanges(idx IndexDefinition, cutoff time.Time) ([]rawKeyRange, e
 		// 2. String RFC3339/RFC3339Nano entries.
 		strStart := []byte{bsonIndexKeyComponentV2AscendingMarker, bsonIndexKeyTagStringV2}
 		out = append(out, rawKeyRange{start: strStart, end: prefixEnd(strStart)})
-		// 3. DateTime entries <= cutoff.UnixMilli().
+		// 3. BSON DateTime entries <= cutoff.UnixMilli().
 		dtStart := []byte{bsonIndexKeyComponentV2AscendingMarker, bsonIndexKeyTagDateTimeV2}
 		dtEnd, err := encodeAnyIndexComponentInDirectionV2(cutoff, IndexDirectionAscending)
 		if err != nil {
 			return nil, err
 		}
 		out = append(out, rawKeyRange{start: dtStart, end: prefixEnd(dtEnd)})
+		// 4. BSON Timestamp entries <= cutoff.Unix() (T field is uint32 unix seconds).
+		if cutoffSec := cutoff.Unix(); cutoffSec >= 0 {
+			tsStart := []byte{bsonIndexKeyComponentV2AscendingMarker, bsonIndexKeyTagTimestampV2}
+			tsMaxT := uint32(math.MaxUint32)
+			if cutoffSec <= math.MaxUint32 {
+				tsMaxT = uint32(cutoffSec)
+			}
+			tsEnd, err := encodeAnyIndexComponentInDirectionV2(bson.Timestamp{T: tsMaxT, I: math.MaxUint32}, IndexDirectionAscending)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, rawKeyRange{start: tsStart, end: prefixEnd(tsEnd)})
+		}
 		return out, nil
 	default:
 		return nil, fmt.Errorf("collections: unsupported TTL index value type %q", idx.ValueType)

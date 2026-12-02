@@ -817,3 +817,211 @@ func stringsSliceEqual(a, b []string) bool {
 	}
 	return true
 }
+
+func TestTTLPurgeRevalidatesRefreshedDoc(t *testing.T) {
+	expireSec := int64(60)
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+
+	for _, format := range b1Formats() {
+		t.Run(string(format), func(t *testing.T) {
+			db, err := backenddb.Open(backenddb.Options{Dir: t.TempDir()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = db.Close() }()
+			mgr := NewCollectionManager(db)
+			defer func() { _ = mgr.Close() }()
+
+			_, err = mgr.CreateCollection(&CollectionMeta{
+				Name:    "sessions",
+				Options: CollectionOptions{DocumentFormat: format},
+				Indexes: []IndexDefinition{{
+					Name:               "ttl_ts",
+					Field:              "created_at",
+					ValueType:          IndexValueBSONOrderedV2,
+					ExpireAfterSeconds: &expireSec,
+				}},
+			})
+			if err != nil {
+				t.Fatalf("CreateCollection: %v", err)
+			}
+			col, err := mgr.OpenCollection("sessions")
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			expiredTS := now.Add(-120 * time.Second).Unix()
+			freshTS := now.Add(-5 * time.Second).Unix()
+			if _, err := col.InsertBatch(
+				[][]byte{[]byte("s1"), []byte("s2")},
+				[][]byte{
+					b1MarshalDoc(t, format, map[string]any{"_id": "s1", "created_at": expiredTS}),
+					b1MarshalDoc(t, format, map[string]any{"_id": "s2", "created_at": expiredTS}),
+				},
+			); err != nil {
+				t.Fatalf("InsertBatch: %v", err)
+			}
+
+			// Simulate a concurrent writer refreshing s1 between the TTL index scan
+			// and the deletion transaction.
+			refreshedDoc := b1MarshalDoc(t, format, map[string]any{"_id": "s1", "created_at": freshTS})
+			hook := func() {
+				if _, err := col.UpdateBatch([]UpdateBatchItem{{
+					DocumentID: []byte("s1"),
+					Update:     func([]byte) ([]byte, bool, error) { return refreshedDoc, true, nil },
+				}}); err != nil {
+					t.Errorf("concurrent refresh update failed: %v", err)
+				}
+			}
+			col.testPurgeTTLBeforeDeleteHook.Store(&hook)
+			defer col.testPurgeTTLBeforeDeleteHook.Store(nil)
+
+			st, err := col.PurgeExpiredTTL(context.Background(), now, 0)
+			if err != nil {
+				t.Fatalf("PurgeExpiredTTL: %v", err)
+			}
+			if st.DocsDeleted != 1 {
+				t.Fatalf("DocsDeleted=%d want 1 (only s2; refreshed s1 must survive)", st.DocsDeleted)
+			}
+			if doc, err := col.Get([]byte("s1")); err != nil || doc == nil {
+				t.Fatalf("refreshed doc s1 was erroneously deleted: doc=%q err=%v", doc, err)
+			}
+			if doc, err := col.Get([]byte("s2")); err != nil || doc != nil {
+				t.Fatalf("expired doc s2 was not deleted: doc=%q err=%v", doc, err)
+			}
+		})
+	}
+}
+
+func TestTTLBSONTimestampExpiration(t *testing.T) {
+	expireSec := int64(60)
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+
+	db, err := backenddb.Open(backenddb.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	mgr := NewCollectionManager(db)
+	defer func() { _ = mgr.Close() }()
+
+	_, err = mgr.CreateCollection(&CollectionMeta{
+		Name:    "oplog",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatBSON},
+		Indexes: []IndexDefinition{{
+			Name:               "ttl_op_ts",
+			Field:              "ts",
+			ValueType:          IndexValueBSONOrderedV2,
+			ExpireAfterSeconds: &expireSec,
+		}},
+	})
+	if err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("oplog")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	expiredDoc := b1MarshalDoc(t, DocumentFormatBSON, map[string]any{"_id": "t1", "ts": bson.Timestamp{T: 1, I: 1}})
+	freshDoc := b1MarshalDoc(t, DocumentFormatBSON, map[string]any{"_id": "t2", "ts": bson.Timestamp{T: uint32(now.Add(-10 * time.Second).Unix()), I: 1}})
+	if _, err := col.InsertBatch([][]byte{[]byte("t1"), []byte("t2")}, [][]byte{expiredDoc, freshDoc}); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+
+	st, err := col.PurgeExpiredTTL(context.Background(), now, 0)
+	if err != nil {
+		t.Fatalf("PurgeExpiredTTL: %v", err)
+	}
+	if st.DocsDeleted != 1 {
+		t.Fatalf("DocsDeleted=%d want 1", st.DocsDeleted)
+	}
+	if doc, err := col.Get([]byte("t1")); err != nil || doc != nil {
+		t.Fatalf("expired bson.Timestamp doc t1 survived: doc=%q err=%v", doc, err)
+	}
+	if doc, err := col.Get([]byte("t2")); err != nil || doc == nil {
+		t.Fatalf("fresh bson.Timestamp doc t2 missing: doc=%q err=%v", doc, err)
+	}
+}
+
+func TestPartialFilterPreservesLargeInt64AcrossReopen(t *testing.T) {
+	const target int64 = 9007199254740993   // 2^53 + 1
+	const neighbor int64 = 9007199254740992 // 2^53
+
+	for _, format := range b1Formats() {
+		t.Run(string(format), func(t *testing.T) {
+			dir := t.TempDir()
+			pf := &IndexPartialFilter{
+				Conditions: []IndexPartialCondition{
+					{Field: "big_id", Op: IndexPartialOpEq, Value: target},
+					{Field: "big_set", Op: IndexPartialOpIn, Values: []any{target}},
+				},
+			}
+
+			db, err := backenddb.Open(backenddb.Options{Dir: dir})
+			if err != nil {
+				t.Fatal(err)
+			}
+			mgr := NewCollectionManager(db)
+			if _, err := mgr.CreateCollection(&CollectionMeta{
+				Name:    "bigints",
+				Options: CollectionOptions{DocumentFormat: format},
+				Indexes: []IndexDefinition{{
+					Name:          "partial_big",
+					Field:         "tag",
+					ValueType:     IndexValueString,
+					PartialFilter: pf,
+				}},
+			}); err != nil {
+				t.Fatalf("CreateCollection: %v", err)
+			}
+			if err := mgr.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			// Reopen from persisted metadata and verify exact 64-bit integer precision.
+			db, err = backenddb.Open(backenddb.Options{Dir: dir})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = db.Close() }()
+			mgr = NewCollectionManager(db)
+			defer func() { _ = mgr.Close() }()
+			col, err := mgr.OpenCollection("bigints")
+			if err != nil {
+				t.Fatalf("OpenCollection after reopen: %v", err)
+			}
+
+			if _, err := col.InsertBatch(
+				[][]byte{[]byte("exact"), []byte("off_by_one")},
+				[][]byte{
+					b1MarshalDoc(t, format, map[string]any{"_id": "exact", "tag": "hit", "big_id": target, "big_set": target}),
+					b1MarshalDoc(t, format, map[string]any{"_id": "off_by_one", "tag": "hit", "big_id": neighbor, "big_set": neighbor}),
+				},
+			); err != nil {
+				t.Fatalf("InsertBatch after reopen: %v", err)
+			}
+
+			ids, err := col.FindByIndex("partial_big", "hit")
+			if err != nil {
+				t.Fatalf("FindByIndex: %v", err)
+			}
+			if got := b1IDsToStrings(ids); !stringsSliceEqual(got, []string{"exact"}) {
+				t.Fatalf("partial_big matched=%v want [exact] (neighbor %d must not match %d)", got, neighbor, target)
+			}
+
+			// Covering query with exact target PartialFilter must also match after reopen.
+			res, err := col.RunCoveringIndexQuery(context.Background(), CoveringIndexQueryRequest{
+				IndexName:          "partial_big",
+				Kind:               CoveringIndexQueryCount,
+				QueryPartialFilter: pf,
+			})
+			if err != nil || res.Count != 1 {
+				t.Fatalf("covering count=%d err=%v want 1", res.Count, err)
+			}
+		})
+	}
+}

@@ -264,7 +264,7 @@ func TestCollectionBSONOrderedV2MetadataAndEntryCorruptionFailClosed(t *testing.
 	if _, err := mgr.CreateCollection(&CollectionMeta{Name: "users", Options: CollectionOptions{DocumentFormat: DocumentFormatBSON}}); err != nil {
 		t.Fatalf("create collection: %v", err)
 	}
-	bad, err := json.Marshal(collectionMetaDisk{Version: collectionMetaVersion, Name: "users", Options: CollectionOptions{DocumentFormat: DocumentFormatJSON}, Indexes: []IndexDefinition{{Name: "value", Field: "value", ValueType: IndexValueBSONOrderedV2}}})
+	bad, err := json.Marshal(collectionMetaDisk{Version: collectionMetaVersion, Name: "users", Options: CollectionOptions{DocumentFormat: DocumentFormatBSON}, Indexes: []IndexDefinition{{Name: "value", Field: "value", ValueType: IndexValueType("corrupt-v2")}}})
 	if err != nil {
 		t.Fatalf("marshal mismatched metadata: %v", err)
 	}
@@ -289,12 +289,14 @@ func TestCollectionBSONOrderedV2MetadataAndEntryCorruptionFailClosed(t *testing.
 		t.Fatalf("reopen db: %v", err)
 	}
 	defer func() { _ = reopened.Close() }()
-	if _, err := NewCollectionManager(reopened).OpenCollection("users"); err == nil || !strings.Contains(err.Error(), "requires BSON") {
-		t.Fatalf("reopen mismatched BSON v2 metadata err=%v, want fail-closed format validation", err)
+	if _, err := NewCollectionManager(reopened).OpenCollection("users"); err == nil || !strings.Contains(err.Error(), "unsupported value_type") {
+		t.Fatalf("reopen corrupted v2 metadata err=%v, want fail-closed value_type validation", err)
 	}
 }
 
 func TestCollectionBSONOrderedV2MetadataRejectsNonBSONCollections(t *testing.T) {
+	// Wave B1 generalized ordered v2 indexes across json and template-v1, while
+	// unknown document formats must still be rejected.
 	for _, format := range []DocumentFormat{DocumentFormatJSON, DocumentFormatTemplateV1} {
 		t.Run(string(format), func(t *testing.T) {
 			d, err := backenddb.Open(backenddb.Options{Dir: t.TempDir()})
@@ -302,12 +304,21 @@ func TestCollectionBSONOrderedV2MetadataRejectsNonBSONCollections(t *testing.T) 
 				t.Fatalf("open db: %v", err)
 			}
 			defer func() { _ = d.Close() }()
-			_, err = NewCollectionManager(d).CreateCollection(&CollectionMeta{Name: "users", Options: CollectionOptions{DocumentFormat: format}, Indexes: []IndexDefinition{{Name: "value", Field: "value", ValueType: IndexValueBSONOrderedV2}}})
-			if err == nil {
-				t.Fatalf("CreateCollection accepted BSON v2 index for %q", format)
+			if _, err := NewCollectionManager(d).CreateCollection(&CollectionMeta{Name: "users", Options: CollectionOptions{DocumentFormat: format}, Indexes: []IndexDefinition{{Name: "value", Field: "value", ValueType: IndexValueBSONOrderedV2}}}); err != nil {
+				t.Fatalf("CreateCollection ordered v2 index for %q failed: %v", format, err)
 			}
 		})
 	}
+	t.Run("invalid_format", func(t *testing.T) {
+		d, err := backenddb.Open(backenddb.Options{Dir: t.TempDir()})
+		if err != nil {
+			t.Fatalf("open db: %v", err)
+		}
+		defer func() { _ = d.Close() }()
+		if _, err := NewCollectionManager(d).CreateCollection(&CollectionMeta{Name: "users", Options: CollectionOptions{DocumentFormat: DocumentFormat("invalid-format")}, Indexes: []IndexDefinition{{Name: "value", Field: "value", ValueType: IndexValueBSONOrderedV2}}}); err == nil {
+			t.Fatal("CreateCollection accepted invalid document format")
+		}
+	})
 }
 
 func TestCollectionBSONOrderedV2PersistedMalformedSecondaryEntryFailsClosed(t *testing.T) {

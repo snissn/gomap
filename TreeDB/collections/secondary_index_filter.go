@@ -1,6 +1,7 @@
 package collections
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -31,6 +32,60 @@ type IndexPartialCondition struct {
 	Op     IndexPartialOp `json:"op"`
 	Value  any            `json:"value,omitempty"`
 	Values []any          `json:"values,omitempty"`
+}
+
+// UnmarshalJSON decodes partial-filter operands with json.Decoder.UseNumber so
+// 64-bit integers beyond float64 2^53 exact-integer range survive metadata
+// persistence and reopen without precision loss.
+func (c *IndexPartialCondition) UnmarshalJSON(data []byte) error {
+	type rawCondition struct {
+		Field  string         `json:"field"`
+		Op     IndexPartialOp `json:"op"`
+		Value  any            `json:"value,omitempty"`
+		Values []any          `json:"values,omitempty"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	var raw rawCondition
+	if err := dec.Decode(&raw); err != nil {
+		return err
+	}
+	c.Field = raw.Field
+	c.Op = raw.Op
+	if raw.Value != nil {
+		if n, ok := raw.Value.(json.Number); ok {
+			if i, err := n.Int64(); err == nil {
+				c.Value = i
+			} else if f, err := n.Float64(); err == nil {
+				c.Value = f
+			} else {
+				c.Value = n
+			}
+		} else {
+			c.Value = raw.Value
+		}
+	} else {
+		c.Value = nil
+	}
+	if len(raw.Values) > 0 {
+		c.Values = make([]any, len(raw.Values))
+		for i, v := range raw.Values {
+			if n, ok := v.(json.Number); ok {
+				if iv, err := n.Int64(); err == nil {
+					c.Values[i] = iv
+				} else if fv, err := n.Float64(); err == nil {
+					c.Values[i] = fv
+				} else {
+					c.Values[i] = n
+				}
+			} else {
+				c.Values[i] = v
+			}
+		}
+	} else {
+		c.Values = nil
+	}
+	return nil
 }
 
 // IndexPartialFilter is a conjunction (AND) of scalar field predicates.

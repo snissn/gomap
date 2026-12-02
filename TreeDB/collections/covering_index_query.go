@@ -528,6 +528,7 @@ func visitLegacySecondaryIndexRangeWithSnapshotLocked(
 		}
 		var chosenKey []byte
 		var tombstone bool
+		var advanceBuffered, advancePersisted bool
 		if bValid && pValid {
 			bk := bufferedIt.UnsafeKey()
 			pk := persistedIt.UnsafeKey()
@@ -539,36 +540,43 @@ func visitLegacySecondaryIndexRangeWithSnapshotLocked(
 				chosenKey = bk
 				_, _, flags := bufferedIt.UnsafeEntry()
 				tombstone = flags&node.FlagTombstone != 0
-				bufferedIt.Next()
-				persistedIt.Next()
+				advanceBuffered = true
+				advancePersisted = true
 			} else if cmp < 0 {
 				chosenKey = bk
 				_, _, flags := bufferedIt.UnsafeEntry()
 				tombstone = flags&node.FlagTombstone != 0
-				bufferedIt.Next()
+				advanceBuffered = true
 			} else {
 				chosenKey = pk
 				_, _, flags := persistedIt.UnsafeEntry()
 				tombstone = flags&node.FlagTombstone != 0
-				persistedIt.Next()
+				advancePersisted = true
 			}
 		} else if bValid {
 			chosenKey = bufferedIt.UnsafeKey()
 			_, _, flags := bufferedIt.UnsafeEntry()
 			tombstone = flags&node.FlagTombstone != 0
-			bufferedIt.Next()
+			advanceBuffered = true
 		} else {
 			chosenKey = persistedIt.UnsafeKey()
 			_, _, flags := persistedIt.UnsafeEntry()
 			tombstone = flags&node.FlagTombstone != 0
+			advancePersisted = true
+		}
+		// Consume borrowed UnsafeKey() bytes BEFORE advancing the iterator, as
+		// Next() may overwrite the reusable prefix-compressed scratch.
+		if !tombstone {
+			cont, err := visit(chosenKey)
+			if err != nil || !cont {
+				return err
+			}
+		}
+		if advanceBuffered {
+			bufferedIt.Next()
+		}
+		if advancePersisted {
 			persistedIt.Next()
-		}
-		if tombstone {
-			continue
-		}
-		cont, err := visit(chosenKey)
-		if err != nil || !cont {
-			return err
 		}
 	}
 }

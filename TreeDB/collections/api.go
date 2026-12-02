@@ -456,36 +456,37 @@ type cachedCollectionCatalog struct {
 type Collection struct {
 	nativeSchemaCoordinator *collectionSchemaCoordinator
 	// nativeOperationLocalReads keeps admitted temporary read backing out of global pools.
-	nativeOperationLocalReads  bool
-	nativeJSON                 *NativeJSONManager
-	typedGraphReconcile        *typedGraphReconcileToken
-	db                         *backenddb.DB
-	manager                    *CollectionManager
-	writeDomain                *collectionWriteDomain
-	commandWALRawPublishLocked bool
-	name                       string
-	meta                       atomic.Pointer[CollectionMeta]
-	catalogMu                  sync.RWMutex
-	catalogCommitSeq           uint64
-	catalogSystemRoot          uint64
-	catalog                    *collectionCatalog
-	catalogCache               atomic.Pointer[cachedCollectionCatalog]
-	insertStatsMu              sync.RWMutex
-	lastInsertStats            *CollectionInsertStats
-	updateStatsMu              sync.RWMutex
-	lastUpdateStats            *CollectionUpdateStats
-	documentScanStatsMu        sync.RWMutex
-	lastDocumentScanStats      *CollectionDocumentScanStats
-	vectorIndexLoadMu          sync.Mutex
-	vectorIndexMutationMu      sync.Mutex
-	vectorIndexesMu            sync.RWMutex
-	vectorIndexes              map[string]*columnGraphPartitionLiveCarrier
-	vectorPreparedSearchMu     sync.Mutex
-	vectorPreparedSearch       map[columnVectorGraphSharedPreparedSearchKey]*columnVectorGraphSharedPreparedSearchCacheEntry
-	vectorPreparedSearchHits   uint64
-	vectorPreparedSearchMisses uint64
-	vectorPreparedSearchWaits  uint64
-	vectorPreparedSearchBuilds uint64
+	nativeOperationLocalReads    bool
+	nativeJSON                   *NativeJSONManager
+	typedGraphReconcile          *typedGraphReconcileToken
+	db                           *backenddb.DB
+	manager                      *CollectionManager
+	writeDomain                  *collectionWriteDomain
+	commandWALRawPublishLocked   bool
+	name                         string
+	meta                         atomic.Pointer[CollectionMeta]
+	catalogMu                    sync.RWMutex
+	catalogCommitSeq             uint64
+	catalogSystemRoot            uint64
+	catalog                      *collectionCatalog
+	catalogCache                 atomic.Pointer[cachedCollectionCatalog]
+	insertStatsMu                sync.RWMutex
+	lastInsertStats              *CollectionInsertStats
+	updateStatsMu                sync.RWMutex
+	lastUpdateStats              *CollectionUpdateStats
+	documentScanStatsMu          sync.RWMutex
+	lastDocumentScanStats        *CollectionDocumentScanStats
+	vectorIndexLoadMu            sync.Mutex
+	testPurgeTTLBeforeDeleteHook atomic.Pointer[func()]
+	vectorIndexMutationMu        sync.Mutex
+	vectorIndexesMu              sync.RWMutex
+	vectorIndexes                map[string]*columnGraphPartitionLiveCarrier
+	vectorPreparedSearchMu       sync.Mutex
+	vectorPreparedSearch         map[columnVectorGraphSharedPreparedSearchKey]*columnVectorGraphSharedPreparedSearchCacheEntry
+	vectorPreparedSearchHits     uint64
+	vectorPreparedSearchMisses   uint64
+	vectorPreparedSearchWaits    uint64
+	vectorPreparedSearchBuilds   uint64
 
 	vectorBufferedSearchMu            sync.Mutex
 	vectorBufferedSearch              map[collectionVectorIndexPreparedSearchCacheSlot]*collectionVectorIndexPreparedSearchCacheEntry

@@ -5693,6 +5693,11 @@ func (s *Server) createIndexesResponse(command wire.Document) (wire.Document, er
 			return commandError(commandCodeBadValue, "BadValue", err.Error())
 		}
 		meta := s.defaultCollectionMeta(name)
+		for _, def := range scalarDefs {
+			if def.ValueType == collections.IndexValueBSONOrderedV2 && meta.Options.DocumentFormat != collections.DocumentFormatBSON {
+				return commandError(commandCodeBadValue, "BadValue", fmt.Sprintf("Mongo gateway createIndexes index %q requires BSON document_format or explicit treedbValueType", def.Name))
+			}
+		}
 		if len(vectorDefs) != 0 && meta.Options.DocumentFormat == collections.DocumentFormatBSON {
 			return commandError(commandCodeBadValue, "BadValue", "Mongo BSON vector indexes are unsupported; ColumnGraph BSON support is not implemented")
 		}
@@ -5748,6 +5753,9 @@ func (s *Server) createIndexesResponse(command wire.Document) (wire.Document, er
 				return err
 			}
 			for _, def := range scalarDefs {
+				if def.ValueType == collections.IndexValueBSONOrderedV2 && meta.Options.DocumentFormat != collections.DocumentFormatBSON {
+					return fmt.Errorf("Mongo gateway createIndexes index %q requires BSON document_format or explicit treedbValueType", def.Name)
+				}
 				if existing, ok := findIndexDefinition(meta.Indexes, def.Name); ok && sameIndexDefinition(existing, def) {
 					continue
 				}
@@ -5806,6 +5814,9 @@ func (s *Server) createIndexesResponse(command wire.Document) (wire.Document, er
 		return commandError(commandCodeBadValue, "BadValue", err.Error())
 	}
 	for _, def := range scalarDefs {
+		if def.ValueType == collections.IndexValueBSONOrderedV2 && meta.Options.DocumentFormat != collections.DocumentFormatBSON {
+			return commandError(commandCodeBadValue, "BadValue", fmt.Sprintf("Mongo gateway createIndexes index %q requires BSON document_format or explicit treedbValueType", def.Name))
+		}
 		if existing, ok := findIndexDefinition(meta.Indexes, def.Name); ok && sameIndexDefinition(existing, def) {
 			continue
 		}
