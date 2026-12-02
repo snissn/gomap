@@ -834,8 +834,9 @@ func decodeColumnHNSWSearchPackEnvelopeMetadataWithContext(ctx context.Context, 
 	if layerCount32 > opts.MaxLayers || uint64(layerCount32) > uint64(math.MaxInt) {
 		return columnHNSWSearchPack{}, opts, fmt.Errorf("collections: hnsw_search_pack_v1 adjacency layer count=%d exceeds cap=%d", layerCount32, opts.MaxLayers)
 	}
-	if metric := hnswPackU16(raw, columnHNSWSearchPackHeaderMetricOffset); metric != columnHNSWSearchPackMetricCosineNormalizedDot {
-		return columnHNSWSearchPack{}, opts, fmt.Errorf("collections: hnsw_search_pack_v1 metric=%d want cosine_normalized_dot", metric)
+	decodedMetric, err := columnHNSWSearchPackMetricDecode(hnswPackU16(raw, columnHNSWSearchPackHeaderMetricOffset))
+	if err != nil {
+		return columnHNSWSearchPack{}, opts, err
 	}
 	if encoding := hnswPackU16(raw, columnHNSWSearchPackHeaderEncodingOffset); encoding != columnHNSWSearchPackEncodingFloat32 {
 		return columnHNSWSearchPack{}, opts, fmt.Errorf("collections: hnsw_search_pack_v1 encoding=%d want float32", encoding)
@@ -982,6 +983,7 @@ func decodeColumnHNSWSearchPackEnvelopeMetadataWithContext(ctx context.Context, 
 	pack := columnHNSWSearchPack{
 		Header: columnHNSWSearchPackHeader{
 			Version:                   version,
+			Metric:                    decodedMetric,
 			Rows:                      int(rows64),
 			Dimensions:                int(dims32),
 			VectorStride:              int(stride32),

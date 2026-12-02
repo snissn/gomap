@@ -1134,3 +1134,45 @@ insert-only, post-base insert, and mutated collections via aggregate metadata
 (insert-only only), pinned query-ready `QRBG`/`QRDG` execution, or parallel
 `ScanBorrowedDocumentsParallel` + `RowFieldProjector` fallback when full
 retained document payloads are available.
+
+
+### Online incremental vector serving and L2 / InnerProduct metrics (#6057)
+
+`column_graph` float32 vector indexes support `VectorMetricCosine`,
+`VectorMetricL2`, and `VectorMetricInnerProduct`. Higher-is-better
+`VectorIndexSearchResult.Score` semantics match `SearchVectorsExact`
+(`VectorSearchResult.Distance`) and break exact ties deterministically by
+`(Score desc, ID asc)`:
+
+- `VectorMetricCosine`: `Score = dot(q, v) / (||q|| * ||v||)` (`Distance = 1 - Score`); zero-magnitude vectors are rejected.
+- `VectorMetricL2`: `Score = -||q - v||^2` (`Distance = ||q - v||^2`); zero-magnitude vectors are valid.
+- `VectorMetricInnerProduct`: `Score = dot(q, v)` (`Distance = -dot(q, v)`); zero-magnitude vectors are valid.
+
+Fresh vector mutations (`Insert`, `InsertBatch`, `Update`, `UpdateBatch`,
+`Delete`, `DeleteBatch`) across `json`, `template-v1`, and `bson` collections
+are immediately searchable without an offline rebuild cycle:
+
+- Per-index online state is published lock-free via an immutable snapshot
+  (`baseGraphGeneration`, base-ordinal tombstone bitset, and bounded contiguous
+  `float32` delta buffer defaulting to `DefaultOnlineVectorDeltaMaxVectors = 4096`,
+  configurable via `VectorIndexDefinition.OnlineDeltaMaxVectors`).
+- Queries before any base `column_graph` is built serve directly from the online
+  delta buffer (`VectorIndexSearchPathOnlineDelta`).
+- Queries with a healthy base `column_graph` and post-build mutations traverse
+  the base HNSW graph while skipping tombstoned base ordinals on result admission
+  (still expanding tombstoned nodes so graph connectivity never degrades), score
+  all live delta vectors with SIMD batch scoring, and merge deterministically
+  into top-K (`VectorIndexSearchPathOnlineHybridHNSW`).
+- Reopen durability rehydrates online delta and tombstone state deterministically
+  from persisted primary documents and any persisted base `column_graph` without
+  introducing a new Command WAL record type.
+- Explicit corruption or asset mismatch (`VectorIndexReasonColumnGraphCorrupt`,
+  `VectorIndexReasonColumnGraphAssetMismatch`) remains strictly fail-closed and
+  never falls back to the online delta buffer.
+- `Collection.CompactVectorIndex(ctx, indexName)` rebuilds a fresh immutable
+  `column_graph` + `hnsw_search_pack` generation (or compacts dead slots in the
+  delta arena when physical typed-column assets are not enabled), carries forward
+  concurrent writes, invalidates prepared search caches, and clears covered
+  deltas and tombstones. Automatic background compaction triggers when live delta
+  count reaches `OnlineDeltaMaxVectors` or base tombstone ratio reaches `20%`,
+  with cancellation and wait-group draining on `CollectionManager.Close`.

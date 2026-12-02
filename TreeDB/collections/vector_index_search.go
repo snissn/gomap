@@ -985,6 +985,7 @@ type VectorIndexSearcher struct {
 	scratch      columnVectorGraphNativeSearchScratch
 	readerLast   columnPhysicalRowReaderStats
 	routeStats   vectorIndexSearchRouteStats
+	onlineSnap   *onlineVectorIndexSnapshot
 	closed       bool
 }
 
@@ -1201,6 +1202,22 @@ func (c *Collection) SearchVectorIndex(opts VectorIndexSearchOptions) (VectorInd
 	}
 	if unsupportedFilterOption != "" {
 		return VectorIndexSearchResponse{}, fmt.Errorf("%w: vector index SearchVectorIndex does not support %s; use the supported typed ColumnGraph filtering route for declared scalar filters", ErrVectorIndexSearchUnavailable, unsupportedFilterOption)
+	}
+	if !c.hasCleanOnlineBase(opts.IndexName) {
+		if onlineSnap, onlineStatus, onlineErr := c.onlineVectorSnapshot(opts.IndexName); onlineErr != nil {
+			return VectorIndexSearchResponse{
+				IndexName: opts.IndexName,
+				Strategy:  onlineStatus.Strategy,
+				Status:    onlineStatus,
+			}, onlineErr
+		} else if onlineSnap != nil {
+			if onlineSnap.baseGraphGeneration != 0 {
+				return c.searchVectorIndexOnlineHybrid(opts, onlineSnap)
+			}
+			if !onlineStatus.Loaded {
+				return c.searchVectorIndexOnlineDeltaOnly(opts, onlineSnap)
+			}
+		}
 	}
 	if collectionSearchVectorIndexCanUseBufferedNoDocumentRoute(opts) {
 		response, err := c.searchVectorIndexPreparedNoDocumentOwned(opts)
@@ -1427,6 +1444,32 @@ func (c *Collection) searchVectorIndexWithBuffer(opts VectorIndexSearchOptions, 
 	if err != nil {
 		buffer.Reset()
 		return VectorIndexSearchResponse{}, err
+	}
+	if !c.hasCleanOnlineBase(opts.IndexName) {
+		if onlineSnap, onlineStatus, onlineErr := c.onlineVectorSnapshot(opts.IndexName); onlineErr != nil {
+			buffer.Reset()
+			return VectorIndexSearchResponse{
+				IndexName: opts.IndexName,
+				Strategy:  onlineStatus.Strategy,
+				Status:    onlineStatus,
+			}, onlineErr
+		} else if onlineSnap != nil {
+			var resp VectorIndexSearchResponse
+			var err error
+			if onlineSnap.baseGraphGeneration != 0 {
+				resp, err = c.searchVectorIndexOnlineHybrid(opts, onlineSnap)
+			} else if !onlineStatus.Loaded {
+				resp, err = c.searchVectorIndexOnlineDeltaOnly(opts, onlineSnap)
+			}
+			if err != nil {
+				buffer.Reset()
+				return resp, err
+			}
+			if resp.Path != "" {
+				resp.Results = copyOnlineVectorResultsToBuffer(resp.Results, buffer)
+				return resp, nil
+			}
+		}
 	}
 	queryMode, err := normalizeVectorIndexSearchQueryMode(opts.QueryMode, opts.QuantizedIndexName, opts.QuantizedRerankCandidates, opts.TopK)
 	if err != nil {
@@ -1873,14 +1916,14 @@ func (c *Collection) openVectorIndexSearcherUnderStorageBarrier(opts VectorIndex
 		}
 		return nil, response, fmt.Errorf("%w: vector index %q uses unsupported strategy %q", ErrVectorIndexSearchUnavailable, def.Name, def.Strategy)
 	}
-	if def.Metric != VectorMetricCosine {
+	if _, err := normalizeVectorMetric(def.Metric); err != nil {
 		response.Status = VectorIndexStatus{
 			Name:     def.Name,
 			Strategy: def.Strategy,
 			State:    VectorIndexStateColumnGraphUnavailable,
 			Reason:   VectorIndexReasonColumnGraphUnsupportedMetric,
 		}
-		return nil, response, fmt.Errorf("%w: column_graph vector index %q uses metric %q; native reader currently supports only %q", ErrVectorIndexSearchUnavailable, def.Name, def.Metric, VectorMetricCosine)
+		return nil, response, fmt.Errorf("%w: column_graph vector index %q uses unsupported metric %q", ErrVectorIndexSearchUnavailable, def.Name, def.Metric)
 	}
 	reader, err := c.openColumnVectorGraphPhysicalRowReaderAtSnapshot(def.Name, snap, columnVectorGraphPhysicalRowReaderOptions{
 		MaxDecodedBlocks: opts.MaxDecodedBlocks,

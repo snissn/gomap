@@ -178,6 +178,9 @@ func (c *Collection) replaceSourceDocumentsAtomicModeSchemaLocked(parentID []byt
 				reconcileIDs = append(reconcileIDs, id)
 			}
 		}
+		if c.typedGraphServingPolicy() == nil {
+			c.invalidateOnlineVectorStates()
+		}
 		var notifyErr error
 		if _, replaying := replay.ReplayAssignedLSN(); replaying {
 			// Replay folded an already-restored partition-live carrier into the

@@ -421,9 +421,9 @@ func (c *Collection) openCollectionVectorIndexPreparedExactSearch(opts VectorInd
 		response.Status = VectorIndexStatus{Name: def.Name, Strategy: def.Strategy, State: VectorIndexStateColumnGraphUnavailable, Reason: VectorIndexReasonUnsupportedStrategy}
 		return nil, response, fmt.Errorf("%w: vector index %q SearchVectorIndexWithBuffer requires column_graph strategy; got unsupported strategy %q", ErrVectorIndexSearchUnavailable, def.Name, def.Strategy)
 	}
-	if def.Metric != VectorMetricCosine {
+	if _, err := normalizeVectorMetric(def.Metric); err != nil {
 		response.Status = VectorIndexStatus{Name: def.Name, Strategy: def.Strategy, State: VectorIndexStateColumnGraphUnavailable, Reason: VectorIndexReasonColumnGraphUnsupportedMetric}
-		return nil, response, fmt.Errorf("%w: vector index %q SearchVectorIndexWithBuffer requires cosine column_graph state; got metric %q", ErrVectorIndexSearchUnavailable, def.Name, def.Metric)
+		return nil, response, fmt.Errorf("%w: vector index %q SearchVectorIndexWithBuffer uses unsupported metric %q", ErrVectorIndexSearchUnavailable, def.Name, def.Metric)
 	}
 
 	readerDef, graph, view, err := c.columnVectorGraphPhysicalRowReaderSnapshotViewAtSnapshot(def.Name, snap)

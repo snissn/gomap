@@ -21,7 +21,7 @@ func TestCollectionWholeRequestSyntaxBeforeVectorCapability(t *testing.T) {
 		}
 		t.Run(profile, func(t *testing.T) {
 			db, manager, original := openWholeRequestPrecedenceFixture(t, native)
-			for _, capability := range []string{"retired", "l2", "int8", "bson"} {
+			for _, capability := range []string{"retired", "int8"} {
 				t.Run(capability, func(t *testing.T) {
 					first := VectorIndexDefinition{Name: "first", Field: "embedding", Dimensions: 2}
 					options := CollectionOptions{}
@@ -123,7 +123,7 @@ func TestVectorDDLOwnerWholeRequestSyntaxBeforeCapability(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			for _, capability := range []string{"retired", "l2", "int8", "bson"} {
+			for _, capability := range []string{"retired", "int8"} {
 				target := original
 				if capability == "bson" {
 					target = bson

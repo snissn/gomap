@@ -123,8 +123,8 @@ func buildColumnHNSWSearchPackInputWithoutVectors(def VectorIndexDefinition, gra
 // buildColumnHNSWSearchPackInputBinding shares graph serialization while keeping
 // semantic source-V2 binding mutually exclusive with physical row references.
 func buildColumnHNSWSearchPackInputBinding(def VectorIndexDefinition, graph columnVectorGraphManifestSnapshot, rows []columnVectorGraphAssetRow, sourceV2 bool) (columnHNSWSearchPackBuildInput, error) {
-	if def.Metric != VectorMetricCosine {
-		return columnHNSWSearchPackBuildInput{}, fmt.Errorf("collections: hnsw search pack supports only metric %q, got %q", VectorMetricCosine, def.Metric)
+	if _, err := normalizeVectorMetric(def.Metric); err != nil {
+		return columnHNSWSearchPackBuildInput{}, fmt.Errorf("collections: hnsw search pack: %w", err)
 	}
 	if def.Encoding != VectorIndexEncodingFloat32 {
 		return columnHNSWSearchPackBuildInput{}, fmt.Errorf("collections: hnsw search pack supports only encoding %q, got %q", VectorIndexEncodingFloat32, def.Encoding)
@@ -171,6 +171,7 @@ func buildColumnHNSWSearchPackInputBinding(def VectorIndexDefinition, graph colu
 	}
 	return columnHNSWSearchPackBuildInput{
 		SourceV2:       sourceV2,
+		Metric:         def.Metric,
 		Rows:           len(rows),
 		Dimensions:     def.Dimensions,
 		VectorStride:   stride,

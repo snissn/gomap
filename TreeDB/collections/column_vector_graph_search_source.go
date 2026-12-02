@@ -245,7 +245,7 @@ func (s *columnVectorGraphSearchSource) scoreOrdinal(plan *columnVectorGraphSear
 		}
 	}
 	scoreStart := columnVectorGraphNativeSearchStartDistanceKernel(stats)
-	score, err := columnVectorGraphNativeCosineScoreVector(query, queryInvNorm, ordinal, vector, invNorm)
+	score, err := columnVectorGraphNativeMetricScoreVector(s.reader.def.Metric, query, queryInvNorm, ordinal, vector, invNorm)
 	columnVectorGraphNativeSearchFinishDistanceKernel(stats, scoreStart)
 	if err != nil {
 		return 0, err
@@ -283,7 +283,7 @@ func (s *columnVectorGraphSearchSource) scoreOrdinals(plan *columnVectorGraphSea
 }
 
 func (s *columnVectorGraphSearchSource) scoreOrdinalsIndexed(plan *columnVectorGraphSearchPlan, query []float32, queryInvNorm float32, ordinals []int, dst []float64, scratch *columnVectorGraphNativeSearchScratch, stats *columnVectorGraphNativeSearchStats) ([]float64, bool, error) {
-	if s == nil || s.reader == nil || s.vectorKind != columnVectorGraphSearchVectorSourceTypedColumn || (s.normKind != columnVectorGraphSearchNormSourceInvNormByOrdinal && s.normKind != columnVectorGraphSearchNormSourceImplicitUnit) || s.dims <= 0 || len(query) != s.dims || len(ordinals) == 0 || scratch == nil {
+	if s == nil || s.reader == nil || s.reader.def.Metric == VectorMetricL2 || s.vectorKind != columnVectorGraphSearchVectorSourceTypedColumn || (s.normKind != columnVectorGraphSearchNormSourceInvNormByOrdinal && s.normKind != columnVectorGraphSearchNormSourceImplicitUnit) || s.dims <= 0 || len(query) != s.dims || len(ordinals) == 0 || scratch == nil {
 		return dst, false, nil
 	}
 	if s.invNormSource != nil && (s.invNormSource.closed || (s.invNormSource.handle != nil && s.invNormSource.handle.Released())) {
@@ -356,7 +356,7 @@ func (s *columnVectorGraphSearchSource) scoreOrdinalsIndexed(plan *columnVectorG
 			if s.normKind != columnVectorGraphSearchNormSourceImplicitUnit {
 				invNorm = s.invNormByOrdinal[ordinal]
 			}
-			score, err := columnVectorGraphNativeCosineScoreDot(query, queryInvNorm, ordinal, float64(dots[i]), part.values[loc.rowIndex*s.dims:loc.rowIndex*s.dims+s.dims], invNorm)
+			score, err := columnVectorGraphNativeMetricScoreDot(s.reader.def.Metric, query, queryInvNorm, ordinal, float64(dots[i]), part.values[loc.rowIndex*s.dims:loc.rowIndex*s.dims+s.dims], invNorm)
 			if err != nil {
 				return dst, true, err
 			}

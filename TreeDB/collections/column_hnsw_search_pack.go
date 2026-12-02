@@ -101,6 +101,8 @@ const (
 	columnHNSWSearchPackEntryChecksumOffset  = 32
 
 	columnHNSWSearchPackMetricCosineNormalizedDot = uint16(1)
+	columnHNSWSearchPackMetricL2                  = uint16(2)
+	columnHNSWSearchPackMetricInnerProduct        = uint16(3)
 	columnHNSWSearchPackEncodingFloat32           = uint16(1)
 
 	columnHNSWSearchPackNoEntryOrdinal = ^uint64(0)
@@ -173,9 +175,36 @@ type columnHNSWSearchPackBaseIdentity struct {
 	SchemaHash         uint64
 }
 
+func columnHNSWSearchPackMetricEncode(metric VectorMetric) (uint16, error) {
+	switch metric {
+	case VectorMetricCosine:
+		return columnHNSWSearchPackMetricCosineNormalizedDot, nil
+	case VectorMetricL2:
+		return columnHNSWSearchPackMetricL2, nil
+	case VectorMetricInnerProduct:
+		return columnHNSWSearchPackMetricInnerProduct, nil
+	default:
+		return 0, fmt.Errorf("collections: unsupported hnsw_search_pack_v1 metric %q", metric)
+	}
+}
+
+func columnHNSWSearchPackMetricDecode(raw uint16) (VectorMetric, error) {
+	switch raw {
+	case columnHNSWSearchPackMetricCosineNormalizedDot:
+		return VectorMetricCosine, nil
+	case columnHNSWSearchPackMetricL2:
+		return VectorMetricL2, nil
+	case columnHNSWSearchPackMetricInnerProduct:
+		return VectorMetricInnerProduct, nil
+	default:
+		return VectorMetricCosine, fmt.Errorf("collections: hnsw_search_pack_v1 unsupported metric=%d", raw)
+	}
+}
+
 type columnHNSWSearchPackBuildInput struct {
 	// SourceV2 requires Vamana, a semantic membership digest, and no legacy base/row references.
 	SourceV2       bool
+	Metric         VectorMetric
 	Rows           int
 	Dimensions     int
 	VectorStride   int
@@ -250,6 +279,7 @@ type columnHNSWSearchPack struct {
 
 type columnHNSWSearchPackHeader struct {
 	Version                   uint16
+	Metric                    VectorMetric
 	Rows                      int
 	Dimensions                int
 	VectorStride              int
@@ -422,7 +452,11 @@ func finishColumnHNSWSearchPack(raw []byte, input columnHNSWSearchPackBuildInput
 	putHNSWPackU64(raw, columnHNSWSearchPackHeaderRowsOffset, uint64(input.Rows))
 	putHNSWPackU32(raw, columnHNSWSearchPackHeaderDimensionsOffset, uint32(input.Dimensions))
 	putHNSWPackU32(raw, columnHNSWSearchPackHeaderVectorStrideOffset, uint32(input.VectorStride))
-	putHNSWPackU16(raw, columnHNSWSearchPackHeaderMetricOffset, columnHNSWSearchPackMetricCosineNormalizedDot)
+	metricCode, err := columnHNSWSearchPackMetricEncode(input.Metric)
+	if err != nil {
+		metricCode = columnHNSWSearchPackMetricCosineNormalizedDot
+	}
+	putHNSWPackU16(raw, columnHNSWSearchPackHeaderMetricOffset, metricCode)
 	putHNSWPackU16(raw, columnHNSWSearchPackHeaderEncodingOffset, columnHNSWSearchPackEncodingFloat32)
 	maxLayer := uint32(columnHNSWSearchPackNoMaxLayer)
 	if input.MaxLayer >= 0 {
@@ -821,21 +855,30 @@ func writeColumnHNSWSearchPackStreamSection(w io.Writer, scratch []byte, s colum
 				if len(row.Vector) != input.Dimensions {
 					return fmt.Errorf("collections: hnsw search pack row[%d] vector dims=%d want %d", ordinal, len(row.Vector), input.Dimensions)
 				}
-				inv := row.InvNorm
-				if inv <= 0 || math.IsNaN(float64(inv)) || math.IsInf(float64(inv), 0) {
-					var err error
-					inv, err = columnVectorGraphInvNorm(row.Vector)
-					if err != nil {
-						return fmt.Errorf("collections: hnsw search pack row[%d] inverse norm: %w", ordinal, err)
-					}
-				}
 				base := (ordinal - start) * input.VectorStride * 4
-				for dim, value := range row.Vector {
-					normalized := value * inv
-					if math.IsNaN(float64(normalized)) || math.IsInf(float64(normalized), 0) {
-						return fmt.Errorf("collections: hnsw search pack row[%d] normalized vector[%d] is not finite", ordinal, dim)
+				if input.Metric == VectorMetricCosine {
+					inv := row.InvNorm
+					if inv <= 0 || math.IsNaN(float64(inv)) || math.IsInf(float64(inv), 0) {
+						var err error
+						inv, err = columnVectorGraphInvNorm(row.Vector)
+						if err != nil {
+							return fmt.Errorf("collections: hnsw search pack row[%d] inverse norm: %w", ordinal, err)
+						}
 					}
-					binary.LittleEndian.PutUint32(part[base+dim*4:], math.Float32bits(normalized))
+					for dim, value := range row.Vector {
+						normalized := value * inv
+						if math.IsNaN(float64(normalized)) || math.IsInf(float64(normalized), 0) {
+							return fmt.Errorf("collections: hnsw search pack row[%d] normalized vector[%d] is not finite", ordinal, dim)
+						}
+						binary.LittleEndian.PutUint32(part[base+dim*4:], math.Float32bits(normalized))
+					}
+				} else {
+					for dim, value := range row.Vector {
+						if math.IsNaN(float64(value)) || math.IsInf(float64(value), 0) {
+							return fmt.Errorf("collections: hnsw search pack row[%d] vector[%d] is not finite", ordinal, dim)
+						}
+						binary.LittleEndian.PutUint32(part[base+dim*4:], math.Float32bits(value))
+					}
 				}
 			}
 			if err := writeColumnHNSWSearchPackStreamAll(w, part); err != nil {
@@ -998,8 +1041,9 @@ func decodeColumnHNSWSearchPack(raw []byte, opts columnHNSWSearchPackDecodeOptio
 	if layerCount32 > opts.MaxLayers || uint64(layerCount32) > uint64(math.MaxInt) {
 		return columnHNSWSearchPack{}, fmt.Errorf("collections: hnsw_search_pack_v1 adjacency layer count=%d exceeds cap=%d", layerCount32, opts.MaxLayers)
 	}
-	if metric := hnswPackU16(raw, columnHNSWSearchPackHeaderMetricOffset); metric != columnHNSWSearchPackMetricCosineNormalizedDot {
-		return columnHNSWSearchPack{}, fmt.Errorf("collections: hnsw_search_pack_v1 metric=%d want cosine_normalized_dot", metric)
+	decodedMetric, err := columnHNSWSearchPackMetricDecode(hnswPackU16(raw, columnHNSWSearchPackHeaderMetricOffset))
+	if err != nil {
+		return columnHNSWSearchPack{}, err
 	}
 	if encoding := hnswPackU16(raw, columnHNSWSearchPackHeaderEncodingOffset); encoding != columnHNSWSearchPackEncodingFloat32 {
 		return columnHNSWSearchPack{}, fmt.Errorf("collections: hnsw_search_pack_v1 encoding=%d want float32", encoding)
@@ -1125,6 +1169,7 @@ func decodeColumnHNSWSearchPack(raw []byte, opts columnHNSWSearchPackDecodeOptio
 	pack := columnHNSWSearchPack{
 		Header: columnHNSWSearchPackHeader{
 			Version:                   version,
+			Metric:                    decodedMetric,
 			Rows:                      int(rows64),
 			Dimensions:                int(dims32),
 			VectorStride:              int(stride32),

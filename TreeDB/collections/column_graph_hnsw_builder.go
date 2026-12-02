@@ -72,8 +72,11 @@ type columnGraphHNSWMutationObserver interface {
 }
 
 func newColumnGraphHNSWBuilder(opts columnGraphHNSWBuildOptions) (*columnGraphHNSWBuilder, error) {
-	if opts.Metric != VectorMetricCosine || opts.Encoding != VectorIndexEncodingFloat32 {
-		return nil, errors.New("collections: ColumnGraph HNSW construction requires cosine float32 vectors")
+	if _, err := normalizeVectorMetric(opts.Metric); err != nil {
+		return nil, fmt.Errorf("collections: ColumnGraph HNSW construction: %w", err)
+	}
+	if opts.Encoding != VectorIndexEncodingFloat32 {
+		return nil, errors.New("collections: ColumnGraph HNSW construction requires float32 vectors")
 	}
 	if opts.Dimensions < 0 {
 		return nil, errors.New("collections: graph dimensions cannot be negative")

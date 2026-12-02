@@ -369,10 +369,22 @@ func vectorIndexDefinitionUsesPersistentRuntime(def VectorIndexDefinition, index
 }
 
 func (c *Collection) notifyVectorIndexesUpsert(documentIDs [][]byte) error {
+	if c.typedGraphServingPolicy() == nil {
+		_ = c.closeCollectionVectorIndexPreparedSearchCache()
+		unlockMutation := c.lockVectorIndexMutation()
+		c.recordOnlineVectorUpsertIDs(documentIDs)
+		unlockMutation()
+	}
 	return c.reconcileVectorIndexes(documentIDs)
 }
 
 func (c *Collection) notifyVectorIndexesDelete(documentIDs [][]byte) error {
+	if c.typedGraphServingPolicy() == nil {
+		_ = c.closeCollectionVectorIndexPreparedSearchCache()
+		unlockMutation := c.lockVectorIndexMutation()
+		c.recordOnlineVectorDeletes(documentIDs)
+		unlockMutation()
+	}
 	return c.reconcileVectorIndexes(documentIDs)
 }
 

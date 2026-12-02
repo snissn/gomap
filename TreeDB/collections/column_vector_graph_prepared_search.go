@@ -14,8 +14,9 @@ import (
 // open from already-admitted #2038/#2040/#2041 state and is then consumed by the
 // HNSW search loop without per-candidate source/fallback selection.
 type columnVectorGraphPreparedSearchView struct {
-	rows int
-	dims int
+	rows   int
+	dims   int
+	metric VectorMetric
 	// allowHolderFallback is set only while a serving holder is assembled
 	// through its exact-base source capability. It permits direct typed views
 	// over pool-owned, checksummed parent buffers; generic prepared readers keep
@@ -154,7 +155,7 @@ func prepareColumnVectorGraphPreparedSearchViewWithHolderFallback(reader *column
 		return nil, fmt.Errorf("row_count=%d want graph rows=%d", rows, reader.graph.RowCount)
 	}
 	if rows <= 0 {
-		return &columnVectorGraphPreparedSearchView{rows: rows, dims: reader.def.Dimensions}, nil
+		return &columnVectorGraphPreparedSearchView{rows: rows, dims: reader.def.Dimensions, metric: reader.def.Metric}, nil
 	}
 	vector, reason, description, ok := prepareColumnVectorGraphPreparedVectorViewWithHolderFallback(reader.typedVectorSource, rows, reader.def.Dimensions, allowHolderFallback)
 	if !ok {
@@ -175,6 +176,7 @@ func prepareColumnVectorGraphPreparedSearchViewWithHolderFallback(reader *column
 	view := &columnVectorGraphPreparedSearchView{
 		rows:                  rows,
 		dims:                  reader.def.Dimensions,
+		metric:                reader.def.Metric,
 		allowHolderFallback:   allowHolderFallback,
 		vector:                vector,
 		norm:                  norm,
@@ -424,7 +426,7 @@ func (v *columnVectorGraphPreparedSearchView) scoreOrdinal(plan *columnVectorGra
 	if !ok {
 		return 0, fmt.Errorf("collections: column_graph prepared vector ordinal=%d unavailable reason=%s", ordinal, typeddecode.ReasonStaleHandle)
 	}
-	score, err := columnVectorGraphPreparedCosineScore(query, queryInvNorm, ordinal, vector, invNorm, stats)
+	score, err := columnVectorGraphPreparedMetricScore(v.metric, query, queryInvNorm, ordinal, vector, invNorm, stats)
 	if err != nil {
 		return 0, err
 	}
@@ -447,6 +449,16 @@ func (v *columnVectorGraphPreparedSearchView) checkScalarScoreInputs(query []flo
 		return fmt.Errorf("collections: column_graph prepared inverse-norm ordinal=%d unavailable reason=%s", ordinal, reason)
 	}
 	return nil
+}
+
+func columnVectorGraphPreparedMetricScore(metric VectorMetric, query []float32, queryInvNorm float32, ordinal int, vector []float32, invNorm float32, stats *columnVectorGraphNativeSearchStats) (float64, error) {
+	if metric != VectorMetricCosine {
+		scoreStart := columnVectorGraphNativeSearchStartDistanceKernel(stats)
+		score, err := columnVectorGraphNativeMetricScoreVector(metric, query, queryInvNorm, ordinal, vector, invNorm)
+		columnVectorGraphNativeSearchFinishDistanceKernel(stats, scoreStart)
+		return score, err
+	}
+	return columnVectorGraphPreparedCosineScore(query, queryInvNorm, ordinal, vector, invNorm, stats)
 }
 
 func columnVectorGraphPreparedCosineScore(query []float32, queryInvNorm float32, ordinal int, vector []float32, invNorm float32, stats *columnVectorGraphNativeSearchStats) (float64, error) {
@@ -552,7 +564,7 @@ func (v *columnVectorGraphPreparedSearchView) scoreOrdinalsScalar(plan *columnVe
 			if !v.norm.implicitUnit {
 				invNorm = normValues[ordinal]
 			}
-			score, err := columnVectorGraphPreparedCosineScore(query, queryInvNorm, ordinal, part.values[start:end], invNorm, stats)
+			score, err := columnVectorGraphPreparedMetricScore(v.metric, query, queryInvNorm, ordinal, part.values[start:end], invNorm, stats)
 			if err != nil {
 				return dst[:i], err
 			}
@@ -584,7 +596,7 @@ func (v *columnVectorGraphPreparedSearchView) scoreOrdinalsScalar(plan *columnVe
 			if !v.norm.implicitUnit {
 				invNorm = normValues[ordinal]
 			}
-			score, err := columnVectorGraphPreparedCosineScore(query, queryInvNorm, ordinal, part.values[start:end], invNorm, stats)
+			score, err := columnVectorGraphPreparedMetricScore(v.metric, query, queryInvNorm, ordinal, part.values[start:end], invNorm, stats)
 			if err != nil {
 				return dst[:i], err
 			}
@@ -600,7 +612,7 @@ func (v *columnVectorGraphPreparedSearchView) scoreOrdinalsScalar(plan *columnVe
 }
 
 func (v *columnVectorGraphPreparedSearchView) scoreOrdinalsIndexed(plan *columnVectorGraphSearchPlan, query []float32, queryInvNorm float32, ordinals []int, dst []float64, scratch *columnVectorGraphNativeSearchScratch, stats *columnVectorGraphNativeSearchStats) ([]float64, bool, error) {
-	if v == nil || !v.ready() || len(query) != v.dims || len(ordinals) == 0 || scratch == nil {
+	if v == nil || !v.ready() || v.metric == VectorMetricL2 || len(query) != v.dims || len(ordinals) == 0 || scratch == nil {
 		return dst, false, nil
 	}
 	if got, ok, err := v.scoreOrdinalsIndexedSinglePart(plan, query, queryInvNorm, ordinals, dst, scratch, stats); ok || err != nil {
@@ -672,7 +684,7 @@ func (v *columnVectorGraphPreparedSearchView) scoreOrdinalsIndexed(plan *columnV
 			if !v.norm.implicitUnit {
 				invNorm = v.norm.values[ordinal]
 			}
-			score, err := columnVectorGraphNativeCosineScoreDot(query, queryInvNorm, ordinal, float64(dots[i]), vector, invNorm)
+			score, err := columnVectorGraphNativeMetricScoreDot(v.metric, query, queryInvNorm, ordinal, float64(dots[i]), vector, invNorm)
 			if err != nil {
 				return dst, true, err
 			}
@@ -829,6 +841,12 @@ func (v *columnVectorGraphPreparedSearchView) scorePreparedDot(query []float32, 
 			stats.ScoreFloat64Fallbacks++
 		}
 		dot = columnVectorGraphNativeDotProductFloat64(query, vector)
+	}
+	if v.metric == VectorMetricInnerProduct {
+		if math.IsNaN(dot) || math.IsInf(dot, 0) {
+			return 0, fmt.Errorf("collections: column_graph candidate ordinal=%d inner_product score is not finite", ordinal)
+		}
+		return dot, nil
 	}
 	invNorm := float32(1)
 	if !v.norm.implicitUnit {

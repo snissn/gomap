@@ -2147,18 +2147,20 @@ type columnGraphRebuildScannedRowV2A struct {
 }
 
 func openColumnGraphRebuildTestCollectionV2A(tb testing.TB, dims, m int, rows []columnGraphRebuildInputRowV2A) (string, *backenddb.DB, *Collection, VectorIndexDefinition) {
+	return openColumnGraphRebuildTestCollectionWithDefV2A(tb, tb.TempDir(), columnGraphRebuildVectorIndexDefinitionV2A(dims, m), rows)
+}
+
+func openColumnGraphRebuildTestCollectionWithDefV2A(tb testing.TB, dir string, def VectorIndexDefinition, rows []columnGraphRebuildInputRowV2A) (string, *backenddb.DB, *Collection, VectorIndexDefinition) {
 	tb.Helper()
-	dir := tb.TempDir()
 	if err := backenddb.SaveFormatConfig(dir, backenddb.FormatConfig{RequiredFeatures: []string{backenddb.RequiredFeatureCommandWALV1}}); err != nil {
 		tb.Fatalf("SaveFormatConfig: %v", err)
 	}
 	d := openCollectionCommandWALDB(tb, dir)
-	def := columnGraphRebuildVectorIndexDefinitionV2A(dims, m)
 	meta := CollectionMeta{
 		Name: "docs",
 		Options: CollectionOptions{
 			DocumentFormat: DocumentFormatJSON,
-			ColumnStore:    columnGraphRebuildColumnStoreConfigV2A(dims),
+			ColumnStore:    columnGraphRebuildColumnStoreConfigV2A(def.Dimensions),
 		},
 		VectorIndexes: []VectorIndexDefinition{def},
 	}

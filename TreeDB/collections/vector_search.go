@@ -472,7 +472,7 @@ func exactVectorDistance(left, right []float32, metric VectorMetric) (float32, e
 	case VectorMetricL2:
 		var sum float64
 		for i := range left {
-			d := float64(left[i] - right[i])
+			d := float64(left[i]) - float64(right[i])
 			sum += d * d
 		}
 		return float32(sum), nil

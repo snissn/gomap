@@ -75,7 +75,7 @@ func (v *columnHNSWSearchPackPreparedView) prepareNormalizedQuery(ctx context.Co
 		// boundary. Revalidating the same O(dimensions) slice in every score
 		// plane would defeat the representation's normalize-once contract.
 		copy(dst[:v.Header.Dimensions], query)
-	} else {
+	} else if v.Header.Metric == VectorMetricCosine {
 		queryInvNorm, err := columnVectorGraphInvNorm(query)
 		if err != nil {
 			return fmt.Errorf("collections: hnsw_search_pack_v1 query norm: %w: %w", errColumnVectorGraphNativeSearchQueryNormInvalid, err)
@@ -88,6 +88,11 @@ func (v *columnHNSWSearchPackPreparedView) prepareNormalizedQuery(ctx context.Co
 			}
 			dst[i] = query[i] * queryInvNorm
 		}
+	} else {
+		if err := validateFloat32Vector(query); err != nil {
+			return fmt.Errorf("collections: hnsw_search_pack_v1 query: %w: %w", errColumnVectorGraphNativeSearchQueryNormInvalid, err)
+		}
+		copy(dst[:v.Header.Dimensions], query)
 	}
 	if v.Header.VectorStride > v.Header.Dimensions {
 		clear(dst[v.Header.Dimensions:v.Header.VectorStride])
@@ -231,6 +236,18 @@ func (v *columnHNSWSearchPackPreparedView) searchCosineWithContextFast(ctx conte
 	}
 	if err := scratch.prepareHNSWSearchPack(rowCount, v.Header.VectorStride, degree, topK, efSearch, 0, 0, 0); err != nil {
 		return nil, stats, fmt.Errorf("collections: hnsw_search_pack_v1 search scratch prepare: %w", err)
+	}
+	if len(opts.TombstonedOrdinals) > 0 || len(opts.TombstonedDocIDs) > 0 {
+		scratch.tombstonedOrdinals = opts.TombstonedOrdinals
+		scratch.tombstonedDocIDs = opts.TombstonedDocIDs
+		if len(opts.TombstonedDocIDs) > 0 {
+			scratch.tombstoneDocIDFn = v.documentIDForOrdinal
+		}
+		defer func() {
+			scratch.tombstonedOrdinals = nil
+			scratch.tombstonedDocIDs = nil
+			scratch.tombstoneDocIDFn = nil
+		}()
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, stats, err
@@ -586,6 +603,18 @@ func (v *columnHNSWSearchPackPreparedView) searchCosineWithContextTrace(ctx cont
 	}
 	if err := scratch.prepareHNSWSearchPack(rowCount, v.Header.VectorStride, degree, topK, efSearch, 0, 0, 0); err != nil {
 		return nil, stats, fmt.Errorf("collections: hnsw_search_pack_v1 search scratch prepare: %w", err)
+	}
+	if len(opts.TombstonedOrdinals) > 0 || len(opts.TombstonedDocIDs) > 0 {
+		scratch.tombstonedOrdinals = opts.TombstonedOrdinals
+		scratch.tombstonedDocIDs = opts.TombstonedDocIDs
+		if len(opts.TombstonedDocIDs) > 0 {
+			scratch.tombstoneDocIDFn = v.documentIDForOrdinal
+		}
+		defer func() {
+			scratch.tombstonedOrdinals = nil
+			scratch.tombstonedDocIDs = nil
+			scratch.tombstoneDocIDFn = nil
+		}()
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, stats, err
@@ -1096,7 +1125,7 @@ func (v *columnHNSWSearchPackPreparedView) scoreAndPushFrontierVisitedTile(norma
 	if len(rowIDs) == 0 {
 		return nil
 	}
-	if scoreBatchMode != columnVectorGraphScoreBatchModeScalar && len(rowIDs) > 1 && scratch != nil && len(normalizedQuery) >= v.Header.VectorStride && len(v.NormalizedVectors) == v.Header.Rows*v.Header.VectorStride {
+	if v.Header.Metric != VectorMetricL2 && scoreBatchMode != columnVectorGraphScoreBatchModeScalar && len(rowIDs) > 1 && scratch != nil && len(normalizedQuery) >= v.Header.VectorStride && len(v.NormalizedVectors) == v.Header.Rows*v.Header.VectorStride {
 		scratch.scoreTileDots = ensureColumnVectorGraphNativeFloat32Scratch(scratch.scoreTileDots, len(rowIDs))
 		dots := scratch.scoreTileDots[:len(rowIDs)]
 		scoreStart := columnVectorGraphNativeSearchStartDistanceKernel(stats)
@@ -1109,7 +1138,13 @@ func (v *columnHNSWSearchPackPreparedView) scoreAndPushFrontierVisitedTile(norma
 				*visitedCandidates += uint64(len(rowIDs))
 			}
 			for i, rowID := range rowIDs {
-				candidate := columnVectorGraphSearchCandidate{ordinal: int(rowID), score: float64(dots[i])}
+				score := float64(dots[i])
+				if v.Header.Metric == VectorMetricInnerProduct && (math.IsNaN(score) || math.IsInf(score, 0)) {
+					if vec, ok := v.normalizedVectorForOrdinal(int(rowID)); ok {
+						score = columnVectorGraphNativeDotProductFloat64(normalizedQuery[:v.Header.Dimensions], vec)
+					}
+				}
+				candidate := columnVectorGraphSearchCandidate{ordinal: int(rowID), score: score}
 				admitted := scratch.insertTop(topK, candidate)
 				if admitted {
 					scratch.pushFrontierAccounting(candidate, stats)
@@ -1151,7 +1186,7 @@ func (v *columnHNSWSearchPackPreparedView) scoreAndPushFrontierVisitedTileFast(n
 	if len(rowIDs) == 0 {
 		return nil
 	}
-	if scoreBatchMode != columnVectorGraphScoreBatchModeScalar && len(rowIDs) > 1 && scratch != nil && len(normalizedQuery) >= v.Header.VectorStride && len(v.NormalizedVectors) == v.Header.Rows*v.Header.VectorStride {
+	if v.Header.Metric != VectorMetricL2 && scoreBatchMode != columnVectorGraphScoreBatchModeScalar && len(rowIDs) > 1 && scratch != nil && len(normalizedQuery) >= v.Header.VectorStride && len(v.NormalizedVectors) == v.Header.Rows*v.Header.VectorStride {
 		scratch.scoreTileDots = ensureColumnVectorGraphNativeFloat32Scratch(scratch.scoreTileDots, len(rowIDs))
 		dots := scratch.scoreTileDots[:len(rowIDs)]
 		scoreStart := columnVectorGraphNativeSearchStartDistanceKernel(stats)
@@ -1164,7 +1199,13 @@ func (v *columnHNSWSearchPackPreparedView) scoreAndPushFrontierVisitedTileFast(n
 				*visitedCandidates += uint64(len(rowIDs))
 			}
 			for i, rowID := range rowIDs {
-				candidate := columnVectorGraphSearchCandidate{ordinal: int(rowID), score: float64(dots[i])}
+				score := float64(dots[i])
+				if v.Header.Metric == VectorMetricInnerProduct && (math.IsNaN(score) || math.IsInf(score, 0)) {
+					if vec, ok := v.normalizedVectorForOrdinal(int(rowID)); ok {
+						score = columnVectorGraphNativeDotProductFloat64(normalizedQuery[:v.Header.Dimensions], vec)
+					}
+				}
+				candidate := columnVectorGraphSearchCandidate{ordinal: int(rowID), score: score}
 				if scratch.insertTop(topK, candidate) {
 					scratch.pushFrontierAccounting(candidate, stats)
 				}
@@ -1201,9 +1242,17 @@ func (v *columnHNSWSearchPackPreparedView) scoreOrdinal(normalizedQuery []float3
 		return 0, fmt.Errorf("collections: hnsw_search_pack_v1 vector ordinal=%d crosses a chunk", ordinal)
 	}
 	scoreStart := columnVectorGraphNativeSearchStartDistanceKernel(stats)
-	score := float64(vectorDotProductFloat32(normalizedQuery[:v.Header.Dimensions], vector))
-	if v.Header.ExternalNormalizedVectors {
-		score = clampCosineNormalizedF32V1Score(score)
+	var score float64
+	if v.Header.Metric == VectorMetricL2 {
+		score = -columnVectorGraphNativeL2SquaredFloat64(normalizedQuery[:v.Header.Dimensions], vector)
+	} else {
+		score = float64(vectorDotProductFloat32(normalizedQuery[:v.Header.Dimensions], vector))
+		if v.Header.Metric == VectorMetricInnerProduct && (math.IsNaN(score) || math.IsInf(score, 0)) {
+			score = columnVectorGraphNativeDotProductFloat64(normalizedQuery[:v.Header.Dimensions], vector)
+		}
+		if v.Header.ExternalNormalizedVectors {
+			score = clampCosineNormalizedF32V1Score(score)
+		}
 	}
 	columnVectorGraphNativeSearchFinishDistanceKernel(stats, scoreStart)
 	optimized := scoreBatchMode != columnVectorGraphScoreBatchModeScalar && vectorops.DotFloat32OptimizedEligible(v.Header.Dimensions)
@@ -1267,7 +1316,7 @@ func (v *columnHNSWSearchPackPreparedView) scoreRowIDs(normalizedQuery []float32
 		}
 		return dst, nil
 	}
-	if scoreBatchMode != columnVectorGraphScoreBatchModeScalar && len(rowIDs) > 1 && scratch != nil && len(normalizedQuery) >= v.Header.VectorStride && len(v.NormalizedVectors) == v.Header.Rows*v.Header.VectorStride {
+	if v.Header.Metric != VectorMetricL2 && scoreBatchMode != columnVectorGraphScoreBatchModeScalar && len(rowIDs) > 1 && scratch != nil && len(normalizedQuery) >= v.Header.VectorStride && len(v.NormalizedVectors) == v.Header.Rows*v.Header.VectorStride {
 		scratch.scoreTileDots = ensureColumnVectorGraphNativeFloat32Scratch(scratch.scoreTileDots, len(rowIDs))
 		dots := scratch.scoreTileDots[:len(rowIDs)]
 		scoreStart := columnVectorGraphNativeSearchStartDistanceKernel(stats)
@@ -1275,7 +1324,13 @@ func (v *columnHNSWSearchPackPreparedView) scoreRowIDs(normalizedQuery []float32
 		columnVectorGraphNativeSearchFinishDistanceKernel(stats, scoreStart)
 		if !status.Invalid && status.Rows == len(rowIDs) {
 			for i := range rowIDs {
-				dst[i] = float64(dots[i])
+				score := float64(dots[i])
+				if v.Header.Metric == VectorMetricInnerProduct && (math.IsNaN(score) || math.IsInf(score, 0)) {
+					if vec, ok := v.normalizedVectorForOrdinal(int(rowIDs[i])); ok {
+						score = columnVectorGraphNativeDotProductFloat64(normalizedQuery[:v.Header.Dimensions], vec)
+					}
+				}
+				dst[i] = score
 				if v.Header.ExternalNormalizedVectors {
 					dst[i] = clampCosineNormalizedF32V1Score(dst[i])
 				}
@@ -1285,7 +1340,7 @@ func (v *columnHNSWSearchPackPreparedView) scoreRowIDs(normalizedQuery []float32
 			return dst, nil
 		}
 	}
-	if scoreBatchMode != columnVectorGraphScoreBatchModeScalar && len(rowIDs) > 1 && scratch != nil && len(normalizedQuery) >= v.Header.VectorStride && len(v.normalizedVectorChunks.values) > 1 {
+	if v.Header.Metric != VectorMetricL2 && scoreBatchMode != columnVectorGraphScoreBatchModeScalar && len(rowIDs) > 1 && scratch != nil && len(normalizedQuery) >= v.Header.VectorStride && len(v.normalizedVectorChunks.values) > 1 {
 		if scores, ok := v.scoreSegmentedRowIDs(normalizedQuery, rowIDs, dst, scratch, stats); ok {
 			return scores, nil
 		}
@@ -1356,7 +1411,13 @@ func (v *columnHNSWSearchPackPreparedView) scoreSegmentedRowIDs(normalizedQuery 
 			return dst[:0], false
 		}
 		for i, dot := range dots {
-			dst[runStart+i] = float64(dot)
+			score := float64(dot)
+			if v.Header.Metric == VectorMetricInnerProduct && (math.IsNaN(score) || math.IsInf(score, 0)) {
+				if vec, ok := v.normalizedVectorForOrdinal(int(rowIDs[runStart+i])); ok {
+					score = columnVectorGraphNativeDotProductFloat64(normalizedQuery[:v.Header.Dimensions], vec)
+				}
+			}
+			dst[runStart+i] = score
 		}
 		recordColumnHNSWSearchPackScoreBatchStats(stats, len(localRows), status.Optimized, status.Fallback)
 		runStart = runEnd

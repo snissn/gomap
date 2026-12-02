@@ -1348,10 +1348,14 @@ func columnVectorGraphRowsFromTypedColumnSnapshotWithRoots(c *Collection, rootDi
 			if normErr := validateCosineNormalizedF32V1Canonical(vector, def.Dimensions); normErr != nil {
 				return nil, nil, false, fmt.Errorf("collections: column_graph rebuild document id %q: %w", string(id), normErr)
 			}
-		} else {
+		} else if def.Metric == VectorMetricCosine {
 			var normErr error
 			invNorm, normErr = columnVectorGraphInvNorm(vector)
 			if normErr != nil {
+				return nil, nil, false, fmt.Errorf("collections: column_graph rebuild document id %q: %w", string(id), normErr)
+			}
+		} else {
+			if normErr := validateFloat32Vector(vector); normErr != nil {
 				return nil, nil, false, fmt.Errorf("collections: column_graph rebuild document id %q: %w", string(id), normErr)
 			}
 		}
@@ -1630,10 +1634,14 @@ func (c *Collection) columnVectorGraphRowsFromCatalogSnapshot(snap *backenddb.Sn
 			if err := validateCosineNormalizedF32V1Canonical(vector, def.Dimensions); err != nil {
 				return false, fmt.Errorf("collections: column_graph rebuild document id %q: %w", string(record.ID), err)
 			}
-		} else {
+		} else if def.Metric == VectorMetricCosine {
 			var err error
 			invNorm, err = columnVectorGraphInvNorm(vector)
 			if err != nil {
+				return false, fmt.Errorf("collections: column_graph rebuild document id %q: %w", string(record.ID), err)
+			}
+		} else {
+			if err := validateFloat32Vector(vector); err != nil {
 				return false, fmt.Errorf("collections: column_graph rebuild document id %q: %w", string(record.ID), err)
 			}
 		}

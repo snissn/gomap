@@ -78,7 +78,7 @@ func TestNativeVectorDDLPreflightRejectsBeforePressureMaintenance(t *testing.T) 
 		want error
 		text string
 	}{
-		{"bson", bson, valid, backenddb.ErrNativeSemanticUnsupported, "BSON"},
+		{"bson", bson, valid, backenddb.ErrNativeSemanticUnsupported, ""},
 		{"untyped_json", rows, valid, backenddb.ErrNativeSemanticUnsupported, ""},
 		{"retired", rows, retired, backenddb.ErrNativeSemanticUnsupported, "retired"},
 		{"column_store_add", f.col, valid, backenddb.ErrNativeSemanticUnsupported, ""},

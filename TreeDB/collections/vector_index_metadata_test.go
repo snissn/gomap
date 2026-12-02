@@ -268,7 +268,7 @@ func TestVectorIndexMetadataValidationV2A(t *testing.T) {
 			meta: CollectionMeta{Name: "docs", VectorIndexes: []VectorIndexDefinition{{
 				Name:       "embedding",
 				Field:      "embedding",
-				Metric:     VectorMetricL2,
+				Metric:     VectorMetric(255),
 				Dimensions: 3,
 				Strategy:   VectorIndexStrategyColumnGraph,
 			}}},

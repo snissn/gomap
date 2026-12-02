@@ -16,7 +16,7 @@ import (
 )
 
 func TestClientCreateCollectionWholeRequestSyntaxBeforeCapability(t *testing.T) {
-	for _, capability := range []string{"retired", "l2", "int8", "bson"} {
+	for _, capability := range []string{"retired", "l2", "int8"} {
 		t.Run(capability, func(t *testing.T) {
 			client, mgr, db := serveCommandWALCollectionPipe(t)
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

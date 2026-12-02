@@ -5355,3 +5355,22 @@ value-log-backed `DocumentFormatJSON` and `DocumentFormatTemplateV1` cuts
 (including concurrent `RowFieldProjector.Clone()` template resolution),
 `StartID`/`EndID` bounds, persisted tombstones, single-worker fallback when
 in-memory delta layers are present, and prompt context/error cancellation.
+
+
+### Online incremental vector serving and L2 / InnerProduct metrics (#6057)
+
+`collections/vector_online_serving_test.go`
+(`collections/TestOnlineVectorMetricsExactScoreParity`,
+`collections/TestOnlineVectorRecallAt10AcrossMetricsAndCompaction`,
+`collections/TestOnlineVectorFormatsJSONTemplateV1BSON`,
+`collections/TestOnlineVectorTombstoneConnectivity`,
+`collections/TestOnlineVectorAutoCompactionAndConcurrentWritesRace`, and
+`collections/TestOnlineVectorWaveB3FilterHooks`) verifies exact score and
+tie-breaking parity against `SearchVectorsExact` for `cosine`, `l2`, and
+`inner_product` (including zero vectors for `l2`/`inner_product`), `recall@10 >= 0.95`
+before compaction, after compaction, after online updates/deletes/inserts, and
+across DB reopen, immediate mutation visibility across `json`, `template-v1`,
+and `bson` collections, tombstone-preserving HNSW graph connectivity under 50%
+base deletion, concurrent read/write/auto-compaction race safety and clean
+shutdown under `-race`, fail-closed preservation on corrupt/mismatched assets,
+and filtered-ANN delta/tombstone helper hooks.

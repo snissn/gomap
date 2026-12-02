@@ -810,14 +810,14 @@ func vectorDistanceToStoredNodeWithQueryNorm(query []float32, queryNormSquared f
 	case VectorMetricL2:
 		var sum float64
 		for i, left := range query {
-			diff := float64(left - node.vectorValueAt(i))
+			diff := float64(left) - float64(node.vectorValueAt(i))
 			sum += diff * diff
 		}
-		return float32(math.Sqrt(sum)), nil
+		return float32(sum), nil
 	case VectorMetricInnerProduct:
 		var dot float64
 		for i, left := range query {
-			dot += float64(left * node.vectorValueAt(i))
+			dot += float64(left) * float64(node.vectorValueAt(i))
 		}
 		return float32(-dot), nil
 	default:
@@ -851,14 +851,14 @@ func vectorDistanceBetweenStoredNodes(left, right *vectorIndexNode, metric Vecto
 	case VectorMetricL2:
 		var sum float64
 		for i := 0; i < dims; i++ {
-			diff := float64(left.vectorValueAt(i) - right.vectorValueAt(i))
+			diff := float64(left.vectorValueAt(i)) - float64(right.vectorValueAt(i))
 			sum += diff * diff
 		}
-		return float32(math.Sqrt(sum)), nil
+		return float32(sum), nil
 	case VectorMetricInnerProduct:
 		var dot float64
 		for i := 0; i < dims; i++ {
-			dot += float64(left.vectorValueAt(i) * right.vectorValueAt(i))
+			dot += float64(left.vectorValueAt(i)) * float64(right.vectorValueAt(i))
 		}
 		return float32(-dot), nil
 	default:

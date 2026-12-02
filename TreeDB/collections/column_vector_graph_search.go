@@ -248,6 +248,14 @@ type columnVectorGraphNativeSearchOptions struct {
 	// QuantizedRerankCandidates bounds the candidate set exact-reranked after
 	// quantized traversal. Zero uses the normalized ef_search candidate set.
 	QuantizedRerankCandidates int
+	// TombstonedOrdinals is an optional bitset indexed by base graph ordinal.
+	// Tombstoned ordinals are still expanded for neighbor traversal so graph
+	// connectivity does not degrade, but are never admitted to the live top-K.
+	TombstonedOrdinals []uint64
+	// TombstonedDocIDs is an optional bounded set of document IDs mutated or
+	// deleted after base hydration. Checked without retaining a full-dataset
+	// docID->ordinal map on the Go heap.
+	TombstonedDocIDs map[string]struct{}
 	// TraversalMode selects the layer-0 traversal scheduler. The default and
 	// explicit exact modes preserve current HNSW candidate order. Wavefront is an
 	// internal, non-default relaxed traversal experiment that stages candidates
@@ -1125,6 +1133,9 @@ type columnVectorGraphSearchCandidate struct {
 // It is not concurrency-safe. Parallel searches over immutable graph assets are
 // valid with one reader and one scratch per worker.
 type columnVectorGraphNativeSearchScratch struct {
+	tombstonedOrdinals           []uint64
+	tombstonedDocIDs             map[string]struct{}
+	tombstoneDocIDFn             func(ordinal int) ([]byte, bool)
 	scoreScratch                 columnPhysicalRowReaderScratch
 	expandScratch                columnPhysicalRowReaderScratch
 	resultScratch                columnPhysicalRowReaderScratch
@@ -1539,10 +1550,25 @@ func (r *columnVectorGraphPhysicalRowReader) SearchCosine(query []float32, opts 
 	if scratch == nil {
 		return nil, columnVectorGraphNativeSearchStats{}, fmt.Errorf("collections: column_graph %q: %w", r.def.Name, errColumnVectorGraphNativeSearchScratchRequired)
 	}
-	queryInvNorm, err := columnVectorGraphInvNorm(query)
-	if err != nil {
-		return nil, columnVectorGraphNativeSearchStats{}, fmt.Errorf("collections: column_graph %q query norm: %w: %w", r.def.Name, errColumnVectorGraphNativeSearchQueryNormInvalid, err)
+	var queryInvNorm float32 = 1
+	if r.def.Metric == VectorMetricCosine {
+		queryInvNorm, err = columnVectorGraphInvNorm(query)
+		if err != nil {
+			return nil, columnVectorGraphNativeSearchStats{}, fmt.Errorf("collections: column_graph %q query norm: %w: %w", r.def.Name, errColumnVectorGraphNativeSearchQueryNormInvalid, err)
+		}
+	} else {
+		if err := validateFloat32Vector(query); err != nil {
+			return nil, columnVectorGraphNativeSearchStats{}, fmt.Errorf("collections: column_graph %q query: %w: %w", r.def.Name, errColumnVectorGraphNativeSearchQueryNormInvalid, err)
+		}
 	}
+	scratch.tombstonedOrdinals = opts.TombstonedOrdinals
+	scratch.tombstonedDocIDs = opts.TombstonedDocIDs
+	scratch.tombstoneDocIDFn = nil
+	defer func() {
+		scratch.tombstonedOrdinals = nil
+		scratch.tombstonedDocIDs = nil
+		scratch.tombstoneDocIDFn = nil
+	}()
 	if topK > candidateRowCount {
 		topK = candidateRowCount
 	}
@@ -2563,7 +2589,7 @@ func (r *columnVectorGraphPhysicalRowReader) scoreOrdinalLegacy(plan *columnVect
 		stats.NormBytesRead += 4
 	}
 	scoreStart := columnVectorGraphNativeSearchStartDistanceKernel(stats)
-	score, err := columnVectorGraphNativeCosineScoreVector(query, queryInvNorm, ordinal, vector, invNorm)
+	score, err := columnVectorGraphNativeMetricScoreVector(r.def.Metric, query, queryInvNorm, ordinal, vector, invNorm)
 	columnVectorGraphNativeSearchFinishDistanceKernel(stats, scoreStart)
 	if err != nil {
 		return 0, err
@@ -3002,9 +3028,25 @@ func (s *columnVectorGraphNativeSearchScratch) frontierSiftDownDebug(idx int, ca
 	debugCounters.stats.FrontierSiftDownSteps += steps
 }
 
+func (s *columnVectorGraphNativeSearchScratch) isOrdinalTombstoned(ordinal int) bool {
+	if onlineBitsetContains(s.tombstonedOrdinals, ordinal) {
+		return true
+	}
+	if len(s.tombstonedDocIDs) > 0 && s.tombstoneDocIDFn != nil {
+		if id, ok := s.tombstoneDocIDFn(ordinal); ok {
+			_, tomb := s.tombstonedDocIDs[string(id)]
+			return tomb
+		}
+	}
+	return false
+}
+
 func (s *columnVectorGraphNativeSearchScratch) insertTop(limit int, candidate columnVectorGraphSearchCandidate) bool {
 	if limit <= 0 {
 		return false
+	}
+	if s.isOrdinalTombstoned(candidate.ordinal) {
+		return len(s.top) < limit || columnVectorGraphSearchCandidateBetter(candidate, s.top[0])
 	}
 	if len(s.top) < limit {
 		s.top = append(s.top, candidate)
@@ -3028,6 +3070,9 @@ func (s *columnVectorGraphNativeSearchScratch) insertTopDebug(limit int, candida
 	if limit <= 0 {
 		debugCounters.stats.TopKInsertRejections++
 		return false
+	}
+	if s.isOrdinalTombstoned(candidate.ordinal) {
+		return len(s.top) < limit || columnVectorGraphSearchCandidateBetter(candidate, s.top[0])
 	}
 	if len(s.top) < limit {
 		s.top = append(s.top, candidate)
@@ -3196,6 +3241,64 @@ func columnVectorGraphNativeCosineScoreDot(query []float32, queryInvNorm float32
 		return 0, fmt.Errorf("collections: column_graph candidate ordinal=%d cosine score is not finite", ordinal)
 	}
 	return score, nil
+}
+
+func columnVectorGraphNativeMetricScoreVector(metric VectorMetric, query []float32, queryInvNorm float32, ordinal int, vector []float32, invNorm float32) (float64, error) {
+	if len(vector) != len(query) {
+		return 0, fmt.Errorf("collections: column_graph candidate ordinal=%d vector dims=%d want %d: %w", ordinal, len(vector), len(query), errColumnVectorGraphNativeSearchCandidateDimensionMismatch)
+	}
+	switch metric {
+	case VectorMetricCosine:
+		return columnVectorGraphNativeCosineScoreVector(query, queryInvNorm, ordinal, vector, invNorm)
+	case VectorMetricL2:
+		score := -columnVectorGraphNativeL2SquaredFloat64(query, vector)
+		if math.IsNaN(score) || math.IsInf(score, 0) {
+			return 0, fmt.Errorf("collections: column_graph candidate ordinal=%d l2 score is not finite", ordinal)
+		}
+		return score, nil
+	case VectorMetricInnerProduct:
+		dot := float64(vectorDotProductFloat32(query, vector))
+		if math.IsInf(dot, 0) || math.IsNaN(dot) {
+			dot = columnVectorGraphNativeDotProductFloat64(query, vector)
+		}
+		if math.IsNaN(dot) || math.IsInf(dot, 0) {
+			return 0, fmt.Errorf("collections: column_graph candidate ordinal=%d inner_product score is not finite", ordinal)
+		}
+		return dot, nil
+	default:
+		return 0, fmt.Errorf("collections: unsupported vector metric %d", metric)
+	}
+}
+
+func columnVectorGraphNativeMetricScoreDot(metric VectorMetric, query []float32, queryInvNorm float32, ordinal int, dot float64, vector []float32, invNorm float32) (float64, error) {
+	switch metric {
+	case VectorMetricCosine:
+		return columnVectorGraphNativeCosineScoreDot(query, queryInvNorm, ordinal, dot, vector, invNorm)
+	case VectorMetricInnerProduct:
+		if len(vector) != len(query) {
+			return 0, fmt.Errorf("collections: column_graph candidate ordinal=%d vector dims=%d want %d: %w", ordinal, len(vector), len(query), errColumnVectorGraphNativeSearchCandidateDimensionMismatch)
+		}
+		if math.IsInf(dot, 0) || math.IsNaN(dot) {
+			dot = columnVectorGraphNativeDotProductFloat64(query, vector)
+		}
+		if math.IsNaN(dot) || math.IsInf(dot, 0) {
+			return 0, fmt.Errorf("collections: column_graph candidate ordinal=%d inner_product score is not finite", ordinal)
+		}
+		return dot, nil
+	case VectorMetricL2:
+		return columnVectorGraphNativeMetricScoreVector(VectorMetricL2, query, queryInvNorm, ordinal, vector, invNorm)
+	default:
+		return 0, fmt.Errorf("collections: unsupported vector metric %d", metric)
+	}
+}
+
+func columnVectorGraphNativeL2SquaredFloat64(left, right []float32) float64 {
+	var sum float64
+	for i, v := range left {
+		d := float64(v) - float64(right[i])
+		sum += d * d
+	}
+	return sum
 }
 
 func columnVectorGraphNativeDotProductFloat64(left, right []float32) float64 {

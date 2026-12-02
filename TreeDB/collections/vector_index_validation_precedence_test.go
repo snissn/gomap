@@ -143,7 +143,6 @@ func TestVectorIndexNumericDefaultsAndUnsupportedControls(t *testing.T) {
 	}
 	for _, def := range []VectorIndexDefinition{
 		{Strategy: "native_runtime"},
-		{Metric: VectorMetricL2},
 		{Encoding: VectorIndexEncodingInt8},
 		{Strategy: "native_runtime", Representation: VectorIndexRepresentationCosineNormalizedF32V1},
 		{Strategy: "native_runtime", QuantizedIndexes: []QuantizedVectorIndexDefinition{{Name: "q"}}},
