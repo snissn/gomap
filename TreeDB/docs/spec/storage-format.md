@@ -5228,3 +5228,13 @@ failing closed on mismatch):
 - `"bson"` (`DocumentFormatBSON`) -> `"bson"` (`<collection>/data` holds full
   `bson.Raw` primary rows, with typed column parts extracted directly from BSON
   paths and recovered cleanly on reopen).
+
+
+## Unified Secondary Index Metadata and V2 Key Format (#6056)
+
+Collection metadata persists the following optional fields on each `IndexDefinition` entry:
+
+- `components` (`[]IndexComponent`, 1..4 ordered `{field, direction}` entries where `direction` is `1` ascending or `-1` descending) with `value_type: "bson-ordered-v2"` is supported across all row document formats (`json`, `template-v1`, and `bson`). Each component is encoded into the self-delimiting, lossless, order-preserving v2 component representation (`0x02` ascending marker, bit-complemented for descending) followed by the `0x01` escaped document-ID suffix.
+- `sparse` (`bool`, optional): when `true`, documents where any indexed component is missing or null emit zero entries in that secondary index root.
+- `partial_filter` (`*IndexPartialFilter`, optional): persists an AND conjunction of `{field, op, value, values}` scalar conditions (`eq`, `ne`, `gt`, `gte`, `lt`, `lte`, `in`, `exists` over string, int64/float64 numeric, and bool). Documents failing the filter emit zero entries in that secondary index root.
+- `expire_after_seconds` (`*int64`, optional, `>= 0`): declares a single-field, non-unique, non-multikey, non-bool TTL secondary index whose stored key values represent timestamps (`bson.DateTime`, `bson.Timestamp` where expiration uses `T` as unix seconds while increment `I` distinguishes ordered keys only, `int64` unix seconds or unix milliseconds, `float64` or `bson.Decimal128` unix seconds, or RFC3339/RFC3339Nano strings).

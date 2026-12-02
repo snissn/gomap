@@ -26,7 +26,6 @@ import (
 	"github.com/snissn/gomap/TreeDB/page"
 	"github.com/snissn/gomap/TreeDB/tree"
 	"github.com/tidwall/gjson"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 const documentIndexStateVersion = 2
@@ -86,13 +85,16 @@ func (o collectionOptions) newTextTable(entries int) memtable.Table {
 }
 
 type indexDefinition struct {
-	name          string
-	field         string
-	valueType     IndexValueType
-	unique        bool
-	multiKey      bool
-	storagePolicy backenddb.OrderedRootStoragePolicy
-	components    []IndexComponent
+	name               string
+	field              string
+	valueType          IndexValueType
+	unique             bool
+	multiKey           bool
+	storagePolicy      backenddb.OrderedRootStoragePolicy
+	components         []IndexComponent
+	sparse             bool
+	partialFilter      *IndexPartialFilter
+	expireAfterSeconds *int64
 }
 
 type insertBatchPlanner struct {
@@ -381,6 +383,7 @@ type indexRuntime struct {
 	path              []string
 	componentPaths    [][]string
 	secondaryRootName string
+	compiledPartial   *compiledPartialFilter
 }
 
 type uniqueProbeCandidate struct {
@@ -426,6 +429,7 @@ func (p *bsonTopLevelFieldPlan) ensure(runtimes []indexRuntime) bool {
 		rt := &runtimes[i]
 		if len(rt.def.components) > 1 ||
 			(len(rt.def.components) == 1 && rt.def.components[0].Direction == IndexDirectionDescending) ||
+			rt.def.sparse || rt.def.partialFilter != nil || rt.def.expireAfterSeconds != nil ||
 			len(rt.path) != 1 {
 			allSimple = false
 			break
@@ -993,11 +997,20 @@ func (p insertBatchPlanner) indexRuntimes() ([]indexRuntime, error) {
 		if p.collection != "" {
 			secondaryRootName = collectionSecondaryRootName(p.collection, idx.name)
 		}
+		var compiledPF *compiledPartialFilter
+		if idx.partialFilter != nil {
+			var pfErr error
+			compiledPF, pfErr = compilePartialFilter(idx.partialFilter)
+			if pfErr != nil {
+				return nil, pfErr
+			}
+		}
 		runtimes[i] = indexRuntime{
 			def:               idx,
 			path:              splitIndexPath(idx.field),
 			componentPaths:    indexComponentPaths(idx.components),
 			secondaryRootName: secondaryRootName,
+			compiledPartial:   compiledPF,
 		}
 	}
 	return runtimes, nil
@@ -2579,6 +2592,15 @@ func orderedJSONIndexStateForDocumentWithArena(document []byte, runtimes []index
 	}
 	state := encoder.appendState(len(runtimes))
 	for runtimeIdx, runtime := range runtimes {
+		if runtime.compiledPartial != nil && !runtime.compiledPartial.matchesJSONObject(obj) {
+			continue
+		}
+		if runtime.def.valueType == IndexValueBSONOrderedV2 {
+			if err := appendJSONCompoundIndexRuntimeState(obj, state, runtimeIdx, runtime, opts, encoder); err != nil {
+				return nil, err
+			}
+			continue
+		}
 		value, found := extractIndexPathValue(obj, runtime.path)
 		if !found || value == nil {
 			continue
@@ -2633,7 +2655,7 @@ func orderedJSONRootIndexStateForDocumentFastPath(document []byte, runtimes []in
 	}
 	hasNested := false
 	for _, runtime := range runtimes {
-		if len(runtime.path) == 0 {
+		if len(runtime.path) == 0 || runtime.def.valueType == IndexValueBSONOrderedV2 || len(runtime.def.components) > 0 || runtime.def.sparse || runtime.def.partialFilter != nil {
 			return nil, false, nil
 		}
 		if len(runtime.path) > 1 {
@@ -3792,12 +3814,8 @@ func appendIndexScalar(dst []byte, valueType IndexValueType, value any) ([]byte,
 	start := len(dst)
 	switch valueType {
 	case IndexValueBSONOrderedV2:
-		raw, ok := value.(bson.RawValue)
-		if !ok {
-			return dst, nil, fmt.Errorf("collections: indexed value for type %q must be bson.RawValue, got %T", valueType, value)
-		}
 		var err error
-		dst, _, err = appendBSONIndexKeyComponentV2(dst, raw)
+		dst, _, err = appendAnyIndexKeyComponentV2(dst, value, true)
 		if err != nil {
 			return dst, nil, err
 		}

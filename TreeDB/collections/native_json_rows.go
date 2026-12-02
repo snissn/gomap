@@ -7,10 +7,13 @@ import (
 	"fmt"
 	"runtime"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 	"unsafe"
+
+	"go.mongodb.org/mongo-driver/v2/bson"
 
 	backenddb "github.com/snissn/gomap/TreeDB/db"
 	"github.com/snissn/gomap/TreeDB/internal/commitlog"
@@ -417,16 +420,25 @@ func nativeJSONDocumentEncodedCapacity(document []byte, meta CollectionMeta) (in
 	limit := int(^uint(0) >> 1)
 	indexes, allowArrays := meta.Indexes, meta.Options.AllowArrayValuesInIndex
 	source, scalar := nativeJSONIndexedDocumentSource(document, meta)
-	var total, numericBytes int
+	format := normalizedDocumentFormat(meta.Options.DocumentFormat)
+	var total, numericBytes, templateArrayBound int
 	for _, index := range indexes {
 		if scalar || index.ValueType != IndexValueBSONOrderedV2 || (!index.MultiKey && !allowArrays) {
 			continue
 		}
-		for _, b := range document {
-			switch b {
-			case 0x01, 0x10, 0x12, 0x13:
-				numericBytes++
-			} // double, int32, int64, decimal128
+		switch format {
+		case DocumentFormatBSON:
+			for _, b := range document {
+				switch b {
+				case 0x01, 0x10, 0x12, 0x13:
+					numericBytes++
+				} // double, int32, int64, decimal128
+			}
+		case DocumentFormatTemplateV1:
+			numericBytes, templateArrayBound = nativeTemplateV1MultiKeyBounds(document)
+		default:
+			// Upper bound on array elements in JSON payloads.
+			numericBytes = bytes.Count(document, []byte{44}) + 1
 		}
 		break
 	}
@@ -436,6 +448,22 @@ func nativeJSONDocumentEncodedCapacity(document []byte, meta CollectionMeta) (in
 			return 0, err
 		}
 		if !scalar && (index.MultiKey || allowArrays) {
+			// For compound multikey indexes, each array element combines with the
+			// fixed components, multiplying the fixed-component encoded footprint
+			// by the upper bound on array elements.
+			if len(index.Components) > 1 {
+				elemBound := max(1, numericBytes)
+				switch format {
+				case DocumentFormatBSON:
+					elemBound = nativeBSONCompoundMultiKeyElemBound(document, index)
+				case DocumentFormatTemplateV1:
+					elemBound = max(1, templateArrayBound)
+				}
+				if capacity > limit/elemBound {
+					return 0, memtable.ErrCOWCapacity
+				}
+				capacity *= elemBound
+			}
 			if len(document) > (limit-capacity)/16 {
 				return 0, memtable.ErrCOWCapacity
 			}
@@ -2186,4 +2214,116 @@ func (t *NativeJSONTxn) finalizeNativeRowsWithStats(graphSingleton bool, stats *
 		return fmt.Errorf("%w: no staged row mutations", backenddb.ErrNativeSemanticUnsupported)
 	}
 	return nil
+}
+
+// nativeBSONCompoundMultiKeyElemBound returns an exact upper bound on the
+// number of keys emitted by one BSON compound multikey index for document
+// (at most one component may be array-valued) without multiplying by unrelated
+// document payload size.
+func nativeBSONCompoundMultiKeyElemBound(document []byte, index IndexDefinition) int {
+	raw := bson.Raw(document)
+	maxElems := 1
+	for _, comp := range index.Components {
+		count, fromArray := bsonCountPathValues(raw, comp.Field)
+		if fromArray && count > maxElems {
+			maxElems = count
+		}
+	}
+	return maxElems
+}
+
+func bsonCountPathValues(raw bson.Raw, fieldPath string) (int, bool) {
+	if fieldPath == "" {
+		return 0, false
+	}
+	head, rest, hasDot := strings.Cut(fieldPath, ".")
+	v := raw.Lookup(head)
+	if v.IsZero() {
+		return 0, false
+	}
+	if !hasDot {
+		return bsonCountLeafValue(v)
+	}
+	return bsonCountDescendantValues(v, rest)
+}
+
+func bsonCountLeafValue(v bson.RawValue) (int, bool) {
+	if v.Type != bson.TypeArray {
+		return 1, false
+	}
+	arr, ok := v.ArrayOK()
+	if !ok {
+		return 1, true
+	}
+	count := 0
+	rem := []byte(arr)
+	if len(rem) < 5 {
+		return 0, true
+	}
+	rem = rem[4 : len(rem)-1]
+	for len(rem) > 0 {
+		_, _, _, nextRem, ok := readBSONElementFast(rem)
+		if !ok {
+			return max(count, 1), true
+		}
+		count++
+		rem = nextRem
+	}
+	return count, true
+}
+
+func bsonCountDescendantValues(v bson.RawValue, rest string) (int, bool) {
+	if doc, ok := v.DocumentOK(); ok {
+		return bsonCountPathValues(doc, rest)
+	}
+	if v.Type != bson.TypeArray {
+		return 0, false
+	}
+	arr, ok := v.ArrayOK()
+	if !ok {
+		return 0, true
+	}
+	rem := []byte(arr)
+	if len(rem) < 5 {
+		return 0, true
+	}
+	rem = rem[4 : len(rem)-1]
+	total := 0
+	for len(rem) > 0 {
+		elemType, _, valBytes, nextRem, ok := readBSONElementFast(rem)
+		if !ok {
+			return max(total, 1), true
+		}
+		c, _ := bsonCountDescendantValues(bson.RawValue{Type: bson.Type(elemType), Value: valBytes}, rest)
+		total += c
+		rem = nextRem
+	}
+	return total, true
+}
+
+// nativeTemplateV1MultiKeyBounds computes conservative, allocation-free upper
+// bounds on numeric elements and total array elements inside a binary
+// template-v1 document (or pre-encoded JSON input) without requiring a template
+// resolver.
+func nativeTemplateV1MultiKeyBounds(document []byte) (numericElems, arrayElems int) {
+	commaBound := bytes.Count(document, []byte{44}) + 1
+	var numCount, arrSum int
+	for i := 0; i < len(document); i++ {
+		switch document[i] {
+		case templateV1KindFloat64, templateV1KindJSONNumber:
+			numCount++
+		case templateV1KindArray:
+			pos := i + 1
+			if pos < len(document) {
+				if count, err := readTemplateV1Uvarint(document, &pos); err == nil && count <= uint64(len(document)-pos) {
+					if int(count) > len(document)-arrSum {
+						arrSum = len(document)
+					} else {
+						arrSum += int(count)
+					}
+				}
+			}
+		}
+	}
+	return max(numCount, commaBound), max(arrSum, commaBound)
 }

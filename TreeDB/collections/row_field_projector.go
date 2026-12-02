@@ -254,7 +254,15 @@ func (c *Collection) NewRowFieldProjector(paths []string, opts RowFieldProjector
 	return c.newRowFieldProjectorWithSnapshot(paths, opts, nil, nil)
 }
 
+func (c *Collection) newRowFieldProjectorWithNativeRead(paths []string, opts RowFieldProjectorOptions, externalNativeRead *NativeJSONRead) (*RowFieldProjector, error) {
+	return c.newRowFieldProjectorWithBounds(paths, opts, externalNativeRead, nil, nil)
+}
+
 func (c *Collection) newRowFieldProjectorWithSnapshot(paths []string, opts RowFieldProjectorOptions, externalSnap *backenddb.Snapshot, externalCatalog *collectionCatalog) (*RowFieldProjector, error) {
+	return c.newRowFieldProjectorWithBounds(paths, opts, nil, externalSnap, externalCatalog)
+}
+
+func (c *Collection) newRowFieldProjectorWithBounds(paths []string, opts RowFieldProjectorOptions, externalNativeRead *NativeJSONRead, externalSnap *backenddb.Snapshot, externalCatalog *collectionCatalog) (*RowFieldProjector, error) {
 	if c == nil {
 		return nil, errCollectionNil
 	}
@@ -270,17 +278,25 @@ func (c *Collection) newRowFieldProjectorWithSnapshot(paths []string, opts RowFi
 	var closeFn func() error
 
 	if c.nativeJSON != nil {
-		read, err := c.nativeJSON.Capture(c.name)
-		if err != nil {
-			return nil, err
+		read := externalNativeRead
+		ownsRead := read == nil
+		if ownsRead {
+			read, err = c.nativeJSON.Capture(c.name)
+			if err != nil {
+				return nil, err
+			}
 		}
 		format = normalizedDocumentFormat(read.meta.Options.DocumentFormat)
 		if format == DocumentFormatTemplateV1 {
 			nativeRead = read
-			closeFn = read.Close
+			if ownsRead {
+				closeFn = read.Close
+			}
 		} else {
-			if err := read.Close(); err != nil {
-				return nil, err
+			if ownsRead {
+				if err := read.Close(); err != nil {
+					return nil, err
+				}
 			}
 			if format != DocumentFormatJSON && format != DocumentFormatBSON {
 				return nil, backenddb.ErrNativeSemanticUnsupported

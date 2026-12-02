@@ -43,14 +43,17 @@ type FieldSpec struct {
 	MaxInt      int64    `json:"max_int,omitempty"`
 }
 
-// IndexSpec declares a single-field or compound (BSON v2) secondary index.
+// IndexSpec declares a single-field or compound secondary index.
 type IndexSpec struct {
-	Name       string          `json:"name"`
-	Field      string          `json:"field,omitempty"`
-	ValueType  string          `json:"value_type,omitempty"` // string | int64 | double | bool | bson-ordered-v2
-	Unique     bool            `json:"unique,omitempty"`
-	MultiKey   bool            `json:"multi_key,omitempty"`
-	Components []ComponentSpec `json:"components,omitempty"`
+	Name               string                          `json:"name"`
+	Field              string                          `json:"field,omitempty"`
+	ValueType          string                          `json:"value_type,omitempty"` // string | int64 | double | bool | bson-ordered-v2
+	Unique             bool                            `json:"unique,omitempty"`
+	MultiKey           bool                            `json:"multi_key,omitempty"`
+	Components         []ComponentSpec                 `json:"components,omitempty"`
+	Sparse             bool                            `json:"sparse,omitempty"`
+	PartialFilter      *collections.IndexPartialFilter `json:"partial_filter,omitempty"`
+	ExpireAfterSeconds *int64                          `json:"expire_after_seconds,omitempty"`
 }
 
 // ComponentSpec is one ordered field in a BSON v2 compound index.
@@ -226,9 +229,12 @@ func (idx IndexSpec) ToIndexDefinition(docFmt collections.DocumentFormat) (colle
 	if name == "" {
 		return collections.IndexDefinition{}, fmt.Errorf("index name is required")
 	}
+	if idx.ExpireAfterSeconds != nil && *idx.ExpireAfterSeconds < 0 {
+		return collections.IndexDefinition{}, fmt.Errorf("expire_after_seconds must be non-negative, got %d", *idx.ExpireAfterSeconds)
+	}
 	if len(idx.Components) > 0 {
-		if docFmt != collections.DocumentFormatBSON {
-			return collections.IndexDefinition{}, fmt.Errorf("compound indexes (components) require document_format=\"bson\" in TreeDB; for JSON collections use single-field indexes or a composite string sort key")
+		if len(idx.Components) > 4 {
+			return collections.IndexDefinition{}, fmt.Errorf("compound index component count must be in [1,4], got %d", len(idx.Components))
 		}
 		comps := make([]collections.IndexComponent, 0, len(idx.Components))
 		for _, comp := range idx.Components {
@@ -243,12 +249,15 @@ func (idx IndexSpec) ToIndexDefinition(docFmt collections.DocumentFormat) (colle
 			comps = append(comps, collections.IndexComponent{Field: f, Direction: dir})
 		}
 		return collections.IndexDefinition{
-			Name:       name,
-			Field:      comps[0].Field,
-			ValueType:  collections.IndexValueBSONOrderedV2,
-			Unique:     idx.Unique,
-			MultiKey:   idx.MultiKey,
-			Components: comps,
+			Name:               name,
+			Field:              comps[0].Field,
+			ValueType:          collections.IndexValueBSONOrderedV2,
+			Unique:             idx.Unique,
+			MultiKey:           idx.MultiKey,
+			Components:         comps,
+			Sparse:             idx.Sparse,
+			PartialFilter:      idx.PartialFilter,
+			ExpireAfterSeconds: idx.ExpireAfterSeconds,
 		}, nil
 	}
 	field := strings.TrimSpace(idx.Field)
@@ -259,15 +268,15 @@ func (idx IndexSpec) ToIndexDefinition(docFmt collections.DocumentFormat) (colle
 	if err != nil {
 		return collections.IndexDefinition{}, err
 	}
-	if vt == collections.IndexValueBSONOrderedV2 && docFmt != collections.DocumentFormatBSON {
-		return collections.IndexDefinition{}, fmt.Errorf("bson-ordered-v2 requires document_format=\"bson\"")
-	}
 	return collections.IndexDefinition{
-		Name:      name,
-		Field:     field,
-		ValueType: vt,
-		Unique:    idx.Unique,
-		MultiKey:  idx.MultiKey,
+		Name:               name,
+		Field:              field,
+		ValueType:          vt,
+		Unique:             idx.Unique,
+		MultiKey:           idx.MultiKey,
+		Sparse:             idx.Sparse,
+		PartialFilter:      idx.PartialFilter,
+		ExpireAfterSeconds: idx.ExpireAfterSeconds,
 	}, nil
 }
 
@@ -368,6 +377,7 @@ func ValidateSchema(spec SchemaSpec) []ValidationIssue {
 }
 
 func indexKeySignature(def collections.IndexDefinition) string {
+	var base string
 	if len(def.Components) > 0 {
 		parts := make([]string, len(def.Components))
 		for i, c := range def.Components {
@@ -377,13 +387,29 @@ func indexKeySignature(def collections.IndexDefinition) string {
 			}
 			parts[i] = fmt.Sprintf("%s:%s", c.Field, dir)
 		}
-		return "compound(" + strings.Join(parts, ",") + ")"
+		mk := ""
+		if def.MultiKey {
+			mk = ",multikey"
+		}
+		base = "compound(" + strings.Join(parts, ",") + mk + ")"
+	} else {
+		mk := ""
+		if def.MultiKey {
+			mk = ",multikey"
+		}
+		base = fmt.Sprintf("single(%s:%s%s)", def.Field, def.ValueType, mk)
 	}
-	mk := ""
-	if def.MultiKey {
-		mk = ",multikey"
+	if def.Sparse {
+		base += ",sparse"
 	}
-	return fmt.Sprintf("single(%s:%s%s)", def.Field, def.ValueType, mk)
+	if def.ExpireAfterSeconds != nil {
+		base += fmt.Sprintf(",ttl=%d", *def.ExpireAfterSeconds)
+	}
+	if def.PartialFilter != nil {
+		rawPF, _ := json.Marshal(def.PartialFilter)
+		base += ",partial=" + string(rawPF)
+	}
+	return base
 }
 
 // CloneSchema returns a deep copy of spec.

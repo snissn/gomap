@@ -5374,3 +5374,13 @@ and `bson` collections, tombstone-preserving HNSW graph connectivity under 50%
 base deletion, concurrent read/write/auto-compaction race safety and clean
 shutdown under `-race`, fail-closed preservation on corrupt/mismatched assets,
 and filtered-ANN delta/tombstone helper hooks.
+
+## Unified Secondary Indexes, Covering Queries, and Indexed Row Scans (#6056)
+
+- `TreeDB/collections/secondary_index_b1_test.go`:
+  - `TestCompoundOrderedIndexAcrossAllFormats`: verifies 1..4 asc/desc compound indexes across `json`, `template-v1`, and `bson` through `CreateIndex` backfill, `Insert`, `InsertBatch`, `UpdateBatch`, `DeleteBatch`, `FindByCompoundIndexRange`, and reopen.
+  - `TestCompoundMultiKeySingleAndDualArrayAcrossFormats`: verifies single-array compound multikey deduplication and fail-closed rejection before mutation when multiple components are array-valued across all three formats.
+  - `TestSparseAndPartialFilterIndexesAcrossFormats`: verifies `Sparse` and `PartialFilter` (`eq`, `gte`, `in`, `exists`) on insert, update transitions into/out of filter match, and reopen across all three formats.
+  - `TestTTLExpirationAndSweeperAcrossFormats`: verifies TTL metadata validation, `PurgeExpiredTTL` across `bson.DateTime`, unix seconds/millis, and RFC3339 strings with `maxDeletes` truncation, and `CollectionManager.StartTTLSweeper` / `Close()` lifecycle.
+  - `TestCoveringIndexQueryAcrossFormats`: verifies zero-row-read `COUNT`, `MIN`, `MAX`, `DISTINCT`, and `GROUP BY` (`PrimaryDocsRead == 0`) plus fail-closed guards for `MultiKey` and `Sparse`/`PartialFilter` across all three formats.
+  - `TestIndexedRowQueryIntersectionUnionAndPointerSort`: verifies `EvaluateIndexPredicate`, `IntersectSortedDocIDSets`, `UnionSortedDocIDSets`, and `QueryRowsWithIndexes` (AND/OR, `ResidualFilter`, `Limit`, `RowFieldProjector`, and value-log pointer sorting) across all three formats.
