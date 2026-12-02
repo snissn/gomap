@@ -17,18 +17,24 @@ import (
 // CoveringIndexValue holds one lossless scalar component value decoded directly
 // from a secondary B+Tree index key without reading the primary row or value log.
 type CoveringIndexValue struct {
-	Kind      ProjectedScalarKind
-	Bool      bool
-	Int64     int64
-	Float64   float64
-	String    string
-	Timestamp int64 // unix milliseconds for BSON DateTime/Timestamp values
-	IsTime    bool
+	Kind            ProjectedScalarKind
+	Bool            bool
+	Int64           int64
+	Float64         float64
+	String          string
+	Timestamp       int64 // unix milliseconds for BSON DateTime/Timestamp values
+	IsTime          bool
+	IsBSONTimestamp bool
+	TimestampT      uint32
+	TimestampI      uint32
 }
 
 func (v CoveringIndexValue) equal(other CoveringIndexValue) bool {
-	if v.Kind != other.Kind || v.IsTime != other.IsTime {
+	if v.Kind != other.Kind || v.IsTime != other.IsTime || v.IsBSONTimestamp != other.IsBSONTimestamp {
 		return false
+	}
+	if v.IsBSONTimestamp {
+		return v.TimestampT == other.TimestampT && v.TimestampI == other.TimestampI
 	}
 	if v.IsTime {
 		return v.Timestamp == other.Timestamp
@@ -50,6 +56,24 @@ func (v CoveringIndexValue) equal(other CoveringIndexValue) bool {
 }
 
 func compareCoveringIndexValues(a, b CoveringIndexValue) (int, bool) {
+	if a.IsBSONTimestamp || b.IsBSONTimestamp {
+		if !a.IsBSONTimestamp || !b.IsBSONTimestamp {
+			return 0, false
+		}
+		if a.TimestampT < b.TimestampT {
+			return -1, true
+		}
+		if a.TimestampT > b.TimestampT {
+			return 1, true
+		}
+		if a.TimestampI < b.TimestampI {
+			return -1, true
+		}
+		if a.TimestampI > b.TimestampI {
+			return 1, true
+		}
+		return 0, true
+	}
 	if a.IsTime && b.IsTime {
 		if a.Timestamp < b.Timestamp {
 			return -1, true
@@ -631,12 +655,21 @@ func decodeBSONIndexKeyValueV2(encoded []byte) (CoveringIndexValue, int, error) 
 		}
 		return CoveringIndexValue{Kind: ProjectedScalarInt64, Int64: ms, Timestamp: ms, IsTime: true}, consumed, nil
 	case bsonIndexKeyKindTimestampV2:
-		// Canonical is "T:I"; decode T (seconds) to ms for Timestamp.
-		var tSec uint64
+		// Canonical is "T:I"; preserve full (T, I) identity alongside unix ms.
+		var tSec, inc uint64
 		if colon := bytes.IndexByte([]byte(decoded.Canonical), ':'); colon > 0 {
-			tSec, _ = strconv.ParseUint(decoded.Canonical[:colon], 10, 64)
+			tSec, _ = strconv.ParseUint(decoded.Canonical[:colon], 10, 32)
+			inc, _ = strconv.ParseUint(decoded.Canonical[colon+1:], 10, 32)
 		}
-		return CoveringIndexValue{Kind: ProjectedScalarString, String: decoded.Canonical, Timestamp: int64(tSec) * 1000, IsTime: true}, consumed, nil
+		return CoveringIndexValue{
+			Kind:            ProjectedScalarString,
+			String:          decoded.Canonical,
+			Timestamp:       int64(tSec) * 1000,
+			IsTime:          true,
+			IsBSONTimestamp: true,
+			TimestampT:      uint32(tSec),
+			TimestampI:      uint32(inc),
+		}, consumed, nil
 	case bsonIndexKeyKindNumberV2:
 		if decoded.Canonical == "NaN" {
 			return CoveringIndexValue{Kind: ProjectedScalarFloat64, Float64: math.NaN()}, consumed, nil

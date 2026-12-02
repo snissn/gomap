@@ -1205,3 +1205,187 @@ func TestEvaluateIndexPredicateInSharesSingleSnapshot(t *testing.T) {
 		t.Fatalf("concurrent writer: %v", err)
 	}
 }
+
+func TestQueryRowsWithIndexesTemplateV1UsesQuerySnapshot(t *testing.T) {
+	db, err := backenddb.Open(backenddb.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	mgr := NewCollectionManager(db)
+	defer func() { _ = mgr.Close() }()
+
+	_, err = mgr.CreateCollection(&CollectionMeta{
+		Name: "tpl_snap",
+		Options: CollectionOptions{
+			DocumentFormat:               DocumentFormatTemplateV1,
+			DisableIndexedWriteMemtables: true,
+		},
+		Indexes: []IndexDefinition{{
+			Name:      "by_tag",
+			Field:     "tag",
+			ValueType: IndexValueString,
+		}},
+	})
+	if err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("tpl_snap")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := col.Insert([]byte("d0"), b1MarshalDoc(t, DocumentFormatTemplateV1, map[string]any{
+		"_id": "d0", "tag": "live", "val": int64(1),
+	})); err != nil {
+		t.Fatalf("Insert initial: %v", err)
+	}
+
+	stop := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		for seq := 1; seq <= 40; seq++ {
+			select {
+			case <-stop:
+				done <- nil
+				return
+			default:
+			}
+			id := []byte(strings.Repeat("k", 1) + string(rune('a'+(seq%26))) + string(rune('0'+(seq/10))) + string(rune('0'+(seq%10))))
+			extraKey := "extra_" + string(id)
+			doc := b1MarshalDoc(t, DocumentFormatTemplateV1, map[string]any{
+				"_id":    string(id),
+				"tag":    "live",
+				"val":    int64(seq + 1),
+				extraKey: "shape",
+			})
+			if _, err := col.Insert(id, doc); err != nil {
+				done <- err
+				return
+			}
+		}
+		done <- nil
+	}()
+
+	ctx := context.Background()
+	for i := 0; i < 60; i++ {
+		res, err := col.QueryRowsWithIndexes(ctx, IndexedRowQueryRequest{
+			Predicates: []IndexedScalarPredicate{{
+				IndexName: "by_tag",
+				Op:        IndexedPredicateEq,
+				Value:     "live",
+			}},
+			ProjectFields: []string{"tag", "val"},
+		})
+		if err != nil {
+			close(stop)
+			<-done
+			t.Fatalf("QueryRowsWithIndexes iter %d failed under concurrent template creation: %v", i, err)
+		}
+		if len(res.Rows) == 0 {
+			close(stop)
+			<-done
+			t.Fatalf("iter %d: expected >= 1 live row", i)
+		}
+		for _, row := range res.Rows {
+			if string(row.Values[0].Bytes) != "live" || row.Values[1].Kind != ProjectedScalarInt64 {
+				close(stop)
+				<-done
+				t.Fatalf("iter %d: unexpected projected row=%+v", i, row)
+			}
+		}
+	}
+	close(stop)
+	if err := <-done; err != nil {
+		t.Fatalf("concurrent template writer: %v", err)
+	}
+}
+
+func TestCoveringIndexQueryPreservesBSONTimestampIncrement(t *testing.T) {
+	db, err := backenddb.Open(backenddb.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	mgr := NewCollectionManager(db)
+	defer func() { _ = mgr.Close() }()
+
+	_, err = mgr.CreateCollection(&CollectionMeta{
+		Name:    "oplog_cov",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatBSON},
+		Indexes: []IndexDefinition{{
+			Name:      "ts_val",
+			ValueType: IndexValueBSONOrderedV2,
+			Components: []IndexComponent{
+				{Field: "ts", Direction: IndexDirectionAscending},
+				{Field: "seq", Direction: IndexDirectionAscending},
+			},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("oplog_cov")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ts1 := bson.Timestamp{T: 100, I: 1}
+	ts2 := bson.Timestamp{T: 100, I: 2}
+	if _, err := col.InsertBatch(
+		[][]byte{[]byte("e1"), []byte("e2")},
+		[][]byte{
+			b1MarshalDoc(t, DocumentFormatBSON, map[string]any{"_id": "e1", "ts": ts1, "seq": int64(10)}),
+			b1MarshalDoc(t, DocumentFormatBSON, map[string]any{"_id": "e2", "ts": ts2, "seq": int64(20)}),
+		},
+	); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+
+	ctx := context.Background()
+
+	minRes, err := col.RunCoveringIndexQuery(ctx, CoveringIndexQueryRequest{
+		IndexName:       "ts_val",
+		Kind:            CoveringIndexQueryMin,
+		TargetComponent: 0,
+	})
+	if err != nil || !minRes.HasScalar || !minRes.Scalar.IsBSONTimestamp || minRes.Scalar.TimestampT != 100 || minRes.Scalar.TimestampI != 1 {
+		t.Fatalf("MIN got=%+v err=%v want T=100 I=1", minRes, err)
+	}
+
+	maxRes, err := col.RunCoveringIndexQuery(ctx, CoveringIndexQueryRequest{
+		IndexName:       "ts_val",
+		Kind:            CoveringIndexQueryMax,
+		TargetComponent: 0,
+	})
+	if err != nil || !maxRes.HasScalar || !maxRes.Scalar.IsBSONTimestamp || maxRes.Scalar.TimestampT != 100 || maxRes.Scalar.TimestampI != 2 {
+		t.Fatalf("MAX got=%+v err=%v want T=100 I=2", maxRes, err)
+	}
+
+	distRes, err := col.RunCoveringIndexQuery(ctx, CoveringIndexQueryRequest{
+		IndexName:       "ts_val",
+		Kind:            CoveringIndexQueryDistinct,
+		TargetComponent: 0,
+	})
+	if err != nil || len(distRes.DistinctValues) != 2 || distRes.DistinctValues[0].TimestampI != 1 || distRes.DistinctValues[1].TimestampI != 2 {
+		t.Fatalf("DISTINCT got=%+v err=%v want [(100,1) (100,2)]", distRes.DistinctValues, err)
+	}
+
+	grpRes, err := col.RunCoveringIndexQuery(ctx, CoveringIndexQueryRequest{
+		IndexName:         "ts_val",
+		Kind:              CoveringIndexQueryGroupBy,
+		GroupByComponents: 1,
+		GroupByComputeMin: true,
+		GroupByComputeMax: true,
+		TargetComponent:   1,
+	})
+	if err != nil || len(grpRes.Groups) != 2 {
+		t.Fatalf("GROUP BY got=%+v err=%v want 2 distinct groups", grpRes.Groups, err)
+	}
+	if grpRes.Groups[0].Keys[0].TimestampI != 1 || grpRes.Groups[0].Count != 1 || grpRes.Groups[0].Min.Int64 != 10 {
+		t.Fatalf("group[0]=%+v want I=1 count=1 min=10", grpRes.Groups[0])
+	}
+	if grpRes.Groups[1].Keys[0].TimestampI != 2 || grpRes.Groups[1].Count != 1 || grpRes.Groups[1].Max.Int64 != 20 {
+		t.Fatalf("group[1]=%+v want I=2 count=1 max=20", grpRes.Groups[1])
+	}
+}

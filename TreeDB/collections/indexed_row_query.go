@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"sort"
 
 	backenddb "github.com/snissn/gomap/TreeDB/db"
@@ -325,20 +326,10 @@ func (c *Collection) QueryRowsWithIndexes(ctx context.Context, req IndexedRowQue
 		}
 	}
 
-	var projector *RowFieldProjector
-	if len(allFields) > 0 {
-		var err error
-		projector, err = c.NewRowFieldProjector(allFields, RowFieldProjectorOptions{})
-		if err != nil {
-			return IndexedRowQueryResult{}, err
-		}
-		defer func() { _ = projector.Close() }()
-	}
-
 	if c.nativeJSON != nil {
-		return c.queryNativeRowsWithIndexes(ctx, req, combinator, compiledResidual, projector, allFields, fieldToSlot)
+		return c.queryNativeRowsWithIndexes(ctx, req, combinator, compiledResidual, allFields, fieldToSlot)
 	}
-	return c.queryLegacyRowsWithIndexes(ctx, req, combinator, compiledResidual, projector, allFields, fieldToSlot)
+	return c.queryLegacyRowsWithIndexes(ctx, req, combinator, compiledResidual, allFields, fieldToSlot)
 }
 
 func predicateScanRanges(idx IndexDefinition, pred IndexedScalarPredicate) ([]rawKeyRange, error) {
@@ -407,7 +398,6 @@ func (c *Collection) queryNativeRowsWithIndexes(
 	req IndexedRowQueryRequest,
 	combinator IndexedPredicateCombinator,
 	compiledResidual *compiledPartialFilter,
-	projector *RowFieldProjector,
 	allFields []string,
 	fieldToSlot map[string]int,
 ) (res IndexedRowQueryResult, resultErr error) {
@@ -422,7 +412,15 @@ func (c *Collection) queryNativeRowsWithIndexes(
 		return res, backenddb.ErrClosed
 	}
 	r.visits++
-	defer func() { r.visits--; r.mu.Unlock() }()
+	locked := true
+	unlockRead := func() {
+		if locked {
+			r.visits--
+			r.mu.Unlock()
+			locked = false
+		}
+	}
+	defer unlockRead()
 	if r.collection == nil {
 		return res, backenddb.ErrNativeSemanticUnsupported
 	}
@@ -551,6 +549,19 @@ func (c *Collection) queryNativeRowsWithIndexes(
 		}
 	}
 
+	// Release r.mu before constructing/running RowFieldProjector while keeping r
+	// open so template-v1 lookups bind to this exact same MVCC snapshot without
+	// re-entering r.mu.
+	unlockRead()
+	var projector *RowFieldProjector
+	if len(allFields) > 0 {
+		projector, err = c.newRowFieldProjectorWithNativeRead(allFields, RowFieldProjectorOptions{}, r)
+		if err != nil {
+			return res, err
+		}
+		defer func() { resultErr = errors.Join(resultErr, projector.Close()) }()
+	}
+
 	// 4. Project fields via RowFieldProjector, apply optional ResidualFilter & Limit.
 	return projectResolvedPrimaryDocs(docs, req, compiledResidual, projector, allFields, fieldToSlot, res.Diagnostics)
 }
@@ -560,7 +571,28 @@ func (c *Collection) queryLegacyRowsWithIndexes(
 	req IndexedRowQueryRequest,
 	combinator IndexedPredicateCombinator,
 	compiledResidual *compiledPartialFilter,
-	projector *RowFieldProjector,
+	allFields []string,
+	fieldToSlot map[string]int,
+) (IndexedRowQueryResult, error) {
+	const maxConcurrentRetries = 32
+	for attempt := 0; attempt < maxConcurrentRetries; attempt++ {
+		res, err := c.queryLegacyRowsWithIndexesOnce(ctx, req, combinator, compiledResidual, allFields, fieldToSlot)
+		if err == nil || (!errors.Is(err, ErrConcurrentMutation) && !isConcurrentRootModification(err)) {
+			return res, err
+		}
+		if err := ctx.Err(); err != nil {
+			return IndexedRowQueryResult{}, err
+		}
+		runtime.Gosched()
+	}
+	return c.queryLegacyRowsWithIndexesOnce(ctx, req, combinator, compiledResidual, allFields, fieldToSlot)
+}
+
+func (c *Collection) queryLegacyRowsWithIndexesOnce(
+	ctx context.Context,
+	req IndexedRowQueryRequest,
+	combinator IndexedPredicateCombinator,
+	compiledResidual *compiledPartialFilter,
 	allFields []string,
 	fieldToSlot map[string]int,
 ) (IndexedRowQueryResult, error) {
@@ -569,9 +601,17 @@ func (c *Collection) queryLegacyRowsWithIndexes(
 		return res, err
 	}
 	domain := c.writeDomain
+	domainLocked := false
+	unlockDomain := func() {
+		if domainLocked {
+			domain.mu.RUnlock()
+			domainLocked = false
+		}
+	}
 	if domain != nil {
 		domain.mu.RLock()
-		defer domain.mu.RUnlock()
+		domainLocked = true
+		defer unlockDomain()
 	}
 	snap := c.db.AcquireSnapshot()
 	if snap == nil {
@@ -681,6 +721,17 @@ func (c *Collection) queryLegacyRowsWithIndexes(
 		}
 	}
 
+	// Release domain.mu before constructing RowFieldProjector so template-v1
+	// buffer cloning never re-enters domain.mu.RLock while a writer is queued.
+	unlockDomain()
+	var projector *RowFieldProjector
+	if len(allFields) > 0 {
+		projector, err = c.newRowFieldProjectorWithSnapshot(allFields, RowFieldProjectorOptions{}, snap, catalog)
+		if err != nil {
+			return res, err
+		}
+		defer func() { _ = projector.Close() }()
+	}
 	return projectResolvedPrimaryDocs(docs, req, compiledResidual, projector, allFields, fieldToSlot, res.Diagnostics)
 }
 
