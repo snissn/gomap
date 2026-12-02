@@ -4,13 +4,13 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
-	"hash/crc32"
 	"io"
 	"os"
 	"path/filepath"
 	"runtime"
 	"sync"
 
+	"github.com/snissn/gomap/TreeDB/internal/crc"
 	"github.com/snissn/gomap/TreeDB/internal/raftentry"
 )
 
@@ -674,7 +674,7 @@ func durableApplyFileHeader(kind uint16) [durableApplyFileHeaderSize]byte {
 	binary.LittleEndian.PutUint32(header[8:12], durableApplyFileVersionV1)
 	binary.LittleEndian.PutUint16(header[12:14], kind)
 	binary.LittleEndian.PutUint16(header[14:16], durableApplyFileHeaderSize)
-	binary.LittleEndian.PutUint32(header[16:20], crc32.ChecksumIEEE(header[:16]))
+	binary.LittleEndian.PutUint32(header[16:20], crc.Checksum(header[:16]))
 	return header
 }
 
@@ -685,7 +685,7 @@ func verifyDurableApplyFileHeader(header []byte, wantKind uint16) error {
 	if !bytes.Equal(header[0:8], durableApplyFileMagicV1[:]) {
 		return codedError(raftentry.ErrorUnsafeDurabilityModeV1, "raftapply: corrupt durable metadata magic")
 	}
-	if gotCRC := crc32.ChecksumIEEE(header[:16]); gotCRC != binary.LittleEndian.Uint32(header[16:20]) {
+	if gotCRC := crc.Checksum(header[:16]); gotCRC != binary.LittleEndian.Uint32(header[16:20]) {
 		return codedError(raftentry.ErrorUnsafeDurabilityModeV1, "raftapply: corrupt durable metadata header checksum")
 	}
 	if version := binary.LittleEndian.Uint32(header[8:12]); version != durableApplyFileVersionV1 {
@@ -743,10 +743,7 @@ func verifyDurableApplyFrameHeader(header []byte, wantKind uint16, path string, 
 }
 
 func durableApplyFrameChecksum(headerPrefix []byte, payload []byte) uint32 {
-	h := crc32.NewIEEE()
-	_, _ = h.Write(headerPrefix)
-	_, _ = h.Write(payload)
-	return h.Sum32()
+	return crc.ChecksumParts(headerPrefix, payload)
 }
 
 func encodeDurableApplyProgressRecordV1(record ApplyProgressRecordV1) ([]byte, error) {

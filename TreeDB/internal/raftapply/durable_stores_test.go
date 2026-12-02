@@ -1,6 +1,7 @@
 package raftapply
 
 import (
+	"bytes"
 	"encoding/binary"
 	"hash/crc32"
 	"os"
@@ -611,4 +612,128 @@ func durableApplyHeaderChecksumForTest(header []byte) uint32 {
 
 func crc32ChecksumForTest(data []byte) uint32 {
 	return crc32.ChecksumIEEE(data)
+}
+
+var durableApplyCRCBulkBenchSink uint32
+
+func TestDurableApplyCRCBitExactParityAndFailClosed(t *testing.T) {
+	for _, kind := range []uint16{durableApplyFrameKindProgress, durableApplyFrameKindResult} {
+		header := durableApplyFileHeader(kind)
+		var wantHeaderCRC [4]byte
+		binary.LittleEndian.PutUint32(wantHeaderCRC[:], crc32.ChecksumIEEE(header[:16]))
+		if !bytes.Equal(header[16:20], wantHeaderCRC[:]) {
+			t.Fatalf("kind=%d header CRC bytes=%x want %x", kind, header[16:20], wantHeaderCRC)
+		}
+		if err := verifyDurableApplyFileHeader(header[:], kind); err != nil {
+			t.Fatalf("verifyDurableApplyFileHeader kind=%d: %v", kind, err)
+		}
+		// Flip each checksum byte and header body byte and verify fail-closed rejection.
+		for _, idx := range []int{8, 12, 15, 16, 17, 18, 19} {
+			corrupt := header
+			corrupt[idx] ^= 0x01
+			if err := verifyDurableApplyFileHeader(corrupt[:], kind); codeOf(err) != raftentry.ErrorUnsafeDurabilityModeV1 {
+				t.Fatalf("kind=%d corrupt header byte %d: err=%v code=%s want ErrorUnsafeDurabilityModeV1", kind, idx, err, codeOf(err))
+			}
+		}
+	}
+
+	var headerPrefix [12]byte
+	copy(headerPrefix[0:4], durableApplyFrameMagicV1[:])
+	binary.LittleEndian.PutUint16(headerPrefix[4:6], durableApplyFrameKindResult)
+	binary.LittleEndian.PutUint16(headerPrefix[6:8], durableApplyFrameVersionV1)
+
+	for _, payloadLen := range []int{0, 1, 13, 64, 1024, 16384} {
+		payload := make([]byte, payloadLen)
+		for i := range payload {
+			payload[i] = byte(i*31 + 7)
+		}
+		binary.LittleEndian.PutUint32(headerPrefix[8:12], uint32(payloadLen))
+
+		got := durableApplyFrameChecksum(headerPrefix[:], payload)
+		combined := make([]byte, 0, len(headerPrefix)+len(payload))
+		combined = append(combined, headerPrefix[:]...)
+		combined = append(combined, payload...)
+		want := crc32.ChecksumIEEE(combined)
+		if got != want {
+			t.Fatalf("payloadLen=%d durableApplyFrameChecksum=%#08x want %#08x (stdlib ChecksumIEEE)", payloadLen, got, want)
+		}
+		h := crc32.NewIEEE()
+		_, _ = h.Write(headerPrefix[:])
+		_, _ = h.Write(payload)
+		if got != h.Sum32() {
+			t.Fatalf("payloadLen=%d durableApplyFrameChecksum=%#08x want %#08x (stdlib NewIEEE)", payloadLen, got, h.Sum32())
+		}
+	}
+
+	// End-to-end durable frame trailer corruption must remain fail-closed on replay.
+	dir := t.TempDir()
+	path := DurableApplyResultStorePath(dir)
+	file, err := openDurableApplyFile(path, durableApplyFrameKindResult, DurableApplyStoreOptions{DisableSync: true}, func([]byte) error { return nil })
+	if err != nil {
+		t.Fatalf("openDurableApplyFile: %v", err)
+	}
+	payload := []byte("durable-apply-frame-crc-parity-payload")
+	if err := appendDurableApplyFrame(file, durableApplyFrameKindResult, payload, false); err != nil {
+		_ = file.Close()
+		t.Fatalf("appendDurableApplyFrame: %v", err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatalf("close durable file: %v", err)
+	}
+
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	// Verify stored frame CRC bytes match stdlib CRC-32/IEEE byte-for-byte.
+	frameOff := durableApplyFileHeaderSize
+	var wantFrameCRC [4]byte
+	binary.LittleEndian.PutUint32(wantFrameCRC[:], crc32.ChecksumIEEE(append(bytes.Clone(raw[frameOff:frameOff+12]), raw[frameOff+durableApplyFrameHeaderSize:]...)))
+	if !bytes.Equal(raw[frameOff+12:frameOff+16], wantFrameCRC[:]) {
+		t.Fatalf("stored frame CRC bytes=%x want %x", raw[frameOff+12:frameOff+16], wantFrameCRC)
+	}
+
+	// Corrupt a frame checksum trailer byte and verify replay fails closed.
+	corruptCRC := bytes.Clone(raw)
+	corruptCRC[frameOff+12] ^= 0x01
+	corruptPath := filepath.Join(dir, "corrupt-crc.log")
+	if err := os.WriteFile(corruptPath, corruptCRC, 0o600); err != nil {
+		t.Fatalf("WriteFile corrupt: %v", err)
+	}
+	corruptFile, err := os.Open(corruptPath)
+	if err != nil {
+		t.Fatalf("Open corrupt: %v", err)
+	}
+	defer func() { _ = corruptFile.Close() }()
+	if err := replayDurableApplyFile(corruptFile, corruptPath, durableApplyFrameKindResult, func([]byte) error { return nil }); codeOf(err) != raftentry.ErrorUnsafeDurabilityModeV1 {
+		t.Fatalf("replay corrupt frame CRC err=%v code=%s want ErrorUnsafeDurabilityModeV1", err, codeOf(err))
+	}
+}
+
+func BenchmarkDurableApplyFrameChecksum(b *testing.B) {
+	var headerPrefix [12]byte
+	copy(headerPrefix[0:4], durableApplyFrameMagicV1[:])
+	binary.LittleEndian.PutUint16(headerPrefix[4:6], durableApplyFrameKindResult)
+	binary.LittleEndian.PutUint16(headerPrefix[6:8], durableApplyFrameVersionV1)
+
+	for _, tc := range []struct {
+		name string
+		size int
+	}{
+		{name: "payload_128B", size: 128},
+		{name: "payload_4KB", size: 4096},
+	} {
+		payload := make([]byte, tc.size)
+		for i := range payload {
+			payload[i] = byte(i*17 + 3)
+		}
+		binary.LittleEndian.PutUint32(headerPrefix[8:12], uint32(tc.size))
+		b.Run(tc.name, func(b *testing.B) {
+			b.SetBytes(int64(len(headerPrefix) + len(payload)))
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				durableApplyCRCBulkBenchSink += durableApplyFrameChecksum(headerPrefix[:], payload)
+			}
+		})
+	}
 }

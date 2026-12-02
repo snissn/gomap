@@ -1000,6 +1000,105 @@ func TestTextV2PostingBlockStorageFailsClosedOnCorruption2625(t *testing.T) {
 	}
 }
 
+func TestTextV2PostingBlockCRCBitExactParityAndFailClosed(t *testing.T) {
+	cases := []struct {
+		name       string
+		kind       textV2PostingBlockKind
+		docs       int
+		fieldCount uint32
+	}{
+		{name: "micro_1_1f", kind: textV2PostingBlockKindMicro, docs: 1, fieldCount: 1},
+		{name: "delta_32_2f", kind: textV2PostingBlockKindDelta, docs: 32, fieldCount: 2},
+		{name: "sealed_128_2f", kind: textV2PostingBlockKindSealed, docs: 128, fieldCount: 2},
+		{name: "sealed_1024_4f", kind: textV2PostingBlockKindSealed, docs: 1024, fieldCount: 4},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			entries := syntheticTextV2PostingEntries2625(tc.docs, tc.fieldCount)
+			block, err := newTextV2PostingBlockValueFromSorted(tc.kind, entries, tc.fieldCount, 7)
+			if err != nil {
+				t.Fatalf("newTextV2PostingBlockValueFromSorted: %v", err)
+			}
+			encoded := encodeTextV2PostingBlockValueFromSorted(block, entries)
+			if len(encoded) <= textV2PostingBlockChecksumBytes {
+				t.Fatalf("encoded length=%d too short for trailer", len(encoded))
+			}
+			payloadEnd := len(encoded) - textV2PostingBlockChecksumBytes
+			var wantTrailer [textV2PostingBlockChecksumBytes]byte
+			binary.BigEndian.PutUint32(wantTrailer[:], crc32.ChecksumIEEE(encoded[:payloadEnd]))
+			gotTrailer := encoded[payloadEnd:]
+			if !bytes.Equal(gotTrailer, wantTrailer[:]) {
+				t.Fatalf("trailer mismatch: got %x want %x (stdlib hash/crc32.ChecksumIEEE)", gotTrailer, wantTrailer)
+			}
+
+			var scanner textV2PostingBlockEntryScanner
+			s, err := initTextV2PostingBlockEntryScanner(&scanner, encoded, nil)
+			if err != nil {
+				t.Fatalf("initTextV2PostingBlockEntryScanner valid: %v", err)
+			}
+			if !s.checksumVerified {
+				t.Fatalf("expected checksumVerified=true for v2 posting block")
+			}
+
+			// Corrupt every byte of the CRC-32 trailer and verify fail-closed rejection.
+			for i := 0; i < textV2PostingBlockChecksumBytes; i++ {
+				corrupt := bytes.Clone(encoded)
+				corrupt[payloadEnd+i] ^= 0x01
+				if _, err := initTextV2PostingBlockEntryScanner(&scanner, corrupt, nil); !errors.Is(err, ErrTextIndexStorageCorrupt) {
+					t.Fatalf("corrupt trailer byte %d: err=%v want ErrTextIndexStorageCorrupt", i, err)
+				}
+			}
+
+			// Corrupt payload bytes (start, middle, end) and verify fail-closed rejection.
+			for _, pos := range []int{1, payloadEnd / 2, payloadEnd - 1} {
+				corrupt := bytes.Clone(encoded)
+				corrupt[pos] ^= 0x80
+				if _, err := initTextV2PostingBlockEntryScanner(&scanner, corrupt, nil); !errors.Is(err, ErrTextIndexStorageCorrupt) {
+					t.Fatalf("corrupt payload byte %d: err=%v want ErrTextIndexStorageCorrupt", pos, err)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkTextV2PostingBlockCRC(b *testing.B) {
+	for _, docs := range []int{128, 1024} {
+		entries := syntheticTextV2PostingEntries2625(docs, 2)
+		block, err := newTextV2PostingBlockValueFromSorted(textV2PostingBlockKindSealed, entries, 2, 1)
+		if err != nil {
+			b.Fatalf("new block docs=%d: %v", docs, err)
+		}
+		encoded := encodeTextV2PostingBlockValueFromSorted(block, entries)
+		b.Run(fmt.Sprintf("encode_sorted_%d", docs), func(b *testing.B) {
+			b.SetBytes(int64(len(encoded)))
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				textV2PostingBlockBenchSink2625 += uint64(len(encodeTextV2PostingBlockValueFromSorted(block, entries)))
+			}
+		})
+		b.Run(fmt.Sprintf("init_scanner_%d", docs), func(b *testing.B) {
+			var scanner textV2PostingBlockEntryScanner
+			var scratch []uint32
+			s, err := initTextV2PostingBlockEntryScanner(&scanner, encoded, scratch)
+			if err != nil {
+				b.Fatalf("warmup init scanner: %v", err)
+			}
+			scratch = s.scratch
+			b.SetBytes(int64(len(encoded)))
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				s, err := initTextV2PostingBlockEntryScanner(&scanner, encoded, scratch)
+				if err != nil {
+					b.Fatal(err)
+				}
+				scratch = s.scratch
+				textV2PostingBlockBenchSink2625 += uint64(s.remaining)
+			}
+		})
+	}
+}
+
 func BenchmarkTextV2PostingBlockCodec2625(b *testing.B) {
 	entries := syntheticTextV2PostingEntries2625(128, 2)
 	block, err := newTextV2PostingBlockValue(textV2PostingBlockKindSealed, entries, 2, 1)
