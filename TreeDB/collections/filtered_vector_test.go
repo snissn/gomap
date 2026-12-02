@@ -3,6 +3,7 @@ package collections
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"testing"
@@ -602,5 +603,127 @@ func TestSearchVectorIndexWithBufferAllowedDocIDs(t *testing.T) {
 		if !sortedDocIDSetContains(allow, hit.ID) {
 			t.Fatalf("SearchVectorIndexWithBuffer returned disallowed doc %q", string(hit.ID))
 		}
+	}
+}
+
+func TestFilteredVectorSearchRejectsUnsupportedFilterOptions(t *testing.T) {
+	db, err := backenddb.Open(backenddb.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	mgr := NewCollectionManager(db)
+	t.Cleanup(func() { _ = mgr.Close() })
+
+	meta := CollectionMeta{
+		Name: "reject_unsupported_filters",
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatJSON,
+		},
+		VectorIndexes: []VectorIndexDefinition{
+			{
+				Name:           "vec_emb",
+				Field:          "embedding",
+				Dimensions:     4,
+				Metric:         VectorMetricCosine,
+				Strategy:       VectorIndexStrategyColumnGraph,
+				Encoding:       VectorIndexEncodingFloat32,
+				M:              8,
+				EfConstruction: 32,
+				EfSearch:       16,
+			},
+		},
+	}
+	if _, err := mgr.CreateCollection(&meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection(meta.Name)
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	for i := 0; i < 4; i++ {
+		id := fmt.Sprintf("doc-%02d", i)
+		doc := encodeFilteredVectorTestDoc(t, DocumentFormatJSON, id, "all", i, "sample", makeDeterministicUnitVec(i, 4))
+		if _, err := col.Insert([]byte(id), doc); err != nil {
+			t.Fatalf("Insert %s: %v", id, err)
+		}
+	}
+
+	allow := NewSortedDocIDSet([][]byte{[]byte("doc-01"), []byte("doc-02")})
+	query := makeDeterministicUnitVec(0, 4)
+
+	cases := []struct {
+		name string
+		opts VectorIndexSearchOptions
+	}{
+		{
+			name: "Filter",
+			opts: VectorIndexSearchOptions{
+				IndexName: "vec_emb",
+				Query:     query,
+				TopK:      3,
+				Filter:    func(DocumentRecord) (bool, error) { return true, nil },
+			},
+		},
+		{
+			name: "IndexRangeFilter",
+			opts: VectorIndexSearchOptions{
+				IndexName:        "vec_emb",
+				Query:            query,
+				TopK:             3,
+				IndexRangeFilter: &VectorIndexRangeFilter{IndexName: "idx_cat"},
+			},
+		},
+		{
+			name: "DeclaredScalarFilter",
+			opts: VectorIndexSearchOptions{
+				IndexName:            "vec_emb",
+				Query:                query,
+				TopK:                 3,
+				DeclaredScalarFilter: &HybridScalarFilter{IndexName: "idx_cat", Value: "a"},
+			},
+		},
+		{
+			name: "FetchMultiplier",
+			opts: VectorIndexSearchOptions{
+				IndexName:       "vec_emb",
+				Query:           query,
+				TopK:            3,
+				FetchMultiplier: 2,
+			},
+		},
+		{
+			name: "ExactFilterMaxDocs",
+			opts: VectorIndexSearchOptions{
+				IndexName:          "vec_emb",
+				Query:              query,
+				TopK:               3,
+				ExactFilterMaxDocs: 10,
+			},
+		},
+		{
+			name: "DisableExactFallback",
+			opts: VectorIndexSearchOptions{
+				IndexName:            "vec_emb",
+				Query:                query,
+				TopK:                 3,
+				DisableExactFallback: true,
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run("SearchVectorIndexFiltered/"+tc.name, func(t *testing.T) {
+			if _, err := col.SearchVectorIndexFiltered(context.Background(), tc.opts, allow); !errors.Is(err, ErrVectorIndexSearchUnavailable) {
+				t.Fatalf("expected ErrVectorIndexSearchUnavailable, got %v", err)
+			}
+		})
+		t.Run("SearchVectorIndex_AllowedDocIDs/"+tc.name, func(t *testing.T) {
+			opts := tc.opts
+			opts.AllowedDocIDs = &allow
+			if _, err := col.SearchVectorIndex(opts); !errors.Is(err, ErrVectorIndexSearchUnavailable) {
+				t.Fatalf("expected ErrVectorIndexSearchUnavailable, got %v", err)
+			}
+		})
 	}
 }

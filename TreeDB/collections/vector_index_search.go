@@ -1231,7 +1231,7 @@ func (c *Collection) SearchVectorIndex(opts VectorIndexSearchOptions) (VectorInd
 				Status:    onlineStatus,
 			}, onlineErr
 		} else if onlineSnap != nil {
-			if onlineSnap.baseGraphGeneration != 0 && onlineSnap.HasOnlineOverlay() {
+			if onlineSnap.baseGraphGeneration != 0 {
 				return c.searchVectorIndexOnlineHybrid(opts, onlineSnap)
 			}
 			if onlineSnap.baseGraphGeneration == 0 && !onlineStatus.Loaded && !bufferedNonColumnJSONNeedsReconstruction(c.currentMeta()) {
@@ -1488,7 +1488,7 @@ func (c *Collection) searchVectorIndexWithBuffer(opts VectorIndexSearchOptions, 
 		} else if onlineSnap != nil {
 			var resp VectorIndexSearchResponse
 			var err error
-			if onlineSnap.baseGraphGeneration != 0 && onlineSnap.HasOnlineOverlay() {
+			if onlineSnap.baseGraphGeneration != 0 {
 				resp, err = c.searchVectorIndexOnlineHybrid(opts, onlineSnap)
 			} else if onlineSnap.baseGraphGeneration == 0 && !onlineStatus.Loaded && !bufferedNonColumnJSONNeedsReconstruction(c.currentMeta()) {
 				resp, err = c.searchVectorIndexOnlineDeltaOnly(opts, onlineSnap)

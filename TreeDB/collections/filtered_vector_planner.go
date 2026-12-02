@@ -188,14 +188,14 @@ func (v *columnHNSWSearchPackPreparedView) scoreAllowedOrdinalsExact(
 		topK = len(ordinals)
 	}
 	columnVectorGraphNativeSearchStartWorkAccounting(&stats, statsMode.normalized())
-	degree := v.Header.M
-	if degree < 1 {
-		degree = 1
+	tileCap := len(ordinals)
+	if tileCap > filteredVectorExactScoreTileSize {
+		tileCap = filteredVectorExactScoreTileSize
 	}
-	if degree <= maxCollectionInt/2 {
-		degree *= 2
+	if tileCap < 1 {
+		tileCap = 1
 	}
-	if err := scratch.prepareHNSWSearchPack(v.Header.Rows, v.Header.VectorStride, degree, topK, topK, 0, 0, 0); err != nil {
+	if err := scratch.prepareHNSWSearchPack(v.Header.Rows, v.Header.VectorStride, tileCap, topK, topK, 0, 0, 0); err != nil {
 		return nil, stats, fmt.Errorf("collections: hnsw_search_pack_v1 exact bitmap scratch prepare: %w", err)
 	}
 	normalizedQuery := scratch.scoreScratch.Float32Values[:v.Header.VectorStride]
@@ -406,6 +406,9 @@ func (c *Collection) SearchVectorIndexFiltered(ctx context.Context, opts VectorI
 	if !opts.IncludeDocuments && documentFetchOptionsHasProjection(opts.DocumentFetchOptions) {
 		return VectorIndexSearchResponse{}, errors.New("collections: vector index document projection requires IncludeDocuments")
 	}
+	if opts.Filter != nil || opts.IndexRangeFilter != nil || opts.DeclaredScalarFilter != nil || opts.FetchMultiplier != 0 || opts.ExactFilterMaxDocs != 0 || opts.DisableExactFallback {
+		return VectorIndexSearchResponse{}, fmt.Errorf("%w: vector index %q filtered search does not support Filter, IndexRangeFilter, DeclaredScalarFilter, FetchMultiplier, ExactFilterMaxDocs, or DisableExactFallback alongside AllowedDocIDs", ErrVectorIndexSearchUnavailable, opts.IndexName)
+	}
 	opts.Context = ctx
 	opts.AllowedDocIDs = nil
 
@@ -508,6 +511,67 @@ func (c *Collection) SearchVectorIndexFiltered(ctx context.Context, opts VectorI
 			Loaded:   true,
 		},
 	}
+	allowDocFn := func(docID []byte) bool {
+		return sortedDocIDSetContains(allowSet, docID)
+	}
+
+	// Open base hnsw_search_pack (when a base generation exists) and verify its
+	// generation matches onlineSnap.baseGraphGeneration before applying tombstones
+	// or delta exclusions. Retry briefly if a concurrent compaction/rebuild rotated
+	// the base graph between onlineVectorSnapshot and AcquireSnapshot.
+	var pack *columnHNSWSearchPackPreparedView
+	if hasBaseGraph && len(allowSet.IDs) > 0 {
+		for attempt := 0; attempt < 3; attempt++ {
+			snap := c.db.AcquireSnapshot()
+			if snap == nil {
+				return resp, backenddb.ErrClosed
+			}
+			var openedGen uint64
+			var packOK bool
+			pack, openedGen, packOK = c.openOnlineBaseHNSWSearchPackAtSnapshot(def, snap)
+			_ = snap.Close()
+			if !packOK || pack == nil {
+				return resp, ErrVectorIndexSearchUnavailable
+			}
+			if onlineSnap == nil || openedGen == onlineSnap.baseGraphGeneration {
+				break
+			}
+			_ = pack.Close()
+			pack = nil
+			refreshed, refreshedStatus, rErr := c.onlineVectorSnapshot(opts.IndexName)
+			if rErr != nil {
+				return VectorIndexSearchResponse{
+					IndexName: opts.IndexName,
+					Strategy:  refreshedStatus.Strategy,
+					Status:    refreshedStatus,
+				}, rErr
+			}
+			onlineSnap = refreshed
+			status = refreshedStatus
+			if onlineSnap != nil {
+				def = onlineSnap.def
+				hasBaseGraph = onlineSnap.baseGraphGeneration != 0 && onlineSnap.baseRowCount > 0
+			} else if status.Loaded {
+				hasBaseGraph = true
+			} else {
+				return VectorIndexSearchResponse{
+					IndexName: opts.IndexName,
+					Strategy:  status.Strategy,
+					Status:    status,
+				}, ErrVectorIndexSearchUnavailable
+			}
+			if !hasBaseGraph {
+				break
+			}
+			if attempt == 2 {
+				return resp, ErrVectorIndexSnapshotMismatch
+			}
+		}
+		if pack != nil {
+			defer func() { _ = pack.Close() }()
+		}
+	}
+
 	if onlineSnap == nil {
 		resp.Path = VectorIndexSearchPathColumnGraphNativeReader
 	} else if !hasBaseGraph {
@@ -526,30 +590,13 @@ func (c *Collection) SearchVectorIndexFiltered(ctx context.Context, opts VectorI
 		}
 	}
 
-	allowDocFn := func(docID []byte) bool {
-		return sortedDocIDSetContains(allowSet, docID)
-	}
-
-	// Open base hnsw_search_pack (when a base generation exists) and stream-match
-	// allowSet directly over mmap-backed pack.documentIDForOrdinal without retaining
-	// any full-dataset docID->ordinal map on the Go heap.
-	var pack *columnHNSWSearchPackPreparedView
+	// Stream-match allowSet directly over mmap-backed pack.documentIDForOrdinal
+	// without retaining any full-dataset docID->ordinal map on the Go heap.
 	var eligibleBaseOrdinals []uint32
 	var allowBitmap []uint64
 	excludedDocIDs := onlineSnap.baseExcludedDocIDs()
 	totalLive := onlineSnap.TotalLiveCount()
-	if hasBaseGraph && len(allowSet.IDs) > 0 {
-		snap := c.db.AcquireSnapshot()
-		if snap == nil {
-			return resp, backenddb.ErrClosed
-		}
-		var packOK bool
-		pack, _, packOK = c.openOnlineBaseHNSWSearchPackAtSnapshot(def, snap)
-		_ = snap.Close()
-		if !packOK || pack == nil {
-			return resp, ErrVectorIndexSearchUnavailable
-		}
-		defer func() { _ = pack.Close() }()
+	if pack != nil && len(allowSet.IDs) > 0 {
 
 		rowCount := pack.Header.Rows
 		if onlineSnap == nil {
