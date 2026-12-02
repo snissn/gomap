@@ -175,8 +175,29 @@ func (c *Collection) EvaluateIndexPredicate(ctx context.Context, pred IndexedSca
 	if err := ctx.Err(); err != nil {
 		return SortedDocIDSet{}, err
 	}
-	meta := c.Meta()
-	idx, ok := findIndex(meta.Indexes, pred.IndexName)
+	if c.nativeJSON != nil {
+		return c.evaluateNativeIndexPredicate(ctx, pred)
+	}
+	return c.evaluateLegacyIndexPredicate(ctx, pred)
+}
+
+func (c *Collection) evaluateNativeIndexPredicate(ctx context.Context, pred IndexedScalarPredicate) (out SortedDocIDSet, resultErr error) {
+	r, err := c.nativeJSON.Capture(c.name)
+	if err != nil {
+		return SortedDocIDSet{}, err
+	}
+	defer func() { resultErr = errors.Join(resultErr, r.Close()) }()
+	r.mu.Lock()
+	if r.capture == nil || r.failure != nil || r.closing || r.visits == ^uint32(0) {
+		r.mu.Unlock()
+		return SortedDocIDSet{}, backenddb.ErrClosed
+	}
+	r.visits++
+	defer func() { r.visits--; r.mu.Unlock() }()
+	if r.collection == nil {
+		return SortedDocIDSet{}, backenddb.ErrNativeSemanticUnsupported
+	}
+	idx, ok := findIndex(r.meta.Indexes, pred.IndexName)
 	if !ok {
 		return SortedDocIDSet{}, fmt.Errorf("collections: index %q not found", pred.IndexName)
 	}
@@ -186,7 +207,53 @@ func (c *Collection) EvaluateIndexPredicate(ctx context.Context, pred IndexedSca
 	}
 	var ids [][]byte
 	for _, rng := range ranges {
-		err := c.visitSecondaryIndexRange(ctx, idx.Name, rng.start, rng.end, false, func(key []byte) (bool, error) {
+		err := visitNativeReadSecondaryIndexRangeLocked(ctx, r, idx.Name, rng.start, rng.end, false, func(key []byte) (bool, error) {
+			docID, err := indexKeyDocumentID(idx.ValueType, key)
+			if err != nil {
+				return false, err
+			}
+			ids = append(ids, bytes.Clone(docID))
+			return true, nil
+		})
+		if err != nil {
+			return SortedDocIDSet{}, err
+		}
+	}
+	return NewSortedDocIDSet(ids), nil
+}
+
+func (c *Collection) evaluateLegacyIndexPredicate(ctx context.Context, pred IndexedScalarPredicate) (SortedDocIDSet, error) {
+	if err := c.flushBufferedNoIndex(); err != nil {
+		return SortedDocIDSet{}, err
+	}
+	domain := c.writeDomain
+	if domain != nil {
+		domain.mu.RLock()
+		defer domain.mu.RUnlock()
+	}
+	snap := c.db.AcquireSnapshot()
+	if snap == nil {
+		return SortedDocIDSet{}, backenddb.ErrClosed
+	}
+	defer func() { _ = snap.Close() }()
+	catalog, err := c.catalogForSnapshotWithWriteDomainLocked(snap)
+	if err != nil {
+		return SortedDocIDSet{}, err
+	}
+	if catalog == nil {
+		return SortedDocIDSet{}, errCollectionNotFound
+	}
+	idx, ok := findIndex(catalog.meta.Indexes, pred.IndexName)
+	if !ok {
+		return SortedDocIDSet{}, fmt.Errorf("collections: index %q not found", pred.IndexName)
+	}
+	ranges, err := predicateScanRanges(idx, pred)
+	if err != nil {
+		return SortedDocIDSet{}, err
+	}
+	var ids [][]byte
+	for _, rng := range ranges {
+		err := visitLegacySecondaryIndexRangeWithSnapshotLocked(ctx, snap, catalog, domain, idx.Name, rng.start, rng.end, false, func(key []byte) (bool, error) {
 			docID, err := indexKeyDocumentID(idx.ValueType, key)
 			if err != nil {
 				return false, err

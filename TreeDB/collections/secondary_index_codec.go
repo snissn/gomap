@@ -647,20 +647,109 @@ func decodeBSONIndexKeyValueV2(encoded []byte) (CoveringIndexValue, int, error) 
 		if decoded.Canonical == "-Inf" {
 			return CoveringIndexValue{Kind: ProjectedScalarFloat64, Float64: math.Inf(-1)}, consumed, nil
 		}
-		if i, err := strconv.ParseInt(decoded.Canonical, 10, 64); err == nil {
+		if i, ok := parseCanonicalDecimalInt64(decoded.Canonical); ok {
 			return CoveringIndexValue{Kind: ProjectedScalarInt64, Int64: i}, consumed, nil
 		}
 		f, err := strconv.ParseFloat(decoded.Canonical, 64)
 		if err != nil {
 			return CoveringIndexValue{}, 0, err
 		}
-		// If canonical scientific notation (e.g. "1.5e2") is an exact integer in int64 range,
-		// prefer int64 only when fractional part is zero and fits exact float64 integer precision.
-		if math.Trunc(f) == f && f >= -9007199254740992 && f <= 9007199254740992 {
-			return CoveringIndexValue{Kind: ProjectedScalarInt64, Int64: int64(f)}, consumed, nil
-		}
 		return CoveringIndexValue{Kind: ProjectedScalarFloat64, Float64: f}, consumed, nil
 	default:
 		return CoveringIndexValue{}, 0, errBSONIndexKeyV2Malformed
 	}
+}
+
+// parseCanonicalDecimalInt64 parses an exact int64 from decimal or scientific
+// notation (such as "9007199254740993e0", "1.5e2", or "-9223372036854775808e0")
+// without rounding through float64.
+func parseCanonicalDecimalInt64(s string) (int64, bool) {
+	if len(s) == 0 {
+		return 0, false
+	}
+	neg := false
+	switch s[0] {
+	case '-':
+		neg = true
+		s = s[1:]
+	case '+':
+		s = s[1:]
+	}
+	if len(s) == 0 {
+		return 0, false
+	}
+	mantissa := s
+	exp := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] == 'e' || s[i] == 'E' {
+			mantissa = s[:i]
+			parsedExp, err := strconv.Atoi(s[i+1:])
+			if err != nil {
+				return 0, false
+			}
+			exp = parsedExp
+			break
+		}
+	}
+	if len(mantissa) == 0 {
+		return 0, false
+	}
+	var digits [32]byte
+	nDigits := 0
+	dotSeen := false
+	fracDigits := 0
+	for i := 0; i < len(mantissa); i++ {
+		ch := mantissa[i]
+		if ch == '.' {
+			if dotSeen {
+				return 0, false
+			}
+			dotSeen = true
+			continue
+		}
+		if ch < '0' || ch > '9' {
+			return 0, false
+		}
+		if dotSeen {
+			fracDigits++
+		}
+		if nDigits == 0 && ch == '0' {
+			continue
+		}
+		if nDigits >= len(digits) {
+			return 0, false
+		}
+		digits[nDigits] = ch
+		nDigits++
+	}
+	if nDigits == 0 {
+		return 0, true
+	}
+	exp -= fracDigits
+	for exp < 0 && nDigits > 0 && digits[nDigits-1] == '0' {
+		nDigits--
+		exp++
+	}
+	if exp < 0 {
+		return 0, false
+	}
+	if nDigits+exp > 19 {
+		return 0, false
+	}
+	var buf [24]byte
+	pos := 0
+	if neg {
+		buf[pos] = '-'
+		pos++
+	}
+	pos += copy(buf[pos:], digits[:nDigits])
+	for i := 0; i < exp; i++ {
+		buf[pos] = '0'
+		pos++
+	}
+	v, err := strconv.ParseInt(string(buf[:pos]), 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return v, true
 }

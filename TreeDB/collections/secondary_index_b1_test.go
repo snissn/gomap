@@ -1025,3 +1025,183 @@ func TestPartialFilterPreservesLargeInt64AcrossReopen(t *testing.T) {
 		})
 	}
 }
+
+func TestCoveringIndexQueryPreservesLargeInt64(t *testing.T) {
+	const vLow int64 = 9007199254740992  // 2^53
+	const vHigh int64 = 9007199254740993 // 2^53 + 1
+
+	for _, format := range b1Formats() {
+		t.Run(string(format), func(t *testing.T) {
+			db, err := backenddb.Open(backenddb.Options{Dir: t.TempDir()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = db.Close() }()
+			mgr := NewCollectionManager(db)
+			defer func() { _ = mgr.Close() }()
+
+			_, err = mgr.CreateCollection(&CollectionMeta{
+				Name:    "big_covering",
+				Options: CollectionOptions{DocumentFormat: format},
+				Indexes: []IndexDefinition{{
+					Name:      "grp_val",
+					ValueType: IndexValueBSONOrderedV2,
+					Components: []IndexComponent{
+						{Field: "grp", Direction: IndexDirectionAscending},
+						{Field: "val", Direction: IndexDirectionAscending},
+					},
+				}},
+			})
+			if err != nil {
+				t.Fatalf("CreateCollection: %v", err)
+			}
+			col, err := mgr.OpenCollection("big_covering")
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if _, err := col.InsertBatch(
+				[][]byte{[]byte("a"), []byte("b")},
+				[][]byte{
+					b1MarshalDoc(t, format, map[string]any{"_id": "a", "grp": vLow, "val": vLow}),
+					b1MarshalDoc(t, format, map[string]any{"_id": "b", "grp": vHigh, "val": vHigh}),
+				},
+			); err != nil {
+				t.Fatalf("InsertBatch: %v", err)
+			}
+
+			ctx := context.Background()
+
+			minRes, err := col.RunCoveringIndexQuery(ctx, CoveringIndexQueryRequest{
+				IndexName:       "grp_val",
+				Kind:            CoveringIndexQueryMin,
+				TargetComponent: 0,
+			})
+			if err != nil || !minRes.HasScalar || minRes.Scalar.Kind != ProjectedScalarInt64 || minRes.Scalar.Int64 != vLow {
+				t.Fatalf("MIN got=%+v err=%v want int64(%d)", minRes, err, vLow)
+			}
+
+			maxRes, err := col.RunCoveringIndexQuery(ctx, CoveringIndexQueryRequest{
+				IndexName:       "grp_val",
+				Kind:            CoveringIndexQueryMax,
+				TargetComponent: 0,
+			})
+			if err != nil || !maxRes.HasScalar || maxRes.Scalar.Kind != ProjectedScalarInt64 || maxRes.Scalar.Int64 != vHigh {
+				t.Fatalf("MAX got=%+v err=%v want int64(%d)", maxRes, err, vHigh)
+			}
+
+			distRes, err := col.RunCoveringIndexQuery(ctx, CoveringIndexQueryRequest{
+				IndexName:       "grp_val",
+				Kind:            CoveringIndexQueryDistinct,
+				TargetComponent: 0,
+			})
+			if err != nil || len(distRes.DistinctValues) != 2 || distRes.DistinctValues[0].Int64 != vLow || distRes.DistinctValues[1].Int64 != vHigh {
+				t.Fatalf("DISTINCT got=%+v err=%v want [%d %d]", distRes.DistinctValues, err, vLow, vHigh)
+			}
+
+			grpRes, err := col.RunCoveringIndexQuery(ctx, CoveringIndexQueryRequest{
+				IndexName:         "grp_val",
+				Kind:              CoveringIndexQueryGroupBy,
+				GroupByComponents: 1,
+				GroupByComputeMin: true,
+				GroupByComputeMax: true,
+				TargetComponent:   1,
+			})
+			if err != nil || len(grpRes.Groups) != 2 {
+				t.Fatalf("GROUP BY groups=%+v err=%v want 2 distinct groups", grpRes.Groups, err)
+			}
+			if grpRes.Groups[0].Keys[0].Int64 != vLow || grpRes.Groups[0].Min.Int64 != vLow || grpRes.Groups[0].Max.Int64 != vLow {
+				t.Fatalf("group[0]=%+v want %d", grpRes.Groups[0], vLow)
+			}
+			if grpRes.Groups[1].Keys[0].Int64 != vHigh || grpRes.Groups[1].Min.Int64 != vHigh || grpRes.Groups[1].Max.Int64 != vHigh {
+				t.Fatalf("group[1]=%+v want %d", grpRes.Groups[1], vHigh)
+			}
+		})
+	}
+}
+
+func TestEvaluateIndexPredicateInSharesSingleSnapshot(t *testing.T) {
+	db, err := backenddb.Open(backenddb.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	mgr := NewCollectionManager(db)
+	defer func() { _ = mgr.Close() }()
+
+	_, err = mgr.CreateCollection(&CollectionMeta{
+		Name: "in_snap",
+		Indexes: []IndexDefinition{{
+			Name:      "by_state",
+			Field:     "state",
+			ValueType: IndexValueString,
+		}},
+	})
+	if err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("in_snap")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	docA := b1MarshalDoc(t, DocumentFormatJSON, map[string]any{"_id": "d1", "state": "a"})
+	docB := b1MarshalDoc(t, DocumentFormatJSON, map[string]any{"_id": "d1", "state": "b"})
+	if _, err := col.Insert([]byte("d1"), docA); err != nil {
+		t.Fatalf("Insert: %v", err)
+	}
+
+	// Atomically swap d1 between state="a" and state="b" while EvaluateIndexPredicate
+	// evaluates IN("a", "b") under a single shared MVCC snapshot. Because d1 is
+	// always in either "a" or "b" at every snapshot, a single-snapshot IN scan
+	// must ALWAYS observe Len()==1 (never 0 from a torn multi-snapshot read).
+	stop := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		toggle := false
+		for {
+			select {
+			case <-stop:
+				done <- nil
+				return
+			default:
+			}
+			nextDoc := docB
+			if toggle {
+				nextDoc = docA
+			}
+			toggle = !toggle
+			if _, err := col.UpdateBatch([]UpdateBatchItem{{
+				DocumentID: []byte("d1"),
+				Update:     func([]byte) ([]byte, bool, error) { return nextDoc, true, nil },
+			}}); err != nil {
+				done <- err
+				return
+			}
+		}
+	}()
+
+	ctx := context.Background()
+	pred := IndexedScalarPredicate{
+		IndexName: "by_state",
+		Op:        IndexedPredicateIn,
+		Values:    []any{"a", "b"},
+	}
+	for i := 0; i < 80; i++ {
+		set, err := col.EvaluateIndexPredicate(ctx, pred)
+		if err != nil {
+			close(stop)
+			<-done
+			t.Fatalf("EvaluateIndexPredicate iter %d: %v", i, err)
+		}
+		if set.Len() != 1 || string(set.IDs[0]) != "d1" {
+			close(stop)
+			<-done
+			t.Fatalf("iter %d: torn IN snapshot observed len=%d ids=%q want [d1]", i, set.Len(), set.IDs)
+		}
+	}
+	close(stop)
+	if err := <-done; err != nil {
+		t.Fatalf("concurrent writer: %v", err)
+	}
+}
