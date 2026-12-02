@@ -1,7 +1,9 @@
 package db
 
 import (
+	"encoding/binary"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -340,5 +342,112 @@ func TestLeafPageBlockCodecFromOptionsWithZSTD(t *testing.T) {
 		if got := leafPageBlockCodecFromOptionsWithZSTD(mode, ValueLogAutoBalanced, ValueLogBlockZSTD, true, true); got != valuelog.BlockCodecZSTD {
 			t.Fatalf("mode=%v/zstd allow=true got %v want zstd", mode, got)
 		}
+	}
+}
+
+func TestVacuumIndexOffline_ForwardsAllowOuterLeafZSTD(t *testing.T) {
+	dir := t.TempDir()
+	opts := Options{
+		Dir:                        dir,
+		ChunkSize:                  64 << 10,
+		IndexOuterLeavesInValueLog: true,
+		LeafPrefixCompression:      true,
+		IndexColumnarLeaves:        true,
+		IndexPackedValuePtr:        true,
+		ValueLog: ValueLogOptions{
+			Compression:        ValueLogCompressionBlock,
+			BlockCodec:         ValueLogBlockZSTD,
+			AllowOuterLeafZSTD: true,
+		},
+	}
+
+	d, err := Open(opts)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	leafLog, err := NewStandaloneLeafPageLog(dir, StandaloneLeafPageLogOptions{
+		Compression:        opts.ValueLog.Compression,
+		AutoPolicy:         opts.ValueLog.AutoPolicy,
+		BlockCodec:         opts.ValueLog.BlockCodec,
+		AllowOuterLeafZSTD: opts.ValueLog.AllowOuterLeafZSTD,
+	})
+	if err != nil {
+		_ = d.Close()
+		t.Fatalf("NewStandaloneLeafPageLog: %v", err)
+	}
+	d.SetLeafPageLog(leafLog)
+
+	// Write compressible entries into the system root (stored in outer leaves).
+	val := []byte(strings.Repeat("repetitive-vacuum-outer-leaf-zstd-payload-", 4))
+	ops := make([]SystemKVOp, 200)
+	for i := range ops {
+		ops[i] = SystemKVOp{
+			Key:   []byte(fmt.Sprintf("sys/zstd/%04d", i)),
+			Value: val,
+		}
+	}
+	if err := d.ApplySystemOps(ops, true); err != nil {
+		_ = d.Close()
+		_ = leafLog.Close()
+		t.Fatalf("ApplySystemOps: %v", err)
+	}
+	if err := d.Close(); err != nil {
+		_ = leafLog.Close()
+		t.Fatalf("Close: %v", err)
+	}
+	if err := leafLog.Close(); err != nil {
+		t.Fatalf("leafLog.Close: %v", err)
+	}
+
+	leafDir := LeafLogDirPath(dir)
+	beforeEntries, err := os.ReadDir(leafDir)
+	if err != nil {
+		t.Fatalf("ReadDir(before): %v", err)
+	}
+	beforeSet := make(map[string]struct{}, len(beforeEntries))
+	for _, e := range beforeEntries {
+		beforeSet[e.Name()] = struct{}{}
+	}
+
+	if err := VacuumIndexOffline(opts); err != nil {
+		t.Fatalf("VacuumIndexOffline: %v", err)
+	}
+
+	afterEntries, err := os.ReadDir(leafDir)
+	if err != nil {
+		t.Fatalf("ReadDir(after): %v", err)
+	}
+	zstdFrames := 0
+	lz4Frames := 0
+	for _, e := range afterEntries {
+		if _, existed := beforeSet[e.Name()]; existed {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(leafDir, e.Name()))
+		if err != nil {
+			t.Fatalf("ReadFile(%s): %v", e.Name(), err)
+		}
+		off := 0
+		for off+valuelog.HeaderSize <= len(data) {
+			valLen := int(binary.LittleEndian.Uint32(data[off+16 : off+20]))
+			recEnd := off + valuelog.HeaderSize + valLen
+			if valLen < valuelog.FrameHeaderSize || recEnd > len(data) {
+				break
+			}
+			flags := data[off+valuelog.HeaderSize+1]
+			codec := valuelog.BlockCodec(data[off+valuelog.HeaderSize+3])
+			if flags&valuelog.FrameFlagCompressed != 0 {
+				switch codec {
+				case valuelog.BlockCodecZSTD:
+					zstdFrames++
+				case valuelog.BlockCodecLZ4:
+					lz4Frames++
+				}
+			}
+			off = recEnd
+		}
+	}
+	if zstdFrames == 0 || lz4Frames != 0 {
+		t.Fatalf("offline vacuum outer-leaf frames: zstd=%d lz4=%d, want zstd>0 and lz4=0", zstdFrames, lz4Frames)
 	}
 }
