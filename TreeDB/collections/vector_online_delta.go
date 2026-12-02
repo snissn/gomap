@@ -998,6 +998,44 @@ func isOnlineVectorFailClosedReason(reason VectorIndexReason) bool {
 	}
 }
 
+// hasCleanOnlineBase is a zero-allocation fast path that returns true when
+// indexName was already verified clean (base column_graph matches current DB
+// state with no online overlay) at the current (commitSeq, systemRoot).
+func (c *Collection) hasCleanOnlineBase(indexName string) bool {
+	if c == nil || c.db == nil {
+		return false
+	}
+	stateTok, ok := c.db.StateToken()
+	if !ok {
+		return false
+	}
+	var cs *onlineVectorCollectionState
+	if c.writeDomain != nil {
+		c.writeDomain.onlineVectorStateMu.Lock()
+		cs = c.writeDomain.onlineVectorState
+		c.writeDomain.onlineVectorStateMu.Unlock()
+	} else {
+		c.onlineVectorStateMu.Lock()
+		cs = c.onlineVectorState
+		c.onlineVectorStateMu.Unlock()
+	}
+	if cs == nil {
+		return false
+	}
+	cs.mu.RLock()
+	st := cs.indexes[indexName]
+	cs.mu.RUnlock()
+	if st == nil {
+		return false
+	}
+	clean := st.cleanBase.Load()
+	if clean == nil || clean.commitSeq != stateTok.CommitSeq || clean.systemRoot != stateTok.SystemRootPageID {
+		return false
+	}
+	cur := st.snapshot.Load()
+	return cur == nil || !cur.hydrated || !cur.HasOnlineOverlay()
+}
+
 // onlineVectorSnapshot returns the hydrated lock-free snapshot for indexName
 // (clean helper hook for both SearchVectorIndex and Wave B3 filtered ANN).
 func (c *Collection) onlineVectorSnapshot(indexName string) (*onlineVectorIndexSnapshot, VectorIndexStatus, error) {
@@ -1087,7 +1125,7 @@ func (c *Collection) onlineVectorSnapshot(indexName string) (*onlineVectorIndexS
 		}
 	}
 	st.cleanBase.Store(nil)
-	if cur != nil && cur.hydrated && cur.def.Metric == def.Metric && cur.def.Dimensions == def.Dimensions && cur.def.Field == def.Field {
+	if cur != nil && cur.hydrated && cur.def.SchemaGeneration == def.SchemaGeneration && cur.def.Metric == def.Metric && cur.def.Dimensions == def.Dimensions && cur.def.Field == def.Field {
 		if !status.Loaded && status.Reason != VectorIndexReasonColumnGraphUnsupportedVisibility {
 			return cur, status, nil
 		}
@@ -1223,7 +1261,21 @@ func (c *Collection) rehydrateOnlineVectorIndexStateAtSnapshot(st *onlineVectorI
 		var deltaEntries []deltaEntry
 		seenBase := make([]uint64, (baseRowCount+63)/64)
 		var tombstones []uint64
+		if baseRowCount > 0 {
+			tombstones = make([]uint64, (baseRowCount+63)/64)
+		}
 		tombstoneCount := 0
+		setLocalTombstone := func(ord int) {
+			if ord < 0 || ord >= baseRowCount {
+				return
+			}
+			w := ord >> 6
+			m := uint64(1) << (uint(ord) & 63)
+			if tombstones[w]&m == 0 {
+				tombstones[w] |= m
+				tombstoneCount++
+			}
+		}
 		overflowed := false
 
 		_, scanErr := c.ScanDocumentsFunc(maxCollectionInt, func(record DocumentRecord) (bool, error) {
@@ -1241,20 +1293,12 @@ func (c *Collection) rehydrateOnlineVectorIndexStateAtSnapshot(st *onlineVectorI
 			if baseOrd, inBase := lookupBaseOrdinal(record.ID); inBase {
 				seenBase[baseOrd>>6] |= uint64(1) << (uint(baseOrd) & 63)
 				if !ok {
-					var changed bool
-					tombstones, changed = onlineBitsetCloneAndSet(tombstones, baseOrd)
-					if changed {
-						tombstoneCount++
-					}
+					setLocalTombstone(baseOrd)
 					return true, nil
 				}
 				packVec, hasPackVec := basePack.normalizedVectorForOrdinal(baseOrd)
 				if !hasPackVec || !onlineBasePackVectorMatchesPrimary(def.Metric, packVec, vec) {
-					var changed bool
-					tombstones, changed = onlineBitsetCloneAndSet(tombstones, baseOrd)
-					if changed {
-						tombstoneCount++
-					}
+					setLocalTombstone(baseOrd)
 					if enforceBound && maxDelta > 0 && len(deltaEntries) >= maxDelta {
 						overflowed = true
 						deltaEntries = nil
@@ -1291,13 +1335,12 @@ func (c *Collection) rehydrateOnlineVectorIndexStateAtSnapshot(st *onlineVectorI
 		if !overflowed {
 			for ord := 0; ord < baseRowCount; ord++ {
 				if !onlineBitsetContains(seenBase, ord) {
-					var changed bool
-					tombstones, changed = onlineBitsetCloneAndSet(tombstones, ord)
-					if changed {
-						tombstoneCount++
-					}
+					setLocalTombstone(ord)
 				}
 			}
+		}
+		if tombstoneCount == 0 {
+			tombstones = nil
 		}
 
 		st.mu.Lock()

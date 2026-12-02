@@ -23,7 +23,7 @@ func ValidateOrdinaryColumnGraphCollectionMeta(meta CollectionMeta) error {
 		return err
 	}
 	if !nativeOrdinaryColumnGraphMeta(normalized) {
-		return fmt.Errorf("%w: ordinary ColumnGraph requires a fully configured retained JSON float32 vector schema", backenddb.ErrNativeSemanticUnsupported)
+		return fmt.Errorf("%w: ordinary ColumnGraph vector index requires a fully configured retained JSON float32 vector schema", backenddb.ErrNativeSemanticUnsupported)
 	}
 	return nil
 }

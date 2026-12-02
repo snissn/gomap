@@ -3295,7 +3295,7 @@ func columnVectorGraphNativeMetricScoreDot(metric VectorMetric, query []float32,
 func columnVectorGraphNativeL2SquaredFloat64(left, right []float32) float64 {
 	var sum float64
 	for i, v := range left {
-		d := float64(v - right[i])
+		d := float64(v) - float64(right[i])
 		sum += d * d
 	}
 	return sum

@@ -1203,18 +1203,20 @@ func (c *Collection) SearchVectorIndex(opts VectorIndexSearchOptions) (VectorInd
 	if unsupportedFilterOption != "" {
 		return VectorIndexSearchResponse{}, fmt.Errorf("%w: vector index SearchVectorIndex does not support %s; use the supported typed ColumnGraph filtering route for declared scalar filters", ErrVectorIndexSearchUnavailable, unsupportedFilterOption)
 	}
-	if onlineSnap, onlineStatus, onlineErr := c.onlineVectorSnapshot(opts.IndexName); onlineErr != nil {
-		return VectorIndexSearchResponse{
-			IndexName: opts.IndexName,
-			Strategy:  onlineStatus.Strategy,
-			Status:    onlineStatus,
-		}, onlineErr
-	} else if onlineSnap != nil {
-		if onlineSnap.baseGraphGeneration != 0 {
-			return c.searchVectorIndexOnlineHybrid(opts, onlineSnap)
-		}
-		if !onlineStatus.Loaded {
-			return c.searchVectorIndexOnlineDeltaOnly(opts, onlineSnap)
+	if !c.hasCleanOnlineBase(opts.IndexName) {
+		if onlineSnap, onlineStatus, onlineErr := c.onlineVectorSnapshot(opts.IndexName); onlineErr != nil {
+			return VectorIndexSearchResponse{
+				IndexName: opts.IndexName,
+				Strategy:  onlineStatus.Strategy,
+				Status:    onlineStatus,
+			}, onlineErr
+		} else if onlineSnap != nil {
+			if onlineSnap.baseGraphGeneration != 0 {
+				return c.searchVectorIndexOnlineHybrid(opts, onlineSnap)
+			}
+			if !onlineStatus.Loaded {
+				return c.searchVectorIndexOnlineDeltaOnly(opts, onlineSnap)
+			}
 		}
 	}
 	if collectionSearchVectorIndexCanUseBufferedNoDocumentRoute(opts) {
@@ -1443,28 +1445,30 @@ func (c *Collection) searchVectorIndexWithBuffer(opts VectorIndexSearchOptions, 
 		buffer.Reset()
 		return VectorIndexSearchResponse{}, err
 	}
-	if onlineSnap, onlineStatus, onlineErr := c.onlineVectorSnapshot(opts.IndexName); onlineErr != nil {
-		buffer.Reset()
-		return VectorIndexSearchResponse{
-			IndexName: opts.IndexName,
-			Strategy:  onlineStatus.Strategy,
-			Status:    onlineStatus,
-		}, onlineErr
-	} else if onlineSnap != nil {
-		var resp VectorIndexSearchResponse
-		var err error
-		if onlineSnap.baseGraphGeneration != 0 {
-			resp, err = c.searchVectorIndexOnlineHybrid(opts, onlineSnap)
-		} else if !onlineStatus.Loaded {
-			resp, err = c.searchVectorIndexOnlineDeltaOnly(opts, onlineSnap)
-		}
-		if err != nil {
+	if !c.hasCleanOnlineBase(opts.IndexName) {
+		if onlineSnap, onlineStatus, onlineErr := c.onlineVectorSnapshot(opts.IndexName); onlineErr != nil {
 			buffer.Reset()
-			return resp, err
-		}
-		if resp.Path != "" {
-			resp.Results = copyOnlineVectorResultsToBuffer(resp.Results, buffer)
-			return resp, nil
+			return VectorIndexSearchResponse{
+				IndexName: opts.IndexName,
+				Strategy:  onlineStatus.Strategy,
+				Status:    onlineStatus,
+			}, onlineErr
+		} else if onlineSnap != nil {
+			var resp VectorIndexSearchResponse
+			var err error
+			if onlineSnap.baseGraphGeneration != 0 {
+				resp, err = c.searchVectorIndexOnlineHybrid(opts, onlineSnap)
+			} else if !onlineStatus.Loaded {
+				resp, err = c.searchVectorIndexOnlineDeltaOnly(opts, onlineSnap)
+			}
+			if err != nil {
+				buffer.Reset()
+				return resp, err
+			}
+			if resp.Path != "" {
+				resp.Results = copyOnlineVectorResultsToBuffer(resp.Results, buffer)
+				return resp, nil
+			}
 		}
 	}
 	queryMode, err := normalizeVectorIndexSearchQueryMode(opts.QueryMode, opts.QuantizedIndexName, opts.QuantizedRerankCandidates, opts.TopK)
