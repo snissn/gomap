@@ -13,9 +13,9 @@ const (
 	// The 16K five-root target currently uses 273 pager pages and two Manager
 	// files; these absolute ceilings leave substantial growth room while keeping
 	// every later scan and clone finite.
-	preparedInsertPublisherMaxBasePages       = uint64(8192)
-	preparedInsertPublisherMaxValueLogFiles   = 32
-	preparedInsertPublisherMaxVisibleObjects  = 64
+	preparedInsertPublisherMaxBasePages       = uint64(16384)
+	preparedInsertPublisherMaxValueLogFiles   = 2048
+	preparedInsertPublisherMaxVisibleObjects  = 4096
 	preparedInsertPublisherMaxLeafGenerations = 8192
 	preparedInsertPublisherMaxLeafFileIDs     = 8192
 	// Sum of the source-derived per-root bounds. The warm 16K five-root target
