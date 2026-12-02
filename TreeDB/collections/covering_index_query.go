@@ -112,8 +112,9 @@ func (c *Collection) RunCoveringIndexQuery(ctx context.Context, req CoveringInde
 		return CoveringIndexQueryResult{}, fmt.Errorf("collections: index %q not found", req.IndexName)
 	}
 
-	// Fail closed on MultiKey for COUNT / GROUP BY where 1 doc can emit N entries.
-	if idx.MultiKey && (req.Kind == CoveringIndexQueryCount || req.Kind == CoveringIndexQueryGroupBy) {
+	// Fail closed on explicit or implicit (AllowArrayValuesInIndex) multikey
+	// indexes for COUNT / GROUP BY where 1 doc can emit N entries.
+	if shouldDedupeIndexDocumentIDs(idx, meta.Options) && (req.Kind == CoveringIndexQueryCount || req.Kind == CoveringIndexQueryGroupBy) {
 		return CoveringIndexQueryResult{}, fmt.Errorf("collections: covering index query %q cannot run on multikey index %q (one document may emit multiple entries)", req.Kind, idx.Name)
 	}
 

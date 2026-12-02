@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/big"
 	"strconv"
 	"time"
 	"unicode/utf8"
@@ -27,10 +28,13 @@ type CoveringIndexValue struct {
 	IsBSONTimestamp bool
 	TimestampT      uint32
 	TimestampI      uint32
+	IsObjectID      bool
+	IsDecimal       bool
+	Decimal         string // exact canonical decimal string when decoded from v2 number
 }
 
 func (v CoveringIndexValue) equal(other CoveringIndexValue) bool {
-	if v.Kind != other.Kind || v.IsTime != other.IsTime || v.IsBSONTimestamp != other.IsBSONTimestamp {
+	if v.IsTime != other.IsTime || v.IsBSONTimestamp != other.IsBSONTimestamp || v.IsObjectID != other.IsObjectID {
 		return false
 	}
 	if v.IsBSONTimestamp {
@@ -38,6 +42,16 @@ func (v CoveringIndexValue) equal(other CoveringIndexValue) bool {
 	}
 	if v.IsTime {
 		return v.Timestamp == other.Timestamp
+	}
+	if v.IsObjectID {
+		return v.String == other.String
+	}
+	if v.IsDecimal || other.IsDecimal {
+		cmp, ok := compareCoveringNumericValues(v, other)
+		return ok && cmp == 0
+	}
+	if v.Kind != other.Kind {
+		return false
 	}
 	switch v.Kind {
 	case ProjectedScalarMissing, ProjectedScalarNull:
@@ -53,6 +67,67 @@ func (v CoveringIndexValue) equal(other CoveringIndexValue) bool {
 	default:
 		return v.String == other.String
 	}
+}
+
+func coveringNumericRat(v CoveringIndexValue) (*big.Rat, bool) {
+	if v.IsTime || v.IsBSONTimestamp || v.IsObjectID {
+		return nil, false
+	}
+	if v.IsDecimal && v.Decimal != "" {
+		r, ok := new(big.Rat).SetString(v.Decimal)
+		return r, ok
+	}
+	switch v.Kind {
+	case ProjectedScalarInt64:
+		return new(big.Rat).SetInt64(v.Int64), true
+	case ProjectedScalarFloat64:
+		if math.IsNaN(v.Float64) || math.IsInf(v.Float64, 0) {
+			return nil, false
+		}
+		return new(big.Rat).SetFloat64(v.Float64), true
+	default:
+		return nil, false
+	}
+}
+
+func compareCoveringNumericValues(a, b CoveringIndexValue) (int, bool) {
+	// Fast path for infinities/NaN before exact rational comparison.
+	if a.Kind == ProjectedScalarFloat64 && (math.IsNaN(a.Float64) || math.IsInf(a.Float64, 0)) {
+		if math.IsNaN(a.Float64) {
+			return 0, false
+		}
+		if b.Kind == ProjectedScalarFloat64 && math.IsNaN(b.Float64) {
+			return 0, false
+		}
+		if b.Kind == ProjectedScalarFloat64 && math.IsInf(b.Float64, 0) {
+			if a.Float64 < b.Float64 {
+				return -1, true
+			}
+			if a.Float64 > b.Float64 {
+				return 1, true
+			}
+			return 0, true
+		}
+		if math.IsInf(a.Float64, 1) {
+			return 1, true
+		}
+		return -1, true
+	}
+	if b.Kind == ProjectedScalarFloat64 && (math.IsNaN(b.Float64) || math.IsInf(b.Float64, 0)) {
+		if math.IsNaN(b.Float64) {
+			return 0, false
+		}
+		if math.IsInf(b.Float64, 1) {
+			return -1, true
+		}
+		return 1, true
+	}
+	ra, okA := coveringNumericRat(a)
+	rb, okB := coveringNumericRat(b)
+	if !okA || !okB {
+		return 0, false
+	}
+	return ra.Cmp(rb), true
 }
 
 func compareCoveringIndexValues(a, b CoveringIndexValue) (int, bool) {
@@ -74,7 +149,22 @@ func compareCoveringIndexValues(a, b CoveringIndexValue) (int, bool) {
 		}
 		return 0, true
 	}
-	if a.IsTime && b.IsTime {
+	if a.IsObjectID || b.IsObjectID {
+		if !a.IsObjectID || !b.IsObjectID {
+			return 0, false
+		}
+		if a.String < b.String {
+			return -1, true
+		}
+		if a.String > b.String {
+			return 1, true
+		}
+		return 0, true
+	}
+	if a.IsTime || b.IsTime {
+		if !a.IsTime || !b.IsTime {
+			return 0, false
+		}
 		if a.Timestamp < b.Timestamp {
 			return -1, true
 		}
@@ -82,6 +172,9 @@ func compareCoveringIndexValues(a, b CoveringIndexValue) (int, bool) {
 			return 1, true
 		}
 		return 0, true
+	}
+	if a.IsDecimal || b.IsDecimal {
+		return compareCoveringNumericValues(a, b)
 	}
 	if a.Kind == b.Kind {
 		switch a.Kind {
@@ -647,7 +740,7 @@ func decodeBSONIndexKeyValueV2(encoded []byte) (CoveringIndexValue, int, error) 
 	case bsonIndexKeyKindStringV2:
 		return CoveringIndexValue{Kind: ProjectedScalarString, String: decoded.Canonical}, consumed, nil
 	case bsonIndexKeyKindObjectIDV2:
-		return CoveringIndexValue{Kind: ProjectedScalarString, String: decoded.Canonical}, consumed, nil
+		return CoveringIndexValue{Kind: ProjectedScalarString, String: decoded.Canonical, IsObjectID: true}, consumed, nil
 	case bsonIndexKeyKindDateTimeV2:
 		ms, err := strconv.ParseInt(decoded.Canonical, 10, 64)
 		if err != nil {
@@ -687,7 +780,12 @@ func decodeBSONIndexKeyValueV2(encoded []byte) (CoveringIndexValue, int, error) 
 		if err != nil {
 			return CoveringIndexValue{}, 0, err
 		}
-		return CoveringIndexValue{Kind: ProjectedScalarFloat64, Float64: f}, consumed, nil
+		return CoveringIndexValue{
+			Kind:      ProjectedScalarFloat64,
+			Float64:   f,
+			IsDecimal: true,
+			Decimal:   decoded.Canonical,
+		}, consumed, nil
 	default:
 		return CoveringIndexValue{}, 0, errBSONIndexKeyV2Malformed
 	}

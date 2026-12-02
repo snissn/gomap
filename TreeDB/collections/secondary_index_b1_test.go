@@ -1389,3 +1389,214 @@ func TestCoveringIndexQueryPreservesBSONTimestampIncrement(t *testing.T) {
 		t.Fatalf("group[1]=%+v want I=2 count=1 max=20", grpRes.Groups[1])
 	}
 }
+
+func TestLegacyUpdateBSONSetTracksPartialFilterField(t *testing.T) {
+	db, err := backenddb.Open(backenddb.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	mgr := NewCollectionManager(db)
+	defer func() { _ = mgr.Close() }()
+
+	pf := &IndexPartialFilter{
+		Conditions: []IndexPartialCondition{
+			{Field: "status", Op: IndexPartialOpEq, Value: "active"},
+		},
+	}
+	_, err = mgr.CreateCollection(&CollectionMeta{
+		Name:    "accounts",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatBSON},
+		Indexes: []IndexDefinition{{
+			Name:          "uniq_active_email",
+			Field:         "email",
+			ValueType:     IndexValueBSONOrderedV2,
+			Unique:        true,
+			PartialFilter: pf,
+		}},
+	})
+	if err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("accounts")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	d1 := b1MarshalDoc(t, DocumentFormatBSON, map[string]any{"_id": "a1", "email": "dup@ex.com", "status": "active"})
+	d2 := b1MarshalDoc(t, DocumentFormatBSON, map[string]any{"_id": "a2", "email": "dup@ex.com", "status": "inactive"})
+	if _, err := col.InsertBatch([][]byte{[]byte("a1"), []byte("a2")}, [][]byte{d1, d2}); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+
+	// Updating ONLY the partial-filter field ("status") on a2 to "active" must
+	// trigger unique conflict against a1!
+	tVal, rawVal, err := bson.MarshalValue("active")
+	if err != nil {
+		t.Fatal(err)
+	}
+	activeRaw := bson.RawValue{Type: tVal, Value: rawVal}
+	if _, _, err := col.UpdateBSONSet([]byte("a2"), []BSONSetField{{Key: "status", Value: activeRaw}}); err == nil {
+		t.Fatal("UpdateBSONSet toggling partial-filter field into unique conflict succeeded; want error")
+	}
+
+	// Now deactivate a1 by updating ONLY "status" to "inactive" -> must remove a1 from partial index!
+	tInact, rawInact, err := bson.MarshalValue("inactive")
+	if err != nil {
+		t.Fatal(err)
+	}
+	inactiveRaw := bson.RawValue{Type: tInact, Value: rawInact}
+	if _, _, err := col.UpdateBSONSet([]byte("a1"), []BSONSetField{{Key: "status", Value: inactiveRaw}}); err != nil {
+		t.Fatalf("UpdateBSONSet a1 inactive: %v", err)
+	}
+	ids, err := col.FindByIndexValue("uniq_active_email", "dup@ex.com")
+	if err != nil {
+		t.Fatalf("FindByIndexValue after deactivate: %v", err)
+	}
+	if len(ids) != 0 {
+		t.Fatalf("expected 0 active entries after deactivating a1, got %q", ids)
+	}
+
+	// Now activating a2 must succeed and index a2!
+	if _, _, err := col.UpdateBSONSet([]byte("a2"), []BSONSetField{{Key: "status", Value: activeRaw}}); err != nil {
+		t.Fatalf("UpdateBSONSet a2 active: %v", err)
+	}
+	ids, err = col.FindByIndexValue("uniq_active_email", "dup@ex.com")
+	if err != nil {
+		t.Fatalf("FindByIndexValue after activate a2: %v", err)
+	}
+	if got := b1IDsToStrings(ids); !stringsSliceEqual(got, []string{"a2"}) {
+		t.Fatalf("active entries=%v want [a2]", got)
+	}
+}
+
+func TestCoveringIndexQueryRejectsImplicitMultiKey(t *testing.T) {
+	db, err := backenddb.Open(backenddb.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	mgr := NewCollectionManager(db)
+	defer func() { _ = mgr.Close() }()
+
+	_, err = mgr.CreateCollection(&CollectionMeta{
+		Name: "implicit_mk",
+		Options: CollectionOptions{
+			DocumentFormat:          DocumentFormatJSON,
+			AllowArrayValuesInIndex: true,
+		},
+		Indexes: []IndexDefinition{{
+			Name:      "by_tag",
+			Field:     "tags",
+			ValueType: IndexValueString,
+			MultiKey:  false,
+		}},
+	})
+	if err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("implicit_mk")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := col.Insert([]byte("d1"), b1MarshalDoc(t, DocumentFormatJSON, map[string]any{"_id": "d1", "tags": []string{"a", "b"}})); err != nil {
+		t.Fatalf("Insert: %v", err)
+	}
+
+	ctx := context.Background()
+	if _, err := col.RunCoveringIndexQuery(ctx, CoveringIndexQueryRequest{IndexName: "by_tag", Kind: CoveringIndexQueryCount}); err == nil {
+		t.Fatal("expected covering COUNT to fail closed when AllowArrayValuesInIndex=true")
+	}
+	if _, err := col.RunCoveringIndexQuery(ctx, CoveringIndexQueryRequest{IndexName: "by_tag", Kind: CoveringIndexQueryGroupBy}); err == nil {
+		t.Fatal("expected covering GROUP BY to fail closed when AllowArrayValuesInIndex=true")
+	}
+}
+
+func TestCoveringIndexQueryPreservesObjectIDAndDecimal128(t *testing.T) {
+	db, err := backenddb.Open(backenddb.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	mgr := NewCollectionManager(db)
+	defer func() { _ = mgr.Close() }()
+
+	_, err = mgr.CreateCollection(&CollectionMeta{
+		Name:    "bson_types_cov",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatBSON},
+		Indexes: []IndexDefinition{
+			{Name: "by_oid", Field: "ref", ValueType: IndexValueBSONOrderedV2},
+			{Name: "by_dec", Field: "amount", ValueType: IndexValueBSONOrderedV2},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("bson_types_cov")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	oid, err := bson.ObjectIDFromHex("507f1f77bcf86cd799439011")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dec1, err := bson.ParseDecimal128("1.000000000000000000000000000000001")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dec2, err := bson.ParseDecimal128("1.000000000000000000000000000000002")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := col.InsertBatch(
+		[][]byte{[]byte("r1"), []byte("r2")},
+		[][]byte{
+			b1MarshalDoc(t, DocumentFormatBSON, map[string]any{"_id": "r1", "ref": oid, "amount": dec1}),
+			b1MarshalDoc(t, DocumentFormatBSON, map[string]any{"_id": "r2", "ref": oid.Hex(), "amount": dec2}),
+		},
+	); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+
+	ctx := context.Background()
+
+	// ObjectID vs matching hex string must produce 2 distinct values.
+	oidDist, err := col.RunCoveringIndexQuery(ctx, CoveringIndexQueryRequest{
+		IndexName: "by_oid",
+		Kind:      CoveringIndexQueryDistinct,
+	})
+	if err != nil || len(oidDist.DistinctValues) != 2 {
+		t.Fatalf("ObjectID vs hex string DISTINCT got=%+v err=%v want 2 distinct values", oidDist.DistinctValues, err)
+	}
+	if oidDist.DistinctValues[0].IsObjectID == oidDist.DistinctValues[1].IsObjectID {
+		t.Fatalf("expected one IsObjectID=true and one IsObjectID=false, got %+v", oidDist.DistinctValues)
+	}
+
+	// High-precision Decimal128 values must not collapse through float64.
+	decDist, err := col.RunCoveringIndexQuery(ctx, CoveringIndexQueryRequest{
+		IndexName: "by_dec",
+		Kind:      CoveringIndexQueryDistinct,
+	})
+	if err != nil || len(decDist.DistinctValues) != 2 {
+		t.Fatalf("Decimal128 DISTINCT got=%+v err=%v want 2 distinct values", decDist.DistinctValues, err)
+	}
+	decMin, err := col.RunCoveringIndexQuery(ctx, CoveringIndexQueryRequest{
+		IndexName: "by_dec",
+		Kind:      CoveringIndexQueryMin,
+	})
+	decMax, err := col.RunCoveringIndexQuery(ctx, CoveringIndexQueryRequest{
+		IndexName: "by_dec",
+		Kind:      CoveringIndexQueryMax,
+	})
+	if err != nil || !decMin.HasScalar || !decMax.HasScalar || !decMin.Scalar.IsDecimal || !decMax.Scalar.IsDecimal {
+		t.Fatalf("Decimal128 MIN/MAX got min=%+v max=%+v err=%v", decMin, decMax, err)
+	}
+	if decMin.Scalar.equal(decMax.Scalar) {
+		t.Fatalf("Decimal128 MIN and MAX collapsed to equal values: min=%+v max=%+v", decMin.Scalar, decMax.Scalar)
+	}
+	if cmp, ok := compareCoveringIndexValues(decMin.Scalar, decMax.Scalar); !ok || cmp >= 0 {
+		t.Fatalf("expected MIN < MAX for Decimal128, got cmp=%d ok=%v min=%q max=%q", cmp, ok, decMin.Scalar.Decimal, decMax.Scalar.Decimal)
+	}
+}

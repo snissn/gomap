@@ -1106,15 +1106,35 @@ func (u bsonSetUpdate) affectedIndexMask(runtimes []indexRuntime, opts collectio
 	}
 	var mask uint64
 	for runtimeIdx, runtime := range runtimes {
+		affected := false
 		paths := runtime.componentPaths
 		if len(paths) == 0 {
 			paths = [][]string{runtime.path}
 		}
 		for _, path := range paths {
 			if len(path) != 0 && u.fieldIndex(path[0]) >= 0 {
-				mask |= uint64(1) << uint(runtimeIdx)
+				affected = true
 				break
 			}
+		}
+		if !affected && runtime.compiledPartial != nil {
+			for _, cond := range runtime.compiledPartial.conditions {
+				if len(cond.path) != 0 && u.fieldIndex(cond.path[0]) >= 0 {
+					affected = true
+					break
+				}
+			}
+		} else if !affected && runtime.def.partialFilter != nil {
+			for _, cond := range runtime.def.partialFilter.Conditions {
+				path := splitIndexPath(cond.Field)
+				if len(path) != 0 && u.fieldIndex(path[0]) >= 0 {
+					affected = true
+					break
+				}
+			}
+		}
+		if affected {
+			mask |= uint64(1) << uint(runtimeIdx)
 		}
 	}
 	return mask, true
