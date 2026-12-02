@@ -5324,6 +5324,24 @@ high-cardinality and repeated short-string inputs, streaming `.tca` checksum
 parity and rollback/cleanup on mid-stream or post-stream cancellation, and
 public `PrepareQueryReadyColumnGeneration` admission under streaming budgets.
 
+### Parallel query-ready preparation defaults and auto mutable analytical queries (#6046)
+
+`collections/query_ready_auto_test.go`
+(`collections/TestPrepareQueryReadyColumnGenerationDefaultWorkersByBudget`,
+`collections/TestRunColumnAnalyticalQueryInsertOnlyAllSixShapes`,
+`collections/TestRunColumnAnalyticalQueryPostBaseIncrementalInsert`,
+`collections/TestRunColumnAnalyticalQueryUpdateAndDeleteWithReopen`,
+`collections/TestRunColumnAnalyticalQueryFullPayloadFallback`,
+`collections/TestRunColumnAnalyticalQueryRowFallbackGroupCountDistinctContract`,
+and `collections/TestRunColumnAnalyticalQueryConcurrentWithGenerationReplacement`)
+verifies budget-gated default worker selection for
+`PrepareQueryReadyColumnGeneration`, collection-managed
+`EnsureQueryReadyColumnGeneration` caching and cleanup on
+`CollectionManager.Close`, incremental `QRDG` delta updates and bound-exceeded
+full `QRBG` rebuilds, post-`Update`/post-`Delete` tombstone parity across DB
+reopen, concurrent generation replacement safety, and parallel borrowed row
+fallback parity on full-payload collections.
+
 ### Parallel borrowed primary scans on clean NativeJSONRead cuts (#6035)
 
 `collections/row_scan_parallel_native_test.go`

@@ -64,6 +64,7 @@ type queryReadyAutoPartRange struct {
 type queryReadyAutoCacheState struct {
 	mu sync.Mutex
 
+	detached          bool
 	valid             bool
 	identity          ColumnStoreCacheIdentity
 	baseIdentity      ColumnStoreCacheIdentity
@@ -123,6 +124,7 @@ func (c *Collection) closeQueryReadyAutoCache() error {
 	oldLifetime := state.lifetime
 	oldBase := state.baseAsset
 	oldDeltas := state.deltas
+	state.detached = true
 	state.valid = false
 	state.identity = ColumnStoreCacheIdentity{}
 	state.baseIdentity = ColumnStoreCacheIdentity{}
@@ -163,28 +165,38 @@ func (c *Collection) closeQueryReadyAutoCache() error {
 // valid across concurrent runners; the collection reclaims superseded assets
 // automatically and releases all leases on CollectionManager.Close.
 func (c *Collection) EnsureQueryReadyColumnGeneration(ctx context.Context, opts QueryReadyColumnPreparationOptions) (QueryReadyColumnGenerationFiles, QueryReadyColumnPreparationStats, error) {
+	files, _, stats, _, err := c.ensureQueryReadyColumnGeneration(ctx, opts, false)
+	return files, stats, err
+}
+
+func (c *Collection) ensurePinnedQueryReadyFiles(ctx context.Context, opts QueryReadyColumnPreparationOptions) (QueryReadyColumnGenerationFiles, ColumnStoreCacheIdentity, QueryReadyColumnPreparationStats, func() error, error) {
+	return c.ensureQueryReadyColumnGeneration(ctx, opts, true)
+}
+
+func (c *Collection) ensureQueryReadyColumnGeneration(ctx context.Context, opts QueryReadyColumnPreparationOptions, pin bool) (QueryReadyColumnGenerationFiles, ColumnStoreCacheIdentity, QueryReadyColumnPreparationStats, func() error, error) {
 	started := time.Now()
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
-		return QueryReadyColumnGenerationFiles{}, QueryReadyColumnPreparationStats{}, err
+		return QueryReadyColumnGenerationFiles{}, ColumnStoreCacheIdentity{}, QueryReadyColumnPreparationStats{}, nil, err
 	}
 	if c == nil {
-		return QueryReadyColumnGenerationFiles{}, QueryReadyColumnPreparationStats{}, errCollectionNil
+		return QueryReadyColumnGenerationFiles{}, ColumnStoreCacheIdentity{}, QueryReadyColumnPreparationStats{}, nil, errCollectionNil
 	}
 	if !typedcolumn.QueryReadyGenerationFileOpenSupported() {
-		return QueryReadyColumnGenerationFiles{}, QueryReadyColumnPreparationStats{}, fmt.Errorf("%w: query-ready generation file open requires read-only mmap support", ErrColumnQueryPlanUnsupported)
+		return QueryReadyColumnGenerationFiles{}, ColumnStoreCacheIdentity{}, QueryReadyColumnPreparationStats{}, nil, fmt.Errorf("%w: query-ready generation file open requires read-only mmap support", ErrColumnQueryPlanUnsupported)
 	}
+	autoWorkers := opts.MaxWorkers <= 0
 	if opts.MaxInFlightBytes == 0 {
 		opts.MaxInFlightBytes = defaultQueryReadyColumnPreparationInFlightBytes
 	}
-	if opts.MaxWorkers <= 0 {
+	if autoWorkers {
 		opts.MaxWorkers = defaultQueryReadyColumnPreparationWorkerCount(opts.MaxInFlightBytes)
 	}
 	coordinator, err := newQueryReadyBuildCoordinator(c, queryReadyBuildLimits{MaxWorkers: opts.MaxWorkers, MaxInFlightBytes: opts.MaxInFlightBytes})
 	if err != nil {
-		return QueryReadyColumnGenerationFiles{}, QueryReadyColumnPreparationStats{}, err
+		return QueryReadyColumnGenerationFiles{}, ColumnStoreCacheIdentity{}, QueryReadyColumnPreparationStats{}, nil, err
 	}
 	preparationBudget := opts.MaxInFlightBytes / int64(opts.MaxWorkers)
 
@@ -193,19 +205,19 @@ func (c *Collection) EnsureQueryReadyColumnGeneration(ctx context.Context, opts 
 		defer closeView()
 	}
 	if err != nil {
-		return QueryReadyColumnGenerationFiles{}, QueryReadyColumnPreparationStats{}, err
+		return QueryReadyColumnGenerationFiles{}, ColumnStoreCacheIdentity{}, QueryReadyColumnPreparationStats{}, nil, err
 	}
 	identity, ok := columnStoreCacheIdentity(view.Catalog, view.SystemRoot, view.CommitSeq)
 	if !ok {
-		return QueryReadyColumnGenerationFiles{}, QueryReadyColumnPreparationStats{}, fmt.Errorf("%w: query-ready auto preparation has no snapshot identity", ErrColumnQueryPlanUnsupported)
+		return QueryReadyColumnGenerationFiles{}, ColumnStoreCacheIdentity{}, QueryReadyColumnPreparationStats{}, nil, fmt.Errorf("%w: query-ready auto preparation has no snapshot identity", ErrColumnQueryPlanUnsupported)
 	}
 	key, ok := collectionQueryReadyGenerationOpenKey(identity)
 	if !ok {
-		return QueryReadyColumnGenerationFiles{}, QueryReadyColumnPreparationStats{}, fmt.Errorf("%w: query-ready auto preparation has incomplete snapshot identity", ErrColumnQueryPlanUnsupported)
+		return QueryReadyColumnGenerationFiles{}, ColumnStoreCacheIdentity{}, QueryReadyColumnPreparationStats{}, nil, fmt.Errorf("%w: query-ready auto preparation has incomplete snapshot identity", ErrColumnQueryPlanUnsupported)
 	}
 	refs := append([]columnManifestAssetRefForScan(nil), view.TypedColumnPartRefs...)
 	if len(refs) == 0 {
-		return QueryReadyColumnGenerationFiles{}, QueryReadyColumnPreparationStats{}, fmt.Errorf("%w: query-ready auto preparation requires typed-column parts", ErrColumnQueryPlanUnsupported)
+		return QueryReadyColumnGenerationFiles{}, ColumnStoreCacheIdentity{}, QueryReadyColumnPreparationStats{}, nil, fmt.Errorf("%w: query-ready auto preparation requires typed-column parts", ErrColumnQueryPlanUnsupported)
 	}
 	sort.Slice(refs, func(i, j int) bool {
 		if refs[i].Ref.Generation != refs[j].Ref.Generation {
@@ -214,12 +226,34 @@ func (c *Collection) EnsureQueryReadyColumnGeneration(ctx context.Context, opts 
 		return refs[i].Ref.PartID < refs[j].Ref.PartID
 	})
 
-	state := queryReadyAutoStateFor(c)
-	state.mu.Lock()
+	var state *queryReadyAutoCacheState
+	for {
+		state = queryReadyAutoStateFor(c)
+		state.mu.Lock()
+		if !state.detached {
+			break
+		}
+		state.mu.Unlock()
+	}
 	defer state.mu.Unlock()
 
+	pinFilesLocked := func(files QueryReadyColumnGenerationFiles) (func() error, error) {
+		if !pin || files.lifetime == nil {
+			return nil, nil
+		}
+		if err := files.lifetime.acquire(); err != nil {
+			return nil, err
+		}
+		return files.lifetime.release, nil
+	}
+
 	if state.valid && state.identity == identity {
-		return cloneQueryReadyAutoFiles(state.files), state.stats, nil
+		files := cloneQueryReadyAutoFiles(state.files)
+		releaseFn, pinErr := pinFilesLocked(files)
+		if pinErr != nil {
+			return QueryReadyColumnGenerationFiles{}, ColumnStoreCacheIdentity{}, QueryReadyColumnPreparationStats{}, nil, pinErr
+		}
+		return files, identity, state.stats, releaseFn, nil
 	}
 
 	defaults := typedcolumn.DefaultQueryReadyDeltaBoundPolicy()
@@ -254,7 +288,7 @@ func (c *Collection) EnsureQueryReadyColumnGeneration(ctx context.Context, opts 
 				len(state.deltas)+len(groups) <= maxDeltaGens &&
 				state.deltaPartCount+len(newRefs) <= defaults.MaxAccumulatedDeltaParts {
 				newAssets, newFiles, newDescs, nextPrimaryID, deltaStats, deltaErr := buildQueryReadyAutoDeltaChain(
-					ctx, coordinator, view.ColumnAssetRootDir, key.Identity.SchemaHash, groups, state.nextPrimaryID, nil,
+					ctx, coordinator, view.ColumnAssetRootDir, key.Identity.SchemaHash, groups, state.nextPrimaryID, nil, preparationBudget,
 				)
 				if deltaErr == nil {
 					allDeltas := append(append([]*queryReadySharedAsset(nil), state.deltas...), newAssets...)
@@ -266,7 +300,11 @@ func (c *Collection) EnsureQueryReadyColumnGeneration(ctx context.Context, opts 
 						allDeltas, allDeltaFiles, allDeltaDescs, state.deltaPartCount+len(newRefs), identity.ManifestGeneration, nextPrimaryID, false, deltaStats,
 					)
 					if err == nil {
-						return files, state.stats, nil
+						releaseFn, pinErr := pinFilesLocked(files)
+						if pinErr != nil {
+							return QueryReadyColumnGenerationFiles{}, ColumnStoreCacheIdentity{}, QueryReadyColumnPreparationStats{}, nil, pinErr
+						}
+						return files, identity, state.stats, releaseFn, nil
 					}
 					for _, asset := range newAssets {
 						_ = asset.release()
@@ -288,7 +326,7 @@ func (c *Collection) EnsureQueryReadyColumnGeneration(ctx context.Context, opts 
 			tombstones, resolveErr := resolveQueryReadyAutoTombstones(view, state.baseParts, tailRanges, identity.ManifestGeneration)
 			if resolveErr == nil {
 				newAssets, newFiles, newDescs, _, deltaStats, deltaErr := buildQueryReadyAutoDeltaChain(
-					ctx, coordinator, view.ColumnAssetRootDir, key.Identity.SchemaHash, groups, state.baseNextPrimaryID, tombstones,
+					ctx, coordinator, view.ColumnAssetRootDir, key.Identity.SchemaHash, groups, state.baseNextPrimaryID, tombstones, preparationBudget,
 				)
 				if deltaErr == nil {
 					deltaStats.TotalTime = time.Since(started)
@@ -297,7 +335,11 @@ func (c *Collection) EnsureQueryReadyColumnGeneration(ctx context.Context, opts 
 						newAssets, newFiles, newDescs, len(tailRefs), identity.ManifestGeneration, nextPrimaryID, true, deltaStats,
 					)
 					if err == nil {
-						return files, state.stats, nil
+						releaseFn, pinErr := pinFilesLocked(files)
+						if pinErr != nil {
+							return QueryReadyColumnGenerationFiles{}, ColumnStoreCacheIdentity{}, QueryReadyColumnPreparationStats{}, nil, pinErr
+						}
+						return files, identity, state.stats, releaseFn, nil
 					}
 					for _, asset := range newAssets {
 						_ = asset.release()
@@ -311,18 +353,25 @@ func (c *Collection) EnsureQueryReadyColumnGeneration(ctx context.Context, opts 
 	if view.MutationParts == 0 {
 		for _, source := range refs {
 			if source.Role != ColumnManifestPartRoleBase || (source.Reason != "" && source.Reason != ColumnPublishOperationInsert) {
-				return QueryReadyColumnGenerationFiles{}, QueryReadyColumnPreparationStats{}, fmt.Errorf("%w: query-ready auto preparation requires insert-only base parts when mutation count is zero", ErrColumnQueryPlanUnsupported)
+				return QueryReadyColumnGenerationFiles{}, ColumnStoreCacheIdentity{}, QueryReadyColumnPreparationStats{}, nil, fmt.Errorf("%w: query-ready auto preparation requires insert-only base parts when mutation count is zero", ErrColumnQueryPlanUnsupported)
 			}
 		}
-		prepared, stats, primaryBases, err := prepareQueryReadyBaseAssetFromRefs(ctx, coordinator, view.ColumnAssetRootDir, key.Identity, refs, opts, preparationBudget)
+		prepared, stats, primaryBases, passTwoBound, err := prepareQueryReadyBaseAssetFromRefs(ctx, coordinator, view.ColumnAssetRootDir, key.Identity, refs, opts, preparationBudget)
+		if err != nil && passTwoBound && autoWorkers && opts.MaxWorkers > 1 {
+			retryOpts := opts
+			retryOpts.MaxWorkers = 1
+			if retryCoord, coordErr := newQueryReadyBuildCoordinator(c, queryReadyBuildLimits{MaxWorkers: 1, MaxInFlightBytes: retryOpts.MaxInFlightBytes}); coordErr == nil {
+				prepared, stats, primaryBases, _, err = prepareQueryReadyBaseAssetFromRefs(ctx, retryCoord, view.ColumnAssetRootDir, key.Identity, refs, retryOpts, retryOpts.MaxInFlightBytes)
+			}
+		}
 		if err != nil {
-			return QueryReadyColumnGenerationFiles{}, QueryReadyColumnPreparationStats{}, err
+			return QueryReadyColumnGenerationFiles{}, ColumnStoreCacheIdentity{}, QueryReadyColumnPreparationStats{}, nil, err
 		}
 		baseAsset := newQueryReadySharedAsset(prepared)
 		baseDesc, baseFile, err := queryReadyAutoDescriptorAndFile(prepared, QueryReadyColumnGenerationBase)
 		if err != nil {
 			_ = baseAsset.release()
-			return QueryReadyColumnGenerationFiles{}, QueryReadyColumnPreparationStats{}, err
+			return QueryReadyColumnGenerationFiles{}, ColumnStoreCacheIdentity{}, QueryReadyColumnPreparationStats{}, nil, err
 		}
 		baseParts, nextPrimaryID := buildQueryReadyAutoPartRangesFromBases(refs, primaryBases)
 		applyQueryReadyBuildStats(&stats, prepared.Stats)
@@ -333,9 +382,13 @@ func (c *Collection) EnsureQueryReadyColumnGeneration(ctx context.Context, opts 
 		)
 		if err != nil {
 			_ = baseAsset.release()
-			return QueryReadyColumnGenerationFiles{}, QueryReadyColumnPreparationStats{}, err
+			return QueryReadyColumnGenerationFiles{}, ColumnStoreCacheIdentity{}, QueryReadyColumnPreparationStats{}, nil, err
 		}
-		return files, state.stats, nil
+		releaseFn, pinErr := pinFilesLocked(files)
+		if pinErr != nil {
+			return QueryReadyColumnGenerationFiles{}, ColumnStoreCacheIdentity{}, QueryReadyColumnPreparationStats{}, nil, pinErr
+		}
+		return files, identity, state.stats, releaseFn, nil
 	}
 
 	// Path 3b: Fresh mutable build (e.g. after DB reopen or delta bound exceeded):
@@ -349,34 +402,41 @@ func (c *Collection) EnsureQueryReadyColumnGeneration(ctx context.Context, opts 
 		}
 	}
 	if len(baseRefs) == 0 || len(deltaRefs) > defaults.MaxAccumulatedDeltaParts || maxDeltaGens < 1 {
-		return QueryReadyColumnGenerationFiles{}, QueryReadyColumnPreparationStats{}, fmt.Errorf("%w: mutable collection shape cannot be mapped to bounded QRBG+QRDG", ErrColumnQueryPlanUnsupported)
+		return QueryReadyColumnGenerationFiles{}, ColumnStoreCacheIdentity{}, QueryReadyColumnPreparationStats{}, nil, fmt.Errorf("%w: mutable collection shape cannot be mapped to bounded QRBG+QRDG", ErrColumnQueryPlanUnsupported)
 	}
 	baseGen := baseRefs[len(baseRefs)-1].Ref.Generation
 	baseIdentity := typedcolumn.QueryReadyBaseIdentity{Generation: baseGen, SchemaHash: key.Identity.SchemaHash}
-	preparedBase, stats, primaryBases, err := prepareQueryReadyBaseAssetFromRefs(ctx, coordinator, view.ColumnAssetRootDir, baseIdentity, baseRefs, opts, preparationBudget)
+	preparedBase, stats, primaryBases, passTwoBound, err := prepareQueryReadyBaseAssetFromRefs(ctx, coordinator, view.ColumnAssetRootDir, baseIdentity, baseRefs, opts, preparationBudget)
+	if err != nil && passTwoBound && autoWorkers && opts.MaxWorkers > 1 {
+		retryOpts := opts
+		retryOpts.MaxWorkers = 1
+		if retryCoord, coordErr := newQueryReadyBuildCoordinator(c, queryReadyBuildLimits{MaxWorkers: 1, MaxInFlightBytes: retryOpts.MaxInFlightBytes}); coordErr == nil {
+			preparedBase, stats, primaryBases, _, err = prepareQueryReadyBaseAssetFromRefs(ctx, retryCoord, view.ColumnAssetRootDir, baseIdentity, baseRefs, retryOpts, retryOpts.MaxInFlightBytes)
+		}
+	}
 	if err != nil {
-		return QueryReadyColumnGenerationFiles{}, QueryReadyColumnPreparationStats{}, err
+		return QueryReadyColumnGenerationFiles{}, ColumnStoreCacheIdentity{}, QueryReadyColumnPreparationStats{}, nil, err
 	}
 	baseAsset := newQueryReadySharedAsset(preparedBase)
 	baseDesc, baseFile, err := queryReadyAutoDescriptorAndFile(preparedBase, QueryReadyColumnGenerationBase)
 	if err != nil {
 		_ = baseAsset.release()
-		return QueryReadyColumnGenerationFiles{}, QueryReadyColumnPreparationStats{}, err
+		return QueryReadyColumnGenerationFiles{}, ColumnStoreCacheIdentity{}, QueryReadyColumnPreparationStats{}, nil, err
 	}
 	baseParts, baseNextPrimaryID := buildQueryReadyAutoPartRangesFromBases(baseRefs, primaryBases)
 	deltaRanges, nextPrimaryID := assignQueryReadyAutoPartRanges(deltaRefs, baseNextPrimaryID)
 	tombstones, err := resolveQueryReadyAutoTombstones(view, baseParts, deltaRanges, identity.ManifestGeneration)
 	if err != nil {
 		_ = baseAsset.release()
-		return QueryReadyColumnGenerationFiles{}, QueryReadyColumnPreparationStats{}, fmt.Errorf("%w: %v", ErrColumnQueryPlanUnsupported, err)
+		return QueryReadyColumnGenerationFiles{}, ColumnStoreCacheIdentity{}, QueryReadyColumnPreparationStats{}, nil, fmt.Errorf("%w: %v", ErrColumnQueryPlanUnsupported, err)
 	}
 	groups := []queryReadyAutoGenGroup{{generation: identity.ManifestGeneration, refs: deltaRefs}}
 	deltaAssets, deltaFiles, deltaDescs, _, _, err := buildQueryReadyAutoDeltaChain(
-		ctx, coordinator, view.ColumnAssetRootDir, key.Identity.SchemaHash, groups, baseNextPrimaryID, tombstones,
+		ctx, coordinator, view.ColumnAssetRootDir, key.Identity.SchemaHash, groups, baseNextPrimaryID, tombstones, preparationBudget,
 	)
 	if err != nil {
 		_ = baseAsset.release()
-		return QueryReadyColumnGenerationFiles{}, QueryReadyColumnPreparationStats{}, err
+		return QueryReadyColumnGenerationFiles{}, ColumnStoreCacheIdentity{}, QueryReadyColumnPreparationStats{}, nil, err
 	}
 	applyQueryReadyBuildStats(&stats, preparedBase.Stats)
 	stats.TotalTime = time.Since(started)
@@ -389,9 +449,13 @@ func (c *Collection) EnsureQueryReadyColumnGeneration(ctx context.Context, opts 
 		for _, da := range deltaAssets {
 			_ = da.release()
 		}
-		return QueryReadyColumnGenerationFiles{}, QueryReadyColumnPreparationStats{}, err
+		return QueryReadyColumnGenerationFiles{}, ColumnStoreCacheIdentity{}, QueryReadyColumnPreparationStats{}, nil, err
 	}
-	return files, state.stats, nil
+	releaseFn, pinErr := pinFilesLocked(files)
+	if pinErr != nil {
+		return QueryReadyColumnGenerationFiles{}, ColumnStoreCacheIdentity{}, QueryReadyColumnPreparationStats{}, nil, pinErr
+	}
+	return files, identity, state.stats, releaseFn, nil
 }
 
 func (c *Collection) installQueryReadyAutoSnapshotLocked(
@@ -635,6 +699,7 @@ func buildQueryReadyAutoDeltaChain(
 	groups []queryReadyAutoGenGroup,
 	startPrimaryID int64,
 	finalTombstones []typedcolumn.Tombstone,
+	preparationBudget int64,
 ) ([]*queryReadySharedAsset, []QueryReadyColumnGenerationFile, []typedcolumn.QueryReadyGenerationFile, int64, QueryReadyColumnPreparationStats, error) {
 	assets := make([]*queryReadySharedAsset, 0, len(groups))
 	files := make([]QueryReadyColumnGenerationFile, 0, len(groups))
@@ -648,7 +713,22 @@ func buildQueryReadyAutoDeltaChain(
 	runningPrimaryID := startPrimaryID
 	for groupIdx, group := range groups {
 		parts := make([]typedcolumn.QueryReadyBasePartInput, 0, len(group.refs))
-		for _, source := range group.refs {
+		var retainedBytes int64
+		for idx, source := range group.refs {
+			if source.Ref.Length <= 0 {
+				cleanup()
+				return nil, nil, nil, 0, stats, fmt.Errorf("collections: query-ready delta source[%d] has invalid length %d", idx, source.Ref.Length)
+			}
+			if preparationBudget > 0 {
+				if source.Ref.Length > preparationBudget || retainedBytes > preparationBudget-source.Ref.Length {
+					required := retainedBytes + source.Ref.Length
+					if source.Ref.Length > math.MaxInt64-retainedBytes {
+						required = math.MaxInt64
+					}
+					cleanup()
+					return nil, nil, nil, 0, stats, &QueryReadyColumnPreparationBoundError{RequiredBytes: required, MaxBytes: preparationBudget}
+				}
+			}
 			readStarted := time.Now()
 			raw, err := readColumnPhysicalAssetFromManager(assetRootDir, source.Ref)
 			stats.SourceReadTime += time.Since(readStarted)
@@ -666,6 +746,18 @@ func buildQueryReadyAutoDeltaChain(
 			if image.PartID != source.Ref.PartID || image.Rows != source.Rows {
 				cleanup()
 				return nil, nil, nil, 0, stats, fmt.Errorf("collections: delta source image identity part_id=%d rows=%d want part_id=%d rows=%d", image.PartID, image.Rows, source.Ref.PartID, source.Rows)
+			}
+			if preparationBudget > 0 {
+				partBytes := int64(len(raw))
+				if partBytes > preparationBudget-retainedBytes {
+					required := retainedBytes + partBytes
+					if partBytes > math.MaxInt64-retainedBytes {
+						required = math.MaxInt64
+					}
+					cleanup()
+					return nil, nil, nil, 0, stats, &QueryReadyColumnPreparationBoundError{RequiredBytes: required, MaxBytes: preparationBudget}
+				}
+				retainedBytes += partBytes
 			}
 			parts = append(parts, typedcolumn.QueryReadyBasePartInput{
 				SourceGeneration: group.generation,
@@ -772,14 +864,32 @@ func (c *Collection) RunColumnAnalyticalQuery(ctx context.Context, req ColumnPhy
 		req.AggregateMetadataName = ""
 	}
 
+	fullPayloadAvailable := meta.Options.ColumnStore == nil || meta.Options.ColumnStore.RetainedPayload == ColumnRetainedPayloadFull
+
 	// Primary path: auto-prepared query-ready base + bounded delta execution.
-	files, _, prepErr := c.EnsureQueryReadyColumnGeneration(ctx, QueryReadyColumnPreparationOptions{})
+	// Pin the snapshot lifetime under state.mu so concurrent cache replacement
+	// cannot retire it before RunQueryReadyColumnPhysicalQuery acquires its runner lease.
+	files, pinnedIdentity, _, releasePin, prepErr := c.ensurePinnedQueryReadyFiles(ctx, QueryReadyColumnPreparationOptions{})
 	if prepErr == nil {
-		res, runErr := c.RunQueryReadyColumnPhysicalQuery(files, req)
+		var runErr error
+		var res ColumnPhysicalQueryResult
+		var runner *QueryReadyColumnPhysicalQueryRunner
+		runner, runErr = c.prepareQueryReadyColumnPhysicalQueryForIdentity(pinnedIdentity, files, req)
+		if runErr == nil {
+			var execErr error
+			res, execErr = runner.Run()
+			runErr = errors.Join(execErr, runner.Close())
+		}
+		if releasePin != nil {
+			_ = releasePin()
+		}
 		if runErr == nil {
 			return res, nil
 		}
-		if !errors.Is(runErr, ErrColumnQueryPlanUnsupported) {
+		if ctx.Err() != nil {
+			return ColumnPhysicalQueryResult{}, ctx.Err()
+		}
+		if !fullPayloadAvailable && !errors.Is(runErr, ErrColumnQueryPlanUnsupported) {
 			return res, runErr
 		}
 	} else if ctx.Err() != nil {
@@ -788,7 +898,7 @@ func (c *Collection) RunColumnAnalyticalQuery(ctx context.Context, req ColumnPhy
 
 	// Clean fallback: full-payload collections use parallel borrowed row scan +
 	// RowFieldProjector; non-full collections delegate to RunColumnPhysicalQuery.
-	if meta.Options.ColumnStore == nil || meta.Options.ColumnStore.RetainedPayload == ColumnRetainedPayloadFull {
+	if fullPayloadAvailable {
 		return c.runColumnAnalyticalQueryRowFallback(ctx, req)
 	}
 	return c.RunColumnPhysicalQuery(req)
@@ -796,6 +906,26 @@ func (c *Collection) RunColumnAnalyticalQuery(ctx context.Context, req ColumnPhy
 
 func (c *Collection) runColumnAnalyticalQueryRowFallback(ctx context.Context, req ColumnPhysicalQueryRequest) (ColumnPhysicalQueryResult, error) {
 	started := time.Now()
+	switch req.Kind {
+	case ColumnPhysicalQueryGroupCount:
+		if req.GroupColumn == "" {
+			return ColumnPhysicalQueryResult{}, fmt.Errorf("%w: group_count requires GroupColumn", ErrColumnQueryPlanUnsupported)
+		}
+	case ColumnPhysicalQueryGroupCountDistinct, ColumnPhysicalQueryGroupCountAndDistinct:
+		if req.GroupColumn == "" || req.DistinctColumn == "" {
+			return ColumnPhysicalQueryResult{}, fmt.Errorf("%w: %s requires GroupColumn and DistinctColumn", ErrColumnQueryPlanUnsupported, req.Kind)
+		}
+	case ColumnPhysicalQueryHourCount, ColumnPhysicalQuerySumSecondOfDaySquare:
+		if req.ValueColumn == "" {
+			return ColumnPhysicalQueryResult{}, fmt.Errorf("%w: %s requires ValueColumn", ErrColumnQueryPlanUnsupported, req.Kind)
+		}
+	case ColumnPhysicalQueryGroupHourCount, ColumnPhysicalQueryGroupMinInt64, ColumnPhysicalQueryGroupMaxInt64, ColumnPhysicalQueryGroupInt64Span:
+		if req.GroupColumn == "" || req.ValueColumn == "" {
+			return ColumnPhysicalQueryResult{}, fmt.Errorf("%w: %s requires GroupColumn and ValueColumn", ErrColumnQueryPlanUnsupported, req.Kind)
+		}
+	default:
+		return ColumnPhysicalQueryResult{}, fmt.Errorf("%w: unsupported analytical query kind %q", ErrColumnQueryPlanUnsupported, req.Kind)
+	}
 	meta := c.currentMeta()
 	resolvePath := func(colName string) string {
 		if meta.Options.ColumnStore != nil {
@@ -1065,7 +1195,7 @@ func (c *Collection) runColumnAnalyticalQueryRowFallback(ctx context.Context, re
 		}
 		groups = make([]ColumnPhysicalQueryGroup, 0, len(merged))
 		for k, set := range merged {
-			groups = append(groups, ColumnPhysicalQueryGroup{Key: k, DistinctCount: len(set)})
+			groups = append(groups, ColumnPhysicalQueryGroup{Key: k, Count: len(set)})
 		}
 		sortColumnPhysicalQueryGroupsByKey(groups)
 	case ColumnPhysicalQueryGroupCountAndDistinct:

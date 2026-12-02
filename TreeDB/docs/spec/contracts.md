@@ -1070,3 +1070,25 @@ thread-safe shared template cache and reference-counted snapshot/native-read
 lifetime while giving each worker its own zero-lock plan cache and scratch
 buffers. Both the parent projector and every clone must be closed when
 finished.
+
+`Collection.PrepareQueryReadyColumnGeneration` selects
+`min(runtime.GOMAXPROCS(0), 4)` workers when `options.MaxWorkers <= 0` and the
+effective `options.MaxInFlightBytes` is at least `256 MiB`, and keeps `1` worker
+below `256 MiB` so tight-budget callers preserve exact per-worker bounds. If an
+auto-selected parallel build hits a pass-2 per-part bound error, preparation
+retries once with `MaxWorkers = 1` using the full in-flight budget. Explicit
+`options.MaxWorkers > 0` values do not auto-retry.
+
+`Collection.EnsureQueryReadyColumnGeneration` caches a collection-managed
+`QRBG` base plus optional bounded `QRDG` deltas keyed by the current
+recovery-authoritative snapshot identity, appends incremental deltas for
+post-base inserts and tombstones for `Update`/`Delete` mutations within delta
+bounds (rebuilding when bounds are exceeded), protects active runners with
+reference-counted snapshot lifetimes, and releases all prepared leases and
+cache entries on `CollectionManager.Close` (or explicit
+`Collection.CloseQueryReadyColumnGenerationCache`).
+`Collection.RunColumnAnalyticalQuery` executes analytical queries across
+insert-only, post-base insert, and mutated collections via aggregate metadata
+(insert-only only), pinned query-ready `QRBG`/`QRDG` execution, or parallel
+`ScanBorrowedDocumentsParallel` + `RowFieldProjector` fallback when full
+retained document payloads are available.

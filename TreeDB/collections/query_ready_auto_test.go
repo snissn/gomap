@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"runtime"
+	"sync"
 	"testing"
 
 	backenddb "github.com/snissn/gomap/TreeDB/db"
@@ -40,6 +41,28 @@ func assertQueryReadyAutoParityAllSix(t *testing.T, col *Collection, expectedCou
 			res, err := col.RunColumnAnalyticalQuery(context.Background(), tc.req)
 			if err != nil {
 				t.Fatalf("RunColumnAnalyticalQuery(%s): %v", tc.name, err)
+			}
+			if tc.req.Kind == ColumnPhysicalQueryGroupHourCount {
+				type groupHourKey struct {
+					key  string
+					hour int
+				}
+				seen := make(map[groupHourKey]struct{}, len(res.Groups))
+				for _, g := range res.Groups {
+					k := groupHourKey{key: g.Key, hour: g.Hour}
+					if _, dup := seen[k]; dup {
+						t.Fatalf("duplicate group-hour entry %+v in %s", k, tc.name)
+					}
+					seen[k] = struct{}{}
+				}
+			} else {
+				seen := make(map[string]struct{}, len(res.Groups))
+				for _, g := range res.Groups {
+					if _, dup := seen[g.Key]; dup {
+						t.Fatalf("duplicate group key %q in %s", g.Key, tc.name)
+					}
+					seen[g.Key] = struct{}{}
+				}
 			}
 			wantHash := columnPhysicalJSONBenchHashLinesP0(columnPhysicalJSONBenchReferenceLinesP0(tc.name, scanned))
 			gotHash := columnPhysicalJSONBenchHashLinesP0(columnPhysicalJSONBenchPhysicalLinesP0(tc.name, res.Groups))
@@ -192,7 +215,7 @@ func TestRunColumnAnalyticalQueryPostBaseIncrementalInsert(t *testing.T) {
 	for extra := 0; extra < 4; extra++ {
 		ev := columnPhysicalJSONBenchParityEventP0{
 			ID:         fmt.Sprintf("extra-%02d", extra),
-			TimeUS:     1_700_000_000_000_000 + int64((extra+1)*3_600_000_000),
+			TimeUS:     1_700_000_000_000_000 + int64(extra+1)*3_600_000_000,
 			Kind:       "commit",
 			Operation:  "create",
 			Collection: "app.bsky.feed.post",
@@ -369,5 +392,111 @@ func BenchmarkPrepareQueryReadyColumnGenerationParallel(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+func TestRunColumnAnalyticalQueryRowFallbackGroupCountDistinctContract(t *testing.T) {
+	dir := t.TempDir()
+	d, err := backenddb.Open(backenddb.Options{Dir: dir, DisableBackgroundPrune: true})
+	if err != nil {
+		t.Fatalf("open DB: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+	mgr := NewCollectionManager(d)
+	defer func() { _ = mgr.Close() }()
+	if _, err := mgr.CreateCollection(&CollectionMeta{Name: "rows_gcd"}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("rows_gcd")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	docs := [][]byte{
+		[]byte(`{"collection":"post","did":"d1"}`),
+		[]byte(`{"collection":"post","did":"d1"}`),
+		[]byte(`{"collection":"post","did":"d2"}`),
+		[]byte(`{"collection":"like","did":"d3"}`),
+	}
+	ids := [][]byte{[]byte("1"), []byte("2"), []byte("3"), []byte("4")}
+	if _, err := col.InsertBatch(ids, docs); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+	res, err := col.RunColumnAnalyticalQuery(context.Background(), ColumnPhysicalQueryRequest{
+		Kind:           ColumnPhysicalQueryGroupCountDistinct,
+		GroupColumn:    "collection",
+		DistinctColumn: "did",
+	})
+	if err != nil {
+		t.Fatalf("RunColumnAnalyticalQuery(GroupCountDistinct): %v", err)
+	}
+	if len(res.Groups) != 2 {
+		t.Fatalf("groups=%+v want 2", res.Groups)
+	}
+	if res.Groups[0].Key != "like" || res.Groups[0].Count != 1 || res.Groups[0].DistinctCount != 0 {
+		t.Fatalf("group[0]=%+v want Key=like Count=1 DistinctCount=0", res.Groups[0])
+	}
+	if res.Groups[1].Key != "post" || res.Groups[1].Count != 2 || res.Groups[1].DistinctCount != 0 {
+		t.Fatalf("group[1]=%+v want Key=post Count=2 DistinctCount=0", res.Groups[1])
+	}
+}
+
+func TestRunColumnAnalyticalQueryConcurrentWithGenerationReplacement(t *testing.T) {
+	if !typedcolumn.QueryReadyGenerationFileOpenSupported() {
+		t.Skip("query-ready generation file open requires read-only mmap support")
+	}
+	events := columnPhysicalJSONBenchParityEventsP0()
+	_, col, closeFn, _ := openColumnPhysicalJSONBenchTypedColumnPartBatches1947(t, [][]columnPhysicalJSONBenchParityEventP0{events})
+	defer closeFn()
+
+	req := ColumnPhysicalQueryRequest{Kind: ColumnPhysicalQueryGroupCount, GroupColumn: "collection"}
+	if _, err := col.RunColumnAnalyticalQuery(context.Background(), req); err != nil {
+		t.Fatalf("initial query: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 8)
+	stop := make(chan struct{})
+	for w := 0; w < 4; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					if _, err := col.RunColumnAnalyticalQuery(context.Background(), req); err != nil {
+						select {
+						case errCh <- err:
+						default:
+						}
+						return
+					}
+				}
+			}
+		}()
+	}
+
+	for i := 0; i < 6; i++ {
+		ev := columnPhysicalJSONBenchParityEventP0{
+			ID:         fmt.Sprintf("conc-%02d", i),
+			TimeUS:     1_700_000_000_000_000 + int64(i+1)*1_000_000,
+			Kind:       "commit",
+			Operation:  "create",
+			Collection: "app.bsky.feed.post",
+			Did:        fmt.Sprintf("did:conc:%02d", i),
+		}
+		if _, err := col.InsertBatch([][]byte{[]byte(ev.ID)}, [][]byte{typedColumnEventDocument1953(ev)}); err != nil {
+			close(stop)
+			wg.Wait()
+			t.Fatalf("InsertBatch[%d]: %v", i, err)
+		}
+	}
+	close(stop)
+	wg.Wait()
+	select {
+	case err := <-errCh:
+		t.Fatalf("concurrent RunColumnAnalyticalQuery failed during generation replacement: %v", err)
+	default:
 	}
 }

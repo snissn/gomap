@@ -221,6 +221,9 @@ func (l *queryReadyColumnPreparedLifetime) retireOwner() error {
 	var retireErr error
 	if l.collection != nil {
 		retireErr = l.collection.retireCollectionQueryReadyGenerationCache(l.identity, l.files)
+		if errors.Is(retireErr, ErrQueryReadyColumnGenerationBusy) {
+			return retireErr
+		}
 	}
 	return errors.Join(retireErr, l.finishCleanup())
 }
@@ -268,6 +271,9 @@ func (l *queryReadyColumnPreparedLifetime) release() error {
 	var retireErr error
 	if l.collection != nil {
 		retireErr = l.collection.retireCollectionQueryReadyGenerationCache(l.identity, l.files)
+		if errors.Is(retireErr, ErrQueryReadyColumnGenerationBusy) {
+			return retireErr
+		}
 	}
 	return errors.Join(retireErr, l.finishCleanup())
 }
@@ -286,10 +292,11 @@ func (c *Collection) PrepareQueryReadyColumnGeneration(ctx context.Context, opti
 	if c == nil {
 		return nil, errCollectionNil
 	}
+	autoWorkers := options.MaxWorkers <= 0
 	if options.MaxInFlightBytes == 0 {
 		options.MaxInFlightBytes = defaultQueryReadyColumnPreparationInFlightBytes
 	}
-	if options.MaxWorkers <= 0 {
+	if autoWorkers {
 		options.MaxWorkers = defaultQueryReadyColumnPreparationWorkerCount(options.MaxInFlightBytes)
 	}
 	coordinator, err := newQueryReadyBuildCoordinator(c, queryReadyBuildLimits{MaxWorkers: options.MaxWorkers, MaxInFlightBytes: options.MaxInFlightBytes})
@@ -330,7 +337,15 @@ func (c *Collection) PrepareQueryReadyColumnGeneration(ctx context.Context, opti
 			return nil, fmt.Errorf("%w: query-ready preparation requires insert-only base typed-column parts", ErrColumnQueryPlanUnsupported)
 		}
 	}
-	prepared, stats, _, err := prepareQueryReadyBaseAssetFromRefs(ctx, coordinator, view.ColumnAssetRootDir, key.Identity, refs, options, preparationBudget)
+	prepared, stats, _, passTwoBound, err := prepareQueryReadyBaseAssetFromRefs(ctx, coordinator, view.ColumnAssetRootDir, key.Identity, refs, options, preparationBudget)
+	if err != nil && passTwoBound && autoWorkers && options.MaxWorkers > 1 {
+		retryOpts := options
+		retryOpts.MaxWorkers = 1
+		retryCoordinator, coordErr := newQueryReadyBuildCoordinator(c, queryReadyBuildLimits{MaxWorkers: 1, MaxInFlightBytes: retryOpts.MaxInFlightBytes})
+		if coordErr == nil {
+			prepared, stats, _, _, err = prepareQueryReadyBaseAssetFromRefs(ctx, retryCoordinator, view.ColumnAssetRootDir, key.Identity, refs, retryOpts, retryOpts.MaxInFlightBytes)
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -404,11 +419,11 @@ func prepareQueryReadyBaseAssetFromRefs(
 	refs []columnManifestAssetRefForScan,
 	options QueryReadyColumnPreparationOptions,
 	preparationBudget int64,
-) (*queryReadyPreparedGeneration, QueryReadyColumnPreparationStats, []int64, error) {
+) (*queryReadyPreparedGeneration, QueryReadyColumnPreparationStats, []int64, bool, error) {
 	stats := QueryReadyColumnPreparationStats{SourceParts: len(refs)}
 	planner, err := typedcolumn.NewQueryReadyBaseStreamingPlanner(baseIdentity, len(refs))
 	if err != nil {
-		return nil, stats, nil, err
+		return nil, stats, nil, false, err
 	}
 	if options.MaxWorkers > 1 {
 		planner.SetMaxEmitWorkers(options.MaxWorkers)
@@ -417,10 +432,10 @@ func prepareQueryReadyBaseAssetFromRefs(
 	var runningRows int64
 	for index, source := range refs {
 		if source.Ref.Length <= 0 {
-			return nil, stats, nil, fmt.Errorf("collections: query-ready source[%d] has invalid length %d", index, source.Ref.Length)
+			return nil, stats, nil, false, fmt.Errorf("collections: query-ready source[%d] has invalid length %d", index, source.Ref.Length)
 		}
 		if source.Ref.Length > preparationBudget {
-			return nil, stats, nil, &QueryReadyColumnPreparationBoundError{RequiredBytes: source.Ref.Length, MaxBytes: preparationBudget}
+			return nil, stats, nil, false, &QueryReadyColumnPreparationBoundError{RequiredBytes: source.Ref.Length, MaxBytes: preparationBudget}
 		}
 		primaryBases[index] = runningRows
 		runningRows += int64(source.Rows)
@@ -530,14 +545,14 @@ func prepareQueryReadyBaseAssetFromRefs(
 		for index := range refs {
 			item := inspectOne(index)
 			if item.err != nil {
-				return nil, stats, nil, item.err
+				return nil, stats, nil, false, item.err
 			}
 			stats.SourceReadTime += item.readDur
 			stats.SourceDecodeTime += item.decodeDur
 			stats.SourceRows += item.rows
 			stats.SourceBytes += item.rawBytes
 			if err := planner.AddInspected(item.inspected); err != nil {
-				return nil, stats, nil, fmt.Errorf("collections: plan query-ready source[%d]: %w", index, err)
+				return nil, stats, nil, false, fmt.Errorf("collections: plan query-ready source[%d]: %w", index, err)
 			}
 		}
 	} else {
@@ -569,27 +584,27 @@ func prepareQueryReadyBaseAssetFromRefs(
 		wg.Wait()
 		for index, item := range results {
 			if item.err != nil {
-				return nil, stats, nil, item.err
+				return nil, stats, nil, false, item.err
 			}
 			stats.SourceReadTime += item.readDur
 			stats.SourceDecodeTime += item.decodeDur
 			stats.SourceRows += item.rows
 			stats.SourceBytes += item.rawBytes
 			if err := planner.AddInspected(item.inspected); err != nil {
-				return nil, stats, nil, fmt.Errorf("collections: plan query-ready source[%d]: %w", index, err)
+				return nil, stats, nil, false, fmt.Errorf("collections: plan query-ready source[%d]: %w", index, err)
 			}
 		}
 	}
 	plan, err := planner.Finish()
 	if err != nil {
-		return nil, stats, nil, err
+		return nil, stats, nil, false, err
 	}
 	buildWorkingBytes, err := plan.EstimatedStreamingFilePeakBytes()
 	if err != nil {
-		return nil, stats, nil, err
+		return nil, stats, nil, false, err
 	}
 	if buildWorkingBytes > preparationBudget {
-		return nil, stats, nil, &QueryReadyColumnPreparationBoundError{RequiredBytes: buildWorkingBytes, MaxBytes: preparationBudget}
+		return nil, stats, nil, true, &QueryReadyColumnPreparationBoundError{RequiredBytes: buildWorkingBytes, MaxBytes: preparationBudget}
 	}
 	var emitReadNanos, emitDecodeNanos atomic.Int64
 	request := queryReadyBuildRequest{Kind: queryReadyBuildBase, Identity: baseIdentity, StreamingBasePlan: plan, StreamingBaseLoad: func(index int) (typedcolumn.QueryReadyBasePartInput, error) {
@@ -621,7 +636,7 @@ func prepareQueryReadyBaseAssetFromRefs(
 	stats.SourceReadTime += time.Duration(emitReadNanos.Load())
 	stats.SourceDecodeTime += time.Duration(emitDecodeNanos.Load())
 	if err != nil {
-		return nil, stats, nil, err
+		return nil, stats, nil, false, err
 	}
-	return prepared, stats, primaryBases, nil
+	return prepared, stats, primaryBases, false, nil
 }
