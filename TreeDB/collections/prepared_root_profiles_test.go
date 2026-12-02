@@ -91,3 +91,25 @@ func TestPreparedInsertPublicationBaseRejectsEveryCOWCount(t *testing.T) {
 		})
 	}
 }
+
+func TestPreparedInsertPublicationBaseAcceptsMultiGiBValueLogFilesAndRejectsAboveCap(t *testing.T) {
+	profile := acceptedPreparedPublicationBaseProfile()
+	profile.RegisteredValueLogFiles = 128
+	profile.PendingLeafFileIDs = 128
+	profile.VisibleResources = 256
+	profile.VisibleMembers = 256
+	profile.ValueLogRead.RegisteredFiles = 128
+	if err := checkPreparedInsertPublicationBase(profile); err != nil {
+		t.Fatalf("10M-scale 128 value-log files rejected: %v", err)
+	}
+	overFiles := profile
+	overFiles.RegisteredValueLogFiles = preparedInsertPublisherMaxValueLogFiles + 1
+	if err := checkPreparedInsertPublicationBase(overFiles); !errors.Is(err, ErrPreparedInsertResourceLimit) {
+		t.Fatalf("over-cap RegisteredValueLogFiles error=%v, want prepared resource limit", err)
+	}
+	overVisible := profile
+	overVisible.VisibleResources = preparedInsertPublisherMaxVisibleObjects + 1
+	if err := checkPreparedInsertPublicationBase(overVisible); !errors.Is(err, ErrPreparedInsertResourceLimit) {
+		t.Fatalf("over-cap VisibleResources error=%v, want prepared resource limit", err)
+	}
+}
