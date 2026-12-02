@@ -2072,3 +2072,69 @@ func TestCodeRabbitEdgeCaseRegressions(t *testing.T) {
 		t.Fatalf("mgr.Close: %v", err)
 	}
 }
+
+func TestResidualFilterExactLargeInt64ExponentNotation(t *testing.T) {
+	const exact int64 = 9007199254740993
+	const rounded int64 = 9007199254740992
+
+	db, err := backenddb.Open(backenddb.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	mgr := NewCollectionManager(db)
+	defer func() { _ = mgr.Close() }()
+
+	_, err = mgr.CreateCollection(&CollectionMeta{
+		Name:    "exp_residual",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+		Indexes: []IndexDefinition{{Name: "by_x", Field: "x", ValueType: IndexValueInt64}},
+	})
+	if err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("exp_residual")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rawDoc := []byte(`{"_id":"d1","x":1,"n":9007199254740993e0}`)
+	if _, err := col.Insert([]byte("d1"), rawDoc); err != nil {
+		t.Fatalf("Insert: %v", err)
+	}
+
+	ctx := context.Background()
+	runQuery := func(op IndexPartialOp, val int64) int {
+		t.Helper()
+		res, err := col.QueryRowsWithIndexes(ctx, IndexedRowQueryRequest{
+			Predicates:    []IndexedScalarPredicate{{IndexName: "by_x", Op: IndexedPredicateEq, Value: int64(1)}},
+			ProjectFields: []string{"x"},
+			ResidualFilter: &IndexPartialFilter{
+				Conditions: []IndexPartialCondition{{Field: "n", Op: op, Value: val}},
+			},
+		})
+		if err != nil {
+			t.Fatalf("QueryRowsWithIndexes(%s %d): %v", op, val, err)
+		}
+		return len(res.Rows)
+	}
+
+	if got := runQuery(IndexPartialOpEq, exact); got != 1 {
+		t.Fatalf("n == %d matched %d rows, want 1", exact, got)
+	}
+	if got := runQuery(IndexPartialOpEq, rounded); got != 0 {
+		t.Fatalf("n == %d matched %d rows, want 0 (must not false-positive via float64 rounding)", rounded, got)
+	}
+	if got := runQuery(IndexPartialOpGt, rounded); got != 1 {
+		t.Fatalf("n > %d matched %d rows, want 1", rounded, got)
+	}
+	if got := runQuery(IndexPartialOpLt, exact); got != 0 {
+		t.Fatalf("n < %d matched %d rows, want 0", exact, got)
+	}
+	if got := runQuery(IndexPartialOpNe, exact); got != 0 {
+		t.Fatalf("n != %d matched %d rows, want 0", exact, got)
+	}
+	if got := runQuery(IndexPartialOpNe, rounded); got != 1 {
+		t.Fatalf("n != %d matched %d rows, want 1", rounded, got)
+	}
+}

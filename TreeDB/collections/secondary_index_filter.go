@@ -819,9 +819,13 @@ func (f *compiledPartialFilter) matchesProjectedSlots(slots []ProjectedScalar, f
 			return false, false
 		}
 		ps := slots[slotIdx]
-		if ps.Kind == ProjectedScalarOther || (ps.Kind == ProjectedScalarMissing && len(cond.path) > 1) {
-			// Field is an array/object or a multi-segment path that may traverse
-			// an intermediate array; fall back to full document evaluation.
+		if ps.Kind == ProjectedScalarOther ||
+			(ps.Kind == ProjectedScalarMissing && len(cond.path) > 1) ||
+			(ps.Kind == ProjectedScalarFloat64 && (ps.Float64 >= float64(1<<53) || ps.Float64 <= -float64(1<<53))) {
+			// Field is an array/object, a multi-segment path that may traverse an
+			// intermediate array, or a float64 outside exact 53-bit integer precision
+			// (e.g. JSON scientific-notation int64 like 9007199254740993e0); fall back
+			// to exact full-document evaluation.
 			return false, true
 		}
 		present := ps.Kind != ProjectedScalarMissing
