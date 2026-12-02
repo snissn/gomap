@@ -83,10 +83,11 @@ func TestNativeExistingCollectionPublicLifecycle(t *testing.T) {
 			if _, e := collection.CreateIndex(collections.IndexDefinition{Name: "blocked"}); e == nil {
 				t.Fatal("unsupported index accepted")
 			}
-			// BSON compound and V1 text are supported; explicit ordered multikey remains
-			// ineligible and must preserve the same no-effect refusal frontier.
-			if _, e := manager.CreateCollection(&collections.CollectionMeta{Name: "blocked", Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON}, Indexes: []collections.IndexDefinition{{Name: "ordered_multikey", ValueType: collections.IndexValueBSONOrderedV2, MultiKey: true, Components: []collections.IndexComponent{{Field: "x", Direction: collections.IndexDirectionAscending}}}}, TextIndexes: []collections.TextIndexDefinition{{Name: "lexical", Version: collections.TextIndexVersionV1, Analyzer: collections.TextAnalyzerSimple, Fields: []collections.TextIndexField{{Field: "body"}}}}}); !errors.Is(e, backenddb.ErrNativeSemanticUnsupported) {
-				t.Fatalf("unsupported explicit ordered multikey metadata admission: %v", e)
+			// BSON compound, explicit ordered multikey, and V1 text are supported;
+			// unconfigured native vector metadata remains ineligible and must preserve
+			// the same no-effect refusal frontier.
+			if _, e := manager.CreateCollection(&collections.CollectionMeta{Name: "blocked", Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON}, Indexes: []collections.IndexDefinition{{Name: "ordered_multikey", ValueType: collections.IndexValueBSONOrderedV2, MultiKey: true, Components: []collections.IndexComponent{{Field: "x", Direction: collections.IndexDirectionAscending}}}}, TextIndexes: []collections.TextIndexDefinition{{Name: "lexical", Version: collections.TextIndexVersionV1, Analyzer: collections.TextAnalyzerSimple, Fields: []collections.TextIndexField{{Field: "body"}}}}, VectorIndexes: []collections.VectorIndexDefinition{{Name: "embedding", Field: "embedding", Dimensions: 2, Metric: collections.VectorMetricCosine, Encoding: collections.VectorIndexEncodingFloat32, Strategy: collections.VectorIndexStrategyColumnGraph}}}); !errors.Is(e, backenddb.ErrNativeSemanticUnsupported) {
+				t.Fatalf("unsupported vector metadata admission: %v", e)
 			}
 			if backend.CommandWALNextLSN() != assignedBefore {
 				t.Fatal("unsupported operation assigned WAL")
