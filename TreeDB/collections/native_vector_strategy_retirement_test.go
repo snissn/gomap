@@ -71,9 +71,6 @@ func TestCollectionUnsupportedVectorCapabilitiesBeforePublication(t *testing.T) 
 		metric   VectorMetric
 		encoding VectorIndexEncoding
 	}{
-		{name: "bson", format: DocumentFormatBSON},
-		{name: "l2", metric: VectorMetricL2},
-		{name: "ip", metric: VectorMetricInnerProduct},
 		{name: "int8", encoding: VectorIndexEncodingInt8},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

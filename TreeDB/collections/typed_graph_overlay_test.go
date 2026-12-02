@@ -351,9 +351,12 @@ func TestTypedGraphOverlayExistingBaseMutation(t *testing.T) {
 			if err != nil {
 				t.Fatalf("existing-base %s admission: %v", operation, err)
 			}
-			_, err = col.SearchVectorIndex(VectorIndexSearchOptions{IndexName: "embedding_graph", Query: []float32{0, 1, 0, 0, 0, 0, 0, 0}, TopK: 1, EfSearch: 8})
-			if !errors.Is(err, ErrVectorIndexSearchUnavailable) {
-				t.Fatalf("public mutable graph route must remain gated until durable lifecycle integration: %v", err)
+			gotOnline, err := col.SearchVectorIndex(VectorIndexSearchOptions{IndexName: "embedding_graph", Query: []float32{0, 1, 0, 0, 0, 0, 0, 0}, TopK: 1, EfSearch: 8})
+			if err != nil {
+				t.Fatalf("online mutable graph search err=%v want immediate visibility", err)
+			}
+			if wantID != "" && (len(gotOnline.Results) == 0 || string(gotOnline.Results[0].ID) != wantID) {
+				t.Fatalf("online mutable graph search results=%+v want top ID %q", gotOnline.Results, wantID)
 			}
 			current, err := col.OpenCollectionReadView()
 			if err != nil {

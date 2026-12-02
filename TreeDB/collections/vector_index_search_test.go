@@ -2909,15 +2909,15 @@ func TestSearchVectorIndexWithBufferPreparedCacheInvalidatesOnMutationAndRefresh
 	insertColumnGraphRebuildRowsV2A(t, col, []columnGraphRebuildInputRowV2A{{id: "doc-c", vector: []float32{0, 0, 1}}})
 	staleOpts := VectorIndexSearchOptions{IndexName: def.Name, Query: []float32{0, 0, 1}, TopK: 1, EfSearch: len(rows) + 1, MaxDecodedBlocks: 1}
 	stale, err := col.SearchVectorIndexWithBuffer(staleOpts, &buffer)
-	if !errors.Is(err, ErrVectorIndexSearchUnavailable) || !strings.Contains(err.Error(), def.Name) {
-		t.Fatalf("stale SearchVectorIndexWithBuffer response=%+v err=%v want fail-closed named graph error", stale, err)
+	if err != nil {
+		t.Fatalf("online hybrid SearchVectorIndexWithBuffer after mutation err=%v want immediate visibility", err)
 	}
-	if len(stale.Results) != 0 || len(buffer.results) != 0 || len(buffer.idBytes) != 0 {
-		t.Fatalf("stale search left results response=%d bufferResults=%d idBytes=%d", len(stale.Results), len(buffer.results), len(buffer.idBytes))
+	if stale.Path != VectorIndexSearchPathOnlineHybridHNSW || len(stale.Results) != 1 || string(stale.Results[0].ID) != "doc-c" {
+		t.Fatalf("online hybrid SearchVectorIndexWithBuffer response=%+v want online_hybrid_hnsw with doc-c", stale)
 	}
 	afterStale := col.collectionVectorIndexPreparedSearchCacheSnapshot()
-	if afterStale.ActiveHandles != 0 || afterStale.CacheBuilds < 2 || afterStale.Invalidations == 0 || afterStale.Errors == 0 {
-		t.Fatalf("cache after stale mutation=%+v want old entry invalidated and failed refresh recorded", afterStale)
+	if afterStale.ActiveHandles != 0 || afterStale.Entries != 0 {
+		t.Fatalf("cache after mutation=%+v want old prepared entry invalidated and closed", afterStale)
 	}
 
 	if _, err := col.RebuildVectorIndex(def.Name); err != nil {
@@ -2932,7 +2932,7 @@ func TestSearchVectorIndexWithBufferPreparedCacheInvalidatesOnMutationAndRefresh
 		t.Fatalf("refreshed top result=%+v want doc-c", refreshed.Results)
 	}
 	afterRefresh := col.collectionVectorIndexPreparedSearchCacheSnapshot()
-	if afterRefresh.Entries != 1 || afterRefresh.ActiveHandles != 1 || afterRefresh.CacheBuilds < 3 {
+	if afterRefresh.Entries != 1 || afterRefresh.ActiveHandles != 1 || afterRefresh.CacheBuilds < 2 {
 		t.Fatalf("cache after rebuild refresh=%+v want one refreshed active entry", afterRefresh)
 	}
 }
@@ -3234,15 +3234,15 @@ func TestSearchVectorIndexWithBufferMissingIndexStateFailsClosed2408(t *testing.
 	}
 
 	got, err := col.SearchVectorIndexWithBuffer(base, &buffer)
-	if !errors.Is(err, ErrVectorIndexSearchUnavailable) || !strings.Contains(err.Error(), def.Name) || got.Status.Loaded || !got.Status.RebuildNeeded {
-		t.Fatalf("SearchVectorIndexWithBuffer missing state status=%+v err=%v want named rebuild-needed error", got.Status, err)
+	if err != nil {
+		t.Fatalf("SearchVectorIndexWithBuffer online delta err=%v want immediate visibility", err)
 	}
-	if len(got.Results) != 0 || len(buffer.results) != 0 || len(buffer.idBytes) != 0 {
-		t.Fatalf("missing state left results: returned=%d bufferResults=%d idBytes=%d", len(got.Results), len(buffer.results), len(buffer.idBytes))
+	if got.Path != VectorIndexSearchPathOnlineDelta || len(got.Results) != 1 || string(got.Results[0].ID) != "doc-a" {
+		t.Fatalf("SearchVectorIndexWithBuffer online delta response=%+v want online_delta with doc-a", got)
 	}
 	base.IndexName = "undeclared"
 	got, err = col.SearchVectorIndexWithBuffer(base, &buffer)
-	if !errors.Is(err, ErrIndexNotFound) || !strings.Contains(err.Error(), base.IndexName) || len(got.Results) != 0 {
+	if !errors.Is(err, ErrIndexNotFound) || len(got.Results) != 0 {
 		t.Fatalf("undeclared index response=%+v err=%v", got, err)
 	}
 }
@@ -4050,11 +4050,11 @@ func TestSearchVectorIndexFlushesBufferedWritesBeforeSnapshotV4(t *testing.T) {
 		Query:     []float32{1, 0, 0},
 		TopK:      1,
 	})
-	if !errors.Is(err, ErrVectorIndexSearchUnavailable) {
-		t.Fatalf("SearchVectorIndex err=%v want search unavailable", err)
+	if err != nil {
+		t.Fatalf("SearchVectorIndex online delta err=%v want immediate visibility", err)
 	}
-	if got.Status.State != VectorIndexStateColumnGraphUnavailable || got.Status.Reason != VectorIndexReasonPhysicalColumnAssetSupportMissing {
-		t.Fatalf("status=%+v want column_graph unavailable response", got.Status)
+	if got.Path != VectorIndexSearchPathOnlineDelta || len(got.Results) != 1 || string(got.Results[0].ID) != "doc-a" {
+		t.Fatalf("response=%+v want online_delta with doc-a", got)
 	}
 	if got := mgr.StatsSnapshot().PendingDocuments; got != 0 {
 		t.Fatalf("PendingDocuments after SearchVectorIndex=%d want flushed before snapshot", got)

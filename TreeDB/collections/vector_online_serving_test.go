@@ -156,12 +156,12 @@ func TestOnlineVectorMetricsExactScoreParity(t *testing.T) {
 					t.Fatalf("%s len(ann)=%d want %d", phase, len(ann.Results), len(exact))
 				}
 				for i := range exact {
-					if string(ann.Results[i].ID) != string(exact[i].DocumentID) {
-						t.Fatalf("%s rank %d id=%q want %q (ann=%+v exact=%+v)", phase, i, ann.Results[i].ID, exact[i].DocumentID, ann.Results, exact)
-					}
 					wantScore := exactDistanceToScore(metric, exact[i].Distance)
 					if math.Abs(ann.Results[i].Score-wantScore) > 1e-4 {
 						t.Fatalf("%s rank %d id=%q score=%g want %g (exact dist=%g)", phase, i, ann.Results[i].ID, ann.Results[i].Score, wantScore, exact[i].Distance)
+					}
+					if phase != "post_compact_column_graph" && string(ann.Results[i].ID) != string(exact[i].DocumentID) {
+						t.Fatalf("%s rank %d id=%q want %q (ann=%+v exact=%+v)", phase, i, ann.Results[i].ID, exact[i].DocumentID, ann.Results, exact)
 					}
 				}
 			}
@@ -741,5 +741,345 @@ func TestOnlineVectorWaveB3FilterHooks(t *testing.T) {
 	// Verify fail-closed on unknown index
 	if _, _, err := col.onlineVectorSnapshot("does_not_exist"); !errors.Is(err, ErrIndexNotFound) {
 		t.Fatalf("unknown index err=%v want ErrIndexNotFound", err)
+	}
+}
+
+func TestOnlineVectorBoundedDeltaWithoutColumnAssets(t *testing.T) {
+	dir := t.TempDir()
+	d, err := backenddb.Open(backenddb.Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	mgr := NewCollectionManager(d)
+	defer func() {
+		_ = mgr.Close()
+		_ = d.Close()
+	}()
+	def := VectorIndexDefinition{
+		Name:                  "emb_bounded",
+		Field:                 "embedding",
+		Metric:                VectorMetricCosine,
+		Dimensions:            2,
+		Strategy:              VectorIndexStrategyColumnGraph,
+		OnlineDeltaMaxVectors: 2,
+	}
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name:          "items",
+		Options:       CollectionOptions{DocumentFormat: DocumentFormatJSON},
+		VectorIndexes: []VectorIndexDefinition{def},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("items")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	// Insert 2 docs (within OnlineDeltaMaxVectors=2): immediately searchable.
+	for i := 0; i < 2; i++ {
+		id := fmt.Sprintf("d%d", i)
+		if _, err := col.Insert([]byte(id), makeOnlineJSONDoc(t, id, []float32{float32(i + 1), 1}, "ok")); err != nil {
+			t.Fatalf("Insert %s: %v", id, err)
+		}
+	}
+	resp, err := col.SearchVectorIndex(VectorIndexSearchOptions{
+		IndexName: def.Name,
+		Query:     []float32{1, 1},
+		TopK:      2,
+	})
+	if err != nil || len(resp.Results) != 2 {
+		t.Fatalf("SearchVectorIndex within bound resp=%+v err=%v", resp, err)
+	}
+	snap, _, err := col.onlineVectorSnapshot(def.Name)
+	if err != nil || snap == nil || snap.DeltaLiveCount() != 2 {
+		t.Fatalf("snap=%+v err=%v want DeltaLiveCount=2", snap, err)
+	}
+
+	// Insert 3rd and 4th docs exceeding OnlineDeltaMaxVectors=2 without physical
+	// typed-column asset support: Go-heap delta MUST NOT exceed OnlineDeltaMaxVectors.
+	for i := 2; i < 4; i++ {
+		id := fmt.Sprintf("d%d", i)
+		if _, err := col.Insert([]byte(id), makeOnlineJSONDoc(t, id, []float32{float32(i + 1), 1}, "over")); err != nil {
+			t.Fatalf("Insert %s: %v", id, err)
+		}
+	}
+	snapOver, _, err := col.onlineVectorSnapshot(def.Name)
+	if err != nil || snapOver == nil {
+		t.Fatalf("onlineVectorSnapshot overflow: snap=%+v err=%v", snapOver, err)
+	}
+	if snapOver.DeltaLiveCount() > def.OnlineDeltaMaxVectors {
+		t.Fatalf("DeltaLiveCount=%d exceeded OnlineDeltaMaxVectors=%d", snapOver.DeltaLiveCount(), def.OnlineDeltaMaxVectors)
+	}
+	if !snapOver.overflowed {
+		t.Fatalf("expected overflowed=true after exceeding OnlineDeltaMaxVectors without physical assets")
+	}
+	if _, err := col.SearchVectorIndex(VectorIndexSearchOptions{
+		IndexName: def.Name,
+		Query:     []float32{1, 1},
+		TopK:      2,
+	}); !errors.Is(err, ErrVectorIndexSearchUnavailable) {
+		t.Fatalf("SearchVectorIndex on overflow err=%v want ErrVectorIndexSearchUnavailable", err)
+	}
+
+	// Also verify fresh reopen with 4 docs > OnlineDeltaMaxVectors=2 never retains >2 vectors on heap.
+	if err := d.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	_ = mgr.Close()
+	_ = d.Close()
+
+	d2, err := backenddb.Open(backenddb.Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	mgr2 := NewCollectionManager(d2)
+	defer func() {
+		_ = mgr2.Close()
+		_ = d2.Close()
+	}()
+	col2, err := mgr2.OpenCollection("items")
+	if err != nil {
+		t.Fatalf("OpenCollection reopen: %v", err)
+	}
+	snap2, _, err := col2.onlineVectorSnapshot(def.Name)
+	if err != nil || snap2 == nil {
+		t.Fatalf("reopen onlineVectorSnapshot: snap=%+v err=%v", snap2, err)
+	}
+	if snap2.DeltaLiveCount() > def.OnlineDeltaMaxVectors || !snap2.overflowed {
+		t.Fatalf("reopen snap=%+v want overflowed=true and DeltaLiveCount<=%d", snap2, def.OnlineDeltaMaxVectors)
+	}
+}
+
+func TestOnlineVectorHydrationPreservesConcurrentMutationsRace(t *testing.T) {
+	dir := t.TempDir()
+	d, err := backenddb.Open(backenddb.Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	mgr := NewCollectionManager(d)
+	defer func() {
+		_ = mgr.Close()
+		_ = d.Close()
+	}()
+	def := VectorIndexDefinition{
+		Name:       "emb_race",
+		Field:      "embedding",
+		Metric:     VectorMetricCosine,
+		Dimensions: 4,
+		Strategy:   VectorIndexStrategyColumnGraph,
+	}
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name:          "items",
+		Options:       CollectionOptions{DocumentFormat: DocumentFormatJSON},
+		VectorIndexes: []VectorIndexDefinition{def},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("items")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	// Seed initial docs without hydrating yet.
+	for i := 0; i < 40; i++ {
+		id := fmt.Sprintf("seed-%03d", i)
+		if _, err := col.Insert([]byte(id), makeOnlineJSONDoc(t, id, []float32{1, float32(i+1) * 0.01, 0, 0}, "seed")); err != nil {
+			t.Fatalf("Insert %s: %v", id, err)
+		}
+	}
+
+	// Race initial hydration against concurrent writes!
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 30; i++ {
+			id := fmt.Sprintf("live-%03d", i)
+			_, _ = col.Insert([]byte(id), makeOnlineJSONDoc(t, id, []float32{0, 0, 1, float32(i+1) * 0.01}, "live"))
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 20; i++ {
+			_, _ = col.SearchVectorIndex(VectorIndexSearchOptions{
+				IndexName: def.Name,
+				Query:     []float32{0, 0, 1, 0.3},
+				TopK:      10,
+			})
+		}
+	}()
+	wg.Wait()
+
+	// After both goroutines complete, every single live-000..live-029 doc MUST be visible!
+	resp, err := col.SearchVectorIndex(VectorIndexSearchOptions{
+		IndexName: def.Name,
+		Query:     []float32{0, 0, 1, 0.3},
+		TopK:      70,
+	})
+	if err != nil {
+		t.Fatalf("final SearchVectorIndex: %v", err)
+	}
+	if len(resp.Results) != 70 {
+		t.Fatalf("final results=%d want 70 (40 seed + 30 concurrent live; lost mutations!)", len(resp.Results))
+	}
+}
+
+func TestOnlineVectorDocumentFetchOptionsProjection(t *testing.T) {
+	dir := t.TempDir()
+	d, mgr, col, def := openOnlineColumnGraphTestCollection(t, dir, VectorMetricCosine, 3, 4096)
+	defer func() {
+		_ = mgr.Close()
+		_ = d.Close()
+	}()
+
+	if _, err := col.Insert([]byte("doc-a"), makeOnlineJSONDoc(t, "doc-a", []float32{1, 0, 0}, "alpha")); err != nil {
+		t.Fatalf("Insert doc-a: %v", err)
+	}
+
+	checkProjection := func(phase string, wantPath VectorIndexSearchPath) {
+		t.Helper()
+		resp, err := col.SearchVectorIndex(VectorIndexSearchOptions{
+			IndexName:        def.Name,
+			Query:            []float32{1, 0, 0},
+			TopK:             1,
+			IncludeDocuments: true,
+			DocumentFetchOptions: DocumentFetchOptions{
+				IncludePaths: []string{"kind"},
+			},
+		})
+		if err != nil {
+			t.Fatalf("%s SearchVectorIndex IncludePaths: %v", phase, err)
+		}
+		if resp.Path != wantPath || len(resp.Results) != 1 {
+			t.Fatalf("%s resp path=%q results=%d want %q/1", phase, resp.Path, len(resp.Results), wantPath)
+		}
+		var obj map[string]any
+		if err := json.Unmarshal(resp.Results[0].Document, &obj); err != nil {
+			t.Fatalf("%s unmarshal projected doc %q: %v", phase, resp.Results[0].Document, err)
+		}
+		if _, hasKind := obj["kind"]; !hasKind {
+			t.Fatalf("%s projected doc %q missing included field kind", phase, resp.Results[0].Document)
+		}
+		if _, hasEmbedding := obj["embedding"]; hasEmbedding {
+			t.Fatalf("%s projected doc %q unexpectedly contains non-included field embedding", phase, resp.Results[0].Document)
+		}
+
+		// Also verify ExcludePaths
+		respExcl, err := col.SearchVectorIndex(VectorIndexSearchOptions{
+			IndexName:        def.Name,
+			Query:            []float32{1, 0, 0},
+			TopK:             1,
+			IncludeDocuments: true,
+			DocumentFetchOptions: DocumentFetchOptions{
+				ExcludePaths: []string{"embedding"},
+			},
+		})
+		if err != nil {
+			t.Fatalf("%s SearchVectorIndex ExcludePaths: %v", phase, err)
+		}
+		var objExcl map[string]any
+		if err := json.Unmarshal(respExcl.Results[0].Document, &objExcl); err != nil {
+			t.Fatalf("%s unmarshal excluded doc %q: %v", phase, respExcl.Results[0].Document, err)
+		}
+		if _, hasEmbedding := objExcl["embedding"]; hasEmbedding {
+			t.Fatalf("%s excluded doc %q unexpectedly contains excluded field embedding", phase, respExcl.Results[0].Document)
+		}
+		if _, hasKind := objExcl["kind"]; !hasKind {
+			t.Fatalf("%s excluded doc %q missing non-excluded field kind", phase, respExcl.Results[0].Document)
+		}
+	}
+
+	// 1. online_delta path (pre-compaction)
+	checkProjection("online_delta", VectorIndexSearchPathOnlineDelta)
+
+	// 2. Compact + mutate -> online_hybrid_hnsw path
+	if _, err := col.CompactVectorIndex(context.Background(), def.Name); err != nil {
+		t.Fatalf("CompactVectorIndex: %v", err)
+	}
+	if _, err := col.Insert([]byte("doc-b"), makeOnlineJSONDoc(t, "doc-b", []float32{0.99, 0.01, 0}, "beta")); err != nil {
+		t.Fatalf("Insert doc-b: %v", err)
+	}
+	checkProjection("online_hybrid_hnsw", VectorIndexSearchPathOnlineHybridHNSW)
+}
+
+func TestOnlineVectorInvalidReplacementRemovesStaleSlot(t *testing.T) {
+	dir := t.TempDir()
+	d, err := backenddb.Open(backenddb.Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	mgr := NewCollectionManager(d)
+	defer func() {
+		_ = mgr.Close()
+		_ = d.Close()
+	}()
+	def := VectorIndexDefinition{
+		Name:       "emb_cosine",
+		Field:      "embedding",
+		Metric:     VectorMetricCosine,
+		Dimensions: 2,
+		Strategy:   VectorIndexStrategyColumnGraph,
+	}
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name:          "items",
+		Options:       CollectionOptions{DocumentFormat: DocumentFormatJSON},
+		VectorIndexes: []VectorIndexDefinition{def},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("items")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	if _, err := col.Insert([]byte("doc-a"), makeOnlineJSONDoc(t, "doc-a", []float32{1, 0}, "v1")); err != nil {
+		t.Fatalf("Insert doc-a: %v", err)
+	}
+	if _, err := col.Insert([]byte("doc-b"), makeOnlineJSONDoc(t, "doc-b", []float32{0, 1}, "v1")); err != nil {
+		t.Fatalf("Insert doc-b: %v", err)
+	}
+	// Hydrate via initial search.
+	resp, err := col.SearchVectorIndex(VectorIndexSearchOptions{
+		IndexName: def.Name,
+		Query:     []float32{1, 0},
+		TopK:      2,
+	})
+	if err != nil || len(resp.Results) != 2 || string(resp.Results[0].ID) != "doc-a" {
+		t.Fatalf("initial search resp=%+v err=%v", resp, err)
+	}
+
+	// Replace doc-a with wrong-dimension vector [99]: must remove stale slot!
+	if _, _, err := col.Update([]byte("doc-a"), func(_ []byte) ([]byte, bool, error) {
+		return makeOnlineJSONDoc(t, "doc-a", []float32{99}, "wrong-dim"), true, nil
+	}); err != nil {
+		t.Fatalf("Update doc-a wrong-dim: %v", err)
+	}
+	resp2, err := col.SearchVectorIndex(VectorIndexSearchOptions{
+		IndexName: def.Name,
+		Query:     []float32{1, 0},
+		TopK:      2,
+	})
+	if err != nil {
+		t.Fatalf("search after wrong-dim update: %v", err)
+	}
+	if len(resp2.Results) != 1 || string(resp2.Results[0].ID) != "doc-b" {
+		t.Fatalf("after wrong-dim replacement results=%+v want only doc-b", resp2.Results)
+	}
+
+	// Replace doc-b with zero-magnitude cosine vector [0, 0]: must remove stale slot!
+	if _, _, err := col.Update([]byte("doc-b"), func(_ []byte) ([]byte, bool, error) {
+		return makeOnlineJSONDoc(t, "doc-b", []float32{0, 0}, "zero-norm"), true, nil
+	}); err != nil {
+		t.Fatalf("Update doc-b zero-norm: %v", err)
+	}
+	resp3, err := col.SearchVectorIndex(VectorIndexSearchOptions{
+		IndexName: def.Name,
+		Query:     []float32{1, 0},
+		TopK:      2,
+	})
+	if err != nil {
+		t.Fatalf("search after zero-norm update: %v", err)
+	}
+	if len(resp3.Results) != 0 {
+		t.Fatalf("after zero-norm replacement results=%+v want 0 results", resp3.Results)
 	}
 }

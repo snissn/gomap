@@ -1,12 +1,10 @@
 package collections
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"github.com/snissn/gomap/TreeDB/internal/memtable"
 	"math"
-	"slices"
 	"sync"
 
 	backenddb "github.com/snissn/gomap/TreeDB/db"
@@ -2311,17 +2309,7 @@ func copyVectorIndexSearchResultsToOwned(results []columnVectorGraphNativeSearch
 			Score:   result.Score,
 		}
 	}
-	canonicalizeVectorIndexSearchResultTies(out)
 	return out, nil
-}
-
-func canonicalizeVectorIndexSearchResultTies(results []VectorIndexSearchResult) {
-	for i := 1; i < len(results); i++ {
-		if results[i].Score == results[i-1].Score && bytes.Compare(results[i].ID, results[i-1].ID) < 0 {
-			slices.SortFunc(results, compareOnlineVectorResults)
-			return
-		}
-	}
 }
 
 func copyVectorIndexSearchResultsToBuffer(results []columnVectorGraphNativeSearchResult, buffer *VectorIndexSearchBuffer, previousResults []VectorIndexSearchResult) ([]VectorIndexSearchResult, error) {
@@ -2356,7 +2344,6 @@ func copyVectorIndexSearchResultsToBuffer(results []columnVectorGraphNativeSearc
 			Score:   result.Score,
 		}
 	}
-	canonicalizeVectorIndexSearchResultTies(buffer.results)
 	return buffer.results, nil
 }
 

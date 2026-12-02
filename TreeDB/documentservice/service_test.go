@@ -1219,8 +1219,8 @@ func TestServiceKeywordHybridFiltersAndMissingIndexesFailClosed(t *testing.T) {
 	if _, err := svc.UpsertDocuments(ctx, "docs", UpsertDocumentsRequest{Documents: []Document{{ID: "a", Content: "refund updated", Embedding: []float32{0, 1}, Meta: map[string]any{"repo": "gomap"}}}}); err != nil {
 		t.Fatalf("stale vector UpsertDocuments: %v", err)
 	}
-	if _, err := svc.SearchHybrid(ctx, "docs", HybridSearchRequest{QueryEmbedding: []float32{0, 1}, TopK: 1, EfSearch: 4}); ErrorCodeOf(err) != CodeIndexUnavailable && ErrorCodeOf(err) != CodeIndexStale {
-		t.Fatalf("stale vector err=%v code=%s", err, ErrorCodeOf(err))
+	if res, err := svc.SearchHybrid(ctx, "docs", HybridSearchRequest{QueryEmbedding: []float32{0, 1}, TopK: 1, EfSearch: 4}); err != nil || len(res.Documents) == 0 || res.Documents[0].ID != "a" {
+		t.Fatalf("online hybrid search after update res=%+v err=%v want updated doc a", res, err)
 	}
 
 	mgr := collections.NewCollectionManager(db)

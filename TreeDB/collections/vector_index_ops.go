@@ -82,7 +82,11 @@ func (c *Collection) RebuildVectorIndex(name string) (VectorIndexStatus, error) 
 		}
 		return c.vectorIndexStatus(name, false)
 	}
-	return c.rebuildVectorIndexWithCommandWALIntent(name, nil)
+	status, err := c.rebuildVectorIndexWithCommandWALIntent(name, nil)
+	if err == nil {
+		c.invalidateOnlineVectorStates()
+	}
+	return status, err
 }
 
 func (c *Collection) declaredVectorIndexDefinition(name string) (VectorIndexDefinition, error) {

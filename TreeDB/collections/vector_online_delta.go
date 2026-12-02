@@ -203,6 +203,7 @@ type onlineVectorIndexSnapshot struct {
 	tombstoneCount      int
 	delta               *onlineVectorDeltaBuffer
 	hydrated            bool
+	overflowed          bool
 }
 
 // IsBaseOrdinalTombstoned reports whether a base column_graph ordinal has been
@@ -289,9 +290,11 @@ type onlineVectorIndexState struct {
 	arenaLive     int
 	docIDToSlot   map[string]int
 
-	genSeq     uint64
-	hydrated   bool
-	compacting atomic.Bool
+	genSeq        uint64
+	mutationEpoch uint64
+	hydrated      bool
+	overflowed    bool
+	compacting    atomic.Bool
 }
 
 func newOnlineVectorIndexState(def VectorIndexDefinition) *onlineVectorIndexState {
@@ -351,28 +354,53 @@ func (s *onlineVectorIndexState) ensureArenaCapacityLocked(additional int) {
 	s.docIDToSlot = newDocIDToSlot
 }
 
-func (s *onlineVectorIndexState) upsertLocked(docID []byte, vector []float32) bool {
+func (s *onlineVectorIndexState) clearDeltaArenaLocked() {
+	s.arenaVectors = nil
+	s.arenaInvNorms = nil
+	s.arenaNormSq = nil
+	s.arenaDocIDs = nil
+	s.arenaCount = 0
+	s.arenaCap = 0
+	s.arenaSlotDead = nil
+	s.arenaLive = 0
+	s.docIDToSlot = make(map[string]int)
+}
+
+func (s *onlineVectorIndexState) upsertLocked(docID []byte, vector []float32, enforceBound bool) bool {
 	dims := s.def.Dimensions
 	if dims <= 0 || len(vector) != dims {
-		return false
+		return s.deleteLocked(docID)
 	}
 	if err := validateFloat32Vector(vector); err != nil {
-		return false
+		return s.deleteLocked(docID)
 	}
 	normSq := vectorNormSquared(vector)
 	var invNorm float32 = 1
 	if s.def.Metric == VectorMetricCosine {
 		if normSq == 0 || math.IsNaN(normSq) || math.IsInf(normSq, 0) {
-			return false
+			return s.deleteLocked(docID)
 		}
 		inv := 1 / math.Sqrt(normSq)
 		if math.IsNaN(inv) || math.IsInf(inv, 0) || inv > math.MaxFloat32 {
-			return false
+			return s.deleteLocked(docID)
 		}
 		invNorm = float32(inv)
 	}
 
+	if s.overflowed {
+		return false
+	}
+
 	key := string(docID)
+	_, alreadyInDelta := s.docIDToSlot[key]
+	if enforceBound && s.maxDeltaVectors > 0 && !alreadyInDelta && s.arenaLive >= s.maxDeltaVectors {
+		// Strictly enforce bounded Go-heap delta without physical typed-column
+		// assets: drop heap vectors and fail closed rather than growing unbounded.
+		s.overflowed = true
+		s.clearDeltaArenaLocked()
+		return true
+	}
+
 	if baseOrd, ok := s.baseDocIDToOrdinal[key]; ok {
 		var changed bool
 		s.tombstones, changed = onlineBitsetCloneAndSet(s.tombstones, baseOrd)
@@ -499,6 +527,7 @@ func (s *onlineVectorIndexState) publishLocked() *onlineVectorIndexSnapshot {
 		tombstoneCount:      s.tombstoneCount,
 		delta:               delta,
 		hydrated:            s.hydrated,
+		overflowed:          s.overflowed,
 	}
 	s.snapshot.Store(snap)
 	return snap
@@ -716,7 +745,9 @@ func (c *Collection) recordOnlineVectorUpsert(docID, document []byte) {
 			continue
 		}
 		vec, ok, vecErr := extractOnlineDeltaVector(format, document, fieldPath)
+		enforceBound := !c.hasColumnGraphAssetSupport()
 		st.mu.Lock()
+		st.mutationEpoch++
 		if !st.hydrated {
 			st.mu.Unlock()
 			continue
@@ -725,7 +756,7 @@ func (c *Collection) recordOnlineVectorUpsert(docID, document []byte) {
 			if st.deleteLocked(docID) {
 				st.publishLocked()
 			}
-		} else if st.upsertLocked(docID, vec) {
+		} else if st.upsertLocked(docID, vec, enforceBound) {
 			st.publishLocked()
 		}
 		shouldCompact := st.shouldAutoCompactLocked()
@@ -757,7 +788,9 @@ func (c *Collection) recordOnlineVectorUpserts(docIDs, documents [][]byte) {
 		if err != nil {
 			continue
 		}
+		enforceBound := !c.hasColumnGraphAssetSupport()
 		st.mu.Lock()
+		st.mutationEpoch++
 		if !st.hydrated {
 			st.mu.Unlock()
 			continue
@@ -772,7 +805,7 @@ func (c *Collection) recordOnlineVectorUpserts(docIDs, documents [][]byte) {
 				if st.deleteLocked(docIDs[i]) {
 					changed = true
 				}
-			} else if st.upsertLocked(docIDs[i], vec) {
+			} else if st.upsertLocked(docIDs[i], vec, enforceBound) {
 				changed = true
 			}
 		}
@@ -805,6 +838,16 @@ func (c *Collection) recordOnlineVectorDelete(docID []byte) {
 		}
 		st := cs.getOrCreate(def)
 		st.mu.Lock()
+		st.mutationEpoch++
+		if st.overflowed {
+			// A delete may bring the collection back within maxDeltaVectors;
+			// mark unhydrated so the next search rechecks cleanly.
+			st.hydrated = false
+			st.overflowed = false
+			st.publishLocked()
+			st.mu.Unlock()
+			continue
+		}
 		if !st.hydrated {
 			st.mu.Unlock()
 			continue
@@ -838,6 +881,14 @@ func (c *Collection) recordOnlineVectorDeletes(docIDs [][]byte) {
 		}
 		st := cs.getOrCreate(def)
 		st.mu.Lock()
+		st.mutationEpoch++
+		if st.overflowed {
+			st.hydrated = false
+			st.overflowed = false
+			st.publishLocked()
+			st.mu.Unlock()
+			continue
+		}
 		if !st.hydrated {
 			st.mu.Unlock()
 			continue
@@ -978,68 +1029,135 @@ func onlineBasePackVectorMatchesPrimary(metric VectorMetric, packVec, primaryVec
 // rehydrateOnlineVectorIndexStateAtSnapshot deterministically reconciles the
 // in-memory online delta buffer and base-ordinal tombstone bitmap against the
 // persisted primary collection documents and (optional) base hnsw_search_pack.
-func (c *Collection) rehydrateOnlineVectorIndexStateAtSnapshot(st *onlineVectorIndexState, def VectorIndexDefinition, status VectorIndexStatus, snap *backenddb.Snapshot) (*onlineVectorIndexSnapshot, error) {
+// It tracks mutationEpoch across the scan so concurrent mutations committed
+// during hydration are never dropped.
+func (c *Collection) rehydrateOnlineVectorIndexStateAtSnapshot(st *onlineVectorIndexState, def VectorIndexDefinition, status VectorIndexStatus, initialSnap *backenddb.Snapshot) (*onlineVectorIndexSnapshot, error) {
 	fieldPath, err := parseVectorFieldPath(def.Field)
 	if err != nil {
 		return nil, err
 	}
+	maxDelta := onlineVectorDeltaMaxVectorsForDef(def)
+	enforceBound := !c.hasColumnGraphAssetSupport()
+	const maxHydrationRetries = 8
 
-	var baseGen uint64
-	var baseRowCount int
-	var baseDocIDToOrdinal map[string]int
-	var basePack *columnHNSWSearchPackPreparedView
+	var curSnap *backenddb.Snapshot
+	var ownedSnap *backenddb.Snapshot
+	defer func() {
+		if ownedSnap != nil {
+			_ = ownedSnap.Close()
+		}
+	}()
 
-	if status.Loaded || status.Reason == VectorIndexReasonColumnGraphUnsupportedVisibility {
-		if pack, gen, ok := c.openOnlineBaseHNSWSearchPackAtSnapshot(def, snap); ok {
-			basePack = pack
-			defer func() { _ = basePack.Close() }()
-			baseGen = gen
-			baseRowCount = pack.Header.Rows
-			baseDocIDToOrdinal = make(map[string]int, baseRowCount)
-			for ord := 0; ord < baseRowCount; ord++ {
-				if id, ok := pack.documentIDForOrdinal(ord); ok {
-					baseDocIDToOrdinal[string(id)] = ord
+	for attempt := 0; attempt < maxHydrationRetries; attempt++ {
+		if attempt == 0 && initialSnap != nil {
+			curSnap = initialSnap
+		} else {
+			if ownedSnap != nil {
+				_ = ownedSnap.Close()
+				ownedSnap = nil
+			}
+			ownedSnap = c.db.AcquireSnapshot()
+			if ownedSnap == nil {
+				return nil, backenddb.ErrClosed
+			}
+			curSnap = ownedSnap
+			refreshedStatus, sErr := c.columnGraphVectorIndexStatusAtSnapshot(def.Name, curSnap)
+			if sErr != nil {
+				return nil, sErr
+			}
+			if isOnlineVectorFailClosedReason(refreshedStatus.Reason) {
+				return nil, fmt.Errorf("%w: column_graph %q fail-closed: state=%s reason=%s", ErrVectorIndexSearchUnavailable, def.Name, refreshedStatus.State, refreshedStatus.Reason)
+			}
+			status = refreshedStatus
+		}
+
+		st.mu.Lock()
+		startEpoch := st.mutationEpoch
+		st.mu.Unlock()
+
+		var baseGen uint64
+		var baseRowCount int
+		var baseDocIDToOrdinal map[string]int
+		var basePack *columnHNSWSearchPackPreparedView
+
+		if status.Loaded || status.Reason == VectorIndexReasonColumnGraphUnsupportedVisibility {
+			if pack, gen, ok := c.openOnlineBaseHNSWSearchPackAtSnapshot(def, curSnap); ok {
+				basePack = pack
+				baseGen = gen
+				baseRowCount = pack.Header.Rows
+				baseDocIDToOrdinal = make(map[string]int, baseRowCount)
+				for ord := 0; ord < baseRowCount; ord++ {
+					if id, ok := pack.documentIDForOrdinal(ord); ok {
+						baseDocIDToOrdinal[string(id)] = ord
+					}
 				}
 			}
 		}
-	}
 
-	materializer, err := c.NewStoredDocumentJSONMaterializer()
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = materializer.Close() }()
-
-	type deltaEntry struct {
-		id  []byte
-		vec []float32
-	}
-	var deltaEntries []deltaEntry
-	seenBase := make([]bool, baseRowCount)
-	var tombstones []uint64
-	tombstoneCount := 0
-
-	_, scanErr := c.ScanDocumentsFunc(maxCollectionInt, func(record DocumentRecord) (bool, error) {
-		vec, ok, vecErr := vectorFromStoredDocument(materializer, record.Document, fieldPath)
-		if vecErr != nil {
-			ok = false
+		materializer, err := c.NewStoredDocumentJSONMaterializer()
+		if err != nil {
+			if basePack != nil {
+				_ = basePack.Close()
+			}
+			return nil, err
 		}
-		if baseOrd, inBase := baseDocIDToOrdinal[string(record.ID)]; inBase {
-			seenBase[baseOrd] = true
-			if !ok || len(vec) != def.Dimensions {
-				var changed bool
-				tombstones, changed = onlineBitsetCloneAndSet(tombstones, baseOrd)
-				if changed {
-					tombstoneCount++
+
+		type deltaEntry struct {
+			id  []byte
+			vec []float32
+		}
+		var deltaEntries []deltaEntry
+		seenBase := make([]bool, baseRowCount)
+		var tombstones []uint64
+		tombstoneCount := 0
+		overflowed := false
+
+		_, scanErr := c.ScanDocumentsFunc(maxCollectionInt, func(record DocumentRecord) (bool, error) {
+			vec, ok, vecErr := vectorFromStoredDocument(materializer, record.Document, fieldPath)
+			if vecErr != nil {
+				ok = false
+			}
+			if ok && len(vec) == def.Dimensions {
+				if validateFloat32Vector(vec) != nil || (def.Metric == VectorMetricCosine && vectorNormSquared(vec) == 0) {
+					ok = false
+				}
+			} else {
+				ok = false
+			}
+			if baseOrd, inBase := baseDocIDToOrdinal[string(record.ID)]; inBase {
+				seenBase[baseOrd] = true
+				if !ok {
+					var changed bool
+					tombstones, changed = onlineBitsetCloneAndSet(tombstones, baseOrd)
+					if changed {
+						tombstoneCount++
+					}
+					return true, nil
+				}
+				packVec, hasPackVec := basePack.normalizedVectorForOrdinal(baseOrd)
+				if !hasPackVec || !onlineBasePackVectorMatchesPrimary(def.Metric, packVec, vec) {
+					var changed bool
+					tombstones, changed = onlineBitsetCloneAndSet(tombstones, baseOrd)
+					if changed {
+						tombstoneCount++
+					}
+					if enforceBound && maxDelta > 0 && len(deltaEntries) >= maxDelta {
+						overflowed = true
+						deltaEntries = nil
+						return false, nil
+					}
+					deltaEntries = append(deltaEntries, deltaEntry{
+						id:  bytes.Clone(record.ID),
+						vec: append([]float32(nil), vec...),
+					})
 				}
 				return true, nil
 			}
-			packVec, hasPackVec := basePack.normalizedVectorForOrdinal(baseOrd)
-			if !hasPackVec || !onlineBasePackVectorMatchesPrimary(def.Metric, packVec, vec) {
-				var changed bool
-				tombstones, changed = onlineBitsetCloneAndSet(tombstones, baseOrd)
-				if changed {
-					tombstoneCount++
+			if ok {
+				if enforceBound && maxDelta > 0 && len(deltaEntries) >= maxDelta {
+					overflowed = true
+					deltaEntries = nil
+					return false, nil
 				}
 				deltaEntries = append(deltaEntries, deltaEntry{
 					id:  bytes.Clone(record.ID),
@@ -1047,51 +1165,53 @@ func (c *Collection) rehydrateOnlineVectorIndexStateAtSnapshot(st *onlineVectorI
 				})
 			}
 			return true, nil
+		})
+		_ = materializer.Close()
+		if basePack != nil {
+			_ = basePack.Close()
 		}
-		if ok && len(vec) == def.Dimensions {
-			deltaEntries = append(deltaEntries, deltaEntry{
-				id:  bytes.Clone(record.ID),
-				vec: append([]float32(nil), vec...),
-			})
+		if scanErr != nil {
+			return nil, scanErr
 		}
-		return true, nil
-	})
-	if scanErr != nil {
-		return nil, scanErr
-	}
-	for ord := 0; ord < baseRowCount; ord++ {
-		if !seenBase[ord] {
-			var changed bool
-			tombstones, changed = onlineBitsetCloneAndSet(tombstones, ord)
-			if changed {
-				tombstoneCount++
+		if !overflowed {
+			for ord := 0; ord < baseRowCount; ord++ {
+				if !seenBase[ord] {
+					var changed bool
+					tombstones, changed = onlineBitsetCloneAndSet(tombstones, ord)
+					if changed {
+						tombstoneCount++
+					}
+				}
 			}
 		}
-	}
 
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	st.def = def
-	st.maxDeltaVectors = onlineVectorDeltaMaxVectorsForDef(def)
-	st.baseGraphGeneration = baseGen
-	st.baseRowCount = baseRowCount
-	st.baseDocIDToOrdinal = baseDocIDToOrdinal
-	st.tombstones = tombstones
-	st.tombstoneCount = tombstoneCount
-	st.arenaVectors = nil
-	st.arenaInvNorms = nil
-	st.arenaNormSq = nil
-	st.arenaDocIDs = nil
-	st.arenaCount = 0
-	st.arenaCap = 0
-	st.arenaSlotDead = nil
-	st.arenaLive = 0
-	st.docIDToSlot = make(map[string]int, len(deltaEntries))
-	for _, entry := range deltaEntries {
-		st.upsertLocked(entry.id, entry.vec)
+		st.mu.Lock()
+		raced := st.mutationEpoch != startEpoch
+		if raced && attempt+1 < maxHydrationRetries {
+			st.mu.Unlock()
+			continue
+		}
+		st.def = def
+		st.maxDeltaVectors = maxDelta
+		st.baseGraphGeneration = baseGen
+		st.baseRowCount = baseRowCount
+		st.baseDocIDToOrdinal = baseDocIDToOrdinal
+		st.tombstones = tombstones
+		st.tombstoneCount = tombstoneCount
+		st.overflowed = overflowed
+		st.clearDeltaArenaLocked()
+		if !overflowed {
+			st.docIDToSlot = make(map[string]int, len(deltaEntries))
+			for _, entry := range deltaEntries {
+				st.upsertLocked(entry.id, entry.vec, enforceBound)
+			}
+		}
+		st.hydrated = !raced
+		out := st.publishLocked()
+		st.mu.Unlock()
+		return out, nil
 	}
-	st.hydrated = true
-	return st.publishLocked(), nil
+	return st.snapshot.Load(), nil
 }
 
 func compareOnlineVectorResults(left, right VectorIndexSearchResult) int {
@@ -1159,19 +1279,35 @@ func mergeOnlineVectorSearchResults(base, delta []VectorIndexSearchResult, topK 
 	return combined
 }
 
-func (c *Collection) populateOnlineVectorResultDocuments(results []VectorIndexSearchResult) error {
+func (c *Collection) populateOnlineVectorResultDocuments(results []VectorIndexSearchResult, fetchOpts DocumentFetchOptions, stats *VectorIndexSearchStats) error {
 	if len(results) == 0 {
 		return nil
 	}
+	view, err := c.OpenCollectionReadView()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = view.Close() }()
+	ids := make([][]byte, len(results))
 	for i := range results {
-		if len(results[i].Document) > 0 {
-			continue
+		ids[i] = results[i].ID
+	}
+	documents, err := view.FetchDocumentsByID(ids, fetchOpts)
+	if err != nil {
+		return err
+	}
+	if len(documents.Results) != len(results) {
+		return errors.New("collections: online vector document materializer result count mismatch")
+	}
+	for i := range documents.Results {
+		if documents.Results[i].Found {
+			results[i].Document = documents.Results[i].Document
 		}
-		doc, err := c.Get(results[i].ID)
-		if err != nil {
+	}
+	if stats != nil {
+		if err := addDocumentMaterializationStatsToVectorStats(stats, documents.Stats); err != nil {
 			return err
 		}
-		results[i].Document = doc
 	}
 	return nil
 }
@@ -1179,14 +1315,25 @@ func (c *Collection) populateOnlineVectorResultDocuments(results []VectorIndexSe
 // searchVectorIndexOnlineDeltaOnly serves a query directly from the hydrated
 // online delta buffer when no base column_graph has been built yet.
 func (c *Collection) searchVectorIndexOnlineDeltaOnly(opts VectorIndexSearchOptions, onlineSnap *onlineVectorIndexSnapshot) (VectorIndexSearchResponse, error) {
+	if !opts.IncludeDocuments && documentFetchOptionsHasProjection(opts.DocumentFetchOptions) {
+		return VectorIndexSearchResponse{}, errors.New("collections: vector index document projection requires IncludeDocuments")
+	}
+	if onlineSnap.overflowed {
+		return VectorIndexSearchResponse{
+			IndexName: onlineSnap.def.Name,
+			Strategy:  onlineSnap.def.Strategy,
+			Status: VectorIndexStatus{
+				Name:          onlineSnap.def.Name,
+				Strategy:      onlineSnap.def.Strategy,
+				State:         VectorIndexStateColumnGraphUnavailable,
+				Reason:        VectorIndexReasonPhysicalColumnAssetSupportMissing,
+				RebuildNeeded: true,
+			},
+		}, fmt.Errorf("%w: online vector delta for %q exceeded OnlineDeltaMaxVectors=%d without physical typed-column asset support", ErrVectorIndexSearchUnavailable, onlineSnap.def.Name, onlineVectorDeltaMaxVectorsForDef(onlineSnap.def))
+	}
 	results, err := onlineSnap.ScoreDeltaFiltered(opts.Query, opts.TopK, nil)
 	if err != nil {
 		return VectorIndexSearchResponse{}, err
-	}
-	if opts.IncludeDocuments && len(results) > 0 {
-		if err := c.populateOnlineVectorResultDocuments(results); err != nil {
-			return VectorIndexSearchResponse{}, err
-		}
 	}
 	resp := VectorIndexSearchResponse{
 		IndexName: onlineSnap.def.Name,
@@ -1201,6 +1348,12 @@ func (c *Collection) searchVectorIndexOnlineDeltaOnly(opts VectorIndexSearchOpti
 		Results: results,
 	}
 	resp.Stats.Candidates = uint64(onlineSnap.DeltaLiveCount())
+	resp.Stats.ColumnGraphDeltaScored = uint64(onlineSnap.DeltaLiveCount())
+	if opts.IncludeDocuments && len(resp.Results) > 0 {
+		if err := c.populateOnlineVectorResultDocuments(resp.Results, opts.DocumentFetchOptions, &resp.Stats); err != nil {
+			return VectorIndexSearchResponse{}, err
+		}
+	}
 	return resp, nil
 }
 
@@ -1224,14 +1377,18 @@ func (c *Collection) recordOnlineVectorUpsertIDs(documentIDs [][]byte) {
 		st        *onlineVectorIndexState
 		fieldPath []string
 	}
+	enforceBound := !c.hasColumnGraphAssetSupport()
 	var active []activeIndex
 	for _, def := range defs {
 		if def.Strategy != "" && def.Strategy != VectorIndexStrategyColumnGraph {
 			continue
 		}
 		st := cs.getOrCreate(def)
-		cur := st.snapshot.Load()
-		if cur == nil || !cur.hydrated {
+		st.mu.Lock()
+		st.mutationEpoch++
+		hydrated := st.hydrated
+		st.mu.Unlock()
+		if !hydrated {
 			continue
 		}
 		fieldPath, err := parseVectorFieldPath(def.Field)
@@ -1293,7 +1450,7 @@ func (c *Collection) recordOnlineVectorUpsertIDs(documentIDs [][]byte) {
 				if idx.st.deleteLocked(id) {
 					changed = true
 				}
-			} else if idx.st.upsertLocked(id, vec) {
+			} else if idx.st.upsertLocked(id, vec, enforceBound) {
 				changed = true
 			}
 		}
@@ -1356,7 +1513,22 @@ func (c *Collection) searchVectorIndexOnlineHybrid(opts VectorIndexSearchOptions
 		},
 	}
 
+	if onlineSnap.overflowed {
+		return VectorIndexSearchResponse{
+			IndexName: onlineSnap.def.Name,
+			Strategy:  onlineSnap.def.Strategy,
+			Status: VectorIndexStatus{
+				Name:          onlineSnap.def.Name,
+				Strategy:      onlineSnap.def.Strategy,
+				State:         VectorIndexStateColumnGraphUnavailable,
+				Reason:        VectorIndexReasonPhysicalColumnAssetSupportMissing,
+				RebuildNeeded: true,
+			},
+		}, fmt.Errorf("%w: online vector delta for %q exceeded OnlineDeltaMaxVectors=%d without physical typed-column asset support", ErrVectorIndexSearchUnavailable, onlineSnap.def.Name, onlineVectorDeltaMaxVectorsForDef(onlineSnap.def))
+	}
+
 	var baseResults []VectorIndexSearchResult
+	usedBasePack := false
 	if onlineSnap.baseGraphGeneration != 0 && onlineSnap.baseRowCount > onlineSnap.tombstoneCount {
 		snap := c.db.AcquireSnapshot()
 		if snap == nil {
@@ -1381,6 +1553,7 @@ func (c *Collection) searchVectorIndexOnlineHybrid(opts VectorIndexSearchOptions
 			if searchErr != nil {
 				return baseResp, searchErr
 			}
+			usedBasePack = true
 			if len(rawBase) > 0 {
 				baseResults, err = copyVectorIndexSearchResultsToOwned(rawBase)
 				if err != nil {
@@ -1389,19 +1562,24 @@ func (c *Collection) searchVectorIndexOnlineHybrid(opts VectorIndexSearchOptions
 			}
 		}
 	}
+	if usedBasePack || onlineSnap.baseGraphGeneration != 0 {
+		baseResp.Stats.SearchRouteHNSWSearchPack = 1
+		baseResp.Stats.HNSWSearchPackActive = 1
+	}
 
 	deltaResults, err := onlineSnap.ScoreDeltaFiltered(opts.Query, opts.TopK, nil)
 	if err != nil {
 		return baseResp, err
 	}
 	merged := mergeOnlineVectorSearchResults(baseResults, deltaResults, opts.TopK)
-	if opts.IncludeDocuments && len(merged) > 0 {
-		if err := c.populateOnlineVectorResultDocuments(merged); err != nil {
+	baseResp.Results = merged
+	baseResp.Stats.Candidates += uint64(onlineSnap.DeltaLiveCount())
+	baseResp.Stats.ColumnGraphDeltaScored = uint64(onlineSnap.DeltaLiveCount())
+	if opts.IncludeDocuments && len(baseResp.Results) > 0 {
+		if err := c.populateOnlineVectorResultDocuments(baseResp.Results, opts.DocumentFetchOptions, &baseResp.Stats); err != nil {
 			return baseResp, err
 		}
 	}
-	baseResp.Results = merged
-	baseResp.Stats.Candidates += uint64(onlineSnap.DeltaLiveCount())
 	return baseResp, nil
 }
 

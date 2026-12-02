@@ -369,11 +369,13 @@ func vectorIndexDefinitionUsesPersistentRuntime(def VectorIndexDefinition, index
 }
 
 func (c *Collection) notifyVectorIndexesUpsert(documentIDs [][]byte) error {
+	_ = c.closeCollectionVectorIndexPreparedSearchCache()
 	c.recordOnlineVectorUpsertIDs(documentIDs)
 	return c.reconcileVectorIndexes(documentIDs)
 }
 
 func (c *Collection) notifyVectorIndexesDelete(documentIDs [][]byte) error {
+	_ = c.closeCollectionVectorIndexPreparedSearchCache()
 	c.recordOnlineVectorDeletes(documentIDs)
 	return c.reconcileVectorIndexes(documentIDs)
 }
