@@ -53,6 +53,8 @@ Commands:
   dump            Alias for scan
   dump-jsonl      Alias for scan-jsonl
   import-jsonl    Import JSONL {key,val} into the store
+  collections-export-jsonl  Export TreeDB collections (schemas + docs + SHA-256 trailer) to NDJSON
+  collections-import-jsonl  Import TreeDB collections from a checksummed NDJSON stream
 
 Run "treemap <command> -h" for command-specific options.
 
@@ -124,6 +126,10 @@ func main() {
 		runScanJSONL(dir, args)
 	case "import-jsonl":
 		runImportJSONL(dir, args)
+	case "collections-export-jsonl":
+		runCollectionsExportJSONL(dir, args)
+	case "collections-import-jsonl":
+		runCollectionsImportJSONL(dir, args)
 	default:
 		fmt.Fprintf(os.Stderr, "unknown command %q\n\n%s", cmd, usageText)
 		os.Exit(2)

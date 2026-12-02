@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	backenddb "github.com/snissn/gomap/TreeDB/db"
 	"github.com/snissn/gomap/TreeDB/internal/memtable"
@@ -1326,16 +1327,505 @@ func EncodeTemplateV1DocumentJSON(raw []byte) ([]byte, error) {
 	return out, err
 }
 
+const templateV1JSONHexDigits = "0123456789abcdef"
+
+// templateV1JSONHTMLSafeSet mirrors Go's encoding/json htmlSafeSet for ASCII bytes.
+var templateV1JSONHTMLSafeSet = [utf8.RuneSelf]bool{
+	' ':      true,
+	'!':      true,
+	'"':      false,
+	'#':      true,
+	'$':      true,
+	'%':      true,
+	'&':      false,
+	'\'':     true,
+	'(':      true,
+	')':      true,
+	'*':      true,
+	'+':      true,
+	',':      true,
+	'-':      true,
+	'.':      true,
+	'/':      true,
+	'0':      true,
+	'1':      true,
+	'2':      true,
+	'3':      true,
+	'4':      true,
+	'5':      true,
+	'6':      true,
+	'7':      true,
+	'8':      true,
+	'9':      true,
+	':':      true,
+	';':      true,
+	'<':      false,
+	'=':      true,
+	'>':      false,
+	'?':      true,
+	'@':      true,
+	'A':      true,
+	'B':      true,
+	'C':      true,
+	'D':      true,
+	'E':      true,
+	'F':      true,
+	'G':      true,
+	'H':      true,
+	'I':      true,
+	'J':      true,
+	'K':      true,
+	'L':      true,
+	'M':      true,
+	'N':      true,
+	'O':      true,
+	'P':      true,
+	'Q':      true,
+	'R':      true,
+	'S':      true,
+	'T':      true,
+	'U':      true,
+	'V':      true,
+	'W':      true,
+	'X':      true,
+	'Y':      true,
+	'Z':      true,
+	'[':      true,
+	'\\':     false,
+	']':      true,
+	'^':      true,
+	'_':      true,
+	'`':      true,
+	'a':      true,
+	'b':      true,
+	'c':      true,
+	'd':      true,
+	'e':      true,
+	'f':      true,
+	'g':      true,
+	'h':      true,
+	'i':      true,
+	'j':      true,
+	'k':      true,
+	'l':      true,
+	'm':      true,
+	'n':      true,
+	'o':      true,
+	'p':      true,
+	'q':      true,
+	'r':      true,
+	's':      true,
+	't':      true,
+	'u':      true,
+	'v':      true,
+	'w':      true,
+	'x':      true,
+	'y':      true,
+	'z':      true,
+	'{':      true,
+	'|':      true,
+	'}':      true,
+	'~':      true,
+	'\u007f': true,
+}
+
+func appendJSONQuotedString(dst []byte, s string) []byte {
+	dst = append(dst, '"')
+	start := 0
+	for i := 0; i < len(s); {
+		if b := s[i]; b < utf8.RuneSelf {
+			if templateV1JSONHTMLSafeSet[b] {
+				i++
+				continue
+			}
+			if start < i {
+				dst = append(dst, s[start:i]...)
+			}
+			switch b {
+			case '\\', '"':
+				dst = append(dst, '\\', b)
+			case '\b':
+				dst = append(dst, '\\', 'b')
+			case '\f':
+				dst = append(dst, '\\', 'f')
+			case '\n':
+				dst = append(dst, '\\', 'n')
+			case '\r':
+				dst = append(dst, '\\', 'r')
+			case '\t':
+				dst = append(dst, '\\', 't')
+			default:
+				dst = append(dst, '\\', 'u', '0', '0', templateV1JSONHexDigits[b>>4], templateV1JSONHexDigits[b&0xF])
+			}
+			i++
+			start = i
+			continue
+		}
+		c, size := utf8.DecodeRuneInString(s[i:])
+		if c == utf8.RuneError && size == 1 {
+			if start < i {
+				dst = append(dst, s[start:i]...)
+			}
+			dst = append(dst, `\ufffd`...)
+			i += size
+			start = i
+			continue
+		}
+		if c == '\u2028' || c == '\u2029' {
+			if start < i {
+				dst = append(dst, s[start:i]...)
+			}
+			dst = append(dst, `\u202`...)
+			dst = append(dst, templateV1JSONHexDigits[c&0xF])
+			i += size
+			start = i
+			continue
+		}
+		i += size
+	}
+	if start < len(s) {
+		dst = append(dst, s[start:]...)
+	}
+	return append(dst, '"')
+}
+
+func appendJSONQuotedBytes(dst []byte, s []byte) []byte {
+	dst = append(dst, '"')
+	start := 0
+	for i := 0; i < len(s); {
+		if b := s[i]; b < utf8.RuneSelf {
+			if templateV1JSONHTMLSafeSet[b] {
+				i++
+				continue
+			}
+			if start < i {
+				dst = append(dst, s[start:i]...)
+			}
+			switch b {
+			case '\\', '"':
+				dst = append(dst, '\\', b)
+			case '\b':
+				dst = append(dst, '\\', 'b')
+			case '\f':
+				dst = append(dst, '\\', 'f')
+			case '\n':
+				dst = append(dst, '\\', 'n')
+			case '\r':
+				dst = append(dst, '\\', 'r')
+			case '\t':
+				dst = append(dst, '\\', 't')
+			default:
+				dst = append(dst, '\\', 'u', '0', '0', templateV1JSONHexDigits[b>>4], templateV1JSONHexDigits[b&0xF])
+			}
+			i++
+			start = i
+			continue
+		}
+		c, size := utf8.DecodeRune(s[i:])
+		if c == utf8.RuneError && size == 1 {
+			if start < i {
+				dst = append(dst, s[start:i]...)
+			}
+			dst = append(dst, `\ufffd`...)
+			i += size
+			start = i
+			continue
+		}
+		if c == '\u2028' || c == '\u2029' {
+			if start < i {
+				dst = append(dst, s[start:i]...)
+			}
+			dst = append(dst, `\u202`...)
+			dst = append(dst, templateV1JSONHexDigits[c&0xF])
+			i += size
+			start = i
+			continue
+		}
+		i += size
+	}
+	if start < len(s) {
+		dst = append(dst, s[start:]...)
+	}
+	return append(dst, '"')
+}
+
+// isValidTemplateV1JSONNumber validates a JSON number token without
+// allocating, matching Go's encoding/json.isValidNumber grammar.
+func isValidTemplateV1JSONNumber[T ~[]byte | ~string](b T) bool {
+	if len(b) == 0 {
+		return false
+	}
+	i := 0
+	if b[i] == '-' {
+		i++
+		if i == len(b) {
+			return false
+		}
+	}
+	switch {
+	case b[i] == '0':
+		i++
+	case b[i] >= '1' && b[i] <= '9':
+		i++
+		for i < len(b) && b[i] >= '0' && b[i] <= '9' {
+			i++
+		}
+	default:
+		return false
+	}
+	if i < len(b) && b[i] == '.' {
+		i++
+		if i == len(b) || b[i] < '0' || b[i] > '9' {
+			return false
+		}
+		for i < len(b) && b[i] >= '0' && b[i] <= '9' {
+			i++
+		}
+	}
+	if i < len(b) && (b[i] == 'e' || b[i] == 'E') {
+		i++
+		if i < len(b) && (b[i] == '+' || b[i] == '-') {
+			i++
+		}
+		if i == len(b) || b[i] < '0' || b[i] > '9' {
+			return false
+		}
+		for i < len(b) && b[i] >= '0' && b[i] <= '9' {
+			i++
+		}
+	}
+	return i == len(b)
+}
+
+func appendTemplateV1Float64JSON(dst []byte, v float64) ([]byte, error) {
+	if math.IsInf(v, 0) || math.IsNaN(v) {
+		return nil, fmt.Errorf("collections: unsupported template-v1 float64 value %v", v)
+	}
+	abs := math.Abs(v)
+	fmtByte := byte('f')
+	if abs != 0 && (abs < 1e-6 || abs >= 1e21) {
+		fmtByte = 'e'
+	}
+	start := len(dst)
+	dst = strconv.AppendFloat(dst, v, fmtByte, -1, 64)
+	if fmtByte == 'e' {
+		// Match encoding/json floatEncoder: clean up e-09 to e-9.
+		n := len(dst) - start
+		if n >= 4 && dst[len(dst)-4] == 'e' && dst[len(dst)-3] == '-' && dst[len(dst)-2] == '0' {
+			dst[len(dst)-2] = dst[len(dst)-1]
+			dst = dst[:len(dst)-1]
+		}
+	}
+	return dst, nil
+}
+
+// appendTemplateV1StoredDocumentJSON streams a stored TD1D (slotted or
+// unslotted) template-v1 document directly into dst as canonical JSON bytes,
+// avoiding intermediate map[string]any allocations and reflection.
+func appendTemplateV1StoredDocumentJSON(dst []byte, raw []byte, resolver templateV1Resolver) ([]byte, error) {
+	root, err := parseTemplateV1StoredDocument(raw)
+	if err != nil {
+		return nil, err
+	}
+	if root.slotted {
+		return appendTemplateV1SlottedObjectFieldsJSON(dst, root.templateID, root.values, root.wide, resolver)
+	}
+	pos := 0
+	dst, err = appendTemplateV1ObjectFieldsJSON(dst, root.templateID, root.values, &pos, resolver)
+	if err != nil {
+		return nil, err
+	}
+	if pos != len(root.values) {
+		return nil, errors.New("collections: trailing template-v1 object values")
+	}
+	return dst, nil
+}
+
+func appendTemplateV1ObjectFieldsJSON(dst []byte, id uint64, raw []byte, pos *int, resolver templateV1Resolver) ([]byte, error) {
+	if resolver == nil {
+		return nil, errTemplateV1MissingResolver
+	}
+	tpl, err := resolver.lookupTemplateV1(id)
+	if err != nil {
+		return nil, err
+	}
+	dst = append(dst, '{')
+	for i, field := range tpl.fields {
+		if i > 0 {
+			dst = append(dst, ',')
+		}
+		dst = appendJSONQuotedString(dst, field)
+		dst = append(dst, ':')
+		dst, err = appendTemplateV1ValueJSON(dst, raw, pos, resolver)
+		if err != nil {
+			return nil, fmt.Errorf("collections: template-v1 field %q: %w", field, err)
+		}
+	}
+	return append(dst, '}'), nil
+}
+
+func appendTemplateV1SlottedObjectFieldsJSON(dst []byte, id uint64, body []byte, wide bool, resolver templateV1Resolver) ([]byte, error) {
+	if resolver == nil {
+		return nil, errTemplateV1MissingResolver
+	}
+	tpl, err := resolver.lookupTemplateV1(id)
+	if err != nil {
+		return nil, err
+	}
+	table, fieldValues, err := td1sSplitSlottedBody(body, wide, len(tpl.fields))
+	if err != nil {
+		return nil, err
+	}
+	if err := td1sValidateOffsets(table, fieldValues, wide, len(tpl.fields)); err != nil {
+		return nil, err
+	}
+	pos := 0
+	dst = append(dst, '{')
+	for i, field := range tpl.fields {
+		if i > 0 {
+			if pos != td1sReadOffset(table, wide, i-1) {
+				return nil, errors.New("collections: malformed slotted template-v1 offset table")
+			}
+			dst = append(dst, ',')
+		}
+		dst = appendJSONQuotedString(dst, field)
+		dst = append(dst, ':')
+		dst, err = appendTemplateV1ValueJSON(dst, fieldValues, &pos, resolver)
+		if err != nil {
+			return nil, fmt.Errorf("collections: template-v1 field %q: %w", field, err)
+		}
+	}
+	if pos != len(fieldValues) {
+		return nil, errors.New("collections: trailing template-v1 object values")
+	}
+	return append(dst, '}'), nil
+}
+
+func appendTemplateV1ValueJSON(dst []byte, raw []byte, pos *int, resolver templateV1Resolver) ([]byte, error) {
+	if pos == nil || *pos >= len(raw) {
+		return nil, errors.New("collections: malformed template-v1 value")
+	}
+	p := *pos
+	kind := raw[p]
+	p++
+	*pos = p
+	switch kind {
+	case templateV1KindNull:
+		return append(dst, "null"...), nil
+	case templateV1KindFalse:
+		return append(dst, "false"...), nil
+	case templateV1KindTrue:
+		return append(dst, "true"...), nil
+	case templateV1KindFloat64:
+		if len(raw)-p < 8 {
+			return nil, errors.New("collections: malformed template-v1 number")
+		}
+		v := math.Float64frombits(binary.BigEndian.Uint64(raw[p:]))
+		*pos = p + 8
+		return appendTemplateV1Float64JSON(dst, v)
+	case templateV1KindJSONNumber:
+		var n uint64
+		if p < len(raw) && raw[p] < 0x80 {
+			n = uint64(raw[p])
+			p++
+			*pos = p
+		} else {
+			var err error
+			n, err = readTemplateV1Uvarint(raw, pos)
+			if err != nil {
+				return nil, err
+			}
+			p = *pos
+		}
+		if n > uint64(len(raw)-p) {
+			return nil, errors.New("collections: malformed template-v1 JSON number")
+		}
+		valueEnd := p + int(n)
+		numBytes := raw[p:valueEnd]
+		*pos = valueEnd
+		if len(numBytes) == 0 {
+			return nil, errors.New("collections: empty template-v1 JSON number")
+		}
+		if !isValidTemplateV1JSONNumber(numBytes) {
+			return nil, fmt.Errorf("collections: invalid template-v1 JSON number %q", string(numBytes))
+		}
+		return append(dst, numBytes...), nil
+	case templateV1KindString:
+		var n uint64
+		if p < len(raw) && raw[p] < 0x80 {
+			n = uint64(raw[p])
+			p++
+			*pos = p
+		} else {
+			var err error
+			n, err = readTemplateV1Uvarint(raw, pos)
+			if err != nil {
+				return nil, err
+			}
+			p = *pos
+		}
+		if n > uint64(len(raw)-p) {
+			return nil, errors.New("collections: malformed template-v1 string")
+		}
+		valueEnd := p + int(n)
+		strBytes := raw[p:valueEnd]
+		*pos = valueEnd
+		return appendJSONQuotedBytes(dst, strBytes), nil
+	case templateV1KindArray:
+		var count uint64
+		if p < len(raw) && raw[p] < 0x80 {
+			count = uint64(raw[p])
+			p++
+			*pos = p
+		} else {
+			var err error
+			count, err = readTemplateV1Uvarint(raw, pos)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if err := validateTemplateV1ArrayCount(raw, pos, count); err != nil {
+			return nil, err
+		}
+		dst = append(dst, '[')
+		var err error
+		for i := uint64(0); i < count; i++ {
+			if i > 0 {
+				dst = append(dst, ',')
+			}
+			dst, err = appendTemplateV1ValueJSON(dst, raw, pos, resolver)
+			if err != nil {
+				return nil, err
+			}
+		}
+		return append(dst, ']'), nil
+	case templateV1KindObject:
+		var id uint64
+		if p < len(raw) && raw[p] > 0 && raw[p] < 0x80 {
+			id = uint64(raw[p])
+			*pos = p + 1
+		} else {
+			var err error
+			id, err = readTemplateV1TemplateID(raw, pos)
+			if err != nil {
+				return nil, fmt.Errorf("collections: malformed template-v1 object: %w", err)
+			}
+		}
+		return appendTemplateV1ObjectFieldsJSON(dst, id, raw, pos, resolver)
+	case templateV1KindSlottedObject:
+		ref, err := td1sReadStoredSlottedObject(raw, pos)
+		if err != nil {
+			return nil, err
+		}
+		return appendTemplateV1SlottedObjectFieldsJSON(dst, ref.templateID, ref.values, ref.wide, resolver)
+	default:
+		return nil, fmt.Errorf("collections: unknown template-v1 value kind %d", kind)
+	}
+}
+
 func templateV1StoredDocumentJSON(raw []byte, resolver templateV1Resolver) ([]byte, error) {
-	obj, err := templateV1StoredDocumentObject(raw, resolver)
-	if err != nil {
-		return nil, err
-	}
-	out, err := json.Marshal(obj)
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
+	dst := make([]byte, 0, len(raw)*2+32)
+	return appendTemplateV1StoredDocumentJSON(dst, raw, resolver)
 }
 
 func templateV1StoredDocumentObject(raw []byte, resolver templateV1Resolver) (map[string]any, error) {
@@ -1831,11 +2321,12 @@ func appendTemplateV1JSONNumber(dst []byte, n json.Number) ([]byte, error) {
 }
 
 func validateTemplateV1JSONNumber(n json.Number) error {
-	if n.String() == "" {
+	s := n.String()
+	if s == "" {
 		return errors.New("collections: empty template-v1 JSON number")
 	}
-	if _, err := json.Marshal(n); err != nil {
-		return fmt.Errorf("collections: invalid template-v1 JSON number %q: %w", n.String(), err)
+	if !isValidTemplateV1JSONNumber(s) {
+		return fmt.Errorf("collections: invalid template-v1 JSON number %q", s)
 	}
 	return nil
 }

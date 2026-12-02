@@ -4,7 +4,11 @@
 
 - TreeDB is pre-alpha: APIs and disk formats may change without backward
   compatibility; rebuild experimental databases when needed. Update documentation
-  and tests for format changes rather than adding migration scaffolding now.
+  and tests for format changes rather than adding ad-hoc in-place binary
+  migration scaffolding. For portable collection-level migrations across `gomap`
+  versions or document formats (`DocumentFormatJSON` -> `DocumentFormatTemplateV1`),
+  use the supported JSONL export/import API and `treemap` CLI documented in
+  [TreeDB/docs/guides/jsonl-migration.md](TreeDB/docs/guides/jsonl-migration.md).
 - The value log is persistent storage, distinct from the redo WAL; it is not an
   ephemeral journal. Large values may be referenced by long-lived index pointers.
   Never truncate or delete a value-log segment because of age: remove it only

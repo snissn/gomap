@@ -379,6 +379,10 @@ func (r *NativeJSONRead) lookupTemplateV1(id uint64) (*templateV1Template, error
 // All per-call parser/object/output working storage is operation-owned. Returned
 // JSON is an independent caller-owned byte slice before this receipt refunds.
 func (r *NativeJSONRead) templateJSON(document []byte) (out []byte, resultErr error) {
+	return r.templateJSONAppend(nil, document)
+}
+
+func (r *NativeJSONRead) templateJSONAppend(dst, document []byte) (out []byte, resultErr error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.capture == nil || r.closing || r.failure != nil {
@@ -399,9 +403,8 @@ func (r *NativeJSONRead) templateJSON(document []byte) (out []byte, resultErr er
 		charge += n
 		return nil
 	}
-	// Every encoded value consumes a source byte. The original object decoder's
-	// map/key/value cells plus JSON's simultaneous growing buffers are bounded by
-	// one maintained map reserve per source byte; field names are covered below.
+	// Every encoded value consumes a source byte. Keep the bounded admission
+	// envelope intact while streaming directly into dst.
 	amount, err := nativeTemplateMaterializationCharge(uint64(len(document)))
 	if err != nil {
 		lease.Close()
@@ -411,9 +414,12 @@ func (r *NativeJSONRead) templateJSON(document []byte) (out []byte, resultErr er
 		lease.Close()
 		return nil, err
 	}
+	if dst == nil {
+		dst = make([]byte, 0, len(document)*2+32)
+	}
 	wrapped := &nativeCachedTemplateResolver{read: r, admit: admit}
 	defer func() { wrapped = nil; lease.Close() }()
-	return templateV1StoredDocumentJSON(document, wrapped)
+	return appendTemplateV1StoredDocumentJSON(dst, document, wrapped)
 }
 
 // External deterministic TD1D references contain a canonical 32-byte hash,

@@ -929,6 +929,10 @@ var typedStorageLegacyNameAllowlist = []typedStorageLegacyNameAllowlistEntry{
 	{path: "TreeDB/docs/guides/document-ingestion.md", classification: typedStorageLegacyCompatibility, matchingLines: 1, occurrences: 1},
 	// Validated float32 projection scalar/text index tests configure typed-column vector ownership via the retained public schema types.
 	{path: "TreeDB/collections/validated_float32_projection_scalar_index_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 6, occurrences: 7},
+	// JSONL migration API and CLI tests sanitize/preserve typed-storage metadata via the compatibility-retained CollectionOptions field and schema types.
+	{path: "TreeDB/collections/migration_jsonl.go", classification: typedStorageLegacyCompatibility, matchingLines: 9, occurrences: 12},
+	{path: "TreeDB/collections/migration_jsonl_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 4, occurrences: 5},
+	{path: "TreeDB/cmd/treemap/collections_jsonl_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 3, occurrences: 4},
 	{path: "TreeDB/docs/spec/COMPRESSION_TECHNOLOGY_SPEC.md", classification: typedStorageLegacyDeferred, matchingLines: 5, occurrences: 5},
 	{path: "TreeDB/docs/spec/GOMAP_TREEDB_COLUMN_STORE_RFC.md", classification: typedStorageLegacyDeferred, matchingLines: 108, occurrences: 112},
 	{path: "TreeDB/docs/spec/backup-restore.md", classification: typedStorageLegacyDeferred, matchingLines: 1, occurrences: 1},
