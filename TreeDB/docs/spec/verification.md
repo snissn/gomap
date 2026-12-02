@@ -5333,7 +5333,8 @@ public `PrepareQueryReadyColumnGeneration` admission under streaming budgets.
 `collections/TestRunColumnAnalyticalQueryUpdateAndDeleteWithReopen`,
 `collections/TestRunColumnAnalyticalQueryFullPayloadFallback`,
 `collections/TestRunColumnAnalyticalQueryRowFallbackGroupCountDistinctContract`,
-and `collections/TestRunColumnAnalyticalQueryConcurrentWithGenerationReplacement`)
+`collections/TestRunColumnAnalyticalQueryConcurrentWithGenerationReplacement`,
+and `collections/TestRunColumnAnalyticalQueryPrimaryLayoutRowFormatsMatrix`)
 verifies budget-gated default worker selection for
 `PrepareQueryReadyColumnGeneration`, collection-managed
 `EnsureQueryReadyColumnGeneration` caching and cleanup on

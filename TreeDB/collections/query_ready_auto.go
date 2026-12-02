@@ -983,16 +983,16 @@ func (c *Collection) runColumnAnalyticalQueryRowFallback(ctx context.Context, re
 	defer func() { _ = baseProj.Close() }()
 
 	type rowFallbackWorkerAcc struct {
-		rowsScanned   int
-		rowsMatched   int
-		counts        map[string]int
-		distincts     map[string]map[string]struct{}
-		hourCounts    [24]int
-		groupHours    map[columnPhysicalQueryMetadataHourKey]int
-		int64Vals     map[string]int64
-		spans         map[string]columnPhysicalQuerySpan
-		sumSqSecond   int64
-		sumSqHasValue bool
+		rowsScanned int
+		rowsMatched int
+		counts      map[string]int
+		distincts   map[string]map[string]struct{}
+		hourCounts  [24]int
+		groupHours  map[columnPhysicalQueryMetadataHourKey]int
+		int64Vals   map[string]int64
+		spans       map[string]columnPhysicalQuerySpan
+		sumSqSecond int64
+		sumSqCount  int
 	}
 	var accMu sync.Mutex
 	var workerAccs []*rowFallbackWorkerAcc
@@ -1146,7 +1146,7 @@ func (c *Collection) runColumnAnalyticalQueryRowFallback(ctx context.Context, re
 					continue
 				}
 				acc.sumSqSecond += typedColumnInt64AggregateSecondOfDaySquareValue(v)
-				acc.sumSqHasValue = true
+				acc.sumSqCount++
 			}
 		}
 
@@ -1289,15 +1289,13 @@ func (c *Collection) runColumnAnalyticalQueryRowFallback(ctx context.Context, re
 		groups = shapeRowFallbackInt64Groups(mergedVals, req)
 	case ColumnPhysicalQuerySumSecondOfDaySquare:
 		var sum int64
-		hasValue := false
+		var count int
 		for _, a := range workerAccs {
-			if a.sumSqHasValue {
-				sum += a.sumSqSecond
-				hasValue = true
-			}
+			sum += a.sumSqSecond
+			count += a.sumSqCount
 		}
-		if hasValue {
-			groups = []ColumnPhysicalQueryGroup{{Key: columnPhysicalQuerySumSecondOfDaySquareKey(req.ValueColumn), Int64: sum}}
+		if count > 0 {
+			groups = []ColumnPhysicalQueryGroup{{Key: columnPhysicalQuerySumSecondOfDaySquareKey(req.ValueColumn), Count: count, Int64: sum}}
 		}
 	}
 

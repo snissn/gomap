@@ -3,12 +3,14 @@ package collections
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"runtime"
 	"sync"
 	"testing"
 
 	backenddb "github.com/snissn/gomap/TreeDB/db"
 	"github.com/snissn/gomap/TreeDB/internal/typedcolumn"
+	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 func queryReadyAutoAllSixCases() []struct {
@@ -498,5 +500,176 @@ func TestRunColumnAnalyticalQueryConcurrentWithGenerationReplacement(t *testing.
 	case err := <-errCh:
 		t.Fatalf("concurrent RunColumnAnalyticalQuery failed during generation replacement: %v", err)
 	default:
+	}
+}
+
+func encodeQueryReadyAutoEventForFormat(t *testing.T, format DocumentFormat, ev columnPhysicalJSONBenchParityEventP0) []byte {
+	t.Helper()
+	switch format {
+	case DocumentFormatTemplateV1:
+		enc, err := EncodeTemplateV1DocumentJSON(typedColumnEventDocument1953(ev))
+		if err != nil {
+			t.Fatalf("EncodeTemplateV1DocumentJSON: %v", err)
+		}
+		return enc
+	case DocumentFormatBSON:
+	default:
+		return typedColumnEventDocument1953(ev)
+	}
+	raw, err := bson.Marshal(bson.D{
+		{Key: "time_us", Value: ev.TimeUS},
+		{Key: "kind", Value: ev.Kind},
+		{Key: "operation", Value: ev.Operation},
+		{Key: "collection", Value: ev.Collection},
+		{Key: "did", Value: ev.Did},
+	})
+	if err != nil {
+		t.Fatalf("bson.Marshal: %v", err)
+	}
+	return raw
+}
+
+func assertQueryReadyAutoParityVsRowScan(t *testing.T, col *Collection) {
+	t.Helper()
+	for _, tc := range queryReadyAutoAllSixCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := col.RunColumnAnalyticalQuery(context.Background(), tc.req)
+			if err != nil {
+				t.Fatalf("RunColumnAnalyticalQuery(%s): %v", tc.name, err)
+			}
+			want, err := col.runColumnAnalyticalQueryRowFallback(context.Background(), tc.req)
+			if err != nil {
+				t.Fatalf("runColumnAnalyticalQueryRowFallback(%s): %v", tc.name, err)
+			}
+			if !reflect.DeepEqual(got.Groups, want.Groups) {
+				t.Fatalf("%s groups mismatch:\n got=%+v\nwant=%+v", tc.name, got.Groups, want.Groups)
+			}
+		})
+	}
+}
+
+func TestRunColumnAnalyticalQueryPrimaryLayoutRowFormatsMatrix(t *testing.T) {
+	if !typedcolumn.QueryReadyGenerationFileOpenSupported() {
+		t.Skip("query-ready generation file open requires read-only mmap support")
+	}
+	events := columnPhysicalJSONBenchParityEventsP0()
+	mid := len(events) / 2
+	cols := []ColumnStoreColumn{
+		{Name: "time_us", Path: "time_us", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+		{Name: "kind", Path: "kind", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart},
+		{Name: "operation", Path: "operation", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart},
+		{Name: "collection", Path: "collection", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart},
+		{Name: "did", Path: "did", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart},
+	}
+
+	for _, tc := range []struct {
+		name   string
+		format DocumentFormat
+	}{
+		{name: "json", format: DocumentFormatJSON},
+		{name: "template-v1", format: DocumentFormatTemplateV1},
+		{name: "bson", format: DocumentFormatBSON},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := backenddb.SaveFormatConfig(dir, backenddb.FormatConfig{RequiredFeatures: []string{backenddb.RequiredFeatureCommandWALV1}}); err != nil {
+				t.Fatalf("SaveFormatConfig: %v", err)
+			}
+			d, err := backenddb.Open(backenddb.Options{Dir: dir, DisableBackgroundPrune: true})
+			if err != nil {
+				t.Fatalf("Open DB: %v", err)
+			}
+			mgr := NewCollectionManager(d)
+			if _, err := mgr.CreateCollection(&CollectionMeta{
+				Name: "events",
+				Options: CollectionOptions{
+					DocumentFormat: tc.format,
+					PrimaryLayout:  PrimaryLayoutRow,
+					ColumnSidecars: &ProjectedColumnSidecarsConfig{
+						Columns:        cols,
+						ProfileSupport: ColumnStoreProfileDurableOnly,
+					},
+				},
+			}); err != nil {
+				_ = mgr.Close()
+				_ = d.Close()
+				t.Fatalf("CreateCollection(%s): %v", tc.name, err)
+			}
+			col, err := mgr.OpenCollection("events")
+			if err != nil {
+				_ = mgr.Close()
+				_ = d.Close()
+				t.Fatalf("OpenCollection(%s): %v", tc.name, err)
+			}
+
+			insertSlice := func(batch []columnPhysicalJSONBenchParityEventP0) {
+				ids := make([][]byte, len(batch))
+				docs := make([][]byte, len(batch))
+				for i, ev := range batch {
+					ids[i] = []byte(ev.ID)
+					docs[i] = encodeQueryReadyAutoEventForFormat(t, tc.format, ev)
+				}
+				if _, err := col.InsertBatch(ids, docs); err != nil {
+					t.Fatalf("InsertBatch(%s): %v", tc.name, err)
+				}
+			}
+
+			// 1. InsertBatch -> RunColumnAnalyticalQuery
+			insertSlice(events[:mid])
+			insertSlice(events[mid:])
+			t.Run("insert_only", func(t *testing.T) {
+				assertQueryReadyAutoParityVsRowScan(t, col)
+			})
+
+			// 2. Update + Delete -> post-mutation InsertBatch -> RunColumnAnalyticalQuery
+			updated := events[0]
+			updated.TimeUS += 7_200_000_000
+			updated.Collection = "app.bsky.feed.repost"
+			updated.Did = "did:updated:matrix"
+			updatedDoc := encodeQueryReadyAutoEventForFormat(t, tc.format, updated)
+			matched, modified, err := col.Update([]byte(updated.ID), func([]byte) ([]byte, bool, error) {
+				return updatedDoc, true, nil
+			})
+			if err != nil || !matched || !modified {
+				t.Fatalf("Update(%s) matched=%t modified=%t err=%v", tc.name, matched, modified, err)
+			}
+			if err := col.Delete([]byte(events[1].ID)); err != nil {
+				t.Fatalf("Delete(%s) err=%v", tc.name, err)
+			}
+			postMut := []columnPhysicalJSONBenchParityEventP0{{
+				ID:         "post-mut-01",
+				TimeUS:     1_700_003_600_000_000,
+				Kind:       "commit",
+				Operation:  "create",
+				Collection: "app.bsky.feed.post",
+				Did:        "did:postmut:01",
+			}}
+			insertSlice(postMut)
+			t.Run("post_mutation_insert", func(t *testing.T) {
+				assertQueryReadyAutoParityVsRowScan(t, col)
+			})
+
+			// 3. Close & reopen DB -> RunColumnAnalyticalQuery
+			if err := mgr.Close(); err != nil {
+				t.Fatalf("mgr.Close(%s): %v", tc.name, err)
+			}
+			if err := d.Close(); err != nil {
+				t.Fatalf("d.Close(%s): %v", tc.name, err)
+			}
+			reopenedDB, err := backenddb.Open(backenddb.Options{Dir: dir, DisableBackgroundPrune: true})
+			if err != nil {
+				t.Fatalf("reopen DB(%s): %v", tc.name, err)
+			}
+			defer func() { _ = reopenedDB.Close() }()
+			reopenedMgr := NewCollectionManager(reopenedDB)
+			defer func() { _ = reopenedMgr.Close() }()
+			reopenedCol, err := reopenedMgr.OpenCollection("events")
+			if err != nil {
+				t.Fatalf("reopen collection(%s): %v", tc.name, err)
+			}
+			t.Run("reopened", func(t *testing.T) {
+				assertQueryReadyAutoParityVsRowScan(t, reopenedCol)
+			})
+		})
 	}
 }
