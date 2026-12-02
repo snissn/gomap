@@ -525,6 +525,16 @@ func visitLegacySecondaryIndexRangeWithSnapshotLocked(
 		bValid := bufferedIt != nil && bufferedIt.Valid()
 		pValid := persistedIt != nil && persistedIt.Valid()
 		if !bValid && !pValid {
+			if bufferedIt != nil {
+				if err := bufferedIt.Error(); err != nil {
+					return err
+				}
+			}
+			if persistedIt != nil {
+				if err := persistedIt.Error(); err != nil {
+					return err
+				}
+			}
 			return nil
 		}
 		var chosenKey []byte

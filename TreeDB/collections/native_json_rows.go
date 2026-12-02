@@ -441,6 +441,19 @@ func nativeJSONDocumentEncodedCapacity(document []byte, meta CollectionMeta) (in
 			return 0, err
 		}
 		if !scalar && (index.MultiKey || allowArrays) {
+			// For compound multikey indexes, each array element combines with the
+			// fixed components, multiplying the fixed-component encoded footprint
+			// by the upper bound on array elements.
+			if len(index.Components) > 1 {
+				elemBound := max(1, numericBytes)
+				if normalizedDocumentFormat(meta.Options.DocumentFormat) == DocumentFormatBSON {
+					elemBound = max(elemBound, len(document)/2+1)
+				}
+				if capacity > limit/elemBound {
+					return 0, memtable.ErrCOWCapacity
+				}
+				capacity *= elemBound
+			}
 			if len(document) > (limit-capacity)/16 {
 				return 0, memtable.ErrCOWCapacity
 			}

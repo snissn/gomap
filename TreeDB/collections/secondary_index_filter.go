@@ -698,16 +698,63 @@ func (f *compiledPartialFilter) matchesBSON(raw bson.Raw) (bool, error) {
 	return true, nil
 }
 
+func templateV1ExtractPathValues(root templateV1ObjectRef, path []string, resolver templateV1Resolver) ([]any, bool, error) {
+	if len(path) == 0 {
+		return nil, false, nil
+	}
+	rawVal, found, err := templateV1ObjectFieldValue(root, path[0], resolver)
+	if err != nil || !found || len(rawVal) == 0 {
+		return nil, false, err
+	}
+	pos := 0
+	val, err := decodeTemplateV1Value(rawVal, &pos, resolver)
+	if err != nil {
+		return nil, false, err
+	}
+	vals, anyFound := extractPartialValuesFromAny(val, path[1:])
+	return vals, anyFound, nil
+}
+
+func extractPartialValuesFromAny(cur any, rest []string) ([]any, bool) {
+	if len(rest) == 0 {
+		if arr, ok := cur.([]any); ok {
+			return arr, true
+		}
+		return []any{cur}, true
+	}
+	switch node := cur.(type) {
+	case map[string]any:
+		next, ok := node[rest[0]]
+		if !ok {
+			return nil, false
+		}
+		return extractPartialValuesFromAny(next, rest[1:])
+	case []any:
+		var out []any
+		anyFound := false
+		for _, elem := range node {
+			sub, ok := extractPartialValuesFromAny(elem, rest)
+			if ok {
+				anyFound = true
+				out = append(out, sub...)
+			}
+		}
+		return out, anyFound
+	default:
+		return nil, false
+	}
+}
+
 func (f *compiledPartialFilter) matchesTemplateV1(root templateV1ObjectRef, resolver templateV1Resolver) (bool, error) {
 	if f == nil {
 		return true, nil
 	}
 	for _, cond := range f.conditions {
-		rawVal, found, err := templateV1ExtractPathValue(root, cond.path, resolver)
+		vals, found, err := templateV1ExtractPathValues(root, cond.path, resolver)
 		if err != nil {
 			return false, err
 		}
-		if !found || len(rawVal) == 0 {
+		if !found {
 			if !cond.matchesScalar(partialScalarValue{kind: partialScalarMissing}, false) {
 				return false, nil
 			}
@@ -719,52 +766,71 @@ func (f *compiledPartialFilter) matchesTemplateV1(root templateV1ObjectRef, reso
 			}
 			continue
 		}
-		pos := 0
-		val, err := decodeTemplateV1Value(rawVal, &pos, resolver)
-		if err != nil {
-			return false, err
-		}
-		if arr, ok := val.([]any); ok {
-			matched := false
-			for _, elem := range arr {
-				if sv, ok := toPartialScalar(elem); ok && cond.matchesScalar(sv, true) {
+		matched := false
+		for _, elem := range vals {
+			sv, ok := toPartialScalar(elem)
+			if !ok {
+				if cond.op == IndexPartialOpNe {
 					matched = true
 					break
 				}
-			}
-			if !matched {
-				return false, nil
-			}
-			continue
-		}
-		sv, ok := toPartialScalar(val)
-		if !ok {
-			if cond.op == IndexPartialOpNe {
 				continue
 			}
-			return false, nil
+			if cond.matchesScalar(sv, true) {
+				matched = true
+				break
+			}
 		}
-		if !cond.matchesScalar(sv, true) {
+		if !matched {
 			return false, nil
 		}
 	}
 	return true, nil
 }
 
-func (f *compiledPartialFilter) matchesProjectedSlots(slots []ProjectedScalar, fieldToSlot map[string]int) bool {
+func (f *compiledPartialFilter) matchesDocumentBytes(raw []byte, format DocumentFormat, resolver templateV1Resolver) (bool, error) {
 	if f == nil {
-		return true
+		return true, nil
+	}
+	switch normalizedDocumentFormat(format) {
+	case DocumentFormatBSON:
+		return f.matchesBSON(bson.Raw(raw))
+	case DocumentFormatTemplateV1:
+		root, err := parseTemplateV1StoredDocument(raw)
+		if err != nil {
+			return false, err
+		}
+		return f.matchesTemplateV1(root, resolver)
+	default:
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.UseNumber()
+		var obj map[string]any
+		if err := dec.Decode(&obj); err != nil {
+			return false, err
+		}
+		return f.matchesJSONObject(obj), nil
+	}
+}
+
+func (f *compiledPartialFilter) matchesProjectedSlots(slots []ProjectedScalar, fieldToSlot map[string]int) (matched bool, needsFallback bool) {
+	if f == nil {
+		return true, false
 	}
 	for _, cond := range f.conditions {
 		slotIdx, ok := fieldToSlot[cond.field]
 		if !ok || slotIdx < 0 || slotIdx >= len(slots) {
-			return false
+			return false, false
 		}
 		ps := slots[slotIdx]
+		if ps.Kind == ProjectedScalarOther {
+			// Field is an array or nested object; fall back to full document evaluation
+			// so array elements and dotted array paths match accurately.
+			return false, true
+		}
 		present := ps.Kind != ProjectedScalarMissing
 		if cond.op == IndexPartialOpExists {
 			if present != cond.value.b {
-				return false
+				return false, false
 			}
 			continue
 		}
@@ -773,11 +839,11 @@ func (f *compiledPartialFilter) matchesProjectedSlots(slots []ProjectedScalar, f
 			if cond.op == IndexPartialOpNe {
 				continue
 			}
-			return false
+			return false, false
 		}
 		if !cond.matchesScalar(sv, present) {
-			return false
+			return false, false
 		}
 	}
-	return true
+	return true, false
 }

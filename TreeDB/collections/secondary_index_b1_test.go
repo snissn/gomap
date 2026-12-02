@@ -1600,3 +1600,163 @@ func TestCoveringIndexQueryPreservesObjectIDAndDecimal128(t *testing.T) {
 		t.Fatalf("expected MIN < MAX for Decimal128, got cmp=%d ok=%v min=%q max=%q", cmp, ok, decMin.Scalar.Decimal, decMax.Scalar.Decimal)
 	}
 }
+
+func TestPartialAndTTLIndexesSurviveWALReplayWithoutCheckpoint(t *testing.T) {
+	dir := t.TempDir()
+	expireSec := int64(60)
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+
+	pf := &IndexPartialFilter{
+		Conditions: []IndexPartialCondition{
+			{Field: "active", Op: IndexPartialOpEq, Value: true},
+		},
+	}
+
+	db, err := backenddb.Open(backenddb.Options{Dir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr := NewCollectionManager(db)
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name: "wal_replay_b1",
+		Indexes: []IndexDefinition{
+			{Name: "ttl_ts", Field: "ts", ValueType: IndexValueBSONOrderedV2, ExpireAfterSeconds: &expireSec},
+			{Name: "partial_tag", Field: "tag", ValueType: IndexValueString, PartialFilter: pf},
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("wal_replay_b1")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Insert expired (with fractional unix seconds) + fresh docs WITHOUT Checkpoint().
+	expiredFrac := float64(now.Add(-60*time.Second).Unix()) - 0.5
+	freshFrac := float64(now.Add(-10*time.Second).Unix()) + 0.25
+	if _, err := col.InsertBatch(
+		[][]byte{[]byte("e1"), []byte("f1"), []byte("f2")},
+		[][]byte{
+			b1MarshalDoc(t, DocumentFormatJSON, map[string]any{"_id": "e1", "ts": expiredFrac, "active": true, "tag": "t1"}),
+			b1MarshalDoc(t, DocumentFormatJSON, map[string]any{"_id": "f1", "ts": freshFrac, "active": true, "tag": "t1"}),
+			b1MarshalDoc(t, DocumentFormatJSON, map[string]any{"_id": "f2", "ts": freshFrac, "active": false, "tag": "t1"}),
+		},
+	); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+
+	// Purge expired e1 (also without Checkpoint).
+	st, err := col.PurgeExpiredTTL(context.Background(), now, 0)
+	if err != nil || st.DocsDeleted != 1 {
+		t.Fatalf("PurgeExpiredTTL st=%+v err=%v want 1", st, err)
+	}
+
+	// Close without Checkpoint() and reopen to exercise WAL replay.
+	if err := mgr.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	db, err = backenddb.Open(backenddb.Options{Dir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	mgr = NewCollectionManager(db)
+	defer func() { _ = mgr.Close() }()
+	col, err = mgr.OpenCollection("wal_replay_b1")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// e1 must remain deleted after WAL replay; partial_tag="t1" must contain ONLY f1.
+	if doc, err := col.Get([]byte("e1")); err != nil || doc != nil {
+		t.Fatalf("expired e1 reappeared after WAL replay: doc=%q err=%v", doc, err)
+	}
+	ids, err := col.FindByIndex("partial_tag", "t1")
+	if err != nil {
+		t.Fatalf("FindByIndex after WAL replay: %v", err)
+	}
+	if got := b1IDsToStrings(ids); !stringsSliceEqual(got, []string{"f1"}) {
+		t.Fatalf("partial_tag after WAL replay=%v want [f1]", got)
+	}
+}
+
+func TestCoveringLegacyDoubleAndLargeTTLNoOverflowAndArrayResidual(t *testing.T) {
+	// Huge TTL (> 292 years, which would overflow time.Duration) must NOT expire fresh docs.
+	hugeTTL := int64(1 << 40)
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+
+	db, err := backenddb.Open(backenddb.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	mgr := NewCollectionManager(db)
+	defer func() { _ = mgr.Close() }()
+
+	_, err = mgr.CreateCollection(&CollectionMeta{
+		Name: "edge_cases",
+		Indexes: []IndexDefinition{
+			{Name: "by_price", Field: "price", ValueType: IndexValueDouble},
+			{Name: "huge_ttl", Field: "ts", ValueType: IndexValueInt64, ExpireAfterSeconds: &hugeTTL},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("edge_cases")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := col.InsertBatch(
+		[][]byte{[]byte("p1"), []byte("p2")},
+		[][]byte{
+			b1MarshalDoc(t, DocumentFormatJSON, map[string]any{"_id": "p1", "price": 12.5, "ts": now.Unix(), "tags": []string{"sale", "vip"}}),
+			b1MarshalDoc(t, DocumentFormatJSON, map[string]any{"_id": "p2", "price": 99.75, "ts": now.Unix(), "tags": []string{"regular"}}),
+		},
+	); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+
+	// Huge TTL must delete 0 docs (no negative wraparound!).
+	st, err := col.PurgeExpiredTTL(context.Background(), now, 0)
+	if err != nil || st.DocsDeleted != 0 {
+		t.Fatalf("huge TTL purged %d docs (err=%v), want 0", st.DocsDeleted, err)
+	}
+
+	// Legacy IndexValueDouble covering MIN/MAX must decode tag+8B payload accurately.
+	minRes, err := col.RunCoveringIndexQuery(context.Background(), CoveringIndexQueryRequest{
+		IndexName: "by_price",
+		Kind:      CoveringIndexQueryMin,
+	})
+	maxRes, err := col.RunCoveringIndexQuery(context.Background(), CoveringIndexQueryRequest{
+		IndexName: "by_price",
+		Kind:      CoveringIndexQueryMax,
+	})
+	if err != nil || !minRes.HasScalar || minRes.Scalar.Float64 != 12.5 || !maxRes.HasScalar || maxRes.Scalar.Float64 != 99.75 {
+		t.Fatalf("legacy double covering MIN=%+v MAX=%+v err=%v want 12.5/99.75", minRes, maxRes, err)
+	}
+
+	// Array residual filter in QueryRowsWithIndexes must match array element "vip".
+	qRes, err := col.QueryRowsWithIndexes(context.Background(), IndexedRowQueryRequest{
+		Predicates: []IndexedScalarPredicate{{
+			IndexName: "by_price",
+			Op:        IndexedPredicateRange,
+			Lower:     IndexRangeBound{Value: 0.0, Inclusive: true},
+			Upper:     IndexRangeBound{Unbounded: true},
+		}},
+		ProjectFields: []string{"price"},
+		ResidualFilter: &IndexPartialFilter{
+			Conditions: []IndexPartialCondition{
+				{Field: "tags", Op: IndexPartialOpEq, Value: "vip"},
+			},
+		},
+	})
+	if err != nil || len(qRes.Rows) != 1 || string(qRes.Rows[0].ID) != "p1" {
+		t.Fatalf("array residual filter got rows=%+v err=%v want [p1]", qRes.Rows, err)
+	}
+}

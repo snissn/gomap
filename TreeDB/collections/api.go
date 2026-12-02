@@ -438,7 +438,7 @@ type CollectionManager struct {
 	collections                             map[*Collection]struct{}
 	ttlMu                                   sync.Mutex
 	ttlStop                                 chan struct{}
-	ttlWG                                   sync.WaitGroup
+	ttlDone                                 chan struct{}
 	ttlRunning                              bool
 }
 
@@ -478,6 +478,7 @@ type Collection struct {
 	lastDocumentScanStats        *CollectionDocumentScanStats
 	vectorIndexLoadMu            sync.Mutex
 	testPurgeTTLBeforeDeleteHook atomic.Pointer[func()]
+	ttlDeleteMu                  sync.Mutex
 	vectorIndexMutationMu        sync.Mutex
 	vectorIndexesMu              sync.RWMutex
 	vectorIndexes                map[string]*columnGraphPartitionLiveCarrier

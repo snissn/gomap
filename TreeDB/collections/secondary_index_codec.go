@@ -305,7 +305,7 @@ func appendAnyIndexKeyComponentV2(dst []byte, value any, found bool) ([]byte, []
 	case float64:
 		return appendFloat64IndexKeyComponentV2(dst, v)
 	case json.Number:
-		if i, err := v.Int64(); err == nil {
+		if i, ok := parseCanonicalDecimalInt64(v.String()); ok {
 			return appendInt64IndexKeyComponentV2(dst, i)
 		}
 		f, err := v.Float64()
@@ -706,18 +706,32 @@ func decodeLegacyIndexKeyComponent(valueType IndexValueType, key []byte) (Coveri
 		v := int64(raw ^ (uint64(1) << 63))
 		return CoveringIndexValue{Kind: ProjectedScalarInt64, Int64: v}, 8, nil
 	case IndexValueDouble:
-		if len(key) < 8 {
+		if len(key) < 1 {
 			return CoveringIndexValue{}, 0, errors.New("collections: malformed double index key")
 		}
-		ordered := binary.BigEndian.Uint64(key[:8])
-		var bits uint64
-		if ordered&(uint64(1)<<63) != 0 {
-			bits = ordered ^ (uint64(1) << 63)
-		} else {
-			bits = ^ordered
+		switch key[0] {
+		case 0x00:
+			return CoveringIndexValue{Kind: ProjectedScalarFloat64, Float64: math.NaN()}, 1, nil
+		case 0x01:
+			return CoveringIndexValue{Kind: ProjectedScalarFloat64, Float64: math.Inf(-1)}, 1, nil
+		case 0x03:
+			return CoveringIndexValue{Kind: ProjectedScalarFloat64, Float64: math.Inf(1)}, 1, nil
+		case 0x02:
+			if len(key) < 9 {
+				return CoveringIndexValue{}, 0, errors.New("collections: malformed double index key")
+			}
+			ordered := binary.BigEndian.Uint64(key[1:9])
+			var bits uint64
+			if ordered&(uint64(1)<<63) != 0 {
+				bits = ordered ^ (uint64(1) << 63)
+			} else {
+				bits = ^ordered
+			}
+			f := math.Float64frombits(bits)
+			return CoveringIndexValue{Kind: ProjectedScalarFloat64, Float64: f}, 9, nil
+		default:
+			return CoveringIndexValue{}, 0, fmt.Errorf("collections: malformed double index key tag 0x%02x", key[0])
 		}
-		f := math.Float64frombits(bits)
-		return CoveringIndexValue{Kind: ProjectedScalarFloat64, Float64: f}, 8, nil
 	default:
 		return CoveringIndexValue{}, 0, fmt.Errorf("collections: unsupported index value type %q", valueType)
 	}

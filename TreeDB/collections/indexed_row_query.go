@@ -612,6 +612,9 @@ func (c *Collection) queryLegacyRowsWithIndexesOnce(
 		domain.mu.RLock()
 		domainLocked = true
 		defer unlockDomain()
+		if domain.count != 0 {
+			return res, ErrConcurrentMutation
+		}
 	}
 	snap := c.db.AcquireSnapshot()
 	if snap == nil {
@@ -760,8 +763,26 @@ func projectResolvedPrimaryDocs(
 			if _, err := projector.Extract(doc.rawDoc, slots); err != nil {
 				return res, err
 			}
-			if compiledResidual != nil && !compiledResidual.matchesProjectedSlots(slots, fieldToSlot) {
-				continue
+			if compiledResidual != nil {
+				matched, needsFallback := compiledResidual.matchesProjectedSlots(slots, fieldToSlot)
+				if needsFallback {
+					var resolver templateV1Resolver
+					if projector.shared != nil {
+						if projector.shared.nativeRead != nil {
+							resolver = projector.shared.nativeRead.templateResolver(func(uint64) error { return nil })
+						} else {
+							resolver = projector.shared.templateResolver
+						}
+					}
+					var err error
+					matched, err = compiledResidual.matchesDocumentBytes(doc.rawDoc, projector.format, resolver)
+					if err != nil {
+						return res, err
+					}
+				}
+				if !matched {
+					continue
+				}
 			}
 		}
 		rowVals := make([]ProjectedScalar, len(outSlots))

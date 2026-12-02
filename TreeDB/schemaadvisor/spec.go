@@ -377,6 +377,7 @@ func ValidateSchema(spec SchemaSpec) []ValidationIssue {
 }
 
 func indexKeySignature(def collections.IndexDefinition) string {
+	var base string
 	if len(def.Components) > 0 {
 		parts := make([]string, len(def.Components))
 		for i, c := range def.Components {
@@ -386,13 +387,29 @@ func indexKeySignature(def collections.IndexDefinition) string {
 			}
 			parts[i] = fmt.Sprintf("%s:%s", c.Field, dir)
 		}
-		return "compound(" + strings.Join(parts, ",") + ")"
+		mk := ""
+		if def.MultiKey {
+			mk = ",multikey"
+		}
+		base = "compound(" + strings.Join(parts, ",") + mk + ")"
+	} else {
+		mk := ""
+		if def.MultiKey {
+			mk = ",multikey"
+		}
+		base = fmt.Sprintf("single(%s:%s%s)", def.Field, def.ValueType, mk)
 	}
-	mk := ""
-	if def.MultiKey {
-		mk = ",multikey"
+	if def.Sparse {
+		base += ",sparse"
 	}
-	return fmt.Sprintf("single(%s:%s%s)", def.Field, def.ValueType, mk)
+	if def.ExpireAfterSeconds != nil {
+		base += fmt.Sprintf(",ttl=%d", *def.ExpireAfterSeconds)
+	}
+	if def.PartialFilter != nil {
+		rawPF, _ := json.Marshal(def.PartialFilter)
+		base += ",partial=" + string(rawPF)
+	}
+	return base
 }
 
 // CloneSchema returns a deep copy of spec.

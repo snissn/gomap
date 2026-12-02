@@ -115,7 +115,7 @@ func (c *Collection) PurgeExpiredTTL(ctx context.Context, now time.Time, maxDele
 			return stats, err
 		}
 		stats.IndexesScanned++
-		cutoff := now.Add(-time.Duration(*idx.ExpireAfterSeconds) * time.Second)
+		cutoff := ttlCutoffTime(now, *idx.ExpireAfterSeconds)
 		ranges, err := ttlIndexScanRanges(idx, cutoff)
 		if err != nil {
 			return stats, err
@@ -273,6 +273,8 @@ func (c *Collection) deleteLegacyVerifiedExpiredTTL(ctx context.Context, candida
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
+	c.ttlDeleteMu.Lock()
+	defer c.ttlDeleteMu.Unlock()
 	if err := c.flushBufferedWrites(); err != nil {
 		return 0, err
 	}
@@ -357,7 +359,7 @@ func isDocumentTTLExpired(
 		return false, err
 	}
 	for i, idx := range ttlIndexes {
-		cutoff := now.Add(-time.Duration(*idx.ExpireAfterSeconds) * time.Second)
+		cutoff := ttlCutoffTime(now, *idx.ExpireAfterSeconds)
 		for _, encodedComp := range state.valuesAt(i) {
 			var val CoveringIndexValue
 			if idx.ValueType == IndexValueBSONOrderedV2 {
@@ -417,13 +419,19 @@ func ttlIndexScanRanges(idx IndexDefinition, cutoff time.Time) ([]rawKeyRange, e
 		return []rawKeyRange{{start: nil, end: nil}}, nil
 	case IndexValueBSONOrderedV2:
 		var out []rawKeyRange
-		// 1. Numeric unix seconds [0..cutoff.Unix()] and unix millis [1e11..cutoff.UnixMilli()].
+		// 1. Numeric unix seconds [0..cutoff.Unix()+1) (capturing fractional seconds
+		//    up to cutoff; exact <= cutoff is verified by ParseTTLTimestamp) and
+		//    unix millis [1e11..cutoff.UnixMilli()].
 		numStart := []byte{bsonIndexKeyComponentV2AscendingMarker, bsonIndexKeyTagNumberV2}
-		secEnd, err := encodeAnyIndexComponentInDirectionV2(cutoff.Unix(), IndexDirectionAscending)
+		secBound := cutoff.Unix()
+		if secBound < math.MaxInt64 {
+			secBound++
+		}
+		secEnd, err := encodeAnyIndexComponentInDirectionV2(secBound, IndexDirectionAscending)
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, rawKeyRange{start: numStart, end: prefixEnd(secEnd)})
+		out = append(out, rawKeyRange{start: numStart, end: secEnd})
 		if cutoff.UnixMilli() >= ttlUnixMillisThreshold {
 			msStart, err := encodeAnyIndexComponentInDirectionV2(ttlUnixMillisThreshold, IndexDirectionAscending)
 			if err != nil {
@@ -464,6 +472,23 @@ func ttlIndexScanRanges(idx IndexDefinition, cutoff time.Time) ([]rawKeyRange, e
 	}
 }
 
+// ttlCutoffTime computes (now - expireAfterSeconds) without overflowing time.Duration.
+func ttlCutoffTime(now time.Time, expireAfterSeconds int64) time.Time {
+	const maxDurSeconds = int64(math.MaxInt64 / int64(time.Second))
+	if expireAfterSeconds <= 0 {
+		return now.UTC()
+	}
+	if expireAfterSeconds < maxDurSeconds {
+		return now.Add(-time.Duration(expireAfterSeconds) * time.Second).UTC()
+	}
+	nowSec := now.Unix()
+	// Clamp on int64 subtraction underflow.
+	if nowSec < math.MinInt64+expireAfterSeconds {
+		return time.Unix(math.MinInt64/2, 0).UTC()
+	}
+	return time.Unix(nowSec-expireAfterSeconds, int64(now.Nanosecond())).UTC()
+}
+
 // StartTTLSweeper starts a background goroutine on CollectionManager that
 // periodically calls PurgeExpiredTTL on all collections declaring a TTL index.
 // Calling StartTTLSweeper while a sweeper is already running replaces the
@@ -478,33 +503,39 @@ func (m *CollectionManager) StartTTLSweeper(interval time.Duration) error {
 	if interval <= 0 {
 		return errors.New("collections: TTL sweeper interval must be positive")
 	}
-	m.StopTTLSweeper()
-
-	m.ttlMu.Lock()
-	if m.isClosing() {
-		m.ttlMu.Unlock()
-		return errors.New("collections: manager is closed")
-	}
-	stopCh := make(chan struct{})
-	m.ttlStop = stopCh
-	m.ttlRunning = true
-	m.ttlWG.Add(1)
-	m.ttlMu.Unlock()
-
-	go func() {
-		defer m.ttlWG.Done()
-		ticker := time.NewTicker(interval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-stopCh:
-				return
-			case now := <-ticker.C:
-				m.runTTLSweepOnce(stopCh, now.UTC())
-			}
+	for {
+		m.StopTTLSweeper()
+		m.ttlMu.Lock()
+		if m.isClosing() {
+			m.ttlMu.Unlock()
+			return errors.New("collections: manager is closed")
 		}
-	}()
-	return nil
+		if m.ttlRunning {
+			m.ttlMu.Unlock()
+			continue
+		}
+		stopCh := make(chan struct{})
+		doneCh := make(chan struct{})
+		m.ttlStop = stopCh
+		m.ttlDone = doneCh
+		m.ttlRunning = true
+		m.ttlMu.Unlock()
+
+		go func() {
+			defer close(doneCh)
+			ticker := time.NewTicker(interval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-stopCh:
+					return
+				case now := <-ticker.C:
+					m.runTTLSweepOnce(stopCh, now.UTC())
+				}
+			}
+		}()
+		return nil
+	}
 }
 
 // StopTTLSweeper stops any running background TTL sweeper goroutine and waits
@@ -519,11 +550,13 @@ func (m *CollectionManager) StopTTLSweeper() {
 		return
 	}
 	stopCh := m.ttlStop
+	doneCh := m.ttlDone
 	m.ttlStop = nil
+	m.ttlDone = nil
 	m.ttlRunning = false
 	close(stopCh)
 	m.ttlMu.Unlock()
-	m.ttlWG.Wait()
+	<-doneCh
 }
 
 func (m *CollectionManager) runTTLSweepOnce(stopCh <-chan struct{}, now time.Time) {
