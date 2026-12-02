@@ -566,10 +566,12 @@ func (c *Collection) prepRowPrepareInsertBatchOwned(meta CollectionMeta, ids, do
 	if err := prepRowValidateInputBounds(ids, documents, maxOwnedBytes); err != nil {
 		return nil, err
 	}
+	format := normalizedDocumentFormat(meta.Options.DocumentFormat)
 	inputBytes := preparedInsertInputBytes(ids, documents)
 	batchHeaderCredit := saturatingAddNonNegativeInt64(inputBytes, int64(len(ids))*int64(unsafe.Sizeof(noIndexBatchEntry{}))+preparedInsertSchemaCopyReserveBytes)
-	if batchHeaderCredit >= maxOwnedBytes {
-		return nil, fmt.Errorf("%w: batch header credit %d exceeds limit %d", ErrPreparedInsertResourceLimit, batchHeaderCredit, maxOwnedBytes)
+	minCommitBudget := prepRowCommitReserveBytes(inputBytes, len(ids), format == DocumentFormatTemplateV1)
+	if batchHeaderCredit >= maxOwnedBytes || minCommitBudget.total > maxOwnedBytes-batchHeaderCredit {
+		return nil, fmt.Errorf("%w: batch header credit %d plus commit reserve %d exceed limit %d", ErrPreparedInsertResourceLimit, batchHeaderCredit, minCommitBudget.total, maxOwnedBytes)
 	}
 
 	entries := make([]noIndexBatchEntry, len(ids))
@@ -584,7 +586,8 @@ func (c *Collection) prepRowPrepareInsertBatchOwned(meta CollectionMeta, ids, do
 	}
 
 	start := time.Now()
-	format := normalizedDocumentFormat(meta.Options.DocumentFormat)
+	encodeRemainingBudget := maxOwnedBytes - batchHeaderCredit - minCommitBudget.total
+	var encodeUsedBytes atomic.Int64
 
 	type prepRowWALResult struct {
 		payload    []byte
@@ -656,14 +659,22 @@ func (c *Collection) prepRowPrepareInsertBatchOwned(meta CollectionMeta, ids, do
 					}
 					continue
 				}
+				scratchReserve := saturatingAddNonNegativeInt64(preparedInsertMul(int64(len(doc)), 48), 4096)
+				if encodeUsedBytes.Add(scratchReserve) > encodeRemainingBudget {
+					encodeUsedBytes.Add(-scratchReserve)
+					return fmt.Errorf("%w: template-v1 encoding scratch %d exceeds remaining credit %d", ErrPreparedInsertResourceLimit, scratchReserve, encodeRemainingBudget)
+				}
 				enc, err := EncodeTemplateV1DocumentJSON(doc)
 				if err != nil {
+					encodeUsedBytes.Add(-scratchReserve)
 					return err
 				}
-				entries[i].document = enc
-				if added := encodedDocBytes.Add(int64(cap(enc))); saturatingAddNonNegativeInt64(inputBytes, added) > maxOwnedBytes {
-					return fmt.Errorf("%w: template-v1 encoded bytes exceed %d", ErrPreparedInsertResourceLimit, maxOwnedBytes)
+				encCap := int64(cap(enc))
+				if encodeUsedBytes.Add(encCap-scratchReserve) > encodeRemainingBudget {
+					return fmt.Errorf("%w: template-v1 encoded bytes exceed remaining credit %d", ErrPreparedInsertResourceLimit, encodeRemainingBudget)
 				}
+				entries[i].document = enc
+				encodedDocBytes.Add(encCap)
 			}
 		default:
 			return fmt.Errorf("%w: unsupported document format %q", ErrPreparedInsertIneligible, format)
@@ -1126,11 +1137,13 @@ func (p *PreparedInsertBatch) prepRowCommitWithSealReceipt() ([][]byte, Prepared
 			}
 			phaseStart := time.Now()
 			table := newCollectionRunTable(len(p.entries))
+			var deltaPayloadBytes int64
 			if err := applyCollectionRunEntries(table, len(p.entries), func(i int) (key, value []byte, err error) {
 				doc := p.entries[i].document
 				if storedDocs != nil {
 					doc = storedDocs[i]
 				}
+				deltaPayloadBytes = saturatingAddNonNegativeInt64(deltaPayloadBytes, int64(len(p.entries[i].id)+len(doc)))
 				return p.entries[i].id, doc, nil
 			}); err != nil {
 				resetCollectionRunTable(table)
@@ -1194,11 +1207,39 @@ func (p *PreparedInsertBatch) prepRowCommitWithSealReceipt() ([][]byte, Prepared
 					rootNames = append(rootNames, run.name)
 					baseRootIDs[run.name] = catalog.rootID(run.name)
 					ordered = append(ordered, backenddb.OrderedRootDeltaPublishInput{
-						BaseRoot:      catalog.rootID(run.name),
-						Iter:          templateIter,
-						StoragePolicy: run.storagePolicy,
+						BaseRoot:              catalog.rootID(run.name),
+						Iter:                  templateIter,
+						StoragePolicy:         run.storagePolicy,
+						MaterializeMaxEntries: run.table.Len(),
+						MaterializeBudget:     materializeBudget,
 					})
 				}
+			}
+
+			profilePreparedSystem := func(sysRoot uint64, limits *backenddb.PreparedRootPublicationLimits) error {
+				if err := checkPreparedInsertPublicationBase(c.db.PreparedRootPublicationBaseProfile()); err != nil {
+					return err
+				}
+				systemKeys := make([][]byte, 0, len(rootNames)+1)
+				for _, rn := range rootNames {
+					systemKeys = append(systemKeys, []byte(systemCollectionRootKey(rn)))
+				}
+				systemKeys = append(systemKeys, []byte(systemCollectionDocumentGenerationKey(meta.Name)))
+				sort.Slice(systemKeys, func(i, j int) bool { return bytes.Compare(systemKeys[i], systemKeys[j]) < 0 })
+				systemProfile, err := c.db.ProfilePreparedRootPointKeys(sysRoot, backenddb.OrderedRootStorageDefault, systemKeys, preparedInsertRootPointCensusLimit)
+				if err != nil {
+					return fmt.Errorf("%w: prepared system root profile: %v", ErrPreparedInsertResourceLimit, err)
+				}
+				maxEntries, maxBytes, err := preparedInsertSystemDeltaSourceLimit(meta.Name, rootNames)
+				if err != nil {
+					return err
+				}
+				if limits != nil {
+					limits.SystemPointProfile = systemProfile
+					limits.MaxSystemDeltaEntries = maxEntries
+					limits.MaxSystemDeltaBytes = maxBytes
+				}
+				return nil
 			}
 
 			var newSystemRoot uint64
@@ -1232,19 +1273,30 @@ func (p *PreparedInsertBatch) prepRowCommitWithSealReceipt() ([][]byte, Prepared
 					baseCommitSeq = snapshotCommitSeq(current)
 					baseSystemRoot = snapshotSystemRoot(current)
 
+					preparedLimits := preparedInsertPublicationLimits()
 					preflight := func() error {
+						if err := profilePreparedSystem(baseSystemRoot, preparedLimits); err != nil {
+							return err
+						}
 						return c.validateMutationRootDescriptors(current.Pager(), snapshotUserRoot(current), baseSystemRoot, baseCommitSeq)
 					}
-					newSystemRoot, rootIDs, err = c.db.PublishStagedOrderedRootDeltaGroupWithPreflightCommandWALContextAndSystemDeltaBuilder(
-						ordered, preflight, intent,
+					newSystemRoot, rootIDs, err = c.db.PublishStagedOrderedRootDeltaGroupWithPreflightCommandWALContextRootBuilderAndSystemDeltaBuilderWithPreparedLimits(
+						ordered, preflight, intent, nil,
 						func(_ backenddb.CommandWALPublishContext, rootIDs []uint64) (iterator.UnsafeIterator, error) {
 							return c.buildRootDescriptorSystemDeltaIterator(baseCommitSeq, baseSystemRoot, rootNames, baseRootIDs, rootIDs)
 						},
+						preparedLimits,
 					)
 					return err
 				})
 			} else {
 				preflight := func() error {
+					if deltaPayloadBytes > p.materializeReserve {
+						return fmt.Errorf("%w: ordered root delta payload %d exceeds materialize reserve %d", ErrPreparedInsertResourceLimit, deltaPayloadBytes, p.materializeReserve)
+					}
+					if err := profilePreparedSystem(baseSystemRoot, nil); err != nil {
+						return err
+					}
 					return c.validateMutationRootDescriptors(snap.Pager(), snapshotUserRoot(snap), baseSystemRoot, baseCommitSeq)
 				}
 				newSystemRoot, rootIDs, err = c.db.PublishOrderedRootDeltaGroupWithPreflightAndSystemDeltaBuilder(
@@ -1256,7 +1308,8 @@ func (p *PreparedInsertBatch) prepRowCommitWithSealReceipt() ([][]byte, Prepared
 			}
 			stats.Publish = time.Since(publishStart)
 			if err != nil {
-				if errors.Is(err, backenddb.ErrOrderedRootDeltaMaterializationLimit) {
+				if errors.Is(err, backenddb.ErrOrderedRootDeltaMaterializationLimit) ||
+					errors.Is(err, backenddb.ErrPreparedRootPointProfileLimit) {
 					return nil, fmt.Errorf("%w: ordered root delta: %v", ErrPreparedInsertResourceLimit, err)
 				}
 				return nil, err

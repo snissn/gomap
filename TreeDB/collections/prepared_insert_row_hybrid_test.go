@@ -1039,3 +1039,104 @@ func TestPreparedInsertHybridHTAP_NestedPathBoundedDecode(t *testing.T) {
 		t.Fatalf("Get(k1) mismatch: len=%d err=%v", len(got), err)
 	}
 }
+
+func TestPreparedInsertRowStore_TemplateV1RejectsWideObjectBeforeEncoding(t *testing.T) {
+	dir := t.TempDir()
+	d, err := backenddb.Open(backenddb.Options{
+		Dir:        dir,
+		Durability: backenddb.DurabilityWALOffRelaxed,
+	})
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	mgr := NewCollectionManager(d)
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name:    "tpl_wide",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatTemplateV1},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("tpl_wide")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	// Build a ~98 KiB JSON object with 10,000 scalar fields.
+	var sb strings.Builder
+	sb.Grow(100 << 10)
+	sb.WriteString("{")
+	for i := 0; i < 10000; i++ {
+		if i > 0 {
+			sb.WriteString(",")
+		}
+		fmt.Fprintf(&sb, `"f%04d":1`, i)
+	}
+	sb.WriteString("}")
+	wideDoc := []byte(sb.String())
+
+	// Under a 512 KiB budget, PrepareInsertBatchOwned must fail closed before encoding.
+	prepared, err := col.PrepareInsertBatchOwned([][]byte{[]byte("w1")}, [][]byte{wideDoc}, 512<<10)
+	if prepared != nil {
+		prepared.Abandon()
+	}
+	if !errors.Is(err, ErrPreparedInsertResourceLimit) {
+		t.Fatalf("PrepareInsertBatchOwned(wide 10k-field doc under 512KiB)=(%v,%v), want ErrPreparedInsertResourceLimit", prepared, err)
+	}
+}
+
+func TestPreparedInsertRowStore_EnforcesPreparedPublicationLimits(t *testing.T) {
+	for _, walOff := range []bool{false, true} {
+		name := "wal_on"
+		if walOff {
+			name = "wal_off"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			opts := backenddb.Options{Dir: dir}
+			if walOff {
+				opts.Durability = backenddb.DurabilityWALOffRelaxed
+			} else {
+				enableColumnRetainedPlacementCommandWAL(t, dir)
+				opts.Durability = backenddb.DurabilityDurable
+			}
+			d, err := backenddb.Open(opts)
+			if err != nil {
+				t.Fatalf("open db: %v", err)
+			}
+			defer func() { _ = d.Close() }()
+
+			mgr := NewCollectionManager(d)
+			if _, err := mgr.CreateCollection(&CollectionMeta{
+				Name:    "pub_limits",
+				Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+			}); err != nil {
+				t.Fatalf("CreateCollection: %v", err)
+			}
+			col, err := mgr.OpenCollection("pub_limits")
+			if err != nil {
+				t.Fatalf("OpenCollection: %v", err)
+			}
+
+			// Normal commit passes prepared publication limits.
+			prepared, err := col.PrepareInsertBatchOwned([][]byte{[]byte("p1")}, [][]byte{[]byte(`{"ok":true}`)}, preparedInsertTestRequestLimit)
+			if err != nil {
+				t.Fatalf("PrepareInsertBatchOwned: %v", err)
+			}
+			if _, err := col.CommitPreparedInsertBatch(prepared); err != nil {
+				t.Fatalf("CommitPreparedInsertBatch: %v", err)
+			}
+
+			// Tightened materialization reserve triggers ErrPreparedInsertResourceLimit via prepared publisher limits.
+			tight, err := col.PrepareInsertBatchOwned([][]byte{[]byte("p2")}, [][]byte{[]byte(`{"ok":true,"pad":"` + strings.Repeat("x", 1024) + `"}`)}, preparedInsertTestRequestLimit)
+			if err != nil {
+				t.Fatalf("PrepareInsertBatchOwned tight: %v", err)
+			}
+			tight.materializeReserve = 1
+			if _, err := col.CommitPreparedInsertBatch(tight); !errors.Is(err, ErrPreparedInsertResourceLimit) {
+				t.Fatalf("CommitPreparedInsertBatch(materializeReserve=1) err=%v, want ErrPreparedInsertResourceLimit", err)
+			}
+		})
+	}
+}
