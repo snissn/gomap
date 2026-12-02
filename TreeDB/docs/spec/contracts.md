@@ -1071,6 +1071,48 @@ lifetime while giving each worker its own zero-lock plan cache and scratch
 buffers. Both the parent projector and every clone must be closed when
 finished.
 
+## Row-primary layout, projected column sidecars, and binary-row formats
+
+`CollectionOptions.PrimaryLayout` declares whether a collection stores full
+primary documents in its primary B+Tree (`PrimaryLayoutRow = "row"`, the
+default when unspecified) or stores declared columns primarily in shredded
+typed column parts (`PrimaryLayoutColumnShredded = "column_shredded"`).
+
+`CollectionOptions.ColumnSidecars` (`*ProjectedColumnSidecarsConfig`) attaches
+projected typed column parts and aggregate metadata sidecars to a row-primary
+collection without requiring callers to configure `ColumnStore` directly.
+Metadata normalization validates that `PrimaryLayout` and `ColumnSidecars` do
+not conflict with each other or with `ColumnStore` (rejecting
+`PrimaryLayoutColumnShredded` with `ColumnSidecars` or with full retained
+payload, and rejecting `PrimaryLayoutRow` with non-full retained payload), then
+normalizes `ColumnSidecars` into the unified `ColumnStore` metadata with
+`RetainedPayload = ColumnRetainedPayloadFull` and a `RetainedPayloadEncoding`
+matching `DocumentFormat`:
+
+- `DocumentFormatJSON` (default) -> `ColumnRetainedPayloadEncodingJSON` (`"json"`)
+- `DocumentFormatTemplateV1` -> `ColumnRetainedPayloadEncodingTemplateV1` (`"template-v1"`)
+- `DocumentFormatBSON` -> `ColumnRetainedPayloadEncodingBSON` (`"bson"`)
+
+Explicit encoding mismatches on `ColumnRetainedPayloadFull` are rejected at
+normalization time, while an empty `RetainedPayloadEncoding` defaults from
+`DocumentFormat`. `Collection.StorageLayoutSummary()` reports the effective
+`PrimaryLayout`, `DocumentFormat`, `HasColumnSidecars`, column and aggregate
+counts, and retained-payload policy/encoding.
+
+On row-primary collections with projected column sidecars across `json`,
+`template-v1`, and `bson`:
+
+- `Collection.Get(_id)` returns the full primary document directly (`JSON`,
+  `TD1D`, or `BSON`) without column reconstruction.
+- Secondary scalar `Indexes` coexist with `ColumnSidecars` on ordinary
+  `InsertBatch`, `Insert`, `Update`, `Delete`, and Command-WAL replay.
+- `PrepareInsertBatchOwned` supports parallel ingestion for `json`,
+  `template-v1` (accepting raw JSON inputs, rejecting unbound `TD1D` inputs,
+  extracting declared columns and encoding slotted `TD1D` + template records in
+  parallel), and `bson` (validating and extracting declared `Int64`/`String`
+  dotted paths directly from `bson.Raw`), committing primary rows, template
+  roots, and typed column parts atomically.
+
 `Collection.PrepareQueryReadyColumnGeneration` selects
 `min(runtime.GOMAXPROCS(0), 4)` workers when `options.MaxWorkers <= 0` and the
 effective `options.MaxInFlightBytes` is at least `256 MiB`, and keeps `1` worker

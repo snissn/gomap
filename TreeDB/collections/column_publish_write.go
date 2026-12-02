@@ -70,6 +70,7 @@ type columnWritePublishInput struct {
 	rows                  int
 	declaredRows          []columnDeclaredRow
 	declaredRowsReady     bool
+	templateResolver      templateV1Resolver
 	partIDOffset          uint64
 	typedReceipts         []*typedGraphPublicationReceipt
 	documentExtraction    time.Duration
@@ -140,13 +141,17 @@ func requireColumnStoreWriteOperationSupportedWithSourceImportV2(meta Collection
 			len(meta.Indexes),
 		)
 	}
-	if normalizedDocumentFormat(meta.Options.DocumentFormat) != DocumentFormatJSON {
-		return fmt.Errorf("%w: unsupported column-store write collection=%q operation=%q document_format=%q",
-			backenddb.ErrCommandWALRejected,
-			meta.Name,
-			operation,
-			meta.Options.DocumentFormat,
-		)
+	if docFormat := normalizedDocumentFormat(meta.Options.DocumentFormat); docFormat != DocumentFormatJSON {
+		cfg := meta.Options.ColumnStore
+		if cfg == nil || cfg.RetainedPayload != ColumnRetainedPayloadFull ||
+			(docFormat != DocumentFormatTemplateV1 && docFormat != DocumentFormatBSON) {
+			return fmt.Errorf("%w: unsupported column-store write collection=%q operation=%q document_format=%q",
+				backenddb.ErrCommandWALRejected,
+				meta.Name,
+				operation,
+				meta.Options.DocumentFormat,
+			)
+		}
 	}
 	layout, err := ResolveTypedStorageLayout(meta)
 	if err != nil {
@@ -1041,14 +1046,17 @@ func prepareColumnWritePublishInputBeforeCommandWAL(input columnWritePublishInpu
 		if _, normalized := cosineNormalizedF32V1Definition(input.meta); normalized && input.operation == ColumnPublishOperationInsert {
 			return columnWritePublishInput{}, fmt.Errorf("collections: representation %q inserts require canonical typed vector admission", VectorIndexRepresentationCosineNormalizedF32V1)
 		}
-		if normalizedDocumentFormat(input.meta.Options.DocumentFormat) != DocumentFormatJSON {
-			return columnWritePublishInput{}, fmt.Errorf("collections: column physical asset %s requires JSON document format in M12A, got %q", input.operation, input.meta.Options.DocumentFormat)
-		}
 		if input.meta.Options.ColumnStore == nil {
 			return columnWritePublishInput{}, fmt.Errorf("collections: column physical asset %s missing column-store config", input.operation)
 		}
+		if docFormat := normalizedDocumentFormat(input.meta.Options.DocumentFormat); docFormat != DocumentFormatJSON {
+			if input.meta.Options.ColumnStore.RetainedPayload != ColumnRetainedPayloadFull ||
+				(docFormat != DocumentFormatTemplateV1 && docFormat != DocumentFormatBSON) {
+				return columnWritePublishInput{}, fmt.Errorf("collections: column physical asset %s requires JSON document format in M12A, got %q", input.operation, input.meta.Options.DocumentFormat)
+			}
+		}
 		start := time.Now()
-		rows, err := extractColumnDeclaredRowsFromJSONDocuments(*input.meta.Options.ColumnStore, input.documents)
+		rows, err := extractColumnDeclaredRowsFromDocumentsForFormat(input.meta, input.documents, input.templateResolver)
 		input.documentExtraction = time.Since(start)
 		if err != nil {
 			return columnWritePublishInput{}, err

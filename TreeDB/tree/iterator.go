@@ -408,7 +408,7 @@ const (
 	// operation-local batch instead of once per small pair. Non-grouped or large
 	// records stay on the conservative two-value lookahead path to avoid broad
 	// read-ahead memory growth for callers that may stop early.
-	iteratorGroupedRecordBatchMax        = 16
+	iteratorGroupedRecordBatchMax        = 32
 	iteratorGroupedRecordPrefetchMaxHint = 1 << 20 // 1 MiB record-length hint
 )
 

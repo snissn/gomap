@@ -23,7 +23,16 @@ func ColumnRetainedPayloadEncodingStatus(cfg *ColumnStoreConfig) (encoding, stat
 	case ColumnRetainedPayloadNone:
 		return string(ColumnRetainedPayloadEncodingNone), "inactive_no_retained_payload"
 	case ColumnRetainedPayloadFull, "":
-		return string(ColumnRetainedPayloadEncodingJSON), "active_json_full_retained_payload"
+		switch encoding := columnRetainedPayloadEffectiveEncoding(cfg); encoding {
+		case ColumnRetainedPayloadEncodingJSON:
+			return string(ColumnRetainedPayloadEncodingJSON), "active_json_full_retained_payload"
+		case ColumnRetainedPayloadEncodingTemplateV1:
+			return string(ColumnRetainedPayloadEncodingTemplateV1), "active_template_v1_full_retained_payload"
+		case ColumnRetainedPayloadEncodingBSON:
+			return string(ColumnRetainedPayloadEncodingBSON), "active_bson_full_retained_payload"
+		default:
+			return string(ColumnRetainedPayloadEncodingUnavailable), fmt.Sprintf("unavailable_unsupported_retained_payload_encoding_%s", encoding)
+		}
 	case ColumnRetainedPayloadNonColumn:
 		switch encoding := columnRetainedPayloadEffectiveEncoding(cfg); encoding {
 		case ColumnRetainedPayloadEncodingTemplateV1:

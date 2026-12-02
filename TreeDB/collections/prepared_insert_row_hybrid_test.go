@@ -1182,3 +1182,214 @@ func TestPreparedInsertHybridHTAP_NestedPathLastKeySemantics(t *testing.T) {
 		})
 	}
 }
+
+func TestPreparedInsertHybridBinaryRowSidecars(t *testing.T) {
+	for _, format := range []DocumentFormat{DocumentFormatTemplateV1, DocumentFormatBSON} {
+		t.Run(string(format), func(t *testing.T) {
+			dir := t.TempDir()
+			enableColumnRetainedPlacementCommandWAL(t, dir)
+			openOpts := backenddb.Options{
+				Dir:        dir,
+				Durability: backenddb.DurabilityDurable,
+			}
+			ConfigureRowGroupValueLog(&openOpts.ValueLog, 32<<10)
+			d, err := backenddb.Open(openOpts)
+			if err != nil {
+				t.Fatalf("open db: %v", err)
+			}
+
+			cols := []ColumnStoreColumn{
+				{Name: "row_id", Path: "row_id", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+				{Name: "kind", Path: "kind", ValueType: ColumnStoreValueString, Dictionary: true, Owner: TypedStorageOwnerColumnPart},
+				{Name: "time_us", Path: "meta.time_us", ValueType: ColumnStoreValueInt64, Owner: TypedStorageOwnerColumnPart},
+			}
+			sortKey := []ColumnSortKey{{Column: "time_us", Direction: ColumnSortAscending}}
+			aggs := []ColumnAggregateMetadata{
+				{Name: "count_by_kind", GroupColumn: "kind", Kind: ColumnAggregateCount},
+				{Name: "min_time_us_by_kind", GroupColumn: "kind", Column: "time_us", Kind: ColumnAggregateMin},
+			}
+			mgr := NewCollectionManager(d)
+			if _, err := mgr.CreateCollection(&CollectionMeta{
+				Name: "hybrid_binary",
+				Options: CollectionOptions{
+					DocumentFormat: format,
+					PrimaryLayout:  PrimaryLayoutRow,
+					ColumnSidecars: &ProjectedColumnSidecarsConfig{
+						Columns:           cols,
+						SortKey:           sortKey,
+						AggregateMetadata: aggs,
+					},
+				},
+			}); err != nil {
+				_ = d.Close()
+				t.Fatalf("CreateCollection: %v", err)
+			}
+			col, err := mgr.OpenCollection("hybrid_binary")
+			if err != nil {
+				_ = d.Close()
+				t.Fatalf("OpenCollection: %v", err)
+			}
+
+			// Verify unbound TD1D inputs are rejected on DocumentFormatTemplateV1.
+			if format == DocumentFormatTemplateV1 {
+				if p, err := col.PrepareInsertBatchOwned(
+					[][]byte{[]byte("bad-td1d")},
+					[][]byte{[]byte("TD1D\x01\x00")},
+					preparedInsertTestRequestLimit,
+				); p != nil || err == nil {
+					_ = d.Close()
+					t.Fatalf("expected unbound TD1D rejection, got (%v, %v)", p, err)
+				}
+			}
+
+			// Commit 2 batches of 300 rows (> prepRowParallelMinDocs = 256 so parallel workers run).
+			const batchSize = 300
+			const totalRows = 600
+			var wantCommitCount int
+			var wantMinCommitTime int64 = 1 << 60
+			rawDocs := make([][]byte, totalRows)
+
+			for b := 0; b < 2; b++ {
+				ids := make([][]byte, batchSize)
+				docs := make([][]byte, batchSize)
+				for i := 0; i < batchSize; i++ {
+					row := b*batchSize + i
+					kind := "commit"
+					if row%3 == 1 {
+						kind = "identity"
+					} else if row%3 == 2 {
+						kind = "account"
+					}
+					timeUS := int64(2_000_000 + (totalRows-row)*10)
+					if kind == "commit" {
+						wantCommitCount++
+						if timeUS < wantMinCommitTime {
+							wantMinCommitTime = timeUS
+						}
+					}
+					ids[i] = []byte(fmt.Sprintf("ev-%06d", row))
+					if format == DocumentFormatTemplateV1 {
+						// Feed raw JSON directly into PrepareInsertBatchOwned.
+						docs[i] = []byte(fmt.Sprintf(
+							`{"row_id":%d,"kind":%q,"meta":{"time_us":%d},"extra_payload":"non-projected-%06d"}`,
+							row, kind, timeUS, row,
+						))
+					} else {
+						raw, err := bson.Marshal(bson.D{
+							{Key: "row_id", Value: int64(row)},
+							{Key: "kind", Value: kind},
+							{Key: "meta", Value: bson.D{{Key: "time_us", Value: timeUS}}},
+							{Key: "extra_payload", Value: fmt.Sprintf("non-projected-%06d", row)},
+						})
+						if err != nil {
+							_ = d.Close()
+							t.Fatalf("bson.Marshal: %v", err)
+						}
+						docs[i] = raw
+					}
+					rawDocs[row] = docs[i]
+				}
+				prepared, err := col.PrepareInsertBatchOwned(ids, docs, preparedInsertTestRequestLimit)
+				if err != nil {
+					_ = d.Close()
+					t.Fatalf("batch %d PrepareInsertBatchOwned: %v", b, err)
+				}
+				gotIDs, err := col.CommitPreparedInsertBatch(prepared)
+				if err != nil {
+					_ = d.Close()
+					t.Fatalf("batch %d CommitPreparedInsertBatch: %v", b, err)
+				}
+				if len(gotIDs) != batchSize {
+					_ = d.Close()
+					t.Fatalf("batch %d committed=%d, want %d", b, len(gotIDs), batchSize)
+				}
+			}
+
+			verify := func(target *Collection, label string) {
+				for _, row := range []int{0, 137, 599} {
+					id := []byte(fmt.Sprintf("ev-%06d", row))
+					got, err := target.Get(id)
+					if err != nil || got == nil {
+						t.Fatalf("%s Get(%q)=(%v,%v)", label, id, got, err)
+					}
+					if format == DocumentFormatTemplateV1 {
+						if len(got) < 4 || string(got[:4]) != "TD1D" {
+							t.Fatalf("%s Get(%q) prefix=%q, want TD1D", label, id, got[:min(len(got), 4)])
+						}
+						mat, err := target.NewStoredDocumentJSONMaterializer()
+						if err != nil {
+							t.Fatalf("%s NewStoredDocumentJSONMaterializer: %v", label, err)
+						}
+						jsonDoc, err := mat.StoredDocumentJSON(got)
+						_ = mat.Close()
+						if err != nil {
+							t.Fatalf("%s StoredDocumentJSON: %v", label, err)
+						}
+						wantExtra := fmt.Sprintf(`"extra_payload":"non-projected-%06d"`, row)
+						if !strings.Contains(string(jsonDoc), wantExtra) {
+							t.Fatalf("%s StoredDocumentJSON=%q, missing %s", label, jsonDoc, wantExtra)
+						}
+					} else if !bytes.Equal(got, rawDocs[row]) {
+						t.Fatalf("%s Get(%q) BSON mismatch", label, id)
+					}
+				}
+
+				prepGen, err := target.PrepareQueryReadyColumnGeneration(context.Background(), QueryReadyColumnPreparationOptions{})
+				if err != nil {
+					t.Fatalf("%s PrepareQueryReadyColumnGeneration: %v", label, err)
+				}
+				defer func() { _ = prepGen.Close() }()
+
+				countRes, err := target.RunQueryReadyColumnPhysicalQuery(prepGen.Files(), ColumnPhysicalQueryRequest{
+					Kind:        ColumnPhysicalQueryGroupCount,
+					GroupColumn: "kind",
+					Predicates: []ColumnPhysicalQueryPredicate{
+						{Column: "kind", Kind: ColumnPhysicalQueryPredicateEqual, Value: "commit"},
+					},
+				})
+				if err != nil {
+					t.Fatalf("%s RunQueryReadyColumnPhysicalQuery(count): %v", label, err)
+				}
+				if len(countRes.Groups) != 1 || countRes.Groups[0].Key != "commit" || countRes.Groups[0].Count != wantCommitCount {
+					t.Fatalf("%s count groups=%+v, want [{Key:commit Count:%d}]", label, countRes.Groups, wantCommitCount)
+				}
+
+				minRes, err := target.RunQueryReadyColumnPhysicalQuery(prepGen.Files(), ColumnPhysicalQueryRequest{
+					Kind:        ColumnPhysicalQueryGroupMinInt64,
+					GroupColumn: "kind",
+					ValueColumn: "time_us",
+					Predicates: []ColumnPhysicalQueryPredicate{
+						{Column: "kind", Kind: ColumnPhysicalQueryPredicateEqual, Value: "commit"},
+					},
+				})
+				if err != nil {
+					t.Fatalf("%s RunQueryReadyColumnPhysicalQuery(min): %v", label, err)
+				}
+				if len(minRes.Groups) != 1 || minRes.Groups[0].Key != "commit" || minRes.Groups[0].Int64 != wantMinCommitTime {
+					t.Fatalf("%s min groups=%+v, want [{Key:commit Int64:%d}]", label, minRes.Groups, wantMinCommitTime)
+				}
+			}
+
+			verify(col, "before_reopen")
+
+			if err := d.Checkpoint(); err != nil {
+				_ = d.Close()
+				t.Fatalf("Checkpoint: %v", err)
+			}
+			if err := d.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+
+			reopened, err := backenddb.Open(openOpts)
+			if err != nil {
+				t.Fatalf("reopen db: %v", err)
+			}
+			defer func() { _ = reopened.Close() }()
+			reopenedCol, err := NewCollectionManager(reopened).OpenCollection("hybrid_binary")
+			if err != nil {
+				t.Fatalf("OpenCollection after reopen: %v", err)
+			}
+			verify(reopenedCol, "after_reopen")
+		})
+	}
+}

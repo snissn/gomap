@@ -1224,6 +1224,14 @@ type IndexComponent struct {
 type CollectionOptions struct {
 	AllowArrayValuesInIndex bool           `json:"allow_array_values_in_index,omitempty"`
 	DocumentFormat          DocumentFormat `json:"document_format,omitempty"`
+	// PrimaryLayout declares whether the collection stores full primary rows
+	// ("row") or column-shredded parts ("column_shredded"). Empty defaults to
+	// row-primary unless a shredded ColumnStore is explicitly configured.
+	PrimaryLayout PrimaryStorageLayout `json:"primary_layout,omitempty"`
+	// ColumnSidecars declares projected typed column parts and aggregate
+	// metadata maintained alongside a row-primary collection. Normalized into
+	// ColumnStore with RetainedPayload=Full matching DocumentFormat.
+	ColumnSidecars *ProjectedColumnSidecarsConfig `json:"column_sidecars,omitempty"`
 	// ColumnStore enables the production-facing column-lane control-plane
 	// metadata for this collection. The actual column assets, mutation adapter,
 	// and command-WAL publication path are staged by later milestones.
@@ -13432,7 +13440,9 @@ func (c *Collection) insertBatchOnceWithLockState(
 		var fullDocumentOverlay *bufferedPrimaryOverlay
 		if commandWALBufferedMode {
 			docs := fullRetainedPayloadDocuments
-			if docs == nil {
+			if normalizedDocumentFormat(plannerOptions.documentFormat) == DocumentFormatTemplateV1 {
+				docs, err = collectionDocumentsFromBatchInput(ids, documents)
+			} else if docs == nil {
 				docs, err = collectionDocumentsFromInsertPlan(plan, collectionPrimaryRootName(meta.Name))
 			}
 			if err != nil {
@@ -13451,10 +13461,11 @@ func (c *Collection) insertBatchOnceWithLockState(
 					plan.stats.ColumnPublishValidatedFloat32ProjectionRows += len(columnDocuments)
 				}
 				prepared, err := prepareColumnWritePublishInputBeforeCommandWAL(columnWritePublishInput{
-					meta:      meta,
-					operation: ColumnPublishOperationInsert,
-					documents: columnDocuments,
-					rows:      len(docs),
+					meta:             meta,
+					operation:        ColumnPublishOperationInsert,
+					documents:        columnDocuments,
+					rows:             len(docs),
+					templateResolver: plannerOptions.templateResolver,
 				})
 				if err != nil {
 					closePlanningSnapshot()
@@ -13662,7 +13673,8 @@ func (c *Collection) insertBatchOnceWithLockState(
 			rootNames: cloneColumnPublishRootNames(rootNames), baseRootIDs: insertBatchBaseRootIDMap(rootNames, baseRootIDs),
 			commandWALIntent: commandWALIntent, rawPublishLocked: true, operation: ColumnPublishOperationInsert,
 			splitInsert: execOpts.splitInsert,
-			documents:   columnDocuments, rows: len(plan.resultIDs), insertStats: &plan.stats.CollectionInsertStats,
+			documents:   columnDocuments, rows: len(plan.resultIDs), templateResolver: plannerOptions.templateResolver,
+			insertStats: &plan.stats.CollectionInsertStats,
 		}
 		if c.typedGraphEncodedAdmissionEnabled() {
 			tables := make([]memtable.Table, len(plan.runs))
@@ -14731,6 +14743,7 @@ func (c *Collection) insertBatchNoIndex(
 				rows:              len(entries),
 				declaredRows:      retainedDeclaredRows,
 				declaredRowsReady: retainedDeclaredRowsReady,
+				templateResolver:  plannerOptions.templateResolver,
 				rowRemainderBytes: rowRemainderBytes,
 				insertStats:       &stats,
 			})
@@ -15179,7 +15192,19 @@ func (c *Collection) deleteBatchOnce(documentIDs [][]byte, commandWALIntent *bac
 			item.document = bytes.Clone(entry.Value)
 		}
 		if len(runtimes) > 0 {
-			item.state, err = loadDeleteIndexState(snap, catalog, documentID, entry.Value, runtimes, plannerOptions)
+			deleteDoc := entry.Value
+			if entry.Flags&node.FlagPointer != 0 {
+				var found bool
+				deleteDoc, found, err = collectionGetAppendAtCatalogRoot(snap, catalog, primaryRootName, documentID, nil)
+				if err != nil {
+					_ = snap.Close()
+					return 0, err
+				}
+				if !found {
+					continue
+				}
+			}
+			item.state, err = loadDeleteIndexState(snap, catalog, documentID, deleteDoc, runtimes, plannerOptions)
 			if err != nil {
 				_ = snap.Close()
 				return 0, err
@@ -15523,7 +15548,20 @@ func (c *Collection) deleteDocumentOnce(documentID []byte, predicate func(curren
 	}
 	var state documentIndexState
 	if len(runtimes) > 0 {
-		state, err = loadDeleteIndexState(snap, catalog, documentID, entry.Value, runtimes, plannerOptions)
+		deleteDoc := entry.Value
+		if entry.Flags&node.FlagPointer != 0 {
+			var found bool
+			deleteDoc, found, err = collectionGetAppendAtCatalogRoot(snap, catalog, primaryRootName, documentID, nil)
+			if err != nil {
+				_ = snap.Close()
+				return false, err
+			}
+			if !found {
+				_ = snap.Close()
+				return false, nil
+			}
+		}
+		state, err = loadDeleteIndexState(snap, catalog, documentID, deleteDoc, runtimes, plannerOptions)
 		if err != nil {
 			_ = snap.Close()
 			return false, err
@@ -18702,7 +18740,7 @@ func (c *Collection) updateDocumentOnceApply(documentID []byte, update func(curr
 			meta: c.currentMeta(), catalog: catalog, baseCommitSeq: baseCommitSeq, baseSystemRoot: baseSystemRoot,
 			rootNames: cloneColumnPublishRootNames(coalescedRootNames), baseRootIDs: cloneColumnPublishBaseRootIDs(baseRootIDs),
 			commandWALIntent: commandWALIntent, rawPublishLocked: true, operation: ColumnPublishOperationUpdate,
-			documents: columnDocuments, rows: 1, rowRemainderBytes: rowRemainderBytes,
+			documents: columnDocuments, rows: 1, templateResolver: plannerOptions.templateResolver, rowRemainderBytes: rowRemainderBytes,
 		}
 		var cleanup func()
 		immediateColumnInput, cleanup, err = c.prepareImmediateTypedGraphEncoded(immediateColumnInput, publishDeltaTables)
@@ -18786,6 +18824,7 @@ type preparedBatchUpdate struct {
 type updateBatchPlan struct {
 	metadataDocuments           []columnWriteDocument
 	typedProjection             *trustedFloat32Projection
+	templateResolver            templateV1Resolver
 	results                     []UpdateBatchResult
 	stats                       CollectionUpdateStats
 	meta                        CollectionMeta
@@ -21106,6 +21145,7 @@ func (c *Collection) buildUpdateBatchPlan(items []updateBatchItem, mode updateBa
 	*plan = updateBatchPlan{
 		results:                     results,
 		typedProjection:             plannerOptions.typedProjection,
+		templateResolver:            plannerOptions.templateResolver,
 		stats:                       stats,
 		meta:                        meta,
 		catalog:                     catalog,
@@ -21165,12 +21205,16 @@ func (c *Collection) publishUpdateBatchPlanLocked(plan *updateBatchPlan, command
 				return nil, err
 			}
 		}
+		updateTemplateResolver := plan.templateResolver
+		if updateTemplateResolver == nil && normalizedDocumentFormat(plan.meta.Options.DocumentFormat) == DocumentFormatTemplateV1 && plan.snap != nil && plan.catalog != nil {
+			updateTemplateResolver = collectionOptionsWithTemplateV1Resolver(collectionOptions{}, plan.snap, plan.catalog).templateResolver
+		}
 		immediateColumnInput = columnWritePublishInput{
 			colocated: colocatedVectorMutationAdmissionV1(admission),
 			meta:      plan.meta, catalog: plan.catalog, baseCommitSeq: plan.baseCommitSeq, baseSystemRoot: plan.baseSystemRoot,
 			rootNames: cloneColumnPublishRootNames(coalescedRootNames), baseRootIDs: cloneColumnPublishBaseRootIDs(plan.baseRootIDs),
 			commandWALIntent: commandWALIntent, rawPublishLocked: true, operation: ColumnPublishOperationUpdate,
-			documents: columnDocuments, rows: plan.stats.Modified, rowRemainderBytes: plan.rowRemainderBytes,
+			documents: columnDocuments, rows: plan.stats.Modified, templateResolver: updateTemplateResolver, rowRemainderBytes: plan.rowRemainderBytes,
 		}
 		if plan.metadataDocuments != nil {
 			immediateColumnInput.metadataOnly = true
@@ -27756,7 +27800,19 @@ func normalizeCollectionMetaSyntax(meta CollectionMeta) (CollectionMeta, error) 
 	if _, err := backendRootStoragePolicy(meta.Options.IndexStateStoragePolicy); err != nil {
 		return CollectionMeta{}, err
 	}
-	columnStore, err := normalizeColumnStoreConfig(meta.Name, meta.Options.ColumnStore)
+	documentFormat, err := normalizeDocumentFormat(meta.Options.DocumentFormat)
+	if err != nil {
+		return CollectionMeta{}, err
+	}
+	if documentFormat == DocumentFormatJSON {
+		meta.Options.DocumentFormat = DocumentFormatDefault
+	} else {
+		meta.Options.DocumentFormat = documentFormat
+	}
+	if err := normalizeStorageLayoutOptions(&meta, documentFormat); err != nil {
+		return CollectionMeta{}, err
+	}
+	columnStore, err := normalizeColumnStoreConfigForDocumentFormat(meta.Name, meta.Options.ColumnStore, documentFormat)
 	if err != nil {
 		return CollectionMeta{}, err
 	}
@@ -27778,15 +27834,6 @@ func normalizeCollectionMetaSyntax(meta CollectionMeta) (CollectionMeta, error) 
 	}
 	if meta.Options.DisableBufferedIndexedAsyncFlush && meta.Options.BufferedIndexedAsyncFlushMaxQueuedUnits != 0 {
 		return CollectionMeta{}, errors.New("collections: buffered indexed async flush max queued units cannot be set when async flush is disabled")
-	}
-	documentFormat, err := normalizeDocumentFormat(meta.Options.DocumentFormat)
-	if err != nil {
-		return CollectionMeta{}, err
-	}
-	if documentFormat == DocumentFormatJSON {
-		meta.Options.DocumentFormat = DocumentFormatDefault
-	} else {
-		meta.Options.DocumentFormat = documentFormat
 	}
 	indexes := copyIndexDefinitions(meta.Indexes)
 	sort.SliceStable(indexes, func(i, j int) bool {

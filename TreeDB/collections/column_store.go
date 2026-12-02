@@ -136,6 +136,9 @@ const (
 	// ColumnRetainedPayloadEncodingTemplateV1 records retained payload bodies
 	// stored as Template-v1 documents with templates in the collection template root.
 	ColumnRetainedPayloadEncodingTemplateV1 = "template-v1"
+	// ColumnRetainedPayloadEncodingBSON records retained payload bodies stored
+	// as full BSON documents alongside projected column sidecars.
+	ColumnRetainedPayloadEncodingBSON ColumnRetainedPayloadEncoding = "bson"
 	// ColumnRetainedPayloadEncodingSemanticStreamV1 records multi-row retained
 	// payload bodies as semantic path streams in a dedicated collection root.
 	// Side-root blocks may be legacy raw crss1blk blocks or crss1zst blocks
@@ -550,6 +553,23 @@ func normalizeColumnStoreConfig(collection string, in *ColumnStoreConfig) (*Colu
 	return &out, nil
 }
 
+func normalizeColumnStoreConfigForDocumentFormat(collection string, in *ColumnStoreConfig, docFormat DocumentFormat) (*ColumnStoreConfig, error) {
+	if in != nil && in.Enabled && in.RetainedPayload == ColumnRetainedPayloadFull {
+		expectedEncoding, err := fullRetainedPayloadEncodingForDocumentFormat(docFormat)
+		if err != nil {
+			return nil, err
+		}
+		if in.RetainedPayloadEncoding == "" {
+			cloned := in.copy()
+			cloned.RetainedPayloadEncoding = expectedEncoding
+			in = &cloned
+		} else if in.RetainedPayloadEncoding != expectedEncoding {
+			return nil, fmt.Errorf("collections: document_format %q with full retained payload requires encoding %q, got %q", normalizedDocumentFormat(docFormat), expectedEncoding, in.RetainedPayloadEncoding)
+		}
+	}
+	return normalizeColumnStoreConfig(collection, in)
+}
+
 func defaultColumnRetainedPayloadEncoding(policy ColumnRetainedPayloadPolicy) ColumnRetainedPayloadEncoding {
 	switch policy {
 	case ColumnRetainedPayloadNone:
@@ -571,10 +591,12 @@ func validateColumnRetainedPayloadEncoding(policy ColumnRetainedPayloadPolicy, e
 		}
 		return fmt.Errorf("collections: retained payload policy %q requires encoding %q, got %q", policy, ColumnRetainedPayloadEncodingNone, encoding)
 	case ColumnRetainedPayloadFull:
-		if encoding == ColumnRetainedPayloadEncodingJSON {
+		switch encoding {
+		case ColumnRetainedPayloadEncodingJSON, ColumnRetainedPayloadEncodingTemplateV1, ColumnRetainedPayloadEncodingBSON:
 			return nil
+		default:
+			return fmt.Errorf("collections: retained payload policy %q does not support encoding %q", policy, encoding)
 		}
-		return fmt.Errorf("collections: retained payload policy %q requires encoding %q, got %q", policy, ColumnRetainedPayloadEncodingJSON, encoding)
 	case ColumnRetainedPayloadNonColumn:
 		switch encoding {
 		case ColumnRetainedPayloadEncodingJSON, ColumnRetainedPayloadEncodingTemplateV1, ColumnRetainedPayloadEncodingSemanticStreamV1:
@@ -1330,6 +1352,9 @@ func (cfg ColumnStoreConfig) copy() ColumnStoreConfig {
 }
 
 func copyCollectionOptions(opts CollectionOptions) CollectionOptions {
+	if opts.ColumnSidecars != nil {
+		opts.ColumnSidecars = opts.ColumnSidecars.copy()
+	}
 	if opts.ColumnStore != nil {
 		columnStore := opts.ColumnStore.copy()
 		opts.ColumnStore = &columnStore
@@ -1340,6 +1365,7 @@ func copyCollectionOptions(opts CollectionOptions) CollectionOptions {
 func collectionOptionsEqual(a, b CollectionOptions) bool {
 	if a.AllowArrayValuesInIndex != b.AllowArrayValuesInIndex ||
 		a.DocumentFormat != b.DocumentFormat ||
+		a.PrimaryLayout != b.PrimaryLayout ||
 		a.DataRootStoragePolicy != b.DataRootStoragePolicy ||
 		a.IndexStateStoragePolicy != b.IndexStateStoragePolicy ||
 		a.DisableIndexedWriteMemtables != b.DisableIndexedWriteMemtables ||
@@ -1353,7 +1379,7 @@ func collectionOptionsEqual(a, b CollectionOptions) bool {
 		a.BufferedIndexedAsyncFlushMaxQueuedUnits != b.BufferedIndexedAsyncFlushMaxQueuedUnits {
 		return false
 	}
-	return columnStoreConfigEqual(a.ColumnStore, b.ColumnStore)
+	return projectedColumnSidecarsConfigEqual(a.ColumnSidecars, b.ColumnSidecars) && columnStoreConfigEqual(a.ColumnStore, b.ColumnStore)
 }
 
 func columnStoreConfigEqual(a, b *ColumnStoreConfig) bool {
