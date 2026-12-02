@@ -616,15 +616,36 @@ func (m *StoredDocumentJSONMaterializer) StoredDocumentJSON(document []byte) ([]
 	}
 }
 
+func byteSlicesAlias(a, b []byte) bool {
+	if cap(a) == 0 || len(b) == 0 {
+		return false
+	}
+	aFull := a[:cap(a)]
+	aStart := uintptr(unsafe.Pointer(&aFull[0]))
+	aEnd := aStart + uintptr(len(aFull))
+	bStart := uintptr(unsafe.Pointer(&b[0]))
+	bEnd := bStart + uintptr(len(b))
+	return aStart < bEnd && bStart < aEnd
+}
+
 // MaterializeJSONInto materializes one stored collection document as JSON bytes
-// into dst[:0], reusing dst's backing capacity when sufficient.
+// into dst[:0], reusing dst's backing capacity when sufficient and non-aliasing
+// with document.
 func (m *StoredDocumentJSONMaterializer) MaterializeJSONInto(dst, document []byte) ([]byte, error) {
-	return m.appendMaterializedJSON(dst[:0], document)
+	if byteSlicesAlias(dst, document) {
+		dst = nil
+	} else {
+		dst = dst[:0]
+	}
+	return m.appendMaterializedJSON(dst, document)
 }
 
 func (m *StoredDocumentJSONMaterializer) appendMaterializedJSON(dst, document []byte) ([]byte, error) {
 	if m == nil {
 		return nil, errCollectionNil
+	}
+	if byteSlicesAlias(dst[len(dst):cap(dst)], document) {
+		dst = slices.Clone(dst)
 	}
 	if m.nativeRead != nil && m.documentFormat == DocumentFormatTemplateV1 {
 		return m.nativeRead.templateJSONAppend(dst, document)

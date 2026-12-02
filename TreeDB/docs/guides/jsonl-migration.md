@@ -156,9 +156,9 @@ go build -o ./bin/treemap ./TreeDB/cmd/treemap
 | `--preserve-bson` | auto (`true` when `--target-format` set) | Keep `DocumentFormatBSON` collections in BSON format |
 | `--preserve-typed-storage` | auto (`true` when `--target-format=template-v1`) | Keep typed-storage collections on source format |
 | `--batch-size` | `2048` | Documents per `InsertBatch` call |
-| `--allow-overwrite` | `false` | Permit importing into existing non-empty collections (deletes matching IDs before inserting) |
+| `--allow-overwrite` | `false` | Permit importing into existing non-empty collections (atomically updates matching IDs via `UpdateBatch` and inserts new IDs) |
 | `--rebuild-vector-indexes` | `true` | Rebuild declared `VectorIndexes` after collection import |
-| `--flush-and-checkpoint` | `true` | Call `FlushAll()` and `CheckpointStorage()` before returning |
+| `--flush-and-checkpoint` | `true` | Call `FlushAll()` and `CheckpointStorage()` before returning (when `false`, only collections with rebuilt vector indexes are flushed) |
 | `--command-wal` | `false` | Enable CommandWAL when creating/opening target DB (required for typed storage) |
 
 ---
@@ -318,6 +318,19 @@ Practical tuning tips:
 
 - **No online live writes during export:** export reads a consistent collection
   scan per collection; quiesce writers for cross-collection consistency.
+- **Streaming import atomicity (`--allow-overwrite`):** to keep memory O(1) on
+  multi-GB streams, `ImportManagerJSONL` flushes batches incrementally during
+  streaming. For all-or-nothing migrations, always import into a **fresh
+  staging directory** (`AllowOverwrite: false`, the default) and swap
+  directories only after `ImportManagerJSONL` returns `nil` (confirming counts
+  and SHA-256 trailer). Use `AllowOverwrite: true` only for explicit idempotent
+  in-place replay.
+- **BSON Extended JSON semantics:** `DocumentFormatBSON` collections export as
+  MongoDB canonical Extended JSON (`bson.MarshalExtJSON(raw, true, false)`) and
+  follow standard MongoDB Extended JSON rules (including Extended JSON wrapper
+  objects such as `{"$numberLong":"..."}`). Converting plain JSON to BSON fails
+  closed on integers outside `[-2^63, 2^63-1]` rather than silently losing
+  precision in `float64`.
 - **`TemplateV1` key rules:** JSON object keys containing NUL (`\u0000`) or
   empty keys are invalid in `DocumentFormatTemplateV1` and fail closed with an
   error reporting the exact 1-based JSONL line number, collection name, and

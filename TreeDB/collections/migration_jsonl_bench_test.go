@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"os"
 	"testing"
 
 	backenddb "github.com/snissn/gomap/TreeDB/db"
@@ -315,11 +316,16 @@ func BenchmarkImportManagerJSONL(b *testing.B) {
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
 				b.StopTimer()
+				iterDir, err := os.MkdirTemp("", "treedb-jsonl-import-bench-*")
+				if err != nil {
+					b.Fatalf("mkdirtemp dst db: %v", err)
+				}
 				dstDB, err := backenddb.Open(backenddb.Options{
-					Dir:        b.TempDir(),
+					Dir:        iterDir,
 					Durability: backenddb.DurabilityWALOffRelaxed,
 				})
 				if err != nil {
+					_ = os.RemoveAll(iterDir)
 					b.Fatalf("open dst db: %v", err)
 				}
 				dstMgr := NewCollectionManager(dstDB)
@@ -331,16 +337,16 @@ func BenchmarkImportManagerJSONL(b *testing.B) {
 				})
 
 				b.StopTimer()
+				closeErr := dstDB.Close()
+				_ = os.RemoveAll(iterDir)
 				if err != nil {
-					_ = dstDB.Close()
 					b.Fatalf("ImportManagerJSONL: %v", err)
 				}
-				if impStats.Documents != expStats.Documents {
-					_ = dstDB.Close()
-					b.Fatalf("docs = %d, want %d", impStats.Documents, expStats.Documents)
+				if closeErr != nil {
+					b.Fatalf("close dst db: %v", closeErr)
 				}
-				if err := dstDB.Close(); err != nil {
-					b.Fatalf("close dst db: %v", err)
+				if impStats.Documents != expStats.Documents {
+					b.Fatalf("docs = %d, want %d", impStats.Documents, expStats.Documents)
 				}
 				b.StartTimer()
 			}

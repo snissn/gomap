@@ -2,8 +2,12 @@ package collections
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"math"
 	"reflect"
 	"strings"
@@ -20,6 +24,7 @@ func openMigrationTestDBAt(t *testing.T, dir string) *backenddb.DB {
 	if err != nil {
 		t.Fatalf("open db %s: %v", dir, err)
 	}
+	t.Cleanup(func() { _ = db.Close() })
 	return db
 }
 
@@ -32,6 +37,7 @@ func openMigrationCommandWALTestDBAt(t *testing.T, dir string) *backenddb.DB {
 	if err != nil {
 		t.Fatalf("open command-wal db %s: %v", dir, err)
 	}
+	t.Cleanup(func() { _ = db.Close() })
 	return db
 }
 
@@ -214,16 +220,22 @@ func TestAppendTemplateV1StoredDocumentJSON_ParityWithStdlib(t *testing.T) {
 
 func assertJSONEqual(t *testing.T, label string, got, want []byte) {
 	t.Helper()
-	var g, w any
+	var g, w, extra any
 	decG := json.NewDecoder(bytes.NewReader(got))
 	decG.UseNumber()
 	if err := decG.Decode(&g); err != nil {
 		t.Fatalf("%s decode got JSON (%s): %v", label, string(got), err)
 	}
+	if err := decG.Decode(&extra); !errors.Is(err, io.EOF) {
+		t.Fatalf("%s got JSON has trailing data (%s): %v", label, string(got), err)
+	}
 	decW := json.NewDecoder(bytes.NewReader(want))
 	decW.UseNumber()
 	if err := decW.Decode(&w); err != nil {
 		t.Fatalf("%s decode want JSON (%s): %v", label, string(want), err)
+	}
+	if err := decW.Decode(&extra); !errors.Is(err, io.EOF) {
+		t.Fatalf("%s want JSON has trailing data (%s): %v", label, string(want), err)
 	}
 	if !reflect.DeepEqual(g, w) {
 		t.Fatalf("%s JSON mismatch:\n got: %s\nwant: %s", label, string(got), string(want))
@@ -827,4 +839,152 @@ func TestMigrationJSONL_FailClosedNegativeCases(t *testing.T) {
 			t.Fatalf("ImportManagerJSONL with AllowOverwrite=true: %v", err)
 		}
 	})
+
+	t.Run("invalid_batch_size_rejected_up_front", func(t *testing.T) {
+		for _, badBatch := range []int{-1, math.MaxInt} {
+			dstDB := openMigrationTestDBAt(t, t.TempDir())
+			_, err := ImportManagerJSONL(NewCollectionManager(dstDB), bytes.NewReader(validBuf.Bytes()), ImportJSONLOptions{
+				BatchSize: badBatch,
+			})
+			if err == nil || !strings.Contains(err.Error(), "batch size") {
+				t.Fatalf("BatchSize=%d: expected invalid batch size error, got %v", badBatch, err)
+			}
+		}
+	})
+
+	t.Run("trailing_comma_rejected_fail_closed", func(t *testing.T) {
+		lines := append([]string(nil), validLines...)
+		lines[2] = `{"type":"doc","collection":"items","id_b64":"azE=","doc":{"a":1},}`
+		dstDB := openMigrationTestDBAt(t, t.TempDir())
+		_, err := ImportManagerJSONL(NewCollectionManager(dstDB), strings.NewReader(strings.Join(lines, "\n")+"\n"), ImportJSONLOptions{})
+		if err == nil || !strings.Contains(err.Error(), "line 3") {
+			t.Fatalf("expected trailing comma error on line 3, got %v", err)
+		}
+	})
+
+	t.Run("escaped_envelope_type_and_id_b64_accepted", func(t *testing.T) {
+		colLine := validLines[1]
+		docLine := `{"type":"do\u0063","collection":"items","id_b64":"azI\u003d","doc":{"a":2}}`
+		h := sha256.New()
+		h.Write([]byte(colLine + "\n"))
+		h.Write([]byte(docLine + "\n"))
+		trailer := fmt.Sprintf(`{"type":"trailer","collections":1,"documents":1,"sha256":"%s"}`, hex.EncodeToString(h.Sum(nil)))
+		stream := strings.Join([]string{validLines[0], colLine, docLine, trailer}, "\n") + "\n"
+
+		dstDB := openMigrationTestDBAt(t, t.TempDir())
+		dstMgr := NewCollectionManager(dstDB)
+		impStats, err := ImportManagerJSONL(dstMgr, strings.NewReader(stream), ImportJSONLOptions{})
+		if err != nil {
+			t.Fatalf("escaped envelope import failed: %v", err)
+		}
+		if impStats.Documents != 1 {
+			t.Fatalf("expected 1 doc, got %d", impStats.Documents)
+		}
+		dstCol, err := dstMgr.OpenCollection("items")
+		if err != nil {
+			t.Fatalf("OpenCollection: %v", err)
+		}
+		got, err := dstCol.Get([]byte("k2"))
+		if err != nil {
+			t.Fatalf("Get(k2): %v", err)
+		}
+		assertJSONEqual(t, "escaped_doc", got, []byte(`{"a":2}`))
+	})
+
+	t.Run("header_schema_consistency_enforced", func(t *testing.T) {
+		// 1. Undeclared collection rejected.
+		badHeader := `{"type":"header","version":1,"exported_at":"2026-12-02T00:00:00Z","collections":["other"]}`
+		undeclared := strings.Join([]string{badHeader, validLines[1], validLines[4]}, "\n") + "\n"
+		dstDB1 := openMigrationTestDBAt(t, t.TempDir())
+		if _, err := ImportManagerJSONL(NewCollectionManager(dstDB1), strings.NewReader(undeclared), ImportJSONLOptions{}); err == nil || !strings.Contains(err.Error(), "not declared in header") {
+			t.Fatalf("expected undeclared collection error, got %v", err)
+		}
+
+		// 2. Missing declared collection before trailer rejected.
+		missingHeader := `{"type":"header","version":1,"exported_at":"2026-12-02T00:00:00Z","collections":["items","missing_col"]}`
+		missingStream := strings.Join([]string{missingHeader, validLines[1], validLines[2], validLines[3], validLines[4]}, "\n") + "\n"
+		dstDB2 := openMigrationTestDBAt(t, t.TempDir())
+		if _, err := ImportManagerJSONL(NewCollectionManager(dstDB2), strings.NewReader(missingStream), ImportJSONLOptions{}); err == nil || !strings.Contains(err.Error(), "missing_col") {
+			t.Fatalf("expected missing header collection error, got %v", err)
+		}
+	})
+
+	t.Run("json_to_bson_rejects_int64_overflow", func(t *testing.T) {
+		colLine := validLines[1]
+		docLine := `{"type":"doc","collection":"items","id_b64":"azE=","doc":{"big":18446744073709551615}}`
+		h := sha256.New()
+		h.Write([]byte(colLine + "\n"))
+		h.Write([]byte(docLine + "\n"))
+		trailer := fmt.Sprintf(`{"type":"trailer","collections":1,"documents":1,"sha256":"%s"}`, hex.EncodeToString(h.Sum(nil)))
+		stream := strings.Join([]string{validLines[0], colLine, docLine, trailer}, "\n") + "\n"
+
+		dstDB := openMigrationTestDBAt(t, t.TempDir())
+		_, err := ImportManagerJSONL(NewCollectionManager(dstDB), strings.NewReader(stream), ImportJSONLOptions{
+			TargetDocumentFormat: DocumentFormatBSON,
+		})
+		if err == nil || !strings.Contains(err.Error(), "overflows BSON int64") || !strings.Contains(err.Error(), "line 3") {
+			t.Fatalf("expected BSON int64 overflow error with line 3, got %v", err)
+		}
+	})
+}
+
+func TestMaterializeJSONInto_AliasedDestinationSafe(t *testing.T) {
+	db := openMigrationTestDBAt(t, t.TempDir())
+	mgr := NewCollectionManager(db)
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name:    "t1_alias",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatTemplateV1},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("t1_alias")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	var enc TemplateV1Encoder
+	want := []byte(`{"alpha":"hello","beta":123,"gamma":true,"delta":[1,2,3]}`)
+	encoded, err := enc.EncodeDocumentJSON(want)
+	if err != nil {
+		t.Fatalf("EncodeDocumentJSON: %v", err)
+	}
+	if _, err := col.InsertBatchWithTemplateV1Encoder([][]byte{[]byte("a1")}, [][]byte{encoded}, &enc); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+	if err := col.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	stored, err := col.Get([]byte("a1"))
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	storedOrig := bytes.Clone(stored)
+
+	mat, err := col.NewStoredDocumentJSONMaterializer()
+	if err != nil {
+		t.Fatalf("NewStoredDocumentJSONMaterializer: %v", err)
+	}
+	defer func() { _ = mat.Close() }()
+
+	// Pass dst aliasing the same backing array as stored.
+	got, err := mat.MaterializeJSONInto(stored[:0], stored)
+	if err != nil {
+		t.Fatalf("MaterializeJSONInto aliased: %v", err)
+	}
+	assertJSONEqual(t, "aliased_t1", got, want)
+	if !bytes.Equal(stored, storedOrig) {
+		t.Fatalf("MaterializeJSONInto mutated aliased source document bytes")
+	}
+
+	// Also verify sub-slice overlap on JSON format.
+	jsonMat := &StoredDocumentJSONMaterializer{documentFormat: DocumentFormatJSON}
+	buf := append([]byte("PREFIX"), want...)
+	docSlice := buf[6:]
+	gotJSON, err := jsonMat.MaterializeJSONInto(buf[:0], docSlice)
+	if err != nil {
+		t.Fatalf("MaterializeJSONInto JSON overlap: %v", err)
+	}
+	assertJSONEqual(t, "aliased_json", gotJSON, want)
+	if !bytes.Equal(docSlice, want) {
+		t.Fatalf("MaterializeJSONInto mutated overlapping JSON source slice")
+	}
 }

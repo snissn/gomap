@@ -12,6 +12,7 @@ import (
 	"io"
 	"math"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -33,7 +34,10 @@ const (
 
 	jsonlEnvelopeVersion      = 1
 	defaultJSONLBufferSize    = 256 * 1024
+	maxJSONLBufferSize        = 64 << 20
 	defaultJSONLBatchSize     = 2048
+	maxJSONLBatchSize         = 1 << 20
+	maxRetainedBatchArenaCap  = 16 << 20
 	jsonlStreamMagicZstdByte0 = 0x28
 	jsonlStreamMagicZstdByte1 = 0xB5
 	jsonlStreamMagicZstdByte2 = 0x2F
@@ -146,7 +150,8 @@ type ExportJSONLOptions struct {
 	// Compression selects output stream compression ("none"/empty, "zstd", or
 	// "gzip").
 	Compression JSONLCompression
-	// BufferSize sets the buffered writer size in bytes (default 256 KiB).
+	// BufferSize sets the buffered writer size in bytes (0 = default 256 KiB;
+	// negative or > 64 MiB is rejected).
 	BufferSize int
 }
 
@@ -181,16 +186,27 @@ type ImportJSONLOptions struct {
 	// Compression overrides input decompression ("none", "zstd", "gzip"). When
 	// empty, compression is auto-detected from stream magic bytes.
 	Compression JSONLCompression
-	// BatchSize sets the per-collection insert batch size (default 2048).
+	// BatchSize sets the per-collection insert batch size (0 = default 2048;
+	// negative or > 1048576 is rejected).
 	BatchSize int
 	// AllowOverwrite permits importing into collections that already exist and
-	// contain documents. When false, non-empty target collections are rejected.
+	// contain documents, updating matching IDs in place via UpdateBatch and
+	// inserting new IDs. When false (default), non-empty target collections are
+	// rejected.
+	//
+	// Because streaming import flushes batches incrementally to preserve O(1)
+	// memory, callers that require all-or-nothing atomicity on truncated or
+	// corrupted streams must import into a fresh staging DB directory with
+	// AllowOverwrite: false and swap directories only after ImportManagerJSONL
+	// returns nil (trailer verified).
 	AllowOverwrite bool
 	// RebuildVectorIndexes rebuilds declared vector indexes after importing a
 	// collection's documents. Defaults to true.
 	RebuildVectorIndexes *bool
-	// FlushAndCheckpoint flushes all managers and checkpoints/syncs backend
-	// storage before returning. Defaults to true.
+	// FlushAndCheckpoint flushes all collections (FlushAll) and checkpoints/syncs
+	// backend storage (CheckpointStorage) before returning. Defaults to true.
+	// When explicitly false, only collections with vector indexes rebuilt during
+	// import are flushed prior to vector index rebuild.
 	FlushAndCheckpoint *bool
 }
 
@@ -369,6 +385,10 @@ func resolveExportTargets(mgr *CollectionManager, requested []string) ([]*Collec
 
 // ExportManagerJSONL exports all (or selected) collections managed by mgr into
 // a portable, checksummed NDJSON v1 stream written to w.
+//
+// DocumentFormatBSON collections are serialized using MongoDB canonical
+// Extended JSON (bson.MarshalExtJSON with canonical=true, escapeHTML=false);
+// documents follow standard MongoDB Extended JSON representation rules.
 func ExportManagerJSONL(mgr *CollectionManager, w io.Writer, opts ExportJSONLOptions) (ExportJSONLStats, error) {
 	if mgr == nil {
 		return ExportJSONLStats{}, errCollectionManagerNil
@@ -403,8 +423,11 @@ func exportCollectionsJSONL(cols []*Collection, w io.Writer, opts ExportJSONLOpt
 	if err != nil {
 		return stats, err
 	}
+	if opts.BufferSize < 0 || opts.BufferSize > maxJSONLBufferSize {
+		return stats, fmt.Errorf("collections: invalid JSONL buffer size %d (must be 0..%d)", opts.BufferSize, maxJSONLBufferSize)
+	}
 	bufSize := opts.BufferSize
-	if bufSize <= 0 {
+	if bufSize == 0 {
 		bufSize = defaultJSONLBufferSize
 	}
 
@@ -636,41 +659,99 @@ type importCollectionState struct {
 	targetFormat      DocumentFormat
 	overwriteExisting bool
 	t1Encoder         *TemplateV1Encoder
-	ids               [][]byte
-	docs              [][]byte
-	idArena           []byte
-	docArena          []byte
 	count             int64
 }
 
-func (s *importCollectionState) flushBatch() error {
-	if len(s.ids) == 0 {
-		return nil
-	}
-	if s.overwriteExisting {
-		if _, err := s.col.DeleteBatch(s.ids); err != nil {
-			s.resetBatch()
-			return err
-		}
-	}
-	var err error
-	switch s.targetFormat {
-	case DocumentFormatTemplateV1:
-		_, err = s.col.InsertBatchWithTemplateV1Encoder(s.ids, s.docs, s.t1Encoder)
-	case DocumentFormatBSON:
-		_, err = s.col.InsertBatchValidatedBSON(s.ids, s.docs)
-	default:
-		_, err = s.col.InsertBatch(s.ids, s.docs)
-	}
-	s.resetBatch()
-	return err
+// importBatchBuffer holds a single O(1) reusable batch workspace shared across
+// all collections in an import stream so multi-collection DBs do not retain
+// per-collection arenas until EOF.
+type importBatchBuffer struct {
+	active   *importCollectionState
+	ids      [][]byte
+	docs     [][]byte
+	idArena  []byte
+	docArena []byte
+	batchCap int
 }
 
-func (s *importCollectionState) resetBatch() {
-	s.ids = s.ids[:0]
-	s.docs = s.docs[:0]
-	s.idArena = s.idArena[:0]
-	s.docArena = s.docArena[:0]
+func newImportBatchBuffer(batchSize int) *importBatchBuffer {
+	return &importBatchBuffer{
+		ids:      make([][]byte, 0, batchSize),
+		docs:     make([][]byte, 0, batchSize),
+		idArena:  make([]byte, 0, min(batchSize*24, maxRetainedBatchArenaCap)),
+		docArena: make([]byte, 0, min(batchSize*256, maxRetainedBatchArenaCap)),
+		batchCap: batchSize,
+	}
+}
+
+func (b *importBatchBuffer) reset() {
+	b.ids = b.ids[:0]
+	b.docs = b.docs[:0]
+	if cap(b.idArena) > maxRetainedBatchArenaCap {
+		b.idArena = make([]byte, 0, min(b.batchCap*24, maxRetainedBatchArenaCap))
+	} else {
+		b.idArena = b.idArena[:0]
+	}
+	if cap(b.docArena) > maxRetainedBatchArenaCap {
+		b.docArena = make([]byte, 0, min(b.batchCap*256, maxRetainedBatchArenaCap))
+	} else {
+		b.docArena = b.docArena[:0]
+	}
+}
+
+func (b *importBatchBuffer) flush() error {
+	st := b.active
+	if st == nil || len(b.ids) == 0 {
+		return nil
+	}
+	defer b.reset()
+
+	if st.overwriteExisting {
+		// Atomically replace existing documents via UpdateBatch (never deleting
+		// before validating/committing replacements), then insert only new IDs.
+		updateItems := make([]UpdateBatchItem, len(b.ids))
+		for i := range b.ids {
+			replacement := b.docs[i]
+			updateItems[i] = UpdateBatchItem{
+				DocumentID: b.ids[i],
+				Update: func(_ []byte) ([]byte, bool, error) {
+					return replacement, true, nil
+				},
+			}
+		}
+		results, err := st.col.UpdateBatch(updateItems)
+		if err != nil {
+			return err
+		}
+		var newIDs, newDocs [][]byte
+		for i, res := range results {
+			if !res.Matched {
+				newIDs = append(newIDs, b.ids[i])
+				newDocs = append(newDocs, b.docs[i])
+			}
+		}
+		if len(newIDs) == 0 {
+			return nil
+		}
+		switch st.targetFormat {
+		case DocumentFormatBSON:
+			_, err = st.col.InsertBatchValidatedBSON(newIDs, newDocs)
+		default:
+			_, err = st.col.InsertBatch(newIDs, newDocs)
+		}
+		return err
+	}
+
+	var err error
+	switch st.targetFormat {
+	case DocumentFormatTemplateV1:
+		_, err = st.col.InsertBatchWithTemplateV1Encoder(b.ids, b.docs, st.t1Encoder)
+	case DocumentFormatBSON:
+		_, err = st.col.InsertBatchValidatedBSON(b.ids, b.docs)
+	default:
+		_, err = st.col.InsertBatch(b.ids, b.docs)
+	}
+	return err
 }
 
 func resolveImportOptions(opts ImportJSONLOptions) (
@@ -710,8 +791,11 @@ func resolveImportOptions(opts ImportJSONLOptions) (
 	} else {
 		preserveTypedStorage = targetFmt == DocumentFormatTemplateV1
 	}
+	if opts.BatchSize < 0 || opts.BatchSize > maxJSONLBatchSize {
+		return "", nil, false, false, 0, false, false, "", fmt.Errorf("collections: invalid JSONL batch size %d (must be 0..%d)", opts.BatchSize, maxJSONLBatchSize)
+	}
 	batchSize = opts.BatchSize
-	if batchSize <= 0 {
+	if batchSize == 0 {
 		batchSize = defaultJSONLBatchSize
 	}
 	if opts.RebuildVectorIndexes != nil {
@@ -753,6 +837,34 @@ func selectEffectiveImportFormat(
 		return srcFmt
 	}
 	return targetFmt
+}
+
+// validateJSONIntegersFitInt64 ensures that when converting plain JSON into
+// BSON, integer literals outside [-2^63, 2^63-1] fail closed instead of
+// silently degrading to float64 with precision loss.
+func validateJSONIntegersFitInt64(raw []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	for {
+		tok, err := dec.Token()
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		num, ok := tok.(json.Number)
+		if !ok {
+			continue
+		}
+		s := num.String()
+		if strings.ContainsAny(s, ".eE") {
+			continue
+		}
+		if _, err := strconv.ParseInt(s, 10, 64); err != nil {
+			return fmt.Errorf("JSON integer %s overflows BSON int64", s)
+		}
+	}
 }
 
 // readJSONLLineInto returns a slice for the next line without trailing \r\n.
@@ -812,32 +924,46 @@ type parsedJSONLEnvelope struct {
 	docIsObj   bool
 }
 
-// parseJSONLEnvelopeFast extracts the top-level envelope fields of a JSONL
-// record in a single zero-allocation pass. For non-"doc" records (header,
-// collection, trailer), callers decode the full struct with encoding/json.
-func parseJSONLEnvelopeFast(line []byte, unescapeScratch []byte) (env parsedJSONLEnvelope, nextScratch []byte, err error) {
+type jsonlEnvelopeScratch struct {
+	recType    []byte
+	collection []byte
+	idB64      []byte
+}
+
+// parseJSONLEnvelopeFast validates the full JSON line and extracts top-level
+// envelope fields in a single allocation-free pass (unescaping string fields
+// whenever backslashes are present).
+func parseJSONLEnvelopeFast(line []byte, scratch *jsonlEnvelopeScratch) (env parsedJSONLEnvelope, err error) {
 	trimmed := bytes.TrimSpace(line)
-	if len(trimmed) < 2 || trimmed[0] != '{' || trimmed[len(trimmed)-1] != '}' {
-		return env, unescapeScratch, errors.New("expected JSON object")
+	if len(trimmed) < 2 || trimmed[0] != '{' || trimmed[len(trimmed)-1] != '}' || !json.Valid(trimmed) {
+		return env, errors.New("expected valid JSON object")
 	}
-	nextScratch = unescapeScratch
 	err = jsonparser.ObjectEach(trimmed, func(key, value []byte, dataType jsonparser.ValueType, _ int) error {
 		switch {
 		case bytes.Equal(key, jsonlKeyType):
 			if dataType != jsonparser.String {
 				return errors.New("envelope type must be a string")
 			}
-			env.recType = value
+			if bytes.IndexByte(value, '\\') >= 0 {
+				unescaped, uerr := jsonparser.Unescape(value, scratch.recType[:0])
+				if uerr != nil {
+					return fmt.Errorf("invalid type escape: %w", uerr)
+				}
+				scratch.recType = unescaped
+				env.recType = unescaped
+			} else {
+				env.recType = value
+			}
 		case bytes.Equal(key, jsonlKeyCollection):
 			if dataType != jsonparser.String {
 				return errors.New("envelope collection must be a string")
 			}
 			if bytes.IndexByte(value, '\\') >= 0 {
-				unescaped, uerr := jsonparser.Unescape(value, nextScratch[:0])
+				unescaped, uerr := jsonparser.Unescape(value, scratch.collection[:0])
 				if uerr != nil {
 					return fmt.Errorf("invalid collection name escape: %w", uerr)
 				}
-				nextScratch = unescaped
+				scratch.collection = unescaped
 				env.collection = unescaped
 			} else {
 				env.collection = value
@@ -846,7 +972,16 @@ func parseJSONLEnvelopeFast(line []byte, unescapeScratch []byte) (env parsedJSON
 			if dataType != jsonparser.String {
 				return errors.New("envelope id_b64 must be a string")
 			}
-			env.idB64 = value
+			if bytes.IndexByte(value, '\\') >= 0 {
+				unescaped, uerr := jsonparser.Unescape(value, scratch.idB64[:0])
+				if uerr != nil {
+					return fmt.Errorf("invalid id_b64 escape: %w", uerr)
+				}
+				scratch.idB64 = unescaped
+				env.idB64 = unescaped
+			} else {
+				env.idB64 = value
+			}
 		case bytes.Equal(key, jsonlKeyDoc):
 			env.hasDoc = true
 			env.docIsObj = dataType == jsonparser.Object
@@ -854,7 +989,7 @@ func parseJSONLEnvelopeFast(line []byte, unescapeScratch []byte) (env parsedJSON
 		}
 		return nil
 	})
-	return env, nextScratch, err
+	return env, err
 }
 
 func importJSONL(mgr *CollectionManager, r io.Reader, opts ImportJSONLOptions, singleCollectionOnly bool) (stats ImportJSONLStats, retErr error) {
@@ -915,11 +1050,13 @@ func importJSONL(mgr *CollectionManager, r io.Reader, opts ImportJSONLOptions, s
 	hasher := sha256.New()
 	states := make(map[string]*importCollectionState)
 	var stateOrder []*importCollectionState
+	var headerCols map[string]struct{}
+	batchBuf := newImportBatchBuffer(batchSize)
 	var lineNum int64
 	var sawHeader bool
 	var sawTrailer bool
 	var lineScratch []byte
-	var unescapeScratch []byte
+	var envScratch jsonlEnvelopeScratch
 
 	for {
 		var line []byte
@@ -939,8 +1076,7 @@ func importJSONL(mgr *CollectionManager, r io.Reader, opts ImportJSONLOptions, s
 			return stats, fmt.Errorf("collections: JSONL line %d: unexpected data after trailer", lineNum)
 		}
 
-		var env parsedJSONLEnvelope
-		env, unescapeScratch, err = parseJSONLEnvelopeFast(line, unescapeScratch)
+		env, err := parseJSONLEnvelopeFast(line, &envScratch)
 		if err != nil {
 			return stats, fmt.Errorf("collections: JSONL line %d: invalid JSON envelope: %w", lineNum, err)
 		}
@@ -958,13 +1094,21 @@ func importJSONL(mgr *CollectionManager, r io.Reader, opts ImportJSONLOptions, s
 				return stats, fmt.Errorf("collections: JSONL line %d collection %q: unknown collection (missing collection schema record)", lineNum, string(env.collection))
 			}
 
-			idStart := len(st.idArena)
-			decodedArena, err := base64.StdEncoding.AppendDecode(st.idArena, env.idB64)
+			if batchBuf.active != nil && batchBuf.active != st {
+				prevName := batchBuf.active.name
+				if err := batchBuf.flush(); err != nil {
+					return stats, fmt.Errorf("collections: JSONL line %d collection %q: insert batch: %w", lineNum, prevName, err)
+				}
+			}
+			batchBuf.active = st
+
+			idStart := len(batchBuf.idArena)
+			decodedArena, err := base64.StdEncoding.AppendDecode(batchBuf.idArena, env.idB64)
 			if err != nil {
 				return stats, fmt.Errorf("collections: JSONL line %d collection %q: invalid id_b64: %w", lineNum, st.name, err)
 			}
-			st.idArena = decodedArena
-			idBytes := st.idArena[idStart:]
+			batchBuf.idArena = decodedArena
+			idBytes := batchBuf.idArena[idStart:]
 			if len(idBytes) == 0 {
 				return stats, fmt.Errorf("collections: JSONL line %d collection %q: empty document id", lineNum, st.name)
 			}
@@ -975,7 +1119,13 @@ func importJSONL(mgr *CollectionManager, r io.Reader, opts ImportJSONLOptions, s
 			var preparedDoc []byte
 			switch st.targetFormat {
 			case DocumentFormatTemplateV1:
-				encoded, err := st.t1Encoder.EncodeDocumentJSON(env.doc)
+				var encoded []byte
+				if st.overwriteExisting {
+					// UpdateBatch expects self-contained TD1I/TD1H documents.
+					encoded, err = EncodeTemplateV1DocumentJSON(env.doc)
+				} else {
+					encoded, err = st.t1Encoder.EncodeDocumentJSON(env.doc)
+				}
 				if err != nil {
 					return stats, fmt.Errorf("collections: JSONL line %d collection %q id %q: encode template-v1: %w", lineNum, st.name, string(idBytes), err)
 				}
@@ -983,6 +1133,11 @@ func importJSONL(mgr *CollectionManager, r io.Reader, opts ImportJSONLOptions, s
 			case DocumentFormatBSON:
 				var rawBSON bson.Raw
 				canonical := st.sourceFormat == DocumentFormatBSON
+				if !canonical {
+					if err := validateJSONIntegersFitInt64(env.doc); err != nil {
+						return stats, fmt.Errorf("collections: JSONL line %d collection %q id %q: convert JSON to BSON: %w", lineNum, st.name, string(idBytes), err)
+					}
+				}
 				if err := bson.UnmarshalExtJSON(env.doc, canonical, &rawBSON); err != nil {
 					return stats, fmt.Errorf("collections: JSONL line %d collection %q id %q: decode BSON ExtJSON: %w", lineNum, st.name, string(idBytes), err)
 				}
@@ -991,20 +1146,17 @@ func importJSONL(mgr *CollectionManager, r io.Reader, opts ImportJSONLOptions, s
 				}
 				preparedDoc = rawBSON
 			default:
-				if !json.Valid(env.doc) {
-					return stats, fmt.Errorf("collections: JSONL line %d collection %q id %q: invalid JSON document", lineNum, st.name, string(idBytes))
-				}
-				docStart := len(st.docArena)
-				st.docArena = append(st.docArena, env.doc...)
-				preparedDoc = st.docArena[docStart:]
+				docStart := len(batchBuf.docArena)
+				batchBuf.docArena = append(batchBuf.docArena, env.doc...)
+				preparedDoc = batchBuf.docArena[docStart:]
 			}
 
-			st.ids = append(st.ids, idBytes)
-			st.docs = append(st.docs, preparedDoc)
+			batchBuf.ids = append(batchBuf.ids, idBytes)
+			batchBuf.docs = append(batchBuf.docs, preparedDoc)
 			st.count++
 			stats.Documents++
-			if len(st.ids) >= batchSize {
-				if err := st.flushBatch(); err != nil {
+			if len(batchBuf.ids) >= batchSize {
+				if err := batchBuf.flush(); err != nil {
 					return stats, fmt.Errorf("collections: JSONL line %d collection %q: insert batch: %w", lineNum, st.name, err)
 				}
 			}
@@ -1023,6 +1175,16 @@ func importJSONL(mgr *CollectionManager, r io.Reader, opts ImportJSONLOptions, s
 			if singleCollectionOnly && len(hdr.Collections) != 1 {
 				return stats, fmt.Errorf("collections: JSONL line %d: ImportCollectionJSONL requires exactly 1 collection, got %d", lineNum, len(hdr.Collections))
 			}
+			headerCols = make(map[string]struct{}, len(hdr.Collections))
+			for _, name := range hdr.Collections {
+				if name == "" {
+					return stats, fmt.Errorf("collections: JSONL line %d: header declares empty collection name", lineNum)
+				}
+				if _, dup := headerCols[name]; dup {
+					return stats, fmt.Errorf("collections: JSONL line %d: header declares duplicate collection %q", lineNum, name)
+				}
+				headerCols[name] = struct{}{}
+			}
 			sawHeader = true
 
 		case bytes.Equal(env.recType, jsonlTypeCol):
@@ -1031,6 +1193,13 @@ func importJSONL(mgr *CollectionManager, r io.Reader, opts ImportJSONLOptions, s
 			}
 			if singleCollectionOnly && len(states) >= 1 {
 				return stats, fmt.Errorf("collections: JSONL line %d: ImportCollectionJSONL cannot import multiple collections", lineNum)
+			}
+			if batchBuf.active != nil {
+				prevName := batchBuf.active.name
+				if err := batchBuf.flush(); err != nil {
+					return stats, fmt.Errorf("collections: JSONL line %d collection %q: insert batch: %w", lineNum, prevName, err)
+				}
+				batchBuf.active = nil
 			}
 			_, _ = hasher.Write(line)
 			_, _ = hasher.Write(jsonlNewline)
@@ -1050,6 +1219,9 @@ func importJSONL(mgr *CollectionManager, r io.Reader, opts ImportJSONLOptions, s
 				return stats, fmt.Errorf("collections: JSONL line %d collection %q: meta.name %q mismatch", lineNum, colName, rec.Meta.Name)
 			}
 			rec.Meta.Name = colName
+			if _, declared := headerCols[colName]; !declared {
+				return stats, fmt.Errorf("collections: JSONL line %d collection %q: not declared in header", lineNum, colName)
+			}
 			if _, exists := states[colName]; exists {
 				return stats, fmt.Errorf("collections: JSONL line %d collection %q: duplicate collection definition", lineNum, colName)
 			}
@@ -1126,14 +1298,8 @@ func importJSONL(mgr *CollectionManager, r io.Reader, opts ImportJSONLOptions, s
 				sourceFormat:      sourceFormat,
 				targetFormat:      effectiveFormat,
 				overwriteExisting: overwriteExisting,
-				ids:               make([][]byte, 0, batchSize),
-				docs:              make([][]byte, 0, batchSize),
-				idArena:           make([]byte, 0, batchSize*24),
 			}
-			if effectiveFormat == DocumentFormatJSON {
-				st.docArena = make([]byte, 0, batchSize*256)
-			}
-			if effectiveFormat == DocumentFormatTemplateV1 {
+			if effectiveFormat == DocumentFormatTemplateV1 && !overwriteExisting {
 				st.t1Encoder = &TemplateV1Encoder{}
 			}
 			states[colName] = st
@@ -1149,6 +1315,16 @@ func importJSONL(mgr *CollectionManager, r io.Reader, opts ImportJSONLOptions, s
 			var tr jsonlTrailerRecord
 			if err := json.Unmarshal(line, &tr); err != nil {
 				return stats, fmt.Errorf("collections: JSONL line %d: invalid trailer: %w", lineNum, err)
+			}
+			if len(states) != len(headerCols) {
+				var missing []string
+				for name := range headerCols {
+					if _, seen := states[name]; !seen {
+						missing = append(missing, name)
+					}
+				}
+				sort.Strings(missing)
+				return stats, fmt.Errorf("collections: JSONL line %d: missing schema records for header collections %v", lineNum, missing)
 			}
 			if tr.Collections != stats.Collections {
 				return stats, fmt.Errorf("collections: JSONL line %d: trailer collection count mismatch (got %d, want %d)", lineNum, stats.Collections, tr.Collections)
@@ -1175,15 +1351,23 @@ func importJSONL(mgr *CollectionManager, r io.Reader, opts ImportJSONLOptions, s
 		return stats, errors.New("collections: truncated JSONL stream: missing trailer record")
 	}
 
+	if batchBuf.active != nil {
+		prevName := batchBuf.active.name
+		if err := batchBuf.flush(); err != nil {
+			return stats, fmt.Errorf("collections: collection %q final insert batch: %w", prevName, err)
+		}
+		batchBuf.active = nil
+	}
+
 	for _, st := range stateOrder {
-		if err := st.flushBatch(); err != nil {
-			return stats, fmt.Errorf("collections: collection %q final insert batch: %w", st.name, err)
-		}
 		stats.CollectionCounts[st.name] = st.count
-		if err := st.col.Flush(); err != nil {
-			return stats, fmt.Errorf("collections: collection %q flush: %w", st.name, err)
+		needsVectorRebuild := rebuildVectorIndexes && len(st.meta.VectorIndexes) > 0
+		if flushAndCheckpoint || needsVectorRebuild {
+			if err := st.col.Flush(); err != nil {
+				return stats, fmt.Errorf("collections: collection %q flush: %w", st.name, err)
+			}
 		}
-		if rebuildVectorIndexes && len(st.meta.VectorIndexes) > 0 {
+		if needsVectorRebuild {
 			for _, vi := range st.meta.VectorIndexes {
 				if _, err := st.col.RebuildVectorIndex(vi.Name); err != nil {
 					return stats, fmt.Errorf("collections: collection %q rebuild vector index %q: %w", st.name, vi.Name, err)
@@ -1192,10 +1376,10 @@ func importJSONL(mgr *CollectionManager, r io.Reader, opts ImportJSONLOptions, s
 		}
 	}
 
-	if err := mgr.FlushAll(); err != nil {
-		return stats, fmt.Errorf("collections: flush all after JSONL import: %w", err)
-	}
 	if flushAndCheckpoint {
+		if err := mgr.FlushAll(); err != nil {
+			return stats, fmt.Errorf("collections: flush all after JSONL import: %w", err)
+		}
 		if err := mgr.CheckpointStorage(); err != nil {
 			return stats, fmt.Errorf("collections: checkpoint storage after JSONL import: %w", err)
 		}
