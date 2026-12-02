@@ -1045,3 +1045,88 @@ func TestStorageLayoutTypedColumnInt64DocumentFallbackBinaryRows(t *testing.T) {
 		})
 	}
 }
+
+func TestColumnRetainedPayloadEncodingStatus(t *testing.T) {
+	cols := testStorageLayoutSampleColumns()
+	tests := []struct {
+		name         string
+		cfg          *ColumnStoreConfig
+		wantEncoding string
+		wantStatus   string
+	}{
+		{
+			name:         "nil_config",
+			cfg:          nil,
+			wantEncoding: string(ColumnRetainedPayloadEncodingNone),
+			wantStatus:   "not_configured",
+		},
+		{
+			name:         "full_json",
+			cfg:          NewProjectedColumnSidecarConfigForFormat(DocumentFormatJSON, cols, nil, nil),
+			wantEncoding: string(ColumnRetainedPayloadEncodingJSON),
+			wantStatus:   "active_json_full_retained_payload",
+		},
+		{
+			name:         "full_template_v1",
+			cfg:          NewProjectedColumnSidecarConfigForFormat(DocumentFormatTemplateV1, cols, nil, nil),
+			wantEncoding: string(ColumnRetainedPayloadEncodingTemplateV1),
+			wantStatus:   "active_template_v1_full_retained_payload",
+		},
+		{
+			name:         "full_bson",
+			cfg:          NewProjectedColumnSidecarConfigForFormat(DocumentFormatBSON, cols, nil, nil),
+			wantEncoding: string(ColumnRetainedPayloadEncodingBSON),
+			wantStatus:   "active_bson_full_retained_payload",
+		},
+		{
+			name: "full_default_empty_encoding",
+			cfg: &ColumnStoreConfig{
+				Enabled:         true,
+				Columns:         cols,
+				RetainedPayload: ColumnRetainedPayloadFull,
+			},
+			wantEncoding: string(ColumnRetainedPayloadEncodingJSON),
+			wantStatus:   "active_json_full_retained_payload",
+		},
+		{
+			name: "shredded_semantic_stream_v1",
+			cfg: &ColumnStoreConfig{
+				Enabled:                 true,
+				Columns:                 cols,
+				RetainedPayload:         ColumnRetainedPayloadNonColumn,
+				RetainedPayloadEncoding: ColumnRetainedPayloadEncodingSemanticStreamV1,
+			},
+			wantEncoding: string(ColumnRetainedPayloadEncodingSemanticStreamV1),
+			wantStatus:   "active_semantic_stream_v1_non_column_retained_payload",
+		},
+		{
+			name: "none_policy",
+			cfg: &ColumnStoreConfig{
+				Enabled:         true,
+				Columns:         cols,
+				RetainedPayload: ColumnRetainedPayloadNone,
+			},
+			wantEncoding: string(ColumnRetainedPayloadEncodingNone),
+			wantStatus:   "inactive_no_retained_payload",
+		},
+		{
+			name: "full_unsupported_encoding",
+			cfg: &ColumnStoreConfig{
+				Enabled:                 true,
+				Columns:                 cols,
+				RetainedPayload:         ColumnRetainedPayloadFull,
+				RetainedPayloadEncoding: ColumnRetainedPayloadEncoding("bogus"),
+			},
+			wantEncoding: string(ColumnRetainedPayloadEncodingUnavailable),
+			wantStatus:   "unavailable_unsupported_retained_payload_encoding_bogus",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			gotEnc, gotStatus := ColumnRetainedPayloadEncodingStatus(tc.cfg)
+			if gotEnc != tc.wantEncoding || gotStatus != tc.wantStatus {
+				t.Fatalf("ColumnRetainedPayloadEncodingStatus=(%q, %q), want (%q, %q)", gotEnc, gotStatus, tc.wantEncoding, tc.wantStatus)
+			}
+		})
+	}
+}
