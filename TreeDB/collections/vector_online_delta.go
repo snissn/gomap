@@ -290,11 +290,19 @@ type onlineVectorIndexState struct {
 	arenaLive     int
 	docIDToSlot   map[string]int
 
-	genSeq        uint64
-	mutationEpoch uint64
-	hydrated      bool
-	overflowed    bool
-	compacting    atomic.Bool
+	genSeq            uint64
+	mutationEpoch     uint64
+	hydrated          bool
+	overflowed        bool
+	compacting        atomic.Bool
+	pendingCompaction atomic.Bool
+	cleanBase         atomic.Pointer[onlineCleanBaseToken]
+}
+
+type onlineCleanBaseToken struct {
+	commitSeq  uint64
+	systemRoot uint64
+	status     VectorIndexStatus
 }
 
 func newOnlineVectorIndexState(def VectorIndexDefinition) *onlineVectorIndexState {
@@ -609,6 +617,7 @@ func (cs *onlineVectorCollectionState) markAllUnhydrated() {
 	}
 	cs.mu.RUnlock()
 	for _, st := range states {
+		st.cleanBase.Store(nil)
 		st.mu.Lock()
 		st.hydrated = false
 		st.publishLocked()
@@ -937,6 +946,23 @@ func (c *Collection) onlineVectorSnapshot(indexName string) (*onlineVectorIndexS
 	if err := c.flushBufferedWrites(); err != nil {
 		return nil, VectorIndexStatus{}, err
 	}
+	if stateTok, ok := c.db.StateToken(); ok {
+		if cs := c.getOnlineVectorCollectionState(); cs != nil {
+			cs.mu.RLock()
+			st := cs.indexes[indexName]
+			cs.mu.RUnlock()
+			if st != nil {
+				if clean := st.cleanBase.Load(); clean != nil &&
+					clean.commitSeq == stateTok.CommitSeq &&
+					clean.systemRoot == stateTok.SystemRootPageID {
+					cur := st.snapshot.Load()
+					if cur == nil || !cur.hydrated || !cur.HasOnlineOverlay() {
+						return nil, clean.status, nil
+					}
+				}
+			}
+		}
+	}
 	snap := c.db.AcquireSnapshot()
 	if snap == nil {
 		return nil, VectorIndexStatus{}, backenddb.ErrClosed
@@ -985,12 +1011,18 @@ func (c *Collection) onlineVectorSnapshot(indexName string) (*onlineVectorIndexS
 	cur := st.snapshot.Load()
 	if status.Loaded {
 		// Base column_graph matches the current manifest snapshot 100%.
-		// If there is no active online overlay, let the caller take the
-		// existing zero-overhead fast path directly.
+		// Cache the verified clean-base (commitSeq, systemRoot) token so
+		// subsequent clean-base searches skip manifest decoding entirely.
 		if cur == nil || !cur.hydrated || !cur.HasOnlineOverlay() {
+			st.cleanBase.Store(&onlineCleanBaseToken{
+				commitSeq:  snapshotCommitSeq(snap),
+				systemRoot: snapshotSystemRoot(snap),
+				status:     status,
+			})
 			return nil, status, nil
 		}
 	}
+	st.cleanBase.Store(nil)
 	if cur != nil && cur.hydrated && cur.def.Metric == def.Metric && cur.def.Dimensions == def.Dimensions && cur.def.Field == def.Field {
 		if !status.Loaded && status.Reason != VectorIndexReasonColumnGraphUnsupportedVisibility {
 			return cur, status, nil
@@ -1019,7 +1051,7 @@ func onlineBasePackVectorMatchesPrimary(metric VectorMetric, packVec, primaryVec
 	}
 	for i, v := range primaryVec {
 		normalized := v * invNorm
-		if math.Abs(float64(packVec[i]-normalized)) > 1e-5 {
+		if math.Float32bits(packVec[i]) != math.Float32bits(normalized) {
 			return false
 		}
 	}
@@ -1318,6 +1350,23 @@ func (c *Collection) searchVectorIndexOnlineDeltaOnly(opts VectorIndexSearchOpti
 	if !opts.IncludeDocuments && documentFetchOptionsHasProjection(opts.DocumentFetchOptions) {
 		return VectorIndexSearchResponse{}, errors.New("collections: vector index document projection requires IncludeDocuments")
 	}
+	queryMode, qErr := normalizeVectorIndexSearchQueryMode(opts.QueryMode, opts.QuantizedIndexName, opts.QuantizedRerankCandidates, opts.TopK)
+	if qErr != nil {
+		return VectorIndexSearchResponse{}, qErr
+	}
+	if queryMode != columnVectorGraphNativeSearchQueryModeExact {
+		return VectorIndexSearchResponse{
+			IndexName: onlineSnap.def.Name,
+			Strategy:  onlineSnap.def.Strategy,
+			Status: VectorIndexStatus{
+				Name:          onlineSnap.def.Name,
+				Strategy:      onlineSnap.def.Strategy,
+				State:         VectorIndexStateColumnGraphRebuildNeeded,
+				Reason:        VectorIndexReasonColumnGraphRebuildNeeded,
+				RebuildNeeded: true,
+			},
+		}, fmt.Errorf("%w: quantized query mode %q requires a built column_graph with quantized assets; online_delta serves exact float32 only", ErrVectorIndexSearchUnavailable, opts.QueryMode)
+	}
 	if onlineSnap.overflowed {
 		return VectorIndexSearchResponse{
 			IndexName: onlineSnap.def.Name,
@@ -1536,29 +1585,39 @@ func (c *Collection) searchVectorIndexOnlineHybrid(opts VectorIndexSearchOptions
 		}
 		pack, _, ok := c.openOnlineBaseHNSWSearchPackAtSnapshot(onlineSnap.def, snap)
 		_ = snap.Close()
-		if ok && pack != nil {
-			defer func() { _ = pack.Close() }()
-			var scratch columnVectorGraphNativeSearchScratch
-			rawBase, searchStats, searchErr := pack.searchCosineWithContext(context.Background(), opts.Query, columnVectorGraphNativeSearchOptions{
-				TopK:                      opts.TopK,
-				EfSearch:                  efSearch,
-				ScoreBatchMode:            opts.scoreBatchMode,
-				StatsMode:                 statsMode,
-				QueryMode:                 queryMode,
-				QuantizedIndexName:        opts.QuantizedIndexName,
-				QuantizedRerankCandidates: opts.QuantizedRerankCandidates,
-				TombstonedOrdinals:        onlineSnap.TombstoneBitset(),
-			}, &scratch)
-			baseResp.Stats = vectorIndexSearchStatsFromInternal(searchStats, columnPhysicalRowReaderStats{})
-			if searchErr != nil {
-				return baseResp, searchErr
+		if !ok || pack == nil {
+			baseResp.Path = ""
+			baseResp.Status = VectorIndexStatus{
+				Name:          onlineSnap.def.Name,
+				Strategy:      onlineSnap.def.Strategy,
+				State:         VectorIndexStateColumnGraphRebuildNeeded,
+				Reason:        VectorIndexReasonColumnGraphAssetMismatch,
+				Loaded:        false,
+				RebuildNeeded: true,
 			}
-			usedBasePack = true
-			if len(rawBase) > 0 {
-				baseResults, err = copyVectorIndexSearchResultsToOwned(rawBase)
-				if err != nil {
-					return baseResp, err
-				}
+			return baseResp, fmt.Errorf("%w: online_hybrid_hnsw base hnsw_search_pack unavailable for %q", ErrVectorIndexSearchUnavailable, onlineSnap.def.Name)
+		}
+		defer func() { _ = pack.Close() }()
+		var scratch columnVectorGraphNativeSearchScratch
+		rawBase, searchStats, searchErr := pack.searchCosineWithContext(context.Background(), opts.Query, columnVectorGraphNativeSearchOptions{
+			TopK:                      opts.TopK,
+			EfSearch:                  efSearch,
+			ScoreBatchMode:            opts.scoreBatchMode,
+			StatsMode:                 statsMode,
+			QueryMode:                 queryMode,
+			QuantizedIndexName:        opts.QuantizedIndexName,
+			QuantizedRerankCandidates: opts.QuantizedRerankCandidates,
+			TombstonedOrdinals:        onlineSnap.TombstoneBitset(),
+		}, &scratch)
+		baseResp.Stats = vectorIndexSearchStatsFromInternal(searchStats, columnPhysicalRowReaderStats{})
+		if searchErr != nil {
+			return baseResp, searchErr
+		}
+		usedBasePack = true
+		if len(rawBase) > 0 {
+			baseResults, err = copyVectorIndexSearchResultsToOwned(rawBase)
+			if err != nil {
+				return baseResp, err
 			}
 		}
 	}

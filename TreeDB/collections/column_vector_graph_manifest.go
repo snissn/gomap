@@ -846,8 +846,8 @@ func (c *Collection) columnGraphVectorIndexStatusAndOptionalPackAtSnapshot(name 
 		return status, nil, 0, nil
 	}
 	if !columnManifestIdentityValueEqual(*cfg.ActiveManifest, *cfg.RecoveryAuthoritativeManifest) {
-		status.State = VectorIndexStateColumnGraphRebuildNeeded
-		status.Reason = VectorIndexReasonColumnGraphRebuildNeeded
+		status.State = VectorIndexStateColumnGraphUnavailable
+		status.Reason = VectorIndexReasonColumnGraphCorrupt
 		status.RebuildNeeded = true
 		return status, nil, 0, nil
 	}
@@ -889,23 +889,39 @@ func (c *Collection) columnGraphVectorIndexStatusAndOptionalPackAtSnapshot(name 
 		baseChecksum = computed
 		baseChecksumOK = true
 	}
-	if openPack {
-		graphRec, ok := findColumnVectorGraphManifestRecord(records, def.Name)
-		if ok {
-			if graph, gErr := decodeColumnVectorGraphManifestRecord(graphRec.value); gErr == nil && columnVectorGraphDefinitionParametersMatch(&graph, &def) {
-				if stateRec, sOK := findColumnVectorIndexStateRecord(records, def.Name); sOK {
-					if state, sErr := decodeColumnVectorIndexStateRecord(stateRec.value); sErr == nil {
-						if pack, _, pErr := c.openColumnHNSWSearchPackPreparedViewForReaderNoTimer(catalog.meta.Name, *cfg, def, graph, state); pErr == nil && pack != nil {
-							return status, pack, graph.BaseManifestGeneration, nil
-						}
-					}
-				}
-			}
-		}
-		return status, nil, 0, nil
-	}
 	stOut, rErr := columnGraphVectorIndexStatusForRecords(c.db.ColumnAssetRootDir(), catalog.meta.Name, cfg, def, records, baseChecksum, baseChecksumOK)
-	return stOut, nil, 0, rErr
+	if rErr != nil || !openPack {
+		return stOut, nil, 0, rErr
+	}
+	if isOnlineVectorFailClosedReason(stOut.Reason) || (!stOut.Loaded && stOut.Reason != VectorIndexReasonColumnGraphUnsupportedVisibility) {
+		return stOut, nil, 0, nil
+	}
+	graphRec, ok := findColumnVectorGraphManifestRecord(records, def.Name)
+	if !ok {
+		return stOut, nil, 0, nil
+	}
+	graph, gErr := decodeColumnVectorGraphManifestRecord(graphRec.value)
+	if gErr != nil || !columnVectorGraphDefinitionParametersMatch(&graph, &def) {
+		return stOut, nil, 0, nil
+	}
+	stateRec, sOK := findColumnVectorIndexStateRecord(records, def.Name)
+	if !sOK {
+		return stOut, nil, 0, nil
+	}
+	state, sErr := decodeColumnVectorIndexStateRecord(stateRec.value)
+	if sErr != nil {
+		return stOut, nil, 0, nil
+	}
+	if state.BaseManifestGeneration != graph.BaseManifestGeneration ||
+		state.BaseManifestChecksum != graph.BaseManifestChecksum ||
+		state.BaseSchemaHash != graph.BaseSchemaHash {
+		return stOut, nil, 0, nil
+	}
+	pack, _, pErr := c.openColumnHNSWSearchPackPreparedViewForReaderNoTimer(catalog.meta.Name, *cfg, def, graph, state)
+	if pErr != nil || pack == nil {
+		return stOut, nil, 0, nil
+	}
+	return stOut, pack, graph.BaseManifestGeneration, nil
 }
 
 // Both manifest formats share the original graph/TVIS and physical asset validator.

@@ -1083,3 +1083,161 @@ func TestOnlineVectorInvalidReplacementRemovesStaleSlot(t *testing.T) {
 		t.Fatalf("after zero-norm replacement results=%+v want 0 results", resp3.Results)
 	}
 }
+
+func TestOnlineVectorExactEqualitySmallUpdateReopen(t *testing.T) {
+	dir := t.TempDir()
+	d, mgr, col, def := openOnlineColumnGraphTestCollection(t, dir, VectorMetricCosine, 3, 4096)
+
+	for _, item := range []struct {
+		id  string
+		vec []float32
+	}{
+		{"doc-a", []float32{1, 0, 0}},
+		{"doc-b", []float32{0, 1, 0}},
+		{"doc-c", []float32{0, 0, 1}},
+		{"doc-d", []float32{0.5, 0.5, 0}},
+		{"doc-e", []float32{0, 0.5, 0.5}},
+		{"doc-f", []float32{0.5, 0, 0.5}},
+	} {
+		if _, err := col.Insert([]byte(item.id), makeOnlineJSONDoc(t, item.id, item.vec, "v1")); err != nil {
+			t.Fatalf("Insert %s: %v", item.id, err)
+		}
+	}
+	if _, err := col.CompactVectorIndex(context.Background(), def.Name); err != nil {
+		t.Fatalf("CompactVectorIndex: %v", err)
+	}
+
+	// Small score-changing update (1e-6 component delta): MUST NOT be treated as unchanged on reopen!
+	if _, _, err := col.Update([]byte("doc-a"), func(_ []byte) ([]byte, bool, error) {
+		return makeOnlineJSONDoc(t, "doc-a", []float32{1, 1e-6, 0}, "v2"), true, nil
+	}); err != nil {
+		t.Fatalf("Update doc-a: %v", err)
+	}
+	if err := d.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	_ = mgr.Close()
+	_ = d.Close()
+
+	d2 := openCollectionCommandWALDB(t, dir)
+	mgr2 := NewCollectionManager(d2)
+	defer func() {
+		_ = mgr2.Close()
+		_ = d2.Close()
+	}()
+	col2, err := mgr2.OpenCollection("docs")
+	if err != nil {
+		t.Fatalf("OpenCollection reopen: %v", err)
+	}
+	snap, _, err := col2.onlineVectorSnapshot(def.Name)
+	if err != nil {
+		t.Fatalf("onlineVectorSnapshot reopen: %v", err)
+	}
+	if snap == nil || snap.TombstoneCount() != 1 || snap.DeltaLiveCount() != 1 {
+		t.Fatalf("reopen snap=%+v want TombstoneCount=1 DeltaLiveCount=1 for 1e-6 cosine update", snap)
+	}
+}
+
+func TestOnlineVectorDeltaRejectsQuantizedQueryModes(t *testing.T) {
+	dir := t.TempDir()
+	d, err := backenddb.Open(backenddb.Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	mgr := NewCollectionManager(d)
+	defer func() {
+		_ = mgr.Close()
+		_ = d.Close()
+	}()
+	def := VectorIndexDefinition{
+		Name:       "emb_q",
+		Field:      "embedding",
+		Metric:     VectorMetricCosine,
+		Dimensions: 3,
+		Strategy:   VectorIndexStrategyColumnGraph,
+	}
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name:          "items",
+		Options:       CollectionOptions{DocumentFormat: DocumentFormatJSON},
+		VectorIndexes: []VectorIndexDefinition{def},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("items")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	if _, err := col.Insert([]byte("d1"), makeOnlineJSONDoc(t, "d1", []float32{1, 0, 0}, "v1")); err != nil {
+		t.Fatalf("Insert d1: %v", err)
+	}
+
+	for _, mode := range []VectorIndexQueryMode{VectorIndexQueryModeQuantizedOnly, VectorIndexQueryModeQuantizedRerank} {
+		resp, err := col.SearchVectorIndex(VectorIndexSearchOptions{
+			IndexName:          def.Name,
+			Query:              []float32{1, 0, 0},
+			TopK:               1,
+			QueryMode:          mode,
+			QuantizedIndexName: "q_scalar_u8",
+		})
+		if !errors.Is(err, ErrVectorIndexSearchUnavailable) {
+			t.Fatalf("mode=%q err=%v want ErrVectorIndexSearchUnavailable (never substitute exact float32)", mode, err)
+		}
+		if len(resp.Results) != 0 || resp.Path != "" {
+			t.Fatalf("mode=%q resp=%+v want empty fail-closed response", mode, resp)
+		}
+	}
+}
+
+func TestOnlineVectorHybridMissingBasePackFailsClosed(t *testing.T) {
+	dir := t.TempDir()
+	d, err := backenddb.Open(backenddb.Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	mgr := NewCollectionManager(d)
+	defer func() {
+		_ = mgr.Close()
+		_ = d.Close()
+	}()
+	def := VectorIndexDefinition{
+		Name:       "emb_hybrid_fc",
+		Field:      "embedding",
+		Metric:     VectorMetricCosine,
+		Dimensions: 3,
+		Strategy:   VectorIndexStrategyColumnGraph,
+	}
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name:          "items",
+		Options:       CollectionOptions{DocumentFormat: DocumentFormatJSON},
+		VectorIndexes: []VectorIndexDefinition{def},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("items")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	// Simulate an online snapshot referencing a base generation with live rows
+	// whose base hnsw_search_pack cannot be opened.
+	st := newOnlineVectorIndexState(def)
+	st.mu.Lock()
+	st.baseGraphGeneration = 42
+	st.baseRowCount = 5
+	st.upsertLocked([]byte("delta-only"), []float32{1, 0, 0}, false)
+	st.hydrated = true
+	snap := st.publishLocked()
+	st.mu.Unlock()
+
+	resp, err := col.searchVectorIndexOnlineHybrid(VectorIndexSearchOptions{
+		IndexName: def.Name,
+		Query:     []float32{1, 0, 0},
+		TopK:      1,
+	}, snap)
+	if !errors.Is(err, ErrVectorIndexSearchUnavailable) {
+		t.Fatalf("missing base pack err=%v want ErrVectorIndexSearchUnavailable", err)
+	}
+	if resp.Status.Loaded || resp.Status.Reason != VectorIndexReasonColumnGraphAssetMismatch || len(resp.Results) != 0 {
+		t.Fatalf("missing base pack resp=%+v want fail-closed Loaded=false AssetMismatch", resp)
+	}
+}

@@ -143,11 +143,15 @@ func (c *Collection) maybeTriggerAutoCompaction(cs *onlineVectorCollectionState,
 		return
 	}
 	if !st.compacting.CompareAndSwap(false, true) {
-		return
+		st.pendingCompaction.Store(true)
+		if !st.compacting.CompareAndSwap(false, true) {
+			return
+		}
 	}
 	cs.bgMu.Lock()
 	if cs.closed.Load() || (c.manager != nil && c.manager.isClosing()) || (c.db != nil && c.db.IsClosing()) {
 		cs.bgMu.Unlock()
+		st.pendingCompaction.Store(false)
 		st.compacting.Store(false)
 		return
 	}
@@ -159,6 +163,28 @@ func (c *Collection) maybeTriggerAutoCompaction(cs *onlineVectorCollectionState,
 	go func() {
 		defer cs.bgWG.Done()
 		defer st.compacting.Store(false)
-		_, _ = c.CompactVectorIndex(ctx, indexName)
+		for {
+			st.pendingCompaction.Store(false)
+			if cs.closed.Load() || ctx.Err() != nil {
+				return
+			}
+			if _, err := c.CompactVectorIndex(ctx, indexName); err != nil {
+				if cs.closed.Load() || ctx.Err() != nil {
+					return
+				}
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(50 * time.Millisecond):
+				}
+				return
+			}
+			if !st.pendingCompaction.Load() {
+				st.compacting.Store(false)
+				if !st.pendingCompaction.Load() || !st.compacting.CompareAndSwap(false, true) {
+					return
+				}
+			}
+		}
 	}()
 }
