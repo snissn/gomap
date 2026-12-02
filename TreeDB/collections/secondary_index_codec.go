@@ -94,10 +94,13 @@ func compareCoveringNumericValues(a, b CoveringIndexValue) (int, bool) {
 	// Fast path for infinities/NaN before exact rational comparison.
 	if a.Kind == ProjectedScalarFloat64 && (math.IsNaN(a.Float64) || math.IsInf(a.Float64, 0)) {
 		if math.IsNaN(a.Float64) {
-			return 0, false
+			if b.Kind == ProjectedScalarFloat64 && math.IsNaN(b.Float64) {
+				return 0, true
+			}
+			return -1, true
 		}
 		if b.Kind == ProjectedScalarFloat64 && math.IsNaN(b.Float64) {
-			return 0, false
+			return 1, true
 		}
 		if b.Kind == ProjectedScalarFloat64 && math.IsInf(b.Float64, 0) {
 			if a.Float64 < b.Float64 {
@@ -115,7 +118,7 @@ func compareCoveringNumericValues(a, b CoveringIndexValue) (int, bool) {
 	}
 	if b.Kind == ProjectedScalarFloat64 && (math.IsNaN(b.Float64) || math.IsInf(b.Float64, 0)) {
 		if math.IsNaN(b.Float64) {
-			return 0, false
+			return 1, true
 		}
 		if math.IsInf(b.Float64, 1) {
 			return -1, true
@@ -130,11 +133,120 @@ func compareCoveringNumericValues(a, b CoveringIndexValue) (int, bool) {
 	return ra.Cmp(rb), true
 }
 
+// coveringValueTypeRank returns the canonical BSON ordered-v2 cross-type sort
+// rank matching bson_index_key_codec_v2.go tag ordering:
+// Missing < Null < Number < String < ObjectID < Bool < DateTime < Timestamp.
+func coveringValueTypeRank(v CoveringIndexValue) int {
+	if v.IsBSONTimestamp {
+		return 7
+	}
+	if v.IsTime {
+		return 6
+	}
+	if v.IsObjectID {
+		return 4
+	}
+	if v.IsDecimal {
+		return 2
+	}
+	switch v.Kind {
+	case ProjectedScalarMissing:
+		return 0
+	case ProjectedScalarNull:
+		return 1
+	case ProjectedScalarInt64, ProjectedScalarFloat64:
+		return 2
+	case ProjectedScalarString:
+		return 3
+	case ProjectedScalarBool:
+		return 5
+	default:
+		return 8
+	}
+}
+
 func compareCoveringIndexValues(a, b CoveringIndexValue) (int, bool) {
-	if a.IsBSONTimestamp || b.IsBSONTimestamp {
-		if !a.IsBSONTimestamp || !b.IsBSONTimestamp {
-			return 0, false
+	ra, rb := coveringValueTypeRank(a), coveringValueTypeRank(b)
+	if ra < rb {
+		return -1, true
+	}
+	if ra > rb {
+		return 1, true
+	}
+	switch ra {
+	case 0, 1:
+		return 0, true
+	case 2:
+		if a.IsDecimal || b.IsDecimal {
+			return compareCoveringNumericValues(a, b)
 		}
+		if a.Kind == ProjectedScalarInt64 && b.Kind == ProjectedScalarInt64 {
+			if a.Int64 < b.Int64 {
+				return -1, true
+			}
+			if a.Int64 > b.Int64 {
+				return 1, true
+			}
+			return 0, true
+		}
+		if a.Kind == ProjectedScalarFloat64 && b.Kind == ProjectedScalarFloat64 {
+			aNaN, bNaN := math.IsNaN(a.Float64), math.IsNaN(b.Float64)
+			if aNaN || bNaN {
+				if aNaN && bNaN {
+					return 0, true
+				}
+				if aNaN {
+					return -1, true
+				}
+				return 1, true
+			}
+			if a.Float64 < b.Float64 {
+				return -1, true
+			}
+			if a.Float64 > b.Float64 {
+				return 1, true
+			}
+			return 0, true
+		}
+		if a.Kind == ProjectedScalarInt64 && b.Kind == ProjectedScalarFloat64 {
+			if math.IsNaN(b.Float64) {
+				return 1, true
+			}
+			return compareInt64Float64(a.Int64, b.Float64)
+		}
+		if a.Kind == ProjectedScalarFloat64 && b.Kind == ProjectedScalarInt64 {
+			if math.IsNaN(a.Float64) {
+				return -1, true
+			}
+			c, ok := compareInt64Float64(b.Int64, a.Float64)
+			return -c, ok
+		}
+		return 0, false
+	case 3, 4:
+		if a.String < b.String {
+			return -1, true
+		}
+		if a.String > b.String {
+			return 1, true
+		}
+		return 0, true
+	case 5:
+		if a.Bool == b.Bool {
+			return 0, true
+		}
+		if !a.Bool && b.Bool {
+			return -1, true
+		}
+		return 1, true
+	case 6:
+		if a.Timestamp < b.Timestamp {
+			return -1, true
+		}
+		if a.Timestamp > b.Timestamp {
+			return 1, true
+		}
+		return 0, true
+	case 7:
 		if a.TimestampT < b.TimestampT {
 			return -1, true
 		}
@@ -148,83 +260,9 @@ func compareCoveringIndexValues(a, b CoveringIndexValue) (int, bool) {
 			return 1, true
 		}
 		return 0, true
+	default:
+		return 0, false
 	}
-	if a.IsObjectID || b.IsObjectID {
-		if !a.IsObjectID || !b.IsObjectID {
-			return 0, false
-		}
-		if a.String < b.String {
-			return -1, true
-		}
-		if a.String > b.String {
-			return 1, true
-		}
-		return 0, true
-	}
-	if a.IsTime || b.IsTime {
-		if !a.IsTime || !b.IsTime {
-			return 0, false
-		}
-		if a.Timestamp < b.Timestamp {
-			return -1, true
-		}
-		if a.Timestamp > b.Timestamp {
-			return 1, true
-		}
-		return 0, true
-	}
-	if a.IsDecimal || b.IsDecimal {
-		return compareCoveringNumericValues(a, b)
-	}
-	if a.Kind == b.Kind {
-		switch a.Kind {
-		case ProjectedScalarBool:
-			if a.Bool == b.Bool {
-				return 0, true
-			}
-			if !a.Bool && b.Bool {
-				return -1, true
-			}
-			return 1, true
-		case ProjectedScalarInt64:
-			if a.Int64 < b.Int64 {
-				return -1, true
-			}
-			if a.Int64 > b.Int64 {
-				return 1, true
-			}
-			return 0, true
-		case ProjectedScalarFloat64:
-			if math.IsNaN(a.Float64) || math.IsNaN(b.Float64) {
-				return 0, false
-			}
-			if a.Float64 < b.Float64 {
-				return -1, true
-			}
-			if a.Float64 > b.Float64 {
-				return 1, true
-			}
-			return 0, true
-		case ProjectedScalarString:
-			if a.String < b.String {
-				return -1, true
-			}
-			if a.String > b.String {
-				return 1, true
-			}
-			return 0, true
-		default:
-			return 0, false
-		}
-	}
-	if a.Kind == ProjectedScalarInt64 && b.Kind == ProjectedScalarFloat64 {
-		return compareInt64Float64(a.Int64, b.Float64)
-	}
-	if a.Kind == ProjectedScalarFloat64 && b.Kind == ProjectedScalarInt64 {
-		c, ok := compareInt64Float64(b.Int64, a.Float64)
-		return -c, ok
-	}
-	return 0, false
 }
 
 // appendAnyIndexKeyComponentV2 encodes a Go/JSON/BSON scalar into the shared

@@ -118,6 +118,14 @@ func (c *Collection) RunCoveringIndexQuery(ctx context.Context, req CoveringInde
 		return CoveringIndexQueryResult{}, fmt.Errorf("collections: covering index query %q cannot run on multikey index %q (one document may emit multiple entries)", req.Kind, idx.Name)
 	}
 
+	// Legacy single-field typed indexes (string/int64/double/bool) omit missing
+	// and null fields even when Sparse==false, so an unbounded COUNT(*) would
+	// undercount unless the caller explicitly opts in or supplies a range bound.
+	unboundedRange := len(req.Prefix) == 0 && (req.Lower.Unbounded || req.Lower.Value == nil) && (req.Upper.Unbounded || req.Upper.Value == nil)
+	if idx.ValueType != IndexValueBSONOrderedV2 && req.Kind == CoveringIndexQueryCount && unboundedRange && !req.AllowPartialOrSparse {
+		return CoveringIndexQueryResult{}, fmt.Errorf("collections: unbounded covering count on legacy typed index %q omits missing/null documents; set AllowPartialOrSparse=true or provide a range bound", idx.Name)
+	}
+
 	// Fail closed on Sparse or PartialFilter unless explicitly opted in or matched.
 	if idx.Sparse {
 		if !req.AllowPartialOrSparse {

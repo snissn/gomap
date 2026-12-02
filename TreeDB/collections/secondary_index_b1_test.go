@@ -1017,6 +1017,8 @@ func TestPartialFilterPreservesLargeInt64AcrossReopen(t *testing.T) {
 			res, err := col.RunCoveringIndexQuery(context.Background(), CoveringIndexQueryRequest{
 				IndexName:          "partial_big",
 				Kind:               CoveringIndexQueryCount,
+				Lower:              IndexRangeBound{Value: "hit", Inclusive: true},
+				Upper:              IndexRangeBound{Value: "hit", Inclusive: true},
 				QueryPartialFilter: pf,
 			})
 			if err != nil || res.Count != 1 {
@@ -1758,5 +1760,78 @@ func TestCoveringLegacyDoubleAndLargeTTLNoOverflowAndArrayResidual(t *testing.T)
 	})
 	if err != nil || len(qRes.Rows) != 1 || string(qRes.Rows[0].ID) != "p1" {
 		t.Fatalf("array residual filter got rows=%+v err=%v want [p1]", qRes.Rows, err)
+	}
+}
+
+func TestCoveringLegacyCountRequiresOptInAndMixedTypeMinMax(t *testing.T) {
+	db, err := backenddb.Open(backenddb.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	mgr := NewCollectionManager(db)
+	defer func() { _ = mgr.Close() }()
+
+	_, err = mgr.CreateCollection(&CollectionMeta{
+		Name:    "mixed_cov",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+		Indexes: []IndexDefinition{
+			{Name: "by_name", Field: "name", ValueType: IndexValueString},
+			{Name: "by_mixed", Field: "v", ValueType: IndexValueBSONOrderedV2},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("mixed_cov")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := col.InsertBatch(
+		[][]byte{[]byte("d1"), []byte("d2"), []byte("d3")},
+		[][]byte{
+			b1MarshalDoc(t, DocumentFormatJSON, map[string]any{"_id": "d1", "name": "alice", "v": int64(1)}),
+			b1MarshalDoc(t, DocumentFormatJSON, map[string]any{"_id": "d2", "v": "zzz"}),
+			b1MarshalDoc(t, DocumentFormatJSON, map[string]any{"_id": "d3", "name": "bob", "v": true}),
+		},
+	); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+
+	ctx := context.Background()
+
+	// Unbounded COUNT on legacy string index must fail closed without AllowPartialOrSparse.
+	if _, err := col.RunCoveringIndexQuery(ctx, CoveringIndexQueryRequest{
+		IndexName: "by_name",
+		Kind:      CoveringIndexQueryCount,
+	}); err == nil {
+		t.Fatal("expected unbounded COUNT on legacy string index to fail closed without AllowPartialOrSparse")
+	}
+
+	// With AllowPartialOrSparse=true, unbounded COUNT succeeds and returns 2 (docs having "name").
+	cnt, err := col.RunCoveringIndexQuery(ctx, CoveringIndexQueryRequest{
+		IndexName:            "by_name",
+		Kind:                 CoveringIndexQueryCount,
+		AllowPartialOrSparse: true,
+	})
+	if err != nil || cnt.Count != 2 {
+		t.Fatalf("opt-in legacy COUNT=%d err=%v want 2", cnt.Count, err)
+	}
+
+	// Mixed-type ordered-v2 MIN/MAX: Number(1) < String("zzz") < Bool(true).
+	minRes, err := col.RunCoveringIndexQuery(ctx, CoveringIndexQueryRequest{
+		IndexName: "by_mixed",
+		Kind:      CoveringIndexQueryMin,
+	})
+	maxRes, err := col.RunCoveringIndexQuery(ctx, CoveringIndexQueryRequest{
+		IndexName: "by_mixed",
+		Kind:      CoveringIndexQueryMax,
+	})
+	if err != nil || !minRes.HasScalar || minRes.Scalar.Kind != ProjectedScalarInt64 || minRes.Scalar.Int64 != 1 {
+		t.Fatalf("mixed MIN=%+v err=%v want int64(1)", minRes, err)
+	}
+	if err != nil || !maxRes.HasScalar || maxRes.Scalar.Kind != ProjectedScalarBool || !maxRes.Scalar.Bool {
+		t.Fatalf("mixed MAX=%+v err=%v want bool(true)", maxRes, err)
 	}
 }
