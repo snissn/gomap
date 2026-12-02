@@ -928,6 +928,7 @@ type jsonlEnvelopeScratch struct {
 	recType    []byte
 	collection []byte
 	idB64      []byte
+	doc        []byte
 }
 
 // parseJSONLEnvelopeFast validates the full JSON line and extracts top-level
@@ -938,7 +939,7 @@ func parseJSONLEnvelopeFast(line []byte, scratch *jsonlEnvelopeScratch) (env par
 	if len(trimmed) < 2 || trimmed[0] != '{' || trimmed[len(trimmed)-1] != '}' || !json.Valid(trimmed) {
 		return env, errors.New("expected valid JSON object")
 	}
-	err = jsonparser.ObjectEach(trimmed, func(key, value []byte, dataType jsonparser.ValueType, _ int) error {
+	err = jsonparser.ObjectEach(trimmed, func(key, value []byte, dataType jsonparser.ValueType, offset int) error {
 		switch {
 		case bytes.Equal(key, jsonlKeyType):
 			if dataType != jsonparser.String {
@@ -985,7 +986,21 @@ func parseJSONLEnvelopeFast(line []byte, scratch *jsonlEnvelopeScratch) (env par
 		case bytes.Equal(key, jsonlKeyDoc):
 			env.hasDoc = true
 			env.docIsObj = dataType == jsonparser.Object
-			env.doc = value
+			if dataType == jsonparser.String {
+				// jsonparser strips outer quotes on String values; recover the exact
+				// raw JSON string token including quotes from trimmed.
+				start := offset - len(value) - 2
+				if start >= 0 && offset <= len(trimmed) && trimmed[start] == '"' && trimmed[offset-1] == '"' {
+					env.doc = trimmed[start:offset]
+				} else {
+					scratch.doc = append(scratch.doc[:0], '"')
+					scratch.doc = append(scratch.doc, value...)
+					scratch.doc = append(scratch.doc, '"')
+					env.doc = scratch.doc
+				}
+			} else {
+				env.doc = value
+			}
 		}
 		return nil
 	})
@@ -1112,13 +1127,16 @@ func importJSONL(mgr *CollectionManager, r io.Reader, opts ImportJSONLOptions, s
 			if len(idBytes) == 0 {
 				return stats, fmt.Errorf("collections: JSONL line %d collection %q: empty document id", lineNum, st.name)
 			}
-			if !env.hasDoc || !env.docIsObj || len(env.doc) == 0 {
-				return stats, fmt.Errorf("collections: JSONL line %d collection %q id %q: document must be a JSON object", lineNum, st.name, string(idBytes))
+			if !env.hasDoc || len(env.doc) == 0 {
+				return stats, fmt.Errorf("collections: JSONL line %d collection %q id %q: missing document payload", lineNum, st.name, string(idBytes))
 			}
 
 			var preparedDoc []byte
 			switch st.targetFormat {
 			case DocumentFormatTemplateV1:
+				if !env.docIsObj {
+					return stats, fmt.Errorf("collections: JSONL line %d collection %q id %q: template-v1 document must be a JSON object", lineNum, st.name, string(idBytes))
+				}
 				var encoded []byte
 				if st.overwriteExisting {
 					// UpdateBatch expects self-contained TD1I/TD1H documents.
@@ -1131,6 +1149,9 @@ func importJSONL(mgr *CollectionManager, r io.Reader, opts ImportJSONLOptions, s
 				}
 				preparedDoc = encoded
 			case DocumentFormatBSON:
+				if !env.docIsObj {
+					return stats, fmt.Errorf("collections: JSONL line %d collection %q id %q: BSON document must be a JSON object", lineNum, st.name, string(idBytes))
+				}
 				var rawBSON bson.Raw
 				canonical := st.sourceFormat == DocumentFormatBSON
 				if !canonical {

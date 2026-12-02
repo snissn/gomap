@@ -988,3 +988,86 @@ func TestMaterializeJSONInto_AliasedDestinationSafe(t *testing.T) {
 		t.Fatalf("MaterializeJSONInto mutated overlapping JSON source slice")
 	}
 }
+
+func TestMigrationJSONL_NonObjectJSONValues(t *testing.T) {
+	srcDB := openMigrationTestDBAt(t, t.TempDir())
+	srcMgr := NewCollectionManager(srcDB)
+	if _, err := srcMgr.CreateCollection(&CollectionMeta{
+		Name:    "scalars",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	srcCol, err := srcMgr.OpenCollection("scalars")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	records := []struct {
+		id  []byte
+		doc []byte
+	}{
+		{id: []byte("01-arr"), doc: []byte(`[1,2,3]`)},
+		{id: []byte("02-str"), doc: []byte(`"hello\nworld \"quoted\""`)},
+		{id: []byte("03-num"), doc: []byte(`42`)},
+		{id: []byte("04-bool"), doc: []byte(`true`)},
+		{id: []byte("05-null"), doc: []byte(`null`)},
+	}
+	ids := make([][]byte, len(records))
+	docs := make([][]byte, len(records))
+	for i, r := range records {
+		ids[i] = r.id
+		docs[i] = r.doc
+	}
+	if _, err := srcCol.InsertBatch(ids, docs); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+	if err := srcMgr.FlushAll(); err != nil {
+		t.Fatalf("FlushAll: %v", err)
+	}
+
+	var buf bytes.Buffer
+	expStats, err := ExportManagerJSONL(srcMgr, &buf, ExportJSONLOptions{})
+	if err != nil {
+		t.Fatalf("ExportManagerJSONL: %v", err)
+	}
+	if expStats.Documents != int64(len(records)) {
+		t.Fatalf("exported docs = %d, want %d", expStats.Documents, len(records))
+	}
+
+	// Preserving JSON format must import all non-object documents losslessly.
+	dstDB := openMigrationTestDBAt(t, t.TempDir())
+	dstMgr := NewCollectionManager(dstDB)
+	impStats, err := ImportManagerJSONL(dstMgr, bytes.NewReader(buf.Bytes()), ImportJSONLOptions{})
+	if err != nil {
+		t.Fatalf("ImportManagerJSONL (preserve JSON): %v", err)
+	}
+	if impStats.Documents != expStats.Documents || impStats.SHA256 != expStats.SHA256 {
+		t.Fatalf("import stats mismatch: got %+v export %+v", impStats, expStats)
+	}
+	dstCol, err := dstMgr.OpenCollection("scalars")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	for _, r := range records {
+		got, err := dstCol.Get(r.id)
+		if err != nil {
+			t.Fatalf("Get(%q): %v", string(r.id), err)
+		}
+		if !bytes.Equal(got, r.doc) {
+			t.Fatalf("Get(%q) = %s, want %s", string(r.id), string(got), string(r.doc))
+		}
+	}
+
+	// Converting to TemplateV1 or BSON must still reject non-object docs with
+	// line number, collection name, and doc ID.
+	for _, targetFmt := range []DocumentFormat{DocumentFormatTemplateV1, DocumentFormatBSON} {
+		rejectDB := openMigrationTestDBAt(t, t.TempDir())
+		_, err := ImportManagerJSONL(NewCollectionManager(rejectDB), bytes.NewReader(buf.Bytes()), ImportJSONLOptions{
+			TargetDocumentFormat: targetFmt,
+		})
+		if err == nil || !strings.Contains(err.Error(), "line 3") || !strings.Contains(err.Error(), "scalars") || !strings.Contains(err.Error(), "01-arr") {
+			t.Fatalf("target=%s: expected line 3 / scalars / 01-arr object error, got %v", targetFmt, err)
+		}
+	}
+}
