@@ -4,12 +4,12 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
-	"hash/crc32"
 	"math"
 	"slices"
 	"unsafe"
 
 	backenddb "github.com/snissn/gomap/TreeDB/db"
+	"github.com/snissn/gomap/TreeDB/internal/crc"
 	"github.com/snissn/gomap/TreeDB/internal/memtable"
 )
 
@@ -214,7 +214,7 @@ func encodeTextV2PostingBlockValueFromSorted(value textV2PostingBlockValue, entr
 		prev = entry.Ordinal
 	}
 	var checksum [textV2PostingBlockChecksumBytes]byte
-	binary.BigEndian.PutUint32(checksum[:], crc32.ChecksumIEEE(out))
+	binary.BigEndian.PutUint32(checksum[:], crc.Checksum(out))
 	out = append(out, checksum[:]...)
 	return out
 }
@@ -390,7 +390,7 @@ func initTextV2PostingBlockEntryScanner(dst *textV2PostingBlockEntryScanner, raw
 		}
 		payloadEnd -= textV2PostingBlockChecksumBytes
 		wantChecksum := binary.BigEndian.Uint32(raw[payloadEnd:])
-		gotChecksum := crc32.ChecksumIEEE(raw[:payloadEnd])
+		gotChecksum := crc.Checksum(raw[:payloadEnd])
 		if gotChecksum != wantChecksum {
 			return nil, errMalformedTextStorage("text-v2 posting block checksum mismatch")
 		}
