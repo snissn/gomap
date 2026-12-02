@@ -5184,3 +5184,40 @@ concatenated field values; nested objects with 4 or more fields use value kind
 See [collections-document-formats.md](collections-document-formats.md) for the
 complete wire and storage specification, including arbitrary non-NUL UTF-8 field
 names and backward compatibility with unslotted `TD1D` and `kind = 9` objects.
+
+### Collection Primary Layout and Projected Column Sidecar Metadata
+
+Collection metadata under `options` supports an explicit `primary_layout` field:
+
+- `""` (omitted, legacy compatibility default): row-primary unless a shredded
+  typed-column layout (`retained_payload: "non-column"` or `"none"`) is
+  configured under `options.column_store`.
+- `"row"` (`PrimaryLayoutRow`): full primary documents live in the collection
+  primary B+Tree (`<collection>/data`), optionally accompanied by projected
+  typed column sidecars (`retained_payload: "full"`). Conflicts with non-full
+  `retained_payload` policies.
+- `"column_shredded"` (`PrimaryLayoutColumnShredded`): declared columns are
+  stored in shredded typed column parts with non-full `retained_payload`
+  (`"non-column"` or `"none"`). Conflicts with `retained_payload: "full"` or
+  `options.column_sidecars`.
+
+Callers may declare projected sidecars via `options.column_sidecars`
+(`columns`, `sort_key`, `aggregate_metadata`, `profile_support`), which
+normalizes into the unified persisted `options.column_store` metadata with
+`retained_payload: "full"` and clears `options.column_sidecars` before
+persistence so on-disk catalog metadata stays single-sourced and idempotent on
+reopen.
+
+When `retained_payload: "full"` is active, `retained_payload_encoding` maps
+1:1 to `options.document_format` (defaulting automatically when empty and
+failing closed on mismatch):
+
+- `""` / `"json"` (`DocumentFormatJSON`) -> `"json"` (`<collection>/data` holds
+  full UTF-8 JSON documents).
+- `"template-v1"` (`DocumentFormatTemplateV1`) -> `"template-v1"`
+  (`<collection>/data` holds full `TD1D` primary rows referencing
+  `<collection>/templates`, published atomically with typed column parts and
+  recovered cleanly on reopen).
+- `"bson"` (`DocumentFormatBSON`) -> `"bson"` (`<collection>/data` holds full
+  `bson.Raw` primary rows, with typed column parts extracted directly from BSON
+  paths and recovered cleanly on reopen).

@@ -17,13 +17,29 @@ func NewProjectedColumnSidecarConfig(
 	sortKey []ColumnSortKey,
 	aggregates []ColumnAggregateMetadata,
 ) *ColumnStoreConfig {
+	return NewProjectedColumnSidecarConfigForFormat(DocumentFormatJSON, columns, sortKey, aggregates)
+}
+
+// NewProjectedColumnSidecarConfigForFormat builds a canonical row-primary
+// projected column sidecar ColumnStoreConfig for the requested primary
+// DocumentFormat (JSON, template-v1, or BSON).
+func NewProjectedColumnSidecarConfigForFormat(
+	format DocumentFormat,
+	columns []ColumnStoreColumn,
+	sortKey []ColumnSortKey,
+	aggregates []ColumnAggregateMetadata,
+) *ColumnStoreConfig {
+	encoding, err := fullRetainedPayloadEncodingForDocumentFormat(format)
+	if err != nil {
+		encoding = ColumnRetainedPayloadEncodingJSON
+	}
 	return &ColumnStoreConfig{
 		Enabled:                 true,
 		Columns:                 slices.Clone(columns),
 		SortKey:                 slices.Clone(sortKey),
 		AggregateMetadata:       cloneColumnAggregateMetadata(aggregates),
 		RetainedPayload:         ColumnRetainedPayloadFull,
-		RetainedPayloadEncoding: ColumnRetainedPayloadEncodingJSON,
+		RetainedPayloadEncoding: encoding,
 		Reconstruction:          ColumnReconstructionRetainedPayloadAndColumns,
 		AssetManager: &ColumnAssetManagerConfig{
 			Kind: ColumnAssetManagerValueLogShaped,
