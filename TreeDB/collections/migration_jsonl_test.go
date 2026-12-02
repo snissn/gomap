@@ -424,7 +424,7 @@ func TestMigrationJSONL_FormatRoundTripsAndReopen(t *testing.T) {
 	}
 }
 
-func TestMigrationJSONL_PreserveBSONAndColumnStoreVectorReopen(t *testing.T) {
+func TestMigrationJSONL_PreserveBSONAndTypedStorageVectorReopen(t *testing.T) {
 	srcDir := t.TempDir()
 	srcDB := openMigrationCommandWALTestDBAt(t, srcDir)
 	srcMgr := NewCollectionManager(srcDB)
@@ -479,8 +479,8 @@ func TestMigrationJSONL_PreserveBSONAndColumnStoreVectorReopen(t *testing.T) {
 		t.Fatalf("insert bson_docs: %v", err)
 	}
 
-	// 3. ColumnStore collection with NonColumn retained payload, float32 vector column, and column_graph VectorIndex.
-	// Should stay JSON (source format) when TargetDocumentFormat=template-v1 with default PreserveColumnStore=true!
+	// 3. Typed-storage collection with NonColumn retained payload, float32 vector column, and column_graph VectorIndex.
+	// Should stay JSON (source format) when TargetDocumentFormat=template-v1 with default PreserveTypedStorage=true!
 	vecMeta := &CollectionMeta{
 		Name: "embeddings",
 		Options: CollectionOptions{
@@ -546,10 +546,10 @@ func TestMigrationJSONL_PreserveBSONAndColumnStoreVectorReopen(t *testing.T) {
 		t.Fatalf("src Checkpoint: %v", err)
 	}
 
-	// Verify source meta actually has runtime ColumnStore manifest populated
+	// Verify source meta actually has runtime typed-storage manifest populated
 	// (the exact fields that must be stripped during migration!).
 	if gotCS := vecCol.Meta().Options.ColumnStore; gotCS == nil || gotCS.ActiveManifest == nil {
-		t.Fatalf("expected source ColumnStore ActiveManifest to be populated before export")
+		t.Fatalf("expected source typed-storage ActiveManifest to be populated before export")
 	}
 
 	var stream bytes.Buffer
@@ -566,7 +566,7 @@ func TestMigrationJSONL_PreserveBSONAndColumnStoreVectorReopen(t *testing.T) {
 		t.Fatalf("unexpected export stats: %+v", expStats)
 	}
 
-	// Import with TargetDocumentFormat=template-v1 and defaults (PreserveBSON=true, PreserveColumnStore=true).
+	// Import with TargetDocumentFormat=template-v1 and defaults (PreserveBSON=true, PreserveTypedStorage=true).
 	dstDir := t.TempDir()
 	dstDB := openMigrationCommandWALTestDBAt(t, dstDir)
 	dstMgr := NewCollectionManager(dstDB)
@@ -607,7 +607,7 @@ func TestMigrationJSONL_PreserveBSONAndColumnStoreVectorReopen(t *testing.T) {
 		t.Fatalf("BSON bytes differed after canonical ExtJSON round-trip:\n got: %x\nwant: %x", gotBSON, bsonPayload)
 	}
 
-	// 2. Verify ColumnStore float32 vectors reconstructed cleanly via Get AND vector index is queryable!
+	// 2. Verify typed-storage float32 vectors reconstructed cleanly via Get AND vector index is queryable!
 	reopenedVec, err := reopenedMgr.OpenCollection("embeddings")
 	if err != nil {
 		t.Fatalf("reopen embeddings: %v", err)

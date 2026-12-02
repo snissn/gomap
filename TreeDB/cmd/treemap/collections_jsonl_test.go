@@ -84,7 +84,7 @@ func TestTreemapCollectionsJSONL_CLIRoundTrip(t *testing.T) {
 		t.Fatalf("insert bson_col: %v", err)
 	}
 
-	// 4. ColumnStore vector collection -> preserved via default --preserve-column-store.
+	// 4. Typed-storage vector collection -> preserved via default --preserve-typed-storage.
 	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
 		Name: "vecs",
 		Options: collections.CollectionOptions{
@@ -171,7 +171,7 @@ func TestTreemapCollectionsJSONL_CLIRoundTrip(t *testing.T) {
 			"--target-format", "template-v1",
 			"--format-override", "keep_json=json",
 			"--preserve-bson=true",
-			"--preserve-column-store=true",
+			"--preserve-typed-storage=true",
 			"--batch-size", "2",
 			"--command-wal",
 		},

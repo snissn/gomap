@@ -57,8 +57,8 @@ declarations from source documents in a fresh directory.
 - [Collection JSONL migration runbook](jsonl-migration.md) — portable,
   checksummed NDJSON export/import (`ExportManagerJSONL` / `ImportManagerJSONL`
   and `treemap collections-export-jsonl` / `collections-import-jsonl`) for
-  cross-version `gomap` upgrades, `JSON -> template-v1` upgrades, BSON/ColumnStore
-  preservation, and rollback verification.
+  cross-version `gomap` upgrades, `JSON -> template-v1` upgrades, BSON and
+  typed-storage preservation, and rollback verification.
 
 ## Deeper specs
 

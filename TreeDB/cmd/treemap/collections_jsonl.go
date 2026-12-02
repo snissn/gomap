@@ -183,15 +183,15 @@ func execCollectionsImportJSONL(dir string, args []string, stdin io.Reader, stdo
 	fs.Var(&formatOverrides, "format-override", "Per-collection format override col=fmt (repeatable or comma-separated)")
 	var preserveBSON optionalBoolFlag
 	fs.Var(&preserveBSON, "preserve-bson", "Keep BSON collections in BSON format when --target-format is set (default true)")
-	var preserveColumnStore optionalBoolFlag
-	fs.Var(&preserveColumnStore, "preserve-column-store", "Keep ColumnStore collections on source format when --target-format=template-v1 (default true)")
+	var preserveTypedStorage optionalBoolFlag
+	fs.Var(&preserveTypedStorage, "preserve-typed-storage", "Keep typed-storage collections on source format when --target-format=template-v1 (default true)")
 	batchSize := fs.Int("batch-size", 2048, "Insert batch size per collection")
 	allowOverwrite := fs.Bool("allow-overwrite", false, "Allow importing into existing non-empty target collections")
 	var rebuildVectorIndexes optionalBoolFlag
 	fs.Var(&rebuildVectorIndexes, "rebuild-vector-indexes", "Rebuild declared vector indexes after import (default true)")
 	var flushAndCheckpoint optionalBoolFlag
 	fs.Var(&flushAndCheckpoint, "flush-and-checkpoint", "Flush all collections and checkpoint storage before returning (default true)")
-	commandWAL := fs.Bool("command-wal", false, "Enable CommandWAL when creating/opening target DB (required for ColumnStore collections)")
+	commandWAL := fs.Bool("command-wal", false, "Enable CommandWAL when creating/opening target DB (required for typed-storage collections)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -222,7 +222,7 @@ func execCollectionsImportJSONL(dir string, args []string, stdin io.Reader, stdo
 		TargetDocumentFormat:      collections.DocumentFormat(*targetFormat),
 		CollectionFormatOverrides: formatOverrides.overrides,
 		PreserveBSON:              preserveBSON.ptr(),
-		PreserveColumnStore:       preserveColumnStore.ptr(),
+		PreserveTypedStorage:      preserveTypedStorage.ptr(),
 		Compression:               collections.JSONLCompression(*compression),
 		BatchSize:                 *batchSize,
 		AllowOverwrite:            *allowOverwrite,

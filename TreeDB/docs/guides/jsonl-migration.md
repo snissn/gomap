@@ -10,7 +10,7 @@ JSONL migration API and `treemap` CLI** (`collections-export-jsonl` /
 > **Note:** For raw non-collection TreeDB key-value pairs, continue to use
 > `treemap scan-jsonl` and `treemap import-jsonl`. Raw KV dumps do **not**
 > preserve collection schemas, materialize `TemplateV1` documents, reconstruct
-> `ColumnStore` typed columns, or rebuild secondary/text-v2/vector indexes.
+> typed-storage columns, or rebuild secondary/text-v2/vector indexes.
 
 ## When to use this workflow
 
@@ -21,7 +21,7 @@ JSONL migration API and `treemap` CLI** (`collections-export-jsonl` /
 2. **Same-version document-format upgrades:** Export `DocumentFormatJSON`
    collections and re-import them into a fresh DB with
    `--target-format template-v1`, while safely preserving `DocumentFormatBSON`
-   and `ColumnStore` collections by default.
+   and typed-storage collections by default.
 3. **Selective collection backup, subset extraction, or rebuild:** Export one
    or more named collections (`--collections col1,col2`) and import them into a
    clean target DB with automatic index reconstruction.
@@ -42,8 +42,8 @@ in `zstd` or `gzip`, auto-detected on import from stream magic bytes):
    {"type":"collection","name":"articles","meta":{...}}
    ```
    - Preserves `Indexes`, `TextIndexes` (including `text-v2`), `VectorIndexes`,
-     `DocumentFormat`, and `ColumnStore` column declarations.
-   - Automatically strips runtime `ColumnStore` manifest fields
+     `DocumentFormat`, and typed-storage column declarations.
+   - Automatically strips runtime typed-storage manifest fields
      (`ActiveManifest`, `RecoveryAuthoritativeManifest`,
      `RecoveryAuthoritativeAppliedCommandLSN`, `PhysicalMutationParts`,
      `SchemaHash`) on both export and import so fresh-DB creation never fails
@@ -62,7 +62,7 @@ in `zstd` or `gzip`, auto-detected on import from stream magic bytes):
      - `DocumentFormatBSON`: materialized as canonical Extended JSON
        (`bson.MarshalExtJSON(raw, true, false)`) and decoded losslessly via
        `bson.UnmarshalExtJSON` on import.
-     - `ColumnStore.Enabled` (non-full retained payload): full document
+     - Typed-storage collections (non-full retained payload): full document
        reconstructed with typed columns (including `float32` vectors) so vector
        payloads are never lost.
 4. **Trailer** (final line):
@@ -89,7 +89,6 @@ in `zstd` or `gzip`, auto-detected on import from stream magic bytes):
 cp -a /var/lib/app/treedb /var/lib/app/treedb.bak
 
 # 2. Build treemap at the OLD gomap revision and export (read-only by default):
-git -C /path/to/old-gomap build || true
 (cd /path/to/old-gomap && go build -o /tmp/treemap-old ./TreeDB/cmd/treemap)
 /tmp/treemap-old collections-export-jsonl /var/lib/app/treedb \
   --compression zstd \
@@ -102,7 +101,7 @@ git -C /path/to/old-gomap build || true
 /tmp/treemap-new collections-import-jsonl /var/lib/app/treedb.new \
   --in /tmp/migration.jsonl.zst \
   --batch-size 2048
-# Pass --command-wal if any exported collection uses ColumnStore!
+# Pass --command-wal if any exported collection uses typed storage!
 # Verify stdout receipt matches export collections, documents, and sha256!
 
 # 4. Run smoke queries / application verification against /var/lib/app/treedb.new.
@@ -126,11 +125,11 @@ go build -o ./bin/treemap ./TreeDB/cmd/treemap
       --batch-size 2048
 ```
 
-> **Tip:** If any collection in `/data/old-db` uses `ColumnStore` (for example,
+> **Tip:** If any collection in `/data/old-db` uses typed storage (for example,
 > typed `float32` vector columns + `VectorIndex`), pass `--command-wal` to
 > `collections-import-jsonl` so the fresh target DB opens with CommandWAL
-> enabled. With default `--preserve-column-store=true` and
-> `--preserve-bson=true`, `BSON` collections stay `bson` and `ColumnStore`
+> enabled. With default `--preserve-typed-storage=true` and
+> `--preserve-bson=true`, `BSON` collections stay `bson` and typed-storage
 > collections keep their source format while ordinary JSON collections upgrade
 > to `template-v1`.
 
@@ -155,12 +154,12 @@ go build -o ./bin/treemap ./TreeDB/cmd/treemap
 | `--target-format` | `""` | Target format (`json`, `template-v1`, `bson`); empty preserves source |
 | `--format-override` | `""` | Repeatable or comma-separated `col=fmt` overrides (highest precedence) |
 | `--preserve-bson` | auto (`true` when `--target-format` set) | Keep `DocumentFormatBSON` collections in BSON format |
-| `--preserve-column-store` | auto (`true` when `--target-format=template-v1`) | Keep `ColumnStore.Enabled` collections on source format |
+| `--preserve-typed-storage` | auto (`true` when `--target-format=template-v1`) | Keep typed-storage collections on source format |
 | `--batch-size` | `2048` | Documents per `InsertBatch` call |
 | `--allow-overwrite` | `false` | Permit importing into existing non-empty collections (deletes matching IDs before inserting) |
 | `--rebuild-vector-indexes` | `true` | Rebuild declared `VectorIndexes` after collection import |
 | `--flush-and-checkpoint` | `true` | Call `FlushAll()` and `CheckpointStorage()` before returning |
-| `--command-wal` | `false` | Enable CommandWAL when creating/opening target DB (required for `ColumnStore`) |
+| `--command-wal` | `false` | Enable CommandWAL when creating/opening target DB (required for typed storage) |
 
 ---
 
@@ -207,10 +206,10 @@ func migrateDB(srcDir, dstDir, dumpPath string) error {
 	}
 
 	// 2. Import into a fresh destination DB (upgrading JSON -> template-v1,
-	//    preserving BSON and ColumnStore collections automatically).
+	//    preserving BSON and typed-storage collections automatically).
 	dstBackend, dstClose, err := treedb.OpenBackend(treedb.Options{
 		Dir:        dstDir,
-		CommandWAL: true, // set true when migrating ColumnStore collections
+		CommandWAL: true, // set true when migrating typed-storage collections
 	})
 	if err != nil {
 		return err
@@ -259,8 +258,8 @@ chosen in strict precedence order:
 2. If `TargetDocumentFormat != ""`:
    - If `PreserveBSON` is true (default when `TargetDocumentFormat != ""`) and
      source format is `DocumentFormatBSON` -> keep `DocumentFormatBSON`.
-   - If `PreserveColumnStore` is true (default when `TargetDocumentFormat ==
-     DocumentFormatTemplateV1`) and source has `ColumnStore.Enabled == true` ->
+   - If `PreserveTypedStorage` is true (default when `TargetDocumentFormat ==
+     DocumentFormatTemplateV1`) and source has typed storage enabled ->
      keep source `DocumentFormat`.
    - Otherwise -> use `TargetDocumentFormat`.
 3. Otherwise -> keep source `meta.Options.DocumentFormat`.
@@ -287,7 +286,8 @@ chosen in strict precedence order:
 ## Performance & profiling guidance
 
 Measured on Apple M3 (`goos: darwin`, `goarch: arm64`, 10,000 nested 8-field
-documents per run, `DurabilityWALOffRelaxed`):
+documents per run; benchmark-only relaxed durability mode
+`DurabilityWALOffRelaxed` used to isolate migration CPU/alloc costs):
 
 | Path | Throughput | Bandwidth | Alloc/op (10k docs) |
 |---|---|---|---|
@@ -324,4 +324,4 @@ Practical tuning tips:
   document ID.
 - **No schema transforms:** migration preserves collection schemas verbatim
   (apart from target `DocumentFormat` conversion and stripping runtime
-  `ColumnStore` manifest state).
+  typed-storage manifest state).

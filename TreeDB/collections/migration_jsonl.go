@@ -163,7 +163,7 @@ type ExportJSONLStats struct {
 // ImportJSONLOptions configures collection-aware JSONL import.
 type ImportJSONLOptions struct {
 	// TargetDocumentFormat overrides the document format for imported
-	// collections unless preserved by PreserveBSON / PreserveColumnStore or
+	// collections unless preserved by PreserveBSON / PreserveTypedStorage or
 	// overridden in CollectionFormatOverrides.
 	TargetDocumentFormat DocumentFormat
 	// CollectionFormatOverrides sets an explicit target document format for
@@ -173,11 +173,11 @@ type ImportJSONLOptions struct {
 	// TargetDocumentFormat is set. Defaults to true when TargetDocumentFormat is
 	// non-empty.
 	PreserveBSON *bool
-	// PreserveColumnStore keeps collections with ColumnStore.Enabled on their
+	// PreserveTypedStorage keeps collections with typed-storage enabled on their
 	// source document format when TargetDocumentFormat is
 	// DocumentFormatTemplateV1. Defaults to true when TargetDocumentFormat ==
 	// DocumentFormatTemplateV1.
-	PreserveColumnStore *bool
+	PreserveTypedStorage *bool
 	// Compression overrides input decompression ("none", "zstd", "gzip"). When
 	// empty, compression is auto-detected from stream magic bytes.
 	Compression JSONLCompression
@@ -283,7 +283,7 @@ func detectJSONLCompression(br *bufio.Reader) (JSONLCompression, error) {
 }
 
 // sanitizeCollectionMetaForMigration returns a deep copy of meta with runtime
-// ColumnStore manifest/LSN fields cleared so CreateCollection on a fresh DB
+// typed-storage manifest/LSN fields cleared so CreateCollection on a fresh DB
 // validates cleanly.
 func sanitizeCollectionMetaForMigration(meta CollectionMeta) CollectionMeta {
 	out := CollectionMeta{
@@ -677,7 +677,7 @@ func resolveImportOptions(opts ImportJSONLOptions) (
 	targetFmt DocumentFormat,
 	overrides map[string]DocumentFormat,
 	preserveBSON bool,
-	preserveColumnStore bool,
+	preserveTypedStorage bool,
 	batchSize int,
 	rebuildVectorIndexes bool,
 	flushAndCheckpoint bool,
@@ -705,10 +705,10 @@ func resolveImportOptions(opts ImportJSONLOptions) (
 	} else {
 		preserveBSON = targetFmt != ""
 	}
-	if opts.PreserveColumnStore != nil {
-		preserveColumnStore = *opts.PreserveColumnStore
+	if opts.PreserveTypedStorage != nil {
+		preserveTypedStorage = *opts.PreserveTypedStorage
 	} else {
-		preserveColumnStore = targetFmt == DocumentFormatTemplateV1
+		preserveTypedStorage = targetFmt == DocumentFormatTemplateV1
 	}
 	batchSize = opts.BatchSize
 	if batchSize <= 0 {
@@ -728,7 +728,7 @@ func resolveImportOptions(opts ImportJSONLOptions) (
 	if err != nil {
 		return "", nil, false, false, 0, false, false, "", err
 	}
-	return targetFmt, overrides, preserveBSON, preserveColumnStore, batchSize, rebuildVectorIndexes, flushAndCheckpoint, compression, nil
+	return targetFmt, overrides, preserveBSON, preserveTypedStorage, batchSize, rebuildVectorIndexes, flushAndCheckpoint, compression, nil
 }
 
 func selectEffectiveImportFormat(
@@ -737,7 +737,7 @@ func selectEffectiveImportFormat(
 	targetFmt DocumentFormat,
 	overrides map[string]DocumentFormat,
 	preserveBSON bool,
-	preserveColumnStore bool,
+	preserveTypedStorage bool,
 ) DocumentFormat {
 	if override, ok := overrides[name]; ok {
 		return override
@@ -749,7 +749,7 @@ func selectEffectiveImportFormat(
 	if preserveBSON && srcFmt == DocumentFormatBSON {
 		return DocumentFormatBSON
 	}
-	if preserveColumnStore && meta.Options.ColumnStore != nil && meta.Options.ColumnStore.Enabled {
+	if preserveTypedStorage && meta.Options.ColumnStore != nil && meta.Options.ColumnStore.Enabled {
 		return srcFmt
 	}
 	return targetFmt
@@ -869,7 +869,7 @@ func importJSONL(mgr *CollectionManager, r io.Reader, opts ImportJSONLOptions, s
 		return stats, errors.New("collections: nil import reader")
 	}
 
-	targetFmt, overrides, preserveBSON, preserveColumnStore, batchSize, rebuildVectorIndexes, flushAndCheckpoint, compression, err := resolveImportOptions(opts)
+	targetFmt, overrides, preserveBSON, preserveTypedStorage, batchSize, rebuildVectorIndexes, flushAndCheckpoint, compression, err := resolveImportOptions(opts)
 	if err != nil {
 		return stats, err
 	}
@@ -1059,7 +1059,7 @@ func importJSONL(mgr *CollectionManager, r io.Reader, opts ImportJSONLOptions, s
 				return stats, fmt.Errorf("collections: JSONL line %d collection %q: %w", lineNum, colName, err)
 			}
 			meta := sanitizeCollectionMetaForMigration(rec.Meta)
-			effectiveFormat := selectEffectiveImportFormat(colName, meta, targetFmt, overrides, preserveBSON, preserveColumnStore)
+			effectiveFormat := selectEffectiveImportFormat(colName, meta, targetFmt, overrides, preserveBSON, preserveTypedStorage)
 			meta.Options.DocumentFormat = canonicalCollectionOptionDocumentFormat(effectiveFormat)
 			if meta.Options.ColumnStore != nil && meta.Options.ColumnStore.Enabled && meta.Options.ColumnStore.RetainedPayload == ColumnRetainedPayloadFull {
 				enc, encErr := fullRetainedPayloadEncodingForDocumentFormat(effectiveFormat)

@@ -379,7 +379,7 @@ func (r *NativeJSONRead) lookupTemplateV1(id uint64) (*templateV1Template, error
 // All per-call parser/object/output working storage is operation-owned. Returned
 // JSON is an independent caller-owned byte slice before this receipt refunds.
 func (r *NativeJSONRead) templateJSON(document []byte) (out []byte, resultErr error) {
-	return r.templateJSONAppend(make([]byte, 0, len(document)*2+32), document)
+	return r.templateJSONAppend(nil, document)
 }
 
 func (r *NativeJSONRead) templateJSONAppend(dst, document []byte) (out []byte, resultErr error) {
@@ -413,6 +413,9 @@ func (r *NativeJSONRead) templateJSONAppend(dst, document []byte) (out []byte, r
 	if err = admit(amount); err != nil {
 		lease.Close()
 		return nil, err
+	}
+	if dst == nil {
+		dst = make([]byte, 0, len(document)*2+32)
 	}
 	wrapped := &nativeCachedTemplateResolver{read: r, admit: admit}
 	defer func() { wrapped = nil; lease.Close() }()
