@@ -245,7 +245,7 @@ func normalizePartialFilterScalar(v any) (any, error) {
 		}
 		return x, nil
 	case json.Number:
-		if i, err := x.Int64(); err == nil {
+		if i, ok := parseCanonicalDecimalInt64(x.String()); ok {
 			return i, nil
 		}
 		f, err := x.Float64()
@@ -384,7 +384,7 @@ func toPartialScalar(v any) (partialScalarValue, bool) {
 	case float64:
 		return partialScalarValue{kind: partialScalarFloat64, f64: x}, true
 	case json.Number:
-		if i, err := x.Int64(); err == nil {
+		if i, ok := parseCanonicalDecimalInt64(x.String()); ok {
 			return partialScalarValue{kind: partialScalarInt64, i64: i}, true
 		}
 		if f, err := x.Float64(); err == nil {
@@ -657,7 +657,15 @@ func (f *compiledPartialFilter) matchesBSON(raw bson.Raw) (bool, error) {
 		if fromArray {
 			matched := false
 			for _, elem := range vals {
-				if sv, ok := bsonRawValueToPartialScalar(elem); ok && cond.matchesScalar(sv, true) {
+				sv, ok := bsonRawValueToPartialScalar(elem)
+				if !ok {
+					if cond.op == IndexPartialOpNe {
+						matched = true
+						break
+					}
+					continue
+				}
+				if cond.matchesScalar(sv, true) {
 					matched = true
 					break
 				}

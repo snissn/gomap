@@ -12,6 +12,8 @@ import (
 	"time"
 	"unsafe"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
+
 	backenddb "github.com/snissn/gomap/TreeDB/db"
 	"github.com/snissn/gomap/TreeDB/internal/commitlog"
 	"github.com/snissn/gomap/TreeDB/internal/memtable"
@@ -447,7 +449,7 @@ func nativeJSONDocumentEncodedCapacity(document []byte, meta CollectionMeta) (in
 			if len(index.Components) > 1 {
 				elemBound := max(1, numericBytes)
 				if normalizedDocumentFormat(meta.Options.DocumentFormat) == DocumentFormatBSON {
-					elemBound = max(elemBound, len(document)/2+1)
+					elemBound = nativeBSONCompoundMultiKeyElemBound(document, index)
 				}
 				if capacity > limit/elemBound {
 					return 0, memtable.ErrCOWCapacity
@@ -2204,4 +2206,24 @@ func (t *NativeJSONTxn) finalizeNativeRowsWithStats(graphSingleton bool, stats *
 		return fmt.Errorf("%w: no staged row mutations", backenddb.ErrNativeSemanticUnsupported)
 	}
 	return nil
+}
+
+// nativeBSONCompoundMultiKeyElemBound returns an exact upper bound on the
+// number of keys emitted by one BSON compound multikey index for document
+// (at most one component may be array-valued) without multiplying by unrelated
+// document payload size.
+func nativeBSONCompoundMultiKeyElemBound(document []byte, index IndexDefinition) int {
+	raw := bson.Raw(document)
+	maxElems := 1
+	for _, comp := range index.Components {
+		vals, found, fromArray, err := bsonIndexValuesForPath(raw, splitIndexPath(comp.Field))
+		if err != nil {
+			// Fall back to a safe bounded estimate on malformed BSON; extraction will reject it.
+			return max(maxElems, 1)
+		}
+		if found && fromArray && len(vals) > maxElems {
+			maxElems = len(vals)
+		}
+	}
+	return maxElems
 }

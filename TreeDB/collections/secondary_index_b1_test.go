@@ -1507,7 +1507,7 @@ func TestCoveringIndexQueryRejectsImplicitMultiKey(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	if _, err := col.RunCoveringIndexQuery(ctx, CoveringIndexQueryRequest{IndexName: "by_tag", Kind: CoveringIndexQueryCount}); err == nil {
+	if _, err := col.RunCoveringIndexQuery(ctx, CoveringIndexQueryRequest{IndexName: "by_tag", Kind: CoveringIndexQueryCount, AllowPartialOrSparse: true}); err == nil {
 		t.Fatal("expected covering COUNT to fail closed when AllowArrayValuesInIndex=true")
 	}
 	if _, err := col.RunCoveringIndexQuery(ctx, CoveringIndexQueryRequest{IndexName: "by_tag", Kind: CoveringIndexQueryGroupBy}); err == nil {
@@ -1589,12 +1589,15 @@ func TestCoveringIndexQueryPreservesObjectIDAndDecimal128(t *testing.T) {
 		IndexName: "by_dec",
 		Kind:      CoveringIndexQueryMin,
 	})
+	if err != nil || !decMin.HasScalar || !decMin.Scalar.IsDecimal {
+		t.Fatalf("Decimal128 MIN got=%+v err=%v", decMin, err)
+	}
 	decMax, err := col.RunCoveringIndexQuery(ctx, CoveringIndexQueryRequest{
 		IndexName: "by_dec",
 		Kind:      CoveringIndexQueryMax,
 	})
-	if err != nil || !decMin.HasScalar || !decMax.HasScalar || !decMin.Scalar.IsDecimal || !decMax.Scalar.IsDecimal {
-		t.Fatalf("Decimal128 MIN/MAX got min=%+v max=%+v err=%v", decMin, decMax, err)
+	if err != nil || !decMax.HasScalar || !decMax.Scalar.IsDecimal {
+		t.Fatalf("Decimal128 MAX got=%+v err=%v", decMax, err)
 	}
 	if decMin.Scalar.equal(decMax.Scalar) {
 		t.Fatalf("Decimal128 MIN and MAX collapsed to equal values: min=%+v max=%+v", decMin.Scalar, decMax.Scalar)
@@ -1736,12 +1739,15 @@ func TestCoveringLegacyDoubleAndLargeTTLNoOverflowAndArrayResidual(t *testing.T)
 		IndexName: "by_price",
 		Kind:      CoveringIndexQueryMin,
 	})
+	if err != nil || !minRes.HasScalar || minRes.Scalar.Float64 != 12.5 {
+		t.Fatalf("legacy double covering MIN=%+v err=%v want 12.5", minRes, err)
+	}
 	maxRes, err := col.RunCoveringIndexQuery(context.Background(), CoveringIndexQueryRequest{
 		IndexName: "by_price",
 		Kind:      CoveringIndexQueryMax,
 	})
-	if err != nil || !minRes.HasScalar || minRes.Scalar.Float64 != 12.5 || !maxRes.HasScalar || maxRes.Scalar.Float64 != 99.75 {
-		t.Fatalf("legacy double covering MIN=%+v MAX=%+v err=%v want 12.5/99.75", minRes, maxRes, err)
+	if err != nil || !maxRes.HasScalar || maxRes.Scalar.Float64 != 99.75 {
+		t.Fatalf("legacy double covering MAX=%+v err=%v want 99.75", maxRes, err)
 	}
 
 	// Array residual filter in QueryRowsWithIndexes must match array element "vip".
@@ -1825,13 +1831,13 @@ func TestCoveringLegacyCountRequiresOptInAndMixedTypeMinMax(t *testing.T) {
 		IndexName: "by_mixed",
 		Kind:      CoveringIndexQueryMin,
 	})
+	if err != nil || !minRes.HasScalar || minRes.Scalar.Kind != ProjectedScalarInt64 || minRes.Scalar.Int64 != 1 {
+		t.Fatalf("mixed MIN=%+v err=%v want int64(1)", minRes, err)
+	}
 	maxRes, err := col.RunCoveringIndexQuery(ctx, CoveringIndexQueryRequest{
 		IndexName: "by_mixed",
 		Kind:      CoveringIndexQueryMax,
 	})
-	if err != nil || !minRes.HasScalar || minRes.Scalar.Kind != ProjectedScalarInt64 || minRes.Scalar.Int64 != 1 {
-		t.Fatalf("mixed MIN=%+v err=%v want int64(1)", minRes, err)
-	}
 	if err != nil || !maxRes.HasScalar || maxRes.Scalar.Kind != ProjectedScalarBool || !maxRes.Scalar.Bool {
 		t.Fatalf("mixed MAX=%+v err=%v want bool(true)", maxRes, err)
 	}
@@ -1933,8 +1939,11 @@ func TestResidualDottedArrayAndDecimal128HugeExponentAndNaNGroupBy(t *testing.T)
 			t.Fatalf("huge Decimal128 DISTINCT got=%+v err=%v want 2", distHuge.DistinctValues, err)
 		}
 		minHuge, err := col.RunCoveringIndexQuery(ctx, CoveringIndexQueryRequest{IndexName: "by_huge", Kind: CoveringIndexQueryMin})
+		if err != nil || !minHuge.HasScalar {
+			t.Fatalf("huge Decimal128 MIN=%+v err=%v", minHuge, err)
+		}
 		maxHuge, err := col.RunCoveringIndexQuery(ctx, CoveringIndexQueryRequest{IndexName: "by_huge", Kind: CoveringIndexQueryMax})
-		if err != nil || !minHuge.HasScalar || !maxHuge.HasScalar || minHuge.Scalar.equal(maxHuge.Scalar) {
+		if err != nil || !maxHuge.HasScalar || minHuge.Scalar.equal(maxHuge.Scalar) {
 			t.Fatalf("huge Decimal128 MIN=%+v MAX=%+v err=%v", minHuge, maxHuge, err)
 		}
 		if cmp, ok := compareCoveringIndexValues(minHuge.Scalar, maxHuge.Scalar); !ok || cmp >= 0 {
@@ -1999,5 +2008,67 @@ func TestOrderedV2MultiKeyDottedIntermediateArrayAcrossFormats(t *testing.T) {
 				t.Fatalf("items.v=yes got=%v want [d1]", got)
 			}
 		})
+	}
+}
+
+func TestCodeRabbitEdgeCaseRegressions(t *testing.T) {
+	// 5. parseCanonicalDecimalInt64 must reject huge overflowing/underflowing exponents cleanly without panic.
+	for _, bad := range []string{"1e9223372036854775807", "1e-9223372036854775808", "100e18", "9223372036854775808e0"} {
+		if _, ok := parseCanonicalDecimalInt64(bad); ok {
+			t.Fatalf("parseCanonicalDecimalInt64(%q) unexpectedly succeeded", bad)
+		}
+	}
+	if v, ok := parseCanonicalDecimalInt64("9007199254740993e0"); !ok || v != 9007199254740993 {
+		t.Fatalf("parseCanonicalDecimalInt64(9007199254740993e0)=(%d,%v) want (9007199254740993,true)", v, ok)
+	}
+	if v, ok := parseCanonicalDecimalInt64("-9223372036854775808e0"); !ok || v != math.MinInt64 {
+		t.Fatalf("parseCanonicalDecimalInt64(MinInt64)=(%d,%v) want (%d,true)", v, ok, math.MinInt64)
+	}
+
+	// 6. toPartialScalar exact integral json.Number ("9007199254740993e0") -> exact int64.
+	sv, ok := toPartialScalar(json.Number("9007199254740993e0"))
+	if !ok || sv.kind != partialScalarInt64 || sv.i64 != 9007199254740993 {
+		t.Fatalf("toPartialScalar(9007199254740993e0)=(%+v,%v) want int64(9007199254740993)", sv, ok)
+	}
+
+	// 7. matchesBSON array ne parity with JSON on unconvertible elements (embedded documents).
+	pf, err := compilePartialFilter(&IndexPartialFilter{
+		Conditions: []IndexPartialCondition{{Field: "tags", Op: IndexPartialOpNe, Value: "blue"}},
+	})
+	if err != nil {
+		t.Fatalf("compilePartialFilter: %v", err)
+	}
+	bsonDoc, err := bson.Marshal(bson.D{{Key: "_id", Value: "1"}, {Key: "tags", Value: bson.A{bson.D{{Key: "k", Value: int32(1)}}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if matched, err := pf.matchesBSON(bsonDoc); err != nil || !matched {
+		t.Fatalf("matchesBSON array ne embedded doc matched=%v err=%v want true", matched, err)
+	}
+
+	// 8. Concurrent StopTTLSweeper calls both wait cleanly for the worker to exit.
+	db, err := backenddb.Open(backenddb.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	mgr := NewCollectionManager(db)
+	if err := mgr.StartTTLSweeper(10 * time.Millisecond); err != nil {
+		t.Fatalf("StartTTLSweeper: %v", err)
+	}
+	done1 := make(chan struct{})
+	done2 := make(chan struct{})
+	go func() {
+		mgr.StopTTLSweeper()
+		close(done1)
+	}()
+	go func() {
+		mgr.StopTTLSweeper()
+		close(done2)
+	}()
+	<-done1
+	<-done2
+	if err := mgr.Close(); err != nil {
+		t.Fatalf("mgr.Close: %v", err)
 	}
 }

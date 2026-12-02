@@ -1004,15 +1004,15 @@ func parseCanonicalDecimalInt64(s string) (int64, bool) {
 	if nDigits == 0 {
 		return 0, true
 	}
+	if exp < math.MinInt+fracDigits {
+		return 0, false
+	}
 	exp -= fracDigits
 	for exp < 0 && nDigits > 0 && digits[nDigits-1] == '0' {
 		nDigits--
 		exp++
 	}
-	if exp < 0 {
-		return 0, false
-	}
-	if nDigits+exp > 19 {
+	if exp < 0 || nDigits > 19 || exp > 19-nDigits {
 		return 0, false
 	}
 	var buf [24]byte

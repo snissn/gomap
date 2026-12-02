@@ -510,7 +510,7 @@ func (m *CollectionManager) StartTTLSweeper(interval time.Duration) error {
 			m.ttlMu.Unlock()
 			return errors.New("collections: manager is closed")
 		}
-		if m.ttlRunning {
+		if m.ttlDone != nil {
 			m.ttlMu.Unlock()
 			continue
 		}
@@ -522,7 +522,16 @@ func (m *CollectionManager) StartTTLSweeper(interval time.Duration) error {
 		m.ttlMu.Unlock()
 
 		go func() {
-			defer close(doneCh)
+			defer func() {
+				m.ttlMu.Lock()
+				if m.ttlDone == doneCh {
+					m.ttlDone = nil
+					m.ttlStop = nil
+					m.ttlRunning = false
+				}
+				m.ttlMu.Unlock()
+				close(doneCh)
+			}()
 			ticker := time.NewTicker(interval)
 			defer ticker.Stop()
 			for {
@@ -539,22 +548,22 @@ func (m *CollectionManager) StartTTLSweeper(interval time.Duration) error {
 }
 
 // StopTTLSweeper stops any running background TTL sweeper goroutine and waits
-// for it to exit cleanly. Safe to call multiple times or when not running.
+// for it to exit cleanly. Concurrent callers all wait until the active worker
+// has fully exited. Safe to call multiple times or when not running.
 func (m *CollectionManager) StopTTLSweeper() {
 	if m == nil {
 		return
 	}
 	m.ttlMu.Lock()
-	if !m.ttlRunning {
+	doneCh := m.ttlDone
+	if doneCh == nil {
 		m.ttlMu.Unlock()
 		return
 	}
-	stopCh := m.ttlStop
-	doneCh := m.ttlDone
-	m.ttlStop = nil
-	m.ttlDone = nil
-	m.ttlRunning = false
-	close(stopCh)
+	if m.ttlStop != nil {
+		close(m.ttlStop)
+		m.ttlStop = nil
+	}
 	m.ttlMu.Unlock()
 	<-doneCh
 }

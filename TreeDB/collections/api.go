@@ -1909,6 +1909,7 @@ func (m *CollectionManager) closeManagerOwned() error {
 	if m == nil {
 		return nil
 	}
+	m.closing.Store(true)
 	m.StopTTLSweeper()
 	defer func() {
 		if m.legacyProducerRelease != nil {
@@ -1917,7 +1918,6 @@ func (m *CollectionManager) closeManagerOwned() error {
 			release()
 		}
 	}()
-	m.closing.Store(true)
 	defer func() {
 		if m.commandWALRawUnregister != nil {
 			m.commandWALRawUnregister()
