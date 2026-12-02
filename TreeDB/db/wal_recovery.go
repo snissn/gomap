@@ -1098,7 +1098,7 @@ func newReplayInlineAppenderWithNextRID(db *DB, segments []logSegment, nextRID u
 	writer.setLeafPageLogSeqAllocator(newLeafLogSeqAllocator(leafStartSeq))
 	writer.blockCompression = db.valueLogCompression != ValueLogCompressionOff
 	writer.blockCodec = valuelogBlockCodecFromDB(db.valueLogBlockCodec)
-	writer.leafBlockCodec = leafPageBlockCodecFromOptions(db.valueLogCompression, db.valueLogAutoPolicy, db.valueLogBlockCodec, db.indexOuterLeavesInValueLog)
+	writer.leafBlockCodec = leafPageBlockCodecFromOptionsWithZSTD(db.valueLogCompression, db.valueLogAutoPolicy, db.valueLogBlockCodec, db.indexOuterLeavesInValueLog, db.allowOuterLeafZSTD)
 	return &replayInlineAppender{
 		db:      db,
 		writer:  writer,

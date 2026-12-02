@@ -18,10 +18,11 @@ type LeafPageLogCloser interface {
 // StandaloneLeafPageLogOptions configures a leaf-page log for direct backend
 // users that enable IndexOuterLeavesInValueLog without the cached layer.
 type StandaloneLeafPageLogOptions struct {
-	MaxSegmentBytes int64
-	Compression     ValueLogCompressionMode
-	AutoPolicy      ValueLogAutoPolicy
-	BlockCodec      ValueLogBlockCodec
+	MaxSegmentBytes    int64
+	Compression        ValueLogCompressionMode
+	AutoPolicy         ValueLogAutoPolicy
+	BlockCodec         ValueLogBlockCodec
+	AllowOuterLeafZSTD bool
 }
 
 // NewStandaloneLeafPageLog creates a persistent leaf-page log for direct DB
@@ -60,6 +61,6 @@ func NewStandaloneLeafPageLog(dir string, opts StandaloneLeafPageLogOptions) (Le
 	writer.nextRID = nextRID
 	writer.blockCompression = compression != ValueLogCompressionOff
 	writer.blockCodec = valuelogBlockCodecFromDB(opts.BlockCodec)
-	writer.leafBlockCodec = leafPageBlockCodecFromOptions(compression, opts.AutoPolicy, opts.BlockCodec, true)
+	writer.leafBlockCodec = leafPageBlockCodecFromOptionsWithZSTD(compression, opts.AutoPolicy, opts.BlockCodec, true, opts.AllowOuterLeafZSTD)
 	return writer, nil
 }

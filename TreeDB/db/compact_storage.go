@@ -3025,7 +3025,7 @@ func (db *DB) installCompactStorageLeafPageLog(opts CompactStorageOptions) (*rew
 		w.ridAlloc = ridAlloc
 		w.blockCompression = db.valueLogCompression != ValueLogCompressionOff
 		w.blockCodec = valuelogBlockCodecFromDB(db.valueLogBlockCodec)
-		w.leafBlockCodec = leafPageBlockCodecFromOptions(db.valueLogCompression, db.valueLogAutoPolicy, db.valueLogBlockCodec, db.indexOuterLeavesInValueLog)
+		w.leafBlockCodec = leafPageBlockCodecFromOptionsWithZSTD(db.valueLogCompression, db.valueLogAutoPolicy, db.valueLogBlockCodec, db.indexOuterLeavesInValueLog, db.allowOuterLeafZSTD)
 		return w
 	}
 	var (

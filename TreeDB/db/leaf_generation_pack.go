@@ -329,7 +329,7 @@ func (db *DB) leafGenerationPackLocked(ctx context.Context, opts LeafGenerationP
 
 	blockCompression := db.valueLogCompression != ValueLogCompressionOff
 	blockCodec := valuelogBlockCodecFromDB(db.valueLogBlockCodec)
-	leafBlockCodec := leafPageBlockCodecFromOptions(db.valueLogCompression, db.valueLogAutoPolicy, db.valueLogBlockCodec, db.indexOuterLeavesInValueLog)
+	leafBlockCodec := leafPageBlockCodecFromOptionsWithZSTD(db.valueLogCompression, db.valueLogAutoPolicy, db.valueLogBlockCodec, db.indexOuterLeavesInValueLog, db.allowOuterLeafZSTD)
 	var leafDictID uint64
 	var leafDictBytes []byte
 	var leafDictUseRawPages bool

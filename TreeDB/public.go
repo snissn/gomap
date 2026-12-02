@@ -1089,6 +1089,7 @@ func openValidatedWithCacheRole(opts Options, backendOnly bool) (*DB, error) {
 		ValueLogMaxSegmentBytes:                    valueLogMaxSegmentBytes,
 		ValueLogCompression:                        uint8(opts.ValueLog.Compression),
 		ValueLogBlockCodec:                         uint8(opts.ValueLog.BlockCodec),
+		ValueLogAllowOuterLeafZSTD:                 opts.ValueLog.AllowOuterLeafZSTD,
 		ValueLogBlockTargetCompressedBytes:         opts.ValueLog.BlockTargetCompressedBytes,
 		ValueLogIncompressibleHoldBytes:            opts.ValueLog.IncompressibleHoldBytes,
 		ValueLogIncompressibleProbeBytes:           opts.ValueLog.IncompressibleProbeIntervalBytes,

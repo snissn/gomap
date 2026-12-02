@@ -259,6 +259,12 @@ func (db *DB) valueLogDictAllowOuterLeaf() bool {
 	if db == nil || !db.indexOuterLeavesInValueLog {
 		return false
 	}
+	if db.valueLogAllowOuterLeafZSTD {
+		switch normalizeVlogCompressionMode(db.valueLogCompressionMode) {
+		case vlogCompressionDict, vlogCompressionAuto:
+			return true
+		}
+	}
 	// Keep default behavior conservative: only permit outer-leaf dict writes on
 	// explicitly size-biased runs.
 	if normalizeVlogAutoPolicy(db.valueLogAutoPolicy) != vlogAutoSize {

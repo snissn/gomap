@@ -1,9 +1,11 @@
 package valuelog
 
 import (
+	"math"
 	"sync"
 	"sync/atomic"
 
+	"github.com/snissn/gomap/TreeDB/internal/limits"
 	"github.com/snissn/gomap/TreeDB/page"
 	templ "github.com/snissn/gomap/TreeDB/template"
 )
@@ -180,15 +182,16 @@ type groupedFrameCacheSlot struct {
 	fp atomic.Uint64
 	mu sync.RWMutex
 
-	valid     bool
-	start     int64
-	verifyCRC bool
-	k         int
-	rawLen    uint32
-	offsets   [MaxFrameK + 1]uint32
-	raw       []byte
-	rawPooled bool
-	used      uint64
+	valid             bool
+	start             int64
+	verifyCRC         bool
+	expectedRecordLen uint32
+	k                 int
+	rawLen            uint32
+	offsets           [MaxFrameK + 1]uint32
+	raw               []byte
+	rawPooled         bool
+	used              uint64
 
 	// COW certificate fields: set only by storeCOWVerified after full CRC32
 	// verification, COWRecordShape validation, and bounded decode.
@@ -474,6 +477,98 @@ func (c *groupedFrameCache) readAppendTo(start int64, verifyCRC bool, expectedK 
 	return nil, false, nil, false
 }
 
+func (c *groupedFrameCache) readByOffsetTo(start int64, verifyCRC bool, ptr page.ValuePtr, subIndex int, dst []byte, f *File) (out []byte, usedDst bool, err error, hit bool) {
+	if c == nil || c.capacity <= 0 || len(c.shards) == 0 {
+		return nil, false, nil, false
+	}
+	lookup := func(shardVerifyCRC bool) ([]byte, bool, error, bool) {
+		s := c.shardFor(start, shardVerifyCRC)
+		if s == nil || s.cap <= 0 || !s.allocated.Load() {
+			return nil, false, nil, false
+		}
+		slots := s.slots
+		wantFP := groupedFrameCacheHash(start, shardVerifyCRC) | 1
+		for i := range slots {
+			slot := &slots[i]
+			if slot.fp.Load() != wantFP {
+				continue
+			}
+			slot.mu.RLock()
+			if slot.fp.Load() != wantFP || !slot.valid || slot.start != start || !(slot.verifyCRC || !verifyCRC) || slot.expectedRecordLen == 0 {
+				slot.mu.RUnlock()
+				continue
+			}
+			if !page.ValuePtrRecordLengthHintMatches(ptr, slot.expectedRecordLen) {
+				slot.mu.RUnlock()
+				c.recordHit(start)
+				return nil, false, ErrCorrupt, true
+			}
+			if subIndex < 0 || subIndex >= slot.k {
+				slot.mu.RUnlock()
+				c.recordHit(start)
+				return nil, false, ErrCorrupt, true
+			}
+			if slot.expectedRecordLen < uint32(headerWithoutCRC) {
+				slot.mu.RUnlock()
+				c.recordHit(start)
+				return nil, false, ErrCorrupt, true
+			}
+			valueLen := slot.expectedRecordLen - uint32(headerWithoutCRC)
+			if recordSizeExceedsMax(valueLen) {
+				slot.mu.RUnlock()
+				c.recordHit(start)
+				return nil, false, ErrRecordTooLarge, true
+			}
+			rawLen := slot.rawLen
+			if limits.MaxRecordSize > 0 && int64(rawLen) > limits.MaxRecordSize {
+				slot.mu.RUnlock()
+				c.recordHit(start)
+				return nil, false, ErrRecordTooLarge, true
+			}
+			valStart := slot.offsets[subIndex]
+			valEnd := slot.offsets[subIndex+1]
+			if valEnd < valStart || valEnd > rawLen || uint32(len(slot.raw)) != rawLen || slot.offsets[slot.k] != rawLen {
+				slot.mu.RUnlock()
+				c.recordHit(start)
+				return nil, false, ErrCorrupt, true
+			}
+			val := slot.raw[valStart:valEnd]
+			if f != nil && f.templateLookup != nil && templ.IsEncodedPayload(val) {
+				encoded := append([]byte(nil), val...)
+				slot.mu.RUnlock()
+				c.recordHit(start)
+				decoded, decErr := templ.DecodePayloadAppend(nil, encoded, func(id uint64) (templ.TemplateDef, error) {
+					return resolveTemplateDef(id, f.templateLookup, f.templateDefCache)
+				}, f.templateDecodeOpts)
+				if decErr != nil {
+					return nil, false, decErr, true
+				}
+				return decoded, false, nil, true
+			}
+			if dst != nil && cap(dst) >= len(val) {
+				out := dst[:len(val)]
+				copy(out, val)
+				slot.mu.RUnlock()
+				c.recordHit(start)
+				return out, true, nil, true
+			}
+			out := make([]byte, len(val))
+			copy(out, val)
+			slot.mu.RUnlock()
+			c.recordHit(start)
+			return out, false, nil, true
+		}
+		return nil, false, nil, false
+	}
+	if verifyCRC {
+		return lookup(true)
+	}
+	if out, usedDst, err, hit := lookup(false); hit {
+		return out, usedDst, err, true
+	}
+	return lookup(true)
+}
+
 func cowReadLimitsDominate(caller, credit COWReadLimits) bool {
 	return credit.MaxRecordBytes > 0 && credit.MaxRawBytes > 0 && credit.MaxValueBytes > 0 &&
 		caller.MaxRecordBytes >= credit.MaxRecordBytes &&
@@ -598,17 +693,25 @@ func (c *groupedFrameCache) readCOWVerified(
 }
 
 func (c *groupedFrameCache) store(start int64, verifyCRC bool, k int, offsets [MaxFrameK + 1]uint32, raw []byte, pooled bool) bool {
-	return c.storeEntry(start, verifyCRC, k, offsets, raw, pooled, false, COWRecordShape{})
+	return c.storeEntry(start, verifyCRC, 0, k, offsets, raw, pooled, false, COWRecordShape{})
+}
+
+func (c *groupedFrameCache) storeWithRecordLen(start int64, verifyCRC bool, expectedRecordLen uint32, k int, offsets [MaxFrameK + 1]uint32, raw []byte, pooled bool) bool {
+	return c.storeEntry(start, verifyCRC, expectedRecordLen, k, offsets, raw, pooled, false, COWRecordShape{})
 }
 
 func (c *groupedFrameCache) storeCOWVerified(start int64, shape COWRecordShape, offsets [MaxFrameK + 1]uint32, raw []byte, pooled bool) bool {
 	if !shape.valid || shape.leaf || !shape.Compressed || shape.frame.K == 0 {
 		return false
 	}
-	return c.storeEntry(start, true, int(shape.frame.K), offsets, raw, pooled, true, shape)
+	var expectedRecordLen uint32
+	if shape.RecordBytes >= 4 && shape.RecordBytes-4 <= math.MaxUint32 {
+		expectedRecordLen = uint32(shape.RecordBytes - 4)
+	}
+	return c.storeEntry(start, true, expectedRecordLen, int(shape.frame.K), offsets, raw, pooled, true, shape)
 }
 
-func (c *groupedFrameCache) storeEntry(start int64, verifyCRC bool, k int, offsets [MaxFrameK + 1]uint32, raw []byte, pooled bool, cowVerified bool, shape COWRecordShape) bool {
+func (c *groupedFrameCache) storeEntry(start int64, verifyCRC bool, expectedRecordLen uint32, k int, offsets [MaxFrameK + 1]uint32, raw []byte, pooled bool, cowVerified bool, shape COWRecordShape) bool {
 	if c == nil || c.capacity <= 0 || len(c.shards) == 0 {
 		if c != nil {
 			c.skippedDisabled.Add(1)
@@ -692,6 +795,7 @@ func (c *groupedFrameCache) storeEntry(start int64, verifyCRC bool, k int, offse
 	slot.fp.Store(0)
 	slot.start = start
 	slot.verifyCRC = verifyCRC
+	slot.expectedRecordLen = expectedRecordLen
 	slot.k = k
 	slot.rawLen = uint32(len(raw))
 	slot.offsets = offsets
@@ -771,6 +875,7 @@ func (c *groupedFrameCache) tryEvictOldestFromShard(shardIdx int) int {
 	s.liveCount.Add(-1)
 	slot.start = 0
 	slot.verifyCRC = false
+	slot.expectedRecordLen = 0
 	slot.k = 0
 	slot.rawLen = 0
 	slot.offsets = [MaxFrameK + 1]uint32{}
@@ -833,6 +938,7 @@ func (s *groupedFrameCacheShard) evictSlotLocked(c *groupedFrameCache, idx int) 
 	s.liveCount.Add(-1)
 	slot.start = 0
 	slot.verifyCRC = false
+	slot.expectedRecordLen = 0
 	slot.k = 0
 	slot.rawLen = 0
 	slot.offsets = [MaxFrameK + 1]uint32{}

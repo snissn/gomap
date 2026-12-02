@@ -113,9 +113,10 @@ func vacuumIndexOffline(opts Options, fail vacuumFailpoint) (retErr error) {
 	var maintenanceLeafLog LeafPageLogCloser
 	if opts.IndexOuterLeavesInValueLog {
 		maintenanceLeafLog, err = NewStandaloneLeafPageLog(opts.Dir, StandaloneLeafPageLogOptions{
-			Compression: opts.ValueLog.Compression,
-			AutoPolicy:  opts.ValueLog.AutoPolicy,
-			BlockCodec:  opts.ValueLog.BlockCodec,
+			Compression:        opts.ValueLog.Compression,
+			AutoPolicy:         opts.ValueLog.AutoPolicy,
+			BlockCodec:         opts.ValueLog.BlockCodec,
+			AllowOuterLeafZSTD: opts.ValueLog.AllowOuterLeafZSTD,
 		})
 		if err != nil {
 			return err

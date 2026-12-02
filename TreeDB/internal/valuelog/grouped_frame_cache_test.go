@@ -8,6 +8,8 @@ import (
 	"runtime"
 	"sync"
 	"testing"
+
+	"github.com/snissn/gomap/TreeDB/page"
 )
 
 func groupedCacheOffsets(lengths ...int) [MaxFrameK + 1]uint32 {
@@ -760,5 +762,71 @@ func TestGroupedFrameCache_ShardLiveCountExact(t *testing.T) {
 		if got := c.tryEvictOldestFromShard(i); got != 0 {
 			t.Fatalf("expected 0 from empty shard %d, got %d", i, got)
 		}
+	}
+}
+
+func TestGroupedFrameCacheReadByOffsetTo_VerifySemanticsAndValidation(t *testing.T) {
+	c := newGroupedFrameCache(nil, 8, 64<<10, 0, nil)
+	var offsets [MaxFrameK + 1]uint32
+	offsets[0] = 0
+	offsets[1] = 5
+	offsets[2] = 11
+	raw := []byte("helloworld!")
+	const start int64 = 128
+	const expectedRecordLen uint32 = 4096
+
+	ptrSub0 := page.ValuePtr{
+		Offset: uint64(start + 4),
+		Length: page.ValuePtrMarkGrouped(expectedRecordLen, 0),
+	}
+	ptrSub1 := page.ValuePtr{
+		Offset: uint64(start + 4),
+		Length: page.ValuePtrMarkGrouped(expectedRecordLen, 1),
+	}
+
+	// 1. Unverified slot satisfies verifyCRC=false, but NOT verifyCRC=true.
+	if !c.storeWithRecordLen(start, false, expectedRecordLen, 2, offsets, append([]byte(nil), raw...), false) {
+		t.Fatal("storeWithRecordLen(verifyCRC=false) failed")
+	}
+	if got, _, err, hit := c.readByOffsetTo(start, false, ptrSub0, 0, nil, nil); !hit || err != nil || string(got) != "hello" {
+		t.Fatalf("unverified readByOffsetTo(false)=(%q, err=%v, hit=%v) want (%q, nil, true)", got, err, hit, "hello")
+	}
+	if _, _, err, hit := c.readByOffsetTo(start, true, ptrSub0, 0, nil, nil); hit || err != nil {
+		t.Fatalf("unverified slot must not satisfy verifyCRC=true: err=%v hit=%v", err, hit)
+	}
+
+	// 2. Verified slot satisfies BOTH verifyCRC=true and verifyCRC=false.
+	c.clear()
+	if !c.storeWithRecordLen(start, true, expectedRecordLen, 2, offsets, append([]byte(nil), raw...), false) {
+		t.Fatal("storeWithRecordLen(verifyCRC=true) failed")
+	}
+	if got, _, err, hit := c.readByOffsetTo(start, true, ptrSub1, 1, nil, nil); !hit || err != nil || string(got) != "world!" {
+		t.Fatalf("verified readByOffsetTo(true)=(%q, err=%v, hit=%v) want (%q, nil, true)", got, err, hit, "world!")
+	}
+	if got, _, err, hit := c.readByOffsetTo(start, false, ptrSub0, 0, nil, nil); !hit || err != nil || string(got) != "hello" {
+		t.Fatalf("verified readByOffsetTo(false)=(%q, err=%v, hit=%v) want (%q, nil, true)", got, err, hit, "hello")
+	}
+
+	// 3. Mismatched record length hint returns ErrCorrupt.
+	badLenPtr := page.ValuePtr{
+		Offset: uint64(start + 4),
+		Length: page.ValuePtrMarkGrouped(expectedRecordLen+16, 0),
+	}
+	if _, _, err, hit := c.readByOffsetTo(start, true, badLenPtr, 0, nil, nil); !hit || !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("mismatched record length hint=(err=%v, hit=%v) want (ErrCorrupt, true)", err, hit)
+	}
+
+	// 4. Out-of-range subIndex returns ErrCorrupt.
+	if _, _, err, hit := c.readByOffsetTo(start, true, ptrSub0, 2, nil, nil); !hit || !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("out-of-range subIndex=(err=%v, hit=%v) want (ErrCorrupt, true)", err, hit)
+	}
+
+	// 5. Legacy slot without expectedRecordLen (0) misses cleanly.
+	c.clear()
+	if !c.store(start, true, 2, offsets, append([]byte(nil), raw...), false) {
+		t.Fatal("legacy store failed")
+	}
+	if _, _, err, hit := c.readByOffsetTo(start, true, ptrSub0, 0, nil, nil); hit || err != nil {
+		t.Fatalf("legacy slot without expectedRecordLen=(err=%v, hit=%v) want (nil, false)", err, hit)
 	}
 }
