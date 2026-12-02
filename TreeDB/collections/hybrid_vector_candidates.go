@@ -83,14 +83,19 @@ func (c *Collection) searchHybridVectorCandidatesWithAllowSetBudget(query Hybrid
 	if allowSetBudget < requested {
 		allowSetBudget = requested
 	}
-	if hybridVectorCandidateUseExactAllowSetBudget(query, allowSet, allowSetBudget) {
-		response, err := c.searchHybridVectorCandidatesAllowSet(query, allowSet)
-		if !errors.Is(err, errHybridVectorAllowSetScanBudgetExceeded) {
-			return response, err
+	opts := hybridVectorSearchOptions(query)
+	if allowSet.present() {
+		sortedAllow := sortedDocIDSetFromHybridScalarIDs(allowSet)
+		vectorResponse, err := c.SearchVectorIndexFiltered(context.Background(), opts, sortedAllow)
+		if err != nil {
+			response := HybridCandidateResponse{Stats: hybridVectorCandidateStatsFromSearch(requested, vectorResponse.Stats, 0)}
+			response.Stats.FailClosed = 1
+			response.Stats.FailClosedReason = hybridVectorCandidateFailClosedReason(err)
+			return response, hybridVectorCandidateError(err, query.IndexName)
 		}
+		return hybridVectorCandidatesFromSearchResponse(requested, query.IndexName, vectorResponse)
 	}
 
-	opts := hybridVectorSearchOptions(query)
 	var buffer VectorIndexSearchBuffer
 	defer buffer.Reset()
 	vectorResponse, err := c.SearchVectorIndexWithBuffer(opts, &buffer)
@@ -588,6 +593,10 @@ func hybridVectorCandidateStatsFromSearch(requested int, vectorStats VectorIndex
 	stats.VectorQuantizedRerankCandidates = vectorStats.QuantizedRerankCandidates
 	stats.VectorQuantizedRerankExactScoreCalls = vectorStats.QuantizedRerankExactScoreCalls
 	stats.VectorPackedExactScoreCalls = vectorStats.PackedExactScoreCalls
+	stats.VectorFilteredRoute = vectorStats.FilteredRoute
+	stats.VectorFilteredEligibleDocs = vectorStats.FilteredEligibleDocs
+	stats.VectorFilteredTotalLiveVectors = vectorStats.FilteredTotalLiveVectors
+	stats.VectorFilteredTopUpFallback = vectorStats.FilteredTopUpFallback
 	stats.VectorPackedExactScoreCandidates = vectorStats.PackedExactScoreCandidates
 	stats.VectorPackedExactVectorBytesRead = vectorStats.PackedExactVectorBytesRead
 	stats.ScalarFilterPlan = vectorStats.ScalarFilterPlan

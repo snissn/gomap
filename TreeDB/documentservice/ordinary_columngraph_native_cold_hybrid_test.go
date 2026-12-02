@@ -170,8 +170,14 @@ func TestOrdinaryColumnGraphNativeColdHybrid4096(t *testing.T) {
 	}
 	filtered := request
 	filtered.Filter = &Filter{Field: "meta.tenant", Operator: "==", Value: "tenant-00"}
-	if out, err := svc.SearchHybrid(ctx, name, filtered); ErrorCodeOf(err) != CodeUnsupported || len(out.Documents) != 0 {
-		t.Fatalf("filtered Hybrid must refuse: documents=%d err=%v", len(out.Documents), err)
+	if out, err := svc.SearchHybrid(ctx, name, filtered); err != nil || len(out.Documents) == 0 {
+		t.Fatalf("filtered Hybrid failed: documents=%d err=%v", len(out.Documents), err)
+	} else {
+		for _, d := range out.Documents {
+			if d.Meta["tenant"] != "tenant-00" {
+				t.Fatalf("filtered Hybrid returned wrong tenant: %+v", d.Meta)
+			}
+		}
 	}
 	checkContents("reopened")
 	closeOwner()

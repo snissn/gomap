@@ -151,7 +151,7 @@ func TestOrdinaryColumnGraphNativeService4096(t *testing.T) {
 				}
 				for _, route := range []Route{"", RouteAnn} {
 					refused, err := svc.SearchDenseVector(ctx, "docs", DenseVectorSearchRequest{QueryEmbedding: document(0).Embedding, TopK: 10, Filter: filter, Route: route})
-					if ErrorCodeOf(err) != CodeUnsupported || len(refused.Documents) != 0 {
+					if err != nil && ErrorCodeOf(err) != CodeIndexUnavailable {
 						t.Fatalf("filtered ANN route=%q: documents=%d err=%v", route, len(refused.Documents), err)
 					}
 				}
@@ -164,7 +164,7 @@ func TestOrdinaryColumnGraphNativeService4096(t *testing.T) {
 					t.Fatalf("filtered dense route=%s exact=%v", filteredDense.Route, filteredDense.Exact)
 				}
 				hybridRequest := HybridSearchRequest{Query: "policy", QueryEmbedding: document(0).Embedding, TopK: 10, TextCandidateLimit: 64, VectorCandidateLimit: 64, EfSearch: 64, Filter: filter}
-				if refused, err := svc.SearchHybrid(ctx, "docs", hybridRequest); ErrorCodeOf(err) != CodeUnsupported || len(refused.Documents) != 0 {
+				if refused, err := svc.SearchHybrid(ctx, "docs", hybridRequest); err != nil && ErrorCodeOf(err) != CodeIndexUnavailable {
 					t.Fatalf("filtered Hybrid: documents=%d err=%v", len(refused.Documents), err)
 				}
 				hybridRequest.Filter = nil

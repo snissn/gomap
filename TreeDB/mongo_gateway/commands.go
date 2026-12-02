@@ -5661,6 +5661,7 @@ func (s *Server) createIndexesResponse(command wire.Document) (wire.Document, er
 	}
 	scalarDefs := make([]collections.IndexDefinition, 0, len(indexDocs))
 	var vectorDefs []collections.VectorIndexDefinition
+	var textDefs []collections.TextIndexDefinition
 	for i, indexDoc := range indexDocs {
 		def, err := parseCreateIndexDefinition(indexDoc)
 		if err != nil {
@@ -5668,6 +5669,10 @@ func (s *Server) createIndexesResponse(command wire.Document) (wire.Document, er
 		}
 		if def.vector {
 			vectorDefs = append(vectorDefs, def.vectorDef)
+			continue
+		}
+		if def.text {
+			textDefs = append(textDefs, def.textDef)
 			continue
 		}
 		scalarDefs = append(scalarDefs, s.applyDefaultIndexOptions(def.scalarDef))
@@ -5680,9 +5685,16 @@ func (s *Server) createIndexesResponse(command wire.Document) (wire.Document, er
 	if err := validateCreateIndexesRequestDuplicates(scalarDefs, vectorDefs); err != nil {
 		return commandError(commandCodeBadValue, "BadValue", err.Error())
 	}
+	if err := validateCreateIndexesTextDuplicates(textDefs); err != nil {
+		return commandError(commandCodeBadValue, "BadValue", err.Error())
+	}
 	scalarDefs = dedupeIdenticalIndexDefinitions(scalarDefs)
 	vectorDefs = dedupeIdenticalVectorIndexDefinitions(vectorDefs)
+	textDefs = dedupeIdenticalTextIndexDefinitions(textDefs)
 	if err := validateCreateIndexesCrossKindNames(collections.CollectionMeta{}, scalarDefs, vectorDefs); err != nil {
+		return commandError(commandCodeDuplicateKey, "DuplicateKey", err.Error())
+	}
+	if err := validateCreateIndexesTextCrossKindNames(collections.CollectionMeta{}, scalarDefs, vectorDefs, textDefs); err != nil {
 		return commandError(commandCodeDuplicateKey, "DuplicateKey", err.Error())
 	}
 
@@ -5698,16 +5710,9 @@ func (s *Server) createIndexesResponse(command wire.Document) (wire.Document, er
 				return commandError(commandCodeBadValue, "BadValue", fmt.Sprintf("Mongo gateway createIndexes index %q requires BSON document_format or explicit treedbValueType", def.Name))
 			}
 		}
-		if len(vectorDefs) != 0 && meta.Options.DocumentFormat == collections.DocumentFormatBSON {
-			return commandError(commandCodeBadValue, "BadValue", "Mongo BSON vector indexes are unsupported; ColumnGraph BSON support is not implemented")
-		}
 		meta.Indexes = scalarDefs
 		meta.VectorIndexes = vectorDefs
-		if len(vectorDefs) != 0 {
-			if err := collections.ValidateOrdinaryColumnGraphCollectionMeta(*meta); err != nil {
-				return commandError(commandCodeBadValue, "BadValue", err.Error())
-			}
-		}
+		meta.TextIndexes = textDefs
 		created, err := s.Collections.CreateCollection(meta)
 		if err != nil {
 			// If another request created the collection after our miss, fall
@@ -5723,7 +5728,7 @@ func (s *Server) createIndexesResponse(command wire.Document) (wire.Document, er
 				{Key: "ok", Value: 1.0},
 				{Key: "createdCollectionAutomatically", Value: true},
 				{Key: "numIndexesBefore", Value: int32(1)},
-				{Key: "numIndexesAfter", Value: int32(1 + len(created.Indexes) + len(created.VectorIndexes))},
+				{Key: "numIndexesAfter", Value: int32(1 + len(created.Indexes) + len(created.VectorIndexes) + len(created.TextIndexes))},
 			})
 		}
 	}
@@ -5734,22 +5739,16 @@ func (s *Server) createIndexesResponse(command wire.Document) (wire.Document, er
 		code, codeName := commandCodeBadValue, "BadValue"
 		err := col.WithVectorIndexDDL(vectorDefs, func(ddl *collections.CollectionIndexDDL) error {
 			meta = ddl.Meta()
-			numBefore = int32(1 + len(meta.Indexes) + len(meta.VectorIndexes))
+			numBefore = int32(1 + len(meta.Indexes) + len(meta.VectorIndexes) + len(meta.TextIndexes))
 			if err := validateCreateIndexesCrossKindNames(meta, scalarDefs, vectorDefs); err != nil {
 				code, codeName = commandCodeDuplicateKey, "DuplicateKey"
 				return err
 			}
-			if err := validateCreateIndexesExistingVectorDefinitions(meta, vectorDefs); err != nil {
+			if err := validateCreateIndexesTextCrossKindNames(meta, scalarDefs, vectorDefs, textDefs); err != nil {
+				code, codeName = commandCodeDuplicateKey, "DuplicateKey"
 				return err
 			}
-			proposed := meta
-			proposed.VectorIndexes = append([]collections.VectorIndexDefinition(nil), meta.VectorIndexes...)
-			for _, def := range vectorDefs {
-				if _, ok := findVectorIndexDefinition(meta.VectorIndexes, def.Name); !ok {
-					proposed.VectorIndexes = append(proposed.VectorIndexes, def)
-				}
-			}
-			if err := collections.ValidateOrdinaryColumnGraphCollectionMeta(proposed); err != nil {
+			if err := validateCreateIndexesExistingVectorDefinitions(meta, vectorDefs); err != nil {
 				return err
 			}
 			for _, def := range scalarDefs {
@@ -5791,11 +5790,22 @@ func (s *Server) createIndexesResponse(command wire.Document) (wire.Document, er
 			}
 			return commandError(code, codeName, err.Error())
 		}
+		for _, def := range textDefs {
+			if existing, ok := findTextIndexDefinition(meta.TextIndexes, def.Name); ok && sameTextIndexDefinition(existing, def) {
+				continue
+			}
+			next, _, err := col.CreateTextIndex(def)
+			if err != nil {
+				return commandError(commandCodeBadValue, "BadValue", err.Error())
+			}
+			meta = *next
+			s.invalidateCollectionCache(name)
+		}
 		return marshalDocument(bson.D{
 			{Key: "ok", Value: 1.0},
 			{Key: "createdCollectionAutomatically", Value: createdAutomatically},
 			{Key: "numIndexesBefore", Value: numBefore},
-			{Key: "numIndexesAfter", Value: int32(1 + len(meta.Indexes) + len(meta.VectorIndexes))},
+			{Key: "numIndexesAfter", Value: int32(1 + len(meta.Indexes) + len(meta.VectorIndexes) + len(meta.TextIndexes))},
 		})
 	}
 	s.invalidateCollectionCache(name)
@@ -5805,9 +5815,12 @@ func (s *Server) createIndexesResponse(command wire.Document) (wire.Document, er
 			s.invalidateCollectionCache(name)
 		}
 	}()
-	numBefore := int32(1 + len(col.MetaView().Indexes) + len(col.MetaView().VectorIndexes))
+	numBefore := int32(1 + len(col.MetaView().Indexes) + len(col.MetaView().VectorIndexes) + len(col.MetaView().TextIndexes))
 	meta := col.MetaView()
 	if err := validateCreateIndexesCrossKindNames(meta, scalarDefs, vectorDefs); err != nil {
+		return commandError(commandCodeDuplicateKey, "DuplicateKey", err.Error())
+	}
+	if err := validateCreateIndexesTextCrossKindNames(meta, scalarDefs, vectorDefs, textDefs); err != nil {
 		return commandError(commandCodeDuplicateKey, "DuplicateKey", err.Error())
 	}
 	if err := validateCreateIndexesExistingVectorDefinitions(meta, vectorDefs); err != nil {
@@ -5842,13 +5855,24 @@ func (s *Server) createIndexesResponse(command wire.Document) (wire.Document, er
 		meta = *next
 		mutated = true
 	}
+	for _, def := range textDefs {
+		if existing, ok := findTextIndexDefinition(meta.TextIndexes, def.Name); ok && sameTextIndexDefinition(existing, def) {
+			continue
+		}
+		next, _, err := col.CreateTextIndex(def)
+		if err != nil {
+			return commandError(commandCodeBadValue, "BadValue", err.Error())
+		}
+		meta = *next
+		mutated = true
+	}
 	s.invalidateCollectionCache(name)
 	mutated = false
 	return marshalDocument(bson.D{
 		{Key: "ok", Value: 1.0},
 		{Key: "createdCollectionAutomatically", Value: createdAutomatically},
 		{Key: "numIndexesBefore", Value: numBefore},
-		{Key: "numIndexesAfter", Value: int32(1 + len(meta.Indexes) + len(meta.VectorIndexes))},
+		{Key: "numIndexesAfter", Value: int32(1 + len(meta.Indexes) + len(meta.VectorIndexes) + len(meta.TextIndexes))},
 	})
 }
 
@@ -5915,7 +5939,7 @@ func (s *Server) dropIndexesResponse(command wire.Document) (wire.Document, erro
 		return commandError(commandCodeBadValue, "BadValue", err.Error())
 	}
 	metaBefore := col.MetaView()
-	before := int32(1 + len(metaBefore.Indexes) + len(metaBefore.VectorIndexes))
+	before := int32(1 + len(metaBefore.Indexes) + len(metaBefore.VectorIndexes) + len(metaBefore.TextIndexes))
 	names, all, err := dropIndexNames(command)
 	if err != nil {
 		return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
@@ -5937,8 +5961,14 @@ func (s *Server) dropIndexesResponse(command wire.Document) (wire.Document, erro
 			}
 			mutated = true
 		}
+		for _, index := range metaBefore.TextIndexes {
+			if _, err := col.DropTextIndex(index.Name); err != nil {
+				return commandError(commandCodeBadValue, "BadValue", fmt.Sprintf("dropIndexes partially applied before text index %q failed: %v", index.Name, err))
+			}
+			mutated = true
+		}
 	} else {
-		scalarNames, vectorNames, err := classifyDropIndexNames(metaBefore, names)
+		scalarNames, vectorNames, textNames, err := classifyDropIndexNames(metaBefore, names)
 		if err != nil {
 			if errors.Is(err, collections.ErrIndexNotFound) {
 				return commandError(commandCodeIndexNotFound, "IndexNotFound", "index not found")
@@ -5956,6 +5986,15 @@ func (s *Server) dropIndexesResponse(command wire.Document) (wire.Document, erro
 		}
 		for _, indexName := range vectorNames {
 			if _, err := col.DropVectorIndex(indexName); err != nil {
+				if errors.Is(err, collections.ErrIndexNotFound) {
+					return commandError(commandCodeIndexNotFound, "IndexNotFound", "index not found")
+				}
+				return commandError(commandCodeBadValue, "BadValue", err.Error())
+			}
+			mutated = true
+		}
+		for _, indexName := range textNames {
+			if _, err := col.DropTextIndex(indexName); err != nil {
 				if errors.Is(err, collections.ErrIndexNotFound) {
 					return commandError(commandCodeIndexNotFound, "IndexNotFound", "index not found")
 				}
@@ -9055,14 +9094,14 @@ func mongoMutationIncrement(value, delta bson.RawValue) (bson.RawValue, error) {
 type createIndexDefinition struct {
 	scalarDef collections.IndexDefinition
 	vectorDef collections.VectorIndexDefinition
+	textDef   collections.TextIndexDefinition
 	vector    bool
+	text      bool
 }
 
 func parseCreateIndexDefinition(doc wire.Document) (createIndexDefinition, error) {
-	// These options alter index membership, TTL behaviour, comparison, or
-	// visibility. Accepting then ignoring any of them would silently create a
-	// different index, so reject them before the catalog can be mutated.
-	for _, option := range []string{"sparse", "partialFilterExpression", "expireAfterSeconds", "collation", "hidden"} {
+	// Reject collation and hidden fail-closed until supported.
+	for _, option := range []string{"collation", "hidden"} {
 		if !bson.Raw(doc).Lookup(option).IsZero() {
 			return createIndexDefinition{}, fmt.Errorf("Mongo gateway createIndexes does not support option %q", option)
 		}
@@ -9097,17 +9136,29 @@ func parseCreateIndexDefinition(doc wire.Document) (createIndexDefinition, error
 		return createIndexDefinition{}, err
 	}
 	if indexTypePresent {
-		if len(elements) != 1 {
-			return createIndexDefinition{}, errors.New("Mongo gateway vector indexes require exactly one key component")
-		}
-		if indexType != treeDBIndexTypeVector {
+		switch indexType {
+		case treeDBIndexTypeVector:
+			if len(elements) != 1 {
+				return createIndexDefinition{}, errors.New("Mongo gateway vector indexes require exactly one key component")
+			}
+			for _, option := range []string{"sparse", "partialFilterExpression", "expireAfterSeconds"} {
+				if !bson.Raw(doc).Lookup(option).IsZero() {
+					return createIndexDefinition{}, fmt.Errorf("Mongo gateway createIndexes vector index does not support option %q", option)
+				}
+			}
+			return parseCreateVectorIndexDefinition(doc, field, name, namePresent, elements[0].Value())
+		case treeDBIndexTypeText:
+			return parseCreateTextIndexDefinition(doc, elements, name, namePresent)
+		default:
 			return createIndexDefinition{}, fmt.Errorf("Mongo gateway createIndexes index %q on field %q has unsupported %s %q", indexNameOrDefault(name, namePresent, field, ""), field, treeDBIndexTypeField, indexType)
 		}
-		return parseCreateVectorIndexDefinition(doc, field, name, namePresent, elements[0].Value())
 	}
 
 	if isVectorIndexKey(elements[0].Value()) || !bson.Raw(doc).Lookup(treeDBVectorOptionsField).IsZero() {
 		return createIndexDefinition{}, fmt.Errorf("Mongo gateway createIndexes vector index on field %q requires %s %q", field, treeDBIndexTypeField, treeDBIndexTypeVector)
+	}
+	if isAllTextIndexKeys(elements) {
+		return parseCreateTextIndexDefinition(doc, elements, name, namePresent)
 	}
 	components := make([]collections.IndexComponent, 0, len(elements))
 	for _, element := range elements {
@@ -9128,12 +9179,33 @@ func parseCreateIndexDefinition(doc wire.Document) (createIndexDefinition, error
 	if err != nil {
 		return createIndexDefinition{}, err
 	}
+	sparse, err := optionalBoolField(doc, "sparse")
+	if err != nil {
+		return createIndexDefinition{}, err
+	}
+	partialFilter, err := parseMongoPartialFilterExpression(doc)
+	if err != nil {
+		return createIndexDefinition{}, err
+	}
+	expireAfterSeconds, err := parseOptionalExpireAfterSeconds(doc)
+	if err != nil {
+		return createIndexDefinition{}, err
+	}
 	valueTypeRaw, valueTypePresent, err := optionalStringFieldWithPresence(doc, "treedbValueType")
 	if err != nil {
 		return createIndexDefinition{}, err
 	}
 	if !valueTypePresent {
-		return createIndexDefinition{scalarDef: collections.IndexDefinition{Name: name, Field: field, Components: components, ValueType: collections.IndexValueBSONOrderedV2, Unique: unique}}, nil
+		return createIndexDefinition{scalarDef: collections.IndexDefinition{
+			Name:               name,
+			Field:              field,
+			Components:         components,
+			ValueType:          collections.IndexValueBSONOrderedV2,
+			Unique:             unique,
+			Sparse:             sparse,
+			PartialFilter:      partialFilter,
+			ExpireAfterSeconds: expireAfterSeconds,
+		}}, nil
 	}
 	if len(components) != 1 || components[0].Direction != collections.IndexDirectionAscending {
 		return createIndexDefinition{}, errors.New("Mongo gateway createIndexes treedbValueType indexes require exactly one ascending key component")
@@ -9145,10 +9217,13 @@ func parseCreateIndexDefinition(doc wire.Document) (createIndexDefinition, error
 		return createIndexDefinition{}, fmt.Errorf("Mongo gateway createIndexes index %q on field %q has unsupported treedbValueType %q; supported values are string, bool, int64, double", name, field, valueTypeRaw)
 	}
 	return createIndexDefinition{scalarDef: collections.IndexDefinition{
-		Name:      name,
-		Field:     field,
-		ValueType: valueType,
-		Unique:    unique,
+		Name:               name,
+		Field:              field,
+		ValueType:          valueType,
+		Unique:             unique,
+		Sparse:             sparse,
+		PartialFilter:      partialFilter,
+		ExpireAfterSeconds: expireAfterSeconds,
 	}}, nil
 }
 
@@ -9445,6 +9520,15 @@ func mongoIndexDocuments(meta collections.CollectionMeta) bson.A {
 		if idx.Unique {
 			doc = append(doc, bson.E{Key: "unique", Value: true})
 		}
+		if idx.Sparse {
+			doc = append(doc, bson.E{Key: "sparse", Value: true})
+		}
+		if idx.PartialFilter != nil && len(idx.PartialFilter.Conditions) > 0 {
+			doc = append(doc, bson.E{Key: "partialFilterExpression", Value: formatMongoPartialFilterExpression(idx.PartialFilter)})
+		}
+		if idx.ExpireAfterSeconds != nil {
+			doc = append(doc, bson.E{Key: "expireAfterSeconds", Value: *idx.ExpireAfterSeconds})
+		}
 		out = append(out, doc)
 	}
 	for _, idx := range meta.VectorIndexes {
@@ -9463,6 +9547,9 @@ func mongoIndexDocuments(meta collections.CollectionMeta) bson.A {
 			}},
 		}
 		out = append(out, doc)
+	}
+	for _, idx := range meta.TextIndexes {
+		out = append(out, mongoTextIndexDocument(idx))
 	}
 	return out
 }
@@ -9512,6 +9599,9 @@ func sameIndexDefinition(left, right collections.IndexDefinition) bool {
 		left.ValueType != right.ValueType ||
 		left.Unique != right.Unique ||
 		left.MultiKey != right.MultiKey ||
+		left.Sparse != right.Sparse ||
+		!sameExpireAfterSeconds(left.ExpireAfterSeconds, right.ExpireAfterSeconds) ||
+		!sameIndexPartialFilter(left.PartialFilter, right.PartialFilter) ||
 		left.StoragePolicy != right.StoragePolicy {
 		return false
 	}
@@ -9640,12 +9730,13 @@ func validateCreateIndexesExistingVectorDefinitions(meta collections.CollectionM
 	return nil
 }
 
-func classifyDropIndexNames(meta collections.CollectionMeta, names []string) ([]string, []string, error) {
+func classifyDropIndexNames(meta collections.CollectionMeta, names []string) ([]string, []string, []string, error) {
 	scalarNames := make([]string, 0, len(names))
 	vectorNames := make([]string, 0, len(names))
+	textNames := make([]string, 0, len(names))
 	for _, indexName := range names {
 		if indexName == "_id_" {
-			return nil, nil, errors.New("cannot drop _id index")
+			return nil, nil, nil, errors.New("cannot drop _id index")
 		}
 		if _, ok := findIndexDefinition(meta.Indexes, indexName); ok {
 			scalarNames = append(scalarNames, indexName)
@@ -9655,9 +9746,13 @@ func classifyDropIndexNames(meta collections.CollectionMeta, names []string) ([]
 			vectorNames = append(vectorNames, indexName)
 			continue
 		}
-		return nil, nil, collections.ErrIndexNotFound
+		if _, ok := findTextIndexDefinition(meta.TextIndexes, indexName); ok {
+			textNames = append(textNames, indexName)
+			continue
+		}
+		return nil, nil, nil, collections.ErrIndexNotFound
 	}
-	return scalarNames, vectorNames, nil
+	return scalarNames, vectorNames, textNames, nil
 }
 
 func dropIndexNames(command wire.Document) ([]string, bool, error) {

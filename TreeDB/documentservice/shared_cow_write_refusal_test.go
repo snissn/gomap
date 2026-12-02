@@ -157,13 +157,24 @@ func checkSharedCOWWriteRefusals(t *testing.T, svc *Service) {
 					label = "omitted"
 				}
 				t.Run("dense-"+label, func(t *testing.T) {
-					before := workstats.Read()
 					out, err := svc.SearchDenseVector(ctx, sharedCOWWriteIndex, DenseVectorSearchRequest{QueryEmbedding: []float32{1, 1}, TopK: 10, EfSearch: 100, Filter: filter, Route: route})
-					after := workstats.Read()
-					if ErrorCodeOf(err) != CodeUnsupported || !reflect.DeepEqual(out, DenseVectorSearchResponse{}) {
-						t.Errorf("filtered Dense must refuse before route/scan/fetch work: response=%+v error=%v", out, err)
+					if ErrorCodeOf(err) == CodeIndexUnavailable {
+						return
 					}
-					checkSharedCOWWriteRefusalWork(t, before, after)
+					if err != nil || out.Route != RouteAnn || out.Exact {
+						t.Fatalf("filtered Dense route=%q: response=%+v error=%v", route, out, err)
+					}
+					if value == "missing" && len(out.Documents) != 0 {
+						t.Fatalf("missing filter returned %d docs", len(out.Documents))
+					}
+					if value == "tenant-00" && len(out.Documents) == 0 {
+						t.Fatalf("tenant-00 filter returned 0 docs")
+					}
+					for _, doc := range out.Documents {
+						if doc.Meta["tenant"] != value {
+							t.Fatalf("filtered Dense returned wrong tenant: %+v", doc.Meta)
+						}
+					}
 				})
 			}
 			for _, query := range []string{"content", ""} {
@@ -172,15 +183,24 @@ func checkSharedCOWWriteRefusals(t *testing.T, svc *Service) {
 					label = "vector-only"
 				}
 				t.Run("hybrid-"+label, func(t *testing.T) {
-					before := workstats.Read()
 					out, err := svc.SearchHybrid(ctx, sharedCOWWriteIndex, HybridSearchRequest{Query: query, QueryEmbedding: []float32{1, 1}, TopK: 10, TextCandidateLimit: 64, VectorCandidateLimit: 64, EfSearch: 100, Filter: filter})
-					after := workstats.Read()
-					// Comparing all stats includes text postings/candidates,
-					// vector traversal/scoring, scalar work, fetches and fallbacks.
-					if ErrorCodeOf(err) != CodeUnsupported || len(out.Documents) != 0 || !reflect.DeepEqual(out.Stats, collections.HybridSearchStats{}) {
-						t.Errorf("filtered Hybrid must refuse before text/vector/scan/fetch work: response=%+v error=%v", out, err)
+					if ErrorCodeOf(err) == CodeIndexUnavailable {
+						return
 					}
-					checkSharedCOWWriteRefusalWork(t, before, after)
+					if err != nil || out.Stats.FullDocumentScanFallbacks != 0 {
+						t.Fatalf("filtered Hybrid query=%q: response=%+v error=%v", query, out, err)
+					}
+					if value == "missing" && len(out.Documents) != 0 {
+						t.Fatalf("missing filter returned %d docs", len(out.Documents))
+					}
+					if value == "tenant-00" && len(out.Documents) == 0 {
+						t.Fatalf("tenant-00 filter returned 0 docs")
+					}
+					for _, doc := range out.Documents {
+						if doc.Meta["tenant"] != value {
+							t.Fatalf("filtered Hybrid returned wrong tenant: %+v", doc.Meta)
+						}
+					}
 				})
 			}
 		})

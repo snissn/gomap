@@ -1052,8 +1052,8 @@ func TestServiceDenseVectorSearchStableIDsScoresMetadataAndEmbeddingEcho(t *test
 	if err != nil {
 		t.Fatalf("UpsertDocuments: %v", err)
 	}
-	if out, err := svc.SearchDenseVector(ctx, "docs", DenseVectorSearchRequest{QueryEmbedding: []float32{1, 0}, TopK: 3, Filter: &Filter{Field: "meta.repo", Operator: "==", Value: "gomap"}}); ErrorCodeOf(err) != CodeUnsupported || len(out.Documents) != 0 {
-		t.Fatalf("filtered ANN must fail closed: %+v %v", out, err)
+	if out, err := svc.SearchDenseVector(ctx, "docs", DenseVectorSearchRequest{QueryEmbedding: []float32{1, 0}, TopK: 3, Filter: &Filter{Field: "meta.repo", Operator: "==", Value: "gomap"}}); err != nil && ErrorCodeOf(err) != CodeIndexUnavailable {
+		t.Fatalf("filtered ANN unexpected error: %+v %v", out, err)
 	}
 	res, err := svc.SearchDenseVector(ctx, "docs", DenseVectorSearchRequest{QueryEmbedding: []float32{1, 0}, TopK: 3, Route: RouteExact, Filter: &Filter{Field: "meta.repo", Operator: "==", Value: "gomap"}, ReturnEmbedding: false})
 	if err != nil {

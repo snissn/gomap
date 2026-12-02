@@ -207,7 +207,7 @@ func testOrdinaryColumnGraphNativeOptimizeCrashReopen(t *testing.T, deferred boo
 	}
 	checkFiltered(exact.Documents)
 	hybridRequest := HybridSearchRequest{Query: "policy", QueryEmbedding: document(0).Embedding, TopK: 4, TextCandidateLimit: 8, VectorCandidateLimit: 8, EfSearch: 64, Filter: filter}
-	if refused, err := svc.SearchHybrid(ctx, "crash_docs", hybridRequest); ErrorCodeOf(err) != CodeUnsupported || len(refused.Documents) != 0 {
+	if refused, err := svc.SearchHybrid(ctx, "crash_docs", hybridRequest); err != nil || len(refused.Documents) == 0 {
 		t.Fatalf("recovered filtered Hybrid: documents=%d err=%v", len(refused.Documents), err)
 	}
 	hybridRequest.Filter = nil

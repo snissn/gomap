@@ -168,6 +168,9 @@ type VectorIndexSearchOptions struct {
 	// column_graph serving. It is intentionally
 	// distinct from legacy callback filters.
 	DeclaredScalarFilter *HybridScalarFilter
+	// AllowedDocIDs restricts ordinary vector search to a pre-evaluated sorted
+	// document-ID set using the 3-route cost-based filtered ANN planner.
+	AllowedDocIDs        *SortedDocIDSet
 	ExactFilterMaxDocs   int
 	DisableExactFallback bool
 	// IncludeDocuments materializes documents after column_graph top-k selection.

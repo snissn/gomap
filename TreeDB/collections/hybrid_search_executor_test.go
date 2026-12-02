@@ -164,7 +164,9 @@ func TestSearchHybridScalarPrefilterRejectsOrdinaryVector5275(t *testing.T) {
 		Vector:       &HybridVectorQuery{IndexName: def.Name, Query: []float32{1, 0, 0}, CandidateLimit: 1, EfSearch: 1, QueryMode: VectorIndexQueryModeExact},
 		ScalarFilter: &HybridScalarFilter{IndexName: "city", Value: "sea"},
 	})
-	requireFilteredVectorHybridUnsupported5275(t, got, err)
+	if err != nil || len(got.Results) != 1 || string(got.Results[0].ID) != "doc-allowed-best" {
+		t.Fatalf("filtered vector hybrid got=%+v err=%v want doc-allowed-best", got, err)
+	}
 }
 
 func TestSearchHybridResultModes2505(t *testing.T) {
@@ -509,10 +511,7 @@ func TestSearchHybridMultiFieldANDRoutesCountersAndFailures4292(t *testing.T) {
 	for _, route := range routes {
 		t.Run(route.name, func(t *testing.T) {
 			response, err := col.SearchHybrid(HybridSearchOptions{TopK: 4, Text: route.text, Vector: route.vector, ScalarFilter: threeField(false)})
-			if route.vector != nil {
-				requireFilteredVectorHybridUnsupported5275(t, response, err)
-				return
-			}
+
 			if err != nil {
 				t.Fatalf("SearchHybrid: %v", err)
 			}

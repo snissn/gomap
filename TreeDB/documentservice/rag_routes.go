@@ -169,6 +169,14 @@ func (s *Service) searchDenseVectorOrdinaryAnnRaw(ctx context.Context, col *coll
 	if err := ctxErr(ctx); err != nil {
 		return RawDenseVectorSearchResponse{}, err
 	}
+	var allowedDocIDs *collections.SortedDocIDSet
+	if req.Filter != nil {
+		allowSet, filterErr := s.evaluateOrdinaryFilterAllowSet(ctx, col, info, req.Filter)
+		if filterErr != nil {
+			return RawDenseVectorSearchResponse{}, filterErr
+		}
+		allowedDocIDs = &allowSet
+	}
 	fetchOptions := serviceDocumentFetchOptions(req.ReturnEmbedding)
 	fetchOptions.Context = ctx
 	search, err := col.SearchVectorIndex(collections.VectorIndexSearchOptions{
@@ -178,6 +186,7 @@ func (s *Service) searchDenseVectorOrdinaryAnnRaw(ctx context.Context, col *coll
 		QueryMode:            collections.VectorIndexQueryModeExact,
 		TopK:                 req.TopK,
 		EfSearch:             req.EfSearch,
+		AllowedDocIDs:        allowedDocIDs,
 		IncludeDocuments:     true,
 		DocumentFetchOptions: fetchOptions,
 	})
@@ -195,7 +204,12 @@ func ordinaryDenseVectorANNResponse(info IndexInfo, search collections.VectorInd
 	oneRoute := (prepared == 1 && pack == 0 && fallback == 0) ||
 		(prepared == 0 && pack == 1 && fallback == 0) ||
 		(prepared == 0 && pack == 0 && fallback == 1)
-	if search.Strategy != collections.VectorIndexStrategyColumnGraph || search.Path != collections.VectorIndexSearchPathColumnGraphNativeReader || !oneRoute || stats.SearchRouteQuantizedOnly != 0 || stats.SearchRouteQuantizedRerank != 0 {
+	filteredProven := stats.FilteredRoute != collections.FilteredVectorRouteNone &&
+		(search.Path == collections.VectorIndexSearchPathColumnGraphNativeReader ||
+			search.Path == collections.VectorIndexSearchPathOnlineHybridHNSW ||
+			search.Path == collections.VectorIndexSearchPathOnlineDelta)
+	unfilteredProven := search.Path == collections.VectorIndexSearchPathColumnGraphNativeReader && oneRoute
+	if search.Strategy != collections.VectorIndexStrategyColumnGraph || (!unfilteredProven && !filteredProven) || stats.SearchRouteQuantizedOnly != 0 || stats.SearchRouteQuantizedRerank != 0 {
 		return RawDenseVectorSearchResponse{}, serviceError(CodeIndexUnavailable, "ordinary ann search did not prove one ColumnGraph traversal route")
 	}
 	dst = resizeDenseRawResults(dst, len(search.Results))
@@ -807,4 +821,81 @@ func mappedHybridSearchError(operation string, err error, stats collections.Hybr
 
 func containsScalarFilterUnbounded(err error) bool {
 	return err != nil && strings.Contains(err.Error(), string(collections.HybridFailClosedReasonScalarFilterUnbounded))
+}
+
+func (s *Service) evaluateOrdinaryFilterAllowSet(ctx context.Context, col *collections.Collection, info IndexInfo, filter *Filter) (collections.SortedDocIDSet, error) {
+	if filter == nil {
+		return collections.SortedDocIDSet{}, nil
+	}
+	if err := filter.Validate(); err != nil {
+		return collections.SortedDocIDSet{}, err
+	}
+	schema := newScalarSchema(info.ScalarFields)
+	if scalarFilter, err := translateScalarFilter(filter, schema); err == nil && scalarFilter != nil {
+		if set, ok, evalErr := evaluateHybridScalarFilterViaIndexes(ctx, col, scalarFilter); evalErr != nil {
+			return collections.SortedDocIDSet{}, mapVectorIndexSearchError("filtered ann scalar index evaluation", evalErr)
+		} else if ok {
+			return set, nil
+		}
+	}
+	var ids [][]byte
+	if err := s.scanDocuments(ctx, col, &workstats.Scans.DenseExact, func(doc Document) error {
+		ok, err := matchFilter(filter, doc)
+		if err != nil || !ok {
+			return err
+		}
+		ids = append(ids, []byte(doc.ID))
+		return nil
+	}); err != nil {
+		return collections.SortedDocIDSet{}, err
+	}
+	return collections.NewSortedDocIDSet(ids), nil
+}
+
+func evaluateHybridScalarFilterViaIndexes(ctx context.Context, col *collections.Collection, filter *collections.HybridScalarFilter) (collections.SortedDocIDSet, bool, error) {
+	if filter == nil {
+		return collections.SortedDocIDSet{}, false, nil
+	}
+	if len(filter.And) > 0 {
+		sets := make([]collections.SortedDocIDSet, 0, len(filter.And))
+		for i := range filter.And {
+			leafSet, ok, err := evaluateHybridScalarFilterViaIndexes(ctx, col, &filter.And[i])
+			if err != nil || !ok {
+				return collections.SortedDocIDSet{}, ok, err
+			}
+			sets = append(sets, leafSet)
+		}
+		return collections.IntersectSortedDocIDSets(sets...), true, nil
+	}
+	if filter.IndexName == "" {
+		return collections.SortedDocIDSet{}, false, nil
+	}
+	// Never silently prefilter through a partial or sparse secondary index:
+	// omitted documents could be dropped without evaluating the full predicate.
+	for _, idx := range col.MetaView().Indexes {
+		if idx.Name == filter.IndexName {
+			if idx.Sparse || idx.PartialFilter != nil {
+				return collections.SortedDocIDSet{}, false, nil
+			}
+			break
+		}
+	}
+	var pred collections.IndexedScalarPredicate
+	pred.IndexName = filter.IndexName
+	if filter.Range != nil {
+		pred.Op = collections.IndexedPredicateRange
+		pred.Lower = filter.Range.Lower
+		pred.Upper = filter.Range.Upper
+	} else {
+		pred.Op = collections.IndexedPredicateEq
+		pred.Value = filter.Value
+	}
+	set, err := col.EvaluateIndexPredicate(ctx, pred)
+	if err != nil {
+		if errors.Is(err, collections.ErrIndexNotFound) {
+			return collections.SortedDocIDSet{}, false, nil
+		}
+		return collections.SortedDocIDSet{}, false, err
+	}
+	return set, true, nil
 }

@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -330,14 +329,28 @@ func TestDocumentServiceCommandHTTPAndWireLifecycle(t *testing.T) {
 			}
 			filter := &documentservice.Filter{Operator: "AND", Conditions: []documentservice.Filter{{Field: "meta.tenant", Operator: "==", Value: "blue"}, {Field: "meta.rank", Operator: ">=", Value: 9}}}
 			check := func(p *documentCommand, graphReady bool) {
-				// Unsupported filtered vector routes refuse even when the graph is
-				// prepared, and after reopening. An intentional exact read remains
-				// a separate supported route over the same current documents.
-				for _, route := range []documentservice.Route{"", documentservice.RouteAnn} {
-					p.postError(t, "/v1/indexes/docs/search/vector", documentservice.DenseVectorSearchRequest{QueryEmbedding: []float32{1, 0}, TopK: 1, EfSearch: 8, Filter: filter, Route: route}, http.StatusNotImplemented, documentservice.CodeUnsupported)
-				}
-				for _, query := range []string{"", "refund"} {
-					p.postError(t, "/v1/indexes/docs/search/hybrid", documentservice.HybridSearchRequest{Query: query, QueryEmbedding: []float32{1, 0}, TopK: 1, TextCandidateLimit: 8, VectorCandidateLimit: 8, EfSearch: 8, Filter: filter}, http.StatusNotImplemented, documentservice.CodeUnsupported)
+				if !graphReady {
+					for _, route := range []documentservice.Route{"", documentservice.RouteAnn} {
+						p.postError(t, "/v1/indexes/docs/search/vector", documentservice.DenseVectorSearchRequest{QueryEmbedding: []float32{1, 0}, TopK: 1, EfSearch: 8, Filter: filter, Route: route}, http.StatusServiceUnavailable, documentservice.CodeIndexUnavailable)
+					}
+					for _, query := range []string{"", "refund"} {
+						p.postError(t, "/v1/indexes/docs/search/hybrid", documentservice.HybridSearchRequest{Query: query, QueryEmbedding: []float32{1, 0}, TopK: 1, TextCandidateLimit: 8, VectorCandidateLimit: 8, EfSearch: 8, Filter: filter}, http.StatusServiceUnavailable, documentservice.CodeIndexUnavailable)
+					}
+				} else {
+					for _, route := range []documentservice.Route{"", documentservice.RouteAnn} {
+						var annResp documentservice.DenseVectorSearchResponse
+						p.post(t, "/v1/indexes/docs/search/vector", documentservice.DenseVectorSearchRequest{QueryEmbedding: []float32{1, 0}, TopK: 1, EfSearch: 8, Filter: filter, Route: route}, &annResp)
+						if len(annResp.Documents) != 1 || annResp.Documents[0].ID != "wire" || annResp.Route != documentservice.RouteAnn || annResp.Exact {
+							t.Fatalf("filtered ANN route=%q resp=%+v", route, annResp)
+						}
+					}
+					for _, query := range []string{"", "refund"} {
+						var fHybrid documentservice.HybridSearchResponse
+						p.post(t, "/v1/indexes/docs/search/hybrid", documentservice.HybridSearchRequest{Query: query, QueryEmbedding: []float32{1, 0}, TopK: 1, TextCandidateLimit: 8, VectorCandidateLimit: 8, EfSearch: 8, Filter: filter}, &fHybrid)
+						if len(fHybrid.Documents) != 1 || fHybrid.Documents[0].ID != "wire" || fHybrid.Stats.FullDocumentScanFallbacks != 0 {
+							t.Fatalf("filtered hybrid query=%q resp=%+v", query, fHybrid)
+						}
+					}
 				}
 				var keyword documentservice.KeywordSearchResponse
 				p.post(t, "/v1/indexes/docs/search/keyword", documentservice.KeywordSearchRequest{Query: "refund", TopK: 1, Filter: filter}, &keyword)
@@ -362,17 +375,14 @@ func TestDocumentServiceCommandHTTPAndWireLifecycle(t *testing.T) {
 			// before graph maintenance; ANN and mixed Hybrid must refuse it.
 			check(p, false)
 			p.postError(t, "/v1/indexes/docs/search/vector", documentservice.DenseVectorSearchRequest{QueryEmbedding: []float32{1, 0}, TopK: 1, EfSearch: 8}, http.StatusServiceUnavailable, documentservice.CodeIndexUnavailable)
-			p.postError(t, "/v1/indexes/docs/search/hybrid", documentservice.HybridSearchRequest{Query: "refund", QueryEmbedding: []float32{1, 0}, TopK: 1, TextCandidateLimit: 8, VectorCandidateLimit: 8, EfSearch: 8, Filter: filter}, http.StatusNotImplemented, documentservice.CodeUnsupported)
+			p.postError(t, "/v1/indexes/docs/search/hybrid", documentservice.HybridSearchRequest{Query: "refund", QueryEmbedding: []float32{1, 0}, TopK: 1, TextCandidateLimit: 8, VectorCandidateLimit: 8, EfSearch: 8, Filter: filter}, http.StatusServiceUnavailable, documentservice.CodeIndexUnavailable)
 			p.post(t, "/v1/indexes/docs/optimize", documentservice.OptimizeIndexRequest{}, nil)
 			check(p, true)
 			denseCtx, denseCancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer denseCancel()
 			got, err := wire.DenseVectorSearch(denseCtx, nativewire.DenseVectorSearchRequest{Index: "docs", Query: []float32{1, 0}, TopK: 1, EfSearch: 8, Filter: filter})
-			var wireErr *nativewire.WireError
-			// UnsupportedFeature is stable native-wire error code 3; its enum
-			// lives below TreeDB's internal import boundary.
-			if !errors.As(err, &wireErr) || wireErr.Code != 3 || len(got.Results) != 0 || got.Route != "" || got.Exact || got.SearchPackSearch != 0 || got.ColumnGraphPreparedSearch != 0 || got.DocumentsScanned != 0 {
-				t.Fatalf("filtered wire Dense must fail closed: %+v %v", got, err)
+			if err != nil || len(got.Results) != 1 || string(got.Results[0].ID) != "wire" || got.Route != documentservice.RouteAnn || got.Exact || got.DocumentsScanned != 0 {
+				t.Fatalf("filtered wire Dense: %+v %v", got, err)
 			}
 			got, err = wire.DenseVectorSearch(denseCtx, nativewire.DenseVectorSearchRequest{Index: "docs", Query: []float32{1, 0}, TopK: 1, EfSearch: 8})
 			if err != nil || len(got.Results) != 1 || got.Route != documentservice.RouteAnn || got.TypedColumnGraph || got.Exact || got.SearchPackSearch+got.ColumnGraphPreparedSearch != 1 || got.DocumentsScanned != 0 || got.ExactFallbacks != 0 || got.FullDocumentScanFallbacks != 0 {

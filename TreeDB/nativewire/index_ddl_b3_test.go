@@ -1,0 +1,133 @@
+package nativewire
+
+import (
+	"context"
+	"testing"
+
+	"github.com/snissn/gomap/TreeDB/collections"
+)
+
+func TestNativeWireOnlineVectorTextAndExtendedSecondaryIndexDDL(t *testing.T) {
+	client, _, _ := serveCollectionPipe(t)
+
+	ctx := context.Background()
+	if err := client.Hello(ctx); err != nil {
+		t.Fatalf("Hello: %v", err)
+	}
+	_, err := client.CreateCollection(ctx, collections.CollectionMeta{
+		Name: "docs",
+		Options: collections.CollectionOptions{
+			DocumentFormat: collections.DocumentFormatJSON,
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+
+	v0, err := client.CurrentCatalogVersion(ctx)
+	if err != nil {
+		t.Fatalf("CurrentCatalogVersion: %v", err)
+	}
+
+	meta, err := client.CreateVectorIndex(ctx, "docs", collections.VectorIndexDefinition{
+		Name:           "vec_l2",
+		Field:          "embedding",
+		Dimensions:     4,
+		Metric:         collections.VectorMetricL2,
+		Strategy:       collections.VectorIndexStrategyColumnGraph,
+		Encoding:       collections.VectorIndexEncodingFloat32,
+		M:              8,
+		EfConstruction: 32,
+		EfSearch:       16,
+	})
+	if err != nil {
+		t.Fatalf("CreateVectorIndex: %v", err)
+	}
+	if len(meta.VectorIndexes) != 1 || meta.VectorIndexes[0].Name != "vec_l2" || meta.VectorIndexes[0].Metric != collections.VectorMetricL2 {
+		t.Fatalf("unexpected vector indexes after create: %+v", meta.VectorIndexes)
+	}
+	v1, err := client.CurrentCatalogVersion(ctx)
+	if err != nil || v1 <= v0 {
+		t.Fatalf("expected catalog version bump after CreateVectorIndex: v0=%d v1=%d err=%v", v0, v1, err)
+	}
+
+	meta, err = client.CreateTextIndex(ctx, "docs", collections.TextIndexDefinition{
+		Name:           "txt_body",
+		Version:        collections.TextIndexVersionV2,
+		StorePositions: true,
+		Fields: []collections.TextIndexField{
+			{Field: "title", Weight: 2.0},
+			{Field: "body", Weight: 1.0},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateTextIndex: %v", err)
+	}
+	if len(meta.TextIndexes) != 1 || meta.TextIndexes[0].Name != "txt_body" || !meta.TextIndexes[0].StorePositions {
+		t.Fatalf("unexpected text indexes after create: %+v", meta.TextIndexes)
+	}
+	v2, err := client.CurrentCatalogVersion(ctx)
+	if err != nil || v2 <= v1 {
+		t.Fatalf("expected catalog version bump after CreateTextIndex: v1=%d v2=%d err=%v", v1, v2, err)
+	}
+
+	ttl := int64(600)
+	meta, err = client.CreateIndex(ctx, "docs", collections.IndexDefinition{
+		Name:               "idx_ext",
+		Field:              "ts",
+		ValueType:          collections.IndexValueInt64,
+		Sparse:             true,
+		ExpireAfterSeconds: &ttl,
+		PartialFilter: &collections.IndexPartialFilter{
+			Conditions: []collections.IndexPartialCondition{
+				{Field: "active", Op: collections.IndexPartialOpEq, Value: true},
+				{Field: "score", Op: collections.IndexPartialOpGte, Value: int64(5)},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateIndex extended: %v", err)
+	}
+	if len(meta.Indexes) != 1 || !meta.Indexes[0].Sparse || meta.Indexes[0].ExpireAfterSeconds == nil || *meta.Indexes[0].ExpireAfterSeconds != 600 || meta.Indexes[0].PartialFilter == nil || len(meta.Indexes[0].PartialFilter.Conditions) != 2 {
+		t.Fatalf("extended index options not preserved in CreateIndex response: %+v", meta.Indexes)
+	}
+
+	listedIndexes, err := client.ListIndexes(ctx, "docs")
+	if err != nil {
+		t.Fatalf("ListIndexes: %v", err)
+	}
+	if len(listedIndexes) != 1 || !listedIndexes[0].Sparse || listedIndexes[0].ExpireAfterSeconds == nil || *listedIndexes[0].ExpireAfterSeconds != 600 || listedIndexes[0].PartialFilter == nil {
+		t.Fatalf("extended index options not preserved in ListIndexes: %+v", listedIndexes)
+	}
+	listedCols, err := client.ListCollections(ctx)
+	if err != nil {
+		t.Fatalf("ListCollections: %v", err)
+	}
+	if len(listedCols) != 1 || len(listedCols[0].VectorIndexes) != 1 || len(listedCols[0].TextIndexes) != 1 || len(listedCols[0].Indexes) != 1 {
+		t.Fatalf("ListCollections missing vector/text/extended indexes: %+v", listedCols)
+	}
+
+	meta, err = client.DropTextIndex(ctx, "docs", "txt_body")
+	if err != nil {
+		t.Fatalf("DropTextIndex: %v", err)
+	}
+	if len(meta.TextIndexes) != 0 {
+		t.Fatalf("expected 0 text indexes after DropTextIndex, got %+v", meta.TextIndexes)
+	}
+	v3, err := client.CurrentCatalogVersion(ctx)
+	if err != nil || v3 <= v2 {
+		t.Fatalf("expected catalog version bump after DropTextIndex: v2=%d v3=%d err=%v", v2, v3, err)
+	}
+
+	meta, err = client.DropVectorIndex(ctx, "docs", "vec_l2")
+	if err != nil {
+		t.Fatalf("DropVectorIndex: %v", err)
+	}
+	if len(meta.VectorIndexes) != 0 {
+		t.Fatalf("expected 0 vector indexes after DropVectorIndex, got %+v", meta.VectorIndexes)
+	}
+	v4, err := client.CurrentCatalogVersion(ctx)
+	if err != nil || v4 <= v3 {
+		t.Fatalf("expected catalog version bump after DropVectorIndex: v3=%d v4=%d err=%v", v3, v4, err)
+	}
+}

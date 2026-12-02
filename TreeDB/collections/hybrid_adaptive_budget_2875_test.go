@@ -54,12 +54,7 @@ func TestHybridAdaptiveCandidateBudgetParity2875(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			fixed, err := col.searchHybridWithCandidateBudgetPolicy(tc.opts, hybridCandidateBudgetPolicyFixed)
-			if tc.opts.Vector != nil && tc.opts.ScalarFilter != nil {
-				requireFilteredVectorHybridUnsupported5275(t, fixed, err)
-				adaptive, err := col.searchHybridWithCandidateBudgetPolicy(tc.opts, hybridCandidateBudgetPolicyAdaptive)
-				requireFilteredVectorHybridUnsupported5275(t, adaptive, err)
-				return
-			}
+
 			if err != nil {
 				t.Fatalf("fixed SearchHybrid: %v", err)
 			}
@@ -129,7 +124,9 @@ func TestHybridAdaptiveVectorBudgetRejectsScalarAllowSet5275(t *testing.T) {
 	}
 	for _, policy := range []hybridCandidateBudgetPolicyMode{hybridCandidateBudgetPolicyFixed, hybridCandidateBudgetPolicyAdaptive, hybridCandidateBudgetPolicyDefault} {
 		response, err := col.searchHybridWithCandidateBudgetPolicy(opts, policy)
-		requireFilteredVectorHybridUnsupported5275(t, response, err)
+		if err != nil || len(response.Results) != 1 || string(response.Results[0].ID) != "doc-allowed-a" {
+			t.Fatalf("policy=%v response=%+v err=%v want doc-allowed-a", policy, response, err)
+		}
 	}
 }
 

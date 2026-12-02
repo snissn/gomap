@@ -371,6 +371,14 @@ func nativeWireCommandName(t *testing.T, id iwire.CommandID) string {
 		return "CommandCreateIndex"
 	case iwire.CommandDropIndex:
 		return "CommandDropIndex"
+	case iwire.CommandCreateVectorIndex:
+		return "CommandCreateVectorIndex"
+	case iwire.CommandDropVectorIndex:
+		return "CommandDropVectorIndex"
+	case iwire.CommandCreateTextIndex:
+		return "CommandCreateTextIndex"
+	case iwire.CommandDropTextIndex:
+		return "CommandDropTextIndex"
 	case iwire.CommandDropCollection:
 		return "CommandDropCollection"
 	case iwire.CommandInsertBatch:

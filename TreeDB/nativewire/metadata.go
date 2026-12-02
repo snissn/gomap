@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 
@@ -57,7 +58,16 @@ func encodeCollectionMeta(meta collections.CollectionMeta) ([]byte, error) {
 			return nil, invalidMetadata("vector index %q requires an explicit column_graph strategy", def.Name)
 		}
 	}
-	if len(meta.TextIndexes) != 0 {
+	needsV7 := len(meta.TextIndexes) != 0
+	if !needsV7 {
+		for _, idx := range meta.Indexes {
+			if indexDefinitionHasExtendedOptions(idx) || len(idx.Components) > 1 {
+				needsV7 = true
+				break
+			}
+		}
+	}
+	if needsV7 {
 		payload, err := collections.EncodeCatalogCreateCollectionCommandWALPayload(meta)
 		if err != nil {
 			return nil, invalidMetadata("%v", err)
@@ -283,13 +293,25 @@ func decodeCollectionMetaForPurpose(src []byte, create bool) (collections.Collec
 	return meta, nil
 }
 
+func indexDefinitionHasExtendedOptions(def collections.IndexDefinition) bool {
+	return def.Sparse || def.ExpireAfterSeconds != nil || def.PartialFilter != nil
+}
+
 func encodeIndexDefinition(def collections.IndexDefinition) []byte {
+	if indexDefinitionHasExtendedOptions(def) {
+		return appendIndexDefinition(binary.AppendUvarint(nil, 2), def, true)
+	}
 	return appendIndexDefinition(binary.AppendUvarint(nil, 1), def, true)
 }
 
 func appendIndexDefinition(dst []byte, def collections.IndexDefinition, withVersion bool) []byte {
+	extended := withVersion && indexDefinitionHasExtendedOptions(def)
 	if withVersion && len(dst) == 0 {
-		dst = binary.AppendUvarint(dst, 1)
+		if extended {
+			dst = binary.AppendUvarint(dst, 2)
+		} else {
+			dst = binary.AppendUvarint(dst, 1)
+		}
 	}
 	dst = appendString(dst, def.Name)
 	dst = appendString(dst, def.Field)
@@ -297,6 +319,18 @@ func appendIndexDefinition(dst []byte, def collections.IndexDefinition, withVers
 	dst = appendBool(dst, def.Unique)
 	dst = appendBool(dst, def.MultiKey)
 	dst = binary.AppendUvarint(dst, uint64(encodeRootStorage(def.StoragePolicy)))
+	if extended {
+		dst = appendBool(dst, def.Sparse)
+		dst = appendBool(dst, def.ExpireAfterSeconds != nil)
+		if def.ExpireAfterSeconds != nil {
+			dst = binary.AppendVarint(dst, *def.ExpireAfterSeconds)
+		}
+		var pfBytes []byte
+		if def.PartialFilter != nil {
+			pfBytes, _ = json.Marshal(def.PartialFilter)
+		}
+		dst = appendString(dst, string(pfBytes))
+	}
 	return dst
 }
 
@@ -312,14 +346,16 @@ func decodeIndexDefinition(src []byte) (collections.IndexDefinition, error) {
 }
 
 func decodeIndexDefinitionAt(src []byte, off int, withVersion bool) (collections.IndexDefinition, int, error) {
+	var version uint64 = 1
 	if withVersion {
-		version, n, err := readUvarint(src[off:])
+		v, n, err := readUvarint(src[off:])
 		if err != nil {
 			return collections.IndexDefinition{}, 0, err
 		}
-		if version != 1 {
-			return collections.IndexDefinition{}, 0, protocolError(iwire.ErrUnsupportedVersion, "index_definition version %d", version)
+		if v != 1 && v != 2 {
+			return collections.IndexDefinition{}, 0, protocolError(iwire.ErrUnsupportedVersion, "index_definition version %d", v)
 		}
+		version = v
 		off += n
 	}
 	name, err := readString(src, &off)
@@ -354,14 +390,44 @@ func decodeIndexDefinitionAt(src []byte, off int, withVersion bool) (collections
 	if err != nil {
 		return collections.IndexDefinition{}, 0, err
 	}
-	return collections.IndexDefinition{
+	def := collections.IndexDefinition{
 		Name:          name,
 		Field:         field,
 		ValueType:     decodedValueType,
 		Unique:        unique,
 		MultiKey:      multiKey,
 		StoragePolicy: decodedStoragePolicy,
-	}, off, nil
+	}
+	if withVersion && version == 2 {
+		sparse, err := readBool(src, &off)
+		if err != nil {
+			return collections.IndexDefinition{}, 0, err
+		}
+		def.Sparse = sparse
+		hasTTL, err := readBool(src, &off)
+		if err != nil {
+			return collections.IndexDefinition{}, 0, err
+		}
+		if hasTTL {
+			ttl, err := readVarint(src, &off)
+			if err != nil {
+				return collections.IndexDefinition{}, 0, err
+			}
+			def.ExpireAfterSeconds = &ttl
+		}
+		pfRaw, err := readString(src, &off)
+		if err != nil {
+			return collections.IndexDefinition{}, 0, err
+		}
+		if pfRaw != "" {
+			var pf collections.IndexPartialFilter
+			if err := json.Unmarshal([]byte(pfRaw), &pf); err != nil {
+				return collections.IndexDefinition{}, 0, protocolError(iwire.ErrMalformedFrame, "index_definition partial_filter: %v", err)
+			}
+			def.PartialFilter = &pf
+		}
+	}
+	return def, off, nil
 }
 
 func appendVectorIndexDefinition(dst []byte, def collections.VectorIndexDefinition, withVersion bool) []byte {
@@ -1476,4 +1542,50 @@ func metadataWrap(err error) error {
 		return err
 	}
 	return fmt.Errorf("nativewire metadata: %w", err)
+}
+
+func encodeStandaloneVectorIndexDefinition(def collections.VectorIndexDefinition) ([]byte, error) {
+	raw, err := json.Marshal(def)
+	if err != nil {
+		return nil, invalidMetadata("encode vector_index_definition: %v", err)
+	}
+	return append(binary.AppendUvarint(nil, 1), raw...), nil
+}
+
+func decodeStandaloneVectorIndexDefinition(src []byte) (collections.VectorIndexDefinition, error) {
+	version, off, err := readUvarint(src)
+	if err != nil {
+		return collections.VectorIndexDefinition{}, err
+	}
+	if version != 1 {
+		return collections.VectorIndexDefinition{}, protocolError(iwire.ErrUnsupportedVersion, "vector_index_definition version %d", version)
+	}
+	var def collections.VectorIndexDefinition
+	if err := json.Unmarshal(src[off:], &def); err != nil {
+		return collections.VectorIndexDefinition{}, protocolError(iwire.ErrMalformedFrame, "vector_index_definition: %v", err)
+	}
+	return def, nil
+}
+
+func encodeStandaloneTextIndexDefinition(def collections.TextIndexDefinition) ([]byte, error) {
+	raw, err := json.Marshal(def)
+	if err != nil {
+		return nil, invalidMetadata("encode text_index_definition: %v", err)
+	}
+	return append(binary.AppendUvarint(nil, 1), raw...), nil
+}
+
+func decodeStandaloneTextIndexDefinition(src []byte) (collections.TextIndexDefinition, error) {
+	version, off, err := readUvarint(src)
+	if err != nil {
+		return collections.TextIndexDefinition{}, err
+	}
+	if version != 1 {
+		return collections.TextIndexDefinition{}, protocolError(iwire.ErrUnsupportedVersion, "text_index_definition version %d", version)
+	}
+	var def collections.TextIndexDefinition
+	if err := json.Unmarshal(src[off:], &def); err != nil {
+		return collections.TextIndexDefinition{}, protocolError(iwire.ErrMalformedFrame, "text_index_definition: %v", err)
+	}
+	return def, nil
 }

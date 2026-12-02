@@ -237,9 +237,11 @@ func (v *columnHNSWSearchPackPreparedView) searchCosineWithContextFast(ctx conte
 	if err := scratch.prepareHNSWSearchPack(rowCount, v.Header.VectorStride, degree, topK, efSearch, 0, 0, 0); err != nil {
 		return nil, stats, fmt.Errorf("collections: hnsw_search_pack_v1 search scratch prepare: %w", err)
 	}
-	if len(opts.TombstonedOrdinals) > 0 || len(opts.TombstonedDocIDs) > 0 {
+	if opts.HasAllowedOrdinals || len(opts.TombstonedOrdinals) > 0 || len(opts.TombstonedDocIDs) > 0 {
 		scratch.tombstonedOrdinals = opts.TombstonedOrdinals
 		scratch.tombstonedDocIDs = opts.TombstonedDocIDs
+		scratch.allowedOrdinals = opts.AllowedOrdinals
+		scratch.hasAllowedOrdinals = opts.HasAllowedOrdinals
 		if len(opts.TombstonedDocIDs) > 0 {
 			scratch.tombstoneDocIDFn = v.documentIDForOrdinal
 		}
@@ -247,6 +249,8 @@ func (v *columnHNSWSearchPackPreparedView) searchCosineWithContextFast(ctx conte
 			scratch.tombstonedOrdinals = nil
 			scratch.tombstonedDocIDs = nil
 			scratch.tombstoneDocIDFn = nil
+			scratch.allowedOrdinals = nil
+			scratch.hasAllowedOrdinals = false
 		}()
 	}
 	if err := ctx.Err(); err != nil {
@@ -604,9 +608,11 @@ func (v *columnHNSWSearchPackPreparedView) searchCosineWithContextTrace(ctx cont
 	if err := scratch.prepareHNSWSearchPack(rowCount, v.Header.VectorStride, degree, topK, efSearch, 0, 0, 0); err != nil {
 		return nil, stats, fmt.Errorf("collections: hnsw_search_pack_v1 search scratch prepare: %w", err)
 	}
-	if len(opts.TombstonedOrdinals) > 0 || len(opts.TombstonedDocIDs) > 0 {
+	if opts.HasAllowedOrdinals || len(opts.TombstonedOrdinals) > 0 || len(opts.TombstonedDocIDs) > 0 {
 		scratch.tombstonedOrdinals = opts.TombstonedOrdinals
 		scratch.tombstonedDocIDs = opts.TombstonedDocIDs
+		scratch.allowedOrdinals = opts.AllowedOrdinals
+		scratch.hasAllowedOrdinals = opts.HasAllowedOrdinals
 		if len(opts.TombstonedDocIDs) > 0 {
 			scratch.tombstoneDocIDFn = v.documentIDForOrdinal
 		}
@@ -614,6 +620,8 @@ func (v *columnHNSWSearchPackPreparedView) searchCosineWithContextTrace(ctx cont
 			scratch.tombstonedOrdinals = nil
 			scratch.tombstonedDocIDs = nil
 			scratch.tombstoneDocIDFn = nil
+			scratch.allowedOrdinals = nil
+			scratch.hasAllowedOrdinals = false
 		}()
 	}
 	if err := ctx.Err(); err != nil {

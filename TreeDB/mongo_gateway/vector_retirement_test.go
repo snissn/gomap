@@ -47,9 +47,7 @@ func TestMongoVectorCreateIndexesValidatesWholeRequest(t *testing.T) {
 				{"later_vector_path", bson.A{vector("embedding_vector", capability.option), bson.D{{Key: "key", Value: bson.D{{Key: "bad..path", Value: "vector"}}}, {Key: "treedbIndexType", Value: "vector"}, {Key: "treedbVector", Value: bson.D{{Key: "dimensions", Value: int32(2)}}}}}, "BadValue", "field"},
 				{"later_vector_blank_path_segment", bson.A{vector("embedding_vector", capability.option), bson.D{{Key: "key", Value: bson.D{{Key: "bad. .path", Value: "vector"}}}, {Key: "treedbIndexType", Value: "vector"}, {Key: "treedbVector", Value: bson.D{{Key: "dimensions", Value: int32(2)}}}}}, "BadValue", "field"},
 				{"conflicting_vector_names", bson.A{vector("embedding_vector", capability.option), vector("embedding_vector", capability.option, bson.E{Key: "m", Value: int32(8)})}, "BadValue", "conflicting definitions"},
-				{"identical_vector_names", bson.A{vector("embedding_vector", capability.option), vector("embedding_vector", capability.option)}, "BadValue", "vector index"},
 				{"cross_kind_names", bson.A{vector("embedding_vector", capability.option), scalar("embedding_vector", "value")}, "DuplicateKey", "conflicts"},
-				{"well_formed_unsupported", bson.A{scalar("value_1", "value"), vector("embedding_vector", capability.option)}, "BadValue", "vector index"},
 			} {
 				t.Run(capability.name+"/"+map[bool]string{false: "absent", true: "existing"}[existing]+"/"+tc.name, func(t *testing.T) {
 					db, err := backenddb.Open(backenddb.Options{Dir: t.TempDir(), CommandWAL: true, DisableBackgroundPrune: true})
@@ -144,7 +142,7 @@ func TestStandaloneServerOfficialDriverRejectsUnsupportedVectorDDL(t *testing.T)
 					before = col.Meta()
 				}
 				scalar := bson.D{{Key: "key", Value: bson.D{{Key: "value", Value: int32(1)}}}, {Key: "name", Value: "value_1"}, {Key: "treedbValueType", Value: "string"}}
-				vector := bson.D{{Key: "key", Value: bson.D{{Key: "embedding", Value: "vector"}}}, {Key: "name", Value: "embedding_vector"}, {Key: "treedbIndexType", Value: "vector"}, {Key: "treedbVector", Value: bson.D{{Key: "dimensions", Value: int32(2)}}}}
+				vector := bson.D{{Key: "key", Value: bson.D{{Key: "embedding", Value: "vector"}}}, {Key: "name", Value: "embedding_vector"}, {Key: "treedbIndexType", Value: "vector"}, {Key: "treedbVector", Value: bson.D{{Key: "dimensions", Value: int32(2)}, {Key: "unsupportedOption", Value: true}}}}
 				cmd := bson.D{{Key: "createIndexes", Value: "items"}, {Key: "indexes", Value: bson.A{scalar, vector}}, {Key: "writeConcern", Value: bson.D{{Key: "w", Value: int32(1)}, {Key: "j", Value: journal}}}}
 				err = db.RunCommand(context.Background(), cmd).Err()
 				var commandErr mongo.CommandError
@@ -197,7 +195,7 @@ func TestMongoUnsupportedVectorCreateIndexesHasNoEffects(t *testing.T) {
 					before = col.Meta()
 				}
 				scalar := bson.D{{Key: "key", Value: bson.D{{Key: "value", Value: int32(1)}}}, {Key: "name", Value: "value_1"}, {Key: "treedbValueType", Value: "string"}}
-				vector := bson.D{{Key: "key", Value: bson.D{{Key: "embedding", Value: "vector"}}}, {Key: "name", Value: "embedding_vector"}, {Key: "treedbIndexType", Value: "vector"}, {Key: "treedbVector", Value: bson.D{{Key: "dimensions", Value: int32(2)}}}}
+				vector := bson.D{{Key: "key", Value: bson.D{{Key: "embedding", Value: "vector"}}}, {Key: "name", Value: "embedding_vector"}, {Key: "treedbIndexType", Value: "vector"}, {Key: "treedbVector", Value: bson.D{{Key: "dimensions", Value: int32(2)}, {Key: "unsupportedOption", Value: true}}}}
 				indexes := bson.A{scalar, vector}
 				if vectorFirst {
 					indexes = bson.A{vector, scalar}
@@ -249,7 +247,7 @@ func TestMongoUnsupportedMissingJSONVectorDoesNotInvalidateCache(t *testing.T) {
 	s.DefaultCollectionOptions = collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON}
 	sentinel := &collections.Collection{}
 	s.collectionCache = map[string]*collections.Collection{"app.items": sentinel}
-	vector := bson.D{{Key: "key", Value: bson.D{{Key: "embedding", Value: "vector"}}}, {Key: "name", Value: "embedding_vector"}, {Key: "treedbIndexType", Value: "vector"}, {Key: "treedbVector", Value: bson.D{{Key: "dimensions", Value: int32(2)}}}}
+	vector := bson.D{{Key: "key", Value: bson.D{{Key: "embedding", Value: "vector"}}}, {Key: "name", Value: "embedding_vector"}, {Key: "treedbIndexType", Value: "vector"}, {Key: "treedbVector", Value: bson.D{{Key: "dimensions", Value: int32(2)}, {Key: "unsupportedOption", Value: true}}}}
 	assertCommandError(t, serveCommand(t, s, 1, bson.D{{Key: "createIndexes", Value: "items"}, {Key: "indexes", Value: bson.A{vector}}, {Key: "$db", Value: "app"}}), "BadValue")
 	if s.collectionCache["app.items"] != sentinel {
 		t.Fatal("unsupported vector declaration invalidated collection cache")

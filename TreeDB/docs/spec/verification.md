@@ -5384,3 +5384,27 @@ and filtered-ANN delta/tombstone helper hooks.
   - `TestTTLExpirationAndSweeperAcrossFormats`: verifies TTL metadata validation, `PurgeExpiredTTL` across `bson.DateTime`, unix seconds/millis, and RFC3339 strings with `maxDeletes` truncation, and `CollectionManager.StartTTLSweeper` / `Close()` lifecycle.
   - `TestCoveringIndexQueryAcrossFormats`: verifies zero-row-read `COUNT`, `MIN`, `MAX`, `DISTINCT`, and `GROUP BY` (`PrimaryDocsRead == 0`) plus fail-closed guards for `MultiKey` and `Sparse`/`PartialFilter` across all three formats.
   - `TestIndexedRowQueryIntersectionUnionAndPointerSort`: verifies `EvaluateIndexPredicate`, `IntersectSortedDocIDSets`, `UnionSortedDocIDSets`, and `QueryRowsWithIndexes` (AND/OR, `ResidualFilter`, `Limit`, `RowFieldProjector`, and value-log pointer sorting) across all three formats.
+
+### 3-route cost-based filtered ANN, filtered hybrid search, and gateway/wire index DDL (#6058)
+
+- `TreeDB/collections/filtered_vector_test.go`
+  (`TestFilteredVectorPlannerRouteSelection`,
+  `TestFilteredVector3RoutesCompactedBaseAndDelta`,
+  `TestFilteredVectorAllFormatsAndMetrics`, `TestFilteredHybridBM25FAnd3RouteANN`):
+  verifies route selection thresholds (`M=0`, `M<=4096`, `N<=4096`, `s<=0.35`,
+  `s>0.35`), all three routes over compacted `hnsw_search_pack` + tombstones +
+  live delta across `cosine`/`l2`/`inner_product`, all three formats
+  (`json`/`template-v1`/`bson`), and filtered BM25F + 3-route ANN RRF fusion.
+- `TreeDB/documentservice/ordinary_columngraph_native_filters_test.go`,
+  `TreeDB/documentservice/shared_cow_write_refusal_test.go`,
+  `TreeDB/nativewire/dense_vector_search_test.go`, and
+  `cmd/treedb-document-service/process_test.go`:
+  verify ordinary filtered ANN, filtered Hybrid, and wire `DenseVectorSearch`
+  with scalar filters succeed with exact filtered results and route telemetry.
+- `TreeDB/mongo_gateway/index_ddl_b3_test.go`
+  (`TestMongoGatewayOnlineVectorTextAndExtendedSecondaryIndexDDL`) and
+  `TreeDB/nativewire/index_ddl_b3_test.go`
+  (`TestNativeWireOnlineVectorTextAndExtendedSecondaryIndexDDL`):
+  verify full online vector, text, and extended secondary index DDL round-trips
+  across JSON/BSON collections, `listIndexes`, `dropIndexes`, catalog version
+  bumps, and prepared search cache invalidation.

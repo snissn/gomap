@@ -256,6 +256,12 @@ type columnVectorGraphNativeSearchOptions struct {
 	// deleted after base hydration. Checked without retaining a full-dataset
 	// docID->ordinal map on the Go heap.
 	TombstonedDocIDs map[string]struct{}
+	// AllowedOrdinals is an optional bitset indexed by base graph ordinal. When
+	// HasAllowedOrdinals is true, all visited nodes are still expanded for
+	// small-world neighbor connectivity, but only allowed non-tombstoned
+	// ordinals are admitted to the top-K result heap.
+	AllowedOrdinals    []uint64
+	HasAllowedOrdinals bool
 	// TraversalMode selects the layer-0 traversal scheduler. The default and
 	// explicit exact modes preserve current HNSW candidate order. Wavefront is an
 	// internal, non-default relaxed traversal experiment that stages candidates
@@ -1136,6 +1142,8 @@ type columnVectorGraphNativeSearchScratch struct {
 	tombstonedOrdinals           []uint64
 	tombstonedDocIDs             map[string]struct{}
 	tombstoneDocIDFn             func(ordinal int) ([]byte, bool)
+	allowedOrdinals              []uint64
+	hasAllowedOrdinals           bool
 	scoreScratch                 columnPhysicalRowReaderScratch
 	expandScratch                columnPhysicalRowReaderScratch
 	resultScratch                columnPhysicalRowReaderScratch
@@ -1561,14 +1569,20 @@ func (r *columnVectorGraphPhysicalRowReader) SearchCosine(query []float32, opts 
 			return nil, columnVectorGraphNativeSearchStats{}, fmt.Errorf("collections: column_graph %q query: %w: %w", r.def.Name, errColumnVectorGraphNativeSearchQueryNormInvalid, err)
 		}
 	}
-	scratch.tombstonedOrdinals = opts.TombstonedOrdinals
-	scratch.tombstonedDocIDs = opts.TombstonedDocIDs
-	scratch.tombstoneDocIDFn = nil
-	defer func() {
-		scratch.tombstonedOrdinals = nil
-		scratch.tombstonedDocIDs = nil
+	if opts.HasAllowedOrdinals || len(opts.TombstonedOrdinals) > 0 || len(opts.TombstonedDocIDs) > 0 {
+		scratch.tombstonedOrdinals = opts.TombstonedOrdinals
+		scratch.tombstonedDocIDs = opts.TombstonedDocIDs
 		scratch.tombstoneDocIDFn = nil
-	}()
+		scratch.allowedOrdinals = opts.AllowedOrdinals
+		scratch.hasAllowedOrdinals = opts.HasAllowedOrdinals
+		defer func() {
+			scratch.tombstonedOrdinals = nil
+			scratch.tombstonedDocIDs = nil
+			scratch.tombstoneDocIDFn = nil
+			scratch.allowedOrdinals = nil
+			scratch.hasAllowedOrdinals = false
+		}()
+	}
 	if topK > candidateRowCount {
 		topK = candidateRowCount
 	}
@@ -3045,7 +3059,8 @@ func (s *columnVectorGraphNativeSearchScratch) insertTop(limit int, candidate co
 	if limit <= 0 {
 		return false
 	}
-	if s.isOrdinalTombstoned(candidate.ordinal) {
+	if s.isOrdinalTombstoned(candidate.ordinal) ||
+		(s.hasAllowedOrdinals && !onlineBitsetContains(s.allowedOrdinals, candidate.ordinal)) {
 		return len(s.top) < limit || columnVectorGraphSearchCandidateBetter(candidate, s.top[0])
 	}
 	if len(s.top) < limit {
@@ -3071,7 +3086,8 @@ func (s *columnVectorGraphNativeSearchScratch) insertTopDebug(limit int, candida
 		debugCounters.stats.TopKInsertRejections++
 		return false
 	}
-	if s.isOrdinalTombstoned(candidate.ordinal) {
+	if s.isOrdinalTombstoned(candidate.ordinal) ||
+		(s.hasAllowedOrdinals && !onlineBitsetContains(s.allowedOrdinals, candidate.ordinal)) {
 		return len(s.top) < limit || columnVectorGraphSearchCandidateBetter(candidate, s.top[0])
 	}
 	if len(s.top) < limit {

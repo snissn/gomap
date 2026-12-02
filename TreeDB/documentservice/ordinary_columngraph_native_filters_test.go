@@ -85,13 +85,26 @@ func TestNativeOrdinaryColumnGraphHybridFilters(t *testing.T) {
 				req.TextCandidateLimit = tc.candidates
 			}
 			out, err := svc.SearchHybrid(ctx, "filters", req)
-			if ErrorCodeOf(err) != CodeUnsupported || len(out.Documents) != 0 || out.Stats.VectorCandidatesExamined != 0 || out.Stats.DocumentsFetched != 0 || out.Stats.FullDocumentScanFallbacks != 0 {
-				t.Fatalf("filtered Hybrid must refuse without candidate work: err=%v stats=%+v", err, out.Stats)
+			if err != nil || len(out.Documents) != tc.want || out.Stats.FullDocumentScanFallbacks != 0 {
+				t.Fatalf("filtered Hybrid count=%d want=%d err=%v stats=%+v", len(out.Documents), tc.want, err, out.Stats)
+			}
+			if tc.want > 0 && out.Stats.VectorFilteredRoute == collections.FilteredVectorRouteNone {
+				t.Fatalf("filtered Hybrid expected non-empty VectorFilteredRoute, stats=%+v", out.Stats)
+			}
+			for _, doc := range out.Documents {
+				if doc.Meta[tc.field] != tc.value || len(doc.Embedding) != 0 {
+					t.Fatalf("filtered Hybrid filter/projection: %+v", doc)
+				}
 			}
 			for _, route := range []Route{"", RouteAnn} {
-				refused, err := svc.SearchDenseVector(ctx, "filters", DenseVectorSearchRequest{QueryEmbedding: req.QueryEmbedding, TopK: req.TopK, Filter: req.Filter, Route: route})
-				if ErrorCodeOf(err) != CodeUnsupported || len(refused.Documents) != 0 || refused.DocumentsScanned != 0 {
-					t.Fatalf("filtered ANN route=%q: response=%+v err=%v", route, refused, err)
+				annResp, err := svc.SearchDenseVector(ctx, "filters", DenseVectorSearchRequest{QueryEmbedding: req.QueryEmbedding, TopK: req.TopK, Filter: req.Filter, Route: route})
+				if err != nil || annResp.Route != RouteAnn || annResp.Exact || len(annResp.Documents) != tc.want || annResp.DocumentsScanned != 0 {
+					t.Fatalf("filtered ANN route=%q count=%d want=%d response=%+v err=%v", route, len(annResp.Documents), tc.want, annResp, err)
+				}
+				for _, doc := range annResp.Documents {
+					if doc.Meta[tc.field] != tc.value || len(doc.Embedding) != 0 {
+						t.Fatalf("filtered ANN filter/projection: %+v", doc)
+					}
 				}
 			}
 			exact, err := svc.SearchDenseVector(ctx, "filters", DenseVectorSearchRequest{QueryEmbedding: req.QueryEmbedding, TopK: req.TopK, Filter: req.Filter, Route: RouteExact})

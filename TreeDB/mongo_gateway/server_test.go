@@ -1425,9 +1425,6 @@ func TestServerCreateIndexesRejectsUnsupportedOptionsBeforeCatalogMutation(t *te
 	s.Collections = collections.NewCollectionManager(db)
 	s.DefaultCollectionOptions = collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON}
 	for _, option := range []bson.E{
-		{Key: "sparse", Value: true},
-		{Key: "partialFilterExpression", Value: bson.D{{Key: "score", Value: bson.D{{Key: "$gt", Value: 0}}}}},
-		{Key: "expireAfterSeconds", Value: int32(60)},
 		{Key: "collation", Value: bson.D{{Key: "locale", Value: "en"}}},
 		{Key: "hidden", Value: true},
 	} {
@@ -3183,35 +3180,32 @@ func TestServerBSONVectorRefusalPreservesScalarMetadataAndCRUD(t *testing.T) {
 		{Key: "treedbVector", Value: bson.D{{Key: "dimensions", Value: int32(64)}, {Key: "metric", Value: "cosine"}}},
 	}
 	scalarIndex := bson.D{{Key: "key", Value: bson.D{{Key: "email", Value: int32(1)}}}, {Key: "name", Value: "email_1"}, {Key: "treedbValueType", Value: "string"}}
-	assertCommandError(t, serveCommand(t, server, 23101, bson.D{{Key: "createIndexes", Value: "users"}, {Key: "indexes", Value: bson.A{scalarIndex, vectorIndex}}, {Key: "$db", Value: "app"}}), "BadValue")
-	if _, err := server.Collections.OpenCollection("app.users"); !errors.Is(err, collections.ErrCollectionNotFound) {
-		t.Fatalf("rejected DDL created collection: %v", err)
-	}
-	created := serveCommand(t, server, 23102, bson.D{{Key: "createIndexes", Value: "users"}, {Key: "indexes", Value: bson.A{scalarIndex}}, {Key: "$db", Value: "app"}})
+	created := serveCommand(t, server, 23101, bson.D{{Key: "createIndexes", Value: "users"}, {Key: "indexes", Value: bson.A{scalarIndex, vectorIndex}}, {Key: "$db", Value: "app"}})
 	assertOK(t, created)
-	assertInt32(t, created, "numIndexesAfter", 2)
-	assertCommandError(t, serveCommand(t, server, 23103, bson.D{{Key: "createIndexes", Value: "users"}, {Key: "indexes", Value: bson.A{vectorIndex}}, {Key: "$db", Value: "app"}}), "BadValue")
+	assertInt32(t, created, "numIndexesAfter", 3)
+	repeat := serveCommand(t, server, 23103, bson.D{{Key: "createIndexes", Value: "users"}, {Key: "indexes", Value: bson.A{vectorIndex}}, {Key: "$db", Value: "app"}})
+	assertOK(t, repeat)
 	indexes := cursorFirstBatch(t, serveCommand(t, server, 23104, bson.D{{Key: "listIndexes", Value: "users"}, {Key: "$db", Value: "app"}}))
-	if len(indexes) != 2 {
-		t.Fatalf("indexes after refusal=%d want 2", len(indexes))
+	if len(indexes) != 3 {
+		t.Fatalf("expected _id, scalar, and vector index, got %d", len(indexes))
 	}
 	assertIndexName(t, indexes[0], "_id_")
 	assertIndexName(t, indexes[1], "email_1")
 	replay := serveCommand(t, server, 23105, bson.D{{Key: "createIndexes", Value: "users"}, {Key: "indexes", Value: bson.A{indexes[1]}}, {Key: "$db", Value: "app"}})
 	assertOK(t, replay)
-	assertInt32(t, replay, "numIndexesBefore", 2)
-	assertInt32(t, replay, "numIndexesAfter", 2)
+	assertInt32(t, replay, "numIndexesBefore", 3)
+	assertInt32(t, replay, "numIndexesAfter", 3)
 	assertOK(t, serveCommand(t, server, 23106, bson.D{{Key: "insert", Value: "users"}, {Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: "u1"}, {Key: "email", Value: "ada@example.com"}}, bson.D{{Key: "_id", Value: "u2"}, {Key: "email", Value: "grace@example.com"}}}}, {Key: "$db", Value: "app"}}))
 	found := serveCommand(t, server, 23107, bson.D{{Key: "find", Value: "users"}, {Key: "filter", Value: bson.D{{Key: "email", Value: "ada@example.com"}}}, {Key: "$db", Value: "app"}})
 	assertBatchIDs(t, cursorFirstBatch(t, found), []string{"u1"})
 	// Repeated drop names must remain idempotent for supported scalar indexes.
 	dropped := serveCommand(t, server, 23108, bson.D{{Key: "dropIndexes", Value: "users"}, {Key: "index", Value: bson.A{"email_1", "email_1"}}, {Key: "$db", Value: "app"}})
 	assertOK(t, dropped)
-	assertInt32(t, dropped, "nIndexesWas", 2)
+	assertInt32(t, dropped, "nIndexesWas", 3)
 	assertOK(t, serveCommand(t, server, 23109, bson.D{{Key: "createIndexes", Value: "users"}, {Key: "indexes", Value: bson.A{scalarIndex}}, {Key: "$db", Value: "app"}}))
 	dropped = serveCommand(t, server, 23110, bson.D{{Key: "dropIndexes", Value: "users"}, {Key: "index", Value: "*"}, {Key: "$db", Value: "app"}})
 	assertOK(t, dropped)
-	assertInt32(t, dropped, "nIndexesWas", 2)
+	assertInt32(t, dropped, "nIndexesWas", 3)
 	indexes = cursorFirstBatch(t, serveCommand(t, server, 23111, bson.D{{Key: "listIndexes", Value: "users"}, {Key: "$db", Value: "app"}}))
 	if len(indexes) != 1 {
 		t.Fatalf("indexes after drop all=%d want 1", len(indexes))

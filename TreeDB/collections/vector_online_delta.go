@@ -282,6 +282,19 @@ func (s *onlineVectorIndexSnapshot) TombstoneRatio() float64 {
 	return float64(s.TombstoneCount()) / float64(s.baseRowCount)
 }
 
+// TotalLiveCount returns the total number of live indexed vectors across the
+// base column_graph (excluding tombstones) and the online delta buffer.
+func (s *onlineVectorIndexSnapshot) TotalLiveCount() int {
+	if s == nil {
+		return 0
+	}
+	baseLive := s.baseRowCount - s.tombstoneCount
+	if baseLive < 0 {
+		baseLive = 0
+	}
+	return baseLive + s.DeltaLiveCount()
+}
+
 // DeltaLiveCount returns the number of live vectors in the online delta buffer.
 func (s *onlineVectorIndexSnapshot) DeltaLiveCount() int {
 	if s == nil || s.delta == nil {

@@ -589,18 +589,35 @@ func (c *Collection) searchNativeColumnGraphAtReadViewWithPrepared(opts VectorIn
 	searchOpts := columnVectorGraphNativeSearchOptions{TopK: opts.TopK, EfSearch: opts.EfSearch, ScoreBatchMode: opts.scoreBatchMode, StatsMode: sm, QueryMode: columnVectorGraphNativeSearchQueryModeExact}
 	var results []columnVectorGraphNativeSearchResult
 	var work columnVectorGraphNativeSearchStats
+	var filteredRoute FilteredVectorRoute
+	var filteredEligible uint64
+	var filteredTotal uint64
+	var filteredEffEf uint64
+	var filteredTopUp uint64
+	ctx := opts.Context
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if allowSet.present() {
-		results, work, err = prepared.pack.searchCosineAllowSet(opts.Query, searchOpts, allowSet, &buffer.searchScratch)
+		eligibleOrdinals, allowBitmap := prepared.pack.eligibleOrdinalsForHybridScalarIDs(allowSet, nil)
+		filteredEligible = uint64(len(eligibleOrdinals))
+		filteredTotal = uint64(prepared.pack.Header.Rows)
+		var effEf int
+		results, work, filteredRoute, effEf, filteredTopUp, err = prepared.pack.searchFiltered3Route(ctx, opts.Query, searchOpts, eligibleOrdinals, allowBitmap, prepared.pack.Header.Rows, &buffer.searchScratch)
+		filteredEffEf = uint64(effEf)
 	} else {
-		ctx := opts.Context
-		if ctx == nil {
-			ctx = context.Background()
-		}
 		results, work, err = prepared.pack.searchCosineWithContext(ctx, opts.Query, searchOpts, &buffer.searchScratch)
 	}
 	response.Stats = vectorIndexSearchStatsFromInternal(work, columnPhysicalRowReaderStats{})
 	prepared.routeStats.apply(&response.Stats)
 	stats.apply(&response.Stats)
+	if filteredRoute != FilteredVectorRouteNone {
+		response.Stats.FilteredRoute = filteredRoute
+		response.Stats.FilteredEligibleDocs = filteredEligible
+		response.Stats.FilteredTotalLiveVectors = filteredTotal
+		response.Stats.FilteredEffectiveEfSearch = filteredEffEf
+		response.Stats.FilteredTopUpFallback = filteredTopUp
+	}
 	if err != nil {
 		return response, err
 	}

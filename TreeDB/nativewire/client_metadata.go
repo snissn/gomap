@@ -268,3 +268,81 @@ func contextWithMetadataGuardOptions(ctx context.Context, opts metadataGuardOpti
 	}
 	return context.WithValue(ctx, metadataGuardContextKey{}, opts)
 }
+
+func (c *Client) CreateVectorIndex(ctx context.Context, collection string, def collections.VectorIndexDefinition) (collections.CollectionMeta, error) {
+	if err := ensureCollectionName(collection); err != nil {
+		return collections.CollectionMeta{}, err
+	}
+	payload, err := encodeStandaloneVectorIndexDefinition(def)
+	if err != nil {
+		return collections.CollectionMeta{}, err
+	}
+	sections, err := c.commandSections(ctx, iwire.CommandCreateVectorIndex,
+		collectionNameRef(collection),
+		iwire.Section{ID: iwire.SectionVectorIndexDefinition, Bytes: payload},
+	)
+	if err != nil {
+		c.clearCatalogVersionOnMismatch(err)
+		return collections.CollectionMeta{}, err
+	}
+	c.catalogVersionPlusOne.Store(0)
+	return firstMetaFromResponse(sections)
+}
+
+func (c *Client) DropVectorIndex(ctx context.Context, collection, index string) (collections.CollectionMeta, error) {
+	if err := ensureCollectionName(collection); err != nil {
+		return collections.CollectionMeta{}, err
+	}
+	if err := ensureIndexName(index); err != nil {
+		return collections.CollectionMeta{}, err
+	}
+	sections, err := c.commandSections(ctx, iwire.CommandDropVectorIndex,
+		collectionNameRef(collection),
+		iwire.Section{ID: iwire.SectionIndexName, Bytes: encodeIndexName(index)},
+	)
+	if err != nil {
+		c.clearCatalogVersionOnMismatch(err)
+		return collections.CollectionMeta{}, err
+	}
+	c.catalogVersionPlusOne.Store(0)
+	return firstMetaFromResponse(sections)
+}
+
+func (c *Client) CreateTextIndex(ctx context.Context, collection string, def collections.TextIndexDefinition) (collections.CollectionMeta, error) {
+	if err := ensureCollectionName(collection); err != nil {
+		return collections.CollectionMeta{}, err
+	}
+	payload, err := encodeStandaloneTextIndexDefinition(def)
+	if err != nil {
+		return collections.CollectionMeta{}, err
+	}
+	sections, err := c.commandSections(ctx, iwire.CommandCreateTextIndex,
+		collectionNameRef(collection),
+		iwire.Section{ID: iwire.SectionTextIndexDefinition, Bytes: payload},
+	)
+	if err != nil {
+		c.clearCatalogVersionOnMismatch(err)
+		return collections.CollectionMeta{}, err
+	}
+	c.catalogVersionPlusOne.Store(0)
+	return firstMetaFromResponse(sections)
+}
+
+func (c *Client) DropTextIndex(ctx context.Context, collection, index string) (collections.CollectionMeta, error) {
+	if err := ensureCollectionName(collection); err != nil {
+		return collections.CollectionMeta{}, err
+	}
+	if err := ensureIndexName(index); err != nil {
+		return collections.CollectionMeta{}, err
+	}
+	sections, err := c.commandSections(ctx, iwire.CommandDropTextIndex,
+		collectionNameRef(collection),
+		iwire.Section{ID: iwire.SectionIndexName, Bytes: encodeIndexName(index)},
+	)
+	if err != nil {
+		c.clearCatalogVersionOnMismatch(err)
+		return collections.CollectionMeta{}, err
+	}
+	c.catalogVersionPlusOne.Store(0)
+	return firstMetaFromResponse(sections)
+}
