@@ -170,6 +170,9 @@ func validateCompoundHint(meta collections.CollectionMeta, plan findPlan) error 
 }
 
 func buildCompoundIndexPlan(idx collections.IndexDefinition, plan findPlan) (compoundIndexPlan, bool) {
+	if idx.PartialFilter != nil || idx.Sparse {
+		return compoundIndexPlan{}, false
+	}
 	if idx.ValueType != collections.IndexValueBSONOrderedV2 {
 		return compoundIndexPlan{}, false
 	}

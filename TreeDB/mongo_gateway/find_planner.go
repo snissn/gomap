@@ -1262,6 +1262,9 @@ func findPlanHasDirectCandidate(meta collections.CollectionMeta, predicates []fi
 // Ordered BSON compound and explicit descending indexes have direct collection
 // APIs; automatic planner selection is deliberately deferred to #4065.
 func legacyFindPlannerIndexUsable(idx collections.IndexDefinition) bool {
+	if idx.PartialFilter != nil || idx.Sparse {
+		return false
+	}
 	if idx.ValueType != collections.IndexValueBSONOrderedV2 {
 		return true
 	}

@@ -1951,3 +1951,53 @@ func TestResidualDottedArrayAndDecimal128HugeExponentAndNaNGroupBy(t *testing.T)
 		}
 	})
 }
+
+func TestOrderedV2MultiKeyDottedIntermediateArrayAcrossFormats(t *testing.T) {
+	for _, format := range b1Formats() {
+		t.Run(string(format), func(t *testing.T) {
+			db, err := backenddb.Open(backenddb.Options{Dir: t.TempDir()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = db.Close() }()
+			mgr := NewCollectionManager(db)
+			defer func() { _ = mgr.Close() }()
+
+			_, err = mgr.CreateCollection(&CollectionMeta{
+				Name:    "nested_arr_mk",
+				Options: CollectionOptions{DocumentFormat: format},
+				Indexes: []IndexDefinition{{
+					Name:      "items_v",
+					Field:     "items.v",
+					ValueType: IndexValueBSONOrderedV2,
+					MultiKey:  true,
+				}},
+			})
+			if err != nil {
+				t.Fatalf("CreateCollection: %v", err)
+			}
+			col, err := mgr.OpenCollection("nested_arr_mk")
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if _, err := col.InsertBatch(
+				[][]byte{[]byte("d1"), []byte("d2")},
+				[][]byte{
+					b1MarshalDoc(t, format, map[string]any{"_id": "d1", "items": []any{map[string]any{"v": "yes"}, map[string]any{"v": "maybe"}}}),
+					b1MarshalDoc(t, format, map[string]any{"_id": "d2", "items": []any{map[string]any{"v": "no"}}}),
+				},
+			); err != nil {
+				t.Fatalf("InsertBatch: %v", err)
+			}
+
+			ids, err := col.FindByIndexValue("items_v", "yes")
+			if err != nil {
+				t.Fatalf("FindByIndexValue: %v", err)
+			}
+			if got := b1IDsToStrings(ids); !stringsSliceEqual(got, []string{"d1"}) {
+				t.Fatalf("items.v=yes got=%v want [d1]", got)
+			}
+		})
+	}
+}

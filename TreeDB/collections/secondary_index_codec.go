@@ -527,15 +527,8 @@ func appendJSONCompoundIndexRuntimeState(obj map[string]any, state orderedDocume
 	var slots [maxCompoundIndexComponents]compSlot
 	arrayIdx := -1
 	for i, comp := range components {
-		val, found := extractIndexPathValue(obj, paths[i])
-		if !found || val == nil {
-			if runtime.def.sparse {
-				return nil
-			}
-			slots[i] = compSlot{values: []any{val}, found: found}
-			continue
-		}
-		if arr, ok := val.([]any); ok {
+		vals, found, fromArray := extractAnyIndexComponentValues(obj, paths[i])
+		if fromArray {
 			if !runtime.def.multiKey && !opts.allowArrayValuesInIndex {
 				return fmt.Errorf("collections: array value not allowed for compound index component %q", comp.Field)
 			}
@@ -543,11 +536,11 @@ func appendJSONCompoundIndexRuntimeState(obj map[string]any, state orderedDocume
 				return fmt.Errorf("collections: compound multikey index %q cannot index multiple array-valued components (%q and %q)", runtime.def.name, components[arrayIdx].Field, comp.Field)
 			}
 			arrayIdx = i
-			if len(arr) == 0 {
+			if !found || len(vals) == 0 {
 				return nil
 			}
-			filtered := make([]any, 0, len(arr))
-			for _, elem := range arr {
+			filtered := make([]any, 0, len(vals))
+			for _, elem := range vals {
 				if elem == nil && runtime.def.sparse {
 					continue
 				}
@@ -559,7 +552,18 @@ func appendJSONCompoundIndexRuntimeState(obj map[string]any, state orderedDocume
 			slots[i] = compSlot{values: filtered, found: true, fromArray: true}
 			continue
 		}
-		slots[i] = compSlot{values: []any{val}, found: true}
+		if !found || len(vals) == 0 || vals[0] == nil {
+			if runtime.def.sparse {
+				return nil
+			}
+			var v any
+			if len(vals) > 0 {
+				v = vals[0]
+			}
+			slots[i] = compSlot{values: []any{v}, found: found}
+			continue
+		}
+		slots[i] = compSlot{values: []any{vals[0]}, found: true}
 	}
 
 	if arrayIdx < 0 {
@@ -653,30 +657,11 @@ func appendTemplateV1CompoundIndexRuntimeState(root templateV1ObjectRef, state o
 	var slots [maxCompoundIndexComponents]compSlot
 	arrayIdx := -1
 	for i, comp := range components {
-		rawVal, found, err := templateV1ExtractPathValue(root, paths[i], opts.templateResolver)
+		vals, found, fromArray, err := extractTemplateV1IndexComponentValues(root, paths[i], opts.templateResolver)
 		if err != nil {
 			return err
 		}
-		if !found || len(rawVal) == 0 {
-			if runtime.def.sparse {
-				return nil
-			}
-			slots[i] = compSlot{values: []any{nil}, found: false}
-			continue
-		}
-		pos := 0
-		val, err := decodeTemplateV1Value(rawVal, &pos, opts.templateResolver)
-		if err != nil {
-			return err
-		}
-		if val == nil {
-			if runtime.def.sparse {
-				return nil
-			}
-			slots[i] = compSlot{values: []any{nil}, found: true}
-			continue
-		}
-		if arr, ok := val.([]any); ok {
+		if fromArray {
 			if !runtime.def.multiKey && !opts.allowArrayValuesInIndex {
 				return fmt.Errorf("collections: array value not allowed for compound index component %q", comp.Field)
 			}
@@ -684,11 +669,11 @@ func appendTemplateV1CompoundIndexRuntimeState(root templateV1ObjectRef, state o
 				return fmt.Errorf("collections: compound multikey index %q cannot index multiple array-valued components (%q and %q)", runtime.def.name, components[arrayIdx].Field, comp.Field)
 			}
 			arrayIdx = i
-			if len(arr) == 0 {
+			if !found || len(vals) == 0 {
 				return nil
 			}
-			filtered := make([]any, 0, len(arr))
-			for _, elem := range arr {
+			filtered := make([]any, 0, len(vals))
+			for _, elem := range vals {
 				if elem == nil && runtime.def.sparse {
 					continue
 				}
@@ -700,7 +685,18 @@ func appendTemplateV1CompoundIndexRuntimeState(root templateV1ObjectRef, state o
 			slots[i] = compSlot{values: filtered, found: true, fromArray: true}
 			continue
 		}
-		slots[i] = compSlot{values: []any{val}, found: true}
+		if !found || len(vals) == 0 || vals[0] == nil {
+			if runtime.def.sparse {
+				return nil
+			}
+			var v any
+			if len(vals) > 0 {
+				v = vals[0]
+			}
+			slots[i] = compSlot{values: []any{v}, found: found}
+			continue
+		}
+		slots[i] = compSlot{values: []any{vals[0]}, found: true}
 	}
 
 	if arrayIdx < 0 {
@@ -1035,4 +1031,51 @@ func parseCanonicalDecimalInt64(s string) (int64, bool) {
 		return 0, false
 	}
 	return v, true
+}
+
+func extractAnyIndexComponentValues(cur any, path []string) (values []any, found bool, fromArray bool) {
+	if len(path) == 0 {
+		if arr, ok := cur.([]any); ok {
+			return arr, true, true
+		}
+		return []any{cur}, true, false
+	}
+	switch node := cur.(type) {
+	case map[string]any:
+		next, ok := node[path[0]]
+		if !ok {
+			return nil, false, false
+		}
+		return extractAnyIndexComponentValues(next, path[1:])
+	case []any:
+		var out []any
+		anyFound := false
+		for _, elem := range node {
+			sub, ok, _ := extractAnyIndexComponentValues(elem, path)
+			if ok {
+				anyFound = true
+				out = append(out, sub...)
+			}
+		}
+		return out, anyFound, true
+	default:
+		return nil, false, false
+	}
+}
+
+func extractTemplateV1IndexComponentValues(root templateV1ObjectRef, path []string, resolver templateV1Resolver) ([]any, bool, bool, error) {
+	if len(path) == 0 {
+		return nil, false, false, nil
+	}
+	rawVal, found, err := templateV1ObjectFieldValue(root, path[0], resolver)
+	if err != nil || !found || len(rawVal) == 0 {
+		return nil, false, false, err
+	}
+	pos := 0
+	val, err := decodeTemplateV1Value(rawVal, &pos, resolver)
+	if err != nil {
+		return nil, false, false, err
+	}
+	vals, anyFound, fromArray := extractAnyIndexComponentValues(val, path[1:])
+	return vals, anyFound, fromArray, nil
 }
