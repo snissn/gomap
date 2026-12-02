@@ -795,13 +795,14 @@ func TestGroupedFrameCacheReadByOffsetTo_VerifySemanticsAndValidation(t *testing
 		t.Fatalf("unverified slot must not satisfy verifyCRC=true: err=%v hit=%v", err, hit)
 	}
 
-	// 2. Verified slot satisfies BOTH verifyCRC=true and verifyCRC=false.
+	// 2. Verified slot satisfies verifyCRC=false, while verifyCRC=true always
+	// misses readByOffsetTo so the caller verifies the on-disk record CRC32.
 	c.clear()
 	if !c.storeWithRecordLen(start, true, expectedRecordLen, 2, offsets, append([]byte(nil), raw...), false) {
 		t.Fatal("storeWithRecordLen(verifyCRC=true) failed")
 	}
-	if got, _, err, hit := c.readByOffsetTo(start, true, ptrSub1, 1, nil, nil); !hit || err != nil || string(got) != "world!" {
-		t.Fatalf("verified readByOffsetTo(true)=(%q, err=%v, hit=%v) want (%q, nil, true)", got, err, hit, "world!")
+	if _, _, err, hit := c.readByOffsetTo(start, true, ptrSub1, 1, nil, nil); hit || err != nil {
+		t.Fatalf("verified readByOffsetTo(true)=(err=%v, hit=%v) want (nil, false)", err, hit)
 	}
 	if got, _, err, hit := c.readByOffsetTo(start, false, ptrSub0, 0, nil, nil); !hit || err != nil || string(got) != "hello" {
 		t.Fatalf("verified readByOffsetTo(false)=(%q, err=%v, hit=%v) want (%q, nil, true)", got, err, hit, "hello")
@@ -812,12 +813,12 @@ func TestGroupedFrameCacheReadByOffsetTo_VerifySemanticsAndValidation(t *testing
 		Offset: uint64(start + 4),
 		Length: page.ValuePtrMarkGrouped(expectedRecordLen+16, 0),
 	}
-	if _, _, err, hit := c.readByOffsetTo(start, true, badLenPtr, 0, nil, nil); !hit || !errors.Is(err, ErrCorrupt) {
+	if _, _, err, hit := c.readByOffsetTo(start, false, badLenPtr, 0, nil, nil); !hit || !errors.Is(err, ErrCorrupt) {
 		t.Fatalf("mismatched record length hint=(err=%v, hit=%v) want (ErrCorrupt, true)", err, hit)
 	}
 
 	// 4. Out-of-range subIndex returns ErrCorrupt.
-	if _, _, err, hit := c.readByOffsetTo(start, true, ptrSub0, 2, nil, nil); !hit || !errors.Is(err, ErrCorrupt) {
+	if _, _, err, hit := c.readByOffsetTo(start, false, ptrSub0, 2, nil, nil); !hit || !errors.Is(err, ErrCorrupt) {
 		t.Fatalf("out-of-range subIndex=(err=%v, hit=%v) want (ErrCorrupt, true)", err, hit)
 	}
 
@@ -826,7 +827,7 @@ func TestGroupedFrameCacheReadByOffsetTo_VerifySemanticsAndValidation(t *testing
 	if !c.store(start, true, 2, offsets, append([]byte(nil), raw...), false) {
 		t.Fatal("legacy store failed")
 	}
-	if _, _, err, hit := c.readByOffsetTo(start, true, ptrSub0, 0, nil, nil); hit || err != nil {
+	if _, _, err, hit := c.readByOffsetTo(start, false, ptrSub0, 0, nil, nil); hit || err != nil {
 		t.Fatalf("legacy slot without expectedRecordLen=(err=%v, hit=%v) want (nil, false)", err, hit)
 	}
 }

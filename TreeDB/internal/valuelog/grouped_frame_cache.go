@@ -477,8 +477,11 @@ func (c *groupedFrameCache) readAppendTo(start int64, verifyCRC bool, expectedK 
 	return nil, false, nil, false
 }
 
+// readByOffsetTo satisfies unverified (!verifyCRC) non-mmap grouped-frame reads
+// directly from the cache before issuing a file ReadAt. Verified reads must
+// validate the on-disk record CRC32 first and then use readTo to skip decode.
 func (c *groupedFrameCache) readByOffsetTo(start int64, verifyCRC bool, ptr page.ValuePtr, subIndex int, dst []byte, f *File) (out []byte, usedDst bool, err error, hit bool) {
-	if c == nil || c.capacity <= 0 || len(c.shards) == 0 {
+	if verifyCRC || c == nil || c.capacity <= 0 || len(c.shards) == 0 {
 		return nil, false, nil, false
 	}
 	lookup := func(shardVerifyCRC bool) ([]byte, bool, error, bool) {

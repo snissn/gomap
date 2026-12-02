@@ -963,8 +963,10 @@ func (f *File) readGroupedCompressedFromFileToVerify(ptr page.ValuePtr, verifyCR
 
 	start := int64(ptr.Offset - 4)
 	subIndex := int(page.ValuePtrSubIndex(ptr))
-	if out, usedDst, err, hit := f.groupedFrameCacheReadByOffsetTo(start, verifyCRC, ptr, subIndex, dst); hit {
-		return out, usedDst, err, true
+	if !verifyCRC {
+		if out, usedDst, err, hit := f.groupedFrameCacheReadByOffsetTo(start, false, ptr, subIndex, dst); hit {
+			return out, usedDst, err, true
+		}
 	}
 	header := getHeaderScratch()
 	defer func() {
@@ -1205,10 +1207,24 @@ func (f *File) ReadAppend(ptr page.ValuePtr, verifyCRC bool, dst []byte) ([]byte
 			return f.appendMaybeDecodeLeafLogPayload(dst, val)
 		}
 	}
-	// Fast path (bench/unsafe reads): grouped + uncompressed + no CRC.
+	// Fast path (bench/unsafe reads): grouped + no CRC.
 	if !verifyCRC && page.ValuePtrIsGrouped(ptr) && ptr.Offset >= 4 {
-		f.mmapReadFallbackReadAt.Add(1)
 		start := int64(ptr.Offset - 4)
+		subIndex := int(page.ValuePtrSubIndex(ptr))
+		if val, usedDst, err, hit := f.groupedFrameCacheReadByOffsetTo(start, false, ptr, subIndex, dst[len(dst):cap(dst)]); hit {
+			if err != nil {
+				return nil, err
+			}
+			if !usedDst {
+				noteGrowReadAppendCompressedFallback(len(val))
+				noteGrowReadAppendCompressedFallbackDst(dst, len(val))
+				if len(dst) == 0 {
+					out, _, _, err := f.maybeDecodeLeafLogPayloadTo(val, nil)
+					return out, err
+				}
+			}
+			return f.appendMaybeDecodeLeafLogPayload(dst, val)
+		}
 
 		// Read header to discover the frame length/flags.
 		var header [HeaderSize]byte
@@ -1227,7 +1243,6 @@ func (f *File) ReadAppend(ptr page.ValuePtr, verifyCRC bool, dst []byte) ([]byte
 		}
 
 		frameOff := start + HeaderSize
-		subIndex := int(page.ValuePtrSubIndex(ptr))
 
 		// Cache hit?
 		if f.cacheStart.Load() == start {
@@ -1247,6 +1262,7 @@ func (f *File) ReadAppend(ptr page.ValuePtr, verifyCRC bool, dst []byte) ([]byte
 					return nil, ErrCorrupt
 				}
 
+				f.mmapReadFallbackReadAt.Add(1)
 				return f.appendPayloadFromFile(dst, frameOff+int64(prefixLen)+int64(valStart), int(valEnd-valStart))
 			}
 			f.cacheMu.RUnlock()
@@ -1266,10 +1282,24 @@ func (f *File) ReadAppend(ptr page.ValuePtr, verifyCRC bool, dst []byte) ([]byte
 		}
 		fFlags := frameHeader[1]
 		if fFlags&FrameFlagCompressed != 0 {
-			// Fallback to the full decoder path. Prefer decode-to-tail so hot
-			// append callers can reuse dst capacity and avoid per-read allocs.
+			if val, usedDst, err, ok := f.readGroupedCompressedFromFileToVerify(ptr, false, dst[len(dst):cap(dst)]); ok {
+				if err != nil {
+					return nil, err
+				}
+				if !usedDst {
+					noteGrowReadAppendCompressedFallback(len(val))
+					noteGrowReadAppendCompressedFallbackDst(dst, len(val))
+					if len(dst) == 0 {
+						out, _, _, err := f.maybeDecodeLeafLogPayloadTo(val, nil)
+						return out, err
+					}
+				}
+				return f.appendMaybeDecodeLeafLogPayload(dst, val)
+			}
+			f.mmapReadFallbackReadAt.Add(1)
 			return f.appendDecodedRecordTo(ptr, verifyCRC, dst)
 		}
+		f.mmapReadFallbackReadAt.Add(1)
 		ridBytes := k * 8
 		offsetBytes := (k + 1) * 4
 		prefixLen := FrameHeaderSize + ridBytes + offsetBytes
