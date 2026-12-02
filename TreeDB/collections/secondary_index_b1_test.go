@@ -1,6 +1,7 @@
 package collections
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"math"
@@ -2136,5 +2137,70 @@ func TestResidualFilterExactLargeInt64ExponentNotation(t *testing.T) {
 	}
 	if got := runQuery(IndexPartialOpNe, rounded); got != 1 {
 		t.Fatalf("n != %d matched %d rows, want 1", rounded, got)
+	}
+}
+
+func TestNativeTemplateV1CompoundMultiKeyCapacityBound(t *testing.T) {
+	dir := t.TempDir()
+	db, err := backenddb.Open(backenddb.Options{Dir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+
+	mgr := NewCollectionManager(db)
+	defer func() { _ = mgr.Close() }()
+
+	meta := CollectionMeta{
+		Name:    "tpl_mk_cap",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatTemplateV1},
+		Indexes: []IndexDefinition{{
+			Name:      "fixed_nums",
+			ValueType: IndexValueBSONOrderedV2,
+			MultiKey:  true,
+			Components: []IndexComponent{
+				{Field: "fixed", Direction: IndexDirectionAscending},
+				{Field: "nums", Direction: IndexDirectionAscending},
+			},
+		}},
+	}
+	if _, err := mgr.CreateCollection(&meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("tpl_mk_cap")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	nums := make([]int64, 128)
+	for i := range nums {
+		nums[i] = int64(i + 1)
+	}
+	fixedStr := strings.Repeat("x", 512)
+	inputDoc := b1MarshalDoc(t, DocumentFormatTemplateV1, map[string]any{
+		"_id":   "big1",
+		"fixed": fixedStr,
+		"nums":  nums,
+	})
+	if _, err := col.Insert([]byte("big1"), inputDoc); err != nil {
+		t.Fatalf("Insert template-v1 compound multikey doc: %v", err)
+	}
+
+	// Read back stored binary template-v1 document (which has no JSON commas)
+	// and verify nativeJSONDocumentEncodedCapacity >= actual encoded index state size.
+	storedDoc, err := col.Get([]byte("big1"))
+	if err != nil || len(storedDoc) == 0 {
+		t.Fatalf("Get stored template-v1 doc: len=%d err=%v", len(storedDoc), err)
+	}
+	if bytes.Count(storedDoc, []byte{44}) > 4 {
+		t.Fatalf("expected binary template-v1 stored doc with minimal commas, got %d commas", bytes.Count(storedDoc, []byte{44}))
+	}
+	capBound, err := nativeJSONDocumentEncodedCapacity(storedDoc, meta)
+	if err != nil {
+		t.Fatalf("nativeJSONDocumentEncodedCapacity: %v", err)
+	}
+	minActual := len(nums) * len(fixedStr)
+	if capBound < minActual {
+		t.Fatalf("nativeJSONDocumentEncodedCapacity=%d < actual compound multikey state size >= %d", capBound, minActual)
 	}
 }

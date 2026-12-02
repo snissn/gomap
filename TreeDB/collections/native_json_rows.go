@@ -419,20 +419,24 @@ func nativeJSONDocumentEncodedCapacity(document []byte, meta CollectionMeta) (in
 	limit := int(^uint(0) >> 1)
 	indexes, allowArrays := meta.Indexes, meta.Options.AllowArrayValuesInIndex
 	source, scalar := nativeJSONIndexedDocumentSource(document, meta)
-	var total, numericBytes int
+	format := normalizedDocumentFormat(meta.Options.DocumentFormat)
+	var total, numericBytes, templateArrayBound int
 	for _, index := range indexes {
 		if scalar || index.ValueType != IndexValueBSONOrderedV2 || (!index.MultiKey && !allowArrays) {
 			continue
 		}
-		if normalizedDocumentFormat(meta.Options.DocumentFormat) == DocumentFormatBSON {
+		switch format {
+		case DocumentFormatBSON:
 			for _, b := range document {
 				switch b {
 				case 0x01, 0x10, 0x12, 0x13:
 					numericBytes++
 				} // double, int32, int64, decimal128
 			}
-		} else {
-			// Upper bound on array elements in JSON or TemplateV1 payloads.
+		case DocumentFormatTemplateV1:
+			numericBytes, templateArrayBound = nativeTemplateV1MultiKeyBounds(document)
+		default:
+			// Upper bound on array elements in JSON payloads.
 			numericBytes = bytes.Count(document, []byte{44}) + 1
 		}
 		break
@@ -448,8 +452,11 @@ func nativeJSONDocumentEncodedCapacity(document []byte, meta CollectionMeta) (in
 			// by the upper bound on array elements.
 			if len(index.Components) > 1 {
 				elemBound := max(1, numericBytes)
-				if normalizedDocumentFormat(meta.Options.DocumentFormat) == DocumentFormatBSON {
+				switch format {
+				case DocumentFormatBSON:
 					elemBound = nativeBSONCompoundMultiKeyElemBound(document, index)
+				case DocumentFormatTemplateV1:
+					elemBound = max(1, templateArrayBound)
 				}
 				if capacity > limit/elemBound {
 					return 0, memtable.ErrCOWCapacity
@@ -2226,4 +2233,31 @@ func nativeBSONCompoundMultiKeyElemBound(document []byte, index IndexDefinition)
 		}
 	}
 	return maxElems
+}
+
+// nativeTemplateV1MultiKeyBounds computes conservative, allocation-free upper
+// bounds on numeric elements and total array elements inside a binary
+// template-v1 document (or pre-encoded JSON input) without requiring a template
+// resolver.
+func nativeTemplateV1MultiKeyBounds(document []byte) (numericElems, arrayElems int) {
+	commaBound := bytes.Count(document, []byte{44}) + 1
+	var numCount, arrSum int
+	for i := 0; i < len(document); i++ {
+		switch document[i] {
+		case templateV1KindFloat64, templateV1KindJSONNumber:
+			numCount++
+		case templateV1KindArray:
+			pos := i + 1
+			if pos < len(document) {
+				if count, err := readTemplateV1Uvarint(document, &pos); err == nil && count <= uint64(len(document)-pos) {
+					if int(count) > len(document)-arrSum {
+						arrSum = len(document)
+					} else {
+						arrSum += int(count)
+					}
+				}
+			}
+		}
+	}
+	return max(numCount, commaBound), max(arrSum, commaBound)
 }
