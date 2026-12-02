@@ -1112,3 +1112,25 @@ On row-primary collections with projected column sidecars across `json`,
   parallel), and `bson` (validating and extracting declared `Int64`/`String`
   dotted paths directly from `bson.Raw`), committing primary rows, template
   roots, and typed column parts atomically.
+
+`Collection.PrepareQueryReadyColumnGeneration` selects
+`min(runtime.GOMAXPROCS(0), 4)` workers when `options.MaxWorkers <= 0` and the
+effective `options.MaxInFlightBytes` is at least `256 MiB`, and keeps `1` worker
+below `256 MiB` so tight-budget callers preserve exact per-worker bounds. If an
+auto-selected parallel build hits a per-worker bound error, preparation
+retries once with `MaxWorkers = 1` using the full in-flight budget. Explicit
+`options.MaxWorkers > 0` values do not auto-retry.
+
+`Collection.EnsureQueryReadyColumnGeneration` caches a collection-managed
+`QRBG` base plus optional bounded `QRDG` deltas keyed by the current
+recovery-authoritative snapshot identity, appends incremental deltas for
+post-base inserts and tombstones for `Update`/`Delete` mutations within delta
+bounds (rebuilding when bounds are exceeded), protects active runners with
+reference-counted snapshot lifetimes, and releases all prepared leases and
+cache entries on `CollectionManager.Close` (or explicit
+`Collection.CloseQueryReadyColumnGenerationCache`); if runners are still active when a cached generation is retired or closed, asset release is deferred until the last runner lease closes.
+`Collection.RunColumnAnalyticalQuery` executes analytical queries across
+insert-only, post-base insert, and mutated collections via aggregate metadata
+(insert-only only), pinned query-ready `QRBG`/`QRDG` execution, or parallel
+`ScanBorrowedDocumentsParallel` + `RowFieldProjector` fallback when full
+retained document payloads are available.

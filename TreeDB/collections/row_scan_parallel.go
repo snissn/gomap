@@ -99,13 +99,25 @@ func (c *Collection) ScanBorrowedDocumentsParallel(
 		return errCollectionNotFound
 	}
 
+	return c.scanBorrowedDocumentsParallelWithSnapshot(ctx, snap, catalog, workers, opts.StartID, opts.EndID, workerFn)
+}
+
+func (c *Collection) scanBorrowedDocumentsParallelWithSnapshot(
+	ctx context.Context,
+	snap *backenddb.Snapshot,
+	catalog *collectionCatalog,
+	workers int,
+	startID []byte,
+	endID []byte,
+	workerFn func(workerID int, next func() (BorrowedDocumentRecord, bool, error)) error,
+) error {
 	primaryRootName := collectionPrimaryRootName(catalog.meta.Name)
 	primaryRootID := catalog.rootID(primaryRootName)
 	canColumnReconstruct := columnStoreCanReconstructDocument(catalog.meta)
 	hasOverlays := len(catalog.overlayRootIDs(primaryRootName)) > 0
 
 	if !canColumnReconstruct && !hasOverlays && primaryRootID != 0 && workers > 1 {
-		ranges, err := snap.PartitionRootKeyRanges(primaryRootID, opts.StartID, opts.EndID, workers*4)
+		ranges, err := snap.PartitionRootKeyRanges(primaryRootID, startID, endID, workers*4)
 		if err != nil {
 			return err
 		}
@@ -118,7 +130,7 @@ func (c *Collection) ScanBorrowedDocumentsParallel(
 	}
 
 	// Single-worker fallback (overlay roots, column reconstruction, single-range, or workers == 1).
-	it, err := collectionIteratorAtCatalogRoot(snap, catalog, primaryRootName, opts.StartID, opts.EndID, false)
+	it, err := collectionIteratorAtCatalogRoot(snap, catalog, primaryRootName, startID, endID, false)
 	if err != nil {
 		return err
 	}
