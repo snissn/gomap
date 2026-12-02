@@ -721,3 +721,73 @@ func TestRunColumnAnalyticalQueryRowFallbackInt64SpanOverflow(t *testing.T) {
 		t.Fatal("expected int64 span overflow error for [-1, math.MaxInt64]")
 	}
 }
+
+func TestRunColumnAnalyticalQueryRowFallbackEdgeCases(t *testing.T) {
+	dir := t.TempDir()
+	d, err := backenddb.Open(backenddb.Options{Dir: dir, DisableBackgroundPrune: true})
+	if err != nil {
+		t.Fatalf("open DB: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+	mgr := NewCollectionManager(d)
+	defer func() { _ = mgr.Close() }()
+	if _, err := mgr.CreateCollection(&CollectionMeta{Name: "rows_edges"}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("rows_edges")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	docs := [][]byte{
+		[]byte(`{"g":"a","v":10}`),
+		[]byte(`{"g":null,"v":20}`),
+		[]byte(`{"v":30}`),
+		[]byte(`{"g":"huge","v":1e30}`),
+	}
+	ids := [][]byte{[]byte("1"), []byte("2"), []byte("3"), []byte("4")}
+	if _, err := col.InsertBatch(ids, docs); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+
+	// 1. Nullable/missing string group maps to "" when SkipEmptyGroupKey=false and is skipped when true.
+	resWithEmpty, err := col.RunColumnAnalyticalQuery(context.Background(), ColumnPhysicalQueryRequest{
+		Kind:        ColumnPhysicalQueryGroupCount,
+		GroupColumn: "g",
+	})
+	if err != nil {
+		t.Fatalf("GroupCount(include empty): %v", err)
+	}
+	wantWithEmpty := []ColumnPhysicalQueryGroup{
+		{Key: "", Count: 2},
+		{Key: "a", Count: 1},
+		{Key: "huge", Count: 1},
+	}
+	if !reflect.DeepEqual(resWithEmpty.Groups, wantWithEmpty) {
+		t.Fatalf("GroupCount(include empty)=%+v want %+v", resWithEmpty.Groups, wantWithEmpty)
+	}
+	// 2. SkipEmptyGroupKey skips null/missing string groups and out-of-range float 1e30 is skipped cleanly.
+	resMin, err := col.RunColumnAnalyticalQuery(context.Background(), ColumnPhysicalQueryRequest{
+		Kind:              ColumnPhysicalQueryGroupMinInt64,
+		GroupColumn:       "g",
+		ValueColumn:       "v",
+		TopK:              10,
+		TopKOrder:         ColumnPhysicalQueryTopKInt64Asc,
+		SkipEmptyGroupKey: true,
+	})
+	if err != nil {
+		t.Fatalf("GroupMinInt64: %v", err)
+	}
+	wantMin := []ColumnPhysicalQueryGroup{{Key: "a", Int64: 10}}
+	if !reflect.DeepEqual(resMin.Groups, wantMin) {
+		t.Fatalf("GroupMinInt64=%+v want %+v (1e30 should be skipped)", resMin.Groups, wantMin)
+	}
+
+	// 3. Unknown predicate kind is rejected cleanly.
+	if _, err := col.RunColumnAnalyticalQuery(context.Background(), ColumnPhysicalQueryRequest{
+		Kind:        ColumnPhysicalQueryGroupCount,
+		GroupColumn: "g",
+		Predicates:  []ColumnPhysicalQueryPredicate{{Column: "g", Kind: ColumnPhysicalQueryPredicateKind("prefix"), Value: "a"}},
+	}); err == nil {
+		t.Fatal("expected error for unsupported predicate kind")
+	}
+}

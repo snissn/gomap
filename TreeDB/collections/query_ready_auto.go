@@ -979,11 +979,21 @@ func (c *Collection) runColumnAnalyticalQueryRowFallback(ctx context.Context, re
 		}
 		kind := columnPhysicalQueryPredicateKindOrDefault(p.Kind)
 		cp := compiledPred{fieldIdx: addPath(p.Column), kind: kind, eq: p.Value}
-		if kind == ColumnPhysicalQueryPredicateInList {
+		switch kind {
+		case ColumnPhysicalQueryPredicateEqual:
+			if len(p.Values) != 0 {
+				return ColumnPhysicalQueryResult{}, fmt.Errorf("%w: predicate[%d] equal uses Value", ErrColumnQueryPlanUnsupported, i)
+			}
+		case ColumnPhysicalQueryPredicateInList:
+			if p.Value != "" || len(p.Values) == 0 || len(p.Values) > columnPhysicalQueryMaxPredicateValues {
+				return ColumnPhysicalQueryResult{}, fmt.Errorf("%w: invalid IN predicate[%d]", ErrColumnQueryPlanUnsupported, i)
+			}
 			cp.inSet = make(map[string]struct{}, len(p.Values))
 			for _, v := range p.Values {
 				cp.inSet[v] = struct{}{}
 			}
+		default:
+			return ColumnPhysicalQueryResult{}, fmt.Errorf("%w: unsupported predicate kind %q", ErrColumnQueryPlanUnsupported, p.Kind)
 		}
 		preds[i] = cp
 	}
@@ -1075,18 +1085,18 @@ func (c *Collection) runColumnAnalyticalQueryRowFallback(ctx context.Context, re
 			}
 			matched := true
 			for _, pred := range preds {
-				sc := out[pred.fieldIdx]
-				if sc.Kind != ProjectedScalarString {
+				val, ok := projectedScalarAsString(out[pred.fieldIdx])
+				if !ok {
 					matched = false
 					break
 				}
 				if pred.kind == ColumnPhysicalQueryPredicateEqual {
-					if string(sc.Bytes) != pred.eq {
+					if val != pred.eq {
 						matched = false
 						break
 					}
 				} else {
-					if _, exists := pred.inSet[string(sc.Bytes)]; !exists {
+					if _, exists := pred.inSet[val]; !exists {
 						matched = false
 						break
 					}
@@ -1099,22 +1109,22 @@ func (c *Collection) runColumnAnalyticalQueryRowFallback(ctx context.Context, re
 
 			var groupKey string
 			if groupIdx >= 0 {
-				gsc := out[groupIdx]
-				if gsc.Kind != ProjectedScalarString {
+				g, ok := projectedScalarAsString(out[groupIdx])
+				if !ok {
 					continue
 				}
-				if req.SkipEmptyGroupKey && len(gsc.Bytes) == 0 {
+				if req.SkipEmptyGroupKey && g == "" {
 					continue
 				}
-				groupKey = string(gsc.Bytes)
+				groupKey = g
 			}
 
 			switch req.Kind {
 			case ColumnPhysicalQueryGroupCount:
 				acc.counts[groupKey]++
 			case ColumnPhysicalQueryGroupCountDistinct:
-				dsc := out[distinctIdx]
-				if dsc.Kind != ProjectedScalarString {
+				d, ok := projectedScalarAsString(out[distinctIdx])
+				if !ok {
 					continue
 				}
 				set := acc.distincts[groupKey]
@@ -1122,17 +1132,16 @@ func (c *Collection) runColumnAnalyticalQueryRowFallback(ctx context.Context, re
 					set = make(map[string]struct{})
 					acc.distincts[groupKey] = set
 				}
-				set[string(dsc.Bytes)] = struct{}{}
+				set[d] = struct{}{}
 			case ColumnPhysicalQueryGroupCountAndDistinct:
 				acc.counts[groupKey]++
-				dsc := out[distinctIdx]
-				if dsc.Kind == ProjectedScalarString {
+				if d, ok := projectedScalarAsString(out[distinctIdx]); ok {
 					set := acc.distincts[groupKey]
 					if set == nil {
 						set = make(map[string]struct{})
 						acc.distincts[groupKey] = set
 					}
-					set[string(dsc.Bytes)] = struct{}{}
+					set[d] = struct{}{}
 				}
 			case ColumnPhysicalQueryHourCount:
 				v, ok := projectedScalarAsInt64(out[valueIdx])
@@ -1390,15 +1399,27 @@ func shapeRowFallbackInt64Groups(merged map[string]int64, req ColumnPhysicalQuer
 	return groups
 }
 
+func projectedScalarAsString(sc ProjectedScalar) (string, bool) {
+	switch sc.Kind {
+	case ProjectedScalarString:
+		return string(sc.Bytes), true
+	case ProjectedScalarNull, ProjectedScalarMissing:
+		return "", true
+	default:
+		return "", false
+	}
+}
+
 func projectedScalarAsInt64(sc ProjectedScalar) (int64, bool) {
 	switch sc.Kind {
 	case ProjectedScalarInt64:
 		return sc.Int64, true
 	case ProjectedScalarFloat64:
-		if math.IsNaN(sc.Float64) || math.IsInf(sc.Float64, 0) {
+		f := sc.Float64
+		if math.IsNaN(f) || math.IsInf(f, 0) || f < -9223372036854775808.0 || f >= 9223372036854775808.0 || math.Trunc(f) != f {
 			return 0, false
 		}
-		return int64(sc.Float64), true
+		return int64(f), true
 	default:
 		return 0, false
 	}
