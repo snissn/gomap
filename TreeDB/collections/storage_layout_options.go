@@ -204,16 +204,39 @@ func extractColumnDeclaredRowsFromDocumentsForFormat(meta CollectionMeta, docs [
 }
 
 func extractColumnDeclaredRowsFromTemplateV1Documents(cfg ColumnStoreConfig, docs []columnWriteDocument, resolver templateV1Resolver) ([]columnDeclaredRow, error) {
-	hasEncoded := false
+	var encodedIndices []int
+	var encodedDocs [][]byte
+	hasStored := false
 	for i := range docs {
-		if prepRowHasTemplateV1Prefix(docs[i].Document) {
-			hasEncoded = true
-			break
+		raw := docs[i].Document
+		if !prepRowHasTemplateV1Prefix(raw) {
+			continue
 		}
+		if raw[3] == 0x44 {
+			hasStored = true
+			continue
+		}
+		encodedIndices = append(encodedIndices, i)
+		encodedDocs = append(encodedDocs, raw)
 	}
-	if !hasEncoded {
+	if len(encodedDocs) == 0 && !hasStored {
 		return extractColumnDeclaredRowsFromJSONDocuments(cfg, docs)
 	}
+
+	batchResolver := resolver
+	var preparedByIndex map[int][]byte
+	if len(encodedDocs) > 0 {
+		prepared, _, _, nextResolver, err := prepareTemplateV1InsertDocuments(encodedDocs, resolver, false, true)
+		if err != nil {
+			return nil, fmt.Errorf("%w: template-v1 batch decode: %v", ErrColumnDeclaredValueUnsupported, err)
+		}
+		batchResolver = nextResolver
+		preparedByIndex = make(map[int][]byte, len(encodedIndices))
+		for k, docIdx := range encodedIndices {
+			preparedByIndex[docIdx] = prepared[k]
+		}
+	}
+
 	jsonDocs := make([]columnWriteDocument, len(docs))
 	for i, doc := range docs {
 		raw := doc.Document
@@ -221,17 +244,11 @@ func extractColumnDeclaredRowsFromTemplateV1Documents(cfg ColumnStoreConfig, doc
 			jsonDocs[i] = doc
 			continue
 		}
-		var jsonBytes []byte
-		var err error
-		if raw[3] == 'D' {
-			jsonBytes, err = templateV1StoredDocumentJSON(raw, resolver)
-		} else {
-			prepared, _, _, nextResolver, prepErr := prepareTemplateV1InsertDocuments([][]byte{raw}, resolver, false, true)
-			if prepErr != nil {
-				return nil, fmt.Errorf("%w: document[%d] template-v1 decode: %v", ErrColumnDeclaredValueUnsupported, i, prepErr)
-			}
-			jsonBytes, err = templateV1StoredDocumentJSON(prepared[0], nextResolver)
+		stored := raw
+		if prepDoc, ok := preparedByIndex[i]; ok {
+			stored = prepDoc
 		}
+		jsonBytes, err := templateV1StoredDocumentJSON(stored, batchResolver)
 		if err != nil {
 			return nil, fmt.Errorf("%w: document[%d] template-v1 decode: %v", ErrColumnDeclaredValueUnsupported, i, err)
 		}

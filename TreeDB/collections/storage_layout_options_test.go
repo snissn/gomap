@@ -627,3 +627,205 @@ func TestStorageLayoutColumnSidecarsCRUDAndCommandWALReplay(t *testing.T) {
 		})
 	}
 }
+
+func TestStorageLayoutTemplateV1SharedEncoderBatchTD1IAndTD1H(t *testing.T) {
+	cols := testStorageLayoutSampleColumns()
+	sortKey := []ColumnSortKey{{Column: "row_id", Direction: ColumnSortAscending}}
+	aggs := testStorageLayoutSampleAggregates()
+
+	for _, withIndex := range []bool{false, true} {
+		name := "no_index"
+		if withIndex {
+			name = "with_secondary_index"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			enableColumnRetainedPlacementCommandWAL(t, dir)
+			openOpts := backenddb.Options{
+				Dir:        dir,
+				Durability: backenddb.DurabilityDurable,
+			}
+			d, err := backenddb.Open(openOpts)
+			if err != nil {
+				t.Fatalf("open db: %v", err)
+			}
+			meta := &CollectionMeta{
+				Name: "shared_enc_events",
+				Options: CollectionOptions{
+					DocumentFormat: DocumentFormatTemplateV1,
+					PrimaryLayout:  PrimaryLayoutRow,
+					ColumnSidecars: &ProjectedColumnSidecarsConfig{
+						Columns:           cols,
+						SortKey:           sortKey,
+						AggregateMetadata: aggs,
+					},
+				},
+			}
+			if withIndex {
+				meta.Indexes = []IndexDefinition{{Name: "by_kind", Field: "kind", ValueType: IndexValueString}}
+			}
+			mgr := NewCollectionManager(d)
+			if _, err := mgr.CreateCollection(meta); err != nil {
+				_ = d.Close()
+				t.Fatalf("CreateCollection: %v", err)
+			}
+			col, err := mgr.OpenCollection("shared_enc_events")
+			if err != nil {
+				_ = d.Close()
+				t.Fatalf("OpenCollection: %v", err)
+			}
+
+			// Encode a fresh batch with a shared TemplateV1Encoder so doc 0 carries TD1I
+			// and subsequent same-shape docs carry TD1H. Assign descending IDs so TD1H
+			// entries sort before TD1I during InsertBatch!
+			enc := &TemplateV1Encoder{}
+			const n = 10
+			ids := make([][]byte, n)
+			docs := make([][]byte, n)
+			for i := 0; i < n; i++ {
+				kind := "commit"
+				if i%2 == 1 {
+					kind = "identity"
+				}
+				raw := []byte(fmt.Sprintf(`{"row_id":%d,"kind":%q,"meta":{"time_us":%d},"extra":"shared-%04d"}`, i, kind, 2000+i*10, i))
+				encoded, err := enc.EncodeDocumentJSON(raw)
+				if err != nil {
+					_ = d.Close()
+					t.Fatalf("EncodeDocumentJSON(%d): %v", i, err)
+				}
+				if i == 0 && !bytes.HasPrefix(encoded, []byte("TD1I")) {
+					_ = d.Close()
+					t.Fatalf("doc 0 prefix=%q, want TD1I", encoded[:min(4, len(encoded))])
+				}
+				if i > 0 && !bytes.HasPrefix(encoded, []byte("TD1H")) {
+					_ = d.Close()
+					t.Fatalf("doc %d prefix=%q, want TD1H", i, encoded[:min(4, len(encoded))])
+				}
+				ids[i] = []byte(fmt.Sprintf("ev-%04d", n-1-i))
+				docs[i] = encoded
+			}
+			if _, err := col.InsertBatchWithTemplateV1Encoder(ids, docs, enc); err != nil {
+				_ = d.Close()
+				t.Fatalf("InsertBatchWithTemplateV1Encoder batch 1: %v", err)
+			}
+
+			// Second batch using the same encoder (now learned -> TD1D stored docs).
+			ids2 := make([][]byte, 4)
+			docs2 := make([][]byte, 4)
+			for i := 0; i < 4; i++ {
+				row := n + i
+				kind := "commit"
+				if row%2 == 1 {
+					kind = "identity"
+				}
+				raw := []byte(fmt.Sprintf(`{"row_id":%d,"kind":%q,"meta":{"time_us":%d},"extra":"shared-%04d"}`, row, kind, 500+i*10, row))
+				encoded, err := enc.EncodeDocumentJSON(raw)
+				if err != nil {
+					_ = d.Close()
+					t.Fatalf("EncodeDocumentJSON batch 2 (%d): %v", i, err)
+				}
+				ids2[i] = []byte(fmt.Sprintf("ev-b2-%04d", i))
+				docs2[i] = encoded
+			}
+			if _, err := col.InsertBatchWithTemplateV1Encoder(ids2, docs2, enc); err != nil {
+				_ = d.Close()
+				t.Fatalf("InsertBatchWithTemplateV1Encoder batch 2: %v", err)
+			}
+			if err := col.Flush(); err != nil {
+				_ = d.Close()
+				t.Fatalf("Flush: %v", err)
+			}
+
+			const wantCommitCount = 7
+			const wantMinCommitTime int64 = 500
+
+			verify := func(target *Collection, label string) {
+				got, err := target.Get(ids[n-1])
+				if err != nil || got == nil {
+					t.Fatalf("%s Get(%q)=(%v,%v)", label, ids[n-1], got, err)
+				}
+				if !bytes.HasPrefix(got, []byte("TD1D")) {
+					t.Fatalf("%s Get prefix=%q, want TD1D", label, got[:min(4, len(got))])
+				}
+				mat, err := target.NewStoredDocumentJSONMaterializer()
+				if err != nil {
+					t.Fatalf("%s NewStoredDocumentJSONMaterializer: %v", label, err)
+				}
+				jsonDoc, err := mat.StoredDocumentJSON(got)
+				_ = mat.Close()
+				if err != nil {
+					t.Fatalf("%s StoredDocumentJSON: %v", label, err)
+				}
+				if !strings.Contains(string(jsonDoc), `"extra":"shared-0009"`) {
+					t.Fatalf("%s StoredDocumentJSON=%q, missing shared-0009", label, jsonDoc)
+				}
+
+				if withIndex {
+					indexedIDs, err := target.FindByIndex("by_kind", "commit")
+					if err != nil {
+						t.Fatalf("%s FindByIndex: %v", label, err)
+					}
+					if len(indexedIDs) != wantCommitCount {
+						t.Fatalf("%s FindByIndex len=%d, want %d", label, len(indexedIDs), wantCommitCount)
+					}
+				}
+
+				prepGen, err := target.PrepareQueryReadyColumnGeneration(context.Background(), QueryReadyColumnPreparationOptions{})
+				if err != nil {
+					t.Fatalf("%s PrepareQueryReadyColumnGeneration: %v", label, err)
+				}
+				defer func() { _ = prepGen.Close() }()
+
+				countRes, err := target.RunQueryReadyColumnPhysicalQuery(prepGen.Files(), ColumnPhysicalQueryRequest{
+					Kind:        ColumnPhysicalQueryGroupCount,
+					GroupColumn: "kind",
+					Predicates: []ColumnPhysicalQueryPredicate{
+						{Column: "kind", Kind: ColumnPhysicalQueryPredicateEqual, Value: "commit"},
+					},
+				})
+				if err != nil {
+					t.Fatalf("%s RunQueryReadyColumnPhysicalQuery(count): %v", label, err)
+				}
+				if len(countRes.Groups) != 1 || countRes.Groups[0].Key != "commit" || countRes.Groups[0].Count != wantCommitCount {
+					t.Fatalf("%s count groups=%+v, want [{Key:commit Count:%d}]", label, countRes.Groups, wantCommitCount)
+				}
+
+				minRes, err := target.RunQueryReadyColumnPhysicalQuery(prepGen.Files(), ColumnPhysicalQueryRequest{
+					Kind:        ColumnPhysicalQueryGroupMinInt64,
+					GroupColumn: "kind",
+					ValueColumn: "time_us",
+					Predicates: []ColumnPhysicalQueryPredicate{
+						{Column: "kind", Kind: ColumnPhysicalQueryPredicateEqual, Value: "commit"},
+					},
+				})
+				if err != nil {
+					t.Fatalf("%s RunQueryReadyColumnPhysicalQuery(min): %v", label, err)
+				}
+				if len(minRes.Groups) != 1 || minRes.Groups[0].Key != "commit" || minRes.Groups[0].Int64 != wantMinCommitTime {
+					t.Fatalf("%s min groups=%+v, want [{Key:commit Int64:%d}]", label, minRes.Groups, wantMinCommitTime)
+				}
+			}
+
+			verify(col, "before_reopen")
+
+			if err := d.Checkpoint(); err != nil {
+				_ = d.Close()
+				t.Fatalf("Checkpoint: %v", err)
+			}
+			if err := d.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+
+			reopened, err := backenddb.Open(openOpts)
+			if err != nil {
+				t.Fatalf("reopen db: %v", err)
+			}
+			defer func() { _ = reopened.Close() }()
+			reopenedCol, err := NewCollectionManager(reopened).OpenCollection("shared_enc_events")
+			if err != nil {
+				t.Fatalf("OpenCollection after reopen: %v", err)
+			}
+			verify(reopenedCol, "after_reopen")
+		})
+	}
+}
