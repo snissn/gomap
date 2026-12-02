@@ -772,7 +772,6 @@ func (f *File) Read(ptr page.ValuePtr, verifyCRC bool) ([]byte, error) {
 	}
 	if !verifyCRC {
 		if val, _, err, ok := f.readGroupedCompressedFromFileTo(ptr, nil); ok {
-			f.mmapReadFallbackReadAt.Add(1)
 			if err != nil {
 				return nil, err
 			}
@@ -886,7 +885,6 @@ func (f *File) ReadUnsafeTo(ptr page.ValuePtr, verifyCRC bool, dst []byte) ([]by
 				return val, usedDst, nil
 			}
 		}
-		f.mmapReadFallbackReadAt.Add(1)
 		if !verifyCRC {
 			if val, usedDst, err, ok := f.readGroupedCompressedFromFileTo(ptr, dst); ok {
 				if err != nil {
@@ -902,6 +900,7 @@ func (f *File) ReadUnsafeTo(ptr page.ValuePtr, verifyCRC bool, dst []byte) ([]by
 				return val, usedDst, nil
 			}
 		}
+		f.mmapReadFallbackReadAt.Add(1)
 		return f.readAtWithDictTo(ptr, verifyCRC, dst)
 	}
 	// Avoid per-read Stat/lock churn once we have exhausted the dead-mapping
@@ -926,7 +925,6 @@ func (f *File) ReadUnsafeTo(ptr page.ValuePtr, verifyCRC bool, dst []byte) ([]by
 	} else {
 		f.mmapReadMissDeadMappingCap.Add(1)
 	}
-	f.mmapReadFallbackReadAt.Add(1)
 	if !verifyCRC {
 		if val, usedDst, err, ok := f.readGroupedCompressedFromFileTo(ptr, dst); ok {
 			if err != nil {
@@ -942,6 +940,7 @@ func (f *File) ReadUnsafeTo(ptr page.ValuePtr, verifyCRC bool, dst []byte) ([]by
 			return val, usedDst, nil
 		}
 	}
+	f.mmapReadFallbackReadAt.Add(1)
 	return f.readAtWithDictTo(ptr, verifyCRC, dst)
 }
 
@@ -954,7 +953,7 @@ func (f *File) readGroupedCompressedFromFileTo(ptr page.ValuePtr, dst []byte) ([
 	return f.readGroupedCompressedFromFileToVerify(ptr, false, dst)
 }
 
-func (f *File) readGroupedCompressedFromFileToVerify(ptr page.ValuePtr, verifyCRC bool, dst []byte) ([]byte, bool, error, bool) {
+func (f *File) readGroupedCompressedFromFileToVerify(ptr page.ValuePtr, verifyCRC bool, dst []byte) (res []byte, usedDst bool, retErr error, ok bool) {
 	if f == nil || f.File == nil {
 		return nil, false, errors.New("valuelog: nil file"), true
 	}
@@ -968,7 +967,12 @@ func (f *File) readGroupedCompressedFromFileToVerify(ptr page.ValuePtr, verifyCR
 		return out, usedDst, err, true
 	}
 	header := getHeaderScratch()
-	defer putHeaderScratch(header)
+	defer func() {
+		putHeaderScratch(header)
+		if ok {
+			f.mmapReadFallbackReadAt.Add(1)
+		}
+	}()
 	if _, err := f.File.ReadAt(header[:], start); err != nil {
 		return nil, false, err, true
 	}
@@ -1187,7 +1191,6 @@ func (f *File) ReadAppend(ptr page.ValuePtr, verifyCRC bool, dst []byte) ([]byte
 	}
 	if verifyCRC {
 		if val, usedDst, err, ok := f.readGroupedCompressedFromFileToVerify(ptr, true, dst[len(dst):cap(dst)]); ok {
-			f.mmapReadFallbackReadAt.Add(1)
 			if err != nil {
 				return nil, err
 			}

@@ -1597,4 +1597,9 @@ func TestChooseValueLogLeafBlockCodec_AllowOuterLeafZSTDOptIn(t *testing.T) {
 	if !db.valueLogDictAllowOuterLeaf() {
 		t.Fatalf("with opt-in dict: valueLogDictAllowOuterLeaf()=false want true")
 	}
+	// Non-ZSTD candidates (e.g. Snappy in auto/balanced) must remain unaffected by AllowOuterLeafZSTD.
+	db.valueLogCompressionMode = uint8(vlogCompressionAuto)
+	if got, ok := db.preferLeafPageBlockCodec(&db.leafLog, 4096, valuelog.BlockCodecSnappy); !ok || got != valuelog.BlockCodecLZ4 {
+		t.Fatalf("with opt-in auto/snappy: codec=%v ok=%t want (lz4, true)", got, ok)
+	}
 }

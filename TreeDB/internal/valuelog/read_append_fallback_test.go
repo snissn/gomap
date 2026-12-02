@@ -361,6 +361,7 @@ func openGroupedCompressedK32FallbackFixture(tb testing.TB) (*File, []page.Value
 func TestFileReadAppend_VerifiedCompressedGroupedFallbackK32ChecksCRCOnce(t *testing.T) {
 	f, ptrs, want := openGroupedCompressedK32FallbackFixture(t)
 	crcBefore := f.ReadStats().RecordCRCChecks
+	fallbackBefore := f.mmapReadFallbackReadAt.Load()
 	hitsBefore, _, _, _ := f.groupedFrameCacheStats()
 
 	dst := make([]byte, 0, len(want[0]))
@@ -376,6 +377,9 @@ func TestFileReadAppend_VerifiedCompressedGroupedFallbackK32ChecksCRCOnce(t *tes
 
 	if gotCRC := f.ReadStats().RecordCRCChecks - crcBefore; gotCRC != 1 {
 		t.Fatalf("record CRC checks=%d want 1 (not %d)", gotCRC, len(ptrs))
+	}
+	if gotFallback := f.mmapReadFallbackReadAt.Load() - fallbackBefore; gotFallback != 1 {
+		t.Fatalf("mmapReadFallbackReadAt delta=%d want 1 (not %d)", gotFallback, len(ptrs))
 	}
 	hitsAfter, _, entries, _ := f.groupedFrameCacheStats()
 	if entries != 1 {

@@ -508,6 +508,17 @@ func (c *groupedFrameCache) readByOffsetTo(start int64, verifyCRC bool, ptr page
 				c.recordHit(start)
 				return nil, false, ErrCorrupt, true
 			}
+			if slot.expectedRecordLen < uint32(headerWithoutCRC) {
+				slot.mu.RUnlock()
+				c.recordHit(start)
+				return nil, false, ErrCorrupt, true
+			}
+			valueLen := slot.expectedRecordLen - uint32(headerWithoutCRC)
+			if recordSizeExceedsMax(valueLen) {
+				slot.mu.RUnlock()
+				c.recordHit(start)
+				return nil, false, ErrRecordTooLarge, true
+			}
 			rawLen := slot.rawLen
 			if limits.MaxRecordSize > 0 && int64(rawLen) > limits.MaxRecordSize {
 				slot.mu.RUnlock()

@@ -98,6 +98,32 @@ func TestRowStoreStorageOptions_ModesAndValidation(t *testing.T) {
 			t.Fatalf("BlockTargetCompressedBytes=%d want %d", opts.ValueLog.BlockTargetCompressedBytes, 32<<10)
 		}
 	})
+
+	t.Run("switch_microblock_to_outer_clears_pointer_threshold", func(t *testing.T) {
+		var opts backenddb.Options
+		if err := ConfigureRowStoreStorage(&opts, RowStoreCompressionMicroblockZSTD, 32<<10); err != nil {
+			t.Fatalf("ConfigureRowStoreStorage(microblock-zstd): %v", err)
+		}
+		if !opts.ValueLog.ForcePointers || opts.ValueLog.PointerThreshold != 1 {
+			t.Fatalf("expected ForcePointers=true PointerThreshold=1, got %+v", opts.ValueLog)
+		}
+		for _, targetMode := range []RowStoreCompressionMode{
+			RowStoreCompressionOuterLeafZSTD,
+			RowStoreCompressionOuterLeafDictZSTD,
+			RowStoreCompressionDefaultLZ4,
+		} {
+			if err := ConfigureRowStoreStorage(&opts, RowStoreCompressionMicroblockZSTD, 32<<10); err != nil {
+				t.Fatalf("reset microblock-zstd: %v", err)
+			}
+			if err := ConfigureRowStoreStorage(&opts, targetMode, 0); err != nil {
+				t.Fatalf("ConfigureRowStoreStorage(%q): %v", targetMode, err)
+			}
+			if opts.ValueLog.ForcePointers || opts.ValueLog.PointerThreshold != 0 {
+				t.Fatalf("after switch to %q: ForcePointers=%v PointerThreshold=%d want (false, 0)",
+					targetMode, opts.ValueLog.ForcePointers, opts.ValueLog.PointerThreshold)
+			}
+		}
+	})
 }
 
 func dirFilesSizeBytes(t *testing.T, dir string) int64 {

@@ -48,6 +48,7 @@ func ConfigureRowStoreStorage(opts *backenddb.Options, mode RowStoreCompressionM
 	switch normalized {
 	case RowStoreCompressionDefaultLZ4:
 		opts.ValueLog.ForcePointers = false
+		opts.ValueLog.PointerThreshold = 0
 		opts.ValueLog.AllowOuterLeafZSTD = false
 		opts.ValueLog.Compression = backenddb.ValueLogCompressionBlock
 		opts.ValueLog.BlockCodec = backenddb.ValueLogBlockLZ4
@@ -57,6 +58,7 @@ func ConfigureRowStoreStorage(opts *backenddb.Options, mode RowStoreCompressionM
 	case RowStoreCompressionOuterLeafZSTD:
 		opts.IndexOuterLeavesInValueLog = true
 		opts.ValueLog.ForcePointers = false
+		opts.ValueLog.PointerThreshold = 0
 		opts.ValueLog.AllowOuterLeafZSTD = true
 		opts.ValueLog.Compression = backenddb.ValueLogCompressionBlock
 		opts.ValueLog.BlockCodec = backenddb.ValueLogBlockZSTD
@@ -66,6 +68,7 @@ func ConfigureRowStoreStorage(opts *backenddb.Options, mode RowStoreCompressionM
 	case RowStoreCompressionOuterLeafDictZSTD:
 		opts.IndexOuterLeavesInValueLog = true
 		opts.ValueLog.ForcePointers = false
+		opts.ValueLog.PointerThreshold = 0
 		opts.ValueLog.AllowOuterLeafZSTD = true
 		opts.ValueLog.Compression = backenddb.ValueLogCompressionDict
 		opts.ValueLog.BlockCodec = backenddb.ValueLogBlockZSTD

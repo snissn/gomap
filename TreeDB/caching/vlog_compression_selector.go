@@ -1611,7 +1611,7 @@ func (db *DB) storageFirstMediumValueLogAuto(unitPayloadBytes int) bool {
 }
 
 func (db *DB) preferLeafPageBlockCodec(l *lane, unitPayloadBytes int, configured valuelog.BlockCodec) (valuelog.BlockCodec, bool) {
-	if db == nil || l == nil || !db.indexOuterLeavesInValueLog || db.valueLogAllowOuterLeafZSTD || db.allowZSTDLeafLogForTest {
+	if db == nil || l == nil || !db.indexOuterLeavesInValueLog || db.allowZSTDLeafLogForTest || (db.valueLogAllowOuterLeafZSTD && configured == valuelog.BlockCodecZSTD) {
 		return configured, false
 	}
 	if !db.isLeafLogAppendLane(l) {
