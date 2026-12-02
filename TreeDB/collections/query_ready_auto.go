@@ -358,14 +358,7 @@ func (c *Collection) ensureQueryReadyColumnGeneration(ctx context.Context, opts 
 				return QueryReadyColumnGenerationFiles{}, ColumnStoreCacheIdentity{}, QueryReadyColumnPreparationStats{}, nil, fmt.Errorf("%w: query-ready auto preparation requires insert-only base parts when mutation count is zero", ErrColumnQueryPlanUnsupported)
 			}
 		}
-		prepared, stats, primaryBases, passTwoBound, err := prepareQueryReadyBaseAssetFromRefs(ctx, coordinator, view.ColumnAssetRootDir, key.Identity, refs, opts, preparationBudget)
-		if err != nil && passTwoBound && autoWorkers && opts.MaxWorkers > 1 {
-			retryOpts := opts
-			retryOpts.MaxWorkers = 1
-			if retryCoord, coordErr := newQueryReadyBuildCoordinator(c, queryReadyBuildLimits{MaxWorkers: 1, MaxInFlightBytes: retryOpts.MaxInFlightBytes}); coordErr == nil {
-				prepared, stats, primaryBases, _, err = prepareQueryReadyBaseAssetFromRefs(ctx, retryCoord, view.ColumnAssetRootDir, key.Identity, refs, retryOpts, retryOpts.MaxInFlightBytes)
-			}
-		}
+		prepared, stats, primaryBases, err := c.prepareQueryReadyBaseAssetFromRefsWithAutoRetry(ctx, coordinator, view.ColumnAssetRootDir, key.Identity, refs, opts, preparationBudget, autoWorkers)
 		if err != nil {
 			return QueryReadyColumnGenerationFiles{}, ColumnStoreCacheIdentity{}, QueryReadyColumnPreparationStats{}, nil, err
 		}
@@ -408,14 +401,7 @@ func (c *Collection) ensureQueryReadyColumnGeneration(ctx context.Context, opts 
 	}
 	baseGen := baseRefs[len(baseRefs)-1].Ref.Generation
 	baseIdentity := typedcolumn.QueryReadyBaseIdentity{Generation: baseGen, SchemaHash: key.Identity.SchemaHash}
-	preparedBase, stats, primaryBases, passTwoBound, err := prepareQueryReadyBaseAssetFromRefs(ctx, coordinator, view.ColumnAssetRootDir, baseIdentity, baseRefs, opts, preparationBudget)
-	if err != nil && passTwoBound && autoWorkers && opts.MaxWorkers > 1 {
-		retryOpts := opts
-		retryOpts.MaxWorkers = 1
-		if retryCoord, coordErr := newQueryReadyBuildCoordinator(c, queryReadyBuildLimits{MaxWorkers: 1, MaxInFlightBytes: retryOpts.MaxInFlightBytes}); coordErr == nil {
-			preparedBase, stats, primaryBases, _, err = prepareQueryReadyBaseAssetFromRefs(ctx, retryCoord, view.ColumnAssetRootDir, baseIdentity, baseRefs, retryOpts, retryOpts.MaxInFlightBytes)
-		}
-	}
+	preparedBase, stats, primaryBases, err := c.prepareQueryReadyBaseAssetFromRefsWithAutoRetry(ctx, coordinator, view.ColumnAssetRootDir, baseIdentity, baseRefs, opts, preparationBudget, autoWorkers)
 	if err != nil {
 		return QueryReadyColumnGenerationFiles{}, ColumnStoreCacheIdentity{}, QueryReadyColumnPreparationStats{}, nil, err
 	}

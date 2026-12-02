@@ -1117,7 +1117,7 @@ On row-primary collections with projected column sidecars across `json`,
 `min(runtime.GOMAXPROCS(0), 4)` workers when `options.MaxWorkers <= 0` and the
 effective `options.MaxInFlightBytes` is at least `256 MiB`, and keeps `1` worker
 below `256 MiB` so tight-budget callers preserve exact per-worker bounds. If an
-auto-selected parallel build hits a pass-2 per-part bound error, preparation
+auto-selected parallel build hits a per-worker bound error, preparation
 retries once with `MaxWorkers = 1` using the full in-flight budget. Explicit
 `options.MaxWorkers > 0` values do not auto-retry.
 
