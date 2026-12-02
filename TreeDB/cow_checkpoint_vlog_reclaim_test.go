@@ -61,6 +61,12 @@ func TestPrivateCOWCheckpointReclaimsDeadValueLogSegmentsAndPreservesReopen(t *t
 			if err != nil {
 				t.Fatalf("Open: %v", err)
 			}
+			activeDB := db
+			t.Cleanup(func() {
+				if activeDB != nil {
+					_ = activeDB.Close()
+				}
+			})
 
 			const numKeys = 128
 			const valSize = 4096
@@ -127,6 +133,7 @@ func TestPrivateCOWCheckpointReclaimsDeadValueLogSegmentsAndPreservesReopen(t *t
 				}
 			}
 
+			activeDB = nil
 			if err := db.Close(); err != nil {
 				t.Fatalf("Close: %v", err)
 			}
@@ -136,9 +143,13 @@ func TestPrivateCOWCheckpointReclaimsDeadValueLogSegmentsAndPreservesReopen(t *t
 			if err != nil {
 				t.Fatalf("Reopen: %v", err)
 			}
+			activeDB = reopened
 			defer func() {
-				if err := reopened.Close(); err != nil {
-					t.Errorf("Close reopened: %v", err)
+				if activeDB != nil {
+					activeDB = nil
+					if err := reopened.Close(); err != nil {
+						t.Errorf("Close reopened: %v", err)
+					}
 				}
 			}()
 			for i := 0; i < numKeys; i++ {
@@ -170,6 +181,12 @@ func TestPrivateCOWCheckpointConcurrentWritersPreserveValueLogPointers(t *testin
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
+	activeDB := db
+	t.Cleanup(func() {
+		if activeDB != nil {
+			_ = activeDB.Close()
+		}
+	})
 
 	const numKeys = 128
 	const valSize = 2048
@@ -267,6 +284,7 @@ func TestPrivateCOWCheckpointConcurrentWritersPreserveValueLogPointers(t *testin
 			t.Fatalf("Get mismatch before close i=%d", i)
 		}
 	}
+	activeDB = nil
 	if err := db.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
@@ -275,7 +293,7 @@ func TestPrivateCOWCheckpointConcurrentWritersPreserveValueLogPointers(t *testin
 	if err != nil {
 		t.Fatalf("Reopen: %v", err)
 	}
-	defer reopened.Close()
+	activeDB = reopened
 	for i := 0; i < numKeys; i++ {
 		var k [8]byte
 		binary.BigEndian.PutUint64(k[:], uint64(i))
@@ -303,6 +321,12 @@ func TestPrivateCOWCheckpointPinnedSnapshotDefersValueLogUnlink(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
+	activeDB := db
+	t.Cleanup(func() {
+		if activeDB != nil {
+			_ = activeDB.Close()
+		}
+	})
 
 	const numKeys = 64
 	const valSize = 4096
@@ -363,6 +387,7 @@ func TestPrivateCOWCheckpointPinnedSnapshotDefersValueLogUnlink(t *testing.T) {
 	if err := db.Checkpoint(); err != nil {
 		t.Fatalf("Checkpoint after snap close: %v", err)
 	}
+	activeDB = nil
 	if err := db.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
@@ -371,7 +396,7 @@ func TestPrivateCOWCheckpointPinnedSnapshotDefersValueLogUnlink(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Reopen: %v", err)
 	}
-	defer reopened.Close()
+	activeDB = reopened
 	for i := 0; i < numKeys; i++ {
 		var k [8]byte
 		binary.BigEndian.PutUint64(k[:], uint64(i))
@@ -398,7 +423,12 @@ func TestPrivateCOWCheckpointNoWALUnlinksRewrittenSegmentsImmediately(t *testing
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer db.Close()
+	activeDB := db
+	t.Cleanup(func() {
+		if activeDB != nil {
+			_ = activeDB.Close()
+		}
+	})
 
 	const numKeys = 2000
 	const valSize = 4096
@@ -452,6 +482,7 @@ func TestPrivateCOWCheckpointNoWALUnlinksRewrittenSegmentsImmediately(t *testing
 		t.Fatalf("expected rewritten value_vlog segments to be unlinked before Close(); got %d bytes across %d files", totalBytes, len(entries))
 	}
 
+	activeDB = nil
 	if err := db.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
@@ -459,7 +490,7 @@ func TestPrivateCOWCheckpointNoWALUnlinksRewrittenSegmentsImmediately(t *testing
 	if err != nil {
 		t.Fatalf("Reopen: %v", err)
 	}
-	defer reopened.Close()
+	activeDB = reopened
 	for i := 0; i < numKeys; i++ {
 		var k [8]byte
 		binary.BigEndian.PutUint64(k[:], uint64(i))

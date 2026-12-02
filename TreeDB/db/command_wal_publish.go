@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"time"
 
 	batchpkg "github.com/snissn/gomap/TreeDB/batch"
 	"github.com/snissn/gomap/TreeDB/internal/adaptive"
@@ -1203,7 +1204,7 @@ func removeCoveredCommandWALSegmentsWithRegistry(decisions []commandWALSegmentCl
 			}
 			return decisions, errors.Join(ErrRecoveryRequired, revalidateErr)
 		}
-		removeErr := os.Remove(decision.Path)
+		removeErr := removeCommandWALSegmentWithRetry(decision.Path)
 		if removeErr != nil && !os.IsNotExist(removeErr) {
 			decision.Error = removeErr.Error()
 			for i := leaseIndex; i < len(leases); i++ {
@@ -1251,6 +1252,51 @@ func closeCommandWALCleanupDecisions(decisions []commandWALSegmentCleanupDecisio
 		if decisions[i].file != nil {
 			err = errors.Join(err, decisions[i].file.Close())
 			decisions[i].file = nil
+		}
+	}
+	return err
+}
+
+var commandWALSegmentRemoveFn = os.Remove
+
+const (
+	commandWALSegmentRemoveWindowsAttempts = 40
+	commandWALSegmentRemoveWindowsBackoff  = 25 * time.Millisecond
+)
+
+func removeCommandWALSegmentWithRetry(path string) error {
+	return removeCommandWALSegmentWithRetryPolicy(
+		path,
+		runtime.GOOS == "windows",
+		commandWALSegmentRemoveWindowsAttempts,
+		commandWALSegmentRemoveWindowsBackoff,
+		commandWALSegmentRemoveFn,
+		time.Sleep,
+	)
+}
+
+func removeCommandWALSegmentWithRetryPolicy(
+	path string,
+	retryTransient bool,
+	maxAttempts int,
+	backoff time.Duration,
+	removeFn func(string) error,
+	sleepFn func(time.Duration),
+) error {
+	if removeFn == nil {
+		removeFn = os.Remove
+	}
+	if !retryTransient || maxAttempts <= 1 {
+		return removeFn(path)
+	}
+	var err error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		err = removeFn(path)
+		if err == nil || os.IsNotExist(err) {
+			return err
+		}
+		if attempt+1 < maxAttempts && sleepFn != nil && backoff > 0 {
+			sleepFn(backoff)
 		}
 	}
 	return err
