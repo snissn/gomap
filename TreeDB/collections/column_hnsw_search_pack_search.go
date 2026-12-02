@@ -238,7 +238,13 @@ func (v *columnHNSWSearchPackPreparedView) searchCosineWithContextFast(ctx conte
 		return nil, stats, fmt.Errorf("collections: hnsw_search_pack_v1 search scratch prepare: %w", err)
 	}
 	scratch.tombstonedOrdinals = opts.TombstonedOrdinals
-	defer func() { scratch.tombstonedOrdinals = nil }()
+	scratch.tombstonedDocIDs = opts.TombstonedDocIDs
+	scratch.tombstoneDocIDFn = v.documentIDForOrdinal
+	defer func() {
+		scratch.tombstonedOrdinals = nil
+		scratch.tombstonedDocIDs = nil
+		scratch.tombstoneDocIDFn = nil
+	}()
 	if err := ctx.Err(); err != nil {
 		return nil, stats, err
 	}
@@ -595,7 +601,13 @@ func (v *columnHNSWSearchPackPreparedView) searchCosineWithContextTrace(ctx cont
 		return nil, stats, fmt.Errorf("collections: hnsw_search_pack_v1 search scratch prepare: %w", err)
 	}
 	scratch.tombstonedOrdinals = opts.TombstonedOrdinals
-	defer func() { scratch.tombstonedOrdinals = nil }()
+	scratch.tombstonedDocIDs = opts.TombstonedDocIDs
+	scratch.tombstoneDocIDFn = v.documentIDForOrdinal
+	defer func() {
+		scratch.tombstonedOrdinals = nil
+		scratch.tombstonedDocIDs = nil
+		scratch.tombstoneDocIDFn = nil
+	}()
 	if err := ctx.Err(); err != nil {
 		return nil, stats, err
 	}

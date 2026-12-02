@@ -201,6 +201,7 @@ type onlineVectorIndexSnapshot struct {
 	baseRowCount        int
 	tombstones          []uint64
 	tombstoneCount      int
+	tombstonedDocIDs    map[string]struct{}
 	delta               *onlineVectorDeltaBuffer
 	hydrated            bool
 	overflowed          bool
@@ -223,12 +224,54 @@ func (s *onlineVectorIndexSnapshot) TombstoneBitset() []uint64 {
 	return s.tombstones
 }
 
-// TombstoneCount returns the number of tombstoned base graph ordinals.
+// IsDocIDTombstoned reports whether a document ID was mutated or deleted after
+// base hydration (checked without retaining a full-dataset docID->ordinal map).
+func (s *onlineVectorIndexSnapshot) IsDocIDTombstoned(docID []byte) bool {
+	if s == nil || len(s.tombstonedDocIDs) == 0 {
+		return false
+	}
+	_, ok := s.tombstonedDocIDs[string(docID)]
+	return ok
+}
+
+// TombstonedDocIDs returns the immutable bounded set of post-hydration
+// tombstoned document IDs (or nil).
+func (s *onlineVectorIndexSnapshot) TombstonedDocIDs() map[string]struct{} {
+	if s == nil || len(s.tombstonedDocIDs) == 0 {
+		return nil
+	}
+	return s.tombstonedDocIDs
+}
+
+// baseExcludedDocIDs returns a bounded set of document IDs that must be
+// skipped on base HNSW top-K admission (post-hydration deletes + live delta
+// replacements). Bounded by <= 2*maxDeltaVectors.
+func (s *onlineVectorIndexSnapshot) baseExcludedDocIDs() map[string]struct{} {
+	if s == nil {
+		return nil
+	}
+	deltaLive := s.DeltaLiveCount()
+	if deltaLive == 0 {
+		return s.tombstonedDocIDs
+	}
+	out := make(map[string]struct{}, len(s.tombstonedDocIDs)+deltaLive)
+	for k := range s.tombstonedDocIDs {
+		out[k] = struct{}{}
+	}
+	for slot := 0; slot < s.delta.count; slot++ {
+		if !onlineBitsetContains(s.delta.slotDead, slot) {
+			out[string(s.delta.docIDs[slot])] = struct{}{}
+		}
+	}
+	return out
+}
+
+// TombstoneCount returns the number of tombstoned base graph entries.
 func (s *onlineVectorIndexSnapshot) TombstoneCount() int {
 	if s == nil {
 		return 0
 	}
-	return s.tombstoneCount
+	return s.tombstoneCount + len(s.tombstonedDocIDs)
 }
 
 // TombstoneRatio returns the fraction of base graph ordinals tombstoned.
@@ -236,7 +279,7 @@ func (s *onlineVectorIndexSnapshot) TombstoneRatio() float64 {
 	if s == nil || s.baseRowCount <= 0 {
 		return 0
 	}
-	return float64(s.tombstoneCount) / float64(s.baseRowCount)
+	return float64(s.TombstoneCount()) / float64(s.baseRowCount)
 }
 
 // DeltaLiveCount returns the number of live vectors in the online delta buffer.
@@ -247,13 +290,13 @@ func (s *onlineVectorIndexSnapshot) DeltaLiveCount() int {
 	return s.delta.LiveCount()
 }
 
-// HasOnlineOverlay reports whether the snapshot has any base tombstones or live
-// delta vectors that must be applied on top of the base graph.
+// HasOnlineOverlay reports whether the snapshot has any base tombstones, live
+// delta vectors, or overflow state that must be handled on top of the base graph.
 func (s *onlineVectorIndexSnapshot) HasOnlineOverlay() bool {
 	if s == nil {
 		return false
 	}
-	return s.tombstoneCount > 0 || (s.delta != nil && s.delta.liveCount > 0)
+	return s.tombstoneCount > 0 || len(s.tombstonedDocIDs) > 0 || (s.delta != nil && s.delta.liveCount > 0) || s.overflowed
 }
 
 // ScoreDeltaFiltered scores live online delta vectors with an optional
@@ -274,9 +317,9 @@ type onlineVectorIndexState struct {
 	maxDeltaVectors     int
 	baseGraphGeneration uint64
 	baseRowCount        int
-	baseDocIDToOrdinal  map[string]int
 	tombstones          []uint64
 	tombstoneCount      int
+	tombstonedDocIDs    map[string]struct{}
 
 	// Append-only contiguous arena; existing published snapshots only read
 	// [:oldCount*dims], so appending at arenaCount is race-free.
@@ -374,6 +417,28 @@ func (s *onlineVectorIndexState) clearDeltaArenaLocked() {
 	s.docIDToSlot = make(map[string]int)
 }
 
+func (s *onlineVectorIndexState) addTombstonedDocIDLocked(key string) bool {
+	if s.baseRowCount <= 0 {
+		return false
+	}
+	if _, exists := s.tombstonedDocIDs[key]; exists {
+		return false
+	}
+	if s.maxDeltaVectors > 0 && len(s.tombstonedDocIDs) >= s.maxDeltaVectors {
+		s.overflowed = true
+		s.tombstonedDocIDs = nil
+		s.clearDeltaArenaLocked()
+		return true
+	}
+	cloned := make(map[string]struct{}, len(s.tombstonedDocIDs)+1)
+	for k := range s.tombstonedDocIDs {
+		cloned[k] = struct{}{}
+	}
+	cloned[key] = struct{}{}
+	s.tombstonedDocIDs = cloned
+	return true
+}
+
 func (s *onlineVectorIndexState) upsertLocked(docID []byte, vector []float32, enforceBound bool) bool {
 	dims := s.def.Dimensions
 	if dims <= 0 || len(vector) != dims {
@@ -402,20 +467,14 @@ func (s *onlineVectorIndexState) upsertLocked(docID []byte, vector []float32, en
 	key := string(docID)
 	_, alreadyInDelta := s.docIDToSlot[key]
 	if enforceBound && s.maxDeltaVectors > 0 && !alreadyInDelta && s.arenaLive >= s.maxDeltaVectors {
-		// Strictly enforce bounded Go-heap delta without physical typed-column
-		// assets: drop heap vectors and fail closed rather than growing unbounded.
 		s.overflowed = true
+		s.tombstonedDocIDs = nil
 		s.clearDeltaArenaLocked()
 		return true
 	}
 
-	if baseOrd, ok := s.baseDocIDToOrdinal[key]; ok {
-		var changed bool
-		s.tombstones, changed = onlineBitsetCloneAndSet(s.tombstones, baseOrd)
-		if changed {
-			s.tombstoneCount++
-		}
-	}
+	// Live delta entries are checked alongside tombstonedDocIDs during base
+	// HNSW traversal, so upserts do not need to inflate tombstonedDocIDs.
 	if oldSlot, ok := s.docIDToSlot[key]; ok {
 		var changed bool
 		s.arenaSlotDead, changed = onlineBitsetCloneAndSet(s.arenaSlotDead, oldSlot)
@@ -439,12 +498,12 @@ func (s *onlineVectorIndexState) upsertLocked(docID []byte, vector []float32, en
 func (s *onlineVectorIndexState) deleteLocked(docID []byte) bool {
 	key := string(docID)
 	mutated := false
-	if baseOrd, ok := s.baseDocIDToOrdinal[key]; ok {
-		var changed bool
-		s.tombstones, changed = onlineBitsetCloneAndSet(s.tombstones, baseOrd)
-		if changed {
-			s.tombstoneCount++
+	if s.baseRowCount > 0 {
+		if s.addTombstonedDocIDLocked(key) {
 			mutated = true
+		}
+		if s.overflowed {
+			return true
 		}
 	}
 	if oldSlot, ok := s.docIDToSlot[key]; ok {
@@ -533,6 +592,7 @@ func (s *onlineVectorIndexState) publishLocked() *onlineVectorIndexSnapshot {
 		baseRowCount:        s.baseRowCount,
 		tombstones:          s.tombstones,
 		tombstoneCount:      s.tombstoneCount,
+		tombstonedDocIDs:    s.tombstonedDocIDs,
 		delta:               delta,
 		hydrated:            s.hydrated,
 		overflowed:          s.overflowed,
@@ -542,13 +602,17 @@ func (s *onlineVectorIndexState) publishLocked() *onlineVectorIndexSnapshot {
 }
 
 func (s *onlineVectorIndexState) shouldAutoCompactLocked() bool {
+	if s.overflowed {
+		return true
+	}
 	if !s.hydrated {
 		return false
 	}
 	if s.maxDeltaVectors > 0 && s.arenaLive >= s.maxDeltaVectors {
 		return true
 	}
-	if s.baseRowCount > 0 && float64(s.tombstoneCount)/float64(s.baseRowCount) >= DefaultOnlineVectorTombstoneRatio {
+	totalTombstones := s.tombstoneCount + len(s.tombstonedDocIDs)
+	if s.baseRowCount > 0 && float64(totalTombstones)/float64(s.baseRowCount) >= DefaultOnlineVectorTombstoneRatio {
 		return true
 	}
 	return false
@@ -754,7 +818,7 @@ func (c *Collection) recordOnlineVectorUpsert(docID, document []byte) {
 			continue
 		}
 		vec, ok, vecErr := extractOnlineDeltaVector(format, document, fieldPath)
-		enforceBound := !c.hasColumnGraphAssetSupport()
+		const enforceBound = true
 		st.mu.Lock()
 		st.mutationEpoch++
 		if !st.hydrated {
@@ -797,7 +861,7 @@ func (c *Collection) recordOnlineVectorUpserts(docIDs, documents [][]byte) {
 		if err != nil {
 			continue
 		}
-		enforceBound := !c.hasColumnGraphAssetSupport()
+		const enforceBound = true
 		st.mu.Lock()
 		st.mutationEpoch++
 		if !st.hydrated {
@@ -1069,7 +1133,7 @@ func (c *Collection) rehydrateOnlineVectorIndexStateAtSnapshot(st *onlineVectorI
 		return nil, err
 	}
 	maxDelta := onlineVectorDeltaMaxVectorsForDef(def)
-	enforceBound := !c.hasColumnGraphAssetSupport()
+	const enforceBound = true
 	const maxHydrationRetries = 8
 
 	var curSnap *backenddb.Snapshot
@@ -1109,21 +1173,39 @@ func (c *Collection) rehydrateOnlineVectorIndexStateAtSnapshot(st *onlineVectorI
 
 		var baseGen uint64
 		var baseRowCount int
-		var baseDocIDToOrdinal map[string]int
 		var basePack *columnHNSWSearchPackPreparedView
+		// Temporary hash-to-ordinal index pointing into mmap-backed basePack bytes
+		// (zero Go strings, garbage-collected when hydration returns - never
+		// retained on onlineVectorIndexState or onlineVectorIndexSnapshot).
+		var baseHashToOrdinals map[uint64][]uint32
 
 		if status.Loaded || status.Reason == VectorIndexReasonColumnGraphUnsupportedVisibility {
 			if pack, gen, ok := c.openOnlineBaseHNSWSearchPackAtSnapshot(def, curSnap); ok {
 				basePack = pack
 				baseGen = gen
 				baseRowCount = pack.Header.Rows
-				baseDocIDToOrdinal = make(map[string]int, baseRowCount)
-				for ord := 0; ord < baseRowCount; ord++ {
-					if id, ok := pack.documentIDForOrdinal(ord); ok {
-						baseDocIDToOrdinal[string(id)] = ord
+				if baseRowCount > 0 {
+					baseHashToOrdinals = make(map[uint64][]uint32, baseRowCount)
+					for ord := 0; ord < baseRowCount; ord++ {
+						if id, ok := pack.documentIDForOrdinal(ord); ok {
+							h := onlineDocIDHash64(id)
+							baseHashToOrdinals[h] = append(baseHashToOrdinals[h], uint32(ord))
+						}
 					}
 				}
 			}
+		}
+
+		lookupBaseOrdinal := func(id []byte) (int, bool) {
+			if basePack == nil || len(baseHashToOrdinals) == 0 {
+				return -1, false
+			}
+			for _, ord := range baseHashToOrdinals[onlineDocIDHash64(id)] {
+				if baseID, ok := basePack.documentIDForOrdinal(int(ord)); ok && bytes.Equal(baseID, id) {
+					return int(ord), true
+				}
+			}
+			return -1, false
 		}
 
 		materializer, err := c.NewStoredDocumentJSONMaterializer()
@@ -1139,7 +1221,7 @@ func (c *Collection) rehydrateOnlineVectorIndexStateAtSnapshot(st *onlineVectorI
 			vec []float32
 		}
 		var deltaEntries []deltaEntry
-		seenBase := make([]bool, baseRowCount)
+		seenBase := make([]uint64, (baseRowCount+63)/64)
 		var tombstones []uint64
 		tombstoneCount := 0
 		overflowed := false
@@ -1156,8 +1238,8 @@ func (c *Collection) rehydrateOnlineVectorIndexStateAtSnapshot(st *onlineVectorI
 			} else {
 				ok = false
 			}
-			if baseOrd, inBase := baseDocIDToOrdinal[string(record.ID)]; inBase {
-				seenBase[baseOrd] = true
+			if baseOrd, inBase := lookupBaseOrdinal(record.ID); inBase {
+				seenBase[baseOrd>>6] |= uint64(1) << (uint(baseOrd) & 63)
 				if !ok {
 					var changed bool
 					tombstones, changed = onlineBitsetCloneAndSet(tombstones, baseOrd)
@@ -1202,12 +1284,13 @@ func (c *Collection) rehydrateOnlineVectorIndexStateAtSnapshot(st *onlineVectorI
 		if basePack != nil {
 			_ = basePack.Close()
 		}
+		baseHashToOrdinals = nil
 		if scanErr != nil {
 			return nil, scanErr
 		}
 		if !overflowed {
 			for ord := 0; ord < baseRowCount; ord++ {
-				if !seenBase[ord] {
+				if !onlineBitsetContains(seenBase, ord) {
 					var changed bool
 					tombstones, changed = onlineBitsetCloneAndSet(tombstones, ord)
 					if changed {
@@ -1227,23 +1310,43 @@ func (c *Collection) rehydrateOnlineVectorIndexStateAtSnapshot(st *onlineVectorI
 		st.maxDeltaVectors = maxDelta
 		st.baseGraphGeneration = baseGen
 		st.baseRowCount = baseRowCount
-		st.baseDocIDToOrdinal = baseDocIDToOrdinal
 		st.tombstones = tombstones
 		st.tombstoneCount = tombstoneCount
+		st.tombstonedDocIDs = nil
 		st.overflowed = overflowed
 		st.clearDeltaArenaLocked()
 		if !overflowed {
 			st.docIDToSlot = make(map[string]int, len(deltaEntries))
 			for _, entry := range deltaEntries {
+				savedBaseRows := st.baseRowCount
+				st.baseRowCount = 0
 				st.upsertLocked(entry.id, entry.vec, enforceBound)
+				st.baseRowCount = savedBaseRows
 			}
 		}
 		st.hydrated = !raced
 		out := st.publishLocked()
+		shouldCompact := overflowed && c.hasColumnGraphAssetSupport()
 		st.mu.Unlock()
+		if shouldCompact {
+			c.maybeTriggerAutoCompaction(c.getOnlineVectorCollectionState(), st)
+		}
 		return out, nil
 	}
 	return st.snapshot.Load(), nil
+}
+
+func onlineDocIDHash64(b []byte) uint64 {
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	h := uint64(offset64)
+	for _, c := range b {
+		h ^= uint64(c)
+		h *= prime64
+	}
+	return h
 }
 
 func compareOnlineVectorResults(left, right VectorIndexSearchResult) int {
@@ -1426,7 +1529,7 @@ func (c *Collection) recordOnlineVectorUpsertIDs(documentIDs [][]byte) {
 		st        *onlineVectorIndexState
 		fieldPath []string
 	}
-	enforceBound := !c.hasColumnGraphAssetSupport()
+	const enforceBound = true
 	var active []activeIndex
 	for _, def := range defs {
 		if def.Strategy != "" && def.Strategy != VectorIndexStrategyColumnGraph {
@@ -1515,8 +1618,9 @@ func (c *Collection) recordOnlineVectorUpsertIDs(documentIDs [][]byte) {
 }
 
 // searchVectorIndexOnlineHybrid traverses the persisted base hnsw_search_pack
-// with tombstone skipping (preserving graph connectivity by expanding tombstoned
-// neighbors) and merges live online delta vectors into a deterministic top-K.
+// pinned to onlineSnap.baseGraphGeneration with tombstone skipping (preserving
+// graph connectivity by expanding tombstoned neighbors) and merges live online
+// delta vectors into a deterministic top-K.
 func (c *Collection) searchVectorIndexOnlineHybrid(opts VectorIndexSearchOptions, onlineSnap *onlineVectorIndexSnapshot) (VectorIndexSearchResponse, error) {
 	if err := validateVectorIndexSearchRequest(opts.TopK, opts.EfSearch); err != nil {
 		return VectorIndexSearchResponse{}, err
@@ -1533,113 +1637,149 @@ func (c *Collection) searchVectorIndexOnlineHybrid(opts VectorIndexSearchOptions
 		return VectorIndexSearchResponse{}, err
 	}
 
-	efSearch := opts.EfSearch
-	if efSearch == 0 {
-		efSearch = onlineSnap.def.EfSearch
-	}
-	if efSearch < opts.TopK {
-		efSearch = opts.TopK
-	}
-	if onlineSnap.tombstoneCount > 0 && onlineSnap.baseRowCount > 0 {
-		liveRatio := float64(onlineSnap.baseRowCount-onlineSnap.tombstoneCount) / float64(onlineSnap.baseRowCount)
-		if liveRatio > 0 && liveRatio < 1 {
-			boosted := int(math.Ceil(float64(efSearch) / liveRatio))
-			if boosted > efSearch {
-				efSearch = min(boosted, onlineSnap.baseRowCount)
+	const maxGenRetries = 4
+	for attempt := 0; attempt < maxGenRetries; attempt++ {
+		if onlineSnap == nil {
+			return c.searchVectorIndexOneShot(opts)
+		}
+		if onlineSnap.overflowed {
+			return VectorIndexSearchResponse{
+				IndexName: onlineSnap.def.Name,
+				Strategy:  onlineSnap.def.Strategy,
+				Status: VectorIndexStatus{
+					Name:          onlineSnap.def.Name,
+					Strategy:      onlineSnap.def.Strategy,
+					State:         VectorIndexStateColumnGraphRebuildNeeded,
+					Reason:        VectorIndexReasonColumnGraphRebuildNeeded,
+					RebuildNeeded: true,
+				},
+			}, fmt.Errorf("%w: online vector delta for %q exceeded OnlineDeltaMaxVectors=%d; compact or rebuild index", ErrVectorIndexSearchUnavailable, onlineSnap.def.Name, onlineVectorDeltaMaxVectorsForDef(onlineSnap.def))
+		}
+		if onlineSnap.baseGraphGeneration == 0 {
+			return c.searchVectorIndexOnlineDeltaOnly(opts, onlineSnap)
+		}
+
+		efSearch := opts.EfSearch
+		if efSearch == 0 {
+			efSearch = onlineSnap.def.EfSearch
+		}
+		if efSearch < opts.TopK {
+			efSearch = opts.TopK
+		}
+		totalTombstones := onlineSnap.TombstoneCount()
+		if totalTombstones > 0 && onlineSnap.baseRowCount > 0 {
+			liveCount := onlineSnap.baseRowCount - totalTombstones
+			if liveCount > 0 && liveCount < onlineSnap.baseRowCount {
+				liveRatio := float64(liveCount) / float64(onlineSnap.baseRowCount)
+				boosted := int(math.Ceil(float64(efSearch) / liveRatio))
+				if boosted > efSearch {
+					efSearch = min(boosted, onlineSnap.baseRowCount)
+				}
 			}
 		}
-	}
 
-	baseResp := VectorIndexSearchResponse{
-		IndexName: onlineSnap.def.Name,
-		Strategy:  onlineSnap.def.Strategy,
-		Path:      VectorIndexSearchPathOnlineHybridHNSW,
-		Status: VectorIndexStatus{
-			Name:     onlineSnap.def.Name,
-			Strategy: onlineSnap.def.Strategy,
-			State:    VectorIndexStateColumnGraphLoaded,
-			Loaded:   true,
-		},
-	}
-
-	if onlineSnap.overflowed {
-		return VectorIndexSearchResponse{
+		baseResp := VectorIndexSearchResponse{
 			IndexName: onlineSnap.def.Name,
 			Strategy:  onlineSnap.def.Strategy,
+			Path:      VectorIndexSearchPathOnlineHybridHNSW,
 			Status: VectorIndexStatus{
-				Name:          onlineSnap.def.Name,
-				Strategy:      onlineSnap.def.Strategy,
-				State:         VectorIndexStateColumnGraphUnavailable,
-				Reason:        VectorIndexReasonPhysicalColumnAssetSupportMissing,
-				RebuildNeeded: true,
+				Name:     onlineSnap.def.Name,
+				Strategy: onlineSnap.def.Strategy,
+				State:    VectorIndexStateColumnGraphLoaded,
+				Loaded:   true,
 			},
-		}, fmt.Errorf("%w: online vector delta for %q exceeded OnlineDeltaMaxVectors=%d without physical typed-column asset support", ErrVectorIndexSearchUnavailable, onlineSnap.def.Name, onlineVectorDeltaMaxVectorsForDef(onlineSnap.def))
-	}
+		}
 
-	var baseResults []VectorIndexSearchResult
-	usedBasePack := false
-	if onlineSnap.baseGraphGeneration != 0 && onlineSnap.baseRowCount > onlineSnap.tombstoneCount {
-		snap := c.db.AcquireSnapshot()
-		if snap == nil {
-			return baseResp, backenddb.ErrClosed
-		}
-		pack, _, ok := c.openOnlineBaseHNSWSearchPackAtSnapshot(onlineSnap.def, snap)
-		_ = snap.Close()
-		if !ok || pack == nil {
-			baseResp.Path = ""
-			baseResp.Status = VectorIndexStatus{
-				Name:          onlineSnap.def.Name,
-				Strategy:      onlineSnap.def.Strategy,
-				State:         VectorIndexStateColumnGraphRebuildNeeded,
-				Reason:        VectorIndexReasonColumnGraphAssetMismatch,
-				Loaded:        false,
-				RebuildNeeded: true,
+		var baseResults []VectorIndexSearchResult
+		usedBasePack := false
+		if onlineSnap.baseRowCount > onlineSnap.tombstoneCount {
+			snap := c.db.AcquireSnapshot()
+			if snap == nil {
+				return baseResp, backenddb.ErrClosed
 			}
-			return baseResp, fmt.Errorf("%w: online_hybrid_hnsw base hnsw_search_pack unavailable for %q", ErrVectorIndexSearchUnavailable, onlineSnap.def.Name)
+			pack, openedGen, ok := c.openOnlineBaseHNSWSearchPackAtSnapshot(onlineSnap.def, snap)
+			_ = snap.Close()
+			if !ok || pack == nil {
+				baseResp.Path = ""
+				baseResp.Status = VectorIndexStatus{
+					Name:          onlineSnap.def.Name,
+					Strategy:      onlineSnap.def.Strategy,
+					State:         VectorIndexStateColumnGraphRebuildNeeded,
+					Reason:        VectorIndexReasonColumnGraphAssetMismatch,
+					Loaded:        false,
+					RebuildNeeded: true,
+				}
+				return baseResp, fmt.Errorf("%w: online_hybrid_hnsw base hnsw_search_pack unavailable for %q", ErrVectorIndexSearchUnavailable, onlineSnap.def.Name)
+			}
+			if openedGen != onlineSnap.baseGraphGeneration {
+				_ = pack.Close()
+				refreshed, refreshedStatus, rErr := c.onlineVectorSnapshot(opts.IndexName)
+				if rErr != nil {
+					return VectorIndexSearchResponse{
+						IndexName: opts.IndexName,
+						Strategy:  refreshedStatus.Strategy,
+						Status:    refreshedStatus,
+					}, rErr
+				}
+				onlineSnap = refreshed
+				continue
+			}
+			var scratch columnVectorGraphNativeSearchScratch
+			rawBase, searchStats, searchErr := pack.searchCosineWithContext(context.Background(), opts.Query, columnVectorGraphNativeSearchOptions{
+				TopK:                      opts.TopK,
+				EfSearch:                  efSearch,
+				ScoreBatchMode:            opts.scoreBatchMode,
+				StatsMode:                 statsMode,
+				QueryMode:                 queryMode,
+				QuantizedIndexName:        opts.QuantizedIndexName,
+				QuantizedRerankCandidates: opts.QuantizedRerankCandidates,
+				TombstonedOrdinals:        onlineSnap.TombstoneBitset(),
+				TombstonedDocIDs:          onlineSnap.baseExcludedDocIDs(),
+			}, &scratch)
+			baseResp.Stats = vectorIndexSearchStatsFromInternal(searchStats, columnPhysicalRowReaderStats{})
+			if searchErr != nil {
+				_ = pack.Close()
+				return baseResp, searchErr
+			}
+			usedBasePack = true
+			if len(rawBase) > 0 {
+				baseResults, err = copyVectorIndexSearchResultsToOwned(rawBase)
+				if err != nil {
+					_ = pack.Close()
+					return baseResp, err
+				}
+			}
+			_ = pack.Close()
 		}
-		defer func() { _ = pack.Close() }()
-		var scratch columnVectorGraphNativeSearchScratch
-		rawBase, searchStats, searchErr := pack.searchCosineWithContext(context.Background(), opts.Query, columnVectorGraphNativeSearchOptions{
-			TopK:                      opts.TopK,
-			EfSearch:                  efSearch,
-			ScoreBatchMode:            opts.scoreBatchMode,
-			StatsMode:                 statsMode,
-			QueryMode:                 queryMode,
-			QuantizedIndexName:        opts.QuantizedIndexName,
-			QuantizedRerankCandidates: opts.QuantizedRerankCandidates,
-			TombstonedOrdinals:        onlineSnap.TombstoneBitset(),
-		}, &scratch)
-		baseResp.Stats = vectorIndexSearchStatsFromInternal(searchStats, columnPhysicalRowReaderStats{})
-		if searchErr != nil {
-			return baseResp, searchErr
+		if usedBasePack || onlineSnap.baseGraphGeneration != 0 {
+			baseResp.Stats.SearchRouteHNSWSearchPack = 1
+			baseResp.Stats.HNSWSearchPackActive = 1
 		}
-		usedBasePack = true
-		if len(rawBase) > 0 {
-			baseResults, err = copyVectorIndexSearchResultsToOwned(rawBase)
-			if err != nil {
+
+		deltaResults, err := onlineSnap.ScoreDeltaFiltered(opts.Query, opts.TopK, nil)
+		if err != nil {
+			return baseResp, err
+		}
+		merged := mergeOnlineVectorSearchResults(baseResults, deltaResults, opts.TopK)
+		baseResp.Results = merged
+		baseResp.Stats.Candidates += uint64(onlineSnap.DeltaLiveCount())
+		baseResp.Stats.ColumnGraphDeltaScored = uint64(onlineSnap.DeltaLiveCount())
+		if opts.IncludeDocuments && len(baseResp.Results) > 0 {
+			if err := c.populateOnlineVectorResultDocuments(baseResp.Results, opts.DocumentFetchOptions, &baseResp.Stats); err != nil {
 				return baseResp, err
 			}
 		}
+		return baseResp, nil
 	}
-	if usedBasePack || onlineSnap.baseGraphGeneration != 0 {
-		baseResp.Stats.SearchRouteHNSWSearchPack = 1
-		baseResp.Stats.HNSWSearchPackActive = 1
-	}
-
-	deltaResults, err := onlineSnap.ScoreDeltaFiltered(opts.Query, opts.TopK, nil)
-	if err != nil {
-		return baseResp, err
-	}
-	merged := mergeOnlineVectorSearchResults(baseResults, deltaResults, opts.TopK)
-	baseResp.Results = merged
-	baseResp.Stats.Candidates += uint64(onlineSnap.DeltaLiveCount())
-	baseResp.Stats.ColumnGraphDeltaScored = uint64(onlineSnap.DeltaLiveCount())
-	if opts.IncludeDocuments && len(baseResp.Results) > 0 {
-		if err := c.populateOnlineVectorResultDocuments(baseResp.Results, opts.DocumentFetchOptions, &baseResp.Stats); err != nil {
-			return baseResp, err
-		}
-	}
-	return baseResp, nil
+	return VectorIndexSearchResponse{
+		IndexName: opts.IndexName,
+		Status: VectorIndexStatus{
+			Name:          opts.IndexName,
+			State:         VectorIndexStateColumnGraphRebuildNeeded,
+			Reason:        VectorIndexReasonColumnGraphAssetMismatch,
+			RebuildNeeded: true,
+		},
+	}, fmt.Errorf("%w: online_hybrid_hnsw base generation changed concurrently for %q", ErrVectorIndexSearchUnavailable, opts.IndexName)
 }
 
 func copyOnlineVectorResultsToBuffer(results []VectorIndexSearchResult, buffer *VectorIndexSearchBuffer) []VectorIndexSearchResult {

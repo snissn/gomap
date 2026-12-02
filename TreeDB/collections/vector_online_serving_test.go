@@ -645,7 +645,7 @@ func TestOnlineVectorAutoCompactionAndConcurrentWritesRace(t *testing.T) {
 					IndexName: def.Name,
 					Query:     q,
 					TopK:      5,
-				}); err != nil {
+				}); err != nil && !errors.Is(err, ErrVectorIndexSearchUnavailable) {
 					errCh <- fmt.Errorf("reader %d search: %w", worker, err)
 					return
 				}
@@ -653,7 +653,7 @@ func TestOnlineVectorAutoCompactionAndConcurrentWritesRace(t *testing.T) {
 					IndexName: def.Name,
 					Query:     q,
 					TopK:      5,
-				}, &buf); err != nil {
+				}, &buf); err != nil && !errors.Is(err, ErrVectorIndexSearchUnavailable) {
 					errCh <- fmt.Errorf("reader %d buffered search: %w", worker, err)
 					return
 				}
@@ -1239,5 +1239,109 @@ func TestOnlineVectorHybridMissingBasePackFailsClosed(t *testing.T) {
 	}
 	if resp.Status.Loaded || resp.Status.Reason != VectorIndexReasonColumnGraphAssetMismatch || len(resp.Results) != 0 {
 		t.Fatalf("missing base pack resp=%+v want fail-closed Loaded=false AssetMismatch", resp)
+	}
+}
+
+func TestOnlineVectorHybridPinsBaseGraphGeneration(t *testing.T) {
+	dir := t.TempDir()
+	d, mgr, col, def := openOnlineColumnGraphTestCollection(t, dir, VectorMetricCosine, 3, 4096)
+	defer func() {
+		_ = mgr.Close()
+		_ = d.Close()
+	}()
+
+	if _, err := col.InsertBatch(
+		[][]byte{[]byte("doc-a"), []byte("doc-b"), []byte("doc-c")},
+		[][]byte{
+			makeOnlineJSONDoc(t, "doc-a", []float32{1, 0, 0}, "v1"),
+			makeOnlineJSONDoc(t, "doc-b", []float32{0, 1, 0}, "v1"),
+			makeOnlineJSONDoc(t, "doc-c", []float32{0, 0, 1}, "v1"),
+		},
+	); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+	if _, err := col.CompactVectorIndex(context.Background(), def.Name); err != nil {
+		t.Fatalf("CompactVectorIndex: %v", err)
+	}
+
+	// Construct a stale snapshot with a mismatched baseGraphGeneration and bogus
+	// tombstones on ordinal 0..2. Calling searchVectorIndexOnlineHybrid MUST
+	// detect openedGen != onlineSnap.baseGraphGeneration, reacquire the true
+	// snapshot, and return doc-a without applying the stale tombstones!
+	st := newOnlineVectorIndexState(def)
+	st.mu.Lock()
+	st.baseGraphGeneration = 999999
+	st.baseRowCount = 3
+	st.tombstones = []uint64{0x7}
+	st.tombstoneCount = 1 // intentionally < baseRowCount so base pack open runs
+	st.hydrated = true
+	staleSnap := st.publishLocked()
+	st.mu.Unlock()
+
+	resp, err := col.searchVectorIndexOnlineHybrid(VectorIndexSearchOptions{
+		IndexName: def.Name,
+		Query:     []float32{1, 0, 0},
+		TopK:      1,
+	}, staleSnap)
+	if err != nil {
+		t.Fatalf("searchVectorIndexOnlineHybrid stale generation retry err=%v", err)
+	}
+	if len(resp.Results) != 1 || string(resp.Results[0].ID) != "doc-a" {
+		t.Fatalf("stale generation retry resp=%+v want doc-a (stale tombstones must not apply to newer layout)", resp.Results)
+	}
+}
+
+func TestOnlineVectorBoundedDeltaWithColumnAssets(t *testing.T) {
+	dir := t.TempDir()
+	d, mgr, col, def := openOnlineColumnGraphTestCollection(t, dir, VectorMetricCosine, 3, 2)
+	defer func() {
+		_ = mgr.Close()
+		_ = d.Close()
+	}()
+
+	// Insert 6 docs exceeding OnlineDeltaMaxVectors=2 BEFORE any base graph exists.
+	for i := 0; i < 6; i++ {
+		id := fmt.Sprintf("d%d", i)
+		if _, err := col.Insert([]byte(id), makeOnlineJSONDoc(t, id, []float32{float32(i + 1), 1, 0}, "v1")); err != nil {
+			t.Fatalf("Insert %s: %v", id, err)
+		}
+	}
+	// Hydration MUST strictly enforce OnlineDeltaMaxVectors=2 on Go heap even
+	// when physical typed-column assets are enabled!
+	snap, _, err := col.onlineVectorSnapshot(def.Name)
+	if err != nil {
+		t.Fatalf("onlineVectorSnapshot: %v", err)
+	}
+	if snap != nil && snap.DeltaLiveCount() > def.OnlineDeltaMaxVectors {
+		t.Fatalf("asset-backed pre-build DeltaLiveCount=%d exceeded OnlineDeltaMaxVectors=%d", snap.DeltaLiveCount(), def.OnlineDeltaMaxVectors)
+	}
+
+	// Explicit CompactVectorIndex builds the on-disk column_graph over all 6 docs.
+	stats, err := col.CompactVectorIndex(context.Background(), def.Name)
+	if err != nil {
+		t.Fatalf("CompactVectorIndex: %v", err)
+	}
+	if !stats.UsedColumnGraph || stats.BaseRowsAfter != 6 || stats.DeltaRowsAfter != 0 {
+		t.Fatalf("stats=%+v want UsedColumnGraph=true BaseRowsAfter=6 DeltaRowsAfter=0", stats)
+	}
+	resp, err := col.SearchVectorIndex(VectorIndexSearchOptions{
+		IndexName: def.Name,
+		Query:     []float32{6, 1, 0},
+		TopK:      6,
+	})
+	if err != nil || len(resp.Results) != 6 {
+		t.Fatalf("post-compact search resp=%+v err=%v want 6 results", resp, err)
+	}
+
+	// Post-compaction Delete uses bounded tombstonedDocIDs (zero baseDocIDToOrdinal map!).
+	if err := col.Delete([]byte("d5")); err != nil {
+		t.Fatalf("Delete d5: %v", err)
+	}
+	snapAfterDel, _, err := col.onlineVectorSnapshot(def.Name)
+	if err != nil || snapAfterDel == nil {
+		t.Fatalf("onlineVectorSnapshot after delete: snap=%+v err=%v", snapAfterDel, err)
+	}
+	if !snapAfterDel.IsDocIDTombstoned([]byte("d5")) && !snapAfterDel.IsBaseOrdinalTombstoned(0) && snapAfterDel.TombstoneCount() == 0 {
+		t.Fatalf("expected d5 tombstoned after delete, snap=%+v", snapAfterDel)
 	}
 }
