@@ -38,7 +38,7 @@ func TestValidateSchemaRules(t *testing.T) {
 				DocumentFormat: "json",
 				Fields:         []FieldSpec{{Name: "repos", Type: "array_string"}},
 				Indexes: []IndexSpec{
-					{Name: "bad_compound", Components: []ComponentSpec{{Field: "repo", Direction: 1}, {Field: "created_at", Direction: -1}}},
+					{Name: "bad_compound", Components: []ComponentSpec{{Field: "a", Direction: 1}, {Field: "b", Direction: 1}, {Field: "c", Direction: 1}, {Field: "d", Direction: 1}, {Field: "e", Direction: 1}}},
 					{Name: "repos", Field: "repos", ValueType: "string", MultiKey: false},
 				},
 			},
@@ -50,7 +50,7 @@ func TestValidateSchemaRules(t *testing.T) {
 	}
 	foundErr, foundWarn := false, false
 	for _, iss := range issues {
-		if iss.Severity == "error" && strings.Contains(iss.Message, "document_format=\"bson\"") {
+		if iss.Severity == "error" && strings.Contains(iss.Message, "component count must be in [1,4]") {
 			foundErr = true
 		}
 		if iss.Severity == "warning" && strings.Contains(iss.Message, "multi_key=true") {

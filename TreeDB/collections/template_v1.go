@@ -2377,6 +2377,21 @@ func templateV1OrderedIndexStateForDocumentWithArena(document []byte, runtimes [
 	}
 	state := encoder.appendState(len(runtimes))
 	for runtimeIdx, runtime := range runtimes {
+		if runtime.compiledPartial != nil {
+			matched, err := runtime.compiledPartial.matchesTemplateV1(root, opts.templateResolver)
+			if err != nil {
+				return nil, err
+			}
+			if !matched {
+				continue
+			}
+		}
+		if runtime.def.valueType == IndexValueBSONOrderedV2 {
+			if err := appendTemplateV1CompoundIndexRuntimeState(root, state, runtimeIdx, runtime, opts, encoder); err != nil {
+				return nil, err
+			}
+			continue
+		}
 		value, found, err := templateV1ExtractPathValue(root, runtime.path, opts.templateResolver)
 		if err != nil {
 			return nil, err
@@ -2444,7 +2459,7 @@ func (p *templateV1RootIndexPlan) prepare(templateID uint64, runtimes []indexRun
 		return true, nil
 	}
 	for _, runtime := range runtimes {
-		if len(runtime.path) != 1 {
+		if len(runtime.path) != 1 || runtime.def.valueType == IndexValueBSONOrderedV2 || len(runtime.def.components) > 0 || runtime.def.sparse || runtime.def.partialFilter != nil {
 			p.reset(false)
 			return false, nil
 		}

@@ -422,11 +422,16 @@ func nativeJSONDocumentEncodedCapacity(document []byte, meta CollectionMeta) (in
 		if scalar || index.ValueType != IndexValueBSONOrderedV2 || (!index.MultiKey && !allowArrays) {
 			continue
 		}
-		for _, b := range document {
-			switch b {
-			case 0x01, 0x10, 0x12, 0x13:
-				numericBytes++
-			} // double, int32, int64, decimal128
+		if normalizedDocumentFormat(meta.Options.DocumentFormat) == DocumentFormatBSON {
+			for _, b := range document {
+				switch b {
+				case 0x01, 0x10, 0x12, 0x13:
+					numericBytes++
+				} // double, int32, int64, decimal128
+			}
+		} else {
+			// Upper bound on array elements in JSON or TemplateV1 payloads.
+			numericBytes = bytes.Count(document, []byte{44}) + 1
 		}
 		break
 	}

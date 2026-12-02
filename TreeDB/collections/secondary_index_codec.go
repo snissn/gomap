@@ -1,0 +1,666 @@
+package collections
+
+import (
+	"bytes"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"strconv"
+	"time"
+	"unicode/utf8"
+
+	"go.mongodb.org/mongo-driver/v2/bson"
+)
+
+// CoveringIndexValue holds one lossless scalar component value decoded directly
+// from a secondary B+Tree index key without reading the primary row or value log.
+type CoveringIndexValue struct {
+	Kind      ProjectedScalarKind
+	Bool      bool
+	Int64     int64
+	Float64   float64
+	String    string
+	Timestamp int64 // unix milliseconds for BSON DateTime/Timestamp values
+	IsTime    bool
+}
+
+func (v CoveringIndexValue) equal(other CoveringIndexValue) bool {
+	if v.Kind != other.Kind || v.IsTime != other.IsTime {
+		return false
+	}
+	if v.IsTime {
+		return v.Timestamp == other.Timestamp
+	}
+	switch v.Kind {
+	case ProjectedScalarMissing, ProjectedScalarNull:
+		return true
+	case ProjectedScalarBool:
+		return v.Bool == other.Bool
+	case ProjectedScalarInt64:
+		return v.Int64 == other.Int64
+	case ProjectedScalarFloat64:
+		return v.Float64 == other.Float64
+	case ProjectedScalarString:
+		return v.String == other.String
+	default:
+		return v.String == other.String
+	}
+}
+
+func compareCoveringIndexValues(a, b CoveringIndexValue) (int, bool) {
+	if a.IsTime && b.IsTime {
+		if a.Timestamp < b.Timestamp {
+			return -1, true
+		}
+		if a.Timestamp > b.Timestamp {
+			return 1, true
+		}
+		return 0, true
+	}
+	if a.Kind == b.Kind {
+		switch a.Kind {
+		case ProjectedScalarBool:
+			if a.Bool == b.Bool {
+				return 0, true
+			}
+			if !a.Bool && b.Bool {
+				return -1, true
+			}
+			return 1, true
+		case ProjectedScalarInt64:
+			if a.Int64 < b.Int64 {
+				return -1, true
+			}
+			if a.Int64 > b.Int64 {
+				return 1, true
+			}
+			return 0, true
+		case ProjectedScalarFloat64:
+			if math.IsNaN(a.Float64) || math.IsNaN(b.Float64) {
+				return 0, false
+			}
+			if a.Float64 < b.Float64 {
+				return -1, true
+			}
+			if a.Float64 > b.Float64 {
+				return 1, true
+			}
+			return 0, true
+		case ProjectedScalarString:
+			if a.String < b.String {
+				return -1, true
+			}
+			if a.String > b.String {
+				return 1, true
+			}
+			return 0, true
+		default:
+			return 0, false
+		}
+	}
+	if a.Kind == ProjectedScalarInt64 && b.Kind == ProjectedScalarFloat64 {
+		return compareInt64Float64(a.Int64, b.Float64)
+	}
+	if a.Kind == ProjectedScalarFloat64 && b.Kind == ProjectedScalarInt64 {
+		c, ok := compareInt64Float64(b.Int64, a.Float64)
+		return -c, ok
+	}
+	return 0, false
+}
+
+// appendAnyIndexKeyComponentV2 encodes a Go/JSON/BSON scalar into the shared
+// lossless, order-preserving v2 secondary index key component representation.
+func appendAnyIndexKeyComponentV2(dst []byte, value any, found bool) ([]byte, []byte, error) {
+	if !found {
+		return appendBSONIndexKeyComponentV2(dst, bson.RawValue{})
+	}
+	switch v := value.(type) {
+	case bson.RawValue:
+		return appendBSONIndexKeyComponentV2(dst, v)
+	case nil:
+		return appendBSONIndexKeyComponentV2(dst, bson.RawValue{Type: bson.TypeNull})
+	case bool:
+		b := byte(0)
+		if v {
+			b = 1
+		}
+		return appendBSONIndexKeyComponentV2(dst, bson.RawValue{Type: bson.TypeBoolean, Value: []byte{b}})
+	case string:
+		if !utf8.ValidString(v) {
+			return dst, nil, fmt.Errorf("%w: invalid UTF-8 string", errBSONIndexKeyV2Malformed)
+		}
+		start := len(dst)
+		if start > math.MaxInt-bsonIndexKeyComponentV2MaxBytes {
+			return dst, nil, errBSONIndexKeyV2TooLarge
+		}
+		if len(v) > bsonIndexKeyComponentV2MaxBytes-4 {
+			return dst, nil, fmt.Errorf("%w: string length %d", errBSONIndexKeyV2TooLarge, len(v))
+		}
+		escapedLen := len(v)
+		for i := 0; i < len(v); i++ {
+			if v[i] == 0 {
+				escapedLen++
+			}
+		}
+		if escapedLen > bsonIndexKeyComponentV2MaxBytes-4 {
+			return dst, nil, fmt.Errorf("%w: escaped string length %d", errBSONIndexKeyV2TooLarge, escapedLen)
+		}
+		dst = append(dst, bsonIndexKeyComponentV2AscendingMarker, bsonIndexKeyTagStringV2)
+		for i := 0; i < len(v); i++ {
+			if v[i] == 0 {
+				dst = append(dst, 0, 0xff)
+			} else {
+				dst = append(dst, v[i])
+			}
+		}
+		dst = append(dst, 0, 0)
+		return dst, dst[start:len(dst):len(dst)], nil
+	case int:
+		return appendInt64IndexKeyComponentV2(dst, int64(v))
+	case int8:
+		return appendInt64IndexKeyComponentV2(dst, int64(v))
+	case int16:
+		return appendInt64IndexKeyComponentV2(dst, int64(v))
+	case int32:
+		return appendInt64IndexKeyComponentV2(dst, int64(v))
+	case int64:
+		return appendInt64IndexKeyComponentV2(dst, v)
+	case uint:
+		if uint64(v) <= math.MaxInt64 {
+			return appendInt64IndexKeyComponentV2(dst, int64(v))
+		}
+		return appendFloat64IndexKeyComponentV2(dst, float64(v))
+	case uint8:
+		return appendInt64IndexKeyComponentV2(dst, int64(v))
+	case uint16:
+		return appendInt64IndexKeyComponentV2(dst, int64(v))
+	case uint32:
+		return appendInt64IndexKeyComponentV2(dst, int64(v))
+	case uint64:
+		if v <= math.MaxInt64 {
+			return appendInt64IndexKeyComponentV2(dst, int64(v))
+		}
+		return appendFloat64IndexKeyComponentV2(dst, float64(v))
+	case float32:
+		return appendFloat64IndexKeyComponentV2(dst, float64(v))
+	case float64:
+		return appendFloat64IndexKeyComponentV2(dst, v)
+	case json.Number:
+		if i, err := v.Int64(); err == nil {
+			return appendInt64IndexKeyComponentV2(dst, i)
+		}
+		f, err := v.Float64()
+		if err != nil {
+			return dst, nil, fmt.Errorf("collections: invalid numeric value %q: %w", v.String(), err)
+		}
+		return appendFloat64IndexKeyComponentV2(dst, f)
+	case time.Time:
+		var buf [8]byte
+		binary.LittleEndian.PutUint64(buf[:], uint64(v.UnixMilli()))
+		return appendBSONIndexKeyComponentV2(dst, bson.RawValue{Type: bson.TypeDateTime, Value: buf[:]})
+	case bson.DateTime:
+		var buf [8]byte
+		binary.LittleEndian.PutUint64(buf[:], uint64(v))
+		return appendBSONIndexKeyComponentV2(dst, bson.RawValue{Type: bson.TypeDateTime, Value: buf[:]})
+	case bson.ObjectID:
+		return appendBSONIndexKeyComponentV2(dst, bson.RawValue{Type: bson.TypeObjectID, Value: v[:]})
+	case bson.Timestamp:
+		var buf [8]byte
+		binary.LittleEndian.PutUint32(buf[0:4], v.I)
+		binary.LittleEndian.PutUint32(buf[4:8], v.T)
+		return appendBSONIndexKeyComponentV2(dst, bson.RawValue{Type: bson.TypeTimestamp, Value: buf[:]})
+	default:
+		return dst, nil, fmt.Errorf("%w: %T", errBSONIndexKeyV2Unsupported, value)
+	}
+}
+
+func appendInt64IndexKeyComponentV2(dst []byte, v int64) ([]byte, []byte, error) {
+	start := len(dst)
+	dst = append(dst, bsonIndexKeyComponentV2AscendingMarker, bsonIndexKeyTagNumberV2)
+	var err error
+	dst, err = appendBSONIndexIntegerV2(dst, v)
+	if err != nil {
+		return dst[:start], nil, err
+	}
+	return dst, dst[start:len(dst):len(dst)], nil
+}
+
+func appendFloat64IndexKeyComponentV2(dst []byte, v float64) ([]byte, []byte, error) {
+	var buf [8]byte
+	binary.LittleEndian.PutUint64(buf[:], math.Float64bits(v))
+	return appendBSONIndexKeyComponentV2(dst, bson.RawValue{Type: bson.TypeDouble, Value: buf[:]})
+}
+
+func encodeAnyIndexComponentInDirectionV2(value any, direction IndexDirection) ([]byte, error) {
+	_, encoded, err := appendAnyIndexKeyComponentV2(nil, value, true)
+	if err != nil {
+		return nil, err
+	}
+	if direction == IndexDirectionDescending {
+		return descendingBSONIndexKeyComponentV2(encoded)
+	}
+	return encoded, nil
+}
+
+func indexUsesOrderedV2CompoundOrDesc(def indexDefinition) bool {
+	if def.valueType != IndexValueBSONOrderedV2 {
+		return false
+	}
+	return len(def.components) > 1 || (len(def.components) == 1 && def.components[0].Direction == IndexDirectionDescending)
+}
+
+func appendJSONCompoundIndexRuntimeState(obj map[string]any, state orderedDocumentIndexState, runtimeIdx int, runtime indexRuntime, opts collectionOptions, encoder *indexEncodeArena) error {
+	if runtime.def.valueType != IndexValueBSONOrderedV2 {
+		return fmt.Errorf("collections: compound index requires BSON v2 key format")
+	}
+	components := runtime.def.components
+	if len(components) == 0 {
+		components = []IndexComponent{{Field: runtime.def.field, Direction: IndexDirectionAscending}}
+	}
+	paths := runtime.componentPaths
+	if len(paths) != len(components) {
+		paths = indexComponentPaths(components)
+	}
+
+	type compSlot struct {
+		values    []any
+		found     bool
+		fromArray bool
+	}
+	var slots [maxCompoundIndexComponents]compSlot
+	arrayIdx := -1
+	for i, comp := range components {
+		val, found := extractIndexPathValue(obj, paths[i])
+		if !found || val == nil {
+			if runtime.def.sparse {
+				return nil
+			}
+			slots[i] = compSlot{values: []any{val}, found: found}
+			continue
+		}
+		if arr, ok := val.([]any); ok {
+			if !runtime.def.multiKey && !opts.allowArrayValuesInIndex {
+				return fmt.Errorf("collections: array value not allowed for compound index component %q", comp.Field)
+			}
+			if arrayIdx >= 0 {
+				return fmt.Errorf("collections: compound multikey index %q cannot index multiple array-valued components (%q and %q)", runtime.def.name, components[arrayIdx].Field, comp.Field)
+			}
+			arrayIdx = i
+			if len(arr) == 0 {
+				return nil
+			}
+			filtered := make([]any, 0, len(arr))
+			for _, elem := range arr {
+				if elem == nil && runtime.def.sparse {
+					continue
+				}
+				filtered = append(filtered, elem)
+			}
+			if len(filtered) == 0 {
+				return nil
+			}
+			slots[i] = compSlot{values: filtered, found: true, fromArray: true}
+			continue
+		}
+		slots[i] = compSlot{values: []any{val}, found: true}
+	}
+
+	if arrayIdx < 0 {
+		start := len(encoder.buf)
+		for i, comp := range components {
+			next, encoded, err := appendAnyIndexKeyComponentV2(encoder.buf, slots[i].values[0], slots[i].found)
+			if err != nil {
+				return err
+			}
+			encoder.buf = next
+			if comp.Direction == IndexDirectionDescending {
+				complementBSONIndexBytesV2(encoded)
+			}
+		}
+		if len(encoder.buf)-start > bsonIndexKeyComponentV2MaxBytes {
+			return errBSONIndexKeyV2TooLarge
+		}
+		state[runtimeIdx] = encoder.appendSingleValueRef(encoder.buf[start:])
+		return nil
+	}
+
+	// Pre-encode non-array components once, then combine with each array element.
+	var fixedEncoded [maxCompoundIndexComponents][]byte
+	for i, comp := range components {
+		if i == arrayIdx {
+			continue
+		}
+		next, enc, err := appendAnyIndexKeyComponentV2(encoder.buf, slots[i].values[0], slots[i].found)
+		if err != nil {
+			return err
+		}
+		encoder.buf = next
+		if comp.Direction == IndexDirectionDescending {
+			complementBSONIndexBytesV2(enc)
+		}
+		fixedEncoded[i] = enc
+	}
+
+	arrVals := slots[arrayIdx].values
+	encodedKeys := make([][]byte, 0, len(arrVals))
+	for _, elem := range arrVals {
+		start := len(encoder.buf)
+		for i, comp := range components {
+			if i == arrayIdx {
+				next, enc, err := appendAnyIndexKeyComponentV2(encoder.buf, elem, true)
+				if err != nil {
+					return err
+				}
+				encoder.buf = next
+				if comp.Direction == IndexDirectionDescending {
+					complementBSONIndexBytesV2(enc)
+				}
+			} else {
+				encoder.buf = append(encoder.buf, fixedEncoded[i]...)
+			}
+		}
+		if len(encoder.buf)-start > bsonIndexKeyComponentV2MaxBytes {
+			return errBSONIndexKeyV2TooLarge
+		}
+		encodedKeys = append(encodedKeys, encoder.buf[start:len(encoder.buf):len(encoder.buf)])
+	}
+	switch len(encodedKeys) {
+	case 0:
+		return nil
+	case 1:
+		state[runtimeIdx] = encoder.appendSingleValueRef(encodedKeys[0])
+	default:
+		state[runtimeIdx] = normalizeOwnedEncodedIndexValues(encodedKeys)
+	}
+	return nil
+}
+
+func appendTemplateV1CompoundIndexRuntimeState(root templateV1ObjectRef, state orderedDocumentIndexState, runtimeIdx int, runtime indexRuntime, opts collectionOptions, encoder *indexEncodeArena) error {
+	if runtime.def.valueType != IndexValueBSONOrderedV2 {
+		return fmt.Errorf("collections: compound index requires BSON v2 key format")
+	}
+	components := runtime.def.components
+	if len(components) == 0 {
+		components = []IndexComponent{{Field: runtime.def.field, Direction: IndexDirectionAscending}}
+	}
+	paths := runtime.componentPaths
+	if len(paths) != len(components) {
+		paths = indexComponentPaths(components)
+	}
+
+	type compSlot struct {
+		values    []any
+		found     bool
+		fromArray bool
+	}
+	var slots [maxCompoundIndexComponents]compSlot
+	arrayIdx := -1
+	for i, comp := range components {
+		rawVal, found, err := templateV1ExtractPathValue(root, paths[i], opts.templateResolver)
+		if err != nil {
+			return err
+		}
+		if !found || len(rawVal) == 0 {
+			if runtime.def.sparse {
+				return nil
+			}
+			slots[i] = compSlot{values: []any{nil}, found: false}
+			continue
+		}
+		pos := 0
+		val, err := decodeTemplateV1Value(rawVal, &pos, opts.templateResolver)
+		if err != nil {
+			return err
+		}
+		if val == nil {
+			if runtime.def.sparse {
+				return nil
+			}
+			slots[i] = compSlot{values: []any{nil}, found: true}
+			continue
+		}
+		if arr, ok := val.([]any); ok {
+			if !runtime.def.multiKey && !opts.allowArrayValuesInIndex {
+				return fmt.Errorf("collections: array value not allowed for compound index component %q", comp.Field)
+			}
+			if arrayIdx >= 0 {
+				return fmt.Errorf("collections: compound multikey index %q cannot index multiple array-valued components (%q and %q)", runtime.def.name, components[arrayIdx].Field, comp.Field)
+			}
+			arrayIdx = i
+			if len(arr) == 0 {
+				return nil
+			}
+			filtered := make([]any, 0, len(arr))
+			for _, elem := range arr {
+				if elem == nil && runtime.def.sparse {
+					continue
+				}
+				filtered = append(filtered, elem)
+			}
+			if len(filtered) == 0 {
+				return nil
+			}
+			slots[i] = compSlot{values: filtered, found: true, fromArray: true}
+			continue
+		}
+		slots[i] = compSlot{values: []any{val}, found: true}
+	}
+
+	if arrayIdx < 0 {
+		start := len(encoder.buf)
+		for i, comp := range components {
+			next, encoded, err := appendAnyIndexKeyComponentV2(encoder.buf, slots[i].values[0], slots[i].found)
+			if err != nil {
+				return err
+			}
+			encoder.buf = next
+			if comp.Direction == IndexDirectionDescending {
+				complementBSONIndexBytesV2(encoded)
+			}
+		}
+		if len(encoder.buf)-start > bsonIndexKeyComponentV2MaxBytes {
+			return errBSONIndexKeyV2TooLarge
+		}
+		state[runtimeIdx] = encoder.appendSingleValueRef(encoder.buf[start:])
+		return nil
+	}
+
+	var fixedEncoded [maxCompoundIndexComponents][]byte
+	for i, comp := range components {
+		if i == arrayIdx {
+			continue
+		}
+		next, enc, err := appendAnyIndexKeyComponentV2(encoder.buf, slots[i].values[0], slots[i].found)
+		if err != nil {
+			return err
+		}
+		encoder.buf = next
+		if comp.Direction == IndexDirectionDescending {
+			complementBSONIndexBytesV2(enc)
+		}
+		fixedEncoded[i] = enc
+	}
+
+	arrVals := slots[arrayIdx].values
+	encodedKeys := make([][]byte, 0, len(arrVals))
+	for _, elem := range arrVals {
+		start := len(encoder.buf)
+		for i, comp := range components {
+			if i == arrayIdx {
+				next, enc, err := appendAnyIndexKeyComponentV2(encoder.buf, elem, true)
+				if err != nil {
+					return err
+				}
+				encoder.buf = next
+				if comp.Direction == IndexDirectionDescending {
+					complementBSONIndexBytesV2(enc)
+				}
+			} else {
+				encoder.buf = append(encoder.buf, fixedEncoded[i]...)
+			}
+		}
+		if len(encoder.buf)-start > bsonIndexKeyComponentV2MaxBytes {
+			return errBSONIndexKeyV2TooLarge
+		}
+		encodedKeys = append(encodedKeys, encoder.buf[start:len(encoder.buf):len(encoder.buf)])
+	}
+	switch len(encodedKeys) {
+	case 0:
+		return nil
+	case 1:
+		state[runtimeIdx] = encoder.appendSingleValueRef(encodedKeys[0])
+	default:
+		state[runtimeIdx] = normalizeOwnedEncodedIndexValues(encodedKeys)
+	}
+	return nil
+}
+
+// decodeSecondaryIndexKeyComponents losslessly decodes every component value
+// and the trailing document ID from a persisted or buffered secondary B+Tree key.
+func decodeSecondaryIndexKeyComponents(idx IndexDefinition, key []byte) ([]CoveringIndexValue, []byte, error) {
+	if idx.ValueType == IndexValueBSONOrderedV2 {
+		numComponents := max(1, len(idx.Components))
+		values := make([]CoveringIndexValue, 0, numComponents)
+		offset := 0
+		for offset < len(key) && key[offset] != bsonIndexKeyDocumentIDSuffixMarkerV2 {
+			val, consumed, err := decodeBSONIndexKeyValueV2(key[offset:])
+			if err != nil {
+				return nil, nil, err
+			}
+			values = append(values, val)
+			offset += consumed
+		}
+		if len(values) == 0 {
+			return nil, nil, errBSONIndexKeyV2Malformed
+		}
+		docID, err := bsonIndexKeyDocumentIDV2(key)
+		if err != nil {
+			return nil, nil, err
+		}
+		return values, docID, nil
+	}
+
+	// Legacy single-field typed secondary index keys.
+	val, prefixLen, err := decodeLegacyIndexKeyComponent(idx.ValueType, key)
+	if err != nil {
+		return nil, nil, err
+	}
+	if prefixLen >= len(key) {
+		return nil, nil, errors.New("collections: malformed secondary index key: missing document id")
+	}
+	return []CoveringIndexValue{val}, key[prefixLen:], nil
+}
+
+func decodeLegacyIndexKeyComponent(valueType IndexValueType, key []byte) (CoveringIndexValue, int, error) {
+	switch valueType {
+	case IndexValueString:
+		var out []byte
+		for i := 0; i < len(key); i++ {
+			if key[i] != 0x00 {
+				out = append(out, key[i])
+				continue
+			}
+			if i+1 >= len(key) {
+				return CoveringIndexValue{}, 0, errors.New("collections: malformed string index key")
+			}
+			if key[i+1] == 0x00 {
+				return CoveringIndexValue{Kind: ProjectedScalarString, String: string(out)}, i + 2, nil
+			}
+			if key[i+1] == 0xff {
+				out = append(out, 0x00)
+				i++
+				continue
+			}
+			return CoveringIndexValue{}, 0, errors.New("collections: malformed string index key escape")
+		}
+		return CoveringIndexValue{}, 0, errors.New("collections: unterminated string index key")
+	case IndexValueBool:
+		if len(key) < 1 {
+			return CoveringIndexValue{}, 0, errors.New("collections: malformed bool index key")
+		}
+		return CoveringIndexValue{Kind: ProjectedScalarBool, Bool: key[0] != 0}, 1, nil
+	case IndexValueInt64:
+		if len(key) < 8 {
+			return CoveringIndexValue{}, 0, errors.New("collections: malformed int64 index key")
+		}
+		raw := binary.BigEndian.Uint64(key[:8])
+		v := int64(raw ^ (uint64(1) << 63))
+		return CoveringIndexValue{Kind: ProjectedScalarInt64, Int64: v}, 8, nil
+	case IndexValueDouble:
+		if len(key) < 8 {
+			return CoveringIndexValue{}, 0, errors.New("collections: malformed double index key")
+		}
+		ordered := binary.BigEndian.Uint64(key[:8])
+		var bits uint64
+		if ordered&(uint64(1)<<63) != 0 {
+			bits = ordered ^ (uint64(1) << 63)
+		} else {
+			bits = ^ordered
+		}
+		f := math.Float64frombits(bits)
+		return CoveringIndexValue{Kind: ProjectedScalarFloat64, Float64: f}, 8, nil
+	default:
+		return CoveringIndexValue{}, 0, fmt.Errorf("collections: unsupported index value type %q", valueType)
+	}
+}
+
+// decodeBSONIndexKeyValueV2 decodes one ascending or descending v2 component
+// into a typed CoveringIndexValue.
+func decodeBSONIndexKeyValueV2(encoded []byte) (CoveringIndexValue, int, error) {
+	decoded, consumed, err := decodeBSONIndexKeyComponentV2(encoded)
+	if err != nil {
+		return CoveringIndexValue{}, 0, err
+	}
+	switch decoded.Kind {
+	case bsonIndexKeyKindMissingV2:
+		return CoveringIndexValue{Kind: ProjectedScalarMissing}, consumed, nil
+	case bsonIndexKeyKindNullV2:
+		return CoveringIndexValue{Kind: ProjectedScalarNull}, consumed, nil
+	case bsonIndexKeyKindBoolV2:
+		return CoveringIndexValue{Kind: ProjectedScalarBool, Bool: decoded.Canonical == "true"}, consumed, nil
+	case bsonIndexKeyKindStringV2:
+		return CoveringIndexValue{Kind: ProjectedScalarString, String: decoded.Canonical}, consumed, nil
+	case bsonIndexKeyKindObjectIDV2:
+		return CoveringIndexValue{Kind: ProjectedScalarString, String: decoded.Canonical}, consumed, nil
+	case bsonIndexKeyKindDateTimeV2:
+		ms, err := strconv.ParseInt(decoded.Canonical, 10, 64)
+		if err != nil {
+			return CoveringIndexValue{}, 0, err
+		}
+		return CoveringIndexValue{Kind: ProjectedScalarInt64, Int64: ms, Timestamp: ms, IsTime: true}, consumed, nil
+	case bsonIndexKeyKindTimestampV2:
+		// Canonical is "T:I"; decode T (seconds) to ms for Timestamp.
+		var tSec uint64
+		if colon := bytes.IndexByte([]byte(decoded.Canonical), ':'); colon > 0 {
+			tSec, _ = strconv.ParseUint(decoded.Canonical[:colon], 10, 64)
+		}
+		return CoveringIndexValue{Kind: ProjectedScalarString, String: decoded.Canonical, Timestamp: int64(tSec) * 1000, IsTime: true}, consumed, nil
+	case bsonIndexKeyKindNumberV2:
+		if decoded.Canonical == "NaN" {
+			return CoveringIndexValue{Kind: ProjectedScalarFloat64, Float64: math.NaN()}, consumed, nil
+		}
+		if decoded.Canonical == "+Inf" {
+			return CoveringIndexValue{Kind: ProjectedScalarFloat64, Float64: math.Inf(1)}, consumed, nil
+		}
+		if decoded.Canonical == "-Inf" {
+			return CoveringIndexValue{Kind: ProjectedScalarFloat64, Float64: math.Inf(-1)}, consumed, nil
+		}
+		if i, err := strconv.ParseInt(decoded.Canonical, 10, 64); err == nil {
+			return CoveringIndexValue{Kind: ProjectedScalarInt64, Int64: i}, consumed, nil
+		}
+		f, err := strconv.ParseFloat(decoded.Canonical, 64)
+		if err != nil {
+			return CoveringIndexValue{}, 0, err
+		}
+		// If canonical scientific notation (e.g. "1.5e2") is an exact integer in int64 range,
+		// prefer int64 only when fractional part is zero and fits exact float64 integer precision.
+		if math.Trunc(f) == f && f >= -9007199254740992 && f <= 9007199254740992 {
+			return CoveringIndexValue{Kind: ProjectedScalarInt64, Int64: int64(f)}, consumed, nil
+		}
+		return CoveringIndexValue{Kind: ProjectedScalarFloat64, Float64: f}, consumed, nil
+	default:
+		return CoveringIndexValue{}, 0, errBSONIndexKeyV2Malformed
+	}
+}

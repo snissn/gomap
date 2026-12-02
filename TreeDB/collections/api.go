@@ -436,6 +436,10 @@ type CollectionManager struct {
 	domains                                 map[string]*collectionWriteDomain
 	collectionsMu                           sync.RWMutex
 	collections                             map[*Collection]struct{}
+	ttlMu                                   sync.Mutex
+	ttlStop                                 chan struct{}
+	ttlWG                                   sync.WaitGroup
+	ttlRunning                              bool
 }
 
 type collectionManagerOptions struct {
@@ -1302,9 +1306,18 @@ type IndexDefinition struct {
 	Unique        bool              `json:"unique,omitempty"`
 	MultiKey      bool              `json:"multi_key,omitempty"`
 	StoragePolicy RootStoragePolicy `json:"storage_policy,omitempty"`
-	// Components persists the ordered BSON v2 definition. Field remains the
-	// compatibility spelling for legacy callers and is normalized to component 0.
+	// Components persists the ordered v2 compound/directional definition across
+	// json, template-v1, and bson. Field remains the compatibility spelling for
+	// legacy callers and is normalized to component 0.
 	Components []IndexComponent `json:"components,omitempty"`
+	// Sparse skips indexing documents where any indexed component is missing or null.
+	Sparse bool `json:"sparse,omitempty"`
+	// PartialFilter restricts indexing to documents matching all declared scalar
+	// field conditions (AND conjunction).
+	PartialFilter *IndexPartialFilter `json:"partial_filter,omitempty"`
+	// ExpireAfterSeconds enables TTL expiration on a single-field non-unique,
+	// non-multikey timestamp/date/RFC3339/unix-epoch field when non-nil (>= 0).
+	ExpireAfterSeconds *int64 `json:"expire_after_seconds,omitempty"`
 }
 
 // VectorIndexDefinition declares a document vector field as an ANN-capable
@@ -1894,6 +1907,7 @@ func (m *CollectionManager) closeManagerOwned() error {
 	if m == nil {
 		return nil
 	}
+	m.StopTTLSweeper()
 	defer func() {
 		if m.legacyProducerRelease != nil {
 			release := m.legacyProducerRelease
@@ -24391,10 +24405,14 @@ type IndexRangeOptions struct {
 // participate in query planning.
 type CompoundIndexRangeOptions struct {
 	Prefix []bson.RawValue
-	Lower  IndexRangeBound
-	Upper  IndexRangeBound
-	Limit  int
-	Desc   bool
+	// PrefixValues optionally provides format-agnostic Go scalar equality prefix
+	// values (string, int64, float64, bool, time.Time, bson.RawValue, etc.).
+	// Callers must populate at most one of Prefix or PrefixValues.
+	PrefixValues []any
+	Lower        IndexRangeBound
+	Upper        IndexRangeBound
+	Limit        int
+	Desc         bool
 	// StableDocumentIDTies makes a BSON v2 scan emit equal logical index keys in
 	// ascending document-ID order (or DocumentIDLess order when supplied). The
 	// default retains the historical physical order for direct callers. A result limit may
@@ -24524,7 +24542,11 @@ func (c *Collection) FindByCompoundIndexRange(indexName string, opts CompoundInd
 		// stable tie buffer can normalize them only when the equality prefix
 		// fixes every component except one; otherwise later component values can
 		// separate equal logical keys non-adjacently.
-		if len(components)-len(opts.Prefix) > 1 {
+		prefixLen := len(opts.Prefix)
+		if len(opts.PrefixValues) > 0 {
+			prefixLen = len(opts.PrefixValues)
+		}
+		if len(components)-prefixLen > 1 {
 			return nil, false, errors.New("collections: stable document-ID ties require at most one unfixed compound component")
 		}
 	}
@@ -25781,51 +25803,60 @@ func compoundIndexRangeScanBounds(idx IndexDefinition, opts CompoundIndexRangeOp
 	if idx.ValueType != IndexValueBSONOrderedV2 {
 		return nil, nil, false, errors.New("collections: compound index range requires BSON v2 key format")
 	}
+	if len(opts.Prefix) > 0 && len(opts.PrefixValues) > 0 {
+		return nil, nil, false, errors.New("collections: compound index range cannot specify both Prefix and PrefixValues")
+	}
 	components := idx.Components
 	if len(components) == 0 {
 		components = []IndexComponent{{Field: idx.Field, Direction: IndexDirectionAscending}}
 	}
-	if len(opts.Prefix) > len(components) {
+	prefixLen := len(opts.Prefix)
+	if len(opts.PrefixValues) > 0 {
+		prefixLen = len(opts.PrefixValues)
+	}
+	if prefixLen > len(components) {
 		return nil, nil, false, errors.New("collections: compound index equality prefix exceeds component count")
 	}
 	prefix := make([]byte, 0)
-	for i, value := range opts.Prefix {
-		encoded, err := encodeBSONIndexComponentInDirection(value, components[i].Direction)
-		if err != nil {
-			return nil, nil, false, err
+	if len(opts.PrefixValues) > 0 {
+		for i, value := range opts.PrefixValues {
+			encoded, err := encodeAnyIndexComponentInDirectionV2(value, components[i].Direction)
+			if err != nil {
+				return nil, nil, false, err
+			}
+			prefix = append(prefix, encoded...)
 		}
-		prefix = append(prefix, encoded...)
+	} else {
+		for i, value := range opts.Prefix {
+			encoded, err := encodeBSONIndexComponentInDirection(value, components[i].Direction)
+			if err != nil {
+				return nil, nil, false, err
+			}
+			prefix = append(prefix, encoded...)
+		}
 	}
 	lowerBounded := !opts.Lower.Unbounded && opts.Lower.Value != nil
 	upperBounded := !opts.Upper.Unbounded && opts.Upper.Value != nil
-	if len(opts.Prefix) == len(components) && (lowerBounded || upperBounded) {
+	if prefixLen == len(components) && (lowerBounded || upperBounded) {
 		return nil, nil, false, errors.New("collections: compound index range has no suffix component after a full equality prefix")
 	}
 	prefixEndValue := prefixEnd(prefix)
 	if prefixEndValue == nil && len(prefix) != 0 {
 		return nil, nil, true, nil
 	}
-	if len(opts.Prefix) == len(components) {
+	if prefixLen == len(components) {
 		return prefix, prefixEndValue, false, nil
 	}
 	var lowerEncoded, upperEncoded []byte
 	var err error
 	if lowerBounded {
-		value, ok := opts.Lower.Value.(bson.RawValue)
-		if !ok {
-			return nil, nil, false, fmt.Errorf("collections: compound lower bound must be bson.RawValue, got %T", opts.Lower.Value)
-		}
-		lowerEncoded, err = encodeBSONIndexComponentInDirection(value, components[len(opts.Prefix)].Direction)
+		lowerEncoded, err = encodeAnyIndexComponentInDirectionV2(opts.Lower.Value, components[prefixLen].Direction)
 		if err != nil {
 			return nil, nil, false, err
 		}
 	}
 	if upperBounded {
-		value, ok := opts.Upper.Value.(bson.RawValue)
-		if !ok {
-			return nil, nil, false, fmt.Errorf("collections: compound upper bound must be bson.RawValue, got %T", opts.Upper.Value)
-		}
-		upperEncoded, err = encodeBSONIndexComponentInDirection(value, components[len(opts.Prefix)].Direction)
+		upperEncoded, err = encodeAnyIndexComponentInDirectionV2(opts.Upper.Value, components[prefixLen].Direction)
 		if err != nil {
 			return nil, nil, false, err
 		}
@@ -25833,7 +25864,7 @@ func compoundIndexRangeScanBounds(idx IndexDefinition, opts CompoundIndexRangeOp
 	start, end := bytes.Clone(prefix), prefixEndValue
 	// The encoded descending component reverses physical ordering, so exchange
 	// logical lower/upper bounds before applying ordinary lexicographic bounds.
-	if components[len(opts.Prefix)].Direction == IndexDirectionDescending {
+	if components[prefixLen].Direction == IndexDirectionDescending {
 		lowerEncoded, upperEncoded = upperEncoded, lowerEncoded
 		lowerBounded, upperBounded = upperBounded, lowerBounded
 		lowerInclusive, upperInclusive := opts.Upper.Inclusive, opts.Lower.Inclusive
@@ -27873,16 +27904,35 @@ func normalizeCollectionMetaSyntax(meta CollectionMeta) (CollectionMeta, error) 
 		if err != nil {
 			return CollectionMeta{}, fmt.Errorf("collections: invalid index %q value_type: %w", indexes[i].Name, err)
 		}
-		if valueType == IndexValueBSONOrderedV2 && documentFormat != DocumentFormatBSON {
-			return CollectionMeta{}, fmt.Errorf("collections: index %q BSON v2 key format requires BSON document_format", indexes[i].Name)
-		}
 		if valueType != IndexValueBSONOrderedV2 && (len(components) != 1 || components[0].Direction != IndexDirectionAscending) {
 			return CollectionMeta{}, fmt.Errorf("collections: index %q compound or descending components require BSON v2 key format", indexes[i].Name)
 		}
-		if indexes[i].MultiKey && (len(components) > 1 || components[0].Direction == IndexDirectionDescending) {
-			// Ordered BSON v2 compound and descending extraction deliberately fails
-			// closed on arrays; do not publish a multikey contract they cannot honor.
-			return CollectionMeta{}, fmt.Errorf("collections: index %q ordered BSON v2 components do not support multikey", indexes[i].Name)
+		if indexes[i].PartialFilter != nil {
+			pf, err := normalizeIndexPartialFilter(indexes[i].PartialFilter)
+			if err != nil {
+				return CollectionMeta{}, fmt.Errorf("collections: invalid index %q %w", indexes[i].Name, err)
+			}
+			indexes[i].PartialFilter = pf
+		}
+		if indexes[i].ExpireAfterSeconds != nil {
+			secs := *indexes[i].ExpireAfterSeconds
+			if secs < 0 {
+				return CollectionMeta{}, fmt.Errorf("collections: index %q expire_after_seconds must be non-negative, got %d", indexes[i].Name, secs)
+			}
+			if len(components) != 1 {
+				return CollectionMeta{}, fmt.Errorf("collections: TTL index %q must be single-field", indexes[i].Name)
+			}
+			if indexes[i].Unique {
+				return CollectionMeta{}, fmt.Errorf("collections: TTL index %q cannot be unique", indexes[i].Name)
+			}
+			if indexes[i].MultiKey {
+				return CollectionMeta{}, fmt.Errorf("collections: TTL index %q cannot be multikey", indexes[i].Name)
+			}
+			if valueType == IndexValueBool {
+				return CollectionMeta{}, fmt.Errorf("collections: TTL index %q cannot use bool value_type", indexes[i].Name)
+			}
+			v := secs
+			indexes[i].ExpireAfterSeconds = &v
 		}
 		indexes[i].ValueType = valueType
 		if _, err := backendRootStoragePolicy(indexes[i].StoragePolicy); err != nil {
@@ -28282,6 +28332,11 @@ func copyIndexDefinitions(in []IndexDefinition) []IndexDefinition {
 	out := append([]IndexDefinition(nil), in...)
 	for i := range out {
 		out[i].Components = append([]IndexComponent(nil), out[i].Components...)
+		out[i].PartialFilter = cloneIndexPartialFilter(out[i].PartialFilter)
+		if out[i].ExpireAfterSeconds != nil {
+			v := *out[i].ExpireAfterSeconds
+			out[i].ExpireAfterSeconds = &v
+		}
 	}
 	return out
 }
@@ -28388,7 +28443,16 @@ func collectionMetaValuesEqual(a, b CollectionMeta) bool {
 }
 
 func indexDefinitionValuesEqual(a, b IndexDefinition) bool {
-	if a.Name != b.Name || a.Field != b.Field || a.ValueType != b.ValueType || a.Unique != b.Unique || a.MultiKey != b.MultiKey || a.StoragePolicy != b.StoragePolicy || len(a.Components) != len(b.Components) {
+	if a.Name != b.Name || a.Field != b.Field || a.ValueType != b.ValueType || a.Unique != b.Unique || a.MultiKey != b.MultiKey || a.StoragePolicy != b.StoragePolicy || a.Sparse != b.Sparse || len(a.Components) != len(b.Components) {
+		return false
+	}
+	if (a.ExpireAfterSeconds == nil) != (b.ExpireAfterSeconds == nil) {
+		return false
+	}
+	if a.ExpireAfterSeconds != nil && *a.ExpireAfterSeconds != *b.ExpireAfterSeconds {
+		return false
+	}
+	if !indexPartialFilterValuesEqual(a.PartialFilter, b.PartialFilter) {
 		return false
 	}
 	for i := range a.Components {
@@ -28517,14 +28581,22 @@ func plannerIndexes(indexes []IndexDefinition) []indexDefinition {
 	out := make([]indexDefinition, len(indexes))
 	for i, idx := range indexes {
 		policy, _ := backendRootStoragePolicy(idx.StoragePolicy)
+		var expireCopy *int64
+		if idx.ExpireAfterSeconds != nil {
+			v := *idx.ExpireAfterSeconds
+			expireCopy = &v
+		}
 		out[i] = indexDefinition{
-			name:          idx.Name,
-			field:         idx.Field,
-			valueType:     idx.ValueType,
-			unique:        idx.Unique,
-			multiKey:      idx.MultiKey,
-			storagePolicy: policy,
-			components:    append([]IndexComponent(nil), idx.Components...),
+			name:               idx.Name,
+			field:              idx.Field,
+			valueType:          idx.ValueType,
+			unique:             idx.Unique,
+			multiKey:           idx.MultiKey,
+			storagePolicy:      policy,
+			components:         append([]IndexComponent(nil), idx.Components...),
+			sparse:             idx.Sparse,
+			partialFilter:      cloneIndexPartialFilter(idx.PartialFilter),
+			expireAfterSeconds: expireCopy,
 		}
 	}
 	return out

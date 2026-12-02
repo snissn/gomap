@@ -61,26 +61,42 @@ func TestCompoundBSONIndexMetadataAndMutationContract(t *testing.T) {
 	}
 }
 
-func TestCompoundBSONIndexRejectsMultiKeyDefinitionBeforeCatalogMutation(t *testing.T) {
-	for _, def := range []IndexDefinition{
-		{Name: "tenant_created", Components: []IndexComponent{{Field: "tenant", Direction: IndexDirectionAscending}, {Field: "createdAt", Direction: IndexDirectionDescending}}, ValueType: IndexValueBSONOrderedV2, MultiKey: true},
-		{Name: "created_desc", Components: []IndexComponent{{Field: "createdAt", Direction: IndexDirectionDescending}}, ValueType: IndexValueBSONOrderedV2, MultiKey: true},
-	} {
-		t.Run(def.Name, func(t *testing.T) {
-			db, err := backenddb.Open(backenddb.Options{Dir: t.TempDir()})
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer func() { _ = db.Close() }()
-			mgr := NewCollectionManager(db)
-			_, err = mgr.CreateCollection(&CollectionMeta{Name: "events", Options: CollectionOptions{DocumentFormat: DocumentFormatBSON}, Indexes: []IndexDefinition{def}})
-			if err == nil || !strings.Contains(err.Error(), "do not support multikey") {
-				t.Fatalf("CreateCollection ordered BSON v2 multikey err=%v want rejection", err)
-			}
-			if _, err := mgr.OpenCollection("events"); err == nil {
-				t.Fatal("ordered BSON v2 multikey rejection published collection metadata")
-			}
-		})
+func TestCompoundBSONIndexMultiKeyAllowsSingleArrayAndRejectsMultipleArrays(t *testing.T) {
+	db, err := backenddb.Open(backenddb.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	mgr := NewCollectionManager(db)
+	def := IndexDefinition{
+		Name:       "tags_created",
+		Components: []IndexComponent{{Field: "tags", Direction: IndexDirectionAscending}, {Field: "createdAt", Direction: IndexDirectionDescending}},
+		ValueType:  IndexValueBSONOrderedV2,
+		MultiKey:   true,
+	}
+	if _, err := mgr.CreateCollection(&CollectionMeta{Name: "events", Options: CollectionOptions{DocumentFormat: DocumentFormatBSON}, Indexes: []IndexDefinition{def}}); err != nil {
+		t.Fatalf("CreateCollection compound multikey: %v", err)
+	}
+	col, err := mgr.OpenCollection("events")
+	if err != nil {
+		t.Fatal(err)
+	}
+	good, err := bson.Marshal(bson.D{{Key: "_id", Value: "d1"}, {Key: "tags", Value: bson.A{"go", "db", "go"}}, {Key: "createdAt", Value: int32(10)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := col.Insert([]byte("d1"), good); err != nil {
+		t.Fatalf("single-array compound multikey insert failed: %v", err)
+	}
+	bad, err := bson.Marshal(bson.D{{Key: "_id", Value: "d2"}, {Key: "tags", Value: bson.A{"go"}}, {Key: "createdAt", Value: bson.A{int32(10), int32(20)}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := col.Insert([]byte("d2"), bad); err == nil || !strings.Contains(err.Error(), "multiple array-valued components") {
+		t.Fatalf("multi-array compound insert err=%v want multiple-array rejection", err)
+	}
+	if got, err := col.Get([]byte("d2")); err != nil || got != nil {
+		t.Fatalf("rejected multi-array insert mutated primary: doc=%q err=%v", got, err)
 	}
 }
 

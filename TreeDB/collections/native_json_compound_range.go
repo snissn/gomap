@@ -31,7 +31,11 @@ func (c *Collection) findNativeCompoundIndexRange(name string, opts CompoundInde
 		return nil, false, nil
 	}
 	components := max(1, len(index.Components))
-	if opts.StableDocumentIDTies && components-len(opts.Prefix) > 1 {
+	prefixLen := len(opts.Prefix)
+	if len(opts.PrefixValues) > 0 {
+		prefixLen = len(opts.PrefixValues)
+	}
+	if opts.StableDocumentIDTies && components-prefixLen > 1 {
 		return nil, false, errors.New("collections: stable document-ID ties require at most one unfixed compound component")
 	}
 	if r.collection == nil {
@@ -55,6 +59,11 @@ func (c *Collection) findNativeCompoundIndexRange(name string, opts CompoundInde
 		return nil
 	}
 	for _, value := range opts.Prefix {
+		if err = addBound(value); err != nil {
+			return nil, false, err
+		}
+	}
+	for _, value := range opts.PrefixValues {
 		if err = addBound(value); err != nil {
 			return nil, false, err
 		}

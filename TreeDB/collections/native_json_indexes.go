@@ -219,22 +219,23 @@ func nativeIndexQueryCharge(index IndexDefinition, value any) (uint64, error) {
 	bytesNeeded := uint64(32)
 	var scratch uint64
 	if index.ValueType == IndexValueBSONOrderedV2 {
-		if raw, ok := value.(bson.RawValue); ok {
-			capacity, err := nativeJSONEncodedCapacity(len(raw.Value), []IndexDefinition{index})
-			if err != nil {
-				return 0, err
-			}
-			bytesNeeded = max(bytesNeeded, uint64(capacity))
-			// The maintained exact numeric codec caps decimal digits. Its big.Int
-			// normalization and canonical decode need that bound even for an
-			// eight-byte float. The original decoder allowance is applied to
-			// the larger of raw payload and that maintained digit limit.
-			source := max(uint64(len(raw.Value)), uint64(bsonIndexKeyNumericV2MaxDigits))
-			if source > ^uint64(0)/128 {
-				return 0, memtable.ErrCOWCapacity
-			}
-			scratch = memtable.COWAllocationCharge(source * 128)
+		sourceLen := 0
+		switch v := value.(type) {
+		case bson.RawValue:
+			sourceLen = len(v.Value)
+		case string:
+			sourceLen = len(v)
 		}
+		capacity, err := nativeJSONEncodedCapacity(sourceLen, []IndexDefinition{index})
+		if err != nil {
+			return 0, err
+		}
+		bytesNeeded = max(bytesNeeded, uint64(capacity))
+		source := max(uint64(sourceLen), uint64(bsonIndexKeyNumericV2MaxDigits))
+		if source > ^uint64(0)/128 {
+			return 0, memtable.ErrCOWCapacity
+		}
+		scratch = memtable.COWAllocationCharge(source * 128)
 	} else if text, ok := value.(string); ok {
 		if uint64(len(text)) > (^uint64(0)-bytesNeeded)/2 {
 			return 0, memtable.ErrCOWCapacity

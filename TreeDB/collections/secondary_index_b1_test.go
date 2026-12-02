@@ -1,0 +1,819 @@
+package collections
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+	"testing"
+	"time"
+
+	backenddb "github.com/snissn/gomap/TreeDB/db"
+	"go.mongodb.org/mongo-driver/v2/bson"
+)
+
+func b1MarshalDoc(t *testing.T, format DocumentFormat, fields map[string]any) []byte {
+	t.Helper()
+	if format == DocumentFormatBSON {
+		raw, err := bson.Marshal(fields)
+		if err != nil {
+			t.Fatalf("bson.Marshal: %v", err)
+		}
+		return raw
+	}
+	raw, err := json.Marshal(fields)
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	if format == DocumentFormatTemplateV1 {
+		enc, err := EncodeTemplateV1DocumentJSON(raw)
+		if err != nil {
+			t.Fatalf("EncodeTemplateV1DocumentJSON: %v", err)
+		}
+		return enc
+	}
+	return raw
+}
+
+func b1Formats() []DocumentFormat {
+	return []DocumentFormat{DocumentFormatJSON, DocumentFormatTemplateV1, DocumentFormatBSON}
+}
+
+func TestCompoundOrderedIndexAcrossAllFormats(t *testing.T) {
+	for _, format := range b1Formats() {
+		t.Run(string(format), func(t *testing.T) {
+			dir := t.TempDir()
+			openDB := func() (*backenddb.DB, *CollectionManager) {
+				db, err := backenddb.Open(backenddb.Options{Dir: dir})
+				if err != nil {
+					t.Fatalf("open: %v", err)
+				}
+				return db, NewCollectionManager(db)
+			}
+
+			db, mgr := openDB()
+			_, err := mgr.CreateCollection(&CollectionMeta{
+				Name:    "events",
+				Options: CollectionOptions{DocumentFormat: format},
+			})
+			if err != nil {
+				t.Fatalf("CreateCollection: %v", err)
+			}
+			col, err := mgr.OpenCollection("events")
+			if err != nil {
+				t.Fatalf("OpenCollection: %v", err)
+			}
+
+			// Insert initial rows before CreateIndex to exercise backfill.
+			_, err = col.InsertBatch(
+				[][]byte{[]byte("d1"), []byte("d2"), []byte("d3")},
+				[][]byte{
+					b1MarshalDoc(t, format, map[string]any{"_id": "d1", "tenant": "acme", "score": int64(10), "seq": int64(1)}),
+					b1MarshalDoc(t, format, map[string]any{"_id": "d2", "tenant": "acme", "score": int64(30), "seq": int64(2)}),
+					b1MarshalDoc(t, format, map[string]any{"_id": "d3", "tenant": "beta", "score": int64(20), "seq": int64(3)}),
+				},
+			)
+			if err != nil {
+				t.Fatalf("InsertBatch initial: %v", err)
+			}
+
+			// Create 3-component asc/desc/asc compound index (backfills d1..d3).
+			if _, err := col.CreateIndex(IndexDefinition{
+				Name:      "tenant_score_seq",
+				ValueType: IndexValueBSONOrderedV2,
+				Components: []IndexComponent{
+					{Field: "tenant", Direction: IndexDirectionAscending},
+					{Field: "score", Direction: IndexDirectionDescending},
+					{Field: "seq", Direction: IndexDirectionAscending},
+				},
+			}); err != nil {
+				t.Fatalf("CreateIndex: %v", err)
+			}
+
+			// Insert single doc d4.
+			if _, err := col.Insert([]byte("d4"), b1MarshalDoc(t, format, map[string]any{"_id": "d4", "tenant": "acme", "score": int64(20), "seq": int64(4)})); err != nil {
+				t.Fatalf("Insert d4: %v", err)
+			}
+
+			// Query tenant="acme" -> score DESC => d2(30), d4(20), d1(10).
+			ids, truncated, err := col.FindByCompoundIndexRange("tenant_score_seq", CompoundIndexRangeOptions{
+				PrefixValues: []any{"acme"},
+				Limit:        10,
+			})
+			if err != nil || truncated {
+				t.Fatalf("FindByCompoundIndexRange err=%v truncated=%v", err, truncated)
+			}
+			got := b1IDsToStrings(ids)
+			want := []string{"d2", "d4", "d1"}
+			if !stringsSliceEqual(got, want) {
+				t.Fatalf("acme order=%v want %v", got, want)
+			}
+
+			// UpdateBatch: raise d1 score from 10 -> 50.
+			d1Updated := b1MarshalDoc(t, format, map[string]any{"_id": "d1", "tenant": "acme", "score": int64(50), "seq": int64(1)})
+			if _, err := col.UpdateBatch([]UpdateBatchItem{{
+				DocumentID: []byte("d1"),
+				Update:     func([]byte) ([]byte, bool, error) { return d1Updated, true, nil },
+			}}); err != nil {
+				t.Fatalf("UpdateBatch: %v", err)
+			}
+
+			// Delete d4.
+			if _, err := col.DeleteBatch([][]byte{[]byte("d4")}); err != nil {
+				t.Fatalf("DeleteBatch: %v", err)
+			}
+
+			// Range on score in [25, 60] for tenant="acme" -> d1(50), d2(30).
+			ids, truncated, err = col.FindByCompoundIndexRange("tenant_score_seq", CompoundIndexRangeOptions{
+				PrefixValues: []any{"acme"},
+				Lower:        IndexRangeBound{Value: int64(25), Inclusive: true},
+				Upper:        IndexRangeBound{Value: int64(60), Inclusive: true},
+				Limit:        10,
+			})
+			if err != nil || truncated {
+				t.Fatalf("range after update/delete err=%v truncated=%v", err, truncated)
+			}
+			if got := b1IDsToStrings(ids); !stringsSliceEqual(got, []string{"d1", "d2"}) {
+				t.Fatalf("acme range=%v want [d1 d2]", got)
+			}
+
+			// Close & reopen to verify persisted schema + roots + WAL replay.
+			if err := mgr.Close(); err != nil {
+				t.Fatalf("mgr.Close: %v", err)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatalf("db.Close: %v", err)
+			}
+
+			db, mgr = openDB()
+			defer func() {
+				_ = mgr.Close()
+				_ = db.Close()
+			}()
+			col, err = mgr.OpenCollection("events")
+			if err != nil {
+				t.Fatalf("reopen OpenCollection: %v", err)
+			}
+			ids, truncated, err = col.FindByCompoundIndexRange("tenant_score_seq", CompoundIndexRangeOptions{
+				PrefixValues: []any{"acme"},
+				Limit:        10,
+			})
+			if err != nil || truncated {
+				t.Fatalf("reopen FindByCompoundIndexRange err=%v truncated=%v", err, truncated)
+			}
+			if got := b1IDsToStrings(ids); !stringsSliceEqual(got, []string{"d1", "d2"}) {
+				t.Fatalf("reopen acme=%v want [d1 d2]", got)
+			}
+		})
+	}
+}
+
+func TestCompoundMultiKeySingleAndDualArrayAcrossFormats(t *testing.T) {
+	for _, format := range b1Formats() {
+		t.Run(string(format), func(t *testing.T) {
+			db, err := backenddb.Open(backenddb.Options{Dir: t.TempDir()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = db.Close() }()
+			mgr := NewCollectionManager(db)
+			defer func() { _ = mgr.Close() }()
+
+			_, err = mgr.CreateCollection(&CollectionMeta{
+				Name:    "items",
+				Options: CollectionOptions{DocumentFormat: format},
+				Indexes: []IndexDefinition{{
+					Name:      "tags_rank",
+					ValueType: IndexValueBSONOrderedV2,
+					MultiKey:  true,
+					Components: []IndexComponent{
+						{Field: "tags", Direction: IndexDirectionAscending},
+						{Field: "rank", Direction: IndexDirectionDescending},
+					},
+				}},
+			})
+			if err != nil {
+				t.Fatalf("CreateCollection: %v", err)
+			}
+			col, err := mgr.OpenCollection("items")
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// Single array component with duplicate elements -> deduped cleanly.
+			_, err = col.InsertBatch(
+				[][]byte{[]byte("a"), []byte("b")},
+				[][]byte{
+					b1MarshalDoc(t, format, map[string]any{"_id": "a", "tags": []string{"go", "db", "go"}, "rank": int64(5)}),
+					b1MarshalDoc(t, format, map[string]any{"_id": "b", "tags": []string{"go", "ml"}, "rank": int64(10)}),
+				},
+			)
+			if err != nil {
+				t.Fatalf("InsertBatch single-array multikey: %v", err)
+			}
+
+			ids, _, err := col.FindByCompoundIndexRange("tags_rank", CompoundIndexRangeOptions{
+				PrefixValues: []any{"go"},
+				Limit:        10,
+			})
+			if err != nil {
+				t.Fatalf("FindByCompoundIndexRange: %v", err)
+			}
+			if got := b1IDsToStrings(ids); !stringsSliceEqual(got, []string{"b", "a"}) {
+				t.Fatalf("tags=go rank DESC got=%v want [b a]", got)
+			}
+
+			// Two array-valued components in the same compound index MUST fail closed.
+			badDoc := b1MarshalDoc(t, format, map[string]any{"_id": "bad", "tags": []string{"go"}, "rank": []int64{1, 2}})
+			if _, err := col.Insert([]byte("bad"), badDoc); err == nil || !strings.Contains(err.Error(), "multiple array-valued components") {
+				t.Fatalf("dual-array compound insert err=%v want multiple-array error", err)
+			}
+			if doc, err := col.Get([]byte("bad")); err != nil || doc != nil {
+				t.Fatalf("failed dual-array insert leaked primary doc=%q err=%v", doc, err)
+			}
+		})
+	}
+}
+
+func TestSparseAndPartialFilterIndexesAcrossFormats(t *testing.T) {
+	for _, format := range b1Formats() {
+		t.Run(string(format), func(t *testing.T) {
+			dir := t.TempDir()
+			db, err := backenddb.Open(backenddb.Options{Dir: dir})
+			if err != nil {
+				t.Fatal(err)
+			}
+			mgr := NewCollectionManager(db)
+
+			pf := &IndexPartialFilter{
+				Conditions: []IndexPartialCondition{
+					{Field: "status", Op: IndexPartialOpEq, Value: "active"},
+					{Field: "score", Op: IndexPartialOpGte, Value: int64(10)},
+					{Field: "tier", Op: IndexPartialOpIn, Values: []any{"pro", "enterprise"}},
+					{Field: "deleted", Op: IndexPartialOpExists, Value: false},
+				},
+			}
+
+			_, err = mgr.CreateCollection(&CollectionMeta{
+				Name:    "users",
+				Options: CollectionOptions{DocumentFormat: format},
+				Indexes: []IndexDefinition{
+					{
+						Name:      "sparse_email",
+						Field:     "email",
+						ValueType: IndexValueBSONOrderedV2,
+						Sparse:    true,
+					},
+					{
+						Name:          "partial_active_score",
+						Field:         "score",
+						ValueType:     IndexValueBSONOrderedV2,
+						PartialFilter: pf,
+					},
+				},
+			})
+			if err != nil {
+				t.Fatalf("CreateCollection: %v", err)
+			}
+			col, err := mgr.OpenCollection("users")
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			_, err = col.InsertBatch(
+				[][]byte{[]byte("u1"), []byte("u2"), []byte("u3"), []byte("u4")},
+				[][]byte{
+					b1MarshalDoc(t, format, map[string]any{"_id": "u1", "email": "a@ex.com", "status": "active", "score": int64(20), "tier": "pro"}),
+					b1MarshalDoc(t, format, map[string]any{"_id": "u2", "email": nil, "status": "active", "score": int64(5), "tier": "pro"}),
+					b1MarshalDoc(t, format, map[string]any{"_id": "u3", "status": "inactive", "score": int64(50), "tier": "enterprise"}),
+					b1MarshalDoc(t, format, map[string]any{"_id": "u4", "email": "d@ex.com", "status": "active", "score": int64(30), "tier": "enterprise", "deleted": true}),
+				},
+			)
+			if err != nil {
+				t.Fatalf("InsertBatch: %v", err)
+			}
+
+			// Sparse index must contain only u1 and u4 (skipping u2 null and u3 missing).
+			sparseRes, err := col.RunCoveringIndexQuery(context.Background(), CoveringIndexQueryRequest{
+				IndexName:            "sparse_email",
+				Kind:                 CoveringIndexQueryCount,
+				AllowPartialOrSparse: true,
+			})
+			if err != nil {
+				t.Fatalf("sparse covering count: %v", err)
+			}
+			if sparseRes.Count != 2 {
+				t.Fatalf("sparse_email count=%d want 2", sparseRes.Count)
+			}
+
+			// Partial index must contain only u1 initially.
+			partialRes, err := col.RunCoveringIndexQuery(context.Background(), CoveringIndexQueryRequest{
+				IndexName:          "partial_active_score",
+				Kind:               CoveringIndexQueryCount,
+				QueryPartialFilter: pf,
+			})
+			if err != nil {
+				t.Fatalf("partial covering count: %v", err)
+			}
+			if partialRes.Count != 1 {
+				t.Fatalf("partial_active_score count=%d want 1", partialRes.Count)
+			}
+
+			// Update u1 -> stops matching (status=paused), u3 -> starts matching (status=active).
+			u1Updated := b1MarshalDoc(t, format, map[string]any{"_id": "u1", "email": "a@ex.com", "status": "paused", "score": int64(20), "tier": "pro"})
+			u3Updated := b1MarshalDoc(t, format, map[string]any{"_id": "u3", "email": "c@ex.com", "status": "active", "score": int64(50), "tier": "enterprise"})
+			if _, err := col.UpdateBatch([]UpdateBatchItem{
+				{DocumentID: []byte("u1"), Update: func([]byte) ([]byte, bool, error) { return u1Updated, true, nil }},
+				{DocumentID: []byte("u3"), Update: func([]byte) ([]byte, bool, error) { return u3Updated, true, nil }},
+			}); err != nil {
+				t.Fatalf("UpdateBatch: %v", err)
+			}
+
+			// Now partial_active_score should contain ONLY u3 (score=50).
+			ids, err := col.FindByIndexValue("partial_active_score", int64(20))
+			if err != nil {
+				t.Fatalf("FindByIndexValue u1 old: %v", err)
+			}
+			if len(ids) != 0 {
+				t.Fatalf("expected u1 removed from partial index, got %q", ids)
+			}
+			ids, err = col.FindByIndexValue("partial_active_score", int64(50))
+			if err != nil {
+				t.Fatalf("FindByIndexValue u3 new: %v", err)
+			}
+			if got := b1IDsToStrings(ids); !stringsSliceEqual(got, []string{"u3"}) {
+				t.Fatalf("expected [u3] in partial index, got %v", got)
+			}
+
+			// Reopen and verify persisted partial/sparse metadata and entries.
+			if err := mgr.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			db, err = backenddb.Open(backenddb.Options{Dir: dir})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = db.Close() }()
+			mgr = NewCollectionManager(db)
+			defer func() { _ = mgr.Close() }()
+			col, err = mgr.OpenCollection("users")
+			if err != nil {
+				t.Fatal(err)
+			}
+			reopenRes, err := col.RunCoveringIndexQuery(context.Background(), CoveringIndexQueryRequest{
+				IndexName:          "partial_active_score",
+				Kind:               CoveringIndexQueryCount,
+				QueryPartialFilter: pf,
+			})
+			if err != nil || reopenRes.Count != 1 {
+				t.Fatalf("reopen partial count=%d err=%v want 1", reopenRes.Count, err)
+			}
+		})
+	}
+}
+
+func TestTTLExpirationAndSweeperAcrossFormats(t *testing.T) {
+	expireSec := int64(60)
+	negSec := int64(-1)
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+
+	// Validation checks.
+	{
+		db, err := backenddb.Open(backenddb.Options{Dir: t.TempDir()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mgr := NewCollectionManager(db)
+		_, err = mgr.CreateCollection(&CollectionMeta{
+			Name: "bad_ttl",
+			Indexes: []IndexDefinition{{
+				Name: "ttl_neg", Field: "ts", ValueType: IndexValueInt64, ExpireAfterSeconds: &negSec,
+			}},
+		})
+		if err == nil {
+			t.Fatal("expected negative expire_after_seconds rejection")
+		}
+		_, err = mgr.CreateCollection(&CollectionMeta{
+			Name: "bad_ttl_unique",
+			Indexes: []IndexDefinition{{
+				Name: "ttl_u", Field: "ts", ValueType: IndexValueInt64, Unique: true, ExpireAfterSeconds: &expireSec,
+			}},
+		})
+		if err == nil {
+			t.Fatal("expected unique TTL rejection")
+		}
+		_ = mgr.Close()
+		_ = db.Close()
+	}
+
+	for _, format := range b1Formats() {
+		t.Run(string(format), func(t *testing.T) {
+			db, err := backenddb.Open(backenddb.Options{Dir: t.TempDir()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = db.Close() }()
+			mgr := NewCollectionManager(db)
+			defer func() { _ = mgr.Close() }()
+
+			_, err = mgr.CreateCollection(&CollectionMeta{
+				Name:    "sessions",
+				Options: CollectionOptions{DocumentFormat: format},
+				Indexes: []IndexDefinition{
+					{Name: "ttl_ts", Field: "created_at", ValueType: IndexValueBSONOrderedV2, ExpireAfterSeconds: &expireSec},
+					{Name: "by_user", Field: "user", ValueType: IndexValueString},
+				},
+			})
+			if err != nil {
+				t.Fatalf("CreateCollection: %v", err)
+			}
+			col, err := mgr.OpenCollection("sessions")
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			expiredSecVal := now.Add(-120 * time.Second).Unix()
+			expiredMillisVal := now.Add(-90 * time.Second).UnixMilli()
+			expiredRFC3339 := now.Add(-75 * time.Second).Format(time.RFC3339Nano)
+			freshSecVal := now.Add(-10 * time.Second).Unix()
+
+			docs := [][]byte{
+				b1MarshalDoc(t, format, map[string]any{"_id": "s1", "user": "alice", "created_at": expiredSecVal}),
+				b1MarshalDoc(t, format, map[string]any{"_id": "s2", "user": "bob", "created_at": expiredMillisVal}),
+				b1MarshalDoc(t, format, map[string]any{"_id": "s3", "user": "carol", "created_at": expiredRFC3339}),
+				b1MarshalDoc(t, format, map[string]any{"_id": "s4", "user": "dave", "created_at": freshSecVal}),
+			}
+			ids := [][]byte{[]byte("s1"), []byte("s2"), []byte("s3"), []byte("s4")}
+			if format == DocumentFormatBSON {
+				docs = append(docs, b1MarshalDoc(t, format, map[string]any{"_id": "s5", "user": "erin", "created_at": bson.NewDateTimeFromTime(now.Add(-180 * time.Second))}))
+				ids = append(ids, []byte("s5"))
+			}
+
+			if _, err := col.InsertBatch(ids, docs); err != nil {
+				t.Fatalf("InsertBatch: %v", err)
+			}
+
+			// First purge with maxDeletes=2 -> deletes 2, sets Truncated=true.
+			st1, err := col.PurgeExpiredTTL(context.Background(), now, 2)
+			if err != nil {
+				t.Fatalf("PurgeExpiredTTL(2): %v", err)
+			}
+			if st1.DocsDeleted != 2 || !st1.Truncated {
+				t.Fatalf("st1=%+v want DocsDeleted=2 Truncated=true", st1)
+			}
+
+			// Second purge unlimited -> deletes remaining expired docs, leaves s4.
+			st2, err := col.PurgeExpiredTTL(context.Background(), now, 0)
+			if err != nil {
+				t.Fatalf("PurgeExpiredTTL(0): %v", err)
+			}
+			wantRemaining := 1
+			if format == DocumentFormatBSON {
+				wantRemaining = 2
+			}
+			if st2.DocsDeleted != wantRemaining || st2.Truncated {
+				t.Fatalf("st2=%+v want DocsDeleted=%d Truncated=false", st2, wantRemaining)
+			}
+
+			// Verify s4 remains and secondary index by_user for alice is gone.
+			if got, err := col.Get([]byte("s4")); err != nil || got == nil {
+				t.Fatalf("fresh doc s4 missing: doc=%q err=%v", got, err)
+			}
+			if aliceIDs, err := col.FindByIndex("by_user", "alice"); err != nil || len(aliceIDs) != 0 {
+				t.Fatalf("expired doc secondary index leaked: ids=%q err=%v", aliceIDs, err)
+			}
+		})
+	}
+
+	// Background TTL sweeper lifecycle & zero goroutine leak on Close().
+	t.Run("background_sweeper", func(t *testing.T) {
+		db, err := backenddb.Open(backenddb.Options{Dir: t.TempDir()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = db.Close() }()
+		mgr := NewCollectionManager(db)
+		zeroSec := int64(0)
+		_, err = mgr.CreateCollection(&CollectionMeta{
+			Name: "ephemeral",
+			Indexes: []IndexDefinition{{
+				Name: "ttl_ts", Field: "ts", ValueType: IndexValueInt64, ExpireAfterSeconds: &zeroSec,
+			}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		col, err := mgr.OpenCollection("ephemeral")
+		if err != nil {
+			t.Fatal(err)
+		}
+		oldTs := time.Now().UTC().Add(-10 * time.Second).Unix()
+		if _, err := col.Insert([]byte("old1"), b1MarshalDoc(t, DocumentFormatJSON, map[string]any{"_id": "old1", "ts": oldTs})); err != nil {
+			t.Fatal(err)
+		}
+		if err := mgr.StartTTLSweeper(15 * time.Millisecond); err != nil {
+			t.Fatalf("StartTTLSweeper: %v", err)
+		}
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			doc, err := col.Get([]byte("old1"))
+			if err == nil && doc == nil {
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		if doc, err := col.Get([]byte("old1")); err != nil || doc != nil {
+			t.Fatalf("background sweeper did not purge old1: doc=%q err=%v", doc, err)
+		}
+		if err := mgr.Close(); err != nil {
+			t.Fatalf("mgr.Close with active TTL sweeper: %v", err)
+		}
+	})
+}
+
+func TestCoveringIndexQueryAcrossFormats(t *testing.T) {
+	for _, format := range b1Formats() {
+		t.Run(string(format), func(t *testing.T) {
+			db, err := backenddb.Open(backenddb.Options{Dir: t.TempDir()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = db.Close() }()
+			mgr := NewCollectionManager(db)
+			defer func() { _ = mgr.Close() }()
+
+			_, err = mgr.CreateCollection(&CollectionMeta{
+				Name:    "metrics",
+				Options: CollectionOptions{DocumentFormat: format},
+				Indexes: []IndexDefinition{
+					{
+						Name:      "region_latency",
+						ValueType: IndexValueBSONOrderedV2,
+						Components: []IndexComponent{
+							{Field: "region", Direction: IndexDirectionAscending},
+							{Field: "latency", Direction: IndexDirectionAscending},
+						},
+					},
+					{
+						Name:      "tags_mk",
+						Field:     "tags",
+						ValueType: IndexValueString,
+						MultiKey:  true,
+					},
+					{
+						Name:      "sparse_code",
+						Field:     "code",
+						ValueType: IndexValueString,
+						Sparse:    true,
+					},
+				},
+			})
+			if err != nil {
+				t.Fatalf("CreateCollection: %v", err)
+			}
+			col, err := mgr.OpenCollection("metrics")
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			_, err = col.InsertBatch(
+				[][]byte{[]byte("m1"), []byte("m2"), []byte("m3"), []byte("m4"), []byte("m5")},
+				[][]byte{
+					b1MarshalDoc(t, format, map[string]any{"_id": "m1", "region": "us", "latency": int64(10), "tags": []string{"a", "b"}, "code": "x"}),
+					b1MarshalDoc(t, format, map[string]any{"_id": "m2", "region": "us", "latency": int64(30), "tags": []string{"b"}}),
+					b1MarshalDoc(t, format, map[string]any{"_id": "m3", "region": "us", "latency": int64(20), "tags": []string{"a"}}),
+					b1MarshalDoc(t, format, map[string]any{"_id": "m4", "region": "eu", "latency": int64(5), "tags": []string{"c"}}),
+					b1MarshalDoc(t, format, map[string]any{"_id": "m5", "region": "eu", "latency": int64(15), "tags": []string{"c"}}),
+				},
+			)
+			if err != nil {
+				t.Fatalf("InsertBatch: %v", err)
+			}
+
+			ctx := context.Background()
+
+			// 1. COUNT(*)
+			cnt, err := col.RunCoveringIndexQuery(ctx, CoveringIndexQueryRequest{
+				IndexName: "region_latency",
+				Kind:      CoveringIndexQueryCount,
+				Prefix:    []any{"us"},
+			})
+			if err != nil {
+				t.Fatalf("COUNT: %v", err)
+			}
+			if cnt.Count != 3 || cnt.Diagnostics.PrimaryDocsRead != 0 || cnt.Diagnostics.IndexEntriesScanned != 3 {
+				t.Fatalf("COUNT got=%+v want Count=3 PrimaryDocsRead=0 Scanned=3", cnt)
+			}
+
+			// 2. MIN / MAX on latency for region="us"
+			minRes, err := col.RunCoveringIndexQuery(ctx, CoveringIndexQueryRequest{
+				IndexName:       "region_latency",
+				Kind:            CoveringIndexQueryMin,
+				Prefix:          []any{"us"},
+				TargetComponent: 1,
+			})
+			if err != nil || !minRes.HasScalar || minRes.Scalar.Int64 != 10 || minRes.Diagnostics.PrimaryDocsRead != 0 {
+				t.Fatalf("MIN got=%+v err=%v want 10", minRes, err)
+			}
+			maxRes, err := col.RunCoveringIndexQuery(ctx, CoveringIndexQueryRequest{
+				IndexName:       "region_latency",
+				Kind:            CoveringIndexQueryMax,
+				Prefix:          []any{"us"},
+				TargetComponent: 1,
+			})
+			if err != nil || !maxRes.HasScalar || maxRes.Scalar.Int64 != 30 || maxRes.Diagnostics.PrimaryDocsRead != 0 {
+				t.Fatalf("MAX got=%+v err=%v want 30", maxRes, err)
+			}
+
+			// 3. DISTINCT on region
+			distRes, err := col.RunCoveringIndexQuery(ctx, CoveringIndexQueryRequest{
+				IndexName:       "region_latency",
+				Kind:            CoveringIndexQueryDistinct,
+				TargetComponent: 0,
+			})
+			if err != nil || len(distRes.DistinctValues) != 2 || distRes.DistinctValues[0].String != "eu" || distRes.DistinctValues[1].String != "us" {
+				t.Fatalf("DISTINCT got=%+v err=%v want [eu us]", distRes, err)
+			}
+
+			// 4. GROUP BY region with COUNT + MIN/MAX latency
+			grpRes, err := col.RunCoveringIndexQuery(ctx, CoveringIndexQueryRequest{
+				IndexName:         "region_latency",
+				Kind:              CoveringIndexQueryGroupBy,
+				GroupByComponents: 1,
+				GroupByComputeMin: true,
+				GroupByComputeMax: true,
+				TargetComponent:   1,
+			})
+			if err != nil || grpRes.Diagnostics.PrimaryDocsRead != 0 {
+				t.Fatalf("GROUP BY err=%v diag=%+v", err, grpRes.Diagnostics)
+			}
+			if len(grpRes.Groups) != 2 {
+				t.Fatalf("GROUP BY len=%d want 2 (%+v)", len(grpRes.Groups), grpRes.Groups)
+			}
+			if grpRes.Groups[0].Keys[0].String != "eu" || grpRes.Groups[0].Count != 2 || grpRes.Groups[0].Min.Int64 != 5 || grpRes.Groups[0].Max.Int64 != 15 {
+				t.Fatalf("eu group=%+v", grpRes.Groups[0])
+			}
+			if grpRes.Groups[1].Keys[0].String != "us" || grpRes.Groups[1].Count != 3 || grpRes.Groups[1].Min.Int64 != 10 || grpRes.Groups[1].Max.Int64 != 30 {
+				t.Fatalf("us group=%+v", grpRes.Groups[1])
+			}
+
+			// 5. Fail-closed checks: MultiKey on COUNT/GROUP BY, Sparse without opt-in.
+			if _, err := col.RunCoveringIndexQuery(ctx, CoveringIndexQueryRequest{IndexName: "tags_mk", Kind: CoveringIndexQueryCount}); err == nil {
+				t.Fatal("expected fail-closed error for MultiKey COUNT")
+			}
+			if _, err := col.RunCoveringIndexQuery(ctx, CoveringIndexQueryRequest{IndexName: "tags_mk", Kind: CoveringIndexQueryGroupBy}); err == nil {
+				t.Fatal("expected fail-closed error for MultiKey GROUP BY")
+			}
+			if _, err := col.RunCoveringIndexQuery(ctx, CoveringIndexQueryRequest{IndexName: "sparse_code", Kind: CoveringIndexQueryCount}); err == nil {
+				t.Fatal("expected fail-closed error for Sparse COUNT without opt-in")
+			}
+		})
+	}
+}
+
+func TestIndexedRowQueryIntersectionUnionAndPointerSort(t *testing.T) {
+	for _, format := range b1Formats() {
+		t.Run(string(format), func(t *testing.T) {
+			opts := backenddb.Options{Dir: t.TempDir()}
+			opts.ValueLog.PointerThreshold = 1 // force external ValuePtr storage
+			db, err := backenddb.Open(opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = db.Close() }()
+			mgr := NewCollectionManager(db)
+			defer func() { _ = mgr.Close() }()
+
+			_, err = mgr.CreateCollection(&CollectionMeta{
+				Name:    "orders",
+				Options: CollectionOptions{DocumentFormat: format},
+				Indexes: []IndexDefinition{
+					{Name: "by_status", Field: "status", ValueType: IndexValueString},
+					{Name: "by_amount", Field: "amount", ValueType: IndexValueInt64},
+					{
+						Name:      "by_region_tier",
+						ValueType: IndexValueBSONOrderedV2,
+						Components: []IndexComponent{
+							{Field: "region", Direction: IndexDirectionAscending},
+							{Field: "tier", Direction: IndexDirectionAscending},
+						},
+					},
+				},
+			})
+			if err != nil {
+				t.Fatalf("CreateCollection: %v", err)
+			}
+			col, err := mgr.OpenCollection("orders")
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			pad := strings.Repeat("payload-", 64)
+			_, err = col.InsertBatch(
+				[][]byte{[]byte("o1"), []byte("o2"), []byte("o3"), []byte("o4"), []byte("o5")},
+				[][]byte{
+					b1MarshalDoc(t, format, map[string]any{"_id": "o1", "status": "open", "amount": int64(100), "region": "us", "tier": "gold", "note": "keep", "pad": pad}),
+					b1MarshalDoc(t, format, map[string]any{"_id": "o2", "status": "open", "amount": int64(250), "region": "us", "tier": "gold", "note": "drop", "pad": pad}),
+					b1MarshalDoc(t, format, map[string]any{"_id": "o3", "status": "closed", "amount": int64(300), "region": "us", "tier": "gold", "note": "keep", "pad": pad}),
+					b1MarshalDoc(t, format, map[string]any{"_id": "o4", "status": "open", "amount": int64(180), "region": "eu", "tier": "silver", "note": "keep", "pad": pad}),
+					b1MarshalDoc(t, format, map[string]any{"_id": "o5", "status": "open", "amount": int64(50), "region": "us", "tier": "gold", "note": "keep", "pad": pad}),
+				},
+			)
+			if err != nil {
+				t.Fatalf("InsertBatch: %v", err)
+			}
+			if err := db.Checkpoint(); err != nil {
+				t.Fatalf("Checkpoint: %v", err)
+			}
+
+			ctx := context.Background()
+
+			// Reusable EvaluateIndexPredicate + set algebra check.
+			sOpen, err := col.EvaluateIndexPredicate(ctx, IndexedScalarPredicate{IndexName: "by_status", Op: IndexedPredicateEq, Value: "open"})
+			if err != nil || sOpen.Len() != 4 {
+				t.Fatalf("EvaluateIndexPredicate open=%d err=%v want 4", sOpen.Len(), err)
+			}
+			sHigh, err := col.EvaluateIndexPredicate(ctx, IndexedScalarPredicate{
+				IndexName: "by_amount",
+				Op:        IndexedPredicateRange,
+				Lower:     IndexRangeBound{Value: int64(100), Inclusive: true},
+				Upper:     IndexRangeBound{Unbounded: true},
+			})
+			if err != nil || sHigh.Len() != 4 {
+				t.Fatalf("EvaluateIndexPredicate high=%d err=%v want 4", sHigh.Len(), err)
+			}
+			inter := IntersectSortedDocIDSets(sOpen, sHigh)
+			if inter.Len() != 3 {
+				t.Fatalf("intersection len=%d want 3 (o1,o2,o4)", inter.Len())
+			}
+
+			// Multi-index AND intersection + ResidualFilter + RowFieldProjector.
+			res, err := col.QueryRowsWithIndexes(ctx, IndexedRowQueryRequest{
+				Combinator: IndexedPredicateAnd,
+				Predicates: []IndexedScalarPredicate{
+					{IndexName: "by_status", Op: IndexedPredicateEq, Value: "open"},
+					{IndexName: "by_amount", Op: IndexedPredicateRange, Lower: IndexRangeBound{Value: int64(100), Inclusive: true}, Upper: IndexRangeBound{Unbounded: true}},
+					{IndexName: "by_region_tier", Op: IndexedPredicateEq, Prefix: []any{"us"}, Value: "gold"},
+				},
+				ProjectFields: []string{"status", "amount", "note"},
+				ResidualFilter: &IndexPartialFilter{
+					Conditions: []IndexPartialCondition{
+						{Field: "note", Op: IndexPartialOpEq, Value: "keep"},
+					},
+				},
+				Limit: 10,
+			})
+			if err != nil {
+				t.Fatalf("QueryRowsWithIndexes AND: %v", err)
+			}
+			if len(res.Rows) != 1 || string(res.Rows[0].ID) != "o1" {
+				t.Fatalf("AND rows=%+v want [o1]", res.Rows)
+			}
+			if string(res.Rows[0].Values[0].Bytes) != "open" || res.Rows[0].Values[1].Int64 != 100 || string(res.Rows[0].Values[2].Bytes) != "keep" {
+				t.Fatalf("projected values=%+v", res.Rows[0].Values)
+			}
+			if res.Diagnostics.IntersectedDocs != 2 || res.Diagnostics.RowsFetched != 2 {
+				t.Fatalf("diagnostics=%+v want IntersectedDocs=2 RowsFetched=2", res.Diagnostics)
+			}
+
+			// OR union with IN predicate + Limit=2.
+			orRes, err := col.QueryRowsWithIndexes(ctx, IndexedRowQueryRequest{
+				Combinator: IndexedPredicateOr,
+				Predicates: []IndexedScalarPredicate{
+					{IndexName: "by_status", Op: IndexedPredicateIn, Values: []any{"closed"}},
+					{IndexName: "by_amount", Op: IndexedPredicateEq, Value: int64(50)},
+				},
+				ProjectFields: []string{"amount"},
+				Limit:         2,
+			})
+			if err != nil {
+				t.Fatalf("QueryRowsWithIndexes OR: %v", err)
+			}
+			if len(orRes.Rows) != 2 || string(orRes.Rows[0].ID) != "o3" || string(orRes.Rows[1].ID) != "o5" {
+				t.Fatalf("OR rows=%+v want [o3 o5]", orRes.Rows)
+			}
+		})
+	}
+}
+
+func b1IDsToStrings(ids [][]byte) []string {
+	out := make([]string, len(ids))
+	for i, id := range ids {
+		out[i] = string(id)
+	}
+	return out
+}
+
+func stringsSliceEqual(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}

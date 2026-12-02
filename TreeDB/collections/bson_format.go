@@ -349,16 +349,30 @@ func readBSONElementFast(rem []byte) (elemType byte, key, val, next []byte, ok b
 }
 
 func appendBSONIndexRuntimeState(raw bson.Raw, state orderedDocumentIndexState, runtimeIdx int, runtime indexRuntime, opts collectionOptions, encoder *indexEncodeArena) error {
+	if runtime.compiledPartial != nil {
+		matched, err := runtime.compiledPartial.matchesBSON(raw)
+		if err != nil {
+			return err
+		}
+		if !matched {
+			return nil
+		}
+	}
 	if len(runtime.def.components) > 1 || (len(runtime.def.components) == 1 && runtime.def.components[0].Direction == IndexDirectionDescending) {
-		return appendBSONCompoundIndexRuntimeState(raw, state, runtimeIdx, runtime, encoder)
+		return appendBSONCompoundIndexRuntimeState(raw, state, runtimeIdx, runtime, opts, encoder)
 	}
 	if len(runtime.path) == 1 {
 		value := raw.Lookup(runtime.path[0])
-		if value.IsZero() {
-			if runtime.def.valueType == IndexValueBSONOrderedV2 {
-				return appendBSONIndexValueToState(state, runtimeIdx, runtime, bson.RawValue{}, opts, encoder)
+		if value.IsZero() || value.Type == bson.TypeNull {
+			if runtime.def.sparse {
+				return nil
 			}
-			return nil
+			if value.IsZero() {
+				if runtime.def.valueType == IndexValueBSONOrderedV2 {
+					return appendBSONIndexValueToState(state, runtimeIdx, runtime, bson.RawValue{}, opts, encoder)
+				}
+				return nil
+			}
 		}
 		return appendBSONIndexValueToState(state, runtimeIdx, runtime, value, opts, encoder)
 	}
@@ -367,6 +381,9 @@ func appendBSONIndexRuntimeState(raw bson.Raw, state orderedDocumentIndexState, 
 		return err
 	}
 	if !found {
+		if runtime.def.sparse {
+			return nil
+		}
 		if runtime.def.valueType == IndexValueBSONOrderedV2 {
 			return appendBSONIndexValueToState(state, runtimeIdx, runtime, bson.RawValue{}, opts, encoder)
 		}
@@ -381,6 +398,9 @@ func appendBSONIndexRuntimeState(raw bson.Raw, state orderedDocumentIndexState, 
 		encoded = make([][]byte, 0, len(values))
 	}
 	for _, value := range values {
+		if runtime.def.sparse && (value.IsZero() || value.Type == bson.TypeNull) {
+			continue
+		}
 		var next []byte
 		var ok bool
 		encoder.buf, next, ok, err = appendBSONIndexScalar(encoder.buf, runtime.def.valueType, value)
@@ -402,11 +422,15 @@ func appendBSONIndexRuntimeState(raw bson.Raw, state orderedDocumentIndexState, 
 	return nil
 }
 
-func appendBSONCompoundIndexRuntimeState(raw bson.Raw, state orderedDocumentIndexState, runtimeIdx int, runtime indexRuntime, encoder *indexEncodeArena) error {
+func appendBSONCompoundIndexRuntimeState(raw bson.Raw, state orderedDocumentIndexState, runtimeIdx int, runtime indexRuntime, opts collectionOptions, encoder *indexEncodeArena) error {
 	if runtime.def.valueType != IndexValueBSONOrderedV2 {
 		return fmt.Errorf("collections: compound index requires BSON v2 key format")
 	}
-	start := len(encoder.buf)
+	type bsonCompSlot struct {
+		values []bson.RawValue
+	}
+	var slots [maxCompoundIndexComponents]bsonCompSlot
+	arrayIdx := -1
 	for i, component := range runtime.def.components {
 		path := runtime.componentPaths[i]
 		values, found, fromArray, err := bsonIndexValuesForPath(raw, path)
@@ -414,25 +438,105 @@ func appendBSONCompoundIndexRuntimeState(raw bson.Raw, state orderedDocumentInde
 			return err
 		}
 		if fromArray || len(values) > 1 {
-			return fmt.Errorf("collections: array value not allowed for compound index component %q", component.Field)
+			if !runtime.def.multiKey && !opts.allowArrayValuesInIndex {
+				return fmt.Errorf("collections: array value not allowed for compound index component %q", component.Field)
+			}
+			if arrayIdx >= 0 {
+				return fmt.Errorf("collections: compound multikey index %q cannot index multiple array-valued components (%q and %q)", runtime.def.name, runtime.def.components[arrayIdx].Field, component.Field)
+			}
+			arrayIdx = i
+			if !found || len(values) == 0 {
+				return nil
+			}
+			if runtime.def.sparse {
+				filtered := make([]bson.RawValue, 0, len(values))
+				for _, v := range values {
+					if v.IsZero() || v.Type == bson.TypeNull {
+						continue
+					}
+					filtered = append(filtered, v)
+				}
+				if len(filtered) == 0 {
+					return nil
+				}
+				values = filtered
+			}
+			slots[i] = bsonCompSlot{values: values}
+			continue
 		}
 		var value bson.RawValue
-		if found {
+		if found && len(values) > 0 {
 			value = values[0]
 		}
-		next, encoded, err := appendBSONIndexKeyComponentV2(encoder.buf, value)
+		if runtime.def.sparse && (value.IsZero() || value.Type == bson.TypeNull) {
+			return nil
+		}
+		slots[i] = bsonCompSlot{values: []bson.RawValue{value}}
+	}
+	if arrayIdx < 0 {
+		start := len(encoder.buf)
+		for i, component := range runtime.def.components {
+			next, encoded, err := appendBSONIndexKeyComponentV2(encoder.buf, slots[i].values[0])
+			if err != nil {
+				return err
+			}
+			encoder.buf = next
+			if component.Direction == IndexDirectionDescending {
+				complementBSONIndexBytesV2(encoded)
+			}
+		}
+		if len(encoder.buf)-start > bsonIndexKeyComponentV2MaxBytes {
+			return errBSONIndexKeyV2TooLarge
+		}
+		state[runtimeIdx] = encoder.appendSingleValueRef(encoder.buf[start:])
+		return nil
+	}
+	var fixedEncoded [maxCompoundIndexComponents][]byte
+	for i, component := range runtime.def.components {
+		if i == arrayIdx {
+			continue
+		}
+		next, enc, err := appendBSONIndexKeyComponentV2(encoder.buf, slots[i].values[0])
 		if err != nil {
 			return err
 		}
 		encoder.buf = next
 		if component.Direction == IndexDirectionDescending {
-			complementBSONIndexBytesV2(encoded)
+			complementBSONIndexBytesV2(enc)
 		}
+		fixedEncoded[i] = enc
 	}
-	if len(encoder.buf)-start > bsonIndexKeyComponentV2MaxBytes {
-		return errBSONIndexKeyV2TooLarge
+	arrVals := slots[arrayIdx].values
+	encodedKeys := make([][]byte, 0, len(arrVals))
+	for _, elem := range arrVals {
+		start := len(encoder.buf)
+		for i, component := range runtime.def.components {
+			if i == arrayIdx {
+				next, enc, err := appendBSONIndexKeyComponentV2(encoder.buf, elem)
+				if err != nil {
+					return err
+				}
+				encoder.buf = next
+				if component.Direction == IndexDirectionDescending {
+					complementBSONIndexBytesV2(enc)
+				}
+			} else {
+				encoder.buf = append(encoder.buf, fixedEncoded[i]...)
+			}
+		}
+		if len(encoder.buf)-start > bsonIndexKeyComponentV2MaxBytes {
+			return errBSONIndexKeyV2TooLarge
+		}
+		encodedKeys = append(encodedKeys, encoder.buf[start:len(encoder.buf):len(encoder.buf)])
 	}
-	state[runtimeIdx] = encoder.appendSingleValueRef(encoder.buf[start:])
+	switch len(encodedKeys) {
+	case 0:
+		return nil
+	case 1:
+		state[runtimeIdx] = encoder.appendSingleValueRef(encodedKeys[0])
+	default:
+		state[runtimeIdx] = normalizeOwnedEncodedIndexValues(encodedKeys)
+	}
 	return nil
 }
 
@@ -454,6 +558,9 @@ func appendBSONIndexValueToState(state orderedDocumentIndexState, runtimeIdx int
 			encoded = make([][]byte, 0, len(values))
 		}
 		for _, item := range values {
+			if runtime.def.sparse && (item.IsZero() || item.Type == bson.TypeNull) {
+				continue
+			}
 			var next []byte
 			var ok bool
 			var err error

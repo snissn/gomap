@@ -105,11 +105,14 @@ func Inspect(mgr *collections.CollectionManager, samplePerCollection int) (*Insp
 		}
 		for _, idx := range meta.Indexes {
 			spec := IndexSpec{
-				Name:      idx.Name,
-				Field:     idx.Field,
-				ValueType: string(idx.ValueType),
-				Unique:    idx.Unique,
-				MultiKey:  idx.MultiKey,
+				Name:               idx.Name,
+				Field:              idx.Field,
+				ValueType:          string(idx.ValueType),
+				Unique:             idx.Unique,
+				MultiKey:           idx.MultiKey,
+				Sparse:             idx.Sparse,
+				PartialFilter:      idx.PartialFilter,
+				ExpireAfterSeconds: idx.ExpireAfterSeconds,
 			}
 			for _, comp := range idx.Components {
 				spec.Components = append(spec.Components, ComponentSpec{
