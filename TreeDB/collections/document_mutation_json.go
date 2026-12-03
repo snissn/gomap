@@ -299,13 +299,31 @@ func evalJSONFastOp(raw []byte, dt jsonparser.ValueType, op *FieldMutation, now 
 		if err != nil {
 			return nil, false, err
 		}
-		if dt == jsonparser.String && op.Value.Kind == FieldValueString {
-			unesc, uerr := jsonparser.Unescape(raw, nil)
-			if uerr == nil && string(unesc) == op.Value.Str {
+		if dt == jsonparser.String {
+			switch op.Value.Kind {
+			case FieldValueString:
+				if unesc, uerr := jsonparser.Unescape(raw, nil); uerr == nil && string(unesc) == op.Value.Str {
+					return nil, false, nil
+				}
+			case FieldValueDateTime:
+				want := time.UnixMilli(op.Value.Int64).UTC().Format(time.RFC3339Nano)
+				if unesc, uerr := jsonparser.Unescape(raw, nil); uerr == nil && string(unesc) == want {
+					return nil, false, nil
+				}
+			case FieldValueRawJSON:
+				if len(enc) >= 2 && enc[0] == '"' {
+					var want string
+					if json.Unmarshal(enc, &want) == nil {
+						if unesc, uerr := jsonparser.Unescape(raw, nil); uerr == nil && string(unesc) == want {
+							return nil, false, nil
+						}
+					}
+				}
+			}
+		} else if len(enc) == 0 || enc[0] != '"' {
+			if bytes.Equal(bytes.TrimSpace(raw), enc) {
 				return nil, false, nil
 			}
-		} else if bytes.Equal(bytes.TrimSpace(raw), enc) {
-			return nil, false, nil
 		}
 		return enc, true, nil
 	case FieldOpCurrentDate:
@@ -677,13 +695,14 @@ func applyJSONMapMutationOp(root map[string]any, op *FieldMutation, now time.Tim
 
 func applyJSONMapArrayOp(root map[string]any, segs []string, op *FieldMutation) (bool, error) {
 	cur, found := getJSONMapPath(root, segs)
-	var arr []any
+	arr := []any{}
 	if found {
 		sl, ok := cur.([]any)
 		if !ok {
 			return false, fmt.Errorf("collections: JSON field %q is not an array", op.Path)
 		}
-		arr = append([]any(nil), sl...)
+		arr = make([]any, len(sl))
+		copy(arr, sl)
 	}
 	switch op.Op {
 	case FieldOpPush:

@@ -978,13 +978,15 @@ func applyBSONDArrayOp(doc bson.D, segs []string, op *FieldMutation) (bson.D, bo
 	if err != nil {
 		return doc, false, err
 	}
-	var arr bson.A
+	arr := bson.A{}
 	if found {
 		switch v := cur.(type) {
 		case bson.A:
-			arr = append(bson.A(nil), v...)
+			arr = make(bson.A, len(v))
+			copy(arr, v)
 		case []any:
-			arr = append(bson.A(nil), v...)
+			arr = make(bson.A, len(v))
+			copy(arr, v)
 		default:
 			return doc, false, fmt.Errorf("collections: field %q is not an array", op.Path)
 		}

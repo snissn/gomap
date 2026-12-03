@@ -1801,3 +1801,127 @@ func TestImplicitMultiKeyAllowArrayValuesInIndexFallback(t *testing.T) {
 		})
 	}
 }
+
+func TestJSONSetStringToNonStringSameLiteralNotNoOp(t *testing.T) {
+	ctx := context.Background()
+	for _, format := range []DocumentFormat{DocumentFormatJSON, DocumentFormatTemplateV1} {
+		t.Run(string(format), func(t *testing.T) {
+			mgr, cleanup := openTestCollectionManagerForTier1(t, false)
+			defer cleanup()
+			if _, err := mgr.CreateCollection(&CollectionMeta{
+				Name:    "noop_type",
+				Options: CollectionOptions{DocumentFormat: format},
+			}); err != nil {
+				t.Fatalf("CreateCollection: %v", err)
+			}
+			c, err := mgr.OpenCollection("noop_type")
+			if err != nil {
+				t.Fatalf("OpenCollection: %v", err)
+			}
+			for _, id := range []string{"d1", "d2"} {
+				raw := encodeTestDocForFormat(t, format, fmt.Sprintf(`{"_id":%q,"num":"5","nul":"null","bol":"true","arr":"[]","obj":"{}"}`, id))
+				if _, err := c.Insert([]byte(id), raw); err != nil {
+					t.Fatalf("Insert %s: %v", id, err)
+				}
+			}
+
+			mut := DocumentMutation{
+				Ops: []FieldMutation{
+					{Op: FieldOpSet, Path: "num", Value: FieldInt64(5)},
+					{Op: FieldOpSet, Path: "nul", Value: FieldNull()},
+					{Op: FieldOpSet, Path: "bol", Value: FieldBool(true)},
+					{Op: FieldOpSet, Path: "arr", Value: FieldRawJSON([]byte(`[]`))},
+					{Op: FieldOpSet, Path: "obj", Value: FieldRawJSON([]byte(`{}`))},
+				},
+			}
+			r1, err := c.MutateDocument([]byte("d1"), mut, MutateOptions{})
+			if err != nil || r1.MatchedCount != 1 || r1.ModifiedCount != 1 {
+				t.Fatalf("MutateDocument=(%+v, %v), want matched=1 modified=1", r1, err)
+			}
+			r2, err := c.MutateByFilter(ctx, DocumentFilter{
+				Predicates: []FieldPredicate{{Field: "_id", Op: FilterOpEq, Value: FieldString("d2")}},
+			}, mut, MutateByFilterOptions{Multi: true})
+			if err != nil || r2.MatchedCount != 1 || r2.ModifiedCount != 1 {
+				t.Fatalf("MutateByFilter=(%+v, %v), want matched=1 modified=1", r2, err)
+			}
+
+			for _, id := range []string{"d1", "d2"} {
+				raw, err := c.Get([]byte(id))
+				if err != nil || raw == nil {
+					t.Fatalf("Get %s: %v", id, err)
+				}
+				m := decodeTestDocToMap(t, c, format, raw)
+				if v, ok := m["num"].(float64); !ok || v != 5 {
+					t.Fatalf("%s num=%#v (%T), want float64(5)", id, m["num"], m["num"])
+				}
+				if m["nul"] != nil {
+					t.Fatalf("%s nul=%#v (%T), want nil", id, m["nul"], m["nul"])
+				}
+				if v, ok := m["bol"].(bool); !ok || !v {
+					t.Fatalf("%s bol=%#v (%T), want bool(true)", id, m["bol"], m["bol"])
+				}
+				if sl, ok := m["arr"].([]any); !ok || len(sl) != 0 {
+					t.Fatalf("%s arr=%#v (%T), want empty []any", id, m["arr"], m["arr"])
+				}
+				if ob, ok := m["obj"].(map[string]any); !ok || len(ob) != 0 {
+					t.Fatalf("%s obj=%#v (%T), want empty map", id, m["obj"], m["obj"])
+				}
+			}
+		})
+	}
+}
+
+func TestEmptyArrayMutationsPreserveNonNilArrayAllFormats(t *testing.T) {
+	for _, format := range []DocumentFormat{DocumentFormatJSON, DocumentFormatTemplateV1, DocumentFormatBSON} {
+		t.Run(string(format), func(t *testing.T) {
+			mgr, cleanup := openTestCollectionManagerForTier1(t, false)
+			defer cleanup()
+			if _, err := mgr.CreateCollection(&CollectionMeta{
+				Name:    "empty_arr",
+				Options: CollectionOptions{DocumentFormat: format},
+			}); err != nil {
+				t.Fatalf("CreateCollection: %v", err)
+			}
+			c, err := mgr.OpenCollection("empty_arr")
+			if err != nil {
+				t.Fatalf("OpenCollection: %v", err)
+			}
+			if _, err := c.Insert([]byte("1"), encodeTestDocForFormat(t, format, `{"_id":"1","arr":[]}`)); err != nil {
+				t.Fatalf("Insert 1: %v", err)
+			}
+
+			// $push with empty $each onto existing empty array must be a no-op and preserve [].
+			res, err := c.MutateDocument([]byte("1"), DocumentMutation{
+				Ops: []FieldMutation{{Op: FieldOpPush, Path: "arr", HasEach: true, Values: nil}},
+			}, MutateOptions{})
+			if err != nil || res.MatchedCount != 1 || res.ModifiedCount != 0 {
+				t.Fatalf("empty $push $each on []=(%+v, %v), want matched=1 modified=0", res, err)
+			}
+			// Subsequent $push must succeed (field is still an array, not null).
+			res2, err := c.MutateDocument([]byte("1"), DocumentMutation{
+				Ops: []FieldMutation{{Op: FieldOpPush, Path: "arr", Value: FieldInt64(42)}},
+			}, MutateOptions{})
+			if err != nil || res2.MatchedCount != 1 || res2.ModifiedCount != 1 {
+				t.Fatalf("follow-up $push 42=(%+v, %v), want matched=1 modified=1", res2, err)
+			}
+			// $push with empty $each onto missing field must create [] (not null).
+			res3, err := c.MutateDocument([]byte("1"), DocumentMutation{
+				Ops: []FieldMutation{{Op: FieldOpPush, Path: "missing_arr", HasEach: true, Values: nil}},
+			}, MutateOptions{})
+			if err != nil || res3.MatchedCount != 1 || res3.ModifiedCount != 1 {
+				t.Fatalf("empty $push $each on missing field=(%+v, %v), want matched=1 modified=1", res3, err)
+			}
+			raw, err := c.Get([]byte("1"))
+			if err != nil || raw == nil {
+				t.Fatalf("Get 1: %v", err)
+			}
+			m := decodeTestDocToMap(t, c, format, raw)
+			if sl, ok := m["arr"].([]any); !ok || len(sl) != 1 || sl[0] != float64(42) {
+				t.Fatalf("arr=%#v (%T), want [42]", m["arr"], m["arr"])
+			}
+			if sl, ok := m["missing_arr"].([]any); !ok || len(sl) != 0 {
+				t.Fatalf("missing_arr=%#v (%T), want empty []any", m["missing_arr"], m["missing_arr"])
+			}
+		})
+	}
+}
