@@ -82,6 +82,9 @@ func buildOwnedDependencyDirectoryV2(directory *DependencyDirectoryV2, prepare f
 			return ErrDependencyManifestFormat
 		}
 		backing, err := prepare(key, physical)
+		if errors.Is(err, ErrRemoteResourceAdmitted) && (physical.Kind == ResourceValueLog || physical.Kind == ResourceOuterLeafLog) {
+			return nil
+		}
 		if backing != nil {
 			census = append(census, ownedDirectoryCensusV2{backing: backing})
 		}
@@ -128,7 +131,7 @@ func buildOwnedDependencyDirectoryV2(directory *DependencyDirectoryV2, prepare f
 	if err != nil {
 		return nil, fmt.Errorf("dependency directory physical/logical stream: %w", err)
 	}
-	if n == 0 {
+	if n == 0 || len(census) == 0 {
 		return newStableResourceSetWithEmptyDirectory(owner, directory)
 	}
 	builder, err := NewStableResourceSetBuilderWithMetadata(owner)

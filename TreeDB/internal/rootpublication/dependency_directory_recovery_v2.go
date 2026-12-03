@@ -2,11 +2,18 @@ package rootpublication
 
 import (
 	"bytes"
+	"errors"
 	"github.com/snissn/gomap/TreeDB/internal/retainedalloc"
 	"os"
 	"sort"
 	"unsafe"
 )
+
+// ErrRemoteResourceAdmitted is returned by a read-only directory recovery admit
+// callback when a ResourceValueLog or ResourceOuterLeafLog entry has been
+// validated against an already-registered remote io.ReaderAt segment (so it has
+// no local *os.File token to pin in the StableResourceSet).
+var ErrRemoteResourceAdmitted = errors.New("rootpublication: remote read-only resource admitted")
 
 // RecoverDependencyDirectoryV2 admits physical handles before streaming their
 // logical records. Only physical entries and per-field counts/commitments are
@@ -33,6 +40,12 @@ func RecoverDependencyDirectoryV2(directory *DependencyDirectoryV2, admit func(D
 				return err
 			}
 			admitted, err := admit(physical)
+			if errors.Is(err, ErrRemoteResourceAdmitted) && (physical.Kind == ResourceValueLog || physical.Kind == ResourceOuterLeafLog) {
+				if admitted != nil {
+					admitted.Release()
+				}
+				return nil
+			}
 			if err != nil {
 				admitted.Release()
 				return err
