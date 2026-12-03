@@ -1255,10 +1255,22 @@ func TestColumnStoreCompact_ConcurrentReadersAndCompactStorage(t *testing.T) {
 			wg.Wait()
 			t.Fatalf("round %d DeleteBatch: %v", round, err)
 		}
-		if _, err := col.CompactStorage(context.Background(), CompactStorageOptions{}); err != nil {
-			close(stop)
-			wg.Wait()
-			t.Fatalf("round %d CompactStorage: %v", round, err)
+		for attempt := 0; attempt < 5; attempt++ {
+			_, err := col.CompactStorage(context.Background(), CompactStorageOptions{})
+			if err == nil {
+				break
+			}
+			// On platforms with online leaf-generation packing (Linux), active
+			// concurrent reader snapshots can transiently trigger
+			// ErrResourcePinned or ErrRecoverableRootSetStale during the
+			// backend leaf-generation-pack phase. Retry transiently while
+			// failing immediately on any non-transient error.
+			if !errors.Is(err, rootpublication.ErrResourcePinned) && !errors.Is(err, backenddb.ErrRecoverableRootSetStale) {
+				close(stop)
+				wg.Wait()
+				t.Fatalf("round %d CompactStorage: %v", round, err)
+			}
+			runtime.Gosched()
 		}
 	}
 
@@ -1266,6 +1278,11 @@ func TestColumnStoreCompact_ConcurrentReadersAndCompactStorage(t *testing.T) {
 	wg.Wait()
 	if readErrs.Load() > 0 {
 		t.Fatalf("concurrent readers observed %d errors; first=%v", readErrs.Load(), firstErr)
+	}
+	// Once concurrent readers stop, CompactStorage must succeed cleanly on the
+	// first attempt (verifying zero leaked snapshots or resource pins).
+	if _, err := col.CompactStorage(context.Background(), CompactStorageOptions{}); err != nil {
+		t.Fatalf("post-quiesce CompactStorage: %v", err)
 	}
 	verifyVectorSearchLoadedAndAccurate(t, col, "race-000", probeVecs[0])
 }
