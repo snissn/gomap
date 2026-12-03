@@ -143,8 +143,9 @@ func requireColumnStoreWriteOperationSupportedWithSourceImportV2(meta Collection
 	}
 	if docFormat := normalizedDocumentFormat(meta.Options.DocumentFormat); docFormat != DocumentFormatJSON {
 		cfg := meta.Options.ColumnStore
-		if cfg == nil || cfg.RetainedPayload != ColumnRetainedPayloadFull ||
-			(docFormat != DocumentFormatTemplateV1 && docFormat != DocumentFormatBSON) {
+		templateNonColumn := docFormat == DocumentFormatTemplateV1 && columnStoreRetainedPayloadUsesTemplateV1(cfg)
+		if cfg == nil || (!templateNonColumn && (cfg.RetainedPayload != ColumnRetainedPayloadFull ||
+			(docFormat != DocumentFormatTemplateV1 && docFormat != DocumentFormatBSON))) {
 			return fmt.Errorf("%w: unsupported column-store write collection=%q operation=%q document_format=%q",
 				backenddb.ErrCommandWALRejected,
 				meta.Name,
@@ -1050,8 +1051,9 @@ func prepareColumnWritePublishInputBeforeCommandWAL(input columnWritePublishInpu
 			return columnWritePublishInput{}, fmt.Errorf("collections: column physical asset %s missing column-store config", input.operation)
 		}
 		if docFormat := normalizedDocumentFormat(input.meta.Options.DocumentFormat); docFormat != DocumentFormatJSON {
-			if input.meta.Options.ColumnStore.RetainedPayload != ColumnRetainedPayloadFull ||
-				(docFormat != DocumentFormatTemplateV1 && docFormat != DocumentFormatBSON) {
+			templateNonColumn := docFormat == DocumentFormatTemplateV1 && columnStoreRetainedPayloadUsesTemplateV1(input.meta.Options.ColumnStore)
+			if !templateNonColumn && (input.meta.Options.ColumnStore.RetainedPayload != ColumnRetainedPayloadFull ||
+				(docFormat != DocumentFormatTemplateV1 && docFormat != DocumentFormatBSON)) {
 				return columnWritePublishInput{}, fmt.Errorf("collections: column physical asset %s requires JSON document format in M12A, got %q", input.operation, input.meta.Options.DocumentFormat)
 			}
 		}

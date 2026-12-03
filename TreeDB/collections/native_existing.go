@@ -487,7 +487,11 @@ func (v *CollectionReadView) fetchNativeDocuments(ids [][]byte, opts DocumentFet
 			return DocumentFetchResponse{}, err
 		}
 		if projection.active() {
-			value, err = projectJSONDocument(value, projection, &out.Stats)
+			if normalizedDocumentFormat(v.nativeRead.meta.Options.DocumentFormat) == DocumentFormatTemplateV1 {
+				value, err = v.nativeRead.templateJSONProjected(value, projection, &out.Stats)
+			} else {
+				value, err = projectJSONDocument(value, projection, &out.Stats)
+			}
 			if err != nil {
 				return DocumentFetchResponse{}, err
 			}

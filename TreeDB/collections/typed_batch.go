@@ -392,8 +392,14 @@ func typedProjectionFromPayload(meta CollectionMeta, payload commitlog.Collectio
 		p.retainedJSON = docs
 	}
 	if p.retainedJSON != nil {
-		if _, err := validateTrustedFloat32ProjectionRetainedJSONWithOwnership(ids, p, false); err != nil {
-			return nil, nil, nil, err
+		if normalizedDocumentFormat(meta.Options.DocumentFormat) == DocumentFormatTemplateV1 {
+			if _, err := validateTrustedFloat32ProjectionRetainedTemplateV1WithOwnership(ids, p, false); err != nil {
+				return nil, nil, nil, err
+			}
+		} else {
+			if _, err := validateTrustedFloat32ProjectionRetainedJSONWithOwnership(ids, p, false); err != nil {
+				return nil, nil, nil, err
+			}
 		}
 	}
 	if p.legacyTyped {
@@ -478,13 +484,19 @@ func typedCommandPayload(meta CollectionMeta, docs []commitlog.CollectionDocumen
 		}
 		retained := d.Document
 		if cfg.RetainedPayload == ColumnRetainedPayloadNonColumn && p.columns == nil {
-			if p.retainedJSON != nil {
-				retained = p.retainedJSON[legacyRow]
-			} else if p.preparedRetainedJSON != nil {
+			if p.preparedRetainedJSON != nil {
 				if !bytes.Equal(p.preparedRetainedDocuments[row].ID, d.ID) {
 					return payload, errors.New("collections: typed command prepared retained row id mismatch")
 				}
 				retained = p.preparedRetainedJSON[row]
+			} else if p.retainedJSON != nil {
+				retained = p.retainedJSON[legacyRow]
+			} else if columnRetainedPayloadEffectiveEncoding(cfg) == ColumnRetainedPayloadEncodingTemplateV1 {
+				var err error
+				retained, err = templateV1StoredDocumentToRetainedInput(*cfg, d.Document, nil)
+				if err != nil {
+					return payload, err
+				}
 			} else {
 				var err error
 				retained, err = columnRetainedPayloadJSONFromJSONDocument(*cfg, d.Document)

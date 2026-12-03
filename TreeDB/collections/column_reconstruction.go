@@ -31,7 +31,9 @@ func columnStoreCanReconstructDocument(meta CollectionMeta) bool {
 		cfg.Reconstruction == ColumnReconstructionRetainedPayloadAndColumns &&
 		cfg.ActiveManifest != nil &&
 		cfg.RecoveryAuthoritativeManifest != nil &&
-		normalizedDocumentFormat(meta.Options.DocumentFormat) == DocumentFormatJSON
+		(normalizedDocumentFormat(meta.Options.DocumentFormat) == DocumentFormatJSON ||
+			(normalizedDocumentFormat(meta.Options.DocumentFormat) == DocumentFormatTemplateV1 &&
+				columnStoreRetainedPayloadUsesTemplateV1(cfg)))
 }
 
 type columnDocumentReconstructionDiagnostics struct {
@@ -142,18 +144,22 @@ func prepareColumnRetainedPayloadStorageDocuments(cfg ColumnStoreConfig, documen
 	if len(documents) == 0 {
 		return out, nil
 	}
-	retainedJSON := make([][]byte, len(documents))
-	for i, document := range documents {
-		retained, err := columnRetainedPayloadJSONFromJSONDocument(cfg, document)
-		if err != nil {
-			return columnRetainedPayloadStorageDocuments{}, err
-		}
-		retainedJSON[i] = retained
-	}
 	if cfg.RetainedPayload == ColumnRetainedPayloadNonColumn && columnRetainedPayloadEffectiveEncoding(&cfg) == ColumnRetainedPayloadEncodingTemplateV1 {
-		encoded := make([][]byte, len(retainedJSON))
-		for i, retained := range retainedJSON {
-			next, err := EncodeTemplateV1DocumentJSON(retained)
+		encoded := make([][]byte, len(documents))
+		for i, document := range documents {
+			var next []byte
+			var err error
+			if hasTemplateV1Magic(document, templateV1StoredMagic) ||
+				hasTemplateV1Magic(document, templateV1InputMagic) ||
+				hasTemplateV1Magic(document, templateV1InsertDocumentMagic) {
+				next, err = templateV1StoredDocumentToRetainedInput(cfg, document, fallback)
+			} else {
+				var retained []byte
+				retained, err = columnRetainedPayloadJSONFromJSONDocument(cfg, document)
+				if err == nil {
+					next, err = EncodeTemplateV1DocumentJSON(retained)
+				}
+			}
 			if err != nil {
 				return columnRetainedPayloadStorageDocuments{}, fmt.Errorf("collections: encode template-v1 retained payload: %w", err)
 			}
@@ -166,6 +172,14 @@ func prepareColumnRetainedPayloadStorageDocuments(cfg ColumnStoreConfig, documen
 		out.documents = prepared
 		out.templateRecords = records
 		return out, nil
+	}
+	retainedJSON := make([][]byte, len(documents))
+	for i, document := range documents {
+		retained, err := columnRetainedPayloadJSONFromJSONDocument(cfg, document)
+		if err != nil {
+			return columnRetainedPayloadStorageDocuments{}, err
+		}
+		retainedJSON[i] = retained
 	}
 	out.documents = retainedJSON
 	return out, nil
@@ -409,9 +423,39 @@ func reconstructColumnJSONDocumentProjectedInto(arena []byte, cfg ColumnStoreCon
 	return reconstructColumnJSONDocumentProjectedIntoWithResolver(arena, cfg, retained, values, projection, stats, nil)
 }
 
+func columnStoreProjectionWantsAnyDeclaredColumn(cfg ColumnStoreConfig, projection *documentProjection) bool {
+	if !projection.active() {
+		return true
+	}
+	for _, col := range cfg.Columns {
+		if projection.wantsPath(col.Path) {
+			return true
+		}
+	}
+	return false
+}
+
 func reconstructColumnJSONDocumentProjectedIntoWithResolver(arena []byte, cfg ColumnStoreConfig, retained []byte, values []columnDeclaredValue, projection *documentProjection, stats *DocumentMaterializationStats, resolver templateV1Resolver) ([]byte, []byte, error) {
 	start := len(arena)
 	projectionActive := projection.active()
+	if projectionActive &&
+		cfg.RetainedPayload == ColumnRetainedPayloadNonColumn &&
+		columnRetainedPayloadEffectiveEncoding(&cfg) == ColumnRetainedPayloadEncodingTemplateV1 &&
+		!columnStoreProjectionWantsAnyDeclaredColumn(cfg, projection) {
+		trimmed := bytes.TrimSpace(retained)
+		if hasTemplateV1Magic(trimmed, templateV1StoredMagic) {
+			if stats != nil {
+				stats.FieldsSkipped += uint64(len(cfg.Columns))
+			}
+			var err error
+			arena, err = appendTemplateV1StoredDocumentJSONProjected(arena, trimmed, resolver, projection, stats)
+			if err != nil {
+				return arena[:start], nil, err
+			}
+			doc := arena[start:len(arena):len(arena)]
+			return arena, doc, nil
+		}
+	}
 	obj, err := decodeColumnRetainedPayloadObject(cfg, retained, resolver)
 	if err != nil {
 		return arena[:start], nil, err

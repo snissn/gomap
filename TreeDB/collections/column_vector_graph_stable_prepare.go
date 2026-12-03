@@ -209,8 +209,8 @@ func (c *Collection) PrepareVectorIndexStableClosure(name string) (*ColumnVector
 	if cfg == nil || !cfg.Enabled || cfg.AssetManager == nil {
 		return nil, errors.New("collections: stable vector prepared closure requires enabled physical column storage")
 	}
-	if normalizedDocumentFormat(baseMeta.Options.DocumentFormat) != DocumentFormatJSON {
-		return nil, fmt.Errorf("collections: stable vector prepared closure for %q requires JSON documents", name)
+	if docFormat := normalizedDocumentFormat(baseMeta.Options.DocumentFormat); docFormat != DocumentFormatJSON && docFormat != DocumentFormatTemplateV1 {
+		return nil, fmt.Errorf("collections: stable vector prepared closure for %q requires JSON or template-v1 documents", name)
 	}
 	capture, err := typedGraphBaseCaptureAdmission(baseMeta)
 	if err != nil {

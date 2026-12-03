@@ -422,6 +422,42 @@ func (r *NativeJSONRead) templateJSONAppend(dst, document []byte) (out []byte, r
 	return appendTemplateV1StoredDocumentJSON(dst, document, wrapped)
 }
 
+func (r *NativeJSONRead) templateJSONProjected(document []byte, projection *documentProjection, stats *DocumentMaterializationStats) (out []byte, resultErr error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.capture == nil || r.closing || r.failure != nil {
+		return nil, backenddb.ErrClosed
+	}
+	lease, err := r.capture.NativeAllocator().AdmitNativeBytes(0)
+	if err != nil {
+		return nil, err
+	}
+	var charge uint64
+	admit := func(n uint64) error {
+		if n > ^uint64(0)-charge {
+			return memtable.ErrCOWCapacity
+		}
+		if err := lease.Resize(charge + n); err != nil {
+			return err
+		}
+		charge += n
+		return nil
+	}
+	amount, err := nativeTemplateMaterializationCharge(uint64(len(document)))
+	if err != nil {
+		lease.Close()
+		return nil, err
+	}
+	if err = admit(amount); err != nil {
+		lease.Close()
+		return nil, err
+	}
+	dst := make([]byte, 0, len(document)*2+32)
+	wrapped := &nativeCachedTemplateResolver{read: r, admit: admit}
+	defer func() { wrapped = nil; lease.Close() }()
+	return appendTemplateV1StoredDocumentJSONProjected(dst, document, wrapped, projection, stats)
+}
+
 // External deterministic TD1D references contain a canonical 32-byte hash,
 // unlike stored TD1D references containing a collection-local numeric ID. Lower
 // only that envelope distinction, under the original transaction's admission;

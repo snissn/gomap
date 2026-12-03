@@ -1375,6 +1375,16 @@ func (v *CollectionReadView) fetchDocumentsByID(ids [][]byte, expected []*Docume
 		return response, errors.New("collections: document row ref materialization requires typed-storage reconstruction support")
 	}
 	if !columnStoreCanReconstructDocument(v.catalog.meta) {
+		isTemplateV1 := normalizedDocumentFormat(v.catalog.meta.Options.DocumentFormat) == DocumentFormatTemplateV1
+		var templateResolver templateV1Resolver
+		if isTemplateV1 && projection.active() {
+			templateResolver = &templateV1SnapshotResolver{
+				snap:   v.snapshot,
+				rootID: v.catalog.rootID(collectionTemplateRootName(v.catalog.meta.Name)),
+				byID:   make(map[uint64]*templateV1Template),
+				byHash: make(map[[32]byte]*templateV1Template),
+			}
+		}
 		var documentArena []byte
 		for i := range response.Results {
 			if err := documentFetchContextErr(opts.Context); err != nil {
@@ -1386,7 +1396,11 @@ func (v *CollectionReadView) fetchDocumentsByID(ids [][]byte, expected []*Docume
 			document := retained[i]
 			if projection.active() {
 				var err error
-				document, err = projectJSONDocument(retained[i], projection, &response.Stats)
+				if isTemplateV1 {
+					document, err = projectTemplateV1StoredDocumentJSON(retained[i], templateResolver, projection, &response.Stats)
+				} else {
+					document, err = projectJSONDocument(retained[i], projection, &response.Stats)
+				}
 				if err != nil {
 					return response, err
 				}

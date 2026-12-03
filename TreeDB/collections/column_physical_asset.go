@@ -103,24 +103,36 @@ func validateTrustedFloat32ProjectionMeta(meta CollectionMeta, projection *trust
 	if projection.typedRows != nil && !projection.legacyTyped {
 		return validateTypedProjectionMeta(meta, projection)
 	}
-	if normalizedDocumentFormat(meta.Options.DocumentFormat) != DocumentFormatJSON {
-		return fmt.Errorf("collections: validated float32 projection requires JSON document format, got %q", meta.Options.DocumentFormat)
+	docFormat := normalizedDocumentFormat(meta.Options.DocumentFormat)
+	if docFormat != DocumentFormatJSON && docFormat != DocumentFormatTemplateV1 {
+		return fmt.Errorf("collections: validated float32 projection requires JSON or template-v1 document format, got %q", meta.Options.DocumentFormat)
 	}
 	cfg := meta.Options.ColumnStore
 	if !columnStoreWriteEnabled(meta) || len(cfg.Columns) != 1 {
 		return errors.New("collections: validated float32 projection requires exactly one enabled column")
 	}
-	if (cfg.RetainedPayload != ColumnRetainedPayloadFull && cfg.RetainedPayload != ColumnRetainedPayloadNonColumn) ||
-		columnRetainedPayloadEffectiveEncoding(cfg) != ColumnRetainedPayloadEncodingJSON {
-		return errors.New("collections: validated float32 projection requires full or non-column JSON retained payload")
-	}
-	if projection.retainedJSON != nil && (cfg.RetainedPayload != ColumnRetainedPayloadNonColumn || cfg.RetainedPayloadEncoding != ColumnRetainedPayloadEncodingJSON) {
-		return errors.New("collections: validated float32 projection retained JSON requires non-column JSON retained payload")
+	effectiveEncoding := columnRetainedPayloadEffectiveEncoding(cfg)
+	if docFormat == DocumentFormatJSON {
+		if (cfg.RetainedPayload != ColumnRetainedPayloadFull && cfg.RetainedPayload != ColumnRetainedPayloadNonColumn) ||
+			effectiveEncoding != ColumnRetainedPayloadEncodingJSON {
+			return errors.New("collections: validated float32 projection requires full or non-column JSON retained payload")
+		}
+		if projection.retainedJSON != nil && (cfg.RetainedPayload != ColumnRetainedPayloadNonColumn || cfg.RetainedPayloadEncoding != ColumnRetainedPayloadEncodingJSON) {
+			return errors.New("collections: validated float32 projection retained JSON requires non-column JSON retained payload")
+		}
+	} else {
+		if (cfg.RetainedPayload != ColumnRetainedPayloadFull && cfg.RetainedPayload != ColumnRetainedPayloadNonColumn) ||
+			effectiveEncoding != ColumnRetainedPayloadEncodingTemplateV1 {
+			return errors.New("collections: validated float32 projection requires full or non-column template-v1 retained payload")
+		}
+		if projection.retainedJSON != nil && (cfg.RetainedPayload != ColumnRetainedPayloadNonColumn || cfg.RetainedPayloadEncoding != ColumnRetainedPayloadEncodingTemplateV1) {
+			return errors.New("collections: validated float32 projection retained payload requires non-column template-v1 retained payload")
+		}
 	}
 	if projection.retainedJSON != nil && strings.Contains(projection.column, ".") {
 		return errors.New("collections: validated float32 projection retained JSON requires a top-level column")
 	}
-	if projection.retainedJSON != nil || (projection.legacyTyped && cfg.RetainedPayload == ColumnRetainedPayloadNonColumn) {
+	if projection.retainedJSON != nil || (projection.legacyTyped && cfg.RetainedPayload == ColumnRetainedPayloadNonColumn) || (docFormat == DocumentFormatTemplateV1 && cfg.RetainedPayload == ColumnRetainedPayloadNonColumn) {
 		for _, index := range meta.Indexes {
 			if projectionColumnOverlapsScalarIndex(projection.column, index) {
 				return fmt.Errorf("collections: validated float32 projection retained JSON column %q overlaps scalar index %q", projection.column, index.Name)
@@ -180,14 +192,18 @@ func projectionColumnOverlapsScalarIndex(column string, index IndexDefinition) b
 }
 
 // columnStoreNonOverlappingRetainedScalarIndexesSupported reports whether a
-// non-column JSON collection keeps every declared scalar index field intact in
-// the retained JSON payload (none overlap any declared column path).
+// non-column collection keeps every declared scalar index field intact in its
+// retained payload (none overlap any declared column path).
 func columnStoreNonOverlappingRetainedScalarIndexesSupported(meta CollectionMeta) bool {
 	cfg := meta.Options.ColumnStore
 	if cfg == nil || !cfg.Enabled ||
-		cfg.RetainedPayload != ColumnRetainedPayloadNonColumn ||
-		columnRetainedPayloadEffectiveEncoding(cfg) != ColumnRetainedPayloadEncodingJSON ||
-		normalizedDocumentFormat(meta.Options.DocumentFormat) != DocumentFormatJSON {
+		cfg.RetainedPayload != ColumnRetainedPayloadNonColumn {
+		return false
+	}
+	docFormat := normalizedDocumentFormat(meta.Options.DocumentFormat)
+	encoding := columnRetainedPayloadEffectiveEncoding(cfg)
+	if !((docFormat == DocumentFormatJSON && encoding == ColumnRetainedPayloadEncodingJSON) ||
+		(docFormat == DocumentFormatTemplateV1 && encoding == ColumnRetainedPayloadEncodingTemplateV1)) {
 		return false
 	}
 	for _, index := range meta.Indexes {
@@ -198,6 +214,111 @@ func columnStoreNonOverlappingRetainedScalarIndexesSupported(meta CollectionMeta
 		}
 	}
 	return true
+}
+
+func validateTrustedFloat32ProjectionRetainedTemplateV1WithOwnership(ids [][]byte, projection *trustedFloat32Projection, own bool) (map[string][]byte, error) {
+	if projection == nil || projection.retainedJSON == nil {
+		return nil, nil
+	}
+	if len(ids) != len(projection.retainedJSON) {
+		return nil, fmt.Errorf("collections: validated float32 projection ids=%d retained=%d", len(ids), len(projection.retainedJSON))
+	}
+	var owned map[string][]byte
+	if own {
+		owned = make(map[string][]byte, len(ids))
+	}
+	seenIDs := make(map[string]struct{}, len(ids))
+	colPath := strings.Split(projection.column, ".")
+
+	// Batch-prepare all template-v1 retained inputs in one pass to avoid
+	// per-row resolver allocation and repeated template parsing.
+	var tplRowIdx []int
+	var tplRawDocs [][]byte
+	for row, document := range projection.retainedJSON {
+		if hasTemplateV1Magic(document, templateV1InputMagic) || hasTemplateV1Magic(document, templateV1InsertDocumentMagic) {
+			tplRowIdx = append(tplRowIdx, row)
+			tplRawDocs = append(tplRawDocs, document)
+		}
+	}
+	var tplPrepared [][]byte
+	var tplResolver templateV1Resolver
+	if len(tplRawDocs) > 0 {
+		var err error
+		tplPrepared, _, _, tplResolver, err = prepareTemplateV1InsertDocuments(tplRawDocs, nil, false, false)
+		if err != nil {
+			return nil, fmt.Errorf("collections: validated float32 projection retained template-v1 batch: %w", err)
+		}
+	}
+	tplPos := 0
+	for row, document := range projection.retainedJSON {
+		if tplPos < len(tplRowIdx) && tplRowIdx[tplPos] == row {
+			preparedDoc := tplPrepared[tplPos]
+			tplPos++
+			root, err := parseTemplateV1StoredDocument(preparedDoc)
+			if err != nil {
+				return nil, fmt.Errorf("collections: validated float32 projection retained template-v1 row %d: %w", row, err)
+			}
+			idRaw, found, err := templateV1ObjectFieldValue(root, "id", tplResolver)
+			if err != nil {
+				return nil, fmt.Errorf("collections: validated float32 projection retained template-v1 row %d id: %w", row, err)
+			}
+			if !found {
+				return nil, fmt.Errorf("collections: validated float32 projection retained template-v1 row %d missing id", row)
+			}
+			id, ok, err := templateV1StringValue(idRaw)
+			if err != nil || !ok {
+				return nil, fmt.Errorf("collections: validated float32 projection retained template-v1 row %d id must be a string", row)
+			}
+			if id != string(ids[row]) {
+				return nil, fmt.Errorf("collections: validated float32 projection retained template-v1 row %d id=%q want %q", row, id, ids[row])
+			}
+			if _, dup := seenIDs[id]; dup {
+				return nil, fmt.Errorf("collections: validated float32 projection retained template-v1 duplicate id at row %d", row)
+			}
+			seenIDs[id] = struct{}{}
+			if _, hasCol, err := templateV1ExtractPathValue(root, colPath, tplResolver); err != nil {
+				return nil, fmt.Errorf("collections: validated float32 projection retained template-v1 row %d column %q: %w", row, projection.column, err)
+			} else if hasCol {
+				return nil, fmt.Errorf("collections: validated float32 projection retained template-v1 row %d contains declared column %q", row, projection.column)
+			}
+			if own {
+				owned[id] = bytes.Clone(document)
+			}
+			continue
+		}
+		trimmed := bytes.TrimSpace(document)
+		if len(trimmed) < 2 || trimmed[0] != '{' || trimmed[len(trimmed)-1] != '}' || !json.Valid(trimmed) {
+			return nil, fmt.Errorf("collections: validated float32 projection retained row %d must be a template-v1 or JSON object", row)
+		}
+		id, err := jsonparser.GetString(trimmed, "id")
+		if err != nil {
+			return nil, fmt.Errorf("collections: validated float32 projection retained JSON row %d id: %w", row, err)
+		}
+		if id != string(ids[row]) {
+			return nil, fmt.Errorf("collections: validated float32 projection retained JSON row %d id=%q want %q", row, id, ids[row])
+		}
+		if _, dup := seenIDs[id]; dup {
+			return nil, fmt.Errorf("collections: validated float32 projection retained JSON duplicate id at row %d", row)
+		}
+		seenIDs[id] = struct{}{}
+		if strings.Contains(projection.column, ".") {
+			if err := validateTypedRetainedColumn(trimmed, projection.column, colPath); err != nil {
+				return nil, err
+			}
+		} else if _, _, _, err := jsonparser.Get(trimmed, projection.column); err == nil {
+			return nil, fmt.Errorf("collections: validated float32 projection retained JSON row %d contains declared column %q", row, projection.column)
+		} else if err != jsonparser.KeyPathNotFoundError {
+			return nil, fmt.Errorf("collections: validated float32 projection retained JSON row %d column %q: %w", row, projection.column, err)
+		}
+		if own {
+			encoded, err := EncodeTemplateV1DocumentJSON(trimmed)
+			if err != nil {
+				return nil, fmt.Errorf("collections: validated float32 projection encode retained template-v1 row %d: %w", row, err)
+			}
+			owned[id] = encoded
+		}
+	}
+	return owned, nil
 }
 
 func validateTrustedFloat32ProjectionRetainedJSON(ids [][]byte, projection *trustedFloat32Projection) (map[string][]byte, error) {
