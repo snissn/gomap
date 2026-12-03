@@ -1012,4 +1012,77 @@ func TestCollidedFilteredUpsertDuplicatePathsAndInt64DoublePrecision(t *testing.
 	if err != nil || minRes.ModifiedCount != 1 {
 		t.Fatalf("template-v1 $min(2^53) on 2^53+1: res=%+v err=%v, want modified=1", minRes, err)
 	}
+
+	// 7. Template-v1 FindAndModify with Upsert:true and ReturnNew:true (TD1I input envelope).
+	famMut := DocumentMutation{Ops: []FieldMutation{{Op: FieldOpSet, Path: "v", Value: FieldInt64(42)}}}
+	upID := FieldString("up1")
+	famUp, err := tpc.FindAndModify(ctx, FindAndModifyRequest{
+		Filter:        DocumentFilter{Predicates: []FieldPredicate{{Field: "_id", Op: FilterOpEq, Value: FieldString("up1")}}},
+		Mutation:      &famMut,
+		Upsert:        true,
+		UpsertID:      []byte("up1"),
+		UpsertIDValue: &upID,
+		ReturnNew:     true,
+		Fields:        []string{"v"},
+	})
+	if err != nil || !famUp.Upserted || len(famUp.Document) == 0 {
+		t.Fatalf("template-v1 FindAndModify upsert+ReturnNew=(%+v, %v)", famUp, err)
+	}
+	if m := decodeTestDocToMap(t, tpc, DocumentFormatTemplateV1, famUp.Document); m["v"] != float64(42) {
+		t.Fatalf("template-v1 FindAndModify upsert doc=%v, want v=42", m)
+	}
+
+	// 8. BSON cross-type $max uses total BSON scalar order (string > number).
+	if _, err := bc.Insert([]byte("m1"), encodeTestDocForFormat(t, DocumentFormatBSON, `{"_id":"m1","a":5}`)); err != nil {
+		t.Fatalf("insert m1: %v", err)
+	}
+	maxRes, err := bc.MutateDocument([]byte("m1"), DocumentMutation{
+		Ops: []FieldMutation{{Op: FieldOpMax, Path: "a", Value: FieldString("z")}},
+	}, MutateOptions{})
+	if err != nil || maxRes.ModifiedCount != 1 {
+		t.Fatalf("BSON cross-type $max(string on int): res=%+v err=%v, want modified=1", maxRes, err)
+	}
+	rawM1, _ := bc.Get([]byte("m1"))
+	if m := decodeTestDocToMap(t, bc, DocumentFormatBSON, rawM1); m["a"] != "z" {
+		t.Fatalf("BSON cross-type $max doc=%v, want a=z", m)
+	}
+
+	// 9. Descending single-field BSONOrderedV2 index must NOT break ascending FindAndModify or CountDocuments.
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name:    "desc_idx",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatBSON},
+		Indexes: []IndexDefinition{{
+			Name:       "seq_desc",
+			ValueType:  IndexValueBSONOrderedV2,
+			Components: []IndexComponent{{Field: "seq", Direction: -1}},
+		}},
+	}); err != nil {
+		t.Fatalf("CreateCollection desc_idx: %v", err)
+	}
+	dc, err := mgr.OpenCollection("desc_idx")
+	if err != nil {
+		t.Fatalf("OpenCollection desc_idx: %v", err)
+	}
+	for _, s := range []int{3, 1, 2} {
+		id := fmt.Sprintf("d%d", s)
+		if _, err := dc.Insert([]byte(id), encodeTestDocForFormat(t, DocumentFormatBSON, fmt.Sprintf(`{"_id":%q,"seq":%d}`, id, s))); err != nil {
+			t.Fatalf("insert %s: %v", id, err)
+		}
+	}
+	descCnt, err := dc.CountDocuments(ctx, DocumentFilter{
+		Predicates: []FieldPredicate{{Field: "seq", Op: FilterOpEq, Value: FieldInt64(2)}},
+	}, CountOptions{})
+	if err != nil || descCnt.Count != 1 {
+		t.Fatalf("CountDocuments with descending index=(%+v, %v), want count=1", descCnt, err)
+	}
+	descRem, err := dc.FindAndModify(ctx, FindAndModifyRequest{
+		Sort:   &FindAndModifySort{Field: "seq", Descending: false},
+		Remove: true,
+	})
+	if err != nil || !descRem.Found {
+		t.Fatalf("FindAndModify ascending remove with descending index=(%+v, %v), want found", descRem, err)
+	}
+	if m := decodeTestDocToMap(t, dc, DocumentFormatBSON, descRem.Document); m["_id"] != "d1" {
+		t.Fatalf("FindAndModify ascending remove selected=%v, want d1", m)
+	}
 }

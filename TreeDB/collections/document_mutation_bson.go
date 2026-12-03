@@ -537,6 +537,10 @@ func fieldValueBSONRank(k FieldValueKind) (int, bool) {
 var errIncompatibleBSONBracket = errors.New("collections: incompatible BSON comparison bracket")
 
 func compareBSONValueWithFieldValue(cur bsoncore.Value, target FieldValue) (int, error) {
+	return compareBSONValueWithFieldValueMode(cur, target, true)
+}
+
+func compareBSONValueWithFieldValueMode(cur bsoncore.Value, target FieldValue, typeBracketed bool) (int, error) {
 	cr, cok := bsonScalarTypeRank(cur.Type)
 	if !cok {
 		return 0, fmt.Errorf("collections: unsupported BSON scalar comparison type %s", cur.Type)
@@ -546,7 +550,13 @@ func compareBSONValueWithFieldValue(cur bsoncore.Value, target FieldValue) (int,
 		return 0, fmt.Errorf("collections: unsupported target comparison kind %d", target.Kind)
 	}
 	if cr != tr {
-		return 0, errIncompatibleBSONBracket
+		if typeBracketed {
+			return 0, errIncompatibleBSONBracket
+		}
+		if cr < tr {
+			return -1, nil
+		}
+		return 1, nil
 	}
 	switch cr {
 	case 1:
@@ -657,7 +667,7 @@ func compareBSONValueWithFieldValue(cur bsoncore.Value, target FieldValue) (int,
 }
 
 func appendBSONMinMaxElement(dst []byte, key string, cur bsoncore.Value, target FieldValue, isMax bool) ([]byte, bool, error) {
-	cmp, err := compareBSONValueWithFieldValue(cur, target)
+	cmp, err := compareBSONValueWithFieldValueMode(cur, target, false)
 	if err != nil {
 		return dst, false, err
 	}

@@ -138,7 +138,7 @@ func (c *Collection) FindAndModify(ctx context.Context, req FindAndModifyRequest
 
 func findSortIndex(meta CollectionMeta, field string, filter DocumentFilter) (IndexDefinition, bool) {
 	for _, idx := range meta.Indexes {
-		if idx.Field != field || len(idx.Components) > 1 || idx.MultiKey || idx.Sparse || idx.PartialFilter != nil {
+		if idx.MultiKey || !isAscendingSingleFieldIndex(idx, field) {
 			continue
 		}
 		// BSONOrderedV2 non-sparse indexes cover all documents (including missing/null).
@@ -458,7 +458,7 @@ func (c *Collection) findAndModifyUpsert(format DocumentFormat, req FindAndModif
 	if matched {
 		return res, nil
 	}
-	return FindAndModifyResult{}, nil
+	return FindAndModifyResult{}, ErrDocumentExists
 }
 
 func extractStoredSortField(format DocumentFormat, current []byte, field string, mat *StoredDocumentJSONMaterializer, jsonScratch *[]byte) (FieldValue, bool) {
@@ -490,6 +490,17 @@ func projectStoredDocument(format DocumentFormat, current []byte, fields []strin
 	case DocumentFormatTemplateV1:
 		if len(current) > 0 && current[0] == '{' {
 			return projectMutationJSONDocument(current, fields)
+		}
+		if hasTemplateV1Magic(current, templateV1InputMagic) || hasTemplateV1Magic(current, templateV1InsertDocumentMagic) {
+			prepared, _, _, resolver, err := prepareTemplateV1InsertDocuments([][]byte{current}, nil, false, false)
+			if err != nil {
+				return nil, err
+			}
+			raw, err := templateV1StoredDocumentJSON(prepared[0], resolver)
+			if err != nil {
+				return nil, err
+			}
+			return projectMutationJSONDocument(raw, fields)
 		}
 		if mat == nil {
 			return nil, errors.New("collections: missing template-v1 materializer")

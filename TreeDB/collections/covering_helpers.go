@@ -480,6 +480,19 @@ func intersectSingleFieldIndexPredicates(idx IndexDefinition, predicates []Field
 	return lower, upper, false, true
 }
 
+func isAscendingSingleFieldIndex(idx IndexDefinition, field string) bool {
+	if idx.Sparse || idx.PartialFilter != nil {
+		return false
+	}
+	if len(idx.Components) > 0 {
+		if len(idx.Components) != 1 || idx.Components[0].Direction < 0 {
+			return false
+		}
+		return field == "" || idx.Components[0].Field == field
+	}
+	return field == "" || idx.Field == field
+}
+
 func planCoveringCountQuery(meta CollectionMeta, filter DocumentFilter, limit int64, maxScan int) (CoveringIndexQueryRequest, bool, bool) {
 	if len(filter.Predicates) == 0 {
 		return CoveringIndexQueryRequest{}, false, false
@@ -495,7 +508,7 @@ func planCoveringCountQuery(meta CollectionMeta, filter DocumentFilter, limit in
 		}
 	}
 	for _, idx := range meta.Indexes {
-		if idx.Field != targetField || len(idx.Components) > 1 || idx.MultiKey || idx.Sparse || idx.PartialFilter != nil {
+		if idx.MultiKey || !isAscendingSingleFieldIndex(idx, targetField) {
 			continue
 		}
 		lower, upper, empty, ok := intersectSingleFieldIndexPredicates(idx, filter.Predicates, true)
@@ -522,7 +535,7 @@ func planCoveringDistinctQuery(meta CollectionMeta, field string, filter Documen
 	// index on field (legacy typed indexes omit explicit null / mismatched-type values).
 	if len(filter.Predicates) == 0 {
 		for _, idx := range meta.Indexes {
-			if idx.Field == field && len(idx.Components) <= 1 && !idx.MultiKey && !idx.Sparse && idx.PartialFilter == nil && idx.ValueType == IndexValueBSONOrderedV2 {
+			if !idx.MultiKey && isAscendingSingleFieldIndex(idx, field) && idx.ValueType == IndexValueBSONOrderedV2 {
 				return CoveringIndexQueryRequest{
 					IndexName:       idx.Name,
 					Kind:            CoveringIndexQueryDistinct,
@@ -571,6 +584,10 @@ func planCoveringDistinctQuery(meta CollectionMeta, field string, filter Documen
 		matched := true
 		for i := 0; i < len(eqByField); i++ {
 			comp := idx.Components[i]
+			if comp.Direction < 0 {
+				matched = false
+				break
+			}
 			fv, ok := eqByField[comp.Field]
 			if !ok {
 				matched = false
@@ -586,7 +603,7 @@ func planCoveringDistinctQuery(meta CollectionMeta, field string, filter Documen
 		if !matched {
 			continue
 		}
-		if idx.Components[len(eqByField)].Field != field {
+		if idx.Components[len(eqByField)].Field != field || idx.Components[len(eqByField)].Direction < 0 {
 			continue
 		}
 		return CoveringIndexQueryRequest{

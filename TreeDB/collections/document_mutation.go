@@ -855,7 +855,7 @@ func (c *Collection) planIndexRangeForFilter(meta CollectionMeta, filter Documen
 	}
 	// Group predicates by field and intersect lower/upper bounds on the same field.
 	for _, idx := range meta.Indexes {
-		if len(idx.Components) > 1 || idx.Sparse || idx.PartialFilter != nil {
+		if !isAscendingSingleFieldIndex(idx, "") {
 			continue
 		}
 		preds := filter.Predicates
