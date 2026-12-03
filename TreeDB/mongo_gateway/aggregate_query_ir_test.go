@@ -1564,3 +1564,70 @@ func TestMongoGatewayAggregateQueryIR_RejectProjectAfterCount(t *testing.T) {
 		t.Fatalf("expected compileMongoAggregatePipeline $project after $count to fail, got: %v", err)
 	}
 }
+
+func TestMongoGatewayAggregateQueryIR_PostGroupExclusionNonSingleID(t *testing.T) {
+	_, client, cleanup := startOfficialDriverServerWithOptions(t, collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	coll := client.Database("app").Collection("emp_excl")
+	if _, err := coll.InsertMany(ctx, []any{
+		bson.D{{Key: "_id", Value: "e1"}, {Key: "dept", Value: "eng"}, {Key: "salary", Value: int32(200)}},
+		bson.D{{Key: "_id", Value: "e2"}, {Key: "dept", Value: "eng"}, {Key: "salary", Value: int32(300)}},
+	}); err != nil {
+		t.Fatalf("InsertMany: %v", err)
+	}
+
+	// Case 1: {$project: {n: 0}} after {$group: {_id: null, total: {$sum: "$salary"}, n: {$sum: 1}}}
+	cur1, err := coll.Aggregate(ctx, mongo.Pipeline{
+		{{Key: "$group", Value: bson.D{
+			{Key: "_id", Value: nil},
+			{Key: "total", Value: bson.D{{Key: "$sum", Value: "$salary"}}},
+			{Key: "n", Value: bson.D{{Key: "$sum", Value: int32(1)}}},
+		}}},
+		{{Key: "$project", Value: bson.D{{Key: "n", Value: int32(0)}}}},
+	})
+	if err != nil {
+		t.Fatalf("Case 1 Aggregate: %v", err)
+	}
+	var rows1 []bson.Raw
+	if err := cur1.All(ctx, &rows1); err != nil {
+		t.Fatalf("Case 1 All: %v", err)
+	}
+	if len(rows1) != 1 {
+		t.Fatalf("Case 1 len=%d, want 1", len(rows1))
+	}
+	if rows1[0].Lookup("total").IsZero() {
+		t.Fatalf("Case 1 missing total in %v", rows1[0])
+	}
+	if !rows1[0].Lookup("n").IsZero() {
+		t.Fatalf("Case 1 leaked excluded field n in %v", rows1[0])
+	}
+
+	// Case 2: {$project: {_id: 0}} after {$group: {_id: null, total: {$sum: "$salary"}}}
+	cur2, err := coll.Aggregate(ctx, mongo.Pipeline{
+		{{Key: "$group", Value: bson.D{
+			{Key: "_id", Value: nil},
+			{Key: "total", Value: bson.D{{Key: "$sum", Value: "$salary"}}},
+		}}},
+		{{Key: "$project", Value: bson.D{{Key: "_id", Value: int32(0)}}}},
+	})
+	if err != nil {
+		t.Fatalf("Case 2 Aggregate: %v", err)
+	}
+	var rows2 []bson.Raw
+	if err := cur2.All(ctx, &rows2); err != nil {
+		t.Fatalf("Case 2 All: %v", err)
+	}
+	if len(rows2) != 1 {
+		t.Fatalf("Case 2 len=%d, want 1", len(rows2))
+	}
+	if rows2[0].Lookup("total").IsZero() {
+		t.Fatalf("Case 2 missing total in %v", rows2[0])
+	}
+	if !rows2[0].Lookup("_id").IsZero() {
+		t.Fatalf("Case 2 leaked excluded _id in %v", rows2[0])
+	}
+}

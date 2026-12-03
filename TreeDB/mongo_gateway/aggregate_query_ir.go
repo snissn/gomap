@@ -320,6 +320,9 @@ func (s *Server) compileMongoAggregatePipeline(
 					for f := range parsedProj.excluded {
 						compiled.excludedFields[f] = struct{}{}
 					}
+				} else if !parsedProj.includeID && len(parsedProj.namedExprs) == 0 {
+					// {$project: {_id: 0}} excludes _id while preserving all other group fields.
+					compiled.postGroupProject = false
 				} else {
 					compiled.postGroupProject = true
 					compiled.includeID = parsedProj.includeID
@@ -2041,7 +2044,7 @@ func encodeGroupRowToRawBSON(dst []byte, compiled *compiledMongoAggregate, row *
 				}
 			}
 		}
-		if len(compiled.projectCols) > 0 {
+		if !compiled.postGroupProject || len(compiled.projectCols) > 0 {
 			for ci, colName := range row.Columns {
 				if strings.HasPrefix(colName, "__treedb_gid_") {
 					continue
