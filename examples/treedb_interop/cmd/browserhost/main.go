@@ -11,13 +11,7 @@ import (
 	"time"
 )
 
-func main() {
-	d, e := ops.Open(os.Args[1])
-	if e != nil {
-		panic(e)
-	}
-	defer d.Close()
-	p := os.Args[2]
+func newHandler(d *ops.DB, dir, host string) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/" {
@@ -28,10 +22,10 @@ func main() {
 		io.WriteString(w, "<!doctype html><title>TreeDB Rust/Wasm localhost benchmark</title>")
 	})
 	mux.HandleFunc("/worker.js", func(w http.ResponseWriter, r *http.Request) {
-		http.ServeFile(w, r, filepath.Join(p, "browser", "worker.js"))
+		http.ServeFile(w, r, filepath.Join(dir, "browser", "worker.js"))
 	})
 	mux.HandleFunc("/guest.wasm", func(w http.ResponseWriter, r *http.Request) {
-		http.ServeFile(w, r, filepath.Join(p, "bin", "guest.wasm"))
+		http.ServeFile(w, r, filepath.Join(dir, "bin", "guest.wasm"))
 	})
 	mux.HandleFunc("/get", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != "POST" {
@@ -52,19 +46,34 @@ func main() {
 		w.Header().Set("Content-Type", "application/octet-stream")
 		w.Write(v)
 	})
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Host != host || (r.Header.Get("Origin") != "" && r.Header.Get("Origin") != "http://"+host) {
+			http.Error(w, "local origin only", http.StatusForbidden)
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
+}
+
+func main() {
+	d, e := ops.Open(os.Args[1])
+	if e != nil {
+		panic(e)
+	}
+	defer d.Close()
+	p := os.Args[2]
 	ln, e := net.Listen("tcp4", "127.0.0.1:0")
 	if e != nil {
 		panic(e)
 	}
 	fmt.Println(ln.Addr())
 	host := ln.Addr().String()
-	svr := &http.Server{ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 5 * time.Second, WriteTimeout: 5 * time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Host != host || (r.Header.Get("Origin") != "" && r.Header.Get("Origin") != "http://"+host) {
-			http.Error(w, "local origin only", http.StatusForbidden)
-			return
-		}
-		mux.ServeHTTP(w, r)
-	})}
+	svr := &http.Server{
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       5 * time.Second,
+		WriteTimeout:      5 * time.Second,
+		Handler:           newHandler(d, p, host),
+	}
 	if e := svr.Serve(ln); e != nil {
 		panic(e)
 	}

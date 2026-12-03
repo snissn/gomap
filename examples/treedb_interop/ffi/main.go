@@ -34,8 +34,22 @@ func tdb_io(h C.uint64_t, op, n, kw, vw C.uint32_t, k, v *C.uint8_t) C.int32_t {
 	if !ops.ValidShape(int(n), int(kw), int(vw)) || k == nil || (vw > 0 && v == nil) {
 		return C.int32_t(ops.Invalid)
 	}
-	ks := unsafe.Slice((*byte)(unsafe.Pointer(k)), int(n)*int(kw))
-	vs := unsafe.Slice((*byte)(unsafe.Pointer(v)), int(n)*int(vw))
+	kLen := uintptr(n) * uintptr(kw)
+	vLen := uintptr(n) * uintptr(vw)
+	kPtr := uintptr(unsafe.Pointer(k))
+	kEnd := kPtr + kLen
+	if kEnd < kPtr {
+		return C.int32_t(ops.Invalid)
+	}
+	if vw > 0 {
+		vPtr := uintptr(unsafe.Pointer(v))
+		vEnd := vPtr + vLen
+		if vEnd < vPtr || (kPtr < vEnd && vPtr < kEnd) {
+			return C.int32_t(ops.Invalid)
+		}
+	}
+	ks := unsafe.Slice((*byte)(unsafe.Pointer(k)), int(kLen))
+	vs := unsafe.Slice((*byte)(unsafe.Pointer(v)), int(vLen))
 	return C.int32_t(ops.Use(uint64(h), func(d *ops.DB) int32 { return ops.IO(d, int(op), int(n), int(kw), int(vw), ks, vs) }))
 }
 

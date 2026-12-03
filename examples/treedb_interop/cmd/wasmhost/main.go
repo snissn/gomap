@@ -23,7 +23,7 @@ func main() {
 	}
 	b, _ := strconv.Atoi(os.Args[4])
 	total, e := strconv.Atoi(os.Args[5])
-	if e != nil || (op != 0 && op != 1) || b < 1 || b > 1024 || ops.N%b != 0 || total < 1 || total%b != 0 {
+	if e != nil || (op != ops.OpRead && op != ops.OpWrite && op != ops.OpNoop) || b < 1 || b > 1024 || ops.N%b != 0 || total < 1 || total%b != 0 {
 		panic("invalid run dimensions")
 	}
 	d, e := ops.Open(p)
@@ -50,17 +50,10 @@ func main() {
 		panic(e)
 	}
 	rev := 0
-	if op == 1 {
+	if op == ops.OpWrite {
 		rev, _ = strconv.Atoi(os.Getenv("REV"))
 	}
-	_, e = m.ExportedFunction("setup").Call(ctx, uint64(rev))
-	if e != nil {
-		panic(e)
-	}
-	rtest, err := m.ExportedFunction("boundary_smoke").Call(ctx)
-	if err != nil || len(rtest) != 1 || rtest[0] != 0 {
-		panic(fmt.Errorf("Wasm boundary smoke: %v %v", rtest, err))
-	}
+	setupFn := m.ExportedFunction("setup")
 	run := func(t int) uint64 {
 		res, e := m.ExportedFunction("run").Call(ctx, 1, uint64(op), uint64(b), uint64(t))
 		if e != nil {
@@ -71,7 +64,22 @@ func main() {
 		}
 		return res[0]
 	}
-	if op == 0 {
+	exitWithoutClose := os.Getenv("EXIT_WITHOUT_CLOSE") == "1"
+	if op == ops.OpWrite && os.Getenv("WARMUP_WRITES") == "1" && !exitWithoutClose {
+		if _, e = setupFn.Call(ctx, 0); e != nil {
+			panic(e)
+		}
+		run(b)
+	}
+	_, e = setupFn.Call(ctx, uint64(rev))
+	if e != nil {
+		panic(e)
+	}
+	rtest, err := m.ExportedFunction("boundary_smoke").Call(ctx)
+	if err != nil || len(rtest) != 1 || rtest[0] != 0 {
+		panic(fmt.Errorf("Wasm boundary smoke: %v %v", rtest, err))
+	}
+	if op == ops.OpRead || op == ops.OpNoop {
 		run(ops.N)
 	}
 	bytes0, objects0 := ops.HeapTotals()
@@ -80,7 +88,7 @@ func main() {
 	ns := time.Since(t).Nanoseconds()
 	bytes1, objects1 := ops.HeapTotals()
 	fmt.Printf("%d,%d,%d,%d\n", ns, sum, bytes1-bytes0, objects1-objects0)
-	if os.Getenv("EXIT_WITHOUT_CLOSE") == "1" {
+	if exitWithoutClose {
 		os.Exit(23)
 	}
 }

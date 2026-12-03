@@ -52,28 +52,25 @@ func main() {
 	}
 	b, _ := strconv.Atoi(os.Args[4])
 	total, e := strconv.Atoi(os.Args[5])
-	if e != nil || (op != 0 && op != 1) || b < 1 || b > 1024 || ops.N%b != 0 || total < 1 || total%b != 0 {
+	if e != nil || (op != ops.OpRead && op != ops.OpWrite && op != ops.OpNoop) || b < 1 || b > 1024 || ops.N%b != 0 || total < 1 || total%b != 0 {
 		panic("invalid run dimensions")
 	}
 	// Prepare the identical application-owned key/value strings outside the timed region.
 	k, v := ops.Buffer(ops.N, 0, true)
-	if op == 1 {
-		rv, _ := strconv.Atoi(os.Getenv("REV"))
-		for i := 0; i < ops.N; i++ {
-			v[i*ops.V] ^= byte(rv)
-		}
-	}
 	out := make([]byte, b*ops.V)
 	run := func(t int) uint64 {
 		var sum uint64
+		if op == ops.OpNoop {
+			clear(out)
+		}
 		for i := 0; i < t; i += b {
 			s := i & (ops.N - 1)
 			vals := out
-			if op == 1 {
+			if op == ops.OpWrite {
 				vals = v[s*ops.V : (s+b)*ops.V]
 			}
 			rc := ops.IO(d, op, b, ops.K, ops.V, k[s*ops.K:(s+b)*ops.K], vals)
-			if op == 0 {
+			if op == ops.OpRead || op == ops.OpNoop {
 				if rc != int32(len(out)) {
 					panic(rc)
 				}
@@ -86,7 +83,18 @@ func main() {
 		}
 		return sum
 	}
-	if op == 0 {
+	if op == ops.OpWrite && os.Getenv("WARMUP_WRITES") == "1" && os.Getenv("EXIT_WITHOUT_CLOSE") != "1" {
+		// Warm up WAL/memtable buffers using baseline (rev=0) bytes on 0..b-1 so the timed
+		// pass genuinely writes rev-XORed bytes and VerifyChanges stays exact.
+		run(b)
+	}
+	if op == ops.OpWrite {
+		rv, _ := strconv.Atoi(os.Getenv("REV"))
+		for i := 0; i < ops.N; i++ {
+			v[i*ops.V] ^= byte(rv)
+		}
+	}
+	if op == ops.OpRead || op == ops.OpNoop {
 		run(ops.N)
 	}
 	bytes0, objects0 := ops.HeapTotals()

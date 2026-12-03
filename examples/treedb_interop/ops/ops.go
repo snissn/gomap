@@ -17,6 +17,12 @@ const N = 16384
 const K = 8
 const V = 128
 const (
+	OpRead  = 0
+	OpWrite = 1
+	OpNoop  = 2
+)
+
+const (
 	Missing     int32 = -1
 	Short       int32 = -2
 	Invalid     int32 = -3
@@ -43,7 +49,10 @@ func IO(d *DB, op, n, kw, vw int, keys, values []byte) int32 {
 	if !ValidShape(n, kw, vw) || len(keys) != n*kw || len(values) != n*vw {
 		return Invalid
 	}
-	if op == 0 {
+	if op == OpNoop {
+		return int32(n * vw)
+	}
+	if op == OpRead {
 		for i := 0; i < n; i++ {
 			dst := values[i*vw : (i+1)*vw : (i+1)*vw]
 			v, e := d.GetAppend(keys[i*kw:(i+1)*kw], dst[:0])

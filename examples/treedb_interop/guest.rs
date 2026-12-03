@@ -41,18 +41,24 @@ pub extern "C" fn setup(rev: u32) {
 }
 #[no_mangle]
 pub extern "C" fn run(h: u64, op: u32, b: u32, total: u32) -> i64 {
-    if b == 0 || b > 1024 || N % b as usize != 0 || total % b != 0 {
+    if (op > 2) || b == 0 || b > 1024 || N % b as usize != 0 || total % b != 0 {
         return -100;
     }
     B.with(|c| {
         let mut buf = c.borrow_mut();
+        if buf.keys.len() < N * K || buf.vals.len() < N * V || buf.out.len() < b as usize * V {
+            return -101;
+        }
+        if op == 2 {
+            buf.out[..b as usize * V].fill(0);
+        }
         let mut sum: i64 = 0;
         for i in (0..total as usize).step_by(b as usize) {
             let s = i & (N - 1);
-            let p = if op == 0 {
-                buf.out.as_mut_ptr()
-            } else {
+            let p = if op == 1 {
                 unsafe { buf.vals.as_mut_ptr().add(s * V) }
+            } else {
+                buf.out.as_mut_ptr()
             };
             let rc = unsafe {
                 tdb_io(
@@ -65,7 +71,7 @@ pub extern "C" fn run(h: u64, op: u32, b: u32, total: u32) -> i64 {
                     p,
                 )
             };
-            if op == 0 {
+            if op == 0 || op == 2 {
                 if rc != (b as usize * V) as i32 {
                     return -1000 + rc as i64;
                 };
@@ -154,21 +160,39 @@ fn main() {
             assert_eq!(
                 tdb_io(u64::MAX, 0, 1, 8, 2, first.as_ptr(), buf.as_mut_ptr()),
                 -3
-            )
+            );
+            let mut overlap = [0u8; 256];
+            let p = overlap.as_mut_ptr();
+            assert_eq!(tdb_io(h.0, 0, 1, 8, 128, p as *const u8, p), -3);
+            assert_eq!(tdb_io(h.0, 0, 1, 8, 128, p as *const u8, p.add(4)), -3);
+            assert_eq!(tdb_io(h.0, 1, 1, 8, 128, p.add(4) as *const u8, p), -3);
         };
         assert_eq!(h.close(), 0);
         return;
     }
-    let op = a[3].parse().unwrap();
-    let b = a[4].parse().unwrap();
-    let total = a[5].parse().unwrap();
-    setup(if op == 1 {
+    let op: u32 = a[3].parse().unwrap();
+    let b: u32 = a[4].parse().unwrap();
+    let total: u32 = a[5].parse().unwrap();
+    let exit_without_close =
+        std::env::var_os("EXIT_WITHOUT_CLOSE").as_deref() == Some(std::ffi::OsStr::new("1"));
+    let warmup_writes = !exit_without_close
+        && std::env::var_os("WARMUP_WRITES").as_deref() == Some(std::ffi::OsStr::new("1"));
+    let rev: u32 = if op == 1 {
         std::env::var("REV").unwrap_or("0".into()).parse().unwrap()
     } else {
         0
-    });
+    };
+    if op == 1 && warmup_writes {
+        // Warm up WAL/memtable buffers using baseline (rev=0) bytes on 0..b-1 so the timed
+        // pass genuinely writes rev-XORed bytes and VerifyChanges stays exact.
+        setup(0);
+        assert_eq!(run(h.0, 1, b, b), 0);
+    }
+    setup(rev);
     if op == 0 {
-        assert!(run(h.0, 0, b, N as u32) > 0)
+        assert!(run(h.0, 0, b, N as u32) > 0);
+    } else if op == 2 {
+        assert_eq!(run(h.0, 2, b, N as u32), 0);
     }
     let (b0, o0) = heap_totals();
     let t = std::time::Instant::now();
@@ -177,7 +201,7 @@ fn main() {
     assert!(val >= 0, "status {}", val);
     let (b1, o1) = heap_totals();
     println!("{},{},{},{}", ns, val, b1 - b0, o1 - o0);
-    if std::env::var_os("EXIT_WITHOUT_CLOSE").as_deref() == Some(std::ffi::OsStr::new("1")) {
+    if exit_without_close {
         std::process::exit(23)
     }
     assert_eq!(h.close(), 0);
@@ -190,12 +214,24 @@ pub extern "C" fn keys_at(s: u32) -> *const u8 {
     if s as usize >= N {
         return std::ptr::null();
     }
-    B.with(|a| unsafe { a.borrow().keys.as_ptr().add(s as usize * K) })
+    B.with(|a| {
+        let d = a.borrow();
+        if d.keys.len() < N * K {
+            return std::ptr::null();
+        }
+        unsafe { d.keys.as_ptr().add(s as usize * K) }
+    })
 }
 #[cfg(target_arch = "wasm32")]
 #[no_mangle]
 pub extern "C" fn result_ptr() -> *mut u8 {
-    B.with(|a| a.borrow_mut().out.as_mut_ptr())
+    B.with(|a| {
+        let mut d = a.borrow_mut();
+        if d.out.len() < 1024 * V {
+            return std::ptr::null_mut();
+        }
+        d.out.as_mut_ptr()
+    })
 }
 #[cfg(target_arch = "wasm32")]
 #[no_mangle]
@@ -205,6 +241,9 @@ pub extern "C" fn check_rows(s: u32, b: u32) -> i32 {
     }
     B.with(|a| {
         let d = a.borrow();
+        if d.out.len() < b as usize * V || d.vals.len() < (s as usize + b as usize) * V {
+            return -1;
+        }
         if d.out[..b as usize * V] != d.vals[s as usize * V..(s + b) as usize * V] {
             return -1;
         };
@@ -222,6 +261,9 @@ pub extern "C" fn check_rows(s: u32, b: u32) -> i32 {
 pub extern "C" fn boundary_smoke() -> i32 {
     B.with(|a| {
         let mut r = a.borrow_mut();
+        if r.keys.len() < N * K || r.out.len() < 1024 * V {
+            return -1;
+        }
         let k = r.keys.as_ptr();
         let o = r.out.as_mut_ptr();
         unsafe {
