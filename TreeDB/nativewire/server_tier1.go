@@ -235,6 +235,19 @@ func (s *Server) handleMutateDocuments(ctx context.Context, state *connState, se
 	if err != nil {
 		return nil, err
 	}
+	if req.Upsert {
+		maxResp := int64(s.limits.MaxFrameSize) - int64(iwire.FrameHeaderLenV1)
+		if s.limits.MaxSectionLen > 0 && int64(s.limits.MaxSectionLen) < maxResp {
+			maxResp = int64(s.limits.MaxSectionLen)
+		}
+		upsertIDLen := len(req.UpsertID)
+		if req.ByID {
+			upsertIDLen = len(req.DocumentID)
+		}
+		if int64(upsertIDLen)+64 > maxResp {
+			return nil, protocolError(iwire.ErrResourceExhausted, "response frame budget exhausted before mutate_documents upsert")
+		}
+	}
 	var res collections.MutateResult
 	if req.ByID {
 		res, err = col.MutateDocument(req.DocumentID, req.Mutation, collections.MutateOptions{
@@ -296,6 +309,27 @@ func (s *Server) handleDeleteByFilter(ctx context.Context, state *connState, sec
 	})
 }
 
+func (s *Server) maxFindAndModifyDocumentBytes(req collections.FindAndModifyRequest) (int, error) {
+	maxPayload := int64(s.limits.MaxFrameSize) - int64(iwire.FrameHeaderLenV1) - 16
+	if s.limits.MaxSectionLen > 0 && int64(s.limits.MaxSectionLen) < maxPayload {
+		maxPayload = int64(s.limits.MaxSectionLen)
+	}
+	// appendFindAndModifyResult writes 1-byte flags + uvarint(len(UpsertedID)) +
+	// UpsertedID + uvarint(len(Document)) + Document.
+	overhead := int64(1 + 10 + 10)
+	if req.Upsert {
+		overhead += int64(len(req.UpsertID))
+	}
+	budget := maxPayload - overhead
+	if budget <= 0 {
+		return 0, protocolError(iwire.ErrResourceExhausted, "response frame budget exhausted before find_and_modify")
+	}
+	if budget > int64(maxInt) {
+		budget = int64(maxInt)
+	}
+	return int(budget), nil
+}
+
 func (s *Server) handleFindAndModify(ctx context.Context, state *connState, sections []iwire.Section) ([]byte, error) {
 	if _, err := s.admitMutationAckPolicy(sections); err != nil {
 		return nil, err
@@ -314,6 +348,13 @@ func (s *Server) handleFindAndModify(ctx context.Context, state *connState, sect
 	req, err := decodeFindAndModifyReq(payload)
 	if err != nil {
 		return nil, err
+	}
+	serverBudget, err := s.maxFindAndModifyDocumentBytes(req)
+	if err != nil {
+		return nil, err
+	}
+	if req.MaxResponseBytes <= 0 || req.MaxResponseBytes > serverBudget {
+		req.MaxResponseBytes = serverBudget
 	}
 	res, err := col.FindAndModify(ctx, req)
 	if err != nil {

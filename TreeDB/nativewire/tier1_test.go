@@ -752,3 +752,58 @@ func TestNativeWireOpenScanFilterAllFormats(t *testing.T) {
 		})
 	}
 }
+
+func TestNativeWireFindAndModifyRejectsOversizedReplyBeforeMutation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	client, mgr, _ := serveCollectionPipeWithOptions(t, ServerOptions{
+		Limits: iwire.Limits{MaxFrameSize: 1024},
+	})
+	if err := client.Hello(ctx); err != nil {
+		t.Fatalf("Hello: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "oversized_fam",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("oversized_fam")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	bigDoc := []byte(`{"_id":"big1","n":1,"blob":"` + strings.Repeat("z", 2048) + `"}`)
+	if _, err := col.Insert([]byte("big1"), bigDoc); err != nil {
+		t.Fatalf("Insert big1: %v", err)
+	}
+
+	ref := CollectionNameRef("oversized_fam")
+	// 1. Remove with MaxResponseBytes unset must fail before deleting the document.
+	if _, err := client.FindAndModify(ctx, ref, collections.FindAndModifyRequest{
+		Remove: true,
+	}); !isRemoteError(err, iwire.ErrResourceExhausted) {
+		t.Fatalf("oversized FindAndModify remove err=%v, want ErrResourceExhausted", err)
+	}
+	stillThere, err := col.Get([]byte("big1"))
+	if err != nil || stillThere == nil {
+		t.Fatalf("oversized FindAndModify remove deleted document despite error: (%v, %v)", stillThere != nil, err)
+	}
+
+	// 2. Mutation with MaxResponseBytes unset must fail before mutating the document.
+	if _, err := client.FindAndModify(ctx, ref, collections.FindAndModifyRequest{
+		Mutation: &collections.DocumentMutation{
+			Ops: []collections.FieldMutation{{Op: collections.FieldOpInc, Path: "n", Value: collections.FieldInt64(1)}},
+		},
+		ReturnNew: true,
+	}); !isRemoteError(err, iwire.ErrResourceExhausted) {
+		t.Fatalf("oversized FindAndModify mutate err=%v, want ErrResourceExhausted", err)
+	}
+	afterMut, err := col.Get([]byte("big1"))
+	if err != nil || afterMut == nil {
+		t.Fatalf("Get big1 after failed mutate: %v", err)
+	}
+	if m := decodeWireTestDocMap(t, collections.DocumentFormatJSON, afterMut); m["n"] != float64(1) {
+		t.Fatalf("oversized FindAndModify mutated document despite error: n=%v want 1", m["n"])
+	}
+}

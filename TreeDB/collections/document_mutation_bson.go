@@ -611,6 +611,20 @@ func isNullFieldValue(v FieldValue) bool {
 	return ok && norm.Kind == FieldValueNull
 }
 
+func predicateMatchesMissingField(p FieldPredicate) bool {
+	if p.Op == FilterOpEq {
+		return isNullFieldValue(p.Value)
+	}
+	if p.Op == FilterOpIn {
+		for _, candidate := range p.Values {
+			if isNullFieldValue(candidate) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func fieldValueBSONRankOf(v FieldValue) (int, bool) {
 	norm, ok := normalizeScalarFieldValue(v)
 	if !ok {
@@ -1371,10 +1385,7 @@ func lookupBSONPath(doc bsoncore.Document, path string) (bsoncore.Value, error) 
 
 func matchBSONFieldPredicate(val bsoncore.Value, p FieldPredicate) (bool, error) {
 	if val.Type == 0 {
-		if p.Op == FilterOpEq && isNullFieldValue(p.Value) {
-			return true, nil
-		}
-		return false, nil
+		return predicateMatchesMissingField(p), nil
 	}
 	if p.Op == FilterOpIn {
 		for _, candidate := range p.Values {

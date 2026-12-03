@@ -1620,3 +1620,70 @@ func TestDistinctBoundedLimitAtExactMaxScan(t *testing.T) {
 		}
 	}
 }
+
+func TestFilterInWithNullMatchesMissingFieldAllFormats(t *testing.T) {
+	ctx := context.Background()
+	for _, format := range []DocumentFormat{DocumentFormatJSON, DocumentFormatTemplateV1, DocumentFormatBSON} {
+		t.Run(string(format), func(t *testing.T) {
+			mgr, cleanup := openTestCollectionManagerForTier1(t, false)
+			defer cleanup()
+			if _, err := mgr.CreateCollection(&CollectionMeta{
+				Name:    "in_null",
+				Options: CollectionOptions{DocumentFormat: format},
+			}); err != nil {
+				t.Fatalf("CreateCollection: %v", err)
+			}
+			c, err := mgr.OpenCollection("in_null")
+			if err != nil {
+				t.Fatalf("OpenCollection: %v", err)
+			}
+			for _, row := range []struct {
+				id  string
+				doc string
+			}{
+				{"missing", `{"_id":"missing"}`},
+				{"nullval", `{"_id":"nullval","a":null}`},
+				{"one", `{"_id":"one","a":1}`},
+			} {
+				if _, err := c.Insert([]byte(row.id), encodeTestDocForFormat(t, format, row.doc)); err != nil {
+					t.Fatalf("Insert %s: %v", row.id, err)
+				}
+			}
+
+			for _, nullVal := range []FieldValue{FieldNull(), FieldRawBSON(byte(bson.TypeNull), nil)} {
+				inNullFilter := DocumentFilter{
+					Predicates: []FieldPredicate{{Field: "a", Op: FilterOpIn, Values: []FieldValue{nullVal, FieldInt64(99)}}},
+				}
+				cnt, err := c.CountDocuments(ctx, inNullFilter, CountOptions{})
+				if err != nil || cnt.Count != 2 {
+					t.Fatalf("CountDocuments(a IN [null, 99])=(%+v, %v), want count=2", cnt, err)
+				}
+			}
+
+			inNullFilter := DocumentFilter{
+				Predicates: []FieldPredicate{{Field: "a", Op: FilterOpIn, Values: []FieldValue{FieldNull()}}},
+			}
+			mutRes, err := c.MutateByFilter(ctx, inNullFilter, DocumentMutation{
+				Ops: []FieldMutation{{Op: FieldOpSet, Path: "tagged", Value: FieldBool(true)}},
+			}, MutateByFilterOptions{Multi: true})
+			if err != nil || mutRes.MatchedCount != 2 || mutRes.ModifiedCount != 2 {
+				t.Fatalf("MutateByFilter(a IN [null])=(%+v, %v), want matched=2 modified=2", mutRes, err)
+			}
+			oneRaw, err := c.Get([]byte("one"))
+			if err != nil || oneRaw == nil {
+				t.Fatalf("Get one: %v", err)
+			}
+			if _, ok := decodeTestDocToMap(t, c, format, oneRaw)["tagged"]; ok {
+				t.Fatalf("MutateByFilter(a IN [null]) wrongly mutated doc one")
+			}
+
+			delN, err := c.DeleteByFilter(ctx, inNullFilter, DeleteByFilterOptions{Multi: true})
+			if err != nil || delN != 2 {
+				t.Fatalf("DeleteByFilter(a IN [null])=(%d, %v), want 2", delN, err)
+			}
+			if raw, _ := c.Get([]byte("one")); raw == nil {
+				t.Fatalf("DeleteByFilter(a IN [null]) wrongly deleted doc one")
+			}
+		})
+	}
+}

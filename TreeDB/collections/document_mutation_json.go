@@ -954,7 +954,7 @@ func matchJSONDocumentFilter(raw []byte, filter DocumentFilter) (bool, error) {
 		val, dt, _, err := jsonparser.Get(raw, segs...)
 		if err != nil {
 			if errors.Is(err, jsonparser.KeyPathNotFoundError) {
-				if p.Op == FilterOpEq && isNullFieldValue(p.Value) {
+				if predicateMatchesMissingField(p) {
 					continue
 				}
 				return false, nil
