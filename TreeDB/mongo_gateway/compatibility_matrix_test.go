@@ -795,6 +795,69 @@ func mongoCompatibilityMatrixProbes() []mongoCompatibilityMatrixProbe {
 			},
 		},
 		{
+			capabilityID:   "read-command.aggregate-server-side-query-ir",
+			expectedStatus: MongoCapabilitySupportedSubset,
+			probe: func(t *testing.T, server *Server) {
+				grouped := serveCommand(t, server, 252, bson.D{
+					{Key: "aggregate", Value: "users"},
+					{Key: "pipeline", Value: bson.A{
+						bson.D{{Key: "$group", Value: bson.D{
+							{Key: "_id", Value: "$city"},
+							{Key: "n", Value: bson.D{{Key: "$sum", Value: int32(1)}}},
+						}}},
+						bson.D{{Key: "$sort", Value: bson.D{{Key: "_id", Value: int32(1)}}}},
+					}},
+					{Key: "cursor", Value: bson.D{}},
+					{Key: "$db", Value: "app"},
+				})
+				batch := cursorFirstBatch(t, grouped)
+				if len(batch) == 0 {
+					t.Fatalf("expected non-empty $group batch")
+				}
+				exp := serveCommand(t, server, 253, bson.D{
+					{Key: "explain", Value: bson.D{
+						{Key: "aggregate", Value: "users"},
+						{Key: "pipeline", Value: bson.A{
+							bson.D{{Key: "$group", Value: bson.D{
+								{Key: "_id", Value: "$city"},
+								{Key: "n", Value: bson.D{{Key: "$sum", Value: int32(1)}}},
+							}}},
+						}},
+						{Key: "cursor", Value: bson.D{}},
+					}},
+					{Key: "verbosity", Value: "executionStats"},
+					{Key: "$db", Value: "app"},
+				})
+				assertOK(t, exp)
+				if route := bson.Raw(exp).Lookup("queryPlanner").Document().Lookup("treedbQueryRoute").StringValue(); route == "" {
+					t.Fatalf("expected treedbQueryRoute in aggregate explain: %s", exp)
+				}
+			},
+		},
+		{
+			capabilityID:   "update.positional-array-operators",
+			expectedStatus: MongoCapabilitySupportedSubset,
+			probe: func(t *testing.T, server *Server) {
+				assertOK(t, serveCommand(t, server, 254, bson.D{
+					{Key: "insert", Value: "pos_items"},
+					{Key: "documents", Value: bson.A{
+						bson.D{{Key: "_id", Value: "p1"}, {Key: "scores", Value: bson.A{int32(1), int32(2)}}},
+					}},
+					{Key: "$db", Value: "app"},
+				}))
+				assertOK(t, serveCommand(t, server, 255, bson.D{
+					{Key: "update", Value: "pos_items"},
+					{Key: "updates", Value: bson.A{
+						bson.D{
+							{Key: "q", Value: bson.D{{Key: "_id", Value: "p1"}}},
+							{Key: "u", Value: bson.D{{Key: "$inc", Value: bson.D{{Key: "scores.$[]", Value: int32(10)}}}}},
+						},
+					}},
+					{Key: "$db", Value: "app"},
+				}))
+			},
+		},
+		{
 			capabilityID:   "read-command.aggregate-match-project-sort-skip-limit-count",
 			expectedStatus: MongoCapabilitySupportedSubset,
 			probe: func(t *testing.T, server *Server) {

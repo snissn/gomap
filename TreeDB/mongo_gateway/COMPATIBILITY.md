@@ -89,9 +89,11 @@ bridge-only regex/code limitations.
 | update | $inc | supported subset | `update.inc` |
 | update | $unset | supported subset | `update.unset` |
 | update | nested $set/$unset/$inc and bounded array modifiers (no numeric array-index paths) | supported subset | `update.nested-set-unset-inc-and-bounded-array-modifiers-no-numeric-array-index-paths` |
+| update | positional $ and $[] array updates for $set/$inc/$unset | supported subset | `update.positional-array-operators` |
 | update | ReplaceOne by exact _id | supported subset | `update.replaceone-by-exact-id` |
 | index | BSON v2 index without treedbValueType | supported subset | `index.bson-ordered-v2-without-treedbvaluetype` |
 | read command | aggregate match/project/sort/skip/limit/count | supported subset | `read-command.aggregate-match-project-sort-skip-limit-count` |
+| read command | server-side aggregate ($group, $unwind, computed $addFields/$project, same-DB $lookup, $vectorSearch, $search, explain treedbQueryRoute) | supported subset | `read-command.aggregate-server-side-query-ir` |
 | diagnostics | bounded standalone serverStatus | supported subset | `diagnostics.serverstatus` |
 | diagnostics | namespace-scoped top command counters | supported subset | `diagnostics.top` |
 | diagnostics | bounded standalone dbStats and collStats | supported subset | `diagnostics.dbstats-and-collstats` |

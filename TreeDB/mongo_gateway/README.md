@@ -280,7 +280,7 @@ call concurrently.
 <!-- mongo-capability-summary:begin -->
 ## Executable capability summary
 
-Manifest: `treedb.mongo-gateway.capability-manifest/v1/sha256:270b02d9ee2dae37f6b17642c929742b4dd21c5534e139592dd1f74a90e71483`
+Manifest: `treedb.mongo-gateway.capability-manifest/v1/sha256:f3acc2bb4f111a7eeed29df96afeedcf28dac647caa0a0cffd509a20f19e877b`
 
 | Surface | Status | Boundary |
 |---|---|---|

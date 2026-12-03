@@ -271,9 +271,9 @@ func TestMongoAggregateCountDistinctRejectUnsupportedSurface(t *testing.T) {
 			{Key: "cursor", Value: bson.D{}},
 			{Key: "$db", Value: "app"},
 		}},
-		{name: "aggregate expression", command: bson.D{
+		{name: "aggregate unsupported expression", command: bson.D{
 			{Key: "aggregate", Value: "users"},
-			{Key: "pipeline", Value: bson.A{bson.D{{Key: "$project", Value: bson.D{{Key: "copy", Value: "$age"}}}}}},
+			{Key: "pipeline", Value: bson.A{bson.D{{Key: "$project", Value: bson.D{{Key: "copy", Value: bson.D{{Key: "$function", Value: bson.D{}}}}}}}}},
 			{Key: "cursor", Value: bson.D{}},
 			{Key: "$db", Value: "app"},
 		}},
@@ -296,12 +296,12 @@ func TestMongoAggregateCountDistinctRejectUnsupportedSurface(t *testing.T) {
 			{Key: "cursor", Value: bson.D{{Key: "batchSize", Value: int32(-1)}}},
 			{Key: "$db", Value: "app"},
 		}},
-		{name: "aggregate group", command: bson.D{
+		{name: "aggregate unsupported group accumulator", command: bson.D{
 			{Key: "aggregate", Value: "users"},
 			{Key: "pipeline", Value: bson.A{
 				bson.D{{Key: "$group", Value: bson.D{
 					{Key: "_id", Value: "$city"},
-					{Key: "n", Value: bson.D{{Key: "$sum", Value: int32(1)}}},
+					{Key: "n", Value: bson.D{{Key: "$accumulator", Value: bson.D{}}}},
 				}}},
 			}},
 			{Key: "cursor", Value: bson.D{}},
