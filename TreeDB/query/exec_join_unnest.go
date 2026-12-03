@@ -283,10 +283,11 @@ func decodeJSONBytesAsObject(id, jsonDoc []byte) (Value, error) {
 // --- Indexed Same-DB Lookup ---
 
 type stagedRow struct {
-	id    []byte
-	tuple []Value
-	doc   []byte
-	score float64
+	id       []byte
+	tuple    []Value
+	doc      []byte
+	score    float64
+	hasScore bool
 }
 
 func (cp *CompiledPlan) applyLookup(
@@ -399,6 +400,9 @@ func (cp *CompiledPlan) applyLookup(
 				return nil, err
 			}
 			stats.PrimaryDocsRead++
+			if cp.opts.MaxScanDocs > 0 && stats.PrimaryDocsRead > cp.opts.MaxScanDocs {
+				return nil, ErrScanLimitExceeded
+			}
 			if !found {
 				scratch.RowArena.Reset()
 				continue
@@ -476,6 +480,9 @@ func (cp *CompiledPlan) applyLookup(
 			}
 			stats.IndexCandidates += res.Diagnostics.IndexCandidates
 			stats.PrimaryDocsRead += res.Diagnostics.RowsFetched
+			if cp.opts.MaxScanDocs > 0 && stats.PrimaryDocsRead > cp.opts.MaxScanDocs {
+				return nil, ErrScanLimitExceeded
+			}
 			for _, r := range res.Rows {
 				fk := CloneValueOwned(ValueFromProjectedScalar(r.Values[0]))
 				var obj Value
@@ -547,6 +554,9 @@ func (cp *CompiledPlan) applyLookup(
 				}
 				n++
 				stats.PrimaryDocsRead++
+				if cp.opts.MaxScanDocs > 0 && (n > cp.opts.MaxScanDocs || stats.PrimaryDocsRead > cp.opts.MaxScanDocs) {
+					return ErrScanLimitExceeded
+				}
 				_, err = baseProj.Extract(rec.Document, scratch.Projected)
 				if err != nil {
 					return err
@@ -598,7 +608,13 @@ func (cp *CompiledPlan) applyLookup(
 	// Probe foreignMap for each local row and emit joined rows according to JoinKind.
 	out := make([]stagedRow, 0, len(rows))
 	var matchScratch []Value
+	outMem := memUsed
 	for i := range rows {
+		if i&1023 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
 		r := rows[i]
 		var lv Value
 		if cp.lookupLocalIdx == specialSlotID {
@@ -624,15 +640,25 @@ func (cp *CompiledPlan) applyLookup(
 			out = append(out, r)
 
 		case JoinInner:
-			for _, m := range matchScratch {
+			for mi, m := range matchScratch {
+				if mi&1023 == 0 {
+					if err := ctx.Err(); err != nil {
+						return nil, err
+					}
+				}
+				outMem += int64(len(r.tuple))*valueElemSize + int64(len(r.id)) + 64
+				if maxMem > 0 && outMem > maxMem {
+					return nil, ErrMemoryLimitExceeded
+				}
 				tup := make([]Value, len(r.tuple))
 				copy(tup, r.tuple)
 				tup[cp.lookupAsIdx] = m
 				out = append(out, stagedRow{
-					id:    r.id,
-					tuple: tup,
-					doc:   r.doc,
-					score: r.score,
+					id:       r.id,
+					tuple:    tup,
+					doc:      r.doc,
+					score:    r.score,
+					hasScore: r.hasScore,
 				})
 			}
 
@@ -641,19 +667,32 @@ func (cp *CompiledPlan) applyLookup(
 				r.tuple[cp.lookupAsIdx] = NullValue()
 				out = append(out, r)
 			} else {
-				for _, m := range matchScratch {
+				for mi, m := range matchScratch {
+					if mi&1023 == 0 {
+						if err := ctx.Err(); err != nil {
+							return nil, err
+						}
+					}
+					outMem += int64(len(r.tuple))*valueElemSize + int64(len(r.id)) + 64
+					if maxMem > 0 && outMem > maxMem {
+						return nil, ErrMemoryLimitExceeded
+					}
 					tup := make([]Value, len(r.tuple))
 					copy(tup, r.tuple)
 					tup[cp.lookupAsIdx] = m
 					out = append(out, stagedRow{
-						id:    r.id,
-						tuple: tup,
-						doc:   r.doc,
-						score: r.score,
+						id:       r.id,
+						tuple:    tup,
+						doc:      r.doc,
+						score:    r.score,
+						hasScore: r.hasScore,
 					})
 				}
 			}
 		}
+	}
+	if outMem > stats.MemoryBytesUsed {
+		stats.MemoryBytesUsed = outMem
 	}
 	return out, nil
 }

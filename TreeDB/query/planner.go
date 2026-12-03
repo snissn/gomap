@@ -73,10 +73,11 @@ type compiledOrderBy struct {
 }
 
 type coveringLoweringInfo struct {
-	kind        collections.CoveringIndexQueryKind
-	keyCount    int
-	aggOps      []AggOp
-	distinctCol string
+	kind          collections.CoveringIndexQueryKind
+	keyCount      int
+	aggOps        []AggOp
+	distinctCol   string
+	targetSlotIdx int
 }
 
 // Explain returns a copy of the planner's ExplainPlan.
@@ -122,6 +123,9 @@ func Compile(col *collections.Collection, resolver CollectionResolver, plan Quer
 	}
 	if plan.GroupBy != nil && len(plan.GroupBy.Keys) == 0 && len(plan.GroupBy.Aggs) == 0 {
 		return nil, fmt.Errorf("%w: GroupBy requires at least one key or aggregate", ErrUnsupportedPlan)
+	}
+	if plan.Having != nil && plan.GroupBy == nil {
+		return nil, fmt.Errorf("%w: Having requires GroupBy", ErrUnsupportedPlan)
 	}
 
 	cp := &CompiledPlan{
@@ -247,19 +251,23 @@ func Compile(col *collections.Collection, resolver CollectionResolver, plan Quer
 			cp.unnestIndexIdx = assignVirtualSlot(plan.Unnest.IndexAlias)
 		}
 	}
-	if plan.Lookup != nil {
-		if plan.Lookup.LocalField == "_id" {
-			cp.lookupLocalIdx = specialSlotID
-		} else {
-			cp.lookupLocalIdx = cp.slotIndex[plan.Lookup.LocalField]
-		}
-		cp.lookupAsIdx = assignVirtualSlot(plan.Lookup.As)
-	}
 	for _, pp := range plan.PreProject {
 		if pp.Name == "" {
 			return nil, fmt.Errorf("%w: PreProject item requires non-empty Name", ErrUnsupportedPlan)
 		}
 		assignVirtualSlot(pp.Name)
+	}
+	if plan.Lookup != nil {
+		if plan.Lookup.LocalField == "_id" {
+			cp.lookupLocalIdx = specialSlotID
+		} else {
+			idx, ok := cp.slotIndex[plan.Lookup.LocalField]
+			if !ok {
+				return nil, fmt.Errorf("%w: lookup LocalField %q could not be resolved", ErrUnsupportedPlan, plan.Lookup.LocalField)
+			}
+			cp.lookupLocalIdx = idx
+		}
+		cp.lookupAsIdx = assignVirtualSlot(plan.Lookup.As)
 	}
 	cp.totalRowSlots = nextSlot
 
@@ -521,7 +529,7 @@ func (cp *CompiledPlan) selectRoute() error {
 	}
 
 	// 7. Indexed Row Scan.
-	if len(cp.indexPreds) > 0 && plan.Unnest == nil {
+	if len(cp.indexPreds) > 0 && plan.Unnest == nil && !cp.needsFullDoc {
 		cp.explain.Route = RouteIndexedRowScan
 		cp.explain.Notes = append(cp.explain.Notes, "lowered onto Collection.QueryRowsWithIndexes")
 		return nil
@@ -674,10 +682,16 @@ func (cp *CompiledPlan) extractIndexPredicates(meta collections.CollectionMeta) 
 		return
 	}
 
-	// Group constraints by field name.
+	// Group constraints by field name. If any field has >1 constraint (e.g.
+	// price > 50 AND price > 10, status = 'a' AND status = 'b', x = 5 AND x > 10,
+	// or multiple IN lists), always mark residual so cp.filterExpr.EvalBool runs
+	// on candidate rows.
 	byField := make(map[string][]fieldConstraint, len(constraints))
 	for _, c := range constraints {
 		byField[c.field] = append(byField[c.field], c)
+		if len(byField[c.field]) > 1 {
+			residual = true
+		}
 	}
 
 	usedConstraints := make(map[string]bool)
@@ -791,6 +805,9 @@ func (cp *CompiledPlan) extractIndexPredicates(meta collections.CollectionMeta) 
 func (cp *CompiledPlan) tryPlanColumnSidecar(meta collections.CollectionMeta) bool {
 	plan := cp.plan
 	if plan.GroupBy == nil || plan.Unnest != nil || plan.Lookup != nil || len(plan.PreProject) > 0 || plan.Distinct {
+		return false
+	}
+	if cp.opts.MaxScanDocs > 0 {
 		return false
 	}
 	layout, err := collections.ResolveTypedStorageLayout(meta)
@@ -956,7 +973,20 @@ func (cp *CompiledPlan) tryPlanColumnSidecar(meta collections.CollectionMeta) bo
 	if (req.Kind == collections.ColumnPhysicalQueryGroupMinInt64 || req.Kind == collections.ColumnPhysicalQueryGroupMaxInt64) &&
 		plan.Having == nil && plan.Offset == 0 && plan.Limit > 0 && len(plan.OrderBy) == 1 {
 		ob := plan.OrderBy[0]
-		if ob.Field == cp.groupAggs[0].name || (ob.Expr != nil && ob.Expr.Kind == ExprFieldRef && ob.Expr.Path == cp.groupAggs[0].name) {
+		aggName := cp.groupAggs[0].name
+		shadowed := false
+		if ob.Field == aggName {
+			for i, p := range cp.postProject {
+				if p.name == aggName {
+					raw := plan.PostProject[i].Expr
+					if raw == nil || raw.Kind != ExprFieldRef || raw.Path != aggName {
+						shadowed = true
+					}
+					break
+				}
+			}
+		}
+		if !shadowed && (ob.Field == aggName || (ob.Expr != nil && ob.Expr.Kind == ExprFieldRef && ob.Expr.Path == aggName)) {
 			req.TopK = plan.Limit
 			if ob.Desc {
 				req.TopKOrder = collections.ColumnPhysicalQueryTopKInt64Desc
@@ -979,6 +1009,9 @@ func (cp *CompiledPlan) tryPlanColumnSidecar(meta collections.CollectionMeta) bo
 func (cp *CompiledPlan) tryPlanCoveringIndex(meta collections.CollectionMeta) bool {
 	plan := cp.plan
 	if plan.Unnest != nil || plan.Lookup != nil || len(plan.PreProject) > 0 || plan.Having != nil {
+		return false
+	}
+	if cp.opts.MaxScanDocs > 0 {
 		return false
 	}
 	if len(meta.Indexes) == 0 {
@@ -1065,6 +1098,22 @@ func (cp *CompiledPlan) tryPlanCoveringIndex(meta collections.CollectionMeta) bo
 		wantKind = collections.CoveringIndexQueryDistinct
 		wantTargetField = plan.PostProject[0].Expr.Path
 		wantDistinctCol = cp.postProject[0].name
+		if _, hasSlot := cp.slotIndex[wantTargetField]; !hasSlot {
+			return false
+		}
+		for _, ob := range plan.OrderBy {
+			if ob.Expr != nil {
+				if ob.Expr.Kind != ExprFieldRef || (ob.Expr.Path != wantTargetField && ob.Expr.Path != wantDistinctCol) {
+					return false
+				}
+			} else if ob.Field != "" {
+				if ob.Field != wantTargetField && ob.Field != wantDistinctCol {
+					return false
+				}
+			} else {
+				return false
+			}
+		}
 	} else {
 		return false
 	}
@@ -1093,22 +1142,34 @@ func (cp *CompiledPlan) tryPlanCoveringIndex(meta collections.CollectionMeta) bo
 				break
 			}
 			var eqVal *Value
+			eqCount := 0
+			loCount := 0
+			hiCount := 0
 			lo := collections.IndexRangeBound{Unbounded: true}
 			hi := collections.IndexRangeBound{Unbounded: true}
 			for _, c := range cs {
 				switch c.op {
 				case OpEq:
+					eqCount++
 					v := c.val
 					eqVal = &v
 				case OpGt:
+					loCount++
 					lo = collections.IndexRangeBound{Value: ValueToAny(c.val), Inclusive: false}
 				case OpGte:
+					loCount++
 					lo = collections.IndexRangeBound{Value: ValueToAny(c.val), Inclusive: true}
 				case OpLt:
+					hiCount++
 					hi = collections.IndexRangeBound{Value: ValueToAny(c.val), Inclusive: false}
 				case OpLte:
+					hiCount++
 					hi = collections.IndexRangeBound{Value: ValueToAny(c.val), Inclusive: true}
 				}
+			}
+			if eqCount > 1 || loCount > 1 || hiCount > 1 || (eqCount > 0 && (loCount > 0 || hiCount > 0)) {
+				validFilter = false
+				break
 			}
 			if eqVal != nil && lo.Unbounded && hi.Unbounded {
 				prefix = append(prefix, ValueToAny(*eqVal))
@@ -1198,18 +1259,25 @@ func (cp *CompiledPlan) tryPlanCoveringIndex(meta collections.CollectionMeta) bo
 			}
 		}
 
-		// Push Limit only when there is no OrderBy/Offset that could reorder groups.
+		// Push Limit only when there is no OrderBy/Offset that could reorder groups
+		// (and not Distinct on GroupBy, which may collapse post-projected groups).
 		if plan.Limit > 0 && plan.Offset == 0 && len(plan.OrderBy) == 0 &&
-			(wantKind == collections.CoveringIndexQueryDistinct || wantKind == collections.CoveringIndexQueryGroupBy) {
+			(wantKind == collections.CoveringIndexQueryDistinct || (wantKind == collections.CoveringIndexQueryGroupBy && !plan.Distinct)) {
 			req.Limit = plan.Limit
+		}
+
+		targetSlotIdx := -1
+		if wantKind == collections.CoveringIndexQueryDistinct {
+			targetSlotIdx = cp.slotIndex[wantTargetField]
 		}
 
 		cp.coveringReq = &req
 		cp.coveringPlan = &coveringLoweringInfo{
-			kind:        wantKind,
-			keyCount:    len(wantGroupFields),
-			aggOps:      wantAggOps,
-			distinctCol: wantDistinctCol,
+			kind:          wantKind,
+			keyCount:      len(wantGroupFields),
+			aggOps:        wantAggOps,
+			distinctCol:   wantDistinctCol,
+			targetSlotIdx: targetSlotIdx,
 		}
 		cp.explain.Route = RouteCoveringIndex
 		cp.explain.SelectedIndexes = []string{idx.Name}
@@ -1283,14 +1351,28 @@ func lowerExprToScalarFilter(e *Expr, params []Value, semantics NullSemantics) (
 		case OpEq:
 			sfOp = collections.ScalarFilterOpEq
 		case OpNeq:
-			sfOp = collections.ScalarFilterOpNe
+			// ScalarFilterOpNe treats NULL/Missing as != non-null (true), which breaks SQL 3VL;
+			// and under Mongo we conservatively avoid lowering Neq/range comparisons.
+			return nil, false
 		case OpLt:
+			if semantics == NullSemanticsMongo {
+				return nil, false
+			}
 			sfOp = collections.ScalarFilterOpLt
 		case OpLte:
+			if semantics == NullSemanticsMongo {
+				return nil, false
+			}
 			sfOp = collections.ScalarFilterOpLte
 		case OpGt:
+			if semantics == NullSemanticsMongo {
+				return nil, false
+			}
 			sfOp = collections.ScalarFilterOpGt
 		case OpGte:
+			if semantics == NullSemanticsMongo {
+				return nil, false
+			}
 			sfOp = collections.ScalarFilterOpGte
 		default:
 			return nil, false
@@ -1300,6 +1382,9 @@ func lowerExprToScalarFilter(e *Expr, params []Value, semantics NullSemantics) (
 
 	case ExprUnary:
 		if e.UnOp == OpNot {
+			if semantics == NullSemanticsSQL {
+				return nil, false
+			}
 			c, ok := lowerExprToScalarFilter(e.Child, params, semantics)
 			if !ok {
 				return nil, false
@@ -1314,6 +1399,9 @@ func lowerExprToScalarFilter(e *Expr, params []Value, semantics NullSemantics) (
 		return nil, false
 
 	case ExprInList:
+		if e.Negated {
+			return nil, false
+		}
 		if e.Child == nil || e.Child.Kind != ExprFieldRef || e.Child.Path == "_id" || len(e.List) == 0 {
 			return nil, false
 		}
@@ -1329,9 +1417,6 @@ func lowerExprToScalarFilter(e *Expr, params []Value, semantics NullSemantics) (
 			vals[i] = ps
 		}
 		out := collections.FilterIn(e.Child.Path, vals...)
-		if e.Negated {
-			out = collections.FilterNot(out)
-		}
 		return &out, true
 
 	default:
@@ -1352,10 +1437,21 @@ func (cp *CompiledPlan) tryPlanLateMaterializedTopN() bool {
 		return false
 	}
 
+	postProjectRawExpr := make(map[string]*Expr, len(cp.postProject))
+	for i, p := range cp.postProject {
+		postProjectRawExpr[p.name] = plan.PostProject[i].Expr
+	}
 	sortSpecs := make([]collections.SortSpec, len(plan.OrderBy))
 	for i, ob := range plan.OrderBy {
 		field := ob.Field
-		if field == "" && ob.Expr != nil && ob.Expr.Kind == ExprFieldRef {
+		if field != "" {
+			if rawExpr, isAlias := postProjectRawExpr[field]; isAlias {
+				if rawExpr == nil || rawExpr.Kind != ExprFieldRef {
+					return false
+				}
+				field = rawExpr.Path
+			}
+		} else if ob.Expr != nil && ob.Expr.Kind == ExprFieldRef {
 			field = ob.Expr.Path
 		}
 		if field == "" || field == "_id" || field == "_score" || field == "_doc" {

@@ -1,0 +1,844 @@
+package query_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sort"
+	"testing"
+
+	"github.com/snissn/gomap/TreeDB/collections"
+	"github.com/snissn/gomap/TreeDB/query"
+)
+
+func createAndOpenCollection(t testing.TB, mgr *collections.CollectionManager, meta *collections.CollectionMeta) *collections.Collection {
+	t.Helper()
+	if _, err := mgr.CreateCollection(meta); err != nil {
+		t.Fatalf("CreateCollection(%s): %v", meta.Name, err)
+	}
+	col, err := mgr.OpenCollection(meta.Name)
+	if err != nil {
+		t.Fatalf("OpenCollection(%s): %v", meta.Name, err)
+	}
+	return col
+}
+
+func valAsInt64(v query.Value) (int64, bool) {
+	switch v.Kind {
+	case query.KindInt64:
+		return v.I64, true
+	case query.KindFloat64:
+		return int64(v.F64), true
+	default:
+		return 0, false
+	}
+}
+
+func TestCoveringIndexDistinctCompoundPrefix(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+
+	col := createAndOpenCollection(t, mgr, &collections.CollectionMeta{
+		Name: "products",
+		Options: collections.CollectionOptions{
+			DocumentFormat: collections.DocumentFormatJSON,
+		},
+		Indexes: []collections.IndexDefinition{
+			{
+				Name:      "idx_cat_price",
+				ValueType: collections.IndexValueBSONOrderedV2,
+				Components: []collections.IndexComponent{
+					{Field: "category", Direction: 1},
+					{Field: "price", Direction: 1},
+				},
+			},
+		},
+	})
+
+	docs := []map[string]any{
+		{"category": "books", "price": 10},
+		{"category": "books", "price": 20},
+		{"category": "books", "price": 10},
+		{"category": "books", "price": 30},
+		{"category": "games", "price": 50},
+		{"category": "games", "price": 20},
+	}
+	ids := make([][]byte, len(docs))
+	for i := range docs {
+		ids[i] = []byte(fmt.Sprintf("p%d", i))
+	}
+	insertDocsForFormat(t, col, collections.DocumentFormatJSON, ids, docs)
+
+	// SELECT DISTINCT price FROM products WHERE category = 'books'
+	cp, err := query.Compile(col, mgr, query.QueryPlan{
+		CollectionName: "products",
+		Filter:         query.Eq(query.Field("category"), query.Lit(query.StringValue("books"))),
+		Distinct:       true,
+		PostProject: []query.NamedExpr{
+			{Name: "price", Expr: query.Field("price")},
+		},
+		OrderBy: []query.OrderBySpec{{Field: "price"}},
+	}, query.QueryOptions{Workers: 2})
+	if err != nil {
+		t.Fatalf("compile: %v", err)
+	}
+	if cp.Explain().Route != query.RouteCoveringIndex {
+		t.Fatalf("expected RouteCoveringIndex, got %s", cp.Explain().Route)
+	}
+	res, err := cp.Execute(context.Background())
+	if err != nil {
+		t.Fatalf("execute: %v", err)
+	}
+	if res.Stats.PrimaryDocsRead != 0 {
+		t.Fatalf("expected PrimaryDocsRead=0, got %d", res.Stats.PrimaryDocsRead)
+	}
+	want := []int64{10, 20, 30}
+	if len(res.Rows) != len(want) {
+		t.Fatalf("expected %d rows, got %d (%+v)", len(want), len(res.Rows), res.Rows)
+	}
+	for i, w := range want {
+		got, ok := valAsInt64(res.Rows[i].Values[0])
+		if !ok || got != w {
+			t.Fatalf("row[%d] = %+v, want %d", i, res.Rows[i].Values[0], w)
+		}
+	}
+
+	// OrderBy referencing a different field than the DISTINCT target must NOT use CoveringIndexQueryDistinct.
+	cpOrderOther, err := query.Compile(col, mgr, query.QueryPlan{
+		CollectionName: "products",
+		Filter:         query.Eq(query.Field("category"), query.Lit(query.StringValue("books"))),
+		Distinct:       true,
+		PostProject: []query.NamedExpr{
+			{Name: "price", Expr: query.Field("price")},
+		},
+		OrderBy: []query.OrderBySpec{{Field: "category"}},
+	}, query.QueryOptions{Workers: 2})
+	if err != nil {
+		t.Fatalf("compile order-other: %v", err)
+	}
+	if cpOrderOther.Explain().Route == query.RouteCoveringIndex {
+		t.Fatalf("expected non-covering route when OrderBy references non-target field, got %s", cpOrderOther.Explain().Route)
+	}
+	resOther, err := cpOrderOther.Execute(context.Background())
+	if err != nil {
+		t.Fatalf("execute order-other: %v", err)
+	}
+	if len(resOther.Rows) != 3 {
+		t.Fatalf("expected 3 distinct rows, got %d", len(resOther.Rows))
+	}
+}
+
+func TestMultiConstraintSameField(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+
+	col := createAndOpenCollection(t, mgr, &collections.CollectionMeta{
+		Name: "items",
+		Options: collections.CollectionOptions{
+			DocumentFormat: collections.DocumentFormatJSON,
+		},
+		Indexes: []collections.IndexDefinition{
+			{Name: "idx_price", Field: "price", ValueType: collections.IndexValueBSONOrderedV2},
+			{Name: "idx_status", Field: "status", ValueType: collections.IndexValueBSONOrderedV2},
+			{Name: "idx_x", Field: "x", ValueType: collections.IndexValueBSONOrderedV2},
+		},
+	})
+
+	docs := []map[string]any{
+		{"price": 5, "status": "a", "x": 5},
+		{"price": 25, "status": "a", "x": 15},
+		{"price": 60, "status": "b", "x": 5},
+		{"price": 80, "status": "b", "x": 20},
+	}
+	ids := make([][]byte, len(docs))
+	for i := range docs {
+		ids[i] = []byte(fmt.Sprintf("i%d", i))
+	}
+	insertDocsForFormat(t, col, collections.DocumentFormatJSON, ids, docs)
+
+	cases := []struct {
+		name      string
+		filter    *query.Expr
+		wantCount int64
+	}{
+		{
+			name: "price > 50 AND price > 10",
+			filter: query.And(
+				query.Gt(query.Field("price"), query.Lit(query.Int64Value(50))),
+				query.Gt(query.Field("price"), query.Lit(query.Int64Value(10))),
+			),
+			wantCount: 2,
+		},
+		{
+			name: "status = a AND status = b",
+			filter: query.And(
+				query.Eq(query.Field("status"), query.Lit(query.StringValue("a"))),
+				query.Eq(query.Field("status"), query.Lit(query.StringValue("b"))),
+			),
+			wantCount: 0,
+		},
+		{
+			name: "x = 5 AND x > 10",
+			filter: query.And(
+				query.Eq(query.Field("x"), query.Lit(query.Int64Value(5))),
+				query.Gt(query.Field("x"), query.Lit(query.Int64Value(10))),
+			),
+			wantCount: 0,
+		},
+		{
+			name: "status IN (a,b) AND status IN (b,c)",
+			filter: query.And(
+				query.In(query.Field("status"), query.StringValue("a"), query.StringValue("b")),
+				query.In(query.Field("status"), query.StringValue("b"), query.StringValue("c")),
+			),
+			wantCount: 2,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name+"/indexed_row_scan", func(t *testing.T) {
+			cp, err := query.Compile(col, mgr, query.QueryPlan{
+				CollectionName: "items",
+				Filter:         tc.filter,
+				PostProject:    []query.NamedExpr{{Name: "price", Expr: query.Field("price")}},
+			}, query.QueryOptions{Workers: 2})
+			if err != nil {
+				t.Fatalf("compile: %v", err)
+			}
+			res, err := cp.Execute(context.Background())
+			if err != nil {
+				t.Fatalf("execute: %v", err)
+			}
+			if int64(len(res.Rows)) != tc.wantCount {
+				t.Fatalf("route=%s: got %d rows, want %d", cp.Explain().Route, len(res.Rows), tc.wantCount)
+			}
+		})
+
+		t.Run(tc.name+"/covering_count", func(t *testing.T) {
+			cp, err := query.Compile(col, mgr, query.QueryPlan{
+				CollectionName: "items",
+				Filter:         tc.filter,
+				GroupBy: &query.GroupBySpec{
+					Aggs: []query.AggSpec{{Name: "cnt", Op: query.AggCountStar}},
+				},
+			}, query.QueryOptions{Workers: 2})
+			if err != nil {
+				t.Fatalf("compile: %v", err)
+			}
+			if cp.Explain().Route == query.RouteCoveringIndex {
+				t.Fatalf("conflicting multi-constraint should not use covering index")
+			}
+			res, err := cp.Execute(context.Background())
+			if err != nil {
+				t.Fatalf("execute: %v", err)
+			}
+			got, _ := valAsInt64(res.Rows[0].Values[0])
+			if got != tc.wantCount {
+				t.Fatalf("route=%s: got count=%d, want %d", cp.Explain().Route, got, tc.wantCount)
+			}
+		})
+	}
+}
+
+func TestLateMaterializedNullSemanticsParity(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+
+	col := createAndOpenCollection(t, mgr, &collections.CollectionMeta{
+		Name: "nulls",
+		Options: collections.CollectionOptions{
+			DocumentFormat: collections.DocumentFormatJSON,
+		},
+	})
+
+	docs := []map[string]any{
+		{"k": 1, "v": 10},
+		{"k": 2, "v": 20},
+		{"k": 3, "v": nil},
+		{"k": 4}, // v missing
+		{"k": 5, "v": 30},
+	}
+	ids := make([][]byte, len(docs))
+	for i := range docs {
+		ids[i] = []byte(fmt.Sprintf("n%d", i+1))
+	}
+	insertDocsForFormat(t, col, collections.DocumentFormatJSON, ids, docs)
+
+	filters := []struct {
+		name   string
+		filter *query.Expr
+	}{
+		{"neq_20", query.Neq(query.Field("v"), query.Lit(query.Int64Value(20)))},
+		{"not_eq_20", query.Not(query.Eq(query.Field("v"), query.Lit(query.Int64Value(20))))},
+		{"not_in_10_20", query.NotIn(query.Field("v"), query.Int64Value(10), query.Int64Value(20))},
+		{"lt_25", query.Lt(query.Field("v"), query.Lit(query.Int64Value(25)))},
+		{"lte_20", query.Lte(query.Field("v"), query.Lit(query.Int64Value(20)))},
+		{"gt_15", query.Gt(query.Field("v"), query.Lit(query.Int64Value(15)))},
+		{"gte_20", query.Gte(query.Field("v"), query.Lit(query.Int64Value(20)))},
+		{"eq_10", query.Eq(query.Field("v"), query.Lit(query.Int64Value(10)))},
+		{"in_10_30", query.In(query.Field("v"), query.Int64Value(10), query.Int64Value(30))},
+		{"exists_v", query.Exists(query.Field("v"))},
+	}
+
+	for _, sem := range []query.NullSemantics{query.NullSemanticsSQL, query.NullSemanticsMongo} {
+		for _, fc := range filters {
+			t.Run(fmt.Sprintf("sem%d/%s", sem, fc.name), func(t *testing.T) {
+				plan := query.QueryPlan{
+					CollectionName: "nulls",
+					Filter:         fc.filter,
+					PostProject:    []query.NamedExpr{{Name: "k", Expr: query.Field("k")}},
+					OrderBy:        []query.OrderBySpec{{Field: "k"}},
+					Limit:          10,
+				}
+				cpDefault, err := query.Compile(col, mgr, plan, query.QueryOptions{
+					NullSemantics: sem,
+					Workers:       2,
+				})
+				if err != nil {
+					t.Fatalf("compile default: %v", err)
+				}
+				resDefault, err := cpDefault.Execute(context.Background())
+				if err != nil {
+					t.Fatalf("execute default: %v", err)
+				}
+
+				cpFull, err := query.Compile(col, mgr, plan, query.QueryOptions{
+					NullSemantics: sem,
+					Workers:       1,
+					MaxScanDocs:   1000,
+				})
+				if err != nil {
+					t.Fatalf("compile full: %v", err)
+				}
+				if cpFull.Explain().Route != query.RouteParallelProjectedScan {
+					t.Fatalf("expected full scan reference, got %s", cpFull.Explain().Route)
+				}
+				resFull, err := cpFull.Execute(context.Background())
+				if err != nil {
+					t.Fatalf("execute full: %v", err)
+				}
+
+				if len(resDefault.Rows) != len(resFull.Rows) {
+					t.Fatalf("route=%s: got %d rows, full scan got %d rows", cpDefault.Explain().Route, len(resDefault.Rows), len(resFull.Rows))
+				}
+				for i := range resDefault.Rows {
+					a, _ := valAsInt64(resDefault.Rows[i].Values[0])
+					b, _ := valAsInt64(resFull.Rows[i].Values[0])
+					if a != b {
+						t.Fatalf("row[%d] mismatch: default=%d, full=%d (route=%s)", i, a, b, cpDefault.Explain().Route)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestLateMaterializedPostProjectAliasOrderBy(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+
+	col := createAndOpenCollection(t, mgr, &collections.CollectionMeta{
+		Name: "orders",
+		Options: collections.CollectionOptions{
+			DocumentFormat: collections.DocumentFormatJSON,
+		},
+	})
+	docs := []map[string]any{
+		{"id": 1, "price": 10},
+		{"id": 2, "price": 50},
+		{"id": 3, "price": 30},
+		{"id": 4, "price": 20},
+		{"id": 5, "price": 40},
+		{"id": 6, "price": 60},
+	}
+	ids := make([][]byte, len(docs))
+	for i := range docs {
+		ids[i] = []byte(fmt.Sprintf("o%d", i+1))
+	}
+	insertDocsForFormat(t, col, collections.DocumentFormatJSON, ids, docs)
+
+	// Computed PostProject alias: price * 2 AS total ORDER BY total DESC LIMIT 5.
+	cp, err := query.Compile(col, mgr, query.QueryPlan{
+		CollectionName: "orders",
+		PostProject: []query.NamedExpr{
+			{Name: "id", Expr: query.Field("id")},
+			{Name: "total", Expr: query.Bin(query.OpMul, query.Field("price"), query.Lit(query.Int64Value(2)))},
+		},
+		OrderBy: []query.OrderBySpec{{Field: "total", Desc: true}},
+		Limit:   5,
+	}, query.QueryOptions{Workers: 2})
+	if err != nil {
+		t.Fatalf("compile computed alias: %v", err)
+	}
+	if cp.Explain().Route == query.RouteLateMaterializedTopN {
+		t.Fatalf("computed PostProject alias in OrderBy must not use RouteLateMaterializedTopN")
+	}
+	res, err := cp.Execute(context.Background())
+	if err != nil {
+		t.Fatalf("execute computed alias: %v", err)
+	}
+	wantTotals := []int64{120, 100, 80, 60, 40}
+	if len(res.Rows) != len(wantTotals) {
+		t.Fatalf("got %d rows, want %d", len(res.Rows), len(wantTotals))
+	}
+	for i, w := range wantTotals {
+		got, _ := valAsInt64(res.Rows[i].Values[1])
+		if got != w {
+			t.Fatalf("row[%d] total=%d, want %d", i, got, w)
+		}
+	}
+
+	// Simple FieldRef alias: price AS p ORDER BY p DESC LIMIT 3 should still use RouteLateMaterializedTopN.
+	cpSimple, err := query.Compile(col, mgr, query.QueryPlan{
+		CollectionName: "orders",
+		PostProject: []query.NamedExpr{
+			{Name: "p", Expr: query.Field("price")},
+		},
+		OrderBy: []query.OrderBySpec{{Field: "p", Desc: true}},
+		Limit:   3,
+	}, query.QueryOptions{Workers: 2})
+	if err != nil {
+		t.Fatalf("compile simple alias: %v", err)
+	}
+	if cpSimple.Explain().Route != query.RouteLateMaterializedTopN {
+		t.Fatalf("simple FieldRef alias should use RouteLateMaterializedTopN, got %s", cpSimple.Explain().Route)
+	}
+	resSimple, err := cpSimple.Execute(context.Background())
+	if err != nil {
+		t.Fatalf("execute simple alias: %v", err)
+	}
+	wantP := []int64{60, 50, 40}
+	for i, w := range wantP {
+		got, _ := valAsInt64(resSimple.Rows[i].Values[0])
+		if got != w {
+			t.Fatalf("simple alias row[%d] = %d, want %d", i, got, w)
+		}
+	}
+}
+
+func TestIndexedRowScanFullDoc(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+
+	col := createAndOpenCollection(t, mgr, &collections.CollectionMeta{
+		Name: "docs",
+		Options: collections.CollectionOptions{
+			DocumentFormat: collections.DocumentFormatJSON,
+		},
+		Indexes: []collections.IndexDefinition{
+			{Name: "idx_tag", Field: "tag", ValueType: collections.IndexValueBSONOrderedV2},
+		},
+	})
+	insertDocsForFormat(t, col, collections.DocumentFormatJSON,
+		[][]byte{[]byte("d1"), []byte("d2")},
+		[]map[string]any{
+			{"tag": "hot", "msg": "hello"},
+			{"tag": "cold", "msg": "world"},
+		},
+	)
+
+	cp, err := query.Compile(col, mgr, query.QueryPlan{
+		CollectionName: "docs",
+		Filter:         query.Eq(query.Field("tag"), query.Lit(query.StringValue("hot"))),
+		PostProject: []query.NamedExpr{
+			{Name: "raw_doc", Expr: query.Field("_doc")},
+			{Name: "meta_doc", Expr: query.Call("META", query.Lit(query.StringValue("doc")))},
+		},
+	}, query.QueryOptions{Workers: 2})
+	if err != nil {
+		t.Fatalf("compile: %v", err)
+	}
+	if cp.Explain().Route == query.RouteIndexedRowScan {
+		t.Fatalf("queries selecting _doc/META('doc') must not use RouteIndexedRowScan")
+	}
+	res, err := cp.Execute(context.Background())
+	if err != nil {
+		t.Fatalf("execute: %v", err)
+	}
+	if len(res.Rows) != 1 {
+		t.Fatalf("expected 1 row, got %d", len(res.Rows))
+	}
+	if res.Rows[0].Values[0].IsNullOrMissing() || len(res.Rows[0].Values[0].Bytes) == 0 {
+		t.Fatalf("expected non-empty _doc value, got %+v", res.Rows[0].Values[0])
+	}
+	if res.Rows[0].Values[1].IsNullOrMissing() || len(res.Rows[0].Values[1].Bytes) == 0 {
+		t.Fatalf("expected non-empty META('doc') value, got %+v", res.Rows[0].Values[1])
+	}
+}
+
+func TestMaxScanDocsEnforcement(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+
+	var sidecarOpts collections.CollectionOptions
+	if err := json.Unmarshal([]byte(`{
+		"document_format": "json",
+		"primary_layout": "row",
+		"column_sidecars": {
+			"profile_support": "benchmark-relaxed",
+			"columns": [
+				{"name": "cat", "path": "cat", "value_type": "string", "dictionary": true},
+				{"name": "fk", "path": "fk", "value_type": "int64"}
+			]
+		}
+	}`), &sidecarOpts); err != nil {
+		t.Fatalf("unmarshal sidecar opts: %v", err)
+	}
+
+	col := createAndOpenCollection(t, mgr, &collections.CollectionMeta{
+		Name:    "events",
+		Options: sidecarOpts,
+		Indexes: []collections.IndexDefinition{
+			{Name: "idx_cat", Field: "cat", ValueType: collections.IndexValueBSONOrderedV2},
+		},
+	})
+	foreignCol := createAndOpenCollection(t, mgr, &collections.CollectionMeta{
+		Name: "foreign_items",
+		Options: collections.CollectionOptions{
+			DocumentFormat: collections.DocumentFormatJSON,
+		},
+	})
+
+	var ids [][]byte
+	var docs []map[string]any
+	for i := 0; i < 30; i++ {
+		ids = append(ids, []byte(fmt.Sprintf("e%02d", i)))
+		docs = append(docs, map[string]any{"cat": fmt.Sprintf("c%d", i%3), "fk": i})
+	}
+	insertDocsForFormat(t, col, collections.DocumentFormatJSON, ids, docs)
+	if err := col.Flush(); err != nil {
+		t.Fatalf("flush: %v", err)
+	}
+	insertDocsForFormat(t, foreignCol, collections.DocumentFormatJSON, ids, docs)
+
+	// 1. Column-sidecar-eligible GROUP BY with MaxScanDocs=5 must fail with ErrScanLimitExceeded.
+	cpSidecar, err := query.Compile(col, mgr, query.QueryPlan{
+		CollectionName: "events",
+		GroupBy: &query.GroupBySpec{
+			Keys: []query.NamedExpr{{Name: "cat", Expr: query.Field("cat")}},
+			Aggs: []query.AggSpec{{Name: "cnt", Op: query.AggCountStar}},
+		},
+	}, query.QueryOptions{MaxScanDocs: 5, Workers: 1})
+	if err != nil {
+		t.Fatalf("compile sidecar: %v", err)
+	}
+	if _, err := cpSidecar.Execute(context.Background()); !errors.Is(err, query.ErrScanLimitExceeded) {
+		t.Fatalf("sidecar-eligible query with MaxScanDocs=5: expected ErrScanLimitExceeded, got %v", err)
+	}
+
+	// 2. Covering-index-eligible COUNT(*) with MaxScanDocs=5 must fail with ErrScanLimitExceeded.
+	cpCov, err := query.Compile(col, mgr, query.QueryPlan{
+		CollectionName: "events",
+		GroupBy: &query.GroupBySpec{
+			Aggs: []query.AggSpec{{Name: "cnt", Op: query.AggCountStar}},
+		},
+	}, query.QueryOptions{MaxScanDocs: 5, Workers: 1})
+	if err != nil {
+		t.Fatalf("compile cov: %v", err)
+	}
+	if _, err := cpCov.Execute(context.Background()); !errors.Is(err, query.ErrScanLimitExceeded) {
+		t.Fatalf("covering-eligible query with MaxScanDocs=5: expected ErrScanLimitExceeded, got %v", err)
+	}
+
+	// 3. Strategy 3 unindexed foreign lookup with MaxScanDocs=10 must fail with ErrScanLimitExceeded.
+	localSmall := createAndOpenCollection(t, mgr, &collections.CollectionMeta{
+		Name: "local_small",
+		Options: collections.CollectionOptions{
+			DocumentFormat: collections.DocumentFormatJSON,
+		},
+	})
+	insertDocsForFormat(t, localSmall, collections.DocumentFormatJSON,
+		[][]byte{[]byte("l1")},
+		[]map[string]any{{"fk": 5}},
+	)
+	cpLookup, err := query.Compile(localSmall, mgr, query.QueryPlan{
+		CollectionName: "local_small",
+		Lookup: &query.LookupSpec{
+			ForeignCollection: "foreign_items",
+			LocalField:        "fk",
+			ForeignField:      "fk",
+			As:                "joined",
+			JoinKind:          query.JoinLeftArray,
+		},
+	}, query.QueryOptions{MaxScanDocs: 10, Workers: 1})
+	if err != nil {
+		t.Fatalf("compile lookup: %v", err)
+	}
+	if _, err := cpLookup.Execute(context.Background()); !errors.Is(err, query.ErrScanLimitExceeded) {
+		t.Fatalf("Strategy 3 lookup with MaxScanDocs=10: expected ErrScanLimitExceeded, got %v", err)
+	}
+}
+
+func TestSharedMemoryBudgetParallelGroupByAndExpansion(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+
+	col := createAndOpenCollection(t, mgr, &collections.CollectionMeta{
+		Name: "big",
+		Options: collections.CollectionOptions{
+			DocumentFormat: collections.DocumentFormatJSON,
+		},
+		Indexes: []collections.IndexDefinition{
+			{Name: "idx_tag", Field: "tag", ValueType: collections.IndexValueBSONOrderedV2},
+		},
+	})
+	var ids [][]byte
+	var docs []map[string]any
+	for i := 0; i < 400; i++ {
+		ids = append(ids, []byte(fmt.Sprintf("b%04d", i)))
+		docs = append(docs, map[string]any{
+			"tag": "all",
+			"g":   fmt.Sprintf("group_%04d_%s", i, "padding_string_for_memory_accounting"),
+			"val": i,
+		})
+	}
+	insertDocsForFormat(t, col, collections.DocumentFormatJSON, ids, docs)
+
+	// 1. Parallel GroupBy with 4 workers and tight shared MaxMemoryBytes.
+	cpGB, err := query.Compile(col, mgr, query.QueryPlan{
+		CollectionName: "big",
+		GroupBy: &query.GroupBySpec{
+			Keys: []query.NamedExpr{{Name: "g", Expr: query.Field("g")}},
+			Aggs: []query.AggSpec{{Name: "cnt", Op: query.AggCountStar}},
+		},
+	}, query.QueryOptions{Workers: 4, MaxMemoryBytes: 8192})
+	if err != nil {
+		t.Fatalf("compile parallel groupby: %v", err)
+	}
+	if _, err := cpGB.Execute(context.Background()); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+		t.Fatalf("expected ErrMemoryLimitExceeded on shared parallel GroupBy budget, got %v", err)
+	}
+
+	// 2. IndexedRowScan staged memory tracking with tight MaxMemoryBytes.
+	cpIdx, err := query.Compile(col, mgr, query.QueryPlan{
+		CollectionName: "big",
+		Filter:         query.Eq(query.Field("tag"), query.Lit(query.StringValue("all"))),
+		PostProject:    []query.NamedExpr{{Name: "g", Expr: query.Field("g")}},
+	}, query.QueryOptions{Workers: 2, MaxMemoryBytes: 4096})
+	if err != nil {
+		t.Fatalf("compile indexed scan: %v", err)
+	}
+	if cpIdx.Explain().Route != query.RouteIndexedRowScan {
+		t.Fatalf("expected RouteIndexedRowScan, got %s", cpIdx.Explain().Route)
+	}
+	if _, err := cpIdx.Execute(context.Background()); !errors.Is(err, query.ErrMemoryLimitExceeded) {
+		t.Fatalf("expected ErrMemoryLimitExceeded on IndexedRowScan staged memory, got %v", err)
+	}
+}
+
+func TestLookupLocalFieldPreProjectAlias(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+
+	emp := createAndOpenCollection(t, mgr, &collections.CollectionMeta{
+		Name: "emp",
+		Options: collections.CollectionOptions{
+			DocumentFormat: collections.DocumentFormatJSON,
+		},
+	})
+	dept := createAndOpenCollection(t, mgr, &collections.CollectionMeta{
+		Name: "dept",
+		Options: collections.CollectionOptions{
+			DocumentFormat: collections.DocumentFormatJSON,
+		},
+		Indexes: []collections.IndexDefinition{
+			{Name: "idx_code", Field: "code", ValueType: collections.IndexValueBSONOrderedV2},
+		},
+	})
+
+	insertDocsForFormat(t, emp, collections.DocumentFormatJSON,
+		[][]byte{[]byte("e1"), []byte("e2")},
+		[]map[string]any{
+			{"name": "Alice", "dept_code": "ENG"},
+			{"name": "Bob", "dept_code": "OPS"},
+		},
+	)
+	insertDocsForFormat(t, dept, collections.DocumentFormatJSON,
+		[][]byte{[]byte("d1"), []byte("d2")},
+		[]map[string]any{
+			{"code": "eng", "title": "Engineering"},
+			{"code": "ops", "title": "Operations"},
+		},
+	)
+
+	cp, err := query.Compile(emp, mgr, query.QueryPlan{
+		CollectionName: "emp",
+		PreProject: []query.NamedExpr{
+			{Name: "norm_dept", Expr: query.Call("LOWER", query.Field("dept_code"))},
+		},
+		Lookup: &query.LookupSpec{
+			ForeignCollection: "dept",
+			LocalField:        "norm_dept",
+			ForeignField:      "code",
+			ForeignFields:     []string{"title"},
+			As:                "dept_info",
+			JoinKind:          query.JoinInner,
+		},
+		PostProject: []query.NamedExpr{
+			{Name: "name", Expr: query.Field("name")},
+			{Name: "dept_info", Expr: query.Field("dept_info")},
+		},
+		OrderBy: []query.OrderBySpec{{Field: "name"}},
+	}, query.QueryOptions{Workers: 2})
+	if err != nil {
+		t.Fatalf("compile: %v", err)
+	}
+	res, err := cp.Execute(context.Background())
+	if err != nil {
+		t.Fatalf("execute: %v", err)
+	}
+	if len(res.Rows) != 2 {
+		t.Fatalf("expected 2 joined rows, got %d", len(res.Rows))
+	}
+	getTitle := func(v query.Value) string {
+		if v.Kind == query.KindObject {
+			for i := 0; i+1 < len(v.Elems); i += 2 {
+				if v.Elems[i].AsString() == "title" {
+					return v.Elems[i+1].AsString()
+				}
+			}
+		}
+		return ""
+	}
+	if res.Rows[0].Values[0].AsString() != "Alice" || getTitle(res.Rows[0].Values[1]) != "Engineering" {
+		t.Fatalf("row[0] = %+v, want Alice/Engineering", res.Rows[0].Values)
+	}
+	if res.Rows[1].Values[0].AsString() != "Bob" || getTitle(res.Rows[1].Values[1]) != "Operations" {
+		t.Fatalf("row[1] = %+v, want Bob/Operations", res.Rows[1].Values)
+	}
+}
+
+func TestColumnSidecarTopKShadowedAlias(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+
+	var sidecarOpts collections.CollectionOptions
+	if err := json.Unmarshal([]byte(`{
+		"document_format": "json",
+		"primary_layout": "row",
+		"column_sidecars": {
+			"profile_support": "benchmark-relaxed",
+			"columns": [
+				{"name": "dept", "path": "dept", "value_type": "string", "dictionary": true},
+				{"name": "salary", "path": "salary", "value_type": "int64"}
+			]
+		}
+	}`), &sidecarOpts); err != nil {
+		t.Fatalf("unmarshal sidecar opts: %v", err)
+	}
+
+	col := createAndOpenCollection(t, mgr, &collections.CollectionMeta{
+		Name:    "emps_sidecar",
+		Options: sidecarOpts,
+	})
+	docs := []map[string]any{
+		{"dept": "a", "salary": int64(100)},
+		{"dept": "b", "salary": int64(200)},
+		{"dept": "c", "salary": int64(300)},
+		{"dept": "d", "salary": int64(400)},
+	}
+	ids := make([][]byte, len(docs))
+	for i := range docs {
+		ids[i] = []byte(fmt.Sprintf("e%d", i))
+	}
+	insertDocsForFormat(t, col, collections.DocumentFormatJSON, ids, docs)
+	if err := col.Flush(); err != nil {
+		t.Fatalf("flush: %v", err)
+	}
+
+	// PostProject shadows "top" with (0 - top); ORDER BY top DESC LIMIT 2 must return dept a (-100) and b (-200),
+	// NOT dept d (-400) and c (-300) which would happen if TopK were wrongly pushed down!
+	cp, err := query.Compile(col, mgr, query.QueryPlan{
+		CollectionName: "emps_sidecar",
+		GroupBy: &query.GroupBySpec{
+			Keys: []query.NamedExpr{{Name: "dept", Expr: query.Field("dept")}},
+			Aggs: []query.AggSpec{{Name: "top", Op: query.AggMax, Expr: query.Field("salary")}},
+		},
+		PostProject: []query.NamedExpr{
+			{Name: "dept", Expr: query.Field("dept")},
+			{Name: "top", Expr: query.Bin(query.OpSub, query.Lit(query.Int64Value(0)), query.Field("top"))},
+		},
+		OrderBy: []query.OrderBySpec{{Field: "top", Desc: true}},
+		Limit:   2,
+	}, query.QueryOptions{Workers: 2})
+	if err != nil {
+		t.Fatalf("compile: %v", err)
+	}
+	res, err := cp.Execute(context.Background())
+	if err != nil {
+		t.Fatalf("execute: %v", err)
+	}
+	if len(res.Rows) != 2 {
+		t.Fatalf("expected 2 rows, got %d", len(res.Rows))
+	}
+	if res.Rows[0].Values[0].AsString() != "a" || res.Rows[1].Values[0].AsString() != "b" {
+		t.Fatalf("shadowed TopK alias wrong order: got %s (%v), %s (%v); want a (-100), b (-200)",
+			res.Rows[0].Values[0].AsString(), res.Rows[0].Values[1],
+			res.Rows[1].Values[0].AsString(), res.Rows[1].Values[1])
+	}
+}
+
+func TestHavingWithoutGroupByAndDistinctWithGroupBy(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+
+	col := createAndOpenCollection(t, mgr, &collections.CollectionMeta{
+		Name: "sales",
+		Options: collections.CollectionOptions{
+			DocumentFormat: collections.DocumentFormatJSON,
+		},
+		Indexes: []collections.IndexDefinition{
+			{Name: "idx_dept", Field: "dept", ValueType: collections.IndexValueBSONOrderedV2},
+		},
+	})
+	insertDocsForFormat(t, col, collections.DocumentFormatJSON,
+		[][]byte{[]byte("s1"), []byte("s2"), []byte("s3"), []byte("s4"), []byte("s5")},
+		[]map[string]any{
+			{"dept": "a", "amt": 10},
+			{"dept": "a", "amt": 20},
+			{"dept": "b", "amt": 30},
+			{"dept": "b", "amt": 40},
+			{"dept": "c", "amt": 50},
+		},
+	)
+
+	// 1. Having without GroupBy must be rejected with ErrUnsupportedPlan.
+	if _, err := query.Compile(col, mgr, query.QueryPlan{
+		CollectionName: "sales",
+		Having:         query.Gt(query.Field("amt"), query.Lit(query.Int64Value(10))),
+	}, query.QueryOptions{}); !errors.Is(err, query.ErrUnsupportedPlan) {
+		t.Fatalf("expected ErrUnsupportedPlan for Having without GroupBy, got %v", err)
+	}
+
+	// 2. Distinct with GroupBy: dept 'a' has count 2, dept 'b' has count 2, dept 'c' has count 1.
+	// SELECT DISTINCT COUNT(*) AS cnt FROM sales GROUP BY dept -> {1, 2}.
+	cp, err := query.Compile(col, mgr, query.QueryPlan{
+		CollectionName: "sales",
+		GroupBy: &query.GroupBySpec{
+			Keys: []query.NamedExpr{{Name: "dept", Expr: query.Field("dept")}},
+			Aggs: []query.AggSpec{{Name: "cnt", Op: query.AggCountStar}},
+		},
+		Distinct: true,
+		PostProject: []query.NamedExpr{
+			{Name: "cnt", Expr: query.Field("cnt")},
+		},
+		OrderBy: []query.OrderBySpec{{Field: "cnt"}},
+	}, query.QueryOptions{Workers: 2})
+	if err != nil {
+		t.Fatalf("compile distinct groupby: %v", err)
+	}
+	res, err := cp.Execute(context.Background())
+	if err != nil {
+		t.Fatalf("execute distinct groupby: %v", err)
+	}
+	var got []int64
+	for _, r := range res.Rows {
+		v, _ := valAsInt64(r.Values[0])
+		got = append(got, v)
+	}
+	sort.Slice(got, func(i, j int) bool { return got[i] < got[j] })
+	if len(got) != 2 || got[0] != 1 || got[1] != 2 {
+		t.Fatalf("expected distinct counts [1, 2], got %v", got)
+	}
+}

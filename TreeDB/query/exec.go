@@ -95,7 +95,7 @@ func (cp *CompiledPlan) execColumnSidecar(ctx context.Context, stats *ExecutionS
 		}
 		tuples[i] = tup
 	}
-	return cp.finalizeGroupedTuples(tuples)
+	return cp.finalizeGroupedTuples(ctx, tuples)
 }
 
 // --- Route 2: Covering Index-Only Query (PrimaryDocsRead == 0) ---
@@ -114,7 +114,7 @@ func (cp *CompiledPlan) execCoveringIndex(ctx context.Context, stats *ExecutionS
 	case collections.CoveringIndexQueryCount:
 		stats.GroupsCreated = 1
 		tuples := [][]Value{{Int64Value(res.Count)}}
-		return cp.finalizeGroupedTuples(tuples)
+		return cp.finalizeGroupedTuples(ctx, tuples)
 
 	case collections.CoveringIndexQueryMin, collections.CoveringIndexQueryMax:
 		stats.GroupsCreated = 1
@@ -123,18 +123,18 @@ func (cp *CompiledPlan) execCoveringIndex(ctx context.Context, stats *ExecutionS
 			val = ValueFromCoveringIndexValue(res.Scalar)
 		}
 		tuples := [][]Value{{val}}
-		return cp.finalizeGroupedTuples(tuples)
+		return cp.finalizeGroupedTuples(ctx, tuples)
 
 	case collections.CoveringIndexQueryDistinct:
 		staged := make([]stagedRow, len(res.DistinctValues))
 		for i, dv := range res.DistinctValues {
 			tup := make([]Value, cp.totalRowSlots)
-			if len(cp.projectedFields) > 0 {
-				tup[0] = ValueFromCoveringIndexValue(dv)
+			if info.targetSlotIdx >= 0 && info.targetSlotIdx < len(tup) {
+				tup[info.targetSlotIdx] = ValueFromCoveringIndexValue(dv)
 			}
 			staged[i] = stagedRow{tuple: tup}
 		}
-		return cp.finalizeStagedRows(staged, true)
+		return cp.finalizeStagedRows(ctx, staged, true)
 
 	case collections.CoveringIndexQueryGroupBy:
 		stats.GroupsCreated = int64(len(res.Groups))
@@ -164,7 +164,7 @@ func (cp *CompiledPlan) execCoveringIndex(ctx context.Context, stats *ExecutionS
 			}
 			tuples[i] = tup
 		}
-		return cp.finalizeGroupedTuples(tuples)
+		return cp.finalizeGroupedTuples(ctx, tuples)
 
 	default:
 		return nil, fmt.Errorf("%w: unsupported covering query kind %q", ErrUnsupportedPlan, info.kind)
@@ -378,6 +378,7 @@ func (cp *CompiledPlan) processSearchHits(ctx context.Context, hits []searchHitD
 	}
 
 	staged := make([]stagedRow, 0, len(hits))
+	var stagedMem int64
 	for i, h := range hits {
 		if i&1023 == 0 {
 			if err := ctx.Err(); err != nil {
@@ -412,20 +413,31 @@ func (cp *CompiledPlan) processSearchHits(ctx context.Context, hits []searchHitD
 			scratch.Tuple[pp.slotIdx] = v
 		}
 		tup := make([]Value, cp.totalRowSlots)
+		var rowBytes int64 = int64(len(h.id)) + int64(cp.totalRowSlots)*valueElemSize
 		for ti := range tup {
 			tup[ti] = CloneValueOwned(scratch.Tuple[ti])
+			rowBytes += ValueApproxBytes(tup[ti])
 		}
 		var docCopy []byte
 		if cp.needsFullDoc && len(h.doc) > 0 {
 			docCopy = bytes.Clone(h.doc)
+			rowBytes += int64(len(docCopy))
+		}
+		stagedMem += rowBytes
+		if maxMem > 0 && stagedMem > maxMem {
+			return nil, ErrMemoryLimitExceeded
 		}
 		staged = append(staged, stagedRow{
-			id:    bytes.Clone(h.id),
-			tuple: tup,
-			doc:   docCopy,
-			score: h.score,
+			id:       bytes.Clone(h.id),
+			tuple:    tup,
+			doc:      docCopy,
+			score:    h.score,
+			hasScore: h.hasScore,
 		})
 		scratch.RowArena.Reset()
+	}
+	if stagedMem > stats.MemoryBytesUsed {
+		stats.MemoryBytesUsed = stagedMem
 	}
 	return cp.finishStagedPipeline(ctx, staged, stats)
 }
@@ -508,7 +520,7 @@ func (cp *CompiledPlan) execIndexedRowScan(ctx context.Context, stats *Execution
 
 	// Fast direct GroupBy path when no Lookup.
 	if cp.hasGroupBy && cp.plan.Lookup == nil {
-		tbl, err := newArenaGroupTable(len(cp.groupKeys), cp.groupAggs, cp.opts.NullSemantics, &scratch.Bytes, &scratch.Values, maxMem)
+		tbl, err := newArenaGroupTable(len(cp.groupKeys), cp.groupAggs, cp.opts.NullSemantics, &scratch.Bytes, &scratch.Values, maxMem, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -554,12 +566,13 @@ func (cp *CompiledPlan) execIndexedRowScan(ctx context.Context, stats *Execution
 		}
 		stats.GroupsCreated = int64(len(tbl.entries))
 		stats.MemoryBytesUsed = tbl.memoryUsed()
-		return cp.finalizeGroupedTuples(tbl.Finalize())
+		return cp.finalizeGroupedTuples(ctx, tbl.Finalize())
 	}
 
 	// Non-GroupBy (or Lookup) path.
 	pushedOffsetLimit := req.Limit > 0
 	staged := make([]stagedRow, 0, len(res.Rows))
+	var stagedMem int64
 	for i, r := range res.Rows {
 		if i&1023 == 0 {
 			if err := ctx.Err(); err != nil {
@@ -592,15 +605,24 @@ func (cp *CompiledPlan) execIndexedRowScan(ctx context.Context, stats *Execution
 			scratch.Tuple[pp.slotIdx] = v
 		}
 		tup := make([]Value, cp.totalRowSlots)
+		var rowBytes int64 = int64(len(r.ID)) + int64(cp.totalRowSlots)*valueElemSize
 		for ti := range tup {
 			tup[ti] = CloneValueOwned(scratch.Tuple[ti])
+			rowBytes += ValueApproxBytes(tup[ti])
+		}
+		stagedMem += rowBytes
+		if maxMem > 0 && stagedMem > maxMem {
+			return nil, ErrMemoryLimitExceeded
 		}
 		staged = append(staged, stagedRow{id: bytes.Clone(r.ID), tuple: tup})
 		scratch.RowArena.Reset()
 	}
+	if stagedMem > stats.MemoryBytesUsed {
+		stats.MemoryBytesUsed = stagedMem
+	}
 
 	if pushedOffsetLimit {
-		return cp.finalizeStagedRows(staged, false)
+		return cp.finalizeStagedRows(ctx, staged, false)
 	}
 	return cp.finishStagedPipeline(ctx, staged, stats)
 }
@@ -816,6 +838,7 @@ func (cp *CompiledPlan) execParallelGroupBy(
 ) ([]Row, error) {
 	var (
 		scanCount atomic.Int64
+		totalMem  atomic.Int64
 		mu        sync.Mutex
 		tables    []*arenaGroupTable
 		scratches []*ExecutorScratch
@@ -844,7 +867,7 @@ func (cp *CompiledPlan) execParallelGroupBy(
 			scratch.GroupKeys = scratch.GroupKeys[:len(cp.groupKeys)]
 		}
 
-		tbl, err := newArenaGroupTable(len(cp.groupKeys), cp.groupAggs, cp.opts.NullSemantics, &scratch.Bytes, &scratch.Values, maxMem)
+		tbl, err := newArenaGroupTable(len(cp.groupKeys), cp.groupAggs, cp.opts.NullSemantics, &scratch.Bytes, &scratch.Values, maxMem, &totalMem)
 		if err != nil {
 			scratch.Release()
 			return err
@@ -936,22 +959,29 @@ func (cp *CompiledPlan) execParallelGroupBy(
 		// Empty collection: still emit 1 row for global aggregates (keyCount == 0).
 		emptyScratch := AcquireExecutorScratch(maxMem)
 		defer emptyScratch.Release()
-		emptyTbl, err := newArenaGroupTable(len(cp.groupKeys), cp.groupAggs, cp.opts.NullSemantics, &emptyScratch.Bytes, &emptyScratch.Values, maxMem)
+		emptyTbl, err := newArenaGroupTable(len(cp.groupKeys), cp.groupAggs, cp.opts.NullSemantics, &emptyScratch.Bytes, &emptyScratch.Values, maxMem, nil)
 		if err != nil {
 			return nil, err
 		}
-		return cp.finalizeGroupedTuples(emptyTbl.Finalize())
+		return cp.finalizeGroupedTuples(ctx, emptyTbl.Finalize())
 	}
 
 	merged := tables[0]
 	for i := 1; i < len(tables); i++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if err := merged.Merge(tables[i]); err != nil {
 			return nil, err
 		}
 	}
 	stats.GroupsCreated = int64(len(merged.entries))
-	stats.MemoryBytesUsed = merged.memoryUsed()
-	return cp.finalizeGroupedTuples(merged.Finalize())
+	if used := totalMem.Load(); used > merged.memoryUsed() {
+		stats.MemoryBytesUsed = used
+	} else {
+		stats.MemoryBytesUsed = merged.memoryUsed()
+	}
+	return cp.finalizeGroupedTuples(ctx, merged.Finalize())
 }
 
 // --- Shared Post-Processing Pipeline ---
@@ -974,7 +1004,7 @@ func (cp *CompiledPlan) finishStagedPipeline(ctx context.Context, staged []stage
 		} else {
 			scratch.GroupKeys = scratch.GroupKeys[:len(cp.groupKeys)]
 		}
-		tbl, err := newArenaGroupTable(len(cp.groupKeys), cp.groupAggs, cp.opts.NullSemantics, &scratch.Bytes, &scratch.Values, maxMem)
+		tbl, err := newArenaGroupTable(len(cp.groupKeys), cp.groupAggs, cp.opts.NullSemantics, &scratch.Bytes, &scratch.Values, maxMem, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -984,7 +1014,7 @@ func (cp *CompiledPlan) finishStagedPipeline(ctx context.Context, staged []stage
 					return nil, err
 				}
 			}
-			meta := RowMeta{ID: staged[i].id, Score: staged[i].score, HasScore: staged[i].score != 0, Document: staged[i].doc}
+			meta := RowMeta{ID: staged[i].id, Score: staged[i].score, HasScore: staged[i].hasScore, Document: staged[i].doc}
 			if err := tbl.UpdateRow(staged[i].tuple, meta, cp.groupKeys, scratch.GroupKeys, &scratch.RowArena); err != nil {
 				return nil, err
 			}
@@ -994,13 +1024,13 @@ func (cp *CompiledPlan) finishStagedPipeline(ctx context.Context, staged []stage
 		if tbl.memoryUsed() > stats.MemoryBytesUsed {
 			stats.MemoryBytesUsed = tbl.memoryUsed()
 		}
-		return cp.finalizeGroupedTuples(tbl.Finalize())
+		return cp.finalizeGroupedTuples(ctx, tbl.Finalize())
 	}
 
-	return cp.finalizeStagedRows(staged, true)
+	return cp.finalizeStagedRows(ctx, staged, true)
 }
 
-func (cp *CompiledPlan) finalizeGroupedTuples(tuples [][]Value) ([]Row, error) {
+func (cp *CompiledPlan) finalizeGroupedTuples(ctx context.Context, tuples [][]Value) ([]Row, error) {
 	maxMem := cp.opts.effectiveMaxMemoryBytes()
 	scratch := AcquireExecutorScratch(maxMem)
 	defer scratch.Release()
@@ -1009,7 +1039,12 @@ func (cp *CompiledPlan) finalizeGroupedTuples(tuples [][]Value) ([]Row, error) {
 	filtered := tuples
 	if cp.havingExpr != nil {
 		filtered = make([][]Value, 0, len(tuples))
-		for _, tup := range tuples {
+		for i, tup := range tuples {
+			if i&1023 == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
 			ok, err := cp.havingExpr.EvalBool(tup, RowMeta{}, &scratch.RowArena, cp.opts.NullSemantics)
 			if err != nil {
 				return nil, err
@@ -1024,15 +1059,27 @@ func (cp *CompiledPlan) finalizeGroupedTuples(tuples [][]Value) ([]Row, error) {
 	// Apply OrderBy before PostProject (OrderBy expressions are compiled against group tuple).
 	if len(cp.orderBy) > 0 && len(filtered) > 1 {
 		keys := make([][]Value, len(filtered))
+		var sortMem int64
 		for i, tup := range filtered {
+			if i&1023 == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
 			k := make([]Value, len(cp.orderBy))
+			rowBytes := int64(len(cp.orderBy)) * valueElemSize
 			for oi, ob := range cp.orderBy {
 				v, err := ob.expr.Eval(tup, RowMeta{}, &scratch.RowArena, cp.opts.NullSemantics)
 				if err != nil {
 					return nil, err
 				}
 				k[oi] = CloneValueOwned(v)
+				rowBytes += ValueApproxBytes(k[oi])
 				scratch.RowArena.Reset()
+			}
+			sortMem += rowBytes
+			if maxMem > 0 && sortMem > maxMem {
+				return nil, ErrMemoryLimitExceeded
 			}
 			keys[i] = k
 		}
@@ -1057,20 +1104,32 @@ func (cp *CompiledPlan) finalizeGroupedTuples(tuples [][]Value) ([]Row, error) {
 		filtered = ordered
 	}
 
-	// Apply Offset / Limit.
-	if cp.plan.Offset > 0 {
-		if cp.plan.Offset >= len(filtered) {
-			return nil, nil
+	// Apply Offset / Limit before PostProject when Distinct is not set.
+	if !cp.plan.Distinct {
+		if cp.plan.Offset > 0 {
+			if cp.plan.Offset >= len(filtered) {
+				return nil, nil
+			}
+			filtered = filtered[cp.plan.Offset:]
 		}
-		filtered = filtered[cp.plan.Offset:]
-	}
-	if cp.plan.Limit > 0 && len(filtered) > cp.plan.Limit {
-		filtered = filtered[:cp.plan.Limit]
+		if cp.plan.Limit > 0 && len(filtered) > cp.plan.Limit {
+			filtered = filtered[:cp.plan.Limit]
+		}
 	}
 
-	// Apply PostProject (or emit group tuple directly).
-	rows := make([]Row, len(filtered))
+	// Apply PostProject (or emit group tuple directly) and optional Distinct.
+	rows := make([]Row, 0, len(filtered))
+	var distinctSeen map[uint64][][]Value
+	var distinctMem int64
+	if cp.plan.Distinct {
+		distinctSeen = make(map[uint64][][]Value, min(len(filtered), 256))
+	}
 	for i, tup := range filtered {
+		if i&1023 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
 		var vals []Value
 		if len(cp.postProject) > 0 {
 			vals = make([]Value, len(cp.postProject))
@@ -1085,15 +1144,57 @@ func (cp *CompiledPlan) finalizeGroupedTuples(tuples [][]Value) ([]Row, error) {
 		} else {
 			vals = tup
 		}
-		rows[i] = Row{
+		if cp.plan.Distinct {
+			h := HashValueTuple(vals)
+			dup := false
+			for _, prev := range distinctSeen[h] {
+				if len(prev) == len(vals) {
+					same := true
+					for vi := range vals {
+						if !ValuesEqualForGroup(prev[vi], vals[vi], cp.opts.NullSemantics) {
+							same = false
+							break
+						}
+					}
+					if same {
+						dup = true
+						break
+					}
+				}
+			}
+			if dup {
+				continue
+			}
+			rowBytes := int64(len(vals))*valueElemSize + 32
+			for vi := range vals {
+				rowBytes += ValueApproxBytes(vals[vi])
+			}
+			distinctMem += rowBytes
+			if maxMem > 0 && distinctMem > maxMem {
+				return nil, ErrMemoryLimitExceeded
+			}
+			distinctSeen[h] = append(distinctSeen[h], vals)
+		}
+		rows = append(rows, Row{
 			Columns: cp.outputCols,
 			Values:  vals,
+		})
+	}
+	if cp.plan.Distinct {
+		if cp.plan.Offset > 0 {
+			if cp.plan.Offset >= len(rows) {
+				return nil, nil
+			}
+			rows = rows[cp.plan.Offset:]
+		}
+		if cp.plan.Limit > 0 && len(rows) > cp.plan.Limit {
+			rows = rows[:cp.plan.Limit]
 		}
 	}
 	return rows, nil
 }
 
-func (cp *CompiledPlan) finalizeStagedRows(staged []stagedRow, applyOffsetLimit bool) ([]Row, error) {
+func (cp *CompiledPlan) finalizeStagedRows(ctx context.Context, staged []stagedRow, applyOffsetLimit bool) ([]Row, error) {
 	maxMem := cp.opts.effectiveMaxMemoryBytes()
 	scratch := AcquireExecutorScratch(maxMem)
 	defer scratch.Release()
@@ -1101,16 +1202,28 @@ func (cp *CompiledPlan) finalizeStagedRows(staged []stagedRow, applyOffsetLimit 
 	// Apply OrderBy before PostProject / Offset / Limit.
 	if len(cp.orderBy) > 0 && len(staged) > 1 {
 		keys := make([][]Value, len(staged))
+		var sortMem int64
 		for i := range staged {
-			meta := RowMeta{ID: staged[i].id, Score: staged[i].score, HasScore: staged[i].score != 0, Document: staged[i].doc}
+			if i&1023 == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
+			meta := RowMeta{ID: staged[i].id, Score: staged[i].score, HasScore: staged[i].hasScore, Document: staged[i].doc}
 			k := make([]Value, len(cp.orderBy))
+			rowBytes := int64(len(cp.orderBy)) * valueElemSize
 			for oi, ob := range cp.orderBy {
 				v, err := ob.expr.Eval(staged[i].tuple, meta, &scratch.RowArena, cp.opts.NullSemantics)
 				if err != nil {
 					return nil, err
 				}
 				k[oi] = CloneValueOwned(v)
+				rowBytes += ValueApproxBytes(k[oi])
 				scratch.RowArena.Reset()
+			}
+			sortMem += rowBytes
+			if maxMem > 0 && sortMem > maxMem {
+				return nil, ErrMemoryLimitExceeded
 			}
 			keys[i] = k
 		}
@@ -1138,13 +1251,19 @@ func (cp *CompiledPlan) finalizeStagedRows(staged []stagedRow, applyOffsetLimit 
 	// Materialize PostProject values.
 	rows := make([]Row, 0, len(staged))
 	var distinctSeen map[uint64][][]Value
+	var distinctMem int64
 	if cp.plan.Distinct {
 		distinctSeen = make(map[uint64][][]Value, min(len(staged), 256))
 	}
 
 	for i := range staged {
+		if i&1023 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
 		r := &staged[i]
-		meta := RowMeta{ID: r.id, Score: r.score, HasScore: r.score != 0, Document: r.doc}
+		meta := RowMeta{ID: r.id, Score: r.score, HasScore: r.hasScore, Document: r.doc}
 		var vals []Value
 		if len(cp.postProject) > 0 {
 			vals = make([]Value, len(cp.postProject))
@@ -1185,6 +1304,14 @@ func (cp *CompiledPlan) finalizeStagedRows(staged []stagedRow, applyOffsetLimit 
 			}
 			if dup {
 				continue
+			}
+			rowBytes := int64(len(vals))*valueElemSize + 32
+			for vi := range vals {
+				rowBytes += ValueApproxBytes(vals[vi])
+			}
+			distinctMem += rowBytes
+			if maxMem > 0 && distinctMem > maxMem {
+				return nil, ErrMemoryLimitExceeded
 			}
 			distinctSeen[h] = append(distinctSeen[h], vals)
 		}

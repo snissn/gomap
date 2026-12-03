@@ -2,6 +2,7 @@ package query
 
 import (
 	"math"
+	"sync/atomic"
 	"unsafe"
 )
 
@@ -45,16 +46,18 @@ const (
 // arenaGroupTable is a worker-local, open-addressed hash table backed by
 // ByteArena and ValueArena for zero-per-row-allocation GROUP BY execution.
 type arenaGroupTable struct {
-	semantics   NullSemantics
-	keyCount    int
-	aggSpecs    []compiledAggSpec
-	buckets     []groupBucket
-	entries     []groupEntry
-	aggs        []aggState
-	byteArena   *ByteArena
-	valArena    *ValueArena
-	maxMemBytes int64
-	extraBytes  int64 // tracks buckets + entries + aggs + distinct/push overhead
+	semantics      NullSemantics
+	keyCount       int
+	aggSpecs       []compiledAggSpec
+	buckets        []groupBucket
+	entries        []groupEntry
+	aggs           []aggState
+	byteArena      *ByteArena
+	valArena       *ValueArena
+	maxMemBytes    int64
+	extraBytes     int64 // tracks buckets + entries + aggs + distinct/push overhead
+	sharedMem      *atomic.Int64
+	accountedBytes int64
 }
 
 func newArenaGroupTable(
@@ -64,6 +67,7 @@ func newArenaGroupTable(
 	byteArena *ByteArena,
 	valArena *ValueArena,
 	maxMemBytes int64,
+	sharedMem *atomic.Int64,
 ) (*arenaGroupTable, error) {
 	t := &arenaGroupTable{
 		semantics:   semantics,
@@ -72,17 +76,21 @@ func newArenaGroupTable(
 		byteArena:   byteArena,
 		valArena:    valArena,
 		maxMemBytes: maxMemBytes,
+		sharedMem:   sharedMem,
 	}
 	initBuckets := groupTableInitialCap
 	if keyCount == 0 {
 		initBuckets = 4
 	}
 	bucketBytes := int64(initBuckets) * groupBucketSize
-	if maxMemBytes > 0 && bucketBytes > maxMemBytes {
-		return nil, ErrMemoryLimitExceeded
+	if err := t.checkMemory(bucketBytes); err != nil {
+		return nil, err
 	}
 	t.buckets = make([]groupBucket, initBuckets)
 	t.extraBytes = bucketBytes
+	if err := t.commitMemory(); err != nil {
+		return nil, err
+	}
 	return t, nil
 }
 
@@ -91,7 +99,36 @@ func (t *arenaGroupTable) memoryUsed() int64 {
 }
 
 func (t *arenaGroupTable) checkMemory(delta int64) error {
-	if t.maxMemBytes > 0 && t.memoryUsed()+delta > t.maxMemBytes {
+	if t.maxMemBytes <= 0 {
+		return nil
+	}
+	cur := t.memoryUsed() + delta
+	if t.sharedMem != nil {
+		diff := cur - t.accountedBytes
+		if diff > 0 && t.sharedMem.Load()+diff > t.maxMemBytes {
+			return ErrMemoryLimitExceeded
+		}
+		return nil
+	}
+	if cur > t.maxMemBytes {
+		return ErrMemoryLimitExceeded
+	}
+	return nil
+}
+
+func (t *arenaGroupTable) commitMemory() error {
+	cur := t.memoryUsed()
+	if t.sharedMem != nil {
+		diff := cur - t.accountedBytes
+		if diff > 0 {
+			t.accountedBytes = cur
+			if t.maxMemBytes > 0 && t.sharedMem.Add(diff) > t.maxMemBytes {
+				return ErrMemoryLimitExceeded
+			}
+		}
+		return nil
+	}
+	if t.maxMemBytes > 0 && cur > t.maxMemBytes {
 		return ErrMemoryLimitExceeded
 	}
 	return nil
@@ -123,7 +160,7 @@ func (t *arenaGroupTable) grow() error {
 	}
 	t.buckets = newBuckets
 	t.extraBytes += newBucketBytes - oldBucketBytes
-	return nil
+	return t.commitMemory()
 }
 
 func (t *arenaGroupTable) keysEqual(a, b []Value) bool {
@@ -217,6 +254,9 @@ func (t *arenaGroupTable) insertNewGroup(h uint64, keys []Value) (int, error) {
 			entryIdx: int32(entryIdx),
 		}
 	}
+	if err := t.commitMemory(); err != nil {
+		return -1, err
+	}
 	return entryIdx, nil
 }
 
@@ -255,6 +295,11 @@ func (t *arenaGroupTable) UpdateRow(
 			return err
 		}
 		if err := t.updateAggState(st, v); err != nil {
+			return err
+		}
+	}
+	if t.sharedMem != nil && t.memoryUsed() > t.accountedBytes {
+		if err := t.commitMemory(); err != nil {
 			return err
 		}
 	}

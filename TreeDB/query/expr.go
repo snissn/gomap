@@ -1198,18 +1198,42 @@ func parseJSONParserValue(raw []byte, dt jsonparser.ValueType, arena *ByteArena)
 		return StringBytesValue(u), nil
 	case jsonparser.Array:
 		var elems []Value
-		_, _ = jsonparser.ArrayEach(raw, func(val []byte, vdt jsonparser.ValueType, _ int, _ error) {
-			ev, _ := parseJSONParserValue(val, vdt, arena)
+		var recErr error
+		_, parseErr := jsonparser.ArrayEach(raw, func(val []byte, vdt jsonparser.ValueType, _ int, err error) {
+			if recErr != nil {
+				return
+			}
+			if err != nil {
+				recErr = err
+				return
+			}
+			ev, perr := parseJSONParserValue(val, vdt, arena)
+			if perr != nil {
+				recErr = perr
+				return
+			}
 			elems = append(elems, ev)
 		})
+		if recErr != nil {
+			return Value{}, recErr
+		}
+		if parseErr != nil {
+			return Value{}, parseErr
+		}
 		return ArrayValue(elems), nil
 	case jsonparser.Object:
 		var kv []Value
-		_ = jsonparser.ObjectEach(raw, func(key, val []byte, vdt jsonparser.ValueType, _ int) error {
-			ev, _ := parseJSONParserValue(val, vdt, arena)
+		err := jsonparser.ObjectEach(raw, func(key, val []byte, vdt jsonparser.ValueType, _ int) error {
+			ev, perr := parseJSONParserValue(val, vdt, arena)
+			if perr != nil {
+				return perr
+			}
 			kv = append(kv, StringBytesValue(bytes.Clone(key)), ev)
 			return nil
 		})
+		if err != nil {
+			return Value{}, err
+		}
 		return ObjectValue(kv), nil
 	default:
 		return NullValue(), nil
