@@ -21,10 +21,12 @@ PG_FUNCTION_INFO_V1(treedb_fdw_handler);
 PG_FUNCTION_INFO_V1(treedb_fdw_validator);
 
 static __typeof__(&fdw_open) t_open;
+static __typeof__(&fdw_begin_write) t_begin_write;
 static __typeof__(&fdw_end) t_end;
 __typeof__(&fdw_scan_open) t_scan_open;
 __typeof__(&fdw_scan_close) t_scan_close;
 __typeof__(&fdw_next) t_next;
+__typeof__(&fdw_point) t_point;
 __typeof__(&fdw_mutate) t_mutate;
 static __typeof__(&fdw_timing) t_timing;
 static bool loaded, writing, trace_timing;
@@ -54,6 +56,8 @@ static void load_bridge(void)
 			elog(ERROR, "TreeDB bridge missing " #name);                                           \
 	} while (0)
 	LOAD(open);
+	LOAD(begin_write);
+	LOAD(point);
 	LOAD(end);
 	LOAD(timing);
 	LOAD(scan_open);
@@ -103,7 +107,7 @@ static char *end_transaction(bool commit)
 		elog(LOG,
 			 "treedb_fdw timing_ns open=%" PRId64 " begin=%" PRId64 " body=%" PRId64 " end=%" PRId64
 			 " close=%" PRId64,
-			 o, b, body, end, close);
+			 o, b, body - b, end, close);
 	}
 	if (e)
 		unpin();
@@ -263,7 +267,7 @@ void t_store(Relation rel, bool write)
 						 errmsg("TreeDB store is busy with an incompatible ownership lease")));
 			if (!session)
 				(void)LockAcquire(&tag, ExclusiveLock, false, false);
-			error = t_open(path, &locked);
+			error = t_open(path, write, &locked);
 			if (error && session)
 				(void)LockRelease(&gate, ExclusiveLock, true);
 			/* DISCARD ALL / pg_advisory_unlock_all may release another
@@ -279,13 +283,17 @@ void t_store(Relation rel, bool write)
 		}
 		else
 		{
-			char *error = t_open(path, &locked);
+			/* The C owner check above already picked the same backend-local
+			 * store. Keep its path in Go rather than copying C string at each SQL BEGIN. */
+			char *error = t_open(NULL, write, &locked);
 			if (error)
 				unpin();
 			t_check(error, ERRCODE_FDW_ERROR);
 		}
 		strlcpy(owned, store, sizeof(owned));
 	}
+	else if (write && !writing)
+		t_check(t_begin_write(), ERRCODE_FDW_ERROR);
 	writing |= write;
 }
 

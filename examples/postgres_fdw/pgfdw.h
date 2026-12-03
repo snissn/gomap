@@ -9,11 +9,12 @@
 extern __typeof__(&fdw_scan_open) t_scan_open;
 extern __typeof__(&fdw_scan_close) t_scan_close;
 extern __typeof__(&fdw_next) t_next;
+extern __typeof__(&fdw_point) t_point;
 extern __typeof__(&fdw_mutate) t_mutate;
 void t_check(char *error, int code);
 void t_store(Relation rel, bool write);
 void t_check_estate(EState *state);
-bool t_row(uint64_t cursor, TupleTableSlot *slot);
+bool t_point_row(int64_t id, TupleTableSlot *slot);
 void t_register_scans(FdwRoutine *r);
 void t_register_writes(FdwRoutine *r);
 #endif

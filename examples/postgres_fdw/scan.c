@@ -19,7 +19,9 @@ typedef struct
 {
 	List *exprs, *strategies;
 	int attr;
-	bool started, spool;
+	bool started, spool, empty, point, point_done;
+	int64_t point_id;
+	size_t payload_hint;
 	uint64_t cursor;
 	uint64_t visited;
 	Tuplestorestate *rows;
@@ -120,40 +122,53 @@ static ForeignScan *plan(PlannerInfo *root, RelOptInfo *r, Oid id, ForeignPath *
 	return make_foreignscan(tlist, extract_actual_clauses(clauses, false), r->relid, v,
 							list_make2(makeInteger(a), s), NIL, NIL, outer);
 }
-bool t_row(uint64_t cursor, TupleTableSlot *slot)
+/* Allocate the PG datum in PG memory. A variable-width retry does not
+ * advance the cursor. The last row width is a useful hint for range scans. */
+static bool fetch_row(uint64_t cursor, bool point, int64_t id, size_t *hint, TupleTableSlot *slot)
 {
-	void *p;
-	size_t n;
+	size_t cap = *hint, n = 0;
 	int present;
-	int64_t id, bucket;
+	int64_t bucket;
 	bytea *b;
 	ExecClearTuple(slot);
-	t_check(t_next(cursor, &present, &id, &bucket, &p, &n), ERRCODE_FDW_ERROR);
-	if (!present)
-		return false;
-	if (n > MaxAllocSize - VARHDRSZ)
+	b = (bytea *)palloc(VARHDRSZ + cap);
+	for (;;)
 	{
-		free(p);
-		elog(ERROR, "TreeDB value exceeds a PostgreSQL datum");
-	}
-	/* No backend longjmp until the C-owned allocation has been released. */
-	b = (bytea *)palloc_extended(VARHDRSZ + n, MCXT_ALLOC_NO_OOM);
-	if (!b)
-	{
-		free(p);
-		ereport(ERROR, (errcode(ERRCODE_OUT_OF_MEMORY), errmsg("TreeDB datum allocation failed")));
+		char *err;
+		if (point)
+			err = t_point(id, &present, &bucket, VARDATA(b), cap, &n);
+		else
+			err = t_next(cursor, &present, &id, &bucket, VARDATA(b), cap, &n);
+		t_check(err, ERRCODE_FDW_ERROR);
+		if (!present)
+		{
+			pfree(b);
+			return false;
+		}
+		if (n <= cap)
+			break;
+		if (n > MaxAllocSize - VARHDRSZ)
+			elog(ERROR, "TreeDB value exceeds a PostgreSQL datum");
+		cap = n;
+		b = (bytea *)repalloc(b, VARHDRSZ + cap);
 	}
 	SET_VARSIZE(b, VARHDRSZ + n);
-	if (n)
-		memcpy(VARDATA(b), p, n);
-	free(p);
 	slot->tts_values[0] = Int64GetDatum(id);
 	slot->tts_values[1] = Int64GetDatum(bucket);
 	slot->tts_values[2] = PointerGetDatum(b);
 	memset(slot->tts_isnull, false, 3 * sizeof(bool));
 	ExecStoreVirtualTuple(slot);
+	/* Limit speculative capacity for the next row after an oversized one. */
+	*hint = Min(n, 4096);
 	return true;
 }
+
+bool t_point_row(int64_t id, TupleTableSlot *slot)
+{
+	size_t hint = 128;
+	return fetch_row(0, true, id, &hint, slot);
+}
+
 static void begin(ForeignScanState *node, int flags)
 {
 	ForeignScan *p = (ForeignScan *)node->ss.ps.plan;
@@ -172,13 +187,7 @@ static void begin(ForeignScanState *node, int flags)
 	 * This also prevents a secondary key change revisiting the same row. */
 	s->spool = node->ss.ps.state->es_plannedstmt->commandType != CMD_SELECT ||
 			   node->ss.ps.state->es_plannedstmt->hasModifyingCTE;
-	if (s->spool)
-	{
-		s->minimal = ExecInitExtraTupleSlot(
-			node->ss.ps.state, node->ss.ss_ScanTupleSlot->tts_tupleDescriptor, &TTSOpsMinimalTuple);
-		s->rowctx = AllocSetContextCreate(node->ss.ps.state->es_query_cxt, "TreeDB scan row",
-										  ALLOCSET_SMALL_SIZES);
-	}
+	s->payload_hint = 128;
 }
 static void start(ForeignScanState *node, TreeScan *s)
 {
@@ -225,16 +234,30 @@ static void start(ForeignScanState *node, TreeScan *s)
 			break;
 		}
 	}
-	t_check(t_scan_open(s->attr == 2 ? 2 : 1, empty, lo, hi, &s->cursor), ERRCODE_FDW_ERROR);
+	s->empty = empty || lo > hi;
+	s->point = s->attr == 1 && lo == hi;
+	s->point_done = false;
+	s->point_id = lo;
+	if (s->empty || s->point)
+		return;
+	t_check(t_scan_open(s->attr == 2 ? 2 : 1, false, lo, hi, &s->cursor), ERRCODE_FDW_ERROR);
 	if (s->spool)
 	{
 		MemoryContext old = MemoryContextSwitchTo(node->ss.ps.state->es_query_cxt);
+		if (!s->minimal)
+		{
+			s->minimal = ExecInitExtraTupleSlot(
+				node->ss.ps.state, node->ss.ss_ScanTupleSlot->tts_tupleDescriptor,
+				&TTSOpsMinimalTuple);
+			s->rowctx = AllocSetContextCreate(node->ss.ps.state->es_query_cxt, "TreeDB scan row",
+											  ALLOCSET_SMALL_SIZES);
+		}
 		s->rows = tuplestore_begin_heap(false, false, work_mem);
 		for (;;)
 		{
 			bool present;
 			MemoryContextSwitchTo(s->rowctx);
-			present = t_row(s->cursor, node->ss.ss_ScanTupleSlot);
+			present = fetch_row(s->cursor, false, 0, &s->payload_hint, node->ss.ss_ScanTupleSlot);
 			MemoryContextSwitchTo(node->ss.ps.state->es_query_cxt);
 			if (!present)
 				break;
@@ -256,13 +279,21 @@ static TupleTableSlot *next(ForeignScanState *node)
 	t_check_estate(node->ss.ps.state);
 	if (!s->started)
 		start(node, s);
-	if (s->spool)
+	if (s->empty || (s->point && s->point_done))
+		ExecClearTuple(out);
+	else if (s->point)
+	{
+		s->point_done = true;
+		if (fetch_row(0, true, s->point_id, &s->payload_hint, out))
+			s->visited++;
+	}
+	else if (s->rows)
 	{
 		ExecClearTuple(out);
 		if (tuplestore_gettupleslot(s->rows, true, false, s->minimal))
 			ExecCopySlot(out, s->minimal);
 	}
-	else if (t_row(s->cursor, out))
+	else if (fetch_row(s->cursor, false, 0, &s->payload_hint, out))
 		s->visited++;
 	return out;
 }

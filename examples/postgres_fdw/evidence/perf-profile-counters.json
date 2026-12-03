@@ -1,0 +1,802 @@
+{
+  "boundary_counter_order": [
+    "open",
+    "end",
+    "timing",
+    "mutate",
+    "scan_close",
+    "scan_open",
+    "next",
+    "point",
+    "begin_write",
+    "reserved",
+    "malloc_payloads",
+    "malloc_payload_bytes"
+  ],
+  "scope": "Counts were collected by a disposable measurement build inside PostgreSQL; uninstrumented SQL performance is reported in perf2-*.json. Go process totals include background work. The old probe called a profile-status stub per SQL; the final probe only calls start/stop.",
+  "probe_variant": "eager2 retains copy-out, direct-point and row metadata/scratch fixes but calls the native writer initializer even on read-only entry.",
+  "profile_summary": {
+    "profile-base-128": {
+      "windows": [
+        {
+          "allocated_bytes": 1102248168,
+          "boundary_calls": [
+            6000,
+            6000,
+            0,
+            0,
+            6000,
+            6000,
+            12000,
+            0,
+            0,
+            0,
+            6000,
+            768000
+          ],
+          "elapsed_ns": 657614145,
+          "gc_cycles": 65,
+          "mallocs": 90289,
+          "num_cgo_call": 6002,
+          "sql_seconds": 0.6577932199998031,
+          "operations": 6000,
+          "go_allocs_per_op": 15.048166666666667,
+          "go_bytes_per_op": 183708.028,
+          "id": "point-alloc-128",
+          "profile_sha256s": {
+            "point-alloc-128.allocs.pb.gz": "aea5d5c5a442a8a7a51f8abf0e3ba7d867981b1d0687acd29a18837dee6f34d7"
+          }
+        },
+        {
+          "allocated_bytes": 3674437648,
+          "boundary_calls": [
+            20000,
+            20000,
+            0,
+            0,
+            20000,
+            20000,
+            40000,
+            0,
+            0,
+            0,
+            20000,
+            2560000
+          ],
+          "elapsed_ns": 2586515063,
+          "gc_cycles": 202,
+          "mallocs": 301319,
+          "num_cgo_call": 20002,
+          "sql_seconds": 2.5869753250008216,
+          "operations": 20000,
+          "go_allocs_per_op": 15.06595,
+          "go_bytes_per_op": 183721.8824,
+          "id": "point-cpu-128",
+          "profile_sha256s": {
+            "point-cpu-128.cpu.pb.gz": "a2042f2eb0b25df6ec83e4ddbc6684996e59706bfb52f761179b35e3eb0ef5c3"
+          }
+        },
+        {
+          "allocated_bytes": 65813568,
+          "boundary_calls": [
+            6000,
+            6000,
+            0,
+            0,
+            6000,
+            6000,
+            102000,
+            0,
+            0,
+            0,
+            96000,
+            12288000
+          ],
+          "elapsed_ns": 1120030646,
+          "gc_cycles": 4,
+          "mallocs": 468023,
+          "num_cgo_call": 96002,
+          "sql_seconds": 1.1204215599991585,
+          "operations": 6000,
+          "go_allocs_per_op": 78.00383333333333,
+          "go_bytes_per_op": 10968.928,
+          "id": "range-alloc-128",
+          "profile_sha256s": {
+            "range-alloc-128.allocs.pb.gz": "d3eae37e654e981617b7d1f1a137f14b1aee37f3bb1a3afe5f74fa43f0ff9cbe"
+          }
+        },
+        {
+          "allocated_bytes": 219522344,
+          "boundary_calls": [
+            20000,
+            20000,
+            0,
+            0,
+            20000,
+            20000,
+            340000,
+            0,
+            0,
+            0,
+            320000,
+            40960000
+          ],
+          "elapsed_ns": 2921866924,
+          "gc_cycles": 13,
+          "mallocs": 1560328,
+          "num_cgo_call": 320002,
+          "sql_seconds": 2.9220787930007646,
+          "operations": 20000,
+          "go_allocs_per_op": 78.0164,
+          "go_bytes_per_op": 10976.1172,
+          "id": "range-cpu-128",
+          "profile_sha256s": {
+            "range-cpu-128.cpu.pb.gz": "6aa94490f6ad2a9d381ec702e8dd6aaa6af12d3a1ccdc7eb4ce3904f735770f1"
+          }
+        },
+        {
+          "allocated_bytes": 95864552,
+          "boundary_calls": [
+            6000,
+            6000,
+            0,
+            6000,
+            6000,
+            6000,
+            12000,
+            0,
+            0,
+            0,
+            6000,
+            768000
+          ],
+          "elapsed_ns": 2934510842,
+          "gc_cycles": 5,
+          "mallocs": 340904,
+          "num_cgo_call": 6002,
+          "sql_seconds": 2.93493952100107,
+          "operations": 6000,
+          "go_allocs_per_op": 56.81733333333333,
+          "go_bytes_per_op": 15977.425333333333,
+          "id": "update-alloc-128",
+          "profile_sha256s": {
+            "update-alloc-128.allocs.pb.gz": "9bf4a9b0be015f2ca43a8df54d21a9555acd3b4b29eabefec7754277b68b1090"
+          }
+        },
+        {
+          "allocated_bytes": 315248024,
+          "boundary_calls": [
+            20000,
+            20000,
+            0,
+            20000,
+            20000,
+            20000,
+            40000,
+            0,
+            0,
+            0,
+            20000,
+            2560000
+          ],
+          "elapsed_ns": 9835024591,
+          "gc_cycles": 19,
+          "mallocs": 1138064,
+          "num_cgo_call": 20002,
+          "sql_seconds": 9.834829462000926,
+          "operations": 20000,
+          "go_allocs_per_op": 56.9032,
+          "go_bytes_per_op": 15762.4012,
+          "id": "update-cpu-128",
+          "profile_sha256s": {
+            "update-cpu-128.cpu.pb.gz": "9d9e268ac00da4c8d265809f0bd89be7569efd7ce909c9c1a66cabf36b6433b6"
+          }
+        }
+      ]
+    },
+    "profile-final-128": {
+      "windows": [
+        {
+          "allocated_bytes": 0,
+          "boundary_calls": [
+            6000,
+            6000,
+            0,
+            0,
+            0,
+            0,
+            0,
+            6000,
+            0,
+            0,
+            0,
+            0
+          ],
+          "elapsed_ns": 384826892,
+          "gc_cycles": 0,
+          "mallocs": 0,
+          "num_cgo_call": 0,
+          "sql_seconds": 0.3849625399998331,
+          "operations": 6000,
+          "go_allocs_per_op": 0.0,
+          "go_bytes_per_op": 0.0,
+          "id": "point-alloc-128",
+          "profile_sha256s": {
+            "point-alloc-128.allocs.pb.gz": "98891490a31c855f364cd8ebe826f180317a570700bb82e44c3ee9e6f46a7059"
+          }
+        },
+        {
+          "allocated_bytes": 141248,
+          "boundary_calls": [
+            20000,
+            20000,
+            0,
+            0,
+            0,
+            0,
+            0,
+            20000,
+            0,
+            0,
+            0,
+            0
+          ],
+          "elapsed_ns": 1680398017,
+          "gc_cycles": 0,
+          "mallocs": 286,
+          "num_cgo_call": 0,
+          "sql_seconds": 1.6805223640003533,
+          "operations": 20000,
+          "go_allocs_per_op": 0.0143,
+          "go_bytes_per_op": 7.0624,
+          "id": "point-cpu-128",
+          "profile_sha256s": {
+            "point-cpu-128.cpu.pb.gz": "f82e857da726b4c301672573d25f06a9cca2efb7b84ed1e7c3d222ac30f32df3"
+          }
+        },
+        {
+          "allocated_bytes": 36048512,
+          "boundary_calls": [
+            6000,
+            6000,
+            0,
+            0,
+            6000,
+            6000,
+            102000,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "elapsed_ns": 913505472,
+          "gc_cycles": 3,
+          "mallocs": 324006,
+          "num_cgo_call": 0,
+          "sql_seconds": 0.9135842959985894,
+          "operations": 6000,
+          "go_allocs_per_op": 54.001,
+          "go_bytes_per_op": 6008.085333333333,
+          "id": "range-alloc-128",
+          "profile_sha256s": {
+            "range-alloc-128.allocs.pb.gz": "c290dd6369ea21bf053c8b1e28f8fe99c8cd3d9b2af62f30100f87d5b551c8d1"
+          }
+        },
+        {
+          "allocated_bytes": 120316936,
+          "boundary_calls": [
+            20000,
+            20000,
+            0,
+            0,
+            20000,
+            20000,
+            340000,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "elapsed_ns": 2902207129,
+          "gc_cycles": 8,
+          "mallocs": 1080323,
+          "num_cgo_call": 0,
+          "sql_seconds": 2.902561806997255,
+          "operations": 20000,
+          "go_allocs_per_op": 54.01615,
+          "go_bytes_per_op": 6015.8468,
+          "id": "range-cpu-128",
+          "profile_sha256s": {
+            "range-cpu-128.cpu.pb.gz": "64b5ac4947d61aaf9014e88fc0d41da9f9c7b36fd205e3b0f42bc1b82134fa62"
+          }
+        },
+        {
+          "allocated_bytes": 84470832,
+          "boundary_calls": [
+            6000,
+            6000,
+            0,
+            6000,
+            0,
+            0,
+            0,
+            6000,
+            6000,
+            0,
+            0,
+            0
+          ],
+          "elapsed_ns": 2597911058,
+          "gc_cycles": 6,
+          "mallocs": 280847,
+          "num_cgo_call": 0,
+          "sql_seconds": 2.5979442779971578,
+          "operations": 6000,
+          "go_allocs_per_op": 46.807833333333335,
+          "go_bytes_per_op": 14078.472,
+          "id": "update-alloc-128",
+          "profile_sha256s": {
+            "update-alloc-128.allocs.pb.gz": "dd69f375020824f14373de1b81ad06febef9f7cefc2adfbc5b97b528da29b5cb"
+          }
+        },
+        {
+          "allocated_bytes": 277355256,
+          "boundary_calls": [
+            20000,
+            20000,
+            0,
+            20000,
+            0,
+            0,
+            0,
+            20000,
+            20000,
+            0,
+            0,
+            0
+          ],
+          "elapsed_ns": 9207151469,
+          "gc_cycles": 17,
+          "mallocs": 937941,
+          "num_cgo_call": 0,
+          "sql_seconds": 9.207607258998905,
+          "operations": 20000,
+          "go_allocs_per_op": 46.89705,
+          "go_bytes_per_op": 13867.7628,
+          "id": "update-cpu-128",
+          "profile_sha256s": {
+            "update-cpu-128.cpu.pb.gz": "9ab99a76a41b1489479f9ed515b9fb746dd9ab07d4fff1bf85b0556c9326f0ab"
+          }
+        }
+      ]
+    },
+    "profile-eager2-128": {
+      "windows": [
+        {
+          "allocated_bytes": 1092487960,
+          "boundary_calls": [
+            6000,
+            6000,
+            0,
+            0,
+            0,
+            0,
+            0,
+            6000,
+            0,
+            0,
+            0,
+            0
+          ],
+          "elapsed_ns": 774928140,
+          "gc_cycles": 65,
+          "mallocs": 54032,
+          "num_cgo_call": 0,
+          "sql_seconds": 0.7749224619983579,
+          "operations": 6000,
+          "go_allocs_per_op": 9.005333333333333,
+          "go_bytes_per_op": 182081.32666666666,
+          "id": "point-alloc-128",
+          "profile_sha256s": {
+            "point-alloc-128.allocs.pb.gz": "e60c47b77461380d507584ac29f0eb853ca7b67f317c2d2346fcb4fd6ae35055"
+          }
+        },
+        {
+          "allocated_bytes": 3641775904,
+          "boundary_calls": [
+            20000,
+            20000,
+            0,
+            0,
+            0,
+            0,
+            0,
+            20000,
+            0,
+            0,
+            0,
+            0
+          ],
+          "elapsed_ns": 2543407794,
+          "gc_cycles": 200,
+          "mallocs": 180399,
+          "num_cgo_call": 0,
+          "sql_seconds": 2.5439644110010704,
+          "operations": 20000,
+          "go_allocs_per_op": 9.01995,
+          "go_bytes_per_op": 182088.7952,
+          "id": "point-cpu-128",
+          "profile_sha256s": {
+            "point-cpu-128.cpu.pb.gz": "f625c440384b787d3ee34e5bbfd8b54be1a5717335e243d0dc5f0c8f8c64b159"
+          }
+        },
+        {
+          "allocated_bytes": 44021792,
+          "boundary_calls": [
+            6000,
+            6000,
+            0,
+            0,
+            6000,
+            6000,
+            102000,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "elapsed_ns": 945503049,
+          "gc_cycles": 2,
+          "mallocs": 372026,
+          "num_cgo_call": 0,
+          "sql_seconds": 0.9454557919998479,
+          "operations": 6000,
+          "go_allocs_per_op": 62.004333333333335,
+          "go_bytes_per_op": 7336.965333333334,
+          "id": "range-alloc-128",
+          "profile_sha256s": {
+            "range-alloc-128.allocs.pb.gz": "e26f84adc3925a24745663a6bad2a5fdecdfa79a5d5e3cd55b863b43446dfa6f"
+          }
+        },
+        {
+          "allocated_bytes": 146882560,
+          "boundary_calls": [
+            20000,
+            20000,
+            0,
+            0,
+            20000,
+            20000,
+            340000,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "elapsed_ns": 3254647074,
+          "gc_cycles": 9,
+          "mallocs": 1240332,
+          "num_cgo_call": 0,
+          "sql_seconds": 3.2558692540005723,
+          "operations": 20000,
+          "go_allocs_per_op": 62.0166,
+          "go_bytes_per_op": 7344.128,
+          "id": "range-cpu-128",
+          "profile_sha256s": {
+            "range-cpu-128.cpu.pb.gz": "edbfcda6cba607b27e23cf886d06267c606b4a6ae88831552f662e57e028a2eb"
+          }
+        },
+        {
+          "allocated_bytes": 84475600,
+          "boundary_calls": [
+            6000,
+            6000,
+            0,
+            6000,
+            0,
+            0,
+            0,
+            6000,
+            6000,
+            0,
+            0,
+            0
+          ],
+          "elapsed_ns": 3406378874,
+          "gc_cycles": 6,
+          "mallocs": 280855,
+          "num_cgo_call": 0,
+          "sql_seconds": 3.405932744000893,
+          "operations": 6000,
+          "go_allocs_per_op": 46.80916666666667,
+          "go_bytes_per_op": 14079.266666666666,
+          "id": "update-alloc-128",
+          "profile_sha256s": {
+            "update-alloc-128.allocs.pb.gz": "cac52c3e03036eef325893e8da9a789948469f5a6bd1e2737b78504899183107"
+          }
+        },
+        {
+          "allocated_bytes": 277354312,
+          "boundary_calls": [
+            20000,
+            20000,
+            0,
+            20000,
+            0,
+            0,
+            0,
+            20000,
+            20000,
+            0,
+            0,
+            0
+          ],
+          "elapsed_ns": 9698295082,
+          "gc_cycles": 16,
+          "mallocs": 937930,
+          "num_cgo_call": 0,
+          "sql_seconds": 9.698406945000897,
+          "operations": 20000,
+          "go_allocs_per_op": 46.8965,
+          "go_bytes_per_op": 13867.7156,
+          "id": "update-cpu-128",
+          "profile_sha256s": {
+            "update-cpu-128.cpu.pb.gz": "4a34192ab8baeb009a7f645e7d4bd5d50a910dba511e1574cb323fff2a3b5ace"
+          }
+        }
+      ]
+    },
+    "profile-base-1024": {
+      "windows": [
+        {
+          "allocated_bytes": 1646820176,
+          "boundary_calls": [
+            4500,
+            4500,
+            0,
+            0,
+            4500,
+            4500,
+            9000,
+            0,
+            0,
+            0,
+            4500,
+            4608000
+          ],
+          "elapsed_ns": 895493577,
+          "gc_cycles": 44,
+          "mallocs": 99210,
+          "num_cgo_call": 4502,
+          "sql_seconds": 0.895849011001701,
+          "operations": 4500,
+          "go_allocs_per_op": 22.046666666666667,
+          "go_bytes_per_op": 365960.03911111114,
+          "id": "point-alloc-1024",
+          "profile_sha256s": {
+            "point-alloc-1024.allocs.pb.gz": "298b0dcbd2099c3cb6af0539820e017e35a3211c651e646524a09756ce027d67"
+          }
+        },
+        {
+          "allocated_bytes": 1832871976,
+          "boundary_calls": [
+            4500,
+            4500,
+            0,
+            0,
+            4500,
+            4500,
+            76500,
+            0,
+            0,
+            0,
+            72000,
+            73728000
+          ],
+          "elapsed_ns": 1696381612,
+          "gc_cycles": 49,
+          "mallocs": 882303,
+          "num_cgo_call": 72002,
+          "sql_seconds": 1.6967042720025347,
+          "operations": 4500,
+          "go_allocs_per_op": 196.06733333333332,
+          "go_bytes_per_op": 407304.88355555554,
+          "id": "range-alloc-1024",
+          "profile_sha256s": {
+            "range-alloc-1024.allocs.pb.gz": "347079312d7cf44f9df35aa9f009eb686f9362ffa5ca9b8e38ee852002861408"
+          }
+        }
+      ]
+    },
+    "profile-final-1024": {
+      "windows": [
+        {
+          "allocated_bytes": 0,
+          "boundary_calls": [
+            4500,
+            4500,
+            0,
+            0,
+            0,
+            0,
+            0,
+            9000,
+            0,
+            0,
+            0,
+            0
+          ],
+          "elapsed_ns": 412619499,
+          "gc_cycles": 0,
+          "mallocs": 0,
+          "num_cgo_call": 0,
+          "sql_seconds": 0.4129287239993573,
+          "operations": 4500,
+          "go_allocs_per_op": 0.0,
+          "go_bytes_per_op": 0.0,
+          "id": "point-alloc-1024",
+          "profile_sha256s": {
+            "point-alloc-1024.allocs.pb.gz": "b7b81a6f0ea5ab437f12e96ecc1187b28e2519f4e68387d083585b8cfef6a9fd"
+          }
+        },
+        {
+          "allocated_bytes": 27036288,
+          "boundary_calls": [
+            4500,
+            4500,
+            0,
+            0,
+            4500,
+            4500,
+            81000,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "elapsed_ns": 798604412,
+          "gc_cycles": 1,
+          "mallocs": 243004,
+          "num_cgo_call": 0,
+          "sql_seconds": 0.7987238700006856,
+          "operations": 4500,
+          "go_allocs_per_op": 54.00088888888889,
+          "go_bytes_per_op": 6008.064,
+          "id": "range-alloc-1024",
+          "profile_sha256s": {
+            "range-alloc-1024.allocs.pb.gz": "3280f51b8437827cefacf6ff9b8d83a3074407f58f28ffb48b7e551437a2a334"
+          }
+        }
+      ]
+    },
+    "profile-base-4096": {
+      "windows": [
+        {
+          "allocated_bytes": 4071958736,
+          "boundary_calls": [
+            4500,
+            4500,
+            0,
+            0,
+            4500,
+            4500,
+            9000,
+            0,
+            0,
+            0,
+            4500,
+            18432000
+          ],
+          "elapsed_ns": 1258581210,
+          "gc_cycles": 40,
+          "mallocs": 180192,
+          "num_cgo_call": 4502,
+          "sql_seconds": 1.2589413759997115,
+          "operations": 4500,
+          "go_allocs_per_op": 40.04266666666667,
+          "go_bytes_per_op": 904879.7191111111,
+          "id": "point-alloc-4096",
+          "profile_sha256s": {
+            "point-alloc-4096.allocs.pb.gz": "4ca34c1a5c43c272a033fa1ed385d64fab38bb144e9cb71d2481e30a5cc82af0"
+          }
+        },
+        {
+          "allocated_bytes": 4779922344,
+          "boundary_calls": [
+            4500,
+            4500,
+            0,
+            0,
+            4500,
+            4500,
+            76500,
+            0,
+            0,
+            0,
+            72000,
+            294912000
+          ],
+          "elapsed_ns": 1824412001,
+          "gc_cycles": 47,
+          "mallocs": 2205296,
+          "num_cgo_call": 72002,
+          "sql_seconds": 1.8245009849997587,
+          "operations": 4500,
+          "go_allocs_per_op": 490.0657777777778,
+          "go_bytes_per_op": 1062204.9653333332,
+          "id": "range-alloc-4096",
+          "profile_sha256s": {
+            "range-alloc-4096.allocs.pb.gz": "a5e7e942d1b1ce02667828c8e28df21ff43b3c270f6d04cd0f9f24e91af857fb"
+          }
+        }
+      ]
+    },
+    "profile-final-4096": {
+      "windows": [
+        {
+          "allocated_bytes": 0,
+          "boundary_calls": [
+            4500,
+            4500,
+            0,
+            0,
+            0,
+            0,
+            0,
+            9000,
+            0,
+            0,
+            0,
+            0
+          ],
+          "elapsed_ns": 484337748,
+          "gc_cycles": 0,
+          "mallocs": 0,
+          "num_cgo_call": 0,
+          "sql_seconds": 0.48456311200061464,
+          "operations": 4500,
+          "go_allocs_per_op": 0.0,
+          "go_bytes_per_op": 0.0,
+          "id": "point-alloc-4096",
+          "profile_sha256s": {
+            "point-alloc-4096.allocs.pb.gz": "3eb96c273f69caba3167bbe5d7e80e752ec1d1af812a42d5ac744333e198a797"
+          }
+        },
+        {
+          "allocated_bytes": 27041216,
+          "boundary_calls": [
+            4500,
+            4500,
+            0,
+            0,
+            4500,
+            4500,
+            81000,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "elapsed_ns": 1063607528,
+          "gc_cycles": 0,
+          "mallocs": 243019,
+          "num_cgo_call": 0,
+          "sql_seconds": 1.0637987139998586,
+          "operations": 4500,
+          "go_allocs_per_op": 54.004222222222225,
+          "go_bytes_per_op": 6009.159111111111,
+          "id": "range-alloc-4096",
+          "profile_sha256s": {
+            "range-alloc-4096.allocs.pb.gz": "5fe319221542d0d70d8232608ccbc7b32083ab408bc819774b2d05e444683bb0"
+          }
+        }
+      ]
+    }
+  }
+}

@@ -202,6 +202,50 @@ def run(args):
             assert future.result(timeout=10) == b"16"
         assert rows("SELECT count(*) FROM foreign_t WHERE bucket=10") == [(b"0",)]
         fails("UPDATE foreign_t SET id=43 WHERE id=42", "primary key")
+        # A read acquires the same owner lease as a writer. Opening the native
+        # writer lazily must not admit a second backend between those phases.
+        q("BEGIN")
+        assert db.scalar("SELECT bucket FROM foreign_t WHERE id=42") == b"16"
+        with cluster.connection() as other, concurrent.futures.ThreadPoolExecutor(
+            1
+        ) as pool:
+            future = pool.submit(
+                other.query, "UPDATE foreign_t SET bucket=bucket+1 WHERE id=42"
+            )
+            time.sleep(0.15)
+            assert not future.done(), "first read must hold the store lease"
+            assert db.scalar("SELECT bucket FROM foreign_t WHERE id=42") == b"16"
+            q("UPDATE foreign_t SET bucket=19 WHERE id=42")
+            assert db.scalar("SELECT bucket FROM foreign_t WHERE id=42") == b"19"
+            assert db.scalar("SELECT id FROM foreign_t WHERE bucket=19") == b"42"
+            q("COMMIT")
+            assert future.result(timeout=10)[1] == 1
+        assert db.scalar("SELECT bucket FROM foreign_t WHERE id=42") == b"20"
+        q("UPDATE foreign_t SET bucket=16 WHERE id=42")
+        # Force repeated execution of a parameterized point scan with a miss
+        # between hits; per-scan done and buffer hints must not persist wrongly.
+        rescan = """SELECT want, f.bucket FROM (VALUES(1::bigint),(42),(99),(-2)) k(want)
+                LEFT JOIN LATERAL (
+                  SELECT bucket FROM foreign_t WHERE id=k.want OFFSET 0
+                ) f ON true ORDER BY want"""
+        assert "primary key lookup" in str(rows("EXPLAIN (COSTS OFF) " + rescan))
+        assert rows(rescan) == [
+            (b"-2", b"-1"),
+            (b"1", b"5"),
+            (b"42", b"16"),
+            (b"99", None),
+        ]
+        # An already-open plain SELECT iterator keeps its committed view
+        # across a local upgrade; an ordinary fresh read sees staged writes.
+        q("BEGIN")
+        q(
+            "DECLARE stable_rows NO SCROLL CURSOR FOR SELECT id,bucket FROM foreign_t WHERE id>=1 AND id<=3"
+        )
+        assert rows("FETCH NEXT FROM stable_rows") == [(b"1", b"5")]
+        q("UPDATE foreign_t SET bucket=707 WHERE id=2")
+        assert rows("FETCH NEXT FROM stable_rows") == [(b"2", b"5")]
+        assert db.scalar("SELECT bucket FROM foreign_t WHERE id=2") == b"707"
+        q("ROLLBACK")
         q(
             "CREATE FOREIGN TABLE dedicated (id bigint,bucket bigint,payload bytea) SERVER s OPTIONS (store 'bench',ownership 'session')"
         )

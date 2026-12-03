@@ -152,11 +152,14 @@ static TupleTableSlot *del(EState *e, ResultRelInfo *r, TupleTableSlot *s, Tuple
 	int64_t id = oldid(r, p);
 	if (r->ri_projectReturning)
 	{
-		uint64_t c;
-		t_check(t_scan_open(1, 0, id, id, &c), ERRCODE_FDW_ERROR);
-		if (!t_row(c, s))
+		/* PostgreSQL switches to per-row memory for scans but not for
+		 * this write callback's returning datum. Keep it until the
+		 * projection is consumed, not until the whole DELETE ends. */
+		MemoryContext old = MemoryContextSwitchTo(GetPerTupleMemoryContext(e));
+		bool found = t_point_row(id, s);
+		MemoryContextSwitchTo(old);
+		if (!found)
 			elog(ERROR, "TreeDB delete target disappeared");
-		t_scan_close(c);
 	}
 	modify(3, id, 0, NULL);
 	return s;

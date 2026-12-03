@@ -38,7 +38,11 @@ func chunkCount(n int) int {
 	return (n - firstBytes + inlineValue - 1) / inlineValue
 }
 func chunkKey(id int64, idx int) []byte {
-	return binary.BigEndian.AppendUint32(key(overflow, id), uint32(idx))
+	var encoded [13]byte
+	encoded[0] = overflow
+	binary.BigEndian.PutUint64(encoded[1:9], uint64(id)^(1<<63))
+	binary.BigEndian.PutUint32(encoded[9:], uint32(idx))
+	return encoded[:]
 }
 func parseRow(v []byte) (rowShape, error) {
 	if len(v) < headerLen || v[0] != version {
@@ -51,16 +55,23 @@ func parseRow(v []byte) (rowShape, error) {
 	return rowShape{num(v[1:9]), int(n), v[13:]}, nil
 }
 func writeData(kv nativeKV, id, bucket int64, payload []byte, oldN int) error {
+	var scratch [inlineValue]byte
+	return writeDataBuffered(kv, key(primary, id), id, bucket, payload, oldN, scratch[:])
+}
+
+// kv.Set owns a copy of key and value before returning (including any C
+// payload slice), so reusing the caller's header buffer is safe across writes.
+func writeDataBuffered(kv nativeKV, primaryKey []byte, id, bucket int64, payload []byte, oldN int, scratch []byte) error {
 	if len(payload) > maxPayload {
 		return fmt.Errorf("TreeDB FDW payload exceeds %d bytes", maxPayload)
 	}
 	first := min(len(payload), firstBytes)
-	h := make([]byte, headerLen+first)
+	h := scratch[:headerLen+first]
 	h[0] = version
 	binary.BigEndian.PutUint64(h[1:9], uint64(bucket)^(1<<63))
 	binary.BigEndian.PutUint32(h[9:13], uint32(len(payload)))
 	copy(h[headerLen:], payload[:first])
-	if e := kv.Set(key(primary, id), h); e != nil {
+	if e := kv.Set(primaryKey, h); e != nil {
 		return e
 	}
 	for i, start := 0, first; start < len(payload); i, start = i+1, start+inlineValue {
