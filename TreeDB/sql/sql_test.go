@@ -3186,3 +3186,30 @@ func TestSQLReviewFixesRound32(t *testing.T) {
 		t.Fatalf("got (%d, %d, %d), want (6, 6, 6)", a, b, c)
 	}
 }
+
+func TestSQLReviewFixesRound33(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "docs"}); err != nil {
+		t.Fatalf("create docs: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "authors"}); err != nil {
+		t.Fatalf("create authors: %v", err)
+	}
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	if _, err := db.Exec(`INSERT INTO authors (_id, s) VALUES ('a1', '{"v":6}')`); err != nil {
+		t.Fatalf("insert authors: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO docs (_id, uid) VALUES ('d1', 'a1')`); err != nil {
+		t.Fatalf("insert docs: %v", err)
+	}
+	var v int64
+	if err := db.QueryRow(`SELECT a.s->'v' FROM docs d JOIN authors a ON d.uid = a._id`).Scan(&v); err != nil {
+		t.Fatalf("query: %v", err)
+	}
+	if v != 6 {
+		t.Fatalf("got %d, want 6", v)
+	}
+}

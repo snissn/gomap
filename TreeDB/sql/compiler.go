@@ -1516,6 +1516,9 @@ func (c *selectCompiler) collectForeignFields(e Expr) {
 		}
 	case *JSONPathExpr:
 		if id, ok := n.Target.(*IdentExpr); ok && len(id.Parts) > 0 && c.isForeignPrefix(id.Parts[0]) {
+			if len(id.Parts) > 1 {
+				c.recordJoinField(strings.Join(id.Parts[1:], "."))
+			}
 			parts := append([]string(nil), id.Parts[1:]...)
 			parts = append(parts, n.Path...)
 			if len(parts) == 0 {
