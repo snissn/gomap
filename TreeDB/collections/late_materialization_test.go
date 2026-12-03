@@ -9,6 +9,7 @@ import (
 	"math"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 
 	treedb "github.com/snissn/gomap/TreeDB"
@@ -511,4 +512,308 @@ func BenchmarkLateMaterializationVsFullDecodeTopK(b *testing.B) {
 			}
 		}
 	})
+}
+
+func TestLateMaterializationRoute1GatingEdgeCases(t *testing.T) {
+	ctx := context.Background()
+
+	// (a) Partial index must NOT be used for Route 1 when pred == nil.
+	t.Run("PartialIndexRejectedWhenPredNil", func(t *testing.T) {
+		indexes := []IndexDefinition{
+			{
+				Name:      "idx_partial_score",
+				Field:     "score",
+				ValueType: IndexValueInt64,
+				PartialFilter: &IndexPartialFilter{
+					Conditions: []IndexPartialCondition{
+						{Field: "active", Op: IndexPartialOpEq, Value: true},
+					},
+				},
+			},
+		}
+		opts := treedb.OptionsFor(treedb.ProfileCommandWALRelaxed, t.TempDir())
+		d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(opts)
+		if err != nil {
+			t.Fatalf("open db: %v", err)
+		}
+		defer func() { _ = cleanup() }()
+		mgr := NewCollectionManager(d)
+		defer func() { _ = mgr.Close() }()
+		if _, err := mgr.CreateCollection(&CollectionMeta{
+			Name:    "docs",
+			Options: CollectionOptions{DocumentFormat: DocumentFormatTemplateV1},
+			Indexes: indexes,
+		}); err != nil {
+			t.Fatalf("create collection: %v", err)
+		}
+		col, err := mgr.OpenCollection("docs")
+		if err != nil {
+			t.Fatalf("open collection: %v", err)
+		}
+
+		enc := &TemplateV1Encoder{}
+		var ids, docs [][]byte
+		for i := 0; i < 6; i++ {
+			active := i%2 == 0
+			ids = append(ids, []byte(fmt.Sprintf("p%d", i)))
+			raw, err := enc.EncodeDocumentJSON([]byte(fmt.Sprintf(`{"_id":"p%d","score":%d,"active":%v}`, i, (i+1)*10, active)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			docs = append(docs, raw)
+		}
+		if _, err := col.InsertBatchWithTemplateV1Encoder(ids, docs, enc); err != nil {
+			t.Fatal(err)
+		}
+
+		res, err := col.QueryLateMaterialized(ctx, LateMaterializedQueryRequest{
+			OrderBy: []SortSpec{{Field: "score", Desc: true, NullsLast: true}},
+			Limit:   3,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Stats.Route == LateMaterializationRouteIndexOrderEarlyStop {
+			t.Fatalf("partial index must not use Route 1 when pred == nil")
+		}
+		// Top 3 scores are p5 (60, active=false), p4 (50, active=true), p3 (40, active=false).
+		got := []string{string(res.Rows[0].ID), string(res.Rows[1].ID), string(res.Rows[2].ID)}
+		want := []string{"p5", "p4", "p3"}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Fatalf("partial index fallback rows = %v, want %v", got, want)
+			}
+		}
+	})
+
+	// (b) Multikey index must NOT be used for Route 1.
+	t.Run("MultiKeyIndexRejected", func(t *testing.T) {
+		meta := CollectionMeta{
+			Name: "docs",
+			Indexes: []IndexDefinition{
+				{Name: "idx_tags", Field: "tags", ValueType: IndexValueString, MultiKey: true},
+			},
+		}
+		_, ok := matchIndexOrderEarlyStop(meta, LateMaterializedQueryRequest{
+			OrderBy: []SortSpec{{Field: "tags", Desc: false, NullsLast: true}},
+			Limit:   5,
+		})
+		if ok {
+			t.Fatal("multikey index must not match Route 1")
+		}
+	})
+
+	// (c) BSONOrderedV2 forward scan with NullsLast: true must NOT use Route 1.
+	t.Run("BSONOrderedV2ForwardNullsLastRejected", func(t *testing.T) {
+		indexes := []IndexDefinition{
+			{
+				Name:      "idx_v2_score",
+				ValueType: IndexValueBSONOrderedV2,
+				Components: []IndexComponent{
+					{Field: "score", Direction: IndexDirectionAscending},
+				},
+			},
+		}
+		_, col, cleanup := openTestTemplateV1Collection(t, t.TempDir(), treedb.ProfileCommandWALRelaxed, indexes)
+		defer func() { _ = cleanup() }()
+
+		enc := &TemplateV1Encoder{}
+		dNull, _ := enc.EncodeDocumentJSON([]byte(`{"_id":"n0","score":null,"tag":"a"}`))
+		d10, _ := enc.EncodeDocumentJSON([]byte(`{"_id":"n1","score":10,"tag":"b"}`))
+		d20, _ := enc.EncodeDocumentJSON([]byte(`{"_id":"n2","score":20,"tag":"c"}`))
+		if _, err := col.InsertBatchWithTemplateV1Encoder([][]byte{[]byte("n0"), []byte("n1"), []byte("n2")}, [][]byte{dNull, d10, d20}, enc); err != nil {
+			t.Fatal(err)
+		}
+
+		res, err := col.QueryLateMaterialized(ctx, LateMaterializedQueryRequest{
+			OrderBy: []SortSpec{{Field: "score", Desc: false, NullsLast: true}},
+			Limit:   2,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Stats.Route == LateMaterializationRouteIndexOrderEarlyStop {
+			t.Fatal("BSONOrderedV2 forward scan with NullsLast=true must not use Route 1")
+		}
+		if len(res.Rows) != 2 || string(res.Rows[0].ID) != "n1" || string(res.Rows[1].ID) != "n2" {
+			t.Fatalf("got %v, want [n1, n2] (null must be last)", res.Rows)
+		}
+	})
+
+	// (d) Compound BSONOrderedV2 Eq + OrderBy(NullsLast: false): k==0 is NOT predicate-constrained.
+	t.Run("CompoundEqOrderByNullsFirstRejected", func(t *testing.T) {
+		meta := CollectionMeta{
+			Name: "docs",
+			Indexes: []IndexDefinition{
+				{
+					Name:      "idx_status_score",
+					ValueType: IndexValueBSONOrderedV2,
+					Components: []IndexComponent{
+						{Field: "status", Direction: IndexDirectionAscending},
+						{Field: "score", Direction: IndexDirectionDescending},
+					},
+				},
+			},
+		}
+		_, ok := matchIndexOrderEarlyStop(meta, LateMaterializedQueryRequest{
+			IndexPredicates: []IndexedScalarPredicate{
+				{IndexName: "idx_status_score", Op: IndexedPredicateEq, Value: "active"},
+			},
+			OrderBy: []SortSpec{{Field: "score", Desc: true, NullsLast: false}},
+			Limit:   5,
+		})
+		if ok {
+			t.Fatal("compound Eq + OrderBy(NullsLast=false) must not treat score as predicate-constrained")
+		}
+	})
+
+	// (e) Sparse/missing rows with pred == nil, NullsLast: true, Limit > indexed row count:
+	// Route 1 must fall back to Route 3 so unindexed missing rows are NOT dropped.
+	t.Run("MissingRowsFallbackWhenLimitExceedsIndexedCount", func(t *testing.T) {
+		indexes := []IndexDefinition{
+			{Name: "idx_score", Field: "score", ValueType: IndexValueInt64},
+		}
+		_, col, cleanup := openTestTemplateV1Collection(t, t.TempDir(), treedb.ProfileCommandWALRelaxed, indexes)
+		defer func() { _ = cleanup() }()
+
+		enc := &TemplateV1Encoder{}
+		d1, _ := enc.EncodeDocumentJSON([]byte(`{"_id":"a1","score":100,"name":"has1"}`))
+		d2, _ := enc.EncodeDocumentJSON([]byte(`{"_id":"a2","score":50,"name":"has2"}`))
+		d3, _ := enc.EncodeDocumentJSON([]byte(`{"_id":"a3","name":"missing_score"}`))
+		if _, err := col.InsertBatchWithTemplateV1Encoder([][]byte{[]byte("a1"), []byte("a2"), []byte("a3")}, [][]byte{d1, d2, d3}, enc); err != nil {
+			t.Fatal(err)
+		}
+
+		// Limit 2 <= indexed count (2): Route 1 succeeds with [a1, a2].
+		res2, err := col.QueryLateMaterialized(ctx, LateMaterializedQueryRequest{
+			OrderBy: []SortSpec{{Field: "score", Desc: true, NullsLast: true}},
+			Limit:   2,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res2.Stats.Route != LateMaterializationRouteIndexOrderEarlyStop {
+			t.Fatalf("Limit 2 route = %s, want %s", res2.Stats.Route, LateMaterializationRouteIndexOrderEarlyStop)
+		}
+
+		// Limit 5 > indexed count (2): Route 1 must fall back to Route 3 and include a3 at the end!
+		res5, err := col.QueryLateMaterialized(ctx, LateMaterializedQueryRequest{
+			OrderBy: []SortSpec{{Field: "score", Desc: true, NullsLast: true}},
+			Limit:   5,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res5.Stats.Route != LateMaterializationRouteParallelScanTopN {
+			t.Fatalf("Limit 5 route = %s, want %s", res5.Stats.Route, LateMaterializationRouteParallelScanTopN)
+		}
+		if len(res5.Rows) != 3 || string(res5.Rows[0].ID) != "a1" || string(res5.Rows[1].ID) != "a2" || string(res5.Rows[2].ID) != "a3" {
+			t.Fatalf("Limit 5 rows = %v, want [a1, a2, a3]", res5.Rows)
+		}
+	})
+}
+
+func TestLateMaterializationConcurrentMultiTemplateRace(t *testing.T) {
+	_, col, cleanup := openTestTemplateV1Collection(t, t.TempDir(), treedb.ProfileCommandWALRelaxed, nil)
+	defer func() { _ = cleanup() }()
+
+	enc := &TemplateV1Encoder{}
+	const numDocs = 128
+	ids := make([][]byte, 0, numDocs)
+	docs := make([][]byte, 0, numDocs)
+	for i := 0; i < numDocs; i++ {
+		schemaKind := i % 8
+		ids = append(ids, []byte(fmt.Sprintf("doc_%03d", i)))
+		raw, err := enc.EncodeDocumentJSON([]byte(fmt.Sprintf(
+			`{"_id":"doc_%03d","score":%d,"active":true,"extra_schema_%d":"val_%d","pad":"%s"}`,
+			i, i*10, schemaKind, i, strings.Repeat("x", 32),
+		)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		docs = append(docs, raw)
+	}
+	if _, err := col.InsertBatchWithTemplateV1Encoder(ids, docs, enc); err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 8)
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			res, err := col.QueryLateMaterialized(context.Background(), LateMaterializedQueryRequest{
+				Filter: &ScalarFilterExpr{
+					Leaf: &ScalarFilterLeaf{
+						Field: "active",
+						Op:    ScalarFilterOpEq,
+						Value: ProjectedScalar{Kind: ProjectedScalarBool, Bool: true},
+					},
+				},
+				OrderBy:       []SortSpec{{Field: "score", Desc: true, NullsLast: true}},
+				Limit:         10,
+				Workers:       8,
+				ProjectFields: []string{"score"},
+			})
+			if err != nil {
+				errCh <- err
+				return
+			}
+			if len(res.Rows) != 10 || string(res.Rows[0].ID) != "doc_127" {
+				errCh <- fmt.Errorf("unexpected top row: len=%d first=%q", len(res.Rows), res.Rows[0].ID)
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+}
+
+func TestLateMaterializationNaNOrderAndOverflowGuard(t *testing.T) {
+	nan := ProjectedScalar{Kind: ProjectedScalarFloat64, Float64: math.NaN()}
+	negInf := ProjectedScalar{Kind: ProjectedScalarFloat64, Float64: math.Inf(-1)}
+	zero := ProjectedScalar{Kind: ProjectedScalarInt64, Int64: 0}
+	one := ProjectedScalar{Kind: ProjectedScalarFloat64, Float64: 1.5}
+	boolT := ProjectedScalar{Kind: ProjectedScalarBool, Bool: true}
+	strA := ProjectedScalar{Kind: ProjectedScalarString, Bytes: []byte("a")}
+
+	// Filter comparisons with NaN must be incomparable (ok == false).
+	for _, other := range []ProjectedScalar{nan, negInf, zero, one} {
+		if _, ok := compareComparableScalars(nan, other); ok {
+			t.Fatalf("compareComparableScalars(NaN, %+v) returned ok=true, want false", other)
+		}
+		if _, ok := compareComparableScalars(other, nan); ok {
+			t.Fatalf("compareComparableScalars(%+v, NaN) returned ok=true, want false", other)
+		}
+	}
+
+	// Sort ordering must be a strict weak ordering: Bool < NaN < -Inf < 0 < 1.5 < "a".
+	ordered := []ProjectedScalar{boolT, nan, negInf, zero, one, strA}
+	specAsc := SortSpec{Field: "x", Desc: false, NullsLast: true}
+	for i := range ordered {
+		if c := compareSortScalars(ordered[i], ordered[i], specAsc); c != 0 {
+			t.Fatalf("reflexivity failed for idx %d: got %d", i, c)
+		}
+		for j := i + 1; j < len(ordered); j++ {
+			c1 := compareSortScalars(ordered[i], ordered[j], specAsc)
+			c2 := compareSortScalars(ordered[j], ordered[i], specAsc)
+			if c1 != -1 || c2 != 1 {
+				t.Fatalf("order(%d,%d) = (%d,%d), want (-1,1)", i, j, c1, c2)
+			}
+		}
+	}
+
+	// Offset + Limit overflow guard.
+	_, col, cleanup := openTestTemplateV1Collection(t, t.TempDir(), treedb.ProfileCommandWALRelaxed, nil)
+	defer func() { _ = cleanup() }()
+	_, err := col.QueryLateMaterialized(context.Background(), LateMaterializedQueryRequest{
+		Offset: math.MaxInt,
+		Limit:  1,
+	})
+	if err == nil {
+		t.Fatal("expected overflow error for Offset=MaxInt, Limit=1")
+	}
 }

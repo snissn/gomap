@@ -393,6 +393,10 @@ func compareComparableScalars(a, b ProjectedScalar) (int, bool) {
 		b.Kind == ProjectedScalarMissing || b.Kind == ProjectedScalarNull {
 		return 0, false
 	}
+	if (a.Kind == ProjectedScalarFloat64 && math.IsNaN(a.Float64)) ||
+		(b.Kind == ProjectedScalarFloat64 && math.IsNaN(b.Float64)) {
+		return 0, false
+	}
 	if a.Kind == b.Kind {
 		switch a.Kind {
 		case ProjectedScalarBool:
@@ -468,7 +472,25 @@ func compareSortScalars(a, b ProjectedScalar, spec SortSpec) int {
 		return 1
 	}
 	var cmp int
-	if c, ok := compareComparableScalars(a, b); ok {
+	aNaN := a.Kind == ProjectedScalarFloat64 && math.IsNaN(a.Float64)
+	bNaN := b.Kind == ProjectedScalarFloat64 && math.IsNaN(b.Float64)
+	if aNaN || bNaN {
+		if aNaN && bNaN {
+			cmp = 0
+		} else if aNaN {
+			if rb := scalarSortRank(b.Kind); rb < 2 {
+				cmp = 1
+			} else {
+				cmp = -1 // NaN < finite/inf numbers and higher-ranked types
+			}
+		} else {
+			if ra := scalarSortRank(a.Kind); ra < 2 {
+				cmp = -1
+			} else {
+				cmp = 1 // finite/inf numbers and higher-ranked types > NaN
+			}
+		}
+	} else if c, ok := compareComparableScalars(a, b); ok {
 		cmp = c
 	} else {
 		ra, rb := scalarSortRank(a.Kind), scalarSortRank(b.Kind)
@@ -623,9 +645,10 @@ func (h *topKHeap) sortedEntries() []topKEntry {
 // --- Route 1 eligibility: index_order_early_stop ---
 
 type indexOrderPlan struct {
-	idx     IndexDefinition
-	ranges  []rawKeyRange
-	reverse bool
+	idx             IndexDefinition
+	ranges          []rawKeyRange
+	reverse         bool
+	requireFullTopK bool
 }
 
 func matchIndexOrderEarlyStop(meta CollectionMeta, req LateMaterializedQueryRequest) (indexOrderPlan, bool) {
@@ -646,6 +669,16 @@ func matchIndexOrderEarlyStop(meta CollectionMeta, req LateMaterializedQueryRequ
 		if pred != nil && idx.Name != pred.IndexName {
 			continue
 		}
+		// Never use a multikey index for index-order early stop (one doc can
+		// emit multiple keys at different sort positions).
+		if idx.MultiKey {
+			continue
+		}
+		// Never use a partial index unless the query explicitly selected it via IndexPredicates.
+		if idx.PartialFilter != nil && pred == nil {
+			continue
+		}
+
 		// Single-field index match.
 		if len(idx.Components) == 0 && idx.Field != "" {
 			if len(req.OrderBy) != 1 || req.OrderBy[0].Field != idx.Field {
@@ -654,9 +687,15 @@ func matchIndexOrderEarlyStop(meta CollectionMeta, req LateMaterializedQueryRequ
 			if pred != nil && len(pred.Prefix) > 0 {
 				continue
 			}
+			spec := req.OrderBy[0]
+			// In BSONOrderedV2, null sorts BEFORE bool/number/string, so an
+			// ascending scan puts null first rather than last.
+			if idx.ValueType == IndexValueBSONOrderedV2 && !spec.Desc && spec.NullsLast {
+				continue
+			}
 			// Secondary indexes omit missing values; early stop is exact when
 			// NullsLast is true OR when a range/eq predicate already excludes nulls/missing.
-			if !req.OrderBy[0].NullsLast && pred == nil {
+			if !spec.NullsLast && pred == nil {
 				continue
 			}
 			var ranges []rawKeyRange
@@ -670,9 +709,10 @@ func matchIndexOrderEarlyStop(meta CollectionMeta, req LateMaterializedQueryRequ
 				ranges = []rawKeyRange{{start: nil, end: nil}}
 			}
 			return indexOrderPlan{
-				idx:     idx,
-				ranges:  ranges,
-				reverse: req.OrderBy[0].Desc,
+				idx:             idx,
+				ranges:          ranges,
+				reverse:         spec.Desc,
+				requireFullTopK: pred == nil && spec.NullsLast,
 			}, true
 		}
 
@@ -691,6 +731,7 @@ func matchIndexOrderEarlyStop(meta CollectionMeta, req LateMaterializedQueryRequ
 			matchedForward := true
 			matchedReverse := true
 			nullsOK := true
+			anyNullsLast := false
 			for k, spec := range req.OrderBy {
 				f := idx.Components[prefixLen+k]
 				if f.Field != spec.Field {
@@ -698,7 +739,18 @@ func matchIndexOrderEarlyStop(meta CollectionMeta, req LateMaterializedQueryRequ
 					matchedReverse = false
 					break
 				}
-				if !spec.NullsLast && (pred == nil || k > 0) {
+				if spec.NullsLast {
+					anyNullsLast = true
+				}
+				// In BSONOrderedV2, null sorts before bool/number/string, so
+				// ascending order puts null first, violating NullsLast.
+				if !spec.Desc && spec.NullsLast {
+					nullsOK = false
+				}
+				// Only k == 0 with a Range predicate is constrained by pred;
+				// for Eq, prefixLen already advanced past the constrained component.
+				predConstrainsComponent := pred != nil && pred.Op == IndexedPredicateRange && k == 0
+				if !spec.NullsLast && !predConstrainsComponent {
 					nullsOK = false
 				}
 				if (f.Direction == IndexDirectionDescending) != spec.Desc {
@@ -722,9 +774,10 @@ func matchIndexOrderEarlyStop(meta CollectionMeta, req LateMaterializedQueryRequ
 				ranges = []rawKeyRange{{start: nil, end: nil}}
 			}
 			return indexOrderPlan{
-				idx:     idx,
-				ranges:  ranges,
-				reverse: matchedReverse && !matchedForward,
+				idx:             idx,
+				ranges:          ranges,
+				reverse:         matchedReverse && !matchedForward,
+				requireFullTopK: pred == nil && anyNullsLast,
 			}, true
 		}
 	}
@@ -752,6 +805,9 @@ func (c *Collection) QueryLateMaterialized(ctx context.Context, req LateMaterial
 	}
 	if req.Limit < 0 {
 		return LateMaterializedQueryResult{}, errors.New("collections: QueryLateMaterialized limit cannot be negative")
+	}
+	if req.Limit > 0 && req.Offset > math.MaxInt-req.Limit {
+		return LateMaterializedQueryResult{}, errors.New("collections: QueryLateMaterialized offset + limit overflows int")
 	}
 	for _, spec := range req.OrderBy {
 		if strings.TrimSpace(spec.Field) == "" {
@@ -807,7 +863,6 @@ func (c *Collection) QueryLateMaterialized(ctx context.Context, req LateMaterial
 // mutating r.domain, avoiding deadlocks when invoked from callbacks running
 // under r.mu (such as index scans or single-worker borrowed scans).
 func newUnlockedNativeTemplateResolver(r *NativeJSONRead) templateV1Resolver {
-	var scratch nativeDomainReadScratch
 	snap := r.capture.Snapshot()
 	readLeaf := nativeParReadLeafFunc(r.capture, snap)
 	physicalVal, _ := r.capture.(backenddb.NativePhysicalValueReader)
@@ -826,6 +881,7 @@ func newUnlockedNativeTemplateResolver(r *NativeJSONRead) templateV1Resolver {
 			}
 			entry, resolved, err := domRead.memoryEntry(key)
 			if !resolved {
+				var scratch nativeDomainReadScratch
 				entry, err = domRead.baseEntry(key, &scratch, readLeaf)
 			}
 			if err != nil {
@@ -894,11 +950,15 @@ func (c *Collection) queryNativeLateMaterialized(
 	// Route 1: index_order_early_stop
 	if plan, ok := matchIndexOrderEarlyStop(r.meta, req); ok {
 		res.Stats.Route = LateMaterializationRouteIndexOrderEarlyStop
-		winners, err := c.runNativeIndexOrderEarlyStop(ctx, r, plan, req, compiledFilter, scanProjector, len(scanFields), orderSlots, topKLimit, &res.Stats)
+		winners, complete, err := c.runNativeIndexOrderEarlyStop(ctx, r, plan, req, compiledFilter, scanProjector, len(scanFields), orderSlots, topKLimit, &res.Stats)
 		if err != nil {
 			return res, err
 		}
-		return c.materializeNativeWinners(ctx, r, format, req, winners, res.Stats)
+		if complete {
+			return c.materializeNativeWinners(ctx, r, format, req, winners, res.Stats)
+		}
+		// Unindexed null/missing rows may trail at the end; fall back to full parallel scan.
+		res.Stats = LateMaterializationStats{}
 	}
 
 	// Route 2: indexed_late_topn
@@ -931,11 +991,11 @@ func (c *Collection) runNativeIndexOrderEarlyStop(
 	orderSlots []int,
 	topKLimit int,
 	stats *LateMaterializationStats,
-) ([][]byte, error) {
+) ([][]byte, bool, error) {
 	r.mu.Lock()
 	if r.capture == nil || r.failure != nil || r.closing || r.visits == ^uint32(0) {
 		r.mu.Unlock()
-		return nil, backenddb.ErrClosed
+		return nil, false, backenddb.ErrClosed
 	}
 	r.visits++
 	locked := true
@@ -950,15 +1010,15 @@ func (c *Collection) runNativeIndexOrderEarlyStop(
 
 	primDomain, ok := r.collection.domains.Get("primary")
 	if !ok {
-		return nil, nil
+		return nil, true, nil
 	}
 	primRead, err := newNativeDomainRead(primDomain, r.capture.Snapshot())
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	scratch, err := r.physicalScratch()
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	physicalVal, _ := r.capture.(backenddb.NativePhysicalValueReader)
 
@@ -1068,16 +1128,19 @@ func (c *Collection) runNativeIndexOrderEarlyStop(
 			return true, nil
 		})
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 	}
 
+	if plan.requireFullTopK && len(collected) < topKLimit {
+		return nil, false, nil
+	}
 	if plan.reverse && len(collected) > 1 {
 		sort.Slice(collected, func(i, j int) bool {
 			return compareTopKKeysAndID(collected[i].keys, collected[i].docID, collected[j].keys, collected[j].docID, req.OrderBy) < 0
 		})
 	}
-	return sliceWinnerIDs(collected, req.Offset, req.Limit), nil
+	return sliceWinnerIDs(collected, req.Offset, req.Limit), true, nil
 }
 
 func (c *Collection) runNativeIndexedLateTopN(
@@ -1441,12 +1504,19 @@ func (c *Collection) queryLegacyLateMaterialized(
 	}
 
 	var winnerIDs [][]byte
+	route1Complete := false
 	if plan, ok := matchIndexOrderEarlyStop(catalog.meta, req); ok {
 		res.Stats.Route = LateMaterializationRouteIndexOrderEarlyStop
-		winnerIDs, err = c.runLegacyIndexOrderEarlyStop(ctx, snap, catalog, plan, req, compiledFilter, scanProjector, len(scanFields), orderSlots, topKLimit, &res.Stats)
+		winnerIDs, route1Complete, err = c.runLegacyIndexOrderEarlyStop(ctx, snap, catalog, plan, req, compiledFilter, scanProjector, len(scanFields), orderSlots, topKLimit, &res.Stats)
 		if err != nil {
 			return res, err
 		}
+		if !route1Complete {
+			res.Stats = LateMaterializationStats{}
+		}
+	}
+	if route1Complete {
+		// winners already populated by Route 1
 	} else if len(req.IndexPredicates) > 0 {
 		res.Stats.Route = LateMaterializationRouteIndexedLateTopN
 		winnerIDs, err = c.runLegacyIndexedLateTopN(ctx, snap, catalog, req, combinator, compiledFilter, scanProjector, len(scanFields), orderSlots, topKLimit, &res.Stats)
@@ -1508,7 +1578,7 @@ func (c *Collection) runLegacyIndexOrderEarlyStop(
 	orderSlots []int,
 	topKLimit int,
 	stats *LateMaterializationStats,
-) ([][]byte, error) {
+) ([][]byte, bool, error) {
 	primRootName := collectionPrimaryRootName(catalog.meta.Name)
 	seen := make(map[string]struct{}, topKLimit)
 	var collected []topKEntry
@@ -1520,6 +1590,7 @@ func (c *Collection) runLegacyIndexOrderEarlyStop(
 	}
 	var boundaryKeys []ProjectedScalar
 	haveBoundary := false
+	var valBuf []byte
 
 	for _, rng := range plan.ranges {
 		err := visitLegacySecondaryIndexRangeWithSnapshotLocked(ctx, snap, catalog, c.writeDomain, plan.idx.Name, rng.start, rng.end, plan.reverse, func(key []byte) (bool, error) {
@@ -1547,10 +1618,11 @@ func (c *Collection) runLegacyIndexOrderEarlyStop(
 				}
 				var rawDoc []byte
 				if entry.Flags&node.FlagPointer != 0 {
-					rawDoc, err = c.db.ReadValueLogRecordAppend(entry.ValuePtr, nil)
+					valBuf, err = c.db.ReadValueLogRecordAppend(entry.ValuePtr, valBuf[:0])
 					if err != nil {
 						return false, err
 					}
+					rawDoc = valBuf
 					stats.PointerSortedReads++
 				} else {
 					rawDoc = entry.Value
@@ -1609,16 +1681,19 @@ func (c *Collection) runLegacyIndexOrderEarlyStop(
 			return true, nil
 		})
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 	}
 
+	if plan.requireFullTopK && len(collected) < topKLimit {
+		return nil, false, nil
+	}
 	if plan.reverse && len(collected) > 1 {
 		sort.Slice(collected, func(i, j int) bool {
 			return compareTopKKeysAndID(collected[i].keys, collected[i].docID, collected[j].keys, collected[j].docID, req.OrderBy) < 0
 		})
 	}
-	return sliceWinnerIDs(collected, req.Offset, req.Limit), nil
+	return sliceWinnerIDs(collected, req.Offset, req.Limit), true, nil
 }
 
 func (c *Collection) runLegacyIndexedLateTopN(

@@ -593,6 +593,28 @@ func appendEncodedScalarPatchValue(dst []byte, v TemplateV1PatchValue, numBuf *[
 	}
 }
 
+func exactInt64EqualsFloat64(i int64, f float64) bool {
+	if math.IsNaN(f) || f < -9223372036854775808.0 || f >= 9223372036854775808.0 {
+		return false
+	}
+	if math.Trunc(f) != f {
+		return false
+	}
+	return int64(f) == i
+}
+
+func isIntegerJSONNumberBytes(b []byte) bool {
+	if len(b) == 0 {
+		return false
+	}
+	for _, c := range b {
+		if c == '.' || c == 'e' || c == 'E' {
+			return false
+		}
+	}
+	return true
+}
+
 func slotNumericEqual(slotRaw []byte, v TemplateV1PatchValue) bool {
 	if len(slotRaw) == 0 {
 		return false
@@ -607,7 +629,14 @@ func slotNumericEqual(slotRaw []byte, v TemplateV1PatchValue) bool {
 		if err != nil || pos+int(n) != len(slotRaw) {
 			return false
 		}
-		f, err := parseFloat64Bytes(slotRaw[pos : pos+int(n)])
+		numBytes := slotRaw[pos : pos+int(n)]
+		if curI, ok := parseInt64Bytes(numBytes); ok {
+			return exactInt64EqualsFloat64(curI, v.Float64)
+		}
+		if isIntegerJSONNumberBytes(numBytes) {
+			return false
+		}
+		f, err := parseFloat64Bytes(numBytes)
 		if err != nil {
 			return false
 		}
@@ -619,9 +648,16 @@ func slotNumericEqual(slotRaw []byte, v TemplateV1PatchValue) bool {
 		curF := math.Float64frombits(binary.BigEndian.Uint64(slotRaw[1:9]))
 		switch v.Kind {
 		case TemplateV1PatchValueInt64:
-			return curF == float64(v.Int64) && int64(curF) == v.Int64
+			return exactInt64EqualsFloat64(v.Int64, curF)
 		case TemplateV1PatchValueJSONNumber:
-			f, err := strconv.ParseFloat(v.Str, 64)
+			trimmed := bytes.TrimSpace(unsafe.Slice(unsafe.StringData(v.Str), len(v.Str)))
+			if vI, ok := parseInt64Bytes(trimmed); ok {
+				return exactInt64EqualsFloat64(vI, curF)
+			}
+			if isIntegerJSONNumberBytes(trimmed) {
+				return false
+			}
+			f, err := parseFloat64Bytes(trimmed)
 			if err != nil {
 				return false
 			}
@@ -660,10 +696,13 @@ func appendIncSlotValue(dst []byte, existing []byte, delta TemplateV1PatchValue,
 				dst = appendTemplateV1Uvarint(dst, uint64(len(nb)))
 				return append(dst, nb...), true, nil
 			}
-			// Existing JSON number is not an exact int64 (e.g. fractional); promote to float64.
+			// Existing JSON number is not an exact int64 (e.g. fractional); validate then check zero delta.
 			curF, err := parseFloat64Bytes(numBytes)
 			if err != nil {
 				return dst, false, err
+			}
+			if delta.Int64 == 0 {
+				return dst, false, nil
 			}
 			nextF := curF + float64(delta.Int64)
 			if math.IsNaN(nextF) || math.IsInf(nextF, 0) {
@@ -675,6 +714,14 @@ func appendIncSlotValue(dst []byte, existing []byte, delta TemplateV1PatchValue,
 			return append(dst, buf[:]...), true, nil
 		}
 		// delta is Float64
+		if delta.Float64 == 0 {
+			if _, ok := parseInt64Bytes(numBytes); !ok {
+				if _, err := parseFloat64Bytes(numBytes); err != nil {
+					return dst, false, err
+				}
+			}
+			return dst, false, nil
+		}
 		curF, err := parseFloat64Bytes(numBytes)
 		if err != nil {
 			return dst, false, err
@@ -1740,7 +1787,69 @@ func (c *Collection) UpdateTemplateV1PatchBatch(items []TemplateV1PatchBatchItem
 	return c.legacyUpdateTemplateV1PatchBatch(items)
 }
 
-func (c *Collection) nativeUpdateTemplateV1PatchBatch(items []TemplateV1PatchBatchItem) (results []UpdateBatchResult, stats TemplateV1PatchStats, resultErr error) {
+func convertStoredTemplateV1ToHashDocument(dst []byte, stored []byte, resolver templateV1Resolver) ([]byte, error) {
+	if resolver == nil {
+		return nil, errTemplateV1MissingResolver
+	}
+	objRef, err := parseTemplateV1StoredDocument(stored)
+	if err != nil {
+		return nil, err
+	}
+	tpl, err := resolver.lookupTemplateV1(objRef.templateID)
+	if err != nil {
+		return nil, err
+	}
+	dst = append(dst, templateV1InsertDocumentMagic...)
+	dst = append(dst, tpl.hash[:]...)
+	if objRef.slotted {
+		table, fieldValues, err := td1sSplitSlottedBody(objRef.values, objRef.wide, len(tpl.fields))
+		if err != nil {
+			return nil, err
+		}
+		for i := range tpl.fields {
+			s, e, err := td1sSlotRange(table, fieldValues, objRef.wide, len(tpl.fields), i)
+			if err != nil {
+				return nil, err
+			}
+			slotPos := 0
+			dst, err = appendStoredValueAsHashValue(dst, fieldValues[s:e], &slotPos, resolver)
+			if err != nil {
+				return nil, err
+			}
+		}
+		return dst, nil
+	}
+	pos := 0
+	for range tpl.fields {
+		dst, err = appendStoredValueAsHashValue(dst, objRef.values, &pos, resolver)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if pos != len(objRef.values) {
+		return nil, errors.New("collections: trailing template-v1 stored document bytes")
+	}
+	return dst, nil
+}
+
+func wrapTemplateV1IngestEnvelope(records []templateV1Record, hashDoc []byte) []byte {
+	sorted := make([]templateV1Record, len(records))
+	copy(sorted, records)
+	sort.Slice(sorted, func(i, j int) bool {
+		return bytes.Compare(sorted[i].hash[:], sorted[j].hash[:]) < 0
+	})
+	out := make([]byte, 0, len(hashDoc)+len(sorted)*64)
+	out = append(out, templateV1InputMagic...)
+	out = appendTemplateV1Uvarint(out, uint64(len(sorted)))
+	for _, rec := range sorted {
+		out = append(out, rec.hash[:]...)
+		out = appendTemplateV1Uvarint(out, uint64(len(rec.raw)))
+		out = append(out, rec.raw...)
+	}
+	return append(out, hashDoc...)
+}
+
+func (c *Collection) nativeUpdateTemplateV1PatchBatch(items []TemplateV1PatchBatchItem) ([]UpdateBatchResult, TemplateV1PatchStats, error) {
 	if c.manager.isClosing() {
 		return nil, TemplateV1PatchStats{}, backenddb.ErrClosed
 	}
@@ -1756,15 +1865,31 @@ func (c *Collection) nativeUpdateTemplateV1PatchBatch(items []TemplateV1PatchBat
 		}
 	}
 
+	results, stats, committed, err := c.nativeUpdateTemplateV1PatchBatchCommit(items)
+	if err != nil {
+		return nil, TemplateV1PatchStats{}, c.invalidateVectorIndexCoverageOnAcceptedMutation(err)
+	}
+	if committed && c.db != nil {
+		rawItems := make([]UpdateBatchItem, len(items))
+		for i := range items {
+			rawItems[i].DocumentID = items[i].DocumentID
+		}
+		err = commitAmbiguousError("UpdateTemplateV1PatchBatch vector index maintenance", c.notifyVectorIndexesUpdateBatch(rawItems, results))
+		return results, stats, c.invalidateVectorIndexCoverageOnAcceptedMutation(err)
+	}
+	return results, stats, nil
+}
+
+func (c *Collection) nativeUpdateTemplateV1PatchBatchCommit(items []TemplateV1PatchBatchItem) (results []UpdateBatchResult, stats TemplateV1PatchStats, committed bool, resultErr error) {
 	lockVector, _, err := c.prepareNativeProducerMutationLock()
 	if err != nil {
-		return nil, TemplateV1PatchStats{}, err
+		return nil, TemplateV1PatchStats{}, false, err
 	}
 	defer lockVector.unlock()
 
 	tx, err := c.nativeJSON.beginPreparedPooled(c.name)
 	if err != nil {
-		return nil, TemplateV1PatchStats{}, err
+		return nil, TemplateV1PatchStats{}, false, err
 	}
 	defer func() {
 		resultErr = errors.Join(resultErr, tx.releasePooled())
@@ -1772,14 +1897,15 @@ func (c *Collection) nativeUpdateTemplateV1PatchBatch(items []TemplateV1PatchBat
 
 	results, stats, err = tx.updateTemplateV1PatchBatchInto(c.name, items)
 	if err != nil {
-		return nil, TemplateV1PatchStats{}, err
+		return nil, TemplateV1PatchStats{}, false, err
 	}
 	if len(tx.members) != 0 {
 		if err = tx.commitNativePlanWithJournal(false, nil, false, nil, nil, nil, nil, nil); err != nil {
-			return nil, TemplateV1PatchStats{}, err
+			return nil, TemplateV1PatchStats{}, false, err
 		}
+		committed = true
 	}
-	return results, stats, nil
+	return results, stats, committed, nil
 }
 
 func (t *NativeJSONTxn) updateTemplateV1PatchBatchInto(name string, items []TemplateV1PatchBatchItem) (result []UpdateBatchResult, stats TemplateV1PatchStats, resultErr error) {
@@ -1855,11 +1981,14 @@ func (t *NativeJSONTxn) updateTemplateV1PatchBatchInto(name string, items []Temp
 
 	var scratch TemplateV1PatchScratch
 	var patchDst []byte
-	hasStoredTD1D := false
-	hasNewTemplate := false
-	// Track live in-batch document bytes and WAL docs index when the same docID appears multiple times.
+	// Track live in-batch document bytes, WAL docs index, and every new TD1T
+	// record introduced anywhere in this batch so Command-WAL replay never
+	// loses template definitions when a docID is patched multiple times or when
+	// another doc in the same batch reuses a newly introduced template.
 	var liveByID map[string][]byte
 	var docIdxByID map[string]int
+	var batchNewTemplates []templateV1Record
+	var batchNewTemplateHashes map[[32]byte]struct{}
 
 	for i := range items {
 		item := items[i]
@@ -1895,6 +2024,24 @@ func (t *NativeJSONTxn) updateTemplateV1PatchBatchInto(name string, items []Temp
 		ownedDoc := bytes.Clone(patched)
 		result[i].Modified = true
 
+		if !hasTemplateV1Magic(ownedDoc, templateV1StoredMagic) {
+			parsed, parseErr := parseTemplateV1InsertEnvelope(ownedDoc)
+			if parseErr != nil {
+				return nil, TemplateV1PatchStats{}, updateBatchItemError(i, parseErr)
+			}
+			if len(parsed.records) > 0 {
+				if batchNewTemplateHashes == nil {
+					batchNewTemplateHashes = make(map[[32]byte]struct{}, len(parsed.records))
+				}
+				for _, rec := range parsed.records {
+					if _, seen := batchNewTemplateHashes[rec.hash]; !seen {
+						batchNewTemplateHashes[rec.hash] = struct{}{}
+						batchNewTemplates = append(batchNewTemplates, rec)
+					}
+				}
+			}
+		}
+
 		// If this docID might be patched again later in the same batch, keep its
 		// latest TD1D representation available and deduplicate WAL payload by ID.
 		if len(items) > 1 {
@@ -1926,28 +2073,42 @@ func (t *NativeJSONTxn) updateTemplateV1PatchBatchInto(name string, items []Temp
 		docs = append(docs, commitlog.CollectionDocument{ID: row.id, Document: ownedDoc})
 		changedIndices = append(changedIndices, i)
 	}
-	for i := range docs {
-		if hasTemplateV1Magic(docs[i].Document, templateV1StoredMagic) {
-			hasStoredTD1D = true
-		} else {
-			hasNewTemplate = true
-		}
-	}
 
 	if len(docs) == 0 {
 		return result, stats, nil
 	}
 
-	// Allow stored TD1D ONLY when stored TD1D docs are present (all of which
-	// reference already-persisted template IDs). Pure NewTemplatePrepared batches
-	// keep g.allowStored = false and pass canonical TD1I+TD1H envelopes into WAL.
-	prevAllowStored := g.allowStored
-	g.allowStored = hasStoredTD1D && !hasNewTemplate
-	if hasStoredTD1D && hasNewTemplate {
-		// Mixed batch: TD1D rows reference only persisted template IDs while
-		// NewTemplatePrepared rows carry canonical TD1I+TD1H envelopes.
-		g.allowStored = true
+	// If any new templates were introduced during a multi-item batch, emit all
+	// batch-new TD1T records on docs[0] and encode every WAL doc in canonical
+	// TD1H hash form so uncheckpointed Command-WAL replay is 100% self-contained
+	// and independent of template ID numbering.
+	if len(batchNewTemplates) > 0 && len(items) > 1 {
+		for i := range docs {
+			var hashDoc []byte
+			if hasTemplateV1Magic(docs[i].Document, templateV1StoredMagic) {
+				hashDoc, err = convertStoredTemplateV1ToHashDocument(nil, docs[i].Document, planner.options.templateResolver)
+				if err != nil {
+					return nil, TemplateV1PatchStats{}, updateBatchItemError(changedIndices[i], err)
+				}
+			} else {
+				parsed, parseErr := parseTemplateV1InsertEnvelope(docs[i].Document)
+				if parseErr != nil {
+					return nil, TemplateV1PatchStats{}, updateBatchItemError(changedIndices[i], parseErr)
+				}
+				hashDoc = docs[i].Document[parsed.hashDocumentOffset:]
+			}
+			if i == 0 {
+				docs[i].Document = wrapTemplateV1IngestEnvelope(batchNewTemplates, hashDoc)
+			} else {
+				docs[i].Document = hashDoc
+			}
+		}
 	}
+
+	// Allow stored TD1D ONLY when no new templates were created in this batch.
+	// Batches introducing new templates pass canonical TD1I+TD1H (and TD1H) into WAL.
+	prevAllowStored := g.allowStored
+	g.allowStored = len(batchNewTemplates) == 0
 	defer func() { g.allowStored = prevAllowStored }()
 
 	inputs := make([][]byte, len(docs))
@@ -2073,10 +2234,13 @@ func (c *Collection) legacyUpdateTemplateV1PatchBatch(items []TemplateV1PatchBat
 				DocumentID: grp.id,
 				Update: func(current []byte) ([]byte, bool, error) {
 					cur := current
+					curResolver := opts.templateResolver
 					anyChanged := false
+					var groupNewTemplates []templateV1Record
+					var groupNewHashes map[[32]byte]struct{}
 					for _, itemIdx := range grp.itemIndices {
 						results[itemIdx].Matched = true
-						patched, changed, itemStats, err := PatchTemplateV1StoredDocumentInto(nil, cur, items[itemIdx].Patches, opts.templateResolver, &scratch)
+						patched, changed, itemStats, err := PatchTemplateV1StoredDocumentInto(nil, cur, items[itemIdx].Patches, curResolver, &scratch)
 						if err != nil {
 							return nil, false, err
 						}
@@ -2084,8 +2248,39 @@ func (c *Collection) legacyUpdateTemplateV1PatchBatch(items []TemplateV1PatchBat
 						if changed {
 							results[itemIdx].Modified = true
 							anyChanged = true
-							cur = patched
+							if hasTemplateV1Magic(patched, templateV1StoredMagic) {
+								cur = patched
+							} else {
+								parsed, parseErr := parseTemplateV1InsertEnvelope(patched)
+								if parseErr != nil {
+									return nil, false, parseErr
+								}
+								if len(parsed.records) > 0 {
+									if groupNewHashes == nil {
+										groupNewHashes = make(map[[32]byte]struct{}, len(parsed.records))
+									}
+									for _, rec := range parsed.records {
+										if _, seen := groupNewHashes[rec.hash]; !seen {
+											groupNewHashes[rec.hash] = struct{}{}
+											groupNewTemplates = append(groupNewTemplates, rec)
+										}
+									}
+								}
+								norm, _, _, nextResolver, prepErr := prepareTemplateV1InsertDocuments([][]byte{patched}, curResolver, false, false)
+								if prepErr != nil {
+									return nil, false, prepErr
+								}
+								cur = norm[0]
+								curResolver = nextResolver
+							}
 						}
+					}
+					if anyChanged && len(groupNewTemplates) > 0 {
+						hashDoc, convErr := convertStoredTemplateV1ToHashDocument(nil, cur, curResolver)
+						if convErr != nil {
+							return nil, false, convErr
+						}
+						return wrapTemplateV1IngestEnvelope(groupNewTemplates, hashDoc), true, nil
 					}
 					return cur, anyChanged, nil
 				},
