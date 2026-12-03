@@ -30,6 +30,9 @@ type CompiledSelect struct {
 	Plan         *query.CompiledPlan
 	Explain      bool
 	LimitZero    bool
+	PostDistinct bool
+	PostLimit    int
+	PostOffset   int
 	Columns      []string
 	JoinExtracts []joinFieldExtract
 	AsTextCols   []bool
@@ -111,6 +114,9 @@ func CompileSelect(
 		Plan:         cp,
 		Explain:      stmt.Explain,
 		LimitZero:    c.limitZero,
+		PostDistinct: c.postDistinct,
+		PostLimit:    c.postLimit,
+		PostOffset:   c.postOffset,
 		Columns:      c.outColumns,
 		JoinExtracts: c.joinExtracts,
 		AsTextCols:   c.asTextCols,
@@ -142,6 +148,9 @@ type selectCompiler struct {
 	aggIndex map[string]string // canonical key -> synthetic agg column name
 
 	limitZero            bool
+	postDistinct         bool
+	postLimit            int
+	postOffset           int
 	joinNeedsFullObj     bool
 	joinFieldsNeeded     []string
 	joinFieldsSeen       map[string]struct{}
@@ -184,12 +193,11 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 	// UNNEST.
 	if c.stmt.Unnest != nil {
 		if c.stmt.Join != nil {
-			first := c.stmt.Unnest.Path
-			if dot := strings.IndexByte(first, '.'); dot >= 0 {
-				first = first[:dot]
-			}
-			if c.isForeignPrefix(first) {
-				return plan, fmt.Errorf("%w: UNNEST on joined table %q is not supported", ErrUnsupportedSQL, first)
+			if dot := strings.IndexByte(c.stmt.Unnest.Path, '.'); dot >= 0 {
+				first := c.stmt.Unnest.Path[:dot]
+				if c.isForeignPrefix(first) {
+					return plan, fmt.Errorf("%w: UNNEST on joined table %q is not supported", ErrUnsupportedSQL, first)
+				}
 			}
 		}
 		plan.Unnest = &query.UnnestSpec{
@@ -298,7 +306,7 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 				Expr: qe,
 			})
 			groupKeyNames[c.canonicalKey(ge)] = keyName
-			if origExpr != ge {
+			if _, isIdent := origExpr.(*IdentExpr); isIdent && origExpr != ge {
 				groupKeyNames[c.canonicalKey(origExpr)] = keyName
 			}
 		}
@@ -366,7 +374,7 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 					Field:        fField,
 				})
 				if item.Alias != "" {
-					c.aliasToExpr[item.Alias] = jExpr
+					c.registerSelectAlias(item.Alias, jExpr, false)
 				}
 				continue
 			}
@@ -415,20 +423,7 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 			})
 		}
 		if item.Alias != "" {
-			if _, exists := c.aliasToExpr[item.Alias]; exists {
-				if c.ambiguousSelectAlias == nil {
-					c.ambiguousSelectAlias = make(map[string]bool)
-				}
-				c.ambiguousSelectAlias[item.Alias] = true
-			} else {
-				c.aliasToExpr[item.Alias] = orderExpr
-			}
-			if isVecDist {
-				if c.aliasIsVecDist == nil {
-					c.aliasIsVecDist = make(map[string]bool)
-				}
-				c.aliasIsVecDist[item.Alias] = true
-			}
+			c.registerSelectAlias(item.Alias, orderExpr, isVecDist)
 		}
 	}
 
@@ -492,6 +487,9 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 		}
 		if qe == nil {
 			if id, ok := ob.Expr.(*IdentExpr); ok && len(id.Parts) == 1 {
+				if c.ambiguousSelectAlias[id.Parts[0]] {
+					return plan, fmt.Errorf("%w: ORDER BY alias %q is ambiguous", ErrSyntax, id.Parts[0])
+				}
 				if aliased, found := c.aliasToExpr[id.Parts[0]]; found {
 					qe = aliased
 					refsVecDist = c.aliasIsVecDist[id.Parts[0]]
@@ -536,6 +534,14 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 		plan.GroupBy.Aggs = c.aggs
 	}
 	plan.PostProject = postProject
+	if plan.Distinct && len(c.asTextCols) > 0 {
+		c.postDistinct = true
+		c.postLimit = plan.Limit
+		c.postOffset = plan.Offset
+		plan.Distinct = false
+		plan.Limit = 0
+		plan.Offset = 0
+	}
 
 	// Reject aggregates, DISTINCT, and incompatible ORDER BY combined with TopK-ranked
 	// search so results are never silently truncated before deduplication or re-sorting.
@@ -900,7 +906,7 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 			}
 			if out == nil {
 				base := id.Path()
-				if base == "_doc" || base == "doc" || base == c.primaryAlias || base == c.primaryTable {
+				if base == "_doc" || base == "doc" || base == c.primaryAlias || (base == c.primaryTable && !c.isForeignPrefix(base)) {
 					out = query.Field(strings.Join(n.Path, "."))
 				} else {
 					base = c.stripPrimaryPrefix(base)
@@ -1075,7 +1081,7 @@ func (c *selectCompiler) lowerFunc(fn *FuncExpr, inPostGroup bool, groupKeyNames
 						return query.Call("COALESCE", query.Field(keyName+"."+path), query.Call("JSON_EXTRACT", a0, a1)), nil
 					}
 				}
-				if base == "_doc" || base == "doc" || base == c.primaryAlias || base == c.primaryTable {
+				if base == "_doc" || base == "doc" || base == c.primaryAlias || (base == c.primaryTable && !c.isForeignPrefix(base)) {
 					return query.Field(path), nil
 				}
 				base = c.stripPrimaryPrefix(base)
@@ -1736,4 +1742,24 @@ func filterFullyPushed(e *query.Expr, pushedPredicates []string) bool {
 		}
 	}
 	return true
+}
+
+func (c *selectCompiler) registerSelectAlias(alias string, expr *query.Expr, isVecDist bool) {
+	if alias == "" {
+		return
+	}
+	if _, exists := c.aliasToExpr[alias]; exists {
+		if c.ambiguousSelectAlias == nil {
+			c.ambiguousSelectAlias = make(map[string]bool)
+		}
+		c.ambiguousSelectAlias[alias] = true
+		return
+	}
+	c.aliasToExpr[alias] = expr
+	if isVecDist {
+		if c.aliasIsVecDist == nil {
+			c.aliasIsVecDist = make(map[string]bool)
+		}
+		c.aliasIsVecDist[alias] = true
+	}
 }

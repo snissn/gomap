@@ -43,6 +43,12 @@ type queryRows struct {
 	pos          int
 	joinExtracts []joinFieldExtract
 	asTextCols   []bool
+	postDistinct bool
+	postLimit    int
+	postOffset   int
+	seenDistinct map[string]struct{}
+	postSkipped  int
+	postEmitted  int
 	docColIdx    int
 	docFormat    collections.DocumentFormat
 	col          *collections.Collection
@@ -59,11 +65,19 @@ func newQueryRows(cs *CompiledSelect, res *query.QueryResult) *queryRows {
 	if res != nil {
 		rows = res.Rows
 	}
+	var seen map[string]struct{}
+	if cs.PostDistinct {
+		seen = make(map[string]struct{}, len(rows))
+	}
 	return &queryRows{
 		cols:         cols,
 		rows:         rows,
 		joinExtracts: cs.JoinExtracts,
 		asTextCols:   cs.AsTextCols,
+		postDistinct: cs.PostDistinct,
+		postLimit:    cs.PostLimit,
+		postOffset:   cs.PostOffset,
+		seenDistinct: seen,
 		docColIdx:    cs.DocColIdx,
 		docFormat:    cs.DocFormat,
 		col:          cs.Collection,
@@ -86,6 +100,67 @@ func (r *queryRows) Close() error {
 }
 
 func (r *queryRows) Next(dest []driver.Value) error {
+	if r.postDistinct {
+		for {
+			if r.postLimit > 0 && r.postEmitted >= r.postLimit {
+				return io.EOF
+			}
+			if err := r.populateNextRow(dest); err != nil {
+				return err
+			}
+			key := formatDistinctRowKey(dest)
+			if _, dup := r.seenDistinct[key]; dup {
+				continue
+			}
+			r.seenDistinct[key] = struct{}{}
+			if r.postSkipped < r.postOffset {
+				r.postSkipped++
+				continue
+			}
+			r.postEmitted++
+			return nil
+		}
+	}
+	return r.populateNextRow(dest)
+}
+
+func formatDistinctRowKey(dest []driver.Value) string {
+	var b strings.Builder
+	for i, v := range dest {
+		if i > 0 {
+			b.WriteByte(0)
+		}
+		switch x := v.(type) {
+		case nil:
+			b.WriteString("N:")
+		case bool:
+			if x {
+				b.WriteString("B:1")
+			} else {
+				b.WriteString("B:0")
+			}
+		case int64:
+			b.WriteString("I:")
+			b.WriteString(strconv.FormatInt(x, 10))
+		case float64:
+			b.WriteString("F:")
+			b.WriteString(strconv.FormatFloat(x, 'g', -1, 64))
+		case string:
+			b.WriteString("S:")
+			b.WriteString(strconv.Itoa(len(x)))
+			b.WriteByte(':')
+			b.WriteString(x)
+		case []byte:
+			b.WriteString("Y:")
+			b.WriteString(strconv.Itoa(len(x)))
+			b.WriteByte(':')
+			b.Write(x)
+		}
+	}
+	return b.String()
+}
+
+func (r *queryRows) populateNextRow(dest []driver.Value) error {
 	if r.pos >= len(r.rows) {
 		return io.EOF
 	}

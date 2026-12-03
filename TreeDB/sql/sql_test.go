@@ -2306,12 +2306,21 @@ func TestSQLReviewFixesRound14(t *testing.T) {
 		if _, err := db.Exec(`INSERT INTO docs (_id, x) VALUES ('d1', 1), ('d2', 2)`); err != nil {
 			t.Fatalf("insert: %v", err)
 		}
-		var s int64
-		if err := db.QueryRow(`SELECT SUM(x) AS s FROM docs HAVING s > 0`).Scan(&s); err != nil {
+		rows, err := db.Query(`SELECT SUM(x) AS s FROM docs GROUP BY x HAVING s > 1`)
+		if err != nil {
 			t.Fatalf("HAVING alias query: %v", err)
 		}
-		if s != 3 {
-			t.Fatalf("got %d, want 3", s)
+		defer func() { _ = rows.Close() }()
+		var got []int64
+		for rows.Next() {
+			var s int64
+			if err := rows.Scan(&s); err != nil {
+				t.Fatalf("scan: %v", err)
+			}
+			got = append(got, s)
+		}
+		if len(got) != 1 || got[0] != 2 {
+			t.Fatalf("got %v, want [2]", got)
 		}
 	})
 }
@@ -2431,6 +2440,83 @@ func TestSQLReviewFixesRound16(t *testing.T) {
 		}
 		if len(got) != 2 || got[0] != (pair{1, 10}) || got[1] != (pair{2, 20}) {
 			t.Fatalf("got %+v, want [{1 10} {2 20}]", got)
+		}
+	})
+}
+
+func TestSQLReviewFixesRound17(t *testing.T) {
+	t.Run("GroupByOrdinalDoesNotRewriteLiterals", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "nums"}); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		db := tdbsql.OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+
+		if _, err := db.Exec(`INSERT INTO nums (_id, x) VALUES ('a', 10), ('b', 10), ('c', 20)`); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+		var x, cnt, lit int64
+		if err := db.QueryRow(`SELECT x, COUNT(*), 1 FROM nums GROUP BY 1 HAVING COUNT(*) > 1`).Scan(&x, &cnt, &lit); err != nil {
+			t.Fatalf("query: %v", err)
+		}
+		if x != 10 || cnt != 2 || lit != 1 {
+			t.Fatalf("got (%d, %d, %d), want (10, 2, 1)", x, cnt, lit)
+		}
+	})
+
+	t.Run("DistinctTextArrowDeduplicatesCrossTypeScalars", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "docs"}); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		db := tdbsql.OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+
+		if _, err := db.Exec(`INSERT INTO docs (_id, doc) VALUES ('d1', '{"x":1}'), ('d2', '{"x":"1"}'), ('d3', '{"x":2}')`); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+		rows, err := db.Query(`SELECT DISTINCT doc->>'x' FROM docs ORDER BY 1 ASC`)
+		if err != nil {
+			t.Fatalf("query distinct ->>: %v", err)
+		}
+		defer func() { _ = rows.Close() }()
+		var got []string
+		for rows.Next() {
+			var s string
+			if err := rows.Scan(&s); err != nil {
+				t.Fatalf("scan: %v", err)
+			}
+			got = append(got, s)
+		}
+		if len(got) != 2 || got[0] != "1" || got[1] != "2" {
+			t.Fatalf("got %v, want [1 2]", got)
+		}
+	})
+
+	t.Run("SelfJoinArrowAndAmbiguousOrderByAlias", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "t"}); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		db := tdbsql.OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+
+		if _, err := db.Exec(`INSERT INTO t (_id, x, y, uid) VALUES ('a', 1, 9, 'b'), ('b', 2, 0, 'a')`); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+		var ex, tx int64
+		if err := db.QueryRow(`SELECT e->'x', t->'x' FROM t e JOIN t t ON e.uid = t._id WHERE e.x = 1`).Scan(&ex, &tx); err != nil {
+			t.Fatalf("self-join arrow query: %v", err)
+		}
+		if ex != 1 || tx != 2 {
+			t.Fatalf("got (%d, %d), want (1, 2)", ex, tx)
+		}
+		if _, err := db.Query(`SELECT x AS k, y AS k FROM t ORDER BY k LIMIT 1`); !errors.Is(err, tdbsql.ErrSyntax) {
+			t.Fatalf("expected ErrSyntax for ambiguous ORDER BY alias, got %v", err)
 		}
 	})
 }
