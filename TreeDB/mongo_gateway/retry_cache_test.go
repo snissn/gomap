@@ -1,6 +1,7 @@
 package mongogateway
 
 import (
+	"bytes"
 	"errors"
 	"sync"
 	"testing"
@@ -402,5 +403,68 @@ func TestRetryWriteCacheEnforcesByteBudgetAndRejectsOversizedFindAndModify(t *te
 	}))[0]
 	if v, _ := found.Lookup("n").AsInt64OK(); v != 1 {
 		t.Fatalf("oversized retryable findAndModify mutated n to %d", v)
+	}
+}
+
+func TestRetryableUpdateUpsertRejectsOversizedReplyBeforeMutation(t *testing.T) {
+	server, err := OpenStandaloneServer(StandaloneOptions{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("OpenStandaloneServer: %v", err)
+	}
+	defer func() { _ = server.Close() }()
+
+	// A 300 KiB _id exceeds retryWriteCacheMaxReplyBytes (256 KiB). The
+	// retryable upsert must reject BEFORE inserting so a retry cannot execute
+	// the update a second time and double-increment n.
+	largeID := string(bytes.Repeat([]byte("x"), 300<<10))
+	uuid := [16]byte{0xbb, 0xcc, 0xdd, 0xee}
+	lsid := bson.D{{Key: "id", Value: bson.Binary{Subtype: 0x04, Data: uuid[:]}}}
+	cmd := bson.D{
+		{Key: "update", Value: "ups"},
+		{Key: "updates", Value: bson.A{bson.D{
+			{Key: "q", Value: bson.D{{Key: "_id", Value: largeID}}},
+			{Key: "u", Value: bson.D{{Key: "$inc", Value: bson.D{{Key: "n", Value: int64(1)}}}}},
+			{Key: "upsert", Value: true},
+		}}},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "$db", Value: "upsdb"},
+	}
+
+	first := serveCommand(t, server.Server, 1, cmd)
+	if n, ok := first.Lookup("n").Int32OK(); !ok || n != 0 {
+		t.Fatalf("oversized retryable upsert reported n=%v (want 0): %s", first.Lookup("n"), first)
+	}
+	writeErrors, ok := first.Lookup("writeErrors").ArrayOK()
+	if !ok {
+		t.Fatalf("oversized retryable upsert missing writeErrors: %s", first)
+	}
+	if vals, _ := writeErrors.Values(); len(vals) != 1 {
+		t.Fatalf("oversized retryable upsert writeErrors len=%d want 1", len(vals))
+	}
+
+	// Collection must remain empty (upsert rejected before insert).
+	batch := cursorFirstBatch(t, serveCommand(t, server.Server, 2, bson.D{
+		{Key: "find", Value: "ups"},
+		{Key: "filter", Value: bson.D{}},
+		{Key: "$db", Value: "upsdb"},
+	}))
+	if len(batch) != 0 {
+		t.Fatalf("oversized retryable upsert inserted %d documents", len(batch))
+	}
+
+	// Replaying with the same (lsid, txnNumber) must return the cached reply
+	// without inserting or mutating.
+	replay := serveCommand(t, server.Server, 3, cmd)
+	if !bytes.Equal(first, replay) {
+		t.Fatalf("retryable oversized upsert replay diverged:\nfirst:  %s\nreplay: %s", first, replay)
+	}
+	batch = cursorFirstBatch(t, serveCommand(t, server.Server, 4, bson.D{
+		{Key: "find", Value: "ups"},
+		{Key: "filter", Value: bson.D{}},
+		{Key: "$db", Value: "upsdb"},
+	}))
+	if len(batch) != 0 {
+		t.Fatalf("replayed oversized retryable upsert inserted %d documents", len(batch))
 	}
 }

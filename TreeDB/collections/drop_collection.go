@@ -41,16 +41,20 @@ func (m *CollectionManager) dropCollectionWithCommandWALIntent(name string, repl
 
 	var (
 		coord        *collectionSchemaCoordinator
-		unlockSchema = func() {}
+		schemaLocked bool
 	)
 	if replay == nil {
 		coord = collectionSchemaCoordinatorForDBCollection(m.db, name)
 		if coord != nil {
 			coord.schemaMu.Lock()
-			unlockSchema = coord.schemaMu.Unlock
+			schemaLocked = true
 		}
 	}
-	defer unlockSchema()
+	defer func() {
+		if schemaLocked {
+			coord.schemaMu.Unlock()
+		}
+	}()
 
 	// Verify the collection exists before flushing or stopping write domains so
 	// a catalog-load error or missing collection never leaves a live collection
@@ -73,9 +77,13 @@ func (m *CollectionManager) dropCollectionWithCommandWALIntent(name string, repl
 		return false, nil
 	}
 
-	// Flush and stop every write domain registered for this namespace across all
-	// CollectionManagers sharing m.db while holding schemaMu so buffered writes
-	// from sibling managers cannot resurrect documents after recreate.
+	// Flush every write domain registered for this namespace across all
+	// CollectionManagers sharing m.db while holding schemaMu so no concurrent
+	// writer can stage new buffered writes before tombstones publish. Do not
+	// stop combiners or mark domains closed until publication succeeds: a
+	// failed flush or publish must leave live domains writable, and stopping
+	// combiners must happen after schemaMu unlocks so combiner workers blocked
+	// on lockCollectionSchemaRead cannot deadlock with the drop.
 	var retiringDomains []*collectionWriteDomain
 	if replay == nil {
 		seenDomains := make(map[*collectionWriteDomain]struct{})
@@ -99,7 +107,6 @@ func (m *CollectionManager) dropCollectionWithCommandWALIntent(name string, repl
 			if err := flushCollectionWriteDomain(m.db, domain); err != nil {
 				return false, err
 			}
-			domain.stopUpdateCombiner()
 		}
 	}
 
@@ -164,7 +171,13 @@ func (m *CollectionManager) dropCollectionWithCommandWALIntent(name string, repl
 		}
 	}
 
+	// Tombstones are now published. Mark every retiring domain dropped and
+	// detach it while still holding schemaMu so any concurrent writer or queued
+	// combiner batch that subsequently acquires schemaMu.RLock fails closed
+	// with ErrClosed instead of mutating or resurrecting the namespace.
 	for _, domain := range retiringDomains {
+		domain.dropped.Store(true)
+		domain.closingWrites.Store(true)
 		if owner := domain.manager; owner != nil {
 			owner.domainMu.Lock()
 			if owner.domains != nil && owner.domains[name] == domain {
@@ -182,6 +195,17 @@ func (m *CollectionManager) dropCollectionWithCommandWALIntent(name string, repl
 			delete(m.domains, name)
 		}
 		m.domainMu.Unlock()
+	}
+
+	// Release schemaMu before draining/stopping update combiners so workers
+	// waiting on lockCollectionSchemaRead can unblock, observe dropped=true,
+	// fail closed, and exit cleanly without deadlocking.
+	if schemaLocked {
+		coord.schemaMu.Unlock()
+		schemaLocked = false
+	}
+	for _, domain := range retiringDomains {
+		domain.stopUpdateCombiner()
 	}
 
 	return true, nil

@@ -3,7 +3,11 @@ package collections
 import (
 	"context"
 	"errors"
+	"fmt"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	backenddb "github.com/snissn/gomap/TreeDB/db"
 	"github.com/snissn/gomap/TreeDB/internal/commitlog"
@@ -299,5 +303,174 @@ func TestDropCollectionRetiresDomainsAcrossManagers(t *testing.T) {
 	}
 	if len(doc) != 0 {
 		t.Fatalf("stale sibling manager Flush resurrected dropped document: %q", doc)
+	}
+}
+
+func TestDropCollectionConcurrentQueuedUpdatesDoNotDeadlockOrResurrect(t *testing.T) {
+	dir := t.TempDir()
+	db, err := backenddb.Open(backenddb.Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	mgr := NewCollectionManager(db)
+	meta := &CollectionMeta{
+		Name: "app.combiner_drop",
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatJSON,
+		},
+	}
+	if _, err := mgr.CreateCollection(meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection(meta.Name)
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	for i := 0; i < 8; i++ {
+		id := fmt.Sprintf("k%d", i)
+		if _, err := col.Insert([]byte(id), []byte(fmt.Sprintf(`{"_id":%q,"v":0}`, id))); err != nil {
+			t.Fatalf("Insert %s: %v", id, err)
+		}
+	}
+
+	var stop atomic.Bool
+	var wg sync.WaitGroup
+	for w := 0; w < 4; w++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			id := []byte(fmt.Sprintf("k%d", worker))
+			for i := 1; !stop.Load() && i <= 200; i++ {
+				_, _, err := col.Update(id, func(current []byte) ([]byte, bool, error) {
+					return []byte(fmt.Sprintf(`{"_id":"k%d","v":%d}`, worker, i)), true, nil
+				})
+				if err != nil {
+					return
+				}
+			}
+		}(w)
+	}
+
+	// Let queued updates reach the combiner before dropping.
+	time.Sleep(15 * time.Millisecond)
+
+	dropDone := make(chan error, 1)
+	go func() {
+		dropped, dropErr := mgr.DropCollection(meta.Name)
+		if dropErr != nil {
+			dropDone <- dropErr
+			return
+		}
+		if !dropped {
+			dropDone <- errors.New("expected DropCollection to return dropped=true")
+			return
+		}
+		dropDone <- nil
+	}()
+
+	select {
+	case dropErr := <-dropDone:
+		if dropErr != nil {
+			stop.Store(true)
+			wg.Wait()
+			t.Fatalf("DropCollection failed: %v", dropErr)
+		}
+	case <-time.After(10 * time.Second):
+		stop.Store(true)
+		t.Fatal("DropCollection deadlocked with concurrent queued updates")
+	}
+	stop.Store(true)
+	wg.Wait()
+
+	// Recreate and verify no pre-drop update resurrected any document.
+	if _, err := mgr.CreateCollection(meta); err != nil {
+		t.Fatalf("recreate CreateCollection: %v", err)
+	}
+	recreated, err := mgr.OpenCollection(meta.Name)
+	if err != nil {
+		t.Fatalf("recreate OpenCollection: %v", err)
+	}
+	for i := 0; i < 8; i++ {
+		doc, err := recreated.Get([]byte(fmt.Sprintf("k%d", i)))
+		if err != nil {
+			t.Fatalf("recreate Get k%d: %v", i, err)
+		}
+		if len(doc) != 0 {
+			t.Fatalf("pre-drop update resurrected k%d after recreate: %q", i, doc)
+		}
+	}
+}
+
+func TestDropCollectionFailedFlushLeavesDomainsWritable(t *testing.T) {
+	dir := t.TempDir()
+	db, err := backenddb.Open(backenddb.Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	mgrA := NewCollectionManager(db)
+	mgrB := NewCollectionManager(db)
+	meta := &CollectionMeta{
+		Name: "app.failed_drop",
+		Options: CollectionOptions{
+			DocumentFormat:        DocumentFormatJSON,
+			BufferedIndexedWrites: true,
+		},
+		Indexes: []IndexDefinition{
+			{Name: "tag_1", Field: "tag", ValueType: IndexValueString},
+		},
+	}
+	if _, err := mgrA.CreateCollection(meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	colA, err := mgrA.OpenCollection(meta.Name)
+	if err != nil {
+		t.Fatalf("mgrA OpenCollection: %v", err)
+	}
+	colB, err := mgrB.OpenCollection(meta.Name)
+	if err != nil {
+		t.Fatalf("mgrB OpenCollection: %v", err)
+	}
+	if _, err := colA.Insert([]byte("k1"), []byte(`{"_id":"k1","tag":"a"}`)); err != nil {
+		t.Fatalf("colA Insert: %v", err)
+	}
+	// Flush colA before opening/buffering on colB so both domains share a clean
+	// base root while remaining registered in the schema coordinator.
+	if err := colA.Flush(); err != nil {
+		t.Fatalf("colA Flush: %v", err)
+	}
+	if _, err := colA.Insert([]byte("k2"), []byte(`{"_id":"k2","tag":"b"}`)); err != nil {
+		t.Fatalf("colA second Insert: %v", err)
+	}
+
+	// Inject a flush failure on colB's domain so DropCollection fails partway
+	// through flushing retiring domains (after colA's domain was already flushed).
+	colB.writeDomain.indexedAsyncMu.Lock()
+	colB.writeDomain.indexedAsyncErr = errors.New("injected flush failure")
+	colB.writeDomain.indexedAsyncMu.Unlock()
+
+	dropped, err := mgrA.DropCollection(meta.Name)
+	if err == nil || dropped {
+		t.Fatalf("expected DropCollection to fail on injected flush error, got dropped=%v err=%v", dropped, err)
+	}
+	if colA.writeDomain.closingWrites.Load() || colA.writeDomain.dropped.Load() {
+		t.Fatal("failed DropCollection left colA domain closed/dropped")
+	}
+	if colB.writeDomain.closingWrites.Load() || colB.writeDomain.dropped.Load() {
+		t.Fatal("failed DropCollection left colB domain closed/dropped")
+	}
+
+	// Both live domains must remain writable after a failed drop.
+	if _, err := colA.Insert([]byte("k3"), []byte(`{"_id":"k3","tag":"a2"}`)); err != nil {
+		t.Fatalf("colA Insert after failed drop: %v", err)
+	}
+	if err := colA.Flush(); err != nil {
+		t.Fatalf("colA Flush after failed drop: %v", err)
+	}
+	if _, err := colB.Insert([]byte("k4"), []byte(`{"_id":"k4","tag":"b2"}`)); err != nil {
+		t.Fatalf("colB Insert after failed drop: %v", err)
 	}
 }

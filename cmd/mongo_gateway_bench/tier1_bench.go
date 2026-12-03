@@ -9,6 +9,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
+	"go.mongodb.org/mongo-driver/v2/mongo/readpref"
 )
 
 const (
@@ -483,7 +484,9 @@ func runTier1RetryableWritesPhase(ctx context.Context, cfg config, target *bench
 		return phaseResult{}, err
 	}
 	// Verify outside timed RPCs that replays did not double-apply $inc.
-	retryColl := retryDB.Collection(cfg.Collection)
+	// Read from the primary so URIs with secondary readPreference cannot
+	// observe lagging replicas and report false-positive counter mismatches.
+	retryColl := retryDB.Collection(cfg.Collection, options.Collection().SetReadPreference(readpref.Primary()))
 	checked := 0
 	for ordinal, want := range expectedIncrements {
 		if checked >= 16 {

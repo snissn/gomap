@@ -1676,6 +1676,7 @@ type collectionWriteDomain struct {
 	onlineVectorStateMu       sync.Mutex
 	onlineVectorState         *onlineVectorCollectionState
 	closingWrites             atomic.Bool
+	dropped                   atomic.Bool
 	loaded                    bool
 	meta                      CollectionMeta
 	catalog                   *collectionCatalog
@@ -5317,6 +5318,9 @@ func (c *Collection) Insert(id, document []byte) ([]byte, error) {
 	}
 	unlockSchema := c.lockCollectionSchemaRead()
 	defer unlockSchema()
+	if err := c.ensureWriteDomainOpen(); err != nil {
+		return nil, err
+	}
 	meta := c.metadataForIngress()
 	if err := c.requireColumnStoreCommandWAL(meta, nil); err != nil {
 		return nil, err
@@ -14977,6 +14981,9 @@ func (c *Collection) deleteDocumentIf(documentID []byte, predicate func(current 
 	}
 	unlockSchema := c.lockCollectionSchemaRead()
 	defer unlockSchema()
+	if err := c.ensureWriteDomainOpen(); err != nil {
+		return false, err
+	}
 	admissionState := c.lockCollectionCommandWALAdmission()
 	admission := &admissionState
 	defer admission.unlock()
@@ -15042,6 +15049,9 @@ func (c *Collection) DeleteBatch(documentIDs [][]byte) (int, error) {
 	}
 	unlockSchema := c.lockCollectionSchemaRead()
 	defer unlockSchema()
+	if err := c.ensureWriteDomainOpen(); err != nil {
+		return 0, err
+	}
 	admissionState := c.lockCollectionCommandWALAdmission()
 	admission := &admissionState
 	defer admission.unlock()
@@ -15107,6 +15117,9 @@ func (c *Collection) DeleteBatchWithCommandWALIntent(documentIDs [][]byte, comma
 	}
 	unlockSchema := c.lockCollectionSchemaRead()
 	defer unlockSchema()
+	if err := c.ensureWriteDomainOpen(); err != nil {
+		return 0, err
+	}
 	admissionState := c.lockCollectionCommandWALAdmission()
 	admission := &admissionState
 	defer admission.unlock()
@@ -15920,6 +15933,9 @@ func (c *Collection) updateDirect(documentID []byte, update func(current []byte)
 		admissionState := c.lockCollectionCommandWALAdmission()
 		admission = &admissionState
 		defer admission.unlock()
+		if err := admission.ensureWriteDomainOpen(); err != nil {
+			return false, false, err
+		}
 	}
 	unlockMutation := c.lockMutation()
 	mutationLocked := true
@@ -15961,6 +15977,9 @@ func (c *Collection) updateDirectBSONSet(documentID []byte, spec bsonSetUpdate, 
 		admissionState := c.lockCollectionCommandWALAdmission()
 		admission = &admissionState
 		defer admission.unlock()
+		if err := admission.ensureWriteDomainOpen(); err != nil {
+			return false, false, err
+		}
 	}
 	unlockMutation := c.lockMutation()
 	mutationLocked := true
@@ -16193,6 +16212,9 @@ func (c *Collection) updateBatchOwnedItemsWithCommandWALIntent(items []updateBat
 		admission = &admissionState
 		defer admission.unlock()
 		if commandWALIntent == nil {
+			if err := admission.ensureWriteDomainOpen(); err != nil {
+				return nil, false, err
+			}
 			defer func() {
 				if errOut == nil && batchedOut {
 					errOut = c.notifyAdmittedUpdateResults(items, resultsOut)
@@ -16231,7 +16253,7 @@ func (c *Collection) ensureWriteDomainOpen() error {
 	if c.db.IsClosing() {
 		return backenddb.ErrClosed
 	}
-	if c.writeDomain != nil && c.writeDomain.closingWrites.Load() {
+	if c.writeDomain != nil && (c.writeDomain.closingWrites.Load() || c.writeDomain.dropped.Load()) {
 		return backenddb.ErrClosed
 	}
 	return nil

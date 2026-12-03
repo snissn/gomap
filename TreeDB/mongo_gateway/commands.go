@@ -1817,6 +1817,7 @@ func (s *Server) updateResponseWithJournal(ctx context.Context, command wire.Doc
 			parsed[i] = item
 		}
 	}
+	s.applyRetryableWriteResponseBudget(budget, command)
 	if err := budget.ensureMinimumResponse(); err != nil {
 		return commandError(commandCodeBadValue, "BadValue", err.Error())
 	}
@@ -2032,8 +2033,29 @@ func (s *Server) initMongoWriteBudget(budget *mongoWriteBudget) {
 	}
 }
 
+func (s *Server) applyRetryableWriteResponseBudget(budget *mongoWriteBudget, command wire.Document) {
+	if budget == nil || s.clusterSubmitterConfigured() {
+		return
+	}
+	if _, ok := extractRetryWriteKey(command); !ok {
+		return
+	}
+	// Cap retryable write response bytes to the maximum reply size retained by
+	// retryWriteCache.Complete so an upsert cannot publish a side effect whose
+	// reply would later be discarded and re-executed on retry.
+	retryMaxMsg := wire.HeaderLen + 4 + 1 + retryWriteCacheMaxReplyBytes
+	if retryMaxMsg < int(s.maxMessageLength()) {
+		budget.minimumResponseFits = retryMaxMsg >= mongoWriteResponseMinimumBytes+mongoWriteErrorResponseReserveBytes
+		budget.responseBytesRemaining = retryMaxMsg - mongoWriteResponseMinimumBytes - mongoWriteErrorResponseReserveBytes
+		if budget.responseBytesRemaining < 0 {
+			budget.responseBytesRemaining = 0
+		}
+	}
+}
+
 func (s *Server) initMongoWriteBudgetForCommand(budget *mongoWriteBudget, ctx context.Context, command wire.Document) error {
 	s.initMongoWriteBudget(budget)
+	s.applyRetryableWriteResponseBudget(budget, command)
 	maxTimeMS, present, err := optionalPositiveIntFieldWithPresence(command, "maxTimeMS")
 	if err != nil {
 		return err
