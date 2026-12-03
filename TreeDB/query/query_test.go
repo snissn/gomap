@@ -1071,3 +1071,217 @@ func TestFailClosedLimitsAndCancellation(t *testing.T) {
 		t.Fatalf("expected context.Canceled, got %v", err)
 	}
 }
+
+func TestReviewFixesRound15(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("MetadataAliasInactiveUntilProducingStage", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "r15_meta"}); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		col, err := mgr.OpenCollection("r15_meta")
+		if err != nil {
+			t.Fatalf("open: %v", err)
+		}
+		if _, err := col.Insert([]byte("a"), []byte(`{"v":1}`)); err != nil {
+			t.Fatalf("insert a: %v", err)
+		}
+		if _, err := col.Insert([]byte("b"), []byte(`{"v":2}`)); err != nil {
+			t.Fatalf("insert b: %v", err)
+		}
+		_ = col.Flush()
+
+		// PreProject naming output "_id" while reading metadata Field("_id"),
+		// plus a preceding Filter on Field("_id").
+		cp, err := query.Compile(col, mgr, query.QueryPlan{
+			CollectionName: "r15_meta",
+			Filter:         query.Eq(query.Field("_id"), query.Lit(query.StringValue("a"))),
+			PreProject: []query.NamedExpr{
+				{Name: "_id", Expr: query.Field("_id")},
+				{Name: "copied", Expr: query.Field("_id")},
+			},
+			PostProject: []query.NamedExpr{
+				{Name: "id_out", Expr: query.Field("_id")},
+				{Name: "copied_out", Expr: query.Field("copied")},
+			},
+		}, query.QueryOptions{Workers: 1})
+		if err != nil {
+			t.Fatalf("compile: %v", err)
+		}
+		res, err := cp.Execute(ctx)
+		if err != nil {
+			t.Fatalf("execute: %v", err)
+		}
+		if len(res.Rows) != 1 {
+			t.Fatalf("expected 1 row, got %d", len(res.Rows))
+		}
+		if res.Rows[0].Values[0].Kind != query.KindString || res.Rows[0].Values[0].AsString() != "a" {
+			t.Fatalf("expected id_out='a', got %+v", res.Rows[0].Values[0])
+		}
+		if res.Rows[0].Values[1].Kind != query.KindString || res.Rows[0].Values[1].AsString() != "a" {
+			t.Fatalf("expected copied_out='a', got %+v", res.Rows[0].Values[1])
+		}
+
+		// Without filter: both 'a' and 'b' read real record IDs in PreProject[0],
+		// and PreProject[1] sees the overridden "_id" alias.
+		cp2, err := query.Compile(col, mgr, query.QueryPlan{
+			CollectionName: "r15_meta",
+			PreProject: []query.NamedExpr{
+				{Name: "_id", Expr: query.Call("CONCAT", query.Lit(query.StringValue("id:")), query.Field("_id"))},
+				{Name: "after", Expr: query.Field("_id")},
+			},
+			PostProject: []query.NamedExpr{
+				{Name: "after", Expr: query.Field("after")},
+			},
+			OrderBy: []query.OrderBySpec{{Field: "after"}},
+		}, query.QueryOptions{Workers: 1})
+		if err != nil {
+			t.Fatalf("compile plan2: %v", err)
+		}
+		res2, err := cp2.Execute(ctx)
+		if err != nil {
+			t.Fatalf("execute plan2: %v", err)
+		}
+		if len(res2.Rows) != 2 || res2.Rows[0].Values[0].AsString() != "id:a" || res2.Rows[1].Values[0].AsString() != "id:b" {
+			t.Fatalf("unexpected rows: %+v", res2.Rows)
+		}
+	})
+
+	t.Run("CoveringIndexDeclinesMetadataKeys", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "r15_cov",
+			Indexes: []collections.IndexDefinition{
+				{Name: "idx_id", Field: "_id", ValueType: collections.IndexValueBSONOrderedV2},
+			},
+		}); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		col, err := mgr.OpenCollection("r15_cov")
+		if err != nil {
+			t.Fatalf("open: %v", err)
+		}
+		if _, err := col.Insert([]byte("a"), []byte(`{"v":1}`)); err != nil {
+			t.Fatalf("insert a: %v", err)
+		}
+		if _, err := col.Insert([]byte("b"), []byte(`{"v":2}`)); err != nil {
+			t.Fatalf("insert b: %v", err)
+		}
+		_ = col.Flush()
+
+		// GROUP BY _id must NOT use the covering index on document field "_id".
+		cp, err := query.Compile(col, mgr, query.QueryPlan{
+			CollectionName: "r15_cov",
+			GroupBy: &query.GroupBySpec{
+				Keys: []query.NamedExpr{{Name: "k", Expr: query.Field("_id")}},
+				Aggs: []query.AggSpec{{Name: "cnt", Op: query.AggCountStar}},
+			},
+			OrderBy: []query.OrderBySpec{{Field: "k"}},
+		}, query.QueryOptions{Workers: 1})
+		if err != nil {
+			t.Fatalf("compile group by _id: %v", err)
+		}
+		res, err := cp.Execute(ctx)
+		if err != nil {
+			t.Fatalf("execute group by _id: %v", err)
+		}
+		if res.Explain.Route == query.RouteCoveringIndex {
+			t.Fatalf("expected non-covering route for GROUP BY _id, got %s", res.Explain.Route)
+		}
+		if len(res.Rows) != 2 ||
+			res.Rows[0].Values[0].AsString() != "a" || res.Rows[0].Values[1].I64 != 1 ||
+			res.Rows[1].Values[0].AsString() != "b" || res.Rows[1].Values[1].I64 != 1 {
+			t.Fatalf("unexpected group rows: %+v", res.Rows)
+		}
+
+		// MIN(_id) must also decline covering index.
+		cpMin, err := query.Compile(col, mgr, query.QueryPlan{
+			CollectionName: "r15_cov",
+			GroupBy: &query.GroupBySpec{
+				Aggs: []query.AggSpec{{Name: "m", Op: query.AggMin, Expr: query.Field("_id")}},
+			},
+		}, query.QueryOptions{Workers: 1})
+		if err != nil {
+			t.Fatalf("compile min(_id): %v", err)
+		}
+		resMin, err := cpMin.Execute(ctx)
+		if err != nil {
+			t.Fatalf("execute min(_id): %v", err)
+		}
+		if resMin.Explain.Route == query.RouteCoveringIndex {
+			t.Fatalf("expected non-covering route for MIN(_id), got %s", resMin.Explain.Route)
+		}
+		if len(resMin.Rows) != 1 || resMin.Rows[0].Values[0].AsString() != "a" {
+			t.Fatalf("unexpected min(_id) rows: %+v", resMin.Rows)
+		}
+	})
+
+	t.Run("DoubleIndexDeclinesNonExactInt64Literal", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "r15_dbl",
+			Indexes: []collections.IndexDefinition{
+				{Name: "idx_x", Field: "x", ValueType: collections.IndexValueDouble},
+			},
+		}); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		col, err := mgr.OpenCollection("r15_dbl")
+		if err != nil {
+			t.Fatalf("open: %v", err)
+		}
+		if _, err := col.Insert([]byte("d1"), []byte(`{"x":2}`)); err != nil {
+			t.Fatalf("insert d1: %v", err)
+		}
+		_ = col.Flush()
+
+		// 2^53 + 1 cannot round-trip through float64; index lowering must decline
+		// and fall back to scan evaluation instead of failing in index encoder.
+		cp, err := query.Compile(col, mgr, query.QueryPlan{
+			CollectionName: "r15_dbl",
+			Filter:         query.Eq(query.Field("x"), query.Lit(query.Int64Value(9007199254740993))),
+			PostProject: []query.NamedExpr{
+				{Name: "id", Expr: query.Field("_id")},
+			},
+		}, query.QueryOptions{Workers: 1})
+		if err != nil {
+			t.Fatalf("compile non-exact int64: %v", err)
+		}
+		res, err := cp.Execute(ctx)
+		if err != nil {
+			t.Fatalf("execute double-index non-exact int64: %v", err)
+		}
+		if res.Explain.Route == query.RouteIndexedRowScan {
+			t.Fatalf("expected non-indexed fallback for non-exact int64 literal, got %s", res.Explain.Route)
+		}
+		if len(res.Rows) != 0 {
+			t.Fatalf("expected 0 rows, got %d", len(res.Rows))
+		}
+
+		// Exact int64 literal (2) still uses indexed_row_scan.
+		cpExact, err := query.Compile(col, mgr, query.QueryPlan{
+			CollectionName: "r15_dbl",
+			Filter:         query.Eq(query.Field("x"), query.Lit(query.Int64Value(2))),
+			PostProject: []query.NamedExpr{
+				{Name: "id", Expr: query.Field("_id")},
+			},
+		}, query.QueryOptions{Workers: 1})
+		if err != nil {
+			t.Fatalf("compile exact int64: %v", err)
+		}
+		resExact, err := cpExact.Execute(ctx)
+		if err != nil {
+			t.Fatalf("execute double-index exact int64: %v", err)
+		}
+		if resExact.Explain.Route != query.RouteIndexedRowScan {
+			t.Fatalf("expected indexed_row_scan for exact int64 literal, got %s", resExact.Explain.Route)
+		}
+		if len(resExact.Rows) != 1 || resExact.Rows[0].Values[0].AsString() != "d1" {
+			t.Fatalf("unexpected exact rows: %+v", resExact.Rows)
+		}
+	})
+}

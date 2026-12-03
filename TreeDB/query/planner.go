@@ -277,6 +277,11 @@ func Compile(col *collections.Collection, resolver CollectionResolver, plan Quer
 
 	makeStageResolver := func(active map[string]struct{}) func(string) int {
 		return func(path string) int {
+			if isMetadataField(path) {
+				if _, exact := active[path]; !exact {
+					return -100
+				}
+			}
 			if len(active) > 0 {
 				if _, exact := active[path]; !exact && hasVirtualAliasPrefix(path, active) {
 					return -100
@@ -320,7 +325,11 @@ func Compile(col *collections.Collection, resolver CollectionResolver, plan Quer
 	}
 	if plan.Lookup != nil {
 		if plan.Lookup.LocalField == "_id" {
-			cp.lookupLocalIdx = specialSlotID
+			if _, exact := activeVirtual["_id"]; exact {
+				cp.lookupLocalIdx = cp.slotIndex["_id"]
+			} else {
+				cp.lookupLocalIdx = specialSlotID
+			}
 		} else {
 			lf := plan.Lookup.LocalField
 			var idx int
@@ -803,6 +812,16 @@ func valueCompatibleForIndexEquality(vt collections.IndexValueType, docFmt colle
 	return true
 }
 
+func int64ExactAsFloat64(v int64) bool {
+	const int64UpperBoundAsFloat64 = 9223372036854775808.0
+	f := float64(v)
+	if math.IsNaN(f) || math.IsInf(f, 0) || math.Trunc(f) != f ||
+		f < -int64UpperBoundAsFloat64 || f >= int64UpperBoundAsFloat64 {
+		return false
+	}
+	return int64(f) == v
+}
+
 func valueCompatibleWithIndexType(vt collections.IndexValueType, v Value) bool {
 	switch vt {
 	case collections.IndexValueBSONOrderedV2:
@@ -817,7 +836,7 @@ func valueCompatibleWithIndexType(vt collections.IndexValueType, v Value) bool {
 	case collections.IndexValueInt64:
 		return v.Kind == KindInt64
 	case collections.IndexValueDouble:
-		return v.Kind == KindInt64 || (v.Kind == KindFloat64 && !math.IsNaN(v.F64))
+		return (v.Kind == KindInt64 && int64ExactAsFloat64(v.I64)) || (v.Kind == KindFloat64 && !math.IsNaN(v.F64))
 	case collections.IndexValueString:
 		return v.Kind == KindString
 	case collections.IndexValueBool:
@@ -1040,7 +1059,8 @@ func (cp *CompiledPlan) tryPlanColumnSidecar(meta collections.CollectionMeta) bo
 	}
 
 	// Must have exactly 1 group key referencing a dictionary-encoded string column.
-	if len(plan.GroupBy.Keys) != 1 || plan.GroupBy.Keys[0].Expr == nil || plan.GroupBy.Keys[0].Expr.Kind != ExprFieldRef {
+	if len(plan.GroupBy.Keys) != 1 || plan.GroupBy.Keys[0].Expr == nil || plan.GroupBy.Keys[0].Expr.Kind != ExprFieldRef ||
+		isMetadataField(plan.GroupBy.Keys[0].Expr.Path) {
 		return false
 	}
 	gkField, ok := fieldByPath[plan.GroupBy.Keys[0].Expr.Path]
@@ -1120,7 +1140,7 @@ func (cp *CompiledPlan) tryPlanColumnSidecar(meta collections.CollectionMeta) bo
 			req.Kind = collections.ColumnPhysicalQueryGroupCount
 			aggMap[0] = 0
 		case AggCountDistinct:
-			if a.Expr == nil || a.Expr.Kind != ExprFieldRef {
+			if a.Expr == nil || a.Expr.Kind != ExprFieldRef || isMetadataField(a.Expr.Path) {
 				return false
 			}
 			df, ok := fieldByPath[a.Expr.Path]
@@ -1137,7 +1157,7 @@ func (cp *CompiledPlan) tryPlanColumnSidecar(meta collections.CollectionMeta) bo
 			}
 			aggMap[0] = 1
 		case AggMin, AggMax:
-			if a.Expr == nil || a.Expr.Kind != ExprFieldRef {
+			if a.Expr == nil || a.Expr.Kind != ExprFieldRef || isMetadataField(a.Expr.Path) {
 				return false
 			}
 			vf, ok := fieldByPath[a.Expr.Path]
@@ -1163,7 +1183,7 @@ func (cp *CompiledPlan) tryPlanColumnSidecar(meta collections.CollectionMeta) bo
 		for i, a := range aggs {
 			if a.Op == AggCountStar {
 				countIdx = i
-			} else if a.Op == AggCountDistinct && a.Expr != nil && a.Expr.Kind == ExprFieldRef {
+			} else if a.Op == AggCountDistinct && a.Expr != nil && a.Expr.Kind == ExprFieldRef && !isMetadataField(a.Expr.Path) {
 				distIdx = i
 			}
 		}
@@ -1335,6 +1355,18 @@ func (cp *CompiledPlan) tryPlanCoveringIndex(meta collections.CollectionMeta) bo
 		}
 	} else {
 		return false
+	}
+
+	// Secondary indexes store document fields rather than primary record metadata
+	// (_id, _score, _doc). Decline value-returning covering plans referencing
+	// metadata fields so grouping/MIN/MAX/DISTINCT stay faithful to record metadata.
+	if wantTargetField != "" && isMetadataField(wantTargetField) {
+		return false
+	}
+	for _, gf := range wantGroupFields {
+		if isMetadataField(gf) {
+			return false
+		}
 	}
 
 	// On DocumentFormatBSON collections, BSONOrderedV2 orders DateTime/ObjectID/
