@@ -112,6 +112,9 @@ func StringBytesValue(b []byte) Value { return Value{Kind: KindString, Bytes: b}
 
 // BytesValue returns a KindBytes Value referencing b without copying.
 func BytesValue(b []byte) Value { return Value{Kind: KindBytes, Bytes: b} }
+func BytesWithSubtypeValue(b []byte, subtype byte) Value {
+	return Value{Kind: KindBytes, I64: int64(subtype), Bytes: b}
+}
 
 // ArrayValue returns a KindArray Value wrapping elems.
 func ArrayValue(elems []Value) Value { return Value{Kind: KindArray, Elems: elems} }
@@ -556,7 +559,25 @@ func CompareValues(a, b Value, semantics NullSemantics) (int, bool) {
 }
 
 // CompareForSort returns a total deterministic ordering for ORDER BY.
+func mongoSortKey(v Value, desc bool) Value {
+	if v.Kind != KindArray || len(v.Elems) == 0 {
+		return v
+	}
+	best := v.Elems[0]
+	for _, e := range v.Elems[1:] {
+		c, _ := CompareValues(e, best, NullSemanticsMongo)
+		if (!desc && c < 0) || (desc && c > 0) {
+			best = e
+		}
+	}
+	return best
+}
+
 func CompareForSort(a, b Value, semantics NullSemantics, desc, nullsLast bool) int {
+	if semantics == NullSemanticsMongo {
+		a = mongoSortKey(a, desc)
+		b = mongoSortKey(b, desc)
+	}
 	aNull := a.IsNullOrMissing()
 	bNull := b.IsNullOrMissing()
 	if aNull && bNull {
@@ -678,13 +699,13 @@ func CloneValueInto(v Value, ba *ByteArena, va *ValueArena) (Value, error) {
 	switch v.Kind {
 	case KindString, KindBytes, KindObjectID:
 		if len(v.Bytes) == 0 {
-			return Value{Kind: v.Kind}, nil
+			return Value{Kind: v.Kind, I64: v.I64}, nil
 		}
 		cp, err := ba.CopyBytes(v.Bytes)
 		if err != nil {
 			return Value{}, err
 		}
-		return Value{Kind: v.Kind, Bytes: cp}, nil
+		return Value{Kind: v.Kind, I64: v.I64, Bytes: cp}, nil
 	case KindArray, KindObject:
 		if len(v.Elems) == 0 {
 			return Value{Kind: v.Kind}, nil
@@ -712,9 +733,9 @@ func CloneValueOwned(v Value) Value {
 	switch v.Kind {
 	case KindString, KindBytes, KindObjectID:
 		if len(v.Bytes) == 0 {
-			return Value{Kind: v.Kind}
+			return Value{Kind: v.Kind, I64: v.I64}
 		}
-		return Value{Kind: v.Kind, Bytes: bytes.Clone(v.Bytes)}
+		return Value{Kind: v.Kind, I64: v.I64, Bytes: bytes.Clone(v.Bytes)}
 	case KindArray, KindObject:
 		if len(v.Elems) == 0 {
 			return Value{Kind: v.Kind}

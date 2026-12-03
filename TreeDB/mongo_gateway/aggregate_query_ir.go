@@ -2515,7 +2515,7 @@ func appendQueryValueBSONElement(dst []byte, key string, v query.Value) []byte {
 	case query.KindString:
 		return bsoncore.AppendStringElement(dst, key, v.AsStringUnsafe())
 	case query.KindBytes:
-		return bsoncore.AppendBinaryElement(dst, key, 0x00, v.Bytes)
+		return bsoncore.AppendBinaryElement(dst, key, byte(v.I64), v.Bytes)
 	case query.KindArray:
 		idx, b := bsoncore.AppendArrayElementStart(dst, key)
 		for i, elem := range v.Elems {

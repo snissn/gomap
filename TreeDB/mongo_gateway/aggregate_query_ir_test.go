@@ -1,6 +1,7 @@
 package mongogateway
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -2771,6 +2772,100 @@ func TestMongoGatewayAggregateReviewFixesRound13(t *testing.T) {
 		}
 		if len(rows) != 3 || rows[0]["_id"] != "b1" || rows[1]["_id"] != "a1" || rows[2]["_id"] != "n1" {
 			t.Fatalf("got order [%v, %v, %v], want [b1, a1, n1]", rows[0]["_id"], rows[1]["_id"], rows[2]["_id"])
+		}
+	})
+}
+
+func TestMongoGatewayAggregateReviewFixesRound14(t *testing.T) {
+	_, client, cleanup := startOfficialDriverServerWithOptions(t, collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	// 1. Array-valued Mongo sort keys sort by min (asc) and max (desc).
+	t.Run("ArraySortKeyExtrema", func(t *testing.T) {
+		coll := client.Database("r14agg").Collection("arrsort")
+		if _, err := coll.InsertMany(ctx, []any{
+			bson.D{{Key: "_id", Value: "d1"}, {Key: "k", Value: bson.A{int32(1), int32(100)}}},
+			bson.D{{Key: "_id", Value: "d2"}, {Key: "k", Value: bson.A{int32(2), int32(0)}}},
+		}); err != nil {
+			t.Fatalf("InsertMany: %v", err)
+		}
+		cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$set", Value: bson.D{{Key: "z", Value: int32(1)}}}},
+			{{Key: "$sort", Value: bson.D{{Key: "k", Value: int32(1)}}}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate asc: %v", err)
+		}
+		var rows []bson.M
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("All asc: %v", err)
+		}
+		if len(rows) != 2 || rows[0]["_id"] != "d2" || rows[1]["_id"] != "d1" {
+			t.Fatalf("asc got [%v, %v], want [d2, d1]", rows[0]["_id"], rows[1]["_id"])
+		}
+
+		cur, err = coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$set", Value: bson.D{{Key: "z", Value: int32(1)}}}},
+			{{Key: "$sort", Value: bson.D{{Key: "k", Value: int32(-1)}}}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate desc: %v", err)
+		}
+		rows = nil
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("All desc: %v", err)
+		}
+		if len(rows) != 2 || rows[0]["_id"] != "d1" || rows[1]["_id"] != "d2" {
+			t.Fatalf("desc got [%v, %v], want [d1, d2]", rows[0]["_id"], rows[1]["_id"])
+		}
+	})
+
+	// 2. Preserve BSON binary subtype (e.g. subtype 4 UUID) through aggregation.
+	t.Run("PreserveBinarySubtype", func(t *testing.T) {
+		coll := client.Database("r14agg").Collection("bin")
+		uuidData := []byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}
+		if _, err := coll.InsertMany(ctx, []any{
+			bson.D{{Key: "_id", Value: "u1"}, {Key: "uuid", Value: bson.Binary{Subtype: 4, Data: uuidData}}},
+		}); err != nil {
+			t.Fatalf("InsertMany: %v", err)
+		}
+		cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$project", Value: bson.D{{Key: "_id", Value: int32(0)}, {Key: "copy", Value: "$uuid"}}}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate: %v", err)
+		}
+		var rows []bson.M
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("All: %v", err)
+		}
+		if len(rows) != 1 {
+			t.Fatalf("got %d rows, want 1", len(rows))
+		}
+		bin, ok := rows[0]["copy"].(bson.Binary)
+		if !ok || bin.Subtype != 4 || !bytes.Equal(bin.Data, uuidData) {
+			t.Fatalf("got copy=%T(%+v), want Binary{Subtype:4}", rows[0]["copy"], rows[0]["copy"])
+		}
+	})
+
+	// 3. Positional mutation must validate final document nesting depth (>100 rejected).
+	t.Run("PositionalMutationValidatesFinalNesting", func(t *testing.T) {
+		coll := client.Database("r14agg").Collection("nest")
+		if _, err := coll.InsertOne(ctx, bson.D{{Key: "_id", Value: "n1"}, {Key: "a", Value: bson.A{int32(1)}}}); err != nil {
+			t.Fatalf("InsertOne: %v", err)
+		}
+		deep := any(int32(1))
+		for i := 0; i < 99; i++ {
+			deep = bson.D{{Key: "d", Value: deep}}
+		}
+		_, err := coll.UpdateOne(ctx, bson.D{{Key: "_id", Value: "n1"}}, bson.D{
+			{Key: "$set", Value: bson.D{{Key: "a.$[]", Value: deep}}},
+		})
+		if err == nil {
+			t.Fatalf("expected nesting depth error for 99-deep value inserted under a.$[], got nil")
 		}
 	})
 }

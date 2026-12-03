@@ -209,15 +209,15 @@ func bsonCoreValueToQueryValue(rv bsoncore.Value, arena *ByteArena) (Value, erro
 		}
 		return StringValue(s), nil
 	case bsoncore.TypeBinary:
-		_, b, _ := rv.BinaryOK()
+		subtype, b, _ := rv.BinaryOK()
 		if arena != nil {
 			cp, err := arena.CopyBytes(b)
 			if err != nil {
 				return Value{}, err
 			}
-			return BytesValue(cp), nil
+			return BytesWithSubtypeValue(cp, subtype), nil
 		}
-		return BytesValue(bytes.Clone(b)), nil
+		return BytesWithSubtypeValue(bytes.Clone(b), subtype), nil
 	case bsoncore.TypeArray:
 		arr, _ := rv.ArrayOK()
 		vals, err := arr.Values()

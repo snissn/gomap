@@ -467,7 +467,7 @@ func applyMongoMutationWithContext(
 			totalChanged = true
 		}
 	}
-	return cur, totalChanged, nil
+	return finalizeMongoMutationResult(cur, totalChanged, nil)
 }
 
 func hasNonPositionalModifiers(m mongoMutation) bool {
