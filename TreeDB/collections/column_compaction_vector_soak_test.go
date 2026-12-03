@@ -1545,6 +1545,9 @@ func BenchmarkVectorSearch_AfterColumnCompaction(b *testing.B) {
 
 func openNonScalarVectorCollectionForSeg1Test(t *testing.T, dir string) (*backenddb.DB, *CollectionManager, *Collection) {
 	t.Helper()
+	if !rootpublication.StableRelativeNamespaceSupported() {
+		t.Skip("exact column-asset reclamation requires stable relative namespace authority")
+	}
 	d, cleanup := openVectorCompactionSoakDB(t, treedb.ProfileCommandWALDurable, dir)
 	t.Cleanup(func() { _ = cleanup() })
 

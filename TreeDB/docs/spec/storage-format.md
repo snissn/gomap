@@ -4046,6 +4046,29 @@ reconcile cached split value-log writers after backend maintenance so later
 writes advance past backend-created `value_vlog`/`leaf_vlog` segments instead of
 reusing segment file names.
 
+For typed-storage collections under `Collection.CompactStorage` /
+`CollectionManager.CompactStorage` on platforms with stable relative namespace
+authority:
+1. Logical typed-storage compaction writes its output into a fresh isolated
+   segment rather than appending back into the shared segment `file_id=1`,
+   preventing superseded prefix bytes from turning the shared segment into an
+   `Unknown` segment that fail-closes reachability GC.
+2. When `CompactStoragePlan` observes an incomplete reachability plan with
+   `Segments.Unknown > 0` where at least one `Unknown` segment still carries
+   live protected bytes on a non-native collection with live rows, it reports
+   typed-storage compaction debt and `CompactStorage` forces an isolated
+   evacuation compaction (`Force: true`) to move live parts out of the unknown
+   segment.
+3. Whenever typed-storage compaction, mixed-segment rewrite, vector-index
+   rebuild, or dry-run eligible GC ran, `CompactStorage` advances the durable
+   fallback root (`AdvanceColumnAssetDurableFallback`) before destructive
+   reclamation so the previous durable meta slot releases superseded segments.
+   If the post-advance candidate-aware dry run is still incomplete solely due
+   to untracked dead prefixes in evacuated segments, `CompactStorage` retries
+   whole-segment reclamation without partial `CandidateRefs` only when
+   `Plan.Sources.PinnedRefs == 0` and no active snapshot predates
+   `Plan.PlanCommitSeq`.
+
 # Freelist Generation V1 (active durable-root allocator format)
 
 `TreeDB/freelist.FreelistGenerationV1` is the immutable allocator view bound by
