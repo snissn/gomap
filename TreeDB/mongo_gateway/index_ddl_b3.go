@@ -250,7 +250,12 @@ func sameIndexPartialFilter(left, right *collections.IndexPartialFilter) bool {
 	if left == nil || right == nil {
 		return false
 	}
-	return reflect.DeepEqual(left.Conditions, right.Conditions)
+	normLeft, errLeft := collections.NormalizeIndexPartialFilter(left)
+	normRight, errRight := collections.NormalizeIndexPartialFilter(right)
+	if errLeft != nil || errRight != nil {
+		return reflect.DeepEqual(left.Conditions, right.Conditions)
+	}
+	return reflect.DeepEqual(normLeft.Conditions, normRight.Conditions)
 }
 
 func parseCreateTextIndexDefinition(doc wire.Document, elements []bson.RawElement, name string, namePresent bool) (createIndexDefinition, error) {

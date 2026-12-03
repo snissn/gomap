@@ -345,6 +345,12 @@ func (c *Collection) OpenCollectionReadViewForVectorIndexSearch(response VectorI
 // SearchVectorIndexWithBufferReadView searches and opens the matching document
 // snapshot while excluding coverage mutations across the combined operation.
 func (c *Collection) SearchVectorIndexWithBufferReadView(opts VectorIndexSearchOptions, buffer *VectorIndexSearchBuffer) (VectorIndexSearchResponse, *CollectionReadView, error) {
+	if opts.AllowedDocIDs != nil {
+		if buffer != nil {
+			buffer.Reset()
+		}
+		return VectorIndexSearchResponse{}, nil, fmt.Errorf("%w: vector index %q SearchVectorIndexWithBufferReadView does not support AllowedDocIDs; use SearchVectorIndexFiltered or SearchVectorIndexWithBuffer", ErrVectorIndexSearchUnavailable, opts.IndexName)
+	}
 	if c != nil && c.nativeJSON != nil && c.typedGraphServingPolicy() == nil {
 		return c.searchNativeVectorWithBufferReadView(opts, buffer)
 	}

@@ -871,3 +871,80 @@ func TestFilteredVectorSearchRejectsOverflowedDelta(t *testing.T) {
 		t.Fatalf("expected ErrVectorIndexSearchUnavailable for overflowed delta, got %v", err)
 	}
 }
+
+func TestSearchVectorIndexWithBufferReadViewRejectsAllowedDocIDs(t *testing.T) {
+	db, err := backenddb.Open(backenddb.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	mgr := NewCollectionManager(db)
+	t.Cleanup(func() { _ = mgr.Close() })
+
+	meta := CollectionMeta{
+		Name: "readview_reject_allowed",
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatJSON,
+		},
+		VectorIndexes: []VectorIndexDefinition{
+			{
+				Name:           "vec_emb",
+				Field:          "embedding",
+				Dimensions:     4,
+				Metric:         VectorMetricCosine,
+				Strategy:       VectorIndexStrategyColumnGraph,
+				Encoding:       VectorIndexEncodingFloat32,
+				M:              8,
+				EfConstruction: 32,
+				EfSearch:       16,
+			},
+		},
+	}
+	if _, err := mgr.CreateCollection(&meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection(meta.Name)
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	for i := 0; i < 4; i++ {
+		id := fmt.Sprintf("doc-%02d", i)
+		doc := encodeFilteredVectorTestDoc(t, DocumentFormatJSON, id, "all", i, "sample", makeDeterministicUnitVec(i, 4))
+		if _, err := col.Insert([]byte(id), doc); err != nil {
+			t.Fatalf("Insert %s: %v", id, err)
+		}
+	}
+
+	var buf VectorIndexSearchBuffer
+	defer buf.Reset()
+
+	emptySet := NewSortedDocIDSet(nil)
+	resp, view, err := col.SearchVectorIndexWithBufferReadView(VectorIndexSearchOptions{
+		Context:       context.Background(),
+		IndexName:     "vec_emb",
+		Query:         makeDeterministicUnitVec(0, 4),
+		TopK:          3,
+		AllowedDocIDs: &emptySet,
+	}, &buf)
+	if !errors.Is(err, ErrVectorIndexSearchUnavailable) || view != nil || len(resp.Results) != 0 {
+		if view != nil {
+			_ = view.Close()
+		}
+		t.Fatalf("expected ErrVectorIndexSearchUnavailable with empty results for non-nil empty AllowedDocIDs, got resp=%+v view=%v err=%v", resp, view, err)
+	}
+
+	allow := NewSortedDocIDSet([][]byte{[]byte("doc-01")})
+	resp, view, err = col.SearchVectorIndexWithBufferReadView(VectorIndexSearchOptions{
+		Context:       context.Background(),
+		IndexName:     "vec_emb",
+		Query:         makeDeterministicUnitVec(0, 4),
+		TopK:          3,
+		AllowedDocIDs: &allow,
+	}, &buf)
+	if !errors.Is(err, ErrVectorIndexSearchUnavailable) || view != nil || len(resp.Results) != 0 {
+		if view != nil {
+			_ = view.Close()
+		}
+		t.Fatalf("expected ErrVectorIndexSearchUnavailable with empty results for AllowedDocIDs, got resp=%+v view=%v err=%v", resp, view, err)
+	}
+}

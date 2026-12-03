@@ -157,3 +157,36 @@ func TestMongoGatewayOnlineVectorTextAndExtendedSecondaryIndexDDL(t *testing.T) 
 		})
 	}
 }
+
+func TestMongoCreateIndexesIdempotentIntegralFloatPartialFilter(t *testing.T) {
+	db, err := backenddb.Open(backenddb.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	s := NewServer()
+	s.Collections = collections.NewCollectionManager(db)
+	defer func() { _ = s.Collections.Close() }()
+	cmd := bson.D{
+		{Key: "createIndexes", Value: "scores"},
+		{Key: "indexes", Value: bson.A{
+			bson.D{
+				{Key: "name", Value: "score_partial_idx"},
+				{Key: "key", Value: bson.D{{Key: "score", Value: int32(1)}}},
+				{Key: "treedbValueType", Value: "int64"},
+				{Key: "partialFilterExpression", Value: bson.D{
+					{Key: "score", Value: bson.D{{Key: "$gte", Value: float64(10.0)}}},
+				}},
+			},
+		}},
+		{Key: "$db", Value: "app"},
+	}
+	assertOK(t, serveCommand(t, s, 599, bson.D{
+		{Key: "create", Value: "scores"},
+		{Key: "$db", Value: "app"},
+	}))
+	assertOK(t, serveCommand(t, s, 600, cmd))
+	// Repeating the identical createIndexes request with integral BSON double
+	// must be idempotent even though stored metadata canonicalizes 10.0 -> int64(10).
+	assertOK(t, serveCommand(t, s, 601, cmd))
+}
