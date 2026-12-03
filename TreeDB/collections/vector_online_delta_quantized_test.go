@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	backenddb "github.com/snissn/gomap/TreeDB/db"
 )
@@ -777,6 +778,90 @@ func TestVectorOnlineDelta_QuantizedRerank_DeltaOnlyBeforeFirstBuild(t *testing.
 	}, &buf); !errors.Is(err, ErrVectorIndexSearchUnavailable) {
 		t.Fatalf("overflow WithBuffer quantized_rerank err=%v want ErrVectorIndexSearchUnavailable", err)
 	}
+}
+
+func TestVectorOnlineDelta_StatusBeforeSearchPreservesOverflowAutoCompaction(t *testing.T) {
+	dir := t.TempDir()
+	const (
+		dims      = 32
+		maxDelta  = 16
+		numInsert = 20
+	)
+	d, mgr, col, def := openOnlineDeltaQuantizedTestCollection(t, dir, dims, maxDelta, true)
+	defer func() {
+		_ = mgr.Close()
+		_ = d.Close()
+	}()
+
+	rng := rand.New(rand.NewSource(607807))
+	centers := makeVectorCenters(rng, 4, dims)
+	ids := make([][]byte, numInsert)
+	docs := make([][]byte, numInsert)
+	vecs := make([][]float32, numInsert)
+	for i := 0; i < numInsert; i++ {
+		id := fmt.Sprintf("ov-auto-%04d", i)
+		vec := makeClusteredNormalizedVector(rng, centers, i, 0.12)
+		ids[i] = []byte(id)
+		docs[i] = makeOnlineNonColumnDoc(t, id, int64(i+1), "ov-auto", "body-"+id, vec)
+		vecs[i] = vec
+	}
+	if _, err := col.InsertBatch(ids, docs); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+
+	// Inspect VectorIndexStatus BEFORE any search; it must remain non-mutating
+	// (no background compaction scheduled yet) while reporting overflow state.
+	stBefore, err := col.VectorIndexStatus(def.Name)
+	if err != nil {
+		t.Fatalf("VectorIndexStatus before search: %v", err)
+	}
+	if stBefore.Loaded || stBefore.OnlineDeltaActive || stBefore.BaseGraphGeneration != 0 {
+		t.Fatalf("status before search=%+v want Loaded=false OnlineDeltaActive=false BaseGraphGeneration=0", stBefore)
+	}
+	if cs := col.getOnlineVectorCollectionState(); cs != nil {
+		cs.mu.RLock()
+		idxState := cs.indexes[def.Name]
+		cs.mu.RUnlock()
+		if idxState != nil && idxState.compacting.Load() {
+			t.Fatal("VectorIndexStatus unexpectedly scheduled background auto-compaction")
+		}
+	}
+
+	// First search reuses the overflowed hydrated snapshot and MUST trigger
+	// background auto-compaction without any additional mutation or explicit
+	// RebuildVectorIndex/CompactVectorIndex call.
+	deadline := time.Now().Add(15 * time.Second)
+	var lastErr error
+	for time.Now().Before(deadline) {
+		resp, err := col.SearchVectorIndex(VectorIndexSearchOptions{
+			IndexName:                 def.Name,
+			Query:                     vecs[0],
+			TopK:                      5,
+			EfSearch:                  32,
+			QueryMode:                 VectorIndexQueryModeQuantizedRerank,
+			QuantizedIndexName:        testOnlineDeltaQuantizedIndexName,
+			QuantizedRerankCandidates: 16,
+		})
+		if err == nil {
+			if len(resp.Results) == 0 || string(resp.Results[0].ID) != "ov-auto-0000" {
+				t.Fatalf("post-auto-compact results=%+v want top-1 ov-auto-0000", resp.Results)
+			}
+			stAfter, statusErr := col.VectorIndexStatus(def.Name)
+			if statusErr != nil {
+				t.Fatalf("VectorIndexStatus after auto-compact: %v", statusErr)
+			}
+			if !stAfter.Loaded || stAfter.BaseGraphGeneration == 0 {
+				t.Fatalf("status after auto-compact=%+v want Loaded=true BaseGraphGeneration>0", stAfter)
+			}
+			return
+		}
+		lastErr = err
+		if !errors.Is(err, ErrVectorIndexSearchUnavailable) {
+			t.Fatalf("unexpected search error while waiting for auto-compaction: %v", err)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatalf("overflowed index never auto-compacted after VectorIndexStatus + SearchVectorIndex: lastErr=%v", lastErr)
 }
 
 func TestVectorOnlineDelta_QuantizedRerank_MissingQuantizedAssetsFailsClosed(t *testing.T) {
