@@ -147,7 +147,7 @@ type COWDecodeFunc func(frame FrameHeader, payload, dst []byte) ([]byte, error)
 
 const cowMaxPrefix = FrameHeaderSize + MaxFrameK*8 + (MaxFrameK+1)*4
 
-func cowReadHeader(f io.ReaderAt, ptr page.ValuePtr, header []byte, limits COWReadLimits, leaf bool) (uint32, error) {
+func cowReadHeader(f *os.File, ptr page.ValuePtr, header []byte, limits COWReadLimits, leaf bool) (uint32, error) {
 	if err := cowCheckReadSource(f, ptr, limits, leaf); err != nil {
 		return 0, err
 	}
@@ -157,8 +157,8 @@ func cowReadHeader(f io.ReaderAt, ptr page.ValuePtr, header []byte, limits COWRe
 	return cowCheckReadHeader(ptr, header, limits)
 }
 
-func cowCheckReadSource(f io.ReaderAt, ptr page.ValuePtr, limits COWReadLimits, leaf bool) error {
-	if isNilReaderAt(f) || ptr.Offset < 4 || ptr.Offset-4 > math.MaxInt64 || isLeafLogFileID(ptr.FileID) != leaf || (leaf && !allowsCompactLeafLogPayload(ptr.FileID, readerAtName(f))) {
+func cowCheckReadSource(f *os.File, ptr page.ValuePtr, limits COWReadLimits, leaf bool) error {
+	if f == nil || ptr.Offset < 4 || ptr.Offset-4 > math.MaxInt64 || isLeafLogFileID(ptr.FileID) != leaf || (leaf && !allowsCompactLeafLogPayload(ptr.FileID, f.Name())) {
 		return ErrCOWReadUnsupported
 	}
 	maxInt := uint64(^uint(0) >> 1)
@@ -392,7 +392,13 @@ func (f *File) InspectCOWLeafRecordPinnedInto(ptr page.ValuePtr, limits COWReadL
 			if readErr != nil && readErr != io.EOF {
 				return COWRecordShape{}, nil, false, readErr
 			}
-			shape, err := inspectCOWMetadataCore(f.readerAt(), ptr, limits, readScratch[:available], true, false)
+			var shape COWRecordShape
+			var err error
+			if f.File == nil && f.remote != nil {
+				shape, err = inspectCOWMetadataCoreRemote(f.remote, ptr, limits, readScratch[:available], true, false)
+			} else {
+				shape, err = inspectCOWMetadataCore(f.File, ptr, limits, readScratch[:available], true, false)
+			}
 			if err != nil {
 				return COWRecordShape{}, nil, false, err
 			}
@@ -402,7 +408,13 @@ func (f *File) InspectCOWLeafRecordPinnedInto(ptr page.ValuePtr, limits COWReadL
 			return shape, nil, false, nil
 		}
 	}
-	shape, err := inspectCOWLeafReadAt(f.readerAt(), ptr, limits)
+	var shape COWRecordShape
+	var err error
+	if f.File == nil && f.remote != nil {
+		shape, err = inspectCOWRecordRemote(f.remote, ptr, limits, true)
+	} else {
+		shape, err = inspectCOWLeafReadAt(f.File, ptr, limits)
+	}
 	if err != nil {
 		return COWRecordShape{}, nil, false, err
 	}
@@ -517,13 +529,16 @@ func (f *File) inspectCOWRecord(ptr page.ValuePtr, limits COWReadLimits, leaf bo
 	}
 	if input := f.cowMappedSliceFromData(data, verifiedSize, ptr, limits, recordBytes); input != nil {
 		f.recordMmapReadHit(ptr.Offset)
-		return inspectCOWMetadata(f.readerAt(), ptr, limits, input, leaf)
+		return inspectCOWMetadata(f.File, ptr, limits, input, leaf)
 	}
 	f.mmapReadFallbackReadAt.Add(1)
-	if leaf {
-		return inspectCOWLeafReadAt(f.readerAt(), ptr, limits)
+	if f.File == nil && f.remote != nil {
+		return inspectCOWRecordRemote(f.remote, ptr, limits, leaf)
 	}
-	return inspectCOWRecord(f.readerAt(), ptr, limits, false)
+	if leaf {
+		return inspectCOWLeafReadAt(f.File, ptr, limits)
+	}
+	return inspectCOWRecord(f.File, ptr, limits, false)
 }
 
 // The caller has validated the source and holds the containing File's read
@@ -562,7 +577,7 @@ func cowLeafReadLimits(limits COWReadLimits) COWReadLimits {
 // no authority. EOF beyond that prefix is harmless, but missing metadata and
 // other read errors retain the ordinary inspector's failure behavior. This
 // buffer fits within the existing separately rounded inspection envelope.
-func inspectCOWLeafReadAt(f io.ReaderAt, ptr page.ValuePtr, limits COWReadLimits) (COWRecordShape, error) {
+func inspectCOWLeafReadAt(f *os.File, ptr page.ValuePtr, limits COWReadLimits) (COWRecordShape, error) {
 	var metadata [HeaderSize + cowMaxPrefix]byte
 	available, readErr := f.ReadAt(metadata[:], int64(ptr.Offset-4))
 	if readErr != nil && readErr != io.EOF {
@@ -571,11 +586,11 @@ func inspectCOWLeafReadAt(f io.ReaderAt, ptr page.ValuePtr, limits COWReadLimits
 	return inspectCOWMetadata(f, ptr, limits, metadata[:available], true)
 }
 
-func inspectCOWMetadata(f io.ReaderAt, ptr page.ValuePtr, limits COWReadLimits, metadata []byte, leaf bool) (COWRecordShape, error) {
+func inspectCOWMetadata(f *os.File, ptr page.ValuePtr, limits COWReadLimits, metadata []byte, leaf bool) (COWRecordShape, error) {
 	return inspectCOWMetadataCore(f, ptr, limits, metadata, leaf, true)
 }
 
-func inspectCOWMetadataCore(f io.ReaderAt, ptr page.ValuePtr, limits COWReadLimits, metadata []byte, leaf, computeDigest bool) (COWRecordShape, error) {
+func inspectCOWMetadataCore(f *os.File, ptr page.ValuePtr, limits COWReadLimits, metadata []byte, leaf, computeDigest bool) (COWRecordShape, error) {
 	if len(metadata) < HeaderSize {
 		return COWRecordShape{}, io.EOF
 	}
@@ -616,7 +631,7 @@ func inspectCOWMetadataCore(f io.ReaderAt, ptr page.ValuePtr, limits COWReadLimi
 	return inspectCOWValuePrefix(f, ptr, s, leaf, metadata)
 }
 
-func inspectCOWRecord(f io.ReaderAt, ptr page.ValuePtr, limits COWReadLimits, leaf bool) (COWRecordShape, error) {
+func inspectCOWRecord(f *os.File, ptr page.ValuePtr, limits COWReadLimits, leaf bool) (COWRecordShape, error) {
 	var header [HeaderSize]byte
 	n, err := cowReadHeader(f, ptr, header[:], limits, leaf)
 	if err != nil {
@@ -650,7 +665,7 @@ func inspectCOWRecord(f io.ReaderAt, ptr page.ValuePtr, limits COWReadLimits, le
 	return inspectCOWValuePrefix(f, ptr, s, leaf, nil)
 }
 
-func inspectCOWValuePrefix(f io.ReaderAt, ptr page.ValuePtr, s COWRecordShape, leaf bool, metadata []byte) (COWRecordShape, error) {
+func inspectCOWValuePrefix(f *os.File, ptr page.ValuePtr, s COWRecordShape, leaf bool, metadata []byte) (COWRecordShape, error) {
 	if !s.Compressed {
 		var valuePrefix [compactLeafPagePayloadHeaderSize]byte
 		v := min(uint64(len(valuePrefix)), s.ValueBytes)
@@ -915,7 +930,101 @@ func (f *File) readCOWRecordValue(ptr page.ValuePtr, shape COWRecordShape, paylo
 		return decodeCOWRecordInput(ptr, shape, true, leaf, false, input, nil, payloadScratch, rawScratch, decode)
 	}
 	f.mmapReadFallbackReadAt.Add(1)
-	return readCOWRecordAt(f.readerAt(), ptr, shape, true, leaf, payloadScratch, rawScratch, decode)
+	if f.File == nil && f.remote != nil {
+		return readCOWRecordAtRemote(f.remote, ptr, shape, true, leaf, payloadScratch, rawScratch, decode)
+	}
+	return readCOWRecordAt(f.File, ptr, shape, true, leaf, payloadScratch, rawScratch, decode)
+}
+
+func inspectCOWRecordRemote(r *remoteSegmentSource, ptr page.ValuePtr, limits COWReadLimits, leaf bool) (COWRecordShape, error) {
+	if r == nil || r.reader == nil {
+		return COWRecordShape{}, ErrCOWReadUnsupported
+	}
+	var metadata [HeaderSize + cowMaxPrefix]byte
+	available, readErr := r.ReadAt(metadata[:], int64(ptr.Offset-4))
+	if readErr != nil && readErr != io.EOF {
+		return COWRecordShape{}, readErr
+	}
+	return inspectCOWMetadataCoreRemote(r, ptr, limits, metadata[:available], leaf, true)
+}
+
+func inspectCOWMetadataCoreRemote(r *remoteSegmentSource, ptr page.ValuePtr, limits COWReadLimits, metadata []byte, leaf, computeDigest bool) (COWRecordShape, error) {
+	if r == nil || r.reader == nil {
+		return COWRecordShape{}, ErrCOWReadUnsupported
+	}
+	available := len(metadata)
+	if available < HeaderSize {
+		return COWRecordShape{}, io.EOF
+	}
+	header := metadata[:HeaderSize]
+	n, err := cowCheckReadHeader(ptr, header, limits)
+	if err != nil {
+		return COWRecordShape{}, err
+	}
+	p := 0
+	if header[5]&recordFlagGrouped != 0 {
+		if n < FrameHeaderSize {
+			return COWRecordShape{}, ErrCorrupt
+		}
+		if available < HeaderSize+FrameHeaderSize {
+			return COWRecordShape{}, io.EOF
+		}
+		k := int(metadata[HeaderSize+2])
+		if k == 0 {
+			return COWRecordShape{}, ErrCorrupt
+		}
+		p = FrameHeaderSize + k*8 + (k+1)*4
+		if uint64(p) > uint64(n) {
+			return COWRecordShape{}, ErrCorrupt
+		}
+		if available < HeaderSize+p {
+			return COWRecordShape{}, io.EOF
+		}
+	}
+	var s COWRecordShape
+	if computeDigest {
+		s, err = cowShape(header, metadata[HeaderSize:HeaderSize+p], metadata[:HeaderSize+p], n, ptr, limits)
+	} else {
+		s, err = cowShapeCore(header, metadata[HeaderSize:HeaderSize+p], n, ptr, limits)
+	}
+	if err != nil {
+		return COWRecordShape{}, err
+	}
+	if !s.Compressed {
+		var valuePrefix [compactLeafPagePayloadHeaderSize]byte
+		v := min(uint64(len(valuePrefix)), s.ValueBytes)
+		start := uint64(HeaderSize) + uint64(s.prefix) + uint64(s.valueStart)
+		if start+v <= uint64(available) {
+			copy(valuePrefix[:int(v)], metadata[start:start+v])
+		} else {
+			if _, err := r.ReadAt(valuePrefix[:int(v)], int64(ptr.Offset-4)+int64(start)); err != nil {
+				return COWRecordShape{}, err
+			}
+		}
+		if templ.IsEncodedPayload(valuePrefix[:int(v)]) || (!leaf && HasCompactLeafLogPayload(valuePrefix[:int(v)])) {
+			return COWRecordShape{}, ErrCOWReadUnsupported
+		}
+		if leaf {
+			if HasCompactLeafLogPayload(valuePrefix[:int(v)]) {
+				prefixLen := uint64(binary.LittleEndian.Uint16(valuePrefix[len(compactLeafPagePayloadMagic):]))
+				suffixLen := uint64(binary.LittleEndian.Uint16(valuePrefix[len(compactLeafPagePayloadMagic)+2:]))
+				compactLen := uint64(compactLeafPagePayloadHeaderSize) + prefixLen + suffixLen
+				if prefixLen < page.PageHeaderSize || prefixLen+suffixLen > page.PageSize || compactLen > page.PageSize || compactLen != s.ValueBytes {
+					return COWRecordShape{}, ErrCorrupt
+				}
+			} else if s.ValueBytes != page.PageSize {
+				return COWRecordShape{}, ErrCorrupt
+			}
+		}
+	}
+	s.leaf = leaf
+	return s, nil
+}
+
+func readCOWRecordAtRemote(r *remoteSegmentSource, ptr page.ValuePtr, shape COWRecordShape, verifyCRC, leaf bool, payloadScratch, rawScratch []byte, decode COWDecodeFunc) ([]byte, error) {
+	input := payloadScratch[:int(shape.RecordBytes):int(shape.RecordBytes)]
+	readBytes, readErr := r.ReadAt(input, int64(ptr.Offset-4))
+	return decodeCOWRecordInput(ptr, shape, verifyCRC, leaf, false, input[:readBytes:readBytes], readErr, nil, rawScratch, decode)
 }
 
 func cowLeafPageFits(shape COWRecordShape, pageDst []byte) bool {
@@ -986,7 +1095,7 @@ func cowRecordScratchFits(ptr page.ValuePtr, shape COWRecordShape, payloadScratc
 		(!shape.Compressed || uint64(cap(rawScratch)) >= shape.RawBytes)
 }
 
-func readCOWRecordAt(f io.ReaderAt, ptr page.ValuePtr, shape COWRecordShape, verifyCRC, leaf bool, payloadScratch, rawScratch []byte, decode COWDecodeFunc) ([]byte, error) {
+func readCOWRecordAt(f *os.File, ptr page.ValuePtr, shape COWRecordShape, verifyCRC, leaf bool, payloadScratch, rawScratch []byte, decode COWDecodeFunc) ([]byte, error) {
 	input := payloadScratch[:int(shape.RecordBytes):int(shape.RecordBytes)]
 	readBytes, readErr := f.ReadAt(input, int64(ptr.Offset-4))
 	return decodeCOWRecordInput(ptr, shape, verifyCRC, leaf, false, input[:readBytes:readBytes], readErr, nil, rawScratch, decode)

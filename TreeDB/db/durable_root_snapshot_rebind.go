@@ -64,7 +64,7 @@ func RebindDurableRootSnapshotLayoutWithRemotePathsV1(ctx context.Context, dir, 
 		return fmt.Errorf("%w: durable-root snapshot rebind requires durable rename and removal namespaces", rootpublication.ErrNamespacePersistenceUnsupported)
 	}
 	if _, err := os.Stat(filepath.Join(dir, primaryIndexFileName)); err == nil {
-		return rebindDurablePrimarySnapshotLayoutV5(ctx, dir, sideRoot)
+		return rebindDurablePrimarySnapshotLayoutV5(ctx, dir, sideRoot, remotePaths)
 	} else if !os.IsNotExist(err) {
 		return err
 	}
