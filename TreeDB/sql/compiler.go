@@ -939,7 +939,7 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 				} else {
 					base = c.stripPrimaryPrefix(base)
 					full := append([]string{base}, n.Path...)
-					out = query.Field(strings.Join(full, "."))
+					out = query.Call("COALESCE", query.Field(strings.Join(full, ".")), query.Call("JSON_EXTRACT", query.Field(base), query.Lit(query.StringValue("$."+strings.Join(n.Path, ".")))))
 				}
 			}
 		} else {

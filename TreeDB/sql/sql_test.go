@@ -3165,3 +3165,24 @@ func TestSQLReviewFixesRound31(t *testing.T) {
 		})
 	}
 }
+
+func TestSQLReviewFixesRound32(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "t"}); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	if _, err := db.Exec(`INSERT INTO t (_id, doc) VALUES ('1', '{"s":"{\"v\":6}"}')`); err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+	var a, b, c int64
+	if err := db.QueryRow(`SELECT s->'v', COALESCE(s, s)->'v', JSON_EXTRACT(s, '$.v') FROM t WHERE s->'v' = 6`).Scan(&a, &b, &c); err != nil {
+		t.Fatalf("query: %v", err)
+	}
+	if a != 6 || b != 6 || c != 6 {
+		t.Fatalf("got (%d, %d, %d), want (6, 6, 6)", a, b, c)
+	}
+}
