@@ -1339,3 +1339,228 @@ func TestMongoGatewayAggregateQueryIR_P26_ErrorMessagesNoShellExpansion(t *testi
 		t.Fatalf("expected error containing \"must start with '$'\", got: %v", err)
 	}
 }
+
+func TestMongoGatewayAggregateQueryIR_PostGroupMatchOnID(t *testing.T) {
+	_, client, cleanup := startOfficialDriverServerWithOptions(t, collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	coll := client.Database("app").Collection("pg_match_id")
+	_, err := coll.InsertMany(ctx, []any{
+		bson.D{{Key: "_id", Value: "1"}, {Key: "dept", Value: "a"}, {Key: "tier", Value: "t1"}, {Key: "salary", Value: int32(100)}},
+		bson.D{{Key: "_id", Value: "2"}, {Key: "dept", Value: "b"}, {Key: "tier", Value: "t1"}, {Key: "salary", Value: int32(200)}},
+		bson.D{{Key: "_id", Value: "3"}, {Key: "dept", Value: "eng"}, {Key: "tier", Value: "t2"}, {Key: "salary", Value: int32(300)}},
+		bson.D{{Key: "_id", Value: "4"}, {Key: "dept", Value: "eng"}, {Key: "tier", Value: "t2"}, {Key: "salary", Value: int32(400)}},
+	})
+	if err != nil {
+		t.Fatalf("InsertMany: %v", err)
+	}
+
+	// 1. Post-group $match with equality on single-field _id.
+	cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+		{{Key: "$group", Value: bson.D{{Key: "_id", Value: "$dept"}, {Key: "total", Value: bson.D{{Key: "$sum", Value: "$salary"}}}}}},
+		{{Key: "$match", Value: bson.D{{Key: "_id", Value: "eng"}}}},
+	})
+	if err != nil {
+		t.Fatalf("Aggregate post-group $match _id eq: %v", err)
+	}
+	var rows []bson.M
+	if err := cur.All(ctx, &rows); err != nil {
+		t.Fatalf("cur.All eq: %v", err)
+	}
+	if len(rows) != 1 || rows[0]["_id"] != "eng" || toInt64Test(rows[0]["total"]) != 700 {
+		t.Fatalf("post-group $match _id eq rows=%+v want [{_id:eng total:700}]", rows)
+	}
+
+	// 2. Post-group $match with range predicate ($gte) on single-field _id.
+	cur, err = coll.Aggregate(ctx, mongo.Pipeline{
+		{{Key: "$group", Value: bson.D{{Key: "_id", Value: "$dept"}, {Key: "total", Value: bson.D{{Key: "$sum", Value: "$salary"}}}}}},
+		{{Key: "$match", Value: bson.D{{Key: "_id", Value: bson.D{{Key: "$gte", Value: "b"}}}}}},
+		{{Key: "$sort", Value: bson.D{{Key: "_id", Value: int32(1)}}}},
+	})
+	if err != nil {
+		t.Fatalf("Aggregate post-group $match _id $gte: %v", err)
+	}
+	rows = nil
+	if err := cur.All(ctx, &rows); err != nil {
+		t.Fatalf("cur.All $gte: %v", err)
+	}
+	if len(rows) != 2 ||
+		rows[0]["_id"] != "b" || toInt64Test(rows[0]["total"]) != 200 ||
+		rows[1]["_id"] != "eng" || toInt64Test(rows[1]["total"]) != 700 {
+		t.Fatalf("post-group $match _id $gte rows=%+v want [{_id:b total:200} {_id:eng total:700}]", rows)
+	}
+
+	// 3. Reject post-group $match on _id when _id: null.
+	_, err = coll.Aggregate(ctx, mongo.Pipeline{
+		{{Key: "$group", Value: bson.D{{Key: "_id", Value: nil}, {Key: "total", Value: bson.D{{Key: "$sum", Value: "$salary"}}}}}},
+		{{Key: "$match", Value: bson.D{{Key: "_id", Value: nil}}}},
+	})
+	if err == nil || !strings.Contains(err.Error(), "Mongo gateway post-group $match on _id requires a single-field group _id") {
+		t.Fatalf("expected post-group $match on null _id to fail, got: %v", err)
+	}
+
+	// 4. Reject post-group $match on _id when composite _id.
+	_, err = coll.Aggregate(ctx, mongo.Pipeline{
+		{{Key: "$group", Value: bson.D{
+			{Key: "_id", Value: bson.D{{Key: "dept", Value: "$dept"}, {Key: "tier", Value: "$tier"}}},
+			{Key: "total", Value: bson.D{{Key: "$sum", Value: "$salary"}}},
+		}}},
+		{{Key: "$match", Value: bson.D{{Key: "_id.dept", Value: "eng"}}}},
+	})
+	if err == nil || !strings.Contains(err.Error(), "Mongo gateway post-group $match on _id requires a single-field group _id") {
+		t.Fatalf("expected post-group $match on composite _id to fail, got: %v", err)
+	}
+}
+
+func TestMongoGatewayAggregateQueryIR_PostGroupProjectNonSingleID(t *testing.T) {
+	_, client, cleanup := startOfficialDriverServerWithOptions(t, collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	coll := client.Database("app").Collection("pg_proj_nonsingle")
+	_, err := coll.InsertMany(ctx, []any{
+		bson.D{{Key: "_id", Value: "1"}, {Key: "dept", Value: "eng"}, {Key: "tier", Value: "t1"}, {Key: "salary", Value: int32(100)}},
+		bson.D{{Key: "_id", Value: "2"}, {Key: "dept", Value: "eng"}, {Key: "tier", Value: "t1"}, {Key: "salary", Value: int32(250)}},
+		bson.D{{Key: "_id", Value: "3"}, {Key: "dept", Value: "ops"}, {Key: "tier", Value: "t2"}, {Key: "salary", Value: int32(150)}},
+	})
+	if err != nil {
+		t.Fatalf("InsertMany: %v", err)
+	}
+
+	// Case A: Computed _id on groupIDNull ({_id: "$total"}) -> single _id key, no duplicate _id.
+	cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+		{{Key: "$group", Value: bson.D{{Key: "_id", Value: nil}, {Key: "total", Value: bson.D{{Key: "$sum", Value: "$salary"}}}}}},
+		{{Key: "$project", Value: bson.D{{Key: "_id", Value: "$total"}}}},
+	})
+	if err != nil {
+		t.Fatalf("Aggregate Case A: %v", err)
+	}
+	var rawRows []bson.Raw
+	if err := cur.All(ctx, &rawRows); err != nil {
+		t.Fatalf("cur.All Case A: %v", err)
+	}
+	if len(rawRows) != 1 {
+		t.Fatalf("Case A expected 1 row, got %d", len(rawRows))
+	}
+	elems, err := rawRows[0].Elements()
+	if err != nil {
+		t.Fatalf("Case A Elements: %v", err)
+	}
+	if len(elems) != 1 || elems[0].Key() != "_id" {
+		t.Fatalf("Case A expected single _id element without duplicate, got %v", rawRows[0])
+	}
+	var docA bson.M
+	if err := bson.Unmarshal(rawRows[0], &docA); err != nil {
+		t.Fatalf("Case A Unmarshal: %v", err)
+	}
+	if toInt64Test(docA["_id"]) != 500 {
+		t.Fatalf("Case A expected _id=500, got %+v", docA)
+	}
+
+	// Case B1: Plain {_id: 1} on groupIDNull -> emits ONLY _id: null, no leaked accumulators.
+	cur, err = coll.Aggregate(ctx, mongo.Pipeline{
+		{{Key: "$group", Value: bson.D{{Key: "_id", Value: nil}, {Key: "total", Value: bson.D{{Key: "$sum", Value: "$salary"}}}}}},
+		{{Key: "$project", Value: bson.D{{Key: "_id", Value: int32(1)}}}},
+	})
+	if err != nil {
+		t.Fatalf("Aggregate Case B1: %v", err)
+	}
+	rawRows = nil
+	if err := cur.All(ctx, &rawRows); err != nil {
+		t.Fatalf("cur.All Case B1: %v", err)
+	}
+	if len(rawRows) != 1 {
+		t.Fatalf("Case B1 expected 1 row, got %d", len(rawRows))
+	}
+	elems, err = rawRows[0].Elements()
+	if err != nil {
+		t.Fatalf("Case B1 Elements: %v", err)
+	}
+	if len(elems) != 1 || elems[0].Key() != "_id" || elems[0].Value().Type != bson.TypeNull {
+		t.Fatalf("Case B1 expected ONLY _id: null, got %v", rawRows[0])
+	}
+
+	// Case B2: Plain {_id: 1} on groupIDComposite -> emits ONLY _id: {dept, tier}, no leaked accumulators.
+	cur, err = coll.Aggregate(ctx, mongo.Pipeline{
+		{{Key: "$group", Value: bson.D{
+			{Key: "_id", Value: bson.D{{Key: "dept", Value: "$dept"}, {Key: "tier", Value: "$tier"}}},
+			{Key: "total", Value: bson.D{{Key: "$sum", Value: "$salary"}}},
+		}}},
+		{{Key: "$project", Value: bson.D{{Key: "_id", Value: int32(1)}}}},
+	})
+	if err != nil {
+		t.Fatalf("Aggregate Case B2: %v", err)
+	}
+	rawRows = nil
+	if err := cur.All(ctx, &rawRows); err != nil {
+		t.Fatalf("cur.All Case B2: %v", err)
+	}
+	if len(rawRows) != 2 {
+		t.Fatalf("Case B2 expected 2 rows, got %d", len(rawRows))
+	}
+	seen := map[string]bool{}
+	for _, rr := range rawRows {
+		es, err := rr.Elements()
+		if err != nil {
+			t.Fatalf("Case B2 Elements: %v", err)
+		}
+		if len(es) != 1 || es[0].Key() != "_id" {
+			t.Fatalf("Case B2 expected ONLY _id element, got %v", rr)
+		}
+		var m bson.M
+		if err := bson.Unmarshal(rr, &m); err != nil {
+			t.Fatalf("Case B2 Unmarshal: %v", err)
+		}
+		idDoc := bsonDocToMap(t, m["_id"])
+		seen[fmt.Sprintf("%v/%v", idDoc["dept"], idDoc["tier"])] = true
+	}
+	if !seen["eng/t1"] || !seen["ops/t2"] {
+		t.Fatalf("Case B2 unexpected composite _id set: %+v", seen)
+	}
+}
+
+func TestMongoGatewayAggregateQueryIR_RejectProjectAfterCount(t *testing.T) {
+	srv, client, cleanup := startOfficialDriverServerWithOptions(t, collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	coll := client.Database("app").Collection("reject_proj_count")
+	_, err := coll.InsertOne(ctx, bson.D{{Key: "_id", Value: "1"}, {Key: "a", Value: int32(1)}})
+	if err != nil {
+		t.Fatalf("InsertOne: %v", err)
+	}
+
+	// Live Query IR path: computed $project after $count returns BadValue.
+	_, err = coll.Aggregate(ctx, mongo.Pipeline{
+		{{Key: "$count", Value: "total"}},
+		{{Key: "$project", Value: bson.D{{Key: "t", Value: "$total"}}}},
+	})
+	if err == nil || !strings.Contains(err.Error(), "Mongo gateway aggregate $project after $count is not supported") {
+		t.Fatalf("expected computed $project after $count to fail, got: %v", err)
+	}
+
+	// Direct compiler path: plain inclusion $project after $count also fails closed.
+	gwName, err := gatewayCollectionName("app", "reject_proj_count")
+	if err != nil {
+		t.Fatalf("gatewayCollectionName: %v", err)
+	}
+	s1, err := marshalDocument(bson.D{{Key: "$count", Value: "total"}})
+	if err != nil {
+		t.Fatalf("marshalDocument s1: %v", err)
+	}
+	s2, err := marshalDocument(bson.D{{Key: "$project", Value: bson.D{{Key: "total", Value: int32(1)}}}})
+	if err != nil {
+		t.Fatalf("marshalDocument s2: %v", err)
+	}
+	_, err = srv.compileMongoAggregatePipeline("app", "reject_proj_count", gwName, []wire.Document{s1, s2}, 0)
+	if err == nil || !strings.Contains(err.Error(), "Mongo gateway aggregate $project after $count is not supported") {
+		t.Fatalf("expected compileMongoAggregatePipeline $project after $count to fail, got: %v", err)
+	}
+}

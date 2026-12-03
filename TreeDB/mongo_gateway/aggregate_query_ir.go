@@ -207,12 +207,15 @@ func (s *Server) compileMongoAggregatePipeline(
 			if !ok {
 				return nil, errors.New("Mongo gateway aggregate $match value must be a document")
 			}
-			expr, err := compileMongoMatchFilter(wire.Document(matchDoc))
+			expr, err := compileMongoMatchFilter(wire.Document(matchDoc), hasGroup)
 			if err != nil {
 				return nil, err
 			}
 			if expr != nil {
 				if hasGroup {
+					if compiled.groupIDKind != groupIDSingle && exprReferencesField(expr, "_id") {
+						return nil, errors.New("Mongo gateway post-group $match on _id requires a single-field group _id")
+					}
 					if compiled.groupIDKind == groupIDSingle {
 						expr = rewriteExprFieldRef(expr, "_id", "__treedb_group_id")
 					}
@@ -297,6 +300,9 @@ func (s *Server) compileMongoAggregatePipeline(
 			if hasProject {
 				return nil, errors.New("Mongo gateway aggregate supports at most one $project stage")
 			}
+			if hasGroup && compiled.outputMode == aggOutputCount {
+				return nil, errors.New("Mongo gateway aggregate $project after $count is not supported")
+			}
 			hasProject = true
 			projDoc, ok := stageVal.DocumentOK()
 			if !ok {
@@ -343,10 +349,20 @@ func (s *Server) compileMongoAggregatePipeline(
 							compiled.projectCols = append(compiled.projectCols, ne.Name)
 						}
 					default:
-						// For groupIDNull, groupIDConst, groupIDComposite (and $count), _id is synthesized
-						// during row encoding when includeID is true. Fail closed if a computed expression
+						// For groupIDNull, groupIDConst, groupIDComposite, _id is synthesized
+						// during row encoding when includeID is true, unless a computed _id
+						// expression replaces it. Fail closed if a computed expression
 						// references $_id directly.
-						if compiled.groupIDKind == groupIDComposite && parsedProj.includeID {
+						hasComputedID := false
+						for _, ne := range parsedProj.namedExprs {
+							if ne.Name == "_id" && !(ne.Expr != nil && ne.Expr.Kind == query.ExprFieldRef && ne.Expr.Path == "_id") {
+								hasComputedID = true
+								break
+							}
+						}
+						if hasComputedID {
+							compiled.includeID = false
+						} else if compiled.groupIDKind == groupIDComposite && parsedProj.includeID {
 							for ki, kName := range compiled.groupCompositeIDs {
 								postGroupProjs = append(postGroupProjs, query.NamedExpr{
 									Name: fmt.Sprintf("__treedb_gid_%d", ki),
@@ -616,7 +632,7 @@ func parseVectorSearchStage(doc wire.Document) (*query.VectorSearchSpec, *query.
 			if !ok {
 				return nil, nil, "", errors.New("Mongo gateway $vectorSearch filter must be a document")
 			}
-			fe, err := compileMongoMatchFilter(wire.Document(fdoc))
+			fe, err := compileMongoMatchFilter(wire.Document(fdoc), false)
 			if err != nil {
 				return nil, nil, "", err
 			}
@@ -745,7 +761,7 @@ func parseTextSearchStage(doc wire.Document) (*query.TextSearchSpec, *query.Expr
 			if !ok {
 				return nil, nil, errors.New("Mongo gateway $search filter must be a document")
 			}
-			fe, err := compileMongoMatchFilter(wire.Document(fdoc))
+			fe, err := compileMongoMatchFilter(wire.Document(fdoc), false)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -805,7 +821,7 @@ func parseTextSearchStage(doc wire.Document) (*query.TextSearchSpec, *query.Expr
 								}
 							}
 						} else if len(subElems) > 0 {
-							fe, err := compileMongoMatchFilter(wire.Document(subdoc))
+							fe, err := compileMongoMatchFilter(wire.Document(subdoc), false)
 							if err != nil {
 								return nil, nil, err
 							}
@@ -1195,7 +1211,7 @@ func parseSortStageToOrderBy(doc wire.Document, compiled *compiledMongoAggregate
 }
 
 // compileMongoMatchFilter compiles a MongoDB $match filter document into a TreeDB/query Expr.
-func compileMongoMatchFilter(doc wire.Document) (*query.Expr, error) {
+func compileMongoMatchFilter(doc wire.Document, postGroup bool) (*query.Expr, error) {
 	elems, err := bson.Raw(doc).Elements()
 	if err != nil {
 		return nil, err
@@ -1220,7 +1236,7 @@ func compileMongoMatchFilter(doc wire.Document) (*query.Expr, error) {
 				if !ok {
 					return nil, errors.New("Mongo gateway $match $and elements must be documents")
 				}
-				e, err := compileMongoMatchFilter(wire.Document(d))
+				e, err := compileMongoMatchFilter(wire.Document(d), postGroup)
 				if err != nil {
 					return nil, err
 				}
@@ -1240,7 +1256,7 @@ func compileMongoMatchFilter(doc wire.Document) (*query.Expr, error) {
 				if !ok {
 					return nil, errors.New("Mongo gateway $match $or elements must be documents")
 				}
-				e, err := compileMongoMatchFilter(wire.Document(d))
+				e, err := compileMongoMatchFilter(wire.Document(d), postGroup)
 				if err != nil {
 					return nil, err
 				}
@@ -1265,7 +1281,7 @@ func compileMongoMatchFilter(doc wire.Document) (*query.Expr, error) {
 				if !ok {
 					return nil, errors.New("Mongo gateway $match $nor elements must be documents")
 				}
-				e, err := compileMongoMatchFilter(wire.Document(d))
+				e, err := compileMongoMatchFilter(wire.Document(d), postGroup)
 				if err != nil {
 					return nil, err
 				}
@@ -1282,7 +1298,7 @@ func compileMongoMatchFilter(doc wire.Document) (*query.Expr, error) {
 			if strings.HasPrefix(key, "$") {
 				return nil, fmt.Errorf("Mongo gateway $match does not support operator %q", key)
 			}
-			e, err := compileMongoFieldPredicate(key, val)
+			e, err := compileMongoFieldPredicate(key, val, postGroup)
 			if err != nil {
 				return nil, err
 			}
@@ -1293,8 +1309,8 @@ func compileMongoMatchFilter(doc wire.Document) (*query.Expr, error) {
 	return root, nil
 }
 
-func bsonPredicateValueToQueryValue(field string, v bson.RawValue) (query.Value, error) {
-	if field == "_id" {
+func bsonPredicateValueToQueryValue(field string, v bson.RawValue, postGroup bool) (query.Value, error) {
+	if field == "_id" && !postGroup {
 		enc, err := encodePrimaryKey(v)
 		if err != nil {
 			return query.NullValue(), err
@@ -1304,7 +1320,7 @@ func bsonPredicateValueToQueryValue(field string, v bson.RawValue) (query.Value,
 	return bsonRawToQueryValue(v)
 }
 
-func bsonPredicateArrayToQueryValues(field string, v bson.RawValue) ([]query.Value, error) {
+func bsonPredicateArrayToQueryValues(field string, v bson.RawValue, postGroup bool) ([]query.Value, error) {
 	arr, ok := v.ArrayOK()
 	if !ok {
 		return nil, errors.New("value must be an array")
@@ -1315,7 +1331,7 @@ func bsonPredicateArrayToQueryValues(field string, v bson.RawValue) ([]query.Val
 	}
 	out := make([]query.Value, len(vals))
 	for i, elem := range vals {
-		qv, err := bsonPredicateValueToQueryValue(field, elem)
+		qv, err := bsonPredicateValueToQueryValue(field, elem, postGroup)
 		if err != nil {
 			return nil, err
 		}
@@ -1324,7 +1340,7 @@ func bsonPredicateArrayToQueryValues(field string, v bson.RawValue) ([]query.Val
 	return out, nil
 }
 
-func compileMongoFieldPredicate(field string, val bson.RawValue) (*query.Expr, error) {
+func compileMongoFieldPredicate(field string, val bson.RawValue, postGroup bool) (*query.Expr, error) {
 	fieldExpr := query.Field(field)
 	if val.Type == bson.TypeEmbeddedDocument {
 		subDoc := val.Document()
@@ -1345,19 +1361,19 @@ func compileMongoFieldPredicate(field string, val bson.RawValue) (*query.Expr, e
 				var pred *query.Expr
 				switch op {
 				case "$eq":
-					qv, err := bsonPredicateValueToQueryValue(field, ov)
+					qv, err := bsonPredicateValueToQueryValue(field, ov, postGroup)
 					if err != nil {
 						return nil, err
 					}
 					pred = query.Eq(fieldExpr, query.Lit(qv))
 				case "$ne":
-					qv, err := bsonPredicateValueToQueryValue(field, ov)
+					qv, err := bsonPredicateValueToQueryValue(field, ov, postGroup)
 					if err != nil {
 						return nil, err
 					}
 					pred = query.Neq(fieldExpr, query.Lit(qv))
 				case "$gt":
-					if field == "_id" {
+					if field == "_id" && !postGroup {
 						return nil, errors.New("Mongo gateway aggregate $match does not support range predicate $gt on _id")
 					}
 					qv, err := bsonRawToQueryValue(ov)
@@ -1366,7 +1382,7 @@ func compileMongoFieldPredicate(field string, val bson.RawValue) (*query.Expr, e
 					}
 					pred = query.Gt(fieldExpr, query.Lit(qv))
 				case "$gte":
-					if field == "_id" {
+					if field == "_id" && !postGroup {
 						return nil, errors.New("Mongo gateway aggregate $match does not support range predicate $gte on _id")
 					}
 					qv, err := bsonRawToQueryValue(ov)
@@ -1375,7 +1391,7 @@ func compileMongoFieldPredicate(field string, val bson.RawValue) (*query.Expr, e
 					}
 					pred = query.Gte(fieldExpr, query.Lit(qv))
 				case "$lt":
-					if field == "_id" {
+					if field == "_id" && !postGroup {
 						return nil, errors.New("Mongo gateway aggregate $match does not support range predicate $lt on _id")
 					}
 					qv, err := bsonRawToQueryValue(ov)
@@ -1384,7 +1400,7 @@ func compileMongoFieldPredicate(field string, val bson.RawValue) (*query.Expr, e
 					}
 					pred = query.Lt(fieldExpr, query.Lit(qv))
 				case "$lte":
-					if field == "_id" {
+					if field == "_id" && !postGroup {
 						return nil, errors.New("Mongo gateway aggregate $match does not support range predicate $lte on _id")
 					}
 					qv, err := bsonRawToQueryValue(ov)
@@ -1393,13 +1409,13 @@ func compileMongoFieldPredicate(field string, val bson.RawValue) (*query.Expr, e
 					}
 					pred = query.Lte(fieldExpr, query.Lit(qv))
 				case "$in":
-					list, err := bsonPredicateArrayToQueryValues(field, ov)
+					list, err := bsonPredicateArrayToQueryValues(field, ov, postGroup)
 					if err != nil {
 						return nil, fmt.Errorf("Mongo gateway $in on %q: %w", field, err)
 					}
 					pred = query.In(fieldExpr, list...)
 				case "$nin":
-					list, err := bsonPredicateArrayToQueryValues(field, ov)
+					list, err := bsonPredicateArrayToQueryValues(field, ov, postGroup)
 					if err != nil {
 						return nil, fmt.Errorf("Mongo gateway $nin on %q: %w", field, err)
 					}
@@ -1440,7 +1456,7 @@ func compileMongoFieldPredicate(field string, val bson.RawValue) (*query.Expr, e
 					}
 					pred = query.Eq(query.Call("ARRAY_LENGTH", fieldExpr), query.Lit(query.Int64Value(n)))
 				case "$not":
-					inner, err := compileMongoFieldPredicate(field, ov)
+					inner, err := compileMongoFieldPredicate(field, ov, postGroup)
 					if err != nil {
 						return nil, err
 					}
@@ -1460,7 +1476,7 @@ func compileMongoFieldPredicate(field string, val bson.RawValue) (*query.Expr, e
 		p, opts := val.Regex()
 		return query.Regex(fieldExpr, p, strings.Contains(opts, "i")), nil
 	}
-	qv, err := bsonPredicateValueToQueryValue(field, val)
+	qv, err := bsonPredicateValueToQueryValue(field, val, postGroup)
 	if err != nil {
 		return nil, err
 	}
@@ -2025,15 +2041,17 @@ func encodeGroupRowToRawBSON(dst []byte, compiled *compiledMongoAggregate, row *
 				}
 			}
 		}
-		for ci, colName := range row.Columns {
-			if strings.HasPrefix(colName, "__treedb_gid_") {
-				continue
-			}
-			if _, excl := compiled.excludedFields[colName]; excl {
-				continue
-			}
-			if ci < len(row.Values) {
-				b = appendQueryValueBSONElement(b, colName, row.Values[ci])
+		if len(compiled.projectCols) > 0 {
+			for ci, colName := range row.Columns {
+				if strings.HasPrefix(colName, "__treedb_gid_") {
+					continue
+				}
+				if _, excl := compiled.excludedFields[colName]; excl {
+					continue
+				}
+				if ci < len(row.Values) {
+					b = appendQueryValueBSONElement(b, colName, row.Values[ci])
+				}
 			}
 		}
 		return bsoncore.AppendDocumentEnd(b, idx)
