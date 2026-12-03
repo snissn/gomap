@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"math"
 	"net"
 	"os"
 	"path/filepath"
@@ -758,5 +759,232 @@ func TestConcurrentSessionCountsAndRace(t *testing.T) {
 	afterH := counts['H'].Load()
 	if afterH-beforeH != 200 {
 		t.Fatalf("expected 200 'H' RPCs counted across 4 workers, got %d", afterH-beforeH)
+	}
+}
+
+func TestPrimaryRangeScanThenUpdateDetectsConflict(t *testing.T) {
+	dir := t.TempDir()
+	db := openTestDB(t, dir)
+	defer db.Close()
+
+	tc1, close1 := startSessionPipe(t, db)
+	defer close1()
+	tc2, close2 := startSessionPipe(t, db)
+	defer close2()
+
+	// Seed id=15, bucket=5.
+	tc1.mustCall([]byte("Bbench"))
+	tc1.mustCall(encodeMuts('M', mutItem{op: 1, id: 15, bucket: 5, payload: []byte("orig")}))
+	tc1.mustCall([]byte{'C'})
+
+	// Verify directly that a primary range scan ('R') does NOT populate readCache
+	// (because Iterator does not call s.tx.GetAppend(pk)/s.tx.Has(pk) to record pk in ConditionalTxn's read-set).
+	{
+		s := conn{db: db, out: make([]byte, frameHeaderLen, 4096), tmp: make([]byte, 0, 512)}
+		if _, err := s.dispatch([]byte("Bbench"), s.out[:frameHeaderLen]); err != nil {
+			t.Fatalf("Bbench failed: %v", err)
+		}
+		reqDirect := []byte{'R', primary}
+		reqDirect = le.AppendUint64(reqDirect, uint64(10))
+		reqDirect = le.AppendUint64(reqDirect, uint64(20))
+		reqDirect = append(reqDirect, 0)
+		if _, err := s.dispatch(reqDirect, s.out[:frameHeaderLen]); err != nil {
+			_ = s.finish(false)
+			t.Fatalf("direct 'R' failed: %v", err)
+		}
+		if bucket, cached := s.findReadMeta(15); cached {
+			_ = s.finish(false)
+			t.Fatalf("primary range scan 'R' must NOT populate readCache (got cached bucket=%d for id=15 without GetAppend/Has)", bucket)
+		}
+		_ = s.finish(false)
+	}
+
+	// Txn 1 runs 'B' -> 'R' (primary range scan covering id=15, bucket=5).
+	tc1.mustCall([]byte("Bbench"))
+	reqR := []byte{'R', primary}
+	reqR = le.AppendUint64(reqR, uint64(10))
+	reqR = le.AppendUint64(reqR, uint64(20))
+	reqR = append(reqR, 0)
+	cid, term, rows := decodePage(tc1.mustCall(reqR), true, false)
+	if !term || cid != 0 || len(rows) != 1 || rows[0].id != 15 || rows[0].bucket != 5 {
+		t.Fatalf("unexpected range scan result: cid=%d term=%v rows=%+v", cid, term, rows)
+	}
+
+	// Txn 2 concurrently commits UPDATE moving id=15 to bucket=99.
+	tc2.mustCall([]byte("Bbench"))
+	tc2.mustCall(encodeMuts('M', mutItem{op: 2, id: 15, bucket: 99, payload: []byte("winner")}))
+	tc2.mustCall([]byte{'C'})
+
+	// Txn 1 runs 'M' (UPDATE id=15 bucket=20) -> 'C'; MUST fail with ErrConcurrentModification!
+	tc1.mustCall(encodeMuts('M', mutItem{op: 2, id: 15, bucket: 20, payload: []byte("loser")}))
+	_, err := tc1.call([]byte{'C'})
+	if err == nil {
+		t.Fatalf("expected conflict error on commit after primary range scan + concurrent update, got nil")
+	}
+	if !strings.Contains(err.Error(), td.ErrConcurrentModification.Error()) {
+		t.Fatalf("expected ErrConcurrentModification, got %v", err)
+	}
+
+	// Verify primary row still has bucket=99, payload="winner".
+	row, ok := decodeSingleRow(tc2.mustCall(append([]byte{'G'}, le.AppendUint64(nil, 15)...)))
+	if !ok || row.bucket != 99 || string(row.payload) != "winner" {
+		t.Fatalf("primary row corrupted after conflict: ok=%v row=%+v", ok, row)
+	}
+
+	// Verify secondary index has (99, 15) intact and ZERO orphans in buckets 5 or 20.
+	minI64 := int64(math.MinInt64)
+	maxI64 := int64(math.MaxInt64)
+	checkSec := func(bucket int64, wantIDs ...int64) {
+		t.Helper()
+		req := []byte{'d'}
+		req = le.AppendUint64(req, uint64(bucket))
+		req = le.AppendUint64(req, uint64(minI64))
+		req = le.AppendUint64(req, uint64(maxI64))
+		req = append(req, scanFlagOmitPayload)
+		_, _, got := decodePage(tc2.mustCall(req), true, true)
+		if len(got) != len(wantIDs) {
+			t.Fatalf("bucket %d secondary entries: got %+v, want %v", bucket, got, wantIDs)
+		}
+		for i, want := range wantIDs {
+			if got[i].id != want || got[i].bucket != bucket {
+				t.Fatalf("bucket %d entry[%d]: got %+v, want id=%d", bucket, i, got[i], want)
+			}
+		}
+	}
+	checkSec(99, 15)
+	checkSec(5)
+	checkSec(20)
+}
+
+func TestEchoRangeUnboundedAndNegativeBucketParity(t *testing.T) {
+	dir := t.TempDir()
+	db := openTestDB(t, dir)
+	defer db.Close()
+
+	tc, closeConn := startSessionPipe(t, db)
+	defer closeConn()
+
+	minI64 := int64(math.MinInt64)
+	maxI64 := int64(math.MaxInt64)
+
+	// 1. Primary unbounded echo range [MinInt64, MaxInt64] forward -> MUST return full 128-row page, not 1 row!
+	reqFwd := []byte{'h', primary}
+	reqFwd = le.AppendUint64(reqFwd, uint64(minI64))
+	reqFwd = le.AppendUint64(reqFwd, uint64(maxI64))
+	reqFwd = append(reqFwd, 0)
+	cid, term, rows := decodePage(tc.mustCall(reqFwd), true, false)
+	if term || cid == 0 || len(rows) != 128 {
+		t.Fatalf("unbounded forward primary echo range: cid=%d term=%v len=%d (want non-terminal 128 rows)", cid, term, len(rows))
+	}
+	if rows[0].id != minI64 || rows[1].id != minI64+1 || rows[0].bucket != 0 {
+		t.Fatalf("unexpected forward unbounded rows[0..1]: %+v %+v", rows[0], rows[1])
+	}
+	tc.mustCall(append([]byte{'X'}, le.AppendUint64(nil, cid)...))
+
+	// 2. Primary unbounded echo range [MinInt64, MaxInt64] reverse -> MUST return 128 rows!
+	reqRev := []byte{'h', primary}
+	reqRev = le.AppendUint64(reqRev, uint64(minI64))
+	reqRev = le.AppendUint64(reqRev, uint64(maxI64))
+	reqRev = append(reqRev, scanFlagReverse)
+	cid, term, rows = decodePage(tc.mustCall(reqRev), true, false)
+	if term || cid == 0 || len(rows) != 128 {
+		t.Fatalf("unbounded reverse primary echo range: cid=%d term=%v len=%d (want non-terminal 128 rows)", cid, term, len(rows))
+	}
+	if rows[0].id != maxI64 || rows[1].id != maxI64-1 || rows[0].bucket != 127 {
+		t.Fatalf("unexpected reverse unbounded rows[0..1]: %+v %+v", rows[0], rows[1])
+	}
+	tc.mustCall(append([]byte{'X'}, le.AppendUint64(nil, cid)...))
+
+	// 3. Composite secondary unbounded echo range (bucket=7, [MinInt64, MaxInt64]) forward & reverse!
+	for _, rev := range []bool{false, true} {
+		flags := byte(0)
+		if rev {
+			flags = scanFlagReverse
+		}
+		reqSec := []byte{'h'}
+		reqSec = le.AppendUint64(reqSec, uint64(7))
+		reqSec = le.AppendUint64(reqSec, uint64(minI64))
+		reqSec = le.AppendUint64(reqSec, uint64(maxI64))
+		reqSec = append(reqSec, flags)
+		cid, term, rows = decodePage(tc.mustCall(reqSec), true, false)
+		if term || cid == 0 || len(rows) != 128 {
+			t.Fatalf("unbounded secondary echo range (rev=%v): cid=%d term=%v len=%d (want non-terminal 128 rows)", rev, cid, term, len(rows))
+		}
+		if rows[0].bucket != 7 || rows[1].bucket != 7 {
+			t.Fatalf("unbounded secondary echo bucket mismatch (rev=%v): %+v %+v", rev, rows[0], rows[1])
+		}
+		if !rev && rows[1].id-rows[0].id != 128 {
+			t.Fatalf("forward secondary echo step mismatch: %d -> %d", rows[0].id, rows[1].id)
+		}
+		if rev && rows[0].id-rows[1].id != 128 {
+			t.Fatalf("reverse secondary echo step mismatch: %d -> %d", rows[0].id, rows[1].id)
+		}
+		tc.mustCall(append([]byte{'X'}, le.AppendUint64(nil, cid)...))
+	}
+
+	// 4. Negative-ID bucket parity across 'H', 'B' "echo" + 'P', and 'h'.
+	for _, tcCase := range []struct {
+		id     int64
+		bucket int64
+	}{
+		{-1, 127},
+		{-128, 0},
+		{-129, 127},
+		{0, 0},
+		{127, 127},
+	} {
+		hRow, ok := decodeSingleRow(tc.mustCall(append([]byte{'H'}, le.AppendUint64(nil, uint64(tcCase.id))...)))
+		if !ok || hRow.bucket != tcCase.bucket {
+			t.Fatalf("'H' id=%d: got bucket=%d (ok=%v), want %d", tcCase.id, hRow.bucket, ok, tcCase.bucket)
+		}
+		tc.mustCall([]byte("Becho"))
+		pRow, ok := decodeSingleRow(tc.mustCall(append([]byte{'P'}, le.AppendUint64(nil, uint64(tcCase.id))...)))
+		tc.mustCall([]byte{'A'})
+		if !ok || pRow.bucket != tcCase.bucket {
+			t.Fatalf("'P' echo id=%d: got bucket=%d (ok=%v), want %d", tcCase.id, pRow.bucket, ok, tcCase.bucket)
+		}
+		reqRange := []byte{'h', primary}
+		reqRange = le.AppendUint64(reqRange, uint64(tcCase.id))
+		reqRange = le.AppendUint64(reqRange, uint64(tcCase.id))
+		reqRange = append(reqRange, 0)
+		_, _, rRows := decodePage(tc.mustCall(reqRange), true, false)
+		if len(rRows) != 1 || rRows[0].bucket != tcCase.bucket {
+			t.Fatalf("'h' echo id=%d: got %+v, want bucket=%d", tcCase.id, rRows, tcCase.bucket)
+		}
+	}
+}
+
+func TestCursorIDWrapAndMutationLengthGuard(t *testing.T) {
+	// 1. Cursor ID wrap from MaxUint64 must skip 0 (0 means terminal/no cursor).
+	s := conn{sn: math.MaxUint64, out: make([]byte, frameHeaderLen, 4096)}
+	req := []byte{primary}
+	req = le.AppendUint64(req, uint64(0))
+	req = le.AppendUint64(req, uint64(500))
+	req = append(req, 0)
+	out, err := s.openEchoRange(s.out[:frameHeaderLen], req)
+	if err != nil {
+		t.Fatalf("openEchoRange wrap failed: %v", err)
+	}
+	cid, term, _ := decodePage(out[frameHeaderLen:], true, false)
+	if term || cid == 0 {
+		t.Fatalf("cursor ID wrapped to 0 on non-terminal cursor: cid=%d term=%v", cid, term)
+	}
+	_ = s.finish(false)
+
+	// 2. Mutation frame with rawLen = 0xffffffff must return errBadRequest cleanly.
+	dir := t.TempDir()
+	db := openTestDB(t, dir)
+	defer db.Close()
+	tc, closeConn := startSessionPipe(t, db)
+	defer closeConn()
+
+	badMut := []byte{'m'}
+	badMut = le.AppendUint32(badMut, 1)
+	badMut = append(badMut, 1) // insert
+	badMut = le.AppendUint64(badMut, 1)
+	badMut = le.AppendUint64(badMut, 1)
+	badMut = le.AppendUint32(badMut, 0xffffffff)
+	if _, err := tc.call(badMut); err == nil {
+		t.Fatalf("expected errBadRequest for 0xffffffff payload length")
 	}
 }

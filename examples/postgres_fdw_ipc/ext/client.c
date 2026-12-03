@@ -369,14 +369,15 @@ static char *dial(void) {
   const char *a = getenv("FDWIPC_ADDR"), *token = getenv("FDWIPC_SECRET");
   if (!a || !token || strlen(token) != 64)
     return strdup("private IPC endpoint is not configured");
-  int rc;
+  int sock = -1;
+  int rc = -1;
   if (a[0] == '/') {
     struct sockaddr_un un = {.sun_family = AF_UNIX};
     if (strlen(a) >= sizeof(un.sun_path))
       return strdup("socket path too long");
     strcpy(un.sun_path, a);
-    fd = socket(AF_UNIX, SOCK_STREAM, 0);
-    rc = fd < 0 ? -1 : connect(fd, (void *)&un, sizeof(un));
+    sock = socket(AF_UNIX, SOCK_STREAM, 0);
+    rc = sock < 0 ? -1 : connect(sock, (void *)&un, sizeof(un));
   } else {
     char *end;
     long port = strtol(a, &end, 10);
@@ -385,29 +386,45 @@ static char *dial(void) {
     struct sockaddr_in t = {.sin_family = AF_INET,
                             .sin_addr = {htonl(INADDR_LOOPBACK)},
                             .sin_port = htons(port)};
-    fd = socket(AF_INET, SOCK_STREAM, 0);
-    rc = fd < 0 ? -1 : connect(fd, (void *)&t, sizeof(t));
-    if (fd >= 0) {
+    sock = socket(AF_INET, SOCK_STREAM, 0);
+    rc = sock < 0 ? -1 : connect(sock, (void *)&t, sizeof(t));
+    if (sock >= 0) {
       int on = 1;
-      if (setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof(on)) < 0) {
-        drop();
+      if (setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &on, sizeof(on)) < 0) {
+        close(sock);
         return strdup("TCP_NODELAY unavailable");
       }
     }
   }
-  if (rc < 0 || fcntl(fd, F_SETFL, O_NONBLOCK) < 0) {
-    drop();
+  if (rc < 0 || fcntl(sock, F_SETFL, O_NONBLOCK) < 0) {
+    if (sock >= 0)
+      close(sock);
     return strdup("could not connect to private owner");
   }
-  fcntl(fd, F_SETFD, FD_CLOEXEC);
+  fcntl(sock, F_SETFD, FD_CLOEXEC);
+
+  WaitEventSet *volatile wes = NULL;
+  MemoryContext oldctx = MemoryContextSwitchTo(TopMemoryContext);
+  PG_TRY();
   {
-    MemoryContext oldctx = MemoryContextSwitchTo(TopMemoryContext);
-    rd_wes = CreateWaitEventSet(NULL, 3);
-    AddWaitEventToSet(rd_wes, WL_LATCH_SET, PGINVALID_SOCKET, MyLatch, NULL);
-    AddWaitEventToSet(rd_wes, WL_EXIT_ON_PM_DEATH, PGINVALID_SOCKET, NULL, NULL);
-    AddWaitEventToSet(rd_wes, WL_SOCKET_READABLE, fd, NULL, NULL);
-    MemoryContextSwitchTo(oldctx);
+    wes = CreateWaitEventSet(NULL, 3);
+    AddWaitEventToSet(wes, WL_LATCH_SET, PGINVALID_SOCKET, MyLatch, NULL);
+    AddWaitEventToSet(wes, WL_EXIT_ON_PM_DEATH, PGINVALID_SOCKET, NULL, NULL);
+    AddWaitEventToSet(wes, WL_SOCKET_READABLE, sock, NULL, NULL);
   }
+  PG_CATCH();
+  {
+    MemoryContextSwitchTo(oldctx);
+    if (wes)
+      FreeWaitEventSet(wes);
+    close(sock);
+    PG_RE_THROW();
+  }
+  PG_END_TRY();
+  MemoryContextSwitchTo(oldctx);
+
+  fd = sock;
+  rd_wes = wes;
   seq = 0;
   rxpos = 0;
   rxlen = 0;
@@ -415,11 +432,15 @@ static char *dial(void) {
   memcpy(auth, "FDWTXN01", 8);
   memcpy(auth + 8, token, 64);
   char *e = frame(1, auth, 72);
-  if (!e && (bodylen != 8 || memcmp(buf, "FDWTXN01", 8))) {
+  if (e) {
+    drop();
+    return e;
+  }
+  if (bodylen != 8 || memcmp(buf, "FDWTXN01", 8)) {
     drop();
     return strdup("private capability not negotiated");
   }
-  return e;
+  return NULL;
 }
 
 char *ipc_open(const char *store, bool write, bool want_oneshot,
@@ -508,9 +529,8 @@ char *ipc_end(bool commit) {
 }
 
 void ipc_close_session(void) {
-  char *e = ipc_end(false);
-  if (e)
-    free(e);
+  /* Never run blocking network I/O or CHECK_FOR_INTERRUPTS() inside
+   * before_shmem_exit; closing fd immediately triggers Go defer s.finish(false). */
   drop();
   free(rxbuf);
   rxbuf = NULL;
@@ -788,6 +808,9 @@ void ipc_batch_insert(TupleTableSlot **slots, int n) {
 /* Exact-shape C-only microbenchmark; not part of the proposed FDW public API. */
 PG_FUNCTION_INFO_V1(treedb_ipc_probe);
 Datum treedb_ipc_probe(PG_FUNCTION_ARGS) {
+  if (!superuser())
+    ereport(ERROR, (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+                    errmsg("only a superuser can run treedb_ipc_probe")));
   int n = PG_GETARG_INT32(0), trips = PG_GETARG_INT32(1);
   if (n < 1 || n > 10000 || (trips != 1 && trips != 3) || active)
     elog(ERROR, "invalid probe");
@@ -813,9 +836,14 @@ Datum treedb_ipc_probe(PG_FUNCTION_ARGS) {
       if (trips == 3)
         t_check(frame(3, a, 1), ERRCODE_FDW_ERROR);
     }
+    timing = false;
   }
-  PG_FINALLY();
-  { timing = false; }
+  PG_CATCH();
+  {
+    timing = false;
+    drop();
+    PG_RE_THROW();
+  }
   PG_END_TRY();
   uint64_t elapsed = now_ns() - start;
   PG_RETURN_TEXT_P(cstring_to_text(

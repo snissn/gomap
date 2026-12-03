@@ -64,6 +64,7 @@ var (
 )
 
 func decodeInt64(b []byte) int64     { return int64(binary.BigEndian.Uint64(b) ^ (1 << 63)) }
+func echoBucket(id int64) int64      { return ((id % 128) + 128) % 128 }
 func add32(b []byte, n int) []byte   { return le.AppendUint32(b, uint32(n)) }
 func add64(b []byte, n int64) []byte { return le.AppendUint64(b, uint64(n)) }
 
@@ -151,6 +152,14 @@ func (s *conn) allocCursorSlot() int {
 		}
 	}
 	return -1
+}
+
+func (s *conn) nextCursorID() uint64 {
+	s.sn++
+	if s.sn == 0 {
+		s.sn = 1
+	}
+	return s.sn
 }
 
 func (s *conn) findReadMeta(id int64) (int64, bool) {
@@ -382,8 +391,7 @@ func (s *conn) openRange(out []byte, kind byte, lo, hi int64, flags byte, onesho
 		}
 		return nil, errBadRequest
 	}
-	s.sn++
-	cid := s.sn
+	cid := s.nextCursorID()
 	s.cursors[slot] = cursorSlot{
 		id:          cid,
 		it:          it,
@@ -454,8 +462,7 @@ func (s *conn) openComposite(out []byte, bucket, lo, hi int64, flags byte, onesh
 		}
 		return nil, errBadRequest
 	}
-	s.sn++
-	cid := s.sn
+	cid := s.nextCursorID()
 	s.cursors[slot] = cursorSlot{
 		id:          cid,
 		it:          it,
@@ -506,7 +513,7 @@ func (s *conn) openEchoRange(out []byte, p []byte) ([]byte, error) {
 			out = add32(out, 1<<31)
 			return out, nil
 		}
-		rem := ((lo % 128) + 128) % 128
+		rem := echoBucket(lo)
 		delta := (bucket - rem + 128) % 128
 		if lo > math.MaxInt64-delta {
 			out = add64(out, 0)
@@ -519,7 +526,7 @@ func (s *conn) openEchoRange(out []byte, p []byte) ([]byte, error) {
 			out = add32(out, 1<<31)
 			return out, nil
 		}
-		hi = lo + ((hi-lo)/128)*128
+		hi = int64(uint64(lo) + ((uint64(hi)-uint64(lo))/128)*128)
 		step = 128
 	default:
 		return nil, errBadRequest
@@ -535,8 +542,7 @@ func (s *conn) openEchoRange(out []byte, p []byte) ([]byte, error) {
 	if slot < 0 {
 		return nil, errBadRequest
 	}
-	s.sn++
-	cid := s.sn
+	cid := s.nextCursorID()
 	c := cursorSlot{
 		id:          cid,
 		kind:        primary,
@@ -600,7 +606,7 @@ func (s *conn) dispatch(b []byte, out []byte) ([]byte, error) {
 		id := int64(le.Uint64(p))
 		omitPayload := len(p) == 9 && (p[8]&scanFlagOmitPayload) != 0
 		if op == 'H' {
-			return appendWireRow(out, id, id%128, echoPayload, omitPayload), nil
+			return appendWireRow(out, id, echoBucket(id), echoPayload, omitPayload), nil
 		}
 		v, err := s.db.GetAppend(s.primaryKeySlice(id), s.tmp[:0])
 		if errors.Is(err, td.ErrKeyNotFound) {
@@ -630,7 +636,7 @@ func (s *conn) dispatch(b []byte, out []byte) ([]byte, error) {
 		id := int64(le.Uint64(p))
 		omitPayload := len(p) == 9 && (p[8]&scanFlagOmitPayload) != 0
 		if s.echo {
-			return appendWireRow(out, id, id%128, echoPayload, omitPayload), nil
+			return appendWireRow(out, id, echoBucket(id), echoPayload, omitPayload), nil
 		}
 		v, err := s.tx.GetAppend(s.primaryKeySlice(id), s.tmp[:0])
 		if errors.Is(err, td.ErrKeyNotFound) {
@@ -675,11 +681,13 @@ func (s *conn) dispatch(b []byte, out []byte) ([]byte, error) {
 			if len(p) < 21 {
 				return nil, errBadRequest
 			}
-			m, id, bucket, ln := p[0], int64(le.Uint64(p[1:])), int64(le.Uint64(p[9:])), int(le.Uint32(p[17:]))
+			rawLen := le.Uint32(p[17:])
+			m, id, bucket := p[0], int64(le.Uint64(p[1:])), int64(le.Uint64(p[9:]))
 			p = p[21:]
-			if ln > len(p) {
+			if uint64(rawLen) > uint64(len(p)) {
 				return nil, errBadRequest
 			}
+			ln := int(rawLen)
 			if err := s.mut(m, id, bucket, p[:ln]); err != nil {
 				return nil, err
 			}
@@ -798,16 +806,16 @@ func (s *conn) pageSlot(out []byte, slot int) ([]byte, bool, error) {
 		done := false
 		for n < 128 && len(out)-frameHeaderLen < (256<<10) {
 			id := c.echoNext
-			out = appendWireRow(out, id, ((id%128)+128)%128, echoPayload, c.omitPayload)
+			out = appendWireRow(out, id, echoBucket(id), echoPayload, c.omitPayload)
 			n++
 			if c.echoReverse {
-				if id-c.echoEnd < c.echoStep {
+				if uint64(id)-uint64(c.echoEnd) < uint64(c.echoStep) {
 					done = true
 					break
 				}
 				c.echoNext -= c.echoStep
 			} else {
-				if c.echoEnd-id < c.echoStep {
+				if uint64(c.echoEnd)-uint64(id) < uint64(c.echoStep) {
 					done = true
 					break
 				}
@@ -835,14 +843,10 @@ func (s *conn) pageSlot(out []byte, slot int) ([]byte, bool, error) {
 		if c.kind == primary && len(k) == 9 {
 			id := decodeInt64(k[1:])
 			v := c.it.Value()
-			var bucket int64
 			var err error
-			out, bucket, err = s.appendParsedRow(out, id, v, c.omitPayload)
+			out, _, err = s.appendParsedRow(out, id, v, c.omitPayload)
 			if err != nil {
 				return nil, false, err
-			}
-			if c.snap == nil && !c.omitPayload && s.readCacheLen < maxReadCache {
-				s.putReadMeta(id, bucket)
 			}
 		} else if c.kind == secondary && len(k) == 17 {
 			bucket := decodeInt64(k[1:9])

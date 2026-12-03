@@ -191,6 +191,23 @@ static void paths(PlannerInfo *root, RelOptInfo *r, Oid id) {
   }
 }
 
+static bool is_physical_tlist(List *tlist, Index relid) {
+  ListCell *lc;
+  AttrNumber expected = 1;
+  if (list_length(tlist) != 3)
+    return false;
+  foreach (lc, tlist) {
+    TargetEntry *tle = lfirst_node(TargetEntry, lc);
+    if (!IsA(tle->expr, Var))
+      return false;
+    Var *v = (Var *)tle->expr;
+    if (v->varno != relid || v->varattno != expected)
+      return false;
+    expected++;
+  }
+  return true;
+}
+
 static ForeignScan *plan(PlannerInfo *root, RelOptInfo *r, Oid id,
                          ForeignPath *p, List *tlist, List *clauses,
                          Plan *outer) {
@@ -218,6 +235,8 @@ static ForeignScan *plan(PlannerInfo *root, RelOptInfo *r, Oid id,
     Bitmapset *used = NULL;
     pull_varattnos((Node *)r->reltarget->exprs, r->relid, &used);
     pull_varattnos((Node *)p->path.pathtarget->exprs, r->relid, &used);
+    if (!is_physical_tlist(tlist, r->relid))
+      pull_varattnos((Node *)tlist, r->relid, &used);
     pull_varattnos((Node *)quals, r->relid, &used);
     omit_payload =
         !bms_is_member(InvalidAttrNumber - FirstLowInvalidHeapAttributeNumber,
@@ -302,6 +321,87 @@ static bool exprs_external_only(List *exprs) {
   return true;
 }
 
+/* Walk the entire PlannedStmt planTree and require every reachable plan node
+ * to be a known single-child pipeline node (or the single target ForeignScan)
+ * with zero STABLE or VOLATILE functions (only IMMUTABLE ops/casts/aggs). */
+static bool plan_tree_oneshot_safe(const Plan *plan, const ForeignScan *target,
+                                   bool *seen_target) {
+  if (!plan)
+    return true;
+  if (plan->initPlan != NIL || plan->righttree != NULL)
+    return false;
+  if (contain_mutable_functions((Node *)plan->targetlist) ||
+      contain_mutable_functions((Node *)plan->qual))
+    return false;
+
+  switch (nodeTag(plan)) {
+  case T_ForeignScan: {
+    const ForeignScan *fs = (const ForeignScan *)plan;
+    if (fs != target || *seen_target || plan->lefttree != NULL)
+      return false;
+    if (contain_mutable_functions((Node *)fs->fdw_exprs) ||
+        contain_mutable_functions((Node *)fs->fdw_scan_tlist) ||
+        contain_mutable_functions((Node *)fs->fdw_recheck_quals))
+      return false;
+    *seen_target = true;
+    return true;
+  }
+  case T_Sort:
+  case T_IncrementalSort:
+  case T_Group:
+  case T_Unique:
+  case T_Material:
+  case T_ProjectSet:
+    return plan_tree_oneshot_safe(plan->lefttree, target, seen_target);
+  case T_Agg: {
+    const Agg *agg = (const Agg *)plan;
+    if (agg->chain != NIL)
+      return false;
+    return plan_tree_oneshot_safe(plan->lefttree, target, seen_target);
+  }
+  case T_Limit: {
+    const Limit *lim = (const Limit *)plan;
+    if (contain_mutable_functions(lim->limitOffset) ||
+        contain_mutable_functions(lim->limitCount))
+      return false;
+    return plan_tree_oneshot_safe(plan->lefttree, target, seen_target);
+  }
+  case T_Result: {
+    const Result *res = (const Result *)plan;
+    if (contain_mutable_functions(res->resconstantqual))
+      return false;
+    return plan_tree_oneshot_safe(plan->lefttree, target, seen_target);
+  }
+  case T_WindowAgg: {
+    const WindowAgg *wa = (const WindowAgg *)plan;
+    if (contain_mutable_functions(wa->startOffset) ||
+        contain_mutable_functions(wa->endOffset) ||
+        contain_mutable_functions((Node *)wa->runCondition) ||
+        contain_mutable_functions((Node *)wa->runConditionOrig))
+      return false;
+    return plan_tree_oneshot_safe(plan->lefttree, target, seen_target);
+  }
+  case T_SubqueryScan: {
+    const SubqueryScan *sub = (const SubqueryScan *)plan;
+    if (plan->lefttree != NULL)
+      return false;
+    return plan_tree_oneshot_safe(sub->subplan, target, seen_target);
+  }
+  default:
+    return false;
+  }
+}
+
+static bool plan_oneshot_eligible(const PlannedStmt *ps,
+                                  const ForeignScan *p) {
+  bool seen_target = false;
+  if (!ps || ps->commandType != CMD_SELECT || ps->hasModifyingCTE ||
+      ps->rowMarks != NIL || ps->subplans != NIL ||
+      list_length(ps->rtable) != 1 || !exprs_external_only(p->fdw_exprs))
+    return false;
+  return plan_tree_oneshot_safe(ps->planTree, p, &seen_target) && seen_target;
+}
+
 static void begin(ForeignScanState *node, int flags) {
   ForeignScan *p = (ForeignScan *)node->ss.ps.plan;
   TreeScan *s;
@@ -316,11 +416,7 @@ static void begin(ForeignScanState *node, int flags) {
   bool oneshot_ok =
       !ipc_nested_plan() && !IsTransactionBlock() && !t_has_active_txn() &&
       ActivePortal && list_length(ActivePortal->stmts) == 1 &&
-      linitial(ActivePortal->stmts) == ps && ps->commandType == CMD_SELECT &&
-      !ps->hasModifyingCTE && ps->rowMarks == NIL && !ps->subplans &&
-      list_length(ps->rtable) == 1 && exprs_external_only(p->fdw_exprs) &&
-      !contain_volatile_functions((Node *)p->scan.plan.targetlist) &&
-      !contain_volatile_functions((Node *)p->scan.plan.qual) &&
+      linitial(ActivePortal->stmts) == ps && plan_oneshot_eligible(ps, p) &&
       !getenv("FDWIPC_PIN_ALL");
 
   t_store(node->ss.ss_currentRelation, false, oneshot_ok);
@@ -500,6 +596,8 @@ static void explain(ForeignScanState *node, ExplainState *es) {
     ExplainPropertyText("TreeDB direction", "reverse", es);
   if (omit_payload)
     ExplainPropertyText("TreeDB projection", "omit_payload", es);
+  if (plan_oneshot_eligible(node->ss.ps.state->es_plannedstmt, p))
+    ExplainPropertyText("TreeDB execution", "one-shot", es);
 }
 
 void t_register_scans(FdwRoutine *r) {

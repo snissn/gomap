@@ -100,7 +100,7 @@ Expanded `AF_UNIX` 4-client no-op controls (candidate): `sql_echo` vs `ipc_echo`
 | Workload | Heap (`p50 / qps`) | Base IPC (`p50 / qps`) | Cand IPC (`p50 / qps`) | Cand vs Base |
 |---|---:|---:|---:|---:|
 | Disk footprint (8,000 × 4 KiB) | — | 104.04 MiB | **39.69 MiB** | **-61.9% (2.62× smaller)** |
-| 1c `point` | 62.8 µs / 11,633 | 128.8 µs / 4,821 | **117.0 µs / 4,087** | -9.2% p50 |
+| 1c `point` | 62.8 µs / 11,633 | 128.8 µs / 4,821 | **117.0 µs / 4,087** | -9.2% p50 / -15.2% qps |
 | 1c `range8` | 139.1 µs / 5,820 | 462.1 µs / 1,401 | **265.2 µs / 3,006** | **-42.6% p50 / +114.6% qps** |
 | 1c `range128` | 1,096.5 µs / 790 | 3,993.1 µs / 234 | **2,272.3 µs / 420** | **-43.1% p50 / +79.5% qps** |
 | 1c `secondary` | 75.1 µs / 4,796 | 274.8 µs / 2,976 | **163.8 µs / 3,099** | **-40.4% p50 / +4.1% qps** |
@@ -109,6 +109,8 @@ Expanded `AF_UNIX` 4-client no-op controls (candidate): `sql_echo` vs `ipc_echo`
 | 4c `range128` | 1,213.8 µs / 2,266 | 6,963.3 µs / 507 | **3,950.4 µs / 833** | **-43.3% p50 / +64.3% qps** |
 | 4c `secondary` | 91.8 µs / 18,489 | 417.0 µs / 4,229 | **237.9 µs / 8,023** | **-42.9% p50 / +89.7% qps** |
 | 4c `secondary_keyonly` | 74.0 µs / 18,219 | 346.9 µs / 5,916 | **154.5 µs / 9,066** | **-55.5% p50 / +53.2% qps** |
+
+*Note on 4 KiB 1c `point`:* median latency improves `-9.2% p50` while mean QPS is `-15.2%`, reflecting the warm-uncheckpointed value-log read vs inline 500 B chunk tradeoff on single-client point lookups; range and secondary workloads win `40–57%` on p50 (up to `+114.6%` QPS) while durable disk footprint drops `-61.9%` (`2.62×` smaller).
 
 ## Durability, planner, and safety boundaries tested
 

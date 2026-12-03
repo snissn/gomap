@@ -243,6 +243,70 @@ def correctness(cluster, owner, check_v2=True):
             assert "division by zero" in div_err.lower(), div_err
             assert a.scalar("SELECT count(*) FROM ipc_t WHERE id >= -1000 AND id < -700") == b"300"
 
+            # One-shot eligibility EXPLAIN + live SQL checks (STABLE fn, upper-plan VOLATILE fn, ordinary 1-RTT path).
+            for label, sql in [
+                ("oneshot_point", "SELECT id, bucket, payload FROM ipc_t WHERE id = -900"),
+                ("oneshot_range", "SELECT id, bucket, payload FROM ipc_t WHERE id >= -1000 AND id < -900 ORDER BY id"),
+                ("oneshot_count", "SELECT count(*) FROM ipc_t WHERE bucket = 3"),
+                ("oneshot_sec", "SELECT id, bucket FROM ipc_t WHERE bucket = 3 AND id >= -1000 AND id < -800 ORDER BY id"),
+            ]:
+                plan = explain_text(a, sql)
+                assert "one-shot" in plan, (label, plan)
+
+            a.query("PREPARE oneshot_param_range(bigint, bigint) AS SELECT id, bucket, payload FROM ipc_t WHERE id >= $1 AND id < $2 ORDER BY id")
+            try:
+                plan = explain_text(a, "EXECUTE oneshot_param_range(-1000, -900)")
+                assert "one-shot" in plan, ("oneshot_param_range", plan)
+            finally:
+                a.query("DEALLOCATE oneshot_param_range")
+
+            a.query(
+                "CREATE OR REPLACE FUNCTION stable_ipc_lookup(k bigint) RETURNS bigint LANGUAGE plpgsql STABLE AS $$ "
+                "DECLARE b bigint; BEGIN SELECT bucket INTO b FROM ipc_t WHERE id = k; RETURN b; END $$"
+            )
+            a.query(
+                "CREATE OR REPLACE FUNCTION volatile_ipc_fn(k bigint) RETURNS bigint LANGUAGE plpgsql VOLATILE AS $$ "
+                "BEGIN RETURN k + 1; END $$"
+            )
+            try:
+                stable_sql = "SELECT id, stable_ipc_lookup(id) FROM ipc_t WHERE id >= -1000 AND id < -990 ORDER BY id"
+                stable_plan = explain_text(a, stable_sql)
+                assert "one-shot" not in stable_plan, ("stable_fn_must_pin", stable_plan)
+                stable_rows = [(int(r[0]), int(r[1])) for r in a.query(stable_sql)[2]]
+                assert stable_rows == [(-1000 + g, ((-1000 + g) % 10 + 10) % 10) for g in range(10)], stable_rows
+
+                # Multi-page outer scan with STABLE SQL function reading ipc_t falls back cleanly to pinned txn.
+                stable_multi = a.query("SELECT count(*) FROM (SELECT id, stable_ipc_lookup(id) FROM ipc_t WHERE id >= -1000 AND id < -700 ORDER BY id) q")[2]
+                assert stable_multi[0][0] == b"300", stable_multi
+
+                vol_sort_sql = "SELECT volatile_ipc_fn(id) FROM ipc_t WHERE id >= -1000 AND id < -990 ORDER BY bucket"
+                vol_sort_plan = explain_text(a, vol_sort_sql)
+                assert "Sort" in vol_sort_plan and "one-shot" not in vol_sort_plan, ("volatile_upper_sort", vol_sort_plan)
+                vol_sort_rows = a.query(vol_sort_sql)[2]
+                assert len(vol_sort_rows) == 10, vol_sort_rows
+
+                vol_agg_sql = "SELECT count(*), volatile_ipc_fn(max(id)) FROM ipc_t WHERE id >= -1000 AND id < -990"
+                vol_agg_plan = explain_text(a, vol_agg_sql)
+                assert "Aggregate" in vol_agg_plan and "one-shot" not in vol_agg_plan, ("volatile_upper_agg", vol_agg_plan)
+                assert a.query(vol_agg_sql)[2][0][0] == b"10"
+            finally:
+                a.query("DROP FUNCTION stable_ipc_lookup(bigint)")
+                a.query("DROP FUNCTION volatile_ipc_fn(bigint)")
+
+            # treedb_ipc_probe MUST enforce superuser() in C even if EXECUTE is granted.
+            a.query("CREATE ROLE treedb_non_su NOSUPERUSER")
+            try:
+                a.query("GRANT EXECUTE ON FUNCTION treedb_ipc_probe(int, int) TO treedb_non_su")
+                a.query("SET ROLE treedb_non_su")
+                try:
+                    su_err = expecterr(lambda: a.query("SELECT treedb_ipc_probe(1, 1)"))
+                    assert "only a superuser can run treedb_ipc_probe" in su_err.lower(), su_err
+                finally:
+                    a.query("RESET ROLE")
+                a.query("REVOKE ALL ON FUNCTION treedb_ipc_probe(int, int) FROM treedb_non_su")
+            finally:
+                a.query("DROP ROLE treedb_non_su")
+
             # Clean up temporary rows.
             a.query("DELETE FROM ipc_t WHERE id >= -1000 AND id < -700")
             assert a.scalar("SELECT count(*) FROM ipc_t WHERE id >= -1000 AND id < -700") == b"0"
@@ -291,9 +355,9 @@ def qplan(table, op, payload_bytes=128):
         if op.startswith("range"):
             return f"select g::bigint, (g % 128)::bigint, decode(repeat('61',{payload_bytes}),'hex') from generate_series($1::bigint, $2::bigint - 1) g", 2
         if op == "secondary":
-            return f"select g::bigint, (g % 128)::bigint, decode(repeat('61',{payload_bytes}),'hex') from generate_series($2::bigint, $3::bigint - 1) g where g % 128 = $1::bigint", 3
+            return f"select g::bigint, (g % 128)::bigint, decode(repeat('61',{payload_bytes}),'hex') from generate_series($2::bigint + (($1::bigint - ($2::bigint % 128) + 128) % 128), $3::bigint - 1, 128) g", 3
         if op == "secondary_keyonly":
-            return "select g::bigint, (g % 128)::bigint from generate_series($2::bigint, $3::bigint - 1) g where g % 128 = $1::bigint", 3
+            return "select g::bigint, (g % 128)::bigint from generate_series($2::bigint + (($1::bigint - ($2::bigint % 128) + 128) % 128), $3::bigint - 1, 128) g", 3
     if op in ["point", "hot"]:
         return f"select id,bucket,payload from {table} where id=$1", 1
     if op == "update":
