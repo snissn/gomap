@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"math/rand"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -844,33 +843,27 @@ func runTier1NativeWirePhases(ctx context.Context, cfg config, target *benchTarg
 			})
 
 		case tier1PhaseOpCompressed:
-			n := min(ops, 500)
 			compPool, err := openNativeWireClientPool(ctx, cfg, target, 1, nativewire.CompressionZstd)
 			if err != nil {
 				return nil, fmt.Errorf("nativewire %s open compressed client: %w", tier1PhaseOpCompressed, err)
 			}
 			compClient := compPool.clients[0]
-			bigNote := strings.Repeat("tier1-zstd-compressible-payload-", 24)
-			phase, err = measureTreeDBProfiledPhaseWithBudget(target, profiler, cfg, tier1PhaseOpCompressed, n, func(sample func(time.Duration), shouldStop func() bool) error {
-				for i := 0; i < n; i++ {
+			phase, err = measureTreeDBProfiledPhaseWithBudget(target, profiler, cfg, tier1PhaseOpCompressed, ops, func(sample func(time.Duration), shouldStop func() bool) error {
+				idBuf := make([][]byte, 1)
+				for i := 0; i < ops; i++ {
 					if i > 0 && shouldStop() {
 						break
 					}
-					ordinal := benchmarkDocumentOrdinal(i, 53, cfg.Documents)
-					id := nativeWireMongoPrimaryID(cfg.DocumentShape, ordinal)
-					mut := collections.DocumentMutation{
-						Ops: []collections.FieldMutation{
-							{Op: collections.FieldOpSet, Path: "compressed_note", Value: collections.FieldString(bigNote)},
-						},
-					}
+					ordinal := benchmarkDocumentOrdinal(i, 47, cfg.Documents)
+					idBuf[0] = nativeWireMongoPrimaryID(cfg.DocumentShape, ordinal)
 					begin := time.Now()
-					res, err := compClient.MutateDocument(ctx, nativewire.CollectionNameRef(collName), id, mut, collections.MutateOptions{})
+					docs, present, err := compClient.GetMany(ctx, collName, idBuf)
 					sample(time.Since(begin))
 					if err != nil {
 						return err
 					}
-					if res.MatchedCount != 1 {
-						return fmt.Errorf("nativewire %s matched=%d want 1", tier1PhaseOpCompressed, res.MatchedCount)
+					if len(present) != 1 || !present[0] || len(docs) != 1 || len(docs[0]) == 0 {
+						return fmt.Errorf("nativewire %s missing or empty doc ordinal=%d", tier1PhaseOpCompressed, ordinal)
 					}
 				}
 				return nil
