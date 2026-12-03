@@ -817,3 +817,98 @@ func TestLateMaterializationNaNOrderAndOverflowGuard(t *testing.T) {
 		t.Fatal("expected overflow error for Offset=MaxInt, Limit=1")
 	}
 }
+
+func TestLateMaterializationRoute1RejectsCompoundAndHeterogeneousBSONV2(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Compound index with trailing component must preserve _id tie-breaking.
+	t.Run("CompoundTrailingComponentTieBreak", func(t *testing.T) {
+		indexes := []IndexDefinition{
+			{
+				Name:      "idx_score_extra",
+				ValueType: IndexValueBSONOrderedV2,
+				Components: []IndexComponent{
+					{Field: "score", Direction: IndexDirectionDescending},
+					{Field: "extra", Direction: IndexDirectionAscending},
+				},
+			},
+		}
+		_, col, cleanup := openTestTemplateV1Collection(t, t.TempDir(), treedb.ProfileCommandWALRelaxed, indexes)
+		defer func() { _ = cleanup() }()
+		enc := &TemplateV1Encoder{}
+		da, _ := enc.EncodeDocumentJSON([]byte(`{"_id":"a","score":10,"extra":2}`))
+		dz, _ := enc.EncodeDocumentJSON([]byte(`{"_id":"z","score":10,"extra":1}`))
+		if _, err := col.InsertBatchWithTemplateV1Encoder([][]byte{[]byte("a"), []byte("z")}, [][]byte{da, dz}, enc); err != nil {
+			t.Fatal(err)
+		}
+		res, err := col.QueryLateMaterialized(ctx, LateMaterializedQueryRequest{
+			OrderBy: []SortSpec{{Field: "score", Desc: true, NullsLast: true}},
+			Limit:   1,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(res.Rows) != 1 || string(res.Rows[0].ID) != "a" {
+			t.Fatalf("got %v, want [a] (ascending _id tie-break)", res.Rows)
+		}
+	})
+
+	// 2. Sparse compound index must not omit higher-scoring rows missing trailing field.
+	t.Run("SparseCompoundDoesNotDropWinner", func(t *testing.T) {
+		indexes := []IndexDefinition{
+			{
+				Name:      "idx_sparse_score_extra",
+				ValueType: IndexValueBSONOrderedV2,
+				Sparse:    true,
+				Components: []IndexComponent{
+					{Field: "score", Direction: IndexDirectionDescending},
+					{Field: "extra", Direction: IndexDirectionAscending},
+				},
+			},
+		}
+		_, col, cleanup := openTestTemplateV1Collection(t, t.TempDir(), treedb.ProfileCommandWALRelaxed, indexes)
+		defer func() { _ = cleanup() }()
+		enc := &TemplateV1Encoder{}
+		dHigh, _ := enc.EncodeDocumentJSON([]byte(`{"_id":"high","score":100}`))
+		dLow, _ := enc.EncodeDocumentJSON([]byte(`{"_id":"low","score":1,"extra":0}`))
+		if _, err := col.InsertBatchWithTemplateV1Encoder([][]byte{[]byte("high"), []byte("low")}, [][]byte{dHigh, dLow}, enc); err != nil {
+			t.Fatal(err)
+		}
+		res, err := col.QueryLateMaterialized(ctx, LateMaterializedQueryRequest{
+			OrderBy: []SortSpec{{Field: "score", Desc: true, NullsLast: true}},
+			Limit:   1,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(res.Rows) != 1 || string(res.Rows[0].ID) != "high" {
+			t.Fatalf("got %v, want [high]", res.Rows)
+		}
+	})
+
+	// 3. Single-field BSONOrderedV2 with mixed bool & number must match scalarSortRank.
+	t.Run("HeterogeneousBSONV2TypeOrder", func(t *testing.T) {
+		indexes := []IndexDefinition{
+			{Name: "idx_mixed", Field: "v", ValueType: IndexValueBSONOrderedV2},
+		}
+		_, col, cleanup := openTestTemplateV1Collection(t, t.TempDir(), treedb.ProfileCommandWALRelaxed, indexes)
+		defer func() { _ = cleanup() }()
+		enc := &TemplateV1Encoder{}
+		dt, _ := enc.EncodeDocumentJSON([]byte(`{"_id":"b_true","v":true}`))
+		df, _ := enc.EncodeDocumentJSON([]byte(`{"_id":"b_false","v":false}`))
+		dn, _ := enc.EncodeDocumentJSON([]byte(`{"_id":"num1","v":1}`))
+		if _, err := col.InsertBatchWithTemplateV1Encoder([][]byte{[]byte("b_true"), []byte("b_false"), []byte("num1")}, [][]byte{dt, df, dn}, enc); err != nil {
+			t.Fatal(err)
+		}
+		res, err := col.QueryLateMaterialized(ctx, LateMaterializedQueryRequest{
+			OrderBy: []SortSpec{{Field: "v", Desc: true, NullsLast: true}},
+			Limit:   1,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(res.Rows) != 1 || string(res.Rows[0].ID) != "num1" {
+			t.Fatalf("got %v, want [num1] (number > bool in scalarSortRank)", res.Rows)
+		}
+	})
+}

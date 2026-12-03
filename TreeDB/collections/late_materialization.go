@@ -679,107 +679,44 @@ func matchIndexOrderEarlyStop(meta CollectionMeta, req LateMaterializedQueryRequ
 			continue
 		}
 
-		// Single-field index match.
-		if len(idx.Components) == 0 && idx.Field != "" {
-			if len(req.OrderBy) != 1 || req.OrderBy[0].Field != idx.Field {
-				continue
-			}
-			if pred != nil && len(pred.Prefix) > 0 {
-				continue
-			}
-			spec := req.OrderBy[0]
-			// In BSONOrderedV2, null sorts BEFORE bool/number/string, so an
-			// ascending scan puts null first rather than last.
-			if idx.ValueType == IndexValueBSONOrderedV2 && !spec.Desc && spec.NullsLast {
-				continue
-			}
-			// Secondary indexes omit missing values; early stop is exact when
-			// NullsLast is true OR when a range/eq predicate already excludes nulls/missing.
-			if !spec.NullsLast && pred == nil {
-				continue
-			}
-			var ranges []rawKeyRange
-			if pred != nil {
-				var err error
-				ranges, err = predicateScanRanges(idx, *pred)
-				if err != nil || len(ranges) != 1 {
-					continue
-				}
-			} else {
-				ranges = []rawKeyRange{{start: nil, end: nil}}
-			}
-			return indexOrderPlan{
-				idx:             idx,
-				ranges:          ranges,
-				reverse:         spec.Desc,
-				requireFullTopK: pred == nil && spec.NullsLast,
-			}, true
+		// Route 1 early-stop requires a single-field typed homogeneous scalar index.
+		// BSONOrderedV2 indexes use heterogeneous BSON type ordering (null < number
+		// < string < bool) which differs from scalarSortRank (bool < number < string),
+		// and compound indexes can carry unconstrained trailing components (breaking
+		// ID tie-breaking) or sparse-compound exclusions; those indexes still execute
+		// via Route 2 (indexed_late_topn) or Route 3 (parallel_scan_late_topn).
+		if idx.ValueType == IndexValueBSONOrderedV2 || len(idx.Components) > 0 || idx.Field == "" {
+			continue
 		}
-
-		// Compound ordered v2 index match.
-		if len(idx.Components) > 0 && idx.ValueType == IndexValueBSONOrderedV2 {
-			prefixLen := 0
-			if pred != nil {
-				prefixLen = len(pred.Prefix)
-				if pred.Op == IndexedPredicateEq {
-					prefixLen++
-				}
-			}
-			if prefixLen+len(req.OrderBy) > len(idx.Components) {
-				continue
-			}
-			matchedForward := true
-			matchedReverse := true
-			nullsOK := true
-			anyNullsLast := false
-			for k, spec := range req.OrderBy {
-				f := idx.Components[prefixLen+k]
-				if f.Field != spec.Field {
-					matchedForward = false
-					matchedReverse = false
-					break
-				}
-				if spec.NullsLast {
-					anyNullsLast = true
-				}
-				// In BSONOrderedV2, null sorts before bool/number/string, so
-				// ascending order puts null first, violating NullsLast.
-				if !spec.Desc && spec.NullsLast {
-					nullsOK = false
-				}
-				// Only k == 0 with a Range predicate is constrained by pred;
-				// for Eq, prefixLen already advanced past the constrained component.
-				predConstrainsComponent := pred != nil && pred.Op == IndexedPredicateRange && k == 0
-				if !spec.NullsLast && !predConstrainsComponent {
-					nullsOK = false
-				}
-				if (f.Direction == IndexDirectionDescending) != spec.Desc {
-					matchedForward = false
-				}
-				if (f.Direction == IndexDirectionDescending) == spec.Desc {
-					matchedReverse = false
-				}
-			}
-			if !nullsOK || (!matchedForward && !matchedReverse) {
-				continue
-			}
-			var ranges []rawKeyRange
-			if pred != nil {
-				var err error
-				ranges, err = predicateScanRanges(idx, *pred)
-				if err != nil || len(ranges) != 1 {
-					continue
-				}
-			} else {
-				ranges = []rawKeyRange{{start: nil, end: nil}}
-			}
-			return indexOrderPlan{
-				idx:             idx,
-				ranges:          ranges,
-				reverse:         matchedReverse && !matchedForward,
-				requireFullTopK: pred == nil && anyNullsLast,
-			}, true
+		if len(req.OrderBy) != 1 || req.OrderBy[0].Field != idx.Field {
+			continue
 		}
+		if pred != nil && len(pred.Prefix) > 0 {
+			continue
+		}
+		spec := req.OrderBy[0]
+		// Secondary indexes omit missing/null values; early stop is exact when
+		// NullsLast is true (with fallback to Route 3 if fewer than Offset+Limit
+		// indexed rows exist) OR when a range/eq predicate excludes nulls/missing.
+		if !spec.NullsLast && pred == nil {
+			continue
+		}
+		var ranges []rawKeyRange
+		if pred != nil {
+			var err error
+			ranges, err = predicateScanRanges(idx, *pred)
+			if err != nil || len(ranges) != 1 {
+				continue
+			}
+		} else {
+			ranges = []rawKeyRange{{start: nil, end: nil}}
+		}
+		return indexOrderPlan{
+			idx:             idx,
+			ranges:          ranges,
+			reverse:         spec.Desc,
+			requireFullTopK: pred == nil && spec.NullsLast,
+		}, true
 	}
 	return indexOrderPlan{}, false
 }
