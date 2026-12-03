@@ -2984,3 +2984,40 @@ func TestSQLReviewFixesRound26(t *testing.T) {
 		})
 	}
 }
+
+func TestSQLReviewFixesRound27(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "t"}); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	if _, err := db.Exec(`INSERT INTO t (_id, x, uid) VALUES ('a', 1, 'b'), ('b', 2, 'a')`); err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+
+	rows, err := db.Query(`SELECT e.x, doc.x, doc->'x', JSON_EXTRACT(doc, '$.x') FROM t e JOIN t doc ON e.uid = doc._id ORDER BY e.x ASC`)
+	if err != nil {
+		t.Fatalf("query: %v", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	type row struct{ a, b, c, d int64 }
+	var got []row
+	for rows.Next() {
+		var r row
+		if err := rows.Scan(&r.a, &r.b, &r.c, &r.d); err != nil {
+			t.Fatalf("scan: %v", err)
+		}
+		got = append(got, r)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("rows err: %v", err)
+	}
+	want := []row{{1, 2, 2, 2}, {2, 1, 1, 1}}
+	if len(got) != 2 || got[0] != want[0] || got[1] != want[1] {
+		t.Fatalf("got %+v, want %+v", got, want)
+	}
+}
