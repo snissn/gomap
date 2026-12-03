@@ -609,7 +609,7 @@ func TestFindAndModifySortedScanLimitBlocksUpsert(t *testing.T) {
 			DocumentFormat: DocumentFormatJSON,
 		},
 		Indexes: []IndexDefinition{
-			{Name: "idx_seq", Field: "seq", ValueType: IndexValueInt64},
+			{Name: "idx_seq", Field: "seq", ValueType: IndexValueBSONOrderedV2},
 		},
 	}); err != nil {
 		t.Fatalf("CreateCollection: %v", err)
@@ -664,6 +664,41 @@ func TestFindAndModifySortedScanLimitBlocksUpsert(t *testing.T) {
 	}
 	if m := decodeTestDocToMap(t, c, DocumentFormatJSON, res.Document); m["_id"] != "q0" || m["claimed"] != true {
 		t.Fatalf("FindAndModify matched=%v, want q0 claimed=true", m)
+	}
+
+	// Legacy typed index omits missing/null fields: FindAndModify ascending sort
+	// must NOT skip a document missing the sort field (which sorts as null < 15).
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name: "legacy_sort",
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatJSON,
+		},
+		Indexes: []IndexDefinition{
+			{Name: "idx_age", Field: "age", ValueType: IndexValueInt64},
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection legacy_sort: %v", err)
+	}
+	lc, err := mgr.OpenCollection("legacy_sort")
+	if err != nil {
+		t.Fatalf("OpenCollection legacy_sort: %v", err)
+	}
+	if _, err := lc.Insert([]byte("with_age"), []byte(`{"_id":"with_age","age":15}`)); err != nil {
+		t.Fatalf("insert with_age: %v", err)
+	}
+	if _, err := lc.Insert([]byte("missing_age"), []byte(`{"_id":"missing_age"}`)); err != nil {
+		t.Fatalf("insert missing_age: %v", err)
+	}
+	lRes, err := lc.FindAndModify(ctx, FindAndModifyRequest{
+		Sort:      &FindAndModifySort{Field: "age", Descending: false},
+		Mutation:  &mut,
+		ReturnNew: true,
+	})
+	if err != nil || !lRes.Found {
+		t.Fatalf("FindAndModify legacy_sort=(%+v, %v), want found", lRes, err)
+	}
+	if m := decodeTestDocToMap(t, lc, DocumentFormatJSON, lRes.Document); m["_id"] != "missing_age" || m["claimed"] != true {
+		t.Fatalf("FindAndModify legacy_sort selected=%v, want missing_age (null < 15)", m)
 	}
 }
 

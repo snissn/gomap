@@ -93,10 +93,10 @@ func (c *Collection) FindAndModify(ctx context.Context, req FindAndModifyRequest
 	}
 
 	// Fast path: index-ordered ascending sort scan when a single-field
-	// non-multikey index matches Sort.Field.
+	// non-multikey index has complete coverage over all candidate documents.
 	if req.Sort != nil && req.Sort.Field != "" {
 		if !req.Sort.Descending {
-			if sortIdx, ok := findSortIndex(meta, req.Sort.Field); ok {
+			if sortIdx, ok := findSortIndex(meta, req.Sort.Field, req.Filter); ok {
 				return c.findAndModifyBySortIndex(ctx, format, sortIdx.Name, req, maxScan)
 			}
 		}
@@ -136,10 +136,21 @@ func (c *Collection) FindAndModify(ctx context.Context, req FindAndModifyRequest
 	return FindAndModifyResult{}, nil
 }
 
-func findSortIndex(meta CollectionMeta, field string) (IndexDefinition, bool) {
+func findSortIndex(meta CollectionMeta, field string, filter DocumentFilter) (IndexDefinition, bool) {
 	for _, idx := range meta.Indexes {
-		if idx.Field == field && len(idx.Components) <= 1 && !idx.MultiKey && !idx.Sparse && idx.PartialFilter == nil {
+		if idx.Field != field || len(idx.Components) > 1 || idx.MultiKey || idx.Sparse || idx.PartialFilter != nil {
+			continue
+		}
+		// BSONOrderedV2 non-sparse indexes cover all documents (including missing/null).
+		if idx.ValueType == IndexValueBSONOrderedV2 {
 			return idx, true
+		}
+		// Legacy typed indexes omit missing/null/other-type values; only safe
+		// when the filter requires an equality match of the exact indexed type.
+		for _, p := range filter.Predicates {
+			if p.Field == field && p.Op == FilterOpEq && p.Value.Kind != FieldValueNull && indexValueTypeMatchesFieldValue(idx.ValueType, p.Value) {
+				return idx, true
+			}
 		}
 	}
 	return IndexDefinition{}, false
