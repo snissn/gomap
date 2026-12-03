@@ -492,6 +492,9 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 		if c.stmt.Distinct {
 			return plan, fmt.Errorf("%w: SELECT DISTINCT cannot be combined with TopK ranked search (MATCH/VECTOR_DISTANCE)", ErrUnsupportedSQL)
 		}
+		if plan.Lookup != nil || plan.Unnest != nil {
+			return plan, fmt.Errorf("%w: JOIN/UNNEST cannot be combined with TopK ranked search (MATCH/VECTOR_DISTANCE)", ErrUnsupportedSQL)
+		}
 		if len(plan.OrderBy) > 1 {
 			return plan, fmt.Errorf("%w: multi-column ORDER BY is not supported with TopK ranked search (MATCH/VECTOR_DISTANCE)", ErrUnsupportedSQL)
 		}
@@ -824,13 +827,21 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 		// when target is _doc, doc, table alias, or an identifier path.
 		var out *query.Expr
 		if id, ok := n.Target.(*IdentExpr); ok {
-			base := id.Path()
-			if base == "_doc" || base == "doc" || base == c.primaryAlias || base == c.primaryTable {
-				out = query.Field(strings.Join(n.Path, "."))
-			} else {
-				base = c.stripPrimaryPrefix(base)
-				full := append([]string{base}, n.Path...)
-				out = query.Field(strings.Join(full, "."))
+			if inPostGroup && groupKeyNames != nil {
+				if keyName, found := groupKeyNames[c.canonicalKey(id)]; found {
+					full := append([]string{keyName}, n.Path...)
+					out = query.Field(strings.Join(full, "."))
+				}
+			}
+			if out == nil {
+				base := id.Path()
+				if base == "_doc" || base == "doc" || base == c.primaryAlias || base == c.primaryTable {
+					out = query.Field(strings.Join(n.Path, "."))
+				} else {
+					base = c.stripPrimaryPrefix(base)
+					full := append([]string{base}, n.Path...)
+					out = query.Field(strings.Join(full, "."))
+				}
 			}
 		} else {
 			targetExpr, err := c.lowerExprWithGroup(n.Target, inPostGroup, groupKeyNames)
@@ -989,6 +1000,16 @@ func (c *selectCompiler) lowerFunc(fn *FuncExpr, inPostGroup bool, groupKeyNames
 			path = strings.TrimPrefix(path, "$")
 			if id, ok := fn.Args[0].(*IdentExpr); ok && path != "" && !strings.ContainsAny(path, "[]*") {
 				base := id.Path()
+				if inPostGroup && groupKeyNames != nil {
+					if keyName, found := groupKeyNames[c.canonicalKey(id)]; found {
+						a0 := query.Field(keyName)
+						a1, err := c.lowerExprWithGroup(fn.Args[1], inPostGroup, groupKeyNames)
+						if err != nil {
+							return nil, err
+						}
+						return query.Call("COALESCE", query.Field(keyName+"."+path), query.Call("JSON_EXTRACT", a0, a1)), nil
+					}
+				}
 				if base == "_doc" || base == "doc" || base == c.primaryAlias || base == c.primaryTable {
 					return query.Field(path), nil
 				}

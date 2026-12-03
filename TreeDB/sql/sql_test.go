@@ -2062,3 +2062,61 @@ func TestSQLReviewFixesRound9(t *testing.T) {
 		}
 	})
 }
+
+func TestSQLReviewFixesRound10(t *testing.T) {
+	t.Run("RejectJoinAndUnnestWithRankedSearch", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "docs",
+			TextIndexes: []collections.TextIndexDefinition{
+				{Name: "txt_body", Fields: []collections.TextIndexField{{Field: "body", Weight: 1.0}}},
+			},
+		}); err != nil {
+			t.Fatalf("create docs: %v", err)
+		}
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "authors"}); err != nil {
+			t.Fatalf("create authors: %v", err)
+		}
+		db := tdbsql.OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+
+		if _, err := db.Query(`SELECT a.name FROM docs d JOIN authors a ON d.uid = a._id WHERE MATCH(body, 'hello') LIMIT 1`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+			t.Fatalf("expected ErrUnsupportedSQL for JOIN + MATCH, got %v", err)
+		}
+		if _, err := db.Query(`SELECT tag FROM docs CROSS JOIN UNNEST(tags) AS tag WHERE MATCH(body, 'hello') LIMIT 1`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+			t.Fatalf("expected ErrUnsupportedSQL for UNNEST + MATCH, got %v", err)
+		}
+	})
+
+	t.Run("GroupedJSONTargetPathExtraction", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "docs"}); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		db := tdbsql.OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+
+		if _, err := db.Exec(`INSERT INTO docs (_id, doc) VALUES ('d1', '{"o":{"v":5}}'), ('d2', '{"o":{"v":6}}')`); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+		rows, err := db.Query(`SELECT o->'v', COUNT(*) FROM docs GROUP BY o ORDER BY 1 ASC`)
+		if err != nil {
+			t.Fatalf("query grouped o->'v': %v", err)
+		}
+		defer func() { _ = rows.Close() }()
+		type row struct{ v, cnt int64 }
+		var got []row
+		for rows.Next() {
+			var r row
+			if err := rows.Scan(&r.v, &r.cnt); err != nil {
+				t.Fatalf("scan: %v", err)
+			}
+			got = append(got, r)
+		}
+		if len(got) != 2 || got[0] != (row{5, 1}) || got[1] != (row{6, 1}) {
+			t.Fatalf("got %+v, want [{5 1} {6 1}]", got)
+		}
+	})
+}
