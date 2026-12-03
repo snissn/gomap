@@ -3130,3 +3130,38 @@ func TestSQLReviewFixesRound30(t *testing.T) {
 		t.Fatalf("got (%d, %d, %v), want (1, 1, true)", a, b, fl)
 	}
 }
+
+func TestSQLReviewFixesRound31(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		fmt  collections.DocumentFormat
+	}{
+		{"json", collections.DocumentFormatJSON},
+		{"template_v1", collections.DocumentFormatTemplateV1},
+		{"bson", collections.DocumentFormatBSON},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mgr, cleanup := openTestManager(t)
+			defer cleanup()
+			if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+				Name:    "t",
+				Options: collections.CollectionOptions{DocumentFormat: tc.fmt},
+			}); err != nil {
+				t.Fatalf("create: %v", err)
+			}
+			db := tdbsql.OpenDB(mgr)
+			defer func() { _ = db.Close() }()
+
+			if _, err := db.Exec(`INSERT INTO t (_id, doc) VALUES ('1', '{"x":1}')`); err != nil {
+				t.Fatalf("insert: %v", err)
+			}
+			var a, b, cnt int64
+			if err := db.QueryRow(`SELECT _doc->'x', JSON_EXTRACT(_doc, '$.x'), COUNT(*) FROM t GROUP BY _doc HAVING _doc->'x' = 1`).Scan(&a, &b, &cnt); err != nil {
+				t.Fatalf("query (%s): %v", tc.name, err)
+			}
+			if a != 1 || b != 1 || cnt != 1 {
+				t.Fatalf("%s: got (%d, %d, %d), want (1, 1, 1)", tc.name, a, b, cnt)
+			}
+		})
+	}
+}

@@ -456,6 +456,12 @@ func (ce *CompiledExpr) Eval(tuple []Value, meta RowMeta, arena *ByteArena, sema
 			}
 			v := tuple[ce.slotIdx]
 			if len(ce.subPath) > 0 {
+				if v.Kind == KindBytes {
+					if raw, dt, _, err := jsonparser.Get(v.Bytes, ce.subPath...); err == nil {
+						return parseJSONParserValue(raw, dt, arena)
+					}
+					return MissingValue(), nil
+				}
 				return traverseObjectPath(v, ce.subPath), nil
 			}
 			return v, nil
