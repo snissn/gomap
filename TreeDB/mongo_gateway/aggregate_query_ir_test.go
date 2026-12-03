@@ -2561,3 +2561,125 @@ func TestMongoGatewayAggregateReviewFixesRound11(t *testing.T) {
 		}
 	})
 }
+
+func TestMongoGatewayAggregateReviewFixesRound12(t *testing.T) {
+	_, client, cleanup := startOfficialDriverServerWithOptions(t, collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	// 1. Aggregation field reference traversing array of embedded documents ($items.sku).
+	t.Run("ProjectDottedArrayFieldRef", func(t *testing.T) {
+		coll := client.Database("r12agg").Collection("items")
+		if _, err := coll.InsertMany(ctx, []any{
+			bson.D{{Key: "_id", Value: "d1"}, {Key: "items", Value: bson.A{
+				bson.D{{Key: "sku", Value: "a"}},
+				bson.D{{Key: "sku", Value: "b"}},
+			}}},
+		}); err != nil {
+			t.Fatalf("InsertMany: %v", err)
+		}
+		cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$project", Value: bson.D{{Key: "_id", Value: int32(0)}, {Key: "copy", Value: "$items.sku"}}}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate: %v", err)
+		}
+		var rows []bson.M
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("All: %v", err)
+		}
+		if len(rows) != 1 {
+			t.Fatalf("got %d rows, want 1", len(rows))
+		}
+		arr, ok := rows[0]["copy"].(bson.A)
+		if !ok || len(arr) != 2 || arr[0] != "a" || arr[1] != "b" {
+			t.Fatalf("got copy=%T(%v), want [a b]", rows[0]["copy"], rows[0]["copy"])
+		}
+	})
+
+	// 2. Same-stage $set dotted reference reads input snapshot, not replacement object.
+	t.Run("SameStageSetDottedSnapshot", func(t *testing.T) {
+		coll := client.Database("r12agg").Collection("snap")
+		if _, err := coll.InsertMany(ctx, []any{
+			bson.D{{Key: "_id", Value: "s1"}, {Key: "a", Value: bson.D{{Key: "x", Value: int32(1)}}}},
+		}); err != nil {
+			t.Fatalf("InsertMany: %v", err)
+		}
+		cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$set", Value: bson.D{
+				{Key: "a", Value: bson.D{{Key: "$literal", Value: bson.D{{Key: "x", Value: int32(2)}}}}},
+				{Key: "b", Value: "$a.x"},
+			}}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate: %v", err)
+		}
+		var rows []bson.M
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("All: %v", err)
+		}
+		if len(rows) != 1 || rows[0]["b"] != int64(1) {
+			t.Fatalf("got %+v, want b=1", rows)
+		}
+	})
+
+	// 3. Composite group _id member colliding with accumulator name must not be overwritten.
+	t.Run("CompositeGroupKeyNoAccumulatorCollision", func(t *testing.T) {
+		coll := client.Database("r12agg").Collection("grp")
+		if _, err := coll.InsertMany(ctx, []any{
+			bson.D{{Key: "_id", Value: "g1"}, {Key: "s", Value: nil}},
+		}); err != nil {
+			t.Fatalf("InsertMany: %v", err)
+		}
+		cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$group", Value: bson.D{
+				{Key: "_id", Value: bson.D{{Key: "n", Value: "$s"}}},
+				{Key: "n", Value: bson.D{{Key: "$sum", Value: int32(1)}}},
+			}}},
+			{{Key: "$project", Value: bson.D{{Key: "n", Value: int32(1)}}}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate: %v", err)
+		}
+		var rows []bson.M
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("All: %v", err)
+		}
+		if len(rows) != 1 {
+			t.Fatalf("got %d rows, want 1", len(rows))
+		}
+		idDoc, ok := rows[0]["_id"].(bson.D)
+		if !ok || len(idDoc) != 1 || idDoc[0].Key != "n" || idDoc[0].Value != nil || rows[0]["n"] != int64(1) {
+			t.Fatalf("got %+v, want _id:{n:nil} n:1", rows[0])
+		}
+	})
+
+	// 4. $toLower and $toUpper convert null to empty string "".
+	t.Run("ToLowerToUpperNullToEmptyString", func(t *testing.T) {
+		coll := client.Database("r12agg").Collection("case")
+		if _, err := coll.InsertMany(ctx, []any{
+			bson.D{{Key: "_id", Value: "c1"}, {Key: "s", Value: nil}},
+		}); err != nil {
+			t.Fatalf("InsertMany: %v", err)
+		}
+		cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$project", Value: bson.D{
+				{Key: "_id", Value: int32(0)},
+				{Key: "lower", Value: bson.D{{Key: "$toLower", Value: "$s"}}},
+				{Key: "upper", Value: bson.D{{Key: "$toUpper", Value: "$s"}}},
+			}}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate: %v", err)
+		}
+		var rows []bson.M
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("All: %v", err)
+		}
+		if len(rows) != 1 || rows[0]["lower"] != "" || rows[0]["upper"] != "" {
+			t.Fatalf("got %+v, want empty strings", rows)
+		}
+	})
+}

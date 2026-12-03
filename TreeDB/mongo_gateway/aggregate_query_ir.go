@@ -403,10 +403,11 @@ func (s *Server) compileMongoAggregatePipeline(
 						if hasComputedID {
 							compiled.includeID = false
 						} else if compiled.groupIDKind == groupIDComposite && parsedProj.includeID {
-							for ki, kName := range compiled.groupCompositeIDs {
+							for ki := range compiled.groupCompositeIDs {
+								gidAlias := fmt.Sprintf("__treedb_gid_%d", ki)
 								postGroupProjs = append(postGroupProjs, query.NamedExpr{
-									Name: fmt.Sprintf("__treedb_gid_%d", ki),
-									Expr: query.Field(kName),
+									Name: gidAlias,
+									Expr: query.Field(gidAlias),
 								})
 							}
 						}
@@ -1112,7 +1113,8 @@ func parseGroupStage(doc wire.Document) (*query.GroupBySpec, mongoAggregateGroup
 						if err != nil {
 							return nil, groupIDNone, bson.RawValue{}, nil, err
 						}
-						spec.Keys = append(spec.Keys, query.NamedExpr{Name: ie.Key(), Expr: expr})
+						gidAlias := fmt.Sprintf("__treedb_gid_%d", len(compositeKeys))
+						spec.Keys = append(spec.Keys, query.NamedExpr{Name: gidAlias, Expr: expr})
 						compositeKeys = append(compositeKeys, ie.Key())
 					}
 				}
@@ -1324,8 +1326,8 @@ func parseSortStageToOrderBy(doc wire.Document, compiled *compiledMongoAggregate
 			field = "__treedb_group_id"
 		}
 		if compiled.hasGroup && compiled.groupIDKind == groupIDComposite && field == "_id" {
-			for _, ck := range compiled.groupCompositeIDs {
-				orderBy = append(orderBy, query.OrderBySpec{Field: ck, Desc: desc})
+			for ki := range compiled.groupCompositeIDs {
+				orderBy = append(orderBy, query.OrderBySpec{Field: fmt.Sprintf("__treedb_gid_%d", ki), Desc: desc})
 			}
 			continue
 		}
@@ -1637,7 +1639,11 @@ func compileMongoAggExpr(val bson.RawValue) (*query.Expr, error) {
 			if len(s) < 2 {
 				return nil, errors.New("Mongo gateway aggregate field reference cannot be empty")
 			}
-			return query.Field(s[1:]), nil
+			path := s[1:]
+			if dot := strings.IndexByte(path, '.'); dot > 0 && !strings.HasPrefix(path, "__treedb_") {
+				return query.Call("MONGO_PATH", query.Field(path[:dot]), query.Lit(query.StringValue(path[dot+1:]))), nil
+			}
+			return query.Field(path), nil
 		}
 		return query.Lit(query.StringValue(s)), nil
 
@@ -1765,13 +1771,13 @@ func compileMongoAggExpr(val bson.RawValue) (*query.Expr, error) {
 			if err != nil {
 				return nil, err
 			}
-			return query.Call("LOWER", inner), nil
+			return query.Call("COALESCE", query.Call("LOWER", inner), query.Lit(query.StringValue(""))), nil
 		case "$toUpper":
 			inner, err := compileMongoAggExpr(arg)
 			if err != nil {
 				return nil, err
 			}
-			return query.Call("UPPER", inner), nil
+			return query.Call("COALESCE", query.Call("UPPER", inner), query.Lit(query.StringValue(""))), nil
 		case "$concat":
 			args, err := compileExprArgsList(arg, op)
 			if err != nil {
@@ -2034,8 +2040,12 @@ func rewriteExprFieldRef(e *query.Expr, from, to string) *query.Expr {
 		return nil
 	}
 	cp := *e
-	if cp.Kind == query.ExprFieldRef && cp.Path == from {
-		cp.Path = to
+	if cp.Kind == query.ExprFieldRef {
+		if cp.Path == from {
+			cp.Path = to
+		} else if strings.HasPrefix(cp.Path, from+".") {
+			cp.Path = to + cp.Path[len(from):]
+		}
 	}
 	cp.Left = rewriteExprFieldRef(cp.Left, from, to)
 	cp.Right = rewriteExprFieldRef(cp.Right, from, to)
