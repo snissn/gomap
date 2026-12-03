@@ -92,6 +92,12 @@ func CompileSelect(
 	if err != nil {
 		return nil, err
 	}
+	if plan.VectorSearch != nil && plan.Filter != nil {
+		exp := cp.Explain()
+		if len(exp.SelectedIndexes) == 0 || !c.filterFullyIndexed(plan.Filter, exp.SelectedIndexes) {
+			return nil, fmt.Errorf("%w: unindexed or residual scalar WHERE predicate cannot be combined with TopK VECTOR_DISTANCE search", ErrUnsupportedSQL)
+		}
+	}
 
 	docFmt := c.meta.Options.DocumentFormat
 	if docFmt == collections.DocumentFormatDefault {
@@ -140,6 +146,8 @@ type selectCompiler struct {
 	asTextCols       []bool
 	outColumns       []string
 	outColExprs      []*query.Expr
+	outColIsVecDist  []bool
+	aliasIsVecDist   map[string]bool
 	docColIdx        int
 	aliasToExpr      map[string]*query.Expr
 }
@@ -243,9 +251,6 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 				Expr: qe,
 			})
 			groupKeyNames[c.canonicalKey(ge)] = keyName
-			if id, ok := ge.(*IdentExpr); ok {
-				groupKeyNames[c.stripPrimaryPrefix(id.Path())] = keyName
-			}
 		}
 		plan.GroupBy = gb
 	}
@@ -278,6 +283,7 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 			c.docColIdx = outIDIdx + 1
 			c.outColumns = append(c.outColumns, "_id", "_doc")
 			c.outColExprs = append(c.outColExprs, query.Field("_id"), query.Field("_doc"))
+			c.outColIsVecDist = append(c.outColIsVecDist, false, false)
 			if outIDIdx != srcIDIdx {
 				c.joinExtracts = append(c.joinExtracts,
 					joinFieldExtract{OutColIdx: outIDIdx, SourceColIdx: srcIDIdx},
@@ -303,6 +309,7 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 				c.outColumns = append(c.outColumns, colName)
 				jExpr := query.Field(c.joinAlias + "." + fField)
 				c.outColExprs = append(c.outColExprs, jExpr)
+				c.outColIsVecDist = append(c.outColIsVecDist, false)
 				c.joinExtracts = append(c.joinExtracts, joinFieldExtract{
 					OutColIdx:    outIdx,
 					SourceColIdx: srcIdx,
@@ -338,13 +345,17 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 			Expr: qe,
 		})
 		c.outColumns = append(c.outColumns, colName)
-		c.outColExprs = append(c.outColExprs, qe)
+		orderExpr := qe
 		if isTopLevelAsText {
 			for len(c.asTextCols) <= outIdx {
 				c.asTextCols = append(c.asTextCols, false)
 			}
 			c.asTextCols[outIdx] = true
+			orderExpr = query.Call("CAST", qe, query.Lit(query.StringValue("TEXT")))
 		}
+		isVecDist := exprContainsVectorDistance(item.Expr)
+		c.outColExprs = append(c.outColExprs, orderExpr)
+		c.outColIsVecDist = append(c.outColIsVecDist, isVecDist)
 		if outIdx != srcIdx {
 			// Record pass-through mapping when join extracts shifted indices.
 			c.joinExtracts = append(c.joinExtracts, joinFieldExtract{
@@ -354,7 +365,13 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 			})
 		}
 		if item.Alias != "" {
-			c.aliasToExpr[item.Alias] = qe
+			c.aliasToExpr[item.Alias] = orderExpr
+			if isVecDist {
+				if c.aliasIsVecDist == nil {
+					c.aliasIsVecDist = make(map[string]bool)
+				}
+				c.aliasIsVecDist[item.Alias] = true
+			}
 		}
 	}
 
@@ -407,22 +424,26 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 	// ORDER BY.
 	for _, ob := range c.stmt.OrderBy {
 		var qe *query.Expr
+		refsVecDist := false
 		if lit, ok := ob.Expr.(*LiteralExpr); ok && lit.Val.Kind == query.KindInt64 {
-			pos := int(lit.Val.I64)
-			if pos < 1 || pos > len(c.outColExprs) {
-				return plan, fmt.Errorf("%w: ORDER BY position %d is not in select list (1..%d)", ErrSyntax, pos, len(c.outColExprs))
+			if lit.Val.I64 < 1 || lit.Val.I64 > int64(len(c.outColExprs)) {
+				return plan, fmt.Errorf("%w: ORDER BY position %d is not in select list (1..%d)", ErrSyntax, lit.Val.I64, len(c.outColExprs))
 			}
+			pos := int(lit.Val.I64)
 			qe = c.outColExprs[pos-1]
+			refsVecDist = c.outColIsVecDist[pos-1]
 		}
 		if qe == nil {
 			if id, ok := ob.Expr.(*IdentExpr); ok && len(id.Parts) == 1 {
 				if aliased, found := c.aliasToExpr[id.Parts[0]]; found {
 					qe = aliased
+					refsVecDist = c.aliasIsVecDist[id.Parts[0]]
 				}
 			}
 		}
 		if qe == nil {
 			var err error
+			refsVecDist = exprContainsVectorDistance(ob.Expr)
 			if fn, isFn := ob.Expr.(*FuncExpr); isFn && fn.Name == "VECTOR_DISTANCE" {
 				c.inBareOrderBy = true
 			}
@@ -431,6 +452,9 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 			if err != nil {
 				return plan, err
 			}
+		}
+		if ob.Desc && refsVecDist {
+			return plan, fmt.Errorf("%w: ORDER BY VECTOR_DISTANCE(...) DESC is not supported (vector search selects nearest neighbors in ascending distance order)", ErrUnsupportedSQL)
 		}
 		nullsLast := ob.NullsLast
 		if !ob.HasNullsOrder {
@@ -463,35 +487,30 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 	}
 
 	// Attach TextSearch / VectorSearch / HybridSearch.
-	if c.textSearch != nil && c.vectorSearch != nil {
-		if c.vectorDistanceExposed {
-			return plan, fmt.Errorf("%w: projecting or filtering by VECTOR_DISTANCE() in a hybrid MATCH + VECTOR_DISTANCE query is not supported (use ORDER BY VECTOR_DISTANCE(...) for hybrid RRF ranking)", ErrUnsupportedSQL)
+	if c.textSearch != nil || c.vectorSearch != nil {
+		lim := plan.Limit
+		if lim <= 0 {
+			lim = 10
 		}
-		topK := plan.Offset + plan.Limit
-		if topK <= 0 {
-			topK = 10
+		topK := plan.Offset + lim
+		if c.textSearch != nil && c.vectorSearch != nil {
+			if c.vectorDistanceExposed {
+				return plan, fmt.Errorf("%w: projecting or filtering by VECTOR_DISTANCE() in a hybrid MATCH + VECTOR_DISTANCE query is not supported (use ORDER BY VECTOR_DISTANCE(...) for hybrid RRF ranking)", ErrUnsupportedSQL)
+			}
+			c.textSearch.TopK = topK
+			c.vectorSearch.TopK = topK
+			plan.HybridSearch = &query.HybridSearchSpec{
+				Text:   c.textSearch,
+				Vector: c.vectorSearch,
+				TopK:   topK,
+			}
+		} else if c.vectorSearch != nil {
+			c.vectorSearch.TopK = topK
+			plan.VectorSearch = c.vectorSearch
+		} else {
+			c.textSearch.TopK = topK
+			plan.TextSearch = c.textSearch
 		}
-		c.textSearch.TopK = topK
-		c.vectorSearch.TopK = topK
-		plan.HybridSearch = &query.HybridSearchSpec{
-			Text:   c.textSearch,
-			Vector: c.vectorSearch,
-			TopK:   topK,
-		}
-	} else if c.vectorSearch != nil {
-		topK := plan.Offset + plan.Limit
-		if topK <= 0 {
-			topK = 10
-		}
-		c.vectorSearch.TopK = topK
-		plan.VectorSearch = c.vectorSearch
-	} else if c.textSearch != nil {
-		topK := plan.Offset + plan.Limit
-		if topK <= 0 {
-			topK = 10
-		}
-		c.textSearch.TopK = topK
-		plan.TextSearch = c.textSearch
 	}
 
 	return plan, nil
@@ -545,6 +564,10 @@ func (c *selectCompiler) resolveJoinOn(left, right string) (localField, foreignF
 	isForeign := func(path string) (string, bool) {
 		if c.joinAlias != "" && strings.HasPrefix(path, c.joinAlias+".") {
 			return path[len(c.joinAlias)+1:], true
+		}
+		// Check explicit local alias before falling back to physical join table name (self-join support).
+		if c.primaryAlias != "" && strings.HasPrefix(path, c.primaryAlias+".") {
+			return "", false
 		}
 		if c.joinTable != "" && strings.HasPrefix(path, c.joinTable+".") {
 			return path[len(c.joinTable)+1:], true
@@ -752,11 +775,6 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 		if keyName, ok := groupKeyNames[c.canonicalKey(e)]; ok {
 			return query.Field(keyName), nil
 		}
-		if id, ok := e.(*IdentExpr); ok {
-			if keyName, ok := groupKeyNames[c.stripPrimaryPrefix(id.Path())]; ok {
-				return query.Field(keyName), nil
-			}
-		}
 	}
 
 	switch n := e.(type) {
@@ -947,7 +965,15 @@ func (c *selectCompiler) lowerFunc(fn *FuncExpr, inPostGroup bool, groupKeyNames
 					return query.Field(path), nil
 				}
 				base = c.stripPrimaryPrefix(base)
-				return query.Field(base + "." + path), nil
+				a0, err := c.lowerExprWithGroup(fn.Args[0], inPostGroup, groupKeyNames)
+				if err != nil {
+					return nil, err
+				}
+				a1, err := c.lowerExprWithGroup(fn.Args[1], inPostGroup, groupKeyNames)
+				if err != nil {
+					return nil, err
+				}
+				return query.Call("COALESCE", query.Field(base+"."+path), query.Call("JSON_EXTRACT", a0, a1)), nil
 			}
 		}
 		a0, err := c.lowerExprWithGroup(fn.Args[0], inPostGroup, groupKeyNames)
@@ -1233,7 +1259,13 @@ func (c *selectCompiler) isForeignPrefix(name string) bool {
 	if name == "" {
 		return false
 	}
-	return (c.joinAlias != "" && name == c.joinAlias) || (c.joinTable != "" && name == c.joinTable)
+	if c.joinAlias != "" && name == c.joinAlias {
+		return true
+	}
+	if c.primaryAlias != "" && name == c.primaryAlias {
+		return false
+	}
+	return c.joinTable != "" && name == c.joinTable
 }
 
 func (c *selectCompiler) exprReferencesForeign(e Expr) bool {
@@ -1428,4 +1460,99 @@ func exprCanonicalKeyWith(e Expr, normIdent func(string) string) string {
 	default:
 		return fmt.Sprintf("%T", e)
 	}
+}
+
+func exprContainsVectorDistance(e Expr) bool {
+	if e == nil {
+		return false
+	}
+	switch n := e.(type) {
+	case *FuncExpr:
+		if n.Name == "VECTOR_DISTANCE" {
+			return true
+		}
+		for _, a := range n.Args {
+			if exprContainsVectorDistance(a) {
+				return true
+			}
+		}
+	case *BinaryExpr:
+		return exprContainsVectorDistance(n.Left) || exprContainsVectorDistance(n.Right)
+	case *UnaryExpr:
+		return exprContainsVectorDistance(n.Child)
+	case *CastExpr:
+		return exprContainsVectorDistance(n.Expr)
+	case *CaseExpr:
+		if exprContainsVectorDistance(n.Operand) || exprContainsVectorDistance(n.Else) {
+			return true
+		}
+		for _, w := range n.Whens {
+			if exprContainsVectorDistance(w.Cond) || exprContainsVectorDistance(w.Result) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// filterFullyIndexed checks that every field referenced in a scalar WHERE filter
+// is backed by one of the planner's selected secondary indexes and uses only
+// simple conjunctive equality/IN/range predicates (no unindexed residual).
+func (c *selectCompiler) filterFullyIndexed(e *query.Expr, selectedIndexes []string) bool {
+	if e == nil {
+		return true
+	}
+	idxSet := make(map[string]struct{}, len(selectedIndexes))
+	for _, name := range selectedIndexes {
+		idxSet[name] = struct{}{}
+	}
+	indexedFields := make(map[string]struct{}, len(selectedIndexes))
+	for _, idx := range c.meta.Indexes {
+		if _, ok := idxSet[idx.Name]; !ok {
+			continue
+		}
+		if idx.Field != "" {
+			indexedFields[idx.Field] = struct{}{}
+		}
+		for _, comp := range idx.Components {
+			if comp.Field != "" {
+				indexedFields[comp.Field] = struct{}{}
+			}
+		}
+	}
+	var check func(ex *query.Expr) bool
+	check = func(ex *query.Expr) bool {
+		if ex == nil {
+			return true
+		}
+		switch ex.Kind {
+		case query.ExprBinary:
+			switch ex.BinOp {
+			case query.OpAnd:
+				return check(ex.Left) && check(ex.Right)
+			case query.OpEq, query.OpLt, query.OpLte, query.OpGt, query.OpGte:
+				var field string
+				if ex.Left != nil && ex.Left.Kind == query.ExprFieldRef && ex.Right != nil && (ex.Right.Kind == query.ExprLiteral || ex.Right.Kind == query.ExprParamRef) {
+					field = ex.Left.Path
+				} else if ex.Right != nil && ex.Right.Kind == query.ExprFieldRef && ex.Left != nil && (ex.Left.Kind == query.ExprLiteral || ex.Left.Kind == query.ExprParamRef) {
+					field = ex.Right.Path
+				} else {
+					return false
+				}
+				_, ok := indexedFields[field]
+				return ok
+			default:
+				return false
+			}
+		case query.ExprInList:
+			if ex.Negated || ex.Child == nil || ex.Child.Kind != query.ExprFieldRef {
+				return false
+			}
+			_, ok := indexedFields[ex.Child.Path]
+			return ok
+		default:
+			return false
+		}
+	}
+	return check(e)
 }

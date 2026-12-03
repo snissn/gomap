@@ -2,6 +2,7 @@ package sql
 
 import (
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"sync"
@@ -527,9 +528,12 @@ afterFrom:
 		}
 	}
 
-	// LIMIT / OFFSET (allow either order)
+	// LIMIT / OFFSET (allow either order, at most one of each)
 	for p.cur.Kind == TokLimit || p.cur.Kind == TokOffset {
 		if p.cur.Kind == TokLimit {
+			if stmt.Limit != nil {
+				return nil, fmt.Errorf("%w: duplicate LIMIT clause at offset %d", ErrSyntax, p.cur.Pos)
+			}
 			p.advance()
 			e, err := p.parsePrimary()
 			if err != nil {
@@ -537,6 +541,9 @@ afterFrom:
 			}
 			stmt.Limit = e
 		} else {
+			if stmt.Offset != nil {
+				return nil, fmt.Errorf("%w: duplicate OFFSET clause at offset %d", ErrSyntax, p.cur.Pos)
+			}
 			p.advance()
 			e, err := p.parsePrimary()
 			if err != nil {
@@ -1004,6 +1011,10 @@ func (p *parser) parseMultiplicative() (Expr, error) {
 func (p *parser) parseUnary() (Expr, error) {
 	if p.cur.Kind == TokMinus {
 		p.advance()
+		if p.cur.Kind == TokInt && p.cur.Raw == "9223372036854775808" {
+			p.advance()
+			return &LiteralExpr{Val: query.Int64Value(math.MinInt64)}, nil
+		}
 		child, err := p.parseUnary()
 		if err != nil {
 			return nil, err

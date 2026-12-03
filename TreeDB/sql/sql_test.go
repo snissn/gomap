@@ -1639,6 +1639,27 @@ func TestSQLReviewFixesRound4(t *testing.T) {
 		if z1.Valid || m1.Valid {
 			t.Fatalf("expected NULL z and missing m on r1, got z=%+v m=%+v", z1, m1)
 		}
+		// Verify stored TemplateV1 field presence: z remains explicit NULL, m remains missing.
+		colTV1, err := mgr.OpenCollection("tv1")
+		if err != nil {
+			t.Fatalf("open tv1: %v", err)
+		}
+		rawR1, foundR1, err := colTV1.GetInto([]byte("r1"), nil)
+		if err != nil || !foundR1 {
+			t.Fatalf("get r1: found=%v err=%v", foundR1, err)
+		}
+		projTV1, err := colTV1.NewRowFieldProjector([]string{"z", "m"}, collections.RowFieldProjectorOptions{})
+		if err != nil {
+			t.Fatalf("projector: %v", err)
+		}
+		defer projTV1.Close()
+		pv := make([]collections.ProjectedScalar, 2)
+		if _, err := projTV1.Extract(rawR1, pv); err != nil {
+			t.Fatalf("extract: %v", err)
+		}
+		if pv[0].Kind != collections.ProjectedScalarNull || pv[1].Kind != collections.ProjectedScalarMissing {
+			t.Fatalf("expected z=Null and m=Missing in stored doc, got z=%v m=%v", pv[0].Kind, pv[1].Kind)
+		}
 		if err := db.QueryRow(`SELECT z FROM tv1 WHERE _id = 'r2'`).Scan(&z2); err != nil {
 			t.Fatalf("select r2: %v", err)
 		}
@@ -1682,12 +1703,21 @@ func TestSQLReviewFixesRound5(t *testing.T) {
 		if _, err := db.Exec(`INSERT INTO t (_id, doc) VALUES ('d1', '{"o":{"v":5}}'), ('d2', '{"o":{"v":9}}')`); err != nil {
 			t.Fatalf("insert: %v", err)
 		}
-		var v int64
-		if err := db.QueryRow(`SELECT JSON_EXTRACT(o, '$.v') FROM t WHERE JSON_EXTRACT(o, '$.v') = 5`).Scan(&v); err != nil {
+		rows, err := db.Query(`SELECT JSON_EXTRACT(o, '$.v') FROM t WHERE JSON_EXTRACT(o, '$.v') = 5`)
+		if err != nil {
 			t.Fatalf("query: %v", err)
 		}
-		if v != 5 {
-			t.Fatalf("got %d, want 5", v)
+		defer func() { _ = rows.Close() }()
+		var vals []int64
+		for rows.Next() {
+			var v int64
+			if err := rows.Scan(&v); err != nil {
+				t.Fatalf("scan: %v", err)
+			}
+			vals = append(vals, v)
+		}
+		if len(vals) != 1 || vals[0] != 5 {
+			t.Fatalf("got %v, want [5]", vals)
 		}
 	})
 
@@ -1803,6 +1833,128 @@ func TestSQLReviewFixesRound6(t *testing.T) {
 		_, err := db.Query(`SELECT _id, VECTOR_DISTANCE(emb, ?) FROM docs WHERE MATCH(body, 'hello') LIMIT 5`, qVec)
 		if !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
 			t.Fatalf("expected ErrUnsupportedSQL for VECTOR_DISTANCE projection in hybrid query, got %v", err)
+		}
+	})
+}
+
+func TestSQLReviewFixesRound7(t *testing.T) {
+	t.Run("RejectUnindexedResidualWhereWithVectorSearch", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "docs",
+			VectorIndexes: []collections.VectorIndexDefinition{
+				{Name: "vec_emb", Field: "emb", Dimensions: 2, Metric: collections.VectorMetricCosine},
+			},
+		}); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		db := tdbsql.OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+
+		_, err := db.Query(`SELECT _id, VECTOR_DISTANCE(emb, ?) AS d FROM docs WHERE x = 1 ORDER BY d ASC LIMIT 1`, []float32{1, 0})
+		if !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+			t.Fatalf("expected ErrUnsupportedSQL for unindexed WHERE + VECTOR_DISTANCE, got %v", err)
+		}
+	})
+
+	t.Run("OffsetWithoutLimitOnRankedSearch", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "docs",
+			TextIndexes: []collections.TextIndexDefinition{
+				{Name: "txt_body", Fields: []collections.TextIndexField{{Field: "body", Weight: 1.0}}},
+			},
+		}); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		db := tdbsql.OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+
+		if _, err := db.Exec(`INSERT INTO docs (_id, body) VALUES ('d1', 'hello world'), ('d2', 'hello again')`); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+		rows, err := db.Query(`SELECT _id FROM docs WHERE MATCH(body, 'hello') OFFSET 1`)
+		if err != nil {
+			t.Fatalf("query offset without limit: %v", err)
+		}
+		defer func() { _ = rows.Close() }()
+		var ids []string
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				t.Fatalf("scan: %v", err)
+			}
+			ids = append(ids, id)
+		}
+		if len(ids) != 1 {
+			t.Fatalf("expected 1 remaining doc for OFFSET 1 without LIMIT, got %v", ids)
+		}
+	})
+
+	t.Run("RejectDescendingVectorDistanceOrder", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "docs",
+			VectorIndexes: []collections.VectorIndexDefinition{
+				{Name: "vec_emb", Field: "emb", Dimensions: 2, Metric: collections.VectorMetricCosine},
+			},
+		}); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		db := tdbsql.OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+
+		for _, q := range []string{
+			`SELECT _id, VECTOR_DISTANCE(emb, ?) AS d FROM docs ORDER BY d DESC LIMIT 1`,
+			`SELECT _id, VECTOR_DISTANCE(emb, ?) FROM docs ORDER BY 2 DESC LIMIT 1`,
+			`SELECT _id FROM docs ORDER BY VECTOR_DISTANCE(emb, ?) DESC LIMIT 1`,
+		} {
+			if _, err := db.Query(q, []float32{1, 0}); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+				t.Fatalf("query %q: expected ErrUnsupportedSQL for DESC vector distance, got %v", q, err)
+			}
+		}
+	})
+
+	t.Run("CodeRabbitRound2Hardening", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "t"}); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		db := tdbsql.OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+
+		// Duplicate LIMIT / OFFSET rejected.
+		if _, err := tdbsql.ParseUncached(`SELECT _id FROM t LIMIT 1 LIMIT 2`); !errors.Is(err, tdbsql.ErrSyntax) {
+			t.Fatalf("expected ErrSyntax for duplicate LIMIT, got %v", err)
+		}
+		if _, err := tdbsql.ParseUncached(`SELECT _id FROM t OFFSET 1 OFFSET 2`); !errors.Is(err, tdbsql.ErrSyntax) {
+			t.Fatalf("expected ErrSyntax for duplicate OFFSET, got %v", err)
+		}
+		// -9223372036854775808 preserved as int64.
+		stmt, err := tdbsql.ParseUncached(`SELECT -9223372036854775808 FROM t`)
+		if err != nil {
+			t.Fatalf("parse min int64: %v", err)
+		}
+		sel := stmt.(*tdbsql.SelectStmt)
+		lit, ok := sel.Select[0].Expr.(*tdbsql.LiteralExpr)
+		if !ok || lit.Val.Kind != query.KindInt64 || lit.Val.I64 != math.MinInt64 {
+			t.Fatalf("expected KindInt64 MinInt64, got %+v", sel.Select[0].Expr)
+		}
+		// Direct Exec argument-count mismatch rejected.
+		if _, err := db.Exec(`INSERT INTO t (_id, v) VALUES (?, ?)`, "a", 1, "extra"); err == nil {
+			t.Fatalf("expected argument count error on direct Exec")
+		}
+		// String-encoded JSON in JSON_EXTRACT works alongside structured object.
+		if _, err := db.Exec(`INSERT INTO t (_id, payload) VALUES ('s1', '{"v":7}')`); err != nil {
+			t.Fatalf("insert string payload: %v", err)
+		}
+		var v int64
+		if err := db.QueryRow(`SELECT JSON_EXTRACT(payload, '$.v') FROM t WHERE _id = 's1'`).Scan(&v); err != nil || v != 7 {
+			t.Fatalf("expected 7 from string JSON_EXTRACT, got v=%d err=%v", v, err)
 		}
 	})
 }

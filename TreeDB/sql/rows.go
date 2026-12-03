@@ -112,11 +112,17 @@ func (r *queryRows) Next(dest []driver.Value) error {
 				dest[je.OutColIdx] = dv
 				continue
 			}
+			var dv driver.Value
+			var err error
 			if je.OutColIdx < len(r.asTextCols) && r.asTextCols[je.OutColIdx] {
-				dest[je.OutColIdx] = queryValueToTextDriverValue(v)
+				dv, err = queryValueToTextDriverValue(v)
 			} else {
-				dest[je.OutColIdx] = queryValueToDriverValue(v)
+				dv, err = queryValueToDriverValue(v)
 			}
+			if err != nil {
+				return err
+			}
+			dest[je.OutColIdx] = dv
 		}
 		return nil
 	}
@@ -134,11 +140,17 @@ func (r *queryRows) Next(dest []driver.Value) error {
 			dest[i] = dv
 			continue
 		}
+		var dv driver.Value
+		var err error
 		if i < len(r.asTextCols) && r.asTextCols[i] {
-			dest[i] = queryValueToTextDriverValue(row.Values[i])
+			dv, err = queryValueToTextDriverValue(row.Values[i])
 		} else {
-			dest[i] = queryValueToDriverValue(row.Values[i])
+			dv, err = queryValueToDriverValue(row.Values[i])
 		}
+		if err != nil {
+			return err
+		}
+		dest[i] = dv
 	}
 	return nil
 }
@@ -211,28 +223,28 @@ func lookupObjectPath(v query.Value, path string) query.Value {
 	return cur
 }
 
-func queryValueToDriverValue(v query.Value) driver.Value {
+func queryValueToDriverValue(v query.Value) (driver.Value, error) {
 	switch v.Kind {
 	case query.KindMissing, query.KindNull:
-		return nil
+		return nil, nil
 	case query.KindBool:
-		return v.Bool
+		return v.Bool, nil
 	case query.KindInt64:
-		return v.I64
+		return v.I64, nil
 	case query.KindFloat64:
-		return v.F64
+		return v.F64, nil
 	case query.KindString:
-		return v.AsString()
+		return v.AsString(), nil
 	case query.KindBytes:
-		return append([]byte(nil), v.Bytes...)
+		return append([]byte(nil), v.Bytes...), nil
 	case query.KindArray, query.KindObject:
 		b, err := json.Marshal(queryValueToJSONAny(v))
 		if err != nil {
-			return nil
+			return nil, err
 		}
-		return string(b)
+		return string(b), nil
 	default:
-		return nil
+		return nil, nil
 	}
 }
 
@@ -267,30 +279,30 @@ func queryValueToJSONAny(v query.Value) any {
 	}
 }
 
-func queryValueToTextDriverValue(v query.Value) driver.Value {
+func queryValueToTextDriverValue(v query.Value) (driver.Value, error) {
 	switch v.Kind {
 	case query.KindMissing, query.KindNull:
-		return nil
+		return nil, nil
 	case query.KindBool:
 		if v.Bool {
-			return "true"
+			return "true", nil
 		}
-		return "false"
+		return "false", nil
 	case query.KindInt64:
-		return strconv.FormatInt(v.I64, 10)
+		return strconv.FormatInt(v.I64, 10), nil
 	case query.KindFloat64:
-		return strconv.FormatFloat(v.F64, 'g', -1, 64)
+		return strconv.FormatFloat(v.F64, 'g', -1, 64), nil
 	case query.KindString:
-		return v.AsString()
+		return v.AsString(), nil
 	case query.KindBytes:
-		return string(v.Bytes)
+		return string(v.Bytes), nil
 	case query.KindArray, query.KindObject:
 		b, err := json.Marshal(queryValueToJSONAny(v))
 		if err != nil {
-			return nil
+			return nil, err
 		}
-		return string(b)
+		return string(b), nil
 	default:
-		return nil
+		return nil, nil
 	}
 }

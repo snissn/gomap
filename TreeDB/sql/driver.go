@@ -222,7 +222,11 @@ func parseDSN(dsn string) (dir string, format collections.DocumentFormat, durabi
 			return "", "", "", fmt.Errorf("treedb/sql: invalid DSN %q: %w", dsn, uerr)
 		}
 		dir = u.Host + u.Path
-		if f := u.Query().Get("format"); f != "" {
+		q, qerr := url.ParseQuery(u.RawQuery)
+		if qerr != nil {
+			return "", "", "", fmt.Errorf("treedb/sql: invalid DSN query: %w", qerr)
+		}
+		if f := q.Get("format"); f != "" {
 			switch collections.DocumentFormat(strings.ToLower(strings.TrimSpace(f))) {
 			case collections.DocumentFormatJSON:
 				format = collections.DocumentFormatJSON
@@ -234,7 +238,7 @@ func parseDSN(dsn string) (dir string, format collections.DocumentFormat, durabi
 				return "", "", "", fmt.Errorf("treedb/sql: unsupported DSN format %q", f)
 			}
 		}
-		durability = strings.ToLower(strings.TrimSpace(u.Query().Get("durability")))
+		durability = strings.ToLower(strings.TrimSpace(q.Get("durability")))
 	} else {
 		// Bare directory path (optionally with ?query).
 		if qIdx := strings.IndexByte(dsn, '?'); qIdx >= 0 {
@@ -395,6 +399,9 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 	if !ok {
 		return nil, fmt.Errorf("%w: Query requires a SELECT or EXPLAIN SELECT statement", ErrSyntax)
 	}
+	if len(args) != sel.NumParam {
+		return nil, fmt.Errorf("%w: expected %d query arguments, got %d", ErrSyntax, sel.NumParam, len(args))
+	}
 	params, err := convertNamedValues(args)
 	if err != nil {
 		return nil, err
@@ -423,6 +430,9 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.NamedValue) (driver.Result, error) {
 	if c.inReadOnlyTx {
 		return nil, fmt.Errorf("%w: write statements are not permitted in read-only transactions", ErrTransactionsUnsupported)
+	}
+	if expected := stmtNumParams(stmt); expected >= 0 && len(args) != expected {
+		return nil, fmt.Errorf("%w: expected %d statement arguments, got %d", ErrSyntax, expected, len(args))
 	}
 	params, err := convertNamedValues(args)
 	if err != nil {
@@ -473,8 +483,8 @@ var (
 
 func (s *sqlStmt) Close() error { return nil }
 
-func (s *sqlStmt) NumInput() int {
-	switch n := s.ast.(type) {
+func stmtNumParams(ast Stmt) int {
+	switch n := ast.(type) {
 	case *SelectStmt:
 		return n.NumParam
 	case *InsertStmt:
@@ -486,6 +496,10 @@ func (s *sqlStmt) NumInput() int {
 	default:
 		return -1
 	}
+}
+
+func (s *sqlStmt) NumInput() int {
+	return stmtNumParams(s.ast)
 }
 
 func (s *sqlStmt) CheckNamedValue(nv *driver.NamedValue) error {

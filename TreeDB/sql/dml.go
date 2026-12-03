@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"strconv"
 	"strings"
@@ -823,8 +824,12 @@ func extractPointIDPredicate(where Expr, params []ParamValue) ([]byte, bool, err
 	} else {
 		return nil, false, nil
 	}
-	switch valExpr.(type) {
-	case *LiteralExpr, *ParamExpr:
+	switch ve := valExpr.(type) {
+	case *LiteralExpr:
+	case *ParamExpr:
+		if ve.Index >= 0 && ve.Index < len(params) && params[ve.Index].IsVec {
+			return nil, false, nil
+		}
 	default:
 		return nil, false, nil
 	}
@@ -941,6 +946,10 @@ func encodeRawDocForFormat(raw []byte, format collections.DocumentFormat, id []b
 			var m map[string]any
 			if err := dec.Decode(&m); err != nil {
 				return nil, err
+			}
+			var trailing any
+			if err := dec.Decode(&trailing); err != io.EOF {
+				return nil, fmt.Errorf("%w: trailing data after JSON document", ErrSyntax)
 			}
 			if m == nil {
 				m = make(map[string]any)
