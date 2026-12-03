@@ -1,0 +1,10 @@
+/pg
+/upstream
+/owner
+/stock-server
+/stock-probe
+/measurements/
+/owner-*/
+/stock-native-*/
+/treedb-pg-*/
+**/__pycache__/

@@ -1,0 +1,3 @@
+{"api":"stock GetMany","documents_per_rpc":1,"requests":1200,"mean_rpc_us":27.10,"documents_s":36899}
+{"api":"stock GetMany","documents_per_rpc":8,"requests":1200,"mean_rpc_us":37.45,"documents_s":213637}
+{"api":"stock GetMany","documents_per_rpc":64,"requests":1200,"mean_rpc_us":87.35,"documents_s":732701}
