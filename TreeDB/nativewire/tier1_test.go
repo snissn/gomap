@@ -3,6 +3,7 @@ package nativewire
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -751,6 +752,48 @@ func TestNativeRetryWriteCacheAdvanceTxnRetainsInFlightPin(t *testing.T) {
 	sh.mu.Unlock()
 	if stillPresent {
 		t.Fatalf("session still present after N completed and EndSessions called")
+	}
+}
+
+func TestServerReclaimsDroppedCollectionEpochs(t *testing.T) {
+	srv := NewServer(ServerOptions{})
+	// 1. Bounded compaction under long-lived connections (> maxDroppedEpochEntries drops).
+	for i := 0; i < maxDroppedEpochEntries+64; i++ {
+		srv.invalidateDroppedCollections(nil, fmt.Sprintf("ephemeral_%d", i))
+	}
+	srv.dropMu.RLock()
+	gotLen := len(srv.droppedEpochs)
+	gotFloor := srv.droppedEpochFloor
+	srv.dropMu.RUnlock()
+	if gotLen > maxDroppedEpochEntries {
+		t.Fatalf("droppedEpochs len=%d exceeded cap %d", gotLen, maxDroppedEpochEntries)
+	}
+	if gotFloor == 0 {
+		t.Fatalf("expected droppedEpochFloor > 0 after compaction")
+	}
+
+	// Pre-floor handle must be invalidated conservatively on syncDropEpoch.
+	st := &connState{
+		handles:      map[CollectionHandle]string{1: "ephemeral_0"},
+		handleEpochs: map[CollectionHandle]uint64{1: gotFloor - 1},
+	}
+	st.syncDropEpoch(srv)
+	if _, ok := st.handles[1]; ok {
+		t.Fatalf("pre-floor handle was not invalidated")
+	}
+
+	// 2. Full reclamation when last connection closes.
+	ep := &localEndpoint{}
+	if !srv.registerLocalEndpoint(ep) {
+		t.Fatalf("registerLocalEndpoint failed")
+	}
+	srv.invalidateDroppedCollections(nil, "temp_drop_after_compact")
+	srv.unregisterLocalEndpoint(ep)
+	srv.dropMu.RLock()
+	afterCloseLen := len(srv.droppedEpochs)
+	srv.dropMu.RUnlock()
+	if afterCloseLen != 0 {
+		t.Fatalf("droppedEpochs len=%d after all connections closed, want 0", afterCloseLen)
 	}
 }
 

@@ -10,22 +10,42 @@ import (
 	iwire "github.com/snissn/gomap/TreeDB/internal/nativewire"
 )
 
-func (s *Server) droppedEpochFor(name string) (uint64, bool) {
+const maxDroppedEpochEntries = 4096
+
+func (s *Server) droppedEpochFor(name string) (uint64, uint64, bool) {
 	s.dropMu.RLock()
 	epoch, ok := s.droppedEpochs[name]
+	floor := s.droppedEpochFloor
 	s.dropMu.RUnlock()
-	return epoch, ok
+	return epoch, floor, ok
+}
+
+// reclaimDroppedEpochsLocked clears dropped-collection tombstones when no
+// active connections remain. Caller must hold s.connMu.
+func (s *Server) reclaimDroppedEpochsLocked() {
+	s.dropMu.Lock()
+	s.droppedEpochs = nil
+	s.droppedEpochFloor = s.dropEpoch.Load()
+	s.dropMu.Unlock()
 }
 
 func (s *Server) invalidateDroppedCollections(state *connState, names ...string) {
 	epoch := s.dropEpoch.Add(1)
 	if len(names) > 0 {
 		s.dropMu.Lock()
-		if s.droppedEpochs == nil {
-			s.droppedEpochs = make(map[string]uint64, len(names))
-		}
-		for _, name := range names {
-			s.droppedEpochs[name] = epoch
+		if len(s.droppedEpochs)+len(names) > maxDroppedEpochEntries {
+			// Compact bounded tombstone map by raising droppedEpochFloor so
+			// any pre-floor handle is invalidated conservatively without
+			// unbounded map growth under long-lived connections.
+			s.droppedEpochs = nil
+			s.droppedEpochFloor = epoch
+		} else {
+			if s.droppedEpochs == nil {
+				s.droppedEpochs = make(map[string]uint64, len(names))
+			}
+			for _, name := range names {
+				s.droppedEpochs[name] = epoch
+			}
 		}
 		s.dropMu.Unlock()
 	}

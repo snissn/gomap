@@ -134,6 +134,7 @@ type Server struct {
 	dropEpoch                       atomic.Uint64
 	dropMu                          sync.RWMutex
 	droppedEpochs                   map[string]uint64
+	droppedEpochFloor               uint64
 	retryCache                      nativeRetryWriteCache
 	insertBatchCombiner             nativewireInsertBatchCombiner
 
@@ -358,7 +359,7 @@ func (s *connState) syncDropEpoch(srv *Server) {
 	clear(s.collections)
 	clear(s.handleCols)
 	for h, hName := range s.handles {
-		if droppedAt, ok := srv.droppedEpochFor(hName); ok && droppedAt > s.handleEpochs[h] {
+		if droppedAt, floor, ok := srv.droppedEpochFor(hName); (ok && droppedAt > s.handleEpochs[h]) || floor > s.handleEpochs[h] {
 			delete(s.handles, h)
 			delete(s.handleEpochs, h)
 			continue
@@ -676,6 +677,9 @@ func (s *Server) unregisterConn(conn net.Conn) {
 	}
 	s.connMu.Lock()
 	delete(s.conns, conn)
+	if len(s.conns) == 0 && len(s.locals) == 0 {
+		s.reclaimDroppedEpochsLocked()
+	}
 	s.connMu.Unlock()
 	s.connWG.Done()
 	s.counters.inc("connections.closed_total")
@@ -734,6 +738,9 @@ func (s *Server) unregisterLocalEndpoint(endpoint *localEndpoint) {
 	}
 	s.connMu.Lock()
 	delete(s.locals, endpoint)
+	if len(s.conns) == 0 && len(s.locals) == 0 {
+		s.reclaimDroppedEpochsLocked()
+	}
 	s.connMu.Unlock()
 	s.counters.inc("connections.closed_total")
 }
