@@ -362,29 +362,38 @@ func decodeColumnRetainedPayloadObject(cfg ColumnStoreConfig, retained []byte, r
 		} else if ok {
 			return nil, errors.New("collections: unresolved semantic-stream-v1 retained payload locator")
 		}
-		trimmed := bytes.TrimSpace(retained)
-		if len(trimmed) == 0 {
+		if len(retained) == 0 {
 			return make(map[string]any), nil
 		}
-		if hasTemplateV1Magic(trimmed, templateV1StoredMagic) || hasTemplateV1Magic(trimmed, templateV1InputMagic) || hasTemplateV1Magic(trimmed, templateV1InsertDocumentMagic) {
-			obj, err := decodeTemplateV1RetainedPayloadObject(trimmed, resolver)
+		// Binary template-v1 payloads can legitimately end with ASCII whitespace
+		// bytes (e.g. '\n' or ' ' at the end of the last string field), so never
+		// call bytes.TrimSpace before checking or decoding template-v1 bytes.
+		if hasTemplateV1Magic(retained, templateV1StoredMagic) || hasTemplateV1Magic(retained, templateV1InputMagic) || hasTemplateV1Magic(retained, templateV1InsertDocumentMagic) {
+			obj, err := decodeTemplateV1RetainedPayloadObject(retained, resolver)
 			if err != nil {
 				return nil, fmt.Errorf("collections: decode template-v1 retained payload: %w", err)
 			}
 			return obj, nil
 		}
+		trimmed := bytes.TrimSpace(retained)
+		if len(trimmed) == 0 {
+			return make(map[string]any), nil
+		}
 		return decodeColumnJSONObject(trimmed)
 	}
-	trimmed := bytes.TrimSpace(retained)
-	if len(trimmed) == 0 {
+	if len(retained) == 0 {
 		return make(map[string]any), nil
 	}
 	if cfg.RetainedPayload == ColumnRetainedPayloadNonColumn && columnRetainedPayloadEffectiveEncoding(&cfg) == ColumnRetainedPayloadEncodingTemplateV1 {
-		obj, err := decodeTemplateV1RetainedPayloadObject(trimmed, resolver)
+		obj, err := decodeTemplateV1RetainedPayloadObject(retained, resolver)
 		if err != nil {
 			return nil, fmt.Errorf("collections: decode template-v1 retained payload: %w", err)
 		}
 		return obj, nil
+	}
+	trimmed := bytes.TrimSpace(retained)
+	if len(trimmed) == 0 {
+		return make(map[string]any), nil
 	}
 	return decodeColumnJSONObject(trimmed)
 }
@@ -442,16 +451,15 @@ func reconstructColumnJSONDocumentProjectedIntoWithResolver(arena []byte, cfg Co
 		cfg.RetainedPayload == ColumnRetainedPayloadNonColumn &&
 		columnRetainedPayloadEffectiveEncoding(&cfg) == ColumnRetainedPayloadEncodingTemplateV1 &&
 		!columnStoreProjectionWantsAnyDeclaredColumn(cfg, projection) {
-		trimmed := bytes.TrimSpace(retained)
-		if hasTemplateV1Magic(trimmed, templateV1StoredMagic) {
+		if hasTemplateV1Magic(retained, templateV1StoredMagic) {
 			if stats != nil {
 				stats.FieldsSkipped += uint64(len(cfg.Columns))
 			}
-			var err error
-			arena, err = appendTemplateV1StoredDocumentJSONProjected(arena, trimmed, resolver, projection, stats)
+			nextArena, err := appendTemplateV1StoredDocumentJSONProjected(arena, retained, resolver, projection, stats)
 			if err != nil {
 				return arena[:start], nil, err
 			}
+			arena = nextArena
 			doc := arena[start:len(arena):len(arena)]
 			return arena, doc, nil
 		}
