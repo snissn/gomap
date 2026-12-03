@@ -500,11 +500,17 @@ func (c *Collection) MutateByFilter(ctx context.Context, filter DocumentFilter, 
 	if maxScan <= 0 {
 		maxScan = filter.MaxScanDocuments
 	}
-	candidateIDs, err := c.selectCandidateIDsForFilter(ctx, filter, maxScan)
+	candidateIDs, truncated, err := c.selectCandidateIDsWithTruncation(ctx, filter, maxScan, !opts.Multi)
 	if err != nil {
 		return MutateResult{}, err
 	}
+	if opts.Multi && truncated && maxScan > 0 {
+		return MutateResult{}, fmt.Errorf("collections: filter exceeded max scan limit %d", maxScan)
+	}
 	if len(candidateIDs) == 0 {
+		if truncated && maxScan > 0 {
+			return MutateResult{}, fmt.Errorf("collections: filter exceeded max scan limit %d", maxScan)
+		}
 		if opts.Upsert && len(opts.UpsertID) > 0 {
 			return c.upsertMutatedDocument(opts.UpsertID, normalizedDocumentFormat(c.currentMeta().Options.DocumentFormat), &filter, mut, MutateOptions{
 				Upsert:             true,
@@ -538,6 +544,9 @@ func (c *Collection) MutateByFilter(ctx context.Context, filter DocumentFilter, 
 				}
 				return res, nil
 			}
+		}
+		if truncated && maxScan > 0 {
+			return MutateResult{}, fmt.Errorf("collections: filter exceeded max scan limit %d", maxScan)
 		}
 		if opts.Upsert && len(opts.UpsertID) > 0 {
 			return c.upsertMutatedDocument(opts.UpsertID, format, &filter, mut, MutateOptions{
@@ -701,11 +710,17 @@ func (c *Collection) DeleteByFilter(ctx context.Context, filter DocumentFilter, 
 	if maxScan <= 0 {
 		maxScan = filter.MaxScanDocuments
 	}
-	candidateIDs, err := c.selectCandidateIDsForFilter(ctx, filter, maxScan)
+	candidateIDs, truncated, err := c.selectCandidateIDsWithTruncation(ctx, filter, maxScan, !opts.Multi)
 	if err != nil {
 		return 0, err
 	}
+	if opts.Multi && truncated && maxScan > 0 {
+		return 0, fmt.Errorf("collections: filter exceeded max scan limit %d", maxScan)
+	}
 	if len(candidateIDs) == 0 {
+		if truncated && maxScan > 0 {
+			return 0, fmt.Errorf("collections: filter exceeded max scan limit %d", maxScan)
+		}
 		return 0, nil
 	}
 	format := normalizedDocumentFormat(c.currentMeta().Options.DocumentFormat)
@@ -732,6 +747,9 @@ func (c *Collection) DeleteByFilter(ctx context.Context, filter DocumentFilter, 
 			if deleted {
 				return 1, nil
 			}
+		}
+		if truncated && maxScan > 0 {
+			return 0, fmt.Errorf("collections: filter exceeded max scan limit %d", maxScan)
 		}
 		return 0, nil
 	}
@@ -800,21 +818,18 @@ func indexValueTypeMatchesFieldValue(vt IndexValueType, v FieldValue) bool {
 	}
 }
 
-func (c *Collection) selectCandidateIDsForFilter(ctx context.Context, filter DocumentFilter, maxScan int) ([][]byte, error) {
+func (c *Collection) selectCandidateIDsWithTruncation(ctx context.Context, filter DocumentFilter, maxScan int, stopAfterFirstMatch bool) ([][]byte, bool, error) {
 	meta := c.currentMeta()
 	// Check if a secondary index can narrow the candidate set (or prove an empty intersection).
 	if idx, opts, empty, ok := c.planIndexRangeForFilter(meta, filter, maxScan); ok {
 		if empty {
-			return nil, nil
+			return nil, false, nil
 		}
 		ids, truncated, err := c.FindByIndexRange(idx.Name, opts)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
-		if truncated && maxScan > 0 {
-			return nil, fmt.Errorf("collections: filter exceeded max scan limit %d", maxScan)
-		}
-		return ids, nil
+		return ids, truncated, nil
 	}
 	// Fallback: bounded primary scan.
 	format := normalizedDocumentFormat(meta.Options.DocumentFormat)
@@ -823,7 +838,7 @@ func (c *Collection) selectCandidateIDsForFilter(ctx context.Context, filter Doc
 		var err error
 		mat, err = c.NewStoredDocumentJSONMaterializer()
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		defer func() { _ = mat.Close() }()
 	}
@@ -844,9 +859,12 @@ func (c *Collection) selectCandidateIDsForFilter(ctx context.Context, filter Doc
 				return false, fmt.Errorf("collections: filter exceeded max scan limit %d", maxScan)
 			}
 			ids = append(ids, bytes.Clone(id))
+			if stopAfterFirstMatch {
+				return false, nil
+			}
 			return true, nil
 		})
-		return ids, err
+		return ids, false, err
 	}
 	limit := math.MaxInt
 	if maxScan > 0 {
@@ -866,10 +884,13 @@ func (c *Collection) selectCandidateIDsForFilter(ctx context.Context, filter Doc
 		}
 		if ok {
 			ids = append(ids, bytes.Clone(rec.ID))
+			if stopAfterFirstMatch {
+				return false, nil
+			}
 		}
 		return true, nil
 	})
-	return ids, err
+	return ids, false, err
 }
 
 func (c *Collection) planIndexRangeForFilter(meta CollectionMeta, filter DocumentFilter, maxScan int) (IndexDefinition, IndexRangeOptions, bool, bool) {
@@ -882,15 +903,16 @@ func (c *Collection) planIndexRangeForFilter(meta CollectionMeta, filter Documen
 			continue
 		}
 		preds := filter.Predicates
-		if idx.MultiKey {
+		if shouldDedupeIndexDocumentIDs(idx, meta.Options) {
 			// On a multikey (array) index, different predicates on the same field
 			// can be satisfied by different array elements, so do not intersect
-			// across predicates on idx.Field; narrow using only the first matching
-			// predicate and let callers recheck matchStoredDocumentFilter.
+			// across predicates on the indexed field; narrow using only the first
+			// matching predicate and let callers recheck matchStoredDocumentFilter.
+			idxField := singleFieldIndexTarget(idx)
 			var single [1]FieldPredicate
 			found := false
 			for _, p := range filter.Predicates {
-				if p.Field == idx.Field {
+				if p.Field == idxField {
 					single[0] = p
 					found = true
 					break

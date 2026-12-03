@@ -105,7 +105,7 @@ func (c *Collection) FindAndModify(ctx context.Context, req FindAndModifyRequest
 
 	// Unsorted path: select candidates via index or scan, then atomically apply
 	// to the first matching candidate.
-	candidateIDs, err := c.selectCandidateIDsForFilter(ctx, req.Filter, maxScan)
+	candidateIDs, truncated, err := c.selectCandidateIDsWithTruncation(ctx, req.Filter, maxScan, true)
 	if err != nil {
 		return FindAndModifyResult{}, err
 	}
@@ -130,6 +130,9 @@ func (c *Collection) FindAndModify(ctx context.Context, req FindAndModifyRequest
 			return res, nil
 		}
 	}
+	if truncated && maxScan > 0 {
+		return FindAndModifyResult{}, fmt.Errorf("collections: findAndModify exceeded max scan limit %d", maxScan)
+	}
 	if req.Upsert {
 		return c.findAndModifyUpsert(format, req, mat, &jsonScratch)
 	}
@@ -138,7 +141,7 @@ func (c *Collection) FindAndModify(ctx context.Context, req FindAndModifyRequest
 
 func findSortIndex(meta CollectionMeta, field string, filter DocumentFilter) (IndexDefinition, bool) {
 	for _, idx := range meta.Indexes {
-		if idx.MultiKey || !isAscendingSingleFieldIndex(idx, field) {
+		if shouldDedupeIndexDocumentIDs(idx, meta.Options) || !isAscendingSingleFieldIndex(idx, field) {
 			continue
 		}
 		// BSONOrderedV2 non-sparse indexes cover all documents (including missing/null).

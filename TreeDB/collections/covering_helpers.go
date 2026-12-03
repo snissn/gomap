@@ -143,9 +143,6 @@ func (c *Collection) CountDocuments(ctx context.Context, filter DocumentFilter, 
 		if err != nil {
 			return CountResult{}, err
 		}
-		if truncated && maxScan > 0 {
-			return CountResult{}, fmt.Errorf("collections: count exceeded max scan limit %d", maxScan)
-		}
 		res.IndexEntriesScanned = int64(len(ids))
 		var docScratch []byte
 		for _, id := range ids {
@@ -168,9 +165,12 @@ func (c *Collection) CountDocuments(ctx context.Context, filter DocumentFilter, 
 			if ok {
 				res.Count++
 				if opts.Limit > 0 && res.Count >= opts.Limit {
-					break
+					return res, nil
 				}
 			}
+		}
+		if truncated && maxScan > 0 {
+			return CountResult{}, fmt.Errorf("collections: count exceeded max scan limit %d", maxScan)
 		}
 		return res, nil
 	}
@@ -368,9 +368,6 @@ func (c *Collection) Distinct(ctx context.Context, field string, filter Document
 		if err != nil {
 			return DistinctResult{}, err
 		}
-		if truncated && maxScan > 0 {
-			return DistinctResult{}, fmt.Errorf("collections: distinct exceeded max scan limit %d", maxScan)
-		}
 		res.IndexEntriesScanned = int64(len(ids))
 		var docScratch []byte
 		for _, id := range ids {
@@ -398,6 +395,9 @@ func (c *Collection) Distinct(ctx context.Context, field string, filter Document
 					return res, nil
 				}
 			}
+		}
+		if truncated && maxScan > 0 {
+			return DistinctResult{}, fmt.Errorf("collections: distinct exceeded max scan limit %d", maxScan)
 		}
 		return res, nil
 	}
@@ -478,8 +478,9 @@ func intersectSingleFieldIndexPredicates(idx IndexDefinition, predicates []Field
 			upperInc = upperInc && inc
 		}
 	}
+	idxField := singleFieldIndexTarget(idx)
 	for _, p := range predicates {
-		if p.Field != idx.Field {
+		if p.Field != idxField {
 			if requireAllOnField {
 				return IndexRangeBound{}, IndexRangeBound{}, false, false
 			}
@@ -560,6 +561,16 @@ func intersectSingleFieldIndexPredicates(idx IndexDefinition, predicates []Field
 	return lower, upper, false, true
 }
 
+func singleFieldIndexTarget(idx IndexDefinition) string {
+	if idx.Field != "" {
+		return idx.Field
+	}
+	if len(idx.Components) == 1 {
+		return idx.Components[0].Field
+	}
+	return ""
+}
+
 func isAscendingSingleFieldIndex(idx IndexDefinition, field string) bool {
 	if idx.Sparse || idx.PartialFilter != nil {
 		return false
@@ -588,7 +599,7 @@ func planCoveringCountQuery(meta CollectionMeta, filter DocumentFilter, limit in
 		}
 	}
 	for _, idx := range meta.Indexes {
-		if idx.MultiKey || !isAscendingSingleFieldIndex(idx, targetField) {
+		if shouldDedupeIndexDocumentIDs(idx, meta.Options) || !isAscendingSingleFieldIndex(idx, targetField) {
 			continue
 		}
 		lower, upper, empty, ok := intersectSingleFieldIndexPredicates(idx, filter.Predicates, true)
@@ -615,7 +626,7 @@ func planCoveringDistinctQuery(meta CollectionMeta, field string, filter Documen
 	// index on field (legacy typed indexes omit explicit null / mismatched-type values).
 	if len(filter.Predicates) == 0 {
 		for _, idx := range meta.Indexes {
-			if !idx.MultiKey && isAscendingSingleFieldIndex(idx, field) && idx.ValueType == IndexValueBSONOrderedV2 {
+			if !shouldDedupeIndexDocumentIDs(idx, meta.Options) && isAscendingSingleFieldIndex(idx, field) && idx.ValueType == IndexValueBSONOrderedV2 {
 				return CoveringIndexQueryRequest{
 					IndexName:       idx.Name,
 					Kind:            CoveringIndexQueryDistinct,
@@ -661,7 +672,7 @@ func planCoveringDistinctQuery(meta CollectionMeta, field string, filter Documen
 		eqByField[p.Field] = normVal
 	}
 	for _, idx := range meta.Indexes {
-		if len(idx.Components) < len(eqByField)+1 || idx.MultiKey || idx.Sparse || idx.PartialFilter != nil || idx.ValueType != IndexValueBSONOrderedV2 {
+		if len(idx.Components) < len(eqByField)+1 || shouldDedupeIndexDocumentIDs(idx, meta.Options) || idx.Sparse || idx.PartialFilter != nil || idx.ValueType != IndexValueBSONOrderedV2 {
 			continue
 		}
 		prefix := make([]any, 0, len(eqByField))

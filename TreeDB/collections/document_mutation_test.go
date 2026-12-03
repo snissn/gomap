@@ -1687,3 +1687,117 @@ func TestFilterInWithNullMatchesMissingFieldAllFormats(t *testing.T) {
 		})
 	}
 }
+
+func TestCountAndDistinctHonorLimitBeforeIndexTruncation(t *testing.T) {
+	ctx := context.Background()
+	for _, format := range []DocumentFormat{DocumentFormatJSON, DocumentFormatTemplateV1, DocumentFormatBSON} {
+		for _, indexed := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s_indexed_%t", format, indexed), func(t *testing.T) {
+				mgr, cleanup := openTestCollectionManagerForTier1(t, false)
+				defer cleanup()
+				var idxs []IndexDefinition
+				if indexed {
+					idxs = []IndexDefinition{{Name: "idx_a", Field: "a", ValueType: IndexValueInt64}}
+				}
+				if _, err := mgr.CreateCollection(&CollectionMeta{
+					Name:    "trunc_limit",
+					Options: CollectionOptions{DocumentFormat: format},
+					Indexes: idxs,
+				}); err != nil {
+					t.Fatalf("CreateCollection: %v", err)
+				}
+				c, err := mgr.OpenCollection("trunc_limit")
+				if err != nil {
+					t.Fatalf("OpenCollection: %v", err)
+				}
+				for _, id := range []string{"1", "2"} {
+					raw := encodeTestDocForFormat(t, format, fmt.Sprintf(`{"_id":%q,"a":1,"b":1}`, id))
+					if _, err := c.Insert([]byte(id), raw); err != nil {
+						t.Fatalf("Insert %s: %v", id, err)
+					}
+				}
+
+				filter := DocumentFilter{
+					Predicates: []FieldPredicate{
+						{Field: "a", Op: FilterOpGte, Value: FieldInt64(0)},
+						{Field: "b", Op: FilterOpEq, Value: FieldInt64(1)},
+					},
+				}
+				cnt, err := c.CountDocuments(ctx, filter, CountOptions{Limit: 1, MaxScanDocuments: 1})
+				if err != nil || cnt.Count != 1 {
+					t.Fatalf("CountDocuments(Limit=1,MaxScan=1)=(%+v, %v), want count=1", cnt, err)
+				}
+				dist, err := c.Distinct(ctx, "b", filter, DistinctOptions{Limit: 1, MaxScanDocuments: 1})
+				if err != nil || len(dist.Values) != 1 {
+					t.Fatalf("Distinct(Limit=1,MaxScan=1)=(%+v, %v), want 1 value", dist, err)
+				}
+				fam, err := c.FindAndModify(ctx, FindAndModifyRequest{
+					Filter:           filter,
+					Mutation:         &DocumentMutation{Ops: []FieldMutation{{Op: FieldOpSet, Path: "seen", Value: FieldBool(true)}}},
+					ReturnNew:        true,
+					MaxScanDocuments: 1,
+				})
+				if err != nil || !fam.Found {
+					t.Fatalf("FindAndModify(MaxScan=1)=(%+v, %v), want found=true", fam, err)
+				}
+				mutRes, err := c.MutateByFilter(ctx, filter, DocumentMutation{
+					Ops: []FieldMutation{{Op: FieldOpSet, Path: "seen2", Value: FieldBool(true)}},
+				}, MutateByFilterOptions{Multi: false, MaxScanDocuments: 1})
+				if err != nil || mutRes.MatchedCount != 1 {
+					t.Fatalf("MutateByFilter(Multi=false,MaxScan=1)=(%+v, %v), want matched=1", mutRes, err)
+				}
+			})
+		}
+	}
+}
+
+func TestImplicitMultiKeyAllowArrayValuesInIndexFallback(t *testing.T) {
+	ctx := context.Background()
+	for _, vt := range []IndexValueType{IndexValueInt64, IndexValueBSONOrderedV2} {
+		t.Run(string(vt), func(t *testing.T) {
+			mgr, cleanup := openTestCollectionManagerForTier1(t, false)
+			defer cleanup()
+			if _, err := mgr.CreateCollection(&CollectionMeta{
+				Name: "implicit_mk",
+				Options: CollectionOptions{
+					DocumentFormat:          DocumentFormatJSON,
+					AllowArrayValuesInIndex: true,
+				},
+				Indexes: []IndexDefinition{{Name: "idx_a", Field: "a", ValueType: vt}},
+			}); err != nil {
+				t.Fatalf("CreateCollection: %v", err)
+			}
+			c, err := mgr.OpenCollection("implicit_mk")
+			if err != nil {
+				t.Fatalf("OpenCollection: %v", err)
+			}
+			if _, err := c.Insert([]byte("1"), []byte(`{"_id":"1","a":5}`)); err != nil {
+				t.Fatalf("Insert 1: %v", err)
+			}
+			if _, err := c.Insert([]byte("2"), []byte(`{"_id":"2","a":12}`)); err != nil {
+				t.Fatalf("Insert 2: %v", err)
+			}
+
+			cnt, err := c.CountDocuments(ctx, DocumentFilter{
+				Predicates: []FieldPredicate{{Field: "a", Op: FilterOpGte, Value: FieldInt64(0)}},
+			}, CountOptions{})
+			if err != nil || cnt.Count != 2 || cnt.Covering {
+				t.Fatalf("CountDocuments with AllowArrayValuesInIndex=(%+v, %v), want count=2 covering=false", cnt, err)
+			}
+
+			dist, err := c.Distinct(ctx, "a", DocumentFilter{}, DistinctOptions{})
+			if err != nil || len(dist.Values) != 2 || dist.Covering {
+				t.Fatalf("Distinct with AllowArrayValuesInIndex=(%+v, %v), want 2 values covering=false", dist, err)
+			}
+
+			fam, err := c.FindAndModify(ctx, FindAndModifyRequest{
+				Sort:      &FindAndModifySort{Field: "a", Descending: false},
+				Mutation:  &DocumentMutation{Ops: []FieldMutation{{Op: FieldOpSet, Path: "picked", Value: FieldBool(true)}}},
+				ReturnNew: true,
+			})
+			if err != nil || !fam.Found {
+				t.Fatalf("FindAndModify with AllowArrayValuesInIndex=(%+v, %v), want found=true", fam, err)
+			}
+		})
+	}
+}
