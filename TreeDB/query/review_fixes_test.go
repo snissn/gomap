@@ -1299,3 +1299,184 @@ func TestReviewFixesRound3_UnnestPreProjectIsolationAndMultiKey(t *testing.T) {
 		}
 	})
 }
+
+func TestReviewFixesRound4_CoveringNullMissingAndTopNSortOrder(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. BSONOrderedV2 covering GROUP BY and DISTINCT must merge Missing and Null buckets.
+	t.Run("CoveringIndexMergesNullAndMissing", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+		col := createAndOpenCollection(t, mgr, &collections.CollectionMeta{
+			Name:    "cov_null_missing",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+			Indexes: []collections.IndexDefinition{
+				{
+					Name:      "idx_x_y",
+					ValueType: collections.IndexValueBSONOrderedV2,
+					Components: []collections.IndexComponent{
+						{Field: "x", Direction: 1},
+						{Field: "y", Direction: 1},
+					},
+				},
+			},
+		})
+		if _, err := col.InsertBatch(
+			[][]byte{[]byte("d1"), []byte("d2"), []byte("d3")},
+			[][]byte{
+				[]byte(`{"_id":"d1","y":30}`),
+				[]byte(`{"_id":"d2","x":null,"y":10}`),
+				[]byte(`{"_id":"d3","x":2,"y":20}`),
+			},
+		); err != nil {
+			t.Fatal(err)
+		}
+
+		// GROUP BY x with COUNT(*), MIN(y), MAX(y) (both unbounded and with Limit: 1).
+		for _, limit := range []int{0, 1} {
+			cp, err := query.Compile(col, mgr, query.QueryPlan{
+				GroupBy: &query.GroupBySpec{
+					Keys: []query.NamedExpr{{Name: "x", Expr: query.Field("x")}},
+					Aggs: []query.AggSpec{
+						{Name: "cnt", Op: query.AggCountStar},
+						{Name: "min_y", Op: query.AggMin, Expr: query.Field("y")},
+						{Name: "max_y", Op: query.AggMax, Expr: query.Field("y")},
+					},
+				},
+				OrderBy: []query.OrderBySpec{{Field: "x"}},
+				Limit:   limit,
+			}, query.QueryOptions{})
+			if err != nil {
+				t.Fatalf("compile group limit=%d: %v", limit, err)
+			}
+			if cp.Explain().Route != query.RouteCoveringIndex {
+				t.Fatalf("limit=%d expected RouteCoveringIndex, got %s", limit, cp.Explain().Route)
+			}
+			res, err := cp.Execute(ctx)
+			if err != nil {
+				t.Fatalf("exec group limit=%d: %v", limit, err)
+			}
+			wantGroups := 2
+			if limit == 1 {
+				wantGroups = 1
+			}
+			if len(res.Rows) != wantGroups {
+				t.Fatalf("limit=%d got %d groups (%+v), want %d", limit, len(res.Rows), res.Rows, wantGroups)
+			}
+			// First group must be merged null/missing with count=2, min_y=10, max_y=30.
+			r0 := res.Rows[0]
+			if r0.Values[0].Kind != query.KindNull || r0.Values[1].I64 != 2 || r0.Values[2].I64 != 10 || r0.Values[3].I64 != 30 {
+				t.Fatalf("limit=%d null group=%+v, want [null, 2, 10, 30]", limit, r0.Values)
+			}
+			if limit == 0 {
+				r1 := res.Rows[1]
+				if r1.Values[0].Kind != query.KindInt64 || r1.Values[0].I64 != 2 || r1.Values[1].I64 != 1 {
+					t.Fatalf("scalar group=%+v, want [2, 1, 20, 20]", r1.Values)
+				}
+			}
+		}
+
+		// DISTINCT x must merge Missing and Null into a single null value.
+		cpDist, err := query.Compile(col, mgr, query.QueryPlan{
+			Distinct:    true,
+			PostProject: []query.NamedExpr{{Name: "x", Expr: query.Field("x")}},
+			OrderBy:     []query.OrderBySpec{{Field: "x"}},
+		}, query.QueryOptions{})
+		if err != nil {
+			t.Fatalf("compile distinct: %v", err)
+		}
+		if cpDist.Explain().Route != query.RouteCoveringIndex {
+			t.Fatalf("expected RouteCoveringIndex for distinct, got %s", cpDist.Explain().Route)
+		}
+		resDist, err := cpDist.Execute(ctx)
+		if err != nil {
+			t.Fatalf("exec distinct: %v", err)
+		}
+		if len(resDist.Rows) != 2 {
+			t.Fatalf("distinct got %d rows (%+v), want 2 ([null], [2])", len(resDist.Rows), resDist.Rows)
+		}
+		if resDist.Rows[0].Values[0].Kind != query.KindNull || resDist.Rows[1].Values[0].I64 != 2 {
+			t.Fatalf("distinct rows=%+v, want [null, 2]", resDist.Rows)
+		}
+	})
+
+	// 2. Heterogeneous Top-N sort order on RouteLateMaterializedTopN must match unbounded ORDER BY.
+	t.Run("LateMaterializedTopNMatchesQuerySortOrder", func(t *testing.T) {
+		col, cleanup := openQueryTestCollection(t, collections.DocumentFormatJSON, nil)
+		defer cleanup()
+
+		if _, err := col.InsertBatch(
+			[][]byte{[]byte("b"), []byte("n"), []byte("s"), []byte("a2"), []byte("a1"), []byte("m")},
+			[][]byte{
+				[]byte(`{"_id":"b","x":true,"payload":"bool"}`),
+				[]byte(`{"_id":"n","x":1,"payload":"num"}`),
+				[]byte(`{"_id":"s","x":"hi","payload":"str"}`),
+				[]byte(`{"_id":"a2","x":[2],"payload":"arr2"}`),
+				[]byte(`{"_id":"a1","x":[1],"payload":"arr1"}`),
+				[]byte(`{"_id":"m","payload":"missing"}`),
+			},
+		); err != nil {
+			t.Fatal(err)
+		}
+
+		for _, desc := range []bool{false, true} {
+			// Unbounded ORDER BY (parallel_projected_scan)
+			fullRes, err := execPlanHelper(ctx, col, query.QueryPlan{
+				OrderBy: []query.OrderBySpec{{Field: "x", Desc: desc}},
+				PostProject: []query.NamedExpr{
+					{Name: "id", Expr: query.Field("_id")},
+					{Name: "payload", Expr: query.Field("payload")},
+				},
+			}, query.QueryOptions{})
+			if err != nil {
+				t.Fatalf("unbounded desc=%v: %v", desc, err)
+			}
+			if len(fullRes.Rows) != 6 {
+				t.Fatalf("unbounded desc=%v got %d rows, want 6", desc, len(fullRes.Rows))
+			}
+			// Verify bool > number under BSON order (number before bool in ASC).
+			if !desc {
+				// Expected order: m (missing), n (1), s ("hi"), a1 ([1]), a2 ([2]), b (true)
+				wantOrder := []string{"m", "n", "s", "a1", "a2", "b"}
+				for i, wantID := range wantOrder {
+					if string(fullRes.Rows[i].ID) != wantID {
+						t.Fatalf("unbounded ASC row[%d]=%q, want %q", i, string(fullRes.Rows[i].ID), wantID)
+					}
+				}
+			}
+
+			// Bounded Top-N via RouteLateMaterializedTopN for every Limit 1..6.
+			for limit := 1; limit <= 6; limit++ {
+				cp, err := query.Compile(col, nil, query.QueryPlan{
+					OrderBy: []query.OrderBySpec{{Field: "x", Desc: desc}},
+					Limit:   limit,
+					PostProject: []query.NamedExpr{
+						{Name: "id", Expr: query.Field("_id")},
+						{Name: "payload", Expr: query.Field("payload")},
+					},
+				}, query.QueryOptions{})
+				if err != nil {
+					t.Fatalf("compile top-%d desc=%v: %v", limit, desc, err)
+				}
+				if cp.Explain().Route != query.RouteLateMaterializedTopN {
+					t.Fatalf("top-%d desc=%v expected RouteLateMaterializedTopN, got %s", limit, desc, cp.Explain().Route)
+				}
+				topRes, err := cp.Execute(ctx)
+				if err != nil {
+					t.Fatalf("exec top-%d desc=%v: %v", limit, desc, err)
+				}
+				if len(topRes.Rows) != limit {
+					t.Fatalf("top-%d desc=%v got %d rows, want %d", limit, desc, len(topRes.Rows), limit)
+				}
+				if topRes.Stats.FullDocsMaterialized > int64(limit) {
+					t.Fatalf("top-%d desc=%v FullDocsMaterialized=%d > %d", limit, desc, topRes.Stats.FullDocsMaterialized, limit)
+				}
+				for i := 0; i < limit; i++ {
+					if string(topRes.Rows[i].ID) != string(fullRes.Rows[i].ID) {
+						t.Fatalf("top-%d desc=%v row[%d]=%q, want %q", limit, desc, i, string(topRes.Rows[i].ID), string(fullRes.Rows[i].ID))
+					}
+				}
+			}
+		}
+	})
+}

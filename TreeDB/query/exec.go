@@ -126,23 +126,44 @@ func (cp *CompiledPlan) execCoveringIndex(ctx context.Context, stats *ExecutionS
 		return cp.finalizeGroupedTuples(ctx, tuples, stats)
 
 	case collections.CoveringIndexQueryDistinct:
-		staged := make([]stagedRow, len(res.DistinctValues))
-		for i, dv := range res.DistinctValues {
+		staged := make([]stagedRow, 0, len(res.DistinctValues))
+		seen := make(map[uint64][]Value, len(res.DistinctValues))
+		for _, dv := range res.DistinctValues {
+			v := ValueFromCoveringIndexValue(dv)
+			if v.Kind == KindMissing {
+				v = NullValue()
+			}
+			h := HashValue(v)
+			dup := false
+			for _, prev := range seen[h] {
+				if ValuesEqualForGroup(prev, v, cp.opts.NullSemantics) {
+					dup = true
+					break
+				}
+			}
+			if dup {
+				continue
+			}
+			seen[h] = append(seen[h], v)
 			tup := make([]Value, cp.totalRowSlots)
 			if info.targetSlotIdx >= 0 && info.targetSlotIdx < len(tup) {
-				tup[info.targetSlotIdx] = ValueFromCoveringIndexValue(dv)
+				tup[info.targetSlotIdx] = v
 			}
-			staged[i] = stagedRow{tuple: tup}
+			staged = append(staged, stagedRow{tuple: tup})
 		}
 		return cp.finalizeStagedRows(ctx, staged, true, stats)
 
 	case collections.CoveringIndexQueryGroupBy:
-		stats.GroupsCreated = int64(len(res.Groups))
-		tuples := make([][]Value, len(res.Groups))
-		for i, g := range res.Groups {
+		tuples := make([][]Value, 0, len(res.Groups))
+		bucketIdx := make(map[uint64][]int, len(res.Groups))
+		for _, g := range res.Groups {
 			tup := make([]Value, info.keyCount+len(info.aggOps))
 			for k := 0; k < info.keyCount && k < len(g.Keys); k++ {
-				tup[k] = ValueFromCoveringIndexValue(g.Keys[k])
+				kv := ValueFromCoveringIndexValue(g.Keys[k])
+				if kv.Kind == KindMissing {
+					kv = NullValue()
+				}
+				tup[k] = kv
 			}
 			for ai, op := range info.aggOps {
 				switch op {
@@ -162,8 +183,54 @@ func (cp *CompiledPlan) execCoveringIndex(ctx context.Context, stats *ExecutionS
 					}
 				}
 			}
-			tuples[i] = tup
+			h := HashValueTuple(tup[:info.keyCount])
+			mergedInto := -1
+			for _, existingIdx := range bucketIdx[h] {
+				existing := tuples[existingIdx]
+				same := true
+				for k := 0; k < info.keyCount; k++ {
+					if !ValuesEqualForGroup(existing[k], tup[k], cp.opts.NullSemantics) {
+						same = false
+						break
+					}
+				}
+				if same {
+					mergedInto = existingIdx
+					break
+				}
+			}
+			if mergedInto < 0 {
+				bucketIdx[h] = append(bucketIdx[h], len(tuples))
+				tuples = append(tuples, tup)
+				continue
+			}
+			dst := tuples[mergedInto]
+			for ai, op := range info.aggOps {
+				inc := tup[info.keyCount+ai]
+				cur := dst[info.keyCount+ai]
+				switch op {
+				case AggCountStar:
+					dst[info.keyCount+ai] = Int64Value(cur.I64 + inc.I64)
+				case AggMin:
+					if !inc.IsNullOrMissing() {
+						if cur.IsNullOrMissing() {
+							dst[info.keyCount+ai] = inc
+						} else if cmp, ok := CompareValues(inc, cur, NullSemanticsMongo); ok && cmp < 0 {
+							dst[info.keyCount+ai] = inc
+						}
+					}
+				case AggMax:
+					if !inc.IsNullOrMissing() {
+						if cur.IsNullOrMissing() {
+							dst[info.keyCount+ai] = inc
+						} else if cmp, ok := CompareValues(inc, cur, NullSemanticsMongo); ok && cmp > 0 {
+							dst[info.keyCount+ai] = inc
+						}
+					}
+				}
+			}
 		}
+		stats.GroupsCreated = int64(len(tuples))
 		return cp.finalizeGroupedTuples(ctx, tuples, stats)
 
 	default:
@@ -508,22 +575,362 @@ func (cp *CompiledPlan) processSearchHits(ctx context.Context, hits []searchHitD
 
 // --- Route 4: Late-Materialized Top-N ---
 
-func (cp *CompiledPlan) execLateMaterializedTopN(ctx context.Context, stats *ExecutionStats) ([]Row, error) {
-	res, err := cp.col.QueryLateMaterialized(ctx, *cp.lateMatReq)
-	if err != nil {
-		return nil, err
-	}
-	stats.RowsExamined = res.Stats.RowsExamined
-	stats.IndexCandidates = res.Stats.IndexCandidates
-	stats.FullDocsMaterialized = res.Stats.FullDocsMaterialized
-	stats.PrimaryDocsRead = res.Stats.FullDocsMaterialized
+type queryTopKEntry struct {
+	id   []byte
+	keys []Value
+}
 
+type queryTopKHeap struct {
+	orderBy   []compiledOrderBy
+	semantics NullSemantics
+	limit     int
+	entries   []queryTopKEntry
+}
+
+func newQueryTopKHeap(orderBy []compiledOrderBy, semantics NullSemantics, limit int) *queryTopKHeap {
+	initCap := limit
+	if initCap > 1024 {
+		initCap = 1024
+	}
+	return &queryTopKHeap{
+		orderBy:   orderBy,
+		semantics: semantics,
+		limit:     limit,
+		entries:   make([]queryTopKEntry, 0, initCap),
+	}
+}
+
+func compareQueryTopK(aKeys []Value, aID []byte, bKeys []Value, bID []byte, orderBy []compiledOrderBy, semantics NullSemantics) int {
+	for i, ob := range orderBy {
+		if c := CompareForSort(aKeys[i], bKeys[i], semantics, ob.desc, ob.nullsLast); c != 0 {
+			return c
+		}
+	}
+	return bytes.Compare(aID, bID)
+}
+
+func (e *queryTopKEntry) assignFrom(id []byte, keys []Value) {
+	e.id = append(e.id[:0], id...)
+	if cap(e.keys) < len(keys) {
+		e.keys = make([]Value, len(keys))
+	} else {
+		e.keys = e.keys[:len(keys)]
+	}
+	for i := range keys {
+		e.keys[i] = CloneValueOwned(keys[i])
+	}
+}
+
+func (h *queryTopKHeap) consider(id []byte, keys []Value) {
+	if h.limit <= 0 {
+		return
+	}
+	if len(h.entries) < h.limit {
+		var e queryTopKEntry
+		e.assignFrom(id, keys)
+		h.entries = append(h.entries, e)
+		h.siftUp(len(h.entries) - 1)
+		return
+	}
+	// Zero-alloc reject when candidate is worse than or equal to worst admitted entry.
+	if compareQueryTopK(keys, id, h.entries[0].keys, h.entries[0].id, h.orderBy, h.semantics) >= 0 {
+		return
+	}
+	h.entries[0].assignFrom(id, keys)
+	h.siftDown(0)
+}
+
+func (h *queryTopKHeap) siftUp(idx int) {
+	for idx > 0 {
+		parent := (idx - 1) / 2
+		if compareQueryTopK(h.entries[parent].keys, h.entries[parent].id, h.entries[idx].keys, h.entries[idx].id, h.orderBy, h.semantics) >= 0 {
+			break
+		}
+		h.entries[parent], h.entries[idx] = h.entries[idx], h.entries[parent]
+		idx = parent
+	}
+}
+
+func (h *queryTopKHeap) siftDown(idx int) {
+	n := len(h.entries)
+	for {
+		left := 2*idx + 1
+		if left >= n {
+			break
+		}
+		best := left
+		right := left + 1
+		if right < n && compareQueryTopK(h.entries[right].keys, h.entries[right].id, h.entries[left].keys, h.entries[left].id, h.orderBy, h.semantics) > 0 {
+			best = right
+		}
+		if compareQueryTopK(h.entries[idx].keys, h.entries[idx].id, h.entries[best].keys, h.entries[best].id, h.orderBy, h.semantics) >= 0 {
+			break
+		}
+		h.entries[idx], h.entries[best] = h.entries[best], h.entries[idx]
+		idx = best
+	}
+}
+
+func (h *queryTopKHeap) sortedEntries() []queryTopKEntry {
+	out := h.entries
+	sort.Slice(out, func(i, j int) bool {
+		return compareQueryTopK(out[i].keys, out[i].id, out[j].keys, out[j].id, h.orderBy, h.semantics) < 0
+	})
+	return out
+}
+
+func (cp *CompiledPlan) execLateMaterializedTopN(ctx context.Context, stats *ExecutionStats) ([]Row, error) {
+	topKLimit := cp.plan.Offset + cp.plan.Limit
 	maxMem := cp.opts.effectiveMaxMemoryBytes()
+	workers := cp.opts.Workers
+	if workers <= 0 {
+		workers = runtime.GOMAXPROCS(0)
+	}
+	if workers < 1 {
+		workers = 1
+	}
+
+	var winners []queryTopKEntry
+
+	if len(cp.indexPreds) > 0 {
+		// Phase 1a: Indexed candidate scan projecting ONLY Filter + OrderBy fields.
+		res, err := cp.col.QueryRowsWithIndexes(ctx, collections.IndexedRowQueryRequest{
+			Predicates:    cp.indexPreds,
+			Combinator:    cp.indexCombinator,
+			ProjectFields: cp.lateMatScanFields,
+		})
+		if err != nil {
+			return nil, err
+		}
+		stats.IndexCandidates = res.Diagnostics.IndexCandidates
+		stats.RowsExamined = res.Diagnostics.RowsFetched
+		stats.PrimaryDocsRead = res.Diagnostics.RowsFetched
+
+		scratch := AcquireExecutorScratch(maxMem)
+		defer scratch.Release()
+		scratch.EnsureTuple(len(cp.lateMatScanFields))
+
+		var mat *collections.StoredDocumentJSONMaterializer
+		defer func() {
+			if mat != nil {
+				_ = mat.Close()
+			}
+		}()
+
+		heap := newQueryTopKHeap(cp.lateMatOrderBy, cp.opts.NullSemantics, topKLimit)
+		keyBuf := make([]Value, len(cp.lateMatOrderBy))
+		for i, r := range res.Rows {
+			if i&1023 == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
+			clear(scratch.Tuple)
+			var docLoaded, docFound bool
+			var rowFmt collections.DocumentFormat
+			for pi := 0; pi < len(r.Values) && pi < len(cp.lateMatScanFields); pi++ {
+				if r.Values[pi].Kind == collections.ProjectedScalarOther {
+					if !docLoaded {
+						var gErr error
+						scratch.DocBuf, rowFmt, docFound, gErr = cp.col.GetIntoWithFormat(r.ID, scratch.DocBuf[:0])
+						if gErr != nil {
+							return nil, gErr
+						}
+						docLoaded = true
+					}
+					if docFound && len(scratch.DocBuf) > 0 {
+						if rowFmt == collections.DocumentFormatTemplateV1 && mat == nil {
+							var mErr error
+							mat, mErr = cp.col.NewStoredDocumentJSONMaterializer()
+							if mErr != nil {
+								return nil, mErr
+							}
+						}
+						v, sErr := extractStructuredFieldValue(rowFmt, scratch.DocBuf, cp.lateMatScanFields[pi], mat, scratch)
+						if sErr != nil {
+							return nil, sErr
+						}
+						scratch.Tuple[pi] = v
+						continue
+					}
+				}
+				scratch.Tuple[pi] = ValueFromProjectedScalar(r.Values[pi])
+			}
+			meta := RowMeta{ID: r.ID}
+			if cp.indexResidual && cp.lateMatFilter != nil {
+				ok, err := cp.lateMatFilter.EvalBool(scratch.Tuple, meta, &scratch.RowArena, cp.opts.NullSemantics)
+				if err != nil {
+					return nil, err
+				}
+				if !ok {
+					scratch.RowArena.Reset()
+					continue
+				}
+			}
+			for oi, ob := range cp.lateMatOrderBy {
+				v, err := ob.expr.Eval(scratch.Tuple, meta, &scratch.RowArena, cp.opts.NullSemantics)
+				if err != nil {
+					return nil, err
+				}
+				keyBuf[oi] = v
+			}
+			heap.consider(r.ID, keyBuf)
+			scratch.RowArena.Reset()
+		}
+		winners = heap.sortedEntries()
+	} else {
+		// Phase 1b: Parallel borrowed scan projecting ONLY Filter + OrderBy fields.
+		var baseProj *collections.RowFieldProjector
+		if len(cp.lateMatScanFields) > 0 {
+			var err error
+			baseProj, err = cp.col.NewRowFieldProjector(cp.lateMatScanFields, collections.RowFieldProjectorOptions{})
+			if err != nil {
+				return nil, err
+			}
+			defer baseProj.Close()
+		}
+		docFmt := cp.col.StorageLayoutSummary().DocumentFormat
+		var (
+			scanCount   atomic.Int64
+			mu          sync.Mutex
+			workerHeaps = make([]*queryTopKHeap, workers)
+		)
+		err := cp.col.ScanBorrowedDocumentsParallel(ctx, collections.ParallelRowScanOptions{Workers: workers}, func(workerID int, next func() (collections.BorrowedDocumentRecord, bool, error)) error {
+			var proj *collections.RowFieldProjector
+			if baseProj != nil {
+				var pErr error
+				proj, pErr = baseProj.Clone()
+				if pErr != nil {
+					return pErr
+				}
+				defer proj.Close()
+			}
+			var mat *collections.StoredDocumentJSONMaterializer
+			defer func() {
+				if mat != nil {
+					_ = mat.Close()
+				}
+			}()
+			scratch := AcquireExecutorScratch(maxMem)
+			defer scratch.Release()
+			scratch.EnsureTuple(len(cp.lateMatScanFields))
+
+			localHeap := newQueryTopKHeap(cp.lateMatOrderBy, cp.opts.NullSemantics, topKLimit)
+			keyBuf := make([]Value, len(cp.lateMatOrderBy))
+			var localScanned int64
+
+			for {
+				if localScanned&1023 == 0 {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+				}
+				rec, ok, err := next()
+				if err != nil {
+					return err
+				}
+				if !ok {
+					break
+				}
+				localScanned++
+				clear(scratch.Tuple)
+				if proj != nil {
+					if _, err := proj.Extract(rec.Document, scratch.Projected[:len(cp.lateMatScanFields)]); err != nil {
+						return err
+					}
+					for pi := range cp.lateMatScanFields {
+						if scratch.Projected[pi].Kind == collections.ProjectedScalarOther {
+							if docFmt == collections.DocumentFormatTemplateV1 && mat == nil {
+								var mErr error
+								mat, mErr = cp.col.NewStoredDocumentJSONMaterializer()
+								if mErr != nil {
+									return mErr
+								}
+							}
+							v, sErr := extractStructuredFieldValue(docFmt, rec.Document, cp.lateMatScanFields[pi], mat, scratch)
+							if sErr != nil {
+								return sErr
+							}
+							scratch.Tuple[pi] = v
+						} else {
+							scratch.Tuple[pi] = ValueFromProjectedScalar(scratch.Projected[pi])
+						}
+					}
+				}
+				meta := RowMeta{ID: rec.ID, Document: rec.Document}
+				if cp.lateMatFilter != nil {
+					ok, err := cp.lateMatFilter.EvalBool(scratch.Tuple, meta, &scratch.RowArena, cp.opts.NullSemantics)
+					if err != nil {
+						return err
+					}
+					if !ok {
+						scratch.RowArena.Reset()
+						continue
+					}
+				}
+				for oi, ob := range cp.lateMatOrderBy {
+					v, err := ob.expr.Eval(scratch.Tuple, meta, &scratch.RowArena, cp.opts.NullSemantics)
+					if err != nil {
+						return err
+					}
+					keyBuf[oi] = v
+				}
+				localHeap.consider(rec.ID, keyBuf)
+				scratch.RowArena.Reset()
+			}
+			scanCount.Add(localScanned)
+			mu.Lock()
+			if workerID >= 0 && workerID < len(workerHeaps) {
+				workerHeaps[workerID] = localHeap
+			} else {
+				workerHeaps = append(workerHeaps, localHeap)
+			}
+			mu.Unlock()
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		stats.RowsExamined = scanCount.Load()
+		stats.PrimaryDocsRead = stats.RowsExamined
+
+		merged := newQueryTopKHeap(cp.lateMatOrderBy, cp.opts.NullSemantics, topKLimit)
+		for _, wh := range workerHeaps {
+			if wh == nil {
+				continue
+			}
+			for i := range wh.entries {
+				merged.consider(wh.entries[i].id, wh.entries[i].keys)
+			}
+		}
+		winners = merged.sortedEntries()
+	}
+
+	if cp.plan.Offset >= len(winners) {
+		return nil, nil
+	}
+	winners = winners[cp.plan.Offset:]
+	if cp.plan.Limit > 0 && len(winners) > cp.plan.Limit {
+		winners = winners[:cp.plan.Limit]
+	}
+	if len(winners) == 0 {
+		return nil, nil
+	}
+
+	// Phase 2: Materialize ONLY the <= Limit winning documents.
+	var outProj *collections.RowFieldProjector
+	if len(cp.projectedFields) > 0 {
+		var err error
+		outProj, err = cp.col.NewRowFieldProjector(cp.projectedFields, collections.RowFieldProjectorOptions{})
+		if err != nil {
+			return nil, err
+		}
+		defer outProj.Close()
+	}
 	scratch := AcquireExecutorScratch(maxMem)
 	defer scratch.Release()
 	scratch.EnsureTuple(cp.totalRowSlots)
 
-	docFmt := cp.col.StorageLayoutSummary().DocumentFormat
 	var mat *collections.StoredDocumentJSONMaterializer
 	defer func() {
 		if mat != nil {
@@ -531,50 +938,79 @@ func (cp *CompiledPlan) execLateMaterializedTopN(ctx context.Context, stats *Exe
 		}
 	}()
 
-	rows := make([]Row, len(res.Rows))
-	for i, r := range res.Rows {
+	rows := make([]Row, 0, len(winners))
+	var outMem int64
+	for _, w := range winners {
+		var found bool
+		var rowFmt collections.DocumentFormat
+		var err error
+		scratch.DocBuf, rowFmt, found, err = cp.col.GetIntoWithFormat(w.id, scratch.DocBuf[:0])
+		if err != nil {
+			return nil, err
+		}
+		if !found {
+			continue
+		}
+		stats.FullDocsMaterialized++
 		clear(scratch.Tuple)
-		for pi := 0; pi < len(r.Values) && pi < len(cp.projectedFields); pi++ {
-			if r.Values[pi].Kind == collections.ProjectedScalarOther && len(r.Document) > 0 {
-				if docFmt == collections.DocumentFormatTemplateV1 && mat == nil {
-					mat, err = cp.col.NewStoredDocumentJSONMaterializer()
+		if outProj != nil && len(scratch.DocBuf) > 0 {
+			if _, err := outProj.Extract(scratch.DocBuf, scratch.Projected[:len(cp.projectedFields)]); err != nil {
+				return nil, err
+			}
+			for pi := range cp.projectedFields {
+				if scratch.Projected[pi].Kind == collections.ProjectedScalarOther {
+					if rowFmt == collections.DocumentFormatTemplateV1 && mat == nil {
+						mat, err = cp.col.NewStoredDocumentJSONMaterializer()
+						if err != nil {
+							return nil, err
+						}
+					}
+					v, err := extractStructuredFieldValue(rowFmt, scratch.DocBuf, cp.projectedFields[pi], mat, scratch)
 					if err != nil {
 						return nil, err
 					}
+					scratch.Tuple[pi] = v
+				} else {
+					scratch.Tuple[pi] = ValueFromProjectedScalar(scratch.Projected[pi])
 				}
-				v, err := extractStructuredFieldValue(docFmt, r.Document, cp.projectedFields[pi], mat, scratch)
-				if err != nil {
-					return nil, err
-				}
-				scratch.Tuple[pi] = v
-			} else {
-				scratch.Tuple[pi] = ValueFromProjectedScalar(r.Values[pi])
 			}
 		}
-		meta := RowMeta{ID: r.ID, Document: r.Document}
+		meta := RowMeta{ID: w.id, Document: scratch.DocBuf}
 		var outVals []Value
+		var rowBytes int64 = int64(len(w.id)) + int64(len(scratch.DocBuf))
 		if len(cp.postProject) > 0 {
 			outVals = make([]Value, len(cp.postProject))
+			rowBytes += int64(len(outVals)) * valueElemSize
 			for pi, pp := range cp.postProject {
 				v, err := pp.expr.Eval(scratch.Tuple, meta, &scratch.RowArena, cp.opts.NullSemantics)
 				if err != nil {
 					return nil, err
 				}
 				outVals[pi] = CloneValueOwned(v)
+				rowBytes += ValueApproxBytes(outVals[pi])
 			}
 		} else {
 			outVals = make([]Value, len(cp.projectedFields))
+			rowBytes += int64(len(outVals)) * valueElemSize
 			for pi := range cp.projectedFields {
 				outVals[pi] = CloneValueOwned(scratch.Tuple[pi])
+				rowBytes += ValueApproxBytes(outVals[pi])
 			}
 		}
-		rows[i] = Row{
-			ID:       bytes.Clone(r.ID),
+		outMem += rowBytes
+		if maxMem > 0 && outMem > maxMem {
+			return nil, ErrMemoryLimitExceeded
+		}
+		rows = append(rows, Row{
+			ID:       bytes.Clone(w.id),
 			Columns:  cp.outputCols,
 			Values:   outVals,
-			Document: r.Document,
-		}
+			Document: bytes.Clone(scratch.DocBuf),
+		})
 		scratch.RowArena.Reset()
+	}
+	if outMem > stats.MemoryBytesUsed {
+		stats.MemoryBytesUsed = outMem
 	}
 	return rows, nil
 }
@@ -1419,7 +1855,7 @@ func (cp *CompiledPlan) finalizeStagedRows(ctx context.Context, staged []stagedR
 					return c < 0
 				}
 			}
-			return false
+			return bytes.Compare(staged[idxs[i]].id, staged[idxs[j]].id) < 0
 		})
 		ordered := make([]stagedRow, len(staged))
 		for i, idx := range idxs {

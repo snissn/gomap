@@ -2,6 +2,7 @@ package query
 
 import (
 	"fmt"
+	"math"
 	"strings"
 
 	"github.com/snissn/gomap/TreeDB/collections"
@@ -42,16 +43,18 @@ type CompiledPlan struct {
 	needsFullDoc bool
 
 	// Route-specific lowered requests.
-	columnReq       *collections.ColumnPhysicalQueryRequest
-	columnAggMap    []int // maps AggSpec index -> column result kind (0=count, 1=distinct, 2=int64)
-	coveringReq     *collections.CoveringIndexQueryRequest
-	coveringPlan    *coveringLoweringInfo
-	lateMatReq      *collections.LateMaterializedQueryRequest
-	indexPreds      []collections.IndexedScalarPredicate
-	indexCombinator collections.IndexedPredicateCombinator
-	indexResidual   bool // true if filter has predicates not fully covered by indexPreds
-	vectorIndex     string
-	textIndex       string
+	columnReq         *collections.ColumnPhysicalQueryRequest
+	columnAggMap      []int // maps AggSpec index -> column result kind (0=count, 1=distinct, 2=int64)
+	coveringReq       *collections.CoveringIndexQueryRequest
+	coveringPlan      *coveringLoweringInfo
+	lateMatScanFields []string
+	lateMatFilter     *CompiledExpr
+	lateMatOrderBy    []compiledOrderBy
+	indexPreds        []collections.IndexedScalarPredicate
+	indexCombinator   collections.IndexedPredicateCombinator
+	indexResidual     bool // true if filter has predicates not fully covered by indexPreds
+	vectorIndex       string
+	textIndex         string
 }
 
 type compiledNamedExpr struct {
@@ -1132,9 +1135,9 @@ func (cp *CompiledPlan) tryPlanCoveringIndex(meta collections.CollectionMeta) bo
 		return false
 	}
 
-	// Search for a non-sparse, non-partial, non-multikey index that covers this query.
+	// Search for a non-sparse, non-partial, non-multikey BSONOrderedV2 index that covers this query.
 	for _, idx := range meta.Indexes {
-		if idx.Sparse || idx.PartialFilter != nil || idx.MultiKey || meta.Options.AllowArrayValuesInIndex {
+		if idx.Sparse || idx.PartialFilter != nil || idx.MultiKey || meta.Options.AllowArrayValuesInIndex || idx.ValueType != collections.IndexValueBSONOrderedV2 {
 			continue
 		}
 		comps := indexComponentFields(idx)
@@ -1277,12 +1280,9 @@ func (cp *CompiledPlan) tryPlanCoveringIndex(meta collections.CollectionMeta) bo
 			}
 		}
 
-		// Push Limit only when there is no OrderBy/Offset that could reorder groups
-		// (and not Distinct on GroupBy, which may collapse post-projected groups).
-		if plan.Limit > 0 && plan.Offset == 0 && len(plan.OrderBy) == 0 &&
-			(wantKind == collections.CoveringIndexQueryDistinct || (wantKind == collections.CoveringIndexQueryGroupBy && !plan.Distinct)) {
-			req.Limit = plan.Limit
-		}
+		// Do not push Limit into CoveringIndexQueryDistinct/GroupBy: BSONOrderedV2
+		// distinguishes Missing from Null entries, which must be merged into one
+		// bucket before Offset/Limit applies in finalization.
 
 		targetSlotIdx := -1
 		if wantKind == collections.CoveringIndexQueryDistinct {
@@ -1309,145 +1309,12 @@ func (cp *CompiledPlan) tryPlanCoveringIndex(meta collections.CollectionMeta) bo
 
 // --- Route 6: Late-Materialized Top-N ---
 
-func lowerExprToScalarFilter(e *Expr, params []Value, semantics NullSemantics) (*collections.ScalarFilterExpr, bool) {
-	if e == nil {
-		return nil, true
-	}
-	switch e.Kind {
-	case ExprBinary:
-		if e.BinOp == OpAnd {
-			l, ok := lowerExprToScalarFilter(e.Left, params, semantics)
-			if !ok {
-				return nil, false
-			}
-			r, ok := lowerExprToScalarFilter(e.Right, params, semantics)
-			if !ok {
-				return nil, false
-			}
-			out := collections.FilterAnd(*l, *r)
-			return &out, true
-		}
-		if e.BinOp == OpOr {
-			l, ok := lowerExprToScalarFilter(e.Left, params, semantics)
-			if !ok {
-				return nil, false
-			}
-			r, ok := lowerExprToScalarFilter(e.Right, params, semantics)
-			if !ok {
-				return nil, false
-			}
-			out := collections.FilterOr(*l, *r)
-			return &out, true
-		}
-		var field string
-		var op BinaryOp
-		var lit Value
-		if e.Left != nil && e.Left.Kind == ExprFieldRef && e.Left.Path != "_id" && e.Left.Path != "_score" && e.Left.Path != "_doc" {
-			v, ok := resolveLiteralOrParam(e.Right, params)
-			if !ok {
-				return nil, false
-			}
-			field, op, lit = e.Left.Path, e.BinOp, v
-		} else if e.Right != nil && e.Right.Kind == ExprFieldRef && e.Right.Path != "_id" && e.Right.Path != "_score" && e.Right.Path != "_doc" {
-			v, ok := resolveLiteralOrParam(e.Left, params)
-			if !ok {
-				return nil, false
-			}
-			field, op, lit = e.Right.Path, flipComparisonOp(e.BinOp), v
-		} else {
-			return nil, false
-		}
-		if lit.IsNullOrMissing() {
-			return nil, false
-		}
-		ps, ok := ValueToProjectedScalar(lit)
-		if !ok {
-			return nil, false
-		}
-		var sfOp collections.ScalarFilterOp
-		switch op {
-		case OpEq:
-			sfOp = collections.ScalarFilterOpEq
-		case OpNeq:
-			// ScalarFilterOpNe treats NULL/Missing as != non-null (true), which breaks SQL 3VL;
-			// and under Mongo we conservatively avoid lowering Neq/range comparisons.
-			return nil, false
-		case OpLt:
-			if semantics == NullSemanticsMongo {
-				return nil, false
-			}
-			sfOp = collections.ScalarFilterOpLt
-		case OpLte:
-			if semantics == NullSemanticsMongo {
-				return nil, false
-			}
-			sfOp = collections.ScalarFilterOpLte
-		case OpGt:
-			if semantics == NullSemanticsMongo {
-				return nil, false
-			}
-			sfOp = collections.ScalarFilterOpGt
-		case OpGte:
-			if semantics == NullSemanticsMongo {
-				return nil, false
-			}
-			sfOp = collections.ScalarFilterOpGte
-		default:
-			return nil, false
-		}
-		out := collections.FilterLeaf(field, sfOp, ps)
-		return &out, true
-
-	case ExprUnary:
-		if e.UnOp == OpNot {
-			if semantics == NullSemanticsSQL {
-				return nil, false
-			}
-			c, ok := lowerExprToScalarFilter(e.Child, params, semantics)
-			if !ok {
-				return nil, false
-			}
-			out := collections.FilterNot(*c)
-			return &out, true
-		}
-		if e.UnOp == OpExists && e.Child != nil && e.Child.Kind == ExprFieldRef {
-			out := collections.FilterExists(e.Child.Path, true)
-			return &out, true
-		}
-		return nil, false
-
-	case ExprInList:
-		if e.Negated {
-			return nil, false
-		}
-		if e.Child == nil || e.Child.Kind != ExprFieldRef || e.Child.Path == "_id" || len(e.List) == 0 {
-			return nil, false
-		}
-		vals := make([]collections.ProjectedScalar, len(e.List))
-		for i, v := range e.List {
-			if v.IsNullOrMissing() {
-				return nil, false
-			}
-			ps, ok := ValueToProjectedScalar(v)
-			if !ok {
-				return nil, false
-			}
-			vals[i] = ps
-		}
-		out := collections.FilterIn(e.Child.Path, vals...)
-		return &out, true
-
-	default:
-		return nil, false
-	}
-}
-
 func (cp *CompiledPlan) tryPlanLateMaterializedTopN() bool {
 	plan := cp.plan
 	if plan.GroupBy != nil || plan.Unnest != nil || plan.Lookup != nil || plan.Distinct || len(plan.PreProject) > 0 {
 		return false
 	}
-	if len(plan.OrderBy) == 0 || plan.Limit <= 0 {
+	if len(plan.OrderBy) == 0 || plan.Limit <= 0 || plan.Offset < 0 || plan.Offset > math.MaxInt-plan.Limit {
 		return false
 	}
 	// If MaxScanDocs is set, we need direct scan counting in ParallelProjectedScan.
@@ -1459,7 +1326,8 @@ func (cp *CompiledPlan) tryPlanLateMaterializedTopN() bool {
 	for i, p := range cp.postProject {
 		postProjectRawExpr[p.name] = plan.PostProject[i].Expr
 	}
-	sortSpecs := make([]collections.SortSpec, len(plan.OrderBy))
+
+	orderExprs := make([]*Expr, len(plan.OrderBy))
 	for i, ob := range plan.OrderBy {
 		field := ob.Field
 		if field != "" {
@@ -1475,34 +1343,48 @@ func (cp *CompiledPlan) tryPlanLateMaterializedTopN() bool {
 		if field == "" || field == "_id" || field == "_score" || field == "_doc" {
 			return false
 		}
-		sortSpecs[i] = collections.SortSpec{
-			Field:     field,
-			Desc:      ob.Desc,
-			NullsLast: ob.NullsLast,
-		}
+		orderExprs[i] = Field(field)
 	}
 
-	var sf *collections.ScalarFilterExpr
+	// Build minimal Phase-1 projection list: ONLY fields referenced by Filter + OrderBy.
+	var scanFields []string
+	scanSlots := make(map[string]int, len(orderExprs)+4)
+	resolveScanSlot := func(path string) int {
+		if idx, ok := scanSlots[path]; ok {
+			return idx
+		}
+		idx := len(scanFields)
+		scanSlots[path] = idx
+		scanFields = append(scanFields, path)
+		return idx
+	}
+
+	var filterExpr *CompiledExpr
 	if plan.Filter != nil {
-		var ok bool
-		sf, ok = lowerExprToScalarFilter(plan.Filter, cp.opts.Params, cp.opts.NullSemantics)
-		if !ok {
+		var err error
+		filterExpr, err = CompileExpr(plan.Filter, resolveScanSlot, cp.opts.Params)
+		if err != nil {
 			return false
 		}
 	}
 
-	cp.lateMatReq = &collections.LateMaterializedQueryRequest{
-		IndexPredicates:     cp.indexPreds,
-		IndexCombinator:     cp.indexCombinator,
-		Filter:              sf,
-		OrderBy:             sortSpecs,
-		Offset:              plan.Offset,
-		Limit:               plan.Limit,
-		ProjectFields:       cp.projectedFields,
-		MaterializeFullDocs: true,
-		Workers:             cp.opts.Workers,
+	compiledOrders := make([]compiledOrderBy, len(plan.OrderBy))
+	for i, ob := range plan.OrderBy {
+		ce, err := CompileExpr(orderExprs[i], resolveScanSlot, cp.opts.Params)
+		if err != nil {
+			return false
+		}
+		compiledOrders[i] = compiledOrderBy{
+			expr:      ce,
+			desc:      ob.Desc,
+			nullsLast: ob.NullsLast,
+		}
 	}
+
+	cp.lateMatScanFields = scanFields
+	cp.lateMatFilter = filterExpr
+	cp.lateMatOrderBy = compiledOrders
 	cp.explain.Route = RouteLateMaterializedTopN
-	cp.explain.Notes = append(cp.explain.Notes, fmt.Sprintf("lowered onto Collection.QueryLateMaterialized (Limit=%d)", plan.Limit))
+	cp.explain.Notes = append(cp.explain.Notes, fmt.Sprintf("two-phase late-materialized Top-N (Limit=%d, scanFields=%d)", plan.Limit, len(scanFields)))
 	return true
 }

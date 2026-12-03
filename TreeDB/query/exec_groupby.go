@@ -222,7 +222,11 @@ func (t *arenaGroupTable) insertNewGroup(h uint64, keys []Value) (int, error) {
 			return -1, err
 		}
 		for i := range keys {
-			cv, err := CloneValueInto(keys[i], t.byteArena, t.valArena)
+			k := keys[i]
+			if k.Kind == KindMissing {
+				k = NullValue()
+			}
+			cv, err := CloneValueInto(k, t.byteArena, t.valArena)
 			if err != nil {
 				return -1, err
 			}
