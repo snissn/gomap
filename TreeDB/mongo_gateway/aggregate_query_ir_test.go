@@ -442,6 +442,13 @@ func TestMongoGatewayAggregateVectorSearchAndTextSearch(t *testing.T) {
 		t.Fatalf("CreateTextIndex: %v", err)
 	}
 
+	if _, err := col.CreateIndex(collections.IndexDefinition{
+		Name:      "idx_cat",
+		Field:     "cat",
+		ValueType: collections.IndexValueString,
+	}); err != nil {
+		t.Fatalf("CreateIndex(cat): %v", err)
+	}
 	coll := client.Database("ai").Collection("docs")
 	for _, jd := range []struct{ id, body string }{
 		{"d1", `{"_id":"d1","cat":"db","body":"treedb analytical query engine","emb":[1.0,0.0,0.0,0.0]}`},
@@ -645,10 +652,7 @@ func bsonDocToMap(t *testing.T, v any) bson.M {
 }
 
 func TestMongoGatewayAggregateLookupRBAC(t *testing.T) {
-	srv, _, cleanup := startOfficialDriverServerWithOptions(t, collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON})
-	defer cleanup()
-
-	srv.AuthenticationEnabled = true
+	srv := &Server{AuthenticationEnabled: true}
 
 	// Directly compile with cursorOwner=99 (unauthenticated for app.secrets) -> must return errAggregateUnauthorized!
 	gwOrders, err := gatewayCollectionName("app", "orders")
@@ -1630,4 +1634,95 @@ func TestMongoGatewayAggregateQueryIR_PostGroupExclusionNonSingleID(t *testing.T
 	if !rows2[0].Lookup("_id").IsZero() {
 		t.Fatalf("Case 2 leaked excluded _id in %v", rows2[0])
 	}
+}
+
+func TestMongoGatewayAggregateReviewFixesRound1(t *testing.T) {
+	_, client, cleanup := startOfficialDriverServerWithOptions(t, collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	coll := client.Database("r1agg").Collection("docs")
+	if _, err := coll.InsertMany(ctx, []any{
+		bson.D{{Key: "_id", Value: "doc1"}, {Key: "x", Value: int32(1)}, {Key: "score", Value: int32(1)}, {Key: "a", Value: bson.A{int32(1), int32(2)}}},
+		bson.D{{Key: "_id", Value: "doc2"}, {Key: "x", Value: int32(2)}, {Key: "score", Value: int32(2)}, {Key: "a", Value: bson.A{int32(3)}}},
+	}); err != nil {
+		t.Fatalf("InsertMany: %v", err)
+	}
+
+	// 1. Single $set stage evaluates fields simultaneously against the same input row.
+	t.Run("SetStageSimultaneousEval", func(t *testing.T) {
+		cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$match", Value: bson.D{{Key: "_id", Value: "doc1"}}}},
+			{{Key: "$set", Value: bson.D{{Key: "x", Value: int32(10)}, {Key: "y", Value: "$x"}}}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate: %v", err)
+		}
+		var rows []bson.M
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("All: %v", err)
+		}
+		if len(rows) != 1 || toInt64Test(rows[0]["x"]) != 10 || toInt64Test(rows[0]["y"]) != 1 {
+			t.Fatalf("got %+v, want x=10 y=1", rows)
+		}
+	})
+
+	// 2. Reject $unwind after $set.
+	t.Run("RejectUnwindAfterSet", func(t *testing.T) {
+		if _, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$set", Value: bson.D{{Key: "a", Value: bson.A{int32(9), int32(8)}}}}},
+			{{Key: "$unwind", Value: "$a"}},
+		}); err == nil {
+			t.Fatalf("expected error for $unwind after $set")
+		}
+	})
+
+	// 3. Preserve explicitly computed string and null _id projections.
+	t.Run("PreserveComputedIDProjection", func(t *testing.T) {
+		cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$match", Value: bson.D{{Key: "_id", Value: "doc1"}}}},
+			{{Key: "$project", Value: bson.D{{Key: "_id", Value: bson.D{{Key: "$literal", Value: "replacement"}}}}}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate: %v", err)
+		}
+		var rows []bson.M
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("All: %v", err)
+		}
+		if len(rows) != 1 || rows[0]["_id"] != "replacement" {
+			t.Fatalf("got %+v, want _id=replacement", rows)
+		}
+	})
+
+	// 4. Reject $sort after $project on a computed field.
+	t.Run("RejectSortOnComputedProjectField", func(t *testing.T) {
+		if _, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$project", Value: bson.D{{Key: "score", Value: bson.D{{Key: "$multiply", Value: bson.A{"$score", int32(-1)}}}}}}},
+			{{Key: "$sort", Value: bson.D{{Key: "score", Value: int32(1)}}}},
+		}); err == nil {
+			t.Fatalf("expected error for $sort on computed $project field")
+		}
+	})
+
+	// 5. Preserve [$sort, $limit, $count] legacy pipeline.
+	t.Run("SortLimitCountLegacy", func(t *testing.T) {
+		cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$sort", Value: bson.D{{Key: "score", Value: int32(-1)}}}},
+			{{Key: "$limit", Value: int32(1)}},
+			{{Key: "$count", Value: "n"}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate [$sort,$limit,$count]: %v", err)
+		}
+		var rows []bson.M
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("All: %v", err)
+		}
+		if len(rows) != 1 || toInt64Test(rows[0]["n"]) != 1 {
+			t.Fatalf("got %+v, want n=1", rows)
+		}
+	})
 }

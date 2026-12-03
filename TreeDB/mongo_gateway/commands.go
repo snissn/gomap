@@ -8093,11 +8093,17 @@ func parseMongoMutation(update wire.Document) (mongoMutation, error) {
 				default:
 					return fmt.Errorf("Mongo gateway update operator %q does not support positional path %q", op, name)
 				}
+				arrayKey := strings.Join(arrayPath, ".")
+				for _, existing := range mutation.positional {
+					if existing.arrayKey == arrayKey && existing.kind != posKind {
+						return fmt.Errorf("Mongo gateway update cannot mix '$' and '$[]' positional operators on array %q", arrayKey)
+					}
+				}
 				mutation.positional = append(mutation.positional, positionalUpdateOp{
 					op:        popKind,
 					rawPath:   name,
 					arrayPath: arrayPath,
-					arrayKey:  strings.Join(arrayPath, "."),
+					arrayKey:  arrayKey,
 					kind:      posKind,
 					subPath:   subPath,
 					value:     cloneBSONRawValue(value),

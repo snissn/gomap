@@ -306,7 +306,9 @@ func TestLateMaterializedNullSemanticsParity(t *testing.T) {
 					t.Fatalf("execute default: %v", err)
 				}
 
-				cpFull, err := query.Compile(col, mgr, plan, query.QueryOptions{
+				planFull := plan
+				planFull.Limit = 0
+				cpFull, err := query.Compile(col, mgr, planFull, query.QueryOptions{
 					NullSemantics: sem,
 					Workers:       1,
 					MaxScanDocs:   1000,
@@ -320,6 +322,9 @@ func TestLateMaterializedNullSemanticsParity(t *testing.T) {
 				resFull, err := cpFull.Execute(context.Background())
 				if err != nil {
 					t.Fatalf("execute full: %v", err)
+				}
+				if plan.Limit > 0 && len(resFull.Rows) > plan.Limit {
+					resFull.Rows = resFull.Rows[:plan.Limit]
 				}
 
 				if len(resDefault.Rows) != len(resFull.Rows) {

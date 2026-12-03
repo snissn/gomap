@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -290,10 +293,58 @@ func TestPositionalArrayUpdateCommandWALRecovery(t *testing.T) {
 		stopStandaloneMongoClientForTest(t, client1, cancel1, ln1, serveErr1, s1)
 		t.Fatalf("UpdateOne $[]: %v", err)
 	}
-	// Close without explicit checkpoint and reopen to test Command-WAL replay.
+	// Snapshot the live uncheckpointed data directory before graceful Close() (which
+	// runs a final checkpoint) so reopening crashDir genuinely exercises Command-WAL replay.
+	if runs := s1.Stats()["treedb.cache.checkpoint.runs"]; runs != "" && runs != "0" {
+		t.Fatalf("expected 0 checkpoints before crash snapshot, got %s", runs)
+	}
+	crashDir := t.TempDir()
+	if err := filepath.Walk(dir, func(path string, info os.FileInfo, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		rel, err := filepath.Rel(dir, path)
+		if err != nil {
+			return err
+		}
+		if rel == "." || filepath.Base(path) == "LOCK" {
+			return nil
+		}
+		dst := filepath.Join(crashDir, rel)
+		if info.IsDir() {
+			return os.MkdirAll(dst, info.Mode())
+		}
+		srcF, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		defer srcF.Close()
+		dstF, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, info.Mode())
+		if err != nil {
+			return err
+		}
+		_, cpErr := io.Copy(dstF, srcF)
+		clErr := dstF.Close()
+		if cpErr != nil {
+			return cpErr
+		}
+		return clErr
+	}); err != nil {
+		stopStandaloneMongoClientForTest(t, client1, cancel1, ln1, serveErr1, s1)
+		t.Fatalf("snapshot uncheckpointed data dir: %v", err)
+	}
 	stopStandaloneMongoClientForTest(t, client1, cancel1, ln1, serveErr1, s1)
 
-	s2 := openServer()
+	s2, err := OpenStandaloneServer(StandaloneOptions{
+		Dir:     crashDir,
+		Profile: treedb.ProfileCommandWALDurable,
+		DefaultCollectionOptions: collections.CollectionOptions{
+			DocumentFormat: collections.DocumentFormatBSON,
+		},
+	})
+	if err != nil {
+		t.Fatalf("OpenStandaloneServer(crashDir): %v", err)
+	}
 	client2, cancel2, ln2, serveErr2 := startStandaloneMongoClientForTest(t, s2)
 	defer stopStandaloneMongoClientForTest(t, client2, cancel2, ln2, serveErr2, s2)
 
@@ -512,5 +563,73 @@ func TestMongoGatewayPositionalUpdate_P25_AddRawBSONNumericDefensive(t *testing.
 	badInt := bson.RawValue{Type: bson.TypeInt64, Value: []byte{1, 2}}
 	if _, err := addRawBSONNumeric(badInt, goodInt, "items.$.qty"); err == nil {
 		t.Fatalf("expected error for malformed int64 in addRawBSONNumeric")
+	}
+}
+
+func TestPositionalUpdateReviewFixesRound1(t *testing.T) {
+	_, client, cleanup := startOfficialDriverServerWithOptions(t, collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	coll := client.Database("r1pos").Collection("items")
+	if _, err := coll.InsertMany(ctx, []any{
+		bson.D{{Key: "_id", Value: "d1"}, {Key: "a", Value: bson.A{int32(1), int32(2), int32(10)}}, {Key: "tags", Value: bson.A{"x", "y"}}},
+	}); err != nil {
+		t.Fatalf("InsertMany: %v", err)
+	}
+
+	// 1. $elemMatch-only filter marshals empty remaining filter cleanly.
+	res, err := coll.UpdateOne(ctx,
+		bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "$gt", Value: int32(5)}}}}}},
+		bson.D{{Key: "$inc", Value: bson.D{{Key: "a.$", Value: int32(3)}}}},
+	)
+	if err != nil {
+		t.Fatalf("$elemMatch-only UpdateOne: %v", err)
+	}
+	if res.ModifiedCount != 1 {
+		t.Fatalf("$elemMatch-only ModifiedCount=%d, want 1", res.ModifiedCount)
+	}
+
+	// 2. findAndModify rejects $elemMatch filter predicates.
+	var famOut bson.M
+	if err := coll.FindOneAndUpdate(ctx,
+		bson.D{{Key: "_id", Value: "d1"}, {Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "$gt", Value: int32(100)}}}}}},
+		bson.D{{Key: "$set", Value: bson.D{{Key: "touched", Value: true}}}},
+	).Decode(&famOut); err == nil {
+		t.Fatalf("expected error for findAndModify with $elemMatch, got %+v", famOut)
+	}
+
+	// 3. findAndModify applies positional $[] modifier on exact _id.
+	if err := coll.FindOneAndUpdate(ctx,
+		bson.D{{Key: "_id", Value: "d1"}},
+		bson.D{{Key: "$inc", Value: bson.D{{Key: "a.$[]", Value: int32(1)}}}},
+	).Decode(&famOut); err != nil {
+		t.Fatalf("findAndModify positional $[]: %v", err)
+	}
+	var after bson.M
+	if err := coll.FindOne(ctx, bson.D{{Key: "_id", Value: "d1"}}).Decode(&after); err != nil {
+		t.Fatalf("FindOne: %v", err)
+	}
+	arr, _ := after["a"].(bson.A)
+	if len(arr) != 3 || toInt64Test(arr[0]) != 2 || toInt64Test(arr[1]) != 3 || toInt64Test(arr[2]) != 14 {
+		t.Fatalf("after findAndModify $[]: a=%+v, want [2 3 14]", arr)
+	}
+
+	// 4. Reject mixed $ and $[] on the same array prefix.
+	if _, err := coll.UpdateOne(ctx,
+		bson.D{{Key: "_id", Value: "d1"}, {Key: "tags", Value: "x"}},
+		bson.D{{Key: "$set", Value: bson.D{{Key: "tags.$", Value: "a"}, {Key: "tags.$[]", Value: "b"}}}},
+	); err == nil {
+		t.Fatalf("expected error for mixed $ and $[] on same array")
+	}
+
+	// 5. Reject negated filter ($ne) binding positional $.
+	if _, err := coll.UpdateOne(ctx,
+		bson.D{{Key: "_id", Value: "d1"}, {Key: "tags", Value: bson.D{{Key: "$ne", Value: "z"}}}},
+		bson.D{{Key: "$set", Value: bson.D{{Key: "tags.$", Value: "bad"}}}},
+	); err == nil {
+		t.Fatalf("expected error for positional $ with $ne array filter")
 	}
 }

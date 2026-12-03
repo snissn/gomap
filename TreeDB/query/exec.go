@@ -918,6 +918,9 @@ func (cp *CompiledPlan) execLateMaterializedTopN(ctx context.Context, stats *Exe
 					break
 				}
 				localScanned++
+				if cp.opts.MaxScanDocs > 0 && scanCount.Add(1) > cp.opts.MaxScanDocs {
+					return ErrScanLimitExceeded
+				}
 				clear(scratch.Tuple)
 				if proj != nil {
 					if _, err := proj.Extract(rec.Document, scratch.Projected[:len(cp.lateMatScanFields)]); err != nil {
@@ -965,7 +968,9 @@ func (cp *CompiledPlan) execLateMaterializedTopN(ctx context.Context, stats *Exe
 				}
 				scratch.RowArena.Reset()
 			}
-			scanCount.Add(localScanned)
+			if cp.opts.MaxScanDocs <= 0 {
+				scanCount.Add(localScanned)
+			}
 			mu.Lock()
 			if workerID >= 0 && workerID < len(workerHeaps) {
 				workerHeaps[workerID] = localHeap

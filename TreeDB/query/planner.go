@@ -1571,10 +1571,6 @@ func (cp *CompiledPlan) tryPlanLateMaterializedTopN() bool {
 	if len(plan.OrderBy) == 0 || plan.Limit <= 0 || plan.Offset < 0 || plan.Offset > math.MaxInt-plan.Limit {
 		return false
 	}
-	// If MaxScanDocs is set, we need direct scan counting in ParallelProjectedScan.
-	if cp.opts.MaxScanDocs > 0 {
-		return false
-	}
 
 	postProjectRawExpr := make(map[string]*Expr, len(cp.postProject))
 	for i, p := range cp.postProject {

@@ -98,7 +98,7 @@ func extractPositionalElemMatchFromFilter(filter wire.Document) (wire.Document, 
 	var (
 		preds     []positionalElemMatchPredicate
 		hasAny    bool
-		remaining bson.D
+		remaining = bson.D{}
 	)
 	for _, elem := range elems {
 		key := elem.Key()
@@ -210,6 +210,9 @@ func filterHasArrayPredicateForPath(arrayKey string, plan findPlan, elemMatchPre
 	}
 	prefix := arrayKey + "."
 	for _, p := range plan.predicates {
+		if p.field == arrayKey && (p.negate || p.op == findPredicateNE || p.op == findPredicateNIN) {
+			continue
+		}
 		if p.field == arrayKey || strings.HasPrefix(p.field, prefix) {
 			return true
 		}
@@ -613,16 +616,24 @@ func rewriteRawBSONArrayForPositional(
 			if err != nil {
 				return nil, false, err
 			}
+			const maxPositionalBSONBytes = 16 * 1024 * 1024
 			if elemChanged {
 				changed = true
+				if len(out)+1+len(elemKey)+1+len(newVal.Value)+1 > maxPositionalBSONBytes {
+					return nil, false, fmt.Errorf("Mongo gateway positional update %q exceeds maximum BSON document size (%d bytes)", op.rawPath, maxPositionalBSONBytes)
+				}
 				out = bsoncore.AppendValueElement(out, elemKey, bsoncore.Value{
 					Type: bsoncore.Type(newVal.Type),
 					Data: newVal.Value,
 				})
 			} else {
+				if len(out)+len(elem)+1 > maxPositionalBSONBytes {
+					return nil, false, fmt.Errorf("Mongo gateway positional update %q exceeds maximum BSON document size (%d bytes)", op.rawPath, maxPositionalBSONBytes)
+				}
 				out = append(out, elem...)
 			}
 		} else {
+			const maxPositionalBSONBytes = 16 * 1024 * 1024
 			if curVal.Type != bson.TypeEmbeddedDocument {
 				return nil, false, fmt.Errorf("Mongo gateway positional update %q requires array elements to be documents", op.rawPath)
 			}
@@ -632,8 +643,14 @@ func rewriteRawBSONArrayForPositional(
 			}
 			if docChanged {
 				changed = true
+				if len(out)+1+len(elemKey)+1+len(newDoc)+1 > maxPositionalBSONBytes {
+					return nil, false, fmt.Errorf("Mongo gateway positional update %q exceeds maximum BSON document size (%d bytes)", op.rawPath, maxPositionalBSONBytes)
+				}
 				out = bsoncore.AppendDocumentElement(out, elemKey, newDoc)
 			} else {
+				if len(out)+len(elem)+1 > maxPositionalBSONBytes {
+					return nil, false, fmt.Errorf("Mongo gateway positional update %q exceeds maximum BSON document size (%d bytes)", op.rawPath, maxPositionalBSONBytes)
+				}
 				out = append(out, elem...)
 			}
 		}
@@ -827,6 +844,12 @@ func (s *Server) runPositionalElemMatchUpdateOne(col *collections.Collection, up
 		if err != nil {
 			return false, false, err
 		}
+		if update.budget != nil {
+			if err := update.budget.checkDeadline(); err != nil {
+				_ = materializer.Close()
+				return false, false, err
+			}
+		}
 		predicateMatched := false
 		matched, modified, err := col.Update(key, func(stored []byte) ([]byte, bool, error) {
 			predicateMatched = false
@@ -954,6 +977,11 @@ func (s *Server) runPositionalElemMatchUpdateMany(col *collections.Collection, u
 	for _, key := range keys {
 		item := update
 		item.multi, item.exactID, item.key = false, false, key
+		if update.budget != nil {
+			if err := update.budget.checkDeadline(); err != nil {
+				return matched, modified, false, err
+			}
+		}
 		predicateMatched := false
 		matchedOne, modifiedOne, err := col.Update(key, func(stored []byte) ([]byte, bool, error) {
 			predicateMatched = false

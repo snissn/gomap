@@ -79,24 +79,28 @@ const (
 )
 
 type compiledMongoAggregate struct {
-	plan              query.QueryPlan
-	outputMode        mongoAggregateOutputMode
-	groupIDKind       mongoAggregateGroupIDKind
-	groupIDConstVal   bson.RawValue
-	groupCompositeIDs []string
-	countField        string
-	includeID         bool
-	excludedFields    map[string]struct{}
-	overlayCols       []string // columns in PostProject to overlay onto full doc (for $addFields/$set/$unwind/$lookup)
-	unnestField       string
-	unnestIndexAlias  string
-	lookupAs          string
-	lookupFrom        string
-	postGroupProject  bool
-	hasGroup          bool
-	projectCols       []string
-	sizeFields        map[string]string // output col -> field path for $size fallback on raw BSON/JSON arrays
-	vectorSearchPath  string
+	plan               query.QueryPlan
+	outputMode         mongoAggregateOutputMode
+	groupIDKind        mongoAggregateGroupIDKind
+	groupIDConstVal    bson.RawValue
+	groupCompositeIDs  []string
+	countField         string
+	includeID          bool
+	excludedFields     map[string]struct{}
+	overlayCols        []string // columns in PostProject to overlay onto full doc (for $addFields/$set/$unwind/$lookup)
+	unnestField        string
+	unnestIndexAlias   string
+	lookupAs           string
+	lookupFrom         string
+	postGroupProject   bool
+	hasGroup           bool
+	projectCols        []string
+	sizeFields         map[string]string // output col -> field path for $size fallback on raw BSON/JSON arrays
+	vectorSearchPath   string
+	vectorSearchFilter *query.Expr
+	textSearchPaths    []string
+	idIsIdentity       bool
+	projectedComputed  map[string]struct{}
 }
 
 type mongoDBCollectionResolver struct {
@@ -118,8 +122,9 @@ func (s *Server) compileMongoAggregatePipeline(
 		plan: query.QueryPlan{
 			CollectionName: gwCollection,
 		},
-		outputMode: aggOutputFullDoc,
-		includeID:  true,
+		outputMode:   aggOutputFullDoc,
+		includeID:    true,
+		idIsIdentity: true,
 	}
 
 	var (
@@ -173,6 +178,7 @@ func (s *Server) compileMongoAggregatePipeline(
 			compiled.plan.VectorSearch = vecSpec
 			compiled.vectorSearchPath = vecPath
 			if filterExpr != nil {
+				compiled.vectorSearchFilter = filterExpr
 				compiled.plan.Filter = combineAndExpr(compiled.plan.Filter, filterExpr)
 			}
 
@@ -184,11 +190,12 @@ func (s *Server) compileMongoAggregatePipeline(
 			if !ok {
 				return nil, errors.New("Mongo gateway aggregate $search value must be a document")
 			}
-			txtSpec, filterExpr, err := parseTextSearchStage(wire.Document(specDoc))
+			txtSpec, filterExpr, textPaths, err := parseTextSearchStage(wire.Document(specDoc))
 			if err != nil {
 				return nil, err
 			}
 			compiled.plan.TextSearch = txtSpec
+			compiled.textSearchPaths = textPaths
 			if filterExpr != nil {
 				compiled.plan.Filter = combineAndExpr(compiled.plan.Filter, filterExpr)
 			}
@@ -196,6 +203,9 @@ func (s *Server) compileMongoAggregatePipeline(
 		case "$match":
 			if hasProject || hasSort || hasSkip || hasLimit {
 				return nil, errors.New("Mongo gateway aggregate does not support $match after $project, $sort, $skip, or $limit")
+			}
+			if !hasGroup && compiled.plan.VectorSearch != nil {
+				return nil, errors.New("Mongo gateway aggregate does not support $match after $vectorSearch")
 			}
 			if !hasGroup && (hasUnwind || hasLookup || hasAddFields) {
 				return nil, errors.New("Mongo gateway aggregate does not support $match after $unwind, $lookup, or $addFields/$set")
@@ -226,8 +236,8 @@ func (s *Server) compileMongoAggregatePipeline(
 			}
 
 		case "$unwind":
-			if hasGroup || hasProject || hasSort || hasSkip || hasLimit {
-				return nil, errors.New("Mongo gateway aggregate does not support $unwind after $group, $project, $sort, $skip, or $limit")
+			if hasGroup || hasProject || hasSort || hasSkip || hasLimit || hasAddFields || hasLookup {
+				return nil, errors.New("Mongo gateway aggregate does not support $unwind after $group, $project, $sort, $skip, $limit, $addFields, $set, or $lookup")
 			}
 			if hasUnwind {
 				return nil, errors.New("Mongo gateway aggregate supports at most one $unwind stage")
@@ -271,8 +281,8 @@ func (s *Server) compileMongoAggregatePipeline(
 			addOverlay(lookupSpec.As, query.Field(lookupSpec.As))
 
 		case "$addFields", "$set":
-			if hasGroup || hasProject || hasSort || hasSkip || hasLimit {
-				return nil, fmt.Errorf("Mongo gateway aggregate does not support %s after $group, $project, $sort, $skip, or $limit", stageName)
+			if hasGroup || hasProject || hasSort || hasSkip || hasLimit || hasLookup {
+				return nil, fmt.Errorf("Mongo gateway aggregate does not support %s after $group, $project, $sort, $skip, $limit, or $lookup", stageName)
 			}
 			addDoc, ok := stageVal.DocumentOK()
 			if !ok {
@@ -282,6 +292,7 @@ func (s *Server) compileMongoAggregatePipeline(
 			if err != nil {
 				return nil, err
 			}
+			stageExprs := make([]query.NamedExpr, 0, len(elems))
 			for _, elem := range elems {
 				k := elem.Key()
 				if k == "" || strings.HasPrefix(k, "$") || strings.Contains(k, ".") {
@@ -291,8 +302,28 @@ func (s *Server) compileMongoAggregatePipeline(
 				if err != nil {
 					return nil, err
 				}
-				compiled.plan.PreProject = append(compiled.plan.PreProject, query.NamedExpr{Name: k, Expr: expr})
-				addOverlay(k, query.Field(k))
+				stageExprs = append(stageExprs, query.NamedExpr{Name: k, Expr: expr})
+			}
+			for i := 0; i < len(stageExprs); i++ {
+				k := stageExprs[i].Name
+				referencedLater := false
+				for j := i + 1; j < len(stageExprs); j++ {
+					if exprReferencesField(stageExprs[j].Expr, k) {
+						referencedLater = true
+						break
+					}
+				}
+				if referencedLater {
+					snap := fmt.Sprintf("__tdb_stage%d_in_%s", stageIdx, k)
+					compiled.plan.PreProject = append(compiled.plan.PreProject, query.NamedExpr{Name: snap, Expr: query.Field(k)})
+					for j := i + 1; j < len(stageExprs); j++ {
+						stageExprs[j].Expr = rewriteExprFieldRef(stageExprs[j].Expr, k, snap)
+					}
+				}
+			}
+			for _, ne := range stageExprs {
+				compiled.plan.PreProject = append(compiled.plan.PreProject, ne)
+				addOverlay(ne.Name, query.Field(ne.Name))
 			}
 			hasAddFields = true
 
@@ -397,6 +428,19 @@ func (s *Server) compileMongoAggregatePipeline(
 				hasFinalProj = true
 				compiled.outputMode = aggOutputProjection
 				compiled.includeID = parsedProj.includeID
+				compiled.idIsIdentity = parsedProj.includeID
+				for _, ne := range parsedProj.namedExprs {
+					isIdent := ne.Expr != nil && ne.Expr.Kind == query.ExprFieldRef && ne.Expr.Path == ne.Name
+					if !isIdent {
+						if compiled.projectedComputed == nil {
+							compiled.projectedComputed = make(map[string]struct{})
+						}
+						compiled.projectedComputed[ne.Name] = struct{}{}
+						if ne.Name == "_id" {
+							compiled.idIsIdentity = false
+						}
+					}
+				}
 				compiled.projectCols = nil
 				compiled.plan.PostProject = nil
 				if parsedProj.includeID {
@@ -455,6 +499,7 @@ func (s *Server) compileMongoAggregatePipeline(
 			compiled.groupCompositeIDs = compositeKeys
 			compiled.outputMode = aggOutputGroup
 			compiled.hasGroup = true
+			compiled.idIsIdentity = false
 			hasGroup = true
 
 		case "$count":
@@ -474,6 +519,7 @@ func (s *Server) compileMongoAggregatePipeline(
 			compiled.outputMode = aggOutputCount
 			compiled.countField = field
 			compiled.hasGroup = true
+			compiled.idIsIdentity = false
 			hasGroup = true
 
 		case "$sort":
@@ -490,6 +536,15 @@ func (s *Server) compileMongoAggregatePipeline(
 			orderBy, err := parseSortStageToOrderBy(wire.Document(sortDoc), compiled)
 			if err != nil {
 				return nil, err
+			}
+			if hasProject && !hasGroup && len(compiled.projectedComputed) > 0 {
+				if sortElems, sErr := sortDoc.Elements(); sErr == nil {
+					for _, se := range sortElems {
+						if _, computed := compiled.projectedComputed[se.Key()]; computed {
+							return nil, fmt.Errorf("Mongo gateway aggregate does not support $sort on computed $project field %q", se.Key())
+						}
+					}
+				}
 			}
 			compiled.plan.OrderBy = orderBy
 			hasSort = true
@@ -653,10 +708,36 @@ func parseVectorSearchStage(doc wire.Document) (*query.VectorSearchSpec, *query.
 	return spec, filterExpr, path, nil
 }
 
-func parseTextSearchStage(doc wire.Document) (*query.TextSearchSpec, *query.Expr, error) {
+func parseTextSearchStage(doc wire.Document) (*query.TextSearchSpec, *query.Expr, []string, error) {
 	elems, err := bson.Raw(doc).Elements()
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
+	}
+	var textPaths []string
+	collectSearchPath := func(v bson.RawValue) error {
+		if s, ok := v.StringValueOK(); ok {
+			if strings.TrimSpace(s) == "" {
+				return errors.New("Mongo gateway $search path must be non-empty")
+			}
+			textPaths = append(textPaths, s)
+			return nil
+		}
+		arr, ok := v.ArrayOK()
+		if !ok {
+			return errors.New("Mongo gateway $search path must be a string or array")
+		}
+		vals, err := arr.Values()
+		if err != nil || len(vals) == 0 {
+			return errors.New("Mongo gateway $search path array must be non-empty")
+		}
+		for _, item := range vals {
+			s, ok := item.StringValueOK()
+			if !ok || strings.TrimSpace(s) == "" {
+				return errors.New("Mongo gateway $search path array elements must be non-empty strings")
+			}
+			textPaths = append(textPaths, s)
+		}
+		return nil
 	}
 	spec := &query.TextSearchSpec{}
 	var (
@@ -688,11 +769,8 @@ func parseTextSearchStage(doc wire.Document) (*query.TextSearchSpec, *query.Expr
 				spec.Query = q
 				hasClause = true
 			case "path":
-				// Accept string or array of strings; TreeDB text index fields are defined on the index.
-				if _, ok := te.Value().StringValueOK(); !ok {
-					if _, ok := te.Value().ArrayOK(); !ok {
-						return errors.New("Mongo gateway $search text.path must be a string or array")
-					}
+				if err := collectSearchPath(te.Value()); err != nil {
+					return err
 				}
 			default:
 				return fmt.Errorf("Mongo gateway $search text does not support option %q", te.Key())
@@ -730,10 +808,8 @@ func parseTextSearchStage(doc wire.Document) (*query.TextSearchSpec, *query.Expr
 				}
 				pq.Slop = int(n)
 			case "path":
-				if _, ok := pe.Value().StringValueOK(); !ok {
-					if _, ok := pe.Value().ArrayOK(); !ok {
-						return errors.New("Mongo gateway $search phrase.path must be a string or array")
-					}
+				if err := collectSearchPath(pe.Value()); err != nil {
+					return err
 				}
 			default:
 				return fmt.Errorf("Mongo gateway $search phrase does not support option %q", pe.Key())
@@ -748,55 +824,55 @@ func parseTextSearchStage(doc wire.Document) (*query.TextSearchSpec, *query.Expr
 		case "index":
 			v, ok := elem.Value().StringValueOK()
 			if !ok {
-				return nil, nil, errors.New("Mongo gateway $search index must be a string")
+				return nil, nil, nil, errors.New("Mongo gateway $search index must be a string")
 			}
 			spec.IndexName = v
 		case "text":
 			if err := parseTextClause(elem.Value()); err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 		case "phrase":
 			if err := parsePhraseClause(elem.Value()); err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 		case "filter":
 			fdoc, ok := elem.Value().DocumentOK()
 			if !ok {
-				return nil, nil, errors.New("Mongo gateway $search filter must be a document")
+				return nil, nil, nil, errors.New("Mongo gateway $search filter must be a document")
 			}
 			fe, err := compileMongoMatchFilter(wire.Document(fdoc), false)
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 			filterExpr = combineAndExpr(filterExpr, fe)
 		case "compound":
 			cdoc, ok := elem.Value().DocumentOK()
 			if !ok {
-				return nil, nil, errors.New("Mongo gateway $search compound must be a document")
+				return nil, nil, nil, errors.New("Mongo gateway $search compound must be a document")
 			}
 			celems, err := cdoc.Elements()
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 			for _, ce := range celems {
 				switch ce.Key() {
 				case "must", "filter":
 					arr, ok := ce.Value().ArrayOK()
 					if !ok {
-						return nil, nil, fmt.Errorf("Mongo gateway $search compound.%s must be an array", ce.Key())
+						return nil, nil, nil, fmt.Errorf("Mongo gateway $search compound.%s must be an array", ce.Key())
 					}
 					vals, err := arr.Values()
 					if err != nil {
-						return nil, nil, err
+						return nil, nil, nil, err
 					}
 					for _, cv := range vals {
 						subdoc, ok := cv.DocumentOK()
 						if !ok {
-							return nil, nil, errors.New("Mongo gateway $search compound clause must be a document")
+							return nil, nil, nil, errors.New("Mongo gateway $search compound clause must be a document")
 						}
 						subElems, err := subdoc.Elements()
 						if err != nil {
-							return nil, nil, err
+							return nil, nil, nil, err
 						}
 						hasSearchOp := false
 						hasFilterField := false
@@ -808,41 +884,41 @@ func parseTextSearchStage(doc wire.Document) (*query.TextSearchSpec, *query.Expr
 							}
 						}
 						if hasSearchOp && hasFilterField {
-							return nil, nil, errors.New("Mongo gateway $search compound clause cannot mix search operators with filter fields")
+							return nil, nil, nil, errors.New("Mongo gateway $search compound clause cannot mix search operators with filter fields")
 						}
 						if hasSearchOp {
 							for _, se := range subElems {
 								switch se.Key() {
 								case "text":
 									if err := parseTextClause(se.Value()); err != nil {
-										return nil, nil, err
+										return nil, nil, nil, err
 									}
 								case "phrase":
 									if err := parsePhraseClause(se.Value()); err != nil {
-										return nil, nil, err
+										return nil, nil, nil, err
 									}
 								}
 							}
 						} else if len(subElems) > 0 {
 							fe, err := compileMongoMatchFilter(wire.Document(subdoc), false)
 							if err != nil {
-								return nil, nil, err
+								return nil, nil, nil, err
 							}
 							filterExpr = combineAndExpr(filterExpr, fe)
 						}
 					}
 				default:
-					return nil, nil, fmt.Errorf("Mongo gateway $search compound does not support %q", ce.Key())
+					return nil, nil, nil, fmt.Errorf("Mongo gateway $search compound does not support %q", ce.Key())
 				}
 			}
 		default:
-			return nil, nil, fmt.Errorf("Mongo gateway $search does not support option %q", elem.Key())
+			return nil, nil, nil, fmt.Errorf("Mongo gateway $search does not support option %q", elem.Key())
 		}
 	}
 	if !hasClause {
-		return nil, nil, errors.New("Mongo gateway $search requires text or phrase clause")
+		return nil, nil, nil, errors.New("Mongo gateway $search requires text or phrase clause")
 	}
-	return spec, filterExpr, nil
+	return spec, filterExpr, textPaths, nil
 }
 
 func parseUnwindStage(val bson.RawValue) (*query.UnnestSpec, error) {
@@ -1518,6 +1594,9 @@ func compileMongoAggExpr(val bson.RawValue) (*query.Expr, error) {
 		arg := elems[0].Value()
 		switch op {
 		case "$literal":
+			if err := validateLiteralBSONRoundTrip(arg); err != nil {
+				return nil, err
+			}
 			qv, err := bsonRawToQueryValue(arg)
 			if err != nil {
 				return nil, err
@@ -1740,6 +1819,43 @@ func bsonArrayToQueryValues(v bson.RawValue) ([]query.Value, error) {
 	return out, nil
 }
 
+func validateLiteralBSONRoundTrip(v bson.RawValue) error {
+	switch v.Type {
+	case bson.TypeNull, bson.TypeUndefined, bson.TypeBoolean, bson.TypeInt32, bson.TypeInt64, bson.TypeDouble, bson.TypeString:
+		return nil
+	case bson.TypeBinary:
+		subtype, _, ok := v.BinaryOK()
+		if !ok || subtype != 0 {
+			return fmt.Errorf("Mongo gateway aggregate $literal does not support BSON binary subtype %d", subtype)
+		}
+		return nil
+	case bson.TypeArray:
+		vals, err := v.Array().Values()
+		if err != nil {
+			return err
+		}
+		for _, item := range vals {
+			if err := validateLiteralBSONRoundTrip(item); err != nil {
+				return err
+			}
+		}
+		return nil
+	case bson.TypeEmbeddedDocument:
+		elems, err := v.Document().Elements()
+		if err != nil {
+			return err
+		}
+		for _, e := range elems {
+			if err := validateLiteralBSONRoundTrip(e.Value()); err != nil {
+				return err
+			}
+		}
+		return nil
+	default:
+		return fmt.Errorf("Mongo gateway aggregate $literal does not support BSON type %s", v.Type.String())
+	}
+}
+
 func bsonRawToQueryValue(v bson.RawValue) (query.Value, error) {
 	switch v.Type {
 	case bson.TypeNull, bson.TypeUndefined:
@@ -1910,8 +2026,37 @@ func (s *Server) compileQueryPlanForAggregate(
 	if err != nil {
 		return nil, 0, err
 	}
-	route := cp.Explain().Route
-	if maxScan > 0 && route != query.RouteColumnSidecar && route != query.RouteCoveringIndex && route != query.RouteLateMaterializedTopN {
+	if col != nil && compiled.plan.TextSearch != nil && len(compiled.textSearchPaths) > 0 {
+		meta := col.MetaView()
+		var matchedIdx *collections.TextIndexDefinition
+		if compiled.plan.TextSearch.IndexName != "" {
+			for i := range meta.TextIndexes {
+				if meta.TextIndexes[i].Name == compiled.plan.TextSearch.IndexName {
+					matchedIdx = &meta.TextIndexes[i]
+					break
+				}
+			}
+		} else if len(meta.TextIndexes) == 1 {
+			matchedIdx = &meta.TextIndexes[0]
+		}
+		if matchedIdx != nil {
+			indexed := make(map[string]struct{}, len(matchedIdx.Fields))
+			for _, f := range matchedIdx.Fields {
+				indexed[f.Field] = struct{}{}
+			}
+			for _, reqPath := range compiled.textSearchPaths {
+				if _, ok := indexed[reqPath]; !ok {
+					return nil, 0, fmt.Errorf("Mongo gateway $search path %q is not indexed by text index %q", reqPath, matchedIdx.Name)
+				}
+			}
+		}
+	}
+	exp := cp.Explain()
+	if compiled.vectorSearchFilter != nil && len(exp.PushedPredicates) == 0 {
+		return nil, 0, errors.New("Mongo gateway $vectorSearch filter requires an indexed predicate")
+	}
+	route := exp.Route
+	if maxScan > 0 && route != query.RouteColumnSidecar && route != query.RouteCoveringIndex {
 		baseOpts.MaxScanDocs = maxScan
 		cp, err = query.Compile(col, resolver, compiled.plan, baseOpts)
 		if err != nil {
@@ -2133,7 +2278,7 @@ func encodeProjectionRowToRawBSON(dst []byte, col *collections.Collection, mater
 				v = query.Int64Value(n)
 			}
 		}
-		if colName == "_id" && (v.Kind == query.KindMissing || v.Kind == query.KindNull) && len(row.ID) > 0 {
+		if colName == "_id" && compiled.idIsIdentity && (v.Kind == query.KindMissing || v.Kind == query.KindNull) && len(row.ID) > 0 {
 			if rawID, err := decodePrimaryKeyRawValue(row.ID); err == nil {
 				b = bsoncore.AppendValueElement(b, "_id", bsoncore.Value{
 					Type: bsoncore.Type(rawID.Type),
@@ -2144,7 +2289,7 @@ func encodeProjectionRowToRawBSON(dst []byte, col *collections.Collection, mater
 			b = bsoncore.AppendStringElement(b, "_id", string(row.ID))
 			continue
 		}
-		if colName == "_id" && v.Kind == query.KindString && len(row.ID) > 0 {
+		if colName == "_id" && compiled.idIsIdentity && v.Kind == query.KindString && len(row.ID) > 0 {
 			// If stored _id was encoded via gateway primary key encoding, decode exact BSON type if possible.
 			if rawID, err := decodePrimaryKeyRawValue(row.ID); err == nil {
 				b = bsoncore.AppendValueElement(b, "_id", bsoncore.Value{
@@ -2401,6 +2546,7 @@ func (s *Server) buildExplainQueryIRResponse(
 func aggregatePipelineNeedsQueryIR(pipeline []wire.Document) bool {
 	hasSort := false
 	hasLimit := false
+	hasCount := false
 	for _, stageDoc := range pipeline {
 		elems, err := bson.Raw(stageDoc).Elements()
 		if err != nil || len(elems) != 1 {
@@ -2441,14 +2587,16 @@ func aggregatePipelineNeedsQueryIR(pipeline []wire.Document) bool {
 			hasSort = true
 		case "$limit":
 			hasLimit = true
-		case "$skip", "$count":
+		case "$skip":
 			// Handled by legacy or IR; check sort+limit below.
+		case "$count":
+			hasCount = true
 		default:
 			// Unknown/unsupported stage: route through IR fail-closed BadValue.
 			return true
 		}
 	}
-	return hasSort && hasLimit
+	return hasSort && hasLimit && !hasCount
 }
 
 func rawDocArrayLength(col *collections.Collection, materializer *collections.StoredDocumentJSONMaterializer, stored []byte, path string) (int64, bool) {
