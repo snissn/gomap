@@ -50,7 +50,7 @@ func buildColumnRowSidecarAssetsFromSource(cfg ColumnStoreConfig, rows columnDec
 			}
 		}
 		for idx := range accumulators {
-			if err := accumulators[idx].spec.appendRow(accumulators[idx].entries, row); err != nil {
+			if err := accumulators[idx].appendRowValues(row.Values); err != nil {
 				return columnRowSidecarAssets{}, true, err
 			}
 		}
@@ -72,9 +72,9 @@ func buildColumnRowSidecarAssetsFromSource(cfg ColumnStoreConfig, rows columnDec
 			assets.Int64Values = append(assets.Int64Values, asset)
 		}
 	}
+	entriesBySpec := sortedColumnAggregateMetadataEntriesBySpec(aggregateSpecs, accumulators, specAccumulatorIdx)
 	for idx, spec := range aggregateSpecs {
-		entries := sortedColumnAggregateMetadataEntries(accumulators[specAccumulatorIdx[idx]].entries)
-		assets.AggregateMetadata = append(assets.AggregateMetadata, spec.asset(cfg.SchemaHash, collection, namespace, generation, partID, appliedLSN, rows.Len(), entries))
+		assets.AggregateMetadata = append(assets.AggregateMetadata, spec.asset(cfg.SchemaHash, collection, namespace, generation, partID, appliedLSN, rows.Len(), entriesBySpec[idx]))
 	}
 	return assets, true, nil
 }
