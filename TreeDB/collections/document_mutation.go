@@ -348,7 +348,7 @@ func (c *Collection) MutateDocument(id []byte, mut DocumentMutation, opts Mutate
 			if !opts.Upsert {
 				return MutateResult{}, nil
 			}
-			return c.upsertMutatedDocument(id, format, mut, opts)
+			return c.upsertMutatedDocument(id, format, nil, mut, opts)
 		}
 		return c.mutateTemplateV1GeneralDocument(id, mut, opts)
 	}
@@ -370,7 +370,7 @@ func (c *Collection) MutateDocument(id []byte, mut DocumentMutation, opts Mutate
 			if !opts.Upsert {
 				return MutateResult{}, nil
 			}
-			return c.upsertMutatedDocument(id, format, mut, opts)
+			return c.upsertMutatedDocument(id, format, nil, mut, opts)
 		}
 		matched, modified, err := c.Update(id, func(current []byte) ([]byte, bool, error) {
 			return applyDocumentMutationBSON(current, mut)
@@ -388,7 +388,7 @@ func (c *Collection) MutateDocument(id []byte, mut DocumentMutation, opts Mutate
 		if !opts.Upsert {
 			return MutateResult{}, nil
 		}
-		return c.upsertMutatedDocument(id, format, mut, opts)
+		return c.upsertMutatedDocument(id, format, nil, mut, opts)
 	}
 
 	// Fast path 3: JSON raw byte-splice / structural patcher.
@@ -408,10 +408,10 @@ func (c *Collection) MutateDocument(id []byte, mut DocumentMutation, opts Mutate
 	if !opts.Upsert {
 		return MutateResult{}, nil
 	}
-	return c.upsertMutatedDocument(id, format, mut, opts)
+	return c.upsertMutatedDocument(id, format, nil, mut, opts)
 }
 
-func (c *Collection) upsertMutatedDocument(id []byte, format DocumentFormat, mut DocumentMutation, opts MutateOptions) (MutateResult, error) {
+func (c *Collection) upsertMutatedDocument(id []byte, format DocumentFormat, filter *DocumentFilter, mut DocumentMutation, opts MutateOptions) (MutateResult, error) {
 	doc, err := buildUpsertDocument(format, id, mut, opts)
 	if err != nil {
 		return MutateResult{}, err
@@ -427,7 +427,23 @@ func (c *Collection) upsertMutatedDocument(id []byte, format DocumentFormat, mut
 	if !errors.Is(err, ErrDocumentExists) {
 		return MutateResult{}, err
 	}
-	// Concurrent insert won the race: retry once as an update without upsert.
+	// If this upsert came from a filtered mutation, atomically recheck the filter
+	// against the existing document rather than modifying a non-matching doc.
+	if filter != nil && len(filter.Predicates) > 0 {
+		matched, modified, mErr := c.mutateIfFilterMatches(id, format, *filter, mut)
+		if mErr != nil {
+			return MutateResult{}, mErr
+		}
+		if !matched {
+			return MutateResult{}, ErrDocumentExists
+		}
+		res := MutateResult{MatchedCount: 1}
+		if modified {
+			res.ModifiedCount = 1
+		}
+		return res, nil
+	}
+	// Concurrent insert won the race on an unfiltered by-ID upsert: retry once as an update.
 	retryOpts := opts
 	retryOpts.Upsert = false
 	return c.MutateDocument(id, mut, retryOpts)
@@ -473,7 +489,7 @@ func (c *Collection) MutateByFilter(ctx context.Context, filter DocumentFilter, 
 	}
 	if len(candidateIDs) == 0 {
 		if opts.Upsert && len(opts.UpsertID) > 0 {
-			return c.upsertMutatedDocument(opts.UpsertID, normalizedDocumentFormat(c.currentMeta().Options.DocumentFormat), mut, MutateOptions{
+			return c.upsertMutatedDocument(opts.UpsertID, normalizedDocumentFormat(c.currentMeta().Options.DocumentFormat), &filter, mut, MutateOptions{
 				Upsert:             true,
 				UpsertIDValue:      opts.UpsertIDValue,
 				UpsertFilterFields: filter.Predicates,
@@ -507,7 +523,7 @@ func (c *Collection) MutateByFilter(ctx context.Context, filter DocumentFilter, 
 			}
 		}
 		if opts.Upsert && len(opts.UpsertID) > 0 {
-			return c.upsertMutatedDocument(opts.UpsertID, format, mut, MutateOptions{
+			return c.upsertMutatedDocument(opts.UpsertID, format, &filter, mut, MutateOptions{
 				Upsert:             true,
 				UpsertIDValue:      opts.UpsertIDValue,
 				UpsertFilterFields: filter.Predicates,
@@ -544,7 +560,7 @@ func (c *Collection) MutateByFilter(ctx context.Context, filter DocumentFilter, 
 				}
 			}
 			if total.matched == 0 && opts.Upsert && len(opts.UpsertID) > 0 {
-				return c.upsertMutatedDocument(opts.UpsertID, format, mut, MutateOptions{
+				return c.upsertMutatedDocument(opts.UpsertID, format, &filter, mut, MutateOptions{
 					Upsert:             true,
 					UpsertIDValue:      opts.UpsertIDValue,
 					UpsertFilterFields: filter.Predicates,
@@ -607,7 +623,7 @@ func (c *Collection) MutateByFilter(ctx context.Context, filter DocumentFilter, 
 		}
 	}
 	if total.matched == 0 && opts.Upsert && len(opts.UpsertID) > 0 {
-		return c.upsertMutatedDocument(opts.UpsertID, format, mut, MutateOptions{
+		return c.upsertMutatedDocument(opts.UpsertID, format, &filter, mut, MutateOptions{
 			Upsert:             true,
 			UpsertIDValue:      opts.UpsertIDValue,
 			UpsertFilterFields: filter.Predicates,

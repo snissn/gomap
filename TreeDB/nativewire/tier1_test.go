@@ -429,3 +429,81 @@ func TestNativeRetryWriteCacheEnforcesPerSessionBudget(t *testing.T) {
 		t.Fatalf("sid2 over stmt limit err=%v, want ErrResourceExhausted", err)
 	}
 }
+
+func TestNativeRetryWriteCachePartialFailureAndStaleInFlightIsolation(t *testing.T) {
+	// 1. Completing an older txn's reservation must NOT remove a newer txn's in-flight reservation.
+	var cache nativeRetryWriteCache
+	var sid [16]byte
+	copy(sid[:], "inflight-iso-001")
+	k1 := RetryWriteKey{SessionUUID: sid, TxnNumber: 1, StmtID: 0}
+	k2 := RetryWriteKey{SessionUUID: sid, TxnNumber: 2, StmtID: 0}
+
+	o1, _, _, res1, err1 := cache.Reserve(k1, iwire.CommandMutateDocuments, 0, nil)
+	if err1 != nil || o1 != retryOutcomeExecute || res1 == nil {
+		t.Fatalf("k1 Reserve=(%v, %v, %v)", o1, res1, err1)
+	}
+	o2, _, _, res2, err2 := cache.Reserve(k2, iwire.CommandMutateDocuments, 0, nil)
+	if err2 != nil || o2 != retryOutcomeExecute || res2 == nil {
+		t.Fatalf("k2 Reserve=(%v, %v, %v)", o2, res2, err2)
+	}
+	// Complete k1 while k2 is still in flight.
+	cache.Complete(res1, []byte("r1"), true, nil)
+
+	// A duplicate k2 request must wait on res2 (NOT get retryOutcomeExecute).
+	dupDone := make(chan []byte, 1)
+	go func() {
+		oDup, out, _, rDup, eDup := cache.Reserve(k2, iwire.CommandMutateDocuments, 0, nil)
+		if eDup != nil || oDup != retryOutcomeReplay || rDup != nil {
+			dupDone <- nil
+			return
+		}
+		dupDone <- out
+	}()
+	time.Sleep(10 * time.Millisecond)
+	cache.Complete(res2, []byte("r2"), true, nil)
+	if got := <-dupDone; string(got) != "r2" {
+		t.Fatalf("duplicate k2 got %q, want %q (stale k1 completion erased k2 in-flight)", string(got), "r2")
+	}
+
+	// 2. End-to-end: partial failure in a retry-keyed multi-batch update must NOT
+	// re-apply already-applied batches when retried with the same RetryWriteKey.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	client, _, _ := serveCollectionPipe(t)
+	if err := client.Hello(ctx); err != nil {
+		t.Fatalf("Hello: %v", err)
+	}
+	if _, err := client.CreateCollection(ctx, collections.CollectionMeta{
+		Name:    "partial_fail",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	if _, err := client.InsertBatch(ctx, "partial_fail", collections.DocumentFormatJSON,
+		[][]byte{[]byte("a"), []byte("b")},
+		[][]byte{[]byte(`{"_id":"a","n":0}`), []byte(`{"_id":"b","n":"not-a-number"}`)},
+		AckVisible,
+	); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+	ref := CollectionNameRef("partial_fail")
+	mut := collections.DocumentMutation{
+		Ops: []collections.FieldMutation{{Op: collections.FieldOpInc, Path: "n", Value: collections.FieldInt64(1)}},
+	}
+	var pfSID [16]byte
+	copy(pfSID[:], "partial-fail-001")
+	retryCtx := WithRetryWriteKey(ctx, pfSID, 1, 0)
+	if _, err := client.MutateByFilter(retryCtx, ref, collections.DocumentFilter{}, mut, collections.MutateByFilterOptions{Multi: true, BatchSize: 1}); err == nil {
+		t.Fatalf("expected error on second doc type mismatch")
+	}
+	if _, err := client.MutateByFilter(retryCtx, ref, collections.DocumentFilter{}, mut, collections.MutateByFilterOptions{Multi: true, BatchSize: 1}); err == nil {
+		t.Fatalf("expected replayed error on retry")
+	}
+	docs, present, err := client.GetMany(ctx, "partial_fail", [][]byte{[]byte("a")})
+	if err != nil || !present[0] {
+		t.Fatalf("GetMany a err=%v present=%v", err, present)
+	}
+	if m := decodeWireTestDocMap(t, collections.DocumentFormatJSON, docs[0]); m["n"] != float64(1) {
+		t.Fatalf("doc a incremented twice across partial-failure retry: n=%v want 1", m["n"])
+	}
+}

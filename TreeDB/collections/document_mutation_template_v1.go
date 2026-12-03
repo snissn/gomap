@@ -139,5 +139,5 @@ func (c *Collection) mutateTemplateV1GeneralDocument(id []byte, mut DocumentMuta
 	if !opts.Upsert {
 		return MutateResult{}, nil
 	}
-	return c.upsertMutatedDocument(id, DocumentFormatTemplateV1, mut, opts)
+	return c.upsertMutatedDocument(id, DocumentFormatTemplateV1, nil, mut, opts)
 }

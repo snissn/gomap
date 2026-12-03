@@ -84,7 +84,40 @@ func applyDocumentMutationJSON(current []byte, mut DocumentMutation) ([]byte, bo
 	return applyGeneralJSONMutation(current, mut)
 }
 
+func hasDuplicateMutationPaths(ops []FieldMutation) bool {
+	if len(ops) <= 8 {
+		for i := range ops {
+			if ops[i].Op == FieldOpSetOnInsert {
+				continue
+			}
+			for j := i + 1; j < len(ops); j++ {
+				if ops[j].Op == FieldOpSetOnInsert {
+					continue
+				}
+				if ops[i].Path == ops[j].Path {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	seen := make(map[string]struct{}, len(ops))
+	for i := range ops {
+		if ops[i].Op == FieldOpSetOnInsert {
+			continue
+		}
+		if _, dup := seen[ops[i].Path]; dup {
+			return true
+		}
+		seen[ops[i].Path] = struct{}{}
+	}
+	return false
+}
+
 func tryFastTopLevelJSONMutation(current []byte, mut DocumentMutation) ([]byte, bool, bool, error) {
+	if hasDuplicateMutationPaths(mut.Ops) {
+		return nil, false, false, nil
+	}
 	for i := range mut.Ops {
 		op := &mut.Ops[i]
 		if op.Op == FieldOpSetOnInsert {

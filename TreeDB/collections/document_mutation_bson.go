@@ -151,6 +151,9 @@ func applyDocumentMutationBSON(current []byte, mut DocumentMutation) ([]byte, bo
 }
 
 func tryFastTopLevelBSONMutation(current []byte, mut DocumentMutation) ([]byte, bool, bool, error) {
+	if hasDuplicateMutationPaths(mut.Ops) {
+		return nil, false, false, nil
+	}
 	for i := range mut.Ops {
 		op := &mut.Ops[i]
 		if op.Op == FieldOpSetOnInsert {
@@ -581,6 +584,21 @@ func compareBSONValueWithFieldValue(cur bsoncore.Value, target FieldValue) (int,
 				return 1, nil
 			}
 			return 0, nil
+		}
+		if cIsInt {
+			return compareFieldInt64Float64(ci, tf), nil
+		}
+		if tIsInt {
+			return -compareFieldInt64Float64(ti, cf), nil
+		}
+		if math.IsNaN(cf) {
+			if math.IsNaN(tf) {
+				return 0, nil
+			}
+			return -1, nil
+		}
+		if math.IsNaN(tf) {
+			return 1, nil
 		}
 		if cf < tf {
 			return -1, nil

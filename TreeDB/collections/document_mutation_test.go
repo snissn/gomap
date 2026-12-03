@@ -840,3 +840,92 @@ func TestDeleteAndMutateByFilterRecheckConcurrentChanges(t *testing.T) {
 		t.Fatalf("ScanDocumentsFunc: %v", err)
 	}
 }
+
+func TestCollidedFilteredUpsertDuplicatePathsAndInt64DoublePrecision(t *testing.T) {
+	ctx := context.Background()
+	mgr, cleanup := openTestCollectionManagerForTier1(t, true)
+	defer cleanup()
+
+	// 1. Collided filtered upsert must NOT modify an existing non-matching document.
+	for _, format := range []DocumentFormat{DocumentFormatJSON, DocumentFormatBSON} {
+		colName := "upsert_collide_" + string(format)
+		if _, err := mgr.CreateCollection(&CollectionMeta{
+			Name:    colName,
+			Options: CollectionOptions{DocumentFormat: format},
+		}); err != nil {
+			t.Fatalf("CreateCollection %s: %v", colName, err)
+		}
+		c, err := mgr.OpenCollection(colName)
+		if err != nil {
+			t.Fatalf("OpenCollection %s: %v", colName, err)
+		}
+		if _, err := c.Insert([]byte("x"), encodeTestDocForFormat(t, format, `{"_id":"x","version":2}`)); err != nil {
+			t.Fatalf("insert x: %v", err)
+		}
+		uid := FieldString("x")
+		_, err = c.MutateByFilter(ctx, DocumentFilter{
+			Predicates: []FieldPredicate{
+				{Field: "_id", Op: FilterOpEq, Value: FieldString("x")},
+				{Field: "version", Op: FilterOpEq, Value: FieldInt64(1)},
+			},
+		}, DocumentMutation{
+			Ops: []FieldMutation{{Op: FieldOpSet, Path: "version", Value: FieldInt64(99)}},
+		}, MutateByFilterOptions{
+			Upsert:        true,
+			UpsertID:      []byte("x"),
+			UpsertIDValue: &uid,
+		})
+		if !errors.Is(err, ErrDocumentExists) {
+			t.Fatalf("%s collided filtered upsert err=%v, want ErrDocumentExists", format, err)
+		}
+		rawX, _ := c.Get([]byte("x"))
+		if m := decodeTestDocToMap(t, c, format, rawX); m["version"] != float64(2) {
+			t.Fatalf("%s non-matching doc x was modified on collided upsert: %v", format, m)
+		}
+
+		// 2. Duplicate mutation paths on a missing field must apply sequentially (no duplicate keys).
+		if _, err := c.Insert([]byte("empty"), encodeTestDocForFormat(t, format, `{"_id":"empty"}`)); err != nil {
+			t.Fatalf("insert empty: %v", err)
+		}
+		if _, err := c.MutateDocument([]byte("empty"), DocumentMutation{
+			Ops: []FieldMutation{
+				{Op: FieldOpInc, Path: "a", Value: FieldInt64(1)},
+				{Op: FieldOpInc, Path: "a", Value: FieldInt64(2)},
+			},
+		}, MutateOptions{}); err != nil {
+			t.Fatalf("%s duplicate-path MutateDocument: %v", format, err)
+		}
+		rawEmpty, _ := c.Get([]byte("empty"))
+		if format == DocumentFormatJSON && strings.Count(string(rawEmpty), `"a":`) != 1 {
+			t.Fatalf("JSON duplicate keys written: %s", rawEmpty)
+		}
+		if m := decodeTestDocToMap(t, c, format, rawEmpty); m["a"] != float64(3) {
+			t.Fatalf("%s duplicate-path result=%v, want a=3", format, m)
+		}
+	}
+
+	// 3. BSON int64(9007199254740993) must NOT match FieldFloat64(9007199254740992).
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name:    "bson_prec",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatBSON},
+	}); err != nil {
+		t.Fatalf("CreateCollection bson_prec: %v", err)
+	}
+	bc, err := mgr.OpenCollection("bson_prec")
+	if err != nil {
+		t.Fatalf("OpenCollection bson_prec: %v", err)
+	}
+	rawBig, err := bson.Marshal(bson.D{{Key: "_id", Value: "big"}, {Key: "n", Value: int64(9007199254740993)}})
+	if err != nil {
+		t.Fatalf("bson.Marshal: %v", err)
+	}
+	if _, err := bc.Insert([]byte("big"), rawBig); err != nil {
+		t.Fatalf("insert big: %v", err)
+	}
+	cnt, err := bc.CountDocuments(ctx, DocumentFilter{
+		Predicates: []FieldPredicate{{Field: "n", Op: FilterOpEq, Value: FieldFloat64(9007199254740992)}},
+	}, CountOptions{})
+	if err != nil || cnt.Count != 0 {
+		t.Fatalf("int64(2^53+1) == float64(2^53) count=%+v err=%v, want 0", cnt, err)
+	}
+}
