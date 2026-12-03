@@ -163,13 +163,14 @@ type Server struct {
 }
 
 type serverCursor struct {
-	owner     uint64
-	records   []collections.DocumentRecord
-	pos       int
-	lastUsed  time.Time
-	bytes     int
-	truncated bool
-	readMeta  ReadMetadata
+	owner      uint64
+	collection string
+	records    []collections.DocumentRecord
+	pos        int
+	lastUsed   time.Time
+	bytes      int
+	truncated  bool
+	readMeta   ReadMetadata
 }
 
 type connState struct {

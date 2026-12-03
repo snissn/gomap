@@ -589,3 +589,43 @@ func TestNativeRetryWriteCachePinsInFlightSessionsDuringEviction(t *testing.T) {
 		t.Fatalf("EndSessions leaked order/sessions: order=%d sessions=%d", len(sh.order), len(sh.sessions))
 	}
 }
+
+func TestDropCollectionPreservesUnrelatedCursors(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	client, _, _ := serveCollectionPipe(t)
+	if err := client.Hello(ctx); err != nil {
+		t.Fatalf("Hello: %v", err)
+	}
+	for _, name := range []string{"keep", "drop"} {
+		if _, err := client.CreateCollection(ctx, collections.CollectionMeta{
+			Name:    name,
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection %s: %v", name, err)
+		}
+	}
+	if _, err := client.InsertBatch(ctx, "keep", collections.DocumentFormatJSON,
+		[][]byte{[]byte("k1"), []byte("k2")},
+		[][]byte{[]byte(`{"_id":"k1","v":1}`), []byte(`{"_id":"k2","v":2}`)},
+		AckVisible,
+	); err != nil {
+		t.Fatalf("InsertBatch keep: %v", err)
+	}
+
+	// Open a cursor on "keep" with batch size 1.
+	page1, err := client.OpenScan(ctx, "keep", CursorLimits{MaxItems: 1})
+	if err != nil || !page1.Cursor.HasMore || page1.Cursor.CursorID == 0 {
+		t.Fatalf("OpenScan keep=(%+v, %v), want HasMore cursor", page1, err)
+	}
+
+	// Dropping unrelated collection "drop" must NOT invalidate "keep"'s cursor.
+	if _, err := client.DropCollection(ctx, "drop"); err != nil {
+		t.Fatalf("DropCollection drop: %v", err)
+	}
+	page2, err := client.CursorNext(ctx, page1.Cursor.CursorID, CursorLimits{MaxItems: 1})
+	if err != nil || len(page2.Docs) != 1 {
+		t.Fatalf("CursorNext keep after dropping unrelated collection=(%+v, %v), want 1 document", page2, err)
+	}
+}

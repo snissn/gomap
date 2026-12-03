@@ -717,7 +717,7 @@ func (s *Server) handleOpenScan(state *connState, sections []iwire.Section, read
 	if err != nil {
 		return nil, err
 	}
-	_, collection, err := s.openCollectionRef(state, sections)
+	name, collection, err := s.openCollectionRef(state, sections)
 	if err != nil {
 		return nil, err
 	}
@@ -741,7 +741,7 @@ func (s *Server) handleOpenScan(state *connState, sections []iwire.Section, read
 		return responseForRecords(records[:end], CursorMeta{Items: end, Bytes: bytes}, true)
 	}
 	batch := append([]collections.DocumentRecord(nil), records[:end]...)
-	cursorID, err := s.storeCursor(state.id, records, end, truncated, readMeta)
+	cursorID, err := s.storeCursor(state.id, name, records, end, truncated, readMeta)
 	if err != nil {
 		return nil, err
 	}

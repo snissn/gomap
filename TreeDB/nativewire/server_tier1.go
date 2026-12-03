@@ -32,15 +32,31 @@ func (s *Server) invalidateDroppedCollections(state *connState, names ...string)
 	if state != nil {
 		state.evictCollections(names...)
 	}
-	// Close any open cursors so dropped collections do not leak retained scans.
-	s.cursorMu.Lock()
-	closed := len(s.cursors)
-	clear(s.cursors)
-	s.cursorMu.Unlock()
-	if closed > 0 {
-		s.cursorCount.Add(-int64(closed))
-		for i := 0; i < closed; i++ {
-			s.counters.inc("cursors.closed_total")
+	// Close only open cursors belonging to the dropped collections so unrelated
+	// queries continue uninterrupted.
+	if len(names) > 0 {
+		droppedSet := make(map[string]struct{}, len(names))
+		for _, name := range names {
+			droppedSet[name] = struct{}{}
+		}
+		closed := 0
+		s.cursorMu.Lock()
+		for id, cursor := range s.cursors {
+			if cursor == nil {
+				delete(s.cursors, id)
+				continue
+			}
+			if _, ok := droppedSet[cursor.collection]; ok {
+				delete(s.cursors, id)
+				closed++
+			}
+		}
+		s.cursorMu.Unlock()
+		if closed > 0 {
+			s.cursorCount.Add(-int64(closed))
+			for i := 0; i < closed; i++ {
+				s.counters.inc("cursors.closed_total")
+			}
 		}
 	}
 }

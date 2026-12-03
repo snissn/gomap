@@ -412,7 +412,7 @@ func intersectSingleFieldIndexPredicates(idx IndexDefinition, predicates []Field
 			}
 			continue
 		}
-		pRank, rankOK := fieldValueBSONRank(p.Value.Kind)
+		pRank, rankOK := fieldValueBSONRankOf(p.Value)
 		if !rankOK {
 			if requireAllOnField {
 				return IndexRangeBound{}, IndexRangeBound{}, false, false
@@ -465,8 +465,8 @@ func intersectSingleFieldIndexPredicates(idx IndexDefinition, predicates []Field
 		if !hasLower || !hasUpper {
 			return IndexRangeBound{}, IndexRangeBound{}, false, false
 		}
-		lr, lok := fieldValueBSONRank(lowerFV.Kind)
-		ur, uok := fieldValueBSONRank(upperFV.Kind)
+		lr, lok := fieldValueBSONRankOf(lowerFV)
+		ur, uok := fieldValueBSONRankOf(upperFV)
 		if !lok || !uok || lr != ur {
 			return IndexRangeBound{}, IndexRangeBound{}, false, false
 		}
@@ -755,5 +755,6 @@ func fieldValuesEqual(a, b FieldValue) bool {
 }
 
 func isNumericFieldValue(v FieldValue) bool {
-	return v.Kind == FieldValueInt32 || v.Kind == FieldValueInt64 || v.Kind == FieldValueFloat64
+	return v.Kind == FieldValueInt32 || v.Kind == FieldValueInt64 || v.Kind == FieldValueFloat64 ||
+		(v.Kind == FieldValueRawBSON && bsoncore.Type(v.BSONType) == bsoncore.TypeDecimal128)
 }

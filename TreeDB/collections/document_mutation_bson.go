@@ -496,7 +496,7 @@ func bsonScalarTypeRank(t bsoncore.Type) (int, bool) {
 	switch t {
 	case bsoncore.TypeNull:
 		return 1, true
-	case bsoncore.TypeInt32, bsoncore.TypeInt64, bsoncore.TypeDouble:
+	case bsoncore.TypeInt32, bsoncore.TypeInt64, bsoncore.TypeDouble, bsoncore.TypeDecimal128:
 		return 2, true
 	case bsoncore.TypeString:
 		return 3, true
@@ -534,6 +534,13 @@ func fieldValueBSONRank(k FieldValueKind) (int, bool) {
 	}
 }
 
+func fieldValueBSONRankOf(v FieldValue) (int, bool) {
+	if v.Kind == FieldValueRawBSON {
+		return bsonScalarTypeRank(bsoncore.Type(v.BSONType))
+	}
+	return fieldValueBSONRank(v.Kind)
+}
+
 var errIncompatibleBSONBracket = errors.New("collections: incompatible BSON comparison bracket")
 
 func compareBSONValueWithFieldValue(cur bsoncore.Value, target FieldValue) (int, error) {
@@ -545,7 +552,7 @@ func compareBSONValueWithFieldValueMode(cur bsoncore.Value, target FieldValue, t
 	if !cok {
 		return 0, fmt.Errorf("collections: unsupported BSON scalar comparison type %s", cur.Type)
 	}
-	tr, tok := fieldValueBSONRank(target.Kind)
+	tr, tok := fieldValueBSONRankOf(target)
 	if !tok {
 		return 0, fmt.Errorf("collections: unsupported target comparison kind %d", target.Kind)
 	}
@@ -562,6 +569,23 @@ func compareBSONValueWithFieldValueMode(cur bsoncore.Value, target FieldValue, t
 	case 1:
 		return 0, nil
 	case 2:
+		if cur.Type == bsoncore.TypeDecimal128 || (target.Kind == FieldValueRawBSON && bsoncore.Type(target.BSONType) == bsoncore.TypeDecimal128) {
+			tTyp, tData, ok := encodeFieldValueToBSONRawValue(target)
+			if !ok {
+				return 0, fmt.Errorf("collections: unsupported numeric target kind %d for Decimal128 comparison", target.Kind)
+			}
+			var curBuf [32]byte
+			kCur, err := appendCanonicalBSONIndexNumberV2(curBuf[:0], bson.RawValue{Type: bson.Type(cur.Type), Value: cur.Data})
+			if err != nil {
+				return 0, err
+			}
+			var tgtBuf [32]byte
+			kTgt, err := appendCanonicalBSONIndexNumberV2(tgtBuf[:0], bson.RawValue{Type: bson.Type(tTyp), Value: tData})
+			if err != nil {
+				return 0, err
+			}
+			return bytes.Compare(kCur, kTgt), nil
+		}
 		var ci int64
 		var cf float64
 		var cIsInt bool
@@ -1377,8 +1401,8 @@ func compareFieldInt64Float64(i int64, f float64) int {
 }
 
 func compareFieldValues(a, b FieldValue) int {
-	ra, aok := fieldValueBSONRank(a.Kind)
-	rb, bok := fieldValueBSONRank(b.Kind)
+	ra, aok := fieldValueBSONRankOf(a)
+	rb, bok := fieldValueBSONRankOf(b)
 	if !aok && !bok {
 		return 0
 	}
@@ -1398,6 +1422,18 @@ func compareFieldValues(a, b FieldValue) int {
 	case 1:
 		return 0
 	case 2:
+		if a.Kind == FieldValueRawBSON || b.Kind == FieldValueRawBSON {
+			aTyp, aData, aEncOK := encodeFieldValueToBSONRawValue(a)
+			bTyp, bData, bEncOK := encodeFieldValueToBSONRawValue(b)
+			if aEncOK && bEncOK {
+				var aBuf, bBuf [32]byte
+				kA, errA := appendCanonicalBSONIndexNumberV2(aBuf[:0], bson.RawValue{Type: bson.Type(aTyp), Value: aData})
+				kB, errB := appendCanonicalBSONIndexNumberV2(bBuf[:0], bson.RawValue{Type: bson.Type(bTyp), Value: bData})
+				if errA == nil && errB == nil {
+					return bytes.Compare(kA, kB)
+				}
+			}
+		}
 		aInt := a.Kind == FieldValueInt32 || a.Kind == FieldValueInt64
 		bInt := b.Kind == FieldValueInt32 || b.Kind == FieldValueInt64
 		if aInt && bInt {

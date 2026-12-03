@@ -1085,4 +1085,23 @@ func TestCollidedFilteredUpsertDuplicatePathsAndInt64DoublePrecision(t *testing.
 	if m := decodeTestDocToMap(t, dc, DocumentFormatBSON, descRem.Document); m["_id"] != "d1" {
 		t.Fatalf("FindAndModify ascending remove selected=%v, want d1", m)
 	}
+
+	// 10. BSON Decimal128 numeric filter comparisons must match IndexValueBSONOrderedV2.
+	dec5, err := bson.ParseDecimal128("5")
+	if err != nil {
+		t.Fatalf("ParseDecimal128: %v", err)
+	}
+	rawDec, err := bson.Marshal(bson.D{{Key: "_id", Value: "dec5"}, {Key: "a", Value: dec5}})
+	if err != nil {
+		t.Fatalf("bson.Marshal dec5: %v", err)
+	}
+	if _, err := bc.Insert([]byte("dec5"), rawDec); err != nil {
+		t.Fatalf("insert dec5: %v", err)
+	}
+	decCnt, err := bc.CountDocuments(ctx, DocumentFilter{
+		Predicates: []FieldPredicate{{Field: "a", Op: FilterOpEq, Value: FieldInt64(5)}},
+	}, CountOptions{})
+	if err != nil || decCnt.Count != 1 {
+		t.Fatalf("BSON Decimal128(5) == FieldInt64(5) count=%+v err=%v, want 1", decCnt, err)
+	}
 }
