@@ -322,6 +322,9 @@ func compileUpdateOps(assignments []Assignment, params []ParamValue) ([]compiled
 				}
 				switch dv.Kind {
 				case query.KindInt64:
+					if bin.Op == query.OpSub && dv.I64 == math.MinInt64 {
+						return nil, fmt.Errorf("integer overflow negating subtraction delta for field %q", a.Column)
+					}
 					ops = append(ops, compiledUpdateOp{
 						Path:     a.Column,
 						Kind:     updateOpInc,

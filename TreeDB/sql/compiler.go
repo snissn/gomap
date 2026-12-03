@@ -122,9 +122,11 @@ type selectCompiler struct {
 	joinTable    string
 	joinAlias    string
 
-	textSearch   *query.TextSearchSpec
-	vectorSearch *query.VectorSearchSpec
-	vectorMetric string
+	textSearch            *query.TextSearchSpec
+	vectorSearch          *query.VectorSearchSpec
+	vectorMetric          string
+	vectorDistanceExposed bool
+	inBareOrderBy         bool
 
 	hasAgg   bool
 	aggs     []query.AggSpec
@@ -421,7 +423,11 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 		}
 		if qe == nil {
 			var err error
+			if fn, isFn := ob.Expr.(*FuncExpr); isFn && fn.Name == "VECTOR_DISTANCE" {
+				c.inBareOrderBy = true
+			}
 			qe, err = c.lowerExprWithGroup(ob.Expr, c.hasAgg, groupKeyNames)
+			c.inBareOrderBy = false
 			if err != nil {
 				return plan, err
 			}
@@ -450,8 +456,17 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 	}
 	plan.PostProject = postProject
 
+	// Reject aggregates combined with TopK-ranked search so GROUP BY / COUNT / SUM
+	// never silently compute partial results over truncated search matches.
+	if c.hasAgg && (c.textSearch != nil || c.vectorSearch != nil) {
+		return plan, fmt.Errorf("%w: aggregates/GROUP BY cannot be combined with ranked search (MATCH/VECTOR_DISTANCE)", ErrUnsupportedSQL)
+	}
+
 	// Attach TextSearch / VectorSearch / HybridSearch.
 	if c.textSearch != nil && c.vectorSearch != nil {
+		if c.vectorDistanceExposed {
+			return plan, fmt.Errorf("%w: projecting or filtering by VECTOR_DISTANCE() in a hybrid MATCH + VECTOR_DISTANCE query is not supported (use ORDER BY VECTOR_DISTANCE(...) for hybrid RRF ranking)", ErrUnsupportedSQL)
+		}
 		topK := plan.Offset + plan.Limit
 		if topK <= 0 {
 			topK = 10
@@ -661,6 +676,9 @@ func (c *selectCompiler) registerVectorSearch(fn *FuncExpr) (*query.Expr, error)
 		}
 	}
 	metric := reqMetric.String()
+	if !c.inBareOrderBy {
+		c.vectorDistanceExposed = true
+	}
 	if c.vectorSearch != nil {
 		if c.vectorSearch.IndexName != idxDef.Name || c.vectorMetric != metric || !float32SlicesEqual(c.vectorSearch.Query, vec) {
 			return nil, fmt.Errorf("%w: conflicting VECTOR_DISTANCE calls are not supported in a single query", ErrUnsupportedSQL)

@@ -568,8 +568,8 @@ func TestSQLHybridAI(t *testing.T) {
 		t.Fatalf("expected [p1 p2] for filtered cosine vector search, got %v", vecIDs)
 	}
 
-	// 5c. Hybrid RRF combining MATCH + VECTOR_DISTANCE.
-	if err := db.QueryRow(`EXPLAIN SELECT _id, VECTOR_DISTANCE(embedding, ?) AS dist FROM products WHERE MATCH(desc, ?) LIMIT 3`, qVec, "embedded database").Scan(&route, &idxs, &preds, &notes); err != nil {
+	// 5c. Hybrid RRF combining MATCH + ORDER BY VECTOR_DISTANCE.
+	if err := db.QueryRow(`EXPLAIN SELECT _id FROM products WHERE MATCH(desc, ?) ORDER BY VECTOR_DISTANCE(embedding, ?) LIMIT 3`, "embedded database", qVec).Scan(&route, &idxs, &preds, &notes); err != nil {
 		t.Fatalf("EXPLAIN hybrid: %v", err)
 	}
 	if route != string(query.RouteHybridRRF) {
@@ -1733,6 +1733,76 @@ func TestSQLReviewFixesRound5(t *testing.T) {
 		}
 		if _, err := db.Query(`SELECT _id FROM t ORDER BY 99 DESC`); !errors.Is(err, tdbsql.ErrSyntax) {
 			t.Fatalf("expected ErrSyntax for out-of-range ORDER BY ordinal, got %v", err)
+		}
+	})
+}
+
+func TestSQLReviewFixesRound6(t *testing.T) {
+	t.Run("RejectMinInt64SubtractionOverflow", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "t"}); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		db := tdbsql.OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+
+		if _, err := db.Exec(`INSERT INTO t (_id, x) VALUES ('a', 1)`); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+		if _, err := db.Exec(`UPDATE t SET x = x - ? WHERE _id = 'a'`, int64(math.MinInt64)); err == nil {
+			t.Fatalf("expected integer overflow error for x - math.MinInt64")
+		}
+		var x int64
+		if err := db.QueryRow(`SELECT x FROM t WHERE _id = 'a'`).Scan(&x); err != nil {
+			t.Fatalf("select: %v", err)
+		}
+		if x != 1 {
+			t.Fatalf("expected x to remain 1, got %d", x)
+		}
+	})
+
+	t.Run("RejectAggregateWithRankedSearch", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "docs",
+			TextIndexes: []collections.TextIndexDefinition{
+				{Name: "txt_body", Fields: []collections.TextIndexField{{Field: "body", Weight: 1.0}}},
+			},
+		}); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		db := tdbsql.OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+
+		_, err := db.Query(`SELECT COUNT(*) FROM docs WHERE MATCH(body, 'hello')`)
+		if !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+			t.Fatalf("expected ErrUnsupportedSQL for aggregate with MATCH, got %v", err)
+		}
+	})
+
+	t.Run("RejectVectorDistanceProjectionInHybridQuery", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "docs",
+			TextIndexes: []collections.TextIndexDefinition{
+				{Name: "txt_body", Fields: []collections.TextIndexField{{Field: "body", Weight: 1.0}}},
+			},
+			VectorIndexes: []collections.VectorIndexDefinition{
+				{Name: "vec_emb", Field: "emb", Dimensions: 2, Metric: collections.VectorMetricCosine},
+			},
+		}); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		db := tdbsql.OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+
+		qVec := []float32{1, 0}
+		_, err := db.Query(`SELECT _id, VECTOR_DISTANCE(emb, ?) FROM docs WHERE MATCH(body, 'hello') LIMIT 5`, qVec)
+		if !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+			t.Fatalf("expected ErrUnsupportedSQL for VECTOR_DISTANCE projection in hybrid query, got %v", err)
 		}
 	})
 }
