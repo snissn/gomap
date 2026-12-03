@@ -103,13 +103,10 @@ func (c *Collection) FindAndModify(ctx context.Context, req FindAndModifyRequest
 		return c.findAndModifyByTop1Scan(ctx, format, req, maxScan)
 	}
 
-	// Unsorted path: select candidates via index or scan, then atomically apply
-	// to the first matching candidate.
-	candidateIDs, truncated, err := c.selectCandidateIDsWithTruncation(ctx, req.Filter, maxScan, true)
-	if err != nil {
-		return FindAndModifyResult{}, err
-	}
+	// Unsorted path: select candidates via index or scan with continued
+	// selection on concurrent drift, then atomically apply to the first match.
 	var mat *StoredDocumentJSONMaterializer
+	var err error
 	if format == DocumentFormatTemplateV1 {
 		mat, err = c.NewStoredDocumentJSONMaterializer()
 		if err != nil {
@@ -118,20 +115,20 @@ func (c *Collection) FindAndModify(ctx context.Context, req FindAndModifyRequest
 		defer func() { _ = mat.Close() }()
 	}
 	var jsonScratch []byte
-	for _, id := range candidateIDs {
-		if err := ctx.Err(); err != nil {
-			return FindAndModifyResult{}, err
-		}
+	var famRes FindAndModifyResult
+	applied, err := c.applyFirstMatchingCandidate(ctx, req.Filter, maxScan, "findAndModify", func(id []byte) (bool, error) {
 		res, matched, err := c.tryApplyFindAndModifyToID(id, format, req, mat, &jsonScratch)
-		if err != nil {
-			return FindAndModifyResult{}, err
+		if err != nil || !matched {
+			return false, err
 		}
-		if matched {
-			return res, nil
-		}
+		famRes = res
+		return true, nil
+	})
+	if err != nil {
+		return FindAndModifyResult{}, err
 	}
-	if truncated && maxScan > 0 {
-		return FindAndModifyResult{}, fmt.Errorf("collections: findAndModify exceeded max scan limit %d", maxScan)
+	if applied {
+		return famRes, nil
 	}
 	if req.Upsert {
 		return c.findAndModifyUpsert(format, req, mat, &jsonScratch)

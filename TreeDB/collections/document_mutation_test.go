@@ -1925,3 +1925,175 @@ func TestEmptyArrayMutationsPreserveNonNilArrayAllFormats(t *testing.T) {
 		})
 	}
 }
+
+func TestSingleDocumentCandidateRecheckDriftContinuesScanAllFormats(t *testing.T) {
+	ctx := context.Background()
+	filter := DocumentFilter{
+		Predicates: []FieldPredicate{{Field: "status", Op: FilterOpEq, Value: FieldString("ready")}},
+	}
+	for _, format := range []DocumentFormat{DocumentFormatJSON, DocumentFormatTemplateV1, DocumentFormatBSON} {
+		for _, indexed := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s_indexed_%t", format, indexed), func(t *testing.T) {
+				setup := func(t *testing.T) (*Collection, func()) {
+					t.Helper()
+					mgr, cleanup := openTestCollectionManagerForTier1(t, false)
+					var idxs []IndexDefinition
+					if indexed {
+						idxs = []IndexDefinition{{Name: "idx_status", Field: "status", ValueType: IndexValueString}}
+					}
+					if _, err := mgr.CreateCollection(&CollectionMeta{
+						Name:    "drift",
+						Options: CollectionOptions{DocumentFormat: format},
+						Indexes: idxs,
+					}); err != nil {
+						cleanup()
+						t.Fatalf("CreateCollection: %v", err)
+					}
+					c, err := mgr.OpenCollection("drift")
+					if err != nil {
+						cleanup()
+						t.Fatalf("OpenCollection: %v", err)
+					}
+					for _, id := range []string{"1", "2"} {
+						raw := encodeTestDocForFormat(t, format, fmt.Sprintf(`{"_id":%q,"status":"ready"}`, id))
+						if _, err := c.Insert([]byte(id), raw); err != nil {
+							cleanup()
+							t.Fatalf("Insert %s: %v", id, err)
+						}
+					}
+					return c, cleanup
+				}
+
+				// 1. Unchanged first document succeeds immediately with MaxScanDocuments=1.
+				t.Run("unchanged_first_doc", func(t *testing.T) {
+					c, cleanup := setup(t)
+					defer cleanup()
+
+					mRes, err := c.MutateByFilter(ctx, filter, DocumentMutation{
+						Ops: []FieldMutation{{Op: FieldOpSet, Path: "picked", Value: FieldBool(true)}},
+					}, MutateByFilterOptions{Multi: false, MaxScanDocuments: 1})
+					if err != nil || mRes.MatchedCount != 1 || mRes.ModifiedCount != 1 {
+						t.Fatalf("MutateByFilter unchanged=(%+v, %v), want matched=1 modified=1", mRes, err)
+					}
+					famRes, err := c.FindAndModify(ctx, FindAndModifyRequest{
+						Filter:           filter,
+						Mutation:         &DocumentMutation{Ops: []FieldMutation{{Op: FieldOpSet, Path: "fam", Value: FieldBool(true)}}},
+						ReturnNew:        true,
+						MaxScanDocuments: 1,
+					})
+					if err != nil || !famRes.Found {
+						t.Fatalf("FindAndModify unchanged=(%+v, %v), want found=true", famRes, err)
+					}
+					delN, err := c.DeleteByFilter(ctx, filter, DeleteByFilterOptions{Multi: false, MaxScanDocuments: 1})
+					if err != nil || delN != 1 {
+						t.Fatalf("DeleteByFilter unchanged=(%d, %v), want 1", delN, err)
+					}
+				})
+
+				// 2. Concurrent drift on first candidate continues to second match without spurious upsert.
+				t.Run("drift_continues_to_second_match", func(t *testing.T) {
+					c, cleanup := setup(t)
+					defer cleanup()
+
+					installDriftHook := func(c *Collection) {
+						fired := false
+						var fn func([]byte)
+						fn = func(id []byte) {
+							if !fired && string(id) == "1" {
+								fired = true
+								_, _ = c.MutateDocument([]byte("1"), DocumentMutation{
+									Ops: []FieldMutation{{Op: FieldOpSet, Path: "status", Value: FieldString("taken")}},
+								}, MutateOptions{})
+							}
+						}
+						c.testBeforeSingleCandidateRecheckHook.Store(&fn)
+					}
+
+					// 2a. MutateByFilter(!Multi, Upsert=true) must update doc "2" and NOT upsert "3".
+					installDriftHook(c)
+					mRes, err := c.MutateByFilter(ctx, filter, DocumentMutation{
+						Ops: []FieldMutation{{Op: FieldOpSet, Path: "winner", Value: FieldString("mutate")}},
+					}, MutateByFilterOptions{Multi: false, Upsert: true, UpsertID: []byte("3"), MaxScanDocuments: 2})
+					c.testBeforeSingleCandidateRecheckHook.Store(nil)
+					if err != nil || mRes.MatchedCount != 1 || mRes.ModifiedCount != 1 || len(mRes.UpsertedID) != 0 {
+						t.Fatalf("MutateByFilter drift=(%+v, %v), want matched=1 modified=1 no upsert", mRes, err)
+					}
+					if raw3, _ := c.Get([]byte("3")); raw3 != nil {
+						t.Fatalf("MutateByFilter drift inserted spurious upsert doc 3")
+					}
+					raw2, err := c.Get([]byte("2"))
+					if err != nil || raw2 == nil {
+						t.Fatalf("Get 2: %v", err)
+					}
+					if m := decodeTestDocToMap(t, c, format, raw2); m["winner"] != "mutate" {
+						t.Fatalf("doc 2 winner=%v want mutate", m["winner"])
+					}
+
+					// 2b. FindAndModify(Upsert=true) must update doc "2" and NOT upsert "3".
+					_, _ = c.MutateDocument([]byte("1"), DocumentMutation{
+						Ops: []FieldMutation{{Op: FieldOpSet, Path: "status", Value: FieldString("ready")}},
+					}, MutateOptions{})
+					installDriftHook(c)
+					famRes, err := c.FindAndModify(ctx, FindAndModifyRequest{
+						Filter:           filter,
+						Mutation:         &DocumentMutation{Ops: []FieldMutation{{Op: FieldOpSet, Path: "winner", Value: FieldString("fam")}}},
+						ReturnNew:        true,
+						Upsert:           true,
+						UpsertID:         []byte("3"),
+						MaxScanDocuments: 2,
+					})
+					c.testBeforeSingleCandidateRecheckHook.Store(nil)
+					if err != nil || !famRes.Found || famRes.Upserted {
+						t.Fatalf("FindAndModify drift=(%+v, %v), want found=true upserted=false", famRes, err)
+					}
+					if raw3, _ := c.Get([]byte("3")); raw3 != nil {
+						t.Fatalf("FindAndModify drift inserted spurious upsert doc 3")
+					}
+					raw2, _ = c.Get([]byte("2"))
+					if m := decodeTestDocToMap(t, c, format, raw2); m["winner"] != "fam" {
+						t.Fatalf("doc 2 winner=%v want fam", m["winner"])
+					}
+
+					// 2c. DeleteByFilter(!Multi) must skip drifted doc "1" and delete doc "2".
+					_, _ = c.MutateDocument([]byte("1"), DocumentMutation{
+						Ops: []FieldMutation{{Op: FieldOpSet, Path: "status", Value: FieldString("ready")}},
+					}, MutateOptions{})
+					installDriftHook(c)
+					delN, err := c.DeleteByFilter(ctx, filter, DeleteByFilterOptions{Multi: false, MaxScanDocuments: 2})
+					c.testBeforeSingleCandidateRecheckHook.Store(nil)
+					if err != nil || delN != 1 {
+						t.Fatalf("DeleteByFilter drift=(%d, %v), want 1", delN, err)
+					}
+					if raw2, _ := c.Get([]byte("2")); raw2 != nil {
+						t.Fatalf("DeleteByFilter drift failed to delete doc 2")
+					}
+				})
+
+				// 3. MaxScanDocuments=1 is enforced during continued selection after drift.
+				t.Run("max_scan_enforced_after_drift", func(t *testing.T) {
+					c, cleanup := setup(t)
+					defer cleanup()
+
+					fired := false
+					var fn func([]byte)
+					fn = func(id []byte) {
+						if !fired && string(id) == "1" {
+							fired = true
+							_, _ = c.MutateDocument([]byte("1"), DocumentMutation{
+								Ops: []FieldMutation{{Op: FieldOpSet, Path: "status", Value: FieldString("taken")}},
+							}, MutateOptions{})
+						}
+					}
+					c.testBeforeSingleCandidateRecheckHook.Store(&fn)
+					_, err := c.MutateByFilter(ctx, filter, DocumentMutation{
+						Ops: []FieldMutation{{Op: FieldOpSet, Path: "winner", Value: FieldString("nope")}},
+					}, MutateByFilterOptions{Multi: false, MaxScanDocuments: 1})
+					c.testBeforeSingleCandidateRecheckHook.Store(nil)
+					if err == nil || !strings.Contains(err.Error(), "max scan limit") {
+						t.Fatalf("MutateByFilter drift over MaxScanDocuments=1 err=%v, want max scan limit error", err)
+					}
+				})
+			})
+		}
+	}
+}
