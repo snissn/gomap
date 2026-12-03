@@ -444,6 +444,15 @@ func (c *Collection) SearchVectorIndexFiltered(ctx context.Context, opts VectorI
 		return VectorIndexSearchResponse{}, err
 	}
 
+	var beforeDocTok CollectionStateToken
+	if opts.IncludeDocuments && len(allowSet.IDs) > 0 {
+		var tokErr error
+		beforeDocTok, tokErr = c.CaptureStateToken()
+		if tokErr != nil {
+			return VectorIndexSearchResponse{IndexName: opts.IndexName}, tokErr
+		}
+	}
+
 	onlineSnap, status, onlineErr := c.onlineVectorSnapshot(opts.IndexName)
 	if onlineErr != nil {
 		return VectorIndexSearchResponse{
@@ -571,12 +580,31 @@ func (c *Collection) SearchVectorIndexFiltered(ctx context.Context, opts VectorI
 			if !packOK || pack == nil {
 				return resp, ErrVectorIndexSearchUnavailable
 			}
-			if onlineSnap == nil || openedGen == onlineSnap.baseGraphGeneration {
+			stateAligned := true
+			if opts.IncludeDocuments {
+				afterDocTok, tokErr := c.CaptureStateToken()
+				if tokErr != nil {
+					_ = pack.Close()
+					return resp, tokErr
+				}
+				stateAligned = beforeDocTok.Available() && afterDocTok.Available() && beforeDocTok == afterDocTok
+			}
+			if (onlineSnap == nil || openedGen == onlineSnap.baseGraphGeneration) && stateAligned {
 				break
 			}
 			_ = pack.Close()
 			pack = nil
 			closeReadView()
+			if attempt == 2 {
+				return resp, ErrVectorIndexSnapshotMismatch
+			}
+			if opts.IncludeDocuments {
+				var tokErr error
+				beforeDocTok, tokErr = c.CaptureStateToken()
+				if tokErr != nil {
+					return resp, tokErr
+				}
+			}
 			refreshed, refreshedStatus, rErr := c.onlineVectorSnapshot(opts.IndexName)
 			if rErr != nil {
 				return VectorIndexSearchResponse{
@@ -617,10 +645,51 @@ func (c *Collection) SearchVectorIndexFiltered(ctx context.Context, opts VectorI
 			defer func() { _ = pack.Close() }()
 		}
 	} else if opts.IncludeDocuments && len(allowSet.IDs) > 0 {
-		var rvErr error
-		readView, rvErr = c.OpenCollectionReadView()
-		if rvErr != nil {
-			return resp, rvErr
+		for attempt := 0; attempt < 3; attempt++ {
+			var rvErr error
+			readView, rvErr = c.OpenCollectionReadView()
+			if rvErr != nil {
+				return resp, rvErr
+			}
+			afterDocTok, tokErr := c.CaptureStateToken()
+			if tokErr != nil {
+				return resp, tokErr
+			}
+			if beforeDocTok.Available() && afterDocTok.Available() && beforeDocTok == afterDocTok {
+				break
+			}
+			closeReadView()
+			if attempt == 2 {
+				return resp, ErrVectorIndexSnapshotMismatch
+			}
+			beforeDocTok, tokErr = c.CaptureStateToken()
+			if tokErr != nil {
+				return resp, tokErr
+			}
+			refreshed, refreshedStatus, rErr := c.onlineVectorSnapshot(opts.IndexName)
+			if rErr != nil {
+				return VectorIndexSearchResponse{
+					IndexName: opts.IndexName,
+					Strategy:  refreshedStatus.Strategy,
+					Status:    refreshedStatus,
+				}, rErr
+			}
+			if refreshed != nil && refreshed.overflowed {
+				return VectorIndexSearchResponse{
+					IndexName: opts.IndexName,
+					Strategy:  refreshedStatus.Strategy,
+					Status:    refreshedStatus,
+				}, ErrVectorIndexSearchUnavailable
+			}
+			onlineSnap = refreshed
+			status = refreshedStatus
+			if onlineSnap != nil {
+				def = onlineSnap.def
+				hasBaseGraph = onlineSnap.baseGraphGeneration != 0 && onlineSnap.baseRowCount > 0
+			}
+			if hasBaseGraph {
+				return resp, ErrVectorIndexSnapshotMismatch
+			}
 		}
 	}
 

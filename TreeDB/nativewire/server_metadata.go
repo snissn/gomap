@@ -351,6 +351,9 @@ func (s *Server) handleCreateTextIndex(state *connState, sections []iwire.Sectio
 	before, beforeOK := s.catalogMetadataFingerprint()
 	meta, _, err := collection.CreateTextIndex(def)
 	if err != nil {
+		if s.bumpCatalogVersionIfCatalogMetadataChanged(before, beforeOK) && s.documentService != nil {
+			_ = s.documentService.InvalidatePreparedSearchCache(name)
+		}
 		return nil, metadataWrap(err)
 	}
 	s.bumpCatalogVersionIfCatalogMetadataChanged(before, beforeOK)
@@ -398,6 +401,9 @@ func (s *Server) handleDropTextIndex(state *connState, sections []iwire.Section)
 	before, beforeOK := s.catalogMetadataFingerprint()
 	meta, err := collection.DropTextIndex(indexName)
 	if err != nil {
+		if s.bumpCatalogVersionIfCatalogMetadataChanged(before, beforeOK) && s.documentService != nil {
+			_ = s.documentService.InvalidatePreparedSearchCache(name)
+		}
 		return nil, metadataWrap(err)
 	}
 	s.bumpCatalogVersionIfCatalogMetadataChanged(before, beforeOK)

@@ -215,3 +215,46 @@ func TestNativeWireCreateIndexRejectsInvalidPartialFilter(t *testing.T) {
 		t.Fatalf("expected Client.CreateIndex to reject math.NaN() in PartialFilter")
 	}
 }
+
+func TestNativeWireCompoundIndexRoundTrip(t *testing.T) {
+	client, _, _ := serveCollectionPipe(t)
+
+	ctx := context.Background()
+	if err := client.Hello(ctx); err != nil {
+		t.Fatalf("Hello: %v", err)
+	}
+	if _, err := client.CreateCollection(ctx, collections.CollectionMeta{
+		Name: "compound_docs",
+		Options: collections.CollectionOptions{
+			DocumentFormat: collections.DocumentFormatBSON,
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+
+	def := collections.IndexDefinition{
+		Name:      "idx_tenant_email_unique",
+		ValueType: collections.IndexValueBSONOrderedV2,
+		Unique:    true,
+		Components: []collections.IndexComponent{
+			{Field: "tenant", Direction: collections.IndexDirectionAscending},
+			{Field: "email", Direction: collections.IndexDirectionDescending},
+		},
+	}
+	meta, err := client.CreateIndex(ctx, "compound_docs", def)
+	if err != nil {
+		t.Fatalf("CreateIndex compound: %v", err)
+	}
+	if len(meta.Indexes) != 1 || len(meta.Indexes[0].Components) != 2 {
+		t.Fatalf("CreateIndex response dropped compound components: %+v", meta.Indexes)
+	}
+	listed, err := client.ListIndexes(ctx, "compound_docs")
+	if err != nil {
+		t.Fatalf("ListIndexes: %v", err)
+	}
+	if len(listed) != 1 || !listed[0].Unique || len(listed[0].Components) != 2 ||
+		listed[0].Components[0].Field != "tenant" || listed[0].Components[0].Direction != collections.IndexDirectionAscending ||
+		listed[0].Components[1].Field != "email" || listed[0].Components[1].Direction != collections.IndexDirectionDescending {
+		t.Fatalf("ListIndexes compound round-trip mismatch: %+v", listed)
+	}
+}

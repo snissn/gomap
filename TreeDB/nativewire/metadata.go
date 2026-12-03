@@ -298,7 +298,7 @@ func decodeCollectionMetaForPurpose(src []byte, create bool) (collections.Collec
 }
 
 func indexDefinitionHasExtendedOptions(def collections.IndexDefinition) bool {
-	return def.Sparse || def.ExpireAfterSeconds != nil || def.PartialFilter != nil
+	return def.Sparse || def.ExpireAfterSeconds != nil || def.PartialFilter != nil || len(def.Components) > 0
 }
 
 func encodeIndexDefinition(def collections.IndexDefinition) ([]byte, error) {
@@ -338,6 +338,11 @@ func appendIndexDefinition(dst []byte, def collections.IndexDefinition, withVers
 			}
 		}
 		dst = appendString(dst, string(pfBytes))
+		dst = binary.AppendUvarint(dst, uint64(len(def.Components)))
+		for _, comp := range def.Components {
+			dst = appendString(dst, comp.Field)
+			dst = binary.AppendVarint(dst, int64(comp.Direction))
+		}
 	}
 	return dst, nil
 }
@@ -433,6 +438,31 @@ func decodeIndexDefinitionAt(src []byte, off int, withVersion bool) (collections
 				return collections.IndexDefinition{}, 0, protocolError(iwire.ErrMalformedFrame, "index_definition partial_filter: %v", err)
 			}
 			def.PartialFilter = &pf
+		}
+		if off < len(src) {
+			compCount, n, err := readUvarint(src[off:])
+			if err != nil {
+				return collections.IndexDefinition{}, 0, err
+			}
+			off += n
+			if compCount > 0 {
+				comps := make([]collections.IndexComponent, 0, compCount)
+				for i := uint64(0); i < compCount; i++ {
+					compField, err := readString(src, &off)
+					if err != nil {
+						return collections.IndexDefinition{}, 0, err
+					}
+					compDir, err := readVarint(src, &off)
+					if err != nil {
+						return collections.IndexDefinition{}, 0, err
+					}
+					comps = append(comps, collections.IndexComponent{
+						Field:     compField,
+						Direction: collections.IndexDirection(compDir),
+					})
+				}
+				def.Components = comps
+			}
 		}
 	}
 	return def, off, nil
@@ -862,6 +892,8 @@ func encodeIndexValueType(valueType collections.IndexValueType) uint64 {
 		return 3
 	case collections.IndexValueDouble:
 		return 4
+	case collections.IndexValueBSONOrderedV2:
+		return 5
 	default:
 		return 0
 	}
@@ -877,6 +909,8 @@ func decodeIndexValueType(valueType uint64) collections.IndexValueType {
 		return collections.IndexValueInt64
 	case 4:
 		return collections.IndexValueDouble
+	case 5:
+		return collections.IndexValueBSONOrderedV2
 	default:
 		return ""
 	}
@@ -892,6 +926,8 @@ func decodeIndexValueTypeStrict(valueType uint64) (collections.IndexValueType, e
 		return collections.IndexValueInt64, nil
 	case 4:
 		return collections.IndexValueDouble, nil
+	case 5:
+		return collections.IndexValueBSONOrderedV2, nil
 	default:
 		return "", protocolError(iwire.ErrInvalidCommand, "unsupported index_value_type enum %d", valueType)
 	}
@@ -1106,11 +1142,13 @@ func (s *Server) catalogMetadataFingerprint() ([]byte, bool) {
 	return encoded, err == nil
 }
 
-func (s *Server) bumpCatalogVersionIfCatalogMetadataChanged(before []byte, beforeOK bool) {
+func (s *Server) bumpCatalogVersionIfCatalogMetadataChanged(before []byte, beforeOK bool) bool {
 	after, afterOK := s.catalogMetadataFingerprint()
 	if !beforeOK || !afterOK || !bytes.Equal(before, after) {
 		s.catalogVersion.Add(1)
+		return true
 	}
+	return false
 }
 
 func (s *Server) currentCatalogVersion() (uint64, error) {
@@ -1384,7 +1422,7 @@ func ensureKnownRootStoragePolicy(policy collections.RootStoragePolicy) error {
 
 func ensureKnownIndexValueType(valueType collections.IndexValueType) error {
 	switch valueType {
-	case collections.IndexValueString, collections.IndexValueBool, collections.IndexValueInt64, collections.IndexValueDouble:
+	case collections.IndexValueString, collections.IndexValueBool, collections.IndexValueInt64, collections.IndexValueDouble, collections.IndexValueBSONOrderedV2:
 		return nil
 	default:
 		return invalidMetadata("unsupported index value type %q", valueType)
@@ -1395,11 +1433,29 @@ func normalizeClientIndexDefinition(def collections.IndexDefinition) error {
 	if err := ensureIndexName(def.Name); err != nil {
 		return err
 	}
-	if err := collections.ValidateIndexPath(def.Field); err != nil {
-		return invalidMetadata("%v", err)
-	}
-	if err := ensureKnownIndexValueType(def.ValueType); err != nil {
-		return err
+	if len(def.Components) > 0 {
+		if def.Field != "" {
+			if err := collections.ValidateIndexPath(def.Field); err != nil {
+				return invalidMetadata("%v", err)
+			}
+		}
+		for _, comp := range def.Components {
+			if err := collections.ValidateIndexPath(comp.Field); err != nil {
+				return invalidMetadata("%v", err)
+			}
+		}
+		if def.ValueType != "" {
+			if err := ensureKnownIndexValueType(def.ValueType); err != nil {
+				return err
+			}
+		}
+	} else {
+		if err := collections.ValidateIndexPath(def.Field); err != nil {
+			return invalidMetadata("%v", err)
+		}
+		if err := ensureKnownIndexValueType(def.ValueType); err != nil {
+			return err
+		}
 	}
 	if err := ensureKnownRootStoragePolicy(def.StoragePolicy); err != nil {
 		return err
