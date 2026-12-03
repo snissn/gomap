@@ -985,3 +985,74 @@ func TestCodexPR6092Fixes(t *testing.T) {
 		}
 	})
 }
+
+func TestCodexPR6092Round2Fixes(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Structured fields (array & object) decode to KindArray / KindObject instead of NULL
+	t.Run("StructuredFieldsDecodeArrayAndObject", func(t *testing.T) {
+		col, cleanup := openQueryTestCollection(t, collections.DocumentFormatJSON, nil)
+		defer cleanup()
+
+		if _, err := col.InsertBatch(
+			[][]byte{[]byte("s1")},
+			[][]byte{[]byte(`{"_id":"s1","arr":[1,2,3],"obj":{"a":1}}`)},
+		); err != nil {
+			t.Fatal(err)
+		}
+
+		res, err := execPlanHelper(ctx, col, query.QueryPlan{
+			Filter: query.Not(query.IsNull(query.Field("arr"))),
+			PostProject: []query.NamedExpr{
+				{Name: "arr", Expr: query.Field("arr")},
+				{Name: "arr_len", Expr: &query.Expr{Kind: query.ExprFunc, FuncName: "ARRAY_LENGTH", Args: []*query.Expr{query.Field("arr")}}},
+				{Name: "obj", Expr: query.Field("obj")},
+			},
+		}, query.QueryOptions{})
+		if err != nil {
+			t.Fatalf("Execute structured fields: %v", err)
+		}
+		if len(res.Rows) != 1 {
+			t.Fatalf("got %d rows, want 1", len(res.Rows))
+		}
+		row := res.Rows[0]
+		if row.Values[0].Kind != query.KindArray || len(row.Values[0].Elems) != 3 {
+			t.Fatalf("arr=%+v, want KindArray(len=3)", row.Values[0])
+		}
+		if row.Values[1].Kind != query.KindInt64 || row.Values[1].I64 != 3 {
+			t.Fatalf("arr_len=%+v, want 3", row.Values[1])
+		}
+		if row.Values[2].Kind != query.KindObject || len(row.Values[2].Elems) != 2 {
+			t.Fatalf("obj=%+v, want KindObject(len=1)", row.Values[2])
+		}
+	})
+
+	// 2. PreProject reusing an input field name (x = x + 1) reads original document field x
+	t.Run("PreProjectShadowsInputField", func(t *testing.T) {
+		col, cleanup := openQueryTestCollection(t, collections.DocumentFormatJSON, nil)
+		defer cleanup()
+
+		if _, err := col.InsertBatch(
+			[][]byte{[]byte("p1")},
+			[][]byte{[]byte(`{"_id":"p1","x":2}`)},
+		); err != nil {
+			t.Fatal(err)
+		}
+
+		res, err := execPlanHelper(ctx, col, query.QueryPlan{
+			Filter: query.Eq(query.Field("x"), query.Lit(query.Int64Value(2))),
+			PreProject: []query.NamedExpr{
+				{Name: "x", Expr: query.Bin(query.OpAdd, query.Field("x"), query.Lit(query.Int64Value(1)))},
+			},
+			PostProject: []query.NamedExpr{
+				{Name: "x", Expr: query.Field("x")},
+			},
+		}, query.QueryOptions{})
+		if err != nil {
+			t.Fatalf("Execute PreProject shadow: %v", err)
+		}
+		if len(res.Rows) != 1 || res.Rows[0].Values[0].Kind != query.KindInt64 || res.Rows[0].Values[0].I64 != 3 {
+			t.Fatalf("PreProject x=x+1 got %+v, want 3", res.Rows)
+		}
+	})
+}

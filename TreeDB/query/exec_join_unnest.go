@@ -719,3 +719,49 @@ func splitUnnestPath(path string) []string {
 	}
 	return strings.Split(p, ".")
 }
+
+// extractStructuredFieldValue decodes a non-scalar (array or object) field from
+// rawDoc into a typed KindArray/KindObject Value when RowFieldProjector emits
+// ProjectedScalarOther. Scalar fields never invoke this helper.
+func extractStructuredFieldValue(
+	format collections.DocumentFormat,
+	rawDoc []byte,
+	fieldPath string,
+	mat *collections.StoredDocumentJSONMaterializer,
+	scratch *ExecutorScratch,
+) (Value, error) {
+	if len(rawDoc) == 0 {
+		return MissingValue(), nil
+	}
+	parts := splitUnnestPath(fieldPath)
+	if len(parts) == 0 {
+		return MissingValue(), nil
+	}
+	if format == collections.DocumentFormatBSON {
+		rv, err := bsoncore.Document(rawDoc).LookupErr(parts...)
+		if err != nil {
+			return MissingValue(), nil
+		}
+		return bsonCoreValueToQueryValue(rv, &scratch.RowArena)
+	}
+	jsonDoc := rawDoc
+	if format == collections.DocumentFormatTemplateV1 {
+		if mat == nil {
+			return NullValue(), nil
+		}
+		var err error
+		jsonDoc, err = mat.MaterializeJSONInto(rawDoc, scratch.JSONBuf[:0])
+		if err != nil {
+			return Value{}, err
+		}
+		scratch.JSONBuf = jsonDoc[:0]
+	}
+	val, dt, _, err := jsonparser.Get(jsonDoc, parts...)
+	if err != nil {
+		if err == jsonparser.KeyPathNotFoundError {
+			return MissingValue(), nil
+		}
+		return Value{}, err
+	}
+	return parseJSONParserValue(val, dt, &scratch.RowArena)
+}

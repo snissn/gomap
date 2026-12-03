@@ -143,20 +143,6 @@ func Compile(col *collections.Collection, resolver CollectionResolver, plan Quer
 
 	// Track virtual/computed slots that should NOT be requested from RowFieldProjector.
 	virtualSlots := make(map[string]struct{})
-	if plan.Unnest != nil {
-		virtualSlots[plan.Unnest.Alias] = struct{}{}
-		if plan.Unnest.IndexAlias != "" {
-			virtualSlots[plan.Unnest.IndexAlias] = struct{}{}
-		}
-	}
-	if plan.Lookup != nil {
-		virtualSlots[plan.Lookup.As] = struct{}{}
-	}
-	for _, pp := range plan.PreProject {
-		if pp.Name != "" {
-			virtualSlots[pp.Name] = struct{}{}
-		}
-	}
 
 	// Register document-projected slots first so projector output aligns 1:1 with tuple[0:len(projectedFields)].
 	addRowSlot := func(path string) int {
@@ -173,7 +159,9 @@ func Compile(col *collections.Collection, resolver CollectionResolver, plan Quer
 		return idx
 	}
 
-	// Pre-scan ASTs to discover all document fields before assigning virtual slot indices.
+	// Pre-scan ASTs in execution-stage order so PreProject/Unnest/Lookup output
+	// aliases never shadow document input fields needed by Filter or earlier
+	// PreProject expressions (e.g. PreProject{Name: "x", Expr: Field("x") + 1}).
 	var discoverFields func(e *Expr)
 	discoverFields = func(e *Expr) {
 		if e == nil {
@@ -206,12 +194,31 @@ func Compile(col *collections.Collection, resolver CollectionResolver, plan Quer
 		}
 	}
 
+	// Stage 1: Filter always reads raw document fields.
 	discoverFields(plan.Filter)
-	if plan.Lookup != nil && plan.Lookup.LocalField != "_id" {
-		addRowSlot(plan.Lookup.LocalField)
+
+	// Stage 2: Unnest produces its alias/index slots before PreProject.
+	if plan.Unnest != nil {
+		virtualSlots[plan.Unnest.Alias] = struct{}{}
+		if plan.Unnest.IndexAlias != "" {
+			virtualSlots[plan.Unnest.IndexAlias] = struct{}{}
+		}
 	}
+
+	// Stage 3: Each PreProject reads inputs before shadowing its own output name.
 	for _, pp := range plan.PreProject {
 		discoverFields(pp.Expr)
+		if pp.Name != "" {
+			virtualSlots[pp.Name] = struct{}{}
+		}
+	}
+
+	// Stage 4: Lookup reads LocalField (from doc/Unnest/PreProject) and produces As.
+	if plan.Lookup != nil {
+		if plan.Lookup.LocalField != "_id" {
+			addRowSlot(plan.Lookup.LocalField)
+		}
+		virtualSlots[plan.Lookup.As] = struct{}{}
 	}
 	if plan.GroupBy != nil {
 		for _, k := range plan.GroupBy.Keys {

@@ -380,17 +380,17 @@ func (cp *CompiledPlan) processSearchHits(ctx context.Context, hits []searchHitD
 
 	var unnestParts []string
 	docFmt := cp.col.StorageLayoutSummary().DocumentFormat
-	var mat *collections.StoredDocumentJSONMaterializer
 	if cp.plan.Unnest != nil {
 		unnestParts = splitUnnestPath(cp.plan.Unnest.Path)
-		if docFmt == collections.DocumentFormatTemplateV1 {
-			var err error
-			mat, err = cp.col.NewStoredDocumentJSONMaterializer()
-			if err != nil {
-				return nil, err
-			}
-			defer mat.Close()
+	}
+	var mat *collections.StoredDocumentJSONMaterializer
+	if docFmt == collections.DocumentFormatTemplateV1 && (cp.plan.Unnest != nil || len(cp.projectedFields) > 0) {
+		var err error
+		mat, err = cp.col.NewStoredDocumentJSONMaterializer()
+		if err != nil {
+			return nil, err
 		}
+		defer mat.Close()
 	}
 
 	staged := make([]stagedRow, 0, len(hits))
@@ -446,7 +446,15 @@ func (cp *CompiledPlan) processSearchHits(ctx context.Context, hits []searchHitD
 				return nil, err
 			}
 			for pi := range cp.projectedFields {
-				scratch.Tuple[pi] = ValueFromProjectedScalar(scratch.Projected[pi])
+				if scratch.Projected[pi].Kind == collections.ProjectedScalarOther {
+					v, err := extractStructuredFieldValue(docFmt, h.doc, cp.projectedFields[pi], mat, scratch)
+					if err != nil {
+						return nil, err
+					}
+					scratch.Tuple[pi] = v
+				} else {
+					scratch.Tuple[pi] = ValueFromProjectedScalar(scratch.Projected[pi])
+				}
 			}
 		}
 		meta := RowMeta{ID: h.id, Score: h.score, HasScore: h.hasScore, Document: h.doc}
@@ -729,7 +737,7 @@ func (cp *CompiledPlan) execParallelProjectedScan(ctx context.Context, stats *Ex
 			defer proj.Close()
 		}
 		var mat *collections.StoredDocumentJSONMaterializer
-		if cp.plan.Unnest != nil && docFmt == collections.DocumentFormatTemplateV1 {
+		if (cp.plan.Unnest != nil || len(cp.projectedFields) > 0) && docFmt == collections.DocumentFormatTemplateV1 {
 			var err error
 			mat, err = cp.col.NewStoredDocumentJSONMaterializer()
 			if err != nil {
@@ -804,7 +812,15 @@ func (cp *CompiledPlan) execParallelProjectedScan(ctx context.Context, stats *Ex
 					return err
 				}
 				for pi := range cp.projectedFields {
-					scratch.Tuple[pi] = ValueFromProjectedScalar(scratch.Projected[pi])
+					if scratch.Projected[pi].Kind == collections.ProjectedScalarOther {
+						v, err := extractStructuredFieldValue(docFmt, rec.Document, cp.projectedFields[pi], mat, scratch)
+						if err != nil {
+							return err
+						}
+						scratch.Tuple[pi] = v
+					} else {
+						scratch.Tuple[pi] = ValueFromProjectedScalar(scratch.Projected[pi])
+					}
 				}
 			}
 
@@ -882,6 +898,7 @@ func (cp *CompiledPlan) execParallelGroupBy(
 	baseProj *collections.RowFieldProjector,
 	stats *ExecutionStats,
 ) ([]Row, error) {
+	docFmt := cp.col.StorageLayoutSummary().DocumentFormat
 	var (
 		scanCount atomic.Int64
 		totalMem  atomic.Int64
@@ -919,6 +936,12 @@ func (cp *CompiledPlan) execParallelGroupBy(
 			return err
 		}
 
+		var mat *collections.StoredDocumentJSONMaterializer
+		defer func() {
+			if mat != nil {
+				_ = mat.Close()
+			}
+		}()
 		var localScanned int64
 		var scanErr error
 		for {
@@ -948,7 +971,27 @@ func (cp *CompiledPlan) execParallelGroupBy(
 					break
 				}
 				for pi := range cp.projectedFields {
-					scratch.Tuple[pi] = ValueFromProjectedScalar(scratch.Projected[pi])
+					if scratch.Projected[pi].Kind == collections.ProjectedScalarOther {
+						if mat == nil && docFmt == collections.DocumentFormatTemplateV1 {
+							var mErr error
+							mat, mErr = cp.col.NewStoredDocumentJSONMaterializer()
+							if mErr != nil {
+								scanErr = mErr
+								break
+							}
+						}
+						v, sErr := extractStructuredFieldValue(docFmt, rec.Document, cp.projectedFields[pi], mat, scratch)
+						if sErr != nil {
+							scanErr = sErr
+							break
+						}
+						scratch.Tuple[pi] = v
+					} else {
+						scratch.Tuple[pi] = ValueFromProjectedScalar(scratch.Projected[pi])
+					}
+				}
+				if scanErr != nil {
+					break
 				}
 			}
 			meta := RowMeta{ID: rec.ID, Document: rec.Document}
