@@ -955,3 +955,86 @@ func TestQueryRowsWithIndexesOrderedPreservesArrayResidualFilter(t *testing.T) {
 		t.Fatalf("unexpected projected values: %+v", res.Rows[0].Values)
 	}
 }
+
+func TestLateMaterializationRoute1AllowArrayValuesAndExtendedJSON(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Collection-wide AllowArrayValuesInIndex must disable Route 1 early stop.
+	t.Run("AllowArrayValuesInIndexRejected", func(t *testing.T) {
+		opts := treedb.OptionsFor(treedb.ProfileCommandWALRelaxed, t.TempDir())
+		opts.MemtableMode = "cow_btree"
+		opts.FlushThreshold = 1 << 30
+		opts.BackgroundCheckpointInterval = -1
+		opts.BackgroundCheckpointIdleDuration = -1
+		owner, err := treedb.Open(opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = owner.Close() }()
+		d, err := owner.NativeSemanticBackend()
+		if err != nil {
+			t.Fatal(err)
+		}
+		mgr := NewCollectionManager(d)
+		defer func() { _ = mgr.Close() }()
+		if _, err := mgr.CreateCollection(&CollectionMeta{
+			Name: "arr_docs",
+			Options: CollectionOptions{
+				DocumentFormat:          DocumentFormatJSON,
+				AllowArrayValuesInIndex: true,
+			},
+			Indexes: []IndexDefinition{
+				{Name: "idx_score", Field: "score", ValueType: IndexValueInt64},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		col, err := mgr.OpenCollection("arr_docs")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := col.InsertBatch(
+			[][]byte{[]byte("a"), []byte("z")},
+			[][]byte{[]byte(`{"_id":"a","score":[0]}`), []byte(`{"_id":"z","score":1}`)},
+		); err != nil {
+			t.Fatal(err)
+		}
+		res, err := col.QueryLateMaterialized(ctx, LateMaterializedQueryRequest{
+			OrderBy: []SortSpec{{Field: "score", Desc: false, NullsLast: true}},
+			Limit:   1,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Stats.Route == LateMaterializationRouteIndexOrderEarlyStop {
+			t.Fatal("AllowArrayValuesInIndex must not use Route 1 early stop")
+		}
+		if len(res.Rows) != 1 || string(res.Rows[0].ID) != "z" {
+			t.Fatalf("got %v, want [z]", res.Rows)
+		}
+	})
+
+	// 2. JSON Extended JSON numeric objects fall back cleanly from Route 1 to Route 3.
+	t.Run("ExtendedJSONNumericFallback", func(t *testing.T) {
+		col, cleanup := openLateMatCollection(t, DocumentFormatJSON, true, []IndexDefinition{
+			{Name: "idx_score", Field: "score", ValueType: IndexValueInt64},
+		})
+		defer func() { _ = cleanup() }()
+		if _, err := col.InsertBatch(
+			[][]byte{[]byte("a"), []byte("z")},
+			[][]byte{[]byte(`{"_id":"a","score":{"$numberLong":"2"}}`), []byte(`{"_id":"z","score":{"$numberLong":"1"}}`)},
+		); err != nil {
+			t.Fatal(err)
+		}
+		res, err := col.QueryLateMaterialized(ctx, LateMaterializedQueryRequest{
+			OrderBy: []SortSpec{{Field: "score", Desc: false, NullsLast: true}},
+			Limit:   1,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(res.Rows) != 1 || string(res.Rows[0].ID) != "a" {
+			t.Fatalf("got %v, want [a] (matching full-scan ProjectedScalarOther order)", res.Rows)
+		}
+	})
+}
