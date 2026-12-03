@@ -636,6 +636,10 @@ func coveringIndexValueToFieldValue(cv CoveringIndexValue) FieldValue {
 		return FieldString(cv.String)
 	}
 	if cv.IsDecimal {
+		if d, err := bson.ParseDecimal128(cv.Decimal); err == nil {
+			h, l := d.GetBytes()
+			return FieldRawBSON(byte(bson.TypeDecimal128), bsoncore.AppendDecimal128(nil, h, l))
+		}
 		if iv, err := strconv.ParseInt(cv.Decimal, 10, 64); err == nil {
 			return FieldInt64(iv)
 		}

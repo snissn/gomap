@@ -927,7 +927,7 @@ func applyBSONDArrayOp(doc bson.D, segs []string, op *FieldMutation) (bson.D, bo
 				arr = bson.A{}
 			} else if sl > 0 && len(arr) > sl {
 				arr = arr[:sl]
-			} else if sl < 0 && len(arr) > -sl {
+			} else if sl < 0 && sl > -len(arr) {
 				arr = arr[len(arr)+sl:]
 			}
 		}

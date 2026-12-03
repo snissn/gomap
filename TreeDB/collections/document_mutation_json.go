@@ -690,7 +690,7 @@ func applyJSONMapArrayOp(root map[string]any, segs []string, op *FieldMutation) 
 				arr = []any{}
 			} else if sl > 0 && len(arr) > sl {
 				arr = arr[:sl]
-			} else if sl < 0 && len(arr) > -sl {
+			} else if sl < 0 && sl > -len(arr) {
 				arr = arr[len(arr)+sl:]
 			}
 		}

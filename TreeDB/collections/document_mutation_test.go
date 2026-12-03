@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"sync"
 	"testing"
@@ -1103,5 +1104,61 @@ func TestCollidedFilteredUpsertDuplicatePathsAndInt64DoublePrecision(t *testing.
 	}, CountOptions{})
 	if err != nil || decCnt.Count != 1 {
 		t.Fatalf("BSON Decimal128(5) == FieldInt64(5) count=%+v err=%v, want 1", decCnt, err)
+	}
+
+	// 11. $push with math.MinInt Slice must NOT overflow or panic on upsert across JSON/BSON/template-v1.
+	minSlice := math.MinInt
+	for _, format := range []DocumentFormat{DocumentFormatJSON, DocumentFormatBSON, DocumentFormatTemplateV1} {
+		colName := "min_slice_" + string(format)
+		if _, err := mgr.CreateCollection(&CollectionMeta{
+			Name:    colName,
+			Options: CollectionOptions{DocumentFormat: format},
+		}); err != nil {
+			t.Fatalf("CreateCollection %s: %v", colName, err)
+		}
+		sc, err := mgr.OpenCollection(colName)
+		if err != nil {
+			t.Fatalf("OpenCollection %s: %v", colName, err)
+		}
+		upRes, err := sc.MutateDocument([]byte("ms1"), DocumentMutation{
+			Ops: []FieldMutation{{Op: FieldOpPush, Path: "items", Value: FieldInt64(1), Slice: &minSlice}},
+		}, MutateOptions{Upsert: true})
+		if err != nil || !upRes.Upserted {
+			t.Fatalf("%s $push math.MinInt slice upsert=(%+v, %v)", format, upRes, err)
+		}
+	}
+
+	// 12. Covering Distinct on BSONOrderedV2 preserves exact high-precision Decimal128 values.
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name:    "dec_distinct",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatBSON},
+		Indexes: []IndexDefinition{{Name: "idx_d", Field: "d", ValueType: IndexValueBSONOrderedV2}},
+	}); err != nil {
+		t.Fatalf("CreateCollection dec_distinct: %v", err)
+	}
+	ddc, err := mgr.OpenCollection("dec_distinct")
+	if err != nil {
+		t.Fatalf("OpenCollection dec_distinct: %v", err)
+	}
+	d1, _ := bson.ParseDecimal128("1.00000000000000000001")
+	d2, _ := bson.ParseDecimal128("1.00000000000000000002")
+	for _, row := range []struct {
+		id string
+		v  bson.Decimal128
+	}{{"dd1", d1}, {"dd2", d2}} {
+		raw, err := bson.Marshal(bson.D{{Key: "_id", Value: row.id}, {Key: "d", Value: row.v}})
+		if err != nil {
+			t.Fatalf("marshal %s: %v", row.id, err)
+		}
+		if _, err := ddc.Insert([]byte(row.id), raw); err != nil {
+			t.Fatalf("insert %s: %v", row.id, err)
+		}
+	}
+	decDist, err := ddc.Distinct(ctx, "d", DocumentFilter{}, DistinctOptions{})
+	if err != nil || !decDist.Covering || len(decDist.Values) != 2 {
+		t.Fatalf("covering Distinct high-precision Decimal128=(%+v, %v), want 2 distinct covering values", decDist, err)
+	}
+	if fieldValuesEqual(decDist.Values[0], decDist.Values[1]) {
+		t.Fatalf("covering Distinct collapsed distinct Decimal128 values: %+v", decDist.Values)
 	}
 }
