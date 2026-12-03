@@ -140,6 +140,8 @@ type IndexedRowQueryRequest struct {
 	Combinator     IndexedPredicateCombinator // defaults to IndexedPredicateAnd
 	ProjectFields  []string
 	ResidualFilter *IndexPartialFilter
+	OrderBy        []SortSpec
+	Offset         int
 	Limit          int // 0 = unlimited
 }
 
@@ -288,8 +290,14 @@ func (c *Collection) QueryRowsWithIndexes(ctx context.Context, req IndexedRowQue
 	if len(req.Predicates) == 0 {
 		return IndexedRowQueryResult{}, errors.New("collections: QueryRowsWithIndexes requires at least one predicate")
 	}
+	if req.Offset < 0 {
+		return IndexedRowQueryResult{}, errors.New("collections: QueryRowsWithIndexes offset cannot be negative")
+	}
 	if req.Limit < 0 {
 		return IndexedRowQueryResult{}, errors.New("collections: QueryRowsWithIndexes limit cannot be negative")
+	}
+	if len(req.OrderBy) > 0 || req.Offset > 0 {
+		return c.queryRowsWithIndexesLateMaterialized(ctx, req)
 	}
 	combinator := req.Combinator
 	if combinator == "" {
@@ -799,4 +807,113 @@ func projectResolvedPrimaryDocs(
 		})
 	}
 	return res, nil
+}
+
+func partialFilterToScalarFilterExpr(compiled *compiledPartialFilter) (*ScalarFilterExpr, error) {
+	if compiled == nil || len(compiled.conditions) == 0 {
+		return nil, nil
+	}
+	convertScalar := func(v partialScalarValue) (ProjectedScalar, error) {
+		switch v.kind {
+		case partialScalarNull:
+			return ScalarNull(), nil
+		case partialScalarBool:
+			return ScalarBool(v.b), nil
+		case partialScalarInt64:
+			return ScalarInt64(v.i64), nil
+		case partialScalarFloat64:
+			return ScalarFloat64(v.f64), nil
+		case partialScalarString:
+			return ScalarString(v.str), nil
+		default:
+			return ProjectedScalar{}, fmt.Errorf("collections: unsupported residual scalar kind %d", v.kind)
+		}
+	}
+	children := make([]ScalarFilterExpr, 0, len(compiled.conditions))
+	for _, cond := range compiled.conditions {
+		switch cond.op {
+		case IndexPartialOpExists:
+			children = append(children, FilterExists(cond.field, cond.value.b))
+		case IndexPartialOpIn:
+			vals := make([]ProjectedScalar, len(cond.values))
+			for i, v := range cond.values {
+				sv, err := convertScalar(v)
+				if err != nil {
+					return nil, err
+				}
+				vals[i] = sv
+			}
+			children = append(children, FilterIn(cond.field, vals...))
+		default:
+			var op ScalarFilterOp
+			switch cond.op {
+			case IndexPartialOpEq:
+				op = ScalarFilterOpEq
+			case IndexPartialOpNe:
+				op = ScalarFilterOpNe
+			case IndexPartialOpGt:
+				op = ScalarFilterOpGt
+			case IndexPartialOpGte:
+				op = ScalarFilterOpGte
+			case IndexPartialOpLt:
+				op = ScalarFilterOpLt
+			case IndexPartialOpLte:
+				op = ScalarFilterOpLte
+			default:
+				return nil, fmt.Errorf("collections: unsupported residual filter op %q", cond.op)
+			}
+			sv, err := convertScalar(cond.value)
+			if err != nil {
+				return nil, err
+			}
+			children = append(children, FilterLeaf(cond.field, op, sv))
+		}
+	}
+	if len(children) == 1 {
+		return &children[0], nil
+	}
+	expr := FilterAnd(children...)
+	return &expr, nil
+}
+
+func (c *Collection) queryRowsWithIndexesLateMaterialized(ctx context.Context, req IndexedRowQueryRequest) (IndexedRowQueryResult, error) {
+	var filterExpr *ScalarFilterExpr
+	if req.ResidualFilter != nil {
+		compiled, err := compilePartialFilter(req.ResidualFilter)
+		if err != nil {
+			return IndexedRowQueryResult{}, fmt.Errorf("collections: invalid residual filter: %w", err)
+		}
+		filterExpr, err = partialFilterToScalarFilterExpr(compiled)
+		if err != nil {
+			return IndexedRowQueryResult{}, err
+		}
+	}
+	lmRes, err := c.QueryLateMaterialized(ctx, LateMaterializedQueryRequest{
+		IndexPredicates: req.Predicates,
+		IndexCombinator: req.Combinator,
+		Filter:          filterExpr,
+		OrderBy:         req.OrderBy,
+		Offset:          req.Offset,
+		Limit:           req.Limit,
+		ProjectFields:   req.ProjectFields,
+	})
+	if err != nil {
+		return IndexedRowQueryResult{}, err
+	}
+	out := IndexedRowQueryResult{
+		Rows: make([]IndexedRowResult, len(lmRes.Rows)),
+		Diagnostics: IndexedRowQueryDiagnostics{
+			IndexCandidates:    lmRes.Stats.IndexCandidates,
+			IntersectedDocs:    lmRes.Stats.RowsExamined,
+			RowsFetched:        int64(len(lmRes.Rows)),
+			PointerSortedReads: lmRes.Stats.PointerSortedReads,
+		},
+	}
+	for i, r := range lmRes.Rows {
+		out.Rows[i] = IndexedRowResult{
+			ID:     r.ID,
+			Values: r.Values,
+		}
+	}
+	return out, nil
 }

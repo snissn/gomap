@@ -1,0 +1,576 @@
+package collections
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"strings"
+	"testing"
+
+	treedb "github.com/snissn/gomap/TreeDB"
+)
+
+func openTestTemplateV1Collection(t *testing.T, dir string, profile treedb.Profile, indexes []IndexDefinition) (*CollectionManager, *Collection, func() error) {
+	t.Helper()
+	opts := treedb.OptionsFor(profile, dir)
+	opts.MemtableMode = "cow_btree"
+	opts.FlushThreshold = 1 << 30
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	owner, err := treedb.Open(opts)
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	d, err := owner.NativeSemanticBackend()
+	if err != nil {
+		_ = owner.Close()
+		t.Fatalf("native backend: %v", err)
+	}
+	mgr := NewCollectionManager(d)
+	meta := &CollectionMeta{
+		Name: "docs",
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatTemplateV1,
+		},
+		Indexes: indexes,
+	}
+	if _, err := mgr.CreateCollection(meta); err != nil {
+		_ = mgr.Close()
+		_ = owner.Close()
+		t.Fatalf("create collection: %v", err)
+	}
+	col, err := mgr.OpenCollection("docs")
+	if err != nil {
+		_ = mgr.Close()
+		_ = owner.Close()
+		t.Fatalf("open collection: %v", err)
+	}
+	return mgr, col, func() error {
+		return errors.Join(mgr.Close(), owner.Close())
+	}
+}
+
+func decodeDocMap(t *testing.T, col *Collection, id []byte) map[string]any {
+	t.Helper()
+	raw, err := col.Get(id)
+	if err != nil {
+		t.Fatalf("Get(%q): %v", id, err)
+	}
+	var jsonBytes []byte
+	if col.nativeJSON != nil {
+		r, err := col.nativeJSON.Capture(col.name)
+		if err != nil {
+			t.Fatalf("Capture: %v", err)
+		}
+		defer func() { _ = r.Close() }()
+		jsonBytes, err = templateV1StoredDocumentJSON(raw, r.templateResolver(func(uint64) error { return nil }))
+		if err != nil {
+			t.Fatalf("templateV1StoredDocumentJSON(%q): %v", id, err)
+		}
+	} else {
+		snap := col.db.AcquireSnapshot()
+		defer func() { _ = snap.Close() }()
+		catalog, err := col.catalogForSnapshot(snap)
+		if err != nil {
+			t.Fatalf("catalogForSnapshot: %v", err)
+		}
+		opts := collectionOptionsWithTemplateV1Resolver(collectionOptions{documentFormat: DocumentFormatTemplateV1}, snap, catalog)
+		if col.writeDomain != nil {
+			runs, err := cloneBufferedTemplateV1Runs(col.writeDomain, col.name)
+			if err != nil {
+				t.Fatalf("cloneBufferedTemplateV1Runs: %v", err)
+			}
+			defer func() { resetCollectionTables(runs) }()
+			if len(runs) > 0 {
+				opts = collectionOptionsWithBufferedTemplateV1RunsResolver(opts, runs)
+			}
+		}
+		jsonBytes, err = templateV1StoredDocumentJSON(raw, opts.templateResolver)
+		if err != nil {
+			t.Fatalf("templateV1StoredDocumentJSON(%q): %v", id, err)
+		}
+	}
+	dec := json.NewDecoder(bytes.NewReader(jsonBytes))
+	dec.UseNumber()
+	var m map[string]any
+	if err := dec.Decode(&m); err != nil {
+		t.Fatalf("decode JSON %q: %v", jsonBytes, err)
+	}
+	return m
+}
+
+func TestTemplateV1PatchZeroAllocsIntoScratch(t *testing.T) {
+	// Prepare a slotted TD1D document with 6 top-level fields and a 5-field nested slotted object.
+	rawJSON := []byte(`{"_id":"u1","age":30,"active":true,"name":"alice","score":12.5,"meta":{"city":"nyc","clicks":10,"rank":3,"tier":"gold","verified":true}}`)
+	enc := &TemplateV1Encoder{}
+	encoded, err := enc.EncodeDocumentJSON(rawJSON)
+	if err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+	mem := &templateV1MemoryResolver{}
+	storedDocs, _, _, resolver, err := prepareTemplateV1InsertDocuments([][]byte{encoded}, mem, false, false)
+	if err != nil {
+		t.Fatalf("prepare: %v", err)
+	}
+	current := storedDocs[0]
+	origCopy := bytes.Clone(current)
+
+	// Pre-sized destination buffer and reusable scratch.
+	dst := make([]byte, 0, len(current)+256)
+	var scratch TemplateV1PatchScratch
+
+	// Warm up once to pre-size scratch slices.
+	patches := []TemplateV1FieldPatch{
+		PatchSetString("name", "alice-updated"),
+		PatchIncInt64("age", 1),
+		PatchIncFloat64("score", 2.5),
+		PatchSetBool("active", false),
+		PatchIncInt64("meta.clicks", 5),
+		PatchSetString("meta.tier", "platinum"),
+	}
+	out, changed, stats, err := PatchTemplateV1StoredDocumentInto(dst[:0], current, patches, resolver, &scratch)
+	if err != nil || !changed || stats.FastPathSpliced != 1 {
+		t.Fatalf("warmup failed: changed=%v stats=%+v err=%v", changed, stats, err)
+	}
+	if !bytes.Equal(current, origCopy) {
+		t.Fatal("PatchTemplateV1StoredDocumentInto mutated borrowed current slice")
+	}
+	dst = out
+
+	// Assert 0 allocs/op on FastPathSpliced into pre-sized scratch.
+	allocs := testing.AllocsPerRun(100, func() {
+		var err error
+		var ch bool
+		var st TemplateV1PatchStats
+		dst, ch, st, err = PatchTemplateV1StoredDocumentInto(dst[:0], current, patches, resolver, &scratch)
+		if err != nil || !ch || st.FastPathSpliced != 1 {
+			t.Fatalf("unexpected splice result: ch=%v st=%+v err=%v", ch, st, err)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("FastPathSpliced allocs/op = %.1f, want 0", allocs)
+	}
+
+	// Assert 0 allocs/op on UnchangedNoOp (identical $set + 0 $inc + missing $unset).
+	noopPatches := []TemplateV1FieldPatch{
+		PatchSetString("name", "alice"),
+		PatchSetInt64("age", 30),
+		PatchSetFloat64("score", 12.5),
+		PatchIncInt64("age_missing_unset_check_skip", 0), // replaced below
+	}
+	noopPatches = []TemplateV1FieldPatch{
+		PatchSetString("name", "alice"),
+		PatchSetInt64("age", 30),
+		PatchSetFloat64("score", 12.5),
+		PatchSetBool("active", true),
+		PatchUnset("nonexistent"),
+		PatchUnset("meta.nonexistent"),
+	}
+	outNoop, chNoop, stNoop, err := PatchTemplateV1StoredDocumentInto(dst[:0], current, noopPatches, resolver, &scratch)
+	if err != nil || chNoop || stNoop.UnchangedNoOp != 1 || !bytes.Equal(outNoop, current) {
+		t.Fatalf("noop warmup failed: ch=%v st=%+v err=%v", chNoop, stNoop, err)
+	}
+	noopAllocs := testing.AllocsPerRun(100, func() {
+		var err error
+		var ch bool
+		var st TemplateV1PatchStats
+		_, ch, st, err = PatchTemplateV1StoredDocumentInto(dst[:0], current, noopPatches, resolver, &scratch)
+		if err != nil || ch || st.UnchangedNoOp != 1 {
+			t.Fatalf("unexpected noop result: ch=%v st=%+v err=%v", ch, st, err)
+		}
+	})
+	if noopAllocs != 0 {
+		t.Fatalf("UnchangedNoOp allocs/op = %.1f, want 0", noopAllocs)
+	}
+}
+
+func TestTemplateV1PatchValidationFailClosed(t *testing.T) {
+	rawJSON := []byte(`{"_id":"u1","age":30,"name":"alice","score":12.5,"maxint":9223372036854775807}`)
+	enc := &TemplateV1Encoder{}
+	encoded, err := enc.EncodeDocumentJSON(rawJSON)
+	if err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+	storedDocs, _, _, resolver, err := prepareTemplateV1InsertDocuments([][]byte{encoded}, &templateV1MemoryResolver{}, false, false)
+	if err != nil {
+		t.Fatalf("prepare: %v", err)
+	}
+	current := storedDocs[0]
+	var scratch TemplateV1PatchScratch
+
+	cases := []struct {
+		name    string
+		patches []TemplateV1FieldPatch
+		wantErr error
+	}{
+		{name: "empty_path", patches: []TemplateV1FieldPatch{PatchSetInt64("", 1)}},
+		{name: "empty_segment", patches: []TemplateV1FieldPatch{PatchSetInt64("a..b", 1)}},
+		{name: "duplicate_path", patches: []TemplateV1FieldPatch{PatchSetInt64("age", 1), PatchSetInt64("age", 2)}},
+		{name: "conflicting_prefix", patches: []TemplateV1FieldPatch{PatchSetInt64("a", 1), PatchSetInt64("a.b", 2)}},
+		{name: "mutate_id", patches: []TemplateV1FieldPatch{PatchSetString("_id", "u2")}},
+		{name: "mutate_nested_id", patches: []TemplateV1FieldPatch{PatchSetString("_id.sub", "u2")}},
+		{name: "nan_set", patches: []TemplateV1FieldPatch{PatchSetFloat64("score", math.NaN())}},
+		{name: "inf_set", patches: []TemplateV1FieldPatch{PatchSetFloat64("score", math.Inf(1))}},
+		{name: "nan_inc", patches: []TemplateV1FieldPatch{PatchIncFloat64("score", math.NaN())}},
+		{name: "inc_non_numeric", patches: []TemplateV1FieldPatch{PatchIncInt64("name", 1)}, wantErr: ErrTemplateV1PatchNonNumeric},
+		{name: "inc_int64_overflow", patches: []TemplateV1FieldPatch{PatchIncInt64("maxint", 1)}},
+		{name: "invalid_parent_set", patches: []TemplateV1FieldPatch{PatchSetString("name.sub", "x")}, wantErr: ErrTemplateV1PatchInvalidParent},
+		{name: "invalid_parent_inc", patches: []TemplateV1FieldPatch{PatchIncInt64("age.sub", 1)}, wantErr: ErrTemplateV1PatchInvalidParent},
+		{name: "invalid_raw_json", patches: []TemplateV1FieldPatch{PatchSetRawJSON("name", []byte("{bad"))}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, _, err := PatchTemplateV1StoredDocumentInto(nil, current, tc.patches, resolver, &scratch)
+			if err == nil {
+				t.Fatalf("expected error for %s, got nil", tc.name)
+			}
+			if tc.wantErr != nil && !errors.Is(err, tc.wantErr) {
+				t.Fatalf("err = %v, want errors.Is(_, %v)", err, tc.wantErr)
+			}
+		})
+	}
+
+	// Non-template-v1 collection must fail closed with ErrTemplateV1PatchRequiresTemplateV1.
+	opts := treedb.OptionsFor(treedb.ProfileCommandWALRelaxed, t.TempDir())
+	d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer func() { _ = cleanup() }()
+	mgr := NewCollectionManager(d)
+	defer func() { _ = mgr.Close() }()
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name:    "json_docs",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+	}); err != nil {
+		t.Fatalf("create json collection: %v", err)
+	}
+	col, err := mgr.OpenCollection("json_docs")
+	if err != nil {
+		t.Fatalf("open json collection: %v", err)
+	}
+	_, _, _, err = col.UpdateTemplateV1Patch([]byte("1"), []TemplateV1FieldPatch{PatchSetInt64("age", 1)})
+	if !errors.Is(err, ErrTemplateV1PatchRequiresTemplateV1) {
+		t.Fatalf("non-template-v1 err = %v, want %v", err, ErrTemplateV1PatchRequiresTemplateV1)
+	}
+}
+
+func TestTemplateV1PatchFastPathAndSchemaChanges(t *testing.T) {
+	_, col, cleanup := openTestTemplateV1Collection(t, t.TempDir(), treedb.ProfileCommandWALRelaxed, nil)
+	defer func() { _ = cleanup() }()
+
+	enc := &TemplateV1Encoder{}
+	// Doc 1 & Doc 2: slotted (>4 fields).
+	doc1, err := enc.EncodeDocumentJSON([]byte(`{"_id":"d1","a":1,"b":"hello","c":2.5,"d":true,"e":"keep"}`))
+	if err != nil {
+		t.Fatalf("encode d1: %v", err)
+	}
+	doc2, err := enc.EncodeDocumentJSON([]byte(`{"_id":"d2","a":10,"b":"world","c":3.5,"d":false,"e":"stay"}`))
+	if err != nil {
+		t.Fatalf("encode d2: %v", err)
+	}
+	// Doc 3: legacy unslotted (<4 fields).
+	doc3, err := enc.EncodeDocumentJSON([]byte(`{"_id":"d3","a":5,"b":"small"}`))
+	if err != nil {
+		t.Fatalf("encode d3: %v", err)
+	}
+	if _, err := col.InsertBatchWithTemplateV1Encoder([][]byte{[]byte("d1"), []byte("d2"), []byte("d3")}, [][]byte{doc1, doc2, doc3}, enc); err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+
+	// 1. FastPathSpliced on d1 (including wide offset transition >65535 bytes!).
+	bigStr := strings.Repeat("Z", 70000)
+	matched, modified, stats, err := col.UpdateTemplateV1Patch([]byte("d1"), []TemplateV1FieldPatch{
+		PatchSetString("b", bigStr),
+		PatchIncInt64("a", 41),
+		PatchSetNull("d"),
+	})
+	if err != nil || !matched || !modified || stats.FastPathSpliced != 1 {
+		t.Fatalf("fast path wide splice: matched=%v modified=%v stats=%+v err=%v", matched, modified, stats, err)
+	}
+	m1 := decodeDocMap(t, col, []byte("d1"))
+	if m1["a"] != json.Number("42") || m1["b"] != bigStr || m1["d"] != nil || m1["e"] != "keep" {
+		t.Fatalf("unexpected d1 after wide splice: a=%v d=%v e=%v len(b)=%d", m1["a"], m1["d"], m1["e"], len(fmt.Sprint(m1["b"])))
+	}
+
+	// 2. Schema-change on d1: add new field, $inc missing field, nested $set creating intermediate objects, $unset existing field.
+	matched, modified, stats, err = col.UpdateTemplateV1Patch([]byte("d1"), []TemplateV1FieldPatch{
+		PatchSetString("added", "yes"),
+		PatchIncInt64("counter", 7),
+		PatchSetString("nested.deep.leaf", "ok"),
+		PatchUnset("c"),
+	})
+	if err != nil || !matched || !modified || stats.NewTemplatePrepared != 1 {
+		t.Fatalf("schema change d1: matched=%v modified=%v stats=%+v err=%v", matched, modified, stats, err)
+	}
+	m1 = decodeDocMap(t, col, []byte("d1"))
+	if _, hasC := m1["c"]; hasC {
+		t.Fatal("expected field c to be unset")
+	}
+	if m1["added"] != "yes" || m1["counter"] != json.Number("7") {
+		t.Fatalf("unexpected d1 schema-change fields: %v", m1)
+	}
+	nested, ok := m1["nested"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected nested object, got %T", m1["nested"])
+	}
+	deep, ok := nested["deep"].(map[string]any)
+	if !ok || deep["leaf"] != "ok" {
+		t.Fatalf("expected nested.deep.leaf=ok, got %v", nested)
+	}
+
+	// 3. Apply the EXACT same schema change to d2 -> should hit TemplateReusedWithoutJSON!
+	matched, modified, stats, err = col.UpdateTemplateV1Patch([]byte("d2"), []TemplateV1FieldPatch{
+		PatchSetString("added", "also"),
+		PatchIncInt64("counter", 3),
+		PatchSetString("nested.deep.leaf", "reused"),
+		PatchUnset("c"),
+	})
+	if err != nil || !matched || !modified || stats.TemplateReusedWithoutJSON != 1 {
+		t.Fatalf("expected TemplateReusedWithoutJSON on d2: matched=%v modified=%v stats=%+v err=%v", matched, modified, stats, err)
+	}
+	m2 := decodeDocMap(t, col, []byte("d2"))
+	if m2["added"] != "also" || m2["counter"] != json.Number("3") {
+		t.Fatalf("unexpected d2 after reuse: %v", m2)
+	}
+
+	// 4. Legacy unslotted TD1D (<4 fields) fallback + RawJSON object/array.
+	matched, modified, stats, err = col.UpdateTemplateV1Patch([]byte("d3"), []TemplateV1FieldPatch{
+		PatchIncInt64("a", 5),
+		PatchSetRawJSON("tags", []byte(`["go","treedb"]`)),
+	})
+	if err != nil || !matched || !modified || stats.NewTemplatePrepared != 1 {
+		t.Fatalf("unslotted d3 patch: matched=%v modified=%v stats=%+v err=%v", matched, modified, stats, err)
+	}
+	m3 := decodeDocMap(t, col, []byte("d3"))
+	if m3["a"] != json.Number("10") || m3["b"] != "small" {
+		t.Fatalf("unexpected d3: %v", m3)
+	}
+	tags, ok := m3["tags"].([]any)
+	if !ok || len(tags) != 2 || tags[0] != "go" || tags[1] != "treedb" {
+		t.Fatalf("unexpected d3 tags: %v", m3["tags"])
+	}
+}
+
+func TestTemplateV1PatchCollectionBatchAndUniqueRollback(t *testing.T) {
+	indexes := []IndexDefinition{
+		{Name: "idx_email_unique", Field: "email", ValueType: IndexValueString, Unique: true},
+		{Name: "idx_score", Field: "score", ValueType: IndexValueInt64},
+	}
+	_, col, cleanup := openTestTemplateV1Collection(t, t.TempDir(), treedb.ProfileCommandWALRelaxed, indexes)
+	defer func() { _ = cleanup() }()
+
+	enc := &TemplateV1Encoder{}
+	d1, _ := enc.EncodeDocumentJSON([]byte(`{"_id":"1","email":"a@x.com","name":"A","score":10,"status":"ok"}`))
+	d2, _ := enc.EncodeDocumentJSON([]byte(`{"_id":"2","email":"b@x.com","name":"B","score":20,"status":"ok"}`))
+	if _, err := col.InsertBatchWithTemplateV1Encoder([][]byte{[]byte("1"), []byte("2")}, [][]byte{d1, d2}, enc); err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+
+	// Missing doc ID returns matched=false, modified=false, err=nil.
+	matched, modified, _, err := col.UpdateTemplateV1Patch([]byte("missing"), []TemplateV1FieldPatch{PatchSetInt64("score", 99)})
+	if err != nil || matched || modified {
+		t.Fatalf("missing doc: matched=%v modified=%v err=%v", matched, modified, err)
+	}
+
+	// Mixed batch: FastPathSpliced on "1", NewTemplatePrepared on "2", missing "3", duplicate "1".
+	results, stats, err := col.UpdateTemplateV1PatchBatch([]TemplateV1PatchBatchItem{
+		{DocumentID: []byte("1"), Patches: []TemplateV1FieldPatch{PatchIncInt64("score", 5)}},
+		{DocumentID: []byte("2"), Patches: []TemplateV1FieldPatch{PatchSetString("extra", "v2")}},
+		{DocumentID: []byte("3"), Patches: []TemplateV1FieldPatch{PatchSetInt64("score", 1)}},
+		{DocumentID: []byte("1"), Patches: []TemplateV1FieldPatch{PatchIncInt64("score", 5)}},
+	})
+	if err != nil {
+		t.Fatalf("mixed batch: %v", err)
+	}
+	if len(results) != 4 || !results[0].Modified || !results[1].Modified || results[2].Matched || !results[3].Modified {
+		t.Fatalf("unexpected batch results: %+v", results)
+	}
+	if stats.FastPathSpliced != 2 || stats.NewTemplatePrepared != 1 {
+		t.Fatalf("unexpected batch stats: %+v", stats)
+	}
+	if m1 := decodeDocMap(t, col, []byte("1")); m1["score"] != json.Number("20") {
+		t.Fatalf("doc 1 score=%v want 20", m1["score"])
+	}
+
+	// Atomic unique-index rollback: batch updates doc "1" (valid) and doc "2" (duplicate email "a@x.com").
+	_, _, err = col.UpdateTemplateV1PatchBatch([]TemplateV1PatchBatchItem{
+		{DocumentID: []byte("1"), Patches: []TemplateV1FieldPatch{PatchSetInt64("score", 999)}},
+		{DocumentID: []byte("2"), Patches: []TemplateV1FieldPatch{PatchSetString("email", "a@x.com")}},
+	})
+	if err == nil {
+		t.Fatal("expected unique index violation error, got nil")
+	}
+	// Doc "1" must remain untouched (score == 20)!
+	if m1 := decodeDocMap(t, col, []byte("1")); m1["score"] != json.Number("20") {
+		t.Fatalf("unique rollback failed: doc 1 score=%v want 20", m1["score"])
+	}
+}
+
+func TestTemplateV1PatchCommandWALRecovery(t *testing.T) {
+	dir := t.TempDir()
+	opts := treedb.OptionsFor(treedb.ProfileCommandWALRelaxed, dir)
+	d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	if !d.CommandWALEnabled() {
+		_ = cleanup()
+		t.Fatal("expected CommandWALEnabled")
+	}
+
+	mgr := NewCollectionManager(d)
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name:    "docs",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatTemplateV1},
+		Indexes: []IndexDefinition{{Name: "idx_score", Field: "score", ValueType: IndexValueInt64}},
+	}); err != nil {
+		_ = mgr.Close()
+		_ = cleanup()
+		t.Fatalf("create collection: %v", err)
+	}
+	col, err := mgr.OpenCollection("docs")
+	if err != nil {
+		_ = mgr.Close()
+		_ = cleanup()
+		t.Fatalf("open collection: %v", err)
+	}
+
+	enc := &TemplateV1Encoder{}
+	d1, _ := enc.EncodeDocumentJSON([]byte(`{"_id":"k1","name":"alpha","score":10,"status":"init","tag":"t1"}`))
+	d2, _ := enc.EncodeDocumentJSON([]byte(`{"_id":"k2","name":"beta","score":20,"status":"init","tag":"t2"}`))
+	if _, err := col.InsertBatchWithTemplateV1Encoder([][]byte{[]byte("k1"), []byte("k2")}, [][]byte{d1, d2}, enc); err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+
+	// Checkpoint initial insert so base state is persisted, then apply BOTH
+	// FastPathSpliced (k1) AND NewTemplatePrepared (k2) WITHOUT checkpointing!
+	if err := d.Checkpoint(); err != nil {
+		t.Fatalf("checkpoint: %v", err)
+	}
+
+	// 1. FastPathSpliced on k1 (uncheckpointed).
+	_, mod1, st1, err := col.UpdateTemplateV1Patch([]byte("k1"), []TemplateV1FieldPatch{
+		PatchSetString("status", "spliced"),
+		PatchIncInt64("score", 5),
+	})
+	if err != nil || !mod1 || st1.FastPathSpliced != 1 {
+		t.Fatalf("k1 fast path: mod=%v st=%+v err=%v", mod1, st1, err)
+	}
+
+	// 2. NewTemplatePrepared on k2 (uncheckpointed).
+	_, mod2, st2, err := col.UpdateTemplateV1Patch([]byte("k2"), []TemplateV1FieldPatch{
+		PatchSetString("brand_new_field", "wal_recovered"),
+		PatchIncInt64("score", 15),
+		PatchUnset("tag"),
+	})
+	if err != nil || !mod2 || st2.NewTemplatePrepared != 1 {
+		t.Fatalf("k2 new template: mod=%v st=%+v err=%v", mod2, st2, err)
+	}
+
+	// Close without Checkpoint() and reopen to force uncheckpointed Command-WAL replay.
+	if err := mgr.Close(); err != nil {
+		t.Fatalf("mgr.Close: %v", err)
+	}
+	if err := cleanup(); err != nil {
+		t.Fatalf("cleanup: %v", err)
+	}
+
+	d2db, cleanup2, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("reopen db: %v", err)
+	}
+	defer func() { _ = cleanup2() }()
+	mgr2 := NewCollectionManager(d2db)
+	defer func() { _ = mgr2.Close() }()
+	col2, err := mgr2.OpenCollection("docs")
+	if err != nil {
+		t.Fatalf("reopen collection: %v", err)
+	}
+
+	m1 := decodeDocMap(t, col2, []byte("k1"))
+	if m1["status"] != "spliced" || m1["score"] != json.Number("15") || m1["name"] != "alpha" {
+		t.Fatalf("k1 after WAL recovery: %v", m1)
+	}
+	m2 := decodeDocMap(t, col2, []byte("k2"))
+	if m2["brand_new_field"] != "wal_recovered" || m2["score"] != json.Number("35") {
+		t.Fatalf("k2 after WAL recovery: %v", m2)
+	}
+	if _, hasTag := m2["tag"]; hasTag {
+		t.Fatalf("k2 tag should remain unset after WAL recovery: %v", m2)
+	}
+}
+
+func BenchmarkTemplateV1PatchVsFullReencode(b *testing.B) {
+	// Wide document (24 fields + 4KB payload) to highlight byte-splice vs full JSON decode+re-encode.
+	var sb strings.Builder
+	sb.WriteString(`{"_id":"bench1","counter":100,"status":"open","payload":"`)
+	sb.WriteString(strings.Repeat("x", 4096))
+	sb.WriteString(`"`)
+	for i := 0; i < 20; i++ {
+		fmt.Fprintf(&sb, `,"field_%02d":"value_%02d_%s"`, i, i, strings.Repeat("a", 32))
+	}
+	sb.WriteString(`}`)
+	rawJSON := []byte(sb.String())
+
+	enc := &TemplateV1Encoder{}
+	encoded, err := enc.EncodeDocumentJSON(rawJSON)
+	if err != nil {
+		b.Fatalf("encode: %v", err)
+	}
+	storedDocs, _, _, resolver, err := prepareTemplateV1InsertDocuments([][]byte{encoded}, &templateV1MemoryResolver{}, false, false)
+	if err != nil {
+		b.Fatalf("prepare: %v", err)
+	}
+	stored := storedDocs[0]
+
+	patches := []TemplateV1FieldPatch{
+		PatchIncInt64("counter", 1),
+		PatchSetString("status", "closed"),
+	}
+
+	b.Run("SlottedByteSplice", func(b *testing.B) {
+		dst := make([]byte, 0, len(stored)+128)
+		var scratch TemplateV1PatchScratch
+		var spliced int64
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			var st TemplateV1PatchStats
+			var err error
+			dst, _, st, err = PatchTemplateV1StoredDocumentInto(dst[:0], stored, patches, resolver, &scratch)
+			if err != nil {
+				b.Fatal(err)
+			}
+			spliced += st.FastPathSpliced
+		}
+		b.ReportMetric(float64(spliced)/float64(b.N), "fast_spliced/op")
+	})
+
+	b.Run("FullDecodeModifyReencode", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			jsonBytes, err := templateV1StoredDocumentJSON(stored, resolver)
+			if err != nil {
+				b.Fatal(err)
+			}
+			var m map[string]any
+			if err := json.Unmarshal(jsonBytes, &m); err != nil {
+				b.Fatal(err)
+			}
+			m["counter"] = int64(m["counter"].(float64)) + 1
+			m["status"] = "closed"
+			nextJSON, err := json.Marshal(m)
+			if err != nil {
+				b.Fatal(err)
+			}
+			if _, err := enc.EncodeDocumentJSON(nextJSON); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}

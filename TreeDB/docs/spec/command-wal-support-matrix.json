@@ -40,6 +40,8 @@
     {"surface":"collections","entry_point":"Collection.UpdateBatchIfNoSecondaryUniqueIndexChanges","command":"CollectionUpdateBatchByID","status":"WAL-supported","first_pr":"PR5","tests":["TestCollectionCommandWALUpdateByIDIndexedPublishesSecondaryRoots"]},
     {"surface":"collections","entry_point":"Collection.UpdateBSONSet","command":"CollectionUpdateBatchByID","status":"WAL-supported","first_pr":"PR5","tests":["TestCollectionCommandWALUpdateBSONSetUniqueIndexChangePublishesAppliedLSN"]},
     {"surface":"collections","entry_point":"Collection.UpdateBSONSetBatchIfNoSecondaryUniqueIndexChanges","command":"CollectionUpdateBatchByID","status":"WAL-supported","first_pr":"PR5","tests":["TestCollectionCommandWALUpdateBSONSetUniqueIndexChangePublishesAppliedLSN"]},
+    {"surface":"collections","entry_point":"Collection.UpdateTemplateV1Patch","command":"CollectionUpdateBatchByID","status":"WAL-supported","first_pr":"#6083","tests":["TestTemplateV1PatchCommandWALRecovery","TestTemplateV1PatchCollectionBatchAndUniqueRollback"]},
+    {"surface":"collections","entry_point":"Collection.UpdateTemplateV1PatchBatch","command":"CollectionUpdateBatchByID","status":"WAL-supported","first_pr":"#6083","tests":["TestTemplateV1PatchCommandWALRecovery","TestTemplateV1PatchCollectionBatchAndUniqueRollback"]},
     {"surface":"collections","entry_point":"query-wide update/delete","command":"none","status":"WAL-rejected","public_error":"ErrCommandWALRejected","first_pr":"PR5","tests":["TestCommandWALSupportMatrixRejectsQueryWideUpdate"]},
 
     {"surface":"mongo_gateway","entry_point":"create","command":"CatalogCreateCollection","status":"WAL-supported","first_pr":"PR6","tests":["TestMongoCompatibilityMatrix"]},
