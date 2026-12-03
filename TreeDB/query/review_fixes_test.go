@@ -2407,3 +2407,73 @@ func TestReviewFixesRound12_BSONDateTimePredicatesAndTypedRangeNullish(t *testin
 		}
 	})
 }
+
+func TestReviewFixesRound13_ColumnSidecarNullableAndSameDistinctColumn(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Nullable dictionary-string grouping column must preserve null group keys (not empty string).
+	t.Run("NullableGroupKeyPreservesNull", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+		var opts collections.CollectionOptions
+		if err := json.Unmarshal([]byte(`{"document_format":"json","column_store":{"enabled":true,"columns":[{"name":"dept","path":"dept","value_type":"string","dictionary":true,"nullable":true}]}}`), &opts); err != nil {
+			t.Fatal(err)
+		}
+		col := createAndOpenCollection(t, mgr, &collections.CollectionMeta{
+			Name:    "col_nullable_gk",
+			Options: opts,
+		})
+		if _, err := col.InsertBatch([][]byte{[]byte("n1")}, [][]byte{[]byte(`{"_id":"n1","dept":null}`)}); err != nil {
+			t.Fatal(err)
+		}
+
+		res, err := execPlanHelper(ctx, col, query.QueryPlan{
+			GroupBy: &query.GroupBySpec{
+				Keys: []query.NamedExpr{{Name: "dept", Expr: query.Field("dept")}},
+				Aggs: []query.AggSpec{{Name: "cnt", Op: query.AggCountStar}},
+			},
+		}, query.QueryOptions{})
+		if err != nil {
+			t.Fatalf("nullable group by failed: %v", err)
+		}
+		if len(res.Rows) != 1 || res.Rows[0].Values[0].Kind != query.KindNull || res.Rows[0].Values[1].I64 != 1 {
+			t.Fatalf("got %+v, want [null, 1]", res.Rows)
+		}
+	})
+
+	// 2. COUNT(*) + COUNT(DISTINCT dept) grouped by dept must fall back cleanly instead of failing.
+	t.Run("CountDistinctOnSameGroupColumnFallback", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+		var opts collections.CollectionOptions
+		if err := json.Unmarshal([]byte(`{"document_format":"json","column_store":{"enabled":true,"columns":[{"name":"dept","path":"dept","value_type":"string","dictionary":true}]}}`), &opts); err != nil {
+			t.Fatal(err)
+		}
+		col := createAndOpenCollection(t, mgr, &collections.CollectionMeta{
+			Name:    "col_same_distinct",
+			Options: opts,
+		})
+		if _, err := col.InsertBatch(
+			[][]byte{[]byte("e1"), []byte("e2")},
+			[][]byte{[]byte(`{"_id":"e1","dept":"eng"}`), []byte(`{"_id":"e2","dept":"eng"}`)},
+		); err != nil {
+			t.Fatal(err)
+		}
+
+		res, err := execPlanHelper(ctx, col, query.QueryPlan{
+			GroupBy: &query.GroupBySpec{
+				Keys: []query.NamedExpr{{Name: "dept", Expr: query.Field("dept")}},
+				Aggs: []query.AggSpec{
+					{Name: "cnt", Op: query.AggCountStar},
+					{Name: "d", Op: query.AggCountDistinct, Expr: query.Field("dept")},
+				},
+			},
+		}, query.QueryOptions{})
+		if err != nil {
+			t.Fatalf("COUNT(*) + COUNT(DISTINCT dept) failed: %v", err)
+		}
+		if len(res.Rows) != 1 || res.Rows[0].Values[0].AsString() != "eng" || res.Rows[0].Values[1].I64 != 2 || res.Rows[0].Values[2].I64 != 1 {
+			t.Fatalf("got %+v, want [eng, 2, 1]", res.Rows)
+		}
+	})
+}

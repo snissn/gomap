@@ -1038,7 +1038,7 @@ func (cp *CompiledPlan) tryPlanColumnSidecar(meta collections.CollectionMeta) bo
 		return false
 	}
 	gkField, ok := fieldByPath[plan.GroupBy.Keys[0].Expr.Path]
-	if !ok || !gkField.Dictionary || gkField.ValueType != "string" {
+	if !ok || !gkField.Dictionary || gkField.ValueType != "string" || gkField.Nullable {
 		return false
 	}
 	groupColName := gkField.Name
@@ -1118,7 +1118,7 @@ func (cp *CompiledPlan) tryPlanColumnSidecar(meta collections.CollectionMeta) bo
 				return false
 			}
 			df, ok := fieldByPath[a.Expr.Path]
-			if !ok || !df.Dictionary || df.ValueType != "string" {
+			if !ok || !df.Dictionary || df.ValueType != "string" || df.Nullable {
 				return false
 			}
 			req.Kind = collections.ColumnPhysicalQueryGroupCountDistinct
@@ -1126,13 +1126,16 @@ func (cp *CompiledPlan) tryPlanColumnSidecar(meta collections.CollectionMeta) bo
 			if req.DistinctColumn == "" {
 				req.DistinctColumn = df.Path
 			}
+			if req.DistinctColumn == groupColName {
+				return false
+			}
 			aggMap[0] = 1
 		case AggMin, AggMax:
 			if a.Expr == nil || a.Expr.Kind != ExprFieldRef {
 				return false
 			}
 			vf, ok := fieldByPath[a.Expr.Path]
-			if !ok || vf.ValueType != "int64" {
+			if !ok || vf.ValueType != "int64" || vf.Nullable {
 				return false
 			}
 			if a.Op == AggMin {
@@ -1162,13 +1165,16 @@ func (cp *CompiledPlan) tryPlanColumnSidecar(meta collections.CollectionMeta) bo
 			return false
 		}
 		df, ok := fieldByPath[aggs[distIdx].Expr.Path]
-		if !ok || !df.Dictionary || df.ValueType != "string" {
+		if !ok || !df.Dictionary || df.ValueType != "string" || df.Nullable {
 			return false
 		}
 		req.Kind = collections.ColumnPhysicalQueryGroupCountAndDistinct
 		req.DistinctColumn = df.Name
 		if req.DistinctColumn == "" {
 			req.DistinctColumn = df.Path
+		}
+		if req.DistinctColumn == groupColName {
+			return false
 		}
 		aggMap[countIdx] = 0
 		aggMap[distIdx] = 1
