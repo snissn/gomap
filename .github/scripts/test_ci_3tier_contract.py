@@ -97,6 +97,12 @@ class TestWorkflowYAMLContracts(unittest.TestCase):
                 self.assertEqual(trigger_keys, {"schedule", "workflow_call", "workflow_dispatch"})
                 self.assertNotIn("push", trigger_keys)
                 self.assertNotIn("pull_request", trigger_keys)
+            elif wf.name == "treedb-index.yml":
+                self.assertEqual(trigger_keys, {"push", "workflow_dispatch"})
+                self.assertEqual(triggers["push"]["branches"], ["main"])
+                self.assertNotIn("pull_request", trigger_keys)
+                self.assertEqual(doc.get("permissions"), {"contents": "write"})
+                self.assertFalse(doc.get("concurrency", {}).get("cancel-in-progress", True))
             else:
                 self.assertEqual(
                     trigger_keys,
