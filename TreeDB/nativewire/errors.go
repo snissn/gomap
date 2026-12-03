@@ -283,6 +283,8 @@ func errorCodeFor(err error) iwire.ErrorCode {
 		return iwire.ErrDocumentExists
 	case errors.Is(err, collections.ErrUniqueIndexConflict):
 		return iwire.ErrUniqueIndexConflict
+	case errors.Is(err, collections.ErrResponseTooLarge):
+		return iwire.ErrResourceExhausted
 	case errors.Is(err, collections.ErrDurabilityUnavailable):
 		return iwire.ErrDurabilityUnavailable
 	case errors.Is(err, collections.ErrCommitAmbiguous):

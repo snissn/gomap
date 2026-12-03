@@ -474,3 +474,113 @@ func TestDropCollectionFailedFlushLeavesDomainsWritable(t *testing.T) {
 		t.Fatalf("colB Insert after failed drop: %v", err)
 	}
 }
+
+func TestDropCollectionMultiFormatAndRecreate(t *testing.T) {
+	formats := []DocumentFormat{DocumentFormatTemplateV1, DocumentFormatBSON, DocumentFormatJSON}
+	for _, native := range []bool{false, true} {
+		modeName := "legacy"
+		if native {
+			modeName = "cow"
+		}
+		for _, format := range formats {
+			t.Run(modeName+"_"+string(format), func(t *testing.T) {
+				mgr, cleanup := openTestCollectionManagerForTier1(t, native)
+				defer cleanup()
+
+				meta := &CollectionMeta{
+					Name: "app.items",
+					Options: CollectionOptions{
+						DocumentFormat: format,
+					},
+					Indexes: []IndexDefinition{
+						{Name: "tag_1", Field: "tag", ValueType: IndexValueBSONOrderedV2},
+					},
+				}
+				if _, err := mgr.CreateCollection(meta); err != nil {
+					t.Fatalf("CreateCollection: %v", err)
+				}
+				col, err := mgr.OpenCollection(meta.Name)
+				if err != nil {
+					t.Fatalf("OpenCollection: %v", err)
+				}
+				doc := encodeTestDocForFormat(t, format, `{"_id":"k1","tag":"alpha","count":10}`)
+				if _, err := col.Insert([]byte("k1"), doc); err != nil {
+					t.Fatalf("Insert: %v", err)
+				}
+				dropped, err := mgr.DropCollection(meta.Name)
+				if err != nil || !dropped {
+					t.Fatalf("DropCollection dropped=%v err=%v", dropped, err)
+				}
+				if _, err := mgr.OpenCollection(meta.Name); !errors.Is(err, ErrCollectionNotFound) {
+					t.Fatalf("expected ErrCollectionNotFound after drop, got %v", err)
+				}
+				// Recreate and verify zero leaked docs, index entries, or templates.
+				if _, err := mgr.CreateCollection(meta); err != nil {
+					t.Fatalf("recreate CreateCollection: %v", err)
+				}
+				recreated, err := mgr.OpenCollection(meta.Name)
+				if err != nil {
+					t.Fatalf("recreate OpenCollection: %v", err)
+				}
+				got, err := recreated.Get([]byte("k1"))
+				if err != nil {
+					t.Fatalf("recreate Get: %v", err)
+				}
+				if len(got) != 0 {
+					t.Fatalf("expected k1 absent after recreate, got %d bytes", len(got))
+				}
+				cnt, err := recreated.EstimatedDocumentCount()
+				if err != nil {
+					t.Fatalf("EstimatedDocumentCount: %v", err)
+				}
+				if cnt != 0 {
+					t.Fatalf("expected 0 docs after recreate, got %d", cnt)
+				}
+				// Inserting again after recreate must work cleanly.
+				doc2 := encodeTestDocForFormat(t, format, `{"_id":"k1","tag":"beta","count":20}`)
+				if _, err := recreated.Insert([]byte("k1"), doc2); err != nil {
+					t.Fatalf("recreate Insert: %v", err)
+				}
+				cnt, err = recreated.EstimatedDocumentCount()
+				if err != nil || cnt != 1 {
+					t.Fatalf("EstimatedDocumentCount after re-insert = (%d, %v), want (1, nil)", cnt, err)
+				}
+			})
+		}
+	}
+}
+
+func TestDropCollectionsByPrefix(t *testing.T) {
+	for _, native := range []bool{false, true} {
+		modeName := "legacy"
+		if native {
+			modeName = "cow"
+		}
+		t.Run(modeName, func(t *testing.T) {
+			mgr, cleanup := openTestCollectionManagerForTier1(t, native)
+			defer cleanup()
+
+			for _, name := range []string{"db1.a", "db1.b", "db2.a"} {
+				if _, err := mgr.CreateCollection(&CollectionMeta{
+					Name:    name,
+					Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+				}); err != nil {
+					t.Fatalf("CreateCollection(%s): %v", name, err)
+				}
+			}
+			dropped, err := mgr.DropCollectionsByPrefix("db1.")
+			if err != nil {
+				t.Fatalf("DropCollectionsByPrefix: %v", err)
+			}
+			if len(dropped) != 2 || dropped[0] != "db1.a" || dropped[1] != "db1.b" {
+				t.Fatalf("dropped=%v, want [db1.a db1.b]", dropped)
+			}
+			if _, err := mgr.OpenCollection("db1.a"); !errors.Is(err, ErrCollectionNotFound) {
+				t.Fatalf("expected db1.a dropped, got %v", err)
+			}
+			if _, err := mgr.OpenCollection("db2.a"); err != nil {
+				t.Fatalf("expected db2.a intact, got %v", err)
+			}
+		})
+	}
+}

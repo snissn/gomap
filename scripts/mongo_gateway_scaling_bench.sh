@@ -29,6 +29,7 @@ TREEDB_OPEN_MODE="${TREEDB_OPEN_MODE:-legacy}"
 TREEDB_MEMTABLE_MODE="${TREEDB_MEMTABLE_MODE:-}"
 TREEDB_DOCUMENT_FORMAT="${TREEDB_DOCUMENT_FORMAT:-bson}"
 TREEDB_CLIENT_MODE="${TREEDB_CLIENT_MODE:-driver-command-raw}"
+TREEDB_SPECS="${TREEDB_SPECS:-}"
 TREEDB_MAINTENANCE="${TREEDB_MAINTENANCE:-none}"
 TREEDB_DATA_ROOT_STORAGE="${TREEDB_DATA_ROOT_STORAGE:-compressed}"
 TREEDB_INDEX_STATE_ROOT_STORAGE="${TREEDB_INDEX_STATE_ROOT_STORAGE:-compressed}"
@@ -668,45 +669,64 @@ run_cell() {
   local writes=$5
   local config_suffix
   config_suffix=$(safe_label "$scenario")
-
-  local tree_config="treedb_${TREEDB_DOCUMENT_FORMAT}_${TREEDB_CLIENT_MODE}_${config_suffix}"
-  tree_config=$(safe_label "$tree_config")
-  local tree_raw_rel="raw/${tree_config}.json"
-  local tree_raw="$OUT_DIR/$tree_raw_rel"
-  local tree_data="$TREE_DIR/$tree_config"
   local database="${DATABASE_PREFIX}_${config_suffix}"
+
+  local specs=()
+  if [[ -n "$TREEDB_SPECS" ]]; then
+    local raw_spec
+    for raw_spec in ${TREEDB_SPECS//,/ }; do
+      if [[ -n "$raw_spec" ]]; then
+        specs+=("$raw_spec")
+      fi
+    done
+  else
+    specs+=("${TREEDB_DOCUMENT_FORMAT}:${TREEDB_CLIENT_MODE}")
+  fi
 
   local tree_open_args=(-treedb-open-mode "$TREEDB_OPEN_MODE")
   if [[ -n "$TREEDB_MEMTABLE_MODE" ]]; then
     tree_open_args+=(-treedb-memtable-mode "$TREEDB_MEMTABLE_MODE")
   fi
 
-  echo "==> TreeDB $scenario readers=$readers writers=$writers open_mode=$TREEDB_OPEN_MODE"
-  local tree_cell_ok=true
-  local tree_physical=0
-  if run_bench treedb "$tree_raw" "$database" "$readers" "$reads" "$writers" "$writes" \
-    -treedb-dir "$tree_data" \
-    -keep-treedb-dir \
-    -treedb-profile "$TREEDB_PROFILE" \
-    "${tree_open_args[@]}" \
-    -treedb-document-format "$TREEDB_DOCUMENT_FORMAT" \
-    -client-mode "$TREEDB_CLIENT_MODE" \
-    -treedb-data-root-storage "$TREEDB_DATA_ROOT_STORAGE" \
-    -treedb-index-state-root-storage "$TREEDB_INDEX_STATE_ROOT_STORAGE" \
-    -treedb-index-root-storage "$TREEDB_INDEX_ROOT_STORAGE" \
-    -treedb-maintenance "$TREEDB_MAINTENANCE"; then
-    tree_physical=$(du_bytes "$tree_data")
-  else
-    local rc=$?
-    tree_cell_ok=false
-    echo "WARNING: scaling cell $scenario ($tree_config) failed or timed out (exit=$rc); skipping from matrix.tsv" >&2
-    if [[ ! -s "$tree_raw" ]]; then
-      rm -f "$tree_raw"
+  local tree_rows=()
+  local any_tree_ok=false
+  local spec
+  for spec in "${specs[@]}"; do
+    local spec_format="${spec%%:*}"
+    local spec_mode="${spec#*:}"
+    local tree_config="treedb_${spec_format}_${spec_mode}_${config_suffix}"
+    tree_config=$(safe_label "$tree_config")
+    local tree_raw_rel="raw/${tree_config}.json"
+    local tree_raw="$OUT_DIR/$tree_raw_rel"
+    local tree_data="$TREE_DIR/$tree_config"
+
+    echo "==> TreeDB $scenario ($spec_format, client=$spec_mode) readers=$readers writers=$writers open_mode=$TREEDB_OPEN_MODE"
+    local tree_physical=0
+    if run_bench treedb "$tree_raw" "$database" "$readers" "$reads" "$writers" "$writes" \
+      -treedb-dir "$tree_data" \
+      -keep-treedb-dir \
+      -treedb-profile "$TREEDB_PROFILE" \
+      "${tree_open_args[@]}" \
+      -treedb-document-format "$spec_format" \
+      -client-mode "$spec_mode" \
+      -treedb-data-root-storage "$TREEDB_DATA_ROOT_STORAGE" \
+      -treedb-index-state-root-storage "$TREEDB_INDEX_STATE_ROOT_STORAGE" \
+      -treedb-index-root-storage "$TREEDB_INDEX_ROOT_STORAGE" \
+      -treedb-maintenance "$TREEDB_MAINTENANCE"; then
+      tree_physical=$(du_bytes "$tree_data")
+      tree_rows+=("treedb	${tree_config}	${DOCS}	${INDEXES}	${tree_raw_rel}	${tree_physical}")
+      any_tree_ok=true
+    else
+      local rc=$?
+      echo "WARNING: scaling cell $scenario ($tree_config) failed or timed out (exit=$rc); skipping from matrix.tsv" >&2
+      if [[ ! -s "$tree_raw" ]]; then
+        rm -f "$tree_raw"
+      fi
     fi
-  fi
-  if [[ "$CLEAN_CELL_DATA_AFTER_MEASURE" == "1" ]]; then
-    rm -rf "$tree_data"
-  fi
+    if [[ "$CLEAN_CELL_DATA_AFTER_MEASURE" == "1" ]]; then
+      rm -rf "$tree_data"
+    fi
+  done
 
   if [[ "$INCLUDE_MONGO" == "1" ]]; then
     local mongo_config="mongo_${config_suffix}"
@@ -751,14 +771,20 @@ run_cell() {
         rm -rf "$mongo_data"
       fi
     fi
-    if [[ "$tree_cell_ok" == "true" && "$mongo_cell_ok" == "true" ]]; then
-      printf "treedb\t%s\t%s\t%s\t%s\t%s\n" "$tree_config" "$DOCS" "$INDEXES" "$tree_raw_rel" "$tree_physical" >>"$MATRIX"
+    if [[ "$any_tree_ok" == "true" && "$mongo_cell_ok" == "true" ]]; then
+      local row
+      for row in "${tree_rows[@]}"; do
+        printf "%s\n" "$row" >>"$MATRIX"
+      done
       printf "mongo\t%s\t%s\t%s\t%s\t%s\n" "$mongo_config" "$DOCS" "$INDEXES" "$mongo_raw_rel" "$mongo_physical" >>"$MATRIX"
     else
-      echo "WARNING: dropping unmatched scaling scenario $scenario from matrix.tsv (treedb_ok=$tree_cell_ok mongo_ok=$mongo_cell_ok)" >&2
+      echo "WARNING: dropping unmatched scaling scenario $scenario from matrix.tsv (treedb_ok=$any_tree_ok mongo_ok=$mongo_cell_ok)" >&2
     fi
-  elif [[ "$tree_cell_ok" == "true" ]]; then
-    printf "treedb\t%s\t%s\t%s\t%s\t%s\n" "$tree_config" "$DOCS" "$INDEXES" "$tree_raw_rel" "$tree_physical" >>"$MATRIX"
+  elif [[ "$any_tree_ok" == "true" ]]; then
+    local row
+    for row in "${tree_rows[@]}"; do
+      printf "%s\n" "$row" >>"$MATRIX"
+    done
   fi
 }
 

@@ -165,6 +165,10 @@ func TestCommandWALSupportMatrixCoversNativeWireReadOnlyCommands(t *testing.T) {
 		"CommandVectorPinSearchSnapshot",
 		"CommandVectorSearchPinned",
 		"CommandVectorClosePinnedSnapshot",
+		"CommandCoveringIndexQuery",
+		"CommandCountDocuments",
+		"CommandDistinct",
+		"CommandEndRetrySessions",
 	} {
 		entry := requireMatrixEntry(t, matrix, "nativewire", command)
 		if entry.Status != "read-only" || entry.Command != "none" {
@@ -196,11 +200,11 @@ func TestCommandWALSupportMatrixDocumentsRejectedCommandsWithPublicError(t *test
 func TestCommandWALSupportMatrixRejectsUnsupportedNativeWireLocalOnlyMutations(t *testing.T) {
 	matrix := loadCommandWALSupportMatrix(t)
 	entry := requireMatrixEntry(t, matrix, "nativewire", "CommandDropCollection")
-	if entry.Status != "WAL-rejected" {
-		t.Fatalf("CommandDropCollection status=%q, want WAL-rejected", entry.Status)
+	if entry.Status != "WAL-supported" {
+		t.Fatalf("CommandDropCollection status=%q, want WAL-supported", entry.Status)
 	}
-	if entry.Command != "future catalog collection drop" {
-		t.Fatalf("CommandDropCollection command=%q, want future catalog collection drop", entry.Command)
+	if entry.Command != "CatalogDropCollection" {
+		t.Fatalf("CommandDropCollection command=%q, want CatalogDropCollection", entry.Command)
 	}
 }
 
@@ -383,12 +387,20 @@ func nativeWireCommandName(t *testing.T, id iwire.CommandID) string {
 		return "CommandDropTextIndex"
 	case iwire.CommandDropCollection:
 		return "CommandDropCollection"
+	case iwire.CommandDropCollectionsByPrefix:
+		return "CommandDropCollectionsByPrefix"
 	case iwire.CommandInsertBatch:
 		return "CommandInsertBatch"
 	case iwire.CommandReplaceBatch:
 		return "CommandReplaceBatch"
 	case iwire.CommandUpdateBSONSet:
 		return "CommandUpdateBSONSet"
+	case iwire.CommandMutateDocuments:
+		return "CommandMutateDocuments"
+	case iwire.CommandDeleteByFilter:
+		return "CommandDeleteByFilter"
+	case iwire.CommandFindAndModify:
+		return "CommandFindAndModify"
 	case iwire.CommandTypedDocumentUpsert:
 		return "CommandTypedDocumentUpsert"
 	case iwire.CommandVectorInsert:

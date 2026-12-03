@@ -28345,7 +28345,7 @@ func normalizeIndexValueType(valueType IndexValueType) (IndexValueType, error) {
 	case IndexValueString, IndexValueBool, IndexValueInt64, IndexValueDouble, IndexValueBSONOrderedV2:
 		return valueType, nil
 	case "":
-		return "", errors.New("value_type is required")
+		return IndexValueBSONOrderedV2, nil
 	default:
 		return "", fmt.Errorf("unsupported value_type %q", valueType)
 	}

@@ -61,6 +61,7 @@ func AllCommandRowsV1() []CommandRowV1 {
 		nativewire.CommandOpenCollection,
 		nativewire.CommandCloseCollection,
 		nativewire.CommandDropCollection,
+		nativewire.CommandDropCollectionsByPrefix,
 		nativewire.CommandInsertBatch,
 		nativewire.CommandReplaceBatch,
 		nativewire.CommandDeleteBatch,
@@ -68,6 +69,9 @@ func AllCommandRowsV1() []CommandRowV1 {
 		nativewire.CommandFlushAll,
 		nativewire.CommandCheckpoint,
 		nativewire.CommandUpdateBSONSet,
+		nativewire.CommandMutateDocuments,
+		nativewire.CommandDeleteByFilter,
+		nativewire.CommandFindAndModify,
 		nativewire.CommandGetMany,
 		nativewire.CommandIndexLookup,
 		nativewire.CommandIndexRange,
@@ -91,6 +95,10 @@ func AllCommandRowsV1() []CommandRowV1 {
 		nativewire.CommandTypedMetadataUpdate,
 		nativewire.CommandSplitVectorInsertV1,
 		nativewire.CommandVectorPrepareV1,
+		nativewire.CommandCoveringIndexQuery,
+		nativewire.CommandCountDocuments,
+		nativewire.CommandDistinct,
+		nativewire.CommandEndRetrySessions,
 	}
 	rows := make([]CommandRowV1, 0, len(ids))
 	for _, id := range ids {
@@ -111,13 +119,14 @@ var commandRowsV1 = map[nativewire.CommandID]CommandRowV1{
 		"first vertical-slice contract; duplicates fail closed until durable result replay lands",
 	),
 
-	nativewire.CommandCreateIndex:       rejectedRow(nativewire.CommandCreateIndex, "CommandCreateIndex", "create_index", "WAL-rejected", "future catalog index create", "future_rejected_v1", "index DDL is deterministic at native-wire level but has no accepted R3a command-WAL payload/recovery contract"),
-	nativewire.CommandDropIndex:         rejectedRow(nativewire.CommandDropIndex, "CommandDropIndex", "drop_index", "WAL-rejected", "future catalog index drop", "future_rejected_v1", "index DDL is deterministic at native-wire level but has no accepted R3a command-WAL payload/recovery contract"),
-	nativewire.CommandCreateVectorIndex: rejectedRow(nativewire.CommandCreateVectorIndex, "CommandCreateVectorIndex", "create_vector_index", "WAL-rejected", "future catalog vector index create", "future_rejected_v1", "local-only vector index DDL has no accepted R3a command-WAL payload/recovery contract"),
-	nativewire.CommandDropVectorIndex:   rejectedRow(nativewire.CommandDropVectorIndex, "CommandDropVectorIndex", "drop_vector_index", "WAL-rejected", "future catalog vector index drop", "future_rejected_v1", "local-only vector index DDL has no accepted R3a command-WAL payload/recovery contract"),
-	nativewire.CommandCreateTextIndex:   rejectedRow(nativewire.CommandCreateTextIndex, "CommandCreateTextIndex", "create_text_index", "WAL-rejected", "future catalog text index create", "future_rejected_v1", "local-only text index DDL has no accepted R3a command-WAL payload/recovery contract"),
-	nativewire.CommandDropTextIndex:     rejectedRow(nativewire.CommandDropTextIndex, "CommandDropTextIndex", "drop_text_index", "WAL-rejected", "future catalog text index drop", "future_rejected_v1", "local-only text index DDL has no accepted R3a command-WAL payload/recovery contract"),
-	nativewire.CommandDropCollection:    rejectedRow(nativewire.CommandDropCollection, "CommandDropCollection", "drop_collection", "WAL-rejected", "future catalog collection drop", "local_only_rejected_v1", "collection drop is local-only/rejected until catalog payloads and recovery tests exist"),
+	nativewire.CommandCreateIndex:             rejectedRow(nativewire.CommandCreateIndex, "CommandCreateIndex", "create_index", "WAL-rejected", "future catalog index create", "future_rejected_v1", "index DDL is deterministic at native-wire level but has no accepted R3a command-WAL payload/recovery contract"),
+	nativewire.CommandDropIndex:               rejectedRow(nativewire.CommandDropIndex, "CommandDropIndex", "drop_index", "WAL-rejected", "future catalog index drop", "future_rejected_v1", "index DDL is deterministic at native-wire level but has no accepted R3a command-WAL payload/recovery contract"),
+	nativewire.CommandCreateVectorIndex:       rejectedRow(nativewire.CommandCreateVectorIndex, "CommandCreateVectorIndex", "create_vector_index", "WAL-rejected", "future catalog vector index create", "future_rejected_v1", "local-only vector index DDL has no accepted R3a command-WAL payload/recovery contract"),
+	nativewire.CommandDropVectorIndex:         rejectedRow(nativewire.CommandDropVectorIndex, "CommandDropVectorIndex", "drop_vector_index", "WAL-rejected", "future catalog vector index drop", "future_rejected_v1", "local-only vector index DDL has no accepted R3a command-WAL payload/recovery contract"),
+	nativewire.CommandCreateTextIndex:         rejectedRow(nativewire.CommandCreateTextIndex, "CommandCreateTextIndex", "create_text_index", "WAL-rejected", "future catalog text index create", "future_rejected_v1", "local-only text index DDL has no accepted R3a command-WAL payload/recovery contract"),
+	nativewire.CommandDropTextIndex:           rejectedRow(nativewire.CommandDropTextIndex, "CommandDropTextIndex", "drop_text_index", "WAL-rejected", "future catalog text index drop", "future_rejected_v1", "local-only text index DDL has no accepted R3a command-WAL payload/recovery contract"),
+	nativewire.CommandDropCollection:          rejectedRow(nativewire.CommandDropCollection, "CommandDropCollection", "drop_collection", "WAL-supported", "CatalogDropCollection", "local_only_mutation_v1", "local-only collection drop lowers to CatalogDropCollectionV1"),
+	nativewire.CommandDropCollectionsByPrefix: rejectedRow(nativewire.CommandDropCollectionsByPrefix, "CommandDropCollectionsByPrefix", "drop_collections_by_prefix", "WAL-supported", "CatalogDropCollection", "local_only_mutation_v1", "local-only prefix collection drop lowers each drop to CatalogDropCollectionV1"),
 
 	nativewire.CommandInsertBatch:   acceptedRow(nativewire.CommandInsertBatch, "CommandInsertBatch", "insert_batch", "CollectionInsertBatchByID", "native-wire deterministic entry fixture", "accepted mutation widening slice; deterministic IDs/documents lower to collection command-WAL payload"),
 	nativewire.CommandReplaceBatch:  acceptedRow(nativewire.CommandReplaceBatch, "CommandReplaceBatch", "replace_batch", "CollectionUpdateBatchByID", "native-wire deterministic entry fixture", "accepted mutation widening slice; existing-only replacements lower to collection update command-WAL payload"),
@@ -130,6 +139,9 @@ var commandRowsV1 = map[nativewire.CommandID]CommandRowV1{
 	nativewire.CommandVectorDelete:        rejectedRow(nativewire.CommandVectorDelete, "CommandVectorDelete", "vector_delete", "WAL-supported", "CollectionDeleteBatchByID (via fixed-peer Raft owner)", "local_only_mutation_v1", "public colocated exact-ID deletion lowers to the existing scoped deterministic delete; original outcome is atomic SystemRoot metadata"),
 	nativewire.CommandTypedSourceReplace:  rejectedRow(nativewire.CommandTypedSourceReplace, "CommandTypedSourceReplace", "typed_source_replace", "WAL-supported", "CollectionReplaceSourceByID (typed format 12 or delete-only format 10)", "local_only_mutation_v1", "typed source replacement has a local atomic command-WAL/replay contract but no replicated deterministic-entry contract"),
 	nativewire.CommandTypedMetadataUpdate: rejectedRow(nativewire.CommandTypedMetadataUpdate, "CommandTypedMetadataUpdate", "typed_metadata_update", "WAL-supported", "CollectionUpdateBatchByID (typed metadata format 13)", "local_only_mutation_v1", "typed metadata update has a local partial command-WAL/replay contract but no replicated deterministic-entry contract"),
+	nativewire.CommandMutateDocuments:     rejectedRow(nativewire.CommandMutateDocuments, "CommandMutateDocuments", "mutate_documents", "WAL-supported", "CollectionUpdateBatchByID", "local_only_mutation_v1", "local-only multi-format document mutation lowers to local collection update/insert command-WAL payloads"),
+	nativewire.CommandDeleteByFilter:      rejectedRow(nativewire.CommandDeleteByFilter, "CommandDeleteByFilter", "delete_by_filter", "WAL-supported", "CollectionDeleteBatchByID", "local_only_mutation_v1", "local-only filter delete lowers to local collection delete command-WAL payloads"),
+	nativewire.CommandFindAndModify:       rejectedRow(nativewire.CommandFindAndModify, "CommandFindAndModify", "find_and_modify", "WAL-supported", "CollectionUpdateBatchByID", "local_only_mutation_v1", "local-only atomic findAndModify lowers to local collection update/insert/delete command-WAL payloads"),
 
 	nativewire.CommandFlushCollection: rejectedRow(nativewire.CommandFlushCollection, "CommandFlushCollection", "flush_collection", "WAL-supported", "local durability barrier", "local_only_barrier_v1", "local durability barriers are not replicated command identity"),
 	nativewire.CommandFlushAll:        rejectedRow(nativewire.CommandFlushAll, "CommandFlushAll", "flush_all", "WAL-supported", "local durability barrier", "local_only_barrier_v1", "local durability barriers are not replicated command identity"),
@@ -154,6 +166,10 @@ var commandRowsV1 = map[nativewire.CommandID]CommandRowV1{
 	nativewire.CommandVectorSearchPinned:        rejectedRow(nativewire.CommandVectorSearchPinned, "CommandVectorSearchPinned", "vector_search_pinned", "read-only", "none", "read_rejected_v1", "pinned vector searches are connection-local read state"),
 	nativewire.CommandVectorClosePinnedSnapshot: rejectedRow(nativewire.CommandVectorClosePinnedSnapshot, "CommandVectorClosePinnedSnapshot", "vector_close_pinned_snapshot", "read-only", "none", "read_rejected_v1", "vector snapshot close is connection-local read state"),
 	nativewire.CommandDenseVectorSearch:         rejectedRow(nativewire.CommandDenseVectorSearch, "CommandDenseVectorSearch", "dense_vector_search", "read-only", "none", "read_rejected_v1", "dense vector searches are not replicated mutations"),
+	nativewire.CommandCoveringIndexQuery:        rejectedRow(nativewire.CommandCoveringIndexQuery, "CommandCoveringIndexQuery", "covering_index_query", "read-only", "none", "read_rejected_v1", "covering index queries are read-only"),
+	nativewire.CommandCountDocuments:            rejectedRow(nativewire.CommandCountDocuments, "CommandCountDocuments", "count_documents", "read-only", "none", "read_rejected_v1", "count queries are read-only"),
+	nativewire.CommandDistinct:                  rejectedRow(nativewire.CommandDistinct, "CommandDistinct", "distinct", "read-only", "none", "read_rejected_v1", "distinct queries are read-only"),
+	nativewire.CommandEndRetrySessions:          rejectedRow(nativewire.CommandEndRetrySessions, "CommandEndRetrySessions", "end_retry_sessions", "read-only", "none", "read_rejected_v1", "in-memory retry cache eviction does not mutate durable storage"),
 }
 
 func acceptedRow(id nativewire.CommandID, nativeWireCommand, commandName, walKind, bytes, reason string) CommandRowV1 {

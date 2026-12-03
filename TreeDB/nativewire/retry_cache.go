@@ -1,0 +1,273 @@
+package nativewire
+
+import (
+	"context"
+	"encoding/binary"
+	"sync"
+
+	iwire "github.com/snissn/gomap/TreeDB/internal/nativewire"
+)
+
+const (
+	retryWriteKeyEncodedLen    = 28 // 16-byte sessionUUID + 8-byte txnNumber + 4-byte stmtID
+	retryCacheShardCount       = 64
+	retryCacheMaxSessionsShard = 256
+	retryCacheMaxBytesShard    = 1 << 20   // 1 MiB per shard (64 MiB total max)
+	retryCacheMaxSingleReply   = 256 << 10 // 256 KiB max cached reply
+)
+
+// RetryWriteKey identifies one retryable write attempt within a logical session.
+type RetryWriteKey struct {
+	SessionUUID [16]byte
+	TxnNumber   int64
+	StmtID      int32
+}
+
+type retryWriteKeyCtxKey struct{}
+
+// WithRetryWriteKey attaches a RetryWriteKey to ctx so subsequent nativewire
+// write calls emit SectionRetryWriteKey (154) and participate in single-flight
+// server-side idempotent replay. Calls without WithRetryWriteKey incur zero
+// retry-cache overhead.
+func WithRetryWriteKey(ctx context.Context, sessionUUID [16]byte, txnNumber int64, stmtID int32) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, retryWriteKeyCtxKey{}, RetryWriteKey{
+		SessionUUID: sessionUUID,
+		TxnNumber:   txnNumber,
+		StmtID:      stmtID,
+	})
+}
+
+func retryWriteKeyFromContext(ctx context.Context) (RetryWriteKey, bool) {
+	if ctx == nil {
+		return RetryWriteKey{}, false
+	}
+	k, ok := ctx.Value(retryWriteKeyCtxKey{}).(RetryWriteKey)
+	return k, ok
+}
+
+func appendRetryWriteKey(dst []byte, k RetryWriteKey) []byte {
+	var buf [retryWriteKeyEncodedLen]byte
+	copy(buf[0:16], k.SessionUUID[:])
+	binary.LittleEndian.PutUint64(buf[16:24], uint64(k.TxnNumber))
+	binary.LittleEndian.PutUint32(buf[24:28], uint32(k.StmtID))
+	return append(dst, buf[:]...)
+}
+
+func decodeRetryWriteKey(raw []byte) (RetryWriteKey, error) {
+	if len(raw) != retryWriteKeyEncodedLen {
+		return RetryWriteKey{}, protocolError(iwire.ErrMalformedFrame, "retry_write_key length %d != %d", len(raw), retryWriteKeyEncodedLen)
+	}
+	var k RetryWriteKey
+	copy(k.SessionUUID[:], raw[0:16])
+	k.TxnNumber = int64(binary.LittleEndian.Uint64(raw[16:24]))
+	k.StmtID = int32(binary.LittleEndian.Uint32(raw[24:28]))
+	if k.TxnNumber <= 0 {
+		return RetryWriteKey{}, protocolError(iwire.ErrInvalidCommand, "retry_write_key txnNumber must be positive")
+	}
+	return k, nil
+}
+
+type retryStmtEntry struct {
+	reply  []byte
+	synced bool
+}
+
+type retrySessionEntry struct {
+	txnNumber int64
+	stmts     map[int32]retryStmtEntry
+	bytes     int
+	lruIndex  int
+	inFlight  map[int32]*retryInFlight
+}
+
+type retryInFlight struct {
+	done   chan struct{}
+	reply  []byte
+	synced bool
+	err    error
+}
+
+type retryCacheShard struct {
+	mu       sync.Mutex
+	sessions map[[16]byte]*retrySessionEntry
+	order    [][16]byte // simple FIFO/LRU eviction ring
+	bytes    int
+}
+
+type nativeRetryWriteCache struct {
+	shards [retryCacheShardCount]retryCacheShard
+}
+
+func (c *nativeRetryWriteCache) shardFor(uuid [16]byte) *retryCacheShard {
+	h := uint32(uuid[0]) ^ (uint32(uuid[1]) << 8) ^ (uint32(uuid[15]) << 1)
+	return &c.shards[h&(retryCacheShardCount-1)]
+}
+
+type retryReserveOutcome uint8
+
+const (
+	retryOutcomeExecute retryReserveOutcome = iota
+	retryOutcomeReplay
+	retryOutcomeStaleTxn
+)
+
+type retryReservation struct {
+	shard    *retryCacheShard
+	key      RetryWriteKey
+	inFlight *retryInFlight
+}
+
+// Reserve checks the sharded retry cache for key.
+//   - On hit (same txnNumber + stmtID already completed): copies the cached
+//     response body directly into dst (0 allocs when cap(dst) >= len(reply))
+//     and returns (retryOutcomeReplay, out, synced, nil, nil).
+//   - On concurrent in-flight duplicate: waits for the leader to finish and
+//     returns its outcome.
+//   - On stale txnNumber (< cached txnNumber for session): returns
+//     retryOutcomeStaleTxn.
+//   - On miss: installs a single-flight reservation and returns
+//     retryOutcomeExecute. Caller MUST call Complete(res, reply, synced, err).
+func (c *nativeRetryWriteCache) Reserve(key RetryWriteKey, dst []byte) (retryReserveOutcome, []byte, bool, *retryReservation, error) {
+	sh := c.shardFor(key.SessionUUID)
+	for {
+		sh.mu.Lock()
+		if sh.sessions == nil {
+			sh.sessions = make(map[[16]byte]*retrySessionEntry, 16)
+		}
+		sess, exists := sh.sessions[key.SessionUUID]
+		if exists {
+			if key.TxnNumber < sess.txnNumber {
+				sh.mu.Unlock()
+				return retryOutcomeStaleTxn, nil, false, nil, protocolError(iwire.ErrIdempotencyConflict, "stale retryable write txnNumber %d < %d", key.TxnNumber, sess.txnNumber)
+			}
+			if key.TxnNumber == sess.txnNumber {
+				if entry, ok := sess.stmts[key.StmtID]; ok {
+					out := append(dst[:0], entry.reply...)
+					synced := entry.synced
+					sh.mu.Unlock()
+					return retryOutcomeReplay, out, synced, nil, nil
+				}
+				if inflight, ok := sess.inFlight[key.StmtID]; ok {
+					sh.mu.Unlock()
+					<-inflight.done
+					if inflight.err != nil {
+						return retryOutcomeReplay, nil, false, nil, inflight.err
+					}
+					if inflight.reply != nil {
+						out := append(dst[:0], inflight.reply...)
+						return retryOutcomeReplay, out, inflight.synced, nil, nil
+					}
+					continue
+				}
+			} else {
+				// Newer txnNumber supersedes previous txnNumber for this session.
+				sh.bytes -= sess.bytes
+				clear(sess.stmts)
+				sess.bytes = 0
+				sess.txnNumber = key.TxnNumber
+			}
+		} else {
+			if len(sh.sessions) >= retryCacheMaxSessionsShard {
+				sh.evictOldestLocked()
+			}
+			sess = &retrySessionEntry{
+				txnNumber: key.TxnNumber,
+				stmts:     make(map[int32]retryStmtEntry, 2),
+				inFlight:  make(map[int32]*retryInFlight, 1),
+			}
+			sh.sessions[key.SessionUUID] = sess
+			sh.order = append(sh.order, key.SessionUUID)
+		}
+
+		if sess.inFlight == nil {
+			sess.inFlight = make(map[int32]*retryInFlight, 1)
+		}
+		inf := &retryInFlight{done: make(chan struct{})}
+		sess.inFlight[key.StmtID] = inf
+		sh.mu.Unlock()
+		return retryOutcomeExecute, nil, false, &retryReservation{
+			shard:    sh,
+			key:      key,
+			inFlight: inf,
+		}, nil
+	}
+}
+
+// Complete finishes a single-flight reservation, caching reply if err == nil and
+// len(reply) <= retryCacheMaxSingleReply.
+func (c *nativeRetryWriteCache) Complete(res *retryReservation, reply []byte, synced bool, err error) {
+	if res == nil || res.shard == nil || res.inFlight == nil {
+		return
+	}
+	sh := res.shard
+	sh.mu.Lock()
+	var owned []byte
+	if err == nil && len(reply) <= retryCacheMaxSingleReply {
+		owned = make([]byte, len(reply))
+		copy(owned, reply)
+		if sess, ok := sh.sessions[res.key.SessionUUID]; ok && sess.txnNumber == res.key.TxnNumber {
+			if prev, exists := sess.stmts[res.key.StmtID]; exists {
+				sess.bytes -= len(prev.reply)
+				sh.bytes -= len(prev.reply)
+			}
+			sess.stmts[res.key.StmtID] = retryStmtEntry{reply: owned, synced: synced}
+			sess.bytes += len(owned)
+			sh.bytes += len(owned)
+			for sh.bytes > retryCacheMaxBytesShard && len(sh.sessions) > 1 {
+				sh.evictOldestLocked()
+			}
+		}
+	}
+	if sess, ok := sh.sessions[res.key.SessionUUID]; ok {
+		delete(sess.inFlight, res.key.StmtID)
+	}
+	res.inFlight.reply = owned
+	res.inFlight.synced = synced
+	res.inFlight.err = err
+	close(res.inFlight.done)
+	sh.mu.Unlock()
+}
+
+// MarkSynced updates a cached reply's synced bit after a replay satisfied AckSynced.
+func (c *nativeRetryWriteCache) MarkSynced(key RetryWriteKey) {
+	sh := c.shardFor(key.SessionUUID)
+	sh.mu.Lock()
+	if sess, ok := sh.sessions[key.SessionUUID]; ok && sess.txnNumber == key.TxnNumber {
+		if entry, ok := sess.stmts[key.StmtID]; ok {
+			entry.synced = true
+			sess.stmts[key.StmtID] = entry
+		}
+	}
+	sh.mu.Unlock()
+}
+
+// EndSessions removes cached state for the given session UUIDs.
+func (c *nativeRetryWriteCache) EndSessions(uuids [][16]byte) int {
+	removed := 0
+	for _, uuid := range uuids {
+		sh := c.shardFor(uuid)
+		sh.mu.Lock()
+		if sess, ok := sh.sessions[uuid]; ok {
+			sh.bytes -= sess.bytes
+			delete(sh.sessions, uuid)
+			removed++
+		}
+		sh.mu.Unlock()
+	}
+	return removed
+}
+
+func (sh *retryCacheShard) evictOldestLocked() {
+	for len(sh.order) > 0 {
+		oldest := sh.order[0]
+		sh.order = sh.order[1:]
+		if sess, ok := sh.sessions[oldest]; ok {
+			sh.bytes -= sess.bytes
+			delete(sh.sessions, oldest)
+			return
+		}
+	}
+}

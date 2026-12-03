@@ -19233,12 +19233,15 @@ func TestCollectionIndexValueTypeIsRequired(t *testing.T) {
 	defer func() { _ = d.Close() }()
 
 	mgr := NewCollectionManager(d)
-	_, err = mgr.CreateCollection(&CollectionMeta{
-		Name:    "users",
+	created, err := mgr.CreateCollection(&CollectionMeta{
+		Name:    "users_default_v2",
 		Indexes: []IndexDefinition{{Name: "city", Field: "city"}},
 	})
-	if err == nil || !strings.Contains(err.Error(), "value_type is required") {
-		t.Fatalf("missing value type err=%v want value_type is required", err)
+	if err != nil {
+		t.Fatalf("empty value type CreateCollection failed: %v", err)
+	}
+	if len(created.Indexes) != 1 || created.Indexes[0].ValueType != IndexValueBSONOrderedV2 {
+		t.Fatalf("empty value type normalized to %+v want %q", created.Indexes, IndexValueBSONOrderedV2)
 	}
 	_, err = mgr.CreateCollection(&CollectionMeta{
 		Name:    "users",

@@ -55,6 +55,9 @@ MONGO_PING_SWEEP="${MONGO_PING_SWEEP:-1,2,4,8,16,32,64}"
 MONGO_TREEDB_PROFILE="${MONGO_TREEDB_PROFILE:-}"
 MONGO_TREEDB_OPEN_MODE="${MONGO_TREEDB_OPEN_MODE:-legacy}"
 MONGO_TREEDB_MEMTABLE_MODE="${MONGO_TREEDB_MEMTABLE_MODE:-}"
+MONGO_TREEDB_SPECS="${MONGO_TREEDB_SPECS:-bson:driver-command-raw,template-v1:native-wire-tcp,bson:native-wire-tcp,json:native-wire-tcp}"
+MONGO_TIER1_PHASES="${MONGO_TIER1_PHASES:-all}"
+MONGO_TIER1_OPS="${MONGO_TIER1_OPS:-}"
 CLEAN_CELL_DATA_AFTER_MEASURE="${CLEAN_CELL_DATA_AFTER_MEASURE:-true}"
 TIMEOUT="${TIMEOUT:-120m}"
 TITLE="${TITLE:-TreeDB Benchmark Run Report}"
@@ -924,6 +927,9 @@ run_mongo_full_sweep() {
     "${MONGO_TREEDB_ENV_ARGS[@]}" \
     TREEDB_DOCUMENT_FORMATS=bson \
     TREEDB_CLIENT_MODES=driver-command-raw \
+    TREEDB_SPECS="$MONGO_TREEDB_SPECS" \
+    TIER1_PHASES="$MONGO_TIER1_PHASES" \
+    TIER1_OPS="$MONGO_TIER1_OPS" \
     MONGO_CLIENT_MODES=driver-command-raw \
     BATCH_SIZE="$MONGO_BATCH_SIZE" \
     INSERT_PRODUCERS="$INSERT_PRODUCERS" \
@@ -964,6 +970,7 @@ run_mongo_load_modes() {
     "${MONGO_TREEDB_ENV_ARGS[@]}" \
     TREEDB_DOCUMENT_FORMATS=bson \
     TREEDB_CLIENT_MODES="driver driver-command driver-command-raw raw-wire-tcp raw-wire" \
+    TREEDB_SPECS="bson:driver,bson:driver-command,bson:driver-command-raw,bson:raw-wire-tcp,bson:raw-wire,template-v1:native-wire-tcp,bson:native-wire-tcp,json:native-wire-tcp,template-v1:native-wire-inproc,bson:native-wire-inproc,json:native-wire-inproc" \
     MONGO_CLIENT_MODES="driver driver-command driver-command-raw driver-unack" \
     BATCH_SIZE="$MONGO_BATCH_SIZE" \
     INSERT_PRODUCERS="$INSERT_PRODUCERS" \
@@ -1017,6 +1024,7 @@ run_mongo_load_scaling() {
   mongo_treedb_env_args
   run_logged mongo_load_scaling env \
     "${MONGO_TREEDB_ENV_ARGS[@]}" \
+    TREEDB_SPECS="$MONGO_TREEDB_SPECS" \
     MONGO_MAX_POOL_SIZE="$MONGO_MAX_POOL_SIZE" \
     MONGO_MAX_CONNECTING="$MONGO_MAX_CONNECTING" \
     ${MONGO_LOAD_SCALING_MAX_INDEX_ENTRIES:+MAX_INDEX_ENTRIES="$MONGO_LOAD_SCALING_MAX_INDEX_ENTRIES"} \
@@ -1045,6 +1053,7 @@ run_mongo_scaling() {
   for indexes in $INDEXES_LIST; do
     run_logged "mongo_scaling_indexes_${indexes}" env \
       "${MONGO_TREEDB_ENV_ARGS[@]}" \
+      TREEDB_SPECS="$MONGO_TREEDB_SPECS" \
       MONGO_MAX_POOL_SIZE="$MONGO_MAX_POOL_SIZE" \
       MONGO_MAX_CONNECTING="$MONGO_MAX_CONNECTING" \
       ${MONGO_SCALING_CELL_TIMEOUT:+CELL_TIMEOUT="$MONGO_SCALING_CELL_TIMEOUT"} \

@@ -24,6 +24,10 @@ const (
 	TemplateV1PatchSet TemplateV1PatchOp = iota + 1
 	TemplateV1PatchInc
 	TemplateV1PatchUnset
+	TemplateV1PatchMin
+	TemplateV1PatchMax
+	TemplateV1PatchMul
+	TemplateV1PatchCurrentDate
 )
 
 // TemplateV1PatchValueKind identifies the concrete value type stored in TemplateV1PatchValue.
@@ -345,17 +349,41 @@ func validateTemplateV1PatchOpValue(p *TemplateV1FieldPatch) error {
 		default:
 			return fmt.Errorf("collections: unsupported template-v1 patch value kind %d", p.Value.Kind)
 		}
-	case TemplateV1PatchInc:
+	case TemplateV1PatchInc, TemplateV1PatchMul:
 		switch p.Value.Kind {
 		case TemplateV1PatchValueInt64:
 			return nil
 		case TemplateV1PatchValueFloat64:
 			if math.IsNaN(p.Value.Float64) || math.IsInf(p.Value.Float64, 0) {
-				return errors.New("collections: template-v1 $inc float64 cannot be NaN or Inf")
+				return errors.New("collections: template-v1 numeric patch float64 cannot be NaN or Inf")
 			}
 			return nil
 		default:
-			return errors.New("collections: template-v1 $inc requires an int64 or float64 delta")
+			return errors.New("collections: template-v1 numeric patch requires an int64 or float64 operand")
+		}
+	case TemplateV1PatchMin, TemplateV1PatchMax:
+		switch p.Value.Kind {
+		case TemplateV1PatchValueNull, TemplateV1PatchValueBool, TemplateV1PatchValueInt64, TemplateV1PatchValueString:
+			return nil
+		case TemplateV1PatchValueFloat64:
+			if math.IsNaN(p.Value.Float64) || math.IsInf(p.Value.Float64, 0) {
+				return errors.New("collections: template-v1 $min/$max float64 cannot be NaN or Inf")
+			}
+			return nil
+		case TemplateV1PatchValueJSONNumber:
+			if p.Value.Str == "" || !isValidTemplateV1JSONNumber(p.Value.Str) {
+				return fmt.Errorf("collections: invalid template-v1 $min/$max JSON number %q", p.Value.Str)
+			}
+			return nil
+		default:
+			return errors.New("collections: template-v1 $min/$max requires a comparable scalar operand")
+		}
+	case TemplateV1PatchCurrentDate:
+		switch p.Value.Kind {
+		case TemplateV1PatchValueString, TemplateV1PatchValueInt64:
+			return nil
+		default:
+			return errors.New("collections: template-v1 $currentDate requires string or int64 timestamp value")
 		}
 	case TemplateV1PatchUnset:
 		return nil
@@ -770,6 +798,264 @@ func appendIncSlotValue(dst []byte, existing []byte, delta TemplateV1PatchValue,
 	}
 }
 
+func checkedMulInt64Patch(a, b int64) (int64, bool) {
+	if a == 0 || b == 0 {
+		return 0, true
+	}
+	if (a == math.MinInt64 && b == -1) || (b == math.MinInt64 && a == -1) {
+		return 0, false
+	}
+	prod := a * b
+	if prod/b != a {
+		return 0, false
+	}
+	return prod, true
+}
+
+// appendMulSlotValue applies $mul(factor) to an existing encoded slot value.
+func appendMulSlotValue(dst []byte, existing []byte, factor TemplateV1PatchValue, numBuf *[32]byte) ([]byte, bool, error) {
+	if len(existing) == 0 {
+		return dst, false, errors.New("collections: malformed template-v1 slot value")
+	}
+	switch existing[0] {
+	case templateV1KindJSONNumber:
+		pos := 1
+		n, err := readTemplateV1Uvarint(existing, &pos)
+		if err != nil || n > uint64(len(existing)-pos) || pos+int(n) != len(existing) {
+			return dst, false, errors.New("collections: malformed template-v1 JSON number")
+		}
+		numBytes := existing[pos : pos+int(n)]
+		if factor.Kind == TemplateV1PatchValueInt64 {
+			if cur, ok := parseInt64Bytes(numBytes); ok {
+				next, ok := checkedMulInt64Patch(cur, factor.Int64)
+				if !ok {
+					return dst, false, errors.New("collections: template-v1 $mul int64 overflow")
+				}
+				if next == cur {
+					return dst, false, nil
+				}
+				nb := strconv.AppendInt(numBuf[:0], next, 10)
+				dst = append(dst, templateV1KindJSONNumber)
+				dst = appendTemplateV1Uvarint(dst, uint64(len(nb)))
+				return append(dst, nb...), true, nil
+			}
+			curF, err := parseFloat64Bytes(numBytes)
+			if err != nil {
+				return dst, false, err
+			}
+			nextF := curF * float64(factor.Int64)
+			if math.IsNaN(nextF) || math.IsInf(nextF, 0) {
+				return dst, false, errors.New("collections: template-v1 $mul float64 overflow")
+			}
+			if nextF == curF {
+				return dst, false, nil
+			}
+			dst = append(dst, templateV1KindFloat64)
+			var buf [8]byte
+			binary.BigEndian.PutUint64(buf[:], math.Float64bits(nextF))
+			return append(dst, buf[:]...), true, nil
+		}
+		curF, err := parseFloat64Bytes(numBytes)
+		if err != nil {
+			return dst, false, err
+		}
+		nextF := curF * factor.Float64
+		if math.IsNaN(nextF) || math.IsInf(nextF, 0) {
+			return dst, false, errors.New("collections: template-v1 $mul float64 overflow")
+		}
+		if nextF == curF {
+			return dst, false, nil
+		}
+		dst = append(dst, templateV1KindFloat64)
+		var buf [8]byte
+		binary.BigEndian.PutUint64(buf[:], math.Float64bits(nextF))
+		return append(dst, buf[:]...), true, nil
+	case templateV1KindFloat64:
+		if len(existing) != 9 {
+			return dst, false, errors.New("collections: malformed template-v1 float64")
+		}
+		curBits := binary.BigEndian.Uint64(existing[1:9])
+		curF := math.Float64frombits(curBits)
+		var nextF float64
+		if factor.Kind == TemplateV1PatchValueInt64 {
+			nextF = curF * float64(factor.Int64)
+		} else {
+			nextF = curF * factor.Float64
+		}
+		if math.IsNaN(nextF) || math.IsInf(nextF, 0) {
+			return dst, false, errors.New("collections: template-v1 $mul float64 overflow")
+		}
+		nextBits := math.Float64bits(nextF)
+		if nextBits == curBits {
+			return dst, false, nil
+		}
+		dst = append(dst, templateV1KindFloat64)
+		var buf [8]byte
+		binary.BigEndian.PutUint64(buf[:], nextBits)
+		return append(dst, buf[:]...), true, nil
+	default:
+		return dst, false, ErrTemplateV1PatchNonNumeric
+	}
+}
+
+func templateV1SlotScalarRank(existing []byte) (int, error) {
+	if len(existing) == 0 {
+		return 0, errors.New("collections: malformed template-v1 slot value")
+	}
+	switch existing[0] {
+	case templateV1KindNull:
+		return 1, nil
+	case templateV1KindJSONNumber, templateV1KindFloat64:
+		return 2, nil
+	case templateV1KindString:
+		return 3, nil
+	case templateV1KindFalse, templateV1KindTrue:
+		return 4, nil
+	default:
+		return 0, errors.New("collections: template-v1 $min/$max unsupported existing field type")
+	}
+}
+
+func templateV1PatchValueRank(v TemplateV1PatchValue) (int, error) {
+	switch v.Kind {
+	case TemplateV1PatchValueNull:
+		return 1, nil
+	case TemplateV1PatchValueInt64, TemplateV1PatchValueFloat64, TemplateV1PatchValueJSONNumber:
+		return 2, nil
+	case TemplateV1PatchValueString:
+		return 3, nil
+	case TemplateV1PatchValueBool:
+		return 4, nil
+	default:
+		return 0, errors.New("collections: template-v1 $min/$max unsupported operand type")
+	}
+}
+
+func compareTemplateV1SlotWithPatchValue(existing []byte, target TemplateV1PatchValue) (int, error) {
+	er, err := templateV1SlotScalarRank(existing)
+	if err != nil {
+		return 0, err
+	}
+	tr, err := templateV1PatchValueRank(target)
+	if err != nil {
+		return 0, err
+	}
+	if er != tr {
+		if er < tr {
+			return -1, nil
+		}
+		return 1, nil
+	}
+	switch er {
+	case 1:
+		return 0, nil
+	case 2:
+		var ef float64
+		var ei int64
+		var eIsInt bool
+		if existing[0] == templateV1KindJSONNumber {
+			pos := 1
+			n, err := readTemplateV1Uvarint(existing, &pos)
+			if err != nil || n > uint64(len(existing)-pos) || pos+int(n) != len(existing) {
+				return 0, errors.New("collections: malformed template-v1 JSON number")
+			}
+			nb := existing[pos : pos+int(n)]
+			if v, ok := parseInt64Bytes(nb); ok {
+				ei, eIsInt = v, true
+				ef = float64(v)
+			} else {
+				ef, err = parseFloat64Bytes(nb)
+				if err != nil {
+					return 0, err
+				}
+			}
+		} else {
+			if len(existing) != 9 {
+				return 0, errors.New("collections: malformed template-v1 float64")
+			}
+			ef = math.Float64frombits(binary.BigEndian.Uint64(existing[1:9]))
+		}
+		var tf float64
+		var ti int64
+		var tIsInt bool
+		switch target.Kind {
+		case TemplateV1PatchValueInt64:
+			ti, tIsInt = target.Int64, true
+			tf = float64(target.Int64)
+		case TemplateV1PatchValueFloat64:
+			tf = target.Float64
+		case TemplateV1PatchValueJSONNumber:
+			if v, ok := parseInt64Bytes([]byte(target.Str)); ok {
+				ti, tIsInt = v, true
+				tf = float64(v)
+			} else {
+				tf, err = parseFloat64Bytes([]byte(target.Str))
+				if err != nil {
+					return 0, err
+				}
+			}
+		}
+		if eIsInt && tIsInt {
+			if ei < ti {
+				return -1, nil
+			}
+			if ei > ti {
+				return 1, nil
+			}
+			return 0, nil
+		}
+		if ef < tf {
+			return -1, nil
+		}
+		if ef > tf {
+			return 1, nil
+		}
+		return 0, nil
+	case 3:
+		pos := 1
+		n, err := readTemplateV1Uvarint(existing, &pos)
+		if err != nil || n > uint64(len(existing)-pos) || pos+int(n) != len(existing) {
+			return 0, errors.New("collections: malformed template-v1 string")
+		}
+		es := string(existing[pos : pos+int(n)])
+		if es < target.Str {
+			return -1, nil
+		}
+		if es > target.Str {
+			return 1, nil
+		}
+		return 0, nil
+	case 4:
+		eb := existing[0] == templateV1KindTrue
+		if eb == target.Bool {
+			return 0, nil
+		}
+		if !eb && target.Bool {
+			return -1, nil
+		}
+		return 1, nil
+	default:
+		return 0, errors.New("collections: template-v1 $min/$max unsupported comparison")
+	}
+}
+
+// appendMinMaxSlotValue applies $min (isMax=false) or $max (isMax=true) to an existing slot.
+func appendMinMaxSlotValue(dst []byte, existing []byte, target TemplateV1PatchValue, isMax bool, numBuf *[32]byte) ([]byte, bool, error) {
+	cmp, err := compareTemplateV1SlotWithPatchValue(existing, target)
+	if err != nil {
+		return dst, false, err
+	}
+	replace := (!isMax && cmp > 0) || (isMax && cmp < 0)
+	if !replace {
+		return dst, false, nil
+	}
+	out, _, err := appendEncodedScalarPatchValue(dst, target, numBuf)
+	if err != nil {
+		return dst, false, err
+	}
+	return out, true, nil
+}
+
 // PatchTemplateV1StoredDocumentInto applies patches to a stored TD1D document
 // without decoding untouched fields.
 //
@@ -890,7 +1176,7 @@ func patchSlottedRootFastPath(
 			case TemplateV1PatchUnset:
 				// Removing an existing field -> schema-change path.
 				return nil, false, true, nil
-			case TemplateV1PatchSet:
+			case TemplateV1PatchSet, TemplateV1PatchCurrentDate:
 				encStart := len(scratch.encBuf)
 				var needsGeneral bool
 				scratch.encBuf, needsGeneral, err = appendEncodedScalarPatchValue(scratch.encBuf, p.Value, &scratch.numBuf)
@@ -916,6 +1202,38 @@ func patchSlottedRootFastPath(
 				encStart := len(scratch.encBuf)
 				var slotChanged bool
 				scratch.encBuf, slotChanged, err = appendIncSlotValue(scratch.encBuf, slotRaw, p.Value, &scratch.numBuf)
+				if err != nil {
+					return nil, false, false, err
+				}
+				if slotChanged {
+					scratch.replacements = append(scratch.replacements, templateV1SlotReplacement{
+						slotIdx:  slotIdx,
+						oldStart: start,
+						oldEnd:   end,
+						encStart: encStart,
+						encEnd:   len(scratch.encBuf),
+					})
+				}
+			case TemplateV1PatchMul:
+				encStart := len(scratch.encBuf)
+				var slotChanged bool
+				scratch.encBuf, slotChanged, err = appendMulSlotValue(scratch.encBuf, slotRaw, p.Value, &scratch.numBuf)
+				if err != nil {
+					return nil, false, false, err
+				}
+				if slotChanged {
+					scratch.replacements = append(scratch.replacements, templateV1SlotReplacement{
+						slotIdx:  slotIdx,
+						oldStart: start,
+						oldEnd:   end,
+						encStart: encStart,
+						encEnd:   len(scratch.encBuf),
+					})
+				}
+			case TemplateV1PatchMin, TemplateV1PatchMax:
+				encStart := len(scratch.encBuf)
+				var slotChanged bool
+				scratch.encBuf, slotChanged, err = appendMinMaxSlotValue(scratch.encBuf, slotRaw, p.Value, p.Op == TemplateV1PatchMax, &scratch.numBuf)
 				if err != nil {
 					return nil, false, false, err
 				}
@@ -1099,7 +1417,7 @@ func patchSlottedNestedFastPath(
 		switch p.Op {
 		case TemplateV1PatchUnset:
 			return dst, false, true, nil
-		case TemplateV1PatchSet:
+		case TemplateV1PatchSet, TemplateV1PatchCurrentDate:
 			encStart := len(scratch.nestedEncBuf)
 			var needsGeneral bool
 			scratch.nestedEncBuf, needsGeneral, err = appendEncodedScalarPatchValue(scratch.nestedEncBuf, p.Value, &scratch.numBuf)
@@ -1124,6 +1442,38 @@ func patchSlottedNestedFastPath(
 			encStart := len(scratch.nestedEncBuf)
 			var slotChanged bool
 			scratch.nestedEncBuf, slotChanged, err = appendIncSlotValue(scratch.nestedEncBuf, slotRaw, p.Value, &scratch.numBuf)
+			if err != nil {
+				return dst, false, false, err
+			}
+			if slotChanged {
+				scratch.nestedRepls = append(scratch.nestedRepls, templateV1SlotReplacement{
+					slotIdx:  slotIdx,
+					oldStart: start,
+					oldEnd:   end,
+					encStart: encStart,
+					encEnd:   len(scratch.nestedEncBuf),
+				})
+			}
+		case TemplateV1PatchMul:
+			encStart := len(scratch.nestedEncBuf)
+			var slotChanged bool
+			scratch.nestedEncBuf, slotChanged, err = appendMulSlotValue(scratch.nestedEncBuf, slotRaw, p.Value, &scratch.numBuf)
+			if err != nil {
+				return dst, false, false, err
+			}
+			if slotChanged {
+				scratch.nestedRepls = append(scratch.nestedRepls, templateV1SlotReplacement{
+					slotIdx:  slotIdx,
+					oldStart: start,
+					oldEnd:   end,
+					encStart: encStart,
+					encEnd:   len(scratch.nestedEncBuf),
+				})
+			}
+		case TemplateV1PatchMin, TemplateV1PatchMax:
+			encStart := len(scratch.nestedEncBuf)
+			var slotChanged bool
+			scratch.nestedEncBuf, slotChanged, err = appendMinMaxSlotValue(scratch.nestedEncBuf, slotRaw, p.Value, p.Op == TemplateV1PatchMax, &scratch.numBuf)
 			if err != nil {
 				return dst, false, false, err
 			}
@@ -1329,7 +1679,8 @@ func (b *patchGeneralBuilder) encodeRawJSONValue(raw []byte) (patchedTemplateFie
 }
 
 func (b *patchGeneralBuilder) encodeLeafSetOrInc(p *TemplateV1FieldPatch, existing []byte, exists bool) (patchedTemplateFieldValue, bool, error) {
-	if p.Op == TemplateV1PatchInc {
+	switch p.Op {
+	case TemplateV1PatchInc:
 		if exists {
 			out, changed, err := appendIncSlotValue(nil, existing, p.Value, &b.numBuf)
 			if err != nil {
@@ -1346,8 +1697,45 @@ func (b *patchGeneralBuilder) encodeLeafSetOrInc(p *TemplateV1FieldPatch, existi
 			return patchedTemplateFieldValue{}, false, err
 		}
 		return patchedTemplateFieldValue{storedRaw: out}, true, nil
+	case TemplateV1PatchMul:
+		if exists {
+			out, changed, err := appendMulSlotValue(nil, existing, p.Value, &b.numBuf)
+			if err != nil {
+				return patchedTemplateFieldValue{}, false, err
+			}
+			if !changed {
+				return patchedTemplateFieldValue{storedRaw: existing}, false, nil
+			}
+			return patchedTemplateFieldValue{storedRaw: out}, true, nil
+		}
+		// $mul on missing field sets field to 0 of the operand's numeric type.
+		zeroVal := TemplateV1PatchValue{Kind: TemplateV1PatchValueInt64, Int64: 0}
+		if p.Value.Kind == TemplateV1PatchValueFloat64 {
+			zeroVal = TemplateV1PatchValue{Kind: TemplateV1PatchValueFloat64, Float64: 0}
+		}
+		out, _, err := appendEncodedScalarPatchValue(nil, zeroVal, &b.numBuf)
+		if err != nil {
+			return patchedTemplateFieldValue{}, false, err
+		}
+		return patchedTemplateFieldValue{storedRaw: out}, true, nil
+	case TemplateV1PatchMin, TemplateV1PatchMax:
+		if exists {
+			out, changed, err := appendMinMaxSlotValue(nil, existing, p.Value, p.Op == TemplateV1PatchMax, &b.numBuf)
+			if err != nil {
+				return patchedTemplateFieldValue{}, false, err
+			}
+			if !changed {
+				return patchedTemplateFieldValue{storedRaw: existing}, false, nil
+			}
+			return patchedTemplateFieldValue{storedRaw: out}, true, nil
+		}
+		out, _, err := appendEncodedScalarPatchValue(nil, p.Value, &b.numBuf)
+		if err != nil {
+			return patchedTemplateFieldValue{}, false, err
+		}
+		return patchedTemplateFieldValue{storedRaw: out}, true, nil
 	}
-	// $set
+	// $set / $currentDate
 	out, needsGeneral, err := appendEncodedScalarPatchValue(nil, p.Value, &b.numBuf)
 	if err != nil {
 		return patchedTemplateFieldValue{}, false, err

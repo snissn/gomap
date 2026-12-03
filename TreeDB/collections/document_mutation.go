@@ -1,0 +1,944 @@
+package collections
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"math"
+	"strings"
+	"time"
+)
+
+// FieldValueKind identifies the concrete value type stored in FieldValue.
+type FieldValueKind uint8
+
+const (
+	FieldValueNull FieldValueKind = iota
+	FieldValueBool
+	FieldValueInt32
+	FieldValueInt64
+	FieldValueFloat64
+	FieldValueString
+	FieldValueBytes
+	FieldValueDateTime  // UTC milliseconds since Unix epoch
+	FieldValueTimestamp // BSON Timestamp (T seconds, I increment)
+	FieldValueObjectID  // 12-byte BSON ObjectID
+	FieldValueRawJSON
+	FieldValueRawBSON
+)
+
+// FieldValue is a compact, value-typed scalar or raw payload with zero
+// interface boxing on hot paths.
+type FieldValue struct {
+	Kind       FieldValueKind
+	Bool       bool
+	Int64      int64
+	Float64    float64
+	TimestampT uint32
+	TimestampI uint32
+	ObjectID   [12]byte
+	BSONType   byte
+	Str        string
+	Bytes      []byte
+}
+
+func FieldNull() FieldValue                { return FieldValue{Kind: FieldValueNull} }
+func FieldBool(v bool) FieldValue          { return FieldValue{Kind: FieldValueBool, Bool: v} }
+func FieldInt32(v int32) FieldValue        { return FieldValue{Kind: FieldValueInt32, Int64: int64(v)} }
+func FieldInt64(v int64) FieldValue        { return FieldValue{Kind: FieldValueInt64, Int64: v} }
+func FieldFloat64(v float64) FieldValue    { return FieldValue{Kind: FieldValueFloat64, Float64: v} }
+func FieldString(v string) FieldValue      { return FieldValue{Kind: FieldValueString, Str: v} }
+func FieldBinary(v []byte) FieldValue      { return FieldValue{Kind: FieldValueBytes, Bytes: v} }
+func FieldDateTime(ms int64) FieldValue    { return FieldValue{Kind: FieldValueDateTime, Int64: ms} }
+func FieldRawJSON(raw []byte) FieldValue   { return FieldValue{Kind: FieldValueRawJSON, Bytes: raw} }
+func FieldObjectID(id [12]byte) FieldValue { return FieldValue{Kind: FieldValueObjectID, ObjectID: id} }
+func FieldTimestamp(t, i uint32) FieldValue {
+	return FieldValue{Kind: FieldValueTimestamp, TimestampT: t, TimestampI: i}
+}
+func FieldRawBSON(typ byte, raw []byte) FieldValue {
+	return FieldValue{Kind: FieldValueRawBSON, BSONType: typ, Bytes: raw}
+}
+
+// Any converts a FieldValue into a Go scalar suitable for secondary index lookups.
+func (v FieldValue) Any() any {
+	switch v.Kind {
+	case FieldValueNull:
+		return nil
+	case FieldValueBool:
+		return v.Bool
+	case FieldValueInt32:
+		return int32(v.Int64)
+	case FieldValueInt64:
+		return v.Int64
+	case FieldValueFloat64:
+		return v.Float64
+	case FieldValueString:
+		return v.Str
+	case FieldValueDateTime:
+		return time.UnixMilli(v.Int64).UTC()
+	default:
+		return nil
+	}
+}
+
+// FieldMutationOp identifies a single document mutation operator.
+type FieldMutationOp uint8
+
+const (
+	FieldOpSet FieldMutationOp = iota + 1
+	FieldOpUnset
+	FieldOpInc
+	FieldOpMin
+	FieldOpMax
+	FieldOpMul
+	FieldOpCurrentDate
+	FieldOpRename
+	FieldOpSetOnInsert
+	FieldOpPush
+	FieldOpAddToSet
+	FieldOpPop
+	FieldOpPull
+	FieldOpPullAll
+)
+
+// FieldMutation describes one field-level mutation operator.
+type FieldMutation struct {
+	Op                   FieldMutationOp
+	Path                 string
+	TargetPath           string // used by FieldOpRename
+	Value                FieldValue
+	Values               []FieldValue // used by $each ($push/$addToSet) and $pullAll
+	HasEach              bool
+	Slice                *int // optional $slice for $push
+	Position             *int // optional $position for $push
+	PopDirection         int8 // -1 (first) or 1 (last) for $pop
+	CurrentDateTimestamp bool // true => BSON timestamp / unix-sec; false => DateTime / RFC3339Nano
+}
+
+const (
+	documentMutationMaxOps             = 256
+	documentMutationMaxEachItems       = 256
+	documentMutationMaxPathDepth       = 32
+	documentMutationMaxComparisonWork  = 65536
+	documentMutationMaxComparisonBytes = 4 << 20
+	defaultMutateByFilterBatchSize     = 512
+)
+
+// DocumentMutation is a validated list of field mutation operations applicable
+// across template-v1, BSON, and JSON collections.
+type DocumentMutation struct {
+	Ops []FieldMutation
+	Now time.Time // optional deterministic timestamp for $currentDate (defaults to time.Now().UTC())
+}
+
+func (m DocumentMutation) nowUTC() time.Time {
+	if !m.Now.IsZero() {
+		return m.Now.UTC()
+	}
+	return time.Now().UTC()
+}
+
+// Validate checks operator well-formedness and enforces safety budgets before
+// any document read or storage mutation.
+func (m DocumentMutation) Validate() error {
+	if len(m.Ops) == 0 {
+		return errors.New("collections: document mutation requires at least one operation")
+	}
+	if len(m.Ops) > documentMutationMaxOps {
+		return fmt.Errorf("collections: document mutation exceeds max %d operations", documentMutationMaxOps)
+	}
+	for i := range m.Ops {
+		op := &m.Ops[i]
+		if err := validateMutationPath(op.Path); err != nil {
+			return fmt.Errorf("collections: mutation op[%d] path %q: %w", i, op.Path, err)
+		}
+		if op.Path == "_id" || strings.HasPrefix(op.Path, "_id.") {
+			if op.Op != FieldOpSetOnInsert {
+				return errors.New("collections: cannot mutate immutable _id field")
+			}
+		}
+		switch op.Op {
+		case FieldOpSet, FieldOpSetOnInsert:
+			if op.Value.Kind == FieldValueFloat64 && (math.IsNaN(op.Value.Float64) || math.IsInf(op.Value.Float64, 0)) {
+				return fmt.Errorf("collections: mutation op[%d] float64 cannot be NaN or Inf", i)
+			}
+		case FieldOpUnset:
+		case FieldOpInc, FieldOpMul:
+			switch op.Value.Kind {
+			case FieldValueInt32, FieldValueInt64:
+			case FieldValueFloat64:
+				if math.IsNaN(op.Value.Float64) || math.IsInf(op.Value.Float64, 0) {
+					return fmt.Errorf("collections: mutation op[%d] numeric float64 cannot be NaN or Inf", i)
+				}
+			default:
+				return fmt.Errorf("collections: mutation op[%d] requires numeric operand", i)
+			}
+		case FieldOpMin, FieldOpMax:
+			switch op.Value.Kind {
+			case FieldValueNull, FieldValueBool, FieldValueInt32, FieldValueInt64, FieldValueString, FieldValueDateTime, FieldValueTimestamp, FieldValueObjectID:
+			case FieldValueFloat64:
+				if math.IsNaN(op.Value.Float64) || math.IsInf(op.Value.Float64, 0) {
+					return fmt.Errorf("collections: mutation op[%d] $min/$max float64 cannot be NaN or Inf", i)
+				}
+			default:
+				return fmt.Errorf("collections: mutation op[%d] $min/$max requires comparable scalar operand", i)
+			}
+		case FieldOpCurrentDate:
+		case FieldOpRename:
+			if err := validateMutationPath(op.TargetPath); err != nil {
+				return fmt.Errorf("collections: mutation op[%d] target path %q: %w", i, op.TargetPath, err)
+			}
+			if op.TargetPath == "_id" || strings.HasPrefix(op.TargetPath, "_id.") {
+				return errors.New("collections: cannot $rename onto immutable _id field")
+			}
+			if op.Path == op.TargetPath {
+				return fmt.Errorf("collections: $rename source and target path %q must differ", op.Path)
+			}
+		case FieldOpPush:
+			if op.HasEach && len(op.Values) > documentMutationMaxEachItems {
+				return fmt.Errorf("collections: $push $each exceeds max %d items", documentMutationMaxEachItems)
+			}
+			if op.Position != nil && *op.Position < 0 {
+				return fmt.Errorf("collections: $push $position must be non-negative")
+			}
+		case FieldOpAddToSet:
+			if op.HasEach && len(op.Values) > documentMutationMaxEachItems {
+				return fmt.Errorf("collections: $addToSet $each exceeds max %d items", documentMutationMaxEachItems)
+			}
+		case FieldOpPop:
+			if op.PopDirection != -1 && op.PopDirection != 1 {
+				return fmt.Errorf("collections: $pop direction must be -1 or 1, got %d", op.PopDirection)
+			}
+		case FieldOpPull:
+			if op.Value.Kind == FieldValueRawJSON {
+				trimmed := bytes.TrimSpace(op.Value.Bytes)
+				if len(trimmed) > 0 && trimmed[0] == '{' {
+					return errors.New("collections: $pull predicate document operands are unsupported")
+				}
+			}
+		case FieldOpPullAll:
+			if len(op.Values) > documentMutationMaxEachItems {
+				return fmt.Errorf("collections: $pullAll exceeds max %d targets", documentMutationMaxEachItems)
+			}
+		default:
+			return fmt.Errorf("collections: unsupported mutation op %d", op.Op)
+		}
+	}
+	return nil
+}
+
+func validateMutationPath(path string) error {
+	if path == "" {
+		return errors.New("path cannot be empty")
+	}
+	depth := 1
+	start := 0
+	for i := 0; i < len(path); i++ {
+		if path[i] == '.' {
+			if i == start {
+				return errors.New("empty path segment")
+			}
+			if path[start] == '$' {
+				return errors.New("path segment cannot start with '$'")
+			}
+			depth++
+			if depth > documentMutationMaxPathDepth {
+				return fmt.Errorf("path exceeds max depth %d", documentMutationMaxPathDepth)
+			}
+			start = i + 1
+		}
+	}
+	if start >= len(path) {
+		return errors.New("trailing dot in path")
+	}
+	if path[start] == '$' {
+		return errors.New("path segment cannot start with '$'")
+	}
+	return nil
+}
+
+// FilterOp selects the comparison predicate for FieldPredicate.
+type FilterOp uint8
+
+const (
+	FilterOpEq FilterOp = iota + 1
+	FilterOpGt
+	FilterOpGte
+	FilterOpLt
+	FilterOpLte
+	FilterOpIn
+)
+
+// FieldPredicate matches a single field against a scalar value or set of values.
+type FieldPredicate struct {
+	Field  string
+	Op     FilterOp
+	Value  FieldValue
+	Values []FieldValue // used by FilterOpIn
+}
+
+// DocumentFilter is an AND-conjunction of FieldPredicates with an optional scan cap.
+type DocumentFilter struct {
+	Predicates       []FieldPredicate
+	MaxScanDocuments int
+}
+
+// MutateOptions configures Collection.MutateDocument.
+type MutateOptions struct {
+	Upsert             bool
+	UpsertIDValue      *FieldValue
+	UpsertFilterFields []FieldPredicate
+}
+
+// MutateResult reports counts and upsert identity from MutateDocument / MutateByFilter.
+type MutateResult struct {
+	MatchedCount  int64
+	ModifiedCount int64
+	Upserted      bool
+	UpsertedID    []byte
+}
+
+// MutateByFilterOptions configures Collection.MutateByFilter.
+type MutateByFilterOptions struct {
+	Multi            bool
+	Upsert           bool
+	UpsertID         []byte
+	UpsertIDValue    *FieldValue
+	MaxScanDocuments int
+	BatchSize        int
+}
+
+// DeleteByFilterOptions configures Collection.DeleteByFilter.
+type DeleteByFilterOptions struct {
+	Multi            bool
+	MaxScanDocuments int
+	BatchSize        int
+}
+
+// MutateDocument applies a format-native DocumentMutation to the document
+// identified by id across template-v1, BSON, and JSON collections (both legacy
+// CollectionManager and standalone COW NativeJSONManager).
+func (c *Collection) MutateDocument(id []byte, mut DocumentMutation, opts MutateOptions) (MutateResult, error) {
+	if c == nil {
+		return MutateResult{}, errCollectionNil
+	}
+	if len(id) == 0 {
+		return MutateResult{}, errors.New("collections: document id cannot be empty")
+	}
+	if err := mut.Validate(); err != nil {
+		return MutateResult{}, err
+	}
+	format := normalizedDocumentFormat(c.currentMeta().Options.DocumentFormat)
+
+	// Fast path 1: template-v1 slotted TD1D byte-splice patching (zero JSON materialization).
+	if format == DocumentFormatTemplateV1 {
+		if patches, ok := documentMutationToTemplateV1Patches(mut); ok {
+			matched, modified, _, err := c.UpdateTemplateV1Patch(id, patches)
+			if err != nil {
+				return MutateResult{}, err
+			}
+			if matched {
+				res := MutateResult{MatchedCount: 1}
+				if modified {
+					res.ModifiedCount = 1
+				}
+				return res, nil
+			}
+			if !opts.Upsert {
+				return MutateResult{}, nil
+			}
+			return c.upsertMutatedDocument(id, format, mut, opts)
+		}
+		return c.mutateTemplateV1GeneralDocument(id, mut, opts)
+	}
+
+	// Fast path 2: BSON pure top-level $set -> UpdateBSONSet.
+	if format == DocumentFormatBSON {
+		if bsonFields, ok := documentMutationToBSONSetFields(mut); ok {
+			matched, modified, err := c.UpdateBSONSet(id, bsonFields)
+			if err != nil {
+				return MutateResult{}, err
+			}
+			if matched {
+				res := MutateResult{MatchedCount: 1}
+				if modified {
+					res.ModifiedCount = 1
+				}
+				return res, nil
+			}
+			if !opts.Upsert {
+				return MutateResult{}, nil
+			}
+			return c.upsertMutatedDocument(id, format, mut, opts)
+		}
+		matched, modified, err := c.Update(id, func(current []byte) ([]byte, bool, error) {
+			return applyDocumentMutationBSON(current, mut)
+		})
+		if err != nil {
+			return MutateResult{}, err
+		}
+		if matched {
+			res := MutateResult{MatchedCount: 1}
+			if modified {
+				res.ModifiedCount = 1
+			}
+			return res, nil
+		}
+		if !opts.Upsert {
+			return MutateResult{}, nil
+		}
+		return c.upsertMutatedDocument(id, format, mut, opts)
+	}
+
+	// Fast path 3: JSON raw byte-splice / structural patcher.
+	matched, modified, err := c.Update(id, func(current []byte) ([]byte, bool, error) {
+		return applyDocumentMutationJSON(current, mut)
+	})
+	if err != nil {
+		return MutateResult{}, err
+	}
+	if matched {
+		res := MutateResult{MatchedCount: 1}
+		if modified {
+			res.ModifiedCount = 1
+		}
+		return res, nil
+	}
+	if !opts.Upsert {
+		return MutateResult{}, nil
+	}
+	return c.upsertMutatedDocument(id, format, mut, opts)
+}
+
+func (c *Collection) upsertMutatedDocument(id []byte, format DocumentFormat, mut DocumentMutation, opts MutateOptions) (MutateResult, error) {
+	doc, err := buildUpsertDocument(format, id, mut, opts)
+	if err != nil {
+		return MutateResult{}, err
+	}
+	insertedID, err := c.Insert(id, doc)
+	if err == nil {
+		return MutateResult{
+			MatchedCount: 0,
+			Upserted:     true,
+			UpsertedID:   bytes.Clone(insertedID),
+		}, nil
+	}
+	if !errors.Is(err, ErrDocumentExists) {
+		return MutateResult{}, err
+	}
+	// Concurrent insert won the race: retry once as an update without upsert.
+	retryOpts := opts
+	retryOpts.Upsert = false
+	return c.MutateDocument(id, mut, retryOpts)
+}
+
+func buildUpsertDocument(format DocumentFormat, id []byte, mut DocumentMutation, opts MutateOptions) ([]byte, error) {
+	switch format {
+	case DocumentFormatBSON:
+		return buildBSONUpsertDocument(id, mut, opts)
+	case DocumentFormatTemplateV1:
+		rawJSON, err := buildJSONUpsertDocument(id, mut, opts)
+		if err != nil {
+			return nil, err
+		}
+		return EncodeTemplateV1DocumentJSON(rawJSON)
+	default:
+		return buildJSONUpsertDocument(id, mut, opts)
+	}
+}
+
+// MutateByFilter updates one (Multi=false) or all matching documents
+// (Multi=true) satisfying filter across template-v1, BSON, and JSON.
+func (c *Collection) MutateByFilter(ctx context.Context, filter DocumentFilter, mut DocumentMutation, opts MutateByFilterOptions) (MutateResult, error) {
+	if c == nil {
+		return MutateResult{}, errCollectionNil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return MutateResult{}, err
+	}
+	if err := mut.Validate(); err != nil {
+		return MutateResult{}, err
+	}
+	maxScan := opts.MaxScanDocuments
+	if maxScan <= 0 {
+		maxScan = filter.MaxScanDocuments
+	}
+	candidateIDs, err := c.selectCandidateIDsForFilter(ctx, filter, maxScan)
+	if err != nil {
+		return MutateResult{}, err
+	}
+	if len(candidateIDs) == 0 {
+		if opts.Upsert && len(opts.UpsertID) > 0 {
+			return c.upsertMutatedDocument(opts.UpsertID, normalizedDocumentFormat(c.currentMeta().Options.DocumentFormat), mut, MutateOptions{
+				Upsert:             true,
+				UpsertIDValue:      opts.UpsertIDValue,
+				UpsertFilterFields: filter.Predicates,
+			})
+		}
+		return MutateResult{}, nil
+	}
+
+	format := normalizedDocumentFormat(c.currentMeta().Options.DocumentFormat)
+	batchSize := opts.BatchSize
+	if batchSize <= 0 {
+		batchSize = defaultMutateByFilterBatchSize
+	}
+
+	// Single-document filter update with atomic predicate recheck and drift retry.
+	if !opts.Multi {
+		for _, candID := range candidateIDs {
+			if err := ctx.Err(); err != nil {
+				return MutateResult{}, err
+			}
+			matched, modified, err := c.mutateIfFilterMatches(candID, format, filter, mut)
+			if err != nil {
+				return MutateResult{}, err
+			}
+			if matched {
+				res := MutateResult{MatchedCount: 1}
+				if modified {
+					res.ModifiedCount = 1
+				}
+				return res, nil
+			}
+		}
+		if opts.Upsert && len(opts.UpsertID) > 0 {
+			return c.upsertMutatedDocument(opts.UpsertID, format, mut, MutateOptions{
+				Upsert:             true,
+				UpsertIDValue:      opts.UpsertIDValue,
+				UpsertFilterFields: filter.Predicates,
+			})
+		}
+		return MutateResult{}, nil
+	}
+
+	// Multi-document filter update: chunked batch execution for high throughput.
+	var total MatchedModifiedAccumulator
+	if format == DocumentFormatTemplateV1 {
+		if patches, ok := documentMutationToTemplateV1Patches(mut); ok && len(filter.Predicates) <= 1 && c.filterExactlyCoveredByIndex(filter) {
+			items := make([]TemplateV1PatchBatchItem, 0, min(batchSize, len(candidateIDs)))
+			for start := 0; start < len(candidateIDs); start += batchSize {
+				if err := ctx.Err(); err != nil {
+					return total.result(), err
+				}
+				end := min(start+batchSize, len(candidateIDs))
+				items = items[:0]
+				for _, id := range candidateIDs[start:end] {
+					items = append(items, TemplateV1PatchBatchItem{DocumentID: id, Patches: patches})
+				}
+				results, _, err := c.UpdateTemplateV1PatchBatch(items)
+				if err != nil {
+					return total.result(), err
+				}
+				for _, r := range results {
+					if r.Matched {
+						total.matched++
+					}
+					if r.Modified {
+						total.modified++
+					}
+				}
+			}
+			return total.result(), nil
+		}
+	}
+
+	var mat *StoredDocumentJSONMaterializer
+	if format == DocumentFormatTemplateV1 {
+		var err error
+		mat, err = c.NewStoredDocumentJSONMaterializer()
+		if err != nil {
+			return MutateResult{}, err
+		}
+		defer func() { _ = mat.Close() }()
+	}
+
+	var jsonScratch []byte
+	items := make([]UpdateBatchItem, 0, min(batchSize, len(candidateIDs)))
+	for start := 0; start < len(candidateIDs); start += batchSize {
+		if err := ctx.Err(); err != nil {
+			return total.result(), err
+		}
+		end := min(start+batchSize, len(candidateIDs))
+		items = items[:0]
+		for _, id := range candidateIDs[start:end] {
+			docID := id
+			items = append(items, UpdateBatchItem{
+				DocumentID: docID,
+				Update: func(current []byte) ([]byte, bool, error) {
+					ok, err := matchStoredDocumentFilter(format, current, filter, mat, &jsonScratch)
+					if err != nil || !ok {
+						return nil, false, err
+					}
+					return applyStoredDocumentMutation(format, current, mut, mat, &jsonScratch)
+				},
+			})
+		}
+		results, err := c.UpdateBatch(items)
+		if err != nil {
+			return total.result(), err
+		}
+		for _, r := range results {
+			if r.Matched {
+				total.matched++
+			}
+			if r.Modified {
+				total.modified++
+			}
+		}
+	}
+	return total.result(), nil
+}
+
+type MatchedModifiedAccumulator struct {
+	matched  int64
+	modified int64
+}
+
+func (a MatchedModifiedAccumulator) result() MutateResult {
+	return MutateResult{MatchedCount: a.matched, ModifiedCount: a.modified}
+}
+
+func (c *Collection) mutateIfFilterMatches(id []byte, format DocumentFormat, filter DocumentFilter, mut DocumentMutation) (bool, bool, error) {
+	var mat *StoredDocumentJSONMaterializer
+	if format == DocumentFormatTemplateV1 {
+		var err error
+		mat, err = c.NewStoredDocumentJSONMaterializer()
+		if err != nil {
+			return false, false, err
+		}
+		defer func() { _ = mat.Close() }()
+	}
+	var jsonScratch []byte
+	filterMatched := false
+	_, modified, err := c.Update(id, func(current []byte) ([]byte, bool, error) {
+		ok, err := matchStoredDocumentFilter(format, current, filter, mat, &jsonScratch)
+		if err != nil || !ok {
+			filterMatched = false
+			return nil, false, err
+		}
+		filterMatched = true
+		return applyStoredDocumentMutation(format, current, mut, mat, &jsonScratch)
+	})
+	if err != nil {
+		return false, false, err
+	}
+	return filterMatched, modified, nil
+}
+
+// DeleteByFilter removes one (Multi=false) or all matching documents
+// (Multi=true) satisfying filter across template-v1, BSON, and JSON.
+func (c *Collection) DeleteByFilter(ctx context.Context, filter DocumentFilter, opts DeleteByFilterOptions) (int64, error) {
+	if c == nil {
+		return 0, errCollectionNil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	maxScan := opts.MaxScanDocuments
+	if maxScan <= 0 {
+		maxScan = filter.MaxScanDocuments
+	}
+	candidateIDs, err := c.selectCandidateIDsForFilter(ctx, filter, maxScan)
+	if err != nil {
+		return 0, err
+	}
+	if len(candidateIDs) == 0 {
+		return 0, nil
+	}
+	format := normalizedDocumentFormat(c.currentMeta().Options.DocumentFormat)
+	var mat *StoredDocumentJSONMaterializer
+	if format == DocumentFormatTemplateV1 {
+		mat, err = c.NewStoredDocumentJSONMaterializer()
+		if err != nil {
+			return 0, err
+		}
+		defer func() { _ = mat.Close() }()
+	}
+	var jsonScratch []byte
+	if !opts.Multi {
+		for _, id := range candidateIDs {
+			if err := ctx.Err(); err != nil {
+				return 0, err
+			}
+			deleted, err := c.DeleteDocumentIf(id, func(current []byte) (bool, error) {
+				return matchStoredDocumentFilter(format, current, filter, mat, &jsonScratch)
+			})
+			if err != nil {
+				return 0, err
+			}
+			if deleted {
+				return 1, nil
+			}
+		}
+		return 0, nil
+	}
+
+	// Exact index-covered single-predicate filter can delete directly in batches.
+	if len(filter.Predicates) == 1 && c.filterExactlyCoveredByIndex(filter) {
+		batchSize := opts.BatchSize
+		if batchSize <= 0 {
+			batchSize = defaultMutateByFilterBatchSize
+		}
+		var deletedTotal int64
+		for start := 0; start < len(candidateIDs); start += batchSize {
+			if err := ctx.Err(); err != nil {
+				return deletedTotal, err
+			}
+			end := min(start+batchSize, len(candidateIDs))
+			n, err := c.DeleteBatch(candidateIDs[start:end])
+			if err != nil {
+				return deletedTotal, err
+			}
+			deletedTotal += int64(n)
+		}
+		return deletedTotal, nil
+	}
+
+	var deletedTotal int64
+	for _, id := range candidateIDs {
+		if err := ctx.Err(); err != nil {
+			return deletedTotal, err
+		}
+		deleted, err := c.DeleteDocumentIf(id, func(current []byte) (bool, error) {
+			return matchStoredDocumentFilter(format, current, filter, mat, &jsonScratch)
+		})
+		if err != nil {
+			return deletedTotal, err
+		}
+		if deleted {
+			deletedTotal++
+		}
+	}
+	return deletedTotal, nil
+}
+
+func (c *Collection) filterExactlyCoveredByIndex(filter DocumentFilter) bool {
+	if len(filter.Predicates) != 1 {
+		return false
+	}
+	p := filter.Predicates[0]
+	if p.Op != FilterOpEq && p.Op != FilterOpGt && p.Op != FilterOpGte && p.Op != FilterOpLt && p.Op != FilterOpLte {
+		return false
+	}
+	meta := c.currentMeta()
+	for _, idx := range meta.Indexes {
+		if idx.Field == p.Field && len(idx.Components) <= 1 && !idx.MultiKey && !idx.Sparse && idx.PartialFilter == nil {
+			if idx.ValueType == IndexValueBSONOrderedV2 {
+				return true
+			}
+			if p.Op == FilterOpEq && indexValueTypeMatchesFieldValue(idx.ValueType, p.Value) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func indexValueTypeMatchesFieldValue(vt IndexValueType, v FieldValue) bool {
+	switch vt {
+	case IndexValueString:
+		return v.Kind == FieldValueString
+	case IndexValueInt64:
+		return v.Kind == FieldValueInt32 || v.Kind == FieldValueInt64
+	case IndexValueDouble:
+		return v.Kind == FieldValueFloat64 || v.Kind == FieldValueInt32 || v.Kind == FieldValueInt64
+	case IndexValueBool:
+		return v.Kind == FieldValueBool
+	case IndexValueBSONOrderedV2:
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *Collection) selectCandidateIDsForFilter(ctx context.Context, filter DocumentFilter, maxScan int) ([][]byte, error) {
+	meta := c.currentMeta()
+	// Check if a secondary index can narrow the candidate set.
+	if idx, opts, ok := c.planIndexRangeForFilter(meta, filter, maxScan); ok {
+		ids, truncated, err := c.FindByIndexRange(idx.Name, opts)
+		if err != nil {
+			return nil, err
+		}
+		if truncated && maxScan > 0 {
+			return nil, fmt.Errorf("collections: filter exceeded max scan limit %d", maxScan)
+		}
+		return ids, nil
+	}
+	// Fallback: bounded primary scan.
+	format := normalizedDocumentFormat(meta.Options.DocumentFormat)
+	var mat *StoredDocumentJSONMaterializer
+	if format == DocumentFormatTemplateV1 && len(filter.Predicates) > 0 {
+		var err error
+		mat, err = c.NewStoredDocumentJSONMaterializer()
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = mat.Close() }()
+	}
+	var jsonScratch []byte
+	var ids [][]byte
+	scanned := 0
+	if len(filter.Predicates) == 0 {
+		limit := math.MaxInt
+		if maxScan > 0 {
+			limit = maxScan + 1
+		}
+		_, err := c.ScanDocumentIDsFunc(limit, func(id []byte) (bool, error) {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+			scanned++
+			if maxScan > 0 && scanned > maxScan {
+				return false, fmt.Errorf("collections: filter exceeded max scan limit %d", maxScan)
+			}
+			ids = append(ids, bytes.Clone(id))
+			return true, nil
+		})
+		return ids, err
+	}
+	limit := math.MaxInt
+	if maxScan > 0 {
+		limit = maxScan + 1
+	}
+	_, err := c.ScanDocumentsFunc(limit, func(rec DocumentRecord) (bool, error) {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		scanned++
+		if maxScan > 0 && scanned > maxScan {
+			return false, fmt.Errorf("collections: filter exceeded max scan limit %d", maxScan)
+		}
+		ok, err := matchStoredDocumentFilter(format, rec.Document, filter, mat, &jsonScratch)
+		if err != nil {
+			return false, err
+		}
+		if ok {
+			ids = append(ids, bytes.Clone(rec.ID))
+		}
+		return true, nil
+	})
+	return ids, err
+}
+
+func (c *Collection) planIndexRangeForFilter(meta CollectionMeta, filter DocumentFilter, maxScan int) (IndexDefinition, IndexRangeOptions, bool) {
+	if len(filter.Predicates) == 0 {
+		return IndexDefinition{}, IndexRangeOptions{}, false
+	}
+	// Group predicates by field to combine lower/upper bounds on the same field.
+	for _, idx := range meta.Indexes {
+		if len(idx.Components) > 1 || idx.Sparse || idx.PartialFilter != nil {
+			continue
+		}
+		var (
+			lower    IndexRangeBound
+			upper    IndexRangeBound
+			hasLower bool
+			hasUpper bool
+			matched  bool
+		)
+		lower.Unbounded = true
+		upper.Unbounded = true
+		for _, p := range filter.Predicates {
+			if p.Field != idx.Field {
+				continue
+			}
+			if !indexValueTypeMatchesFieldValue(idx.ValueType, p.Value) {
+				continue
+			}
+			val := p.Value.Any()
+			if val == nil && p.Value.Kind != FieldValueNull {
+				continue
+			}
+			switch p.Op {
+			case FilterOpEq:
+				lower = IndexRangeBound{Value: val, Inclusive: true}
+				upper = IndexRangeBound{Value: val, Inclusive: true}
+				hasLower, hasUpper, matched = true, true, true
+			case FilterOpGt:
+				lower = IndexRangeBound{Value: val, Inclusive: false}
+				hasLower, matched = true, true
+			case FilterOpGte:
+				lower = IndexRangeBound{Value: val, Inclusive: true}
+				hasLower, matched = true, true
+			case FilterOpLt:
+				upper = IndexRangeBound{Value: val, Inclusive: false}
+				hasUpper, matched = true, true
+			case FilterOpLte:
+				upper = IndexRangeBound{Value: val, Inclusive: true}
+				hasUpper, matched = true, true
+			}
+		}
+		if !matched {
+			continue
+		}
+		// BSON v2 indexes require both bounds on the same BSON type bracket for
+		// range scans so cross-type values aren't silently included.
+		if idx.ValueType == IndexValueBSONOrderedV2 && (!hasLower || !hasUpper) {
+			continue
+		}
+		opts := IndexRangeOptions{
+			Lower: lower,
+			Upper: upper,
+			Limit: maxScan,
+		}
+		return idx, opts, true
+	}
+	return IndexDefinition{}, IndexRangeOptions{}, false
+}
+
+func applyStoredDocumentMutation(format DocumentFormat, current []byte, mut DocumentMutation, mat *StoredDocumentJSONMaterializer, jsonScratch *[]byte) ([]byte, bool, error) {
+	switch format {
+	case DocumentFormatBSON:
+		return applyDocumentMutationBSON(current, mut)
+	case DocumentFormatTemplateV1:
+		if mat == nil {
+			return nil, false, errors.New("collections: missing template-v1 materializer")
+		}
+		raw, err := mat.MaterializeJSONInto((*jsonScratch)[:0], current)
+		if err != nil {
+			return nil, false, err
+		}
+		*jsonScratch = raw
+		updatedJSON, changed, err := applyDocumentMutationJSON(raw, mut)
+		if err != nil || !changed {
+			return nil, false, err
+		}
+		encoded, err := EncodeTemplateV1DocumentJSON(updatedJSON)
+		if err != nil {
+			return nil, false, err
+		}
+		return encoded, true, nil
+	default:
+		return applyDocumentMutationJSON(current, mut)
+	}
+}
+
+func matchStoredDocumentFilter(format DocumentFormat, current []byte, filter DocumentFilter, mat *StoredDocumentJSONMaterializer, jsonScratch *[]byte) (bool, error) {
+	if len(filter.Predicates) == 0 {
+		return true, nil
+	}
+	switch format {
+	case DocumentFormatBSON:
+		return matchBSONDocumentFilter(current, filter)
+	case DocumentFormatTemplateV1:
+		if mat == nil {
+			return false, errors.New("collections: missing template-v1 materializer")
+		}
+		raw, err := mat.MaterializeJSONInto((*jsonScratch)[:0], current)
+		if err != nil {
+			return false, err
+		}
+		*jsonScratch = raw
+		return matchJSONDocumentFilter(raw, filter)
+	default:
+		return matchJSONDocumentFilter(current, filter)
+	}
+}

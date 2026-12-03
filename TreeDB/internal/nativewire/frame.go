@@ -108,8 +108,9 @@ func validFrameType(typ FrameType) bool {
 }
 
 func validateFrameFlags(flags uint32) error {
-	if flags&frameRequiredFlagsMask != 0 {
-		return protocolError(ErrUnsupportedFeature, "unknown required frame flags 0x%08x", flags&frameRequiredFlagsMask)
+	unknownRequired := (flags & frameRequiredFlagsMask) &^ knownRequiredFrameFlags
+	if unknownRequired != 0 {
+		return protocolError(ErrUnsupportedFeature, "unknown required frame flags 0x%08x", unknownRequired)
 	}
 	return nil
 }

@@ -1,0 +1,380 @@
+package nativewire
+
+import (
+	"context"
+	"encoding/binary"
+	"strconv"
+	"strings"
+
+	"github.com/snissn/gomap/TreeDB/collections"
+	iwire "github.com/snissn/gomap/TreeDB/internal/nativewire"
+)
+
+func (s *Server) invalidateDroppedCollections(state *connState, names ...string) {
+	s.dropEpoch.Add(1)
+	if state != nil {
+		state.evictCollections(names...)
+	}
+	// Close any open cursors so dropped collections do not leak retained scans.
+	s.cursorMu.Lock()
+	closed := len(s.cursors)
+	clear(s.cursors)
+	s.cursorMu.Unlock()
+	if closed > 0 {
+		s.cursorCount.Add(-int64(closed))
+	}
+}
+
+func (s *Server) satisfyMutationAckPolicy(sections []iwire.Section, col *collections.Collection) (bool, error) {
+	ack, err := s.requestedAckPolicy(sections)
+	if err != nil {
+		return false, err
+	}
+	switch ack {
+	case iwire.AckVisible:
+		return false, nil
+	case iwire.AckFlushed:
+		if col != nil {
+			if err := col.Flush(); err != nil {
+				return false, err
+			}
+		} else if s.collections != nil {
+			if err := s.collections.FlushAll(); err != nil {
+				return false, err
+			}
+		}
+		return false, nil
+	case iwire.AckSynced:
+		if col != nil {
+			if err := col.Flush(); err != nil {
+				return false, err
+			}
+		} else if s.collections != nil {
+			if err := s.collections.FlushAll(); err != nil {
+				return false, err
+			}
+		}
+		if err := s.admitSyncedAck(); err != nil {
+			return false, err
+		}
+		if err := s.checkpointStorage(); err != nil {
+			return false, metadataWrap(err)
+		}
+		return true, nil
+	case iwire.AckRaftCommitted:
+		return false, protocolError(iwire.ErrDurabilityUnavailable, "raft_committed ack requires replicated cluster")
+	default:
+		return false, protocolError(iwire.ErrInvalidCommand, "unsupported ack policy %d", ack)
+	}
+}
+
+func (s *Server) requestedAckPolicy(sections []iwire.Section) (iwire.AckPolicy, error) {
+	raw, ok, err := singletonSection(sections, iwire.SectionAckPolicy)
+	if err != nil {
+		return 0, err
+	}
+	if !ok {
+		return s.defaultAckPolicy, nil
+	}
+	v, n := binary.Uvarint(raw)
+	if n <= 0 || n != len(raw) {
+		return 0, protocolError(iwire.ErrMalformedFrame, "invalid ack_policy")
+	}
+	return iwire.AckPolicy(v), nil
+}
+
+func (s *Server) handleDropCollection(state *connState, sections []iwire.Section) ([]iwire.Section, error) {
+	if err := managerRequired(s.collections); err != nil {
+		return nil, err
+	}
+	rawRef, ok, err := singletonSection(sections, iwire.SectionCollectionRef)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, protocolError(iwire.ErrInvalidCommand, "drop_collection missing collection_ref")
+	}
+	name, _, err := decodeCollectionRef(state, rawRef)
+	if err != nil {
+		return nil, err
+	}
+	dropped, err := s.collections.DropCollection(name)
+	if err != nil {
+		return nil, metadataWrap(err)
+	}
+	if dropped {
+		s.catalogVersion.Add(1)
+		s.invalidateDroppedCollections(state, name)
+	}
+	if _, err := s.satisfyMutationAckPolicy(sections, nil); err != nil {
+		return nil, err
+	}
+	return []iwire.Section{{
+		ID: iwire.SectionResponseMeta,
+		Bytes: appendStringMap(nil, map[string]string{
+			"dropped":         strconv.FormatBool(dropped),
+			"catalog_version": strconv.FormatUint(s.catalogVersion.Load(), 10),
+		}),
+	}}, nil
+}
+
+func (s *Server) handleDropCollectionsByPrefix(state *connState, sections []iwire.Section) ([]iwire.Section, error) {
+	if err := managerRequired(s.collections); err != nil {
+		return nil, err
+	}
+	rawRef, ok, err := singletonSection(sections, iwire.SectionCollectionRef)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, protocolError(iwire.ErrInvalidCommand, "drop_collections_by_prefix missing collection_ref")
+	}
+	prefix, _, err := decodeCollectionRef(state, rawRef)
+	if err != nil {
+		return nil, err
+	}
+	dropped, err := s.collections.DropCollectionsByPrefix(prefix)
+	if err != nil {
+		return nil, metadataWrap(err)
+	}
+	if len(dropped) > 0 {
+		s.catalogVersion.Add(1)
+		s.invalidateDroppedCollections(state, dropped...)
+	}
+	if _, err := s.satisfyMutationAckPolicy(sections, nil); err != nil {
+		return nil, err
+	}
+	return []iwire.Section{{
+		ID: iwire.SectionResponseMeta,
+		Bytes: appendStringMap(nil, map[string]string{
+			"dropped":         strings.Join(dropped, ","),
+			"dropped_count":   strconv.Itoa(len(dropped)),
+			"catalog_version": strconv.FormatUint(s.catalogVersion.Load(), 10),
+		}),
+	}}, nil
+}
+
+func (s *Server) handleMutateDocuments(ctx context.Context, state *connState, sections []iwire.Section) ([]byte, error) {
+	_, col, err := s.openCollectionRef(state, sections)
+	if err != nil {
+		return nil, err
+	}
+	payload, ok, err := singletonSection(sections, iwire.SectionTier1Payload)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, protocolError(iwire.ErrInvalidCommand, "mutate_documents missing tier1_payload")
+	}
+	req, err := decodeMutateDocumentsReq(payload)
+	if err != nil {
+		return nil, err
+	}
+	var res collections.MutateResult
+	if req.ByID {
+		res, err = col.MutateDocument(req.DocumentID, req.Mutation, collections.MutateOptions{
+			Upsert:        req.Upsert,
+			UpsertIDValue: req.UpsertIDValue,
+		})
+	} else {
+		res, err = col.MutateByFilter(ctx, req.Filter, req.Mutation, collections.MutateByFilterOptions{
+			Multi:            req.Multi,
+			Upsert:           req.Upsert,
+			UpsertID:         req.UpsertID,
+			UpsertIDValue:    req.UpsertIDValue,
+			MaxScanDocuments: req.MaxScan,
+			BatchSize:        req.BatchSize,
+		})
+	}
+	if err != nil {
+		return nil, err
+	}
+	if _, err := s.satisfyMutationAckPolicy(sections, col); err != nil {
+		return nil, err
+	}
+	resPayload := appendMutateResult(nil, res)
+	return iwire.AppendSection(state.responseScratch(), iwire.Section{
+		ID:    iwire.SectionTier1Payload,
+		Bytes: resPayload,
+	})
+}
+
+func (s *Server) handleDeleteByFilter(ctx context.Context, state *connState, sections []iwire.Section) ([]byte, error) {
+	_, col, err := s.openCollectionRef(state, sections)
+	if err != nil {
+		return nil, err
+	}
+	payload, ok, err := singletonSection(sections, iwire.SectionTier1Payload)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, protocolError(iwire.ErrInvalidCommand, "delete_by_filter missing tier1_payload")
+	}
+	req, err := decodeDeleteByFilterReq(payload)
+	if err != nil {
+		return nil, err
+	}
+	deleted, err := col.DeleteByFilter(ctx, req.Filter, req.Opts)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := s.satisfyMutationAckPolicy(sections, col); err != nil {
+		return nil, err
+	}
+	return iwire.AppendSection(state.responseScratch(), iwire.Section{
+		ID:    iwire.SectionTier1Payload,
+		Bytes: appendVarintI64(nil, deleted),
+	})
+}
+
+func (s *Server) handleFindAndModify(ctx context.Context, state *connState, sections []iwire.Section) ([]byte, error) {
+	_, col, err := s.openCollectionRef(state, sections)
+	if err != nil {
+		return nil, err
+	}
+	payload, ok, err := singletonSection(sections, iwire.SectionTier1Payload)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, protocolError(iwire.ErrInvalidCommand, "find_and_modify missing tier1_payload")
+	}
+	req, err := decodeFindAndModifyReq(payload)
+	if err != nil {
+		return nil, err
+	}
+	res, err := col.FindAndModify(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := s.satisfyMutationAckPolicy(sections, col); err != nil {
+		return nil, err
+	}
+	resPayload := appendFindAndModifyResult(nil, res)
+	return iwire.AppendSection(state.responseScratch(), iwire.Section{
+		ID:    iwire.SectionTier1Payload,
+		Bytes: resPayload,
+	})
+}
+
+func (s *Server) handleCoveringIndexQuery(ctx context.Context, state *connState, sections []iwire.Section) ([]byte, error) {
+	_, col, err := s.openCollectionRef(state, sections)
+	if err != nil {
+		return nil, err
+	}
+	payload, ok, err := singletonSection(sections, iwire.SectionTier1Payload)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, protocolError(iwire.ErrInvalidCommand, "covering_index_query missing tier1_payload")
+	}
+	req, err := decodeCoveringIndexQueryReq(payload)
+	if err != nil {
+		return nil, err
+	}
+	res, err := col.RunCoveringIndexQuery(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	resPayload := appendCoveringIndexQueryResult(nil, res)
+	return iwire.AppendSection(state.responseScratch(), iwire.Section{
+		ID:    iwire.SectionTier1Payload,
+		Bytes: resPayload,
+	})
+}
+
+func (s *Server) handleCountDocuments(ctx context.Context, state *connState, sections []iwire.Section) ([]byte, error) {
+	_, col, err := s.openCollectionRef(state, sections)
+	if err != nil {
+		return nil, err
+	}
+	payload, ok, err := singletonSection(sections, iwire.SectionTier1Payload)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, protocolError(iwire.ErrInvalidCommand, "count_documents missing tier1_payload")
+	}
+	req, err := decodeCountDocumentsReq(payload)
+	if err != nil {
+		return nil, err
+	}
+	var res collections.CountResult
+	if req.EstimatedOnly {
+		n, err := col.EstimatedDocumentCount()
+		if err != nil {
+			return nil, err
+		}
+		res = collections.CountResult{Count: n, Covering: true}
+	} else {
+		res, err = col.CountDocuments(ctx, req.Filter, req.Opts)
+		if err != nil {
+			return nil, err
+		}
+	}
+	resPayload := appendCountResult(nil, res)
+	return iwire.AppendSection(state.responseScratch(), iwire.Section{
+		ID:    iwire.SectionTier1Payload,
+		Bytes: resPayload,
+	})
+}
+
+func (s *Server) handleDistinct(ctx context.Context, state *connState, sections []iwire.Section) ([]byte, error) {
+	_, col, err := s.openCollectionRef(state, sections)
+	if err != nil {
+		return nil, err
+	}
+	payload, ok, err := singletonSection(sections, iwire.SectionTier1Payload)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, protocolError(iwire.ErrInvalidCommand, "distinct missing tier1_payload")
+	}
+	req, err := decodeDistinctReq(payload)
+	if err != nil {
+		return nil, err
+	}
+	res, err := col.Distinct(ctx, req.Field, req.Filter, req.Opts)
+	if err != nil {
+		return nil, err
+	}
+	resPayload := appendDistinctResult(nil, res)
+	return iwire.AppendSection(state.responseScratch(), iwire.Section{
+		ID:    iwire.SectionTier1Payload,
+		Bytes: resPayload,
+	})
+}
+
+func (s *Server) handleEndRetrySessions(state *connState, sections []iwire.Section) ([]byte, error) {
+	payload, ok, err := singletonSection(sections, iwire.SectionTier1Payload)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, protocolError(iwire.ErrInvalidCommand, "end_retry_sessions missing tier1_payload")
+	}
+	uuids, err := decodeEndRetrySessionsReq(payload)
+	if err != nil {
+		return nil, err
+	}
+	removed := s.retryCache.EndSessions(uuids)
+	return iwire.AppendSection(state.responseScratch(), iwire.Section{
+		ID:    iwire.SectionTier1Payload,
+		Bytes: appendVarintI64(nil, int64(removed)),
+	})
+}
+
+func retryWriteKeySectionFromSections(sections []iwire.Section) (RetryWriteKey, bool, error) {
+	raw, ok, err := singletonSection(sections, iwire.SectionRetryWriteKey)
+	if err != nil || !ok {
+		return RetryWriteKey{}, false, err
+	}
+	k, err := decodeRetryWriteKey(raw)
+	if err != nil {
+		return RetryWriteKey{}, false, err
+	}
+	return k, true, nil
+}
