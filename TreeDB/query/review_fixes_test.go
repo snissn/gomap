@@ -2061,3 +2061,65 @@ func TestReviewFixesRound8_DirectIDKeyTypesAndDottedLocalLookup(t *testing.T) {
 		}
 	})
 }
+
+func TestReviewFixesRound9_NestedForeignFieldsLookup(t *testing.T) {
+	ctx := context.Background()
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+
+	localCol := createAndOpenCollection(t, mgr, &collections.CollectionMeta{
+		Name:    "nf_local",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+	})
+	foreignCol := createAndOpenCollection(t, mgr, &collections.CollectionMeta{
+		Name:    "nf_foreign",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+		Indexes: []collections.IndexDefinition{
+			{Name: "idx_k", Field: "k", ValueType: collections.IndexValueInt64},
+		},
+	})
+	if _, err := localCol.InsertBatch([][]byte{[]byte("l1")}, [][]byte{[]byte(`{"_id":"l1","k":1,"fid":"f1"}`)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := foreignCol.InsertBatch([][]byte{[]byte("f1")}, [][]byte{[]byte(`{"_id":"f1","k":1,"u":1,"obj":{"v":9,"w":"ok"}}`)}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Test all 3 lookup strategies: direct _id, indexed k, and unindexed u.
+	for _, tc := range []struct {
+		name         string
+		localField   string
+		foreignField string
+	}{
+		{name: "DirectID", localField: "fid", foreignField: "_id"},
+		{name: "Indexed", localField: "k", foreignField: "k"},
+		{name: "Scan", localField: "k", foreignField: "u"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cp, err := query.Compile(localCol, mgr, query.QueryPlan{
+				Lookup: &query.LookupSpec{
+					ForeignCollection: "nf_foreign",
+					LocalField:        tc.localField,
+					ForeignField:      tc.foreignField,
+					ForeignFields:     []string{"obj.v", "obj.w"},
+					As:                "joined",
+					JoinKind:          query.JoinInner,
+				},
+				PostProject: []query.NamedExpr{
+					{Name: "v", Expr: query.Field("joined.obj.v")},
+					{Name: "w", Expr: query.Field("joined.obj.w")},
+				},
+			}, query.QueryOptions{})
+			if err != nil {
+				t.Fatalf("compile: %v", err)
+			}
+			res, err := cp.Execute(ctx)
+			if err != nil {
+				t.Fatalf("exec: %v", err)
+			}
+			if len(res.Rows) != 1 || res.Rows[0].Values[0].Kind != query.KindInt64 || res.Rows[0].Values[0].I64 != 9 || res.Rows[0].Values[1].AsString() != "ok" {
+				t.Fatalf("got %+v, want [9, ok]", res.Rows)
+			}
+		})
+	}
+}

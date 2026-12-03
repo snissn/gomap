@@ -426,7 +426,7 @@ func (cp *CompiledPlan) applyLookup(
 				if err != nil {
 					return nil, err
 				}
-				kv := make([]Value, 0, len(spec.ForeignFields)*2)
+				fVals := make([]Value, len(spec.ForeignFields))
 				for fi, fn := range spec.ForeignFields {
 					var fv Value
 					if scratch.Projected[fi].Kind == collections.ProjectedScalarOther {
@@ -437,9 +437,9 @@ func (cp *CompiledPlan) applyLookup(
 					} else {
 						fv = ValueFromProjectedScalar(scratch.Projected[fi])
 					}
-					kv = append(kv, StringValue(fn), CloneValueOwned(fv))
+					fVals[fi] = CloneValueOwned(fv)
 				}
-				obj = ObjectValue(kv)
+				obj = buildProjectedForeignObject(spec.ForeignFields, fVals)
 			} else {
 				obj, err = decodeDocumentAsObject(docFmt, keyBytes, scratch.DocBuf, mat, scratch)
 				if err != nil {
@@ -509,7 +509,7 @@ func (cp *CompiledPlan) applyLookup(
 				fk := CloneValueOwned(ValueFromProjectedScalar(r.Values[0]))
 				var obj Value
 				if !needFullObj {
-					kv := make([]Value, 0, len(projFields)*2)
+					fVals := make([]Value, len(projFields))
 					var docLoaded, docFound bool
 					var rowFmt collections.DocumentFormat
 					for fi, fn := range projFields {
@@ -537,9 +537,9 @@ func (cp *CompiledPlan) applyLookup(
 						} else {
 							fv = ValueFromProjectedScalar(r.Values[fi+1])
 						}
-						kv = append(kv, StringValue(fn), CloneValueOwned(fv))
+						fVals[fi] = CloneValueOwned(fv)
 					}
-					obj = ObjectValue(kv)
+					obj = buildProjectedForeignObject(projFields, fVals)
 				} else {
 					var found bool
 					var docFmt collections.DocumentFormat
@@ -638,7 +638,7 @@ func (cp *CompiledPlan) applyLookup(
 				}
 				var obj Value
 				if !needFullObj {
-					kv := make([]Value, 0, len(spec.ForeignFields)*2)
+					fVals := make([]Value, len(spec.ForeignFields))
 					for fi, fn := range spec.ForeignFields {
 						var fv Value
 						if scratch.Projected[fi+1].Kind == collections.ProjectedScalarOther {
@@ -649,9 +649,9 @@ func (cp *CompiledPlan) applyLookup(
 						} else {
 							fv = ValueFromProjectedScalar(scratch.Projected[fi+1])
 						}
-						kv = append(kv, StringValue(fn), CloneValueOwned(fv))
+						fVals[fi] = CloneValueOwned(fv)
 					}
-					obj = ObjectValue(kv)
+					obj = buildProjectedForeignObject(spec.ForeignFields, fVals)
 				} else {
 					obj, err = decodeDocumentAsObject(foreignFmt, rec.ID, rec.Document, mat, scratch)
 					if err != nil {
@@ -773,6 +773,57 @@ func (cp *CompiledPlan) applyLookup(
 		stats.MemoryBytesUsed = outMem
 	}
 	return out, nil
+}
+
+func buildProjectedForeignObject(fields []string, vals []Value) Value {
+	hasNested := false
+	for _, fn := range fields {
+		if strings.Contains(fn, ".") {
+			hasNested = true
+			break
+		}
+	}
+	if !hasNested {
+		kv := make([]Value, 0, len(fields)*2)
+		for i, fn := range fields {
+			kv = append(kv, StringValue(fn), vals[i])
+		}
+		return ObjectValue(kv)
+	}
+	var root []Value
+	for i, fn := range fields {
+		parts := strings.Split(fn, ".")
+		root = setNestedObjectField(root, parts, vals[i])
+	}
+	return ObjectValue(root)
+}
+
+func setNestedObjectField(kv []Value, parts []string, val Value) []Value {
+	if len(parts) == 0 {
+		return kv
+	}
+	key := parts[0]
+	if len(parts) == 1 {
+		for i := 0; i+1 < len(kv); i += 2 {
+			if kv[i].Kind == KindString && string(kv[i].Bytes) == key {
+				kv[i+1] = val
+				return kv
+			}
+		}
+		return append(kv, StringValue(key), val)
+	}
+	for i := 0; i+1 < len(kv); i += 2 {
+		if kv[i].Kind == KindString && string(kv[i].Bytes) == key {
+			var child []Value
+			if kv[i+1].Kind == KindObject {
+				child = kv[i+1].Elems
+			}
+			kv[i+1] = ObjectValue(setNestedObjectField(child, parts[1:], val))
+			return kv
+		}
+	}
+	child := setNestedObjectField(nil, parts[1:], val)
+	return append(kv, StringValue(key), ObjectValue(child))
 }
 
 func findSingleOrPrefixIndex(meta collections.CollectionMeta, field string) (string, collections.IndexValueType) {
