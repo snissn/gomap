@@ -696,6 +696,64 @@ func TestNativeRetryWriteCacheBoundsErrorPayloads(t *testing.T) {
 	}
 }
 
+func TestNativeRetryWriteCacheAdvanceTxnRetainsInFlightPin(t *testing.T) {
+	var cache nativeRetryWriteCache
+	var sid [16]byte
+	sid[0] = 7 // target shard
+
+	// Retain txn N in-flight.
+	keyN := RetryWriteKey{SessionUUID: sid, TxnNumber: 1, StmtID: 0}
+	outcome, _, _, resN, err := cache.Reserve(keyN, iwire.CommandMutateDocuments, 0, nil)
+	if err != nil || outcome != retryOutcomeExecute || resN == nil {
+		t.Fatalf("Reserve(N)=(%v, %v, %v), want execute", outcome, resN, err)
+	}
+
+	// Advance session to txn N+1 and complete N+1 while N is still executing.
+	keyNext := RetryWriteKey{SessionUUID: sid, TxnNumber: 2, StmtID: 0}
+	outcome, _, _, resNext, err := cache.Reserve(keyNext, iwire.CommandMutateDocuments, 0, nil)
+	if err != nil || outcome != retryOutcomeExecute || resNext == nil {
+		t.Fatalf("Reserve(N+1)=(%v, %v, %v), want execute", outcome, resNext, err)
+	}
+	cache.Complete(resNext, []byte("ok-2"), iwire.AckVisible, nil)
+
+	// Admit retryCacheMaxSessionsShard additional completed sessions into the same shard.
+	for i := 0; i < retryCacheMaxSessionsShard; i++ {
+		var other [16]byte
+		other[0] = sid[0] // same shard (other[1]=0, other[15]=0)
+		other[2] = byte(i >> 8)
+		other[3] = byte(i)
+		other[4] = 1
+		if cache.shardFor(other) != cache.shardFor(sid) {
+			t.Fatalf("other session %d mapped to different shard", i)
+		}
+		k := RetryWriteKey{SessionUUID: other, TxnNumber: 1, StmtID: 0}
+		o, _, _, r, err := cache.Reserve(k, iwire.CommandMutateDocuments, 0, nil)
+		if err != nil || o != retryOutcomeExecute || r == nil {
+			t.Fatalf("Reserve(other %d)=(%v, %v, %v), want execute", i, o, r, err)
+		}
+		cache.Complete(r, []byte("ok"), iwire.AckVisible, nil)
+	}
+
+	// Session must remain pinned while txn N is still in-flight; retrying N must reject as stale.
+	retryOutcome, _, _, retryRes, retryErr := cache.Reserve(keyN, iwire.CommandMutateDocuments, 0, nil)
+	if retryOutcome != retryOutcomeStaleTxn || retryRes != nil || errorCodeFor(retryErr) != iwire.ErrIdempotencyConflict {
+		t.Fatalf("retry N while pinned=(%v, %v, %v), want stale ErrIdempotencyConflict", retryOutcome, retryRes, retryErr)
+	}
+
+	// Completing N releases the pin so EndSessions / eviction can reclaim the session.
+	cache.Complete(resN, []byte("ok-1"), iwire.AckVisible, nil)
+	if removed := cache.EndSessions([][16]byte{sid}); removed != 1 {
+		t.Fatalf("EndSessions=%d want 1", removed)
+	}
+	sh := cache.shardFor(sid)
+	sh.mu.Lock()
+	_, stillPresent := sh.sessions[sid]
+	sh.mu.Unlock()
+	if stillPresent {
+		t.Fatalf("session still present after N completed and EndSessions called")
+	}
+}
+
 func TestNativeWireOpenScanFilterAllFormats(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()

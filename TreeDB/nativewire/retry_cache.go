@@ -141,11 +141,12 @@ func (e retryStmtEntry) accountedBytes() int {
 }
 
 type retrySessionEntry struct {
-	txnNumber int64
-	stmts     map[int32]retryStmtEntry
-	bytes     int
-	lruIndex  int
-	inFlight  map[int32]*retryInFlight
+	txnNumber      int64
+	stmts          map[int32]retryStmtEntry
+	bytes          int
+	lruIndex       int
+	inFlight       map[int32]*retryInFlight
+	activeInFlight int
 }
 
 type retryInFlight struct {
@@ -156,6 +157,7 @@ type retryInFlight struct {
 	replyUncached bool
 	ackLevel      iwire.AckPolicy
 	err           error
+	completed     bool
 }
 
 type retryCacheShard struct {
@@ -277,7 +279,7 @@ func (c *nativeRetryWriteCache) Reserve(key RetryWriteKey, commandID iwire.Comma
 		if sess.inFlight == nil {
 			sess.inFlight = make(map[int32]*retryInFlight, 1)
 		}
-		if len(sess.stmts)+len(sess.inFlight) >= retryCacheMaxStmtsPerSession {
+		if len(sess.stmts)+sess.activeInFlight >= retryCacheMaxStmtsPerSession {
 			sh.mu.Unlock()
 			return retryOutcomeStaleTxn, nil, 0, nil, protocolError(iwire.ErrResourceExhausted, "retryable write session stmt limit (%d) exceeded for txnNumber %d", retryCacheMaxStmtsPerSession, key.TxnNumber)
 		}
@@ -287,6 +289,7 @@ func (c *nativeRetryWriteCache) Reserve(key RetryWriteKey, commandID iwire.Comma
 		}
 		inf := &retryInFlight{commandID: commandID, commandFlags: commandFlags, done: make(chan struct{})}
 		sess.inFlight[key.StmtID] = inf
+		sess.activeInFlight++
 		sh.mu.Unlock()
 		return retryOutcomeExecute, nil, 0, &retryReservation{
 			shard:    sh,
@@ -306,6 +309,11 @@ func (c *nativeRetryWriteCache) Complete(res *retryReservation, reply []byte, ac
 	}
 	sh := res.shard
 	sh.mu.Lock()
+	if res.inFlight.completed {
+		sh.mu.Unlock()
+		return
+	}
+	res.inFlight.completed = true
 	var (
 		owned         []byte
 		replyUncached bool
@@ -386,9 +394,14 @@ func (c *nativeRetryWriteCache) Complete(res *retryReservation, reply []byte, ac
 			copy(owned, reply)
 		}
 	}
-	if sess, ok := sh.sessions[res.key.SessionUUID]; ok && sess.txnNumber == res.key.TxnNumber {
-		if cur, exists := sess.inFlight[res.key.StmtID]; exists && cur == res.inFlight {
-			delete(sess.inFlight, res.key.StmtID)
+	if sess, ok := sh.sessions[res.key.SessionUUID]; ok {
+		if sess.txnNumber == res.key.TxnNumber {
+			if cur, exists := sess.inFlight[res.key.StmtID]; exists && cur == res.inFlight {
+				delete(sess.inFlight, res.key.StmtID)
+			}
+		}
+		if sess.activeInFlight > 0 {
+			sess.activeInFlight--
 		}
 	}
 	res.inFlight.reply = owned
@@ -425,7 +438,7 @@ func (c *nativeRetryWriteCache) EndSessions(uuids [][16]byte) int {
 			sh.bytes -= sess.bytes
 			clear(sess.stmts)
 			sess.bytes = 0
-			if len(sess.inFlight) == 0 {
+			if sess.activeInFlight == 0 {
 				delete(sh.sessions, uuid)
 				sh.removeFromOrderLocked(uuid)
 			}
@@ -453,7 +466,7 @@ func (sh *retryCacheShard) evictOldestLocked() bool {
 			sh.order = append(sh.order[:i], sh.order[i+1:]...)
 			continue
 		}
-		if len(sess.inFlight) > 0 {
+		if sess.activeInFlight > 0 {
 			i++
 			continue
 		}
