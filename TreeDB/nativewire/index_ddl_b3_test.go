@@ -2,6 +2,7 @@ package nativewire
 
 import (
 	"context"
+	"encoding/binary"
 	"math"
 	"testing"
 
@@ -256,5 +257,24 @@ func TestNativeWireCompoundIndexRoundTrip(t *testing.T) {
 		listed[0].Components[0].Field != "tenant" || listed[0].Components[0].Direction != collections.IndexDirectionAscending ||
 		listed[0].Components[1].Field != "email" || listed[0].Components[1].Direction != collections.IndexDirectionDescending {
 		t.Fatalf("ListIndexes compound round-trip mismatch: %+v", listed)
+	}
+}
+
+func TestDecodeIndexDefinitionRejectsOversizedComponentCount(t *testing.T) {
+	// Build a valid v2 index definition, then replace its trailing component count
+	// with math.MaxUint64 to verify the decoder fails closed without panicking.
+	base, err := encodeIndexDefinition(collections.IndexDefinition{
+		Name:      "idx_sparse",
+		Field:     "email",
+		ValueType: collections.IndexValueString,
+		Sparse:    true,
+	})
+	if err != nil {
+		t.Fatalf("encodeIndexDefinition: %v", err)
+	}
+	// Strip the encoded 0-length trailing component count byte and append math.MaxUint64.
+	malformed := append(append([]byte(nil), base[:len(base)-1]...), binary.AppendUvarint(nil, math.MaxUint64)...)
+	if _, err := decodeIndexDefinition(malformed); err == nil {
+		t.Fatalf("expected error for compCount=math.MaxUint64, got nil")
 	}
 }

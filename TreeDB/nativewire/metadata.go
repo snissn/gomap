@@ -446,6 +446,10 @@ func decodeIndexDefinitionAt(src []byte, off int, withVersion bool) (collections
 			}
 			off += n
 			if compCount > 0 {
+				const maxStandaloneIndexComponents = 64
+				if compCount > maxStandaloneIndexComponents || compCount > uint64(len(src)-off) {
+					return collections.IndexDefinition{}, 0, protocolError(iwire.ErrMalformedFrame, "index_definition component count %d exceeds bounds", compCount)
+				}
 				comps := make([]collections.IndexComponent, 0, compCount)
 				for i := uint64(0); i < compCount; i++ {
 					compField, err := readString(src, &off)
