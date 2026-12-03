@@ -98,6 +98,45 @@ def run(args):
             "nested TreeDB write",
         )
         assert db.scalar("SELECT bucket FROM foreign_t WHERE id=2") == b"5"
+        # No foreign-table entry in the outer SQL. Its STABLE helper must
+        # not read a TreeDB write staged by the VOLATILE argument. Test
+        # both an already-loaded and a fresh backend.
+        stale_sql = "SELECT hidden_lookup(bump())"
+        stale_error = "read snapshot predates staged writes"
+        fails(stale_sql, stale_error)
+        with cluster.connection() as fresh:
+            try:
+                fresh.query(stale_sql)
+            except PGError as error:
+                assert stale_error in str(error)
+            else:
+                raise AssertionError("fresh backend exposed a stale native read")
+        assert db.scalar("SELECT bucket FROM foreign_t WHERE id=2") == b"5"
+
+        # Committed DB is not a fallback for an older snapshot: this older
+        # snapshot would also have to include an earlier staged statement.
+        q("BEGIN")
+        q("UPDATE foreign_t SET bucket=6 WHERE id=2")
+        assert db.scalar("SELECT hidden_lookup(2)") == b"6"
+        fails(stale_sql, stale_error)
+        q("ROLLBACK")
+        assert db.scalar("SELECT bucket FROM foreign_t WHERE id=2") == b"5"
+
+        q(
+            "CREATE FUNCTION fresh_after_write(boolean) RETURNS bigint LANGUAGE plpgsql VOLATILE AS $$ "
+            "DECLARE result bigint; BEGIN UPDATE foreign_t SET bucket=bucket+30 WHERE id=2 AND $1; "
+            "SELECT bucket INTO result FROM foreign_t WHERE id=2; RETURN result; END $$"
+        )
+        q("BEGIN")
+        assert db.scalar("SELECT fresh_after_write(true)") == b"35"
+        q("ROLLBACK")
+        # A nested writer that touched no physical row did not advance
+        # the staged-write watermark, so the outer stable read is fine.
+        q(
+            "CREATE FUNCTION no_change() RETURNS bigint LANGUAGE plpgsql VOLATILE AS $$ "
+            "BEGIN UPDATE foreign_t SET bucket=bucket+30 WHERE id=2 AND false; RETURN 2; END $$"
+        )
+        assert db.scalar("SELECT hidden_lookup(no_change())") == b"5"
         q("BEGIN")
         assert db.scalar("SELECT bump()") == b"2"
         assert db.scalar("SELECT bucket FROM foreign_t WHERE id=2") == b"35"

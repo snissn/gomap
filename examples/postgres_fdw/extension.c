@@ -14,6 +14,7 @@
 #include "storage/lock.h"
 #include "storage/ipc.h"
 #include "utils/guc.h"
+#include "utils/snapmgr.h"
 #include "utils/memutils.h"
 #include "utils/builtins.h"
 #include "utils/rel.h"
@@ -38,6 +39,25 @@ static char pinned[49];
 static LOCKTAG pin_tag;
 static char owned[49];
 static int staged_readers;
+static CommandId latest_stage = InvalidCommandId;
+
+void t_note_stage(void)
+{
+	/* A successful mutation uses the command id even without a PG XID.
+	 * Let this command advance before the next statement's snapshot. */
+	latest_stage = GetCurrentCommandId(true);
+}
+
+void t_check_read_cut(Snapshot snapshot)
+{
+	/* A STABLE function can retain the caller's snapshot even if the
+	 * caller has no foreign RTE and started before this extension loaded.
+	 * TreeDB cannot expose only the earlier stages of its native txn. */
+	if (latest_stage != InvalidCommandId &&
+		(!snapshot || !IsMVCCSnapshot(snapshot) || snapshot->curcid <= latest_stage))
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						errmsg("TreeDB read snapshot predates staged writes in this command")));
+}
 
 bool t_has_writer(void)
 {
@@ -220,6 +240,7 @@ static void finish(XactEvent event, void *unused)
 		error = end_transaction(writing);
 		owned[0] = 0;
 		writing = false;
+		latest_stage = InvalidCommandId;
 		t_check(error, ERRCODE_FDW_ERROR);
 	}
 	else if (event == XACT_EVENT_ABORT || event == XACT_EVENT_PARALLEL_ABORT)
@@ -227,6 +248,7 @@ static void finish(XactEvent event, void *unused)
 		error = end_transaction(false);
 		owned[0] = 0;
 		writing = false;
+		latest_stage = InvalidCommandId;
 		if (error)
 		{
 			elog(WARNING, "TreeDB abort cleanup: %s", error);

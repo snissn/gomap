@@ -382,6 +382,7 @@ static void begin(ForeignScanState *node, int flags)
 	if (flags & EXEC_FLAG_EXPLAIN_ONLY)
 		return;
 	t_check_estate(node->ss.ps.state);
+	t_check_read_cut(node->ss.ps.state->es_snapshot);
 	t_store(node->ss.ss_currentRelation, false);
 	s = palloc0(sizeof(*s));
 	node->fdw_state = s;

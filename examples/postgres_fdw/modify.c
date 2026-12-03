@@ -116,6 +116,7 @@ static void modify(int op, int64_t id, int64_t bucket, bytea *b)
 	char *e =
 		t_mutate(op, id, bucket, b ? VARDATA_ANY(b) : NULL, b ? VARSIZE_ANY_EXHDR(b) : 0, &dup);
 	t_check(e, dup ? ERRCODE_UNIQUE_VIOLATION : ERRCODE_FDW_ERROR);
+	t_note_stage();
 }
 static void required_row(TupleTableSlot *s)
 {
@@ -219,6 +220,7 @@ static TupleTableSlot **ins_batch(EState *e, ResultRelInfo *r, TupleTableSlot **
 			if (detached[i])
 				pfree(detached[i]);
 		t_check(error, dup ? ERRCODE_UNIQUE_VIOLATION : ERRCODE_FDW_ERROR);
+		t_note_stage();
 		CHECK_FOR_INTERRUPTS();
 		applied += n;
 	}

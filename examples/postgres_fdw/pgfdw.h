@@ -16,6 +16,8 @@ void t_check(char *error, int code);
 void t_store(Relation rel, bool write);
 void t_check_estate(EState *state);
 void t_check_nested_writer(EState *estate);
+void t_note_stage(void);
+void t_check_read_cut(Snapshot snapshot);
 bool t_has_writer(void);
 void *t_hold_staged_read(MemoryContext ctx);
 void t_drop_staged_read(void *hold);
