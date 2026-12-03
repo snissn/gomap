@@ -2,6 +2,7 @@ package mongogateway
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 
@@ -182,20 +183,28 @@ func tryCoveringCount(ctx context.Context, col *collections.Collection, predicat
 	if chosen == "" {
 		return 0, false, nil
 	}
+	countStop := 0
+	if limit > 0 {
+		if skip < 0 {
+			skip = 0
+		}
+		if skip <= math.MaxInt-limit {
+			countStop = skip + limit
+		}
+	}
 	res, err := col.RunCoveringIndexQuery(ctx, collections.CoveringIndexQueryRequest{
-		IndexName: chosen,
-		Kind:      collections.CoveringIndexQueryCount,
-		Lower:     lower,
-		Upper:     upper,
+		IndexName:      chosen,
+		Kind:           collections.CoveringIndexQueryCount,
+		Lower:          lower,
+		Upper:          upper,
+		Limit:          countStop,
+		MaxScanEntries: int64(maxScan),
 	})
+	if errors.Is(err, collections.ErrCoveringIndexScanLimitExceeded) {
+		return 0, false, fmt.Errorf("Mongo gateway count requires a bounded scan and exceeded %d documents", maxScan)
+	}
 	if err != nil {
 		return 0, false, nil
-	}
-	if maxScan > 0 && res.Diagnostics.IndexEntriesScanned > int64(maxScan) {
-		if limit > 0 {
-			return 0, false, nil
-		}
-		return 0, false, fmt.Errorf("Mongo gateway count requires a bounded scan and exceeded %d documents", maxScan)
 	}
 	n := res.Count
 	if skip > 0 {
@@ -246,7 +255,24 @@ func coveringIndexValueToBSON(v collections.CoveringIndexValue) (any, bool) {
 	}
 }
 
-func tryCoveringDistinct(ctx context.Context, col *collections.Collection, field string, predicates []findPredicate, orBranches [][]findPredicate, norBranches [][]findPredicate, maxScan int) (bson.A, bool, error) {
+func coveringBSONValueApproxBytes(v any) int {
+	switch tv := v.(type) {
+	case string:
+		return 4 + len(tv) + 1
+	case bool:
+		return 1
+	case int64, float64, bson.DateTime, bson.Timestamp:
+		return 8
+	case bson.ObjectID:
+		return 12
+	case bson.Decimal128:
+		return 16
+	default:
+		return 16
+	}
+}
+
+func tryCoveringDistinct(ctx context.Context, col *collections.Collection, field string, predicates []findPredicate, orBranches [][]findPredicate, norBranches [][]findPredicate, maxScan, maxOutputBytes int) (bson.A, bool, error) {
 	if col == nil || len(orBranches) > 0 || len(norBranches) > 0 || field == "" || field == "_id" {
 		return nil, false, nil
 	}
@@ -271,19 +297,29 @@ func tryCoveringDistinct(ctx context.Context, col *collections.Collection, field
 	if chosen == "" {
 		return nil, false, nil
 	}
+	distinctLimit := 0
+	if maxScan > 0 && maxScan < math.MaxInt {
+		distinctLimit = maxScan + 1
+	}
 	res, err := col.RunCoveringIndexQuery(ctx, collections.CoveringIndexQueryRequest{
-		IndexName: chosen,
-		Kind:      collections.CoveringIndexQueryDistinct,
-		Lower:     lower,
-		Upper:     upper,
+		IndexName:      chosen,
+		Kind:           collections.CoveringIndexQueryDistinct,
+		Lower:          lower,
+		Upper:          upper,
+		Limit:          distinctLimit,
+		MaxScanEntries: int64(maxScan),
 	})
+	if errors.Is(err, collections.ErrCoveringIndexScanLimitExceeded) {
+		return nil, false, fmt.Errorf("Mongo gateway distinct requires a bounded scan and exceeded %d documents", maxScan)
+	}
 	if err != nil {
 		return nil, false, nil
 	}
-	if maxScan > 0 && (res.Diagnostics.IndexEntriesScanned > int64(maxScan) || len(res.DistinctValues) > maxScan) {
+	if maxScan > 0 && len(res.DistinctValues) > maxScan {
 		return nil, false, fmt.Errorf("Mongo gateway distinct requires a bounded scan and exceeded %d documents", maxScan)
 	}
 	out := make(bson.A, 0, len(res.DistinctValues))
+	outputBytes := findBatchOverheadBytes
 	for _, dv := range res.DistinctValues {
 		if dv.Kind == collections.ProjectedScalarNull {
 			// Null vs missing semantics differ in MongoDB distinct; fall back
@@ -293,6 +329,13 @@ func tryCoveringDistinct(ctx context.Context, col *collections.Collection, field
 		bv, convOK := coveringIndexValueToBSON(dv)
 		if !convOK {
 			return nil, false, nil
+		}
+		if maxOutputBytes > 0 {
+			valBytes := coveringBSONValueApproxBytes(bv) + bsonArrayElementOverhead(len(out))
+			if valBytes > maxOutputBytes-outputBytes {
+				return nil, false, fmt.Errorf("Mongo gateway distinct result exceeds %d bytes", maxOutputBytes)
+			}
+			outputBytes += valBytes
 		}
 		out = append(out, bv)
 	}

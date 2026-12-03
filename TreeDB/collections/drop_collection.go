@@ -39,17 +39,9 @@ func (m *CollectionManager) dropCollectionWithCommandWALIntent(name string, repl
 		return false, fmt.Errorf("collections: nil manager")
 	}
 
-	// Flush buffered writes and stop any update combiner for this collection so
-	// buffered state cannot resurrect or race with a subsequent recreate.
-	if replay == nil {
-		if err := m.FlushAll(); err != nil {
-			return false, err
-		}
-		if domain := m.existingWriteDomainForCollection(name); domain != nil {
-			domain.stopUpdateCombiner()
-		}
-	}
-
+	// Verify the collection exists before stopping its write domain so a
+	// catalog-load error or missing collection never leaves a live collection
+	// unwritable.
 	snap := m.db.AcquireSnapshot()
 	if snap == nil {
 		return false, fmt.Errorf("collections: database is closed")
@@ -66,6 +58,17 @@ func (m *CollectionManager) dropCollectionWithCommandWALIntent(name string, repl
 			}
 		}
 		return false, nil
+	}
+
+	// Flush buffered writes and stop any update combiner for this collection so
+	// buffered state cannot resurrect or race with a subsequent recreate.
+	if replay == nil {
+		if err := m.FlushAll(); err != nil {
+			return false, err
+		}
+		if domain := m.existingWriteDomainForCollection(name); domain != nil {
+			domain.stopUpdateCombiner()
+		}
 	}
 
 	rootNames := collectionRootNames(catalog.meta)

@@ -153,3 +153,27 @@ func TestRetryableWritesConcurrentInFlightDeduplicates(t *testing.T) {
 		t.Fatalf("concurrent retryable $inc applied %d times across %d rounds (expected exactly %d)", got, rounds, rounds)
 	}
 }
+
+func TestRetryWriteCacheCompactsOrderOnDropSession(t *testing.T) {
+	cache := newRetryWriteCache()
+	for i := 0; i < 1000; i++ {
+		var uuid [16]byte
+		uuid[0] = byte(i)
+		uuid[1] = byte(i >> 8)
+		key := retryWriteKey{sessionUUID: uuid, txnNumber: 1}
+		slot, _, hit := cache.Reserve(key)
+		if hit {
+			t.Fatalf("unexpected hit on fresh key %d", i)
+		}
+		cache.Complete(key, slot, pingOKResponse)
+		cache.DropSession(uuid)
+	}
+	for i := range cache.shards {
+		if n := len(cache.shards[i].order); n != 0 {
+			t.Fatalf("shard %d retained %d stale order entries after DropSession", i, n)
+		}
+		if n := len(cache.shards[i].entries); n != 0 {
+			t.Fatalf("shard %d retained %d entries after DropSession", i, n)
+		}
+	}
+}

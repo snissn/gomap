@@ -44,6 +44,9 @@ func (s *Server) dropResponse(_ context.Context, command wire.Document) (wire.Do
 	if err != nil {
 		return commandError(commandCodeBadValue, "BadValue", err.Error())
 	}
+	// Evict again after drop commits so any concurrent open that populated the
+	// cache before tombstones became visible cannot leave a stale handle behind.
+	s.evictCollectionRuntimeState(name)
 	if !dropped {
 		return commandError(commandCodeNamespaceNotFound, "NamespaceNotFound", "ns not found: "+name)
 	}
@@ -81,6 +84,7 @@ func (s *Server) dropDatabaseResponse(_ context.Context, command wire.Document) 
 		if _, err := s.Collections.DropCollection(meta.Name); err != nil {
 			return commandError(commandCodeBadValue, "BadValue", err.Error())
 		}
+		s.evictCollectionRuntimeState(meta.Name)
 	}
 	return marshalDocument(bson.D{
 		{Key: "dropped", Value: db},

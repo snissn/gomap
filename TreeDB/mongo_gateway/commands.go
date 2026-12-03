@@ -8056,8 +8056,14 @@ func parseMongoMutation(update wire.Document) (mongoMutation, error) {
 					mutation.addToSet = append(mutation.addToSet, field)
 				}
 			case "$min":
+				if value.Type == bson.TypeEmbeddedDocument || value.Type == bson.TypeArray {
+					return fmt.Errorf("Mongo gateway $min does not support embedded document or array operands on field %q", name)
+				}
 				mutation.min = append(mutation.min, mongoMutationField{name, value})
 			case "$max":
+				if value.Type == bson.TypeEmbeddedDocument || value.Type == bson.TypeArray {
+					return fmt.Errorf("Mongo gateway $max does not support embedded document or array operands on field %q", name)
+				}
 				mutation.max = append(mutation.max, mongoMutationField{name, value})
 			case "$mul":
 				if !mongoMutationNumeric(value) {
@@ -8866,6 +8872,12 @@ func validateMongoMutationDecodeInputs(doc wire.Document, mutation mongoMutation
 		}
 	}
 	if err := validateFields(mutation.inc); err != nil {
+		return err
+	}
+	if err := validateFields(mutation.min); err != nil {
+		return err
+	}
+	if err := validateFields(mutation.max); err != nil {
 		return err
 	}
 	validateArrays := func(fields []mongoMutationArrayField) error {

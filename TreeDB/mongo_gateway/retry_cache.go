@@ -28,13 +28,20 @@ type retryWriteSlot struct {
 	done      chan struct{}
 	reply     wire.Document
 	createdAt int64 // unix nanos
+	seq       uint64
 	inFlight  bool
+}
+
+type retryOrderItem struct {
+	key retryWriteKey
+	seq uint64
 }
 
 type retryWriteShard struct {
 	mu      sync.Mutex
 	entries map[retryWriteKey]*retryWriteSlot
-	order   []retryWriteKey
+	order   []retryOrderItem
+	nextSeq uint64
 }
 
 type retryWriteCache struct {
@@ -54,6 +61,17 @@ func newRetryWriteCache() *retryWriteCache {
 func (c *retryWriteCache) shardIndex(key retryWriteKey) uint64 {
 	h := binary.LittleEndian.Uint64(key.sessionUUID[0:8]) ^ binary.LittleEndian.Uint64(key.sessionUUID[8:16]) ^ uint64(key.txnNumber) ^ uint64(key.stmtID)
 	return h & (retryWriteCacheShards - 1)
+}
+
+func (s *retryWriteShard) compactOrderLocked() {
+	dst := s.order[:0]
+	for _, item := range s.order {
+		if slot, ok := s.entries[item.key]; ok && slot.seq == item.seq {
+			dst = append(dst, item)
+		}
+	}
+	clear(s.order[len(dst):])
+	s.order = dst
 }
 
 // Reserve atomically checks for a completed cached reply, waits on any
@@ -98,27 +116,32 @@ func (c *retryWriteCache) Reserve(key retryWriteKey) (slot *retryWriteSlot, cach
 
 		// Evict oldest completed entry if shard is at capacity.
 		for len(shard.entries) >= retryWriteCacheCapPerShard && len(shard.order) > 0 {
-			evictKey := shard.order[0]
+			item := shard.order[0]
 			shard.order = shard.order[1:]
-			evictSlot, present := shard.entries[evictKey]
-			if !present {
+			evictSlot, present := shard.entries[item.key]
+			if !present || evictSlot.seq != item.seq {
 				continue
 			}
 			if evictSlot.inFlight {
 				// Re-append active in-flight key and stop evicting if all are in-flight.
-				shard.order = append(shard.order, evictKey)
+				shard.order = append(shard.order, item)
 				break
 			}
-			delete(shard.entries, evictKey)
+			delete(shard.entries, item.key)
+		}
+		if len(shard.order) >= retryWriteCacheCapPerShard*2 {
+			shard.compactOrderLocked()
 		}
 
+		shard.nextSeq++
 		owned := &retryWriteSlot{
 			done:      make(chan struct{}),
 			createdAt: now,
+			seq:       shard.nextSeq,
 			inFlight:  true,
 		}
 		shard.entries[key] = owned
-		shard.order = append(shard.order, key)
+		shard.order = append(shard.order, retryOrderItem{key: key, seq: owned.seq})
 		shard.mu.Unlock()
 		return owned, nil, false
 	}
@@ -144,6 +167,9 @@ func (c *retryWriteCache) Complete(key retryWriteKey, slot *retryWriteSlot, repl
 			slot.createdAt = now
 		} else if shard.entries[key] == slot {
 			delete(shard.entries, key)
+			if len(shard.order) > retryWriteCacheCapPerShard {
+				shard.compactOrderLocked()
+			}
 		}
 		slot.inFlight = false
 		if slot.done != nil {
@@ -161,11 +187,16 @@ func (c *retryWriteCache) DropSession(sessionUUID [16]byte) {
 	for i := range c.shards {
 		shard := &c.shards[i]
 		shard.mu.Lock()
-		if len(shard.entries) > 0 {
+		if len(shard.entries) > 0 || len(shard.order) > 0 {
+			removed := false
 			for k := range shard.entries {
 				if k.sessionUUID == sessionUUID {
 					delete(shard.entries, k)
+					removed = true
 				}
+			}
+			if removed || len(shard.order) > len(shard.entries) {
+				shard.compactOrderLocked()
 			}
 		}
 		shard.mu.Unlock()

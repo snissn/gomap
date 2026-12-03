@@ -100,7 +100,7 @@ func (s *Server) distinctResponse(ctx context.Context, command wire.Document) (w
 	if err != nil {
 		return commandError(commandCodeBadValue, "BadValue", err.Error())
 	}
-	if values, handled, err := tryCoveringDistinct(ctx, col, field, predicates, orBranches, norBranches, s.maxFindScanDocuments()); err != nil {
+	if values, handled, err := tryCoveringDistinct(ctx, col, field, predicates, orBranches, norBranches, s.maxFindScanDocuments(), s.maxFindBatchBytes()); err != nil {
 		return commandError(commandCodeBadValue, "BadValue", err.Error())
 	} else if handled {
 		return marshalDocument(bson.D{{Key: "values", Value: values}, {Key: "ok", Value: 1.0}})

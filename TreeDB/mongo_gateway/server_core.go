@@ -1219,8 +1219,9 @@ var compressedScratchPool = sync.Pool{
 
 func (s *Server) handleCompressedIntoWithID(ctx context.Context, dst []byte, h wire.Header, body []byte, cursorOwner int64, nextRespID *int32) ([]byte, bool, error) {
 	inScratchPtr := compressedScratchPool.Get().(*[]byte)
+	canReuseInput := true
 	defer func() {
-		if cap(*inScratchPtr) <= maxRetainedWireReadBuffer {
+		if canReuseInput && cap(*inScratchPtr) <= maxRetainedWireReadBuffer {
 			*inScratchPtr = (*inScratchPtr)[:0]
 			compressedScratchPool.Put(inScratchPtr)
 		}
@@ -1246,9 +1247,9 @@ func (s *Server) handleCompressedIntoWithID(ctx context.Context, dst []byte, h w
 	var innerReply []byte
 	switch decoded.OriginalOpCode {
 	case wire.OpQuery:
-		innerReply, _, err = s.handleQueryIntoWithID(ctx, (*replyScratchPtr)[:0], innerHeader, decoded.Body, cursorOwner, nextRespID)
+		innerReply, canReuseInput, err = s.handleQueryIntoWithID(ctx, (*replyScratchPtr)[:0], innerHeader, decoded.Body, cursorOwner, nextRespID)
 	case wire.OpMsg:
-		innerReply, _, err = s.handleMsgIntoWithID(ctx, (*replyScratchPtr)[:0], innerHeader, decoded.Body, cursorOwner, nextRespID)
+		innerReply, canReuseInput, err = s.handleMsgIntoWithID(ctx, (*replyScratchPtr)[:0], innerHeader, decoded.Body, cursorOwner, nextRespID)
 	default:
 		return nil, false, fmt.Errorf("%w: OP_COMPRESSED inner opcode %d", wire.ErrUnsupported, decoded.OriginalOpCode)
 	}

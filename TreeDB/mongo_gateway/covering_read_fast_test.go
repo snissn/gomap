@@ -161,3 +161,48 @@ func TestCoveringCountAndDistinctMixedTypeBSONBracketing(t *testing.T) {
 		t.Fatalf("distinct mixed-type gte_20 val=%v want 25", elemsIdx[0])
 	}
 }
+
+func TestCoveringCountLimitAndMaxScanStopEarly(t *testing.T) {
+	server := newMongoCompatibilityMatrixServer(t)
+
+	docs := make(bson.A, 0, 50)
+	for i := 0; i < 50; i++ {
+		docs = append(docs, bson.D{
+			{Key: "_id", Value: int32(i)},
+			{Key: "age", Value: int64(25)},
+		})
+	}
+	assertOK(t, serveCommand(t, server, 1, bson.D{
+		{Key: "insert", Value: "bounded"},
+		{Key: "documents", Value: docs},
+		{Key: "$db", Value: "bnddb"},
+	}))
+	assertOK(t, serveCommand(t, server, 2, bson.D{
+		{Key: "createIndexes", Value: "bounded"},
+		{Key: "indexes", Value: bson.A{
+			bson.D{{Key: "key", Value: bson.D{{Key: "age", Value: int32(1)}}}, {Key: "name", Value: "age_1"}},
+		}},
+		{Key: "$db", Value: "bnddb"},
+	}))
+
+	// With MaxFindScanDocuments=5, a limited count (limit=2) succeeds by stopping early,
+	// while an unbounded count over 50 matching entries fails closed with BadValue.
+	server.MaxFindScanDocuments = 5
+	limited := serveCommand(t, server, 3, bson.D{
+		{Key: "count", Value: "bounded"},
+		{Key: "query", Value: bson.D{{Key: "age", Value: int64(25)}}},
+		{Key: "limit", Value: int32(2)},
+		{Key: "$db", Value: "bnddb"},
+	})
+	assertOK(t, limited)
+	if n, _ := limited.Lookup("n").AsInt64OK(); n != 2 {
+		t.Fatalf("limited covering count got %d want 2", n)
+	}
+
+	unbounded := serveCommand(t, server, 4, bson.D{
+		{Key: "count", Value: "bounded"},
+		{Key: "query", Value: bson.D{{Key: "age", Value: int64(25)}}},
+		{Key: "$db", Value: "bnddb"},
+	})
+	assertCommandError(t, unbounded, "BadValue")
+}

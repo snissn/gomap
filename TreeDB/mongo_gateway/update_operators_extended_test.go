@@ -200,4 +200,25 @@ func TestExtendedUpdateOperatorsEdgeCases(t *testing.T) {
 		{Key: "$db", Value: "edgedb"},
 	})
 	assertCommandError(t, pullPred, "BadValue")
+
+	// 4. $min / $max with embedded-document or array operands must reject explicitly.
+	minDoc := serveCommand(t, server, 31, bson.D{
+		{Key: "update", Value: "edge"},
+		{Key: "updates", Value: bson.A{bson.D{
+			{Key: "q", Value: bson.D{{Key: "_id", Value: "r1"}}},
+			{Key: "u", Value: bson.D{{Key: "$min", Value: bson.D{{Key: "b", Value: bson.D{{Key: "x", Value: int32(1)}}}}}}},
+		}}},
+		{Key: "$db", Value: "edgedb"},
+	})
+	assertCommandError(t, minDoc, "BadValue")
+
+	maxArr := serveCommand(t, server, 32, bson.D{
+		{Key: "update", Value: "edge"},
+		{Key: "updates", Value: bson.A{bson.D{
+			{Key: "q", Value: bson.D{{Key: "_id", Value: "r1"}}},
+			{Key: "u", Value: bson.D{{Key: "$max", Value: bson.D{{Key: "b", Value: bson.A{int32(1)}}}}}},
+		}}},
+		{Key: "$db", Value: "edgedb"},
+	})
+	assertCommandError(t, maxArr, "BadValue")
 }

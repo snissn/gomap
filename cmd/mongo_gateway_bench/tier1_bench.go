@@ -185,10 +185,20 @@ func runTier1FindAndModifyPhase(ctx context.Context, cfg config, target *benchTa
 	})
 }
 
+// withoutDeadline strips the parent's deadline so MongoDB Go driver v2 does not
+// inject maxTimeMS on read commands, while still propagating parent cancellation.
+func withoutDeadline(parent context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(context.WithoutCancel(parent))
+	stop := context.AfterFunc(parent, cancel)
+	return ctx, func() {
+		stop()
+		cancel()
+	}
+}
+
 func runTier1CountFilteredPhase(ctx context.Context, cfg config, target *benchTarget, profiler *profileRecorder, coll *mongo.Collection, ops int) (phaseResult, error) {
-	// MongoDB Go driver v2 injects maxTimeMS when ctx has a deadline; TreeDB's
-	// aggregate/count/distinct baseline currently rejects maxTimeMS.
-	readCtx := context.WithoutCancel(ctx)
+	readCtx, cancel := withoutDeadline(ctx)
+	defer cancel()
 	return measureTreeDBProfiledPhaseWithBudget(target, profiler, cfg, tier1PhaseCountFiltered, ops, func(sample func(time.Duration), shouldStop func() bool) error {
 		for i := 0; i < ops; i++ {
 			if i > 0 && shouldStop() {
@@ -211,7 +221,8 @@ func runTier1CountFilteredPhase(ctx context.Context, cfg config, target *benchTa
 }
 
 func runTier1EstimatedCountPhase(ctx context.Context, cfg config, target *benchTarget, profiler *profileRecorder, coll *mongo.Collection, ops int) (phaseResult, error) {
-	readCtx := context.WithoutCancel(ctx)
+	readCtx, cancel := withoutDeadline(ctx)
+	defer cancel()
 	return measureTreeDBProfiledPhaseWithBudget(target, profiler, cfg, tier1PhaseEstimatedCount, ops, func(sample func(time.Duration), shouldStop func() bool) error {
 		for i := 0; i < ops; i++ {
 			if i > 0 && shouldStop() {
@@ -232,7 +243,8 @@ func runTier1EstimatedCountPhase(ctx context.Context, cfg config, target *benchT
 }
 
 func runTier1DistinctIndexedPhase(ctx context.Context, cfg config, target *benchTarget, profiler *profileRecorder, coll *mongo.Collection, ops int) (phaseResult, error) {
-	readCtx := context.WithoutCancel(ctx)
+	readCtx, cancel := withoutDeadline(ctx)
+	defer cancel()
 	return measureTreeDBProfiledPhaseWithBudget(target, profiler, cfg, tier1PhaseDistinctIndexed, ops, func(sample func(time.Duration), shouldStop func() bool) error {
 		filter := bson.D{{Key: "age", Value: bson.D{{Key: "$gte", Value: int32(25)}, {Key: "$lte", Value: int32(35)}}}}
 		for i := 0; i < ops; i++ {
