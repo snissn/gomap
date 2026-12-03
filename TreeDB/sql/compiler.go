@@ -231,10 +231,7 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 			if err != nil {
 				return plan, err
 			}
-			keyName := defaultExprName(ge, fmt.Sprintf("g%d", i))
-			if id, ok := ge.(*IdentExpr); ok {
-				keyName = c.stripPrimaryPrefix(id.Path())
-			}
+			keyName := fmt.Sprintf("__grp_%d", i)
 			gb.Keys = append(gb.Keys, query.NamedExpr{
 				Name: keyName,
 				Expr: qe,

@@ -1572,3 +1572,78 @@ func TestSQLReviewFixesRound3(t *testing.T) {
 		}
 	})
 }
+
+func TestSQLReviewFixesRound4(t *testing.T) {
+	t.Run("GroupByMultipleSameFunctionExpressions", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "pts"}); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		db := tdbsql.OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+
+		if _, err := db.Exec(`INSERT INTO pts (_id, x, y) VALUES ('p1', 1, 2), ('p2', 1, 3)`); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+		rows, err := db.Query(`SELECT ABS(x), ABS(y), COUNT(*) FROM pts GROUP BY ABS(x), ABS(y) ORDER BY ABS(y) ASC`)
+		if err != nil {
+			t.Fatalf("query: %v", err)
+		}
+		defer func() { _ = rows.Close() }()
+		type row struct{ ax, ay, cnt int64 }
+		var got []row
+		for rows.Next() {
+			var r row
+			if err := rows.Scan(&r.ax, &r.ay, &r.cnt); err != nil {
+				t.Fatalf("scan: %v", err)
+			}
+			got = append(got, r)
+		}
+		if len(got) != 2 || got[0] != (row{1, 2, 1}) || got[1] != (row{1, 3, 1}) {
+			t.Fatalf("got %+v, want [{1 2 1} {1 3 1}]", got)
+		}
+	})
+
+	t.Run("TemplateV1IncrementPreservesNullAndMissing", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "tv1",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatTemplateV1},
+		}); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		db := tdbsql.OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+
+		if _, err := db.Exec(`INSERT INTO tv1 (_id, a, b, c, z) VALUES ('r1', 1, 2, 3, NULL), ('r2', 1, 2, 3, 10)`); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+		// Point update on explicit NULL z -> remains NULL, no error.
+		if _, err := db.Exec(`UPDATE tv1 SET z = z + 1 WHERE _id = 'r1'`); err != nil {
+			t.Fatalf("point update NULL z: %v", err)
+		}
+		// Point update on missing field m -> remains missing/NULL, no error.
+		if _, err := db.Exec(`UPDATE tv1 SET m = m + 1 WHERE _id = 'r1'`); err != nil {
+			t.Fatalf("point update missing m: %v", err)
+		}
+		// Query-wide update on z across NULL and numeric rows.
+		if _, err := db.Exec(`UPDATE tv1 SET z = z + 5 WHERE a = 1`); err != nil {
+			t.Fatalf("query-wide update z: %v", err)
+		}
+		var z1, m1, z2 stdsql.NullInt64
+		if err := db.QueryRow(`SELECT z, m FROM tv1 WHERE _id = 'r1'`).Scan(&z1, &m1); err != nil {
+			t.Fatalf("select r1: %v", err)
+		}
+		if z1.Valid || m1.Valid {
+			t.Fatalf("expected NULL z and missing m on r1, got z=%+v m=%+v", z1, m1)
+		}
+		if err := db.QueryRow(`SELECT z FROM tv1 WHERE _id = 'r2'`).Scan(&z2); err != nil {
+			t.Fatalf("select r2: %v", err)
+		}
+		if !z2.Valid || z2.Int64 != 15 {
+			t.Fatalf("expected z=15 on r2, got %+v", z2)
+		}
+	})
+}

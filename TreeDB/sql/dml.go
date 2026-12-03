@@ -434,6 +434,20 @@ func applyUpdateSingle(
 	var stats UpdateStats
 	switch format {
 	case collections.DocumentFormatTemplateV1:
+		if hasIncOp(ops) {
+			filteredOps, found, err := filterTemplateV1IncOpsForDoc(col, id, ops)
+			if err != nil {
+				return 0, stats, err
+			}
+			if !found {
+				return 0, stats, nil
+			}
+			if len(filteredOps) == 0 {
+				// All ops were increments on NULL/missing fields; SQL NULL + delta = NULL.
+				return 1, stats, nil
+			}
+			ops = filteredOps
+		}
 		patches, err := buildTemplateV1Patches(ops)
 		if err != nil {
 			return 0, stats, err
@@ -499,23 +513,53 @@ func applyUpdateChunk(
 	var stats UpdateStats
 	switch format {
 	case collections.DocumentFormatTemplateV1:
-		patches, err := buildTemplateV1Patches(ops)
-		if err != nil {
-			return 0, stats, err
-		}
-		items := make([]collections.TemplateV1PatchBatchItem, len(ids))
-		for i, id := range ids {
-			items[i] = collections.TemplateV1PatchBatchItem{
-				DocumentID: id,
-				Patches:    patches,
+		var items []collections.TemplateV1PatchBatchItem
+		var noopMatched int64
+		if hasIncOp(ops) {
+			items = make([]collections.TemplateV1PatchBatchItem, 0, len(ids))
+			for _, id := range ids {
+				filteredOps, found, err := filterTemplateV1IncOpsForDoc(col, id, ops)
+				if err != nil {
+					return 0, stats, err
+				}
+				if !found {
+					continue
+				}
+				if len(filteredOps) == 0 {
+					noopMatched++
+					continue
+				}
+				patches, err := buildTemplateV1Patches(filteredOps)
+				if err != nil {
+					return 0, stats, err
+				}
+				items = append(items, collections.TemplateV1PatchBatchItem{
+					DocumentID: id,
+					Patches:    patches,
+				})
 			}
+		} else {
+			patches, err := buildTemplateV1Patches(ops)
+			if err != nil {
+				return 0, stats, err
+			}
+			items = make([]collections.TemplateV1PatchBatchItem, len(ids))
+			for i, id := range ids {
+				items[i] = collections.TemplateV1PatchBatchItem{
+					DocumentID: id,
+					Patches:    patches,
+				}
+			}
+		}
+		if len(items) == 0 {
+			return noopMatched, stats, nil
 		}
 		results, pstats, err := col.UpdateTemplateV1PatchBatch(items)
 		stats.TemplateV1PatchStats = pstats
 		if err != nil {
 			return 0, stats, err
 		}
-		var matched int64
+		matched := noopMatched
 		for _, r := range results {
 			if r.Matched {
 				matched++
@@ -1051,4 +1095,72 @@ func convertJSONNumbersForBSON(v any) (any, error) {
 	default:
 		return v, nil
 	}
+}
+
+func hasIncOp(ops []compiledUpdateOp) bool {
+	for _, op := range ops {
+		if op.Kind == updateOpInc {
+			return true
+		}
+	}
+	return false
+}
+
+// filterTemplateV1IncOpsForDoc inspects the current values of increment target
+// fields on a template-v1 document using RowFieldProjector (without full JSON
+// materialization) so SQL NULL/missing operands remain unchanged while numeric
+// fields still use the TD1D byte-splice fast-path (with checked int64 overflow).
+func filterTemplateV1IncOpsForDoc(
+	col *collections.Collection,
+	id []byte,
+	ops []compiledUpdateOp,
+) ([]compiledUpdateOp, bool, error) {
+	rawDoc, found, err := col.GetInto(id, nil)
+	if err != nil || !found {
+		return nil, found, err
+	}
+	incPaths := make([]string, 0, len(ops))
+	incOpIdx := make([]int, 0, len(ops))
+	for i, op := range ops {
+		if op.Kind == updateOpInc {
+			incPaths = append(incPaths, op.Path)
+			incOpIdx = append(incOpIdx, i)
+		}
+	}
+	proj, err := col.NewRowFieldProjector(incPaths, collections.RowFieldProjectorOptions{})
+	if err != nil {
+		return nil, true, err
+	}
+	defer proj.Close()
+	vals := make([]collections.ProjectedScalar, len(incPaths))
+	if _, err := proj.Extract(rawDoc, vals); err != nil {
+		return nil, true, err
+	}
+	skip := make([]bool, len(ops))
+	skipCount := 0
+	for k, oi := range incOpIdx {
+		v := vals[k]
+		op := ops[oi]
+		switch v.Kind {
+		case collections.ProjectedScalarMissing, collections.ProjectedScalarNull:
+			skip[oi] = true
+			skipCount++
+		case collections.ProjectedScalarInt64:
+			if !op.IsFloat {
+				if _, err := checkedAddInt64(v.Int64, op.DeltaI64, op.Path); err != nil {
+					return nil, true, err
+				}
+			}
+		}
+	}
+	if skipCount == 0 {
+		return ops, true, nil
+	}
+	out := make([]compiledUpdateOp, 0, len(ops)-skipCount)
+	for i, op := range ops {
+		if !skip[i] {
+			out = append(out, op)
+		}
+	}
+	return out, true, nil
 }
