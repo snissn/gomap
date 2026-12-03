@@ -138,7 +138,11 @@ func (s *Server) handleListIndexes(state *connState, sections []iwire.Section) (
 		return nil, err
 	}
 	meta := collection.Meta()
-	return []iwire.Section{{ID: iwire.SectionIndexDefinition, Bytes: encodeIndexDefinitionVector(meta.Indexes)}}, nil
+	encoded, err := encodeIndexDefinitionVector(meta.Indexes)
+	if err != nil {
+		return nil, err
+	}
+	return []iwire.Section{{ID: iwire.SectionIndexDefinition, Bytes: encoded}}, nil
 }
 
 func (s *Server) handleDropIndex(state *connState, sections []iwire.Section) ([]iwire.Section, error) {
@@ -220,4 +224,198 @@ func (s *Server) handleCloseCollection(state *connState, sections []iwire.Sectio
 		return nil, protocolError(iwire.ErrCollectionNotFound, "collection handle %d not found", handle)
 	}
 	return nil, nil
+}
+
+func (s *Server) handleCreateVectorIndex(state *connState, sections []iwire.Section) ([]iwire.Section, error) {
+	if err := managerRequired(s.collections); err != nil {
+		return nil, err
+	}
+	if err := s.rejectClusterLocalMutation("create_vector_index"); err != nil {
+		return nil, err
+	}
+	s.metadataMu.Lock()
+	defer s.metadataMu.Unlock()
+	if err := s.checkCatalogGuard(sections); err != nil {
+		return nil, err
+	}
+	name, _, err := collectionRefFromSections(state, sections)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := metadataSection(sections, iwire.SectionVectorIndexDefinition)
+	if err != nil {
+		return nil, err
+	}
+	def, err := decodeStandaloneVectorIndexDefinition(raw)
+	if err != nil {
+		return nil, err
+	}
+	collection, err := s.collections.OpenCollection(name)
+	if err != nil {
+		return nil, metadataWrap(err)
+	}
+	before, beforeOK := s.catalogMetadataFingerprint()
+	meta, err := collection.CreateVectorIndex(def)
+	if err != nil {
+		return nil, metadataWrap(err)
+	}
+	s.bumpCatalogVersionIfCatalogMetadataChanged(before, beforeOK)
+	if s.documentService != nil {
+		_ = s.documentService.InvalidatePreparedSearchCache(name)
+	}
+	if state != nil {
+		state.cacheCollection(name, collection, s.maxCachedCollections)
+	}
+	encoded, err := encodeCollectionMeta(*meta)
+	if err != nil {
+		return nil, err
+	}
+	return []iwire.Section{{ID: iwire.SectionCollectionMeta, Bytes: encoded}}, nil
+}
+
+func (s *Server) handleDropVectorIndex(state *connState, sections []iwire.Section) ([]iwire.Section, error) {
+	if err := managerRequired(s.collections); err != nil {
+		return nil, err
+	}
+	if err := s.rejectClusterLocalMutation("drop_vector_index"); err != nil {
+		return nil, err
+	}
+	s.metadataMu.Lock()
+	defer s.metadataMu.Unlock()
+	if err := s.checkCatalogGuard(sections); err != nil {
+		return nil, err
+	}
+	name, _, err := collectionRefFromSections(state, sections)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := metadataSection(sections, iwire.SectionIndexName)
+	if err != nil {
+		return nil, err
+	}
+	indexName, err := decodeIndexName(raw)
+	if err != nil {
+		return nil, err
+	}
+	collection, err := s.collections.OpenCollection(name)
+	if err != nil {
+		return nil, metadataWrap(err)
+	}
+	before, beforeOK := s.catalogMetadataFingerprint()
+	meta, err := collection.DropVectorIndex(indexName)
+	if err != nil {
+		return nil, metadataWrap(err)
+	}
+	s.bumpCatalogVersionIfCatalogMetadataChanged(before, beforeOK)
+	if s.documentService != nil {
+		_ = s.documentService.InvalidatePreparedSearchCache(name)
+	}
+	if state != nil {
+		state.cacheCollection(name, collection, s.maxCachedCollections)
+	}
+	encoded, err := encodeCollectionMeta(*meta)
+	if err != nil {
+		return nil, err
+	}
+	return []iwire.Section{{ID: iwire.SectionCollectionMeta, Bytes: encoded}}, nil
+}
+
+func (s *Server) handleCreateTextIndex(state *connState, sections []iwire.Section) ([]iwire.Section, error) {
+	if err := managerRequired(s.collections); err != nil {
+		return nil, err
+	}
+	if err := s.rejectClusterLocalMutation("create_text_index"); err != nil {
+		return nil, err
+	}
+	s.metadataMu.Lock()
+	defer s.metadataMu.Unlock()
+	if err := s.checkCatalogGuard(sections); err != nil {
+		return nil, err
+	}
+	name, _, err := collectionRefFromSections(state, sections)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := metadataSection(sections, iwire.SectionTextIndexDefinition)
+	if err != nil {
+		return nil, err
+	}
+	def, err := decodeStandaloneTextIndexDefinition(raw)
+	if err != nil {
+		return nil, err
+	}
+	collection, err := s.collections.OpenCollection(name)
+	if err != nil {
+		return nil, metadataWrap(err)
+	}
+	before, beforeOK := s.catalogMetadataFingerprint()
+	meta, _, err := collection.CreateTextIndex(def)
+	if err != nil {
+		if s.bumpCatalogVersionIfCatalogMetadataChanged(before, beforeOK) && s.documentService != nil {
+			_ = s.documentService.InvalidatePreparedSearchCache(name)
+		}
+		return nil, metadataWrap(err)
+	}
+	s.bumpCatalogVersionIfCatalogMetadataChanged(before, beforeOK)
+	if s.documentService != nil {
+		_ = s.documentService.InvalidatePreparedSearchCache(name)
+	}
+	if state != nil {
+		state.cacheCollection(name, collection, s.maxCachedCollections)
+	}
+	encoded, err := encodeCollectionMeta(*meta)
+	if err != nil {
+		return nil, err
+	}
+	return []iwire.Section{{ID: iwire.SectionCollectionMeta, Bytes: encoded}}, nil
+}
+
+func (s *Server) handleDropTextIndex(state *connState, sections []iwire.Section) ([]iwire.Section, error) {
+	if err := managerRequired(s.collections); err != nil {
+		return nil, err
+	}
+	if err := s.rejectClusterLocalMutation("drop_text_index"); err != nil {
+		return nil, err
+	}
+	s.metadataMu.Lock()
+	defer s.metadataMu.Unlock()
+	if err := s.checkCatalogGuard(sections); err != nil {
+		return nil, err
+	}
+	name, _, err := collectionRefFromSections(state, sections)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := metadataSection(sections, iwire.SectionIndexName)
+	if err != nil {
+		return nil, err
+	}
+	indexName, err := decodeIndexName(raw)
+	if err != nil {
+		return nil, err
+	}
+	collection, err := s.collections.OpenCollection(name)
+	if err != nil {
+		return nil, metadataWrap(err)
+	}
+	before, beforeOK := s.catalogMetadataFingerprint()
+	meta, err := collection.DropTextIndex(indexName)
+	if err != nil {
+		if s.bumpCatalogVersionIfCatalogMetadataChanged(before, beforeOK) && s.documentService != nil {
+			_ = s.documentService.InvalidatePreparedSearchCache(name)
+		}
+		return nil, metadataWrap(err)
+	}
+	s.bumpCatalogVersionIfCatalogMetadataChanged(before, beforeOK)
+	if s.documentService != nil {
+		_ = s.documentService.InvalidatePreparedSearchCache(name)
+	}
+	if state != nil {
+		state.cacheCollection(name, collection, s.maxCachedCollections)
+	}
+	encoded, err := encodeCollectionMeta(*meta)
+	if err != nil {
+		return nil, err
+	}
+	return []iwire.Section{{ID: iwire.SectionCollectionMeta, Bytes: encoded}}, nil
 }

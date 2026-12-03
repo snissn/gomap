@@ -38,6 +38,17 @@ const (
 // Minimal and its diagnostics switch selects Production.
 // Work-accounting mode is an explicit diagnostic mode for explaining per-query
 // search cost; do not mix it into low-overhead production throughput evidence.
+// FilteredVectorRoute identifies the cost-based execution route selected for
+// a filtered vector search.
+type FilteredVectorRoute string
+
+const (
+	FilteredVectorRouteNone                  FilteredVectorRoute = ""
+	FilteredVectorRouteExactBitmap           FilteredVectorRoute = "exact_bitmap"
+	FilteredVectorRouteBitmapGatedHNSW       FilteredVectorRoute = "bitmap_gated_hnsw"
+	FilteredVectorRouteOversampledPostFilter FilteredVectorRoute = "oversampled_post_filter"
+)
+
 type VectorIndexSearchStatsMode string
 
 const (
@@ -140,6 +151,12 @@ type VectorIndexSearchStats struct {
 	// Typed-owner acquisition includes drain, snapshot binding and resource admission.
 	ColumnGraphOwnerAcquireNanos int64  `json:"column_graph_owner_acquire_nanos,omitempty"`
 	ColumnGraphDeltaScored       uint64 `json:"column_graph_delta_scored,omitempty"`
+	// FilteredRoute identifies the 3-route cost-based filtered ANN route used.
+	FilteredRoute             FilteredVectorRoute `json:"filtered_route,omitempty"`
+	FilteredEligibleDocs      uint64              `json:"filtered_eligible_docs,omitempty"`
+	FilteredTotalLiveVectors  uint64              `json:"filtered_total_live_vectors,omitempty"`
+	FilteredEffectiveEfSearch uint64              `json:"filtered_effective_ef_search,omitempty"`
+	FilteredTopUpFallback     uint64              `json:"filtered_top_up_fallback,omitempty"`
 	// GraphRows is the number of legacy physical graph rows resident in the bound reader. Healthy current typed-column search reports zero.
 	GraphRows uint64 `json:"graph_rows,omitempty"`
 	// CandidateRows is the candidate row domain after any internal row-selection/visibility composition.
@@ -1164,6 +1181,9 @@ func (r vectorIndexSearchRouteStats) apply(stats *VectorIndexSearchStats) {
 // Explicitly admitted typed column_graph serving supports native declared
 // filtering here; ordinary filtered ANN requests fail closed.
 func (c *Collection) SearchVectorIndex(opts VectorIndexSearchOptions) (VectorIndexSearchResponse, error) {
+	if opts.AllowedDocIDs != nil {
+		return c.SearchVectorIndexFiltered(opts.Context, opts, *opts.AllowedDocIDs)
+	}
 	if c != nil && c.nativeJSON != nil && c.typedGraphServingPolicy() == nil {
 		return c.searchNativeVectorOwned(opts)
 	}
@@ -1214,7 +1234,7 @@ func (c *Collection) SearchVectorIndex(opts VectorIndexSearchOptions) (VectorInd
 			if onlineSnap.baseGraphGeneration != 0 {
 				return c.searchVectorIndexOnlineHybrid(opts, onlineSnap)
 			}
-			if !onlineStatus.Loaded {
+			if onlineSnap.baseGraphGeneration == 0 && !onlineStatus.Loaded && !bufferedNonColumnJSONNeedsReconstruction(c.currentMeta()) {
 				return c.searchVectorIndexOnlineDeltaOnly(opts, onlineSnap)
 			}
 		}
@@ -1399,6 +1419,18 @@ func (c *Collection) SearchVectorIndexWithBuffer(opts VectorIndexSearchOptions, 
 }
 
 func (c *Collection) searchVectorIndexWithBuffer(opts VectorIndexSearchOptions, buffer *VectorIndexSearchBuffer, coverageLocked bool) (VectorIndexSearchResponse, error) {
+	if opts.AllowedDocIDs != nil {
+		if buffer == nil {
+			return VectorIndexSearchResponse{}, errors.New("collections: vector index search buffer is nil")
+		}
+		buffer.Reset()
+		resp, err := c.SearchVectorIndexFiltered(opts.Context, opts, *opts.AllowedDocIDs)
+		if err != nil {
+			return resp, err
+		}
+		resp.Results = copyOnlineVectorResultsToBuffer(resp.Results, buffer)
+		return resp, nil
+	}
 	if c != nil && c.nativeJSON != nil && c.typedGraphServingPolicy() == nil {
 		response, view, err := c.searchNativeVectorWithBufferReadView(opts, buffer)
 		if view != nil {
@@ -1458,7 +1490,7 @@ func (c *Collection) searchVectorIndexWithBuffer(opts VectorIndexSearchOptions, 
 			var err error
 			if onlineSnap.baseGraphGeneration != 0 {
 				resp, err = c.searchVectorIndexOnlineHybrid(opts, onlineSnap)
-			} else if !onlineStatus.Loaded {
+			} else if onlineSnap.baseGraphGeneration == 0 && !onlineStatus.Loaded && !bufferedNonColumnJSONNeedsReconstruction(c.currentMeta()) {
 				resp, err = c.searchVectorIndexOnlineDeltaOnly(opts, onlineSnap)
 			}
 			if err != nil {

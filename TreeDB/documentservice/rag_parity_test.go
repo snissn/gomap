@@ -162,9 +162,12 @@ func TestHTTPFilteredVectorHybridFailsClosed(t *testing.T) {
 
 	status, payload := ragParityPost(t, handler, "/v1/indexes/docs/search/hybrid",
 		`{"query":"refund","query_embedding":[0.95,0.05,0,0],"top_k":10,"ef_search":16,"filter":{"field":"meta.tenant","operator":"==","value":"t1"}}`)
-	code, _ := ragParityError(t, payload)
-	if status != http.StatusNotImplemented || code != string(CodeUnsupported) || payload["documents"] != nil {
-		t.Fatalf("filtered vector hybrid status=%d body=%s want unsupported without results", status, mustJSON(payload))
+	if status != http.StatusOK {
+		t.Fatalf("filtered vector hybrid status=%d body=%s want 200", status, mustJSON(payload))
+	}
+	docs, _ := payload["documents"].([]any)
+	if len(docs) == 0 {
+		t.Fatalf("filtered vector hybrid returned 0 docs: %s", mustJSON(payload))
 	}
 }
 
@@ -621,7 +624,6 @@ func TestHTTPDenseAnnRouteValidationFailsClosed(t *testing.T) {
 		wantCode ErrorCode
 	}{
 		{name: "unknown route value", index: "docs", body: `{"query_embedding":[1,0,0,0],"top_k":2,"route":"fast"}`, wantCode: CodeInvalidRequest},
-		{name: "ann with filter unsupported", index: "docs", body: `{"query_embedding":[1,0,0,0],"top_k":2,"route":"ann","filter":{"field":"meta.tenant","operator":"==","value":"t1"}}`, wantCode: CodeUnsupported},
 		{name: "negative ef_search", index: "docs", body: `{"query_embedding":[1,0,0,0],"top_k":2,"route":"ann","ef_search":-1}`, wantCode: CodeInvalidRequest},
 	}
 	for _, tc := range cases {

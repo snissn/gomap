@@ -36,6 +36,7 @@ type Service struct {
 	benchmarkSearchCache            map[string]*serviceBenchmarkSearchCacheEntry
 	benchmarkSearchBufferPool       sync.Pool
 	denseVectorNativeAfterSearch    func(int, collections.VectorIndexSearchResponse) error
+	denseVectorOrdinaryAfterFilter  func(int) error
 	vectorPartitionOperations       *vectorpartition.OperationsV1
 	diagnosticsEnabled              atomic.Bool
 	diagnosticsMu                   sync.Mutex
@@ -887,10 +888,6 @@ func (s *Service) SearchDenseVector(ctx context.Context, index string, req Dense
 	if err != nil {
 		return DenseVectorSearchResponse{}, err
 	}
-	routeOption := Route(strings.TrimSpace(strings.ToLower(string(req.Route))))
-	if !info.TypedInput && req.Filter != nil && (routeOption == "" || routeOption == RouteAnn) {
-		return DenseVectorSearchResponse{}, serviceError(CodeUnsupported, "ordinary filtered ANN is not implemented")
-	}
 	// Ordinary ColumnGraph Dense and Hybrid must share the service-owned
 	// collection before either opens a retained prepared pack. Typed Dense
 	// retains its existing raw-route lifetime lock instead.
@@ -1016,9 +1013,6 @@ func resolveDenseSearchRoute(req DenseVectorSearchRequest, info IndexInfo) (Rout
 	}
 	switch Route(strings.TrimSpace(strings.ToLower(string(req.Route)))) {
 	case "", RouteAnn:
-		if req.Filter != nil {
-			return "", serviceError(CodeUnsupported, "ordinary filtered ANN is not implemented")
-		}
 		return RouteAnn, nil
 	case RouteExact:
 		return RouteExact, nil
@@ -1448,9 +1442,6 @@ func (s *Service) SearchHybrid(ctx context.Context, index string, req HybridSear
 		if err := req.Filter.Validate(); err != nil {
 			return HybridSearchResponse{}, err
 		}
-	}
-	if !info.TypedInput && req.Filter != nil && hasVector {
-		return HybridSearchResponse{}, serviceError(CodeUnsupported, "ordinary filtered hybrid vector search is not implemented")
 	}
 	scalarFilter, err := translateScalarFilter(req.Filter, schema)
 	if err != nil {

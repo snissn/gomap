@@ -351,6 +351,10 @@ type HybridSearchStats struct {
 	VectorPackedExactScoreCalls             uint64                          `json:"vector_packed_exact_score_calls,omitempty"`
 	VectorPackedExactScoreCandidates        uint64                          `json:"vector_packed_exact_score_candidates,omitempty"`
 	VectorPackedExactVectorBytesRead        uint64                          `json:"vector_packed_exact_vector_bytes_read,omitempty"`
+	VectorFilteredRoute                     FilteredVectorRoute             `json:"vector_filtered_route,omitempty"`
+	VectorFilteredEligibleDocs              uint64                          `json:"vector_filtered_eligible_docs,omitempty"`
+	VectorFilteredTotalLiveVectors          uint64                          `json:"vector_filtered_total_live_vectors,omitempty"`
+	VectorFilteredTopUpFallback             uint64                          `json:"vector_filtered_top_up_fallback,omitempty"`
 	ScalarPrefilterIDs                      uint64                          `json:"scalar_prefilter_ids,omitempty"`
 	ScalarFilterLookups                     uint64                          `json:"scalar_filter_lookups,omitempty"`
 	ScalarFilterInputIDs                    uint64                          `json:"scalar_filter_input_ids,omitempty"`

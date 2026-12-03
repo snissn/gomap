@@ -126,6 +126,19 @@ type compiledPartialFilter struct {
 	conditions []compiledPartialCondition
 }
 
+// NormalizeIndexPartialFilter validates and canonicalizes a partial secondary
+// index filter (e.g. normalizing integral float64 values to int64).
+func NormalizeIndexPartialFilter(filter *IndexPartialFilter) (*IndexPartialFilter, error) {
+	return normalizeIndexPartialFilter(filter)
+}
+
+// ValidateIndexPartialFilter validates a partial secondary index filter,
+// rejecting invalid paths, unsupported operators, and non-finite floats.
+func ValidateIndexPartialFilter(filter *IndexPartialFilter) error {
+	_, err := normalizeIndexPartialFilter(filter)
+	return err
+}
+
 func normalizeIndexPartialFilter(filter *IndexPartialFilter) (*IndexPartialFilter, error) {
 	if filter == nil {
 		return nil, nil

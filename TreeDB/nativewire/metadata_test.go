@@ -367,7 +367,7 @@ func TestMetadataHandleRefsWorkForIndexMetadata(t *testing.T) {
 	version := clientCatalogVersion(t, client, ctx)
 	createIndexReq := append(replicatedTestGuard("create_index_handle", version),
 		collectionHandleRef(handle),
-		iwire.Section{ID: iwire.SectionIndexDefinition, Bytes: encodeIndexDefinition(collections.IndexDefinition{
+		iwire.Section{ID: iwire.SectionIndexDefinition, Bytes: mustEncodeIndexDefinitionForTest(t, collections.IndexDefinition{
 			Name:      "email",
 			Field:     "email",
 			ValueType: collections.IndexValueString,
@@ -433,7 +433,7 @@ func TestMetadataCatalogGuard(t *testing.T) {
 	version = clientCatalogVersion(t, client, ctx)
 	indexStaleReq := append(replicatedTestGuard("create_index_stale", version+1),
 		collectionNameRef("users"),
-		iwire.Section{ID: iwire.SectionIndexDefinition, Bytes: encodeIndexDefinition(collections.IndexDefinition{
+		iwire.Section{ID: iwire.SectionIndexDefinition, Bytes: mustEncodeIndexDefinitionForTest(t, collections.IndexDefinition{
 			Name:      "email",
 			Field:     "email",
 			ValueType: collections.IndexValueString,
@@ -444,7 +444,7 @@ func TestMetadataCatalogGuard(t *testing.T) {
 	}
 	indexReq := append(replicatedTestGuard("create_index", version),
 		collectionNameRef("users"),
-		iwire.Section{ID: iwire.SectionIndexDefinition, Bytes: encodeIndexDefinition(collections.IndexDefinition{
+		iwire.Section{ID: iwire.SectionIndexDefinition, Bytes: mustEncodeIndexDefinitionForTest(t, collections.IndexDefinition{
 			Name:      "email",
 			Field:     "email",
 			ValueType: collections.IndexValueString,
@@ -988,4 +988,13 @@ func mustEncodeCollectionMeta(meta collections.CollectionMeta) []byte {
 		panic(err)
 	}
 	return raw
+}
+
+func mustEncodeIndexDefinitionForTest(t *testing.T, def collections.IndexDefinition) []byte {
+	t.Helper()
+	b, err := encodeIndexDefinition(def)
+	if err != nil {
+		t.Fatalf("encodeIndexDefinition(%+v): %v", def, err)
+	}
+	return b
 }

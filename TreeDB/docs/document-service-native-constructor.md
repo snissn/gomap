@@ -57,20 +57,26 @@ checks; omission does not copy arbitrary stored options. An explicit strategy
 mismatch returns conflict before staging a replacement. One existing collection
 lookup supplies both this choice and ColumnStore compatibility handling.
 
-Unfiltered Dense defaults to `route=ann` and serves ColumnGraph. Ordinary Dense
-with a filter and an omitted or explicit `ann` route returns
-`unsupported`/HTTP 501 without search or fallback. Explicit `route=exact`
-retains bounded ordinary exact scanning, filtering, scoring and projection;
-the response reports `route=exact` and its actual scan work. Ordinary Hybrid
-with a vector source and a filter also returns `unsupported`/HTTP 501. Pure-text
-filtered retrieval and unfiltered vector-bearing Hybrid remain supported.
+Unfiltered and filtered Dense default to `route=ann` and serve ColumnGraph.
+Ordinary filtered Dense evaluates the scalar filter into an eligible document
+set (using secondary indexes when declared) and executes the 3-route cost-based
+filtered ANN planner (`exact_bitmap`, `bitmap_gated_hnsw`, or
+`oversampled_post_filter` with seamless top-up). Explicit `route=exact` retains
+bounded ordinary exact scanning, filtering, scoring and projection; the response
+reports `route=exact` and its actual scan work. Ordinary vector-bearing Hybrid
+with a filter evaluates the shared scalar allow-set at one snapshot cut, runs
+filtered BM25F (`text_v2`) and 3-route filtered ANN, and fuses results via RRF.
 Admitted typed ColumnGraph filters, including selected typed quantized Hybrid,
 retain their own bounded execution and lifetime contracts. Typed input does not
 enable the ordinary document-scan exact route.
 
-Mongo BSON vector-index DDL is unsupported. A `createIndexes` request containing
-any vector declaration returns `BadValue`/code 2 before creating a collection or
-publishing any index, including scalar siblings in that request. Scalar-only
+Mongo `createIndexes`, `listIndexes`, and `dropIndexes` support online vector
+indexes (`treedbIndexType: "vector"` with `cosine`, `l2`, or `inner_product`),
+text indexes (`key: { <field>: "text" }` or `treedbIndexType: "text"` with
+optional `weights` and `storePositions`), and extended secondary index options
+(`sparse`, `partialFilterExpression`, `expireAfterSeconds`) on both JSON and
+BSON collections. Unsupported options (`collation`, `hidden`) fail closed with
+`BadValue`/code 2 before creating a collection or publishing any index. Scalar-only
 DDL and BSON CRUD retain their existing contracts, including scalar DDL partial
 completion errors; this vector preflight does not make all scalar DDL atomic.
 

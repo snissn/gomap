@@ -1184,3 +1184,48 @@ are immediately searchable without an offline rebuild cycle:
 - **TTL expiration**: `Collection.PurgeExpiredTTL(ctx, now, maxDeletes)` scans TTL indexes (`ExpireAfterSeconds != nil`) for entries with timestamp `<= now - ExpireAfterSeconds` and deletes matching documents atomically through the collection delete path (updating primary and all secondary/text/vector/projected roots). `CollectionManager.StartTTLSweeper(interval)` runs an optional periodic background sweeper stopped cleanly by `StopTTLSweeper()` and `CollectionManager.Close()`.
 - **Zero-row-read covering index-only scans**: `Collection.RunCoveringIndexQuery(ctx, req)` executes `COUNT(*)`, `MIN`, `MAX`, `DISTINCT`, and ordered prefix `GROUP BY` (with `COUNT` and optional `MIN`/`MAX` on a trailing component) by decoding values directly from secondary B+Tree keys across base and overlay roots at a single MVCC snapshot without reading the primary B+Tree or value log (`Diagnostics.PrimaryDocsRead == 0`). It fails closed on `MultiKey` indexes for `COUNT`/`GROUP BY` and on `Sparse`/`PartialFilter` indexes unless `AllowPartialOrSparse` is set or `QueryPartialFilter` matches the index filter.
 - **Multi-index intersection and pointer-sorted row projection**: `Collection.EvaluateIndexPredicate(ctx, pred)` evaluates a secondary-index predicate (`eq`, `in`, `range`, or compound prefix+range) into a sorted deduplicated `SortedDocIDSet` supporting `IntersectSortedDocIDSets` (AND) and `UnionSortedDocIDSets` (OR). `Collection.QueryRowsWithIndexes(ctx, req)` evaluates 1..N predicates and resolves winning primary entries at the same MVCC snapshot, sorting external `page.ValuePtr` reads by `(FileID, Offset)` for sequential grouped-frame value-log reads before projecting fields through `RowFieldProjector` with optional `ResidualFilter` and `Limit`.
+
+### 3-route cost-based filtered ANN, filtered hybrid search, and gateway/wire index DDL (#6058)
+
+- **3-route cost-based filtered ANN** (`Collection.SearchVectorIndexFiltered` /
+  `VectorIndexSearchOptions.AllowedDocIDs`): given `M` eligible live indexed
+  vectors out of `N` total live vectors at the query snapshot, selects one of
+  three routes recorded in `VectorIndexSearchStats.FilteredRoute` (and
+  `HybridSearchStats.VectorFilteredRoute`):
+  1. `FilteredVectorRouteExactBitmap` (`"exact_bitmap"`): selected when `M == 0`
+     (immediate empty return), `M <= 4096`, or `N <= 4096`. Scores only the `M`
+     eligible vectors via SIMD exact batch kernels across base `hnsw_search_pack`
+     rows (skipping tombstones) plus the online delta buffer (`ScoreDeltaFiltered`)
+     with zero HNSW hops and 100% recall.
+  2. `FilteredVectorRouteBitmapGatedHNSW` (`"bitmap_gated_hnsw"`): selected when
+     `M > 4096` and selectivity `s = M/N <= 0.35`. Traverses HNSW expanding all
+     neighbors to preserve small-world connectivity while gating top-K result-heap
+     admission on `allowBitmap.Contains(ordinal) && !tombstoneBitmap.Contains(ordinal)`
+     using scaled `efSearch' = min(4096, max(efSearch, ceil(max(efSearch, topK) / max(s, 0.02))))`,
+     merged with eligible online delta vectors (and topped up if needed so top-K
+     never starves).
+  3. `FilteredVectorRouteOversampledPostFilter` (`"oversampled_post_filter"`):
+     selected when `M > 4096` and `s > 0.35`. Searches with adaptive oversampled
+     `ef = min(4096, max(efSearch, ceil(topK / s * 1.75)))`, post-filters against
+     `allowBitmap`, merges eligible online delta vectors, and seamlessly tops up
+     via Route 2 / Route 1 if surviving hits `< min(topK, M)`.
+  All three routes support `cosine`, `l2`, and `inner_product` metrics across
+  `json`, `template-v1`, and `bson` collections.
+- **Vector-bearing filtered hybrid search**: `Collection.SearchHybrid`,
+  `documentservice.Service.SearchDenseVector` (`route=ann`),
+  `documentservice.Service.SearchHybrid`, and `nativewire.Client.DenseVectorSearch`
+  execute ordinary filtered ANN and filtered BM25F + 3-route ANN hybrid queries
+  over one shared scalar allow-set and RRF fusion with deterministic
+  `(Score desc, ID asc)` ordering.
+- **Online gateway & wire index DDL**:
+  - `mongo_gateway` enables vector (`cosine`, `l2`, `inner_product`), text
+    (`"text"` / `treedbIndexType: "text"` with `weights` and `storePositions`),
+    and extended secondary index options (`sparse`, `partialFilterExpression`,
+    `expireAfterSeconds`) on both JSON and BSON collections across
+    `createIndexes`, `listIndexes`, and `dropIndexes` (`collation` and `hidden`
+    remain fail-closed).
+  - `nativewire` exposes `CreateVectorIndex`, `DropVectorIndex`,
+    `CreateTextIndex`, and `DropTextIndex`, preserves extended `IndexDefinition`
+    options (`Sparse`, `PartialFilter`, `ExpireAfterSeconds`) across wire
+    metadata commands, bumps catalog version, and invalidates
+    `documentService.InvalidatePreparedSearchCache` on every DDL mutation.

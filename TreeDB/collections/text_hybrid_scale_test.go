@@ -46,11 +46,12 @@ func TestTextHybridScaleLargeFixtureSmoke2731(t *testing.T) {
 	}
 	assertHybridScaleRRF2731(t, fixture.col, opts, hybrid.Results)
 
-	// The same indexed fixture must refuse the retired ordinary filtered-vector
-	// route before it executes either source or reads scalar postings.
+	// The same indexed fixture now serves filtered vector hybrid via the 3-route planner.
 	opts.ScalarFilter = &HybridScalarFilter{IndexName: hybridCloseoutTenantIndexName2506, Value: "tenant-rare-06pct"}
-	unsupported, err := fixture.col.SearchHybrid(opts)
-	requireFilteredVectorHybridUnsupported5275(t, unsupported, err)
+	filtered, err := fixture.col.SearchHybrid(opts)
+	if err != nil || len(filtered.Results) != opts.TopK || filtered.Stats.VectorFilteredRoute == FilteredVectorRouteNone {
+		t.Fatalf("filtered vector hybrid results=%d stats=%+v err=%v", len(filtered.Results), filtered.Stats, err)
+	}
 }
 
 func assertHybridScaleRRF2731(t *testing.T, col *Collection, opts HybridSearchOptions, got []HybridSearchResult) {

@@ -1,0 +1,1096 @@
+package collections
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"math"
+	"sort"
+
+	backenddb "github.com/snissn/gomap/TreeDB/db"
+)
+
+const (
+	filteredVectorExactBitmapMaxDocs   = 4096
+	filteredVectorBitmapGatedMaxSelect = 0.35
+	filteredVectorBitmapGatedMinSelect = 0.02
+	filteredVectorOversampleFactor     = 1.75
+	filteredVectorMaxBoundedEfSearch   = 4096
+	filteredVectorExactScoreTileSize   = 256
+)
+
+// filteredVectorExactBitmapThresholdForTest overrides the 4096 exact-bitmap
+// threshold only inside package tests when non-zero.
+var filteredVectorExactBitmapThresholdForTest int
+
+func filteredVectorExactBitmapThreshold() int {
+	if filteredVectorExactBitmapThresholdForTest > 0 {
+		return filteredVectorExactBitmapThresholdForTest
+	}
+	return filteredVectorExactBitmapMaxDocs
+}
+
+type filteredVectorPlan struct {
+	route             FilteredVectorRoute
+	effectiveEfSearch int
+	oversampleTopK    int
+	selectivity       float64
+}
+
+// planFilteredVectorRoute selects one of three cost-based execution routes for
+// filtered ANN search given M eligible live vectors out of N total live vectors:
+//  1. FilteredVectorRouteExactBitmap when M == 0, M <= 4096, or N <= 4096.
+//  2. FilteredVectorRouteBitmapGatedHNSW when M > 4096 and s = M/N <= 0.35.
+//  3. FilteredVectorRouteOversampledPostFilter when M > 4096 and s = M/N > 0.35.
+func planFilteredVectorRoute(eligibleCount, totalLiveCount, topK, baseEfSearch int) filteredVectorPlan {
+	if baseEfSearch < topK {
+		baseEfSearch = topK
+	}
+	if eligibleCount <= 0 || totalLiveCount <= 0 {
+		return filteredVectorPlan{
+			route: FilteredVectorRouteExactBitmap,
+		}
+	}
+	threshold := filteredVectorExactBitmapThreshold()
+	s := float64(eligibleCount) / float64(totalLiveCount)
+	if s > 1 {
+		s = 1
+	}
+	if eligibleCount <= threshold || totalLiveCount <= threshold {
+		return filteredVectorPlan{
+			route:       FilteredVectorRouteExactBitmap,
+			selectivity: s,
+		}
+	}
+	if s <= filteredVectorBitmapGatedMaxSelect {
+		denom := s
+		if denom < filteredVectorBitmapGatedMinSelect {
+			denom = filteredVectorBitmapGatedMinSelect
+		}
+		base := baseEfSearch
+		if topK > base {
+			base = topK
+		}
+		scaled := int(math.Ceil(float64(base) / denom))
+		ef := max(baseEfSearch, scaled)
+		if ef > filteredVectorMaxBoundedEfSearch {
+			ef = filteredVectorMaxBoundedEfSearch
+		}
+		if ef > totalLiveCount {
+			ef = totalLiveCount
+		}
+		return filteredVectorPlan{
+			route:             FilteredVectorRouteBitmapGatedHNSW,
+			effectiveEfSearch: ef,
+			selectivity:       s,
+		}
+	}
+	scaled := int(math.Ceil((float64(topK) / s) * filteredVectorOversampleFactor))
+	ef := max(baseEfSearch, scaled)
+	if ef > filteredVectorMaxBoundedEfSearch {
+		ef = filteredVectorMaxBoundedEfSearch
+	}
+	if ef > totalLiveCount {
+		ef = totalLiveCount
+	}
+	oversampleTopK := ef
+	if oversampleTopK < topK {
+		oversampleTopK = topK
+	}
+	if oversampleTopK > totalLiveCount {
+		oversampleTopK = totalLiveCount
+	}
+	return filteredVectorPlan{
+		route:             FilteredVectorRouteOversampledPostFilter,
+		effectiveEfSearch: ef,
+		oversampleTopK:    oversampleTopK,
+		selectivity:       s,
+	}
+}
+
+func sortedDocIDSetContains(set SortedDocIDSet, id []byte) bool {
+	if len(set.IDs) == 0 {
+		return false
+	}
+	idx := sort.Search(len(set.IDs), func(i int) bool {
+		return bytes.Compare(set.IDs[i], id) >= 0
+	})
+	return idx < len(set.IDs) && bytes.Equal(set.IDs[idx], id)
+}
+
+func sortedDocIDSetFromHybridScalarIDs(allowSet hybridScalarIDs) SortedDocIDSet {
+	if !allowSet.present() || allowSet.len() == 0 {
+		return SortedDocIDSet{}
+	}
+	ids := make([][]byte, 0, allowSet.len())
+	allowSet.all(func(key string) bool {
+		ids = append(ids, []byte(key))
+		return true
+	})
+	return NewSortedDocIDSet(ids)
+}
+
+func buildFilteredOrdinalBitset(rowCount int, ordinals []uint32) []uint64 {
+	if rowCount <= 0 || len(ordinals) == 0 {
+		return nil
+	}
+	bits := make([]uint64, (rowCount+63)>>6)
+	for _, ord := range ordinals {
+		idx := int(ord)
+		if idx >= 0 && idx < rowCount {
+			bits[idx>>6] |= uint64(1) << (uint(idx) & 63)
+		}
+	}
+	return bits
+}
+
+// scoreAllowedOrdinalsExact scores ONLY the provided base ordinals using the
+// pack SIMD batch kernels (scoreRowIDs) with zero HNSW graph hops and 100%
+// recall across Cosine, L2, and InnerProduct metrics.
+func (v *columnHNSWSearchPackPreparedView) scoreAllowedOrdinalsExact(
+	ctx context.Context,
+	query []float32,
+	ordinals []uint32,
+	topK int,
+	scoreBatchMode columnVectorGraphScoreBatchMode,
+	statsMode columnVectorGraphNativeSearchStatsMode,
+	scratch *columnVectorGraphNativeSearchScratch,
+) ([]columnVectorGraphNativeSearchResult, columnVectorGraphNativeSearchStats, error) {
+	var stats columnVectorGraphNativeSearchStats
+	if v == nil {
+		return nil, stats, errColumnHNSWSearchPackSearchUnavailable
+	}
+	switch status := v.fastStatus(""); status {
+	case columnHNSWSearchPackPreparedStatusDirect, columnHNSWSearchPackPreparedStatusHeap:
+	default:
+		return nil, stats, columnHNSWSearchPackStatusError(status)
+	}
+	if scratch == nil {
+		return nil, stats, errColumnVectorGraphNativeSearchScratchRequired
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, stats, err
+	}
+	if topK < 0 {
+		return nil, stats, errColumnVectorGraphNativeSearchTopKNegative
+	}
+	if len(query) != v.Header.Dimensions {
+		return nil, stats, fmt.Errorf("collections: hnsw_search_pack_v1 exact bitmap query dims=%d want %d: %w", len(query), v.Header.Dimensions, errColumnVectorGraphNativeSearchQueryDimensionMismatch)
+	}
+	if topK == 0 || len(ordinals) == 0 || v.Header.Rows == 0 {
+		return nil, stats, nil
+	}
+	if topK > len(ordinals) {
+		topK = len(ordinals)
+	}
+	columnVectorGraphNativeSearchStartWorkAccounting(&stats, statsMode.normalized())
+	tileCap := len(ordinals)
+	if tileCap > filteredVectorExactScoreTileSize {
+		tileCap = filteredVectorExactScoreTileSize
+	}
+	if tileCap < 1 {
+		tileCap = 1
+	}
+	if err := scratch.prepareHNSWSearchPack(v.Header.Rows, v.Header.VectorStride, tileCap, topK, topK, 0, 0, 0); err != nil {
+		return nil, stats, fmt.Errorf("collections: hnsw_search_pack_v1 exact bitmap scratch prepare: %w", err)
+	}
+	normalizedQuery := scratch.scoreScratch.Float32Values[:v.Header.VectorStride]
+	if err := v.prepareNormalizedQuery(ctx, query, false, normalizedQuery); err != nil {
+		return nil, stats, err
+	}
+
+	var scoreBuf [filteredVectorExactScoreTileSize]float64
+	var tileBuf [filteredVectorExactScoreTileSize]uint32
+	for start := 0; start < len(ordinals); start += filteredVectorExactScoreTileSize {
+		if err := ctx.Err(); err != nil {
+			return nil, stats, err
+		}
+		end := start + filteredVectorExactScoreTileSize
+		if end > len(ordinals) {
+			end = len(ordinals)
+		}
+		tile := tileBuf[:end-start]
+		copy(tile, ordinals[start:end])
+		scores, err := v.scoreRowIDs(normalizedQuery, tile, scoreBuf[:len(tile)], scoreBatchMode, scratch, &stats)
+		if err != nil {
+			return nil, stats, err
+		}
+		for i, ord := range tile {
+			score := scores[i]
+			if math.IsNaN(score) || math.IsInf(score, 0) {
+				continue
+			}
+			scratch.insertTop(topK, columnVectorGraphSearchCandidate{
+				ordinal: int(ord),
+				score:   score,
+			})
+		}
+	}
+	stats.Candidates = uint64(len(ordinals))
+	stats.CandidateRows = uint64(len(ordinals))
+	if len(scratch.top) == 0 {
+		return nil, stats, nil
+	}
+	scratch.retainTopBestFirst(topK)
+	if err := v.fetchTopSearchResults(scratch, &stats); err != nil {
+		return nil, stats, err
+	}
+	return scratch.results, stats, nil
+}
+
+// searchFiltered3Route executes the 3-route cost-based filtered ANN search
+// directly against a prepared hnsw_search_pack view.
+func (v *columnHNSWSearchPackPreparedView) searchFiltered3Route(
+	ctx context.Context,
+	query []float32,
+	opts columnVectorGraphNativeSearchOptions,
+	eligibleOrdinals []uint32,
+	allowBitmap []uint64,
+	totalLiveCount int,
+	scratch *columnVectorGraphNativeSearchScratch,
+) ([]columnVectorGraphNativeSearchResult, columnVectorGraphNativeSearchStats, FilteredVectorRoute, int, uint64, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, columnVectorGraphNativeSearchStats{}, FilteredVectorRouteExactBitmap, 0, 0, err
+	}
+	baseEf := opts.EfSearch
+	if baseEf <= 0 {
+		baseEf = v.Header.EfSearch
+	}
+	if baseEf < opts.TopK {
+		baseEf = opts.TopK
+	}
+	M := len(eligibleOrdinals)
+	if totalLiveCount <= 0 {
+		totalLiveCount = v.Header.Rows
+	}
+	plan := planFilteredVectorRoute(M, totalLiveCount, opts.TopK, baseEf)
+	if M == 0 || opts.TopK == 0 {
+		return nil, columnVectorGraphNativeSearchStats{}, FilteredVectorRouteExactBitmap, 0, 0, nil
+	}
+
+	switch plan.route {
+	case FilteredVectorRouteExactBitmap:
+		res, st, err := v.scoreAllowedOrdinalsExact(ctx, query, eligibleOrdinals, opts.TopK, opts.ScoreBatchMode, opts.StatsMode, scratch)
+		return res, st, FilteredVectorRouteExactBitmap, 0, 0, err
+
+	case FilteredVectorRouteBitmapGatedHNSW:
+		gatedOpts := opts
+		gatedOpts.EfSearch = plan.effectiveEfSearch
+		gatedOpts.AllowedOrdinals = allowBitmap
+		gatedOpts.HasAllowedOrdinals = true
+		res, st, err := v.searchCosineWithContext(ctx, query, gatedOpts, scratch)
+		if err != nil {
+			return nil, st, FilteredVectorRouteBitmapGatedHNSW, plan.effectiveEfSearch, 0, err
+		}
+		target := min(opts.TopK, M)
+		if len(res) < target {
+			topUpRes, topUpSt, topUpErr := v.scoreAllowedOrdinalsExact(ctx, query, eligibleOrdinals, opts.TopK, opts.ScoreBatchMode, opts.StatsMode, scratch)
+			if topUpErr != nil {
+				return nil, st, FilteredVectorRouteBitmapGatedHNSW, plan.effectiveEfSearch, 1, topUpErr
+			}
+			st.Candidates += topUpSt.Candidates
+			st.ScoreBatchCandidates += topUpSt.ScoreBatchCandidates
+			return topUpRes, st, FilteredVectorRouteBitmapGatedHNSW, plan.effectiveEfSearch, 1, nil
+		}
+		return res, st, FilteredVectorRouteBitmapGatedHNSW, plan.effectiveEfSearch, 0, nil
+
+	default: // FilteredVectorRouteOversampledPostFilter
+		overOpts := opts
+		overOpts.TopK = plan.oversampleTopK
+		overOpts.EfSearch = plan.effectiveEfSearch
+		overOpts.AllowedOrdinals = nil
+		overOpts.HasAllowedOrdinals = false
+		rawRes, st, err := v.searchCosineWithContext(ctx, query, overOpts, scratch)
+		if err != nil {
+			return nil, st, FilteredVectorRouteOversampledPostFilter, plan.effectiveEfSearch, 0, err
+		}
+		surviving := rawRes[:0]
+		for _, item := range rawRes {
+			if onlineBitsetContains(allowBitmap, item.Ordinal) {
+				surviving = append(surviving, item)
+				if len(surviving) >= opts.TopK {
+					break
+				}
+			}
+		}
+		target := min(opts.TopK, M)
+		if len(surviving) >= target {
+			return surviving, st, FilteredVectorRouteOversampledPostFilter, plan.effectiveEfSearch, 0, nil
+		}
+		// Seamless top-up via Route 2 (BitmapGatedHNSW)
+		denom := plan.selectivity
+		if denom < filteredVectorBitmapGatedMinSelect {
+			denom = filteredVectorBitmapGatedMinSelect
+		}
+		gatedEf := max(plan.effectiveEfSearch, int(math.Ceil(float64(max(baseEf, opts.TopK))/denom)))
+		if gatedEf > filteredVectorMaxBoundedEfSearch {
+			gatedEf = filteredVectorMaxBoundedEfSearch
+		}
+		if gatedEf > v.Header.Rows {
+			gatedEf = v.Header.Rows
+		}
+		gatedOpts := opts
+		gatedOpts.EfSearch = gatedEf
+		gatedOpts.AllowedOrdinals = allowBitmap
+		gatedOpts.HasAllowedOrdinals = true
+		gatedRes, gatedSt, gatedErr := v.searchCosineWithContext(ctx, query, gatedOpts, scratch)
+		if gatedErr != nil {
+			return nil, st, FilteredVectorRouteOversampledPostFilter, plan.effectiveEfSearch, 1, gatedErr
+		}
+		st.Candidates += gatedSt.Candidates
+		st.Edges += gatedSt.Edges
+		st.VisitedEdges += gatedSt.VisitedEdges
+		st.ScoreBatchCandidates += gatedSt.ScoreBatchCandidates
+		if len(gatedRes) >= target {
+			return gatedRes, st, FilteredVectorRouteOversampledPostFilter, plan.effectiveEfSearch, 1, nil
+		}
+		// Final safety top-up via Route 1 (ExactBitmap) so filtered ANN never starves topK.
+		exactRes, exactSt, exactErr := v.scoreAllowedOrdinalsExact(ctx, query, eligibleOrdinals, opts.TopK, opts.ScoreBatchMode, opts.StatsMode, scratch)
+		if exactErr != nil {
+			return nil, st, FilteredVectorRouteOversampledPostFilter, plan.effectiveEfSearch, 1, exactErr
+		}
+		st.Candidates += exactSt.Candidates
+		st.ScoreBatchCandidates += exactSt.ScoreBatchCandidates
+		return exactRes, st, FilteredVectorRouteOversampledPostFilter, plan.effectiveEfSearch, 1, nil
+	}
+}
+
+func (v *columnHNSWSearchPackPreparedView) eligibleOrdinalsForHybridScalarIDs(allowSet hybridScalarIDs, tombstones []uint64) ([]uint32, []uint64) {
+	if v == nil || !allowSet.present() || allowSet.len() == 0 || v.Header.Rows == 0 {
+		return nil, nil
+	}
+	rowCount := v.Header.Rows
+	ordinals := make([]uint32, 0, min(rowCount, allowSet.len()))
+	bits := make([]uint64, (rowCount+63)>>6)
+	for ord := 0; ord < rowCount; ord++ {
+		if onlineBitsetContains(tombstones, ord) {
+			continue
+		}
+		id, ok := v.documentIDForOrdinal(ord)
+		if !ok || !allowSet.contains(string(id)) {
+			continue
+		}
+		ordinals = append(ordinals, uint32(ord))
+		bits[ord>>6] |= uint64(1) << (uint(ord) & 63)
+	}
+	return ordinals, bits
+}
+
+// SearchVectorIndexFiltered executes a 3-route cost-based filtered ANN search
+// restricted to allowSet across base column_graph/hnsw_search_pack rows and the
+// online delta buffer. It supports Cosine, L2, and InnerProduct metrics across
+// json, template-v1, and bson collections.
+func (c *Collection) SearchVectorIndexFiltered(ctx context.Context, opts VectorIndexSearchOptions, allowSet SortedDocIDSet) (VectorIndexSearchResponse, error) {
+	if c == nil {
+		return VectorIndexSearchResponse{}, errCollectionNil
+	}
+	if ctx == nil {
+		ctx = opts.Context
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return VectorIndexSearchResponse{}, err
+	}
+	if err := validateVectorIndexSearchRequest(opts.TopK, opts.EfSearch); err != nil {
+		return VectorIndexSearchResponse{}, err
+	}
+	if !opts.IncludeDocuments && documentFetchOptionsHasProjection(opts.DocumentFetchOptions) {
+		return VectorIndexSearchResponse{}, errors.New("collections: vector index document projection requires IncludeDocuments")
+	}
+	if opts.Filter != nil || opts.IndexRangeFilter != nil || opts.DeclaredScalarFilter != nil || opts.FetchMultiplier != 0 || opts.ExactFilterMaxDocs != 0 || opts.DisableExactFallback {
+		return VectorIndexSearchResponse{}, fmt.Errorf("%w: vector index %q filtered search does not support Filter, IndexRangeFilter, DeclaredScalarFilter, FetchMultiplier, ExactFilterMaxDocs, or DisableExactFallback alongside AllowedDocIDs", ErrVectorIndexSearchUnavailable, opts.IndexName)
+	}
+	opts.Context = ctx
+	opts.AllowedDocIDs = nil
+
+	// Normalize allowSet to sorted deduplicated order so binary search is exact.
+	if len(allowSet.IDs) > 1 {
+		sorted := true
+		for i := 1; i < len(allowSet.IDs); i++ {
+			if bytes.Compare(allowSet.IDs[i-1], allowSet.IDs[i]) >= 0 {
+				sorted = false
+				break
+			}
+		}
+		if !sorted {
+			allowSet = NewSortedDocIDSet(allowSet.IDs)
+		}
+	}
+
+	queryMode, err := normalizeVectorIndexSearchQueryMode(opts.QueryMode, opts.QuantizedIndexName, opts.QuantizedRerankCandidates, opts.TopK)
+	if err != nil {
+		return VectorIndexSearchResponse{}, err
+	}
+	if queryMode != columnVectorGraphNativeSearchQueryModeExact {
+		return VectorIndexSearchResponse{}, fmt.Errorf("%w: vector index %q filtered search does not support quantized query mode %q", ErrVectorIndexSearchUnavailable, opts.IndexName, opts.QueryMode)
+	}
+
+	// Ordinary native JSON column_graph path.
+	if c.nativeJSON != nil && c.typedGraphServingPolicy() == nil {
+		return c.searchNativeVectorFilteredOwned(ctx, opts, allowSet)
+	}
+
+	statsMode, err := columnVectorGraphNativeSearchStatsModeFromPublic(opts.StatsMode)
+	if err != nil {
+		return VectorIndexSearchResponse{}, err
+	}
+
+	var beforeDocTok CollectionStateToken
+	if opts.IncludeDocuments && len(allowSet.IDs) > 0 {
+		var tokErr error
+		beforeDocTok, tokErr = c.CaptureStateToken()
+		if tokErr != nil {
+			return VectorIndexSearchResponse{IndexName: opts.IndexName}, tokErr
+		}
+	}
+
+	onlineSnap, status, onlineErr := c.onlineVectorSnapshot(opts.IndexName)
+	if onlineErr != nil {
+		return VectorIndexSearchResponse{
+			IndexName: opts.IndexName,
+			Strategy:  status.Strategy,
+			Status:    status,
+		}, onlineErr
+	}
+	if onlineSnap != nil && onlineSnap.overflowed {
+		return VectorIndexSearchResponse{
+			IndexName: opts.IndexName,
+			Strategy:  status.Strategy,
+			Status:    status,
+		}, ErrVectorIndexSearchUnavailable
+	}
+	var def VectorIndexDefinition
+	var hasBaseGraph bool
+	if onlineSnap != nil {
+		def = onlineSnap.def
+		hasBaseGraph = onlineSnap.baseGraphGeneration != 0 && onlineSnap.baseRowCount > 0
+	} else if status.Loaded {
+		defs, _ := c.currentVectorIndexDefinitions()
+		foundDef, ok := findVectorIndex(defs, opts.IndexName)
+		if !ok {
+			return VectorIndexSearchResponse{IndexName: opts.IndexName, Strategy: status.Strategy, Status: status}, ErrIndexNotFound
+		}
+		def = foundDef
+		hasBaseGraph = true
+	} else {
+		return VectorIndexSearchResponse{
+			IndexName: opts.IndexName,
+			Strategy:  status.Strategy,
+			Status:    status,
+		}, ErrVectorIndexSearchUnavailable
+	}
+	if bufferedNonColumnJSONNeedsReconstruction(c.currentMeta()) && c.typedGraphServingPolicy() == nil && !hasBaseGraph {
+		return VectorIndexSearchResponse{
+			IndexName: opts.IndexName,
+			Strategy:  status.Strategy,
+			Status:    status,
+		}, ErrVectorIndexSearchUnavailable
+	}
+
+	// Validate query vector and metric even when M == 0 so invalid queries fail closed.
+	if len(opts.Query) == 0 {
+		return VectorIndexSearchResponse{}, errors.New("collections: vector query cannot be empty")
+	}
+	if len(opts.Query) != def.Dimensions {
+		return VectorIndexSearchResponse{}, fmt.Errorf("collections: vector query dimension=%d want %d", len(opts.Query), def.Dimensions)
+	}
+	if err := validateFloat32Vector(opts.Query); err != nil {
+		return VectorIndexSearchResponse{}, fmt.Errorf("collections: vector query: %w", err)
+	}
+	if def.Metric == VectorMetricCosine {
+		if _, err := columnVectorGraphInvNorm(opts.Query); err != nil {
+			return VectorIndexSearchResponse{}, fmt.Errorf("collections: cosine vector query: %w", err)
+		}
+	}
+
+	baseEf := opts.EfSearch
+	if baseEf <= 0 {
+		baseEf = def.EfSearch
+	}
+	if baseEf < opts.TopK {
+		baseEf = opts.TopK
+	}
+
+	resp := VectorIndexSearchResponse{
+		IndexName: def.Name,
+		Strategy:  def.Strategy,
+		Path:      VectorIndexSearchPathOnlineHybridHNSW,
+		Status: VectorIndexStatus{
+			Name:     def.Name,
+			Strategy: def.Strategy,
+			State:    VectorIndexStateColumnGraphLoaded,
+			Loaded:   true,
+		},
+	}
+	allowDocFn := func(docID []byte) bool {
+		return sortedDocIDSetContains(allowSet, docID)
+	}
+
+	// When IncludeDocuments is requested, bind both base-pack scoring and
+	// document materialization to the same CollectionReadView snapshot so a
+	// concurrent document update cannot pair a newer document with an older score.
+	var readView *CollectionReadView
+	closeReadView := func() {
+		if readView != nil {
+			_ = readView.Close()
+			readView = nil
+		}
+	}
+	defer closeReadView()
+
+	// Open base hnsw_search_pack (when a base generation exists) and verify its
+	// generation matches onlineSnap.baseGraphGeneration before applying tombstones
+	// or delta exclusions. Retry briefly if a concurrent compaction/rebuild rotated
+	// the base graph between onlineVectorSnapshot and AcquireSnapshot.
+	var pack *columnHNSWSearchPackPreparedView
+	if hasBaseGraph && len(allowSet.IDs) > 0 {
+		for attempt := 0; attempt < 3; attempt++ {
+			var snap *backenddb.Snapshot
+			var ownsSnap bool
+			if opts.IncludeDocuments {
+				var rvErr error
+				readView, rvErr = c.OpenCollectionReadView()
+				if rvErr != nil {
+					return resp, rvErr
+				}
+				snap = readView.snapshot
+			}
+			if snap == nil {
+				snap = c.db.AcquireSnapshot()
+				if snap == nil {
+					return resp, backenddb.ErrClosed
+				}
+				ownsSnap = true
+			}
+			var openedGen uint64
+			var packOK bool
+			pack, openedGen, packOK = c.openOnlineBaseHNSWSearchPackAtSnapshot(def, snap)
+			if ownsSnap {
+				_ = snap.Close()
+			}
+			if !packOK || pack == nil {
+				return resp, ErrVectorIndexSearchUnavailable
+			}
+			stateAligned := true
+			if opts.IncludeDocuments {
+				afterDocTok, tokErr := c.CaptureStateToken()
+				if tokErr != nil {
+					_ = pack.Close()
+					return resp, tokErr
+				}
+				stateAligned = beforeDocTok.Available() && afterDocTok.Available() && beforeDocTok == afterDocTok
+			}
+			if (onlineSnap == nil || openedGen == onlineSnap.baseGraphGeneration) && stateAligned {
+				break
+			}
+			_ = pack.Close()
+			pack = nil
+			closeReadView()
+			if attempt == 2 {
+				return resp, ErrVectorIndexSnapshotMismatch
+			}
+			if opts.IncludeDocuments {
+				var tokErr error
+				beforeDocTok, tokErr = c.CaptureStateToken()
+				if tokErr != nil {
+					return resp, tokErr
+				}
+			}
+			refreshed, refreshedStatus, rErr := c.onlineVectorSnapshot(opts.IndexName)
+			if rErr != nil {
+				return VectorIndexSearchResponse{
+					IndexName: opts.IndexName,
+					Strategy:  refreshedStatus.Strategy,
+					Status:    refreshedStatus,
+				}, rErr
+			}
+			if refreshed != nil && refreshed.overflowed {
+				return VectorIndexSearchResponse{
+					IndexName: opts.IndexName,
+					Strategy:  refreshedStatus.Strategy,
+					Status:    refreshedStatus,
+				}, ErrVectorIndexSearchUnavailable
+			}
+			onlineSnap = refreshed
+			status = refreshedStatus
+			if onlineSnap != nil {
+				def = onlineSnap.def
+				hasBaseGraph = onlineSnap.baseGraphGeneration != 0 && onlineSnap.baseRowCount > 0
+			} else if status.Loaded {
+				hasBaseGraph = true
+			} else {
+				return VectorIndexSearchResponse{
+					IndexName: opts.IndexName,
+					Strategy:  status.Strategy,
+					Status:    status,
+				}, ErrVectorIndexSearchUnavailable
+			}
+			if !hasBaseGraph {
+				break
+			}
+			if attempt == 2 {
+				return resp, ErrVectorIndexSnapshotMismatch
+			}
+		}
+		if pack != nil {
+			defer func() { _ = pack.Close() }()
+		}
+	} else if opts.IncludeDocuments && len(allowSet.IDs) > 0 {
+		for attempt := 0; attempt < 3; attempt++ {
+			var rvErr error
+			readView, rvErr = c.OpenCollectionReadView()
+			if rvErr != nil {
+				return resp, rvErr
+			}
+			afterDocTok, tokErr := c.CaptureStateToken()
+			if tokErr != nil {
+				return resp, tokErr
+			}
+			if beforeDocTok.Available() && afterDocTok.Available() && beforeDocTok == afterDocTok {
+				break
+			}
+			closeReadView()
+			if attempt == 2 {
+				return resp, ErrVectorIndexSnapshotMismatch
+			}
+			beforeDocTok, tokErr = c.CaptureStateToken()
+			if tokErr != nil {
+				return resp, tokErr
+			}
+			refreshed, refreshedStatus, rErr := c.onlineVectorSnapshot(opts.IndexName)
+			if rErr != nil {
+				return VectorIndexSearchResponse{
+					IndexName: opts.IndexName,
+					Strategy:  refreshedStatus.Strategy,
+					Status:    refreshedStatus,
+				}, rErr
+			}
+			if refreshed != nil && refreshed.overflowed {
+				return VectorIndexSearchResponse{
+					IndexName: opts.IndexName,
+					Strategy:  refreshedStatus.Strategy,
+					Status:    refreshedStatus,
+				}, ErrVectorIndexSearchUnavailable
+			}
+			onlineSnap = refreshed
+			status = refreshedStatus
+			if onlineSnap != nil {
+				def = onlineSnap.def
+				hasBaseGraph = onlineSnap.baseGraphGeneration != 0 && onlineSnap.baseRowCount > 0
+			}
+			if hasBaseGraph {
+				return resp, ErrVectorIndexSnapshotMismatch
+			}
+		}
+	}
+
+	if onlineSnap == nil {
+		resp.Path = VectorIndexSearchPathColumnGraphNativeReader
+	} else if !hasBaseGraph {
+		resp.Path = VectorIndexSearchPathOnlineDelta
+	}
+
+	eligibleDeltaCount := 0
+	if onlineSnap != nil && onlineSnap.delta != nil && onlineSnap.delta.liveCount > 0 && len(allowSet.IDs) > 0 {
+		for slot := 0; slot < onlineSnap.delta.count; slot++ {
+			if onlineSnap.delta.IsSlotDead(slot) {
+				continue
+			}
+			if sortedDocIDSetContains(allowSet, onlineSnap.delta.docIDs[slot]) {
+				eligibleDeltaCount++
+			}
+		}
+	}
+
+	// Stream-match allowSet directly over mmap-backed pack.documentIDForOrdinal
+	// without retaining any full-dataset docID->ordinal map on the Go heap.
+	var eligibleBaseOrdinals []uint32
+	var allowBitmap []uint64
+	excludedDocIDs := onlineSnap.baseExcludedDocIDs()
+	totalLive := onlineSnap.TotalLiveCount()
+	if pack != nil && len(allowSet.IDs) > 0 {
+
+		rowCount := pack.Header.Rows
+		if onlineSnap == nil {
+			totalLive = rowCount
+		}
+		eligibleBaseOrdinals = make([]uint32, 0, min(len(allowSet.IDs), rowCount))
+		allowBitmap = make([]uint64, (rowCount+63)>>6)
+		for ord := 0; ord < rowCount; ord++ {
+			if onlineSnap.IsBaseOrdinalTombstoned(ord) {
+				continue
+			}
+			id, ok := pack.documentIDForOrdinal(ord)
+			if !ok {
+				continue
+			}
+			if len(excludedDocIDs) > 0 {
+				if _, excluded := excludedDocIDs[string(id)]; excluded {
+					continue
+				}
+			}
+			if !sortedDocIDSetContains(allowSet, id) {
+				continue
+			}
+			eligibleBaseOrdinals = append(eligibleBaseOrdinals, uint32(ord))
+			allowBitmap[ord>>6] |= uint64(1) << (uint(ord) & 63)
+		}
+	}
+
+	M := len(eligibleBaseOrdinals) + eligibleDeltaCount
+	resp.Stats.FilteredEligibleDocs = uint64(M)
+	resp.Stats.FilteredTotalLiveVectors = uint64(totalLive)
+	if M == 0 || opts.TopK == 0 {
+		resp.Stats.FilteredRoute = FilteredVectorRouteExactBitmap
+		return resp, nil
+	}
+
+	// Delta-only path when no base graph exists or no eligible base ordinals exist.
+	if pack == nil || len(eligibleBaseOrdinals) == 0 {
+		deltaResults, err := onlineSnap.ScoreDeltaFiltered(opts.Query, opts.TopK, allowDocFn)
+		if err != nil {
+			return resp, err
+		}
+		if opts.IncludeDocuments && len(deltaResults) > 0 {
+			if err := c.populateFilteredVectorResultDocuments(ctx, readView, deltaResults, opts.DocumentFetchOptions); err != nil {
+				return resp, err
+			}
+		}
+		resp.Results = deltaResults
+		resp.Stats.FilteredRoute = FilteredVectorRouteExactBitmap
+		resp.Stats.Candidates = uint64(eligibleDeltaCount)
+		resp.Stats.ColumnGraphDeltaScored = uint64(eligibleDeltaCount)
+		return resp, nil
+	}
+
+	plan := planFilteredVectorRoute(M, totalLive, opts.TopK, baseEf)
+	var scratch columnVectorGraphNativeSearchScratch
+	searchOpts := columnVectorGraphNativeSearchOptions{
+		TopK:                      opts.TopK,
+		EfSearch:                  baseEf,
+		ScoreBatchMode:            opts.scoreBatchMode,
+		StatsMode:                 statsMode,
+		QueryMode:                 queryMode,
+		QuantizedIndexName:        opts.QuantizedIndexName,
+		QuantizedRerankCandidates: opts.QuantizedRerankCandidates,
+		TombstonedOrdinals:        onlineSnap.TombstoneBitset(),
+		TombstonedDocIDs:          excludedDocIDs,
+	}
+
+	var rawBase []columnVectorGraphNativeSearchResult
+	var searchStats columnVectorGraphNativeSearchStats
+	var topUp uint64
+
+	switch plan.route {
+	case FilteredVectorRouteExactBitmap:
+		rawBase, searchStats, err = pack.scoreAllowedOrdinalsExact(ctx, opts.Query, eligibleBaseOrdinals, opts.TopK, opts.scoreBatchMode, statsMode, &scratch)
+		if err != nil {
+			return resp, err
+		}
+	case FilteredVectorRouteBitmapGatedHNSW:
+		searchOpts.EfSearch = plan.effectiveEfSearch
+		searchOpts.AllowedOrdinals = allowBitmap
+		searchOpts.HasAllowedOrdinals = true
+		rawBase, searchStats, err = pack.searchCosineWithContext(ctx, opts.Query, searchOpts, &scratch)
+		if err != nil {
+			return resp, err
+		}
+		targetBase := min(opts.TopK, len(eligibleBaseOrdinals))
+		if len(rawBase)+eligibleDeltaCount < min(opts.TopK, M) && len(rawBase) < targetBase {
+			topUpRes, topUpSt, topUpErr := pack.scoreAllowedOrdinalsExact(ctx, opts.Query, eligibleBaseOrdinals, opts.TopK, opts.scoreBatchMode, statsMode, &scratch)
+			if topUpErr != nil {
+				return resp, topUpErr
+			}
+			rawBase = topUpRes
+			searchStats.Candidates += topUpSt.Candidates
+			searchStats.ScoreBatchCandidates += topUpSt.ScoreBatchCandidates
+			topUp = 1
+		}
+	default: // FilteredVectorRouteOversampledPostFilter
+		searchOpts.TopK = plan.oversampleTopK
+		searchOpts.EfSearch = plan.effectiveEfSearch
+		rawCandidates, st, searchErr := pack.searchCosineWithContext(ctx, opts.Query, searchOpts, &scratch)
+		if searchErr != nil {
+			return resp, searchErr
+		}
+		searchStats = st
+		rawBase = rawCandidates[:0]
+		for _, item := range rawCandidates {
+			if onlineBitsetContains(allowBitmap, item.Ordinal) {
+				rawBase = append(rawBase, item)
+				if len(rawBase) >= opts.TopK {
+					break
+				}
+			}
+		}
+		if len(rawBase)+eligibleDeltaCount < min(opts.TopK, M) {
+			topUp = 1
+			denom := plan.selectivity
+			if denom < filteredVectorBitmapGatedMinSelect {
+				denom = filteredVectorBitmapGatedMinSelect
+			}
+			gatedEf := max(plan.effectiveEfSearch, int(math.Ceil(float64(max(baseEf, opts.TopK))/denom)))
+			if gatedEf > filteredVectorMaxBoundedEfSearch {
+				gatedEf = filteredVectorMaxBoundedEfSearch
+			}
+			if gatedEf > pack.Header.Rows {
+				gatedEf = pack.Header.Rows
+			}
+			gatedOpts := searchOpts
+			gatedOpts.TopK = opts.TopK
+			gatedOpts.EfSearch = gatedEf
+			gatedOpts.AllowedOrdinals = allowBitmap
+			gatedOpts.HasAllowedOrdinals = true
+			gatedRes, gatedSt, gatedErr := pack.searchCosineWithContext(ctx, opts.Query, gatedOpts, &scratch)
+			if gatedErr != nil {
+				return resp, gatedErr
+			}
+			rawBase = gatedRes
+			searchStats.Candidates += gatedSt.Candidates
+			searchStats.Edges += gatedSt.Edges
+			searchStats.VisitedEdges += gatedSt.VisitedEdges
+			searchStats.ScoreBatchCandidates += gatedSt.ScoreBatchCandidates
+			if len(rawBase)+eligibleDeltaCount < min(opts.TopK, M) {
+				exactRes, exactSt, exactErr := pack.scoreAllowedOrdinalsExact(ctx, opts.Query, eligibleBaseOrdinals, opts.TopK, opts.scoreBatchMode, statsMode, &scratch)
+				if exactErr != nil {
+					return resp, exactErr
+				}
+				rawBase = exactRes
+				searchStats.Candidates += exactSt.Candidates
+				searchStats.ScoreBatchCandidates += exactSt.ScoreBatchCandidates
+			}
+		}
+	}
+
+	var baseResults []VectorIndexSearchResult
+	if len(rawBase) > 0 {
+		baseResults, err = copyVectorIndexSearchResultsToOwned(rawBase)
+		if err != nil {
+			return resp, err
+		}
+	}
+
+	var deltaResults []VectorIndexSearchResult
+	if eligibleDeltaCount > 0 {
+		deltaResults, err = onlineSnap.ScoreDeltaFiltered(opts.Query, opts.TopK, allowDocFn)
+		if err != nil {
+			return resp, err
+		}
+	}
+
+	merged := mergeOnlineVectorSearchResults(baseResults, deltaResults, opts.TopK)
+	if opts.IncludeDocuments && len(merged) > 0 {
+		if err := c.populateFilteredVectorResultDocuments(ctx, readView, merged, opts.DocumentFetchOptions); err != nil {
+			return resp, err
+		}
+	}
+
+	resp.Results = merged
+	resp.Stats = vectorIndexSearchStatsFromInternal(searchStats, columnPhysicalRowReaderStats{})
+	resp.Stats.SearchRouteHNSWSearchPack = 1
+	resp.Stats.FilteredRoute = plan.route
+	resp.Stats.FilteredEligibleDocs = uint64(M)
+	resp.Stats.FilteredTotalLiveVectors = uint64(totalLive)
+	resp.Stats.FilteredEffectiveEfSearch = uint64(plan.effectiveEfSearch)
+	resp.Stats.FilteredTopUpFallback = topUp
+	resp.Stats.ColumnGraphDeltaScored = uint64(eligibleDeltaCount)
+	resp.Stats.Candidates += uint64(eligibleDeltaCount)
+	return resp, nil
+}
+
+func (c *Collection) populateFilteredVectorResultDocuments(ctx context.Context, view *CollectionReadView, results []VectorIndexSearchResult, fetchOpts DocumentFetchOptions) error {
+	if len(results) == 0 {
+		return nil
+	}
+	if view == nil {
+		var err error
+		view, err = c.OpenCollectionReadView()
+		if err != nil {
+			return err
+		}
+		defer func() { _ = view.Close() }()
+	}
+	if fetchOpts.Context == nil {
+		fetchOpts.Context = ctx
+	}
+	if !documentFetchOptionsHasProjection(fetchOpts) {
+		ids := make([][]byte, len(results))
+		for i := range results {
+			ids[i] = results[i].ID
+		}
+		fetched, err := view.FetchDocumentsByID(ids, fetchOpts)
+		if err != nil {
+			return err
+		}
+		if len(fetched.Results) != len(results) {
+			return ErrVectorIndexSnapshotMismatch
+		}
+		for i := range results {
+			if !fetched.Results[i].Found {
+				return ErrVectorIndexSnapshotMismatch
+			}
+			results[i].Document = fetched.Results[i].Document
+		}
+		return nil
+	}
+	fetched, err := view.FetchDocumentsForVectorIndexSearchResults(results, fetchOpts)
+	if err != nil {
+		return err
+	}
+	if len(fetched.Results) != len(results) {
+		return ErrVectorIndexSnapshotMismatch
+	}
+	for i := range results {
+		if !fetched.Results[i].Found {
+			return ErrVectorIndexSnapshotMismatch
+		}
+		results[i].Document = fetched.Results[i].Document
+	}
+	return nil
+}
+
+func (c *Collection) searchNativeVectorFilteredOwned(ctx context.Context, opts VectorIndexSearchOptions, allowSet SortedDocIDSet) (response VectorIndexSearchResponse, resultErr error) {
+	include := opts.IncludeDocuments
+	fetch := opts.DocumentFetchOptions
+	opts.IncludeDocuments = false
+	opts.DocumentFetchOptions = DocumentFetchOptions{}
+	opts.Context = ctx
+
+	scalarIDs := sortedScalarIDs(&allowSet)
+
+	view, err := c.OpenCollectionReadView()
+	if err != nil {
+		return response, err
+	}
+	defer func() {
+		resultErr = errors.Join(resultErr, view.Close())
+		if resultErr != nil {
+			response.Results = nil
+		}
+	}()
+
+	var buffer VectorIndexSearchBuffer
+	defer buffer.Reset()
+	response, err = c.searchNativeColumnGraphAtReadView(opts, &buffer, view, scalarIDs)
+	if err != nil {
+		return response, err
+	}
+	owned := make([]VectorIndexSearchResult, len(response.Results))
+	for i, r := range response.Results {
+		owned[i] = VectorIndexSearchResult{
+			ID:      append([]byte(nil), r.ID...),
+			Ordinal: r.Ordinal,
+			Score:   r.Score,
+		}
+	}
+	response.Results = owned
+	if include && len(response.Results) > 0 {
+		if fetch.Context == nil {
+			fetch.Context = ctx
+		}
+		docs, err := view.FetchDocumentsForVectorIndexSearchResults(response.Results, fetch)
+		if err != nil {
+			return response, err
+		}
+		if len(docs.Results) != len(response.Results) {
+			return response, ErrVectorIndexSnapshotMismatch
+		}
+		for i := range response.Results {
+			if !docs.Results[i].Found {
+				return response, ErrVectorIndexSnapshotMismatch
+			}
+			response.Results[i].Document = docs.Results[i].Document
+		}
+	}
+	return response, nil
+}
+
+// CollectionStateToken is a comparable snapshot token representing a
+// collection's visible mutation state across native JSON logical sequences,
+// backend DB commits, and online vector delta overlays.
+type CollectionStateToken struct {
+	token             hybridSearchStateToken
+	onlineDeltaDigest uint64
+}
+
+// Available reports whether the captured state token is valid for comparison.
+func (t CollectionStateToken) Available() bool {
+	return t.token.available
+}
+
+// CaptureStateToken returns the collection's current comparable state token so
+// multi-step read paths (such as scalar prefiltering followed by filtered ANN
+// search) can detect concurrent mutations and retry or fail closed.
+func (c *Collection) CaptureStateToken() (CollectionStateToken, error) {
+	if c == nil {
+		return CollectionStateToken{}, errCollectionNil
+	}
+	if c.nativeJSON != nil {
+		view, err := c.OpenCollectionReadView()
+		if err != nil {
+			return CollectionStateToken{}, err
+		}
+		tok := hybridSearchReadViewStateToken(view)
+		if closeErr := view.Close(); closeErr != nil {
+			return CollectionStateToken{}, closeErr
+		}
+		return CollectionStateToken{token: tok}, nil
+	}
+	if c.db == nil {
+		return CollectionStateToken{}, errCollectionDBNil
+	}
+	if err := c.flushBufferedWrites(); err != nil {
+		return CollectionStateToken{}, err
+	}
+	tok := hybridSearchDBStateToken(c.db)
+	if !tok.available {
+		return CollectionStateToken{}, backenddb.ErrClosed
+	}
+	var digest uint64
+	if cs := c.getOnlineVectorCollectionState(); cs != nil {
+		cs.mu.RLock()
+		for name, st := range cs.indexes {
+			if st == nil {
+				continue
+			}
+			snap := st.snapshot.Load()
+			if snap == nil {
+				continue
+			}
+			// Order-independent mix across index states so map iteration order
+			// never perturbs the digest.
+			h := uint64(14695981039346656037)
+			for i := 0; i < len(name); i++ {
+				h ^= uint64(name[i])
+				h *= 1099511628211
+			}
+			mix := func(v uint64) {
+				h ^= v
+				h *= 1099511628211
+			}
+			mix(snap.generation)
+			mix(snap.baseGraphGeneration)
+			mix(uint64(snap.tombstoneCount))
+			mix(uint64(len(snap.tombstonedDocIDs)))
+			if snap.delta != nil {
+				mix(uint64(snap.delta.count))
+				mix(uint64(snap.delta.liveCount))
+			}
+			if snap.overflowed {
+				mix(1)
+			}
+			digest ^= h
+		}
+		cs.mu.RUnlock()
+	}
+	return CollectionStateToken{token: tok, onlineDeltaDigest: digest}, nil
+}

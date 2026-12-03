@@ -358,7 +358,6 @@ var typedStorageLegacyNameAllowlist = []typedStorageLegacyNameAllowlistEntry{
 	// Modern DDL, hybrid admission and pressure tests consume the retained
 	// public typed-schema configuration; they do not introduce storage owners.
 	{path: "TreeDB/collections/column_graph_ddl.go", classification: typedStorageLegacyCompatibility, matchingLines: 2, occurrences: 2},
-	{path: "TreeDB/collections/hybrid_executor.go", classification: typedStorageLegacyCompatibility, matchingLines: 1, occurrences: 1},
 	{path: "TreeDB/collections/native_scalar_pressure_gate_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 2, occurrences: 4},
 	// Retirement controls and the application source collection configure the
 	// supported graph path through the retained public typed-schema API.

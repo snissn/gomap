@@ -835,6 +835,14 @@ func (s *Server) handleRequest(ctx context.Context, w io.Writer, state *connStat
 			responseSections, err = s.handleListIndexes(state, cmd.Known)
 		case iwire.CommandDropIndex:
 			responseSections, err = s.handleDropIndex(state, cmd.Known)
+		case iwire.CommandCreateVectorIndex:
+			responseSections, err = s.handleCreateVectorIndex(state, cmd.Known)
+		case iwire.CommandDropVectorIndex:
+			responseSections, err = s.handleDropVectorIndex(state, cmd.Known)
+		case iwire.CommandCreateTextIndex:
+			responseSections, err = s.handleCreateTextIndex(state, cmd.Known)
+		case iwire.CommandDropTextIndex:
+			responseSections, err = s.handleDropTextIndex(state, cmd.Known)
 		case iwire.CommandOpenCollection:
 			responseSections, err = s.handleOpenCollection(state, cmd.Known)
 		case iwire.CommandCloseCollection:

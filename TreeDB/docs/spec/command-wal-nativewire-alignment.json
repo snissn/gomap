@@ -473,6 +473,54 @@
       "support_matrix_status": "WAL-supported",
       "relationship": "lowered_kind_only_v1",
       "notes": "Replicated vector_prepare_v1 command 70 lowers through committed Raft apply to collection WAL kind 107, format 16. Native and local golden fixtures use the same bounded prepare source identity; the applying FSM adds its term/index and actual native command digest to the local payload. The enclosing formats and FSM-assigned fields differ, so no byte equivalence is claimed. Fixed-peer initialization submits separate rebuild and prepare commands; standalone native dispatch has no local handler."
+    },
+    {
+      "nativewire_command": "CommandCreateVectorIndex",
+      "nativewire_fixture": "TreeDB/internal/nativewire/testdata/v1/drop_index_entry.hex",
+      "nativewire_fixture_sha256": "00b6e29baf4f84adbe92e2bd1c55200164cec94e5302d5ca137f76ad6cdef0c3",
+      "command_wal_kind": "future catalog vector index create",
+      "command_wal_payload_format": "future",
+      "local_fixture": "",
+      "local_fixture_sha256": "",
+      "support_matrix_status": "WAL-rejected",
+      "relationship": "future_rejected_v1",
+      "notes": "Native-wire deterministic bytes are pinned, but local command WAL must reject index DDL until catalog index command payloads and recovery tests land."
+    },
+    {
+      "nativewire_command": "CommandDropVectorIndex",
+      "nativewire_fixture": "TreeDB/internal/nativewire/testdata/v1/drop_index_entry.hex",
+      "nativewire_fixture_sha256": "00b6e29baf4f84adbe92e2bd1c55200164cec94e5302d5ca137f76ad6cdef0c3",
+      "command_wal_kind": "future catalog vector index drop",
+      "command_wal_payload_format": "future",
+      "local_fixture": "",
+      "local_fixture_sha256": "",
+      "support_matrix_status": "WAL-rejected",
+      "relationship": "future_rejected_v1",
+      "notes": "Native-wire deterministic bytes are pinned, but local command WAL must reject index DDL until catalog index command payloads and recovery tests land."
+    },
+    {
+      "nativewire_command": "CommandCreateTextIndex",
+      "nativewire_fixture": "TreeDB/internal/nativewire/testdata/v1/drop_index_entry.hex",
+      "nativewire_fixture_sha256": "00b6e29baf4f84adbe92e2bd1c55200164cec94e5302d5ca137f76ad6cdef0c3",
+      "command_wal_kind": "future catalog text index create",
+      "command_wal_payload_format": "future",
+      "local_fixture": "",
+      "local_fixture_sha256": "",
+      "support_matrix_status": "WAL-rejected",
+      "relationship": "future_rejected_v1",
+      "notes": "Native-wire deterministic bytes are pinned, but local command WAL must reject index DDL until catalog index command payloads and recovery tests land."
+    },
+    {
+      "nativewire_command": "CommandDropTextIndex",
+      "nativewire_fixture": "TreeDB/internal/nativewire/testdata/v1/drop_index_entry.hex",
+      "nativewire_fixture_sha256": "00b6e29baf4f84adbe92e2bd1c55200164cec94e5302d5ca137f76ad6cdef0c3",
+      "command_wal_kind": "future catalog text index drop",
+      "command_wal_payload_format": "future",
+      "local_fixture": "",
+      "local_fixture_sha256": "",
+      "support_matrix_status": "WAL-rejected",
+      "relationship": "future_rejected_v1",
+      "notes": "Native-wire deterministic bytes are pinned, but local command WAL must reject index DDL until catalog index command payloads and recovery tests land."
     }
   ]
 }

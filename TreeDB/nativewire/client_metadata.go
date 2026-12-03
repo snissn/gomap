@@ -96,9 +96,13 @@ func (c *Client) CreateIndex(ctx context.Context, collection string, def collect
 	if err != nil {
 		return collections.CollectionMeta{}, err
 	}
+	encodedDef, err := encodeIndexDefinition(def)
+	if err != nil {
+		return collections.CollectionMeta{}, err
+	}
 	req := append(guard,
 		collectionNameRef(collection),
-		iwire.Section{ID: iwire.SectionIndexDefinition, Bytes: encodeIndexDefinition(def)},
+		iwire.Section{ID: iwire.SectionIndexDefinition, Bytes: encodedDef},
 	)
 	sections, err := c.commandSections(ctx, iwire.CommandCreateIndex, req...)
 	if err != nil {
@@ -267,4 +271,102 @@ func contextWithMetadataGuardOptions(ctx context.Context, opts metadataGuardOpti
 		ctx = context.Background()
 	}
 	return context.WithValue(ctx, metadataGuardContextKey{}, opts)
+}
+
+func (c *Client) CreateVectorIndex(ctx context.Context, collection string, def collections.VectorIndexDefinition) (collections.CollectionMeta, error) {
+	if err := ensureCollectionName(collection); err != nil {
+		return collections.CollectionMeta{}, err
+	}
+	payload, err := encodeStandaloneVectorIndexDefinition(def)
+	if err != nil {
+		return collections.CollectionMeta{}, err
+	}
+	guard, err := c.replicatedMetadataGuard(ctx, "create_vector_index")
+	if err != nil {
+		return collections.CollectionMeta{}, err
+	}
+	req := append(guard,
+		collectionNameRef(collection),
+		iwire.Section{ID: iwire.SectionVectorIndexDefinition, Bytes: payload},
+	)
+	sections, err := c.commandSections(ctx, iwire.CommandCreateVectorIndex, req...)
+	if err != nil {
+		c.clearCatalogVersionOnMismatch(err)
+		return collections.CollectionMeta{}, err
+	}
+	c.catalogVersionPlusOne.Store(0)
+	return firstMetaFromResponse(sections)
+}
+
+func (c *Client) DropVectorIndex(ctx context.Context, collection, index string) (collections.CollectionMeta, error) {
+	if err := ensureCollectionName(collection); err != nil {
+		return collections.CollectionMeta{}, err
+	}
+	if err := ensureIndexName(index); err != nil {
+		return collections.CollectionMeta{}, err
+	}
+	guard, err := c.replicatedMetadataGuard(ctx, "drop_vector_index")
+	if err != nil {
+		return collections.CollectionMeta{}, err
+	}
+	req := append(guard,
+		collectionNameRef(collection),
+		iwire.Section{ID: iwire.SectionIndexName, Bytes: encodeIndexName(index)},
+	)
+	sections, err := c.commandSections(ctx, iwire.CommandDropVectorIndex, req...)
+	if err != nil {
+		c.clearCatalogVersionOnMismatch(err)
+		return collections.CollectionMeta{}, err
+	}
+	c.catalogVersionPlusOne.Store(0)
+	return firstMetaFromResponse(sections)
+}
+
+func (c *Client) CreateTextIndex(ctx context.Context, collection string, def collections.TextIndexDefinition) (collections.CollectionMeta, error) {
+	if err := ensureCollectionName(collection); err != nil {
+		return collections.CollectionMeta{}, err
+	}
+	payload, err := encodeStandaloneTextIndexDefinition(def)
+	if err != nil {
+		return collections.CollectionMeta{}, err
+	}
+	guard, err := c.replicatedMetadataGuard(ctx, "create_text_index")
+	if err != nil {
+		return collections.CollectionMeta{}, err
+	}
+	req := append(guard,
+		collectionNameRef(collection),
+		iwire.Section{ID: iwire.SectionTextIndexDefinition, Bytes: payload},
+	)
+	sections, err := c.commandSections(ctx, iwire.CommandCreateTextIndex, req...)
+	if err != nil {
+		c.clearCatalogVersionOnMismatch(err)
+		return collections.CollectionMeta{}, err
+	}
+	c.catalogVersionPlusOne.Store(0)
+	return firstMetaFromResponse(sections)
+}
+
+func (c *Client) DropTextIndex(ctx context.Context, collection, index string) (collections.CollectionMeta, error) {
+	if err := ensureCollectionName(collection); err != nil {
+		return collections.CollectionMeta{}, err
+	}
+	if err := ensureIndexName(index); err != nil {
+		return collections.CollectionMeta{}, err
+	}
+	guard, err := c.replicatedMetadataGuard(ctx, "drop_text_index")
+	if err != nil {
+		return collections.CollectionMeta{}, err
+	}
+	req := append(guard,
+		collectionNameRef(collection),
+		iwire.Section{ID: iwire.SectionIndexName, Bytes: encodeIndexName(index)},
+	)
+	sections, err := c.commandSections(ctx, iwire.CommandDropTextIndex, req...)
+	if err != nil {
+		c.clearCatalogVersionOnMismatch(err)
+		return collections.CollectionMeta{}, err
+	}
+	c.catalogVersionPlusOne.Store(0)
+	return firstMetaFromResponse(sections)
 }

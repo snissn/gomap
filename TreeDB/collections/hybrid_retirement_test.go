@@ -16,14 +16,15 @@ func TestOrdinaryFilteredVectorHybridFailsBeforeReadOwner(t *testing.T) {
 			if withText {
 				opts.Text = &HybridTextQuery{IndexName: "body", Query: "hello"}
 			}
-			// An empty collection has no usable read owner. Reaching one would fail
-			// or panic, so this also checks that rejection precedes read acquisition.
+			// Ordinary filtered vector hybrid is supported in Wave B3, so an empty
+			// collection (nil DB / no read owner) must still fail closed cleanly
+			// with snapshot_mismatch and zero results rather than panicking.
 			response, err := (&Collection{}).searchHybridWithCandidateBudgetPolicy(opts, hybridCandidateBudgetPolicyDefault)
-			if !errors.Is(err, ErrHybridSearchUnsupported) || response.Stats.FailClosed != 1 || response.Stats.FailClosedReason != HybridFailClosedReasonUnsupported {
-				t.Fatalf("got response %+v, error %v; want unsupported and fail-closed", response, err)
+			if err == nil || response.Stats.FailClosed != 1 || response.Stats.FailClosedReason != HybridFailClosedReasonSnapshotMismatch {
+				t.Fatalf("got response %+v, error %v; want snapshot_mismatch fail-closed", response, err)
 			}
 			if len(response.Results) != 0 || len(response.Candidates) != 0 {
-				t.Fatalf("unsupported query returned results: %+v", response)
+				t.Fatalf("failed query returned results: %+v", response)
 			}
 		})
 	}

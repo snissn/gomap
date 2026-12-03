@@ -130,30 +130,30 @@ func TestExplicitUnsupportedFilteredHybridProbeRemainsIncomplete5275(t *testing.
 			cfg.rows, cfg.batchSize, cfg.dims, cfg.m, cfg.efConstruction, cfg.efSearch = 96, 48, 4, 4, 32, 32
 			cfg.topK, cfg.candidateLimit, cfg.queries = 5, 16, 1
 			rep, err := run(cfg)
-			if allow && err != nil || !allow && !errors.Is(err, collections.ErrHybridSearchUnsupported) {
-				t.Fatalf("diagnostic=%v err=%v", allow, err)
+			if err != nil {
+				t.Fatalf("diagnostic=%v unexpected err=%v", allow, err)
 			}
-			if rep.Complete || strings.Join(rep.CompletedPhases, ",") != "load" || strings.Join(rep.SelectedQueryRows, ",") != queryRowHybridTextVecScalar || len(rep.ExcludedQueryRows) != 0 {
-				t.Fatalf("unsupported probe credited or omitted: %+v", rep)
+			if !rep.Complete || strings.Join(rep.CompletedPhases, ",") != "load,queries" || strings.Join(rep.SelectedQueryRows, ",") != queryRowHybridTextVecScalar || len(rep.ExcludedQueryRows) != 0 {
+				t.Fatalf("filtered hybrid probe did not complete: %+v", rep)
 			}
 			if len(rep.Queries) != 1 || len(rep.Guardrails) != 1 {
 				t.Fatalf("missing probe evidence: rows=%+v guards=%+v", rep.Queries, rep.Guardrails)
 			}
 			row := rep.Queries[0]
-			if row.Samples != 0 || len(row.RawLatencyNS) != 0 || row.Results != 0 || row.OpsPerSec != 0 || row.GuardrailOK || rep.Guardrails[0].OK || !strings.Contains(row.GuardrailFailure, "ordinary filtered vector hybrid search is not implemented") {
-				t.Fatalf("unsupported probe emitted success evidence: row=%+v guard=%+v", row, rep.Guardrails[0])
+			if row.Samples != 1 || len(row.RawLatencyNS) != 1 || row.Results != cfg.topK || row.OpsPerSec <= 0 || !row.GuardrailOK || !rep.Guardrails[0].OK {
+				t.Fatalf("filtered hybrid probe failed guardrails: row=%+v guard=%+v", row, rep.Guardrails[0])
 			}
 			stats := row.HybridStats
-			if stats == nil || stats.FailClosed != 1 || stats.FailClosedReason != collections.HybridFailClosedReasonUnsupported || stats.DocumentsFetched != 0 || stats.FullDocumentScanFallbacks != 0 {
-				t.Fatalf("missing real fail-closed counters: %+v", stats)
+			if stats == nil || stats.FailClosed != 0 || stats.DocumentsFetched != 0 || stats.FullDocumentScanFallbacks != 0 {
+				t.Fatalf("unexpected hybrid stats: %+v", stats)
 			}
 			payload, err := os.ReadFile(rep.Artifacts.JSONReport)
 			if err != nil {
 				t.Fatal(err)
 			}
 			var persisted report
-			if err := json.Unmarshal(payload, &persisted); err != nil || persisted.Complete || len(persisted.Queries) != 1 || persisted.Queries[0].GuardrailOK || strings.Join(persisted.CompletedPhases, ",") != "load" {
-				t.Fatalf("persisted unsupported evidence lost: err=%v report=%+v", err, persisted)
+			if err := json.Unmarshal(payload, &persisted); err != nil || !persisted.Complete || len(persisted.Queries) != 1 || !persisted.Queries[0].GuardrailOK || strings.Join(persisted.CompletedPhases, ",") != "load,queries" {
+				t.Fatalf("persisted filtered hybrid evidence lost: err=%v report=%+v", err, persisted)
 			}
 		})
 	}

@@ -107,6 +107,8 @@ const (
 	SectionVectorInsertResponse           SectionID = 145
 	SectionSplitVectorInsertV1            SectionID = 146
 	SectionVectorPrepareV1                SectionID = 147
+	SectionVectorIndexDefinition          SectionID = 152
+	SectionTextIndexDefinition            SectionID = 153
 )
 
 type CommandID uint64
@@ -153,6 +155,10 @@ const (
 	CommandTypedMetadataUpdate       CommandID = 68
 	CommandSplitVectorInsertV1       CommandID = 69
 	CommandVectorPrepareV1           CommandID = 70
+	CommandCreateVectorIndex         CommandID = 73
+	CommandDropVectorIndex           CommandID = 74
+	CommandCreateTextIndex           CommandID = 75
+	CommandDropTextIndex             CommandID = 76
 )
 
 type DocumentFormat uint64

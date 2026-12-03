@@ -144,27 +144,35 @@ func TestDenseVectorSearchOrdinaryNativeDefaultParity(t *testing.T) {
 			}
 			client.denseOrdinaryNegotiated = true
 			got, err := client.DenseVectorSearch(ctx, request)
-			if tc.route == documentservice.RouteExact {
-				if !isRemoteError(err, iwire.ErrUnsupportedFeature) {
-					t.Fatalf("ordinary filtered wire request must fail closed: %v", err)
-				}
-				return
-			}
 			if err != nil {
 				t.Fatalf("ordinary default wire search refused after successful public service query: %v", err)
 			}
-			if got.Route != want.Route || got.TypedColumnGraph || got.Candidates != want.Candidates || len(got.Results) != len(want.Documents) {
-				t.Fatalf("wire ordinary route/candidates: %+v service=%+v", got, want)
-			}
-			if got.Exact != want.Exact || got.ColumnGraphPreparedSearch != want.ColumnGraphPreparedSearch || got.SearchPackSearch != want.SearchPackSearch || got.ColumnGraphFallbackSearch != want.ColumnGraphFallbackSearch || got.ColumnGraphDeltaScored != want.ColumnGraphDeltaScored || got.DocumentsScanned != want.DocumentsScanned {
-				t.Fatalf("wire changed measured work: %+v service=%+v", got, want)
+			if tc.route == documentservice.RouteExact {
+				// Ordinary filtered wire requests now execute via B3 3-route filtered ANN
+				// without full-document scan fallbacks while preserving exact ranking parity.
+				if got.Route != documentservice.RouteAnn || got.Exact || got.TypedColumnGraph || got.DocumentsScanned != 0 || got.FullDocumentScanFallbacks != 0 || len(got.Results) != len(want.Documents) {
+					t.Fatalf("wire ordinary filtered ANN parity: %+v service=%+v", got, want)
+				}
+			} else {
+				if got.Route != want.Route || got.TypedColumnGraph || got.Candidates != want.Candidates || len(got.Results) != len(want.Documents) {
+					t.Fatalf("wire ordinary route/candidates: %+v service=%+v", got, want)
+				}
+				if got.Exact != want.Exact || got.ColumnGraphPreparedSearch != want.ColumnGraphPreparedSearch || got.SearchPackSearch != want.SearchPackSearch || got.ColumnGraphFallbackSearch != want.ColumnGraphFallbackSearch || got.ColumnGraphDeltaScored != want.ColumnGraphDeltaScored || got.DocumentsScanned != want.DocumentsScanned {
+					t.Fatalf("wire changed measured work: %+v service=%+v", got, want)
+				}
 			}
 			if got.ExactFallbacks != 0 || (tc.route == documentservice.RouteAnn && got.FullDocumentScanFallbacks != 0) {
 				t.Fatalf("ordinary default selected an unintended fallback: %+v", got)
 			}
+			scoreTol := 1e-12
+			if tc.route == documentservice.RouteExact {
+				// Wire filtered ANN scores normalized float32 pack vectors, whereas
+				// service RouteExact scores float64 vectors directly.
+				scoreTol = 1e-6
+			}
 			for i, result := range got.Results {
 				expected := want.Documents[i]
-				if string(result.ID) != expected.ID || expected.Score == nil || math.Abs(result.Score-*expected.Score) > 1e-12 {
+				if string(result.ID) != expected.ID || expected.Score == nil || math.Abs(result.Score-*expected.Score) > scoreTol {
 					t.Fatalf("wire rank/score[%d]=%q/%g service=%+v", i, result.ID, result.Score, expected)
 				}
 				var doc documentservice.Document

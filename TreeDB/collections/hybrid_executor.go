@@ -103,12 +103,8 @@ func (c *Collection) searchHybridWithCandidateBudgetPolicy(opts HybridSearchOpti
 	if err != nil {
 		return hybridSearchFailClosed(response, hybridPlanFailClosedReason(err), err)
 	}
-	if plan.vector != nil && plan.scalarFilter != nil && c.typedGraphServingPolicy() == nil {
-		cfg := c.currentMeta().Options.ColumnStore
-		typedQuantized := c.nativeJSON == nil && cfg != nil && cfg.Enabled && cfg.RetainedPayload == ColumnRetainedPayloadNonColumn && hybridVectorQuerySelectsQuantizedRerank(plan.vector)
-		if !typedQuantized {
-			return hybridSearchFailClosed(response, HybridFailClosedReasonUnsupported, fmt.Errorf("%w: ordinary filtered vector hybrid search is not implemented", ErrHybridSearchUnsupported))
-		}
+	if plan.vector != nil && plan.scalarFilter != nil && c.typedGraphServingPolicy() == nil && hybridVectorQuerySelectsQuantizedRerank(plan.vector) && (c.nativeJSON != nil || !bufferedNonColumnJSONNeedsReconstruction(c.currentMeta())) {
+		return hybridSearchFailClosed(response, HybridFailClosedReasonUnsupported, fmt.Errorf("%w: ordinary filtered quantized hybrid search is not implemented", ErrHybridSearchUnsupported))
 	}
 
 	var baseState hybridSearchStateToken
@@ -145,7 +141,8 @@ func (c *Collection) searchHybridWithCandidateBudgetPolicy(opts HybridSearchOpti
 		if plan.vector != nil {
 			def, ok := findVectorIndex(view.nativeRead.meta.VectorIndexes, plan.vector.IndexName)
 			plan.nativeColumnGraph = ok && nativeOrdinaryColumnGraphMeta(view.nativeRead.meta) && def.Strategy == VectorIndexStrategyColumnGraph
-			if !ok || !plan.nativeColumnGraph || def.Metric != VectorMetricCosine || def.Encoding != VectorIndexEncodingFloat32 || def.Representation != "" || len(def.QuantizedIndexes) != 0 || hybridVectorQuerySelectsQuantizedRerank(plan.vector) {
+			validMetric := def.Metric == VectorMetricCosine || def.Metric == VectorMetricL2 || def.Metric == VectorMetricInnerProduct
+			if !ok || !plan.nativeColumnGraph || !validMetric || def.Encoding != VectorIndexEncodingFloat32 || def.Representation != "" || len(def.QuantizedIndexes) != 0 || hybridVectorQuerySelectsQuantizedRerank(plan.vector) {
 				return hybridSearchFailClosed(response, HybridFailClosedReasonVectorIndexUnavailable, fmt.Errorf("%w: ordinary native vector declaration required", ErrHybridSearchUnsupported))
 			}
 		}
@@ -1096,11 +1093,6 @@ func (c *Collection) hybridSearchCandidates(plan hybridSearchExecutionPlan, allo
 			}
 			if plan.readView != nil {
 				vectorAllowSet := allowSet
-				if plan.nativeColumnGraph && !hybridVectorCandidateUseExactAllowSetBudget(*plan.vector, allowSet, plan.vectorCandidateAllowSetBudget) {
-					// Preserve the ordinary pack's exact-prefilter cutoff. Larger
-					// predicates retain ANN followed by the executor's filtering.
-					vectorAllowSet = hybridScalarIDs{}
-				}
 				return c.searchHybridVectorCandidatesDeclaredScalarAtReadViewWithAllowSet(plan.context, *plan.vector, filter, plan.readView, plan.readOwnerAcquireNanos, plan.ownerBoundVectorScalar, vectorAllowSet, acquisition)
 			}
 			return c.searchHybridVectorCandidatesDeclaredScalar(*plan.vector, filter)
@@ -1522,6 +1514,16 @@ func hybridMergeStats(dst *HybridSearchStats, src HybridSearchStats) {
 	dst.VectorPackedExactScoreCalls += src.VectorPackedExactScoreCalls
 	dst.VectorPackedExactScoreCandidates += src.VectorPackedExactScoreCandidates
 	dst.VectorPackedExactVectorBytesRead += src.VectorPackedExactVectorBytesRead
+	if src.VectorFilteredRoute != FilteredVectorRouteNone {
+		dst.VectorFilteredRoute = src.VectorFilteredRoute
+	}
+	if src.VectorFilteredEligibleDocs > dst.VectorFilteredEligibleDocs {
+		dst.VectorFilteredEligibleDocs = src.VectorFilteredEligibleDocs
+	}
+	if src.VectorFilteredTotalLiveVectors > dst.VectorFilteredTotalLiveVectors {
+		dst.VectorFilteredTotalLiveVectors = src.VectorFilteredTotalLiveVectors
+	}
+	dst.VectorFilteredTopUpFallback += src.VectorFilteredTopUpFallback
 	dst.ScalarPrefilterIDs += src.ScalarPrefilterIDs
 	dst.ScalarFilterLookups += src.ScalarFilterLookups
 	dst.ScalarFilterInputIDs += src.ScalarFilterInputIDs
