@@ -354,10 +354,19 @@ func ValueFromAny(v any) Value {
 // Missing and Null share rank 1 (Missing == Null in MongoDB).
 // Int64 and Float64 share rank 2 (all BSON numbers compare numerically).
 func bsonTypeRank(k ValueKind) uint8 {
+	return bsonTypeRankWith(k, NullSemanticsSQL)
+}
+
+func bsonTypeRankWith(k ValueKind, semantics NullSemantics) uint8 {
 	switch k {
 	case KindMissing, KindNull:
 		return 1
-	case KindInt64, KindFloat64, KindDateTime:
+	case KindInt64, KindFloat64:
+		return 2
+	case KindDateTime:
+		if semantics == NullSemanticsMongo {
+			return 9
+		}
 		return 2
 	case KindString:
 		return 3
@@ -372,7 +381,7 @@ func bsonTypeRank(k ValueKind) uint8 {
 	case KindObjectID:
 		return 8
 	default:
-		return 8
+		return 10
 	}
 }
 
@@ -475,8 +484,8 @@ func CompareValues(a, b Value, semantics NullSemantics) (int, bool) {
 		}
 	}
 
-	ra := bsonTypeRank(a.Kind)
-	rb := bsonTypeRank(b.Kind)
+	ra := bsonTypeRankWith(a.Kind, semantics)
+	rb := bsonTypeRankWith(b.Kind, semantics)
 	if ra != rb {
 		if ra < rb {
 			return -1, true
@@ -531,6 +540,8 @@ func CompareValues(a, b Value, semantics NullSemantics) (int, bool) {
 		return bytes.Compare(a.Bytes, b.Bytes), true
 	case 8:
 		return bytes.Compare(a.Bytes, b.Bytes), true
+	case 9:
+		return compareNumbers(a, b), true
 	case 7:
 		if a.Bool == b.Bool {
 			return 0, true
@@ -599,10 +610,14 @@ func HashValue(v Value) uint64 {
 			buf[1] = 1
 		}
 		return xxh3.Hash(buf[:2])
-	case KindInt64:
+	case KindInt64, KindDateTime:
 		buf[0] = 2
 		binary.LittleEndian.PutUint64(buf[1:9], uint64(v.I64))
 		return xxh3.Hash(buf[:9])
+	case KindObjectID:
+		buf[0] = 8
+		n := copy(buf[1:], v.Bytes)
+		return xxh3.Hash(buf[:1+n])
 	case KindFloat64:
 		f := v.F64
 		if f == 0 {

@@ -102,6 +102,8 @@ type compiledMongoAggregate struct {
 	idIsIdentity       bool
 	projectedComputed  map[string]struct{}
 	sortKeys           map[string]struct{}
+	projectIsInclusion bool
+	projectedVisible   map[string]struct{}
 }
 
 type mongoDBCollectionResolver struct {
@@ -432,6 +434,11 @@ func (s *Server) compileMongoAggregatePipeline(
 				hasFinalProj = true
 				compiled.outputMode = aggOutputProjection
 				compiled.includeID = parsedProj.includeID
+				compiled.projectIsInclusion = true
+				compiled.projectedVisible = make(map[string]struct{}, len(parsedProj.namedExprs)+1)
+				for _, ne := range parsedProj.namedExprs {
+					compiled.projectedVisible[ne.Name] = struct{}{}
+				}
 				compiled.idIsIdentity = compiled.idIsIdentity && parsedProj.includeID
 				for _, ne := range parsedProj.namedExprs {
 					isIdent := ne.Expr != nil && ne.Expr.Kind == query.ExprFieldRef && ne.Expr.Path == ne.Name
@@ -546,11 +553,19 @@ func (s *Server) compileMongoAggregatePipeline(
 			if err != nil {
 				return nil, err
 			}
-			if hasProject && !hasGroup && len(compiled.projectedComputed) > 0 {
+			if hasProject && !hasGroup {
 				if sortElems, sErr := sortDoc.Elements(); sErr == nil {
 					for _, se := range sortElems {
-						if _, computed := compiled.projectedComputed[se.Key()]; computed {
-							return nil, fmt.Errorf("Mongo gateway aggregate does not support $sort on computed $project field %q", se.Key())
+						k := se.Key()
+						if _, computed := compiled.projectedComputed[k]; computed {
+							return nil, fmt.Errorf("Mongo gateway aggregate does not support $sort on computed $project field %q", k)
+						}
+						if compiled.projectIsInclusion {
+							if _, vis := compiled.projectedVisible[k]; !vis && !(k == "_id" && compiled.includeID) {
+								return nil, fmt.Errorf("Mongo gateway aggregate does not support $sort on field %q removed by preceding $project", k)
+							}
+						} else if _, excl := compiled.excludedFields[k]; excl {
+							return nil, fmt.Errorf("Mongo gateway aggregate does not support $sort on field %q excluded by preceding $project", k)
 						}
 					}
 				}

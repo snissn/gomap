@@ -14,6 +14,7 @@ import (
 	treedb "github.com/snissn/gomap/TreeDB"
 	"github.com/snissn/gomap/TreeDB/collections"
 	"github.com/snissn/gomap/TreeDB/mongo_gateway/wire"
+	"github.com/snissn/gomap/TreeDB/query"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
@@ -2335,6 +2336,84 @@ func TestMongoGatewayAggregateReviewFixesRound8(t *testing.T) {
 		}
 		if len(rows) != 1 || rows[0]["c1"] != "yes" || rows[0]["c2"] != "yes" {
 			t.Fatalf("got %+v, want c1=yes c2=yes", rows)
+		}
+	})
+}
+
+func TestMongoGatewayAggregateReviewFixesRound9(t *testing.T) {
+	_, client, cleanup := startOfficialDriverServerWithOptions(t, collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	coll := client.Database("r9agg").Collection("docs")
+	ts := bson.DateTime(1000)
+	if _, err := coll.InsertMany(ctx, []any{
+		bson.D{{Key: "_id", Value: bson.NewObjectID()}, {Key: "d", Value: ts}, {Key: "x", Value: int32(2)}, {Key: "y", Value: int32(1)}},
+		bson.D{{Key: "_id", Value: bson.NewObjectID()}, {Key: "d", Value: bson.DateTime(2000)}, {Key: "x", Value: int32(1)}, {Key: "y", Value: int32(2)}},
+	}); err != nil {
+		t.Fatalf("InsertMany: %v", err)
+	}
+
+	// 1. DateTime is distinct from Int64 in Mongo $eq and $match range bracketing.
+	t.Run("DateTimeDistinctFromInt64InMongo", func(t *testing.T) {
+		cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$match", Value: bson.D{{Key: "x", Value: int32(2)}}}},
+			{{Key: "$project", Value: bson.D{{Key: "_id", Value: int32(0)}, {Key: "eq", Value: bson.D{{Key: "$eq", Value: bson.A{"$d", int64(1000)}}}}}}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate DateTime $eq: %v", err)
+		}
+		var rows []bson.M
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("All: %v", err)
+		}
+		if len(rows) != 1 || rows[0]["eq"] != false {
+			t.Fatalf("got %+v, want eq=false", rows)
+		}
+
+		cur2, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$match", Value: bson.D{{Key: "d", Value: bson.D{{Key: "$lt", Value: int64(999999)}}}}}},
+			{{Key: "$set", Value: bson.D{{Key: "z", Value: int32(1)}}}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate DateTime range vs int64: %v", err)
+		}
+		var rows2 []bson.M
+		if err := cur2.All(ctx, &rows2); err != nil {
+			t.Fatalf("All: %v", err)
+		}
+		if len(rows2) != 0 {
+			t.Fatalf("DateTime < int64 matched %d docs, want 0", len(rows2))
+		}
+	})
+
+	// 2. Reject $sort on a field removed by preceding $project.
+	t.Run("RejectSortOnRemovedProjectField", func(t *testing.T) {
+		if _, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$set", Value: bson.D{{Key: "z", Value: int32(1)}}}},
+			{{Key: "$project", Value: bson.D{{Key: "_id", Value: int32(1)}, {Key: "y", Value: int32(1)}}}},
+			{{Key: "$sort", Value: bson.D{{Key: "x", Value: int32(1)}, {Key: "y", Value: int32(1)}}}},
+		}); err == nil {
+			t.Fatalf("expected error for $sort on field removed by preceding $project")
+		}
+	})
+
+	// 3. Distinct ObjectID and DateTime hashes are non-degenerate.
+	t.Run("HashValueObjectIDAndDateTime", func(t *testing.T) {
+		h1 := query.HashValue(query.ObjectIDValue(bson.NewObjectID()))
+		h2 := query.HashValue(query.ObjectIDValue(bson.NewObjectID()))
+		if h1 == 0 && h2 == 0 {
+			t.Fatalf("ObjectID hashes should be non-zero")
+		}
+		if h1 == h2 {
+			t.Fatalf("distinct ObjectIDs collided: %d", h1)
+		}
+		d1 := query.HashValue(query.DateTimeValue(1000))
+		d2 := query.HashValue(query.DateTimeValue(2000))
+		if d1 == d2 {
+			t.Fatalf("distinct DateTimes collided: %d", d1)
 		}
 	})
 }

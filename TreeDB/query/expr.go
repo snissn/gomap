@@ -637,7 +637,7 @@ func (ce *CompiledExpr) evalBinary(tuple []Value, meta RowMeta, arena *ByteArena
 			matched := false
 			isRange := ce.binOp == OpLt || ce.binOp == OpLte || ce.binOp == OpGt || ce.binOp == OpGte
 			for _, elem := range lv.Elems {
-				if isRange && (elem.IsNullOrMissing() || rv.IsNullOrMissing() || bsonTypeRank(elem.Kind) != bsonTypeRank(rv.Kind)) {
+				if isRange && (elem.IsNullOrMissing() || rv.IsNullOrMissing() || bsonTypeRankWith(elem.Kind, semantics) != bsonTypeRankWith(rv.Kind, semantics)) {
 					continue
 				}
 				cmp, ok := CompareValues(elem, rv, semantics)
@@ -676,7 +676,7 @@ func (ce *CompiledExpr) evalBinary(tuple []Value, meta RowMeta, arena *ByteArena
 			return BoolValue(matched), nil
 		}
 		if ce.matchArrayElem && (ce.binOp == OpLt || ce.binOp == OpLte || ce.binOp == OpGt || ce.binOp == OpGte) {
-			if lv.IsNullOrMissing() || rv.IsNullOrMissing() || bsonTypeRank(lv.Kind) != bsonTypeRank(rv.Kind) {
+			if lv.IsNullOrMissing() || rv.IsNullOrMissing() || bsonTypeRankWith(lv.Kind, semantics) != bsonTypeRankWith(rv.Kind, semantics) {
 				return BoolValue(false), nil
 			}
 		}
