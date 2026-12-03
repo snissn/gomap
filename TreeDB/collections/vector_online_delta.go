@@ -131,10 +131,14 @@ func (b *onlineVectorDeltaBuffer) ScoreAll(query []float32, metric VectorMetric,
 	results := make([]VectorIndexSearchResult, 0, limit)
 	admit := func(docID []byte, score float64) {
 		cand := VectorIndexSearchResult{
-			ID:      bytes.Clone(docID),
+			ID:      docID,
 			Ordinal: -1,
 			Score:   score,
 		}
+		if len(results) == limit && compareOnlineVectorResults(cand, results[len(results)-1]) >= 0 {
+			return
+		}
+		cand.ID = bytes.Clone(docID)
 		results = appendBoundedOnlineVectorResult(results, cand, limit)
 	}
 
@@ -190,6 +194,11 @@ func (b *onlineVectorDeltaBuffer) ScoreAll(query []float32, metric VectorMetric,
 	return results, nil
 }
 
+type onlineExcludedDocIDsCache struct {
+	once sync.Once
+	ids  map[string]struct{}
+}
+
 // onlineVectorIndexSnapshot is an immutable point-in-time view of one vector
 // index online serving state (base generation + tombstones + delta buffer).
 // Published via atomic.Pointer so readers never acquire a lock.
@@ -205,6 +214,7 @@ type onlineVectorIndexSnapshot struct {
 	delta               *onlineVectorDeltaBuffer
 	hydrated            bool
 	overflowed          bool
+	excludedCache       *onlineExcludedDocIDsCache
 }
 
 // IsBaseOrdinalTombstoned reports whether a base column_graph ordinal has been
@@ -245,25 +255,35 @@ func (s *onlineVectorIndexSnapshot) TombstonedDocIDs() map[string]struct{} {
 
 // baseExcludedDocIDs returns a bounded set of document IDs that must be
 // skipped on base HNSW top-K admission (post-hydration deletes + live delta
-// replacements). Bounded by <= 2*maxDeltaVectors.
+// replacements). Bounded by <= 2*maxDeltaVectors and cached once per immutable
+// snapshot so steady-state queries perform zero map allocations.
 func (s *onlineVectorIndexSnapshot) baseExcludedDocIDs() map[string]struct{} {
 	if s == nil {
 		return nil
 	}
-	deltaLive := s.DeltaLiveCount()
-	if deltaLive == 0 {
+	if s.DeltaLiveCount() == 0 {
 		return s.tombstonedDocIDs
 	}
-	out := make(map[string]struct{}, len(s.tombstonedDocIDs)+deltaLive)
-	for k := range s.tombstonedDocIDs {
-		out[k] = struct{}{}
-	}
-	for slot := 0; slot < s.delta.count; slot++ {
-		if !onlineBitsetContains(s.delta.slotDead, slot) {
-			out[string(s.delta.docIDs[slot])] = struct{}{}
+	build := func() map[string]struct{} {
+		deltaLive := s.DeltaLiveCount()
+		out := make(map[string]struct{}, len(s.tombstonedDocIDs)+deltaLive)
+		for k := range s.tombstonedDocIDs {
+			out[k] = struct{}{}
 		}
+		for slot := 0; slot < s.delta.count; slot++ {
+			if !onlineBitsetContains(s.delta.slotDead, slot) {
+				out[string(s.delta.docIDs[slot])] = struct{}{}
+			}
+		}
+		return out
 	}
-	return out
+	if s.excludedCache == nil {
+		return build()
+	}
+	s.excludedCache.once.Do(func() {
+		s.excludedCache.ids = build()
+	})
+	return s.excludedCache.ids
 }
 
 // TombstoneCount returns the number of tombstoned base graph entries.
@@ -353,12 +373,66 @@ type onlineVectorIndexState struct {
 	compacting        atomic.Bool
 	pendingCompaction atomic.Bool
 	cleanBase         atomic.Pointer[onlineCleanBaseToken]
+	verifiedOnline    atomic.Pointer[onlineVerifiedSnapToken]
+
+	baseQuantizedMu sync.Mutex
+	baseQuantized   *onlineBaseQuantizedView
 }
 
 type onlineCleanBaseToken struct {
 	commitSeq  uint64
 	systemRoot uint64
 	status     VectorIndexStatus
+}
+
+type onlineVerifiedSnapToken struct {
+	commitSeq  uint64
+	systemRoot uint64
+	snapGen    uint64
+	status     VectorIndexStatus
+}
+
+type onlineBaseQuantizedView struct {
+	mu                  sync.RWMutex
+	baseGraphGeneration uint64
+	schemaGeneration    uint64
+	reader              *columnVectorGraphPhysicalRowReader
+	lifecyclePin        *ColumnAssetLifecyclePinSet
+	routeStats          vectorIndexSearchRouteStats
+	closed              bool
+}
+
+func (v *onlineBaseQuantizedView) close() error {
+	if v == nil {
+		return nil
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.closed {
+		return nil
+	}
+	v.closed = true
+	var closeErr error
+	if v.reader != nil {
+		closeErr = errors.Join(closeErr, v.reader.Close())
+		v.reader = nil
+	}
+	if v.lifecyclePin != nil {
+		closeErr = errors.Join(closeErr, v.lifecyclePin.Close())
+		v.lifecyclePin = nil
+	}
+	return closeErr
+}
+
+func (s *onlineVectorIndexState) closeBaseQuantizedView() error {
+	if s == nil {
+		return nil
+	}
+	s.baseQuantizedMu.Lock()
+	old := s.baseQuantized
+	s.baseQuantized = nil
+	s.baseQuantizedMu.Unlock()
+	return old.close()
 }
 
 func newOnlineVectorIndexState(def VectorIndexDefinition) *onlineVectorIndexState {
@@ -597,6 +671,10 @@ func (s *onlineVectorIndexState) publishLocked() *onlineVectorIndexSnapshot {
 			slotDead:  s.arenaSlotDead,
 		}
 	}
+	var excludedCache *onlineExcludedDocIDsCache
+	if delta != nil && delta.liveCount > 0 {
+		excludedCache = &onlineExcludedDocIDsCache{}
+	}
 	snap := &onlineVectorIndexSnapshot{
 		indexName:           s.indexName,
 		def:                 s.def,
@@ -609,6 +687,7 @@ func (s *onlineVectorIndexState) publishLocked() *onlineVectorIndexSnapshot {
 		delta:               delta,
 		hydrated:            s.hydrated,
 		overflowed:          s.overflowed,
+		excludedCache:       excludedCache,
 	}
 	s.snapshot.Store(snap)
 	return snap
@@ -664,6 +743,24 @@ func (cs *onlineVectorCollectionState) close() {
 		cancel()
 	}
 	cs.bgWG.Wait()
+	_ = cs.closeBaseQuantizedViews()
+}
+
+func (cs *onlineVectorCollectionState) closeBaseQuantizedViews() error {
+	if cs == nil {
+		return nil
+	}
+	cs.mu.RLock()
+	states := make([]*onlineVectorIndexState, 0, len(cs.indexes))
+	for _, st := range cs.indexes {
+		states = append(states, st)
+	}
+	cs.mu.RUnlock()
+	var closeErr error
+	for _, st := range states {
+		closeErr = errors.Join(closeErr, st.closeBaseQuantizedView())
+	}
+	return closeErr
 }
 
 func (cs *onlineVectorCollectionState) getOrCreate(def VectorIndexDefinition) *onlineVectorIndexState {
@@ -695,6 +792,8 @@ func (cs *onlineVectorCollectionState) markAllUnhydrated() {
 	cs.mu.RUnlock()
 	for _, st := range states {
 		st.cleanBase.Store(nil)
+		st.verifiedOnline.Store(nil)
+		_ = st.closeBaseQuantizedView()
 		st.mu.Lock()
 		st.mutationEpoch++
 		st.hydrated = false
@@ -745,6 +844,23 @@ func (c *Collection) closeOnlineVectorState() {
 	if st != nil {
 		st.close()
 	}
+}
+
+func (c *Collection) closeOnlineBaseQuantizedViews() error {
+	if c == nil {
+		return nil
+	}
+	var cs *onlineVectorCollectionState
+	if c.writeDomain != nil {
+		c.writeDomain.onlineVectorStateMu.Lock()
+		cs = c.writeDomain.onlineVectorState
+		c.writeDomain.onlineVectorStateMu.Unlock()
+	} else {
+		c.onlineVectorStateMu.Lock()
+		cs = c.onlineVectorState
+		c.onlineVectorStateMu.Unlock()
+	}
+	return cs.closeBaseQuantizedViews()
 }
 
 func (m *CollectionManager) closeOnlineVectorStates() {
@@ -1123,6 +1239,10 @@ func (c *Collection) hasCleanOnlineBase(indexName string) bool {
 // onlineVectorSnapshot returns the hydrated lock-free snapshot for indexName
 // (clean helper hook for both SearchVectorIndex and Wave B3 filtered ANN).
 func (c *Collection) onlineVectorSnapshot(indexName string) (*onlineVectorIndexSnapshot, VectorIndexStatus, error) {
+	return c.onlineVectorSnapshotWithAutoCompact(indexName, true)
+}
+
+func (c *Collection) onlineVectorSnapshotWithAutoCompact(indexName string, allowAutoCompact bool) (*onlineVectorIndexSnapshot, VectorIndexStatus, error) {
 	if c == nil {
 		return nil, VectorIndexStatus{}, errCollectionNil
 	}
@@ -1144,6 +1264,17 @@ func (c *Collection) onlineVectorSnapshot(indexName string) (*onlineVectorIndexS
 					cur := st.snapshot.Load()
 					if cur == nil || !cur.hydrated || !cur.HasOnlineOverlay() {
 						return nil, clean.status, nil
+					}
+				}
+				if verified := st.verifiedOnline.Load(); verified != nil &&
+					verified.commitSeq == stateTok.CommitSeq &&
+					verified.systemRoot == stateTok.SystemRootPageID {
+					cur := st.snapshot.Load()
+					if cur != nil && cur.hydrated && cur.generation == verified.snapGen {
+						if allowAutoCompact && cur.overflowed && c.hasColumnGraphAssetSupport() && !st.compacting.Load() {
+							c.maybeTriggerAutoCompaction(cs, st)
+						}
+						return cur, verified.status, nil
 					}
 				}
 			}
@@ -1203,6 +1334,7 @@ func (c *Collection) onlineVectorSnapshot(indexName string) (*onlineVectorIndexS
 		// Cache the verified clean-base (commitSeq, systemRoot) token so
 		// subsequent clean-base searches skip manifest decoding entirely.
 		if cur == nil || !cur.hydrated || !cur.HasOnlineOverlay() {
+			st.verifiedOnline.Store(nil)
 			st.cleanBase.Store(&onlineCleanBaseToken{
 				commitSeq:  snapshotCommitSeq(snap),
 				systemRoot: snapshotSystemRoot(snap),
@@ -1212,19 +1344,84 @@ func (c *Collection) onlineVectorSnapshot(indexName string) (*onlineVectorIndexS
 		}
 	}
 	st.cleanBase.Store(nil)
+	storeVerifiedOnline := func(out *onlineVectorIndexSnapshot) {
+		if out == nil || !out.hydrated {
+			st.verifiedOnline.Store(nil)
+			return
+		}
+		commitSeq := snapshotCommitSeq(snap)
+		systemRoot := snapshotSystemRoot(snap)
+		if commitSeq != 0 && systemRoot != 0 {
+			st.verifiedOnline.Store(&onlineVerifiedSnapToken{
+				commitSeq:  commitSeq,
+				systemRoot: systemRoot,
+				snapGen:    out.generation,
+				status:     status,
+			})
+		}
+	}
 	if cur != nil && cur.hydrated && cur.def.SchemaGeneration == def.SchemaGeneration && cur.def.Metric == def.Metric && cur.def.Dimensions == def.Dimensions && cur.def.Field == def.Field {
 		if !status.Loaded && status.Reason != VectorIndexReasonColumnGraphUnsupportedVisibility {
+			if allowAutoCompact && cur.overflowed && c.hasColumnGraphAssetSupport() && !st.compacting.Load() {
+				c.maybeTriggerAutoCompaction(cs, st)
+			}
+			storeVerifiedOnline(cur)
 			return cur, status, nil
 		}
 		if status.Reason == VectorIndexReasonColumnGraphUnsupportedVisibility && cur.baseGraphGeneration != 0 {
+			if allowAutoCompact && cur.overflowed && c.hasColumnGraphAssetSupport() && !st.compacting.Load() {
+				c.maybeTriggerAutoCompaction(cs, st)
+			}
+			storeVerifiedOnline(cur)
 			return cur, status, nil
 		}
 	}
-	hydratedSnap, err := c.rehydrateOnlineVectorIndexStateAtSnapshot(st, def, status, snap)
+	hydratedSnap, err := c.rehydrateOnlineVectorIndexStateAtSnapshotWithAutoCompact(st, def, status, snap, allowAutoCompact)
 	if err != nil {
 		return nil, status, err
 	}
+	storeVerifiedOnline(hydratedSnap)
 	return hydratedSnap, status, nil
+}
+
+func (c *Collection) populateOnlineDeltaVectorIndexStatus(def VectorIndexDefinition, catalog *collectionCatalog, snap *backenddb.Snapshot, status *VectorIndexStatus) {
+	if c == nil || status == nil || catalog == nil || columnStoreTypedScalarIndexesSupported(catalog.meta) {
+		return
+	}
+	if status.Loaded {
+		status.OnlineDeltaActive = false
+		status.OnlineDeltaVectors = 0
+		status.OnlineDeltaTombstones = 0
+		return
+	}
+	if isOnlineVectorFailClosedReason(status.Reason) {
+		return
+	}
+	cs := c.getOnlineVectorCollectionState()
+	if cs == nil {
+		return
+	}
+	st := cs.getOrCreate(def)
+	cur := st.snapshot.Load()
+	needsHydrate := cur == nil || !cur.hydrated ||
+		cur.def.SchemaGeneration != def.SchemaGeneration ||
+		cur.def.Metric != def.Metric ||
+		cur.def.Dimensions != def.Dimensions ||
+		cur.def.Field != def.Field ||
+		(status.Reason == VectorIndexReasonColumnGraphUnsupportedVisibility && cur.baseGraphGeneration == 0)
+	if needsHydrate {
+		hydratedSnap, err := c.rehydrateOnlineVectorIndexStateAtSnapshotWithAutoCompact(st, def, *status, snap, false)
+		if err != nil || hydratedSnap == nil {
+			return
+		}
+		cur = hydratedSnap
+	}
+	status.OnlineDeltaVectors = cur.DeltaLiveCount()
+	status.OnlineDeltaTombstones = cur.TombstoneCount()
+	if cur.baseGraphGeneration != 0 {
+		status.BaseGraphGeneration = cur.baseGraphGeneration
+	}
+	status.OnlineDeltaActive = !cur.overflowed && (status.OnlineDeltaVectors > 0 || status.OnlineDeltaTombstones > 0)
 }
 
 func onlineBasePackVectorMatchesPrimary(metric VectorMetric, packVec, primaryVec []float32) bool {
@@ -1253,6 +1450,10 @@ func onlineBasePackVectorMatchesPrimary(metric VectorMetric, packVec, primaryVec
 // It tracks mutationEpoch across the scan so concurrent mutations committed
 // during hydration are never dropped.
 func (c *Collection) rehydrateOnlineVectorIndexStateAtSnapshot(st *onlineVectorIndexState, def VectorIndexDefinition, status VectorIndexStatus, initialSnap *backenddb.Snapshot) (*onlineVectorIndexSnapshot, error) {
+	return c.rehydrateOnlineVectorIndexStateAtSnapshotWithAutoCompact(st, def, status, initialSnap, true)
+}
+
+func (c *Collection) rehydrateOnlineVectorIndexStateAtSnapshotWithAutoCompact(st *onlineVectorIndexState, def VectorIndexDefinition, status VectorIndexStatus, initialSnap *backenddb.Snapshot, allowAutoCompact bool) (*onlineVectorIndexSnapshot, error) {
 	fieldPath, err := parseVectorFieldPath(def.Field)
 	if err != nil {
 		return nil, err
@@ -1456,7 +1657,7 @@ func (c *Collection) rehydrateOnlineVectorIndexStateAtSnapshot(st *onlineVectorI
 		}
 		st.hydrated = !raced
 		out := st.publishLocked()
-		shouldCompact := overflowed && c.hasColumnGraphAssetSupport()
+		shouldCompact := allowAutoCompact && overflowed && c.hasColumnGraphAssetSupport()
 		st.mu.Unlock()
 		if shouldCompact {
 			c.maybeTriggerAutoCompaction(c.getOnlineVectorCollectionState(), st)
@@ -1578,8 +1779,18 @@ func (c *Collection) populateOnlineVectorResultDocuments(results []VectorIndexSe
 }
 
 // searchVectorIndexOnlineDeltaOnly serves a query directly from the hydrated
-// online delta buffer when no base column_graph has been built yet.
+// online delta buffer when no base column_graph has been built yet. Both exact
+// and quantized query modes are served in exact float32 over the bounded delta
+// once the requested quantized index definition and options are validated.
 func (c *Collection) searchVectorIndexOnlineDeltaOnly(opts VectorIndexSearchOptions, onlineSnap *onlineVectorIndexSnapshot) (VectorIndexSearchResponse, error) {
+	if opts.Context != nil {
+		if err := opts.Context.Err(); err != nil {
+			return VectorIndexSearchResponse{}, err
+		}
+	}
+	if err := validateVectorIndexSearchRequest(opts.TopK, opts.EfSearch); err != nil {
+		return VectorIndexSearchResponse{}, err
+	}
 	if !opts.IncludeDocuments && documentFetchOptionsHasProjection(opts.DocumentFetchOptions) {
 		return VectorIndexSearchResponse{}, errors.New("collections: vector index document projection requires IncludeDocuments")
 	}
@@ -1587,51 +1798,104 @@ func (c *Collection) searchVectorIndexOnlineDeltaOnly(opts VectorIndexSearchOpti
 	if qErr != nil {
 		return VectorIndexSearchResponse{}, qErr
 	}
-	if queryMode != columnVectorGraphNativeSearchQueryModeExact {
-		return VectorIndexSearchResponse{
-			IndexName: onlineSnap.def.Name,
-			Strategy:  onlineSnap.def.Strategy,
-			Status: VectorIndexStatus{
-				Name:          onlineSnap.def.Name,
-				Strategy:      onlineSnap.def.Strategy,
-				State:         VectorIndexStateColumnGraphRebuildNeeded,
-				Reason:        VectorIndexReasonColumnGraphRebuildNeeded,
-				RebuildNeeded: true,
-			},
-		}, fmt.Errorf("%w: quantized query mode %q requires a built column_graph with quantized assets; online_delta serves exact float32 only", ErrVectorIndexSearchUnavailable, opts.QueryMode)
+	if queryMode.quantized() {
+		if onlineSnap.def.Metric != VectorMetricCosine {
+			return VectorIndexSearchResponse{
+				IndexName: onlineSnap.def.Name,
+				Strategy:  onlineSnap.def.Strategy,
+				Status: VectorIndexStatus{
+					Name:          onlineSnap.def.Name,
+					Strategy:      onlineSnap.def.Strategy,
+					State:         VectorIndexStateColumnGraphUnavailable,
+					Reason:        VectorIndexReasonColumnGraphUnsupportedMetric,
+					RebuildNeeded: true,
+				},
+			}, fmt.Errorf("%w: column_graph %q quantized query mode %q requires cosine metric; got %q", ErrVectorIndexSearchUnavailable, onlineSnap.def.Name, opts.QueryMode, onlineSnap.def.Metric)
+		}
+		if _, ok := findQuantizedVectorIndex(onlineSnap.def, opts.QuantizedIndexName); !ok {
+			return VectorIndexSearchResponse{
+				IndexName: onlineSnap.def.Name,
+				Strategy:  onlineSnap.def.Strategy,
+				Status: VectorIndexStatus{
+					Name:          onlineSnap.def.Name,
+					Strategy:      onlineSnap.def.Strategy,
+					State:         VectorIndexStateColumnGraphRebuildNeeded,
+					Reason:        VectorIndexReasonColumnGraphRebuildNeeded,
+					RebuildNeeded: true,
+				},
+			}, fmt.Errorf("%w: column_graph %q quantized index %q is not declared", ErrVectorIndexSearchUnavailable, onlineSnap.def.Name, opts.QuantizedIndexName)
+		}
 	}
 	if onlineSnap.overflowed {
 		return VectorIndexSearchResponse{
 			IndexName: onlineSnap.def.Name,
 			Strategy:  onlineSnap.def.Strategy,
 			Status: VectorIndexStatus{
-				Name:          onlineSnap.def.Name,
-				Strategy:      onlineSnap.def.Strategy,
-				State:         VectorIndexStateColumnGraphUnavailable,
-				Reason:        VectorIndexReasonPhysicalColumnAssetSupportMissing,
-				RebuildNeeded: true,
+				Name:                  onlineSnap.def.Name,
+				Strategy:              onlineSnap.def.Strategy,
+				State:                 VectorIndexStateColumnGraphUnavailable,
+				Reason:                VectorIndexReasonPhysicalColumnAssetSupportMissing,
+				RebuildNeeded:         true,
+				OnlineDeltaActive:     false,
+				OnlineDeltaVectors:    0,
+				OnlineDeltaTombstones: onlineSnap.TombstoneCount(),
 			},
 		}, fmt.Errorf("%w: online vector delta for %q exceeded OnlineDeltaMaxVectors=%d without physical typed-column asset support", ErrVectorIndexSearchUnavailable, onlineSnap.def.Name, onlineVectorDeltaMaxVectorsForDef(onlineSnap.def))
 	}
-	results, err := onlineSnap.ScoreDeltaFiltered(opts.Query, opts.TopK, nil)
-	if err != nil {
-		return VectorIndexSearchResponse{}, err
+	if len(opts.Query) == 0 {
+		return VectorIndexSearchResponse{}, errors.New("collections: vector query cannot be empty")
+	}
+	if len(opts.Query) != onlineSnap.def.Dimensions {
+		return VectorIndexSearchResponse{}, fmt.Errorf("collections: vector query has dimension %d, want %d", len(opts.Query), onlineSnap.def.Dimensions)
+	}
+	if err := validateFloat32Vector(opts.Query); err != nil {
+		return VectorIndexSearchResponse{}, fmt.Errorf("collections: vector query: %w", err)
+	}
+	if onlineSnap.def.Metric == VectorMetricCosine {
+		if _, err := columnVectorGraphInvNorm(opts.Query); err != nil {
+			return VectorIndexSearchResponse{}, fmt.Errorf("collections: cosine vector query: %w", err)
+		}
+	}
+	deltaLive := onlineSnap.DeltaLiveCount()
+	var results []VectorIndexSearchResult
+	if opts.TopK > 0 {
+		var err error
+		results, err = onlineSnap.ScoreDeltaFiltered(opts.Query, opts.TopK, nil)
+		if err != nil {
+			return VectorIndexSearchResponse{}, err
+		}
 	}
 	resp := VectorIndexSearchResponse{
 		IndexName: onlineSnap.def.Name,
 		Strategy:  onlineSnap.def.Strategy,
 		Path:      VectorIndexSearchPathOnlineDelta,
 		Status: VectorIndexStatus{
-			Name:     onlineSnap.def.Name,
-			Strategy: onlineSnap.def.Strategy,
-			State:    VectorIndexStateColumnGraphLoaded,
-			Loaded:   true,
+			Name:                  onlineSnap.def.Name,
+			Strategy:              onlineSnap.def.Strategy,
+			State:                 VectorIndexStateColumnGraphLoaded,
+			Loaded:                true,
+			OnlineDeltaActive:     deltaLive > 0,
+			OnlineDeltaVectors:    deltaLive,
+			OnlineDeltaTombstones: onlineSnap.TombstoneCount(),
+			BaseGraphGeneration:   0,
 		},
 		Results: results,
 	}
-	resp.Stats.Candidates = uint64(onlineSnap.DeltaLiveCount())
-	resp.Stats.ColumnGraphDeltaScored = uint64(onlineSnap.DeltaLiveCount())
+	if opts.TopK > 0 {
+		resp.Stats.Candidates = uint64(deltaLive)
+		resp.Stats.ColumnGraphDeltaScored = uint64(deltaLive)
+	}
+	if queryMode == columnVectorGraphNativeSearchQueryModeQuantizedOnly {
+		resp.Stats.SearchRouteQuantizedOnly = 1
+	} else if queryMode == columnVectorGraphNativeSearchQueryModeQuantizedRerank {
+		resp.Stats.SearchRouteQuantizedRerank = 1
+	}
 	if opts.IncludeDocuments && len(resp.Results) > 0 {
+		if opts.Context != nil {
+			if err := opts.Context.Err(); err != nil {
+				return VectorIndexSearchResponse{}, err
+			}
+		}
 		if err := c.populateOnlineVectorResultDocuments(resp.Results, opts.DocumentFetchOptions, &resp.Stats); err != nil {
 			return VectorIndexSearchResponse{}, err
 		}
@@ -1747,11 +2011,132 @@ func (c *Collection) recordOnlineVectorUpsertIDs(documentIDs [][]byte) {
 	}
 }
 
-// searchVectorIndexOnlineHybrid traverses the persisted base hnsw_search_pack
+func (c *Collection) openOnlineBaseQuantizedView(ctx context.Context, def VectorIndexDefinition, wantGen uint64) (*onlineBaseQuantizedView, VectorIndexStatus, uint64, error) {
+	if c == nil {
+		return nil, VectorIndexStatus{}, 0, errCollectionNil
+	}
+	if c.db == nil {
+		return nil, VectorIndexStatus{}, 0, errCollectionDBNil
+	}
+	var view *onlineBaseQuantizedView
+	var status VectorIndexStatus
+	var openedGen uint64
+	err := WithVectorPartitionStorageBarrierWithContextV1(ctx, c.db.Dir(), func() error {
+		snap := c.db.AcquireSnapshot()
+		if snap == nil {
+			return backenddb.ErrClosed
+		}
+		defer func() { _ = snap.Close() }()
+		var openErr error
+		view, status, openedGen, openErr = c.openOnlineBaseQuantizedViewAtSnapshot(def.Name, snap, wantGen)
+		return openErr
+	})
+	if err != nil {
+		return nil, status, openedGen, err
+	}
+	return view, status, openedGen, nil
+}
+
+func (c *Collection) acquireOnlineBaseQuantizedView(ctx context.Context, onlineSnap *onlineVectorIndexSnapshot) (*onlineBaseQuantizedView, func(), VectorIndexStatus, uint64, error) {
+	cs := c.getOnlineVectorCollectionState()
+	if cs == nil {
+		return nil, nil, VectorIndexStatus{}, 0, errCollectionNil
+	}
+	st := cs.getOrCreate(onlineSnap.def)
+
+	// Fast path: reuse cached immutable quantized base reader for this generation.
+	st.baseQuantizedMu.Lock()
+	if v := st.baseQuantized; v != nil && v.baseGraphGeneration == onlineSnap.baseGraphGeneration && v.schemaGeneration == onlineSnap.def.SchemaGeneration {
+		v.mu.RLock()
+		if !v.closed {
+			st.baseQuantizedMu.Unlock()
+			return v, v.mu.RUnlock, VectorIndexStatus{}, v.baseGraphGeneration, nil
+		}
+		v.mu.RUnlock()
+	}
+	st.baseQuantizedMu.Unlock()
+
+	newView, status, openedGen, err := c.openOnlineBaseQuantizedView(ctx, onlineSnap.def, onlineSnap.baseGraphGeneration)
+	if err != nil {
+		return nil, nil, status, openedGen, err
+	}
+	if newView == nil || openedGen != onlineSnap.baseGraphGeneration {
+		return nil, nil, status, openedGen, nil
+	}
+
+	st.baseQuantizedMu.Lock()
+	if cs.closed.Load() || (c.manager != nil && c.manager.isClosing()) || (c.db != nil && c.db.IsClosing()) {
+		st.baseQuantizedMu.Unlock()
+		_ = newView.close()
+		return nil, nil, status, openedGen, backenddb.ErrClosed
+	}
+	if existing := st.baseQuantized; existing != nil && existing.baseGraphGeneration == newView.baseGraphGeneration && existing.schemaGeneration == newView.schemaGeneration {
+		existing.mu.RLock()
+		if !existing.closed {
+			st.baseQuantizedMu.Unlock()
+			_ = newView.close()
+			return existing, existing.mu.RUnlock, status, existing.baseGraphGeneration, nil
+		}
+		existing.mu.RUnlock()
+	}
+	old := st.baseQuantized
+	st.baseQuantized = newView
+	newView.mu.RLock()
+	st.baseQuantizedMu.Unlock()
+	if old != nil {
+		_ = old.close()
+	}
+	return newView, newView.mu.RUnlock, status, openedGen, nil
+}
+
+func (c *Collection) evictOnlineBaseQuantizedView(indexName string, target *onlineBaseQuantizedView) {
+	if c == nil || target == nil {
+		return
+	}
+	cs := c.getOnlineVectorCollectionState()
+	if cs == nil {
+		return
+	}
+	cs.mu.RLock()
+	st := cs.indexes[indexName]
+	cs.mu.RUnlock()
+	if st == nil {
+		return
+	}
+	st.baseQuantizedMu.Lock()
+	var evicted *onlineBaseQuantizedView
+	if st.baseQuantized == target {
+		evicted = st.baseQuantized
+		st.baseQuantized = nil
+	}
+	st.baseQuantizedMu.Unlock()
+	if evicted != nil {
+		_ = evicted.close()
+	}
+}
+
+// searchVectorIndexOnlineHybrid traverses the persisted base column_graph
 // pinned to onlineSnap.baseGraphGeneration with tombstone skipping (preserving
 // graph connectivity by expanding tombstoned neighbors) and merges live online
-// delta vectors into a deterministic top-K.
+// delta vectors into a deterministic top-K. Both exact and quantized
+// (quantized_rerank / quantized_only) query modes are supported; live delta
+// vectors are always scored in exact float32.
+//
+// Auto-compaction interaction: mutations remain served through online_hybrid_hnsw
+// until DefaultOnlineVectorDeltaMaxVectors (4096) or
+// DefaultOnlineVectorTombstoneRatio (0.20) triggers background compaction
+// (CompactVectorIndex / RebuildVectorIndex), which publishes a new base
+// generation and invalidates cached base quantized views automatically.
 func (c *Collection) searchVectorIndexOnlineHybrid(opts VectorIndexSearchOptions, onlineSnap *onlineVectorIndexSnapshot) (VectorIndexSearchResponse, error) {
+	return c.searchVectorIndexOnlineHybridWithScratch(opts, onlineSnap, nil)
+}
+
+func (c *Collection) searchVectorIndexOnlineHybridWithScratch(opts VectorIndexSearchOptions, onlineSnap *onlineVectorIndexSnapshot, scratch *columnVectorGraphNativeSearchScratch) (VectorIndexSearchResponse, error) {
+	if opts.Context != nil {
+		if err := opts.Context.Err(); err != nil {
+			return VectorIndexSearchResponse{}, err
+		}
+	}
 	if err := validateVectorIndexSearchRequest(opts.TopK, opts.EfSearch); err != nil {
 		return VectorIndexSearchResponse{}, err
 	}
@@ -1766,6 +2151,10 @@ func (c *Collection) searchVectorIndexOnlineHybrid(opts VectorIndexSearchOptions
 	if err != nil {
 		return VectorIndexSearchResponse{}, err
 	}
+	if scratch == nil {
+		var localScratch columnVectorGraphNativeSearchScratch
+		scratch = &localScratch
+	}
 
 	const maxGenRetries = 4
 	for attempt := 0; attempt < maxGenRetries; attempt++ {
@@ -1777,11 +2166,15 @@ func (c *Collection) searchVectorIndexOnlineHybrid(opts VectorIndexSearchOptions
 				IndexName: onlineSnap.def.Name,
 				Strategy:  onlineSnap.def.Strategy,
 				Status: VectorIndexStatus{
-					Name:          onlineSnap.def.Name,
-					Strategy:      onlineSnap.def.Strategy,
-					State:         VectorIndexStateColumnGraphRebuildNeeded,
-					Reason:        VectorIndexReasonColumnGraphRebuildNeeded,
-					RebuildNeeded: true,
+					Name:                  onlineSnap.def.Name,
+					Strategy:              onlineSnap.def.Strategy,
+					State:                 VectorIndexStateColumnGraphRebuildNeeded,
+					Reason:                VectorIndexReasonColumnGraphRebuildNeeded,
+					RebuildNeeded:         true,
+					OnlineDeltaActive:     false,
+					OnlineDeltaVectors:    0,
+					OnlineDeltaTombstones: onlineSnap.TombstoneCount(),
+					BaseGraphGeneration:   onlineSnap.baseGraphGeneration,
 				},
 			}, fmt.Errorf("%w: online vector delta for %q exceeded OnlineDeltaMaxVectors=%d; compact or rebuild index", ErrVectorIndexSearchUnavailable, onlineSnap.def.Name, onlineVectorDeltaMaxVectorsForDef(onlineSnap.def))
 		}
@@ -1789,40 +2182,194 @@ func (c *Collection) searchVectorIndexOnlineHybrid(opts VectorIndexSearchOptions
 			return c.searchVectorIndexOnlineDeltaOnly(opts, onlineSnap)
 		}
 
+		excludedDocIDs := onlineSnap.baseExcludedDocIDs()
+		baseTopK := opts.TopK
+		if onlineSnap.baseRowCount > 0 && baseTopK > onlineSnap.baseRowCount {
+			baseTopK = onlineSnap.baseRowCount
+		}
 		efSearch := opts.EfSearch
 		if efSearch == 0 {
 			efSearch = onlineSnap.def.EfSearch
 		}
-		if efSearch < opts.TopK {
-			efSearch = opts.TopK
+		if efSearch < baseTopK {
+			efSearch = baseTopK
 		}
-		totalTombstones := onlineSnap.TombstoneCount()
-		if totalTombstones > 0 && onlineSnap.baseRowCount > 0 {
-			liveCount := onlineSnap.baseRowCount - totalTombstones
-			if liveCount > 0 && liveCount < onlineSnap.baseRowCount {
+		quantizedRerankCandidates := opts.QuantizedRerankCandidates
+		if queryMode == columnVectorGraphNativeSearchQueryModeQuantizedRerank && quantizedRerankCandidates > 0 && onlineSnap.baseRowCount > 0 && quantizedRerankCandidates > onlineSnap.baseRowCount {
+			quantizedRerankCandidates = onlineSnap.baseRowCount
+		}
+		totalExcluded := onlineSnap.tombstoneCount + len(excludedDocIDs)
+		if totalExcluded > 0 && onlineSnap.baseRowCount > 0 {
+			liveCount := onlineSnap.baseRowCount - totalExcluded
+			if liveCount <= 0 {
+				liveCount = 1
+			}
+			if liveCount < onlineSnap.baseRowCount {
 				liveRatio := float64(liveCount) / float64(onlineSnap.baseRowCount)
 				boosted := int(math.Ceil(float64(efSearch) / liveRatio))
 				if boosted > efSearch {
 					efSearch = min(boosted, onlineSnap.baseRowCount)
 				}
+				if queryMode == columnVectorGraphNativeSearchQueryModeQuantizedRerank && quantizedRerankCandidates > 0 {
+					boostedRerank := int(math.Ceil(float64(quantizedRerankCandidates) / liveRatio))
+					if boostedRerank > quantizedRerankCandidates {
+						quantizedRerankCandidates = min(boostedRerank, onlineSnap.baseRowCount)
+					}
+				}
 			}
 		}
+		if queryMode == columnVectorGraphNativeSearchQueryModeQuantizedRerank && quantizedRerankCandidates > 0 && quantizedRerankCandidates < baseTopK {
+			quantizedRerankCandidates = baseTopK
+		}
+		if queryMode == columnVectorGraphNativeSearchQueryModeQuantizedRerank && quantizedRerankCandidates > efSearch && onlineSnap.baseRowCount > 0 {
+			efSearch = min(quantizedRerankCandidates, onlineSnap.baseRowCount)
+		}
 
+		deltaLive := onlineSnap.DeltaLiveCount()
+		tombstoneTotal := onlineSnap.TombstoneCount()
 		baseResp := VectorIndexSearchResponse{
 			IndexName: onlineSnap.def.Name,
 			Strategy:  onlineSnap.def.Strategy,
 			Path:      VectorIndexSearchPathOnlineHybridHNSW,
 			Status: VectorIndexStatus{
-				Name:     onlineSnap.def.Name,
-				Strategy: onlineSnap.def.Strategy,
-				State:    VectorIndexStateColumnGraphLoaded,
-				Loaded:   true,
+				Name:                  onlineSnap.def.Name,
+				Strategy:              onlineSnap.def.Strategy,
+				State:                 VectorIndexStateColumnGraphLoaded,
+				Loaded:                true,
+				OnlineDeltaActive:     deltaLive > 0 || tombstoneTotal > 0,
+				OnlineDeltaVectors:    deltaLive,
+				OnlineDeltaTombstones: tombstoneTotal,
+				BaseGraphGeneration:   onlineSnap.baseGraphGeneration,
 			},
 		}
 
 		var baseResults []VectorIndexSearchResult
 		usedBasePack := false
-		if onlineSnap.baseRowCount > onlineSnap.tombstoneCount {
+		if queryMode.quantized() {
+			if onlineSnap.def.Metric != VectorMetricCosine {
+				baseResp.Path = ""
+				baseResp.Status = VectorIndexStatus{
+					Name:                onlineSnap.def.Name,
+					Strategy:            onlineSnap.def.Strategy,
+					State:               VectorIndexStateColumnGraphUnavailable,
+					Reason:              VectorIndexReasonColumnGraphUnsupportedMetric,
+					RebuildNeeded:       true,
+					BaseGraphGeneration: onlineSnap.baseGraphGeneration,
+				}
+				return baseResp, fmt.Errorf("%w: column_graph %q quantized online search requires cosine metric; got %q", ErrVectorIndexSearchUnavailable, onlineSnap.def.Name, onlineSnap.def.Metric)
+			}
+			view, releaseView, openStatus, openedGen, openErr := c.acquireOnlineBaseQuantizedView(opts.Context, onlineSnap)
+			if openErr != nil {
+				baseResp.Path = ""
+				if openStatus.Name != "" {
+					baseResp.Status = openStatus
+				} else {
+					baseResp.Status = VectorIndexStatus{
+						Name:                onlineSnap.def.Name,
+						Strategy:            onlineSnap.def.Strategy,
+						State:               VectorIndexStateColumnGraphRebuildNeeded,
+						Reason:              VectorIndexReasonColumnGraphAssetMismatch,
+						Loaded:              false,
+						RebuildNeeded:       true,
+						BaseGraphGeneration: onlineSnap.baseGraphGeneration,
+					}
+				}
+				return baseResp, openErr
+			}
+			if view == nil || openedGen != onlineSnap.baseGraphGeneration {
+				if releaseView != nil {
+					releaseView()
+				}
+				refreshed, refreshedStatus, rErr := c.onlineVectorSnapshot(opts.IndexName)
+				if rErr != nil {
+					return VectorIndexSearchResponse{
+						IndexName: opts.IndexName,
+						Strategy:  refreshedStatus.Strategy,
+						Status:    refreshedStatus,
+					}, rErr
+				}
+				onlineSnap = refreshed
+				continue
+			}
+
+			searchOpts := columnVectorGraphNativeSearchOptions{
+				Context:                   opts.Context,
+				TopK:                      baseTopK,
+				EfSearch:                  efSearch,
+				ScoreBatchMode:            opts.scoreBatchMode,
+				StatsMode:                 statsMode,
+				QueryMode:                 queryMode,
+				QuantizedIndexName:        opts.QuantizedIndexName,
+				QuantizedRerankCandidates: quantizedRerankCandidates,
+				TombstonedOrdinals:        onlineSnap.TombstoneBitset(),
+				TombstonedDocIDs:          excludedDocIDs,
+			}
+			// Always validate quantized index & assets even if all base rows are
+			// tombstoned so missing quantized assets never fail open.
+			if valErr := view.reader.validateQuantizedNativeSearchOptions(queryMode, searchOpts); valErr != nil {
+				baseResp.Stats = collectionVectorIndexPreparedQuantizedValidationStats(view.reader, view.routeStats, opts.QuantizedIndexName, queryMode)
+				_, declared := findQuantizedVectorIndex(view.reader.def, opts.QuantizedIndexName)
+				releaseView()
+				if declared {
+					// Evict failed quantized view so a transient asset load failure
+					// does not permanently poison the cache for subsequent queries.
+					c.evictOnlineBaseQuantizedView(onlineSnap.def.Name, view)
+				}
+				baseResp.Path = ""
+				baseResp.Status.State = VectorIndexStateColumnGraphUnavailable
+				baseResp.Status.Reason = VectorIndexReasonColumnGraphAssetMismatch
+				baseResp.Status.Loaded = false
+				baseResp.Status.RebuildNeeded = true
+				return baseResp, valErr
+			}
+			if len(opts.Query) != onlineSnap.def.Dimensions {
+				releaseView()
+				return VectorIndexSearchResponse{}, fmt.Errorf("collections: column_graph %q query dims=%d want %d: %w", onlineSnap.def.Name, len(opts.Query), onlineSnap.def.Dimensions, errColumnVectorGraphNativeSearchQueryDimensionMismatch)
+			}
+			if onlineSnap.baseRowCount > onlineSnap.tombstoneCount && baseTopK > 0 {
+				var rawBase []columnVectorGraphNativeSearchResult
+				var searchStats columnVectorGraphNativeSearchStats
+				var searchErr error
+				if pack, ok := collectionScalarU8PreparedTraversalPackForReader(view.reader, queryMode, statsMode, opts.QuantizedIndexName); ok {
+					rawBase, searchStats, searchErr = view.reader.SearchCosineScalarU8PreparedTraversal(pack, opts.Query, searchOpts, scratch)
+				} else if view.reader.rabitqHNSWSearchPackPreparedRouteEligible(queryMode, opts.QuantizedIndexName, statsMode) {
+					rawBase, searchStats, searchErr = view.reader.searchRabitQCosinePreparedHNSWPack(opts.Query, searchOpts, scratch)
+				} else if view.reader.brqHNSWSearchPackPreparedRouteEligible(queryMode, opts.QuantizedIndexName, statsMode) {
+					rawBase, searchStats, searchErr = view.reader.searchBRQCosinePreparedHNSWPack(opts.Query, searchOpts, scratch)
+				} else {
+					rawBase, searchStats, searchErr = view.reader.SearchCosine(opts.Query, searchOpts, scratch)
+				}
+				baseResp.Stats = vectorIndexSearchStatsFromInternal(searchStats, columnPhysicalRowReaderStats{})
+				view.routeStats.apply(&baseResp.Stats)
+				if searchErr != nil {
+					releaseView()
+					baseResp.Path = ""
+					baseResp.Status.Loaded = false
+					if errors.Is(searchErr, ErrVectorIndexSearchUnavailable) {
+						c.evictOnlineBaseQuantizedView(onlineSnap.def.Name, view)
+						baseResp.Status.State = VectorIndexStateColumnGraphUnavailable
+						baseResp.Status.Reason = VectorIndexReasonColumnGraphAssetMismatch
+						baseResp.Status.RebuildNeeded = true
+					}
+					return baseResp, searchErr
+				}
+				usedBasePack = true
+				if len(rawBase) > 0 {
+					baseResults, err = copyVectorIndexSearchResultsToOwned(rawBase)
+					if err != nil {
+						releaseView()
+						return baseResp, err
+					}
+				}
+			} else {
+				if _, normErr := columnVectorGraphInvNorm(opts.Query); normErr != nil {
+					releaseView()
+					return VectorIndexSearchResponse{}, fmt.Errorf("collections: column_graph %q query norm: %w: %w", onlineSnap.def.Name, errColumnVectorGraphNativeSearchQueryNormInvalid, normErr)
+				}
+				baseResp.Stats = collectionVectorIndexPreparedQuantizedValidationStats(view.reader, view.routeStats, opts.QuantizedIndexName, queryMode)
+			}
+			releaseView()
+		} else if onlineSnap.baseRowCount > onlineSnap.tombstoneCount && baseTopK > 0 {
 			snap := c.db.AcquireSnapshot()
 			if snap == nil {
 				return baseResp, backenddb.ErrClosed
@@ -1832,12 +2379,13 @@ func (c *Collection) searchVectorIndexOnlineHybrid(opts VectorIndexSearchOptions
 			if !ok || pack == nil {
 				baseResp.Path = ""
 				baseResp.Status = VectorIndexStatus{
-					Name:          onlineSnap.def.Name,
-					Strategy:      onlineSnap.def.Strategy,
-					State:         VectorIndexStateColumnGraphRebuildNeeded,
-					Reason:        VectorIndexReasonColumnGraphAssetMismatch,
-					Loaded:        false,
-					RebuildNeeded: true,
+					Name:                onlineSnap.def.Name,
+					Strategy:            onlineSnap.def.Strategy,
+					State:               VectorIndexStateColumnGraphRebuildNeeded,
+					Reason:              VectorIndexReasonColumnGraphAssetMismatch,
+					Loaded:              false,
+					RebuildNeeded:       true,
+					BaseGraphGeneration: onlineSnap.baseGraphGeneration,
 				}
 				return baseResp, fmt.Errorf("%w: online_hybrid_hnsw base hnsw_search_pack unavailable for %q", ErrVectorIndexSearchUnavailable, onlineSnap.def.Name)
 			}
@@ -1854,9 +2402,12 @@ func (c *Collection) searchVectorIndexOnlineHybrid(opts VectorIndexSearchOptions
 				onlineSnap = refreshed
 				continue
 			}
-			var scratch columnVectorGraphNativeSearchScratch
-			rawBase, searchStats, searchErr := pack.searchCosineWithContext(context.Background(), opts.Query, columnVectorGraphNativeSearchOptions{
-				TopK:                      opts.TopK,
+			searchCtx := opts.Context
+			if searchCtx == nil {
+				searchCtx = context.Background()
+			}
+			rawBase, searchStats, searchErr := pack.searchCosineWithContext(searchCtx, opts.Query, columnVectorGraphNativeSearchOptions{
+				TopK:                      baseTopK,
 				EfSearch:                  efSearch,
 				ScoreBatchMode:            opts.scoreBatchMode,
 				StatsMode:                 statsMode,
@@ -1864,8 +2415,8 @@ func (c *Collection) searchVectorIndexOnlineHybrid(opts VectorIndexSearchOptions
 				QuantizedIndexName:        opts.QuantizedIndexName,
 				QuantizedRerankCandidates: opts.QuantizedRerankCandidates,
 				TombstonedOrdinals:        onlineSnap.TombstoneBitset(),
-				TombstonedDocIDs:          onlineSnap.baseExcludedDocIDs(),
-			}, &scratch)
+				TombstonedDocIDs:          excludedDocIDs,
+			}, scratch)
 			baseResp.Stats = vectorIndexSearchStatsFromInternal(searchStats, columnPhysicalRowReaderStats{})
 			if searchErr != nil {
 				_ = pack.Close()
@@ -1886,15 +2437,42 @@ func (c *Collection) searchVectorIndexOnlineHybrid(opts VectorIndexSearchOptions
 			baseResp.Stats.HNSWSearchPackActive = 1
 		}
 
+		if opts.Context != nil {
+			if err := opts.Context.Err(); err != nil {
+				return VectorIndexSearchResponse{}, err
+			}
+		}
+		if opts.TopK == 0 {
+			if len(opts.Query) == 0 {
+				return VectorIndexSearchResponse{}, errors.New("collections: vector query cannot be empty")
+			}
+			if len(opts.Query) != onlineSnap.def.Dimensions {
+				return VectorIndexSearchResponse{}, fmt.Errorf("collections: column_graph %q query dims=%d want %d: %w", onlineSnap.def.Name, len(opts.Query), onlineSnap.def.Dimensions, errColumnVectorGraphNativeSearchQueryDimensionMismatch)
+			}
+			if err := validateFloat32Vector(opts.Query); err != nil {
+				return VectorIndexSearchResponse{}, fmt.Errorf("collections: vector query: %w", err)
+			}
+			if onlineSnap.def.Metric == VectorMetricCosine {
+				if _, normErr := columnVectorGraphInvNorm(opts.Query); normErr != nil {
+					return VectorIndexSearchResponse{}, fmt.Errorf("collections: column_graph %q query norm: %w: %w", onlineSnap.def.Name, errColumnVectorGraphNativeSearchQueryNormInvalid, normErr)
+				}
+			}
+			return baseResp, nil
+		}
 		deltaResults, err := onlineSnap.ScoreDeltaFiltered(opts.Query, opts.TopK, nil)
 		if err != nil {
 			return baseResp, err
 		}
 		merged := mergeOnlineVectorSearchResults(baseResults, deltaResults, opts.TopK)
 		baseResp.Results = merged
-		baseResp.Stats.Candidates += uint64(onlineSnap.DeltaLiveCount())
-		baseResp.Stats.ColumnGraphDeltaScored = uint64(onlineSnap.DeltaLiveCount())
+		baseResp.Stats.Candidates += uint64(deltaLive)
+		baseResp.Stats.ColumnGraphDeltaScored = uint64(deltaLive)
 		if opts.IncludeDocuments && len(baseResp.Results) > 0 {
+			if opts.Context != nil {
+				if err := opts.Context.Err(); err != nil {
+					return VectorIndexSearchResponse{}, err
+				}
+			}
 			if err := c.populateOnlineVectorResultDocuments(baseResp.Results, opts.DocumentFetchOptions, &baseResp.Stats); err != nil {
 				return baseResp, err
 			}

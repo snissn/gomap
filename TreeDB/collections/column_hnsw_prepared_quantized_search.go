@@ -106,6 +106,11 @@ func collectionScalarU8PreparedTraversalPackForReader(reader *columnVectorGraphP
 
 func (r *columnVectorGraphPhysicalRowReader) SearchCosineScalarU8PreparedTraversal(pack *columnHNSWSearchPackPreparedView, query []float32, opts columnVectorGraphNativeSearchOptions, scratch *columnVectorGraphNativeSearchScratch) ([]columnVectorGraphNativeSearchResult, columnVectorGraphNativeSearchStats, error) {
 	var setupStats columnVectorGraphNativeSearchStats
+	if opts.Context != nil {
+		if err := opts.Context.Err(); err != nil {
+			return nil, setupStats, err
+		}
+	}
 	if r == nil {
 		return nil, setupStats, errNilColumnVectorGraphPhysicalRowReader
 	}
@@ -210,7 +215,26 @@ func (r *columnVectorGraphPhysicalRowReader) SearchCosineScalarU8PreparedTravers
 	if r.preparedSearch != nil && r.preparedSearch.ready() {
 		setupStats.PreparedGraphSearchViews = 1
 	}
+	if opts.HasAllowedOrdinals || len(opts.TombstonedOrdinals) > 0 || len(opts.TombstonedDocIDs) > 0 {
+		scratch.tombstonedOrdinals = opts.TombstonedOrdinals
+		scratch.tombstonedDocIDs = opts.TombstonedDocIDs
+		scratch.allowedOrdinals = opts.AllowedOrdinals
+		scratch.hasAllowedOrdinals = opts.HasAllowedOrdinals
+		if len(opts.TombstonedDocIDs) > 0 {
+			scratch.tombstoneDocIDFn = pack.documentIDForOrdinal
+		} else {
+			scratch.tombstoneDocIDFn = nil
+		}
+		defer func() {
+			scratch.tombstonedOrdinals = nil
+			scratch.tombstonedDocIDs = nil
+			scratch.tombstoneDocIDFn = nil
+			scratch.allowedOrdinals = nil
+			scratch.hasAllowedOrdinals = false
+		}()
+	}
 	packOpts := columnHNSWPreparedTraversalOptions{
+		Context:                              opts.Context,
 		TopK:                                 opts.TopK,
 		EfSearch:                             opts.EfSearch,
 		ScoreTileCapacity:                    min(rerankCandidateLimit, efSearch),
@@ -241,8 +265,16 @@ func (r *columnVectorGraphPhysicalRowReader) SearchCosineScalarU8PreparedTravers
 	// prepared pack's exact FP32 row-ID scorer; do not build the generic native
 	// search plan or re-enter the row-reader scorer stack on this prepared route.
 	scratch.results = scratch.results[:0]
+	if opts.Context != nil {
+		if err := opts.Context.Err(); err != nil {
+			return nil, stats, err
+		}
+	}
 	if err := pack.exactRerankPreparedTraversalRowIDCandidates(query, topK, rerankCandidateLimit, opts.ScoreBatchMode, scratch, &stats); err != nil {
 		return nil, stats, err
+	}
+	if len(scratch.top) == 0 {
+		return scratch.results, stats, nil
 	}
 	if opts.OmitResultMaterialization {
 		for _, candidate := range scratch.top {

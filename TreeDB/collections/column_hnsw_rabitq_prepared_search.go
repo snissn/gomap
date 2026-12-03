@@ -3,12 +3,18 @@ package collections
 import (
 	"fmt"
 
+	"github.com/snissn/gomap/TreeDB/internal/brq"
 	"github.com/snissn/gomap/TreeDB/internal/rabitq"
 )
 
 func columnVectorGraphQuantizedIndexIsRabitQ1Bit(def VectorIndexDefinition, name string) bool {
 	qdef, ok := findQuantizedVectorIndex(def, name)
 	return ok && qdef.Codec == rabitq.CodecName && qdef.Version == rabitq.CodecVersion
+}
+
+func columnVectorGraphQuantizedIndexIsBRQ1Bit(def VectorIndexDefinition, name string) bool {
+	qdef, ok := findQuantizedVectorIndex(def, name)
+	return ok && qdef.Codec == brq.CodecName && qdef.Version == brq.CodecVersion
 }
 
 func (r *columnVectorGraphPhysicalRowReader) rabitqHNSWSearchPackPreparedRouteEligible(queryMode columnVectorGraphNativeSearchQueryMode, quantizedIndexName string, statsMode columnVectorGraphNativeSearchStatsMode) bool {
@@ -26,14 +32,42 @@ func (r *columnVectorGraphPhysicalRowReader) rabitqHNSWSearchPackPreparedRouteEl
 	return status == columnHNSWSearchPackPreparedStatusDirect || status == columnHNSWSearchPackPreparedStatusHeap
 }
 
+func (r *columnVectorGraphPhysicalRowReader) brqHNSWSearchPackPreparedRouteEligible(queryMode columnVectorGraphNativeSearchQueryMode, quantizedIndexName string, statsMode columnVectorGraphNativeSearchStatsMode) bool {
+	if r == nil || !queryMode.quantized() || !columnVectorGraphQuantizedIndexIsBRQ1Bit(r.def, quantizedIndexName) {
+		return false
+	}
+	if !columnHNSWSearchPackStatsModeSupportedForSearch(statsMode) {
+		return false
+	}
+	pack := r.hnswSearchPack
+	if pack == nil {
+		return false
+	}
+	status := pack.fastStatus(r.hnswSearchPackStatus)
+	return status == columnHNSWSearchPackPreparedStatusDirect || status == columnHNSWSearchPackPreparedStatusHeap
+}
+
 func (r *columnVectorGraphPhysicalRowReader) searchRabitQCosinePreparedHNSWPack(query []float32, opts columnVectorGraphNativeSearchOptions, scratch *columnVectorGraphNativeSearchScratch) ([]columnVectorGraphNativeSearchResult, columnVectorGraphNativeSearchStats, error) {
+	return r.searchOneBitQuantizedCosinePreparedHNSWPack(query, opts, scratch, false)
+}
+
+func (r *columnVectorGraphPhysicalRowReader) searchBRQCosinePreparedHNSWPack(query []float32, opts columnVectorGraphNativeSearchOptions, scratch *columnVectorGraphNativeSearchScratch) ([]columnVectorGraphNativeSearchResult, columnVectorGraphNativeSearchStats, error) {
+	return r.searchOneBitQuantizedCosinePreparedHNSWPack(query, opts, scratch, true)
+}
+
+func (r *columnVectorGraphPhysicalRowReader) searchOneBitQuantizedCosinePreparedHNSWPack(query []float32, opts columnVectorGraphNativeSearchOptions, scratch *columnVectorGraphNativeSearchScratch, isBRQ bool) ([]columnVectorGraphNativeSearchResult, columnVectorGraphNativeSearchStats, error) {
 	var stats columnVectorGraphNativeSearchStats
+	if opts.Context != nil {
+		if err := opts.Context.Err(); err != nil {
+			return nil, stats, err
+		}
+	}
 	if r == nil {
 		return nil, stats, errNilColumnVectorGraphPhysicalRowReader
 	}
 	queryMode, err := opts.QueryMode.normalized()
 	if err != nil {
-		return nil, stats, fmt.Errorf("collections: hnsw_search_pack_v1 rabitq_1bit prepared traversal query mode: %w", err)
+		return nil, stats, fmt.Errorf("collections: hnsw_search_pack_v1 quantized prepared traversal query mode: %w", err)
 	}
 	if queryMode == columnVectorGraphNativeSearchQueryModeQuantizedOnly {
 		stats.SearchRouteQuantizedOnly = 1
@@ -52,7 +86,11 @@ func (r *columnVectorGraphPhysicalRowReader) searchRabitQCosinePreparedHNSWPack(
 	if err := r.validateQuantizedNativeSearchOptions(queryMode, opts); err != nil {
 		return nil, stats, err
 	}
-	if !columnVectorGraphQuantizedIndexIsRabitQ1Bit(r.def, opts.QuantizedIndexName) {
+	if isBRQ {
+		if !columnVectorGraphQuantizedIndexIsBRQ1Bit(r.def, opts.QuantizedIndexName) {
+			return nil, stats, fmt.Errorf("%w: column_graph %q quantized index %q is not brq_1bit v%d", ErrVectorIndexSearchUnavailable, r.def.Name, opts.QuantizedIndexName, brq.CodecVersion)
+		}
+	} else if !columnVectorGraphQuantizedIndexIsRabitQ1Bit(r.def, opts.QuantizedIndexName) {
 		return nil, stats, fmt.Errorf("%w: column_graph %q quantized index %q is not rabitq_1bit v%d", ErrVectorIndexSearchUnavailable, r.def.Name, opts.QuantizedIndexName, rabitq.CodecVersion)
 	}
 	if scratch == nil {
@@ -70,12 +108,21 @@ func (r *columnVectorGraphPhysicalRowReader) searchRabitQCosinePreparedHNSWPack(
 		return nil, stats, nil
 	}
 
-	scorer, err := r.prepareRabitQQuantizedScorer(queryMode, opts.QuantizedIndexName, query, scratch)
-	if err != nil {
-		recordColumnVectorGraphQuantizedAssetErrorStats(&stats, err)
-		return nil, stats, err
+	if isBRQ {
+		scorer, prepErr := r.prepareBRQQuantizedScorer(queryMode, opts.QuantizedIndexName, query, scratch)
+		if prepErr != nil {
+			recordColumnVectorGraphQuantizedAssetErrorStats(&stats, prepErr)
+			return nil, stats, prepErr
+		}
+		scratch.searchPlan.quantizedScorer = columnVectorGraphQuantizedScorer{kind: columnVectorGraphQuantizedScorerKindBRQ1Bit, brq: scorer}
+	} else {
+		scorer, prepErr := r.prepareRabitQQuantizedScorer(queryMode, opts.QuantizedIndexName, query, scratch)
+		if prepErr != nil {
+			recordColumnVectorGraphQuantizedAssetErrorStats(&stats, prepErr)
+			return nil, stats, prepErr
+		}
+		scratch.searchPlan.quantizedScorer = columnVectorGraphQuantizedScorer{kind: columnVectorGraphQuantizedScorerKindRabitQ1Bit, rabitq: scorer}
 	}
-	scratch.searchPlan.quantizedScorer = columnVectorGraphQuantizedScorer{kind: columnVectorGraphQuantizedScorerKindRabitQ1Bit, rabitq: scorer}
 	scratch.preparedQuantizedPlane.scorer = &scratch.searchPlan.quantizedScorer
 	traversalStatsMode := opts.StatsMode.normalized()
 	if traversalStatsMode == columnVectorGraphNativeSearchStatsModeMinimal {
@@ -85,6 +132,7 @@ func (r *columnVectorGraphPhysicalRowReader) searchRabitQCosinePreparedHNSWPack(
 		traversalStatsMode = columnVectorGraphNativeSearchStatsModeFullDiagnostics
 	}
 	traversalOpts := columnHNSWPreparedTraversalOptions{
+		Context:                   opts.Context,
 		TopK:                      opts.TopK,
 		EfSearch:                  opts.EfSearch,
 		RetainedCandidateLimit:    0,
@@ -98,6 +146,24 @@ func (r *columnVectorGraphPhysicalRowReader) searchRabitQCosinePreparedHNSWPack(
 		traversalOpts.OmitResultMaterialization = true
 		traversalOpts.SuppressOmittedResultMaterialization = true
 	}
+	if opts.HasAllowedOrdinals || len(opts.TombstonedOrdinals) > 0 || len(opts.TombstonedDocIDs) > 0 {
+		scratch.tombstonedOrdinals = opts.TombstonedOrdinals
+		scratch.tombstonedDocIDs = opts.TombstonedDocIDs
+		scratch.allowedOrdinals = opts.AllowedOrdinals
+		scratch.hasAllowedOrdinals = opts.HasAllowedOrdinals
+		if len(opts.TombstonedDocIDs) > 0 {
+			scratch.tombstoneDocIDFn = pack.documentIDForOrdinal
+		} else {
+			scratch.tombstoneDocIDFn = nil
+		}
+		defer func() {
+			scratch.tombstonedOrdinals = nil
+			scratch.tombstonedDocIDs = nil
+			scratch.tombstoneDocIDFn = nil
+			scratch.allowedOrdinals = nil
+			scratch.hasAllowedOrdinals = false
+		}()
+	}
 	results, searchStats, err := pack.searchCosinePreparedScorePlane(query, traversalOpts, scratch, &scratch.preparedQuantizedPlane)
 	applyColumnVectorGraphQuantizedBaseStats(&searchStats, stats)
 	searchStats.QuantizedScorerActive = 1
@@ -110,8 +176,17 @@ func (r *columnVectorGraphPhysicalRowReader) searchRabitQCosinePreparedHNSWPack(
 	if rerankCandidateLimit > 0 {
 		scratch.retainTopBestFirst(rerankCandidateLimit)
 	}
+	if opts.Context != nil {
+		if err := opts.Context.Err(); err != nil {
+			return nil, searchStats, err
+		}
+	}
 	if err := pack.exactRerankPreparedTraversalCandidates(query, opts.TopK, opts.ScoreBatchMode, scratch, &searchStats); err != nil {
 		return nil, searchStats, err
+	}
+	if len(scratch.top) == 0 {
+		scratch.results = scratch.results[:0]
+		return scratch.results, searchStats, nil
 	}
 	if opts.OmitResultMaterialization {
 		scratch.results = scratch.results[:0]

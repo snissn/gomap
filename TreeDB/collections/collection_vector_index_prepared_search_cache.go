@@ -1298,6 +1298,7 @@ func (c *Collection) closeCollectionVectorIndexPreparedSearchCache() error {
 			closeErr = errors.Join(closeErr, entry.prepared.Close())
 		}
 	}
+	closeErr = errors.Join(closeErr, c.closeOnlineBaseQuantizedViews())
 	if c.manager != nil && !c.hasDirtyNativeVectorIndex() && !c.hasCollectionTypedColumnOneShotCacheEntries() && !c.hasCollectionQueryReadyGenerationCache() {
 		c.manager.unregisterCollectionHandle(c)
 	}

@@ -787,27 +787,32 @@ func (c *Collection) columnGraphVectorIndexStatus(name string) (VectorIndexStatu
 }
 
 func (c *Collection) columnGraphVectorIndexStatusAtSnapshot(name string, snap *backenddb.Snapshot) (VectorIndexStatus, error) {
-	status, _, _, err := c.columnGraphVectorIndexStatusAndOptionalPackAtSnapshot(name, snap, false)
+	status, _, _, _, err := c.columnGraphVectorIndexStatusAndOptionalPackAtSnapshot(name, snap, false, false, 0)
 	return status, err
 }
 
 func (c *Collection) openOnlineBaseHNSWSearchPackAtSnapshot(def VectorIndexDefinition, snap *backenddb.Snapshot) (*columnHNSWSearchPackPreparedView, uint64, bool) {
-	_, pack, gen, err := c.columnGraphVectorIndexStatusAndOptionalPackAtSnapshot(def.Name, snap, true)
+	_, pack, _, gen, err := c.columnGraphVectorIndexStatusAndOptionalPackAtSnapshot(def.Name, snap, true, false, 0)
 	if err != nil || pack == nil {
 		return nil, 0, false
 	}
 	return pack, gen, true
 }
 
-func (c *Collection) columnGraphVectorIndexStatusAndOptionalPackAtSnapshot(name string, snap *backenddb.Snapshot, openPack bool) (VectorIndexStatus, *columnHNSWSearchPackPreparedView, uint64, error) {
+func (c *Collection) openOnlineBaseQuantizedViewAtSnapshot(name string, snap *backenddb.Snapshot, wantGen uint64) (*onlineBaseQuantizedView, VectorIndexStatus, uint64, error) {
+	status, _, view, gen, err := c.columnGraphVectorIndexStatusAndOptionalPackAtSnapshot(name, snap, false, true, wantGen)
+	return view, status, gen, err
+}
+
+func (c *Collection) columnGraphVectorIndexStatusAndOptionalPackAtSnapshot(name string, snap *backenddb.Snapshot, openPack, openQuantized bool, wantGen uint64) (VectorIndexStatus, *columnHNSWSearchPackPreparedView, *onlineBaseQuantizedView, uint64, error) {
 	if c == nil {
-		return VectorIndexStatus{}, nil, 0, errCollectionNil
+		return VectorIndexStatus{}, nil, nil, 0, errCollectionNil
 	}
 	if c.db == nil {
-		return VectorIndexStatus{}, nil, 0, errCollectionDBNil
+		return VectorIndexStatus{}, nil, nil, 0, errCollectionDBNil
 	}
 	if snap == nil {
-		return VectorIndexStatus{}, nil, 0, backenddb.ErrClosed
+		return VectorIndexStatus{}, nil, nil, 0, backenddb.ErrClosed
 	}
 	status := VectorIndexStatus{
 		Name:     name,
@@ -815,74 +820,105 @@ func (c *Collection) columnGraphVectorIndexStatusAndOptionalPackAtSnapshot(name 
 	}
 	catalog, err := c.catalogForSnapshot(snap)
 	if err != nil {
-		return VectorIndexStatus{}, nil, 0, err
+		return VectorIndexStatus{}, nil, nil, 0, err
 	}
 	if catalog == nil {
-		return VectorIndexStatus{}, nil, 0, errCollectionNotFound
+		return VectorIndexStatus{}, nil, nil, 0, errCollectionNotFound
 	}
 	def, ok := findVectorIndex(catalog.meta.VectorIndexes, name)
 	if ok {
 		status.Name = def.Name
 		status.Strategy = def.Strategy
 	} else {
-		return VectorIndexStatus{}, nil, 0, ErrIndexNotFound
+		return VectorIndexStatus{}, nil, nil, 0, ErrIndexNotFound
 	}
 	switch def.Strategy {
 	case VectorIndexStrategyColumnGraph:
 	default:
-		return VectorIndexStatus{}, nil, 0, fmt.Errorf("collections: unsupported vector index strategy %q", def.Strategy)
+		if openQuantized {
+			status.State = VectorIndexStateColumnGraphUnavailable
+			status.Reason = VectorIndexReasonUnsupportedStrategy
+			return status, nil, nil, 0, fmt.Errorf("%w: vector index %q quantized online search requires column_graph strategy; got %q", ErrVectorIndexSearchUnavailable, def.Name, def.Strategy)
+		}
+		return VectorIndexStatus{}, nil, nil, 0, fmt.Errorf("collections: unsupported vector index strategy %q", def.Strategy)
+	}
+	if openQuantized && def.Metric != VectorMetricCosine {
+		status.State = VectorIndexStateColumnGraphUnavailable
+		status.Reason = VectorIndexReasonColumnGraphUnsupportedMetric
+		return status, nil, nil, 0, fmt.Errorf("%w: column_graph %q quantized online search requires cosine metric; got %q", ErrVectorIndexSearchUnavailable, def.Name, def.Metric)
 	}
 	cfg := catalog.meta.Options.ColumnStore
 	if cfg == nil || !cfg.Enabled || cfg.AssetManager == nil {
 		status.State = VectorIndexStateColumnGraphUnavailable
 		status.Reason = VectorIndexReasonPhysicalColumnAssetSupportMissing
 		status.RebuildNeeded = true
-		return status, nil, 0, nil
+		if openQuantized {
+			return status, nil, nil, 0, fmt.Errorf("%w: column_graph %q quantized online search requires physical typed storage asset support", ErrVectorIndexSearchUnavailable, def.Name)
+		}
+		return status, nil, nil, 0, nil
 	}
 	if cfg.ActiveManifest == nil || cfg.RecoveryAuthoritativeManifest == nil {
 		status.State = VectorIndexStateColumnGraphRebuildNeeded
 		status.Reason = VectorIndexReasonColumnGraphRebuildNeeded
 		status.RebuildNeeded = true
-		return status, nil, 0, nil
+		if openQuantized {
+			return status, nil, nil, 0, fmt.Errorf("%w: column_graph %q quantized online search requires active typed storage manifest", ErrVectorIndexSearchUnavailable, def.Name)
+		}
+		return status, nil, nil, 0, nil
 	}
 	if !columnManifestIdentityValueEqual(*cfg.ActiveManifest, *cfg.RecoveryAuthoritativeManifest) {
 		status.State = VectorIndexStateColumnGraphUnavailable
 		status.Reason = VectorIndexReasonColumnGraphCorrupt
 		status.RebuildNeeded = true
-		return status, nil, 0, nil
+		if openQuantized {
+			return status, nil, nil, 0, fmt.Errorf("%w: column_graph %q quantized online search manifest identity mismatch", ErrVectorIndexSearchUnavailable, def.Name)
+		}
+		return status, nil, nil, 0, nil
 	}
 	rootID := catalog.rootID(collectionColumnManifestRootName(catalog.meta.Name))
 	if rootID == 0 {
 		status.State = VectorIndexStateColumnGraphRebuildNeeded
 		status.Reason = VectorIndexReasonColumnGraphRebuildNeeded
 		status.RebuildNeeded = true
-		return status, nil, 0, nil
+		if openQuantized {
+			return status, nil, nil, 0, fmt.Errorf("%w: column_graph %q missing typed storage manifest root", ErrVectorIndexSearchUnavailable, def.Name)
+		}
+		return status, nil, nil, 0, nil
 	}
 	if err := validateColumnManifestIdentityAtRoot(snap, rootID, *cfg.ActiveManifest); err != nil {
 		status.State = VectorIndexStateColumnGraphUnavailable
 		status.Reason = VectorIndexReasonColumnGraphCorrupt
 		status.RebuildNeeded = true
+		if openQuantized {
+			return status, nil, nil, 0, fmt.Errorf("%w: column_graph %q manifest identity invalid: %v", ErrVectorIndexSearchUnavailable, def.Name, err)
+		}
 		stErr, rErr := columnGraphVectorIndexStatusError(status, err)
-		return stErr, nil, 0, rErr
+		return stErr, nil, nil, 0, rErr
 	}
 	records, err := loadColumnManifestRecordsFromRoot(snap, rootID)
 	if err != nil {
-		return VectorIndexStatus{}, nil, 0, err
+		return VectorIndexStatus{}, nil, nil, 0, err
 	}
 	manifest, err := decodeColumnManifestSnapshotForScan(records)
 	if err != nil {
 		status.State = VectorIndexStateColumnGraphUnavailable
 		status.Reason = VectorIndexReasonColumnGraphCorrupt
 		status.RebuildNeeded = true
+		if openQuantized {
+			return status, nil, nil, 0, fmt.Errorf("%w: column_graph %q manifest decode failed: %v", ErrVectorIndexSearchUnavailable, def.Name, err)
+		}
 		stErr, rErr := columnGraphVectorIndexStatusError(status, err)
-		return stErr, nil, 0, rErr
+		return stErr, nil, nil, 0, rErr
 	}
 	if err := validateColumnManifestSnapshot(manifest, records, *cfg, *cfg.ActiveManifest, catalog.meta.Name, "column vector graph status"); err != nil {
 		status.State = VectorIndexStateColumnGraphUnavailable
 		status.Reason = VectorIndexReasonColumnGraphCorrupt
 		status.RebuildNeeded = true
+		if openQuantized {
+			return status, nil, nil, 0, fmt.Errorf("%w: column_graph %q manifest validation failed: %v", ErrVectorIndexSearchUnavailable, def.Name, err)
+		}
 		stErr, rErr := columnGraphVectorIndexStatusError(status, err)
-		return stErr, nil, 0, rErr
+		return stErr, nil, nil, 0, rErr
 	}
 	baseChecksum, baseChecksumOK := uint64(0), false
 	if computed, err := columnVectorGraphBaseManifestChecksum(manifest, records, *cfg); err == nil {
@@ -890,38 +926,220 @@ func (c *Collection) columnGraphVectorIndexStatusAndOptionalPackAtSnapshot(name 
 		baseChecksumOK = true
 	}
 	stOut, rErr := columnGraphVectorIndexStatusForRecords(c.db.ColumnAssetRootDir(), catalog.meta.Name, cfg, def, records, baseChecksum, baseChecksumOK)
-	if rErr != nil || !openPack {
-		return stOut, nil, 0, rErr
+	if rErr != nil {
+		if openQuantized && !errors.Is(rErr, ErrVectorIndexSearchUnavailable) {
+			return stOut, nil, nil, 0, fmt.Errorf("%w: %v", ErrVectorIndexSearchUnavailable, rErr)
+		}
+		return stOut, nil, nil, 0, rErr
+	}
+	if !openPack && !openQuantized {
+		return stOut, nil, nil, 0, nil
 	}
 	if isOnlineVectorFailClosedReason(stOut.Reason) || (!stOut.Loaded && stOut.Reason != VectorIndexReasonColumnGraphUnsupportedVisibility) {
-		return stOut, nil, 0, nil
+		if openQuantized {
+			return stOut, nil, nil, 0, fmt.Errorf("%w: column_graph %q quantized base graph unavailable: state=%s reason=%s", ErrVectorIndexSearchUnavailable, def.Name, stOut.State, stOut.Reason)
+		}
+		return stOut, nil, nil, 0, nil
 	}
 	graphRec, ok := findColumnVectorGraphManifestRecord(records, def.Name)
 	if !ok {
-		return stOut, nil, 0, nil
+		if openQuantized {
+			return stOut, nil, nil, 0, fmt.Errorf("%w: column_graph %q missing graph manifest record", ErrVectorIndexSearchUnavailable, def.Name)
+		}
+		return stOut, nil, nil, 0, nil
 	}
 	graph, gErr := decodeColumnVectorGraphManifestRecord(graphRec.value)
 	if gErr != nil || !columnVectorGraphDefinitionParametersMatch(&graph, &def) {
-		return stOut, nil, 0, nil
+		if openQuantized {
+			return stOut, nil, nil, 0, fmt.Errorf("%w: column_graph %q graph manifest does not match vector index definition", ErrVectorIndexSearchUnavailable, def.Name)
+		}
+		return stOut, nil, nil, 0, nil
 	}
 	stateRec, sOK := findColumnVectorIndexStateRecord(records, def.Name)
 	if !sOK {
-		return stOut, nil, 0, nil
+		if openQuantized {
+			return stOut, nil, nil, 0, fmt.Errorf("%w: column_graph %q missing vector-index state record", ErrVectorIndexSearchUnavailable, def.Name)
+		}
+		return stOut, nil, nil, 0, nil
 	}
 	state, sErr := decodeColumnVectorIndexStateRecord(stateRec.value)
 	if sErr != nil {
-		return stOut, nil, 0, nil
+		if openQuantized {
+			return stOut, nil, nil, 0, fmt.Errorf("%w: column_graph %q vector-index state decode failed", ErrVectorIndexSearchUnavailable, def.Name)
+		}
+		return stOut, nil, nil, 0, nil
 	}
 	if state.BaseManifestGeneration != graph.BaseManifestGeneration ||
 		state.BaseManifestChecksum != graph.BaseManifestChecksum ||
 		state.BaseSchemaHash != graph.BaseSchemaHash {
-		return stOut, nil, 0, nil
+		if openQuantized {
+			return stOut, nil, nil, 0, fmt.Errorf("%w: column_graph %q vector-index state does not match graph manifest", ErrVectorIndexSearchUnavailable, def.Name)
+		}
+		return stOut, nil, nil, 0, nil
 	}
-	pack, _, pErr := c.openColumnHNSWSearchPackPreparedViewForReaderNoTimer(catalog.meta.Name, *cfg, def, graph, state)
-	if pErr != nil || pack == nil {
-		return stOut, nil, 0, nil
+	if openPack {
+		pack, _, pErr := c.openColumnHNSWSearchPackPreparedViewForReaderNoTimer(catalog.meta.Name, *cfg, def, graph, state)
+		if pErr != nil || pack == nil {
+			return stOut, nil, nil, 0, nil
+		}
+		if pack.Header.ExternalNormalizedVectors {
+			_ = pack.Close()
+			return stOut, nil, nil, 0, nil
+		}
+		return stOut, pack, nil, graph.BaseManifestGeneration, nil
 	}
-	return stOut, pack, graph.BaseManifestGeneration, nil
+
+	// Quantized online base view path.
+	if graph.BaseSchemaHash != cfg.SchemaHash || !columnVectorIndexStateDefinitionParametersMatch(&state, &def) || !columnVectorIndexStateMatchesGraph(state, graph) {
+		return stOut, nil, nil, 0, fmt.Errorf("%w: column_graph %q vector-index state does not match graph manifest", ErrVectorIndexSearchUnavailable, def.Name)
+	}
+	for _, asset := range state.Assets {
+		if !columnVectorIndexStateAssetRefMatchesManifestForDefinition(asset, state, *cfg, def) {
+			return stOut, nil, nil, 0, fmt.Errorf("%w: column_graph %q vector-index state asset ref mismatch", ErrVectorIndexSearchUnavailable, def.Name)
+		}
+	}
+	if err := validateColumnVectorIndexStateAssetsForStatus(c.db.ColumnAssetRootDir(), catalog.meta.Name, *cfg, def, state, graph); err != nil {
+		return stOut, nil, nil, 0, fmt.Errorf("%w: column_graph %q vector-index state assets invalid: %v", ErrVectorIndexSearchUnavailable, def.Name, err)
+	}
+	if err := validateColumnVectorGraphInvNormStateAssetIfPresent(c.db.ColumnAssetRootDir(), catalog.meta.Name, *cfg, def, graph, state); err != nil {
+		return stOut, nil, nil, 0, fmt.Errorf("%w: column_graph %q inverse-norm state asset invalid: %v", ErrVectorIndexSearchUnavailable, def.Name, err)
+	}
+	openedGen := graph.BaseManifestGeneration
+	if wantGen != 0 && openedGen != wantGen {
+		return stOut, nil, nil, openedGen, nil
+	}
+	activeGen := cfg.ActiveManifest.Generation
+	ns := cfg.AssetManager.Namespace
+	graphRefs, refErr := columnVectorGraphManifestAssetRefsForScan(graph, activeGen, ns)
+	if refErr != nil {
+		return stOut, nil, nil, openedGen, fmt.Errorf("%w: column_graph %q base graph asset refs invalid: %v", ErrVectorIndexSearchUnavailable, def.Name, refErr)
+	}
+	stateRefs, refErr := columnVectorIndexStateManifestAssetRefsForScan(state, activeGen, ns)
+	if refErr != nil {
+		return stOut, nil, nil, openedGen, fmt.Errorf("%w: column_graph %q base state asset refs invalid: %v", ErrVectorIndexSearchUnavailable, def.Name, refErr)
+	}
+	var baseRecords []columnManifestRecord
+	var partRefs []columnManifestAssetRefForScan
+	if vectorIndexUsesCosineNormalizedF32V1(def) {
+		baseRecords = filterColumnManifestPartRecordsUpToGeneration(records, state.BaseManifestGeneration)
+		partRefs, _, refErr = columnManifestAssetRefsFromRecordsForScan(baseRecords, state.BaseManifestGeneration, ns)
+		if refErr != nil {
+			return stOut, nil, nil, openedGen, fmt.Errorf("%w: column_graph %q base part asset refs invalid: %v", ErrVectorIndexSearchUnavailable, def.Name, refErr)
+		}
+	}
+	allRefs := make([]ColumnAssetRef, 0, len(graphRefs)+len(stateRefs)+len(partRefs))
+	allRefs = append(allRefs, graphRefs...)
+	allRefs = append(allRefs, stateRefs...)
+	for _, pr := range partRefs {
+		allRefs = append(allRefs, pr.Ref)
+	}
+	pin, pinErr := c.acquireColumnAssetLifecyclePinSetOwned(ColumnAssetLifecyclePinSetOptions{
+		Source: ColumnAssetLifecyclePinSourcePreparedQuery,
+		Owner:  "online_vector_base_quantized",
+		Refs:   allRefs,
+	})
+	if pinErr != nil {
+		return stOut, nil, nil, openedGen, fmt.Errorf("%w: column_graph %q base quantized lifecycle pin failed: %v", ErrVectorIndexSearchUnavailable, def.Name, pinErr)
+	}
+	closePinOnErr := true
+	defer func() {
+		if closePinOnErr {
+			_ = pin.Close()
+		}
+	}()
+
+	pack, packStatus, packOpenNanos, packErr := c.openColumnHNSWSearchPackPreparedViewForReader(catalog.meta.Name, *cfg, def, graph, state)
+	if packErr != nil || pack == nil || (packStatus != columnHNSWSearchPackPreparedStatusDirect && packStatus != columnHNSWSearchPackPreparedStatusHeap) {
+		if pack != nil {
+			_ = pack.Close()
+		}
+		return stOut, nil, nil, openedGen, fmt.Errorf("%w: column_graph %q quantized online search requires healthy hnsw_search_pack_v1 state", ErrVectorIndexSearchUnavailable, def.Name)
+	}
+	rowRefSource := &columnVectorGraphRowRefStateSource{rows: state.RowCount, pack: pack}
+	var typedVectorSource *columnVectorGraphTypedColumnVectorSource
+	if pack.Header.ExternalNormalizedVectors {
+		if !vectorIndexUsesCosineNormalizedF32V1(def) {
+			_ = pack.Close()
+			return stOut, nil, nil, openedGen, fmt.Errorf("%w: column_graph %q topology-only hnsw pack requires representation %q", ErrVectorIndexSearchUnavailable, def.Name, VectorIndexRepresentationCosineNormalizedF32V1)
+		}
+		if columnVectorGraphRowRefStatePresent(state) {
+			var rowRefErr error
+			rowRefSource, rowRefErr = c.openColumnVectorGraphRowRefStateSourceForReaderWithSourceAccess(catalog.meta.Name, *cfg, def, graph, state, baseRecords, pack, nil)
+			if rowRefErr != nil {
+				_ = pack.Close()
+				return stOut, nil, nil, openedGen, fmt.Errorf("%w: column_graph %q row-ref state unavailable: %v", ErrVectorIndexSearchUnavailable, def.Name, rowRefErr)
+			}
+		}
+		tmpReader := &columnVectorGraphPhysicalRowReader{
+			def:                      def,
+			graph:                    graph,
+			catalog:                  catalog,
+			rowRefSource:             rowRefSource,
+			allowOlderBaseGeneration: true,
+		}
+		var vecErr error
+		typedVectorSource, vecErr = c.newColumnVectorGraphTypedColumnVectorSource(catalog, *cfg, manifest, baseRecords, graph, tmpReader)
+		if vecErr != nil {
+			_ = rowRefSource.Close()
+			_ = pack.Close()
+			return stOut, nil, nil, openedGen, fmt.Errorf("%w: column_graph %q topology-only canonical vector source unavailable: %v", ErrVectorIndexSearchUnavailable, def.Name, vecErr)
+		}
+		if bindErr := pack.bindExternalNormalizedVectors(state, baseRecords, *cfg, typedVectorSource); bindErr != nil {
+			_ = typedVectorSource.Close()
+			_ = rowRefSource.Close()
+			_ = pack.Close()
+			return stOut, nil, nil, openedGen, fmt.Errorf("%w: column_graph %q bind topology-only hnsw pack vectors: %v", ErrVectorIndexSearchUnavailable, def.Name, bindErr)
+		}
+	}
+	if liveErr := pack.validateLive(); liveErr != nil {
+		if typedVectorSource != nil {
+			_ = typedVectorSource.Close()
+		}
+		_ = rowRefSource.Close()
+		_ = pack.Close()
+		return stOut, nil, nil, openedGen, fmt.Errorf("%w: column_graph %q quantized online search requires live hnsw_search_pack_v1 vectors: %v", ErrVectorIndexSearchUnavailable, def.Name, liveErr)
+	}
+	quantizedStatus := loadColumnVectorGraphQuantizedAssetsForReader(c.db.ColumnAssetRootDir(), catalog.meta.Name, *cfg, def, graph, state, true)
+	reader := &columnVectorGraphPhysicalRowReader{
+		def:                        def,
+		graph:                      graph,
+		catalog:                    catalog.copy(),
+		typedVectorSource:          typedVectorSource,
+		rowRefSource:               rowRefSource,
+		documentIDSource:           &columnVectorGraphDocumentIDStateSource{rows: state.RowCount, pack: pack},
+		adjacencyLayerSources:      &columnVectorGraphAdjacencyDirectSources{pack: pack, allLayers: true},
+		quantizedAssetStatus:       quantizedStatus,
+		useResourceQuantizedAssets: true,
+		hnswSearchPack:             pack,
+		hnswSearchPackStatus:       packStatus,
+		hnswSearchPackOpenNanos:    packOpenNanos,
+	}
+	routeStats := vectorIndexSearchRouteStatsForHNSWSearchPackRoute(pack.routeStats(packStatus, packOpenNanos))
+	closePinOnErr = false
+	view := &onlineBaseQuantizedView{
+		baseGraphGeneration: openedGen,
+		schemaGeneration:    def.SchemaGeneration,
+		reader:              reader,
+		lifecyclePin:        pin,
+		routeStats:          routeStats,
+	}
+	return stOut, nil, view, openedGen, nil
+}
+
+func filterColumnManifestPartRecordsUpToGeneration(records []columnManifestRecord, maxGeneration uint64) []columnManifestRecord {
+	if maxGeneration == 0 || len(records) == 0 {
+		return records
+	}
+	out := make([]columnManifestRecord, 0, len(records))
+	for _, rec := range records {
+		if bytes.HasPrefix(rec.key, columnManifestPartRecordPrefixBytes) {
+			if gen, _, err := decodeColumnManifestPartRecordKey(rec.key); err == nil && gen > maxGeneration {
+				continue
+			}
+		}
+		out = append(out, rec)
+	}
+	return out
 }
 
 // Both manifest formats share the original graph/TVIS and physical asset validator.
@@ -988,6 +1206,7 @@ func columnGraphVectorIndexStatusForRecordsWithAdmission(rootDir, collection str
 			status.State = VectorIndexStateColumnGraphRebuildNeeded
 			status.Reason = VectorIndexReasonColumnGraphUnsupportedVisibility
 			status.RebuildNeeded = true
+			status.BaseGraphGeneration = graph.BaseManifestGeneration
 			return status, nil
 		default:
 			status.State = VectorIndexStateColumnGraphRebuildNeeded
@@ -1006,6 +1225,7 @@ func columnGraphVectorIndexStatusForRecordsWithAdmission(rootDir, collection str
 		status.State = VectorIndexStateColumnGraphRebuildNeeded
 		status.Reason = VectorIndexReasonColumnGraphUnsupportedVisibility
 		status.RebuildNeeded = true
+		status.BaseGraphGeneration = graph.BaseManifestGeneration
 		return status, nil
 	default:
 		status.State = VectorIndexStateColumnGraphRebuildNeeded
@@ -1053,6 +1273,7 @@ func columnGraphVectorIndexStatusForRecordsWithAdmission(rootDir, collection str
 	bytesDisk := columnVectorGraphStorageBytesWithState(graph, *loadedState)
 	status.State = VectorIndexStateColumnGraphLoaded
 	status.Loaded = true
+	status.BaseGraphGeneration = graph.BaseManifestGeneration
 	status.Stats = VectorIndexStats{
 		Name:           def.Name,
 		Field:          def.Field,

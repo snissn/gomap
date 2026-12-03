@@ -12,20 +12,24 @@ import (
 // vector index. Status checks may inspect the persisted graph root and are
 // intended for operational paths, not search hot paths.
 type VectorIndexStatus struct {
-	Definition          VectorIndexDefinition
-	Name                string
-	Strategy            VectorIndexStrategy
-	State               VectorIndexState
-	Reason              VectorIndexReason
-	Loaded              bool
-	RootName            string
-	RootID              uint64
-	ExactFallbackReason string
-	Registered          bool
-	Stats               VectorIndexStats
-	RebuildNeeded       bool
-	Duration            time.Duration
-	ColumnGraphBuild    ColumnGraphBuildTiming
+	Definition            VectorIndexDefinition
+	Name                  string
+	Strategy              VectorIndexStrategy
+	State                 VectorIndexState
+	Reason                VectorIndexReason
+	Loaded                bool
+	RootName              string
+	RootID                uint64
+	ExactFallbackReason   string
+	Registered            bool
+	Stats                 VectorIndexStats
+	RebuildNeeded         bool
+	Duration              time.Duration
+	ColumnGraphBuild      ColumnGraphBuildTiming
+	OnlineDeltaActive     bool
+	OnlineDeltaVectors    int
+	OnlineDeltaTombstones int
+	BaseGraphGeneration   uint64
 }
 
 // ColumnGraphBuildTiming records completed named rebuild stages.
@@ -222,7 +226,12 @@ func (c *Collection) vectorIndexStatus(name string, inspectNativeRoot bool) (Vec
 		return VectorIndexStatus{}, ErrIndexNotFound
 	}
 	if def.Strategy == VectorIndexStrategyColumnGraph {
-		return c.columnGraphVectorIndexStatusAtSnapshot(def.Name, snap)
+		status, err := c.columnGraphVectorIndexStatusAtSnapshot(def.Name, snap)
+		if err != nil {
+			return status, err
+		}
+		c.populateOnlineDeltaVectorIndexStatus(def, catalog, snap, &status)
+		return status, nil
 	}
 
 	return VectorIndexStatus{}, fmt.Errorf("%w: unsupported vector strategy %q", backenddb.ErrNativeSemanticUnsupported, def.Strategy)

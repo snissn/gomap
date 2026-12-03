@@ -1,6 +1,7 @@
 package collections
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -223,6 +224,7 @@ func (m columnVectorGraphNativeSearchQueryMode) String() string {
 }
 
 type columnVectorGraphNativeSearchOptions struct {
+	Context  context.Context
 	TopK     int
 	EfSearch int
 	// CandidateLimit bounds distinct layer-0 scores in prepared HNSW search.
@@ -1503,6 +1505,11 @@ func columnVectorGraphNativeScratchCapOversized(capacity, target int) bool {
 // alias scratch-owned buffers and must be copied before the next SearchCosine
 // call with the same scratch.
 func (r *columnVectorGraphPhysicalRowReader) SearchCosine(query []float32, opts columnVectorGraphNativeSearchOptions, scratch *columnVectorGraphNativeSearchScratch) (results []columnVectorGraphNativeSearchResult, stats columnVectorGraphNativeSearchStats, err error) {
+	if opts.Context != nil {
+		if err := opts.Context.Err(); err != nil {
+			return nil, columnVectorGraphNativeSearchStats{}, err
+		}
+	}
 	if r == nil {
 		return nil, columnVectorGraphNativeSearchStats{}, errNilColumnVectorGraphPhysicalRowReader
 	}
@@ -1570,9 +1577,20 @@ func (r *columnVectorGraphPhysicalRowReader) SearchCosine(query []float32, opts 
 		}
 	}
 	if opts.HasAllowedOrdinals || len(opts.TombstonedOrdinals) > 0 || len(opts.TombstonedDocIDs) > 0 {
+		var tombstoneDocIDFn func(int) ([]byte, bool)
+		if len(opts.TombstonedDocIDs) > 0 {
+			switch {
+			case r.documentIDSource != nil:
+				tombstoneDocIDFn = r.documentIDForOrdinal
+			case r.hnswSearchPack != nil:
+				tombstoneDocIDFn = r.hnswSearchPack.documentIDForOrdinal
+			default:
+				return nil, stats, fmt.Errorf("%w: column_graph %q tombstone document-id filtering requires document-id state", ErrVectorIndexSearchUnavailable, r.def.Name)
+			}
+		}
 		scratch.tombstonedOrdinals = opts.TombstonedOrdinals
 		scratch.tombstonedDocIDs = opts.TombstonedDocIDs
-		scratch.tombstoneDocIDFn = nil
+		scratch.tombstoneDocIDFn = tombstoneDocIDFn
 		scratch.allowedOrdinals = opts.AllowedOrdinals
 		scratch.hasAllowedOrdinals = opts.HasAllowedOrdinals
 		defer func() {
@@ -1744,7 +1762,14 @@ func (r *columnVectorGraphPhysicalRowReader) SearchCosine(query []float32, opts 
 			return nil, stats, err
 		}
 	} else {
+		traversalSteps := 0
 		for {
+			if opts.Context != nil && traversalSteps&63 == 0 {
+				if err := opts.Context.Err(); err != nil {
+					return nil, stats, err
+				}
+			}
+			traversalSteps++
 			var candidate columnVectorGraphSearchCandidate
 			var ok bool
 			if debugCounters != nil {
@@ -1923,6 +1948,11 @@ func (r *columnVectorGraphPhysicalRowReader) SearchCosine(query []float32, opts 
 		return scratch.results, stats, nil
 	}
 	if queryMode == columnVectorGraphNativeSearchQueryModeQuantizedRerank {
+		if opts.Context != nil {
+			if err := opts.Context.Err(); err != nil {
+				return nil, stats, err
+			}
+		}
 		if err := r.exactRerankQuantizedCandidates(plan, singleBlockView, query, queryInvNorm, topK, quantizedRerankCandidateLimit, scratch, &stats); err != nil {
 			return nil, stats, err
 		}
