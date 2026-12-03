@@ -36,7 +36,7 @@ changes the storage format.
 
 All numbers below are SQL round-trip p50 through receipt of real rows. Two
 values give the two opposite-order repetitions; the raw evidence includes
-p95/p99. Wide ranges still generally lose to heap. Variability in the small
+p95/p99. Large ranges still generally lose to heap. Variability in the small
 read cells and shared-host tails makes a general tail or point claim unwarranted.
 
 | Fixture and request | Prior FDW | Batched FDW | Indexed PostgreSQL |

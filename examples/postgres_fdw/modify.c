@@ -87,7 +87,7 @@ static void begin(ModifyTableState *mt, ResultRelInfo *r, List *priv, int i, int
 	if (flags & EXEC_FLAG_EXPLAIN_ONLY)
 		return;
 	t_check_nested_writer(mt->ps.state);
-	t_store(r->ri_RelationDesc, true);
+	t_store(r->ri_RelationDesc, true, false);
 	enter_writer(mt->ps.state);
 	/* Avoid PostgreSQL's extra row and plan slot materialization for a
 	 * single-row INSERT. */
@@ -151,7 +151,7 @@ static void begin_insert(ModifyTableState *mt, ResultRelInfo *r)
 		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 						errmsg("TreeDB foreign partition routing is unsupported")));
 	t_check_nested_writer(mt->ps.state);
-	t_store(r->ri_RelationDesc, true);
+	t_store(r->ri_RelationDesc, true, false);
 	enter_writer(mt->ps.state);
 	/* PostgreSQL COPY materializes up to 1,000 tuples before it calls this
 	 * FDW's batch callback. Our byte cap cannot limit that upstream copy.
@@ -249,17 +249,17 @@ static TupleTableSlot *del(EState *e, ResultRelInfo *r, TupleTableSlot *s, Tuple
 	return s;
 }
 static void end(EState *e, ResultRelInfo *r) { leave_writer(e); }
-void t_register_writes(FdwRoutine *r)
+void t_register_writes(FdwRoutine *routine)
 {
-	r->AddForeignUpdateTargets = targets;
-	r->PlanForeignModify = plan;
-	r->BeginForeignModify = begin;
-	r->BeginForeignInsert = begin_insert;
-	r->ExecForeignInsert = ins;
-	r->ExecForeignBatchInsert = ins_batch;
-	r->GetForeignModifyBatchSize = insert_batch_size;
-	r->ExecForeignUpdate = upd;
-	r->ExecForeignDelete = del;
-	r->EndForeignModify = end;
-	r->EndForeignInsert = end;
+	routine->AddForeignUpdateTargets = targets;
+	routine->PlanForeignModify = plan;
+	routine->BeginForeignModify = begin;
+	routine->BeginForeignInsert = begin_insert;
+	routine->ExecForeignInsert = ins;
+	routine->ExecForeignBatchInsert = ins_batch;
+	routine->GetForeignModifyBatchSize = insert_batch_size;
+	routine->ExecForeignUpdate = upd;
+	routine->ExecForeignDelete = del;
+	routine->EndForeignModify = end;
+	routine->EndForeignInsert = end;
 }

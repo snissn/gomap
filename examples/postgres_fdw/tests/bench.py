@@ -121,8 +121,8 @@ def workload(cluster, a, table, case, trial, clients, state, rev_start):
                         params, ids = (k,), range(k, k + 1)
                         kind = "point-read"
                     elif case == "range":
-                        k = rng.randrange(a.rows - a.read_width + 1)
-                        params = k, k + a.read_width
+                        k = rng.randrange(a.rows - a.range_rows + 1)
+                        params = k, k + a.range_rows
                         ids = range(*params)
                         kind = "range-read"
                     elif case == "bucket":
@@ -130,11 +130,11 @@ def workload(cluster, a, table, case, trial, clients, state, rev_start):
                         params, ids = (k,), range(k, a.rows, a.buckets)
                         kind = "bucket-read"
                     else:
-                        width = a.batch_width if case == "batch-update" else 1
-                        k = rng.randrange(start, end - width + 1)
-                        params = (k, revision, k + width) if width > 1 else (k, revision)
-                        ids = range(k, k + width)
-                        kind = "sync-batch" if width > 1 else "sync-update"
+                        row_count = a.batch_rows if case == "batch-update" else 1
+                        k = rng.randrange(start, end - row_count + 1)
+                        params = (k, revision, k + row_count) if row_count > 1 else (k, revision)
+                        ids = range(k, k + row_count)
+                        kind = "sync-batch" if row_count > 1 else "sync-update"
                     t0 = time.perf_counter_ns()
                     if kind == "delete-reinsert":
                         receipts = (
@@ -193,8 +193,8 @@ def main():
     common_args(p)
     p.add_argument("--rows", type=int, default=16384)
     p.add_argument("--buckets", type=int, default=1024)
-    p.add_argument("--read-width", type=int, default=16)
-    p.add_argument("--batch-width", type=int, default=16)
+    p.add_argument("--range-rows", "--read-width", dest="range_rows", type=int, default=16)
+    p.add_argument("--batch-rows", "--batch-width", dest="batch_rows", type=int, default=16)
     p.add_argument("--seed-chunk", type=int, default=1024)
     p.add_argument("--warmup", type=int, default=32, help="untimed reads per session in each read cell")
     p.add_argument("--read-ops", type=int, default=1024)
@@ -208,10 +208,10 @@ def main():
     a = p.parse_args()
     clients_per_trial = [int(x) for x in a.clients.split(",")]
     cases = a.cases.split(",")
-    if (min(a.rows, a.buckets, a.read_width, a.batch_width, a.read_ops, a.write_ops,
+    if (min(a.rows, a.buckets, a.range_rows, a.batch_rows, a.read_ops, a.write_ops,
             a.trials, a.seed_chunk, a.mixed_ops, *clients_per_trial) < 1
-        or max(a.buckets, a.read_width, max(clients_per_trial) * a.batch_width) > a.rows
-        or a.batch_width < 2 or a.warmup < 0
+        or max(a.buckets, a.range_rows, max(clients_per_trial) * a.batch_rows) > a.rows
+        or a.batch_rows < 2 or a.warmup < 0
         or not set(cases).issubset(CASES) or len(set(cases)) != len(cases)
         or len(set(clients_per_trial)) != len(clients_per_trial)):
         p.error("invalid fixture dimensions, clients or cases")

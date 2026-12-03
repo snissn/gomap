@@ -8,14 +8,14 @@ from bench_compare import Binary, I64
 from support import Cluster, PGError, common_args, create_tables, fix_paths
 
 
-KINDS = (0, 1, 127, 128, 487, 488, 489, 500, 1024, 4096)
+KINDS = (0, 1, 127, 128, 487, 488, 489, 500, 1024, 1523, 1524, 1536, 4096)
 IDS = tuple(range(-263, 776))  # enough for several small native batches
 BIG_ID = 63
 
 
 def payload(k):
-    width = (1 << 20) if k == BIG_ID else KINDS[k % len(KINDS)]
-    return hashlib.shake_256(I64.pack(k)).digest(width)
+    payload_bytes = (1 << 20) if k == BIG_ID else KINDS[k % len(KINDS)]
+    return hashlib.shake_256(I64.pack(k)).digest(payload_bytes)
 
 
 def row(k, bucket=None, value=None):
@@ -227,6 +227,63 @@ def test(a):
                     evidence[name].get("TreeDB payload") != "not requested"
                 ), evidence[name]
             assert evidence["secondary descending"]["Node Type"] == "Foreign Scan"
+            # Covering secondary index-only scans: eligible vs ineligible + staged writes
+            def foreign_node(p):
+                while p["Node Type"] != "Foreign Scan":
+                    p = p["Plans"][0]
+                return p
+
+            sec_cover = foreign_node(plan("WHERE bucket=6 ORDER BY id", "id,bucket"))
+            assert sec_cover["TreeDB access"] == "secondary (bucket,id) B+tree index-only", sec_cover
+            assert sec_cover["TreeDB payload"] == "not requested", sec_cover
+            sec_count_scan = foreign_node(plan("WHERE bucket=6", "count(*)"))
+            assert sec_count_scan["TreeDB access"] == "secondary (bucket,id) B+tree index-only", sec_count_scan
+            assert sec_count_scan["TreeDB payload"] == "not requested", sec_count_scan
+            expected_b6 = [(str(k).encode(), b"6") for k in IDS if k % 19 == 6]
+            assert q("SELECT id,bucket FROM foreign_t WHERE bucket=6 ORDER BY id")[2] == expected_b6
+            assert int(db.scalar("SELECT count(*) FROM foreign_t WHERE bucket=6")) == len(expected_b6)
+            # Ineligible secondary scans must NOT use index-only shortcut
+            sec_whole = foreign_node(plan("WHERE bucket=6 ORDER BY id", "foreign_t"))
+            assert sec_whole["TreeDB access"] == "secondary (bucket,id) B+tree range + primary fetch", sec_whole
+            assert sec_whole.get("TreeDB payload") != "not requested", sec_whole
+            sec_qual = foreign_node(plan("WHERE bucket=6 AND octet_length(payload)>0 ORDER BY id", "id"))
+            assert sec_qual["TreeDB access"] == "secondary (bucket,id) B+tree range + primary fetch", sec_qual
+            assert sec_qual.get("TreeDB payload") != "not requested", sec_qual
+            sec_for_upd = json.loads(
+                db.scalar(
+                    "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, FORMAT JSON) "
+                    "SELECT id,bucket FROM foreign_t WHERE bucket=6 FOR UPDATE"
+                )
+            )[0]["Plan"]
+            while sec_for_upd["Node Type"] != "Foreign Scan":
+                sec_for_upd = sec_for_upd["Plans"][0]
+            assert sec_for_upd["TreeDB access"] == "secondary (bucket,id) B+tree range + primary fetch", sec_for_upd
+            # DML target + RETURNING on secondary scan must NOT omit payload
+            q("BEGIN")
+            dml_plan = json.loads(
+                db.scalar(
+                    "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, FORMAT JSON) "
+                    "UPDATE foreign_t SET bucket=6 WHERE bucket=6 RETURNING id"
+                )
+            )[0]["Plan"]
+            dml_scan = dml_plan["Plans"][0]
+            assert dml_scan["TreeDB access"] == "secondary (bucket,id) B+tree range + primary fetch", dml_plan
+            # Staged uncommitted UPDATE changing bucket + DELETE reflected in covering secondary scan
+            moved_out = expected_b6[0][0].decode()
+            deleted_id = expected_b6[1][0].decode()
+            moved_in = str(next(k for k in IDS if k % 19 == 7))
+            q(f"UPDATE foreign_t SET bucket=106 WHERE id={moved_out}")
+            q(f"DELETE FROM foreign_t WHERE id={deleted_id}")
+            q(f"UPDATE foreign_t SET bucket=6 WHERE id={moved_in}")
+            staged_expected = sorted(
+                [(str(k).encode(), b"6") for k in IDS if (k % 19 == 6 and str(k) not in (moved_out, deleted_id)) or str(k) == moved_in],
+                key=lambda pair: int(pair[0]),
+            )
+            assert q("SELECT id,bucket FROM foreign_t WHERE bucket=6 ORDER BY id")[2] == staged_expected
+            assert int(db.scalar("SELECT count(*) FROM foreign_t WHERE bucket=6")) == len(staged_expected)
+            q("ROLLBACK")
+            assert q("SELECT id,bucket FROM foreign_t WHERE bucket=6 ORDER BY id")[2] == expected_b6
+            evidence["secondary index-only"] = sec_cover
             assert evidence["secondary mixed order"]["Node Type"] in (
                 "Sort",
                 "Incremental Sort",
@@ -284,7 +341,7 @@ def test(a):
 
         (a.output / "plans.json").write_text(json.dumps(evidence, indent=2) + "\n")
         print(
-            "PASS: mixed-width batch range and secondary; point, LIMIT, rescan, cursors; "
+            "PASS: mixed-payload-size batch range and secondary; point, LIMIT, rescan, cursors; "
             "COPY and INSERT commit/rollback, trigger fallback and whole-statement abort."
         )
 

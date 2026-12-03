@@ -8,16 +8,18 @@ import (
 	"fmt"
 )
 
-// Outer leaves use pager pages. Keep every SQL value's physical fragments
-// below TreeDB's inline threshold too: a PostgreSQL backend handoff cannot
-// share an active large-value append segment with the next process.
+// Outer leaves use 4 KiB pager pages. Keep every SQL value's physical
+// fragments below inlinePointerThreshold (1600 B) and <= 1536 B so at least
+// two max-sized entries fit on every 4 KiB leaf page (preventing ErrNodeFull)
+// while never opening a value-log append segment on backend handoffs.
 const (
-	inlineValue      = 500
-	headerLen        = 13 // format version, ordered bucket, big-endian payload length
-	firstBytes       = inlineValue - headerLen
-	maxPayload       = 1 << 20 // explicitly bounded experimental SQL row format
-	version     byte = 1
-	overflow    byte = 3
+	inlineValue                 = 1536
+	inlinePointerThreshold      = 1600
+	headerLen                   = 13 // format version, ordered bucket, big-endian payload length
+	firstBytes                  = inlineValue - headerLen
+	maxPayload                  = 1 << 20 // explicitly bounded experimental SQL row format
+	version                byte = 1
+	overflow               byte = 3
 )
 
 type nativeKV interface {
@@ -37,13 +39,14 @@ func chunkCount(n int) int {
 	}
 	return (n - firstBytes + inlineValue - 1) / inlineValue
 }
-func chunkKey(id int64, idx int) []byte {
-	var encoded [13]byte
-	encoded[0] = overflow
-	binary.BigEndian.PutUint64(encoded[1:9], uint64(id)^(1<<63))
-	binary.BigEndian.PutUint32(encoded[9:], uint32(idx))
-	return encoded[:]
+
+func fillChunkKey(dst *[13]byte, id int64, idx int) []byte {
+	dst[0] = overflow
+	binary.BigEndian.PutUint64(dst[1:9], uint64(id)^(1<<63))
+	binary.BigEndian.PutUint32(dst[9:], uint32(idx))
+	return dst[:]
 }
+
 func parseRow(v []byte) (rowShape, error) {
 	if len(v) < headerLen || v[0] != version {
 		return rowShape{}, errors.New("invalid native FDW row header/version")
@@ -54,9 +57,11 @@ func parseRow(v []byte) (rowShape, error) {
 	}
 	return rowShape{num(v[1:9]), int(n), v[13:]}, nil
 }
+
 func writeData(kv nativeKV, id, bucket int64, payload []byte, oldN int) error {
 	var scratch [inlineValue]byte
-	return writeDataBuffered(kv, key(primary, id), id, bucket, payload, oldN, scratch[:])
+	var pk [9]byte
+	return writeDataBuffered(kv, fillPrimaryKey(&pk, id), id, bucket, payload, oldN, scratch[:])
 }
 
 func inlineRow(scratch []byte, bucket int64, payload []byte) []byte {
@@ -70,31 +75,33 @@ func inlineRow(scratch []byte, bucket int64, payload []byte) []byte {
 }
 
 // kv.Set owns a copy of key and value before returning (including any C
-// payload slice), so reusing the caller's header buffer is safe across writes.
-func writeDataBuffered(kv nativeKV, primaryKey []byte, id, bucket int64, payload []byte, oldN int, scratch []byte) error {
+// payload slice), so reusing the caller's header and key buffers is safe across writes.
+func writeDataBuffered(kv nativeKV, pk []byte, id, bucket int64, payload []byte, oldN int, scratch []byte) error {
 	if len(payload) > maxPayload {
 		return fmt.Errorf("TreeDB FDW payload exceeds %d bytes", maxPayload)
 	}
 	h := inlineRow(scratch, bucket, payload)
 	first := len(h) - headerLen
-	if e := kv.Set(primaryKey, h); e != nil {
+	if e := kv.Set(pk, h); e != nil {
 		return e
 	}
 	for i, start := 0, first; start < len(payload); i, start = i+1, start+inlineValue {
-		if e := kv.Set(chunkKey(id, i), payload[start:min(len(payload), start+inlineValue)]); e != nil {
+		if e := kv.Set(fillChunkKey(&fragmentKey, id, i), payload[start:min(len(payload), start+inlineValue)]); e != nil {
 			return e
 		}
 	}
 	return removeChunks(kv, id, chunkCount(len(payload)), chunkCount(oldN))
 }
+
 func removeChunks(kv nativeKV, id int64, start, end int) error {
 	for i := start; i < end; i++ {
-		if e := kv.Delete(chunkKey(id, i)); e != nil {
+		if e := kv.Delete(fillChunkKey(&fragmentKey, id, i)); e != nil {
 			return e
 		}
 	}
 	return nil
 }
+
 func readData(kv nativeKV, id int64, r rowShape) ([]byte, error) {
 	if r.n == len(r.first) {
 		return r.first, nil
@@ -102,7 +109,7 @@ func readData(kv nativeKV, id int64, r rowShape) ([]byte, error) {
 	out := make([]byte, r.n)
 	copy(out, r.first)
 	for i, start := 0, len(r.first); start < r.n; i, start = i+1, start+inlineValue {
-		b, e := kv.Get(chunkKey(id, i))
+		b, e := kv.Get(fillChunkKey(&fragmentKey, id, i))
 		if e != nil {
 			return nil, e
 		}

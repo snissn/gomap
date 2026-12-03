@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/bits"
 	"time"
 	"unsafe"
 
@@ -21,8 +22,9 @@ import (
 )
 
 const (
-	primary   = 1
-	secondary = 2
+	primary      = 1
+	secondary    = 2
+	scanPoolSize = 16
 )
 
 // Both the native store and an active writer implement the append/iterator
@@ -32,15 +34,23 @@ type reader interface {
 	Iterator(start, end []byte) (td.Iterator, error)
 	ReverseIterator(start, end []byte) (td.Iterator, error)
 }
+
 type scan struct {
-	it      td.Iterator
-	src     reader
-	kind    int
-	failure error // report a prefetch failure when the executor asks for that row
+	it       td.Iterator
+	src      reader
+	kind     int
+	failure  error // report a prefetch failure when the executor asks for that row
+	handle   uint64
+	inUse    bool
+	pooled   bool
+	slot     int
+	startBuf [17]byte
+	endBuf   [17]byte
 }
 
 var headScratch [inlineValue]byte
 var pointKey [9]byte // no scan retains this backend-local synchronous point key
+var secondaryKeyScratch [17]byte
 var fragmentKey [13]byte
 var writeScratch [inlineValue]byte
 
@@ -53,16 +63,29 @@ var lastWriteRead struct {
 	size   int
 }
 
+func fillPrimaryKey(dst *[9]byte, id int64) []byte {
+	dst[0] = primary
+	binary.BigEndian.PutUint64(dst[1:], uint64(id)^(1<<63))
+	return dst[:]
+}
+
 func primaryKey(id int64) []byte {
-	pointKey[0] = primary
-	binary.BigEndian.PutUint64(pointKey[1:], uint64(id)^(1<<63))
-	return pointKey[:]
+	return fillPrimaryKey(&pointKey, id)
+}
+
+func secondaryKey(bucket, id int64) []byte {
+	secondaryKeyScratch[0] = secondary
+	binary.BigEndian.PutUint64(secondaryKeyScratch[1:9], uint64(bucket)^(1<<63))
+	binary.BigEndian.PutUint64(secondaryKeyScratch[9:], uint64(id)^(1<<63))
+	return secondaryKeyScratch[:]
 }
 
 var db *td.DB
 var tx *td.ConditionalTxn
 var txStore td.ConditionalTxn
-var scans = map[uint64]*scan{}
+var scanSlots [scanPoolSize]scan
+var scanPoolMask uint16
+var extraScans map[uint64]*scan
 var seq uint64
 
 func errstr(e error) *C.char {
@@ -71,6 +94,7 @@ func errstr(e error) *C.char {
 	}
 	return C.CString(e.Error())
 }
+
 func key(k byte, nums ...int64) []byte {
 	x := make([]byte, 1+8*len(nums))
 	x[0] = k
@@ -79,14 +103,80 @@ func key(k byte, nums ...int64) []byte {
 	}
 	return x
 }
+
 func num(b []byte) int64 { return int64(binary.BigEndian.Uint64(b) ^ (1 << 63)) }
+
+func allocScan() *scan {
+	if scanPoolMask != ^uint16(0) {
+		idx := bits.TrailingZeros16(^scanPoolMask)
+		scanPoolMask |= 1 << uint(idx)
+		s := &scanSlots[idx]
+		*s = scan{inUse: true, pooled: true, slot: idx}
+		return s
+	}
+	return &scan{inUse: true}
+}
+
+func releaseScan(s *scan) {
+	if s == nil || !s.inUse {
+		return
+	}
+	h := s.handle
+	pooled := s.pooled
+	slot := s.slot
+	s.it = nil
+	s.src = nil
+	s.failure = nil
+	s.handle = 0
+	s.inUse = false
+	if pooled {
+		scanPoolMask &^= 1 << uint(slot)
+	} else if extraScans != nil {
+		delete(extraScans, h)
+	}
+}
+
+func assignScanHandle(s *scan) uint64 {
+	seq++
+	if seq == 0 {
+		seq = 1
+	}
+	var h uint64
+	if s.pooled {
+		h = (seq << 5) | uint64(s.slot+1)
+	} else {
+		h = seq << 5
+		if extraScans == nil {
+			extraScans = map[uint64]*scan{}
+		}
+		extraScans[h] = s
+	}
+	s.handle = h
+	return h
+}
+
+func lookupScan(handle uint64) *scan {
+	slot := handle & 31
+	if slot >= 1 && slot <= scanPoolSize {
+		s := &scanSlots[slot-1]
+		if s.inUse && s.handle == handle {
+			return s
+		}
+		return nil
+	}
+	if extraScans == nil {
+		return nil
+	}
+	return extraScans[handle]
+}
 
 var dbPath string
 var openNS, beginNS, bodyNS, endNS, closeNS int64
 var started time.Time
+var timingActive bool
 
 //export fdw_open
-func fdw_open(path *C.char, write C.int, locked *C.int) *C.char {
+func fdw_open(path *C.char, write C.int, trace C.int, locked *C.int) *C.char {
 	*locked = 0
 	dir := dbPath
 	if path != nil {
@@ -96,19 +186,27 @@ func fdw_open(path *C.char, write C.int, locked *C.int) *C.char {
 		return errstr(errors.New("unexpected active TreeDB handle"))
 	}
 	openNS, beginNS, bodyNS, endNS, closeNS = 0, 0, 0, 0, 0
+	timingActive = trace != 0
 	lastWriteRead.valid = false
 	var e error
 	if db == nil {
 		o := td.OptionsFor(td.ProfileCommandWALDurable, dir)
 		o.MemtableMode = "cow_btree"
-		// A backend handoff repeatedly opens and closes a writable store. Keeping
-		// index leaves in the pager avoids creating a new value-log leaf segment
-		// at each checkpoint and exhausting the COW snapshot resource budget.
-		// This is a layout choice, not a weaker acknowledgement or WAL policy.
+		// A single PostgreSQL backend owns this store exclusively; one shard
+		// avoids multi-shard cursor and merging-heap overhead on every scan.
+		o.MemtableShards = 1
+		// Keep index leaves in pager pages and all FDW row chunks inline so
+		// backend handoffs never exhaust TreeDB's COW snapshot resource budget.
 		o.IndexOuterLeavesInValueLog = false
-		t := time.Now()
+		o.ValueLog.PointerThreshold = inlinePointerThreshold
+		var t time.Time
+		if timingActive {
+			t = time.Now()
+		}
 		db, e = td.Open(o)
-		openNS = time.Since(t).Nanoseconds()
+		if timingActive {
+			openNS = time.Since(t).Nanoseconds()
+		}
 		if e != nil {
 			db = nil
 			if errors.Is(e, td.ErrLocked) {
@@ -118,9 +216,11 @@ func fdw_open(path *C.char, write C.int, locked *C.int) *C.char {
 		}
 		dbPath = dir
 	}
-	started = time.Now()
+	if timingActive {
+		started = time.Now()
+	}
 	if write != 0 {
-		e = beginWrite()
+		e = beginWrite(timingActive)
 		if e != nil {
 			_ = db.Close()
 			db = nil
@@ -130,16 +230,21 @@ func fdw_open(path *C.char, write C.int, locked *C.int) *C.char {
 	return errstr(e)
 }
 
-func beginWrite() error {
+func beginWrite(trace bool) error {
 	if tx != nil {
 		return nil
 	}
 	if db == nil {
 		return errors.New("no active TreeDB store")
 	}
-	t := time.Now()
+	var t time.Time
+	if trace {
+		t = time.Now()
+	}
 	e := db.InitConditionalTxnWithSnapshot(&txStore)
-	beginNS = time.Since(t).Nanoseconds()
+	if trace {
+		beginNS = time.Since(t).Nanoseconds()
+	}
 	if e == nil {
 		tx = &txStore
 	} else {
@@ -149,7 +254,7 @@ func beginWrite() error {
 }
 
 //export fdw_begin_write
-func fdw_begin_write() *C.char { return errstr(beginWrite()) }
+func fdw_begin_write(trace C.int) *C.char { return errstr(beginWrite(trace != 0)) }
 
 func activeReader(committed bool) reader {
 	if !committed && tx != nil {
@@ -159,18 +264,33 @@ func activeReader(committed bool) reader {
 }
 
 //export fdw_end
-func fdw_end(commit, retain C.int) *C.char {
+func fdw_end(commit, retain, trace C.int) *C.char {
 	lastWriteRead.valid = false
-	for i := range scans {
+	for scanPoolMask != 0 {
+		idx := bits.TrailingZeros16(scanPoolMask)
+		s := &scanSlots[idx]
+		if s.it != nil {
+			_ = s.it.Close()
+		}
+		releaseScan(s)
+	}
+	for i := range extraScans {
 		stop(i)
 	}
 	if db == nil {
+		timingActive = false
 		return nil
 	}
+	measure := trace != 0
 	var e error
-	bodyNS = time.Since(started).Nanoseconds()
+	if measure && timingActive {
+		bodyNS = time.Since(started).Nanoseconds()
+	}
 	if tx != nil {
-		t := time.Now()
+		var t time.Time
+		if measure {
+			t = time.Now()
+		}
 		if commit != 0 {
 			e = tx.CommitSync()
 			if e != nil {
@@ -179,7 +299,9 @@ func fdw_end(commit, retain C.int) *C.char {
 		} else {
 			e = tx.Close()
 		}
-		endNS = time.Since(t).Nanoseconds()
+		if measure {
+			endNS = time.Since(t).Nanoseconds()
+		}
 		tx = nil
 		// Closed native transaction storage can retain its DB pointer; do
 		// not pin a former store and all its caches in a backend that changes
@@ -187,25 +309,31 @@ func fdw_end(commit, retain C.int) *C.char {
 		txStore = td.ConditionalTxn{}
 	}
 	if retain == 0 || e != nil {
-		t := time.Now()
+		var t time.Time
+		if measure {
+			t = time.Now()
+		}
 		ce := db.Close()
-		closeNS = time.Since(t).Nanoseconds()
+		if measure {
+			closeNS = time.Since(t).Nanoseconds()
+		}
 		if e == nil {
 			e = ce
 		}
 		db = nil
 		dbPath = ""
 	}
+	timingActive = false
 	return errstr(e)
 }
 
 //export fdw_timing
-func fdw_timing(o, b, body, end, close *C.int64_t) {
-	*o = C.int64_t(openNS)
-	*b = C.int64_t(beginNS)
-	*body = C.int64_t(bodyNS)
-	*end = C.int64_t(endNS)
-	*close = C.int64_t(closeNS)
+func fdw_timing(openNSOut, beginNSOut, bodyNSOut, endNSOut, closeNSOut *C.int64_t) {
+	*openNSOut = C.int64_t(openNS)
+	*beginNSOut = C.int64_t(beginNS)
+	*bodyNSOut = C.int64_t(bodyNS)
+	*endNSOut = C.int64_t(endNS)
+	*closeNSOut = C.int64_t(closeNS)
 }
 
 //export fdw_mutate
@@ -243,7 +371,7 @@ func fdw_mutate(op C.int, id, bucket C.int64_t, p unsafe.Pointer, n C.int, dup *
 		}
 	}
 	if op == 3 || (op == 2 && prior.bucket != int64(bucket)) {
-		if e = tx.Delete(key(secondary, prior.bucket, int64(id))); e != nil {
+		if e = tx.Delete(secondaryKey(prior.bucket, int64(id))); e != nil {
 			return errstr(e)
 		}
 	}
@@ -257,20 +385,20 @@ func fdw_mutate(op C.int, id, bucket C.int64_t, p unsafe.Pointer, n C.int, dup *
 		return errstr(e)
 	}
 	if prior.bucket != int64(bucket) {
-		e = tx.Set(key(secondary, int64(bucket), int64(id)), []byte{1})
+		e = tx.Set(secondaryKey(int64(bucket), int64(id)), secondaryValue[:])
 	}
 	return errstr(e)
 }
 
 func stop(i uint64) {
-	s := scans[i]
+	s := lookupScan(i)
 	if s == nil {
 		return
 	}
 	if s.it != nil {
 		_ = s.it.Close()
 	}
-	delete(scans, i)
+	releaseScan(s)
 }
 
 //export fdw_scan_close
@@ -283,23 +411,38 @@ func fdw_scan_open(kind, reverse, committed C.int, lo, hi C.int64_t, secondaryID
 	if db == nil {
 		return errstr(errors.New("no active TreeDB store"))
 	}
+	if lo <= hi && secondaryID != 0 && (kind != secondary || lo != hi || idLo > idHi) {
+		return errstr(errors.New("invalid TreeDB composite secondary bounds"))
+	}
 	src := activeReader(committed != 0)
-	s := &scan{kind: int(kind), src: src}
+	s := allocScan()
+	s.kind = int(kind)
+	s.src = src
 	if lo <= hi {
-		end := []byte{byte(kind) + 1}
+		var start, end []byte
+		s.startBuf[0] = byte(kind)
+		binary.BigEndian.PutUint64(s.startBuf[1:9], uint64(lo)^(1<<63))
+		start = s.startBuf[:9]
+
 		if hi < math.MaxInt64 {
-			end = key(byte(kind), int64(hi)+1)
+			s.endBuf[0] = byte(kind)
+			binary.BigEndian.PutUint64(s.endBuf[1:9], uint64(int64(hi)+1)^(1<<63))
+			end = s.endBuf[:9]
+		} else {
+			s.endBuf[0] = byte(kind) + 1
+			end = s.endBuf[:1]
 		}
-		start := key(byte(kind), int64(lo))
+
 		if secondaryID != 0 {
-			if kind != secondary || lo != hi || idLo > idHi {
-				return errstr(errors.New("invalid TreeDB composite secondary bounds"))
-			}
 			// Restrict the lexicographic interval only for one known bucket.
 			// INT64_MAX uses the next bucket (or namespace) as exclusive end.
-			start = key(secondary, int64(lo), int64(idLo))
+			binary.BigEndian.PutUint64(s.startBuf[9:17], uint64(idLo)^(1<<63))
+			start = s.startBuf[:17]
 			if idHi < math.MaxInt64 {
-				end = key(secondary, int64(lo), int64(idHi)+1)
+				s.endBuf[0] = secondary
+				binary.BigEndian.PutUint64(s.endBuf[1:9], uint64(lo)^(1<<63))
+				binary.BigEndian.PutUint64(s.endBuf[9:17], uint64(int64(idHi)+1)^(1<<63))
+				end = s.endBuf[:17]
 			}
 		}
 		var it td.Iterator
@@ -310,16 +453,12 @@ func fdw_scan_open(kind, reverse, committed C.int, lo, hi C.int64_t, secondaryID
 			it, e = src.Iterator(start, end)
 		}
 		if e != nil {
+			releaseScan(s)
 			return errstr(e)
 		}
 		s.it = it
 	}
-	seq++
-	if seq == 0 {
-		seq++
-	}
-	scans[seq] = s
-	*out = C.uint64_t(seq)
+	*out = C.uint64_t(assignScanHandle(s))
 	return nil
 }
 
@@ -347,6 +486,9 @@ func copyOut(src reader, rid int64, r rowShape, p unsafe.Pointer, cap C.size_t, 
 		}
 		if e != nil {
 			return e
+		}
+		if need > 0 && &got[0] != &dst[start] {
+			copy(dst[start:start+need], got)
 		}
 	}
 	return nil
@@ -380,4 +522,20 @@ func fdw_point(want C.int64_t, committed C.int, present *C.int, bucket *C.int64_
 		lastWriteRead.id, lastWriteRead.bucket, lastWriteRead.size = int64(want), r.bucket, r.n
 	}
 	return nil
+}
+
+// fdw_noop is an explicit boundary-control entry point used to measure the
+// pure cgo + datum copy floor without touching any TreeDB store.
+//
+//export fdw_noop
+func fdw_noop(id C.int64_t, p unsafe.Pointer, n C.size_t) {
+	if n == 0 || p == nil {
+		return
+	}
+	dst := unsafe.Slice((*byte)(p), int(n))
+	if len(dst) >= 8 {
+		binary.BigEndian.PutUint64(dst[:8], uint64(id))
+	} else {
+		dst[0] = byte(id)
+	}
 }

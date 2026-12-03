@@ -362,6 +362,84 @@ def run(args):
             db.pq.PQsetErrorVerbosity(db.raw, 2)
             fails("SELECT * FROM foreign_t WHERE id=42", "55P03")
             assert dedicated.scalar("SELECT bucket FROM dedicated WHERE id=42") == b"20"
+            # Session-mode read-only cgo elision safety checks:
+            # 1) Standalone autocommit point & range SELECTs (elided fast path)
+            assert dedicated.scalar("SELECT bucket FROM dedicated WHERE id=42") == b"20"
+            assert dedicated.query(
+                "SELECT id, bucket FROM dedicated WHERE id>=1 AND id<=3 ORDER BY id"
+            )[2] == [(b"1", b"5"), (b"2", b"5"), (b"3", b"9")]
+            # 2) Mid-scan error on standalone autocommit range scan must clean up native cursor
+            try:
+                dedicated.query("SELECT 1 / (id - 2) FROM dedicated WHERE id>=1 AND id<=3")
+            except PGError as err:
+                assert "division by zero" in str(err).lower(), str(err)
+            else:
+                raise AssertionError("expected division by zero during standalone range scan")
+            assert dedicated.scalar("SELECT bucket FROM dedicated WHERE id=42") == b"20"
+            # 3) Explicit transaction block (IsTransactionBlock) + staged read-your-own-writes
+            dedicated.query("BEGIN")
+            assert dedicated.scalar("SELECT bucket FROM dedicated WHERE id=42") == b"20"
+            dedicated.query("UPDATE dedicated SET bucket=25 WHERE id=42")
+            assert dedicated.scalar("SELECT bucket FROM dedicated WHERE id=42") == b"25"
+            assert dedicated.query("SELECT id FROM dedicated WHERE bucket=25")[2] == [(b"42",)]
+            # 4) SAVEPOINT inside dedicated session transaction must still reject
+            dedicated.query("SAVEPOINT sp_sess")
+            try:
+                dedicated.query("SELECT bucket FROM dedicated WHERE id=42")
+            except PGError as err:
+                assert "subtransaction" in str(err).lower(), str(err)
+            else:
+                raise AssertionError("dedicated session allowed read inside SAVEPOINT")
+            dedicated.query("ROLLBACK TO sp_sess")
+            dedicated.query("RELEASE sp_sess")
+            # 5) Open DECLARE CURSOR and WITH HOLD cursor in dedicated session
+            dedicated.query("DECLARE sess_cur CURSOR FOR SELECT bucket FROM dedicated WHERE id=42")
+            assert dedicated.query("FETCH ALL FROM sess_cur")[2] == [(b"25",)]
+            dedicated.query("CLOSE sess_cur")
+            dedicated.query("ROLLBACK")
+            assert dedicated.scalar("SELECT bucket FROM dedicated WHERE id=42") == b"20"
+            dedicated.query("BEGIN")
+            dedicated.query("DECLARE sess_hold CURSOR WITH HOLD FOR SELECT bucket FROM dedicated WHERE id=42")
+            dedicated.query("UPDATE dedicated SET bucket=26 WHERE id=42")
+            dedicated.query("COMMIT")
+            assert dedicated.query("FETCH ALL FROM sess_hold")[2] == [(b"20",)]
+            dedicated.query("CLOSE sess_hold")
+            assert dedicated.scalar("SELECT bucket FROM dedicated WHERE id=42") == b"26"
+            # 6) Modifying CTE in dedicated session
+            assert dedicated.query(
+                "WITH u AS (UPDATE dedicated SET bucket=20 WHERE id=42 RETURNING id, bucket) SELECT * FROM u"
+            )[2] == [(b"42", b"20")]
+            assert dedicated.scalar("SELECT bucket FROM dedicated WHERE id=42") == b"20"
+            # 7) Trigger on dedicated session table
+            dedicated.query(
+                "CREATE FUNCTION sess_trig_fn() RETURNS trigger LANGUAGE plpgsql AS $$ "
+                "BEGIN NEW.bucket := NEW.bucket + 1; RETURN NEW; END $$"
+            )
+            dedicated.query(
+                "CREATE TRIGGER sess_trig BEFORE UPDATE ON dedicated FOR EACH ROW EXECUTE FUNCTION sess_trig_fn()"
+            )
+            dedicated.query("BEGIN")
+            dedicated.query("UPDATE dedicated SET bucket=30 WHERE id=42")
+            assert dedicated.scalar("SELECT bucket FROM dedicated WHERE id=42") == b"31"
+            dedicated.query("ROLLBACK")
+            dedicated.query("DROP TRIGGER sess_trig ON dedicated")
+            dedicated.query("DROP FUNCTION sess_trig_fn()")
+            assert dedicated.scalar("SELECT bucket FROM dedicated WHERE id=42") == b"20"
+            # 8) Opt-in no-op FFI probe sanity + bounds enforcement
+            assert dedicated.scalar("SELECT octet_length(treedb_fdw_ffi_probe(42, 128))") == b"128"
+            assert dedicated.scalar("SELECT octet_length(treedb_fdw_ffi_probe(0, 0))") == b"0"
+            try:
+                dedicated.query("SELECT treedb_fdw_ffi_probe(1, -1)")
+            except PGError as err:
+                assert "payload_bytes" in str(err).lower(), str(err)
+            else:
+                raise AssertionError("ffi_probe accepted negative payload_bytes")
+            try:
+                dedicated.query("SELECT treedb_fdw_ffi_probe(1, 1048577)")
+            except PGError as err:
+                assert "payload_bytes" in str(err).lower(), str(err)
+            else:
+                raise AssertionError("ffi_probe accepted oversized payload_bytes")
         # Wait only for backend exit; libpq close is asynchronous relative to postmaster.
         for _ in range(100):
             try:

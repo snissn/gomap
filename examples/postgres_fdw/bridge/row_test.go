@@ -18,7 +18,7 @@ func TestNativeOverflowLayout(t *testing.T) {
 	m := memoryTable{}
 	id := int64(-7)
 	old := 0
-	for _, n := range []int{0, 1, firstBytes, firstBytes + 1, 987, 988, 4096, 1024, 48, 0} {
+	for _, n := range []int{0, 1, 487, 488, 987, 988, firstBytes - 1, firstBytes, firstBytes + 1, inlineValue, firstBytes + inlineValue, firstBytes + inlineValue + 1, 4096, 1024, 48, 0} {
 		want := bytes.Repeat([]byte{byte(n), 0, 127, 255}, (n+3)/4)[:n]
 		if e := writeData(m, id, -3, want, old); e != nil {
 			t.Fatal(e)

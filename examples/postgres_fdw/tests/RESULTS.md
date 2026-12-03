@@ -62,7 +62,7 @@ cell passed full readback.
 | Synced 16-row batch ACK | 0.412 / 2.357 / 4.336 ms | 21.658 / 71.890 / 136.185 ms |
 
 A second replay exercised 300 distinct rows and 420 individually synced
-updates per width and engine. It alternated two PostgreSQL connections,
+updates per payload size and engine. It alternated two PostgreSQL connections,
 but did not issue simultaneous requests. Both engines returned identical
 full-row digests after the workload and after 16 resizes across inline and
 chunk boundaries. The test checked membership on the old and new secondary
@@ -107,8 +107,9 @@ outer index leaves in the value log hit the COW snapshot resource bound
 after 1,000 16-row updates. Moving index leaves into the pager repaired that
 128-byte workload, but 4 KiB rows still created out-of-line value-log files
 and could trip the same resource bound after roughly 255 handoffs. The
-current codec keeps the first 487 payload bytes in the primary key's value
-and the rest in 500-byte entries in the same native transaction. The replays
+original chunked codec kept the first 487 payload bytes in the primary key's value
+and the rest in 500-byte entries (since raised to 1,523 / 1,536 bytes with
+`PointerThreshold = 1600`) in the same native transaction. The replays
 above demonstrate both repaired workloads without raising the resource
 limit or dropping sync. The original failure was a read/close failure
 during verification, not an observed loss of acknowledged data.

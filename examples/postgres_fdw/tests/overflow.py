@@ -96,6 +96,7 @@ def lane(cluster, table, size, count, updates, out):
         # Exercise empty, max-inline, first chunk, full chunk boundaries and shrink.
         key = 0
         boundaries = (0, 1, 486, 487, 488, 499, 500, 501, 986, 987, 988,
+                      1522, 1523, 1524, 1535, 1536, 1537, 3058, 3059, 3060,
                       size, 1, size, 0, size)
         for n, length in enumerate(boundaries):
             old, _ = state[key]

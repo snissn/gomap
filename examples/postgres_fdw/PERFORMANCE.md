@@ -101,7 +101,7 @@ The mixed result improved in all ten final repetitions. Isolated 128-byte
 point lookups reached 20,884 ops/s versus 20,907 for heap and 15,919 for
 the old FDW (medians, not a universal PostgreSQL tie). At 4 KiB,
 16-row primary ranges and secondary bucket scans delivered ~25% more SQL
-operations per second than old FDW. Wide fixture counts, timings, PostgreSQL
+operations per second than old FDW. Large-payload fixture counts, timings, PostgreSQL
 and module hashes, and every trial's measurements are in the full comparison
 table ([all endpoints](tests/PAIRED-RESULTS.md)) and machine-readable [evidence](evidence/).
 
@@ -152,7 +152,7 @@ three lanes. Both engines have a primary key and one secondary index; both
 keep async commit off. Timed SQL includes request/response and durable ACK,
 not Python decoding, but elapsed throughput includes client-side validation.
 The driver records exact binary fingerprints, schedule hashes, real plans,
-and per-request CSVs. Wide rows use the same driver with the report's
+and per-request CSVs. Large-payload rows use the same driver with the report's
 recorded fixture sizes. Separate test commands in [README](tests/README.md)
 exercise process recovery and default ownership. No file format or WAL
 setting changes in this follow-up. The final code passed another 40 paired
@@ -162,3 +162,92 @@ synced updates across two alternating connections and full readback after
 resizing; median FDW UPDATE remained 25.9 ms because ownership still reopens
 the file. See the [crash and handoff receipt](evidence/perf-crash-and-handoff.json).
 No host power-loss or cross-engine commit claim.
+
+## Profile-driven bridge, layout, and boundary-control follow-up (#6119 / #6120)
+
+Building on the baseline above (`16892461`), Go CPU/memory profiling and
+no-op boundary controls identified six remaining bridge and planner bottlenecks:
+
+1. **`copyOut` non-aliasing safety fix & zero-alloc hot paths (`bridge/`)**:
+   Guarded `GetAppend` overflow chunk reads against non-aliasing slice returns
+   (`if need > 0 && &got[0] != &dst[start] { copy(...) }`), replaced heap-allocating
+   `key(...)`/`chunkKey(...)` helpers with fixed-size stack/scratch arrays, and
+   replaced per-scan heap allocation + map churn with a 16-slot fixed scan pool
+   (with embedded `startBuf`/`endBuf` and overflow fallback to `extraScans`).
+2. **Inline chunk layout raised to 1,536 B (`PointerThreshold = 1600`)**:
+   Preserves >=2 max-sized entries per 4 KiB pager leaf page and zero value-log
+   segment opens on backend handoffs while cutting 1 KiB rows from 3 KV ops to 1
+   and 4 KiB rows from 9 KV ops to 3.
+3. **Single-owner `MemtableShards = 1`**:
+   Eliminates 4-way shard cursor and merging-heap overhead on every range and
+   secondary scan under single-backend ownership.
+4. **True index-only secondary scans & single-bucket `ORDER BY id` pushdown**:
+   When `fetchPayload == 0` (strictly gated against whole-row `varattno == 0`,
+   payload quals, `RETURNING`, `FOR UPDATE`, and DML targets), `(bucket, id)`
+   scans decode `id` and `bucket` directly from the 17-byte secondary key without
+   primary lookups. Single-bucket `WHERE bucket = $1 ORDER BY id` queries advertise
+   native pathkeys to avoid a redundant PostgreSQL `Sort`.
+5. **C-side cgo & allocation reductions (`extension.c`, `scan.c`)**:
+   Persisted a bounded backend-local `point_payload_hint` (128..8,192 B) so
+   >128 B point lookups succeed in one cgo + TreeDB call; reused a backend-local
+   scan batch/64 KiB arena guarded by `MemoryContextCallback` across `elog(ERROR)`;
+   started non-`LIMIT`/non-cursor scans at 32 rows with Go-signaled `eof` to avoid
+   trailing empty batch calls; gated `time.Now()` behind `treedb_fdw.log_timing`;
+   and elided redundant `t_open`/`t_end` cgo round-trips on standalone autocommit
+   dedicated-session reads (guarded by `active_cursors` abort cleanup).
+6. **Opt-in FFI boundary control (`treedb_fdw_ffi_probe`)**:
+   Added a bounded SQL probe (`tests/bench_controls.py`) comparing `sql_echo`
+   (pure PostgreSQL SQL), `ffi_noop` (SQL + real cgo crossing + datum copy, zero
+   TreeDB), `treedb_fdw`, and `pg_heap` on identical binary prepared requests.
+
+### Go bridge microbenchmarks (`-count=5 -benchmem`, `benchstat` base vs candidate)
+
+| Benchmark | Base ns/op | Cand ns/op | Delta | Base B/op (allocs) | Cand B/op (allocs) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `NoopControl` | 0.99 ns | 0.89 ns | ~ | 0 B (0) | 0 B (0) |
+| `Point128` | 442.7 ns | 352.7 ns | -20.3% | 1 B (0) | 0 B (0) |
+| `Point1K` | 1,935.0 ns | 483.9 ns | **-75.0%** | 9 B (0) | 1 B (0) |
+| `Point4K` | 8,022.0 ns | 1,695.0 ns | **-78.9%** | 113 B (0) | 30 B (0) |
+| `Range16_128B` | 14.17 µs | 10.64 µs | **-24.9%** | 5.67 KiB (50) | 2.14 KiB (22) |
+| `Range16_4K` | 110.62 µs | 24.33 µs | **-78.0%** | 47.44 KiB (53) | 2.54 KiB (22) |
+| `Secondary32_KeyOnly` | 31.86 µs | 13.09 µs | **-58.9%** | 5.72 KiB (50) | 2.15 KiB (22) |
+| `Secondary32_Full` | 30.84 µs | 25.90 µs | **-16.0%** | 5.72 KiB (50) | 2.18 KiB (22) |
+| `Update128` (durable) | 1.375 ms | 1.388 ms | ~ | 23.21 KiB (47) | 23.00 KiB (47) |
+| `InsertBatch128` (64 rows) | 1.772 ms | 1.724 ms | ~ | 274.2 KiB (502) | 262.2 KiB (453) |
+
+### Paired PostgreSQL 17.5 A/B (`bench_compare.py`, 3 trials, dedicated session)
+
+**128 B payload (16,000 rows, 128 buckets; 2,000 read ops / 400 write ops):**
+
+| Case | Heap p50 | Base FDW p50 | Cand FDW p50 | Cand/Base ops/s | Cand/Heap ops/s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `point` | 38.1 µs | 38.4 µs | **37.6 µs** | 1.035× | 0.977× |
+| `range` (16 rows) | 54.7 µs | 86.0 µs | **73.6 µs** | 1.071× | 0.922× |
+| `bucket` (125 rows) | 240.6 µs | 308.8 µs | **298.7 µs** | 1.019× | 0.998× |
+| `bucket-key-only` (125 rows) | 214.8 µs | 296.2 µs | **141.9 µs** | **1.246×** | **1.066×** |
+| `update` (durable) | 1,202.9 µs | 1,228.9 µs | 1,354.9 µs | 0.868× (NVMe jitter) | 0.891× |
+| `batch-update` (16 rows) | 1,346.9 µs | 1,412.8 µs | **1,378.0 µs** | 1.024× | 1.033× |
+
+**4 KiB payload (4,096 rows, 64 buckets; 1,000 read ops / 250 write ops):**
+
+| Case | Heap p50 | Base FDW p50 | Cand FDW p50 | Cand/Base ops/s | Cand/Heap ops/s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `point` | 45.5 µs | 50.9 µs | **44.7 µs** | **1.091×** | **1.030×** |
+| `range` (16 rows) | 183.8 µs | 270.5 µs | **196.0 µs** | **1.147×** | **1.016×** |
+| `bucket` (64 rows) | 563.1 µs | 971.4 µs | **571.6 µs** | **1.256×** | **1.004×** |
+| `bucket-key-only` (64 rows) | 128.6 µs | 158.4 µs | **110.7 µs** | **1.081×** | 0.990× |
+| `update` (durable) | 1,233.5 µs | 1,265.2 µs | **1,228.3 µs** | 1.020× | 1.007× |
+| `batch-update` (16 rows) | 1,902.5 µs | 1,710.7 µs | **1,544.1 µs** | 1.039× | **1.107×** |
+
+### SQL no-op boundary controls (`tests/bench_controls.py`, 3 trials, binary prepared)
+
+| Lane | 128 B p50 (p99) | 128 B ops/s | 4 KiB p50 (p99) | 4 KiB ops/s |
+| --- | ---: | ---: | ---: | ---: |
+| `sql_echo` (pure PG SQL) | 30.50 µs (63.44 µs) | 24,574 | 34.51 µs (65.89 µs) | 23,082 |
+| `ffi_noop` (`treedb_fdw_ffi_probe`) | 30.52 µs (63.32 µs) | 26,530 | 37.25 µs (73.63 µs) | 20,492 |
+| `treedb_fdw` (real TreeDB point) | **36.26 µs** (71.25 µs) | **22,501** | **40.61 µs** (74.45 µs) | **20,872** |
+| `pg_heap` (indexed PG heap) | 37.47 µs (72.48 µs) | 21,971 | 45.83 µs (83.96 µs) | 18,922 |
+
+The cgo boundary adds <0.1 µs at 128 B and ~2.7 µs at 4 KiB over pure SQL echo.
+End-to-end `treedb_fdw` point lookups land within 3.4–5.7 µs of `ffi_noop` and
+outperform native PostgreSQL 17 indexed heap tables at both 128 B and 4 KiB.

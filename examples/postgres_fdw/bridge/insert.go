@@ -14,7 +14,6 @@ struct td_fdw_insert_row {
 import "C"
 
 import (
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"unsafe"
@@ -22,7 +21,6 @@ import (
 	td "github.com/snissn/gomap/TreeDB"
 )
 
-var insertSecondary [17]byte
 var secondaryValue = [1]byte{1}
 
 func insertRow(id, bucket int64, p unsafe.Pointer, n int, dup *C.int) error {
@@ -46,7 +44,7 @@ func insertRow(id, bucket int64, p unsafe.Pointer, n int, dup *C.int) error {
 		if err := writeDataBuffered(tx, k, id, bucket, payload, 0, writeScratch[:]); err != nil {
 			return err
 		}
-		return tx.Set(key(secondary, bucket, id), secondaryValue[:])
+		return tx.Set(secondaryKey(bucket, id), secondaryValue[:])
 	}
 
 	h := inlineRow(writeScratch[:], bucket, payload)
@@ -60,10 +58,7 @@ func insertRow(id, bucket int64, p unsafe.Pointer, n int, dup *C.int) error {
 		*dup = 1
 		return fmt.Errorf("duplicate TreeDB id %d", id)
 	}
-	insertSecondary[0] = secondary
-	binary.BigEndian.PutUint64(insertSecondary[1:9], uint64(bucket)^(1<<63))
-	binary.BigEndian.PutUint64(insertSecondary[9:], uint64(id)^(1<<63))
-	return tx.Set(insertSecondary[:], secondaryValue[:])
+	return tx.Set(secondaryKey(bucket, id), secondaryValue[:])
 }
 
 //export fdw_mutate_batch
@@ -84,4 +79,33 @@ func fdw_mutate_batch(rows *C.struct_td_fdw_insert_row, n C.int, dup *C.int) *C.
 		}
 	}
 	return nil
+}
+
+type insertBatchBuf struct {
+	rows []C.struct_td_fdw_insert_row
+}
+
+func newInsertBatchBuf(n int) *insertBatchBuf {
+	return &insertBatchBuf{
+		rows: make([]C.struct_td_fdw_insert_row, n),
+	}
+}
+
+func (b *insertBatchBuf) set(i int, id, bucket int64, payload []byte) {
+	var ptr unsafe.Pointer
+	if len(payload) > 0 {
+		ptr = unsafe.Pointer(&payload[0])
+	}
+	b.rows[i] = C.struct_td_fdw_insert_row{
+		id:      C.int64_t(id),
+		bucket:  C.int64_t(bucket),
+		payload: ptr,
+		len:     C.int(len(payload)),
+	}
+}
+
+func (b *insertBatchBuf) exec(n int) (dup bool, err error) {
+	var d C.int
+	err = consumeCError(fdw_mutate_batch(&b.rows[0], C.int(n), &d))
+	return d != 0, err
 }

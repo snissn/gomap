@@ -66,9 +66,9 @@ func (s *scan) current() (int64, rowShape, error) {
 // minimum `needed` for one row; never consume an oversized row on a retry.
 //
 //export fdw_next_batch
-func fdw_next_batch(i C.uint64_t, fetchPayload C.int, rows *C.FdwScanRow, limit C.int, p unsafe.Pointer, cap C.size_t, count *C.int, needed *C.size_t) *C.char {
-	*count, *needed = 0, 0
-	s := scans[uint64(i)]
+func fdw_next_batch(handle C.uint64_t, fetchPayload C.int, rows *C.FdwScanRow, limit C.int, p unsafe.Pointer, cap C.size_t, count *C.int, needed *C.size_t, eof *C.int) *C.char {
+	*count, *needed, *eof = 0, 0, 0
+	s := lookupScan(uint64(handle))
 	if s == nil {
 		return errstr(errors.New("no active TreeDB cursor"))
 	}
@@ -76,6 +76,7 @@ func fdw_next_batch(i C.uint64_t, fetchPayload C.int, rows *C.FdwScanRow, limit 
 		return errstr(s.failure)
 	}
 	if s.it == nil {
+		*eof = 1
 		return nil
 	}
 	if limit < 1 || limit > scanMaxRows || cap > maxPayload+scanHeaderBytes+scanAlignment-1 {
@@ -84,16 +85,30 @@ func fdw_next_batch(i C.uint64_t, fetchPayload C.int, rows *C.FdwScanRow, limit 
 	metadata := unsafe.Slice(rows, int(limit))
 	at, n := 0, 0
 	for n < len(metadata) && s.it.Valid() {
+		if fetchPayload == 0 && s.kind == secondary {
+			k := s.it.Key()
+			if len(k) != 17 || k[0] != secondary {
+				s.failure = errors.New("invalid secondary index key")
+				break
+			}
+			metadata[n].id = C.int64_t(num(k[9:17]))
+			metadata[n].bucket = C.int64_t(num(k[1:9]))
+			metadata[n].off = 0
+			metadata[n].len = 0
+			n++
+			s.it.Next()
+			continue
+		}
 		rid, r, e := s.current()
 		if e != nil {
 			s.failure = e
 			break
 		}
 		if fetchPayload != 0 {
-			width := (scanHeaderBytes + r.n + scanAlignment - 1) &^ (scanAlignment - 1)
-			if width > int(cap)-at {
+			slotBytes := (scanHeaderBytes + r.n + scanAlignment - 1) &^ (scanAlignment - 1)
+			if slotBytes > int(cap)-at {
 				if n == 0 {
-					*needed = C.size_t(width)
+					*needed = C.size_t(slotBytes)
 				}
 				break
 			}
@@ -104,7 +119,7 @@ func fdw_next_batch(i C.uint64_t, fetchPayload C.int, rows *C.FdwScanRow, limit 
 			}
 			metadata[n].off = C.uint32_t(at)
 			metadata[n].len = C.uint32_t(r.n)
-			at += width
+			at += slotBytes
 		}
 		metadata[n].id = C.int64_t(rid)
 		metadata[n].bucket = C.int64_t(r.bucket)
@@ -114,6 +129,9 @@ func fdw_next_batch(i C.uint64_t, fetchPayload C.int, rows *C.FdwScanRow, limit 
 	if s.failure == nil && !s.it.Valid() {
 		s.failure = s.it.Error()
 	}
+	if s.failure == nil && !s.it.Valid() {
+		*eof = 1
+	}
 	// Don't fail a LIMIT or a portal fetch on an error in a row the caller
 	// didn't ask for. The packed prefix remains valid through the next call.
 	*count = C.int(n)
@@ -121,4 +139,59 @@ func fdw_next_batch(i C.uint64_t, fetchPayload C.int, rows *C.FdwScanRow, limit 
 		return errstr(s.failure)
 	}
 	return nil
+}
+
+type scanBatchBuf struct {
+	rows  []C.FdwScanRow
+	arena []byte
+}
+
+func newScanBatchBuf(maxRows, arenaBytes int) *scanBatchBuf {
+	return &scanBatchBuf{
+		rows:  make([]C.FdwScanRow, maxRows),
+		arena: make([]byte, arenaBytes),
+	}
+}
+
+func (b *scanBatchBuf) next(cursor uint64, fetchPayload bool, limit int) (count int, needed int, err error) {
+	var fp C.int
+	if fetchPayload {
+		fp = 1
+	}
+	var ptr unsafe.Pointer
+	if len(b.arena) > 0 {
+		ptr = unsafe.Pointer(&b.arena[0])
+	}
+	var cnt C.int
+	var need C.size_t
+	var eof C.int
+	err = consumeCError(fdw_next_batch(C.uint64_t(cursor), fp, &b.rows[0], C.int(limit), ptr, C.size_t(len(b.arena)), &cnt, &need, &eof))
+	return int(cnt), int(need), err
+}
+
+func (b *scanBatchBuf) nextWithEOF(cursor uint64, fetchPayload bool, limit int) (count int, needed int, eof bool, err error) {
+	var fp C.int
+	if fetchPayload {
+		fp = 1
+	}
+	var ptr unsafe.Pointer
+	if len(b.arena) > 0 {
+		ptr = unsafe.Pointer(&b.arena[0])
+	}
+	var cnt C.int
+	var need C.size_t
+	var done C.int
+	err = consumeCError(fdw_next_batch(C.uint64_t(cursor), fp, &b.rows[0], C.int(limit), ptr, C.size_t(len(b.arena)), &cnt, &need, &done))
+	return int(cnt), int(need), done != 0, err
+}
+
+func (b *scanBatchBuf) rowAt(i int) (id, bucket int64, off, length uint32) {
+	r := b.rows[i]
+	return int64(r.id), int64(r.bucket), uint32(r.off), uint32(r.len)
+}
+
+func (b *scanBatchBuf) payloadAt(i int) []byte {
+	r := b.rows[i]
+	start := int(r.off) + scanHeaderBytes
+	return b.arena[start : start+int(r.len)]
 }

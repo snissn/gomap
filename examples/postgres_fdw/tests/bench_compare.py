@@ -20,12 +20,13 @@ from types import SimpleNamespace
 
 from support import Cluster, PGError, create_tables, fix_paths
 
-SHAPES = ("point", "range", "bucket", "update", "batch-update", "mixed")
+SHAPES = ("point", "range", "bucket", "bucket-key-only", "update", "batch-update", "mixed")
 SELECT = "SELECT id,bucket,payload FROM {t}"
 QUERIES = {
     "point": SELECT + " WHERE id=$1",
     "range": SELECT + " WHERE id >= $1 AND id < $2 ORDER BY id",
     "bucket": SELECT + " WHERE bucket=$1 ORDER BY id",
+    "bucket-key-only": "SELECT id,bucket FROM {t} WHERE bucket=$1 ORDER BY id",
     "update": "UPDATE {t} SET payload=$2 WHERE id=$1",
     "batch-update": "UPDATE {t} SET payload=$3 WHERE id >= $1 AND id < $2",
     "verify": SELECT + " WHERE id >= $1 AND id < $2 ORDER BY id",
@@ -71,6 +72,7 @@ class Binary:
                 "point": [20],
                 "range": [20, 20],
                 "bucket": [20],
+                "bucket-key-only": [20],
                 "update": [20, 17],
                 "batch-update": [20, 20, 17],
                 "verify": [20, 20],
@@ -112,16 +114,21 @@ class Binary:
         res, elapsed = self.timed_execute(name, args)
         try:
             self.check(res, PG_TUPLES_OK)
-            if self.pq.PQntuples(res) != len(ids) or self.pq.PQnfields(res) != 3:
+            want_fields = 2 if name == "bucket-key-only" else 3
+            if self.pq.PQntuples(res) != len(ids) or self.pq.PQnfields(res) != want_fields:
                 raise ValueError(
                     f"{name} returned an unexpected row count; params {args!r}"
                 )
             for i, k in enumerate(ids):
-                want = (k, k % buckets, expected(k))
-                got = (
-                    *[I64.unpack(self.bytes_at(res, i, j))[0] for j in (0, 1)],
-                    self.bytes_at(res, i, 2),
-                )
+                if name == "bucket-key-only":
+                    want = (k, k % buckets)
+                    got = tuple(I64.unpack(self.bytes_at(res, i, j))[0] for j in (0, 1))
+                else:
+                    want = (k, k % buckets, expected(k))
+                    got = (
+                        *[I64.unpack(self.bytes_at(res, i, j))[0] for j in (0, 1)],
+                        self.bytes_at(res, i, 2),
+                    )
                 if got != want:
                     raise ValueError(
                         f"{name} returned wrong key/bucket/payload at key {k}"
@@ -243,13 +250,13 @@ def make_stream(a, trial, case, next_rev):
         if kind == "point":
             k = rng.randrange(a.rows)
             args, ids = (I64.pack(k),), range(k, k + 1)
-        elif kind == "bucket":
+        elif kind in ("bucket", "bucket-key-only"):
             k = rng.randrange(a.buckets)
             args, ids = (I64.pack(k),), range(k, a.rows, a.buckets)
         elif kind in ("range", "batch-update"):
-            width = a.range_width if kind == "range" else a.batch_width
-            k = rng.randrange(a.rows - width + 1)
-            args, ids = (I64.pack(k), I64.pack(k + width)), range(k, k + width)
+            row_count = a.range_rows if kind == "range" else a.batch_rows
+            k = rng.randrange(a.rows - row_count + 1)
+            args, ids = (I64.pack(k), I64.pack(k + row_count)), range(k, k + row_count)
         elif kind == "update":
             k = rng.randrange(a.rows)
             args, ids = (I64.pack(k),), range(k, k + 1)
@@ -403,6 +410,7 @@ def run(a):
                             "point": "1",
                             "range": "1,17",
                             "bucket": "5",
+                            "bucket-key-only": "5",
                             "update": "1,'a'",
                             "batch-update": "1,17,'a'",
                         }[name]
@@ -517,8 +525,8 @@ def main():
     p.add_argument("--read-ops", type=int, default=5000)
     p.add_argument("--write-ops", type=int, default=2000)
     p.add_argument("--mixed-ops", type=int, default=25000)
-    p.add_argument("--range-width", type=int, default=16)
-    p.add_argument("--batch-width", type=int, default=16)
+    p.add_argument("--range-rows", "--range-width", dest="range_rows", type=int, default=16)
+    p.add_argument("--batch-rows", "--batch-width", dest="batch_rows", type=int, default=16)
     p.add_argument("--warmup", type=int, default=150)
     p.add_argument("--seed", type=int, default=97241)
     p.add_argument("--seed-chunk", type=int, default=1024)
@@ -533,12 +541,12 @@ def main():
             a.read_ops,
             a.write_ops,
             a.mixed_ops,
-            a.range_width,
-            a.batch_width,
+            a.range_rows,
+            a.batch_rows,
             a.seed_chunk,
         )
         < 1
-        or max(a.buckets, a.range_width, a.batch_width) > a.rows
+        or max(a.buckets, a.range_rows, a.batch_rows) > a.rows
         or a.warmup < 0
         or not 16 <= a.payload_bytes <= 1024 * 1024
         or not set(cases).issubset(SHAPES)

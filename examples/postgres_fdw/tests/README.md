@@ -98,7 +98,7 @@ reinsertion. The larger crash fixture shrinks and grows actual native chunks.
 ### Batch semantics and transaction recovery
 
 `batch_validate.py` runs the real PostgreSQL planner and executor (not a unit
-mock), compares large/empty and mixed-width rows, and verifies native plan order
+mock), compares large/empty and mixed-payload-size rows, and verifies native plan order
 and batch activation. It also checks rescan/cursor lifetime, read-your-writes,
 ordinary INSERT and binary COPY rollback after a late duplicate or oversized
 payload, and per-row trigger behavior. Use a fresh output directory for each run.

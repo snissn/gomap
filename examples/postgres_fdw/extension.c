@@ -23,6 +23,7 @@
 PG_MODULE_MAGIC;
 PG_FUNCTION_INFO_V1(treedb_fdw_handler);
 PG_FUNCTION_INFO_V1(treedb_fdw_validator);
+PG_FUNCTION_INFO_V1(treedb_fdw_ffi_probe);
 
 static __typeof__(&fdw_open) t_open;
 static __typeof__(&fdw_begin_write) t_begin_write;
@@ -33,12 +34,14 @@ __typeof__(&fdw_next_batch) t_next_batch;
 __typeof__(&fdw_point) t_point;
 __typeof__(&fdw_mutate) t_mutate;
 __typeof__(&fdw_mutate_batch) t_mutate_batch;
+__typeof__(&fdw_noop) t_noop;
 static __typeof__(&fdw_timing) t_timing;
 static bool loaded, writing, trace_timing;
 static char pinned[49];
 static LOCKTAG pin_tag;
 static char owned[49];
 static int staged_readers;
+static int active_cursors;
 static CommandId latest_stage = InvalidCommandId;
 
 void t_note_stage(void)
@@ -46,6 +49,17 @@ void t_note_stage(void)
 	/* A successful mutation uses the command id even without a PG XID.
 	 * Let this command advance before the next statement's snapshot. */
 	latest_stage = GetCurrentCommandId(true);
+}
+
+void t_note_cursor_open(void)
+{
+	active_cursors++;
+}
+
+void t_note_cursor_close(void)
+{
+	if (active_cursors > 0)
+		active_cursors--;
 }
 
 void t_check_read_cut(Snapshot snapshot)
@@ -168,17 +182,18 @@ static void load_bridge(void)
 	LOAD(next_batch);
 	LOAD(mutate);
 	LOAD(mutate_batch);
+	LOAD(noop);
 #undef LOAD
 	loaded = true; /* Go shared libraries must remain loaded. */
 }
 
-void t_check(char *error, int code)
+void t_check(char *error, int sqlstate)
 {
 	if (error)
 	{
 		char *msg = pstrdup(error);
 		free(error);
-		ereport(ERROR, (errcode(code), errmsg("TreeDB: %s", msg)));
+		ereport(ERROR, (errcode(sqlstate), errmsg("TreeDB: %s", msg)));
 	}
 }
 
@@ -196,22 +211,24 @@ static void close_session(int code, Datum arg)
 {
 	if (loaded)
 	{
-		char *e = t_end(0, 0);
+		char *e = t_end(0, 0, 0);
 		if (e)
 			free(e);
 	}
 }
 static char *end_transaction(bool commit)
 {
-	char *e = t_end(commit, pinned[0] != 0);
-	if (trace_timing)
+	int trace = trace_timing ? 1 : 0;
+	char *e = t_end(commit, pinned[0] != 0, trace);
+	active_cursors = 0;
+	if (trace)
 	{
-		int64_t o, b, body, end, close;
-		t_timing(&o, &b, &body, &end, &close);
+		int64_t open_ns, begin_ns, body_ns, end_ns, close_ns;
+		t_timing(&open_ns, &begin_ns, &body_ns, &end_ns, &close_ns);
 		elog(LOG,
 			 "treedb_fdw timing_ns open=%" PRId64 " begin=%" PRId64 " body=%" PRId64 " end=%" PRId64
 			 " close=%" PRId64,
-			 o, b, body - b, end, close);
+			 open_ns, begin_ns, body_ns - begin_ns, end_ns, close_ns);
 	}
 	if (e)
 		unpin();
@@ -222,7 +239,32 @@ static void finish(XactEvent event, void *unused)
 {
 	char *error;
 	if (!owned[0])
+	{
+		/* Standalone fast-path session reads skip t_open/t_end when clean.
+		 * If a range/secondary scan aborted before EndForeignScan, close
+		 * any leaked Go iterators while retaining the pinned store. */
+		if (active_cursors > 0 &&
+			(event == XACT_EVENT_ABORT || event == XACT_EVENT_PARALLEL_ABORT ||
+			 event == XACT_EVENT_PRE_COMMIT))
+		{
+			error = t_end(0, pinned[0] != 0, 0);
+			active_cursors = 0;
+			if (error)
+			{
+				if (event == XACT_EVENT_PRE_COMMIT)
+				{
+					unpin();
+					t_check(error, ERRCODE_FDW_ERROR);
+				}
+				else
+				{
+					elog(WARNING, "TreeDB abort cleanup: %s", error);
+					free(error);
+				}
+			}
+		}
 		return;
+	}
 	if (event == XACT_EVENT_PRE_PREPARE)
 		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 						errmsg("TreeDB does not support prepared transactions")));
@@ -308,7 +350,24 @@ Datum treedb_fdw_validator(PG_FUNCTION_ARGS)
 	PG_RETURN_VOID();
 }
 
-void t_store(Relation rel, bool write)
+/* Explicit no-op FFI boundary probe: measures PostgreSQL executor + cgo
+ * crossing + bytea allocation/copy floor without opening any TreeDB store. */
+Datum treedb_fdw_ffi_probe(PG_FUNCTION_ARGS)
+{
+	int64 id = PG_GETARG_INT64(0);
+	int32 payload_bytes = PG_GETARG_INT32(1);
+	bytea *result;
+	if (payload_bytes < 0 || payload_bytes > (1 << 20))
+		ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+						errmsg("payload_bytes must be between 0 and 1048576")));
+	load_bridge();
+	result = (bytea *)palloc(VARHDRSZ + payload_bytes);
+	t_noop(id, VARDATA(result), (size_t)payload_bytes);
+	SET_VARSIZE(result, VARHDRSZ + payload_bytes);
+	PG_RETURN_BYTEA_P(result);
+}
+
+void t_store(Relation rel, bool write, bool allow_fast_read)
 {
 	ForeignTable *ft = GetForeignTable(RelationGetRelid(rel));
 	TupleDesc desc = RelationGetDescr(rel);
@@ -357,8 +416,18 @@ void t_store(Relation rel, bool write)
 	if (owned[0] && (strcmp(owned, store) || session != (pinned[0] != 0)))
 		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 						errmsg("only one TreeDB store per transaction is supported")));
+	if (!owned[0] && !write && allow_fast_read && pinned[0] && session && !writing &&
+		!trace_timing && !IsTransactionBlock() && staged_readers == 0 &&
+		latest_stage == InvalidCommandId)
+	{
+		/* Dedicated session already owns the open native store in Go, and this
+		 * is a standalone read-only SELECT with timing disabled. Skip redundant
+		 * t_open / t_end cgo round-trips; active_cursors guards abort cleanup. */
+		return;
+	}
 	if (!owned[0])
 	{
+		int trace = trace_timing ? 1 : 0;
 		load_bridge();
 		if (snprintf(path, sizeof(path), "%s/treedb_fdw_%u_%s", DataDir, MyDatabaseId, store) >=
 			(int)sizeof(path))
@@ -380,7 +449,7 @@ void t_store(Relation rel, bool write)
 						 errmsg("TreeDB store is busy with an incompatible ownership lease")));
 			if (!session)
 				(void)LockAcquire(&tag, ExclusiveLock, false, false);
-			error = t_open(path, write, &locked);
+			error = t_open(path, write, trace, &locked);
 			if (error && session)
 				(void)LockRelease(&gate, ExclusiveLock, true);
 			/* DISCARD ALL / pg_advisory_unlock_all may release another
@@ -398,7 +467,7 @@ void t_store(Relation rel, bool write)
 		{
 			/* The C owner check above already picked the same backend-local
 			 * store. Keep its path in Go rather than copying C string at each SQL BEGIN. */
-			char *error = t_open(NULL, write, &locked);
+			char *error = t_open(NULL, write, trace, &locked);
 			if (error)
 				unpin();
 			t_check(error, ERRCODE_FDW_ERROR);
@@ -406,14 +475,14 @@ void t_store(Relation rel, bool write)
 		strlcpy(owned, store, sizeof(owned));
 	}
 	else if (write && !writing)
-		t_check(t_begin_write(), ERRCODE_FDW_ERROR);
+		t_check(t_begin_write(trace_timing ? 1 : 0), ERRCODE_FDW_ERROR);
 	writing |= write;
 }
 
 Datum treedb_fdw_handler(PG_FUNCTION_ARGS)
 {
-	FdwRoutine *r = makeNode(FdwRoutine);
-	t_register_scans(r);
-	t_register_writes(r);
-	PG_RETURN_POINTER(r);
+	FdwRoutine *routine = makeNode(FdwRoutine);
+	t_register_scans(routine);
+	t_register_writes(routine);
+	PG_RETURN_POINTER(routine);
 }
