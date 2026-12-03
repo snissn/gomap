@@ -127,6 +127,38 @@ func buildCoveringRangeBounds(predicates []findPredicate) (field string, lower, 
 	return field, lower, upper, sample, field != "" && field != "_id"
 }
 
+func coveringScalarTypeClass(v any) int {
+	switch v.(type) {
+	case int64, float64:
+		return 1
+	case string:
+		return 2
+	case bool:
+		return 3
+	default:
+		return 0
+	}
+}
+
+// coveringBoundsSafeForIndex ensures BSON type-bracketing semantics are
+// preserved. On mixed-type IndexValueBSONOrderedV2 indexes, a one-sided range
+// (e.g. {age: {$gte: 20}}) would traverse into unrelated higher/lower BSON type
+// brackets (such as strings or booleans), so only unfiltered scans or two-sided
+// ranges within the same BSON comparison bracket are eligible.
+func coveringBoundsSafeForIndex(idx collections.IndexDefinition, lower, upper collections.IndexRangeBound) bool {
+	if idx.ValueType != collections.IndexValueBSONOrderedV2 {
+		return true
+	}
+	if lower.Unbounded && upper.Unbounded {
+		return true
+	}
+	if lower.Unbounded || upper.Unbounded {
+		return false
+	}
+	lc := coveringScalarTypeClass(lower.Value)
+	return lc != 0 && lc == coveringScalarTypeClass(upper.Value)
+}
+
 func tryCoveringCount(ctx context.Context, col *collections.Collection, predicates []findPredicate, orBranches [][]findPredicate, norBranches [][]findPredicate, skip, limit int) (int64, bool, error) {
 	if col == nil || len(orBranches) > 0 || len(norBranches) > 0 || len(predicates) == 0 {
 		return 0, false, nil
@@ -141,7 +173,7 @@ func tryCoveringCount(ctx context.Context, col *collections.Collection, predicat
 	}
 	var chosen string
 	for _, idx := range meta.Indexes {
-		if coveringIndexMatchesField(idx, field, sample) {
+		if coveringIndexMatchesField(idx, field, sample) && coveringBoundsSafeForIndex(idx, lower, upper) {
 			chosen = idx.Name
 			break
 		}
@@ -224,7 +256,7 @@ func tryCoveringDistinct(ctx context.Context, col *collections.Collection, field
 	}
 	var chosen string
 	for _, idx := range meta.Indexes {
-		if coveringIndexMatchesField(idx, field, sample) {
+		if coveringIndexMatchesField(idx, field, sample) && coveringBoundsSafeForIndex(idx, lower, upper) {
 			chosen = idx.Name
 			break
 		}

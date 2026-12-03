@@ -45,6 +45,68 @@ func TestDropAndDropDatabaseCommands(t *testing.T) {
 	assertCommandError(t, missingOther, "NamespaceNotFound")
 }
 
+func TestDropAndDropDatabaseWriteConcern(t *testing.T) {
+	server := newMongoCompatibilityMatrixServer(t)
+
+	assertOK(t, serveCommand(t, server, 1, bson.D{
+		{Key: "insert", Value: "wc_items"},
+		{Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: "a"}}}},
+		{Key: "$db", Value: "wcdb"},
+	}))
+	assertOK(t, serveCommand(t, server, 2, bson.D{
+		{Key: "insert", Value: "wc_other"},
+		{Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: "b"}}}},
+		{Key: "$db", Value: "wcdb"},
+	}))
+
+	// Unsupported writeConcern must fail closed BEFORE dropping.
+	badDrop := serveCommand(t, server, 3, bson.D{
+		{Key: "drop", Value: "wc_items"},
+		{Key: "writeConcern", Value: bson.D{{Key: "w", Value: "majority"}}},
+		{Key: "$db", Value: "wcdb"},
+	})
+	assertCommandError(t, badDrop, "WriteConcernFailed")
+
+	badDropDB := serveCommand(t, server, 4, bson.D{
+		{Key: "dropDatabase", Value: int32(1)},
+		{Key: "writeConcern", Value: bson.D{{Key: "j", Value: "notabool"}}},
+		{Key: "$db", Value: "wcdb"},
+	})
+	assertCommandError(t, badDropDB, "FailedToParse")
+
+	// Collection must still exist after rejected writeConcern drops.
+	stillThere := serveCommand(t, server, 5, bson.D{
+		{Key: "find", Value: "wc_items"},
+		{Key: "filter", Value: bson.D{{Key: "_id", Value: "a"}}},
+		{Key: "$db", Value: "wcdb"},
+	})
+	if len(cursorFirstBatch(t, stillThere)) != 1 {
+		t.Fatalf("expected wc_items document to remain after rejected writeConcern drop")
+	}
+
+	// Valid {w: 1, j: true} must execute and record journal sync acknowledgements.
+	beforeStats := server.StandaloneWriteConcernStats()
+	assertOK(t, serveCommand(t, server, 6, bson.D{
+		{Key: "drop", Value: "wc_items"},
+		{Key: "writeConcern", Value: bson.D{{Key: "w", Value: int32(1)}, {Key: "j", Value: true}}},
+		{Key: "$db", Value: "wcdb"},
+	}))
+	assertOK(t, serveCommand(t, server, 7, bson.D{
+		{Key: "dropDatabase", Value: int32(1)},
+		{Key: "writeConcern", Value: bson.D{{Key: "w", Value: int32(1)}, {Key: "j", Value: true}}},
+		{Key: "$db", Value: "wcdb"},
+	}))
+	afterStats := server.StandaloneWriteConcernStats()
+	if afterStats.JournalAcknowledgements < beforeStats.JournalAcknowledgements+2 {
+		t.Fatalf("expected >=2 journal acknowledgements for drop + dropDatabase, got before=%d after=%d",
+			beforeStats.JournalAcknowledgements, afterStats.JournalAcknowledgements)
+	}
+	if afterStats.SyncAttempts < beforeStats.SyncAttempts+2 {
+		t.Fatalf("expected >=2 sync attempts for drop + dropDatabase, got before=%d after=%d",
+			beforeStats.SyncAttempts, afterStats.SyncAttempts)
+	}
+}
+
 func TestListCommandsAndSessionCommands(t *testing.T) {
 	server := newMongoCompatibilityMatrixServer(t)
 

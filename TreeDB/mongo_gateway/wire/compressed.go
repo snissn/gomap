@@ -54,7 +54,11 @@ func ParseCompressorName(name string) (CompressorID, bool) {
 
 var zstdDecoderPool = sync.Pool{
 	New: func() any {
-		dec, err := zstd.NewReader(nil)
+		dec, err := zstd.NewReader(
+			nil,
+			zstd.WithDecodeAllCapLimit(true),
+			zstd.WithDecoderMaxMemory(uint64(DefaultMaxMessageLength)),
+		)
 		if err != nil {
 			panic(err)
 		}
@@ -134,10 +138,11 @@ func ParseCompressedInto(body []byte, dst []byte, maxMessageLength int32) (Compr
 		var err error
 		if cap(dst) < int(uncompressedSize) {
 			dst = make([]byte, 0, uncompressedSize)
-		} else {
-			dst = dst[:0]
 		}
-		out, err = dec.DecodeAll(payload, dst)
+		// 3-index slice caps DecodeAll via WithDecodeAllCapLimit(true) so a
+		// crafted stream cannot expand past uncompressedSize during decode.
+		boundedDst := dst[:0:uncompressedSize]
+		out, err = dec.DecodeAll(payload, boundedDst)
 		if err != nil {
 			return CompressedMessage{}, fmt.Errorf("%w: zstd decode: %v", ErrMalformed, err)
 		}

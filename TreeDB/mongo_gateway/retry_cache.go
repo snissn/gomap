@@ -24,25 +24,29 @@ type retryWriteKey struct {
 	stmtID      int32
 }
 
-type retryWriteEntry struct {
+type retryWriteSlot struct {
+	done      chan struct{}
 	reply     wire.Document
 	createdAt int64 // unix nanos
+	inFlight  bool
 }
 
 type retryWriteShard struct {
 	mu      sync.Mutex
-	entries map[retryWriteKey]retryWriteEntry
+	entries map[retryWriteKey]*retryWriteSlot
 	order   []retryWriteKey
 }
 
 type retryWriteCache struct {
-	shards [retryWriteCacheShards]retryWriteShard
+	shards [retryWriteShards]retryWriteShard
 }
+
+const retryWriteShards = retryWriteCacheShards
 
 func newRetryWriteCache() *retryWriteCache {
 	c := &retryWriteCache{}
 	for i := range c.shards {
-		c.shards[i].entries = make(map[retryWriteKey]retryWriteEntry, 16)
+		c.shards[i].entries = make(map[retryWriteKey]*retryWriteSlot, 16)
 	}
 	return c
 }
@@ -52,44 +56,100 @@ func (c *retryWriteCache) shardIndex(key retryWriteKey) uint64 {
 	return h & (retryWriteCacheShards - 1)
 }
 
-func (c *retryWriteCache) Get(key retryWriteKey) (wire.Document, bool) {
+// Reserve atomically checks for a completed cached reply, waits on any
+// in-flight execution of the same retry key, or reserves the key for the caller
+// before mutation executes.
+//
+// When hit is true, cached contains the immutable cached reply and slot is nil
+// (zero allocations on steady-state completed replay). When hit is false, the
+// caller owns slot and MUST call Complete(key, slot, reply) (passing nil reply
+// on failure/abort to release waiting callers).
+func (c *retryWriteCache) Reserve(key retryWriteKey) (slot *retryWriteSlot, cached wire.Document, hit bool) {
 	if c == nil {
-		return nil, false
+		return nil, nil, false
 	}
 	shard := &c.shards[c.shardIndex(key)]
-	now := time.Now().UnixNano()
-	shard.mu.Lock()
-	entry, ok := shard.entries[key]
-	if ok && now-entry.createdAt > int64(retryWriteCacheTTL) {
-		delete(shard.entries, key)
-		ok = false
+	for {
+		now := time.Now().UnixNano()
+		shard.mu.Lock()
+		existing, ok := shard.entries[key]
+		if ok {
+			if existing.inFlight {
+				done := existing.done
+				shard.mu.Unlock()
+				<-done
+				// Re-check once the original owner settles.
+				shard.mu.Lock()
+				if !existing.inFlight && len(existing.reply) > 0 {
+					reply := existing.reply
+					shard.mu.Unlock()
+					return nil, reply, true
+				}
+				shard.mu.Unlock()
+				continue
+			}
+			if now-existing.createdAt <= int64(retryWriteCacheTTL) {
+				reply := existing.reply
+				shard.mu.Unlock()
+				return nil, reply, true
+			}
+			delete(shard.entries, key)
+		}
+
+		// Evict oldest completed entry if shard is at capacity.
+		for len(shard.entries) >= retryWriteCacheCapPerShard && len(shard.order) > 0 {
+			evictKey := shard.order[0]
+			shard.order = shard.order[1:]
+			evictSlot, present := shard.entries[evictKey]
+			if !present {
+				continue
+			}
+			if evictSlot.inFlight {
+				// Re-append active in-flight key and stop evicting if all are in-flight.
+				shard.order = append(shard.order, evictKey)
+				break
+			}
+			delete(shard.entries, evictKey)
+		}
+
+		owned := &retryWriteSlot{
+			done:      make(chan struct{}),
+			createdAt: now,
+			inFlight:  true,
+		}
+		shard.entries[key] = owned
+		shard.order = append(shard.order, key)
+		shard.mu.Unlock()
+		return owned, nil, false
 	}
-	shard.mu.Unlock()
-	if !ok {
-		return nil, false
-	}
-	return entry.reply, true
 }
 
-func (c *retryWriteCache) Put(key retryWriteKey, reply wire.Document) {
-	if c == nil || len(reply) == 0 {
+// Complete finalizes an owned retryWriteSlot. Passing a non-empty reply caches
+// it for subsequent replays and wakes any concurrent waiters with that reply;
+// passing nil/empty aborts the reservation so waiters can retry execution.
+func (c *retryWriteCache) Complete(key retryWriteKey, slot *retryWriteSlot, reply wire.Document) {
+	if c == nil || slot == nil {
 		return
 	}
-	stored := wire.Document(bytes.Clone(reply))
+	var stored wire.Document
+	if len(reply) > 0 {
+		stored = wire.Document(bytes.Clone(reply))
+	}
 	now := time.Now().UnixNano()
 	shard := &c.shards[c.shardIndex(key)]
 	shard.mu.Lock()
-	if _, exists := shard.entries[key]; !exists {
-		if len(shard.entries) >= retryWriteCacheCapPerShard && len(shard.order) > 0 {
-			evict := shard.order[0]
-			shard.order = shard.order[1:]
-			delete(shard.entries, evict)
+	if slot.inFlight {
+		if len(stored) > 0 {
+			slot.reply = stored
+			slot.createdAt = now
+		} else if shard.entries[key] == slot {
+			delete(shard.entries, key)
 		}
-		shard.order = append(shard.order, key)
-	}
-	shard.entries[key] = retryWriteEntry{
-		reply:     stored,
-		createdAt: now,
+		slot.inFlight = false
+		if slot.done != nil {
+			close(slot.done)
+			slot.done = nil
+		}
 	}
 	shard.mu.Unlock()
 }

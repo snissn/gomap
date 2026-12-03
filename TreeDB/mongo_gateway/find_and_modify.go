@@ -302,24 +302,57 @@ func (s *Server) findAndModifyRemoveResponse(name string, query wire.Document, s
 		if len(res.docs) == 0 {
 			return marshalFindAndModifyRemoveResponse(nil, false, projection)
 		}
-		targetDoc := res.docs[0]
-		key, _, err := prepareInsertDocument(targetDoc, col.MetaView().Options.DocumentFormat)
+		key, _, err := prepareInsertDocument(res.docs[0], col.MetaView().Options.DocumentFormat)
 		if err != nil {
 			return commandError(commandCodeBadValue, "BadValue", err.Error())
 		}
-		resp, err := marshalFindAndModifyRemoveResponse(targetDoc, true, projection)
+		if s.filterWriteSelectedHook != nil {
+			s.filterWriteSelectedHook()
+		}
+		materializer, err := storedDocumentMaterializerForCollection(col)
 		if err != nil {
 			return commandError(commandCodeBadValue, "BadValue", err.Error())
 		}
-		if wire.HeaderLen+4+1+len(resp) > int(s.maxMessageLength()) {
-			return commandError(commandCodeBadValue, "BadValue", "findAndModify response too large")
+		var (
+			predicateMatched bool
+			before           wire.Document
+			resp             wire.Document
+		)
+		deleted, delErr := col.DeleteDocumentIf(key, func(stored []byte) (bool, error) {
+			predicateMatched = false
+			before = before[:0]
+			resp = nil
+			raw, err := storedDocumentToBSON(col, materializer, stored)
+			if err != nil {
+				return false, err
+			}
+			match, err := documentMatchesPlan(raw, plan)
+			if err != nil || !match {
+				return false, err
+			}
+			before = append(before[:0], raw...)
+			candidateResp, err := marshalFindAndModifyRemoveResponse(before, true, projection)
+			if err != nil {
+				return false, err
+			}
+			if wire.HeaderLen+4+1+len(candidateResp) > int(s.maxMessageLength()) {
+				return false, errors.New("findAndModify response too large")
+			}
+			predicateMatched = true
+			resp = candidateResp
+			return true, nil
+		})
+		if materializer != nil {
+			_ = materializer.Close()
 		}
-		if err := col.Delete(key); err != nil {
-			return commandError(commandCodeBadValue, "BadValue", err.Error())
+		if delErr != nil {
+			return commandError(commandCodeBadValue, "BadValue", delErr.Error())
 		}
-		return resp, nil
+		if deleted && predicateMatched {
+			return resp, nil
+		}
 	}
-	return marshalFindAndModifyRemoveResponse(nil, false, projection)
+	return commandError(commandCodeBadValue, "BadValue", fmt.Sprintf("Mongo gateway findAndModify remove exceeded %d predicate-drift retries", mongoFilterWriteMaxAttempts))
 }
 
 func marshalFindAndModifyRemoveResponse(value wire.Document, removed bool, projection compiledProjection) (wire.Document, error) {

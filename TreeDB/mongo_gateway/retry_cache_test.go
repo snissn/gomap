@@ -1,6 +1,7 @@
 package mongogateway
 
 import (
+	"sync"
 	"testing"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -97,4 +98,58 @@ func TestRetryableWritesIdempotentReplayAndTransactionRejection(t *testing.T) {
 		{Key: "$db", Value: "retrydb"},
 	}
 	assertCommandError(t, serveCommand(t, server, 11, noLsid), "BadValue")
+}
+
+func TestRetryableWritesConcurrentInFlightDeduplicates(t *testing.T) {
+	server := newMongoCompatibilityMatrixServer(t)
+
+	assertOK(t, serveCommand(t, server, 1, bson.D{
+		{Key: "insert", Value: "counters"},
+		{Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: "c1"}, {Key: "n", Value: int64(0)}}}},
+		{Key: "$db", Value: "concdb"},
+	}))
+
+	sessionUUID := bson.Binary{Subtype: 0x04, Data: []byte{9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 1, 2, 3, 4, 5, 6}}
+	lsid := bson.D{{Key: "id", Value: sessionUUID}}
+
+	const rounds = 16
+	const workers = 8
+	for round := 1; round <= rounds; round++ {
+		incCmd := bson.D{
+			{Key: "update", Value: "counters"},
+			{Key: "updates", Value: bson.A{bson.D{
+				{Key: "q", Value: bson.D{{Key: "_id", Value: "c1"}}},
+				{Key: "u", Value: bson.D{{Key: "$inc", Value: bson.D{{Key: "n", Value: int64(1)}}}}},
+			}}},
+			{Key: "lsid", Value: lsid},
+			{Key: "txnNumber", Value: int64(round)},
+			{Key: "$db", Value: "concdb"},
+		}
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		responses := make([]bson.Raw, workers)
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				<-start
+				responses[idx] = serveCommand(t, server, int32(round*100+idx), incCmd)
+			}(w)
+		}
+		close(start)
+		wg.Wait()
+		for w := 0; w < workers; w++ {
+			assertOK(t, responses[w])
+		}
+	}
+
+	found := serveCommand(t, server, 9999, bson.D{
+		{Key: "find", Value: "counters"},
+		{Key: "filter", Value: bson.D{{Key: "_id", Value: "c1"}}},
+		{Key: "$db", Value: "concdb"},
+	})
+	doc := cursorFirstBatch(t, found)[0]
+	if got, _ := doc.Lookup("n").AsInt64OK(); got != rounds {
+		t.Fatalf("concurrent retryable $inc applied %d times across %d rounds (expected exactly %d)", got, rounds, rounds)
+	}
 }

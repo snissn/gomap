@@ -87,3 +87,77 @@ func TestCoveringCountAndDistinctParity(t *testing.T) {
 		t.Fatalf("distinct age len mismatch: indexed=%d unindexed=%d want 15", len(elemsIdx), len(elemsRaw))
 	}
 }
+
+func TestCoveringCountAndDistinctMixedTypeBSONBracketing(t *testing.T) {
+	server := newMongoCompatibilityMatrixServer(t)
+
+	docs := bson.A{
+		bson.D{{Key: "_id", Value: int32(1)}, {Key: "age", Value: int64(15)}},
+		bson.D{{Key: "_id", Value: int32(2)}, {Key: "age", Value: int64(25)}},
+		bson.D{{Key: "_id", Value: int32(3)}, {Key: "age", Value: "hello"}},
+		bson.D{{Key: "_id", Value: int32(4)}, {Key: "age", Value: true}},
+	}
+	for _, coll := range []string{"indexed", "unindexed"} {
+		assertOK(t, serveCommand(t, server, 1, bson.D{
+			{Key: "insert", Value: coll},
+			{Key: "documents", Value: docs},
+			{Key: "$db", Value: "mixdb"},
+		}))
+	}
+	assertOK(t, serveCommand(t, server, 2, bson.D{
+		{Key: "createIndexes", Value: "indexed"},
+		{Key: "indexes", Value: bson.A{
+			bson.D{{Key: "key", Value: bson.D{{Key: "age", Value: int32(1)}}}, {Key: "name", Value: "age_1"}},
+		}},
+		{Key: "$db", Value: "mixdb"},
+	}))
+
+	// One-sided numeric ranges must NOT match strings or booleans on BSON v2 indexes.
+	queries := []struct {
+		name  string
+		query bson.D
+		want  int64
+	}{
+		{name: "gte_20", query: bson.D{{Key: "age", Value: bson.D{{Key: "$gte", Value: int64(20)}}}}, want: 1},
+		{name: "lt_20", query: bson.D{{Key: "age", Value: bson.D{{Key: "$lt", Value: int64(20)}}}}, want: 1},
+		{name: "between_10_30", query: bson.D{{Key: "age", Value: bson.D{{Key: "$gte", Value: int64(10)}, {Key: "$lte", Value: int64(30)}}}}, want: 2},
+		{name: "gte_string", query: bson.D{{Key: "age", Value: bson.D{{Key: "$gte", Value: "a"}}}}, want: 1},
+	}
+	for i, tc := range queries {
+		gotIdx := serveCommand(t, server, int32(10+i), bson.D{{Key: "count", Value: "indexed"}, {Key: "query", Value: tc.query}, {Key: "$db", Value: "mixdb"}})
+		gotRaw := serveCommand(t, server, int32(20+i), bson.D{{Key: "count", Value: "unindexed"}, {Key: "query", Value: tc.query}, {Key: "$db", Value: "mixdb"}})
+		assertOK(t, gotIdx)
+		assertOK(t, gotRaw)
+		nIdx, _ := gotIdx.Lookup("n").AsInt64OK()
+		nRaw, _ := gotRaw.Lookup("n").AsInt64OK()
+		if nIdx != tc.want || nIdx != nRaw {
+			t.Fatalf("%s: count indexed=%d unindexed=%d want=%d", tc.name, nIdx, nRaw, tc.want)
+		}
+	}
+
+	// Distinct with one-sided numeric range must return only [25], matching unindexed.
+	distIdx := serveCommand(t, server, 30, bson.D{
+		{Key: "distinct", Value: "indexed"},
+		{Key: "key", Value: "age"},
+		{Key: "query", Value: bson.D{{Key: "age", Value: bson.D{{Key: "$gte", Value: int64(20)}}}}},
+		{Key: "$db", Value: "mixdb"},
+	})
+	distRaw := serveCommand(t, server, 31, bson.D{
+		{Key: "distinct", Value: "unindexed"},
+		{Key: "key", Value: "age"},
+		{Key: "query", Value: bson.D{{Key: "age", Value: bson.D{{Key: "$gte", Value: int64(20)}}}}},
+		{Key: "$db", Value: "mixdb"},
+	})
+	assertOK(t, distIdx)
+	assertOK(t, distRaw)
+	valsIdx, _ := distIdx.Lookup("values").ArrayOK()
+	valsRaw, _ := distRaw.Lookup("values").ArrayOK()
+	elemsIdx, _ := valsIdx.Values()
+	elemsRaw, _ := valsRaw.Values()
+	if len(elemsIdx) != 1 || len(elemsRaw) != 1 {
+		t.Fatalf("distinct mixed-type gte_20 len indexed=%d unindexed=%d want 1", len(elemsIdx), len(elemsRaw))
+	}
+	if v, _ := elemsIdx[0].AsInt64OK(); v != 25 {
+		t.Fatalf("distinct mixed-type gte_20 val=%v want 25", elemsIdx[0])
+	}
+}

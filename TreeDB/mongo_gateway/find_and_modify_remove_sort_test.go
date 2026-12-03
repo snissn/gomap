@@ -122,3 +122,139 @@ func TestOfficialDriverFindOneAndDeleteSorted(t *testing.T) {
 		t.Fatalf("expected _id=b, got %v", popped["_id"])
 	}
 }
+
+func TestFindAndModifyRemoveAtomicDriftAndConcurrentDelete(t *testing.T) {
+	t.Run("PredicateDriftRetriesNextMatch", func(t *testing.T) {
+		server := newMongoCompatibilityMatrixServer(t)
+		assertOK(t, serveCommand(t, server, 1, bson.D{
+			{Key: "insert", Value: "jobs"},
+			{Key: "documents", Value: bson.A{
+				bson.D{{Key: "_id", Value: "j1"}, {Key: "priority", Value: int32(1)}, {Key: "status", Value: "queued"}},
+				bson.D{{Key: "_id", Value: "j2"}, {Key: "priority", Value: int32(2)}, {Key: "status", Value: "queued"}},
+			}},
+			{Key: "$db", Value: "driftdb"},
+		}))
+
+		mutatedOnce := false
+		server.filterWriteSelectedHook = func() {
+			if mutatedOnce {
+				return
+			}
+			mutatedOnce = true
+			// Concurrently mark j1 as claimed before DeleteDocumentIf executes.
+			assertOK(t, serveCommand(t, server, 2, bson.D{
+				{Key: "update", Value: "jobs"},
+				{Key: "updates", Value: bson.A{bson.D{
+					{Key: "q", Value: bson.D{{Key: "_id", Value: "j1"}}},
+					{Key: "u", Value: bson.D{{Key: "$set", Value: bson.D{{Key: "status", Value: "claimed"}}}}},
+				}}},
+				{Key: "$db", Value: "driftdb"},
+			}))
+		}
+		defer func() { server.filterWriteSelectedHook = nil }()
+
+		rem := serveCommand(t, server, 3, bson.D{
+			{Key: "findAndModify", Value: "jobs"},
+			{Key: "query", Value: bson.D{{Key: "status", Value: "queued"}}},
+			{Key: "sort", Value: bson.D{{Key: "priority", Value: int32(1)}}},
+			{Key: "remove", Value: true},
+			{Key: "$db", Value: "driftdb"},
+		})
+		assertOK(t, rem)
+		valDoc, ok := rem.Lookup("value").DocumentOK()
+		if !ok {
+			t.Fatalf("expected document value, got %s", rem)
+		}
+		if id, _ := valDoc.Lookup("_id").StringValueOK(); id != "j2" {
+			t.Fatalf("expected drift retry to remove j2, got %q", id)
+		}
+		// j1 must NOT have been deleted.
+		j1 := serveCommand(t, server, 4, bson.D{{Key: "find", Value: "jobs"}, {Key: "filter", Value: bson.D{{Key: "_id", Value: "j1"}}}, {Key: "$db", Value: "driftdb"}})
+		if len(cursorFirstBatch(t, j1)) != 1 {
+			t.Fatalf("expected drifted doc j1 to remain intact")
+		}
+	})
+
+	t.Run("CapturesLivePreImage", func(t *testing.T) {
+		server := newMongoCompatibilityMatrixServer(t)
+		assertOK(t, serveCommand(t, server, 1, bson.D{
+			{Key: "insert", Value: "jobs"},
+			{Key: "documents", Value: bson.A{
+				bson.D{{Key: "_id", Value: "j1"}, {Key: "status", Value: "queued"}, {Key: "payload", Value: "v1"}},
+			}},
+			{Key: "$db", Value: "livedb"},
+		}))
+
+		updatedOnce := false
+		server.filterWriteSelectedHook = func() {
+			if updatedOnce {
+				return
+			}
+			updatedOnce = true
+			assertOK(t, serveCommand(t, server, 2, bson.D{
+				{Key: "update", Value: "jobs"},
+				{Key: "updates", Value: bson.A{bson.D{
+					{Key: "q", Value: bson.D{{Key: "_id", Value: "j1"}}},
+					{Key: "u", Value: bson.D{{Key: "$set", Value: bson.D{{Key: "payload", Value: "v2"}}}}},
+				}}},
+				{Key: "$db", Value: "livedb"},
+			}))
+		}
+		defer func() { server.filterWriteSelectedHook = nil }()
+
+		rem := serveCommand(t, server, 3, bson.D{
+			{Key: "findAndModify", Value: "jobs"},
+			{Key: "query", Value: bson.D{{Key: "status", Value: "queued"}}},
+			{Key: "remove", Value: true},
+			{Key: "$db", Value: "livedb"},
+		})
+		assertOK(t, rem)
+		valDoc, ok := rem.Lookup("value").DocumentOK()
+		if !ok {
+			t.Fatalf("expected document value, got %s", rem)
+		}
+		if payload, _ := valDoc.Lookup("payload").StringValueOK(); payload != "v2" {
+			t.Fatalf("expected live pre-image payload=v2, got %q", payload)
+		}
+	})
+
+	t.Run("ConcurrentDeleteReturnsNotRemoved", func(t *testing.T) {
+		server := newMongoCompatibilityMatrixServer(t)
+		assertOK(t, serveCommand(t, server, 1, bson.D{
+			{Key: "insert", Value: "jobs"},
+			{Key: "documents", Value: bson.A{
+				bson.D{{Key: "_id", Value: "j1"}, {Key: "status", Value: "queued"}},
+			}},
+			{Key: "$db", Value: "racedb"},
+		}))
+
+		deletedOnce := false
+		server.filterWriteSelectedHook = func() {
+			if deletedOnce {
+				return
+			}
+			deletedOnce = true
+			assertOK(t, serveCommand(t, server, 2, bson.D{
+				{Key: "delete", Value: "jobs"},
+				{Key: "deletes", Value: bson.A{bson.D{{Key: "q", Value: bson.D{{Key: "_id", Value: "j1"}}}, {Key: "limit", Value: int32(1)}}}},
+				{Key: "$db", Value: "racedb"},
+			}))
+		}
+		defer func() { server.filterWriteSelectedHook = nil }()
+
+		rem := serveCommand(t, server, 3, bson.D{
+			{Key: "findAndModify", Value: "jobs"},
+			{Key: "query", Value: bson.D{{Key: "status", Value: "queued"}}},
+			{Key: "remove", Value: true},
+			{Key: "$db", Value: "racedb"},
+		})
+		assertOK(t, rem)
+		leo, _ := rem.Lookup("lastErrorObject").DocumentOK()
+		if n, _ := leo.Lookup("n").AsInt64OK(); n != 0 {
+			t.Fatalf("expected n=0 when doc was concurrently deleted, got %d", n)
+		}
+		if rem.Lookup("value").Type != bson.TypeNull {
+			t.Fatalf("expected value=null when doc was concurrently deleted, got %v", rem.Lookup("value").Type)
+		}
+	})
+}

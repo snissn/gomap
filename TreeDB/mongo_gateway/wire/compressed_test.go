@@ -2,9 +2,11 @@ package wire
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"testing"
 
+	"github.com/snissn/compress/zstd"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
@@ -67,5 +69,29 @@ func TestOpCompressedRejectsZipBombAndNested(t *testing.T) {
 	nested[8] = byte(CompressorNoop)
 	if _, err := ParseCompressedInto(nested, nil, 1024); !errors.Is(err, ErrMalformed) {
 		t.Fatalf("expected ErrMalformed for nested OP_COMPRESSED, got %v", err)
+	}
+
+	// Zstd zip-bomb: header claims uncompressedSize=64 (<= maxMessageLength=1024),
+	// but the zstd stream actually expands to 1 MiB. Decoding must fail closed
+	// during decompression without expanding past uncompressedSize even when a
+	// larger reusable dst buffer is supplied.
+	enc, err := zstd.NewWriter(nil)
+	if err != nil {
+		t.Fatalf("zstd.NewWriter: %v", err)
+	}
+	defer enc.Close()
+	bombPayload := enc.EncodeAll(make([]byte, 1<<20), nil)
+	bombFrame := make([]byte, opCompressedHeaderLen+len(bombPayload))
+	binary.LittleEndian.PutUint32(bombFrame[0:4], uint32(OpMsg))
+	binary.LittleEndian.PutUint32(bombFrame[4:8], 64)
+	bombFrame[8] = byte(CompressorZstd)
+	copy(bombFrame[opCompressedHeaderLen:], bombPayload)
+
+	if _, err := ParseCompressedInto(bombFrame, nil, 1024); !errors.Is(err, ErrMalformed) {
+		t.Fatalf("expected ErrMalformed for zstd zip-bomb (nil dst), got %v", err)
+	}
+	reusedDst := make([]byte, 0, 4096)
+	if _, err := ParseCompressedInto(bombFrame, reusedDst, 1024); !errors.Is(err, ErrMalformed) {
+		t.Fatalf("expected ErrMalformed for zstd zip-bomb (reused dst), got %v", err)
 	}
 }

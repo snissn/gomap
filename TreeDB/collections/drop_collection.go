@@ -19,6 +19,10 @@ import (
 // in-memory write domain state. It returns (false, nil) when the collection does
 // not exist.
 func (m *CollectionManager) DropCollection(name string) (bool, error) {
+	return m.dropCollectionWithCommandWALIntent(name, nil)
+}
+
+func (m *CollectionManager) dropCollectionWithCommandWALIntent(name string, replay *backenddb.CommandWALIntent) (bool, error) {
 	if m == nil {
 		return false, fmt.Errorf("collections: nil manager")
 	}
@@ -28,7 +32,7 @@ func (m *CollectionManager) DropCollection(name string) (bool, error) {
 	if strings.TrimSpace(name) == "" {
 		return false, fmt.Errorf("collections: collection name must be non-empty")
 	}
-	if m.nativeJSON != nil {
+	if m.nativeJSON != nil && replay == nil {
 		return m.nativeJSON.DropCollection(name)
 	}
 	if m.db == nil {
@@ -37,11 +41,13 @@ func (m *CollectionManager) DropCollection(name string) (bool, error) {
 
 	// Flush buffered writes and stop any update combiner for this collection so
 	// buffered state cannot resurrect or race with a subsequent recreate.
-	if err := m.FlushAll(); err != nil {
-		return false, err
-	}
-	if domain := m.existingWriteDomainForCollection(name); domain != nil {
-		domain.stopUpdateCombiner()
+	if replay == nil {
+		if err := m.FlushAll(); err != nil {
+			return false, err
+		}
+		if domain := m.existingWriteDomainForCollection(name); domain != nil {
+			domain.stopUpdateCombiner()
+		}
 	}
 
 	snap := m.db.AcquireSnapshot()
@@ -54,15 +60,26 @@ func (m *CollectionManager) DropCollection(name string) (bool, error) {
 		return false, err
 	}
 	if catalog == nil {
+		if replay != nil {
+			if err := m.db.PublishStagedCommandWALNoop(replay, false); err != nil {
+				return false, err
+			}
+		}
 		return false, nil
 	}
 
 	rootNames := collectionRootNames(catalog.meta)
-	entries := make([]systemTargetEntry, 0, 1+len(rootNames))
-	entries = append(entries, systemTargetEntry{
-		key:   []byte(systemCollectionMetaKey(name)),
-		flags: node.FlagTombstone,
-	})
+	entries := make([]systemTargetEntry, 0, 2+len(rootNames))
+	entries = append(entries,
+		systemTargetEntry{
+			key:   []byte(systemCollectionMetaKey(name)),
+			flags: node.FlagTombstone,
+		},
+		systemTargetEntry{
+			key:   []byte(nativeCatalogIncarnationPrefix + name),
+			flags: node.FlagTombstone,
+		},
+	)
 	for _, rootName := range rootNames {
 		entries = append(entries, systemTargetEntry{
 			key:   []byte(systemCollectionRootKey(rootName)),
@@ -73,10 +90,33 @@ func (m *CollectionManager) DropCollection(name string) (bool, error) {
 		return bytes.Compare(entries[i].key, entries[j].key) < 0
 	})
 
-	if _, _, err := m.db.PublishOrderedRootDeltaGroupWithSystemDeltaBuilder(nil, func([]uint64) (iterator.UnsafeIterator, error) {
-		return &systemTargetIterator{entries: entries}, nil
-	}); err != nil {
-		return false, err
+	if m.db.CommandWALEnabled() || replay != nil {
+		intent := replay
+		if intent == nil {
+			intent, err = m.db.NewCommandWALIntent(
+				commitlog.CommandKindCatalogDropCollection,
+				commitlog.CommandScopeCatalog,
+				commitlog.PayloadFormatCatalogDropCollectionV1,
+				[]byte(name),
+			)
+			if err != nil {
+				return false, err
+			}
+		}
+		if err := m.withCommandWALPublishCoordinatorForIntent(intent, func() error {
+			_, _, publishErr := m.db.PublishStagedOrderedRootDeltaGroupWithPreflightCommandWALContextAndSystemDeltaBuilder(nil, nil, intent, func(_ backenddb.CommandWALPublishContext, _ []uint64) (iterator.UnsafeIterator, error) {
+				return &systemTargetIterator{entries: entries}, nil
+			})
+			return publishErr
+		}); err != nil {
+			return false, err
+		}
+	} else {
+		if _, _, err := m.db.PublishOrderedRootDeltaGroupWithSystemDeltaBuilder(nil, func([]uint64) (iterator.UnsafeIterator, error) {
+			return &systemTargetIterator{entries: entries}, nil
+		}); err != nil {
+			return false, err
+		}
 	}
 
 	m.domainMu.Lock()
@@ -196,12 +236,17 @@ func (m *NativeJSONManager) DropCollection(name string) (dropped bool, resultErr
 	return true, nil
 }
 
-func replayCatalogDropCollectionCommandWAL(db *backenddb.DB, env commitlog.CommandEnvelope) error {
+func replayCatalogDropCollectionCommandWAL(db *backenddb.DB, env commitlog.CommandEnvelope) (replayErr error) {
 	name := string(env.Payload)
 	if strings.TrimSpace(name) == "" {
 		return commitlog.ErrCorrupt
 	}
-	mgr := NewCommandWALReplayCollectionManager(db)
-	_, err := mgr.DropCollection(name)
+	manager := newCommandWALReplayCollectionManager(db)
+	defer func() { replayErr = errors.Join(replayErr, manager.Close()) }()
+	intent, err := db.NewCommandWALReplayIntent(env)
+	if err != nil {
+		return err
+	}
+	_, err = manager.dropCollectionWithCommandWALIntent(name, intent)
 	return err
 }

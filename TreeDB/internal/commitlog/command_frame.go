@@ -150,8 +150,8 @@ const (
 	PayloadFormatCollectionSplitVectorInsertV1  PayloadFormat = 15
 	PayloadFormatCollectionVectorPrepareV1      PayloadFormat = 16
 	PayloadFormatCatalogIndexMutationV1         PayloadFormat = 17
-	PayloadFormatCatalogDropCollectionV1        PayloadFormat = 18
 	PayloadFormatCollectionRewriteTextIndexV1   PayloadFormat = 18
+	PayloadFormatCatalogDropCollectionV1        PayloadFormat = 19
 )
 
 // RawKVOp is a deterministic raw key/value mutation inside a RawKVBatch
@@ -2329,7 +2329,7 @@ func validateCommandEnvelopePayload(env CommandEnvelope) error {
 	case CommandKindCatalogCreateCollection:
 		return validateCatalogCreateCollectionPayload(env.Payload)
 	case CommandKindCatalogDropCollection:
-		if len(env.Payload) == 0 {
+		if len(env.Payload) == 0 || len(bytes.TrimSpace(env.Payload)) == 0 {
 			return ErrCorrupt
 		}
 		return nil

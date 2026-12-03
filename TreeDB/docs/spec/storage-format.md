@@ -3348,6 +3348,7 @@ Current command kinds:
 | 105 | `CollectionPersistPartitionLive` | collection | `CollectionRebuildVectorIndexV1` | deterministic standalone partition-live carrier publication; never authorizes a collection-row or column-graph rebuild |
 | 108 | `CollectionRewriteTextIndex` | collection | `CollectionRewriteTextIndexV1` | deterministic collection text-v2 index rewrite/merge maintenance command |
 | 200 | `CatalogCreateCollection` | catalog | `CatalogCreateCollectionV1` | deterministic catalog create-collection command; old placeholder name is an alias only |
+| 202 | `CatalogDropCollection` | catalog | `CatalogDropCollectionV1` | deterministic catalog drop-collection command; tombstones collection metadata and registered roots |
 | 300 | `DurablePrefixBarrier` | system | `DurablePrefixBarrierV1` | active V2 empty durable-frontier record used by explicit sync with no user mutation |
 
 Current payload format IDs:
@@ -3368,6 +3369,14 @@ Current payload format IDs:
 | 12 | `CollectionTypedSourceByIDV1` |
 | 13 | `CollectionTypedMetadataByIDV1` |
 | 18 | `CollectionRewriteTextIndexV1` |
+| 19 | `CatalogDropCollectionV1` |
+
+Format 19 (`CatalogDropCollectionV1`) is accepted only for catalog drop kind
+202 (`CommandScopeCatalog`). Its payload is the raw non-empty UTF-8 collection
+name bytes (empty or whitespace-only payloads fail closed as corrupt). Replay
+tombstones the collection's system metadata, incarnation marker, and registered
+root entries; replaying a drop for an already-absent collection publishes an
+idempotent no-op boundary that advances `AppliedCommandLSN`.
 
 Format 13 is accepted only for collection update kind 102. Its little-endian
 payload is u16 version 1, u64 schema hash, u32 column count, u32 row count, then

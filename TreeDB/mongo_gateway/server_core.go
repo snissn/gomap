@@ -1016,24 +1016,37 @@ func (s *Server) commandResponse(ctx context.Context, name string, command wire.
 		}
 	}
 	var (
-		retryKey retryWriteKey
-		hasRetry bool
+		retryCache *retryWriteCache
+		retryKey   retryWriteKey
+		retrySlot  *retryWriteSlot
 	)
 	if !s.clusterSubmitterConfigured() && isRetryableWriteCommand(name) {
 		if key, ok := extractRetryWriteKey(command); ok {
-			retryKey, hasRetry = key, true
-			if cached, hit := s.retryWriteCacheForServer().Get(retryKey); hit {
+			retryKey = key
+			retryCache = s.retryWriteCacheForServer()
+			var (
+				cached wire.Document
+				hit    bool
+			)
+			retrySlot, cached, hit = retryCache.Reserve(retryKey)
+			if hit {
 				return cached, nil
 			}
+			defer func() {
+				if retrySlot != nil {
+					if err == nil && len(response) > 0 {
+						retryCache.Complete(retryKey, retrySlot, response)
+					} else {
+						retryCache.Complete(retryKey, retrySlot, nil)
+					}
+				}
+			}()
 		}
 	}
 	if standaloneWriteCommand(name) && !s.clusterSubmitterConfigured() {
 		response, err = s.standaloneWriteCommandResponse(ctx, name, command, sequences, cursorOwner)
 	} else {
 		response, err = s.dispatchCommandResponse(ctx, name, command, sequences, cursorOwner)
-	}
-	if hasRetry && err == nil && len(response) > 0 {
-		s.retryWriteCacheForServer().Put(retryKey, response)
 	}
 	return response, err
 }
