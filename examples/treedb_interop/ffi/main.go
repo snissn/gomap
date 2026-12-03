@@ -1,0 +1,82 @@
+package main
+
+/*
+#include <stdint.h>
+*/
+import "C"
+import (
+	"github.com/snissn/gomap/examples/treedb_interop/ops"
+	"unsafe"
+)
+
+func main() {}
+
+//export tdb_open
+func tdb_open(p *C.char, n C.uint32_t) C.uint64_t {
+	if p == nil || n == 0 || n > 4096 {
+		return 0
+	}
+	d, e := ops.Open(C.GoStringN(p, C.int(n)))
+	if e != nil {
+		return 0
+	}
+	return C.uint64_t(ops.Register(d))
+}
+
+//export tdb_close
+func tdb_close(h C.uint64_t) C.int32_t { return C.int32_t(ops.Close(uint64(h))) }
+
+//export tdb_verify
+func tdb_verify(h C.uint64_t) C.int32_t { return C.int32_t(ops.Use(uint64(h), ops.Verify)) }
+
+//export tdb_io
+func tdb_io(h C.uint64_t, op, n, kw, vw C.uint32_t, k, v *C.uint8_t) C.int32_t {
+	if !ops.ValidShape(int(n), int(kw), int(vw)) || k == nil || (vw > 0 && v == nil) {
+		return C.int32_t(ops.Invalid)
+	}
+	ks := unsafe.Slice((*byte)(unsafe.Pointer(k)), int(n)*int(kw))
+	vs := unsafe.Slice((*byte)(unsafe.Pointer(v)), int(n)*int(vw))
+	return C.int32_t(ops.Use(uint64(h), func(d *ops.DB) int32 { return ops.IO(d, int(op), int(n), int(kw), int(vw), ks, vs) }))
+}
+
+// tdb_scan8x128 copies a bounded sorted range into caller-owned buffers.
+// The start is inclusive; the public iterator view and its bytes never escape Go.
+// This fixed-shape fixture deliberately rejects other key/value widths.
+//
+//export tdb_scan8x128
+func tdb_scan8x128(h C.uint64_t, start *C.uint8_t, max C.uint32_t, keys, values *C.uint8_t) C.int32_t {
+	if start == nil || max == 0 || max > 1024 || keys == nil || values == nil {
+		return C.int32_t(ops.Invalid)
+	}
+	return C.int32_t(ops.Use(uint64(h), func(d *ops.DB) int32 {
+		it, e := d.Iterator(unsafe.Slice((*byte)(unsafe.Pointer(start)), 8), nil)
+		if e != nil {
+			return ops.Failure
+		}
+		defer it.Close()
+		k := unsafe.Slice((*byte)(unsafe.Pointer(keys)), int(max)*8)
+		v := unsafe.Slice((*byte)(unsafe.Pointer(values)), int(max)*128)
+		i := 0
+		for ; i < int(max) && it.Valid(); it.Next() {
+			if len(it.Key()) != 8 || len(it.Value()) != 128 {
+				return ops.WrongLength
+			}
+			copy(k[8*i:], it.Key())
+			copy(v[128*i:], it.Value())
+			i++
+		}
+		if it.Error() != nil {
+			return ops.Failure
+		}
+		return int32(i)
+	}))
+}
+
+//export tdb_go_heap_stats
+func tdb_go_heap_stats(bytes, objects *C.uint64_t) {
+	if bytes == nil || objects == nil {
+		return
+	}
+	b, o := ops.HeapTotals()
+	*bytes, *objects = C.uint64_t(b), C.uint64_t(o)
+}
