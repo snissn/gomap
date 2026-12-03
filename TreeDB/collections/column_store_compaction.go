@@ -123,8 +123,88 @@ func (c *Collection) ColumnStoreCompact(ctx context.Context, opts ColumnStoreCom
 		return stats, err
 	}
 	unlock := c.lockMutation()
-	defer unlock.Unlock()
-	return c.columnStoreCompact(ctx, opts)
+	stats, err := c.columnStoreCompact(ctx, opts)
+	unlock.Unlock()
+	if stats.Compacted {
+		c.invalidateTypedGraphPublication()
+		c.invalidateOnlineVectorStates()
+		c.closeCollectionAndSiblingVectorIndexPreparedSearchCaches()
+	}
+	return stats, err
+}
+
+func (c *Collection) invalidateTypedGraphPublication() {
+	if c == nil || c.db == nil {
+		return
+	}
+	coord := c.collectionSchemaCoordinator()
+	if coord == nil {
+		return
+	}
+	coord.typedPublicationDebtMu.Lock()
+	defer coord.typedPublicationDebtMu.Unlock()
+	defer coord.wakeTypedGraphPublicationWaitersLocked()
+	for {
+		state := coord.typedPublication.Load()
+		if state == nil || state.invalid {
+			return
+		}
+		invalid := *state
+		invalid.invalid = true
+		if coord.typedPublication.CompareAndSwap(state, &invalid) {
+			return
+		}
+	}
+}
+
+func (c *Collection) closeCollectionAndSiblingVectorIndexPreparedSearchCaches() {
+	if c == nil {
+		return
+	}
+	_ = c.CloseVectorIndexPreparedSearchCache()
+	name := c.currentMeta().Name
+	seen := map[*Collection]struct{}{c: {}}
+	var siblings []*Collection
+	if c.manager != nil {
+		c.manager.collectionsMu.RLock()
+		for handle := range c.manager.collections {
+			if handle == nil {
+				continue
+			}
+			if _, ok := seen[handle]; ok {
+				continue
+			}
+			if handle.currentMeta().Name == name {
+				seen[handle] = struct{}{}
+				siblings = append(siblings, handle)
+			}
+		}
+		c.manager.collectionsMu.RUnlock()
+	}
+	if coord := c.collectionSchemaCoordinator(); coord != nil {
+		for _, domain := range coord.snapshotDomains() {
+			if domain.manager == nil {
+				continue
+			}
+			domain.manager.collectionsMu.RLock()
+			for handle := range domain.manager.collections {
+				if handle == nil {
+					continue
+				}
+				if _, ok := seen[handle]; ok {
+					continue
+				}
+				if handle.currentMeta().Name == name {
+					seen[handle] = struct{}{}
+					siblings = append(siblings, handle)
+				}
+			}
+			domain.manager.collectionsMu.RUnlock()
+		}
+	}
+	for _, handle := range siblings {
+		_ = handle.CloseVectorIndexPreparedSearchCache()
+	}
 }
 
 func (c *Collection) columnStoreCompact(ctx context.Context, opts ColumnStoreCompactOptions) (ColumnStoreCompactStats, error) {
@@ -138,10 +218,6 @@ func (c *Collection) columnStoreCompact(ctx context.Context, opts ColumnStoreCom
 	}
 	stats.PreviousGeneration = state.manifest.Generation
 	stats.ManifestRecordsBefore = len(state.records)
-
-	if err := columnStoreCompactionRejectUnsupportedManifestRecords(state.records); err != nil {
-		return stats, err
-	}
 
 	if opts.MergeInsertOnlyParts && state.cfg.PhysicalMutationParts == 0 {
 		forceRecompress := opts.TypedColumnCompression != "" && opts.TypedColumnCompression != state.cfg.TypedColumnCompression
@@ -168,7 +244,10 @@ func (c *Collection) columnStoreCompact(ctx context.Context, opts ColumnStoreCom
 		return stats, nil
 	}
 	stats.RowsCompacted = len(rows)
-	supersededRefs := columnStoreCompactionRefsFromManifestRecords(state.records)
+	supersededRefs, err := columnStoreCompactionAllSupersededRefs(state.records, state.manifest.Generation, state.cfg.AssetManager.Namespace)
+	if err != nil {
+		return stats, err
+	}
 	if err := ctx.Err(); err != nil {
 		return stats, err
 	}
@@ -339,6 +418,7 @@ func (c *Collection) columnStoreCompact(ctx context.Context, opts ColumnStoreCom
 	c.setMeta(updatedMeta)
 	c.rememberCatalogAtSystemRoot(newSystemRoot, nextCatalog)
 	c.noteWriteDomainCatalog(newSystemRoot, nextCatalog)
+	c.invalidateTypedGraphPublication()
 	return stats, nil
 }
 
@@ -621,6 +701,8 @@ func columnStoreCompactionManifestDeltaIterator(identityRecord [columnManifestId
 	return &systemTargetIterator{entries: entries}
 }
 
+// columnStoreCompactionRejectUnsupportedManifestRecords is retained for the
+// native compaction path which does not yet invalidate vector graph records.
 func columnStoreCompactionRejectUnsupportedManifestRecords(records []columnManifestRecord) error {
 	for _, record := range records {
 		if bytes.HasPrefix(record.key, columnManifestVectorGraphRecordPrefixBytes) || bytes.HasPrefix(record.key, columnVectorIndexStateRecordPrefixBytes) {
@@ -628,6 +710,66 @@ func columnStoreCompactionRejectUnsupportedManifestRecords(records []columnManif
 		}
 	}
 	return nil
+}
+
+func columnStoreCompactionVectorRefsFromRecord(record columnManifestRecord, activeGeneration uint64, expectedNamespace string) ([]ColumnAssetRef, bool, error) {
+	if bytes.HasPrefix(record.key, columnManifestVectorGraphRecordPrefixBytes) {
+		graph, err := decodeColumnVectorGraphManifestRecord(record.value)
+		if err != nil {
+			return nil, true, fmt.Errorf("collections: decode vector graph manifest record during compaction: %w", err)
+		}
+		refs, err := columnVectorGraphManifestAssetRefsForScan(graph, activeGeneration, expectedNamespace)
+		if err != nil {
+			return nil, true, fmt.Errorf("collections: extract vector graph manifest refs during compaction: %w", err)
+		}
+		return refs, true, nil
+	}
+	if bytes.HasPrefix(record.key, columnVectorIndexStateRecordPrefixBytes) {
+		state, err := decodeColumnVectorIndexStateRecord(record.value)
+		if err != nil {
+			return nil, true, fmt.Errorf("collections: decode vector index state record during compaction: %w", err)
+		}
+		refs, err := columnVectorIndexStateManifestAssetRefsForScan(state, activeGeneration, expectedNamespace)
+		if err != nil {
+			return nil, true, fmt.Errorf("collections: extract vector index state refs during compaction: %w", err)
+		}
+		return refs, true, nil
+	}
+	return nil, false, nil
+}
+
+func columnStoreCompactionAllSupersededRefs(records []columnManifestRecord, activeGeneration uint64, expectedNamespace string) ([]ColumnAssetRef, error) {
+	refs := make([]ColumnAssetRef, 0, len(records))
+	seen := make(map[ColumnAssetRef]struct{}, len(records))
+	appendUnique := func(ref ColumnAssetRef) {
+		if _, dup := seen[ref]; dup {
+			return
+		}
+		seen[ref] = struct{}{}
+		refs = append(refs, ref)
+	}
+	for _, record := range records {
+		if vecRefs, isVec, err := columnStoreCompactionVectorRefsFromRecord(record, activeGeneration, expectedNamespace); err != nil {
+			return nil, err
+		} else if isVec {
+			for _, ref := range vecRefs {
+				appendUnique(ref)
+			}
+			continue
+		}
+		if !bytes.HasPrefix(record.key, columnManifestPartRecordPrefixBytes) &&
+			!bytes.HasPrefix(record.key, columnManifestAggregateMetadataRecordPrefixBytes) &&
+			!bytes.HasPrefix(record.key, columnManifestDictionaryCodesRecordPrefixBytes) &&
+			!bytes.HasPrefix(record.key, columnManifestInt64ValuesRecordPrefixBytes) {
+			continue
+		}
+		part, err := decodeColumnManifestPartRecord(record.value)
+		if err != nil {
+			continue
+		}
+		appendUnique(part.AssetRef)
+	}
+	return refs, nil
 }
 
 func columnStoreCompactionRefsFromManifestRecords(records []columnManifestRecord) []ColumnAssetRef {

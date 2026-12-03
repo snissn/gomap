@@ -441,28 +441,30 @@ func TestColumnStoreCompactPostCompactionWritesAdvanceFromCompactedManifest1953(
 	}
 }
 
-func TestColumnStoreCompactRejectsVectorManifestRecords1953(t *testing.T) {
+func TestColumnStoreCompactRejectsCorruptVectorManifestRecords1953(t *testing.T) {
 	cases := []struct {
 		name string
 		key  []byte
 	}{
-		{name: "graph", key: columnVectorGraphManifestRecordKey("c5-unsupported-vector-graph")},
-		{name: "state", key: columnVectorIndexStateRecordKey("c5-unsupported-vector-state")},
+		{name: "graph", key: columnVectorGraphManifestRecordKey("c5-corrupt-vector-graph")},
+		{name: "state", key: columnVectorIndexStateRecordKey("c5-corrupt-vector-state")},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			batches := [][]columnPhysicalJSONBenchParityEventP0{{
 				{ID: "a", TimeUS: 100, Kind: "commit", Operation: "create", Collection: "app.bsky.feed.post", Did: "did:a"},
+				{ID: "b", TimeUS: 200, Kind: "commit", Operation: "create", Collection: "app.bsky.feed.post", Did: "did:b"},
 			}}
 			_, d, col, closeFn := openTypedColumnLatestVisibleFixture1953(t, nil, batches)
 			defer closeFn()
 
+			deleteTypedColumnEvent1953(t, col, "b")
 			installColumnStoreCompactionManifestRecord1953(t, col, columnManifestRecord{
 				key:   tc.key,
-				value: []byte("unsupported-vector-record-for-c5-compaction-guard"),
+				value: []byte("corrupt-vector-record-for-compaction-decode-guard"),
 			})
-			if _, err := col.ColumnStoreCompact(context.Background(), ColumnStoreCompactOptions{}); !errors.Is(err, ErrColumnQueryPlanUnsupported) || !strings.Contains(err.Error(), "vector") {
-				t.Fatalf("ColumnStoreCompact with vector manifest record err=%v want explicit unsupported vector failure", err)
+			if _, err := col.ColumnStoreCompact(context.Background(), ColumnStoreCompactOptions{}); err == nil || !strings.Contains(err.Error(), "vector") {
+				t.Fatalf("ColumnStoreCompact with corrupt vector manifest record err=%v want explicit vector decode failure", err)
 			}
 
 			// The failed compaction must leave the vector-bearing manifest readable.
