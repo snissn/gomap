@@ -464,7 +464,7 @@ func (cp *CompiledPlan) applyLookup(
 	}
 
 	switch {
-	case spec.ForeignField == "_id" && foreignFmt != collections.DocumentFormatBSON:
+	case spec.ForeignField == "_id" && foreignFmt != collections.DocumentFormatBSON && cp.opts.NullSemantics != NullSemanticsMongo:
 		// Strategy 1: direct _id point lookups.
 		scratch := AcquireExecutorScratch(maxMem)
 		defer scratch.Release()

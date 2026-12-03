@@ -2151,3 +2151,105 @@ func TestMongoGatewayAggregateReviewFixesRound6(t *testing.T) {
 		}
 	})
 }
+
+func TestMongoGatewayAggregateReviewFixesRound7(t *testing.T) {
+	// 1. Canonical Extended JSON scalars in JSON and TemplateV1 collections + foreign _id self-lookup.
+	for _, tc := range []struct {
+		name string
+		fmt  collections.DocumentFormat
+	}{
+		{"json", collections.DocumentFormatJSON},
+		{"template_v1", collections.DocumentFormatTemplateV1},
+	} {
+		t.Run("ExtJSONAndLookupID_"+tc.name, func(t *testing.T) {
+			_, client, cleanup := startOfficialDriverServerWithOptions(t, collections.CollectionOptions{DocumentFormat: tc.fmt})
+			defer cleanup()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+
+			coll := client.Database("r7ext").Collection("nums")
+			if _, err := coll.InsertMany(ctx, []any{
+				bson.D{{Key: "_id", Value: "n1"}, {Key: "x", Value: int32(1)}},
+				bson.D{{Key: "_id", Value: "n2"}, {Key: "x", Value: int32(2)}},
+			}); err != nil {
+				t.Fatalf("InsertMany: %v", err)
+			}
+
+			cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+				{{Key: "$group", Value: bson.D{{Key: "_id", Value: nil}, {Key: "total", Value: bson.D{{Key: "$sum", Value: "$x"}}}}}},
+			})
+			if err != nil {
+				t.Fatalf("Aggregate $sum (%s): %v", tc.name, err)
+			}
+			var rows []bson.M
+			if err := cur.All(ctx, &rows); err != nil {
+				t.Fatalf("All: %v", err)
+			}
+			if len(rows) != 1 || toInt64Test(rows[0]["total"]) != 3 {
+				t.Fatalf("%s $sum got %+v, want total=3", tc.name, rows)
+			}
+
+			// Self-lookup on _id in non-BSON formats
+			cur2, err := coll.Aggregate(ctx, mongo.Pipeline{
+				{{Key: "$match", Value: bson.D{{Key: "_id", Value: "n1"}}}},
+				{{Key: "$lookup", Value: bson.D{
+					{Key: "from", Value: "nums"},
+					{Key: "localField", Value: "_id"},
+					{Key: "foreignField", Value: "_id"},
+					{Key: "as", Value: "self"},
+				}}},
+			})
+			if err != nil {
+				t.Fatalf("Aggregate self-lookup (%s): %v", tc.name, err)
+			}
+			var rows2 []bson.M
+			if err := cur2.All(ctx, &rows2); err != nil {
+				t.Fatalf("All: %v", err)
+			}
+			selfArr, _ := rows2[0]["self"].(bson.A)
+			if len(rows2) != 1 || len(selfArr) != 1 {
+				t.Fatalf("%s self-lookup got %+v, want 1 match", tc.name, rows2)
+			}
+		})
+	}
+
+	// 2. Reject $project overwriting a preceding $sort key, and enforce Mongo type bracketing on $match ranges.
+	t.Run("SortOverwriteRejectAndRangeTypeBracketing", func(t *testing.T) {
+		_, client, cleanup := startOfficialDriverServerWithOptions(t, collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON})
+		defer cleanup()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+
+		coll := client.Database("r7bson").Collection("docs")
+		if _, err := coll.InsertMany(ctx, []any{
+			bson.D{{Key: "_id", Value: "d1"}, {Key: "x", Value: int32(1)}},
+			bson.D{{Key: "_id", Value: "d2"}, {Key: "x", Value: int32(2)}},
+		}); err != nil {
+			t.Fatalf("InsertMany: %v", err)
+		}
+
+		if _, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$sort", Value: bson.D{{Key: "x", Value: int32(1)}}}},
+			{{Key: "$project", Value: bson.D{{Key: "_id", Value: int32(0)}, {Key: "x", Value: bson.D{{Key: "$multiply", Value: bson.A{"$x", int32(-1)}}}}}}},
+		}); err == nil {
+			t.Fatalf("expected error when $project overwrites preceding $sort key")
+		}
+
+		cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$match", Value: bson.D{{Key: "x", Value: bson.D{{Key: "$lt", Value: "z"}}}}}},
+			{{Key: "$set", Value: bson.D{{Key: "z", Value: int32(1)}}}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate range type bracketing: %v", err)
+		}
+		var rows []bson.M
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("All: %v", err)
+		}
+		if len(rows) != 0 {
+			t.Fatalf("numeric x < \"z\" matched %d docs, want 0", len(rows))
+		}
+	})
+}

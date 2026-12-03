@@ -101,6 +101,7 @@ type compiledMongoAggregate struct {
 	textSearchPaths    []string
 	idIsIdentity       bool
 	projectedComputed  map[string]struct{}
+	sortKeys           map[string]struct{}
 }
 
 type mongoDBCollectionResolver struct {
@@ -438,6 +439,11 @@ func (s *Server) compileMongoAggregatePipeline(
 						if compiled.projectedComputed == nil {
 							compiled.projectedComputed = make(map[string]struct{})
 						}
+						if hasSort {
+							if _, usedInSort := compiled.sortKeys[ne.Name]; usedInSort {
+								return nil, fmt.Errorf("Mongo gateway aggregate does not support $project overwriting preceding $sort field %q", ne.Name)
+							}
+						}
 						compiled.projectedComputed[ne.Name] = struct{}{}
 						if ne.Name == "_id" {
 							compiled.idIsIdentity = false
@@ -547,6 +553,14 @@ func (s *Server) compileMongoAggregatePipeline(
 							return nil, fmt.Errorf("Mongo gateway aggregate does not support $sort on computed $project field %q", se.Key())
 						}
 					}
+				}
+			}
+			if sortElems, sErr := sortDoc.Elements(); sErr == nil {
+				if compiled.sortKeys == nil {
+					compiled.sortKeys = make(map[string]struct{}, len(sortElems))
+				}
+				for _, se := range sortElems {
+					compiled.sortKeys[se.Key()] = struct{}{}
 				}
 			}
 			compiled.plan.OrderBy = orderBy

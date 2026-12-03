@@ -2,6 +2,7 @@ package query
 
 import (
 	"bytes"
+	"encoding/hex"
 	"fmt"
 	"math"
 	"regexp"
@@ -617,7 +618,11 @@ func (ce *CompiledExpr) evalBinary(tuple []Value, meta RowMeta, arena *ByteArena
 	case OpEq, OpNeq, OpLt, OpLte, OpGt, OpGte:
 		if ce.matchArrayElem && lv.Kind == KindArray && rv.Kind != KindArray {
 			matched := false
+			isRange := ce.binOp == OpLt || ce.binOp == OpLte || ce.binOp == OpGt || ce.binOp == OpGte
 			for _, elem := range lv.Elems {
+				if isRange && (elem.IsNullOrMissing() || rv.IsNullOrMissing() || bsonTypeRank(elem.Kind) != bsonTypeRank(rv.Kind)) {
+					continue
+				}
 				cmp, ok := CompareValues(elem, rv, semantics)
 				if !ok {
 					continue
@@ -652,6 +657,11 @@ func (ce *CompiledExpr) evalBinary(tuple []Value, meta RowMeta, arena *ByteArena
 				return BoolValue(!matched), nil
 			}
 			return BoolValue(matched), nil
+		}
+		if ce.matchArrayElem && (ce.binOp == OpLt || ce.binOp == OpLte || ce.binOp == OpGt || ce.binOp == OpGte) {
+			if lv.IsNullOrMissing() || rv.IsNullOrMissing() || bsonTypeRank(lv.Kind) != bsonTypeRank(rv.Kind) {
+				return BoolValue(false), nil
+			}
 		}
 		cmp, ok := CompareValues(lv, rv, semantics)
 		if !ok {
@@ -1331,6 +1341,33 @@ func parseJSONParserValue(raw []byte, dt jsonparser.ValueType, arena *ByteArena)
 		})
 		if err != nil {
 			return Value{}, err
+		}
+		if len(kv) == 2 && kv[0].Kind == KindString {
+			switch string(kv[0].Bytes) {
+			case "$numberInt", "$numberLong":
+				if kv[1].Kind == KindString {
+					if n, err := strconv.ParseInt(string(kv[1].Bytes), 10, 64); err == nil {
+						return Int64Value(n), nil
+					}
+				}
+			case "$numberDouble":
+				if kv[1].Kind == KindString {
+					if f, err := strconv.ParseFloat(string(kv[1].Bytes), 64); err == nil {
+						return Float64Value(f), nil
+					}
+				}
+			case "$oid":
+				if kv[1].Kind == KindString && len(kv[1].Bytes) == 24 {
+					var oid [12]byte
+					if _, err := hex.Decode(oid[:], kv[1].Bytes); err == nil {
+						return ObjectIDValue(oid), nil
+					}
+				}
+			case "$date":
+				if kv[1].Kind == KindInt64 {
+					return DateTimeValue(kv[1].I64), nil
+				}
+			}
 		}
 		return ObjectValue(kv), nil
 	default:
