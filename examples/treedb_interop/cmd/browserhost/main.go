@@ -104,6 +104,8 @@ func newHandler(d *ops.DB, dir, host string) http.Handler {
 	})
 }
 
+// Preallocated read-only header value slices (len == cap == 1 so Header.Add
+// always allocates a fresh slice rather than mutating the shared backing array).
 var (
 	contentTypeOctetStream = []string{"application/octet-stream"}
 	contentLengthStrings   = func() [maxGetBatch + 1][]string {

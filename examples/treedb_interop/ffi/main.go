@@ -20,7 +20,12 @@ func tdb_open(p *C.char, n C.uint32_t) C.uint64_t {
 	if e != nil {
 		return 0
 	}
-	return C.uint64_t(ops.Register(d))
+	h := ops.Register(d)
+	if h == 0 {
+		_ = d.Close()
+		return 0
+	}
+	return C.uint64_t(h)
 }
 
 //export tdb_close
@@ -76,6 +81,20 @@ func tdb_scan8x128(h C.uint64_t, start *C.uint8_t, max C.uint32_t, keys, values 
 	if start == nil || max == 0 || max > 1024 || keys == nil || values == nil {
 		return C.int32_t(ops.Invalid)
 	}
+	sPtr := uintptr(unsafe.Pointer(start))
+	sEnd := sPtr + 8
+	kLen := uintptr(max) * 8
+	kPtr := uintptr(unsafe.Pointer(keys))
+	kEnd := kPtr + kLen
+	vLen := uintptr(max) * 128
+	vPtr := uintptr(unsafe.Pointer(values))
+	vEnd := vPtr + vLen
+	if sEnd < sPtr || kEnd < kPtr || vEnd < vPtr ||
+		(sPtr < kEnd && kPtr < sEnd) ||
+		(sPtr < vEnd && vPtr < sEnd) ||
+		(kPtr < vEnd && vPtr < kEnd) {
+		return C.int32_t(ops.Invalid)
+	}
 	l, ok := ops.Acquire(uint64(h))
 	if !ok {
 		return C.int32_t(ops.Invalid)
@@ -86,8 +105,8 @@ func tdb_scan8x128(h C.uint64_t, start *C.uint8_t, max C.uint32_t, keys, values 
 		return C.int32_t(ops.Failure)
 	}
 	defer it.Close()
-	k := unsafe.Slice((*byte)(unsafe.Pointer(keys)), int(max)*8)
-	v := unsafe.Slice((*byte)(unsafe.Pointer(values)), int(max)*128)
+	k := unsafe.Slice((*byte)(unsafe.Pointer(keys)), int(kLen))
+	v := unsafe.Slice((*byte)(unsafe.Pointer(values)), int(vLen))
 	i := 0
 	for ; i < int(max) && it.Valid(); it.Next() {
 		if len(it.Key()) != 8 || len(it.Value()) != 128 {

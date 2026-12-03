@@ -303,3 +303,108 @@ func TestHandleIDsAbove256AndConcurrentClose(t *testing.T) {
 		t.Fatalf("close h2: %d", rc)
 	}
 }
+
+func TestLargeValueLogPointerReadCopiesIntoCallerBuffer(t *testing.T) {
+	// Exercise values well above TreeDB's inline pointer threshold (64 KiB compressible)
+	// plus Checkpoint so GetAppend traverses the value-log decode path where returned
+	// slices may not alias a zero-length dst buffer.
+	const largeV = 65536
+	const count = 4
+	dir := t.TempDir()
+	d, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys := make([]byte, count*K)
+	vals := make([]byte, count*largeV)
+	for i := 0; i < count; i++ {
+		Key(keys[i*K:], 1000+i)
+		for j := 0; j < largeV; j++ {
+			vals[i*largeV+j] = byte((i*31 + (j / 64)) & 0xff)
+		}
+	}
+	if rc := IO(d, OpWrite, count, K, largeV, keys, vals); rc != 0 {
+		d.Close()
+		t.Fatalf("write large values: %d", rc)
+	}
+	if err := d.Checkpoint(); err != nil {
+		d.Close()
+		t.Fatalf("checkpoint: %v", err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatal(err)
+	}
+	d, err = Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	// Pre-poison output buffers so a discarded non-aliasing GetAppend slice is caught immediately.
+	out1 := bytes.Repeat([]byte{0xAA}, largeV)
+	if rc := IO(d, OpRead, 1, K, largeV, keys[:K], out1); rc != largeV {
+		t.Fatalf("read large n=1: rc=%d want %d", rc, largeV)
+	}
+	if !bytes.Equal(out1, vals[:largeV]) {
+		t.Fatal("read large n=1: caller buffer did not receive value-log bytes")
+	}
+
+	outN := bytes.Repeat([]byte{0xBB}, count*largeV)
+	if rc := IO(d, OpRead, count, K, largeV, keys, outN); rc != count*largeV {
+		t.Fatalf("read large n=%d: rc=%d want %d", count, rc, count*largeV)
+	}
+	if !bytes.Equal(outN, vals) {
+		t.Fatalf("read large n=%d: caller buffer did not receive value-log bytes", count)
+	}
+}
+
+func TestIONilAndClosedDBReturnErrorWithoutPanic(t *testing.T) {
+	k, v := Buffer(4, 0, true)
+	out := make([]byte, 4*V)
+	for _, tc := range []struct {
+		name string
+		op   int
+		n    int
+	}{
+		{"nil_read_1", OpRead, 1},
+		{"nil_read_4", OpRead, 4},
+		{"nil_write_1", OpWrite, 1},
+		{"nil_write_4", OpWrite, 4},
+	} {
+		if rc := IO(nil, tc.op, tc.n, K, V, k[:tc.n*K], out[:tc.n*V]); rc != Failure && rc != Invalid {
+			t.Fatalf("%s: got rc=%d want Failure/Invalid", tc.name, rc)
+		}
+	}
+
+	d, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		op   int
+		n    int
+	}{
+		{"closed_read_1", OpRead, 1},
+		{"closed_read_4", OpRead, 4},
+		{"closed_write_1", OpWrite, 1},
+		{"closed_write_4", OpWrite, 4},
+	} {
+		buf := out[:tc.n*V]
+		if tc.op == OpWrite {
+			buf = v[:tc.n*V]
+		}
+		if rc := IO(d, tc.op, tc.n, K, V, k[:tc.n*K], buf); rc != Failure {
+			t.Fatalf("%s: got rc=%d want %d", tc.name, rc, Failure)
+		}
+	}
+}
+
+func TestRegisterNilRejected(t *testing.T) {
+	if h := Register(nil); h != 0 {
+		t.Fatalf("Register(nil) returned %d, want 0", h)
+	}
+}

@@ -148,12 +148,17 @@ def main():
                     print(f"{lane} {op_name} w={b} rep={rep+1} {ns_per_key:.1f} ns/key ({ns_per_call:.1f} ns/call)", flush=True)
 
     print("\n=== Median Summary ===")
-    print(f"{'Workload':<16} {'Width':>5} {'Direct Go':>14} {'Native Rust':>14} {'Wasm Hosted':>14} {'Rust Target*':>14} {'Wasm Target*':>14}")
+    print(
+        f"{'Workload':<16} {'Width':>5} {'Direct Go':>14} {'Native Rust':>14} {'Wasm Hosted':>14} "
+        f"{'Rust Target*':>14} {'Wasm Target*':>14} {'Go B/k':>9} {'Go A/k':>8}"
+    )
     for op_name in ["noop_io", "warm_get", "sync_update"]:
         for b in [1, 64]:
             g = st.median(samples[(op_name, b, "go")])
             r = st.median(samples[(op_name, b, "rust")])
             wm = st.median(samples[(op_name, b, "wasm")])
+            gb = st.median(alloc_bytes[(op_name, b, "go")])
+            ga = st.median(alloc_objs[(op_name, b, "go")])
             if op_name == "warm_get":
                 ng = st.median(samples[("noop_io", b, "go")])
                 nr = st.median(samples[("noop_io", b, "rust")])
@@ -163,7 +168,10 @@ def main():
             else:
                 rt = "-"
                 wt = "-"
-            print(f"{op_name:<16} {b:>5} {g:>11.1f} ns {r:>11.1f} ns {wm:>11.1f} ns {rt:>14} {wt:>14}")
+            print(
+                f"{op_name:<16} {b:>5} {g:>11.1f} ns {r:>11.1f} ns {wm:>11.1f} ns "
+                f"{rt:>14} {wt:>14} {gb:>9.1f} {ga:>8.4f}"
+            )
     print("*Target = Direct Go warm_get + (Lane noop_io - Direct Go noop_io)")
 
 

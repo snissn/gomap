@@ -236,7 +236,7 @@ pub extern "C" fn result_ptr() -> *mut u8 {
 #[cfg(target_arch = "wasm32")]
 #[no_mangle]
 pub extern "C" fn check_rows(s: u32, b: u32) -> i32 {
-    if b > 1024 || s as usize + b as usize > N {
+    if b > 1024 || (s as usize) > N || (b as usize) > N - (s as usize) {
         return -1;
     }
     B.with(|a| {

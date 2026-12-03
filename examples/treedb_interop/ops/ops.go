@@ -57,6 +57,9 @@ func IO(d *DB, op, n, kw, vw int, keys, values []byte) int32 {
 	if op == OpNoop {
 		return int32(n * vw)
 	}
+	if d == nil {
+		return Invalid
+	}
 	if op == OpRead {
 		if n == 1 {
 			v, e := d.GetAppend(keys, values[:0:vw])
@@ -68,6 +71,9 @@ func IO(d *DB, op, n, kw, vw int, keys, values []byte) int32 {
 			}
 			if len(v) > vw {
 				return Short
+			}
+			if len(v) > 0 && &v[0] != &values[0] {
+				copy(values, v)
 			}
 			return int32(len(v))
 		}
@@ -81,6 +87,9 @@ func IO(d *DB, op, n, kw, vw int, keys, values []byte) int32 {
 			return 0
 		}
 		b := d.NewBatchWithSize(n)
+		if b == nil {
+			return Failure
+		}
 		defer b.Close()
 		for i := 0; i < n; i++ {
 			if e := b.Set(keys[i*kw:(i+1)*kw], values[i*vw:(i+1)*vw]); e != nil {
@@ -115,6 +124,9 @@ func ioReadMany(d *DB, n, kw, vw int, keys, values []byte) int32 {
 		}
 		if len(v) != vw {
 			return WrongLength
+		}
+		if len(v) > 0 && &v[0] != &dst[0] {
+			copy(dst, v)
 		}
 	}
 	return int32(n * vw)
@@ -167,6 +179,9 @@ func (l Lease) Release() {
 }
 
 func Register(d *DB) uint64 {
+	if d == nil {
+		return 0
+	}
 	handleRegMu.Lock()
 	var idx uint32
 	if n := len(handleFree); n > 0 {
