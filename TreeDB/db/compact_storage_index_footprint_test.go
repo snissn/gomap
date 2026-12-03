@@ -13,6 +13,7 @@ import (
 	"github.com/snissn/gomap/TreeDB/internal/bulk"
 	"github.com/snissn/gomap/TreeDB/internal/iterator"
 	"github.com/snissn/gomap/TreeDB/internal/memtable"
+	"github.com/snissn/gomap/TreeDB/internal/rootpublication"
 	"github.com/snissn/gomap/TreeDB/internal/transactionowner"
 	"github.com/snissn/gomap/TreeDB/node"
 	"github.com/snissn/gomap/TreeDB/page"
@@ -1123,5 +1124,55 @@ func TestCompactStorageFullReclaimsFastProfileIndexChunkSlack(t *testing.T) {
 				t.Fatalf("second CompactStoragePlan(Full) still requires vacuum: %+v", planAfter.RemainingDebt)
 			}
 		})
+	}
+}
+
+func TestStableResourceDependencyObservationMapsStagedOuterLeafManifestPath(t *testing.T) {
+	root := t.TempDir()
+	leafDir := filepath.Join(root, "leaf_vlog")
+	if err := os.MkdirAll(leafDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	tempPath := filepath.Join(leafDir, "manifest.stage.tmp.0000000000000004")
+	publishedName := "manifest.durable.0000000000000004.json"
+	publishedPath := filepath.Join(leafDir, publishedName)
+
+	f, err := os.OpenFile(tempPath, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatalf("OpenFile: %v", err)
+	}
+	defer func() { _ = f.Close() }()
+	if _, err := f.WriteString(`{"version":2}`); err != nil {
+		t.Fatalf("WriteString: %v", err)
+	}
+	if err := os.Link(tempPath, publishedPath); err != nil {
+		t.Fatalf("Link: %v", err)
+	}
+	if err := os.Remove(tempPath); err != nil {
+		t.Fatalf("Remove temp: %v", err)
+	}
+
+	token, err := rootpublication.NewStableResourceToken(rootpublication.StableResourceSpec{
+		Kind:           rootpublication.ResourceOuterLeafManifest,
+		LogicalLane:    "manifest",
+		ResourceID:     publishedName,
+		Generation:     4,
+		DiagnosticPath: filepath.Join("leaf_vlog", publishedName),
+		File:           f,
+		Frontier:       rootpublication.DurableFrontier{Bytes: 13},
+		Reachability:   rootpublication.ReachabilityOuterLeafGeneration,
+		ContentSynced:  true,
+	})
+	if err != nil {
+		t.Fatalf("NewStableResourceToken: %v", err)
+	}
+	defer token.Release()
+
+	paths, err := stableResourceDependencyObservationTokenPathsV1([]*rootpublication.StableResourceToken{token}, root)
+	if err != nil {
+		t.Fatalf("stableResourceDependencyObservationTokenPathsV1: %v", err)
+	}
+	if len(paths) != 1 || paths[0] != publishedPath {
+		t.Fatalf("observation paths=%v want [%q]", paths, publishedPath)
 	}
 }

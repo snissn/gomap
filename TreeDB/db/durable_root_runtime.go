@@ -2352,6 +2352,17 @@ func stableResourceDependencyObservationTokenPathsV1(tokens []*rootpublication.S
 			if path == "" {
 				return errors.New("stable resource handle has no observation name")
 			}
+			// Outer-leaf manifest revisions are staged under manifest.stage.tmp.*
+			// and published to manifest.durable.<rev>.json via hard link + temp
+			// unlink while retaining the open file descriptor. Map the unlinked
+			// staging basename back to the published sibling name recorded on the
+			// token without reopening any diagnostic path.
+			if token.Kind() == rootpublication.ResourceOuterLeafManifest &&
+				strings.HasPrefix(filepath.Base(path), "manifest.stage.tmp.") {
+				if resourceID := token.ResourceID(); resourceID != "" && resourceID != "." && resourceID != ".." && filepath.Base(resourceID) == resourceID {
+					path = filepath.Join(filepath.Dir(path), resourceID)
+				}
+			}
 			if !filepath.IsAbs(path) {
 				path = filepath.Join(root, path)
 			}
