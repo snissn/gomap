@@ -807,3 +807,35 @@ func TestNativeWireFindAndModifyRejectsOversizedReplyBeforeMutation(t *testing.T
 		t.Fatalf("oversized FindAndModify mutated document despite error: n=%v want 1", m["n"])
 	}
 }
+
+func TestDecompressFrameBodyZlibRejectsCorruptChecksumAndTrailingBytes(t *testing.T) {
+	raw := []byte(strings.Repeat(`{"_id":"z","msg":"zlib-checksum-test"}`, 32))
+	compressed, ok, err := compressFrameBody(CompressionZlib, raw, nil)
+	if err != nil || !ok {
+		t.Fatalf("compressFrameBody(zlib)=(ok=%t, err=%v), want ok=true", ok, err)
+	}
+	limits := iwire.DefaultLimits()
+	decoded, err := decompressFrameBody(compressed, limits, nil)
+	if err != nil || string(decoded) != string(raw) {
+		t.Fatalf("valid zlib decompress=(len=%d, err=%v), want len=%d", len(decoded), err, len(raw))
+	}
+
+	// Corrupt final Adler-32 checksum byte (deflate payload still expands to len(raw)).
+	corrupt := append([]byte(nil), compressed...)
+	corrupt[len(corrupt)-1] ^= 0xff
+	if _, err := decompressFrameBody(corrupt, limits, nil); codeOf(err) != iwire.ErrMalformedFrame {
+		t.Fatalf("corrupt zlib checksum err=%v code=%d, want ErrMalformedFrame", err, codeOf(err))
+	}
+
+	// Truncate Adler-32 checksum trailer.
+	truncated := append([]byte(nil), compressed[:len(compressed)-2]...)
+	if _, err := decompressFrameBody(truncated, limits, nil); codeOf(err) != iwire.ErrMalformedFrame {
+		t.Fatalf("truncated zlib trailer err=%v code=%d, want ErrMalformedFrame", err, codeOf(err))
+	}
+
+	// Trailing garbage byte after valid zlib trailer.
+	trailing := append(append([]byte(nil), compressed...), 0x42)
+	if _, err := decompressFrameBody(trailing, limits, nil); codeOf(err) != iwire.ErrMalformedFrame {
+		t.Fatalf("trailing zlib byte err=%v code=%d, want ErrMalformedFrame", err, codeOf(err))
+	}
+}

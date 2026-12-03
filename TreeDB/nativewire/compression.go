@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/zlib"
 	"encoding/binary"
+	"errors"
 	"io"
 	"sync"
 
@@ -211,7 +212,8 @@ func decompressFrameBody(compressed []byte, limits iwire.Limits, dst []byte) ([]
 		return out, nil
 
 	case CompressionZlib:
-		zr, err := zlib.NewReader(bytes.NewReader(payload))
+		br := bytes.NewReader(payload)
+		zr, err := zlib.NewReader(br)
 		if err != nil {
 			return nil, protocolError(iwire.ErrMalformedFrame, "zlib reader failed: %v", err)
 		}
@@ -225,8 +227,18 @@ func decompressFrameBody(compressed []byte, limits iwire.Limits, dst []byte) ([]
 			return nil, protocolError(iwire.ErrMalformedFrame, "zlib decode failed: %v", err)
 		}
 		var extra [1]byte
-		if nExtra, _ := zr.Read(extra[:]); nExtra > 0 {
+		nExtra, extraErr := zr.Read(extra[:])
+		if nExtra > 0 {
 			return nil, protocolError(iwire.ErrMalformedFrame, "zlib payload exceeds declared uncompressed length %d", wantLen)
+		}
+		if !errors.Is(extraErr, io.EOF) {
+			return nil, protocolError(iwire.ErrMalformedFrame, "zlib trailer verification failed: %v", extraErr)
+		}
+		if closeErr := zr.Close(); closeErr != nil {
+			return nil, protocolError(iwire.ErrMalformedFrame, "zlib close failed: %v", closeErr)
+		}
+		if br.Len() != 0 {
+			return nil, protocolError(iwire.ErrMalformedFrame, "zlib compressed frame has %d trailing bytes", br.Len())
 		}
 		return dst, nil
 
