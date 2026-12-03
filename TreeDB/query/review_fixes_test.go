@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"testing"
 
 	"github.com/snissn/gomap/TreeDB/collections"
@@ -841,4 +842,146 @@ func TestHavingWithoutGroupByAndDistinctWithGroupBy(t *testing.T) {
 	if len(got) != 2 || got[0] != 1 || got[1] != 2 {
 		t.Fatalf("expected distinct counts [1, 2], got %v", got)
 	}
+}
+
+func openQueryTestCollection(t *testing.T, format collections.DocumentFormat, indexes []collections.IndexDefinition) (*collections.Collection, func()) {
+	t.Helper()
+	mgr, cleanup := openTestManager(t)
+	col := createAndOpenCollection(t, mgr, &collections.CollectionMeta{
+		Name:    "test_codex_col",
+		Options: collections.CollectionOptions{DocumentFormat: format},
+		Indexes: indexes,
+	})
+	return col, cleanup
+}
+
+func execPlanHelper(ctx context.Context, col *collections.Collection, plan query.QueryPlan, opts query.QueryOptions) (*query.QueryResult, error) {
+	cp, err := query.Compile(col, nil, plan, opts)
+	if err != nil {
+		return nil, err
+	}
+	return cp.Execute(ctx)
+}
+
+func TestCodexPR6092Fixes(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("SQLNullSemanticsBSONOrderedV2Range", func(t *testing.T) {
+		col, cleanup := openQueryTestCollection(t, collections.DocumentFormatJSON, []collections.IndexDefinition{
+			{Name: "idx_x", Field: "x", ValueType: collections.IndexValueBSONOrderedV2},
+		})
+		defer cleanup()
+
+		if _, err := col.InsertBatch(
+			[][]byte{[]byte("d1"), []byte("d2"), []byte("d3")},
+			[][]byte{
+				[]byte(`{"_id":"d1","x":null}`),
+				[]byte(`{"_id":"d2"}`),
+				[]byte(`{"_id":"d3","x":2}`),
+			},
+		); err != nil {
+			t.Fatal(err)
+		}
+
+		filter := query.Bin(query.OpLt, query.Field("x"), query.Lit(query.Int64Value(5)))
+		res, err := execPlanHelper(ctx, col, query.QueryPlan{
+			Filter:      filter,
+			PostProject: []query.NamedExpr{{Name: "x", Expr: query.Field("x")}},
+		}, query.QueryOptions{NullSemantics: query.NullSemanticsSQL})
+		if err != nil {
+			t.Fatalf("Execute range: %v", err)
+		}
+		if len(res.Rows) != 1 || string(res.Rows[0].ID) != "d3" {
+			t.Fatalf("got %d rows (%+v), want 1 row [d3]", len(res.Rows), res.Rows)
+		}
+
+		cntRes, err := execPlanHelper(ctx, col, query.QueryPlan{
+			Filter: filter,
+			GroupBy: &query.GroupBySpec{
+				Aggs: []query.AggSpec{{Op: query.AggCountStar, Name: "c"}},
+			},
+		}, query.QueryOptions{NullSemantics: query.NullSemanticsSQL})
+		if err != nil {
+			t.Fatalf("Execute COUNT(*): %v", err)
+		}
+		if len(cntRes.Rows) != 1 || cntRes.Rows[0].Values[0].I64 != 1 {
+			t.Fatalf("COUNT(*) got %+v, want 1", cntRes.Rows)
+		}
+	})
+
+	t.Run("SearchUnnestAndMaxScanDocs", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+		col := createAndOpenCollection(t, mgr, &collections.CollectionMeta{
+			Name:    "docs_text",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+			TextIndexes: []collections.TextIndexDefinition{
+				{Name: "txt_body", Fields: []collections.TextIndexField{{Field: "body", Weight: 1}}},
+			},
+		})
+		if _, err := col.InsertBatch(
+			[][]byte{[]byte("t1"), []byte("t2"), []byte("t3")},
+			[][]byte{
+				[]byte(`{"_id":"t1","body":"alpha search","arr":[1,2]}`),
+				[]byte(`{"_id":"t2","body":"alpha beta","arr":[3]}`),
+				[]byte(`{"_id":"t3","body":"alpha gamma","arr":[4]}`),
+			},
+		); err != nil {
+			t.Fatal(err)
+		}
+
+		uRes, err := execPlanHelper(ctx, col, query.QueryPlan{
+			TextSearch:  &query.TextSearchSpec{IndexName: "txt_body", Query: "search", TopK: 5},
+			Unnest:      &query.UnnestSpec{Path: "arr", Alias: "elem"},
+			PostProject: []query.NamedExpr{{Name: "elem", Expr: query.Field("elem")}},
+		}, query.QueryOptions{})
+		if err != nil {
+			t.Fatalf("TextSearch+Unnest: %v", err)
+		}
+		if len(uRes.Rows) != 2 || uRes.Rows[0].Values[0].I64 != 1 || uRes.Rows[1].Values[0].I64 != 2 {
+			t.Fatalf("TextSearch+Unnest got %+v, want [1, 2]", uRes.Rows)
+		}
+
+		_, err = execPlanHelper(ctx, col, query.QueryPlan{
+			TextSearch:  &query.TextSearchSpec{IndexName: "txt_body", Query: "alpha", TopK: 5},
+			PostProject: []query.NamedExpr{{Name: "body", Expr: query.Field("body")}},
+		}, query.QueryOptions{MaxScanDocs: 1})
+		if !errors.Is(err, query.ErrScanLimitExceeded) {
+			t.Fatalf("TextSearch MaxScanDocs=1 err=%v, want query.ErrScanLimitExceeded", err)
+		}
+	})
+
+	t.Run("OwnedProjectionMemoryBudget", func(t *testing.T) {
+		col, cleanup := openQueryTestCollection(t, collections.DocumentFormatJSON, nil)
+		defer cleanup()
+
+		if _, err := col.InsertBatch(
+			[][]byte{[]byte("m1"), []byte("m2"), []byte("m3")},
+			[][]byte{
+				[]byte(`{"_id":"m1","g":"a"}`),
+				[]byte(`{"_id":"m2","g":"b"}`),
+				[]byte(`{"_id":"m3","g":"c"}`),
+			},
+		); err != nil {
+			t.Fatal(err)
+		}
+		bigLit := strings.Repeat("x", 8*1024)
+		_, err := execPlanHelper(ctx, col, query.QueryPlan{
+			PostProject: []query.NamedExpr{{Name: "big", Expr: query.Lit(query.StringValue(bigLit))}},
+		}, query.QueryOptions{MaxMemoryBytes: 16 * 1024})
+		if !errors.Is(err, query.ErrMemoryLimitExceeded) {
+			t.Fatalf("non-grouped projection err=%v, want query.ErrMemoryLimitExceeded", err)
+		}
+
+		_, err = execPlanHelper(ctx, col, query.QueryPlan{
+			GroupBy: &query.GroupBySpec{
+				Keys: []query.NamedExpr{{Name: "g", Expr: query.Field("g")}},
+				Aggs: []query.AggSpec{{Op: query.AggCountStar, Name: "c"}},
+			},
+			PostProject: []query.NamedExpr{{Name: "big", Expr: query.Lit(query.StringValue(bigLit))}},
+		}, query.QueryOptions{MaxMemoryBytes: 16 * 1024})
+		if !errors.Is(err, query.ErrMemoryLimitExceeded) {
+			t.Fatalf("grouped projection err=%v, want query.ErrMemoryLimitExceeded", err)
+		}
+	})
 }

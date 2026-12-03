@@ -774,6 +774,13 @@ func (cp *CompiledPlan) extractIndexPredicates(meta collections.CollectionMeta) 
 				pred.Prefix = prefix
 				pred.Lower = lower
 				pred.Upper = upper
+				// BSONOrderedV2 indexes order heterogeneous types (Missing < Null <
+				// Number < String < Bool), so range scans with an unbounded lower or
+				// upper end can visit Null/Missing or other-typed entries that SQL or
+				// Mongo comparison semantics must exclude via residual evaluation.
+				if idx.ValueType == collections.IndexValueBSONOrderedV2 {
+					residual = true
+				}
 				pushed = append(pushed, fmt.Sprintf("%s RANGE", field))
 				matchedAny = true
 				break
@@ -1178,6 +1185,10 @@ func (cp *CompiledPlan) tryPlanCoveringIndex(meta collections.CollectionMeta) bo
 				continue
 			}
 			if !lo.Unbounded || !hi.Unbounded {
+				if idx.ValueType == collections.IndexValueBSONOrderedV2 {
+					validFilter = false
+					break
+				}
 				if eqVal != nil {
 					validFilter = false
 					break
