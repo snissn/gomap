@@ -3,12 +3,15 @@ package mongogateway
 import (
 	"bytes"
 	"context"
+	"errors"
+	"strings"
 	"testing"
 	"time"
 
 	treedb "github.com/snissn/gomap/TreeDB"
 	"github.com/snissn/gomap/TreeDB/collections"
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 )
 
@@ -306,5 +309,208 @@ func TestPositionalArrayUpdateCommandWALRecovery(t *testing.T) {
 	l1 := bsonDocToMap(t, lines[1])
 	if toInt64Test(l0["qty"]) != 8 || toInt64Test(l1["qty"]) != 4 {
 		t.Fatalf("recovered qtys=(%v,%v), want (8,4)", l0["qty"], l1["qty"])
+	}
+}
+
+func TestMongoGatewayPositionalUpdate_P01_SingleResolvePreMutation(t *testing.T) {
+	_, client, cleanup := startOfficialDriverServerWithOptions(t, collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	coll := client.Database("app").Collection("carts_p01")
+	_, err := coll.InsertMany(ctx, []any{
+		bson.D{
+			{Key: "_id", Value: "c1"},
+			{Key: "items", Value: bson.A{
+				bson.D{{Key: "sku", Value: "a"}, {Key: "qty", Value: int32(1)}},
+				bson.D{{Key: "sku", Value: "a"}, {Key: "qty", Value: int32(5)}},
+			}},
+		},
+		bson.D{
+			{Key: "_id", Value: "c2"},
+			{Key: "items", Value: bson.A{
+				bson.D{{Key: "sku", Value: "a"}, {Key: "qty", Value: int32(1)}, {Key: "note", Value: "old"}},
+				bson.D{{Key: "sku", Value: "a"}, {Key: "qty", Value: int32(5)}, {Key: "note", Value: "keep"}},
+			}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("InsertMany: %v", err)
+	}
+
+	// Mutating the matched key ("items.$.sku": "z") and another field ("items.$.qty": 99) in the same
+	// update must apply BOTH ops to items[0], leaving items[1].qty == 5.
+	res, err := coll.UpdateOne(ctx,
+		bson.D{{Key: "_id", Value: "c1"}, {Key: "items.sku", Value: "a"}},
+		bson.D{{Key: "$set", Value: bson.D{
+			{Key: "items.$.sku", Value: "z"},
+			{Key: "items.$.qty", Value: int32(99)},
+		}}},
+	)
+	if err != nil {
+		t.Fatalf("UpdateOne c1: %v", err)
+	}
+	if res.ModifiedCount != 1 {
+		t.Fatalf("c1 ModifiedCount=%d want 1", res.ModifiedCount)
+	}
+	var c1 bson.M
+	if err := coll.FindOne(ctx, bson.D{{Key: "_id", Value: "c1"}}).Decode(&c1); err != nil {
+		t.Fatalf("FindOne c1: %v", err)
+	}
+	items1 := c1["items"].(bson.A)
+	it0 := bsonDocToMap(t, items1[0])
+	it1 := bsonDocToMap(t, items1[1])
+	if it0["sku"] != "z" || toInt64Test(it0["qty"]) != 99 {
+		t.Fatalf("c1 items[0]=%+v want sku=z qty=99", it0)
+	}
+	if it1["sku"] != "a" || toInt64Test(it1["qty"]) != 5 {
+		t.Fatalf("c1 items[1]=%+v want sku=a qty=5", it1)
+	}
+
+	// $elemMatch matching qty:1 followed by $set qty:4 and $unset note:"" must apply both ops to items[0].
+	res, err = coll.UpdateOne(ctx,
+		bson.D{
+			{Key: "_id", Value: "c2"},
+			{Key: "items", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "sku", Value: "a"}, {Key: "qty", Value: int32(1)}}}}},
+		},
+		bson.D{
+			{Key: "$set", Value: bson.D{{Key: "items.$.qty", Value: int32(4)}}},
+			{Key: "$unset", Value: bson.D{{Key: "items.$.note", Value: ""}}},
+		},
+	)
+	if err != nil {
+		t.Fatalf("UpdateOne c2: %v", err)
+	}
+	if res.ModifiedCount != 1 {
+		t.Fatalf("c2 ModifiedCount=%d want 1", res.ModifiedCount)
+	}
+	var c2 bson.M
+	if err := coll.FindOne(ctx, bson.D{{Key: "_id", Value: "c2"}}).Decode(&c2); err != nil {
+		t.Fatalf("FindOne c2: %v", err)
+	}
+	items2 := c2["items"].(bson.A)
+	j0 := bsonDocToMap(t, items2[0])
+	j1 := bsonDocToMap(t, items2[1])
+	if toInt64Test(j0["qty"]) != 4 {
+		t.Fatalf("c2 items[0]=%+v want qty=4", j0)
+	}
+	if _, hasNote := j0["note"]; hasNote {
+		t.Fatalf("c2 items[0] should have note unset, got %+v", j0)
+	}
+	if toInt64Test(j1["qty"]) != 5 || j1["note"] != "keep" {
+		t.Fatalf("c2 items[1]=%+v want qty=5 note=keep", j1)
+	}
+}
+
+func TestMongoGatewayPositionalUpdate_P15_UpsertRejected(t *testing.T) {
+	_, client, cleanup := startOfficialDriverServerWithOptions(t, collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	// 1. $elemMatch + upsert: true -> BadValue (code 2)
+	err := client.Database("app").RunCommand(ctx, bson.D{
+		{Key: "update", Value: "carts_p15"},
+		{Key: "updates", Value: bson.A{
+			bson.D{
+				{Key: "q", Value: bson.D{
+					{Key: "_id", Value: "u1"},
+					{Key: "items", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "sku", Value: "a"}}}}},
+				}},
+				{Key: "u", Value: bson.D{{Key: "$set", Value: bson.D{{Key: "status", Value: "x"}}}}},
+				{Key: "upsert", Value: true},
+			},
+		}},
+	}).Err()
+	if err == nil {
+		t.Fatalf("expected BadValue for $elemMatch + upsert: true")
+	}
+	var ce mongo.CommandError
+	if !errors.As(err, &ce) || ce.Code != commandCodeBadValue {
+		t.Fatalf("expected BadValue (code %d) for $elemMatch + upsert, got: %v", commandCodeBadValue, err)
+	}
+
+	// 2. $[] + upsert: true -> BadValue (code 2)
+	err = client.Database("app").RunCommand(ctx, bson.D{
+		{Key: "update", Value: "carts_p15"},
+		{Key: "updates", Value: bson.A{
+			bson.D{
+				{Key: "q", Value: bson.D{{Key: "_id", Value: "u2"}}},
+				{Key: "u", Value: bson.D{{Key: "$set", Value: bson.D{{Key: "items.$[].qty", Value: int32(1)}}}}},
+				{Key: "upsert", Value: true},
+			},
+		}},
+	}).Err()
+	if err == nil {
+		t.Fatalf("expected BadValue for $[] + upsert: true")
+	}
+	if !errors.As(err, &ce) || ce.Code != commandCodeBadValue {
+		t.Fatalf("expected BadValue (code %d) for $[] + upsert, got: %v", commandCodeBadValue, err)
+	}
+	if strings.Contains(ce.Message, "positional  ") {
+		t.Fatalf("error message has shell-expanded missing $: %q", ce.Message)
+	}
+}
+
+func TestMongoGatewayPositionalUpdate_P24_ElemMatchLogicalOperators(t *testing.T) {
+	_, client, cleanup := startOfficialDriverServerWithOptions(t, collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	coll := client.Database("app").Collection("carts_p24")
+	_, err := coll.InsertOne(ctx, bson.D{
+		{Key: "_id", Value: "d1"},
+		{Key: "items", Value: bson.A{
+			bson.D{{Key: "sku", Value: "a"}, {Key: "qty", Value: int32(1)}},
+			bson.D{{Key: "sku", Value: "a"}, {Key: "qty", Value: int32(5)}},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("InsertOne: %v", err)
+	}
+
+	// Top-level $and inside $elemMatch must be treated as document predicate, not scalar.
+	res, err := coll.UpdateOne(ctx,
+		bson.D{
+			{Key: "_id", Value: "d1"},
+			{Key: "items", Value: bson.D{{Key: "$elemMatch", Value: bson.D{
+				{Key: "$and", Value: bson.A{
+					bson.D{{Key: "sku", Value: "a"}},
+					bson.D{{Key: "qty", Value: bson.D{{Key: "$gte", Value: int32(2)}}}},
+				}},
+			}}}},
+		},
+		bson.D{{Key: "$set", Value: bson.D{{Key: "items.$.qty", Value: int32(10)}}}},
+	)
+	if err != nil {
+		t.Fatalf("UpdateOne $elemMatch $and: %v", err)
+	}
+	if res.ModifiedCount != 1 {
+		t.Fatalf("ModifiedCount=%d want 1", res.ModifiedCount)
+	}
+	var got bson.M
+	if err := coll.FindOne(ctx, bson.D{{Key: "_id", Value: "d1"}}).Decode(&got); err != nil {
+		t.Fatalf("FindOne: %v", err)
+	}
+	items := got["items"].(bson.A)
+	if toInt64Test(bsonDocToMap(t, items[0])["qty"]) != 1 || toInt64Test(bsonDocToMap(t, items[1])["qty"]) != 10 {
+		t.Fatalf("items=%+v want qtys (1, 10)", items)
+	}
+}
+
+func TestMongoGatewayPositionalUpdate_P25_AddRawBSONNumericDefensive(t *testing.T) {
+	badDouble := bson.RawValue{Type: bson.TypeDouble, Value: nil}
+	goodInt := bson.RawValue{Type: bson.TypeInt32, Value: []byte{1, 0, 0, 0}}
+	if _, err := addRawBSONNumeric(badDouble, goodInt, "items.$.qty"); err == nil {
+		t.Fatalf("expected error for malformed double in addRawBSONNumeric")
+	}
+	badInt := bson.RawValue{Type: bson.TypeInt64, Value: []byte{1, 2}}
+	if _, err := addRawBSONNumeric(badInt, goodInt, "items.$.qty"); err == nil {
+		t.Fatalf("expected error for malformed int64 in addRawBSONNumeric")
 	}
 }

@@ -132,6 +132,15 @@ func extractPositionalElemMatchFromFilter(filter wire.Document) (wire.Document, 
 	return remDoc, preds, nil
 }
 
+func isScalarElemMatchOperator(op string) bool {
+	switch op {
+	case "$eq", "$ne", "$gt", "$gte", "$lt", "$lte", "$in", "$nin", "$exists", "$regex", "$options", "$size", "$not":
+		return true
+	default:
+		return false
+	}
+}
+
 func parsePositionalElemMatchPredicate(field string, condDoc wire.Document) (positionalElemMatchPredicate, error) {
 	elems, err := bson.Raw(condDoc).Elements()
 	if err != nil {
@@ -140,16 +149,14 @@ func parsePositionalElemMatchPredicate(field string, condDoc wire.Document) (pos
 	if len(elems) == 0 {
 		return positionalElemMatchPredicate{}, fmt.Errorf("Mongo gateway $elemMatch on %q cannot be empty", field)
 	}
-	allDollar := true
-	anyDollar := false
+	allScalarOp := true
 	for _, e := range elems {
-		if strings.HasPrefix(e.Key(), "$") {
-			anyDollar = true
-		} else {
-			allDollar = false
+		if !isScalarElemMatchOperator(e.Key()) {
+			allScalarOp = false
+			break
 		}
 	}
-	if allDollar {
+	if allScalarOp {
 		// Scalar element operators like {$gt: 5, $lt: 10}: wrap as {"_v": condDoc} and parse via parseFindFilter.
 		wrapped, err := marshalDocument(bson.D{{Key: "_v", Value: bson.RawValue{Type: bson.TypeEmbeddedDocument, Value: condDoc}}})
 		if err != nil {
@@ -168,9 +175,6 @@ func parsePositionalElemMatchPredicate(field string, condDoc wire.Document) (pos
 			isScalar:    true,
 		}, nil
 	}
-	if anyDollar {
-		// Could be $and/$or/$nor inside document $elemMatch; parseFindPlan handles those.
-	}
 	plan, err := parseFindPlan(nil, condDoc)
 	if err != nil {
 		return positionalElemMatchPredicate{}, err
@@ -182,13 +186,16 @@ func parsePositionalElemMatchPredicate(field string, condDoc wire.Document) (pos
 }
 
 func validatePositionalUpdateAgainstFilter(mutation mongoMutation, plan findPlan, elemMatchPreds []positionalElemMatchPredicate, upsert bool) error {
+	if upsert && len(elemMatchPreds) > 0 {
+		return errors.New("Mongo gateway update does not support $elemMatch with upsert")
+	}
 	for _, op := range mutation.positional {
+		if upsert {
+			return errors.New("Mongo gateway update does not support positional '$' or '$[]' operators on upsert")
+		}
 		if op.kind == positionalFirst {
-			if upsert {
-				return errors.New("Mongo gateway update does not support positional  operator on upsert")
-			}
 			if !filterHasArrayPredicateForPath(op.arrayKey, plan, elemMatchPreds) {
-				return fmt.Errorf("Mongo gateway positional  operator on %q requires a matching array predicate in the query filter", op.rawPath)
+				return fmt.Errorf("Mongo gateway positional '$' operator on %q requires a matching array predicate in the query filter", op.rawPath)
 			}
 		}
 	}
@@ -390,11 +397,38 @@ func applyMongoMutationWithContext(
 		return applyMongoMutationWithOptions(doc, mutation, upsertInsert)
 	}
 	if upsertInsert {
-		for _, op := range mutation.positional {
-			if op.kind == positionalFirst {
-				return nil, false, errors.New("Mongo gateway update does not support positional  operator on upsert")
-			}
+		return nil, false, errors.New("Mongo gateway update does not support positional '$' or '$[]' operators on upsert")
+	}
+
+	// Resolve positional '$' match indices ONCE per arrayKey against the original
+	// pre-mutation document so multiple ops targeting the same array (e.g. mutating
+	// the matched field and another field) all apply to the exact same element.
+	var resolvedMatchIdx map[string]int
+	for _, op := range mutation.positional {
+		if op.kind != positionalFirst {
+			continue
 		}
+		if _, already := resolvedMatchIdx[op.arrayKey]; already {
+			continue
+		}
+		arrVal, ok := lookupRawBSONPath(doc, op.arrayPath)
+		if !ok {
+			return nil, false, fmt.Errorf("Mongo gateway positional '$' target array %q not found", op.arrayKey)
+		}
+		if arrVal.Type != bson.TypeArray {
+			return nil, false, fmt.Errorf("Mongo gateway positional update target %q must be an array", op.arrayKey)
+		}
+		idx, err := findFirstMatchingArrayIndexForOp(arrVal, op.arrayKey, plan, elemMatchPreds)
+		if err != nil {
+			return nil, false, err
+		}
+		if idx < 0 {
+			return nil, false, fmt.Errorf("Mongo gateway positional '$' operator did not match any element in %q", op.arrayKey)
+		}
+		if resolvedMatchIdx == nil {
+			resolvedMatchIdx = make(map[string]int, 2)
+		}
+		resolvedMatchIdx[op.arrayKey] = idx
 	}
 
 	cur := doc
@@ -417,7 +451,11 @@ func applyMongoMutationWithContext(
 
 	// Apply positional operations directly on raw bsoncore bytes (COW immutable).
 	for _, op := range mutation.positional {
-		next, changed, err := applySinglePositionalOpRawBSON(cur, op, plan, elemMatchPreds)
+		matchIdx := -1
+		if op.kind == positionalFirst {
+			matchIdx = resolvedMatchIdx[op.arrayKey]
+		}
+		next, changed, err := applySinglePositionalOpRawBSON(cur, op, matchIdx)
 		if err != nil {
 			return nil, false, err
 		}
@@ -441,17 +479,16 @@ func hasNonPositionalModifiers(m mongoMutation) bool {
 func applySinglePositionalOpRawBSON(
 	doc wire.Document,
 	op positionalUpdateOp,
-	plan findPlan,
-	elemMatchPreds []positionalElemMatchPredicate,
+	matchIdx int,
 ) (wire.Document, bool, error) {
 	dst := make([]byte, 0, len(doc)+64)
-	out, found, changed, err := rewriteRawBSONForPositional(dst, doc, op.arrayPath, op, plan, elemMatchPreds)
+	out, found, changed, err := rewriteRawBSONForPositional(dst, doc, op.arrayPath, op, matchIdx)
 	if err != nil {
 		return nil, false, err
 	}
 	if !found {
 		if op.kind == positionalFirst {
-			return nil, false, fmt.Errorf("Mongo gateway positional  target array %q not found", op.arrayKey)
+			return nil, false, fmt.Errorf("Mongo gateway positional '$' target array %q not found", op.arrayKey)
 		}
 		// $[] on missing field is a no-op.
 		return doc, false, nil
@@ -464,8 +501,7 @@ func rewriteRawBSONForPositional(
 	doc []byte,
 	remainingPath []string,
 	op positionalUpdateOp,
-	plan findPlan,
-	elemMatchPreds []positionalElemMatchPredicate,
+	matchIdx int,
 ) ([]byte, bool, bool, error) {
 	contents, ok := rawBSONContainerContents(bson.RawValue{Type: bson.TypeEmbeddedDocument, Value: doc})
 	if !ok {
@@ -497,7 +533,7 @@ func rewriteRawBSONForPositional(
 			if val.Type != bson.TypeEmbeddedDocument {
 				return nil, false, false, fmt.Errorf("Mongo gateway cannot traverse non-document field %q", targetKey)
 			}
-			subOut, subFound, subChanged, err := rewriteRawBSONForPositional(nil, val.Value, remainingPath[1:], op, plan, elemMatchPreds)
+			subOut, subFound, subChanged, err := rewriteRawBSONForPositional(nil, val.Value, remainingPath[1:], op, matchIdx)
 			if err != nil {
 				return nil, false, false, err
 			}
@@ -512,7 +548,7 @@ func rewriteRawBSONForPositional(
 			if val.Type != bson.TypeArray {
 				return nil, false, false, fmt.Errorf("Mongo gateway positional update target %q must be an array", op.arrayKey)
 			}
-			newArr, arrChanged, err := rewriteRawBSONArrayForPositional(val, op, plan, elemMatchPreds)
+			newArr, arrChanged, err := rewriteRawBSONArrayForPositional(val, op, matchIdx)
 			if err != nil {
 				return nil, false, false, err
 			}
@@ -537,19 +573,10 @@ func rewriteRawBSONForPositional(
 func rewriteRawBSONArrayForPositional(
 	arrVal bson.RawValue,
 	op positionalUpdateOp,
-	plan findPlan,
-	elemMatchPreds []positionalElemMatchPredicate,
+	matchIdx int,
 ) ([]byte, bool, error) {
-	matchIdx := -1
-	if op.kind == positionalFirst {
-		var err error
-		matchIdx, err = findFirstMatchingArrayIndexForOp(arrVal, op.arrayKey, plan, elemMatchPreds)
-		if err != nil {
-			return nil, false, err
-		}
-		if matchIdx < 0 {
-			return nil, false, fmt.Errorf("Mongo gateway positional  operator did not match any element in %q", op.arrayKey)
-		}
+	if op.kind == positionalFirst && matchIdx < 0 {
+		return nil, false, fmt.Errorf("Mongo gateway positional '$' operator did not match any element in %q", op.arrayKey)
 	}
 
 	contents, ok := rawBSONContainerContents(arrVal)
@@ -760,13 +787,25 @@ func addRawBSONNumeric(curVal, delta bson.RawValue, fieldPath string) (bson.RawV
 		return bson.RawValue{}, fmt.Errorf("Mongo gateway $inc cannot apply to non-numeric element at %q", fieldPath)
 	}
 	if curVal.Type == bson.TypeDouble || delta.Type == bson.TypeDouble {
-		cf, _ := bsonNumericToFloat64(curVal)
-		df, _ := bsonNumericToFloat64(delta)
+		cf, ok := bsonNumericToFloat64(curVal)
+		if !ok {
+			return bson.RawValue{}, fmt.Errorf("Mongo gateway $inc cannot convert current value at %q to float64", fieldPath)
+		}
+		df, ok := bsonNumericToFloat64(delta)
+		if !ok {
+			return bson.RawValue{}, fmt.Errorf("Mongo gateway $inc cannot convert delta at %q to float64", fieldPath)
+		}
 		sum := cf + df
 		return bson.RawValue{Type: bson.TypeDouble, Value: bsoncore.AppendDouble(nil, sum)}, nil
 	}
-	ci, _ := strictBSONInt64(curVal)
-	di, _ := strictBSONInt64(delta)
+	ci, ok := strictBSONInt64(curVal)
+	if !ok {
+		return bson.RawValue{}, fmt.Errorf("Mongo gateway $inc cannot convert current value at %q to int64", fieldPath)
+	}
+	di, ok := strictBSONInt64(delta)
+	if !ok {
+		return bson.RawValue{}, fmt.Errorf("Mongo gateway $inc cannot convert delta at %q to int64", fieldPath)
+	}
 	if (di > 0 && ci > math.MaxInt64-di) || (di < 0 && ci < math.MinInt64-di) {
 		return bson.RawValue{}, fmt.Errorf("Mongo gateway $inc integer overflow on %q", fieldPath)
 	}

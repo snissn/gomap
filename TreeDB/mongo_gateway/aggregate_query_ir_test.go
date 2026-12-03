@@ -764,3 +764,578 @@ func TestMongoGatewayAggregateLateMaterializedTopNAndPhraseSearch(t *testing.T) 
 		t.Fatalf("expected phrase hit a07, got %+v", rows)
 	}
 }
+
+func TestMongoGatewayAggregateQueryIR_P02_MonotonicStageOrder(t *testing.T) {
+	srv, client, cleanup := startOfficialDriverServerWithOptions(t, collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	coll := client.Database("app").Collection("p02")
+	if _, err := coll.InsertOne(ctx, bson.D{{Key: "_id", Value: "1"}, {Key: "a", Value: int32(1)}, {Key: "tags", Value: bson.A{"x"}}}); err != nil {
+		t.Fatalf("InsertOne: %v", err)
+	}
+	gwName, err := gatewayCollectionName("app", "p02")
+	if err != nil {
+		t.Fatalf("gatewayCollectionName: %v", err)
+	}
+
+	disallowed := []struct {
+		name     string
+		pipeline []bson.D
+		liveCmd  bool
+	}{
+		{"match_after_unwind", []bson.D{{{Key: "$unwind", Value: "$tags"}}, {{Key: "$match", Value: bson.D{{Key: "a", Value: 1}}}}}, true},
+		{"match_after_lookup", []bson.D{{{Key: "$lookup", Value: bson.D{{Key: "from", Value: "p02"}, {Key: "localField", Value: "a"}, {Key: "foreignField", Value: "a"}, {Key: "as", Value: "joined"}}}}, {{Key: "$match", Value: bson.D{{Key: "a", Value: 1}}}}}, true},
+		{"match_after_addFields", []bson.D{{{Key: "$addFields", Value: bson.D{{Key: "b", Value: 2}}}}, {{Key: "$match", Value: bson.D{{Key: "b", Value: 2}}}}}, true},
+		{"match_after_set", []bson.D{{{Key: "$set", Value: bson.D{{Key: "b", Value: 2}}}}, {{Key: "$match", Value: bson.D{{Key: "b", Value: 2}}}}}, true},
+		{"match_after_project", []bson.D{{{Key: "$project", Value: bson.D{{Key: "b", Value: "$a"}}}}, {{Key: "$match", Value: bson.D{{Key: "b", Value: 1}}}}}, true},
+		{"match_after_skip", []bson.D{{{Key: "$skip", Value: 1}}, {{Key: "$match", Value: bson.D{{Key: "a", Value: 1}}}}}, false},
+		{"match_after_limit", []bson.D{{{Key: "$limit", Value: 1}}, {{Key: "$match", Value: bson.D{{Key: "a", Value: 1}}}}}, false},
+		{"match_after_sort", []bson.D{{{Key: "$sort", Value: bson.D{{Key: "a", Value: 1}}}}, {{Key: "$match", Value: bson.D{{Key: "a", Value: 1}}}}}, false},
+		{"sort_before_group", []bson.D{{{Key: "$sort", Value: bson.D{{Key: "a", Value: 1}}}}, {{Key: "$group", Value: bson.D{{Key: "_id", Value: "$a"}}}}}, true},
+		{"skip_before_group", []bson.D{{{Key: "$skip", Value: 1}}, {{Key: "$group", Value: bson.D{{Key: "_id", Value: "$a"}}}}}, true},
+		{"limit_before_group", []bson.D{{{Key: "$limit", Value: 1}}, {{Key: "$group", Value: bson.D{{Key: "_id", Value: "$a"}}}}}, true},
+		{"sort_before_count", []bson.D{{{Key: "$sort", Value: bson.D{{Key: "a", Value: 1}}}}, {{Key: "$count", Value: "n"}}}, false},
+		{"skip_before_count", []bson.D{{{Key: "$skip", Value: 1}}, {{Key: "$count", Value: "n"}}}, false},
+		{"limit_before_count", []bson.D{{{Key: "$limit", Value: 1}}, {{Key: "$count", Value: "n"}}}, false},
+		{"sort_before_unwind", []bson.D{{{Key: "$sort", Value: bson.D{{Key: "a", Value: 1}}}}, {{Key: "$unwind", Value: "$tags"}}}, true},
+		{"skip_before_unwind", []bson.D{{{Key: "$skip", Value: 1}}, {{Key: "$unwind", Value: "$tags"}}}, true},
+		{"limit_before_unwind", []bson.D{{{Key: "$limit", Value: 1}}, {{Key: "$unwind", Value: "$tags"}}}, true},
+		{"sort_before_lookup", []bson.D{{{Key: "$sort", Value: bson.D{{Key: "a", Value: 1}}}}, {{Key: "$lookup", Value: bson.D{{Key: "from", Value: "p02"}, {Key: "localField", Value: "a"}, {Key: "foreignField", Value: "a"}, {Key: "as", Value: "j"}}}}}, true},
+		{"skip_after_limit", []bson.D{{{Key: "$limit", Value: 5}}, {{Key: "$skip", Value: 2}}}, false},
+		{"sort_after_limit_skip_live", []bson.D{{{Key: "$sort", Value: bson.D{{Key: "a", Value: 1}}}}, {{Key: "$limit", Value: 5}}, {{Key: "$skip", Value: 2}}}, true},
+		{"dup_sort", []bson.D{{{Key: "$sort", Value: bson.D{{Key: "a", Value: 1}}}}, {{Key: "$sort", Value: bson.D{{Key: "a", Value: -1}}}}}, false},
+		{"dup_skip", []bson.D{{{Key: "$skip", Value: 1}}, {{Key: "$skip", Value: 2}}}, false},
+		{"dup_limit", []bson.D{{{Key: "$limit", Value: 5}}, {{Key: "$limit", Value: 2}}}, false},
+		{"dup_project", []bson.D{{{Key: "$project", Value: bson.D{{Key: "a", Value: 1}}}}, {{Key: "$project", Value: bson.D{{Key: "a", Value: 1}}}}}, false},
+		{"dup_group", []bson.D{{{Key: "$group", Value: bson.D{{Key: "_id", Value: "$a"}}}}, {{Key: "$group", Value: bson.D{{Key: "_id", Value: nullVal()}}}}}, true},
+		{"dup_count", []bson.D{{{Key: "$count", Value: "n1"}}, {{Key: "$count", Value: "n2"}}}, false},
+		{"project_before_group", []bson.D{{{Key: "$project", Value: bson.D{{Key: "a", Value: 1}}}}, {{Key: "$group", Value: bson.D{{Key: "_id", Value: "$a"}}}}}, true},
+		{"addFields_after_group", []bson.D{{{Key: "$group", Value: bson.D{{Key: "_id", Value: "$a"}}}}, {{Key: "$addFields", Value: bson.D{{Key: "x", Value: 1}}}}}, true},
+		{"set_after_group", []bson.D{{{Key: "$group", Value: bson.D{{Key: "_id", Value: "$a"}}}}, {{Key: "$set", Value: bson.D{{Key: "x", Value: 1}}}}}, true},
+		{"addFields_after_project", []bson.D{{{Key: "$project", Value: bson.D{{Key: "a", Value: 1}}}}, {{Key: "$addFields", Value: bson.D{{Key: "x", Value: 1}}}}}, true},
+		{"set_after_project", []bson.D{{{Key: "$project", Value: bson.D{{Key: "a", Value: 1}}}}, {{Key: "$set", Value: bson.D{{Key: "x", Value: 1}}}}}, true},
+	}
+
+	for _, tc := range disallowed {
+		t.Run(tc.name, func(t *testing.T) {
+			rawPipe := make([]wire.Document, len(tc.pipeline))
+			for i, st := range tc.pipeline {
+				b, err := marshalDocument(st)
+				if err != nil {
+					t.Fatalf("marshalDocument: %v", err)
+				}
+				rawPipe[i] = b
+			}
+			if _, err := srv.compileMongoAggregatePipeline("app", "p02", gwName, rawPipe, 0); err == nil {
+				t.Fatalf("compileMongoAggregatePipeline(%s): expected error, got nil", tc.name)
+			}
+			if tc.liveCmd {
+				_, err := coll.Aggregate(ctx, mongo.Pipeline(tc.pipeline))
+				if err == nil {
+					t.Fatalf("Aggregate(%s): expected BadValue error, got nil", tc.name)
+				}
+				var ce mongo.CommandError
+				if !errors.As(err, &ce) || ce.Code != commandCodeBadValue {
+					t.Fatalf("Aggregate(%s): expected BadValue (code %d), got %v", tc.name, commandCodeBadValue, err)
+				}
+			}
+		})
+	}
+}
+
+func nullVal() any { return nil }
+
+func TestMongoGatewayAggregateQueryIR_P11_PostGroupProjectID(t *testing.T) {
+	_, client, cleanup := startOfficialDriverServerWithOptions(t, collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	coll := client.Database("app").Collection("emp_p11")
+	_, err := coll.InsertMany(ctx, []any{
+		bson.D{{Key: "_id", Value: "e1"}, {Key: "dept", Value: "eng"}, {Key: "loc", Value: "sf"}, {Key: "salary", Value: int32(100)}},
+		bson.D{{Key: "_id", Value: "e2"}, {Key: "dept", Value: "eng"}, {Key: "loc", Value: "sf"}, {Key: "salary", Value: int32(200)}},
+		bson.D{{Key: "_id", Value: "e3"}, {Key: "dept", Value: "ops"}, {Key: "loc", Value: "ny"}, {Key: "salary", Value: int32(150)}},
+	})
+	if err != nil {
+		t.Fatalf("InsertMany: %v", err)
+	}
+
+	// 1. groupIDSingle: default _id inclusion
+	cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+		{{Key: "$group", Value: bson.D{{Key: "_id", Value: "$dept"}, {Key: "total", Value: bson.D{{Key: "$sum", Value: "$salary"}}}}}},
+		{{Key: "$project", Value: bson.D{{Key: "total", Value: int32(1)}}}},
+		{{Key: "$sort", Value: bson.D{{Key: "_id", Value: int32(1)}}}},
+	})
+	if err != nil {
+		t.Fatalf("groupIDSingle default _id: %v", err)
+	}
+	var rows []bson.M
+	if err := cur.All(ctx, &rows); err != nil {
+		t.Fatalf("cur.All: %v", err)
+	}
+	if len(rows) != 2 || rows[0]["_id"] != "eng" || toInt64Test(rows[0]["total"]) != 300 || rows[1]["_id"] != "ops" || toInt64Test(rows[1]["total"]) != 150 {
+		t.Fatalf("groupIDSingle default _id rows=%+v", rows)
+	}
+
+	// 2. groupIDSingle: explicit {_id: 0, total: 1}
+	cur, err = coll.Aggregate(ctx, mongo.Pipeline{
+		{{Key: "$group", Value: bson.D{{Key: "_id", Value: "$dept"}, {Key: "total", Value: bson.D{{Key: "$sum", Value: "$salary"}}}}}},
+		{{Key: "$project", Value: bson.D{{Key: "_id", Value: int32(0)}, {Key: "total", Value: int32(1)}}}},
+		{{Key: "$sort", Value: bson.D{{Key: "total", Value: int32(1)}}}},
+	})
+	if err != nil {
+		t.Fatalf("groupIDSingle exclude _id: %v", err)
+	}
+	rows = nil
+	if err := cur.All(ctx, &rows); err != nil {
+		t.Fatalf("cur.All: %v", err)
+	}
+	if len(rows) != 2 || toInt64Test(rows[0]["total"]) != 150 || toInt64Test(rows[1]["total"]) != 300 {
+		t.Fatalf("groupIDSingle exclude _id rows=%+v", rows)
+	}
+	for _, r := range rows {
+		if _, hasID := r["_id"]; hasID {
+			t.Fatalf("expected _id excluded, got %+v", r)
+		}
+	}
+
+	// 3. groupIDNull: default _id inclusion & {_id: 0, total: 1}
+	cur, err = coll.Aggregate(ctx, mongo.Pipeline{
+		{{Key: "$group", Value: bson.D{{Key: "_id", Value: nil}, {Key: "total", Value: bson.D{{Key: "$sum", Value: "$salary"}}}}}},
+		{{Key: "$project", Value: bson.D{{Key: "total", Value: int32(1)}}}},
+	})
+	if err != nil {
+		t.Fatalf("groupIDNull default _id: %v", err)
+	}
+	rows = nil
+	if err := cur.All(ctx, &rows); err != nil {
+		t.Fatalf("cur.All: %v", err)
+	}
+	if len(rows) != 1 || toInt64Test(rows[0]["total"]) != 450 {
+		t.Fatalf("groupIDNull default _id rows=%+v", rows)
+	}
+	if idVal, hasID := rows[0]["_id"]; !hasID || idVal != nil {
+		t.Fatalf("groupIDNull expected _id: nil, got hasID=%v val=%v", hasID, idVal)
+	}
+
+	cur, err = coll.Aggregate(ctx, mongo.Pipeline{
+		{{Key: "$group", Value: bson.D{{Key: "_id", Value: nil}, {Key: "total", Value: bson.D{{Key: "$sum", Value: "$salary"}}}}}},
+		{{Key: "$project", Value: bson.D{{Key: "_id", Value: int32(0)}, {Key: "total", Value: int32(1)}}}},
+	})
+	if err != nil {
+		t.Fatalf("groupIDNull exclude _id: %v", err)
+	}
+	rows = nil
+	if err := cur.All(ctx, &rows); err != nil {
+		t.Fatalf("cur.All: %v", err)
+	}
+	if len(rows) != 1 || toInt64Test(rows[0]["total"]) != 450 {
+		t.Fatalf("groupIDNull exclude _id rows=%+v", rows)
+	}
+	if _, hasID := rows[0]["_id"]; hasID {
+		t.Fatalf("groupIDNull expected _id excluded, got %+v", rows[0])
+	}
+
+	// 4. groupIDComposite: default _id inclusion & {_id: 0, total: 1}
+	cur, err = coll.Aggregate(ctx, mongo.Pipeline{
+		{{Key: "$group", Value: bson.D{
+			{Key: "_id", Value: bson.D{{Key: "dept", Value: "$dept"}, {Key: "loc", Value: "$loc"}}},
+			{Key: "total", Value: bson.D{{Key: "$sum", Value: "$salary"}}},
+		}}},
+		{{Key: "$project", Value: bson.D{{Key: "total", Value: int32(1)}}}},
+		{{Key: "$sort", Value: bson.D{{Key: "total", Value: int32(-1)}}}},
+	})
+	if err != nil {
+		t.Fatalf("groupIDComposite default _id: %v", err)
+	}
+	rows = nil
+	if err := cur.All(ctx, &rows); err != nil {
+		t.Fatalf("cur.All: %v", err)
+	}
+	if len(rows) != 2 || toInt64Test(rows[0]["total"]) != 300 {
+		t.Fatalf("groupIDComposite default _id rows=%+v", rows)
+	}
+	idMap := bsonDocToMap(t, rows[0]["_id"])
+	if idMap["dept"] != "eng" || idMap["loc"] != "sf" {
+		t.Fatalf("groupIDComposite expected _id={dept:eng, loc:sf}, got %+v", idMap)
+	}
+
+	// 5. groupIDComposite referencing $_id inside a computed expression -> BadValue
+	_, err = coll.Aggregate(ctx, mongo.Pipeline{
+		{{Key: "$group", Value: bson.D{
+			{Key: "_id", Value: bson.D{{Key: "dept", Value: "$dept"}}},
+			{Key: "total", Value: bson.D{{Key: "$sum", Value: "$salary"}}},
+		}}},
+		{{Key: "$project", Value: bson.D{{Key: "alias", Value: "$_id"}}}},
+	})
+	if err == nil {
+		t.Fatalf("expected BadValue when post-group $project references $_id on composite group")
+	}
+	var ce mongo.CommandError
+	if !errors.As(err, &ce) || ce.Code != commandCodeBadValue {
+		t.Fatalf("expected BadValue (code %d), got %v", commandCodeBadValue, err)
+	}
+}
+
+func TestMongoGatewayAggregateQueryIR_P12_UnsupportedBSONTypes(t *testing.T) {
+	_, client, cleanup := startOfficialDriverServerWithOptions(t, collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	coll := client.Database("app").Collection("p12")
+	_, _ = coll.InsertOne(ctx, bson.D{{Key: "_id", Value: "1"}, {Key: "v", Value: int32(1)}})
+
+	d128, _ := bson.ParseDecimal128("12.34")
+	unsupported := []struct {
+		name string
+		val  any
+	}{
+		{"Decimal128", d128},
+		{"Timestamp", bson.Timestamp{T: 1, I: 2}},
+		{"MinKey", bson.MinKey{}},
+		{"MaxKey", bson.MaxKey{}},
+		{"JavaScript", bson.JavaScript("function(){}")},
+	}
+	for _, tc := range unsupported {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := coll.Aggregate(ctx, mongo.Pipeline{
+				{{Key: "$project", Value: bson.D{{Key: "x", Value: bson.D{{Key: "$literal", Value: tc.val}}}}}},
+			})
+			if err == nil {
+				t.Fatalf("expected BadValue for unsupported BSON type %s", tc.name)
+			}
+			var ce mongo.CommandError
+			if !errors.As(err, &ce) || ce.Code != commandCodeBadValue {
+				t.Fatalf("expected BadValue (code %d) for %s, got %v", commandCodeBadValue, tc.name, err)
+			}
+		})
+	}
+}
+
+func TestMongoGatewayAggregateQueryIR_P13_IDRangeRejected(t *testing.T) {
+	_, client, cleanup := startOfficialDriverServerWithOptions(t, collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	coll := client.Database("app").Collection("p13")
+	_, _ = coll.InsertOne(ctx, bson.D{{Key: "_id", Value: "a"}, {Key: "x", Value: int32(1)}})
+
+	for _, op := range []string{"$gt", "$gte", "$lt", "$lte"} {
+		t.Run(op, func(t *testing.T) {
+			_, err := coll.Aggregate(ctx, mongo.Pipeline{
+				{{Key: "$match", Value: bson.D{{Key: "_id", Value: bson.D{{Key: op, Value: "a"}}}}}},
+				{{Key: "$addFields", Value: bson.D{{Key: "y", Value: int32(1)}}}},
+			})
+			if err == nil {
+				t.Fatalf("expected BadValue for _id range %s in QueryIR", op)
+			}
+			var ce mongo.CommandError
+			if !errors.As(err, &ce) || ce.Code != commandCodeBadValue {
+				t.Fatalf("expected BadValue (code %d) for _id %s, got %v", commandCodeBadValue, op, err)
+			}
+		})
+	}
+}
+
+func TestMongoGatewayAggregateQueryIR_P14_DottedOutputFieldsRejected(t *testing.T) {
+	_, client, cleanup := startOfficialDriverServerWithOptions(t, collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	coll := client.Database("app").Collection("p14")
+	_, _ = coll.InsertOne(ctx, bson.D{{Key: "_id", Value: "1"}, {Key: "x", Value: int32(1)}})
+
+	cases := []struct {
+		name     string
+		pipeline mongo.Pipeline
+	}{
+		{"project_dotted_excl", mongo.Pipeline{{{Key: "$addFields", Value: bson.D{{Key: "y", Value: 1}}}}, {{Key: "$project", Value: bson.D{{Key: "user.password", Value: 0}}}}}},
+		{"project_dotted_incl", mongo.Pipeline{{{Key: "$addFields", Value: bson.D{{Key: "y", Value: 1}}}}, {{Key: "$project", Value: bson.D{{Key: "user.name", Value: 1}}}}}},
+		{"project_dotted_expr", mongo.Pipeline{{{Key: "$project", Value: bson.D{{Key: "a.b", Value: bson.D{{Key: "$add", Value: bson.A{"$x", 1}}}}}}}}},
+		{"addFields_dotted", mongo.Pipeline{{{Key: "$addFields", Value: bson.D{{Key: "a.b", Value: 1}}}}}},
+		{"set_dotted", mongo.Pipeline{{{Key: "$set", Value: bson.D{{Key: "a.b", Value: 1}}}}}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := coll.Aggregate(ctx, tc.pipeline)
+			if err == nil {
+				t.Fatalf("expected BadValue for %s", tc.name)
+			}
+			var ce mongo.CommandError
+			if !errors.As(err, &ce) || ce.Code != commandCodeBadValue {
+				t.Fatalf("expected BadValue (code %d) for %s, got %v", commandCodeBadValue, tc.name, err)
+			}
+		})
+	}
+}
+
+func TestMongoGatewayAggregateQueryIR_P16_VectorAndTextSearchValidation(t *testing.T) {
+	srv, client, cleanup := startOfficialDriverServerWithOptions(t, collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	gwName, err := gatewayCollectionName("app", "p16_docs")
+	if err != nil {
+		t.Fatalf("gatewayCollectionName: %v", err)
+	}
+	if _, err := srv.Collections.CreateCollection(&collections.CollectionMeta{
+		Name:    gwName,
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := srv.Collections.OpenCollection(gwName)
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	if _, err := col.CreateVectorIndex(collections.VectorIndexDefinition{
+		Name:       "vec_idx",
+		Field:      "embedding",
+		Dimensions: 2,
+		Metric:     collections.VectorMetricCosine,
+	}); err != nil {
+		t.Fatalf("CreateVectorIndex: %v", err)
+	}
+	if _, _, err := col.CreateTextIndex(collections.TextIndexDefinition{
+		Name:   "txt_idx",
+		Fields: []collections.TextIndexField{{Field: "title", Weight: 1.0}},
+	}); err != nil {
+		t.Fatalf("CreateTextIndex: %v", err)
+	}
+
+	coll := client.Database("app").Collection("p16_docs")
+	_, err = coll.InsertOne(ctx, bson.D{
+		{Key: "_id", Value: "d1"},
+		{Key: "title", Value: "hello world"},
+		{Key: "cat", Value: "db"},
+		{Key: "embedding", Value: bson.A{1.0, 0.0}},
+	})
+	if err != nil {
+		t.Fatalf("InsertOne: %v", err)
+	}
+
+	// 1. $vectorSearch exact: true -> BadValue
+	_, err = coll.Aggregate(ctx, mongo.Pipeline{
+		{{Key: "$vectorSearch", Value: bson.D{
+			{Key: "index", Value: "vec_idx"},
+			{Key: "path", Value: "embedding"},
+			{Key: "queryVector", Value: bson.A{1.0, 0.0}},
+			{Key: "limit", Value: int32(2)},
+			{Key: "exact", Value: true},
+		}}},
+	})
+	var ce mongo.CommandError
+	if !errors.As(err, &ce) || ce.Code != commandCodeBadValue {
+		t.Fatalf("expected BadValue for $vectorSearch exact:true, got %v", err)
+	}
+
+	// 2. $vectorSearch mismatched path -> BadValue
+	_, err = coll.Aggregate(ctx, mongo.Pipeline{
+		{{Key: "$vectorSearch", Value: bson.D{
+			{Key: "index", Value: "vec_idx"},
+			{Key: "path", Value: "wrong_field"},
+			{Key: "queryVector", Value: bson.A{1.0, 0.0}},
+			{Key: "limit", Value: int32(2)},
+		}}},
+	})
+	if !errors.As(err, &ce) || ce.Code != commandCodeBadValue {
+		t.Fatalf("expected BadValue for $vectorSearch mismatched path, got %v", err)
+	}
+
+	// 3. $search compound.must duplicate text -> BadValue
+	_, err = coll.Aggregate(ctx, mongo.Pipeline{
+		{{Key: "$search", Value: bson.D{
+			{Key: "index", Value: "txt_idx"},
+			{Key: "compound", Value: bson.D{
+				{Key: "must", Value: bson.A{
+					bson.D{{Key: "text", Value: bson.D{{Key: "query", Value: "hello"}}}},
+					bson.D{{Key: "text", Value: bson.D{{Key: "query", Value: "world"}}}},
+				}},
+			}},
+		}}},
+	})
+	if !errors.As(err, &ce) || ce.Code != commandCodeBadValue {
+		t.Fatalf("expected BadValue for duplicate text in compound.must, got %v", err)
+	}
+
+	// 4. $search compound.must duplicate phrase -> BadValue
+	_, err = coll.Aggregate(ctx, mongo.Pipeline{
+		{{Key: "$search", Value: bson.D{
+			{Key: "index", Value: "txt_idx"},
+			{Key: "compound", Value: bson.D{
+				{Key: "must", Value: bson.A{
+					bson.D{{Key: "phrase", Value: bson.D{{Key: "query", Value: "hello"}}}},
+					bson.D{{Key: "phrase", Value: bson.D{{Key: "query", Value: "world"}}}},
+				}},
+			}},
+		}}},
+	})
+	if !errors.As(err, &ce) || ce.Code != commandCodeBadValue {
+		t.Fatalf("expected BadValue for duplicate phrase in compound.must, got %v", err)
+	}
+
+	// 5. $search compound.must mixed operator + filter subdoc -> BadValue
+	_, err = coll.Aggregate(ctx, mongo.Pipeline{
+		{{Key: "$search", Value: bson.D{
+			{Key: "index", Value: "txt_idx"},
+			{Key: "compound", Value: bson.D{
+				{Key: "must", Value: bson.A{
+					bson.D{
+						{Key: "text", Value: bson.D{{Key: "query", Value: "hello"}}},
+						{Key: "cat", Value: "db"},
+					},
+				}},
+			}},
+		}}},
+	})
+	if !errors.As(err, &ce) || ce.Code != commandCodeBadValue {
+		t.Fatalf("expected BadValue for mixed operator+filter in compound.must, got %v", err)
+	}
+}
+
+func TestMongoGatewayAggregateQueryIR_P21_GlobalGroupEmptyAndSidecar(t *testing.T) {
+	srv, client, cleanup := startOfficialDriverServerWithProfile(t, treedb.ProfileDurable, collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	gwName, err := gatewayCollectionName("app", "p21_metrics")
+	if err != nil {
+		t.Fatalf("gatewayCollectionName: %v", err)
+	}
+	var sidecarOpts collections.CollectionOptions
+	if err := json.Unmarshal([]byte(`{
+		"document_format": "json",
+		"column_store": {
+			"enabled": true,
+			"retained_payload": "full",
+			"retained_payload_encoding": "json",
+			"columns": [
+				{"name": "dept", "path": "dept", "value_type": "string"},
+				{"name": "val", "path": "val", "value_type": "int64"}
+			]
+		}
+	}`), &sidecarOpts); err != nil {
+		t.Fatalf("json.Unmarshal sidecarOpts: %v", err)
+	}
+	if _, err := srv.Collections.CreateCollection(&collections.CollectionMeta{
+		Name:    gwName,
+		Options: sidecarOpts,
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+
+	col, err := srv.Collections.OpenCollection(gwName)
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	for _, jd := range []struct{ id, body string }{
+		{"m1", `{"_id":"m1","dept":"eng","val":10}`},
+		{"m2", `{"_id":"m2","dept":"eng","val":20}`},
+		{"m3", `{"_id":"m3","dept":"ops","val":30}`},
+	} {
+		if _, err := col.Insert([]byte(jd.id), []byte(jd.body)); err != nil {
+			t.Fatalf("col.Insert %s: %v", jd.id, err)
+		}
+	}
+	coll := client.Database("app").Collection("p21_metrics")
+
+	// 1. $match filters out all rows -> global $group returns 0 docs.
+	cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+		{{Key: "$match", Value: bson.D{{Key: "dept", Value: "nonexistent"}}}},
+		{{Key: "$group", Value: bson.D{{Key: "_id", Value: nil}, {Key: "n", Value: bson.D{{Key: "$sum", Value: int32(1)}}}}}},
+	})
+	if err != nil {
+		t.Fatalf("empty global $group: %v", err)
+	}
+	var rows []bson.M
+	if err := cur.All(ctx, &rows); err != nil {
+		t.Fatalf("cur.All: %v", err)
+	}
+	if len(rows) != 0 {
+		t.Fatalf("expected 0 docs for empty global $group, got %+v", rows)
+	}
+
+	// 2. Global $group over collection with column sidecar -> returns 1 doc with exact count.
+	cur, err = coll.Aggregate(ctx, mongo.Pipeline{
+		{{Key: "$group", Value: bson.D{{Key: "_id", Value: nil}, {Key: "n", Value: bson.D{{Key: "$sum", Value: int32(1)}}}}}},
+	})
+	if err != nil {
+		t.Fatalf("non-empty global $group: %v", err)
+	}
+	rows = nil
+	if err := cur.All(ctx, &rows); err != nil {
+		t.Fatalf("cur.All: %v", err)
+	}
+	if len(rows) != 1 || toInt64Test(rows[0]["n"]) != 3 {
+		t.Fatalf("expected 1 doc with n=3, got %+v", rows)
+	}
+}
+
+func TestMongoGatewayAggregateQueryIR_P23_TemplateV1SizeProjection(t *testing.T) {
+	_, client, cleanup := startOfficialDriverServerWithOptions(t, collections.CollectionOptions{DocumentFormat: collections.DocumentFormatTemplateV1})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	coll := client.Database("app").Collection("p23_tmpl")
+	_, err := coll.InsertMany(ctx, []any{
+		bson.D{{Key: "_id", Value: "t1"}, {Key: "tags", Value: bson.A{"a", "b", "c"}}},
+		bson.D{{Key: "_id", Value: "t2"}, {Key: "tags", Value: bson.A{"x"}}},
+	})
+	if err != nil {
+		t.Fatalf("InsertMany: %v", err)
+	}
+
+	cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+		{{Key: "$project", Value: bson.D{{Key: "n", Value: bson.D{{Key: "$size", Value: "$tags"}}}}}},
+		{{Key: "$sort", Value: bson.D{{Key: "_id", Value: int32(1)}}}},
+	})
+	if err != nil {
+		t.Fatalf("Aggregate $size on TemplateV1: %v", err)
+	}
+	var rows []bson.M
+	if err := cur.All(ctx, &rows); err != nil {
+		t.Fatalf("cur.All: %v", err)
+	}
+	if len(rows) != 2 || toInt64Test(rows[0]["n"]) != 3 || toInt64Test(rows[1]["n"]) != 1 {
+		t.Fatalf("TemplateV1 $size rows=%+v want n=(3,1)", rows)
+	}
+}
+
+func TestMongoGatewayAggregateQueryIR_P26_ErrorMessagesNoShellExpansion(t *testing.T) {
+	_, client, cleanup := startOfficialDriverServerWithOptions(t, collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	coll := client.Database("app").Collection("p26")
+	_, err := coll.Aggregate(ctx, mongo.Pipeline{
+		{{Key: "$unwind", Value: "tags"}},
+	})
+	if err == nil || !strings.Contains(err.Error(), "must start with '$'") {
+		t.Fatalf("expected error containing \"must start with '$'\", got: %v", err)
+	}
+	_, err = coll.Aggregate(ctx, mongo.Pipeline{
+		{{Key: "$unwind", Value: bson.D{{Key: "path", Value: "tags"}}}},
+	})
+	if err == nil || !strings.Contains(err.Error(), "must start with '$'") {
+		t.Fatalf("expected error containing \"must start with '$'\", got: %v", err)
+	}
+}

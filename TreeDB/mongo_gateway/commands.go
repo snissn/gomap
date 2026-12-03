@@ -2711,6 +2711,9 @@ func parseMongoUpdateItemInto(index int, update wire.Document, keyBuf []byte, fi
 			return mongoUpdateItem{}, mongoUpdateParseError{code: commandCodeFailedToParse, codeName: "FailedToParse", message: fmt.Sprintf("updates[%d]: %v", index, err)}
 		}
 	}
+	if upsert && len(elemMatchPreds) > 0 {
+		return mongoUpdateItem{}, mongoUpdateParseError{code: commandCodeBadValue, codeName: "BadValue", message: fmt.Sprintf("updates[%d]: Mongo gateway update does not support $elemMatch with upsert", index)}
+	}
 	if upsert && !directID {
 		return mongoUpdateItem{}, mongoUpdateParseError{code: commandCodeBadValue, codeName: "BadValue", message: fmt.Sprintf("updates[%d]: Mongo gateway update upsert requires an exact _id equality filter", index)}
 	}
