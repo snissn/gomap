@@ -131,8 +131,9 @@ func (cp *CompiledPlan) execCoveringIndex(ctx context.Context, stats *ExecutionS
 	case collections.CoveringIndexQueryDistinct:
 		maxMem := cp.opts.effectiveMaxMemoryBytes()
 		var memUsed int64
-		staged := make([]stagedRow, 0, len(res.DistinctValues))
-		seen := make(map[uint64][]Value, len(res.DistinctValues))
+		initCap := min(len(res.DistinctValues), 256)
+		staged := make([]stagedRow, 0, initCap)
+		seen := make(map[uint64][]Value, initCap)
 		for _, dv := range res.DistinctValues {
 			v := ValueFromCoveringIndexValue(dv)
 			if v.Kind == KindMissing {
@@ -169,8 +170,9 @@ func (cp *CompiledPlan) execCoveringIndex(ctx context.Context, stats *ExecutionS
 	case collections.CoveringIndexQueryGroupBy:
 		maxMem := cp.opts.effectiveMaxMemoryBytes()
 		var memUsed int64
-		tuples := make([][]Value, 0, len(res.Groups))
-		bucketIdx := make(map[uint64][]int, len(res.Groups))
+		initCap := min(len(res.Groups), 256)
+		tuples := make([][]Value, 0, initCap)
+		bucketIdx := make(map[uint64][]int, initCap)
 		for _, g := range res.Groups {
 			tup := make([]Value, info.keyCount+len(info.aggOps))
 			for k := 0; k < info.keyCount && k < len(g.Keys); k++ {
@@ -649,7 +651,11 @@ func compareQueryTopK(aKeys []Value, aID []byte, bKeys []Value, bID []byte, orde
 }
 
 func (e *queryTopKEntry) assignFrom(id []byte, keys []Value) {
-	e.id = append(e.id[:0], id...)
+	if cap(e.id) > len(id)*2 && cap(e.id) > 64 {
+		e.id = bytes.Clone(id)
+	} else {
+		e.id = append(e.id[:0], id...)
+	}
 	if cap(e.keys) < len(keys) {
 		e.keys = make([]Value, len(keys))
 	} else {
@@ -685,16 +691,24 @@ func (h *queryTopKHeap) consider(id []byte, keys []Value) error {
 		return nil
 	}
 	newBytes := topKEntryApproxBytes(id, keys)
-	delta := newBytes - h.entries[0].memBytes
-	if h.sharedMem != nil && delta != 0 {
+	oldBytes := h.entries[0].memBytes
+	// Charge retained capacity if assignFrom will reuse a larger backing slice.
+	if cap(h.entries[0].id) >= len(id) && !(cap(h.entries[0].id) > len(id)*2 && cap(h.entries[0].id) > 64) {
+		newBytes += int64(cap(h.entries[0].id) - len(id))
+	}
+	delta := newBytes - oldBytes
+	if h.sharedMem != nil && delta > 0 {
 		used := h.sharedMem.Add(delta)
-		if h.maxMem > 0 && delta > 0 && used > h.maxMem {
+		if h.maxMem > 0 && used > h.maxMem {
 			h.sharedMem.Add(-delta)
 			return ErrMemoryLimitExceeded
 		}
 	}
 	h.entries[0].assignFrom(id, keys)
 	h.entries[0].memBytes = newBytes
+	if h.sharedMem != nil && delta < 0 {
+		h.sharedMem.Add(delta)
+	}
 	h.siftDown(0)
 	return nil
 }
@@ -995,6 +1009,18 @@ func (cp *CompiledPlan) execLateMaterializedTopN(ctx context.Context, stats *Exe
 		return nil, nil
 	}
 
+	// Retain only winner doc IDs and release Phase-1 sort keys before Phase-2 materialization.
+	winnerIDs := make([][]byte, len(winners))
+	var outMem int64
+	for i, w := range winners {
+		winnerIDs[i] = w.id
+		outMem += int64(len(w.id)) + 24
+	}
+	winners = nil
+	if maxMem > 0 && outMem > maxMem {
+		return nil, ErrMemoryLimitExceeded
+	}
+
 	// Phase 2: Materialize ONLY the <= Limit winning documents.
 	var outProj *collections.RowFieldProjector
 	if len(cp.projectedFields) > 0 {
@@ -1016,16 +1042,15 @@ func (cp *CompiledPlan) execLateMaterializedTopN(ctx context.Context, stats *Exe
 		}
 	}()
 
-	rows := make([]Row, 0, len(winners))
-	var outMem int64
-	for _, w := range winners {
+	rows := make([]Row, 0, len(winnerIDs))
+	for _, wid := range winnerIDs {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		var found bool
 		var rowFmt collections.DocumentFormat
 		var err error
-		scratch.DocBuf, rowFmt, found, err = cp.col.GetIntoWithFormat(w.id, scratch.DocBuf[:0])
+		scratch.DocBuf, rowFmt, found, err = cp.col.GetIntoWithFormat(wid, scratch.DocBuf[:0])
 		if err != nil {
 			return nil, err
 		}
@@ -1057,9 +1082,9 @@ func (cp *CompiledPlan) execLateMaterializedTopN(ctx context.Context, stats *Exe
 				}
 			}
 		}
-		meta := RowMeta{ID: w.id, Document: scratch.DocBuf}
+		meta := RowMeta{ID: wid, Document: scratch.DocBuf}
 		var outVals []Value
-		var rowBytes int64 = int64(len(w.id))
+		var rowBytes int64 = int64(len(wid))
 		var docCopy []byte
 		if cp.needsFullDoc && len(scratch.DocBuf) > 0 {
 			docCopy = bytes.Clone(scratch.DocBuf)
@@ -1089,7 +1114,7 @@ func (cp *CompiledPlan) execLateMaterializedTopN(ctx context.Context, stats *Exe
 			return nil, ErrMemoryLimitExceeded
 		}
 		rows = append(rows, Row{
-			ID:       bytes.Clone(w.id),
+			ID:       bytes.Clone(wid),
 			Columns:  cp.outputCols,
 			Values:   outVals,
 			Document: docCopy,
@@ -1143,6 +1168,9 @@ func (cp *CompiledPlan) execIndexedRowScan(ctx context.Context, stats *Execution
 		for pi := 0; pi < len(r.Values) && pi < len(cp.projectedFields); pi++ {
 			if r.Values[pi].Kind == collections.ProjectedScalarOther {
 				if !docLoaded {
+					if cp.opts.MaxScanDocs > 0 && stats.PrimaryDocsRead >= cp.opts.MaxScanDocs {
+						return ErrScanLimitExceeded
+					}
 					var gErr error
 					scratch.DocBuf, rowFmt, docFound, gErr = cp.col.GetIntoWithFormat(r.ID, scratch.DocBuf[:0])
 					if gErr != nil {

@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
+
 	"github.com/snissn/gomap/TreeDB/collections"
 	"github.com/snissn/gomap/TreeDB/query"
 )
@@ -1627,7 +1629,10 @@ func TestReviewFixesRound6(t *testing.T) {
 				{Name: "idx_fx", Field: "x", ValueType: collections.IndexValueInt64},
 			},
 		})
-		if _, err := localCol.InsertBatch([][]byte{[]byte("l1")}, [][]byte{[]byte(`{"_id":"l1","x":2.5}`)}); err != nil {
+		if _, err := localCol.InsertBatch(
+			[][]byte{[]byte("l1"), []byte("l2")},
+			[][]byte{[]byte(`{"_id":"l1","x":2.5}`), []byte(`{"_id":"l2","x":2.0}`)},
+		); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := foreignCol.InsertBatch([][]byte{[]byte("f1")}, [][]byte{[]byte(`{"_id":"f1","x":2}`)}); err != nil {
@@ -1653,8 +1658,18 @@ func TestReviewFixesRound6(t *testing.T) {
 		if err != nil {
 			t.Fatalf("execute lookup with incompatible float key: %v", err)
 		}
-		if len(res.Rows) != 1 || res.Rows[0].Values[0].Kind != query.KindArray || len(res.Rows[0].Values[0].Elems) != 0 {
-			t.Fatalf("got %+v, want 1 row with empty joined array", res.Rows)
+		if len(res.Rows) != 2 {
+			t.Fatalf("got %d rows, want 2", len(res.Rows))
+		}
+		matchedByID := map[string]int{}
+		for _, r := range res.Rows {
+			if r.Values[0].Kind != query.KindArray {
+				t.Fatalf("row %q joined not KindArray: %+v", string(r.ID), r.Values[0])
+			}
+			matchedByID[string(r.ID)] = len(r.Values[0].Elems)
+		}
+		if matchedByID["l1"] != 0 || matchedByID["l2"] != 1 {
+			t.Fatalf("expected l1(2.5)=0 matches and l2(2.0)=1 match, got %v", matchedByID)
 		}
 	})
 
@@ -2220,6 +2235,99 @@ func TestReviewFixesRound10_MongoNullLookupAndUnnestEarlyStop(t *testing.T) {
 		}
 		if len(res.Rows) != 1 || res.Rows[0].Values[0].I64 != 1 {
 			t.Fatalf("got %+v, want 1 row with elem=1", res.Rows)
+		}
+	})
+}
+
+func TestReviewFixesRound11_BSONCoveringMinMaxBytesBoundAndStageShadowing(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. BSON collection with DateTime(0) and Int64(2): MIN(x) must return 0 (matching scan), not 2.
+	t.Run("BSONCoveringMinMaxMatchesScan", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+		col := createAndOpenCollection(t, mgr, &collections.CollectionMeta{
+			Name:    "bson_dt_min",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+			Indexes: []collections.IndexDefinition{
+				{Name: "idx_x", Field: "x", ValueType: collections.IndexValueBSONOrderedV2},
+			},
+		})
+		d1, err := bson.Marshal(bson.D{{Key: "_id", Value: "dt"}, {Key: "x", Value: bson.DateTime(0)}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		d2, err := bson.Marshal(bson.D{{Key: "_id", Value: "num"}, {Key: "x", Value: int64(2)}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := col.InsertBatch([][]byte{[]byte("dt"), []byte("num")}, [][]byte{d1, d2}); err != nil {
+			t.Fatal(err)
+		}
+
+		resMin, err := execPlanHelper(ctx, col, query.QueryPlan{
+			GroupBy: &query.GroupBySpec{
+				Aggs: []query.AggSpec{{Name: "mn", Op: query.AggMin, Expr: query.Field("x")}},
+			},
+		}, query.QueryOptions{})
+		if err != nil {
+			t.Fatalf("MIN(x) on BSON failed: %v", err)
+		}
+		if len(resMin.Rows) != 1 || resMin.Rows[0].Values[0].Kind != query.KindInt64 || resMin.Rows[0].Values[0].I64 != 0 {
+			t.Fatalf("MIN(x) on BSON got %+v, want 0", resMin.Rows)
+		}
+	})
+
+	// 2. BytesValue equality on BSONOrderedV2 index falls back cleanly without encoder error.
+	t.Run("BytesValueFilterOnBSONOrderedV2Fallback", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+		col := createAndOpenCollection(t, mgr, &collections.CollectionMeta{
+			Name:    "bytes_bound",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+			Indexes: []collections.IndexDefinition{
+				{Name: "idx_x", Field: "x", ValueType: collections.IndexValueBSONOrderedV2},
+			},
+		})
+		if _, err := col.InsertBatch([][]byte{[]byte("b1")}, [][]byte{[]byte(`{"_id":"b1","x":"abc"}`)}); err != nil {
+			t.Fatal(err)
+		}
+		res, err := execPlanHelper(ctx, col, query.QueryPlan{
+			Filter: query.Eq(query.Field("x"), query.Lit(query.BytesValue([]byte("abc")))),
+			GroupBy: &query.GroupBySpec{
+				Aggs: []query.AggSpec{{Name: "cnt", Op: query.AggCountStar}},
+			},
+		}, query.QueryOptions{})
+		if err != nil {
+			t.Fatalf("BytesValue filter failed: %v", err)
+		}
+		if len(res.Rows) != 1 || res.Rows[0].Values[0].Kind != query.KindInt64 || res.Rows[0].Values[0].I64 != 0 {
+			t.Fatalf("BytesValue filter got %+v, want KindInt64(0)", res.Rows)
+		}
+	})
+
+	// 3. Stage-scoped shadowing: Filter reads raw obj.k == 1, PreProject overwrites obj with {"k":2}, PostProject reads obj.k -> 2.
+	t.Run("StageScopedDottedShadowing", func(t *testing.T) {
+		col, cleanup := openQueryTestCollection(t, collections.DocumentFormatJSON, nil)
+		defer cleanup()
+
+		if _, err := col.InsertBatch([][]byte{[]byte("s1")}, [][]byte{[]byte(`{"_id":"s1","obj":{"k":1}}`)}); err != nil {
+			t.Fatal(err)
+		}
+		res, err := execPlanHelper(ctx, col, query.QueryPlan{
+			Filter: query.Eq(query.Field("obj.k"), query.Lit(query.Int64Value(1))),
+			PreProject: []query.NamedExpr{
+				{Name: "obj", Expr: query.Lit(query.ObjectValue([]query.Value{query.StringValue("k"), query.Int64Value(2)}))},
+			},
+			PostProject: []query.NamedExpr{
+				{Name: "k", Expr: query.Field("obj.k")},
+			},
+		}, query.QueryOptions{})
+		if err != nil {
+			t.Fatalf("stage-scoped shadowing failed: %v", err)
+		}
+		if len(res.Rows) != 1 || res.Rows[0].Values[0].Kind != query.KindInt64 || res.Rows[0].Values[0].I64 != 2 {
+			t.Fatalf("got %+v, want KindInt64(2)", res.Rows)
 		}
 	})
 }

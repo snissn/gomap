@@ -269,11 +269,78 @@ func Compile(col *collections.Collection, resolver CollectionResolver, plan Quer
 		assignVirtualSlot(pp.Name)
 	}
 	if plan.Lookup != nil {
+		cp.lookupAsIdx = assignVirtualSlot(plan.Lookup.As)
+	}
+	cp.totalRowSlots = nextSlot
+
+	makeStageResolver := func(active map[string]struct{}) func(string) int {
+		return func(path string) int {
+			if len(active) > 0 {
+				if _, exact := active[path]; !exact && hasVirtualAliasPrefix(path, active) {
+					return -100
+				}
+			}
+			if idx, ok := cp.slotIndex[path]; ok {
+				return idx
+			}
+			return -100
+		}
+	}
+
+	activeVirtual := make(map[string]struct{})
+	var err error
+	if plan.Filter != nil {
+		cp.filterExpr, err = CompileExpr(plan.Filter, makeStageResolver(activeVirtual), opts.Params)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if plan.Unnest != nil {
+		activeVirtual[plan.Unnest.Alias] = struct{}{}
+		if plan.Unnest.IndexAlias != "" {
+			activeVirtual[plan.Unnest.IndexAlias] = struct{}{}
+		}
+	}
+	if len(plan.PreProject) > 0 {
+		cp.preProject = make([]compiledNamedExpr, len(plan.PreProject))
+		for i, pp := range plan.PreProject {
+			ce, err := CompileExpr(pp.Expr, makeStageResolver(activeVirtual), opts.Params)
+			if err != nil {
+				return nil, err
+			}
+			cp.preProject[i] = compiledNamedExpr{
+				name:    pp.Name,
+				slotIdx: cp.slotIndex[pp.Name],
+				expr:    ce,
+			}
+			activeVirtual[pp.Name] = struct{}{}
+		}
+	}
+	if plan.Lookup != nil {
 		if plan.Lookup.LocalField == "_id" {
 			cp.lookupLocalIdx = specialSlotID
 		} else {
 			lf := plan.Lookup.LocalField
-			idx, ok := cp.slotIndex[lf]
+			var idx int
+			var ok bool
+			// Prefer active computed object alias prefix over any earlier raw field slot.
+			if _, exact := activeVirtual[lf]; !exact && hasVirtualAliasPrefix(lf, activeVirtual) {
+				for i := len(lf) - 1; i > 0; i-- {
+					if lf[i] == '.' {
+						if _, inActive := activeVirtual[lf[:i]]; inActive {
+							if baseIdx, baseOK := cp.slotIndex[lf[:i]]; baseOK {
+								idx = baseIdx
+								ok = true
+								cp.lookupLocalSubPath = strings.Split(lf[i+1:], ".")
+								break
+							}
+						}
+					}
+				}
+			}
+			if !ok {
+				idx, ok = cp.slotIndex[lf]
+			}
 			if !ok {
 				for i := len(lf) - 1; i > 0; i-- {
 					if lf[i] == '.' {
@@ -291,40 +358,10 @@ func Compile(col *collections.Collection, resolver CollectionResolver, plan Quer
 			}
 			cp.lookupLocalIdx = idx
 		}
-		cp.lookupAsIdx = assignVirtualSlot(plan.Lookup.As)
-	}
-	cp.totalRowSlots = nextSlot
-
-	resolveRowSlot := func(path string) int {
-		if idx, ok := cp.slotIndex[path]; ok {
-			return idx
-		}
-		// Should not happen because we discovered all fields; fallback safely.
-		return -100
+		activeVirtual[plan.Lookup.As] = struct{}{}
 	}
 
-	// Compile row-level expressions.
-	var err error
-	if plan.Filter != nil {
-		cp.filterExpr, err = CompileExpr(plan.Filter, resolveRowSlot, opts.Params)
-		if err != nil {
-			return nil, err
-		}
-	}
-	if len(plan.PreProject) > 0 {
-		cp.preProject = make([]compiledNamedExpr, len(plan.PreProject))
-		for i, pp := range plan.PreProject {
-			ce, err := CompileExpr(pp.Expr, resolveRowSlot, opts.Params)
-			if err != nil {
-				return nil, err
-			}
-			cp.preProject[i] = compiledNamedExpr{
-				name:    pp.Name,
-				slotIdx: cp.slotIndex[pp.Name],
-				expr:    ce,
-			}
-		}
-	}
+	resolveRowSlot := makeStageResolver(activeVirtual)
 
 	// Compile GroupBy or direct post-stage expressions.
 	postSlotMap := cp.slotIndex
@@ -376,11 +413,14 @@ func Compile(col *collections.Collection, resolver CollectionResolver, plan Quer
 		postSlotMap = groupSlotMap
 	}
 
-	resolvePostSlot := func(path string) int {
-		if idx, ok := postSlotMap[path]; ok {
-			return idx
+	resolvePostSlot := resolveRowSlot
+	if cp.hasGroupBy {
+		resolvePostSlot = func(path string) int {
+			if idx, ok := postSlotMap[path]; ok {
+				return idx
+			}
+			return -100
 		}
-		return -100
 	}
 
 	if plan.Having != nil {
@@ -696,7 +736,10 @@ func hasVirtualAliasPrefix(path string, virtualSlots map[string]struct{}) bool {
 }
 
 func metaArgNeedsFullDoc(e *Expr, params []Value) bool {
-	if e == nil || e.Kind != ExprFunc || !strings.EqualFold(e.FuncName, "META") || len(e.Args) != 1 {
+	if e == nil || e.Kind != ExprFunc || len(e.Args) != 1 {
+		return false
+	}
+	if fid, ok := lookupFuncID(e.FuncName); !ok || fid != fnMeta {
 		return false
 	}
 	if v, ok := resolveLiteralOrParam(e.Args[0], params); ok {
@@ -738,7 +781,7 @@ func valueCompatibleWithIndexType(vt collections.IndexValueType, v Value) bool {
 	switch vt {
 	case collections.IndexValueBSONOrderedV2:
 		switch v.Kind {
-		case KindInt64, KindString, KindBool, KindBytes:
+		case KindInt64, KindString, KindBool:
 			return true
 		case KindFloat64:
 			return !math.IsNaN(v.F64)
@@ -1253,6 +1296,22 @@ func (cp *CompiledPlan) tryPlanCoveringIndex(meta collections.CollectionMeta) bo
 			}
 		}
 	} else {
+		return false
+	}
+
+	// On DocumentFormatBSON collections, BSONOrderedV2 orders DateTime/ObjectID/
+	// Decimal128 by BSON type tag whereas TreeDB/query maps DateTime -> KindInt64
+	// and ObjectID/Decimal128 -> KindNull. Restrict BSON covering lowering to
+	// COUNT(*) so value ordering and bucket grouping stay 100% equivalent to scan.
+	if strings.EqualFold(string(meta.Options.DocumentFormat), string(collections.DocumentFormatBSON)) &&
+		wantKind != collections.CoveringIndexQueryCount {
+		return false
+	}
+	// When a tight custom MaxMemoryBytes budget is configured, stream DISTINCT and
+	// GROUP BY through the memory-bounded scan/group-table executor rather than
+	// materializing all index groups upfront in RunCoveringIndexQuery.
+	if (wantKind == collections.CoveringIndexQueryDistinct || wantKind == collections.CoveringIndexQueryGroupBy) &&
+		cp.opts.MaxMemoryBytes > 0 && cp.opts.MaxMemoryBytes < DefaultMaxMemoryBytes {
 		return false
 	}
 

@@ -541,12 +541,16 @@ func (cp *CompiledPlan) applyLookup(
 					}
 					obj = buildProjectedForeignObject(projFields, fVals)
 				} else {
+					if cp.opts.MaxScanDocs > 0 && stats.PrimaryDocsRead >= cp.opts.MaxScanDocs {
+						return nil, ErrScanLimitExceeded
+					}
 					var found bool
 					var docFmt collections.DocumentFormat
 					scratch.DocBuf, docFmt, found, err = foreignCol.GetIntoWithFormat(r.ID, scratch.DocBuf[:0])
 					if err != nil {
 						return nil, err
 					}
+					stats.PrimaryDocsRead++
 					if !found {
 						continue
 					}
@@ -678,6 +682,12 @@ func (cp *CompiledPlan) applyLookup(
 	out := make([]stagedRow, 0, len(rows))
 	var matchScratch []Value
 	outMem := memUsed
+	for i := range rows {
+		outMem += int64(len(rows[i].id)) + int64(len(rows[i].doc)) + int64(len(rows[i].tuple))*valueElemSize
+		for _, tv := range rows[i].tuple {
+			outMem += ValueApproxBytes(tv)
+		}
+	}
 	for i := range rows {
 		if i&1023 == 0 {
 			if err := ctx.Err(); err != nil {
@@ -814,11 +824,14 @@ func setNestedObjectField(kv []Value, parts []string, val Value) []Value {
 	}
 	for i := 0; i+1 < len(kv); i += 2 {
 		if kv[i].Kind == KindString && string(kv[i].Bytes) == key {
-			var child []Value
-			if kv[i+1].Kind == KindObject {
-				child = kv[i+1].Elems
+			if kv[i+1].Kind != KindObject {
+				if val.Kind == KindMissing {
+					return kv
+				}
+				kv[i+1] = ObjectValue(setNestedObjectField(nil, parts[1:], val))
+				return kv
 			}
-			kv[i+1] = ObjectValue(setNestedObjectField(child, parts[1:], val))
+			kv[i+1] = ObjectValue(setNestedObjectField(kv[i+1].Elems, parts[1:], val))
 			return kv
 		}
 	}
