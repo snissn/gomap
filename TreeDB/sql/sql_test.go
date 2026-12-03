@@ -2677,3 +2677,64 @@ func TestSQLReviewFixesRound21(t *testing.T) {
 		}
 	})
 }
+
+func TestSQLReviewFixesRound22(t *testing.T) {
+	t.Run("WholeDocShorthandInJSONExtractFallback", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "t"}); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		db := tdbsql.OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+
+		if _, err := db.Exec(`INSERT INTO t (_id, doc) VALUES ('1', '{"arr":[10,20]}')`); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+
+		var a0, a1 int64
+		var rootDoc string
+		if err := db.QueryRow(`SELECT JSON_EXTRACT(doc, '$.arr[0]'), JSON_EXTRACT(t, '$.arr[1]'), JSON_EXTRACT(doc, '$') FROM t`).Scan(&a0, &a1, &rootDoc); err != nil {
+			t.Fatalf("query: %v", err)
+		}
+		if a0 != 10 || a1 != 20 || rootDoc == "" {
+			t.Fatalf("got (%d, %d, %q), want (10, 20, non-empty)", a0, a1, rootDoc)
+		}
+	})
+
+	t.Run("PostGroupSelectAliasInJSONPathAndIdent", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "t"}); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		db := tdbsql.OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+
+		if _, err := db.Exec(`INSERT INTO t (_id, doc) VALUES ('1', '{"o":{"v":5}}'), ('2', '{"o":{"v":6}}')`); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+
+		rows, err := db.Query(`SELECT o AS k, COUNT(*) FROM t GROUP BY o HAVING k->'v' > 0 AND k.v > 0 AND JSON_EXTRACT(k, '$.v') > 0`)
+		if err != nil {
+			t.Fatalf("query: %v", err)
+		}
+		defer func() { _ = rows.Close() }()
+
+		count := 0
+		for rows.Next() {
+			var k string
+			var cnt int64
+			if err := rows.Scan(&k, &cnt); err != nil {
+				t.Fatalf("scan: %v", err)
+			}
+			count++
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("rows err: %v", err)
+		}
+		if count != 2 {
+			t.Fatalf("got %d rows, want 2", count)
+		}
+	})
+}

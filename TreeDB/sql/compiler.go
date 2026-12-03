@@ -871,11 +871,21 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 				return aliased, nil
 			}
 		}
-		if inPostGroup && groupKeyNames != nil && len(n.Parts) > 1 {
-			for k := len(n.Parts) - 1; k >= 1; k-- {
-				prefix := &IdentExpr{Parts: n.Parts[:k]}
-				if keyName, found := groupKeyNames[c.canonicalKey(prefix)]; found {
-					return query.Field(keyName + "." + strings.Join(n.Parts[k:], ".")), nil
+		if inPostGroup && len(n.Parts) > 1 {
+			if c.aliasToExpr != nil && !c.ambiguousSelectAlias[n.Parts[0]] {
+				if aliased, found := c.aliasToExpr[n.Parts[0]]; found {
+					if aliased.Kind == query.ExprFieldRef {
+						return query.Field(aliased.Path + "." + strings.Join(n.Parts[1:], ".")), nil
+					}
+					return query.Call("JSON_EXTRACT", aliased, query.Lit(query.StringValue("$."+strings.Join(n.Parts[1:], ".")))), nil
+				}
+			}
+			if groupKeyNames != nil {
+				for k := len(n.Parts) - 1; k >= 1; k-- {
+					prefix := &IdentExpr{Parts: n.Parts[:k]}
+					if keyName, found := groupKeyNames[c.canonicalKey(prefix)]; found {
+						return query.Field(keyName + "." + strings.Join(n.Parts[k:], ".")), nil
+					}
 				}
 			}
 		}
@@ -892,7 +902,17 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 		// when target is _doc, doc, table alias, or an identifier path.
 		var out *query.Expr
 		if id, ok := n.Target.(*IdentExpr); ok {
-			if inPostGroup && groupKeyNames != nil {
+			if inPostGroup && len(id.Parts) == 1 && c.aliasToExpr != nil && !c.ambiguousSelectAlias[id.Parts[0]] {
+				if aliased, found := c.aliasToExpr[id.Parts[0]]; found {
+					if aliased.Kind == query.ExprFieldRef {
+						full := append([]string{aliased.Path}, n.Path...)
+						out = query.Field(strings.Join(full, "."))
+					} else {
+						out = query.Call("JSON_EXTRACT", aliased, query.Lit(query.StringValue("$."+strings.Join(n.Path, "."))))
+					}
+				}
+			}
+			if out == nil && inPostGroup && groupKeyNames != nil {
 				if keyName, found := groupKeyNames[c.canonicalKey(id)]; found {
 					full := append([]string{keyName}, n.Path...)
 					out = query.Field(strings.Join(full, "."))
@@ -1065,6 +1085,18 @@ func (c *selectCompiler) lowerFunc(fn *FuncExpr, inPostGroup bool, groupKeyNames
 			path = strings.TrimPrefix(path, "$")
 			if id, ok := fn.Args[0].(*IdentExpr); ok && path != "" && !strings.ContainsAny(path, "[]*") {
 				base := id.Path()
+				if inPostGroup && len(id.Parts) == 1 && c.aliasToExpr != nil && !c.ambiguousSelectAlias[id.Parts[0]] {
+					if aliased, found := c.aliasToExpr[id.Parts[0]]; found {
+						a1, err := c.lowerExprWithGroup(fn.Args[1], inPostGroup, groupKeyNames)
+						if err != nil {
+							return nil, err
+						}
+						if aliased.Kind == query.ExprFieldRef {
+							return query.Call("COALESCE", query.Field(aliased.Path+"."+path), query.Call("JSON_EXTRACT", aliased, a1)), nil
+						}
+						return query.Call("JSON_EXTRACT", aliased, a1), nil
+					}
+				}
 				if inPostGroup && groupKeyNames != nil {
 					if keyName, found := groupKeyNames[c.canonicalKey(id)]; found {
 						a0 := query.Field(keyName)
@@ -1090,9 +1122,19 @@ func (c *selectCompiler) lowerFunc(fn *FuncExpr, inPostGroup bool, groupKeyNames
 				return query.Call("COALESCE", query.Field(base+"."+path), query.Call("JSON_EXTRACT", a0, a1)), nil
 			}
 		}
-		a0, err := c.lowerExprWithGroup(fn.Args[0], inPostGroup, groupKeyNames)
-		if err != nil {
-			return nil, err
+		var a0 *query.Expr
+		if id, ok := fn.Args[0].(*IdentExpr); ok {
+			base := id.Path()
+			if base == "_doc" || base == "doc" || base == c.primaryAlias || (base == c.primaryTable && !c.isForeignPrefix(base)) {
+				a0 = query.Field("_doc")
+			}
+		}
+		if a0 == nil {
+			var err error
+			a0, err = c.lowerExprWithGroup(fn.Args[0], inPostGroup, groupKeyNames)
+			if err != nil {
+				return nil, err
+			}
 		}
 		a1, err := c.lowerExprWithGroup(fn.Args[1], inPostGroup, groupKeyNames)
 		if err != nil {
