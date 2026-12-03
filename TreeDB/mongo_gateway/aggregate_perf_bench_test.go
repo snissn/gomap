@@ -128,7 +128,7 @@ func BenchmarkMongoGatewayAggregations(b *testing.B) {
 		if _, err := col.CreateIndex(collections.IndexDefinition{
 			Name:      "idx_dept",
 			Field:     "dept",
-			ValueType: collections.IndexValueString,
+			ValueType: collections.IndexValueBSONOrderedV2,
 		}); err != nil {
 			b.Fatalf("CreateIndex: %v", err)
 		}
