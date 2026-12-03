@@ -3,9 +3,12 @@ package nativewire
 import (
 	"context"
 	"encoding/json"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	treedb "github.com/snissn/gomap/TreeDB"
 	"github.com/snissn/gomap/TreeDB/collections"
 	iwire "github.com/snissn/gomap/TreeDB/internal/nativewire"
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -260,5 +263,94 @@ func TestNativeWireRetryableWritesAndReplay(t *testing.T) {
 	removed, err := client.EndRetrySessions(ctx, [][16]byte{sid})
 	if err != nil || removed != 1 {
 		t.Fatalf("EndRetrySessions=(%d, %v), want (1, nil)", removed, err)
+	}
+}
+
+func TestNativeRetryWriteCacheOversizedReplyPreventsReexecution(t *testing.T) {
+	// Unit-level: sequential retry and concurrent waiter on a >256 KiB reply
+	// must NOT re-execute the committed mutation.
+	var cache nativeRetryWriteCache
+	var sid [16]byte
+	copy(sid[:], "oversized-sess-1")
+	key := RetryWriteKey{SessionUUID: sid, TxnNumber: 1, StmtID: 0}
+	oversized := make([]byte, retryCacheMaxSingleReply+1024)
+
+	outcome, _, _, res, err := cache.Reserve(key, iwire.CommandFindAndModify, 0, nil)
+	if err != nil || outcome != retryOutcomeExecute || res == nil {
+		t.Fatalf("initial Reserve=(%v, %v, %v), want execute", outcome, res, err)
+	}
+
+	waiterDone := make(chan error, 1)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		wOutcome, _, _, wRes, wErr := cache.Reserve(key, iwire.CommandFindAndModify, 0, nil)
+		if wOutcome == retryOutcomeExecute || wRes != nil {
+			waiterDone <- protocolError(iwire.ErrInternal, "concurrent waiter unexpectedly allowed to re-execute")
+			return
+		}
+		waiterDone <- wErr
+	}()
+	// Give the concurrent waiter a moment to attach to the in-flight entry.
+	time.Sleep(10 * time.Millisecond)
+
+	cache.Complete(res, oversized, true, nil)
+	wg.Wait()
+	if wErr := <-waiterDone; codeOf(wErr) != iwire.ErrIdempotencyConflict {
+		t.Fatalf("concurrent waiter err=%v (code=%d), want ErrIdempotencyConflict", wErr, codeOf(wErr))
+	}
+
+	// Sequential retry must also return ErrIdempotencyConflict without re-executing.
+	outcome2, _, _, res2, err2 := cache.Reserve(key, iwire.CommandFindAndModify, 0, nil)
+	if outcome2 == retryOutcomeExecute || res2 != nil || codeOf(err2) != iwire.ErrIdempotencyConflict {
+		t.Fatalf("sequential retry Reserve=(%v, %v, %v), want ErrIdempotencyConflict", outcome2, res2, err2)
+	}
+
+	// End-to-end client/server test: FindAndModify returning a >256 KiB document
+	// with WithRetryWriteKey commits once and rejects retry instead of double-incrementing.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	fix := openCOWBSONFixture(t, treedb.ProfileFast, t.TempDir())
+	client := fix.client
+	if _, err := client.CreateCollection(ctx, collections.CollectionMeta{
+		Name: "bigdocs",
+		Options: collections.CollectionOptions{
+			DocumentFormat: collections.DocumentFormatJSON,
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	bigBlob := strings.Repeat("x", retryCacheMaxSingleReply+4096)
+	rawDoc := []byte(`{"_id":"b1","n":1,"blob":"` + bigBlob + `"}`)
+	if _, err := client.InsertBatch(ctx, "bigdocs", collections.DocumentFormatJSON,
+		[][]byte{[]byte("b1")}, [][]byte{rawDoc}, AckVisible); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+	ref := CollectionNameRef("bigdocs")
+	mut := collections.DocumentMutation{
+		Ops: []collections.FieldMutation{{Op: collections.FieldOpInc, Path: "n", Value: collections.FieldInt64(1)}},
+	}
+	var e2eSID [16]byte
+	copy(e2eSID[:], "oversized-e2e-01")
+	retryCtx := WithRetryWriteKey(ctx, e2eSID, 1, 0)
+	famReq := collections.FindAndModifyRequest{
+		Filter:    collections.DocumentFilter{Predicates: []collections.FieldPredicate{{Field: "_id", Op: collections.FilterOpEq, Value: collections.FieldString("b1")}}},
+		Mutation:  &mut,
+		ReturnNew: true,
+	}
+	got1, err := client.FindAndModify(retryCtx, ref, famReq)
+	if err != nil || !got1.Found {
+		t.Fatalf("initial oversized FindAndModify=(%+v, %v)", got1, err)
+	}
+	if _, err := client.FindAndModify(retryCtx, ref, famReq); !isRemoteError(err, iwire.ErrIdempotencyConflict) {
+		t.Fatalf("retry oversized FindAndModify err=%v, want ErrIdempotencyConflict", err)
+	}
+	docs, present, err := client.GetMany(ctx, "bigdocs", [][]byte{[]byte("b1")})
+	if err != nil || !present[0] {
+		t.Fatalf("GetMany b1 err=%v present=%v", err, present)
+	}
+	if m := decodeWireTestDocMap(t, collections.DocumentFormatJSON, docs[0]); m["n"] != float64(2) {
+		t.Fatalf("oversized retry mutated doc twice: n=%v want 2", m["n"])
 	}
 }

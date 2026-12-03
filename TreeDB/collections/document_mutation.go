@@ -518,8 +518,8 @@ func (c *Collection) MutateByFilter(ctx context.Context, filter DocumentFilter, 
 
 	// Multi-document filter update: chunked batch execution for high throughput.
 	var total MatchedModifiedAccumulator
-	if format == DocumentFormatTemplateV1 {
-		if patches, ok := documentMutationToTemplateV1Patches(mut); ok && len(filter.Predicates) <= 1 && c.filterExactlyCoveredByIndex(filter) {
+	if format == DocumentFormatTemplateV1 && len(filter.Predicates) == 0 {
+		if patches, ok := documentMutationToTemplateV1Patches(mut); ok {
 			items := make([]TemplateV1PatchBatchItem, 0, min(batchSize, len(candidateIDs)))
 			for start := 0; start < len(candidateIDs); start += batchSize {
 				if err := ctx.Err(); err != nil {
@@ -543,6 +543,13 @@ func (c *Collection) MutateByFilter(ctx context.Context, filter DocumentFilter, 
 					}
 				}
 			}
+			if total.matched == 0 && opts.Upsert && len(opts.UpsertID) > 0 {
+				return c.upsertMutatedDocument(opts.UpsertID, format, mut, MutateOptions{
+					Upsert:             true,
+					UpsertIDValue:      opts.UpsertIDValue,
+					UpsertFilterFields: filter.Predicates,
+				})
+			}
 			return total.result(), nil
 		}
 	}
@@ -558,22 +565,30 @@ func (c *Collection) MutateByFilter(ctx context.Context, filter DocumentFilter, 
 	}
 
 	var jsonScratch []byte
-	items := make([]UpdateBatchItem, 0, min(batchSize, len(candidateIDs)))
+	chunkCap := min(batchSize, len(candidateIDs))
+	items := make([]UpdateBatchItem, 0, chunkCap)
+	matchedFlags := make([]bool, 0, chunkCap)
 	for start := 0; start < len(candidateIDs); start += batchSize {
 		if err := ctx.Err(); err != nil {
 			return total.result(), err
 		}
 		end := min(start+batchSize, len(candidateIDs))
+		chunk := candidateIDs[start:end]
 		items = items[:0]
-		for _, id := range candidateIDs[start:end] {
+		matchedFlags = matchedFlags[:len(chunk)]
+		clear(matchedFlags)
+		for idx, id := range chunk {
 			docID := id
+			slot := idx
 			items = append(items, UpdateBatchItem{
 				DocumentID: docID,
 				Update: func(current []byte) ([]byte, bool, error) {
+					matchedFlags[slot] = false
 					ok, err := matchStoredDocumentFilter(format, current, filter, mat, &jsonScratch)
 					if err != nil || !ok {
 						return nil, false, err
 					}
+					matchedFlags[slot] = true
 					return applyStoredDocumentMutation(format, current, mut, mat, &jsonScratch)
 				},
 			})
@@ -582,14 +597,21 @@ func (c *Collection) MutateByFilter(ctx context.Context, filter DocumentFilter, 
 		if err != nil {
 			return total.result(), err
 		}
-		for _, r := range results {
-			if r.Matched {
+		for i, r := range results {
+			if r.Matched && matchedFlags[i] {
 				total.matched++
 			}
 			if r.Modified {
 				total.modified++
 			}
 		}
+	}
+	if total.matched == 0 && opts.Upsert && len(opts.UpsertID) > 0 {
+		return c.upsertMutatedDocument(opts.UpsertID, format, mut, MutateOptions{
+			Upsert:             true,
+			UpsertIDValue:      opts.UpsertIDValue,
+			UpsertFilterFields: filter.Predicates,
+		})
 	}
 	return total.result(), nil
 }
@@ -681,8 +703,10 @@ func (c *Collection) DeleteByFilter(ctx context.Context, filter DocumentFilter, 
 		return 0, nil
 	}
 
-	// Exact index-covered single-predicate filter can delete directly in batches.
-	if len(filter.Predicates) == 1 && c.filterExactlyCoveredByIndex(filter) {
+	// Unconditional empty-filter delete can safely delete directly in batches.
+	// Filtered deletes must atomically recheck predicates via DeleteDocumentIf
+	// so concurrent mutations cannot cause non-matching documents to be deleted.
+	if len(filter.Predicates) == 0 {
 		batchSize := opts.BatchSize
 		if batchSize <= 0 {
 			batchSize = defaultMutateByFilterBatchSize
@@ -720,28 +744,6 @@ func (c *Collection) DeleteByFilter(ctx context.Context, filter DocumentFilter, 
 	return deletedTotal, nil
 }
 
-func (c *Collection) filterExactlyCoveredByIndex(filter DocumentFilter) bool {
-	if len(filter.Predicates) != 1 {
-		return false
-	}
-	p := filter.Predicates[0]
-	if p.Op != FilterOpEq && p.Op != FilterOpGt && p.Op != FilterOpGte && p.Op != FilterOpLt && p.Op != FilterOpLte {
-		return false
-	}
-	meta := c.currentMeta()
-	for _, idx := range meta.Indexes {
-		if idx.Field == p.Field && len(idx.Components) <= 1 && !idx.MultiKey && !idx.Sparse && idx.PartialFilter == nil {
-			if idx.ValueType == IndexValueBSONOrderedV2 {
-				return true
-			}
-			if p.Op == FilterOpEq && indexValueTypeMatchesFieldValue(idx.ValueType, p.Value) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
 func indexValueTypeMatchesFieldValue(vt IndexValueType, v FieldValue) bool {
 	switch vt {
 	case IndexValueString:
@@ -761,8 +763,11 @@ func indexValueTypeMatchesFieldValue(vt IndexValueType, v FieldValue) bool {
 
 func (c *Collection) selectCandidateIDsForFilter(ctx context.Context, filter DocumentFilter, maxScan int) ([][]byte, error) {
 	meta := c.currentMeta()
-	// Check if a secondary index can narrow the candidate set.
-	if idx, opts, ok := c.planIndexRangeForFilter(meta, filter, maxScan); ok {
+	// Check if a secondary index can narrow the candidate set (or prove an empty intersection).
+	if idx, opts, empty, ok := c.planIndexRangeForFilter(meta, filter, maxScan); ok {
+		if empty {
+			return nil, nil
+		}
 		ids, truncated, err := c.FindByIndexRange(idx.Name, opts)
 		if err != nil {
 			return nil, err
@@ -828,70 +833,50 @@ func (c *Collection) selectCandidateIDsForFilter(ctx context.Context, filter Doc
 	return ids, err
 }
 
-func (c *Collection) planIndexRangeForFilter(meta CollectionMeta, filter DocumentFilter, maxScan int) (IndexDefinition, IndexRangeOptions, bool) {
+func (c *Collection) planIndexRangeForFilter(meta CollectionMeta, filter DocumentFilter, maxScan int) (IndexDefinition, IndexRangeOptions, bool, bool) {
 	if len(filter.Predicates) == 0 {
-		return IndexDefinition{}, IndexRangeOptions{}, false
+		return IndexDefinition{}, IndexRangeOptions{}, false, false
 	}
-	// Group predicates by field to combine lower/upper bounds on the same field.
+	// Group predicates by field and intersect lower/upper bounds on the same field.
 	for _, idx := range meta.Indexes {
 		if len(idx.Components) > 1 || idx.Sparse || idx.PartialFilter != nil {
 			continue
 		}
-		var (
-			lower    IndexRangeBound
-			upper    IndexRangeBound
-			hasLower bool
-			hasUpper bool
-			matched  bool
-		)
-		lower.Unbounded = true
-		upper.Unbounded = true
-		for _, p := range filter.Predicates {
-			if p.Field != idx.Field {
+		preds := filter.Predicates
+		if idx.MultiKey {
+			// On a multikey (array) index, different predicates on the same field
+			// can be satisfied by different array elements, so do not intersect
+			// across predicates on idx.Field; narrow using only the first matching
+			// predicate and let callers recheck matchStoredDocumentFilter.
+			var single [1]FieldPredicate
+			found := false
+			for _, p := range filter.Predicates {
+				if p.Field == idx.Field {
+					single[0] = p
+					found = true
+					break
+				}
+			}
+			if !found {
 				continue
 			}
-			if !indexValueTypeMatchesFieldValue(idx.ValueType, p.Value) {
-				continue
-			}
-			val := p.Value.Any()
-			if val == nil && p.Value.Kind != FieldValueNull {
-				continue
-			}
-			switch p.Op {
-			case FilterOpEq:
-				lower = IndexRangeBound{Value: val, Inclusive: true}
-				upper = IndexRangeBound{Value: val, Inclusive: true}
-				hasLower, hasUpper, matched = true, true, true
-			case FilterOpGt:
-				lower = IndexRangeBound{Value: val, Inclusive: false}
-				hasLower, matched = true, true
-			case FilterOpGte:
-				lower = IndexRangeBound{Value: val, Inclusive: true}
-				hasLower, matched = true, true
-			case FilterOpLt:
-				upper = IndexRangeBound{Value: val, Inclusive: false}
-				hasUpper, matched = true, true
-			case FilterOpLte:
-				upper = IndexRangeBound{Value: val, Inclusive: true}
-				hasUpper, matched = true, true
-			}
+			preds = single[:]
 		}
-		if !matched {
+		lower, upper, empty, ok := intersectSingleFieldIndexPredicates(idx, preds, false)
+		if !ok {
 			continue
 		}
-		// BSON v2 indexes require both bounds on the same BSON type bracket for
-		// range scans so cross-type values aren't silently included.
-		if idx.ValueType == IndexValueBSONOrderedV2 && (!hasLower || !hasUpper) {
-			continue
+		if empty {
+			return idx, IndexRangeOptions{}, true, true
 		}
 		opts := IndexRangeOptions{
 			Lower: lower,
 			Upper: upper,
 			Limit: maxScan,
 		}
-		return idx, opts, true
+		return idx, opts, false, true
 	}
-	return IndexDefinition{}, IndexRangeOptions{}, false
+	return IndexDefinition{}, IndexRangeOptions{}, false, false
 }
 
 func applyStoredDocumentMutation(format DocumentFormat, current []byte, mut DocumentMutation, mat *StoredDocumentJSONMaterializer, jsonScratch *[]byte) ([]byte, bool, error) {

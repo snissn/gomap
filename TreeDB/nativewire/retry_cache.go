@@ -14,6 +14,7 @@ const (
 	retryCacheMaxSessionsShard = 256
 	retryCacheMaxBytesShard    = 1 << 20   // 1 MiB per shard (64 MiB total max)
 	retryCacheMaxSingleReply   = 256 << 10 // 256 KiB max cached reply
+	retryUncachedEntryOverhead = 64
 )
 
 // RetryWriteKey identifies one retryable write attempt within a logical session.
@@ -71,10 +72,18 @@ func decodeRetryWriteKey(raw []byte) (RetryWriteKey, error) {
 }
 
 type retryStmtEntry struct {
-	commandID    iwire.CommandID
-	commandFlags uint64
-	reply        []byte
-	synced       bool
+	commandID     iwire.CommandID
+	commandFlags  uint64
+	reply         []byte
+	replyUncached bool
+	synced        bool
+}
+
+func (e retryStmtEntry) accountedBytes() int {
+	if e.replyUncached {
+		return retryUncachedEntryOverhead
+	}
+	return len(e.reply)
 }
 
 type retrySessionEntry struct {
@@ -86,12 +95,13 @@ type retrySessionEntry struct {
 }
 
 type retryInFlight struct {
-	commandID    iwire.CommandID
-	commandFlags uint64
-	done         chan struct{}
-	reply        []byte
-	synced       bool
-	err          error
+	commandID     iwire.CommandID
+	commandFlags  uint64
+	done          chan struct{}
+	reply         []byte
+	replyUncached bool
+	synced        bool
+	err           error
 }
 
 type retryCacheShard struct {
@@ -153,6 +163,10 @@ func (c *nativeRetryWriteCache) Reserve(key RetryWriteKey, commandID iwire.Comma
 						sh.mu.Unlock()
 						return retryOutcomeStaleTxn, nil, false, nil, protocolError(iwire.ErrIdempotencyConflict, "retryable write command/flags mismatch for txnNumber %d stmt %d", key.TxnNumber, key.StmtID)
 					}
+					if entry.replyUncached {
+						sh.mu.Unlock()
+						return retryOutcomeStaleTxn, nil, false, nil, protocolError(iwire.ErrIdempotencyConflict, "retryable write txnNumber %d stmt %d already committed; reply exceeded retry cache limit", key.TxnNumber, key.StmtID)
+					}
 					out := append(dst[:0], entry.reply...)
 					synced := entry.synced
 					sh.mu.Unlock()
@@ -167,6 +181,9 @@ func (c *nativeRetryWriteCache) Reserve(key RetryWriteKey, commandID iwire.Comma
 					<-inflight.done
 					if inflight.err != nil {
 						return retryOutcomeReplay, nil, false, nil, inflight.err
+					}
+					if inflight.replyUncached {
+						return retryOutcomeStaleTxn, nil, false, nil, protocolError(iwire.ErrIdempotencyConflict, "retryable write txnNumber %d stmt %d already committed; reply exceeded retry cache limit", key.TxnNumber, key.StmtID)
 					}
 					if inflight.reply != nil {
 						out := append(dst[:0], inflight.reply...)
@@ -209,30 +226,49 @@ func (c *nativeRetryWriteCache) Reserve(key RetryWriteKey, commandID iwire.Comma
 }
 
 // Complete finishes a single-flight reservation, caching reply if err == nil and
-// len(reply) <= retryCacheMaxSingleReply.
+// len(reply) <= retryCacheMaxSingleReply, or retaining an uncached-reply tombstone
+// when len(reply) > retryCacheMaxSingleReply so retries cannot re-execute the
+// already-committed mutation.
 func (c *nativeRetryWriteCache) Complete(res *retryReservation, reply []byte, synced bool, err error) {
 	if res == nil || res.shard == nil || res.inFlight == nil {
 		return
 	}
 	sh := res.shard
 	sh.mu.Lock()
-	var owned []byte
-	if err == nil && len(reply) <= retryCacheMaxSingleReply {
-		owned = make([]byte, len(reply))
-		copy(owned, reply)
-		if sess, ok := sh.sessions[res.key.SessionUUID]; ok && sess.txnNumber == res.key.TxnNumber {
-			if prev, exists := sess.stmts[res.key.StmtID]; exists {
-				sess.bytes -= len(prev.reply)
-				sh.bytes -= len(prev.reply)
-			}
-			sess.stmts[res.key.StmtID] = retryStmtEntry{
+	var (
+		owned         []byte
+		replyUncached bool
+	)
+	if err == nil {
+		var entry retryStmtEntry
+		if len(reply) <= retryCacheMaxSingleReply {
+			owned = make([]byte, len(reply))
+			copy(owned, reply)
+			entry = retryStmtEntry{
 				commandID:    res.inFlight.commandID,
 				commandFlags: res.inFlight.commandFlags,
 				reply:        owned,
 				synced:       synced,
 			}
-			sess.bytes += len(owned)
-			sh.bytes += len(owned)
+		} else {
+			replyUncached = true
+			entry = retryStmtEntry{
+				commandID:     res.inFlight.commandID,
+				commandFlags:  res.inFlight.commandFlags,
+				replyUncached: true,
+				synced:        synced,
+			}
+		}
+		if sess, ok := sh.sessions[res.key.SessionUUID]; ok && sess.txnNumber == res.key.TxnNumber {
+			if prev, exists := sess.stmts[res.key.StmtID]; exists {
+				prevBytes := prev.accountedBytes()
+				sess.bytes -= prevBytes
+				sh.bytes -= prevBytes
+			}
+			sess.stmts[res.key.StmtID] = entry
+			entryBytes := entry.accountedBytes()
+			sess.bytes += entryBytes
+			sh.bytes += entryBytes
 			for sh.bytes > retryCacheMaxBytesShard && len(sh.sessions) > 1 {
 				sh.evictOldestLocked()
 			}
@@ -242,6 +278,7 @@ func (c *nativeRetryWriteCache) Complete(res *retryReservation, reply []byte, sy
 		delete(sess.inFlight, res.key.StmtID)
 	}
 	res.inFlight.reply = owned
+	res.inFlight.replyUncached = replyUncached
 	res.inFlight.synced = synced
 	res.inFlight.err = err
 	close(res.inFlight.done)

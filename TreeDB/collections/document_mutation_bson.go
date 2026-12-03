@@ -1300,6 +1300,41 @@ func projectBSONDocument(raw []byte, fields []string) ([]byte, error) {
 
 // compareFieldValues orders two scalar FieldValues consistently across all
 // three formats (null < number < string < objectid < bool < datetime < timestamp).
+func compareFieldInt64Float64(i int64, f float64) int {
+	if math.IsNaN(f) {
+		return 1
+	}
+	const minInt64Float = -9223372036854775808.0 // -2^63, exact in float64
+	const maxInt64Plus1 = 9223372036854775808.0  // +2^63, exact in float64
+	if f < minInt64Float {
+		return 1
+	}
+	if f == minInt64Float {
+		if i == math.MinInt64 {
+			return 0
+		}
+		return 1
+	}
+	if f >= maxInt64Plus1 {
+		return -1
+	}
+	trunc := int64(f)
+	if i < trunc {
+		return -1
+	}
+	if i > trunc {
+		return 1
+	}
+	frac := f - float64(trunc)
+	if frac > 0 {
+		return -1
+	}
+	if frac < 0 {
+		return 1
+	}
+	return 0
+}
+
 func compareFieldValues(a, b FieldValue) int {
 	ra, aok := fieldValueBSONRank(a.Kind)
 	rb, bok := fieldValueBSONRank(b.Kind)
@@ -1333,13 +1368,22 @@ func compareFieldValues(a, b FieldValue) int {
 			}
 			return 0
 		}
-		af := a.Float64
 		if aInt {
-			af = float64(a.Int64)
+			return compareFieldInt64Float64(a.Int64, b.Float64)
 		}
-		bf := b.Float64
 		if bInt {
-			bf = float64(b.Int64)
+			return -compareFieldInt64Float64(b.Int64, a.Float64)
+		}
+		af := a.Float64
+		bf := b.Float64
+		if math.IsNaN(af) {
+			if math.IsNaN(bf) {
+				return 0
+			}
+			return -1
+		}
+		if math.IsNaN(bf) {
+			return 1
 		}
 		if af < bf {
 			return -1

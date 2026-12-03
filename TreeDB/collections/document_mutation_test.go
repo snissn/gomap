@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -402,5 +405,357 @@ func TestMutateDeleteFindAndModifyAndCoveringMultiFormat(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestMutateByFilterPartialIndexMatchCountAndUpsert(t *testing.T) {
+	ctx := context.Background()
+	formats := []DocumentFormat{DocumentFormatTemplateV1, DocumentFormatBSON, DocumentFormatJSON}
+	for _, native := range []bool{false, true} {
+		modeName := "legacy"
+		if native {
+			modeName = "cow"
+		}
+		for _, format := range formats {
+			t.Run(modeName+"/"+string(format), func(t *testing.T) {
+				mgr, cleanup := openTestCollectionManagerForTier1(t, native)
+				defer cleanup()
+				if _, err := mgr.CreateCollection(&CollectionMeta{
+					Name: "items",
+					Options: CollectionOptions{
+						DocumentFormat: format,
+					},
+					Indexes: []IndexDefinition{
+						{Name: "idx_a", Field: "a", ValueType: IndexValueInt64},
+					},
+				}); err != nil {
+					t.Fatalf("CreateCollection: %v", err)
+				}
+				c, err := mgr.OpenCollection("items")
+				if err != nil {
+					t.Fatalf("OpenCollection: %v", err)
+				}
+				if _, err := c.Insert([]byte("d1"), encodeTestDocForFormat(t, format, `{"_id":"d1","a":1,"b":0}`)); err != nil {
+					t.Fatalf("insert d1: %v", err)
+				}
+
+				filter := DocumentFilter{
+					Predicates: []FieldPredicate{
+						{Field: "a", Op: FilterOpEq, Value: FieldInt64(1)},
+						{Field: "b", Op: FilterOpEq, Value: FieldInt64(2)},
+					},
+				}
+				mut := DocumentMutation{
+					Ops: []FieldMutation{{Op: FieldOpSet, Path: "touched", Value: FieldBool(true)}},
+				}
+
+				// Without upsert: index narrows to d1 (a==1), callback rejects b==2 -> MatchedCount must be 0.
+				res, err := c.MutateByFilter(ctx, filter, mut, MutateByFilterOptions{Multi: true})
+				if err != nil {
+					t.Fatalf("MutateByFilter no-upsert: %v", err)
+				}
+				if res.MatchedCount != 0 || res.ModifiedCount != 0 || res.Upserted {
+					t.Fatalf("MutateByFilter no-upsert=%+v, want all zeros", res)
+				}
+
+				// With upsert: since 0 docs matched the full filter, must insert d2.
+				uid := FieldString("d2")
+				resUpsert, err := c.MutateByFilter(ctx, filter, mut, MutateByFilterOptions{
+					Multi:         true,
+					Upsert:        true,
+					UpsertID:      []byte("d2"),
+					UpsertIDValue: &uid,
+				})
+				if err != nil {
+					t.Fatalf("MutateByFilter upsert: %v", err)
+				}
+				if resUpsert.MatchedCount != 0 || !resUpsert.Upserted {
+					t.Fatalf("MutateByFilter upsert=%+v, want matched=0 upserted=true", resUpsert)
+				}
+				rawD2, err := c.Get([]byte("d2"))
+				if err != nil || len(rawD2) == 0 {
+					t.Fatalf("expected upserted d2 to exist, err=%v", err)
+				}
+				m2 := decodeTestDocToMap(t, c, format, rawD2)
+				if m2["a"] != float64(1) || m2["b"] != float64(2) || m2["touched"] != true {
+					t.Fatalf("upserted d2=%v, want a=1 b=2 touched=true", m2)
+				}
+			})
+		}
+	}
+}
+
+func TestCoveringBoundIntersectionAndContradictions(t *testing.T) {
+	ctx := context.Background()
+	for _, native := range []bool{false, true} {
+		modeName := "legacy"
+		if native {
+			modeName = "cow"
+		}
+		t.Run(modeName, func(t *testing.T) {
+			mgr, cleanup := openTestCollectionManagerForTier1(t, native)
+			defer cleanup()
+			if _, err := mgr.CreateCollection(&CollectionMeta{
+				Name: "scores",
+				Options: CollectionOptions{
+					DocumentFormat: DocumentFormatBSON,
+				},
+				Indexes: []IndexDefinition{
+					{Name: "idx_score", Field: "score", ValueType: IndexValueInt64},
+					{
+						Name:      "idx_dept_role",
+						ValueType: IndexValueBSONOrderedV2,
+						Components: []IndexComponent{
+							{Field: "dept", Direction: 1},
+							{Field: "role", Direction: 1},
+						},
+					},
+				},
+			}); err != nil {
+				t.Fatalf("CreateCollection: %v", err)
+			}
+			c, err := mgr.OpenCollection("scores")
+			if err != nil {
+				t.Fatalf("OpenCollection: %v", err)
+			}
+			for _, row := range []struct {
+				id    string
+				score int
+				dept  string
+				role  string
+			}{
+				{"s1", 10, "eng", "ic"},
+				{"s2", 20, "eng", "lead"},
+				{"s3", 30, "sales", "ae"},
+				{"s4", 40, "sales", "vp"},
+			} {
+				raw := encodeTestDocForFormat(t, DocumentFormatBSON, fmt.Sprintf(`{"_id":%q,"score":%d,"dept":%q,"role":%q}`, row.id, row.score, row.dept, row.role))
+				if _, err := c.Insert([]byte(row.id), raw); err != nil {
+					t.Fatalf("insert %s: %v", row.id, err)
+				}
+			}
+
+			// Contradictory equality: score == 20 AND score == 10 -> 0 count, 0 distinct.
+			contra := DocumentFilter{
+				Predicates: []FieldPredicate{
+					{Field: "score", Op: FilterOpEq, Value: FieldInt64(20)},
+					{Field: "score", Op: FilterOpEq, Value: FieldInt64(10)},
+				},
+			}
+			cnt, err := c.CountDocuments(ctx, contra, CountOptions{})
+			if err != nil || cnt.Count != 0 || !cnt.Covering || cnt.PrimaryDocsRead != 0 {
+				t.Fatalf("contradictory count=%+v err=%v, want count=0 covering=true primary=0", cnt, err)
+			}
+			dist, err := c.Distinct(ctx, "score", contra, DistinctOptions{})
+			if err != nil || len(dist.Values) != 0 || !dist.Covering || dist.PrimaryDocsRead != 0 {
+				t.Fatalf("contradictory distinct=%+v err=%v, want empty covering=true primary=0", dist, err)
+			}
+
+			// Repeated lower bounds in both orders: score > 20 AND score > 10 == score > 10 AND score > 20 == 2 (30, 40).
+			for _, preds := range [][]FieldPredicate{
+				{{Field: "score", Op: FilterOpGt, Value: FieldInt64(20)}, {Field: "score", Op: FilterOpGt, Value: FieldInt64(10)}},
+				{{Field: "score", Op: FilterOpGt, Value: FieldInt64(10)}, {Field: "score", Op: FilterOpGt, Value: FieldInt64(20)}},
+				{{Field: "score", Op: FilterOpGte, Value: FieldInt64(20)}, {Field: "score", Op: FilterOpGt, Value: FieldInt64(20)}},
+			} {
+				cnt, err := c.CountDocuments(ctx, DocumentFilter{Predicates: preds}, CountOptions{})
+				if err != nil || cnt.Count != 2 || !cnt.Covering || cnt.PrimaryDocsRead != 0 {
+					t.Fatalf("intersected lower count=%+v err=%v, want count=2 covering=true primary=0", cnt, err)
+				}
+			}
+
+			// Repeated upper bounds: score <= 20 AND score < 30 -> 2 (10, 20); score < 20 AND score <= 20 -> 1 (10).
+			cnt, err = c.CountDocuments(ctx, DocumentFilter{
+				Predicates: []FieldPredicate{
+					{Field: "score", Op: FilterOpLt, Value: FieldInt64(20)},
+					{Field: "score", Op: FilterOpLte, Value: FieldInt64(20)},
+				},
+			}, CountOptions{})
+			if err != nil || cnt.Count != 1 || !cnt.Covering || cnt.PrimaryDocsRead != 0 {
+				t.Fatalf("intersected upper count=%+v err=%v, want count=1 covering=true primary=0", cnt, err)
+			}
+
+			// Disjoint range: score > 30 AND score < 10 -> 0.
+			cnt, err = c.CountDocuments(ctx, DocumentFilter{
+				Predicates: []FieldPredicate{
+					{Field: "score", Op: FilterOpGt, Value: FieldInt64(30)},
+					{Field: "score", Op: FilterOpLt, Value: FieldInt64(10)},
+				},
+			}, CountOptions{})
+			if err != nil || cnt.Count != 0 || !cnt.Covering || cnt.PrimaryDocsRead != 0 {
+				t.Fatalf("disjoint range count=%+v err=%v, want count=0 covering=true primary=0", cnt, err)
+			}
+
+			// Compound distinct with contradictory prefix: dept == "eng" AND dept == "sales" -> empty.
+			dist, err = c.Distinct(ctx, "role", DocumentFilter{
+				Predicates: []FieldPredicate{
+					{Field: "dept", Op: FilterOpEq, Value: FieldString("eng")},
+					{Field: "dept", Op: FilterOpEq, Value: FieldString("sales")},
+				},
+			}, DistinctOptions{})
+			if err != nil || len(dist.Values) != 0 || !dist.Covering || dist.PrimaryDocsRead != 0 {
+				t.Fatalf("compound contradictory distinct=%+v err=%v, want empty covering=true primary=0", dist, err)
+			}
+		})
+	}
+}
+
+func TestFindAndModifySortedScanLimitBlocksUpsert(t *testing.T) {
+	ctx := context.Background()
+	mgr, cleanup := openTestCollectionManagerForTier1(t, true)
+	defer cleanup()
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name: "queue",
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatJSON,
+		},
+		Indexes: []IndexDefinition{
+			{Name: "idx_seq", Field: "seq", ValueType: IndexValueInt64},
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	c, err := mgr.OpenCollection("queue")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	for i := 1; i <= 5; i++ {
+		tag := "other"
+		if i == 5 {
+			tag = "needle"
+		}
+		raw := []byte(fmt.Sprintf(`{"_id":"q%d","seq":%d,"tag":%q}`, i, i, tag))
+		if _, err := c.Insert([]byte(fmt.Sprintf("q%d", i)), raw); err != nil {
+			t.Fatalf("insert q%d: %v", i, err)
+		}
+	}
+
+	mut := DocumentMutation{Ops: []FieldMutation{{Op: FieldOpSet, Path: "claimed", Value: FieldBool(true)}}}
+	uid := FieldString("upserted")
+	_, err = c.FindAndModify(ctx, FindAndModifyRequest{
+		Filter:           DocumentFilter{Predicates: []FieldPredicate{{Field: "tag", Op: FilterOpEq, Value: FieldString("needle")}}},
+		Sort:             &FindAndModifySort{Field: "seq", Descending: false},
+		Mutation:         &mut,
+		ReturnNew:        true,
+		Upsert:           true,
+		UpsertID:         []byte("upserted"),
+		UpsertIDValue:    &uid,
+		MaxScanDocuments: 2,
+	})
+	if err == nil || !strings.Contains(err.Error(), "exceeded max scan limit") {
+		t.Fatalf("FindAndModify truncated sorted scan err=%v, want max scan limit error", err)
+	}
+	if raw, _ := c.Get([]byte("upserted")); len(raw) != 0 {
+		t.Fatalf("truncated sorted scan must NOT perform upsert, found doc=%s", raw)
+	}
+
+	// When a matching doc IS within MaxScanDocuments (seq == 1), it must succeed.
+	if _, err := c.Insert([]byte("q0"), []byte(`{"_id":"q0","seq":0,"tag":"needle"}`)); err != nil {
+		t.Fatalf("insert q0: %v", err)
+	}
+	res, err := c.FindAndModify(ctx, FindAndModifyRequest{
+		Filter:           DocumentFilter{Predicates: []FieldPredicate{{Field: "tag", Op: FilterOpEq, Value: FieldString("needle")}}},
+		Sort:             &FindAndModifySort{Field: "seq", Descending: false},
+		Mutation:         &mut,
+		ReturnNew:        true,
+		MaxScanDocuments: 2,
+	})
+	if err != nil || !res.Found {
+		t.Fatalf("FindAndModify within max scan res=%+v err=%v, want found", res, err)
+	}
+	if m := decodeTestDocToMap(t, c, DocumentFormatJSON, res.Document); m["_id"] != "q0" || m["claimed"] != true {
+		t.Fatalf("FindAndModify matched=%v, want q0 claimed=true", m)
+	}
+}
+
+func TestDeleteAndMutateByFilterRecheckConcurrentChanges(t *testing.T) {
+	ctx := context.Background()
+	mgr, cleanup := openTestCollectionManagerForTier1(t, true)
+	defer cleanup()
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name: "race_check",
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatTemplateV1,
+		},
+		Indexes: []IndexDefinition{
+			{Name: "idx_state", Field: "state", ValueType: IndexValueString},
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	c, err := mgr.OpenCollection("race_check")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	const n = 20
+	for i := 0; i < n; i++ {
+		id := []byte(fmt.Sprintf("r%02d", i))
+		doc := encodeTestDocForFormat(t, DocumentFormatTemplateV1, fmt.Sprintf(`{"_id":"r%02d","state":"hot","ver":0}`, i))
+		if _, err := c.Insert(id, doc); err != nil {
+			t.Fatalf("insert %s: %v", id, err)
+		}
+	}
+
+	// Concurrent writer flips documents from "hot" to "safe" while DeleteByFilter
+	// deletes state=="hot" and MutateByFilter updates state=="hot". Any document
+	// flipped to "safe" must never be deleted or have ver>0 while state=="safe"
+	// unless it was mutated while still "hot".
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < n; i += 2 {
+			id := []byte(fmt.Sprintf("r%02d", i))
+			for attempt := 0; attempt < 20; attempt++ {
+				_, mErr := c.MutateDocument(id, DocumentMutation{
+					Ops: []FieldMutation{{Op: FieldOpSet, Path: "state", Value: FieldString("safe")}},
+				}, MutateOptions{})
+				if mErr == nil || !strings.Contains(mErr.Error(), "concurrent modification") {
+					break
+				}
+			}
+		}
+	}()
+	for attempt := 0; attempt < 20; attempt++ {
+		_, err = c.MutateByFilter(ctx, DocumentFilter{
+			Predicates: []FieldPredicate{{Field: "state", Op: FilterOpEq, Value: FieldString("hot")}},
+		}, DocumentMutation{
+			Ops: []FieldMutation{{Op: FieldOpInc, Path: "ver", Value: FieldInt64(1)}},
+		}, MutateByFilterOptions{Multi: true})
+		if err == nil || !strings.Contains(err.Error(), "concurrent modification") {
+			break
+		}
+	}
+	if err != nil {
+		t.Fatalf("MutateByFilter concurrent: %v", err)
+	}
+	for attempt := 0; attempt < 20; attempt++ {
+		_, err = c.DeleteByFilter(ctx, DocumentFilter{
+			Predicates: []FieldPredicate{{Field: "state", Op: FilterOpEq, Value: FieldString("hot")}},
+		}, DeleteByFilterOptions{Multi: true})
+		if err == nil || !strings.Contains(err.Error(), "concurrent modification") {
+			break
+		}
+	}
+	if err != nil {
+		t.Fatalf("DeleteByFilter concurrent: %v", err)
+	}
+	wg.Wait()
+
+	// Final cleanup of any "hot" doc skipped by an earlier retry, then verify
+	// all surviving docs are "safe".
+	if _, err := c.DeleteByFilter(ctx, DocumentFilter{
+		Predicates: []FieldPredicate{{Field: "state", Op: FilterOpEq, Value: FieldString("hot")}},
+	}, DeleteByFilterOptions{Multi: true}); err != nil {
+		t.Fatalf("DeleteByFilter final: %v", err)
+	}
+	_, err = c.ScanDocumentsFunc(n+1, func(rec DocumentRecord) (bool, error) {
+		m := decodeTestDocToMap(t, c, DocumentFormatTemplateV1, rec.Document)
+		if m["state"] != "safe" {
+			t.Errorf("surviving doc %s has state=%v, want safe", rec.ID, m["state"])
+		}
+		return true, nil
+	})
+	if err != nil {
+		t.Fatalf("ScanDocumentsFunc: %v", err)
 	}
 }

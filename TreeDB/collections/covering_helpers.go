@@ -105,7 +105,10 @@ func (c *Collection) CountDocuments(ctx context.Context, filter DocumentFilter, 
 
 	// Covering index fast path.
 	meta := c.currentMeta()
-	if req, ok := planCoveringCountQuery(meta, filter, opts.Limit, maxScan); ok {
+	if req, empty, ok := planCoveringCountQuery(meta, filter, opts.Limit, maxScan); ok {
+		if empty {
+			return CountResult{Count: 0, Covering: true}, nil
+		}
 		covRes, err := c.RunCoveringIndexQuery(ctx, req)
 		if err != nil {
 			return CountResult{}, err
@@ -132,7 +135,10 @@ func (c *Collection) CountDocuments(ctx context.Context, filter DocumentFilter, 
 	var jsonScratch []byte
 	var res CountResult
 
-	if idx, rangeOpts, ok := c.planIndexRangeForFilter(meta, filter, maxScan); ok {
+	if idx, rangeOpts, empty, ok := c.planIndexRangeForFilter(meta, filter, maxScan); ok {
+		if empty {
+			return CountResult{}, nil
+		}
 		ids, truncated, err := c.FindByIndexRange(idx.Name, rangeOpts)
 		if err != nil {
 			return CountResult{}, err
@@ -221,7 +227,10 @@ func (c *Collection) Distinct(ctx context.Context, field string, filter Document
 	}
 
 	meta := c.currentMeta()
-	if req, ok := planCoveringDistinctQuery(meta, field, filter, opts.Limit, maxScan); ok {
+	if req, empty, ok := planCoveringDistinctQuery(meta, field, filter, opts.Limit, maxScan); ok {
+		if empty {
+			return DistinctResult{Covering: true}, nil
+		}
 		covRes, err := c.RunCoveringIndexQuery(ctx, req)
 		if err != nil {
 			return DistinctResult{}, err
@@ -263,7 +272,10 @@ func (c *Collection) Distinct(ctx context.Context, field string, filter Document
 		return opts.Limit > 0 && len(res.Values) >= opts.Limit
 	}
 
-	if idx, rangeOpts, ok := c.planIndexRangeForFilter(meta, filter, maxScan); ok {
+	if idx, rangeOpts, empty, ok := c.planIndexRangeForFilter(meta, filter, maxScan); ok {
+		if empty {
+			return DistinctResult{}, nil
+		}
 		ids, truncated, err := c.FindByIndexRange(idx.Name, rangeOpts)
 		if err != nil {
 			return DistinctResult{}, err
@@ -334,64 +346,145 @@ func (c *Collection) Distinct(ctx context.Context, field string, filter Document
 	return res, nil
 }
 
-func planCoveringCountQuery(meta CollectionMeta, filter DocumentFilter, limit int64, maxScan int) (CoveringIndexQueryRequest, bool) {
+// intersectSingleFieldIndexPredicates intersects all supported range/equality
+// predicates targeting idx.Field, preserving the tightest lower/upper bounds
+// and detecting contradictory (empty) intersections. When requireAllOnField is
+// true, any predicate targeting another field or an unsupported operator causes
+// ok=false.
+func intersectSingleFieldIndexPredicates(idx IndexDefinition, predicates []FieldPredicate, requireAllOnField bool) (lower IndexRangeBound, upper IndexRangeBound, empty bool, ok bool) {
+	lower = IndexRangeBound{Unbounded: true}
+	upper = IndexRangeBound{Unbounded: true}
+	var (
+		lowerFV     FieldValue
+		lowerInc    bool
+		hasLower    bool
+		upperFV     FieldValue
+		upperInc    bool
+		hasUpper    bool
+		matchedAny  bool
+		indexUsable = true
+	)
+	tightenLower := func(v FieldValue, inc bool) {
+		if !hasLower {
+			lowerFV, lowerInc, hasLower = v, inc, true
+			return
+		}
+		cmp := compareFieldValues(v, lowerFV)
+		if cmp > 0 {
+			lowerFV, lowerInc = v, inc
+		} else if cmp == 0 {
+			lowerInc = lowerInc && inc
+		}
+	}
+	tightenUpper := func(v FieldValue, inc bool) {
+		if !hasUpper {
+			upperFV, upperInc, hasUpper = v, inc, true
+			return
+		}
+		cmp := compareFieldValues(v, upperFV)
+		if cmp < 0 {
+			upperFV, upperInc = v, inc
+		} else if cmp == 0 {
+			upperInc = upperInc && inc
+		}
+	}
+	for _, p := range predicates {
+		if p.Field != idx.Field {
+			if requireAllOnField {
+				return IndexRangeBound{}, IndexRangeBound{}, false, false
+			}
+			continue
+		}
+		if p.Op != FilterOpEq && p.Op != FilterOpGt && p.Op != FilterOpGte && p.Op != FilterOpLt && p.Op != FilterOpLte {
+			if requireAllOnField {
+				return IndexRangeBound{}, IndexRangeBound{}, false, false
+			}
+			continue
+		}
+		_, rankOK := fieldValueBSONRank(p.Value.Kind)
+		if !rankOK {
+			if requireAllOnField {
+				return IndexRangeBound{}, IndexRangeBound{}, false, false
+			}
+			indexUsable = false
+			continue
+		}
+		val := p.Value.Any()
+		if p.Value.Kind == FieldValueNull || val == nil || !indexValueTypeMatchesFieldValue(idx.ValueType, p.Value) {
+			indexUsable = false
+		}
+		matchedAny = true
+		switch p.Op {
+		case FilterOpEq:
+			tightenLower(p.Value, true)
+			tightenUpper(p.Value, true)
+		case FilterOpGt:
+			tightenLower(p.Value, false)
+		case FilterOpGte:
+			tightenLower(p.Value, true)
+		case FilterOpLt:
+			tightenUpper(p.Value, false)
+		case FilterOpLte:
+			tightenUpper(p.Value, true)
+		}
+	}
+	if !matchedAny {
+		return IndexRangeBound{}, IndexRangeBound{}, false, false
+	}
+	if hasLower && hasUpper {
+		cmp := compareFieldValues(lowerFV, upperFV)
+		if cmp > 0 || (cmp == 0 && (!lowerInc || !upperInc)) {
+			return IndexRangeBound{}, IndexRangeBound{}, true, true
+		}
+	}
+	if !indexUsable || (!hasLower && !hasUpper) {
+		return IndexRangeBound{}, IndexRangeBound{}, false, false
+	}
+	// BSON v2 indexes require both bounds on the same BSON type bracket for
+	// range scans so cross-type values aren't silently included.
+	if idx.ValueType == IndexValueBSONOrderedV2 {
+		if !hasLower || !hasUpper {
+			return IndexRangeBound{}, IndexRangeBound{}, false, false
+		}
+		lr, lok := fieldValueBSONRank(lowerFV.Kind)
+		ur, uok := fieldValueBSONRank(upperFV.Kind)
+		if !lok || !uok || lr != ur {
+			return IndexRangeBound{}, IndexRangeBound{}, false, false
+		}
+	}
+	if hasLower {
+		lower = IndexRangeBound{Value: lowerFV.Any(), Inclusive: lowerInc}
+	}
+	if hasUpper {
+		upper = IndexRangeBound{Value: upperFV.Any(), Inclusive: upperInc}
+	}
+	return lower, upper, false, true
+}
+
+func planCoveringCountQuery(meta CollectionMeta, filter DocumentFilter, limit int64, maxScan int) (CoveringIndexQueryRequest, bool, bool) {
 	if len(filter.Predicates) == 0 {
-		return CoveringIndexQueryRequest{}, false
+		return CoveringIndexQueryRequest{}, false, false
 	}
 	// All predicates must target the same field with supported range/eq operators.
 	targetField := filter.Predicates[0].Field
 	for _, p := range filter.Predicates {
 		if p.Field != targetField {
-			return CoveringIndexQueryRequest{}, false
+			return CoveringIndexQueryRequest{}, false, false
 		}
 		if p.Op == FilterOpIn {
-			return CoveringIndexQueryRequest{}, false
+			return CoveringIndexQueryRequest{}, false, false
 		}
 	}
 	for _, idx := range meta.Indexes {
 		if idx.Field != targetField || len(idx.Components) > 1 || idx.MultiKey || idx.Sparse || idx.PartialFilter != nil {
 			continue
 		}
-		lower := IndexRangeBound{Unbounded: true}
-		upper := IndexRangeBound{Unbounded: true}
-		hasLower, hasUpper := false, false
-		valid := true
-		for _, p := range filter.Predicates {
-			if !indexValueTypeMatchesFieldValue(idx.ValueType, p.Value) {
-				valid = false
-				break
-			}
-			val := p.Value.Any()
-			if val == nil && p.Value.Kind != FieldValueNull {
-				valid = false
-				break
-			}
-			switch p.Op {
-			case FilterOpEq:
-				lower = IndexRangeBound{Value: val, Inclusive: true}
-				upper = IndexRangeBound{Value: val, Inclusive: true}
-				hasLower, hasUpper = true, true
-			case FilterOpGt:
-				lower = IndexRangeBound{Value: val, Inclusive: false}
-				hasLower = true
-			case FilterOpGte:
-				lower = IndexRangeBound{Value: val, Inclusive: true}
-				hasLower = true
-			case FilterOpLt:
-				upper = IndexRangeBound{Value: val, Inclusive: false}
-				hasUpper = true
-			case FilterOpLte:
-				upper = IndexRangeBound{Value: val, Inclusive: true}
-				hasUpper = true
-			default:
-				valid = false
-			}
-		}
-		if !valid || (!hasLower && !hasUpper) {
+		lower, upper, empty, ok := intersectSingleFieldIndexPredicates(idx, filter.Predicates, true)
+		if !ok {
 			continue
 		}
-		if idx.ValueType == IndexValueBSONOrderedV2 && (!hasLower || !hasUpper) {
-			continue
+		if empty {
+			return CoveringIndexQueryRequest{}, true, true
 		}
 		return CoveringIndexQueryRequest{
 			IndexName:      idx.Name,
@@ -400,12 +493,12 @@ func planCoveringCountQuery(meta CollectionMeta, filter DocumentFilter, limit in
 			Upper:          upper,
 			Limit:          int(limit),
 			MaxScanEntries: int64(maxScan),
-		}, true
+		}, false, true
 	}
-	return CoveringIndexQueryRequest{}, false
+	return CoveringIndexQueryRequest{}, false, false
 }
 
-func planCoveringDistinctQuery(meta CollectionMeta, field string, filter DocumentFilter, limit int, maxScan int) (CoveringIndexQueryRequest, bool) {
+func planCoveringDistinctQuery(meta CollectionMeta, field string, filter DocumentFilter, limit int, maxScan int) (CoveringIndexQueryRequest, bool, bool) {
 	// Case 1: Empty filter and a single-field non-sparse/non-multikey index on field.
 	if len(filter.Predicates) == 0 {
 		for _, idx := range meta.Indexes {
@@ -418,20 +511,23 @@ func planCoveringDistinctQuery(meta CollectionMeta, field string, filter Documen
 					TargetComponent: 0,
 					Limit:           limit,
 					MaxScanEntries:  int64(maxScan),
-				}, true
+				}, false, true
 			}
 		}
-		return CoveringIndexQueryRequest{}, false
+		return CoveringIndexQueryRequest{}, false, false
 	}
 
 	// Case 2: All filter predicates target field itself and are covered by a
 	// single-field index on field.
-	if countReq, ok := planCoveringCountQuery(meta, filter, 0, maxScan); ok {
+	if countReq, empty, ok := planCoveringCountQuery(meta, filter, 0, maxScan); ok {
 		if filter.Predicates[0].Field == field {
+			if empty {
+				return CoveringIndexQueryRequest{}, true, true
+			}
 			countReq.Kind = CoveringIndexQueryDistinct
 			countReq.TargetComponent = 0
 			countReq.Limit = limit
-			return countReq, true
+			return countReq, false, true
 		}
 	}
 
@@ -440,7 +536,10 @@ func planCoveringDistinctQuery(meta CollectionMeta, field string, filter Documen
 	eqByField := make(map[string]FieldValue, len(filter.Predicates))
 	for _, p := range filter.Predicates {
 		if p.Op != FilterOpEq {
-			return CoveringIndexQueryRequest{}, false
+			return CoveringIndexQueryRequest{}, false, false
+		}
+		if prev, exists := eqByField[p.Field]; exists && !fieldValuesEqual(prev, p.Value) {
+			return CoveringIndexQueryRequest{}, true, true
 		}
 		eqByField[p.Field] = p.Value
 	}
@@ -458,7 +557,7 @@ func planCoveringDistinctQuery(meta CollectionMeta, field string, filter Documen
 				break
 			}
 			val := fv.Any()
-			if val == nil && fv.Kind != FieldValueNull {
+			if fv.Kind == FieldValueNull || val == nil {
 				matched = false
 				break
 			}
@@ -479,9 +578,9 @@ func planCoveringDistinctQuery(meta CollectionMeta, field string, filter Documen
 			TargetComponent: len(eqByField),
 			Limit:           limit,
 			MaxScanEntries:  int64(maxScan),
-		}, true
+		}, false, true
 	}
-	return CoveringIndexQueryRequest{}, false
+	return CoveringIndexQueryRequest{}, false, false
 }
 
 func coveringIndexValueToFieldValue(cv CoveringIndexValue) FieldValue {

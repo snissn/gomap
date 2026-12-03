@@ -173,9 +173,6 @@ func (c *Collection) findAndModifyBySortIndex(ctx context.Context, format Docume
 	if err != nil {
 		return FindAndModifyResult{}, err
 	}
-	if truncated && maxScan > 0 && len(candidateIDs) == 0 {
-		return FindAndModifyResult{}, fmt.Errorf("collections: findAndModify exceeded max scan limit %d", maxScan)
-	}
 	for _, id := range candidateIDs {
 		if err := ctx.Err(); err != nil {
 			return FindAndModifyResult{}, err
@@ -187,6 +184,9 @@ func (c *Collection) findAndModifyBySortIndex(ctx context.Context, format Docume
 		if matched {
 			return res, nil
 		}
+	}
+	if truncated && maxScan > 0 {
+		return FindAndModifyResult{}, fmt.Errorf("collections: findAndModify exceeded max scan limit %d", maxScan)
 	}
 	if req.Upsert {
 		return c.findAndModifyUpsert(format, req, mat, &jsonScratch)
