@@ -255,12 +255,14 @@ func (m *CollectionManager) CompactStorage(ctx context.Context, opts CompactStor
 }
 
 type typedStorageManifestSummary struct {
-	enabled              bool
-	hasActiveManifest    bool
-	mutationParts        int
-	liveParts            int
-	liveRows             int
-	partCompactionNeeded bool
+	enabled                bool
+	hasActiveManifest      bool
+	hasCapturedGraphBase   bool
+	staleEmptyCapturedBase bool
+	mutationParts          int
+	liveParts              int
+	liveRows               int
+	partCompactionNeeded   bool
 }
 
 func (c *Collection) inspectTypedStorageManifestSummary(ctx context.Context) (typedStorageManifestSummary, error) {
@@ -340,13 +342,23 @@ func (c *Collection) inspectTypedStorageManifestSummary(ctx context.Context) (ty
 		partCompactionNeeded = hasMut || len(windows) > 0
 	}
 
+	var capturedBaseGen uint64
+	if catalog.typedGraphBase != nil {
+		if baseCfg := catalog.typedGraphBase.meta.Options.ColumnStore; baseCfg != nil && baseCfg.ActiveManifest != nil {
+			capturedBaseGen = baseCfg.ActiveManifest.Generation
+		}
+	}
+	staleEmptyCapturedBase := manifest.RowCount == 0 && capturedBaseGen != 0 && capturedBaseGen != cfg.ActiveManifest.Generation
+
 	return typedStorageManifestSummary{
-		enabled:              true,
-		hasActiveManifest:    true,
-		mutationParts:        mutationParts,
-		liveParts:            liveParts,
-		liveRows:             manifest.RowCount,
-		partCompactionNeeded: partCompactionNeeded,
+		enabled:                true,
+		hasActiveManifest:      true,
+		hasCapturedGraphBase:   catalog.typedGraphBase != nil,
+		staleEmptyCapturedBase: staleEmptyCapturedBase,
+		mutationParts:          mutationParts,
+		liveParts:              liveParts,
+		liveRows:               manifest.RowCount,
+		partCompactionNeeded:   partCompactionNeeded,
 	}, nil
 }
 
@@ -386,6 +398,9 @@ func (c *Collection) planTypedStorageCompaction(ctx context.Context) (TypedStora
 		stats.RewriteReclaimableBytes = rwDry.BytesReclaimable
 		stats.RemainingRewriteSegments = rwDry.SegmentsEligible
 		stats.RemainingRewriteBytes = rwDry.BytesReclaimable
+	}
+	if !stats.RemainingPartCompactionDebt && summary.staleEmptyCapturedBase {
+		stats.RemainingPartCompactionDebt = true
 	}
 	return stats, nil
 }
@@ -538,10 +553,12 @@ func (c *Collection) compactTypedStorage(ctx context.Context, opts CompactStorag
 		}
 	}
 
-	// Serving continuity: if any declared column_graph vector index was built
-	// prior to compaction/rewrite (or has admitted typed graph serving), rebuild
-	// it against the final compacted and rewritten manifest so CompactStorage
-	// never leaves live vector search offline or typed serving inconsistent.
+	// Serving continuity & captured-base retirement: if any declared
+	// column_graph vector index was built prior to compaction/rewrite (or has
+	// admitted typed graph serving, or holds a durable typedGraphBase alias
+	// pinning deleted rows' assets), rebuild it against the final compacted and
+	// rewritten manifest so CompactStorage never leaves live vector search
+	// offline, typed serving inconsistent, or stale captured bases pinned.
 	servingPolicy := c.typedGraphServingPolicy()
 	if servingPolicy != nil && (stats.PartsCompacted || stats.RewriteSegmentsRewritten > 0) {
 		hasServingIdx := false
@@ -555,20 +572,34 @@ func (c *Collection) compactTypedStorage(ctx context.Context, opts CompactStorag
 			loadedVectorIndexes = append(loadedVectorIndexes, servingPolicy.index)
 		}
 	}
-	if len(loadedVectorIndexes) > 0 && (stats.PartsCompacted || stats.RewriteSegmentsRewritten > 0) {
-		postSummary, err := c.inspectTypedStorageManifestSummary(ctx)
-		if err != nil {
-			return stats, err
+	postSummary, err := c.inspectTypedStorageManifestSummary(ctx)
+	if err != nil {
+		return stats, err
+	}
+	// If a durable typedGraphBase alias still pins an older generation for an
+	// empty collection (e.g. direct typed-storage compaction followed by
+	// CompactStorage, or compaction of a non-admitted typed collection down to
+	// zero rows), ensure its declared column_graph index is included so
+	// rebuilding replaces the old captured base with an empty 0-row base at the
+	// current manifest generation and unpins old .tca segments.
+	staleEmptyCapturedBase := postSummary.staleEmptyCapturedBase
+	if staleEmptyCapturedBase && len(loadedVectorIndexes) == 0 {
+		for _, def := range c.currentMeta().VectorIndexes {
+			if def.Strategy == VectorIndexStrategyColumnGraph {
+				loadedVectorIndexes = append(loadedVectorIndexes, def.Name)
+			}
 		}
+	}
+	if len(loadedVectorIndexes) > 0 && (stats.PartsCompacted || stats.RewriteSegmentsRewritten > 0 || staleEmptyCapturedBase) {
 		for _, idxName := range loadedVectorIndexes {
 			if err := ctx.Err(); err != nil {
 				return stats, err
 			}
 			isAdmittedServing := servingPolicy != nil && idxName == servingPolicy.index
-			if postSummary.liveRows == 0 && !isAdmittedServing {
+			if postSummary.liveRows == 0 && !isAdmittedServing && !staleEmptyCapturedBase {
 				continue
 			}
-			if !stats.PartsCompacted && !isAdmittedServing {
+			if !stats.PartsCompacted && !isAdmittedServing && !staleEmptyCapturedBase {
 				st, stErr := c.VectorIndexStatus(idxName)
 				if stErr == nil && st.Loaded && !st.RebuildNeeded {
 					continue
@@ -588,6 +619,11 @@ func (c *Collection) compactTypedStorage(ctx context.Context, opts CompactStorag
 				}
 				c.retireTypedGraphCapturedBaseKeepers(servingPolicy.index)
 			} else {
+				// Rebuilding when liveRows > 0 preserves serving continuity;
+				// rebuilding when liveRows == 0 with hasCapturedGraphBase
+				// atomically replaces the old durable typedGraphBase alias with
+				// an empty 0-row base (zero .tca refs) so ColumnAssetGC can
+				// reclaim the deleted rows' column and graph assets.
 				if _, err := c.RebuildVectorIndex(idxName); err != nil {
 					return stats, err
 				}

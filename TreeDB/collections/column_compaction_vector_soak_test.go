@@ -1143,6 +1143,93 @@ func TestColumnStoreCompact_AdmittedTypedGraphServing(t *testing.T) {
 			t.Fatalf("expected doc-1 after CompactStorage, got %+v", resp.Results)
 		}
 	})
+
+	t.Run("non_admitted_captured_base_all_rows_deleted_reclaims_assets", func(t *testing.T) {
+		for _, directCompactFirst := range []bool{false, true} {
+			name := "compact_storage_only"
+			if directCompactFirst {
+				name = "direct_compact_then_compact_storage"
+			}
+			t.Run(name, func(t *testing.T) {
+				meta := typedMinimaCollectionMeta()
+				_, db, col := openTypedMinimaCollectionMeta(t, meta)
+				defer func() { _ = db.Close() }()
+
+				insertOne(t, col, "doc-1", "alpha", []float32{1, 0, 0, 0, 0, 0, 0, 0})
+				insertOne(t, col, "doc-2", "beta", []float32{0, 1, 0, 0, 0, 0, 0, 0})
+				// Rebuild graph WITHOUT calling EnsureColumnGraphServing so a durable
+				// typedGraphBase alias is captured with servingPolicy == nil.
+				if _, err := col.RebuildVectorIndex("embedding_graph"); err != nil {
+					t.Fatalf("RebuildVectorIndex: %v", err)
+				}
+				if col.typedGraphServingPolicy() != nil {
+					t.Fatalf("expected nil servingPolicy without EnsureColumnGraphServing")
+				}
+				beforeBaseRefs, err := col.typedGraphBaseReachabilityRefsWithBudget(ctx, 0, 0)
+				if err != nil {
+					t.Fatalf("typedGraphBaseReachabilityRefsWithBudget before: %v", err)
+				}
+				if len(beforeBaseRefs) == 0 {
+					t.Fatalf("expected non-empty captured typedGraphBase refs after RebuildVectorIndex")
+				}
+
+				if _, err := col.DeleteBatch([][]byte{[]byte("doc-1"), []byte("doc-2")}); err != nil {
+					t.Fatalf("DeleteBatch: %v", err)
+				}
+				if directCompactFirst {
+					if _, err := col.ColumnStoreCompact(ctx, ColumnStoreCompactOptions{}); err != nil {
+						t.Fatalf("ColumnStoreCompact: %v", err)
+					}
+					planBefore, err := col.CompactStoragePlan(ctx, CompactStorageOptions{})
+					if err != nil {
+						t.Fatalf("CompactStoragePlan before: %v", err)
+					}
+					if !planBefore.TypedStorage[meta.Name].HasDebt() {
+						t.Fatalf("expected CompactStoragePlan to report debt for stale non-empty captured base on empty collection, got %+v",
+							planBefore.TypedStorage[meta.Name])
+					}
+				}
+
+				cs, err := col.CompactStorage(ctx, CompactStorageOptions{})
+				if err != nil {
+					t.Fatalf("CompactStorage: %v", err)
+				}
+				ts := cs.TypedStorage[meta.Name]
+				if ts.VectorIndexesRebuilt != 1 || ts.GCSegmentsDeleted == 0 || ts.HasDebt() {
+					t.Fatalf("expected captured base retired and old segments reclaimed, got %+v", ts)
+				}
+				afterBaseRefs, err := col.typedGraphBaseReachabilityRefsWithBudget(ctx, 0, 0)
+				if err != nil {
+					t.Fatalf("typedGraphBaseReachabilityRefsWithBudget after: %v", err)
+				}
+				oldRefSet := make(map[ColumnAssetRef]struct{}, len(beforeBaseRefs))
+				for _, ref := range beforeBaseRefs {
+					oldRefSet[ref] = struct{}{}
+				}
+				for _, ref := range afterBaseRefs {
+					if _, stillPinned := oldRefSet[ref]; stillPinned {
+						t.Fatalf("old captured typedGraphBase ref still pinned after all-rows-deleted CompactStorage: %+v", ref)
+					}
+				}
+				for _, ref := range beforeBaseRefs {
+					segPath, err := columnAssetSegmentPath(db.ColumnAssetRootDir(), ref)
+					if err != nil {
+						t.Fatalf("columnAssetSegmentPath(%+v): %v", ref, err)
+					}
+					if _, statErr := os.Stat(segPath); !os.IsNotExist(statErr) {
+						t.Fatalf("old captured base segment %q still exists after CompactStorage (statErr=%v)", segPath, statErr)
+					}
+				}
+				planAfter, err := col.CompactStoragePlan(ctx, CompactStorageOptions{})
+				if err != nil {
+					t.Fatalf("CompactStoragePlan after: %v", err)
+				}
+				if planAfter.TypedStorage[meta.Name].HasDebt() {
+					t.Fatalf("expected second CompactStoragePlan typed-storage debt=0, got %+v", planAfter.TypedStorage[meta.Name])
+				}
+			})
+		}
+	})
 }
 
 func TestColumnStoreCompact_ConcurrentReadersAndCompactStorage(t *testing.T) {
