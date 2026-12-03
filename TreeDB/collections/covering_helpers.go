@@ -303,6 +303,7 @@ func (c *Collection) Distinct(ctx context.Context, field string, filter Document
 	}
 
 	meta := c.currentMeta()
+	format := normalizedDocumentFormat(meta.Options.DocumentFormat)
 	if req, empty, ok := planCoveringDistinctQuery(meta, field, filter, opts.Limit, maxScan); ok {
 		if empty {
 			return DistinctResult{Covering: true}, nil
@@ -318,24 +319,31 @@ func (c *Collection) Distinct(ctx context.Context, field string, filter Document
 			return DistinctResult{}, err
 		}
 		vals := make([]FieldValue, 0, len(covRes.DistinctValues))
+		coveringOK := true
 		for _, cv := range covRes.DistinctValues {
 			if cv.Kind == ProjectedScalarMissing {
 				continue
 			}
-			vals = append(vals, coveringIndexValueToFieldValue(cv))
+			fv, ok := coveringIndexValueToFieldValueForFormat(format, cv)
+			if !ok {
+				coveringOK = false
+				break
+			}
+			vals = append(vals, fv)
 			if opts.Limit > 0 && len(vals) >= opts.Limit {
 				break
 			}
 		}
-		return DistinctResult{
-			Values:              vals,
-			Covering:            true,
-			PrimaryDocsRead:     covRes.Diagnostics.PrimaryDocsRead,
-			IndexEntriesScanned: covRes.Diagnostics.IndexEntriesScanned,
-		}, nil
+		if coveringOK {
+			return DistinctResult{
+				Values:              vals,
+				Covering:            true,
+				PrimaryDocsRead:     covRes.Diagnostics.PrimaryDocsRead,
+				IndexEntriesScanned: covRes.Diagnostics.IndexEntriesScanned,
+			}, nil
+		}
 	}
 
-	format := normalizedDocumentFormat(meta.Options.DocumentFormat)
 	var mat *StoredDocumentJSONMaterializer
 	if format == DocumentFormatTemplateV1 {
 		var err error
@@ -488,8 +496,9 @@ func intersectSingleFieldIndexPredicates(idx IndexDefinition, predicates []Field
 			}
 			continue
 		}
-		pRank, rankOK := fieldValueBSONRankOf(p.Value)
-		if !rankOK {
+		normVal, normOK := normalizeScalarFieldValue(p.Value)
+		pRank, rankOK := fieldValueBSONRankOf(normVal)
+		if !normOK || !rankOK {
 			if requireAllOnField {
 				return IndexRangeBound{}, IndexRangeBound{}, false, false
 			}
@@ -501,23 +510,23 @@ func intersectSingleFieldIndexPredicates(idx IndexDefinition, predicates []Field
 		} else if pRank != bracketRank {
 			crossBracketEmpty = true
 		}
-		val := p.Value.Any()
-		if p.Value.Kind == FieldValueNull || val == nil || !indexValueTypeMatchesFieldValue(idx.ValueType, p.Value) {
+		val := normVal.Any()
+		if normVal.Kind == FieldValueNull || val == nil || !indexValueTypeMatchesFieldValue(idx.ValueType, normVal) {
 			indexUsable = false
 		}
 		matchedAny = true
 		switch p.Op {
 		case FilterOpEq:
-			tightenLower(p.Value, true)
-			tightenUpper(p.Value, true)
+			tightenLower(normVal, true)
+			tightenUpper(normVal, true)
 		case FilterOpGt:
-			tightenLower(p.Value, false)
+			tightenLower(normVal, false)
 		case FilterOpGte:
-			tightenLower(p.Value, true)
+			tightenLower(normVal, true)
 		case FilterOpLt:
-			tightenUpper(p.Value, false)
+			tightenUpper(normVal, false)
 		case FilterOpLte:
-			tightenUpper(p.Value, true)
+			tightenUpper(normVal, true)
 		}
 	}
 	if !matchedAny {
@@ -647,10 +656,14 @@ func planCoveringDistinctQuery(meta CollectionMeta, field string, filter Documen
 		if p.Op != FilterOpEq {
 			return CoveringIndexQueryRequest{}, false, false
 		}
-		if prev, exists := eqByField[p.Field]; exists && !fieldValuesEqual(prev, p.Value) {
+		normVal, normOK := normalizeScalarFieldValue(p.Value)
+		if !normOK {
+			return CoveringIndexQueryRequest{}, false, false
+		}
+		if prev, exists := eqByField[p.Field]; exists && !fieldValuesEqual(prev, normVal) {
 			return CoveringIndexQueryRequest{}, true, true
 		}
-		eqByField[p.Field] = p.Value
+		eqByField[p.Field] = normVal
 	}
 	for _, idx := range meta.Indexes {
 		if len(idx.Components) < len(eqByField)+1 || idx.MultiKey || idx.Sparse || idx.PartialFilter != nil || idx.ValueType != IndexValueBSONOrderedV2 {
@@ -696,46 +709,77 @@ func planCoveringDistinctQuery(meta CollectionMeta, field string, filter Documen
 	return CoveringIndexQueryRequest{}, false, false
 }
 
-func coveringIndexValueToFieldValue(cv CoveringIndexValue) FieldValue {
+func coveringIndexValueToFieldValueForFormat(format DocumentFormat, cv CoveringIndexValue) (FieldValue, bool) {
+	if format != DocumentFormatBSON {
+		if cv.IsBSONTimestamp || cv.IsTime || cv.IsObjectID {
+			return FieldValue{}, false
+		}
+		if cv.IsDecimal {
+			if iv, ok := parseCanonicalDecimalInt64(cv.Decimal); ok {
+				return FieldInt64(iv), true
+			}
+			if fv, err := strconv.ParseFloat(cv.Decimal, 64); err == nil && !math.IsNaN(fv) && !math.IsInf(fv, 0) {
+				return FieldFloat64(fv), true
+			}
+			return FieldValue{}, false
+		}
+		switch cv.Kind {
+		case ProjectedScalarNull:
+			return FieldNull(), true
+		case ProjectedScalarBool:
+			return FieldBool(cv.Bool), true
+		case ProjectedScalarInt64:
+			return FieldInt64(cv.Int64), true
+		case ProjectedScalarFloat64:
+			if math.IsNaN(cv.Float64) || math.IsInf(cv.Float64, 0) {
+				return FieldValue{}, false
+			}
+			return FieldFloat64(cv.Float64), true
+		case ProjectedScalarString:
+			return FieldString(cv.String), true
+		default:
+			return FieldValue{}, false
+		}
+	}
 	if cv.IsBSONTimestamp {
-		return FieldTimestamp(cv.TimestampT, cv.TimestampI)
+		return FieldTimestamp(cv.TimestampT, cv.TimestampI), true
 	}
 	if cv.IsTime {
-		return FieldDateTime(cv.Timestamp)
+		return FieldDateTime(cv.Timestamp), true
 	}
 	if cv.IsObjectID {
 		var oid [12]byte
 		if decoded, err := hex.DecodeString(cv.String); err == nil && len(decoded) == 12 {
 			copy(oid[:], decoded)
-			return FieldObjectID(oid)
+			return FieldObjectID(oid), true
 		}
-		return FieldString(cv.String)
+		return FieldString(cv.String), true
 	}
 	if cv.IsDecimal {
 		if d, err := bson.ParseDecimal128(cv.Decimal); err == nil {
 			h, l := d.GetBytes()
-			return FieldRawBSON(byte(bson.TypeDecimal128), bsoncore.AppendDecimal128(nil, h, l))
+			return FieldRawBSON(byte(bson.TypeDecimal128), bsoncore.AppendDecimal128(nil, h, l)), true
 		}
 		if iv, err := strconv.ParseInt(cv.Decimal, 10, 64); err == nil {
-			return FieldInt64(iv)
+			return FieldInt64(iv), true
 		}
 		if fv, err := strconv.ParseFloat(cv.Decimal, 64); err == nil {
-			return FieldFloat64(fv)
+			return FieldFloat64(fv), true
 		}
 	}
 	switch cv.Kind {
 	case ProjectedScalarNull:
-		return FieldNull()
+		return FieldNull(), true
 	case ProjectedScalarBool:
-		return FieldBool(cv.Bool)
+		return FieldBool(cv.Bool), true
 	case ProjectedScalarInt64:
-		return FieldInt64(cv.Int64)
+		return FieldInt64(cv.Int64), true
 	case ProjectedScalarFloat64:
-		return FieldFloat64(cv.Float64)
+		return FieldFloat64(cv.Float64), true
 	case ProjectedScalarString:
-		return FieldString(cv.String)
+		return FieldString(cv.String), true
 	default:
-		return FieldNull()
+		return FieldNull(), true
 	}
 }
 
@@ -805,6 +849,12 @@ func extractJSONDistinctValues(raw []byte, field string) []FieldValue {
 }
 
 func fieldValuesEqual(a, b FieldValue) bool {
+	aNorm, aOK := normalizeScalarFieldValue(a)
+	bNorm, bOK := normalizeScalarFieldValue(b)
+	if !aOK || !bOK {
+		return false
+	}
+	a, b = aNorm, bNorm
 	// Compare numeric values canonically first so Decimal128 values with
 	// different scales (e.g. 1.0 vs 1.00) and cross-type numbers agree with
 	// IndexValueBSONOrderedV2.
@@ -838,6 +888,10 @@ func fieldValuesEqual(a, b FieldValue) bool {
 }
 
 func isNumericFieldValue(v FieldValue) bool {
-	return v.Kind == FieldValueInt32 || v.Kind == FieldValueInt64 || v.Kind == FieldValueFloat64 ||
-		(v.Kind == FieldValueRawBSON && bsoncore.Type(v.BSONType) == bsoncore.TypeDecimal128)
+	norm, ok := normalizeScalarFieldValue(v)
+	if !ok {
+		return false
+	}
+	return norm.Kind == FieldValueInt32 || norm.Kind == FieldValueInt64 || norm.Kind == FieldValueFloat64 ||
+		(norm.Kind == FieldValueRawBSON && bsoncore.Type(norm.BSONType) == bsoncore.TypeDecimal128)
 }

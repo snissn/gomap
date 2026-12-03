@@ -537,11 +537,89 @@ func fieldValueBSONRank(k FieldValueKind) (int, bool) {
 	}
 }
 
-func fieldValueBSONRankOf(v FieldValue) (int, bool) {
-	if v.Kind == FieldValueRawBSON {
-		return bsonScalarTypeRank(bsoncore.Type(v.BSONType))
+func normalizeScalarFieldValue(v FieldValue) (FieldValue, bool) {
+	if v.Kind != FieldValueRawBSON {
+		return v, true
 	}
-	return fieldValueBSONRank(v.Kind)
+	val := bsoncore.Value{Type: bsoncore.Type(v.BSONType), Data: v.Bytes}
+	switch val.Type {
+	case bsoncore.TypeNull:
+		if len(v.Bytes) != 0 {
+			return FieldValue{}, false
+		}
+		return FieldNull(), true
+	case bsoncore.TypeBoolean:
+		if len(v.Bytes) != 1 {
+			return FieldValue{}, false
+		}
+		b, ok := val.BooleanOK()
+		return FieldBool(b), ok
+	case bsoncore.TypeInt32:
+		if len(v.Bytes) != 4 {
+			return FieldValue{}, false
+		}
+		i, ok := val.Int32OK()
+		return FieldInt32(i), ok
+	case bsoncore.TypeInt64:
+		if len(v.Bytes) != 8 {
+			return FieldValue{}, false
+		}
+		i, ok := val.Int64OK()
+		return FieldInt64(i), ok
+	case bsoncore.TypeDouble:
+		if len(v.Bytes) != 8 {
+			return FieldValue{}, false
+		}
+		f, ok := val.DoubleOK()
+		return FieldFloat64(f), ok
+	case bsoncore.TypeString:
+		s, rem, ok := bsoncore.ReadString(v.Bytes)
+		if !ok || len(rem) != 0 {
+			return FieldValue{}, false
+		}
+		return FieldString(s), true
+	case bsoncore.TypeDateTime:
+		if len(v.Bytes) != 8 {
+			return FieldValue{}, false
+		}
+		dt, ok := val.DateTimeOK()
+		return FieldDateTime(dt), ok
+	case bsoncore.TypeTimestamp:
+		if len(v.Bytes) != 8 {
+			return FieldValue{}, false
+		}
+		t, i, ok := val.TimestampOK()
+		return FieldTimestamp(t, i), ok
+	case bsoncore.TypeObjectID:
+		if len(v.Bytes) != 12 {
+			return FieldValue{}, false
+		}
+		oid, ok := val.ObjectIDOK()
+		return FieldObjectID(oid), ok
+	case bsoncore.TypeDecimal128:
+		if len(v.Bytes) != 16 {
+			return FieldValue{}, false
+		}
+		return v, true
+	default:
+		return v, true
+	}
+}
+
+func isNullFieldValue(v FieldValue) bool {
+	norm, ok := normalizeScalarFieldValue(v)
+	return ok && norm.Kind == FieldValueNull
+}
+
+func fieldValueBSONRankOf(v FieldValue) (int, bool) {
+	norm, ok := normalizeScalarFieldValue(v)
+	if !ok {
+		return 0, false
+	}
+	if norm.Kind == FieldValueRawBSON {
+		return bsonScalarTypeRank(bsoncore.Type(norm.BSONType))
+	}
+	return fieldValueBSONRank(norm.Kind)
 }
 
 var errIncompatibleBSONBracket = errors.New("collections: incompatible BSON comparison bracket")
@@ -551,6 +629,11 @@ func compareBSONValueWithFieldValue(cur bsoncore.Value, target FieldValue) (int,
 }
 
 func compareBSONValueWithFieldValueMode(cur bsoncore.Value, target FieldValue, typeBracketed bool) (int, error) {
+	norm, normOK := normalizeScalarFieldValue(target)
+	if !normOK {
+		return 0, fmt.Errorf("collections: malformed raw BSON operand for type %s", bsoncore.Type(target.BSONType))
+	}
+	target = norm
 	cr, cok := bsonScalarTypeRank(cur.Type)
 	if !cok {
 		return 0, fmt.Errorf("collections: unsupported BSON scalar comparison type %s", cur.Type)
@@ -1288,7 +1371,7 @@ func lookupBSONPath(doc bsoncore.Document, path string) (bsoncore.Value, error) 
 
 func matchBSONFieldPredicate(val bsoncore.Value, p FieldPredicate) (bool, error) {
 	if val.Type == 0 {
-		if p.Op == FilterOpEq && p.Value.Kind == FieldValueNull {
+		if p.Op == FilterOpEq && isNullFieldValue(p.Value) {
 			return true, nil
 		}
 		return false, nil
@@ -1424,8 +1507,13 @@ func compareFieldInt64Float64(i int64, f float64) int {
 }
 
 func compareFieldValues(a, b FieldValue) int {
+	aNorm, aNormOK := normalizeScalarFieldValue(a)
+	bNorm, bNormOK := normalizeScalarFieldValue(b)
+	a, b = aNorm, bNorm
 	ra, aok := fieldValueBSONRankOf(a)
 	rb, bok := fieldValueBSONRankOf(b)
+	aok = aok && aNormOK
+	bok = bok && bNormOK
 	if !aok && !bok {
 		return 0
 	}

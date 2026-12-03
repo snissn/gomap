@@ -1312,3 +1312,168 @@ func TestDocumentMutationDuplicateAndConflictingPathsAllFormats(t *testing.T) {
 		})
 	}
 }
+
+func TestDistinctPreservesNativeNumericKindsForJSONAndTemplateV1(t *testing.T) {
+	ctx := context.Background()
+	for _, format := range []DocumentFormat{DocumentFormatJSON, DocumentFormatTemplateV1} {
+		for _, indexed := range []bool{false, true} {
+			name := fmt.Sprintf("%s_indexed_%t", format, indexed)
+			t.Run(name, func(t *testing.T) {
+				mgr, cleanup := openTestCollectionManagerForTier1(t, false)
+				defer cleanup()
+				var idxs []IndexDefinition
+				if indexed {
+					idxs = []IndexDefinition{{Name: "idx_a", Field: "a", ValueType: IndexValueBSONOrderedV2}}
+				}
+				if _, err := mgr.CreateCollection(&CollectionMeta{
+					Name:    "nums",
+					Options: CollectionOptions{DocumentFormat: format},
+					Indexes: idxs,
+				}); err != nil {
+					t.Fatalf("CreateCollection: %v", err)
+				}
+				c, err := mgr.OpenCollection("nums")
+				if err != nil {
+					t.Fatalf("OpenCollection: %v", err)
+				}
+				if _, err := c.Insert([]byte("1"), encodeTestDocForFormat(t, format, `{"_id":"1","a":1.5}`)); err != nil {
+					t.Fatalf("Insert 1: %v", err)
+				}
+				if _, err := c.Insert([]byte("2"), encodeTestDocForFormat(t, format, `{"_id":"2","a":2}`)); err != nil {
+					t.Fatalf("Insert 2: %v", err)
+				}
+
+				res, err := c.Distinct(ctx, "a", DocumentFilter{}, DistinctOptions{})
+				if err != nil || len(res.Values) != 2 || res.Covering != indexed {
+					t.Fatalf("Distinct=(%+v, %v), want len=2 covering=%t", res, err, indexed)
+				}
+				sawFloat := false
+				sawInt := false
+				for _, v := range res.Values {
+					switch v.Kind {
+					case FieldValueFloat64:
+						if v.Float64 == 1.5 {
+							sawFloat = true
+						}
+					case FieldValueInt64:
+						if v.Int64 == 2 {
+							sawInt = true
+						}
+					default:
+						t.Fatalf("unexpected non-native FieldValue kind %d (%+v)", v.Kind, v)
+					}
+					// Returned FieldValue must be reusable in JSON/template-v1 mutations.
+					mRes, err := c.MutateDocument([]byte("1"), DocumentMutation{
+						Ops: []FieldMutation{{Op: FieldOpSet, Path: "copied", Value: v}},
+					}, MutateOptions{})
+					if err != nil || mRes.MatchedCount != 1 {
+						t.Fatalf("MutateDocument reusing Distinct value %+v failed: (%+v, %v)", v, mRes, err)
+					}
+				}
+				if !sawFloat || !sawInt {
+					t.Fatalf("Distinct values=%+v, want FieldValueFloat64(1.5) and FieldValueInt64(2)", res.Values)
+				}
+			})
+		}
+	}
+}
+
+func TestRawBSONScalarFilterOperands(t *testing.T) {
+	ctx := context.Background()
+	for _, indexed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("indexed_%t", indexed), func(t *testing.T) {
+			mgr, cleanup := openTestCollectionManagerForTier1(t, false)
+			defer cleanup()
+			var idxs []IndexDefinition
+			if indexed {
+				idxs = []IndexDefinition{
+					{Name: "idx_a", Field: "a", ValueType: IndexValueBSONOrderedV2},
+					{Name: "idx_s", Field: "s", ValueType: IndexValueBSONOrderedV2},
+				}
+			}
+			if _, err := mgr.CreateCollection(&CollectionMeta{
+				Name:    "raw_bson",
+				Options: CollectionOptions{DocumentFormat: DocumentFormatBSON},
+				Indexes: idxs,
+			}); err != nil {
+				t.Fatalf("CreateCollection: %v", err)
+			}
+			c, err := mgr.OpenCollection("raw_bson")
+			if err != nil {
+				t.Fatalf("OpenCollection: %v", err)
+			}
+			for _, row := range []struct {
+				id string
+				a  int64
+				s  string
+			}{
+				{"zero", 0, ""},
+				{"five", 5, "hello"},
+			} {
+				raw, err := bson.Marshal(bson.D{{Key: "_id", Value: row.id}, {Key: "a", Value: row.a}, {Key: "s", Value: row.s}})
+				if err != nil {
+					t.Fatalf("marshal %s: %v", row.id, err)
+				}
+				if _, err := c.Insert([]byte(row.id), raw); err != nil {
+					t.Fatalf("insert %s: %v", row.id, err)
+				}
+			}
+
+			rawFive := FieldRawBSON(byte(bson.TypeInt64), bsoncore.AppendInt64(nil, 5))
+			rawHello := FieldRawBSON(byte(bson.TypeString), bsoncore.AppendString(nil, "hello"))
+			rawMalformed := FieldRawBSON(byte(bson.TypeInt64), []byte{1, 2})
+
+			cnt5, err := c.CountDocuments(ctx, DocumentFilter{
+				Predicates: []FieldPredicate{{Field: "a", Op: FilterOpEq, Value: rawFive}},
+			}, CountOptions{})
+			if err != nil || cnt5.Count != 1 {
+				t.Fatalf("CountDocuments(rawFive)=(%+v, %v), want count=1", cnt5, err)
+			}
+
+			cntHello, err := c.CountDocuments(ctx, DocumentFilter{
+				Predicates: []FieldPredicate{{Field: "s", Op: FilterOpEq, Value: rawHello}},
+			}, CountOptions{})
+			if err != nil || cntHello.Count != 1 {
+				t.Fatalf("CountDocuments(rawHello)=(%+v, %v), want count=1", cntHello, err)
+			}
+
+			cntBad, err := c.CountDocuments(ctx, DocumentFilter{
+				Predicates: []FieldPredicate{{Field: "a", Op: FilterOpEq, Value: rawMalformed}},
+			}, CountOptions{})
+			if err != nil || cntBad.Count != 0 {
+				t.Fatalf("CountDocuments(rawMalformed)=(%+v, %v), want count=0", cntBad, err)
+			}
+
+			// MutateByFilter with rawFive must update "five" and never touch "zero".
+			mutRes, err := c.MutateByFilter(ctx, DocumentFilter{
+				Predicates: []FieldPredicate{{Field: "a", Op: FilterOpEq, Value: rawFive}},
+			}, DocumentMutation{
+				Ops: []FieldMutation{{Op: FieldOpSet, Path: "tag", Value: FieldString("hit")}},
+			}, MutateByFilterOptions{Multi: true})
+			if err != nil || mutRes.MatchedCount != 1 || mutRes.ModifiedCount != 1 {
+				t.Fatalf("MutateByFilter(rawFive)=(%+v, %v), want matched=1 modified=1", mutRes, err)
+			}
+			zeroRaw, err := c.Get([]byte("zero"))
+			if err != nil || zeroRaw == nil {
+				t.Fatalf("Get zero: %v", err)
+			}
+			if _, ok := decodeTestDocToMap(t, c, DocumentFormatBSON, zeroRaw)["tag"]; ok {
+				t.Fatalf("MutateByFilter(rawFive) wrongly mutated zero doc")
+			}
+
+			// DeleteByFilter with rawFive must delete only "five".
+			delN, err := c.DeleteByFilter(ctx, DocumentFilter{
+				Predicates: []FieldPredicate{{Field: "a", Op: FilterOpEq, Value: rawFive}},
+			}, DeleteByFilterOptions{Multi: true})
+			if err != nil || delN != 1 {
+				t.Fatalf("DeleteByFilter(rawFive)=(%d, %v), want 1", delN, err)
+			}
+			if raw, _ := c.Get([]byte("zero")); raw == nil {
+				t.Fatalf("DeleteByFilter(rawFive) wrongly deleted zero doc")
+			}
+			if raw, _ := c.Get([]byte("five")); raw != nil {
+				t.Fatalf("DeleteByFilter(rawFive) failed to delete five doc")
+			}
+		})
+	}
+}

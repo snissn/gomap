@@ -8,6 +8,9 @@ import (
 	"math"
 	"strings"
 	"time"
+
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
 )
 
 // FieldValueKind identifies the concrete value type stored in FieldValue.
@@ -62,6 +65,11 @@ func FieldRawBSON(typ byte, raw []byte) FieldValue {
 
 // Any converts a FieldValue into a Go scalar suitable for secondary index lookups.
 func (v FieldValue) Any() any {
+	norm, ok := normalizeScalarFieldValue(v)
+	if !ok {
+		return nil
+	}
+	v = norm
 	switch v.Kind {
 	case FieldValueNull:
 		return nil
@@ -77,6 +85,15 @@ func (v FieldValue) Any() any {
 		return v.Str
 	case FieldValueDateTime:
 		return time.UnixMilli(v.Int64).UTC()
+	case FieldValueObjectID:
+		return bson.ObjectID(v.ObjectID)
+	case FieldValueTimestamp:
+		return bson.Timestamp{T: v.TimestampT, I: v.TimestampI}
+	case FieldValueRawBSON:
+		if bsoncore.Type(v.BSONType) == bsoncore.TypeDecimal128 && len(v.Bytes) == 16 {
+			return bson.RawValue{Type: bson.TypeDecimal128, Value: v.Bytes}
+		}
+		return nil
 	default:
 		return nil
 	}
@@ -761,6 +778,11 @@ func (c *Collection) DeleteByFilter(ctx context.Context, filter DocumentFilter, 
 }
 
 func indexValueTypeMatchesFieldValue(vt IndexValueType, v FieldValue) bool {
+	norm, ok := normalizeScalarFieldValue(v)
+	if !ok {
+		return false
+	}
+	v = norm
 	switch vt {
 	case IndexValueString:
 		return v.Kind == FieldValueString
@@ -771,7 +793,8 @@ func indexValueTypeMatchesFieldValue(vt IndexValueType, v FieldValue) bool {
 	case IndexValueBool:
 		return v.Kind == FieldValueBool
 	case IndexValueBSONOrderedV2:
-		return true
+		_, rankOK := fieldValueBSONRankOf(v)
+		return rankOK && v.Kind != FieldValueNull
 	default:
 		return false
 	}
