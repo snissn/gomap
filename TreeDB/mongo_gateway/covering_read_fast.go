@@ -220,7 +220,13 @@ func tryCoveringCount(ctx context.Context, col *collections.Collection, predicat
 	return n, true, nil
 }
 
-func coveringIndexValueToBSON(v collections.CoveringIndexValue) (any, bool) {
+func coveringIndexValueToBSON(valueType collections.IndexValueType, v collections.CoveringIndexValue) (any, bool) {
+	if v.IsBSONTimestamp {
+		return bson.Timestamp{T: v.TimestampT, I: v.TimestampI}, true
+	}
+	if v.IsTime {
+		return bson.DateTime(v.Timestamp), true
+	}
 	if v.IsObjectID {
 		oid, err := bson.ObjectIDFromHex(v.String)
 		if err != nil {
@@ -228,28 +234,27 @@ func coveringIndexValueToBSON(v collections.CoveringIndexValue) (any, bool) {
 		}
 		return oid, true
 	}
-	if v.IsTime {
-		return bson.DateTime(v.Timestamp), true
-	}
-	if v.IsBSONTimestamp {
-		return bson.Timestamp{T: v.TimestampT, I: v.TimestampI}, true
-	}
 	if v.IsDecimal {
-		dec, err := bson.ParseDecimal128(v.Decimal)
-		if err != nil {
-			return nil, false
-		}
-		return dec, true
+		// Ordered BSON v2 indexes store all non-integral numbers in canonical
+		// decimal form without preserving double vs Decimal128; fall back to
+		// document reads so indexing never alters the returned BSON type.
+		return nil, false
 	}
 	switch v.Kind {
 	case collections.ProjectedScalarBool:
 		return v.Bool, true
-	case collections.ProjectedScalarInt64:
-		return v.Int64, true
-	case collections.ProjectedScalarFloat64:
-		return v.Float64, true
 	case collections.ProjectedScalarString:
 		return v.String, true
+	case collections.ProjectedScalarInt64:
+		if valueType != collections.IndexValueInt64 {
+			return nil, false
+		}
+		return v.Int64, true
+	case collections.ProjectedScalarFloat64:
+		if valueType != collections.IndexValueDouble {
+			return nil, false
+		}
+		return v.Float64, true
 	default:
 		return nil, false
 	}
@@ -287,7 +292,10 @@ func tryCoveringDistinct(ctx context.Context, col *collections.Collection, field
 	if meta.Options.AllowArrayValuesInIndex {
 		return nil, false, nil
 	}
-	var chosen string
+	var (
+		chosen          string
+		chosenValueType collections.IndexValueType
+	)
 	for _, idx := range meta.Indexes {
 		// Legacy single-field typed indexes omit explicit null values even when
 		// Sparse==false, so an unfiltered distinct must fall back to document
@@ -297,6 +305,7 @@ func tryCoveringDistinct(ctx context.Context, col *collections.Collection, field
 		}
 		if coveringIndexMatchesField(idx, field, sample) && coveringBoundsSafeForIndex(idx, lower, upper) {
 			chosen = idx.Name
+			chosenValueType = idx.ValueType
 			break
 		}
 	}
@@ -332,7 +341,7 @@ func tryCoveringDistinct(ctx context.Context, col *collections.Collection, field
 			// when null entries are present in the covering index.
 			return nil, false, nil
 		}
-		bv, convOK := coveringIndexValueToBSON(dv)
+		bv, convOK := coveringIndexValueToBSON(chosenValueType, dv)
 		if !convOK {
 			return nil, false, nil
 		}

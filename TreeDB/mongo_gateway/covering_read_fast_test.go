@@ -248,3 +248,71 @@ func TestCoveringDistinctLegacyTypedIndexPreservesNull(t *testing.T) {
 		t.Fatalf("expected 2 distinct values ([1, null]) on legacy typed index, got %d: %v", len(elems), elems)
 	}
 }
+
+func TestCoveringDistinctPreservesTimestampAndNumericBSONTypes(t *testing.T) {
+	server := newMongoCompatibilityMatrixServer(t)
+
+	assertOK(t, serveCommand(t, server, 1, bson.D{
+		{Key: "insert", Value: "typed"},
+		{Key: "documents", Value: bson.A{
+			bson.D{{Key: "_id", Value: int32(1)}, {Key: "ts", Value: bson.Timestamp{T: 100, I: 1}}, {Key: "dbl", Value: float64(1.5)}, {Key: "i32", Value: int32(5)}},
+			bson.D{{Key: "_id", Value: int32(2)}, {Key: "ts", Value: bson.Timestamp{T: 100, I: 2}}, {Key: "dbl", Value: float64(2.25)}, {Key: "i32", Value: int32(7)}},
+		}},
+		{Key: "$db", Value: "typeddb"},
+	}))
+	assertOK(t, serveCommand(t, server, 2, bson.D{
+		{Key: "createIndexes", Value: "typed"},
+		{Key: "indexes", Value: bson.A{
+			bson.D{{Key: "key", Value: bson.D{{Key: "ts", Value: int32(1)}}}, {Key: "name", Value: "ts_1"}},
+			bson.D{{Key: "key", Value: bson.D{{Key: "dbl", Value: int32(1)}}}, {Key: "name", Value: "dbl_1"}},
+			bson.D{{Key: "key", Value: bson.D{{Key: "i32", Value: int32(1)}}}, {Key: "name", Value: "i32_1"}},
+		}},
+		{Key: "$db", Value: "typeddb"},
+	}))
+
+	// 1. BSON Timestamp must preserve TypeTimestamp and distinct increments on covering path.
+	tsDist := serveCommand(t, server, 3, bson.D{{Key: "distinct", Value: "typed"}, {Key: "key", Value: "ts"}, {Key: "$db", Value: "typeddb"}})
+	assertOK(t, tsDist)
+	tsArr, _ := tsDist.Lookup("values").ArrayOK()
+	tsVals, _ := tsArr.Values()
+	if len(tsVals) != 2 {
+		t.Fatalf("expected 2 distinct timestamps, got %d: %v", len(tsVals), tsVals)
+	}
+	for i, v := range tsVals {
+		if v.Type != bson.TypeTimestamp {
+			t.Fatalf("ts[%d] type=%s want timestamp", i, v.Type)
+		}
+		sec, inc, ok := v.TimestampOK()
+		if !ok || sec != 100 || inc != uint32(i+1) {
+			t.Fatalf("ts[%d]=(%d,%d) ok=%v want (100,%d)", i, sec, inc, ok, i+1)
+		}
+	}
+
+	// 2. Indexed double must remain bson.TypeDouble (not Decimal128).
+	dblDist := serveCommand(t, server, 4, bson.D{{Key: "distinct", Value: "typed"}, {Key: "key", Value: "dbl"}, {Key: "$db", Value: "typeddb"}})
+	assertOK(t, dblDist)
+	dblArr, _ := dblDist.Lookup("values").ArrayOK()
+	dblVals, _ := dblArr.Values()
+	if len(dblVals) != 2 {
+		t.Fatalf("expected 2 distinct doubles, got %d", len(dblVals))
+	}
+	for i, v := range dblVals {
+		if v.Type != bson.TypeDouble {
+			t.Fatalf("dbl[%d] type=%s want double", i, v.Type)
+		}
+	}
+
+	// 3. Indexed int32 must remain bson.TypeInt32 (not widened to int64).
+	i32Dist := serveCommand(t, server, 5, bson.D{{Key: "distinct", Value: "typed"}, {Key: "key", Value: "i32"}, {Key: "$db", Value: "typeddb"}})
+	assertOK(t, i32Dist)
+	i32Arr, _ := i32Dist.Lookup("values").ArrayOK()
+	i32Vals, _ := i32Arr.Values()
+	if len(i32Vals) != 2 {
+		t.Fatalf("expected 2 distinct int32s, got %d", len(i32Vals))
+	}
+	for i, v := range i32Vals {
+		if v.Type != bson.TypeInt32 {
+			t.Fatalf("i32[%d] type=%s want int32", i, v.Type)
+		}
+	}
+}
