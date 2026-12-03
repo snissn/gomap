@@ -894,11 +894,12 @@ func evalDMLExpr(e Expr, params []ParamValue) (query.Value, error) {
 			return query.Value{}, fmt.Errorf("%w: parameter index %d out of range", ErrSyntax, n.Index+1)
 		}
 		if params[n.Index].IsVec {
-			b, err := json.Marshal(params[n.Index].Vec)
-			if err != nil {
-				return query.Value{}, err
+			vec := params[n.Index].Vec
+			elems := make([]query.Value, len(vec))
+			for i, f := range vec {
+				elems[i] = query.Float64Value(float64(f))
 			}
-			return query.StringBytesValue(b), nil
+			return query.ArrayValue(elems), nil
 		}
 		return params[n.Index].Val, nil
 	default:
@@ -931,6 +932,12 @@ func queryValueToGo(v query.Value) any {
 		return v.AsString()
 	case query.KindBytes:
 		return append([]byte(nil), v.Bytes...)
+	case query.KindArray:
+		out := make([]any, len(v.Elems))
+		for i, e := range v.Elems {
+			out[i] = queryValueToGo(e)
+		}
+		return out
 	default:
 		return nil
 	}

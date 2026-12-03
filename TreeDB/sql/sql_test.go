@@ -2173,3 +2173,66 @@ func TestSQLReviewFixesRound11(t *testing.T) {
 		}
 	})
 }
+
+func TestSQLReviewFixesRound12(t *testing.T) {
+	t.Run("VectorParamPreservedAsNumericArrayInDML", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "docs",
+			VectorIndexes: []collections.VectorIndexDefinition{
+				{Name: "vec_emb", Field: "emb", Dimensions: 2, Metric: collections.VectorMetricCosine},
+			},
+		}); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		db := tdbsql.OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+
+		if _, err := db.Exec(`INSERT INTO docs (_id, emb) VALUES (?, ?)`, "d1", []float32{1, 0}); err != nil {
+			t.Fatalf("insert vec: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO docs (_id, emb) VALUES (?, ?)`, "d2", []float32{0, 1}); err != nil {
+			t.Fatalf("insert vec 2: %v", err)
+		}
+		var id string
+		var dist float64
+		if err := db.QueryRow(`SELECT _id, VECTOR_DISTANCE(emb, ?) AS d FROM docs ORDER BY d ASC LIMIT 1`, []float32{1, 0}).Scan(&id, &dist); err != nil {
+			t.Fatalf("vector search after SQL INSERT: %v", err)
+		}
+		if id != "d1" || dist > 1e-6 {
+			t.Fatalf("got (%q, %v), want (d1, ~0)", id, dist)
+		}
+	})
+
+	t.Run("GroupBySelectAliasResolved", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "docs"}); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		db := tdbsql.OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+
+		if _, err := db.Exec(`INSERT INTO docs (_id, x) VALUES ('d1', 1), ('d2', 2)`); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+		rows, err := db.Query(`SELECT x AS k, COUNT(*) FROM docs GROUP BY k ORDER BY k ASC`)
+		if err != nil {
+			t.Fatalf("query group by alias: %v", err)
+		}
+		defer func() { _ = rows.Close() }()
+		type row struct{ k, cnt int64 }
+		var got []row
+		for rows.Next() {
+			var r row
+			if err := rows.Scan(&r.k, &r.cnt); err != nil {
+				t.Fatalf("scan: %v", err)
+			}
+			got = append(got, r)
+		}
+		if len(got) != 2 || got[0] != (row{1, 1}) || got[1] != (row{2, 1}) {
+			t.Fatalf("got %+v, want [{1 1} {2 1}]", got)
+		}
+	})
+}

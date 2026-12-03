@@ -251,8 +251,25 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 	var groupKeyNames map[string]string
 	if c.hasAgg {
 		groupKeyNames = make(map[string]string, len(c.stmt.GroupBy))
+		selectAliases := make(map[string]Expr, len(c.stmt.Select))
+		selectAliasAgg := make(map[string]bool)
+		ambiguousAlias := make(map[string]bool)
+		for _, item := range c.stmt.Select {
+			if item.Star || item.Alias == "" {
+				continue
+			}
+			if _, exists := selectAliases[item.Alias]; exists {
+				ambiguousAlias[item.Alias] = true
+				continue
+			}
+			selectAliases[item.Alias] = item.Expr
+			if containsAggregate(item.Expr) {
+				selectAliasAgg[item.Alias] = true
+			}
+		}
 		gb := &query.GroupBySpec{}
 		for i, ge := range c.stmt.GroupBy {
+			origExpr := ge
 			if lit, ok := ge.(*LiteralExpr); ok && lit.Val.Kind == query.KindInt64 {
 				if lit.Val.I64 < 1 || lit.Val.I64 > int64(len(c.stmt.Select)) {
 					return plan, fmt.Errorf("%w: GROUP BY position %d is not in select list (1..%d)", ErrSyntax, lit.Val.I64, len(c.stmt.Select))
@@ -262,6 +279,13 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 					return plan, fmt.Errorf("%w: GROUP BY position %d cannot reference * or an aggregate expression", ErrUnsupportedSQL, lit.Val.I64)
 				}
 				ge = selItem.Expr
+			} else if id, ok := ge.(*IdentExpr); ok && len(id.Parts) == 1 {
+				if aliasExpr, found := selectAliases[id.Parts[0]]; found && !ambiguousAlias[id.Parts[0]] {
+					if selectAliasAgg[id.Parts[0]] {
+						return plan, fmt.Errorf("%w: GROUP BY alias %q cannot reference an aggregate expression", ErrUnsupportedSQL, id.Parts[0])
+					}
+					ge = aliasExpr
+				}
 			}
 			qe, err := c.lowerExpr(ge, false)
 			if err != nil {
@@ -273,6 +297,9 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 				Expr: qe,
 			})
 			groupKeyNames[c.canonicalKey(ge)] = keyName
+			if origExpr != ge {
+				groupKeyNames[c.canonicalKey(origExpr)] = keyName
+			}
 		}
 		plan.GroupBy = gb
 	}
