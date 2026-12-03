@@ -61,7 +61,7 @@ func (c *Collection) CompactVectorIndex(ctx context.Context, indexName string) (
 		return VectorIndexCompactionStats{}, err
 	}
 
-	beforeSnap, status, err := c.onlineVectorSnapshot(indexName)
+	beforeSnap, status, err := c.onlineVectorSnapshotWithAutoCompact(indexName, false)
 	if err != nil {
 		return VectorIndexCompactionStats{}, err
 	}

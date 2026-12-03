@@ -1256,6 +1256,10 @@ func (c *Collection) hasCleanOnlineBase(indexName string) bool {
 // onlineVectorSnapshot returns the hydrated lock-free snapshot for indexName
 // (clean helper hook for both SearchVectorIndex and Wave B3 filtered ANN).
 func (c *Collection) onlineVectorSnapshot(indexName string) (*onlineVectorIndexSnapshot, VectorIndexStatus, error) {
+	return c.onlineVectorSnapshotWithAutoCompact(indexName, true)
+}
+
+func (c *Collection) onlineVectorSnapshotWithAutoCompact(indexName string, allowAutoCompact bool) (*onlineVectorIndexSnapshot, VectorIndexStatus, error) {
 	if c == nil {
 		return nil, VectorIndexStatus{}, errCollectionNil
 	}
@@ -1284,7 +1288,7 @@ func (c *Collection) onlineVectorSnapshot(indexName string) (*onlineVectorIndexS
 					verified.systemRoot == stateTok.SystemRootPageID {
 					cur := st.snapshot.Load()
 					if cur != nil && cur.hydrated && cur.generation == verified.snapGen {
-						if cur.needsAutoCompact() && c.hasColumnGraphAssetSupport() && !st.compacting.Load() {
+						if allowAutoCompact && cur.needsAutoCompact() && c.hasColumnGraphAssetSupport() && !st.compacting.Load() {
 							c.maybeTriggerAutoCompaction(cs, st)
 						}
 						return cur, verified.status, nil
@@ -1375,21 +1379,21 @@ func (c *Collection) onlineVectorSnapshot(indexName string) (*onlineVectorIndexS
 	}
 	if cur != nil && cur.hydrated && cur.def.SchemaGeneration == def.SchemaGeneration && cur.def.Metric == def.Metric && cur.def.Dimensions == def.Dimensions && cur.def.Field == def.Field {
 		if !status.Loaded && status.Reason != VectorIndexReasonColumnGraphUnsupportedVisibility {
-			if cur.needsAutoCompact() && c.hasColumnGraphAssetSupport() && !st.compacting.Load() {
+			if allowAutoCompact && cur.needsAutoCompact() && c.hasColumnGraphAssetSupport() && !st.compacting.Load() {
 				c.maybeTriggerAutoCompaction(cs, st)
 			}
 			storeVerifiedOnline(cur)
 			return cur, status, nil
 		}
 		if status.Reason == VectorIndexReasonColumnGraphUnsupportedVisibility && cur.baseGraphGeneration != 0 {
-			if cur.needsAutoCompact() && c.hasColumnGraphAssetSupport() && !st.compacting.Load() {
+			if allowAutoCompact && cur.needsAutoCompact() && c.hasColumnGraphAssetSupport() && !st.compacting.Load() {
 				c.maybeTriggerAutoCompaction(cs, st)
 			}
 			storeVerifiedOnline(cur)
 			return cur, status, nil
 		}
 	}
-	hydratedSnap, err := c.rehydrateOnlineVectorIndexStateAtSnapshot(st, def, status, snap)
+	hydratedSnap, err := c.rehydrateOnlineVectorIndexStateAtSnapshotWithAutoCompact(st, def, status, snap, allowAutoCompact)
 	if err != nil {
 		return nil, status, err
 	}
