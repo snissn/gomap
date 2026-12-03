@@ -1,0 +1,46 @@
+# TreeDB foreign data wrapper for PostgreSQL 17
+
+Query an embedded TreeDB with ordinary PostgreSQL SQL. The first table format has three columns: a signed 64-bit primary key, a signed 64-bit secondary key, and arbitrary bytes. The secondary index is optional to *query*, but is always maintained in this format. This is an experimental Linux integration, not a table access method or a replacement for PostgreSQL WAL.
+
+```sql
+CREATE EXTENSION treedb_fdw;
+CREATE SERVER tree FOREIGN DATA WRAPPER treedb_fdw;
+CREATE FOREIGN TABLE events (id bigint NOT NULL, bucket bigint NOT NULL, payload bytea NOT NULL)
+  SERVER tree OPTIONS (store 'events');
+INSERT INTO events VALUES (10, 4, decode('0061ff','hex'));
+SELECT * FROM events WHERE id = 10;
+EXPLAIN (COSTS OFF) SELECT * FROM events WHERE bucket = 4;
+BEGIN;
+UPDATE events SET bucket = 7 WHERE id = 10;
+DELETE FROM events WHERE bucket = 7 RETURNING id;
+ROLLBACK;
+```
+
+## Storage and query behavior
+
+PostgreSQL parses, plans, filters and joins. The FDW opens TreeDB **inside the backend** on first execution and calls a private C ABI built from this checkout's public TreeDB Go API. No SQL is reparsed, and there is no service or replication pipeline. It does not depend on PR #6104's experimental raw C ABI or PR #6094's Go-side SQL parser.
+
+In a dedicated TreeDB keyspace, primary keys use `01 | ordered-id`, and their values contain `ordered-bucket | payload`. Secondary keys use `02 | ordered-bucket | ordered-id`. Integers are fixed-width, sign-flipped big-endian so native byte ordering matches PostgreSQL signed order. Changing a bucket removes the old entry, stages the new one and updates the payload in a **single native conditional transaction**. Secondary queries walk the bounded composite-key range and fetch only matching primary rows. PostgreSQL does not own a second copy of the index.
+
+EXPLAIN names the primary point lookup, primary range, bounded secondary index, or full primary scan. Integer equality and ordered comparisons against constants and parameters can push down, including reversed comparisons and conjunctions. All quals are rechecked in PostgreSQL. Joins, sorting/aggregation, LIMIT and unsupported expressions stay local. Planner cardinalities are simple estimates, not stored statistics. Regular SELECT streams; modifying statements spool source rows with PostgreSQL's work_mem/spill mechanism before changing the native index. No target row can be revisited because its indexed value changed.
+
+## Transaction boundary and operational limits
+
+* **READ COMMITTED, one TreeDB store per PostgreSQL transaction.** The directory is `$PGDATA/treedb_fdw_<database-OID>_<store>`. The store name is a short identifier, not a filesystem path. Only a superuser may map a store; grant table privileges for later access. Multiple foreign tables declaring the same store name in the same database are aliases. DROP FOREIGN TABLE removes the mapping, not its TreeDB data. Newly created stores can survive rollback as empty directories.
+* **Ownership and concurrency:** on first access a PostgreSQL transaction-scoped advisory lock serializes all participating backends for this store, then TreeDB takes its ordinary file lock. Another backend waits (respecting lock_timeout) rather than opening the live writable directory. The file is closed before releasing the PostgreSQL lock. Transactions on separate stores can run concurrently. Never open an FDW-managed directory from another application. Long and idle transactions block other readers as well as writers for that store. Explicit transactions amortize open/close overhead.
+* **Pure TreeDB work:** writes are staged in the native COW transaction, visible to its later reads, and thrown away on rollback. COMMIT calls TreeDB CommitSync in the command-WAL-durable profile before reporting success. The directory has an independent recovery log. Savepoint/subtransaction access, PREPARE TRANSACTION, changing a primary key, and ON CONFLICT are unsupported. Values and keys cannot be NULL. File-backed external stores share neither PostgreSQL replication nor PostgreSQL MVCC.
+* **No cross-engine commit protocol.** An ordinary heap/catalog write assigns a PostgreSQL transaction ID. The FDW refuses to commit TreeDB writes alongside such a transaction, in either statement order, rolling back both. This conservative check also rejects some harmless explicit XID allocations. It does **not** arbitrate other FDWs, arbitrary external effects, or a failing third-party precommit callback. Do not combine these with TreeDB writes. An unacknowledged commit may have landed: inspect before retrying. PostgreSQL physical backup, PITR and streaming replication do not guarantee a consistent TreeDB backup; quiesce and protect that store separately.
+* The Go runtime is loaded on demand after the backend forks. Do not put the bridge in shared_preload_libraries. Postmaster/backend termination tests are **not** hardware power-loss tests.
+
+## Build and verify
+
+Linux with Go 1.26+, C toolchain, PostgreSQL 17 server development headers and PGXS:
+```sh
+cd examples/postgres_fdw
+make PG_CONFIG=/path/to/pg_config
+make PG_CONFIG=/path/to/pg_config install
+python3 -B regression.py --pg-bindir /path/to/postgres/bin --work-dir /path/to/test-volume --output /tmp/fdw-regression
+```
+
+For a relocated PostgreSQL test distribution without a working PGXS, `build-local.sh SERVER_INCLUDE PKGLIBDIR SHAREDIR` explicitly builds and installs into the named private locations. Use [the dedicated replay harness](tests/README.md) for PostgreSQL heap comparisons and kill/reopen tests; see the qualification report for measured scope.
+

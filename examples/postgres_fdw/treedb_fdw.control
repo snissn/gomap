@@ -1,0 +1,4 @@
+comment = 'Indexed TreeDB foreign tables (experimental)'
+default_version = '0.1'
+module_pathname = '$libdir/treedb_fdw'
+relocatable = true
