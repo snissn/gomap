@@ -8,9 +8,10 @@
 #include "libtreedb_fdw_go.h"
 extern __typeof__(&fdw_scan_open) t_scan_open;
 extern __typeof__(&fdw_scan_close) t_scan_close;
-extern __typeof__(&fdw_next) t_next;
+extern __typeof__(&fdw_next_batch) t_next_batch;
 extern __typeof__(&fdw_point) t_point;
 extern __typeof__(&fdw_mutate) t_mutate;
+extern __typeof__(&fdw_mutate_batch) t_mutate_batch;
 void t_check(char *error, int code);
 void t_store(Relation rel, bool write);
 void t_check_estate(EState *state);

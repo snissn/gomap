@@ -9,6 +9,7 @@ from pathlib import Path
 import signal
 import time
 
+from bench_compare import Binary
 from support import Cluster, PGError, common_args, create_tables, fix_paths
 
 
@@ -63,6 +64,21 @@ def insert(db, table, row):
                    "($1::bigint,$2::bigint,decode($3,'hex'))", i, b, v)
     if got != ("INSERT 0 1", 1, []):
         raise RuntimeError(f"short insert receipt: {got!r}")
+
+
+def insert_group(db, table, state, start, size, n, rev, mode):
+    # Statement success inside BEGIN does not acknowledge durable COMMIT.
+    ids = range(start, start + n)
+    if any(k in state for k in ids):
+        raise ValueError("bulk insert overlaps the independent oracle")
+    values = {k: payload(k, rev, size) for k in ids}
+    if mode == "copy":
+        Binary(db).copy(table, ids, 7, lambda k: bytes.fromhex(values[k]))
+    else:
+        # Fixture-only SQL numbers and generated hex, never external text.
+        sql = ",".join(f"({k},{k % 7},decode('{values[k]}','hex'))" for k in ids)
+        expect(db, f"INSERT INTO {table} VALUES {sql}", f"INSERT 0 {n}", n)
+    state.update({k: (k % 7, v) for k, v in values.items()})
 
 
 def expect(db, sql, cmd, count, *params):
@@ -137,6 +153,8 @@ def run_lane(a, oracle, label):
             verify(db, table, baseline)
             expect(db, "BEGIN", "BEGIN", 0)
             committed = mutate(db, table, baseline, 11, 2, 9, a.payload_bytes, shrunk)
+            if a.group_rows:
+                insert_group(db, table, committed, 1000, a.payload_bytes, a.group_rows, 11, a.bulk_mode)
             verify(db, table, committed)
             expect(db, "COMMIT", "COMMIT", 0)
             oracle.event(label, "durable-commit-ack", expected_sha256=digest(committed))
@@ -148,6 +166,8 @@ def run_lane(a, oracle, label):
             oracle.event(label, "verified-after-commit-kill", expected_sha256=digest(committed))
             expect(db, "BEGIN", "BEGIN", 0)
             pending = mutate(db, table, committed, 12, 3, 10, a.payload_bytes, grown)
+            if a.group_rows:
+                insert_group(db, table, pending, 2000, a.payload_bytes, a.group_rows, 12, a.bulk_mode)
             verify(db, table, pending)
             oracle.event(label, "statements-acknowledged-no-commit-sent",
                          proposed_sha256=digest(pending), expected_sha256=digest(committed))
@@ -167,6 +187,9 @@ def run_lane(a, oracle, label):
                 expect(db, "BEGIN", "BEGIN", 0)
                 proposed = mutate(db, table, committed, 20 + i, removed_key, add,
                                   a.payload_bytes, grown if i % 2 == 0 else shrunk)
+                if a.group_rows:
+                    insert_group(db, table, proposed, 3000 + (a.group_rows + 10)*i,
+                                 a.payload_bytes, a.group_rows, 20+i, a.bulk_mode)
                 verify(db, table, proposed)
                 delay = a.race_delays[i % len(a.race_delays)]
                 oracle.event(label, "about-to-send-commit", iteration=i, delay_ms=delay,
@@ -196,11 +219,17 @@ def main():
     p.add_argument("--lanes", choices=("both", "heap", "fdw"), default="both")
     p.add_argument("--payload-bytes", type=int, default=128,
                    help="baseline/insert payload; larger values are shrunk and grown in transactions")
+    p.add_argument("--group-rows", type=int, default=0,
+                   help="add a multi-row insert operation to each crashed transaction")
+    p.add_argument("--bulk-mode", choices=("copy", "insert"), default="copy",
+                   help="binary COPY vs multi-row INSERT when --group-rows is set")
     p.add_argument("--commit-races", type=int, default=3)
     p.add_argument("--race-delays-ms", default="0,0.25,2")
     a = p.parse_args()
     if not 1 <= a.payload_bytes <= 1 << 20:
         p.error("payload size must be 1..1048576 bytes")
+    if not 0 <= a.group_rows <= 2048:
+        p.error("bulk row count must be within 0..2048")
     a.race_delays = [float(x) for x in a.race_delays_ms.split(",")]
     if a.commit_races < 0 or any(not 0.0 <= f <= 100 for f in a.race_delays):
         p.error("non-negative race count and delays up to 100 ms required")
@@ -213,7 +242,8 @@ def main():
                    for lane in (("heap", "fdw") if a.lanes == "both" else (a.lanes,))]
     finally:
         oracle.file.close()
-    summary = {"ownership": a.ownership, "payload_bytes": a.payload_bytes, "results": results,
+    summary = {"ownership": a.ownership, "payload_bytes": a.payload_bytes,
+               "group_rows_per_trial": a.group_rows, "bulk_mode": a.bulk_mode, "results": results,
                "scope": "private backend process failure and PostgreSQL crash recovery; not power-loss"}
     (a.output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     print(json.dumps(summary), flush=True)

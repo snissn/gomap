@@ -28,9 +28,10 @@ static __typeof__(&fdw_begin_write) t_begin_write;
 static __typeof__(&fdw_end) t_end;
 __typeof__(&fdw_scan_open) t_scan_open;
 __typeof__(&fdw_scan_close) t_scan_close;
-__typeof__(&fdw_next) t_next;
+__typeof__(&fdw_next_batch) t_next_batch;
 __typeof__(&fdw_point) t_point;
 __typeof__(&fdw_mutate) t_mutate;
+__typeof__(&fdw_mutate_batch) t_mutate_batch;
 static __typeof__(&fdw_timing) t_timing;
 static bool loaded, writing, trace_timing;
 static char pinned[49];
@@ -144,8 +145,9 @@ static void load_bridge(void)
 	LOAD(timing);
 	LOAD(scan_open);
 	LOAD(scan_close);
-	LOAD(next);
+	LOAD(next_batch);
 	LOAD(mutate);
+	LOAD(mutate_batch);
 #undef LOAD
 	loaded = true; /* Go shared libraries must remain loaded. */
 }

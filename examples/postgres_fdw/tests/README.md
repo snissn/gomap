@@ -94,3 +94,21 @@ The default overflow replay times matched 1 KiB and 4 KiB synced updates
 with two alternating connections under transaction ownership. Row checks also
 cover empty values, payload-size boundaries, secondary membership, delete, and
 reinsertion. The larger crash fixture shrinks and grows actual native chunks.
+
+### Batch semantics and transaction recovery
+
+`batch_validate.py` runs the real PostgreSQL planner and executor (not a unit
+mock), compares large/empty and mixed-width rows, and verifies native plan order
+and batch activation. It also checks rescan/cursor lifetime, read-your-writes,
+ordinary INSERT and binary COPY rollback after a late duplicate or oversized
+payload, and per-row trigger behavior. Use a fresh output directory for each run.
+
+```sh
+python3 -B tests/batch_validate.py --pg-bindir "$pg_bin" --work-dir "$scratch"   --ownership session --output /tmp/treedb-fdw-batch-regression
+python3 -B tests/crash.py --pg-bindir "$pg_bin" --work-dir "$scratch"   --ownership transaction --payload-bytes 4096 --group-rows 257   --bulk-mode insert --output /tmp/treedb-fdw-batch-crash
+```
+
+Set `--bulk-mode copy` for binary COPY instead of multi-row INSERT. For each mode
+the external oracle still distinguishes statement success from durable COMMIT
+acknowledgment; it verifies whole keyspace and secondary-index contents after
+each private backend process failure. No shared server or power-loss claim.

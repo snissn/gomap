@@ -59,18 +59,24 @@ func writeData(kv nativeKV, id, bucket int64, payload []byte, oldN int) error {
 	return writeDataBuffered(kv, key(primary, id), id, bucket, payload, oldN, scratch[:])
 }
 
-// kv.Set owns a copy of key and value before returning (including any C
-// payload slice), so reusing the caller's header buffer is safe across writes.
-func writeDataBuffered(kv nativeKV, primaryKey []byte, id, bucket int64, payload []byte, oldN int, scratch []byte) error {
-	if len(payload) > maxPayload {
-		return fmt.Errorf("TreeDB FDW payload exceeds %d bytes", maxPayload)
-	}
+func inlineRow(scratch []byte, bucket int64, payload []byte) []byte {
 	first := min(len(payload), firstBytes)
 	h := scratch[:headerLen+first]
 	h[0] = version
 	binary.BigEndian.PutUint64(h[1:9], uint64(bucket)^(1<<63))
 	binary.BigEndian.PutUint32(h[9:13], uint32(len(payload)))
 	copy(h[headerLen:], payload[:first])
+	return h
+}
+
+// kv.Set owns a copy of key and value before returning (including any C
+// payload slice), so reusing the caller's header buffer is safe across writes.
+func writeDataBuffered(kv nativeKV, primaryKey []byte, id, bucket int64, payload []byte, oldN int, scratch []byte) error {
+	if len(payload) > maxPayload {
+		return fmt.Errorf("TreeDB FDW payload exceeds %d bytes", maxPayload)
+	}
+	h := inlineRow(scratch, bucket, payload)
+	first := len(h) - headerLen
 	if e := kv.Set(primaryKey, h); e != nil {
 		return e
 	}

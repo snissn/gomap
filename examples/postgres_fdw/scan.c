@@ -1,5 +1,6 @@
 #include "postgres.h"
 #include "access/stratnum.h"
+#include "access/sysattr.h"
 #include "catalog/pg_opfamily_d.h"
 #include "catalog/pg_type_d.h"
 #include "commands/explain.h"
@@ -7,6 +8,7 @@
 #include "miscadmin.h"
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
+#include "optimizer/optimizer.h"
 #include "optimizer/pathnode.h"
 #include "optimizer/planmain.h"
 #include "optimizer/restrictinfo.h"
@@ -15,19 +17,35 @@
 #include "utils/tuplestore.h"
 #include "pgfdw.h"
 
+#define TREE_SCAN_ROWS 128
+#define TREE_SCAN_BYTES (64 * 1024)
+#define TREE_SCAN_START 1024
+
+/* The bridge reserves one uncompressed header at each INTALIGN offset. */
+StaticAssertDecl(VARHDRSZ == 4 && INTALIGN(1) == 4, "TreeDB scan bridge varlena layout");
+
 typedef struct
 {
-	List *exprs, *strategies;
+	FdwScanRow rows[TREE_SCAN_ROWS];
+	char *arena;
+	size_t capacity, estimated_row;
+	int next, count, want;
+	bool eof;
+} TreeScanBatch;
+
+typedef struct
+{
+	List *exprs, *strategies, *id_strategies;
 	int attr;
-	bool started, spool, empty, point, point_done, committed;
+	bool started, spool, empty, point, point_done, committed, reverse, omit_payload, composite;
 	void *staged_hold;
 	int64_t point_id;
 	size_t payload_hint;
 	uint64_t cursor;
-	uint64_t visited;
+	uint64_t visited, batches, prefetched, arena_bytes;
 	Tuplestorestate *rows;
 	TupleTableSlot *minimal;
-	MemoryContext rowctx;
+	TreeScanBatch *batch;
 } TreeScan;
 
 /* Recognize only integer-btree predicates with constant/parameter RHS.
@@ -68,7 +86,7 @@ static int key_qual(RestrictInfo *ri, Index rel, int *strat, Expr **rhs)
 	return v->varattno;
 }
 
-static int choose(RelOptInfo *r, List *clauses, List **rules, List **values)
+static int choose(RelOptInfo *r, List *clauses, List **rules, List **values, int forced_attr)
 {
 	ListCell *lc;
 	int best = 0, n = 0;
@@ -77,7 +95,7 @@ static int choose(RelOptInfo *r, List *clauses, List **rules, List **values)
 		int s, rank, a;
 		Expr *v;
 		a = key_qual(lfirst(lc), r->relid, &s, &v);
-		if (!a)
+		if (!a || (forced_attr && a != forced_attr))
 			continue;
 		rank = (s == BTEqualStrategyNumber ? 4 : 0) + (a == 1 ? 2 : 1);
 		if (rank > n)
@@ -86,6 +104,8 @@ static int choose(RelOptInfo *r, List *clauses, List **rules, List **values)
 			best = a;
 		}
 	}
+	if (forced_attr)
+		best = forced_attr;
 	if (rules && values && best)
 		foreach (lc, clauses)
 		{
@@ -104,29 +124,119 @@ static void size_rel(PlannerInfo *root, RelOptInfo *r, Oid id)
 {
 	/* Estimates only: this v1 does not open an exclusive store at plan time. */
 	List *s = NIL, *v = NIL;
-	int a = choose(r, r->baserestrictinfo, &s, &v);
+	int a = choose(r, r->baserestrictinfo, &s, &v, 0);
 	r->rows = a == 1 && list_member_int(s, BTEqualStrategyNumber)	? 1
 			  : a == 2 && list_member_int(s, BTEqualStrategyNumber) ? 64
 			  : a													? 256
 																	: 10000;
 }
+static bool matches_key(PathKey *key, RelOptInfo *r, int attr)
+{
+	ListCell *lc;
+	if (key->pk_opfamily != INTEGER_BTREE_FAM_OID ||
+		(key->pk_strategy != BTLessStrategyNumber && key->pk_strategy != BTGreaterStrategyNumber) ||
+		key->pk_eclass->ec_has_volatile)
+		return false;
+	foreach (lc, key->pk_eclass->ec_members)
+	{
+		EquivalenceMember *m = lfirst_node(EquivalenceMember, lc);
+		Var *v;
+		if (!IsA(m->em_expr, Var) || !bms_equal(m->em_relids, r->relids))
+			continue;
+		v = (Var *)m->em_expr;
+		if (v->varno == r->relid && v->varlevelsup == 0 && v->varattno == attr &&
+			v->vartype == INT8OID && bms_is_empty(v->varnullingrels))
+			return true;
+	}
+	return false;
+}
+
+/*
+ * Signed bigint fields encode as order-preserving big-endian key segments.
+ * Committed and staged native iterators support both directions; rechecks
+ * and the DML spool preserve their order and keys cannot be NULL. A secondary
+ * scan orders (bucket,id), never id globally. Advertise only the recognized
+ * leading prefix (and no computed key or mixed relative direction).
+ */
+static List *native_pathkeys(PlannerInfo *root, RelOptInfo *r, int attr)
+{
+	PathKey *first;
+	if (root->query_pathkeys == NIL)
+		return NIL;
+	first = linitial_node(PathKey, root->query_pathkeys);
+	if (!matches_key(first, r, attr))
+		return NIL;
+	if (attr == 2 && list_length(root->query_pathkeys) > 1)
+	{
+		PathKey *second = lsecond_node(PathKey, root->query_pathkeys);
+		if (first->pk_strategy == second->pk_strategy && matches_key(second, r, 1))
+			return list_make2(first, second);
+	}
+	return list_make1(first);
+}
+
 static void paths(PlannerInfo *root, RelOptInfo *r, Oid id)
 {
-	add_path(r, (Path *)create_foreignscan_path(root, r, NULL, r->rows, 10, 10 + r->rows, NIL,
-												r->lateral_relids, NULL, NIL, NIL));
+	int attr = choose(r, r->baserestrictinfo, NULL, NULL, 0) == 2 ? 2 : 1;
+	List *order = native_pathkeys(root, r, attr);
+	List *priv = NIL;
+	if (order)
+	{
+		PathKey *first = linitial_node(PathKey, order);
+		priv = list_make2(makeInteger(attr),
+						  makeInteger(first->pk_strategy == BTGreaterStrategyNumber));
+	}
+	add_path(r, (Path *)create_foreignscan_path(root, r, NULL, r->rows, 10, 10 + r->rows, order,
+												r->lateral_relids, NULL, NIL, priv));
 }
 static ForeignScan *plan(PlannerInfo *root, RelOptInfo *r, Oid id, ForeignPath *p, List *tlist,
 						 List *clauses, Plan *outer)
 {
 	List *s = NIL, *v = NIL;
-	int a = choose(r, clauses, &s, &v);
-	return make_foreignscan(tlist, extract_actual_clauses(clauses, false), r->relid, v,
-							list_make2(makeInteger(a), s), NIL, NIL, outer);
+	/* Plan-time clauses can differ; the advertised order irrevocably
+	 * fixes the scan's index and direction. */
+	int attr = p->fdw_private ? intVal(linitial(p->fdw_private)) : 0;
+	int reverse = p->fdw_private ? intVal(lsecond(p->fdw_private)) : 0;
+	int a = choose(r, clauses, &s, &v, attr);
+	List *quals = extract_actual_clauses(clauses, false);
+	bool omit_payload = false;
+	List *id_strategies = NIL, *id_exprs = NIL;
+
+	/* The extra ID qualifiers become a composite bound only if the bucket
+	 * predicates resolve to one actual value. All quals remain local too. */
+	if (a == 2)
+	{
+		choose(r, clauses, &id_strategies, &id_exprs, 1);
+		v = list_concat(v, id_exprs);
+	}
+
+	/*
+	 * Like ordinary column projection, the upper plan's relation target
+	 * plus chosen path target and retained local quals are the columns
+	 * needed from this base relation. A whole-row Var demands every
+	 * column. Modifying commands/row marks do not use this shortcut.
+	 */
+	if (root->parse->commandType == CMD_SELECT && !root->parse->hasModifyingCTE &&
+		root->rowMarks == NIL)
+	{
+		Bitmapset *used = NULL;
+		pull_varattnos((Node *)r->reltarget->exprs, r->relid, &used);
+		/* create_scan_plan may pass a synthetic full physical tlist
+		 * even when upper nodes never need those attributes. */
+		pull_varattnos((Node *)p->path.pathtarget->exprs, r->relid, &used);
+		pull_varattnos((Node *)quals, r->relid, &used);
+		omit_payload =
+			!bms_is_member(InvalidAttrNumber - FirstLowInvalidHeapAttributeNumber, used) &&
+			!bms_is_member(3 - FirstLowInvalidHeapAttributeNumber, used);
+		bms_free(used);
+	}
+	return make_foreignscan(tlist, quals, r->relid, v,
+							list_make5(makeInteger(a), s, makeInteger(reverse),
+									   makeInteger(omit_payload), id_strategies),
+							NIL, NIL, outer);
 }
-/* Allocate the PG datum in PG memory. A variable-width retry does not
- * advance the cursor. The last row width is a useful hint for range scans. */
-static bool fetch_row(uint64_t cursor, bool point, bool committed, int64_t id, size_t *hint,
-					  TupleTableSlot *slot)
+/* The key lookup stays a direct call, with no iterator or scan arena. */
+static bool fetch_point(bool committed, int64_t id, size_t *hint, TupleTableSlot *slot)
 {
 	size_t cap = *hint, n = 0;
 	int present;
@@ -136,12 +246,7 @@ static bool fetch_row(uint64_t cursor, bool point, bool committed, int64_t id, s
 	b = (bytea *)palloc(VARHDRSZ + cap);
 	for (;;)
 	{
-		char *err;
-		if (point)
-			err = t_point(id, committed, &present, &bucket, VARDATA(b), cap, &n);
-		else
-			err = t_next(cursor, &present, &id, &bucket, VARDATA(b), cap, &n);
-		t_check(err, ERRCODE_FDW_ERROR);
+		t_check(t_point(id, committed, &present, &bucket, VARDATA(b), cap, &n), ERRCODE_FDW_ERROR);
 		if (!present)
 		{
 			pfree(b);
@@ -160,7 +265,7 @@ static bool fetch_row(uint64_t cursor, bool point, bool committed, int64_t id, s
 	slot->tts_values[2] = PointerGetDatum(b);
 	memset(slot->tts_isnull, false, 3 * sizeof(bool));
 	ExecStoreVirtualTuple(slot);
-	/* Limit speculative capacity for the next row after an oversized one. */
+	/* Point rescans reuse observed size, without pinning an oversized hint. */
 	*hint = Min(n, 4096);
 	return true;
 }
@@ -168,7 +273,106 @@ static bool fetch_row(uint64_t cursor, bool point, bool committed, int64_t id, s
 bool t_point_row(int64_t id, TupleTableSlot *slot)
 {
 	size_t hint = 128;
-	return fetch_row(0, true, false, id, &hint, slot);
+	return fetch_point(false, id, &hint, slot);
+}
+
+/* All slots borrowing this arena were cleared before it needs resizing.
+ * Allocate fresh storage instead of repalloc copying dead result bytes. */
+static void size_arena(ForeignScanState *node, TreeScan *s, size_t capacity)
+{
+	TreeScanBatch *b = s->batch;
+	if (b->arena)
+		pfree(b->arena);
+	b->arena = MemoryContextAlloc(node->ss.ps.state->es_query_cxt, capacity);
+	b->capacity = capacity;
+	s->arena_bytes += capacity;
+}
+
+/*
+ * Refill only after the executor has consumed the previous virtual slot.
+ * PostgreSQL materializes a by-reference datum if an upper node needs it
+ * beyond that slot lifetime. Here it points to its final bytea representation
+ * in the arena, without an FDW-side second copy or per-row allocation.
+ */
+static bool fetch_batch(ForeignScanState *node, TreeScan *s, TupleTableSlot *slot)
+{
+	TreeScanBatch *b = s->batch;
+	FdwScanRow *row;
+	bytea *datum;
+
+	ExecClearTuple(slot);
+	if (!b)
+	{
+		MemoryContext ctx = node->ss.ps.state->es_query_cxt;
+		s->batch = b = MemoryContextAllocZero(ctx, sizeof(*b));
+		b->want = 1;
+		b->estimated_row = 132;
+		if (!s->omit_payload)
+			size_arena(node, s, TREE_SCAN_START);
+	}
+	if (b->next == b->count)
+	{
+		size_t need = 0;
+		size_t target =
+			Min((size_t)TREE_SCAN_BYTES, Max((size_t)TREE_SCAN_START, b->want * b->estimated_row));
+		if (b->eof)
+			return false;
+		/* A giant tuple temporarily gets its own sizing retry. Shrink back at
+		 * the next refill; the normal chunk is bounded regardless of width. */
+		if (!s->omit_payload && (b->capacity < target || b->capacity > TREE_SCAN_BYTES))
+			size_arena(node, s, target);
+		b->next = 0;
+		CHECK_FOR_INTERRUPTS();
+		s->batches++;
+		t_check(t_next_batch(s->cursor, !s->omit_payload, b->rows, b->want, b->arena, b->capacity,
+							 &b->count, &need),
+				ERRCODE_FDW_ERROR);
+		if (need > 0)
+		{
+			if (need > MaxAllocSize || need <= b->capacity || b->count != 0)
+				elog(ERROR, "invalid TreeDB scan batch sizing");
+			size_arena(node, s, need);
+			CHECK_FOR_INTERRUPTS();
+			s->batches++;
+			t_check(
+				t_next_batch(s->cursor, true, b->rows, 1, b->arena, b->capacity, &b->count, &need),
+				ERRCODE_FDW_ERROR);
+			if (need || b->count != 1)
+				elog(ERROR, "invalid TreeDB scan batch retry");
+		}
+		if (b->count == 0)
+		{
+			b->eof = true;
+			return false;
+		}
+		/* Estimate the next refill from bytes actually returned. A little
+		 * slack handles modest variation; retain the largest normal arena
+		 * on this scan so mixed widths do not create resize churn. */
+		if (!s->omit_payload && b->capacity <= TREE_SCAN_BYTES)
+		{
+			FdwScanRow *last = &b->rows[b->count - 1];
+			size_t bytes = last->off + INTALIGN(VARHDRSZ + last->len);
+			size_t avg = (bytes + b->count - 1) / b->count;
+			b->estimated_row = Min((size_t)TREE_SCAN_BYTES, avg + avg / 8);
+		}
+		s->prefetched += b->count;
+		b->want = b->want == 1 ? 8 : b->want == 8 ? 32 : TREE_SCAN_ROWS;
+	}
+	row = &b->rows[b->next++];
+	slot->tts_values[0] = Int64GetDatum(row->id);
+	slot->tts_values[1] = Int64GetDatum(row->bucket);
+	slot->tts_isnull[0] = slot->tts_isnull[1] = false;
+	slot->tts_isnull[2] = s->omit_payload;
+	if (s->omit_payload)
+		slot->tts_values[2] = (Datum)0;
+	else
+	{
+		datum = (bytea *)(b->arena + row->off);
+		SET_VARSIZE(datum, VARHDRSZ + row->len);
+		slot->tts_values[2] = PointerGetDatum(datum);
+	}
+	ExecStoreVirtualTuple(slot);
+	return true;
 }
 
 static void begin(ForeignScanState *node, int flags)
@@ -183,12 +387,16 @@ static void begin(ForeignScanState *node, int flags)
 	node->fdw_state = s;
 	s->attr = intVal(linitial(p->fdw_private));
 	s->strategies = lsecond(p->fdw_private);
+	s->id_strategies = list_nth(p->fdw_private, 4);
+	s->reverse = intVal(lthird(p->fdw_private)) != 0;
 	s->exprs = ExecInitExprList(p->fdw_exprs, &node->ss.ps);
 	/* A COW transaction disallows mutation with an open iterator. Freeze each
 	 * modifying statement's source rows in a PG work_mem/spill tuplestore.
 	 * This also prevents a secondary key change revisiting the same row. */
 	s->spool = node->ss.ps.state->es_plannedstmt->commandType != CMD_SELECT ||
 			   node->ss.ps.state->es_plannedstmt->hasModifyingCTE;
+	s->omit_payload =
+		!s->spool && !node->ss.ps.state->es_epq_active && intVal(lfourth(p->fdw_private));
 	if (!s->spool)
 	{
 		/* Pin the logical cut at declaration, not at the first row. The
@@ -201,82 +409,87 @@ static void begin(ForeignScanState *node, int flags)
 	}
 	s->payload_hint = 128;
 }
-static void start(ForeignScanState *node, TreeScan *s)
+static bool range_bounds(ForeignScanState *node, TreeScan *s, List *strategies, int offset,
+						 int64_t *lo, int64_t *hi)
 {
-	ListCell *c1, *c2;
-	int64_t lo = INT64_MIN, hi = INT64_MAX;
+	ListCell *lc;
 	bool empty = false;
-	s->started = true;
-	forboth(c1, s->exprs, c2, s->strategies)
+	foreach (lc, strategies)
 	{
-		ExprState *expr = lfirst(c1);
+		ExprState *expr = list_nth(s->exprs, offset++);
 		bool null;
 		Datum d = ExecEvalExprSwitchContext(expr, node->ss.ps.ps_ExprContext, &null);
 		Oid t = exprType((Node *)expr->expr);
 		int64_t x;
 		if (null)
-		{
-			empty = true;
-			break;
-		}
+			return false;
 		x = t == INT8OID ? DatumGetInt64(d) : t == INT4OID ? DatumGetInt32(d) : DatumGetInt16(d);
-		switch (lfirst_int(c2))
+		switch (lfirst_int(lc))
 		{
 		case BTLessStrategyNumber:
 			if (x == INT64_MIN)
 				empty = true;
 			else
-				hi = Min(hi, x - 1);
+				*hi = Min(*hi, x - 1);
 			break;
 		case BTLessEqualStrategyNumber:
-			hi = Min(hi, x);
+			*hi = Min(*hi, x);
 			break;
 		case BTEqualStrategyNumber:
-			lo = Max(lo, x);
-			hi = Min(hi, x);
+			*lo = Max(*lo, x);
+			*hi = Min(*hi, x);
 			break;
 		case BTGreaterEqualStrategyNumber:
-			lo = Max(lo, x);
+			*lo = Max(*lo, x);
 			break;
 		case BTGreaterStrategyNumber:
 			if (x == INT64_MAX)
 				empty = true;
 			else
-				lo = Max(lo, x + 1);
+				*lo = Max(*lo, x + 1);
 			break;
 		}
 	}
-	s->empty = empty || lo > hi;
+	return !empty && *lo <= *hi;
+}
+
+static void start(ForeignScanState *node, TreeScan *s)
+{
+	int64_t lo = INT64_MIN, hi = INT64_MAX;
+	int64_t idlo = INT64_MIN, idhi = INT64_MAX;
+	s->started = true;
+	s->empty = !range_bounds(node, s, s->strategies, 0, &lo, &hi);
+	s->composite = s->attr == 2 && !s->empty && lo == hi && s->id_strategies;
+	if (s->composite)
+		s->empty =
+			!range_bounds(node, s, s->id_strategies, list_length(s->strategies), &idlo, &idhi);
 	s->point = s->attr == 1 && lo == hi;
 	s->point_done = false;
 	s->point_id = lo;
 	if (s->empty || s->point)
 		return;
-	t_check(t_scan_open(s->attr == 2 ? 2 : 1, false, s->committed, lo, hi, &s->cursor), ERRCODE_FDW_ERROR);
+	t_check(t_scan_open(s->attr == 2 ? 2 : 1, s->reverse, s->committed, lo, hi, s->composite, idlo,
+						idhi, &s->cursor),
+			ERRCODE_FDW_ERROR);
 	if (s->spool)
 	{
 		MemoryContext old = MemoryContextSwitchTo(node->ss.ps.state->es_query_cxt);
 		if (!s->minimal)
 		{
-			s->minimal = ExecInitExtraTupleSlot(
-				node->ss.ps.state, node->ss.ss_ScanTupleSlot->tts_tupleDescriptor,
-				&TTSOpsMinimalTuple);
-			s->rowctx = AllocSetContextCreate(node->ss.ps.state->es_query_cxt, "TreeDB scan row",
-											  ALLOCSET_SMALL_SIZES);
+			s->minimal = ExecInitExtraTupleSlot(node->ss.ps.state,
+												node->ss.ss_ScanTupleSlot->tts_tupleDescriptor,
+												&TTSOpsMinimalTuple);
 		}
 		s->rows = tuplestore_begin_heap(false, false, work_mem);
 		for (;;)
 		{
 			bool present;
-			MemoryContextSwitchTo(s->rowctx);
-			present = fetch_row(s->cursor, false, s->committed, 0, &s->payload_hint, node->ss.ss_ScanTupleSlot);
-			MemoryContextSwitchTo(node->ss.ps.state->es_query_cxt);
+			present = fetch_batch(node, s, node->ss.ss_ScanTupleSlot);
 			if (!present)
 				break;
 			s->visited++;
 			tuplestore_puttupleslot(s->rows, node->ss.ss_ScanTupleSlot);
 			ExecClearTuple(node->ss.ss_ScanTupleSlot);
-			MemoryContextReset(s->rowctx);
 			CHECK_FOR_INTERRUPTS();
 		}
 		MemoryContextSwitchTo(old);
@@ -296,7 +509,7 @@ static TupleTableSlot *next(ForeignScanState *node)
 	else if (s->point)
 	{
 		s->point_done = true;
-		if (fetch_row(0, true, s->committed, s->point_id, &s->payload_hint, out))
+		if (fetch_point(s->committed, s->point_id, &s->payload_hint, out))
 			s->visited++;
 	}
 	else if (s->rows)
@@ -305,7 +518,7 @@ static TupleTableSlot *next(ForeignScanState *node)
 		if (tuplestore_gettupleslot(s->rows, true, false, s->minimal))
 			ExecCopySlot(out, s->minimal);
 	}
-	else if (fetch_row(s->cursor, false, s->committed, 0, &s->payload_hint, out))
+	else if (fetch_batch(node, s, out))
 		s->visited++;
 	return out;
 }
@@ -321,6 +534,12 @@ static void reset_scan(ForeignScanState *node)
 	s->cursor = 0;
 	s->rows = NULL;
 	s->started = false;
+	if (s->batch)
+	{
+		s->batch->next = s->batch->count = 0;
+		s->batch->want = 1;
+		s->batch->eof = false;
+	}
 }
 static void end_scan(ForeignScanState *node)
 {
@@ -335,14 +554,29 @@ static void explain(ForeignScanState *node, ExplainState *es)
 	int a = intVal(linitial(p->fdw_private));
 	List *rules = lsecond(p->fdw_private);
 	if (es->analyze && node->fdw_state)
-		ExplainPropertyUInteger("TreeDB rows fetched", NULL, ((TreeScan *)node->fdw_state)->visited,
-								es);
+	{
+		TreeScan *s = node->fdw_state;
+		ExplainPropertyUInteger("TreeDB rows fetched", NULL, s->visited, es);
+		if (s->composite && s->batches)
+			ExplainPropertyText("TreeDB secondary id bounds", "applied", es);
+		if (s->batches)
+		{
+			ExplainPropertyUInteger("TreeDB native batch calls", NULL, s->batches, es);
+			ExplainPropertyUInteger("TreeDB native rows packed", NULL, s->prefetched, es);
+			if (s->omit_payload)
+				ExplainPropertyText("TreeDB payload", "not requested", es);
+			ExplainPropertyUInteger("TreeDB native arena bytes requested", NULL, s->arena_bytes,
+									es);
+		}
+	}
+	if (intVal(lthird(p->fdw_private)))
+		ExplainPropertyText("TreeDB scan direction", "backward", es);
 	ExplainPropertyText("TreeDB access",
 						a == 2 ? "secondary (bucket,id) B+tree range + primary fetch"
 						: a == 1 && list_member_int(rules, BTEqualStrategyNumber)
 							? "primary key lookup"
-						: a == 1 ? "primary B+tree range"
-								 : "full primary B+tree scan",
+						: a == 1 && rules ? "primary B+tree range"
+										  : "full primary B+tree scan",
 						es);
 }
 void t_register_scans(FdwRoutine *r)

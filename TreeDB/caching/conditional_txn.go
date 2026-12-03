@@ -352,6 +352,61 @@ func (tx *ConditionalTxn) Has(key []byte) (bool, error) {
 	return true, nil
 }
 
+// SetIfAbsent stages a put only if key is absent from the transaction's view.
+// A committed duplicate remains a read dependency even if the caller goes on
+// to write a different key. Success needs no separate copy of the key in the
+// COW read set: validateCOWJournal checks the staged put against exactly the
+// same logical sequence and point history.
+func (tx *ConditionalTxn) SetIfAbsent(key, value []byte) (bool, error) {
+	if err := tx.ensureMutation(); err != nil {
+		return false, err
+	}
+	if tx.cow == nil {
+		found, err := tx.Has(key)
+		if err != nil || found {
+			return false, err
+		}
+		err = tx.Set(key, value)
+		return err == nil, err
+	}
+
+	key = normalizeRawKVPointKey(key)
+	if entry := tx.cowStagedPoint(key); entry != nil {
+		if entry.Type == batch.OpPut {
+			return false, nil
+		}
+	} else {
+		// Uses the same pinned opening cut as ordinary conditional point reads.
+		// The miss path does not allocate or stage a read precondition.
+		_, revision, err := tx.getCommittedVersionedAppend(key, nil)
+		if err == nil {
+			return false, tx.recordRead(key, revision, true)
+		}
+		if !errors.Is(err, tree.ErrKeyNotFound) {
+			return false, err
+		}
+	}
+	err := tx.Set(key, value)
+	return err == nil, err
+}
+
+// A COW conditional transaction only stages raw point entries; its
+// DeleteRange expands to point tombstones before staging.
+func (tx *ConditionalTxn) cowStagedPoint(key []byte) *batch.Entry {
+	if tx.cow.writeIndex != nil {
+		if i, ok := tx.cow.writeIndex[conditionalBytesString(key)]; ok {
+			return &tx.batch.entries[i]
+		}
+		return nil
+	}
+	for i := len(tx.batch.entries) - 1; i >= 0; i-- {
+		if bytesEqual(tx.batch.entries[i].Key, key) {
+			return &tx.batch.entries[i]
+		}
+	}
+	return nil
+}
+
 // Set stages a conditional put in the cached TreeDB batch.
 func (tx *ConditionalTxn) Set(key, value []byte) error {
 	if err := tx.ensureMutation(); err != nil {

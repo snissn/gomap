@@ -315,6 +315,29 @@ func (tx *ConditionalTxn) Has(key []byte) (bool, error) {
 	return false, ErrConditionalTxnClosed
 }
 
+// SetIfAbsent stages a put only if key is absent from the transaction's
+// view. A true result stages an owned copy; false with no error means the key
+// already exists and no put was staged. The observation participates in the
+// usual transaction conflict checks. As with Set, nothing is published until
+// Commit or CommitSync.
+func (tx *ConditionalTxn) SetIfAbsent(key, value []byte) (bool, error) {
+	if tx == nil {
+		return false, ErrConditionalTxnClosed
+	}
+	if tx.cachedActive {
+		return tx.cached.SetIfAbsent(key, value)
+	}
+	if tx.backend != nil {
+		found, err := tx.backend.Has(key)
+		if err != nil || found {
+			return false, err
+		}
+		err = tx.backend.Set(key, value)
+		return err == nil, err
+	}
+	return false, ErrConditionalTxnClosed
+}
+
 // Set stages a conditional put in the native TreeDB batch.
 func (tx *ConditionalTxn) Set(key, value []byte) error {
 	if tx == nil {

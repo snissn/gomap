@@ -30,11 +30,13 @@ const (
 type reader interface {
 	GetAppend(k, dst []byte) ([]byte, error)
 	Iterator(start, end []byte) (td.Iterator, error)
+	ReverseIterator(start, end []byte) (td.Iterator, error)
 }
 type scan struct {
-	it   td.Iterator
-	src  reader
-	kind int
+	it      td.Iterator
+	src     reader
+	kind    int
+	failure error // report a prefetch failure when the executor asks for that row
 }
 
 var headScratch [inlineValue]byte
@@ -212,13 +214,17 @@ func fdw_mutate(op C.int, id, bucket C.int64_t, p unsafe.Pointer, n C.int, dup *
 		return errstr(errors.New("no active TreeDB transaction"))
 	}
 	*dup = 0
+	if op == 1 {
+		lastWriteRead.valid = false
+		return errstr(insertRow(int64(id), int64(bucket), p, int(n), dup))
+	}
 	if op != 3 && (n < 0 || int(n) > maxPayload) {
 		return errstr(fmt.Errorf("TreeDB FDW payload exceeds %d bytes", maxPayload))
 	}
 	k := primaryKey(int64(id))
 	var prior rowShape
 	var e error
-	known := op != 1 && lastWriteRead.valid && lastWriteRead.id == int64(id)
+	known := lastWriteRead.valid && lastWriteRead.id == int64(id)
 	lastWriteRead.valid = false // every staged mutation may invalidate prior metadata
 	if known {
 		prior = rowShape{bucket: lastWriteRead.bucket, n: lastWriteRead.size}
@@ -226,20 +232,14 @@ func fdw_mutate(op C.int, id, bucket C.int64_t, p unsafe.Pointer, n C.int, dup *
 		var old []byte
 		old, e = tx.GetAppend(k, headScratch[:0])
 		if errors.Is(e, td.ErrKeyNotFound) {
-			if op != 1 {
-				return errstr(errors.New("TreeDB row not found for mutation"))
-			}
-		} else if e != nil {
+			return errstr(errors.New("TreeDB row not found for mutation"))
+		}
+		if e != nil {
 			return errstr(e)
-		} else {
-			if op == 1 {
-				*dup = 1
-				return errstr(errors.New("duplicate TreeDB id"))
-			}
-			prior, e = parseRow(old)
-			if e != nil {
-				return errstr(e)
-			}
+		}
+		prior, e = parseRow(old)
+		if e != nil {
+			return errstr(e)
 		}
 	}
 	if op == 3 || (op == 2 && prior.bucket != int64(bucket)) {
@@ -256,7 +256,7 @@ func fdw_mutate(op C.int, id, bucket C.int64_t, p unsafe.Pointer, n C.int, dup *
 	if e = writeDataBuffered(tx, k, int64(id), int64(bucket), unsafe.Slice((*byte)(p), int(n)), prior.n, writeScratch[:]); e != nil {
 		return errstr(e)
 	}
-	if op == 1 || prior.bucket != int64(bucket) {
+	if prior.bucket != int64(bucket) {
 		e = tx.Set(key(secondary, int64(bucket), int64(id)), []byte{1})
 	}
 	return errstr(e)
@@ -279,18 +279,36 @@ func fdw_scan_close(i C.uint64_t) { stop(uint64(i)) }
 // inclusive bounds supplied by PostgreSQL after intersecting matching predicates
 //
 //export fdw_scan_open
-func fdw_scan_open(kind, empty, committed C.int, lo, hi C.int64_t, out *C.uint64_t) *C.char {
+func fdw_scan_open(kind, reverse, committed C.int, lo, hi C.int64_t, secondaryID C.int, idLo, idHi C.int64_t, out *C.uint64_t) *C.char {
 	if db == nil {
 		return errstr(errors.New("no active TreeDB store"))
 	}
 	src := activeReader(committed != 0)
 	s := &scan{kind: int(kind), src: src}
-	if empty == 0 && lo <= hi {
+	if lo <= hi {
 		end := []byte{byte(kind) + 1}
 		if hi < math.MaxInt64 {
 			end = key(byte(kind), int64(hi)+1)
 		}
-		it, e := src.Iterator(key(byte(kind), int64(lo)), end)
+		start := key(byte(kind), int64(lo))
+		if secondaryID != 0 {
+			if kind != secondary || lo != hi || idLo > idHi {
+				return errstr(errors.New("invalid TreeDB composite secondary bounds"))
+			}
+			// Restrict the lexicographic interval only for one known bucket.
+			// INT64_MAX uses the next bucket (or namespace) as exclusive end.
+			start = key(secondary, int64(lo), int64(idLo))
+			if idHi < math.MaxInt64 {
+				end = key(secondary, int64(lo), int64(idHi)+1)
+			}
+		}
+		var it td.Iterator
+		var e error
+		if reverse != 0 {
+			it, e = src.ReverseIterator(start, end)
+		} else {
+			it, e = src.Iterator(start, end)
+		}
 		if e != nil {
 			return errstr(e)
 		}
@@ -360,59 +378,6 @@ func fdw_point(want C.int64_t, committed C.int, present *C.int, bucket *C.int64_
 	if committed == 0 && tx != nil && *n <= cap {
 		lastWriteRead.valid = true
 		lastWriteRead.id, lastWriteRead.bucket, lastWriteRead.size = int64(want), r.bucket, r.n
-	}
-	return nil
-}
-
-//export fdw_next
-func fdw_next(i C.uint64_t, present *C.int, id, bucket *C.int64_t, p unsafe.Pointer, cap C.size_t, n *C.size_t) *C.char {
-	*present = 0
-	s := scans[uint64(i)]
-	if s == nil {
-		return errstr(errors.New("no active TreeDB cursor"))
-	}
-	if s.it == nil {
-		return nil
-	}
-	if !s.it.Valid() {
-		return errstr(s.it.Error())
-	}
-	k := s.it.Key()
-	var v []byte
-	var rid, expectedBucket int64
-	if s.kind == secondary {
-		if len(k) != 17 || k[0] != secondary {
-			return errstr(errors.New("invalid secondary index key"))
-		}
-		rid = num(k[9:])
-		expectedBucket = num(k[1:])
-		var e error
-		v, e = s.src.GetAppend(primaryKey(rid), headScratch[:0])
-		if e != nil {
-			return errstr(fmt.Errorf("secondary key without primary: %w", e))
-		}
-	} else {
-		if len(k) != 9 || k[0] != primary {
-			return errstr(errors.New("invalid primary key"))
-		}
-		rid = num(k[1:])
-		v = s.it.Value()
-	}
-	r, e := parseRow(v)
-	if e != nil {
-		return errstr(e)
-	}
-	if s.kind == secondary && r.bucket != expectedBucket {
-		return errstr(errors.New("secondary entry does not match row"))
-	}
-	if e = copyOut(s.src, rid, r, p, cap, n); e != nil {
-		return errstr(e)
-	}
-	*id = C.int64_t(rid)
-	*bucket = C.int64_t(r.bucket)
-	*present = 1
-	if *n <= cap {
-		s.it.Next()
 	}
 	return nil
 }
