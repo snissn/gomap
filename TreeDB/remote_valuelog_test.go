@@ -72,8 +72,11 @@ func TestReadOnlyOpenWithRemoteValueLogAndLeafLogSegments(t *testing.T) {
 	// value_vlog/*.log bytes exclusively in-memory as RemoteValueLogSegments.
 	dstDir := t.TempDir()
 	remotePaths := make(map[string]struct{})
-	var remoteSegs []RemoteValueLogSegment
-	var readers []*countingRemoteReader
+	type capturedSeg struct {
+		path string
+		raw  []byte
+	}
+	var captured []capturedSeg
 	var sawLeafSeg, sawValSeg bool
 
 	err = filepath.WalkDir(srcDir, func(path string, entry os.DirEntry, walkErr error) error {
@@ -104,14 +107,7 @@ func TestReadOnlyOpenWithRemoteValueLogAndLeafLogSegments(t *testing.T) {
 		}
 		if (strings.HasPrefix(relSlash, "leaf_vlog/") || strings.HasPrefix(relSlash, "value_vlog/")) && strings.HasSuffix(base, ".log") {
 			if _, ok := ParseValueLogSegmentFileID(relSlash); ok {
-				cr := &countingRemoteReader{data: bytes.NewReader(raw)}
-				readers = append(readers, cr)
-				remoteSegs = append(remoteSegs, RemoteValueLogSegment{
-					Path:   relSlash,
-					Size:   int64(len(raw)),
-					Reader: cr,
-					Closer: cr,
-				})
+				captured = append(captured, capturedSeg{path: relSlash, raw: raw})
 				remotePaths[relSlash] = struct{}{}
 				if strings.HasPrefix(relSlash, "leaf_vlog/") {
 					sawLeafSeg = true
@@ -130,6 +126,22 @@ func TestReadOnlyOpenWithRemoteValueLogAndLeafLogSegments(t *testing.T) {
 		t.Fatalf("expected both leaf_vlog and value_vlog remote segments, got sawLeaf=%v sawVal=%v", sawLeafSeg, sawValSeg)
 	}
 
+	makeRemoteSegs := func() ([]RemoteValueLogSegment, []*countingRemoteReader) {
+		segs := make([]RemoteValueLogSegment, 0, len(captured))
+		rds := make([]*countingRemoteReader, 0, len(captured))
+		for _, c := range captured {
+			cr := &countingRemoteReader{data: bytes.NewReader(c.raw)}
+			rds = append(rds, cr)
+			segs = append(segs, RemoteValueLogSegment{
+				Path:   c.path,
+				Size:   int64(len(c.raw)),
+				Reader: cr,
+				Closer: cr,
+			})
+		}
+		return segs, rds
+	}
+
 	// Verify ZERO .log files exist in dstDir.
 	_ = filepath.WalkDir(dstDir, func(path string, entry os.DirEntry, walkErr error) error {
 		if walkErr == nil && !entry.IsDir() && strings.HasSuffix(entry.Name(), ".log") {
@@ -143,15 +155,16 @@ func TestReadOnlyOpenWithRemoteValueLogAndLeafLogSegments(t *testing.T) {
 	}
 
 	// 1. RW open with RemoteSegments must fail closed.
+	rwSegs, _ := makeRemoteSegs()
 	rwOpts := OptionsFor(ProfileDurable, dstDir)
 	rwOpts.ReadOnly = false
-	rwOpts.ValueLog.RemoteSegments = remoteSegs
+	rwOpts.ValueLog.RemoteSegments = rwSegs
 	if _, err := Open(rwOpts); err == nil {
 		t.Fatal("expected RW Open with RemoteSegments to fail")
 	}
 
 	// 2. Truncated remote segment size must fail closed.
-	badSegs := append([]RemoteValueLogSegment(nil), remoteSegs...)
+	badSegs, _ := makeRemoteSegs()
 	badSegs[0].Size = 1
 	badOpts := OptionsFor(ProfileDurable, dstDir)
 	badOpts.ReadOnly = true
@@ -161,7 +174,8 @@ func TestReadOnlyOpenWithRemoteValueLogAndLeafLogSegments(t *testing.T) {
 		t.Fatal("expected RO Open with truncated RemoteSegment size to fail")
 	}
 
-	// 3. RO open with full RemoteSegments succeeds with zero .log files on disk.
+	// 3. RO open with fresh RemoteSegments succeeds with zero .log files on disk.
+	remoteSegs, readers := makeRemoteSegs()
 	roOpts := OptionsFor(ProfileDurable, dstDir)
 	roOpts.ReadOnly = true
 	roOpts.ValueLog.RemoteSegments = remoteSegs
@@ -206,6 +220,11 @@ func TestReadOnlyOpenWithRemoteValueLogAndLeafLogSegments(t *testing.T) {
 		t.Fatalf("Iterator saw %d keys, want %d", seen, numKeys)
 	}
 
+	for i, cr := range readers {
+		if cr.closed.Load() {
+			t.Fatalf("remote segment reader %d was closed prematurely before DB.Close()", i)
+		}
+	}
 	if err := ro.Close(); err != nil {
 		t.Fatalf("Close RO: %v", err)
 	}

@@ -17,7 +17,11 @@ type remoteSegmentSource struct {
 }
 
 func (s *remoteSegmentSource) ReadAt(p []byte, off int64) (int, error) {
-	return s.reader.ReadAt(p, off)
+	n, err := s.reader.ReadAt(p, off)
+	if err == io.EOF && n == len(p) {
+		return n, nil
+	}
+	return n, err
 }
 
 func (s *remoteSegmentSource) Name() string {
@@ -60,7 +64,7 @@ func (f *File) readAt(p []byte, off int64) (int, error) {
 		return 0, errors.New("valuelog: nil file")
 	}
 	if f.remote != nil && f.remote.reader != nil {
-		return f.remote.reader.ReadAt(p, off)
+		return f.remote.ReadAt(p, off)
 	}
 	if f.File == nil {
 		return 0, errors.New("valuelog: nil file")

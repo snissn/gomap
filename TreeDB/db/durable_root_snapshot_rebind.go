@@ -300,7 +300,7 @@ func rebindSnapshotManifestEntryV1(dir, sideRoot string, entry *rootpublication.
 	if entry == nil {
 		return rootpublication.ErrDependencyManifestFormat
 	}
-	if len(remotePaths) > 0 && (entry.Kind == rootpublication.ResourceValueLog || entry.Kind == rootpublication.ResourceOuterLeafLog) {
+	if len(remotePaths) > 0 && (entry.Kind == rootpublication.ResourceValueLog || entry.Kind == rootpublication.ResourceOuterLeafLog || entry.Kind == rootpublication.ResourceOuterLeafPack) {
 		if _, ok := remotePaths[entry.DiagnosticPath]; ok {
 			return nil
 		}

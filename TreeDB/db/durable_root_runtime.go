@@ -3312,6 +3312,33 @@ func (db *DB) validateDurableDependencyEntriesWithMetadataV1(entries []rootpubli
 		case rootpublication.ResourceOuterLeafLog:
 			reachability = rootpublication.ReachabilityOuterLeafRawPointer
 			logicalLane = "db/outer-leaf-raw"
+		case rootpublication.ResourceOuterLeafPack:
+			if db.readOnly {
+				fileID64, err := strconv.ParseUint(entry.ResourceID, 10, 32)
+				if err != nil || fileID64 == 0 || entry.Generation != fileID64 {
+					return nil, fmt.Errorf("%w: invalid %s resource identity %q/%d", rootpublication.ErrUnresolvedResource, entry.Kind, entry.ResourceID, entry.Generation)
+				}
+				fileID := uint32(fileID64)
+				lane, _ := valuelog.DecodeFileID(fileID)
+				if lane != valuelog.ReservedLeafLogLaneID {
+					return nil, fmt.Errorf("%w: file %d namespace does not match durable kind %q", rootpublication.ErrResourceConflict, fileID, entry.Kind)
+				}
+				file := set.Files[fileID]
+				if file != nil && file.IsRemote() && !file.IsZombie.Load() {
+					diagnosticPath, err := durableDiagnosticPathV1(db.dir, file.Path)
+					if err != nil || diagnosticPath != entry.DiagnosticPath {
+						return nil, fmt.Errorf("%w: %s file %d path differs from manifest", rootpublication.ErrResourceConflict, entry.Kind, fileID)
+					}
+					if uint64(file.RemoteSize()) < entry.Frontier.Bytes {
+						return nil, fmt.Errorf("%w: remote %s file %d size %d < required frontier %d", rootpublication.ErrResourceConflict, entry.Kind, fileID, file.RemoteSize(), entry.Frontier.Bytes)
+					}
+					continue
+				}
+			}
+			if err := db.validateGenericDurableDependencyEntryWithMetadataV1(builder, entry, physicalOnly, metadata); err != nil {
+				return nil, fmt.Errorf("dependency kind=%q path=%q generic admission: %w", entry.Kind, entry.DiagnosticPath, err)
+			}
+			continue
 		default:
 			if err := db.validateGenericDurableDependencyEntryWithMetadataV1(builder, entry, physicalOnly, metadata); err != nil {
 				return nil, fmt.Errorf("dependency kind=%q path=%q generic admission: %w", entry.Kind, entry.DiagnosticPath, err)

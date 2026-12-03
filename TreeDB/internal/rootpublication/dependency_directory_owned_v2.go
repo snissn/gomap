@@ -82,7 +82,7 @@ func buildOwnedDependencyDirectoryV2(directory *DependencyDirectoryV2, prepare f
 			return ErrDependencyManifestFormat
 		}
 		backing, err := prepare(key, physical)
-		if errors.Is(err, ErrRemoteResourceAdmitted) && (physical.Kind == ResourceValueLog || physical.Kind == ResourceOuterLeafLog) {
+		if errors.Is(err, ErrRemoteResourceAdmitted) && (physical.Kind == ResourceValueLog || physical.Kind == ResourceOuterLeafLog || physical.Kind == ResourceOuterLeafPack) {
 			return nil
 		}
 		if backing != nil {

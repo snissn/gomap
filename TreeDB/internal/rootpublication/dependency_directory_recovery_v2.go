@@ -40,7 +40,7 @@ func RecoverDependencyDirectoryV2(directory *DependencyDirectoryV2, admit func(D
 				return err
 			}
 			admitted, err := admit(physical)
-			if errors.Is(err, ErrRemoteResourceAdmitted) && (physical.Kind == ResourceValueLog || physical.Kind == ResourceOuterLeafLog) {
+			if errors.Is(err, ErrRemoteResourceAdmitted) && (physical.Kind == ResourceValueLog || physical.Kind == ResourceOuterLeafLog || physical.Kind == ResourceOuterLeafPack) {
 				if admitted != nil {
 					admitted.Release()
 				}

@@ -223,7 +223,7 @@ func (db *DB) recoverDependencyDirectoryResourcesV2(directory *rootpublication.D
 		if err != nil {
 			return res, err
 		}
-		if db.readOnly && (entry.Kind == rootpublication.ResourceValueLog || entry.Kind == rootpublication.ResourceOuterLeafLog) && entry.Generation > 0 && entry.Generation <= uint64(^uint32(0)) && db.valueLogManager != nil && db.valueLogManager.HasRemoteSegment(uint32(entry.Generation)) {
+		if db.readOnly && (entry.Kind == rootpublication.ResourceValueLog || entry.Kind == rootpublication.ResourceOuterLeafLog || entry.Kind == rootpublication.ResourceOuterLeafPack) && entry.Generation > 0 && entry.Generation <= uint64(^uint32(0)) && db.valueLogManager != nil && db.valueLogManager.HasRemoteSegment(uint32(entry.Generation)) {
 			if res != nil {
 				res.Release()
 			}
