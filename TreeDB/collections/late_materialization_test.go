@@ -912,3 +912,46 @@ func TestLateMaterializationRoute1RejectsCompoundAndHeterogeneousBSONV2(t *testi
 		}
 	})
 }
+
+func TestQueryRowsWithIndexesOrderedPreservesArrayResidualFilter(t *testing.T) {
+	ctx := context.Background()
+	indexes := []IndexDefinition{
+		{Name: "idx_score", Field: "score", ValueType: IndexValueInt64},
+	}
+	_, col, cleanup := openTestTemplateV1Collection(t, t.TempDir(), treedb.ProfileCommandWALRelaxed, indexes)
+	defer func() { _ = cleanup() }()
+
+	enc := &TemplateV1Encoder{}
+	d1, _ := enc.EncodeDocumentJSON([]byte(`{"_id":"d1","score":1,"tags":["yes","other"]}`))
+	d2, _ := enc.EncodeDocumentJSON([]byte(`{"_id":"d2","score":5,"tags":["no"]}`))
+	d3, _ := enc.EncodeDocumentJSON([]byte(`{"_id":"d3","score":3,"tags":["yes"]}`))
+	if _, err := col.InsertBatchWithTemplateV1Encoder(
+		[][]byte{[]byte("d1"), []byte("d2"), []byte("d3")},
+		[][]byte{d1, d2, d3}, enc,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := col.QueryRowsWithIndexes(ctx, IndexedRowQueryRequest{
+		Predicates: []IndexedScalarPredicate{
+			{IndexName: "idx_score", Op: IndexedPredicateRange, Lower: IndexRangeBound{Value: int64(0), Inclusive: true}, Upper: IndexRangeBound{Unbounded: true}},
+		},
+		ResidualFilter: &IndexPartialFilter{
+			Conditions: []IndexPartialCondition{
+				{Field: "tags", Op: IndexPartialOpEq, Value: "yes"},
+			},
+		},
+		ProjectFields: []string{"score"},
+		OrderBy:       []SortSpec{{Field: "score", Desc: true, NullsLast: true}},
+		Limit:         2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Rows) != 2 || string(res.Rows[0].ID) != "d3" || string(res.Rows[1].ID) != "d1" {
+		t.Fatalf("got %v, want [d3, d1]", res.Rows)
+	}
+	if len(res.Rows[0].Values) != 1 || res.Rows[0].Values[0].Int64 != 3 {
+		t.Fatalf("unexpected projected values: %+v", res.Rows[0].Values)
+	}
+}

@@ -297,7 +297,10 @@ func (c *Collection) QueryRowsWithIndexes(ctx context.Context, req IndexedRowQue
 		return IndexedRowQueryResult{}, errors.New("collections: QueryRowsWithIndexes limit cannot be negative")
 	}
 	if len(req.OrderBy) > 0 || req.Offset > 0 {
-		return c.queryRowsWithIndexesLateMaterialized(ctx, req)
+		if req.ResidualFilter == nil {
+			return c.queryRowsWithIndexesLateMaterialized(ctx, req)
+		}
+		return c.queryRowsWithIndexesResidualOrdered(ctx, req)
 	}
 	combinator := req.Combinator
 	if combinator == "" {
@@ -916,4 +919,79 @@ func (c *Collection) queryRowsWithIndexesLateMaterialized(ctx context.Context, r
 		}
 	}
 	return out, nil
+}
+
+func (c *Collection) queryRowsWithIndexesResidualOrdered(ctx context.Context, req IndexedRowQueryRequest) (IndexedRowQueryResult, error) {
+	for _, spec := range req.OrderBy {
+		if spec.Field == "" {
+			return IndexedRowQueryResult{}, errors.New("collections: OrderBy field cannot be empty")
+		}
+	}
+	baseProjCount := len(req.ProjectFields)
+	projFields := make([]string, 0, baseProjCount+len(req.OrderBy))
+	fieldToSlot := make(map[string]int, baseProjCount+len(req.OrderBy))
+	for _, f := range req.ProjectFields {
+		if _, ok := fieldToSlot[f]; !ok {
+			fieldToSlot[f] = len(projFields)
+		}
+		projFields = append(projFields, f)
+	}
+	orderSlots := make([]int, len(req.OrderBy))
+	for i, spec := range req.OrderBy {
+		if slot, ok := fieldToSlot[spec.Field]; ok {
+			orderSlots[i] = slot
+		} else {
+			orderSlots[i] = len(projFields)
+			fieldToSlot[spec.Field] = len(projFields)
+			projFields = append(projFields, spec.Field)
+		}
+	}
+	inner := req
+	inner.OrderBy = nil
+	inner.Offset = 0
+	inner.Limit = 0
+	inner.ProjectFields = projFields
+	res, err := c.QueryRowsWithIndexes(ctx, inner)
+	if err != nil {
+		return IndexedRowQueryResult{}, err
+	}
+	if len(req.OrderBy) > 0 && len(res.Rows) > 1 {
+		keys := make([][]ProjectedScalar, len(res.Rows))
+		for i, row := range res.Rows {
+			k := make([]ProjectedScalar, len(orderSlots))
+			for j, slot := range orderSlots {
+				if slot < len(row.Values) {
+					k[j] = row.Values[slot]
+				}
+			}
+			keys[i] = k
+		}
+		order := make([]int, len(res.Rows))
+		for i := range order {
+			order[i] = i
+		}
+		sort.Slice(order, func(i, j int) bool {
+			ai, aj := order[i], order[j]
+			return compareTopKKeysAndID(keys[ai], res.Rows[ai].ID, keys[aj], res.Rows[aj].ID, req.OrderBy) < 0
+		})
+		sorted := make([]IndexedRowResult, len(res.Rows))
+		for i, idx := range order {
+			sorted[i] = res.Rows[idx]
+		}
+		res.Rows = sorted
+	}
+	if req.Offset >= len(res.Rows) {
+		res.Rows = nil
+	} else {
+		res.Rows = res.Rows[req.Offset:]
+		if req.Limit > 0 && len(res.Rows) > req.Limit {
+			res.Rows = res.Rows[:req.Limit]
+		}
+	}
+	for i := range res.Rows {
+		if len(res.Rows[i].Values) > baseProjCount {
+			res.Rows[i].Values = res.Rows[i].Values[:baseProjCount]
+		}
+	}
+	return res, nil
 }
