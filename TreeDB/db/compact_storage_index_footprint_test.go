@@ -1148,8 +1148,10 @@ func TestStableResourceDependencyObservationMapsStagedOuterLeafManifestPath(t *t
 	if err := os.Link(tempPath, publishedPath); err != nil {
 		t.Fatalf("Link: %v", err)
 	}
-	if err := os.Remove(tempPath); err != nil {
-		t.Fatalf("Remove temp: %v", err)
+	if runtime.GOOS != "windows" {
+		if err := os.Remove(tempPath); err != nil {
+			t.Fatalf("Remove temp: %v", err)
+		}
 	}
 
 	token, err := rootpublication.NewStableResourceToken(rootpublication.StableResourceSpec{
