@@ -1,4 +1,5 @@
 #include "postgres.h"
+#include "commands/explain.h"
 #include "access/xact.h"
 #include "catalog/pg_class_d.h"
 #include "catalog/pg_type_d.h"
@@ -91,7 +92,10 @@ static void begin(ModifyTableState *mt, ResultRelInfo *r, List *priv, int i,
         outerPlanState(mt)->plan->targetlist, "treedb_row_id");
     if (!AttributeNumberIsValid(ms->id_attr))
       elog(ERROR, "TreeDB row identity is missing");
+    /* BeginForeignModify runs before ExecInitModifyTable populates
+     * ri_projectReturning, so check ModifyTable->returningLists directly. */
     ms->batch_writes =
+        (((ModifyTable *)mt->ps.plan)->returningLists == NIL) &&
         (r->ri_projectReturning == NULL) &&
         (r->ri_RelationDesc->trigdesc == NULL ||
          r->ri_RelationDesc->trigdesc->numtriggers == 0);
@@ -185,8 +189,22 @@ static TupleTableSlot **batch_insert(EState *e, ResultRelInfo *r,
   return s;
 }
 
+static void explain_modify(ModifyTableState *mt, ResultRelInfo *r, List *priv,
+                           int subplan_index, ExplainState *es) {
+  if (mt->operation == CMD_UPDATE || mt->operation == CMD_DELETE) {
+    bool batched =
+        (((ModifyTable *)mt->ps.plan)->returningLists == NIL) &&
+        (r->ri_projectReturning == NULL) &&
+        (r->ri_RelationDesc->trigdesc == NULL ||
+         r->ri_RelationDesc->trigdesc->numtriggers == 0);
+    ExplainPropertyText("TreeDB write mode",
+                        batched ? "batched" : "unbuffered", es);
+  }
+}
+
 void t_register_writes(FdwRoutine *r) {
   r->AddForeignUpdateTargets = targets;
+  r->ExplainForeignModify = explain_modify;
   r->PlanForeignModify = plan;
   r->BeginForeignModify = begin;
   r->BeginForeignInsert = begin_insert;

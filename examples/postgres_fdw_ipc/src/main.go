@@ -1046,7 +1046,9 @@ func defaultOwnerOptions(dir string) td.Options {
 	o := td.OptionsFor(td.ProfileCommandWALDurable, dir)
 	o.MemtableMode = "cow_btree"
 	o.COWMemtableLimits = td.StandaloneCOWMemtableLimits()
-	o.LeafPageReadCacheEntries = 32768
+	// Outer leaves stay in the mmapped index.db pager (IndexOuterLeavesInValueLog=false),
+	// so disable the leaf_vlog outer-leaf read cache rather than allocating unused slots.
+	o.LeafPageReadCacheEntries = -1
 	o.IndexOuterLeavesInValueLog = false
 	o.ValueLog.PointerThreshold = defaultPointerThreshold
 	o.ValueLog.Compression = td.ValueLogCompressionOff

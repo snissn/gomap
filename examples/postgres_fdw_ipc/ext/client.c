@@ -175,7 +175,9 @@ static void drop(void) {
 static bool grow(unsigned char **b, size_t *cap, size_t n) {
   if (n <= *cap)
     return true;
-  size_t sz = Max(n, 256);
+  size_t sz = *cap ? *cap : 256;
+  while (sz < n)
+    sz = sz > (SIZE_MAX / 2) ? n : sz * 2;
   void *q = realloc(*b, sz);
   if (!q)
     return false;
@@ -491,6 +493,7 @@ char *ipc_open(const char *store, bool write, bool want_oneshot,
 static char *flush_mut_buf(void) {
   if (mut_buf_count == 0)
     return NULL;
+  point_retry = false;
   int count = mut_buf_count;
   size_t bytes = mut_buf_bytes;
   mut_buf_count = 0;
@@ -506,6 +509,11 @@ static char *flush_mut_buf(void) {
 }
 
 void ipc_begin_write_batch(bool allow_batch) {
+  if (mut_buf_count > 0) {
+    char *fe = flush_mut_buf();
+    if (fe)
+      t_check(fe, ERRCODE_FDW_ERROR);
+  }
   mut_buf_count = 0;
   mut_buf_bytes = 5;
   mut_buf_enabled = allow_batch;
@@ -757,11 +765,6 @@ char *ipc_composite_open(int64_t bucket, int64_t lo, int64_t hi, uint8_t flags,
 }
 
 void ipc_scan_close(uint64_t local_id) {
-  if (mut_buf_count > 0) {
-    char *fe = flush_mut_buf();
-    if (fe)
-      t_check(fe, ERRCODE_FDW_ERROR);
-  }
   IpcPage **pp = &pages;
   while (*pp && (*pp)->local_id != local_id)
     pp = &(*pp)->next;
@@ -837,6 +840,7 @@ static size_t addrow(unsigned char *q, int op, int64_t id, int64_t bucket,
 char *ipc_mutate(int op, int64_t id, int64_t bucket, const void *p, int n,
                  int *dup) {
   *dup = 0;
+  point_retry = false;
   if (n < 0 || n > (1 << 20))
     return strdup("write buffer too large");
   if (mut_buf_enabled && (op == 2 || op == 3)) {

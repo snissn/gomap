@@ -15,7 +15,7 @@
 | `ValueLogCompressionBlock` | 160.0 ms | 17.85 µs | 19.08 µs | 8.10 MiB |
 | `ValueLogCompressionAuto` | 171.0 ms | 21.31 µs | 19.37 µs | 8.10 MiB |
 
-- **Memtable limits, leaf cache & sharding:** `o.MemtableMode = "cow_btree"`, `o.COWMemtableLimits = td.StandaloneCOWMemtableLimits()` (scales `MaxInFlightBytes` 64 MiB → 1 GiB and conflict-history ring 4,096 → 65,536 slots so 4-client disjoint batch updates never expire conflict history), `o.LeafPageReadCacheEntries = 32768` (lazy 128 MiB cap matching `OptionsForSemantic`), `o.IndexOuterLeavesInValueLog = false`, `o.MemtableShards = 1` (benchmarked `1` vs `2` vs `4`: 1 shard won 1-client point `5.45 µs` vs `6.24/6.11 µs`, 4-client point `323.7k` vs `299.7k/291.7k qps`, and 4-client range128 `22.0k` vs `20.6k/19.8k qps` because `cow_btree` reads are already lock-free and 1 shard avoids multi-shard merge overhead).
+- **Memtable limits, leaf cache & sharding:** `o.MemtableMode = "cow_btree"`, `o.COWMemtableLimits = td.StandaloneCOWMemtableLimits()` (scales `MaxInFlightBytes` 64 MiB → 1 GiB and conflict-history ring 4,096 → 65,536 slots so 4-client disjoint batch updates never expire conflict history), `o.IndexOuterLeavesInValueLog = false` (pager-backed `index.db` cached via OS mmap, with `o.LeafPageReadCacheEntries = -1` disabling the unused `leaf_vlog` outer-leaf cache), `o.MemtableShards = 1` (benchmarked `1` vs `2` vs `4`: 1 shard won 1-client point `5.45 µs` vs `6.24/6.11 µs`, 4-client point `323.7k` vs `299.7k/291.7k qps`, and 4-client range128 `22.0k` vs `20.6k/19.8k qps` because `cow_btree` reads are already lock-free and 1 shard avoids multi-shard merge overhead).
 
 ## Two experiments, not one
 
@@ -122,7 +122,7 @@ Tracing the live `owner` process across 10 committed write transactions (5 `INSE
 
 #### Seed, disk footprint, and RSS (`#6107` vs `#6117` memtable/storage discrepancy)
 
-| Metric (500k × 4 KiB incompressible) | `PG_heap` (17.5) | `TreeDB #6107` (in-process, 500 B chunks) | **`TreeDB #6117` (shared owner, single-KV + vlog)** |
+| Metric (500k × 4 KiB incompressible) | `PG_heap` (17.5) | `TreeDB #6107` (in-process, 1,536 B chunks) | **`TreeDB #6117` (shared owner, single-KV + vlog)** |
 |---|---:|---:|---:|
 | Seed time / throughput | 26.94 s (`18,563` rows/s, `72.5` MiB/s) | 11.79 s (`42,422` rows/s, `165.7` MiB/s) | **15.64 s (`31,975` rows/s, `124.9` MiB/s)** |
 | Unsettled disk footprint | `3,719.7` MiB (`2,695.7` rel + `1,024.0` `pg_wal`) | `5,132.0` MiB (`2,952.0` `index.db` + `2,180.0` `wal`) | **`2,044.4` MiB** (`4.0` `index.db` + `1,980.3` `value_vlog` + `60.1` `wal`) |
@@ -130,7 +130,7 @@ Tracing the live `owner` process across 10 committed write transactions (5 `INSE
 | Unsettled RSS | `17.6` MiB/backend (+`128` MiB `shared_buffers`) | `3,125.4` MiB (single PG backend) | **`838.7` MiB** (shared owner across all backends) |
 | Settled RSS | `151.4` MiB/backend (+`128` MiB `shared_buffers`) | `1,717.3` MiB (single PG backend) | **`578.0` MiB** post-restart / **`666.2` MiB** post-bench |
 
-**Why `#6107` and `#6117` diverge so sharply on disk and RSS:** `#6107` sets `ValueLog.PointerThreshold = inlinePointerThreshold` and splits every 4 KiB row into 9 inline 500-byte B+tree chunks (`0` bytes in `value_vlog`), inflating its COW memtable, unsettled WAL (`2,180` MiB), and settled `index.db` (`2,964` MiB; backend RSS `3,125` MiB unsettled / `1,717` MiB settled). `#6117` keeps `PointerThreshold = 1536`, landing 4 KiB values directly in `value_vlog` (`2,029.8` MiB) while keeping only compact 16-byte `ValuePtr`s in `index.db` (**`28.0` MiB settled — `105×` smaller index** that fits inside the 128 MiB leaf read cache) and WAL (`60.1` MiB unsettled / `4.0` MiB settled), cutting peak unsettled disk by **`2.51×`**, settled disk by **`30.5%`** vs `#6107` (`25.4%` vs `PG_heap` relation size), and RSS by **`2.6–3.7×`**.
+**Why `#6107` and `#6117` diverge so sharply on disk and RSS:** `#6107` (`26cbeae5dc`) sets `ValueLog.PointerThreshold = 1600` and splits every 4 KiB row into 3 inline 1,536-byte B+tree chunks (`0` bytes in `value_vlog`, avoiding opening a new vlog segment on backend handoffs), inflating its COW memtable, unsettled WAL (`2,180` MiB), and settled `index.db` (`2,964` MiB due to 2-entries-per-4-KiB-page internal slack and split fill factor; backend RSS `3,125` MiB unsettled / `1,717` MiB settled). `#6117` keeps `PointerThreshold = 1536`, landing 4 KiB values directly in `value_vlog` (`2,029.8` MiB) while keeping only compact `ValuePtr`s in the mmapped `index.db` pager (**`28.0` MiB settled — `105×` smaller index**, resident in the OS page cache) and WAL (`60.1` MiB unsettled / `4.0` MiB settled), cutting peak unsettled disk by **`2.51×`**, settled disk by **`30.5%`** vs `#6107` (`25.4%` vs `PG_heap` relation size), and RSS by **`2.6–3.7×`**.
 
 #### Query & concurrent batch-update latency (Settled vs Unsettled, 1c & 4c, `AF_UNIX`)
 

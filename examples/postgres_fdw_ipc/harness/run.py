@@ -368,7 +368,13 @@ def correctness(cluster, owner, check_v2=True):
             assert a.scalar("SELECT bucket FROM ipc_t WHERE id = -2500") == b"25"
             a.query("UPDATE ipc_t SET bucket = 20 WHERE id = -2500")
 
-            # 6c. UPDATE ... RETURNING & DELETE ... RETURNING (immediate unbuffered path).
+            # 6c. EXPLAIN must prove ordinary UPDATE/DELETE use batched mode while RETURNING uses unbuffered mode.
+            p_batched = explain_text(a, "UPDATE ipc_t SET bucket = 77 WHERE id >= -2010 AND id < -2000")
+            assert "TreeDB write mode: batched" in p_batched, p_batched
+            p_ret_upd = explain_text(a, "UPDATE ipc_t SET bucket = 77 WHERE id >= -2010 AND id < -2000 RETURNING id, bucket")
+            assert "TreeDB write mode: unbuffered" in p_ret_upd, p_ret_upd
+            p_ret_del = explain_text(a, "DELETE FROM ipc_t WHERE id >= -2005 AND id < -2000 RETURNING id")
+            assert "TreeDB write mode: unbuffered" in p_ret_del, p_ret_del
             ret_upd = [(int(r[0]), int(r[1])) for r in a.query(
                 "UPDATE ipc_t SET bucket = 77 WHERE id >= -2010 AND id < -2000 RETURNING id, bucket"
             )[2]]
@@ -389,6 +395,8 @@ def correctness(cluster, owner, check_v2=True):
             )
             a.query("CREATE TRIGGER ipc_after_upd_read AFTER UPDATE ON ipc_t FOR EACH ROW EXECUTE FUNCTION after_upd_read_and_fail()")
             try:
+                p_trig = explain_text(a, "UPDATE ipc_t SET bucket = 88 WHERE id >= -2500 AND id < -2490")
+                assert "TreeDB write mode: unbuffered" in p_trig, p_trig
                 trig_read_err = expecterr(
                     lambda: a.query("UPDATE ipc_t SET bucket = 88 WHERE id >= -2500 AND id < -2490")
                 )
