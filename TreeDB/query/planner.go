@@ -177,7 +177,7 @@ func Compile(col *collections.Collection, resolver CollectionResolver, plan Quer
 				cp.needsFullDoc = true
 				return
 			}
-			if e.Path == "_id" || e.Path == "_score" || e.Path == "" {
+			if (e.Path == "_id" && opts.NullSemantics != NullSemanticsMongo) || e.Path == "_score" || e.Path == "" {
 				return
 			}
 			addRowSlot(e.Path)
@@ -241,7 +241,7 @@ func Compile(col *collections.Collection, resolver CollectionResolver, plan Quer
 				discoverFields(o.Expr)
 			} else if o.Field == "_doc" {
 				cp.needsFullDoc = true
-			} else if o.Field != "" && o.Field != "_id" && o.Field != "_score" {
+			} else if o.Field != "" && (o.Field != "_id" || opts.NullSemantics == NullSemanticsMongo) && o.Field != "_score" {
 				addRowSlot(o.Field)
 			}
 		}
@@ -277,7 +277,7 @@ func Compile(col *collections.Collection, resolver CollectionResolver, plan Quer
 
 	makeStageResolver := func(active map[string]struct{}) func(string) int {
 		return func(path string) int {
-			if isMetadataField(path) {
+			if isMetadataField(path) && !(path == "_id" && opts.NullSemantics == NullSemanticsMongo) {
 				if _, exact := active[path]; !exact {
 					return -100
 				}

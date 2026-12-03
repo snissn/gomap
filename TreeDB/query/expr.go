@@ -612,6 +612,44 @@ func (ce *CompiledExpr) evalBinary(tuple []Value, meta RowMeta, arena *ByteArena
 
 	switch ce.binOp {
 	case OpEq, OpNeq, OpLt, OpLte, OpGt, OpGte:
+		if semantics == NullSemanticsMongo && lv.Kind == KindArray && rv.Kind != KindArray {
+			matched := false
+			for _, elem := range lv.Elems {
+				cmp, ok := CompareValues(elem, rv, semantics)
+				if !ok {
+					continue
+				}
+				switch ce.binOp {
+				case OpEq, OpNeq:
+					if cmp == 0 {
+						matched = true
+					}
+				case OpLt:
+					if cmp < 0 {
+						matched = true
+					}
+				case OpLte:
+					if cmp <= 0 {
+						matched = true
+					}
+				case OpGt:
+					if cmp > 0 {
+						matched = true
+					}
+				case OpGte:
+					if cmp >= 0 {
+						matched = true
+					}
+				}
+				if matched {
+					break
+				}
+			}
+			if ce.binOp == OpNeq {
+				return BoolValue(!matched), nil
+			}
+			return BoolValue(matched), nil
+		}
 		cmp, ok := CompareValues(lv, rv, semantics)
 		if !ok {
 			return NullValue(), nil // SQL Unknown
@@ -694,11 +732,26 @@ func (ce *CompiledExpr) evalInList(tuple []Value, meta RowMeta, arena *ByteArena
 		return NullValue(), nil
 	}
 	matched := false
-	for i := range ce.inList {
-		cmp, ok := CompareValues(v, ce.inList[i], semantics)
-		if ok && cmp == 0 {
-			matched = true
-			break
+	if semantics == NullSemanticsMongo && v.Kind == KindArray {
+		for _, elem := range v.Elems {
+			for i := range ce.inList {
+				if cmp, ok := CompareValues(elem, ce.inList[i], semantics); ok && cmp == 0 {
+					matched = true
+					break
+				}
+			}
+			if matched {
+				break
+			}
+		}
+	}
+	if !matched {
+		for i := range ce.inList {
+			cmp, ok := CompareValues(v, ce.inList[i], semantics)
+			if ok && cmp == 0 {
+				matched = true
+				break
+			}
 		}
 	}
 	if matched {

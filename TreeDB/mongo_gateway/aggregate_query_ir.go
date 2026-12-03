@@ -1348,6 +1348,9 @@ func compileMongoMatchFilter(doc wire.Document, postGroup bool) (*query.Expr, er
 				if err != nil {
 					return nil, err
 				}
+				if e == nil {
+					e = query.Lit(query.BoolValue(true))
+				}
 				if sub == nil {
 					sub = e
 				} else {
@@ -1372,6 +1375,9 @@ func compileMongoMatchFilter(doc wire.Document, postGroup bool) (*query.Expr, er
 				e, err := compileMongoMatchFilter(wire.Document(d), postGroup)
 				if err != nil {
 					return nil, err
+				}
+				if e == nil {
+					e = query.Lit(query.BoolValue(true))
 				}
 				if orExpr == nil {
 					orExpr = e
@@ -1398,13 +1404,6 @@ func compileMongoMatchFilter(doc wire.Document, postGroup bool) (*query.Expr, er
 }
 
 func bsonPredicateValueToQueryValue(field string, v bson.RawValue, postGroup bool) (query.Value, error) {
-	if field == "_id" && !postGroup {
-		enc, err := encodePrimaryKey(v)
-		if err != nil {
-			return query.NullValue(), err
-		}
-		return query.StringBytesValue(enc), nil
-	}
 	return bsonRawToQueryValue(v)
 }
 

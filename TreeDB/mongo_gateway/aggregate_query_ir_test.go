@@ -1787,3 +1787,97 @@ func TestMongoGatewayAggregateReviewFixesRound2(t *testing.T) {
 		}
 	})
 }
+
+func TestMongoGatewayAggregateReviewFixesRound3(t *testing.T) {
+	_, client, cleanup := startOfficialDriverServerWithOptions(t, collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	coll := client.Database("r3agg").Collection("docs")
+	if _, err := coll.InsertMany(ctx, []any{
+		bson.D{{Key: "_id", Value: "original"}, {Key: "x", Value: int32(1)}, {Key: "a", Value: bson.A{int32(1), int32(2)}}},
+	}); err != nil {
+		t.Fatalf("InsertMany: %v", err)
+	}
+
+	t.Run("DecodeStoredIDInExpressions", func(t *testing.T) {
+		cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$project", Value: bson.D{{Key: "_id", Value: int32(0)}, {Key: "copy", Value: "$_id"}}}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate project copy: %v", err)
+		}
+		var rows []bson.M
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("All: %v", err)
+		}
+		if len(rows) != 1 || rows[0]["copy"] != "original" {
+			t.Fatalf("got %+v, want copy=\"original\"", rows)
+		}
+
+		cur2, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$group", Value: bson.D{{Key: "_id", Value: "$_id"}, {Key: "n", Value: bson.D{{Key: "$sum", Value: int32(1)}}}}}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate group _id: %v", err)
+		}
+		var rows2 []bson.M
+		if err := cur2.All(ctx, &rows2); err != nil {
+			t.Fatalf("All: %v", err)
+		}
+		if len(rows2) != 1 || rows2[0]["_id"] != "original" || toInt64Test(rows2[0]["n"]) != 1 {
+			t.Fatalf("got %+v, want _id=\"original\", n=1", rows2)
+		}
+	})
+
+	t.Run("ArrayElementMatchInQueryIR", func(t *testing.T) {
+		cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$match", Value: bson.D{{Key: "a", Value: int32(2)}}}},
+			{{Key: "$set", Value: bson.D{{Key: "z", Value: int32(1)}}}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate array match: %v", err)
+		}
+		var rows []bson.M
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("All: %v", err)
+		}
+		if len(rows) != 1 || toInt64Test(rows[0]["z"]) != 1 {
+			t.Fatalf("got %+v, want 1 row with z=1", rows)
+		}
+	})
+
+	t.Run("MatchAllBranchInOrAndNor", func(t *testing.T) {
+		cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$match", Value: bson.D{{Key: "$or", Value: bson.A{bson.D{}, bson.D{{Key: "x", Value: int32(99)}}}}}}},
+			{{Key: "$set", Value: bson.D{{Key: "z", Value: int32(1)}}}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate $or empty branch: %v", err)
+		}
+		var rows []bson.M
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("All: %v", err)
+		}
+		if len(rows) != 1 {
+			t.Fatalf("$or with {}: got %d rows, want 1", len(rows))
+		}
+
+		cur2, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$match", Value: bson.D{{Key: "$nor", Value: bson.A{bson.D{}, bson.D{{Key: "x", Value: int32(99)}}}}}}},
+			{{Key: "$set", Value: bson.D{{Key: "z", Value: int32(1)}}}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate $nor empty branch: %v", err)
+		}
+		var rows2 []bson.M
+		if err := cur2.All(ctx, &rows2); err != nil {
+			t.Fatalf("All: %v", err)
+		}
+		if len(rows2) != 0 {
+			t.Fatalf("$nor with {}: got %d rows, want 0", len(rows2))
+		}
+	})
+}
