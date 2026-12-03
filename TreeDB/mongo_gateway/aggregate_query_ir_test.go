@@ -2683,3 +2683,94 @@ func TestMongoGatewayAggregateReviewFixesRound12(t *testing.T) {
 		}
 	})
 }
+
+func TestMongoGatewayAggregateReviewFixesRound13(t *testing.T) {
+	_, client, cleanup := startOfficialDriverServerWithOptions(t, collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	// 1. $divide and $mod by zero must return an error, not null.
+	t.Run("RejectZeroDivisors", func(t *testing.T) {
+		coll := client.Database("r13agg").Collection("arith")
+		if _, err := coll.InsertMany(ctx, []any{
+			bson.D{{Key: "_id", Value: "a1"}, {Key: "x", Value: int32(1)}},
+		}); err != nil {
+			t.Fatalf("InsertMany: %v", err)
+		}
+		for _, op := range []string{"$divide", "$mod"} {
+			cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+				{{Key: "$project", Value: bson.D{
+					{Key: "v", Value: bson.D{{Key: op, Value: bson.A{"$x", int32(0)}}}},
+				}}},
+			})
+			if err == nil {
+				var rows []bson.M
+				err = cur.All(ctx, &rows)
+			}
+			if err == nil {
+				t.Fatalf("expected error for %s by zero, got nil", op)
+			}
+		}
+	})
+
+	// 2. $first and $last over missing fields must return null (present key), not omit key.
+	t.Run("FirstLastMissingReturnsNull", func(t *testing.T) {
+		coll := client.Database("r13agg").Collection("fl")
+		if _, err := coll.InsertMany(ctx, []any{
+			bson.D{{Key: "_id", Value: "f1"}, {Key: "present", Value: int32(1)}},
+		}); err != nil {
+			t.Fatalf("InsertMany: %v", err)
+		}
+		cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$group", Value: bson.D{
+				{Key: "_id", Value: nil},
+				{Key: "fv", Value: bson.D{{Key: "$first", Value: "$missing"}}},
+				{Key: "lv", Value: bson.D{{Key: "$last", Value: "$missing"}}},
+			}}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate: %v", err)
+		}
+		var rows []bson.M
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("All: %v", err)
+		}
+		if len(rows) != 1 {
+			t.Fatalf("got %d rows, want 1", len(rows))
+		}
+		if v, ok := rows[0]["fv"]; !ok || v != nil {
+			t.Fatalf("expected fv: null, got ok=%v v=%v in %+v", ok, v, rows[0])
+		}
+		if v, ok := rows[0]["lv"]; !ok || v != nil {
+			t.Fatalf("expected lv: null, got ok=%v v=%v in %+v", ok, v, rows[0])
+		}
+	})
+
+	// 3. Descending $sort puts null/missing keys last (after non-null values).
+	t.Run("DescendingSortNullsLast", func(t *testing.T) {
+		coll := client.Database("r13agg").Collection("sortnull")
+		if _, err := coll.InsertMany(ctx, []any{
+			bson.D{{Key: "_id", Value: "n1"}, {Key: "k", Value: nil}},
+			bson.D{{Key: "_id", Value: "b1"}, {Key: "k", Value: "b"}},
+			bson.D{{Key: "_id", Value: "a1"}, {Key: "k", Value: "a"}},
+		}); err != nil {
+			t.Fatalf("InsertMany: %v", err)
+		}
+		cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$set", Value: bson.D{{Key: "z", Value: int32(1)}}}},
+			{{Key: "$sort", Value: bson.D{{Key: "k", Value: int32(-1)}}}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate: %v", err)
+		}
+		var rows []bson.M
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("All: %v", err)
+		}
+		if len(rows) != 3 || rows[0]["_id"] != "b1" || rows[1]["_id"] != "a1" || rows[2]["_id"] != "n1" {
+			t.Fatalf("got order [%v, %v, %v], want [b1, a1, n1]", rows[0]["_id"], rows[1]["_id"], rows[2]["_id"])
+		}
+	})
+}

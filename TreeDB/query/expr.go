@@ -3,6 +3,7 @@ package query
 import (
 	"bytes"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"math"
 	"regexp"
@@ -729,11 +730,17 @@ func (ce *CompiledExpr) evalBinary(tuple []Value, meta RowMeta, arena *ByteArena
 				return Int64Value(a * b), nil
 			case OpDiv:
 				if rv.I64 == 0 {
+					if semantics == NullSemanticsMongo {
+						return Value{}, errors.New("can't $divide by zero")
+					}
 					return NullValue(), nil
 				}
 				return Float64Value(float64(lv.I64) / float64(rv.I64)), nil
 			case OpMod:
 				if rv.I64 == 0 {
+					if semantics == NullSemanticsMongo {
+						return Value{}, errors.New("can't $mod by zero")
+					}
 					return NullValue(), nil
 				}
 				return Int64Value(lv.I64 % rv.I64), nil
@@ -753,11 +760,17 @@ func (ce *CompiledExpr) evalBinary(tuple []Value, meta RowMeta, arena *ByteArena
 			return Float64Value(lf * rf), nil
 		case OpDiv:
 			if rf == 0 {
+				if semantics == NullSemanticsMongo {
+					return Value{}, errors.New("can't $divide by zero")
+				}
 				return NullValue(), nil
 			}
 			return Float64Value(lf / rf), nil
 		case OpMod:
 			if rf == 0 {
+				if semantics == NullSemanticsMongo {
+					return Value{}, errors.New("can't $mod by zero")
+				}
 				return NullValue(), nil
 			}
 			return Float64Value(math.Mod(lf, rf)), nil

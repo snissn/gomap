@@ -1327,11 +1327,11 @@ func parseSortStageToOrderBy(doc wire.Document, compiled *compiledMongoAggregate
 		}
 		if compiled.hasGroup && compiled.groupIDKind == groupIDComposite && field == "_id" {
 			for ki := range compiled.groupCompositeIDs {
-				orderBy = append(orderBy, query.OrderBySpec{Field: fmt.Sprintf("__treedb_gid_%d", ki), Desc: desc})
+				orderBy = append(orderBy, query.OrderBySpec{Field: fmt.Sprintf("__treedb_gid_%d", ki), Desc: desc, NullsLast: desc})
 			}
 			continue
 		}
-		orderBy = append(orderBy, query.OrderBySpec{Field: field, Desc: desc})
+		orderBy = append(orderBy, query.OrderBySpec{Field: field, Desc: desc, NullsLast: desc})
 	}
 	return orderBy, nil
 }

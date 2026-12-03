@@ -615,7 +615,7 @@ func (t *arenaGroupTable) finalizeAgg(st *aggState) Value {
 		}
 		return Float64Value(st.sumFloat / float64(st.count))
 	case AggMin, AggMax, AggFirst, AggLast:
-		if !st.hasVal {
+		if !st.hasVal || st.val.IsNullOrMissing() {
 			return NullValue()
 		}
 		return CloneValueOwned(st.val)
