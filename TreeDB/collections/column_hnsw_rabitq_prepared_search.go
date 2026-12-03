@@ -98,6 +98,24 @@ func (r *columnVectorGraphPhysicalRowReader) searchRabitQCosinePreparedHNSWPack(
 		traversalOpts.OmitResultMaterialization = true
 		traversalOpts.SuppressOmittedResultMaterialization = true
 	}
+	if opts.HasAllowedOrdinals || len(opts.TombstonedOrdinals) > 0 || len(opts.TombstonedDocIDs) > 0 {
+		scratch.tombstonedOrdinals = opts.TombstonedOrdinals
+		scratch.tombstonedDocIDs = opts.TombstonedDocIDs
+		scratch.allowedOrdinals = opts.AllowedOrdinals
+		scratch.hasAllowedOrdinals = opts.HasAllowedOrdinals
+		if len(opts.TombstonedDocIDs) > 0 {
+			scratch.tombstoneDocIDFn = pack.documentIDForOrdinal
+		} else {
+			scratch.tombstoneDocIDFn = nil
+		}
+		defer func() {
+			scratch.tombstonedOrdinals = nil
+			scratch.tombstonedDocIDs = nil
+			scratch.tombstoneDocIDFn = nil
+			scratch.allowedOrdinals = nil
+			scratch.hasAllowedOrdinals = false
+		}()
+	}
 	results, searchStats, err := pack.searchCosinePreparedScorePlane(query, traversalOpts, scratch, &scratch.preparedQuantizedPlane)
 	applyColumnVectorGraphQuantizedBaseStats(&searchStats, stats)
 	searchStats.QuantizedScorerActive = 1
@@ -112,6 +130,10 @@ func (r *columnVectorGraphPhysicalRowReader) searchRabitQCosinePreparedHNSWPack(
 	}
 	if err := pack.exactRerankPreparedTraversalCandidates(query, opts.TopK, opts.ScoreBatchMode, scratch, &searchStats); err != nil {
 		return nil, searchStats, err
+	}
+	if len(scratch.top) == 0 {
+		scratch.results = scratch.results[:0]
+		return scratch.results, searchStats, nil
 	}
 	if opts.OmitResultMaterialization {
 		scratch.results = scratch.results[:0]

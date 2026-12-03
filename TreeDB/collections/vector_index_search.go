@@ -1232,9 +1232,12 @@ func (c *Collection) SearchVectorIndex(opts VectorIndexSearchOptions) (VectorInd
 			}, onlineErr
 		} else if onlineSnap != nil {
 			if onlineSnap.baseGraphGeneration != 0 {
-				return c.searchVectorIndexOnlineHybrid(opts, onlineSnap)
+				buf := acquireCollectionSearchVectorIndexResponseBuffer()
+				resp, err := c.searchVectorIndexOnlineHybridWithScratch(opts, onlineSnap, &buf.searchScratch)
+				releaseCollectionSearchVectorIndexResponseBuffer(buf)
+				return resp, err
 			}
-			if onlineSnap.baseGraphGeneration == 0 && !onlineStatus.Loaded && !bufferedNonColumnJSONNeedsReconstruction(c.currentMeta()) {
+			if onlineSnap.baseGraphGeneration == 0 && !onlineStatus.Loaded {
 				return c.searchVectorIndexOnlineDeltaOnly(opts, onlineSnap)
 			}
 		}
@@ -1248,7 +1251,30 @@ func (c *Collection) SearchVectorIndex(opts VectorIndexSearchOptions) (VectorInd
 			return response, err
 		}
 	}
-	return c.searchVectorIndexOneShot(opts)
+	response, err := c.searchVectorIndexOneShot(opts)
+	if err != nil && errors.Is(err, ErrVectorIndexSearchUnavailable) && response.Status.Reason == VectorIndexReasonColumnGraphUnsupportedVisibility {
+		// A concurrent mutation transitioned the index from clean-base to
+		// online-hybrid between hasCleanOnlineBase/onlineVectorSnapshot and
+		// one-shot open; re-enter the online hybrid path once.
+		if onlineSnap, onlineStatus, onlineErr := c.onlineVectorSnapshot(opts.IndexName); onlineErr != nil {
+			return VectorIndexSearchResponse{
+				IndexName: opts.IndexName,
+				Strategy:  onlineStatus.Strategy,
+				Status:    onlineStatus,
+			}, onlineErr
+		} else if onlineSnap != nil {
+			if onlineSnap.baseGraphGeneration != 0 {
+				buf := acquireCollectionSearchVectorIndexResponseBuffer()
+				hybridResp, hybridErr := c.searchVectorIndexOnlineHybridWithScratch(opts, onlineSnap, &buf.searchScratch)
+				releaseCollectionSearchVectorIndexResponseBuffer(buf)
+				return hybridResp, hybridErr
+			}
+			if onlineSnap.baseGraphGeneration == 0 && !onlineStatus.Loaded {
+				return c.searchVectorIndexOnlineDeltaOnly(opts, onlineSnap)
+			}
+		}
+	}
+	return response, err
 }
 
 func acquireCollectionSearchVectorIndexResponseBuffer() *VectorIndexSearchBuffer {
@@ -1489,8 +1515,8 @@ func (c *Collection) searchVectorIndexWithBuffer(opts VectorIndexSearchOptions, 
 			var resp VectorIndexSearchResponse
 			var err error
 			if onlineSnap.baseGraphGeneration != 0 {
-				resp, err = c.searchVectorIndexOnlineHybrid(opts, onlineSnap)
-			} else if onlineSnap.baseGraphGeneration == 0 && !onlineStatus.Loaded && !bufferedNonColumnJSONNeedsReconstruction(c.currentMeta()) {
+				resp, err = c.searchVectorIndexOnlineHybridWithScratch(opts, onlineSnap, &buffer.searchScratch)
+			} else if onlineSnap.baseGraphGeneration == 0 && !onlineStatus.Loaded {
 				resp, err = c.searchVectorIndexOnlineDeltaOnly(opts, onlineSnap)
 			}
 			if err != nil {
@@ -1516,6 +1542,25 @@ func (c *Collection) searchVectorIndexWithBuffer(opts VectorIndexSearchOptions, 
 	if queryMode.quantized() {
 		prepared, response, acquireStats, err := c.acquireCollectionVectorIndexPreparedSearch(opts)
 		if err != nil {
+			if errors.Is(err, ErrVectorIndexSearchUnavailable) && response.Status.Reason == VectorIndexReasonColumnGraphUnsupportedVisibility {
+				if onlineSnap, onlineStatus, onlineErr := c.onlineVectorSnapshot(opts.IndexName); onlineErr == nil && onlineSnap != nil {
+					var onlineResp VectorIndexSearchResponse
+					var retryErr error
+					if onlineSnap.baseGraphGeneration != 0 {
+						onlineResp, retryErr = c.searchVectorIndexOnlineHybridWithScratch(opts, onlineSnap, &buffer.searchScratch)
+					} else if !onlineStatus.Loaded {
+						onlineResp, retryErr = c.searchVectorIndexOnlineDeltaOnly(opts, onlineSnap)
+					}
+					if retryErr != nil {
+						buffer.Reset()
+						return onlineResp, retryErr
+					}
+					if onlineResp.Path != "" {
+						onlineResp.Results = copyOnlineVectorResultsToBuffer(onlineResp.Results, buffer)
+						return onlineResp, nil
+					}
+				}
+			}
 			buffer.Reset()
 			acquireStats.apply(&response.Stats)
 			return response, err

@@ -1570,9 +1570,20 @@ func (r *columnVectorGraphPhysicalRowReader) SearchCosine(query []float32, opts 
 		}
 	}
 	if opts.HasAllowedOrdinals || len(opts.TombstonedOrdinals) > 0 || len(opts.TombstonedDocIDs) > 0 {
+		var tombstoneDocIDFn func(int) ([]byte, bool)
+		if len(opts.TombstonedDocIDs) > 0 {
+			switch {
+			case r.documentIDSource != nil:
+				tombstoneDocIDFn = r.documentIDForOrdinal
+			case r.hnswSearchPack != nil:
+				tombstoneDocIDFn = r.hnswSearchPack.documentIDForOrdinal
+			default:
+				return nil, stats, fmt.Errorf("%w: column_graph %q tombstone document-id filtering requires document-id state", ErrVectorIndexSearchUnavailable, r.def.Name)
+			}
+		}
 		scratch.tombstonedOrdinals = opts.TombstonedOrdinals
 		scratch.tombstonedDocIDs = opts.TombstonedDocIDs
-		scratch.tombstoneDocIDFn = nil
+		scratch.tombstoneDocIDFn = tombstoneDocIDFn
 		scratch.allowedOrdinals = opts.AllowedOrdinals
 		scratch.hasAllowedOrdinals = opts.HasAllowedOrdinals
 		defer func() {
