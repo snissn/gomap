@@ -3108,3 +3108,25 @@ func TestSQLReviewFixesRound29(t *testing.T) {
 		t.Fatalf("got %+v, want %+v", got, want)
 	}
 }
+
+func TestSQLReviewFixesRound30(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "t"}); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	if _, err := db.Exec(`INSERT INTO t (_id, doc) VALUES ('1', '{"x":1,"flag":true}')`); err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+	var a, b int64
+	var fl bool
+	if err := db.QueryRow(`SELECT JSON_EXTRACT(doc->'x', '$'), JSON_EXTRACT('1', '$'), JSON_EXTRACT(doc->'flag', '$') FROM t WHERE JSON_EXTRACT(doc->'x', '$') = 1`).Scan(&a, &b, &fl); err != nil {
+		t.Fatalf("query: %v", err)
+	}
+	if a != 1 || b != 1 || !fl {
+		t.Fatalf("got (%d, %d, %v), want (1, 1, true)", a, b, fl)
+	}
+}

@@ -1183,6 +1183,9 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 			}
 			return res, nil
 		}
+		if len(path) == 0 && (src.Kind == KindInt64 || src.Kind == KindFloat64 || src.Kind == KindBool) {
+			return src, nil
+		}
 		if src.Kind != KindString && src.Kind != KindBytes {
 			return NullValue(), nil
 		}
