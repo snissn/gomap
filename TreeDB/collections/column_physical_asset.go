@@ -188,6 +188,13 @@ func projectionColumnOverlapsScalarIndex(column string, index IndexDefinition) b
 			return true
 		}
 	}
+	if index.PartialFilter != nil {
+		for _, cond := range index.PartialFilter.Conditions {
+			if projectionColumnOverlapsPath(column, cond.Field) {
+				return true
+			}
+		}
+	}
 	return false
 }
 

@@ -1210,6 +1210,226 @@ func TestTemplateV1_NativeHybridIndexStatePostfilterAndExcludePaths(t *testing.T
 	}
 }
 
+func TestTemplateV1_NonColumnRejectsPartialIndexOverlappingStrippedColumn(t *testing.T) {
+	// 1. Direct unit checks: top-level and dotted PartialFilter dependencies
+	// overlap declared stripped columns in both directions.
+	for _, tc := range []struct {
+		name      string
+		colPath   string
+		condField string
+		want      bool
+	}{
+		{name: "exact_match", colPath: "status", condField: "status", want: true},
+		{name: "nested_cond_under_col", colPath: "meta", condField: "meta.status", want: true},
+		{name: "nested_col_under_cond", colPath: "meta.status", condField: "meta", want: true},
+		{name: "disjoint", colPath: "embedding", condField: "status", want: false},
+	} {
+		idx := IndexDefinition{
+			Name:      "lang_active",
+			Field:     "lang",
+			ValueType: IndexValueString,
+			PartialFilter: &IndexPartialFilter{
+				Conditions: []IndexPartialCondition{{
+					Field: tc.condField,
+					Op:    IndexPartialOpEq,
+					Value: "active",
+				}},
+			},
+		}
+		if got := projectionColumnOverlapsScalarIndex(tc.colPath, idx); got != tc.want {
+			t.Fatalf("%s: projectionColumnOverlapsScalarIndex(%q, partial(%q))=%v want %v", tc.name, tc.colPath, tc.condField, got, tc.want)
+		}
+	}
+
+	// 2. End-to-end TemplateV1 non-column collection with declared `status`
+	// column and a partial index on `lang` guarded by `status == "active"`:
+	// both writes and index_state_postfilter must fail closed.
+	dir := t.TempDir()
+	if err := backenddb.SaveFormatConfig(dir, backenddb.FormatConfig{RequiredFeatures: []string{backenddb.RequiredFeatureCommandWALV1}}); err != nil {
+		t.Fatalf("SaveFormatConfig: %v", err)
+	}
+	d := openCollectionCommandWALDB(t, dir)
+	defer func() { _ = d.Close() }()
+	mgr := NewCollectionManager(d)
+	defer func() { _ = mgr.Close() }()
+
+	meta := &CollectionMeta{
+		Name: "partial_stripped",
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatTemplateV1,
+			ColumnStore: &ColumnStoreConfig{
+				Enabled:                 true,
+				RetainedPayload:         ColumnRetainedPayloadNonColumn,
+				RetainedPayloadEncoding: ColumnRetainedPayloadEncodingTemplateV1,
+				Reconstruction:          ColumnReconstructionRetainedPayloadAndColumns,
+				Columns: []ColumnStoreColumn{{
+					Name:      "status",
+					Path:      "status",
+					ValueType: ColumnStoreValueString,
+					Owner:     TypedStorageOwnerRowAsset,
+				}},
+			},
+		},
+		Indexes: []IndexDefinition{{
+			Name:      "lang_active",
+			Field:     "lang",
+			ValueType: IndexValueString,
+			Unique:    true,
+			PartialFilter: &IndexPartialFilter{
+				Conditions: []IndexPartialCondition{{
+					Field: "status",
+					Op:    IndexPartialOpEq,
+					Value: "active",
+				}},
+			},
+		}},
+		TextIndexes: []TextIndexDefinition{{
+			Name:     "lexical",
+			Fields:   []TextIndexField{{Field: "body"}},
+			Analyzer: TextAnalyzerSimple,
+		}},
+	}
+	if columnStoreNonOverlappingRetainedScalarIndexesSupported(*meta) {
+		t.Fatal("expected partial index depending on stripped column status to be rejected")
+	}
+	if _, err := mgr.CreateCollection(meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("partial_stripped")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	_, doc := testTemplateV1MustEncodeJSON(t, map[string]any{
+		"id":     "d1",
+		"lang":   "go",
+		"status": "active",
+		"body":   "partial index stripped column regression",
+	})
+	if _, err := col.InsertBatch([][]byte{[]byte("d1")}, [][]byte{doc}); err == nil {
+		t.Fatal("expected InsertBatch to fail closed when partial index depends on stripped column")
+	}
+
+	if _, err := col.SearchHybrid(HybridSearchOptions{
+		TopK:                 5,
+		Text:                 &HybridTextQuery{IndexName: "lexical", Query: "partial", CandidateLimit: 8},
+		ScalarFilter:         &HybridScalarFilter{IndexName: "lang_active", Value: "go"},
+		ScalarFilterStrategy: HybridScalarFilterStrategyIndexStatePostfilter,
+	}); err == nil {
+		t.Fatal("expected SearchHybrid index_state_postfilter to fail closed when partial index depends on stripped column")
+	}
+
+	// 3. Positive control: non-overlapping partial index (guarded by retained
+	// `state == "open"`, while only `embedding` is stripped) succeeds end-to-end.
+	posDir := t.TempDir()
+	if err := backenddb.SaveFormatConfig(posDir, backenddb.FormatConfig{RequiredFeatures: []string{backenddb.RequiredFeatureCommandWALV1}}); err != nil {
+		t.Fatalf("SaveFormatConfig: %v", err)
+	}
+	posDB := openCollectionCommandWALDB(t, posDir)
+	defer func() { _ = posDB.Close() }()
+	posMgr := NewCollectionManager(posDB)
+	defer func() { _ = posMgr.Close() }()
+
+	const dims = 4
+	posMeta := &CollectionMeta{
+		Name: "partial_retained",
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatTemplateV1,
+			ColumnStore:    testTemplateV1VectorColumnStoreConfig(dims, ColumnRetainedPayloadNonColumn, ColumnRetainedPayloadEncodingTemplateV1),
+		},
+		Indexes: []IndexDefinition{{
+			Name:      "lang_open",
+			Field:     "lang",
+			ValueType: IndexValueString,
+			Unique:    true,
+			PartialFilter: &IndexPartialFilter{
+				Conditions: []IndexPartialCondition{{
+					Field: "state",
+					Op:    IndexPartialOpEq,
+					Value: "open",
+				}},
+			},
+		}},
+		TextIndexes: []TextIndexDefinition{{
+			Name:     "lexical",
+			Fields:   []TextIndexField{{Field: "body"}},
+			Analyzer: TextAnalyzerSimple,
+		}},
+		VectorIndexes: []VectorIndexDefinition{{
+			Name:       "embedding_graph",
+			Field:      "embedding",
+			Metric:     VectorMetricCosine,
+			Dimensions: dims,
+			Encoding:   VectorIndexEncodingFloat32,
+			Strategy:   VectorIndexStrategyColumnGraph,
+		}},
+	}
+	if _, err := posMgr.CreateCollection(posMeta); err != nil {
+		t.Fatalf("CreateCollection(pos): %v", err)
+	}
+	posCol, err := posMgr.OpenCollection("partial_retained")
+	if err != nil {
+		t.Fatalf("OpenCollection(pos): %v", err)
+	}
+	vec1 := testTemplateV1UnitVec(1, dims)
+	vec2 := testTemplateV1UnitVec(2, dims)
+	_, posDoc1 := testTemplateV1MustEncodeJSON(t, map[string]any{
+		"id":        "p1",
+		"lang":      "go",
+		"state":     "open",
+		"body":      "partial index retained predicate match",
+		"embedding": vec1,
+	})
+	_, posDoc2 := testTemplateV1MustEncodeJSON(t, map[string]any{
+		"id":        "p2",
+		"lang":      "go",
+		"state":     "closed",
+		"body":      "partial index retained predicate excluded",
+		"embedding": vec2,
+	})
+	if _, _, err := posCol.InsertBatchWithStatsValidatedFloat32Projection(
+		[][]byte{[]byte("p1"), []byte("p2")},
+		[][]byte{posDoc1, posDoc2},
+		"embedding",
+		VectorMetricCosine,
+		[][]float32{vec1, vec2},
+	); err != nil {
+		t.Fatalf("InsertBatchWithStatsValidatedFloat32Projection(pos): %v", err)
+	}
+	hResp, err := posCol.SearchHybrid(HybridSearchOptions{
+		TopK:                 5,
+		Text:                 &HybridTextQuery{IndexName: "lexical", Query: "partial predicate", CandidateLimit: 8},
+		ScalarFilter:         &HybridScalarFilter{IndexName: "lang_open", Value: "go"},
+		ScalarFilterStrategy: HybridScalarFilterStrategyIndexStatePostfilter,
+	})
+	if err != nil {
+		t.Fatalf("SearchHybrid(pos): %v", err)
+	}
+	if len(hResp.Results) != 1 || string(hResp.Results[0].ID) != "p1" {
+		t.Fatalf("SearchHybrid(pos) got %+v want [p1]", hResp.Results)
+	}
+	// Delete p1 and verify unique partial key "go" can be re-inserted cleanly.
+	if deleted, err := posCol.DeleteDocument([]byte("p1")); err != nil || !deleted {
+		t.Fatalf("DeleteDocument(p1): deleted=%v err=%v", deleted, err)
+	}
+	_, posDoc3 := testTemplateV1MustEncodeJSON(t, map[string]any{
+		"id":        "p3",
+		"lang":      "go",
+		"state":     "open",
+		"body":      "partial index retained predicate reinserted",
+		"embedding": vec1,
+	})
+	if _, _, err := posCol.InsertBatchWithStatsValidatedFloat32Projection(
+		[][]byte{[]byte("p3")},
+		[][]byte{posDoc3},
+		"embedding",
+		VectorMetricCosine,
+		[][]float32{vec1},
+	); err != nil {
+		t.Fatalf("reinsert unique partial key after delete failed: %v", err)
+	}
+}
+
 func BenchmarkTemplateV1_InsertBatchValidatedFloat32Projection(b *testing.B) {
 	const (
 		batchDocs = 256
