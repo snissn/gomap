@@ -1608,6 +1608,13 @@ func (cp *CompiledPlan) execParallelGroupBy(
 		}
 
 		var mat *collections.StoredDocumentJSONMaterializer
+		if docFmt == collections.DocumentFormatTemplateV1 {
+			var mErr error
+			mat, mErr = cp.col.NewStoredDocumentJSONMaterializer()
+			if mErr != nil {
+				return mErr
+			}
+		}
 		defer func() {
 			if mat != nil {
 				_ = mat.Close()

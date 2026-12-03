@@ -2852,3 +2852,80 @@ func TestSQLReviewFixesRound24(t *testing.T) {
 		}
 	})
 }
+
+func TestSQLReviewFixesRound25(t *testing.T) {
+	t.Run("TemplateV1GroupByDocJSONExtract", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "t",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatTemplateV1},
+		}); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		db := tdbsql.OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+
+		if _, err := db.Exec(`INSERT INTO t (_id, doc) VALUES ('1', '{"arr":[10,20]}'), ('2', '{"arr":[30,40]}')`); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+		rows, err := db.Query(`SELECT JSON_EXTRACT(doc, '$.arr[0]') AS a0, COUNT(*) FROM t GROUP BY JSON_EXTRACT(doc, '$.arr[0]') ORDER BY a0 ASC`)
+		if err != nil {
+			t.Fatalf("query: %v", err)
+		}
+		defer func() { _ = rows.Close() }()
+
+		type row struct{ a0, cnt int64 }
+		var got []row
+		for rows.Next() {
+			var r row
+			if err := rows.Scan(&r.a0, &r.cnt); err != nil {
+				t.Fatalf("scan: %v", err)
+			}
+			got = append(got, r)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("rows err: %v", err)
+		}
+		want := []row{{10, 1}, {30, 1}}
+		if len(got) != 2 || got[0] != want[0] || got[1] != want[1] {
+			t.Fatalf("got %+v, want %+v", got, want)
+		}
+	})
+
+	t.Run("GroupByWholeDocJSONExtract", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "t"}); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		db := tdbsql.OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+
+		if _, err := db.Exec(`INSERT INTO t (_id, doc) VALUES ('1', '{"arr":[10,20]}'), ('2', '{"arr":[30,40]}')`); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+		rows, err := db.Query(`SELECT JSON_EXTRACT(_doc, '$.arr[0]') AS a0, COUNT(*) FROM t GROUP BY _doc ORDER BY a0 ASC`)
+		if err != nil {
+			t.Fatalf("query: %v", err)
+		}
+		defer func() { _ = rows.Close() }()
+
+		type row struct{ a0, cnt int64 }
+		var got []row
+		for rows.Next() {
+			var r row
+			if err := rows.Scan(&r.a0, &r.cnt); err != nil {
+				t.Fatalf("scan: %v", err)
+			}
+			got = append(got, r)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("rows err: %v", err)
+		}
+		want := []row{{10, 1}, {30, 1}}
+		if len(got) != 2 || got[0] != want[0] || got[1] != want[1] {
+			t.Fatalf("got %+v, want %+v", got, want)
+		}
+	})
+}

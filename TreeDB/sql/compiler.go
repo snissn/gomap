@@ -1130,9 +1130,21 @@ func (c *selectCompiler) lowerFunc(fn *FuncExpr, inPostGroup bool, groupKeyNames
 		}
 		var a0 *query.Expr
 		if id, ok := fn.Args[0].(*IdentExpr); ok {
-			base := id.Path()
-			if base == "_doc" || base == "doc" || base == c.primaryAlias || (base == c.primaryTable && !c.isForeignPrefix(base)) {
-				a0 = query.Field("_doc")
+			if inPostGroup && groupKeyNames != nil {
+				if keyName, found := groupKeyNames[c.canonicalKey(id)]; found {
+					a0 = query.Field(keyName)
+				}
+			}
+			if a0 == nil && inPostGroup && len(id.Parts) == 1 && c.aliasToExpr != nil && !c.ambiguousSelectAlias[id.Parts[0]] {
+				if aliased, found := c.aliasToExpr[id.Parts[0]]; found {
+					a0 = aliased
+				}
+			}
+			if a0 == nil {
+				base := id.Path()
+				if base == "_doc" || base == "doc" || base == c.primaryAlias || (base == c.primaryTable && !c.isForeignPrefix(base)) {
+					a0 = query.Field("_doc")
+				}
 			}
 		}
 		if a0 == nil {
