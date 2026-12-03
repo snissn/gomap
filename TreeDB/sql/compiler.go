@@ -926,7 +926,7 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 			}
 			if out == nil {
 				base := id.Path()
-				if !c.isForeignPrefix(base) && (base == "_doc" || base == "doc" || base == c.primaryAlias || base == c.primaryTable) {
+				if !c.isForeignPrefix(base) && !(c.unnestAlias != "" && base == c.unnestAlias) && (base == "_doc" || base == "doc" || base == c.primaryAlias || base == c.primaryTable) {
 					out = query.Field(strings.Join(n.Path, "."))
 				} else {
 					base = c.stripPrimaryPrefix(base)
@@ -1113,7 +1113,7 @@ func (c *selectCompiler) lowerFunc(fn *FuncExpr, inPostGroup bool, groupKeyNames
 						return query.Call("COALESCE", query.Field(keyName+"."+path), query.Call("JSON_EXTRACT", a0, a1)), nil
 					}
 				}
-				if !c.isForeignPrefix(base) && (base == "_doc" || base == "doc" || base == c.primaryAlias || base == c.primaryTable) {
+				if !c.isForeignPrefix(base) && !(c.unnestAlias != "" && base == c.unnestAlias) && (base == "_doc" || base == "doc" || base == c.primaryAlias || base == c.primaryTable) {
 					return query.Field(path), nil
 				}
 				base = c.stripPrimaryPrefix(base)
@@ -1142,7 +1142,7 @@ func (c *selectCompiler) lowerFunc(fn *FuncExpr, inPostGroup bool, groupKeyNames
 			}
 			if a0 == nil {
 				base := id.Path()
-				if !c.isForeignPrefix(base) && (base == "_doc" || base == "doc" || base == c.primaryAlias || base == c.primaryTable) {
+				if !c.isForeignPrefix(base) && !(c.unnestAlias != "" && base == c.unnestAlias) && (base == "_doc" || base == "doc" || base == c.primaryAlias || base == c.primaryTable) {
 					a0 = query.Field("_doc")
 				}
 			}

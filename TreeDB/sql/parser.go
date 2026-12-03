@@ -1051,7 +1051,7 @@ func (p *parser) parsePostfixJSON() (Expr, error) {
 		}
 		seg := unescapeSQLQuote(p.cur.Raw, '\'')
 		p.advance()
-		if jp == nil {
+		if jp == nil || jp.AsText {
 			jp = &JSONPathExpr{Target: expr, Path: []string{seg}, AsText: asText}
 			expr = jp
 		} else {

@@ -3021,3 +3021,47 @@ func TestSQLReviewFixesRound27(t *testing.T) {
 		t.Fatalf("got %+v, want %+v", got, want)
 	}
 }
+
+func TestSQLReviewFixesRound28(t *testing.T) {
+	t.Run("UnnestAliasPrecedenceOverDocShorthand", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "t"}); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		db := tdbsql.OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+
+		if _, err := db.Exec(`INSERT INTO t (_id, doc) VALUES ('1', '{"x":1,"tags":[{"x":10}]}')`); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+		var a, b, c int64
+		if err := db.QueryRow(`SELECT doc.x, doc->'x', JSON_EXTRACT(doc, '$.x') FROM t d CROSS JOIN UNNEST(tags) AS doc`).Scan(&a, &b, &c); err != nil {
+			t.Fatalf("query: %v", err)
+		}
+		if a != 10 || b != 10 || c != 10 {
+			t.Fatalf("got (%d, %d, %d), want (10, 10, 10)", a, b, c)
+		}
+	})
+
+	t.Run("PreserveIntermediateTextInJSONOperatorChain", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "t"}); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		db := tdbsql.OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+
+		if _, err := db.Exec(`INSERT INTO t (_id, doc) VALUES ('1', '{"s":"{\"v\":6}"}')`); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+		var a, b int64
+		if err := db.QueryRow(`SELECT doc->>'s'->'v', (doc->>'s')->'v' FROM t`).Scan(&a, &b); err != nil {
+			t.Fatalf("query: %v", err)
+		}
+		if a != 6 || b != 6 {
+			t.Fatalf("got (%d, %d), want (6, 6)", a, b)
+		}
+	})
+}
