@@ -58,7 +58,8 @@ var openNS, beginNS, bodyNS, endNS, closeNS int64
 var started time.Time
 
 //export fdw_open
-func fdw_open(path *C.char) *C.char {
+func fdw_open(path *C.char, locked *C.int) *C.char {
+	*locked = 0
 	dir := C.GoString(path)
 	if tx != nil || (db != nil && dbPath != dir) {
 		return errstr(errors.New("unexpected active TreeDB handle"))
@@ -78,6 +79,9 @@ func fdw_open(path *C.char) *C.char {
 		openNS = time.Since(t).Nanoseconds()
 		if e != nil {
 			db = nil
+			if errors.Is(e, td.ErrLocked) {
+				*locked = 1
+			}
 			return errstr(e)
 		}
 		dbPath = dir

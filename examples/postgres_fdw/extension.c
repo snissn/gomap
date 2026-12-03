@@ -79,7 +79,8 @@ static void unpin(void)
 {
 	if (pinned[0])
 	{
-		(void)LockRelease(&pin_tag, ExclusiveLock, true);
+		if (LockHeldByMe(&pin_tag, ExclusiveLock, false))
+			(void)LockRelease(&pin_tag, ExclusiveLock, true);
 		pinned[0] = 0;
 	}
 }
@@ -203,6 +204,7 @@ void t_store(Relation rel, bool write)
 	ListCell *lc;
 	LOCKTAG tag, gate;
 	char path[MAXPGPATH];
+	int locked = 0;
 	static const Oid types[3] = {INT8OID, INT8OID, BYTEAOID};
 	int j;
 	if (desc->natts != 3)
@@ -261,10 +263,14 @@ void t_store(Relation rel, bool write)
 						 errmsg("TreeDB store is busy with an incompatible ownership lease")));
 			if (!session)
 				(void)LockAcquire(&tag, ExclusiveLock, false, false);
-			error = t_open(path);
+			error = t_open(path, &locked);
 			if (error && session)
 				(void)LockRelease(&gate, ExclusiveLock, true);
-			t_check(error, ERRCODE_FDW_UNABLE_TO_ESTABLISH_CONNECTION);
+			/* DISCARD ALL / pg_advisory_unlock_all may release another
+			 * backend's session-level SQL lock. The native OS lock remains
+			 * authoritative: map contention to the same retryable SQLSTATE. */
+			t_check(error, locked ? ERRCODE_LOCK_NOT_AVAILABLE
+								  : ERRCODE_FDW_UNABLE_TO_ESTABLISH_CONNECTION);
 			if (session)
 			{
 				pin_tag = gate;
@@ -273,7 +279,7 @@ void t_store(Relation rel, bool write)
 		}
 		else
 		{
-			char *error = t_open(path);
+			char *error = t_open(path, &locked);
 			if (error)
 				unpin();
 			t_check(error, ERRCODE_FDW_ERROR);

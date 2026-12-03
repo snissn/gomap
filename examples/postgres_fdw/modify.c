@@ -7,7 +7,41 @@
 #include "nodes/makefuncs.h"
 #include "optimizer/appendinfo.h"
 #include "utils/rel.h"
+#include "utils/memutils.h"
 #include "pgfdw.h"
+
+/* SQL functions and triggers can start nested executors which never appear in
+ * the outer planned RTEs. An active native writer has no command-start view
+ * for another executor. Track the statement, not the whole SQL transaction. */
+static EState *writer;
+
+void t_check_estate(EState *state)
+{
+	if (writer != NULL && writer != state)
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						errmsg("nested TreeDB access inside a modifying statement is unsupported")));
+}
+
+static void leave_writer(void *arg)
+{
+	if (writer == arg)
+		writer = NULL;
+}
+
+static void enter_writer(EState *state)
+{
+	MemoryContextCallback *cb;
+	t_check_estate(state);
+	if (writer != NULL)
+		return;
+	/* Normally EndForeignModify/Insert clears the marker. A query-context
+	 * callback covers error paths where PostgreSQL skips executor shutdown. */
+	cb = MemoryContextAlloc(state->es_query_cxt, sizeof(*cb));
+	cb->func = leave_writer;
+	cb->arg = state;
+	MemoryContextRegisterResetCallback(state->es_query_cxt, cb);
+	writer = state;
+}
 
 static void targets(PlannerInfo *root, Index rt, RangeTblEntry *rte, Relation rel)
 {
@@ -51,6 +85,7 @@ static void begin(ModifyTableState *mt, ResultRelInfo *r, List *priv, int i, int
 	if (flags & EXEC_FLAG_EXPLAIN_ONLY)
 		return;
 	t_store(r->ri_RelationDesc, true);
+	enter_writer(mt->ps.state);
 	if (mt->operation == CMD_UPDATE || mt->operation == CMD_DELETE)
 	{
 		AttrNumber *junk = palloc(sizeof(*junk));
@@ -102,6 +137,7 @@ static void begin_insert(ModifyTableState *mt, ResultRelInfo *r)
 		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 						errmsg("TreeDB foreign partition routing is unsupported")));
 	t_store(r->ri_RelationDesc, true);
+	enter_writer(mt->ps.state);
 }
 static TupleTableSlot *ins(EState *e, ResultRelInfo *r, TupleTableSlot *s, TupleTableSlot *p)
 {
@@ -125,7 +161,7 @@ static TupleTableSlot *del(EState *e, ResultRelInfo *r, TupleTableSlot *s, Tuple
 	modify(3, id, 0, NULL);
 	return s;
 }
-static void end(EState *e, ResultRelInfo *r) {}
+static void end(EState *e, ResultRelInfo *r) { leave_writer(e); }
 void t_register_writes(FdwRoutine *r)
 {
 	r->AddForeignUpdateTargets = targets;
@@ -136,4 +172,5 @@ void t_register_writes(FdwRoutine *r)
 	r->ExecForeignUpdate = upd;
 	r->ExecForeignDelete = del;
 	r->EndForeignModify = end;
+	r->EndForeignInsert = end;
 }

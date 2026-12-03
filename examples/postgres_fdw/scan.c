@@ -160,6 +160,7 @@ static void begin(ForeignScanState *node, int flags)
 	TreeScan *s;
 	if (flags & EXEC_FLAG_EXPLAIN_ONLY)
 		return;
+	t_check_estate(node->ss.ps.state);
 	t_store(node->ss.ss_currentRelation, false);
 	s = palloc0(sizeof(*s));
 	node->fdw_state = s;
@@ -252,6 +253,7 @@ static TupleTableSlot *next(ForeignScanState *node)
 {
 	TreeScan *s = node->fdw_state;
 	TupleTableSlot *out = node->ss.ss_ScanTupleSlot;
+	t_check_estate(node->ss.ps.state);
 	if (!s->started)
 		start(node, s);
 	if (s->spool)

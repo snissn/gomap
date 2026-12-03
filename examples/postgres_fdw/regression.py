@@ -2,6 +2,7 @@
 """SQL semantics and planner regression on a new, disposable PostgreSQL 17 cluster."""
 import argparse
 import concurrent.futures
+import ctypes
 import hashlib
 import json
 import sys
@@ -70,6 +71,20 @@ def run(args):
         )
         fails("DELETE FROM foreign_t USING generate_series(1,2) s", "DELETE USING")
         assert rows("SELECT bucket FROM foreign_t WHERE id=2") == [(b"5",)]
+        # Non-inline STABLE functions execute a second SQL plan; their lookup
+        # does not appear in the outer UPDATE RTEs. Never read our own UPDATE
+        # before its statement has finished, even if the reference is hidden.
+        q(
+            "CREATE FUNCTION hidden_lookup(bigint) RETURNS bigint LANGUAGE SQL STABLE "
+            "SET search_path=public AS 'SELECT bucket FROM foreign_t WHERE id=$1'"
+        )
+        fails(
+            "UPDATE foreign_t SET bucket=CASE WHEN id=3 THEN hidden_lookup(id-1) ELSE 91 END WHERE id IN (2,3)",
+            "nested TreeDB access",
+        )
+        assert rows(
+            "SELECT id,bucket FROM foreign_t WHERE id IN (2,3) ORDER BY id"
+        ) == [(b"2", b"5"), (b"3", b"9")]
         q("BEGIN")
         q("UPDATE foreign_t SET bucket=bucket+1 WHERE bucket=5")
         assert rows("SELECT id FROM foreign_t WHERE bucket=5") == []
@@ -199,13 +214,23 @@ def run(args):
             dedicated.query("UPDATE dedicated SET bucket=20 WHERE id=42")
             fails("SELECT * FROM foreign_t WHERE id=42", "incompatible ownership")
             fails("SELECT * FROM dedicated WHERE id=42", "incompatible ownership")
+            # Pool cleanup can remove SQL-level advisory locks but cannot drop
+            # the native process file lock. Check the promised retryable code.
+            dedicated.query("DISCARD ALL")
+            # Nested DO/EXCEPTION would itself open a subtransaction. Read
+            # the server SQLSTATE directly through libpq's verbose errors.
+            db.pq.PQsetErrorVerbosity.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            db.pq.PQsetErrorVerbosity.restype = ctypes.c_int
+            db.pq.PQsetErrorVerbosity(db.raw, 2)
+            fails("SELECT * FROM foreign_t WHERE id=42", "55P03")
+            assert dedicated.scalar("SELECT bucket FROM dedicated WHERE id=42") == b"20"
         # Wait only for backend exit; libpq close is asynchronous relative to postmaster.
         for _ in range(100):
             try:
                 assert db.scalar("SELECT bucket FROM foreign_t WHERE id=42") == b"20"
                 break
             except PGError as err:
-                if "incompatible ownership" not in str(err):
+                if "55P03" not in str(err):
                     raise
                 time.sleep(0.02)
         else:
