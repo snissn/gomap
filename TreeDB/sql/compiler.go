@@ -612,7 +612,7 @@ func (c *selectCompiler) matchJoinField(e Expr) (string, bool) {
 	if !ok || len(id.Parts) < 2 {
 		return "", false
 	}
-	if id.Parts[0] == c.joinAlias || id.Parts[0] == c.joinTable {
+	if c.isForeignPrefix(id.Parts[0]) {
 		return strings.Join(id.Parts[1:], "."), true
 	}
 	return "", false

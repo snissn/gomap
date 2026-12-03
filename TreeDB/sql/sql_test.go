@@ -2236,3 +2236,36 @@ func TestSQLReviewFixesRound12(t *testing.T) {
 		}
 	})
 }
+
+func TestSQLReviewFixesRound13(t *testing.T) {
+	t.Run("SelfJoinPrimaryAliasPrecedence", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "t"}); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		db := tdbsql.OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+
+		if _, err := db.Exec(`INSERT INTO t (_id, x, uid) VALUES ('a', 1, 'b'), ('b', 2, 'a')`); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+		rows, err := db.Query(`SELECT t.x, m.x FROM t AS t JOIN t m ON t.uid = m._id ORDER BY t.x ASC`)
+		if err != nil {
+			t.Fatalf("self-join query: %v", err)
+		}
+		defer func() { _ = rows.Close() }()
+		type pair struct{ lx, rx int64 }
+		var got []pair
+		for rows.Next() {
+			var p pair
+			if err := rows.Scan(&p.lx, &p.rx); err != nil {
+				t.Fatalf("scan: %v", err)
+			}
+			got = append(got, p)
+		}
+		if len(got) != 2 || got[0] != (pair{1, 2}) || got[1] != (pair{2, 1}) {
+			t.Fatalf("got %+v, want [{1 2} {2 1}]", got)
+		}
+	})
+}
