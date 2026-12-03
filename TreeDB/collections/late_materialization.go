@@ -1530,7 +1530,7 @@ func (c *Collection) runLegacyIndexOrderEarlyStop(
 	var valBuf []byte
 
 	for _, rng := range plan.ranges {
-		err := visitLegacySecondaryIndexRangeWithSnapshotLocked(ctx, snap, catalog, c.writeDomain, plan.idx.Name, rng.start, rng.end, plan.reverse, func(key []byte) (bool, error) {
+		err := visitLegacySecondaryIndexRangeWithSnapshotLocked(ctx, snap, catalog, nil, plan.idx.Name, rng.start, rng.end, plan.reverse, func(key []byte) (bool, error) {
 			docID, err := indexKeyDocumentID(plan.idx.ValueType, key)
 			if err != nil {
 				return false, err
@@ -1658,7 +1658,7 @@ func (c *Collection) runLegacyIndexedLateTopN(
 		}
 		var ids [][]byte
 		for _, rng := range ranges {
-			err := visitLegacySecondaryIndexRangeWithSnapshotLocked(ctx, snap, catalog, c.writeDomain, idx.Name, rng.start, rng.end, false, func(key []byte) (bool, error) {
+			err := visitLegacySecondaryIndexRangeWithSnapshotLocked(ctx, snap, catalog, nil, idx.Name, rng.start, rng.end, false, func(key []byte) (bool, error) {
 				docID, err := indexKeyDocumentID(idx.ValueType, key)
 				if err != nil {
 					return false, err
