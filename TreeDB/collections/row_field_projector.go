@@ -1393,7 +1393,11 @@ func (p *RowFieldProjector) extractTemplateV1Value(raw []byte, pos *int, child *
 		}
 		valScalar := ProjectedScalar{Kind: ProjectedScalarOther}
 		if p.normalizeExtendedJSONNumbers && len(child.slotIndices) > 0 {
-			if tpl, tplErr := p.lookupTemplate(id); tplErr == nil && len(tpl.fields) == 1 && isExtendedJSONNumberField(tpl.fields[0]) {
+			tpl, tplErr := p.lookupTemplate(id)
+			if tplErr != nil {
+				return tplErr
+			}
+			if len(tpl.fields) == 1 && isExtendedJSONNumberField(tpl.fields[0]) {
 				if sc, ok := parseTemplateV1ExtendedNumericField(tpl.fields[0], raw[*pos:]); ok {
 					valScalar = sc
 				}
@@ -1425,11 +1429,17 @@ func (p *RowFieldProjector) extractTemplateV1Value(raw []byte, pos *int, child *
 		}
 		valScalar := ProjectedScalar{Kind: ProjectedScalarOther}
 		if p.normalizeExtendedJSONNumbers && len(child.slotIndices) > 0 {
-			if tpl, tplErr := p.lookupTemplate(ref.templateID); tplErr == nil && len(tpl.fields) == 1 && isExtendedJSONNumberField(tpl.fields[0]) {
-				if _, fieldValues, splitErr := td1sSplitSlottedBody(ref.values, ref.wide, 1); splitErr == nil {
-					if sc, ok := parseTemplateV1ExtendedNumericField(tpl.fields[0], fieldValues); ok {
-						valScalar = sc
-					}
+			tpl, tplErr := p.lookupTemplate(ref.templateID)
+			if tplErr != nil {
+				return tplErr
+			}
+			if len(tpl.fields) == 1 && isExtendedJSONNumberField(tpl.fields[0]) {
+				_, fieldValues, splitErr := td1sSplitSlottedBody(ref.values, ref.wide, 1)
+				if splitErr != nil {
+					return splitErr
+				}
+				if sc, ok := parseTemplateV1ExtendedNumericField(tpl.fields[0], fieldValues); ok {
+					valScalar = sc
 				}
 			}
 		}

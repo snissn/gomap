@@ -252,6 +252,9 @@ func compileScalarFilterExpr(expr *ScalarFilterExpr, addField func(string) int) 
 			}
 		}
 	case ScalarFilterOpExists:
+		if leaf.Value.Kind != ProjectedScalarBool {
+			return nil, errors.New("collections: ScalarFilterOpExists requires a boolean operand")
+		}
 		// Value.Bool selects true (must exist) vs false (must be missing).
 	case ScalarFilterOpPrefix:
 		if leaf.Value.Kind != ProjectedScalarString {
@@ -529,7 +532,11 @@ func newTopKHeap(specs []SortSpec, limit int) *topKHeap {
 		unlimited: limit <= 0,
 	}
 	if limit > 0 {
-		h.entries = make([]topKEntry, 0, limit)
+		initCap := limit
+		if initCap > 1024 {
+			initCap = 1024
+		}
+		h.entries = make([]topKEntry, 0, initCap)
 	}
 	return h
 }
@@ -751,6 +758,11 @@ func (c *Collection) QueryLateMaterialized(ctx context.Context, req LateMaterial
 			return LateMaterializedQueryResult{}, errors.New("collections: QueryLateMaterialized OrderBy field cannot be empty")
 		}
 	}
+	for _, pf := range req.ProjectFields {
+		if _, err := projSplitEscapedFieldPath(pf); err != nil {
+			return LateMaterializedQueryResult{}, err
+		}
+	}
 	combinator := req.IndexCombinator
 	if combinator == "" {
 		combinator = IndexedPredicateAnd
@@ -959,8 +971,16 @@ func (c *Collection) runNativeIndexOrderEarlyStop(
 	}
 	physicalVal, _ := r.capture.(backenddb.NativePhysicalValueReader)
 
-	seen := make(map[string]struct{}, topKLimit)
+	seenCap := topKLimit
+	if seenCap > 1024 {
+		seenCap = 1024
+	}
+	seen := make(map[string]struct{}, seenCap)
 	var collected []topKEntry
+	var revHeap *topKHeap
+	if plan.reverse {
+		revHeap = newTopKHeap(req.OrderBy, topKLimit)
+	}
 	var slots []ProjectedScalar
 	var candKeys []ProjectedScalar
 	if numScanFields > 0 {
@@ -986,32 +1006,45 @@ func (c *Collection) runNativeIndexOrderEarlyStop(
 			needProject := compiledFilter != nil || plan.reverse
 			var rawDoc []byte
 			if needProject {
-				entry, err := primRead.getEntry(docID, scratch, r.readLeaf)
-				if err != nil {
-					if errors.Is(err, tree.ErrKeyNotFound) {
+				var pendingHandled bool
+				if nativeTypedMeta(r.meta) {
+					var pErr error
+					rawDoc, pendingHandled, pErr = r.pendingTypedValueLocked(docID, true, nil)
+					if pErr != nil {
+						return false, pErr
+					}
+					if pendingHandled && rawDoc == nil {
 						return true, nil
 					}
-					return false, err
 				}
-				if entry.Flags&node.FlagTombstone != 0 {
-					return true, nil
-				}
-				if entry.Flags&node.FlagPointer != 0 {
-					if physicalVal == nil {
-						return false, backenddb.ErrNativeSemanticUnsupported
-					}
-					rawDoc, err = physicalVal.NativeValueAtPointer(entry.ValuePtr, nil)
+				if !pendingHandled {
+					entry, err := primRead.getEntry(docID, scratch, r.readLeaf)
 					if err != nil {
+						if errors.Is(err, tree.ErrKeyNotFound) {
+							return true, nil
+						}
 						return false, err
 					}
-					stats.PointerSortedReads++
-				} else {
-					rawDoc = entry.Value
-				}
-				if nativeColumnNeedsReconstruct(&r.meta) {
-					rawDoc, err = reconstructNativeDocLocked(r, docID, rawDoc)
-					if err != nil {
-						return false, err
+					if entry.Flags&node.FlagTombstone != 0 {
+						return true, nil
+					}
+					if entry.Flags&node.FlagPointer != 0 {
+						if physicalVal == nil {
+							return false, backenddb.ErrNativeSemanticUnsupported
+						}
+						rawDoc, err = physicalVal.NativeValueAtPointer(entry.ValuePtr, nil)
+						if err != nil {
+							return false, err
+						}
+						stats.PointerSortedReads++
+					} else {
+						rawDoc = entry.Value
+					}
+					if nativeColumnNeedsReconstruct(&r.meta) {
+						rawDoc, err = r.reconstructColumnDocument(docID, rawDoc)
+						if err != nil {
+							return false, err
+						}
 					}
 				}
 				stats.RowsExamined++
@@ -1049,23 +1082,20 @@ func (c *Collection) runNativeIndexOrderEarlyStop(
 			}
 
 			stats.FilterMatched++
-			stats.HeapAdmitted++
-			var e topKEntry
 			if plan.reverse {
-				e.assignFrom(docID, candKeys)
-			} else {
-				e.docID = bytes.Clone(docID)
-			}
-			collected = append(collected, e)
-
-			if len(collected) >= topKLimit {
-				if !plan.reverse {
-					return false, nil
-				}
-				if !haveBoundary {
+				revHeap.consider(docID, candKeys)
+				stats.HeapAdmitted = revHeap.admitted
+				if !haveBoundary && len(revHeap.entries) >= topKLimit {
 					haveBoundary = true
-					boundaryKeys = make([]ProjectedScalar, len(e.keys))
-					copy(boundaryKeys, e.keys)
+					var bEntry topKEntry
+					bEntry.assignFrom(docID, candKeys)
+					boundaryKeys = bEntry.keys
+				}
+			} else {
+				stats.HeapAdmitted++
+				collected = append(collected, topKEntry{docID: bytes.Clone(docID)})
+				if len(collected) >= topKLimit {
+					return false, nil
 				}
 			}
 			return true, nil
@@ -1075,13 +1105,14 @@ func (c *Collection) runNativeIndexOrderEarlyStop(
 		}
 	}
 
+	if plan.reverse {
+		if plan.requireFullTopK && len(revHeap.entries) < topKLimit {
+			return nil, false, nil
+		}
+		return sliceWinnerIDs(revHeap.sortedEntries(), req.Offset, req.Limit), true, nil
+	}
 	if plan.requireFullTopK && len(collected) < topKLimit {
 		return nil, false, nil
-	}
-	if plan.reverse && len(collected) > 1 {
-		sort.Slice(collected, func(i, j int) bool {
-			return compareTopKKeysAndID(collected[i].keys, collected[i].docID, collected[j].keys, collected[j].docID, req.OrderBy) < 0
-		})
 	}
 	return sliceWinnerIDs(collected, req.Offset, req.Limit), true, nil
 }
@@ -1292,9 +1323,25 @@ func fetchNativePrimaryDocsLocked(ctx context.Context, r *NativeJSONRead, ids []
 
 	docs := make([]resolvedPrimaryDoc, 0, len(ids))
 	ptrIndices := make([]int, 0)
+	typedMeta := nativeTypedMeta(r.meta)
 	for i, id := range ids {
 		if err := ctx.Err(); err != nil {
 			return nil, 0, err
+		}
+		if typedMeta {
+			if val, handled, err := r.pendingTypedValueLocked(id, true, nil); err != nil {
+				return nil, 0, err
+			} else if handled {
+				if val != nil {
+					docs = append(docs, resolvedPrimaryDoc{
+						idIndex:       i,
+						id:            id,
+						rawDoc:        val,
+						reconstructed: true,
+					})
+				}
+				continue
+			}
 		}
 		entry, err := primRead.getEntry(id, scratch, r.readLeaf)
 		if err != nil {
@@ -1351,7 +1398,10 @@ func fetchNativePrimaryDocsLocked(ctx context.Context, r *NativeJSONRead, ids []
 			if err := ctx.Err(); err != nil {
 				return nil, 0, err
 			}
-			reconstructed, err := reconstructNativeDocLocked(r, docs[i].id, docs[i].rawDoc)
+			if docs[i].reconstructed {
+				continue
+			}
+			reconstructed, err := r.reconstructColumnDocument(docs[i].id, docs[i].rawDoc)
 			if err != nil {
 				return nil, 0, err
 			}
@@ -1416,6 +1466,29 @@ func (c *Collection) materializeNativeWinners(
 // --- Legacy (non-native) snapshot-pinned execution ---
 
 func (c *Collection) queryLegacyLateMaterialized(
+	ctx context.Context,
+	req LateMaterializedQueryRequest,
+	combinator IndexedPredicateCombinator,
+	compiledFilter *compiledScalarFilter,
+	scanFields []string,
+	orderSlots []int,
+	workers int,
+) (LateMaterializedQueryResult, error) {
+	const maxConcurrentRetries = 32
+	for attempt := 0; attempt < maxConcurrentRetries; attempt++ {
+		res, err := c.queryLegacyLateMaterializedOnce(ctx, req, combinator, compiledFilter, scanFields, orderSlots, workers)
+		if err == nil || (!errors.Is(err, ErrConcurrentMutation) && !isConcurrentRootModification(err)) {
+			return res, err
+		}
+		if err := ctx.Err(); err != nil {
+			return LateMaterializedQueryResult{}, err
+		}
+		runtime.Gosched()
+	}
+	return c.queryLegacyLateMaterializedOnce(ctx, req, combinator, compiledFilter, scanFields, orderSlots, workers)
+}
+
+func (c *Collection) queryLegacyLateMaterializedOnce(
 	ctx context.Context,
 	req LateMaterializedQueryRequest,
 	combinator IndexedPredicateCombinator,
@@ -1535,8 +1608,16 @@ func (c *Collection) runLegacyIndexOrderEarlyStop(
 	stats *LateMaterializationStats,
 ) ([][]byte, bool, error) {
 	primRootName := collectionPrimaryRootName(catalog.meta.Name)
-	seen := make(map[string]struct{}, topKLimit)
+	seenCap := topKLimit
+	if seenCap > 1024 {
+		seenCap = 1024
+	}
+	seen := make(map[string]struct{}, seenCap)
 	var collected []topKEntry
+	var revHeap *topKHeap
+	if plan.reverse {
+		revHeap = newTopKHeap(req.OrderBy, topKLimit)
+	}
 	var slots []ProjectedScalar
 	var candKeys []ProjectedScalar
 	if numScanFields > 0 {
@@ -1620,23 +1701,20 @@ func (c *Collection) runLegacyIndexOrderEarlyStop(
 			}
 
 			stats.FilterMatched++
-			stats.HeapAdmitted++
-			var e topKEntry
 			if plan.reverse {
-				e.assignFrom(docID, candKeys)
-			} else {
-				e.docID = bytes.Clone(docID)
-			}
-			collected = append(collected, e)
-
-			if len(collected) >= topKLimit {
-				if !plan.reverse {
-					return false, nil
-				}
-				if !haveBoundary {
+				revHeap.consider(docID, candKeys)
+				stats.HeapAdmitted = revHeap.admitted
+				if !haveBoundary && len(revHeap.entries) >= topKLimit {
 					haveBoundary = true
-					boundaryKeys = make([]ProjectedScalar, len(e.keys))
-					copy(boundaryKeys, e.keys)
+					var bEntry topKEntry
+					bEntry.assignFrom(docID, candKeys)
+					boundaryKeys = bEntry.keys
+				}
+			} else {
+				stats.HeapAdmitted++
+				collected = append(collected, topKEntry{docID: bytes.Clone(docID)})
+				if len(collected) >= topKLimit {
+					return false, nil
 				}
 			}
 			return true, nil
@@ -1646,13 +1724,14 @@ func (c *Collection) runLegacyIndexOrderEarlyStop(
 		}
 	}
 
+	if plan.reverse {
+		if plan.requireFullTopK && len(revHeap.entries) < topKLimit {
+			return nil, false, nil
+		}
+		return sliceWinnerIDs(revHeap.sortedEntries(), req.Offset, req.Limit), true, nil
+	}
 	if plan.requireFullTopK && len(collected) < topKLimit {
 		return nil, false, nil
-	}
-	if plan.reverse && len(collected) > 1 {
-		sort.Slice(collected, func(i, j int) bool {
-			return compareTopKKeysAndID(collected[i].keys, collected[i].docID, collected[j].keys, collected[j].docID, req.OrderBy) < 0
-		})
 	}
 	return sliceWinnerIDs(collected, req.Offset, req.Limit), true, nil
 }
@@ -1756,7 +1835,7 @@ func (c *Collection) runLegacyParallelScanLateTopN(
 	workers int,
 	stats *LateMaterializationStats,
 ) ([][]byte, error) {
-	workerHeaps := make([]*topKHeap, workers)
+	workerHeaps := make([]*topKHeap, 1)
 	var totalExamined atomic.Int64
 	var totalMatched atomic.Int64
 
@@ -1983,14 +2062,4 @@ func buildMaterializedRows(
 		res.Rows = append(res.Rows, row)
 	}
 	return res, nil
-}
-
-func reconstructNativeDocLocked(r *NativeJSONRead, id, rawDoc []byte) ([]byte, error) {
-	if !nativeColumnNeedsReconstruct(&r.meta) {
-		return rawDoc, nil
-	}
-	if val, handled, err := r.pendingTypedValueLocked(id, nativeTypedMeta(r.meta), nil); handled || err != nil {
-		return val, err
-	}
-	return r.reconstructColumnDocument(id, rawDoc)
 }

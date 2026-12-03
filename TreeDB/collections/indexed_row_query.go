@@ -411,11 +411,12 @@ func predicateScanRanges(idx IndexDefinition, pred IndexedScalarPredicate) ([]ra
 }
 
 type resolvedPrimaryDoc struct {
-	idIndex int
-	id      []byte
-	entry   node.LeafEntry
-	isPtr   bool
-	rawDoc  []byte
+	idIndex       int
+	id            []byte
+	entry         node.LeafEntry
+	isPtr         bool
+	reconstructed bool
+	rawDoc        []byte
 }
 
 func (c *Collection) queryNativeRowsWithIndexes(
@@ -507,9 +508,25 @@ func (c *Collection) queryNativeRowsWithIndexes(
 
 	docs := make([]resolvedPrimaryDoc, 0, winners.Len())
 	ptrIndices := make([]int, 0)
+	typedMeta := nativeTypedMeta(r.meta)
 	for i, id := range winners.IDs {
 		if err := ctx.Err(); err != nil {
 			return res, nil, err
+		}
+		if typedMeta {
+			if val, handled, err := r.pendingTypedValueLocked(id, true, nil); err != nil {
+				return res, nil, err
+			} else if handled {
+				if val != nil {
+					docs = append(docs, resolvedPrimaryDoc{
+						idIndex:       i,
+						id:            id,
+						rawDoc:        val,
+						reconstructed: true,
+					})
+				}
+				continue
+			}
 		}
 		entry, err := primRead.getEntry(id, scratch, r.readLeaf)
 		if err != nil {
@@ -579,7 +596,10 @@ func (c *Collection) queryNativeRowsWithIndexes(
 			if err := ctx.Err(); err != nil {
 				return res, nil, err
 			}
-			reconstructed, err := reconstructNativeDocLocked(r, docs[i].id, docs[i].rawDoc)
+			if docs[i].reconstructed {
+				continue
+			}
+			reconstructed, err := r.reconstructColumnDocument(docs[i].id, docs[i].rawDoc)
 			if err != nil {
 				return res, nil, err
 			}

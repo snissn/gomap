@@ -1273,3 +1273,55 @@ func TestLateMaterializationAndIndexedQueryTypedReconstruction(t *testing.T) {
 		})
 	}
 }
+
+func TestLateMaterializationCodeRabbitHardening(t *testing.T) {
+	ctx := context.Background()
+	col, cleanup := openLateMatCollection(t, DocumentFormatJSON, true, []IndexDefinition{
+		{Name: "idx_score", Field: "score", ValueType: IndexValueInt64},
+	})
+	defer func() { _ = cleanup() }()
+	if _, err := col.InsertBatch(
+		[][]byte{[]byte("a"), []byte("b"), []byte("c")},
+		[][]byte{
+			[]byte(`{"_id":"a","score":10}`),
+			[]byte(`{"_id":"b","score":10}`),
+			[]byte(`{"_id":"c","score":10}`),
+		},
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	badExists := FilterLeaf("score", ScalarFilterOpExists, ScalarString("yes"))
+	if _, err := col.QueryLateMaterialized(ctx, LateMaterializedQueryRequest{Filter: &badExists}); err == nil {
+		t.Fatal("expected error for non-bool ScalarFilterOpExists")
+	}
+
+	if _, err := col.QueryLateMaterialized(ctx, LateMaterializedQueryRequest{
+		Offset:        100,
+		ProjectFields: []string{"x..y"},
+	}); err == nil {
+		t.Fatal("expected error for invalid ProjectFields path even on empty page")
+	}
+
+	resMax, err := col.QueryLateMaterialized(ctx, LateMaterializedQueryRequest{
+		OrderBy: []SortSpec{{Field: "score", Desc: true, NullsLast: true}},
+		Limit:   math.MaxInt,
+	})
+	if err != nil {
+		t.Fatalf("Limit math.MaxInt: %v", err)
+	}
+	if len(resMax.Rows) != 3 {
+		t.Fatalf("got %d rows, want 3", len(resMax.Rows))
+	}
+
+	resTie, err := col.QueryLateMaterialized(ctx, LateMaterializedQueryRequest{
+		OrderBy: []SortSpec{{Field: "score", Desc: true, NullsLast: true}},
+		Limit:   1,
+	})
+	if err != nil {
+		t.Fatalf("reverse tie-group: %v", err)
+	}
+	if len(resTie.Rows) != 1 || string(resTie.Rows[0].ID) != "a" {
+		t.Fatalf("reverse tie-group got %v, want [a]", resTie.Rows)
+	}
+}
