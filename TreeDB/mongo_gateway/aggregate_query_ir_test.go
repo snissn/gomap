@@ -1977,3 +1977,92 @@ func TestMongoGatewayAggregateReviewFixesRound4(t *testing.T) {
 		}
 	})
 }
+
+func TestMongoGatewayAggregateReviewFixesRound5(t *testing.T) {
+	_, client, cleanup := startOfficialDriverServerWithOptions(t, collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	db := client.Database("r5agg")
+	docs := db.Collection("docs")
+	items := db.Collection("items")
+
+	ts := bson.DateTime(1700000000000)
+	if _, err := docs.InsertMany(ctx, []any{
+		bson.D{{Key: "_id", Value: "a"}, {Key: "d", Value: ts}, {Key: "keys", Value: bson.A{int32(2), int32(2)}}},
+	}); err != nil {
+		t.Fatalf("InsertMany docs: %v", err)
+	}
+	if _, err := items.InsertMany(ctx, []any{
+		bson.D{{Key: "_id", Value: "i1"}, {Key: "key", Value: int32(2)}},
+	}); err != nil {
+		t.Fatalf("InsertMany items: %v", err)
+	}
+
+	t.Run("DeduplicateRepeatedLocalArrayLookup", func(t *testing.T) {
+		cur, err := docs.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$lookup", Value: bson.D{
+				{Key: "from", Value: "items"},
+				{Key: "localField", Value: "keys"},
+				{Key: "foreignField", Value: "key"},
+				{Key: "as", Value: "matched"},
+			}}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate lookup: %v", err)
+		}
+		var rows []bson.M
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("All: %v", err)
+		}
+		mArr, _ := rows[0]["matched"].(bson.A)
+		if len(rows) != 1 || len(mArr) != 1 {
+			t.Fatalf("got %d matches, want 1: %+v", len(mArr), rows)
+		}
+	})
+
+	t.Run("PreserveBSONDateTime", func(t *testing.T) {
+		cur, err := docs.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$project", Value: bson.D{{Key: "_id", Value: int32(0)}, {Key: "d", Value: int32(1)}, {Key: "copy", Value: "$d"}}}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate DateTime: %v", err)
+		}
+		var rows []bson.M
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("All: %v", err)
+		}
+		if len(rows) != 1 {
+			t.Fatalf("got %d rows, want 1", len(rows))
+		}
+		d1, ok1 := rows[0]["d"].(bson.DateTime)
+		d2, ok2 := rows[0]["copy"].(bson.DateTime)
+		if !ok1 || !ok2 || d1 != ts || d2 != ts {
+			t.Fatalf("got d=%T(%v) copy=%T(%v), want bson.DateTime(%v)", rows[0]["d"], rows[0]["d"], rows[0]["copy"], rows[0]["copy"], ts)
+		}
+	})
+
+	t.Run("MissingForeignCollectionEmptyLookup", func(t *testing.T) {
+		cur, err := docs.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$lookup", Value: bson.D{
+				{Key: "from", Value: "does_not_exist"},
+				{Key: "localField", Value: "_id"},
+				{Key: "foreignField", Value: "ref"},
+				{Key: "as", Value: "joined"},
+			}}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate missing foreign lookup: %v", err)
+		}
+		var rows []bson.M
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("All: %v", err)
+		}
+		jArr, ok := rows[0]["joined"].(bson.A)
+		if len(rows) != 1 || !ok || len(jArr) != 0 {
+			t.Fatalf("got %+v, want 1 row with empty joined array", rows)
+		}
+	})
+}

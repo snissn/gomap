@@ -2280,7 +2280,7 @@ func TestReviewFixesRound11_BSONCoveringMinMaxBytesBoundAndStageShadowing(t *tes
 		if err != nil {
 			t.Fatalf("MIN(x) on BSON failed: %v", err)
 		}
-		if len(resMin.Rows) != 1 || resMin.Rows[0].Values[0].Kind != query.KindInt64 || resMin.Rows[0].Values[0].I64 != 0 {
+		if len(resMin.Rows) != 1 || resMin.Rows[0].Values[0].Kind != query.KindDateTime || resMin.Rows[0].Values[0].I64 != 0 {
 			t.Fatalf("MIN(x) on BSON got %+v, want 0", resMin.Rows)
 		}
 	})

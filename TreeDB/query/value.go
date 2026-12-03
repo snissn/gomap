@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"strconv"
+	"time"
 	"unsafe"
 
 	"github.com/snissn/gomap/TreeDB/collections"
@@ -25,6 +26,7 @@ const (
 	KindBytes
 	KindArray
 	KindObject
+	KindDateTime
 )
 
 // String returns the human-readable name of k.
@@ -48,6 +50,8 @@ func (k ValueKind) String() string {
 		return "array"
 	case KindObject:
 		return "object"
+	case KindDateTime:
+		return "datetime"
 	default:
 		return fmt.Sprintf("unknown(%d)", k)
 	}
@@ -77,6 +81,9 @@ func BoolValue(b bool) Value { return Value{Kind: KindBool, Bool: b} }
 
 // Int64Value returns a KindInt64 Value.
 func Int64Value(n int64) Value { return Value{Kind: KindInt64, I64: n} }
+
+// DateTimeValue returns a KindDateTime Value (milliseconds since Unix epoch).
+func DateTimeValue(ms int64) Value { return Value{Kind: KindDateTime, I64: ms} }
 
 // Float64Value returns a KindFloat64 Value.
 func Float64Value(f float64) Value { return Value{Kind: KindFloat64, F64: f} }
@@ -268,6 +275,8 @@ func ValueToAny(v Value) any {
 		return v.Bool
 	case KindInt64:
 		return v.I64
+	case KindDateTime:
+		return time.UnixMilli(v.I64).UTC()
 	case KindFloat64:
 		return v.F64
 	case KindString:
@@ -335,7 +344,7 @@ func bsonTypeRank(k ValueKind) uint8 {
 	switch k {
 	case KindMissing, KindNull:
 		return 1
-	case KindInt64, KindFloat64:
+	case KindInt64, KindFloat64, KindDateTime:
 		return 2
 	case KindString:
 		return 3
@@ -397,7 +406,9 @@ func compareInt64Float64(i int64, f float64) int {
 }
 
 func compareNumbers(a, b Value) int {
-	if a.Kind == KindInt64 && b.Kind == KindInt64 {
+	aInt := a.Kind == KindInt64 || a.Kind == KindDateTime
+	bInt := b.Kind == KindInt64 || b.Kind == KindDateTime
+	if aInt && bInt {
 		if a.I64 < b.I64 {
 			return -1
 		}
@@ -406,10 +417,10 @@ func compareNumbers(a, b Value) int {
 		}
 		return 0
 	}
-	if a.Kind == KindInt64 && b.Kind == KindFloat64 {
+	if aInt && b.Kind == KindFloat64 {
 		return compareInt64Float64(a.I64, b.F64)
 	}
-	if a.Kind == KindFloat64 && b.Kind == KindInt64 {
+	if a.Kind == KindFloat64 && bInt {
 		return -compareInt64Float64(b.I64, a.F64)
 	}
 	af, bf := a.F64, b.F64

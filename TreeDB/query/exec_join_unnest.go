@@ -3,6 +3,7 @@ package query
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -181,7 +182,7 @@ func bsonCoreValueToQueryValue(rv bsoncore.Value, arena *ByteArena) (Value, erro
 		return Float64Value(f), nil
 	case bsoncore.TypeDateTime:
 		dt, _ := rv.DateTimeOK()
-		return Int64Value(dt), nil
+		return DateTimeValue(dt), nil
 	case bsoncore.TypeString:
 		s, _ := rv.StringValueOK()
 		if arena != nil {
@@ -333,6 +334,12 @@ func (cp *CompiledPlan) applyLookup(
 	}
 	foreignCol, err := cp.resolver.OpenCollection(spec.ForeignCollection)
 	if err != nil {
+		if errors.Is(err, collections.ErrCollectionNotFound) && spec.JoinKind == JoinLeftArray {
+			for i := range rows {
+				rows[i].tuple[cp.lookupAsIdx] = ArrayValue([]Value{})
+			}
+			return rows, nil
+		}
 		return nil, fmt.Errorf("%w: open foreign collection %q: %v", ErrUnsupportedPlan, spec.ForeignCollection, err)
 	}
 	if foreignCol == nil {
@@ -740,7 +747,17 @@ func (cp *CompiledPlan) applyLookup(
 		}
 		matchScratch = matchScratch[:0]
 		if cp.opts.NullSemantics == NullSemanticsMongo && lv.Kind == KindArray {
-			for _, elem := range lv.Elems {
+			for ei, elem := range lv.Elems {
+				dup := false
+				for pi := 0; pi < ei; pi++ {
+					if ValuesEqualForGroup(lv.Elems[pi], elem, cp.opts.NullSemantics) {
+						dup = true
+						break
+					}
+				}
+				if dup {
+					continue
+				}
 				h := HashValue(elem)
 				for _, m := range foreignMap[h] {
 					if ValuesEqualForGroup(m.key, elem, cp.opts.NullSemantics) {
