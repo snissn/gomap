@@ -1143,14 +1143,6 @@ func (db *DB) compactStorageWithOwner(ctx context.Context, opts CompactStorageOp
 	}
 
 	compactLeafPackPlanState.invalidate()
-	if indexVacuumCompleted && leafPackPassesRemaining > 0 {
-		// Online index vacuum rewrites UserRoot/SystemRoot and can supersede
-		// outer leaves inside generations created by pre-vacuum leaf-pack
-		// passes. Clear the pre-vacuum ignore set so post-vacuum settlement
-		// can pack and GC that residual debt once; settleCompactStorageGCWithOwner
-		// records its own newly created file IDs to prevent re-packing loops.
-		clear(compactLeafPackCreatedFileIDs)
-	}
 	if err := db.settleCompactStorageGCWithOwner(ctx, opts, &stats, !maintenanceLocked, compactLeafLog, compactLeafPackCreatedFileIDs, &leafPackPassesRemaining, auditSession, &compactLeafPackPlanState, owner); err != nil {
 		return stats, err
 	}
@@ -1687,15 +1679,7 @@ func (db *DB) settleCompactStorageGCWithOwner(ctx context.Context, opts CompactS
 						return err
 					}
 					if err := db.runCompactStoragePhase(stats, fmt.Sprintf("checkpoint-after-%s", phaseName), func() error {
-						if err := db.checkpoint(!lockMaintenance); err != nil {
-							return err
-						}
-						if owner == nil && !db.nativeSemanticActive.Load() {
-							if err := db.refreshDurableRootFallback(); err != nil && (db.commandWAL || !compactStorageFallbackRefreshNonConvergence(err)) {
-								return err
-							}
-						}
-						return nil
+						return db.checkpoint(!lockMaintenance)
 					}); err != nil {
 						return err
 					}

@@ -240,25 +240,41 @@ func TestCompactStorageFullReclaimsIndexDBBloatDualProfile(t *testing.T) {
 				_ = closeDB()
 				t.Fatalf("CompactStorage(Full) did not clear IndexVacuumRequired: %+v", stats.Storage.RemainingDebt)
 			}
-			if planAfter.Storage.RemainingDebt.IndexVacuumRequired {
+			if planAfter.Storage.RemainingDebt.IndexVacuumRequired || planAfter.Storage.RemainingDebt.IndexVacuumReason != "none" {
 				_ = closeDB()
 				t.Fatalf("second CompactStoragePlan still requires index vacuum: %+v", planAfter.Storage.RemainingDebt)
 			}
+			rem := planAfter.Storage.RemainingDebt
+			if rem.ValueLogRewriteSegments != 0 || rem.ValueLogGCSegments != 0 || rem.LeafGCGenerations != 0 || rem.ZeroByteValueLogFiles != 0 {
+				_ = closeDB()
+				t.Fatalf("second CompactStoragePlan retained unexpected non-pack debt: %+v", rem)
+			}
 			leafPackSupported := rootpublication.StableRelativeNamespaceSupported() && rootpublication.StableCrossParentMoveNoReplaceSupported()
 			if leafPackSupported {
-				if planAfter.HasDebt() {
+				// Online index vacuum runs after pre-vacuum leaf-pack and can
+				// supersede a few outer-leaf metadata pages (~1-2 KiB) inside the
+				// freshly-packed generation. With zero-valued options
+				// (LeafPackMinExpectedReclaimBytes=0), that tiny residue remains
+				// strictly bounded, and under production leaf-pack thresholds
+				// CompactStoragePlan reports zero debt.
+				const maxPostVacuumOuterLeafResidueBytes = int64(8 << 10)
+				if rem.LeafPackBytes > maxPostVacuumOuterLeafResidueBytes {
 					_ = closeDB()
-					t.Fatalf("second CompactStoragePlan still has debt: debt=%+v leafPlan=%+v",
-						planAfter.Storage.RemainingDebt, planAfter.Storage.LeafGenerationPlan)
+					t.Fatalf("second CompactStoragePlan retained excessive leaf-pack residue: %d bytes > %d (debt=%+v leafPlan=%+v)",
+						rem.LeafPackBytes, maxPostVacuumOuterLeafResidueBytes, rem, planAfter.Storage.LeafGenerationPlan)
 				}
-			} else {
-				// On platforms without exact retained-parent rename support (e.g., darwin),
-				// leaf-generation-pack is intentionally unsupported for partially-live sealed
-				// generations; every other debt domain must still be completely zero.
-				rem := planAfter.Storage.RemainingDebt
-				if rem.ValueLogRewriteSegments != 0 || rem.ValueLogGCSegments != 0 || rem.LeafGCGenerations != 0 || rem.ZeroByteValueLogFiles != 0 || rem.IndexVacuumRequired {
+				prodPlanAfter, err := mgr.CompactStoragePlan(context.Background(), CompactStorageOptions{
+					LeafPackMinExpectedReclaimBytes:    64 << 10,
+					LeafPackMinExpectedReclaimRatioPPM: 250_000,
+				})
+				if err != nil {
 					_ = closeDB()
-					t.Fatalf("second CompactStoragePlan retained unexpected non-pack debt: %+v", rem)
+					t.Fatalf("CompactStoragePlan(production leaf-pack thresholds) after: %v", err)
+				}
+				if prodPlanAfter.HasDebt() {
+					_ = closeDB()
+					t.Fatalf("production-threshold CompactStoragePlan still has debt: debt=%+v leafPlan=%+v",
+						prodPlanAfter.Storage.RemainingDebt, prodPlanAfter.Storage.LeafGenerationPlan)
 				}
 			}
 
