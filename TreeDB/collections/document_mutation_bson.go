@@ -44,6 +44,9 @@ func putBSONMutationBuf(bp *[]byte) {
 // documentMutationToBSONSetFields converts a pure top-level $set mutation into
 // []BSONSetField so MutateDocument can use the existing UpdateBSONSet fast path.
 func documentMutationToBSONSetFields(mut DocumentMutation) ([]BSONSetField, bool) {
+	if hasDuplicateMutationPaths(mut.Ops) {
+		return nil, false
+	}
 	fields := make([]BSONSetField, 0, len(mut.Ops))
 	for i := range mut.Ops {
 		op := &mut.Ops[i]
@@ -1029,9 +1032,29 @@ func bsonValuesEqual(a, b any) bool {
 	if a == nil || b == nil {
 		return false
 	}
-	// Exact numeric cross-type equality (int32, int64, float64) without float64 rounding.
-	if ai, af, aInt, aok := anyToBSONNumeric(a); aok {
-		bi, bf, bInt, bok := anyToBSONNumeric(b)
+	// Exact numeric cross-type equality (int32, int64, float64, Decimal128) without float64 rounding.
+	ai, af, aInt, aok := anyToBSONNumeric(a)
+	bi, bf, bInt, bok := anyToBSONNumeric(b)
+	_, aDec := a.(bson.Decimal128)
+	_, bDec := b.(bson.Decimal128)
+	if aDec || bDec {
+		if !(aok || aDec) || !(bok || bDec) {
+			return false
+		}
+		ta, ba, errA := bson.MarshalValue(a)
+		tb, bb, errB := bson.MarshalValue(b)
+		if errA != nil || errB != nil {
+			return false
+		}
+		var aBuf, bBuf [32]byte
+		kA, errA := appendCanonicalBSONIndexNumberV2(aBuf[:0], bson.RawValue{Type: ta, Value: ba})
+		kB, errB := appendCanonicalBSONIndexNumberV2(bBuf[:0], bson.RawValue{Type: tb, Value: bb})
+		if errA == nil && errB == nil {
+			return bytes.Equal(kA, kB)
+		}
+		return ta == tb && bytes.Equal(ba, bb)
+	}
+	if aok {
 		if !bok {
 			return false
 		}
@@ -1049,7 +1072,7 @@ func bsonValuesEqual(a, b any) bool {
 		}
 		return af == bf
 	}
-	if _, _, _, bok := anyToBSONNumeric(b); bok {
+	if bok {
 		return false
 	}
 	ta, ba, errA := bson.MarshalValue(a)

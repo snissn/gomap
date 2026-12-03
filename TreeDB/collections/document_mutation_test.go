@@ -14,6 +14,7 @@ import (
 	treedb "github.com/snissn/gomap/TreeDB"
 	backenddb "github.com/snissn/gomap/TreeDB/db"
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
 )
 
 func openTestCollectionManagerForTier1(t testing.TB, native bool) (*CollectionManager, func()) {
@@ -1160,5 +1161,154 @@ func TestCollidedFilteredUpsertDuplicatePathsAndInt64DoublePrecision(t *testing.
 	}
 	if fieldValuesEqual(decDist.Values[0], decDist.Values[1]) {
 		t.Fatalf("covering Distinct collapsed distinct Decimal128 values: %+v", decDist.Values)
+	}
+
+	// 4. Decimal128 values with different scales (1.0 vs 1.00) must compare equal
+	// in both unindexed Distinct and indexed BSONOrderedV2 Distinct, as well as
+	// BSON $addToSet/$pull array operations.
+	for _, indexed := range []bool{false, true} {
+		name := "dec_scale_unindexed"
+		var idxs []IndexDefinition
+		if indexed {
+			name = "dec_scale_indexed"
+			idxs = []IndexDefinition{{Name: "idx_d", Field: "d", ValueType: IndexValueBSONOrderedV2}}
+		}
+		if _, err := mgr.CreateCollection(&CollectionMeta{
+			Name:    name,
+			Options: CollectionOptions{DocumentFormat: DocumentFormatBSON},
+			Indexes: idxs,
+		}); err != nil {
+			t.Fatalf("CreateCollection %s: %v", name, err)
+		}
+		sc, err := mgr.OpenCollection(name)
+		if err != nil {
+			t.Fatalf("OpenCollection %s: %v", name, err)
+		}
+		da, _ := bson.ParseDecimal128("1.0")
+		dbv, _ := bson.ParseDecimal128("1.00")
+		for _, row := range []struct {
+			id string
+			v  bson.Decimal128
+		}{{"s1", da}, {"s2", dbv}} {
+			raw, err := bson.Marshal(bson.D{{Key: "_id", Value: row.id}, {Key: "d", Value: row.v}, {Key: "arr", Value: bson.A{da}}})
+			if err != nil {
+				t.Fatalf("marshal %s: %v", row.id, err)
+			}
+			if _, err := sc.Insert([]byte(row.id), raw); err != nil {
+				t.Fatalf("insert %s: %v", row.id, err)
+			}
+		}
+		gotDist, err := sc.Distinct(ctx, "d", DocumentFilter{}, DistinctOptions{})
+		if err != nil || len(gotDist.Values) != 1 || gotDist.Covering != indexed {
+			t.Fatalf("%s Distinct=(%+v, %v), want 1 value covering=%t", name, gotDist, err, indexed)
+		}
+		if !indexed {
+			h, l := dbv.GetBytes()
+			fv100 := FieldRawBSON(byte(bson.TypeDecimal128), bsoncore.AppendDecimal128(nil, h, l))
+			addRes, err := sc.MutateDocument([]byte("s1"), DocumentMutation{
+				Ops: []FieldMutation{{Op: FieldOpAddToSet, Path: "arr", Value: fv100}},
+			}, MutateOptions{})
+			if err != nil || addRes.ModifiedCount != 0 {
+				t.Fatalf("Decimal128 $addToSet 1.00 onto [1.0]=(%+v, %v), want ModifiedCount=0", addRes, err)
+			}
+			pullRes, err := sc.MutateDocument([]byte("s1"), DocumentMutation{
+				Ops: []FieldMutation{{Op: FieldOpPull, Path: "arr", Value: fv100}},
+			}, MutateOptions{})
+			if err != nil || pullRes.ModifiedCount != 1 {
+				t.Fatalf("Decimal128 $pull 1.00 from [1.0]=(%+v, %v), want ModifiedCount=1", pullRes, err)
+			}
+		}
+	}
+}
+
+func TestDocumentMutationDuplicateAndConflictingPathsAllFormats(t *testing.T) {
+	ctx := context.Background()
+	for _, format := range []DocumentFormat{DocumentFormatTemplateV1, DocumentFormatBSON, DocumentFormatJSON} {
+		t.Run(string(format), func(t *testing.T) {
+			mgr, cleanup := openTestCollectionManagerForTier1(t, false)
+			defer cleanup()
+			if _, err := mgr.CreateCollection(&CollectionMeta{
+				Name:    "dups",
+				Options: CollectionOptions{DocumentFormat: format},
+			}); err != nil {
+				t.Fatalf("CreateCollection: %v", err)
+			}
+			c, err := mgr.OpenCollection("dups")
+			if err != nil {
+				t.Fatalf("OpenCollection: %v", err)
+			}
+			readMap := func(id string) map[string]any {
+				t.Helper()
+				raw, err := c.Get([]byte(id))
+				if err != nil || raw == nil {
+					t.Fatalf("Get %s=(%v, %v)", id, raw != nil, err)
+				}
+				return decodeTestDocToMap(t, c, format, raw)
+			}
+			if _, err := c.Insert([]byte("d1"), encodeTestDocForFormat(t, format, `{"_id":"d1","a":10}`)); err != nil {
+				t.Fatalf("Insert d1: %v", err)
+			}
+			if _, err := c.Insert([]byte("d2"), encodeTestDocForFormat(t, format, `{"_id":"d2","a":20}`)); err != nil {
+				t.Fatalf("Insert d2: %v", err)
+			}
+
+			// Duplicate $inc on the same path via MutateDocument.
+			dupInc := DocumentMutation{
+				Ops: []FieldMutation{
+					{Op: FieldOpInc, Path: "a", Value: FieldInt64(2)},
+					{Op: FieldOpInc, Path: "a", Value: FieldInt64(3)},
+				},
+			}
+			res, err := c.MutateDocument([]byte("d1"), dupInc, MutateOptions{})
+			if err != nil || res.MatchedCount != 1 || res.ModifiedCount != 1 {
+				t.Fatalf("MutateDocument duplicate $inc=(%+v, %v), want matched=1 modified=1", res, err)
+			}
+			if m := readMap("d1"); m["a"] != float64(15) {
+				t.Fatalf("d1 after duplicate $inc: a=%v want 15", m["a"])
+			}
+
+			// Duplicate $inc on empty-filter MutateByFilter.
+			resF, err := c.MutateByFilter(ctx, DocumentFilter{}, dupInc, MutateByFilterOptions{Multi: true})
+			if err != nil || resF.MatchedCount != 2 || resF.ModifiedCount != 2 {
+				t.Fatalf("MutateByFilter duplicate $inc=(%+v, %v), want matched=2 modified=2", resF, err)
+			}
+			if m := readMap("d1"); m["a"] != float64(20) {
+				t.Fatalf("d1 after filter duplicate $inc: a=%v want 20", m["a"])
+			}
+			if m := readMap("d2"); m["a"] != float64(25) {
+				t.Fatalf("d2 after filter duplicate $inc: a=%v want 25", m["a"])
+			}
+
+			// Duplicate top-level $set on the same path (exercises BSON UpdateBSONSet fallback).
+			dupSet := DocumentMutation{
+				Ops: []FieldMutation{
+					{Op: FieldOpSet, Path: "a", Value: FieldInt64(100)},
+					{Op: FieldOpSet, Path: "a", Value: FieldInt64(200)},
+				},
+			}
+			resS, err := c.MutateDocument([]byte("d1"), dupSet, MutateOptions{})
+			if err != nil || resS.MatchedCount != 1 || resS.ModifiedCount != 1 {
+				t.Fatalf("MutateDocument duplicate $set=(%+v, %v)", resS, err)
+			}
+			if m := readMap("d1"); m["a"] != float64(200) {
+				t.Fatalf("d1 after duplicate $set: a=%v want 200", m["a"])
+			}
+
+			// Conflicting parent+child paths ($set nested then $set nested.b) must succeed sequentially.
+			conflicting := DocumentMutation{
+				Ops: []FieldMutation{
+					{Op: FieldOpSet, Path: "nested", Value: FieldRawJSON([]byte(`{}`))},
+					{Op: FieldOpSet, Path: "nested.b", Value: FieldInt64(7)},
+				},
+			}
+			resC, err := c.MutateDocument([]byte("d2"), conflicting, MutateOptions{})
+			if err != nil || resC.MatchedCount != 1 || resC.ModifiedCount != 1 {
+				t.Fatalf("MutateDocument parent+child=(%+v, %v)", resC, err)
+			}
+			nested, ok := readMap("d2")["nested"].(map[string]any)
+			if !ok || nested["b"] != float64(7) {
+				t.Fatalf("d2 after parent+child: nested=%#v want b=7", nested)
+			}
+		})
 	}
 }

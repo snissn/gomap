@@ -629,3 +629,126 @@ func TestDropCollectionPreservesUnrelatedCursors(t *testing.T) {
 		t.Fatalf("CursorNext keep after dropping unrelated collection=(%+v, %v), want 1 document", page2, err)
 	}
 }
+
+func TestNativeRetryWriteCacheBoundsErrorPayloads(t *testing.T) {
+	var cache nativeRetryWriteCache
+	var sid [16]byte
+	copy(sid[:], "err-budget-00001")
+
+	hugeReason := strings.Repeat("x", 64<<10)
+	hugeErr := protocolError(iwire.ErrInvalidCommand, "invalid path: %s", hugeReason)
+
+	for stmt := int32(0); stmt < retryCacheMaxStmtsPerSession; stmt++ {
+		key := RetryWriteKey{SessionUUID: sid, TxnNumber: 1, StmtID: stmt}
+		outcome, _, _, res, err := cache.Reserve(key, iwire.CommandMutateDocuments, 0, nil)
+		if err != nil || outcome != retryOutcomeExecute || res == nil {
+			t.Fatalf("stmt %d Reserve=(%v, %v, %v)", stmt, outcome, res, err)
+		}
+		cache.Complete(res, nil, 0, hugeErr)
+	}
+
+	sh := cache.shardFor(sid)
+	sh.mu.Lock()
+	sess := sh.sessions[sid]
+	sessBytes := sess.bytes
+	shBytes := sh.bytes
+	sh.mu.Unlock()
+
+	wantPerStmt := retryUncachedEntryOverhead + retryCacheMaxErrorBytes
+	wantTotal := retryCacheMaxStmtsPerSession * wantPerStmt
+	if sessBytes != wantTotal || shBytes != wantTotal {
+		t.Fatalf("accounted bytes=(sess=%d, shard=%d), want %d", sessBytes, shBytes, wantTotal)
+	}
+	if sessBytes > retryCacheMaxBytesPerSession {
+		t.Fatalf("sessBytes %d exceeded retryCacheMaxBytesPerSession %d", sessBytes, retryCacheMaxBytesPerSession)
+	}
+
+	// Replaying a cached failure returns bounded message with original wire code & retryability.
+	outcome, _, _, _, replayErr := cache.Reserve(RetryWriteKey{SessionUUID: sid, TxnNumber: 1, StmtID: 0}, iwire.CommandMutateDocuments, 0, nil)
+	if outcome != retryOutcomeReplay || replayErr == nil {
+		t.Fatalf("replay Reserve=(%v, %v), want replay error", outcome, replayErr)
+	}
+	if code := errorCodeFor(replayErr); code != iwire.ErrInvalidCommand {
+		t.Fatalf("replayed error code=%d want %d", code, iwire.ErrInvalidCommand)
+	}
+	if retryableError(replayErr, errorCodeFor(replayErr)) {
+		t.Fatalf("replayed ErrInvalidCommand unexpectedly retryable")
+	}
+	if len(replayErr.Error()) > retryCacheMaxErrorBytes {
+		t.Fatalf("replayed error message length=%d exceeds %d", len(replayErr.Error()), retryCacheMaxErrorBytes)
+	}
+
+	// Non-retryable ErrRecoveryRequired must remain non-retryable on replay.
+	var sid2 [16]byte
+	copy(sid2[:], "err-budget-00002")
+	kRec := RetryWriteKey{SessionUUID: sid2, TxnNumber: 1, StmtID: 0}
+	_, _, _, resRec, err := cache.Reserve(kRec, iwire.CommandMutateDocuments, 0, nil)
+	if err != nil {
+		t.Fatalf("Reserve recovery: %v", err)
+	}
+	cache.Complete(resRec, nil, 0, collections.ErrRecoveryRequired)
+	_, _, _, _, replayRec := cache.Reserve(kRec, iwire.CommandMutateDocuments, 0, nil)
+	if code := errorCodeFor(replayRec); code != iwire.ErrDurabilityUnavailable {
+		t.Fatalf("replayed recovery code=%d want %d", code, iwire.ErrDurabilityUnavailable)
+	}
+	if retryableError(replayRec, errorCodeFor(replayRec)) {
+		t.Fatalf("replayed ErrRecoveryRequired must remain non-retryable")
+	}
+}
+
+func TestNativeWireOpenScanFilterAllFormats(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	for _, format := range []collections.DocumentFormat{
+		collections.DocumentFormatTemplateV1,
+		collections.DocumentFormatBSON,
+		collections.DocumentFormatJSON,
+	} {
+		t.Run(string(format), func(t *testing.T) {
+			client, _, _ := serveCollectionPipe(t)
+			if err := client.Hello(ctx); err != nil {
+				t.Fatalf("Hello: %v", err)
+			}
+			if _, err := client.CreateCollection(ctx, collections.CollectionMeta{
+				Name:    "users",
+				Options: collections.CollectionOptions{DocumentFormat: format},
+			}); err != nil {
+				t.Fatalf("CreateCollection: %v", err)
+			}
+			ids := [][]byte{[]byte("u1"), []byte("u2"), []byte("u3"), []byte("u4"), []byte("u5")}
+			docs := [][]byte{
+				encodeWireTestDoc(t, format, `{"_id":"u1","age":19}`),
+				encodeWireTestDoc(t, format, `{"_id":"u2","age":25}`),
+				encodeWireTestDoc(t, format, `{"_id":"u3","age":30}`),
+				encodeWireTestDoc(t, format, `{"_id":"u4","age":35}`),
+				encodeWireTestDoc(t, format, `{"_id":"u5","age":40}`),
+			}
+			if _, err := client.InsertBatch(ctx, "users", format, ids, docs, AckVisible); err != nil {
+				t.Fatalf("InsertBatch: %v", err)
+			}
+
+			filter := collections.DocumentFilter{
+				Predicates: []collections.FieldPredicate{
+					{Field: "age", Op: collections.FilterOpGte, Value: collections.FieldInt64(25)},
+				},
+			}
+
+			// resultLimit=3 with batch size 2 exercises both server-side limit and cursor pagination.
+			page1, err := client.OpenScanFilter(ctx, "users", filter, 3, CursorLimits{MaxItems: 2})
+			if err != nil {
+				t.Fatalf("OpenScanFilter: %v", err)
+			}
+			if len(page1.Docs) != 2 || !page1.Cursor.HasMore || page1.Cursor.CursorID == 0 {
+				t.Fatalf("page1=(len=%d, hasMore=%t, cursor=%d), want len=2 hasMore=true", len(page1.Docs), page1.Cursor.HasMore, page1.Cursor.CursorID)
+			}
+			page2, err := client.CursorNext(ctx, page1.Cursor.CursorID, CursorLimits{MaxItems: 2})
+			if err != nil {
+				t.Fatalf("CursorNext: %v", err)
+			}
+			if len(page2.Docs) != 1 || page2.Cursor.HasMore {
+				t.Fatalf("page2=(len=%d, hasMore=%t), want len=1 hasMore=false", len(page2.Docs), page2.Cursor.HasMore)
+			}
+		})
+	}
+}

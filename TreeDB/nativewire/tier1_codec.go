@@ -1279,3 +1279,30 @@ func decodeEndRetrySessionsReq(raw []byte) ([][16]byte, error) {
 	}
 	return out, nil
 }
+
+// --- OpenScanFilter wire payload ---
+
+func appendScanFilterReq(dst []byte, filter collections.DocumentFilter, limit int) []byte {
+	dst = appendDocumentFilter(dst, filter)
+	dst = appendVarintU64(dst, uint64(limit))
+	return dst
+}
+
+func decodeScanFilterReq(raw []byte) (collections.DocumentFilter, int, error) {
+	r := tier1Reader{b: raw}
+	filter, err := r.readDocumentFilter()
+	if err != nil {
+		return collections.DocumentFilter{}, 0, err
+	}
+	limitU64, err := r.readUvarint()
+	if err != nil {
+		return collections.DocumentFilter{}, 0, err
+	}
+	if limitU64 > uint64(maxInt) {
+		return collections.DocumentFilter{}, 0, protocolError(iwire.ErrInvalidCommand, "scan filter limit %d overflows int", limitU64)
+	}
+	if r.off != len(r.b) {
+		return collections.DocumentFilter{}, 0, protocolError(iwire.ErrMalformedFrame, "trailing %d bytes in scan filter payload", len(r.b)-r.off)
+	}
+	return filter, int(limitU64), nil
+}

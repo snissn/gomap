@@ -205,6 +205,82 @@ func (c *Collection) CountDocuments(ctx context.Context, filter DocumentFilter, 
 	return res, nil
 }
 
+// ScanDocumentsByFilter scans primary collection documents matching filter up
+// to maxScan inspected documents (bounded by filter.MaxScanDocuments when
+// smaller) and stops early once maxResults matching documents are collected
+// (when maxResults > 0). The returned truncated flag reports whether the scan
+// hit the maxScan bound before exhausting the collection or reaching maxResults.
+func (c *Collection) ScanDocumentsByFilter(ctx context.Context, filter DocumentFilter, maxResults int, maxScan int) ([]DocumentRecord, bool, error) {
+	if c == nil {
+		return nil, false, errCollectionNil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	if maxResults < 0 {
+		return nil, false, fmt.Errorf("collections: max results must not be negative")
+	}
+	for i := range filter.Predicates {
+		if err := validateMutationPath(filter.Predicates[i].Field); err != nil {
+			return nil, false, fmt.Errorf("collections: invalid filter field %q: %w", filter.Predicates[i].Field, err)
+		}
+	}
+	scanCap := maxScan
+	if filter.MaxScanDocuments > 0 && (scanCap <= 0 || filter.MaxScanDocuments < scanCap) {
+		scanCap = filter.MaxScanDocuments
+	}
+	if scanCap <= 0 {
+		scanCap = math.MaxInt
+	}
+
+	meta := c.currentMeta()
+	format := normalizedDocumentFormat(meta.Options.DocumentFormat)
+	var mat *StoredDocumentJSONMaterializer
+	if format == DocumentFormatTemplateV1 {
+		var err error
+		mat, err = c.NewStoredDocumentJSONMaterializer()
+		if err != nil {
+			return nil, false, err
+		}
+		defer func() { _ = mat.Close() }()
+	}
+	var jsonScratch []byte
+	initialCap := 16
+	if maxResults > 0 && maxResults < initialCap {
+		initialCap = maxResults
+	}
+	out := make([]DocumentRecord, 0, initialCap)
+	reachedLimit := false
+	scanTruncated, err := c.ScanDocumentsFunc(scanCap, func(rec DocumentRecord) (bool, error) {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		ok, err := matchStoredDocumentFilter(format, rec.Document, filter, mat, &jsonScratch)
+		if err != nil {
+			return false, err
+		}
+		if !ok {
+			return true, nil
+		}
+		out = append(out, rec)
+		if maxResults > 0 && len(out) >= maxResults {
+			reachedLimit = true
+			return false, nil
+		}
+		return true, nil
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	if reachedLimit {
+		scanTruncated = false
+	}
+	return out, scanTruncated, nil
+}
+
 // Distinct returns distinct scalar values for field across documents matching
 // filter. When a secondary index covers (filter, field), it executes via
 // RunCoveringIndexQuery with PrimaryDocsRead == 0.
@@ -729,16 +805,23 @@ func extractJSONDistinctValues(raw []byte, field string) []FieldValue {
 }
 
 func fieldValuesEqual(a, b FieldValue) bool {
+	// Compare numeric values canonically first so Decimal128 values with
+	// different scales (e.g. 1.0 vs 1.00) and cross-type numbers agree with
+	// IndexValueBSONOrderedV2.
+	if isNumericFieldValue(a) && isNumericFieldValue(b) {
+		if a.Kind == b.Kind && (a.Kind == FieldValueInt32 || a.Kind == FieldValueInt64) {
+			return a.Int64 == b.Int64
+		}
+		return compareFieldValues(a, b) == 0
+	}
 	if a.Kind == b.Kind {
 		switch a.Kind {
 		case FieldValueNull:
 			return true
 		case FieldValueBool:
 			return a.Bool == b.Bool
-		case FieldValueInt32, FieldValueInt64, FieldValueDateTime:
+		case FieldValueDateTime:
 			return a.Int64 == b.Int64
-		case FieldValueFloat64:
-			return a.Float64 == b.Float64
 		case FieldValueString:
 			return a.Str == b.Str
 		case FieldValueBytes, FieldValueRawJSON:
@@ -750,10 +833,6 @@ func fieldValuesEqual(a, b FieldValue) bool {
 		case FieldValueRawBSON:
 			return a.BSONType == b.BSONType && string(a.Bytes) == string(b.Bytes)
 		}
-	}
-	// Numeric cross-type equality (e.g. int32(5) == int64(5) == float64(5.0)).
-	if isNumericFieldValue(a) && isNumericFieldValue(b) {
-		return compareFieldValues(a, b) == 0
 	}
 	return false
 }

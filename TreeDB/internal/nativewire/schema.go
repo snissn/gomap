@@ -743,6 +743,7 @@ func v1CommandSchemas() []CommandSchema {
 			Sections: []SectionRule{
 				{ID: SectionCollectionRef, Name: "collection_ref", Required: true},
 				{ID: SectionCursorLimits, Name: "cursor_limits"},
+				{ID: SectionTier1Payload, Name: "tier1_payload"},
 			},
 		},
 		{

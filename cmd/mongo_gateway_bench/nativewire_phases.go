@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/buger/jsonparser"
 	"github.com/snissn/gomap/TreeDB/collections"
 	"github.com/snissn/gomap/TreeDB/nativewire"
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -408,41 +409,163 @@ func runNativeWireCoreAndTier1Phases(ctx context.Context, cfg config, target *be
 	return nil
 }
 
+func nativeWireExtractAgeInt64(format collections.DocumentFormat, col *collections.Collection, mat *collections.StoredDocumentJSONMaterializer, jsonScratch *[]byte, doc []byte) (int64, error) {
+	switch format {
+	case collections.DocumentFormatBSON:
+		age, ok := directBSONInt64Field(doc, "age")
+		if !ok {
+			return 0, errors.New("nativewire range document missing int64 age")
+		}
+		return age, nil
+	case collections.DocumentFormatTemplateV1:
+		var (
+			raw []byte
+			err error
+		)
+		if mat != nil {
+			raw, err = mat.MaterializeJSONInto((*jsonScratch)[:0], doc)
+		}
+		if (mat == nil || err != nil) && col != nil {
+			raw, err = col.StoredDocumentJSON(doc)
+		}
+		if err != nil {
+			return 0, err
+		}
+		*jsonScratch = raw
+		age, err := jsonparser.GetInt(raw, "age")
+		if err != nil {
+			return 0, fmt.Errorf("nativewire range template-v1 document missing int64 age: %w", err)
+		}
+		return age, nil
+	default:
+		age, err := jsonparser.GetInt(doc, "age")
+		if err != nil {
+			return 0, fmt.Errorf("nativewire range json document missing int64 age: %w", err)
+		}
+		return age, nil
+	}
+}
+
+func nativeWireValidateAgeRangeDocs(format collections.DocumentFormat, col *collections.Collection, mat *collections.StoredDocumentJSONMaterializer, jsonScratch *[]byte, docs [][]byte, present []bool, minAge int64) (int, error) {
+	count := 0
+	for i, doc := range docs {
+		if present != nil && (i >= len(present) || !present[i]) {
+			continue
+		}
+		age, err := nativeWireExtractAgeInt64(format, col, mat, jsonScratch, doc)
+		if err != nil {
+			return count, err
+		}
+		if age < minAge {
+			return count, fmt.Errorf("nativewire range returned age=%d below %d", age, minAge)
+		}
+		count++
+	}
+	return count, nil
+}
+
+func runNativeWireRangeOperation(ctx context.Context, cfg config, client *nativewire.Client, handle nativewire.CollectionHandle, useHandle bool, collName string, col *collections.Collection, mat *collections.StoredDocumentJSONMaterializer, jsonScratch *[]byte, minAge int64) error {
+	if cfg.RangeIndex {
+		ids, _, err := client.IndexRange(ctx, collName, "age_1", nativewire.IndexRange{
+			Lower:          nativewire.Scalar{Type: collections.IndexValueInt64, Value: minAge},
+			LowerInclusive: true,
+			UpperUnbounded: true,
+			Limit:          10,
+		})
+		if err != nil {
+			return err
+		}
+		if len(ids) == 0 {
+			return fmt.Errorf("nativewire indexed range returned no documents for minAge=%d", minAge)
+		}
+		var (
+			docs    [][]byte
+			present []bool
+		)
+		if useHandle {
+			docs, present, err = client.GetManyHandle(ctx, handle, ids)
+		} else {
+			docs, present, err = client.GetMany(ctx, collName, ids)
+		}
+		if err != nil {
+			return err
+		}
+		count, err := nativeWireValidateAgeRangeDocs(cfg.TreeDBDocumentFormat, col, mat, jsonScratch, docs, present, minAge)
+		if err != nil {
+			return err
+		}
+		if count == 0 {
+			return fmt.Errorf("nativewire indexed range resolved no documents for minAge=%d", minAge)
+		}
+		return nil
+	}
+
+	filter := collections.DocumentFilter{
+		Predicates: []collections.FieldPredicate{
+			{Field: "age", Op: collections.FilterOpGte, Value: collections.FieldInt64(minAge)},
+		},
+	}
+	page, err := client.OpenScanFilter(ctx, collName, filter, 10, nativewire.CursorLimits{MaxItems: 10})
+	if err != nil {
+		return err
+	}
+	seen := 0
+	for {
+		n, vErr := nativeWireValidateAgeRangeDocs(cfg.TreeDBDocumentFormat, col, mat, jsonScratch, page.Docs, nil, minAge)
+		seen += n
+		if vErr != nil {
+			if page.Cursor.HasMore && page.Cursor.CursorID != 0 {
+				_ = client.CursorClose(ctx, page.Cursor.CursorID)
+			}
+			return vErr
+		}
+		if !page.Cursor.HasMore || page.Cursor.CursorID == 0 {
+			break
+		}
+		if seen >= 10 {
+			_ = client.CursorClose(ctx, page.Cursor.CursorID)
+			break
+		}
+		page, err = client.CursorNext(ctx, page.Cursor.CursorID, nativewire.CursorLimits{MaxItems: 10 - seen})
+		if err != nil {
+			return err
+		}
+	}
+	if seen == 0 {
+		return fmt.Errorf("nativewire scan range returned no documents for minAge=%d", minAge)
+	}
+	return nil
+}
+
 func runNativeWireRangePhase(ctx context.Context, cfg config, target *benchTarget, profiler *profileRecorder, client *nativewire.Client, handle nativewire.CollectionHandle, collName, phaseName string, ops int) (phaseResult, error) {
+	var (
+		col *collections.Collection
+		mat *collections.StoredDocumentJSONMaterializer
+		err error
+	)
+	if cfg.TreeDBDocumentFormat == collections.DocumentFormatTemplateV1 && target != nil && target.collections != nil {
+		col, err = target.collections.OpenCollection(collName)
+		if err != nil {
+			return phaseResult{}, err
+		}
+		mat, err = col.NewStoredDocumentJSONMaterializer()
+		if err != nil {
+			return phaseResult{}, err
+		}
+		defer func() { _ = mat.Close() }()
+	}
+	var jsonScratch []byte
 	return measureTreeDBProfiledPhaseWithBudget(target, profiler, cfg, phaseName, ops, func(sample func(time.Duration), shouldStop func() bool) error {
 		for i := 0; i < ops; i++ {
 			if i > 0 && shouldStop() {
 				break
 			}
-			lo := int64(20 + (i % 40))
-			hi := lo + 10
+			minAge := rangeReadMinAge(i, cfg.Documents)
 			begin := time.Now()
-			if cfg.RangeIndex {
-				ids, _, err := client.IndexRange(ctx, collName, "age_1", nativewire.IndexRange{
-					Lower:          nativewire.Scalar{Type: collections.IndexValueInt64, Value: lo},
-					LowerInclusive: true,
-					Upper:          nativewire.Scalar{Type: collections.IndexValueInt64, Value: hi},
-					UpperInclusive: true,
-					Limit:          10,
-				})
-				if err == nil && len(ids) > 0 {
-					_, _, err = client.GetManyHandle(ctx, handle, ids)
-				}
-				sample(time.Since(begin))
-				if err != nil {
-					return err
-				}
-			} else {
-				_, err := client.CountDocuments(ctx, nativewire.CollectionHandleRef(handle), collections.DocumentFilter{
-					Predicates: []collections.FieldPredicate{
-						{Field: "age", Op: collections.FilterOpGte, Value: collections.FieldInt64(lo)},
-						{Field: "age", Op: collections.FilterOpLte, Value: collections.FieldInt64(hi)},
-					},
-				}, collections.CountOptions{Limit: 10})
-				sample(time.Since(begin))
-				if err != nil {
-					return err
-				}
+			err := runNativeWireRangeOperation(ctx, cfg, client, handle, true, collName, col, mat, &jsonScratch, minAge)
+			sample(time.Since(begin))
+			if err != nil {
+				return err
 			}
 		}
 		return nil
@@ -450,31 +573,47 @@ func runNativeWireRangePhase(ctx context.Context, cfg config, target *benchTarge
 }
 
 func runNativeWireConcurrentRangePhase(ctx context.Context, cfg config, target *benchTarget, profiler *profileRecorder, collName, phaseName string, workers, ops int) (phaseResult, error) {
-	return measureTreeDBProfiledPhaseWithBudget(target, profiler, cfg, phaseName, ops, func(sample func(time.Duration), shouldStop func() bool) error {
-		return runNativeWireConcurrentOpsWithStop(ctx, cfg, target, workers, ops, shouldStop, func(_ int, c *nativewire.Client, op int) error {
-			lo := int64(20 + (op % 40))
-			hi := lo + 10
-			begin := time.Now()
-			if cfg.RangeIndex {
-				ids, _, err := c.IndexRange(ctx, collName, "age_1", nativewire.IndexRange{
-					Lower:          nativewire.Scalar{Type: collections.IndexValueInt64, Value: lo},
-					LowerInclusive: true,
-					Upper:          nativewire.Scalar{Type: collections.IndexValueInt64, Value: hi},
-					UpperInclusive: true,
-					Limit:          10,
-				})
-				if err == nil && len(ids) > 0 {
-					_, _, err = c.GetMany(ctx, collName, ids)
+	if workers <= 0 {
+		workers = 1
+	}
+	var (
+		col       *collections.Collection
+		mats      []*collections.StoredDocumentJSONMaterializer
+		scratches = make([][]byte, workers)
+		err       error
+	)
+	if cfg.TreeDBDocumentFormat == collections.DocumentFormatTemplateV1 && target != nil && target.collections != nil {
+		col, err = target.collections.OpenCollection(collName)
+		if err != nil {
+			return phaseResult{}, err
+		}
+		mats = make([]*collections.StoredDocumentJSONMaterializer, workers)
+		for i := 0; i < workers; i++ {
+			mats[i], err = col.NewStoredDocumentJSONMaterializer()
+			if err != nil {
+				for j := 0; j < i; j++ {
+					_ = mats[j].Close()
 				}
-				sample(time.Since(begin))
-				return err
+				return phaseResult{}, err
 			}
-			_, err := c.CountDocuments(ctx, nativewire.CollectionNameRef(collName), collections.DocumentFilter{
-				Predicates: []collections.FieldPredicate{
-					{Field: "age", Op: collections.FilterOpGte, Value: collections.FieldInt64(lo)},
-					{Field: "age", Op: collections.FilterOpLte, Value: collections.FieldInt64(hi)},
-				},
-			}, collections.CountOptions{Limit: 10})
+		}
+		defer func() {
+			for _, m := range mats {
+				if m != nil {
+					_ = m.Close()
+				}
+			}
+		}()
+	}
+	return measureTreeDBProfiledPhaseWithBudget(target, profiler, cfg, phaseName, ops, func(sample func(time.Duration), shouldStop func() bool) error {
+		return runNativeWireConcurrentOpsWithStop(ctx, cfg, target, workers, ops, shouldStop, func(worker int, c *nativewire.Client, op int) error {
+			minAge := rangeReadMinAge(op, cfg.Documents)
+			var mat *collections.StoredDocumentJSONMaterializer
+			if worker < len(mats) {
+				mat = mats[worker]
+			}
+			begin := time.Now()
+			err := runNativeWireRangeOperation(ctx, cfg, c, 0, false, collName, col, mat, &scratches[worker], minAge)
 			sample(time.Since(begin))
 			return err
 		})

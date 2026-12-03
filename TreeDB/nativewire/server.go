@@ -1256,6 +1256,10 @@ func (s *Server) writeError(w io.Writer, request iwire.Header, err error) error 
 }
 
 func wireErrorMessage(code iwire.ErrorCode, err error) string {
+	var cachedErr *cachedRetryError
+	if errors.As(err, &cachedErr) && cachedErr != nil && cachedErr.message != "" {
+		return cachedErr.message
+	}
 	var protocolErr *iwire.ProtocolError
 	if errors.As(err, &protocolErr) && protocolErr.Reason != "" {
 		return protocolErr.Reason

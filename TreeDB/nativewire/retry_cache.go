@@ -3,7 +3,10 @@ package nativewire
 import (
 	"context"
 	"encoding/binary"
+	"fmt"
+	"strings"
 	"sync"
+	"unicode/utf8"
 
 	iwire "github.com/snissn/gomap/TreeDB/internal/nativewire"
 )
@@ -16,8 +19,53 @@ const (
 	retryCacheMaxBytesPerSession = 512 << 10 // 512 KiB per session max
 	retryCacheMaxStmtsPerSession = 256       // bounded stmt count per session/txn
 	retryCacheMaxSingleReply     = 256 << 10 // 256 KiB max cached reply
+	retryCacheMaxErrorBytes      = 256       // bounded retained error message length
 	retryUncachedEntryOverhead   = 64
 )
+
+type cachedRetryError struct {
+	code      iwire.ErrorCode
+	retryable bool
+	message   string
+}
+
+func (e *cachedRetryError) Error() string {
+	if e == nil {
+		return "<nil>"
+	}
+	if e.message != "" {
+		return e.message
+	}
+	return fmt.Sprintf("nativewire: cached retry error code %d", e.code)
+}
+
+func truncateUTF8Clone(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) == 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return strings.Clone(s)
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return strings.Clone(s[:cut])
+}
+
+func boundRetryError(err error) *cachedRetryError {
+	code := errorCodeFor(err)
+	if code == 0 {
+		code = iwire.ErrInternal
+	}
+	retryable := retryableError(err, code)
+	message := truncateUTF8Clone(wireErrorMessage(code, err), retryCacheMaxErrorBytes)
+	return &cachedRetryError{
+		code:      code,
+		retryable: retryable,
+		message:   message,
+	}
+}
 
 // RetryWriteKey identifies one retryable write attempt within a logical session.
 type RetryWriteKey struct {
@@ -77,13 +125,16 @@ type retryStmtEntry struct {
 	commandID     iwire.CommandID
 	commandFlags  uint64
 	reply         []byte
-	replyErr      error
+	replyErr      *cachedRetryError
 	replyUncached bool
 	ackLevel      iwire.AckPolicy
 }
 
 func (e retryStmtEntry) accountedBytes() int {
-	if e.replyUncached || e.replyErr != nil {
+	if e.replyErr != nil {
+		return retryUncachedEntryOverhead + len(e.replyErr.message)
+	}
+	if e.replyUncached {
 		return retryUncachedEntryOverhead
 	}
 	return len(e.reply)
@@ -258,20 +309,26 @@ func (c *nativeRetryWriteCache) Complete(res *retryReservation, reply []byte, ac
 	var (
 		owned         []byte
 		replyUncached bool
+		inFlightErr   error
 	)
 	if err != nil {
-		// Retain the error for this (session, txnNumber, stmtID) so a retry
-		// after a potentially partially applied multi-batch mutation replays
-		// the failure instead of re-executing already-applied batches.
+		// Retain a bounded failure representation for this (session, txnNumber, stmtID)
+		// so a retry after a potentially partially applied multi-batch mutation replays
+		// the failure instead of re-executing already-applied batches, without retaining
+		// unbounded caller error payloads.
+		bounded := boundRetryError(err)
 		if sess, ok := sh.sessions[res.key.SessionUUID]; ok && sess.txnNumber == res.key.TxnNumber {
 			prevBytes := 0
 			if prev, exists := sess.stmts[res.key.StmtID]; exists {
 				prevBytes = prev.accountedBytes()
 			}
+			if sess.bytes-prevBytes+retryUncachedEntryOverhead+len(bounded.message) > retryCacheMaxBytesPerSession {
+				bounded.message = ""
+			}
 			entry := retryStmtEntry{
 				commandID:    res.inFlight.commandID,
 				commandFlags: res.inFlight.commandFlags,
-				replyErr:     err,
+				replyErr:     bounded,
 			}
 			sess.bytes -= prevBytes
 			sh.bytes -= prevBytes
@@ -285,6 +342,7 @@ func (c *nativeRetryWriteCache) Complete(res *retryReservation, reply []byte, ac
 				}
 			}
 		}
+		inFlightErr = bounded
 	} else {
 		if sess, ok := sh.sessions[res.key.SessionUUID]; ok && sess.txnNumber == res.key.TxnNumber {
 			prevBytes := 0
@@ -336,7 +394,7 @@ func (c *nativeRetryWriteCache) Complete(res *retryReservation, reply []byte, ac
 	res.inFlight.reply = owned
 	res.inFlight.replyUncached = replyUncached
 	res.inFlight.ackLevel = ackLevel
-	res.inFlight.err = err
+	res.inFlight.err = inFlightErr
 	close(res.inFlight.done)
 	sh.mu.Unlock()
 }
