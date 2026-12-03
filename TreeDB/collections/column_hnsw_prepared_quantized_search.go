@@ -106,6 +106,11 @@ func collectionScalarU8PreparedTraversalPackForReader(reader *columnVectorGraphP
 
 func (r *columnVectorGraphPhysicalRowReader) SearchCosineScalarU8PreparedTraversal(pack *columnHNSWSearchPackPreparedView, query []float32, opts columnVectorGraphNativeSearchOptions, scratch *columnVectorGraphNativeSearchScratch) ([]columnVectorGraphNativeSearchResult, columnVectorGraphNativeSearchStats, error) {
 	var setupStats columnVectorGraphNativeSearchStats
+	if opts.Context != nil {
+		if err := opts.Context.Err(); err != nil {
+			return nil, setupStats, err
+		}
+	}
 	if r == nil {
 		return nil, setupStats, errNilColumnVectorGraphPhysicalRowReader
 	}
@@ -229,6 +234,7 @@ func (r *columnVectorGraphPhysicalRowReader) SearchCosineScalarU8PreparedTravers
 		}()
 	}
 	packOpts := columnHNSWPreparedTraversalOptions{
+		Context:                              opts.Context,
 		TopK:                                 opts.TopK,
 		EfSearch:                             opts.EfSearch,
 		ScoreTileCapacity:                    min(rerankCandidateLimit, efSearch),

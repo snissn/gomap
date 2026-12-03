@@ -28,6 +28,11 @@ func (r *columnVectorGraphPhysicalRowReader) rabitqHNSWSearchPackPreparedRouteEl
 
 func (r *columnVectorGraphPhysicalRowReader) searchRabitQCosinePreparedHNSWPack(query []float32, opts columnVectorGraphNativeSearchOptions, scratch *columnVectorGraphNativeSearchScratch) ([]columnVectorGraphNativeSearchResult, columnVectorGraphNativeSearchStats, error) {
 	var stats columnVectorGraphNativeSearchStats
+	if opts.Context != nil {
+		if err := opts.Context.Err(); err != nil {
+			return nil, stats, err
+		}
+	}
 	if r == nil {
 		return nil, stats, errNilColumnVectorGraphPhysicalRowReader
 	}
@@ -85,6 +90,7 @@ func (r *columnVectorGraphPhysicalRowReader) searchRabitQCosinePreparedHNSWPack(
 		traversalStatsMode = columnVectorGraphNativeSearchStatsModeFullDiagnostics
 	}
 	traversalOpts := columnHNSWPreparedTraversalOptions{
+		Context:                   opts.Context,
 		TopK:                      opts.TopK,
 		EfSearch:                  opts.EfSearch,
 		RetainedCandidateLimit:    0,

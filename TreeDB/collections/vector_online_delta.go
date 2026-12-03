@@ -1770,6 +1770,11 @@ func (c *Collection) populateOnlineVectorResultDocuments(results []VectorIndexSe
 // and quantized query modes are served in exact float32 over the bounded delta
 // once the requested quantized index definition and options are validated.
 func (c *Collection) searchVectorIndexOnlineDeltaOnly(opts VectorIndexSearchOptions, onlineSnap *onlineVectorIndexSnapshot) (VectorIndexSearchResponse, error) {
+	if opts.Context != nil {
+		if err := opts.Context.Err(); err != nil {
+			return VectorIndexSearchResponse{}, err
+		}
+	}
 	if err := validateVectorIndexSearchRequest(opts.TopK, opts.EfSearch); err != nil {
 		return VectorIndexSearchResponse{}, err
 	}
@@ -1856,6 +1861,11 @@ func (c *Collection) searchVectorIndexOnlineDeltaOnly(opts VectorIndexSearchOpti
 		resp.Stats.SearchRouteQuantizedRerank = 1
 	}
 	if opts.IncludeDocuments && len(resp.Results) > 0 {
+		if opts.Context != nil {
+			if err := opts.Context.Err(); err != nil {
+				return VectorIndexSearchResponse{}, err
+			}
+		}
 		if err := c.populateOnlineVectorResultDocuments(resp.Results, opts.DocumentFetchOptions, &resp.Stats); err != nil {
 			return VectorIndexSearchResponse{}, err
 		}
@@ -2066,6 +2076,11 @@ func (c *Collection) searchVectorIndexOnlineHybrid(opts VectorIndexSearchOptions
 }
 
 func (c *Collection) searchVectorIndexOnlineHybridWithScratch(opts VectorIndexSearchOptions, onlineSnap *onlineVectorIndexSnapshot, scratch *columnVectorGraphNativeSearchScratch) (VectorIndexSearchResponse, error) {
+	if opts.Context != nil {
+		if err := opts.Context.Err(); err != nil {
+			return VectorIndexSearchResponse{}, err
+		}
+	}
 	if err := validateVectorIndexSearchRequest(opts.TopK, opts.EfSearch); err != nil {
 		return VectorIndexSearchResponse{}, err
 	}
@@ -2212,6 +2227,7 @@ func (c *Collection) searchVectorIndexOnlineHybridWithScratch(opts VectorIndexSe
 			}
 
 			searchOpts := columnVectorGraphNativeSearchOptions{
+				Context:                   opts.Context,
 				TopK:                      opts.TopK,
 				EfSearch:                  efSearch,
 				ScoreBatchMode:            opts.scoreBatchMode,
@@ -2228,6 +2244,8 @@ func (c *Collection) searchVectorIndexOnlineHybridWithScratch(opts VectorIndexSe
 				baseResp.Stats = collectionVectorIndexPreparedQuantizedValidationStats(view.reader, view.routeStats, opts.QuantizedIndexName, queryMode)
 				releaseView()
 				baseResp.Path = ""
+				baseResp.Status.State = VectorIndexStateColumnGraphUnavailable
+				baseResp.Status.Reason = VectorIndexReasonColumnGraphAssetMismatch
 				baseResp.Status.Loaded = false
 				baseResp.Status.RebuildNeeded = true
 				return baseResp, valErr
@@ -2252,6 +2270,12 @@ func (c *Collection) searchVectorIndexOnlineHybridWithScratch(opts VectorIndexSe
 				if searchErr != nil {
 					releaseView()
 					baseResp.Path = ""
+					baseResp.Status.Loaded = false
+					if errors.Is(searchErr, ErrVectorIndexSearchUnavailable) {
+						baseResp.Status.State = VectorIndexStateColumnGraphUnavailable
+						baseResp.Status.Reason = VectorIndexReasonColumnGraphAssetMismatch
+						baseResp.Status.RebuildNeeded = true
+					}
 					return baseResp, searchErr
 				}
 				usedBasePack = true
@@ -2303,7 +2327,11 @@ func (c *Collection) searchVectorIndexOnlineHybridWithScratch(opts VectorIndexSe
 				onlineSnap = refreshed
 				continue
 			}
-			rawBase, searchStats, searchErr := pack.searchCosineWithContext(context.Background(), opts.Query, columnVectorGraphNativeSearchOptions{
+			searchCtx := opts.Context
+			if searchCtx == nil {
+				searchCtx = context.Background()
+			}
+			rawBase, searchStats, searchErr := pack.searchCosineWithContext(searchCtx, opts.Query, columnVectorGraphNativeSearchOptions{
 				TopK:                      opts.TopK,
 				EfSearch:                  efSearch,
 				ScoreBatchMode:            opts.scoreBatchMode,
@@ -2334,6 +2362,11 @@ func (c *Collection) searchVectorIndexOnlineHybridWithScratch(opts VectorIndexSe
 			baseResp.Stats.HNSWSearchPackActive = 1
 		}
 
+		if opts.Context != nil {
+			if err := opts.Context.Err(); err != nil {
+				return VectorIndexSearchResponse{}, err
+			}
+		}
 		deltaResults, err := onlineSnap.ScoreDeltaFiltered(opts.Query, opts.TopK, nil)
 		if err != nil {
 			return baseResp, err
@@ -2343,6 +2376,11 @@ func (c *Collection) searchVectorIndexOnlineHybridWithScratch(opts VectorIndexSe
 		baseResp.Stats.Candidates += uint64(deltaLive)
 		baseResp.Stats.ColumnGraphDeltaScored = uint64(deltaLive)
 		if opts.IncludeDocuments && len(baseResp.Results) > 0 {
+			if opts.Context != nil {
+				if err := opts.Context.Err(); err != nil {
+					return VectorIndexSearchResponse{}, err
+				}
+			}
 			if err := c.populateOnlineVectorResultDocuments(baseResp.Results, opts.DocumentFetchOptions, &baseResp.Stats); err != nil {
 				return baseResp, err
 			}

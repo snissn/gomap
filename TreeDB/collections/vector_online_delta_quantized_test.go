@@ -1,6 +1,7 @@
 package collections
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -568,6 +569,22 @@ func TestVectorOnlineDelta_QuantizedRerank_HybridInsertUpdateDelete(t *testing.T
 			t.Fatalf("quantized_only returned deleted doc %q", r.ID)
 		}
 	}
+
+	// Verify canceled context propagates after the online quantized base view is cached.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := col.SearchVectorIndexWithBuffer(VectorIndexSearchOptions{
+		Context:                   canceledCtx,
+		IndexName:                 def.Name,
+		Query:                     makeClusteredNormalizedVector(rng, centers, 0, 0.1),
+		TopK:                      10,
+		EfSearch:                  64,
+		QueryMode:                 VectorIndexQueryModeQuantizedRerank,
+		QuantizedIndexName:        testOnlineDeltaQuantizedIndexName,
+		QuantizedRerankCandidates: 32,
+	}, &searchBuf); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cached quantized online hybrid canceled ctx err=%v want context.Canceled", err)
+	}
 }
 
 func TestVectorOnlineDelta_QuantizedRerank_DeltaOnlyBeforeFirstBuild(t *testing.T) {
@@ -805,15 +822,15 @@ func TestVectorOnlineDelta_QuantizedRerank_MissingQuantizedAssetsFailsClosed(t *
 		if !errors.Is(err, ErrVectorIndexSearchUnavailable) {
 			t.Fatalf("SearchVectorIndex mode=%s err=%v want ErrVectorIndexSearchUnavailable", mode, err)
 		}
-		if len(resp.Results) != 0 {
-			t.Fatalf("SearchVectorIndex mode=%s returned %d results on error", mode, len(resp.Results))
+		if len(resp.Results) != 0 || resp.Path != "" || resp.Status.Loaded || !resp.Status.RebuildNeeded || resp.Status.State != VectorIndexStateColumnGraphUnavailable || resp.Status.Reason != VectorIndexReasonColumnGraphAssetMismatch {
+			t.Fatalf("SearchVectorIndex mode=%s resp=%+v want fail-closed unavailable asset-mismatch status", mode, resp)
 		}
 		bufResp, err := col.SearchVectorIndexWithBuffer(opts, &buf)
 		if !errors.Is(err, ErrVectorIndexSearchUnavailable) {
 			t.Fatalf("SearchVectorIndexWithBuffer mode=%s err=%v want ErrVectorIndexSearchUnavailable", mode, err)
 		}
-		if len(bufResp.Results) != 0 {
-			t.Fatalf("SearchVectorIndexWithBuffer mode=%s returned %d results on error", mode, len(bufResp.Results))
+		if len(bufResp.Results) != 0 || bufResp.Path != "" || bufResp.Status.Loaded || !bufResp.Status.RebuildNeeded || bufResp.Status.State != VectorIndexStateColumnGraphUnavailable || bufResp.Status.Reason != VectorIndexReasonColumnGraphAssetMismatch {
+			t.Fatalf("SearchVectorIndexWithBuffer mode=%s resp=%+v want fail-closed unavailable asset-mismatch status", mode, bufResp)
 		}
 	}
 

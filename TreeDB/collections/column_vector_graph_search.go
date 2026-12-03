@@ -1,6 +1,7 @@
 package collections
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -223,6 +224,7 @@ func (m columnVectorGraphNativeSearchQueryMode) String() string {
 }
 
 type columnVectorGraphNativeSearchOptions struct {
+	Context  context.Context
 	TopK     int
 	EfSearch int
 	// CandidateLimit bounds distinct layer-0 scores in prepared HNSW search.
@@ -1503,6 +1505,11 @@ func columnVectorGraphNativeScratchCapOversized(capacity, target int) bool {
 // alias scratch-owned buffers and must be copied before the next SearchCosine
 // call with the same scratch.
 func (r *columnVectorGraphPhysicalRowReader) SearchCosine(query []float32, opts columnVectorGraphNativeSearchOptions, scratch *columnVectorGraphNativeSearchScratch) (results []columnVectorGraphNativeSearchResult, stats columnVectorGraphNativeSearchStats, err error) {
+	if opts.Context != nil {
+		if err := opts.Context.Err(); err != nil {
+			return nil, columnVectorGraphNativeSearchStats{}, err
+		}
+	}
 	if r == nil {
 		return nil, columnVectorGraphNativeSearchStats{}, errNilColumnVectorGraphPhysicalRowReader
 	}
@@ -1755,7 +1762,14 @@ func (r *columnVectorGraphPhysicalRowReader) SearchCosine(query []float32, opts 
 			return nil, stats, err
 		}
 	} else {
+		traversalSteps := 0
 		for {
+			if opts.Context != nil && traversalSteps&63 == 0 {
+				if err := opts.Context.Err(); err != nil {
+					return nil, stats, err
+				}
+			}
+			traversalSteps++
 			var candidate columnVectorGraphSearchCandidate
 			var ok bool
 			if debugCounters != nil {
