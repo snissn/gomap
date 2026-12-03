@@ -1068,6 +1068,13 @@ func (cp *CompiledPlan) execLateMaterializedTopN(ctx context.Context, stats *Exe
 		}
 	}()
 
+	if cp.col.StorageLayoutSummary().DocumentFormat == collections.DocumentFormatTemplateV1 && mat == nil {
+		var mErr error
+		mat, mErr = cp.col.NewStoredDocumentJSONMaterializer()
+		if mErr != nil {
+			return nil, mErr
+		}
+	}
 	rows := make([]Row, 0, len(winnerIDs))
 	for _, wid := range winnerIDs {
 		if err := ctx.Err(); err != nil {

@@ -425,7 +425,31 @@ func (ce *CompiledExpr) Eval(tuple []Value, meta RowMeta, arena *ByteArena, sema
 			if len(meta.Document) == 0 {
 				return NullValue(), nil
 			}
-			return BytesValue(meta.Document), nil
+			switch meta.DocFormat {
+			case collections.DocumentFormatBSON:
+				return bsonCoreValueToQueryValue(bsoncore.Value{
+					Type: bsoncore.TypeEmbeddedDocument,
+					Data: meta.Document,
+				}, arena)
+			case collections.DocumentFormatTemplateV1:
+				if meta.Mat == nil {
+					return NullValue(), nil
+				}
+				matBytes, err := meta.Mat.MaterializeJSONInto(nil, meta.Document)
+				if err != nil {
+					return Value{}, err
+				}
+				if arena != nil {
+					cp, err := arena.CopyBytes(matBytes)
+					if err != nil {
+						return Value{}, err
+					}
+					return BytesValue(cp), nil
+				}
+				return BytesValue(matBytes), nil
+			default:
+				return BytesValue(meta.Document), nil
+			}
 		default:
 			if ce.slotIdx < 0 || ce.slotIdx >= len(tuple) {
 				return MissingValue(), nil
@@ -1162,34 +1186,7 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 		if src.Kind != KindString && src.Kind != KindBytes {
 			return NullValue(), nil
 		}
-		jsonBytes := src.Bytes
-		if src.Kind == KindBytes && len(meta.Document) > 0 && bytes.Equal(src.Bytes, meta.Document) {
-			switch meta.DocFormat {
-			case collections.DocumentFormatBSON:
-				rootVal, err := bsonCoreValueToQueryValue(bsoncore.Value{
-					Type: bsoncore.TypeEmbeddedDocument,
-					Data: src.Bytes,
-				}, arena)
-				if err != nil {
-					return NullValue(), nil
-				}
-				res := traverseObjectPath(rootVal, path)
-				if res.Kind == KindMissing {
-					return NullValue(), nil
-				}
-				return res, nil
-			case collections.DocumentFormatTemplateV1:
-				if meta.Mat == nil {
-					return NullValue(), nil
-				}
-				matBytes, err := meta.Mat.MaterializeJSONInto(nil, src.Bytes)
-				if err != nil {
-					return Value{}, err
-				}
-				jsonBytes = matBytes
-			}
-		}
-		raw, dt, _, err := jsonparser.Get(jsonBytes, path...)
+		raw, dt, _, err := jsonparser.Get(src.Bytes, path...)
 		if err != nil {
 			return NullValue(), nil
 		}
@@ -1218,6 +1215,9 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 		case KindInt64:
 			var tmp [24]byte
 			b := strconv.AppendInt(tmp[:0], v.I64, 10)
+			if arena == nil {
+				return StringBytesValue(bytes.Clone(b)), nil
+			}
 			cp, err := arena.CopyBytes(b)
 			if err != nil {
 				return Value{}, err
@@ -1226,6 +1226,9 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 		case KindFloat64:
 			var tmp [32]byte
 			b := strconv.AppendFloat(tmp[:0], v.F64, 'g', -1, 64)
+			if arena == nil {
+				return StringBytesValue(bytes.Clone(b)), nil
+			}
 			cp, err := arena.CopyBytes(b)
 			if err != nil {
 				return Value{}, err
@@ -1235,6 +1238,9 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 			b, err := json.Marshal(ValueToAny(v))
 			if err != nil {
 				return Value{}, err
+			}
+			if arena == nil {
+				return StringBytesValue(bytes.Clone(b)), nil
 			}
 			cp, err := arena.CopyBytes(b)
 			if err != nil {

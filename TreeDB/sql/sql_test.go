@@ -2929,3 +2929,58 @@ func TestSQLReviewFixesRound25(t *testing.T) {
 		}
 	})
 }
+
+func TestSQLReviewFixesRound26(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		fmt  collections.DocumentFormat
+	}{
+		{"json", collections.DocumentFormatJSON},
+		{"template_v1", collections.DocumentFormatTemplateV1},
+		{"bson", collections.DocumentFormatBSON},
+	} {
+		t.Run("GroupByDoc_"+tc.name, func(t *testing.T) {
+			mgr, cleanup := openTestManager(t)
+			defer cleanup()
+			if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+				Name:    "t",
+				Options: collections.CollectionOptions{DocumentFormat: tc.fmt},
+			}); err != nil {
+				t.Fatalf("create: %v", err)
+			}
+			db := tdbsql.OpenDB(mgr)
+			defer func() { _ = db.Close() }()
+
+			if _, err := db.Exec(`INSERT INTO t (_id, doc) VALUES ('1', '{"x":2,"arr":[10,20]}'), ('2', '{"x":1,"arr":[30,40]}')`); err != nil {
+				t.Fatalf("insert: %v", err)
+			}
+
+			rows, err := db.Query(`SELECT JSON_EXTRACT(_doc, '$.arr[0]') AS a0, COUNT(*) FROM t GROUP BY _doc ORDER BY a0 ASC`)
+			if err != nil {
+				t.Fatalf("group query (%s): %v", tc.name, err)
+			}
+			defer func() { _ = rows.Close() }()
+			type row struct{ a0, cnt int64 }
+			var got []row
+			for rows.Next() {
+				var r row
+				if err := rows.Scan(&r.a0, &r.cnt); err != nil {
+					t.Fatalf("scan: %v", err)
+				}
+				got = append(got, r)
+			}
+			want := []row{{10, 1}, {30, 1}}
+			if len(got) != 2 || got[0] != want[0] || got[1] != want[1] {
+				t.Fatalf("%s group got %+v, want %+v", tc.name, got, want)
+			}
+
+			var topA0 int64
+			if err := db.QueryRow(`SELECT JSON_EXTRACT(_doc, '$.arr[0]') FROM t ORDER BY x ASC LIMIT 1`).Scan(&topA0); err != nil {
+				t.Fatalf("top-n query (%s): %v", tc.name, err)
+			}
+			if topA0 != 30 {
+				t.Fatalf("%s top-n got %d, want 30", tc.name, topA0)
+			}
+		})
+	}
+}

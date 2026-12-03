@@ -234,9 +234,15 @@ func (r *queryRows) formatDocValue(v query.Value) (driver.Value, error) {
 	if v.IsNullOrMissing() {
 		return nil, nil
 	}
+	if v.Kind == query.KindObject || v.Kind == query.KindArray {
+		return queryValueToDriverValue(v)
+	}
 	raw := v.Bytes
 	if len(raw) == 0 {
 		return "", nil
+	}
+	if raw[0] == '{' || raw[0] == '[' {
+		return string(raw), nil
 	}
 	switch r.docFormat {
 	case collections.DocumentFormatTemplateV1:
