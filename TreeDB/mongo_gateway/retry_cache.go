@@ -3,11 +3,13 @@ package mongogateway
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"sync"
 	"time"
 
 	"github.com/snissn/gomap/TreeDB/mongo_gateway/wire"
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
 )
 
 const (
@@ -210,6 +212,64 @@ func isRetryableWriteCommand(name string) bool {
 	default:
 		return false
 	}
+}
+
+func countRawBSONArrayElements(arr bson.RawArray) int {
+	contents, ok := rawBSONContainerContents(bson.RawValue{Type: bson.TypeArray, Value: arr})
+	if !ok {
+		return 0
+	}
+	count := 0
+	for len(contents) != 0 {
+		_, next, ok := bsoncore.ReadElement(contents)
+		if !ok {
+			return count
+		}
+		count++
+		contents = next
+	}
+	return count
+}
+
+// validateSingleStatementRetryableWrite enforces the advertised single-statement
+// retryable-write subset before reserving a retry slot or mutating storage.
+func validateSingleStatementRetryableWrite(name string, command wire.Document, sequences []wire.DocumentSequence) error {
+	raw := bson.Raw(command)
+	if stmtArrVal := raw.Lookup("stmtIds"); !stmtArrVal.IsZero() {
+		stmtArr, ok := stmtArrVal.ArrayOK()
+		if !ok {
+			return fmt.Errorf("Mongo gateway retryable %s field \"stmtIds\" must be an array", name)
+		}
+		if countRawBSONArrayElements(stmtArr) > 1 {
+			return fmt.Errorf("Mongo gateway retryable %s supports single-statement writes only", name)
+		}
+	}
+	var fieldName string
+	switch name {
+	case "insert":
+		fieldName = "documents"
+	case "update":
+		fieldName = "updates"
+	case "delete":
+		fieldName = "deletes"
+	case "findAndModify":
+		return nil
+	default:
+		return nil
+	}
+	total := 0
+	if arr, ok := raw.Lookup(fieldName).ArrayOK(); ok {
+		total += countRawBSONArrayElements(arr)
+	}
+	for _, seq := range sequences {
+		if seq.Identifier == fieldName {
+			total += len(seq.Documents)
+		}
+	}
+	if total > 1 {
+		return fmt.Errorf("Mongo gateway retryable %s supports single-statement writes only (got %d)", name, total)
+	}
+	return nil
 }
 
 // extractRetryWriteKey parses (lsid.id, txnNumber, stmtId) from a raw BSON

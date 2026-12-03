@@ -1022,6 +1022,13 @@ func (s *Server) commandResponse(ctx context.Context, name string, command wire.
 	)
 	if !s.clusterSubmitterConfigured() && isRetryableWriteCommand(name) {
 		if key, ok := extractRetryWriteKey(command); ok {
+			if err := validateSingleStatementRetryableWrite(name, command, sequences); err != nil {
+				return commandError(commandCodeBadValue, "BadValue", err.Error())
+			}
+			concern, wcErr := parseStandaloneWriteConcern(command)
+			if wcErr != nil {
+				return s.standaloneWriteConcernRejectionResponse(wcErr)
+			}
 			retryKey = key
 			retryCache = s.retryWriteCacheForServer()
 			var (
@@ -1030,11 +1037,11 @@ func (s *Server) commandResponse(ctx context.Context, name string, command wire.
 			)
 			retrySlot, cached, hit = retryCache.Reserve(retryKey)
 			if hit {
-				return cached, nil
+				return s.satisfyStandaloneWriteConcernForCachedReply(name, concern, cached, cursorOwner)
 			}
 			defer func() {
 				if retrySlot != nil {
-					if err == nil && len(response) > 0 {
+					if err == nil && len(response) > 0 && bson.Raw(response).Lookup("writeConcernError").IsZero() {
 						retryCache.Complete(retryKey, retrySlot, response)
 					} else {
 						retryCache.Complete(retryKey, retrySlot, nil)

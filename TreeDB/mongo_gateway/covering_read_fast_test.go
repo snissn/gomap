@@ -3,6 +3,7 @@ package mongogateway
 import (
 	"testing"
 
+	"github.com/snissn/gomap/TreeDB/collections"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
@@ -205,4 +206,45 @@ func TestCoveringCountLimitAndMaxScanStopEarly(t *testing.T) {
 		{Key: "$db", Value: "bnddb"},
 	})
 	assertCommandError(t, unbounded, "BadValue")
+}
+
+func TestCoveringDistinctLegacyTypedIndexPreservesNull(t *testing.T) {
+	server := newMongoCompatibilityMatrixServer(t)
+
+	// Create a collection with a legacy IndexValueInt64 index (which omits null entries).
+	if _, err := server.Collections.CreateCollection(&collections.CollectionMeta{
+		Name:    "legacydb.items",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+		Indexes: []collections.IndexDefinition{
+			{Name: "v_1", Field: "v", ValueType: collections.IndexValueInt64},
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	assertOK(t, serveCommand(t, server, 1, bson.D{
+		{Key: "insert", Value: "items"},
+		{Key: "documents", Value: bson.A{
+			bson.D{{Key: "_id", Value: int32(1)}, {Key: "v", Value: int64(1)}},
+			bson.D{{Key: "_id", Value: int32(2)}, {Key: "v", Value: nil}},
+		}},
+		{Key: "$db", Value: "legacydb"},
+	}))
+
+	dist := serveCommand(t, server, 2, bson.D{
+		{Key: "distinct", Value: "items"},
+		{Key: "key", Value: "v"},
+		{Key: "$db", Value: "legacydb"},
+	})
+	assertOK(t, dist)
+	vals, ok := dist.Lookup("values").ArrayOK()
+	if !ok {
+		t.Fatalf("expected values array, got %s", dist)
+	}
+	elems, err := vals.Values()
+	if err != nil {
+		t.Fatalf("values.Values: %v", err)
+	}
+	if len(elems) != 2 {
+		t.Fatalf("expected 2 distinct values ([1, null]) on legacy typed index, got %d: %v", len(elems), elems)
+	}
 }

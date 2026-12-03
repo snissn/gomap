@@ -289,6 +289,12 @@ func tryCoveringDistinct(ctx context.Context, col *collections.Collection, field
 	}
 	var chosen string
 	for _, idx := range meta.Indexes {
+		// Legacy single-field typed indexes omit explicit null values even when
+		// Sparse==false, so an unfiltered distinct must fall back to document
+		// reads to preserve null values.
+		if len(predicates) == 0 && idx.ValueType != collections.IndexValueBSONOrderedV2 {
+			continue
+		}
 		if coveringIndexMatchesField(idx, field, sample) && coveringBoundsSafeForIndex(idx, lower, upper) {
 			chosen = idx.Name
 			break

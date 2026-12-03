@@ -177,3 +177,94 @@ func TestRetryWriteCacheCompactsOrderOnDropSession(t *testing.T) {
 		}
 	}
 }
+
+func TestRetryableWritesRejectBatchedAndHonorRetryWriteConcern(t *testing.T) {
+	server := newMongoCompatibilityMatrixServer(t)
+
+	assertOK(t, serveCommand(t, server, 1, bson.D{
+		{Key: "insert", Value: "rw"},
+		{Key: "documents", Value: bson.A{
+			bson.D{{Key: "_id", Value: "d1"}, {Key: "n", Value: int64(10)}},
+			bson.D{{Key: "_id", Value: "d2"}, {Key: "n", Value: int64(20)}},
+		}},
+		{Key: "$db", Value: "rwdb"},
+	}))
+
+	sessionUUID := bson.Binary{Subtype: 0x04, Data: []byte{4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4}}
+	lsid := bson.D{{Key: "id", Value: sessionUUID}}
+
+	// 1. Multi-statement retryable update with stmtIds [0, 1] must be rejected BEFORE mutating.
+	batched := bson.D{
+		{Key: "update", Value: "rw"},
+		{Key: "updates", Value: bson.A{
+			bson.D{{Key: "q", Value: bson.D{{Key: "_id", Value: "d1"}}}, {Key: "u", Value: bson.D{{Key: "$inc", Value: bson.D{{Key: "n", Value: int64(1)}}}}}},
+			bson.D{{Key: "q", Value: bson.D{{Key: "_id", Value: "d2"}}}, {Key: "u", Value: bson.D{{Key: "$inc", Value: bson.D{{Key: "n", Value: int64(1)}}}}}},
+		}},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "stmtIds", Value: bson.A{int32(0), int32(1)}},
+		{Key: "$db", Value: "rwdb"},
+	}
+	assertCommandError(t, serveCommand(t, server, 2, batched), "BadValue")
+	// Verify neither document was mutated.
+	d1 := cursorFirstBatch(t, serveCommand(t, server, 3, bson.D{{Key: "find", Value: "rw"}, {Key: "filter", Value: bson.D{{Key: "_id", Value: "d1"}}}, {Key: "$db", Value: "rwdb"}}))[0]
+	if v, _ := d1.Lookup("n").AsInt64OK(); v != 10 {
+		t.Fatalf("rejected batched retryable write mutated d1.n to %d", v)
+	}
+
+	// 2. Initial write with {w: 1}, followed by retry with {w: 1, j: true}:
+	// must NOT re-execute $inc, MUST trigger journal sync, and invalid writeConcern on retry must reject.
+	firstCmd := bson.D{
+		{Key: "update", Value: "rw"},
+		{Key: "updates", Value: bson.A{bson.D{
+			{Key: "q", Value: bson.D{{Key: "_id", Value: "d1"}}},
+			{Key: "u", Value: bson.D{{Key: "$inc", Value: bson.D{{Key: "n", Value: int64(5)}}}}},
+		}}},
+		{Key: "writeConcern", Value: bson.D{{Key: "w", Value: int32(1)}}},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(2)},
+		{Key: "$db", Value: "rwdb"},
+	}
+	assertOK(t, serveCommand(t, server, 4, firstCmd))
+
+	beforeStats := server.StandaloneWriteConcernStats()
+	retryJournalCmd := bson.D{
+		{Key: "update", Value: "rw"},
+		{Key: "updates", Value: bson.A{bson.D{
+			{Key: "q", Value: bson.D{{Key: "_id", Value: "d1"}}},
+			{Key: "u", Value: bson.D{{Key: "$inc", Value: bson.D{{Key: "n", Value: int64(5)}}}}},
+		}}},
+		{Key: "writeConcern", Value: bson.D{{Key: "w", Value: int32(1)}, {Key: "j", Value: true}}},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(2)},
+		{Key: "$db", Value: "rwdb"},
+	}
+	assertOK(t, serveCommand(t, server, 5, retryJournalCmd))
+	afterStats := server.StandaloneWriteConcernStats()
+	if afterStats.SyncAttempts <= beforeStats.SyncAttempts {
+		t.Fatalf("expected retry with j:true to execute journal sync, got before=%d after=%d", beforeStats.SyncAttempts, afterStats.SyncAttempts)
+	}
+	if afterStats.JournalAcknowledgements <= beforeStats.JournalAcknowledgements {
+		t.Fatalf("expected retry with j:true to increment JournalAcknowledgements, got before=%d after=%d", beforeStats.JournalAcknowledgements, afterStats.JournalAcknowledgements)
+	}
+
+	// Retry with unsupported writeConcern must reject instead of returning cached ok:1.
+	retryBadWC := bson.D{
+		{Key: "update", Value: "rw"},
+		{Key: "updates", Value: bson.A{bson.D{
+			{Key: "q", Value: bson.D{{Key: "_id", Value: "d1"}}},
+			{Key: "u", Value: bson.D{{Key: "$inc", Value: bson.D{{Key: "n", Value: int64(5)}}}}},
+		}}},
+		{Key: "writeConcern", Value: bson.D{{Key: "w", Value: "majority"}}},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(2)},
+		{Key: "$db", Value: "rwdb"},
+	}
+	assertCommandError(t, serveCommand(t, server, 6, retryBadWC), "WriteConcernFailed")
+
+	// Confirm d1.n was incremented exactly once (10 + 5 = 15).
+	d1After := cursorFirstBatch(t, serveCommand(t, server, 7, bson.D{{Key: "find", Value: "rw"}, {Key: "filter", Value: bson.D{{Key: "_id", Value: "d1"}}}, {Key: "$db", Value: "rwdb"}}))[0]
+	if v, _ := d1After.Lookup("n").AsInt64OK(); v != 15 {
+		t.Fatalf("expected d1.n=15 after journaled retry, got %d", v)
+	}
+}
