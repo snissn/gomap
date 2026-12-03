@@ -3,6 +3,7 @@ package query
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/hex"
 	"fmt"
 	"math"
 	"strconv"
@@ -27,6 +28,7 @@ const (
 	KindArray
 	KindObject
 	KindDateTime
+	KindObjectID
 )
 
 // String returns the human-readable name of k.
@@ -52,6 +54,8 @@ func (k ValueKind) String() string {
 		return "object"
 	case KindDateTime:
 		return "datetime"
+	case KindObjectID:
+		return "objectid"
 	default:
 		return fmt.Sprintf("unknown(%d)", k)
 	}
@@ -84,6 +88,13 @@ func Int64Value(n int64) Value { return Value{Kind: KindInt64, I64: n} }
 
 // DateTimeValue returns a KindDateTime Value (milliseconds since Unix epoch).
 func DateTimeValue(ms int64) Value { return Value{Kind: KindDateTime, I64: ms} }
+
+// ObjectIDValue returns a KindObjectID Value (12-byte BSON ObjectID).
+func ObjectIDValue(oid [12]byte) Value {
+	b := make([]byte, 12)
+	copy(b, oid[:])
+	return Value{Kind: KindObjectID, Bytes: b}
+}
 
 // Float64Value returns a KindFloat64 Value.
 func Float64Value(f float64) Value { return Value{Kind: KindFloat64, F64: f} }
@@ -277,6 +288,8 @@ func ValueToAny(v Value) any {
 		return v.I64
 	case KindDateTime:
 		return time.UnixMilli(v.I64).UTC()
+	case KindObjectID:
+		return hex.EncodeToString(v.Bytes)
 	case KindFloat64:
 		return v.F64
 	case KindString:
@@ -356,6 +369,8 @@ func bsonTypeRank(k ValueKind) uint8 {
 		return 6
 	case KindBool:
 		return 7
+	case KindObjectID:
+		return 8
 	default:
 		return 8
 	}
@@ -514,6 +529,8 @@ func CompareValues(a, b Value, semantics NullSemantics) (int, bool) {
 		return 0, true
 	case 6:
 		return bytes.Compare(a.Bytes, b.Bytes), true
+	case 8:
+		return bytes.Compare(a.Bytes, b.Bytes), true
 	case 7:
 		if a.Bool == b.Bool {
 			return 0, true
@@ -644,7 +661,7 @@ func HashValueTuple(vals []Value) uint64 {
 // CloneValueInto deep-copies v's borrowed Bytes and Elems slices into ba and va.
 func CloneValueInto(v Value, ba *ByteArena, va *ValueArena) (Value, error) {
 	switch v.Kind {
-	case KindString, KindBytes:
+	case KindString, KindBytes, KindObjectID:
 		if len(v.Bytes) == 0 {
 			return Value{Kind: v.Kind}, nil
 		}
@@ -678,7 +695,7 @@ func CloneValueInto(v Value, ba *ByteArena, va *ValueArena) (Value, error) {
 // after execution arenas are released.
 func CloneValueOwned(v Value) Value {
 	switch v.Kind {
-	case KindString, KindBytes:
+	case KindString, KindBytes, KindObjectID:
 		if len(v.Bytes) == 0 {
 			return Value{Kind: v.Kind}
 		}
@@ -701,7 +718,7 @@ func CloneValueOwned(v Value) Value {
 func ValueApproxBytes(v Value) int64 {
 	total := valueElemSize
 	switch v.Kind {
-	case KindString, KindBytes:
+	case KindString, KindBytes, KindObjectID:
 		total += int64(len(v.Bytes))
 	case KindArray, KindObject:
 		for i := range v.Elems {
@@ -716,7 +733,7 @@ func FormatValueString(v Value, arena *ByteArena) ([]byte, error) {
 	switch v.Kind {
 	case KindMissing, KindNull:
 		return nil, nil
-	case KindString, KindBytes:
+	case KindString, KindBytes, KindObjectID:
 		return v.Bytes, nil
 	case KindBool:
 		var s string

@@ -57,6 +57,9 @@ func streamUnnestJSON(
 	raw, dt, _, err := jsonparser.Get(doc, pathParts...)
 	if err != nil {
 		if preserveEmpty {
+			if preserveScalar {
+				return emit(MissingValue(), -1)
+			}
 			return emit(NullValue(), -1)
 		}
 		return nil
@@ -102,6 +105,9 @@ func streamUnnestJSON(
 		return parseErr
 	}
 	if idx == 0 && preserveEmpty {
+		if preserveScalar {
+			return emit(MissingValue(), -1)
+		}
 		return emit(NullValue(), -1)
 	}
 	return nil
@@ -118,6 +124,9 @@ func streamUnnestBSON(
 	rv, err := bsoncore.Document(doc).LookupErr(pathParts...)
 	if err != nil {
 		if preserveEmpty {
+			if preserveScalar {
+				return emit(MissingValue(), -1)
+			}
 			return emit(NullValue(), -1)
 		}
 		return nil
@@ -148,6 +157,9 @@ func streamUnnestBSON(
 	}
 	if len(vals) == 0 {
 		if preserveEmpty {
+			if preserveScalar {
+				return emit(MissingValue(), -1)
+			}
 			return emit(NullValue(), -1)
 		}
 		return nil
@@ -183,6 +195,9 @@ func bsonCoreValueToQueryValue(rv bsoncore.Value, arena *ByteArena) (Value, erro
 	case bsoncore.TypeDateTime:
 		dt, _ := rv.DateTimeOK()
 		return DateTimeValue(dt), nil
+	case bsoncore.TypeObjectID:
+		oid, _ := rv.ObjectIDOK()
+		return ObjectIDValue(oid), nil
 	case bsoncore.TypeString:
 		s, _ := rv.StringValueOK()
 		if arena != nil {
@@ -386,10 +401,12 @@ func (cp *CompiledPlan) applyLookup(
 
 	// Build join match index: hash -> list of (foreignKey, foreignObject).
 	type foreignMatch struct {
-		key Value
-		obj Value
+		docSeq int
+		key    Value
+		obj    Value
 	}
 	foreignMap := make(map[uint64][]foreignMatch, len(uniqueKeys))
+	nextForeignSeq := 0
 	var memUsed int64
 	for i := range rows {
 		memUsed += int64(len(rows[i].id)) + int64(len(rows[i].doc)) + int64(len(rows[i].tuple))*valueElemSize
@@ -399,12 +416,39 @@ func (cp *CompiledPlan) applyLookup(
 	}
 
 	addForeignMatch := func(k, obj Value) error {
+		nextForeignSeq++
+		seq := nextForeignSeq
+		if cp.opts.NullSemantics == NullSemanticsMongo && k.Kind == KindArray {
+			for ei, elem := range k.Elems {
+				dup := false
+				for pi := 0; pi < ei; pi++ {
+					if ValuesEqualForGroup(k.Elems[pi], elem, cp.opts.NullSemantics) {
+						dup = true
+						break
+					}
+				}
+				if dup {
+					continue
+				}
+				memUsed += ValueApproxBytes(elem) + 32
+				if maxMem > 0 && memUsed > maxMem {
+					return ErrMemoryLimitExceeded
+				}
+				h := HashValue(elem)
+				foreignMap[h] = append(foreignMap[h], foreignMatch{docSeq: seq, key: elem, obj: obj})
+			}
+			memUsed += ValueApproxBytes(obj)
+			if maxMem > 0 && memUsed > maxMem {
+				return ErrMemoryLimitExceeded
+			}
+			return nil
+		}
 		memUsed += ValueApproxBytes(k) + ValueApproxBytes(obj) + 32
 		if maxMem > 0 && memUsed > maxMem {
 			return ErrMemoryLimitExceeded
 		}
 		h := HashValue(k)
-		foreignMap[h] = append(foreignMap[h], foreignMatch{key: k, obj: obj})
+		foreignMap[h] = append(foreignMap[h], foreignMatch{docSeq: seq, key: k, obj: obj})
 		return nil
 	}
 
@@ -675,13 +719,25 @@ func (cp *CompiledPlan) applyLookup(
 					continue
 				}
 				// Only retain foreign rows whose join key is needed by at least one local row!
-				fh := HashValue(fk)
 				needed := false
-				for _, idx := range seenHashes[fh] {
-					if ValuesEqualForGroup(uniqueKeys[idx], fk, cp.opts.NullSemantics) {
-						needed = true
-						break
+				checkKeyNeeded := func(cand Value) bool {
+					fh := HashValue(cand)
+					for _, idx := range seenHashes[fh] {
+						if ValuesEqualForGroup(uniqueKeys[idx], cand, cp.opts.NullSemantics) {
+							return true
+						}
 					}
+					return false
+				}
+				if cp.opts.NullSemantics == NullSemanticsMongo && fk.Kind == KindArray {
+					for _, elem := range fk.Elems {
+						if checkKeyNeeded(elem) {
+							needed = true
+							break
+						}
+					}
+				} else {
+					needed = checkKeyNeeded(fk)
 				}
 				if !needed {
 					scratch.RowArena.Reset()
@@ -747,6 +803,7 @@ func (cp *CompiledPlan) applyLookup(
 		}
 		matchScratch = matchScratch[:0]
 		if cp.opts.NullSemantics == NullSemanticsMongo && lv.Kind == KindArray {
+			var seenSeqs []int
 			for ei, elem := range lv.Elems {
 				dup := false
 				for pi := 0; pi < ei; pi++ {
@@ -761,7 +818,17 @@ func (cp *CompiledPlan) applyLookup(
 				h := HashValue(elem)
 				for _, m := range foreignMap[h] {
 					if ValuesEqualForGroup(m.key, elem, cp.opts.NullSemantics) {
-						matchScratch = append(matchScratch, m.obj)
+						already := false
+						for _, s := range seenSeqs {
+							if s == m.docSeq {
+								already = true
+								break
+							}
+						}
+						if !already {
+							seenSeqs = append(seenSeqs, m.docSeq)
+							matchScratch = append(matchScratch, m.obj)
+						}
 					}
 				}
 			}

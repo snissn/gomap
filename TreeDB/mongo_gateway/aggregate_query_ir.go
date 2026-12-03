@@ -2440,6 +2440,10 @@ func appendQueryValueBSONElement(dst []byte, key string, v query.Value) []byte {
 		return bsoncore.AppendInt64Element(dst, key, v.I64)
 	case query.KindDateTime:
 		return bsoncore.AppendDateTimeElement(dst, key, v.I64)
+	case query.KindObjectID:
+		var oid [12]byte
+		copy(oid[:], v.Bytes)
+		return bsoncore.AppendObjectIDElement(dst, key, oid)
 	case query.KindFloat64:
 		return bsoncore.AppendDoubleElement(dst, key, v.F64)
 	case query.KindString:

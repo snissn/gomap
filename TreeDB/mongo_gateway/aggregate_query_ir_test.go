@@ -2066,3 +2066,88 @@ func TestMongoGatewayAggregateReviewFixesRound5(t *testing.T) {
 		}
 	})
 }
+
+func TestMongoGatewayAggregateReviewFixesRound6(t *testing.T) {
+	_, client, cleanup := startOfficialDriverServerWithOptions(t, collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	db := client.Database("r6agg")
+	docs := db.Collection("docs")
+	foreign := db.Collection("foreign")
+
+	oid := bson.NewObjectID()
+	if _, err := docs.InsertMany(ctx, []any{
+		bson.D{{Key: "_id", Value: oid}, {Key: "k", Value: int32(2)}, {Key: "a", Value: bson.A{}}},
+	}); err != nil {
+		t.Fatalf("InsertMany docs: %v", err)
+	}
+	if _, err := foreign.InsertMany(ctx, []any{
+		bson.D{{Key: "_id", Value: "f1"}, {Key: "keys", Value: bson.A{int32(1), int32(2)}}},
+	}); err != nil {
+		t.Fatalf("InsertMany foreign: %v", err)
+	}
+
+	// 1. Preserve ObjectID through aggregation $project.
+	t.Run("PreserveObjectID", func(t *testing.T) {
+		cur, err := docs.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$project", Value: bson.D{{Key: "_id", Value: int32(0)}, {Key: "copy", Value: "$_id"}}}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate ObjectID: %v", err)
+		}
+		var rows []bson.M
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("All: %v", err)
+		}
+		gotOID, ok := rows[0]["copy"].(bson.ObjectID)
+		if len(rows) != 1 || !ok || gotOID != oid {
+			t.Fatalf("got copy=%T(%v), want bson.ObjectID(%v)", rows[0]["copy"], rows[0]["copy"], oid)
+		}
+	})
+
+	// 2. Match lookup keys against foreign array elements.
+	t.Run("LookupForeignArrayField", func(t *testing.T) {
+		cur, err := docs.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$lookup", Value: bson.D{
+				{Key: "from", Value: "foreign"},
+				{Key: "localField", Value: "k"},
+				{Key: "foreignField", Value: "keys"},
+				{Key: "as", Value: "matched"},
+			}}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate foreign array lookup: %v", err)
+		}
+		var rows []bson.M
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("All: %v", err)
+		}
+		mArr, _ := rows[0]["matched"].(bson.A)
+		if len(rows) != 1 || len(mArr) != 1 {
+			t.Fatalf("got %+v, want 1 matched foreign doc", rows)
+		}
+	})
+
+	// 3. Preserve missing-field semantics for empty array on $unwind preserveNullAndEmptyArrays: true.
+	t.Run("UnwindEmptyArrayOmitsField", func(t *testing.T) {
+		cur, err := docs.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$unwind", Value: bson.D{{Key: "path", Value: "$a"}, {Key: "preserveNullAndEmptyArrays", Value: true}}}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate unwind empty: %v", err)
+		}
+		var rows []bson.M
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("All: %v", err)
+		}
+		if len(rows) != 1 {
+			t.Fatalf("got %d rows, want 1", len(rows))
+		}
+		if _, exists := rows[0]["a"]; exists {
+			t.Fatalf("expected field 'a' to be omitted for empty array unwind, got %+v", rows[0])
+		}
+	})
+}
