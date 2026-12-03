@@ -45,6 +45,26 @@ func (s *Server) invalidateDroppedCollections(state *connState, names ...string)
 	}
 }
 
+func (s *Server) admitMutationAckPolicy(sections []iwire.Section) (iwire.AckPolicy, error) {
+	ack, err := s.requestedAckPolicy(sections)
+	if err != nil {
+		return 0, err
+	}
+	switch ack {
+	case iwire.AckVisible, iwire.AckFlushed:
+		return ack, nil
+	case iwire.AckSynced:
+		if err := s.admitSyncedAck(); err != nil {
+			return 0, err
+		}
+		return ack, nil
+	case iwire.AckRaftCommitted:
+		return 0, protocolError(iwire.ErrDurabilityUnavailable, "raft_committed ack requires replicated cluster")
+	default:
+		return 0, protocolError(iwire.ErrInvalidCommand, "unsupported ack policy %d", ack)
+	}
+}
+
 func (s *Server) satisfyMutationAckPolicy(sections []iwire.Section, col *collections.Collection) (bool, error) {
 	ack, err := s.requestedAckPolicy(sections)
 	if err != nil {
@@ -107,6 +127,9 @@ func (s *Server) handleDropCollection(state *connState, sections []iwire.Section
 	if err := managerRequired(s.collections); err != nil {
 		return nil, err
 	}
+	if _, err := s.admitMutationAckPolicy(sections); err != nil {
+		return nil, err
+	}
 	rawRef, ok, err := singletonSection(sections, iwire.SectionCollectionRef)
 	if err != nil {
 		return nil, err
@@ -142,6 +165,9 @@ func (s *Server) handleDropCollectionsByPrefix(state *connState, sections []iwir
 	if err := managerRequired(s.collections); err != nil {
 		return nil, err
 	}
+	if _, err := s.admitMutationAckPolicy(sections); err != nil {
+		return nil, err
+	}
 	rawRef, ok, err := singletonSection(sections, iwire.SectionCollectionRef)
 	if err != nil {
 		return nil, err
@@ -175,6 +201,9 @@ func (s *Server) handleDropCollectionsByPrefix(state *connState, sections []iwir
 }
 
 func (s *Server) handleMutateDocuments(ctx context.Context, state *connState, sections []iwire.Section) ([]byte, error) {
+	if _, err := s.admitMutationAckPolicy(sections); err != nil {
+		return nil, err
+	}
 	_, col, err := s.openCollectionRef(state, sections)
 	if err != nil {
 		return nil, err
@@ -220,6 +249,9 @@ func (s *Server) handleMutateDocuments(ctx context.Context, state *connState, se
 }
 
 func (s *Server) handleDeleteByFilter(ctx context.Context, state *connState, sections []iwire.Section) ([]byte, error) {
+	if _, err := s.admitMutationAckPolicy(sections); err != nil {
+		return nil, err
+	}
 	_, col, err := s.openCollectionRef(state, sections)
 	if err != nil {
 		return nil, err
@@ -249,6 +281,9 @@ func (s *Server) handleDeleteByFilter(ctx context.Context, state *connState, sec
 }
 
 func (s *Server) handleFindAndModify(ctx context.Context, state *connState, sections []iwire.Section) ([]byte, error) {
+	if _, err := s.admitMutationAckPolicy(sections); err != nil {
+		return nil, err
+	}
 	_, col, err := s.openCollectionRef(state, sections)
 	if err != nil {
 		return nil, err

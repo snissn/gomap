@@ -231,6 +231,12 @@ func (c *Collection) Distinct(ctx context.Context, field string, filter Document
 		if empty {
 			return DistinctResult{Covering: true}, nil
 		}
+		// RunCoveringIndexQuery deduplicates values including at most one
+		// ProjectedScalarMissing sentinel; request Limit+1 when bounded so
+		// skipping a missing sentinel does not under-return real values.
+		if opts.Limit > 0 {
+			req.Limit = opts.Limit + 1
+		}
 		covRes, err := c.RunCoveringIndexQuery(ctx, req)
 		if err != nil {
 			return DistinctResult{}, err
@@ -241,6 +247,9 @@ func (c *Collection) Distinct(ctx context.Context, field string, filter Document
 				continue
 			}
 			vals = append(vals, coveringIndexValueToFieldValue(cv))
+			if opts.Limit > 0 && len(vals) >= opts.Limit {
+				break
+			}
 		}
 		return DistinctResult{
 			Values:              vals,
@@ -499,10 +508,11 @@ func planCoveringCountQuery(meta CollectionMeta, filter DocumentFilter, limit in
 }
 
 func planCoveringDistinctQuery(meta CollectionMeta, field string, filter DocumentFilter, limit int, maxScan int) (CoveringIndexQueryRequest, bool, bool) {
-	// Case 1: Empty filter and a single-field non-sparse/non-multikey index on field.
+	// Case 1: Empty filter and a single-field non-sparse/non-multikey BSONOrderedV2
+	// index on field (legacy typed indexes omit explicit null / mismatched-type values).
 	if len(filter.Predicates) == 0 {
 		for _, idx := range meta.Indexes {
-			if idx.Field == field && len(idx.Components) <= 1 && !idx.MultiKey && !idx.Sparse && idx.PartialFilter == nil {
+			if idx.Field == field && len(idx.Components) <= 1 && !idx.MultiKey && !idx.Sparse && idx.PartialFilter == nil && idx.ValueType == IndexValueBSONOrderedV2 {
 				return CoveringIndexQueryRequest{
 					IndexName:       idx.Name,
 					Kind:            CoveringIndexQueryDistinct,
@@ -544,7 +554,7 @@ func planCoveringDistinctQuery(meta CollectionMeta, field string, filter Documen
 		eqByField[p.Field] = p.Value
 	}
 	for _, idx := range meta.Indexes {
-		if len(idx.Components) < len(eqByField)+1 || idx.MultiKey || idx.Sparse || idx.PartialFilter != nil {
+		if len(idx.Components) < len(eqByField)+1 || idx.MultiKey || idx.Sparse || idx.PartialFilter != nil || idx.ValueType != IndexValueBSONOrderedV2 {
 			continue
 		}
 		prefix := make([]any, 0, len(eqByField))

@@ -354,3 +354,78 @@ func TestNativeRetryWriteCacheOversizedReplyPreventsReexecution(t *testing.T) {
 		t.Fatalf("oversized retry mutated doc twice: n=%v want 2", m["n"])
 	}
 }
+
+func TestNativeWireTier1RejectsUnsupportedAckBeforeMutation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	client, _, _ := serveCollectionPipeWithOptions(t, ServerOptions{DefaultAckPolicy: iwire.AckRaftCommitted})
+	if err := client.Hello(ctx); err != nil {
+		t.Fatalf("Hello: %v", err)
+	}
+	if _, err := client.CreateCollection(ctx, collections.CollectionMeta{
+		Name:    "ack_check",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	// Seed directly with AckVisible so the initial document exists.
+	if _, err := client.InsertBatch(ctx, "ack_check", collections.DocumentFormatJSON,
+		[][]byte{[]byte("d1")}, [][]byte{[]byte(`{"_id":"d1","a":15}`)}, AckVisible); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+
+	ref := CollectionNameRef("ack_check")
+	mut := collections.DocumentMutation{
+		Ops: []collections.FieldMutation{{Op: collections.FieldOpInc, Path: "a", Value: collections.FieldInt64(1)}},
+	}
+	// DefaultAckPolicy is AckRaftCommitted on a single-node server: mutation must
+	// be rejected BEFORE mutating {"a":15}.
+	if _, err := client.MutateDocument(ctx, ref, []byte("d1"), mut, collections.MutateOptions{}); !isRemoteError(err, iwire.ErrDurabilityUnavailable) {
+		t.Fatalf("MutateDocument with AckRaftCommitted err=%v, want ErrDurabilityUnavailable", err)
+	}
+	docs, present, err := client.GetMany(ctx, "ack_check", [][]byte{[]byte("d1")})
+	if err != nil || !present[0] {
+		t.Fatalf("GetMany d1 err=%v present=%v", err, present)
+	}
+	if m := decodeWireTestDocMap(t, collections.DocumentFormatJSON, docs[0]); m["a"] != float64(15) {
+		t.Fatalf("document was mutated despite rejected ack policy: a=%v want 15", m["a"])
+	}
+}
+
+func TestNativeRetryWriteCacheEnforcesPerSessionBudget(t *testing.T) {
+	var cache nativeRetryWriteCache
+	var sid [16]byte
+	copy(sid[:], "budget-session-1")
+
+	// Fill session byte budget with two 256 KiB replies (512 KiB total).
+	chunk := make([]byte, retryCacheMaxSingleReply)
+	for stmt := int32(0); stmt < 2; stmt++ {
+		key := RetryWriteKey{SessionUUID: sid, TxnNumber: 1, StmtID: stmt}
+		outcome, _, _, res, err := cache.Reserve(key, iwire.CommandInsertBatch, 0, nil)
+		if err != nil || outcome != retryOutcomeExecute || res == nil {
+			t.Fatalf("stmt %d Reserve=(%v, %v, %v), want execute", stmt, outcome, res, err)
+		}
+		cache.Complete(res, chunk, true, nil)
+	}
+	// Third distinct stmt in same session/txn must be rejected before execution.
+	key3 := RetryWriteKey{SessionUUID: sid, TxnNumber: 1, StmtID: 2}
+	if _, _, _, _, err := cache.Reserve(key3, iwire.CommandInsertBatch, 0, nil); codeOf(err) != iwire.ErrResourceExhausted {
+		t.Fatalf("stmt 2 over session byte budget err=%v, want ErrResourceExhausted", err)
+	}
+
+	// Separate session hitting statement count limit.
+	var sid2 [16]byte
+	copy(sid2[:], "budget-session-2")
+	for stmt := int32(0); stmt < retryCacheMaxStmtsPerSession; stmt++ {
+		key := RetryWriteKey{SessionUUID: sid2, TxnNumber: 1, StmtID: stmt}
+		_, _, _, res, err := cache.Reserve(key, iwire.CommandMutateDocuments, 0, nil)
+		if err != nil {
+			t.Fatalf("sid2 stmt %d Reserve: %v", stmt, err)
+		}
+		cache.Complete(res, []byte("ok"), true, nil)
+	}
+	if _, _, _, _, err := cache.Reserve(RetryWriteKey{SessionUUID: sid2, TxnNumber: 1, StmtID: retryCacheMaxStmtsPerSession}, iwire.CommandMutateDocuments, 0, nil); codeOf(err) != iwire.ErrResourceExhausted {
+		t.Fatalf("sid2 over stmt limit err=%v, want ErrResourceExhausted", err)
+	}
+}

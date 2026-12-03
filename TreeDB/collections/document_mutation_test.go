@@ -595,6 +595,52 @@ func TestCoveringBoundIntersectionAndContradictions(t *testing.T) {
 			if err != nil || len(dist.Values) != 0 || !dist.Covering || dist.PrimaryDocsRead != 0 {
 				t.Fatalf("compound contradictory distinct=%+v err=%v, want empty covering=true primary=0", dist, err)
 			}
+
+			// Distinct with legacy typed index + explicit null must fall back and include null.
+			if _, err := mgr.CreateCollection(&CollectionMeta{
+				Name:    "distinct_null",
+				Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+				Indexes: []IndexDefinition{{Name: "idx_a", Field: "a", ValueType: IndexValueInt64}},
+			}); err != nil {
+				t.Fatalf("CreateCollection distinct_null: %v", err)
+			}
+			dn, err := mgr.OpenCollection("distinct_null")
+			if err != nil {
+				t.Fatalf("OpenCollection distinct_null: %v", err)
+			}
+			if _, err := dn.Insert([]byte("n1"), []byte(`{"_id":"n1","a":null}`)); err != nil {
+				t.Fatalf("insert n1: %v", err)
+			}
+			if _, err := dn.Insert([]byte("n2"), []byte(`{"_id":"n2","a":15}`)); err != nil {
+				t.Fatalf("insert n2: %v", err)
+			}
+			distNull, err := dn.Distinct(ctx, "a", DocumentFilter{}, DistinctOptions{})
+			if err != nil || len(distNull.Values) != 2 {
+				t.Fatalf("Distinct with legacy typed index + null = %+v err=%v, want 2 values (null and 15)", distNull, err)
+			}
+
+			// Distinct with BSONOrderedV2 index, missing-field doc, and Limit=1 must return 15 (not empty).
+			if _, err := mgr.CreateCollection(&CollectionMeta{
+				Name:    "distinct_missing_limit",
+				Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+				Indexes: []IndexDefinition{{Name: "idx_a", Field: "a", ValueType: IndexValueBSONOrderedV2}},
+			}); err != nil {
+				t.Fatalf("CreateCollection distinct_missing_limit: %v", err)
+			}
+			dm, err := mgr.OpenCollection("distinct_missing_limit")
+			if err != nil {
+				t.Fatalf("OpenCollection distinct_missing_limit: %v", err)
+			}
+			if _, err := dm.Insert([]byte("m1"), []byte(`{"_id":"m1"}`)); err != nil {
+				t.Fatalf("insert m1: %v", err)
+			}
+			if _, err := dm.Insert([]byte("m2"), []byte(`{"_id":"m2","a":15}`)); err != nil {
+				t.Fatalf("insert m2: %v", err)
+			}
+			distLim, err := dm.Distinct(ctx, "a", DocumentFilter{}, DistinctOptions{Limit: 1})
+			if err != nil || len(distLim.Values) != 1 || !distLim.Covering || distLim.PrimaryDocsRead != 0 {
+				t.Fatalf("Distinct with missing field + Limit=1 = %+v err=%v, want 1 value covering=true primary=0", distLim, err)
+			}
 		})
 	}
 }
