@@ -1,0 +1,39 @@
+name: TreeDB Physical Index
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: treedb-index-main
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  index:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GOPROXY: https://proxy.golang.org,direct
+      GONOSUMDB: github.com/snissn/gomap
+      GOWORK: off
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.3"
+
+      - name: Build, verify, and publish physical TreeDB pack
+        uses: snissn/treedb-repo-mcp@ed29d282ede0c97fd217240c1157dc8793ad32b8 # main
+        with:
+          embed-preset: lexical
+          pack-format: physical
+          release-tag: treedb-index-latest
+          retain-assets: "3"
