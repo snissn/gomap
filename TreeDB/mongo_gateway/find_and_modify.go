@@ -262,7 +262,7 @@ func validateFindAndModifyCommand(command wire.Document) error {
 			continue
 		}
 		switch key {
-		case "findAndModify", "query", "update", "new", "upsert", "fields", "remove", "sort":
+		case "findAndModify", "query", "update", "new", "upsert", "fields", "remove", "sort", "txnNumber", "stmtId", "stmtIds":
 		case "arrayFilters", "hint", "collation":
 			return fmt.Errorf("Mongo gateway findAndModify does not support option %q", key)
 		default:

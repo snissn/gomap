@@ -154,4 +154,42 @@ func BenchmarkMongoGatewayTier1HotPaths(b *testing.B) {
 			benchmarkTier1ReplySink = resp
 		}
 	})
+
+	b.Run("retryable_write_replay", func(b *testing.B) {
+		lsid := bson.D{{Key: "id", Value: bson.Binary{Subtype: 0x04, Data: []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}}}}
+		rawCmd := mustDocument(b, bson.D{
+			{Key: "update", Value: "tier1_bench"},
+			{Key: "updates", Value: bson.A{bson.D{
+				{Key: "q", Value: bson.D{{Key: "_id", Value: int32(42)}}},
+				{Key: "u", Value: bson.D{{Key: "$inc", Value: bson.D{{Key: "counter", Value: int64(1)}}}}},
+			}}},
+			{Key: "lsid", Value: lsid},
+			{Key: "txnNumber", Value: int64(1)},
+			{Key: "$db", Value: "app"},
+		})
+		msgBytes, err := wire.AppendMsgMessage(nil, 1, 0, 0, rawCmd)
+		if err != nil {
+			b.Fatalf("AppendMsgMessage: %v", err)
+		}
+		hdr, err := wire.ParseHeader(msgBytes[:wire.HeaderLen])
+		if err != nil {
+			b.Fatalf("ParseHeader: %v", err)
+		}
+		body := msgBytes[wire.HeaderLen:]
+		dst := make([]byte, 0, 4096)
+		// Prime the retry cache once.
+		if _, _, err := server.handleMessageInto(context.Background(), dst[:0], hdr, body, 0); err != nil {
+			b.Fatal(err)
+		}
+
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			resp, _, err := server.handleMessageInto(context.Background(), dst[:0], hdr, body, 0)
+			if err != nil {
+				b.Fatal(err)
+			}
+			benchmarkTier1ReplySink = resp
+		}
+	})
 }

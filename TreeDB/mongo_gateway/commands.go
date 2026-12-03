@@ -5477,9 +5477,13 @@ func rejectTransactionalCommand(command wire.Document, commandName string) (wire
 	if !hasTransactionMarker && !hasRetryableWriteMarker {
 		return nil, false, nil
 	}
-	// The gateway advertises logical sessions for driver compatibility but not a
-	// replica-set setName. If a client forces retryable-write txnNumber anyway,
-	// reject it rather than pretending idempotency bookkeeping exists.
+	// Single-statement retryable writes (lsid + txnNumber without transaction
+	// markers) are supported on standalone write commands via Server.retryCache.
+	if !hasTransactionMarker && hasRetryableWriteMarker && isRetryableWriteCommand(commandName) {
+		if _, ok := extractRetryWriteKey(command); ok {
+			return nil, false, nil
+		}
+	}
 	doc, err := commandError(
 		commandCodeBadValue,
 		"BadValue",

@@ -124,6 +124,8 @@ type Server struct {
 	listeners                 map[net.Listener]struct{}
 	cursorMu                  sync.Mutex
 	cursors                   map[int64]*serverCursor
+	retryCacheOnce            sync.Once
+	retryCache                *retryWriteCache
 	lastCursorReap            time.Time
 	lastCursorReapUnixNano    atomic.Int64
 	collectionCacheMu         sync.RWMutex
@@ -1013,10 +1015,27 @@ func (s *Server) commandResponse(ctx context.Context, name string, command wire.
 			return doc, err
 		}
 	}
-	if standaloneWriteCommand(name) && !s.clusterSubmitterConfigured() {
-		return s.standaloneWriteCommandResponse(ctx, name, command, sequences, cursorOwner)
+	var (
+		retryKey retryWriteKey
+		hasRetry bool
+	)
+	if !s.clusterSubmitterConfigured() && isRetryableWriteCommand(name) {
+		if key, ok := extractRetryWriteKey(command); ok {
+			retryKey, hasRetry = key, true
+			if cached, hit := s.retryWriteCacheForServer().Get(retryKey); hit {
+				return cached, nil
+			}
+		}
 	}
-	return s.dispatchCommandResponse(ctx, name, command, sequences, cursorOwner)
+	if standaloneWriteCommand(name) && !s.clusterSubmitterConfigured() {
+		response, err = s.standaloneWriteCommandResponse(ctx, name, command, sequences, cursorOwner)
+	} else {
+		response, err = s.dispatchCommandResponse(ctx, name, command, sequences, cursorOwner)
+	}
+	if hasRetry && err == nil && len(response) > 0 {
+		s.retryWriteCacheForServer().Put(retryKey, response)
+	}
+	return response, err
 }
 
 // mongoGatewaySupportedCommands is the dispatcher admission registry. Keeping
@@ -1072,6 +1091,7 @@ func (s *Server) dispatchCommandResponse(ctx context.Context, name string, comma
 	case "refreshSessions":
 		return refreshSessionsResponse(command)
 	case "endSessions":
+		s.dropRetrySessionsFromEndSessions(command)
 		return endSessionsResponse(command)
 	case "hostInfo":
 		return marshalDocument(hostInfoResponse())

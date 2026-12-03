@@ -954,7 +954,16 @@ func mongoCompatibilityMatrixProbes() []mongoCompatibilityMatrixProbe {
 					{Key: "txnNumber", Value: int64(2)},
 					{Key: "$db", Value: "app"},
 				})
-				assertCommandError(t, resp, "BadValue")
+				assertOK(t, resp)
+				// Idempotent replay with same (lsid, txnNumber) must succeed without DuplicateKey.
+				resp = serveCommand(t, server, 30, bson.D{
+					{Key: "insert", Value: "retry_users"},
+					{Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: "retry1"}}}},
+					{Key: "lsid", Value: bson.D{{Key: "id", Value: bson.Binary{Subtype: 4, Data: make([]byte, 16)}}}},
+					{Key: "txnNumber", Value: int64(2)},
+					{Key: "$db", Value: "app"},
+				})
+				assertOK(t, resp)
 				resp = serveCommand(t, server, 30, bson.D{
 					{Key: "find", Value: "users"},
 					{Key: "filter", Value: bson.D{{Key: "_id", Value: "u1"}}},
