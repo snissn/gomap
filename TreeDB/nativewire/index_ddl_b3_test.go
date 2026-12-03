@@ -2,7 +2,10 @@ package nativewire
 
 import (
 	"context"
+	"math"
 	"testing"
+
+	iwire "github.com/snissn/gomap/TreeDB/internal/nativewire"
 
 	"github.com/snissn/gomap/TreeDB/collections"
 )
@@ -129,5 +132,86 @@ func TestNativeWireOnlineVectorTextAndExtendedSecondaryIndexDDL(t *testing.T) {
 	v4, err := client.CurrentCatalogVersion(ctx)
 	if err != nil || v4 <= v3 {
 		t.Fatalf("expected catalog version bump after DropVectorIndex: v3=%d v4=%d err=%v", v3, v4, err)
+	}
+}
+
+func TestNativeWireIndexDDLForwardsExpectedCatalogVersion(t *testing.T) {
+	client, _, _ := serveCollectionPipe(t)
+
+	ctx := context.Background()
+	if err := client.Hello(ctx); err != nil {
+		t.Fatalf("Hello: %v", err)
+	}
+	if _, err := client.CreateCollection(ctx, collections.CollectionMeta{
+		Name: "docs_guard",
+		Options: collections.CollectionOptions{
+			DocumentFormat: collections.DocumentFormatJSON,
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+
+	staleCtx := WithExpectedCatalogVersion(ctx, 999999)
+	vecDef := collections.VectorIndexDefinition{
+		Name:       "vec_emb",
+		Field:      "embedding",
+		Dimensions: 4,
+		Metric:     collections.VectorMetricCosine,
+		Strategy:   collections.VectorIndexStrategyColumnGraph,
+		Encoding:   collections.VectorIndexEncodingFloat32,
+	}
+	if _, err := client.CreateVectorIndex(staleCtx, "docs_guard", vecDef); !isRemoteError(err, iwire.ErrCatalogVersionMismatch) {
+		t.Fatalf("CreateVectorIndex with stale catalog version: got %v, want ErrCatalogVersionMismatch", err)
+	}
+	if _, err := client.CreateVectorIndex(ctx, "docs_guard", vecDef); err != nil {
+		t.Fatalf("CreateVectorIndex: %v", err)
+	}
+	if _, err := client.DropVectorIndex(staleCtx, "docs_guard", "vec_emb"); !isRemoteError(err, iwire.ErrCatalogVersionMismatch) {
+		t.Fatalf("DropVectorIndex with stale catalog version: got %v, want ErrCatalogVersionMismatch", err)
+	}
+
+	textDef := collections.TextIndexDefinition{
+		Name:   "txt_body",
+		Fields: []collections.TextIndexField{{Field: "body", Weight: 1}},
+	}
+	if _, err := client.CreateTextIndex(staleCtx, "docs_guard", textDef); !isRemoteError(err, iwire.ErrCatalogVersionMismatch) {
+		t.Fatalf("CreateTextIndex with stale catalog version: got %v, want ErrCatalogVersionMismatch", err)
+	}
+	if _, err := client.CreateTextIndex(ctx, "docs_guard", textDef); err != nil {
+		t.Fatalf("CreateTextIndex: %v", err)
+	}
+	if _, err := client.DropTextIndex(staleCtx, "docs_guard", "txt_body"); !isRemoteError(err, iwire.ErrCatalogVersionMismatch) {
+		t.Fatalf("DropTextIndex with stale catalog version: got %v, want ErrCatalogVersionMismatch", err)
+	}
+}
+
+func TestNativeWireCreateIndexRejectsInvalidPartialFilter(t *testing.T) {
+	client, _, _ := serveCollectionPipe(t)
+
+	ctx := context.Background()
+	if err := client.Hello(ctx); err != nil {
+		t.Fatalf("Hello: %v", err)
+	}
+	if _, err := client.CreateCollection(ctx, collections.CollectionMeta{
+		Name: "docs_pf",
+		Options: collections.CollectionOptions{
+			DocumentFormat: collections.DocumentFormatJSON,
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+
+	_, err := client.CreateIndex(ctx, "docs_pf", collections.IndexDefinition{
+		Name:      "idx_bad_pf",
+		Field:     "score",
+		ValueType: collections.IndexValueString,
+		PartialFilter: &collections.IndexPartialFilter{
+			Conditions: []collections.IndexPartialCondition{
+				{Field: "score", Op: collections.IndexPartialOpGt, Value: math.NaN()},
+			},
+		},
+	})
+	if err == nil {
+		t.Fatalf("expected Client.CreateIndex to reject math.NaN() in PartialFilter")
 	}
 }

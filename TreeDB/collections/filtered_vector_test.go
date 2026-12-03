@@ -727,3 +727,147 @@ func TestFilteredVectorSearchRejectsUnsupportedFilterOptions(t *testing.T) {
 		})
 	}
 }
+
+func TestFilteredVectorSearchRejectsQuantizedModes(t *testing.T) {
+	db, err := backenddb.Open(backenddb.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	mgr := NewCollectionManager(db)
+	t.Cleanup(func() { _ = mgr.Close() })
+
+	meta := CollectionMeta{
+		Name:    "reject_quantized_filtered",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+		VectorIndexes: []VectorIndexDefinition{
+			{
+				Name:           "vec_emb",
+				Field:          "embedding",
+				Dimensions:     4,
+				Metric:         VectorMetricCosine,
+				Strategy:       VectorIndexStrategyColumnGraph,
+				Encoding:       VectorIndexEncodingFloat32,
+				M:              8,
+				EfConstruction: 32,
+				EfSearch:       16,
+			},
+		},
+	}
+	if _, err := mgr.CreateCollection(&meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection(meta.Name)
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	doc := encodeFilteredVectorTestDoc(t, DocumentFormatJSON, "doc-00", "all", 0, "sample", makeDeterministicUnitVec(0, 4))
+	if _, err := col.Insert([]byte("doc-00"), doc); err != nil {
+		t.Fatalf("Insert: %v", err)
+	}
+	allow := NewSortedDocIDSet([][]byte{[]byte("doc-00")})
+	query := makeDeterministicUnitVec(0, 4)
+
+	for _, tc := range []struct {
+		name string
+		opts VectorIndexSearchOptions
+	}{
+		{
+			name: "quantized_only",
+			opts: VectorIndexSearchOptions{
+				IndexName:          "vec_emb",
+				Query:              query,
+				TopK:               1,
+				QueryMode:          VectorIndexQueryModeQuantizedOnly,
+				QuantizedIndexName: "q_vec",
+			},
+		},
+		{
+			name: "quantized_rerank",
+			opts: VectorIndexSearchOptions{
+				IndexName:                 "vec_emb",
+				Query:                     query,
+				TopK:                      1,
+				QueryMode:                 VectorIndexQueryModeQuantizedRerank,
+				QuantizedIndexName:        "q_vec",
+				QuantizedRerankCandidates: 4,
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := col.SearchVectorIndexFiltered(context.Background(), tc.opts, allow); !errors.Is(err, ErrVectorIndexSearchUnavailable) {
+				t.Fatalf("expected ErrVectorIndexSearchUnavailable for %s, got %v", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestFilteredVectorSearchRejectsOverflowedDelta(t *testing.T) {
+	db, err := backenddb.Open(backenddb.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	mgr := NewCollectionManager(db)
+	t.Cleanup(func() { _ = mgr.Close() })
+
+	meta := CollectionMeta{
+		Name:    "reject_overflow_filtered",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+		VectorIndexes: []VectorIndexDefinition{
+			{
+				Name:           "vec_emb",
+				Field:          "embedding",
+				Dimensions:     4,
+				Metric:         VectorMetricCosine,
+				Strategy:       VectorIndexStrategyColumnGraph,
+				Encoding:       VectorIndexEncodingFloat32,
+				M:              8,
+				EfConstruction: 32,
+				EfSearch:       16,
+			},
+		},
+	}
+	if _, err := mgr.CreateCollection(&meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection(meta.Name)
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	doc := encodeFilteredVectorTestDoc(t, DocumentFormatJSON, "doc-00", "all", 0, "sample", makeDeterministicUnitVec(0, 4))
+	if _, err := col.Insert([]byte("doc-00"), doc); err != nil {
+		t.Fatalf("Insert: %v", err)
+	}
+	// Ensure online vector snapshot is hydrated, then mark it overflowed.
+	if _, _, err := col.onlineVectorSnapshot("vec_emb"); err != nil {
+		t.Fatalf("onlineVectorSnapshot: %v", err)
+	}
+	cs := col.getOnlineVectorCollectionState()
+	if cs == nil {
+		t.Fatalf("expected online vector collection state")
+	}
+	cs.mu.Lock()
+	idx := cs.indexes["vec_emb"]
+	cs.mu.Unlock()
+	if idx == nil {
+		t.Fatalf("expected online vector index state for vec_emb")
+	}
+	cur := idx.snapshot.Load()
+	if cur == nil {
+		t.Fatalf("expected hydrated online vector snapshot for vec_emb")
+	}
+	overflowed := *cur
+	overflowed.overflowed = true
+	idx.snapshot.Store(&overflowed)
+
+	allow := NewSortedDocIDSet([][]byte{[]byte("doc-00")})
+	_, err = col.SearchVectorIndexFiltered(context.Background(), VectorIndexSearchOptions{
+		IndexName: "vec_emb",
+		Query:     makeDeterministicUnitVec(0, 4),
+		TopK:      1,
+	}, allow)
+	if !errors.Is(err, ErrVectorIndexSearchUnavailable) {
+		t.Fatalf("expected ErrVectorIndexSearchUnavailable for overflowed delta, got %v", err)
+	}
+}

@@ -154,7 +154,11 @@ func encodeCollectionMetaLegacyV5ForTest(meta collections.CollectionMeta) []byte
 	dst = binary.AppendVarint(dst, int64(meta.Options.BufferedIndexedAsyncFlushMaxQueuedUnits))
 	dst = binary.AppendUvarint(dst, uint64(len(meta.Indexes)))
 	for _, def := range meta.Indexes {
-		dst = appendIndexDefinition(dst, def, false)
+		var err error
+		dst, err = appendIndexDefinition(dst, def, false)
+		if err != nil {
+			panic(err)
+		}
 	}
 	dst = binary.AppendUvarint(dst, uint64(len(meta.VectorIndexes)))
 	for _, def := range meta.VectorIndexes {

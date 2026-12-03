@@ -138,7 +138,11 @@ func (s *Server) handleListIndexes(state *connState, sections []iwire.Section) (
 		return nil, err
 	}
 	meta := collection.Meta()
-	return []iwire.Section{{ID: iwire.SectionIndexDefinition, Bytes: encodeIndexDefinitionVector(meta.Indexes)}}, nil
+	encoded, err := encodeIndexDefinitionVector(meta.Indexes)
+	if err != nil {
+		return nil, err
+	}
+	return []iwire.Section{{ID: iwire.SectionIndexDefinition, Bytes: encoded}}, nil
 }
 
 func (s *Server) handleDropIndex(state *connState, sections []iwire.Section) ([]iwire.Section, error) {

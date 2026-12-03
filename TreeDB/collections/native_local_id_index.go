@@ -219,23 +219,41 @@ func admitLocalIDArray(admit func(uint64) error, n int, width uint64) error {
 type hybridScalarIDs struct {
 	legacy hybridScalarAllowSet
 	native *localIDIndex
+	sorted *SortedDocIDSet
 	// Operation-local construction or immutable independently owned entry only.
 	forwardPlan *nativeScalarForwardPlan
 }
 
 func legacyScalarIDs(s hybridScalarAllowSet) hybridScalarIDs { return hybridScalarIDs{legacy: s} }
 func nativeScalarIDs(s *localIDIndex) hybridScalarIDs        { return hybridScalarIDs{native: s} }
+func sortedScalarIDs(s *SortedDocIDSet) hybridScalarIDs      { return hybridScalarIDs{sorted: s} }
 func (s hybridScalarIDs) len() int {
 	if s.native != nil {
 		return s.native.count
 	}
+	if s.sorted != nil {
+		return len(s.sorted.IDs)
+	}
 	return len(s.legacy)
 }
-func (s hybridScalarIDs) present() bool { return s.native != nil || s.legacy != nil }
+func (s hybridScalarIDs) present() bool { return s.native != nil || s.sorted != nil || s.legacy != nil }
 func (s hybridScalarIDs) contains(key string) bool {
 	if s.native != nil {
 		_, ok := s.native.lookup(key)
 		return ok
+	}
+	if s.sorted != nil {
+		ids := s.sorted.IDs
+		lo, hi := 0, len(ids)
+		for lo < hi {
+			mid := int(uint(lo+hi) >> 1)
+			if string(ids[mid]) < key {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		return lo < len(ids) && string(ids[lo]) == key
 	}
 	_, ok := s.legacy[key]
 	return ok
@@ -245,6 +263,14 @@ func (s hybridScalarIDs) all(yield func(string) bool) {
 		for i := range s.native.cells {
 			cell := &s.native.cells[i]
 			if cell.status == 1 && !yield(cell.key) {
+				return
+			}
+		}
+		return
+	}
+	if s.sorted != nil {
+		for _, id := range s.sorted.IDs {
+			if !yield(string(id)) {
 				return
 			}
 		}

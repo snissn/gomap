@@ -426,16 +426,20 @@ func (c *Collection) SearchVectorIndexFiltered(ctx context.Context, opts VectorI
 		}
 	}
 
+	queryMode, err := normalizeVectorIndexSearchQueryMode(opts.QueryMode, opts.QuantizedIndexName, opts.QuantizedRerankCandidates, opts.TopK)
+	if err != nil {
+		return VectorIndexSearchResponse{}, err
+	}
+	if queryMode != columnVectorGraphNativeSearchQueryModeExact {
+		return VectorIndexSearchResponse{}, fmt.Errorf("%w: vector index %q filtered search does not support quantized query mode %q", ErrVectorIndexSearchUnavailable, opts.IndexName, opts.QueryMode)
+	}
+
 	// Ordinary native JSON column_graph path.
 	if c.nativeJSON != nil && c.typedGraphServingPolicy() == nil {
 		return c.searchNativeVectorFilteredOwned(ctx, opts, allowSet)
 	}
 
 	statsMode, err := columnVectorGraphNativeSearchStatsModeFromPublic(opts.StatsMode)
-	if err != nil {
-		return VectorIndexSearchResponse{}, err
-	}
-	queryMode, err := normalizeVectorIndexSearchQueryMode(opts.QueryMode, opts.QuantizedIndexName, opts.QuantizedRerankCandidates, opts.TopK)
 	if err != nil {
 		return VectorIndexSearchResponse{}, err
 	}
@@ -447,6 +451,13 @@ func (c *Collection) SearchVectorIndexFiltered(ctx context.Context, opts VectorI
 			Strategy:  status.Strategy,
 			Status:    status,
 		}, onlineErr
+	}
+	if onlineSnap != nil && onlineSnap.overflowed {
+		return VectorIndexSearchResponse{
+			IndexName: opts.IndexName,
+			Strategy:  status.Strategy,
+			Status:    status,
+		}, ErrVectorIndexSearchUnavailable
 	}
 	var def VectorIndexDefinition
 	var hasBaseGraph bool
@@ -515,6 +526,18 @@ func (c *Collection) SearchVectorIndexFiltered(ctx context.Context, opts VectorI
 		return sortedDocIDSetContains(allowSet, docID)
 	}
 
+	// When IncludeDocuments is requested, bind both base-pack scoring and
+	// document materialization to the same CollectionReadView snapshot so a
+	// concurrent document update cannot pair a newer document with an older score.
+	var readView *CollectionReadView
+	closeReadView := func() {
+		if readView != nil {
+			_ = readView.Close()
+			readView = nil
+		}
+	}
+	defer closeReadView()
+
 	// Open base hnsw_search_pack (when a base generation exists) and verify its
 	// generation matches onlineSnap.baseGraphGeneration before applying tombstones
 	// or delta exclusions. Retry briefly if a concurrent compaction/rebuild rotated
@@ -522,14 +545,29 @@ func (c *Collection) SearchVectorIndexFiltered(ctx context.Context, opts VectorI
 	var pack *columnHNSWSearchPackPreparedView
 	if hasBaseGraph && len(allowSet.IDs) > 0 {
 		for attempt := 0; attempt < 3; attempt++ {
-			snap := c.db.AcquireSnapshot()
+			var snap *backenddb.Snapshot
+			var ownsSnap bool
+			if opts.IncludeDocuments {
+				var rvErr error
+				readView, rvErr = c.OpenCollectionReadView()
+				if rvErr != nil {
+					return resp, rvErr
+				}
+				snap = readView.snapshot
+			}
 			if snap == nil {
-				return resp, backenddb.ErrClosed
+				snap = c.db.AcquireSnapshot()
+				if snap == nil {
+					return resp, backenddb.ErrClosed
+				}
+				ownsSnap = true
 			}
 			var openedGen uint64
 			var packOK bool
 			pack, openedGen, packOK = c.openOnlineBaseHNSWSearchPackAtSnapshot(def, snap)
-			_ = snap.Close()
+			if ownsSnap {
+				_ = snap.Close()
+			}
 			if !packOK || pack == nil {
 				return resp, ErrVectorIndexSearchUnavailable
 			}
@@ -538,6 +576,7 @@ func (c *Collection) SearchVectorIndexFiltered(ctx context.Context, opts VectorI
 			}
 			_ = pack.Close()
 			pack = nil
+			closeReadView()
 			refreshed, refreshedStatus, rErr := c.onlineVectorSnapshot(opts.IndexName)
 			if rErr != nil {
 				return VectorIndexSearchResponse{
@@ -545,6 +584,13 @@ func (c *Collection) SearchVectorIndexFiltered(ctx context.Context, opts VectorI
 					Strategy:  refreshedStatus.Strategy,
 					Status:    refreshedStatus,
 				}, rErr
+			}
+			if refreshed != nil && refreshed.overflowed {
+				return VectorIndexSearchResponse{
+					IndexName: opts.IndexName,
+					Strategy:  refreshedStatus.Strategy,
+					Status:    refreshedStatus,
+				}, ErrVectorIndexSearchUnavailable
 			}
 			onlineSnap = refreshed
 			status = refreshedStatus
@@ -569,6 +615,12 @@ func (c *Collection) SearchVectorIndexFiltered(ctx context.Context, opts VectorI
 		}
 		if pack != nil {
 			defer func() { _ = pack.Close() }()
+		}
+	} else if opts.IncludeDocuments && len(allowSet.IDs) > 0 {
+		var rvErr error
+		readView, rvErr = c.OpenCollectionReadView()
+		if rvErr != nil {
+			return resp, rvErr
 		}
 	}
 
@@ -640,7 +692,7 @@ func (c *Collection) SearchVectorIndexFiltered(ctx context.Context, opts VectorI
 			return resp, err
 		}
 		if opts.IncludeDocuments && len(deltaResults) > 0 {
-			if err := c.populateFilteredVectorResultDocuments(ctx, deltaResults, opts.DocumentFetchOptions); err != nil {
+			if err := c.populateFilteredVectorResultDocuments(ctx, readView, deltaResults, opts.DocumentFetchOptions); err != nil {
 				return resp, err
 			}
 		}
@@ -768,7 +820,7 @@ func (c *Collection) SearchVectorIndexFiltered(ctx context.Context, opts VectorI
 
 	merged := mergeOnlineVectorSearchResults(baseResults, deltaResults, opts.TopK)
 	if opts.IncludeDocuments && len(merged) > 0 {
-		if err := c.populateFilteredVectorResultDocuments(ctx, merged, opts.DocumentFetchOptions); err != nil {
+		if err := c.populateFilteredVectorResultDocuments(ctx, readView, merged, opts.DocumentFetchOptions); err != nil {
 			return resp, err
 		}
 	}
@@ -786,20 +838,40 @@ func (c *Collection) SearchVectorIndexFiltered(ctx context.Context, opts VectorI
 	return resp, nil
 }
 
-func (c *Collection) populateFilteredVectorResultDocuments(ctx context.Context, results []VectorIndexSearchResult, fetchOpts DocumentFetchOptions) error {
+func (c *Collection) populateFilteredVectorResultDocuments(ctx context.Context, view *CollectionReadView, results []VectorIndexSearchResult, fetchOpts DocumentFetchOptions) error {
 	if len(results) == 0 {
 		return nil
 	}
-	if !documentFetchOptionsHasProjection(fetchOpts) {
-		return c.populateOnlineVectorResultDocuments(results, fetchOpts, nil)
+	if view == nil {
+		var err error
+		view, err = c.OpenCollectionReadView()
+		if err != nil {
+			return err
+		}
+		defer func() { _ = view.Close() }()
 	}
-	view, err := c.OpenCollectionReadView()
-	if err != nil {
-		return err
-	}
-	defer func() { _ = view.Close() }()
 	if fetchOpts.Context == nil {
 		fetchOpts.Context = ctx
+	}
+	if !documentFetchOptionsHasProjection(fetchOpts) {
+		ids := make([][]byte, len(results))
+		for i := range results {
+			ids[i] = results[i].ID
+		}
+		fetched, err := view.FetchDocumentsByID(ids, fetchOpts)
+		if err != nil {
+			return err
+		}
+		if len(fetched.Results) != len(results) {
+			return ErrVectorIndexSnapshotMismatch
+		}
+		for i := range results {
+			if !fetched.Results[i].Found {
+				return ErrVectorIndexSnapshotMismatch
+			}
+			results[i].Document = fetched.Results[i].Document
+		}
+		return nil
 	}
 	fetched, err := view.FetchDocumentsForVectorIndexSearchResults(results, fetchOpts)
 	if err != nil {
@@ -824,11 +896,7 @@ func (c *Collection) searchNativeVectorFilteredOwned(ctx context.Context, opts V
 	opts.DocumentFetchOptions = DocumentFetchOptions{}
 	opts.Context = ctx
 
-	legacyAllow := make(hybridScalarAllowSet, len(allowSet.IDs))
-	for _, id := range allowSet.IDs {
-		legacyAllow[string(id)] = struct{}{}
-	}
-	scalarIDs := legacyScalarIDs(legacyAllow)
+	scalarIDs := sortedScalarIDs(&allowSet)
 
 	view, err := c.OpenCollectionReadView()
 	if err != nil {
