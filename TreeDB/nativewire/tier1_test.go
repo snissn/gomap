@@ -507,3 +507,67 @@ func TestNativeRetryWriteCachePartialFailureAndStaleInFlightIsolation(t *testing
 		t.Fatalf("doc a incremented twice across partial-failure retry: n=%v want 1", m["n"])
 	}
 }
+
+func TestNativeRetryWriteCachePinsInFlightSessionsDuringEviction(t *testing.T) {
+	// Helper: generate distinct session UUIDs that all map to shard 0
+	// (shardFor hashes uuid[0] ^ (uuid[1]<<8) ^ (uuid[15]<<1) & 63).
+	sameShardUUID := func(idx int) [16]byte {
+		var u [16]byte
+		u[2] = byte(idx)
+		u[3] = byte(idx >> 8)
+		return u
+	}
+
+	var cache nativeRetryWriteCache
+	pinnedKey := RetryWriteKey{SessionUUID: sameShardUUID(0), TxnNumber: 1, StmtID: 0}
+	o0, _, _, res0, err0 := cache.Reserve(pinnedKey, iwire.CommandMutateDocuments, 0, nil)
+	if err0 != nil || o0 != retryOutcomeExecute || res0 == nil {
+		t.Fatalf("pinned Reserve=(%v, %v, %v)", o0, res0, err0)
+	}
+
+	// Admit retryCacheMaxSessionsShard additional completed sessions in the same shard.
+	for i := 1; i <= retryCacheMaxSessionsShard; i++ {
+		k := RetryWriteKey{SessionUUID: sameShardUUID(i), TxnNumber: 1, StmtID: 0}
+		o, _, _, r, err := cache.Reserve(k, iwire.CommandMutateDocuments, 0, nil)
+		if err != nil || o != retryOutcomeExecute || r == nil {
+			t.Fatalf("completed session %d Reserve=(%v, %v, %v)", i, o, r, err)
+		}
+		cache.Complete(r, []byte("ok"), true, nil)
+	}
+
+	// Pinned in-flight session 0 must still be present so a duplicate waits on res0.
+	dupDone := make(chan []byte, 1)
+	go func() {
+		o, out, _, r, err := cache.Reserve(pinnedKey, iwire.CommandMutateDocuments, 0, nil)
+		if err != nil || o != retryOutcomeReplay || r != nil {
+			dupDone <- nil
+			return
+		}
+		dupDone <- out
+	}()
+	time.Sleep(10 * time.Millisecond)
+	cache.Complete(res0, []byte("pinned-reply"), true, nil)
+	if got := <-dupDone; string(got) != "pinned-reply" {
+		t.Fatalf("pinned in-flight duplicate got %q, want %q", string(got), "pinned-reply")
+	}
+
+	// When ALL retryCacheMaxSessionsShard sessions in a shard are in-flight,
+	// a new session must be rejected with ErrResourceExhausted instead of evicting one.
+	var fullCache nativeRetryWriteCache
+	reservations := make([]*retryReservation, 0, retryCacheMaxSessionsShard)
+	for i := 0; i < retryCacheMaxSessionsShard; i++ {
+		k := RetryWriteKey{SessionUUID: sameShardUUID(i), TxnNumber: 1, StmtID: 0}
+		_, _, _, r, err := fullCache.Reserve(k, iwire.CommandMutateDocuments, 0, nil)
+		if err != nil {
+			t.Fatalf("fullCache session %d Reserve: %v", i, err)
+		}
+		reservations = append(reservations, r)
+	}
+	overKey := RetryWriteKey{SessionUUID: sameShardUUID(retryCacheMaxSessionsShard), TxnNumber: 1, StmtID: 0}
+	if _, _, _, _, err := fullCache.Reserve(overKey, iwire.CommandMutateDocuments, 0, nil); codeOf(err) != iwire.ErrResourceExhausted {
+		t.Fatalf("over-capacity all-in-flight Reserve err=%v, want ErrResourceExhausted", err)
+	}
+	for _, r := range reservations {
+		fullCache.Complete(r, []byte("ok"), true, nil)
+	}
+}

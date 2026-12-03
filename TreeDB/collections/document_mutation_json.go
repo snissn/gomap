@@ -932,10 +932,15 @@ func matchJSONDocumentFilter(raw []byte, filter DocumentFilter) (bool, error) {
 		if !ok {
 			return false, nil
 		}
+		fvRank, fvRankOK := fieldValueBSONRank(fv.Kind)
+		if !fvRankOK {
+			return false, nil
+		}
 		if p.Op == FilterOpIn {
 			matched := false
 			for _, candidate := range p.Values {
-				if compareFieldValues(fv, candidate) == 0 {
+				cRank, cRankOK := fieldValueBSONRank(candidate.Kind)
+				if cRankOK && cRank == fvRank && compareFieldValues(fv, candidate) == 0 {
 					matched = true
 					break
 				}
@@ -944,6 +949,10 @@ func matchJSONDocumentFilter(raw []byte, filter DocumentFilter) (bool, error) {
 				return false, nil
 			}
 			continue
+		}
+		tRank, tRankOK := fieldValueBSONRank(p.Value.Kind)
+		if !tRankOK || fvRank != tRank {
+			return false, nil
 		}
 		cmp := compareFieldValues(fv, p.Value)
 		switch p.Op {

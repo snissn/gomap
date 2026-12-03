@@ -209,7 +209,10 @@ func (c *nativeRetryWriteCache) Reserve(key RetryWriteKey, commandID iwire.Comma
 			}
 		} else {
 			if len(sh.sessions) >= retryCacheMaxSessionsShard {
-				sh.evictOldestLocked()
+				if !sh.evictOldestLocked() {
+					sh.mu.Unlock()
+					return retryOutcomeStaleTxn, nil, false, nil, protocolError(iwire.ErrResourceExhausted, "retryable write shard session limit (%d) exhausted by in-flight mutations", retryCacheMaxSessionsShard)
+				}
 			}
 			sess = &retrySessionEntry{
 				txnNumber: key.TxnNumber,
@@ -277,7 +280,9 @@ func (c *nativeRetryWriteCache) Complete(res *retryReservation, reply []byte, sy
 			sess.bytes += entryBytes
 			sh.bytes += entryBytes
 			for sh.bytes > retryCacheMaxBytesShard && len(sh.sessions) > 1 {
-				sh.evictOldestLocked()
+				if !sh.evictOldestLocked() {
+					break
+				}
 			}
 		}
 	} else {
@@ -312,7 +317,9 @@ func (c *nativeRetryWriteCache) Complete(res *retryReservation, reply []byte, sy
 			sess.bytes += entryBytes
 			sh.bytes += entryBytes
 			for sh.bytes > retryCacheMaxBytesShard && len(sh.sessions) > 1 {
-				sh.evictOldestLocked()
+				if !sh.evictOldestLocked() {
+					break
+				}
 			}
 		} else if len(reply) > retryCacheMaxSingleReply {
 			replyUncached = true
@@ -347,7 +354,9 @@ func (c *nativeRetryWriteCache) MarkSynced(key RetryWriteKey) {
 	sh.mu.Unlock()
 }
 
-// EndSessions removes cached state for the given session UUIDs.
+// EndSessions removes cached state for the given session UUIDs. Sessions with
+// active in-flight mutations stay pinned until their in-flight reservations
+// complete so single-flight deduplication cannot be bypassed.
 func (c *nativeRetryWriteCache) EndSessions(uuids [][16]byte) int {
 	removed := 0
 	for _, uuid := range uuids {
@@ -355,7 +364,11 @@ func (c *nativeRetryWriteCache) EndSessions(uuids [][16]byte) int {
 		sh.mu.Lock()
 		if sess, ok := sh.sessions[uuid]; ok {
 			sh.bytes -= sess.bytes
-			delete(sh.sessions, uuid)
+			clear(sess.stmts)
+			sess.bytes = 0
+			if len(sess.inFlight) == 0 {
+				delete(sh.sessions, uuid)
+			}
 			removed++
 		}
 		sh.mu.Unlock()
@@ -363,14 +376,22 @@ func (c *nativeRetryWriteCache) EndSessions(uuids [][16]byte) int {
 	return removed
 }
 
-func (sh *retryCacheShard) evictOldestLocked() {
-	for len(sh.order) > 0 {
-		oldest := sh.order[0]
-		sh.order = sh.order[1:]
-		if sess, ok := sh.sessions[oldest]; ok {
-			sh.bytes -= sess.bytes
-			delete(sh.sessions, oldest)
-			return
+func (sh *retryCacheShard) evictOldestLocked() bool {
+	for i := 0; i < len(sh.order); {
+		cand := sh.order[i]
+		sess, ok := sh.sessions[cand]
+		if !ok {
+			sh.order = append(sh.order[:i], sh.order[i+1:]...)
+			continue
 		}
+		if len(sess.inFlight) > 0 {
+			i++
+			continue
+		}
+		sh.order = append(sh.order[:i], sh.order[i+1:]...)
+		sh.bytes -= sess.bytes
+		delete(sh.sessions, cand)
+		return true
 	}
+	return false
 }

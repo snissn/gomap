@@ -534,6 +534,8 @@ func fieldValueBSONRank(k FieldValueKind) (int, bool) {
 	}
 }
 
+var errIncompatibleBSONBracket = errors.New("collections: incompatible BSON comparison bracket")
+
 func compareBSONValueWithFieldValue(cur bsoncore.Value, target FieldValue) (int, error) {
 	cr, cok := bsonScalarTypeRank(cur.Type)
 	if !cok {
@@ -544,10 +546,7 @@ func compareBSONValueWithFieldValue(cur bsoncore.Value, target FieldValue) (int,
 		return 0, fmt.Errorf("collections: unsupported target comparison kind %d", target.Kind)
 	}
 	if cr != tr {
-		if cr < tr {
-			return -1, nil
-		}
-		return 1, nil
+		return 0, errIncompatibleBSONBracket
 	}
 	switch cr {
 	case 1:
@@ -996,14 +995,28 @@ func bsonValuesEqual(a, b any) bool {
 	if a == nil || b == nil {
 		return false
 	}
-	// Numeric cross-type equality (int32, int64, float64).
-	if af, aok := anyToFloat64(a); aok {
-		if bf, bok := anyToFloat64(b); bok {
-			if math.IsNaN(af) && math.IsNaN(bf) {
-				return true
-			}
-			return af == bf
+	// Exact numeric cross-type equality (int32, int64, float64) without float64 rounding.
+	if ai, af, aInt, aok := anyToBSONNumeric(a); aok {
+		bi, bf, bInt, bok := anyToBSONNumeric(b)
+		if !bok {
+			return false
 		}
+		if aInt && bInt {
+			return ai == bi
+		}
+		if aInt {
+			return compareFieldInt64Float64(ai, bf) == 0
+		}
+		if bInt {
+			return compareFieldInt64Float64(bi, af) == 0
+		}
+		if math.IsNaN(af) && math.IsNaN(bf) {
+			return true
+		}
+		return af == bf
+	}
+	if _, _, _, bok := anyToBSONNumeric(b); bok {
+		return false
 	}
 	ta, ba, errA := bson.MarshalValue(a)
 	tb, bb, errB := bson.MarshalValue(b)
@@ -1013,20 +1026,20 @@ func bsonValuesEqual(a, b any) bool {
 	return ta == tb && bytes.Equal(ba, bb)
 }
 
-func anyToFloat64(v any) (float64, bool) {
+func anyToBSONNumeric(v any) (iv int64, fv float64, isInt bool, ok bool) {
 	switch n := v.(type) {
 	case int32:
-		return float64(n), true
+		return int64(n), 0, true, true
 	case int64:
-		return float64(n), true
+		return n, 0, true, true
 	case int:
-		return float64(n), true
+		return int64(n), 0, true, true
 	case float64:
-		return n, true
+		return 0, n, false, true
 	case float32:
-		return float64(n), true
+		return 0, float64(n), false, true
 	default:
-		return 0, false
+		return 0, 0, false, false
 	}
 }
 

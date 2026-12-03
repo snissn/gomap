@@ -364,14 +364,16 @@ func intersectSingleFieldIndexPredicates(idx IndexDefinition, predicates []Field
 	lower = IndexRangeBound{Unbounded: true}
 	upper = IndexRangeBound{Unbounded: true}
 	var (
-		lowerFV     FieldValue
-		lowerInc    bool
-		hasLower    bool
-		upperFV     FieldValue
-		upperInc    bool
-		hasUpper    bool
-		matchedAny  bool
-		indexUsable = true
+		lowerFV           FieldValue
+		lowerInc          bool
+		hasLower          bool
+		upperFV           FieldValue
+		upperInc          bool
+		hasUpper          bool
+		matchedAny        bool
+		bracketRank       int
+		crossBracketEmpty bool
+		indexUsable       = true
 	)
 	tightenLower := func(v FieldValue, inc bool) {
 		if !hasLower {
@@ -410,13 +412,18 @@ func intersectSingleFieldIndexPredicates(idx IndexDefinition, predicates []Field
 			}
 			continue
 		}
-		_, rankOK := fieldValueBSONRank(p.Value.Kind)
+		pRank, rankOK := fieldValueBSONRank(p.Value.Kind)
 		if !rankOK {
 			if requireAllOnField {
 				return IndexRangeBound{}, IndexRangeBound{}, false, false
 			}
 			indexUsable = false
 			continue
+		}
+		if bracketRank == 0 {
+			bracketRank = pRank
+		} else if pRank != bracketRank {
+			crossBracketEmpty = true
 		}
 		val := p.Value.Any()
 		if p.Value.Kind == FieldValueNull || val == nil || !indexValueTypeMatchesFieldValue(idx.ValueType, p.Value) {
@@ -439,6 +446,9 @@ func intersectSingleFieldIndexPredicates(idx IndexDefinition, predicates []Field
 	}
 	if !matchedAny {
 		return IndexRangeBound{}, IndexRangeBound{}, false, false
+	}
+	if crossBracketEmpty {
+		return IndexRangeBound{}, IndexRangeBound{}, true, true
 	}
 	if hasLower && hasUpper {
 		cmp := compareFieldValues(lowerFV, upperFV)

@@ -928,4 +928,67 @@ func TestCollidedFilteredUpsertDuplicatePathsAndInt64DoublePrecision(t *testing.
 	if err != nil || cnt.Count != 0 {
 		t.Fatalf("int64(2^53+1) == float64(2^53) count=%+v err=%v, want 0", cnt, err)
 	}
+
+	// 4. BSON array $pull/$addToSet must preserve exact int64 precision above 2^53.
+	rawArr, err := bson.Marshal(bson.D{
+		{Key: "_id", Value: "arr64"},
+		{Key: "vals", Value: bson.A{int64(9007199254740993)}},
+	})
+	if err != nil {
+		t.Fatalf("bson.Marshal arr64: %v", err)
+	}
+	if _, err := bc.Insert([]byte("arr64"), rawArr); err != nil {
+		t.Fatalf("insert arr64: %v", err)
+	}
+	pullWrong, err := bc.MutateDocument([]byte("arr64"), DocumentMutation{
+		Ops: []FieldMutation{{Op: FieldOpPull, Path: "vals", Value: FieldInt64(9007199254740992)}},
+	}, MutateOptions{})
+	if err != nil || pullWrong.ModifiedCount != 0 {
+		t.Fatalf("BSON $pull 2^53 unexpectedly modified 2^53+1: res=%+v err=%v", pullWrong, err)
+	}
+	addRes, err := bc.MutateDocument([]byte("arr64"), DocumentMutation{
+		Ops: []FieldMutation{{Op: FieldOpAddToSet, Path: "vals", Value: FieldInt64(9007199254740992)}},
+	}, MutateOptions{})
+	if err != nil || addRes.ModifiedCount != 1 {
+		t.Fatalf("BSON $addToSet 2^53 alongside 2^53+1: res=%+v err=%v, want modified=1", addRes, err)
+	}
+
+	// 5. Type-bracketed range comparison: {"a": null} must NOT match a < 10
+	// whether indexed (IndexValueInt64) or unindexed.
+	for _, indexed := range []bool{false, true} {
+		name := fmt.Sprintf("type_bracket_%v", indexed)
+		var idxs []IndexDefinition
+		if indexed {
+			idxs = []IndexDefinition{{Name: "idx_a", Field: "a", ValueType: IndexValueInt64}}
+		}
+		if _, err := mgr.CreateCollection(&CollectionMeta{
+			Name:    name,
+			Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+			Indexes: idxs,
+		}); err != nil {
+			t.Fatalf("CreateCollection %s: %v", name, err)
+		}
+		tc, err := mgr.OpenCollection(name)
+		if err != nil {
+			t.Fatalf("OpenCollection %s: %v", name, err)
+		}
+		if _, err := tc.Insert([]byte("n"), []byte(`{"_id":"n","a":null}`)); err != nil {
+			t.Fatalf("insert n: %v", err)
+		}
+		if _, err := tc.Insert([]byte("v"), []byte(`{"_id":"v","a":5}`)); err != nil {
+			t.Fatalf("insert v: %v", err)
+		}
+		ltCnt, err := tc.CountDocuments(ctx, DocumentFilter{
+			Predicates: []FieldPredicate{{Field: "a", Op: FilterOpLt, Value: FieldInt64(10)}},
+		}, CountOptions{})
+		if err != nil || ltCnt.Count != 1 {
+			t.Fatalf("%s CountDocuments(a < 10)=%+v err=%v, want count=1", name, ltCnt, err)
+		}
+		nullCnt, err := tc.CountDocuments(ctx, DocumentFilter{
+			Predicates: []FieldPredicate{{Field: "a", Op: FilterOpEq, Value: FieldNull()}},
+		}, CountOptions{})
+		if err != nil || nullCnt.Count != 1 {
+			t.Fatalf("%s CountDocuments(a == null)=%+v err=%v, want count=1", name, nullCnt, err)
+		}
+	}
 }

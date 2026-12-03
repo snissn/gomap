@@ -767,7 +767,7 @@ func indexValueTypeMatchesFieldValue(vt IndexValueType, v FieldValue) bool {
 	case IndexValueInt64:
 		return v.Kind == FieldValueInt32 || v.Kind == FieldValueInt64
 	case IndexValueDouble:
-		return v.Kind == FieldValueFloat64 || v.Kind == FieldValueInt32 || v.Kind == FieldValueInt64
+		return v.Kind == FieldValueFloat64
 	case IndexValueBool:
 		return v.Kind == FieldValueBool
 	case IndexValueBSONOrderedV2:
