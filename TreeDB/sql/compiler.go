@@ -276,6 +276,15 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 				selectAliasAgg[item.Alias] = true
 			}
 		}
+		referencedInputCols := make(map[string]bool)
+		for _, item := range c.stmt.Select {
+			if !item.Star && item.Expr != nil {
+				collectReferencedInputCols(item.Expr, referencedInputCols)
+			}
+		}
+		if c.stmt.Where != nil {
+			collectReferencedInputCols(c.stmt.Where, referencedInputCols)
+		}
 		gb := &query.GroupBySpec{}
 		for i, ge := range c.stmt.GroupBy {
 			origExpr := ge
@@ -289,7 +298,7 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 				}
 				ge = selItem.Expr
 			} else if id, ok := ge.(*IdentExpr); ok && len(id.Parts) == 1 {
-				if aliasExpr, found := selectAliases[id.Parts[0]]; found && !ambiguousAlias[id.Parts[0]] {
+				if aliasExpr, found := selectAliases[id.Parts[0]]; found && !ambiguousAlias[id.Parts[0]] && !referencedInputCols[id.Parts[0]] {
 					if selectAliasAgg[id.Parts[0]] {
 						return plan, fmt.Errorf("%w: GROUP BY alias %q cannot reference an aggregate expression", ErrUnsupportedSQL, id.Parts[0])
 					}
@@ -1826,5 +1835,48 @@ func (c *selectCompiler) registerSelectAlias(alias string, expr *query.Expr, isV
 			c.aliasIsVecDist = make(map[string]bool)
 		}
 		c.aliasIsVecDist[alias] = true
+	}
+}
+
+func collectReferencedInputCols(e Expr, out map[string]bool) {
+	if e == nil {
+		return
+	}
+	switch n := e.(type) {
+	case *IdentExpr:
+		if len(n.Parts) == 1 {
+			out[n.Parts[0]] = true
+		}
+	case *JSONPathExpr:
+		collectReferencedInputCols(n.Target, out)
+	case *BinaryExpr:
+		collectReferencedInputCols(n.Left, out)
+		collectReferencedInputCols(n.Right, out)
+	case *UnaryExpr:
+		collectReferencedInputCols(n.Child, out)
+	case *InExpr:
+		collectReferencedInputCols(n.Child, out)
+		for _, v := range n.List {
+			collectReferencedInputCols(v, out)
+		}
+	case *BetweenExpr:
+		collectReferencedInputCols(n.Child, out)
+		collectReferencedInputCols(n.Low, out)
+		collectReferencedInputCols(n.High, out)
+	case *LikeExpr:
+		collectReferencedInputCols(n.Child, out)
+	case *FuncExpr:
+		for _, a := range n.Args {
+			collectReferencedInputCols(a, out)
+		}
+	case *CastExpr:
+		collectReferencedInputCols(n.Expr, out)
+	case *CaseExpr:
+		collectReferencedInputCols(n.Operand, out)
+		for _, w := range n.Whens {
+			collectReferencedInputCols(w.Cond, out)
+			collectReferencedInputCols(w.Result, out)
+		}
+		collectReferencedInputCols(n.Else, out)
 	}
 }
