@@ -401,7 +401,9 @@ func (m *Manager) AcquireFileRange(key Key, scope Scope, path string, opts Acqui
 		m.recordDenied(DenyOutOfBounds)
 		return nil, fmt.Errorf("mappedresource: length=%d exceeds host int", key.Length)
 	}
-	if remoteReader, remoteSize, ok := remotecolumn.Lookup(path); ok {
+	if lease, ok := remotecolumn.Acquire(path); ok {
+		defer func() { _ = lease.Release() }()
+		remoteReader, remoteSize := lease.Reader(), lease.Size()
 		if opts.PreferMapped {
 			if !opts.AllowHeapCopy {
 				m.recordDenied(DenyMmapFailed)

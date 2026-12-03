@@ -3,7 +3,6 @@ package db
 import (
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -126,7 +125,7 @@ func openReadOnly(opts Options) (result *DB, retErr error) {
 	if err := registerRemoteValueLogSegments(vm, opts.Dir, opts.ValueLog.RemoteSegments); err != nil {
 		return nil, err
 	}
-	remoteColAssets, remoteColUnregs, remoteColClosers, err := registerRemoteColumnAssets(opts.Dir, opts.RemoteColumnAssets)
+	remoteColAssets, remoteColUnregs, err := registerRemoteColumnAssets(opts.Dir, opts.RemoteColumnAssets)
 	if err != nil {
 		return nil, err
 	}
@@ -135,12 +134,7 @@ func openReadOnly(opts Options) (result *DB, retErr error) {
 		if !remoteColTransferred {
 			for _, unreg := range remoteColUnregs {
 				if unreg != nil {
-					unreg()
-				}
-			}
-			for _, closer := range remoteColClosers {
-				if closer != nil {
-					_ = closer.Close()
+					_ = unreg()
 				}
 			}
 		}
@@ -193,7 +187,6 @@ func openReadOnly(opts Options) (result *DB, retErr error) {
 		columnAssetRootDir:             layout.columnAssetDir,
 		remoteColumnAssets:             remoteColAssets,
 		remoteColumnUnregisters:        remoteColUnregs,
-		remoteColumnClosers:            remoteColClosers,
 		chunkSize:                      opts.ChunkSize,
 		walMaxSegmentBytes:             opts.WALMaxSegmentBytes,
 		commandWALSegmentTargetBytes:   opts.CommandWALSegmentTargetBytes,
@@ -275,50 +268,46 @@ func openReadOnly(opts Options) (result *DB, retErr error) {
 	return db, nil
 }
 
-func registerRemoteColumnAssets(dbDir string, assets []RemoteColumnAsset) (map[string]remoteColumnAssetEntry, []func(), []io.Closer, error) {
+func registerRemoteColumnAssets(dbDir string, assets []RemoteColumnAsset) (map[string]remoteColumnAssetEntry, []func() error, error) {
 	if len(assets) == 0 {
-		return nil, nil, nil, nil
+		return nil, nil, nil
 	}
 	entries := make(map[string]remoteColumnAssetEntry, len(assets))
-	unregs := make([]func(), 0, len(assets))
-	closers := make([]io.Closer, 0, len(assets))
+	unregs := make([]func() error, 0, len(assets))
 	cleanup := func() {
 		for _, unreg := range unregs {
 			if unreg != nil {
-				unreg()
+				_ = unreg()
 			}
 		}
 	}
 	for _, asset := range assets {
 		if asset.Reader == nil {
 			cleanup()
-			return nil, nil, nil, fmt.Errorf("treedb: remote column asset %q has nil Reader", asset.Path)
+			return nil, nil, fmt.Errorf("treedb: remote column asset %q has nil Reader", asset.Path)
 		}
 		if asset.Size < 0 {
 			cleanup()
-			return nil, nil, nil, fmt.Errorf("treedb: remote column asset %q has negative size %d", asset.Path, asset.Size)
+			return nil, nil, fmt.Errorf("treedb: remote column asset %q has negative size %d", asset.Path, asset.Size)
 		}
 		cleanRel := filepath.ToSlash(filepath.Clean(strings.TrimSpace(asset.Path)))
 		if cleanRel == "" || cleanRel == "." || strings.HasPrefix(cleanRel, "/") || strings.HasPrefix(cleanRel, "../") || strings.Contains(cleanRel, "/../") || !strings.HasPrefix(cleanRel, columnAssetDirName+"/") {
 			cleanup()
-			return nil, nil, nil, fmt.Errorf("treedb: invalid remote column asset path %q (must be relative under %s/)", asset.Path, columnAssetDirName)
+			return nil, nil, fmt.Errorf("treedb: invalid remote column asset path %q (must be relative under %s/)", asset.Path, columnAssetDirName)
 		}
 		if _, dup := entries[cleanRel]; dup {
 			cleanup()
-			return nil, nil, nil, fmt.Errorf("treedb: duplicate remote column asset path %q", cleanRel)
+			return nil, nil, fmt.Errorf("treedb: duplicate remote column asset path %q", cleanRel)
 		}
 		absPath := filepath.Clean(filepath.Join(dbDir, filepath.FromSlash(cleanRel)))
-		unreg := remotecolumn.Register(absPath, asset.Size, asset.Reader)
+		unreg := remotecolumn.Register(absPath, asset.Size, asset.Reader, asset.Closer)
 		unregs = append(unregs, unreg)
-		if asset.Closer != nil {
-			closers = append(closers, asset.Closer)
-		}
 		entries[cleanRel] = remoteColumnAssetEntry{
 			reader: asset.Reader,
 			size:   asset.Size,
 		}
 	}
-	return entries, unregs, closers, nil
+	return entries, unregs, nil
 }
 
 func registerRemoteValueLogSegments(vm *valuelog.Manager, dbDir string, segs []RemoteValueLogSegment) error {
@@ -452,7 +441,7 @@ func openReadOnlyNoLockWithRegistryV6(opts Options, valueLogIdentityPins *rootpu
 	if err := registerRemoteValueLogSegments(vm, opts.Dir, opts.ValueLog.RemoteSegments); err != nil {
 		return nil, err
 	}
-	remoteColAssets, remoteColUnregs, remoteColClosers, err := registerRemoteColumnAssets(opts.Dir, opts.RemoteColumnAssets)
+	remoteColAssets, remoteColUnregs, err := registerRemoteColumnAssets(opts.Dir, opts.RemoteColumnAssets)
 	if err != nil {
 		return nil, err
 	}
@@ -461,12 +450,7 @@ func openReadOnlyNoLockWithRegistryV6(opts Options, valueLogIdentityPins *rootpu
 		if !remoteColTransferred {
 			for _, unreg := range remoteColUnregs {
 				if unreg != nil {
-					unreg()
-				}
-			}
-			for _, closer := range remoteColClosers {
-				if closer != nil {
-					_ = closer.Close()
+					_ = unreg()
 				}
 			}
 		}
@@ -518,7 +502,6 @@ func openReadOnlyNoLockWithRegistryV6(opts Options, valueLogIdentityPins *rootpu
 		columnAssetRootDir:             layout.columnAssetDir,
 		remoteColumnAssets:             remoteColAssets,
 		remoteColumnUnregisters:        remoteColUnregs,
-		remoteColumnClosers:            remoteColClosers,
 		chunkSize:                      opts.ChunkSize,
 		walMaxSegmentBytes:             opts.WALMaxSegmentBytes,
 		commandWALSegmentTargetBytes:   opts.CommandWALSegmentTargetBytes,

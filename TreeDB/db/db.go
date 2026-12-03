@@ -203,8 +203,7 @@ type DB struct {
 	commandWALDir           string
 	columnAssetRootDir      string
 	remoteColumnAssets      map[string]remoteColumnAssetEntry
-	remoteColumnUnregisters []func()
-	remoteColumnClosers     []io.Closer
+	remoteColumnUnregisters []func() error
 	chunkSize               int64
 	preferAppendAlloc       bool
 	freelistRegionPages     uint64
@@ -1127,7 +1126,7 @@ type RemoteValueLogSegment struct {
 	Closer io.Closer
 }
 
-// RemoteColumnAsset describes an immutable read-only column-store or
+// RemoteColumnAsset describes an immutable read-only typed-column or
 // vector-graph asset file under column_assets/ backed by an io.ReaderAt (for
 // example, a block-cached HTTP Range or S3 reader) instead of a local file on
 // disk.
@@ -1174,19 +1173,12 @@ func (db *DB) closeRemoteColumnAssets() error {
 		return nil
 	}
 	unregisters := db.remoteColumnUnregisters
-	closers := db.remoteColumnClosers
 	db.remoteColumnUnregisters = nil
-	db.remoteColumnClosers = nil
 	db.remoteColumnAssets = nil
+	var closeErr error
 	for _, unreg := range unregisters {
 		if unreg != nil {
-			unreg()
-		}
-	}
-	var closeErr error
-	for _, closer := range closers {
-		if closer != nil {
-			closeErr = errors.Join(closeErr, closer.Close())
+			closeErr = errors.Join(closeErr, unreg())
 		}
 	}
 	return closeErr
@@ -1379,7 +1371,7 @@ type Options struct {
 	// Zero disables it; valid enabled budgets are 8 bytes through 64 MiB.
 	NegativeLookupFilterBytes int
 	Dir                       string
-	// RemoteColumnAssets registers immutable read-only column-store and
+	// RemoteColumnAssets registers immutable read-only typed-column and
 	// vector-graph asset files under column_assets/ backed by io.ReaderAt
 	// (e.g. HTTP Range / S3) instead of local files on disk. Supported only
 	// when ReadOnly is true.

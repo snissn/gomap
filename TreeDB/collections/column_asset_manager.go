@@ -2902,7 +2902,9 @@ func readColumnPhysicalAssetFromManagerIntoWithIntegrity(rootDir string, ref Col
 	if err != nil {
 		return nil, err
 	}
-	if remoteReader, remoteSize, ok := remotecolumn.Lookup(assetPath); ok {
+	if lease, ok := remotecolumn.Acquire(assetPath); ok {
+		defer func() { _ = lease.Release() }()
+		remoteReader, remoteSize := lease.Reader(), lease.Size()
 		end := ref.Offset + ref.Length
 		if ref.Offset < 0 || end < ref.Offset || end > remoteSize {
 			return nil, io.ErrUnexpectedEOF
@@ -3079,10 +3081,10 @@ type columnPhysicalAssetReadCache struct {
 }
 
 type columnPhysicalAssetSegmentReader struct {
-	file     *os.File
-	remote   io.ReaderAt
-	mmap     []byte
-	identity columnAssetVerifiedChecksumFileIdentity
+	file        *os.File
+	remoteLease *remotecolumn.Lease
+	mmap        []byte
+	identity    columnAssetVerifiedChecksumFileIdentity
 }
 
 func (r *columnPhysicalAssetSegmentReader) readerAt() io.ReaderAt {
@@ -3092,7 +3094,7 @@ func (r *columnPhysicalAssetSegmentReader) readerAt() io.ReaderAt {
 	if r.file != nil {
 		return r.file
 	}
-	return r.remote
+	return r.remoteLease.Reader()
 }
 
 func newColumnPhysicalAssetReadCache(rootDir string, namespace string) (columnPhysicalAssetReadCache, error) {
@@ -3746,9 +3748,9 @@ func (c *columnPhysicalAssetReadCache) fileForRef(ref ColumnAssetRef) (*columnPh
 	}
 	segmentPath := filepath.Join(c.segmentDir, columnAssetSegmentFileName(ref.FileID))
 	var reader *columnPhysicalAssetSegmentReader
-	if remoteReader, _, ok := remotecolumn.Lookup(segmentPath); ok {
+	if lease, ok := remotecolumn.Acquire(segmentPath); ok {
 		reader = &columnPhysicalAssetSegmentReader{
-			remote: remoteReader,
+			remoteLease: lease,
 		}
 	} else {
 		file, err := os.Open(segmentPath)
@@ -3794,7 +3796,12 @@ func (r *columnPhysicalAssetSegmentReader) close() error {
 		closeErr = r.file.Close()
 		r.file = nil
 	}
-	return errors.Join(unmapErr, closeErr)
+	var leaseErr error
+	if r.remoteLease != nil {
+		leaseErr = r.remoteLease.Release()
+		r.remoteLease = nil
+	}
+	return errors.Join(unmapErr, closeErr, leaseErr)
 }
 
 func (r *columnPhysicalAssetSegmentReader) readView(ref ColumnAssetRef) ([]byte, bool, error) {

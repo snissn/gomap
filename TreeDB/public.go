@@ -37,7 +37,7 @@ type Options = db.Options
 // segment backed by an io.ReaderAt.
 type RemoteValueLogSegment = db.RemoteValueLogSegment
 
-// RemoteColumnAsset registers a read-only remote column-store or vector-graph
+// RemoteColumnAsset registers a read-only remote typed-column or vector-graph
 // asset file under column_assets/ backed by an io.ReaderAt.
 type RemoteColumnAsset = db.RemoteColumnAsset
 
