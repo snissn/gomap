@@ -1,0 +1,27 @@
+{
+  "case": "crash-4k-tx",
+  "summary": {
+    "ownership": "transaction",
+    "payload_bytes": 4096,
+    "results": [
+      {
+        "lane": "heap",
+        "passed": true,
+        "forced_kills": 5,
+        "ambiguous_commit_trials": 3,
+        "final_sha256": "bf0839519ce077f098ec8e1ce7c9be3700f087bbb1a83260cf0dbaa9a9d2efc9"
+      },
+      {
+        "lane": "fdw",
+        "passed": true,
+        "forced_kills": 5,
+        "ambiguous_commit_trials": 3,
+        "final_sha256": "bf0839519ce077f098ec8e1ce7c9be3700f087bbb1a83260cf0dbaa9a9d2efc9"
+      }
+    ],
+    "scope": "private backend process failure and PostgreSQL crash recovery; not power-loss"
+  },
+  "artifact_sha256": {
+    "ack-oracle.jsonl": "65acc53130573c15d6d28b3610f7f6297f693cd9195b41078e5a740118957b54"
+  }
+}

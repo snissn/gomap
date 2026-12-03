@@ -1,144 +1,114 @@
 # PostgreSQL 17 FDW qualification
 
-Tested on one Linux amd64 shared cloud VM (AMD EPYC 9V74, file-backed ext4,
-PostgreSQL 17.12), using actual PostgreSQL statements over IPv4 loopback.
-Both exercise the same parameterized SQL and have `fsync=on`,
-`synchronous_commit=on`, and `full_page_writes=on`. The FDW uses native
-TreeDB command-WAL-durable operations. Setup, seed, warmup, and teardown are
-untimed. This is prototype evidence on one fixture and host, not a capacity
-or hardware power-loss claim. See [the replay instructions](README.md).
+The current example uses pager-backed TreeDB leaves and inline native
+fragments for larger SQL values. Both ownership modes commit writes with
+TreeDB's command WAL and `CommitSync`. We tested the same SQL against native
+PostgreSQL and the FDW on a Linux amd64 cloud VM (AMD EPYC 9V74, ext4,
+PostgreSQL 17.12), using loopback libpq, with `fsync`,
+`synchronous_commit`, and `full_page_writes` enabled. These are local
+prototype measurements, not capacity, replication or power-loss claims.
+See [replay instructions](README.md).
 
-## Transaction ownership: multi-client, deliberately slow
+## Dedicated session: 50,000-row mixed CRUD
 
-The default reopens the store and starts a native transaction per SQL
-transaction; loopback clients to that store serialize before opening it.
-For the initial layout with index leaves in the value log, two repeated
-128-row passes completed all 40 smoke cells. The one-client median of the
-per-trial p50s was:
-
-| Operation | Native heap | TreeDB FDW |
-|---|---:|---:|
-| Point read | 0.071 ms | 27.954 ms |
-| Four-row primary range | 0.138 ms | 23.430 ms |
-| 16-row bucket lookup | 0.160 ms | 32.931 ms |
-| Synced UPDATE | 0.450 ms | 41.237 ms |
-| Synced four-row UPDATE (one ACK) | 0.442 ms | 44.502 ms |
-
-With two sessions, FDW median latency was 63–89 ms by query shape; throughput
-did not improve. This is a real design cost, not a fast drop-in replacement
-for the PostgreSQL heap. A large explicit batch can amortize the ownership
-boundary without deducing an ACK for each row.
-
-The initial layout also failed a larger reopen test after 1,000 successful
-16-row SQL UPDATE acknowledgements on a 2,048-row fixture. The follow-up
-complete SELECT could not return successfully because the close-time native
-checkpoint exceeded the value-log snapshot resource bound and required
-recovery. This is an availability/correctness qualification failure, not a
-valid benchmark cell and not evidence that acknowledged writes were lost.
-An independently inspected repeat of the triggering configuration had
-342 leaf value-log files with the ordinary COW limit of 256 resources.
-
-**Repaired layout:** The final FDW stores index leaves in the pager without
-changing WAL or synchronous commit. The new directory persisted
-`index_outer_leaves_in_vlog: false`, and no leaf value-log segments were
-observed in the repaired pass. The exact prior schedule now completed:
-2,048 rows, 1,000 point reads, and 1,000 synchronous 16-row batches
-(16,000 row updates) per engine. There were no errors and full byte-perfect
-state verification passed after both timings. This removes the demonstrated
-reopen failure for the tested 128-byte fixture; it does not prove a bound
-for arbitrary large values or all call patterns.
-
-| Final layout, 1,000 ops | Heap p50 / p99 / p99.9 | FDW p50 / p99 / p99.9 |
-|---|---:|---:|
-| Point read | 0.068 / 0.196 / 0.311 ms | 13.377 / 32.855 / 98.179 ms |
-| Synced 16-row batch ACK | 0.414 / 0.779 / 1.724 ms | 24.351 / 53.465 / 145.551 ms |
-
-The remaining default-owner overhead is substantial even though the known
-capacity failure is removed. Prefer explicit multi-statement transactions
-or a dedicated session where their ownership semantics fit.
-
-## Session ownership: one dedicated connection
-
-The FDW holds the native store open, but still starts and commits each SQL
-transaction separately. The initial store acquisition was warmed **before**
-timing. This is not a connection pool or a way to serve simultaneous clients
-on a single store. With 2,048 rows, 128 buckets and three repeated trials
-(client count 1, 256 reads or 128 write ACKs per trial per shape), the median
-of the per-trial p50s was:
-
-| Operation | Native heap | TreeDB FDW |
-|---|---:|---:|
-| Point read | 86 µs | 117 µs |
-| 16-row primary range | 200 µs | 256 µs |
-| 16-row bucket lookup | 196 µs | 266 µs |
-| Synced UPDATE | 470 µs | 574 µs |
-| Synced 16-row UPDATE (one ACK) | 552 µs | 692 µs |
-
-One supplementary pass used 1,000 commands per lane and shape. Point-read
-p50/p99/p99.9 was 72/487/1,337 µs (heap) versus 97/718/1,204 µs (FDW); the
-16-row batch-UPDATE ACK was 502/2,238/10,225 µs versus 645/1,970/3,232 µs.
-A sample of 1,000 offers only about one observation at the nominal p99.9
-tail, and these results do not establish a durable-write tail advantage.
-
-### 50,000-row mixed CRUD
-
-Two repetitions of 25,000 seeded operations per lane, 95% point reads and
-5% synced single-row updates. Across both repetitions, each engine executed
-47,546 byte-checked reads and 2,454 sync updates with no errors. Both used
-the same sequence, and all 50,000 rows were checked after each cell. Rates
-are full-cell wall throughput, which includes client verification.
+Keeping the store open for one dedicated connection removes reopen time
+without weakening each SQL commit. It does **not** let multiple connections
+use that store at once. On a 50,000-row fixture, two matched repetitions
+of 25,000 seeded SQL operations per engine checked 47,546 point reads
+byte-for-byte and 2,454 synced updates. Both engines passed full-row
+verification after every cell, with zero errors.
 
 | Mixed metric | Native heap (rep 1 / rep 2) | TreeDB FDW (rep 1 / rep 2) |
 |---|---:|---:|
-| Operations/s | 8,513 / 9,031 | 7,893 / 7,690 |
-| Point read p50 | 76 / 69 µs | 81 / 84 µs |
-| Point read p99.9 | 0.60 / 0.91 ms | 1.05 / 1.04 ms |
-| Synced UPDATE p50 | 439 / 388 µs | 429 / 488 µs |
-| Synced UPDATE p99.9 | 2.67 / 3.54 ms | 3.32 / 3.74 ms |
+| Operations/s | 7,635 / 8,616 | 7,259 / 7,700 |
+| Point read p50 | 77 / 74 µs | 88 / 86 µs |
+| Point read p99.9 | 1.12 / 0.79 ms | 1.29 / 0.55 ms |
+| Synced UPDATE p50 | 477 / 433 µs | 486 / 475 µs |
+| Synced UPDATE p99.9 | 13.85 / 4.51 ms | 4.47 / 2.97 ms |
 
-In this specific workload the FDW achieved 93% and 85% of heap throughput,
-respectively. The two update-tail samples include only 1,238 and 1,216
-updates; use a higher sample target on a quiet host to qualify narrow gaps.
+The FDW delivered 95% and 89% of native throughput in these repetitions.
+The UPDATE p99.9 samples are small (1,238 and 1,216 updates) and noisy;
+these numbers do not establish a durable-tail advantage. Throughput
+includes client-side verification but excludes setup and warmup.
 
-Separate `BEGIN; DELETE; INSERT; COMMIT` pairs stress deleting and reinserting
-the same key in one real transaction. Each lane passed 1,000 pairs in each
-repetition, zero errors, exact full-table verification. p50 was
-0.434/0.435 ms (heap) versus 0.564/0.566 ms (FDW). This is a pair latency,
-not separate DELETE-only or INSERT-only throughputs; the fixture also loads
-50,000 distinct inserts and checks their bytes.
+In two separate 1,000-operation cells, both engines also passed
+`BEGIN; DELETE; INSERT; COMMIT` of the same key with full byte verification.
+Pair p50 was 0.461/0.432 ms for heap and 0.568/0.621 ms for FDW.
+This is a pair latency, not separate DELETE and INSERT rates.
 
-```sh
-python3 -B tests/bench.py --ownership session --clients 1 --work-dir "$scratch" \
-  --output /tmp/fdw-mixed-50k --rows 50000 --buckets 1024 --seed-chunk 2048 \
-  --warmup 150 --mixed-ops 25000 --write-ops 1000 --trials 2 \
-  --cases mixed,delete-reinsert
-```
+For comparison, one dedicated client on a 2,048-row fixture was measured
+over three repeated small cells (medians of per-trial p50s):
 
-## Recovery: 20 backend SIGKILLs, no partial committed changes observed
+| Operation | Native heap | TreeDB FDW |
+|---|---:|---:|
+| Point read | 63 µs | 126 µs |
+| 16-row primary range | 133 µs | 180 µs |
+| 16-row bucket lookup | 141 µs | 219 µs |
+| Synced UPDATE | 369 µs | 432 µs |
+| Synced 16-row UPDATE, one ACK | 455 µs | 588 µs |
 
-Each ownership mode had five forced backend failures on the actual FDW and
-the same five on the native heap comparator, in fresh private clusters.
-The supervising process recorded explicit COMMIT/ROLLBACK results in its
-separate fsynced ACK oracle. For every case it required the postmaster log
-to identify the killed PID and announce recovery before inspecting all
-primary records and the relevant secondary-bucket queries.
+## Transaction ownership: matched handoffs
 
-- Acknowledged transactions survived. Explicit rollback left no writes.
-- Killing a backend after all DML replied but **before** sending COMMIT
-  left the previous state intact.
-- On the final build, one session-owner FDW race recovered the old state
-  without an ACK, and two recovered the complete new state with ACKs.
-  The three transaction-owner FDW races landed completely despite no
-  received ACK. No partial mutation was observed. A lost connection alone
-  does not say whether to retry.
-- All four lane/mode combinations finished with the same independently
-  expected full-row digest.
+Default mode reopens the store for each autocommit transaction and serializes
+clients of the same store. It is substantially slower than native heap;
+explicit multi-statement transactions can amortize ownership. The current
+FDW passed 1,000 point reads and 1,000 synchronous 16-row batch updates
+(16,000 row changes) per engine on a 2,048-row, 128-byte fixture. Every
+cell passed full readback.
 
-This uses backend SIGKILL, PostgreSQL crash recovery, and a reopened TreeDB
-store. It does not validate power cut, PostgreSQL cross-engine atomicity,
+| Workload, 1,000 samples | Native heap p50 / p99 / p99.9 | TreeDB FDW p50 / p99 / p99.9 |
+|---|---:|---:|
+| Point read | 0.113 / 0.255 / 0.820 ms | 18.299 / 49.793 / 97.698 ms |
+| Synced 16-row batch ACK | 0.412 / 2.357 / 4.336 ms | 21.658 / 71.890 / 136.185 ms |
+
+A second replay exercised 300 distinct rows and 420 individually synced
+updates per width and engine. It alternated two PostgreSQL connections,
+but did not issue simultaneous requests. Both engines returned identical
+full-row digests after the workload and after 16 resizes across inline and
+chunk boundaries. The test checked membership on the old and new secondary
+buckets, empty values, deletion, and reinsertion of the same key. SQL
+readback checks observable rows and suffixes, not physical space reclamation.
+
+| Payload | Native heap p50 / p99 | TreeDB FDW p50 / p99 |
+|---|---:|---:|
+| 1 KiB | 0.388 / 1.149 ms | 25.886 / 81.755 ms |
+| 4 KiB | 0.468 / 1.657 ms | 27.677 / 66.947 ms |
+
+These tests do not establish tail latency for an untested payload size,
+load shape or concurrent writer population.
+
+## Process recovery: 40 paired backend kills
+
+For each combination of 128-byte or 4 KiB values, transaction or session
+ownership, and heap or FDW, the harness killed five backends in disposable
+clusters. The 4 KiB case shrinks and grows actual overflow values, changes
+their secondary keys, and deletes and inserts multichunk rows. An external
+oracle fsyncs acknowledgements before killing the backend and requires
+PostgreSQL to log crash and recovery before checking the complete primary
+rows and relevant buckets.
+
+- All acknowledged changes survived. Explicit rollback left no writes.
+- No staged writes survived when the backend was killed before sending
+  COMMIT, even though its DML had replied.
+- After COMMIT had been sent, a lost reply could mean all or none of the
+  transaction landed. Both outcomes occurred and no partial mutation was
+  observed. An ACK always implied the complete new state.
+- All four lane/mode combinations reached the same independently expected
+  final full-row digest at each payload size.
+
+This is backend SIGKILL and reopen evidence, not a hard power-cut test.
+It does not cover atomicity including ordinary PostgreSQL writes,
 replication, or PITR.
 
-Local experiment artifacts preserve raw latency samples, plans, settings,
-server logs, and the ACK oracle. The earlier outer-leaf transaction-owner
-smoke and failure are labeled separately from the qualified pager-backed
-build. No limits were increased to make the repaired workload fit.
+## What the large replays caught
+
+Two earlier layouts failed sustained transaction-owner reopens. First,
+outer index leaves in the value log hit the COW snapshot resource bound
+after 1,000 16-row updates. Moving index leaves into the pager repaired that
+128-byte workload, but 4 KiB rows still created out-of-line value-log files
+and could trip the same resource bound after roughly 255 handoffs. The
+current codec keeps the first 487 payload bytes in the primary key's value
+and the rest in 500-byte entries in the same native transaction. The replays
+above demonstrate both repaired workloads without raising the resource
+limit or dropping sync. The original failure was a read/close failure
+during verification, not an observed loss of acknowledged data.

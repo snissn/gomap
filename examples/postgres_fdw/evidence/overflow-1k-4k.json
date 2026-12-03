@@ -1,0 +1,68 @@
+{
+  "case": "overflow-1k-4k",
+  "summary": {
+    "results": [
+      {
+        "table": "heap_t",
+        "payload_bytes": 1024,
+        "rows": 300,
+        "updates": 420,
+        "error_ops": 0,
+        "sync_update_p50_us": 388.2085,
+        "sync_update_p95_us": 625.22,
+        "sync_update_p99_us": 1149.399,
+        "max_us": 3529.489,
+        "after_updates_sha256": "a0b2d79d97c8e8a58ba05b1a7e52741e92ba4c8574ae997138d447d9b2caa54f",
+        "after_resizes_sha256": "3f44f65eecf67d4ac1fd6e190c16056d3ac9349fe25abf64badba9f9dac904c4",
+        "resizes_verified": 16
+      },
+      {
+        "table": "foreign_t",
+        "payload_bytes": 1024,
+        "rows": 300,
+        "updates": 420,
+        "error_ops": 0,
+        "sync_update_p50_us": 25885.5305,
+        "sync_update_p95_us": 37996.742,
+        "sync_update_p99_us": 81755.435,
+        "max_us": 111801.967,
+        "after_updates_sha256": "a0b2d79d97c8e8a58ba05b1a7e52741e92ba4c8574ae997138d447d9b2caa54f",
+        "after_resizes_sha256": "3f44f65eecf67d4ac1fd6e190c16056d3ac9349fe25abf64badba9f9dac904c4",
+        "resizes_verified": 16
+      },
+      {
+        "table": "foreign_t",
+        "payload_bytes": 4096,
+        "rows": 300,
+        "updates": 420,
+        "error_ops": 0,
+        "sync_update_p50_us": 27676.8035,
+        "sync_update_p95_us": 39827.462,
+        "sync_update_p99_us": 66947.147,
+        "max_us": 118067.294,
+        "after_updates_sha256": "9c5735bdee3b375e9fbd4c1185e3bb37348306ff9c92716c11fa0cf48e125f70",
+        "after_resizes_sha256": "fe6aaa448ecdf145c01798c3fd9b173fd34e1aed2b1d40994ea08ea010985fba",
+        "resizes_verified": 16
+      },
+      {
+        "table": "heap_t",
+        "payload_bytes": 4096,
+        "rows": 300,
+        "updates": 420,
+        "error_ops": 0,
+        "sync_update_p50_us": 468.2695,
+        "sync_update_p95_us": 1024.3,
+        "sync_update_p99_us": 1656.953,
+        "max_us": 2169.013,
+        "after_updates_sha256": "9c5735bdee3b375e9fbd4c1185e3bb37348306ff9c92716c11fa0cf48e125f70",
+        "after_resizes_sha256": "fe6aaa448ecdf145c01798c3fd9b173fd34e1aed2b1d40994ea08ea010985fba",
+        "resizes_verified": 16
+      }
+    ],
+    "ownership": "transaction",
+    "scope": "two alternating PostgreSQL clients; sequential synced SQL, not concurrent"
+  },
+  "artifact_sha256": {
+    "latency.csv": "9b948442e5c86d2eb9689bb74c29903e1d5e0f04ae488bf6d14f5bed171867f9"
+  }
+}

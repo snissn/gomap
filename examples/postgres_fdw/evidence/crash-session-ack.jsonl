@@ -1,0 +1,36 @@
+{"lane": "heap", "case": "private-cluster", "wall_time_ns": 1796317629595323431, "ownership": "session", "commands": "fsync=on synchronous_commit=on full_page_writes=on", "signals": "Linux pidfd SIGKILL of verified private backend only"}
+{"lane": "heap", "case": "baseline-commit-ack", "wall_time_ns": 1796317629606248138, "expected_sha256": "65952cce550939a10cf31a61d66908a14c1d69ab2a5dadaaf52034999b6d3108"}
+{"lane": "heap", "case": "rollback-ack", "wall_time_ns": 1796317629609112828, "expected_sha256": "65952cce550939a10cf31a61d66908a14c1d69ab2a5dadaaf52034999b6d3108"}
+{"lane": "heap", "case": "durable-commit-ack", "wall_time_ns": 1796317629613330785, "expected_sha256": "52959b802f78cd6e2724dbaf138b25f8dbead99eee79b7d10d6c242f7f3af69a"}
+{"lane": "heap", "case": "killed-after-commit-ack", "wall_time_ns": 1796317629618707595, "pid": 267}
+{"lane": "heap", "case": "verified-after-commit-kill", "wall_time_ns": 1796317629721595464, "expected_sha256": "52959b802f78cd6e2724dbaf138b25f8dbead99eee79b7d10d6c242f7f3af69a"}
+{"lane": "heap", "case": "statements-acknowledged-no-commit-sent", "wall_time_ns": 1796317629724200764, "proposed_sha256": "58e977b35baefba9e93b0424095d0e3a99632e86ee7266f4761dde762863d3da", "expected_sha256": "52959b802f78cd6e2724dbaf138b25f8dbead99eee79b7d10d6c242f7f3af69a"}
+{"lane": "heap", "case": "killed-before-commit", "wall_time_ns": 1796317629728537018, "pid": 275}
+{"lane": "heap", "case": "verified-after-open-transaction-kill", "wall_time_ns": 1796317629881782225, "expected_sha256": "52959b802f78cd6e2724dbaf138b25f8dbead99eee79b7d10d6c242f7f3af69a"}
+{"lane": "heap", "case": "about-to-send-commit", "wall_time_ns": 1796317629893166064, "iteration": 0, "delay_ms": 0.0, "old_sha256": "52959b802f78cd6e2724dbaf138b25f8dbead99eee79b7d10d6c242f7f3af69a", "proposed_sha256": "e637b7be6d826416ffaafa346bda7259e90d532ccc216f30a1ee11ac3f16d805"}
+{"lane": "heap", "case": "killed-around-commit", "wall_time_ns": 1796317629898237534, "iteration": 0, "pid": 284, "commit_ack": false}
+{"lane": "heap", "case": "verified-commit-race", "wall_time_ns": 1796317630003402434, "iteration": 0, "outcome": "none", "commit_ack": false, "observed_sha256": "52959b802f78cd6e2724dbaf138b25f8dbead99eee79b7d10d6c242f7f3af69a"}
+{"lane": "heap", "case": "about-to-send-commit", "wall_time_ns": 1796317630012155183, "iteration": 1, "delay_ms": 0.25, "old_sha256": "52959b802f78cd6e2724dbaf138b25f8dbead99eee79b7d10d6c242f7f3af69a", "proposed_sha256": "258d5c94d513263a6fb179757dfb03f935d4b921bca0261be0264fb053090998"}
+{"lane": "heap", "case": "killed-around-commit", "wall_time_ns": 1796317630016679466, "iteration": 1, "pid": 293, "commit_ack": true}
+{"lane": "heap", "case": "verified-commit-race", "wall_time_ns": 1796317630163403271, "iteration": 1, "outcome": "all", "commit_ack": true, "observed_sha256": "258d5c94d513263a6fb179757dfb03f935d4b921bca0261be0264fb053090998"}
+{"lane": "heap", "case": "about-to-send-commit", "wall_time_ns": 1796317630177792492, "iteration": 2, "delay_ms": 2.0, "old_sha256": "258d5c94d513263a6fb179757dfb03f935d4b921bca0261be0264fb053090998", "proposed_sha256": "00e1ff6489a232a9e8cfe8f76130cbd8b193121e0e725aa4a9f5912279cef594"}
+{"lane": "heap", "case": "killed-around-commit", "wall_time_ns": 1796317630185336102, "iteration": 2, "pid": 302, "commit_ack": true}
+{"lane": "heap", "case": "verified-commit-race", "wall_time_ns": 1796317630336637340, "iteration": 2, "outcome": "all", "commit_ack": true, "observed_sha256": "00e1ff6489a232a9e8cfe8f76130cbd8b193121e0e725aa4a9f5912279cef594"}
+{"lane": "fdw", "case": "private-cluster", "wall_time_ns": 1796317631249270401, "ownership": "session", "commands": "fsync=on synchronous_commit=on full_page_writes=on", "signals": "Linux pidfd SIGKILL of verified private backend only"}
+{"lane": "fdw", "case": "baseline-commit-ack", "wall_time_ns": 1796317631304277237, "expected_sha256": "65952cce550939a10cf31a61d66908a14c1d69ab2a5dadaaf52034999b6d3108"}
+{"lane": "fdw", "case": "rollback-ack", "wall_time_ns": 1796317631307905144, "expected_sha256": "65952cce550939a10cf31a61d66908a14c1d69ab2a5dadaaf52034999b6d3108"}
+{"lane": "fdw", "case": "durable-commit-ack", "wall_time_ns": 1796317631314240283, "expected_sha256": "52959b802f78cd6e2724dbaf138b25f8dbead99eee79b7d10d6c242f7f3af69a"}
+{"lane": "fdw", "case": "killed-after-commit-ack", "wall_time_ns": 1796317631318904879, "pid": 337}
+{"lane": "fdw", "case": "verified-after-commit-kill", "wall_time_ns": 1796317631501276392, "expected_sha256": "52959b802f78cd6e2724dbaf138b25f8dbead99eee79b7d10d6c242f7f3af69a"}
+{"lane": "fdw", "case": "statements-acknowledged-no-commit-sent", "wall_time_ns": 1796317631504097645, "proposed_sha256": "58e977b35baefba9e93b0424095d0e3a99632e86ee7266f4761dde762863d3da", "expected_sha256": "52959b802f78cd6e2724dbaf138b25f8dbead99eee79b7d10d6c242f7f3af69a"}
+{"lane": "fdw", "case": "killed-before-commit", "wall_time_ns": 1796317631508435890, "pid": 355}
+{"lane": "fdw", "case": "verified-after-open-transaction-kill", "wall_time_ns": 1796317631674040208, "expected_sha256": "52959b802f78cd6e2724dbaf138b25f8dbead99eee79b7d10d6c242f7f3af69a"}
+{"lane": "fdw", "case": "about-to-send-commit", "wall_time_ns": 1796317631707871234, "iteration": 0, "delay_ms": 0.0, "old_sha256": "52959b802f78cd6e2724dbaf138b25f8dbead99eee79b7d10d6c242f7f3af69a", "proposed_sha256": "e637b7be6d826416ffaafa346bda7259e90d532ccc216f30a1ee11ac3f16d805"}
+{"lane": "fdw", "case": "killed-around-commit", "wall_time_ns": 1796317631712794499, "iteration": 0, "pid": 382, "commit_ack": false}
+{"lane": "fdw", "case": "verified-commit-race", "wall_time_ns": 1796317631840475856, "iteration": 0, "outcome": "none", "commit_ack": false, "observed_sha256": "52959b802f78cd6e2724dbaf138b25f8dbead99eee79b7d10d6c242f7f3af69a"}
+{"lane": "fdw", "case": "about-to-send-commit", "wall_time_ns": 1796317631871100439, "iteration": 1, "delay_ms": 0.25, "old_sha256": "52959b802f78cd6e2724dbaf138b25f8dbead99eee79b7d10d6c242f7f3af69a", "proposed_sha256": "258d5c94d513263a6fb179757dfb03f935d4b921bca0261be0264fb053090998"}
+{"lane": "fdw", "case": "killed-around-commit", "wall_time_ns": 1796317631876560111, "iteration": 1, "pid": 410, "commit_ack": false}
+{"lane": "fdw", "case": "verified-commit-race", "wall_time_ns": 1796317632038808726, "iteration": 1, "outcome": "all", "commit_ack": false, "observed_sha256": "258d5c94d513263a6fb179757dfb03f935d4b921bca0261be0264fb053090998"}
+{"lane": "fdw", "case": "about-to-send-commit", "wall_time_ns": 1796317632075727912, "iteration": 2, "delay_ms": 2.0, "old_sha256": "258d5c94d513263a6fb179757dfb03f935d4b921bca0261be0264fb053090998", "proposed_sha256": "00e1ff6489a232a9e8cfe8f76130cbd8b193121e0e725aa4a9f5912279cef594"}
+{"lane": "fdw", "case": "killed-around-commit", "wall_time_ns": 1796317632082808692, "iteration": 2, "pid": 439, "commit_ack": true}
+{"lane": "fdw", "case": "verified-commit-race", "wall_time_ns": 1796317632218101187, "iteration": 2, "outcome": "all", "commit_ack": true, "observed_sha256": "00e1ff6489a232a9e8cfe8f76130cbd8b193121e0e725aa4a9f5912279cef594"}

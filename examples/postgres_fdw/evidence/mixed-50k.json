@@ -1,0 +1,246 @@
+{
+  "case": "mixed-50k",
+  "summary": {
+    "settings": {
+      "ownership": "session",
+      "rows": 50000,
+      "buckets": 1024,
+      "read_width": 16,
+      "batch_width": 16,
+      "seed_chunk": 2048,
+      "warmup": 150,
+      "read_ops": 1024,
+      "write_ops": 1000,
+      "mixed_ops": 25000,
+      "trials": 2,
+      "clients": "1",
+      "cases": "mixed,delete-reinsert",
+      "seed": 97241,
+      "heap_only": false
+    },
+    "host": {
+      "system": "Linux",
+      "release": "6.18.64",
+      "version": "#1 SMP Fri Nov 20 00:21:14 UTC 2026",
+      "machine": "x86_64",
+      "processor": ""
+    },
+    "scope": "private loopback TCP, warm single host; ACK is one SQL statement",
+    "postgres": "PostgreSQL 17.12 (Debian 17.12-0+deb13u1) on x86_64-pc-linux-gnu, compiled by gcc (Debian 14.2.0-19) 14.2.0, 64-bit",
+    "durability": {
+      "synchronous_commit": "on",
+      "fsync": "on",
+      "full_page_writes": "on",
+      "shared_buffers": "128MB",
+      "synchronous_standby_names": ""
+    },
+    "cells": [
+      {
+        "table": "heap_t",
+        "case": "mixed",
+        "trial": 0,
+        "clients": 1,
+        "sample_count": 25000,
+        "rows": 25000,
+        "wall_seconds": 3.274360449,
+        "ops_per_second": 7635.078785426656,
+        "rows_per_second": 7635.078785426656,
+        "median_us": 79.099,
+        "p95_us": 385.911,
+        "p99_us": 627.765,
+        "p999_us": 1798.816,
+        "max_us": 17540.563,
+        "error_ops": 0,
+        "by_kind": {
+          "point-read": {
+            "sample_count": 23762,
+            "median_us": 76.595,
+            "p95_us": 187.853,
+            "p99_us": 336.626,
+            "p999_us": 1120.916
+          },
+          "sync-update": {
+            "sample_count": 1238,
+            "median_us": 476.592,
+            "p95_us": 867.826,
+            "p99_us": 1556.132,
+            "p999_us": 13847.919
+          }
+        }
+      },
+      {
+        "table": "foreign_t",
+        "case": "mixed",
+        "trial": 0,
+        "clients": 1,
+        "sample_count": 25000,
+        "rows": 25000,
+        "wall_seconds": 3.444061564,
+        "ops_per_second": 7258.871403844627,
+        "rows_per_second": 7258.871403844627,
+        "median_us": 92.449,
+        "p95_us": 400.001,
+        "p99_us": 610.469,
+        "p999_us": 2114.16,
+        "max_us": 19377.27,
+        "error_ops": 0,
+        "by_kind": {
+          "point-read": {
+            "sample_count": 23762,
+            "median_us": 87.962,
+            "p95_us": 181.764,
+            "p99_us": 343.877,
+            "p999_us": 1287.987
+          },
+          "sync-update": {
+            "sample_count": 1238,
+            "median_us": 486.0865,
+            "p95_us": 813.854,
+            "p99_us": 2268.643,
+            "p999_us": 4465.198
+          }
+        }
+      },
+      {
+        "table": "foreign_t",
+        "case": "delete-reinsert",
+        "trial": 0,
+        "clients": 1,
+        "sample_count": 1000,
+        "rows": 1000,
+        "wall_seconds": 0.612896848,
+        "ops_per_second": 1631.5959255838757,
+        "rows_per_second": 1631.5959255838757,
+        "median_us": 568.465,
+        "p95_us": 816.058,
+        "p99_us": 1310.472,
+        "p999_us": 2577.207,
+        "max_us": 7662.107,
+        "error_ops": 0
+      },
+      {
+        "table": "heap_t",
+        "case": "delete-reinsert",
+        "trial": 0,
+        "clients": 1,
+        "sample_count": 1000,
+        "rows": 1000,
+        "wall_seconds": 0.578624762,
+        "ops_per_second": 1728.2357508232599,
+        "rows_per_second": 1728.2357508232599,
+        "median_us": 460.7435,
+        "p95_us": 737.089,
+        "p99_us": 1756.152,
+        "p999_us": 23320.002,
+        "max_us": 29943.3,
+        "error_ops": 0
+      },
+      {
+        "table": "foreign_t",
+        "case": "mixed",
+        "trial": 1,
+        "clients": 1,
+        "sample_count": 25000,
+        "rows": 25000,
+        "wall_seconds": 3.246893265,
+        "ops_per_second": 7699.667947045989,
+        "rows_per_second": 7699.667947045989,
+        "median_us": 90.105,
+        "p95_us": 366.14,
+        "p99_us": 551.95,
+        "p999_us": 1158.684,
+        "max_us": 17195.922,
+        "error_ops": 0,
+        "by_kind": {
+          "point-read": {
+            "sample_count": 23784,
+            "median_us": 85.8095,
+            "p95_us": 165.889,
+            "p99_us": 249.936,
+            "p999_us": 554.404
+          },
+          "sync-update": {
+            "sample_count": 1216,
+            "median_us": 475.0195,
+            "p95_us": 664.369,
+            "p99_us": 1335.43,
+            "p999_us": 2965.021
+          }
+        }
+      },
+      {
+        "table": "heap_t",
+        "case": "mixed",
+        "trial": 1,
+        "clients": 1,
+        "sample_count": 25000,
+        "rows": 25000,
+        "wall_seconds": 2.901528497,
+        "ops_per_second": 8616.14835968299,
+        "rows_per_second": 8616.14835968299,
+        "median_us": 76.2545,
+        "p95_us": 333.471,
+        "p99_us": 517.729,
+        "p999_us": 1422.711,
+        "max_us": 12221.326,
+        "error_ops": 0,
+        "by_kind": {
+          "point-read": {
+            "sample_count": 23784,
+            "median_us": 74.0415,
+            "p95_us": 151.478,
+            "p99_us": 228.653,
+            "p999_us": 791.521
+          },
+          "sync-update": {
+            "sample_count": 1216,
+            "median_us": 432.9165,
+            "p95_us": 657.719,
+            "p99_us": 1465.986,
+            "p999_us": 4507.817
+          }
+        }
+      },
+      {
+        "table": "heap_t",
+        "case": "delete-reinsert",
+        "trial": 1,
+        "clients": 1,
+        "sample_count": 1000,
+        "rows": 1000,
+        "wall_seconds": 0.457626153,
+        "ops_per_second": 2185.189796178454,
+        "rows_per_second": 2185.189796178454,
+        "median_us": 431.8095,
+        "p95_us": 637.459,
+        "p99_us": 925.623,
+        "p999_us": 1213.385,
+        "max_us": 1744.735,
+        "error_ops": 0
+      },
+      {
+        "table": "foreign_t",
+        "case": "delete-reinsert",
+        "trial": 1,
+        "clients": 1,
+        "sample_count": 1000,
+        "rows": 1000,
+        "wall_seconds": 0.691442453,
+        "ops_per_second": 1446.2519558370248,
+        "rows_per_second": 1446.2519558370248,
+        "median_us": 621.4355,
+        "p95_us": 987.906,
+        "p99_us": 2036.444,
+        "p999_us": 3121.136,
+        "max_us": 3555.589,
+        "error_ops": 0
+      }
+    ],
+    "tail_note": "Nearest-rank sample quantiles. Null p999 is fewer than 1000 per cell; even 1000 is only one observation at the nominal tail.",
+    "timing_note": "Per-operation time includes SQL params/libpq round trip, decoding and sync ACK on writes, but not oracle comparison. Cell wall time includes client-side validation, not lease acquisition or teardown in session mode."
+  },
+  "artifact_sha256": {
+    "latency.csv": "24fc680efaa0cbc1f1be1a63c37ae035db897c3250f44757978890ac63fa44e0",
+    "plans.txt": "74a9bd5b365cf70c819156e788b50e782fd502ef14268db9aedd9628a290673c"
+  }
+}

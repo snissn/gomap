@@ -2,6 +2,8 @@
 """SQL semantics and planner regression on a new, disposable PostgreSQL 17 cluster."""
 import argparse
 import concurrent.futures
+import hashlib
+import json
 import sys
 import time
 from pathlib import Path
@@ -124,6 +126,50 @@ def run(args):
         )
         assert db.scalar("SELECT count(*) FROM heap_t WHERE id=93") == b"0"
         assert db.scalar("SELECT count(*) FROM foreign_t WHERE id=93") == b"0"
+        # Exercise the v1 maximum itself, not just a small example. Refusing
+        # an oversized replacement must not alter the previous payload/index.
+        q("INSERT INTO foreign_t VALUES (77,11,decode(repeat('f0',1048576),'hex'))")
+        digest = hashlib.md5(b"\xf0" * 1048576).hexdigest().encode("ascii")
+        assert db.scalar("SELECT md5(payload) FROM foreign_t WHERE bucket=11") == digest
+        fails(
+            "UPDATE foreign_t SET bucket=12,payload=decode(repeat('f1',1048577),'hex') WHERE id=77",
+            "exceeds 1048576",
+        )
+        assert db.scalar("SELECT md5(payload) FROM foreign_t WHERE bucket=11") == digest
+        assert db.scalar("SELECT count(*) FROM foreign_t WHERE bucket=12") == b"0"
+        q("DELETE FROM foreign_t WHERE id=77")
+        # COPY FROM uses a different PostgreSQL FDW insert hook from INSERT.
+        # Start with a read-only FDW transaction, then prove COPY upgraded it.
+        copy_path = cluster.work / "copy.tsv"
+        copy_path.write_text("779\t22\tcopy-body\n")
+        copy_file = str(copy_path).replace("'", "''")
+        q("BEGIN")
+        assert db.scalar("SELECT count(*) FROM foreign_t WHERE id=779") == b"0"
+        q(f"COPY foreign_t FROM '{copy_file}'")
+        q("COMMIT")
+        assert (
+            db.scalar("SELECT convert_from(payload,'UTF8') FROM foreign_t WHERE id=779")
+            == b"copy-body"
+        )
+        q(
+            "CREATE FOREIGN TABLE copy_other (id bigint,bucket bigint,payload bytea) SERVER s OPTIONS (store 'copy_other')"
+        )
+        q("BEGIN")
+        q("INSERT INTO foreign_t VALUES (780,22,'before copy')")
+        fails(f"COPY copy_other FROM '{copy_file}'", "only one TreeDB store")
+        q("ROLLBACK")
+        assert db.scalar("SELECT count(*) FROM foreign_t WHERE id=780") == b"0"
+        assert db.scalar("SELECT count(*) FROM copy_other") == b"0"
+        q("DELETE FROM foreign_t WHERE id=779")
+        q(
+            "CREATE TABLE copy_parent (id bigint,bucket bigint,payload bytea) PARTITION BY RANGE (id)"
+        )
+        q(
+            "CREATE FOREIGN TABLE copy_partition PARTITION OF copy_parent FOR VALUES FROM (0) TO (10) SERVER s OPTIONS (store 'route_child')"
+        )
+        fails("INSERT INTO copy_parent VALUES (1,2,'x')", "partition routing")
+        assert db.scalar("SELECT count(*) FROM copy_partition") == b"0"
+
         q("BEGIN READ ONLY")
         fails("INSERT INTO foreign_t VALUES (99,1,'x')", "read-only")
         q("ROLLBACK")
@@ -164,6 +210,37 @@ def run(args):
                 time.sleep(0.02)
         else:
             raise AssertionError("session owner did not release on disconnect")
+        q(
+            "CREATE FOREIGN TABLE proof (id bigint,bucket bigint,payload bytea) SERVER s OPTIONS (store 'proof')"
+        )
+        q(
+            "INSERT INTO proof SELECT i,i%128,decode(md5(i::text),'hex') FROM generate_series(0,4095) i"
+        )
+        evidence = {}
+        for predicate, fetched, returned in [
+            ("id=256", 1, 1),
+            ("id>=256 AND id<272", 16, 16),
+            ("bucket=7", 32, 32),
+            ("id%128=7", 4096, 32),
+        ]:
+            plan = json.loads(
+                db.scalar(
+                    "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, FORMAT JSON) SELECT id,bucket,payload FROM proof WHERE "
+                    + predicate
+                )
+            )[0]["Plan"]
+            assert (
+                plan["TreeDB rows fetched"] == fetched
+                and plan["Actual Rows"] == returned
+            ), plan
+            evidence[predicate] = {
+                "path": plan["TreeDB access"],
+                "native_rows": fetched,
+                "returned": returned,
+            }
+        (args.output / "pushdown.json").write_text(
+            json.dumps(evidence, indent=2) + "\n"
+        )
         print(
             "PASS: indexed SQL, binary rows, filtering, range endpoints, primary uniqueness,"
             " read-your-writes, atomic rollback, nested rejection, mixed writes in both orders,"

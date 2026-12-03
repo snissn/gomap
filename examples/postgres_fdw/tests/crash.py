@@ -12,8 +12,10 @@ import time
 from support import Cluster, PGError, common_args, create_tables, fix_paths
 
 
-def payload(i, rev):
-    return f"{i:016x}{rev:016x}" + "61" * 112
+def payload(i, rev, size=128):
+    if size == 128:
+        return f"{i:016x}{rev:016x}" + "61" * 112
+    return hashlib.shake_256(f"{i}:{rev}".encode()).hexdigest(size)
 
 
 def expected_rows(state, bucket=None):
@@ -69,18 +71,18 @@ def expect(db, sql, cmd, count, *params):
         raise RuntimeError(f"{sql!r}: unexpected server receipt {got!r}")
 
 
-def mutate(db, table, state, rev, remove, add):
+def mutate(db, table, state, rev, remove, add, insert_size=128, update_size=128):
     state = state.copy()
     bucket = rev % 7
     expect(db, f"UPDATE {table} SET bucket=$2::bigint,payload=decode($3,'hex') WHERE id=$1::bigint",
-           "UPDATE 1", 1, 1, bucket, payload(1, rev))
-    state[1] = bucket, payload(1, rev)
+           "UPDATE 1", 1, 1, bucket, payload(1, rev, update_size))
+    state[1] = bucket, payload(1, rev, update_size)
     if remove not in state or add in state:
         raise RuntimeError("invalid harness transition")
     expect(db, f"DELETE FROM {table} WHERE id=$1::bigint", "DELETE 1", 1, remove)
     del state[remove]
-    insert(db, table, (add, bucket, payload(add, rev)))
-    state[add] = bucket, payload(add, rev)
+    insert(db, table, (add, bucket, payload(add, rev, insert_size)))
+    state[add] = bucket, payload(add, rev, insert_size)
     return state
 
 
@@ -114,9 +116,12 @@ def run_lane(a, oracle, label):
     table = {"heap": "heap_t", "fdw": "foreign_t"}[label]
     with Cluster(a, f"crash-{label}") as c:
         oracle.event(label, "private-cluster", ownership=a.ownership,
+                     payload_bytes=a.payload_bytes,
                      commands="fsync=on synchronous_commit=on full_page_writes=on",
                      signals="Linux pidfd SIGKILL of verified private backend only")
-        baseline = {i: (i % 4, payload(i, 0)) for i in range(1, 9)}
+        baseline = {i: (i % 4, payload(i, 0, a.payload_bytes)) for i in range(1, 9)}
+        shrunk = a.payload_bytes if a.payload_bytes == 128 else min(488, a.payload_bytes // 2)
+        grown = a.payload_bytes
         with c.connection() as db:
             create_tables(db, native=label == "heap", foreign=label == "fdw", ownership=a.ownership)
             expect(db, "BEGIN", "BEGIN", 0)
@@ -125,13 +130,13 @@ def run_lane(a, oracle, label):
             expect(db, "COMMIT", "COMMIT", 0)
             oracle.event(label, "baseline-commit-ack", expected_sha256=digest(baseline))
             expect(db, "BEGIN", "BEGIN", 0)
-            aborted = mutate(db, table, baseline, 8, 2, 9)
+            aborted = mutate(db, table, baseline, 8, 2, 9, a.payload_bytes, shrunk)
             verify(db, table, aborted)
             expect(db, "ROLLBACK", "ROLLBACK", 0)
             oracle.event(label, "rollback-ack", expected_sha256=digest(baseline))
             verify(db, table, baseline)
             expect(db, "BEGIN", "BEGIN", 0)
-            committed = mutate(db, table, baseline, 11, 2, 9)
+            committed = mutate(db, table, baseline, 11, 2, 9, a.payload_bytes, shrunk)
             verify(db, table, committed)
             expect(db, "COMMIT", "COMMIT", 0)
             oracle.event(label, "durable-commit-ack", expected_sha256=digest(committed))
@@ -142,7 +147,7 @@ def run_lane(a, oracle, label):
             verify(db, table, committed)
             oracle.event(label, "verified-after-commit-kill", expected_sha256=digest(committed))
             expect(db, "BEGIN", "BEGIN", 0)
-            pending = mutate(db, table, committed, 12, 3, 10)
+            pending = mutate(db, table, committed, 12, 3, 10, a.payload_bytes, grown)
             verify(db, table, pending)
             oracle.event(label, "statements-acknowledged-no-commit-sent",
                          proposed_sha256=digest(pending), expected_sha256=digest(committed))
@@ -160,7 +165,8 @@ def run_lane(a, oracle, label):
             add = 100 + i
             with c.connection() as db:
                 expect(db, "BEGIN", "BEGIN", 0)
-                proposed = mutate(db, table, committed, 20 + i, removed_key, add)
+                proposed = mutate(db, table, committed, 20 + i, removed_key, add,
+                                  a.payload_bytes, grown if i % 2 == 0 else shrunk)
                 verify(db, table, proposed)
                 delay = a.race_delays[i % len(a.race_delays)]
                 oracle.event(label, "about-to-send-commit", iteration=i, delay_ms=delay,
@@ -188,9 +194,13 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     common_args(p)
     p.add_argument("--lanes", choices=("both", "heap", "fdw"), default="both")
+    p.add_argument("--payload-bytes", type=int, default=128,
+                   help="baseline/insert payload; larger values are shrunk and grown in transactions")
     p.add_argument("--commit-races", type=int, default=3)
     p.add_argument("--race-delays-ms", default="0,0.25,2")
     a = p.parse_args()
+    if not 1 <= a.payload_bytes <= 1 << 20:
+        p.error("payload size must be 1..1048576 bytes")
     a.race_delays = [float(x) for x in a.race_delays_ms.split(",")]
     if a.commit_races < 0 or any(not 0.0 <= f <= 100 for f in a.race_delays):
         p.error("non-negative race count and delays up to 100 ms required")
@@ -203,7 +213,7 @@ def main():
                    for lane in (("heap", "fdw") if a.lanes == "both" else (a.lanes,))]
     finally:
         oracle.file.close()
-    summary = {"ownership": a.ownership, "results": results,
+    summary = {"ownership": a.ownership, "payload_bytes": a.payload_bytes, "results": results,
                "scope": "private backend process failure and PostgreSQL crash recovery; not power-loss"}
     (a.output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     print(json.dumps(summary), flush=True)

@@ -1,0 +1,22 @@
+{
+  "id=256": {
+    "path": "primary key lookup",
+    "native_rows": 1,
+    "returned": 1
+  },
+  "id>=256 AND id<272": {
+    "path": "primary B+tree range",
+    "native_rows": 16,
+    "returned": 16
+  },
+  "bucket=7": {
+    "path": "secondary (bucket,id) B+tree range + primary fetch",
+    "native_rows": 32,
+    "returned": 32
+  },
+  "id%128=7": {
+    "path": "full primary B+tree scan",
+    "native_rows": 4096,
+    "returned": 32
+  }
+}

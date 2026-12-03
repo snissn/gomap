@@ -145,6 +145,9 @@ func fdw_mutate(op C.int, id, bucket C.int64_t, p unsafe.Pointer, n C.int, dup *
 		return errstr(errors.New("no active TreeDB transaction"))
 	}
 	*dup = 0
+	if op != 3 && (n < 0 || int(n) > maxPayload) {
+		return errstr(fmt.Errorf("TreeDB FDW payload exceeds %d bytes", maxPayload))
+	}
 	k := key(primary, int64(id))
 	var prior rowShape
 	old, e := tx.Get(k)

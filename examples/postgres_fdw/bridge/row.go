@@ -15,7 +15,7 @@ const (
 	inlineValue      = 500
 	headerLen        = 13 // format version, ordered bucket, big-endian payload length
 	firstBytes       = inlineValue - headerLen
-	maxPayload       = 16 << 20 // explicitly bounded experimental SQL row format
+	maxPayload       = 1 << 20 // explicitly bounded experimental SQL row format
 	version     byte = 1
 	overflow    byte = 3
 )

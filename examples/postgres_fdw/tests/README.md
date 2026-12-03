@@ -77,3 +77,20 @@ UPDATE and synced transactional DELETE→reinsert pairs. Configure sample
 count with `--mixed-ops` and `--write-ops`. Unsuccessful cells produce a
 failure receipt and abort; no failed or short operations enter the timings.
 See [measured results and recovery outcomes](RESULTS.md).
+
+To qualify larger values, run the overflow replay and the crash replays with
+the larger payload flag:
+
+```sh
+python3 -B tests/overflow.py --pg-bindir "$pg_bin" --work-dir "$scratch" \
+  --output /tmp/fdw-overflow
+python3 -B tests/crash.py --pg-bindir "$pg_bin" --work-dir "$scratch" \
+  --output /tmp/fdw-crash-4k-tx --payload-bytes 4096
+python3 -B tests/crash.py --pg-bindir "$pg_bin" --work-dir "$scratch" \
+  --output /tmp/fdw-crash-4k-session --payload-bytes 4096 --ownership session
+```
+
+The default overflow replay times matched 1 KiB and 4 KiB synced updates
+with two alternating connections under transaction ownership. Row checks also
+cover empty values, payload-size boundaries, secondary membership, delete, and
+reinsertion. The larger crash fixture shrinks and grows actual native chunks.

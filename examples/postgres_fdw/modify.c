@@ -92,6 +92,17 @@ static TupleTableSlot *write_row(int op, ResultRelInfo *r, TupleTableSlot *s, Tu
 	modify(op, id, bucket, b);
 	return s;
 }
+/* PostgreSQL routes COPY and partition inserts through BeginForeignInsert,
+ * not BeginForeignModify. Bind the correct store and mark it writable before
+ * the first row; otherwise an unrelated open transaction can be mistaken for
+ * this destination. Partition routing has additional snapshot semantics. */
+static void begin_insert(ModifyTableState *mt, ResultRelInfo *r)
+{
+	if (r->ri_RootResultRelInfo)
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						errmsg("TreeDB foreign partition routing is unsupported")));
+	t_store(r->ri_RelationDesc, true);
+}
 static TupleTableSlot *ins(EState *e, ResultRelInfo *r, TupleTableSlot *s, TupleTableSlot *p)
 {
 	return write_row(1, r, s, p);
@@ -120,6 +131,7 @@ void t_register_writes(FdwRoutine *r)
 	r->AddForeignUpdateTargets = targets;
 	r->PlanForeignModify = plan;
 	r->BeginForeignModify = begin;
+	r->BeginForeignInsert = begin_insert;
 	r->ExecForeignInsert = ins;
 	r->ExecForeignUpdate = upd;
 	r->ExecForeignDelete = del;

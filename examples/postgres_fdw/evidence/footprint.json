@@ -2,20 +2,20 @@
   "heap": {
     "rows": 65536,
     "payload_bytes": 8388608,
-    "load_seconds": 0.7919167430009111,
+    "load_seconds": 0.7077045630012435,
     "pgdata_delta_allocated_after_close_and_checkpoint": 32972800,
     "postgres_heap_toast_and_indexes_bytes": 16220160,
     "backend_memory_before_open": {
-      "Rss": 13942784,
-      "Pss": 6227968,
+      "Rss": 13864960,
+      "Pss": 6121472,
       "Private_Clean": 0,
-      "Private_Dirty": 3678208
+      "Private_Dirty": 3383296
     },
     "backend_memory_after_full_scan": {
-      "Rss": 30232576,
-      "Pss": 22225920,
+      "Rss": 29319168,
+      "Pss": 21253120,
       "Private_Clean": 0,
-      "Private_Dirty": 19431424
+      "Private_Dirty": 18239488
     },
     "sql_coverage": [
       65536,
@@ -27,20 +27,20 @@
   "fdw": {
     "rows": 65536,
     "payload_bytes": 8388608,
-    "load_seconds": 0.9800769599987689,
+    "load_seconds": 0.9684129069992196,
     "pgdata_delta_allocated_after_close_and_checkpoint": 21000192,
     "postgres_heap_toast_and_indexes_bytes": null,
     "backend_memory_before_open": {
-      "Rss": 14069760,
-      "Pss": 6298624,
+      "Rss": 13873152,
+      "Pss": 6227968,
       "Private_Clean": 0,
-      "Private_Dirty": 3510272
+      "Private_Dirty": 3485696
     },
     "backend_memory_after_full_scan": {
-      "Rss": 58707968,
-      "Pss": 49885184,
+      "Rss": 58769408,
+      "Pss": 50132992,
       "Private_Clean": 12582912,
-      "Private_Dirty": 33906688
+      "Private_Dirty": 34119680
     },
     "sql_coverage": [
       65536,

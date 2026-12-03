@@ -1,0 +1,27 @@
+{
+  "case": "crash-4k-session",
+  "summary": {
+    "ownership": "session",
+    "payload_bytes": 4096,
+    "results": [
+      {
+        "lane": "heap",
+        "passed": true,
+        "forced_kills": 5,
+        "ambiguous_commit_trials": 3,
+        "final_sha256": "bf0839519ce077f098ec8e1ce7c9be3700f087bbb1a83260cf0dbaa9a9d2efc9"
+      },
+      {
+        "lane": "fdw",
+        "passed": true,
+        "forced_kills": 5,
+        "ambiguous_commit_trials": 3,
+        "final_sha256": "bf0839519ce077f098ec8e1ce7c9be3700f087bbb1a83260cf0dbaa9a9d2efc9"
+      }
+    ],
+    "scope": "private backend process failure and PostgreSQL crash recovery; not power-loss"
+  },
+  "artifact_sha256": {
+    "ack-oracle.jsonl": "c4858a3ba2bc5fcf56a4af9fd9949d51df53cd84b3dae3c1700a717212ab1b37"
+  }
+}

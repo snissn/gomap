@@ -1,38 +1,38 @@
 {
   "transaction_point": {
-    "open": 15481.9055,
-    "begin": 121.8435,
-    "body": 110.416,
-    "end": 4.712,
-    "close": 946.163,
-    "client": 17265.7685,
+    "open": 13239.965,
+    "begin": 119.8,
+    "body": 97.316,
+    "end": 4.411,
+    "close": 762.4025,
+    "client": 15146.596,
     "samples": 60
   },
   "transaction_update": {
-    "open": 15988.823,
-    "begin": 139.2195,
-    "body": 138.3375,
-    "end": 509.5365,
-    "close": 10090.091,
-    "client": 28205.582,
+    "open": 12048.297,
+    "begin": 145.399,
+    "body": 120.176,
+    "end": 478.8655,
+    "close": 8208.0395,
+    "client": 22142.8335,
     "samples": 60
   },
   "session_point": {
     "open": 0.0,
-    "begin": 9.0435,
-    "body": 14.1915,
-    "end": 1.276,
+    "begin": 6.044,
+    "body": 9.615,
+    "end": 0.821,
     "close": 0.0,
-    "client": 151.7885,
+    "client": 76.9555,
     "samples": 60
   },
   "session_update": {
     "open": 0.0,
-    "begin": 8.9735,
-    "body": 17.2355,
-    "end": 286.791,
+    "begin": 8.628,
+    "body": 17.141,
+    "end": 222.9555,
     "close": 0.0,
-    "client": 455.981,
+    "client": 363.672,
     "samples": 60
   }
 }

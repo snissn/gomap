@@ -1,0 +1,114 @@
+{
+  "case": "small-default-1000",
+  "summary": {
+    "settings": {
+      "ownership": "transaction",
+      "rows": 2048,
+      "buckets": 128,
+      "read_width": 16,
+      "batch_width": 16,
+      "seed_chunk": 1024,
+      "warmup": 8,
+      "read_ops": 1000,
+      "write_ops": 1000,
+      "mixed_ops": 25000,
+      "trials": 1,
+      "clients": "1",
+      "cases": "point,batch-update",
+      "seed": 97241,
+      "heap_only": false
+    },
+    "host": {
+      "system": "Linux",
+      "release": "6.18.64",
+      "version": "#1 SMP Fri Nov 20 00:21:14 UTC 2026",
+      "machine": "x86_64",
+      "processor": ""
+    },
+    "scope": "private loopback TCP, warm single host; ACK is one SQL statement",
+    "postgres": "PostgreSQL 17.12 (Debian 17.12-0+deb13u1) on x86_64-pc-linux-gnu, compiled by gcc (Debian 14.2.0-19) 14.2.0, 64-bit",
+    "durability": {
+      "synchronous_commit": "on",
+      "fsync": "on",
+      "full_page_writes": "on",
+      "shared_buffers": "128MB",
+      "synchronous_standby_names": ""
+    },
+    "cells": [
+      {
+        "table": "heap_t",
+        "case": "point",
+        "trial": 0,
+        "clients": 1,
+        "sample_count": 1000,
+        "rows": 1000,
+        "wall_seconds": 0.127119538,
+        "ops_per_second": 7866.611346557915,
+        "rows_per_second": 7866.611346557915,
+        "median_us": 112.96,
+        "p95_us": 176.505,
+        "p99_us": 254.663,
+        "p999_us": 819.783,
+        "max_us": 1201.668,
+        "error_ops": 0
+      },
+      {
+        "table": "foreign_t",
+        "case": "point",
+        "trial": 0,
+        "clients": 1,
+        "sample_count": 1000,
+        "rows": 1000,
+        "wall_seconds": 20.031003678,
+        "ops_per_second": 49.92261077253445,
+        "rows_per_second": 49.92261077253445,
+        "median_us": 18298.513,
+        "p95_us": 30171.055,
+        "p99_us": 49793.187,
+        "p999_us": 97697.667,
+        "max_us": 104900.898,
+        "error_ops": 0
+      },
+      {
+        "table": "foreign_t",
+        "case": "batch-update",
+        "trial": 0,
+        "clients": 1,
+        "sample_count": 1000,
+        "rows": 16000,
+        "wall_seconds": 23.511636059,
+        "ops_per_second": 42.5321316428429,
+        "rows_per_second": 680.5141062854864,
+        "median_us": 21657.9085,
+        "p95_us": 30750.507,
+        "p99_us": 71889.643,
+        "p999_us": 136185.073,
+        "max_us": 140901.246,
+        "error_ops": 0
+      },
+      {
+        "table": "heap_t",
+        "case": "batch-update",
+        "trial": 0,
+        "clients": 1,
+        "sample_count": 1000,
+        "rows": 16000,
+        "wall_seconds": 0.479749172,
+        "ops_per_second": 2084.422565715236,
+        "rows_per_second": 33350.76105144378,
+        "median_us": 412.145,
+        "p95_us": 659.422,
+        "p99_us": 2356.765,
+        "p999_us": 4335.561,
+        "max_us": 5252.921,
+        "error_ops": 0
+      }
+    ],
+    "tail_note": "Nearest-rank sample quantiles. Null p999 is fewer than 1000 per cell; even 1000 is only one observation at the nominal tail.",
+    "timing_note": "Per-operation time includes SQL params/libpq round trip, decoding and sync ACK on writes, but not oracle comparison. Cell wall time includes client-side validation, not lease acquisition or teardown in session mode."
+  },
+  "artifact_sha256": {
+    "latency.csv": "f524a89824dc050d8eb719cf2703f824236a9e5f5f56b5f25e90ee0921f388ec",
+    "plans.txt": "8431fa50133304377f8632c9b99a4fc4f0a92766a7d62611763da25bf4044b23"
+  }
+}

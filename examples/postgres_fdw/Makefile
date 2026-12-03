@@ -14,7 +14,9 @@ bridge:
 	mkdir -p build
 	CGO_ENABLED=1 go build -tags postgres_fdw -trimpath -buildvcs=false -buildmode=c-shared -o build/libtreedb_fdw_go.so ./bridge
 
-$(OBJS) extension.bc scan.bc modify.bc: | bridge
+# Recompile the small C shim after regenerating the cgo ABI header, even when
+# a developer only changed exported Go signatures since their last build.
+$(OBJS) extension.bc scan.bc modify.bc: bridge
 all: bridge
 install: install-bridge
 install-bridge: bridge
