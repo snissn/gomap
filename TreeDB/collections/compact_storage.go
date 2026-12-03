@@ -533,35 +533,68 @@ func (c *Collection) compactTypedStorage(ctx context.Context, opts CompactStorag
 			stats.RewriteSegmentsRewritten = rwStats.SegmentsRewritten
 			stats.RewriteBytesCopied = rwStats.BytesCopied
 			allSuperseded = append(allSuperseded, rwStats.SupersededRefs...)
+			c.invalidateTypedGraphPublication()
 			c.closeCollectionAndSiblingVectorIndexPreparedSearchCaches()
 		}
 	}
 
-	// Serving continuity: if any declared column_graph vector index was loaded
-	// prior to compaction/rewrite and live rows remain, rebuild it against the
-	// final compacted and rewritten manifest so CompactStorage never leaves
-	// live vector search offline.
+	// Serving continuity: if any declared column_graph vector index was built
+	// prior to compaction/rewrite (or has admitted typed graph serving), rebuild
+	// it against the final compacted and rewritten manifest so CompactStorage
+	// never leaves live vector search offline or typed serving inconsistent.
+	servingPolicy := c.typedGraphServingPolicy()
+	if servingPolicy != nil && (stats.PartsCompacted || stats.RewriteSegmentsRewritten > 0) {
+		hasServingIdx := false
+		for _, idxName := range loadedVectorIndexes {
+			if idxName == servingPolicy.index {
+				hasServingIdx = true
+				break
+			}
+		}
+		if !hasServingIdx {
+			loadedVectorIndexes = append(loadedVectorIndexes, servingPolicy.index)
+		}
+	}
 	if len(loadedVectorIndexes) > 0 && (stats.PartsCompacted || stats.RewriteSegmentsRewritten > 0) {
 		postSummary, err := c.inspectTypedStorageManifestSummary(ctx)
 		if err != nil {
 			return stats, err
 		}
-		if postSummary.liveRows > 0 {
-			for _, idxName := range loadedVectorIndexes {
-				if err := ctx.Err(); err != nil {
+		for _, idxName := range loadedVectorIndexes {
+			if err := ctx.Err(); err != nil {
+				return stats, err
+			}
+			isAdmittedServing := servingPolicy != nil && idxName == servingPolicy.index
+			if postSummary.liveRows == 0 && !isAdmittedServing {
+				continue
+			}
+			if !stats.PartsCompacted && !isAdmittedServing {
+				st, stErr := c.VectorIndexStatus(idxName)
+				if stErr == nil && st.Loaded && !st.RebuildNeeded {
+					continue
+				}
+			}
+			if isAdmittedServing {
+				// Admitted typed serving requires rebuilding the durable graph
+				// (including the supported empty 0-row graph when all rows were
+				// deleted) and re-admitting the serving publication against the
+				// new catalog/typedGraphBase.
+				if _, err := c.rebuildVectorIndexWithCommandWALIntent(idxName, nil); err != nil {
 					return stats, err
 				}
-				if !stats.PartsCompacted {
-					st, stErr := c.VectorIndexStatus(idxName)
-					if stErr == nil && st.Loaded && !st.RebuildNeeded {
-						continue
-					}
+				c.invalidateOnlineVectorStates()
+				if err := c.EnsureColumnGraphServing(ctx, servingPolicy.index, servingPolicy.options); err != nil {
+					return stats, err
 				}
+				c.retireTypedGraphCapturedBaseKeepers(servingPolicy.index)
+			} else {
 				if _, err := c.RebuildVectorIndex(idxName); err != nil {
 					return stats, err
 				}
-				stats.VectorIndexesRebuilt++
 			}
+			stats.VectorIndexesRebuilt++
+		}
+		if servingPolicy == nil {
 			c.closeCollectionAndSiblingVectorIndexPreparedSearchCaches()
 		}
 	}

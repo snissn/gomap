@@ -1004,6 +1004,147 @@ func TestColumnStoreCompact_MergeInsertOnlyParts_InvalidatesAndSupersedesVectorG
 	verifyVectorSearchLoadedAndAccurate(t, col, "merge-000", probeVec)
 }
 
+func TestColumnStoreCompact_AdmittedTypedGraphServing(t *testing.T) {
+	requireTypedGraphPublicServingTest(t)
+	ctx := context.Background()
+
+	insertOne := func(t *testing.T, col *Collection, id, content string, vec []float32) {
+		t.Helper()
+		columns := []TypedColumnBatch{
+			{Name: "embedding", Float32Vectors: [][]float32{vec}},
+			{Name: "content", Strings: []string{content}},
+			{Name: "user", Strings: []string{"tenant"}},
+			{Name: "path", Strings: []string{"source"}},
+		}
+		if _, _, err := col.InsertTypedBatchWithStats([][]byte{[]byte(id)}, [][]byte{[]byte(fmt.Sprintf(`{"id":%q}`, id))}, columns); err != nil {
+			t.Fatalf("InsertTypedBatchWithStats(%s): %v", id, err)
+		}
+	}
+
+	t.Run("direct_column_store_compact_invalidates_typed_publication", func(t *testing.T) {
+		meta := typedMinimaCollectionMeta()
+		_, db, col := openTypedMinimaCollectionMeta(t, meta)
+		defer func() { _ = db.Close() }()
+		opts := typedGraphPublicTestOptions()
+
+		insertOne(t, col, "doc-1", "alpha", []float32{1, 0, 0, 0, 0, 0, 0, 0})
+		insertOne(t, col, "doc-2", "beta", []float32{0, 1, 0, 0, 0, 0, 0, 0})
+		if _, err := col.RebuildVectorIndex("embedding_graph"); err != nil {
+			t.Fatalf("RebuildVectorIndex: %v", err)
+		}
+		if err := col.EnsureColumnGraphServing(ctx, "embedding_graph", opts); err != nil {
+			t.Fatalf("EnsureColumnGraphServing: %v", err)
+		}
+		if _, err := col.DeleteBatch([][]byte{[]byte("doc-2")}); err != nil {
+			t.Fatalf("DeleteBatch: %v", err)
+		}
+
+		stats, err := col.ColumnStoreCompact(ctx, ColumnStoreCompactOptions{})
+		if err != nil {
+			t.Fatalf("ColumnStoreCompact: %v", err)
+		}
+		if !stats.Compacted || stats.RowsCompacted != 1 {
+			t.Fatalf("unexpected compaction stats: %+v", stats)
+		}
+		pub := col.typedGraphPublicationSnapshot()
+		if pub == nil || !pub.invalid {
+			t.Fatalf("expected direct ColumnStoreCompact to invalidate admitted typedPublication, got %+v", pub)
+		}
+	})
+
+	t.Run("compact_storage_all_rows_deleted_reconciles_empty_serving", func(t *testing.T) {
+		meta := typedMinimaCollectionMeta()
+		_, db, col := openTypedMinimaCollectionMeta(t, meta)
+		defer func() { _ = db.Close() }()
+		opts := typedGraphPublicTestOptions()
+		query := VectorIndexSearchOptions{
+			IndexName: "embedding_graph",
+			Query:     []float32{1, 0, 0, 0, 0, 0, 0, 0},
+			TopK:      4,
+			EfSearch:  8,
+			StatsMode: VectorIndexSearchStatsModeProduction,
+		}
+
+		insertOne(t, col, "doc-1", "alpha", query.Query)
+		if _, err := col.RebuildVectorIndex("embedding_graph"); err != nil {
+			t.Fatalf("RebuildVectorIndex: %v", err)
+		}
+		if err := col.EnsureColumnGraphServing(ctx, "embedding_graph", opts); err != nil {
+			t.Fatalf("EnsureColumnGraphServing: %v", err)
+		}
+		if _, err := col.DeleteBatch([][]byte{[]byte("doc-1")}); err != nil {
+			t.Fatalf("DeleteBatch: %v", err)
+		}
+
+		cs, err := col.CompactStorage(ctx, CompactStorageOptions{})
+		if err != nil {
+			t.Fatalf("CompactStorage: %v", err)
+		}
+		ts := cs.TypedStorage[meta.Name]
+		if !ts.PartsCompacted || ts.VectorIndexesRebuilt != 1 {
+			t.Fatalf("expected CompactStorage to compact and reconcile admitted empty serving, got %+v", ts)
+		}
+		var buf VectorIndexSearchBuffer
+		resp, view, err := col.SearchVectorIndexWithBufferReadView(query, &buf)
+		if err != nil {
+			t.Fatalf("SearchVectorIndexWithBufferReadView after all-rows-deleted CompactStorage: %v", err)
+		}
+		if closeErr := view.Close(); closeErr != nil {
+			t.Fatalf("view.Close: %v", closeErr)
+		}
+		if len(resp.Results) != 0 || resp.Stats.ColumnGraphWork.Route != "typed_empty" {
+			t.Fatalf("expected empty typed_empty search result after all-rows-deleted CompactStorage, got results=%d work=%+v",
+				len(resp.Results), resp.Stats.ColumnGraphWork)
+		}
+	})
+
+	t.Run("compact_storage_live_rows_reconciles_serving", func(t *testing.T) {
+		meta := typedMinimaCollectionMeta()
+		_, db, col := openTypedMinimaCollectionMeta(t, meta)
+		defer func() { _ = db.Close() }()
+		opts := typedGraphPublicTestOptions()
+		query := VectorIndexSearchOptions{
+			IndexName: "embedding_graph",
+			Query:     []float32{1, 0, 0, 0, 0, 0, 0, 0},
+			TopK:      4,
+			EfSearch:  8,
+			StatsMode: VectorIndexSearchStatsModeProduction,
+		}
+
+		insertOne(t, col, "doc-1", "alpha", query.Query)
+		insertOne(t, col, "doc-2", "beta", []float32{0, 1, 0, 0, 0, 0, 0, 0})
+		if _, err := col.RebuildVectorIndex("embedding_graph"); err != nil {
+			t.Fatalf("RebuildVectorIndex: %v", err)
+		}
+		if err := col.EnsureColumnGraphServing(ctx, "embedding_graph", opts); err != nil {
+			t.Fatalf("EnsureColumnGraphServing: %v", err)
+		}
+		if _, err := col.DeleteBatch([][]byte{[]byte("doc-2")}); err != nil {
+			t.Fatalf("DeleteBatch: %v", err)
+		}
+
+		cs, err := col.CompactStorage(ctx, CompactStorageOptions{})
+		if err != nil {
+			t.Fatalf("CompactStorage: %v", err)
+		}
+		ts := cs.TypedStorage[meta.Name]
+		if !ts.PartsCompacted || ts.VectorIndexesRebuilt != 1 {
+			t.Fatalf("expected CompactStorage to compact and reconcile admitted live serving, got %+v", ts)
+		}
+		var buf VectorIndexSearchBuffer
+		resp, view, err := col.SearchVectorIndexWithBufferReadView(query, &buf)
+		if err != nil {
+			t.Fatalf("SearchVectorIndexWithBufferReadView after live CompactStorage: %v", err)
+		}
+		if closeErr := view.Close(); closeErr != nil {
+			t.Fatalf("view.Close: %v", closeErr)
+		}
+		if len(resp.Results) != 1 || string(resp.Results[0].ID) != "doc-1" {
+			t.Fatalf("expected doc-1 after CompactStorage, got %+v", resp.Results)
+		}
+	})
+}
+
 func TestColumnStoreCompact_ConcurrentReadersAndCompactStorage(t *testing.T) {
 	if !rootpublication.StableRelativeNamespaceSupported() {
 		t.Skip("destructive column-asset GC requires stable relative namespace support")

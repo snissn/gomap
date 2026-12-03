@@ -460,6 +460,7 @@ func (c *Collection) columnStoreCompactInsertOnlyMerge(ctx context.Context, wind
 		c.setMeta(updatedMeta)
 		c.rememberCatalogAtSystemRoot(newSystemRoot, nextCatalog)
 		c.noteWriteDomainCatalog(newSystemRoot, nextCatalog)
+		c.invalidateTypedGraphPublication()
 		windowRows = nil
 		locatorDocuments = nil
 		locatorTable = nil

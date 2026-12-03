@@ -126,10 +126,35 @@ func (c *Collection) ColumnStoreCompact(ctx context.Context, opts ColumnStoreCom
 	stats, err := c.columnStoreCompact(ctx, opts)
 	unlock.Unlock()
 	if stats.Compacted {
+		c.invalidateTypedGraphPublication()
 		c.invalidateOnlineVectorStates()
 		c.closeCollectionAndSiblingVectorIndexPreparedSearchCaches()
 	}
 	return stats, err
+}
+
+func (c *Collection) invalidateTypedGraphPublication() {
+	if c == nil || c.db == nil {
+		return
+	}
+	coord := c.collectionSchemaCoordinator()
+	if coord == nil {
+		return
+	}
+	coord.typedPublicationDebtMu.Lock()
+	defer coord.typedPublicationDebtMu.Unlock()
+	defer coord.wakeTypedGraphPublicationWaitersLocked()
+	for {
+		state := coord.typedPublication.Load()
+		if state == nil || state.invalid {
+			return
+		}
+		invalid := *state
+		invalid.invalid = true
+		if coord.typedPublication.CompareAndSwap(state, &invalid) {
+			return
+		}
+	}
 }
 
 func (c *Collection) closeCollectionAndSiblingVectorIndexPreparedSearchCaches() {
@@ -137,18 +162,46 @@ func (c *Collection) closeCollectionAndSiblingVectorIndexPreparedSearchCaches() 
 		return
 	}
 	_ = c.CloseVectorIndexPreparedSearchCache()
-	if c.manager == nil {
-		return
-	}
 	name := c.currentMeta().Name
-	c.manager.collectionsMu.RLock()
-	siblings := make([]*Collection, 0, len(c.manager.collections))
-	for handle := range c.manager.collections {
-		if handle != nil && handle != c && handle.currentMeta().Name == name {
-			siblings = append(siblings, handle)
+	seen := map[*Collection]struct{}{c: {}}
+	var siblings []*Collection
+	if c.manager != nil {
+		c.manager.collectionsMu.RLock()
+		for handle := range c.manager.collections {
+			if handle == nil {
+				continue
+			}
+			if _, ok := seen[handle]; ok {
+				continue
+			}
+			if handle.currentMeta().Name == name {
+				seen[handle] = struct{}{}
+				siblings = append(siblings, handle)
+			}
+		}
+		c.manager.collectionsMu.RUnlock()
+	}
+	if coord := c.collectionSchemaCoordinator(); coord != nil {
+		for _, domain := range coord.snapshotDomains() {
+			if domain.manager == nil {
+				continue
+			}
+			domain.manager.collectionsMu.RLock()
+			for handle := range domain.manager.collections {
+				if handle == nil {
+					continue
+				}
+				if _, ok := seen[handle]; ok {
+					continue
+				}
+				if handle.currentMeta().Name == name {
+					seen[handle] = struct{}{}
+					siblings = append(siblings, handle)
+				}
+			}
+			domain.manager.collectionsMu.RUnlock()
 		}
 	}
-	c.manager.collectionsMu.RUnlock()
 	for _, handle := range siblings {
 		_ = handle.CloseVectorIndexPreparedSearchCache()
 	}
@@ -365,6 +418,7 @@ func (c *Collection) columnStoreCompact(ctx context.Context, opts ColumnStoreCom
 	c.setMeta(updatedMeta)
 	c.rememberCatalogAtSystemRoot(newSystemRoot, nextCatalog)
 	c.noteWriteDomainCatalog(newSystemRoot, nextCatalog)
+	c.invalidateTypedGraphPublication()
 	return stats, nil
 }
 
