@@ -1668,7 +1668,9 @@ func TestReviewFixesRound6(t *testing.T) {
 			}
 			matchedByID[string(r.ID)] = len(r.Values[0].Elems)
 		}
-		if matchedByID["l1"] != 0 || matchedByID["l2"] != 1 {
+		c1, ok1 := matchedByID["l1"]
+		c2, ok2 := matchedByID["l2"]
+		if !ok1 || !ok2 || c1 != 0 || c2 != 1 {
 			t.Fatalf("expected l1(2.5)=0 matches and l2(2.0)=1 match, got %v", matchedByID)
 		}
 	})
@@ -2202,8 +2204,8 @@ func TestReviewFixesRound10_MongoNullLookupAndUnnestEarlyStop(t *testing.T) {
 		if err != nil {
 			t.Fatalf("exec sql: %v", err)
 		}
-		if len(resSQL.Rows) != 1 || len(resSQL.Rows[0].Values[0].Elems) != 0 {
-			t.Fatalf("sql null lookup got %+v, want 0 matches", resSQL.Rows)
+		if len(resSQL.Rows) != 1 || resSQL.Rows[0].Values[0].Kind != query.KindArray || len(resSQL.Rows[0].Values[0].Elems) != 0 {
+			t.Fatalf("sql null lookup got %+v, want KindArray(0)", resSQL.Rows)
 		}
 	})
 
@@ -2474,6 +2476,90 @@ func TestReviewFixesRound13_ColumnSidecarNullableAndSameDistinctColumn(t *testin
 		}
 		if len(res.Rows) != 1 || res.Rows[0].Values[0].AsString() != "eng" || res.Rows[0].Values[1].I64 != 2 || res.Rows[0].Values[2].I64 != 1 {
 			t.Fatalf("got %+v, want [eng, 2, 1]", res.Rows)
+		}
+	})
+}
+
+func TestReviewFixesRound14_MetadataIndexGroupedAliasAndFieldFormDocSort(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Secondary index on _id must not exclude documents lacking an inline "_id" JSON field when filtering _id = 'key'.
+	t.Run("MetadataIDNotLoweredToDocIndex", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+		col := createAndOpenCollection(t, mgr, &collections.CollectionMeta{
+			Name:    "meta_id_idx",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+			Indexes: []collections.IndexDefinition{
+				{Name: "idx_id", Field: "_id", ValueType: collections.IndexValueBSONOrderedV2},
+			},
+		})
+		if _, err := col.InsertBatch([][]byte{[]byte("key")}, [][]byte{[]byte(`{"x":1}`)}); err != nil {
+			t.Fatal(err)
+		}
+
+		res, err := execPlanHelper(ctx, col, query.QueryPlan{
+			Filter:      query.Eq(query.Field("_id"), query.Lit(query.StringValue("key"))),
+			PostProject: []query.NamedExpr{{Name: "x", Expr: query.Field("x")}},
+		}, query.QueryOptions{})
+		if err != nil {
+			t.Fatalf("_id = 'key' failed: %v", err)
+		}
+		if len(res.Rows) != 1 || res.Rows[0].Values[0].I64 != 1 {
+			t.Fatalf("got %+v, want 1 row with x=1", res.Rows)
+		}
+	})
+
+	// 2. GroupBy key named "_id" must be projected/ordered from the group tuple, not empty RowMeta.ID.
+	t.Run("GroupedAliasNamedID", func(t *testing.T) {
+		col, cleanup := openQueryTestCollection(t, collections.DocumentFormatJSON, nil)
+		defer cleanup()
+		if _, err := col.InsertBatch(
+			[][]byte{[]byte("a"), []byte("b")},
+			[][]byte{[]byte(`{"x":1}`), []byte(`{"x":2}`)},
+		); err != nil {
+			t.Fatal(err)
+		}
+
+		res, err := execPlanHelper(ctx, col, query.QueryPlan{
+			GroupBy: &query.GroupBySpec{
+				Keys: []query.NamedExpr{{Name: "_id", Expr: query.Field("x")}},
+				Aggs: []query.AggSpec{{Name: "cnt", Op: query.AggCountStar}},
+			},
+			PostProject: []query.NamedExpr{
+				{Name: "_id", Expr: query.Field("_id")},
+				{Name: "cnt", Expr: query.Field("cnt")},
+			},
+			OrderBy: []query.OrderBySpec{{Field: "_id"}},
+		}, query.QueryOptions{})
+		if err != nil {
+			t.Fatalf("GroupBy alias _id failed: %v", err)
+		}
+		if len(res.Rows) != 2 || res.Rows[0].Values[0].Kind != query.KindInt64 || res.Rows[0].Values[0].I64 != 1 || res.Rows[1].Values[0].I64 != 2 {
+			t.Fatalf("got %+v, want _id=[1, 2]", res.Rows)
+		}
+	})
+
+	// 3. Field-form OrderBySpec{Field: "_doc"} must retain documents and sort identically to Expr: Field("_doc").
+	t.Run("FieldFormDocSort", func(t *testing.T) {
+		col, cleanup := openQueryTestCollection(t, collections.DocumentFormatJSON, nil)
+		defer cleanup()
+		if _, err := col.InsertBatch(
+			[][]byte{[]byte("a"), []byte("b")},
+			[][]byte{[]byte(`{"x":2}`), []byte(`{"x":1}`)},
+		); err != nil {
+			t.Fatal(err)
+		}
+
+		resField, err := execPlanHelper(ctx, col, query.QueryPlan{
+			OrderBy:     []query.OrderBySpec{{Field: "_doc"}},
+			PostProject: []query.NamedExpr{{Name: "id", Expr: query.Field("_id")}},
+		}, query.QueryOptions{})
+		if err != nil {
+			t.Fatalf("Field-form _doc sort failed: %v", err)
+		}
+		if len(resField.Rows) != 2 || string(resField.Rows[0].ID) != "b" || string(resField.Rows[1].ID) != "a" {
+			t.Fatalf("Field-form _doc sort got %+v, want [b, a]", resField.Rows)
 		}
 	})
 }

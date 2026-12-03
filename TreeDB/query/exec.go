@@ -72,6 +72,7 @@ func (cp *CompiledPlan) execColumnSidecar(ctx context.Context, stats *ExecutionS
 	res, err := cp.col.RunColumnAnalyticalQuery(ctx, *cp.columnReq)
 	if err != nil {
 		if errors.Is(err, collections.ErrColumnQueryPlanUnsupported) {
+			stats.Route = RouteParallelProjectedScan
 			return cp.execParallelProjectedScan(ctx, stats)
 		}
 		return nil, err
@@ -1016,8 +1017,8 @@ func (cp *CompiledPlan) execLateMaterializedTopN(ctx context.Context, stats *Exe
 	winnerIDs := make([][]byte, len(winners))
 	var outMem int64
 	for i, w := range winners {
-		winnerIDs[i] = w.id
-		outMem += int64(len(w.id)) + 24
+		winnerIDs[i] = bytes.Clone(w.id)
+		outMem += int64(len(winnerIDs[i])) + 24
 	}
 	winners = nil
 	if maxMem > 0 && outMem > maxMem {
@@ -1389,6 +1390,9 @@ func (cp *CompiledPlan) execParallelProjectedScan(ctx context.Context, stats *Ex
 		var localScanned int64
 
 		appendRow := func(recID, recDoc []byte) error {
+			if canEarlyStop && emitCount.Add(1) > earlyStopTarget {
+				return errUnnestEarlyStop
+			}
 			for _, pp := range cp.preProject {
 				v, err := pp.expr.Eval(scratch.Tuple, RowMeta{ID: recID, Document: recDoc}, &scratch.RowArena, cp.opts.NullSemantics)
 				if err != nil {
@@ -1415,9 +1419,6 @@ func (cp *CompiledPlan) execParallelProjectedScan(ctx context.Context, stats *Ex
 				tuple: tup,
 				doc:   docCopy,
 			})
-			if canEarlyStop {
-				emitCount.Add(1)
-			}
 			return nil
 		}
 
@@ -1498,6 +1499,9 @@ func (cp *CompiledPlan) execParallelProjectedScan(ctx context.Context, stats *Ex
 				}
 			} else {
 				if err := appendRow(rec.ID, rec.Document); err != nil {
+					if errors.Is(err, errUnnestEarlyStop) {
+						break
+					}
 					return err
 				}
 			}

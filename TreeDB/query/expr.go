@@ -245,6 +245,10 @@ func CompileExpr(e *Expr, resolveSlot func(path string) int, params []Value) (*C
 		if e.Path == "" {
 			return nil, fmt.Errorf("%w: empty field path", ErrUnsupportedPlan)
 		}
+		idx := resolveSlot(e.Path)
+		if idx >= 0 {
+			return &CompiledExpr{kind: ExprFieldRef, slotIdx: idx}, nil
+		}
 		if e.Path == "_id" {
 			return &CompiledExpr{kind: ExprFieldRef, slotIdx: specialSlotID}, nil
 		}
@@ -254,7 +258,6 @@ func CompileExpr(e *Expr, resolveSlot func(path string) int, params []Value) (*C
 		if e.Path == "_doc" {
 			return &CompiledExpr{kind: ExprFieldRef, slotIdx: specialSlotDoc}, nil
 		}
-		idx := resolveSlot(e.Path)
 		if idx < 0 {
 			for i := len(e.Path) - 1; i > 0; i-- {
 				if e.Path[i] == '.' {

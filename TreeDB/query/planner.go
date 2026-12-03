@@ -239,7 +239,9 @@ func Compile(col *collections.Collection, resolver CollectionResolver, plan Quer
 		for _, o := range plan.OrderBy {
 			if o.Expr != nil {
 				discoverFields(o.Expr)
-			} else if o.Field != "" && o.Field != "_id" && o.Field != "_score" && o.Field != "_doc" {
+			} else if o.Field == "_doc" {
+				cp.needsFullDoc = true
+			} else if o.Field != "" && o.Field != "_id" && o.Field != "_score" {
 				addRowSlot(o.Field)
 			}
 		}
@@ -675,6 +677,10 @@ func flipComparisonOp(op BinaryOp) BinaryOp {
 	}
 }
 
+func isMetadataField(path string) bool {
+	return path == "_id" || path == "_score" || path == "_doc"
+}
+
 func extractConjunctiveConstraints(e *Expr, params []Value) (constraints []fieldConstraint, hasResidual bool) {
 	if e == nil {
 		return nil, false
@@ -688,12 +694,12 @@ func extractConjunctiveConstraints(e *Expr, params []Value) (constraints []field
 		}
 		switch e.BinOp {
 		case OpEq, OpLt, OpLte, OpGt, OpGte:
-			if e.Left != nil && e.Left.Kind == ExprFieldRef {
+			if e.Left != nil && e.Left.Kind == ExprFieldRef && !isMetadataField(e.Left.Path) {
 				if v, ok := resolveLiteralOrParam(e.Right, params); ok && !v.IsNullOrMissing() {
 					return []fieldConstraint{{field: e.Left.Path, op: e.BinOp, val: v}}, false
 				}
 			}
-			if e.Right != nil && e.Right.Kind == ExprFieldRef {
+			if e.Right != nil && e.Right.Kind == ExprFieldRef && !isMetadataField(e.Right.Path) {
 				if v, ok := resolveLiteralOrParam(e.Left, params); ok && !v.IsNullOrMissing() {
 					return []fieldConstraint{{field: e.Right.Path, op: flipComparisonOp(e.BinOp), val: v}}, false
 				}
@@ -702,7 +708,7 @@ func extractConjunctiveConstraints(e *Expr, params []Value) (constraints []field
 		return nil, true
 
 	case ExprInList:
-		if !e.Negated && e.Child != nil && e.Child.Kind == ExprFieldRef && len(e.List) > 0 {
+		if !e.Negated && e.Child != nil && e.Child.Kind == ExprFieldRef && !isMetadataField(e.Child.Path) && len(e.List) > 0 {
 			allNonNull := true
 			for _, v := range e.List {
 				if v.IsNullOrMissing() {
@@ -1566,6 +1572,9 @@ func (cp *CompiledPlan) tryPlanLateMaterializedTopN() bool {
 	var scanFields []string
 	scanSlots := make(map[string]int, len(orderExprs)+4)
 	resolveScanSlot := func(path string) int {
+		if isMetadataField(path) {
+			return -100
+		}
 		if idx, ok := scanSlots[path]; ok {
 			return idx
 		}

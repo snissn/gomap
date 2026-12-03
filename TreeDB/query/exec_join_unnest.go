@@ -350,6 +350,12 @@ func (cp *CompiledPlan) applyLookup(
 	}
 	foreignMap := make(map[uint64][]foreignMatch, len(uniqueKeys))
 	var memUsed int64
+	for i := range rows {
+		memUsed += int64(len(rows[i].id)) + int64(len(rows[i].doc)) + int64(len(rows[i].tuple))*valueElemSize
+		for _, tv := range rows[i].tuple {
+			memUsed += ValueApproxBytes(tv)
+		}
+	}
 
 	addForeignMatch := func(k, obj Value) error {
 		memUsed += ValueApproxBytes(k) + ValueApproxBytes(obj) + 32
@@ -682,12 +688,6 @@ func (cp *CompiledPlan) applyLookup(
 	out := make([]stagedRow, 0, len(rows))
 	var matchScratch []Value
 	outMem := memUsed
-	for i := range rows {
-		outMem += int64(len(rows[i].id)) + int64(len(rows[i].doc)) + int64(len(rows[i].tuple))*valueElemSize
-		for _, tv := range rows[i].tuple {
-			outMem += ValueApproxBytes(tv)
-		}
-	}
 	for i := range rows {
 		if i&1023 == 0 {
 			if err := ctx.Err(); err != nil {
