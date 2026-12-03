@@ -2,6 +2,7 @@ package mongogateway
 
 import (
 	"context"
+	"fmt"
 	"math"
 
 	"github.com/snissn/gomap/TreeDB/collections"
@@ -159,7 +160,7 @@ func coveringBoundsSafeForIndex(idx collections.IndexDefinition, lower, upper co
 	return lc != 0 && lc == coveringScalarTypeClass(upper.Value)
 }
 
-func tryCoveringCount(ctx context.Context, col *collections.Collection, predicates []findPredicate, orBranches [][]findPredicate, norBranches [][]findPredicate, skip, limit int) (int64, bool, error) {
+func tryCoveringCount(ctx context.Context, col *collections.Collection, predicates []findPredicate, orBranches [][]findPredicate, norBranches [][]findPredicate, skip, limit, maxScan int) (int64, bool, error) {
 	if col == nil || len(orBranches) > 0 || len(norBranches) > 0 || len(predicates) == 0 {
 		return 0, false, nil
 	}
@@ -189,6 +190,12 @@ func tryCoveringCount(ctx context.Context, col *collections.Collection, predicat
 	})
 	if err != nil {
 		return 0, false, nil
+	}
+	if maxScan > 0 && res.Diagnostics.IndexEntriesScanned > int64(maxScan) {
+		if limit > 0 {
+			return 0, false, nil
+		}
+		return 0, false, fmt.Errorf("Mongo gateway count requires a bounded scan and exceeded %d documents", maxScan)
 	}
 	n := res.Count
 	if skip > 0 {
@@ -239,7 +246,7 @@ func coveringIndexValueToBSON(v collections.CoveringIndexValue) (any, bool) {
 	}
 }
 
-func tryCoveringDistinct(ctx context.Context, col *collections.Collection, field string, predicates []findPredicate, orBranches [][]findPredicate, norBranches [][]findPredicate) (bson.A, bool, error) {
+func tryCoveringDistinct(ctx context.Context, col *collections.Collection, field string, predicates []findPredicate, orBranches [][]findPredicate, norBranches [][]findPredicate, maxScan int) (bson.A, bool, error) {
 	if col == nil || len(orBranches) > 0 || len(norBranches) > 0 || field == "" || field == "_id" {
 		return nil, false, nil
 	}
@@ -272,6 +279,9 @@ func tryCoveringDistinct(ctx context.Context, col *collections.Collection, field
 	})
 	if err != nil {
 		return nil, false, nil
+	}
+	if maxScan > 0 && (res.Diagnostics.IndexEntriesScanned > int64(maxScan) || len(res.DistinctValues) > maxScan) {
+		return nil, false, fmt.Errorf("Mongo gateway distinct requires a bounded scan and exceeded %d documents", maxScan)
 	}
 	out := make(bson.A, 0, len(res.DistinctValues))
 	for _, dv := range res.DistinctValues {

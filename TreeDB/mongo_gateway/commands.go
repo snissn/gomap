@@ -8093,7 +8093,11 @@ func parseMongoMutation(update wire.Document) (mongoMutation, error) {
 				}
 				mutation.pop = append(mutation.pop, spec)
 			case "$pull":
-				mutation.pull = append(mutation.pull, mongoMutationArrayField{name: name, values: []bson.RawValue{value}})
+				val, err := parseMongoPullSpec(name, value)
+				if err != nil {
+					return err
+				}
+				mutation.pull = append(mutation.pull, mongoMutationArrayField{name: name, values: []bson.RawValue{val}})
 			case "$pullAll":
 				vals, err := parseMongoPullAllSpec(name, value)
 				if err != nil {

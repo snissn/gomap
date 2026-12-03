@@ -3,6 +3,7 @@ package mongogateway
 import (
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -64,6 +65,13 @@ func parseMongoPopSpec(name string, value bson.RawValue) (mongoMutationPopField,
 		return mongoMutationPopField{}, fmt.Errorf("Mongo gateway $pop field %q must be -1 or 1", name)
 	}
 	return mongoMutationPopField{name: name, first: v == -1}, nil
+}
+
+func parseMongoPullSpec(name string, value bson.RawValue) (bson.RawValue, error) {
+	if value.Type == bson.TypeEmbeddedDocument {
+		return bson.RawValue{}, fmt.Errorf("Mongo gateway $pull field %q does not support document/predicate condition operands", name)
+	}
+	return value, nil
 }
 
 func parseMongoPullAllSpec(name string, value bson.RawValue) ([]bson.RawValue, error) {
@@ -140,6 +148,20 @@ func marshalSingleBSONValue(v any) (bson.RawValue, error) {
 	return bson.Raw(raw).Lookup("v"), nil
 }
 
+func checkedMulInt64(a, b int64) (int64, bool) {
+	if a == 0 || b == 0 {
+		return 0, true
+	}
+	if (a == math.MinInt64 && b == -1) || (b == math.MinInt64 && a == -1) {
+		return 0, false
+	}
+	p := a * b
+	if p/a != b {
+		return 0, false
+	}
+	return p, true
+}
+
 func mongoMutationMulPath(doc bson.D, parts []string, operand bson.RawValue) (bson.D, bool, error) {
 	existing, exists, err := mongoMutationGetPath(doc, parts)
 	if err != nil {
@@ -173,7 +195,11 @@ func mongoMutationMulPath(doc bson.D, parts []string, operand bson.RawValue) (bs
 			}
 		case bson.TypeInt64:
 			op, _ := operand.Int64OK()
-			product = int64(cur) * op
+			p, ok := checkedMulInt64(int64(cur), op)
+			if !ok {
+				return nil, false, fmt.Errorf("Mongo gateway $mul integer overflow on field %q", strings.Join(parts, "."))
+			}
+			product = p
 		case bson.TypeDouble:
 			op, _ := operand.DoubleOK()
 			product = float64(cur) * op
@@ -184,10 +210,18 @@ func mongoMutationMulPath(doc bson.D, parts []string, operand bson.RawValue) (bs
 		switch operand.Type {
 		case bson.TypeInt32:
 			op, _ := operand.Int32OK()
-			product = cur * int64(op)
+			p, ok := checkedMulInt64(cur, int64(op))
+			if !ok {
+				return nil, false, fmt.Errorf("Mongo gateway $mul integer overflow on field %q", strings.Join(parts, "."))
+			}
+			product = p
 		case bson.TypeInt64:
 			op, _ := operand.Int64OK()
-			product = cur * op
+			p, ok := checkedMulInt64(cur, op)
+			if !ok {
+				return nil, false, fmt.Errorf("Mongo gateway $mul integer overflow on field %q", strings.Join(parts, "."))
+			}
+			product = p
 		case bson.TypeDouble:
 			op, _ := operand.DoubleOK()
 			product = float64(cur) * op
@@ -233,11 +267,15 @@ func mongoMutationRenamePath(doc bson.D, from, to string) (bson.D, bool, error) 
 	if !exists {
 		return doc, false, nil
 	}
-	doc, _, err = mongoMutationUnsetPath(doc, fromParts)
+	doc, removed, err := mongoMutationUnsetPath(doc, fromParts)
 	if err != nil {
 		return nil, false, err
 	}
-	return mongoMutationSetPath(doc, strings.Split(to, "."), val)
+	doc, setChanged, err := mongoMutationSetPath(doc, strings.Split(to, "."), val)
+	if err != nil {
+		return nil, false, err
+	}
+	return doc, removed || setChanged, nil
 }
 
 func mongoMutationPopPath(doc bson.D, field mongoMutationPopField) (bson.D, bool, error) {

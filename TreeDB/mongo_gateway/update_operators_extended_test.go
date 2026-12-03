@@ -1,6 +1,7 @@
 package mongogateway
 
 import (
+	"math"
 	"testing"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -121,4 +122,82 @@ func TestExtendedUpdateOperators(t *testing.T) {
 	if len(queueVals) != 2 || queueVals[0].Int32() != 2 || queueVals[1].Int32() != 3 {
 		t.Fatalf("expected queue=[2,3], got %v", queueVals)
 	}
+}
+
+func TestExtendedUpdateOperatorsEdgeCases(t *testing.T) {
+	server := newMongoCompatibilityMatrixServer(t)
+
+	assertOK(t, serveCommand(t, server, 1, bson.D{
+		{Key: "insert", Value: "edge"},
+		{Key: "documents", Value: bson.A{
+			bson.D{{Key: "_id", Value: "r1"}, {Key: "a", Value: int32(1)}, {Key: "b", Value: int32(1)}},
+			bson.D{{Key: "_id", Value: "m1"}, {Key: "big", Value: int64(math.MaxInt64)}, {Key: "small", Value: int32(2)}},
+			bson.D{{Key: "_id", Value: "p1"}, {Key: "nums", Value: bson.A{int32(1), int32(2), int32(3)}}},
+		}},
+		{Key: "$db", Value: "edgedb"},
+	}))
+
+	// 1. $rename onto an equal destination value must still remove source and report nModified=1.
+	renResp := serveCommand(t, server, 2, bson.D{
+		{Key: "update", Value: "edge"},
+		{Key: "updates", Value: bson.A{bson.D{
+			{Key: "q", Value: bson.D{{Key: "_id", Value: "r1"}}},
+			{Key: "u", Value: bson.D{{Key: "$rename", Value: bson.D{{Key: "a", Value: "b"}}}}},
+		}}},
+		{Key: "$db", Value: "edgedb"},
+	})
+	assertOK(t, renResp)
+	if nMod, _ := renResp.Lookup("nModified").Int32OK(); nMod != 1 {
+		t.Fatalf("$rename onto equal value nModified=%d want 1", nMod)
+	}
+	foundR1 := cursorFirstBatch(t, serveCommand(t, server, 3, bson.D{
+		{Key: "find", Value: "edge"},
+		{Key: "filter", Value: bson.D{{Key: "_id", Value: "r1"}}},
+		{Key: "$db", Value: "edgedb"},
+	}))[0]
+	if !foundR1.Lookup("a").IsZero() {
+		t.Fatalf("expected source field a removed by $rename onto equal b")
+	}
+	if bVal, _ := foundR1.Lookup("b").Int32OK(); bVal != 1 {
+		t.Fatalf("expected destination field b=1, got %d", bVal)
+	}
+
+	// 2. $mul integer overflow must fail without mutating the document.
+	for i, mulDoc := range []bson.D{
+		{{Key: "big", Value: int64(2)}},
+		{{Key: "big", Value: int32(2)}},
+		{{Key: "small", Value: int64(math.MaxInt64)}},
+	} {
+		ovfResp := serveCommand(t, server, int32(10+i), bson.D{
+			{Key: "update", Value: "edge"},
+			{Key: "updates", Value: bson.A{bson.D{
+				{Key: "q", Value: bson.D{{Key: "_id", Value: "m1"}}},
+				{Key: "u", Value: bson.D{{Key: "$mul", Value: mulDoc}}},
+			}}},
+			{Key: "$db", Value: "edgedb"},
+		})
+		assertIndexedWriteError(t, ovfResp, 0)
+	}
+	foundM1 := cursorFirstBatch(t, serveCommand(t, server, 20, bson.D{
+		{Key: "find", Value: "edge"},
+		{Key: "filter", Value: bson.D{{Key: "_id", Value: "m1"}}},
+		{Key: "$db", Value: "edgedb"},
+	}))[0]
+	if v, _ := foundM1.Lookup("big").Int64OK(); v != math.MaxInt64 {
+		t.Fatalf("overflow $mul mutated big to %d", v)
+	}
+	if v, _ := foundM1.Lookup("small").Int32OK(); v != 2 {
+		t.Fatalf("overflow $mul mutated small to %d", v)
+	}
+
+	// 3. $pull with predicate/document operand must reject explicitly instead of silently no-oping.
+	pullPred := serveCommand(t, server, 30, bson.D{
+		{Key: "update", Value: "edge"},
+		{Key: "updates", Value: bson.A{bson.D{
+			{Key: "q", Value: bson.D{{Key: "_id", Value: "p1"}}},
+			{Key: "u", Value: bson.D{{Key: "$pull", Value: bson.D{{Key: "nums", Value: bson.D{{Key: "$gte", Value: int32(2)}}}}}}},
+		}}},
+		{Key: "$db", Value: "edgedb"},
+	})
+	assertCommandError(t, pullPred, "BadValue")
 }

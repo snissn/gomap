@@ -53,7 +53,7 @@ func (s *Server) countResponse(ctx context.Context, command wire.Document) (wire
 	if err != nil {
 		return commandError(commandCodeBadValue, "BadValue", err.Error())
 	}
-	if n, handled, err := tryCoveringCount(ctx, col, predicates, orBranches, norBranches, int(skip), int(limit)); err != nil {
+	if n, handled, err := tryCoveringCount(ctx, col, predicates, orBranches, norBranches, int(skip), int(limit), s.maxFindScanDocuments()); err != nil {
 		return commandError(commandCodeBadValue, "BadValue", err.Error())
 	} else if handled {
 		return marshalDocument(bson.D{{Key: "n", Value: n}, {Key: "ok", Value: 1.0}})
@@ -100,7 +100,7 @@ func (s *Server) distinctResponse(ctx context.Context, command wire.Document) (w
 	if err != nil {
 		return commandError(commandCodeBadValue, "BadValue", err.Error())
 	}
-	if values, handled, err := tryCoveringDistinct(ctx, col, field, predicates, orBranches, norBranches); err != nil {
+	if values, handled, err := tryCoveringDistinct(ctx, col, field, predicates, orBranches, norBranches, s.maxFindScanDocuments()); err != nil {
 		return commandError(commandCodeBadValue, "BadValue", err.Error())
 	} else if handled {
 		return marshalDocument(bson.D{{Key: "values", Value: values}, {Key: "ok", Value: 1.0}})
@@ -293,7 +293,9 @@ func (s *Server) aggregateResponse(ctx context.Context, command wire.Document, c
 	plan = finalizeFindPlan(plan)
 	stages = stages[consumed:]
 	if len(stages) == 1 && (stages[0].name == "$count" || stages[0].name == "$group") && plan.sort.field == "" && len(plan.sort.terms) == 0 {
-		if n, handled, err := tryCoveringCount(ctx, col, plan.predicates, plan.orBranches, plan.norBranches, int(plan.skip), int(plan.limit)); err == nil && handled {
+		if n, handled, err := tryCoveringCount(ctx, col, plan.predicates, plan.orBranches, plan.norBranches, int(plan.skip), int(plan.limit), s.maxFindScanDocuments()); err != nil {
+			return commandError(commandCodeBadValue, "BadValue", err.Error())
+		} else if handled {
 			var countDocs []wire.Document
 			if n > 0 {
 				var row bson.D
