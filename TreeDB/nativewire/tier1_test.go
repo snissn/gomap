@@ -295,7 +295,7 @@ func TestNativeRetryWriteCacheOversizedReplyPreventsReexecution(t *testing.T) {
 	// Give the concurrent waiter a moment to attach to the in-flight entry.
 	time.Sleep(10 * time.Millisecond)
 
-	cache.Complete(res, oversized, true, nil)
+	cache.Complete(res, oversized, iwire.AckSynced, nil)
 	wg.Wait()
 	if wErr := <-waiterDone; codeOf(wErr) != iwire.ErrIdempotencyConflict {
 		t.Fatalf("concurrent waiter err=%v (code=%d), want ErrIdempotencyConflict", wErr, codeOf(wErr))
@@ -406,7 +406,7 @@ func TestNativeRetryWriteCacheEnforcesPerSessionBudget(t *testing.T) {
 		if err != nil || outcome != retryOutcomeExecute || res == nil {
 			t.Fatalf("stmt %d Reserve=(%v, %v, %v), want execute", stmt, outcome, res, err)
 		}
-		cache.Complete(res, chunk, true, nil)
+		cache.Complete(res, chunk, iwire.AckSynced, nil)
 	}
 	// Third distinct stmt in same session/txn must be rejected before execution.
 	key3 := RetryWriteKey{SessionUUID: sid, TxnNumber: 1, StmtID: 2}
@@ -423,7 +423,7 @@ func TestNativeRetryWriteCacheEnforcesPerSessionBudget(t *testing.T) {
 		if err != nil {
 			t.Fatalf("sid2 stmt %d Reserve: %v", stmt, err)
 		}
-		cache.Complete(res, []byte("ok"), true, nil)
+		cache.Complete(res, []byte("ok"), iwire.AckSynced, nil)
 	}
 	if _, _, _, _, err := cache.Reserve(RetryWriteKey{SessionUUID: sid2, TxnNumber: 1, StmtID: retryCacheMaxStmtsPerSession}, iwire.CommandMutateDocuments, 0, nil); codeOf(err) != iwire.ErrResourceExhausted {
 		t.Fatalf("sid2 over stmt limit err=%v, want ErrResourceExhausted", err)
@@ -447,7 +447,7 @@ func TestNativeRetryWriteCachePartialFailureAndStaleInFlightIsolation(t *testing
 		t.Fatalf("k2 Reserve=(%v, %v, %v)", o2, res2, err2)
 	}
 	// Complete k1 while k2 is still in flight.
-	cache.Complete(res1, []byte("r1"), true, nil)
+	cache.Complete(res1, []byte("r1"), iwire.AckSynced, nil)
 
 	// A duplicate k2 request must wait on res2 (NOT get retryOutcomeExecute).
 	dupDone := make(chan []byte, 1)
@@ -460,7 +460,7 @@ func TestNativeRetryWriteCachePartialFailureAndStaleInFlightIsolation(t *testing
 		dupDone <- out
 	}()
 	time.Sleep(10 * time.Millisecond)
-	cache.Complete(res2, []byte("r2"), true, nil)
+	cache.Complete(res2, []byte("r2"), iwire.AckSynced, nil)
 	if got := <-dupDone; string(got) != "r2" {
 		t.Fatalf("duplicate k2 got %q, want %q (stale k1 completion erased k2 in-flight)", string(got), "r2")
 	}
@@ -532,7 +532,7 @@ func TestNativeRetryWriteCachePinsInFlightSessionsDuringEviction(t *testing.T) {
 		if err != nil || o != retryOutcomeExecute || r == nil {
 			t.Fatalf("completed session %d Reserve=(%v, %v, %v)", i, o, r, err)
 		}
-		cache.Complete(r, []byte("ok"), true, nil)
+		cache.Complete(r, []byte("ok"), iwire.AckSynced, nil)
 	}
 
 	// Pinned in-flight session 0 must still be present so a duplicate waits on res0.
@@ -546,7 +546,7 @@ func TestNativeRetryWriteCachePinsInFlightSessionsDuringEviction(t *testing.T) {
 		dupDone <- out
 	}()
 	time.Sleep(10 * time.Millisecond)
-	cache.Complete(res0, []byte("pinned-reply"), true, nil)
+	cache.Complete(res0, []byte("pinned-reply"), iwire.AckSynced, nil)
 	if got := <-dupDone; string(got) != "pinned-reply" {
 		t.Fatalf("pinned in-flight duplicate got %q, want %q", string(got), "pinned-reply")
 	}
@@ -568,6 +568,24 @@ func TestNativeRetryWriteCachePinsInFlightSessionsDuringEviction(t *testing.T) {
 		t.Fatalf("over-capacity all-in-flight Reserve err=%v, want ErrResourceExhausted", err)
 	}
 	for _, r := range reservations {
-		fullCache.Complete(r, []byte("ok"), true, nil)
+		fullCache.Complete(r, []byte("ok"), iwire.AckSynced, nil)
+	}
+
+	// EndSessions must remove ended session entries from sh.order so repeated
+	// write/end cycles do not grow sh.order without bound.
+	var leakCache nativeRetryWriteCache
+	for i := 0; i < 512; i++ {
+		u := sameShardUUID(i)
+		k := RetryWriteKey{SessionUUID: u, TxnNumber: 1, StmtID: 0}
+		_, _, _, r, err := leakCache.Reserve(k, iwire.CommandMutateDocuments, 0, nil)
+		if err != nil {
+			t.Fatalf("leakCache cycle %d Reserve: %v", i, err)
+		}
+		leakCache.Complete(r, []byte("ok"), iwire.AckVisible, nil)
+		leakCache.EndSessions([][16]byte{u})
+	}
+	sh := leakCache.shardFor(sameShardUUID(0))
+	if len(sh.order) != 0 || len(sh.sessions) != 0 {
+		t.Fatalf("EndSessions leaked order/sessions: order=%d sessions=%d", len(sh.order), len(sh.sessions))
 	}
 }

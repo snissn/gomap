@@ -991,4 +991,25 @@ func TestCollidedFilteredUpsertDuplicatePathsAndInt64DoublePrecision(t *testing.
 			t.Fatalf("%s CountDocuments(a == null)=%+v err=%v, want count=1", name, nullCnt, err)
 		}
 	}
+
+	// 6. Template-v1 $min/$max must preserve exact int64 vs float64 precision above 2^53.
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name:    "tpl_prec",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatTemplateV1},
+	}); err != nil {
+		t.Fatalf("CreateCollection tpl_prec: %v", err)
+	}
+	tpc, err := mgr.OpenCollection("tpl_prec")
+	if err != nil {
+		t.Fatalf("OpenCollection tpl_prec: %v", err)
+	}
+	if _, err := tpc.Insert([]byte("t1"), encodeTestDocForFormat(t, DocumentFormatTemplateV1, `{"_id":"t1","a":9007199254740993}`)); err != nil {
+		t.Fatalf("insert t1: %v", err)
+	}
+	minRes, err := tpc.MutateDocument([]byte("t1"), DocumentMutation{
+		Ops: []FieldMutation{{Op: FieldOpMin, Path: "a", Value: FieldFloat64(9007199254740992)}},
+	}, MutateOptions{})
+	if err != nil || minRes.ModifiedCount != 1 {
+		t.Fatalf("template-v1 $min(2^53) on 2^53+1: res=%+v err=%v, want modified=1", minRes, err)
+	}
 }

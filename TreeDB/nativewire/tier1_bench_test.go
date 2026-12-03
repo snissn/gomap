@@ -47,7 +47,7 @@ func BenchmarkNativeRetryWriteCacheReplayZeroAllocs(b *testing.B) {
 		b.Fatalf("Reserve: %v", err)
 	}
 	reply := []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
-	cache.Complete(res, reply, false, nil)
+	cache.Complete(res, reply, iwire.AckVisible, nil)
 
 	scratch := make([]byte, 0, 64)
 	b.ReportAllocs()

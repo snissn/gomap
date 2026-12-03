@@ -890,25 +890,23 @@ func (s *Server) handleRequest(ctx context.Context, w io.Writer, state *connStat
 		retryKey, hasRetryKey, err = retryWriteKeySectionFromSections(cmd.Known)
 		if err == nil && hasRetryKey {
 			var (
-				outcome retryReserveOutcome
-				cached  []byte
-				wasSync bool
-				resErr  error
+				outcome     retryReserveOutcome
+				cached      []byte
+				achievedAck iwire.AckPolicy
+				resErr      error
 			)
-			outcome, cached, wasSync, retryRes, resErr = s.retryCache.Reserve(retryKey, cmd.Header.ID, cmd.Header.Flags, state.responseScratch())
+			outcome, cached, achievedAck, retryRes, resErr = s.retryCache.Reserve(retryKey, cmd.Header.ID, cmd.Header.Flags, state.responseScratch())
 			if resErr != nil {
 				err = resErr
 			} else if outcome == retryOutcomeReplay {
-				ack, ackErr := s.requestedAckPolicy(cmd.Known)
+				ack, ackErr := s.admitMutationAckPolicy(cmd.Known)
 				if ackErr != nil {
 					err = ackErr
-				} else if ack == iwire.AckRaftCommitted {
-					err = protocolError(iwire.ErrDurabilityUnavailable, "raft_committed ack requires replicated cluster")
-				} else if ack == iwire.AckSynced && !wasSync {
-					if _, syncErr := s.satisfyMutationAckPolicy(cmd.Known, nil); syncErr != nil {
-						err = syncErr
+				} else if ack > achievedAck {
+					if _, barrierErr := s.satisfyMutationAckPolicy(cmd.Known, nil); barrierErr != nil {
+						err = barrierErr
 					} else {
-						s.retryCache.MarkSynced(retryKey)
+						s.retryCache.MarkAckLevel(retryKey, ack)
 					}
 				}
 				if err == nil {
@@ -1051,7 +1049,7 @@ func (s *Server) handleRequest(ctx context.Context, w io.Writer, state *connStat
 	s.counters.addDispatchNanos(uint64(dispatchDone.Sub(start).Nanoseconds()))
 	if err != nil {
 		if retryRes != nil {
-			s.retryCache.Complete(retryRes, nil, false, err)
+			s.retryCache.Complete(retryRes, nil, 0, err)
 		}
 		requestErr = err
 		s.counters.incRequestsFailed()
@@ -1064,7 +1062,7 @@ func (s *Server) handleRequest(ctx context.Context, w io.Writer, state *connStat
 			responseBody, err = iwire.AppendSection(responseBody, section)
 			if err != nil {
 				if retryRes != nil {
-					s.retryCache.Complete(retryRes, nil, false, err)
+					s.retryCache.Complete(retryRes, nil, 0, err)
 				}
 				return err
 			}
@@ -1072,7 +1070,7 @@ func (s *Server) handleRequest(ctx context.Context, w io.Writer, state *connStat
 	}
 	if retryRes != nil {
 		ack, _ := s.requestedAckPolicy(cmd.Known)
-		s.retryCache.Complete(retryRes, responseBody, ack == iwire.AckSynced, nil)
+		s.retryCache.Complete(retryRes, responseBody, ack, nil)
 	}
 	s.counters.incRequestsCompleted()
 	requestErr = s.writeSimpleFrameBuffered(w, state, iwire.Header{Type: iwire.FrameResponse, StreamID: header.StreamID, RequestID: header.RequestID}, responseBody)

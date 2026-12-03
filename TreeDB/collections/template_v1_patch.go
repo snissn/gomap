@@ -1004,6 +1004,21 @@ func compareTemplateV1SlotWithPatchValue(existing []byte, target TemplateV1Patch
 			}
 			return 0, nil
 		}
+		if eIsInt {
+			return compareFieldInt64Float64(ei, tf), nil
+		}
+		if tIsInt {
+			return -compareFieldInt64Float64(ti, ef), nil
+		}
+		if math.IsNaN(ef) {
+			if math.IsNaN(tf) {
+				return 0, nil
+			}
+			return -1, nil
+		}
+		if math.IsNaN(tf) {
+			return 1, nil
+		}
 		if ef < tf {
 			return -1, nil
 		}
