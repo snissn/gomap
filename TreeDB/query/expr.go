@@ -1163,7 +1163,7 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 			return NullValue(), nil
 		}
 		jsonBytes := src.Bytes
-		if src.Kind == KindBytes && ce.args[0].kind == ExprFieldRef && ce.args[0].slotIdx == specialSlotDoc {
+		if src.Kind == KindBytes && len(meta.Document) > 0 && bytes.Equal(src.Bytes, meta.Document) {
 			switch meta.DocFormat {
 			case collections.DocumentFormatBSON:
 				rootVal, err := bsonCoreValueToQueryValue(bsoncore.Value{

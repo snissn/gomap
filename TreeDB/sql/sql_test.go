@@ -2778,3 +2778,77 @@ func TestSQLReviewFixesRound23(t *testing.T) {
 		})
 	}
 }
+
+func TestSQLReviewFixesRound24(t *testing.T) {
+	t.Run("GroupedPrefixInJSONOperatorTarget", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "t"}); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		db := tdbsql.OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+
+		if _, err := db.Exec(`INSERT INTO t (_id, doc) VALUES ('1', '{"o":{"nested":{"v":5}}}'), ('2', '{"o":{"nested":{"v":6}}}')`); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+
+		rows, err := db.Query(`SELECT o.nested.v, o.nested->'v', COUNT(*) FROM t GROUP BY o HAVING o.nested->'v' >= 5 ORDER BY o.nested.v ASC`)
+		if err != nil {
+			t.Fatalf("query: %v", err)
+		}
+		defer func() { _ = rows.Close() }()
+
+		type row struct{ a, b, cnt int64 }
+		var got []row
+		for rows.Next() {
+			var r row
+			if err := rows.Scan(&r.a, &r.b, &r.cnt); err != nil {
+				t.Fatalf("scan: %v", err)
+			}
+			got = append(got, r)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("rows err: %v", err)
+		}
+		want := []row{{5, 5, 1}, {6, 6, 1}}
+		if len(got) != 2 || got[0] != want[0] || got[1] != want[1] {
+			t.Fatalf("got %+v, want %+v", got, want)
+		}
+	})
+
+	t.Run("CoalesceDocInJSONExtractAcrossFormats", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			fmt  collections.DocumentFormat
+		}{
+			{"json", collections.DocumentFormatJSON},
+			{"template_v1", collections.DocumentFormatTemplateV1},
+			{"bson", collections.DocumentFormatBSON},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				mgr, cleanup := openTestManager(t)
+				defer cleanup()
+				if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+					Name:    "t",
+					Options: collections.CollectionOptions{DocumentFormat: tc.fmt},
+				}); err != nil {
+					t.Fatalf("create: %v", err)
+				}
+				db := tdbsql.OpenDB(mgr)
+				defer func() { _ = db.Close() }()
+
+				if _, err := db.Exec(`INSERT INTO t (_id, doc) VALUES ('1', '{"o":{"nested":{"v":5}}}')`); err != nil {
+					t.Fatalf("insert: %v", err)
+				}
+				var v int64
+				if err := db.QueryRow(`SELECT JSON_EXTRACT(COALESCE(_doc, _doc), '$.o.nested.v') FROM t`).Scan(&v); err != nil {
+					t.Fatalf("query (%s): %v", tc.name, err)
+				}
+				if v != 5 {
+					t.Fatalf("%s: got %d, want 5", tc.name, v)
+				}
+			})
+		}
+	})
+}
