@@ -1,12 +1,15 @@
 package valuelog
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"github.com/snissn/gomap/TreeDB/internal/rootpublication"
 )
 
 type remoteSegmentSource struct {
@@ -44,6 +47,18 @@ func (f *File) RemoteSize() int64 {
 		return 0
 	}
 	return f.remote.size
+}
+
+// DisplayName returns the segment's OS filename when locally backed, or its
+// configured diagnostic path for remote segments.
+func (f *File) DisplayName() string {
+	if f == nil {
+		return ""
+	}
+	if f.File != nil {
+		return f.File.Name()
+	}
+	return f.Path
 }
 
 func (f *File) readerAt() io.ReaderAt {
@@ -135,6 +150,8 @@ func (m *Manager) RegisterRemoteReadOnlySegment(fileID uint32, path string, size
 	if existing, ok := m.files[fileID]; ok && existing != nil && !existing.IsZombie.Load() && !existing.closed.Load() {
 		return fmt.Errorf("valuelog: segment %d already registered", fileID)
 	}
+	var remoteObjID [16]byte
+	binary.LittleEndian.PutUint32(remoteObjID[:4], fileID)
 	vf := &File{
 		ID:                           fileID,
 		Path:                         path,
@@ -149,6 +166,11 @@ func (m *Manager) RegisterRemoteReadOnlySegment(fileID uint32, path string, size
 		groupedFrameCacheMaxRaw:      m.groupedFrameCacheMaxRaw,
 		groupedFrameCacheMaxBytes:    m.groupedFrameCacheMaxBytes,
 		groupedFrameCacheBudget:      m.groupedFrameCacheBudget,
+		stableIdentity: rootpublication.StableIdentity{
+			Platform:   "remote",
+			ObjectID:   remoteObjID,
+			Generation: uint64(fileID),
+		},
 		remote: &remoteSegmentSource{
 			reader: r,
 			closer: c,
