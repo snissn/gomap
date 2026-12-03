@@ -264,6 +264,43 @@ def run(args):
         assert rows("FETCH NEXT FROM stable_rows") == [(b"2", b"5")]
         assert db.scalar("SELECT bucket FROM foreign_t WHERE id=2") == b"707"
         q("ROLLBACK")
+        # Unfetched cursors must keep their declaration-time cut too.
+        for predicate in ("id=2", "bucket=5 AND id<=2"):
+            q("BEGIN")
+            q(
+                "DECLARE delayed CURSOR FOR SELECT bucket FROM foreign_t WHERE "
+                + predicate
+            )
+            q("UPDATE foreign_t SET bucket=707 WHERE id=2")
+            assert (b"5",) in rows("FETCH ALL FROM delayed")
+            assert rows("FETCH ALL FROM delayed") == []
+            assert db.scalar("SELECT bucket FROM foreign_t WHERE id=2") == b"707"
+            q("ROLLBACK")
+        # PostgreSQL materializes a WITH HOLD cursor on COMMIT while the
+        # underlying TreeDB lease is still owned by this transaction.
+        q("BEGIN")
+        q("DECLARE held CURSOR WITH HOLD FOR SELECT bucket FROM foreign_t WHERE id=2")
+        q("UPDATE foreign_t SET bucket=707 WHERE id=2")
+        q("COMMIT")
+        assert rows("FETCH ALL FROM held") == [(b"5",)]
+        q("CLOSE held")
+        assert db.scalar("SELECT bucket FROM foreign_t WHERE id=2") == b"707"
+        q("UPDATE foreign_t SET bucket=5 WHERE id=2")
+        # A cursor declared with staged data cannot silently read a different
+        # private cut. Closing one still lets the same transaction write.
+        q("BEGIN")
+        q("UPDATE foreign_t SET bucket=707 WHERE id=2")
+        q("DECLARE staged CURSOR FOR SELECT bucket FROM foreign_t WHERE id=2")
+        fails("UPDATE foreign_t SET bucket=708 WHERE id=2", "close the TreeDB cursor")
+        q("ROLLBACK")
+        q("BEGIN")
+        q("UPDATE foreign_t SET bucket=707 WHERE id=2")
+        q("DECLARE staged CURSOR FOR SELECT bucket FROM foreign_t WHERE id=2")
+        assert rows("FETCH ALL FROM staged") == [(b"707",)]
+        q("CLOSE staged")
+        q("UPDATE foreign_t SET bucket=708 WHERE id=2")
+        assert db.scalar("SELECT bucket FROM foreign_t WHERE id=2") == b"708"
+        q("ROLLBACK")
         q(
             "CREATE FOREIGN TABLE dedicated (id bigint,bucket bigint,payload bytea) SERVER s OPTIONS (store 'bench',ownership 'session')"
         )

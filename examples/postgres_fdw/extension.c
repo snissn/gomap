@@ -14,6 +14,7 @@
 #include "storage/lock.h"
 #include "storage/ipc.h"
 #include "utils/guc.h"
+#include "utils/memutils.h"
 #include "utils/builtins.h"
 #include "utils/rel.h"
 #include "pgfdw.h"
@@ -35,6 +36,34 @@ static bool loaded, writing, trace_timing;
 static char pinned[49];
 static LOCKTAG pin_tag;
 static char owned[49];
+static int staged_readers;
+
+bool t_has_writer(void)
+{
+	return writing;
+}
+
+void t_drop_staged_read(void *hold)
+{
+	bool *live = hold;
+	if (live && *live)
+	{
+		*live = false;
+		staged_readers--;
+	}
+}
+
+void *t_hold_staged_read(MemoryContext ctx)
+{
+	bool *live = MemoryContextAlloc(ctx, sizeof(*live));
+	MemoryContextCallback *cb = MemoryContextAlloc(ctx, sizeof(*cb));
+	*live = true;
+	cb->func = t_drop_staged_read;
+	cb->arg = live;
+	MemoryContextRegisterResetCallback(ctx, cb);
+	staged_readers++;
+	return live;
+}
 
 typedef struct TreeExecFrame
 {
@@ -281,6 +310,10 @@ void t_store(Relation rel, bool write)
 	if (write && XactReadOnly)
 		ereport(ERROR,
 				(errcode(ERRCODE_READ_ONLY_SQL_TRANSACTION), errmsg("read-only transaction")));
+	if (write && staged_readers != 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("close the TreeDB cursor over staged writes before modifying the store")));
 	foreach (lc, ft->options)
 	{
 		DefElem *d = lfirst(lc);

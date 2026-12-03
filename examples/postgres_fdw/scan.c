@@ -19,7 +19,8 @@ typedef struct
 {
 	List *exprs, *strategies;
 	int attr;
-	bool started, spool, empty, point, point_done;
+	bool started, spool, empty, point, point_done, committed;
+	void *staged_hold;
 	int64_t point_id;
 	size_t payload_hint;
 	uint64_t cursor;
@@ -124,7 +125,8 @@ static ForeignScan *plan(PlannerInfo *root, RelOptInfo *r, Oid id, ForeignPath *
 }
 /* Allocate the PG datum in PG memory. A variable-width retry does not
  * advance the cursor. The last row width is a useful hint for range scans. */
-static bool fetch_row(uint64_t cursor, bool point, int64_t id, size_t *hint, TupleTableSlot *slot)
+static bool fetch_row(uint64_t cursor, bool point, bool committed, int64_t id, size_t *hint,
+					  TupleTableSlot *slot)
 {
 	size_t cap = *hint, n = 0;
 	int present;
@@ -136,7 +138,7 @@ static bool fetch_row(uint64_t cursor, bool point, int64_t id, size_t *hint, Tup
 	{
 		char *err;
 		if (point)
-			err = t_point(id, &present, &bucket, VARDATA(b), cap, &n);
+			err = t_point(id, committed, &present, &bucket, VARDATA(b), cap, &n);
 		else
 			err = t_next(cursor, &present, &id, &bucket, VARDATA(b), cap, &n);
 		t_check(err, ERRCODE_FDW_ERROR);
@@ -166,7 +168,7 @@ static bool fetch_row(uint64_t cursor, bool point, int64_t id, size_t *hint, Tup
 bool t_point_row(int64_t id, TupleTableSlot *slot)
 {
 	size_t hint = 128;
-	return fetch_row(0, true, id, &hint, slot);
+	return fetch_row(0, true, false, id, &hint, slot);
 }
 
 static void begin(ForeignScanState *node, int flags)
@@ -187,6 +189,16 @@ static void begin(ForeignScanState *node, int flags)
 	 * This also prevents a secondary key change revisiting the same row. */
 	s->spool = node->ss.ps.state->es_plannedstmt->commandType != CMD_SELECT ||
 			   node->ss.ps.state->es_plannedstmt->hasModifyingCTE;
+	if (!s->spool)
+	{
+		/* Pin the logical cut at declaration, not at the first row. The
+		 * store owner excludes committed changes throughout this SQL xact.
+		 * For a cursor that includes staged writes, reject new mutations
+		 * while it exists instead of claiming a separate private snapshot. */
+		s->committed = !t_has_writer();
+		if (!s->committed)
+			s->staged_hold = t_hold_staged_read(node->ss.ps.state->es_query_cxt);
+	}
 	s->payload_hint = 128;
 }
 static void start(ForeignScanState *node, TreeScan *s)
@@ -240,7 +252,7 @@ static void start(ForeignScanState *node, TreeScan *s)
 	s->point_id = lo;
 	if (s->empty || s->point)
 		return;
-	t_check(t_scan_open(s->attr == 2 ? 2 : 1, false, lo, hi, &s->cursor), ERRCODE_FDW_ERROR);
+	t_check(t_scan_open(s->attr == 2 ? 2 : 1, false, s->committed, lo, hi, &s->cursor), ERRCODE_FDW_ERROR);
 	if (s->spool)
 	{
 		MemoryContext old = MemoryContextSwitchTo(node->ss.ps.state->es_query_cxt);
@@ -257,7 +269,7 @@ static void start(ForeignScanState *node, TreeScan *s)
 		{
 			bool present;
 			MemoryContextSwitchTo(s->rowctx);
-			present = fetch_row(s->cursor, false, 0, &s->payload_hint, node->ss.ss_ScanTupleSlot);
+			present = fetch_row(s->cursor, false, s->committed, 0, &s->payload_hint, node->ss.ss_ScanTupleSlot);
 			MemoryContextSwitchTo(node->ss.ps.state->es_query_cxt);
 			if (!present)
 				break;
@@ -284,7 +296,7 @@ static TupleTableSlot *next(ForeignScanState *node)
 	else if (s->point)
 	{
 		s->point_done = true;
-		if (fetch_row(0, true, s->point_id, &s->payload_hint, out))
+		if (fetch_row(0, true, s->committed, s->point_id, &s->payload_hint, out))
 			s->visited++;
 	}
 	else if (s->rows)
@@ -293,7 +305,7 @@ static TupleTableSlot *next(ForeignScanState *node)
 		if (tuplestore_gettupleslot(s->rows, true, false, s->minimal))
 			ExecCopySlot(out, s->minimal);
 	}
-	else if (fetch_row(s->cursor, false, 0, &s->payload_hint, out))
+	else if (fetch_row(s->cursor, false, s->committed, 0, &s->payload_hint, out))
 		s->visited++;
 	return out;
 }
@@ -309,6 +321,13 @@ static void reset_scan(ForeignScanState *node)
 	s->cursor = 0;
 	s->rows = NULL;
 	s->started = false;
+}
+static void end_scan(ForeignScanState *node)
+{
+	TreeScan *s = node->fdw_state;
+	reset_scan(node);
+	if (s)
+		t_drop_staged_read(s->staged_hold);
 }
 static void explain(ForeignScanState *node, ExplainState *es)
 {
@@ -334,6 +353,6 @@ void t_register_scans(FdwRoutine *r)
 	r->BeginForeignScan = begin;
 	r->IterateForeignScan = next;
 	r->ReScanForeignScan = reset_scan;
-	r->EndForeignScan = reset_scan;
+	r->EndForeignScan = end_scan;
 	r->ExplainForeignScan = explain;
 }

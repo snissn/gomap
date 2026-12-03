@@ -149,8 +149,8 @@ func beginWrite() error {
 //export fdw_begin_write
 func fdw_begin_write() *C.char { return errstr(beginWrite()) }
 
-func activeReader() reader {
-	if tx != nil {
+func activeReader(committed bool) reader {
+	if !committed && tx != nil {
 		return tx
 	}
 	return db
@@ -279,11 +279,11 @@ func fdw_scan_close(i C.uint64_t) { stop(uint64(i)) }
 // inclusive bounds supplied by PostgreSQL after intersecting matching predicates
 //
 //export fdw_scan_open
-func fdw_scan_open(kind, empty C.int, lo, hi C.int64_t, out *C.uint64_t) *C.char {
+func fdw_scan_open(kind, empty, committed C.int, lo, hi C.int64_t, out *C.uint64_t) *C.char {
 	if db == nil {
 		return errstr(errors.New("no active TreeDB store"))
 	}
-	src := activeReader()
+	src := activeReader(committed != 0)
 	s := &scan{kind: int(kind), src: src}
 	if empty == 0 && lo <= hi {
 		end := []byte{byte(kind) + 1}
@@ -335,12 +335,12 @@ func copyOut(src reader, rid int64, r rowShape, p unsafe.Pointer, cap C.size_t, 
 }
 
 //export fdw_point
-func fdw_point(want C.int64_t, present *C.int, bucket *C.int64_t, p unsafe.Pointer, cap C.size_t, n *C.size_t) *C.char {
+func fdw_point(want C.int64_t, committed C.int, present *C.int, bucket *C.int64_t, p unsafe.Pointer, cap C.size_t, n *C.size_t) *C.char {
 	*present = 0
 	if db == nil {
 		return errstr(errors.New("no active TreeDB store"))
 	}
-	src := activeReader()
+	src := activeReader(committed != 0)
 	v, e := src.GetAppend(primaryKey(int64(want)), headScratch[:0])
 	if errors.Is(e, td.ErrKeyNotFound) {
 		return nil
@@ -357,7 +357,7 @@ func fdw_point(want C.int64_t, present *C.int, bucket *C.int64_t, p unsafe.Point
 	if e = copyOut(src, int64(want), r, p, cap, n); e != nil {
 		return errstr(e)
 	}
-	if tx != nil && *n <= cap {
+	if committed == 0 && tx != nil && *n <= cap {
 		lastWriteRead.valid = true
 		lastWriteRead.id, lastWriteRead.bucket, lastWriteRead.size = int64(want), r.bucket, r.n
 	}
