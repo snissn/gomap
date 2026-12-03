@@ -375,7 +375,7 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 		var qe *query.Expr
 		var err error
 		isTopLevelAsText := false
-		if jp, ok := item.Expr.(*JSONPathExpr); ok && jp.AsText && !c.stmt.Distinct && !c.hasAgg {
+		if jp, ok := item.Expr.(*JSONPathExpr); ok && jp.AsText && !c.hasAgg {
 			// Lower without CAST(..., TEXT) so rows.go serializes objects/arrays as
 			// real JSON text and scalars as strings while preserving NULL.
 			plain := *jp
@@ -608,6 +608,9 @@ func (c *selectCompiler) stripPrimaryPrefix(path string) string {
 		}
 	}
 	if c.joinAlias != "" && strings.HasPrefix(path, c.joinAlias+".") {
+		return path
+	}
+	if c.unnestAlias != "" && strings.HasPrefix(path, c.unnestAlias+".") {
 		return path
 	}
 	if c.primaryTable != "" {

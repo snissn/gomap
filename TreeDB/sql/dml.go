@@ -837,8 +837,8 @@ func extractPointIDPredicate(where Expr, params []ParamValue) ([]byte, bool, err
 	if err != nil {
 		return nil, false, err
 	}
-	if v.Kind != query.KindString && v.Kind != query.KindBytes {
-		// Only string/bytes literals match string-typed _id metadata in query evaluation.
+	if v.Kind != query.KindString {
+		// Only string values match string-typed _id metadata in query evaluation.
 		return nil, false, nil
 	}
 	return append([]byte(nil), v.Bytes...), true, nil

@@ -2348,3 +2348,89 @@ func TestSQLReviewFixesRound15(t *testing.T) {
 		}
 	})
 }
+
+func TestSQLReviewFixesRound16(t *testing.T) {
+	t.Run("BinaryIDParamExcludedFromPointFastPath", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "docs"}); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		db := tdbsql.OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+
+		if _, err := db.Exec(`INSERT INTO docs (_id, x) VALUES ('a', 1)`); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+		res, err := db.Exec(`UPDATE docs SET x = 99 WHERE _id = ?`, []byte("a"))
+		if err != nil {
+			t.Fatalf("update binary _id: %v", err)
+		}
+		if n, _ := res.RowsAffected(); n != 0 {
+			t.Fatalf("expected 0 rows affected for []byte _id predicate, got %d", n)
+		}
+	})
+
+	t.Run("DistinctTextArrowPreservesStructuredJSONObjects", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "docs"}); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		db := tdbsql.OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+
+		if _, err := db.Exec(`INSERT INTO docs (_id, doc) VALUES ('d1', '{"o":{"v":5}}'), ('d2', '{"o":{"v":6}}'), ('d3', '{"o":{"v":5}}')`); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+		rows, err := db.Query(`SELECT DISTINCT doc->>'o' FROM docs`)
+		if err != nil {
+			t.Fatalf("query distinct ->>: %v", err)
+		}
+		defer func() { _ = rows.Close() }()
+		got := make(map[string]bool)
+		var count int
+		for rows.Next() {
+			var s string
+			if err := rows.Scan(&s); err != nil {
+				t.Fatalf("scan: %v", err)
+			}
+			got[s] = true
+			count++
+		}
+		if count != 2 || !got[`{"v":5}`] || !got[`{"v":6}`] {
+			t.Fatalf("got count=%d set=%v, want 2 distinct JSON objects", count, got)
+		}
+	})
+
+	t.Run("PreserveUnnestAliasMatchingTableName", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "docs"}); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		db := tdbsql.OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+
+		if _, err := db.Exec(`INSERT INTO docs (_id, doc) VALUES ('d1', '{"x":1,"tags":[{"v":10}]}'), ('d2', '{"x":2,"tags":[{"v":20}]}')`); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+		rows, err := db.Query(`SELECT d.x, docs.v FROM docs d CROSS JOIN UNNEST(tags) AS docs ORDER BY d.x ASC`)
+		if err != nil {
+			t.Fatalf("query unnest alias=table: %v", err)
+		}
+		defer func() { _ = rows.Close() }()
+		type pair struct{ x, v int64 }
+		var got []pair
+		for rows.Next() {
+			var p pair
+			if err := rows.Scan(&p.x, &p.v); err != nil {
+				t.Fatalf("scan: %v", err)
+			}
+			got = append(got, p)
+		}
+		if len(got) != 2 || got[0] != (pair{1, 10}) || got[1] != (pair{2, 20}) {
+			t.Fatalf("got %+v, want [{1 10} {2 20}]", got)
+		}
+	})
+}
