@@ -95,14 +95,10 @@ func BenchmarkHandleLookup(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	// Advance handle sequence > 256 so uint64 boxing is actually measured.
-	var h uint64
-	for {
-		h = Register(d)
-		if h > 256 {
-			break
-		}
-		handles.Delete(h)
+	h := Register(d)
+	if h <= 256 {
+		Close(h)
+		b.Fatalf("expected handle > 256, got %d", h)
 	}
 	defer func() {
 		if rc := Close(h); rc != 0 {
@@ -113,12 +109,12 @@ func BenchmarkHandleLookup(b *testing.B) {
 	b.ResetTimer()
 	var sink int32
 	for i := 0; i < b.N; i++ {
-		sink += Use(h, func(db *DB) int32 {
-			if db == nil {
-				return Invalid
-			}
-			return 1
-		})
+		l, ok := Acquire(h)
+		if !ok || l.DB() == nil {
+			b.Fatal("acquire failed")
+		}
+		l.Release()
+		sink++
 	}
 	if sink == 0 {
 		b.Fatal("unexpected zero sink")

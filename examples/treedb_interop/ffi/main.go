@@ -27,7 +27,15 @@ func tdb_open(p *C.char, n C.uint32_t) C.uint64_t {
 func tdb_close(h C.uint64_t) C.int32_t { return C.int32_t(ops.Close(uint64(h))) }
 
 //export tdb_verify
-func tdb_verify(h C.uint64_t) C.int32_t { return C.int32_t(ops.Use(uint64(h), ops.Verify)) }
+func tdb_verify(h C.uint64_t) C.int32_t {
+	l, ok := ops.Acquire(uint64(h))
+	if !ok {
+		return C.int32_t(ops.Invalid)
+	}
+	rc := ops.Verify(l.DB())
+	l.Release()
+	return C.int32_t(rc)
+}
 
 //export tdb_io
 func tdb_io(h C.uint64_t, op, n, kw, vw C.uint32_t, k, v *C.uint8_t) C.int32_t {
@@ -48,9 +56,15 @@ func tdb_io(h C.uint64_t, op, n, kw, vw C.uint32_t, k, v *C.uint8_t) C.int32_t {
 			return C.int32_t(ops.Invalid)
 		}
 	}
+	l, ok := ops.Acquire(uint64(h))
+	if !ok {
+		return C.int32_t(ops.Invalid)
+	}
 	ks := unsafe.Slice((*byte)(unsafe.Pointer(k)), int(kLen))
 	vs := unsafe.Slice((*byte)(unsafe.Pointer(v)), int(vLen))
-	return C.int32_t(ops.Use(uint64(h), func(d *ops.DB) int32 { return ops.IO(d, int(op), int(n), int(kw), int(vw), ks, vs) }))
+	rc := ops.IO(l.DB(), int(op), int(n), int(kw), int(vw), ks, vs)
+	l.Release()
+	return C.int32_t(rc)
 }
 
 // tdb_scan8x128 copies a bounded sorted range into caller-owned buffers.
@@ -62,28 +76,31 @@ func tdb_scan8x128(h C.uint64_t, start *C.uint8_t, max C.uint32_t, keys, values 
 	if start == nil || max == 0 || max > 1024 || keys == nil || values == nil {
 		return C.int32_t(ops.Invalid)
 	}
-	return C.int32_t(ops.Use(uint64(h), func(d *ops.DB) int32 {
-		it, e := d.Iterator(unsafe.Slice((*byte)(unsafe.Pointer(start)), 8), nil)
-		if e != nil {
-			return ops.Failure
+	l, ok := ops.Acquire(uint64(h))
+	if !ok {
+		return C.int32_t(ops.Invalid)
+	}
+	defer l.Release()
+	it, e := l.DB().Iterator(unsafe.Slice((*byte)(unsafe.Pointer(start)), 8), nil)
+	if e != nil {
+		return C.int32_t(ops.Failure)
+	}
+	defer it.Close()
+	k := unsafe.Slice((*byte)(unsafe.Pointer(keys)), int(max)*8)
+	v := unsafe.Slice((*byte)(unsafe.Pointer(values)), int(max)*128)
+	i := 0
+	for ; i < int(max) && it.Valid(); it.Next() {
+		if len(it.Key()) != 8 || len(it.Value()) != 128 {
+			return C.int32_t(ops.WrongLength)
 		}
-		defer it.Close()
-		k := unsafe.Slice((*byte)(unsafe.Pointer(keys)), int(max)*8)
-		v := unsafe.Slice((*byte)(unsafe.Pointer(values)), int(max)*128)
-		i := 0
-		for ; i < int(max) && it.Valid(); it.Next() {
-			if len(it.Key()) != 8 || len(it.Value()) != 128 {
-				return ops.WrongLength
-			}
-			copy(k[8*i:], it.Key())
-			copy(v[128*i:], it.Value())
-			i++
-		}
-		if it.Error() != nil {
-			return ops.Failure
-		}
-		return int32(i)
-	}))
+		copy(k[8*i:], it.Key())
+		copy(v[128*i:], it.Value())
+		i++
+	}
+	if it.Error() != nil {
+		return C.int32_t(ops.Failure)
+	}
+	return C.int32_t(i)
 }
 
 //export tdb_go_heap_stats

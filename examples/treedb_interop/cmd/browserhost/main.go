@@ -8,8 +8,43 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
+	"sync"
 	"time"
 )
+
+const maxGetBatch = 64
+
+var (
+	// +1 byte detects bodies strictly larger than maxGetBatch*ops.K without allocating.
+	getKeyBufPool = sync.Pool{
+		New: func() any {
+			var b [maxGetBatch*ops.K + 1]byte
+			return &b
+		},
+	}
+	getValBufPool = sync.Pool{
+		New: func() any {
+			var b [maxGetBatch * ops.V]byte
+			return &b
+		},
+	}
+)
+
+func readBounded(r io.Reader, dst []byte) (int, error) {
+	total := 0
+	for total < len(dst) {
+		n, err := r.Read(dst[total:])
+		total += n
+		if err == io.EOF {
+			return total, nil
+		}
+		if err != nil {
+			return total, err
+		}
+	}
+	return total, nil
+}
 
 func newHandler(d *ops.DB, dir, host string) http.Handler {
 	mux := http.NewServeMux()
@@ -29,21 +64,35 @@ func newHandler(d *ops.DB, dir, host string) http.Handler {
 	})
 	mux.HandleFunc("/get", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != "POST" {
-			http.Error(w, "method", 405)
+			http.Error(w, "method", http.StatusMethodNotAllowed)
 			return
 		}
-		q, e := io.ReadAll(http.MaxBytesReader(w, r.Body, 64*8))
-		if e != nil || len(q) == 0 || len(q)%8 != 0 {
-			http.Error(w, "keys", 400)
+		kp := getKeyBufPool.Get().(*[maxGetBatch*ops.K + 1]byte)
+		defer getKeyBufPool.Put(kp)
+		nBytes, e := readBounded(r.Body, kp[:])
+		if e != nil || nBytes == 0 || nBytes > maxGetBatch*ops.K || nBytes%ops.K != 0 {
+			http.Error(w, "keys", http.StatusBadRequest)
 			return
 		}
-		n := len(q) / 8
-		v := make([]byte, n*ops.V)
-		if ops.IO(d, 0, n, ops.K, ops.V, q, v) != int32(len(v)) {
-			http.Error(w, "lookup", 404)
+		n := nBytes / ops.K
+		vp := getValBufPool.Get().(*[maxGetBatch * ops.V]byte)
+		defer getValBufPool.Put(vp)
+		v := vp[:n*ops.V]
+		rc := ops.IO(d, ops.OpRead, n, ops.K, ops.V, kp[:nBytes], v)
+		if rc != int32(len(v)) {
+			switch rc {
+			case ops.Missing:
+				http.Error(w, "lookup", http.StatusNotFound)
+			case ops.Invalid:
+				http.Error(w, "invalid", http.StatusBadRequest)
+			default:
+				http.Error(w, "storage", http.StatusInternalServerError)
+			}
 			return
 		}
-		w.Header().Set("Content-Type", "application/octet-stream")
+		h := w.Header()
+		h["Content-Type"] = contentTypeOctetStream
+		h["Content-Length"] = contentLengthStrings[n]
 		w.Write(v)
 	})
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -54,6 +103,17 @@ func newHandler(d *ops.DB, dir, host string) http.Handler {
 		mux.ServeHTTP(w, r)
 	})
 }
+
+var (
+	contentTypeOctetStream = []string{"application/octet-stream"}
+	contentLengthStrings   = func() [maxGetBatch + 1][]string {
+		var tbl [maxGetBatch + 1][]string
+		for i := 0; i <= maxGetBatch; i++ {
+			tbl[i] = []string{strconv.Itoa(i * ops.V)}
+		}
+		return tbl
+	}()
+)
 
 func main() {
 	d, e := ops.Open(os.Args[1])

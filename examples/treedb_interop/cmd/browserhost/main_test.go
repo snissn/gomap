@@ -47,9 +47,24 @@ func TestBrowserHostGetContract(t *testing.T) {
 		if rec.Code != http.StatusOK {
 			t.Fatalf("width=%d status=%d want 200 body=%q", n, rec.Code, rec.Body.String())
 		}
+		if gotCL := rec.Header().Get("Content-Length"); gotCL == "" {
+			t.Fatalf("width=%d missing explicit Content-Length", n)
+		}
 		if !bytes.Equal(rec.Body.Bytes(), v[:n*ops.V]) {
 			t.Fatalf("width=%d response bytes mismatch", n)
 		}
+	}
+
+	// Wrong-length value -> 500 (not 404).
+	if rc := ops.IO(d, ops.OpWrite, 1, ops.K, 4, []byte("shortkey"), []byte("tiny")); rc != 0 {
+		t.Fatalf("seed shortkey: %d", rc)
+	}
+	reqShort := httptest.NewRequest(http.MethodPost, "http://"+host+"/get", bytes.NewReader([]byte("shortkey")))
+	reqShort.Host = host
+	recShort := httptest.NewRecorder()
+	h.ServeHTTP(recShort, reqShort)
+	if recShort.Code != http.StatusInternalServerError {
+		t.Fatalf("wrong-length key status=%d want 500", recShort.Code)
 	}
 
 	// Missing key -> 404.

@@ -61,7 +61,7 @@ func TestCloseExcludesInflightHandleUse(t *testing.T) {
 	go func() { closed <- Close(handle) }()
 	deadline := time.Now().Add(3 * time.Second)
 	for {
-		if _, found := handles.Load(handle); !found {
+		if !IsActive(handle) {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -249,26 +249,12 @@ func TestHandleIDsAbove256AndConcurrentClose(t *testing.T) {
 		t.Fatalf("close MaxUint64: %d", rc)
 	}
 
-	// Register and close > 260 handles to exercise handle IDs > 256 (outside Go's staticuint64s).
+	// Register and verify handle IDs > 256, slot recycling after Close, and concurrent Acquire/Close.
 	d, err := Open(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	var last uint64
-	for i := 0; i < 270; i++ {
-		h := Register(d)
-		if i < 269 {
-			// Retire handle without closing the underlying DB by unregistering via a dummy DB?
-			// Instead open/close only on the last one; for intermediate IDs, use distinct nil? No,
-			// Close calls g.d.Close(), so open tiny DB or close after? Let's keep them registered then
-			// clean up carefully: only register one real DB after advancing handles? Better: use real DBs
-			// only for the final concurrent test and test seq > 256 via a helper or 4 real DBs + bump?
-			_ = h
-		}
-		last = h
-	}
-	// Notice: registering the same *DB 270 times would double-close if we called Close on all 270.
-	// Only close `last` once and verify concurrent Use + Close races cleanly on handle > 256.
+	last := Register(d)
 	if last <= 256 {
 		t.Fatalf("expected handle > 256, got %d", last)
 	}
@@ -278,16 +264,16 @@ func TestHandleIDsAbove256AndConcurrentClose(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for i := 0; i < 200; i++ {
-				rc := Use(last, func(db *DB) int32 {
-					if db == nil {
-						return Failure
-					}
-					return 7
-				})
-				if rc != 7 && rc != Invalid {
-					t.Errorf("unexpected Use rc=%d", rc)
+				l, ok := Acquire(last)
+				if !ok {
+					continue
+				}
+				if l.DB() == nil {
+					l.Release()
+					t.Errorf("acquired nil DB")
 					return
 				}
+				l.Release()
 			}
 		}()
 	}
@@ -296,14 +282,24 @@ func TestHandleIDsAbove256AndConcurrentClose(t *testing.T) {
 		t.Fatalf("close handle %d: %d", last, rc)
 	}
 	wg.Wait()
-	if rc := Use(last, func(_ *DB) int32 { return 1 }); rc != Invalid {
-		t.Fatalf("use after close: %d", rc)
+	if _, ok := Acquire(last); ok {
+		t.Fatalf("acquire succeeded after close for %d", last)
 	}
-	// Clean up extra test registrations of the same closed *DB without invoking Close again.
-	handles.Range(func(k, _ any) bool {
-		if id, ok := k.(uint64); ok && id < last {
-			handles.Delete(id)
-		}
-		return true
-	})
+	// Open a fresh DB; recycled slot must receive a distinct generation so stale handle stays invalid.
+	d2, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	h2 := Register(d2)
+	if h2 == last || h2 <= 256 {
+		Close(h2)
+		t.Fatalf("expected fresh distinct handle > 256, got %d (old=%d)", h2, last)
+	}
+	if _, ok := Acquire(last); ok {
+		Close(h2)
+		t.Fatalf("stale handle %d reactivated after slot reuse by %d", last, h2)
+	}
+	if rc := Close(h2); rc != 0 {
+		t.Fatalf("close h2: %d", rc)
+	}
 }

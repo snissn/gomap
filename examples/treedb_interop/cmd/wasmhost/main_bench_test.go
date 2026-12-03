@@ -73,19 +73,27 @@ func setupWasmBench(b *testing.B, rev uint64) (context.Context, *ops.DB, api.Mod
 func benchmarkWasmHost(b *testing.B, op, width, batchTotal uint64) {
 	ctx, _, m := setupWasmBench(b, op)
 	runFn := m.ExportedFunction("run")
-	// Warmup
-	if _, err := runFn.Call(ctx, 1, op, width, batchTotal); err != nil {
-		b.Fatal(err)
+	var stack [4]uint64
+	callRun := func() uint64 {
+		stack[0] = 1
+		stack[1] = op
+		stack[2] = width
+		stack[3] = batchTotal
+		if err := runFn.CallWithStack(ctx, stack[:]); err != nil {
+			b.Fatal(err)
+		}
+		if int64(stack[0]) < 0 {
+			b.Fatalf("run op=%d width=%d: rc=%d", op, width, int64(stack[0]))
+		}
+		return stack[0]
 	}
+	// Warmup
+	_ = callRun()
 	b.ReportAllocs()
 	b.ResetTimer()
 	var sink uint64
 	for i := 0; i < b.N; i++ {
-		res, err := runFn.Call(ctx, 1, op, width, batchTotal)
-		if err != nil || len(res) != 1 || int64(res[0]) < 0 {
-			b.Fatalf("run op=%d width=%d: res=%v err=%v", op, width, res, err)
-		}
-		sink += res[0]
+		sink += callRun()
 	}
 	b.StopTimer()
 	_ = sink
