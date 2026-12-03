@@ -1,6 +1,9 @@
 #ifndef PG_TREEDB_FDW_H
 #define PG_TREEDB_FDW_H
 #include "postgres.h"
+#if PG_VERSION_NUM < 170000 || PG_VERSION_NUM >= 180000
+#error "treedb_fdw currently supports PostgreSQL 17.x"
+#endif
 #include "foreign/fdwapi.h"
 #include "libtreedb_fdw_go.h"
 extern __typeof__(&fdw_scan_open) t_scan_open;

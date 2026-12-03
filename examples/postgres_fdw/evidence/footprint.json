@@ -1,0 +1,65 @@
+{
+  "heap": {
+    "rows": 65536,
+    "payload_bytes": 8388608,
+    "load_seconds": 0.7919167430009111,
+    "pgdata_delta_allocated_after_close_and_checkpoint": 32972800,
+    "postgres_heap_toast_and_indexes_bytes": 16220160,
+    "backend_memory_before_open": {
+      "Rss": 13942784,
+      "Pss": 6227968,
+      "Private_Clean": 0,
+      "Private_Dirty": 3678208
+    },
+    "backend_memory_after_full_scan": {
+      "Rss": 30232576,
+      "Pss": 22225920,
+      "Private_Clean": 0,
+      "Private_Dirty": 19431424
+    },
+    "sql_coverage": [
+      65536,
+      8388608,
+      2147450880,
+      33521664
+    ]
+  },
+  "fdw": {
+    "rows": 65536,
+    "payload_bytes": 8388608,
+    "load_seconds": 0.9800769599987689,
+    "pgdata_delta_allocated_after_close_and_checkpoint": 21000192,
+    "postgres_heap_toast_and_indexes_bytes": null,
+    "backend_memory_before_open": {
+      "Rss": 14069760,
+      "Pss": 6298624,
+      "Private_Clean": 0,
+      "Private_Dirty": 3510272
+    },
+    "backend_memory_after_full_scan": {
+      "Rss": 58707968,
+      "Pss": 49885184,
+      "Private_Clean": 12582912,
+      "Private_Dirty": 33906688
+    },
+    "sql_coverage": [
+      65536,
+      8388608,
+      2147450880,
+      33521664
+    ],
+    "store_allocated_bytes": 21000192,
+    "store_allocated_by_top_level": {
+      "leaf_vlog": 0,
+      "value_vlog": 0,
+      "LOCK": 4096,
+      "index.db": 16777216,
+      "wal": 4206592,
+      "column_assets": 0,
+      "format.json": 4096,
+      "vlog_ref_counts.meta": 4096,
+      "INIT.LOCK": 4096
+    }
+  },
+  "scope": "Allocated bytes use st_blocks after close, not apparent lengths. PG relation size excludes PG WAL; full PGDATA deltas include WAL segment growth in both lanes. Memory is one warm backend's Linux PSS/RSS, not whole-server memory or page cache. Seeded format/workload only; no engine-wide ratios."
+}

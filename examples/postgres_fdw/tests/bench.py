@@ -15,7 +15,9 @@ import time
 from support import Cluster, common_args, create_tables, fix_paths
 
 TABLES = ("heap_t", "foreign_t")
-CASES = ("point", "range", "bucket", "update", "batch-update")
+BASIC_CASES = ("point", "range", "bucket", "update", "batch-update")
+CASES = BASIC_CASES + ("mixed", "delete-reinsert")
+CHANGING = ("update", "batch-update", "mixed", "delete-reinsert")
 
 
 def row(k, buckets, revision):
@@ -63,10 +65,20 @@ def verify(db, table, a, state):
                            f"actual {got[first:first + 1]!r}, expected {expected[first:first + 1]!r}")
 
 
+def case_ops(a, case):
+    if case == "mixed":
+        return a.mixed_ops
+    return a.write_ops if case in CHANGING else a.read_ops
+
+
 def workload(cluster, a, table, case, trial, clients, state, rev_start):
-    sql, _ = query_for(table, case)
-    writing = case in ("update", "batch-update")
-    ops = a.write_ops if writing else a.read_ops
+    shape = "point" if case in ("mixed", "delete-reinsert") else case
+    sql, _ = query_for(table, shape)
+    point, _ = query_for(table, "point")
+    update, _ = query_for(table, "update")
+    delete = f"DELETE FROM {table} WHERE id=$1::bigint"
+    insert = f"INSERT INTO {table} VALUES ($1::bigint,$2::bigint,$3::bytea)"
+    ops = case_ops(a, case)
     t_start = [0]
     gate = threading.Barrier(clients + 1,
                              action=lambda: t_start.__setitem__(0, time.perf_counter_ns()),
@@ -81,38 +93,75 @@ def workload(cluster, a, table, case, trial, clients, state, rev_start):
             key_total = 0
             with cluster.connection() as db:
                 current = state
-                for n in range(-a.warmup if not writing else 0, ops):
+                if a.ownership == "session":
+                    # Establish the initial lease before timing, including on write-only cells.
+                    _, _, initial = db.query(f"SELECT id,bucket,payload FROM {table} WHERE id=0")
+                    if initial != [row(0, a.buckets, state[0])]:
+                        raise RuntimeError(f"{table} lease warmup returned unexpected result")
+                warmup = a.warmup if case in ("point", "range", "bucket", "mixed") else 0
+                for n in range(-warmup, ops):
                     if n == 0:
                         gate.wait()
-                    if case == "point":
+                    revision = rev_start + i * ops + n
+                    request_sql = sql
+                    if case == "mixed":
+                        k = rng.randrange(start, end)
+                        ids = range(k, k + 1)
+                        if n >= 0 and rng.randrange(100) >= 95:
+                            kind, params, request_sql = "sync-update", (k, revision), update
+                        else:
+                            kind, params, request_sql = "point-read", (k,), point
+                    elif case == "delete-reinsert":
+                        k = rng.randrange(start, end)
+                        ids = range(k, k + 1)
+                        kind = "delete-reinsert"
+                        params = k, k % a.buckets, row(k, a.buckets, revision)[2].decode()
+                    elif case == "point":
                         k = rng.randrange(a.rows)
                         params, ids = (k,), range(k, k + 1)
+                        kind = "point-read"
                     elif case == "range":
                         k = rng.randrange(a.rows - a.read_width + 1)
                         params = k, k + a.read_width
                         ids = range(*params)
+                        kind = "range-read"
                     elif case == "bucket":
                         k = rng.randrange(a.buckets)
                         params, ids = (k,), range(k, a.rows, a.buckets)
+                        kind = "bucket-read"
                     else:
                         width = a.batch_width if case == "batch-update" else 1
                         k = rng.randrange(start, end - width + 1)
-                        revision = rev_start + i * ops + n
                         params = (k, revision, k + width) if width > 1 else (k, revision)
                         ids = range(k, k + width)
+                        kind = "sync-batch" if width > 1 else "sync-update"
                     t0 = time.perf_counter_ns()
-                    cmd, count, found = db.query(sql, *params)
+                    if kind == "delete-reinsert":
+                        receipts = (
+                            db.query("BEGIN"),
+                            db.query(delete, params[0]),
+                            db.query(insert, *params),
+                            db.query("COMMIT"),
+                        )
+                    else:
+                        cmd, count, found = db.query(request_sql, *params)
                     elapsed = time.perf_counter_ns() - t0
-                    if writing:
+                    if kind == "delete-reinsert":
+                        if receipts != (("BEGIN", 0, []), ("DELETE 1", 1, []),
+                                        ("INSERT 0 1", 1, []), ("COMMIT", 0, [])):
+                            raise RuntimeError(f"{table} delete-reinsert had unexpected receipts: {receipts!r}")
+                        changes[k] = revision
+                    elif kind.startswith("sync-"):
                         if count != len(ids) or cmd != f"UPDATE {count}" or found:
                             raise RuntimeError(f"{table} {case} short/incorrect ACK: {cmd} {count}")
                         changes.update(dict.fromkeys(ids, revision))
-                    elif found != [row(k, a.buckets, current[k]) for k in ids]:
+                    elif found != [row(k, a.buckets, changes.get(k, current[k])) for k in ids]:
                         raise RuntimeError(f"{table} {case} returned unexpected rows for {params!r}")
                     if n >= 0:
                         key_total += len(ids)
-                        ns_by_op.append((elapsed, len(ids)))
-            return ns_by_op, changes, key_total, time.perf_counter_ns()
+                        ns_by_op.append((elapsed, len(ids), kind))
+                finished = time.perf_counter_ns()
+            return ns_by_op, changes, key_total, finished
         except BaseException:
             gate.abort()
             raise
@@ -150,23 +199,26 @@ def main():
     p.add_argument("--warmup", type=int, default=32, help="untimed reads per session in each read cell")
     p.add_argument("--read-ops", type=int, default=1024)
     p.add_argument("--write-ops", type=int, default=256)
+    p.add_argument("--mixed-ops", type=int, default=25000, help="per client per mixed 95/5 cell")
     p.add_argument("--trials", type=int, default=3)
     p.add_argument("--clients", default="1,4", help="comma-separated session counts")
-    p.add_argument("--cases", default=",".join(CASES), help="comma-separated workload subset")
+    p.add_argument("--cases", default=",".join(BASIC_CASES), help="comma-separated workload subset: " + ",".join(CASES))
     p.add_argument("--seed", type=int, default=97241)
     p.add_argument("--heap-only", action="store_true", help="check harness on PostgreSQL without FDW (not comparative)")
     a = p.parse_args()
     clients_per_trial = [int(x) for x in a.clients.split(",")]
     cases = a.cases.split(",")
     if (min(a.rows, a.buckets, a.read_width, a.batch_width, a.read_ops, a.write_ops,
-            a.trials, a.seed_chunk, *clients_per_trial) < 1
+            a.trials, a.seed_chunk, a.mixed_ops, *clients_per_trial) < 1
         or max(a.buckets, a.read_width, max(clients_per_trial) * a.batch_width) > a.rows
         or a.batch_width < 2 or a.warmup < 0
         or not set(cases).issubset(CASES) or len(set(cases)) != len(cases)
         or len(set(clients_per_trial)) != len(clients_per_trial)):
         p.error("invalid fixture dimensions, clients or cases")
-    if a.write_ops * sum(clients_per_trial) * a.trials * 2 >= 2**63 - 1:
+    if (3 * a.write_ops + a.mixed_ops) * sum(clients_per_trial) * a.trials >= 2**63 - 1:
         p.error("too many operations for bigint revisions")
+    if a.ownership == "session" and not a.heap_only and clients_per_trial != [1]:
+        p.error("session ownership permits only --clients 1 for the same TreeDB store")
     fix_paths(a)
     tables = TABLES[:1] if a.heap_only else TABLES
     metadata = {"settings": dict(vars(a), output=str(a.output), work_dir=str(a.work_dir)),
@@ -176,14 +228,14 @@ def main():
     summaries = []
     with Cluster(a, "bench") as c, (a.output / "latency.csv").open("w", newline="") as raw:
         csv_out = csv.writer(raw)
-        csv_out.writerow(["table", "case", "trial", "clients", "client", "op", "rows", "latency_ns"])
+        csv_out.writerow(["table", "case", "trial", "clients", "client", "op", "rows", "latency_ns", "op_kind"])
         with c.connection() as db:
             metadata["postgres"] = db.scalar("SELECT version()").decode()
             metadata["durability"] = {
                 k: db.scalar(f"SHOW {k}").decode() for k in
                 ("synchronous_commit", "fsync", "full_page_writes", "shared_buffers", "synchronous_standby_names")
             }
-            create_tables(db, foreign=not a.heap_only)
+            create_tables(db, foreign=not a.heap_only, ownership=a.ownership)
             for table in tables:
                 seed(db, table, a.rows, a.buckets, a.seed_chunk)
                 verify(db, table, a, state[table])
@@ -191,38 +243,65 @@ def main():
             with (a.output / "plans.txt").open("w") as plans:
                 for table in tables:
                     for case in cases:
-                        sql, params = query_for(table, case)
-                        print(f"-- {table} / {case}", file=plans)
-                        for (line,) in db.query("EXPLAIN (VERBOSE, COSTS OFF) " + sql, *params)[2]:
-                            print(line.decode(), file=plans)
+                        if case == "mixed":
+                            statements = [query_for(table, shape) for shape in ("point", "update")]
+                        elif case == "delete-reinsert":
+                            statements = [(f"DELETE FROM {table} WHERE id=$1::bigint", (0,)),
+                                          (f"INSERT INTO {table} VALUES ($1::bigint,$2::bigint,$3::bytea)",
+                                           (0, 0, row(0, a.buckets, 1)[2].decode()))]
+                        else:
+                            statements = [query_for(table, case)]
+                        for sql, params in statements:
+                            print(f"-- {table} / {case}", file=plans)
+                            for (line,) in db.query("EXPLAIN (VERBOSE, COSTS OFF) " + sql, *params)[2]:
+                                print(line.decode(), file=plans)
         next_rev = 1
         for trial in range(a.trials):
             for clients in clients_per_trial:
                 for j, case in enumerate(cases):
                     order = tables if not (j + trial + clients_per_trial.index(clients)) % 2 else tables[::-1]
                     for table in order:
-                        receipt, rows, ns = workload(c, a, table, case, trial, clients, state[table], next_rev)
+                        try:
+                            receipt, rows, ns = workload(c, a, table, case, trial, clients, state[table], next_rev)
+                        except Exception as error:
+                            failure = {"table": table, "case": case, "trial": trial, "clients": clients,
+                                       "error_ops": "at least 1; cell aborted at first observed error",
+                                       "error": str(error)}
+                            (a.output / "failure.json").write_text(json.dumps(failure, indent=2) + "\n")
+                            raise
+                        by_kind = {}
                         for client, data in enumerate(receipt):
-                            csv_out.writerows((table, case, trial, clients, client, n, touched, nanos)
-                                              for n, (nanos, touched) in enumerate(data))
+                            csv_out.writerows((table, case, trial, clients, client, n, touched, nanos, kind)
+                                              for n, (nanos, touched, kind) in enumerate(data))
+                            for nanos, _, kind in data:
+                                by_kind.setdefault(kind, []).append(nanos)
                         raw.flush()
-                        samples = sorted(n for serial in receipt for n, _ in serial)
+                        samples = sorted(n for values in by_kind.values() for n in values)
                         summary = {"table": table, "case": case, "trial": trial, "clients": clients,
                                    "sample_count": len(samples), "rows": rows,
                                    "wall_seconds": ns / 1e9, "ops_per_second": len(samples) * 1e9 / ns,
                                    "rows_per_second": rows * 1e9 / ns, "median_us": statistics.median(samples) / 1e3,
                                    "p95_us": percentile(samples, .95), "p99_us": percentile(samples, .99),
                                    "p999_us": percentile(samples, .999) if len(samples) >= 1000 else None,
-                                   "max_us": samples[-1] / 1e3}
+                                   "max_us": samples[-1] / 1e3, "error_ops": 0}
+                        if case == "mixed":
+                            summary["by_kind"] = {}
+                            for kind, values in by_kind.items():
+                                values.sort()
+                                summary["by_kind"][kind] = {
+                                    "sample_count": len(values), "median_us": statistics.median(values) / 1e3,
+                                    "p95_us": percentile(values, .95), "p99_us": percentile(values, .99),
+                                    "p999_us": percentile(values, .999) if len(values) >= 1000 else None,
+                                }
                         with c.connection() as db:
                             verify(db, table, a, state[table])
                         summaries.append(summary)
                         print(json.dumps(summary), flush=True)
-                    if case in ("update", "batch-update"):
-                        next_rev += clients * a.write_ops
+                    if case in CHANGING:
+                        next_rev += clients * case_ops(a, case)
     metadata["cells"] = summaries
     metadata["tail_note"] = "Nearest-rank sample quantiles. Null p999 is fewer than 1000 per cell; even 1000 is only one observation at the nominal tail."
-    metadata["timing_note"] = "Per-operation time includes SQL params/libpq round trip, decoding and sync ACK on writes, but not oracle comparison. Cell wall time includes client-side validation."
+    metadata["timing_note"] = "Per-operation time includes SQL params/libpq round trip, decoding and sync ACK on writes, but not oracle comparison. Cell wall time includes client-side validation, not lease acquisition or teardown in session mode."
     (a.output / "summary.json").write_text(json.dumps(metadata, indent=2, default=str) + "\n")
 
 

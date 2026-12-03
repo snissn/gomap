@@ -113,12 +113,12 @@ def kill_backend(cluster, db, *, race=False, delay_ms=0):
 def run_lane(a, oracle, label):
     table = {"heap": "heap_t", "fdw": "foreign_t"}[label]
     with Cluster(a, f"crash-{label}") as c:
-        oracle.event(label, "private-cluster", server_version="postgresql",
+        oracle.event(label, "private-cluster", ownership=a.ownership,
                      commands="fsync=on synchronous_commit=on full_page_writes=on",
                      signals="Linux pidfd SIGKILL of verified private backend only")
         baseline = {i: (i % 4, payload(i, 0)) for i in range(1, 9)}
         with c.connection() as db:
-            create_tables(db, native=label == "heap", foreign=label == "fdw")
+            create_tables(db, native=label == "heap", foreign=label == "fdw", ownership=a.ownership)
             expect(db, "BEGIN", "BEGIN", 0)
             for i, (b, v) in baseline.items():
                 insert(db, table, (i, b, v))
@@ -203,7 +203,7 @@ def main():
                    for lane in (("heap", "fdw") if a.lanes == "both" else (a.lanes,))]
     finally:
         oracle.file.close()
-    summary = {"results": results,
+    summary = {"ownership": a.ownership, "results": results,
                "scope": "private backend process failure and PostgreSQL crash recovery; not power-loss"}
     (a.output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     print(json.dumps(summary), flush=True)

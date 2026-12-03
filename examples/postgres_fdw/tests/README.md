@@ -64,3 +64,16 @@ cluster in this test. Use `--lanes heap` for a native-only harness check or
 `--commit-races 0` to skip the deliberately timing-dependent case. This is
 process-failure/recovery evidence, not a power-cut test, a guarantee that an
 unacknowledged commit never happened, or a proof of atomicity across engines.
+
+For the dedicated-connection mode, add `--ownership session --clients 1`
+to the benchmark and `--ownership session` to the recovery script. This mode
+warms the initial TreeDB lease outside the timed region. It retains ownership
+until that PostgreSQL backend disconnects and does **not** support multiple
+sessions writing/reading the same store at once. The transaction-mode
+measurements retain their distinct, more expensive ownership boundaries.
+
+Use `--cases mixed,delete-reinsert` to run seeded 95/5 point-read / synced
+UPDATE and synced transactional DELETE→reinsert pairs. Configure sample
+count with `--mixed-ops` and `--write-ops`. Unsuccessful cells produce a
+failure receipt and abort; no failed or short operations enter the timings.
+See [measured results and recovery outcomes](RESULTS.md).

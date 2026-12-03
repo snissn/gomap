@@ -1,5 +1,6 @@
 #include "postgres.h"
 #include <dlfcn.h>
+#include <inttypes.h>
 #include "access/reloptions.h"
 #include "access/xact.h"
 #include "catalog/pg_foreign_table_d.h"
@@ -9,6 +10,8 @@
 #include "foreign/foreign.h"
 #include "miscadmin.h"
 #include "storage/lock.h"
+#include "storage/ipc.h"
+#include "utils/guc.h"
 #include "utils/builtins.h"
 #include "utils/rel.h"
 #include "pgfdw.h"
@@ -23,138 +26,267 @@ __typeof__(&fdw_scan_open) t_scan_open;
 __typeof__(&fdw_scan_close) t_scan_close;
 __typeof__(&fdw_next) t_next;
 __typeof__(&fdw_mutate) t_mutate;
-static bool loaded, writing;
+static __typeof__(&fdw_timing) t_timing;
+static bool loaded, writing, trace_timing;
+static char pinned[49];
+static LOCKTAG pin_tag;
 static char owned[49];
 
-static void
-load_bridge(void)
+static void load_bridge(void)
 {
 	char libdir[MAXPGPATH], file[MAXPGPATH];
 	void *lib;
-	if (loaded) return;
+	if (loaded)
+		return;
 	if (!IsUnderPostmaster || process_shared_preload_libraries_in_progress)
 		elog(ERROR, "treedb_fdw requires an ordinary PostgreSQL backend");
 	get_pkglib_path(my_exec_path, libdir);
-	if (snprintf(file,sizeof(file),"%s/libtreedb_fdw_go.so",libdir) >= (int)sizeof(file))
+	if (snprintf(file, sizeof(file), "%s/libtreedb_fdw_go.so", libdir) >= (int)sizeof(file))
 		elog(ERROR, "TreeDB library path too long");
-	lib=dlopen(file,RTLD_NOW|RTLD_LOCAL);
-	if (!lib) elog(ERROR, "could not load TreeDB: %s",dlerror());
-#define LOAD(name) do { t_##name=dlsym(lib,"fdw_" #name); if (!t_##name) elog(ERROR,"TreeDB bridge missing " #name); } while (0)
-	LOAD(open); LOAD(end); LOAD(scan_open); LOAD(scan_close); LOAD(next); LOAD(mutate);
+	lib = dlopen(file, RTLD_NOW | RTLD_LOCAL);
+	if (!lib)
+		elog(ERROR, "could not load TreeDB: %s", dlerror());
+#define LOAD(name)                                                                                 \
+	do                                                                                             \
+	{                                                                                              \
+		t_##name = dlsym(lib, "fdw_" #name);                                                       \
+		if (!t_##name)                                                                             \
+			elog(ERROR, "TreeDB bridge missing " #name);                                           \
+	} while (0)
+	LOAD(open);
+	LOAD(end);
+	LOAD(timing);
+	LOAD(scan_open);
+	LOAD(scan_close);
+	LOAD(next);
+	LOAD(mutate);
 #undef LOAD
-	loaded=true; /* Go shared libraries must remain loaded. */
+	loaded = true; /* Go shared libraries must remain loaded. */
 }
 
-void
-t_check(char *error, int code)
+void t_check(char *error, int code)
 {
-	if (error) {
-		char *msg=pstrdup(error);
+	if (error)
+	{
+		char *msg = pstrdup(error);
 		free(error);
-		ereport(ERROR,(errcode(code),errmsg("TreeDB: %s",msg)));
+		ereport(ERROR, (errcode(code), errmsg("TreeDB: %s", msg)));
 	}
 }
 
-static void
-finish(XactEvent event, void *unused)
+/* Keep a dedicated session's store descriptor, never its transaction state. */
+static void unpin(void)
+{
+	if (pinned[0])
+	{
+		(void)LockRelease(&pin_tag, ExclusiveLock, true);
+		pinned[0] = 0;
+	}
+}
+static void close_session(int code, Datum arg)
+{
+	if (loaded)
+	{
+		char *e = t_end(0, 0);
+		if (e)
+			free(e);
+	}
+}
+static char *end_transaction(bool commit)
+{
+	char *e = t_end(commit, pinned[0] != 0);
+	if (trace_timing)
+	{
+		int64_t o, b, body, end, close;
+		t_timing(&o, &b, &body, &end, &close);
+		elog(LOG,
+			 "treedb_fdw timing_ns open=%" PRId64 " begin=%" PRId64 " body=%" PRId64 " end=%" PRId64
+			 " close=%" PRId64,
+			 o, b, body, end, close);
+	}
+	if (e)
+		unpin();
+	return e;
+}
+
+static void finish(XactEvent event, void *unused)
 {
 	char *error;
-	if (!owned[0]) return;
-	if (event==XACT_EVENT_PRE_PREPARE)
-		ereport(ERROR,(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),errmsg("TreeDB does not support prepared transactions")));
-	if (event==XACT_EVENT_PRE_COMMIT) {
+	if (!owned[0])
+		return;
+	if (event == XACT_EVENT_PRE_PREPARE)
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						errmsg("TreeDB does not support prepared transactions")));
+	if (event == XACT_EVENT_PRE_COMMIT)
+	{
 		/* Ordinary local writes (heap, index, catalog) assign a PG XID.
 		 * Reject even explicit XID allocation rather than reporting false atomicity. */
 		if (writing && TransactionIdIsValid(GetTopTransactionIdIfAny()))
-			ereport(ERROR,(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				errmsg("cannot commit TreeDB writes in a transaction with a PostgreSQL XID"),
-				errhint("Commit TreeDB and ordinary PostgreSQL writes in separate transactions.")));
-		error=t_end(writing ? 1 : 0);
-		owned[0]=0; writing=false;
-		t_check(error,ERRCODE_FDW_ERROR);
-	} else if (event==XACT_EVENT_ABORT || event==XACT_EVENT_PARALLEL_ABORT) {
-		error=t_end(0); owned[0]=0; writing=false;
-		if (error) {elog(WARNING,"TreeDB abort cleanup: %s",error);free(error);}
+			ereport(
+				ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("cannot commit TreeDB writes in a transaction with a PostgreSQL XID"),
+				 errhint(
+					 "Commit TreeDB and ordinary PostgreSQL writes in separate transactions.")));
+		error = end_transaction(writing);
+		owned[0] = 0;
+		writing = false;
+		t_check(error, ERRCODE_FDW_ERROR);
+	}
+	else if (event == XACT_EVENT_ABORT || event == XACT_EVENT_PARALLEL_ABORT)
+	{
+		error = end_transaction(false);
+		owned[0] = 0;
+		writing = false;
+		if (error)
+		{
+			elog(WARNING, "TreeDB abort cleanup: %s", error);
+			free(error);
+		}
 	}
 }
 
-void
-_PG_init(void)
+void _PG_init(void)
 {
-	RegisterXactCallback(finish,NULL);
+	RegisterXactCallback(finish, NULL);
+	before_shmem_exit(close_session, (Datum)0);
+	DefineCustomBoolVariable(
+		"treedb_fdw.log_timing",
+		"Report native open/begin/transaction body/end/close times in the server log.", NULL,
+		&trace_timing, false, PGC_SUSET, 0, NULL, NULL, NULL);
 }
 
-static bool
-valid_store(const char *s)
+static bool valid_store(const char *s)
 {
-	return strlen(s)>0 && strlen(s)<sizeof(owned) &&
-		strspn(s,"abcdefghijklmnopqrstuvwxyz0123456789_")==strlen(s);
+	return strlen(s) > 0 && strlen(s) < sizeof(owned) &&
+		   strspn(s, "abcdefghijklmnopqrstuvwxyz0123456789_") == strlen(s);
 }
 
-Datum
-treedb_fdw_validator(PG_FUNCTION_ARGS)
+Datum treedb_fdw_validator(PG_FUNCTION_ARGS)
 {
-	Oid catalog=PG_GETARG_OID(1);
-	List *options=untransformRelOptions(PG_GETARG_DATUM(0));
-	bool found=false;
-	if (catalog==ForeignTableRelationId && !superuser()) ereport(ERROR,(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),errmsg("only a superuser can map a TreeDB store")));
+	Oid catalog = PG_GETARG_OID(1);
+	List *options = untransformRelOptions(PG_GETARG_DATUM(0));
+	bool found = false, ownership = false;
 	ListCell *lc;
-	foreach(lc,options) {
-		DefElem *d=lfirst(lc);
-		if (catalog!=ForeignTableRelationId || strcmp(d->defname,"store")!=0 || found)
-			ereport(ERROR,(errcode(ERRCODE_FDW_INVALID_OPTION_NAME),errmsg("invalid TreeDB option: %s",d->defname)));
-		if (!valid_store(defGetString(d))) elog(ERROR,"store must be 1 to 48 lowercase ASCII letters, digits or underscores");
-		found=true;
+	if (catalog == ForeignTableRelationId && !superuser())
+		ereport(ERROR, (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+						errmsg("only a superuser can map a TreeDB store")));
+	foreach (lc, options)
+	{
+		DefElem *d = lfirst(lc);
+		if (catalog == ForeignTableRelationId && !strcmp(d->defname, "ownership") && !ownership)
+		{
+			const char *mode = defGetString(d);
+			if (strcmp(mode, "session") && strcmp(mode, "transaction"))
+				elog(ERROR, "ownership must be transaction or session");
+			ownership = true;
+			continue;
+		}
+		if (catalog != ForeignTableRelationId || strcmp(d->defname, "store") != 0 || found)
+			ereport(ERROR, (errcode(ERRCODE_FDW_INVALID_OPTION_NAME),
+							errmsg("invalid TreeDB option: %s", d->defname)));
+		if (!valid_store(defGetString(d)))
+			elog(ERROR, "store must be 1 to 48 lowercase ASCII letters, digits or underscores");
+		found = true;
 	}
-	if (catalog==ForeignTableRelationId && !found) elog(ERROR,"TreeDB foreign table requires OPTION store");
+	if (catalog == ForeignTableRelationId && !found)
+		elog(ERROR, "TreeDB foreign table requires OPTION store");
 	PG_RETURN_VOID();
 }
 
-void
-t_store(Relation rel,bool write)
+void t_store(Relation rel, bool write)
 {
-	ForeignTable *ft=GetForeignTable(RelationGetRelid(rel));
-	TupleDesc desc=RelationGetDescr(rel);
-	const char *store=NULL;
+	ForeignTable *ft = GetForeignTable(RelationGetRelid(rel));
+	TupleDesc desc = RelationGetDescr(rel);
+	const char *store = NULL;
+	bool session = false;
 	ListCell *lc;
-	LOCKTAG tag;
+	LOCKTAG tag, gate;
 	char path[MAXPGPATH];
-	static const Oid types[3]={INT8OID,INT8OID,BYTEAOID};
+	static const Oid types[3] = {INT8OID, INT8OID, BYTEAOID};
 	int j;
-	if (desc->natts!=3) elog(ERROR,"TreeDB layout requires (id bigint, bucket bigint, payload bytea)");
-	for (j=0;j<3;j++)
-		if (TupleDescAttr(desc,j)->attisdropped || TupleDescAttr(desc,j)->atttypid!=types[j])
-			elog(ERROR,"TreeDB layout requires (id bigint, bucket bigint, payload bytea)");
-	if (GetCurrentTransactionNestLevel()!=1)
-		ereport(ERROR,(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),errmsg("TreeDB access within a savepoint/subtransaction is unsupported")));
+	if (desc->natts != 3)
+		elog(ERROR, "TreeDB layout requires (id bigint, bucket bigint, payload bytea)");
+	for (j = 0; j < 3; j++)
+		if (TupleDescAttr(desc, j)->attisdropped || TupleDescAttr(desc, j)->atttypid != types[j])
+			elog(ERROR, "TreeDB layout requires (id bigint, bucket bigint, payload bytea)");
+	if (GetCurrentTransactionNestLevel() != 1)
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						errmsg("TreeDB access within a savepoint/subtransaction is unsupported")));
 	if (IsolationUsesXactSnapshot())
-		ereport(ERROR,(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),errmsg("TreeDB FDW currently requires READ COMMITTED")));
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						errmsg("TreeDB FDW currently requires READ COMMITTED")));
 	if (write && XactReadOnly)
-		ereport(ERROR,(errcode(ERRCODE_READ_ONLY_SQL_TRANSACTION),errmsg("read-only transaction")));
-	foreach(lc,ft->options) {
-		DefElem *d=lfirst(lc);
-		if (!strcmp(d->defname,"store")) store=defGetString(d);
+		ereport(ERROR,
+				(errcode(ERRCODE_READ_ONLY_SQL_TRANSACTION), errmsg("read-only transaction")));
+	foreach (lc, ft->options)
+	{
+		DefElem *d = lfirst(lc);
+		if (!strcmp(d->defname, "store"))
+			store = defGetString(d);
+		if (!strcmp(d->defname, "ownership"))
+			session = !strcmp(defGetString(d), "session");
 	}
-	if (!store || !valid_store(store)) elog(ERROR,"invalid TreeDB store");
-	if (owned[0] && strcmp(owned,store))
-		ereport(ERROR,(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),errmsg("only one TreeDB store per transaction is supported")));
-	if (!owned[0]) {
+	if (!store || !valid_store(store))
+		elog(ERROR, "invalid TreeDB store");
+	if (pinned[0] && (strcmp(pinned, store) || !session))
+		ereport(
+			ERROR,
+			(errcode(ERRCODE_OBJECT_IN_USE),
+			 errmsg("this backend is dedicated to TreeDB store %s; disconnect to release ownership",
+					pinned)));
+	if (owned[0] && (strcmp(owned, store) || session != (pinned[0] != 0)))
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						errmsg("only one TreeDB store per transaction is supported")));
+	if (!owned[0])
+	{
 		load_bridge();
-		if (snprintf(path,sizeof(path),"%s/treedb_fdw_%u_%s",DataDir,MyDatabaseId,store)>=(int)sizeof(path))
-			elog(ERROR,"TreeDB path too long");
+		if (snprintf(path, sizeof(path), "%s/treedb_fdw_%u_%s", DataDir, MyDatabaseId, store) >=
+			(int)sizeof(path))
+			elog(ERROR, "TreeDB path too long");
 		/* Extension-specific key namespace; hash collisions only serialize unrelated stores. */
-		SET_LOCKTAG_ADVISORY(tag,MyDatabaseId,0x54524442U,hash_any((const unsigned char *)store,strlen(store)),65534);
-		(void)LockAcquire(&tag,ExclusiveLock,false,false);
-		t_check(t_open(path),ERRCODE_FDW_UNABLE_TO_ESTABLISH_CONNECTION);
-		strlcpy(owned,store,sizeof(owned));
+		SET_LOCKTAG_ADVISORY(tag, MyDatabaseId, 0x54524442U,
+							 hash_any((const unsigned char *)store, strlen(store)), 65534);
+		/* Disjoint lock keys isolate ordinary transaction queuing from the optional
+		 * dedicated-session lease. A competing lease fails promptly even if idle. */
+		SET_LOCKTAG_ADVISORY(gate, MyDatabaseId, 0x54524442U,
+							 hash_any((const unsigned char *)store, strlen(store)), 65533);
+		if (!pinned[0])
+		{
+			char *error;
+			if (LockAcquire(&gate, session ? ExclusiveLock : ShareLock, session, true) ==
+				LOCKACQUIRE_NOT_AVAIL)
+				ereport(ERROR,
+						(errcode(ERRCODE_LOCK_NOT_AVAILABLE),
+						 errmsg("TreeDB store is busy with an incompatible ownership lease")));
+			if (!session)
+				(void)LockAcquire(&tag, ExclusiveLock, false, false);
+			error = t_open(path);
+			if (error && session)
+				(void)LockRelease(&gate, ExclusiveLock, true);
+			t_check(error, ERRCODE_FDW_UNABLE_TO_ESTABLISH_CONNECTION);
+			if (session)
+			{
+				pin_tag = gate;
+				strlcpy(pinned, store, sizeof(pinned));
+			}
+		}
+		else
+		{
+			char *error = t_open(path);
+			if (error)
+				unpin();
+			t_check(error, ERRCODE_FDW_ERROR);
+		}
+		strlcpy(owned, store, sizeof(owned));
 	}
-	writing|=write;
+	writing |= write;
 }
 
-Datum
-treedb_fdw_handler(PG_FUNCTION_ARGS)
+Datum treedb_fdw_handler(PG_FUNCTION_ARGS)
 {
-	FdwRoutine *r=makeNode(FdwRoutine);
-	t_register_scans(r);t_register_writes(r);
+	FdwRoutine *r = makeNode(FdwRoutine);
+	t_register_scans(r);
+	t_register_writes(r);
 	PG_RETURN_POINTER(r);
 }

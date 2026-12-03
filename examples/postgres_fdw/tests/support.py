@@ -1,5 +1,6 @@
 """Local, disposable PostgreSQL and synchronous libpq for the FDW test drivers."""
 
+from contextlib import contextmanager
 import ctypes as C
 import ctypes.util
 import os
@@ -209,8 +210,24 @@ class Cluster:
         if stop_error:
             raise RuntimeError(f"private cluster cleanup failed; preserved {self.data}") from stop_error
 
+    @contextmanager
     def connection(self):
-        return Conn(self.pq, self.port, self.password)
+        pid = None
+        try:
+            with Conn(self.pq, self.port, self.password) as db:
+                if getattr(self.args, "ownership", "transaction") == "session":
+                    pid = int(db.scalar("SELECT pg_backend_pid()"))
+                yield db
+        finally:
+            if pid is not None:
+                # PQfinish writes Terminate, but the server may not have exited
+                # yet. Wait outside the timed cell before another lease attempt.
+                until = time.monotonic() + 5
+                proc = Path(f"/proc/{pid}")
+                while proc.exists() and time.monotonic() < until:
+                    time.sleep(.003)
+                if proc.exists():
+                    raise RuntimeError(f"test backend {pid} did not exit after disconnect")
 
     def postmaster(self):
         return int((self.data / "postmaster.pid").read_text().splitlines()[0])
@@ -241,6 +258,8 @@ def common_args(parser):
     parser.add_argument("--pg-sharedir", type=Path, help="optional initdb -L")
     parser.add_argument("--work-dir", type=Path, default=Path("/tmp"),
                         help="scratch filesystem for generated disposable PGDATA")
+    parser.add_argument("--ownership", choices=("transaction", "session"), default="transaction",
+                        help="TreeDB store lease; session mode requires dedicated single client")
     parser.add_argument("--output", type=Path, required=True,
                         help="new directory for results, oracle data and server logs")
 
@@ -257,7 +276,7 @@ def fix_paths(args):
     args.output.mkdir()
 
 
-def create_tables(db, native=True, foreign=True):
+def create_tables(db, native=True, foreign=True, ownership="transaction"):
     schema = "id bigint NOT NULL, bucket bigint NOT NULL, payload bytea NOT NULL"
     if native:
         db.query(f"CREATE TABLE heap_t ({schema}, PRIMARY KEY (id))")
@@ -265,4 +284,7 @@ def create_tables(db, native=True, foreign=True):
     if foreign:
         db.query("CREATE EXTENSION treedb_fdw")
         db.query("CREATE SERVER s FOREIGN DATA WRAPPER treedb_fdw")
-        db.query(f"CREATE FOREIGN TABLE foreign_t ({schema}) SERVER s OPTIONS (store 'bench')")
+        opts = "store 'bench'"
+        if ownership == "session":
+            opts += ", ownership 'session'"
+        db.query(f"CREATE FOREIGN TABLE foreign_t ({schema}) SERVER s OPTIONS ({opts})")

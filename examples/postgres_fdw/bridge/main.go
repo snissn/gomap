@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"time"
 	"unsafe"
 
 	td "github.com/snissn/gomap/TreeDB"
@@ -52,29 +53,49 @@ func key(k byte, nums ...int64) []byte {
 }
 func num(b []byte) int64 { return int64(binary.BigEndian.Uint64(b) ^ (1 << 63)) }
 
+var dbPath string
+var openNS, beginNS, bodyNS, endNS, closeNS int64
+var started time.Time
+
 //export fdw_open
 func fdw_open(path *C.char) *C.char {
-	if db != nil {
+	dir := C.GoString(path)
+	if tx != nil || (db != nil && dbPath != dir) {
 		return errstr(errors.New("unexpected active TreeDB handle"))
 	}
-	o := td.OptionsFor(td.ProfileCommandWALDurable, C.GoString(path))
-	o.MemtableMode = "cow_btree"
+	openNS, beginNS, bodyNS, endNS, closeNS = 0, 0, 0, 0, 0
 	var e error
-	db, e = td.Open(o)
-	if e != nil {
-		db = nil
-		return errstr(e)
+	if db == nil {
+		o := td.OptionsFor(td.ProfileCommandWALDurable, dir)
+		o.MemtableMode = "cow_btree"
+		// A backend handoff repeatedly opens and closes a writable store. Keeping
+		// index leaves in the pager avoids creating a new value-log leaf segment
+		// at each checkpoint and exhausting the COW snapshot resource budget.
+		// This is a layout choice, not a weaker acknowledgement or WAL policy.
+		o.IndexOuterLeavesInValueLog = false
+		t := time.Now()
+		db, e = td.Open(o)
+		openNS = time.Since(t).Nanoseconds()
+		if e != nil {
+			db = nil
+			return errstr(e)
+		}
+		dbPath = dir
 	}
+	t := time.Now()
 	tx, e = db.NewConditionalTxnWithSnapshot()
+	beginNS = time.Since(t).Nanoseconds()
 	if e != nil {
 		_ = db.Close()
 		db = nil
+		dbPath = ""
 	}
+	started = time.Now()
 	return errstr(e)
 }
 
 //export fdw_end
-func fdw_end(commit C.int) *C.char {
+func fdw_end(commit, retain C.int) *C.char {
 	for i := range scans {
 		stop(i)
 	}
@@ -82,17 +103,40 @@ func fdw_end(commit C.int) *C.char {
 		return nil
 	}
 	var e error
-	if commit != 0 {
-		e = tx.CommitSync()
-	} else {
-		e = tx.Close()
+	if tx != nil {
+		t := time.Now()
+		bodyNS = t.Sub(started).Nanoseconds()
+		if commit != 0 {
+			e = tx.CommitSync()
+			if e != nil {
+				_ = tx.Close()
+			}
+		} else {
+			e = tx.Close()
+		}
+		endNS = time.Since(t).Nanoseconds()
+		tx = nil
 	}
-	if ce := db.Close(); e == nil {
-		e = ce
+	if retain == 0 || e != nil {
+		t := time.Now()
+		ce := db.Close()
+		closeNS = time.Since(t).Nanoseconds()
+		if e == nil {
+			e = ce
+		}
+		db = nil
+		dbPath = ""
 	}
-	db = nil
-	tx = nil
 	return errstr(e)
+}
+
+//export fdw_timing
+func fdw_timing(o, b, body, end, close *C.int64_t) {
+	*o = C.int64_t(openNS)
+	*b = C.int64_t(beginNS)
+	*body = C.int64_t(bodyNS)
+	*end = C.int64_t(endNS)
+	*close = C.int64_t(closeNS)
 }
 
 //export fdw_mutate
@@ -102,6 +146,7 @@ func fdw_mutate(op C.int, id, bucket C.int64_t, p unsafe.Pointer, n C.int, dup *
 	}
 	*dup = 0
 	k := key(primary, int64(id))
+	var prior rowShape
 	old, e := tx.Get(k)
 	if (old == nil && e == nil) || errors.Is(e, td.ErrKeyNotFound) {
 		if op != 1 {
@@ -114,10 +159,11 @@ func fdw_mutate(op C.int, id, bucket C.int64_t, p unsafe.Pointer, n C.int, dup *
 			*dup = 1
 			return errstr(errors.New("duplicate TreeDB id"))
 		}
-		if len(old) < 8 {
-			return errstr(errors.New("invalid stored TreeDB row"))
+		prior, e = parseRow(old)
+		if e != nil {
+			return errstr(e)
 		}
-		prev := num(old)
+		prev := prior.bucket
 		if op == 3 || prev != int64(bucket) {
 			if e = tx.Delete(key(secondary, prev, int64(id))); e != nil {
 				return errstr(e)
@@ -125,16 +171,15 @@ func fdw_mutate(op C.int, id, bucket C.int64_t, p unsafe.Pointer, n C.int, dup *
 		}
 	}
 	if op == 3 {
+		if e = removeChunks(tx, int64(id), 0, chunkCount(prior.n)); e != nil {
+			return errstr(e)
+		}
 		return errstr(tx.Delete(k))
 	}
-	// Set copies the provided bytes; no Go pointers cross into PostgreSQL.
-	value := make([]byte, 8+int(n))
-	binary.BigEndian.PutUint64(value, uint64(bucket)^(1<<63))
-	copy(value[8:], unsafe.Slice((*byte)(p), int(n)))
-	if e = tx.Set(k, value); e != nil {
+	if e = writeData(tx, int64(id), int64(bucket), unsafe.Slice((*byte)(p), int(n)), prior.n); e != nil {
 		return errstr(e)
 	}
-	if op == 1 || num(old) != int64(bucket) {
+	if op == 1 || prior.bucket != int64(bucket) {
 		e = tx.Set(key(secondary, int64(bucket), int64(id)), []byte{1})
 	}
 	return errstr(e)
@@ -202,7 +247,7 @@ func fdw_next(i C.uint64_t, present *C.int, id, bucket *C.int64_t, p *unsafe.Poi
 		return errstr(errors.New("no active TreeDB cursor"))
 	}
 	var v []byte
-	var rid int64
+	var rid, expectedBucket int64
 	if s.point != nil {
 		v = s.point
 		s.point = nil
@@ -222,9 +267,7 @@ func fdw_next(i C.uint64_t, present *C.int, id, bucket *C.int64_t, p *unsafe.Poi
 			if e != nil {
 				return errstr(fmt.Errorf("secondary key without primary: %w", e))
 			}
-			if len(v) < 8 || num(v) != num(k[1:]) {
-				return errstr(errors.New("secondary entry does not match row"))
-			}
+			expectedBucket = num(k[1:])
 		} else {
 			if len(k) != 9 || k[0] != primary {
 				return errstr(errors.New("invalid primary key"))
@@ -236,15 +279,23 @@ func fdw_next(i C.uint64_t, present *C.int, id, bucket *C.int64_t, p *unsafe.Poi
 	} else {
 		return nil
 	}
-	if len(v) < 8 {
-		return errstr(errors.New("invalid row length"))
+	r, e := parseRow(v)
+	if e != nil {
+		return errstr(e)
+	}
+	if s.kind == secondary && r.bucket != expectedBucket {
+		return errstr(errors.New("secondary entry does not match row"))
+	}
+	payload, e := readData(tx, rid, r)
+	if e != nil {
+		return errstr(e)
 	}
 	*id = C.int64_t(rid)
-	*bucket = C.int64_t(num(v))
+	*bucket = C.int64_t(r.bucket)
 	*present = 1
-	*n = C.size_t(len(v) - 8)
-	if len(v) > 8 {
-		*p = C.CBytes(v[8:])
+	*n = C.size_t(len(payload))
+	if len(payload) != 0 {
+		*p = C.CBytes(payload)
 	}
 	return nil
 }

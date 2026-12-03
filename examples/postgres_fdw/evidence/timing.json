@@ -1,0 +1,38 @@
+{
+  "transaction_point": {
+    "open": 15481.9055,
+    "begin": 121.8435,
+    "body": 110.416,
+    "end": 4.712,
+    "close": 946.163,
+    "client": 17265.7685,
+    "samples": 60
+  },
+  "transaction_update": {
+    "open": 15988.823,
+    "begin": 139.2195,
+    "body": 138.3375,
+    "end": 509.5365,
+    "close": 10090.091,
+    "client": 28205.582,
+    "samples": 60
+  },
+  "session_point": {
+    "open": 0.0,
+    "begin": 9.0435,
+    "body": 14.1915,
+    "end": 1.276,
+    "close": 0.0,
+    "client": 151.7885,
+    "samples": 60
+  },
+  "session_update": {
+    "open": 0.0,
+    "begin": 8.9735,
+    "body": 17.2355,
+    "end": 286.791,
+    "close": 0.0,
+    "client": 455.981,
+    "samples": 60
+  }
+}

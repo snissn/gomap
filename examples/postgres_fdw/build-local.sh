@@ -11,4 +11,3 @@ CGO_ENABLED=1 go build -tags postgres_fdw -trimpath -buildvcs=false -buildmode=c
   -I"$1" -Ibuild extension.c scan.c modify.c -ldl -o build/treedb_fdw.so
 install -m755 build/treedb_fdw.so build/libtreedb_fdw_go.so "$2/"
 install -m644 treedb_fdw.control treedb_fdw--0.1.sql "$3/extension/"
-
