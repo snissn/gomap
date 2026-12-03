@@ -190,3 +190,71 @@ func TestMongoCreateIndexesIdempotentIntegralFloatPartialFilter(t *testing.T) {
 	// must be idempotent even though stored metadata canonicalizes 10.0 -> int64(10).
 	assertOK(t, serveCommand(t, s, 601, cmd))
 }
+
+func TestMongoListIndexesGroupsSameFieldPartialFilterOperators(t *testing.T) {
+	db, err := backenddb.Open(backenddb.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	s := NewServer()
+	s.Collections = collections.NewCollectionManager(db)
+	defer func() { _ = s.Collections.Close() }()
+
+	assertOK(t, serveCommand(t, s, 700, bson.D{
+		{Key: "create", Value: "ranged_scores"},
+		{Key: "$db", Value: "app"},
+	}))
+	assertOK(t, serveCommand(t, s, 701, bson.D{
+		{Key: "createIndexes", Value: "ranged_scores"},
+		{Key: "indexes", Value: bson.A{
+			bson.D{
+				{Key: "name", Value: "score_band_idx"},
+				{Key: "key", Value: bson.D{{Key: "score", Value: int32(1)}}},
+				{Key: "treedbValueType", Value: "int64"},
+				{Key: "partialFilterExpression", Value: bson.D{
+					{Key: "score", Value: bson.D{
+						{Key: "$gte", Value: int32(10)},
+						{Key: "$lt", Value: int32(20)},
+					}},
+				}},
+			},
+		}},
+		{Key: "$db", Value: "app"},
+	}))
+
+	listed := cursorFirstBatch(t, serveCommand(t, s, 702, bson.D{
+		{Key: "listIndexes", Value: "ranged_scores"},
+		{Key: "$db", Value: "app"},
+	}))
+	var found bson.Raw
+	for _, raw := range listed {
+		if raw.Lookup("name").StringValue() == "score_band_idx" {
+			found = raw
+			break
+		}
+	}
+	if len(found) == 0 {
+		t.Fatalf("score_band_idx not found in listIndexes: %+v", listed)
+	}
+	pfDoc, ok := found.Lookup("partialFilterExpression").DocumentOK()
+	if !ok {
+		t.Fatalf("missing partialFilterExpression in listIndexes entry: %v", found)
+	}
+	elems, err := pfDoc.Elements()
+	if err != nil {
+		t.Fatalf("partialFilterExpression.Elements: %v", err)
+	}
+	if len(elems) != 1 || elems[0].Key() != "score" {
+		t.Fatalf("expected exactly one top-level score key, got %d keys (%v)", len(elems), pfDoc)
+	}
+	opsDoc, ok := elems[0].Value().DocumentOK()
+	if !ok {
+		t.Fatalf("expected score value to be a BSON document, got %v", elems[0].Value())
+	}
+	gteVal, gteOK := opsDoc.Lookup("$gte").Int64OK()
+	ltVal, ltOK := opsDoc.Lookup("$lt").Int64OK()
+	if !gteOK || gteVal != 10 || !ltOK || ltVal != 20 {
+		t.Fatalf("expected grouped {$gte: 10, $lt: 20}, got %v", opsDoc)
+	}
+}

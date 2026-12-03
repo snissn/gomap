@@ -182,26 +182,37 @@ func formatMongoPartialFilterExpression(filter *collections.IndexPartialFilter) 
 		return nil
 	}
 	out := make(bson.D, 0, len(filter.Conditions))
+	fieldIdx := make(map[string]int, len(filter.Conditions))
 	for _, c := range filter.Conditions {
+		var opElem bson.E
 		switch c.Op {
 		case collections.IndexPartialOpEq:
-			out = append(out, bson.E{Key: c.Field, Value: bson.D{{Key: "$eq", Value: c.Value}}})
+			opElem = bson.E{Key: "$eq", Value: c.Value}
 		case collections.IndexPartialOpNe:
-			out = append(out, bson.E{Key: c.Field, Value: bson.D{{Key: "$ne", Value: c.Value}}})
+			opElem = bson.E{Key: "$ne", Value: c.Value}
 		case collections.IndexPartialOpGt:
-			out = append(out, bson.E{Key: c.Field, Value: bson.D{{Key: "$gt", Value: c.Value}}})
+			opElem = bson.E{Key: "$gt", Value: c.Value}
 		case collections.IndexPartialOpGte:
-			out = append(out, bson.E{Key: c.Field, Value: bson.D{{Key: "$gte", Value: c.Value}}})
+			opElem = bson.E{Key: "$gte", Value: c.Value}
 		case collections.IndexPartialOpLt:
-			out = append(out, bson.E{Key: c.Field, Value: bson.D{{Key: "$lt", Value: c.Value}}})
+			opElem = bson.E{Key: "$lt", Value: c.Value}
 		case collections.IndexPartialOpLte:
-			out = append(out, bson.E{Key: c.Field, Value: bson.D{{Key: "$lte", Value: c.Value}}})
+			opElem = bson.E{Key: "$lte", Value: c.Value}
 		case collections.IndexPartialOpIn:
 			arr := make(bson.A, len(c.Values))
 			copy(arr, c.Values)
-			out = append(out, bson.E{Key: c.Field, Value: bson.D{{Key: "$in", Value: arr}}})
+			opElem = bson.E{Key: "$in", Value: arr}
 		case collections.IndexPartialOpExists:
-			out = append(out, bson.E{Key: c.Field, Value: bson.D{{Key: "$exists", Value: c.Value}}})
+			opElem = bson.E{Key: "$exists", Value: c.Value}
+		default:
+			continue
+		}
+		if idx, exists := fieldIdx[c.Field]; exists {
+			ops := out[idx].Value.(bson.D)
+			out[idx].Value = append(ops, opElem)
+		} else {
+			fieldIdx[c.Field] = len(out)
+			out = append(out, bson.E{Key: c.Field, Value: bson.D{opElem}})
 		}
 	}
 	return out
