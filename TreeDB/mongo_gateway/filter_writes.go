@@ -356,9 +356,35 @@ func (s *Server) deleteMongoFilterOneWithBudget(col *collections.Collection, pla
 
 func (s *Server) findAndModifyFilterExisting(col *collections.Collection, item mongoUpdateItem, newImage bool, projection compiledProjection) (before, after wire.Document, matched bool, err error) {
 	for attempt := 0; attempt < mongoFilterWriteMaxAttempts; attempt++ {
-		key, found, err := s.selectMongoFilterWriteKey(col, item.plan)
-		if err != nil || !found {
-			return nil, nil, false, err
+		var (
+			key   []byte
+			found bool
+		)
+		if item.plan.sort.field != "" || len(item.plan.sort.terms) > 0 {
+			sortPlan := finalizeFindPlan(findPlan{
+				predicates:  item.plan.predicates,
+				orBranches:  item.plan.orBranches,
+				norBranches: item.plan.norBranches,
+				sort:        item.plan.sort,
+				limit:       1,
+			})
+			res, findErr := s.executeFind(col, sortPlan)
+			if findErr != nil {
+				return nil, nil, false, findErr
+			}
+			if len(res.docs) == 0 {
+				return nil, nil, false, nil
+			}
+			key, _, err = prepareInsertDocument(res.docs[0], col.MetaView().Options.DocumentFormat)
+			if err != nil {
+				return nil, nil, false, err
+			}
+			found = true
+		} else {
+			key, found, err = s.selectMongoFilterWriteKey(col, item.plan)
+			if err != nil || !found {
+				return nil, nil, false, err
+			}
 		}
 		if s.filterWriteSelectedHook != nil {
 			s.filterWriteSelectedHook()
