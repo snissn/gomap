@@ -103,7 +103,7 @@ func ExecInsert(
 			default:
 				return 0, fmt.Errorf("%w: INSERT doc column must be JSON string or bytes", ErrSyntax)
 			}
-			encoded, err := encodeRawDocForFormat(raw, format)
+			encoded, err := encodeRawDocForFormat(raw, format, ids[ri])
 			if err != nil {
 				return 0, err
 			}
@@ -119,6 +119,9 @@ func ExecInsert(
 					return 0, err
 				}
 				setNestedMap(docMap, colName, queryValueToGo(v))
+			}
+			if format == collections.DocumentFormatBSON && len(ids[ri]) > 0 {
+				docMap["_id"] = string(ids[ri])
 			}
 			encoded, err := encodeMapForFormat(docMap, format)
 			if err != nil {
@@ -870,7 +873,7 @@ func queryValueToGo(v query.Value) any {
 	}
 }
 
-func encodeRawDocForFormat(raw []byte, format collections.DocumentFormat) ([]byte, error) {
+func encodeRawDocForFormat(raw []byte, format collections.DocumentFormat, id []byte) ([]byte, error) {
 	switch format {
 	case collections.DocumentFormatBSON:
 		trimmed := bytes.TrimSpace(raw)
@@ -879,7 +882,25 @@ func encodeRawDocForFormat(raw []byte, format collections.DocumentFormat) ([]byt
 			if err := json.Unmarshal(trimmed, &m); err != nil {
 				return nil, err
 			}
+			if m == nil {
+				m = make(map[string]any)
+			}
+			if len(id) > 0 {
+				if _, exists := m["_id"]; !exists {
+					m["_id"] = string(id)
+				}
+			}
 			return bson.Marshal(m)
+		}
+		if len(id) > 0 && len(raw) > 0 {
+			m, err := unmarshalBSONToMap(raw)
+			if err != nil {
+				return nil, err
+			}
+			if _, exists := m["_id"]; !exists {
+				m["_id"] = string(id)
+				return bson.Marshal(m)
+			}
 		}
 		return raw, nil
 	default:
