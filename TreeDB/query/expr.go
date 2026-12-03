@@ -704,13 +704,25 @@ func (ce *CompiledExpr) evalBinary(tuple []Value, meta RowMeta, arena *ByteArena
 			return NullValue(), nil
 		}
 		if lv.Kind == KindInt64 && rv.Kind == KindInt64 {
+			a, b := lv.I64, rv.I64
 			switch ce.binOp {
 			case OpAdd:
-				return Int64Value(lv.I64 + rv.I64), nil
+				if semantics == NullSemanticsMongo && ((b > 0 && a > math.MaxInt64-b) || (b < 0 && a < math.MinInt64-b)) {
+					return Float64Value(float64(a) + float64(b)), nil
+				}
+				return Int64Value(a + b), nil
 			case OpSub:
-				return Int64Value(lv.I64 - rv.I64), nil
+				if semantics == NullSemanticsMongo && ((b < 0 && a > math.MaxInt64+b) || (b > 0 && a < math.MinInt64+b)) {
+					return Float64Value(float64(a) - float64(b)), nil
+				}
+				return Int64Value(a - b), nil
 			case OpMul:
-				return Int64Value(lv.I64 * rv.I64), nil
+				if semantics == NullSemanticsMongo && a != 0 && b != 0 {
+					if (a == math.MinInt64 && b == -1) || (b == math.MinInt64 && a == -1) || (a*b)/b != a {
+						return Float64Value(float64(a) * float64(b)), nil
+					}
+				}
+				return Int64Value(a * b), nil
 			case OpDiv:
 				if rv.I64 == 0 {
 					return NullValue(), nil

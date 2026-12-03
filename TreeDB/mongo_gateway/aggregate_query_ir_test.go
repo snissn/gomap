@@ -2417,3 +2417,77 @@ func TestMongoGatewayAggregateReviewFixesRound9(t *testing.T) {
 		}
 	})
 }
+
+func TestMongoGatewayAggregateReviewFixesRound10(t *testing.T) {
+	_, client, cleanup := startOfficialDriverServerWithOptions(t, collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	coll := client.Database("r10agg").Collection("docs")
+	if _, err := coll.InsertMany(ctx, []any{
+		bson.D{{Key: "_id", Value: "d1"}, {Key: "x", Value: int32(1)}},
+		bson.D{{Key: "_id", Value: "d2"}, {Key: "x", Value: int32(2)}},
+	}); err != nil {
+		t.Fatalf("InsertMany: %v", err)
+	}
+
+	t.Run("ArrayGroupIDExpr", func(t *testing.T) {
+		cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$group", Value: bson.D{{Key: "_id", Value: bson.A{"$x"}}, {Key: "n", Value: bson.D{{Key: "$sum", Value: int32(1)}}}}}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate array group _id: %v", err)
+		}
+		var rows []bson.M
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("All: %v", err)
+		}
+		if len(rows) != 2 {
+			t.Fatalf("got %d groups, want 2: %+v", len(rows), rows)
+		}
+	})
+
+	t.Run("SingleOperandBoolCoercion", func(t *testing.T) {
+		cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$match", Value: bson.D{{Key: "_id", Value: "d1"}}}},
+			{{Key: "$project", Value: bson.D{
+				{Key: "_id", Value: int32(0)},
+				{Key: "a", Value: bson.D{{Key: "$and", Value: bson.A{"$x"}}}},
+				{Key: "o", Value: bson.D{{Key: "$or", Value: bson.A{"$x"}}}},
+			}}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate single-op bool: %v", err)
+		}
+		var rows []bson.M
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("All: %v", err)
+		}
+		if len(rows) != 1 || rows[0]["a"] != true || rows[0]["o"] != true {
+			t.Fatalf("got %+v, want a=true o=true", rows)
+		}
+	})
+
+	t.Run("Int64OverflowPromotesToFloat64", func(t *testing.T) {
+		cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$match", Value: bson.D{{Key: "_id", Value: "d1"}}}},
+			{{Key: "$project", Value: bson.D{
+				{Key: "_id", Value: int32(0)},
+				{Key: "v", Value: bson.D{{Key: "$add", Value: bson.A{int64(9223372036854775807), int64(1)}}}},
+			}}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate overflow add: %v", err)
+		}
+		var rows []bson.M
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("All: %v", err)
+		}
+		f, ok := rows[0]["v"].(float64)
+		if len(rows) != 1 || !ok || f <= 0 {
+			t.Fatalf("got v=%T(%v), want positive float64", rows[0]["v"], rows[0]["v"])
+		}
+	})
+}

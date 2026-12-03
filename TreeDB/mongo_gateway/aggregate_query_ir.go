@@ -1116,6 +1116,13 @@ func parseGroupStage(doc wire.Document) (*query.GroupBySpec, mongoAggregateGroup
 						compositeKeys = append(compositeKeys, ie.Key())
 					}
 				}
+			case bson.TypeArray:
+				idExpr, err := compileMongoAggExpr(val)
+				if err != nil {
+					return nil, groupIDNone, bson.RawValue{}, nil, err
+				}
+				idKind = groupIDSingle
+				spec.Keys = []query.NamedExpr{{Name: "__treedb_group_id", Expr: idExpr}}
 			default:
 				idKind = groupIDConst
 				constVal = cloneBSONRawValue(val)
@@ -1834,6 +1841,9 @@ func compileFoldBinaryExpr(binOp query.BinaryOp, val bson.RawValue, opName strin
 		return nil, fmt.Errorf("Mongo gateway aggregate %s requires at least 1 argument", opName)
 	}
 	acc := args[0]
+	if len(args) == 1 && (binOp == query.OpAnd || binOp == query.OpOr) {
+		return query.And(acc, query.Lit(query.BoolValue(true))), nil
+	}
 	for i := 1; i < len(args); i++ {
 		acc = query.Bin(binOp, acc, args[i])
 	}
