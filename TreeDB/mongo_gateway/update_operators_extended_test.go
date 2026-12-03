@@ -222,6 +222,16 @@ func TestExtendedUpdateOperatorsEdgeCases(t *testing.T) {
 	})
 	assertCommandError(t, maxArr, "BadValue")
 
+	minBin := serveCommand(t, server, 321, bson.D{
+		{Key: "update", Value: "edge"},
+		{Key: "updates", Value: bson.A{bson.D{
+			{Key: "q", Value: bson.D{{Key: "_id", Value: "r1"}}},
+			{Key: "u", Value: bson.D{{Key: "$min", Value: bson.D{{Key: "b", Value: bson.Binary{Subtype: 0, Data: []byte{1}}}}}}},
+		}}},
+		{Key: "$db", Value: "edgedb"},
+	})
+	assertCommandError(t, minBin, "BadValue")
+
 	// 5. $pullAll comparison work must enforce the shared equality budget before mutation.
 	bigArr := make(bson.A, 350)
 	for i := range bigArr {

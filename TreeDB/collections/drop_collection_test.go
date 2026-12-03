@@ -244,3 +244,60 @@ func TestDropCollectionRetiresCoordinatorDomains(t *testing.T) {
 		t.Fatalf("expected 0 retained coordinator domains after drop cycles, got %d", len(domains))
 	}
 }
+
+func TestDropCollectionRetiresDomainsAcrossManagers(t *testing.T) {
+	dir := t.TempDir()
+	db, err := backenddb.Open(backenddb.Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	mgrA := NewCollectionManager(db)
+	mgrB := NewCollectionManager(db)
+	meta := &CollectionMeta{
+		Name: "app.shared_drop",
+		Options: CollectionOptions{
+			DocumentFormat:        DocumentFormatJSON,
+			BufferedIndexedWrites: true,
+		},
+		Indexes: []IndexDefinition{
+			{Name: "tag_1", Field: "tag", ValueType: IndexValueString},
+		},
+	}
+	if _, err := mgrA.CreateCollection(meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	colB, err := mgrB.OpenCollection(meta.Name)
+	if err != nil {
+		t.Fatalf("mgrB OpenCollection: %v", err)
+	}
+	// Buffer a JSON insert through manager B without flushing.
+	if _, err := colB.Insert([]byte("k1"), []byte(`{"_id":"k1","tag":"stale"}`)); err != nil {
+		t.Fatalf("colB Insert: %v", err)
+	}
+
+	// Drop and recreate through manager A.
+	dropped, err := mgrA.DropCollection(meta.Name)
+	if err != nil || !dropped {
+		t.Fatalf("mgrA DropCollection dropped=%v err=%v", dropped, err)
+	}
+	if _, err := mgrA.CreateCollection(meta); err != nil {
+		t.Fatalf("mgrA recreate CreateCollection: %v", err)
+	}
+
+	// Flushing manager B's stale handle must NOT resurrect k1 in the recreated collection.
+	_ = colB.Flush()
+
+	recreated, err := mgrA.OpenCollection(meta.Name)
+	if err != nil {
+		t.Fatalf("mgrA reopen: %v", err)
+	}
+	doc, err := recreated.Get([]byte("k1"))
+	if err != nil {
+		t.Fatalf("recreated Get: %v", err)
+	}
+	if len(doc) != 0 {
+		t.Fatalf("stale sibling manager Flush resurrected dropped document: %q", doc)
+	}
+}

@@ -246,10 +246,10 @@ func coveringIndexValueToBSON(valueType collections.IndexValueType, v collection
 	case collections.ProjectedScalarString:
 		return v.String, true
 	case collections.ProjectedScalarInt64:
-		if valueType != collections.IndexValueInt64 {
-			return nil, false
-		}
-		return v.Int64, true
+		// Both BSON v2 and legacy IndexValueInt64 encode int32 and int64 with the
+		// same key representation; fall back to document reads so distinct
+		// preserves the exact stored integer BSON type.
+		return nil, false
 	case collections.ProjectedScalarFloat64:
 		if valueType != collections.IndexValueDouble {
 			return nil, false

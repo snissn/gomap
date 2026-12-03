@@ -39,8 +39,21 @@ func (m *CollectionManager) dropCollectionWithCommandWALIntent(name string, repl
 		return false, fmt.Errorf("collections: nil manager")
 	}
 
-	// Verify the collection exists before stopping its write domain so a
-	// catalog-load error or missing collection never leaves a live collection
+	var (
+		coord        *collectionSchemaCoordinator
+		unlockSchema = func() {}
+	)
+	if replay == nil {
+		coord = collectionSchemaCoordinatorForDBCollection(m.db, name)
+		if coord != nil {
+			coord.schemaMu.Lock()
+			unlockSchema = coord.schemaMu.Unlock
+		}
+	}
+	defer unlockSchema()
+
+	// Verify the collection exists before flushing or stopping write domains so
+	// a catalog-load error or missing collection never leaves a live collection
 	// unwritable.
 	snap := m.db.AcquireSnapshot()
 	if snap == nil {
@@ -60,13 +73,32 @@ func (m *CollectionManager) dropCollectionWithCommandWALIntent(name string, repl
 		return false, nil
 	}
 
-	// Flush buffered writes and stop any update combiner for this collection so
-	// buffered state cannot resurrect or race with a subsequent recreate.
+	// Flush and stop every write domain registered for this namespace across all
+	// CollectionManagers sharing m.db while holding schemaMu so buffered writes
+	// from sibling managers cannot resurrect documents after recreate.
+	var retiringDomains []*collectionWriteDomain
 	if replay == nil {
-		if err := m.FlushAll(); err != nil {
-			return false, err
+		seenDomains := make(map[*collectionWriteDomain]struct{})
+		if coord != nil {
+			for _, domain := range coord.snapshotDomains() {
+				if domain != nil {
+					if _, dup := seenDomains[domain]; !dup {
+						seenDomains[domain] = struct{}{}
+						retiringDomains = append(retiringDomains, domain)
+					}
+				}
+			}
 		}
-		if domain := m.existingWriteDomainForCollection(name); domain != nil {
+		if localDomain := m.existingWriteDomainForCollection(name); localDomain != nil {
+			if _, dup := seenDomains[localDomain]; !dup {
+				seenDomains[localDomain] = struct{}{}
+				retiringDomains = append(retiringDomains, localDomain)
+			}
+		}
+		for _, domain := range retiringDomains {
+			if err := flushCollectionWriteDomain(m.db, domain); err != nil {
+				return false, err
+			}
 			domain.stopUpdateCombiner()
 		}
 	}
@@ -132,17 +164,24 @@ func (m *CollectionManager) dropCollectionWithCommandWALIntent(name string, repl
 		}
 	}
 
-	var droppedDomain *collectionWriteDomain
-	m.domainMu.Lock()
-	if m.domains != nil {
-		droppedDomain = m.domains[name]
-		delete(m.domains, name)
-	}
-	m.domainMu.Unlock()
-	if droppedDomain != nil {
-		if coord := collectionSchemaCoordinatorForDBCollection(m.db, name); coord != nil {
-			coord.unregisterDomain(droppedDomain)
+	for _, domain := range retiringDomains {
+		if owner := domain.manager; owner != nil {
+			owner.domainMu.Lock()
+			if owner.domains != nil && owner.domains[name] == domain {
+				delete(owner.domains, name)
+			}
+			owner.domainMu.Unlock()
 		}
+		if coord != nil {
+			coord.unregisterDomain(domain)
+		}
+	}
+	if len(retiringDomains) == 0 {
+		m.domainMu.Lock()
+		if m.domains != nil {
+			delete(m.domains, name)
+		}
+		m.domainMu.Unlock()
 	}
 
 	return true, nil

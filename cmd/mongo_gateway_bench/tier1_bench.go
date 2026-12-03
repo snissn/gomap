@@ -433,7 +433,9 @@ func runTier1RetryableWritesPhase(ctx context.Context, cfg config, target *bench
 	}
 	defer sess.EndSession(context.Background())
 
-	return measureTreeDBProfiledPhaseWithBudget(target, profiler, cfg, tier1PhaseRetryableWrites, ops, func(sample func(time.Duration), shouldStop func() bool) error {
+	wcDoc := mongoWriteConcernCommandDoc(cfg)
+	expectedIncrements := make(map[int]int64)
+	res, err := measureTreeDBProfiledPhaseWithBudget(target, profiler, cfg, tier1PhaseRetryableWrites, ops, func(sample func(time.Duration), shouldStop func() bool) error {
 		return mongo.WithSession(ctx, sess, func(sctx context.Context) error {
 			var txnNumber int64
 			for i := 0; i < ops; i++ {
@@ -444,7 +446,8 @@ func runTier1RetryableWritesPhase(ctx context.Context, cfg config, target *bench
 				// replay the immediately preceding (lsid, txnNumber) to exercise
 				// both reservation/caching and idempotent replay paths.
 				pairIdx := i / 2
-				if i%2 == 0 {
+				isFresh := i%2 == 0
+				if isFresh {
 					txnNumber = int64(pairIdx + 1)
 				}
 				ordinal := benchmarkDocumentOrdinal(pairIdx, 59, cfg.Documents)
@@ -456,6 +459,9 @@ func runTier1RetryableWritesPhase(ctx context.Context, cfg config, target *bench
 					}}},
 					{Key: "txnNumber", Value: txnNumber},
 				}
+				if len(wcDoc) > 0 {
+					cmd = append(cmd, bson.E{Key: "writeConcern", Value: wcDoc})
+				}
 				begin := time.Now()
 				var resp bson.M
 				err := retryDB.RunCommand(sctx, cmd).Decode(&resp)
@@ -466,8 +472,40 @@ func runTier1RetryableWritesPhase(ctx context.Context, cfg config, target *bench
 				if n, ok := resp["n"].(int32); !ok || n != 1 {
 					return fmt.Errorf("tier1_retryable_writes n=%v want 1", resp["n"])
 				}
+				if isFresh {
+					expectedIncrements[ordinal]++
+				}
 			}
 			return nil
 		})
 	})
+	if err != nil {
+		return phaseResult{}, err
+	}
+	// Verify outside timed RPCs that replays did not double-apply $inc.
+	retryColl := retryDB.Collection(cfg.Collection)
+	checked := 0
+	for ordinal, want := range expectedIncrements {
+		if checked >= 16 {
+			break
+		}
+		var doc bson.M
+		if err := retryColl.FindOne(ctx, bson.D{{Key: "_id", Value: benchmarkIDForShape(cfg.DocumentShape, ordinal)}}).Decode(&doc); err != nil {
+			return phaseResult{}, fmt.Errorf("tier1_retryable_writes verify doc %d: %w", ordinal, err)
+		}
+		var got int64
+		switch v := doc["tier1_retry_counter"].(type) {
+		case int64:
+			got = v
+		case int32:
+			got = int64(v)
+		default:
+			return phaseResult{}, fmt.Errorf("tier1_retryable_writes doc %d counter type %T", ordinal, doc["tier1_retry_counter"])
+		}
+		if got != want {
+			return phaseResult{}, fmt.Errorf("tier1_retryable_writes doc %d counter=%d want %d (replay double-applied)", ordinal, got, want)
+		}
+		checked++
+	}
+	return res, nil
 }

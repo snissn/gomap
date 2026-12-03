@@ -117,6 +117,18 @@ func mongoMutationGetPath(doc bson.D, parts []string) (any, bool, error) {
 	return nil, false, nil
 }
 
+// isMongoMinMaxSupportedScalar returns true only for BSON scalar types that
+// compareRawValues compares semantically rather than by raw encoded bytes.
+func isMongoMinMaxSupportedScalar(t bson.Type) bool {
+	switch t {
+	case bson.TypeNull, bson.TypeInt32, bson.TypeInt64, bson.TypeDouble, bson.TypeDecimal128,
+		bson.TypeString, bson.TypeBoolean, bson.TypeObjectID, bson.TypeDateTime, bson.TypeTimestamp:
+		return true
+	default:
+		return false
+	}
+}
+
 func mongoMutationMinMaxPath(doc bson.D, parts []string, operand bson.RawValue, isMax bool) (bson.D, bool, error) {
 	existing, exists, err := mongoMutationGetPath(doc, parts)
 	if err != nil {
@@ -330,6 +342,30 @@ func mongoMutationPullDecimalComparisonWork(existing, targets []bson.RawValue, l
 	return limit - remaining, true
 }
 
+func mongoMutationPullComparisonBytes(existing, targets []bson.RawValue, limit uint64) (uint64, bool) {
+	if len(existing) == 0 || len(targets) == 0 {
+		return 0, true
+	}
+	var existingBytes, targetBytes uint64
+	for _, value := range existing {
+		existingBytes += uint64(len(value.Value) + 1)
+	}
+	for _, value := range targets {
+		targetBytes += uint64(len(value.Value) + 1)
+	}
+	targetCount := uint64(len(targets))
+	existingCount := uint64(len(existing))
+	if existingBytes > limit/targetCount {
+		return 0, false
+	}
+	used := targetCount * existingBytes
+	if targetBytes > (limit-used)/existingCount {
+		return 0, false
+	}
+	used += existingCount * targetBytes
+	return used, true
+}
+
 func validateMongoMutationPullBudget(doc bson.Raw, pullFields, pullAllFields []mongoMutationArrayField) error {
 	if len(pullFields) == 0 && len(pullAllFields) == 0 {
 		return nil
@@ -348,7 +384,7 @@ func validateMongoMutationPullBudget(doc bson.Raw, pullFields, pullAllFields []m
 			if existing != 0 && values > remaining/existing {
 				return fmt.Errorf("Mongo gateway %s exceeds %d equality comparisons", op, mongoMutationMaxAddToSetComparisons)
 			}
-			comparisonBytes, ok := mongoMutationAddToSetComparisonBytes(existingValues, field.values, remainingBytes)
+			comparisonBytes, ok := mongoMutationPullComparisonBytes(existingValues, field.values, remainingBytes)
 			if !ok {
 				return fmt.Errorf("Mongo gateway %s exceeds %d comparison bytes", op, mongoMutationMaxAddToSetComparisonBytes)
 			}

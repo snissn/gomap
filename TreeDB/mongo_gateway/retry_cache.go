@@ -76,6 +76,30 @@ func (s *retryWriteShard) compactOrderLocked() {
 	s.order = dst
 }
 
+// evictCompletedToCapLocked evicts oldest completed entries until len(s.entries)
+// is at most maxEntries (or only in-flight entries remain).
+func (s *retryWriteShard) evictCompletedToCapLocked(maxEntries int) {
+	if len(s.entries) <= maxEntries || len(s.order) == 0 {
+		return
+	}
+	scanned := 0
+	limit := len(s.order)
+	for len(s.entries) > maxEntries && len(s.order) > 0 && scanned < limit {
+		item := s.order[0]
+		s.order = s.order[1:]
+		scanned++
+		evictSlot, present := s.entries[item.key]
+		if !present || evictSlot.seq != item.seq {
+			continue
+		}
+		if evictSlot.inFlight {
+			s.order = append(s.order, item)
+			continue
+		}
+		delete(s.entries, item.key)
+	}
+}
+
 // Reserve atomically checks for a completed cached reply, waits on any
 // in-flight execution of the same retry key, or reserves the key for the caller
 // before mutation executes.
@@ -116,21 +140,8 @@ func (c *retryWriteCache) Reserve(key retryWriteKey) (slot *retryWriteSlot, cach
 			delete(shard.entries, key)
 		}
 
-		// Evict oldest completed entry if shard is at capacity.
-		for len(shard.entries) >= retryWriteCacheCapPerShard && len(shard.order) > 0 {
-			item := shard.order[0]
-			shard.order = shard.order[1:]
-			evictSlot, present := shard.entries[item.key]
-			if !present || evictSlot.seq != item.seq {
-				continue
-			}
-			if evictSlot.inFlight {
-				// Re-append active in-flight key and stop evicting if all are in-flight.
-				shard.order = append(shard.order, item)
-				break
-			}
-			delete(shard.entries, item.key)
-		}
+		// Evict oldest completed entries if shard is at capacity.
+		shard.evictCompletedToCapLocked(retryWriteCacheCapPerShard - 1)
 		if len(shard.order) >= retryWriteCacheCapPerShard*2 {
 			shard.compactOrderLocked()
 		}
@@ -178,6 +189,9 @@ func (c *retryWriteCache) Complete(key retryWriteKey, slot *retryWriteSlot, repl
 			close(slot.done)
 			slot.done = nil
 		}
+		// Enforce capacity once in-flight owners complete so transient in-flight
+		// bursts never leave the shard above retryWriteCacheCapPerShard.
+		shard.evictCompletedToCapLocked(retryWriteCacheCapPerShard)
 	}
 	shard.mu.Unlock()
 }
