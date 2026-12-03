@@ -54,6 +54,7 @@ bridge-only regex/code limitations.
 | Category | Feature | Status | Capability ID |
 |---|---|---|---|
 | wire | hello command | supported | `wire.hello-command` |
+| wire | OP_COMPRESSED (zstd, snappy, zlib) | supported subset | `wire.op-compressed` |
 | wire | ping command | supported | `wire.ping-command` |
 | wire | connectionStatus command (#1473) | supported subset | `wire.connectionstatus-command` |
 | wire | hostInfo command (#1473) | supported subset | `wire.hostinfo-command` |
@@ -76,7 +77,9 @@ bridge-only regex/code limitations.
 | metadata | listCollections | supported subset | `metadata.listcollections` |
 | metadata | listDatabases | supported subset | `metadata.listdatabases` |
 | metadata | create collection | supported subset | `metadata.create-collection` |
+| metadata | drop and dropDatabase | supported subset | `metadata.drop-and-dropdatabase` |
 | session | logical session handshake and endSessions | supported subset | `session.logical-session-handshake-and-endsessions` |
+| session | startSession, refreshSessions, and listCommands | supported subset | `session.startsession-refreshsessions-and-listcommands` |
 | metadata | createIndexes, listIndexes, and dropIndexes (ordered BSON scalar v2: one to four components, asc/desc) | supported subset | `metadata.createindexes-listindexes-and-dropindexes` |
 | document | native BSON storage mode | supported subset | `document.native-bson-storage-mode` |
 | query | bounded document-only dotted projection and sort | supported subset | `query.bounded-document-only-dotted-projection-and-sort` |

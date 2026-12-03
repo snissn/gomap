@@ -1868,7 +1868,7 @@ func TestServerUpdateMissingCollectionExecutesEarlierUpsertBeforeParseError(t *t
 		{Key: "update", Value: "users"},
 		{Key: "updates", Value: bson.A{
 			bson.D{{Key: "q", Value: bson.D{{Key: "_id", Value: "u1"}}}, {Key: "u", Value: bson.D{{Key: "$inc", Value: bson.D{{Key: "score", Value: int32(1)}}}}}, {Key: "upsert", Value: true}},
-			bson.D{{Key: "q", Value: bson.D{{Key: "_id", Value: "u2"}}}, {Key: "u", Value: bson.D{{Key: "$pull", Value: bson.D{{Key: "score", Value: int32(2)}}}}}},
+			bson.D{{Key: "q", Value: bson.D{{Key: "_id", Value: "u2"}}}, {Key: "u", Value: bson.D{{Key: "$bit", Value: bson.D{{Key: "score", Value: bson.D{{Key: "and", Value: int32(2)}}}}}}}},
 		}},
 		{Key: "$db", Value: "app"},
 	})
@@ -3418,14 +3418,18 @@ func TestServerRejectsTransactionalMutations(t *testing.T) {
 		t.Fatalf("transactional insert collection err=%v, want collection not found", err)
 	}
 
+	// Standalone single-statement retryable writes (lsid + txnNumber without
+	// multi-document transaction markers) are admitted and replay idempotently.
 	retryableInsert := append(bson.D{
 		{Key: "insert", Value: "retryable_insert"},
 		{Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: "u3"}}}},
 	}, retryableWriteFields...)
 	retryableInsert = append(retryableInsert, bson.E{Key: "$db", Value: "app"})
-	assertCommandError(t, serveCommand(t, server, 2329, retryableInsert), "BadValue")
-	if _, err := server.Collections.OpenCollection("app.retryable_insert"); !errors.Is(err, collections.ErrCollectionNotFound) {
-		t.Fatalf("retryable insert collection err=%v, want collection not found", err)
+	assertOK(t, serveCommand(t, server, 2329, retryableInsert))
+	replayResp := serveCommand(t, server, 2330, retryableInsert)
+	assertOK(t, replayResp)
+	if n, _ := replayResp.Lookup("n").AsInt64OK(); n != 1 {
+		t.Fatalf("retryable insert replay n=%d, want 1", n)
 	}
 
 	transactionalUpdate := append(bson.D{
@@ -8152,7 +8156,13 @@ func TestServerHandlesPartialWrites(t *testing.T) {
 }
 
 func TestServerRejectsCompressedMessages(t *testing.T) {
-	req, err := wire.AppendMessage(nil, 300, 0, wire.OpCompressed, nil)
+	// Unsupported compressor ID (99) must fail closed with wire.ErrUnsupported.
+	badBody := []byte{
+		byte(wire.OpMsg & 0xff), byte((wire.OpMsg >> 8) & 0xff), 0, 0,
+		4, 0, 0, 0,
+		99, // unknown compressor ID
+	}
+	req, err := wire.AppendMessage(nil, 300, 0, wire.OpCompressed, badBody)
 	if err != nil {
 		t.Fatalf("AppendMessage: %v", err)
 	}
@@ -8269,7 +8279,7 @@ func TestServeConnFlushesBufferedResponseBeforeCoalescedError(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AppendMsgMessage first: %v", err)
 	}
-	badReq, err := wire.AppendMessage(nil, 502, 0, wire.OpCompressed, nil)
+	badReq, err := wire.AppendMessage(nil, 502, 0, wire.OpCode(9999), nil)
 	if err != nil {
 		t.Fatalf("AppendMessage bad: %v", err)
 	}

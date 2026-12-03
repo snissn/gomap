@@ -235,7 +235,7 @@ func (s *Server) StandaloneWriteConcernStats() StandaloneWriteConcernStats {
 
 func standaloneWriteCommand(name string) bool {
 	switch name {
-	case "create", "createIndexes", "createUser", "delete", "dropIndexes", "dropUser", "findAndModify", "insert", "update", "updateUser":
+	case "create", "createIndexes", "createUser", "delete", "drop", "dropDatabase", "dropIndexes", "dropUser", "findAndModify", "insert", "update", "updateUser":
 		return true
 	default:
 		return false
@@ -264,6 +264,11 @@ func (s *Server) recordStandaloneMoreToComeRejection() {
 }
 
 func (s *Server) standaloneWriteCommandResponse(ctx context.Context, name string, command wire.Document, sequences []wire.DocumentSequence, cursorOwner int64) (wire.Document, error) {
+	response, _, err := s.standaloneWriteCommandResponseWithLogical(ctx, name, command, sequences, cursorOwner)
+	return response, err
+}
+
+func (s *Server) standaloneWriteCommandResponseWithLogical(ctx context.Context, name string, command wire.Document, sequences []wire.DocumentSequence, cursorOwner int64) (wire.Document, wire.Document, error) {
 	var start time.Time
 	if valuelog.HotPathStatsCompiledIn {
 		start = time.Now()
@@ -273,20 +278,8 @@ func (s *Server) standaloneWriteCommandResponse(ctx context.Context, name string
 	stripe.requests.Add(1)
 	concern, err := parseStandaloneWriteConcern(command)
 	if err != nil {
-		stats.preMutationRejections.Add(1)
-		var parseErr standaloneWriteConcernParseError
-		if errors.As(err, &parseErr) {
-			switch {
-			case parseErr.timeout:
-				stats.timeoutRejections.Add(1)
-			case parseErr.code == commandCodeFailedToParse || parseErr.code == commandCodeBadValue:
-				stats.malformedRejections.Add(1)
-			default:
-				stats.unsupportedRejections.Add(1)
-			}
-			return commandError(parseErr.code, parseErr.codeName, parseErr.message)
-		}
-		return commandError(commandCodeBadValue, "BadValue", err.Error())
+		doc, errDoc := s.standaloneWriteConcernRejectionResponse(err)
+		return doc, nil, errDoc
 	}
 	sharedJournal := false
 	if concern.policy == standaloneWriteConcernJournal {
@@ -329,7 +322,7 @@ func (s *Server) standaloneWriteCommandResponse(ctx context.Context, name string
 		if valuelog.HotPathStatsCompiledIn {
 			stripe.acknowledgementNanos.Add(uint64(time.Since(start)))
 		}
-		return response, dispatchErr
+		return response, response, dispatchErr
 	}
 
 	// A handler can return ok:0 after partially applying a multi-definition DDL
@@ -375,7 +368,7 @@ func (s *Server) standaloneWriteCommandResponse(ctx context.Context, name string
 	}
 	if syncErr == nil {
 		stripe.journalAcknowledgements.Add(1)
-		return response, dispatchErr
+		return response, response, dispatchErr
 	}
 	stats.syncFailures.Add(1)
 	if errors.Is(syncErr, backenddb.ErrClosed) {
@@ -385,7 +378,73 @@ func (s *Server) standaloneWriteCommandResponse(ctx context.Context, name string
 	}
 	stats.uncertainOutcomes.Add(1)
 	enriched, enrichErr := appendStandaloneWriteConcernError(response, syncErr)
-	return enriched, errors.Join(dispatchErr, enrichErr)
+	return enriched, response, errors.Join(dispatchErr, enrichErr)
+}
+
+func (s *Server) standaloneWriteConcernRejectionResponse(err error) (wire.Document, error) {
+	stats := &s.writeConcernStats
+	stats.preMutationRejections.Add(1)
+	var parseErr standaloneWriteConcernParseError
+	if errors.As(err, &parseErr) {
+		switch {
+		case parseErr.timeout:
+			stats.timeoutRejections.Add(1)
+		case parseErr.code == commandCodeFailedToParse || parseErr.code == commandCodeBadValue:
+			stats.malformedRejections.Add(1)
+		default:
+			stats.unsupportedRejections.Add(1)
+		}
+		return commandError(parseErr.code, parseErr.codeName, parseErr.message)
+	}
+	return commandError(commandCodeBadValue, "BadValue", err.Error())
+}
+
+// satisfyStandaloneWriteConcernForCachedReply applies the current request's
+// writeConcern durability boundary before acknowledging a cached retry reply.
+func (s *Server) satisfyStandaloneWriteConcernForCachedReply(name string, concern standaloneWriteConcern, cached wire.Document, cursorOwner int64) (wire.Document, error) {
+	if concern.policy == standaloneWriteConcernVisible {
+		return cached, nil
+	}
+	var start time.Time
+	if valuelog.HotPathStatsCompiledIn {
+		start = time.Now()
+	}
+	stats := &s.writeConcernStats
+	stripe := &stats.stripes[int(uint64(cursorOwner)&(standaloneWriteConcernStatStripes-1))]
+	stripe.requests.Add(1)
+	stripe.journalRequests.Add(1)
+	if s.canShareStandaloneJournalBoundary(name) {
+		s.standaloneWriteBoundaryMu.RLock()
+		defer s.standaloneWriteBoundaryMu.RUnlock()
+	} else {
+		s.standaloneWriteBoundaryMu.Lock()
+		defer s.standaloneWriteBoundaryMu.Unlock()
+	}
+	stripe.syncAttempts.Add(1)
+	var syncStart time.Time
+	if valuelog.HotPathStatsCompiledIn {
+		syncStart = time.Now()
+	}
+	physicalSync, syncErr := s.syncStandaloneWriteConcern()
+	if valuelog.HotPathStatsCompiledIn {
+		stripe.journalSyncNanos.Add(uint64(time.Since(syncStart)))
+		stripe.acknowledgementNanos.Add(uint64(time.Since(start)))
+	}
+	if physicalSync {
+		stripe.physicalSyncBoundaries.Add(1)
+	}
+	if syncErr == nil {
+		stripe.journalAcknowledgements.Add(1)
+		return cached, nil
+	}
+	stats.syncFailures.Add(1)
+	if errors.Is(syncErr, backenddb.ErrClosed) {
+		stats.durabilityUnavailableFailures.Add(1)
+	} else {
+		stats.syncBoundaryFailures.Add(1)
+	}
+	stats.uncertainOutcomes.Add(1)
+	return appendStandaloneWriteConcernError(cached, syncErr)
 }
 
 func (s *Server) syncStandaloneWriteConcern() (physicalSync bool, err error) {

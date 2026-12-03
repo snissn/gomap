@@ -43,6 +43,10 @@ type CoveringIndexQueryDiagnostics struct {
 	IndexEntriesScanned int64
 }
 
+// ErrCoveringIndexScanLimitExceeded is returned by RunCoveringIndexQuery when
+// MaxScanEntries > 0 is reached during index iteration.
+var ErrCoveringIndexScanLimitExceeded = errors.New("collections: covering index query scan limit exceeded")
+
 // CoveringIndexQueryRequest configures Collection.RunCoveringIndexQuery.
 type CoveringIndexQueryRequest struct {
 	IndexName string
@@ -72,7 +76,13 @@ type CoveringIndexQueryRequest struct {
 	// query is admitted without setting AllowPartialOrSparse.
 	QueryPartialFilter *IndexPartialFilter
 	// Limit caps the number of distinct values or groups returned (0 = unlimited).
+	// For CoveringIndexQueryCount, Limit > 0 stops counting once Limit entries are
+	// counted.
 	Limit int
+	// MaxScanEntries caps the number of index entries scanned during execution
+	// (0 = unlimited). When exceeded, RunCoveringIndexQuery stops immediately and
+	// returns ErrCoveringIndexScanLimitExceeded.
+	MaxScanEntries int64
 }
 
 // CoveringIndexQueryResult is returned by Collection.RunCoveringIndexQuery.
@@ -104,6 +114,9 @@ func (c *Collection) RunCoveringIndexQuery(ctx context.Context, req CoveringInde
 	}
 	if req.Limit < 0 {
 		return CoveringIndexQueryResult{}, errors.New("collections: covering index query limit cannot be negative")
+	}
+	if req.MaxScanEntries < 0 {
+		return CoveringIndexQueryResult{}, errors.New("collections: covering index query max scan entries cannot be negative")
 	}
 
 	if c.nativeJSON != nil {
@@ -246,8 +259,14 @@ func runCoveringIndexQueryAtSnapshot(ctx context.Context, req CoveringIndexQuery
 	switch req.Kind {
 	case CoveringIndexQueryCount:
 		err = visitRange(idx.Name, start, end, false, func(key []byte) (bool, error) {
+			if req.MaxScanEntries > 0 && res.Diagnostics.IndexEntriesScanned >= req.MaxScanEntries {
+				return false, ErrCoveringIndexScanLimitExceeded
+			}
 			res.Diagnostics.IndexEntriesScanned++
 			res.Count++
+			if req.Limit > 0 && res.Count >= int64(req.Limit) {
+				return false, nil
+			}
 			return true, nil
 		})
 		return res, err
@@ -255,6 +274,9 @@ func runCoveringIndexQueryAtSnapshot(ctx context.Context, req CoveringIndexQuery
 	case CoveringIndexQueryMin, CoveringIndexQueryMax:
 		wantMax := req.Kind == CoveringIndexQueryMax
 		err = visitRange(idx.Name, start, end, false, func(key []byte) (bool, error) {
+			if req.MaxScanEntries > 0 && res.Diagnostics.IndexEntriesScanned >= req.MaxScanEntries {
+				return false, ErrCoveringIndexScanLimitExceeded
+			}
 			res.Diagnostics.IndexEntriesScanned++
 			vals, _, decErr := decodeSecondaryIndexKeyComponents(idx, key)
 			if decErr != nil {
@@ -289,6 +311,9 @@ func runCoveringIndexQueryAtSnapshot(ctx context.Context, req CoveringIndexQuery
 		hasLast := false
 		var seen []CoveringIndexValue
 		err = visitRange(idx.Name, start, end, false, func(key []byte) (bool, error) {
+			if req.MaxScanEntries > 0 && res.Diagnostics.IndexEntriesScanned >= req.MaxScanEntries {
+				return false, ErrCoveringIndexScanLimitExceeded
+			}
 			res.Diagnostics.IndexEntriesScanned++
 			vals, _, decErr := decodeSecondaryIndexKeyComponents(idx, key)
 			if decErr != nil {
@@ -328,6 +353,9 @@ func runCoveringIndexQueryAtSnapshot(ctx context.Context, req CoveringIndexQuery
 		groupComps := req.GroupByComponents
 		var curGroup *CoveringIndexGroup
 		err = visitRange(idx.Name, start, end, false, func(key []byte) (bool, error) {
+			if req.MaxScanEntries > 0 && res.Diagnostics.IndexEntriesScanned >= req.MaxScanEntries {
+				return false, ErrCoveringIndexScanLimitExceeded
+			}
 			res.Diagnostics.IndexEntriesScanned++
 			vals, _, decErr := decodeSecondaryIndexKeyComponents(idx, key)
 			if decErr != nil {

@@ -176,6 +176,23 @@ Growth records use `source_directory_file_bytes_before_export` for the source
 directory size before export and `archive_bytes` for the streamed archive size.
 Foreground records use `archive_bytes` for the native snapshot size.
 
+### MongoDB gateway Tier 1 hot-path microbenchmark profile
+
+For standalone CPU/allocation profiling of `BenchmarkMongoGatewayTier1HotPaths`
+in `TreeDB/mongo_gateway` (covering `OP_COMPRESSED`, covering `count`/`distinct`,
+extended update operators, `findAndModify` remove+sort, and retryable-write
+replay), run:
+
+```sh
+OUT_DIR=/tmp/mongo_tier1_profile scripts/mongo_gateway_tier1_profile.sh
+```
+
+It emits `tier1_micro_bench.txt`, `tier1_micro_cpu.pprof`,
+`tier1_micro_mem.pprof`, `tier1_micro_cpu_top.txt`, and
+`tier1_micro_mem_top.txt`. These Go test profiles are standalone package
+artifacts inspected directly with `go tool pprof`; they are not
+`unified-bench -profile-dir` outputs or `benchprof` inputs.
+
 ## PRIMARY directory selection
 
 `-treedb-index-primary-directory` is an independent opt-in selector (default

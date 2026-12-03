@@ -104,6 +104,7 @@ var mongoGatewayCapabilityManifest = MongoGatewayCapabilityManifest{
 	},
 	Capabilities: []MongoGatewayCapability{
 		{ID: "wire.hello-command", Category: "wire", Feature: "hello command", Status: MongoCapabilitySupported},
+		{ID: "wire.op-compressed", Category: "wire", Feature: "OP_COMPRESSED (zstd, snappy, zlib)", Status: MongoCapabilitySupportedSubset},
 		{ID: "wire.ping-command", Category: "wire", Feature: "ping command", Status: MongoCapabilitySupported},
 		{ID: "wire.connectionstatus-command", Category: "wire", Feature: "connectionStatus command (#1473)", Status: MongoCapabilitySupportedSubset},
 		{ID: "wire.hostinfo-command", Category: "wire", Feature: "hostInfo command (#1473)", Status: MongoCapabilitySupportedSubset},
@@ -126,7 +127,9 @@ var mongoGatewayCapabilityManifest = MongoGatewayCapabilityManifest{
 		{ID: "metadata.listcollections", Category: "metadata", Feature: "listCollections", Status: MongoCapabilitySupportedSubset},
 		{ID: "metadata.listdatabases", Category: "metadata", Feature: "listDatabases", Status: MongoCapabilitySupportedSubset},
 		{ID: "metadata.create-collection", Category: "metadata", Feature: "create collection", Status: MongoCapabilitySupportedSubset},
+		{ID: "metadata.drop-and-dropdatabase", Category: "metadata", Feature: "drop and dropDatabase", Status: MongoCapabilitySupportedSubset},
 		{ID: "session.logical-session-handshake-and-endsessions", Category: "session", Feature: "logical session handshake and endSessions", Status: MongoCapabilitySupportedSubset},
+		{ID: "session.startsession-refreshsessions-and-listcommands", Category: "session", Feature: "startSession, refreshSessions, and listCommands", Status: MongoCapabilitySupportedSubset},
 		{ID: "metadata.createindexes-listindexes-and-dropindexes", Category: "metadata", Feature: "createIndexes, listIndexes, and dropIndexes (ordered BSON scalar v2: one to four components, asc/desc)", Status: MongoCapabilitySupportedSubset},
 		{ID: "document.native-bson-storage-mode", Category: "document", Feature: "native BSON storage mode", Status: MongoCapabilitySupportedSubset},
 		{ID: "query.bounded-document-only-dotted-projection-and-sort", Category: "query", Feature: "bounded document-only dotted projection and sort", Status: MongoCapabilitySupportedSubset},

@@ -38,6 +38,9 @@ func (c *Collection) lockQueuedUpdateCommandWALAdmission() collectionCommandWALA
 }
 
 func (a *collectionCommandWALAdmission) ensureWriteDomainOpen() error {
+	if a.collection != nil && a.collection.writeDomain != nil && a.collection.writeDomain.dropped.Load() {
+		return backenddb.ErrClosed
+	}
 	if a.queuedUpdate && a.collection != nil && a.collection.db != nil {
 		if a.collection.db.IsClosing() {
 			return backenddb.ErrClosed

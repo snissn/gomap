@@ -35,6 +35,15 @@ boundary](../mongo_gateway_bench/README.md#standalone-product-opener).
 Its Go benchmark text and optional pprof files are standalone artifacts, inspected
 directly with `go tool pprof`; they are not benchprof inputs.
 
+MongoDB gateway Tier 1 hot-path microbenchmark profiling uses the standalone
+`scripts/mongo_gateway_tier1_profile.sh` wrapper around
+`BenchmarkMongoGatewayTier1HotPaths` in `TreeDB/mongo_gateway` (emitting
+`tier1_micro_bench.txt`, `tier1_micro_cpu.pprof`, `tier1_micro_mem.pprof`,
+`tier1_micro_cpu_top.txt`, and `tier1_micro_mem_top.txt`). See
+[cmd/unified_bench/README.md](../unified_bench/README.md#mongodb-gateway-tier-1-hot-path-microbenchmark-profile);
+these Go test profiles are standalone artifacts inspected directly with
+`go tool pprof` and are not `benchprof` inputs.
+
 Pool-pressure publication has standalone component controls:
 
 ```sh

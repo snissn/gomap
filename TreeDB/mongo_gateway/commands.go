@@ -1817,6 +1817,7 @@ func (s *Server) updateResponseWithJournal(ctx context.Context, command wire.Doc
 			parsed[i] = item
 		}
 	}
+	s.applyRetryableWriteResponseBudget(budget, command)
 	if err := budget.ensureMinimumResponse(); err != nil {
 		return commandError(commandCodeBadValue, "BadValue", err.Error())
 	}
@@ -2032,8 +2033,29 @@ func (s *Server) initMongoWriteBudget(budget *mongoWriteBudget) {
 	}
 }
 
+func (s *Server) applyRetryableWriteResponseBudget(budget *mongoWriteBudget, command wire.Document) {
+	if budget == nil || s.clusterSubmitterConfigured() {
+		return
+	}
+	if _, ok := extractRetryWriteKey(command); !ok {
+		return
+	}
+	// Cap retryable write response bytes to the maximum reply size retained by
+	// retryWriteCache.Complete so an upsert cannot publish a side effect whose
+	// reply would later be discarded and re-executed on retry.
+	retryMaxMsg := wire.HeaderLen + 4 + 1 + retryWriteCacheMaxReplyBytes
+	if retryMaxMsg < int(s.maxMessageLength()) {
+		budget.minimumResponseFits = retryMaxMsg >= mongoWriteResponseMinimumBytes+mongoWriteErrorResponseReserveBytes
+		budget.responseBytesRemaining = retryMaxMsg - mongoWriteResponseMinimumBytes - mongoWriteErrorResponseReserveBytes
+		if budget.responseBytesRemaining < 0 {
+			budget.responseBytesRemaining = 0
+		}
+	}
+}
+
 func (s *Server) initMongoWriteBudgetForCommand(budget *mongoWriteBudget, ctx context.Context, command wire.Document) error {
 	s.initMongoWriteBudget(budget)
+	s.applyRetryableWriteResponseBudget(budget, command)
 	maxTimeMS, present, err := optionalPositiveIntFieldWithPresence(command, "maxTimeMS")
 	if err != nil {
 		return err
@@ -5477,9 +5499,13 @@ func rejectTransactionalCommand(command wire.Document, commandName string) (wire
 	if !hasTransactionMarker && !hasRetryableWriteMarker {
 		return nil, false, nil
 	}
-	// The gateway advertises logical sessions for driver compatibility but not a
-	// replica-set setName. If a client forces retryable-write txnNumber anyway,
-	// reject it rather than pretending idempotency bookkeeping exists.
+	// Single-statement retryable writes (lsid + txnNumber without transaction
+	// markers) are supported on standalone write commands via Server.retryCache.
+	if !hasTransactionMarker && hasRetryableWriteMarker && isRetryableWriteCommand(commandName) {
+		if _, ok := extractRetryWriteKey(command); ok {
+			return nil, false, nil
+		}
+	}
 	doc, err := commandError(
 		commandCodeBadValue,
 		"BadValue",
@@ -7925,8 +7951,13 @@ type mongoMutationArrayField struct {
 
 type mongoMutation struct {
 	set, setOnInsert, inc []mongoMutationField
+	min, max, mul         []mongoMutationField
+	currentDate           []mongoMutationCurrentDateField
+	rename                []mongoMutationRenameField
+	pop                   []mongoMutationPopField
 	unset                 []string
 	push, addToSet        []mongoMutationArrayField
+	pull, pullAll         []mongoMutationArrayField
 	replace               wire.Document
 }
 
@@ -7988,7 +8019,9 @@ func parseMongoMutation(update wire.Document) (mongoMutation, error) {
 	seen := make(map[string]struct{})
 	err = mongoMutationForEachRawElement(updateValue.Value, func(elem bsoncore.Element) error {
 		op := string(elem.KeyBytes())
-		if op != "$set" && op != "$setOnInsert" && op != "$inc" && op != "$unset" && op != "$push" && op != "$addToSet" {
+		switch op {
+		case "$set", "$setOnInsert", "$inc", "$unset", "$push", "$addToSet", "$min", "$max", "$mul", "$currentDate", "$rename", "$pop", "$pull", "$pullAll":
+		default:
 			return fmt.Errorf("Mongo gateway unsupported update operator %q", op)
 		}
 		opValue, err := elem.ValueErr()
@@ -8044,6 +8077,61 @@ func parseMongoMutation(update wire.Document) (mongoMutation, error) {
 				} else {
 					mutation.addToSet = append(mutation.addToSet, field)
 				}
+			case "$min":
+				if !isMongoMinMaxSupportedScalar(value.Type) {
+					return fmt.Errorf("Mongo gateway $min does not support operand type %s on field %q", value.Type, name)
+				}
+				mutation.min = append(mutation.min, mongoMutationField{name, value})
+			case "$max":
+				if !isMongoMinMaxSupportedScalar(value.Type) {
+					return fmt.Errorf("Mongo gateway $max does not support operand type %s on field %q", value.Type, name)
+				}
+				mutation.max = append(mutation.max, mongoMutationField{name, value})
+			case "$mul":
+				if !mongoMutationNumeric(value) {
+					return fmt.Errorf("Mongo gateway $mul field %q must be numeric", name)
+				}
+				mutation.mul = append(mutation.mul, mongoMutationField{name, value})
+			case "$currentDate":
+				spec, err := parseMongoCurrentDateSpec(name, value)
+				if err != nil {
+					return err
+				}
+				mutation.currentDate = append(mutation.currentDate, spec)
+			case "$rename":
+				dst, ok := value.StringValueOK()
+				if !ok {
+					return fmt.Errorf("Mongo gateway $rename target for %q must be a string", name)
+				}
+				if err := validateMongoMutationPath(dst); err != nil {
+					return err
+				}
+				if dst == name {
+					return fmt.Errorf("Mongo gateway $rename source and target %q must differ", name)
+				}
+				if _, dup := seen[dst]; dup {
+					return fmt.Errorf("Mongo gateway update operators cannot target field %q more than once", dst)
+				}
+				seen[dst] = struct{}{}
+				mutation.rename = append(mutation.rename, mongoMutationRenameField{from: name, to: dst})
+			case "$pop":
+				spec, err := parseMongoPopSpec(name, value)
+				if err != nil {
+					return err
+				}
+				mutation.pop = append(mutation.pop, spec)
+			case "$pull":
+				val, err := parseMongoPullSpec(name, value)
+				if err != nil {
+					return err
+				}
+				mutation.pull = append(mutation.pull, mongoMutationArrayField{name: name, values: []bson.RawValue{val}})
+			case "$pullAll":
+				vals, err := parseMongoPullAllSpec(name, value)
+				if err != nil {
+					return err
+				}
+				mutation.pullAll = append(mutation.pullAll, mongoMutationArrayField{name: name, values: vals})
 			}
 			return nil
 		})
@@ -8078,6 +8166,9 @@ func applyMongoMutationWithOptions(doc wire.Document, mutation mongoMutation, up
 		return nil, false, err
 	}
 	if err := validateMongoMutationAddToSetBudget(bson.Raw(doc), mutation.addToSet); err != nil {
+		return nil, false, err
+	}
+	if err := validateMongoMutationPullBudget(bson.Raw(doc), mutation.pull, mutation.pullAll); err != nil {
 		return nil, false, err
 	}
 	changed := false
@@ -8141,6 +8232,81 @@ func applyMongoMutationWithOptions(doc wire.Document, mutation mongoMutation, up
 		}
 		changed = changed || fieldChanged
 	}
+	for _, field := range mutation.min {
+		var fieldChanged bool
+		var err error
+		out, fieldChanged, err = mongoMutationMinMaxPath(out, strings.Split(field.name, "."), field.value, false)
+		if err != nil {
+			return nil, false, err
+		}
+		changed = changed || fieldChanged
+	}
+	for _, field := range mutation.max {
+		var fieldChanged bool
+		var err error
+		out, fieldChanged, err = mongoMutationMinMaxPath(out, strings.Split(field.name, "."), field.value, true)
+		if err != nil {
+			return nil, false, err
+		}
+		changed = changed || fieldChanged
+	}
+	for _, field := range mutation.mul {
+		var fieldChanged bool
+		var err error
+		out, fieldChanged, err = mongoMutationMulPath(out, strings.Split(field.name, "."), field.value)
+		if err != nil {
+			return nil, false, err
+		}
+		changed = changed || fieldChanged
+	}
+	if len(mutation.currentDate) > 0 {
+		now := time.Now().UTC()
+		for _, field := range mutation.currentDate {
+			var fieldChanged bool
+			var err error
+			out, fieldChanged, err = mongoMutationCurrentDatePath(out, field, now)
+			if err != nil {
+				return nil, false, err
+			}
+			changed = changed || fieldChanged
+		}
+	}
+	for _, field := range mutation.rename {
+		var fieldChanged bool
+		var err error
+		out, fieldChanged, err = mongoMutationRenamePath(out, field.from, field.to)
+		if err != nil {
+			return nil, false, err
+		}
+		changed = changed || fieldChanged
+	}
+	for _, field := range mutation.pop {
+		var fieldChanged bool
+		var err error
+		out, fieldChanged, err = mongoMutationPopPath(out, field)
+		if err != nil {
+			return nil, false, err
+		}
+		changed = changed || fieldChanged
+	}
+	for _, field := range mutation.pull {
+		var fieldChanged bool
+		var err error
+		out, fieldChanged, err = mongoMutationPullPath(out, field.name, field.values)
+		if err != nil {
+			return nil, false, err
+		}
+		changed = changed || fieldChanged
+	}
+	for _, field := range mutation.pullAll {
+		var fieldChanged bool
+		var err error
+		out, fieldChanged, err = mongoMutationPullPath(out, field.name, field.values)
+		if err != nil {
+			return nil, false, err
+		}
+		changed = changed || fieldChanged
+	}
 	if !changed {
 		return doc, false, nil
 	}
@@ -8161,7 +8327,10 @@ func finalizeMongoMutationResult(doc wire.Document, changed bool, err error) (wi
 }
 
 func mongoMutationUsesTopLevelFields(mutation mongoMutation) bool {
-	if len(mutation.setOnInsert) != 0 || len(mutation.push) != 0 || len(mutation.addToSet) != 0 {
+	if len(mutation.setOnInsert) != 0 || len(mutation.push) != 0 || len(mutation.addToSet) != 0 ||
+		len(mutation.min) != 0 || len(mutation.max) != 0 || len(mutation.mul) != 0 ||
+		len(mutation.currentDate) != 0 || len(mutation.rename) != 0 ||
+		len(mutation.pop) != 0 || len(mutation.pull) != 0 || len(mutation.pullAll) != 0 {
 		return false
 	}
 	for _, field := range mutation.set {
@@ -8730,6 +8899,12 @@ func validateMongoMutationDecodeInputs(doc wire.Document, mutation mongoMutation
 	if err := validateFields(mutation.inc); err != nil {
 		return err
 	}
+	if err := validateFields(mutation.min); err != nil {
+		return err
+	}
+	if err := validateFields(mutation.max); err != nil {
+		return err
+	}
 	validateArrays := func(fields []mongoMutationArrayField) error {
 		for _, field := range fields {
 			for _, value := range field.values {
@@ -8743,7 +8918,13 @@ func validateMongoMutationDecodeInputs(doc wire.Document, mutation mongoMutation
 	if err := validateArrays(mutation.push); err != nil {
 		return err
 	}
-	return validateArrays(mutation.addToSet)
+	if err := validateArrays(mutation.addToSet); err != nil {
+		return err
+	}
+	if err := validateArrays(mutation.pull); err != nil {
+		return err
+	}
+	return validateArrays(mutation.pullAll)
 }
 
 // validate streams raw BSON before a slow mutation calls bson.Unmarshal. The

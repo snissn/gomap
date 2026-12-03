@@ -109,6 +109,40 @@ func mongoCompatibilityMatrixProbes() []mongoCompatibilityMatrixProbe {
 			},
 		},
 		{
+			capabilityID:   "wire.op-compressed",
+			expectedStatus: MongoCapabilitySupportedSubset,
+			probe: func(t *testing.T, server *Server) {
+				resp := serveCommand(t, server, 101, bson.D{{Key: "hello", Value: int32(1)}, {Key: "compression", Value: bson.A{"zstd", "snappy"}}, {Key: "$db", Value: "admin"}})
+				assertOK(t, resp)
+				if _, ok := resp.Lookup("compression").ArrayOK(); !ok {
+					t.Fatalf("expected negotiated compression array in %s", resp)
+				}
+			},
+		},
+		{
+			capabilityID:   "metadata.drop-and-dropdatabase",
+			expectedStatus: MongoCapabilitySupportedSubset,
+			probe: func(t *testing.T, server *Server) {
+				assertOK(t, serveCommand(t, server, 102, bson.D{{Key: "insert", Value: "tmp"}, {Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: "x"}}}}, {Key: "$db", Value: "dropprobe"}}))
+				assertOK(t, serveCommand(t, server, 103, bson.D{{Key: "drop", Value: "tmp"}, {Key: "$db", Value: "dropprobe"}}))
+				assertOK(t, serveCommand(t, server, 104, bson.D{{Key: "dropDatabase", Value: int32(1)}, {Key: "$db", Value: "dropprobe"}}))
+			},
+		},
+		{
+			capabilityID:   "session.startsession-refreshsessions-and-listcommands",
+			expectedStatus: MongoCapabilitySupportedSubset,
+			probe: func(t *testing.T, server *Server) {
+				assertOK(t, serveCommand(t, server, 105, bson.D{{Key: "listCommands", Value: int32(1)}, {Key: "$db", Value: "admin"}}))
+				started := serveCommand(t, server, 106, bson.D{{Key: "startSession", Value: int32(1)}, {Key: "$db", Value: "admin"}})
+				assertOK(t, started)
+				idDoc, ok := started.Lookup("id").DocumentOK()
+				if !ok {
+					t.Fatalf("expected session id doc in %s", started)
+				}
+				assertOK(t, serveCommand(t, server, 107, bson.D{{Key: "refreshSessions", Value: bson.A{idDoc}}, {Key: "$db", Value: "admin"}}))
+			},
+		},
+		{
 			capabilityID:   "wire.ping-command",
 			expectedStatus: MongoCapabilitySupported,
 			probe: func(t *testing.T, server *Server) {
@@ -920,7 +954,16 @@ func mongoCompatibilityMatrixProbes() []mongoCompatibilityMatrixProbe {
 					{Key: "txnNumber", Value: int64(2)},
 					{Key: "$db", Value: "app"},
 				})
-				assertCommandError(t, resp, "BadValue")
+				assertOK(t, resp)
+				// Idempotent replay with same (lsid, txnNumber) must succeed without DuplicateKey.
+				resp = serveCommand(t, server, 30, bson.D{
+					{Key: "insert", Value: "retry_users"},
+					{Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: "retry1"}}}},
+					{Key: "lsid", Value: bson.D{{Key: "id", Value: bson.Binary{Subtype: 4, Data: make([]byte, 16)}}}},
+					{Key: "txnNumber", Value: int64(2)},
+					{Key: "$db", Value: "app"},
+				})
+				assertOK(t, resp)
 				resp = serveCommand(t, server, 30, bson.D{
 					{Key: "find", Value: "users"},
 					{Key: "filter", Value: bson.D{{Key: "_id", Value: "u1"}}},

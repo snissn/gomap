@@ -695,7 +695,7 @@ func commandAuthorizationTarget(name string, command wire.Document) (authorizati
 		return commandAuthorizationTarget(innerName, inner)
 	}
 	switch name {
-	case "hello", "isMaster", "ismaster", "saslStart", "saslContinue", "connectionStatus", "buildInfo", "ping", "endSessions":
+	case "hello", "isMaster", "ismaster", "saslStart", "saslContinue", "connectionStatus", "buildInfo", "ping", "endSessions", "listCommands", "startSession", "refreshSessions":
 		target.privilege = authorizationPublic
 		return target, nil
 	case "hostInfo":
@@ -725,7 +725,15 @@ func commandAuthorizationTarget(name string, command wire.Document) (authorizati
 		target.privilege = authorizationMetadataRead
 	case "insert", "update", "delete", "findAndModify":
 		target.privilege = authorizationWrite
-	case "create", "createIndexes", "dropIndexes":
+	case "dropDatabase":
+		target.privilege = authorizationDBAdmin
+		db, err := commandStringBytes(command, "$db")
+		if err != nil {
+			return target, err
+		}
+		target.databaseRaw = db
+		return target, nil
+	case "create", "drop", "createIndexes", "dropIndexes":
 		target.privilege = authorizationDBAdmin
 	case "createUser", "updateUser", "dropUser", "usersInfo":
 		target.privilege = authorizationUserAdmin
