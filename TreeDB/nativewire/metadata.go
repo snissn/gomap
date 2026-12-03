@@ -1318,7 +1318,7 @@ func (s *Server) openCollectionRawRef(state *connState, raw []byte) (string, *co
 		return "", nil, err
 	}
 	if state != nil {
-		state.syncDropEpoch(s.dropEpoch.Load(), s.collections)
+		state.syncDropEpoch(s)
 	}
 	if handle, isHandle, err := decodeCollectionHandleRefPayload(raw); isHandle || err != nil {
 		if err != nil {

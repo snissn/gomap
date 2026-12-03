@@ -943,6 +943,13 @@ func TestDropCollectionReserved(t *testing.T) {
 	if _, _, err := client.GetManyHandle(ctx, handle, [][]byte{[]byte("k1")}); !isRemoteError(err, iwire.ErrCollectionNotFound) {
 		t.Fatalf("stale handle GetManyHandle err=%v want collection not found", err)
 	}
+	// Recreating the same collection name must NOT revive a pre-drop handle.
+	if _, err := client.CreateCollection(ctx, collections.CollectionMeta{Name: "users"}); err != nil {
+		t.Fatalf("recreate CreateCollection: %v", err)
+	}
+	if _, _, err := client.GetManyHandle(ctx, handle, [][]byte{[]byte("k1")}); !isRemoteError(err, iwire.ErrCollectionNotFound) {
+		t.Fatalf("pre-drop handle after recreate err=%v want collection not found", err)
+	}
 }
 
 func testCollectionMetaPayload(docFormat, dataPolicy, indexStatePolicy, indexCount uint64) []byte {

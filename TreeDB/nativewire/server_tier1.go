@@ -10,8 +10,25 @@ import (
 	iwire "github.com/snissn/gomap/TreeDB/internal/nativewire"
 )
 
+func (s *Server) droppedEpochFor(name string) (uint64, bool) {
+	s.dropMu.RLock()
+	epoch, ok := s.droppedEpochs[name]
+	s.dropMu.RUnlock()
+	return epoch, ok
+}
+
 func (s *Server) invalidateDroppedCollections(state *connState, names ...string) {
-	s.dropEpoch.Add(1)
+	epoch := s.dropEpoch.Add(1)
+	if len(names) > 0 {
+		s.dropMu.Lock()
+		if s.droppedEpochs == nil {
+			s.droppedEpochs = make(map[string]uint64, len(names))
+		}
+		for _, name := range names {
+			s.droppedEpochs[name] = epoch
+		}
+		s.dropMu.Unlock()
+	}
 	if state != nil {
 		state.evictCollections(names...)
 	}
@@ -22,6 +39,9 @@ func (s *Server) invalidateDroppedCollections(state *connState, names ...string)
 	s.cursorMu.Unlock()
 	if closed > 0 {
 		s.cursorCount.Add(-int64(closed))
+		for i := 0; i < closed; i++ {
+			s.counters.inc("cursors.closed_total")
+		}
 	}
 }
 

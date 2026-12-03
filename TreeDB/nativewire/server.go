@@ -132,6 +132,8 @@ type Server struct {
 	documentService                 *documentservice.Service
 	catalogVersion                  atomic.Uint64
 	dropEpoch                       atomic.Uint64
+	dropMu                          sync.RWMutex
+	droppedEpochs                   map[string]uint64
 	retryCache                      nativeRetryWriteCache
 	insertBatchCombiner             nativewireInsertBatchCombiner
 
@@ -179,6 +181,7 @@ type connState struct {
 	nextHandle      uint64
 	handles         map[CollectionHandle]string
 	handleCols      map[CollectionHandle]*collections.Collection
+	handleEpochs    map[CollectionHandle]uint64
 	collections     map[string]*collections.Collection
 
 	readBody          []byte
@@ -237,6 +240,10 @@ func (s *connState) addCollectionHandle(name string, collection *collections.Col
 	}
 	handle := CollectionHandle(s.nextHandle)
 	s.handles[handle] = name
+	if s.handleEpochs == nil {
+		s.handleEpochs = make(map[CollectionHandle]uint64)
+	}
+	s.handleEpochs[handle] = s.syncedDropEpoch
 	if collection != nil {
 		if s.handleCols == nil {
 			s.handleCols = make(map[CollectionHandle]*collections.Collection)
@@ -284,6 +291,7 @@ func (s *connState) closeCollectionHandle(handle CollectionHandle) bool {
 	}
 	delete(s.handles, handle)
 	delete(s.handleCols, handle)
+	delete(s.handleEpochs, handle)
 	return true
 }
 
@@ -330,15 +338,17 @@ func (s *connState) evictCollections(names ...string) {
 			if hName == name {
 				delete(s.handles, h)
 				delete(s.handleCols, h)
+				delete(s.handleEpochs, h)
 			}
 		}
 	}
 }
 
-func (s *connState) syncDropEpoch(epoch uint64, mgr *collections.CollectionManager) {
-	if s == nil {
+func (s *connState) syncDropEpoch(srv *Server) {
+	if s == nil || srv == nil {
 		return
 	}
+	epoch := srv.dropEpoch.Load()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.syncedDropEpoch == epoch {
@@ -346,10 +356,16 @@ func (s *connState) syncDropEpoch(epoch uint64, mgr *collections.CollectionManag
 	}
 	clear(s.collections)
 	clear(s.handleCols)
-	if mgr != nil {
-		for h, hName := range s.handles {
-			if _, err := mgr.OpenCollection(hName); err != nil {
+	for h, hName := range s.handles {
+		if droppedAt, ok := srv.droppedEpochFor(hName); ok && droppedAt > s.handleEpochs[h] {
+			delete(s.handles, h)
+			delete(s.handleEpochs, h)
+			continue
+		}
+		if srv.collections != nil {
+			if _, err := srv.collections.OpenCollection(hName); err != nil {
 				delete(s.handles, h)
+				delete(s.handleEpochs, h)
 			}
 		}
 	}
@@ -879,11 +895,16 @@ func (s *Server) handleRequest(ctx context.Context, w io.Writer, state *connStat
 				wasSync bool
 				resErr  error
 			)
-			outcome, cached, wasSync, retryRes, resErr = s.retryCache.Reserve(retryKey, state.responseScratch())
+			outcome, cached, wasSync, retryRes, resErr = s.retryCache.Reserve(retryKey, cmd.Header.ID, cmd.Header.Flags, state.responseScratch())
 			if resErr != nil {
 				err = resErr
 			} else if outcome == retryOutcomeReplay {
-				if ack, ackErr := s.requestedAckPolicy(cmd.Known); ackErr == nil && ack == iwire.AckSynced && !wasSync {
+				ack, ackErr := s.requestedAckPolicy(cmd.Known)
+				if ackErr != nil {
+					err = ackErr
+				} else if ack == iwire.AckRaftCommitted {
+					err = protocolError(iwire.ErrDurabilityUnavailable, "raft_committed ack requires replicated cluster")
+				} else if ack == iwire.AckSynced && !wasSync {
 					if _, syncErr := s.satisfyMutationAckPolicy(cmd.Known, nil); syncErr != nil {
 						err = syncErr
 					} else {

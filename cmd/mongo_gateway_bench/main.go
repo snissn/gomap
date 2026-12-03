@@ -2698,19 +2698,6 @@ func runDirectTreeDBBenchmark(ctx context.Context, cfg config, target *benchTarg
 		return nil, err
 	}
 
-	if cfg.Target == "treedb" && isNativeWireClientMode(cfg.ClientMode) {
-		if err := runNativeWireCoreAndTier1Phases(ctx, cfg, target, profiler, result, updatedCityValuesForUpdate); err != nil {
-			return nil, err
-		}
-		if err := collectFinalStats(ctx, cfg, target, result); err != nil {
-			return nil, err
-		}
-		if target.poolStats != nil {
-			result.MongoPoolStatsFinal = target.poolStats.Snapshot()
-		}
-		return result, nil
-	}
-
 	idPhase, err := runTreeDBProfiledPhase(target, profiler, "id_find_one", func() (phaseResult, error) {
 		return runDirectTreeDBIDFindPhase(ctx, cfg, collection, directKeys)
 	})
@@ -2779,6 +2766,14 @@ func runDirectTreeDBBenchmark(ctx context.Context, cfg config, target *benchTarg
 			return nil, err
 		}
 		result.Phases = append(result.Phases, concurrentWritePhase)
+	}
+
+	if len(cfg.Tier1Phases) > 0 {
+		tier1Results, err := runTier1DirectPhases(ctx, cfg, target, profiler)
+		if err != nil {
+			return nil, err
+		}
+		result.Phases = append(result.Phases, tier1Results...)
 	}
 
 	if cfg.Deletes > 0 {

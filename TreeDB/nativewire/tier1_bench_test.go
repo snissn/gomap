@@ -9,6 +9,7 @@ import (
 
 	"github.com/snissn/gomap/TreeDB/collections"
 	backenddb "github.com/snissn/gomap/TreeDB/db"
+	iwire "github.com/snissn/gomap/TreeDB/internal/nativewire"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
@@ -41,7 +42,7 @@ func BenchmarkNativeRetryWriteCacheReplayZeroAllocs(b *testing.B) {
 	var sid [16]byte
 	copy(sid[:], "bench-retry-uuid")
 	key := RetryWriteKey{SessionUUID: sid, TxnNumber: 1, StmtID: 0}
-	_, _, _, res, err := cache.Reserve(key, nil)
+	_, _, _, res, err := cache.Reserve(key, iwire.CommandMutateDocuments, 0, nil)
 	if err != nil {
 		b.Fatalf("Reserve: %v", err)
 	}
@@ -52,7 +53,7 @@ func BenchmarkNativeRetryWriteCacheReplayZeroAllocs(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		outcome, out, _, _, err := cache.Reserve(key, scratch[:0])
+		outcome, out, _, _, err := cache.Reserve(key, iwire.CommandMutateDocuments, 0, scratch[:0])
 		if err != nil || outcome != retryOutcomeReplay || len(out) != len(reply) {
 			b.Fatalf("Reserve replay outcome=%v len=%d err=%v", outcome, len(out), err)
 		}

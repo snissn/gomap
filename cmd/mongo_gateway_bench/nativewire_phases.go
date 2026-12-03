@@ -875,6 +875,36 @@ func runTier1NativeWirePhases(ctx context.Context, cfg config, target *benchTarg
 	return results, nil
 }
 
+func runTier1DirectPhases(ctx context.Context, cfg config, target *benchTarget, profiler *profileRecorder) ([]phaseResult, error) {
+	if target == nil || target.collections == nil {
+		return nil, errors.New("direct TreeDB Tier 1 benchmark requires a collection manager")
+	}
+	srv := nativewire.NewServer(nativewire.ServerOptions{
+		Collections:      target.collections,
+		Backend:          target.db,
+		MaxScanDocuments: max(1, cfg.Documents),
+	})
+	defer func() { _ = srv.Close() }()
+
+	directTarget := *target
+	directTarget.nativeServer = srv
+	directCfg := cfg
+	directCfg.ClientMode = clientModeNativeWireInproc
+
+	client, cleanup, err := nativewire.NewInProcessClient(ctx, srv)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = cleanup() }()
+
+	collName := directTreeDBCollectionName(cfg)
+	handle, err := client.OpenCollection(ctx, collName)
+	if err != nil {
+		return nil, err
+	}
+	return runTier1NativeWirePhases(ctx, directCfg, &directTarget, profiler, client, handle, collName)
+}
+
 func encodeNativeWireScratchDoc(format collections.DocumentFormat, rawJSON string) ([]byte, error) {
 	switch format {
 	case collections.DocumentFormatTemplateV1:

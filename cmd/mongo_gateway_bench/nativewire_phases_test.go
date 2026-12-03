@@ -17,7 +17,7 @@ func TestNativeWireCoreAndTier1AllFormats(t *testing.T) {
 		collections.DocumentFormatBSON,
 		collections.DocumentFormatJSON,
 	}
-	modes := []string{clientModeNativeWireInproc, clientModeNativeWireTCP}
+	modes := []string{clientModeNativeWireInproc, clientModeNativeWireTCP, clientModeDirect}
 
 	for _, mode := range modes {
 		for _, format := range formats {

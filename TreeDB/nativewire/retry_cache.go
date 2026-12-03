@@ -71,8 +71,10 @@ func decodeRetryWriteKey(raw []byte) (RetryWriteKey, error) {
 }
 
 type retryStmtEntry struct {
-	reply  []byte
-	synced bool
+	commandID    iwire.CommandID
+	commandFlags uint64
+	reply        []byte
+	synced       bool
 }
 
 type retrySessionEntry struct {
@@ -84,10 +86,12 @@ type retrySessionEntry struct {
 }
 
 type retryInFlight struct {
-	done   chan struct{}
-	reply  []byte
-	synced bool
-	err    error
+	commandID    iwire.CommandID
+	commandFlags uint64
+	done         chan struct{}
+	reply        []byte
+	synced       bool
+	err          error
 }
 
 type retryCacheShard struct {
@@ -130,7 +134,7 @@ type retryReservation struct {
 //     retryOutcomeStaleTxn.
 //   - On miss: installs a single-flight reservation and returns
 //     retryOutcomeExecute. Caller MUST call Complete(res, reply, synced, err).
-func (c *nativeRetryWriteCache) Reserve(key RetryWriteKey, dst []byte) (retryReserveOutcome, []byte, bool, *retryReservation, error) {
+func (c *nativeRetryWriteCache) Reserve(key RetryWriteKey, commandID iwire.CommandID, commandFlags uint64, dst []byte) (retryReserveOutcome, []byte, bool, *retryReservation, error) {
 	sh := c.shardFor(key.SessionUUID)
 	for {
 		sh.mu.Lock()
@@ -145,12 +149,20 @@ func (c *nativeRetryWriteCache) Reserve(key RetryWriteKey, dst []byte) (retryRes
 			}
 			if key.TxnNumber == sess.txnNumber {
 				if entry, ok := sess.stmts[key.StmtID]; ok {
+					if entry.commandID != commandID || entry.commandFlags != commandFlags {
+						sh.mu.Unlock()
+						return retryOutcomeStaleTxn, nil, false, nil, protocolError(iwire.ErrIdempotencyConflict, "retryable write command/flags mismatch for txnNumber %d stmt %d", key.TxnNumber, key.StmtID)
+					}
 					out := append(dst[:0], entry.reply...)
 					synced := entry.synced
 					sh.mu.Unlock()
 					return retryOutcomeReplay, out, synced, nil, nil
 				}
 				if inflight, ok := sess.inFlight[key.StmtID]; ok {
+					if inflight.commandID != commandID || inflight.commandFlags != commandFlags {
+						sh.mu.Unlock()
+						return retryOutcomeStaleTxn, nil, false, nil, protocolError(iwire.ErrIdempotencyConflict, "in-flight retryable write command/flags mismatch for txnNumber %d stmt %d", key.TxnNumber, key.StmtID)
+					}
 					sh.mu.Unlock()
 					<-inflight.done
 					if inflight.err != nil {
@@ -185,7 +197,7 @@ func (c *nativeRetryWriteCache) Reserve(key RetryWriteKey, dst []byte) (retryRes
 		if sess.inFlight == nil {
 			sess.inFlight = make(map[int32]*retryInFlight, 1)
 		}
-		inf := &retryInFlight{done: make(chan struct{})}
+		inf := &retryInFlight{commandID: commandID, commandFlags: commandFlags, done: make(chan struct{})}
 		sess.inFlight[key.StmtID] = inf
 		sh.mu.Unlock()
 		return retryOutcomeExecute, nil, false, &retryReservation{
@@ -213,7 +225,12 @@ func (c *nativeRetryWriteCache) Complete(res *retryReservation, reply []byte, sy
 				sess.bytes -= len(prev.reply)
 				sh.bytes -= len(prev.reply)
 			}
-			sess.stmts[res.key.StmtID] = retryStmtEntry{reply: owned, synced: synced}
+			sess.stmts[res.key.StmtID] = retryStmtEntry{
+				commandID:    res.inFlight.commandID,
+				commandFlags: res.inFlight.commandFlags,
+				reply:        owned,
+				synced:       synced,
+			}
 			sess.bytes += len(owned)
 			sh.bytes += len(owned)
 			for sh.bytes > retryCacheMaxBytesShard && len(sh.sessions) > 1 {
