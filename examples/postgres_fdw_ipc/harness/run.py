@@ -289,6 +289,33 @@ def correctness(cluster, owner, check_v2=True):
                 vol_agg_plan = explain_text(a, vol_agg_sql)
                 assert "Aggregate" in vol_agg_plan and "one-shot" not in vol_agg_plan, ("volatile_upper_agg", vol_agg_plan)
                 assert a.query(vol_agg_sql)[2][0][0] == b"10"
+
+                # User-defined aggregate whose SFUNC/FINALFUNC is STABLE/VOLATILE must NOT use one-shot.
+                a.query(
+                    "CREATE OR REPLACE FUNCTION stable_agg_sfunc(state bigint, k bigint) RETURNS bigint LANGUAGE plpgsql STABLE AS $$ "
+                    "DECLARE b bigint; BEGIN SELECT bucket INTO b FROM ipc_t WHERE id = k; RETURN COALESCE(state, 0) + COALESCE(b, 0); END $$"
+                )
+                a.query("CREATE AGGREGATE stable_ipc_agg(bigint) (SFUNC = stable_agg_sfunc, STYPE = bigint, INITCOND = '0')")
+                a.query(
+                    "CREATE OR REPLACE FUNCTION volatile_agg_ffunc(state bigint) RETURNS bigint LANGUAGE plpgsql VOLATILE AS $$ "
+                    "BEGIN RETURN COALESCE(state, 0) + 1; END $$"
+                )
+                a.query("CREATE AGGREGATE volatile_final_ipc_agg(bigint) (SFUNC = int8pl, STYPE = bigint, FINALFUNC = volatile_agg_ffunc, INITCOND = '0')")
+                try:
+                    sagg_sql = "SELECT stable_ipc_agg(id) FROM ipc_t WHERE id >= -1000 AND id < -990"
+                    sagg_plan = explain_text(a, sagg_sql)
+                    assert "one-shot" not in sagg_plan, ("stable_sfunc_agg_must_pin", sagg_plan)
+                    assert int(a.scalar(sagg_sql)) == sum(((-1000 + g) % 10 + 10) % 10 for g in range(10))
+
+                    fagg_sql = "SELECT volatile_final_ipc_agg(id) FROM ipc_t WHERE id >= -1000 AND id < -990"
+                    fagg_plan = explain_text(a, fagg_sql)
+                    assert "one-shot" not in fagg_plan, ("volatile_ffunc_agg_must_pin", fagg_plan)
+                    assert int(a.scalar(fagg_sql)) == sum(-1000 + g for g in range(10)) + 1
+                finally:
+                    a.query("DROP AGGREGATE stable_ipc_agg(bigint)")
+                    a.query("DROP AGGREGATE volatile_final_ipc_agg(bigint)")
+                    a.query("DROP FUNCTION stable_agg_sfunc(bigint, bigint)")
+                    a.query("DROP FUNCTION volatile_agg_ffunc(bigint)")
             finally:
                 a.query("DROP FUNCTION stable_ipc_lookup(bigint)")
                 a.query("DROP FUNCTION volatile_ipc_fn(bigint)")

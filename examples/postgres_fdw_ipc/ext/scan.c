@@ -1,7 +1,10 @@
 #include "postgres.h"
 #include "access/stratnum.h"
+#include "access/transam.h"
 #include "access/xact.h"
+#include "catalog/pg_aggregate.h"
 #include "catalog/pg_opfamily_d.h"
+#include "catalog/pg_proc.h"
 #include "catalog/pg_type_d.h"
 #include "commands/explain.h"
 #include "executor/executor.h"
@@ -16,6 +19,7 @@
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/portal.h"
+#include "utils/syscache.h"
 #include "utils/tuplestore.h"
 #include "pgfdw.h"
 
@@ -324,6 +328,41 @@ static bool exprs_external_only(List *exprs) {
 /* Walk the entire PlannedStmt planTree and require every reachable plan node
  * to be a known single-child pipeline node (or the single target ForeignScan)
  * with zero STABLE or VOLATILE functions (only IMMUTABLE ops/casts/aggs). */
+static bool agg_support_immutable(Oid fnoid) {
+  return !OidIsValid(fnoid) || func_volatile(fnoid) == PROVOLATILE_IMMUTABLE;
+}
+
+static bool unsafe_agg_or_win_walker(Node *node, void *context) {
+  if (node == NULL)
+    return false;
+  if (IsA(node, Aggref)) {
+    const Aggref *aggref = (const Aggref *)node;
+    HeapTuple tp = SearchSysCache1(AGGFNOID, ObjectIdGetDatum(aggref->aggfnoid));
+    Form_pg_aggregate aggform;
+    bool ok;
+    if (!HeapTupleIsValid(tp))
+      return true;
+    aggform = (Form_pg_aggregate)GETSTRUCT(tp);
+    ok = agg_support_immutable(aggform->aggtransfn) &&
+         agg_support_immutable(aggform->aggfinalfn) &&
+         agg_support_immutable(aggform->aggcombinefn) &&
+         agg_support_immutable(aggform->aggserialfn) &&
+         agg_support_immutable(aggform->aggdeserialfn) &&
+         agg_support_immutable(aggform->aggmtransfn) &&
+         agg_support_immutable(aggform->aggminvtransfn) &&
+         agg_support_immutable(aggform->aggmfinalfn);
+    ReleaseSysCache(tp);
+    if (!ok)
+      return true;
+  } else if (IsA(node, WindowFunc)) {
+    const WindowFunc *wfunc = (const WindowFunc *)node;
+    if (wfunc->winfnoid >= FirstNormalObjectId ||
+        func_volatile(wfunc->winfnoid) != PROVOLATILE_IMMUTABLE)
+      return true;
+  }
+  return expression_tree_walker(node, unsafe_agg_or_win_walker, context);
+}
+
 static bool plan_tree_oneshot_safe(const Plan *plan, const ForeignScan *target,
                                    bool *seen_target) {
   if (!plan)
@@ -331,7 +370,9 @@ static bool plan_tree_oneshot_safe(const Plan *plan, const ForeignScan *target,
   if (plan->initPlan != NIL || plan->righttree != NULL)
     return false;
   if (contain_mutable_functions((Node *)plan->targetlist) ||
-      contain_mutable_functions((Node *)plan->qual))
+      contain_mutable_functions((Node *)plan->qual) ||
+      unsafe_agg_or_win_walker((Node *)plan->targetlist, NULL) ||
+      unsafe_agg_or_win_walker((Node *)plan->qual, NULL))
     return false;
 
   switch (nodeTag(plan)) {
