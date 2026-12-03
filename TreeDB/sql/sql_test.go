@@ -2590,3 +2590,27 @@ func TestSQLReviewFixesRound19(t *testing.T) {
 		}
 	})
 }
+
+func TestSQLReviewFixesRound20(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "r20_docs"}); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	if _, err := db.Exec(`INSERT INTO r20_docs (_id, doc) VALUES ('1', '{"o":{"v":5,"nested":{"k":"hi"}},"payload":{"o":{"v":7}},"raw":"{\"x\":9}"}')`); err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+
+	var c1, c2, c3, c4, c5, c6 int64
+	var c7, c8 string
+	err := db.QueryRow(`SELECT JSON_EXTRACT(doc->'o', '$.v'), JSON_EXTRACT(payload->'o', '$.v'), JSON_EXTRACT(o, '$.v'), JSON_EXTRACT(COALESCE(o, o), '$.v'), (COALESCE(o, o))->'v', JSON_EXTRACT(raw, '$.x'), (COALESCE(o, o))->>'v', (COALESCE(o, o))->'nested'->>'k' FROM r20_docs`).Scan(&c1, &c2, &c3, &c4, &c5, &c6, &c7, &c8)
+	if err != nil {
+		t.Fatalf("QueryRow structured JSON extraction fallbacks: %v", err)
+	}
+	if c1 != 5 || c2 != 7 || c3 != 5 || c4 != 5 || c5 != 5 || c6 != 9 || c7 != "5" || c8 != "hi" {
+		t.Fatalf("got (%d, %d, %d, %d, %d, %d, %q, %q), want (5, 7, 5, 5, 5, 9, \"5\", \"hi\")", c1, c2, c3, c4, c5, c6, c7, c8)
+	}
+}

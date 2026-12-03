@@ -1092,7 +1092,7 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 		if err != nil {
 			return Value{}, err
 		}
-		if src.Kind != KindString && src.Kind != KindBytes {
+		if src.IsNullOrMissing() {
 			return NullValue(), nil
 		}
 		path := ce.jsonPath
@@ -1101,11 +1101,24 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 			if err != nil {
 				return Value{}, err
 			}
+			if pv.IsNullOrMissing() {
+				return NullValue(), nil
+			}
 			p := strings.TrimPrefix(pv.AsString(), "$.")
 			p = strings.TrimPrefix(p, "$")
 			if p != "" {
 				path = strings.Split(p, ".")
 			}
+		}
+		if src.Kind == KindObject || src.Kind == KindArray {
+			res := traverseObjectPath(src, path)
+			if res.Kind == KindMissing {
+				return NullValue(), nil
+			}
+			return res, nil
+		}
+		if src.Kind != KindString && src.Kind != KindBytes {
+			return NullValue(), nil
 		}
 		raw, dt, _, err := jsonparser.Get(src.Bytes, path...)
 		if err != nil {
