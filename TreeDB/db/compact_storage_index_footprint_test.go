@@ -1000,3 +1000,128 @@ func TestCompactStoragePrivateCOWAndNativeSemanticSkipFallbackRefreshInPlan(t *t
 		}
 	}
 }
+
+func TestCompactStorageFullReclaimsFastProfileIndexChunkSlack(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("online vacuum unsupported on windows")
+	}
+
+	profiles := []struct {
+		name       string
+		commandWAL bool
+		durability DurabilityMode
+		profile    DurabilityProfile
+	}{
+		{
+			name:       "no_wal_fast",
+			commandWAL: false,
+			durability: DurabilityWALOffRelaxed,
+			profile:    ProfileNoWALFast,
+		},
+		{
+			name:       "command_wal_durable",
+			commandWAL: true,
+			durability: DurabilityDurable,
+			profile:    ProfileCommandWALDurable,
+		},
+	}
+
+	for _, tc := range profiles {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			const fastChunkSize = int64(4 << 20)
+			opts := Options{
+				Dir:                           dir,
+				ResolvedProfile:               tc.profile,
+				CommandWAL:                    tc.commandWAL,
+				Durability:                    tc.durability,
+				ChunkSize:                     fastChunkSize,
+				IndexOuterLeavesInValueLog:    true,
+				BackgroundIndexVacuumInterval: -1,
+				DisableBackgroundPrune:        true,
+				LeafPrefixCompression:         true,
+			}
+			d, err := Open(opts)
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			defer closeNoErr(t, d)
+
+			if !tc.commandWAL {
+				leafLog := newRewriteWriter(ValueLogDirPath(dir), 0, 0, 0, d.valueLogIdentityPins)
+				leafLog.ConfigureLeafLog(LeafLogDirPath(dir), rewriteLeafLogLaneID, 0)
+				d.SetLeafPageLog(leafLog)
+				t.Cleanup(func() { _ = leafLog.Close() })
+			}
+
+			b := d.NewBatch()
+			val := bytes.Repeat([]byte("z"), 128)
+			for i := 0; i < 64; i++ {
+				if err := b.Set([]byte(fmt.Sprintf("k-%04d", i)), val); err != nil {
+					_ = b.Close()
+					t.Fatalf("Set: %v", err)
+				}
+			}
+			if err := b.WriteSync(); err != nil {
+				_ = b.Close()
+				t.Fatalf("WriteSync: %v", err)
+			}
+			_ = b.Close()
+			if err := d.Checkpoint(); err != nil {
+				t.Fatalf("Checkpoint: %v", err)
+			}
+
+			beforeInfo, err := os.Stat(filepath.Join(dir, indexFileName))
+			if err != nil {
+				t.Fatalf("stat before: %v", err)
+			}
+			if beforeInfo.Size() < fastChunkSize {
+				t.Fatalf("expected fast-profile index.db >= %d bytes before compact, got %d", fastChunkSize, beforeInfo.Size())
+			}
+
+			// Quick mode should NOT trigger chunk_slack.
+			quickPlan, err := d.CompactStoragePlan(context.Background(), CompactStorageOptions{Mode: CompactStorageQuick})
+			if err != nil {
+				t.Fatalf("CompactStoragePlan(Quick): %v", err)
+			}
+			if quickPlan.RemainingDebt.IndexVacuumRequired && quickPlan.RemainingDebt.IndexVacuumReason == "chunk_slack" {
+				t.Fatalf("CompactStorageQuick unexpectedly reported chunk_slack: %+v", quickPlan.RemainingDebt)
+			}
+
+			// Default (Full) mode MUST detect chunk_slack and shrink index.db cleanly in one pass.
+			fullPlan, err := d.CompactStoragePlan(context.Background(), CompactStorageOptions{})
+			if err != nil {
+				t.Fatalf("CompactStoragePlan(Full): %v", err)
+			}
+			if !fullPlan.RemainingDebt.IndexVacuumRequired || fullPlan.RemainingDebt.IndexVacuumReason != "chunk_slack" {
+				t.Fatalf("CompactStoragePlan(Full): required=%v reason=%q want true/chunk_slack",
+					fullPlan.RemainingDebt.IndexVacuumRequired, fullPlan.RemainingDebt.IndexVacuumReason)
+			}
+
+			stats, err := d.CompactStorage(context.Background(), CompactStorageOptions{})
+			if err != nil {
+				t.Fatalf("CompactStorage(Full): %v", err)
+			}
+			assertNoCompactStorageSettlePhase(t, stats)
+			if stats.RemainingDebt.IndexVacuumRequired {
+				t.Fatalf("CompactStorage(Full) did not converge: %+v", stats.RemainingDebt)
+			}
+			afterInfo, err := os.Stat(filepath.Join(dir, indexFileName))
+			if err != nil {
+				t.Fatalf("stat after: %v", err)
+			}
+			if afterInfo.Size() > defaultChunkSize*2 {
+				t.Fatalf("CompactStorage(Full) did not reclaim fast-profile chunk slack: before=%d after=%d", beforeInfo.Size(), afterInfo.Size())
+			}
+
+			planAfter, err := d.CompactStoragePlan(context.Background(), CompactStorageOptions{})
+			if err != nil {
+				t.Fatalf("CompactStoragePlan after: %v", err)
+			}
+			if planAfter.RemainingDebt.IndexVacuumRequired {
+				t.Fatalf("second CompactStoragePlan(Full) still requires vacuum: %+v", planAfter.RemainingDebt)
+			}
+		})
+	}
+}

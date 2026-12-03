@@ -1305,7 +1305,7 @@ func compactStorageIndexVacuumPlanPhase(debt CompactStorageDebt) CompactStorageP
 func (db *DB) compactStorageIndexVacuumDebtFromReport(opts CompactStorageOptions, report IndexVacuumTriggerReport, slotCopies uint64) CompactStorageDebt {
 	var debt CompactStorageDebt
 	populateCompactStorageIndexDebtWithSlotCopies(opts, report, slotCopies, &debt)
-	if !debt.IndexVacuumRequired && opts.Mode == CompactStorageExhaustive && db.compactStorageIndexChunkSlackReclaimable(report) {
+	if !debt.IndexVacuumRequired && opts.Mode != CompactStorageQuick && db.compactStorageIndexChunkSlackReclaimable(opts, report, slotCopies) {
 		debt.IndexVacuumRequired = true
 		debt.IndexVacuumReason = "chunk_slack"
 	}
@@ -1396,7 +1396,9 @@ func (db *DB) compactStorageExpectedVacuumSlotCopies() uint64 {
 	return 1
 }
 
-func (db *DB) compactStorageIndexChunkSlackReclaimable(report IndexVacuumTriggerReport) bool {
+const compactStorageIndexChunkSlackOverheadPages uint64 = 16
+
+func (db *DB) compactStorageIndexChunkSlackReclaimable(opts CompactStorageOptions, report IndexVacuumTriggerReport, slotCopies uint64) bool {
 	if db == nil || db.dir == "" {
 		return false
 	}
@@ -1412,20 +1414,40 @@ func (db *DB) compactStorageIndexChunkSlackReclaimable(report IndexVacuumTrigger
 	if err != nil || info.Size() <= replacementChunk {
 		return false
 	}
-	estPages := report.TotalPages
-	if report.FreelistReclaimablePages < estPages {
-		estPages -= report.FreelistReclaimablePages
-	}
-	if estPages < 2 {
-		estPages = 2
-	}
 	replacementChunkPages := uint64(replacementChunk / page.PageSize)
 	if replacementChunkPages == 0 {
 		return false
 	}
+	if slotCopies == 0 {
+		slotCopies = 1
+	}
+	var estPages uint64
+	if livePages := report.UserPages + report.CollectionRootPages + report.SystemPages; livePages > 0 {
+		estPages = slotCopies*livePages + compactStorageIndexChunkSlackOverheadPages
+	} else {
+		estPages = report.TotalPages
+		if report.FreelistReclaimablePages < estPages {
+			estPages -= report.FreelistReclaimablePages
+		}
+	}
+	if estPages < 2 {
+		estPages = 2
+	}
 	targetChunks := (estPages + replacementChunkPages - 1) / replacementChunkPages
+	if targetChunks == 0 {
+		targetChunks = 1
+	}
 	currentChunks := uint64(info.Size()) / uint64(replacementChunk)
-	return currentChunks > targetChunks+1
+	if currentChunks <= targetChunks+1 {
+		return false
+	}
+	if opts.Mode == CompactStorageExhaustive {
+		return true
+	}
+	// In Full mode, require meaningful relative chunk slack (>= 1.25x, matching
+	// whole_file_slack) so medium indexes with 1-2 extra replacement chunks do
+	// not thrash while high-water chunk slack is deterministically reclaimed.
+	return compactStorageRatioAtLeastPPM(currentChunks, targetChunks, compactStorageIndexWholeFileSlackRatioPPM)
 }
 
 func compactStorageIndexVacuumTransient(err error) bool {
