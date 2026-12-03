@@ -36,6 +36,7 @@ type Service struct {
 	benchmarkSearchCache            map[string]*serviceBenchmarkSearchCacheEntry
 	benchmarkSearchBufferPool       sync.Pool
 	denseVectorNativeAfterSearch    func(int, collections.VectorIndexSearchResponse) error
+	denseVectorOrdinaryAfterFilter  func(int) error
 	vectorPartitionOperations       *vectorpartition.OperationsV1
 	diagnosticsEnabled              atomic.Bool
 	diagnosticsMu                   sync.Mutex

@@ -944,3 +944,84 @@ func (c *Collection) searchNativeVectorFilteredOwned(ctx context.Context, opts V
 	}
 	return response, nil
 }
+
+// CollectionStateToken is a comparable snapshot token representing a
+// collection's visible mutation state across native JSON logical sequences,
+// backend DB commits, and online vector delta overlays.
+type CollectionStateToken struct {
+	token             hybridSearchStateToken
+	onlineDeltaDigest uint64
+}
+
+// Available reports whether the captured state token is valid for comparison.
+func (t CollectionStateToken) Available() bool {
+	return t.token.available
+}
+
+// CaptureStateToken returns the collection's current comparable state token so
+// multi-step read paths (such as scalar prefiltering followed by filtered ANN
+// search) can detect concurrent mutations and retry or fail closed.
+func (c *Collection) CaptureStateToken() (CollectionStateToken, error) {
+	if c == nil {
+		return CollectionStateToken{}, errCollectionNil
+	}
+	if c.nativeJSON != nil {
+		view, err := c.OpenCollectionReadView()
+		if err != nil {
+			return CollectionStateToken{}, err
+		}
+		tok := hybridSearchReadViewStateToken(view)
+		if closeErr := view.Close(); closeErr != nil {
+			return CollectionStateToken{}, closeErr
+		}
+		return CollectionStateToken{token: tok}, nil
+	}
+	if c.db == nil {
+		return CollectionStateToken{}, errCollectionDBNil
+	}
+	if err := c.flushBufferedWrites(); err != nil {
+		return CollectionStateToken{}, err
+	}
+	tok := hybridSearchDBStateToken(c.db)
+	if !tok.available {
+		return CollectionStateToken{}, backenddb.ErrClosed
+	}
+	var digest uint64
+	if cs := c.getOnlineVectorCollectionState(); cs != nil {
+		cs.mu.RLock()
+		for name, st := range cs.indexes {
+			if st == nil {
+				continue
+			}
+			snap := st.snapshot.Load()
+			if snap == nil {
+				continue
+			}
+			// Order-independent mix across index states so map iteration order
+			// never perturbs the digest.
+			h := uint64(14695981039346656037)
+			for i := 0; i < len(name); i++ {
+				h ^= uint64(name[i])
+				h *= 1099511628211
+			}
+			mix := func(v uint64) {
+				h ^= v
+				h *= 1099511628211
+			}
+			mix(snap.generation)
+			mix(snap.baseGraphGeneration)
+			mix(uint64(snap.tombstoneCount))
+			mix(uint64(len(snap.tombstonedDocIDs)))
+			if snap.delta != nil {
+				mix(uint64(snap.delta.count))
+				mix(uint64(snap.delta.liveCount))
+			}
+			if snap.overflowed {
+				mix(1)
+			}
+			digest ^= h
+		}
+		cs.mu.RUnlock()
+	}
+	return CollectionStateToken{token: tok, onlineDeltaDigest: digest}, nil
+}

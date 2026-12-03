@@ -166,34 +166,82 @@ func (s *Service) searchDenseVectorOrdinaryAnnRaw(ctx context.Context, col *coll
 	if !info.Capabilities.ColumnGraphVectorSearch {
 		return RawDenseVectorSearchResponse{}, serviceError(CodeUnsupported, "dense route \"ann\" requires a cosine column_graph vector index; use route \"exact\" for this index")
 	}
-	if err := ctxErr(ctx); err != nil {
-		return RawDenseVectorSearchResponse{}, err
-	}
-	var allowedDocIDs *collections.SortedDocIDSet
+	const maxFilteredAnnRetries = 3
+	maxAttempts := 1
 	if req.Filter != nil {
-		allowSet, filterErr := s.evaluateOrdinaryFilterAllowSet(ctx, col, info, req.Filter)
-		if filterErr != nil {
-			return RawDenseVectorSearchResponse{}, filterErr
-		}
-		allowedDocIDs = &allowSet
+		maxAttempts = maxFilteredAnnRetries
 	}
 	fetchOptions := serviceDocumentFetchOptions(req.ReturnEmbedding)
 	fetchOptions.Context = ctx
-	search, err := col.SearchVectorIndex(collections.VectorIndexSearchOptions{
-		Context:              ctx,
-		IndexName:            defaultVectorIndexName,
-		Query:                append([]float32(nil), req.QueryEmbedding...),
-		QueryMode:            collections.VectorIndexQueryModeExact,
-		TopK:                 req.TopK,
-		EfSearch:             req.EfSearch,
-		AllowedDocIDs:        allowedDocIDs,
-		IncludeDocuments:     true,
-		DocumentFetchOptions: fetchOptions,
-	})
-	if err != nil {
-		return RawDenseVectorSearchResponse{}, mapVectorIndexSearchError("ann vector search", err)
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if err := ctxErr(ctx); err != nil {
+			return RawDenseVectorSearchResponse{}, err
+		}
+		var beforeTok collections.CollectionStateToken
+		var allowedDocIDs *collections.SortedDocIDSet
+		if req.Filter != nil {
+			var tokErr error
+			beforeTok, tokErr = col.CaptureStateToken()
+			if tokErr != nil {
+				return RawDenseVectorSearchResponse{}, mapVectorIndexSearchError("ann vector search", tokErr)
+			}
+			allowSet, filterErr := s.evaluateOrdinaryFilterAllowSet(ctx, col, info, req.Filter)
+			if filterErr != nil {
+				return RawDenseVectorSearchResponse{}, filterErr
+			}
+			allowedDocIDs = &allowSet
+			if s.denseVectorOrdinaryAfterFilter != nil {
+				if hookErr := s.denseVectorOrdinaryAfterFilter(attempt); hookErr != nil {
+					return RawDenseVectorSearchResponse{}, hookErr
+				}
+			}
+		}
+		search, err := col.SearchVectorIndex(collections.VectorIndexSearchOptions{
+			Context:              ctx,
+			IndexName:            defaultVectorIndexName,
+			Query:                append([]float32(nil), req.QueryEmbedding...),
+			QueryMode:            collections.VectorIndexQueryModeExact,
+			TopK:                 req.TopK,
+			EfSearch:             req.EfSearch,
+			AllowedDocIDs:        allowedDocIDs,
+			IncludeDocuments:     true,
+			DocumentFetchOptions: fetchOptions,
+		})
+		if err != nil {
+			return RawDenseVectorSearchResponse{}, mapVectorIndexSearchError("ann vector search", err)
+		}
+		if req.Filter != nil {
+			afterTok, tokErr := col.CaptureStateToken()
+			if tokErr != nil {
+				return RawDenseVectorSearchResponse{}, mapVectorIndexSearchError("ann vector search", tokErr)
+			}
+			consistent := beforeTok.Available() && afterTok.Available() && beforeTok == afterTok
+			if consistent {
+				for _, res := range search.Results {
+					doc, decErr := decodeStoredDocument(res.ID, res.Document)
+					if decErr != nil {
+						return RawDenseVectorSearchResponse{}, decErr
+					}
+					matched, matchErr := matchFilter(req.Filter, doc)
+					if matchErr != nil {
+						return RawDenseVectorSearchResponse{}, matchErr
+					}
+					if !matched {
+						consistent = false
+						break
+					}
+				}
+			}
+			if !consistent {
+				if attempt+1 < maxAttempts {
+					continue
+				}
+				return RawDenseVectorSearchResponse{}, serviceError(CodeSnapshotMismatch, "filtered ann vector search raced with concurrent collection mutation")
+			}
+		}
+		return ordinaryDenseVectorANNResponse(info, search, dst)
 	}
-	return ordinaryDenseVectorANNResponse(info, search, dst)
+	return RawDenseVectorSearchResponse{}, serviceError(CodeSnapshotMismatch, "filtered ann vector search raced with concurrent collection mutation")
 }
 
 // ordinaryDenseVectorANNResponse preserves the collection route proof, including
