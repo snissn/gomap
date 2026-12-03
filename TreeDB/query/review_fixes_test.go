@@ -1056,3 +1056,246 @@ func TestCodexPR6092Round2Fixes(t *testing.T) {
 		}
 	})
 }
+
+func TestReviewFixesRound3_UnnestPreProjectIsolationAndMultiKey(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Unnest + PreProject overwriting an input field must not leak across sibling elements.
+	t.Run("UnnestPreProjectIsolation_ParallelScan", func(t *testing.T) {
+		col, cleanup := openQueryTestCollection(t, collections.DocumentFormatJSON, nil)
+		defer cleanup()
+
+		if _, err := col.InsertBatch(
+			[][]byte{[]byte("u1")},
+			[][]byte{[]byte(`{"_id":"u1","x":2,"arr":[10,20,30]}`)},
+		); err != nil {
+			t.Fatal(err)
+		}
+
+		res, err := execPlanHelper(ctx, col, query.QueryPlan{
+			Unnest: &query.UnnestSpec{Path: "arr", Alias: "elem"},
+			PreProject: []query.NamedExpr{
+				{Name: "x", Expr: query.Bin(query.OpAdd, query.Field("x"), query.Lit(query.Int64Value(1)))},
+			},
+			PostProject: []query.NamedExpr{
+				{Name: "x", Expr: query.Field("x")},
+				{Name: "elem", Expr: query.Field("elem")},
+			},
+			OrderBy: []query.OrderBySpec{{Field: "elem"}},
+		}, query.QueryOptions{})
+		if err != nil {
+			t.Fatalf("Execute unnest+preproject: %v", err)
+		}
+		if len(res.Rows) != 3 {
+			t.Fatalf("got %d rows, want 3", len(res.Rows))
+		}
+		for i, wantElem := range []int64{10, 20, 30} {
+			gotX := res.Rows[i].Values[0]
+			gotElem := res.Rows[i].Values[1]
+			if gotX.Kind != query.KindInt64 || gotX.I64 != 3 {
+				t.Fatalf("row %d: x=%+v, want 3 (sibling pre-project leaked)", i, gotX)
+			}
+			if gotElem.Kind != query.KindInt64 || gotElem.I64 != wantElem {
+				t.Fatalf("row %d: elem=%+v, want %d", i, gotElem, wantElem)
+			}
+		}
+	})
+
+	// 2. Unnest + PreProject isolation on search-hit path (text_bm25f).
+	t.Run("UnnestPreProjectIsolation_SearchHits", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		col := createAndOpenCollection(t, mgr, &collections.CollectionMeta{
+			Name:    "unnest_search",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+			TextIndexes: []collections.TextIndexDefinition{
+				{
+					Name: "txt_body",
+					Fields: []collections.TextIndexField{
+						{Field: "body", Weight: 1.0},
+					},
+				},
+			},
+		})
+		defer cleanup()
+
+		if _, err := col.InsertBatch(
+			[][]byte{[]byte("s1")},
+			[][]byte{[]byte(`{"_id":"s1","body":"hello treedb search","x":2,"arr":[1,2]}`)},
+		); err != nil {
+			t.Fatal(err)
+		}
+
+		res, err := execPlanHelper(ctx, col, query.QueryPlan{
+			TextSearch: &query.TextSearchSpec{IndexName: "txt_body", Query: "treedb", TopK: 5},
+			Unnest:     &query.UnnestSpec{Path: "arr", Alias: "elem"},
+			PreProject: []query.NamedExpr{
+				{Name: "x", Expr: query.Bin(query.OpAdd, query.Field("x"), query.Lit(query.Int64Value(1)))},
+			},
+			PostProject: []query.NamedExpr{
+				{Name: "x", Expr: query.Field("x")},
+				{Name: "elem", Expr: query.Field("elem")},
+			},
+			OrderBy: []query.OrderBySpec{{Field: "elem"}},
+		}, query.QueryOptions{})
+		if err != nil {
+			t.Fatalf("Execute search+unnest+preproject: %v", err)
+		}
+		if len(res.Rows) != 2 {
+			t.Fatalf("got %d rows, want 2", len(res.Rows))
+		}
+		for i, wantElem := range []int64{1, 2} {
+			if res.Rows[i].Values[0].Kind != query.KindInt64 || res.Rows[i].Values[0].I64 != 3 {
+				t.Fatalf("search row %d: x=%+v, want 3", i, res.Rows[i].Values[0])
+			}
+			if res.Rows[i].Values[1].Kind != query.KindInt64 || res.Rows[i].Values[1].I64 != wantElem {
+				t.Fatalf("search row %d: elem=%+v, want %d", i, res.Rows[i].Values[1], wantElem)
+			}
+		}
+	})
+
+	// 3. Multikey (explicit MultiKey and AllowArrayValuesInIndex) must not match array [1,2] for scalar x = 2.
+	for _, tc := range []struct {
+		name        string
+		multiKey    bool
+		allowArrays bool
+	}{
+		{name: "ExplicitMultiKey", multiKey: true, allowArrays: false},
+		{name: "AllowArrayValuesInIndex", multiKey: false, allowArrays: true},
+	} {
+		t.Run("MultiKeyScalarPredicate_"+tc.name, func(t *testing.T) {
+			mgr, cleanup := openTestManager(t)
+			col := createAndOpenCollection(t, mgr, &collections.CollectionMeta{
+				Name: "multikey_" + tc.name,
+				Options: collections.CollectionOptions{
+					DocumentFormat:          collections.DocumentFormatJSON,
+					AllowArrayValuesInIndex: tc.allowArrays,
+				},
+				Indexes: []collections.IndexDefinition{
+					{
+						Name:      "idx_x",
+						Field:     "x",
+						ValueType: collections.IndexValueBSONOrderedV2,
+						MultiKey:  tc.multiKey,
+					},
+				},
+			})
+			defer cleanup()
+
+			if _, err := col.InsertBatch(
+				[][]byte{[]byte("arr"), []byte("scalar")},
+				[][]byte{
+					[]byte(`{"_id":"arr","x":[1,2]}`),
+					[]byte(`{"_id":"scalar","x":2}`),
+				},
+			); err != nil {
+				t.Fatal(err)
+			}
+
+			resExact, err := execPlanHelper(ctx, col, query.QueryPlan{
+				Filter: query.Eq(query.Field("x"), query.Lit(query.Int64Value(2))),
+				PostProject: []query.NamedExpr{
+					{Name: "id", Expr: query.Field("_id")},
+				},
+			}, query.QueryOptions{})
+			if err != nil {
+				t.Fatalf("Execute x=2: %v", err)
+			}
+			resWithTrue, err := execPlanHelper(ctx, col, query.QueryPlan{
+				Filter: query.And(
+					query.Eq(query.Field("x"), query.Lit(query.Int64Value(2))),
+					query.Lit(query.BoolValue(true)),
+				),
+				PostProject: []query.NamedExpr{
+					{Name: "id", Expr: query.Field("_id")},
+				},
+			}, query.QueryOptions{})
+			if err != nil {
+				t.Fatalf("Execute x=2 AND true: %v", err)
+			}
+			if len(resExact.Rows) != 1 || string(resExact.Rows[0].ID) != "scalar" {
+				t.Fatalf("x=2 got %d rows (first=%q), want 1 row \"scalar\"", len(resExact.Rows), func() string {
+					if len(resExact.Rows) > 0 {
+						return string(resExact.Rows[0].ID)
+					}
+					return ""
+				}())
+			}
+			if len(resWithTrue.Rows) != len(resExact.Rows) {
+				t.Fatalf("x=2 (%d rows) diverged from x=2 AND true (%d rows)", len(resExact.Rows), len(resWithTrue.Rows))
+			}
+		})
+	}
+
+	// 4. Non-indexed array/object fields decoded properly on RouteIndexedRowScan & RouteLateMaterializedTopN.
+	t.Run("StructuredFieldOnIndexedAndLateMatRoutes", func(t *testing.T) {
+		col, cleanup := openQueryTestCollection(t, collections.DocumentFormatJSON, []collections.IndexDefinition{
+			{Name: "idx_status", Field: "status", ValueType: collections.IndexValueString},
+		})
+		defer cleanup()
+
+		if _, err := col.InsertBatch(
+			[][]byte{[]byte("d1"), []byte("d2")},
+			[][]byte{
+				[]byte(`{"_id":"d1","status":"open","rank":1,"tags":["a","b"],"meta":{"k":"v"}}`),
+				[]byte(`{"_id":"d2","status":"closed","rank":2,"tags":["c"],"meta":{"k":"w"}}`),
+			},
+		); err != nil {
+			t.Fatal(err)
+		}
+
+		// RouteIndexedRowScan
+		cpIdx, err := query.Compile(col, nil, query.QueryPlan{
+			Filter: query.And(
+				query.Eq(query.Field("status"), query.Lit(query.StringValue("open"))),
+				query.IsNotNull(query.Field("tags")),
+			),
+			PostProject: []query.NamedExpr{
+				{Name: "tags", Expr: query.Field("tags")},
+				{Name: "meta", Expr: query.Field("meta")},
+			},
+		}, query.QueryOptions{})
+		if err != nil {
+			t.Fatalf("Compile indexed: %v", err)
+		}
+		if cpIdx.Explain().Route != query.RouteIndexedRowScan {
+			t.Fatalf("expected RouteIndexedRowScan, got %s", cpIdx.Explain().Route)
+		}
+		resIdx, err := cpIdx.Execute(ctx)
+		if err != nil {
+			t.Fatalf("Execute indexed: %v", err)
+		}
+		if len(resIdx.Rows) != 1 || resIdx.Rows[0].Values[0].Kind != query.KindArray || len(resIdx.Rows[0].Values[0].Elems) != 2 {
+			t.Fatalf("indexed tags=%+v, want KindArray(len=2)", resIdx.Rows)
+		}
+		if resIdx.Rows[0].Values[1].Kind != query.KindObject || len(resIdx.Rows[0].Values[1].Elems) != 2 {
+			t.Fatalf("indexed meta=%+v, want KindObject(len=1)", resIdx.Rows[0].Values[1])
+		}
+
+		// RouteLateMaterializedTopN
+		cpLate, err := query.Compile(col, nil, query.QueryPlan{
+			Filter:  query.Eq(query.Field("status"), query.Lit(query.StringValue("open"))),
+			OrderBy: []query.OrderBySpec{{Field: "rank"}},
+			Limit:   1,
+			PostProject: []query.NamedExpr{
+				{Name: "tags", Expr: query.Field("tags")},
+				{Name: "meta", Expr: query.Field("meta")},
+			},
+		}, query.QueryOptions{})
+		if err != nil {
+			t.Fatalf("Compile late-mat: %v", err)
+		}
+		if cpLate.Explain().Route != query.RouteLateMaterializedTopN {
+			t.Fatalf("expected RouteLateMaterializedTopN, got %s", cpLate.Explain().Route)
+		}
+		resLate, err := cpLate.Execute(ctx)
+		if err != nil {
+			t.Fatalf("Execute late-mat: %v", err)
+		}
+		if len(resLate.Rows) != 1 || resLate.Rows[0].Values[0].Kind != query.KindArray || len(resLate.Rows[0].Values[0].Elems) != 2 {
+			t.Fatalf("late-mat tags=%+v, want KindArray(len=2)", resLate.Rows)
+		}
+		if resLate.Rows[0].Values[1].Kind != query.KindObject || len(resLate.Rows[0].Values[1].Elems) != 2 {
+			t.Fatalf("late-mat meta=%+v, want KindObject(len=1)", resLate.Rows[0].Values[1])
+		}
+	})
+}

@@ -703,7 +703,7 @@ func (cp *CompiledPlan) extractIndexPredicates(meta collections.CollectionMeta) 
 
 	usedConstraints := make(map[string]bool)
 	for _, idx := range meta.Indexes {
-		if idx.Sparse || idx.PartialFilter != nil {
+		if idx.Sparse || idx.PartialFilter != nil || idx.MultiKey || meta.Options.AllowArrayValuesInIndex {
 			continue
 		}
 		comps := indexComponentFields(idx)
@@ -1134,7 +1134,7 @@ func (cp *CompiledPlan) tryPlanCoveringIndex(meta collections.CollectionMeta) bo
 
 	// Search for a non-sparse, non-partial, non-multikey index that covers this query.
 	for _, idx := range meta.Indexes {
-		if idx.Sparse || idx.PartialFilter != nil || idx.MultiKey {
+		if idx.Sparse || idx.PartialFilter != nil || idx.MultiKey || meta.Options.AllowArrayValuesInIndex {
 			continue
 		}
 		comps := indexComponentFields(idx)

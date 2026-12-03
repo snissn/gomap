@@ -367,7 +367,7 @@ func (cp *CompiledPlan) applyLookup(
 		scratch := AcquireExecutorScratch(maxMem)
 		defer scratch.Release()
 		var mat *collections.StoredDocumentJSONMaterializer
-		if foreignFmt == collections.DocumentFormatTemplateV1 && len(spec.ForeignFields) == 0 {
+		if foreignFmt == collections.DocumentFormatTemplateV1 {
 			mat, err = foreignCol.NewStoredDocumentJSONMaterializer()
 			if err != nil {
 				return nil, err
@@ -415,7 +415,16 @@ func (cp *CompiledPlan) applyLookup(
 				}
 				kv := make([]Value, 0, len(spec.ForeignFields)*2)
 				for fi, fn := range spec.ForeignFields {
-					kv = append(kv, StringValue(fn), CloneValueOwned(ValueFromProjectedScalar(scratch.Projected[fi])))
+					var fv Value
+					if scratch.Projected[fi].Kind == collections.ProjectedScalarOther {
+						fv, err = extractStructuredFieldValue(docFmt, scratch.DocBuf, fn, mat, scratch)
+						if err != nil {
+							return nil, err
+						}
+					} else {
+						fv = ValueFromProjectedScalar(scratch.Projected[fi])
+					}
+					kv = append(kv, StringValue(fn), CloneValueOwned(fv))
 				}
 				obj = ObjectValue(kv)
 			} else {
@@ -445,7 +454,7 @@ func (cp *CompiledPlan) applyLookup(
 		scratch := AcquireExecutorScratch(maxMem)
 		defer scratch.Release()
 		var mat *collections.StoredDocumentJSONMaterializer
-		if needFullObj && foreignFmt == collections.DocumentFormatTemplateV1 {
+		if foreignFmt == collections.DocumentFormatTemplateV1 {
 			mat, err = foreignCol.NewStoredDocumentJSONMaterializer()
 			if err != nil {
 				return nil, err
@@ -488,8 +497,30 @@ func (cp *CompiledPlan) applyLookup(
 				var obj Value
 				if !needFullObj {
 					kv := make([]Value, 0, len(projFields)*2)
+					var docLoaded, docFound bool
+					var rowFmt collections.DocumentFormat
 					for fi, fn := range projFields {
-						kv = append(kv, StringValue(fn), CloneValueOwned(ValueFromProjectedScalar(r.Values[fi+1])))
+						var fv Value
+						if r.Values[fi+1].Kind == collections.ProjectedScalarOther {
+							if !docLoaded {
+								scratch.DocBuf, rowFmt, docFound, err = foreignCol.GetIntoWithFormat(r.ID, scratch.DocBuf[:0])
+								if err != nil {
+									return nil, err
+								}
+								docLoaded = true
+							}
+							if docFound && len(scratch.DocBuf) > 0 {
+								fv, err = extractStructuredFieldValue(rowFmt, scratch.DocBuf, fn, mat, scratch)
+								if err != nil {
+									return nil, err
+								}
+							} else {
+								fv = NullValue()
+							}
+						} else {
+							fv = ValueFromProjectedScalar(r.Values[fi+1])
+						}
+						kv = append(kv, StringValue(fn), CloneValueOwned(fv))
 					}
 					obj = ObjectValue(kv)
 				} else {
@@ -525,7 +556,7 @@ func (cp *CompiledPlan) applyLookup(
 		defer baseProj.Close()
 
 		var mat *collections.StoredDocumentJSONMaterializer
-		if needFullObj && foreignFmt == collections.DocumentFormatTemplateV1 {
+		if foreignFmt == collections.DocumentFormatTemplateV1 {
 			mat, err = foreignCol.NewStoredDocumentJSONMaterializer()
 			if err != nil {
 				return nil, err
@@ -581,7 +612,16 @@ func (cp *CompiledPlan) applyLookup(
 				if !needFullObj {
 					kv := make([]Value, 0, len(spec.ForeignFields)*2)
 					for fi, fn := range spec.ForeignFields {
-						kv = append(kv, StringValue(fn), CloneValueOwned(ValueFromProjectedScalar(scratch.Projected[fi+1])))
+						var fv Value
+						if scratch.Projected[fi+1].Kind == collections.ProjectedScalarOther {
+							fv, err = extractStructuredFieldValue(foreignFmt, rec.Document, fn, mat, scratch)
+							if err != nil {
+								return err
+							}
+						} else {
+							fv = ValueFromProjectedScalar(scratch.Projected[fi+1])
+						}
+						kv = append(kv, StringValue(fn), CloneValueOwned(fv))
 					}
 					obj = ObjectValue(kv)
 				} else {
@@ -699,7 +739,7 @@ func (cp *CompiledPlan) applyLookup(
 
 func findSingleOrPrefixIndex(meta collections.CollectionMeta, field string) string {
 	for _, idx := range meta.Indexes {
-		if idx.Sparse || idx.PartialFilter != nil {
+		if idx.Sparse || idx.PartialFilter != nil || idx.MultiKey || meta.Options.AllowArrayValuesInIndex {
 			continue
 		}
 		comps := indexComponentFields(idx)

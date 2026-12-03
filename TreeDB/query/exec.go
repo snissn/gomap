@@ -393,6 +393,10 @@ func (cp *CompiledPlan) processSearchHits(ctx context.Context, hits []searchHitD
 		defer mat.Close()
 	}
 
+	var savedPreProject []Value
+	if cp.plan.Unnest != nil && len(cp.preProject) > 0 {
+		savedPreProject = make([]Value, len(cp.preProject))
+	}
 	staged := make([]stagedRow, 0, len(hits))
 	var stagedMem int64
 	stats.RowsExamined = 0
@@ -469,7 +473,13 @@ func (cp *CompiledPlan) processSearchHits(ctx context.Context, hits []searchHitD
 			}
 		}
 		if cp.plan.Unnest != nil {
+			for k, pp := range cp.preProject {
+				savedPreProject[k] = scratch.Tuple[pp.slotIdx]
+			}
 			err := streamUnnestDocument(docFmt, h.doc, unnestParts, cp.plan.Unnest.PreserveEmpty, mat, scratch, func(elem Value, idx int64) error {
+				for k, pp := range cp.preProject {
+					scratch.Tuple[pp.slotIdx] = savedPreProject[k]
+				}
 				scratch.Tuple[cp.unnestAliasIdx] = elem
 				if cp.unnestIndexIdx >= 0 {
 					if idx < 0 {
@@ -513,11 +523,33 @@ func (cp *CompiledPlan) execLateMaterializedTopN(ctx context.Context, stats *Exe
 	defer scratch.Release()
 	scratch.EnsureTuple(cp.totalRowSlots)
 
+	docFmt := cp.col.StorageLayoutSummary().DocumentFormat
+	var mat *collections.StoredDocumentJSONMaterializer
+	defer func() {
+		if mat != nil {
+			_ = mat.Close()
+		}
+	}()
+
 	rows := make([]Row, len(res.Rows))
 	for i, r := range res.Rows {
 		clear(scratch.Tuple)
 		for pi := 0; pi < len(r.Values) && pi < len(cp.projectedFields); pi++ {
-			scratch.Tuple[pi] = ValueFromProjectedScalar(r.Values[pi])
+			if r.Values[pi].Kind == collections.ProjectedScalarOther && len(r.Document) > 0 {
+				if docFmt == collections.DocumentFormatTemplateV1 && mat == nil {
+					mat, err = cp.col.NewStoredDocumentJSONMaterializer()
+					if err != nil {
+						return nil, err
+					}
+				}
+				v, err := extractStructuredFieldValue(docFmt, r.Document, cp.projectedFields[pi], mat, scratch)
+				if err != nil {
+					return nil, err
+				}
+				scratch.Tuple[pi] = v
+			} else {
+				scratch.Tuple[pi] = ValueFromProjectedScalar(r.Values[pi])
+			}
 		}
 		meta := RowMeta{ID: r.ID, Document: r.Document}
 		var outVals []Value
@@ -572,6 +604,47 @@ func (cp *CompiledPlan) execIndexedRowScan(ctx context.Context, stats *Execution
 	defer scratch.Release()
 	scratch.EnsureTuple(cp.totalRowSlots)
 
+	var mat *collections.StoredDocumentJSONMaterializer
+	defer func() {
+		if mat != nil {
+			_ = mat.Close()
+		}
+	}()
+	populateIndexedRow := func(r collections.IndexedRowResult) error {
+		var docLoaded bool
+		var docFound bool
+		var rowFmt collections.DocumentFormat
+		for pi := 0; pi < len(r.Values) && pi < len(cp.projectedFields); pi++ {
+			if r.Values[pi].Kind == collections.ProjectedScalarOther {
+				if !docLoaded {
+					var gErr error
+					scratch.DocBuf, rowFmt, docFound, gErr = cp.col.GetIntoWithFormat(r.ID, scratch.DocBuf[:0])
+					if gErr != nil {
+						return gErr
+					}
+					docLoaded = true
+				}
+				if docFound && len(scratch.DocBuf) > 0 {
+					if rowFmt == collections.DocumentFormatTemplateV1 && mat == nil {
+						var mErr error
+						mat, mErr = cp.col.NewStoredDocumentJSONMaterializer()
+						if mErr != nil {
+							return mErr
+						}
+					}
+					v, sErr := extractStructuredFieldValue(rowFmt, scratch.DocBuf, cp.projectedFields[pi], mat, scratch)
+					if sErr != nil {
+						return sErr
+					}
+					scratch.Tuple[pi] = v
+					continue
+				}
+			}
+			scratch.Tuple[pi] = ValueFromProjectedScalar(r.Values[pi])
+		}
+		return nil
+	}
+
 	// Fast direct GroupBy path when no Lookup.
 	if cp.hasGroupBy && cp.plan.Lookup == nil {
 		tbl, err := newArenaGroupTable(len(cp.groupKeys), cp.groupAggs, cp.opts.NullSemantics, &scratch.Bytes, &scratch.Values, maxMem, nil)
@@ -592,8 +665,9 @@ func (cp *CompiledPlan) execIndexedRowScan(ctx context.Context, stats *Execution
 			if cp.opts.MaxScanDocs > 0 && int64(i+1) > cp.opts.MaxScanDocs {
 				return nil, ErrScanLimitExceeded
 			}
-			for pi := 0; pi < len(r.Values) && pi < len(cp.projectedFields); pi++ {
-				scratch.Tuple[pi] = ValueFromProjectedScalar(r.Values[pi])
+			clear(scratch.Tuple)
+			if err := populateIndexedRow(r); err != nil {
+				return nil, err
 			}
 			meta := RowMeta{ID: r.ID}
 			if cp.indexResidual && cp.filterExpr != nil {
@@ -637,8 +711,8 @@ func (cp *CompiledPlan) execIndexedRowScan(ctx context.Context, stats *Execution
 			return nil, ErrScanLimitExceeded
 		}
 		clear(scratch.Tuple)
-		for pi := 0; pi < len(r.Values) && pi < len(cp.projectedFields); pi++ {
-			scratch.Tuple[pi] = ValueFromProjectedScalar(r.Values[pi])
+		if err := populateIndexedRow(r); err != nil {
+			return nil, err
 		}
 		meta := RowMeta{ID: r.ID}
 		if cp.indexResidual && cp.filterExpr != nil {
@@ -749,6 +823,10 @@ func (cp *CompiledPlan) execParallelProjectedScan(ctx context.Context, stats *Ex
 		defer scratch.Release()
 		scratch.EnsureTuple(cp.totalRowSlots)
 
+		var savedPreProject []Value
+		if cp.plan.Unnest != nil && len(cp.preProject) > 0 {
+			savedPreProject = make([]Value, len(cp.preProject))
+		}
 		var local []stagedRow
 		var localScanned int64
 
@@ -837,7 +915,13 @@ func (cp *CompiledPlan) execParallelProjectedScan(ctx context.Context, stats *Ex
 			}
 
 			if cp.plan.Unnest != nil {
+				for k, pp := range cp.preProject {
+					savedPreProject[k] = scratch.Tuple[pp.slotIdx]
+				}
 				err = streamUnnestDocument(docFmt, rec.Document, unnestParts, cp.plan.Unnest.PreserveEmpty, mat, scratch, func(elem Value, idx int64) error {
+					for k, pp := range cp.preProject {
+						scratch.Tuple[pp.slotIdx] = savedPreProject[k]
+					}
 					scratch.Tuple[cp.unnestAliasIdx] = elem
 					if cp.unnestIndexIdx >= 0 {
 						if idx < 0 {
