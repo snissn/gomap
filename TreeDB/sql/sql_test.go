@@ -2553,3 +2553,40 @@ func TestSQLReviewFixesRound18(t *testing.T) {
 		}
 	})
 }
+
+func TestSQLReviewFixesRound19(t *testing.T) {
+	t.Run("StructuredTextArrowInExpressionsAndPredicates", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "t"}); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		db := tdbsql.OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+
+		if _, err := db.Exec(`INSERT INTO t (_id, doc) VALUES ('d1', '{"o":{"v":5}}'), ('d2', '{"o":{"v":6}}')`); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+		var length int64
+		if err := db.QueryRow(`SELECT LENGTH(doc->>'o') FROM t WHERE doc->>'o' = '{"v":5}'`).Scan(&length); err != nil {
+			t.Fatalf("query LENGTH(doc->>'o'): %v", err)
+		}
+		if length != 7 {
+			t.Fatalf("got length=%d, want 7", length)
+		}
+	})
+
+	t.Run("RejectDottedJSONPathKey", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "t"}); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		db := tdbsql.OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+
+		if _, err := db.Query(`SELECT doc->'a.b' FROM t`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+			t.Fatalf("expected ErrUnsupportedSQL for dotted JSON key, got %v", err)
+		}
+	})
+}

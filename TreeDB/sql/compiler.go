@@ -380,19 +380,7 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 			}
 		}
 
-		var qe *query.Expr
-		var err error
-		isTopLevelAsText := false
-		if jp, ok := item.Expr.(*JSONPathExpr); ok && jp.AsText && !c.hasAgg {
-			// Lower without CAST(..., TEXT) so rows.go serializes objects/arrays as
-			// real JSON text and scalars as strings while preserving NULL.
-			plain := *jp
-			plain.AsText = false
-			qe, err = c.lowerExprWithGroup(&plain, c.hasAgg, groupKeyNames)
-			isTopLevelAsText = true
-		} else {
-			qe, err = c.lowerExprWithGroup(item.Expr, c.hasAgg, groupKeyNames)
-		}
+		qe, err := c.lowerExprWithGroup(item.Expr, c.hasAgg, groupKeyNames)
 		if err != nil {
 			return plan, err
 		}
@@ -404,13 +392,6 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 		})
 		c.outColumns = append(c.outColumns, colName)
 		orderExpr := qe
-		if isTopLevelAsText {
-			for len(c.asTextCols) <= outIdx {
-				c.asTextCols = append(c.asTextCols, false)
-			}
-			c.asTextCols[outIdx] = true
-			orderExpr = query.Call("CAST", qe, query.Lit(query.StringValue("TEXT")))
-		}
 		isVecDist := exprContainsVectorDistance(item.Expr)
 		c.outColExprs = append(c.outColExprs, orderExpr)
 		c.outColIsVecDist = append(c.outColIsVecDist, isVecDist)
@@ -894,6 +875,11 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 		return query.Field(path), nil
 
 	case *JSONPathExpr:
+		for _, seg := range n.Path {
+			if seg == "" || strings.Contains(seg, ".") {
+				return nil, fmt.Errorf("%w: JSON path key %q containing '.' or empty segment is not supported", ErrUnsupportedSQL, seg)
+			}
+		}
 		// Lower doc->'user'->>'country' or field->'a'->>'b' directly onto dotted Field path
 		// when target is _doc, doc, table alias, or an identifier path.
 		var out *query.Expr
@@ -922,16 +908,7 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 			out = query.Call("JSON_EXTRACT", targetExpr, query.Lit(query.StringValue("$."+strings.Join(n.Path, "."))))
 		}
 		if n.AsText {
-			// Convert scalars (int, float, bool, string) to TEXT while preserving
-			// structured KindObject/KindArray values so GROUP BY and DISTINCT compare
-			// objects/arrays structurally instead of collapsing them to "<object>"/"<array>",
-			// and rows.go serializes them as JSON text on output.
-			castText := query.Call("CAST", out, query.Lit(query.StringValue("TEXT")))
-			isStructured := query.Or(
-				query.Eq(castText, query.Lit(query.StringValue("<object>"))),
-				query.Eq(castText, query.Lit(query.StringValue("<array>"))),
-			)
-			return query.Call("COND", isStructured, out, castText), nil
+			return query.Call("JSON_TEXT", out), nil
 		}
 		return out, nil
 

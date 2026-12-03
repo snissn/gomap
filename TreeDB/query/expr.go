@@ -2,6 +2,7 @@ package query
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"math"
 	"regexp"
@@ -167,6 +168,7 @@ const (
 	fnCond
 	fnCase
 	fnJSONExtract
+	fnJSONText
 	fnMeta
 )
 
@@ -198,6 +200,8 @@ func lookupFuncID(name string) (funcID, bool) {
 		return fnCase, true
 	case "JSON_EXTRACT":
 		return fnJSONExtract, true
+	case "JSON_TEXT":
+		return fnJSONText, true
 	case "META":
 		return fnMeta, true
 	default:
@@ -1108,6 +1112,56 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 			return NullValue(), nil
 		}
 		return parseJSONParserValue(raw, dt, arena)
+
+	case fnJSONText:
+		if len(ce.args) != 1 {
+			return NullValue(), nil
+		}
+		v, err := ce.args[0].Eval(tuple, meta, arena, semantics)
+		if err != nil {
+			return Value{}, err
+		}
+		switch v.Kind {
+		case KindMissing, KindNull:
+			return NullValue(), nil
+		case KindString:
+			return v, nil
+		case KindBytes:
+			return StringBytesValue(v.Bytes), nil
+		case KindBool:
+			if v.Bool {
+				return StringValue("true"), nil
+			}
+			return StringValue("false"), nil
+		case KindInt64:
+			var tmp [24]byte
+			b := strconv.AppendInt(tmp[:0], v.I64, 10)
+			cp, err := arena.CopyBytes(b)
+			if err != nil {
+				return Value{}, err
+			}
+			return StringBytesValue(cp), nil
+		case KindFloat64:
+			var tmp [32]byte
+			b := strconv.AppendFloat(tmp[:0], v.F64, 'g', -1, 64)
+			cp, err := arena.CopyBytes(b)
+			if err != nil {
+				return Value{}, err
+			}
+			return StringBytesValue(cp), nil
+		case KindArray, KindObject:
+			b, err := json.Marshal(ValueToAny(v))
+			if err != nil {
+				return Value{}, err
+			}
+			cp, err := arena.CopyBytes(b)
+			if err != nil {
+				return Value{}, err
+			}
+			return StringBytesValue(cp), nil
+		default:
+			return NullValue(), nil
+		}
 
 	case fnMeta:
 		if len(ce.args) != 1 {
