@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -475,12 +474,23 @@ func validateServiceOverheadParity(col *collections.Collection, corpus *ragCorpu
 		}
 	}
 	q := corpus.Queries[0]
-	refused, err := col.SearchHybrid(collections.HybridSearchOptions{
+	filtered, err := col.SearchHybrid(collections.HybridSearchOptions{
 		TopK: cfg.TopK, Vector: &collections.HybridVectorQuery{IndexName: svcOverheadVectorIndex, Query: q.Embedding},
 		ScalarFilter: &collections.HybridScalarFilter{IndexName: svcOverheadTenantIndex, Value: ragTenantNarrow}, IncludeDocuments: true,
 	})
-	if !errors.Is(err, collections.ErrHybridSearchUnsupported) || len(refused.Results) != 0 {
-		return fmt.Errorf("filtered Hybrid must fail closed: results=%d err=%v", len(refused.Results), err)
+	if err != nil || len(filtered.Results) == 0 {
+		return fmt.Errorf("filtered Hybrid must succeed: results=%d err=%v", len(filtered.Results), err)
+	}
+	for i, result := range filtered.Results {
+		var stored struct {
+			Meta map[string]any `json:"meta"`
+		}
+		if err := json.Unmarshal(result.Document, &stored); err != nil {
+			return fmt.Errorf("filtered Hybrid rank %d decode: %w", i, err)
+		}
+		if got, _ := stored.Meta["tenant"].(string); got != ragTenantNarrow {
+			return fmt.Errorf("filtered Hybrid rank %d tenant=%q want %q", i, got, ragTenantNarrow)
+		}
 	}
 	for _, route := range []string{"hybrid", "vector"} {
 		raw, err := json.Marshal(map[string]any{"query_embedding": q.Embedding, "top_k": cfg.TopK, "route": "ann", "filter": map[string]any{"field": "meta.tenant", "operator": "==", "value": ragTenantNarrow}})
@@ -504,13 +514,18 @@ func validateServiceOverheadParity(col *collections.Collection, corpus *ragCorpu
 			Error struct {
 				Code documentservice.ErrorCode `json:"code"`
 			} `json:"error"`
-			Documents []json.RawMessage `json:"documents"`
+			Documents []documentservice.Document `json:"documents"`
 		}
 		if err = json.Unmarshal(payload, &envelope); err != nil {
 			return err
 		}
-		if response.StatusCode != http.StatusNotImplemented || envelope.Error.Code != documentservice.CodeUnsupported || len(envelope.Documents) != 0 {
-			return fmt.Errorf("filtered HTTP %s must fail closed: status=%d body=%s", route, response.StatusCode, payload)
+		if response.StatusCode != http.StatusOK || envelope.Error.Code != "" || len(envelope.Documents) == 0 {
+			return fmt.Errorf("filtered HTTP %s must succeed: status=%d body=%s", route, response.StatusCode, payload)
+		}
+		for i, doc := range envelope.Documents {
+			if got, _ := doc.Meta["tenant"].(string); got != ragTenantNarrow {
+				return fmt.Errorf("filtered HTTP %s rank %d tenant=%q want %q", route, i, got, ragTenantNarrow)
+			}
 		}
 	}
 	return nil
