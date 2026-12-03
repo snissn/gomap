@@ -26,11 +26,11 @@ type primaryRebindScratchV6 struct {
 // The same actual dependency rebinding is applied independently to each
 // current/embedded-parent operand. Fixed capsule images are edited only in the
 // unpublished two-file copies owned by the existing snapshot installer.
-func rebindPrimaryCapsuleOperandV6(ctx context.Context, dir, sideRoot string, p *pager.Pager, writer primarySnapshotBankStoreV5, v *rootpublication.DurablePrimaryRootRecordV5, scratch *primaryRebindScratchV6, metadata *retainedalloc.Owner) error {
-	return rebindPrimarySnapshotOperand(ctx, dir, sideRoot, p, writer, v, scratch, metadata, rootpublication.PrimaryCapsuleFirstBankV6)
+func rebindPrimaryCapsuleOperandV6(ctx context.Context, dir, sideRoot string, p *pager.Pager, writer primarySnapshotBankStoreV5, v *rootpublication.DurablePrimaryRootRecordV5, scratch *primaryRebindScratchV6, metadata *retainedalloc.Owner, remotePaths map[string]struct{}) error {
+	return rebindPrimarySnapshotOperand(ctx, dir, sideRoot, p, writer, v, scratch, metadata, rootpublication.PrimaryCapsuleFirstBankV6, remotePaths)
 }
 
-func rebindPrimarySnapshotOperand(ctx context.Context, dir, sideRoot string, p *pager.Pager, writer primarySnapshotBankStoreV5, v *rootpublication.DurablePrimaryRootRecordV5, scratch *primaryRebindScratchV6, metadata *retainedalloc.Owner, firstBank uint64) error {
+func rebindPrimarySnapshotOperand(ctx context.Context, dir, sideRoot string, p *pager.Pager, writer primarySnapshotBankStoreV5, v *rootpublication.DurablePrimaryRootRecordV5, scratch *primaryRebindScratchV6, metadata *retainedalloc.Owner, firstBank uint64, remotePaths map[string]struct{}) error {
 	r := &v.Record
 	if r.Directory.RootPageID != 0 {
 		charge := retainedalloc.AllocationCharge(uint64(unsafe.Sizeof(tree.Tree{})))
@@ -39,9 +39,9 @@ func rebindPrimarySnapshotOperand(ctx context.Context, dir, sideRoot string, p *
 		}
 		defer metadata.RemovePending(charge)
 		tr := tree.NewWithPrimaryBankExtent(p, r.Directory.RootPageID, v.Primary.ArenaHighWater)
-		return rebindSnapshotDependencyTreeWithMetadata(ctx, dir, sideRoot, p, tr, r.Directory.PhysicalCount, func(id uint64) bool {
+		return rebindSnapshotDependencyTreeWithRemote(ctx, dir, sideRoot, p, tr, r.Directory.PhysicalCount, func(id uint64) bool {
 			return primaryarena.IsPage(id) && primaryarena.Local(id) >= firstBank && primaryarena.Local(id) < v.Primary.ArenaHighWater
-		}, metadata)
+		}, metadata, remotePaths)
 	}
 	original := r.Manifest
 	for _, value := range scratch.manifests[:scratch.count] {
@@ -53,7 +53,7 @@ func rebindPrimarySnapshotOperand(ctx context.Context, dir, sideRoot string, p *
 	if scratch.count == len(scratch.manifests) {
 		return rootpublication.ErrResourceOwnership
 	}
-	rebound, e := rebindPrimarySnapshotManifestV1(ctx, dir, sideRoot, writer, r.Manifest, metadata)
+	rebound, e := rebindPrimarySnapshotManifestV1(ctx, dir, sideRoot, writer, r.Manifest, metadata, remotePaths)
 	r.Manifest = rebound
 	if e == nil {
 		scratch.manifests[scratch.count] = reboundPrimaryManifestV6{original, r.Manifest}
@@ -62,7 +62,7 @@ func rebindPrimarySnapshotOperand(ctx context.Context, dir, sideRoot string, p *
 	return e
 }
 
-func rebindPrimaryCapsuleSnapshotV6(ctx context.Context, dir, sideRoot string, p *pager.Pager, a *primaryarena.Arena, data, bank *snapshotIndexPageStoreV1, dataFile, bankFile *os.File) error {
+func rebindPrimaryCapsuleSnapshotV6(ctx context.Context, dir, sideRoot string, p *pager.Pager, a *primaryarena.Arena, data, bank *snapshotIndexPageStoreV1, dataFile, bankFile *os.File, remotePaths map[string]struct{}) error {
 	// Selection, edited images, and validation copies overlap. Reserve full
 	// backing before any allocation; none escapes this unpublished-copy scope.
 	charge := retainedalloc.AllocationCharge(uint64(unsafe.Sizeof(primaryRebindScratchV6{}))) + 6*retainedalloc.AllocationCharge(rootpublication.PrimaryCapsuleSizeV6)
@@ -93,12 +93,12 @@ func rebindPrimaryCapsuleSnapshotV6(ctx context.Context, dir, sideRoot string, p
 			return e
 		}
 		current, parent := v.Current(), v.Parent()
-		if e = rebindPrimaryCapsuleOperandV6(ctx, dir, sideRoot, p, writer, &current, scratch, a.MetadataOwner()); e != nil {
+		if e = rebindPrimaryCapsuleOperandV6(ctx, dir, sideRoot, p, writer, &current, scratch, a.MetadataOwner(), remotePaths); e != nil {
 			return e
 		}
 		var parentPtr *rootpublication.DurablePrimaryRootRecordV5
 		if parent.Record.CommitSeq != 0 {
-			if e = rebindPrimaryCapsuleOperandV6(ctx, dir, sideRoot, p, writer, &parent, scratch, a.MetadataOwner()); e != nil {
+			if e = rebindPrimaryCapsuleOperandV6(ctx, dir, sideRoot, p, writer, &parent, scratch, a.MetadataOwner(), remotePaths); e != nil {
 				return e
 			}
 			parentPtr = &parent
@@ -133,7 +133,7 @@ func rebindPrimaryCapsuleSnapshotV6(ctx context.Context, dir, sideRoot string, p
 	return nil
 }
 
-func rebindPrimarySnapshotManifestV1(ctx context.Context, dir, sideRoot string, writer primarySnapshotBankStoreV5, original rootpublication.DependencyManifestRefV1, metadata *retainedalloc.Owner) (rootpublication.DependencyManifestRefV1, error) {
+func rebindPrimarySnapshotManifestV1(ctx context.Context, dir, sideRoot string, writer primarySnapshotBankStoreV5, original rootpublication.DependencyManifestRefV1, metadata *retainedalloc.Owner, remotePaths map[string]struct{}) (rootpublication.DependencyManifestRefV1, error) {
 	manifest, e := rootpublication.LoadDependencyManifestWithMetadataV1(writer, original, metadata)
 	if e != nil {
 		return rootpublication.DependencyManifestRefV1{}, e
@@ -150,7 +150,7 @@ func rebindPrimarySnapshotManifestV1(ctx context.Context, dir, sideRoot string, 
 			namespace = *entry.Namespace
 			entry.Namespace = &namespace
 		}
-		e := rebindSnapshotManifestEntryV1(dir, sideRoot, &entry)
+		e := rebindSnapshotManifestEntryV1(dir, sideRoot, &entry, remotePaths)
 		var parent rootpublication.StableIdentity
 		if entry.Namespace != nil {
 			parent = entry.Namespace.ParentIdentity

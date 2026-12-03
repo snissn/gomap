@@ -219,7 +219,17 @@ func (db *DB) recoverDependencyDirectoryResourcesV2(directory *rootpublication.D
 		}
 	}()
 	return rootpublication.RecoverDependencyDirectoryV2(directory, func(entry rootpublication.DependencyManifestEntryV1) (*rootpublication.StableResourceSet, error) {
-		return db.validateDurableDependencyEntriesWithMetadataV1([]rootpublication.DependencyManifestEntryV1{entry}, true, directory.MetadataOwner())
+		res, err := db.validateDurableDependencyEntriesWithMetadataV1([]rootpublication.DependencyManifestEntryV1{entry}, true, directory.MetadataOwner())
+		if err != nil {
+			return res, err
+		}
+		if db.readOnly && (entry.Kind == rootpublication.ResourceValueLog || entry.Kind == rootpublication.ResourceOuterLeafLog || entry.Kind == rootpublication.ResourceOuterLeafPack) && entry.Generation > 0 && entry.Generation <= uint64(^uint32(0)) && db.valueLogManager != nil && db.valueLogManager.HasRemoteSegment(uint32(entry.Generation)) {
+			if res != nil {
+				res.Release()
+			}
+			return nil, rootpublication.ErrRemoteResourceAdmitted
+		}
+		return res, nil
 	}, func(file *os.File, entry rootpublication.DependencyManifestEntryV1, obligation rootpublication.StableLogicalObligation) error {
 		switch entry.Kind {
 		case rootpublication.ResourceColumnAsset, rootpublication.ResourceTypedColumnAsset, rootpublication.ResourceVectorGraphPack:

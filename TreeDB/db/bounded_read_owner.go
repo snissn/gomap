@@ -39,6 +39,9 @@ func (s *Snapshot) PinnedValueLogFile(fileID uint32) (*os.File, rootpublication.
 	if err != nil {
 		return nil, rootpublication.StableIdentity{}, err
 	}
+	if f.File == nil {
+		return nil, rootpublication.StableIdentity{}, rootpublication.ErrUnresolvedResource
+	}
 	return f.File, identity, nil
 }
 
@@ -119,12 +122,12 @@ func (s *Snapshot) inspectPinnedCOWLeafRecordInto(ptr page.LeafLogPtr, limits va
 	}
 	shape, mappedInput, fromMmap, err := f.InspectCOWLeafRecordPinnedInto(ptr.ValuePtr(), limits, readScratch)
 	if err != nil {
-		return PinnedCOWLeafRead{}, fmt.Errorf("COW physical leaf inspect ptr=%+v file=%q identity=%+v: %w", ptr.ValuePtr(), f.File.Name(), identity, err)
+		return PinnedCOWLeafRead{}, fmt.Errorf("COW physical leaf inspect ptr=%+v file=%q identity=%+v: %w", ptr.ValuePtr(), f.DisplayName(), identity, err)
 	}
 	return PinnedCOWLeafRead{file: f, identity: identity, cache: s.reader.leafPageCache, ptr: ptr, limits: limits, shape: shape, mappedInput: mappedInput, mappedFromMmap: fromMmap}, nil
 }
 
-func (r *PinnedCOWLeafRead) FileName() string { return r.file.File.Name() }
+func (r *PinnedCOWLeafRead) FileName() string { return r.file.DisplayName() }
 
 // Shape returns the inspected metadata for caller policy and scratch admission.
 func (r *PinnedCOWLeafRead) Shape() valuelog.COWRecordShape { return r.shape }
@@ -218,7 +221,7 @@ func (s *Snapshot) pinnedValueLogSegment(fileID uint32) (*valuelog.File, rootpub
 		return nil, rootpublication.StableIdentity{}, rootpublication.ErrUnresolvedResource
 	}
 	f := s.state.ValueLogSet.Files[fileID]
-	if f == nil || f.File == nil {
+	if f == nil || (f.File == nil && !f.IsRemote()) {
 		return nil, rootpublication.StableIdentity{}, rootpublication.ErrUnresolvedResource
 	}
 	identity, ok := f.RegisteredStableIdentity()

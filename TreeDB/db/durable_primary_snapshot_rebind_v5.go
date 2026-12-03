@@ -21,7 +21,7 @@ import (
 // privately, flushed and validated before installation. No live DB may use this
 // operation. A process crash between the two renames leaves a fail-closed staged
 // directory; the snapshot installer never publishes it without successful rebind.
-func rebindDurablePrimarySnapshotLayoutV5(ctx context.Context, dir, sideRoot string) error {
+func rebindDurablePrimarySnapshotLayoutV5(ctx context.Context, dir, sideRoot string, remotePaths map[string]struct{}) error {
 	paths := [2]string{filepath.Join(dir, indexFileName), filepath.Join(dir, primaryIndexFileName)}
 	var copies [2]string
 	var sizes [2]int64
@@ -39,7 +39,7 @@ func rebindDurablePrimarySnapshotLayoutV5(ctx context.Context, dir, sideRoot str
 		}
 		copies[i], sizes[i] = name, size
 	}
-	if err := rebindDurablePrimarySnapshotFilesV5(ctx, dir, sideRoot, copies[0], copies[1]); err != nil {
+	if err := rebindDurablePrimarySnapshotFilesV5(ctx, dir, sideRoot, copies[0], copies[1], remotePaths); err != nil {
 		return err
 	}
 	for i, path := range copies {
@@ -208,7 +208,7 @@ func (s *primaryRebindScratchV5) digest(id uint64) ([32]byte, bool) {
 	}
 	return [32]byte{}, false
 }
-func rebindDurablePrimarySnapshotFilesV5(ctx context.Context, dir, sideRoot, dataPath, bankPath string) (resultErr error) {
+func rebindDurablePrimarySnapshotFilesV5(ctx context.Context, dir, sideRoot, dataPath, bankPath string, remotePaths map[string]struct{}) (resultErr error) {
 	dataFile, err := os.OpenFile(dataPath, os.O_RDWR, 0)
 	if err != nil {
 		return err
@@ -244,7 +244,7 @@ func rebindDurablePrimarySnapshotFilesV5(ctx context.Context, dir, sideRoot, dat
 		return closeWith(err)
 	}
 	if arena.CapsuleFormatV6() {
-		return closeWith(rebindPrimaryCapsuleSnapshotV6(ctx, dir, sideRoot, dataPager, arena, dataStore, bankStore, dataFile, bankFile))
+		return closeWith(rebindPrimaryCapsuleSnapshotV6(ctx, dir, sideRoot, dataPager, arena, dataStore, bankStore, dataFile, bankFile, remotePaths))
 	}
 	validate := primaryDependencyStructureValidatorWithMetadataV5(ctx, arena)
 	selected, err := selectDurablePrimaryRootWithMetadataV5(dataStore, bankStore, dataStore.pageCount, bankStore.pageCount, arena.UUID(), nil, validate, arena.MetadataOwner())
@@ -282,7 +282,7 @@ func rebindDurablePrimarySnapshotFilesV5(ctx context.Context, dir, sideRoot, dat
 		}
 		v := scratch.records[i].value
 		r := &v.Record
-		if err = rebindPrimarySnapshotOperand(ctx, dir, sideRoot, dataPager, writer, &v, &scratch.operands, arena.MetadataOwner(), 2); err != nil {
+		if err = rebindPrimarySnapshotOperand(ctx, dir, sideRoot, dataPager, writer, &v, &scratch.operands, arena.MetadataOwner(), 2, remotePaths); err != nil {
 			return closeWith(err)
 		}
 		if digest, ok := scratch.digest(r.ParentRecordPageID); ok {

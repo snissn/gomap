@@ -40,6 +40,17 @@ func RebindDurableRootSnapshotLayoutV1(dir, sideRoot string) error {
 // chunks, dependency records and index page operations. It mutates only a private
 // sibling and preserves the original staged extent after closing its mappings.
 func RebindDurableRootSnapshotLayoutWithContextV1(ctx context.Context, dir, sideRoot string) error {
+	return RebindDurableRootSnapshotLayoutWithRemotePathsV1(ctx, dir, sideRoot, nil)
+}
+
+// RebindDurableRootSnapshotLayoutWithRemotePathsV1 behaves like
+// RebindDurableRootSnapshotLayoutWithContextV1 except that value-log and
+// outer-leaf-log entries whose canonical diagnostic path (e.g.
+// "leaf_vlog/value-l255-000004.log" or "value_vlog/value-l0-000001.log") is
+// present in remotePaths are left untouched instead of requiring local files on
+// disk, for read-only opens that supply those segments via
+// Options.ValueLog.RemoteSegments.
+func RebindDurableRootSnapshotLayoutWithRemotePathsV1(ctx context.Context, dir, sideRoot string, remotePaths map[string]struct{}) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -53,7 +64,7 @@ func RebindDurableRootSnapshotLayoutWithContextV1(ctx context.Context, dir, side
 		return fmt.Errorf("%w: durable-root snapshot rebind requires durable rename and removal namespaces", rootpublication.ErrNamespacePersistenceUnsupported)
 	}
 	if _, err := os.Stat(filepath.Join(dir, primaryIndexFileName)); err == nil {
-		return rebindDurablePrimarySnapshotLayoutV5(ctx, dir, sideRoot)
+		return rebindDurablePrimarySnapshotLayoutV5(ctx, dir, sideRoot, remotePaths)
 	} else if !os.IsNotExist(err) {
 		return err
 	}
@@ -109,7 +120,7 @@ func RebindDurableRootSnapshotLayoutWithContextV1(ctx context.Context, dir, side
 	if copyErr != nil {
 		return fmt.Errorf("treedb: create stable snapshot index durable-root rebind copy: %w", copyErr)
 	}
-	if err := rebindDurableRootSnapshotFileWithContextV1(ctx, dir, sideRoot, temporaryPath); err != nil {
+	if err := rebindDurableRootSnapshotFileWithContextV1(ctx, dir, sideRoot, temporaryPath, remotePaths); err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
@@ -154,7 +165,7 @@ func RebindDurableRootSnapshotLayoutWithContextV1(ctx context.Context, dir, side
 	return nil
 }
 
-func rebindDurableRootSnapshotFileWithContextV1(ctx context.Context, dir, sideRoot, indexPath string) error {
+func rebindDurableRootSnapshotFileWithContextV1(ctx context.Context, dir, sideRoot, indexPath string, remotePaths map[string]struct{}) error {
 	file, err := os.OpenFile(indexPath, os.O_RDWR, 0)
 	if err != nil {
 		return fmt.Errorf("treedb: open snapshot index for durable-root rebind: %w", err)
@@ -206,7 +217,7 @@ func rebindDurableRootSnapshotFileWithContextV1(ctx context.Context, dir, sideRo
 			if err := ctx.Err(); err != nil {
 				return closeWith(err)
 			}
-			if err := rebindSnapshotManifestEntryV1(dir, sideRoot, &entries[index]); err != nil {
+			if err := rebindSnapshotManifestEntryV1(dir, sideRoot, &entries[index], remotePaths); err != nil {
 				return closeWith(fmt.Errorf("treedb: rebind snapshot dependency for slot %d: %w", slot, err))
 			}
 		}
@@ -230,7 +241,7 @@ func rebindDurableRootSnapshotFileWithContextV1(ctx context.Context, dir, sideRo
 	for index := range plans {
 		plan := &plans[index]
 		if plan.record.Directory.RootPageID != 0 {
-			if err := rebindSnapshotDependencyDirectoryWithContextV2(ctx, dir, sideRoot, indexPager, plan.record); err != nil {
+			if err := rebindSnapshotDependencyDirectoryWithContextV2(ctx, dir, sideRoot, indexPager, plan.record, remotePaths); err != nil {
 				return closeWith(fmt.Errorf("treedb: rebind snapshot directory for slot %d: %w", plan.slot, err))
 			}
 		} else {
@@ -285,9 +296,14 @@ func rebindDurableRootSnapshotFileWithContextV1(ctx context.Context, dir, sideRo
 	return closeWith(nil)
 }
 
-func rebindSnapshotManifestEntryV1(dir, sideRoot string, entry *rootpublication.DependencyManifestEntryV1) error {
+func rebindSnapshotManifestEntryV1(dir, sideRoot string, entry *rootpublication.DependencyManifestEntryV1, remotePaths map[string]struct{}) error {
 	if entry == nil {
 		return rootpublication.ErrDependencyManifestFormat
+	}
+	if len(remotePaths) > 0 && (entry.Kind == rootpublication.ResourceValueLog || entry.Kind == rootpublication.ResourceOuterLeafLog || entry.Kind == rootpublication.ResourceOuterLeafPack) {
+		if _, ok := remotePaths[entry.DiagnosticPath]; ok {
+			return nil
+		}
 	}
 	resourcePath, err := durableDependencyPathForKindV1(dir, sideRoot, entry.Kind, entry.DiagnosticPath)
 	if err != nil {
