@@ -125,6 +125,8 @@ type config struct {
 	ProfileMutexFraction                          int
 	ProfileTrace                                  bool
 	ProfileHeapGC                                 bool
+	Tier1Phases                                   []string
+	Tier1Ops                                      int
 	Timeout                                       time.Duration
 	PhaseMaxDuration                              time.Duration
 	PhaseMinOps                                   int
@@ -694,6 +696,9 @@ func parseConfig(args []string) (config, error) {
 	fs.IntVar(&cfg.ProfileMutexFraction, "profile-mutex-fraction", cfg.ProfileMutexFraction, "runtime mutex profile sampling fraction when -profile-dir is set; 0 disables mutex profiling")
 	fs.BoolVar(&cfg.ProfileTrace, "profile-trace", false, "also write per-phase runtime trace.out files when -profile-dir is set")
 	fs.BoolVar(&cfg.ProfileHeapGC, "profile-heap-gc", false, "force runtime.GC before each heap profile snapshot when -profile-dir is set")
+	var tier1PhasesRaw string
+	fs.StringVar(&tier1PhasesRaw, "tier1-phases", "", "comma-separated Tier 1 compatibility benchmark phases (baseline, all, or specific phase names)")
+	fs.IntVar(&cfg.Tier1Ops, "tier1-ops", 2000, "operations per Tier 1 compatibility benchmark phase when -tier1-phases is set")
 	fs.DurationVar(&cfg.Timeout, "timeout", 10*time.Minute, "overall benchmark timeout")
 	fs.DurationVar(&cfg.PhaseMaxDuration, "phase-max-duration", 0, "soft wall-clock cap for steady-state non-load RPC phases (0 disables)")
 	fs.IntVar(&cfg.PhaseMinOps, "phase-min-ops", 1000, "minimum completed operations before -phase-max-duration stops a phase")
@@ -729,6 +734,14 @@ func parseConfig(args []string) (config, error) {
 	}
 	if cfg.Target != "treedb" && cfg.Target != "mongo" {
 		return config{}, fmt.Errorf("unknown target %q", cfg.Target)
+	}
+	tier1Phases, err := parseTier1Phases(tier1PhasesRaw)
+	if err != nil {
+		return config{}, err
+	}
+	cfg.Tier1Phases = tier1Phases
+	if cfg.Tier1Ops < 0 {
+		return config{}, errors.New("-tier1-ops must be >= 0")
 	}
 	mongoWriteConcern, err := parseMongoWriteConcern(cfg.MongoWriteConcern)
 	if err != nil {
@@ -2503,6 +2516,14 @@ func runBenchmark(ctx context.Context, cfg config, target *benchTarget, profiler
 			return nil, err
 		}
 		result.Phases = append(result.Phases, concurrentWritePhase)
+	}
+
+	if len(cfg.Tier1Phases) > 0 {
+		tier1Results, err := runTier1BenchmarkPhases(ctx, cfg, target, profiler, db, coll)
+		if err != nil {
+			return nil, err
+		}
+		result.Phases = append(result.Phases, tier1Results...)
 	}
 
 	if cfg.Deletes > 0 {
