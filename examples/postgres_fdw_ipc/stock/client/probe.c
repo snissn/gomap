@@ -1,178 +1,204 @@
 /* Minimal real Native Collections client. Only HELLO, PING, GetMany v1 on the
  * documented TDB1 framing. */
-#include <sys/socket.h>
+#include <assert.h>
+#include <errno.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <stdint.h>
-#include <unistd.h>
-#include <stdlib.h>
 #include <stdio.h>
-#include <time.h>
+#include <stdlib.h>
 #include <string.h>
-#include <assert.h>
-#include <errno.h>
-#define SZ (128 * 1024)
-static unsigned char req[SZ], res[SZ], ids[8192], h[40];
-static size_t rn;
-static uint64_t seq;
-static int fd;
-static void put64(unsigned char *p, uint64_t x) {
+#include <sys/socket.h>
+#include <time.h>
+#include <unistd.h>
+
+#define MAX_BODY_BYTES (128 * 1024)
+
+static unsigned char req_buf[MAX_BODY_BYTES], resp_buf[MAX_BODY_BYTES],
+    ids_buf[8192], hdr_buf[40];
+static size_t resp_len;
+static uint64_t req_seq;
+static int sock_fd;
+
+static void put_u64_le(unsigned char *dst, uint64_t val) {
   for (int i = 0; i < 8; i++)
-    p[i] = x >> (i * 8);
+    dst[i] = val >> (i * 8);
 }
-static uint64_t get64(unsigned char *p) {
-  uint64_t x = 0;
+
+static uint64_t get_u64_le(const unsigned char *src) {
+  uint64_t val = 0;
   for (int i = 0; i < 8; i++)
-    x |= (uint64_t)p[i] << (8 * i);
-  return x;
+    val |= (uint64_t)src[i] << (8 * i);
+  return val;
 }
-static size_t vu(unsigned char *p, uint64_t x) {
-  size_t n = 0;
+
+static size_t put_uvarint(unsigned char *dst, uint64_t val) {
+  size_t len = 0;
   do {
-    p[n++] = (x & 127) | (x > 127 ? 128 : 0);
-    x >>= 7;
-  } while (x);
-  return n;
+    dst[len++] = (val & 127) | (val > 127 ? 128 : 0);
+    val >>= 7;
+  } while (val);
+  return len;
 }
-static uint64_t rd(const unsigned char *b, size_t len, size_t *off) {
-  uint64_t x = 0;
+
+static uint64_t read_uvarint(const unsigned char *src, size_t len,
+                             size_t *off) {
+  uint64_t val = 0;
   for (int i = 0; i < 10 && *off < len; i++) {
-    uint8_t c = b[(*off)++];
-    assert(i < 9 || c <= 1);
-    x |= (uint64_t)(c & 127) << (7 * i);
-    if (!(c & 128))
-      return x;
+    uint8_t byte_val = src[(*off)++];
+    assert(i < 9 || byte_val <= 1);
+    val |= (uint64_t)(byte_val & 127) << (7 * i);
+    if (!(byte_val & 128))
+      return val;
   }
   abort();
 }
-static void exact(unsigned char *p, size_t n, int writeit) {
-  while (n) {
-    ssize_t r = writeit ? send(fd, p, n, MSG_NOSIGNAL) : recv(fd, p, n, 0);
-    if (r < 0 && errno == EINTR)
+
+static void io_exact(unsigned char *buf, size_t len, int is_write) {
+  while (len) {
+    ssize_t n =
+        is_write ? send(sock_fd, buf, len, MSG_NOSIGNAL) : recv(sock_fd, buf, len, 0);
+    if (n < 0 && errno == EINTR)
       continue;
-    assert(r > 0);
-    p += r;
-    n -= r;
+    assert(n > 0);
+    buf += n;
+    len -= n;
   }
 }
-static size_t section(unsigned char *b, unsigned id, const unsigned char *p,
-                      size_t len) {
-  size_t n = vu(b, id);
-  b[n++] = 0;
-  n += vu(b + n, len);
-  memcpy(b + n, p, len);
-  return n + len;
+
+static size_t append_section(unsigned char *dst, unsigned section_id,
+                             const unsigned char *payload, size_t payload_len) {
+  size_t off = put_uvarint(dst, section_id);
+  dst[off++] = 0;
+  off += put_uvarint(dst + off, payload_len);
+  memcpy(dst + off, payload, payload_len);
+  return off + payload_len;
 }
-static void frame(unsigned type, unsigned expected, size_t n) {
-  memset(h, 0, 40);
-  memcpy(h, "TDB1", 4);
-  h[4] = 40;
-  h[6] = 1;
-  h[8] = 1;
-  h[10] = type;
-  put64(h + 24, ++seq);
-  put64(h + 32, n);
-  struct iovec iov[2] = {{h, 40}, {req, n}};
-  struct msghdr m = {0};
-  m.msg_iov = iov;
-  m.msg_iovlen = 2;
-  ssize_t w = sendmsg(fd, &m, MSG_NOSIGNAL);
-  assert(w >= 0);
-  if (w < 40)
-    exact(h + w, 40 - w, 1);
-  if (n > (size_t)(w < 40 ? 0 : w - 40))
-    exact(req + (w < 40 ? 0 : w - 40), n - (w < 40 ? 0 : w - 40), 1);
-  exact(h, 40, 0);
-  assert(!memcmp(h, "TDB1", 4) && h[4] == 40 && h[6] == 1 && h[8] == 1 &&
-         get64(h + 24) == seq);
-  rn = get64(h + 32);
-  assert(rn <= SZ);
-  exact(res, rn, 0);
-  if (h[10] != expected) {
-    fprintf(stderr, "wrong frame type %u; bytes %zu\n", h[10], rn);
+
+static void exchange_frame(unsigned req_type, unsigned expected_resp_type,
+                           size_t body_len) {
+  memset(hdr_buf, 0, 40);
+  memcpy(hdr_buf, "TDB1", 4);
+  hdr_buf[4] = 40;
+  hdr_buf[6] = 1;
+  hdr_buf[8] = 1;
+  hdr_buf[10] = req_type;
+  put_u64_le(hdr_buf + 24, ++req_seq);
+  put_u64_le(hdr_buf + 32, body_len);
+
+  struct iovec iov[2] = {{hdr_buf, 40}, {req_buf, body_len}};
+  struct msghdr msg = {0};
+  msg.msg_iov = iov;
+  msg.msg_iovlen = 2;
+  ssize_t written = sendmsg(sock_fd, &msg, MSG_NOSIGNAL);
+  assert(written >= 0);
+  if (written < 40)
+    io_exact(hdr_buf + written, 40 - written, 1);
+  if (body_len > (size_t)(written < 40 ? 0 : written - 40)) {
+    size_t sent_body = written < 40 ? 0 : (size_t)(written - 40);
+    io_exact(req_buf + sent_body, body_len - sent_body, 1);
+  }
+
+  io_exact(hdr_buf, 40, 0);
+  assert(!memcmp(hdr_buf, "TDB1", 4) && hdr_buf[4] == 40 && hdr_buf[6] == 1 &&
+         hdr_buf[8] == 1 && get_u64_le(hdr_buf + 24) == req_seq);
+  resp_len = get_u64_le(hdr_buf + 32);
+  assert(resp_len <= MAX_BODY_BYTES);
+  io_exact(resp_buf, resp_len, 0);
+  if (hdr_buf[10] != expected_resp_type) {
+    fprintf(stderr, "wrong frame type %u; bytes %zu\n", hdr_buf[10], resp_len);
     abort();
   }
 }
-static uint64_t nsec(void) {
-  struct timespec t;
-  clock_gettime(CLOCK_MONOTONIC, &t);
-  return (uint64_t)t.tv_sec * 1000000000 + t.tv_nsec;
+
+static uint64_t monotonic_ns(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (uint64_t)ts.tv_sec * 1000000000ULL + ts.tv_nsec;
 }
+
 int main(int argc, char **argv) {
   assert(argc == 2);
-  fd = socket(AF_INET, SOCK_STREAM, 0);
-  struct sockaddr_in a = {.sin_family = AF_INET,
-                          .sin_addr = {htonl(INADDR_LOOPBACK)},
-                          .sin_port = htons(atoi(argv[1]))};
-  assert(connect(fd, (struct sockaddr *)&a, sizeof(a)) == 0);
-  int on = 1;
-  assert(setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof(on)) == 0);
+  sock_fd = socket(AF_INET, SOCK_STREAM, 0);
+  struct sockaddr_in addr = {.sin_family = AF_INET,
+                             .sin_addr = {htonl(INADDR_LOOPBACK)},
+                             .sin_port = htons(atoi(argv[1]))};
+  assert(connect(sock_fd, (struct sockaddr *)&addr, sizeof(addr)) == 0);
+  int nodelay = 1;
+  assert(setsockopt(sock_fd, IPPROTO_TCP, TCP_NODELAY, &nodelay,
+                    sizeof(nodelay)) == 0);
   char *token = getenv("FDWIPC_SECRET");
   assert(token && strlen(token) == 64);
-  exact((unsigned char *)token, 64,
-        1); /* private harness gate, not a native authorization feature */
-  frame(1, 2, 0);
-  assert(rn > 0);
-  frame(8, 9, 0);
-  uint32_t seed = 613;
-  for (unsigned width = 1; width <= 128; width *= 8) {
-    unsigned ops = 1200;
-    uint64_t total = 0;
-    for (unsigned iter = 0; iter < ops + 32; iter++) {
-      unsigned char c[3] = {50, 1, 0}, ref[5] = {1, 'd', 'o', 'c', 's'};
-      size_t n = section(req, 1, c, 3);
-      n += section(req + n, 100, ref, 5);
-      size_t m = vu(ids, width);
-      memset(ids + m, 8, width);
-      m += width;
-      size_t keyOff = m;
-      for (unsigned j = 0; j < width; j++) {
-        seed = 1664525U * seed + 1013904223U;
-        char id[10];
-        snprintf(id, sizeof(id), "%08u", (seed >> 8) % 16384);
-        memcpy(ids + m, id, 8);
-        m += 8;
+  io_exact((unsigned char *)token, 64,
+           1); /* private harness gate, not a native authorization feature */
+  exchange_frame(1, 2, 0);
+  assert(resp_len > 0);
+  exchange_frame(8, 9, 0);
+
+  uint32_t rng_state = 613;
+  for (unsigned batch_size = 1; batch_size <= 128; batch_size *= 8) {
+    unsigned requests = 1200;
+    uint64_t total_ns = 0;
+    for (unsigned iter = 0; iter < requests + 32; iter++) {
+      unsigned char cmd[3] = {50, 1, 0};
+      unsigned char coll_ref[5] = {1, 'd', 'o', 'c', 's'};
+      size_t body_len = append_section(req_buf, 1, cmd, 3);
+      body_len += append_section(req_buf + body_len, 100, coll_ref, 5);
+
+      size_t ids_len = put_uvarint(ids_buf, batch_size);
+      memset(ids_buf + ids_len, 8, batch_size);
+      ids_len += batch_size;
+      size_t keys_off = ids_len;
+      for (unsigned j = 0; j < batch_size; j++) {
+        rng_state = 1664525U * rng_state + 1013904223U;
+        char doc_id[10];
+        snprintf(doc_id, sizeof(doc_id), "%08u", (rng_state >> 8) % 16384);
+        memcpy(ids_buf + ids_len, doc_id, 8);
+        ids_len += 8;
       }
-      n += section(req + n, 102, ids, m);
-      uint64_t tick = nsec();
-      frame(3, 4, n);
+      body_len += append_section(req_buf + body_len, 102, ids_buf, ids_len);
+
+      uint64_t start_ns = monotonic_ns();
+      exchange_frame(3, 4, body_len);
       if (iter >= 32)
-        total += nsec() - tick;
-      size_t i = 0;
-      int found = 0;
-      while (i < rn) {
-        unsigned sec = rd(res, rn, &i);
-        rd(res, rn, &i);
-        size_t z = rd(res, rn, &i);
-        assert(z <= rn - i);
-        if (sec == 103) {
-          size_t p = 0;
-          unsigned char *b = res + i;
-          assert(rd(b, z, &p) == width);
-          for (unsigned j = 0; j < width; j++)
-            assert(rd(b, z, &p) == 128);
-          for (unsigned j = 0; j < width; j++) {
-            assert(z - p >= 128 && !memcmp(b + p, "{\"k\":\"", 6) &&
-                   !memcmp(b + p + 6, ids + keyOff + 8 * j, 8));
-            p += 128;
+        total_ns += monotonic_ns() - start_ns;
+
+      size_t off = 0;
+      int sections_found = 0;
+      while (off < resp_len) {
+        unsigned sec_id = read_uvarint(resp_buf, resp_len, &off);
+        read_uvarint(resp_buf, resp_len, &off);
+        size_t sec_len = read_uvarint(resp_buf, resp_len, &off);
+        assert(sec_len <= resp_len - off);
+        if (sec_id == 103) {
+          size_t pos = 0;
+          unsigned char *sec = resp_buf + off;
+          assert(read_uvarint(sec, sec_len, &pos) == batch_size);
+          for (unsigned j = 0; j < batch_size; j++)
+            assert(read_uvarint(sec, sec_len, &pos) == 128);
+          for (unsigned j = 0; j < batch_size; j++) {
+            assert(sec_len - pos >= 128 && !memcmp(sec + pos, "{\"k\":\"", 6) &&
+                   !memcmp(sec + pos + 6, ids_buf + keys_off + 8 * j, 8));
+            pos += 128;
           }
-          assert(p == z);
-          found++;
+          assert(pos == sec_len);
+          sections_found++;
         }
-        if (sec == 116) {
-          assert(z == (width + 7) / 8);
-          for (unsigned j = 0; j < width; j++)
-            assert(res[i + j / 8] & (1 << (j % 8)));
-          found++;
+        if (sec_id == 116) {
+          assert(sec_len == (batch_size + 7) / 8);
+          for (unsigned j = 0; j < batch_size; j++)
+            assert(resp_buf[off + j / 8] & (1 << (j % 8)));
+          sections_found++;
         }
-        i += z;
+        off += sec_len;
       }
-      assert(found == 2);
+      assert(sections_found == 2);
     }
     printf("{\"api\":\"stock "
            "GetMany\",\"documents_per_rpc\":%u,\"requests\":%u,\"mean_rpc_us\":"
            "%.2f,\"documents_s\":%.0f}\n",
-           width, ops, total / (1000. * ops), width * ops * 1e9 / total);
+           batch_size, requests, total_ns / (1000. * requests),
+           batch_size * requests * 1e9 / total_ns);
   }
-  close(fd);
+  close(sock_fd);
 }

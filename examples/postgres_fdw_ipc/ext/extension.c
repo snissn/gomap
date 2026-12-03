@@ -1,21 +1,16 @@
 #include "postgres.h"
-#include <dlfcn.h>
-#include <inttypes.h>
 #include "access/reloptions.h"
 #include "access/xact.h"
-#include "catalog/pg_foreign_table_d.h"
 #include "catalog/pg_class_d.h"
-#include "executor/executor.h"
+#include "catalog/pg_foreign_table_d.h"
 #include "catalog/pg_type_d.h"
 #include "commands/defrem.h"
-#include "common/hashfn.h"
+#include "executor/executor.h"
 #include "foreign/foreign.h"
 #include "miscadmin.h"
-#include "storage/lock.h"
 #include "storage/ipc.h"
-#include "utils/guc.h"
-#include "utils/memutils.h"
 #include "utils/builtins.h"
+#include "utils/memutils.h"
 #include "utils/rel.h"
 #include "pgfdw.h"
 
@@ -23,22 +18,13 @@ PG_MODULE_MAGIC;
 PG_FUNCTION_INFO_V1(treedb_ipc_handler);
 PG_FUNCTION_INFO_V1(treedb_ipc_validator);
 
-static __typeof__(&fdw_open) t_open;
-static __typeof__(&fdw_begin_write) t_begin_write;
-static __typeof__(&fdw_end) t_end;
-__typeof__(&fdw_scan_open) t_scan_open;
-__typeof__(&fdw_scan_close) t_scan_close;
-__typeof__(&fdw_next) t_next;
-__typeof__(&fdw_point) t_point;
-__typeof__(&fdw_mutate) t_mutate;
-static __typeof__(&fdw_timing) t_timing;
-static bool loaded, writing, trace_timing;
-static char pinned[49];
-static LOCKTAG pin_tag;
+static bool writing;
+static bool opened_oneshot;
 static char owned[49];
 static int staged_readers;
 
 bool t_has_writer(void) { return writing; }
+bool t_has_active_txn(void) { return owned[0] != 0; }
 
 void t_drop_staged_read(void *hold) {
   bool *live = hold;
@@ -65,6 +51,7 @@ typedef struct TreeExecFrame {
 } TreeExecFrame;
 static TreeExecFrame *running;
 static ExecutorRun_hook_type prior_executor_run;
+
 bool ipc_nested_plan(void) { return running != NULL; }
 
 static void run_executor(QueryDesc *query, ScanDirection direction,
@@ -106,18 +93,6 @@ void t_check_nested_writer(EState *estate) {
   }
 }
 
-static void load_bridge(void) {
-  t_open = fdw_open;
-  t_begin_write = fdw_begin_write;
-  t_end = fdw_end;
-  t_timing = fdw_timing;
-  t_scan_open = fdw_scan_open;
-  t_scan_close = fdw_scan_close;
-  t_next = fdw_next;
-  t_point = fdw_point;
-  t_mutate = fdw_mutate;
-  loaded = true;
-}
 void t_check(char *error, int code) {
   if (error) {
     char *msg = pstrdup(error);
@@ -126,35 +101,7 @@ void t_check(char *error, int code) {
   }
 }
 
-/* Keep a dedicated session's store descriptor, never its transaction state. */
-static void unpin(void) {
-  if (pinned[0]) {
-    if (LockHeldByMe(&pin_tag, ExclusiveLock, false))
-      (void)LockRelease(&pin_tag, ExclusiveLock, true);
-    pinned[0] = 0;
-  }
-}
-static void close_session(int code, Datum arg) {
-  if (loaded) {
-    char *e = t_end(0, 0);
-    if (e)
-      free(e);
-  }
-}
-static char *end_transaction(bool commit) {
-  char *e = t_end(commit, pinned[0] != 0);
-  if (trace_timing) {
-    int64_t o, b, body, end, close;
-    t_timing(&o, &b, &body, &end, &close);
-    elog(LOG,
-         "treedb_fdw timing_ns open=%" PRId64 " begin=%" PRId64 " body=%" PRId64
-         " end=%" PRId64 " close=%" PRId64,
-         o, b, body - b, end, close);
-  }
-  if (e)
-    unpin();
-  return e;
-}
+static void close_session(int code, Datum arg) { ipc_close_session(); }
 
 static void finish(XactEvent event, void *unused) {
   char *error;
@@ -173,14 +120,16 @@ static void finish(XactEvent event, void *unused) {
                              "with a PostgreSQL XID"),
                       errhint("Commit TreeDB and ordinary PostgreSQL writes in "
                               "separate transactions.")));
-    error = end_transaction(writing);
+    error = ipc_end(writing);
     owned[0] = 0;
     writing = false;
+    opened_oneshot = false;
     t_check(error, ERRCODE_FDW_ERROR);
   } else if (event == XACT_EVENT_ABORT || event == XACT_EVENT_PARALLEL_ABORT) {
-    error = end_transaction(false);
+    error = ipc_end(false);
     owned[0] = 0;
     writing = false;
+    opened_oneshot = false;
     if (error) {
       elog(WARNING, "TreeDB abort cleanup: %s", error);
       free(error);
@@ -190,15 +139,9 @@ static void finish(XactEvent event, void *unused) {
 
 void _PG_init(void) {
   RegisterXactCallback(finish, NULL);
-  /* Install before execution of a plan that has referenced our handler. */
   prior_executor_run = ExecutorRun_hook;
   ExecutorRun_hook = run_executor;
   before_shmem_exit(close_session, (Datum)0);
-  DefineCustomBoolVariable("treedb_ipc.log_timing",
-                           "Report native open/begin/transaction "
-                           "body/end/close times in the server log.",
-                           NULL, &trace_timing, false, PGC_SUSET, 0, NULL, NULL,
-                           NULL);
 }
 
 static bool valid_store(const char *s) {
@@ -209,25 +152,17 @@ static bool valid_store(const char *s) {
 Datum treedb_ipc_validator(PG_FUNCTION_ARGS) {
   Oid catalog = PG_GETARG_OID(1);
   List *options = untransformRelOptions(PG_GETARG_DATUM(0));
-  bool found = false, ownership = false;
+  bool found = false;
   ListCell *lc;
   if (catalog == ForeignTableRelationId && !superuser())
     ereport(ERROR, (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
                     errmsg("only a superuser can map a TreeDB store")));
   foreach (lc, options) {
     DefElem *d = lfirst(lc);
-    if (catalog == ForeignTableRelationId && !strcmp(d->defname, "ownership") &&
-        !ownership) {
-      const char *mode = defGetString(d);
-      if (strcmp(mode, "session") && strcmp(mode, "transaction"))
-        elog(ERROR, "ownership must be transaction or session");
-      ownership = true;
-      continue;
-    }
     if (catalog != ForeignTableRelationId || strcmp(d->defname, "store") != 0 ||
         found)
       ereport(ERROR, (errcode(ERRCODE_FDW_INVALID_OPTION_NAME),
-                      errmsg("invalid TreeDB option: %s", d->defname)));
+                      errmsg("invalid TreeDB IPC option: %s", d->defname)));
     if (!valid_store(defGetString(d)))
       elog(ERROR, "store must be 1 to 48 lowercase ASCII letters, digits or "
                   "underscores");
@@ -238,16 +173,14 @@ Datum treedb_ipc_validator(PG_FUNCTION_ARGS) {
   PG_RETURN_VOID();
 }
 
-void t_store(Relation rel, bool write) {
+void t_store(Relation rel, bool write, bool oneshot) {
   ForeignTable *ft = GetForeignTable(RelationGetRelid(rel));
   TupleDesc desc = RelationGetDescr(rel);
   const char *store = NULL;
-  bool session = false;
   ListCell *lc;
-
-  int locked = 0;
   static const Oid types[3] = {INT8OID, INT8OID, BYTEAOID};
   int j;
+
   if (desc->natts != 3)
     elog(ERROR,
          "TreeDB layout requires (id bigint, bucket bigint, payload bytea)");
@@ -274,21 +207,23 @@ void t_store(Relation rel, bool write) {
     DefElem *d = lfirst(lc);
     if (!strcmp(d->defname, "store"))
       store = defGetString(d);
-    if (!strcmp(d->defname, "ownership"))
-      session = !strcmp(defGetString(d), "session");
   }
   if (!store || !valid_store(store))
     elog(ERROR, "invalid TreeDB store");
   if (strcmp(store, "bench") && strcmp(store, "echo"))
     elog(ERROR, "IPC test server only maps bench and echo");
-  if (session)
-    elog(ERROR, "IPC uses shared owner; do not select session lease");
   if (owned[0] && strcmp(owned, store))
     elog(ERROR, "one TreeDB store per transaction");
+  if (owned[0] && write && opened_oneshot)
+    elog(ERROR, "one-shot read cannot be upgraded to a writer");
   if (!owned[0]) {
-    load_bridge();
-    t_check(t_open((char *)store, write, &locked), ERRCODE_FDW_ERROR);
+    bool use_oneshot = !write && oneshot;
+    bool defer_begin =
+        !use_oneshot && !IsTransactionBlock() && strcmp(store, "echo") != 0;
+    t_check(ipc_open(store, write, use_oneshot, defer_begin),
+            ERRCODE_FDW_ERROR);
     strlcpy(owned, store, sizeof(owned));
+    opened_oneshot = use_oneshot;
   }
   writing |= write;
 }

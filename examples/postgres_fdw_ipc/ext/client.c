@@ -1,45 +1,68 @@
 #include "postgres.h"
 #include "miscadmin.h"
 #include "storage/latch.h"
-#include "utils/wait_event.h"
-#include "utils/rel.h"
+#include "utils/memutils.h"
 #include "utils/builtins.h"
+#include "utils/rel.h"
+#include "utils/wait_event.h"
 #include "pgfdw.h"
-#include <unistd.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
-#include <sys/un.h>
-#include <fcntl.h>
-#include <sys/socket.h>
-#include <errno.h>
 #include <stdlib.h>
-#include <limits.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <time.h>
+#include <unistd.h>
+
+#define MAXFRAME (2 << 20)
+#define RXBUF_INIT (64 << 10)
+#define MAX_CACHED_PAGES 4
+#define MAX_RETAIN_PAGE_BUF (512 << 10)
+
 static bool timing = false;
 static uint64_t sends, recvs, waits, send_ns, recv_ns, wait_ns;
+
 static uint64_t now_ns(void) {
   struct timespec ts;
   clock_gettime(CLOCK_MONOTONIC, &ts);
   return (uint64_t)ts.tv_sec * 1000000000ULL + ts.tv_nsec;
 }
-#define MAXFRAME (2 << 20)
+
 static int fd = -1;
+static WaitEventSet *rd_wes;
 static uint64_t seq;
-bool ipc_oneshot_hint;
+static uint64_t next_local_cursor;
 static bool active = false, busy = false, oneshot = false, is_echo = false,
-            point_retry = false;
+            pending_begin = false, has_mutated = false, point_retry = false;
 static int64_t retry_key;
+static bool retry_omit_payload;
+
+/* Persistent read-ahead buffer so TDB1 header + body arrive in 1 recv() syscall. */
+static unsigned char *rxbuf;
+static size_t rxcap, rxpos, rxlen;
+
+/* Reusable response body and write-pack buffers. */
 static unsigned char *buf, *packed;
 static size_t capbuf, cappacked, bodylen;
+
 typedef struct IpcPage {
-  uint64_t id;
+  uint64_t local_id;
+  uint64_t server_id;
   unsigned char *b;
   size_t n, off, allocation;
   uint32_t left;
   bool terminal;
+  bool omit_payload;
   struct IpcPage *next;
 } IpcPage;
+
 static IpcPage *pages;
+static IpcPage *free_pages;
+static int free_pages_count;
+
 static uint32_t u32(const unsigned char *p) {
   return ((uint32_t)p[0]) | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) |
          ((uint32_t)p[3] << 24);
@@ -55,25 +78,90 @@ static void w64(unsigned char *p, uint64_t n) {
   w32(p, n);
   w32(p + 4, n >> 32);
 }
-static void pages_free(void) {
-  while (pages) {
-    IpcPage *p = pages;
-    pages = p->next;
+
+static IpcPage *alloc_page(void) {
+  if (free_pages) {
+    IpcPage *p = free_pages;
+    free_pages = p->next;
+    free_pages_count--;
+    p->next = NULL;
+    p->local_id = 0;
+    p->server_id = 0;
+    p->n = 0;
+    p->off = 0;
+    p->left = 0;
+    p->terminal = false;
+    p->omit_payload = false;
+    return p;
+  }
+  return calloc(1, sizeof(IpcPage));
+}
+
+static void recycle_page(IpcPage *p) {
+  if (p->b && !buf && p->allocation <= MAX_RETAIN_PAGE_BUF) {
+    buf = p->b;
+    capbuf = p->allocation;
+    p->b = NULL;
+    p->allocation = 0;
+  }
+  if (free_pages_count < MAX_CACHED_PAGES &&
+      p->allocation <= MAX_RETAIN_PAGE_BUF) {
+    p->next = free_pages;
+    free_pages = p;
+    free_pages_count++;
+    return;
+  }
+  free(p->b);
+  free(p);
+}
+
+static void free_page_pool(void) {
+  while (free_pages) {
+    IpcPage *p = free_pages;
+    free_pages = p->next;
     free(p->b);
     free(p);
   }
+  free_pages_count = 0;
 }
+
+static void pages_release_all(bool destroy_pool) {
+  while (pages) {
+    IpcPage *p = pages;
+    pages = p->next;
+    if (destroy_pool) {
+      free(p->b);
+      free(p);
+    } else {
+      recycle_page(p);
+    }
+  }
+  if (destroy_pool)
+    free_page_pool();
+}
+
+/* CRITICAL: on any EINTR/query cancel/timeout/error, close fd AND reset
+ * rxpos = rxlen = 0 so a partial response stream is NEVER reused. */
 static void drop(void) {
+  if (rd_wes) {
+    FreeWaitEventSet(rd_wes);
+    rd_wes = NULL;
+  }
   if (fd >= 0)
     close(fd);
   fd = -1;
+  rxpos = 0;
+  rxlen = 0;
   active = false;
   busy = false;
   oneshot = false;
+  pending_begin = false;
+  has_mutated = false;
   point_retry = false;
   seq = 0;
-  pages_free();
+  pages_release_all(true);
 }
+
 static bool grow(unsigned char **b, size_t *cap, size_t n) {
   if (n <= *cap)
     return true;
@@ -85,6 +173,7 @@ static bool grow(unsigned char **b, size_t *cap, size_t n) {
   *cap = sz;
   return true;
 }
+
 static bool ioall(unsigned char *p, size_t n, bool wr) {
   while (n) {
     uint64_t tick = timing ? now_ns() : 0;
@@ -130,6 +219,87 @@ static bool ioall(unsigned char *p, size_t n, bool wr) {
   }
   return true;
 }
+
+static bool wait_readable(void) {
+  uint64_t tick2 = timing ? now_ns() : 0;
+  int r = 0;
+  if (rd_wes) {
+    WaitEvent ev;
+    int got = WaitEventSetWait(rd_wes, 5000, &ev, 1, PG_WAIT_EXTENSION);
+    r = got == 0 ? WL_TIMEOUT : (int)ev.events;
+  } else {
+    r = WaitLatchOrSocket(
+        MyLatch,
+        WL_LATCH_SET | WL_SOCKET_READABLE | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
+        fd, 5000, PG_WAIT_EXTENSION);
+  }
+  if (timing) {
+    waits++;
+    wait_ns += now_ns() - tick2;
+  }
+  if (r & WL_LATCH_SET) {
+    ResetLatch(MyLatch);
+    CHECK_FOR_INTERRUPTS();
+  }
+  return (r & WL_TIMEOUT) == 0;
+}
+
+/* Buffered read using rxbuf so header + body arrive in 1 recv() syscall. */
+static bool rx_read(unsigned char *dst, size_t n, bool wait_first) {
+  if (rxlen > rxpos) {
+    size_t avail = rxlen - rxpos;
+    size_t take = Min(avail, n);
+    memcpy(dst, rxbuf + rxpos, take);
+    rxpos += take;
+    dst += take;
+    n -= take;
+    if (rxpos == rxlen)
+      rxpos = rxlen = 0;
+  }
+  if (!n)
+    return true;
+  if (!rxbuf && !grow(&rxbuf, &rxcap, RXBUF_INIT))
+    return false;
+  if (n >= rxcap)
+    return ioall(dst, n, false);
+  while (n) {
+    if (wait_first) {
+      wait_first = false;
+      if (!wait_readable())
+        return false;
+    }
+    uint64_t tick = timing ? now_ns() : 0;
+    ssize_t z = recv(fd, rxbuf, rxcap, 0);
+    if (timing) {
+      recvs++;
+      recv_ns += now_ns() - tick;
+    }
+    if (z > 0) {
+      size_t got = (size_t)z;
+      size_t take = Min(got, n);
+      memcpy(dst, rxbuf, take);
+      dst += take;
+      n -= take;
+      if (got > take) {
+        rxpos = take;
+        rxlen = got;
+      }
+      continue;
+    }
+    if (z < 0 && errno == EINTR) {
+      CHECK_FOR_INTERRUPTS();
+      continue;
+    }
+    if (z < 0 && (errno == EWOULDBLOCK || errno == EAGAIN)) {
+      if (!wait_readable())
+        return false;
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
 static char *frame(int typ, const void *data, size_t n) {
   unsigned char h[40] = {0};
   char *fail = NULL;
@@ -147,8 +317,6 @@ static char *frame(int typ, const void *data, size_t n) {
   busy = true;
   PG_TRY();
   {
-    /* One write for a full header+small payload; larger batches use a single
-     * gathered write when possible. */
     struct iovec v[2] = {{h, 40}, {(void *)data, n}};
     struct msghdr m = {0};
     m.msg_iov = v;
@@ -165,7 +333,7 @@ static char *frame(int typ, const void *data, size_t n) {
         ((size_t)Max(z - 40, 0) < n &&
          !ioall((unsigned char *)data + Max(z - 40, 0), n - Max(z - 40, 0),
                 true)) ||
-        !ioall(h, 40, false)) {
+        !rx_read(h, 40, true)) {
       fail = strdup("IPC connection lost (commit outcome unknown if commit was "
                     "in flight)");
     } else if (memcmp(h, "TDB1", 4) || h[4] != 40 || h[5] || h[6] != 1 ||
@@ -175,7 +343,8 @@ static char *frame(int typ, const void *data, size_t n) {
       fail = strdup("invalid response header");
     } else {
       bodylen = u64(h + 32);
-      if (!grow(&buf, &capbuf, bodylen + 1) || !ioall(buf, bodylen, false))
+      if (!grow(&buf, &capbuf, bodylen + 1) ||
+          (bodylen > 0 && !rx_read(buf, bodylen, false)))
         fail = strdup("truncated or oversized response");
       else if (h[10] == 6) {
         buf[bodylen] = 0;
@@ -195,6 +364,7 @@ static char *frame(int typ, const void *data, size_t n) {
     drop();
   return fail;
 }
+
 static char *dial(void) {
   const char *a = getenv("FDWIPC_ADDR"), *token = getenv("FDWIPC_SECRET");
   if (!a || !token || strlen(token) != 64)
@@ -230,7 +400,17 @@ static char *dial(void) {
     return strdup("could not connect to private owner");
   }
   fcntl(fd, F_SETFD, FD_CLOEXEC);
+  {
+    MemoryContext oldctx = MemoryContextSwitchTo(TopMemoryContext);
+    rd_wes = CreateWaitEventSet(NULL, 3);
+    AddWaitEventToSet(rd_wes, WL_LATCH_SET, PGINVALID_SOCKET, MyLatch, NULL);
+    AddWaitEventToSet(rd_wes, WL_EXIT_ON_PM_DEATH, PGINVALID_SOCKET, NULL, NULL);
+    AddWaitEventToSet(rd_wes, WL_SOCKET_READABLE, fd, NULL, NULL);
+    MemoryContextSwitchTo(oldctx);
+  }
   seq = 0;
+  rxpos = 0;
+  rxlen = 0;
   unsigned char auth[72];
   memcpy(auth, "FDWTXN01", 8);
   memcpy(auth + 8, token, 64);
@@ -241,8 +421,9 @@ static char *dial(void) {
   }
   return e;
 }
-char *fdw_open(char *path, int w, int *locked) {
-  *locked = 0;
+
+char *ipc_open(const char *store, bool write, bool want_oneshot,
+               bool defer_begin) {
   if (active)
     return strdup("duplicate OPEN");
   if (fd < 0) {
@@ -250,85 +431,157 @@ char *fdw_open(char *path, int w, int *locked) {
     if (e)
       return e;
   }
-  oneshot = !w && ipc_oneshot_hint;
-  is_echo = !strcmp(path, "echo");
+  is_echo = !strcmp(store, "echo");
+  oneshot = !write && want_oneshot;
+  pending_begin = false;
+  has_mutated = false;
   point_retry = false;
   if (oneshot) {
     active = true;
     return NULL;
   }
+  if (defer_begin && !is_echo) {
+    active = true;
+    pending_begin = true;
+    return NULL;
+  }
   unsigned char d[64] = {'B'};
-  size_t n = strlen(path);
+  size_t n = strlen(store);
   if (n > 48)
     return strdup("invalid store");
-  memcpy(d + 1, path, n);
+  memcpy(d + 1, store, n);
   char *e = frame(3, d, n + 1);
   if (!e)
     active = true;
   return e;
 }
-char *fdw_begin_write(void) {
-  return oneshot ? strdup("one-shot point cannot be upgraded") : NULL;
-}
-char *fdw_end(int commit, int retain) {
+
+char *ipc_end(bool commit) {
   if (!active || busy) {
     if (busy)
       drop();
     return NULL;
   }
+  if (pending_begin) {
+    active = false;
+    pending_begin = false;
+    has_mutated = false;
+    point_retry = false;
+    pages_release_all(false);
+    return NULL;
+  }
   if (oneshot) {
+    /* Close any non-terminal multi-page one-shot snapshot cursors on abort so
+     * the server never leaks a pinned Snapshot. */
+    char *first_err = NULL;
+    while (pages) {
+      IpcPage *p = pages;
+      pages = p->next;
+      bool need_close = !p->terminal && p->server_id != 0 && fd >= 0;
+      uint64_t sid = p->server_id;
+      recycle_page(p);
+      if (need_close) {
+        unsigned char q[9] = {'X'};
+        w64(q + 1, sid);
+        char *e = frame(3, q, 9);
+        if (e) {
+          if (!first_err)
+            first_err = e;
+          else
+            free(e);
+        }
+      }
+    }
     active = false;
     oneshot = false;
     point_retry = false;
-    return NULL;
+    return first_err;
   }
-  unsigned char op = commit ? 'C' : 'A';
+  unsigned char op = (commit && has_mutated) ? 'C' : 'A';
   char *e = frame(3, &op, 1);
   active = false;
-  pages_free();
+  pending_begin = false;
+  has_mutated = false;
+  point_retry = false;
+  pages_release_all(false);
   return e;
 }
-void fdw_timing(int64_t *o, int64_t *b, int64_t *t, int64_t *e, int64_t *c) {
-  *o = *b = *t = *e = *c = 0;
+
+void ipc_close_session(void) {
+  char *e = ipc_end(false);
+  if (e)
+    free(e);
+  drop();
+  free(rxbuf);
+  rxbuf = NULL;
+  rxcap = 0;
+  free(buf);
+  buf = NULL;
+  capbuf = 0;
+  free(packed);
+  packed = NULL;
+  cappacked = 0;
 }
-static char *unpack(const unsigned char *s, size_t len, int *present,
-                    int64_t *id, int64_t *b, void *dst, size_t cap, size_t *n,
-                    size_t *consume) {
+
+static char *unpack(const unsigned char *s, size_t len, bool omit_payload,
+                    int *present, int64_t *id, int64_t *b, void *dst,
+                    size_t cap, size_t *n, size_t *consume) {
   *present = 0;
   *consume = 0;
   if (!len)
     return NULL;
+  if (omit_payload) {
+    if (len < 16)
+      return strdup("bad packed key-only row");
+    *id = u64(s);
+    *b = u64(s + 8);
+    *n = 0;
+    *consume = 16;
+    *present = 1;
+    return NULL;
+  }
   if (len < 20 || u32(s + 16) > len - 20)
     return strdup("bad packed row");
   *id = u64(s);
   *b = u64(s + 8);
   *n = u32(s + 16);
   if (*n <= cap) {
-    memcpy(dst, s + 20, *n);
+    if (*n > 0)
+      memcpy(dst, s + 20, *n);
     *consume = 20 + *n;
   }
   *present = 1;
   return NULL;
 }
-char *fdw_point(int64_t id, int committed, int *present, int64_t *b, void *p,
-                size_t c, size_t *n) {
-  unsigned char q[9] = {oneshot ? (is_echo ? 'H' : 'G') : 'P'};
+
+char *ipc_point(int64_t id, bool omit_payload, int *present, int64_t *b,
+                void *p, size_t c, size_t *n) {
+  unsigned char q[10];
+  size_t qlen = 9;
+  q[0] = oneshot ? (is_echo ? 'H' : 'G') : (pending_begin ? 'p' : 'P');
   w64(q + 1, id);
+  if (omit_payload) {
+    q[9] = IPC_SCAN_OMIT_PAYLOAD;
+    qlen = 10;
+  }
   char *e = NULL;
-  if (!point_retry || retry_key != id) {
-    e = frame(3, q, 9);
+  if (!point_retry || retry_key != id || retry_omit_payload != omit_payload) {
+    e = frame(3, q, qlen);
     if (e)
       return e;
+    pending_begin = false;
   }
   int64_t got = 0;
   size_t consume;
-  e = unpack(buf, bodylen, present, &got, b, p, c, n, &consume);
-  point_retry = !e && *present && *n > c;
+  e = unpack(buf, bodylen, omit_payload, present, &got, b, p, c, n, &consume);
+  point_retry = !e && !omit_payload && *present && *n > c;
   retry_key = id;
+  retry_omit_payload = omit_payload;
   if (!e && *present && got != id)
     return strdup("point key mismatch");
   return e;
 }
+
 static char *take_page(IpcPage *p, size_t off) {
   if (bodylen < off + 4)
     return strdup("bad row page");
@@ -347,65 +600,90 @@ static char *take_page(IpcPage *p, size_t off) {
     return strdup("oversized row count");
   return NULL;
 }
-char *fdw_scan_open(int kind, int empty, int committed, int64_t lo, int64_t hi,
-                    uint64_t *out) {
-  unsigned char q[18] = {'R', kind};
-  w64(q + 2, lo);
-  w64(q + 10, hi);
-  char *e = frame(3, q, 18);
-  if (e)
-    return e;
+
+static char *finish_scan_open(bool omit_payload, uint64_t *out_cursor) {
   if (bodylen < 12)
     return strdup("bad first cursor page");
-  IpcPage *x = calloc(1, sizeof(*x));
+  IpcPage *x = alloc_page();
   if (!x)
     return strdup("insufficient page memory");
-  *out = x->id = u64(buf);
+  x->local_id = ++next_local_cursor;
+  if (x->local_id == 0)
+    x->local_id = ++next_local_cursor;
+  x->server_id = u64(buf);
+  x->omit_payload = omit_payload;
+  *out_cursor = x->local_id;
   x->next = pages;
   pages = x;
   return take_page(x, 8);
 }
-char *ipc_composite(int64_t bucket, int64_t lo, int64_t hi, uint64_t *out) {
-  unsigned char q[25] = {'D'};
+
+char *ipc_scan_open(int kind, int64_t lo, int64_t hi, uint8_t flags,
+                    uint64_t *out_cursor) {
+  unsigned char q[19];
+  if (oneshot) {
+    q[0] = is_echo ? 'h' : 'r';
+  } else {
+    q[0] = 'R';
+    if (pending_begin)
+      flags |= IPC_SCAN_IMPLICIT_BEGIN;
+  }
+  q[1] = (unsigned char)kind;
+  w64(q + 2, lo);
+  w64(q + 10, hi);
+  q[18] = flags;
+  char *e = frame(3, q, 19);
+  if (e)
+    return e;
+  pending_begin = false;
+  return finish_scan_open((flags & IPC_SCAN_OMIT_PAYLOAD) != 0, out_cursor);
+}
+
+char *ipc_composite_open(int64_t bucket, int64_t lo, int64_t hi, uint8_t flags,
+                         uint64_t *out_cursor) {
+  unsigned char q[26];
+  if (oneshot) {
+    q[0] = is_echo ? 'h' : 'd';
+  } else {
+    q[0] = 'D';
+    if (pending_begin)
+      flags |= IPC_SCAN_IMPLICIT_BEGIN;
+  }
   w64(q + 1, bucket);
   w64(q + 9, lo);
   w64(q + 17, hi);
-  char *e = frame(3, q, 25);
+  q[25] = flags;
+  char *e = frame(3, q, 26);
   if (e)
     return e;
-  if (bodylen < 12)
-    return strdup("bad first cursor page");
-  IpcPage *x = calloc(1, sizeof(*x));
-  if (!x)
-    return strdup("insufficient page memory");
-  *out = x->id = u64(buf);
-  x->next = pages;
-  pages = x;
-  return take_page(x, 8);
+  pending_begin = false;
+  return finish_scan_open((flags & IPC_SCAN_OMIT_PAYLOAD) != 0, out_cursor);
 }
-void fdw_scan_close(uint64_t id) {
+
+void ipc_scan_close(uint64_t local_id) {
   IpcPage **pp = &pages;
-  while (*pp && (*pp)->id != id)
+  while (*pp && (*pp)->local_id != local_id)
     pp = &(*pp)->next;
   if (!*pp)
     return;
   IpcPage *p = *pp;
   *pp = p->next;
-  bool done = p->terminal;
-  free(p->b);
-  free(p);
+  bool done = p->terminal || p->server_id == 0;
+  uint64_t sid = p->server_id;
+  recycle_page(p);
   if (done)
     return;
   unsigned char q[9] = {'X'};
-  w64(q + 1, id);
+  w64(q + 1, sid);
   char *e = frame(3, q, 9);
   if (e)
     t_check(e, ERRCODE_FDW_ERROR);
 }
-char *fdw_next(uint64_t id, int *present, int64_t *rid, int64_t *b, void *dst,
-               size_t cap, size_t *n) {
+
+char *ipc_next(uint64_t local_id, int *present, int64_t *rid, int64_t *b,
+               void *dst, size_t cap, size_t *n) {
   IpcPage *p = pages;
-  while (p && p->id != id)
+  while (p && p->local_id != local_id)
     p = p->next;
   if (!p)
     return strdup("no live cursor");
@@ -415,7 +693,7 @@ char *fdw_next(uint64_t id, int *present, int64_t *rid, int64_t *b, void *dst,
       return NULL;
     }
     unsigned char q[9] = {'N'};
-    w64(q + 1, id);
+    w64(q + 1, p->server_id);
     char *e = frame(3, q, 9);
     if (e)
       return e;
@@ -428,8 +706,8 @@ char *fdw_next(uint64_t id, int *present, int64_t *rid, int64_t *b, void *dst,
     }
   }
   size_t used;
-  char *e =
-      unpack(p->b + p->off, p->n - p->off, present, rid, b, dst, cap, n, &used);
+  char *e = unpack(p->b + p->off, p->n - p->off, p->omit_payload, present, rid,
+                   b, dst, cap, n, &used);
   if (!e && !*present)
     return strdup("truncated row");
   if (!e && used) {
@@ -438,8 +716,9 @@ char *fdw_next(uint64_t id, int *present, int64_t *rid, int64_t *b, void *dst,
   }
   return e;
 }
+
 static size_t addrow(unsigned char *q, int op, int64_t id, int64_t bucket,
-                     void *p, int n) {
+                     const void *p, int n) {
   q[0] = op;
   w64(q + 1, id);
   w64(q + 9, bucket);
@@ -448,25 +727,37 @@ static size_t addrow(unsigned char *q, int op, int64_t id, int64_t bucket,
     memcpy(q + 21, p, n);
   return 21 + n;
 }
-char *fdw_mutate(int op, int64_t id, int64_t bucket, void *p, int n, int *dup) {
+
+char *ipc_mutate(int op, int64_t id, int64_t bucket, const void *p, int n,
+                 int *dup) {
   *dup = 0;
   if (n < 0 || n > (1 << 20) || !grow(&packed, &cappacked, 26 + n))
     return strdup("write buffer too large");
-  packed[0] = 'M';
+  packed[0] = pending_begin ? 'm' : 'M';
   w32(packed + 1, 1);
   size_t z = addrow(packed + 5, op, id, bucket, p, n);
   char *e = frame(3, packed, 5 + z);
-  if (e)
+  if (!e) {
+    pending_begin = false;
+    has_mutated = true;
+  } else {
     *dup = !strcmp(e, "duplicate TreeDB id");
+  }
   return e;
 }
+
 static void flushrows(int count, size_t bytes) {
-  packed[0] = 'M';
+  packed[0] = pending_begin ? 'm' : 'M';
   w32(packed + 1, count);
   char *e = frame(3, packed, bytes);
+  if (!e) {
+    pending_begin = false;
+    has_mutated = true;
+  }
   t_check(e, e && !strcmp(e, "duplicate TreeDB id") ? ERRCODE_UNIQUE_VIOLATION
                                                     : ERRCODE_FDW_ERROR);
 }
+
 void ipc_batch_insert(TupleTableSlot **slots, int n) {
   size_t used = 5;
   int count = 0;
@@ -493,8 +784,8 @@ void ipc_batch_insert(TupleTableSlot **slots, int n) {
   if (count)
     flushrows(count, used);
 }
-/* Exact-shape C-only microbenchmark; not part of the proposed FDW public API.
- */
+
+/* Exact-shape C-only microbenchmark; not part of the proposed FDW public API. */
 PG_FUNCTION_INFO_V1(treedb_ipc_probe);
 Datum treedb_ipc_probe(PG_FUNCTION_ARGS) {
   int n = PG_GETARG_INT32(0), trips = PG_GETARG_INT32(1);
