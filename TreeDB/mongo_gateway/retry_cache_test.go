@@ -1,6 +1,7 @@
 package mongogateway
 
 import (
+	"errors"
 	"sync"
 	"testing"
 
@@ -266,5 +267,46 @@ func TestRetryableWritesRejectBatchedAndHonorRetryWriteConcern(t *testing.T) {
 	d1After := cursorFirstBatch(t, serveCommand(t, server, 7, bson.D{{Key: "find", Value: "rw"}, {Key: "filter", Value: bson.D{{Key: "_id", Value: "d1"}}}, {Key: "$db", Value: "rwdb"}}))[0]
 	if v, _ := d1After.Lookup("n").AsInt64OK(); v != 15 {
 		t.Fatalf("expected d1.n=15 after journaled retry, got %d", v)
+	}
+
+	// 3. Transient journal sync failure must preserve the logical mutation outcome
+	// so retrying re-syncs without re-executing $inc.
+	syncCalls := 0
+	server.standaloneWriteConcernSync = func() (bool, error) {
+		syncCalls++
+		if syncCalls == 1 {
+			return false, errors.New("transient journal sync failure")
+		}
+		return true, nil
+	}
+	defer func() { server.standaloneWriteConcernSync = nil }()
+
+	transientCmd := bson.D{
+		{Key: "update", Value: "rw"},
+		{Key: "updates", Value: bson.A{bson.D{
+			{Key: "q", Value: bson.D{{Key: "_id", Value: "d2"}}},
+			{Key: "u", Value: bson.D{{Key: "$inc", Value: bson.D{{Key: "n", Value: int64(7)}}}}},
+		}}},
+		{Key: "writeConcern", Value: bson.D{{Key: "w", Value: int32(1)}, {Key: "j", Value: true}}},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(3)},
+		{Key: "$db", Value: "rwdb"},
+	}
+	firstTry := serveCommand(t, server, 8, transientCmd)
+	assertOK(t, firstTry)
+	if firstTry.Lookup("writeConcernError").IsZero() {
+		t.Fatalf("expected writeConcernError on transient sync failure, got %s", firstTry)
+	}
+	secondTry := serveCommand(t, server, 9, transientCmd)
+	assertOK(t, secondTry)
+	if !secondTry.Lookup("writeConcernError").IsZero() {
+		t.Fatalf("expected clean reply on retry after sync recovers, got %s", secondTry)
+	}
+	if syncCalls != 2 {
+		t.Fatalf("expected 2 sync attempts (initial failure + retry recovery), got %d", syncCalls)
+	}
+	d2After := cursorFirstBatch(t, serveCommand(t, server, 10, bson.D{{Key: "find", Value: "rw"}, {Key: "filter", Value: bson.D{{Key: "_id", Value: "d2"}}}, {Key: "$db", Value: "rwdb"}}))[0]
+	if v, _ := d2After.Lookup("n").AsInt64OK(); v != 27 {
+		t.Fatalf("expected d2.n=27 (20+7, applied once despite transient sync failure), got %d", v)
 	}
 }

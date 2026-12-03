@@ -1016,9 +1016,10 @@ func (s *Server) commandResponse(ctx context.Context, name string, command wire.
 		}
 	}
 	var (
-		retryCache *retryWriteCache
-		retryKey   retryWriteKey
-		retrySlot  *retryWriteSlot
+		retryCache        *retryWriteCache
+		retryKey          retryWriteKey
+		retrySlot         *retryWriteSlot
+		retryLogicalReply wire.Document
 	)
 	if !s.clusterSubmitterConfigured() && isRetryableWriteCommand(name) {
 		if key, ok := extractRetryWriteKey(command); ok {
@@ -1041,8 +1042,8 @@ func (s *Server) commandResponse(ctx context.Context, name string, command wire.
 			}
 			defer func() {
 				if retrySlot != nil {
-					if err == nil && len(response) > 0 && bson.Raw(response).Lookup("writeConcernError").IsZero() {
-						retryCache.Complete(retryKey, retrySlot, response)
+					if err == nil && len(retryLogicalReply) > 0 {
+						retryCache.Complete(retryKey, retrySlot, retryLogicalReply)
 					} else {
 						retryCache.Complete(retryKey, retrySlot, nil)
 					}
@@ -1051,9 +1052,10 @@ func (s *Server) commandResponse(ctx context.Context, name string, command wire.
 		}
 	}
 	if standaloneWriteCommand(name) && !s.clusterSubmitterConfigured() {
-		response, err = s.standaloneWriteCommandResponse(ctx, name, command, sequences, cursorOwner)
+		response, retryLogicalReply, err = s.standaloneWriteCommandResponseWithLogical(ctx, name, command, sequences, cursorOwner)
 	} else {
 		response, err = s.dispatchCommandResponse(ctx, name, command, sequences, cursorOwner)
+		retryLogicalReply = response
 	}
 	return response, err
 }

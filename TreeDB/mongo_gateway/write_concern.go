@@ -264,6 +264,11 @@ func (s *Server) recordStandaloneMoreToComeRejection() {
 }
 
 func (s *Server) standaloneWriteCommandResponse(ctx context.Context, name string, command wire.Document, sequences []wire.DocumentSequence, cursorOwner int64) (wire.Document, error) {
+	response, _, err := s.standaloneWriteCommandResponseWithLogical(ctx, name, command, sequences, cursorOwner)
+	return response, err
+}
+
+func (s *Server) standaloneWriteCommandResponseWithLogical(ctx context.Context, name string, command wire.Document, sequences []wire.DocumentSequence, cursorOwner int64) (wire.Document, wire.Document, error) {
 	var start time.Time
 	if valuelog.HotPathStatsCompiledIn {
 		start = time.Now()
@@ -273,20 +278,8 @@ func (s *Server) standaloneWriteCommandResponse(ctx context.Context, name string
 	stripe.requests.Add(1)
 	concern, err := parseStandaloneWriteConcern(command)
 	if err != nil {
-		stats.preMutationRejections.Add(1)
-		var parseErr standaloneWriteConcernParseError
-		if errors.As(err, &parseErr) {
-			switch {
-			case parseErr.timeout:
-				stats.timeoutRejections.Add(1)
-			case parseErr.code == commandCodeFailedToParse || parseErr.code == commandCodeBadValue:
-				stats.malformedRejections.Add(1)
-			default:
-				stats.unsupportedRejections.Add(1)
-			}
-			return commandError(parseErr.code, parseErr.codeName, parseErr.message)
-		}
-		return commandError(commandCodeBadValue, "BadValue", err.Error())
+		doc, errDoc := s.standaloneWriteConcernRejectionResponse(err)
+		return doc, nil, errDoc
 	}
 	sharedJournal := false
 	if concern.policy == standaloneWriteConcernJournal {
@@ -329,7 +322,7 @@ func (s *Server) standaloneWriteCommandResponse(ctx context.Context, name string
 		if valuelog.HotPathStatsCompiledIn {
 			stripe.acknowledgementNanos.Add(uint64(time.Since(start)))
 		}
-		return response, dispatchErr
+		return response, response, dispatchErr
 	}
 
 	// A handler can return ok:0 after partially applying a multi-definition DDL
@@ -375,7 +368,7 @@ func (s *Server) standaloneWriteCommandResponse(ctx context.Context, name string
 	}
 	if syncErr == nil {
 		stripe.journalAcknowledgements.Add(1)
-		return response, dispatchErr
+		return response, response, dispatchErr
 	}
 	stats.syncFailures.Add(1)
 	if errors.Is(syncErr, backenddb.ErrClosed) {
@@ -385,7 +378,7 @@ func (s *Server) standaloneWriteCommandResponse(ctx context.Context, name string
 	}
 	stats.uncertainOutcomes.Add(1)
 	enriched, enrichErr := appendStandaloneWriteConcernError(response, syncErr)
-	return enriched, errors.Join(dispatchErr, enrichErr)
+	return enriched, response, errors.Join(dispatchErr, enrichErr)
 }
 
 func (s *Server) standaloneWriteConcernRejectionResponse(err error) (wire.Document, error) {
