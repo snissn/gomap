@@ -209,3 +209,38 @@ func TestDropCollectionTombstonesRootOverlaysOnRecreate(t *testing.T) {
 		t.Fatalf("expected dropped index entries to stay absent after recreate, got count=%d", cntRes.Count)
 	}
 }
+
+func TestDropCollectionRetiresCoordinatorDomains(t *testing.T) {
+	dir := t.TempDir()
+	db, err := backenddb.Open(backenddb.Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	mgr := NewCollectionManager(db)
+
+	meta := &CollectionMeta{
+		Name:    "app.churn",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+	}
+	for i := 0; i < 10; i++ {
+		if _, err := mgr.CreateCollection(meta); err != nil {
+			t.Fatalf("cycle %d CreateCollection: %v", i, err)
+		}
+		col, err := mgr.OpenCollection(meta.Name)
+		if err != nil {
+			t.Fatalf("cycle %d OpenCollection: %v", i, err)
+		}
+		if _, err := col.Insert([]byte("k1"), []byte(`{"_id":"k1"}`)); err != nil {
+			t.Fatalf("cycle %d Insert: %v", i, err)
+		}
+		dropped, err := mgr.DropCollection(meta.Name)
+		if err != nil || !dropped {
+			t.Fatalf("cycle %d DropCollection dropped=%v err=%v", i, dropped, err)
+		}
+	}
+	coord := collectionSchemaCoordinatorForDBCollection(db, meta.Name)
+	if domains := coord.snapshotDomains(); len(domains) != 0 {
+		t.Fatalf("expected 0 retained coordinator domains after drop cycles, got %d", len(domains))
+	}
+}

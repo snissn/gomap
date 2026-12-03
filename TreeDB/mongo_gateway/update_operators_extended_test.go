@@ -221,4 +221,35 @@ func TestExtendedUpdateOperatorsEdgeCases(t *testing.T) {
 		{Key: "$db", Value: "edgedb"},
 	})
 	assertCommandError(t, maxArr, "BadValue")
+
+	// 5. $pullAll comparison work must enforce the shared equality budget before mutation.
+	bigArr := make(bson.A, 350)
+	for i := range bigArr {
+		bigArr[i] = int32(i)
+	}
+	insBig := serveCommand(t, server, 33, bson.D{
+		{Key: "insert", Value: "edge"},
+		{Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: "bigpull"}, {Key: "vals", Value: bigArr}}}},
+		{Key: "$db", Value: "edgedb"},
+	})
+	assertOK(t, insBig)
+	if n, _ := insBig.Lookup("n").AsInt64OK(); n != 1 {
+		t.Fatalf("insert bigpull failed: %s", insBig)
+	}
+	pullTargets := make(bson.A, 200)
+	for i := range pullTargets {
+		pullTargets[i] = int32(10000 + i)
+	}
+	pullOverBudget := serveCommand(t, server, 34, bson.D{
+		{Key: "update", Value: "edge"},
+		{Key: "updates", Value: bson.A{bson.D{
+			{Key: "q", Value: bson.D{{Key: "_id", Value: "bigpull"}}},
+			{Key: "u", Value: bson.D{{Key: "$pullAll", Value: bson.D{{Key: "vals", Value: pullTargets}}}}},
+		}}},
+		{Key: "$db", Value: "edgedb"},
+	})
+	if pullOverBudget.Lookup("writeErrors").IsZero() {
+		t.Fatalf("expected writeErrors for over-budget $pullAll, got: %s", pullOverBudget)
+	}
+	assertIndexedWriteError(t, pullOverBudget, 0)
 }

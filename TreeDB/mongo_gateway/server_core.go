@@ -1113,8 +1113,11 @@ func (s *Server) dispatchCommandResponse(ctx context.Context, name string, comma
 	case "refreshSessions":
 		return refreshSessionsResponse(command)
 	case "endSessions":
+		if err := validateEndSessionsCommand(command); err != nil {
+			return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
+		}
 		s.dropRetrySessionsFromEndSessions(command)
-		return endSessionsResponse(command)
+		return marshalDocument(bson.D{{Key: "ok", Value: 1.0}})
 	case "hostInfo":
 		return marshalDocument(hostInfoResponse())
 	case "ping":

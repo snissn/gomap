@@ -132,11 +132,18 @@ func (m *CollectionManager) dropCollectionWithCommandWALIntent(name string, repl
 		}
 	}
 
+	var droppedDomain *collectionWriteDomain
 	m.domainMu.Lock()
 	if m.domains != nil {
+		droppedDomain = m.domains[name]
 		delete(m.domains, name)
 	}
 	m.domainMu.Unlock()
+	if droppedDomain != nil {
+		if coord := collectionSchemaCoordinatorForDBCollection(m.db, name); coord != nil {
+			coord.unregisterDomain(droppedDomain)
+		}
+	}
 
 	return true, nil
 }

@@ -8146,6 +8146,9 @@ func applyMongoMutationWithOptions(doc wire.Document, mutation mongoMutation, up
 	if err := validateMongoMutationAddToSetBudget(bson.Raw(doc), mutation.addToSet); err != nil {
 		return nil, false, err
 	}
+	if err := validateMongoMutationPullBudget(bson.Raw(doc), mutation.pull, mutation.pullAll); err != nil {
+		return nil, false, err
+	}
 	changed := false
 	applyFields := func(fields []mongoMutationField, operation string) error {
 		for _, field := range fields {
@@ -8893,7 +8896,13 @@ func validateMongoMutationDecodeInputs(doc wire.Document, mutation mongoMutation
 	if err := validateArrays(mutation.push); err != nil {
 		return err
 	}
-	return validateArrays(mutation.addToSet)
+	if err := validateArrays(mutation.addToSet); err != nil {
+		return err
+	}
+	if err := validateArrays(mutation.pull); err != nil {
+		return err
+	}
+	return validateArrays(mutation.pullAll)
 }
 
 // validate streams raw BSON before a slow mutation calls bson.Unmarshal. The

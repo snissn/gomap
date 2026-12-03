@@ -438,6 +438,15 @@ func (coord *collectionSchemaCoordinator) registerDomain(domain *collectionWrite
 	coord.domains[domain] = struct{}{}
 }
 
+func (coord *collectionSchemaCoordinator) unregisterDomain(domain *collectionWriteDomain) {
+	if coord == nil || domain == nil {
+		return
+	}
+	coord.domainsMu.Lock()
+	delete(coord.domains, domain)
+	coord.domainsMu.Unlock()
+}
+
 func (coord *collectionSchemaCoordinator) snapshotDomains() []*collectionWriteDomain {
 	if coord == nil {
 		return nil

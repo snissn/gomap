@@ -1,6 +1,7 @@
 package mongogateway
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"math"
@@ -303,6 +304,70 @@ func mongoMutationPopPath(doc bson.D, field mongoMutationPopField) (bson.D, bool
 	return mongoMutationSetPath(doc, parts, next)
 }
 
+func mongoMutationPullDecimalComparisonWork(existing, targets []bson.RawValue, limit int) (int, bool) {
+	for _, values := range [][]bson.RawValue{existing, targets} {
+		for _, value := range values {
+			if mongoMutationRawValueDecimal128NormalizationLeaves(value) == maxInt {
+				return 0, false
+			}
+		}
+	}
+	remaining := limit
+	for _, elem := range existing {
+		for _, target := range targets {
+			if elem.Type == target.Type && bytes.Equal(elem.Value, target.Value) {
+				break
+			}
+			equal, err := rawValuesEqualModeBudget(elem, target, true, &remaining)
+			if err != nil {
+				return limit - remaining, false
+			}
+			if equal {
+				break
+			}
+		}
+	}
+	return limit - remaining, true
+}
+
+func validateMongoMutationPullBudget(doc bson.Raw, pullFields, pullAllFields []mongoMutationArrayField) error {
+	if len(pullFields) == 0 && len(pullAllFields) == 0 {
+		return nil
+	}
+	remaining := mongoMutationMaxAddToSetComparisons
+	remainingBytes := mongoMutationMaxAddToSetComparisonBytes
+	remainingDecimalComparisons := mongoMutationMaxAddToSetDecimalComparisons
+	checkGroup := func(op string, fields []mongoMutationArrayField) error {
+		for _, field := range fields {
+			existingValues, err := mongoMutationRawArrayPathValues(doc, strings.Split(field.name, "."))
+			if err != nil {
+				return err
+			}
+			existing := len(existingValues)
+			values := len(field.values)
+			if existing != 0 && values > remaining/existing {
+				return fmt.Errorf("Mongo gateway %s exceeds %d equality comparisons", op, mongoMutationMaxAddToSetComparisons)
+			}
+			comparisonBytes, ok := mongoMutationAddToSetComparisonBytes(existingValues, field.values, remainingBytes)
+			if !ok {
+				return fmt.Errorf("Mongo gateway %s exceeds %d comparison bytes", op, mongoMutationMaxAddToSetComparisonBytes)
+			}
+			decimalComparisons, ok := mongoMutationPullDecimalComparisonWork(existingValues, field.values, remainingDecimalComparisons)
+			if !ok {
+				return fmt.Errorf("Mongo gateway %s exceeds %d Decimal128 comparisons", op, mongoMutationMaxAddToSetDecimalComparisons)
+			}
+			remaining -= existing * values
+			remainingBytes -= comparisonBytes
+			remainingDecimalComparisons -= decimalComparisons
+		}
+		return nil
+	}
+	if err := checkGroup("$pull", pullFields); err != nil {
+		return err
+	}
+	return checkGroup("$pullAll", pullAllFields)
+}
+
 func mongoMutationPullPath(doc bson.D, name string, targets []bson.RawValue) (bson.D, bool, error) {
 	parts := strings.Split(name, ".")
 	existing, exists, err := mongoMutationGetPath(doc, parts)
@@ -328,7 +393,7 @@ func mongoMutationPullPath(doc bson.D, name string, targets []bson.RawValue) (bs
 		}
 		matched := false
 		for _, target := range targets {
-			if rawValuesEqual(rawElem, target) {
+			if (rawElem.Type == target.Type && bytes.Equal(rawElem.Value, target.Value)) || rawValuesEqual(rawElem, target) {
 				matched = true
 				break
 			}

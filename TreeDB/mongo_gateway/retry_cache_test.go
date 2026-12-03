@@ -67,7 +67,21 @@ func TestRetryableWritesIdempotentReplayAndTransactionRejection(t *testing.T) {
 		t.Fatalf("expected findAndModify replay n=16, got v1=%d v2=%d", v1, v2)
 	}
 
-	// 4. endSessions evicts the session's retry entries.
+	// 4. Malformed endSessions batch (valid lsid + invalid entry) must reject
+	// BEFORE evicting the valid session's retry outcomes.
+	badEnd := serveCommand(t, server, 70, bson.D{
+		{Key: "endSessions", Value: bson.A{lsid, bson.D{}}},
+		{Key: "$db", Value: "admin"},
+	})
+	assertCommandError(t, badEnd, "FailedToParse")
+	// Replaying incCmd after rejected endSessions must still hit the retry cache and NOT re-increment.
+	assertOK(t, serveCommand(t, server, 71, incCmd))
+	foundStill := serveCommand(t, server, 72, bson.D{{Key: "find", Value: "rdocs"}, {Key: "filter", Value: bson.D{{Key: "_id", Value: "r1"}}}, {Key: "$db", Value: "retrydb"}})
+	if v, _ := cursorFirstBatch(t, foundStill)[0].Lookup("n").AsInt64OK(); v != 16 {
+		t.Fatalf("expected n=16 after rejected endSessions replay, got %d", v)
+	}
+
+	// 5. Valid endSessions evicts the session's retry entries.
 	assertOK(t, serveCommand(t, server, 8, bson.D{{Key: "endSessions", Value: bson.A{lsid}}, {Key: "$db", Value: "admin"}}))
 	// After endSessions, re-sending insCmd with txnNumber=1 hits storage and reports writeErrors (DuplicateKey, n=0).
 	afterEnd := serveCommand(t, server, 9, insCmd)
