@@ -9,6 +9,7 @@ import (
 	"time"
 
 	backenddb "github.com/snissn/gomap/TreeDB/db"
+	"github.com/snissn/gomap/TreeDB/internal/remotecolumn"
 	"github.com/snissn/gomap/TreeDB/internal/rootpublication"
 )
 
@@ -1469,15 +1470,21 @@ func validateColumnVectorGraphAssetRefAvailable(rootDir string, ref ColumnAssetR
 	if err != nil {
 		return err
 	}
+	if ref.Offset < 0 || ref.Length <= 0 || ref.Offset > math.MaxInt64-ref.Length {
+		return fmt.Errorf("collections: invalid column vector graph asset range offset=%d length=%d", ref.Offset, ref.Length)
+	}
+	if _, remoteSize, ok := remotecolumn.Lookup(path); ok {
+		if remoteSize < ref.Offset+ref.Length {
+			return fmt.Errorf("collections: column vector graph asset segment size=%d shorter than ref end=%d", remoteSize, ref.Offset+ref.Length)
+		}
+		return nil
+	}
 	info, err := os.Stat(path)
 	if err != nil {
 		return err
 	}
 	if info.IsDir() {
 		return fmt.Errorf("collections: column vector graph asset segment %q is a directory", path)
-	}
-	if ref.Offset < 0 || ref.Length <= 0 || ref.Offset > math.MaxInt64-ref.Length {
-		return fmt.Errorf("collections: invalid column vector graph asset range offset=%d length=%d", ref.Offset, ref.Length)
 	}
 	if info.Size() < ref.Offset+ref.Length {
 		return fmt.Errorf("collections: column vector graph asset segment size=%d shorter than ref end=%d", info.Size(), ref.Offset+ref.Length)

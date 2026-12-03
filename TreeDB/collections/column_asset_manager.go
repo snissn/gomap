@@ -19,6 +19,7 @@ import (
 	"github.com/snissn/gomap/TreeDB/internal/crc"
 	"github.com/snissn/gomap/TreeDB/internal/durabilitycut"
 	"github.com/snissn/gomap/TreeDB/internal/mappedresource"
+	"github.com/snissn/gomap/TreeDB/internal/remotecolumn"
 	"github.com/snissn/gomap/TreeDB/internal/rootpublication"
 	"github.com/snissn/gomap/TreeDB/internal/workstats"
 	"github.com/snissn/gomap/TreeDB/page"
@@ -2901,6 +2902,29 @@ func readColumnPhysicalAssetFromManagerIntoWithIntegrity(rootDir string, ref Col
 	if err != nil {
 		return nil, err
 	}
+	if lease, ok := remotecolumn.Acquire(assetPath); ok {
+		defer func() { _ = lease.Release() }()
+		remoteReader, remoteSize := lease.Reader(), lease.Size()
+		end := ref.Offset + ref.Length
+		if ref.Offset < 0 || end < ref.Offset || end > remoteSize {
+			return nil, io.ErrUnexpectedEOF
+		}
+		if cap(dst) < int(ref.Length) {
+			dst = make([]byte, int(ref.Length))
+		}
+		raw := dst[:int(ref.Length)]
+		n, err := remoteReader.ReadAt(raw, ref.Offset)
+		if err != nil && err != io.EOF {
+			return nil, err
+		}
+		if n != len(raw) {
+			return nil, io.ErrUnexpectedEOF
+		}
+		if err := verifyColumnPhysicalAssetReadChecksum(raw, ref, verifyChecksum); err != nil {
+			return nil, err
+		}
+		return raw, nil
+	}
 	file, err := os.Open(assetPath)
 	if err != nil {
 		return nil, err
@@ -3057,9 +3081,20 @@ type columnPhysicalAssetReadCache struct {
 }
 
 type columnPhysicalAssetSegmentReader struct {
-	file     *os.File
-	mmap     []byte
-	identity columnAssetVerifiedChecksumFileIdentity
+	file        *os.File
+	remoteLease *remotecolumn.Lease
+	mmap        []byte
+	identity    columnAssetVerifiedChecksumFileIdentity
+}
+
+func (r *columnPhysicalAssetSegmentReader) readerAt() io.ReaderAt {
+	if r == nil {
+		return nil
+	}
+	if r.file != nil {
+		return r.file
+	}
+	return r.remoteLease.Reader()
 }
 
 func newColumnPhysicalAssetReadCache(rootDir string, namespace string) (columnPhysicalAssetReadCache, error) {
@@ -3309,7 +3344,7 @@ func (c *columnPhysicalAssetReadCache) read(ref ColumnAssetRef, dst []byte) ([]b
 		}
 		dst = c.scratch
 	}
-	raw, err := readColumnPhysicalAssetFromFileWithChecksum(reader.file, ref, dst, false)
+	raw, err := readColumnPhysicalAssetFromReaderAtWithChecksum(reader.readerAt(), ref, dst, false)
 	if err != nil {
 		return nil, err
 	}
@@ -3430,7 +3465,7 @@ func (c *columnPhysicalAssetReadCache) validateFullRef(ref ColumnAssetRef) (int,
 			return len(raw), nil
 		}
 	}
-	raw, err := readColumnPhysicalAssetFromFileWithChecksum(reader.file, ref, nil, false)
+	raw, err := readColumnPhysicalAssetFromReaderAtWithChecksum(reader.readerAt(), ref, nil, false)
 	if err != nil {
 		return 0, err
 	}
@@ -3493,7 +3528,7 @@ func (c *columnPhysicalAssetReadCache) readRangeHandle(ref ColumnAssetRef, relat
 	if length > int64(maxCollectionInt) {
 		return nil, nil, fmt.Errorf("collections: column physical asset range length=%d overflows int", length)
 	}
-	raw, err := readColumnPhysicalAssetFromFileWithChecksum(reader.file, rangeRef, make([]byte, int(length)), false)
+	raw, err := readColumnPhysicalAssetFromReaderAtWithChecksum(reader.readerAt(), rangeRef, make([]byte, int(length)), false)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -3515,7 +3550,7 @@ func (c *columnPhysicalAssetReadCache) verifyReadChecksum(raw []byte, ref Column
 	var fileIdentity columnAssetVerifiedChecksumFileIdentity
 	if reader != nil {
 		fileIdentity = reader.identity
-		if c.readIntegrity == ColumnAssetReadIntegrityCachedVerify && !c.trustCachedVerifyFileIdentity {
+		if c.readIntegrity == ColumnAssetReadIntegrityCachedVerify && !c.trustCachedVerifyFileIdentity && reader.file != nil {
 			fileIdentity = columnAssetVerifiedChecksumFileIdentityFromFile(reader.file)
 			reader.identity = fileIdentity
 		}
@@ -3711,18 +3746,26 @@ func (c *columnPhysicalAssetReadCache) fileForRef(ref ColumnAssetRef) (*columnPh
 	if c.resourceManager != nil {
 		c.resourceManager.RecordMiss()
 	}
-	file, err := os.Open(filepath.Join(c.segmentDir, columnAssetSegmentFileName(ref.FileID)))
-	if err != nil {
-		return nil, err
-	}
-	c.fileOpens++
-	reader := &columnPhysicalAssetSegmentReader{
-		file:     file,
-		identity: columnAssetVerifiedChecksumFileIdentityFromFile(file),
-	}
-	if c.returnViews && !c.forceReadAtFallback {
-		if mapped, err := mmapColumnPhysicalAssetFile(file); err == nil {
-			reader.mmap = mapped
+	segmentPath := filepath.Join(c.segmentDir, columnAssetSegmentFileName(ref.FileID))
+	var reader *columnPhysicalAssetSegmentReader
+	if lease, ok := remotecolumn.Acquire(segmentPath); ok {
+		reader = &columnPhysicalAssetSegmentReader{
+			remoteLease: lease,
+		}
+	} else {
+		file, err := os.Open(segmentPath)
+		if err != nil {
+			return nil, err
+		}
+		c.fileOpens++
+		reader = &columnPhysicalAssetSegmentReader{
+			file:     file,
+			identity: columnAssetVerifiedChecksumFileIdentityFromFile(file),
+		}
+		if c.returnViews && !c.forceReadAtFallback {
+			if mapped, err := mmapColumnPhysicalAssetFile(file); err == nil {
+				reader.mmap = mapped
+			}
 		}
 	}
 	if c.file == nil && c.files == nil {
@@ -3753,7 +3796,12 @@ func (r *columnPhysicalAssetSegmentReader) close() error {
 		closeErr = r.file.Close()
 		r.file = nil
 	}
-	return errors.Join(unmapErr, closeErr)
+	var leaseErr error
+	if r.remoteLease != nil {
+		leaseErr = r.remoteLease.Release()
+		r.remoteLease = nil
+	}
+	return errors.Join(unmapErr, closeErr, leaseErr)
 }
 
 func (r *columnPhysicalAssetSegmentReader) readView(ref ColumnAssetRef) ([]byte, bool, error) {
@@ -3781,6 +3829,13 @@ func readColumnPhysicalAssetFromFileWithChecksum(file *os.File, ref ColumnAssetR
 	if file == nil {
 		return nil, errors.New("collections: nil column physical asset segment file")
 	}
+	return readColumnPhysicalAssetFromReaderAtWithChecksum(file, ref, dst, verifyChecksum)
+}
+
+func readColumnPhysicalAssetFromReaderAtWithChecksum(reader io.ReaderAt, ref ColumnAssetRef, dst []byte, verifyChecksum bool) ([]byte, error) {
+	if reader == nil {
+		return nil, errors.New("collections: nil column physical asset segment file")
+	}
 	if ref.Length > int64(maxCollectionInt) {
 		return nil, fmt.Errorf("collections: column physical asset length=%d overflows int", ref.Length)
 	}
@@ -3788,7 +3843,7 @@ func readColumnPhysicalAssetFromFileWithChecksum(file *os.File, ref ColumnAssetR
 		dst = make([]byte, int(ref.Length))
 	}
 	raw := dst[:int(ref.Length)]
-	n, err := file.ReadAt(raw, ref.Offset)
+	n, err := reader.ReadAt(raw, ref.Offset)
 	if err != nil && err != io.EOF {
 		return nil, err
 	}

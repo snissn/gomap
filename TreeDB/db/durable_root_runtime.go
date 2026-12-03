@@ -3557,9 +3557,60 @@ func (db *DB) validateGenericDurableDependencyEntryV1(builder *rootpublication.S
 func (db *DB) validateGenericDurableDependencyEntry(builder *rootpublication.StableResourceSetBuilder, entry rootpublication.DependencyManifestEntryV1, physicalOnly bool) error {
 	return db.validateGenericDurableDependencyEntryWithMetadataV1(builder, entry, physicalOnly, nil)
 }
+func isRemoteColumnAssetKindV1(kind rootpublication.ResourceKind) bool {
+	switch kind {
+	case rootpublication.ResourceColumnAsset, rootpublication.ResourceTypedColumnAsset, rootpublication.ResourceVectorGraphPack:
+		return true
+	default:
+		return false
+	}
+}
+
+func validateRemoteColumnDurableDependencyMetadataV1(size int64, entry rootpublication.DependencyManifestEntryV1, physicalOnly bool) error {
+	if entry.Frontier.Bytes == 0 || entry.Frontier.MaxLSN != 0 || len(entry.Frontier.RIDs()) != 0 {
+		return fmt.Errorf("%w: invalid external frontier for %q", rootpublication.ErrUnresolvedResource, entry.DiagnosticPath)
+	}
+	if entry.Frontier.Bytes > math.MaxInt64 {
+		return fmt.Errorf("%w: external frontier exceeds readable range for %q", rootpublication.ErrFrontierBeyondResource, entry.DiagnosticPath)
+	}
+	if size < 0 || uint64(size) < entry.Frontier.Bytes {
+		return fmt.Errorf("%w: remote %s %q size %d < required frontier %d", rootpublication.ErrResourceConflict, entry.Kind, entry.DiagnosticPath, size, entry.Frontier.Bytes)
+	}
+	fileID, err := strconv.ParseUint(entry.ResourceID, 10, 32)
+	if err != nil || fileID == 0 || entry.Generation != fileID || entry.Digest != durableColumnSegmentDigestV1(entry.LogicalLane, uint32(fileID)) {
+		return fmt.Errorf("%w: invalid column resource identity or digest", rootpublication.ErrResourceConflict)
+	}
+	if !physicalOnly && len(entry.LogicalObligations) == 0 {
+		return fmt.Errorf("%w: column resource has no logical obligations", rootpublication.ErrUnresolvedResource)
+	}
+	for _, obligation := range entry.LogicalObligations {
+		if obligation.Class != "column-asset-ref-v1" || obligation.Namespace != entry.LogicalLane || obligation.FileID != fileID ||
+			obligation.Offset < 0 || obligation.Length <= 0 || uint64(obligation.Offset) > entry.Frontier.Bytes ||
+			uint64(obligation.Length) > entry.Frontier.Bytes-uint64(obligation.Offset) ||
+			obligation.Digest != durableColumnLogicalObligationDigestV1(obligation) {
+			return fmt.Errorf("%w: invalid column logical obligation", rootpublication.ErrResourceConflict)
+		}
+	}
+	return nil
+}
+
 func (db *DB) validateGenericDurableDependencyEntryWithMetadataV1(builder *rootpublication.StableResourceSetBuilder, entry rootpublication.DependencyManifestEntryV1, physicalOnly bool, metadata *retainedalloc.Owner) error {
 	if db == nil || builder == nil {
 		return fmt.Errorf("%w: durable dependency validator unavailable", rootpublication.ErrUnresolvedResource)
+	}
+	if db.readOnly && isRemoteColumnAssetKindV1(entry.Kind) {
+		if _, size, ok := db.lookupRemoteColumnAsset(entry.DiagnosticPath); ok {
+			if err := validateRemoteColumnDurableDependencyMetadataV1(size, entry, physicalOnly); err != nil {
+				return err
+			}
+			for _, reachability := range entry.Reachability {
+				policy, ok := rootpublication.StableResourcePolicyFor(reachability)
+				if !ok || !policy.Registerable || policy.Kind != entry.Kind {
+					return fmt.Errorf("%w: invalid reachability %q for kind %q", rootpublication.ErrResourceConflict, reachability, entry.Kind)
+				}
+			}
+			return nil
+		}
 	}
 	path, err := durableDependencyPathForKindV1(db.dir, "", entry.Kind, entry.DiagnosticPath)
 	if err != nil {
