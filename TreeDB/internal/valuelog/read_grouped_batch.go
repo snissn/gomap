@@ -33,7 +33,7 @@ func groupedRecordBatchRun(ptrs []page.ValuePtr, i int) int {
 }
 
 func (f *File) readUnsafeAppendGroupedRecordBatch(ptrs []page.ValuePtr, verifyCRC bool, dst [][]byte) (bool, error) {
-	if f == nil || f.File == nil {
+	if f == nil || f.readerAt() == nil {
 		return true, errors.New("valuelog: nil file")
 	}
 	// A batch scan should decode a grouped record once regardless of checksum
@@ -115,7 +115,7 @@ func (f *File) readAtAppendGroupedRecordBatch(ptrs []page.ValuePtr, verifyCRC bo
 	start := int64(ptr.Offset - valueLogRecordCRCPrefixBytes)
 	header := getHeaderScratch()
 	defer putHeaderScratch(header)
-	if _, err := f.File.ReadAt(header[:], start); err != nil {
+	if _, err := f.readAt(header[:], start); err != nil {
 		return err
 	}
 	if header[4] != Version || header[5]&recordFlagGrouped == 0 {
@@ -134,7 +134,7 @@ func (f *File) readAtAppendGroupedRecordBatch(ptrs []page.ValuePtr, verifyCRC bo
 	}
 	payloadScratch := getDecodeScratch(int(valueLen))
 	payload := payloadScratch[:int(valueLen)]
-	if _, err := f.File.ReadAt(payload, start+HeaderSize); err != nil {
+	if _, err := f.readAt(payload, start+HeaderSize); err != nil {
 		putDecodeScratch(payloadScratch)
 		return err
 	}

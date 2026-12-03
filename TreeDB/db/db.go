@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"github.com/snissn/gomap/TreeDB/internal/mvccadmission"
 	"github.com/snissn/gomap/TreeDB/internal/transactionowner"
+	"io"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -1105,6 +1106,30 @@ type ValueLogDomainThreshold struct {
 	InlineThreshold int
 }
 
+// RemoteValueLogSegment describes an immutable read-only value-log or leaf-log
+// segment backed by an io.ReaderAt (for example, a block-cached HTTP Range or
+// S3 reader) instead of a local file on disk.
+type RemoteValueLogSegment struct {
+	// FileID is the canonical TreeDB value-log or leaf-log FileID. When 0, it is
+	// derived from Path via ParseValueLogSegmentFileID.
+	FileID uint32
+	// Path is the logical path relative to the DB directory (for example,
+	// "leaf_vlog/value-l255-000004.log" or "value_vlog/value-l0-000001.log").
+	Path string
+	// Size is the exact immutable byte length of the remote segment.
+	Size int64
+	// Reader serves random-access byte reads for this segment.
+	Reader io.ReaderAt
+	// Closer, when non-nil, is closed when the DB closes.
+	Closer io.Closer
+}
+
+// ParseValueLogSegmentFileID parses a value-log or leaf-log segment filename
+// (or path ending in "value-l<lane>-<seq>.log") into its canonical FileID.
+func ParseValueLogSegmentFileID(pathOrName string) (uint32, bool) {
+	return valuelog.ParseSegmentFileID(pathOrName)
+}
+
 // ValueLogOptions configures value-log pointer behavior and optional compression/dict tuning.
 type ValueLogOptions struct {
 	// Compression selects value-log compression behavior.
@@ -1163,6 +1188,10 @@ type ValueLogOptions struct {
 
 	// ReadIntegrity configures checksum verification on value-log reads.
 	ReadIntegrity IntegrityMode
+	// RemoteSegments registers immutable read-only value-log and leaf-log
+	// segments backed by io.ReaderAt (e.g. HTTP Range / S3) instead of local
+	// files on disk. Supported only when Options.ReadOnly is true.
+	RemoteSegments []RemoteValueLogSegment
 	// CurrentWritableMmap enables mmap-backed reads for current writable
 	// value-log segments. This reduces random-read ReadAt syscall pressure at
 	// the cost of a larger mapped virtual-address window.
@@ -2731,6 +2760,9 @@ func validateOptions(opts Options) error {
 		// Read-only opens never mutate on-disk state, so "unsafe" write options do
 		// not apply.
 		return nil
+	}
+	if len(opts.ValueLog.RemoteSegments) > 0 {
+		return errors.New("treedb: ValueLog.RemoteSegments is only supported in ReadOnly mode")
 	}
 	switch opts.Durability {
 	case DurabilityDurable, DurabilityWALOnRelaxed, DurabilityWALOffRelaxed:

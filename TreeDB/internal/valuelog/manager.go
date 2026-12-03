@@ -50,6 +50,7 @@ type File struct {
 	ID                 uint32
 	Path               string
 	File               *os.File
+	remote             *remoteSegmentSource
 	manager            *Manager
 	RefCount           atomic.Int64
 	IsZombie           atomic.Bool
@@ -738,6 +739,9 @@ func (f *File) Close() error {
 	if f.File != nil {
 		err = errors.Join(err, f.File.Close())
 	}
+	if f.remote != nil && f.remote.closer != nil {
+		err = errors.Join(err, f.remote.closer.Close())
+	}
 	if err != nil {
 		f.closeReceipt.file, f.closeReceipt.cause = f, err
 		f.closeErr = &f.closeReceipt
@@ -749,7 +753,7 @@ func (f *File) Close() error {
 }
 
 func (f *File) Read(ptr page.ValuePtr, verifyCRC bool) ([]byte, error) {
-	if f == nil || f.File == nil {
+	if f == nil || f.readerAt() == nil {
 		return nil, errors.New("valuelog: nil file")
 	}
 	if err := f.ensureCurrentWritableReadableFor(ptr); err != nil {
@@ -787,7 +791,7 @@ func (f *File) Read(ptr page.ValuePtr, verifyCRC bool) ([]byte, error) {
 }
 
 func (f *File) ReadUnsafe(ptr page.ValuePtr, verifyCRC bool) ([]byte, error) {
-	if f == nil || f.File == nil {
+	if f == nil || f.readerAt() == nil {
 		return nil, errors.New("valuelog: nil file")
 	}
 	if err := f.ensureCurrentWritableReadableFor(ptr); err != nil {
@@ -848,7 +852,7 @@ func (f *File) ReadUnsafe(ptr page.ValuePtr, verifyCRC bool) ([]byte, error) {
 // when dst has enough capacity for the decoded value. Callers must keep dst
 // alive and avoid reusing it while they use the returned slice when usedDst is true.
 func (f *File) ReadUnsafeTo(ptr page.ValuePtr, verifyCRC bool, dst []byte) ([]byte, bool, error) {
-	if f == nil || f.File == nil {
+	if f == nil || f.readerAt() == nil {
 		return nil, false, errors.New("valuelog: nil file")
 	}
 	if err := f.ensureCurrentWritableReadableFor(ptr); err != nil {
@@ -954,7 +958,7 @@ func (f *File) readGroupedCompressedFromFileTo(ptr page.ValuePtr, dst []byte) ([
 }
 
 func (f *File) readGroupedCompressedFromFileToVerify(ptr page.ValuePtr, verifyCRC bool, dst []byte) (res []byte, usedDst bool, retErr error, ok bool) {
-	if f == nil || f.File == nil {
+	if f == nil || f.readerAt() == nil {
 		return nil, false, errors.New("valuelog: nil file"), true
 	}
 	if ptr.Offset < 4 || !page.ValuePtrIsGrouped(ptr) {
@@ -975,7 +979,7 @@ func (f *File) readGroupedCompressedFromFileToVerify(ptr page.ValuePtr, verifyCR
 			f.mmapReadFallbackReadAt.Add(1)
 		}
 	}()
-	if _, err := f.File.ReadAt(header[:], start); err != nil {
+	if _, err := f.readAt(header[:], start); err != nil {
 		return nil, false, err, true
 	}
 	if header[4] != Version {
@@ -1000,7 +1004,7 @@ func (f *File) readGroupedCompressedFromFileToVerify(ptr page.ValuePtr, verifyCR
 		payloadScratch := getDecodeScratch(int(valueLen))
 		verifiedPayload = payloadScratch[:valueLen]
 		defer putDecodeScratch(payloadScratch)
-		if _, err := f.File.ReadAt(verifiedPayload, start+HeaderSize); err != nil {
+		if _, err := f.readAt(verifiedPayload, start+HeaderSize); err != nil {
 			return nil, false, err, true
 		}
 		f.noteRecordCRCCheckAt(uint64(start))
@@ -1014,7 +1018,7 @@ func (f *File) readGroupedCompressedFromFileToVerify(ptr page.ValuePtr, verifyCR
 	if verifyCRC {
 		copy(frameHeader[:], verifiedPayload[:FrameHeaderSize])
 	} else {
-		if _, err := f.File.ReadAt(frameHeader[:], frameOff); err != nil {
+		if _, err := f.readAt(frameHeader[:], frameOff); err != nil {
 			return nil, false, err, true
 		}
 	}
@@ -1046,7 +1050,7 @@ func (f *File) readGroupedCompressedFromFileToVerify(ptr page.ValuePtr, verifyCR
 	if verifyCRC {
 		copy(prefix[:prefixLen], verifiedPayload[:prefixLen])
 	} else {
-		if _, err := f.File.ReadAt(prefix[:prefixLen], frameOff); err != nil {
+		if _, err := f.readAt(prefix[:prefixLen], frameOff); err != nil {
 			return nil, false, err, true
 		}
 	}
@@ -1102,7 +1106,7 @@ func (f *File) readGroupedCompressedFromFileToVerify(ptr page.ValuePtr, verifyCR
 	} else {
 		payloadScratch = getDecodeScratch(framePayloadLen)
 		framePayload = payloadScratch[:framePayloadLen]
-		if _, err := f.File.ReadAt(framePayload, frameOff+int64(prefixLen)); err != nil {
+		if _, err := f.readAt(framePayload, frameOff+int64(prefixLen)); err != nil {
 			putDecodeScratch(payloadScratch)
 			return nil, false, err, true
 		}
@@ -1175,7 +1179,7 @@ func (f *File) readGroupedCompressedFromFileToVerify(ptr page.ValuePtr, verifyCR
 }
 
 func (f *File) ReadAppend(ptr page.ValuePtr, verifyCRC bool, dst []byte) ([]byte, error) {
-	if f == nil || f.File == nil {
+	if f == nil || f.readerAt() == nil {
 		return nil, errors.New("valuelog: nil file")
 	}
 	if err := f.ensureCurrentWritableReadableFor(ptr); err != nil {
@@ -1228,7 +1232,7 @@ func (f *File) ReadAppend(ptr page.ValuePtr, verifyCRC bool, dst []byte) ([]byte
 
 		// Read header to discover the frame length/flags.
 		var header [HeaderSize]byte
-		if _, err := f.File.ReadAt(header[:], start); err != nil {
+		if _, err := f.readAt(header[:], start); err != nil {
 			return nil, err
 		}
 		if header[4] != Version {
@@ -1270,7 +1274,7 @@ func (f *File) ReadAppend(ptr page.ValuePtr, verifyCRC bool, dst []byte) ([]byte
 
 		// Cache miss: read frame header to get k/flags, then read full prefix.
 		var frameHeader [FrameHeaderSize]byte
-		if _, err := f.File.ReadAt(frameHeader[:], frameOff); err != nil {
+		if _, err := f.readAt(frameHeader[:], frameOff); err != nil {
 			return nil, err
 		}
 		if frameHeader[0] != FrameVersion {
@@ -1309,7 +1313,7 @@ func (f *File) ReadAppend(ptr page.ValuePtr, verifyCRC bool, dst []byte) ([]byte
 
 		const maxPrefixLen = FrameHeaderSize + (MaxFrameK * 8) + ((MaxFrameK + 1) * 4)
 		var prefix [maxPrefixLen]byte
-		if _, err := f.File.ReadAt(prefix[:prefixLen], frameOff); err != nil {
+		if _, err := f.readAt(prefix[:prefixLen], frameOff); err != nil {
 			return nil, err
 		}
 		if subIndex < 0 || subIndex >= k {
@@ -1363,18 +1367,18 @@ func (f *File) readAtWithDict(ptr page.ValuePtr, verifyCRC bool) ([]byte, error)
 	if verifyCRC {
 		f.noteRecordCRCCheckAt(ptr.Offset)
 	}
-	return ReadAtWithDict(f.File, ptr, verifyCRC, f.dictLookup, f.templateLookup, f.templateDefCache, f.templateDecodeOpts)
+	return ReadAtWithDict(f.readerAt(), ptr, verifyCRC, f.dictLookup, f.templateLookup, f.templateDefCache, f.templateDecodeOpts)
 }
 
 func (f *File) readAtWithDictTo(ptr page.ValuePtr, verifyCRC bool, dst []byte) ([]byte, bool, error) {
 	if verifyCRC {
 		f.noteRecordCRCCheckAt(ptr.Offset)
 	}
-	return readAtWithDictToScratch(f.File, ptr, verifyCRC, f.dictLookup, f.templateLookup, f.templateDefCache, f.templateDecodeOpts, dst, f.takeDecodeScratch, f.releaseDecodeScratch)
+	return readAtWithDictToScratch(f.readerAt(), ptr, verifyCRC, f.dictLookup, f.templateLookup, f.templateDefCache, f.templateDecodeOpts, dst, f.takeDecodeScratch, f.releaseDecodeScratch)
 }
 
 func (f *File) appendDecodedRecordTo(ptr page.ValuePtr, verifyCRC bool, dst []byte) ([]byte, error) {
-	if f == nil || f.File == nil {
+	if f == nil || f.readerAt() == nil {
 		return nil, errors.New("valuelog: nil file")
 	}
 	oldLen := len(dst)
@@ -1409,13 +1413,13 @@ func (f *File) ReadUnsafeAppend(ptr page.ValuePtr, verifyCRC bool, dst []byte) (
 // ReadRIDUnverified reads only the record id metadata for a same-process
 // command-WAL reference. It intentionally skips payload verification.
 func (f *File) ReadRIDUnverified(ptr page.ValuePtr) (uint64, error) {
-	if f == nil || f.File == nil {
+	if f == nil || f.readerAt() == nil {
 		return 0, errors.New("valuelog: nil file")
 	}
 	if err := f.ensureCurrentWritableReadableFor(ptr); err != nil {
 		return 0, err
 	}
-	return ReadRIDAtUnverified(f.File, f.ID, ptr)
+	return ReadRIDAtUnverified(f.readerAt(), f.ID, ptr)
 }
 
 func (f *File) appendPayloadFromFile(dst []byte, off int64, payloadLen int) ([]byte, error) {
@@ -1423,7 +1427,7 @@ func (f *File) appendPayloadFromFile(dst []byte, off int64, payloadLen int) ([]b
 	noteGrowReadAppendPayload(payloadLen)
 	dst = grow(dst, payloadLen)
 	payload := dst[oldLen : oldLen+payloadLen]
-	if _, err := f.File.ReadAt(payload, off); err != nil {
+	if _, err := f.readAt(payload, off); err != nil {
 		return nil, err
 	}
 	if f.templateLookup == nil || !templ.IsEncodedPayload(payload) {
@@ -1684,7 +1688,7 @@ func (f *File) PreparedRecordDictionaryID(ptr page.ValuePtr) (uint64, error) {
 }
 
 func (f *File) preparedRecordDictionaryID(ptr page.ValuePtr) (uint64, error) {
-	if f == nil || f.File == nil || ptr.Offset < valueLogRecordCRCPrefixBytes {
+	if f == nil || f.readerAt() == nil || ptr.Offset < valueLogRecordCRCPrefixBytes {
 		return 0, ErrCorrupt
 	}
 	if err := f.ensureCurrentWritableReadableFor(ptr); err != nil {
@@ -1692,7 +1696,7 @@ func (f *File) preparedRecordDictionaryID(ptr page.ValuePtr) (uint64, error) {
 	}
 	start := int64(ptr.Offset - valueLogRecordCRCPrefixBytes)
 	var header [HeaderSize]byte
-	if _, err := f.File.ReadAt(header[:], start); err != nil {
+	if _, err := f.readAt(header[:], start); err != nil {
 		return 0, err
 	}
 	if header[4] != Version {
@@ -1715,7 +1719,7 @@ func (f *File) preparedRecordDictionaryID(ptr page.ValuePtr) (uint64, error) {
 		return 0, ErrCorrupt
 	}
 	var frame [FrameHeaderSize]byte
-	if _, err := f.File.ReadAt(frame[:], start+HeaderSize); err != nil {
+	if _, err := f.readAt(frame[:], start+HeaderSize); err != nil {
 		return 0, err
 	}
 	if frame[0] != FrameVersion || frame[2] == 0 || frame[2] > MaxFrameK {
@@ -2214,7 +2218,7 @@ func (m *Manager) HasLiveSegment(id uint32) bool {
 	}
 	m.mu.RLock()
 	f := m.files[id]
-	live := !m.closing && f != nil && !f.IsZombie.Load() && !f.closed.Load() && f.File != nil
+	live := !m.closing && f != nil && !f.IsZombie.Load() && !f.closed.Load() && f.readerAt() != nil
 	m.mu.RUnlock()
 	return live
 }

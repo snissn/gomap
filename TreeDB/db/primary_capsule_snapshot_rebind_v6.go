@@ -150,7 +150,7 @@ func rebindPrimarySnapshotManifestV1(ctx context.Context, dir, sideRoot string, 
 			namespace = *entry.Namespace
 			entry.Namespace = &namespace
 		}
-		e := rebindSnapshotManifestEntryV1(dir, sideRoot, &entry)
+		e := rebindSnapshotManifestEntryV1(dir, sideRoot, &entry, nil)
 		var parent rootpublication.StableIdentity
 		if entry.Namespace != nil {
 			parent = entry.Namespace.ParentIdentity

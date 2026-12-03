@@ -19,16 +19,20 @@ import (
 // validates BOTH slots' directories. It never grants writable access to live
 // tree pages. Fixed-width identity replacement preserves leaf packing, keys,
 // revisions, roots and allocator high-water, including shared slot subtrees.
-func rebindSnapshotDependencyDirectoryWithContextV2(ctx context.Context, dir, sideRoot string, p *pager.Pager, record rootpublication.DurableRootRecordV1) error {
+func rebindSnapshotDependencyDirectoryWithContextV2(ctx context.Context, dir, sideRoot string, p *pager.Pager, record rootpublication.DurableRootRecordV1, remotePaths map[string]struct{}) error {
 	tr := tree.NewWithPageLimit(p, nil, record.Directory.RootPageID, record.TotalPages)
-	return rebindSnapshotDependencyTree(ctx, dir, sideRoot, p, tr, record.Directory.PhysicalCount, func(id uint64) bool { return id >= 2 && id < record.TotalPages })
+	return rebindSnapshotDependencyTreeWithRemote(ctx, dir, sideRoot, p, tr, record.Directory.PhysicalCount, func(id uint64) bool { return id >= 2 && id < record.TotalPages }, nil, remotePaths)
 }
 
 func rebindSnapshotDependencyTree(ctx context.Context, dir, sideRoot string, p *pager.Pager, tr *tree.Tree, count uint64, inExtent func(uint64) bool) error {
-	return rebindSnapshotDependencyTreeWithMetadata(ctx, dir, sideRoot, p, tr, count, inExtent, nil)
+	return rebindSnapshotDependencyTreeWithRemote(ctx, dir, sideRoot, p, tr, count, inExtent, nil, nil)
 }
 
 func rebindSnapshotDependencyTreeWithMetadata(ctx context.Context, dir, sideRoot string, p *pager.Pager, tr *tree.Tree, count uint64, inExtent func(uint64) bool, metadata *retainedalloc.Owner) error {
+	return rebindSnapshotDependencyTreeWithRemote(ctx, dir, sideRoot, p, tr, count, inExtent, metadata, nil)
+}
+
+func rebindSnapshotDependencyTreeWithRemote(ctx context.Context, dir, sideRoot string, p *pager.Pager, tr *tree.Tree, count uint64, inExtent func(uint64) bool, metadata *retainedalloc.Owner, remotePaths map[string]struct{}) error {
 	var it iterator.UnsafeIterator
 	var scratch *primaryDependencyRebindPageV2
 	if metadata != nil {
@@ -70,7 +74,7 @@ func rebindSnapshotDependencyTreeWithMetadata(ctx context.Context, dir, sideRoot
 					namespace = *entry.Namespace
 					entry.Namespace = &namespace
 				}
-				err := rebindSnapshotManifestEntryV1(dir, sideRoot, &entry)
+				err := rebindSnapshotManifestEntryV1(dir, sideRoot, &entry, remotePaths)
 				var parent rootpublication.StableIdentity
 				if entry.Namespace != nil {
 					parent = entry.Namespace.ParentIdentity
@@ -88,7 +92,7 @@ func rebindSnapshotDependencyTreeWithMetadata(ctx context.Context, dir, sideRoot
 			if err != nil {
 				return err
 			}
-			if err = rebindSnapshotManifestEntryV1(dir, sideRoot, &entry); err != nil {
+			if err = rebindSnapshotManifestEntryV1(dir, sideRoot, &entry, remotePaths); err != nil {
 				return err
 			}
 			if !bytes.Equal(key, rootpublication.DependencyPhysicalKeyV2(entry)) {

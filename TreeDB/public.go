@@ -33,6 +33,16 @@ import (
 // Options configures TreeDB. It is re-exported from TreeDB/db for convenience.
 type Options = db.Options
 
+// RemoteValueLogSegment registers a read-only remote value-log or leaf-log
+// segment backed by an io.ReaderAt.
+type RemoteValueLogSegment = db.RemoteValueLogSegment
+
+// ParseValueLogSegmentFileID parses a value-log or leaf-log filename or path
+// ending in "value-l<lane>-<seq>.log" into its canonical FileID.
+func ParseValueLogSegmentFileID(pathOrName string) (uint32, bool) {
+	return db.ParseValueLogSegmentFileID(pathOrName)
+}
+
 type COWMemtableLimits = db.COWMemtableLimits
 
 // MemtableWorkload describes the Open-time automatic memtable selection policy

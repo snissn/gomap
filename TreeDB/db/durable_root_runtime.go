@@ -3234,6 +3234,9 @@ func (db *DB) registerDurableManifestValueLogSegmentsV1(entries []rootpublicatio
 		if err != nil || diagnosticPath != entry.DiagnosticPath {
 			return fmt.Errorf("%w: %s file %d path %q differs from canonical namespace %q", rootpublication.ErrResourceConflict, entry.Kind, fileID, entry.DiagnosticPath, diagnosticPath)
 		}
+		if db.readOnly && db.valueLogManager.HasRemoteSegment(fileID) {
+			continue
+		}
 		if err := db.valueLogManager.RegisterSegment(path, fileID); err != nil {
 			return fmt.Errorf("register manifest %s file %d: %w", entry.Kind, fileID, err)
 		}
@@ -3328,6 +3331,16 @@ func (db *DB) validateDurableDependencyEntriesWithMetadataV1(entries []rootpubli
 			return nil, fmt.Errorf("%w: file %d namespace does not match durable kind %q", rootpublication.ErrResourceConflict, fileID, entry.Kind)
 		}
 		file := set.Files[fileID]
+		if db.readOnly && file != nil && file.IsRemote() && !file.IsZombie.Load() {
+			diagnosticPath, err := durableDiagnosticPathV1(db.dir, file.Path)
+			if err != nil || diagnosticPath != entry.DiagnosticPath {
+				return nil, fmt.Errorf("%w: %s file %d path differs from manifest", rootpublication.ErrResourceConflict, entry.Kind, fileID)
+			}
+			if uint64(file.RemoteSize()) < entry.Frontier.Bytes {
+				return nil, fmt.Errorf("%w: remote %s file %d size %d < required frontier %d", rootpublication.ErrResourceConflict, entry.Kind, fileID, file.RemoteSize(), entry.Frontier.Bytes)
+			}
+			continue
+		}
 		if file == nil || file.File == nil || file.IsZombie.Load() {
 			return nil, fmt.Errorf("%w: %s file %d is missing", rootpublication.ErrUnresolvedResource, entry.Kind, fileID)
 		}

@@ -2,6 +2,7 @@ package db
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 
@@ -119,6 +120,9 @@ func openReadOnly(opts Options) (result *DB, retErr error) {
 	}
 	vm.SetDictLookup(dictLookup)
 	vm.SetTemplateLookup(opts.ValueLog.TemplateLookup, opts.ValueLog.TemplateDecodeOptions)
+	if err := registerRemoteValueLogSegments(vm, opts.Dir, opts.ValueLog.RemoteSegments); err != nil {
+		return nil, err
+	}
 
 	alloc := freelist.New(p, 0)
 	alloc.SetPreferAppend(opts.PreferAppendAlloc)
@@ -245,6 +249,45 @@ func openReadOnly(opts Options) (result *DB, retErr error) {
 	return db, nil
 }
 
+func registerRemoteValueLogSegments(vm *valuelog.Manager, dbDir string, segs []RemoteValueLogSegment) error {
+	for _, seg := range segs {
+		fileID := seg.FileID
+		if fileID == 0 {
+			parsed, ok := valuelog.ParseSegmentFileID(seg.Path)
+			if !ok {
+				return fmt.Errorf("treedb: invalid remote value-log segment path %q", seg.Path)
+			}
+			fileID = parsed
+		}
+		if seg.Reader == nil {
+			return fmt.Errorf("treedb: remote value-log segment %d (%q) has nil Reader", fileID, seg.Path)
+		}
+		if seg.Size < 0 {
+			return fmt.Errorf("treedb: remote value-log segment %d (%q) has negative size %d", fileID, seg.Path, seg.Size)
+		}
+		lane, _ := valuelog.DecodeFileID(fileID)
+		baseDir := ValueLogDirPath(dbDir)
+		if lane == valuelog.ReservedLeafLogLaneID {
+			baseDir = LeafLogDirPath(dbDir)
+		}
+		canonicalPath := valuelog.SegmentPath(baseDir, fileID)
+		if seg.Path != "" {
+			cleanRel := filepath.ToSlash(filepath.Clean(seg.Path))
+			expectedRel, err := durableDiagnosticPathV1(dbDir, canonicalPath)
+			if err != nil {
+				return err
+			}
+			if cleanRel != expectedRel && filepath.Base(cleanRel) != filepath.Base(canonicalPath) {
+				return fmt.Errorf("treedb: remote value-log segment %d path %q does not match canonical %q", fileID, seg.Path, expectedRel)
+			}
+		}
+		if err := vm.RegisterRemoteReadOnlySegment(fileID, canonicalPath, seg.Size, seg.Reader, seg.Closer); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func openReadOnlyNoLock(opts Options) (*DB, error) {
 	return openReadOnlyNoLockWithRegistryV6(opts, nil, nil)
 }
@@ -334,6 +377,9 @@ func openReadOnlyNoLockWithRegistryV6(opts Options, valueLogIdentityPins *rootpu
 	}
 	vm.SetDictLookup(dictLookup)
 	vm.SetTemplateLookup(opts.ValueLog.TemplateLookup, opts.ValueLog.TemplateDecodeOptions)
+	if err := registerRemoteValueLogSegments(vm, opts.Dir, opts.ValueLog.RemoteSegments); err != nil {
+		return nil, err
+	}
 
 	alloc := freelist.New(p, 0)
 	alloc.SetPreferAppend(opts.PreferAppendAlloc)

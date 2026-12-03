@@ -840,8 +840,32 @@ func (r *Reader) ReadNextMeta() (uint64, page.ValuePtr, error) {
 //
 // It MUST NOT be used on pointers loaded from durable index pages or any other
 // untrusted source; use Reader for integrity-checked reads from durable pointers.
-func ReadRIDAtUnverified(f *os.File, fileID uint32, ptr page.ValuePtr) (uint64, error) {
-	if f == nil || fileID == 0 || ptr.FileID != fileID || ptr.Offset < 4 {
+func isNilReaderAt(r io.ReaderAt) bool {
+	if r == nil {
+		return true
+	}
+	if f, ok := r.(*os.File); ok {
+		return f == nil
+	}
+	if s, ok := r.(*remoteSegmentSource); ok {
+		return s == nil || s.reader == nil
+	}
+	return false
+}
+
+func readerAtName(r io.ReaderAt) string {
+	if isNilReaderAt(r) {
+		return ""
+	}
+	type namer interface{ Name() string }
+	if n, ok := r.(namer); ok {
+		return n.Name()
+	}
+	return ""
+}
+
+func ReadRIDAtUnverified(f io.ReaderAt, fileID uint32, ptr page.ValuePtr) (uint64, error) {
+	if isNilReaderAt(f) || fileID == 0 || ptr.FileID != fileID || ptr.Offset < 4 {
 		return 0, ErrCorrupt
 	}
 	// ValuePtr.Offset is stored immediately after the CRC prefix, so the first
@@ -1050,12 +1074,12 @@ func ReadAt(f *os.File, ptr page.ValuePtr, verifyCRC bool) ([]byte, error) {
 //
 // Callers must treat the returned bytes as immutable. When usedDst is true,
 // the returned slice aliases dst.
-func ReadAtTo(f *os.File, ptr page.ValuePtr, verifyCRC bool, dst []byte) ([]byte, bool, error) {
+func ReadAtTo(f io.ReaderAt, ptr page.ValuePtr, verifyCRC bool, dst []byte) ([]byte, bool, error) {
 	return ReadAtWithDictTo(f, ptr, verifyCRC, nil, nil, nil, templ.DecodeOptions{}, dst)
 }
 
-func ReadAtWithDict(f *os.File, ptr page.ValuePtr, verifyCRC bool, dictLookup DictLookup, templateLookup TemplateLookup, templateCache *templateDefCache, templateOpts templ.DecodeOptions) ([]byte, error) {
-	if f == nil {
+func ReadAtWithDict(f io.ReaderAt, ptr page.ValuePtr, verifyCRC bool, dictLookup DictLookup, templateLookup TemplateLookup, templateCache *templateDefCache, templateOpts templ.DecodeOptions) ([]byte, error) {
+	if isNilReaderAt(f) {
 		return nil, errors.New("valuelog: nil file")
 	}
 	if ptr.Offset < 4 {
@@ -1173,13 +1197,13 @@ func ReadAtWithDict(f *os.File, ptr page.ValuePtr, verifyCRC bool, dictLookup Di
 				if err != nil {
 					return nil, err
 				}
-				decoded, _, _, err = maybeDecodeLeafLogPayloadTo(ptr.FileID, f.Name(), decoded, nil)
+				decoded, _, _, err = maybeDecodeLeafLogPayloadTo(ptr.FileID, readerAtName(f), decoded, nil)
 				if err != nil {
 					return nil, err
 				}
 				return decoded, nil
 			}
-			val, _, _, err := maybeDecodeLeafLogPayloadTo(ptr.FileID, f.Name(), val, nil)
+			val, _, _, err := maybeDecodeLeafLogPayloadTo(ptr.FileID, readerAtName(f), val, nil)
 			if err != nil {
 				return nil, err
 			}
@@ -1201,7 +1225,7 @@ func ReadAtWithDict(f *os.File, ptr page.ValuePtr, verifyCRC bool, dictLookup Di
 	if err != nil {
 		return nil, err
 	}
-	val, _, _, err = maybeDecodeLeafLogPayloadTo(ptr.FileID, f.Name(), val, nil)
+	val, _, _, err = maybeDecodeLeafLogPayloadTo(ptr.FileID, readerAtName(f), val, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -1212,12 +1236,12 @@ func ReadAtWithDict(f *os.File, ptr page.ValuePtr, verifyCRC bool, dictLookup Di
 //
 // The returned slice may alias dst when usedDst is true. The returned bytes are
 // immutable from the caller perspective.
-func ReadAtWithDictTo(f *os.File, ptr page.ValuePtr, verifyCRC bool, dictLookup DictLookup, templateLookup TemplateLookup, templateCache *templateDefCache, templateOpts templ.DecodeOptions, dst []byte) ([]byte, bool, error) {
+func ReadAtWithDictTo(f io.ReaderAt, ptr page.ValuePtr, verifyCRC bool, dictLookup DictLookup, templateLookup TemplateLookup, templateCache *templateDefCache, templateOpts templ.DecodeOptions, dst []byte) ([]byte, bool, error) {
 	return readAtWithDictToScratch(f, ptr, verifyCRC, dictLookup, templateLookup, templateCache, templateOpts, dst, getDecodeScratch, putDecodeScratch)
 }
 
-func readAtWithDictToScratch(f *os.File, ptr page.ValuePtr, verifyCRC bool, dictLookup DictLookup, templateLookup TemplateLookup, templateCache *templateDefCache, templateOpts templ.DecodeOptions, dst []byte, getScratch func(int) []byte, putScratch func([]byte)) ([]byte, bool, error) {
-	if f == nil {
+func readAtWithDictToScratch(f io.ReaderAt, ptr page.ValuePtr, verifyCRC bool, dictLookup DictLookup, templateLookup TemplateLookup, templateCache *templateDefCache, templateOpts templ.DecodeOptions, dst []byte, getScratch func(int) []byte, putScratch func([]byte)) ([]byte, bool, error) {
+	if isNilReaderAt(f) {
 		return nil, false, errors.New("valuelog: nil file")
 	}
 	if getScratch == nil {
@@ -1350,13 +1374,13 @@ func readAtWithDictToScratch(f *os.File, ptr page.ValuePtr, verifyCRC bool, dict
 				if err != nil {
 					return nil, false, err
 				}
-				decoded, _, _, err = maybeDecodeLeafLogPayloadTo(ptr.FileID, f.Name(), decoded, nil)
+				decoded, _, _, err = maybeDecodeLeafLogPayloadTo(ptr.FileID, readerAtName(f), decoded, nil)
 				if err != nil {
 					return nil, false, err
 				}
 				return decoded, false, nil
 			}
-			val, compactUsedDst, compactDecoded, err := maybeDecodeLeafLogPayloadTo(ptr.FileID, f.Name(), val, dst)
+			val, compactUsedDst, compactDecoded, err := maybeDecodeLeafLogPayloadTo(ptr.FileID, readerAtName(f), val, dst)
 			if err != nil {
 				return nil, false, err
 			}
@@ -1394,13 +1418,13 @@ func readAtWithDictToScratch(f *os.File, ptr page.ValuePtr, verifyCRC bool, dict
 			if err != nil {
 				return nil, false, err
 			}
-			decoded, _, _, err = maybeDecodeLeafLogPayloadTo(ptr.FileID, f.Name(), decoded, nil)
+			decoded, _, _, err = maybeDecodeLeafLogPayloadTo(ptr.FileID, readerAtName(f), decoded, nil)
 			if err != nil {
 				return nil, false, err
 			}
 			return decoded, false, nil
 		}
-		payload, compactUsedDst, compactDecoded, err := maybeDecodeLeafLogPayloadTo(ptr.FileID, f.Name(), payload, dst)
+		payload, compactUsedDst, compactDecoded, err := maybeDecodeLeafLogPayloadTo(ptr.FileID, readerAtName(f), payload, dst)
 		if err != nil {
 			return nil, false, err
 		}
@@ -1428,7 +1452,7 @@ func readAtWithDictToScratch(f *os.File, ptr page.ValuePtr, verifyCRC bool, dict
 		putScratch(payloadScratch)
 		return nil, false, err
 	}
-	val, compactUsedDst, compactDecoded, err := maybeDecodeLeafLogPayloadTo(ptr.FileID, f.Name(), val, dst)
+	val, compactUsedDst, compactDecoded, err := maybeDecodeLeafLogPayloadTo(ptr.FileID, readerAtName(f), val, dst)
 	if err != nil {
 		putScratch(payloadScratch)
 		return nil, false, err
