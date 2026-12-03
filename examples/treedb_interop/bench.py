@@ -10,38 +10,59 @@ import tempfile
 import time
 from pathlib import Path
 
-P = Path(__file__).resolve().parent
-os.chdir(P)
+DIR = Path(__file__).resolve().parent
+os.chdir(DIR)
 
-OP_NAMES = {0: "warm_get", 1: "sync_update", 2: "noop_io"}
+OP_NAMES = {0: "warm_get", 1: "sync_update", 2: "noop_control"}
 
 
 def parse_args():
-    ap = argparse.ArgumentParser(description="Benchmark Go, Rust FFI, and Wasm TreeDB interop + no-op controls.")
-    ap.add_argument("root", nargs="?", default=".", help="Directory on the target filesystem for temporary DBs")
+    ap = argparse.ArgumentParser(
+        description="Benchmark Go, Rust FFI, and Wasm TreeDB interop + no-op controls."
+    )
+    ap.add_argument(
+        "root",
+        nargs="?",
+        default=".",
+        help="Directory on the target filesystem for temporary DBs",
+    )
     ap.add_argument("--smoke", action="store_true", help="Single short repetition")
-    ap.add_argument("--reps", type=int, default=None, help="Override repetition count (default 6, or 1 with --smoke)")
-    ap.add_argument("--warmup-writes", action="store_true", help="Warm up WAL/memtable before timing sync_update")
-    ap.add_argument("--csv", default="results.csv", help="Output CSV filename (default results.csv)")
+    ap.add_argument(
+        "--reps",
+        type=int,
+        default=None,
+        help="Override repetition count (default 6, or 1 with --smoke)",
+    )
+    ap.add_argument(
+        "--warmup-writes",
+        action="store_true",
+        help="Warm up WAL/memtable before timing sync_update",
+    )
+    ap.add_argument(
+        "--csv",
+        default="results.csv",
+        help="Output CSV filename (default results.csv)",
+    )
     return ap.parse_args()
 
 
-def cmd(args, env=None):
+def run_cmd(args, env=None):
     start = time.monotonic_ns()
-    r = subprocess.run(
+    proc = subprocess.run(
         [str(x) for x in args],
         check=True,
         capture_output=True,
         text=True,
         env=dict(os.environ, GOMAXPROCS="4", **(env or {})),
     )
-    return r.stdout.strip(), time.monotonic_ns() - start
+    return proc.stdout.strip(), time.monotonic_ns() - start
 
 
-def csum(n):
-    return sum(((i * 17 + (i >> 8)) & 255) + ((i * 17 + 127 * 13 + (i >> 8)) & 255) for i in range(16384)) * (
-        n // 16384
-    )
+def expected_read_checksum(total_keys):
+    return sum(
+        ((i * 17 + (i >> 8)) & 255) + ((i * 17 + 127 * 13 + (i >> 8)) & 255)
+        for i in range(16384)
+    ) * (total_keys // 16384)
 
 
 def main():
@@ -51,6 +72,7 @@ def main():
     reps = args.reps if args.reps is not None else (1 if args.smoke else 6)
     extra_env = {"WARMUP_WRITES": "1"} if args.warmup_writes else {}
 
+    # (op, batch_size, total_keys)
     workloads = [
         (2, 1, 524288),
         (2, 64, 524288),
@@ -76,13 +98,13 @@ def main():
     with tempfile.TemporaryDirectory(prefix="treedb-interop-", dir=root) as tmp, open(
         args.csv, "w", newline=""
     ) as f:
-        w = csv.writer(f)
-        w.writerow(
+        writer = csv.writer(f)
+        writer.writerow(
             [
-                "path",
+                "lane",
                 "op",
-                "width",
-                "keys",
+                "batch_size",
+                "total_keys",
                 "rep",
                 "ns",
                 "ns_per_key",
@@ -95,84 +117,95 @@ def main():
         )
         f.flush()
         lanes = ["go", "rust", "wasm"]
-        paths = {}
+        db_dirs = {}
         for lane in lanes:
             for workload in ["read", "update1", "update64"]:
-                p = Path(tmp) / (lane + workload)
-                cmd(["bin/direct", p, "seed"])
-                cmd(["bin/direct", p, "verify"])
-                paths[lane, workload] = p
+                db_dir = Path(tmp) / (lane + workload)
+                run_cmd(["bin/direct", db_dir, "seed"])
+                run_cmd(["bin/direct", db_dir, "verify"])
+                db_dirs[lane, workload] = db_dir
 
         for rep in range(reps):
             # Rotate lane order to balance host and filesystem conditions.
-            for op, b, n in workloads:
+            for op, batch_size, total_keys in workloads:
                 for lane in lanes[rep % 3 :] + lanes[: rep % 3]:
                     if op == 1:
-                        path = paths[lane, "update" + str(b)]
+                        db_dir = db_dirs[lane, "update" + str(batch_size)]
                     else:
-                        path = paths[lane, "read"]
+                        db_dir = db_dirs[lane, "read"]
                     rev = 1 + rep % 2
-                    run_args = [{"go": "bin/direct", "rust": "bin/rust", "wasm": "bin/wasmhost"}[lane], path, "run", op, b, n]
+                    run_args = [
+                        {"go": "bin/direct", "rust": "bin/rust", "wasm": "bin/wasmhost"}[lane],
+                        db_dir,
+                        "run",
+                        op,
+                        batch_size,
+                        total_keys,
+                    ]
                     if lane == "wasm":
                         run_args.append("bin/guest.wasm")
                     env = dict(extra_env, REV=str(rev)) if op == 1 else {}
-                    out, wall = cmd(run_args, env)
-                    ns, c, bytes_allocated, objects_allocated = map(int, out.split(","))
-                    expected_csum = csum(n) if op == 0 else 0
-                    assert c == expected_csum, (run_args, c, expected_csum)
+                    out, wall = run_cmd(run_args, env)
+                    ns, checksum, bytes_allocated, objects_allocated = map(int, out.split(","))
+                    want_checksum = expected_read_checksum(total_keys) if op == 0 else 0
+                    assert checksum == want_checksum, (run_args, checksum, want_checksum)
                     if op == 1:
-                        cmd(["bin/direct", path, "verify-change", n, rev])
-                    ns_per_key = ns / n
-                    ns_per_call = ns_per_key * b
+                        run_cmd(["bin/direct", db_dir, "verify-change", total_keys, rev])
+                    ns_per_key = ns / total_keys
+                    ns_per_call = ns_per_key * batch_size
                     op_name = OP_NAMES[op]
-                    w.writerow(
+                    writer.writerow(
                         [
                             lane,
                             op_name,
-                            b,
-                            n,
+                            batch_size,
+                            total_keys,
                             rep + 1,
                             ns,
                             ns_per_key,
                             ns_per_call,
                             wall / 1e6,
-                            c,
-                            bytes_allocated / n,
-                            objects_allocated / n,
+                            checksum,
+                            bytes_allocated / total_keys,
+                            objects_allocated / total_keys,
                         ]
                     )
                     f.flush()
-                    samples[(op_name, b, lane)].append(ns_per_key)
-                    alloc_bytes[(op_name, b, lane)].append(bytes_allocated / n)
-                    alloc_objs[(op_name, b, lane)].append(objects_allocated / n)
-                    print(f"{lane} {op_name} w={b} rep={rep+1} {ns_per_key:.1f} ns/key ({ns_per_call:.1f} ns/call)", flush=True)
+                    samples[(op_name, batch_size, lane)].append(ns_per_key)
+                    alloc_bytes[(op_name, batch_size, lane)].append(bytes_allocated / total_keys)
+                    alloc_objs[(op_name, batch_size, lane)].append(objects_allocated / total_keys)
+                    print(
+                        f"{lane} {op_name} batch={batch_size} rep={rep+1} "
+                        f"{ns_per_key:.1f} ns/key ({ns_per_call:.1f} ns/call)",
+                        flush=True,
+                    )
 
     print("\n=== Median Summary ===")
     print(
-        f"{'Workload':<16} {'Width':>5} {'Direct Go':>14} {'Native Rust':>14} {'Wasm Hosted':>14} "
-        f"{'Rust Target*':>14} {'Wasm Target*':>14} {'Go B/k':>9} {'Go A/k':>8}"
+        f"{'Workload':<16} {'Batch':>5} {'Direct Go':>14} {'Native Rust':>14} {'Wasm Hosted':>14} "
+        f"{'Rust Target*':>14} {'Wasm Target*':>14} {'Go B/key':>9} {'Go allocs/key':>13}"
     )
-    for op_name in ["noop_io", "warm_get", "sync_update"]:
-        for b in [1, 64]:
-            g = st.median(samples[(op_name, b, "go")])
-            r = st.median(samples[(op_name, b, "rust")])
-            wm = st.median(samples[(op_name, b, "wasm")])
-            gb = st.median(alloc_bytes[(op_name, b, "go")])
-            ga = st.median(alloc_objs[(op_name, b, "go")])
+    for op_name in ["noop_control", "warm_get", "sync_update"]:
+        for batch_size in [1, 64]:
+            g = st.median(samples[(op_name, batch_size, "go")])
+            r = st.median(samples[(op_name, batch_size, "rust")])
+            wm = st.median(samples[(op_name, batch_size, "wasm")])
+            gb = st.median(alloc_bytes[(op_name, batch_size, "go")])
+            ga = st.median(alloc_objs[(op_name, batch_size, "go")])
             if op_name == "warm_get":
-                ng = st.median(samples[("noop_io", b, "go")])
-                nr = st.median(samples[("noop_io", b, "rust")])
-                nw = st.median(samples[("noop_io", b, "wasm")])
+                ng = st.median(samples[("noop_control", batch_size, "go")])
+                nr = st.median(samples[("noop_control", batch_size, "rust")])
+                nw = st.median(samples[("noop_control", batch_size, "wasm")])
                 rt = f"{g + (nr - ng):.1f} ns"
                 wt = f"{g + (nw - ng):.1f} ns"
             else:
                 rt = "-"
                 wt = "-"
             print(
-                f"{op_name:<16} {b:>5} {g:>11.1f} ns {r:>11.1f} ns {wm:>11.1f} ns "
-                f"{rt:>14} {wt:>14} {gb:>9.1f} {ga:>8.4f}"
+                f"{op_name:<16} {batch_size:>5} {g:>11.1f} ns {r:>11.1f} ns {wm:>11.1f} ns "
+                f"{rt:>14} {wt:>14} {gb:>9.1f} {ga:>13.4f}"
             )
-    print("*Target = Direct Go warm_get + (Lane noop_io - Direct Go noop_io)")
+    print("*Target = Direct Go warm_get + (Lane noop_control - Direct Go noop_control)")
 
 
 if __name__ == "__main__":

@@ -70,20 +70,20 @@ func setupWasmBench(b *testing.B, rev uint64) (context.Context, *ops.DB, api.Mod
 	return ctx, d, m
 }
 
-func benchmarkWasmHost(b *testing.B, op, width, batchTotal uint64) {
+func benchmarkWasmHost(b *testing.B, op, batchSize, batchTotal uint64) {
 	ctx, _, m := setupWasmBench(b, op)
 	runFn := m.ExportedFunction("run")
 	var stack [4]uint64
 	callRun := func() uint64 {
 		stack[0] = 1
 		stack[1] = op
-		stack[2] = width
+		stack[2] = batchSize
 		stack[3] = batchTotal
 		if err := runFn.CallWithStack(ctx, stack[:]); err != nil {
 			b.Fatal(err)
 		}
 		if int64(stack[0]) < 0 {
-			b.Fatalf("run op=%d width=%d: rc=%d", op, width, int64(stack[0]))
+			b.Fatalf("run op=%d batchSize=%d: rc=%d", op, batchSize, int64(stack[0]))
 		}
 		return stack[0]
 	}

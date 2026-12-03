@@ -12,121 +12,121 @@ import (
 func main() {}
 
 //export tdb_open
-func tdb_open(p *C.char, n C.uint32_t) C.uint64_t {
-	if p == nil || n == 0 || n > 4096 {
+func tdb_open(path *C.char, pathLen C.uint32_t) C.uint64_t {
+	if path == nil || pathLen == 0 || pathLen > 4096 {
 		return 0
 	}
-	d, e := ops.Open(C.GoStringN(p, C.int(n)))
-	if e != nil {
+	db, err := ops.Open(C.GoStringN(path, C.int(pathLen)))
+	if err != nil {
 		return 0
 	}
-	h := ops.Register(d)
-	if h == 0 {
-		_ = d.Close()
+	handle := ops.Register(db)
+	if handle == 0 {
+		_ = db.Close()
 		return 0
 	}
-	return C.uint64_t(h)
+	return C.uint64_t(handle)
 }
 
 //export tdb_close
-func tdb_close(h C.uint64_t) C.int32_t { return C.int32_t(ops.Close(uint64(h))) }
+func tdb_close(handle C.uint64_t) C.int32_t { return C.int32_t(ops.Close(uint64(handle))) }
 
 //export tdb_verify
-func tdb_verify(h C.uint64_t) C.int32_t {
-	l, ok := ops.Acquire(uint64(h))
+func tdb_verify(handle C.uint64_t) C.int32_t {
+	lease, ok := ops.Acquire(uint64(handle))
 	if !ok {
-		return C.int32_t(ops.Invalid)
+		return C.int32_t(ops.StatusInvalid)
 	}
-	rc := ops.Verify(l.DB())
-	l.Release()
+	rc := ops.Verify(lease.DB())
+	lease.Release()
 	return C.int32_t(rc)
 }
 
 //export tdb_io
-func tdb_io(h C.uint64_t, op, n, kw, vw C.uint32_t, k, v *C.uint8_t) C.int32_t {
-	if !ops.ValidShape(int(n), int(kw), int(vw)) || k == nil || (vw > 0 && v == nil) {
-		return C.int32_t(ops.Invalid)
+func tdb_io(handle C.uint64_t, op, batchSize, keyBytes, valueBytes C.uint32_t, keys, values *C.uint8_t) C.int32_t {
+	if !ops.ValidShape(int(batchSize), int(keyBytes), int(valueBytes)) || keys == nil || (valueBytes > 0 && values == nil) {
+		return C.int32_t(ops.StatusInvalid)
 	}
-	kLen := uintptr(n) * uintptr(kw)
-	vLen := uintptr(n) * uintptr(vw)
-	kPtr := uintptr(unsafe.Pointer(k))
-	kEnd := kPtr + kLen
-	if kEnd < kPtr {
-		return C.int32_t(ops.Invalid)
+	keyTotalBytes := uintptr(batchSize) * uintptr(keyBytes)
+	valTotalBytes := uintptr(batchSize) * uintptr(valueBytes)
+	keyPtr := uintptr(unsafe.Pointer(keys))
+	keyEnd := keyPtr + keyTotalBytes
+	if keyEnd < keyPtr {
+		return C.int32_t(ops.StatusInvalid)
 	}
-	if vw > 0 {
-		vPtr := uintptr(unsafe.Pointer(v))
-		vEnd := vPtr + vLen
-		if vEnd < vPtr || (kPtr < vEnd && vPtr < kEnd) {
-			return C.int32_t(ops.Invalid)
+	if valueBytes > 0 {
+		valPtr := uintptr(unsafe.Pointer(values))
+		valEnd := valPtr + valTotalBytes
+		if valEnd < valPtr || (keyPtr < valEnd && valPtr < keyEnd) {
+			return C.int32_t(ops.StatusInvalid)
 		}
 	}
-	l, ok := ops.Acquire(uint64(h))
+	lease, ok := ops.Acquire(uint64(handle))
 	if !ok {
-		return C.int32_t(ops.Invalid)
+		return C.int32_t(ops.StatusInvalid)
 	}
-	ks := unsafe.Slice((*byte)(unsafe.Pointer(k)), int(kLen))
-	vs := unsafe.Slice((*byte)(unsafe.Pointer(v)), int(vLen))
-	rc := ops.IO(l.DB(), int(op), int(n), int(kw), int(vw), ks, vs)
-	l.Release()
+	keySlice := unsafe.Slice((*byte)(unsafe.Pointer(keys)), int(keyTotalBytes))
+	valSlice := unsafe.Slice((*byte)(unsafe.Pointer(values)), int(valTotalBytes))
+	rc := ops.IO(lease.DB(), int(op), int(batchSize), int(keyBytes), int(valueBytes), keySlice, valSlice)
+	lease.Release()
 	return C.int32_t(rc)
 }
 
 // tdb_scan8x128 copies a bounded sorted range into caller-owned buffers.
-// The start is inclusive; the public iterator view and its bytes never escape Go.
-// This fixed-shape fixture deliberately rejects other key/value widths.
+// The start key is inclusive; the public iterator view and its bytes never escape Go.
+// This fixed-size fixture deliberately rejects other key/value byte sizes.
 //
 //export tdb_scan8x128
-func tdb_scan8x128(h C.uint64_t, start *C.uint8_t, max C.uint32_t, keys, values *C.uint8_t) C.int32_t {
-	if start == nil || max == 0 || max > 1024 || keys == nil || values == nil {
-		return C.int32_t(ops.Invalid)
+func tdb_scan8x128(handle C.uint64_t, startKey *C.uint8_t, maxRows C.uint32_t, keys, values *C.uint8_t) C.int32_t {
+	if startKey == nil || maxRows == 0 || maxRows > 1024 || keys == nil || values == nil {
+		return C.int32_t(ops.StatusInvalid)
 	}
-	sPtr := uintptr(unsafe.Pointer(start))
-	sEnd := sPtr + 8
-	kLen := uintptr(max) * 8
-	kPtr := uintptr(unsafe.Pointer(keys))
-	kEnd := kPtr + kLen
-	vLen := uintptr(max) * 128
-	vPtr := uintptr(unsafe.Pointer(values))
-	vEnd := vPtr + vLen
-	if sEnd < sPtr || kEnd < kPtr || vEnd < vPtr ||
-		(sPtr < kEnd && kPtr < sEnd) ||
-		(sPtr < vEnd && vPtr < sEnd) ||
-		(kPtr < vEnd && vPtr < kEnd) {
-		return C.int32_t(ops.Invalid)
+	startPtr := uintptr(unsafe.Pointer(startKey))
+	startEnd := startPtr + ops.KeyBytes
+	keyTotalBytes := uintptr(maxRows) * ops.KeyBytes
+	keyPtr := uintptr(unsafe.Pointer(keys))
+	keyEnd := keyPtr + keyTotalBytes
+	valTotalBytes := uintptr(maxRows) * ops.ValueBytes
+	valPtr := uintptr(unsafe.Pointer(values))
+	valEnd := valPtr + valTotalBytes
+	if startEnd < startPtr || keyEnd < keyPtr || valEnd < valPtr ||
+		(startPtr < keyEnd && keyPtr < startEnd) ||
+		(startPtr < valEnd && valPtr < startEnd) ||
+		(keyPtr < valEnd && valPtr < keyEnd) {
+		return C.int32_t(ops.StatusInvalid)
 	}
-	l, ok := ops.Acquire(uint64(h))
+	lease, ok := ops.Acquire(uint64(handle))
 	if !ok {
-		return C.int32_t(ops.Invalid)
+		return C.int32_t(ops.StatusInvalid)
 	}
-	defer l.Release()
-	it, e := l.DB().Iterator(unsafe.Slice((*byte)(unsafe.Pointer(start)), 8), nil)
-	if e != nil {
-		return C.int32_t(ops.Failure)
+	defer lease.Release()
+	it, err := lease.DB().Iterator(unsafe.Slice((*byte)(unsafe.Pointer(startKey)), ops.KeyBytes), nil)
+	if err != nil {
+		return C.int32_t(ops.StatusFailure)
 	}
 	defer it.Close()
-	k := unsafe.Slice((*byte)(unsafe.Pointer(keys)), int(kLen))
-	v := unsafe.Slice((*byte)(unsafe.Pointer(values)), int(vLen))
-	i := 0
-	for ; i < int(max) && it.Valid(); it.Next() {
-		if len(it.Key()) != 8 || len(it.Value()) != 128 {
-			return C.int32_t(ops.WrongLength)
+	keySlice := unsafe.Slice((*byte)(unsafe.Pointer(keys)), int(keyTotalBytes))
+	valSlice := unsafe.Slice((*byte)(unsafe.Pointer(values)), int(valTotalBytes))
+	row := 0
+	for ; row < int(maxRows) && it.Valid(); it.Next() {
+		if len(it.Key()) != ops.KeyBytes || len(it.Value()) != ops.ValueBytes {
+			return C.int32_t(ops.StatusWrongLength)
 		}
-		copy(k[8*i:], it.Key())
-		copy(v[128*i:], it.Value())
-		i++
+		copy(keySlice[ops.KeyBytes*row:], it.Key())
+		copy(valSlice[ops.ValueBytes*row:], it.Value())
+		row++
 	}
 	if it.Error() != nil {
-		return C.int32_t(ops.Failure)
+		return C.int32_t(ops.StatusFailure)
 	}
-	return C.int32_t(i)
+	return C.int32_t(row)
 }
 
 //export tdb_go_heap_stats
-func tdb_go_heap_stats(bytes, objects *C.uint64_t) {
-	if bytes == nil || objects == nil {
+func tdb_go_heap_stats(allocatedBytes, allocatedObjects *C.uint64_t) {
+	if allocatedBytes == nil || allocatedObjects == nil {
 		return
 	}
-	b, o := ops.HeapTotals()
-	*bytes, *objects = C.uint64_t(b), C.uint64_t(o)
+	bytesTotal, objectsTotal := ops.HeapTotals()
+	*allocatedBytes, *allocatedObjects = C.uint64_t(bytesTotal), C.uint64_t(objectsTotal)
 }

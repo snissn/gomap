@@ -1,5 +1,5 @@
-// Shared storage operations. buf is caller-owned, never retained. This small
-// uniform-stride ABI is a measured spike, not a complete general-purpose SDK.
+// Shared storage operations. Output buffers are caller-owned and never retained.
+// This fixed-size key/value ABI is a measured spike, not a general-purpose SDK.
 package ops
 
 import (
@@ -13,9 +13,11 @@ import (
 	"sync/atomic"
 )
 
-const N = 16384
-const K = 8
-const V = 128
+const (
+	KeyCount   = 16384
+	KeyBytes   = 8
+	ValueBytes = 128
+)
 
 const (
 	OpRead  = 0
@@ -24,123 +26,124 @@ const (
 )
 
 const (
-	Missing     int32 = -1
-	Short       int32 = -2
-	Invalid     int32 = -3
-	Failure     int32 = -4
-	WrongLength int32 = -5
+	StatusMissing     int32 = -1
+	StatusShortBuffer int32 = -2
+	StatusInvalid     int32 = -3
+	StatusFailure     int32 = -4
+	StatusWrongLength int32 = -5
 )
 
 type DB = tree.DB
 
-func Open(p string) (*DB, error) {
-	d, e := tree.Open(tree.OptionsFor(tree.ProfileCommandWALDurable, p))
-	if e == nil && (d.ResolvedProfile() != tree.ProfileCommandWALDurable || d.DurabilityMode() != "wal_on_sync") {
-		d.Close()
-		return nil, fmt.Errorf("unexpected durability %s", d.DurabilityMode())
+func Open(dir string) (*DB, error) {
+	db, err := tree.Open(tree.OptionsFor(tree.ProfileCommandWALDurable, dir))
+	if err == nil && (db.ResolvedProfile() != tree.ProfileCommandWALDurable || db.DurabilityMode() != "wal_on_sync") {
+		db.Close()
+		return nil, fmt.Errorf("unexpected durability %s", db.DurabilityMode())
 	}
-	return d, e
+	return db, err
 }
 
-// IO executes a single or uniform-stride batched read, sync write, or no-op
-// control against d. Single-key reads use DB.GetAppend (zero-allocation pooled
-// backend guard); multi-key reads acquire one consistent Snapshot and reuse
-// caller-owned values slices via Snapshot.GetAppend. Public SetSync and
+// IO executes a single or packed batched read, sync write, or no-op boundary
+// control against db. Single-key reads use DB.GetAppend (zero-allocation pooled
+// backend guard); batched reads acquire one consistent Snapshot and reuse
+// caller-owned output slices via Snapshot.GetAppend. Public SetSync and
 // Batch.Set copy key/value inputs on ingress before returning, so caller
-// buffers may be reused immediately. For multi-get, the uniform-width example
-// requires all lengths equal to the stride. Codes are stable even for missing
-// vs present-empty. A failed call may have partial output.
-func IO(d *DB, op, n, kw, vw int, keys, values []byte) int32 {
-	if !ValidShape(n, kw, vw) || len(keys) != n*kw || len(values) != n*vw {
-		return Invalid
+// buffers may be reused immediately. For batched reads, this fixed-size example
+// requires every returned value to have length valueBytes. Status codes are
+// stable even for missing vs present-empty values. A failed batched read may
+// leave partial output.
+func IO(db *DB, op, batchSize, keyBytes, valueBytes int, keys, values []byte) int32 {
+	if !ValidShape(batchSize, keyBytes, valueBytes) || len(keys) != batchSize*keyBytes || len(values) != batchSize*valueBytes {
+		return StatusInvalid
 	}
 	if op == OpNoop {
-		return int32(n * vw)
+		return int32(batchSize * valueBytes)
 	}
-	if d == nil {
-		return Invalid
+	if db == nil {
+		return StatusInvalid
 	}
 	if op == OpRead {
-		if n == 1 {
-			v, e := d.GetAppend(keys, values[:0:vw])
-			if e != nil {
-				if errors.Is(e, tree.ErrKeyNotFound) {
-					return Missing
+		if batchSize == 1 {
+			val, err := db.GetAppend(keys, values[:0:valueBytes])
+			if err != nil {
+				if errors.Is(err, tree.ErrKeyNotFound) {
+					return StatusMissing
 				}
-				return Failure
+				return StatusFailure
 			}
-			if len(v) > vw {
-				return Short
+			if len(val) > valueBytes {
+				return StatusShortBuffer
 			}
-			if len(v) > 0 && &v[0] != &values[0] {
-				copy(values, v)
+			if len(val) > 0 && &val[0] != &values[0] {
+				copy(values, val)
 			}
-			return int32(len(v))
+			return int32(len(val))
 		}
-		return ioReadMany(d, n, kw, vw, keys, values)
+		return ioReadMany(db, batchSize, keyBytes, valueBytes, keys, values)
 	}
 	if op == OpWrite {
-		if n == 1 {
-			if e := d.SetSync(keys, values); e != nil {
-				return Failure
+		if batchSize == 1 {
+			if err := db.SetSync(keys, values); err != nil {
+				return StatusFailure
 			}
 			return 0
 		}
-		b := d.NewBatchWithSize(n)
-		if b == nil {
-			return Failure
+		batch := db.NewBatchWithSize(batchSize)
+		if batch == nil {
+			return StatusFailure
 		}
-		defer b.Close()
-		for i := 0; i < n; i++ {
-			if e := b.Set(keys[i*kw:(i+1)*kw], values[i*vw:(i+1)*vw]); e != nil {
-				return Failure
+		defer batch.Close()
+		for i := 0; i < batchSize; i++ {
+			if err := batch.Set(keys[i*keyBytes:(i+1)*keyBytes], values[i*valueBytes:(i+1)*valueBytes]); err != nil {
+				return StatusFailure
 			}
 		}
-		if e := b.WriteSync(); e != nil {
-			return Failure
+		if err := batch.WriteSync(); err != nil {
+			return StatusFailure
 		}
 		return 0
 	}
-	return Invalid
+	return StatusInvalid
 }
 
-func ioReadMany(d *DB, n, kw, vw int, keys, values []byte) int32 {
-	snap := d.AcquireSnapshot()
+func ioReadMany(db *DB, batchSize, keyBytes, valueBytes int, keys, values []byte) int32 {
+	snap := db.AcquireSnapshot()
 	if snap == nil {
-		return Failure
+		return StatusFailure
 	}
 	defer snap.Close()
-	for i := 0; i < n; i++ {
-		dst := values[i*vw : (i+1)*vw : (i+1)*vw]
-		v, e := snap.GetAppend(keys[i*kw:(i+1)*kw], dst[:0])
-		if e != nil {
-			if errors.Is(e, tree.ErrKeyNotFound) {
-				return Missing
+	for i := 0; i < batchSize; i++ {
+		dst := values[i*valueBytes : (i+1)*valueBytes : (i+1)*valueBytes]
+		val, err := snap.GetAppend(keys[i*keyBytes:(i+1)*keyBytes], dst[:0])
+		if err != nil {
+			if errors.Is(err, tree.ErrKeyNotFound) {
+				return StatusMissing
 			}
-			return Failure
+			return StatusFailure
 		}
-		if len(v) > vw {
-			return Short
+		if len(val) > valueBytes {
+			return StatusShortBuffer
 		}
-		if len(v) != vw {
-			return WrongLength
+		if len(val) != valueBytes {
+			return StatusWrongLength
 		}
-		if len(v) > 0 && &v[0] != &dst[0] {
-			copy(dst, v)
+		if len(val) > 0 && &val[0] != &dst[0] {
+			copy(dst, val)
 		}
 	}
-	return int32(n * vw)
+	return int32(batchSize * valueBytes)
 }
 
 // ValidShape bounds arithmetic and foreign buffer sizes before pointer conversion.
-func ValidShape(n, kw, vw int) bool {
-	return n >= 1 && n <= 1024 && kw >= 1 && kw <= 4096 && vw >= 0 && vw <= 1048576 && n*(kw+vw) <= 16<<20
+func ValidShape(batchSize, keyBytes, valueBytes int) bool {
+	return batchSize >= 1 && batchSize <= 1024 && keyBytes >= 1 && keyBytes <= 4096 && valueBytes >= 0 && valueBytes <= 1048576 && batchSize*(keyBytes+valueBytes) <= 16<<20
 }
 
 func HeapTotals() (allocatedBytes, allocatedObjects uint64) {
-	var m runtime.MemStats
-	runtime.ReadMemStats(&m)
-	return m.TotalAlloc, m.Mallocs
+	var stats runtime.MemStats
+	runtime.ReadMemStats(&stats)
+	return stats.TotalAlloc, stats.Mallocs
 }
 
 const (
@@ -152,7 +155,7 @@ const (
 type handleSlot struct {
 	gen atomic.Uint64
 	mu  sync.RWMutex
-	d   *DB
+	db  *DB
 }
 
 var (
@@ -167,10 +170,10 @@ var (
 // Callers must invoke Release exactly once after Acquire returns true.
 type Lease struct {
 	slot *handleSlot
-	d    *DB
+	db   *DB
 }
 
-func (l Lease) DB() *DB { return l.d }
+func (l Lease) DB() *DB { return l.db }
 
 func (l Lease) Release() {
 	if l.slot != nil {
@@ -178,8 +181,8 @@ func (l Lease) Release() {
 	}
 }
 
-func Register(d *DB) uint64 {
-	if d == nil {
+func Register(db *DB) uint64 {
+	if db == nil {
 		return 0
 	}
 	handleRegMu.Lock()
@@ -201,128 +204,132 @@ func Register(d *DB) uint64 {
 	if gen == 0 || (gen<<handleSlotBits) == 0 {
 		gen = handleGen.Add(1)
 	}
-	h := (gen << handleSlotBits) | uint64(idx)
+	handle := (gen << handleSlotBits) | uint64(idx)
 	slot := &handleTable[idx]
 	slot.mu.Lock()
-	slot.d = d
-	slot.gen.Store(h)
+	slot.db = db
+	slot.gen.Store(handle)
 	slot.mu.Unlock()
-	return h
+	return handle
 }
 
-func Acquire(h uint64) (Lease, bool) {
-	if h == 0 {
+func Acquire(handle uint64) (Lease, bool) {
+	if handle == 0 {
 		return Lease{}, false
 	}
-	slot := &handleTable[h&handleSlotMask]
-	if slot.gen.Load() != h {
+	slot := &handleTable[handle&handleSlotMask]
+	if slot.gen.Load() != handle {
 		return Lease{}, false
 	}
 	slot.mu.RLock()
-	if slot.gen.Load() != h || slot.d == nil {
+	if slot.gen.Load() != handle || slot.db == nil {
 		slot.mu.RUnlock()
 		return Lease{}, false
 	}
-	return Lease{slot: slot, d: slot.d}, true
+	return Lease{slot: slot, db: slot.db}, true
 }
 
-func IsActive(h uint64) bool {
-	if h == 0 {
+func IsActive(handle uint64) bool {
+	if handle == 0 {
 		return false
 	}
-	return handleTable[h&handleSlotMask].gen.Load() == h
+	return handleTable[handle&handleSlotMask].gen.Load() == handle
 }
 
-func Use(h uint64, f func(*DB) int32) int32 {
-	l, ok := Acquire(h)
+func Use(handle uint64, fn func(*DB) int32) int32 {
+	lease, ok := Acquire(handle)
 	if !ok {
-		return Invalid
+		return StatusInvalid
 	}
-	rc := f(l.d)
-	l.Release()
+	rc := fn(lease.db)
+	lease.Release()
 	return rc
 }
 
-func Close(h uint64) int32 {
-	if h == 0 {
-		return Invalid
+func Close(handle uint64) int32 {
+	if handle == 0 {
+		return StatusInvalid
 	}
-	idx := uint32(h & handleSlotMask)
+	idx := uint32(handle & handleSlotMask)
 	slot := &handleTable[idx]
-	if !slot.gen.CompareAndSwap(h, 0) {
-		return Invalid
+	if !slot.gen.CompareAndSwap(handle, 0) {
+		return StatusInvalid
 	}
 	slot.mu.Lock()
-	d := slot.d
-	slot.d = nil
-	e := d.Close()
+	db := slot.db
+	slot.db = nil
+	err := db.Close()
 	slot.mu.Unlock()
 
 	handleRegMu.Lock()
 	handleFree = append(handleFree, idx)
 	handleRegMu.Unlock()
-	if e != nil {
-		return Failure
+	if err != nil {
+		return StatusFailure
 	}
 	return 0
 }
 
-func Key(dst []byte, i int) { binary.BigEndian.PutUint64(dst, uint64(i)) }
-func Value(dst []byte, i int) {
+func Key(dst []byte, id int) { binary.BigEndian.PutUint64(dst, uint64(id)) }
+
+func Value(dst []byte, id int) {
 	for j := range dst {
-		dst[j] = byte(i*17 + j*13 + (i >> 8))
+		dst[j] = byte(id*17 + j*13 + (id >> 8))
 	}
 }
-func Buffer(n, start int, write bool) ([]byte, []byte) {
-	k := make([]byte, n*K)
-	v := make([]byte, n*V)
-	for i := 0; i < n; i++ {
-		id := ((start + i) * 40503) & (N - 1)
-		Key(k[i*K:], id)
-		if write {
-			Value(v[i*V:(i+1)*V], id)
+
+func FixtureBuffers(count, start int, fillValues bool) ([]byte, []byte) {
+	keys := make([]byte, count*KeyBytes)
+	vals := make([]byte, count*ValueBytes)
+	for i := 0; i < count; i++ {
+		id := ((start + i) * 40503) & (KeyCount - 1)
+		Key(keys[i*KeyBytes:], id)
+		if fillValues {
+			Value(vals[i*ValueBytes:(i+1)*ValueBytes], id)
 		}
 	}
-	return k, v
+	return keys, vals
 }
-func Seed(d *DB) error {
-	for i := 0; i < N; i += 256 {
-		k, v := Buffer(256, i, true)
-		if rc := IO(d, OpWrite, 256, K, V, k, v); rc != 0 {
+
+func Seed(db *DB) error {
+	for i := 0; i < KeyCount; i += 256 {
+		keys, vals := FixtureBuffers(256, i, true)
+		if rc := IO(db, OpWrite, 256, KeyBytes, ValueBytes, keys, vals); rc != 0 {
 			return fmt.Errorf("seed %d: %d", i, rc)
 		}
 	}
 	return nil
 }
 
-// read-after-reopen: every byte via iterator, each key exactly once in order.
-func Verify(d *DB) int32 { return VerifyChanges(d, 0, 0) }
-func VerifyChanges(d *DB, count int, rev byte) int32 {
-	changed := make([]bool, N)
-	for i := 0; i < count; i++ {
-		changed[(i*40503)&(N-1)] = true
+// Verify reads every byte via iterator after reopen, checking each key once in sorted order.
+func Verify(db *DB) int32 { return VerifyChanges(db, 0, 0) }
+
+func VerifyChanges(db *DB, changedCount int, rev byte) int32 {
+	changed := make([]bool, KeyCount)
+	for i := 0; i < changedCount; i++ {
+		changed[(i*40503)&(KeyCount-1)] = true
 	}
-	it, e := d.Iterator(nil, nil)
-	if e != nil {
-		return Failure
+	it, err := db.Iterator(nil, nil)
+	if err != nil {
+		return StatusFailure
 	}
 	defer it.Close()
 	i := 0
-	var k [K]byte
-	var v [V]byte
+	var key [KeyBytes]byte
+	var val [ValueBytes]byte
 	for ; it.Valid(); it.Next() {
-		Key(k[:], i)
-		Value(v[:], i)
-		if i < N && changed[i] {
-			v[0] ^= rev
+		Key(key[:], i)
+		Value(val[:], i)
+		if i < KeyCount && changed[i] {
+			val[0] ^= rev
 		}
-		if !bytes.Equal(k[:], it.Key()) || !bytes.Equal(v[:], it.Value()) {
-			return Failure
+		if !bytes.Equal(key[:], it.Key()) || !bytes.Equal(val[:], it.Value()) {
+			return StatusFailure
 		}
 		i++
 	}
 	if it.Error() != nil {
-		return Failure
+		return StatusFailure
 	}
 	return int32(i)
 }

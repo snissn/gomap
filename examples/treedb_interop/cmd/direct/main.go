@@ -10,97 +10,110 @@ import (
 
 func main() {
 	if len(os.Args) < 3 {
-		panic("direct directory seed|verify|run")
+		panic("usage: direct <dir> info|seed|verify|verify-change|run")
 	}
-	d, e := ops.Open(os.Args[1])
-	if e != nil {
-		panic(e)
+	db, err := ops.Open(os.Args[1])
+	if err != nil {
+		panic(err)
 	}
 	defer func() {
-		if e := d.Close(); e != nil {
-			panic(e)
+		if err := db.Close(); err != nil {
+			panic(err)
 		}
 	}()
 	switch os.Args[2] {
 	case "info":
-		fmt.Printf("profile=%s durability=%s\n", d.ResolvedProfile(), d.DurabilityMode())
+		fmt.Printf("profile=%s durability=%s\n", db.ResolvedProfile(), db.DurabilityMode())
 		return
 	case "seed":
-		if e := ops.Seed(d); e != nil {
-			panic(e)
+		if err := ops.Seed(db); err != nil {
+			panic(err)
 		}
 		return
 	case "verify-change":
-		n, _ := strconv.Atoi(os.Args[3])
-		v, _ := strconv.Atoi(os.Args[4])
-		if got := ops.VerifyChanges(d, n, byte(v)); got != ops.N {
+		if len(os.Args) != 5 {
+			panic("usage: direct <dir> verify-change <changed_count> <rev>")
+		}
+		changedCount, err := strconv.Atoi(os.Args[3])
+		if err != nil {
+			panic(err)
+		}
+		rev, err := strconv.Atoi(os.Args[4])
+		if err != nil {
+			panic(err)
+		}
+		if got := ops.VerifyChanges(db, changedCount, byte(rev)); got != ops.KeyCount {
 			panic(fmt.Errorf("verify-change=%d", got))
 		}
 		return
 	case "verify":
-		if got := ops.Verify(d); got != ops.N {
+		if got := ops.Verify(db); got != ops.KeyCount {
 			panic(fmt.Errorf("verify=%d", got))
 		}
 		return
 	}
 	if len(os.Args) != 6 || os.Args[2] != "run" {
-		panic("direct directory run op width total")
+		panic("usage: direct <dir> run <op> <batch_size> <total_keys>")
 	}
 	op, err := strconv.Atoi(os.Args[3])
 	if err != nil {
 		panic(err)
 	}
-	b, _ := strconv.Atoi(os.Args[4])
-	total, e := strconv.Atoi(os.Args[5])
-	if e != nil || (op != ops.OpRead && op != ops.OpWrite && op != ops.OpNoop) || b < 1 || b > 1024 || ops.N%b != 0 || total < 1 || total%b != 0 {
+	batchSize, err := strconv.Atoi(os.Args[4])
+	if err != nil {
+		panic(err)
+	}
+	totalKeys, err := strconv.Atoi(os.Args[5])
+	if err != nil || (op != ops.OpRead && op != ops.OpWrite && op != ops.OpNoop) ||
+		batchSize < 1 || batchSize > 1024 || ops.KeyCount%batchSize != 0 || totalKeys < 1 || totalKeys%batchSize != 0 {
 		panic("invalid run dimensions")
 	}
-	// Prepare the identical application-owned key/value strings outside the timed region.
-	k, v := ops.Buffer(ops.N, 0, true)
-	out := make([]byte, b*ops.V)
-	run := func(t int) uint64 {
-		var sum uint64
+	// Prepare the identical application-owned key/value buffers outside the timed region.
+	keys, vals := ops.FixtureBuffers(ops.KeyCount, 0, true)
+	out := make([]byte, batchSize*ops.ValueBytes)
+	run := func(count int) uint64 {
+		var checksum uint64
 		if op == ops.OpNoop {
 			clear(out)
 		}
-		for i := 0; i < t; i += b {
-			s := i & (ops.N - 1)
-			vals := out
+		for i := 0; i < count; i += batchSize {
+			startIdx := i & (ops.KeyCount - 1)
+			valBuf := out
 			if op == ops.OpWrite {
-				vals = v[s*ops.V : (s+b)*ops.V]
+				valBuf = vals[startIdx*ops.ValueBytes : (startIdx+batchSize)*ops.ValueBytes]
 			}
-			rc := ops.IO(d, op, b, ops.K, ops.V, k[s*ops.K:(s+b)*ops.K], vals)
+			rc := ops.IO(db, op, batchSize, ops.KeyBytes, ops.ValueBytes, keys[startIdx*ops.KeyBytes:(startIdx+batchSize)*ops.KeyBytes], valBuf)
 			if op == ops.OpRead || op == ops.OpNoop {
 				if rc != int32(len(out)) {
 					panic(rc)
 				}
-				for j := 0; j < b; j++ {
-					sum += uint64(out[j*ops.V]) + uint64(out[(j+1)*ops.V-1])
+				for j := 0; j < batchSize; j++ {
+					checksum += uint64(out[j*ops.ValueBytes]) + uint64(out[(j+1)*ops.ValueBytes-1])
 				}
 			} else if rc != 0 {
 				panic(rc)
 			}
 		}
-		return sum
+		return checksum
 	}
 	if op == ops.OpWrite && os.Getenv("WARMUP_WRITES") == "1" && os.Getenv("EXIT_WITHOUT_CLOSE") != "1" {
-		// Warm up WAL/memtable buffers using baseline (rev=0) bytes on 0..b-1 so the timed
-		// pass genuinely writes rev-XORed bytes and VerifyChanges stays exact.
-		run(b)
+		// Warm up WAL/memtable buffers using baseline (rev=0) bytes on 0..batchSize-1 so the
+		// timed pass genuinely writes rev-XORed bytes and VerifyChanges stays exact.
+		run(batchSize)
 	}
 	if op == ops.OpWrite {
-		rv, _ := strconv.Atoi(os.Getenv("REV"))
-		for i := 0; i < ops.N; i++ {
-			v[i*ops.V] ^= byte(rv)
+		rev, _ := strconv.Atoi(os.Getenv("REV"))
+		for i := 0; i < ops.KeyCount; i++ {
+			vals[i*ops.ValueBytes] ^= byte(rev)
 		}
 	}
 	if op == ops.OpRead || op == ops.OpNoop {
-		run(ops.N)
+		run(ops.KeyCount)
 	}
-	bytes0, objects0 := ops.HeapTotals()
-	t := time.Now()
-	c := run(total)
-	ns := time.Since(t).Nanoseconds()
-	bytes1, objects1 := ops.HeapTotals()
-	fmt.Printf("%d,%d,%d,%d\n", ns, c, bytes1-bytes0, objects1-objects0)
+	bytesBefore, objectsBefore := ops.HeapTotals()
+	start := time.Now()
+	checksum := run(totalKeys)
+	elapsedNs := time.Since(start).Nanoseconds()
+	bytesAfter, objectsAfter := ops.HeapTotals()
+	fmt.Printf("%d,%d,%d,%d\n", elapsedNs, checksum, bytesAfter-bytesBefore, objectsAfter-objectsBefore)
 }

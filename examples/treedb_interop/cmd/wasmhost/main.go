@@ -15,55 +15,59 @@ import (
 func main() {
 	ctx := context.Background()
 	if len(os.Args) != 7 || os.Args[2] != "run" {
-		panic("wasmhost directory run op width total guest.wasm")
+		panic("usage: wasmhost <dir> run <op> <batch_size> <total_keys> <guest.wasm>")
 	}
-	p := os.Args[1]
+	dbDir := os.Args[1]
 	op, err := strconv.Atoi(os.Args[3])
 	if err != nil {
 		panic(err)
 	}
-	b, _ := strconv.Atoi(os.Args[4])
-	total, e := strconv.Atoi(os.Args[5])
-	if e != nil || (op != ops.OpRead && op != ops.OpWrite && op != ops.OpNoop) || b < 1 || b > 1024 || ops.N%b != 0 || total < 1 || total%b != 0 {
+	batchSize, err := strconv.Atoi(os.Args[4])
+	if err != nil {
+		panic(err)
+	}
+	totalKeys, err := strconv.Atoi(os.Args[5])
+	if err != nil || (op != ops.OpRead && op != ops.OpWrite && op != ops.OpNoop) ||
+		batchSize < 1 || batchSize > 1024 || ops.KeyCount%batchSize != 0 || totalKeys < 1 || totalKeys%batchSize != 0 {
 		panic("invalid run dimensions")
 	}
-	d, e := ops.Open(p)
-	if e != nil {
-		panic(e)
+	db, err := ops.Open(dbDir)
+	if err != nil {
+		panic(err)
 	}
 	defer func() {
-		if e := d.Close(); e != nil {
-			panic(e)
+		if err := db.Close(); err != nil {
+			panic(err)
 		}
 	}()
 	// The guest gets only this store. No file/path import or WASI access.
-	r := wazero.NewRuntime(ctx)
-	defer r.Close(ctx)
-	if e := installStorageImport(ctx, r, d); e != nil {
-		panic(e)
+	rt := wazero.NewRuntime(ctx)
+	defer rt.Close(ctx)
+	if err := installStorageImport(ctx, rt, db); err != nil {
+		panic(err)
 	}
-	wasm, e := os.ReadFile(os.Args[6])
-	if e != nil {
-		panic(e)
+	wasmBytes, err := os.ReadFile(os.Args[6])
+	if err != nil {
+		panic(err)
 	}
-	m, e := r.Instantiate(ctx, wasm)
-	if e != nil {
-		panic(e)
+	mod, err := rt.Instantiate(ctx, wasmBytes)
+	if err != nil {
+		panic(err)
 	}
 	rev := 0
 	if op == ops.OpWrite {
 		rev, _ = strconv.Atoi(os.Getenv("REV"))
 	}
-	setupFn := m.ExportedFunction("setup")
-	runFn := m.ExportedFunction("run")
+	setupFn := mod.ExportedFunction("setup")
+	runFn := mod.ExportedFunction("run")
 	var stack [4]uint64
-	run := func(t int) uint64 {
+	run := func(count int) uint64 {
 		stack[0] = 1
 		stack[1] = uint64(op)
-		stack[2] = uint64(b)
-		stack[3] = uint64(t)
-		if e := runFn.CallWithStack(ctx, stack[:]); e != nil {
-			panic(e)
+		stack[2] = uint64(batchSize)
+		stack[3] = uint64(count)
+		if err := runFn.CallWithStack(ctx, stack[:]); err != nil {
+			panic(err)
 		}
 		if int64(stack[0]) < 0 {
 			panic(int64(stack[0]))
@@ -72,28 +76,27 @@ func main() {
 	}
 	exitWithoutClose := os.Getenv("EXIT_WITHOUT_CLOSE") == "1"
 	if op == ops.OpWrite && os.Getenv("WARMUP_WRITES") == "1" && !exitWithoutClose {
-		if _, e = setupFn.Call(ctx, 0); e != nil {
-			panic(e)
+		if _, err = setupFn.Call(ctx, 0); err != nil {
+			panic(err)
 		}
-		run(b)
+		run(batchSize)
 	}
-	_, e = setupFn.Call(ctx, uint64(rev))
-	if e != nil {
-		panic(e)
+	if _, err = setupFn.Call(ctx, uint64(rev)); err != nil {
+		panic(err)
 	}
-	rtest, err := m.ExportedFunction("boundary_smoke").Call(ctx)
-	if err != nil || len(rtest) != 1 || rtest[0] != 0 {
-		panic(fmt.Errorf("Wasm boundary smoke: %v %v", rtest, err))
+	smokeRes, err := mod.ExportedFunction("boundary_smoke").Call(ctx)
+	if err != nil || len(smokeRes) != 1 || smokeRes[0] != 0 {
+		panic(fmt.Errorf("Wasm boundary smoke: %v %v", smokeRes, err))
 	}
 	if op == ops.OpRead || op == ops.OpNoop {
-		run(ops.N)
+		run(ops.KeyCount)
 	}
-	bytes0, objects0 := ops.HeapTotals()
-	t := time.Now()
-	sum := run(total)
-	ns := time.Since(t).Nanoseconds()
-	bytes1, objects1 := ops.HeapTotals()
-	fmt.Printf("%d,%d,%d,%d\n", ns, sum, bytes1-bytes0, objects1-objects0)
+	bytesBefore, objectsBefore := ops.HeapTotals()
+	start := time.Now()
+	checksum := run(totalKeys)
+	elapsedNs := time.Since(start).Nanoseconds()
+	bytesAfter, objectsAfter := ops.HeapTotals()
+	fmt.Printf("%d,%d,%d,%d\n", elapsedNs, checksum, bytesAfter-bytesBefore, objectsAfter-objectsBefore)
 	if exitWithoutClose {
 		os.Exit(23)
 	}
@@ -105,54 +108,54 @@ type cachedGuestMemory struct {
 }
 
 // installStorageImport hosts one TreeDB capability; only synchronous returned values cross back.
-func installStorageImport(ctx context.Context, r wazero.Runtime, d *ops.DB) error {
+func installStorageImport(ctx context.Context, rt wazero.Runtime, db *ops.DB) error {
 	var memCache atomic.Pointer[cachedGuestMemory]
 	// Use the low-level operand stack rather than reflecting on a Go function for each key.
 	// Offsets and i32 arguments are validated before any byte is borrowed.
 	args := []api.ValueType{api.ValueTypeI64, api.ValueTypeI32, api.ValueTypeI32, api.ValueTypeI32, api.ValueTypeI32, api.ValueTypeI32, api.ValueTypeI32}
 	result := []api.ValueType{api.ValueTypeI32}
-	invalidResult := api.EncodeI32(ops.Invalid)
-	_, err := r.NewHostModuleBuilder("treedb").NewFunctionBuilder().WithGoModuleFunction(api.GoModuleFunc(
-		func(_ context.Context, m api.Module, s []uint64) {
-			h := s[0]
-			op := uint32(s[1])
-			n := uint32(s[2])
-			kw := uint32(s[3])
-			vw := uint32(s[4])
-			k := uint32(s[5])
-			v := uint32(s[6])
-			if h != 1 || !ops.ValidShape(int(n), int(kw), int(vw)) {
-				s[0] = invalidResult
+	invalidResult := api.EncodeI32(ops.StatusInvalid)
+	_, err := rt.NewHostModuleBuilder("treedb").NewFunctionBuilder().WithGoModuleFunction(api.GoModuleFunc(
+		func(_ context.Context, mod api.Module, stack []uint64) {
+			handle := stack[0]
+			op := uint32(stack[1])
+			batchSize := uint32(stack[2])
+			keyBytes := uint32(stack[3])
+			valueBytes := uint32(stack[4])
+			keyPtr := uint32(stack[5])
+			valPtr := uint32(stack[6])
+			if handle != 1 || !ops.ValidShape(int(batchSize), int(keyBytes), int(valueBytes)) {
+				stack[0] = invalidResult
 				return
 			}
 			var mem api.Memory
-			if c := memCache.Load(); c != nil && c.mod == m {
-				mem = c.mem
+			if cached := memCache.Load(); cached != nil && cached.mod == mod {
+				mem = cached.mem
 			} else {
-				mem = m.ExportedMemory("memory")
+				mem = mod.ExportedMemory("memory")
 				if mem == nil {
-					s[0] = invalidResult
+					stack[0] = invalidResult
 					return
 				}
-				memCache.Store(&cachedGuestMemory{mod: m, mem: mem})
+				memCache.Store(&cachedGuestMemory{mod: mod, mem: mem})
 			}
-			kLen := n * kw
-			vLen := n * vw
-			if vw != 0 && uint64(k) < uint64(v)+uint64(vLen) && uint64(v) < uint64(k)+uint64(kLen) {
-				s[0] = invalidResult
+			keyTotalBytes := batchSize * keyBytes
+			valTotalBytes := batchSize * valueBytes
+			if valueBytes != 0 && uint64(keyPtr) < uint64(valPtr)+uint64(valTotalBytes) && uint64(valPtr) < uint64(keyPtr)+uint64(keyTotalBytes) {
+				stack[0] = invalidResult
 				return
 			}
-			kb, ok := mem.Read(k, kLen)
+			keySlice, ok := mem.Read(keyPtr, keyTotalBytes)
 			if !ok {
-				s[0] = invalidResult
+				stack[0] = invalidResult
 				return
 			}
-			vb, ok := mem.Read(v, vLen)
+			valSlice, ok := mem.Read(valPtr, valTotalBytes)
 			if !ok {
-				s[0] = invalidResult
+				stack[0] = invalidResult
 				return
 			}
-			s[0] = api.EncodeI32(ops.IO(d, int(op), int(n), int(kw), int(vw), kb, vb))
+			stack[0] = api.EncodeI32(ops.IO(db, int(op), int(batchSize), int(keyBytes), int(valueBytes), keySlice, valSlice))
 		}), args, result).Export("tdb_io").Instantiate(ctx)
 	return err
 }

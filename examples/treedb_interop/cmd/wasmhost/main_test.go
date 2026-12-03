@@ -99,7 +99,7 @@ func TestImportRejectsGuestWithoutMemory(t *testing.T) {
 		t.Fatal(err)
 	}
 	ret, err := guest.ExportedFunction("probe").Call(ctx, 1, 0, 1, 8, 128, 0, 8)
-	if err != nil || len(ret) != 1 || int32(ret[0]) != ops.Invalid {
+	if err != nil || len(ret) != 1 || int32(ret[0]) != ops.StatusInvalid {
 		t.Fatalf("missing linear memory: %v %v", ret, err)
 	}
 }
@@ -166,8 +166,8 @@ func TestImportMemoryCacheMultiModuleIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 	ret, err = noMemGuest.ExportedFunction("probe").Call(ctx, 1, ops.OpNoop, 1, 8, 128, 0, 16)
-	if err != nil || int32(ret[0]) != ops.Invalid {
-		t.Fatalf("noMemGuest after valid guest: ret=%v err=%v want %d", ret, err, ops.Invalid)
+	if err != nil || int32(ret[0]) != ops.StatusInvalid {
+		t.Fatalf("noMemGuest after valid guest: ret=%v err=%v want %d", ret, err, ops.StatusInvalid)
 	}
 
 	// 3. Call from a second distinct valid-memory guest writing/reading its own linear memory.
@@ -214,8 +214,8 @@ func TestImportMemoryCacheSurvivesMemoryGrow(t *testing.T) {
 	}
 	// Address in page 1 (65536) must be rejected before grow.
 	ret, err = guest.ExportedFunction("probe").Call(ctx, 1, ops.OpNoop, 1, 8, 128, 65536, 65552)
-	if err != nil || int32(ret[0]) != ops.Invalid {
-		t.Fatalf("pre-grow OOB: ret=%v err=%v want %d", ret, err, ops.Invalid)
+	if err != nil || int32(ret[0]) != ops.StatusInvalid {
+		t.Fatalf("pre-grow OOB: ret=%v err=%v want %d", ret, err, ops.StatusInvalid)
 	}
 	// Grow by 1 page; cached api.Memory must observe the grown backing buffer.
 	ret, err = guest.ExportedFunction("grow").Call(ctx, 1)

@@ -56,7 +56,7 @@ func openSeededBrowserHostDB(tb testing.TB) (*ops.DB, []byte, []byte) {
 		tb.Fatal(err)
 	}
 	tb.Cleanup(func() { _ = d.Close() })
-	k, v := ops.Buffer(64, 0, true)
+	k, v := ops.FixtureBuffers(64, 0, true)
 	return d, k, v
 }
 
@@ -67,24 +67,24 @@ func TestBrowserHostGetContract(t *testing.T) {
 
 	// 1-key and 64-key valid reads.
 	for _, n := range []int{1, 64} {
-		req := httptest.NewRequest(http.MethodPost, "http://"+host+"/get", bytes.NewReader(k[:n*ops.K]))
+		req := httptest.NewRequest(http.MethodPost, "http://"+host+"/get", bytes.NewReader(k[:n*ops.KeyBytes]))
 		req.Host = host
 		req.Header.Set("Origin", "http://"+host)
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
 		if rec.Code != http.StatusOK {
-			t.Fatalf("width=%d status=%d want 200 body=%q", n, rec.Code, rec.Body.String())
+			t.Fatalf("batchSize=%d status=%d want 200 body=%q", n, rec.Code, rec.Body.String())
 		}
 		if gotCL := rec.Header().Get("Content-Length"); gotCL == "" {
-			t.Fatalf("width=%d missing explicit Content-Length", n)
+			t.Fatalf("batchSize=%d missing explicit Content-Length", n)
 		}
-		if !bytes.Equal(rec.Body.Bytes(), v[:n*ops.V]) {
-			t.Fatalf("width=%d response bytes mismatch", n)
+		if !bytes.Equal(rec.Body.Bytes(), v[:n*ops.ValueBytes]) {
+			t.Fatalf("batchSize=%d response bytes mismatch", n)
 		}
 	}
 
 	// Wrong-length value -> 500 (not 404).
-	if rc := ops.IO(d, ops.OpWrite, 1, ops.K, 4, []byte("shortkey"), []byte("tiny")); rc != 0 {
+	if rc := ops.IO(d, ops.OpWrite, 1, ops.KeyBytes, 4, []byte("shortkey"), []byte("tiny")); rc != 0 {
 		t.Fatalf("seed shortkey: %d", rc)
 	}
 	reqShort := httptest.NewRequest(http.MethodPost, "http://"+host+"/get", bytes.NewReader([]byte("shortkey")))
@@ -114,7 +114,7 @@ func TestBrowserHostGetContract(t *testing.T) {
 	}
 
 	// Empty, misaligned, and oversized (> 64*8 = 512 bytes, including exact +1 boundary 513) bodies -> 400.
-	for _, body := range [][]byte{{}, []byte("short"), make([]byte, maxGetBatch*ops.K+1), make([]byte, 65*ops.K)} {
+	for _, body := range [][]byte{{}, []byte("short"), make([]byte, maxBatchSize*ops.KeyBytes+1), make([]byte, 65*ops.KeyBytes)} {
 		req = httptest.NewRequest(http.MethodPost, "http://"+host+"/get", bytes.NewReader(body))
 		req.Host = host
 		rec = httptest.NewRecorder()
@@ -125,12 +125,12 @@ func TestBrowserHostGetContract(t *testing.T) {
 	}
 
 	// Short-chunked reader and erroring reader against readBounded.
-	req = httptest.NewRequest(http.MethodPost, "http://"+host+"/get", &chunkReader{data: k[:2*ops.K], step: 3})
+	req = httptest.NewRequest(http.MethodPost, "http://"+host+"/get", &chunkReader{data: k[:2*ops.KeyBytes], step: 3})
 	req.Host = host
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), v[:2*ops.V]) {
-		t.Fatalf("chunked body status=%d match=%v", rec.Code, bytes.Equal(rec.Body.Bytes(), v[:2*ops.V]))
+	if rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), v[:2*ops.ValueBytes]) {
+		t.Fatalf("chunked body status=%d match=%v", rec.Code, bytes.Equal(rec.Body.Bytes(), v[:2*ops.ValueBytes]))
 	}
 	req = httptest.NewRequest(http.MethodPost, "http://"+host+"/get", errReader{})
 	req.Host = host
@@ -141,7 +141,7 @@ func TestBrowserHostGetContract(t *testing.T) {
 	}
 
 	// Bad Host and bad Origin -> 403.
-	req = httptest.NewRequest(http.MethodPost, "http://evil.local/get", bytes.NewReader(k[:ops.K]))
+	req = httptest.NewRequest(http.MethodPost, "http://evil.local/get", bytes.NewReader(k[:ops.KeyBytes]))
 	req.Host = "evil.local"
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -149,7 +149,7 @@ func TestBrowserHostGetContract(t *testing.T) {
 		t.Fatalf("bad host status=%d want 403", rec.Code)
 	}
 
-	req = httptest.NewRequest(http.MethodPost, "http://"+host+"/get", bytes.NewReader(k[:ops.K]))
+	req = httptest.NewRequest(http.MethodPost, "http://"+host+"/get", bytes.NewReader(k[:ops.KeyBytes]))
 	req.Host = host
 	req.Header.Set("Origin", "http://evil.local")
 	rec = httptest.NewRecorder()
@@ -159,11 +159,11 @@ func TestBrowserHostGetContract(t *testing.T) {
 	}
 }
 
-func benchmarkBrowserHostGet(b *testing.B, width int) {
+func benchmarkBrowserHostGet(b *testing.B, batchSize int) {
 	d, k, _ := openSeededBrowserHostDB(b)
 	host := "127.0.0.1:43210"
 	h := newHandler(d, b.TempDir(), host)
-	payload := k[:width*ops.K]
+	payload := k[:batchSize*ops.KeyBytes]
 
 	// Reusable response writer to isolate handler allocations from httptest.ResponseRecorder growth.
 	var hdr = make(http.Header)
@@ -179,12 +179,12 @@ func benchmarkBrowserHostGet(b *testing.B, width int) {
 		rw.code = 0
 		rw.n = 0
 		h.ServeHTTP(rw, req)
-		if rw.code != http.StatusOK || rw.n != width*ops.V {
+		if rw.code != http.StatusOK || rw.n != batchSize*ops.ValueBytes {
 			b.Fatalf("code=%d n=%d", rw.code, rw.n)
 		}
 	}
 	b.StopTimer()
-	b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*width), "ns/key")
+	b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*batchSize), "ns/key")
 }
 
 type discardResponseWriter struct {

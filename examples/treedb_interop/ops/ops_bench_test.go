@@ -25,16 +25,16 @@ func openSeededBenchDB(b *testing.B, reopen bool) (*DB, []byte, []byte) {
 		}
 	}
 	b.Cleanup(func() { _ = d.Close() })
-	k, v := Buffer(N, 0, true)
+	k, v := FixtureBuffers(KeyCount, 0, true)
 	return d, k, v
 }
 
-func benchmarkIORead(b *testing.B, op, width int, reopen bool) {
+func benchmarkIORead(b *testing.B, op, batchSize int, reopen bool) {
 	d, k, _ := openSeededBenchDB(b, reopen)
-	out := make([]byte, width*V)
+	out := make([]byte, batchSize*ValueBytes)
 	// Warm read path.
-	for i := 0; i < N; i += width {
-		if rc := IO(d, op, width, K, V, k[i*K:(i+width)*K], out); rc != int32(width*V) {
+	for i := 0; i < KeyCount; i += batchSize {
+		if rc := IO(d, op, batchSize, KeyBytes, ValueBytes, k[i*KeyBytes:(i+batchSize)*KeyBytes], out); rc != int32(batchSize*ValueBytes) {
 			b.Fatalf("warmup rc=%d", rc)
 		}
 	}
@@ -42,9 +42,9 @@ func benchmarkIORead(b *testing.B, op, width int, reopen bool) {
 	b.ResetTimer()
 	var sink int32
 	for i := 0; i < b.N; i++ {
-		s := (i * width) & (N - 1)
-		rc := IO(d, op, width, K, V, k[s*K:(s+width)*K], out)
-		if rc != int32(width*V) {
+		s := (i * batchSize) & (KeyCount - 1)
+		rc := IO(d, op, batchSize, KeyBytes, ValueBytes, k[s*KeyBytes:(s+batchSize)*KeyBytes], out)
+		if rc != int32(batchSize*ValueBytes) {
 			b.Fatalf("rc=%d", rc)
 		}
 		sink += rc
@@ -53,7 +53,7 @@ func benchmarkIORead(b *testing.B, op, width int, reopen bool) {
 	if sink == 0 {
 		b.Fatal("unexpected zero sink")
 	}
-	b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*width), "ns/key")
+	b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*batchSize), "ns/key")
 }
 
 func BenchmarkIO_Noop_1(b *testing.B)    { benchmarkIORead(b, OpNoop, 1, true) }
@@ -66,25 +66,25 @@ func BenchmarkIO_DirtyGet_64(b *testing.B) {
 	benchmarkIORead(b, OpRead, 64, false)
 }
 
-func benchmarkIOSyncUpdate(b *testing.B, width int) {
+func benchmarkIOSyncUpdate(b *testing.B, batchSize int) {
 	d, k, v := openSeededBenchDB(b, true)
-	for i := 0; i < N; i++ {
-		v[i*V] ^= 1
+	for i := 0; i < KeyCount; i++ {
+		v[i*ValueBytes] ^= 1
 	}
 	// Warm up one write batch so steady-state per-op allocations are isolated.
-	if rc := IO(d, OpWrite, width, K, V, k[:width*K], v[:width*V]); rc != 0 {
+	if rc := IO(d, OpWrite, batchSize, KeyBytes, ValueBytes, k[:batchSize*KeyBytes], v[:batchSize*ValueBytes]); rc != 0 {
 		b.Fatalf("warmup write rc=%d", rc)
 	}
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		s := (i * width) & (N - 1)
-		if rc := IO(d, OpWrite, width, K, V, k[s*K:(s+width)*K], v[s*V:(s+width)*V]); rc != 0 {
+		s := (i * batchSize) & (KeyCount - 1)
+		if rc := IO(d, OpWrite, batchSize, KeyBytes, ValueBytes, k[s*KeyBytes:(s+batchSize)*KeyBytes], v[s*ValueBytes:(s+batchSize)*ValueBytes]); rc != 0 {
 			b.Fatalf("write rc=%d", rc)
 		}
 	}
 	b.StopTimer()
-	b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*width), "ns/key")
+	b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*batchSize), "ns/key")
 }
 
 func BenchmarkIO_SyncUpdate_1(b *testing.B)  { benchmarkIOSyncUpdate(b, 1) }
