@@ -1481,6 +1481,9 @@ func bsonPredicateArrayToQueryValues(field string, v bson.RawValue, postGroup bo
 
 func compileMongoFieldPredicate(field string, val bson.RawValue, postGroup bool) (*query.Expr, error) {
 	fieldExpr := query.Field(field)
+	if !postGroup && strings.Contains(field, ".") {
+		fieldExpr = query.Call("MONGO_PATH", query.Field("_doc"), query.Lit(query.StringValue(field)))
+	}
 	if val.Type == bson.TypeEmbeddedDocument {
 		subDoc := val.Document()
 		elems, err := subDoc.Elements()

@@ -331,6 +331,9 @@ func (t *arenaGroupTable) updateAggState(st *aggState, v Value) error {
 			st.count++
 			if st.hasFloat {
 				st.sumFloat += float64(v.I64)
+			} else if (v.I64 > 0 && st.sumInt > math.MaxInt64-v.I64) || (v.I64 < 0 && st.sumInt < math.MinInt64-v.I64) {
+				st.sumFloat = float64(st.sumInt) + float64(v.I64)
+				st.hasFloat = true
 			} else {
 				st.sumInt += v.I64
 			}
@@ -522,6 +525,9 @@ func (t *arenaGroupTable) mergeAggState(dst, src *aggState) error {
 			} else {
 				dst.sumFloat += float64(src.sumInt)
 			}
+		} else if (src.sumInt > 0 && dst.sumInt > math.MaxInt64-src.sumInt) || (src.sumInt < 0 && dst.sumInt < math.MinInt64-src.sumInt) {
+			dst.sumFloat = float64(dst.sumInt) + float64(src.sumInt)
+			dst.hasFloat = true
 		} else {
 			dst.sumInt += src.sumInt
 		}

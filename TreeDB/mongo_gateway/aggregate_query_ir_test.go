@@ -2491,3 +2491,73 @@ func TestMongoGatewayAggregateReviewFixesRound10(t *testing.T) {
 		}
 	})
 }
+
+func TestMongoGatewayAggregateReviewFixesRound11(t *testing.T) {
+	_, client, cleanup := startOfficialDriverServerWithOptions(t, collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	// 1. Dotted $match path traversing array of embedded documents must match
+	//    on the IR path (e.g., followed by $set).
+	t.Run("DottedMatchArrayTraversal", func(t *testing.T) {
+		coll := client.Database("r11agg").Collection("items")
+		if _, err := coll.InsertMany(ctx, []any{
+			bson.D{{Key: "_id", Value: "d1"}, {Key: "items", Value: bson.A{
+				bson.D{{Key: "sku", Value: "a"}, {Key: "qty", Value: int32(2)}},
+				bson.D{{Key: "sku", Value: "b"}, {Key: "qty", Value: int32(5)}},
+			}}},
+			bson.D{{Key: "_id", Value: "d2"}, {Key: "items", Value: bson.A{
+				bson.D{{Key: "sku", Value: "c"}, {Key: "qty", Value: int32(1)}},
+			}}},
+		}); err != nil {
+			t.Fatalf("InsertMany: %v", err)
+		}
+		cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$match", Value: bson.D{{Key: "items.sku", Value: "a"}}}},
+			{{Key: "$set", Value: bson.D{{Key: "z", Value: int32(1)}}}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate dotted array match: %v", err)
+		}
+		var rows []bson.M
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("All: %v", err)
+		}
+		if len(rows) != 1 || rows[0]["_id"] != "d1" || rows[0]["z"] != int64(1) {
+			t.Fatalf("got %+v, want [d1 with z=1]", rows)
+		}
+	})
+
+	// 2. $sum over overflowing int64 values must promote to float64 instead of wrapping negative.
+	t.Run("OverflowingSumPromotesToFloat64", func(t *testing.T) {
+		coll := client.Database("r11agg").Collection("sums")
+		if _, err := coll.InsertMany(ctx, []any{
+			bson.D{{Key: "_id", Value: "s1"}, {Key: "x", Value: int64(math.MaxInt64)}},
+			bson.D{{Key: "_id", Value: "s2"}, {Key: "x", Value: int64(1)}},
+		}); err != nil {
+			t.Fatalf("InsertMany: %v", err)
+		}
+		cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$group", Value: bson.D{
+				{Key: "_id", Value: nil},
+				{Key: "s", Value: bson.D{{Key: "$sum", Value: "$x"}}},
+			}}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate overflowing $sum: %v", err)
+		}
+		var rows []bson.M
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("All: %v", err)
+		}
+		if len(rows) != 1 {
+			t.Fatalf("got %d rows, want 1", len(rows))
+		}
+		f, ok := rows[0]["s"].(float64)
+		if !ok || f <= 0 {
+			t.Fatalf("got s=%T(%v), want positive float64", rows[0]["s"], rows[0]["s"])
+		}
+	})
+}

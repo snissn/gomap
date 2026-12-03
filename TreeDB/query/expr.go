@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/buger/jsonparser"
+	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
 )
 
 // ExprKind discriminates AST expression node kinds.
@@ -172,6 +173,7 @@ const (
 	fnMeta
 	fnMongoConcat
 	fnMakeArray
+	fnMongoPath
 )
 
 func lookupFuncID(name string) (funcID, bool) {
@@ -208,6 +210,8 @@ func lookupFuncID(name string) (funcID, bool) {
 		return fnMongoConcat, true
 	case "MAKE_ARRAY":
 		return fnMakeArray, true
+	case "MONGO_PATH":
+		return fnMongoPath, true
 	default:
 		return 0, false
 	}
@@ -395,7 +399,7 @@ func CompileExpr(e *Expr, resolveSlot func(path string) int, params []Value) (*C
 			args[i] = ca
 		}
 		ce := &CompiledExpr{kind: ExprFunc, fn: fid, args: args}
-		if fid == fnJSONExtract && len(args) == 2 && args[1].kind == ExprLiteral && args[1].lit.Kind == KindString {
+		if (fid == fnJSONExtract || fid == fnMongoPath) && len(args) == 2 && args[1].kind == ExprLiteral && args[1].lit.Kind == KindString {
 			p := strings.TrimPrefix(args[1].lit.AsString(), "$.")
 			p = strings.TrimPrefix(p, "$")
 			if p != "" {
@@ -1255,6 +1259,32 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 		}
 		return ArrayValue(elems), nil
 
+	case fnMongoPath:
+		if len(ce.args) != 2 {
+			return MissingValue(), nil
+		}
+		docVal, err := ce.args[0].Eval(tuple, meta, arena, semantics)
+		if err != nil {
+			return Value{}, err
+		}
+		if docVal.IsNullOrMissing() {
+			return MissingValue(), nil
+		}
+		pathParts := ce.jsonPath
+		if len(pathParts) == 0 {
+			pv, err := ce.args[1].Eval(tuple, meta, arena, semantics)
+			if err != nil {
+				return Value{}, err
+			}
+			p := strings.TrimPrefix(pv.AsString(), "$.")
+			p = strings.TrimPrefix(p, "$")
+			if p == "" {
+				return docVal, nil
+			}
+			pathParts = strings.Split(p, ".")
+		}
+		return evalMongoPathValue(docVal, pathParts, arena)
+
 	case fnMeta:
 		if len(ce.args) != 1 {
 			return NullValue(), nil
@@ -1452,5 +1482,184 @@ func parseJSONParserValue(raw []byte, dt jsonparser.ValueType, arena *ByteArena)
 		return ObjectValue(kv), nil
 	default:
 		return NullValue(), nil
+	}
+}
+
+func evalMongoPathValue(docVal Value, parts []string, arena *ByteArena) (Value, error) {
+	if len(parts) == 0 {
+		return docVal, nil
+	}
+	switch docVal.Kind {
+	case KindBytes:
+		raw := docVal.Bytes
+		if len(raw) == 0 {
+			return MissingValue(), nil
+		}
+		if raw[0] == '{' || raw[0] == '[' {
+			dt := jsonparser.Object
+			if raw[0] == '[' {
+				dt = jsonparser.Array
+			}
+			parsed, err := parseJSONParserValue(raw, dt, arena)
+			if err != nil {
+				return MissingValue(), nil
+			}
+			return evalMongoPathValue(parsed, parts, arena)
+		}
+		var out []Value
+		traversedArray := false
+		if err := traverseBSONDocMongoPath(bsoncore.Document(raw), parts, arena, &out, &traversedArray); err != nil {
+			return Value{}, err
+		}
+		if len(out) == 0 {
+			return MissingValue(), nil
+		}
+		if !traversedArray && len(out) == 1 {
+			return out[0], nil
+		}
+		return ArrayValue(out), nil
+	case KindObject, KindArray:
+		var out []Value
+		traversedArray := false
+		traverseValueMongoPath(docVal, parts, &out, &traversedArray)
+		if len(out) == 0 {
+			return MissingValue(), nil
+		}
+		if !traversedArray && len(out) == 1 {
+			return out[0], nil
+		}
+		return ArrayValue(out), nil
+	default:
+		return MissingValue(), nil
+	}
+}
+
+func parseNonNegArrayIndex(s string) (int, bool) {
+	if len(s) == 0 {
+		return 0, false
+	}
+	if len(s) > 1 && s[0] == '0' {
+		return 0, false
+	}
+	n := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		n = n*10 + int(c-'0')
+		if n < 0 {
+			return 0, false
+		}
+	}
+	return n, true
+}
+
+func appendMongoPathLeaf(v Value, traversedArray bool, out *[]Value) {
+	if traversedArray && v.Kind == KindArray {
+		*out = append(*out, v.Elems...)
+		return
+	}
+	*out = append(*out, v)
+}
+
+func traverseBSONDocMongoPath(doc bsoncore.Document, parts []string, arena *ByteArena, out *[]Value, traversedArray *bool) error {
+	if len(parts) == 0 {
+		return nil
+	}
+	rv, err := doc.LookupErr(parts[0])
+	if err != nil {
+		return nil
+	}
+	if len(parts) == 1 {
+		qv, err := bsonCoreValueToQueryValue(rv, arena)
+		if err != nil {
+			return err
+		}
+		appendMongoPathLeaf(qv, *traversedArray, out)
+		return nil
+	}
+	rest := parts[1:]
+	switch rv.Type {
+	case bsoncore.TypeEmbeddedDocument:
+		return traverseBSONDocMongoPath(rv.Document(), rest, arena, out, traversedArray)
+	case bsoncore.TypeArray:
+		return traverseBSONArrayMongoPath(rv.Array(), rest, arena, out, traversedArray)
+	default:
+		return nil
+	}
+}
+
+func traverseBSONArrayMongoPath(arr bsoncore.Array, parts []string, arena *ByteArena, out *[]Value, traversedArray *bool) error {
+	if len(parts) == 0 {
+		return nil
+	}
+	vals, err := arr.Values()
+	if err != nil {
+		return nil
+	}
+	if idx, ok := parseNonNegArrayIndex(parts[0]); ok && idx < len(vals) {
+		ev := vals[idx]
+		if len(parts) == 1 {
+			qv, err := bsonCoreValueToQueryValue(ev, arena)
+			if err != nil {
+				return err
+			}
+			appendMongoPathLeaf(qv, *traversedArray, out)
+		} else {
+			rest := parts[1:]
+			switch ev.Type {
+			case bsoncore.TypeEmbeddedDocument:
+				if err := traverseBSONDocMongoPath(ev.Document(), rest, arena, out, traversedArray); err != nil {
+					return err
+				}
+			case bsoncore.TypeArray:
+				*traversedArray = true
+				if err := traverseBSONArrayMongoPath(ev.Array(), rest, arena, out, traversedArray); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	for _, ev := range vals {
+		switch ev.Type {
+		case bsoncore.TypeEmbeddedDocument:
+			*traversedArray = true
+			if err := traverseBSONDocMongoPath(ev.Document(), parts, arena, out, traversedArray); err != nil {
+				return err
+			}
+		case bsoncore.TypeArray:
+			*traversedArray = true
+			if err := traverseBSONArrayMongoPath(ev.Array(), parts, arena, out, traversedArray); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func traverseValueMongoPath(v Value, parts []string, out *[]Value, traversedArray *bool) {
+	if len(parts) == 0 {
+		appendMongoPathLeaf(v, *traversedArray, out)
+		return
+	}
+	switch v.Kind {
+	case KindObject:
+		for i := 0; i+1 < len(v.Elems); i += 2 {
+			if v.Elems[i].AsStringUnsafe() == parts[0] {
+				traverseValueMongoPath(v.Elems[i+1], parts[1:], out, traversedArray)
+				return
+			}
+		}
+	case KindArray:
+		if idx, ok := parseNonNegArrayIndex(parts[0]); ok && idx < len(v.Elems) {
+			traverseValueMongoPath(v.Elems[idx], parts[1:], out, traversedArray)
+		}
+		for _, elem := range v.Elems {
+			if elem.Kind == KindObject || elem.Kind == KindArray {
+				*traversedArray = true
+				traverseValueMongoPath(elem, parts, out, traversedArray)
+			}
+		}
 	}
 }
