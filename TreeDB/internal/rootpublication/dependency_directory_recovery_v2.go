@@ -10,10 +10,20 @@ import (
 )
 
 // ErrRemoteResourceAdmitted is returned by a read-only directory recovery admit
-// callback when a ResourceValueLog or ResourceOuterLeafLog entry has been
-// validated against an already-registered remote io.ReaderAt segment (so it has
-// no local *os.File token to pin in the StableResourceSet).
+// callback when a remote-backed resource (value-log, outer-leaf, or column
+// asset) has been validated against an already-registered remote io.ReaderAt
+// (so it has no local *os.File token to pin in the StableResourceSet).
 var ErrRemoteResourceAdmitted = errors.New("rootpublication: remote read-only resource admitted")
+
+func isRemoteAdmissibleResourceKindV2(kind ResourceKind) bool {
+	switch kind {
+	case ResourceValueLog, ResourceOuterLeafLog, ResourceOuterLeafPack,
+		ResourceColumnAsset, ResourceTypedColumnAsset, ResourceVectorGraphPack:
+		return true
+	default:
+		return false
+	}
+}
 
 // RecoverDependencyDirectoryV2 admits physical handles before streaming their
 // logical records. Only physical entries and per-field counts/commitments are
@@ -32,7 +42,12 @@ func RecoverDependencyDirectoryV2(directory *DependencyDirectoryV2, admit func(D
 		index    int
 		physical DependencyManifestEntryV1
 	}
+	type remoteRecoveredEntry struct {
+		physical     DependencyManifestEntryV1
+		logicalCount int
+	}
 	owners := make(map[string]recoveredEntry)
+	remoteOwners := make(map[string]*remoteRecoveredEntry)
 	err := directory.Walk(func(key, value []byte) error {
 		if key[0] == dependencyPhysicalKeyV2 {
 			physical, err := DecodeDependencyPhysicalV2(key, value)
@@ -40,10 +55,11 @@ func RecoverDependencyDirectoryV2(directory *DependencyDirectoryV2, admit func(D
 				return err
 			}
 			admitted, err := admit(physical)
-			if errors.Is(err, ErrRemoteResourceAdmitted) && (physical.Kind == ResourceValueLog || physical.Kind == ResourceOuterLeafLog || physical.Kind == ResourceOuterLeafPack) {
+			if errors.Is(err, ErrRemoteResourceAdmitted) && isRemoteAdmissibleResourceKindV2(physical.Kind) {
 				if admitted != nil {
 					admitted.Release()
 				}
+				remoteOwners[string(key)] = &remoteRecoveredEntry{physical: physical}
 				return nil
 			}
 			if err != nil {
@@ -96,6 +112,16 @@ func RecoverDependencyDirectoryV2(directory *DependencyDirectoryV2, admit func(D
 		if err != nil {
 			return err
 		}
+		if remoteItem, isRemote := remoteOwners[string(owner)]; isRemote {
+			if err := validate(nil, remoteItem.physical, obligation); err != nil {
+				return err
+			}
+			if remoteItem.logicalCount == int(^uint(0)>>1) {
+				return ErrDependencyManifestFormat
+			}
+			remoteItem.logicalCount++
+			return nil
+		}
 		item, found := owners[string(owner)]
 		if !found {
 			return ErrUnresolvedResource
@@ -119,6 +145,11 @@ func RecoverDependencyDirectoryV2(directory *DependencyDirectoryV2, admit func(D
 	}
 	for _, entry := range builder.entries {
 		if dependencyKindRequiresLogicalV2(entry.token.kind) && entry.logicalObligations.count == 0 {
+			return nil, ErrUnresolvedResource
+		}
+	}
+	for _, remoteItem := range remoteOwners {
+		if dependencyKindRequiresLogicalV2(remoteItem.physical.Kind) && remoteItem.logicalCount == 0 {
 			return nil, ErrUnresolvedResource
 		}
 	}
