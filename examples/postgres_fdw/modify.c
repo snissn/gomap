@@ -84,6 +84,7 @@ static void begin(ModifyTableState *mt, ResultRelInfo *r, List *priv, int i, int
 							   "statement are unsupported")));
 	if (flags & EXEC_FLAG_EXPLAIN_ONLY)
 		return;
+	t_check_nested_writer(mt->ps.state);
 	t_store(r->ri_RelationDesc, true);
 	enter_writer(mt->ps.state);
 	if (mt->operation == CMD_UPDATE || mt->operation == CMD_DELETE)
@@ -136,6 +137,7 @@ static void begin_insert(ModifyTableState *mt, ResultRelInfo *r)
 	if (r->ri_RootResultRelInfo)
 		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 						errmsg("TreeDB foreign partition routing is unsupported")));
+	t_check_nested_writer(mt->ps.state);
 	t_store(r->ri_RelationDesc, true);
 	enter_writer(mt->ps.state);
 }

@@ -4,6 +4,8 @@
 #include "access/reloptions.h"
 #include "access/xact.h"
 #include "catalog/pg_foreign_table_d.h"
+#include "catalog/pg_class_d.h"
+#include "executor/executor.h"
 #include "catalog/pg_type_d.h"
 #include "commands/defrem.h"
 #include "common/hashfn.h"
@@ -33,6 +35,57 @@ static bool loaded, writing, trace_timing;
 static char pinned[49];
 static LOCKTAG pin_tag;
 static char owned[49];
+
+typedef struct TreeExecFrame
+{
+	QueryDesc *query;
+	struct TreeExecFrame *parent;
+} TreeExecFrame;
+static TreeExecFrame *running;
+static ExecutorRun_hook_type prior_executor_run;
+
+static void run_executor(QueryDesc *query, ScanDirection direction, uint64 count, bool execute_once)
+{
+	TreeExecFrame frame = {query, running};
+	running = &frame;
+	PG_TRY();
+	{
+		if (prior_executor_run)
+			prior_executor_run(query, direction, count, execute_once);
+		else
+			standard_ExecutorRun(query, direction, count, execute_once);
+	}
+	PG_FINALLY();
+	{
+		running = frame.parent;
+	}
+	PG_END_TRY();
+}
+
+/*
+ * Init of a nested modifying executor can occur while the surrounding SELECT
+ * is running a volatile SQL function. A scan in the outer SELECT may not
+ * have fetched its first row, so checking only the currently open native
+ * cursors would miss it. Bound the guard to actively running executors, not
+ * idle portals or subsequent statements in the same transaction.
+ */
+void t_check_nested_writer(EState *estate)
+{
+	TreeExecFrame *frame;
+	for (frame = running; frame; frame = frame->parent)
+	{
+		ListCell *lc;
+		if (frame->query->estate == estate)
+			continue;
+		foreach (lc, frame->query->plannedstmt->rtable)
+		{
+			RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
+			if (rte->rtekind == RTE_RELATION && rte->relkind == RELKIND_FOREIGN_TABLE)
+				ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+								errmsg("nested TreeDB write inside a foreign-table query is unsupported")));
+		}
+	}
+}
 
 static void load_bridge(void)
 {
@@ -154,6 +207,9 @@ static void finish(XactEvent event, void *unused)
 void _PG_init(void)
 {
 	RegisterXactCallback(finish, NULL);
+	/* Install before execution of a plan that has referenced our handler. */
+	prior_executor_run = ExecutorRun_hook;
+	ExecutorRun_hook = run_executor;
 	before_shmem_exit(close_session, (Datum)0);
 	DefineCustomBoolVariable(
 		"treedb_fdw.log_timing",

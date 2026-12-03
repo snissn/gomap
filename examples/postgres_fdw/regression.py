@@ -85,6 +85,24 @@ def run(args):
         assert rows(
             "SELECT id,bucket FROM foreign_t WHERE id IN (2,3) ORDER BY id"
         ) == [(b"2", b"5"), (b"3", b"9")]
+        # Reverse direction: a VOLATILE function may begin a write while
+        # the outer SELECT is already running, but before the target scan
+        # has fetched any row. This must not expose a partial outer snapshot.
+        q(
+            "CREATE FUNCTION bump() RETURNS bigint LANGUAGE plpgsql VOLATILE AS $$ "
+            "BEGIN UPDATE foreign_t SET bucket=bucket+30 WHERE id=2; RETURN 2; END $$"
+        )
+        fails(
+            "SELECT f.bucket FROM (SELECT bump() AS wanted OFFSET 0) s "
+            "CROSS JOIN LATERAL (SELECT bucket FROM foreign_t WHERE id=s.wanted OFFSET 0) f",
+            "nested TreeDB write",
+        )
+        assert db.scalar("SELECT bucket FROM foreign_t WHERE id=2") == b"5"
+        q("BEGIN")
+        assert db.scalar("SELECT bump()") == b"2"
+        assert db.scalar("SELECT bucket FROM foreign_t WHERE id=2") == b"35"
+        q("ROLLBACK")
+        assert db.scalar("SELECT bucket FROM foreign_t WHERE id=2") == b"5"
         q("BEGIN")
         q("UPDATE foreign_t SET bucket=bucket+1 WHERE bucket=5")
         assert rows("SELECT id FROM foreign_t WHERE bucket=5") == []

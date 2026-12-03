@@ -14,6 +14,7 @@ extern __typeof__(&fdw_mutate) t_mutate;
 void t_check(char *error, int code);
 void t_store(Relation rel, bool write);
 void t_check_estate(EState *state);
+void t_check_nested_writer(EState *estate);
 bool t_point_row(int64_t id, TupleTableSlot *slot);
 void t_register_scans(FdwRoutine *r);
 void t_register_writes(FdwRoutine *r);
