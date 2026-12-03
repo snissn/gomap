@@ -322,6 +322,9 @@ func (s *Server) compileMongoAggregatePipeline(
 				}
 			}
 			for _, ne := range stageExprs {
+				if ne.Name == "_id" {
+					compiled.idIsIdentity = false
+				}
 				compiled.plan.PreProject = append(compiled.plan.PreProject, ne)
 				addOverlay(ne.Name, query.Field(ne.Name))
 			}
@@ -428,7 +431,7 @@ func (s *Server) compileMongoAggregatePipeline(
 				hasFinalProj = true
 				compiled.outputMode = aggOutputProjection
 				compiled.includeID = parsedProj.includeID
-				compiled.idIsIdentity = parsedProj.includeID
+				compiled.idIsIdentity = compiled.idIsIdentity && parsedProj.includeID
 				for _, ne := range parsedProj.namedExprs {
 					isIdent := ne.Expr != nil && ne.Expr.Kind == query.ExprFieldRef && ne.Expr.Path == ne.Name
 					if !isIdent {
@@ -927,6 +930,9 @@ func parseUnwindStage(val bson.RawValue) (*query.UnnestSpec, error) {
 			return nil, errors.New("Mongo gateway aggregate $unwind path must start with '$'")
 		}
 		path := s[1:]
+		if strings.Contains(path, ".") {
+			return nil, fmt.Errorf("Mongo gateway aggregate $unwind does not support dotted nested path %q", path)
+		}
 		return &query.UnnestSpec{Path: path, Alias: path}, nil
 	}
 	doc, ok := val.DocumentOK()
@@ -944,6 +950,9 @@ func parseUnwindStage(val bson.RawValue) (*query.UnnestSpec, error) {
 			s, ok := elem.Value().StringValueOK()
 			if !ok || !strings.HasPrefix(s, "$") || len(s) < 2 {
 				return nil, errors.New("Mongo gateway aggregate $unwind.path must start with '$'")
+			}
+			if strings.Contains(s[1:], ".") {
+				return nil, fmt.Errorf("Mongo gateway aggregate $unwind does not support dotted nested path %q", s[1:])
 			}
 			spec.Path = s[1:]
 			spec.Alias = spec.Path

@@ -575,7 +575,7 @@ func (cp *CompiledPlan) processSearchHits(ctx context.Context, hits []searchHitD
 			for k, pp := range cp.preProject {
 				savedPreProject[k] = scratch.Tuple[pp.slotIdx]
 			}
-			err := streamUnnestDocument(docFmt, h.doc, unnestParts, cp.plan.Unnest.PreserveEmpty, mat, scratch, func(elem Value, idx int64) error {
+			err := streamUnnestDocument(docFmt, h.doc, unnestParts, cp.plan.Unnest.PreserveEmpty, cp.opts.NullSemantics == NullSemanticsMongo, mat, scratch, func(elem Value, idx int64) error {
 				for k, pp := range cp.preProject {
 					scratch.Tuple[pp.slotIdx] = savedPreProject[k]
 				}
@@ -1482,7 +1482,7 @@ func (cp *CompiledPlan) execParallelProjectedScan(ctx context.Context, stats *Ex
 				for k, pp := range cp.preProject {
 					savedPreProject[k] = scratch.Tuple[pp.slotIdx]
 				}
-				err = streamUnnestDocument(docFmt, rec.Document, unnestParts, cp.plan.Unnest.PreserveEmpty, mat, scratch, func(elem Value, idx int64) error {
+				err = streamUnnestDocument(docFmt, rec.Document, unnestParts, cp.plan.Unnest.PreserveEmpty, cp.opts.NullSemantics == NullSemanticsMongo, mat, scratch, func(elem Value, idx int64) error {
 					if canEarlyStop && emitCount.Load() >= earlyStopTarget {
 						return errUnnestEarlyStop
 					}

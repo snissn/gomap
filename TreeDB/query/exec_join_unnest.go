@@ -22,13 +22,14 @@ func streamUnnestDocument(
 	doc []byte,
 	pathParts []string,
 	preserveEmpty bool,
+	preserveScalar bool,
 	mat *collections.StoredDocumentJSONMaterializer,
 	scratch *ExecutorScratch,
 	emit func(elem Value, idx int64) error,
 ) error {
 	switch format {
 	case collections.DocumentFormatBSON:
-		return streamUnnestBSON(doc, pathParts, preserveEmpty, &scratch.RowArena, emit)
+		return streamUnnestBSON(doc, pathParts, preserveEmpty, preserveScalar, &scratch.RowArena, emit)
 	case collections.DocumentFormatTemplateV1:
 		if mat == nil {
 			return fmt.Errorf("%w: template-v1 unnest requires JSON materializer", ErrUnsupportedPlan)
@@ -38,9 +39,9 @@ func streamUnnestDocument(
 		if err != nil {
 			return err
 		}
-		return streamUnnestJSON(scratch.JSONBuf, pathParts, preserveEmpty, &scratch.RowArena, emit)
+		return streamUnnestJSON(scratch.JSONBuf, pathParts, preserveEmpty, preserveScalar, &scratch.RowArena, emit)
 	default:
-		return streamUnnestJSON(doc, pathParts, preserveEmpty, &scratch.RowArena, emit)
+		return streamUnnestJSON(doc, pathParts, preserveEmpty, preserveScalar, &scratch.RowArena, emit)
 	}
 }
 
@@ -48,11 +49,25 @@ func streamUnnestJSON(
 	doc []byte,
 	pathParts []string,
 	preserveEmpty bool,
+	preserveScalar bool,
 	arena *ByteArena,
 	emit func(elem Value, idx int64) error,
 ) error {
 	raw, dt, _, err := jsonparser.Get(doc, pathParts...)
-	if err != nil || dt != jsonparser.Array {
+	if err != nil {
+		if preserveEmpty {
+			return emit(NullValue(), -1)
+		}
+		return nil
+	}
+	if dt != jsonparser.Array {
+		if preserveScalar && dt != jsonparser.Null && dt != jsonparser.NotExist {
+			v, perr := parseJSONParserValue(raw, dt, arena)
+			if perr != nil {
+				return perr
+			}
+			return emit(v, -1)
+		}
 		if preserveEmpty {
 			return emit(NullValue(), -1)
 		}
@@ -95,11 +110,25 @@ func streamUnnestBSON(
 	doc []byte,
 	pathParts []string,
 	preserveEmpty bool,
+	preserveScalar bool,
 	arena *ByteArena,
 	emit func(elem Value, idx int64) error,
 ) error {
 	rv, err := bsoncore.Document(doc).LookupErr(pathParts...)
-	if err != nil || rv.Type != bsoncore.TypeArray {
+	if err != nil {
+		if preserveEmpty {
+			return emit(NullValue(), -1)
+		}
+		return nil
+	}
+	if rv.Type != bsoncore.TypeArray {
+		if preserveScalar && rv.Type != bsoncore.TypeNull && rv.Type != bsoncore.TypeUndefined {
+			v, verr := bsonCoreValueToQueryValue(rv, arena)
+			if verr != nil {
+				return verr
+			}
+			return emit(v, -1)
+		}
 		if preserveEmpty {
 			return emit(NullValue(), -1)
 		}

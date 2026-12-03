@@ -1726,3 +1726,64 @@ func TestMongoGatewayAggregateReviewFixesRound1(t *testing.T) {
 		}
 	})
 }
+
+func TestMongoGatewayAggregateReviewFixesRound2(t *testing.T) {
+	_, client, cleanup := startOfficialDriverServerWithOptions(t, collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	coll := client.Database("r2agg").Collection("docs")
+	if _, err := coll.InsertMany(ctx, []any{
+		bson.D{{Key: "_id", Value: "orig1"}, {Key: "scalar", Value: int32(7)}, {Key: "a", Value: bson.D{{Key: "b", Value: bson.A{int32(1), int32(2)}}}}},
+	}); err != nil {
+		t.Fatalf("InsertMany: %v", err)
+	}
+
+	t.Run("RejectDottedUnwind", func(t *testing.T) {
+		if _, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$unwind", Value: "$a.b"}},
+		}); err == nil {
+			t.Fatalf("expected error for dotted $unwind path")
+		}
+		if _, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$unwind", Value: bson.D{{Key: "path", Value: "$a.b"}}}},
+		}); err == nil {
+			t.Fatalf("expected error for dotted $unwind document path")
+		}
+	})
+
+	t.Run("UnwindPreservesScalar", func(t *testing.T) {
+		cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$unwind", Value: "$scalar"}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate $unwind scalar: %v", err)
+		}
+		var rows []bson.M
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("All: %v", err)
+		}
+		if len(rows) != 1 || toInt64Test(rows[0]["scalar"]) != 7 {
+			t.Fatalf("got %+v, want 1 row with scalar=7", rows)
+		}
+	})
+
+	t.Run("SetIDThenProjectID", func(t *testing.T) {
+		cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$set", Value: bson.D{{Key: "_id", Value: "replacement"}}}},
+			{{Key: "$project", Value: bson.D{{Key: "_id", Value: int32(1)}}}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate $set _id + $project _id: %v", err)
+		}
+		var rows []bson.M
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("All: %v", err)
+		}
+		if len(rows) != 1 || rows[0]["_id"] != "replacement" {
+			t.Fatalf("got %+v, want _id=replacement", rows)
+		}
+	})
+}
