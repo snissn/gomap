@@ -182,6 +182,15 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 
 	// UNNEST.
 	if c.stmt.Unnest != nil {
+		if c.stmt.Join != nil {
+			first := c.stmt.Unnest.Path
+			if dot := strings.IndexByte(first, '.'); dot >= 0 {
+				first = first[:dot]
+			}
+			if c.isForeignPrefix(first) {
+				return plan, fmt.Errorf("%w: UNNEST on joined table %q is not supported", ErrUnsupportedSQL, first)
+			}
+		}
 		plan.Unnest = &query.UnnestSpec{
 			Path:  c.stripPrimaryPrefix(c.stmt.Unnest.Path),
 			Alias: c.stmt.Unnest.Alias,
@@ -244,6 +253,16 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 		groupKeyNames = make(map[string]string, len(c.stmt.GroupBy))
 		gb := &query.GroupBySpec{}
 		for i, ge := range c.stmt.GroupBy {
+			if lit, ok := ge.(*LiteralExpr); ok && lit.Val.Kind == query.KindInt64 {
+				if lit.Val.I64 < 1 || lit.Val.I64 > int64(len(c.stmt.Select)) {
+					return plan, fmt.Errorf("%w: GROUP BY position %d is not in select list (1..%d)", ErrSyntax, lit.Val.I64, len(c.stmt.Select))
+				}
+				selItem := c.stmt.Select[int(lit.Val.I64)-1]
+				if selItem.Star || containsAggregate(selItem.Expr) {
+					return plan, fmt.Errorf("%w: GROUP BY position %d cannot reference * or an aggregate expression", ErrUnsupportedSQL, lit.Val.I64)
+				}
+				ge = selItem.Expr
+			}
 			qe, err := c.lowerExpr(ge, false)
 			if err != nil {
 				return plan, err

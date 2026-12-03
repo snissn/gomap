@@ -2120,3 +2120,56 @@ func TestSQLReviewFixesRound10(t *testing.T) {
 		}
 	})
 }
+
+func TestSQLReviewFixesRound11(t *testing.T) {
+	t.Run("PositionalGroupByOrdinal", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "docs"}); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		db := tdbsql.OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+
+		if _, err := db.Exec(`INSERT INTO docs (_id, x) VALUES ('d1', 1), ('d2', 2)`); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+		rows, err := db.Query(`SELECT x, COUNT(*) FROM docs GROUP BY 1 ORDER BY 1 ASC`)
+		if err != nil {
+			t.Fatalf("query group by 1: %v", err)
+		}
+		defer func() { _ = rows.Close() }()
+		type row struct{ x, cnt int64 }
+		var got []row
+		for rows.Next() {
+			var r row
+			if err := rows.Scan(&r.x, &r.cnt); err != nil {
+				t.Fatalf("scan: %v", err)
+			}
+			got = append(got, r)
+		}
+		if len(got) != 2 || got[0] != (row{1, 1}) || got[1] != (row{2, 1}) {
+			t.Fatalf("got %+v, want [{1 1} {2 1}]", got)
+		}
+		if _, err := db.Query(`SELECT x, COUNT(*) FROM docs GROUP BY 2`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+			t.Fatalf("expected ErrUnsupportedSQL for GROUP BY aggregate ordinal, got %v", err)
+		}
+	})
+
+	t.Run("RejectJoinedTableUnnest", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+		for _, name := range []string{"docs", "authors"} {
+			if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: name}); err != nil {
+				t.Fatalf("create %s: %v", name, err)
+			}
+		}
+		db := tdbsql.OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+
+		_, err := db.Query(`SELECT a.name, tag FROM docs d JOIN authors a ON d.uid = a._id CROSS JOIN UNNEST(a.tags) AS tag`)
+		if !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+			t.Fatalf("expected ErrUnsupportedSQL for joined-table UNNEST, got %v", err)
+		}
+	})
+}
