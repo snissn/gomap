@@ -422,25 +422,52 @@ func runTier1RetryableWritesPhase(ctx context.Context, cfg config, target *bench
 	defer func() {
 		_ = retryClient.Disconnect(context.Background())
 	}()
-	retryColl := retryClient.Database(db.Name()).Collection(cfg.Collection)
+	retryDB := retryClient.Database(db.Name())
+	// Use explicit session + txnNumber via RunCommand so standalone TreeDB
+	// targets exercise retryCache.Reserve (initial write + controlled replay)
+	// even though the Go driver suppresses implicit retryWrites on standalone
+	// topologies.
+	sess, err := retryClient.StartSession()
+	if err != nil {
+		return phaseResult{}, err
+	}
+	defer sess.EndSession(context.Background())
+
 	return measureTreeDBProfiledPhaseWithBudget(target, profiler, cfg, tier1PhaseRetryableWrites, ops, func(sample func(time.Duration), shouldStop func() bool) error {
-		update := bson.D{{Key: "$inc", Value: bson.D{{Key: "tier1_retry_counter", Value: int64(1)}}}}
-		for i := 0; i < ops; i++ {
-			if i > 0 && shouldStop() {
-				break
+		return mongo.WithSession(ctx, sess, func(sctx context.Context) error {
+			var txnNumber int64
+			for i := 0; i < ops; i++ {
+				if i > 0 && shouldStop() {
+					break
+				}
+				// Even iterations execute a fresh retryable write; odd iterations
+				// replay the immediately preceding (lsid, txnNumber) to exercise
+				// both reservation/caching and idempotent replay paths.
+				pairIdx := i / 2
+				if i%2 == 0 {
+					txnNumber = int64(pairIdx + 1)
+				}
+				ordinal := benchmarkDocumentOrdinal(pairIdx, 59, cfg.Documents)
+				cmd := bson.D{
+					{Key: "update", Value: cfg.Collection},
+					{Key: "updates", Value: bson.A{bson.D{
+						{Key: "q", Value: bson.D{{Key: "_id", Value: benchmarkIDForShape(cfg.DocumentShape, ordinal)}}},
+						{Key: "u", Value: bson.D{{Key: "$inc", Value: bson.D{{Key: "tier1_retry_counter", Value: int64(1)}}}}},
+					}}},
+					{Key: "txnNumber", Value: txnNumber},
+				}
+				begin := time.Now()
+				var resp bson.M
+				err := retryDB.RunCommand(sctx, cmd).Decode(&resp)
+				sample(time.Since(begin))
+				if err != nil {
+					return err
+				}
+				if n, ok := resp["n"].(int32); !ok || n != 1 {
+					return fmt.Errorf("tier1_retryable_writes n=%v want 1", resp["n"])
+				}
 			}
-			ordinal := benchmarkDocumentOrdinal(i, 59, cfg.Documents)
-			filter := bson.D{{Key: "_id", Value: benchmarkIDForShape(cfg.DocumentShape, ordinal)}}
-			begin := time.Now()
-			res, err := retryColl.UpdateOne(ctx, filter, update)
-			sample(time.Since(begin))
-			if err != nil {
-				return err
-			}
-			if res.MatchedCount != 1 {
-				return fmt.Errorf("tier1_retryable_writes matched=%d want 1", res.MatchedCount)
-			}
-		}
-		return nil
+			return nil
+		})
 	})
 }

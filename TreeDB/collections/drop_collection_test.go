@@ -1,6 +1,7 @@
 package collections
 
 import (
+	"context"
 	"errors"
 	"testing"
 
@@ -139,4 +140,72 @@ func TestDropCollectionCommandWALRecoveryWithoutCheckpoint(t *testing.T) {
 			t.Fatalf("expected ErrCollectionNotFound after reopen, got %v", err)
 		}
 	})
+}
+
+func TestDropCollectionTombstonesRootOverlaysOnRecreate(t *testing.T) {
+	dir := t.TempDir()
+	db, err := backenddb.Open(backenddb.Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	mgr := NewCollectionManager(db)
+
+	meta := &CollectionMeta{
+		Name: "app.overlay_items",
+		Options: CollectionOptions{
+			DocumentFormat:              DocumentFormatJSON,
+			BufferedIndexedOverlayRoots: true,
+		},
+		Indexes: []IndexDefinition{
+			{Name: "tag_1", Field: "tag", ValueType: IndexValueString},
+		},
+	}
+	if _, err := mgr.CreateCollection(meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection(meta.Name)
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	if _, err := col.Insert([]byte("k1"), []byte(`{"_id":"k1","tag":"alpha"}`)); err != nil {
+		t.Fatalf("Insert: %v", err)
+	}
+	if err := col.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+
+	dropped, err := mgr.DropCollection(meta.Name)
+	if err != nil || !dropped {
+		t.Fatalf("DropCollection dropped=%v err=%v", dropped, err)
+	}
+
+	// Recreating the same collection name must NOT resurrect documents or index
+	// entries from prior root overlays.
+	if _, err := mgr.CreateCollection(meta); err != nil {
+		t.Fatalf("recreate CreateCollection: %v", err)
+	}
+	recreated, err := mgr.OpenCollection(meta.Name)
+	if err != nil {
+		t.Fatalf("recreate OpenCollection: %v", err)
+	}
+	doc, err := recreated.Get([]byte("k1"))
+	if err != nil {
+		t.Fatalf("recreate Get: %v", err)
+	}
+	if len(doc) != 0 {
+		t.Fatalf("expected dropped document k1 to stay absent after recreate, got doc=%q", doc)
+	}
+	cntRes, err := recreated.RunCoveringIndexQuery(context.Background(), CoveringIndexQueryRequest{
+		IndexName: "tag_1",
+		Kind:      CoveringIndexQueryCount,
+		Lower:     IndexRangeBound{Value: "alpha", Inclusive: true},
+		Upper:     IndexRangeBound{Value: "alpha", Inclusive: true},
+	})
+	if err != nil {
+		t.Fatalf("recreate RunCoveringIndexQuery: %v", err)
+	}
+	if cntRes.Count != 0 {
+		t.Fatalf("expected dropped index entries to stay absent after recreate, got count=%d", cntRes.Count)
+	}
 }

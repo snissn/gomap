@@ -316,3 +316,40 @@ func TestCoveringDistinctPreservesTimestampAndNumericBSONTypes(t *testing.T) {
 		}
 	}
 }
+
+func TestCoveringDistinctSkipsExplicitMultiKeyIndex(t *testing.T) {
+	server := newMongoCompatibilityMatrixServer(t)
+
+	if _, err := server.Collections.CreateCollection(&collections.CollectionMeta{
+		Name: "mkdb.docs",
+		Options: collections.CollectionOptions{
+			DocumentFormat:          collections.DocumentFormatBSON,
+			AllowArrayValuesInIndex: false,
+		},
+		Indexes: []collections.IndexDefinition{
+			{Name: "tag_1", Field: "tag", ValueType: collections.IndexValueBSONOrderedV2, MultiKey: true},
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	assertOK(t, serveCommand(t, server, 1, bson.D{
+		{Key: "insert", Value: "docs"},
+		{Key: "documents", Value: bson.A{
+			bson.D{{Key: "_id", Value: int32(1)}, {Key: "tag", Value: bson.A{"a", "b"}}},
+		}},
+		{Key: "$db", Value: "mkdb"},
+	}))
+
+	dist := serveCommand(t, server, 2, bson.D{
+		{Key: "distinct", Value: "docs"},
+		{Key: "key", Value: "tag"},
+		{Key: "query", Value: bson.D{{Key: "tag", Value: "a"}}},
+		{Key: "$db", Value: "mkdb"},
+	})
+	assertOK(t, dist)
+	arr, _ := dist.Lookup("values").ArrayOK()
+	vals, _ := arr.Values()
+	if len(vals) != 2 {
+		t.Fatalf("filtered distinct on explicit MultiKey index got %d values (%v), want 2 ([a, b])", len(vals), vals)
+	}
+}

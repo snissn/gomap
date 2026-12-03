@@ -36,7 +36,7 @@ func coveringIndexScalarValue(v bson.RawValue) (any, bool) {
 }
 
 func coveringIndexMatchesField(idx collections.IndexDefinition, field string, sampleVal any) bool {
-	if idx.Sparse || idx.PartialFilter != nil {
+	if idx.Sparse || idx.PartialFilter != nil || idx.MultiKey {
 		return false
 	}
 	if len(idx.Components) > 0 {

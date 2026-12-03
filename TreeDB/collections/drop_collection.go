@@ -72,7 +72,7 @@ func (m *CollectionManager) dropCollectionWithCommandWALIntent(name string, repl
 	}
 
 	rootNames := collectionRootNames(catalog.meta)
-	entries := make([]systemTargetEntry, 0, 2+len(rootNames))
+	entries := make([]systemTargetEntry, 0, 3+2*len(rootNames))
 	entries = append(entries,
 		systemTargetEntry{
 			key:   []byte(systemCollectionMetaKey(name)),
@@ -82,12 +82,22 @@ func (m *CollectionManager) dropCollectionWithCommandWALIntent(name string, repl
 			key:   []byte(nativeCatalogIncarnationPrefix + name),
 			flags: node.FlagTombstone,
 		},
+		systemTargetEntry{
+			key:   []byte(systemCollectionDocumentGenerationKey(name)),
+			flags: node.FlagTombstone,
+		},
 	)
 	for _, rootName := range rootNames {
-		entries = append(entries, systemTargetEntry{
-			key:   []byte(systemCollectionRootKey(rootName)),
-			flags: node.FlagTombstone,
-		})
+		entries = append(entries,
+			systemTargetEntry{
+				key:   []byte(systemCollectionRootKey(rootName)),
+				flags: node.FlagTombstone,
+			},
+			systemTargetEntry{
+				key:   []byte(systemCollectionRootOverlayKey(rootName)),
+				flags: node.FlagTombstone,
+			},
+		)
 	}
 	sort.Slice(entries, func(i, j int) bool {
 		return bytes.Compare(entries[i].key, entries[j].key) < 0
@@ -182,7 +192,7 @@ func (m *NativeJSONManager) DropCollection(name string) (dropped bool, resultErr
 		return false, err
 	}
 	rootNames := collectionRootNames(*existing.schema.meta)
-	effects := make([]memtable.COWMutation, 0, 3+len(rootNames))
+	effects := make([]memtable.COWMutation, 0, 4+2*len(rootNames))
 	effects = append(effects,
 		memtable.COWMutation{
 			Key:   []byte(nativeCatalogNextIncarnationKey),
@@ -196,12 +206,22 @@ func (m *NativeJSONManager) DropCollection(name string) (dropped bool, resultErr
 			Key:   []byte(nativeCatalogIncarnationPrefix + name),
 			Flags: node.FlagTombstone,
 		},
+		memtable.COWMutation{
+			Key:   []byte(systemCollectionDocumentGenerationKey(name)),
+			Flags: node.FlagTombstone,
+		},
 	)
 	for _, rootName := range rootNames {
-		effects = append(effects, memtable.COWMutation{
-			Key:   []byte(systemCollectionRootKey(rootName)),
-			Flags: node.FlagTombstone,
-		})
+		effects = append(effects,
+			memtable.COWMutation{
+				Key:   []byte(systemCollectionRootKey(rootName)),
+				Flags: node.FlagTombstone,
+			},
+			memtable.COWMutation{
+				Key:   []byte(systemCollectionRootOverlayKey(rootName)),
+				Flags: node.FlagTombstone,
+			},
+		)
 	}
 	sort.Slice(effects, func(i, j int) bool {
 		return bytes.Compare(effects[i].Key, effects[j].Key) < 0
