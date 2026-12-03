@@ -289,7 +289,9 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 		}
 
 		// Check if this SELECT item is a direct reference to a joined foreign field (e.g. u.name).
-		if c.joinAlias != "" && !c.hasAgg {
+		// When DISTINCT is set, project individual expressions directly so deduplication
+		// compares only visible SQL columns rather than the hidden joined object.
+		if c.joinAlias != "" && !c.hasAgg && !c.stmt.Distinct {
 			if fField, ok := c.matchJoinField(item.Expr); ok {
 				c.recordJoinField(fField)
 				srcIdx := ensureJoinObjCol()
@@ -474,6 +476,15 @@ func (c *selectCompiler) matchJoinField(e Expr) (string, bool) {
 }
 
 func (c *selectCompiler) recordJoinField(field string) {
+	if field == "" {
+		return
+	}
+	if field == "_id" {
+		// Foreign "_id" may live only in primary record metadata (JSON/template-v1),
+		// so decode full foreign objects where decodeDocumentAsObject injects "_id".
+		c.joinNeedsFullObj = true
+		return
+	}
 	if c.joinFieldsSeen == nil {
 		c.joinFieldsSeen = make(map[string]struct{})
 	}

@@ -1470,3 +1470,105 @@ func TestSQLCodeRabbitFixes(t *testing.T) {
 		}
 	})
 }
+
+func TestSQLReviewFixesRound3(t *testing.T) {
+	t.Run("RejectRankedSearchInDMLWhere", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "docs",
+			TextIndexes: []collections.TextIndexDefinition{
+				{Name: "txt_body", Fields: []collections.TextIndexField{{Field: "body", Weight: 1.0}}},
+			},
+		}); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		db := tdbsql.OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+
+		if _, err := db.Exec(`INSERT INTO docs (_id, body) VALUES ('d1', 'hello world')`); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+		if _, err := db.Exec(`UPDATE docs SET body = 'world' WHERE MATCH(body, 'hello')`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+			t.Fatalf("expected ErrUnsupportedSQL for UPDATE with MATCH, got %v", err)
+		}
+		if _, err := db.Exec(`DELETE FROM docs WHERE MATCH(body, 'hello')`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+			t.Fatalf("expected ErrUnsupportedSQL for DELETE with MATCH, got %v", err)
+		}
+	})
+
+	t.Run("DistinctComparesVisibleJoinedColumnsOnly", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+		for _, name := range []string{"posts", "authors"} {
+			if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: name}); err != nil {
+				t.Fatalf("create %s: %v", name, err)
+			}
+		}
+		db := tdbsql.OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+
+		if _, err := db.Exec(`INSERT INTO authors (_id, name, age) VALUES ('a1', 'Alice', 30), ('a2', 'Alice', 40)`); err != nil {
+			t.Fatalf("insert authors: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO posts (_id, uid) VALUES ('p1', 'a1'), ('p2', 'a2')`); err != nil {
+			t.Fatalf("insert posts: %v", err)
+		}
+		rows, err := db.Query(`SELECT DISTINCT a.name, CASE WHEN a.age > 0 THEN 1 ELSE 0 END FROM posts p JOIN authors a ON p.uid = a._id`)
+		if err != nil {
+			t.Fatalf("query distinct join: %v", err)
+		}
+		defer func() { _ = rows.Close() }()
+		var count int
+		for rows.Next() {
+			var name string
+			var flag int64
+			if err := rows.Scan(&name, &flag); err != nil {
+				t.Fatalf("scan: %v", err)
+			}
+			if name != "Alice" || flag != 1 {
+				t.Fatalf("unexpected row: (%q, %d)", name, flag)
+			}
+			count++
+		}
+		if count != 1 {
+			t.Fatalf("expected 1 distinct row, got %d", count)
+		}
+	})
+
+	t.Run("JoinedForeignIDPopulatedFromMetadata", func(t *testing.T) {
+		for _, fmtOpt := range []collections.DocumentFormat{
+			collections.DocumentFormatJSON,
+			collections.DocumentFormatTemplateV1,
+		} {
+			t.Run(string(fmtOpt), func(t *testing.T) {
+				mgr, cleanup := openTestManager(t)
+				defer cleanup()
+				for _, name := range []string{"posts", "authors"} {
+					if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+						Name:    name,
+						Options: collections.CollectionOptions{DocumentFormat: fmtOpt},
+					}); err != nil {
+						t.Fatalf("create %s: %v", name, err)
+					}
+				}
+				db := tdbsql.OpenDB(mgr)
+				defer func() { _ = db.Close() }()
+
+				if _, err := db.Exec(`INSERT INTO authors (_id, name) VALUES ('a1', 'Alice')`); err != nil {
+					t.Fatalf("insert author: %v", err)
+				}
+				if _, err := db.Exec(`INSERT INTO posts (_id, uid) VALUES ('p1', 'a1')`); err != nil {
+					t.Fatalf("insert post: %v", err)
+				}
+				var aid, name string
+				if err := db.QueryRow(`SELECT a._id, a.name FROM posts p JOIN authors a ON p.uid = a._id`).Scan(&aid, &name); err != nil {
+					t.Fatalf("query joined _id: %v", err)
+				}
+				if aid != "a1" || name != "Alice" {
+					t.Fatalf("got (%q, %q), want (a1, Alice)", aid, name)
+				}
+			})
+		}
+	})
+}

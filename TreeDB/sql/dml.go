@@ -810,6 +810,10 @@ func resolveMatchingIDs(
 	if err != nil {
 		return nil, err
 	}
+	switch cs.Plan.Explain().Route {
+	case query.RouteTextBM25F, query.RouteVectorFilteredANN, query.RouteHybridRRF:
+		return nil, fmt.Errorf("%w: ranked search predicates (MATCH/VECTOR_DISTANCE) are not supported in UPDATE/DELETE WHERE", ErrUnsupportedSQL)
+	}
 	res, err := cs.Plan.Execute(ctx)
 	if err != nil {
 		return nil, err
