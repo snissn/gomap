@@ -332,23 +332,6 @@ func (s *onlineVectorIndexSnapshot) HasOnlineOverlay() bool {
 	return s.tombstoneCount > 0 || len(s.tombstonedDocIDs) > 0 || (s.delta != nil && s.delta.liveCount > 0) || s.overflowed
 }
 
-func (s *onlineVectorIndexSnapshot) needsAutoCompact() bool {
-	if s == nil {
-		return false
-	}
-	if s.overflowed {
-		return true
-	}
-	maxDelta := onlineVectorDeltaMaxVectorsForDef(s.def)
-	if maxDelta > 0 && s.DeltaLiveCount() >= maxDelta {
-		return true
-	}
-	if s.baseRowCount > 0 && s.TombstoneRatio() >= DefaultOnlineVectorTombstoneRatio {
-		return true
-	}
-	return false
-}
-
 // ScoreDeltaFiltered scores live online delta vectors with an optional
 // document-ID filter predicate (hook for filtered ANN routes).
 func (s *onlineVectorIndexSnapshot) ScoreDeltaFiltered(query []float32, topK int, allowDoc func(docID []byte) bool) ([]VectorIndexSearchResult, error) {
@@ -1288,7 +1271,7 @@ func (c *Collection) onlineVectorSnapshotWithAutoCompact(indexName string, allow
 					verified.systemRoot == stateTok.SystemRootPageID {
 					cur := st.snapshot.Load()
 					if cur != nil && cur.hydrated && cur.generation == verified.snapGen {
-						if allowAutoCompact && cur.needsAutoCompact() && c.hasColumnGraphAssetSupport() && !st.compacting.Load() {
+						if allowAutoCompact && cur.overflowed && c.hasColumnGraphAssetSupport() && !st.compacting.Load() {
 							c.maybeTriggerAutoCompaction(cs, st)
 						}
 						return cur, verified.status, nil
@@ -1379,14 +1362,14 @@ func (c *Collection) onlineVectorSnapshotWithAutoCompact(indexName string, allow
 	}
 	if cur != nil && cur.hydrated && cur.def.SchemaGeneration == def.SchemaGeneration && cur.def.Metric == def.Metric && cur.def.Dimensions == def.Dimensions && cur.def.Field == def.Field {
 		if !status.Loaded && status.Reason != VectorIndexReasonColumnGraphUnsupportedVisibility {
-			if allowAutoCompact && cur.needsAutoCompact() && c.hasColumnGraphAssetSupport() && !st.compacting.Load() {
+			if allowAutoCompact && cur.overflowed && c.hasColumnGraphAssetSupport() && !st.compacting.Load() {
 				c.maybeTriggerAutoCompaction(cs, st)
 			}
 			storeVerifiedOnline(cur)
 			return cur, status, nil
 		}
 		if status.Reason == VectorIndexReasonColumnGraphUnsupportedVisibility && cur.baseGraphGeneration != 0 {
-			if allowAutoCompact && cur.needsAutoCompact() && c.hasColumnGraphAssetSupport() && !st.compacting.Load() {
+			if allowAutoCompact && cur.overflowed && c.hasColumnGraphAssetSupport() && !st.compacting.Load() {
 				c.maybeTriggerAutoCompaction(cs, st)
 			}
 			storeVerifiedOnline(cur)
@@ -1674,7 +1657,7 @@ func (c *Collection) rehydrateOnlineVectorIndexStateAtSnapshotWithAutoCompact(st
 		}
 		st.hydrated = !raced
 		out := st.publishLocked()
-		shouldCompact := allowAutoCompact && out.needsAutoCompact() && c.hasColumnGraphAssetSupport()
+		shouldCompact := allowAutoCompact && overflowed && c.hasColumnGraphAssetSupport()
 		st.mu.Unlock()
 		if shouldCompact {
 			c.maybeTriggerAutoCompaction(c.getOnlineVectorCollectionState(), st)
