@@ -2123,3 +2123,103 @@ func TestReviewFixesRound9_NestedForeignFieldsLookup(t *testing.T) {
 		})
 	}
 }
+
+func TestReviewFixesRound10_MongoNullLookupAndUnnestEarlyStop(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. NullSemanticsMongo JoinLeftArray must match null/missing join keys.
+	t.Run("MongoLookupMatchesNullKeys", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+
+		localCol := createAndOpenCollection(t, mgr, &collections.CollectionMeta{
+			Name:    "mn_local",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+		})
+		foreignCol := createAndOpenCollection(t, mgr, &collections.CollectionMeta{
+			Name:    "mn_foreign",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+		})
+		if _, err := localCol.InsertBatch([][]byte{[]byte("l1")}, [][]byte{[]byte(`{"_id":"l1","x":null}`)}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := foreignCol.InsertBatch([][]byte{[]byte("f1")}, [][]byte{[]byte(`{"_id":"f1","x":null,"v":42}`)}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Mongo semantics: null == null -> 1 match
+		cpMongo, err := query.Compile(localCol, mgr, query.QueryPlan{
+			Lookup: &query.LookupSpec{
+				ForeignCollection: "mn_foreign",
+				LocalField:        "x",
+				ForeignField:      "x",
+				As:                "joined",
+				JoinKind:          query.JoinLeftArray,
+			},
+			PostProject: []query.NamedExpr{{Name: "joined", Expr: query.Field("joined")}},
+		}, query.QueryOptions{NullSemantics: query.NullSemanticsMongo})
+		if err != nil {
+			t.Fatalf("compile mongo: %v", err)
+		}
+		resMongo, err := cpMongo.Execute(ctx)
+		if err != nil {
+			t.Fatalf("exec mongo: %v", err)
+		}
+		if len(resMongo.Rows) != 1 || len(resMongo.Rows[0].Values[0].Elems) != 1 {
+			t.Fatalf("mongo null lookup got %+v, want 1 match", resMongo.Rows)
+		}
+
+		// SQL semantics: null != null -> 0 matches
+		cpSQL, err := query.Compile(localCol, mgr, query.QueryPlan{
+			Lookup: &query.LookupSpec{
+				ForeignCollection: "mn_foreign",
+				LocalField:        "x",
+				ForeignField:      "x",
+				As:                "joined",
+				JoinKind:          query.JoinLeftArray,
+			},
+			PostProject: []query.NamedExpr{{Name: "joined", Expr: query.Field("joined")}},
+		}, query.QueryOptions{NullSemantics: query.NullSemanticsSQL})
+		if err != nil {
+			t.Fatalf("compile sql: %v", err)
+		}
+		resSQL, err := cpSQL.Execute(ctx)
+		if err != nil {
+			t.Fatalf("exec sql: %v", err)
+		}
+		if len(resSQL.Rows) != 1 || len(resSQL.Rows[0].Values[0].Elems) != 0 {
+			t.Fatalf("sql null lookup got %+v, want 0 matches", resSQL.Rows)
+		}
+	})
+
+	// 2. Unnest with 30,000 elements, Limit: 1, and 1 MiB budget must stop early without OOM.
+	t.Run("UnnestEarlyStopInsideSingleDocument", func(t *testing.T) {
+		col, cleanup := openQueryTestCollection(t, collections.DocumentFormatJSON, nil)
+		defer cleanup()
+
+		var sb strings.Builder
+		sb.WriteString(`{"_id":"big","arr":[`)
+		for i := 0; i < 30000; i++ {
+			if i > 0 {
+				sb.WriteByte(',')
+			}
+			sb.WriteString("1")
+		}
+		sb.WriteString(`]}`)
+		if _, err := col.InsertBatch([][]byte{[]byte("big")}, [][]byte{[]byte(sb.String())}); err != nil {
+			t.Fatal(err)
+		}
+
+		res, err := execPlanHelper(ctx, col, query.QueryPlan{
+			Unnest:      &query.UnnestSpec{Path: "arr", Alias: "elem"},
+			Limit:       1,
+			PostProject: []query.NamedExpr{{Name: "elem", Expr: query.Field("elem")}},
+		}, query.QueryOptions{MaxMemoryBytes: 1 << 20})
+		if err != nil {
+			t.Fatalf("unnest early stop failed: %v", err)
+		}
+		if len(res.Rows) != 1 || res.Rows[0].Values[0].I64 != 1 {
+			t.Fatalf("got %+v, want 1 row with elem=1", res.Rows)
+		}
+	})
+}

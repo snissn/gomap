@@ -3,6 +3,7 @@ package query
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"runtime"
 	"sort"
@@ -11,6 +12,8 @@ import (
 
 	"github.com/snissn/gomap/TreeDB/collections"
 )
+
+var errUnnestEarlyStop = errors.New("query: unnest early stop")
 
 // Execute runs the compiled physical plan against the collection and returns
 // materialized rows, execution stats, and the explain plan.
@@ -1443,6 +1446,9 @@ func (cp *CompiledPlan) execParallelProjectedScan(ctx context.Context, stats *Ex
 					savedPreProject[k] = scratch.Tuple[pp.slotIdx]
 				}
 				err = streamUnnestDocument(docFmt, rec.Document, unnestParts, cp.plan.Unnest.PreserveEmpty, mat, scratch, func(elem Value, idx int64) error {
+					if canEarlyStop && emitCount.Load() >= earlyStopTarget {
+						return errUnnestEarlyStop
+					}
 					for k, pp := range cp.preProject {
 						scratch.Tuple[pp.slotIdx] = savedPreProject[k]
 					}
@@ -1456,7 +1462,7 @@ func (cp *CompiledPlan) execParallelProjectedScan(ctx context.Context, stats *Ex
 					}
 					return appendRow(rec.ID, rec.Document)
 				})
-				if err != nil {
+				if err != nil && !errors.Is(err, errUnnestEarlyStop) {
 					return err
 				}
 			} else {

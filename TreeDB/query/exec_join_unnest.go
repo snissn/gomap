@@ -326,7 +326,7 @@ func (cp *CompiledPlan) applyLookup(
 				lv = traverseObjectPath(lv, cp.lookupLocalSubPath)
 			}
 		}
-		if lv.IsNullOrMissing() {
+		if cp.opts.NullSemantics == NullSemanticsSQL && lv.IsNullOrMissing() {
 			continue
 		}
 		h := HashValue(lv)
@@ -619,7 +619,7 @@ func (cp *CompiledPlan) applyLookup(
 				} else {
 					fk = ValueFromProjectedScalar(scratch.Projected[0])
 				}
-				if fk.IsNullOrMissing() {
+				if cp.opts.NullSemantics == NullSemanticsSQL && fk.IsNullOrMissing() {
 					scratch.RowArena.Reset()
 					continue
 				}
@@ -695,7 +695,7 @@ func (cp *CompiledPlan) applyLookup(
 			}
 		}
 		matchScratch = matchScratch[:0]
-		if !lv.IsNullOrMissing() {
+		if cp.opts.NullSemantics != NullSemanticsSQL || !lv.IsNullOrMissing() {
 			h := HashValue(lv)
 			for _, m := range foreignMap[h] {
 				if ValuesEqualForGroup(m.key, lv, cp.opts.NullSemantics) {
