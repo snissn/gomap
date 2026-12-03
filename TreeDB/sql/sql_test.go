@@ -2269,3 +2269,49 @@ func TestSQLReviewFixesRound13(t *testing.T) {
 		}
 	})
 }
+
+func TestSQLReviewFixesRound14(t *testing.T) {
+	t.Run("RejectDuplicateBoundsOnIndexedFieldWithVectorSearch", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "docs",
+			Indexes: []collections.IndexDefinition{
+				{Name: "idx_x", Field: "x", ValueType: collections.IndexValueBSONOrderedV2},
+			},
+			VectorIndexes: []collections.VectorIndexDefinition{
+				{Name: "vec_emb", Field: "emb", Dimensions: 2, Metric: collections.VectorMetricCosine},
+			},
+		}); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		db := tdbsql.OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+
+		_, err := db.Query(`SELECT _id, VECTOR_DISTANCE(emb, ?) AS d FROM docs WHERE x >= 2 AND x >= 1 ORDER BY d ASC LIMIT 1`, []float32{1, 0})
+		if !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+			t.Fatalf("expected ErrUnsupportedSQL for duplicate lower bounds + VECTOR_DISTANCE, got %v", err)
+		}
+	})
+
+	t.Run("HavingResolvesSelectAggregateAlias", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "docs"}); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		db := tdbsql.OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+
+		if _, err := db.Exec(`INSERT INTO docs (_id, x) VALUES ('d1', 1), ('d2', 2)`); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+		var s int64
+		if err := db.QueryRow(`SELECT SUM(x) AS s FROM docs HAVING s > 0`).Scan(&s); err != nil {
+			t.Fatalf("HAVING alias query: %v", err)
+		}
+		if s != 3 {
+			t.Fatalf("got %d, want 3", s)
+		}
+	})
+}

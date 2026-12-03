@@ -141,18 +141,19 @@ type selectCompiler struct {
 	aggs     []query.AggSpec
 	aggIndex map[string]string // canonical key -> synthetic agg column name
 
-	limitZero        bool
-	joinNeedsFullObj bool
-	joinFieldsNeeded []string
-	joinFieldsSeen   map[string]struct{}
-	joinExtracts     []joinFieldExtract
-	asTextCols       []bool
-	outColumns       []string
-	outColExprs      []*query.Expr
-	outColIsVecDist  []bool
-	aliasIsVecDist   map[string]bool
-	docColIdx        int
-	aliasToExpr      map[string]*query.Expr
+	limitZero            bool
+	joinNeedsFullObj     bool
+	joinFieldsNeeded     []string
+	joinFieldsSeen       map[string]struct{}
+	joinExtracts         []joinFieldExtract
+	asTextCols           []bool
+	outColumns           []string
+	outColExprs          []*query.Expr
+	outColIsVecDist      []bool
+	aliasIsVecDist       map[string]bool
+	docColIdx            int
+	aliasToExpr          map[string]*query.Expr
+	ambiguousSelectAlias map[string]bool
 }
 
 func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
@@ -414,7 +415,14 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 			})
 		}
 		if item.Alias != "" {
-			c.aliasToExpr[item.Alias] = orderExpr
+			if _, exists := c.aliasToExpr[item.Alias]; exists {
+				if c.ambiguousSelectAlias == nil {
+					c.ambiguousSelectAlias = make(map[string]bool)
+				}
+				c.ambiguousSelectAlias[item.Alias] = true
+			} else {
+				c.aliasToExpr[item.Alias] = orderExpr
+			}
 			if isVecDist {
 				if c.aliasIsVecDist == nil {
 					c.aliasIsVecDist = make(map[string]bool)
@@ -865,6 +873,11 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 		return query.Param(n.Index), nil
 
 	case *IdentExpr:
+		if inPostGroup && len(n.Parts) == 1 && c.aliasToExpr != nil && !c.ambiguousSelectAlias[n.Parts[0]] {
+			if aliased, found := c.aliasToExpr[n.Parts[0]]; found {
+				return aliased, nil
+			}
+		}
 		path := c.stripPrimaryPrefix(n.Path())
 		return query.Field(path), nil
 
@@ -1611,17 +1624,40 @@ func exprIsVectorDistanceOrder(e *query.Expr) bool {
 }
 
 // filterFullyPushed checks that every predicate in a scalar WHERE filter is
-// consumed by a pushed index predicate in exp.PushedPredicates (no residual).
+// consumed by a pushed index predicate in exp.PushedPredicates with no
+// multi-constraint residual on any field (e.g. x >= 2 AND x >= 1).
 func filterFullyPushed(e *query.Expr, pushedPredicates []string) bool {
 	if e == nil {
 		return true
 	}
-	pushedFields := make(map[string]struct{}, len(pushedPredicates))
+	pushedEq := make(map[string]bool, len(pushedPredicates))
+	pushedIn := make(map[string]bool, len(pushedPredicates))
+	pushedRange := make(map[string]bool, len(pushedPredicates))
 	for _, p := range pushedPredicates {
 		parts := strings.Fields(p)
-		if len(parts) > 0 {
-			pushedFields[parts[0]] = struct{}{}
+		if len(parts) < 2 {
+			continue
 		}
+		switch parts[1] {
+		case "=", "==":
+			pushedEq[parts[0]] = true
+		case "IN":
+			pushedIn[parts[0]] = true
+		case "RANGE":
+			pushedRange[parts[0]] = true
+		}
+	}
+	type fieldCounts struct {
+		eq, in, lower, upper int
+	}
+	counts := make(map[string]*fieldCounts)
+	getCounts := func(f string) *fieldCounts {
+		fc := counts[f]
+		if fc == nil {
+			fc = &fieldCounts{}
+			counts[f] = fc
+		}
+		return fc
 	}
 	var check func(ex *query.Expr) bool
 	check = func(ex *query.Expr) bool {
@@ -1635,15 +1671,37 @@ func filterFullyPushed(e *query.Expr, pushedPredicates []string) bool {
 				return check(ex.Left) && check(ex.Right)
 			case query.OpEq, query.OpLt, query.OpLte, query.OpGt, query.OpGte:
 				var field string
+				op := ex.BinOp
 				if ex.Left != nil && ex.Left.Kind == query.ExprFieldRef && ex.Right != nil && (ex.Right.Kind == query.ExprLiteral || ex.Right.Kind == query.ExprParamRef) {
 					field = ex.Left.Path
 				} else if ex.Right != nil && ex.Right.Kind == query.ExprFieldRef && ex.Left != nil && (ex.Left.Kind == query.ExprLiteral || ex.Left.Kind == query.ExprParamRef) {
 					field = ex.Right.Path
+					switch op {
+					case query.OpLt:
+						op = query.OpGt
+					case query.OpLte:
+						op = query.OpGte
+					case query.OpGt:
+						op = query.OpLt
+					case query.OpGte:
+						op = query.OpLte
+					}
 				} else {
 					return false
 				}
-				_, ok := pushedFields[field]
-				return ok
+				fc := getCounts(field)
+				switch op {
+				case query.OpEq:
+					fc.eq++
+					return pushedEq[field]
+				case query.OpGt, query.OpGte:
+					fc.lower++
+					return pushedRange[field]
+				case query.OpLt, query.OpLte:
+					fc.upper++
+					return pushedRange[field]
+				}
+				return false
 			default:
 				return false
 			}
@@ -1651,11 +1709,25 @@ func filterFullyPushed(e *query.Expr, pushedPredicates []string) bool {
 			if ex.Negated || ex.Child == nil || ex.Child.Kind != query.ExprFieldRef {
 				return false
 			}
-			_, ok := pushedFields[ex.Child.Path]
-			return ok
+			fc := getCounts(ex.Child.Path)
+			fc.in++
+			return pushedIn[ex.Child.Path]
 		default:
 			return false
 		}
 	}
-	return check(e)
+	if !check(e) {
+		return false
+	}
+	for _, fc := range counts {
+		// Reject multiple equality/IN constraints, duplicate lower/upper bounds,
+		// or mixed equality/IN with range on the same field (all leave residuals).
+		if fc.eq > 1 || fc.in > 1 || fc.lower > 1 || fc.upper > 1 {
+			return false
+		}
+		if (fc.eq > 0 && fc.in > 0) || ((fc.eq > 0 || fc.in > 0) && (fc.lower > 0 || fc.upper > 0)) {
+			return false
+		}
+	}
+	return true
 }
