@@ -50,6 +50,14 @@ func ExecInsert(
 	}
 	format := normalizeDocFormat(col.Meta().Options.DocumentFormat)
 
+	seenCols := make(map[string]struct{}, len(stmt.Columns))
+	for _, c := range stmt.Columns {
+		if _, dup := seenCols[c]; dup {
+			return 0, fmt.Errorf("%w: duplicate column %q in INSERT", ErrSyntax, c)
+		}
+		seenCols[c] = struct{}{}
+	}
+
 	idColIdx := -1
 	docColIdx := -1
 	for i, c := range stmt.Columns {
@@ -616,13 +624,61 @@ func patchJSONDocument(current []byte, ops []compiledUpdateOp) ([]byte, bool, er
 	return out, !bytes.Equal(current, out), nil
 }
 
-func patchBSONDocument(current []byte, ops []compiledUpdateOp) ([]byte, bool, error) {
+func unmarshalBSONToMap(raw []byte) (map[string]any, error) {
 	var m map[string]any
-	if err := bson.Unmarshal(current, &m); err != nil {
-		return nil, false, err
+	if err := bson.Unmarshal(raw, &m); err != nil {
+		return nil, err
 	}
 	if m == nil {
-		m = make(map[string]any)
+		return make(map[string]any), nil
+	}
+	normalizeBSONMapInPlace(m)
+	return m, nil
+}
+
+func normalizeBSONMapInPlace(m map[string]any) {
+	for k, v := range m {
+		m[k] = normalizeBSONValue(v)
+	}
+}
+
+func normalizeBSONValue(v any) any {
+	switch x := v.(type) {
+	case bson.D:
+		out := make(map[string]any, len(x))
+		for _, elem := range x {
+			out[elem.Key] = normalizeBSONValue(elem.Value)
+		}
+		return out
+	case bson.M:
+		out := make(map[string]any, len(x))
+		for k, val := range x {
+			out[k] = normalizeBSONValue(val)
+		}
+		return out
+	case map[string]any:
+		normalizeBSONMapInPlace(x)
+		return x
+	case bson.A:
+		out := make([]any, len(x))
+		for i, elem := range x {
+			out[i] = normalizeBSONValue(elem)
+		}
+		return out
+	case []any:
+		for i, elem := range x {
+			x[i] = normalizeBSONValue(elem)
+		}
+		return x
+	default:
+		return v
+	}
+}
+
+func patchBSONDocument(current []byte, ops []compiledUpdateOp) ([]byte, bool, error) {
+	m, err := unmarshalBSONToMap(current)
+	if err != nil {
+		return nil, false, err
 	}
 	if err := applyOpsToMap(m, ops); err != nil {
 		return nil, false, err
@@ -707,9 +763,17 @@ func extractPointIDPredicate(where Expr, params []ParamValue) ([]byte, bool, err
 	} else {
 		return nil, false, nil
 	}
+	switch valExpr.(type) {
+	case *LiteralExpr, *ParamExpr:
+	default:
+		return nil, false, nil
+	}
 	v, err := evalDMLExpr(valExpr, params)
 	if err != nil {
 		return nil, false, err
+	}
+	if v.IsNullOrMissing() {
+		return nil, false, nil
 	}
 	idBytes, err := queryValueToIDBytes(v)
 	if err != nil {
@@ -845,6 +909,9 @@ func openOrAutoCreateCollection(mgr *collections.CollectionManager, name string,
 			DocumentFormat: defaultFormat,
 		},
 	}); cerr != nil {
+		if col, oerr := mgr.OpenCollection(name); oerr == nil {
+			return col, nil
+		}
 		return nil, cerr
 	}
 	return mgr.OpenCollection(name)

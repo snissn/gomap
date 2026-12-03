@@ -106,9 +106,10 @@ const (
 // Token is a zero-copy lexical token whose Raw string slices directly into the
 // original SQL input string.
 type Token struct {
-	Kind TokenKind
-	Raw  string
-	Pos  int
+	Kind  TokenKind
+	Quote byte
+	Raw   string
+	Pos   int
 }
 
 // Lexer is a zero-copy, allocation-free SQL scanner.
@@ -202,7 +203,7 @@ func (l *Lexer) Next() Token {
 					continue
 				}
 				l.pos++
-				return Token{Kind: TokQuotedIdent, Raw: s[start+1 : l.pos-1], Pos: start}
+				return Token{Kind: TokQuotedIdent, Quote: quote, Raw: s[start+1 : l.pos-1], Pos: start}
 			}
 			l.pos++
 		}

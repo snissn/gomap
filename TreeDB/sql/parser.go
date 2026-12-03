@@ -177,6 +177,8 @@ type parser struct {
 	hasPeek      bool
 	nextParamIdx int
 	maxParamIdx  int
+	usedParamQ   bool
+	usedParamN   bool
 }
 
 func (p *parser) advance() {
@@ -218,7 +220,11 @@ func (p *parser) expectIdent() (string, error) {
 		p.advance()
 		return raw, nil
 	case TokQuotedIdent:
-		raw := unescapeSQLQuote(p.cur.Raw, '"')
+		q := p.cur.Quote
+		if q == 0 {
+			q = '"'
+		}
+		raw := unescapeSQLQuote(p.cur.Raw, q)
 		p.advance()
 		return raw, nil
 	default:
@@ -1089,6 +1095,10 @@ func (p *parser) parsePrimary() (Expr, error) {
 		return &LiteralExpr{Val: query.StringValue(s)}, nil
 
 	case TokParamQ:
+		if p.usedParamN {
+			return nil, fmt.Errorf("%w: cannot mix '?' and '$N' parameter placeholders in the same statement", ErrSyntax)
+		}
+		p.usedParamQ = true
 		idx := p.nextParamIdx
 		p.nextParamIdx++
 		if idx+1 > p.maxParamIdx {
@@ -1098,6 +1108,10 @@ func (p *parser) parsePrimary() (Expr, error) {
 		return &ParamExpr{Index: idx}, nil
 
 	case TokParamN:
+		if p.usedParamQ {
+			return nil, fmt.Errorf("%w: cannot mix '?' and '$N' parameter placeholders in the same statement", ErrSyntax)
+		}
+		p.usedParamN = true
 		idx, err := parseParamIndex(p.cur.Raw)
 		if err != nil {
 			return nil, err

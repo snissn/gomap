@@ -5,6 +5,7 @@ import (
 	stdsql "database/sql"
 	"database/sql/driver"
 	"fmt"
+	"math"
 	"net/url"
 	"strings"
 	"sync"
@@ -270,6 +271,7 @@ func parseDSN(dsn string) (dir string, format collections.DocumentFormat, durabi
 type sqlConn struct {
 	connector                 *Connector
 	closeConnectorOnConnClose bool
+	inReadOnlyTx              bool
 }
 
 var (
@@ -301,6 +303,7 @@ func (c *sqlConn) PrepareContext(ctx context.Context, queryStr string) (driver.S
 }
 
 func (c *sqlConn) Close() error {
+	c.inReadOnlyTx = false
 	if c.closeConnectorOnConnClose {
 		return c.connector.Close()
 	}
@@ -318,13 +321,27 @@ func (c *sqlConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx
 	if !opts.ReadOnly {
 		return nil, ErrTransactionsUnsupported
 	}
-	return &readOnlyTx{}, nil
+	c.inReadOnlyTx = true
+	return &readOnlyTx{conn: c}, nil
 }
 
-type readOnlyTx struct{}
+type readOnlyTx struct {
+	conn *sqlConn
+}
 
-func (t *readOnlyTx) Commit() error   { return nil }
-func (t *readOnlyTx) Rollback() error { return nil }
+func (t *readOnlyTx) Commit() error {
+	if t.conn != nil {
+		t.conn.inReadOnlyTx = false
+	}
+	return nil
+}
+
+func (t *readOnlyTx) Rollback() error {
+	if t.conn != nil {
+		t.conn.inReadOnlyTx = false
+	}
+	return nil
+}
 
 // CheckNamedValue implements driver.NamedValueChecker so []float32 vectors
 // (and standard Go scalars) pass directly without string conversion.
@@ -333,11 +350,21 @@ func (c *sqlConn) CheckNamedValue(nv *driver.NamedValue) error {
 }
 
 func checkNamedValue(nv *driver.NamedValue) error {
-	switch nv.Value.(type) {
+	switch v := nv.Value.(type) {
 	case nil, bool, int, int8, int16, int32, int64,
-		uint, uint8, uint16, uint32, uint64,
+		uint8, uint16, uint32,
 		float32, float64, string, []byte, time.Time,
 		[]float32:
+		return nil
+	case uint:
+		if uint64(v) > math.MaxInt64 {
+			return fmt.Errorf("treedb/sql: uint parameter %d overflows int64", v)
+		}
+		return nil
+	case uint64:
+		if v > math.MaxInt64 {
+			return fmt.Errorf("treedb/sql: uint64 parameter %d overflows int64", v)
+		}
 		return nil
 	default:
 		return driver.ErrSkip
@@ -361,6 +388,9 @@ func (c *sqlConn) ExecContext(ctx context.Context, queryStr string, args []drive
 }
 
 func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.NamedValue) (driver.Rows, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	sel, ok := stmt.(*SelectStmt)
 	if !ok {
 		return nil, fmt.Errorf("%w: Query requires a SELECT or EXPLAIN SELECT statement", ErrSyntax)
@@ -388,6 +418,9 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 }
 
 func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.NamedValue) (driver.Result, error) {
+	if c.inReadOnlyTx {
+		return nil, fmt.Errorf("%w: write statements are not permitted in read-only transactions", ErrTransactionsUnsupported)
+	}
 	params, err := convertNamedValues(args)
 	if err != nil {
 		return nil, err
@@ -502,6 +535,9 @@ func convertNamedValues(args []driver.NamedValue) ([]ParamValue, error) {
 		case int64:
 			params[i] = ParamValue{Val: query.Int64Value(v)}
 		case uint:
+			if uint64(v) > math.MaxInt64 {
+				return nil, fmt.Errorf("treedb/sql: uint parameter %d overflows int64", v)
+			}
 			params[i] = ParamValue{Val: query.Int64Value(int64(v))}
 		case uint8:
 			params[i] = ParamValue{Val: query.Int64Value(int64(v))}
@@ -510,6 +546,9 @@ func convertNamedValues(args []driver.NamedValue) ([]ParamValue, error) {
 		case uint32:
 			params[i] = ParamValue{Val: query.Int64Value(int64(v))}
 		case uint64:
+			if v > math.MaxInt64 {
+				return nil, fmt.Errorf("treedb/sql: uint64 parameter %d overflows int64", v)
+			}
 			params[i] = ParamValue{Val: query.Int64Value(int64(v))}
 		case float32:
 			params[i] = ParamValue{Val: query.Float64Value(float64(v))}

@@ -39,7 +39,7 @@ func TestSQLParseCacheZeroAllocs(t *testing.T) {
 	cache := tdbsql.NewParseCache(256)
 	const q = `SELECT user.country, COUNT(*) AS cnt, SUM(amount) AS total
 		FROM orders
-		WHERE status = ? AND amount BETWEEN $2 AND $3
+		WHERE status = $1 AND amount BETWEEN $2 AND $3
 		GROUP BY user.country
 		HAVING COUNT(*) > 1
 		ORDER BY total DESC NULLS LAST
@@ -293,6 +293,10 @@ func TestSQLFormatsParity(t *testing.T) {
 			}
 			if decoded["name"] != "Alice" {
 				t.Fatalf("SELECT * decoded name = %v, want Alice", decoded["name"])
+			}
+			userObj, ok := decoded["user"].(map[string]any)
+			if !ok || userObj["country"] != "US" {
+				t.Fatalf("SELECT * decoded user = %#v (%T), want map with country=US (raw=%s)", decoded["user"], decoded["user"], starDoc)
 			}
 
 			// 3d. DISTINCT + ORDER BY NULLS FIRST / NULLS LAST + LIMIT / OFFSET.
@@ -773,5 +777,335 @@ func TestSQLDSNLifecycleAndBorrowedManager(t *testing.T) {
 	}
 	if err := dsnDB.Close(); err != nil {
 		t.Fatalf("dsnDB.Close(): %v", err)
+	}
+}
+
+// --- 9. Adversarial Review Regression Tests ---
+
+func TestSQLNestedBSONUpdatePreservesSiblingsAndInc(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name: "profiles",
+		Options: collections.CollectionOptions{
+			DocumentFormat: collections.DocumentFormatBSON,
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	if _, err := db.Exec(
+		`INSERT INTO profiles (_id, doc) VALUES (?, ?)`,
+		"p1", `{"name":"Alice","user":{"country":"US","role":"admin","score":10}}`,
+	); err != nil {
+		t.Fatalf("insert bson doc: %v", err)
+	}
+
+	if _, err := db.Exec(
+		`UPDATE profiles SET "user.score" = "user.score" + 5, "user.city" = 'NYC' WHERE _id = ?`,
+		"p1",
+	); err != nil {
+		t.Fatalf("nested bson update: %v", err)
+	}
+
+	var name, country, role, city string
+	var score int64
+	if err := db.QueryRow(
+		`SELECT name, "user.country", "user.role", "user.city", "user.score" FROM profiles WHERE _id = ?`,
+		"p1",
+	).Scan(&name, &country, &role, &city, &score); err != nil {
+		t.Fatalf("select after nested bson update: %v", err)
+	}
+	if name != "Alice" || country != "US" || role != "admin" || city != "NYC" || score != 15 {
+		t.Fatalf("unexpected nested bson fields: name=%q country=%q role=%q city=%q score=%d", name, country, role, city, score)
+	}
+
+	// Also verify nested unset preserves siblings.
+	if _, err := db.Exec(`UPDATE profiles SET "user.role" = NULL WHERE _id = ?`, "p1"); err != nil {
+		t.Fatalf("nested bson unset: %v", err)
+	}
+	var roleNull stdsql.NullString
+	if err := db.QueryRow(
+		`SELECT "user.country", "user.city", "user.score", "user.role" FROM profiles WHERE _id = ?`,
+		"p1",
+	).Scan(&country, &city, &score, &roleNull); err != nil {
+		t.Fatalf("select after nested bson unset: %v", err)
+	}
+	if country != "US" || city != "NYC" || score != 15 || roleNull.Valid {
+		t.Fatalf("unexpected fields after nested unset: country=%q city=%q score=%d role=%+v", country, city, score, roleNull)
+	}
+}
+
+func TestSQLReadOnlyTxRejectsDML(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "items"}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	if _, err := db.Exec(`INSERT INTO items (_id, val) VALUES ('i1', 10)`); err != nil {
+		t.Fatalf("seed insert: %v", err)
+	}
+
+	tx, err := db.BeginTx(context.Background(), &stdsql.TxOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatalf("BeginTx ReadOnly: %v", err)
+	}
+
+	var val int64
+	if err := tx.QueryRow(`SELECT val FROM items WHERE _id = 'i1'`).Scan(&val); err != nil || val != 10 {
+		t.Fatalf("SELECT in read-only tx: val=%d err=%v", val, err)
+	}
+
+	for _, q := range []string{
+		`INSERT INTO items (_id, val) VALUES ('i2', 20)`,
+		`UPDATE items SET val = 99 WHERE _id = 'i1'`,
+		`DELETE FROM items WHERE _id = 'i1'`,
+	} {
+		if _, err := tx.Exec(q); !errors.Is(err, tdbsql.ErrTransactionsUnsupported) {
+			t.Fatalf("expected ErrTransactionsUnsupported for %q in read-only tx, got %v", q, err)
+		}
+	}
+
+	if err := tx.Rollback(); err != nil {
+		t.Fatalf("Rollback: %v", err)
+	}
+
+	// DML must work again after the read-only tx finishes.
+	if _, err := db.Exec(`UPDATE items SET val = 42 WHERE _id = 'i1'`); err != nil {
+		t.Fatalf("UPDATE after read-only tx rollback: %v", err)
+	}
+	if err := db.QueryRow(`SELECT val FROM items WHERE _id = 'i1'`).Scan(&val); err != nil || val != 42 {
+		t.Fatalf("SELECT after update: val=%d err=%v", val, err)
+	}
+}
+
+func TestSQLDMLPointIDPredicateSQL3VL(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "t"}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	if _, err := db.Exec(`INSERT INTO t (_id, v) VALUES ('a1', 1), ('b2', 2)`); err != nil {
+		t.Fatalf("seed insert: %v", err)
+	}
+
+	// WHERE _id = NULL -> SQL 3VL UNKNOWN -> 0 rows, no error.
+	res, err := db.Exec(`DELETE FROM t WHERE _id = NULL`)
+	if err != nil {
+		t.Fatalf("DELETE WHERE _id = NULL: %v", err)
+	}
+	if n, _ := res.RowsAffected(); n != 0 {
+		t.Fatalf("DELETE WHERE _id = NULL affected %d, want 0", n)
+	}
+
+	// WHERE _id = ? with nil -> SQL 3VL UNKNOWN -> 0 rows, no error.
+	res, err = db.Exec(`DELETE FROM t WHERE _id = ?`, nil)
+	if err != nil {
+		t.Fatalf("DELETE WHERE _id = ? (nil): %v", err)
+	}
+	if n, _ := res.RowsAffected(); n != 0 {
+		t.Fatalf("DELETE WHERE _id = ? (nil) affected %d, want 0", n)
+	}
+
+	// WHERE _id = LOWER('A1') -> falls back to query evaluation and matches 'a1'.
+	res, err = db.Exec(`DELETE FROM t WHERE _id = LOWER('A1')`)
+	if err != nil {
+		t.Fatalf("DELETE WHERE _id = LOWER('A1'): %v", err)
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		t.Fatalf("DELETE WHERE _id = LOWER('A1') affected %d, want 1", n)
+	}
+
+	var cnt int64
+	if err := db.QueryRow(`SELECT COUNT(*) FROM t`).Scan(&cnt); err != nil || cnt != 1 {
+		t.Fatalf("remaining count = %d (err=%v), want 1", cnt, err)
+	}
+}
+
+func TestSQLJoinSelectStarAfterForeignFields(t *testing.T) {
+	for _, fmtOpt := range []collections.DocumentFormat{
+		collections.DocumentFormatJSON,
+		collections.DocumentFormatBSON,
+	} {
+		t.Run(string(fmtOpt), func(t *testing.T) {
+			mgr, cleanup := openTestManager(t)
+			defer cleanup()
+
+			for _, name := range []string{"users", "orders"} {
+				if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+					Name:    name,
+					Options: collections.CollectionOptions{DocumentFormat: fmtOpt},
+				}); err != nil {
+					t.Fatalf("CreateCollection(%s): %v", name, err)
+				}
+			}
+			db := tdbsql.OpenDB(mgr)
+			defer func() { _ = db.Close() }()
+
+			if _, err := db.Exec(`INSERT INTO users (_id, name, email) VALUES ('u1', 'Alice', 'alice@example.com')`); err != nil {
+				t.Fatalf("insert user: %v", err)
+			}
+			if _, err := db.Exec(`INSERT INTO orders (_id, doc) VALUES ('o1', '{"uid":"u1","meta":{"region":"us-west"},"total":55}')`); err != nil {
+				t.Fatalf("insert order: %v", err)
+			}
+
+			var uName, uEmail, oID, oDoc string
+			if err := db.QueryRow(`SELECT u.name, u.email, * FROM orders o JOIN users u ON o.uid = u._id`).Scan(&uName, &uEmail, &oID, &oDoc); err != nil {
+				t.Fatalf("SELECT u.name, u.email, * JOIN: %v", err)
+			}
+			if uName != "Alice" || uEmail != "alice@example.com" || oID != "o1" {
+				t.Fatalf("unexpected join columns: name=%q email=%q id=%q", uName, uEmail, oID)
+			}
+			var decoded map[string]any
+			if err := json.Unmarshal([]byte(oDoc), &decoded); err != nil {
+				t.Fatalf("oDoc is not valid JSON (%q): %v", oDoc, err)
+			}
+			metaObj, ok := decoded["meta"].(map[string]any)
+			if !ok || metaObj["region"] != "us-west" {
+				t.Fatalf("unexpected oDoc meta: %#v (raw=%s)", decoded["meta"], oDoc)
+			}
+		})
+	}
+}
+
+func TestSQLRejectsMixedParamStyles(t *testing.T) {
+	for _, q := range []string{
+		`SELECT * FROM t WHERE a = ? AND b = $1`,
+		`SELECT * FROM t WHERE a = $1 AND b = ?`,
+		`INSERT INTO t (_id, a, b) VALUES ('1', ?, $2)`,
+		`UPDATE t SET a = ? WHERE _id = $1`,
+		`DELETE FROM t WHERE a = $1 AND b = ?`,
+	} {
+		if _, err := tdbsql.ParseUncached(q); !errors.Is(err, tdbsql.ErrSyntax) {
+			t.Fatalf("expected ErrSyntax for mixed param styles in %q, got %v", q, err)
+		}
+	}
+}
+
+func TestSQLVectorMetricValidationAndDuplicateSearchRejects(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name: "docs",
+		TextIndexes: []collections.TextIndexDefinition{
+			{Name: "txt_body", Fields: []collections.TextIndexField{{Field: "body", Weight: 1.0}}},
+		},
+		VectorIndexes: []collections.VectorIndexDefinition{
+			{Name: "vec_cos", Field: "emb_cos", Metric: collections.VectorMetricCosine, Dimensions: 2, Strategy: collections.VectorIndexStrategyColumnGraph},
+			{Name: "vec_l2", Field: "emb_l2", Metric: collections.VectorMetricL2, Dimensions: 2, Strategy: collections.VectorIndexStrategyColumnGraph},
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	if _, err := db.Exec(`INSERT INTO docs (_id, doc) VALUES ('d1', '{"body":"hello world","emb_cos":[1,0],"emb_l2":[1,0]}')`); err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+
+	// Mismatched explicit metric must fail closed with ErrUnsupportedSQL.
+	_, err := db.Query(`SELECT _id, VECTOR_DISTANCE(emb_cos, ?, 'l2') AS d FROM docs ORDER BY d ASC LIMIT 1`, []float32{1, 0})
+	if !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+		t.Fatalf("expected ErrUnsupportedSQL for mismatched vector metric, got %v", err)
+	}
+
+	// Matching L2 metric must succeed and return non-negative L2 distance (~0 for identical vector).
+	var id string
+	var dist float64
+	if err := db.QueryRow(`SELECT _id, VECTOR_DISTANCE(emb_l2, ?, 'l2') AS d FROM docs ORDER BY d ASC LIMIT 1`, []float32{1, 0}).Scan(&id, &dist); err != nil {
+		t.Fatalf("L2 VECTOR_DISTANCE query: %v", err)
+	}
+	if id != "d1" || math.Abs(dist) > 1e-5 {
+		t.Fatalf("unexpected L2 result: id=%q dist=%v", id, dist)
+	}
+
+	// Duplicate MATCH predicates must fail closed.
+	_, err = db.Query(`SELECT _id FROM docs WHERE MATCH(body, 'hello') AND MATCH(body, 'world')`)
+	if !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+		t.Fatalf("expected ErrUnsupportedSQL for duplicate MATCH, got %v", err)
+	}
+
+	// Conflicting VECTOR_DISTANCE calls must fail closed.
+	_, err = db.Query(`SELECT VECTOR_DISTANCE(emb_cos, ?), VECTOR_DISTANCE(emb_cos, ?) FROM docs LIMIT 1`, []float32{1, 0}, []float32{0, 1})
+	if !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+		t.Fatalf("expected ErrUnsupportedSQL for conflicting VECTOR_DISTANCE, got %v", err)
+	}
+}
+
+func TestSQLBacktickAndDoubleQuoteEscapes(t *testing.T) {
+	stmt, err := tdbsql.ParseUncached("SELECT `a``b\"\"c`, \"x\"\"y``z\" FROM t")
+	if err != nil {
+		t.Fatalf("ParseUncached: %v", err)
+	}
+	sel := stmt.(*tdbsql.SelectStmt)
+	c0 := sel.Select[0].Expr.(*tdbsql.IdentExpr).Path()
+	c1 := sel.Select[1].Expr.(*tdbsql.IdentExpr).Path()
+	if c0 != "a`b\"\"c" {
+		t.Fatalf("backtick ident = %q, want %q", c0, "a`b\"\"c")
+	}
+	if c1 != "x\"y``z" {
+		t.Fatalf("double-quote ident = %q, want %q", c1, "x\"y``z")
+	}
+}
+
+func TestSQLUint64OverflowRejected(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "nums"}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	if _, err := db.Exec(`INSERT INTO nums (_id, v) VALUES ('n1', ?)`, uint64(math.MaxInt64)+1); err == nil {
+		t.Fatalf("expected overflow error for uint64 > MaxInt64, got nil")
+	}
+	if _, err := db.Exec(`INSERT INTO nums (_id, v) VALUES ('n2', ?)`, uint(math.MaxInt64)+1); err == nil {
+		t.Fatalf("expected overflow error for uint > MaxInt64, got nil")
+	}
+	// MaxInt64 itself must succeed.
+	if _, err := db.Exec(`INSERT INTO nums (_id, v) VALUES ('n3', ?)`, uint64(math.MaxInt64)); err != nil {
+		t.Fatalf("expected uint64(MaxInt64) to succeed, got %v", err)
+	}
+}
+
+func TestSQLDuplicateInsertColumnsAndCanceledQueryCtx(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "dup"}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	for _, q := range []string{
+		`INSERT INTO dup (_id, _id, a) VALUES ('1', '2', 3)`,
+		`INSERT INTO dup (_id, a, a) VALUES ('1', 2, 3)`,
+	} {
+		if _, err := db.Exec(q); !errors.Is(err, tdbsql.ErrSyntax) {
+			t.Fatalf("expected ErrSyntax for duplicate INSERT column in %q, got %v", q, err)
+		}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := db.QueryContext(ctx, `EXPLAIN SELECT * FROM dup`); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled for canceled EXPLAIN query, got %v", err)
 	}
 }

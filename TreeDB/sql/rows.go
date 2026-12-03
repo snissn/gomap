@@ -8,7 +8,6 @@ import (
 
 	"github.com/snissn/gomap/TreeDB/collections"
 	"github.com/snissn/gomap/TreeDB/query"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 type explainRows struct {
@@ -98,6 +97,14 @@ func (r *queryRows) Next(dest []driver.Value) error {
 			if je.Field != "" {
 				v = lookupObjectPath(v, je.Field)
 			}
+			if je.OutColIdx == r.docColIdx {
+				dv, err := r.formatDocValue(v)
+				if err != nil {
+					return err
+				}
+				dest[je.OutColIdx] = dv
+				continue
+			}
 			dest[je.OutColIdx] = queryValueToDriverValue(v)
 		}
 		return nil
@@ -149,8 +156,8 @@ func (r *queryRows) formatDocValue(v query.Value) (driver.Value, error) {
 		return string(raw), nil
 
 	case collections.DocumentFormatBSON:
-		var m map[string]any
-		if err := bson.Unmarshal(raw, &m); err != nil {
+		m, err := unmarshalBSONToMap(raw)
+		if err != nil {
 			return string(raw), nil
 		}
 		b, err := json.Marshal(m)

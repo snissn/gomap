@@ -253,14 +253,20 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 
 	for i, item := range c.stmt.Select {
 		if item.Star {
-			idIdx := len(postProject)
-			_ = idIdx
+			outIDIdx := len(c.outColumns)
+			srcIDIdx := len(postProject)
 			postProject = append(postProject,
 				query.NamedExpr{Name: "_id", Expr: query.Field("_id")},
 				query.NamedExpr{Name: "_doc", Expr: query.Field("_doc")},
 			)
-			c.docColIdx = len(c.outColumns) + 1
+			c.docColIdx = outIDIdx + 1
 			c.outColumns = append(c.outColumns, "_id", "_doc")
+			if outIDIdx != srcIDIdx {
+				c.joinExtracts = append(c.joinExtracts,
+					joinFieldExtract{OutColIdx: outIDIdx, SourceColIdx: srcIDIdx},
+					joinFieldExtract{OutColIdx: outIDIdx + 1, SourceColIdx: srcIDIdx + 1},
+				)
+			}
 			continue
 		}
 
@@ -517,11 +523,26 @@ func (c *selectCompiler) registerTextSearch(fn *FuncExpr) error {
 	if err != nil {
 		return err
 	}
+	if c.textSearch != nil {
+		return fmt.Errorf("%w: multiple MATCH predicates are not supported in a single query", ErrUnsupportedSQL)
+	}
 	c.textSearch = &query.TextSearchSpec{
 		IndexName: idxName,
 		Query:     qVal.AsString(),
 	}
 	return nil
+}
+
+func float32SlicesEqual(a, b []float32) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func (c *selectCompiler) registerVectorSearch(fn *FuncExpr) (*query.Expr, error) {
@@ -536,33 +557,48 @@ func (c *selectCompiler) registerVectorSearch(fn *FuncExpr) (*query.Expr, error)
 	if err != nil {
 		return nil, err
 	}
-	metric := "cosine"
+	idxDef, err := c.resolveVectorIndex(target)
+	if err != nil {
+		return nil, err
+	}
+	reqMetric := idxDef.Metric
 	if len(fn.Args) == 3 {
 		mv, err := c.evalStaticValue(fn.Args[2])
 		if err != nil || mv.Kind != query.KindString {
 			return nil, fmt.Errorf("%w: VECTOR_DISTANCE metric must be a string ('cosine', 'l2', or 'ip')", ErrSyntax)
 		}
-		metric = strings.ToLower(strings.TrimSpace(mv.AsString()))
-		switch metric {
-		case "cosine", "l2", "ip":
+		metricStr := strings.ToLower(strings.TrimSpace(mv.AsString()))
+		switch metricStr {
+		case "cosine":
+			reqMetric = collections.VectorMetricCosine
+		case "l2":
+			reqMetric = collections.VectorMetricL2
+		case "ip", "inner_product":
+			reqMetric = collections.VectorMetricInnerProduct
 		default:
-			return nil, fmt.Errorf("%w: unsupported VECTOR_DISTANCE metric %q", ErrUnsupportedSQL, metric)
+			return nil, fmt.Errorf("%w: unsupported VECTOR_DISTANCE metric %q", ErrUnsupportedSQL, metricStr)
+		}
+		if reqMetric != idxDef.Metric {
+			return nil, fmt.Errorf("%w: VECTOR_DISTANCE metric %q does not match vector index %q metric %q", ErrUnsupportedSQL, metricStr, idxDef.Name, idxDef.Metric.String())
 		}
 	}
-	idxName, err := c.resolveVectorIndex(target)
-	if err != nil {
-		return nil, err
-	}
-	if c.vectorSearch == nil {
+	metric := reqMetric.String()
+	if c.vectorSearch != nil {
+		if c.vectorSearch.IndexName != idxDef.Name || c.vectorMetric != metric || !float32SlicesEqual(c.vectorSearch.Query, vec) {
+			return nil, fmt.Errorf("%w: conflicting VECTOR_DISTANCE calls are not supported in a single query", ErrUnsupportedSQL)
+		}
+	} else {
 		c.vectorSearch = &query.VectorSearchSpec{
-			IndexName: idxName,
+			IndexName: idxDef.Name,
 			Query:     vec,
 		}
 		c.vectorMetric = metric
 	}
-	// TreeDB vector search scores are cosine similarity (higher = closer).
-	// Distance = 1.0 - _score so ORDER BY VECTOR_DISTANCE(...) ASC returns closest first.
-	if metric == "ip" {
+	// TreeDB vector search scores are higher-is-closer for all metrics:
+	// - cosine: _score = cosine_similarity -> distance = 1.0 - _score
+	// - l2:     _score = -l2_squared       -> distance = -_score
+	// - ip:     _score = inner_product     -> distance = -_score
+	if reqMetric == collections.VectorMetricL2 || reqMetric == collections.VectorMetricInnerProduct {
 		return query.Neg(query.Field("_score")), nil
 	}
 	return query.Bin(query.OpSub, query.Lit(query.Float64Value(1.0)), query.Field("_score")), nil
@@ -588,22 +624,22 @@ func (c *selectCompiler) resolveTextIndex(target string) (string, error) {
 	return "", fmt.Errorf("%w: no text index matching %q on collection %q", ErrUnsupportedSQL, target, c.meta.Name)
 }
 
-func (c *selectCompiler) resolveVectorIndex(target string) (string, error) {
+func (c *selectCompiler) resolveVectorIndex(target string) (collections.VectorIndexDefinition, error) {
 	target = c.stripPrimaryPrefix(target)
 	for _, idx := range c.meta.VectorIndexes {
 		if idx.Name == target {
-			return idx.Name, nil
+			return idx, nil
 		}
 	}
 	for _, idx := range c.meta.VectorIndexes {
 		if idx.Field == target {
-			return idx.Name, nil
+			return idx, nil
 		}
 	}
 	if len(c.meta.VectorIndexes) == 1 && target == "" {
-		return c.meta.VectorIndexes[0].Name, nil
+		return c.meta.VectorIndexes[0], nil
 	}
-	return "", fmt.Errorf("%w: no vector index matching %q on collection %q", ErrUnsupportedSQL, target, c.meta.Name)
+	return collections.VectorIndexDefinition{}, fmt.Errorf("%w: no vector index matching %q on collection %q", ErrUnsupportedSQL, target, c.meta.Name)
 }
 
 func (c *selectCompiler) lowerExpr(e Expr, inPostGroup bool) (*query.Expr, error) {
