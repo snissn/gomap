@@ -134,8 +134,16 @@ Typed asset reachability includes all refs exposed by the column manifest view:
 
 Active and recovery-authoritative manifest refs are both treated as protected.
 Candidate-only refs are reclaimable. Any unknown source, malformed ref,
-non-canonical segment, missing segment, out-of-bounds range, or unconvertible
-active pin makes the plan incomplete and destructive maintenance fails closed.
+non-canonical segment, out-of-bounds range, unconvertible active pin, or missing
+segment referenced by any protected, owned, or uncertain source (including
+`CandidateRefs` promoted to `PinnedSnapshot` while an older snapshot is active)
+makes the plan incomplete and destructive maintenance fails closed. An absent
+on-disk segment referenced exclusively by reclaimable `CandidateRefs` (with no
+active/recovery manifest, pending, prepared, quarantine, owned, snapshot-pinned,
+mapped-resource-pinned, or uncertain reference) is treated as already reclaimed
+and does not mark the plan incomplete, preserving idempotent GC and rewrite
+calls after an earlier maintenance or `CompactStorage` pass has already unlinked
+that segment.
 
 `PlanColumnAssetReachability` accepts `MaxSegmentEntries` for bounded directory
 discovery. A positive limit counts every listed entry, including empty files and
