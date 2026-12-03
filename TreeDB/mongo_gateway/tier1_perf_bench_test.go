@@ -63,6 +63,22 @@ func BenchmarkMongoGatewayTier1HotPaths(b *testing.B) {
 			},
 		},
 		{
+			name:    "update_extended_min_max_date",
+			cmdName: "update",
+			cmd: bson.D{
+				{Key: "update", Value: "tier1_bench"},
+				{Key: "updates", Value: bson.A{bson.D{
+					{Key: "q", Value: bson.D{{Key: "_id", Value: int32(42)}}},
+					{Key: "u", Value: bson.D{
+						{Key: "$min", Value: bson.D{{Key: "low", Value: int64(10)}}},
+						{Key: "$max", Value: bson.D{{Key: "high", Value: int64(100)}}},
+						{Key: "$currentDate", Value: bson.D{{Key: "ts", Value: true}}},
+					}},
+				}}},
+				{Key: "$db", Value: "app"},
+			},
+		},
+		{
 			name:    "find_and_modify_inc",
 			cmdName: "findAndModify",
 			cmd: bson.D{
