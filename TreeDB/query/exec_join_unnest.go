@@ -790,7 +790,8 @@ func extractStructuredFieldValue(
 			return NullValue(), nil
 		}
 		var err error
-		jsonDoc, err = mat.MaterializeJSONInto(rawDoc, scratch.JSONBuf[:0])
+		scratch.JSONBuf, err = mat.MaterializeJSONInto(scratch.JSONBuf[:0], rawDoc)
+		jsonDoc = scratch.JSONBuf
 		if err != nil {
 			return Value{}, err
 		}

@@ -667,6 +667,30 @@ func extractConjunctiveConstraints(e *Expr, params []Value) (constraints []field
 	}
 }
 
+func valueCompatibleWithIndexType(vt collections.IndexValueType, v Value) bool {
+	switch vt {
+	case collections.IndexValueBSONOrderedV2:
+		switch v.Kind {
+		case KindInt64, KindString, KindBool, KindBytes:
+			return true
+		case KindFloat64:
+			return !math.IsNaN(v.F64)
+		default:
+			return false
+		}
+	case collections.IndexValueInt64:
+		return v.Kind == KindInt64
+	case collections.IndexValueDouble:
+		return v.Kind == KindInt64 || (v.Kind == KindFloat64 && !math.IsNaN(v.F64))
+	case collections.IndexValueString:
+		return v.Kind == KindString
+	case collections.IndexValueBool:
+		return v.Kind == KindBool
+	default:
+		return false
+	}
+}
+
 func indexComponentFields(idx collections.IndexDefinition) []string {
 	if len(idx.Components) > 0 {
 		out := make([]string, len(idx.Components))
@@ -728,6 +752,7 @@ func (cp *CompiledPlan) extractIndexPredicates(meta collections.CollectionMeta) 
 			// Check for equality first.
 			var eqVal *Value
 			var inVals []Value
+			var lowerVal, upperVal *Value
 			lower := collections.IndexRangeBound{Unbounded: true}
 			upper := collections.IndexRangeBound{Unbounded: true}
 			for _, c := range cs {
@@ -739,18 +764,29 @@ func (cp *CompiledPlan) extractIndexPredicates(meta collections.CollectionMeta) 
 						v := c.val
 						eqVal = &v
 					case OpGt:
+						v := c.val
+						lowerVal = &v
 						lower = collections.IndexRangeBound{Value: ValueToAny(c.val), Inclusive: false}
 					case OpGte:
+						v := c.val
+						lowerVal = &v
 						lower = collections.IndexRangeBound{Value: ValueToAny(c.val), Inclusive: true}
 					case OpLt:
+						v := c.val
+						upperVal = &v
 						upper = collections.IndexRangeBound{Value: ValueToAny(c.val), Inclusive: false}
 					case OpLte:
+						v := c.val
+						upperVal = &v
 						upper = collections.IndexRangeBound{Value: ValueToAny(c.val), Inclusive: true}
 					}
 				}
 			}
 
 			if eqVal != nil && lower.Unbounded && upper.Unbounded && len(inVals) == 0 {
+				if !valueCompatibleWithIndexType(idx.ValueType, *eqVal) {
+					break
+				}
 				usedConstraints[field] = true
 				pushed = append(pushed, fmt.Sprintf("%s == %v", field, ValueToAny(*eqVal)))
 				matchedAny = true
@@ -765,6 +801,16 @@ func (cp *CompiledPlan) extractIndexPredicates(meta collections.CollectionMeta) 
 			}
 
 			if len(inVals) > 0 && lower.Unbounded && upper.Unbounded && eqVal == nil {
+				allCompat := true
+				for _, v := range inVals {
+					if !valueCompatibleWithIndexType(idx.ValueType, v) {
+						allCompat = false
+						break
+					}
+				}
+				if !allCompat {
+					break
+				}
 				usedConstraints[field] = true
 				vals := make([]any, len(inVals))
 				for i, v := range inVals {
@@ -779,6 +825,10 @@ func (cp *CompiledPlan) extractIndexPredicates(meta collections.CollectionMeta) 
 			}
 
 			if !lower.Unbounded || !upper.Unbounded {
+				if (lowerVal != nil && !valueCompatibleWithIndexType(idx.ValueType, *lowerVal)) ||
+					(upperVal != nil && !valueCompatibleWithIndexType(idx.ValueType, *upperVal)) {
+					break
+				}
 				usedConstraints[field] = true
 				pred.Op = collections.IndexedPredicateRange
 				pred.Prefix = prefix

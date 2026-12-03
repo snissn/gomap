@@ -1480,3 +1480,130 @@ func TestReviewFixesRound4_CoveringNullMissingAndTopNSortOrder(t *testing.T) {
 		}
 	})
 }
+
+func TestReviewFixesRound5_TD1StructuredTypedIndexBoundsAndAddToSetNull(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Projecting structured array/object fields from TemplateV1 documents must succeed.
+	t.Run("TemplateV1StructuredFieldProjection", func(t *testing.T) {
+		col, cleanup := openQueryTestCollection(t, collections.DocumentFormatTemplateV1, nil)
+		defer cleanup()
+
+		insertDocsForFormat(t, col, collections.DocumentFormatTemplateV1,
+			[][]byte{[]byte("t1")},
+			[]map[string]any{{"_id": "t1", "x": []any{1, 2}, "obj": map[string]any{"k": "v"}}},
+		)
+
+		res, err := execPlanHelper(ctx, col, query.QueryPlan{
+			PostProject: []query.NamedExpr{
+				{Name: "x", Expr: query.Field("x")},
+				{Name: "obj", Expr: query.Field("obj")},
+			},
+		}, query.QueryOptions{})
+		if err != nil {
+			t.Fatalf("Execute TemplateV1 structured projection: %v", err)
+		}
+		if len(res.Rows) != 1 {
+			t.Fatalf("got %d rows, want 1", len(res.Rows))
+		}
+		if res.Rows[0].Values[0].Kind != query.KindArray || len(res.Rows[0].Values[0].Elems) != 2 {
+			t.Fatalf("TD1 x=%+v, want KindArray(len=2)", res.Rows[0].Values[0])
+		}
+		if res.Rows[0].Values[1].Kind != query.KindObject || len(res.Rows[0].Values[1].Elems) != 2 {
+			t.Fatalf("TD1 obj=%+v, want KindObject(len=1)", res.Rows[0].Values[1])
+		}
+	})
+
+	// 2. Typed IndexValueInt64 with float64 bound (x < 2.5, x == 2.5, x IN [2, 2.5]) must fall back cleanly.
+	t.Run("TypedIndexIncompatibleBoundsFallback", func(t *testing.T) {
+		col, cleanup := openQueryTestCollection(t, collections.DocumentFormatJSON, []collections.IndexDefinition{
+			{Name: "idx_x_i64", Field: "x", ValueType: collections.IndexValueInt64},
+		})
+		defer cleanup()
+
+		if _, err := col.InsertBatch(
+			[][]byte{[]byte("n1"), []byte("n2")},
+			[][]byte{
+				[]byte(`{"_id":"n1","x":2}`),
+				[]byte(`{"_id":"n2","x":5}`),
+			},
+		); err != nil {
+			t.Fatal(err)
+		}
+
+		// Range: x < 2.5 -> matches n1 (x=2)
+		resLt, err := execPlanHelper(ctx, col, query.QueryPlan{
+			Filter:      query.Bin(query.OpLt, query.Field("x"), query.Lit(query.Float64Value(2.5))),
+			PostProject: []query.NamedExpr{{Name: "id", Expr: query.Field("_id")}},
+		}, query.QueryOptions{})
+		if err != nil {
+			t.Fatalf("x < 2.5 failed: %v", err)
+		}
+		if len(resLt.Rows) != 1 || string(resLt.Rows[0].ID) != "n1" {
+			t.Fatalf("x < 2.5 got %+v, want [n1]", resLt.Rows)
+		}
+
+		// Eq: x == 2.0 (float64) -> matches n1 (x=2) without int64 encoder error
+		resEq, err := execPlanHelper(ctx, col, query.QueryPlan{
+			Filter:      query.Eq(query.Field("x"), query.Lit(query.Float64Value(2.0))),
+			PostProject: []query.NamedExpr{{Name: "id", Expr: query.Field("_id")}},
+		}, query.QueryOptions{})
+		if err != nil {
+			t.Fatalf("x == 2.0 failed: %v", err)
+		}
+		if len(resEq.Rows) != 1 || string(resEq.Rows[0].ID) != "n1" {
+			t.Fatalf("x == 2.0 got %+v, want [n1]", resEq.Rows)
+		}
+
+		// In: x IN [2, 2.5] -> matches n1
+		resIn, err := execPlanHelper(ctx, col, query.QueryPlan{
+			Filter:      query.In(query.Field("x"), query.Int64Value(2), query.Float64Value(2.5)),
+			PostProject: []query.NamedExpr{{Name: "id", Expr: query.Field("_id")}},
+		}, query.QueryOptions{})
+		if err != nil {
+			t.Fatalf("x IN [2, 2.5] failed: %v", err)
+		}
+		if len(resIn.Rows) != 1 || string(resIn.Rows[0].ID) != "n1" {
+			t.Fatalf("x IN [2, 2.5] got %+v, want [n1]", resIn.Rows)
+		}
+	})
+
+	// 3. AggAddToSet under NullSemanticsMongo must retain explicit null once and skip missing.
+	t.Run("AddToSetRetainsExplicitNullSkipsMissing", func(t *testing.T) {
+		col, cleanup := openQueryTestCollection(t, collections.DocumentFormatJSON, nil)
+		defer cleanup()
+
+		if _, err := col.InsertBatch(
+			[][]byte{[]byte("a1"), []byte("a2"), []byte("a3")},
+			[][]byte{
+				[]byte(`{"_id":"a1","x":null}`),
+				[]byte(`{"_id":"a2","x":null}`),
+				[]byte(`{"_id":"a3"}`),
+			},
+		); err != nil {
+			t.Fatal(err)
+		}
+
+		res, err := execPlanHelper(ctx, col, query.QueryPlan{
+			GroupBy: &query.GroupBySpec{
+				Aggs: []query.AggSpec{
+					{Name: "s", Op: query.AggAddToSet, Expr: query.Field("x")},
+					{Name: "cd", Op: query.AggCountDistinct, Expr: query.Field("x")},
+				},
+			},
+		}, query.QueryOptions{NullSemantics: query.NullSemanticsMongo})
+		if err != nil {
+			t.Fatalf("AddToSet null: %v", err)
+		}
+		if len(res.Rows) != 1 {
+			t.Fatalf("got %d rows, want 1", len(res.Rows))
+		}
+		setVal := res.Rows[0].Values[0]
+		if setVal.Kind != query.KindArray || len(setVal.Elems) != 1 || setVal.Elems[0].Kind != query.KindNull {
+			t.Fatalf("AddToSet got %+v, want [null]", setVal)
+		}
+		if res.Rows[0].Values[1].I64 != 0 {
+			t.Fatalf("CountDistinct got %d, want 0", res.Rows[0].Values[1].I64)
+		}
+	})
+}

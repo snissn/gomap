@@ -440,7 +440,11 @@ func (t *arenaGroupTable) updateAggState(st *aggState, v Value) error {
 		return nil
 
 	case AggCountDistinct, AggAddToSet:
-		if v.IsNullOrMissing() {
+		if st.op == AggCountDistinct {
+			if v.IsNullOrMissing() {
+				return nil
+			}
+		} else if v.Kind == KindMissing {
 			return nil
 		}
 		h := HashValue(v)
