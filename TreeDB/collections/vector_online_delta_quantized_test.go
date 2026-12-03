@@ -14,6 +14,7 @@ import (
 	"time"
 
 	backenddb "github.com/snissn/gomap/TreeDB/db"
+	"github.com/snissn/gomap/TreeDB/internal/brq"
 )
 
 const testOnlineDeltaQuantizedIndexName = "embedding_u8_alpha"
@@ -35,6 +36,17 @@ func testOnlineDeltaScalarU8PerGranuleAlphaDef(name string) QuantizedVectorIndex
 
 func openOnlineDeltaQuantizedTestCollection(tb testing.TB, dir string, dims, onlineDeltaMax int, withQuantized bool) (*backenddb.DB, *CollectionManager, *Collection, VectorIndexDefinition) {
 	tb.Helper()
+	var qDefs []QuantizedVectorIndexDefinition
+	if withQuantized {
+		qDefs = []QuantizedVectorIndexDefinition{
+			testOnlineDeltaScalarU8PerGranuleAlphaDef(testOnlineDeltaQuantizedIndexName),
+		}
+	}
+	return openOnlineDeltaQuantizedTestCollectionWithQuantizedDefs(tb, dir, dims, onlineDeltaMax, qDefs)
+}
+
+func openOnlineDeltaQuantizedTestCollectionWithQuantizedDefs(tb testing.TB, dir string, dims, onlineDeltaMax int, qDefs []QuantizedVectorIndexDefinition) (*backenddb.DB, *CollectionManager, *Collection, VectorIndexDefinition) {
+	tb.Helper()
 	if err := backenddb.SaveFormatConfig(dir, backenddb.FormatConfig{RequiredFeatures: []string{backenddb.RequiredFeatureCommandWALV1}}); err != nil {
 		tb.Fatalf("SaveFormatConfig: %v", err)
 	}
@@ -51,11 +63,7 @@ func openOnlineDeltaQuantizedTestCollection(tb testing.TB, dir string, dims, onl
 		Encoding:              VectorIndexEncodingFloat32,
 		Strategy:              VectorIndexStrategyColumnGraph,
 		OnlineDeltaMaxVectors: onlineDeltaMax,
-	}
-	if withQuantized {
-		def.QuantizedIndexes = []QuantizedVectorIndexDefinition{
-			testOnlineDeltaScalarU8PerGranuleAlphaDef(testOnlineDeltaQuantizedIndexName),
-		}
+		QuantizedIndexes:      qDefs,
 	}
 	cfg := columnGraphRebuildColumnStoreConfigV2A(dims)
 	cfg.RetainedPayload = ColumnRetainedPayloadNonColumn
@@ -862,6 +870,379 @@ func TestVectorOnlineDelta_StatusBeforeSearchPreservesOverflowAutoCompaction(t *
 		time.Sleep(25 * time.Millisecond)
 	}
 	t.Fatalf("overflowed index never auto-compacted after VectorIndexStatus + SearchVectorIndex: lastErr=%v", lastErr)
+}
+
+func TestVectorOnlineDelta_QuantizedRerank_BRQ1BitHybrid(t *testing.T) {
+	dir := t.TempDir()
+	const (
+		dims      = 32
+		baseCount = 80
+		brqName   = "embedding_brq_1bit"
+	)
+	qDefs := []QuantizedVectorIndexDefinition{{
+		Name:    brqName,
+		Codec:   brq.CodecName,
+		Version: brq.CodecVersion,
+	}}
+	d, mgr, col, def := openOnlineDeltaQuantizedTestCollectionWithQuantizedDefs(t, dir, dims, 4096, qDefs)
+	defer func() {
+		_ = mgr.Close()
+		_ = d.Close()
+	}()
+
+	rng := rand.New(rand.NewSource(607808))
+	centers := makeVectorCenters(rng, 8, dims)
+	ids := make([][]byte, baseCount)
+	docs := make([][]byte, baseCount)
+	baseVecs := make(map[string][]float32, baseCount)
+	for i := 0; i < baseCount; i++ {
+		id := fmt.Sprintf("brq-base-%04d", i)
+		vec := makeClusteredNormalizedVector(rng, centers, i, 0.12)
+		ids[i] = []byte(id)
+		docs[i] = makeOnlineNonColumnDoc(t, id, int64(i+1), "base", "body-"+id, vec)
+		baseVecs[id] = vec
+	}
+	if _, err := col.InsertBatch(ids, docs); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+	if _, err := col.RebuildVectorIndex(def.Name); err != nil {
+		t.Fatalf("RebuildVectorIndex: %v", err)
+	}
+
+	// Perform online insert, update, and delete with zero RebuildVectorIndex.
+	insVec := makeClusteredNormalizedVector(rng, centers, 0, 0.04)
+	if _, err := col.Insert([]byte("brq-ins-0001"), makeOnlineNonColumnDoc(t, "brq-ins-0001", 200, "ins", "body-ins", insVec)); err != nil {
+		t.Fatalf("Insert brq-ins-0001: %v", err)
+	}
+	updVec := makeClusteredNormalizedVector(rng, centers, 3, 0.04)
+	if _, err := col.Replace([]byte("brq-base-0000"), makeOnlineNonColumnDoc(t, "brq-base-0000", 201, "upd", "body-upd", updVec)); err != nil {
+		t.Fatalf("Replace brq-base-0000: %v", err)
+	}
+	if err := col.Delete([]byte("brq-base-0001")); err != nil {
+		t.Fatalf("Delete brq-base-0001: %v", err)
+	}
+
+	// Verify both default statsMode (prepared hnsw_search_pack BRQ route) and
+	// BenchmarkDebug statsMode (generic SearchCosine fallback via hnswSearchPack
+	// vector source) work cleanly and honor tombstones.
+	var buf VectorIndexSearchBuffer
+	for _, statsMode := range []VectorIndexSearchStatsMode{
+		VectorIndexSearchStatsModeDefault,
+		VectorIndexSearchStatsModeBenchmarkDebug,
+	} {
+		respIns, err := col.SearchVectorIndex(VectorIndexSearchOptions{
+			IndexName:                 def.Name,
+			Query:                     insVec,
+			TopK:                      5,
+			EfSearch:                  48,
+			QueryMode:                 VectorIndexQueryModeQuantizedRerank,
+			QuantizedIndexName:        brqName,
+			QuantizedRerankCandidates: 32,
+			StatsMode:                 statsMode,
+			IncludeDocuments:          true,
+		})
+		if err != nil {
+			t.Fatalf("BRQ SearchVectorIndex statsMode=%q inserted: %v", statsMode, err)
+		}
+		if respIns.Path != VectorIndexSearchPathOnlineHybridHNSW || len(respIns.Results) == 0 || string(respIns.Results[0].ID) != "brq-ins-0001" {
+			t.Fatalf("BRQ statsMode=%q inserted resp=%+v want top-1 brq-ins-0001", statsMode, respIns.Results)
+		}
+
+		respDel, err := col.SearchVectorIndex(VectorIndexSearchOptions{
+			IndexName:                 def.Name,
+			Query:                     baseVecs["brq-base-0001"],
+			TopK:                      10,
+			EfSearch:                  48,
+			QueryMode:                 VectorIndexQueryModeQuantizedRerank,
+			QuantizedIndexName:        brqName,
+			QuantizedRerankCandidates: 32,
+			StatsMode:                 statsMode,
+		})
+		if err != nil {
+			t.Fatalf("BRQ SearchVectorIndex statsMode=%q deleted: %v", statsMode, err)
+		}
+		for _, r := range respDel.Results {
+			if string(r.ID) == "brq-base-0001" {
+				t.Fatalf("BRQ statsMode=%q returned deleted base doc brq-base-0001", statsMode)
+			}
+		}
+	}
+
+	bufResp, err := col.SearchVectorIndexWithBuffer(VectorIndexSearchOptions{
+		IndexName:                 def.Name,
+		Query:                     updVec,
+		TopK:                      5,
+		EfSearch:                  48,
+		QueryMode:                 VectorIndexQueryModeQuantizedRerank,
+		QuantizedIndexName:        brqName,
+		QuantizedRerankCandidates: 32,
+	}, &buf)
+	if err != nil {
+		t.Fatalf("BRQ SearchVectorIndexWithBuffer updated: %v", err)
+	}
+	if len(bufResp.Results) == 0 || string(bufResp.Results[0].ID) != "brq-base-0000" {
+		t.Fatalf("BRQ WithBuffer updated results=%+v want top-1 brq-base-0000", bufResp.Results)
+	}
+}
+
+func TestVectorOnlineDelta_QuantizedRerank_TopKExceedsBaseRowCount(t *testing.T) {
+	dir := t.TempDir()
+	const (
+		dims       = 32
+		baseCount  = 20
+		deltaCount = 10
+	)
+	d, mgr, col, def := openOnlineDeltaQuantizedTestCollection(t, dir, dims, 4096, true)
+	defer func() {
+		_ = mgr.Close()
+		_ = d.Close()
+	}()
+
+	rng := rand.New(rand.NewSource(607809))
+	centers := makeVectorCenters(rng, 4, dims)
+
+	// Empty delta-only edge cases: zero-norm query fails closed, TopK=0 returns 0 hits cleanly.
+	if _, err := col.SearchVectorIndex(VectorIndexSearchOptions{
+		IndexName:          def.Name,
+		Query:              make([]float32, dims),
+		TopK:               5,
+		QueryMode:          VectorIndexQueryModeQuantizedRerank,
+		QuantizedIndexName: testOnlineDeltaQuantizedIndexName,
+	}); err == nil {
+		t.Fatal("expected error for zero-norm cosine query on empty delta-only collection")
+	}
+	emptyTop0, err := col.SearchVectorIndex(VectorIndexSearchOptions{
+		IndexName:          def.Name,
+		Query:              centers[0],
+		TopK:               0,
+		QueryMode:          VectorIndexQueryModeQuantizedRerank,
+		QuantizedIndexName: testOnlineDeltaQuantizedIndexName,
+	})
+	if err != nil || len(emptyTop0.Results) != 0 || emptyTop0.Path != VectorIndexSearchPathOnlineDelta {
+		t.Fatalf("empty delta TopK=0 resp=%+v err=%v want 0 results online_delta nil err", emptyTop0, err)
+	}
+
+	// Build 20 base vectors, then insert 10 delta vectors (30 live total).
+	baseIDs := make([][]byte, baseCount)
+	baseDocs := make([][]byte, baseCount)
+	for i := 0; i < baseCount; i++ {
+		id := fmt.Sprintf("tk-base-%04d", i)
+		baseIDs[i] = []byte(id)
+		baseDocs[i] = makeOnlineNonColumnDoc(t, id, int64(i+1), "base", "body-"+id, makeClusteredNormalizedVector(rng, centers, i, 0.15))
+	}
+	if _, err := col.InsertBatch(baseIDs, baseDocs); err != nil {
+		t.Fatalf("InsertBatch base: %v", err)
+	}
+	if _, err := col.RebuildVectorIndex(def.Name); err != nil {
+		t.Fatalf("RebuildVectorIndex: %v", err)
+	}
+	for i := 0; i < deltaCount; i++ {
+		id := fmt.Sprintf("tk-delta-%04d", i)
+		if _, err := col.Insert([]byte(id), makeOnlineNonColumnDoc(t, id, int64(baseCount+i+1), "delta", "body-"+id, makeClusteredNormalizedVector(rng, centers, i, 0.15))); err != nil {
+			t.Fatalf("Insert delta %s: %v", id, err)
+		}
+	}
+
+	// TopK=25 > baseRowCount=20 with QuantizedRerankCandidates=32 must succeed
+	// and return 25 merged results across base + delta.
+	query := makeClusteredNormalizedVector(rng, centers, 1, 0.10)
+	resp, err := col.SearchVectorIndex(VectorIndexSearchOptions{
+		IndexName:                 def.Name,
+		Query:                     query,
+		TopK:                      25,
+		EfSearch:                  32,
+		QueryMode:                 VectorIndexQueryModeQuantizedRerank,
+		QuantizedIndexName:        testOnlineDeltaQuantizedIndexName,
+		QuantizedRerankCandidates: 32,
+		IncludeDocuments:          true,
+	})
+	if err != nil {
+		t.Fatalf("SearchVectorIndex TopK=25 > baseRowCount=20: %v", err)
+	}
+	if resp.Path != VectorIndexSearchPathOnlineHybridHNSW || len(resp.Results) != 25 {
+		t.Fatalf("TopK=25 resp path=%q len=%d want online_hybrid_hnsw len=25", resp.Path, len(resp.Results))
+	}
+
+	var buf VectorIndexSearchBuffer
+	bufResp, err := col.SearchVectorIndexWithBuffer(VectorIndexSearchOptions{
+		IndexName:                 def.Name,
+		Query:                     query,
+		TopK:                      25,
+		EfSearch:                  32,
+		QueryMode:                 VectorIndexQueryModeQuantizedRerank,
+		QuantizedIndexName:        testOnlineDeltaQuantizedIndexName,
+		QuantizedRerankCandidates: 32,
+	}, &buf)
+	if err != nil {
+		t.Fatalf("SearchVectorIndexWithBuffer TopK=25 > baseRowCount=20: %v", err)
+	}
+	if bufResp.Path != VectorIndexSearchPathOnlineHybridHNSW || len(bufResp.Results) != 25 {
+		t.Fatalf("WithBuffer TopK=25 resp path=%q len=%d want online_hybrid_hnsw len=25", bufResp.Path, len(bufResp.Results))
+	}
+
+	// TopK=0 on online hybrid also succeeds cleanly with 0 hits.
+	hybridTop0, err := col.SearchVectorIndexWithBuffer(VectorIndexSearchOptions{
+		IndexName:          def.Name,
+		Query:              query,
+		TopK:               0,
+		QueryMode:          VectorIndexQueryModeQuantizedRerank,
+		QuantizedIndexName: testOnlineDeltaQuantizedIndexName,
+	}, &buf)
+	if err != nil || len(hybridTop0.Results) != 0 {
+		t.Fatalf("hybrid TopK=0 resp=%+v err=%v want 0 results nil err", hybridTop0, err)
+	}
+}
+
+func TestVectorOnlineDelta_QuantizedRerank_CosineNormalizedF32V1TopologyPack(t *testing.T) {
+	meta := cosineNormalizedF32V1TestMeta()
+	meta.VectorIndexes[0].OnlineDeltaMaxVectors = 4096
+	meta.VectorIndexes[0].QuantizedIndexes = []QuantizedVectorIndexDefinition{
+		testOnlineDeltaScalarU8PerGranuleAlphaDef(testOnlineDeltaQuantizedIndexName),
+	}
+	_, db, col := openTypedMinimaCollectionMeta(t, meta)
+	defer db.Close()
+
+	dims := meta.VectorIndexes[0].Dimensions
+	indexName := meta.VectorIndexes[0].Name
+	const baseCount = 24
+
+	rng := rand.New(rand.NewSource(607810))
+	centers := makeVectorCenters(rng, 4, dims)
+	ids := make([][]byte, baseCount)
+	retained := make([][]byte, baseCount)
+	vectors := make([][]float32, baseCount)
+	content := make([]string, baseCount)
+	user := make([]string, baseCount)
+	path := make([]string, baseCount)
+	baseVecs := make(map[string][]float32, baseCount)
+	for i := 0; i < baseCount; i++ {
+		id := fmt.Sprintf("norm-base-%04d", i)
+		vec := makeClusteredNormalizedVector(rng, centers, i, 0.10)
+		ids[i] = []byte(id)
+		retained[i] = []byte(`{"id":"` + id + `"}`)
+		vectors[i] = vec
+		content[i], user[i], path[i] = id, "u", "p"
+		baseVecs[id] = vec
+	}
+	if _, _, err := col.InsertTypedBatchWithStats(ids, retained, []TypedColumnBatch{
+		{Name: "embedding", Float32Vectors: vectors},
+		{Name: "content", Strings: content},
+		{Name: "user", Strings: user},
+		{Name: "path", Strings: path},
+	}); err != nil {
+		t.Fatalf("InsertTypedBatchWithStats: %v", err)
+	}
+	if _, err := col.RebuildVectorIndex(indexName); err != nil {
+		t.Fatalf("RebuildVectorIndex: %v", err)
+	}
+
+	// Mutate after building the topology-only cosine_normalized_f32_v1 pack.
+	insVec := makeClusteredNormalizedVector(rng, centers, 0, 0.04)
+	if _, _, err := col.InsertTypedBatchWithStats(
+		[][]byte{[]byte("norm-ins-0001")},
+		[][]byte{[]byte(`{"id":"norm-ins-0001"}`)},
+		[]TypedColumnBatch{
+			{Name: "embedding", Float32Vectors: [][]float32{insVec}},
+			{Name: "content", Strings: []string{"ins"}},
+			{Name: "user", Strings: []string{"u"}},
+			{Name: "path", Strings: []string{"p"}},
+		},
+	); err != nil {
+		t.Fatalf("InsertTypedBatchWithStats norm-ins-0001: %v", err)
+	}
+	updVec := makeClusteredNormalizedVector(rng, centers, 2, 0.03)
+	if _, err := col.ReplaceTypedBatch(
+		[][]byte{[]byte("norm-base-0001")},
+		[][]byte{[]byte(`{"id":"norm-base-0001"}`)},
+		[]TypedColumnBatch{
+			{Name: "embedding", Float32Vectors: [][]float32{updVec}},
+			{Name: "content", Strings: []string{"upd"}},
+			{Name: "user", Strings: []string{"u"}},
+			{Name: "path", Strings: []string{"p"}},
+		},
+	); err != nil {
+		t.Fatalf("ReplaceTypedBatch norm-base-0001: %v", err)
+	}
+	if err := col.Delete([]byte("norm-base-0000")); err != nil {
+		t.Fatalf("Delete norm-base-0000: %v", err)
+	}
+
+	// Verify openOnlineBaseQuantizedViewAtSnapshot binds external canonical
+	// normalized vectors for topology-only cosine_normalized_f32_v1 packs even
+	// after newer mutations advance the active manifest generation past
+	// state.BaseManifestGeneration.
+	snap := db.AcquireSnapshot()
+	if snap == nil {
+		t.Fatal("AcquireSnapshot returned nil")
+	}
+	defer func() { _ = snap.Close() }()
+
+	if pack, _, ok := col.openOnlineBaseHNSWSearchPackAtSnapshot(meta.VectorIndexes[0], snap); ok || pack != nil {
+		if pack != nil {
+			_ = pack.Close()
+		}
+		t.Fatalf("openOnlineBaseHNSWSearchPackAtSnapshot returned unbound topology-only pack")
+	}
+
+	view, _, openedGen, err := col.openOnlineBaseQuantizedViewAtSnapshot(indexName, snap, 0)
+	if err != nil {
+		t.Fatalf("openOnlineBaseQuantizedViewAtSnapshot topology-only pack: %v", err)
+	}
+	defer func() {
+		if closeErr := view.close(); closeErr != nil {
+			t.Fatalf("view.close: %v", closeErr)
+		}
+	}()
+	if openedGen == 0 {
+		t.Fatalf("openedGen=0 want >0")
+	}
+	if view.reader == nil || view.reader.hnswSearchPack == nil || !view.reader.hnswSearchPack.Header.ExternalNormalizedVectors {
+		t.Fatalf("expected topology-only hnswSearchPack with ExternalNormalizedVectors=true")
+	}
+	if err := view.reader.hnswSearchPack.validateLive(); err != nil {
+		t.Fatalf("bound topology-only hnswSearchPack.validateLive: %v", err)
+	}
+
+	tombstoned := map[string]struct{}{"norm-base-0000": {}}
+	var scratch columnVectorGraphNativeSearchScratch
+	searchOpts := columnVectorGraphNativeSearchOptions{
+		TopK:                      5,
+		EfSearch:                  32,
+		QueryMode:                 columnVectorGraphNativeSearchQueryModeQuantizedRerank,
+		QuantizedIndexName:        testOnlineDeltaQuantizedIndexName,
+		QuantizedRerankCandidates: 16,
+		TombstonedDocIDs:          tombstoned,
+	}
+	prepHits, _, err := view.reader.SearchCosineScalarU8PreparedTraversal(view.reader.hnswSearchPack, baseVecs["norm-base-0002"], searchOpts, &scratch)
+	if err != nil {
+		t.Fatalf("SearchCosineScalarU8PreparedTraversal on topology-only online view: %v", err)
+	}
+	if len(prepHits) == 0 || string(prepHits[0].ID) != "norm-base-0002" {
+		t.Fatalf("prepared traversal hits=%+v want top-1 norm-base-0002", prepHits)
+	}
+
+	delHits, _, err := view.reader.SearchCosineScalarU8PreparedTraversal(view.reader.hnswSearchPack, baseVecs["norm-base-0000"], searchOpts, &scratch)
+	if err != nil {
+		t.Fatalf("SearchCosineScalarU8PreparedTraversal tombstoned query: %v", err)
+	}
+	for _, hit := range delHits {
+		if string(hit.ID) == "norm-base-0000" {
+			t.Fatalf("topology-only prepared traversal returned tombstoned doc norm-base-0000")
+		}
+	}
+
+	genericHits, _, err := view.reader.SearchCosine(baseVecs["norm-base-0002"], searchOpts, &scratch)
+	if err != nil {
+		t.Fatalf("generic SearchCosine on topology-only online view: %v", err)
+	}
+	if len(genericHits) == 0 || string(genericHits[0].ID) != "norm-base-0002" {
+		t.Fatalf("generic SearchCosine hits=%+v want top-1 norm-base-0002", genericHits)
+	}
+	for _, hit := range genericHits {
+		if string(hit.ID) == "norm-base-0000" {
+			t.Fatalf("topology-only generic SearchCosine returned tombstoned doc norm-base-0000")
+		}
+	}
 }
 
 func TestVectorOnlineDelta_QuantizedRerank_MissingQuantizedAssetsFailsClosed(t *testing.T) {

@@ -926,8 +926,14 @@ func (c *Collection) columnGraphVectorIndexStatusAndOptionalPackAtSnapshot(name 
 		baseChecksumOK = true
 	}
 	stOut, rErr := columnGraphVectorIndexStatusForRecords(c.db.ColumnAssetRootDir(), catalog.meta.Name, cfg, def, records, baseChecksum, baseChecksumOK)
-	if rErr != nil || (!openPack && !openQuantized) {
+	if rErr != nil {
+		if openQuantized && !errors.Is(rErr, ErrVectorIndexSearchUnavailable) {
+			return stOut, nil, nil, 0, fmt.Errorf("%w: %v", ErrVectorIndexSearchUnavailable, rErr)
+		}
 		return stOut, nil, nil, 0, rErr
+	}
+	if !openPack && !openQuantized {
+		return stOut, nil, nil, 0, nil
 	}
 	if isOnlineVectorFailClosedReason(stOut.Reason) || (!stOut.Loaded && stOut.Reason != VectorIndexReasonColumnGraphUnsupportedVisibility) {
 		if openQuantized {
@@ -976,12 +982,16 @@ func (c *Collection) columnGraphVectorIndexStatusAndOptionalPackAtSnapshot(name 
 		if pErr != nil || pack == nil {
 			return stOut, nil, nil, 0, nil
 		}
+		if pack.Header.ExternalNormalizedVectors {
+			_ = pack.Close()
+			return stOut, nil, nil, 0, nil
+		}
 		return stOut, pack, nil, graph.BaseManifestGeneration, nil
 	}
 
 	// Quantized online base view path.
 	if graph.BaseSchemaHash != cfg.SchemaHash || !columnVectorIndexStateDefinitionParametersMatch(&state, &def) || !columnVectorIndexStateMatchesGraph(state, graph) {
-		return stOut, nil, nil, 0, fmt.Errorf("%w: column_graph %q vector-index state does not match definition", ErrVectorIndexSearchUnavailable, def.Name)
+		return stOut, nil, nil, 0, fmt.Errorf("%w: column_graph %q vector-index state does not match graph manifest", ErrVectorIndexSearchUnavailable, def.Name)
 	}
 	for _, asset := range state.Assets {
 		if !columnVectorIndexStateAssetRefMatchesManifestForDefinition(asset, state, *cfg, def) {
@@ -1008,9 +1018,21 @@ func (c *Collection) columnGraphVectorIndexStatusAndOptionalPackAtSnapshot(name 
 	if refErr != nil {
 		return stOut, nil, nil, openedGen, fmt.Errorf("%w: column_graph %q base state asset refs invalid: %v", ErrVectorIndexSearchUnavailable, def.Name, refErr)
 	}
-	allRefs := make([]ColumnAssetRef, 0, len(graphRefs)+len(stateRefs))
+	var baseRecords []columnManifestRecord
+	var partRefs []columnManifestAssetRefForScan
+	if vectorIndexUsesCosineNormalizedF32V1(def) {
+		baseRecords = filterColumnManifestPartRecordsUpToGeneration(records, state.BaseManifestGeneration)
+		partRefs, _, refErr = columnManifestAssetRefsFromRecordsForScan(baseRecords, state.BaseManifestGeneration, ns)
+		if refErr != nil {
+			return stOut, nil, nil, openedGen, fmt.Errorf("%w: column_graph %q base part asset refs invalid: %v", ErrVectorIndexSearchUnavailable, def.Name, refErr)
+		}
+	}
+	allRefs := make([]ColumnAssetRef, 0, len(graphRefs)+len(stateRefs)+len(partRefs))
 	allRefs = append(allRefs, graphRefs...)
 	allRefs = append(allRefs, stateRefs...)
+	for _, pr := range partRefs {
+		allRefs = append(allRefs, pr.Ref)
+	}
 	pin, pinErr := c.acquireColumnAssetLifecyclePinSetOwned(ColumnAssetLifecyclePinSetOptions{
 		Source: ColumnAssetLifecyclePinSourcePreparedQuery,
 		Owner:  "online_vector_base_quantized",
@@ -1033,7 +1055,47 @@ func (c *Collection) columnGraphVectorIndexStatusAndOptionalPackAtSnapshot(name 
 		}
 		return stOut, nil, nil, openedGen, fmt.Errorf("%w: column_graph %q quantized online search requires healthy hnsw_search_pack_v1 state", ErrVectorIndexSearchUnavailable, def.Name)
 	}
+	rowRefSource := &columnVectorGraphRowRefStateSource{rows: state.RowCount, pack: pack}
+	var typedVectorSource *columnVectorGraphTypedColumnVectorSource
+	if pack.Header.ExternalNormalizedVectors {
+		if !vectorIndexUsesCosineNormalizedF32V1(def) {
+			_ = pack.Close()
+			return stOut, nil, nil, openedGen, fmt.Errorf("%w: column_graph %q topology-only hnsw pack requires representation %q", ErrVectorIndexSearchUnavailable, def.Name, VectorIndexRepresentationCosineNormalizedF32V1)
+		}
+		if columnVectorGraphRowRefStatePresent(state) {
+			var rowRefErr error
+			rowRefSource, rowRefErr = c.openColumnVectorGraphRowRefStateSourceForReaderWithSourceAccess(catalog.meta.Name, *cfg, def, graph, state, baseRecords, pack, nil)
+			if rowRefErr != nil {
+				_ = pack.Close()
+				return stOut, nil, nil, openedGen, fmt.Errorf("%w: column_graph %q row-ref state unavailable: %v", ErrVectorIndexSearchUnavailable, def.Name, rowRefErr)
+			}
+		}
+		tmpReader := &columnVectorGraphPhysicalRowReader{
+			def:                      def,
+			graph:                    graph,
+			catalog:                  catalog,
+			rowRefSource:             rowRefSource,
+			allowOlderBaseGeneration: true,
+		}
+		var vecErr error
+		typedVectorSource, vecErr = c.newColumnVectorGraphTypedColumnVectorSource(catalog, *cfg, manifest, baseRecords, graph, tmpReader)
+		if vecErr != nil {
+			_ = rowRefSource.Close()
+			_ = pack.Close()
+			return stOut, nil, nil, openedGen, fmt.Errorf("%w: column_graph %q topology-only canonical vector source unavailable: %v", ErrVectorIndexSearchUnavailable, def.Name, vecErr)
+		}
+		if bindErr := pack.bindExternalNormalizedVectors(state, baseRecords, *cfg, typedVectorSource); bindErr != nil {
+			_ = typedVectorSource.Close()
+			_ = rowRefSource.Close()
+			_ = pack.Close()
+			return stOut, nil, nil, openedGen, fmt.Errorf("%w: column_graph %q bind topology-only hnsw pack vectors: %v", ErrVectorIndexSearchUnavailable, def.Name, bindErr)
+		}
+	}
 	if liveErr := pack.validateLive(); liveErr != nil {
+		if typedVectorSource != nil {
+			_ = typedVectorSource.Close()
+		}
+		_ = rowRefSource.Close()
 		_ = pack.Close()
 		return stOut, nil, nil, openedGen, fmt.Errorf("%w: column_graph %q quantized online search requires live hnsw_search_pack_v1 vectors: %v", ErrVectorIndexSearchUnavailable, def.Name, liveErr)
 	}
@@ -1042,6 +1104,8 @@ func (c *Collection) columnGraphVectorIndexStatusAndOptionalPackAtSnapshot(name 
 		def:                        def,
 		graph:                      graph,
 		catalog:                    catalog.copy(),
+		typedVectorSource:          typedVectorSource,
+		rowRefSource:               rowRefSource,
 		documentIDSource:           &columnVectorGraphDocumentIDStateSource{rows: state.RowCount, pack: pack},
 		adjacencyLayerSources:      &columnVectorGraphAdjacencyDirectSources{pack: pack, allLayers: true},
 		quantizedAssetStatus:       quantizedStatus,
@@ -1060,6 +1124,22 @@ func (c *Collection) columnGraphVectorIndexStatusAndOptionalPackAtSnapshot(name 
 		routeStats:          routeStats,
 	}
 	return stOut, nil, view, openedGen, nil
+}
+
+func filterColumnManifestPartRecordsUpToGeneration(records []columnManifestRecord, maxGeneration uint64) []columnManifestRecord {
+	if maxGeneration == 0 || len(records) == 0 {
+		return records
+	}
+	out := make([]columnManifestRecord, 0, len(records))
+	for _, rec := range records {
+		if bytes.HasPrefix(rec.key, columnManifestPartRecordPrefixBytes) {
+			if gen, _, err := decodeColumnManifestPartRecordKey(rec.key); err == nil && gen > maxGeneration {
+				continue
+			}
+		}
+		out = append(out, rec)
+	}
+	return out
 }
 
 // Both manifest formats share the original graph/TVIS and physical asset validator.

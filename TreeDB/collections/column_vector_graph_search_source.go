@@ -13,12 +13,15 @@ type columnVectorGraphSearchVectorSourceKind uint8
 const (
 	columnVectorGraphSearchVectorSourceGraphRows columnVectorGraphSearchVectorSourceKind = iota
 	columnVectorGraphSearchVectorSourceTypedColumn
+	columnVectorGraphSearchVectorSourceHNSWPack
 )
 
 func (k columnVectorGraphSearchVectorSourceKind) String() string {
 	switch k {
 	case columnVectorGraphSearchVectorSourceTypedColumn:
 		return "typed_column"
+	case columnVectorGraphSearchVectorSourceHNSWPack:
+		return "hnsw_search_pack"
 	default:
 		return "graph_rows"
 	}
@@ -50,6 +53,7 @@ type columnVectorGraphSearchSource struct {
 
 	vectorKind                   columnVectorGraphSearchVectorSourceKind
 	typedVectorSource            *columnVectorGraphTypedColumnVectorSource
+	hnswSearchPack               *columnHNSWSearchPackPreparedView
 	typedVectorLocations         []columnVectorGraphTypedColumnVectorLocation
 	vectorFallbackReason         typeddecode.Reason
 	vectorFallbackDescription    string
@@ -79,6 +83,9 @@ func (s *columnVectorGraphSearchSource) liveFor(plan *columnVectorGraphSearchPla
 		return false
 	}
 	if s.vectorKind == columnVectorGraphSearchVectorSourceTypedColumn && (s.typedVectorSource == nil || s.typedVectorSource != plan.reader.typedVectorSource || s.typedVectorSource.closed) {
+		return false
+	}
+	if s.vectorKind == columnVectorGraphSearchVectorSourceHNSWPack && (s.hnswSearchPack == nil || s.hnswSearchPack != plan.reader.hnswSearchPack || s.hnswSearchPack.validateLive() != nil) {
 		return false
 	}
 	if s.normKind == columnVectorGraphSearchNormSourceInvNormByOrdinal && (s.invNormSource == nil || s.invNormSource != plan.reader.invNormSource || s.invNormSource.closed || (s.invNormSource.handle != nil && s.invNormSource.handle.Released())) {
@@ -118,9 +125,12 @@ func (s *columnVectorGraphSearchSource) prepare(plan *columnVectorGraphSearchPla
 	} else if reader.typedVectorSource != nil {
 		s.vectorFallbackReason = reason
 		s.vectorFallbackDescription = description
+	} else if physicalReader == nil && reader.invNormSource == nil && reader.hnswSearchPack != nil && reader.def.Metric == VectorMetricCosine && reader.hnswSearchPack.validateLive() == nil && reader.hnswSearchPack.Header.Rows == s.rowCount && reader.hnswSearchPack.Header.Dimensions == s.dims {
+		s.vectorKind = columnVectorGraphSearchVectorSourceHNSWPack
+		s.hnswSearchPack = reader.hnswSearchPack
 	}
 
-	if vectorIndexUsesCosineNormalizedF32V1(reader.def) {
+	if vectorIndexUsesCosineNormalizedF32V1(reader.def) || s.vectorKind == columnVectorGraphSearchVectorSourceHNSWPack {
 		s.normKind = columnVectorGraphSearchNormSourceImplicitUnit
 		s.preparedNorm = columnVectorGraphPreparedNormView{rows: s.rowCount, implicitUnit: true}
 	} else if values, outcome, fallbackReason, reason, ok := columnVectorGraphInvNormSourceUsableForSearch(reader.invNormSource, s.rowCount); ok {
@@ -140,7 +150,7 @@ func (s *columnVectorGraphSearchSource) prepare(plan *columnVectorGraphSearchPla
 		s.preparedScoreIdentityMapping = s.preparedVector.identityMapping()
 	}
 	if physicalReader == nil && s.rowCount > 0 {
-		if s.vectorKind != columnVectorGraphSearchVectorSourceTypedColumn {
+		if s.vectorKind != columnVectorGraphSearchVectorSourceTypedColumn && s.vectorKind != columnVectorGraphSearchVectorSourceHNSWPack {
 			return fmt.Errorf("collections: column_graph %q search requires base typed-column vectors when graph row fallback is unavailable", reader.def.Name)
 		}
 		if s.normKind != columnVectorGraphSearchNormSourceInvNormByOrdinal && s.normKind != columnVectorGraphSearchNormSourceImplicitUnit {
@@ -443,6 +453,14 @@ func (s *columnVectorGraphSearchSource) typedVectorForOrdinal(ordinal int) ([]fl
 }
 
 func (s *columnVectorGraphSearchSource) vectorForOrdinal(view *columnVectorGraphBlockView, rowIndex int, ordinal int, scratch *columnVectorGraphNativeSearchScratch, stats *columnVectorGraphNativeSearchStats) ([]float32, error) {
+	if s.vectorKind == columnVectorGraphSearchVectorSourceHNSWPack {
+		if s.hnswSearchPack != nil {
+			if vector, ok := s.hnswSearchPack.normalizedVectorForOrdinal(ordinal); ok {
+				return vector, nil
+			}
+		}
+		return nil, fmt.Errorf("collections: column_graph %q hnsw_search_pack vector unavailable for ordinal=%d", s.reader.def.Name, ordinal)
+	}
 	if s.vectorKind == columnVectorGraphSearchVectorSourceTypedColumn {
 		vector, outcome, fallbackReason, ok := s.typedVectorForOrdinal(ordinal)
 		if ok {

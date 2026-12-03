@@ -126,7 +126,11 @@ func (c *Collection) newColumnVectorGraphTypedColumnVectorSource(catalog *collec
 		// row-ref state, and a missing source fails closed before that legacy path.
 		return nil, fmt.Errorf("collections: column_graph %q serving typed-column vector source requires row-ref state", graph.IndexName)
 	}
-	if graph.BaseManifestGeneration != manifest.Generation || graph.BaseManifestGeneration != cfg.ActiveManifest.Generation || graph.BaseSchemaHash != cfg.SchemaHash {
+	baseGenMismatch := graph.BaseManifestGeneration != manifest.Generation || graph.BaseManifestGeneration != cfg.ActiveManifest.Generation
+	if reader.allowOlderBaseGeneration {
+		baseGenMismatch = graph.BaseManifestGeneration > manifest.Generation || graph.BaseManifestGeneration > cfg.ActiveManifest.Generation
+	}
+	if baseGenMismatch || graph.BaseSchemaHash != cfg.SchemaHash {
 		return nil, fmt.Errorf("collections: column_graph %q typed-column vector source stale graph/base identity", graph.IndexName)
 	}
 	physicalRefs, mutationParts, err := columnManifestAssetRefsFromRecordsForScan(records, manifest.Generation, cfg.AssetManager.Namespace)

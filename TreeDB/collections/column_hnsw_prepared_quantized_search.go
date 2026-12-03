@@ -265,6 +265,11 @@ func (r *columnVectorGraphPhysicalRowReader) SearchCosineScalarU8PreparedTravers
 	// prepared pack's exact FP32 row-ID scorer; do not build the generic native
 	// search plan or re-enter the row-reader scorer stack on this prepared route.
 	scratch.results = scratch.results[:0]
+	if opts.Context != nil {
+		if err := opts.Context.Err(); err != nil {
+			return nil, stats, err
+		}
+	}
 	if err := pack.exactRerankPreparedTraversalRowIDCandidates(query, topK, rerankCandidateLimit, opts.ScoreBatchMode, scratch, &stats); err != nil {
 		return nil, stats, err
 	}

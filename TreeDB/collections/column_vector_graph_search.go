@@ -1948,6 +1948,11 @@ func (r *columnVectorGraphPhysicalRowReader) SearchCosine(query []float32, opts 
 		return scratch.results, stats, nil
 	}
 	if queryMode == columnVectorGraphNativeSearchQueryModeQuantizedRerank {
+		if opts.Context != nil {
+			if err := opts.Context.Err(); err != nil {
+				return nil, stats, err
+			}
+		}
 		if err := r.exactRerankQuantizedCandidates(plan, singleBlockView, query, queryInvNorm, topK, quantizedRerankCandidateLimit, scratch, &stats); err != nil {
 			return nil, stats, err
 		}

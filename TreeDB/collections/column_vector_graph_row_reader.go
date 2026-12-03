@@ -75,6 +75,7 @@ type columnVectorGraphPhysicalRowReader struct {
 	quantizedAssetStatus          map[string]columnVectorGraphQuantizedAssetLoadStatus
 	useResourceQuantizedAssets    bool
 	skipQuantizedAssets           bool
+	allowOlderBaseGeneration      bool
 	hnswSearchPack                *columnHNSWSearchPackPreparedView
 	hnswSearchPackStatus          columnHNSWSearchPackPreparedStatus
 	hnswSearchPackOpenNanos       uint64
