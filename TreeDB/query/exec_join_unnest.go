@@ -359,7 +359,15 @@ func (cp *CompiledPlan) applyLookup(
 	}
 
 	// Check which lookup strategy applies.
-	foreignIdxName := findSingleOrPrefixIndex(foreignCol.Meta(), spec.ForeignField)
+	foreignIdxName, foreignIdxVT := findSingleOrPrefixIndex(foreignCol.Meta(), spec.ForeignField)
+	if foreignIdxName != "" {
+		for _, k := range uniqueKeys {
+			if !valueCompatibleWithIndexType(foreignIdxVT, k) {
+				foreignIdxName = ""
+				break
+			}
+		}
+	}
 
 	switch {
 	case spec.ForeignField == "_id":
@@ -507,6 +515,10 @@ func (cp *CompiledPlan) applyLookup(
 								if err != nil {
 									return nil, err
 								}
+								stats.PrimaryDocsRead++
+								if cp.opts.MaxScanDocs > 0 && stats.PrimaryDocsRead > cp.opts.MaxScanDocs {
+									return nil, ErrScanLimitExceeded
+								}
 								docLoaded = true
 							}
 							if docFound && len(scratch.DocBuf) > 0 {
@@ -542,6 +554,7 @@ func (cp *CompiledPlan) applyLookup(
 				if err := addForeignMatch(fk, obj); err != nil {
 					return nil, err
 				}
+				scratch.RowArena.Reset()
 			}
 		}
 
@@ -634,6 +647,7 @@ func (cp *CompiledPlan) applyLookup(
 				if err := addForeignMatch(CloneValueOwned(fk), obj); err != nil {
 					return err
 				}
+				scratch.RowArena.Reset()
 			}
 		})
 		if err != nil {
@@ -674,6 +688,12 @@ func (cp *CompiledPlan) applyLookup(
 
 		switch spec.JoinKind {
 		case JoinLeftArray:
+			if len(matchScratch) > 0 {
+				outMem += int64(len(matchScratch)) * valueElemSize
+				if maxMem > 0 && outMem > maxMem {
+					return nil, ErrMemoryLimitExceeded
+				}
+			}
 			arr := make([]Value, len(matchScratch))
 			copy(arr, matchScratch)
 			r.tuple[cp.lookupAsIdx] = ArrayValue(arr)
@@ -737,17 +757,17 @@ func (cp *CompiledPlan) applyLookup(
 	return out, nil
 }
 
-func findSingleOrPrefixIndex(meta collections.CollectionMeta, field string) string {
+func findSingleOrPrefixIndex(meta collections.CollectionMeta, field string) (string, collections.IndexValueType) {
 	for _, idx := range meta.Indexes {
 		if idx.Sparse || idx.PartialFilter != nil || idx.MultiKey || meta.Options.AllowArrayValuesInIndex {
 			continue
 		}
 		comps := indexComponentFields(idx)
 		if len(comps) > 0 && comps[0] == field {
-			return idx.Name
+			return idx.Name, idx.ValueType
 		}
 	}
-	return ""
+	return "", ""
 }
 
 func splitUnnestPath(path string) []string {

@@ -126,6 +126,8 @@ func (cp *CompiledPlan) execCoveringIndex(ctx context.Context, stats *ExecutionS
 		return cp.finalizeGroupedTuples(ctx, tuples, stats)
 
 	case collections.CoveringIndexQueryDistinct:
+		maxMem := cp.opts.effectiveMaxMemoryBytes()
+		var memUsed int64
 		staged := make([]stagedRow, 0, len(res.DistinctValues))
 		seen := make(map[uint64][]Value, len(res.DistinctValues))
 		for _, dv := range res.DistinctValues {
@@ -144,6 +146,11 @@ func (cp *CompiledPlan) execCoveringIndex(ctx context.Context, stats *ExecutionS
 			if dup {
 				continue
 			}
+			rowBytes := int64(cp.totalRowSlots)*valueElemSize + ValueApproxBytes(v) + 32
+			memUsed += rowBytes
+			if maxMem > 0 && memUsed > maxMem {
+				return nil, ErrMemoryLimitExceeded
+			}
 			seen[h] = append(seen[h], v)
 			tup := make([]Value, cp.totalRowSlots)
 			if info.targetSlotIdx >= 0 && info.targetSlotIdx < len(tup) {
@@ -151,9 +158,14 @@ func (cp *CompiledPlan) execCoveringIndex(ctx context.Context, stats *ExecutionS
 			}
 			staged = append(staged, stagedRow{tuple: tup})
 		}
+		if memUsed > stats.MemoryBytesUsed {
+			stats.MemoryBytesUsed = memUsed
+		}
 		return cp.finalizeStagedRows(ctx, staged, true, stats)
 
 	case collections.CoveringIndexQueryGroupBy:
+		maxMem := cp.opts.effectiveMaxMemoryBytes()
+		var memUsed int64
 		tuples := make([][]Value, 0, len(res.Groups))
 		bucketIdx := make(map[uint64][]int, len(res.Groups))
 		for _, g := range res.Groups {
@@ -200,6 +212,14 @@ func (cp *CompiledPlan) execCoveringIndex(ctx context.Context, stats *ExecutionS
 				}
 			}
 			if mergedInto < 0 {
+				rowBytes := int64(len(tup))*valueElemSize + 32
+				for _, tv := range tup {
+					rowBytes += ValueApproxBytes(tv)
+				}
+				memUsed += rowBytes
+				if maxMem > 0 && memUsed > maxMem {
+					return nil, ErrMemoryLimitExceeded
+				}
 				bucketIdx[h] = append(bucketIdx[h], len(tuples))
 				tuples = append(tuples, tup)
 				continue
@@ -231,6 +251,9 @@ func (cp *CompiledPlan) execCoveringIndex(ctx context.Context, stats *ExecutionS
 			}
 		}
 		stats.GroupsCreated = int64(len(tuples))
+		if memUsed > stats.MemoryBytesUsed {
+			stats.MemoryBytesUsed = memUsed
+		}
 		return cp.finalizeGroupedTuples(ctx, tuples, stats)
 
 	default:
@@ -576,18 +599,21 @@ func (cp *CompiledPlan) processSearchHits(ctx context.Context, hits []searchHitD
 // --- Route 4: Late-Materialized Top-N ---
 
 type queryTopKEntry struct {
-	id   []byte
-	keys []Value
+	id       []byte
+	keys     []Value
+	memBytes int64
 }
 
 type queryTopKHeap struct {
 	orderBy   []compiledOrderBy
 	semantics NullSemantics
 	limit     int
+	maxMem    int64
+	sharedMem *atomic.Int64
 	entries   []queryTopKEntry
 }
 
-func newQueryTopKHeap(orderBy []compiledOrderBy, semantics NullSemantics, limit int) *queryTopKHeap {
+func newQueryTopKHeap(orderBy []compiledOrderBy, semantics NullSemantics, limit int, maxMem int64, sharedMem *atomic.Int64) *queryTopKHeap {
 	initCap := limit
 	if initCap > 1024 {
 		initCap = 1024
@@ -596,8 +622,18 @@ func newQueryTopKHeap(orderBy []compiledOrderBy, semantics NullSemantics, limit 
 		orderBy:   orderBy,
 		semantics: semantics,
 		limit:     limit,
+		maxMem:    maxMem,
+		sharedMem: sharedMem,
 		entries:   make([]queryTopKEntry, 0, initCap),
 	}
+}
+
+func topKEntryApproxBytes(id []byte, keys []Value) int64 {
+	b := int64(len(id)) + int64(len(keys))*valueElemSize + 32
+	for i := range keys {
+		b += ValueApproxBytes(keys[i])
+	}
+	return b
 }
 
 func compareQueryTopK(aKeys []Value, aID []byte, bKeys []Value, bID []byte, orderBy []compiledOrderBy, semantics NullSemantics) int {
@@ -621,23 +657,43 @@ func (e *queryTopKEntry) assignFrom(id []byte, keys []Value) {
 	}
 }
 
-func (h *queryTopKHeap) consider(id []byte, keys []Value) {
+func (h *queryTopKHeap) consider(id []byte, keys []Value) error {
 	if h.limit <= 0 {
-		return
+		return nil
 	}
 	if len(h.entries) < h.limit {
+		newBytes := topKEntryApproxBytes(id, keys)
+		if h.sharedMem != nil {
+			used := h.sharedMem.Add(newBytes)
+			if h.maxMem > 0 && used > h.maxMem {
+				h.sharedMem.Add(-newBytes)
+				return ErrMemoryLimitExceeded
+			}
+		}
 		var e queryTopKEntry
 		e.assignFrom(id, keys)
+		e.memBytes = newBytes
 		h.entries = append(h.entries, e)
 		h.siftUp(len(h.entries) - 1)
-		return
+		return nil
 	}
 	// Zero-alloc reject when candidate is worse than or equal to worst admitted entry.
 	if compareQueryTopK(keys, id, h.entries[0].keys, h.entries[0].id, h.orderBy, h.semantics) >= 0 {
-		return
+		return nil
+	}
+	newBytes := topKEntryApproxBytes(id, keys)
+	delta := newBytes - h.entries[0].memBytes
+	if h.sharedMem != nil && delta != 0 {
+		used := h.sharedMem.Add(delta)
+		if h.maxMem > 0 && delta > 0 && used > h.maxMem {
+			h.sharedMem.Add(-delta)
+			return ErrMemoryLimitExceeded
+		}
 	}
 	h.entries[0].assignFrom(id, keys)
+	h.entries[0].memBytes = newBytes
 	h.siftDown(0)
+	return nil
 }
 
 func (h *queryTopKHeap) siftUp(idx int) {
@@ -717,7 +773,8 @@ func (cp *CompiledPlan) execLateMaterializedTopN(ctx context.Context, stats *Exe
 			}
 		}()
 
-		heap := newQueryTopKHeap(cp.lateMatOrderBy, cp.opts.NullSemantics, topKLimit)
+		var heapMem atomic.Int64
+		heap := newQueryTopKHeap(cp.lateMatOrderBy, cp.opts.NullSemantics, topKLimit, maxMem, &heapMem)
 		keyBuf := make([]Value, len(cp.lateMatOrderBy))
 		for i, r := range res.Rows {
 			if i&1023 == 0 {
@@ -736,6 +793,7 @@ func (cp *CompiledPlan) execLateMaterializedTopN(ctx context.Context, stats *Exe
 						if gErr != nil {
 							return nil, gErr
 						}
+						stats.PrimaryDocsRead++
 						docLoaded = true
 					}
 					if docFound && len(scratch.DocBuf) > 0 {
@@ -774,8 +832,13 @@ func (cp *CompiledPlan) execLateMaterializedTopN(ctx context.Context, stats *Exe
 				}
 				keyBuf[oi] = v
 			}
-			heap.consider(r.ID, keyBuf)
+			if err := heap.consider(r.ID, keyBuf); err != nil {
+				return nil, err
+			}
 			scratch.RowArena.Reset()
+		}
+		if used := heapMem.Load(); used > stats.MemoryBytesUsed {
+			stats.MemoryBytesUsed = used
 		}
 		winners = heap.sortedEntries()
 	} else {
@@ -792,6 +855,7 @@ func (cp *CompiledPlan) execLateMaterializedTopN(ctx context.Context, stats *Exe
 		docFmt := cp.col.StorageLayoutSummary().DocumentFormat
 		var (
 			scanCount   atomic.Int64
+			heapMem     atomic.Int64
 			mu          sync.Mutex
 			workerHeaps = make([]*queryTopKHeap, workers)
 		)
@@ -815,7 +879,7 @@ func (cp *CompiledPlan) execLateMaterializedTopN(ctx context.Context, stats *Exe
 			defer scratch.Release()
 			scratch.EnsureTuple(len(cp.lateMatScanFields))
 
-			localHeap := newQueryTopKHeap(cp.lateMatOrderBy, cp.opts.NullSemantics, topKLimit)
+			localHeap := newQueryTopKHeap(cp.lateMatOrderBy, cp.opts.NullSemantics, topKLimit, maxMem, &heapMem)
 			keyBuf := make([]Value, len(cp.lateMatOrderBy))
 			var localScanned int64
 
@@ -875,7 +939,9 @@ func (cp *CompiledPlan) execLateMaterializedTopN(ctx context.Context, stats *Exe
 					}
 					keyBuf[oi] = v
 				}
-				localHeap.consider(rec.ID, keyBuf)
+				if err := localHeap.consider(rec.ID, keyBuf); err != nil {
+					return err
+				}
 				scratch.RowArena.Reset()
 			}
 			scanCount.Add(localScanned)
@@ -894,14 +960,23 @@ func (cp *CompiledPlan) execLateMaterializedTopN(ctx context.Context, stats *Exe
 		stats.RowsExamined = scanCount.Load()
 		stats.PrimaryDocsRead = stats.RowsExamined
 
-		merged := newQueryTopKHeap(cp.lateMatOrderBy, cp.opts.NullSemantics, topKLimit)
+		if used := heapMem.Load(); used > stats.MemoryBytesUsed {
+			stats.MemoryBytesUsed = used
+		}
+		var mergeMem atomic.Int64
+		merged := newQueryTopKHeap(cp.lateMatOrderBy, cp.opts.NullSemantics, topKLimit, maxMem, &mergeMem)
 		for _, wh := range workerHeaps {
 			if wh == nil {
 				continue
 			}
 			for i := range wh.entries {
-				merged.consider(wh.entries[i].id, wh.entries[i].keys)
+				if err := merged.consider(wh.entries[i].id, wh.entries[i].keys); err != nil {
+					return nil, err
+				}
 			}
+		}
+		if used := mergeMem.Load(); used > stats.MemoryBytesUsed {
+			stats.MemoryBytesUsed = used
 		}
 		winners = merged.sortedEntries()
 	}
@@ -941,6 +1016,9 @@ func (cp *CompiledPlan) execLateMaterializedTopN(ctx context.Context, stats *Exe
 	rows := make([]Row, 0, len(winners))
 	var outMem int64
 	for _, w := range winners {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		var found bool
 		var rowFmt collections.DocumentFormat
 		var err error
@@ -948,6 +1026,7 @@ func (cp *CompiledPlan) execLateMaterializedTopN(ctx context.Context, stats *Exe
 		if err != nil {
 			return nil, err
 		}
+		stats.PrimaryDocsRead++
 		if !found {
 			continue
 		}
@@ -977,7 +1056,12 @@ func (cp *CompiledPlan) execLateMaterializedTopN(ctx context.Context, stats *Exe
 		}
 		meta := RowMeta{ID: w.id, Document: scratch.DocBuf}
 		var outVals []Value
-		var rowBytes int64 = int64(len(w.id)) + int64(len(scratch.DocBuf))
+		var rowBytes int64 = int64(len(w.id))
+		var docCopy []byte
+		if cp.needsFullDoc && len(scratch.DocBuf) > 0 {
+			docCopy = bytes.Clone(scratch.DocBuf)
+			rowBytes += int64(len(docCopy))
+		}
 		if len(cp.postProject) > 0 {
 			outVals = make([]Value, len(cp.postProject))
 			rowBytes += int64(len(outVals)) * valueElemSize
@@ -1005,9 +1089,12 @@ func (cp *CompiledPlan) execLateMaterializedTopN(ctx context.Context, stats *Exe
 			ID:       bytes.Clone(w.id),
 			Columns:  cp.outputCols,
 			Values:   outVals,
-			Document: bytes.Clone(scratch.DocBuf),
+			Document: docCopy,
 		})
 		scratch.RowArena.Reset()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	if outMem > stats.MemoryBytesUsed {
 		stats.MemoryBytesUsed = outMem
@@ -1058,6 +1145,7 @@ func (cp *CompiledPlan) execIndexedRowScan(ctx context.Context, stats *Execution
 					if gErr != nil {
 						return gErr
 					}
+					stats.PrimaryDocsRead++
 					docLoaded = true
 				}
 				if docFound && len(scratch.DocBuf) > 0 {

@@ -188,7 +188,7 @@ func Compile(col *collections.Collection, resolver CollectionResolver, plan Quer
 		case ExprInList, ExprLike, ExprRegex:
 			discoverFields(e.Child)
 		case ExprFunc:
-			if strings.EqualFold(e.FuncName, "META") && len(e.Args) == 1 && e.Args[0].Kind == ExprLiteral && strings.EqualFold(e.Args[0].Lit.AsString(), "doc") {
+			if metaArgNeedsFullDoc(e, cp.opts.Params) {
 				cp.needsFullDoc = true
 			}
 			for _, a := range e.Args {
@@ -667,6 +667,45 @@ func extractConjunctiveConstraints(e *Expr, params []Value) (constraints []field
 	}
 }
 
+func metaArgNeedsFullDoc(e *Expr, params []Value) bool {
+	if e == nil || e.Kind != ExprFunc || !strings.EqualFold(e.FuncName, "META") || len(e.Args) != 1 {
+		return false
+	}
+	if v, ok := resolveLiteralOrParam(e.Args[0], params); ok {
+		if v.Kind == KindString || v.Kind == KindBytes {
+			s := strings.ToLower(v.AsStringUnsafe())
+			return s == "doc" || s == "_doc"
+		}
+		return false
+	}
+	// Dynamic META(...) argument may evaluate to "doc" or "_doc".
+	return true
+}
+
+func exprNeedsFullDoc(e *Expr, params []Value) bool {
+	if e == nil {
+		return false
+	}
+	switch e.Kind {
+	case ExprFieldRef:
+		return e.Path == "_doc"
+	case ExprBinary:
+		return exprNeedsFullDoc(e.Left, params) || exprNeedsFullDoc(e.Right, params)
+	case ExprUnary, ExprInList, ExprLike, ExprRegex:
+		return exprNeedsFullDoc(e.Child, params)
+	case ExprFunc:
+		if metaArgNeedsFullDoc(e, params) {
+			return true
+		}
+		for _, a := range e.Args {
+			if exprNeedsFullDoc(a, params) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func valueCompatibleWithIndexType(vt collections.IndexValueType, v Value) bool {
 	switch vt {
 	case collections.IndexValueBSONOrderedV2:
@@ -708,6 +747,10 @@ func indexComponentFields(idx collections.IndexDefinition) []string {
 func (cp *CompiledPlan) extractIndexPredicates(meta collections.CollectionMeta) {
 	if cp.plan.Filter == nil || len(meta.Indexes) == 0 {
 		cp.indexResidual = cp.plan.Filter != nil
+		return
+	}
+	if exprNeedsFullDoc(cp.plan.Filter, cp.opts.Params) {
+		cp.indexResidual = true
 		return
 	}
 	constraints, residual := extractConjunctiveConstraints(cp.plan.Filter, cp.opts.Params)
@@ -1215,6 +1258,10 @@ func (cp *CompiledPlan) tryPlanCoveringIndex(meta collections.CollectionMeta) bo
 			lo := collections.IndexRangeBound{Unbounded: true}
 			hi := collections.IndexRangeBound{Unbounded: true}
 			for _, c := range cs {
+				if !valueCompatibleWithIndexType(idx.ValueType, c.val) {
+					validFilter = false
+					break
+				}
 				switch c.op {
 				case OpEq:
 					eqCount++

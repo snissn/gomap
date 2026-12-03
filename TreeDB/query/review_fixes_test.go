@@ -1104,6 +1104,7 @@ func TestReviewFixesRound3_UnnestPreProjectIsolationAndMultiKey(t *testing.T) {
 	// 2. Unnest + PreProject isolation on search-hit path (text_bm25f).
 	t.Run("UnnestPreProjectIsolation_SearchHits", func(t *testing.T) {
 		mgr, cleanup := openTestManager(t)
+		defer cleanup()
 		col := createAndOpenCollection(t, mgr, &collections.CollectionMeta{
 			Name:    "unnest_search",
 			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
@@ -1116,7 +1117,6 @@ func TestReviewFixesRound3_UnnestPreProjectIsolationAndMultiKey(t *testing.T) {
 				},
 			},
 		})
-		defer cleanup()
 
 		if _, err := col.InsertBatch(
 			[][]byte{[]byte("s1")},
@@ -1164,6 +1164,7 @@ func TestReviewFixesRound3_UnnestPreProjectIsolationAndMultiKey(t *testing.T) {
 	} {
 		t.Run("MultiKeyScalarPredicate_"+tc.name, func(t *testing.T) {
 			mgr, cleanup := openTestManager(t)
+			defer cleanup()
 			col := createAndOpenCollection(t, mgr, &collections.CollectionMeta{
 				Name: "multikey_" + tc.name,
 				Options: collections.CollectionOptions{
@@ -1179,7 +1180,6 @@ func TestReviewFixesRound3_UnnestPreProjectIsolationAndMultiKey(t *testing.T) {
 					},
 				},
 			})
-			defer cleanup()
 
 			if _, err := col.InsertBatch(
 				[][]byte{[]byte("arr"), []byte("scalar")},
@@ -1220,8 +1220,8 @@ func TestReviewFixesRound3_UnnestPreProjectIsolationAndMultiKey(t *testing.T) {
 					return ""
 				}())
 			}
-			if len(resWithTrue.Rows) != len(resExact.Rows) {
-				t.Fatalf("x=2 (%d rows) diverged from x=2 AND true (%d rows)", len(resExact.Rows), len(resWithTrue.Rows))
+			if len(resWithTrue.Rows) != 1 || string(resWithTrue.Rows[0].ID) != "scalar" {
+				t.Fatalf("x=2 AND true got %d rows (%+v), want 1 row \"scalar\"", len(resWithTrue.Rows), resWithTrue.Rows)
 			}
 		})
 	}
@@ -1602,8 +1602,230 @@ func TestReviewFixesRound5_TD1StructuredTypedIndexBoundsAndAddToSetNull(t *testi
 		if setVal.Kind != query.KindArray || len(setVal.Elems) != 1 || setVal.Elems[0].Kind != query.KindNull {
 			t.Fatalf("AddToSet got %+v, want [null]", setVal)
 		}
-		if res.Rows[0].Values[1].I64 != 0 {
-			t.Fatalf("CountDistinct got %d, want 0", res.Rows[0].Values[1].I64)
+		if res.Rows[0].Values[1].Kind != query.KindInt64 || res.Rows[0].Values[1].I64 != 0 {
+			t.Fatalf("CountDistinct got %+v, want KindInt64(0)", res.Rows[0].Values[1])
+		}
+	})
+}
+
+func TestReviewFixesRound6(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Lookup with float64 local key against IndexValueInt64 foreign index must fall back to scan.
+	t.Run("LookupTypedIndexKeyFallback", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+
+		localCol := createAndOpenCollection(t, mgr, &collections.CollectionMeta{
+			Name:    "lk_local",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+		})
+		foreignCol := createAndOpenCollection(t, mgr, &collections.CollectionMeta{
+			Name:    "lk_foreign",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+			Indexes: []collections.IndexDefinition{
+				{Name: "idx_fx", Field: "x", ValueType: collections.IndexValueInt64},
+			},
+		})
+		if _, err := localCol.InsertBatch([][]byte{[]byte("l1")}, [][]byte{[]byte(`{"_id":"l1","x":2.5}`)}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := foreignCol.InsertBatch([][]byte{[]byte("f1")}, [][]byte{[]byte(`{"_id":"f1","x":2}`)}); err != nil {
+			t.Fatal(err)
+		}
+
+		cp, err := query.Compile(localCol, mgr, query.QueryPlan{
+			Lookup: &query.LookupSpec{
+				ForeignCollection: "lk_foreign",
+				LocalField:        "x",
+				ForeignField:      "x",
+				As:                "joined",
+				JoinKind:          query.JoinLeftArray,
+			},
+			PostProject: []query.NamedExpr{
+				{Name: "joined", Expr: query.Field("joined")},
+			},
+		}, query.QueryOptions{})
+		if err != nil {
+			t.Fatalf("compile lookup: %v", err)
+		}
+		res, err := cp.Execute(ctx)
+		if err != nil {
+			t.Fatalf("execute lookup with incompatible float key: %v", err)
+		}
+		if len(res.Rows) != 1 || res.Rows[0].Values[0].Kind != query.KindArray || len(res.Rows[0].Values[0].Elems) != 0 {
+			t.Fatalf("got %+v, want 1 row with empty joined array", res.Rows)
+		}
+	})
+
+	// 2. JoinLeftArray 200x200 fanout must enforce MaxMemoryBytes.
+	t.Run("LookupLeftArrayMemoryBudget", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+
+		localCol := createAndOpenCollection(t, mgr, &collections.CollectionMeta{
+			Name:    "mem_local",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+		})
+		foreignCol := createAndOpenCollection(t, mgr, &collections.CollectionMeta{
+			Name:    "mem_foreign",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+		})
+		lIDs := make([][]byte, 200)
+		lDocs := make([][]byte, 200)
+		fIDs := make([][]byte, 200)
+		fDocs := make([][]byte, 200)
+		for i := 0; i < 200; i++ {
+			lIDs[i] = []byte(fmt.Sprintf("l%03d", i))
+			lDocs[i] = []byte(`{"k":1}`)
+			fIDs[i] = []byte(fmt.Sprintf("f%03d", i))
+			fDocs[i] = []byte(`{"k":1}`)
+		}
+		if _, err := localCol.InsertBatch(lIDs, lDocs); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := foreignCol.InsertBatch(fIDs, fDocs); err != nil {
+			t.Fatal(err)
+		}
+
+		cp, err := query.Compile(localCol, mgr, query.QueryPlan{
+			Lookup: &query.LookupSpec{
+				ForeignCollection: "mem_foreign",
+				LocalField:        "k",
+				ForeignField:      "k",
+				As:                "joined",
+				JoinKind:          query.JoinLeftArray,
+			},
+			PostProject: []query.NamedExpr{
+				{Name: "n", Expr: query.Call("ARRAY_LENGTH", query.Field("joined"))},
+			},
+		}, query.QueryOptions{MaxMemoryBytes: 1 << 20})
+		if err != nil {
+			t.Fatalf("compile: %v", err)
+		}
+		_, err = cp.Execute(ctx)
+		if !errors.Is(err, query.ErrMemoryLimitExceeded) {
+			t.Fatalf("expected ErrMemoryLimitExceeded, got %v", err)
+		}
+	})
+
+	// 3. META(_doc), META(Param(0))="doc", and indexed filter referencing _doc.
+	t.Run("MetaDocDiscoveryAndIndexedFilter", func(t *testing.T) {
+		col, cleanup := openQueryTestCollection(t, collections.DocumentFormatJSON, []collections.IndexDefinition{
+			{Name: "idx_status", Field: "status", ValueType: collections.IndexValueString},
+		})
+		defer cleanup()
+
+		if _, err := col.InsertBatch(
+			[][]byte{[]byte("m1")},
+			[][]byte{[]byte(`{"_id":"m1","status":"open","rank":1}`)},
+		); err != nil {
+			t.Fatal(err)
+		}
+
+		// META(_doc) in PostProject
+		res1, err := execPlanHelper(ctx, col, query.QueryPlan{
+			PostProject: []query.NamedExpr{
+				{Name: "d", Expr: query.Call("META", query.Lit(query.StringValue("_doc")))},
+			},
+		}, query.QueryOptions{})
+		if err != nil || len(res1.Rows) != 1 || res1.Rows[0].Values[0].Kind != query.KindBytes || len(res1.Rows[0].Values[0].Bytes) == 0 {
+			t.Fatalf("META(_doc) got err=%v rows=%+v", err, res1)
+		}
+
+		// META(Param(0)) with Param(0)="doc"
+		res2, err := execPlanHelper(ctx, col, query.QueryPlan{
+			PostProject: []query.NamedExpr{
+				{Name: "d", Expr: query.Call("META", query.Param(0))},
+			},
+		}, query.QueryOptions{Params: []query.Value{query.StringValue("doc")}})
+		if err != nil || len(res2.Rows) != 1 || res2.Rows[0].Values[0].Kind != query.KindBytes || len(res2.Rows[0].Values[0].Bytes) == 0 {
+			t.Fatalf("META(Param(0)) got err=%v rows=%+v", err, res2)
+		}
+
+		// Filter with status="open" AND _doc IS NOT NULL + ORDER BY rank LIMIT 1
+		res3, err := execPlanHelper(ctx, col, query.QueryPlan{
+			Filter: query.And(
+				query.Eq(query.Field("status"), query.Lit(query.StringValue("open"))),
+				query.IsNotNull(query.Field("_doc")),
+			),
+			OrderBy:     []query.OrderBySpec{{Field: "rank"}},
+			Limit:       1,
+			PostProject: []query.NamedExpr{{Name: "id", Expr: query.Field("_id")}},
+		}, query.QueryOptions{})
+		if err != nil || len(res3.Rows) != 1 || string(res3.Rows[0].ID) != "m1" {
+			t.Fatalf("indexed _doc filter got err=%v rows=%+v", err, res3)
+		}
+	})
+
+	// 4. Projection-only Top-N must not attach unused Row.Document against MaxResultBytes,
+	//    and Top-N heap must enforce MaxMemoryBytes on large sort keys.
+	t.Run("TopNProjectionOnlyAndMemoryBudget", func(t *testing.T) {
+		col, cleanup := openQueryTestCollection(t, collections.DocumentFormatJSON, nil)
+		defer cleanup()
+
+		big := strings.Repeat("a", 8192)
+		ids := make([][]byte, 10)
+		docs := make([][]byte, 10)
+		for i := range ids {
+			ids[i] = []byte(fmt.Sprintf("r%02d", i))
+			docs[i] = []byte(fmt.Sprintf(`{"rank":%d,"pad":"%s"}`, i, big))
+		}
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			t.Fatal(err)
+		}
+
+		// Projection-only Top-N with MaxResultBytes: 1024 must succeed.
+		res, err := execPlanHelper(ctx, col, query.QueryPlan{
+			OrderBy:     []query.OrderBySpec{{Field: "rank"}},
+			Limit:       1,
+			PostProject: []query.NamedExpr{{Name: "rank", Expr: query.Field("rank")}},
+		}, query.QueryOptions{MaxResultBytes: 1024})
+		if err != nil {
+			t.Fatalf("projection-only Top-N failed: %v", err)
+		}
+		if len(res.Rows) != 1 || len(res.Rows[0].Document) != 0 {
+			t.Fatalf("expected 1 row with empty Document, got %+v", res.Rows)
+		}
+
+		// Top-N sorting by 8 KiB string with tight MaxMemoryBytes must fail with ErrMemoryLimitExceeded.
+		_, err = execPlanHelper(ctx, col, query.QueryPlan{
+			OrderBy:     []query.OrderBySpec{{Field: "pad"}},
+			Offset:      8,
+			Limit:       1,
+			PostProject: []query.NamedExpr{{Name: "rank", Expr: query.Field("rank")}},
+		}, query.QueryOptions{MaxMemoryBytes: 16 * 1024, Workers: 1})
+		if !errors.Is(err, query.ErrMemoryLimitExceeded) {
+			t.Fatalf("expected ErrMemoryLimitExceeded on Top-N heap, got %v", err)
+		}
+	})
+
+	// 5. Covering COUNT(*) with array equality bound x = [1, 2] must decline covering scan cleanly.
+	t.Run("CoveringDeclinesArrayBound", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+		col := createAndOpenCollection(t, mgr, &collections.CollectionMeta{
+			Name:    "cov_arr_bound",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+			Indexes: []collections.IndexDefinition{
+				{Name: "idx_x", Field: "x", ValueType: collections.IndexValueBSONOrderedV2},
+			},
+		})
+		if _, err := col.InsertBatch([][]byte{[]byte("c1")}, [][]byte{[]byte(`{"_id":"c1","x":1}`)}); err != nil {
+			t.Fatal(err)
+		}
+
+		res, err := execPlanHelper(ctx, col, query.QueryPlan{
+			Filter: query.Eq(query.Field("x"), query.Lit(query.ArrayValue([]query.Value{query.Int64Value(1), query.Int64Value(2)}))),
+			GroupBy: &query.GroupBySpec{
+				Aggs: []query.AggSpec{{Name: "cnt", Op: query.AggCountStar}},
+			},
+		}, query.QueryOptions{})
+		if err != nil {
+			t.Fatalf("COUNT(*) WHERE x = [1,2] failed: %v", err)
+		}
+		if len(res.Rows) != 1 || res.Rows[0].Values[0].I64 != 0 {
+			t.Fatalf("got %+v, want count=0", res.Rows)
 		}
 	})
 }
