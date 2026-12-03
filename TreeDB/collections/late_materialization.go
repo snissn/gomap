@@ -839,8 +839,8 @@ func newUnlockedNativeTemplateResolver(r *NativeJSONRead) templateV1Resolver {
 	}
 }
 
-func (c *Collection) newLateMatProjectorForNativeRead(fields []string, r *NativeJSONRead) (*RowFieldProjector, error) {
-	p, err := c.newRowFieldProjectorWithNativeRead(fields, RowFieldProjectorOptions{}, r)
+func (c *Collection) newLateMatProjectorForNativeRead(fields []string, opts RowFieldProjectorOptions, r *NativeJSONRead) (*RowFieldProjector, error) {
+	p, err := c.newRowFieldProjectorWithNativeRead(fields, opts, r)
 	if err != nil {
 		return nil, err
 	}
@@ -877,7 +877,7 @@ func (c *Collection) queryNativeLateMaterialized(
 
 	var scanProjector *RowFieldProjector
 	if len(scanFields) > 0 {
-		scanProjector, err = c.newLateMatProjectorForNativeRead(scanFields, r)
+		scanProjector, err = c.newLateMatProjectorForNativeRead(scanFields, RowFieldProjectorOptions{NormalizeExtendedJSONNumbers: true}, r)
 		if err != nil {
 			return res, err
 		}
@@ -969,7 +969,6 @@ func (c *Collection) runNativeIndexOrderEarlyStop(
 	}
 	var boundaryKeys []ProjectedScalar
 	haveBoundary := false
-	fallbackToFullScan := false
 
 	for _, rng := range plan.ranges {
 		err := visitNativeReadSecondaryIndexRangeLocked(ctx, r, plan.idx.Name, rng.start, rng.end, plan.reverse, func(key []byte) (bool, error) {
@@ -984,9 +983,7 @@ func (c *Collection) runNativeIndexOrderEarlyStop(
 			seen[string(docID)] = struct{}{}
 
 			// Need primary doc if we have a filter OR if reverse scan needs boundary tie check.
-			checkJSONExtended := normalizedDocumentFormat(c.currentMeta().Options.DocumentFormat) == DocumentFormatJSON &&
-				(plan.idx.ValueType == IndexValueInt64 || plan.idx.ValueType == IndexValueDouble)
-			needProject := compiledFilter != nil || plan.reverse || checkJSONExtended
+			needProject := compiledFilter != nil || plan.reverse
 			var rawDoc []byte
 			if needProject {
 				entry, err := primRead.getEntry(docID, scratch, r.readLeaf)
@@ -1021,10 +1018,6 @@ func (c *Collection) runNativeIndexOrderEarlyStop(
 					}
 					for k, sIdx := range orderSlots {
 						candKeys[k] = slots[sIdx]
-					}
-					if checkJSONExtended && len(candKeys) > 0 && candKeys[0].Kind == ProjectedScalarOther {
-						fallbackToFullScan = true
-						return false, nil
 					}
 				}
 			} else {
@@ -1076,7 +1069,7 @@ func (c *Collection) runNativeIndexOrderEarlyStop(
 		}
 	}
 
-	if fallbackToFullScan || (plan.requireFullTopK && len(collected) < topKLimit) {
+	if plan.requireFullTopK && len(collected) < topKLimit {
 		return nil, false, nil
 	}
 	if plan.reverse && len(collected) > 1 {
@@ -1388,7 +1381,7 @@ func (c *Collection) materializeNativeWinners(
 
 	var outProjector *RowFieldProjector
 	if len(req.ProjectFields) > 0 {
-		outProjector, err = c.newLateMatProjectorForNativeRead(req.ProjectFields, r)
+		outProjector, err = c.newLateMatProjectorForNativeRead(req.ProjectFields, RowFieldProjectorOptions{}, r)
 		if err != nil {
 			return res, err
 		}
@@ -1440,7 +1433,7 @@ func (c *Collection) queryLegacyLateMaterialized(
 
 	var scanProjector *RowFieldProjector
 	if len(scanFields) > 0 {
-		scanProjector, err = c.newRowFieldProjectorWithSnapshot(scanFields, RowFieldProjectorOptions{}, snap, catalog)
+		scanProjector, err = c.newRowFieldProjectorWithSnapshot(scanFields, RowFieldProjectorOptions{NormalizeExtendedJSONNumbers: true}, snap, catalog)
 		if err != nil {
 			return res, err
 		}
@@ -1534,7 +1527,6 @@ func (c *Collection) runLegacyIndexOrderEarlyStop(
 	}
 	var boundaryKeys []ProjectedScalar
 	haveBoundary := false
-	fallbackToFullScan := false
 	var valBuf []byte
 
 	for _, rng := range plan.ranges {
@@ -1549,9 +1541,7 @@ func (c *Collection) runLegacyIndexOrderEarlyStop(
 			}
 			seen[string(docID)] = struct{}{}
 
-			checkJSONExtended := normalizedDocumentFormat(catalog.meta.Options.DocumentFormat) == DocumentFormatJSON &&
-				(plan.idx.ValueType == IndexValueInt64 || plan.idx.ValueType == IndexValueDouble)
-			needProject := compiledFilter != nil || plan.reverse || checkJSONExtended
+			needProject := compiledFilter != nil || plan.reverse
 			if needProject {
 				entry, _, err := collectionGetEntryAtCatalogRoot(snap, catalog, primRootName, docID)
 				if err != nil {
@@ -1584,10 +1574,6 @@ func (c *Collection) runLegacyIndexOrderEarlyStop(
 					}
 					for k, sIdx := range orderSlots {
 						candKeys[k] = slots[sIdx]
-					}
-					if checkJSONExtended && len(candKeys) > 0 && candKeys[0].Kind == ProjectedScalarOther {
-						fallbackToFullScan = true
-						return false, nil
 					}
 				}
 			} else {
@@ -1636,7 +1622,7 @@ func (c *Collection) runLegacyIndexOrderEarlyStop(
 		}
 	}
 
-	if fallbackToFullScan || (plan.requireFullTopK && len(collected) < topKLimit) {
+	if plan.requireFullTopK && len(collected) < topKLimit {
 		return nil, false, nil
 	}
 	if plan.reverse && len(collected) > 1 {

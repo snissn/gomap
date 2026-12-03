@@ -1014,27 +1014,89 @@ func TestLateMaterializationRoute1AllowArrayValuesAndExtendedJSON(t *testing.T) 
 		}
 	})
 
-	// 2. JSON Extended JSON numeric objects fall back cleanly from Route 1 to Route 3.
-	t.Run("ExtendedJSONNumericFallback", func(t *testing.T) {
-		col, cleanup := openLateMatCollection(t, DocumentFormatJSON, true, []IndexDefinition{
-			{Name: "idx_score", Field: "score", ValueType: IndexValueInt64},
+	// 2. Extended JSON numeric objects normalize consistently across Route 1 and full-scan
+	//    on native JSON, legacy JSON, and TemplateV1 collections (both Int64 and Double indexes).
+	for _, mode := range []struct {
+		name   string
+		format DocumentFormat
+		native bool
+	}{
+		{name: "NativeJSON", format: DocumentFormatJSON, native: true},
+		{name: "LegacyJSON", format: DocumentFormatJSON, native: false},
+		{name: "NativeTemplateV1", format: DocumentFormatTemplateV1, native: true},
+	} {
+		t.Run("ExtendedJSONNumericOrderEquivalence_"+mode.name, func(t *testing.T) {
+			col, cleanup := openLateMatCollection(t, mode.format, mode.native, []IndexDefinition{
+				{Name: "idx_score", Field: "score", ValueType: IndexValueInt64},
+				{Name: "idx_ratio", Field: "ratio", ValueType: IndexValueDouble},
+			})
+			defer func() { _ = cleanup() }()
+			ids := [][]byte{[]byte("a"), []byte("y"), []byte("z")}
+			rawJSON := [][]byte{
+				[]byte(`{"_id":"a","score":{"$numberLong":"1"},"ratio":{"$numberDouble":"1.5"}}`),
+				[]byte(`{"_id":"y","score":2,"ratio":{"$numberInt":"2"}}`),
+				[]byte(`{"_id":"z","score":3,"ratio":0.5}`),
+			}
+			if mode.format == DocumentFormatTemplateV1 {
+				var enc TemplateV1Encoder
+				docs := make([][]byte, len(rawJSON))
+				for i, j := range rawJSON {
+					var err error
+					docs[i], err = enc.EncodeDocumentJSON(j)
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				if _, err := col.InsertBatchWithTemplateV1Encoder(ids, docs, &enc); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if _, err := col.InsertBatch(ids, rawJSON); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			for _, tc := range []struct {
+				name    string
+				field   string
+				desc    bool
+				wantAll []string
+			}{
+				{name: "Int64Desc", field: "score", desc: true, wantAll: []string{"z", "y", "a"}},
+				{name: "Int64Asc", field: "score", desc: false, wantAll: []string{"a", "y", "z"}},
+				{name: "DoubleDesc", field: "ratio", desc: true, wantAll: []string{"y", "a", "z"}},
+				{name: "DoubleAsc", field: "ratio", desc: false, wantAll: []string{"z", "a", "y"}},
+			} {
+				// Unlimited full-scan (Route 3)
+				fullRes, err := col.QueryLateMaterialized(ctx, LateMaterializedQueryRequest{
+					OrderBy: []SortSpec{{Field: tc.field, Desc: tc.desc, NullsLast: true}},
+				})
+				if err != nil {
+					t.Fatalf("%s unlimited: %v", tc.name, err)
+				}
+				gotAll := make([]string, len(fullRes.Rows))
+				for i, r := range fullRes.Rows {
+					gotAll[i] = string(r.ID)
+				}
+				if fmt.Sprint(gotAll) != fmt.Sprint(tc.wantAll) {
+					t.Fatalf("%s unlimited got %v, want %v", tc.name, gotAll, tc.wantAll)
+				}
+
+				// Limit 1 (Route 1 early-stop) must match unlimited winner.
+				limRes, err := col.QueryLateMaterialized(ctx, LateMaterializedQueryRequest{
+					OrderBy: []SortSpec{{Field: tc.field, Desc: tc.desc, NullsLast: true}},
+					Limit:   1,
+				})
+				if err != nil {
+					t.Fatalf("%s limit 1: %v", tc.name, err)
+				}
+				if limRes.Stats.Route != LateMaterializationRouteIndexOrderEarlyStop {
+					t.Fatalf("%s limit 1 route=%q, want %q", tc.name, limRes.Stats.Route, LateMaterializationRouteIndexOrderEarlyStop)
+				}
+				if len(limRes.Rows) != 1 || string(limRes.Rows[0].ID) != tc.wantAll[0] {
+					t.Fatalf("%s limit 1 got %v, want [%s]", tc.name, limRes.Rows, tc.wantAll[0])
+				}
+			}
 		})
-		defer func() { _ = cleanup() }()
-		if _, err := col.InsertBatch(
-			[][]byte{[]byte("a"), []byte("z")},
-			[][]byte{[]byte(`{"_id":"a","score":{"$numberLong":"2"}}`), []byte(`{"_id":"z","score":{"$numberLong":"1"}}`)},
-		); err != nil {
-			t.Fatal(err)
-		}
-		res, err := col.QueryLateMaterialized(ctx, LateMaterializedQueryRequest{
-			OrderBy: []SortSpec{{Field: "score", Desc: false, NullsLast: true}},
-			Limit:   1,
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(res.Rows) != 1 || string(res.Rows[0].ID) != "a" {
-			t.Fatalf("got %v, want [a] (matching full-scan ProjectedScalarOther order)", res.Rows)
-		}
-	})
+	}
 }
