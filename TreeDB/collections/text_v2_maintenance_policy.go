@@ -343,15 +343,29 @@ func maybeCompactStorageAfterTextMaintenance(
 		return false, nil, nil
 	}
 	shouldCompact := indexesRewritten != 0
+	var plan CompactStorageStats
+	var havePlan bool
 	if !shouldCompact && opts.RunStorageCompactionOnStorageDebt {
-		plan, err := planFn(ctx, opts.StorageCompactionOptions)
+		var err error
+		plan, err = planFn(ctx, opts.StorageCompactionOptions)
 		if err != nil {
 			return false, nil, err
 		}
+		havePlan = true
 		shouldCompact = plan.HasDebt()
 	}
 	if !shouldCompact {
 		return false, nil, nil
+	}
+	if opts.StorageCompactionOptions.DryRun {
+		if !havePlan {
+			var err error
+			plan, err = planFn(ctx, opts.StorageCompactionOptions)
+			if err != nil {
+				return false, nil, err
+			}
+		}
+		return false, &plan, nil
 	}
 	compact, err := compactFn(ctx, opts.StorageCompactionOptions)
 	if err != nil {

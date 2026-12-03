@@ -730,6 +730,24 @@ func TestMaintainTextIndexesRunsStorageCompactionOnStorageDebtWithoutRewrite(t *
 			t.Fatalf("dry run unexpectedly compacted storage: %+v", dryRun)
 		}
 
+		// Nested StorageCompactionOptions.DryRun reports the dry-run plan without
+		// mutating storage or reporting StorageCompacted=true.
+		nestedDryRun, err := mgr.MaintainTextIndexes(context.Background(), TextIndexMaintenanceOptions{
+			Policy:                            highPolicy,
+			RunStorageCompaction:              true,
+			RunStorageCompactionOnStorageDebt: true,
+			StorageCompactionOptions:          CompactStorageOptions{DryRun: true},
+		})
+		if err != nil {
+			t.Fatalf("MaintainTextIndexes nested storage dry run: %v", err)
+		}
+		if nestedDryRun.StorageCompacted {
+			t.Fatalf("nested storage dry run falsely reported StorageCompacted=true: %+v", nestedDryRun)
+		}
+		if nestedDryRun.StorageCompaction == nil || !nestedDryRun.StorageCompaction.Storage.DryRun || !nestedDryRun.StorageCompaction.HasDebt() {
+			t.Fatalf("nested storage dry run=%+v want non-nil dry-run plan with debt preserved", nestedDryRun.StorageCompaction)
+		}
+
 		// Opt-in enabled: IndexesRewritten == 0 MUST compact because plan.HasDebt() is true.
 		first, err := mgr.MaintainTextIndexes(context.Background(), TextIndexMaintenanceOptions{
 			Policy:                            highPolicy,
