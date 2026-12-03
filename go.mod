@@ -7,7 +7,6 @@ replace github.com/hashicorp/raft => ./third_party/hashicorp_raft_v1.7.3
 require (
 	github.com/ajroetker/go-highway v0.0.12
 	github.com/akrylysov/pogreb v0.10.2
-	github.com/ashvardanian/NumKong v1.5.3-0.20260420003853-48cbd21db85c
 	github.com/axiomhq/simd-go v0.0.0-20260109224133-a87ae27ede09
 	github.com/bmatsuo/lmdb-go v1.8.0
 	github.com/buger/jsonparser v1.1.2
@@ -17,12 +16,14 @@ require (
 	github.com/edsrzf/mmap-go v1.2.0
 	github.com/go-errors/errors v1.5.1
 	github.com/golang/snappy v0.0.4
+	github.com/hashicorp/go-msgpack/v2 v2.1.2
 	github.com/hashicorp/raft v1.7.3
 	github.com/hashicorp/raft-boltdb/v2 v2.3.1
+	github.com/klauspost/compress v1.18.0
 	github.com/mattn/go-sqlite3 v1.14.42
 	github.com/nutsdb/nutsdb v1.1.0
 	github.com/pierrec/lz4/v4 v4.1.22
-	github.com/snissn/compress v1.18.2-snissn.0.0.20261027080633-b3eec0dfcc70
+	github.com/snissn/compress v1.18.2-snissn.0.0.20261203233001-1af3eefefaf5
 	github.com/snissn/go-crc32-asm v0.0.0-20261024205709-cf438531a0f2
 	github.com/stretchr/testify v1.11.1
 	github.com/syndtr/goleveldb v1.0.1-0.20210819022825-2ae1ddf74ef7
@@ -33,11 +34,13 @@ require (
 	github.com/tidwall/redcon v1.6.2
 	github.com/tphakala/simd v1.0.22
 	github.com/unum-cloud/usearch/golang v0.0.0-20260502205332-29e527731957
+	github.com/xdg-go/stringprep v1.0.4
 	github.com/yuin/goldmark v1.7.13
 	github.com/zeebo/xxh3 v1.1.0
 	go.etcd.io/bbolt v1.4.3
 	go.mongodb.org/mongo-driver/v2 v2.6.0
 	go.uber.org/goleak v1.3.0
+	golang.org/x/crypto v0.39.0
 	golang.org/x/sys v0.41.0
 	gonum.org/v1/plot v0.16.0
 )
@@ -76,9 +79,7 @@ require (
 	github.com/hashicorp/go-hclog v1.6.2 // indirect
 	github.com/hashicorp/go-immutable-radix v1.0.0 // indirect
 	github.com/hashicorp/go-metrics v0.5.4 // indirect
-	github.com/hashicorp/go-msgpack/v2 v2.1.2 // indirect
 	github.com/hashicorp/golang-lru v0.5.0 // indirect
-	github.com/klauspost/compress v1.18.0 // indirect
 	github.com/klauspost/cpuid/v2 v2.2.10 // indirect
 	github.com/kr/pretty v0.3.1 // indirect
 	github.com/kr/text v0.2.0 // indirect
@@ -98,14 +99,12 @@ require (
 	github.com/tidwall/tinyqueue v0.1.1 // indirect
 	github.com/xdg-go/pbkdf2 v1.0.0 // indirect
 	github.com/xdg-go/scram v1.2.0 // indirect
-	github.com/xdg-go/stringprep v1.0.4 // indirect
 	github.com/xujiajun/utils v0.0.0-20220904132955-5f7c5b914235 // indirect
 	github.com/youmark/pkcs8 v0.0.0-20240726163527-a2c0da244d78 // indirect
 	go.opentelemetry.io/auto/sdk v1.1.0 // indirect
 	go.opentelemetry.io/otel v1.37.0 // indirect
 	go.opentelemetry.io/otel/metric v1.37.0 // indirect
 	go.opentelemetry.io/otel/trace v1.37.0 // indirect
-	golang.org/x/crypto v0.39.0 // indirect
 	golang.org/x/exp v0.0.0-20230626212559-97b1e661b5df // indirect
 	golang.org/x/image v0.25.0 // indirect
 	golang.org/x/net v0.41.0 // indirect
