@@ -97,7 +97,7 @@ func CompileSelect(
 	}
 	if plan.VectorSearch != nil && plan.Filter != nil {
 		exp := cp.Explain()
-		if len(exp.SelectedIndexes) == 0 || !c.filterFullyIndexed(plan.Filter, exp.SelectedIndexes) {
+		if len(exp.PushedPredicates) == 0 || !filterFullyPushed(plan.Filter, exp.PushedPredicates) {
 			return nil, fmt.Errorf("%w: unindexed or residual scalar WHERE predicate cannot be combined with TopK VECTOR_DISTANCE search", ErrUnsupportedSQL)
 		}
 	}
@@ -483,10 +483,35 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 	}
 	plan.PostProject = postProject
 
-	// Reject aggregates combined with TopK-ranked search so GROUP BY / COUNT / SUM
-	// never silently compute partial results over truncated search matches.
-	if c.hasAgg && (c.textSearch != nil || c.vectorSearch != nil) {
-		return plan, fmt.Errorf("%w: aggregates/GROUP BY cannot be combined with ranked search (MATCH/VECTOR_DISTANCE)", ErrUnsupportedSQL)
+	// Reject aggregates, DISTINCT, and incompatible ORDER BY combined with TopK-ranked
+	// search so results are never silently truncated before deduplication or re-sorting.
+	if c.textSearch != nil || c.vectorSearch != nil {
+		if c.hasAgg {
+			return plan, fmt.Errorf("%w: aggregates/GROUP BY cannot be combined with ranked search (MATCH/VECTOR_DISTANCE)", ErrUnsupportedSQL)
+		}
+		if c.stmt.Distinct {
+			return plan, fmt.Errorf("%w: SELECT DISTINCT cannot be combined with TopK ranked search (MATCH/VECTOR_DISTANCE)", ErrUnsupportedSQL)
+		}
+		if len(plan.OrderBy) > 1 {
+			return plan, fmt.Errorf("%w: multi-column ORDER BY is not supported with TopK ranked search (MATCH/VECTOR_DISTANCE)", ErrUnsupportedSQL)
+		}
+		if len(plan.OrderBy) == 1 {
+			ob := plan.OrderBy[0]
+			compatible := false
+			if c.textSearch != nil && c.vectorSearch != nil {
+				// Hybrid RRF: allow score DESC or VECTOR_DISTANCE ASC.
+				compatible = (ob.Desc && exprIsScoreRef(ob.Expr)) || (!ob.Desc && exprIsVectorDistanceOrder(ob.Expr))
+			} else if c.vectorSearch != nil {
+				// Vector ANN: allow VECTOR_DISTANCE ASC only.
+				compatible = !ob.Desc && exprIsVectorDistanceOrder(ob.Expr)
+			} else {
+				// Text BM25F: allow BM25_SCORE() DESC only.
+				compatible = ob.Desc && exprIsScoreRef(ob.Expr)
+			}
+			if !compatible {
+				return plan, fmt.Errorf("%w: ORDER BY conflicts with TopK ranked search ordering", ErrUnsupportedSQL)
+			}
+		}
 	}
 
 	// Attach TextSearch / VectorSearch / HybridSearch.
@@ -1498,29 +1523,37 @@ func exprContainsVectorDistance(e Expr) bool {
 	return false
 }
 
-// filterFullyIndexed checks that every field referenced in a scalar WHERE filter
-// is backed by one of the planner's selected secondary indexes and uses only
-// simple conjunctive equality/IN/range predicates (no unindexed residual).
-func (c *selectCompiler) filterFullyIndexed(e *query.Expr, selectedIndexes []string) bool {
+func exprIsScoreRef(e *query.Expr) bool {
+	return e != nil && e.Kind == query.ExprFieldRef && e.Path == "_score"
+}
+
+func exprIsVectorDistanceOrder(e *query.Expr) bool {
+	if e == nil {
+		return false
+	}
+	// Cosine distance lowers to (1.0 - _score); L2/IP lowers to (-_score).
+	if e.Kind == query.ExprUnary && e.UnOp == query.OpNeg && exprIsScoreRef(e.Child) {
+		return true
+	}
+	if e.Kind == query.ExprBinary && e.BinOp == query.OpSub &&
+		e.Left != nil && e.Left.Kind == query.ExprLiteral && e.Left.Lit.Kind == query.KindFloat64 && e.Left.Lit.F64 == 1.0 &&
+		exprIsScoreRef(e.Right) {
+		return true
+	}
+	return false
+}
+
+// filterFullyPushed checks that every predicate in a scalar WHERE filter is
+// consumed by a pushed index predicate in exp.PushedPredicates (no residual).
+func filterFullyPushed(e *query.Expr, pushedPredicates []string) bool {
 	if e == nil {
 		return true
 	}
-	idxSet := make(map[string]struct{}, len(selectedIndexes))
-	for _, name := range selectedIndexes {
-		idxSet[name] = struct{}{}
-	}
-	indexedFields := make(map[string]struct{}, len(selectedIndexes))
-	for _, idx := range c.meta.Indexes {
-		if _, ok := idxSet[idx.Name]; !ok {
-			continue
-		}
-		if idx.Field != "" {
-			indexedFields[idx.Field] = struct{}{}
-		}
-		for _, comp := range idx.Components {
-			if comp.Field != "" {
-				indexedFields[comp.Field] = struct{}{}
-			}
+	pushedFields := make(map[string]struct{}, len(pushedPredicates))
+	for _, p := range pushedPredicates {
+		parts := strings.Fields(p)
+		if len(parts) > 0 {
+			pushedFields[parts[0]] = struct{}{}
 		}
 	}
 	var check func(ex *query.Expr) bool
@@ -1542,7 +1575,7 @@ func (c *selectCompiler) filterFullyIndexed(e *query.Expr, selectedIndexes []str
 				} else {
 					return false
 				}
-				_, ok := indexedFields[field]
+				_, ok := pushedFields[field]
 				return ok
 			default:
 				return false
@@ -1551,7 +1584,7 @@ func (c *selectCompiler) filterFullyIndexed(e *query.Expr, selectedIndexes []str
 			if ex.Negated || ex.Child == nil || ex.Child.Kind != query.ExprFieldRef {
 				return false
 			}
-			_, ok := indexedFields[ex.Child.Path]
+			_, ok := pushedFields[ex.Child.Path]
 			return ok
 		default:
 			return false

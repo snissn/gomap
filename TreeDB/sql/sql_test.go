@@ -2014,3 +2014,51 @@ func TestSQLReviewFixesRound8(t *testing.T) {
 		}
 	})
 }
+
+func TestSQLReviewFixesRound9(t *testing.T) {
+	t.Run("RejectDistinctAndConflictingOrderByWithRankedSearch", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "docs",
+			TextIndexes: []collections.TextIndexDefinition{
+				{Name: "txt_body", Fields: []collections.TextIndexField{{Field: "body", Weight: 1.0}}},
+			},
+			VectorIndexes: []collections.VectorIndexDefinition{
+				{Name: "vec_emb", Field: "emb", Dimensions: 2, Metric: collections.VectorMetricCosine},
+			},
+			Indexes: []collections.IndexDefinition{
+				{
+					Name:      "idx_abc",
+					ValueType: collections.IndexValueBSONOrderedV2,
+					Components: []collections.IndexComponent{
+						{Field: "a", Direction: 1},
+						{Field: "b", Direction: 1},
+						{Field: "c", Direction: 1},
+					},
+				},
+			},
+		}); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		db := tdbsql.OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+
+		// DISTINCT + MATCH rejected.
+		if _, err := db.Query(`SELECT DISTINCT cat FROM docs WHERE MATCH(body, 'hello') LIMIT 2`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+			t.Fatalf("expected ErrUnsupportedSQL for DISTINCT + MATCH, got %v", err)
+		}
+		// Conflicting scalar ORDER BY + MATCH rejected.
+		if _, err := db.Query(`SELECT _id, x FROM docs WHERE MATCH(body, 'hello') ORDER BY x DESC LIMIT 1`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+			t.Fatalf("expected ErrUnsupportedSQL for ORDER BY x DESC + MATCH, got %v", err)
+		}
+		// Non-prefix compound index field (a=1 AND c=3 on (a,b,c)) rejected with VECTOR_DISTANCE.
+		if _, err := db.Query(`SELECT _id, VECTOR_DISTANCE(emb, ?) AS d FROM docs WHERE a = 1 AND c = 3 ORDER BY d ASC LIMIT 1`, []float32{1, 0}); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+			t.Fatalf("expected ErrUnsupportedSQL for non-prefix compound filter + VECTOR_DISTANCE, got %v", err)
+		}
+		// Hybrid query with unindexed WHERE rejected.
+		if _, err := db.Query(`SELECT _id FROM docs WHERE MATCH(body, 'hello') AND x = 1 ORDER BY VECTOR_DISTANCE(emb, ?) LIMIT 1`, []float32{1, 0}); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+			t.Fatalf("expected ErrUnsupportedSQL for hybrid + scalar WHERE, got %v", err)
+		}
+	})
+}
