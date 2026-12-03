@@ -79,11 +79,10 @@ type columnRetainedSemanticStreamV1JSONCursorNode struct {
 }
 
 type columnRetainedSemanticStreamV1JSONCursorMember struct {
-	keyStart  int
-	keyEnd    int
-	node      int
-	next      int
-	hasEscape bool
+	keyStart int
+	keyEnd   int // bitwise-negated (^keyEnd) when the raw key contains a backslash escape
+	node     int
+	next     int
 }
 
 func (c *columnRetainedSemanticStreamV1JSONCursor) reset(document []byte, pathInterner *columnRetainedSemanticStreamV1PathSegmentInterner) {
@@ -247,8 +246,12 @@ func (c *columnRetainedSemanticStreamV1JSONCursor) parseObject(depth int) (int, 
 		if len(c.members) >= c.descriptorLimit() {
 			return 0, errColumnRetainedSemanticStreamV1JSONCursorScratch
 		}
+		encodedKeyEnd := keyEnd
+		if hasEscape {
+			encodedKeyEnd = ^keyEnd
+		}
 		memberIdx := len(c.members)
-		c.members = append(c.members, columnRetainedSemanticStreamV1JSONCursorMember{keyStart: keyStart, keyEnd: keyEnd, node: child, next: -1, hasEscape: hasEscape})
+		c.members = append(c.members, columnRetainedSemanticStreamV1JSONCursorMember{keyStart: keyStart, keyEnd: encodedKeyEnd, node: child, next: -1})
 		if lastMember < 0 {
 			c.nodes[nodeIdx].firstMember = memberIdx
 		} else {
@@ -826,11 +829,16 @@ func (c *columnRetainedSemanticStreamV1JSONCursor) declaredRaw(node columnRetain
 }
 
 func (c *columnRetainedSemanticStreamV1JSONCursor) memberKeyBytes(member columnRetainedSemanticStreamV1JSONCursorMember) ([]byte, error) {
-	key := c.document[member.keyStart:member.keyEnd]
+	keyEnd := member.keyEnd
+	hasEscape := keyEnd < 0
+	if hasEscape {
+		keyEnd = ^keyEnd
+	}
+	key := c.document[member.keyStart:keyEnd]
 	if c.maxKeyBytes > 0 && len(key) > c.maxKeyBytes {
 		return nil, fmt.Errorf("%w: retained key exceeds %d bytes", ErrPreparedInsertResourceLimit, c.maxKeyBytes)
 	}
-	if member.hasEscape {
+	if hasEscape {
 		decoded, err := jsonparser.Unescape(key, c.unescapeScratch[:0])
 		if err != nil {
 			return nil, err
