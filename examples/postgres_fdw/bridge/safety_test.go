@@ -461,3 +461,58 @@ func TestScanPoolOverflowAndReuse(t *testing.T) {
 		t.Fatalf("scan pool leaked: mask=0x%x extra=%d", scanPoolMask, len(extraScans))
 	}
 }
+
+func TestFdwNoop_OverwritesAllBytes(t *testing.T) {
+	id := int64(0x1122334455667788)
+	sizes := []int{0, 1, 7, 8, 128, 4096, 65536}
+	callFdwNoop(id, nil)
+
+	for _, n := range sizes {
+		runWithSentinel := func(sentinel byte) []byte {
+			const guard = 8
+			buf := make([]byte, n+2*guard)
+			for i := range buf {
+				buf[i] = sentinel
+			}
+			dst := buf[guard : guard+n]
+			callFdwNoop(id, dst)
+			for i := 0; i < guard; i++ {
+				if buf[i] != sentinel || buf[guard+n+i] != sentinel {
+					t.Fatalf("n=%d sentinel=0x%02x: guard byte corrupted at offset %d", n, sentinel, i)
+				}
+			}
+			out := make([]byte, n)
+			copy(out, dst)
+			return out
+		}
+
+		gotCC := runWithSentinel(0xCC)
+		got55 := runWithSentinel(0x55)
+		if !bytes.Equal(gotCC, got55) {
+			t.Fatalf("n=%d: fdw_noop left uninitialized sentinel bytes (0xCC != 0x55)", n)
+		}
+		if n >= 8 {
+			if got := binary.BigEndian.Uint64(gotCC[:8]); got != uint64(id) {
+				t.Fatalf("n=%d: id stamp = 0x%x, want 0x%x", n, got, uint64(id))
+			}
+		} else if n >= 1 {
+			if gotCC[0] != byte(id) {
+				t.Fatalf("n=%d: dst[0] = 0x%02x, want 0x%02x", n, gotCC[0], byte(id))
+			}
+		}
+	}
+}
+
+func TestAssignScanHandle_59BitWrap(t *testing.T) {
+	defer resetBridgeGlobal(t)
+	seq = (uint64(1) << 59) - 1
+	s := &scan{inUse: true}
+	h := assignScanHandle(s)
+	defer releaseScan(s)
+	if h == 0 {
+		t.Fatalf("assignScanHandle wrapped to zero handle at 59-bit boundary")
+	}
+	if lookupScan(h) != s {
+		t.Fatalf("lookupScan(0x%x) did not return unpooled scan", h)
+	}
+}

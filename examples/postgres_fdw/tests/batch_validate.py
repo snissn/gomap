@@ -233,14 +233,33 @@ def test(a):
                     p = p["Plans"][0]
                 return p
 
-            sec_cover = foreign_node(plan("WHERE bucket=6 ORDER BY id", "id,bucket"))
-            assert sec_cover["TreeDB access"] == "secondary (bucket,id) B+tree index-only", sec_cover
-            assert sec_cover["TreeDB payload"] == "not requested", sec_cover
+            # Single-bucket equality ORDER BY id / id DESC must eliminate Sort (top-level Foreign Scan).
+            sec_eq_asc = plan("WHERE bucket=6 ORDER BY id", "id,bucket")
+            assert sec_eq_asc["Node Type"] == "Foreign Scan", sec_eq_asc
+            assert sec_eq_asc["TreeDB access"] == "secondary (bucket,id) B+tree index-only", sec_eq_asc
+            assert sec_eq_asc["TreeDB payload"] == "not requested", sec_eq_asc
+            sec_eq_desc = plan("WHERE bucket=6 ORDER BY id DESC", "id,bucket")
+            assert sec_eq_desc["Node Type"] == "Foreign Scan", sec_eq_desc
+            assert sec_eq_desc["TreeDB access"] == "secondary (bucket,id) B+tree index-only", sec_eq_desc
+            assert sec_eq_desc["TreeDB payload"] == "not requested", sec_eq_desc
+            assert sec_eq_desc["TreeDB scan direction"] == "backward", sec_eq_desc
+            sec_eq_full_asc = plan("WHERE bucket=6 ORDER BY id")
+            assert sec_eq_full_asc["Node Type"] == "Foreign Scan", sec_eq_full_asc
+            sec_eq_full_desc = plan("WHERE bucket=6 ORDER BY id DESC")
+            assert sec_eq_full_desc["Node Type"] == "Foreign Scan", sec_eq_full_desc
+            # Multi-bucket range ORDER BY id must NOT claim id order (Sort retained).
+            sec_range_id_order = plan("WHERE bucket>=3 AND bucket<9 ORDER BY id")
+            assert sec_range_id_order["Node Type"] in ("Sort", "Incremental Sort"), sec_range_id_order
+            evidence["secondary eq order id"] = sec_eq_asc
+            evidence["secondary eq order id desc"] = sec_eq_desc
+            evidence["secondary range order id"] = sec_range_id_order
+            sec_cover = sec_eq_asc
             sec_count_scan = foreign_node(plan("WHERE bucket=6", "count(*)"))
             assert sec_count_scan["TreeDB access"] == "secondary (bucket,id) B+tree index-only", sec_count_scan
             assert sec_count_scan["TreeDB payload"] == "not requested", sec_count_scan
             expected_b6 = [(str(k).encode(), b"6") for k in IDS if k % 19 == 6]
             assert q("SELECT id,bucket FROM foreign_t WHERE bucket=6 ORDER BY id")[2] == expected_b6
+            assert q("SELECT id,bucket FROM foreign_t WHERE bucket=6 ORDER BY id DESC")[2] == list(reversed(expected_b6))
             assert int(db.scalar("SELECT count(*) FROM foreign_t WHERE bucket=6")) == len(expected_b6)
             # Ineligible secondary scans must NOT use index-only shortcut
             sec_whole = foreign_node(plan("WHERE bucket=6 ORDER BY id", "foreign_t"))

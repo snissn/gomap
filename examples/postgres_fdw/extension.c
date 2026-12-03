@@ -251,11 +251,9 @@ static void finish(XactEvent event, void *unused)
 			active_cursors = 0;
 			if (error)
 			{
+				unpin();
 				if (event == XACT_EVENT_PRE_COMMIT)
-				{
-					unpin();
 					t_check(error, ERRCODE_FDW_ERROR);
-				}
 				else
 				{
 					elog(WARNING, "TreeDB abort cleanup: %s", error);
@@ -351,7 +349,9 @@ Datum treedb_fdw_validator(PG_FUNCTION_ARGS)
 }
 
 /* Explicit no-op FFI boundary probe: measures PostgreSQL executor + cgo
- * crossing + bytea allocation/copy floor without opening any TreeDB store. */
+ * crossing + full bytea allocation/copy floor without opening any TreeDB store.
+ * t_noop deterministically overwrites all payload_bytes so no uninitialized
+ * heap bytes are ever returned. */
 Datum treedb_fdw_ffi_probe(PG_FUNCTION_ARGS)
 {
 	int64 id = PG_GETARG_INT64(0);

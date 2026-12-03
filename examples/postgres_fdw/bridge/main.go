@@ -138,7 +138,7 @@ func releaseScan(s *scan) {
 
 func assignScanHandle(s *scan) uint64 {
 	seq++
-	if seq == 0 {
+	if (seq << 5) == 0 {
 		seq = 1
 	}
 	var h uint64
@@ -524,8 +524,18 @@ func fdw_point(want C.int64_t, committed C.int, present *C.int, bucket *C.int64_
 	return nil
 }
 
+var noopPattern [maxPayload]byte
+
+func init() {
+	for i := range noopPattern {
+		noopPattern[i] = byte(i*31 + 17)
+	}
+}
+
 // fdw_noop is an explicit boundary-control entry point used to measure the
-// pure cgo + datum copy floor without touching any TreeDB store.
+// pure cgo + full datum-copy floor without touching any TreeDB store.
+// Every requested byte is deterministically overwritten so caller memory is
+// never exposed uninitialized.
 //
 //export fdw_noop
 func fdw_noop(id C.int64_t, p unsafe.Pointer, n C.size_t) {
@@ -533,6 +543,9 @@ func fdw_noop(id C.int64_t, p unsafe.Pointer, n C.size_t) {
 		return
 	}
 	dst := unsafe.Slice((*byte)(p), int(n))
+	for off := 0; off < len(dst); {
+		off += copy(dst[off:], noopPattern[:])
+	}
 	if len(dst) >= 8 {
 		binary.BigEndian.PutUint64(dst[:8], uint64(id))
 	} else {

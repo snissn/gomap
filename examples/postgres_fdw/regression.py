@@ -425,9 +425,13 @@ def run(args):
             dedicated.query("DROP TRIGGER sess_trig ON dedicated")
             dedicated.query("DROP FUNCTION sess_trig_fn()")
             assert dedicated.scalar("SELECT bucket FROM dedicated WHERE id=42") == b"20"
-            # 8) Opt-in no-op FFI probe sanity + bounds enforcement
+            # 8) Opt-in no-op FFI probe sanity, determinism, privilege & bounds enforcement
             assert dedicated.scalar("SELECT octet_length(treedb_fdw_ffi_probe(42, 128))") == b"128"
             assert dedicated.scalar("SELECT octet_length(treedb_fdw_ffi_probe(0, 0))") == b"0"
+            assert dedicated.scalar("SELECT treedb_fdw_ffi_probe(42, 4096) = treedb_fdw_ffi_probe(42, 4096)") == b"t"
+            assert dedicated.scalar(
+                "SELECT has_function_privilege('public', 'treedb_fdw_ffi_probe(bigint, integer)', 'EXECUTE')"
+            ) == b"f"
             try:
                 dedicated.query("SELECT treedb_fdw_ffi_probe(1, -1)")
             except PGError as err:

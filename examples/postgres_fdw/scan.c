@@ -185,8 +185,10 @@ static bool matches_key(PathKey *key, RelOptInfo *r, int attr)
  * Signed bigint fields encode as order-preserving big-endian key segments.
  * Committed and staged native iterators support both directions; rechecks
  * and the DML spool preserve their order and keys cannot be NULL. A secondary
- * scan orders (bucket,id), never id globally. Advertise only the recognized
- * leading prefix (and no computed key or mixed relative direction).
+ * scan orders (bucket,id), never id globally, except when a single-bucket
+ * equality predicate (bucket_eq) fixes bucket so the secondary scan is also
+ * ordered by id alone. Advertise only the recognized leading prefix (and no
+ * computed key or mixed relative direction).
  */
 static List *native_pathkeys(PlannerInfo *root, RelOptInfo *r, int attr, bool bucket_eq)
 {
@@ -321,7 +323,11 @@ static void size_arena(ForeignScanState *node, TreeScan *s, size_t capacity)
 	TreeScanBatch *b = s->batch;
 	MemoryContext ctx = b->shared ? TopMemoryContext : node->ss.ps.state->es_query_cxt;
 	if (b->arena)
+	{
 		pfree(b->arena);
+		b->arena = NULL;
+		b->capacity = 0;
+	}
 	b->arena = MemoryContextAlloc(ctx, capacity);
 	b->capacity = capacity;
 	s->arena_bytes += capacity;
@@ -623,6 +629,8 @@ static void end_scan(ForeignScanState *node)
 	if (s)
 	{
 		release_shared_batch(s->shared_hold);
+		s->batch = NULL;
+		s->shared_hold = NULL;
 		t_drop_staged_read(s->staged_hold);
 	}
 }

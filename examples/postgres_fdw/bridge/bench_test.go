@@ -80,17 +80,17 @@ func BenchmarkBridge_Point4K(b *testing.B)  { benchPoint(b, 4096) }
 
 func benchRange16(b *testing.B, payloadBytes int) {
 	const rows = 4096
-	const width = 16
+	const rangeRows = 16
 	seedBenchStore(b, rows, 128, payloadBytes)
 	defer func() { _ = callFdwEnd(false, false) }()
 
-	arenaBytes := max(64*1024, width*(payloadBytes+16))
+	arenaBytes := max(64*1024, rangeRows*(payloadBytes+16))
 	buf := newScanBatchBuf(scanMaxRows, arenaBytes)
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		lo := int64((i * 17) % (rows - width))
-		hi := lo + width - 1
+		lo := int64((i * 17) % (rows - rangeRows))
+		hi := lo + rangeRows - 1
 		cur, err := callFdwScanOpen(primary, false, true, lo, hi, false, 0, 0)
 		if err != nil {
 			b.Fatalf("scan_open: %v", err)
@@ -107,8 +107,8 @@ func benchRange16(b *testing.B, payloadBytes int) {
 			got += cnt
 		}
 		callFdwScanClose(cur)
-		if got != width {
-			b.Fatalf("range got %d rows, want %d", got, width)
+		if got != rangeRows {
+			b.Fatalf("range got %d rows, want %d", got, rangeRows)
 		}
 	}
 }

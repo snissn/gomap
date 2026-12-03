@@ -243,11 +243,14 @@ no-op boundary controls identified six remaining bridge and planner bottlenecks:
 
 | Lane | 128 B p50 (p99) | 128 B ops/s | 4 KiB p50 (p99) | 4 KiB ops/s |
 | --- | ---: | ---: | ---: | ---: |
-| `sql_echo` (pure PG SQL) | 30.50 µs (63.44 µs) | 24,574 | 34.51 µs (65.89 µs) | 23,082 |
-| `ffi_noop` (`treedb_fdw_ffi_probe`) | 30.52 µs (63.32 µs) | 26,530 | 37.25 µs (73.63 µs) | 20,492 |
-| `treedb_fdw` (real TreeDB point) | **36.26 µs** (71.25 µs) | **22,501** | **40.61 µs** (74.45 µs) | **20,872** |
-| `pg_heap` (indexed PG heap) | 37.47 µs (72.48 µs) | 21,971 | 45.83 µs (83.96 µs) | 18,922 |
+| `sql_echo` (pure PG SQL) | 27.36 µs (56.06 µs) | 28,722 | 30.70 µs (60.46 µs) | 25,928 |
+| `ffi_noop` (`treedb_fdw_ffi_probe`) | 29.41 µs (58.41 µs) | 27,215 | 31.56 µs (57.90 µs) | 25,884 |
+| `treedb_fdw` (real TreeDB point) | **32.37 µs** (62.51 µs) | **25,520** | **36.85 µs** (69.29 µs) | **22,972** |
+| `pg_heap` (indexed PG heap) | 33.47 µs (60.41 µs) | 25,462 | 38.02 µs (65.93 µs) | 21,912 |
 
-The cgo boundary adds <0.1 µs at 128 B and ~2.7 µs at 4 KiB over pure SQL echo.
-End-to-end `treedb_fdw` point lookups land within 3.4–5.7 µs of `ffi_noop` and
+Note on wire symmetry: `sql_echo` transfers `payload_bytes` on both the request
+and response wires, whereas `ffi_noop` (like `treedb_fdw` and `pg_heap`) sends
+only scalar parameters on the request wire and transfers `payload_bytes` on the
+response wire after deterministically copying all `payload_bytes` across cgo.
+End-to-end `treedb_fdw` point lookups land within 3.0–5.3 µs of `ffi_noop` and
 outperform native PostgreSQL 17 indexed heap tables at both 128 B and 4 KiB.
