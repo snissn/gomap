@@ -354,7 +354,7 @@ func (s *Server) deleteMongoFilterOneWithBudget(col *collections.Collection, pla
 	return false, fmt.Errorf("Mongo gateway filter delete exceeded %d predicate-drift retries", mongoFilterWriteMaxAttempts)
 }
 
-func (s *Server) findAndModifyFilterExisting(col *collections.Collection, item mongoUpdateItem, newImage bool, projection compiledProjection) (before, after wire.Document, matched bool, err error) {
+func (s *Server) findAndModifyFilterExisting(col *collections.Collection, item mongoUpdateItem, newImage bool, projection compiledProjection, maxResponseLen int32) (before, after wire.Document, matched bool, err error) {
 	for attempt := 0; attempt < mongoFilterWriteMaxAttempts; attempt++ {
 		var (
 			key   []byte
@@ -433,7 +433,7 @@ func (s *Server) findAndModifyFilterExisting(col *collections.Collection, item m
 			// Keep response admission in this conditional callback. In particular,
 			// dotted projection can reject array traversal only after inspecting the
 			// selected document, and that rejection must precede publication.
-			if err := validateFindAndModifyResponse(value, true, false, bson.RawValue{}, projection, s.maxMessageLength()); err != nil {
+			if err := validateFindAndModifyResponse(value, true, false, bson.RawValue{}, projection, maxResponseLen); err != nil {
 				return nil, false, err
 			}
 			if !changed {

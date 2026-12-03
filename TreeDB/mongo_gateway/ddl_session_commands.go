@@ -94,6 +94,15 @@ func (s *Server) dropDatabaseResponse(_ context.Context, command wire.Document) 
 
 func (s *Server) evictCollectionRuntimeState(name string) {
 	s.invalidateCollectionCache(name)
+	if s.cursorCount.Load() > 0 {
+		s.cursorMu.Lock()
+		for id, cur := range s.cursors {
+			if cur != nil && cur.ns == name {
+				s.deleteCursorLocked(id)
+			}
+		}
+		s.cursorMu.Unlock()
+	}
 	s.updateMu.Lock()
 	if c := s.updateCoalescers[name]; c != nil {
 		delete(s.updateCoalescers, name)

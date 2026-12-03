@@ -74,6 +74,7 @@ func (s *Server) findAndModifyResponse(ctx context.Context, command wire.Documen
 	if err != nil {
 		return commandError(commandCodeBadValue, "BadValue", err.Error())
 	}
+	maxResponseLen := s.findAndModifyMaxResponseLength(command)
 	if remove {
 		if !bson.Raw(command).Lookup("update").IsZero() {
 			return commandError(commandCodeBadValue, "BadValue", "Mongo gateway findAndModify cannot specify both remove and update")
@@ -81,7 +82,7 @@ func (s *Server) findAndModifyResponse(ctx context.Context, command wire.Documen
 		if upsert || newImage {
 			return commandError(commandCodeBadValue, "BadValue", "Mongo gateway findAndModify remove cannot be combined with upsert or new")
 		}
-		return s.findAndModifyRemoveResponse(name, query, sortSpec, projection)
+		return s.findAndModifyRemoveResponse(name, query, sortSpec, projection, maxResponseLen)
 	}
 	update, err := requiredDocumentField(command, "update")
 	if err != nil {
@@ -121,7 +122,7 @@ func (s *Server) findAndModifyResponse(ctx context.Context, command wire.Documen
 		if err := s.validateMongoMissingCollectionFirstUpsert([]mongoUpdateItem{item}); err != nil {
 			return mongoUpdateWriteCommandError(err)
 		}
-		if err := preflightFindAndModifyUpsertResponse(item, newImage, projection, s.maxMessageLength()); err != nil {
+		if err := preflightFindAndModifyUpsertResponse(item, newImage, projection, maxResponseLen); err != nil {
 			return mongoUpdateWriteCommandError(err)
 		}
 		col, releaseColdCollection, err = s.openOrCreateCollectionForFirstWrite(name)
@@ -129,7 +130,7 @@ func (s *Server) findAndModifyResponse(ctx context.Context, command wire.Documen
 	if err != nil {
 		return commandError(commandCodeBadValue, "BadValue", err.Error())
 	}
-	before, after, matched, err := s.findAndModifyExisting(col, item, newImage, projection)
+	before, after, matched, err := s.findAndModifyExisting(col, item, newImage, projection, maxResponseLen)
 	if err != nil {
 		return mongoUpdateWriteCommandError(err)
 	}
@@ -150,7 +151,7 @@ func (s *Server) findAndModifyResponse(ctx context.Context, command wire.Documen
 				return doc
 			}
 			return nil
-		}(), false, true, item.id, projection, s.maxMessageLength()); err != nil {
+		}(), false, true, item.id, projection, maxResponseLen); err != nil {
 			return mongoUpdateWriteCommandError(err)
 		}
 		if s.findAndModifyBeforeUpsertInsertHook != nil {
@@ -160,7 +161,7 @@ func (s *Server) findAndModifyResponse(ctx context.Context, command wire.Documen
 			if !errors.Is(err, collections.ErrDocumentExists) {
 				return mongoUpdateWriteCommandError(err)
 			}
-			response, err := s.findAndModifyAfterInsertConflict(col, item, newImage, projection)
+			response, err := s.findAndModifyAfterInsertConflictWithLimit(col, item, newImage, projection, maxResponseLen)
 			if err != nil {
 				return mongoUpdateWriteCommandError(err)
 			}
@@ -237,8 +238,24 @@ func findAndModifyUpdatedImage(col *collections.Collection, item mongoUpdateItem
 	return updated, nil
 }
 
+func (s *Server) findAndModifyMaxResponseLength(command wire.Document) int32 {
+	maxLen := s.maxMessageLength()
+	if !s.clusterSubmitterConfigured() {
+		if _, isRetry := extractRetryWriteKey(command); isRetry {
+			if limit := int32(wire.HeaderLen + 4 + 1 + retryWriteCacheMaxReplyBytes); limit < maxLen {
+				maxLen = limit
+			}
+		}
+	}
+	return maxLen
+}
+
 func (s *Server) findAndModifyAfterInsertConflict(col *collections.Collection, item mongoUpdateItem, newImage bool, projection compiledProjection) (wire.Document, error) {
-	before, after, matched, err := s.findAndModifyExisting(col, item, newImage, projection)
+	return s.findAndModifyAfterInsertConflictWithLimit(col, item, newImage, projection, s.maxMessageLength())
+}
+
+func (s *Server) findAndModifyAfterInsertConflictWithLimit(col *collections.Collection, item mongoUpdateItem, newImage bool, projection compiledProjection, maxResponseLen int32) (wire.Document, error) {
+	before, after, matched, err := s.findAndModifyExisting(col, item, newImage, projection, maxResponseLen)
 	if err != nil {
 		return nil, err
 	}
@@ -275,7 +292,7 @@ func validateFindAndModifyCommand(command wire.Document) error {
 	return nil
 }
 
-func (s *Server) findAndModifyRemoveResponse(name string, query wire.Document, sortSpec findSort, projection compiledProjection) (wire.Document, error) {
+func (s *Server) findAndModifyRemoveResponse(name string, query wire.Document, sortSpec findSort, projection compiledProjection, maxResponseLen int32) (wire.Document, error) {
 	predicates, orBranches, norBranches, err := parseFindFilter(query)
 	if err != nil {
 		return commandError(commandCodeBadValue, "BadValue", err.Error())
@@ -335,7 +352,7 @@ func (s *Server) findAndModifyRemoveResponse(name string, query wire.Document, s
 			if err != nil {
 				return false, err
 			}
-			if wire.HeaderLen+4+1+len(candidateResp) > int(s.maxMessageLength()) {
+			if wire.HeaderLen+4+1+len(candidateResp) > int(maxResponseLen) {
 				return false, errors.New("findAndModify response too large")
 			}
 			predicateMatched = true
@@ -375,12 +392,12 @@ func marshalFindAndModifyRemoveResponse(value wire.Document, removed bool, proje
 	})
 }
 
-func (s *Server) findAndModifyExisting(col *collections.Collection, item mongoUpdateItem, newImage bool, projection compiledProjection) (before, after wire.Document, matched bool, err error) {
+func (s *Server) findAndModifyExisting(col *collections.Collection, item mongoUpdateItem, newImage bool, projection compiledProjection, maxResponseLen int32) (before, after wire.Document, matched bool, err error) {
 	if !item.exactID {
 		if item.selector == nil {
 			return nil, nil, false, errors.New("Mongo gateway filter findAndModify has no selector")
 		}
-		return item.selector.findAndModifyFilterExisting(col, item, newImage, projection)
+		return item.selector.findAndModifyFilterExisting(col, item, newImage, projection, maxResponseLen)
 	}
 	materializer, err := storedDocumentMaterializerForCollection(col)
 	if err != nil {
@@ -425,7 +442,7 @@ func (s *Server) findAndModifyExisting(col *collections.Collection, item mongoUp
 		// This runs in the same conditional mutation callback as the actual
 		// materialization. A concurrent larger before/after image therefore
 		// fails before changed=true can publish a document or command-WAL root.
-		if err := validateFindAndModifyResponse(value, true, false, bson.RawValue{}, projection, s.maxMessageLength()); err != nil {
+		if err := validateFindAndModifyResponse(value, true, false, bson.RawValue{}, projection, maxResponseLen); err != nil {
 			return nil, false, err
 		}
 		if !changed {

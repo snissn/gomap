@@ -324,3 +324,83 @@ func TestRetryableWritesRejectBatchedAndHonorRetryWriteConcern(t *testing.T) {
 		t.Fatalf("expected d2.n=27 (20+7, applied once despite transient sync failure), got %d", v)
 	}
 }
+
+func TestRetryWriteCacheEnforcesByteBudgetAndRejectsOversizedFindAndModify(t *testing.T) {
+	// 1. Byte budget evicts completed replies so shard totalBytes stays <= retryWriteCacheMaxBytesPerShard.
+	cache := newRetryWriteCache()
+	bigReply := make([]byte, 200<<10) // 200 KiB (< 256 KiB single-reply cap)
+	var uuid [16]byte
+	uuid[0] = 7
+	// Put 12 entries into the same shard (2.4 MiB > 1 MiB shard budget).
+	var shardIdx uint64
+	stored := 0
+	for txn := int64(1); stored < 12; txn++ {
+		key := retryWriteKey{sessionUUID: uuid, txnNumber: txn}
+		if stored == 0 {
+			shardIdx = cache.shardIndex(key)
+		} else if cache.shardIndex(key) != shardIdx {
+			continue
+		}
+		slot, _, hit := cache.Reserve(key)
+		if hit {
+			t.Fatalf("unexpected cache hit for txn %d", txn)
+		}
+		cache.Complete(key, slot, bigReply)
+		stored++
+	}
+	shard := &cache.shards[shardIdx]
+	shard.mu.Lock()
+	gotBytes := shard.totalBytes
+	gotEntries := len(shard.entries)
+	shard.mu.Unlock()
+	if gotBytes > retryWriteCacheMaxBytesPerShard {
+		t.Fatalf("shard totalBytes=%d exceeded budget %d", gotBytes, retryWriteCacheMaxBytesPerShard)
+	}
+	if gotEntries == 0 || gotEntries > 5 {
+		t.Fatalf("expected 1..5 retained 200KiB entries under 1MiB cap, got %d", gotEntries)
+	}
+
+	// 2. Retryable findAndModify returning a >256 KiB document must reject BEFORE mutation.
+	server, err := OpenStandaloneServer(StandaloneOptions{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("OpenStandaloneServer: %v", err)
+	}
+	defer func() { _ = server.Close() }()
+
+	largeBlob := make([]byte, retryWriteCacheMaxReplyBytes+4096)
+	for i := range largeBlob {
+		largeBlob[i] = 'a'
+	}
+	assertOK(t, serveCommand(t, server.Server, 1, bson.D{
+		{Key: "insert", Value: "big"},
+		{Key: "documents", Value: bson.A{bson.D{
+			{Key: "_id", Value: "b1"},
+			{Key: "n", Value: int64(1)},
+			{Key: "blob", Value: string(largeBlob)},
+		}}},
+		{Key: "$db", Value: "bigdb"},
+	}))
+
+	lsid := bson.D{{Key: "id", Value: bson.Binary{Subtype: 0x04, Data: uuid[:]}}}
+	oversized := serveCommand(t, server.Server, 2, bson.D{
+		{Key: "findAndModify", Value: "big"},
+		{Key: "query", Value: bson.D{{Key: "_id", Value: "b1"}}},
+		{Key: "update", Value: bson.D{{Key: "$inc", Value: bson.D{{Key: "n", Value: int64(1)}}}}},
+		{Key: "new", Value: true},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "$db", Value: "bigdb"},
+	})
+	assertCommandError(t, oversized, "BadValue")
+
+	// Document must remain unmutated (n=1).
+	found := cursorFirstBatch(t, serveCommand(t, server.Server, 3, bson.D{
+		{Key: "find", Value: "big"},
+		{Key: "filter", Value: bson.D{{Key: "_id", Value: "b1"}}},
+		{Key: "projection", Value: bson.D{{Key: "n", Value: int32(1)}}},
+		{Key: "$db", Value: "bigdb"},
+	}))[0]
+	if v, _ := found.Lookup("n").AsInt64OK(); v != 1 {
+		t.Fatalf("oversized retryable findAndModify mutated n to %d", v)
+	}
+}

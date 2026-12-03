@@ -43,6 +43,33 @@ func TestDropAndDropDatabaseCommands(t *testing.T) {
 	}
 	missingOther := serveCommand(t, server, 6, bson.D{{Key: "drop", Value: "other"}, {Key: "$db", Value: "dropdb"}})
 	assertCommandError(t, missingOther, "NamespaceNotFound")
+
+	// Dropping a collection must invalidate open cursors on that namespace.
+	assertOK(t, serveCommand(t, server, 7, bson.D{
+		{Key: "insert", Value: "curtest"},
+		{Key: "documents", Value: bson.A{
+			bson.D{{Key: "_id", Value: "c1"}},
+			bson.D{{Key: "_id", Value: "c2"}},
+		}},
+		{Key: "$db", Value: "dropdb"},
+	}))
+	findResp := serveCommand(t, server, 8, bson.D{
+		{Key: "find", Value: "curtest"},
+		{Key: "batchSize", Value: int32(1)},
+		{Key: "$db", Value: "dropdb"},
+	})
+	assertOK(t, findResp)
+	cursorID := cursorIDFromResponse(t, findResp)
+	if cursorID == 0 {
+		t.Fatalf("expected open cursorID for batchSize=1 find")
+	}
+	assertOK(t, serveCommand(t, server, 9, bson.D{{Key: "drop", Value: "curtest"}, {Key: "$db", Value: "dropdb"}}))
+	getMore := serveCommand(t, server, 10, bson.D{
+		{Key: "getMore", Value: cursorID},
+		{Key: "collection", Value: "curtest"},
+		{Key: "$db", Value: "dropdb"},
+	})
+	assertCommandError(t, getMore, "CursorNotFound")
 }
 
 func TestDropAndDropDatabaseWriteConcern(t *testing.T) {

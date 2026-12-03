@@ -13,9 +13,11 @@ import (
 )
 
 const (
-	retryWriteCacheShards      = 64
-	retryWriteCacheCapPerShard = 256
-	retryWriteCacheTTL         = 30 * time.Minute
+	retryWriteCacheShards           = 64
+	retryWriteCacheCapPerShard      = 256
+	retryWriteCacheMaxBytesPerShard = 1 << 20   // 1 MiB per shard (64 MiB total)
+	retryWriteCacheMaxReplyBytes    = 256 << 10 // 256 KiB max cached reply per retryable write
+	retryWriteCacheTTL              = 30 * time.Minute
 )
 
 // retryWriteKey is a zero-allocation value-type key for single-statement
@@ -40,10 +42,11 @@ type retryOrderItem struct {
 }
 
 type retryWriteShard struct {
-	mu      sync.Mutex
-	entries map[retryWriteKey]*retryWriteSlot
-	order   []retryOrderItem
-	nextSeq uint64
+	mu         sync.Mutex
+	entries    map[retryWriteKey]*retryWriteSlot
+	order      []retryOrderItem
+	nextSeq    uint64
+	totalBytes int64
 }
 
 type retryWriteCache struct {
@@ -65,6 +68,16 @@ func (c *retryWriteCache) shardIndex(key retryWriteKey) uint64 {
 	return h & (retryWriteCacheShards - 1)
 }
 
+func (s *retryWriteShard) deleteEntryLocked(key retryWriteKey) {
+	if slot, ok := s.entries[key]; ok {
+		s.totalBytes -= int64(len(slot.reply))
+		if s.totalBytes < 0 {
+			s.totalBytes = 0
+		}
+		delete(s.entries, key)
+	}
+}
+
 func (s *retryWriteShard) compactOrderLocked() {
 	dst := s.order[:0]
 	for _, item := range s.order {
@@ -76,15 +89,16 @@ func (s *retryWriteShard) compactOrderLocked() {
 	s.order = dst
 }
 
-// evictCompletedToCapLocked evicts oldest completed entries until len(s.entries)
-// is at most maxEntries (or only in-flight entries remain).
-func (s *retryWriteShard) evictCompletedToCapLocked(maxEntries int) {
-	if len(s.entries) <= maxEntries || len(s.order) == 0 {
+// evictCompletedToCapLocked evicts oldest completed entries until both
+// len(s.entries) <= maxEntries and s.totalBytes <= maxBytes (or only in-flight
+// entries remain).
+func (s *retryWriteShard) evictCompletedToCapLocked(maxEntries int, maxBytes int64) {
+	if (len(s.entries) <= maxEntries && s.totalBytes <= maxBytes) || len(s.order) == 0 {
 		return
 	}
 	scanned := 0
 	limit := len(s.order)
-	for len(s.entries) > maxEntries && len(s.order) > 0 && scanned < limit {
+	for (len(s.entries) > maxEntries || s.totalBytes > maxBytes) && len(s.order) > 0 && scanned < limit {
 		item := s.order[0]
 		s.order = s.order[1:]
 		scanned++
@@ -96,7 +110,7 @@ func (s *retryWriteShard) evictCompletedToCapLocked(maxEntries int) {
 			s.order = append(s.order, item)
 			continue
 		}
-		delete(s.entries, item.key)
+		s.deleteEntryLocked(item.key)
 	}
 }
 
@@ -137,11 +151,11 @@ func (c *retryWriteCache) Reserve(key retryWriteKey) (slot *retryWriteSlot, cach
 				shard.mu.Unlock()
 				return nil, reply, true
 			}
-			delete(shard.entries, key)
+			shard.deleteEntryLocked(key)
 		}
 
-		// Evict oldest completed entries if shard is at capacity.
-		shard.evictCompletedToCapLocked(retryWriteCacheCapPerShard - 1)
+		// Evict oldest completed entries if shard is at entry or byte capacity.
+		shard.evictCompletedToCapLocked(retryWriteCacheCapPerShard-1, retryWriteCacheMaxBytesPerShard)
 		if len(shard.order) >= retryWriteCacheCapPerShard*2 {
 			shard.compactOrderLocked()
 		}
@@ -168,7 +182,7 @@ func (c *retryWriteCache) Complete(key retryWriteKey, slot *retryWriteSlot, repl
 		return
 	}
 	var stored wire.Document
-	if len(reply) > 0 {
+	if len(reply) > 0 && len(reply) <= retryWriteCacheMaxReplyBytes {
 		stored = wire.Document(bytes.Clone(reply))
 	}
 	now := time.Now().UnixNano()
@@ -178,8 +192,11 @@ func (c *retryWriteCache) Complete(key retryWriteKey, slot *retryWriteSlot, repl
 		if len(stored) > 0 {
 			slot.reply = stored
 			slot.createdAt = now
+			if shard.entries[key] == slot {
+				shard.totalBytes += int64(len(stored))
+			}
 		} else if shard.entries[key] == slot {
-			delete(shard.entries, key)
+			shard.deleteEntryLocked(key)
 			if len(shard.order) > retryWriteCacheCapPerShard {
 				shard.compactOrderLocked()
 			}
@@ -189,9 +206,9 @@ func (c *retryWriteCache) Complete(key retryWriteKey, slot *retryWriteSlot, repl
 			close(slot.done)
 			slot.done = nil
 		}
-		// Enforce capacity once in-flight owners complete so transient in-flight
-		// bursts never leave the shard above retryWriteCacheCapPerShard.
-		shard.evictCompletedToCapLocked(retryWriteCacheCapPerShard)
+		// Enforce entry and byte capacity once in-flight owners complete so
+		// transient bursts never leave the shard above budget.
+		shard.evictCompletedToCapLocked(retryWriteCacheCapPerShard, retryWriteCacheMaxBytesPerShard)
 	}
 	shard.mu.Unlock()
 }
@@ -207,7 +224,7 @@ func (c *retryWriteCache) DropSession(sessionUUID [16]byte) {
 			removed := false
 			for k := range shard.entries {
 				if k.sessionUUID == sessionUUID {
-					delete(shard.entries, k)
+					shard.deleteEntryLocked(k)
 					removed = true
 				}
 			}
