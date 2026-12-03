@@ -304,6 +304,72 @@ func TestColumnRetainedSemanticStreamV1JSONCursorDropsOversizedUnescapeScratch(t
 	}
 }
 
+func TestColumnRetainedSemanticStreamV1JSONCursorMultiRowDuplicateAndFallbackSpanMix(t *testing.T) {
+	cfg := columnRetainedSemanticStreamV1JSONCursorTestConfig()
+	// Row 0 populates streamNode.entries; row 1 exercises seenEntriesMask
+	// duplicate-key replacement on already-cached entries; row 2 exceeds the
+	// cursor depth limit and falls back to jsonparser, exercising rawSpans ->
+	// rawValues materialization within the same block.
+	ids := [][]byte{[]byte("doc-0"), []byte("doc-1"), []byte("doc-2")}
+	documents := [][]byte{
+		[]byte(`{"declared":{"i":1,"s":"one","v":[1,2,3]},"nested":{"a":1,"b":2,"empty":{}}}`),
+		[]byte(`{"declared":{"i":2,"i":20,"s":"two","v":[4,5,6]},"nested":{"a":10,"b":20,"a":30,"empty":{}}}`),
+		columnRetainedSemanticStreamV1JSONCursorDeepDocument(columnRetainedSemanticStreamV1JSONCursorMaxDepth + 1),
+	}
+	prepared, err := prepareColumnRetainedSemanticStreamV1StorageDocumentsWithIDs(cfg, ids, documents)
+	if err != nil {
+		t.Fatalf("prepare mixed cursor/fallback block: %v", err)
+	}
+	defer resetCollectionRunTable(prepared.semanticStreamBlocks)
+	columnRetainedSemanticStreamV1RequirePreparedCursorMatchesCollector(t, cfg, ids, documents, prepared)
+}
+
+func TestColumnRetainedSemanticStreamV1JSONCursorWideTriesPromoteToMaps(t *testing.T) {
+	// More than columnRetainedSemanticStreamV1TrieLinearLimit (16) declared
+	// columns under the same parent plus >16 retained sibling keys.
+	const wideCount = columnRetainedSemanticStreamV1TrieLinearLimit + 4
+	cfg := columnRetainedSemanticStreamV1JSONCursorTestConfig()
+	baseCol := cfg.Columns[0]
+	cfg.Columns = cfg.Columns[:0]
+	var doc0, doc1 bytes.Buffer
+	doc0.WriteString(`{"declared":{`)
+	doc1.WriteString(`{"declared":{`)
+	for i := range wideCount {
+		name := fmt.Sprintf("c%02d", i)
+		col := baseCol
+		col.Name = name
+		col.Path = "declared." + name
+		cfg.Columns = append(cfg.Columns, col)
+		if i > 0 {
+			doc0.WriteByte(',')
+			doc1.WriteByte(',')
+		}
+		fmt.Fprintf(&doc0, `"%s":%d`, name, i)
+		fmt.Fprintf(&doc1, `"%s":%d`, name, i+100)
+	}
+	doc0.WriteString(`},"retained":{`)
+	doc1.WriteString(`},"retained":{`)
+	for i := range wideCount {
+		if i > 0 {
+			doc0.WriteByte(',')
+			doc1.WriteByte(',')
+		}
+		fmt.Fprintf(&doc0, `"r%02d":"v0-%d"`, i, i)
+		fmt.Fprintf(&doc1, `"r%02d":"v1-%d"`, i, i)
+	}
+	doc0.WriteString(`}}`)
+	doc1.WriteString(`}}`)
+
+	ids := [][]byte{[]byte("doc-0"), []byte("doc-1")}
+	documents := [][]byte{doc0.Bytes(), doc1.Bytes()}
+	prepared, err := prepareColumnRetainedSemanticStreamV1StorageDocumentsWithIDs(cfg, ids, documents)
+	if err != nil {
+		t.Fatalf("prepare wide-trie block: %v", err)
+	}
+	defer resetCollectionRunTable(prepared.semanticStreamBlocks)
+	columnRetainedSemanticStreamV1RequirePreparedCursorMatchesCollector(t, cfg, ids, documents, prepared)
+}
+
 func FuzzColumnRetainedSemanticStreamV1JSONCursorMatchesCollector(f *testing.F) {
 	for _, seed := range [][]byte{
 		[]byte(`{"declared":{"i":1,"s":"ok","v":[1,2,3]},"x":true}`),

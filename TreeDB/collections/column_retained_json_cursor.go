@@ -1,11 +1,11 @@
 package collections
 
 import (
-	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
-	"slices"
-	"strings"
+	"math"
+	"math/bits"
 
 	"github.com/buger/jsonparser"
 )
@@ -51,6 +51,7 @@ type columnRetainedSemanticStreamV1JSONCursor struct {
 	memberStack     [64]columnRetainedSemanticStreamV1JSONCursorMember
 	members         []columnRetainedSemanticStreamV1JSONCursorMember
 	unescapeScratch []byte
+	declaredScratch []byte
 	pathInterner    *columnRetainedSemanticStreamV1PathSegmentInterner
 }
 
@@ -78,10 +79,11 @@ type columnRetainedSemanticStreamV1JSONCursorNode struct {
 }
 
 type columnRetainedSemanticStreamV1JSONCursorMember struct {
-	keyStart int
-	keyEnd   int
-	node     int
-	next     int
+	keyStart  int
+	keyEnd    int
+	node      int
+	next      int
+	hasEscape bool
 }
 
 func (c *columnRetainedSemanticStreamV1JSONCursor) reset(document []byte, pathInterner *columnRetainedSemanticStreamV1PathSegmentInterner) {
@@ -101,6 +103,11 @@ func (c *columnRetainedSemanticStreamV1JSONCursor) reset(document []byte, pathIn
 		c.unescapeScratch = nil
 	} else {
 		c.unescapeScratch = c.unescapeScratch[:0]
+	}
+	if cap(c.declaredScratch) > columnRetainedSemanticStreamV1JSONCursorMaxRetainedUnescapeScratch {
+		c.declaredScratch = nil
+	} else {
+		c.declaredScratch = c.declaredScratch[:0]
 	}
 	c.pathInterner = pathInterner
 }
@@ -126,12 +133,16 @@ func (c *columnRetainedSemanticStreamV1JSONCursor) parseValue(depth int, retainO
 	if depth > c.depthLimit() {
 		return 0, errColumnRetainedSemanticStreamV1JSONCursorDepth
 	}
-	c.skipSpace()
-	if c.pos >= len(c.document) {
+	doc := c.document
+	n := len(doc)
+	if c.pos < n && doc[c.pos] <= ' ' {
+		c.skipSpace()
+	}
+	if c.pos >= n {
 		return 0, errors.New("unexpected end of JSON value")
 	}
 	start := c.pos
-	switch c.document[c.pos] {
+	switch doc[c.pos] {
 	case '{':
 		if !retainObject {
 			if err := c.skipObject(depth); err != nil {
@@ -149,7 +160,7 @@ func (c *columnRetainedSemanticStreamV1JSONCursor) parseValue(depth int, retainO
 		}
 		return c.appendNode(jsonparser.Array, start, c.pos, start, c.pos, -1)
 	case '"':
-		valueStart, valueEnd, err := c.scanString()
+		valueStart, valueEnd, _, err := c.scanStringAfterQuote()
 		if err != nil {
 			return 0, err
 		}
@@ -193,32 +204,42 @@ func (c *columnRetainedSemanticStreamV1JSONCursor) parseValue(depth int, retainO
 }
 
 func (c *columnRetainedSemanticStreamV1JSONCursor) parseObject(depth int) (int, error) {
+	doc := c.document
+	n := len(doc)
 	start := c.pos
 	c.pos++
 	nodeIdx, err := c.appendNode(jsonparser.Object, start, 0, start, 0, -1)
 	if err != nil {
 		return 0, err
 	}
-	c.skipSpace()
-	if c.consumeByte('}') {
+	if c.pos < n && doc[c.pos] <= ' ' {
+		c.skipSpace()
+	}
+	if c.pos < n && doc[c.pos] == '}' {
+		c.pos++
 		c.nodes[nodeIdx].rawEnd = c.pos
 		c.nodes[nodeIdx].valueEnd = c.pos
 		return nodeIdx, nil
 	}
 	lastMember := -1
 	for {
-		c.skipSpace()
-		if c.pos >= len(c.document) || c.document[c.pos] != '"' {
+		if c.pos < n && doc[c.pos] <= ' ' {
+			c.skipSpace()
+		}
+		if c.pos >= n || doc[c.pos] != '"' {
 			return 0, errors.New("JSON object key must be a string")
 		}
-		keyStart, keyEnd, err := c.scanString()
+		keyStart, keyEnd, hasEscape, err := c.scanStringAfterQuote()
 		if err != nil {
 			return 0, err
 		}
-		c.skipSpace()
-		if !c.consumeByte(':') {
+		if c.pos < n && doc[c.pos] <= ' ' {
+			c.skipSpace()
+		}
+		if c.pos >= n || doc[c.pos] != ':' {
 			return 0, errors.New("missing JSON object colon")
 		}
+		c.pos++
 		child, err := c.parseValue(depth+1, true)
 		if err != nil {
 			return 0, err
@@ -227,22 +248,26 @@ func (c *columnRetainedSemanticStreamV1JSONCursor) parseObject(depth int) (int, 
 			return 0, errColumnRetainedSemanticStreamV1JSONCursorScratch
 		}
 		memberIdx := len(c.members)
-		c.members = append(c.members, columnRetainedSemanticStreamV1JSONCursorMember{keyStart: keyStart, keyEnd: keyEnd, node: child, next: -1})
+		c.members = append(c.members, columnRetainedSemanticStreamV1JSONCursorMember{keyStart: keyStart, keyEnd: keyEnd, node: child, next: -1, hasEscape: hasEscape})
 		if lastMember < 0 {
 			c.nodes[nodeIdx].firstMember = memberIdx
 		} else {
 			c.members[lastMember].next = memberIdx
 		}
 		lastMember = memberIdx
-		c.skipSpace()
-		if c.consumeByte('}') {
+		if c.pos < n && doc[c.pos] <= ' ' {
+			c.skipSpace()
+		}
+		if c.pos < n && doc[c.pos] == '}' {
+			c.pos++
 			c.nodes[nodeIdx].rawEnd = c.pos
 			c.nodes[nodeIdx].valueEnd = c.pos
 			return nodeIdx, nil
 		}
-		if !c.consumeByte(',') {
+		if c.pos >= n || doc[c.pos] != ',' {
 			return 0, errors.New("missing JSON object comma")
 		}
+		c.pos++
 	}
 }
 
@@ -259,7 +284,7 @@ func (c *columnRetainedSemanticStreamV1JSONCursor) skipObject(depth int) error {
 		if c.pos >= len(c.document) || c.document[c.pos] != '"' {
 			return errors.New("JSON object key must be a string")
 		}
-		if _, _, err := c.scanString(); err != nil {
+		if _, _, _, err := c.scanString(); err != nil {
 			return err
 		}
 		c.skipSpace()
@@ -301,47 +326,80 @@ func (c *columnRetainedSemanticStreamV1JSONCursor) skipArray(depth int) error {
 	}
 }
 
-func (c *columnRetainedSemanticStreamV1JSONCursor) scanString() (int, int, error) {
-	if !c.consumeByte('"') {
-		return 0, 0, errors.New("missing JSON string quote")
+func (c *columnRetainedSemanticStreamV1JSONCursor) scanString() (int, int, bool, error) {
+	if c.pos >= len(c.document) || c.document[c.pos] != '"' {
+		return 0, 0, false, errors.New("missing JSON string quote")
 	}
-	start := c.pos
-	for c.pos < len(c.document) {
-		ch := c.document[c.pos]
-		switch {
-		case ch == '"':
-			end := c.pos
-			c.pos++
-			return start, end, nil
-		case ch < 0x20:
-			return 0, 0, errors.New("invalid control character in JSON string")
-		case ch != '\\':
-			c.pos++
+	return c.scanStringAfterQuote()
+}
+
+func (c *columnRetainedSemanticStreamV1JSONCursor) scanStringAfterQuote() (int, int, bool, error) {
+	doc := c.document
+	pos := c.pos + 1
+	n := len(doc)
+	start := pos
+	hasEscape := false
+	for pos < n {
+		for pos+8 <= n {
+			w := binary.LittleEndian.Uint64(doc[pos:])
+			x := w ^ 0x2222222222222222
+			y := w ^ 0x5c5c5c5c5c5c5c5c
+			m := (((w - 0x2020202020202020) & ^w) |
+				((x - 0x0101010101010101) & ^x) |
+				((y - 0x0101010101010101) & ^y)) & 0x8080808080808080
+			if m == 0 {
+				pos += 8
+				continue
+			}
+			pos += bits.TrailingZeros64(m) >> 3
+			break
+		}
+		if pos >= n {
+			break
+		}
+		ch := doc[pos]
+		if ch == '"' {
+			c.pos = pos + 1
+			return start, pos, hasEscape, nil
+		}
+		if ch < 0x20 {
+			c.pos = pos
+			return 0, 0, false, errors.New("invalid control character in JSON string")
+		}
+		if ch != '\\' {
+			pos++
+			continue
+		}
+		hasEscape = true
+		pos++
+		if pos >= n {
+			c.pos = pos
+			return 0, 0, false, errors.New("truncated JSON string escape")
+		}
+		escape := doc[pos]
+		pos++
+		switch escape {
+		case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+		case 'u':
+			if pos+4 > n {
+				c.pos = pos
+				return 0, 0, false, errors.New("truncated JSON unicode escape")
+			}
+			if !columnRetainedSemanticStreamV1JSONCursorHex(doc[pos]) ||
+				!columnRetainedSemanticStreamV1JSONCursorHex(doc[pos+1]) ||
+				!columnRetainedSemanticStreamV1JSONCursorHex(doc[pos+2]) ||
+				!columnRetainedSemanticStreamV1JSONCursorHex(doc[pos+3]) {
+				c.pos = pos
+				return 0, 0, false, errors.New("invalid JSON unicode escape")
+			}
+			pos += 4
 		default:
-			c.pos++
-			if c.pos >= len(c.document) {
-				return 0, 0, errors.New("truncated JSON string escape")
-			}
-			escape := c.document[c.pos]
-			c.pos++
-			switch escape {
-			case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
-			case 'u':
-				if c.pos+4 > len(c.document) {
-					return 0, 0, errors.New("truncated JSON unicode escape")
-				}
-				for _, hex := range c.document[c.pos : c.pos+4] {
-					if !columnRetainedSemanticStreamV1JSONCursorHex(hex) {
-						return 0, 0, errors.New("invalid JSON unicode escape")
-					}
-				}
-				c.pos += 4
-			default:
-				return 0, 0, errors.New("invalid JSON string escape")
-			}
+			c.pos = pos
+			return 0, 0, false, errors.New("invalid JSON string escape")
 		}
 	}
-	return 0, 0, errors.New("unterminated JSON string")
+	c.pos = pos
+	return 0, 0, false, errors.New("unterminated JSON string")
 }
 
 func (c *columnRetainedSemanticStreamV1JSONCursor) scanNumber() error {
@@ -410,14 +468,22 @@ func (c *columnRetainedSemanticStreamV1JSONCursor) appendNode(valueType jsonpars
 }
 
 func (c *columnRetainedSemanticStreamV1JSONCursor) skipSpace() {
-	for c.pos < len(c.document) {
-		switch c.document[c.pos] {
+	doc := c.document
+	pos := c.pos
+	n := len(doc)
+	if pos < n && doc[pos] > ' ' {
+		return
+	}
+	for pos < n {
+		switch doc[pos] {
 		case ' ', '\n', '\r', '\t':
-			c.pos++
+			pos++
 		default:
+			c.pos = pos
 			return
 		}
 	}
+	c.pos = pos
 }
 
 func (c *columnRetainedSemanticStreamV1JSONCursor) consumeByte(want byte) bool {
@@ -466,7 +532,7 @@ func collectColumnRetainedSemanticStreamV1JSONCursorDocument(cfg ColumnStoreConf
 			valuesRaw = valuesRaw[:len(cfg.Columns)]
 		}
 	}
-	if err := cursor.collectObject(root, nil, row, streamEntryCapacity, skip, streams, declared, valuesRaw); err != nil {
+	if err := cursor.collectObjectAt(root, nil, &streams.root, row, streamEntryCapacity, skip, streams, declared, valuesRaw); err != nil {
 		return nil, err
 	}
 	if streams.err != nil {
@@ -482,7 +548,7 @@ func collectColumnRetainedSemanticStreamV1JSONCursorDocument(cfg ColumnStoreConf
 	if len(values) != len(cfg.Columns) {
 		values = make([]columnDeclaredValue, len(cfg.Columns))
 	}
-	var scratch []byte
+	scratch := cursor.declaredScratch[:0]
 	for colIdx, col := range cfg.Columns {
 		var stringInterner *columnDeclaredStringInterner
 		if col.ValueType == ColumnStoreValueString && col.Dictionary {
@@ -497,56 +563,109 @@ func collectColumnRetainedSemanticStreamV1JSONCursorDocument(cfg ColumnStoreConf
 		}
 		values[colIdx] = value
 	}
+	cursor.declaredScratch = scratch[:0]
 	return values, nil
 }
 
 func (c *columnRetainedSemanticStreamV1JSONCursor) collectObject(nodeIdx int, path []string, row uint64, streamEntryCapacity int, skip *columnRetainedSemanticStreamV1RetainedSkipTrie, streams *columnRetainedSemanticStreamStreams, declared *columnRetainedSemanticStreamV1DeclaredPathTrie, declaredValues []jsonParserIndexValue) error {
+	return c.collectObjectAt(nodeIdx, path, &streams.root, row, streamEntryCapacity, skip, streams, declared, declaredValues)
+}
+
+func (c *columnRetainedSemanticStreamV1JSONCursor) collectObjectAt(nodeIdx int, path []string, streamNode *columnRetainedSemanticStreamPathNode, row uint64, streamEntryCapacity int, skip *columnRetainedSemanticStreamV1RetainedSkipTrie, streams *columnRetainedSemanticStreamStreams, declared *columnRetainedSemanticStreamV1DeclaredPathTrie, declaredValues []jsonParserIndexValue) error {
 	type retainedObjectValue struct {
 		path         string
 		node         int
+		streamNode   *columnRetainedSemanticStreamPathNode
 		skip         *columnRetainedSemanticStreamV1RetainedSkipTrie
 		skipTerminal bool
 		declared     *columnRetainedSemanticStreamV1DeclaredPathTrie
 	}
 	var stack [8]retainedObjectValue
 	values := stack[:0]
+	var seenEntriesMask uint64
+	unifiedSkipDeclared := skip != nil && declared != nil
 	for memberIdx := c.nodes[nodeIdx].firstMember; memberIdx >= 0; memberIdx = c.members[memberIdx].next {
 		member := c.members[memberIdx]
-		key, err := c.memberKey(member)
+		rawKey, err := c.memberKeyBytes(member)
 		if err != nil {
 			return err
 		}
 		node := c.nodes[member.node]
 		var childSkip *columnRetainedSemanticStreamV1RetainedSkipTrie
-		if skip != nil {
-			childSkip = skip.children[key]
-		}
 		var childDeclared *columnRetainedSemanticStreamV1DeclaredPathTrie
-		if declared != nil {
-			childDeclared = declared.children[key]
-		}
-		if childSkip != nil && childSkip.terminal && childDeclared == nil {
-			continue
-		}
-		if childSkip != nil && childSkip.terminal && childDeclared != nil && len(childDeclared.children) == 0 {
-			raw := c.declaredRaw(node)
-			for _, colIdx := range childDeclared.columnIndexes {
-				declaredValues[colIdx] = jsonParserIndexValue{raw: raw, valueType: node.valueType}
+		var skipTerminal bool
+		var skipHasChildren bool
+		if unifiedSkipDeclared {
+			childDeclared = declared.lookupBytes(rawKey)
+			if childDeclared != nil {
+				skipTerminal = len(childDeclared.columnIndexes) > 0
+				skipHasChildren = childDeclared.hasChildren()
+				if skipTerminal && !skipHasChildren {
+					raw := c.declaredRaw(node)
+					for _, colIdx := range childDeclared.columnIndexes {
+						declaredValues[colIdx] = jsonParserIndexValue{raw: raw, valueType: node.valueType}
+					}
+					continue
+				}
+				if skipHasChildren && node.valueType == jsonparser.Object {
+					childSkip = skip // non-nil sentinel; childDeclared carries the exact subtree
+				}
 			}
-			continue
+		} else {
+			if skip != nil {
+				childSkip = skip.lookupBytes(rawKey)
+				if childSkip != nil {
+					skipTerminal = childSkip.terminal
+					skipHasChildren = childSkip.hasChildren()
+				}
+			}
+			if declared != nil {
+				childDeclared = declared.lookupBytes(rawKey)
+			}
+			if skipTerminal && childDeclared == nil {
+				continue
+			}
+			if skipTerminal && childDeclared != nil && !childDeclared.hasChildren() {
+				raw := c.declaredRaw(node)
+				for _, colIdx := range childDeclared.columnIndexes {
+					declaredValues[colIdx] = jsonParserIndexValue{raw: raw, valueType: node.valueType}
+				}
+				continue
+			}
+		}
+		var childStream *columnRetainedSemanticStreamPathNode
+		var key string
+		entryIdx := -1
+		if streamNode != nil {
+			childStream, key, entryIdx = streamNode.lookupBytesHint(rawKey, len(values))
+		}
+		if childStream == nil {
+			key = c.pathInterner.intern(rawKey)
+			if c.pathInterner.err != nil {
+				return c.pathInterner.err
+			}
 		}
 		next := retainedObjectValue{
 			path:         key,
 			node:         member.node,
+			streamNode:   childStream,
 			declared:     childDeclared,
-			skipTerminal: childSkip != nil && childSkip.terminal,
+			skipTerminal: skipTerminal,
 		}
-		if childSkip != nil && len(childSkip.children) > 0 && node.valueType == jsonparser.Object {
+		if skipHasChildren && node.valueType == jsonparser.Object {
 			next.skip = childSkip
+		}
+		if entryIdx >= 0 && entryIdx < 64 {
+			bit := uint64(1) << uint(entryIdx)
+			if seenEntriesMask&bit == 0 {
+				seenEntriesMask |= bit
+				values = append(values, next)
+				continue
+			}
 		}
 		replaced := false
 		for i := range values {
-			if values[i].path == key {
+			if (childStream != nil && values[i].streamNode == childStream) || values[i].path == key {
 				values[i] = next
 				replaced = true
 				break
@@ -556,26 +675,24 @@ func (c *columnRetainedSemanticStreamV1JSONCursor) collectObject(nodeIdx int, pa
 			values = append(values, next)
 		}
 	}
+	useSpans := streams.sourceDocs != nil && streams.maxEntries == 0 && uint64(len(c.document)) <= math.MaxUint32
 	if len(values) == 0 {
 		if len(path) > 0 {
-			appendColumnRetainedSemanticStreamValueNoCopy(path, row, []byte("{}"), streamEntryCapacity, streams)
+			if useSpans {
+				streams.appendSpanAtNode(streamNode, path, row, columnRetainedSemanticStreamEmptyObjectSpanStart, 0, streamEntryCapacity)
+			} else {
+				streams.appendAtNode(streamNode, path, row, columnRetainedSemanticStreamEmptyObjectBytes, streamEntryCapacity)
+			}
 			if streams.err != nil {
 				return streams.err
 			}
 		}
 		return nil
 	}
-	slices.SortFunc(values, func(a, b retainedObjectValue) int { return strings.Compare(a.path, b.path) })
 	var pathStack [8]string
 	retainedAny := false
 	for _, value := range values {
 		node := c.nodes[value.node]
-		var nextPath []string
-		if len(path) == 0 && cap(path) == 0 {
-			nextPath = append(pathStack[:0], value.path)
-		} else {
-			nextPath = append(path, value.path)
-		}
 		if value.declared != nil {
 			if len(value.declared.columnIndexes) > 0 {
 				raw := c.declaredRaw(node)
@@ -584,7 +701,7 @@ func (c *columnRetainedSemanticStreamV1JSONCursor) collectObject(nodeIdx int, pa
 				}
 			}
 			if value.skipTerminal {
-				if len(value.declared.children) > 0 && node.valueType == jsonparser.Object {
+				if value.declared.hasChildren() && node.valueType == jsonparser.Object {
 					if err := c.collectDeclared(value.node, value.declared, declaredValues); err != nil {
 						return err
 					}
@@ -592,34 +709,57 @@ func (c *columnRetainedSemanticStreamV1JSONCursor) collectObject(nodeIdx int, pa
 				continue
 			}
 		}
-		if value.skip != nil {
-			retainedAny = true
-			if err := c.collectObject(value.node, nextPath, row, streamEntryCapacity, value.skip, streams, value.declared, declaredValues); err != nil {
-				return err
-			}
-			continue
-		}
-		if value.declared != nil && len(value.declared.children) > 0 && node.valueType == jsonparser.Object {
-			retainedAny = true
-			if err := c.collectObject(value.node, nextPath, row, streamEntryCapacity, nil, streams, value.declared, declaredValues); err != nil {
-				return err
-			}
-			continue
-		}
 		retainedAny = true
+		childStream := value.streamNode
+		if childStream == nil {
+			childStream = streams.getOrAddChild(streamNode, value.path)
+			if streams.err != nil {
+				return streams.err
+			}
+		}
 		if node.valueType == jsonparser.Object {
-			if err := c.collectObject(value.node, nextPath, row, streamEntryCapacity, nil, streams, nil, declaredValues); err != nil {
+			var nextPath []string
+			if len(path) == 0 && cap(path) == 0 {
+				nextPath = append(pathStack[:0], value.path)
+			} else {
+				nextPath = append(path, value.path)
+			}
+			var nextSkip *columnRetainedSemanticStreamV1RetainedSkipTrie
+			if value.skip != nil {
+				nextSkip = value.skip
+			}
+			var nextDeclared *columnRetainedSemanticStreamV1DeclaredPathTrie
+			if value.skip != nil || (value.declared != nil && value.declared.hasChildren()) {
+				nextDeclared = value.declared
+			}
+			if err := c.collectObjectAt(value.node, nextPath, childStream, row, streamEntryCapacity, nextSkip, streams, nextDeclared, declaredValues); err != nil {
 				return err
 			}
 			continue
 		}
-		appendColumnRetainedSemanticStreamValueNoCopy(nextPath, row, c.raw(node), streamEntryCapacity, streams)
+		var nextPath []string
+		if childStream.stream == nil {
+			if len(path) == 0 && cap(path) == 0 {
+				nextPath = append(pathStack[:0], value.path)
+			} else {
+				nextPath = append(path, value.path)
+			}
+		}
+		if useSpans {
+			streams.appendSpanAtNode(childStream, nextPath, row, uint32(node.rawStart), uint32(node.rawEnd), streamEntryCapacity)
+		} else {
+			streams.appendAtNode(childStream, nextPath, row, c.raw(node), streamEntryCapacity)
+		}
 		if streams.err != nil {
 			return streams.err
 		}
 	}
 	if !retainedAny && len(path) > 0 {
-		appendColumnRetainedSemanticStreamValueNoCopy(path, row, []byte("{}"), streamEntryCapacity, streams)
+		if useSpans {
+			streams.appendSpanAtNode(streamNode, path, row, columnRetainedSemanticStreamEmptyObjectSpanStart, 0, streamEntryCapacity)
+		} else {
+			streams.appendAtNode(streamNode, path, row, columnRetainedSemanticStreamEmptyObjectBytes, streamEntryCapacity)
+		}
 		if streams.err != nil {
 			return streams.err
 		}
@@ -628,7 +768,7 @@ func (c *columnRetainedSemanticStreamV1JSONCursor) collectObject(nodeIdx int, pa
 }
 
 func (c *columnRetainedSemanticStreamV1JSONCursor) collectDeclared(nodeIdx int, declared *columnRetainedSemanticStreamV1DeclaredPathTrie, declaredValues []jsonParserIndexValue) error {
-	if declared == nil || len(declared.children) == 0 {
+	if !declared.hasChildren() {
 		return nil
 	}
 	type declaredValue struct {
@@ -639,11 +779,11 @@ func (c *columnRetainedSemanticStreamV1JSONCursor) collectDeclared(nodeIdx int, 
 	values := stack[:0]
 	for memberIdx := c.nodes[nodeIdx].firstMember; memberIdx >= 0; memberIdx = c.members[memberIdx].next {
 		member := c.members[memberIdx]
-		key, err := c.memberKey(member)
+		rawKey, err := c.memberKeyBytes(member)
 		if err != nil {
 			return err
 		}
-		child := declared.children[key]
+		child := declared.lookupBytes(rawKey)
 		if child == nil {
 			continue
 		}
@@ -668,7 +808,7 @@ func (c *columnRetainedSemanticStreamV1JSONCursor) collectDeclared(nodeIdx int, 
 				declaredValues[colIdx] = jsonParserIndexValue{raw: raw, valueType: node.valueType}
 			}
 		}
-		if len(value.declared.children) > 0 && node.valueType == jsonparser.Object {
+		if value.declared.hasChildren() && node.valueType == jsonparser.Object {
 			if err := c.collectDeclared(value.node, value.declared, declaredValues); err != nil {
 				return err
 			}
@@ -685,22 +825,18 @@ func (c *columnRetainedSemanticStreamV1JSONCursor) declaredRaw(node columnRetain
 	return c.document[node.valueStart:node.valueEnd]
 }
 
-func (c *columnRetainedSemanticStreamV1JSONCursor) memberKey(member columnRetainedSemanticStreamV1JSONCursorMember) (string, error) {
+func (c *columnRetainedSemanticStreamV1JSONCursor) memberKeyBytes(member columnRetainedSemanticStreamV1JSONCursorMember) ([]byte, error) {
 	key := c.document[member.keyStart:member.keyEnd]
 	if c.maxKeyBytes > 0 && len(key) > c.maxKeyBytes {
-		return "", fmt.Errorf("%w: retained key exceeds %d bytes", ErrPreparedInsertResourceLimit, c.maxKeyBytes)
+		return nil, fmt.Errorf("%w: retained key exceeds %d bytes", ErrPreparedInsertResourceLimit, c.maxKeyBytes)
 	}
-	if bytes.IndexByte(key, '\\') >= 0 {
+	if member.hasEscape {
 		decoded, err := jsonparser.Unescape(key, c.unescapeScratch[:0])
 		if err != nil {
-			return "", err
+			return nil, err
 		}
-		key = decoded
 		c.unescapeScratch = decoded[:0]
+		return decoded, nil
 	}
-	value := c.pathInterner.intern(key)
-	if c.pathInterner.err != nil {
-		return "", c.pathInterner.err
-	}
-	return value, nil
+	return key, nil
 }
