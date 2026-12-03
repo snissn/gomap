@@ -3065,3 +3065,46 @@ func TestSQLReviewFixesRound28(t *testing.T) {
 		}
 	})
 }
+
+func TestSQLReviewFixesRound29(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "docs"}); err != nil {
+		t.Fatalf("create docs: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "authors"}); err != nil {
+		t.Fatalf("create authors: %v", err)
+	}
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	if _, err := db.Exec(`INSERT INTO authors (_id, x) VALUES ('a1', 10), ('a2', 20)`); err != nil {
+		t.Fatalf("insert authors: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO docs (_id, uid) VALUES ('d1', 'a1'), ('d2', 'a2')`); err != nil {
+		t.Fatalf("insert docs: %v", err)
+	}
+
+	rows, err := db.Query(`SELECT authors.x, authors.x + 0, COUNT(*) FROM docs d JOIN authors a ON d.uid = a._id GROUP BY authors.x ORDER BY authors.x ASC`)
+	if err != nil {
+		t.Fatalf("query: %v", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	type row struct{ a, b, cnt int64 }
+	var got []row
+	for rows.Next() {
+		var r row
+		if err := rows.Scan(&r.a, &r.b, &r.cnt); err != nil {
+			t.Fatalf("scan: %v", err)
+		}
+		got = append(got, r)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("rows err: %v", err)
+	}
+	want := []row{{10, 10, 1}, {20, 20, 1}}
+	if len(got) != 2 || got[0] != want[0] || got[1] != want[1] {
+		t.Fatalf("got %+v, want %+v", got, want)
+	}
+}
