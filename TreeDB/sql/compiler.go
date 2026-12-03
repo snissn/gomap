@@ -922,7 +922,16 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 			out = query.Call("JSON_EXTRACT", targetExpr, query.Lit(query.StringValue("$."+strings.Join(n.Path, "."))))
 		}
 		if n.AsText {
-			return query.Call("CAST", out, query.Lit(query.StringValue("TEXT"))), nil
+			// Convert scalars (int, float, bool, string) to TEXT while preserving
+			// structured KindObject/KindArray values so GROUP BY and DISTINCT compare
+			// objects/arrays structurally instead of collapsing them to "<object>"/"<array>",
+			// and rows.go serializes them as JSON text on output.
+			castText := query.Call("CAST", out, query.Lit(query.StringValue("TEXT")))
+			isStructured := query.Or(
+				query.Eq(castText, query.Lit(query.StringValue("<object>"))),
+				query.Eq(castText, query.Lit(query.StringValue("<array>"))),
+			)
+			return query.Call("COND", isStructured, out, castText), nil
 		}
 		return out, nil
 

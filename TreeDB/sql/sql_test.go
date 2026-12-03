@@ -2520,3 +2520,36 @@ func TestSQLReviewFixesRound17(t *testing.T) {
 		}
 	})
 }
+
+func TestSQLReviewFixesRound18(t *testing.T) {
+	t.Run("GroupByStructuredTextArrowPreservesDistinctObjects", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "docs"}); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		db := tdbsql.OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+
+		if _, err := db.Exec(`INSERT INTO docs (_id, doc) VALUES ('d1', '{"o":{"v":5}}'), ('d2', '{"o":{"v":6}}'), ('d3', '{"o":{"v":5}}')`); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+		rows, err := db.Query(`SELECT doc->>'o', COUNT(*) FROM docs GROUP BY doc->>'o'`)
+		if err != nil {
+			t.Fatalf("query group by structured ->>: %v", err)
+		}
+		defer func() { _ = rows.Close() }()
+		got := make(map[string]int64)
+		for rows.Next() {
+			var s string
+			var cnt int64
+			if err := rows.Scan(&s, &cnt); err != nil {
+				t.Fatalf("scan: %v", err)
+			}
+			got[s] = cnt
+		}
+		if len(got) != 2 || got[`{"v":5}`] != 2 || got[`{"v":6}`] != 1 {
+			t.Fatalf("got %v, want map[{\"v\":5}:2 {\"v\":6}:1]", got)
+		}
+	})
+}
