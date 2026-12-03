@@ -1647,3 +1647,92 @@ func TestSQLReviewFixesRound4(t *testing.T) {
 		}
 	})
 }
+
+func TestSQLReviewFixesRound5(t *testing.T) {
+	t.Run("GroupByQualifiedCompoundExpression", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "t"}); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		db := tdbsql.OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+
+		if _, err := db.Exec(`INSERT INTO t (_id, x) VALUES ('a', 1), ('b', 1)`); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+		var ax, cnt int64
+		if err := db.QueryRow(`SELECT ABS(t.x), COUNT(*) FROM t GROUP BY ABS(x)`).Scan(&ax, &cnt); err != nil {
+			t.Fatalf("query: %v", err)
+		}
+		if ax != 1 || cnt != 2 {
+			t.Fatalf("got (%d, %d), want (1, 2)", ax, cnt)
+		}
+	})
+
+	t.Run("JSONExtractOnStructuredDocumentField", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "t"}); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		db := tdbsql.OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+
+		if _, err := db.Exec(`INSERT INTO t (_id, doc) VALUES ('d1', '{"o":{"v":5}}'), ('d2', '{"o":{"v":9}}')`); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+		var v int64
+		if err := db.QueryRow(`SELECT JSON_EXTRACT(o, '$.v') FROM t WHERE JSON_EXTRACT(o, '$.v') = 5`).Scan(&v); err != nil {
+			t.Fatalf("query: %v", err)
+		}
+		if v != 5 {
+			t.Fatalf("got %d, want 5", v)
+		}
+	})
+
+	t.Run("TextArrowSerializesStructuredJSON", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "t"}); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		db := tdbsql.OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+
+		if _, err := db.Exec(`INSERT INTO t (_id, doc) VALUES ('d1', '{"o":{"v":5},"arr":[10,20],"n":42}')`); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+		var oText, arrText, nText string
+		if err := db.QueryRow(`SELECT doc->>'o', doc->>'arr', doc->>'n' FROM t WHERE _id = 'd1'`).Scan(&oText, &arrText, &nText); err != nil {
+			t.Fatalf("query: %v", err)
+		}
+		if oText != `{"v":5}` || arrText != `[10,20]` || nText != "42" {
+			t.Fatalf("got (%q, %q, %q), want ({\\\"v\\\":5}, [10,20], 42)", oText, arrText, nText)
+		}
+	})
+
+	t.Run("PositionalOrderByOrdinal", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "t"}); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		db := tdbsql.OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+
+		if _, err := db.Exec(`INSERT INTO t (_id, v) VALUES ('a', 1), ('b', 2)`); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+		var id string
+		if err := db.QueryRow(`SELECT _id FROM t ORDER BY 1 DESC LIMIT 1`).Scan(&id); err != nil {
+			t.Fatalf("query: %v", err)
+		}
+		if id != "b" {
+			t.Fatalf("got %q, want b", id)
+		}
+		if _, err := db.Query(`SELECT _id FROM t ORDER BY 99 DESC`); !errors.Is(err, tdbsql.ErrSyntax) {
+			t.Fatalf("expected ErrSyntax for out-of-range ORDER BY ordinal, got %v", err)
+		}
+	})
+}

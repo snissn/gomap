@@ -4,6 +4,7 @@ import (
 	"database/sql/driver"
 	"encoding/json"
 	"io"
+	"strconv"
 	"strings"
 
 	"github.com/snissn/gomap/TreeDB/collections"
@@ -41,6 +42,7 @@ type queryRows struct {
 	rows         []query.Row
 	pos          int
 	joinExtracts []joinFieldExtract
+	asTextCols   []bool
 	docColIdx    int
 	docFormat    collections.DocumentFormat
 	col          *collections.Collection
@@ -61,6 +63,7 @@ func newQueryRows(cs *CompiledSelect, res *query.QueryResult) *queryRows {
 		cols:         cols,
 		rows:         rows,
 		joinExtracts: cs.JoinExtracts,
+		asTextCols:   cs.AsTextCols,
 		docColIdx:    cs.DocColIdx,
 		docFormat:    cs.DocFormat,
 		col:          cs.Collection,
@@ -109,7 +112,11 @@ func (r *queryRows) Next(dest []driver.Value) error {
 				dest[je.OutColIdx] = dv
 				continue
 			}
-			dest[je.OutColIdx] = queryValueToDriverValue(v)
+			if je.OutColIdx < len(r.asTextCols) && r.asTextCols[je.OutColIdx] {
+				dest[je.OutColIdx] = queryValueToTextDriverValue(v)
+			} else {
+				dest[je.OutColIdx] = queryValueToDriverValue(v)
+			}
 		}
 		return nil
 	}
@@ -127,7 +134,11 @@ func (r *queryRows) Next(dest []driver.Value) error {
 			dest[i] = dv
 			continue
 		}
-		dest[i] = queryValueToDriverValue(row.Values[i])
+		if i < len(r.asTextCols) && r.asTextCols[i] {
+			dest[i] = queryValueToTextDriverValue(row.Values[i])
+		} else {
+			dest[i] = queryValueToDriverValue(row.Values[i])
+		}
 	}
 	return nil
 }
@@ -251,6 +262,34 @@ func queryValueToJSONAny(v query.Value) any {
 			out[v.Elems[i].AsString()] = queryValueToJSONAny(v.Elems[i+1])
 		}
 		return out
+	default:
+		return nil
+	}
+}
+
+func queryValueToTextDriverValue(v query.Value) driver.Value {
+	switch v.Kind {
+	case query.KindMissing, query.KindNull:
+		return nil
+	case query.KindBool:
+		if v.Bool {
+			return "true"
+		}
+		return "false"
+	case query.KindInt64:
+		return strconv.FormatInt(v.I64, 10)
+	case query.KindFloat64:
+		return strconv.FormatFloat(v.F64, 'g', -1, 64)
+	case query.KindString:
+		return v.AsString()
+	case query.KindBytes:
+		return string(v.Bytes)
+	case query.KindArray, query.KindObject:
+		b, err := json.Marshal(queryValueToJSONAny(v))
+		if err != nil {
+			return nil
+		}
+		return string(b)
 	default:
 		return nil
 	}

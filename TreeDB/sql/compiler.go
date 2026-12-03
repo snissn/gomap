@@ -32,6 +32,7 @@ type CompiledSelect struct {
 	LimitZero    bool
 	Columns      []string
 	JoinExtracts []joinFieldExtract
+	AsTextCols   []bool
 	DocColIdx    int // >= 0 if SELECT * projects _doc that may need JSON materialization
 	DocFormat    collections.DocumentFormat
 	Collection   *collections.Collection
@@ -103,6 +104,7 @@ func CompileSelect(
 		LimitZero:    c.limitZero,
 		Columns:      c.outColumns,
 		JoinExtracts: c.joinExtracts,
+		AsTextCols:   c.asTextCols,
 		DocColIdx:    c.docColIdx,
 		DocFormat:    docFmt,
 		Collection:   col,
@@ -133,7 +135,9 @@ type selectCompiler struct {
 	joinFieldsNeeded []string
 	joinFieldsSeen   map[string]struct{}
 	joinExtracts     []joinFieldExtract
+	asTextCols       []bool
 	outColumns       []string
+	outColExprs      []*query.Expr
 	docColIdx        int
 	aliasToExpr      map[string]*query.Expr
 }
@@ -236,7 +240,7 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 				Name: keyName,
 				Expr: qe,
 			})
-			groupKeyNames[exprCanonicalKey(ge)] = keyName
+			groupKeyNames[c.canonicalKey(ge)] = keyName
 			if id, ok := ge.(*IdentExpr); ok {
 				groupKeyNames[c.stripPrimaryPrefix(id.Path())] = keyName
 			}
@@ -271,6 +275,7 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 			)
 			c.docColIdx = outIDIdx + 1
 			c.outColumns = append(c.outColumns, "_id", "_doc")
+			c.outColExprs = append(c.outColExprs, query.Field("_id"), query.Field("_doc"))
 			if outIDIdx != srcIDIdx {
 				c.joinExtracts = append(c.joinExtracts,
 					joinFieldExtract{OutColIdx: outIDIdx, SourceColIdx: srcIDIdx},
@@ -294,19 +299,33 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 				srcIdx := ensureJoinObjCol()
 				outIdx := len(c.outColumns)
 				c.outColumns = append(c.outColumns, colName)
+				jExpr := query.Field(c.joinAlias + "." + fField)
+				c.outColExprs = append(c.outColExprs, jExpr)
 				c.joinExtracts = append(c.joinExtracts, joinFieldExtract{
 					OutColIdx:    outIdx,
 					SourceColIdx: srcIdx,
 					Field:        fField,
 				})
 				if item.Alias != "" {
-					c.aliasToExpr[item.Alias] = query.Field(c.joinAlias + "." + fField)
+					c.aliasToExpr[item.Alias] = jExpr
 				}
 				continue
 			}
 		}
 
-		qe, err := c.lowerExprWithGroup(item.Expr, c.hasAgg, groupKeyNames)
+		var qe *query.Expr
+		var err error
+		isTopLevelAsText := false
+		if jp, ok := item.Expr.(*JSONPathExpr); ok && jp.AsText && !c.stmt.Distinct {
+			// Lower without CAST(..., TEXT) so rows.go serializes objects/arrays as
+			// real JSON text and scalars as strings while preserving NULL.
+			plain := *jp
+			plain.AsText = false
+			qe, err = c.lowerExprWithGroup(&plain, c.hasAgg, groupKeyNames)
+			isTopLevelAsText = true
+		} else {
+			qe, err = c.lowerExprWithGroup(item.Expr, c.hasAgg, groupKeyNames)
+		}
 		if err != nil {
 			return plan, err
 		}
@@ -317,6 +336,13 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 			Expr: qe,
 		})
 		c.outColumns = append(c.outColumns, colName)
+		c.outColExprs = append(c.outColExprs, qe)
+		if isTopLevelAsText {
+			for len(c.asTextCols) <= outIdx {
+				c.asTextCols = append(c.asTextCols, false)
+			}
+			c.asTextCols[outIdx] = true
+		}
 		if outIdx != srcIdx {
 			// Record pass-through mapping when join extracts shifted indices.
 			c.joinExtracts = append(c.joinExtracts, joinFieldExtract{
@@ -379,9 +405,18 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 	// ORDER BY.
 	for _, ob := range c.stmt.OrderBy {
 		var qe *query.Expr
-		if id, ok := ob.Expr.(*IdentExpr); ok && len(id.Parts) == 1 {
-			if aliased, found := c.aliasToExpr[id.Parts[0]]; found {
-				qe = aliased
+		if lit, ok := ob.Expr.(*LiteralExpr); ok && lit.Val.Kind == query.KindInt64 {
+			pos := int(lit.Val.I64)
+			if pos < 1 || pos > len(c.outColExprs) {
+				return plan, fmt.Errorf("%w: ORDER BY position %d is not in select list (1..%d)", ErrSyntax, pos, len(c.outColExprs))
+			}
+			qe = c.outColExprs[pos-1]
+		}
+		if qe == nil {
+			if id, ok := ob.Expr.(*IdentExpr); ok && len(id.Parts) == 1 {
+				if aliased, found := c.aliasToExpr[id.Parts[0]]; found {
+					qe = aliased
+				}
 			}
 		}
 		if qe == nil {
@@ -696,7 +731,7 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 
 	// If inPostGroup, check if the expression matches a GROUP BY key.
 	if inPostGroup && groupKeyNames != nil {
-		if keyName, ok := groupKeyNames[exprCanonicalKey(e)]; ok {
+		if keyName, ok := groupKeyNames[c.canonicalKey(e)]; ok {
 			return query.Field(keyName), nil
 		}
 		if id, ok := e.(*IdentExpr); ok {
@@ -888,11 +923,13 @@ func (c *selectCompiler) lowerFunc(fn *FuncExpr, inPostGroup bool, groupKeyNames
 		if err == nil && pv.Kind == query.KindString {
 			path := strings.TrimPrefix(pv.AsString(), "$.")
 			path = strings.TrimPrefix(path, "$")
-			if id, ok := fn.Args[0].(*IdentExpr); ok && path != "" {
+			if id, ok := fn.Args[0].(*IdentExpr); ok && path != "" && !strings.ContainsAny(path, "[]*") {
 				base := id.Path()
 				if base == "_doc" || base == "doc" || base == c.primaryAlias || base == c.primaryTable {
 					return query.Field(path), nil
 				}
+				base = c.stripPrimaryPrefix(base)
+				return query.Field(base + "." + path), nil
 			}
 		}
 		a0, err := c.lowerExprWithGroup(fn.Args[0], inPostGroup, groupKeyNames)
@@ -925,7 +962,7 @@ func (c *selectCompiler) lowerFunc(fn *FuncExpr, inPostGroup bool, groupKeyNames
 }
 
 func (c *selectCompiler) registerAggregate(fn *FuncExpr) (*query.Expr, error) {
-	canon := exprCanonicalKey(fn)
+	canon := c.canonicalKey(fn)
 	if existing, ok := c.aggIndex[canon]; ok {
 		return query.Field(existing), nil
 	}
@@ -1290,13 +1327,24 @@ func (c *selectCompiler) collectForeignFields(e Expr) {
 	}
 }
 
+func (c *selectCompiler) canonicalKey(e Expr) string {
+	return exprCanonicalKeyWith(e, c.stripPrimaryPrefix)
+}
+
 func exprCanonicalKey(e Expr) string {
+	return exprCanonicalKeyWith(e, nil)
+}
+
+func exprCanonicalKeyWith(e Expr, normIdent func(string) string) string {
 	if e == nil {
 		return "nil"
 	}
 	switch n := e.(type) {
 	case *IdentExpr:
 		p := n.Path()
+		if normIdent != nil {
+			p = normIdent(p)
+		}
 		return fmt.Sprintf("id:%d:%s", len(p), p)
 	case *LiteralExpr:
 		return fmt.Sprintf("lit:%d:%v:%d:%g:%x", n.Val.Kind, n.Val.Bool, n.Val.I64, n.Val.F64, n.Val.Bytes)
@@ -1304,26 +1352,26 @@ func exprCanonicalKey(e Expr) string {
 		return fmt.Sprintf("param:%d", n.Index)
 	case *JSONPathExpr:
 		jp := strings.Join(n.Path, ".")
-		return fmt.Sprintf("jp:%v:%s:%d:%s", n.AsText, exprCanonicalKey(n.Target), len(jp), jp)
+		return fmt.Sprintf("jp:%v:%s:%d:%s", n.AsText, exprCanonicalKeyWith(n.Target, normIdent), len(jp), jp)
 	case *BinaryExpr:
-		return fmt.Sprintf("bin:%d(%s,%s)", n.Op, exprCanonicalKey(n.Left), exprCanonicalKey(n.Right))
+		return fmt.Sprintf("bin:%d(%s,%s)", n.Op, exprCanonicalKeyWith(n.Left, normIdent), exprCanonicalKeyWith(n.Right, normIdent))
 	case *UnaryExpr:
-		return fmt.Sprintf("un:%d(%s)", n.Op, exprCanonicalKey(n.Child))
+		return fmt.Sprintf("un:%d(%s)", n.Op, exprCanonicalKeyWith(n.Child, normIdent))
 	case *InExpr:
 		var b strings.Builder
-		fmt.Fprintf(&b, "in:%v(%s:[", n.Negated, exprCanonicalKey(n.Child))
+		fmt.Fprintf(&b, "in:%v(%s:[", n.Negated, exprCanonicalKeyWith(n.Child, normIdent))
 		for i, item := range n.List {
 			if i > 0 {
 				b.WriteByte(',')
 			}
-			b.WriteString(exprCanonicalKey(item))
+			b.WriteString(exprCanonicalKeyWith(item, normIdent))
 		}
 		b.WriteString("])")
 		return b.String()
 	case *BetweenExpr:
-		return fmt.Sprintf("between:%v(%s,%s,%s)", n.Negated, exprCanonicalKey(n.Child), exprCanonicalKey(n.Low), exprCanonicalKey(n.High))
+		return fmt.Sprintf("between:%v(%s,%s,%s)", n.Negated, exprCanonicalKeyWith(n.Child, normIdent), exprCanonicalKeyWith(n.Low, normIdent), exprCanonicalKeyWith(n.High, normIdent))
 	case *LikeExpr:
-		return fmt.Sprintf("like:%v:%v(%s,%s)", n.Negated, n.CaseInsensitive, exprCanonicalKey(n.Child), exprCanonicalKey(n.Pattern))
+		return fmt.Sprintf("like:%v:%v(%s,%s)", n.Negated, n.CaseInsensitive, exprCanonicalKeyWith(n.Child, normIdent), exprCanonicalKeyWith(n.Pattern, normIdent))
 	case *FuncExpr:
 		var b strings.Builder
 		b.WriteString("fn:")
@@ -1339,24 +1387,24 @@ func exprCanonicalKey(e Expr) string {
 			if i > 0 {
 				b.WriteByte(',')
 			}
-			b.WriteString(exprCanonicalKey(a))
+			b.WriteString(exprCanonicalKeyWith(a, normIdent))
 		}
 		b.WriteByte(')')
 		return b.String()
 	case *CastExpr:
-		return "cast:" + n.TargetType + "(" + exprCanonicalKey(n.Expr) + ")"
+		return "cast:" + n.TargetType + "(" + exprCanonicalKeyWith(n.Expr, normIdent) + ")"
 	case *CaseExpr:
 		var b strings.Builder
 		b.WriteString("case(")
-		b.WriteString(exprCanonicalKey(n.Operand))
+		b.WriteString(exprCanonicalKeyWith(n.Operand, normIdent))
 		for _, w := range n.Whens {
 			b.WriteString("|when:")
-			b.WriteString(exprCanonicalKey(w.Cond))
+			b.WriteString(exprCanonicalKeyWith(w.Cond, normIdent))
 			b.WriteString("=>")
-			b.WriteString(exprCanonicalKey(w.Result))
+			b.WriteString(exprCanonicalKeyWith(w.Result, normIdent))
 		}
 		b.WriteString("|else:")
-		b.WriteString(exprCanonicalKey(n.Else))
+		b.WriteString(exprCanonicalKeyWith(n.Else, normIdent))
 		b.WriteByte(')')
 		return b.String()
 	default:
