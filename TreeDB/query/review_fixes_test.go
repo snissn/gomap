@@ -2331,3 +2331,79 @@ func TestReviewFixesRound11_BSONCoveringMinMaxBytesBoundAndStageShadowing(t *tes
 		}
 	})
 }
+
+func TestReviewFixesRound12_BSONDateTimePredicatesAndTypedRangeNullish(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. BSON collection with x: DateTime(0) + BSONOrderedV2 index: x == 0 and COUNT(*) WHERE x == 0 must match.
+	t.Run("BSONDateTimeEqualityMatchesInt64", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+		col := createAndOpenCollection(t, mgr, &collections.CollectionMeta{
+			Name:    "bson_dt_eq",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+			Indexes: []collections.IndexDefinition{
+				{Name: "idx_x", Field: "x", ValueType: collections.IndexValueBSONOrderedV2},
+			},
+		})
+		d1, err := bson.Marshal(bson.D{{Key: "_id", Value: "dt0"}, {Key: "x", Value: bson.DateTime(0)}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := col.InsertBatch([][]byte{[]byte("dt0")}, [][]byte{d1}); err != nil {
+			t.Fatal(err)
+		}
+
+		res, err := execPlanHelper(ctx, col, query.QueryPlan{
+			Filter:      query.Eq(query.Field("x"), query.Lit(query.Int64Value(0))),
+			PostProject: []query.NamedExpr{{Name: "id", Expr: query.Field("_id")}},
+		}, query.QueryOptions{})
+		if err != nil {
+			t.Fatalf("BSON DateTime x==0 failed: %v", err)
+		}
+		if len(res.Rows) != 1 || string(res.Rows[0].ID) != "dt0" {
+			t.Fatalf("BSON DateTime x==0 got %+v, want [dt0]", res.Rows)
+		}
+
+		resCnt, err := execPlanHelper(ctx, col, query.QueryPlan{
+			Filter:  query.Eq(query.Field("x"), query.Lit(query.Int64Value(0))),
+			GroupBy: &query.GroupBySpec{Aggs: []query.AggSpec{{Name: "cnt", Op: query.AggCountStar}}},
+		}, query.QueryOptions{})
+		if err != nil {
+			t.Fatalf("BSON DateTime COUNT(*) WHERE x==0 failed: %v", err)
+		}
+		if len(resCnt.Rows) != 1 || resCnt.Rows[0].Values[0].Kind != query.KindInt64 || resCnt.Rows[0].Values[0].I64 != 1 {
+			t.Fatalf("BSON DateTime COUNT(*) got %+v, want 1", resCnt.Rows)
+		}
+	})
+
+	// 2. Legacy IndexValueInt64 with {x:null}, {}, {x:2}: Mongo x < 5 must return all 3 rows.
+	t.Run("MongoRangeOnTypedIndexRetainsNullish", func(t *testing.T) {
+		col, cleanup := openQueryTestCollection(t, collections.DocumentFormatJSON, []collections.IndexDefinition{
+			{Name: "idx_x_i64", Field: "x", ValueType: collections.IndexValueInt64},
+		})
+		defer cleanup()
+
+		if _, err := col.InsertBatch(
+			[][]byte{[]byte("n1"), []byte("m1"), []byte("v1")},
+			[][]byte{
+				[]byte(`{"_id":"n1","x":null}`),
+				[]byte(`{"_id":"m1"}`),
+				[]byte(`{"_id":"v1","x":2}`),
+			},
+		); err != nil {
+			t.Fatal(err)
+		}
+
+		res, err := execPlanHelper(ctx, col, query.QueryPlan{
+			Filter:      query.Bin(query.OpLt, query.Field("x"), query.Lit(query.Int64Value(5))),
+			PostProject: []query.NamedExpr{{Name: "id", Expr: query.Field("_id")}},
+		}, query.QueryOptions{NullSemantics: query.NullSemanticsMongo})
+		if err != nil {
+			t.Fatalf("Mongo x < 5 failed: %v", err)
+		}
+		if len(res.Rows) != 3 {
+			t.Fatalf("Mongo x < 5 got %d rows (%+v), want 3", len(res.Rows), res.Rows)
+		}
+	})
+}

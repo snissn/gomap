@@ -777,6 +777,26 @@ func exprNeedsFullDoc(e *Expr, params []Value) bool {
 	return false
 }
 
+func isBSONDocFormat(fmt collections.DocumentFormat) bool {
+	return strings.EqualFold(string(fmt), string(collections.DocumentFormatBSON))
+}
+
+// valueCompatibleForIndexEquality reports whether an equality/IN literal v can
+// be lowered onto an index of type vt on a collection with document format docFmt
+// without missing documents whose decoded query Value equals v.
+func valueCompatibleForIndexEquality(vt collections.IndexValueType, docFmt collections.DocumentFormat, v Value) bool {
+	if !valueCompatibleWithIndexType(vt, v) {
+		return false
+	}
+	// On DocumentFormatBSON, DateTime decodes to KindInt64 in query evaluation
+	// but is indexed under the BSON DateTime tag rather than Number, so numeric
+	// index equality/IN would miss matching DateTime documents.
+	if isBSONDocFormat(docFmt) && (v.Kind == KindInt64 || v.Kind == KindFloat64) {
+		return false
+	}
+	return true
+}
+
 func valueCompatibleWithIndexType(vt collections.IndexValueType, v Value) bool {
 	switch vt {
 	case collections.IndexValueBSONOrderedV2:
@@ -898,7 +918,7 @@ func (cp *CompiledPlan) extractIndexPredicates(meta collections.CollectionMeta) 
 			}
 
 			if eqVal != nil && lower.Unbounded && upper.Unbounded && len(inVals) == 0 {
-				if !valueCompatibleWithIndexType(idx.ValueType, *eqVal) {
+				if !valueCompatibleForIndexEquality(idx.ValueType, meta.Options.DocumentFormat, *eqVal) {
 					break
 				}
 				usedConstraints[field] = true
@@ -917,7 +937,7 @@ func (cp *CompiledPlan) extractIndexPredicates(meta collections.CollectionMeta) 
 			if len(inVals) > 0 && lower.Unbounded && upper.Unbounded && eqVal == nil {
 				allCompat := true
 				for _, v := range inVals {
-					if !valueCompatibleWithIndexType(idx.ValueType, v) {
+					if !valueCompatibleForIndexEquality(idx.ValueType, meta.Options.DocumentFormat, v) {
 						allCompat = false
 						break
 					}
@@ -939,6 +959,12 @@ func (cp *CompiledPlan) extractIndexPredicates(meta collections.CollectionMeta) 
 			}
 
 			if !lower.Unbounded || !upper.Unbounded {
+				// Legacy typed indexes omit null/missing and other-typed values that can
+				// satisfy cross-type or Mongo-nullish range comparisons; and on BSON
+				// collections DateTime sorts differently in BSONOrderedV2 vs query KindInt64.
+				if idx.ValueType != collections.IndexValueBSONOrderedV2 || isBSONDocFormat(meta.Options.DocumentFormat) {
+					break
+				}
 				if (lowerVal != nil && !valueCompatibleWithIndexType(idx.ValueType, *lowerVal)) ||
 					(upperVal != nil && !valueCompatibleWithIndexType(idx.ValueType, *upperVal)) {
 					break
@@ -1345,7 +1371,7 @@ func (cp *CompiledPlan) tryPlanCoveringIndex(meta collections.CollectionMeta) bo
 			lo := collections.IndexRangeBound{Unbounded: true}
 			hi := collections.IndexRangeBound{Unbounded: true}
 			for _, c := range cs {
-				if !valueCompatibleWithIndexType(idx.ValueType, c.val) {
+				if !valueCompatibleForIndexEquality(idx.ValueType, meta.Options.DocumentFormat, c.val) {
 					validFilter = false
 					break
 				}

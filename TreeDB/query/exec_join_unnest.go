@@ -365,7 +365,7 @@ func (cp *CompiledPlan) applyLookup(
 	foreignIdxName, foreignIdxVT := findSingleOrPrefixIndex(foreignCol.Meta(), spec.ForeignField)
 	if foreignIdxName != "" {
 		for _, k := range uniqueKeys {
-			if !valueCompatibleWithIndexType(foreignIdxVT, k) {
+			if !valueCompatibleForIndexEquality(foreignIdxVT, foreignFmt, k) {
 				foreignIdxName = ""
 				break
 			}
