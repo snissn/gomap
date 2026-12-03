@@ -567,6 +567,7 @@ type collectionRootOverlayCompactionResult struct {
 type StoredDocumentJSONMaterializer struct {
 	nativeRead          *NativeJSONRead
 	documentFormat      DocumentFormat
+	columnReconstructed bool
 	templateResolver    templateV1Resolver
 	closeFn             func() error
 	beginForegroundRead func() func()
@@ -617,6 +618,9 @@ func (m *StoredDocumentJSONMaterializer) StoredDocumentJSON(document []byte) ([]
 		}
 		return bson.MarshalExtJSON(raw, true, false)
 	case DocumentFormatTemplateV1:
+		if m.columnReconstructed && !hasTemplateV1Magic(document, templateV1StoredMagic) {
+			return bytes.Clone(document), nil
+		}
 		return templateV1StoredDocumentJSON(document, m.templateResolver)
 	default:
 		return nil, fmt.Errorf("collections: unsupported document format %q", m.documentFormat)
@@ -676,6 +680,9 @@ func (m *StoredDocumentJSONMaterializer) appendMaterializedJSON(dst, document []
 		}
 		return append(dst, ext...), nil
 	case DocumentFormatTemplateV1:
+		if m.columnReconstructed && !hasTemplateV1Magic(document, templateV1StoredMagic) {
+			return append(dst, document...), nil
+		}
 		return appendTemplateV1StoredDocumentJSON(dst, document, m.templateResolver)
 	default:
 		return nil, fmt.Errorf("collections: unsupported document format %q", m.documentFormat)
@@ -12370,10 +12377,10 @@ func (c *Collection) InsertBatchWithStats(ids, documents [][]byte) ([][]byte, Co
 	return c.insertBatchWithStats(ids, documents)
 }
 
-// InsertBatchWithStatsValidatedFloat32Projection inserts canonical JSON
-// documents while carrying one caller-validated float32 vector column into the
-// existing column-store write plan. The collection still owns duplicate,
-// command-WAL, schema, and publication validation.
+// InsertBatchWithStatsValidatedFloat32Projection inserts canonical JSON or
+// template-v1 documents while carrying one caller-validated float32 vector
+// column into the existing typed-storage write plan. The collection still owns
+// duplicate, command-WAL, schema, and publication validation.
 func (c *Collection) InsertBatchWithStatsValidatedFloat32Projection(ids, documents [][]byte, column string, metric VectorMetric, vectors [][]float32, retainedJSONOption ...[][]byte) ([][]byte, CollectionInsertStats, error) {
 	if len(retainedJSONOption) > 1 {
 		return nil, CollectionInsertStats{}, errors.New("collections: validated float32 projection accepts at most one retained JSON batch")
@@ -12877,13 +12884,76 @@ func shouldAttemptOptimisticInsertBatchPlanning(documents [][]byte, templateEnco
 		!commandWALActive
 }
 
-func prepareInsertBatchPlanRetainedPayload(meta CollectionMeta, plan *insertBatchPlan, inputIDs [][]byte, projection *trustedFloat32Projection) ([]commitlog.CollectionDocument, error) {
+func mergeInsertBatchPlanTemplateRecords(meta CollectionMeta, plannerOptions collectionOptions, plan *insertBatchPlan, newRecords []templateV1Record) error {
+	if len(newRecords) == 0 {
+		return nil
+	}
+	allRecords := make([]templateV1Record, 0, len(plan.templateRecords)+len(newRecords))
+	allRecords = append(allRecords, plan.templateRecords...)
+	allRecords = append(allRecords, newRecords...)
+	sortTemplateV1Records(allRecords)
+	var err error
+	allRecords, err = dedupeTemplateV1Records(allRecords)
+	if err != nil {
+		return err
+	}
+	plan.templateRecords = allRecords
+	templateRootName := collectionTemplateRootName(meta.Name)
+	tplPlanner := insertBatchPlanner{
+		collection:             meta.Name,
+		templateRoot:           templateRootName,
+		options:                plannerOptions,
+		cloneTemplateRunValues: true,
+	}
+	if direct := plan.directBufferedInsert; direct != nil {
+		before := directBufferedRootEntriesSize(direct.templateEntries)
+		entries, err := tplPlanner.directBufferedTemplateRootEntries(allRecords)
+		if err != nil {
+			return err
+		}
+		direct.templateRootName = templateRootName
+		direct.templateEntries = entries
+		direct.stagedBytes = subtractNonNegativeInt64(direct.stagedBytes, before)
+		direct.stagedBytes = saturatingAddNonNegativeInt64(direct.stagedBytes, directBufferedRootEntriesSize(entries))
+		foundRoot := false
+		for _, rn := range direct.rootNames {
+			if rn == templateRootName {
+				foundRoot = true
+				break
+			}
+		}
+		if !foundRoot {
+			direct.addRoot(templateRootName, plannerOptions.dataStoragePolicy)
+		}
+		return nil
+	}
+	tmpPlan := &insertBatchPlan{}
+	if err := tplPlanner.emitTemplateRun(tmpPlan, allRecords); err != nil {
+		return err
+	}
+	if len(tmpPlan.runs) != 1 {
+		return nil
+	}
+	for i := range plan.runs {
+		if plan.runs[i].name == templateRootName {
+			resetCollectionRunTable(plan.runs[i].table)
+			plan.runs[i] = tmpPlan.runs[0]
+			return nil
+		}
+	}
+	plan.runs = append(plan.runs, tmpPlan.runs[0])
+	return nil
+}
+
+func prepareInsertBatchPlanRetainedPayload(meta CollectionMeta, plannerOptions collectionOptions, plan *insertBatchPlan, inputIDs [][]byte, projection *trustedFloat32Projection, fallback templateV1Resolver) ([]commitlog.CollectionDocument, error) {
 	if !columnStoreNeedsRetainedPayloadTransform(meta) || plan == nil {
 		return nil, nil
 	}
 	cfg := meta.Options.ColumnStore
-	if cfg == nil || cfg.RetainedPayload != ColumnRetainedPayloadNonColumn || columnRetainedPayloadEffectiveEncoding(cfg) != ColumnRetainedPayloadEncodingJSON {
-		return nil, fmt.Errorf("collections: insert retained payload requires non-column JSON collection=%q", meta.Name)
+	effectiveEncoding := columnRetainedPayloadEffectiveEncoding(cfg)
+	if cfg == nil || cfg.RetainedPayload != ColumnRetainedPayloadNonColumn ||
+		(effectiveEncoding != ColumnRetainedPayloadEncodingJSON && effectiveEncoding != ColumnRetainedPayloadEncodingTemplateV1) {
+		return nil, fmt.Errorf("collections: insert retained payload requires non-column JSON or template-v1 collection=%q", meta.Name)
 	}
 	primaryRootName := collectionPrimaryRootName(meta.Name)
 	docs, err := collectionDocumentsFromInsertPlan(plan, primaryRootName)
@@ -12899,7 +12969,45 @@ func prepareInsertBatchPlanRetainedPayload(meta CollectionMeta, plan *insertBatc
 	}
 	start := time.Now()
 	var retainedDocuments [][]byte
-	if projection != nil && projection.retainedJSON != nil {
+	var walRetainedDocuments [][]byte
+	var newTemplateRecords []templateV1Record
+	if effectiveEncoding == ColumnRetainedPayloadEncodingTemplateV1 {
+		activeFallback := plan.templateResolver
+		if activeFallback == nil {
+			activeFallback = fallback
+		}
+		walRetainedDocuments = make([][]byte, len(owned))
+		if projection != nil && projection.retainedJSON != nil {
+			retainedByID, validateErr := validateTrustedFloat32ProjectionRetainedTemplateV1WithOwnership(inputIDs, projection, true)
+			if validateErr != nil {
+				return nil, validateErr
+			}
+			for row := range owned {
+				retained, ok := retainedByID[string(owned[row].ID)]
+				if !ok {
+					return nil, fmt.Errorf("collections: validated retained primary row %d id mismatch", row)
+				}
+				walRetainedDocuments[row] = retained
+			}
+		} else {
+			for row := range owned {
+				next, stripErr := templateV1StoredDocumentToRetainedInput(*cfg, owned[row].Document, activeFallback)
+				if stripErr != nil {
+					return nil, fmt.Errorf("collections: encode template-v1 retained payload: %w", stripErr)
+				}
+				walRetainedDocuments[row] = next
+			}
+		}
+		prepared, records, _, nextResolver, prepErr := prepareTemplateV1InsertDocuments(walRetainedDocuments, activeFallback, false, false)
+		if prepErr != nil {
+			return nil, fmt.Errorf("collections: prepare template-v1 retained payload: %w", prepErr)
+		}
+		retainedDocuments = prepared
+		newTemplateRecords = records
+		if nextResolver != nil {
+			plan.templateResolver = nextResolver
+		}
+	} else if projection != nil && projection.retainedJSON != nil {
 		retainedByID, validateErr := validateTrustedFloat32ProjectionRetainedJSON(inputIDs, projection)
 		if validateErr != nil {
 			return nil, validateErr
@@ -12913,17 +13021,28 @@ func prepareInsertBatchPlanRetainedPayload(meta CollectionMeta, plan *insertBatc
 			retainedDocuments[row] = retained
 		}
 	} else {
-		prepared, prepareErr := prepareColumnRetainedPayloadInsertBatchStorageDocumentsWithIDs(*cfg, ids, full, nil)
+		prepared, prepareErr := prepareColumnRetainedPayloadInsertBatchStorageDocumentsWithIDs(*cfg, ids, full, fallback)
 		if prepareErr != nil {
 			return nil, prepareErr
 		}
 		retainedDocuments = prepared.documents
+		newTemplateRecords = prepared.templateRecords
 	}
 	plan.stats.RetainedPayloadPrepare += time.Since(start)
 	plan.stats.RetainedPayloadRows += len(retainedDocuments)
-	if projection != nil && projection.retainedJSON == nil {
-		projection.preparedRetainedDocuments = owned
-		projection.preparedRetainedJSON = retainedDocuments
+	if projection != nil {
+		if walRetainedDocuments != nil {
+			projection.preparedRetainedDocuments = owned
+			projection.preparedRetainedJSON = walRetainedDocuments
+		} else if projection.retainedJSON == nil {
+			projection.preparedRetainedDocuments = owned
+			projection.preparedRetainedJSON = retainedDocuments
+		}
+	}
+	if len(newTemplateRecords) > 0 {
+		if err := mergeInsertBatchPlanTemplateRecords(meta, plannerOptions, plan, newTemplateRecords); err != nil {
+			return nil, err
+		}
 	}
 
 	if direct := plan.directBufferedInsert; direct != nil && direct.primaryRootName == primaryRootName {
@@ -13502,8 +13621,13 @@ func (c *Collection) insertBatchOnceWithLockState(
 	var fullRetainedPayloadDocuments []commitlog.CollectionDocument
 	if cfg := meta.Options.ColumnStore; cfg != nil &&
 		cfg.RetainedPayload == ColumnRetainedPayloadNonColumn &&
-		columnRetainedPayloadEffectiveEncoding(cfg) == ColumnRetainedPayloadEncodingJSON {
-		fullRetainedPayloadDocuments, err = prepareInsertBatchPlanRetainedPayload(meta, plan, ids, execOpts.trustedFloat32Projection)
+		(columnRetainedPayloadEffectiveEncoding(cfg) == ColumnRetainedPayloadEncodingJSON ||
+			columnRetainedPayloadEffectiveEncoding(cfg) == ColumnRetainedPayloadEncodingTemplateV1) {
+		retainedFallback := plannerOptions.templateResolver
+		if retainedFallback == nil {
+			retainedFallback = columnRetainedPayloadTemplateResolver(snap, catalog)
+		}
+		fullRetainedPayloadDocuments, err = prepareInsertBatchPlanRetainedPayload(meta, plannerOptions, plan, ids, execOpts.trustedFloat32Projection, retainedFallback)
 		if err != nil {
 			closePlanningSnapshot()
 			resetCollectionRunTables(plan.runs)
@@ -13527,7 +13651,7 @@ func (c *Collection) insertBatchOnceWithLockState(
 		var fullDocumentOverlay *bufferedPrimaryOverlay
 		if commandWALBufferedMode {
 			docs := fullRetainedPayloadDocuments
-			if normalizedDocumentFormat(plannerOptions.documentFormat) == DocumentFormatTemplateV1 {
+			if normalizedDocumentFormat(plannerOptions.documentFormat) == DocumentFormatTemplateV1 && (docs == nil || execOpts.trustedFloat32Projection == nil) {
 				docs, err = collectionDocumentsFromBatchInput(ids, documents)
 			} else if docs == nil {
 				docs, err = collectionDocumentsFromInsertPlan(plan, collectionPrimaryRootName(meta.Name))
@@ -13696,7 +13820,7 @@ func (c *Collection) insertBatchOnceWithLockState(
 			docsBuf = docsLease.docs
 		}
 		docs := fullRetainedPayloadDocuments
-		if normalizedDocumentFormat(plannerOptions.documentFormat) == DocumentFormatTemplateV1 {
+		if normalizedDocumentFormat(plannerOptions.documentFormat) == DocumentFormatTemplateV1 && (docs == nil || execOpts.trustedFloat32Projection == nil) {
 			docs, err = collectionDocumentsFromBatchInputInto(docsBuf, ids, documents)
 			if err != nil {
 				closePlanningSnapshot()
@@ -18512,6 +18636,7 @@ func (c *Collection) updateDocumentOnceApply(documentID []byte, update func(curr
 			semanticReclaimValue = bytes.Clone(currentValue)
 		}
 	}
+	rawPrimaryValue := currentValue
 	if columnStoreCanReconstructDocument(c.currentMeta()) {
 		currentValue, err = c.reconstructColumnDocumentAtSnapshot(snap, catalog, documentID, currentValue)
 		if err != nil {
@@ -18537,7 +18662,11 @@ func (c *Collection) updateDocumentOnceApply(documentID []byte, update func(curr
 	indexStateChanged := false
 	if len(runtimes) > 0 {
 		phaseStart = updateBatchStatsNow(detailedStats)
-		oldState, err = loadDeleteIndexState(snap, catalog, documentID, currentValue, runtimes, plannerOptions)
+		indexStateSource := currentValue
+		if normalizedDocumentFormat(plannerOptions.documentFormat) == DocumentFormatTemplateV1 && columnStoreCanReconstructDocument(c.currentMeta()) {
+			indexStateSource = rawPrimaryValue
+		}
+		oldState, err = loadDeleteIndexState(snap, catalog, documentID, indexStateSource, runtimes, plannerOptions)
 		stats.IndexStateExtraction += updateBatchStatsSince(detailedStats, phaseStart)
 		if err != nil {
 			_ = snap.Close()
@@ -18597,7 +18726,11 @@ func (c *Collection) updateDocumentOnceApply(documentID []byte, update func(curr
 	var retainedPrimaryDocument []byte
 	var retainedSemanticStreamBlocks memtable.Table
 	if meta := c.currentMeta(); columnStoreNeedsRetainedPayloadTransform(meta) {
-		prepared, err := prepareColumnRetainedPayloadInsertBatchStorageDocuments(*meta.Options.ColumnStore, [][]byte{document}, columnRetainedPayloadTemplateResolver(snap, catalog))
+		retainedFallback := plannerOptions.templateResolver
+		if retainedFallback == nil {
+			retainedFallback = columnRetainedPayloadTemplateResolver(snap, catalog)
+		}
+		prepared, err := prepareColumnRetainedPayloadInsertBatchStorageDocuments(*meta.Options.ColumnStore, [][]byte{document}, retainedFallback)
 		if err != nil {
 			_ = snap.Close()
 			return false, false, err
@@ -20732,6 +20865,7 @@ func (c *Collection) buildUpdateBatchPlan(items []updateBatchItem, mode updateBa
 				prepared.oldPrimaryValue = appendUpdateBatchPlanScratchDocument(scratch, current.value)
 			}
 		}
+		rawPrimaryValue := current.value
 		if columnStoreCanReconstructDocument(meta) && item.typedProjection == nil {
 			current.value, err = c.reconstructColumnDocumentAtSnapshot(snap, catalog, item.DocumentID, current.value)
 			if err != nil {
@@ -20769,17 +20903,21 @@ func (c *Collection) buildUpdateBatchPlan(items []updateBatchItem, mode updateBa
 			}
 			if !prepared.knownAffectedIndexes || prepared.affectedIndexRuntimeMask != 0 {
 				phaseStart = updateBatchStatsNow(detailedStats)
+				indexStateSource := current.value
+				if normalizedDocumentFormat(plannerOptions.documentFormat) == DocumentFormatTemplateV1 && columnStoreCanReconstructDocument(meta) && item.typedProjection == nil {
+					indexStateSource = rawPrimaryValue
+				}
 				if prepared.knownAffectedIndexes {
-					prepared.oldState, err = orderedIndexStateForKnownValidDocumentRuntimeMask(current.value, runtimes, prepared.affectedIndexRuntimeMask, plannerOptions, stateArena)
+					prepared.oldState, err = orderedIndexStateForKnownValidDocumentRuntimeMask(indexStateSource, runtimes, prepared.affectedIndexRuntimeMask, plannerOptions, stateArena)
 				} else if columnStoreTypedScalarIndexesSupported(meta) {
 					var persisted documentIndexState
-					persisted, err = loadDeleteIndexState(snap, catalog, item.DocumentID, current.value, runtimes, plannerOptions)
+					persisted, err = loadDeleteIndexState(snap, catalog, item.DocumentID, indexStateSource, runtimes, plannerOptions)
 					prepared.oldState = stateArena.appendState(len(runtimes))
 					for runtimeIndex, runtime := range runtimes {
 						prepared.oldState[runtimeIndex] = persisted[runtime.def.name]
 					}
 				} else {
-					prepared.oldState, err = orderedIndexStateForDocumentWithArena(current.value, runtimes, plannerOptions, stateArena)
+					prepared.oldState, err = orderedIndexStateForDocumentWithArena(indexStateSource, runtimes, plannerOptions, stateArena)
 				}
 				phaseDuration := updateBatchStatsSince(detailedStats, phaseStart)
 				stats.IndexStateExtraction += phaseDuration
@@ -20903,7 +21041,11 @@ func (c *Collection) buildUpdateBatchPlan(items []updateBatchItem, mode updateBa
 	if plannerOptions.typedProjection != nil {
 		retainedPrimaryDocuments = changedDocuments
 	} else if columnStoreNeedsRetainedPayloadTransform(meta) {
-		prepared, err := prepareColumnRetainedPayloadInsertBatchStorageDocuments(*meta.Options.ColumnStore, changedDocuments, columnRetainedPayloadTemplateResolver(snap, catalog))
+		retainedFallback := plannerOptions.templateResolver
+		if retainedFallback == nil {
+			retainedFallback = columnRetainedPayloadTemplateResolver(snap, catalog)
+		}
+		prepared, err := prepareColumnRetainedPayloadInsertBatchStorageDocuments(*meta.Options.ColumnStore, preparedDocuments, retainedFallback)
 		if err != nil {
 			_ = snap.Close()
 			return nil, err
@@ -24034,6 +24176,7 @@ func (c *Collection) NewStoredDocumentJSONMaterializer() (*StoredDocumentJSONMat
 		closeOnErr = false
 		return &StoredDocumentJSONMaterializer{
 			documentFormat:      documentFormat,
+			columnReconstructed: columnStoreCanReconstructDocument(catalog.meta),
 			templateResolver:    plannerOptions.templateResolver,
 			beginForegroundRead: c.db.BeginForegroundRead,
 			closeFn: func() error {

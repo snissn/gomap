@@ -12,13 +12,73 @@ import (
 )
 
 type compiledIndexStateLeaf struct {
-	indexName string
-	lower     []byte
-	lowerSet  bool
-	lowerInc  bool
-	upper     []byte
-	upperSet  bool
-	upperInc  bool
+	indexName  string
+	runtimeIdx int
+	lower      []byte
+	lowerSet   bool
+	lowerInc   bool
+	upper      []byte
+	upperSet   bool
+	upperInc   bool
+}
+
+type compiledHybridIndexStateFilter struct {
+	leaves      []compiledIndexStateLeaf
+	docFormat   DocumentFormat
+	allowArrays bool
+	runtimes    []indexRuntime
+}
+
+type nativeHybridTemplateResolver struct {
+	read  *NativeJSONRead
+	admit func(uint64) error
+}
+
+func (r *nativeHybridTemplateResolver) lookupTemplateV1(id uint64) (*templateV1Template, error) {
+	if r == nil || r.read == nil {
+		return nil, errTemplateV1MissingResolver
+	}
+	if r.admit == nil {
+		return r.read.lookupTemplateV1(id)
+	}
+	r.read.mu.Lock()
+	defer r.read.mu.Unlock()
+	if r.read.capture == nil || r.read.closing || r.read.failure != nil {
+		return nil, backenddb.ErrClosed
+	}
+	return r.read.cachedTemplateV1Locked(id, r.admit)
+}
+
+func (r *nativeHybridTemplateResolver) lookupTemplateV1ByHash(hash [32]byte) (*templateV1Template, error) {
+	if r == nil || r.read == nil {
+		return nil, errTemplateV1MissingResolver
+	}
+	r.read.mu.Lock()
+	defer r.read.mu.Unlock()
+	if r.read.capture == nil || r.read.closing || r.read.failure != nil {
+		return nil, backenddb.ErrClosed
+	}
+	admit := r.admit
+	if admit == nil {
+		admit = func(uint64) error { return nil }
+	}
+	return r.read.templateResolver(admit).lookupTemplateV1ByHash(hash)
+}
+
+func (r *nativeHybridTemplateResolver) nextTemplateV1ID() (uint64, error) {
+	if r == nil || r.read == nil {
+		return 0, errTemplateV1MissingResolver
+	}
+	r.read.mu.Lock()
+	defer r.read.mu.Unlock()
+	if r.read.capture == nil || r.read.closing || r.read.failure != nil {
+		return 0, backenddb.ErrClosed
+	}
+	admit := r.admit
+	if admit == nil {
+		admit = func(uint64) error { return nil }
+	}
+	return r.read.templateResolver(admit).nextTemplateV1ID()
 }
 
 func admitCompiledIndexStateBound(admit func(uint64) error, idx IndexDefinition, val any) error {
@@ -32,9 +92,11 @@ func admitCompiledIndexStateBound(admit func(uint64) error, idx IndexDefinition,
 	return admit(charge)
 }
 
-func compileHybridIndexStateFilter(meta CollectionMeta, filter HybridScalarFilter, admit func(uint64) error) ([]compiledIndexStateLeaf, error) {
-	if !persistIndexStateForDocumentFormat(meta.Options.DocumentFormat) {
-		return nil, fmt.Errorf("%w: index_state_postfilter requires a collection format that persists scalar index state", ErrHybridSearchUnsupported)
+func compileHybridIndexStateFilter(meta CollectionMeta, filter HybridScalarFilter, admit func(uint64) error) (compiledHybridIndexStateFilter, error) {
+	docFormat := normalizedDocumentFormat(meta.Options.DocumentFormat)
+	directTemplateV1 := !persistIndexStateForDocumentFormat(docFormat) && docFormat == DocumentFormatTemplateV1
+	if !persistIndexStateForDocumentFormat(docFormat) && !directTemplateV1 {
+		return compiledHybridIndexStateFilter{}, fmt.Errorf("%w: index_state_postfilter requires a collection format that persists scalar index state", ErrHybridSearchUnsupported)
 	}
 	rawLeaves := filter.And
 	if len(rawLeaves) == 0 {
@@ -43,31 +105,66 @@ func compileHybridIndexStateFilter(meta CollectionMeta, filter HybridScalarFilte
 	if admit != nil && len(rawLeaves) > 0 {
 		elemSize := uint64(unsafe.Sizeof(compiledIndexStateLeaf{}))
 		if uint64(len(rawLeaves)) > ^uint64(0)/elemSize {
-			return nil, memtable.ErrCOWCapacity
+			return compiledHybridIndexStateFilter{}, memtable.ErrCOWCapacity
 		}
 		if err := admit(memtable.COWAllocationCharge(uint64(len(rawLeaves)) * elemSize)); err != nil {
-			return nil, err
+			return compiledHybridIndexStateFilter{}, err
 		}
 	}
 	compiled := make([]compiledIndexStateLeaf, 0, len(rawLeaves))
+	var runtimes []indexRuntime
+	var runtimeByIndex map[string]int
+	if directTemplateV1 {
+		if admit != nil && len(rawLeaves) > 0 {
+			elemSize := uint64(unsafe.Sizeof(indexRuntime{}))
+			if uint64(len(rawLeaves)) > ^uint64(0)/elemSize {
+				return compiledHybridIndexStateFilter{}, memtable.ErrCOWCapacity
+			}
+			if err := admit(memtable.COWAllocationCharge(uint64(len(rawLeaves)) * elemSize)); err != nil {
+				return compiledHybridIndexStateFilter{}, err
+			}
+		}
+		runtimes = make([]indexRuntime, 0, len(rawLeaves))
+		runtimeByIndex = make(map[string]int, len(rawLeaves))
+	}
 	for _, leaf := range rawLeaves {
 		idx, ok := findIndex(meta.Indexes, leaf.IndexName)
 		if !ok {
-			return nil, fmt.Errorf("%w: hybrid scalar filter index %q is unavailable", ErrHybridSearchIndexUnavailable, leaf.IndexName)
+			return compiledHybridIndexStateFilter{}, fmt.Errorf("%w: hybrid scalar filter index %q is unavailable", ErrHybridSearchIndexUnavailable, leaf.IndexName)
 		}
 		if orderedBSONIndexRequiresCompoundRangeAPI(idx) {
-			return nil, fmt.Errorf("%w: hybrid scalar filter index %q requires compound range lookup", ErrHybridSearchUnsupported, leaf.IndexName)
+			return compiledHybridIndexStateFilter{}, fmt.Errorf("%w: hybrid scalar filter index %q requires compound range lookup", ErrHybridSearchUnsupported, leaf.IndexName)
+		}
+		if directTemplateV1 && meta.Options.ColumnStore != nil && meta.Options.ColumnStore.Enabled && meta.Options.ColumnStore.RetainedPayload == ColumnRetainedPayloadNonColumn {
+			for _, col := range meta.Options.ColumnStore.Columns {
+				if projectionColumnOverlapsScalarIndex(col.Path, idx) {
+					return compiledHybridIndexStateFilter{}, fmt.Errorf("%w: hybrid scalar filter index %q overlaps non-column field %q", ErrHybridSearchUnsupported, leaf.IndexName, col.Path)
+				}
+			}
 		}
 		var cLeaf compiledIndexStateLeaf
 		cLeaf.indexName = idx.Name
+		if directTemplateV1 {
+			rtIdx, exists := runtimeByIndex[idx.Name]
+			if !exists {
+				rt, err := singleIndexRuntime(idx)
+				if err != nil {
+					return compiledHybridIndexStateFilter{}, fmt.Errorf("%w: hybrid scalar filter index %q compile: %v", ErrHybridSearchUnsupported, leaf.IndexName, err)
+				}
+				rtIdx = len(runtimes)
+				runtimes = append(runtimes, rt)
+				runtimeByIndex[idx.Name] = rtIdx
+			}
+			cLeaf.runtimeIdx = rtIdx
+		}
 		if leaf.Range != nil {
 			if !leaf.Range.Lower.Unbounded {
 				if err := admitCompiledIndexStateBound(admit, idx, leaf.Range.Lower.Value); err != nil {
-					return nil, err
+					return compiledHybridIndexStateFilter{}, err
 				}
 				enc, err := encodeIndexScalar(idx.ValueType, leaf.Range.Lower.Value)
 				if err != nil {
-					return nil, fmt.Errorf("%w: hybrid scalar filter index %q lower bound: %v", ErrHybridSearchUnsupported, leaf.IndexName, err)
+					return compiledHybridIndexStateFilter{}, fmt.Errorf("%w: hybrid scalar filter index %q lower bound: %v", ErrHybridSearchUnsupported, leaf.IndexName, err)
 				}
 				cLeaf.lower = enc
 				cLeaf.lowerSet = true
@@ -75,11 +172,11 @@ func compileHybridIndexStateFilter(meta CollectionMeta, filter HybridScalarFilte
 			}
 			if !leaf.Range.Upper.Unbounded {
 				if err := admitCompiledIndexStateBound(admit, idx, leaf.Range.Upper.Value); err != nil {
-					return nil, err
+					return compiledHybridIndexStateFilter{}, err
 				}
 				enc, err := encodeIndexScalar(idx.ValueType, leaf.Range.Upper.Value)
 				if err != nil {
-					return nil, fmt.Errorf("%w: hybrid scalar filter index %q upper bound: %v", ErrHybridSearchUnsupported, leaf.IndexName, err)
+					return compiledHybridIndexStateFilter{}, fmt.Errorf("%w: hybrid scalar filter index %q upper bound: %v", ErrHybridSearchUnsupported, leaf.IndexName, err)
 				}
 				cLeaf.upper = enc
 				cLeaf.upperSet = true
@@ -87,11 +184,11 @@ func compileHybridIndexStateFilter(meta CollectionMeta, filter HybridScalarFilte
 			}
 		} else {
 			if err := admitCompiledIndexStateBound(admit, idx, leaf.Value); err != nil {
-				return nil, err
+				return compiledHybridIndexStateFilter{}, err
 			}
 			enc, err := encodeIndexScalar(idx.ValueType, leaf.Value)
 			if err != nil {
-				return nil, fmt.Errorf("%w: hybrid scalar filter index %q value: %v", ErrHybridSearchUnsupported, leaf.IndexName, err)
+				return compiledHybridIndexStateFilter{}, fmt.Errorf("%w: hybrid scalar filter index %q value: %v", ErrHybridSearchUnsupported, leaf.IndexName, err)
 			}
 			cLeaf.lower = enc
 			cLeaf.lowerSet = true
@@ -102,7 +199,12 @@ func compileHybridIndexStateFilter(meta CollectionMeta, filter HybridScalarFilte
 		}
 		compiled = append(compiled, cLeaf)
 	}
-	return compiled, nil
+	return compiledHybridIndexStateFilter{
+		leaves:      compiled,
+		docFormat:   docFormat,
+		allowArrays: meta.Options.AllowArrayValuesInIndex,
+		runtimes:    runtimes,
+	}, nil
 }
 
 func matchCompiledIndexStateLeafValue(val []byte, leaf *compiledIndexStateLeaf) bool {
@@ -214,9 +316,30 @@ func matchEncodedDocumentIndexState(raw []byte, leaves []compiledIndexStateLeaf)
 	return true, nil
 }
 
-func (c *Collection) compileHybridIndexStateFilterForPlan(plan hybridSearchExecutionPlan) ([]compiledIndexStateLeaf, error) {
+func matchOrderedDocumentIndexState(state orderedDocumentIndexState, leaves []compiledIndexStateLeaf) bool {
+	for li := range leaves {
+		leaf := &leaves[li]
+		vals := state[leaf.runtimeIdx]
+		if len(vals) == 0 {
+			return false
+		}
+		leafMatched := false
+		for _, val := range vals {
+			if matchCompiledIndexStateLeafValue(val, leaf) {
+				leafMatched = true
+				break
+			}
+		}
+		if !leafMatched {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *Collection) compileHybridIndexStateFilterForPlan(plan hybridSearchExecutionPlan) (compiledHybridIndexStateFilter, error) {
 	if plan.scalarFilter == nil {
-		return nil, nil
+		return compiledHybridIndexStateFilter{}, nil
 	}
 	if plan.readView != nil && plan.readView.nativeRead != nil {
 		var admit func(uint64) error
@@ -227,28 +350,28 @@ func (c *Collection) compileHybridIndexStateFilterForPlan(plan hybridSearchExecu
 	}
 	snap := c.db.AcquireSnapshot()
 	if snap == nil {
-		return nil, fmt.Errorf("%w: snapshot unavailable", ErrHybridSearchIndexUnavailable)
+		return compiledHybridIndexStateFilter{}, fmt.Errorf("%w: snapshot unavailable", ErrHybridSearchIndexUnavailable)
 	}
 	defer func() { _ = snap.Close() }()
 	catalog, err := c.catalogForSnapshot(snap)
 	if err != nil {
-		return nil, fmt.Errorf("%w: catalog load failed: %v", ErrHybridSearchIndexUnavailable, err)
+		return compiledHybridIndexStateFilter{}, fmt.Errorf("%w: catalog load failed: %v", ErrHybridSearchIndexUnavailable, err)
 	}
 	if catalog == nil {
-		return nil, fmt.Errorf("%w: collection not found", ErrHybridSearchIndexUnavailable)
+		return compiledHybridIndexStateFilter{}, fmt.Errorf("%w: collection not found", ErrHybridSearchIndexUnavailable)
 	}
 	return compileHybridIndexStateFilter(catalog.meta, *plan.scalarFilter, nil)
 }
 
 func (c *Collection) filterHybridResultsByIndexState(
 	plan hybridSearchExecutionPlan,
-	compiled []compiledIndexStateLeaf,
+	compiled compiledHybridIndexStateFilter,
 	results []HybridSearchResult,
 	limit int,
 	baseState hybridSearchStateToken,
 	stats *HybridSearchStats,
 ) ([]HybridSearchResult, error) {
-	if len(compiled) == 0 || len(results) == 0 || limit <= 0 {
+	if len(compiled.leaves) == 0 || len(results) == 0 || limit <= 0 {
 		if stats != nil {
 			stats.CandidatesAfterFilter = uint64(len(results))
 		}
@@ -291,9 +414,92 @@ func (c *Collection) filterHybridResultsByIndexState(
 		}
 	}
 
-	stateRootName := collectionIndexStateRootName(catalog.meta.Name)
 	filtered := make([]HybridSearchResult, 0, capFiltered)
 	var scratch []byte
+	if compiled.docFormat == DocumentFormatTemplateV1 && !persistIndexStateForDocumentFormat(compiled.docFormat) {
+		primaryRootName := collectionPrimaryRootName(catalog.meta.Name)
+		opts := collectionOptions{
+			documentFormat:          DocumentFormatTemplateV1,
+			allowArrayValuesInIndex: compiled.allowArrays,
+		}
+		if catalog.nativeText != nil {
+			opts.templateResolver = &nativeHybridTemplateResolver{
+				read:  plan.readView.nativeRead,
+				admit: admit,
+			}
+		} else {
+			opts = collectionOptionsWithTemplateV1Resolver(opts, snap, catalog)
+		}
+		encoder := indexEncodeArena{
+			buf:       make([]byte, 0, estimateDocumentIndexEncodeArenaBytes(len(compiled.runtimes))),
+			states:    make([][][]byte, 0, len(compiled.runtimes)),
+			valueRefs: make([][]byte, 0, len(compiled.runtimes)),
+		}
+		for _, r := range results {
+			if len(filtered) >= limit {
+				break
+			}
+			if stats != nil {
+				stats.ScalarPostfilterChecks++
+			}
+			var raw []byte
+			var found bool
+			var err error
+			if catalog.nativeText != nil {
+				raw, found, err = catalog.nativeText.get(primaryRootName, r.ID, scratch[:0])
+				if err != nil {
+					if errors.Is(err, memtable.ErrCOWCapacity) {
+						return nil, err
+					}
+					return nil, fmt.Errorf("%w: template-v1 postfilter lookup failed: %w", ErrHybridSearchIndexUnavailable, err)
+				}
+				scratch = raw
+			} else {
+				raw, found, err = collectionGetAppendAtCatalogRoot(snap, catalog, primaryRootName, r.ID, scratch[:0])
+				if err != nil {
+					return nil, fmt.Errorf("%w: template-v1 postfilter lookup failed: %v", ErrHybridSearchIndexUnavailable, err)
+				}
+				scratch = raw
+			}
+			matched := false
+			if found && len(raw) > 0 {
+				clear(encoder.states)
+				clear(encoder.valueRefs)
+				encoder.buf = encoder.buf[:0]
+				encoder.scratch = encoder.scratch[:0]
+				encoder.states = encoder.states[:0]
+				encoder.valueRefs = encoder.valueRefs[:0]
+				state, mErr := templateV1OrderedIndexStateForDocumentWithArena(raw, compiled.runtimes, opts, &encoder)
+				if mErr != nil {
+					if errors.Is(mErr, memtable.ErrCOWCapacity) {
+						return nil, mErr
+					}
+					return nil, fmt.Errorf("%w: template-v1 postfilter evaluate failed: %v", ErrHybridSearchIndexUnavailable, mErr)
+				}
+				matched = matchOrderedDocumentIndexState(state, compiled.leaves)
+			}
+			if !matched {
+				if stats != nil {
+					stats.ScalarFilterRejected++
+				}
+				continue
+			}
+			if stats != nil {
+				stats.ScalarFilterMatched++
+			}
+			r.Rank = len(filtered) + 1
+			filtered = append(filtered, r)
+		}
+		if stats != nil {
+			stats.CandidatesAfterFilter = uint64(len(filtered))
+			if len(filtered) < len(results) && len(filtered) == limit {
+				stats.Truncated++
+			}
+		}
+		return filtered, nil
+	}
+
+	stateRootName := collectionIndexStateRootName(catalog.meta.Name)
 	for _, r := range results {
 		if len(filtered) >= limit {
 			break
@@ -310,7 +516,7 @@ func (c *Collection) filterHybridResultsByIndexState(
 					return nil
 				}
 				var mErr error
-				matched, mErr = matchEncodedDocumentIndexState(raw, compiled)
+				matched, mErr = matchEncodedDocumentIndexState(raw, compiled.leaves)
 				if mErr != nil {
 					matchErr = mErr
 					return mErr
@@ -336,7 +542,7 @@ func (c *Collection) filterHybridResultsByIndexState(
 			}
 			scratch = raw
 			if found && len(raw) > 0 {
-				matched, err = matchEncodedDocumentIndexState(raw, compiled)
+				matched, err = matchEncodedDocumentIndexState(raw, compiled.leaves)
 				if err != nil {
 					return nil, fmt.Errorf("%w: decode index-state failed: %v", ErrHybridSearchIndexUnavailable, err)
 				}

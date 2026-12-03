@@ -183,7 +183,7 @@ func (c *Collection) searchHybridWithCandidateBudgetPolicy(opts HybridSearchOpti
 
 	var allowSet hybridScalarIDs
 	var scalarStats HybridSearchStats
-	var compiledIndexState []compiledIndexStateLeaf
+	var compiledIndexState compiledHybridIndexStateFilter
 	if plan.scalarFilterStrategy == HybridScalarFilterStrategyIndexStatePostfilter {
 		compiledIndexState, err = c.compileHybridIndexStateFilterForPlan(plan)
 		if err != nil {

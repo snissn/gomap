@@ -1328,6 +1328,18 @@ func vectorFromStoredDocument(materializer *StoredDocumentJSONMaterializer, docu
 	if materializer == nil {
 		return nil, false, errors.New("collections: nil stored document materializer")
 	}
+	if materializer.DocumentFormat() == DocumentFormatTemplateV1 &&
+		materializer.nativeRead == nil &&
+		materializer.templateResolver != nil &&
+		hasTemplateV1Magic(document, templateV1StoredMagic) {
+		endForegroundRead := noCollectionForegroundReadEnd
+		if materializer.beginForegroundRead != nil {
+			endForegroundRead = materializer.beginForegroundRead()
+		}
+		defer endForegroundRead()
+		workstats.IndexedJSON.VectorRows.Add(1)
+		return vectorFromTemplateV1Field(document, fieldPath, materializer.templateResolver)
+	}
 	if materializer.DocumentFormat() != DocumentFormatJSON {
 		workstats.IndexedJSON.MaterializationRows.Add(1)
 	}

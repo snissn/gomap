@@ -495,8 +495,8 @@ func (c *Collection) rebuildVectorIndexWithCommandWALIntentAndOwnerOnce(name str
 		status, statusErr := c.columnGraphVectorIndexStatus(def.Name)
 		return c.finishRebuildVectorIndexNoopStatus(name, status, statusErr, replay, preparePublication)
 	}
-	if normalizedDocumentFormat(baseMeta.Options.DocumentFormat) != DocumentFormatJSON {
-		return VectorIndexStatus{}, fmt.Errorf("collections: column_graph rebuild for %q requires JSON documents, got %q", name, baseMeta.Options.DocumentFormat)
+	if docFormat := normalizedDocumentFormat(baseMeta.Options.DocumentFormat); docFormat != DocumentFormatJSON && docFormat != DocumentFormatTemplateV1 {
+		return VectorIndexStatus{}, fmt.Errorf("collections: column_graph rebuild for %q requires JSON or template-v1 documents, got %q", name, baseMeta.Options.DocumentFormat)
 	}
 	capture, err := typedGraphBaseCaptureAdmission(baseMeta)
 	if err != nil {
@@ -1608,12 +1608,31 @@ func (c *Collection) columnVectorGraphRowsFromCatalogSnapshot(snap *backenddb.Sn
 	}
 	defer func() { _ = it.Close() }()
 
+	var templateResolver templateV1Resolver
+	isTemplateV1Raw := normalizedDocumentFormat(catalog.meta.Options.DocumentFormat) == DocumentFormatTemplateV1 && !columnStoreCanReconstructDocument(catalog.meta)
+	if isTemplateV1Raw {
+		templateResolver = &templateV1SnapshotResolver{
+			snap:   snap,
+			rootID: catalog.rootID(collectionTemplateRootName(catalog.meta.Name)),
+			byID:   make(map[uint64]*templateV1Template),
+			byHash: make(map[[32]byte]*templateV1Template),
+		}
+	}
 	rows := make([]columnVectorGraphAssetRow, 0)
 	visit := func(record DocumentRecord) (bool, error) {
-		declared, err := extractColumnDeclaredRowsFromJSONDocuments(*vectorCfg, []columnWriteDocument{{
-			ID:       record.ID,
-			Document: record.Document,
-		}})
+		var declared []columnDeclaredRow
+		var err error
+		if isTemplateV1Raw {
+			declared, err = extractColumnDeclaredRowsFromTemplateV1Documents(*vectorCfg, []columnWriteDocument{{
+				ID:       record.ID,
+				Document: record.Document,
+			}}, templateResolver)
+		} else {
+			declared, err = extractColumnDeclaredRowsFromJSONDocuments(*vectorCfg, []columnWriteDocument{{
+				ID:       record.ID,
+				Document: record.Document,
+			}})
+		}
 		if err != nil {
 			return false, err
 		}

@@ -918,13 +918,53 @@ func (c *Collection) invalidateOnlineVectorStates() {
 }
 
 func extractOnlineDeltaVector(format DocumentFormat, document []byte, fieldPath []string) ([]float32, bool, error) {
+	return extractOnlineDeltaVectorWithResolver(format, document, fieldPath, nil)
+}
+
+func extractOnlineDeltaVectorWithResolver(format DocumentFormat, document []byte, fieldPath []string, resolver templateV1Resolver) ([]float32, bool, error) {
 	if len(document) == 0 {
 		return nil, false, nil
 	}
-	if format == DocumentFormatBSON {
+	switch format {
+	case DocumentFormatBSON:
 		return vectorFromBSONField(document, fieldPath)
+	case DocumentFormatTemplateV1:
+		return vectorFromTemplateV1Field(document, fieldPath, resolver)
+	default:
+		return vectorFromJSONField(document, fieldPath)
 	}
-	return vectorFromJSONField(document, fieldPath)
+}
+
+func (c *Collection) acquireOnlineDeltaTemplateResolver(format DocumentFormat, docs [][]byte) (templateV1Resolver, func()) {
+	if format != DocumentFormatTemplateV1 || c == nil || c.db == nil {
+		return nil, func() {}
+	}
+	needsResolver := false
+	for _, doc := range docs {
+		if hasTemplateV1Magic(doc, templateV1StoredMagic) || hasTemplateV1Magic(doc, templateV1InsertDocumentMagic) {
+			needsResolver = true
+			break
+		}
+	}
+	if !needsResolver {
+		return nil, func() {}
+	}
+	snap := c.db.AcquireSnapshot()
+	if snap == nil {
+		return nil, func() {}
+	}
+	catalog, err := loadCollectionCatalog(snap, c.currentMeta().Name)
+	if err != nil || catalog == nil {
+		_ = snap.Close()
+		return nil, func() {}
+	}
+	resolver := &templateV1SnapshotResolver{
+		snap:   snap,
+		rootID: catalog.rootID(collectionTemplateRootName(catalog.meta.Name)),
+		byID:   make(map[uint64]*templateV1Template),
+		byHash: make(map[[32]byte]*templateV1Template),
+	}
+	return resolver, func() { _ = snap.Close() }
 }
 
 func (c *Collection) recordOnlineVectorUpsert(docID, document []byte) {
@@ -939,6 +979,8 @@ func (c *Collection) recordOnlineVectorUpsert(docID, document []byte) {
 	if cs == nil {
 		return
 	}
+	resolver, releaseResolver := c.acquireOnlineDeltaTemplateResolver(format, [][]byte{document})
+	defer releaseResolver()
 	for _, def := range defs {
 		if def.Strategy != "" && def.Strategy != VectorIndexStrategyColumnGraph {
 			continue
@@ -948,7 +990,7 @@ func (c *Collection) recordOnlineVectorUpsert(docID, document []byte) {
 		if err != nil {
 			continue
 		}
-		vec, ok, vecErr := extractOnlineDeltaVector(format, document, fieldPath)
+		vec, ok, vecErr := extractOnlineDeltaVectorWithResolver(format, document, fieldPath, resolver)
 		const enforceBound = true
 		st.mu.Lock()
 		st.mutationEpoch++
@@ -983,6 +1025,8 @@ func (c *Collection) recordOnlineVectorUpserts(docIDs, documents [][]byte) {
 	if cs == nil {
 		return
 	}
+	resolver, releaseResolver := c.acquireOnlineDeltaTemplateResolver(format, documents)
+	defer releaseResolver()
 	for _, def := range defs {
 		if def.Strategy != "" && def.Strategy != VectorIndexStrategyColumnGraph {
 			continue
@@ -1004,7 +1048,7 @@ func (c *Collection) recordOnlineVectorUpserts(docIDs, documents [][]byte) {
 			if len(docIDs[i]) == 0 {
 				continue
 			}
-			vec, ok, vecErr := extractOnlineDeltaVector(format, documents[i], fieldPath)
+			vec, ok, vecErr := extractOnlineDeltaVectorWithResolver(format, documents[i], fieldPath, resolver)
 			if vecErr != nil || !ok {
 				if st.deleteLocked(docIDs[i]) {
 					changed = true

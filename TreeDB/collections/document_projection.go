@@ -22,15 +22,16 @@ func normalizeDocumentFetchProjection(meta CollectionMeta, opts DocumentFetchOpt
 		if err != nil {
 			return nil, err
 		}
-		if requestedFormat != documentFormat {
+		if requestedFormat != documentFormat &&
+			!(requestedFormat == DocumentFormatJSON && documentFormat == DocumentFormatTemplateV1 && (documentFetchOptionsHasProjection(opts) || columnStoreCanReconstructDocument(meta))) {
 			return nil, fmt.Errorf("collections: document fetch format %q requires stored document format %q, got %q", requestedFormat, requestedFormat, documentFormat)
 		}
 	}
 	if !documentFetchOptionsHasProjection(opts) {
 		return nil, nil
 	}
-	if documentFormat != DocumentFormatJSON {
-		return nil, fmt.Errorf("collections: document projection requires JSON documents, got %q", documentFormat)
+	if documentFormat != DocumentFormatJSON && documentFormat != DocumentFormatTemplateV1 {
+		return nil, fmt.Errorf("collections: document projection requires JSON or template-v1 documents, got %q", documentFormat)
 	}
 	projection := &documentProjection{}
 	if len(opts.IncludePaths) != 0 {

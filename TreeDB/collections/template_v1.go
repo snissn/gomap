@@ -2082,7 +2082,7 @@ func (s *templateV1BuildState) appendKnownIDValue(dst []byte, raw []byte, pos *i
 		*pos += 8
 		return append(dst, raw[start:*pos]...), nil
 	case templateV1KindJSONNumber:
-		if _, err := readTemplateV1JSONNumber(raw, pos); err != nil {
+		if _, err := readTemplateV1JSONNumberBytes(raw, pos); err != nil {
 			return nil, err
 		}
 		return append(dst, raw[start:*pos]...), nil
@@ -2331,21 +2331,32 @@ func validateTemplateV1JSONNumber(n json.Number) error {
 	return nil
 }
 
-func readTemplateV1JSONNumber(raw []byte, pos *int) (json.Number, error) {
+func readTemplateV1JSONNumberBytes(raw []byte, pos *int) ([]byte, error) {
 	n, err := readTemplateV1Uvarint(raw, pos)
+	if err != nil {
+		return nil, err
+	}
+	if n > uint64(len(raw)-*pos) {
+		return nil, errors.New("collections: malformed template-v1 JSON number")
+	}
+	valueEnd := *pos + int(n)
+	numBytes := raw[*pos:valueEnd]
+	*pos = valueEnd
+	if len(numBytes) == 0 {
+		return nil, errors.New("collections: empty template-v1 JSON number")
+	}
+	if !isValidTemplateV1JSONNumber(numBytes) {
+		return nil, fmt.Errorf("collections: invalid template-v1 JSON number %q", string(numBytes))
+	}
+	return numBytes, nil
+}
+
+func readTemplateV1JSONNumber(raw []byte, pos *int) (json.Number, error) {
+	numBytes, err := readTemplateV1JSONNumberBytes(raw, pos)
 	if err != nil {
 		return "", err
 	}
-	if n > uint64(len(raw)-*pos) {
-		return "", errors.New("collections: malformed template-v1 JSON number")
-	}
-	valueEnd := *pos + int(n)
-	value := json.Number(string(raw[*pos:valueEnd]))
-	*pos = valueEnd
-	if err := validateTemplateV1JSONNumber(value); err != nil {
-		return "", err
-	}
-	return value, nil
+	return json.Number(string(numBytes)), nil
 }
 
 func templateV1JSONNumberString(raw []byte) (string, bool, error) {
@@ -2671,7 +2682,7 @@ func templateV1ValueNeedsHashConversion(raw []byte, pos *int) (bool, error) {
 		*pos += 8
 		return false, nil
 	case templateV1KindJSONNumber:
-		if _, err := readTemplateV1JSONNumber(raw, pos); err != nil {
+		if _, err := readTemplateV1JSONNumberBytes(raw, pos); err != nil {
 			return false, err
 		}
 		return false, nil
@@ -2724,7 +2735,7 @@ func appendTemplateV1ConvertedValue(dst []byte, raw []byte, pos *int, resolver t
 		*pos += 8
 		return append(dst, raw[start:*pos]...), learned, nil
 	case templateV1KindJSONNumber:
-		if _, err := readTemplateV1JSONNumber(raw, pos); err != nil {
+		if _, err := readTemplateV1JSONNumberBytes(raw, pos); err != nil {
 			return nil, learned, err
 		}
 		return append(dst, raw[start:*pos]...), learned, nil
@@ -3157,7 +3168,7 @@ func appendTemplateV1RootFieldIndexValues(state orderedDocumentIndexState, field
 		*pos += 8
 		return appendTemplateV1RawIndexValueToRootStates(state, field, firstRuntimeIdx, runtimes, raw[valueStart:*pos], opts, encoder)
 	case templateV1KindJSONNumber:
-		if _, err := readTemplateV1JSONNumber(raw, pos); err != nil {
+		if _, err := readTemplateV1JSONNumberBytes(raw, pos); err != nil {
 			return err
 		}
 		return appendTemplateV1RawIndexValueToRootStates(state, field, firstRuntimeIdx, runtimes, raw[valueStart:*pos], opts, encoder)
@@ -3529,7 +3540,7 @@ func skipTemplateV1Value(raw []byte, pos *int, resolver templateV1Resolver) erro
 		*pos += 8
 		return nil
 	case templateV1KindJSONNumber:
-		_, err := readTemplateV1JSONNumber(raw, pos)
+		_, err := readTemplateV1JSONNumberBytes(raw, pos)
 		return err
 	case templateV1KindString:
 		n, err := readTemplateV1Uvarint(raw, pos)
@@ -3676,4 +3687,372 @@ func equalStringSlices(a, b []string) bool {
 		}
 	}
 	return true
+}
+
+func appendTemplateV1StoredDocumentJSONProjected(dst []byte, raw []byte, resolver templateV1Resolver, projection *documentProjection, stats *DocumentMaterializationStats) ([]byte, error) {
+	if !projection.active() {
+		return appendTemplateV1StoredDocumentJSON(dst, raw, resolver)
+	}
+	root, err := parseTemplateV1StoredDocument(raw)
+	if err != nil {
+		return nil, err
+	}
+	if resolver == nil {
+		return nil, errTemplateV1MissingResolver
+	}
+	tpl, err := resolver.lookupTemplateV1(root.templateID)
+	if err != nil {
+		return nil, err
+	}
+	dst = append(dst, '{')
+	written := uint64(0)
+	if root.slotted {
+		table, fieldValues, err := td1sSplitSlottedBody(root.values, root.wide, len(tpl.fields))
+		if err != nil {
+			return nil, err
+		}
+		if err := td1sValidateOffsets(table, fieldValues, root.wide, len(tpl.fields)); err != nil {
+			return nil, err
+		}
+		pos := 0
+		for i, field := range tpl.fields {
+			if i > 0 && pos != td1sReadOffset(table, root.wide, i-1) {
+				return nil, errors.New("collections: malformed slotted template-v1 offset table")
+			}
+			if !projection.wantsPath(field) {
+				if stats != nil {
+					stats.FieldsSkipped++
+				}
+				if i+1 < len(tpl.fields) {
+					pos = td1sReadOffset(table, root.wide, i)
+				} else {
+					pos = len(fieldValues)
+				}
+				continue
+			}
+			if written > 0 {
+				dst = append(dst, ',')
+			}
+			dst = appendJSONQuotedString(dst, field)
+			dst = append(dst, ':')
+			dst, err = appendTemplateV1ValueJSON(dst, fieldValues, &pos, resolver)
+			if err != nil {
+				return nil, fmt.Errorf("collections: template-v1 field %q: %w", field, err)
+			}
+			written++
+		}
+		if pos != len(fieldValues) {
+			return nil, errors.New("collections: trailing template-v1 object values")
+		}
+	} else {
+		pos := 0
+		for _, field := range tpl.fields {
+			if !projection.wantsPath(field) {
+				if err := skipTemplateV1Value(root.values, &pos, resolver); err != nil {
+					return nil, fmt.Errorf("collections: template-v1 field %q: %w", field, err)
+				}
+				if stats != nil {
+					stats.FieldsSkipped++
+				}
+				continue
+			}
+			if written > 0 {
+				dst = append(dst, ',')
+			}
+			dst = appendJSONQuotedString(dst, field)
+			dst = append(dst, ':')
+			dst, err = appendTemplateV1ValueJSON(dst, root.values, &pos, resolver)
+			if err != nil {
+				return nil, fmt.Errorf("collections: template-v1 field %q: %w", field, err)
+			}
+			written++
+		}
+		if pos != len(root.values) {
+			return nil, errors.New("collections: trailing template-v1 object values")
+		}
+	}
+	if stats != nil {
+		stats.FieldsReconstructed += written
+	}
+	return append(dst, '}'), nil
+}
+
+func projectTemplateV1StoredDocumentJSON(raw []byte, resolver templateV1Resolver, projection *documentProjection, stats *DocumentMaterializationStats) ([]byte, error) {
+	dst := make([]byte, 0, len(raw)*2+32)
+	return appendTemplateV1StoredDocumentJSONProjected(dst, raw, resolver, projection, stats)
+}
+
+func vectorFromTemplateV1Field(document []byte, fieldPath []string, resolver templateV1Resolver) ([]float32, bool, error) {
+	if len(document) == 0 {
+		return nil, false, errors.New("collections: malformed template-v1 document")
+	}
+	var root templateV1ObjectRef
+	activeResolver := resolver
+	switch {
+	case hasTemplateV1Magic(document, templateV1StoredMagic):
+		if activeResolver == nil {
+			return nil, false, errTemplateV1MissingResolver
+		}
+		var err error
+		root, err = parseTemplateV1StoredDocument(document)
+		if err != nil {
+			return nil, false, err
+		}
+	case hasTemplateV1Magic(document, templateV1InputMagic), hasTemplateV1Magic(document, templateV1InsertDocumentMagic):
+		prepared, _, _, nextResolver, err := prepareTemplateV1InsertDocuments([][]byte{document}, resolver, false, false)
+		if err != nil {
+			return nil, false, err
+		}
+		if len(prepared) != 1 {
+			return nil, false, errors.New("collections: template-v1 vector extract prepared unexpected document count")
+		}
+		activeResolver = nextResolver
+		root, err = parseTemplateV1StoredDocument(prepared[0])
+		if err != nil {
+			return nil, false, err
+		}
+	default:
+		return nil, false, errors.New("collections: malformed template-v1 document")
+	}
+
+	rawVal, found, err := templateV1ExtractPathValue(root, fieldPath, activeResolver)
+	if err != nil {
+		return nil, false, err
+	}
+	if !found || len(rawVal) == 0 || rawVal[0] == templateV1KindNull {
+		return nil, false, nil
+	}
+	if rawVal[0] != templateV1KindArray {
+		return nil, false, errors.New("not a numeric array")
+	}
+	pos := 1
+	count, err := readTemplateV1Uvarint(rawVal, &pos)
+	if err != nil {
+		return nil, false, err
+	}
+	if err := validateTemplateV1ArrayCount(rawVal, &pos, count); err != nil {
+		return nil, false, err
+	}
+	if count == 0 {
+		return nil, false, errors.New("empty vector")
+	}
+	out := make([]float32, 0, templateV1ArrayInitialCap(count))
+	for i := uint64(0); i < count; i++ {
+		if pos >= len(rawVal) {
+			return nil, false, errors.New("collections: malformed template-v1 array element")
+		}
+		kind := rawVal[pos]
+		pos++
+		switch kind {
+		case templateV1KindFloat64:
+			if len(rawVal)-pos < 8 {
+				return nil, false, errors.New("collections: malformed template-v1 number")
+			}
+			f := math.Float64frombits(binary.BigEndian.Uint64(rawVal[pos : pos+8]))
+			pos += 8
+			if math.IsNaN(f) || math.IsInf(f, 0) || f > math.MaxFloat32 || f < -math.MaxFloat32 {
+				return nil, false, fmt.Errorf("element %d is not a finite float32", i)
+			}
+			out = append(out, float32(f))
+		case templateV1KindJSONNumber:
+			numBytes, err := readTemplateV1JSONNumberBytes(rawVal, &pos)
+			if err != nil {
+				return nil, false, fmt.Errorf("element %d is not numeric", i)
+			}
+			f, err := strconv.ParseFloat(string(numBytes), 32)
+			if err != nil {
+				return nil, false, fmt.Errorf("element %d is not numeric", i)
+			}
+			if math.IsNaN(f) || math.IsInf(f, 0) || f > math.MaxFloat32 || f < -math.MaxFloat32 {
+				return nil, false, fmt.Errorf("element %d is not a finite float32", i)
+			}
+			out = append(out, float32(f))
+		default:
+			return nil, false, fmt.Errorf("element %d is not numeric", i)
+		}
+	}
+	if pos != len(rawVal) {
+		return nil, false, errors.New("collections: trailing template-v1 array bytes")
+	}
+	return out, true, nil
+}
+
+func templateV1RawValueHasNestedObject(raw []byte) (bool, error) {
+	pos := 0
+	return templateV1ValueContainsObject(raw, &pos)
+}
+
+func templateV1ValueContainsObject(raw []byte, pos *int) (bool, error) {
+	if pos == nil || *pos >= len(raw) {
+		return false, errors.New("collections: malformed template-v1 value")
+	}
+	kind := raw[*pos]
+	*pos = *pos + 1
+	switch kind {
+	case templateV1KindNull, templateV1KindFalse, templateV1KindTrue:
+		return false, nil
+	case templateV1KindFloat64:
+		if len(raw)-*pos < 8 {
+			return false, errors.New("collections: malformed template-v1 number")
+		}
+		*pos += 8
+		return false, nil
+	case templateV1KindJSONNumber:
+		_, err := readTemplateV1JSONNumberBytes(raw, pos)
+		return false, err
+	case templateV1KindString:
+		n, err := readTemplateV1Uvarint(raw, pos)
+		if err != nil {
+			return false, err
+		}
+		if n > uint64(len(raw)-*pos) {
+			return false, errors.New("collections: malformed template-v1 string")
+		}
+		*pos += int(n)
+		return false, nil
+	case templateV1KindArray:
+		count, err := readTemplateV1Uvarint(raw, pos)
+		if err != nil {
+			return false, err
+		}
+		if err := validateTemplateV1ArrayCount(raw, pos, count); err != nil {
+			return false, err
+		}
+		for i := uint64(0); i < count; i++ {
+			hasObj, err := templateV1ValueContainsObject(raw, pos)
+			if err != nil || hasObj {
+				return hasObj, err
+			}
+		}
+		return false, nil
+	case templateV1KindObject, templateV1KindSlottedObject:
+		return true, nil
+	default:
+		return false, fmt.Errorf("collections: unknown template-v1 value kind %d", kind)
+	}
+}
+
+// templateV1StoredDocumentToRetainedInput strips declared columns from a stored
+// TD1D document and emits a self-contained TD1I input document. For top-level
+// declared columns and flat kept field values, it copies kept template-v1 value
+// bytes verbatim without formatting or parsing stripped float arrays.
+func templateV1StoredDocumentToRetainedInput(cfg ColumnStoreConfig, raw []byte, resolver templateV1Resolver) ([]byte, error) {
+	if cfg.RetainedPayload == ColumnRetainedPayloadNone {
+		return EncodeTemplateV1DocumentJSON([]byte("{}"))
+	}
+	topLevelOnly := true
+	strip := make(map[string]struct{}, len(cfg.Columns))
+	for _, col := range cfg.Columns {
+		if col.Path == "" || strings.Contains(col.Path, ".") {
+			topLevelOnly = false
+			break
+		}
+		strip[col.Path] = struct{}{}
+	}
+	if topLevelOnly && hasTemplateV1Magic(raw, templateV1StoredMagic) && resolver != nil {
+		if fast, ok, err := stripTopLevelFieldsFromTemplateV1StoredToInput(raw, strip, resolver); err != nil {
+			return nil, err
+		} else if ok {
+			return fast, nil
+		}
+	}
+	// Fallback for nested column paths or kept fields containing nested objects.
+	var jsonBytes []byte
+	var err error
+	switch {
+	case hasTemplateV1Magic(raw, templateV1StoredMagic):
+		jsonBytes, err = templateV1StoredDocumentJSON(raw, resolver)
+	case hasTemplateV1Magic(raw, templateV1InputMagic), hasTemplateV1Magic(raw, templateV1InsertDocumentMagic):
+		prepared, _, _, nextResolver, prepErr := prepareTemplateV1InsertDocuments([][]byte{raw}, resolver, false, false)
+		if prepErr != nil {
+			return nil, prepErr
+		}
+		jsonBytes, err = templateV1StoredDocumentJSON(prepared[0], nextResolver)
+	default:
+		jsonBytes = raw
+	}
+	if err != nil {
+		return nil, err
+	}
+	retainedJSON, err := columnRetainedPayloadJSONFromJSONDocument(cfg, jsonBytes)
+	if err != nil {
+		return nil, err
+	}
+	return EncodeTemplateV1DocumentJSON(retainedJSON)
+}
+
+func stripTopLevelFieldsFromTemplateV1StoredToInput(raw []byte, strip map[string]struct{}, resolver templateV1Resolver) ([]byte, bool, error) {
+	root, err := parseTemplateV1StoredDocument(raw)
+	if err != nil {
+		return nil, false, err
+	}
+	tpl, err := resolver.lookupTemplateV1(root.templateID)
+	if err != nil {
+		return nil, false, err
+	}
+	keptFields := make([]string, 0, len(tpl.fields))
+	var keptValues []byte
+	if root.slotted {
+		table, fieldValues, err := td1sSplitSlottedBody(root.values, root.wide, len(tpl.fields))
+		if err != nil {
+			return nil, false, err
+		}
+		if err := td1sValidateOffsets(table, fieldValues, root.wide, len(tpl.fields)); err != nil {
+			return nil, false, err
+		}
+		keptValues = make([]byte, 0, len(fieldValues))
+		for i, field := range tpl.fields {
+			if _, drop := strip[field]; drop {
+				continue
+			}
+			start, end, err := td1sSlotRange(table, fieldValues, root.wide, len(tpl.fields), i)
+			if err != nil {
+				return nil, false, err
+			}
+			val := fieldValues[start:end]
+			hasObj, err := templateV1RawValueHasNestedObject(val)
+			if err != nil {
+				return nil, false, err
+			}
+			if hasObj {
+				return nil, false, nil
+			}
+			keptFields = append(keptFields, field)
+			keptValues = append(keptValues, val...)
+		}
+	} else {
+		keptValues = make([]byte, 0, len(root.values))
+		pos := 0
+		for _, field := range tpl.fields {
+			start := pos
+			if err := skipTemplateV1Value(root.values, &pos, resolver); err != nil {
+				return nil, false, err
+			}
+			if _, drop := strip[field]; drop {
+				continue
+			}
+			val := root.values[start:pos]
+			hasObj, err := templateV1RawValueHasNestedObject(val)
+			if err != nil {
+				return nil, false, err
+			}
+			if hasObj {
+				return nil, false, nil
+			}
+			keptFields = append(keptFields, field)
+			keptValues = append(keptValues, val...)
+		}
+		if pos != len(root.values) {
+			return nil, false, errors.New("collections: trailing template-v1 object values")
+		}
+	}
+	rec, err := buildTemplateV1Record(keptFields)
+	if err != nil {
+		return nil, false, err
+	}
+	rootBody := make([]byte, 0, len(templateV1InsertDocumentMagic)+32+len(keptValues))
+	rootBody = append(rootBody, templateV1InsertDocumentMagic...)
+	rootBody = append(rootBody, rec.hash[:]...)
+	rootBody = append(rootBody, keptValues...)
+	return encodeTemplateV1RootWithSingleRecord(rootBody, rec), true, nil
 }

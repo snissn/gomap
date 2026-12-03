@@ -148,6 +148,32 @@ func (c *Collection) validatedVectorFromDefinitionV1(def VectorIndexDefinition, 
 		vector, ok, err = vectorFromJSONField(document, path)
 	case DocumentFormatBSON:
 		vector, ok, err = vectorFromBSONField(document, path)
+	case DocumentFormatTemplateV1:
+		var resolver templateV1Resolver
+		if hasTemplateV1Magic(document, templateV1StoredMagic) || hasTemplateV1Magic(document, templateV1InsertDocumentMagic) {
+			if c.db == nil {
+				return nil, errCollectionDBNil
+			}
+			snap := c.db.AcquireSnapshot()
+			if snap == nil {
+				return nil, backenddb.ErrClosed
+			}
+			defer func() { _ = snap.Close() }()
+			catalog, catErr := loadCollectionCatalog(snap, c.currentMeta().Name)
+			if catErr != nil {
+				return nil, catErr
+			}
+			if catalog == nil {
+				return nil, errCollectionNotFound
+			}
+			resolver = &templateV1SnapshotResolver{
+				snap:   snap,
+				rootID: catalog.rootID(collectionTemplateRootName(catalog.meta.Name)),
+				byID:   make(map[uint64]*templateV1Template),
+				byHash: make(map[[32]byte]*templateV1Template),
+			}
+		}
+		vector, ok, err = vectorFromTemplateV1Field(document, path, resolver)
 	default:
 		return nil, fmt.Errorf("collections: routed vector mutation does not support document format %q", got)
 	}

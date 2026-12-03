@@ -755,6 +755,7 @@ func (p insertBatchPlanner) planSingleDirectBufferedInsertWithPreflight(resultID
 		allUniqueProbeRunsBuilt: true,
 		templateRecords:         templateRecords,
 		templateLearned:         templateLearned,
+		templateResolver:        p.options.templateResolver,
 		stats:                   insertBatchPlanStats{CollectionInsertStats: stats},
 	}
 	if err := p.buildSingleDirectBufferedInsertPlan(plan, &item, runtimes, persistIndexState, templateRecords); err != nil {
