@@ -2614,3 +2614,66 @@ func TestSQLReviewFixesRound20(t *testing.T) {
 		t.Fatalf("got (%d, %d, %d, %d, %d, %d, %q, %q), want (5, 7, 5, 5, 5, 9, \"5\", \"hi\")", c1, c2, c3, c4, c5, c6, c7, c8)
 	}
 }
+
+func TestSQLReviewFixesRound21(t *testing.T) {
+	t.Run("GroupedObjectPrefixDottedIdent", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "t"}); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		db := tdbsql.OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+
+		if _, err := db.Exec(`INSERT INTO t (_id, doc) VALUES ('1', '{"o":{"v":5}}'), ('2', '{"o":{"v":6}}'), ('3', '{"o":{"v":5}}')`); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+
+		rows, err := db.Query(`SELECT o.v, o->'v', COUNT(*) FROM t GROUP BY o HAVING o.v >= 5 ORDER BY o.v ASC`)
+		if err != nil {
+			t.Fatalf("query: %v", err)
+		}
+		defer func() { _ = rows.Close() }()
+
+		type row struct{ a, b, cnt int64 }
+		var got []row
+		for rows.Next() {
+			var r row
+			if err := rows.Scan(&r.a, &r.b, &r.cnt); err != nil {
+				t.Fatalf("scan: %v", err)
+			}
+			got = append(got, r)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("rows err: %v", err)
+		}
+		want := []row{{5, 5, 2}, {6, 6, 1}}
+		if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+			t.Fatalf("got %+v, want %+v", got, want)
+		}
+	})
+
+	t.Run("StructuredArrayIndexJSONExtract", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "t"}); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		db := tdbsql.OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+
+		if _, err := db.Exec(`INSERT INTO t (_id, doc) VALUES ('1', '{"arr":[10,20],"nested":{"items":[{"k":"first"},{"k":"second"}]}}')`); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+
+		var a0, a1, lit0 int64
+		var nestedK string
+		err := db.QueryRow(`SELECT JSON_EXTRACT(arr, '$[0]'), JSON_EXTRACT(arr, '$[1]'), JSON_EXTRACT('[10,20]', '$[0]'), JSON_EXTRACT(nested, '$.items[1].k') FROM t WHERE JSON_EXTRACT(arr, '$[0]') = 10`).Scan(&a0, &a1, &lit0, &nestedK)
+		if err != nil {
+			t.Fatalf("query: %v", err)
+		}
+		if a0 != 10 || a1 != 20 || lit0 != 10 || nestedK != "second" {
+			t.Fatalf("got (%d, %d, %d, %q), want (10, 20, 10, \"second\")", a0, a1, lit0, nestedK)
+		}
+	})
+}

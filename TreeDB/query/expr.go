@@ -389,11 +389,7 @@ func CompileExpr(e *Expr, resolveSlot func(path string) int, params []Value) (*C
 		}
 		ce := &CompiledExpr{kind: ExprFunc, fn: fid, args: args}
 		if fid == fnJSONExtract && len(args) == 2 && args[1].kind == ExprLiteral && args[1].lit.Kind == KindString {
-			p := strings.TrimPrefix(args[1].lit.AsString(), "$.")
-			p = strings.TrimPrefix(p, "$")
-			if p != "" {
-				ce.jsonPath = strings.Split(p, ".")
-			}
+			ce.jsonPath = parseJSONPathSegments(args[1].lit.AsString())
 		}
 		return ce, nil
 
@@ -473,9 +469,55 @@ func (ce *CompiledExpr) EvalBool(tuple []Value, meta RowMeta, arena *ByteArena, 
 	return valueTruthy(v), nil
 }
 
+// parseJSONPathSegments splits a JSON path such as "$[0]", "$.a.b", or
+// "$.a[1].b[2]" into jsonparser/traverseObjectPath segments ("a", "[1]", "b", "[2]").
+func parseJSONPathSegments(raw string) []string {
+	p := strings.TrimPrefix(raw, "$.")
+	p = strings.TrimPrefix(p, "$")
+	if p == "" {
+		return nil
+	}
+	var out []string
+	for len(p) > 0 {
+		if p[0] == '.' {
+			p = p[1:]
+			continue
+		}
+		if p[0] == '[' {
+			end := strings.IndexByte(p, ']')
+			if end < 0 {
+				out = append(out, p)
+				break
+			}
+			out = append(out, p[:end+1])
+			p = p[end+1:]
+			continue
+		}
+		end := strings.IndexAny(p, ".[")
+		if end < 0 {
+			out = append(out, p)
+			break
+		}
+		out = append(out, p[:end])
+		p = p[end:]
+	}
+	return out
+}
+
 func traverseObjectPath(v Value, parts []string) Value {
 	cur := v
 	for _, p := range parts {
+		if len(p) >= 3 && p[0] == '[' && p[len(p)-1] == ']' {
+			if cur.Kind != KindArray {
+				return MissingValue()
+			}
+			idx, err := strconv.Atoi(p[1 : len(p)-1])
+			if err != nil || idx < 0 || idx >= len(cur.Elems) {
+				return MissingValue()
+			}
+			cur = cur.Elems[idx]
+			continue
+		}
 		if cur.Kind != KindObject {
 			return MissingValue()
 		}
@@ -1104,11 +1146,7 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 			if pv.IsNullOrMissing() {
 				return NullValue(), nil
 			}
-			p := strings.TrimPrefix(pv.AsString(), "$.")
-			p = strings.TrimPrefix(p, "$")
-			if p != "" {
-				path = strings.Split(p, ".")
-			}
+			path = parseJSONPathSegments(pv.AsString())
 		}
 		if src.Kind == KindObject || src.Kind == KindArray {
 			res := traverseObjectPath(src, path)

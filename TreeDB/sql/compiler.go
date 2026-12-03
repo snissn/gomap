@@ -871,6 +871,14 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 				return aliased, nil
 			}
 		}
+		if inPostGroup && groupKeyNames != nil && len(n.Parts) > 1 {
+			for k := len(n.Parts) - 1; k >= 1; k-- {
+				prefix := &IdentExpr{Parts: n.Parts[:k]}
+				if keyName, found := groupKeyNames[c.canonicalKey(prefix)]; found {
+					return query.Field(keyName + "." + strings.Join(n.Parts[k:], ".")), nil
+				}
+			}
+		}
 		path := c.stripPrimaryPrefix(n.Path())
 		return query.Field(path), nil
 
