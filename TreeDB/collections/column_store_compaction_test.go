@@ -149,8 +149,14 @@ func TestColumnStoreCompactQ2SortedLatestVisibleReopen1953(t *testing.T) {
 	if got := registry.ActivePins(); got != visiblePins && got != visibleAndDurablePins {
 		t.Fatalf("stable asset pins after compaction publish=%d want visible %d or visible+durable %d", got, visiblePins, visibleAndDurablePins)
 	}
-	if got := registry.ActiveIdentities(); got != baselineIdentities {
-		t.Fatalf("stable asset identities after compaction publish=%d want baseline %d", got, baselineIdentities)
+	wantIdentities := baselineIdentities
+	if ordinaryColumnStableAuthorityEnabled() {
+		// Compaction writes its output into a fresh isolated segment rather
+		// than appending back into the shared segment-000001.tca file.
+		wantIdentities = baselineIdentities + 1
+	}
+	if got := registry.ActiveIdentities(); got != wantIdentities {
+		t.Fatalf("stable asset identities after compaction publish=%d want %d (baseline=%d)", got, wantIdentities, baselineIdentities)
 	}
 	if got := registry.ActiveStableNamespaceLinks(); ordinaryColumnStableAuthorityEnabled() && got == 0 {
 		t.Fatal("successful compaction publish retained no exact namespace sync proof")
@@ -764,6 +770,8 @@ func assertColumnStoreCompactionManifestOnlyGeneration1953(tb testing.TB, record
 			if keyGeneration != generation || part.AssetRef.Generation != generation || part.GenerationID != generation || part.AssetRef.Kind != ColumnAssetKindTCS1Int64Values || part.Reason != string(columnName) {
 				tb.Fatalf("int64 values key_generation=%d column=%q part=%+v want generation=%d", keyGeneration, string(columnName), part, generation)
 			}
+		case bytes.HasPrefix(record.key, columnManifestSegmentOwnershipRecordPrefixBytes):
+			// Isolated compaction output records segment ownership for its fresh segment.
 		case bytes.HasPrefix(record.key, columnManifestVectorGraphRecordPrefixBytes), bytes.HasPrefix(record.key, columnVectorIndexStateRecordPrefixBytes):
 			tb.Fatalf("compacted manifest retained unsupported vector record key=%q", string(record.key))
 		default:

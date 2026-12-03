@@ -260,7 +260,7 @@ func (c *Collection) prepareColumnStoreCompactionAssetsWithConfig(state columnSt
 		declaredRows:        rows,
 		declaredRowsReady:   true,
 	}
-	return c.prepareColumnPhysicalAssetRowsForCommand(prepared, input, ColumnPublishAssetPrepareInput{
+	return c.prepareColumnPhysicalAssetRowsForCompaction(prepared, input, ColumnPublishAssetPrepareInput{
 		Collection:        state.meta.Name,
 		ColumnStore:       cfg,
 		Operation:         ColumnPublishOperationInsert,

@@ -1542,3 +1542,326 @@ func BenchmarkVectorSearch_AfterColumnCompaction(b *testing.B) {
 		})
 	}
 }
+
+func openNonScalarVectorCollectionForSeg1Test(t *testing.T, dir string) (*backenddb.DB, *CollectionManager, *Collection) {
+	t.Helper()
+	if !rootpublication.StableRelativeNamespaceSupported() {
+		t.Skip("exact column-asset reclamation requires stable relative namespace authority")
+	}
+	d, cleanup := openVectorCompactionSoakDB(t, treedb.ProfileCommandWALDurable, dir)
+	t.Cleanup(func() { _ = cleanup() })
+
+	mgr := NewCollectionManager(d)
+	meta := &CollectionMeta{
+		Name: "gh_comments_like",
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatTemplateV1,
+			ColumnStore: &ColumnStoreConfig{
+				Enabled:                 true,
+				RetainedPayload:         ColumnRetainedPayloadNonColumn,
+				RetainedPayloadEncoding: ColumnRetainedPayloadEncodingTemplateV1,
+				Columns: []ColumnStoreColumn{
+					{
+						Name:       "embedding",
+						Path:       "embedding",
+						ValueType:  ColumnStoreValueFloat32Vector,
+						VectorDims: 16,
+						Owner:      TypedStorageOwnerColumnPart,
+					},
+				},
+			},
+		},
+		VectorIndexes: []VectorIndexDefinition{
+			{
+				Name:                  "embedding_graph",
+				Field:                 "embedding",
+				Metric:                VectorMetricCosine,
+				Dimensions:            16,
+				M:                     8,
+				EfConstruction:        32,
+				EfSearch:              32,
+				Strategy:              VectorIndexStrategyColumnGraph,
+				OnlineDeltaMaxVectors: 64,
+				QuantizedIndexes: []QuantizedVectorIndexDefinition{
+					{
+						Name:    "embedding_u8",
+						Codec:   QuantizedVectorCodecScalarU8,
+						Version: 1,
+						ScalarU8Calibration: &ScalarU8CalibrationConfig{
+							Mode:     ScalarU8CalibrationModePerGranuleAlpha,
+							Grouping: ScalarU8CalibrationGroupingStorageLayoutGranule,
+							AlphaPolicy: ScalarU8AlphaPolicy{
+								Name: ScalarU8AlphaPolicyMaxAbs,
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+	if _, err := mgr.CreateCollection(meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection(meta.Name)
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	return d, mgr, col
+}
+
+func makeDeterministicUnitVec16(seed int) []float32 {
+	v := make([]float32, 16)
+	var sum float64
+	for i := range v {
+		x := math.Sin(float64(seed*17+i*13+1)) + 0.25*math.Cos(float64(seed*7-i*5))
+		v[i] = float32(x)
+		sum += float64(v[i]) * float64(v[i])
+	}
+	norm := float32(math.Sqrt(sum))
+	if norm == 0 {
+		v[0] = 1
+		return v
+	}
+	for i := range v {
+		v[i] /= norm
+	}
+	return v
+}
+
+func insertNonScalarVectorBatch(t *testing.T, col *Collection, startID, count, version int) {
+	t.Helper()
+	ids := make([][]byte, count)
+	docs := make([][]byte, count)
+	vecs := make([][]float32, count)
+	for i := 0; i < count; i++ {
+		idNum := startID + i
+		ids[i] = []byte(fmt.Sprintf("doc-%04d", idNum))
+		raw := []byte(fmt.Sprintf(`{"id":"doc-%04d","body":"comment body %d version %d","repo":"snissn/gomap"}`, idNum, idNum, version))
+		enc, err := EncodeTemplateV1DocumentJSON(raw)
+		if err != nil {
+			t.Fatalf("EncodeTemplateV1DocumentJSON: %v", err)
+		}
+		docs[i] = enc
+		vecs[i] = makeDeterministicUnitVec16(idNum*100 + version)
+	}
+	if _, _, err := col.InsertBatchWithStatsValidatedFloat32Projection(
+		ids,
+		docs,
+		"embedding",
+		VectorMetricCosine,
+		vecs,
+		docs,
+	); err != nil {
+		t.Fatalf("InsertBatchWithStatsValidatedFloat32Projection: %v", err)
+	}
+}
+
+func listSegmentFilesForCollection(t *testing.T, db *backenddb.DB, col *Collection) []string {
+	t.Helper()
+	ns := col.Meta().Options.ColumnStore.AssetManager.Namespace
+	segDir := filepath.Join(db.ColumnAssetRootDir(), filepath.FromSlash(ns), "assets", "segments")
+	entries, err := os.ReadDir(segDir)
+	if err != nil {
+		t.Fatalf("ReadDir(%s): %v", segDir, err)
+	}
+	var out []string
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".tca") {
+			out = append(out, e.Name())
+		}
+	}
+	return out
+}
+
+func TestCompactStorage_NonScalarVectorCollection_DoesNotPoisonSharedSegment000001(t *testing.T) {
+	dir := t.TempDir()
+	d, mgr, col := openNonScalarVectorCollectionForSeg1Test(t, dir)
+	ctx := context.Background()
+
+	// Seed initial rows and build graph.
+	insertNonScalarVectorBatch(t, col, 0, 40, 1)
+	if _, err := col.RebuildVectorIndex("embedding_graph"); err != nil {
+		t.Fatalf("initial RebuildVectorIndex: %v", err)
+	}
+
+	// Run 3 mutation-bearing compaction cycles via CompactStorage.
+	for cycle := 2; cycle <= 4; cycle++ {
+		// Delete + re-insert existing docs (creates mutation parts) + add a few new ones.
+		delIDs := make([][]byte, 10)
+		for i := 0; i < 10; i++ {
+			delIDs[i] = []byte(fmt.Sprintf("doc-%04d", i))
+		}
+		if _, err := col.DeleteBatch(delIDs); err != nil {
+			t.Fatalf("cycle %d DeleteBatch: %v", cycle, err)
+		}
+		insertNonScalarVectorBatch(t, col, 0, 10, cycle)
+		insertNonScalarVectorBatch(t, col, 40+(cycle-2)*5, 5, cycle)
+
+		if _, err := mgr.CompactStorage(ctx, CompactStorageOptions{
+			Mode: backenddb.CompactStorageFull,
+		}); err != nil {
+			t.Fatalf("cycle %d CompactStorage: %v", cycle, err)
+		}
+
+		// Reachability must remain complete with zero unknown segments and zero reclaimable debt.
+		dry, err := col.ColumnAssetGC(ctx, ColumnAssetGCOptions{DryRun: true})
+		if err != nil {
+			t.Fatalf("cycle %d ColumnAssetGC(DryRun): %v", cycle, err)
+		}
+		if !dry.Plan.Complete || dry.Plan.Segments.Unknown != 0 {
+			t.Fatalf("cycle %d reachability poisoned: complete=%t unknown=%d segments=%+v",
+				cycle, dry.Plan.Complete, dry.Plan.Segments.Unknown, dry.Plan.Segments)
+		}
+		if dry.SegmentsEligible != 0 {
+			t.Fatalf("cycle %d left %d reclaimable segments uncollected after CompactStorage", cycle, dry.SegmentsEligible)
+		}
+
+		files := listSegmentFilesForCollection(t, d, col)
+		if len(files) > 12 {
+			t.Fatalf("cycle %d segment file leak: got %d files (%v), want <= 12", cycle, len(files), files)
+		}
+
+		// Verify vector search remains live and accurate.
+		resp, err := col.SearchVectorIndex(VectorIndexSearchOptions{
+			IndexName:                 "embedding_graph",
+			Query:                     makeDeterministicUnitVec16(5*100 + cycle),
+			QueryMode:                 VectorIndexQueryModeQuantizedRerank,
+			QuantizedIndexName:        "embedding_u8",
+			QuantizedRerankCandidates: 32,
+			TopK:                      5,
+			EfSearch:                  32,
+		})
+		if err != nil {
+			t.Fatalf("cycle %d SearchVectorIndex: %v", cycle, err)
+		}
+		if len(resp.Results) == 0 || string(resp.Results[0].ID) != "doc-0005" {
+			t.Fatalf("cycle %d SearchVectorIndex top-1 = %+v, want doc-0005", cycle, resp.Results)
+		}
+	}
+}
+
+func TestCompactStorage_SelfHealsPrePoisonedSharedSegment000001(t *testing.T) {
+	dir := t.TempDir()
+	d, mgr, col := openNonScalarVectorCollectionForSeg1Test(t, dir)
+	ctx := context.Background()
+
+	// Seed an unreferenced dead prefix in segment-000001.tca (simulating a
+	// prior compaction before the isolated-output fix), then insert one
+	// insert-only batch (appends after dead prefix) and build the vector index.
+	// Now live_parts=1, mutation_parts=0, unknown_segments=1.
+	cfg := *col.Meta().Options.ColumnStore
+	if _, err := writeColumnAssetToManagerSegment(
+		d.ColumnAssetRootDir(),
+		cfg,
+		[]byte("dead-prefix-from-prior-compaction-before-fix"),
+		ColumnAssetKindTCS1PartImage,
+		1,
+		99,
+		columnAssetM12ASegmentFileID,
+	); err != nil {
+		t.Fatalf("seed dead prefix in segment-000001.tca: %v", err)
+	}
+	insertNonScalarVectorBatch(t, col, 0, 30, 1)
+	if _, err := col.RebuildVectorIndex("embedding_graph"); err != nil {
+		t.Fatalf("RebuildVectorIndex: %v", err)
+	}
+
+	dryBefore, err := col.ColumnAssetGC(ctx, ColumnAssetGCOptions{DryRun: true})
+	if err != nil {
+		t.Fatalf("ColumnAssetGC before: %v", err)
+	}
+	if dryBefore.Plan.Complete || dryBefore.Plan.Segments.Unknown != 1 {
+		t.Fatalf("expected pre-poisoned state (complete=false, unknown=1), got complete=%t unknown=%d",
+			dryBefore.Plan.Complete, dryBefore.Plan.Segments.Unknown)
+	}
+
+	planBefore, err := mgr.CompactStoragePlan(ctx, CompactStorageOptions{Mode: backenddb.CompactStorageFull})
+	if err != nil {
+		t.Fatalf("CompactStoragePlan before: %v", err)
+	}
+	if !planBefore.HasDebt() {
+		t.Fatalf("expected CompactStoragePlan.HasDebt() == true for pre-poisoned unknown segment, got false")
+	}
+
+	// One CompactStorage call must evacuate the live part out of segment-000001.tca,
+	// advance durable fallback, and unlink segment-000001.tca + superseded assets.
+	if _, err := mgr.CompactStorage(ctx, CompactStorageOptions{Mode: backenddb.CompactStorageFull}); err != nil {
+		t.Fatalf("CompactStorage self-heal: %v", err)
+	}
+
+	dryAfter, err := col.ColumnAssetGC(ctx, ColumnAssetGCOptions{DryRun: true})
+	if err != nil {
+		t.Fatalf("ColumnAssetGC after: %v", err)
+	}
+	if !dryAfter.Plan.Complete || dryAfter.Plan.Segments.Unknown != 0 || dryAfter.SegmentsEligible != 0 {
+		t.Fatalf("expected self-healed state (complete=true, unknown=0, eligible=0), got complete=%t unknown=%d eligible=%d",
+			dryAfter.Plan.Complete, dryAfter.Plan.Segments.Unknown, dryAfter.SegmentsEligible)
+	}
+	for _, f := range listSegmentFilesForCollection(t, d, col) {
+		if f == columnAssetSegmentFileName(columnAssetM12ASegmentFileID) {
+			t.Fatalf("poisoned %s was not deleted after CompactStorage self-heal", f)
+		}
+	}
+
+	resp, err := col.SearchVectorIndex(VectorIndexSearchOptions{
+		IndexName:                 "embedding_graph",
+		Query:                     makeDeterministicUnitVec16(7*100 + 1),
+		QueryMode:                 VectorIndexQueryModeQuantizedRerank,
+		QuantizedIndexName:        "embedding_u8",
+		QuantizedRerankCandidates: 32,
+		TopK:                      5,
+		EfSearch:                  32,
+	})
+	if err != nil {
+		t.Fatalf("SearchVectorIndex after self-heal: %v", err)
+	}
+	if len(resp.Results) == 0 || string(resp.Results[0].ID) != "doc-0007" {
+		t.Fatalf("SearchVectorIndex after self-heal top-1 = %+v, want doc-0007", resp.Results)
+	}
+}
+
+func TestColumnStoreCompact_NonScalarVectorCollection_WritesIsolatedSegment(t *testing.T) {
+	dir := t.TempDir()
+	d, _, col := openNonScalarVectorCollectionForSeg1Test(t, dir)
+	ctx := context.Background()
+
+	insertNonScalarVectorBatch(t, col, 0, 30, 1)
+	if _, err := col.DeleteBatch([][]byte{[]byte("doc-0000"), []byte("doc-0001")}); err != nil {
+		t.Fatalf("DeleteBatch: %v", err)
+	}
+	insertNonScalarVectorBatch(t, col, 0, 2, 2)
+
+	compactStats, err := col.ColumnStoreCompact(ctx, ColumnStoreCompactOptions{
+		MergeInsertOnlyParts: true,
+	})
+	if err != nil {
+		t.Fatalf("ColumnStoreCompact: %v", err)
+	}
+	if !compactStats.Compacted {
+		t.Fatalf("expected ColumnStoreCompact to compact mutation parts")
+	}
+	for _, ref := range compactStats.PublishedRefs {
+		if ref.FileID == columnAssetM12ASegmentFileID {
+			t.Fatalf("compacted ref %+v reused shared segment file_id=%d", ref, columnAssetM12ASegmentFileID)
+		}
+	}
+
+	// Advancing durable fallback and running ColumnAssetGC WITHOUT CandidateRefs
+	// must cleanly delete segment-000001.tca with zero unknown segments.
+	if err := col.AdvanceColumnAssetDurableFallback(ctx); err != nil {
+		t.Fatalf("AdvanceColumnAssetDurableFallback: %v", err)
+	}
+	gcStats, err := col.ColumnAssetGC(ctx, ColumnAssetGCOptions{})
+	if err != nil {
+		t.Fatalf("ColumnAssetGC: %v", err)
+	}
+	if !gcStats.Plan.Complete || gcStats.Plan.Segments.Unknown != 0 || gcStats.SegmentsDeleted == 0 {
+		t.Fatalf("unexpected ColumnAssetGC stats: complete=%t unknown=%d deleted=%d",
+			gcStats.Plan.Complete, gcStats.Plan.Segments.Unknown, gcStats.SegmentsDeleted)
+	}
+	for _, f := range listSegmentFilesForCollection(t, d, col) {
+		if f == columnAssetSegmentFileName(columnAssetM12ASegmentFileID) {
+			t.Fatalf("shared %s still exists after isolated compaction + GC", f)
+		}
+	}
+}
