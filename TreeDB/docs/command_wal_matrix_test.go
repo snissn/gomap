@@ -103,6 +103,8 @@ func TestCommandWALSupportMatrixCoversCollectionMutators(t *testing.T) {
 		"Collection.UpdateBatchIfNoSecondaryUniqueIndexChanges",
 		"Collection.UpdateBSONSet",
 		"Collection.UpdateBSONSetBatchIfNoSecondaryUniqueIndexChanges",
+		"Collection.UpdateTemplateV1Patch",
+		"Collection.UpdateTemplateV1PatchBatch",
 	} {
 		requireMatrixEntry(t, matrix, "collections", entryPoint)
 	}

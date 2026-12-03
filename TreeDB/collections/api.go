@@ -278,6 +278,7 @@ type UpdateBatchItem struct {
 
 type updateBatchItem struct {
 	UpdateBatchItem
+	updateWithResolver            func(current []byte, resolver templateV1Resolver) ([]byte, bool, error)
 	typedProjection               *trustedFloat32Projection
 	typedRetained                 []byte
 	bsonSet                       bsonSetUpdate
@@ -20801,7 +20802,14 @@ func (c *Collection) buildUpdateBatchPlan(items []updateBatchItem, mode updateBa
 			}
 		} else if !item.hasBSONSet {
 			phaseStart = updateBatchStatsNow(detailedStats)
-			document, changedOne, err = callCollectionUpdateCallback(item.Update, current.value)
+			if item.updateWithResolver != nil {
+				resolver := plannerOptions.templateResolver
+				document, changedOne, err = callCollectionUpdateCallback(func(cur []byte) ([]byte, bool, error) {
+					return item.updateWithResolver(cur, resolver)
+				}, current.value)
+			} else {
+				document, changedOne, err = callCollectionUpdateCallback(item.Update, current.value)
+			}
 			stats.Callback += updateBatchStatsSince(detailedStats, phaseStart)
 			if err != nil {
 				_ = snap.Close()

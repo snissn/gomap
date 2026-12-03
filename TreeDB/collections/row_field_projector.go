@@ -59,6 +59,12 @@ type RowFieldProjectorOptions struct {
 	// Extract to parse it (disjunctive prefilter). Empty needles are ignored;
 	// if no non-empty needles remain, this option is a no-op.
 	RequiredAnyRawJSONSubstrings [][]byte
+
+	// NormalizeExtendedJSONNumbers normalizes single-key Extended JSON numeric
+	// wrapper objects ({"$numberInt":...}, {"$numberLong":...}, {"$numberDouble":...})
+	// into ProjectedScalarInt64 / ProjectedScalarFloat64 on JSON and template-v1
+	// documents, matching secondary index numeric extraction semantics.
+	NormalizeExtendedJSONNumbers bool
 }
 
 type projNeedle struct {
@@ -150,19 +156,20 @@ func (st *sharedProjectorTemplateState) release() error {
 // must be called on the parent and each clone when finished to release any
 // retained snapshot or native capture.
 type RowFieldProjector struct {
-	format             DocumentFormat
-	numPaths           int
-	root               *projectorPathNode
-	requiredNeedles    []projNeedle
-	requiredAnyNeedles []projNeedle
-	unescapeBuf        []byte
-	keyBuf             []byte
-	shared             *sharedProjectorTemplateState
-	templateByID       map[uint64]*templateV1Template
-	templatePlans      map[templateV1PlanKey]*templateV1NodePlan
-	lastRootID         uint64
-	lastRootPlan       *templateV1NodePlan
-	closed             bool
+	format                       DocumentFormat
+	numPaths                     int
+	root                         *projectorPathNode
+	requiredNeedles              []projNeedle
+	requiredAnyNeedles           []projNeedle
+	normalizeExtendedJSONNumbers bool
+	unescapeBuf                  []byte
+	keyBuf                       []byte
+	shared                       *sharedProjectorTemplateState
+	templateByID                 map[uint64]*templateV1Template
+	templatePlans                map[templateV1PlanKey]*templateV1NodePlan
+	lastRootID                   uint64
+	lastRootPlan                 *templateV1NodePlan
+	closed                       bool
 }
 
 func projSplitEscapedFieldPath(rawPath string) ([]string, error) {
@@ -402,11 +409,12 @@ func (c *Collection) newRowFieldProjectorWithBounds(paths []string, opts RowFiel
 	}
 
 	proj := &RowFieldProjector{
-		format:             format,
-		numPaths:           len(paths),
-		root:               root,
-		requiredNeedles:    needles,
-		requiredAnyNeedles: anyNeedles,
+		format:                       format,
+		numPaths:                     len(paths),
+		root:                         root,
+		requiredNeedles:              needles,
+		requiredAnyNeedles:           anyNeedles,
+		normalizeExtendedJSONNumbers: opts.NormalizeExtendedJSONNumbers,
 	}
 	if format == DocumentFormatTemplateV1 {
 		shared := &sharedProjectorTemplateState{
@@ -438,11 +446,12 @@ func (p *RowFieldProjector) Clone() (*RowFieldProjector, error) {
 		return nil, backenddb.ErrClosed
 	}
 	clone := &RowFieldProjector{
-		format:             p.format,
-		numPaths:           p.numPaths,
-		root:               p.root,
-		requiredNeedles:    p.requiredNeedles,
-		requiredAnyNeedles: p.requiredAnyNeedles,
+		format:                       p.format,
+		numPaths:                     p.numPaths,
+		root:                         p.root,
+		requiredNeedles:              p.requiredNeedles,
+		requiredAnyNeedles:           p.requiredAnyNeedles,
+		normalizeExtendedJSONNumbers: p.normalizeExtendedJSONNumbers,
 	}
 	if p.shared != nil {
 		if !p.shared.retain() {
@@ -714,12 +723,20 @@ func (p *RowFieldProjector) scanJSONObject(doc []byte, pos *int, node *projector
 		} else {
 			ch := doc[i]
 			if ch == '{' {
+				valScalar := ProjectedScalar{Kind: ProjectedScalarOther}
+				extEnd := -1
+				if p.normalizeExtendedJSONNumbers && len(child.slotIndices) > 0 {
+					if sc, endPos, ok := p.tryParseJSONExtendedNumericObject(doc, i); ok {
+						valScalar = sc
+						extEnd = endPos
+					}
+				}
 				for _, slot := range child.slotIndices {
 					if out[slot].Kind == ProjectedScalarMissing {
 						foundTotal++
 						remaining--
 					}
-					out[slot] = ProjectedScalar{Kind: ProjectedScalarOther}
+					out[slot] = valScalar
 				}
 				if len(child.children) > 0 {
 					subSlots := child.totalSlots - len(child.slotIndices)
@@ -738,11 +755,15 @@ func (p *RowFieldProjector) scanJSONObject(doc []byte, pos *int, node *projector
 						return foundTotal, nil
 					}
 				} else if needAdvance || remaining > 0 {
-					next, err := skipJSONValue(doc, i)
-					if err != nil {
-						return foundTotal, err
+					if extEnd >= 0 {
+						i = extEnd
+					} else {
+						next, err := skipJSONValue(doc, i)
+						if err != nil {
+							return foundTotal, err
+						}
+						i = next
 					}
-					i = next
 				}
 			} else if len(child.slotIndices) > 0 {
 				descSlots := child.totalSlots - len(child.slotIndices)
@@ -1366,12 +1387,24 @@ func (p *RowFieldProjector) extractTemplateV1Value(raw []byte, pos *int, child *
 		}
 		return nil
 	case templateV1KindObject:
-		for _, slot := range child.slotIndices {
-			out[slot] = ProjectedScalar{Kind: ProjectedScalarOther}
-		}
 		id, err := readTemplateV1TemplateID(raw, pos)
 		if err != nil {
 			return fmt.Errorf("collections: malformed template-v1 object: %w", err)
+		}
+		valScalar := ProjectedScalar{Kind: ProjectedScalarOther}
+		if p.normalizeExtendedJSONNumbers && len(child.slotIndices) > 0 {
+			tpl, tplErr := p.lookupTemplate(id)
+			if tplErr != nil {
+				return tplErr
+			}
+			if len(tpl.fields) == 1 && isExtendedJSONNumberField(tpl.fields[0]) {
+				if sc, ok := parseTemplateV1ExtendedNumericField(tpl.fields[0], raw[*pos:]); ok {
+					valScalar = sc
+				}
+			}
+		}
+		for _, slot := range child.slotIndices {
+			out[slot] = valScalar
 		}
 		if len(child.children) > 0 {
 			return p.extractTemplateV1Object(id, raw, pos, child, out, needAdvance)
@@ -1390,12 +1423,28 @@ func (p *RowFieldProjector) extractTemplateV1Value(raw []byte, pos *int, child *
 		}
 		return nil
 	case templateV1KindSlottedObject:
-		for _, slot := range child.slotIndices {
-			out[slot] = ProjectedScalar{Kind: ProjectedScalarOther}
-		}
 		ref, err := td1sReadStoredSlottedObject(raw, pos)
 		if err != nil {
 			return err
+		}
+		valScalar := ProjectedScalar{Kind: ProjectedScalarOther}
+		if p.normalizeExtendedJSONNumbers && len(child.slotIndices) > 0 {
+			tpl, tplErr := p.lookupTemplate(ref.templateID)
+			if tplErr != nil {
+				return tplErr
+			}
+			if len(tpl.fields) == 1 && isExtendedJSONNumberField(tpl.fields[0]) {
+				_, fieldValues, splitErr := td1sSplitSlottedBody(ref.values, ref.wide, 1)
+				if splitErr != nil {
+					return splitErr
+				}
+				if sc, ok := parseTemplateV1ExtendedNumericField(tpl.fields[0], fieldValues); ok {
+					valScalar = sc
+				}
+			}
+		}
+		for _, slot := range child.slotIndices {
+			out[slot] = valScalar
 		}
 		if len(child.children) > 0 {
 			return p.projExtractSlottedObject(ref.templateID, ref.values, ref.wide, child, out)
@@ -1594,4 +1643,85 @@ func (p *RowFieldProjector) scanBSONObject(doc []byte, node *projectorPathNode, 
 		}
 	}
 	return nil
+}
+
+func parseExtendedJSONNumericScalar(field, raw string) (ProjectedScalar, bool) {
+	switch field {
+	case "$numberInt", "$numberLong":
+		v, err := parseJSONInt64IndexValue(raw)
+		if err != nil {
+			return ProjectedScalar{}, false
+		}
+		return ProjectedScalar{Kind: ProjectedScalarInt64, Int64: v}, true
+	case "$numberDouble":
+		f, err := parseJSONDoubleIndexValue(raw)
+		if err != nil {
+			return ProjectedScalar{}, false
+		}
+		if f == 0 {
+			f = 0
+		}
+		return ProjectedScalar{Kind: ProjectedScalarFloat64, Float64: f}, true
+	default:
+		return ProjectedScalar{}, false
+	}
+}
+
+func (p *RowFieldProjector) tryParseJSONExtendedNumericObject(doc []byte, pos int) (ProjectedScalar, int, bool) {
+	n := len(doc)
+	if pos >= n || doc[pos] != '{' {
+		return ProjectedScalar{}, 0, false
+	}
+	i := skipJSONWhitespace(doc, pos+1)
+	if i >= n || doc[i] != '"' {
+		return ProjectedScalar{}, 0, false
+	}
+	keyBytes, next, err := p.scanJSONKey(doc, i)
+	if err != nil {
+		return ProjectedScalar{}, 0, false
+	}
+	var field string
+	switch {
+	case bytes.Equal(keyBytes, []byte("$numberInt")):
+		field = "$numberInt"
+	case bytes.Equal(keyBytes, []byte("$numberLong")):
+		field = "$numberLong"
+	case bytes.Equal(keyBytes, []byte("$numberDouble")):
+		field = "$numberDouble"
+	default:
+		return ProjectedScalar{}, 0, false
+	}
+	i = skipJSONWhitespace(doc, next)
+	if i >= n || doc[i] != ':' {
+		return ProjectedScalar{}, 0, false
+	}
+	i = skipJSONWhitespace(doc, i+1)
+	if i >= n || doc[i] != '"' {
+		return ProjectedScalar{}, 0, false
+	}
+	strVal, valNext, err := p.parseJSONScalar(doc, i, false)
+	if err != nil || strVal.Kind != ProjectedScalarString {
+		return ProjectedScalar{}, 0, false
+	}
+	i = skipJSONWhitespace(doc, valNext)
+	if i >= n || doc[i] != '}' {
+		return ProjectedScalar{}, 0, false
+	}
+	sc, ok := parseExtendedJSONNumericScalar(field, string(strVal.Bytes))
+	if !ok {
+		return ProjectedScalar{}, 0, false
+	}
+	return sc, i + 1, true
+}
+
+func parseTemplateV1ExtendedNumericField(field string, raw []byte) (ProjectedScalar, bool) {
+	if len(raw) == 0 || raw[0] != templateV1KindString {
+		return ProjectedScalar{}, false
+	}
+	pos := 1
+	n, err := readTemplateV1Uvarint(raw, &pos)
+	if err != nil || n > uint64(len(raw)-pos) {
+		return ProjectedScalar{}, false
+	}
+	return parseExtendedJSONNumericScalar(field, string(raw[pos:pos+int(n)]))
 }
