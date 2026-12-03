@@ -43,9 +43,18 @@ func main() {
 		}
 		return
 	}
-	op, _ := strconv.Atoi(os.Args[3])
+	if len(os.Args) != 6 || os.Args[2] != "run" {
+		panic("direct directory run op width total")
+	}
+	op, err := strconv.Atoi(os.Args[3])
+	if err != nil {
+		panic(err)
+	}
 	b, _ := strconv.Atoi(os.Args[4])
-	total, _ := strconv.Atoi(os.Args[5])
+	total, e := strconv.Atoi(os.Args[5])
+	if e != nil || (op != 0 && op != 1) || b < 1 || b > 1024 || ops.N%b != 0 || total < 1 || total%b != 0 {
+		panic("invalid run dimensions")
+	}
 	// Prepare the identical application-owned key/value strings outside the timed region.
 	k, v := ops.Buffer(ops.N, 0, true)
 	if op == 1 {

@@ -13,10 +13,19 @@ import (
 
 func main() {
 	ctx := context.Background()
+	if len(os.Args) != 7 || os.Args[2] != "run" {
+		panic("wasmhost directory run op width total guest.wasm")
+	}
 	p := os.Args[1]
-	op, _ := strconv.Atoi(os.Args[3])
+	op, err := strconv.Atoi(os.Args[3])
+	if err != nil {
+		panic(err)
+	}
 	b, _ := strconv.Atoi(os.Args[4])
-	total, _ := strconv.Atoi(os.Args[5])
+	total, e := strconv.Atoi(os.Args[5])
+	if e != nil || (op != 0 && op != 1) || b < 1 || b > 1024 || ops.N%b != 0 || total < 1 || total%b != 0 {
+		panic("invalid run dimensions")
+	}
 	d, e := ops.Open(p)
 	if e != nil {
 		panic(e)
@@ -26,35 +35,10 @@ func main() {
 			panic(e)
 		}
 	}()
-	// The guest gets only this store. No file/path import or WASI access. Host bounds checks both buffers.
+	// The guest gets only this store. No file/path import or WASI access.
 	r := wazero.NewRuntime(ctx)
 	defer r.Close(ctx)
-	invoke := func(m api.Module, h uint64, op, n, kw, vw, k, v uint32) int32 {
-		if h != 1 || !ops.ValidShape(int(n), int(kw), int(vw)) {
-			return ops.Invalid
-		}
-		kb, ok := m.Memory().Read(k, n*kw)
-		if !ok {
-			return ops.Invalid
-		}
-		if vw != 0 && uint64(k) < uint64(v)+uint64(n*vw) && uint64(v) < uint64(k)+uint64(n*kw) {
-			return ops.Invalid
-		}
-		vb, ok := m.Memory().Read(v, n*vw)
-		if !ok {
-			return ops.Invalid
-		}
-		return ops.IO(d, int(op), int(n), int(kw), int(vw), kb, vb)
-	}
-	// Use the low-level operand stack rather than reflecting on a Go function for each key.
-	// Offsets and i32 arguments are validated in invoke above before any byte is borrowed.
-	args := []api.ValueType{api.ValueTypeI64, api.ValueTypeI32, api.ValueTypeI32, api.ValueTypeI32, api.ValueTypeI32, api.ValueTypeI32, api.ValueTypeI32}
-	result := []api.ValueType{api.ValueTypeI32}
-	_, e = r.NewHostModuleBuilder("treedb").NewFunctionBuilder().WithGoModuleFunction(api.GoModuleFunc(
-		func(_ context.Context, m api.Module, s []uint64) {
-			s[0] = uint64(uint32(invoke(m, s[0], uint32(s[1]), uint32(s[2]), uint32(s[3]), uint32(s[4]), uint32(s[5]), uint32(s[6]))))
-		}), args, result).Export("tdb_io").Instantiate(ctx)
-	if e != nil {
+	if e := installStorageImport(ctx, r, d); e != nil {
 		panic(e)
 	}
 	wasm, e := os.ReadFile(os.Args[6])
@@ -99,4 +83,38 @@ func main() {
 	if os.Getenv("EXIT_WITHOUT_CLOSE") == "1" {
 		os.Exit(23)
 	}
+}
+
+// installStorageImport hosts one TreeDB capability; only synchronous returned values cross back.
+func installStorageImport(ctx context.Context, r wazero.Runtime, d *ops.DB) error {
+	invoke := func(m api.Module, h uint64, op, n, kw, vw, k, v uint32) int32 {
+		if h != 1 || !ops.ValidShape(int(n), int(kw), int(vw)) {
+			return ops.Invalid
+		}
+		mem := m.ExportedMemory("memory")
+		if mem == nil {
+			return ops.Invalid
+		}
+		kb, ok := mem.Read(k, n*kw)
+		if !ok {
+			return ops.Invalid
+		}
+		if vw != 0 && uint64(k) < uint64(v)+uint64(n*vw) && uint64(v) < uint64(k)+uint64(n*kw) {
+			return ops.Invalid
+		}
+		vb, ok := mem.Read(v, n*vw)
+		if !ok {
+			return ops.Invalid
+		}
+		return ops.IO(d, int(op), int(n), int(kw), int(vw), kb, vb)
+	}
+	// Use the low-level operand stack rather than reflecting on a Go function for each key.
+	// Offsets and i32 arguments are validated in invoke above before any byte is borrowed.
+	args := []api.ValueType{api.ValueTypeI64, api.ValueTypeI32, api.ValueTypeI32, api.ValueTypeI32, api.ValueTypeI32, api.ValueTypeI32, api.ValueTypeI32}
+	result := []api.ValueType{api.ValueTypeI32}
+	_, err := r.NewHostModuleBuilder("treedb").NewFunctionBuilder().WithGoModuleFunction(api.GoModuleFunc(
+		func(_ context.Context, m api.Module, s []uint64) {
+			s[0] = uint64(uint32(invoke(m, s[0], uint32(s[1]), uint32(s[2]), uint32(s[3]), uint32(s[4]), uint32(s[5]), uint32(s[6]))))
+		}), args, result).Export("tdb_io").Instantiate(ctx)
+	return err
 }
