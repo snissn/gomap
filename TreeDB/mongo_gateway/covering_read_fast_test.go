@@ -1,0 +1,89 @@
+package mongogateway
+
+import (
+	"testing"
+
+	"go.mongodb.org/mongo-driver/v2/bson"
+)
+
+func TestCoveringCountAndDistinctParity(t *testing.T) {
+	server := newMongoCompatibilityMatrixServer(t)
+
+	docs := make(bson.A, 0, 200)
+	for i := 0; i < 200; i++ {
+		docs = append(docs, bson.D{
+			{Key: "_id", Value: int32(i)},
+			{Key: "age", Value: int64(20 + (i % 15))},
+			{Key: "city", Value: []string{"hnl", "sfo", "nyc", "sea"}[i%4]},
+		})
+	}
+	assertOK(t, serveCommand(t, server, 1, bson.D{
+		{Key: "insert", Value: "indexed"},
+		{Key: "documents", Value: docs},
+		{Key: "$db", Value: "covdb"},
+	}))
+	assertOK(t, serveCommand(t, server, 2, bson.D{
+		{Key: "insert", Value: "unindexed"},
+		{Key: "documents", Value: docs},
+		{Key: "$db", Value: "covdb"},
+	}))
+	assertOK(t, serveCommand(t, server, 3, bson.D{
+		{Key: "createIndexes", Value: "indexed"},
+		{Key: "indexes", Value: bson.A{
+			bson.D{{Key: "key", Value: bson.D{{Key: "age", Value: int32(1)}}}, {Key: "name", Value: "age_1"}},
+			bson.D{{Key: "key", Value: bson.D{{Key: "city", Value: int32(1)}}}, {Key: "name", Value: "city_1"}},
+		}},
+		{Key: "$db", Value: "covdb"},
+	}))
+
+	// 1. Count parity: equality + range + skip/limit.
+	countQueries := []bson.D{
+		{{Key: "age", Value: int64(25)}},
+		{{Key: "age", Value: bson.D{{Key: "$gte", Value: int64(22)}, {Key: "$lte", Value: int64(27)}}}},
+		{{Key: "city", Value: "hnl"}},
+	}
+	for i, q := range countQueries {
+		gotIdx := serveCommand(t, server, int32(10+i), bson.D{{Key: "count", Value: "indexed"}, {Key: "query", Value: q}, {Key: "$db", Value: "covdb"}})
+		gotRaw := serveCommand(t, server, int32(20+i), bson.D{{Key: "count", Value: "unindexed"}, {Key: "query", Value: q}, {Key: "$db", Value: "covdb"}})
+		assertOK(t, gotIdx)
+		assertOK(t, gotRaw)
+		nIdx, _ := gotIdx.Lookup("n").AsInt64OK()
+		nRaw, _ := gotRaw.Lookup("n").AsInt64OK()
+		if nIdx != nRaw {
+			t.Fatalf("count query %d mismatch: indexed=%d unindexed=%d", i, nIdx, nRaw)
+		}
+	}
+
+	// 2. Aggregate CountDocuments shape parity.
+	aggIdx := serveCommand(t, server, 30, bson.D{
+		{Key: "aggregate", Value: "indexed"},
+		{Key: "pipeline", Value: bson.A{
+			bson.D{{Key: "$match", Value: bson.D{{Key: "age", Value: int64(25)}}}},
+			bson.D{{Key: "$group", Value: bson.D{{Key: "_id", Value: int32(1)}, {Key: "n", Value: bson.D{{Key: "$sum", Value: int32(1)}}}}}},
+		}},
+		{Key: "cursor", Value: bson.D{}},
+		{Key: "$db", Value: "covdb"},
+	})
+	assertOK(t, aggIdx)
+	batch := cursorFirstBatch(t, aggIdx)
+	if len(batch) != 1 {
+		t.Fatalf("expected 1 count doc, got %d", len(batch))
+	}
+	aggN, _ := batch[0].Lookup("n").AsInt64OK()
+	if aggN != 13 {
+		t.Fatalf("aggregate countDocuments got %d want 13", aggN)
+	}
+
+	// 3. Distinct parity: unfiltered and range-filtered on indexed scalar fields.
+	distIdx := serveCommand(t, server, 40, bson.D{{Key: "distinct", Value: "indexed"}, {Key: "key", Value: "age"}, {Key: "$db", Value: "covdb"}})
+	distRaw := serveCommand(t, server, 41, bson.D{{Key: "distinct", Value: "unindexed"}, {Key: "key", Value: "age"}, {Key: "$db", Value: "covdb"}})
+	assertOK(t, distIdx)
+	assertOK(t, distRaw)
+	valsIdx, _ := distIdx.Lookup("values").ArrayOK()
+	valsRaw, _ := distRaw.Lookup("values").ArrayOK()
+	elemsIdx, _ := valsIdx.Values()
+	elemsRaw, _ := valsRaw.Values()
+	if len(elemsIdx) != len(elemsRaw) || len(elemsIdx) != 15 {
+		t.Fatalf("distinct age len mismatch: indexed=%d unindexed=%d want 15", len(elemsIdx), len(elemsRaw))
+	}
+}

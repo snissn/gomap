@@ -53,6 +53,11 @@ func (s *Server) countResponse(ctx context.Context, command wire.Document) (wire
 	if err != nil {
 		return commandError(commandCodeBadValue, "BadValue", err.Error())
 	}
+	if n, handled, err := tryCoveringCount(ctx, col, predicates, orBranches, norBranches, int(skip), int(limit)); err != nil {
+		return commandError(commandCodeBadValue, "BadValue", err.Error())
+	} else if handled {
+		return marshalDocument(bson.D{{Key: "n", Value: n}, {Key: "ok", Value: 1.0}})
+	}
 	result, err := s.executeFind(col, finalizeFindPlan(findPlan{predicates: predicates, orBranches: orBranches, norBranches: norBranches, skip: skip, limit: limit}))
 	if err != nil {
 		return commandError(commandCodeBadValue, "BadValue", err.Error())
@@ -95,6 +100,11 @@ func (s *Server) distinctResponse(ctx context.Context, command wire.Document) (w
 	if err != nil {
 		return commandError(commandCodeBadValue, "BadValue", err.Error())
 	}
+	if values, handled, err := tryCoveringDistinct(ctx, col, field, predicates, orBranches, norBranches); err != nil {
+		return commandError(commandCodeBadValue, "BadValue", err.Error())
+	} else if handled {
+		return marshalDocument(bson.D{{Key: "values", Value: values}, {Key: "ok", Value: 1.0}})
+	}
 	result, err := s.executeFind(col, finalizeFindPlan(findPlan{predicates: predicates, orBranches: orBranches, norBranches: norBranches}))
 	if err != nil {
 		return commandError(commandCodeBadValue, "BadValue", err.Error())
@@ -116,6 +126,7 @@ func (s *Server) distinctValues(docs []wire.Document, field string) (bson.A, err
 	equalityComparisons := 0
 	outputBytes := findBatchOverheadBytes
 	maxOutputBytes := s.maxFindBatchBytes()
+	var keyScratch [64]byte
 	for _, doc := range docs {
 		value := bson.Raw(doc).Lookup(field)
 		if value.IsZero() {
@@ -126,10 +137,18 @@ func (s *Server) distinctValues(docs []wire.Document, field string) (bson.A, err
 			if seenValues > limit {
 				return fmt.Errorf("Mongo gateway distinct requires a bounded value scan and exceeded %d values", limit)
 			}
-			key := string(append([]byte{byte(candidate.Type)}, candidate.Value...))
-			if _, ok := exact[key]; ok {
+			var keyBuf []byte
+			if 1+len(candidate.Value) <= len(keyScratch) {
+				keyBuf = keyScratch[:1+len(candidate.Value)]
+			} else {
+				keyBuf = make([]byte, 1+len(candidate.Value))
+			}
+			keyBuf[0] = byte(candidate.Type)
+			copy(keyBuf[1:], candidate.Value)
+			if _, ok := exact[string(keyBuf)]; ok {
 				return nil
 			}
+			key := string(keyBuf)
 			duplicate := false
 			for _, existing := range rawValues {
 				if !rawValuesMayNeedSemanticEquality(candidate, existing) {
@@ -273,6 +292,30 @@ func (s *Server) aggregateResponse(ctx context.Context, command wire.Document, c
 	}
 	plan = finalizeFindPlan(plan)
 	stages = stages[consumed:]
+	if len(stages) == 1 && (stages[0].name == "$count" || stages[0].name == "$group") && plan.sort.field == "" && len(plan.sort.terms) == 0 {
+		if n, handled, err := tryCoveringCount(ctx, col, plan.predicates, plan.orBranches, plan.norBranches, int(plan.skip), int(plan.limit)); err == nil && handled {
+			var countDocs []wire.Document
+			if n > 0 {
+				var row bson.D
+				if stages[0].name == "$group" {
+					row = bson.D{{Key: "_id", Value: int32(1)}, {Key: stages[0].countField, Value: n}}
+				} else {
+					row = bson.D{{Key: stages[0].countField, Value: n}}
+				}
+				docBytes, marshalErr := marshalDocument(row)
+				if marshalErr != nil {
+					return commandError(commandCodeBadValue, "BadValue", marshalErr.Error())
+				}
+				countDocs = []wire.Document{docBytes}
+			}
+			ns := db + "." + collection
+			cursorID, firstBatch, cursorErr := s.openCursor(ns, countDocs, compiledProjection{}, int(batchSize), batchSizeSet, defaultCursorBatchSize, cursorOwner)
+			if cursorErr != nil {
+				return commandError(commandCodeBadValue, "BadValue", cursorErr.Error())
+			}
+			return marshalCursorResponseWithID(ns, cursorID, "firstBatch", firstBatch)
+		}
+	}
 	result, err := s.executeFind(col, plan)
 	if err != nil {
 		return commandError(commandCodeBadValue, "BadValue", err.Error())
