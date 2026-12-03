@@ -399,10 +399,39 @@ func (c *Collection) planTypedStorageCompaction(ctx context.Context) (TypedStora
 		stats.RemainingRewriteSegments = rwDry.SegmentsEligible
 		stats.RemainingRewriteBytes = rwDry.BytesReclaimable
 	}
+	if !gcDry.Plan.Complete && gcDry.Plan.Segments.Unknown > 0 && summary.liveRows > 0 && c.nativeJSON == nil && ordinaryColumnStableAuthorityEnabled() {
+		evacuate, err := c.columnAssetHasLiveRefInUnknownSegment(ctx)
+		if err != nil {
+			return stats, err
+		}
+		if evacuate {
+			stats.PartCompactionNeeded = true
+			stats.RemainingPartCompactionDebt = true
+		}
+	}
 	if !stats.RemainingPartCompactionDebt && summary.staleEmptyCapturedBase {
 		stats.RemainingPartCompactionDebt = true
 	}
 	return stats, nil
+}
+
+func (c *Collection) columnAssetHasLiveRefInUnknownSegment(ctx context.Context) (bool, error) {
+	detailed, err := c.ColumnAssetGC(ctx, ColumnAssetGCOptions{
+		DryRun:         true,
+		SegmentDetails: true,
+	})
+	if err != nil {
+		return false, err
+	}
+	if detailed.Plan.Complete || detailed.Plan.Segments.Unknown == 0 {
+		return false, nil
+	}
+	for _, seg := range detailed.Plan.SegmentEntries {
+		if seg.Status == ColumnAssetReachabilitySegmentUnknown && seg.ProtectedBytes > 0 {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (c *Collection) builtColumnGraphVectorIndexNames(ctx context.Context) ([]string, error) {
@@ -500,8 +529,10 @@ func (c *Collection) compactTypedStorage(ctx context.Context, opts CompactStorag
 		if err != nil {
 			return stats, err
 		}
+		forceEvacuate := !summary.partCompactionNeeded && c.nativeJSON == nil
 		compactStats, err := c.ColumnStoreCompact(ctx, ColumnStoreCompactOptions{
-			MergeInsertOnlyParts: true,
+			MergeInsertOnlyParts: !forceEvacuate,
+			Force:                forceEvacuate,
 		})
 		if err != nil {
 			return stats, err
@@ -635,7 +666,13 @@ func (c *Collection) compactTypedStorage(ctx context.Context, opts CompactStorag
 		}
 	}
 
-	if stats.RewriteSegmentsRewritten > 0 || stats.VectorIndexesRebuilt > 0 {
+	needsGC := stats.PartsCompacted || stats.RewriteSegmentsRewritten > 0 || stats.VectorIndexesRebuilt > 0 || gcDry.SegmentsEligible > 0
+	if needsGC && (rootpublication.StableRelativeNamespaceSupported() || opts.Mode == backenddb.CompactStorageExhaustive) {
+		if err := c.AdvanceColumnAssetDurableFallback(ctx); err != nil {
+			return stats, err
+		}
+		stats.DurableFallbackAdvanced = true
+		gcOpts := ColumnAssetGCOptions{CandidateRefs: allSuperseded}
 		gcDry, err = c.ColumnAssetGC(ctx, ColumnAssetGCOptions{
 			DryRun:        true,
 			CandidateRefs: allSuperseded,
@@ -643,17 +680,21 @@ func (c *Collection) compactTypedStorage(ctx context.Context, opts CompactStorag
 		if err != nil {
 			return stats, err
 		}
-	}
-
-	if gcDry.SegmentsEligible > 0 {
-		if rootpublication.StableRelativeNamespaceSupported() || opts.Mode == backenddb.CompactStorageExhaustive {
-			if err := c.AdvanceColumnAssetDurableFallback(ctx); err != nil {
+		if !gcDry.Plan.Complete && len(allSuperseded) > 0 &&
+			gcDry.Plan.Sources.PinnedRefs == 0 &&
+			!c.columnAssetReachabilityOlderSnapshotPinned(gcDry.Plan.PlanCommitSeq) {
+			// After durable fallback advances and no older snapshot predates
+			// the compacted manifest, unreferenced whole segments (including
+			// evacuated shared segments with untracked dead prefixes) are
+			// reclaimable without injecting partial CandidateRefs ranges.
+			gcOpts = ColumnAssetGCOptions{}
+			gcDry, err = c.ColumnAssetGC(ctx, ColumnAssetGCOptions{DryRun: true})
+			if err != nil {
 				return stats, err
 			}
-			stats.DurableFallbackAdvanced = true
-			gcStats, err := c.runColumnAssetGCWithStaleRetry(ctx, ColumnAssetGCOptions{
-				CandidateRefs: allSuperseded,
-			})
+		}
+		if gcDry.SegmentsEligible > 0 {
+			gcStats, err := c.runColumnAssetGCWithStaleRetry(ctx, gcOpts)
 			if err != nil {
 				return stats, err
 			}

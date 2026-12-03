@@ -31,6 +31,11 @@ type ColumnStoreCompactOptions struct {
 	// TypedColumnCompression optionally overrides declared-column granule
 	// compression (e.g. zstd) for merged parts built during compaction.
 	TypedColumnCompression ColumnStoreTypedColumnCompression
+	// Force rewrites the active manifest into a fresh isolated generation even
+	// when there are no mutation parts or insert-only merge windows (for
+	// example, to evacuate live parts out of a shared segment with unknown
+	// prefix bytes so ColumnAssetGC can reclaim it).
+	Force bool
 }
 
 var (
@@ -219,7 +224,7 @@ func (c *Collection) columnStoreCompact(ctx context.Context, opts ColumnStoreCom
 	stats.PreviousGeneration = state.manifest.Generation
 	stats.ManifestRecordsBefore = len(state.records)
 
-	if opts.MergeInsertOnlyParts && state.cfg.PhysicalMutationParts == 0 {
+	if !opts.Force && opts.MergeInsertOnlyParts && state.cfg.PhysicalMutationParts == 0 {
 		forceRecompress := opts.TypedColumnCompression != "" && opts.TypedColumnCompression != state.cfg.TypedColumnCompression
 		windows, hasMutation, err := planInsertOnlyCompactionMergeWindows(state.records, opts.TargetMergedPartRows, forceRecompress)
 		if err != nil {
@@ -240,7 +245,7 @@ func (c *Collection) columnStoreCompact(ctx context.Context, opts ColumnStoreCom
 	stats.RowsScanned = visibilityDiag.RowsScanned
 	stats.DeletedRows = visibilityDiag.DeletedRows
 	stats.PhysicalBytesRead = visibilityDiag.PhysicalBytesScanned
-	if visibilityDiag.MutationParts == 0 && state.cfg.PhysicalMutationParts == 0 {
+	if !opts.Force && visibilityDiag.MutationParts == 0 && state.cfg.PhysicalMutationParts == 0 {
 		return stats, nil
 	}
 	stats.RowsCompacted = len(rows)
@@ -572,13 +577,29 @@ func (c *Collection) prepareColumnStoreCompactionAssets(state columnStoreCompact
 		declaredRows:      rows,
 		declaredRowsReady: true,
 	}
-	return c.prepareColumnPhysicalAssetRowsForCommand(prepared, input, ColumnPublishAssetPrepareInput{
+	return c.prepareColumnPhysicalAssetRowsForCompaction(prepared, input, ColumnPublishAssetPrepareInput{
 		Collection:        state.meta.Name,
 		ColumnStore:       state.cfg,
 		Operation:         ColumnPublishOperationInsert,
 		AppliedCommandLSN: state.cfg.RecoveryAuthoritativeAppliedCommandLSN,
 		CurrentManifest:   state.cfg.ActiveManifest,
 	}, rows)
+}
+
+// prepareColumnPhysicalAssetRowsForCompaction writes compacted column assets
+// into a fresh isolated segment (when stable namespace authority is supported)
+// so compaction never appends back into the shared segment-000001.tca file
+// containing superseded parts.
+func (c *Collection) prepareColumnPhysicalAssetRowsForCompaction(prepared ColumnPublishPreparedAssets, input columnWritePublishInput, hookInput ColumnPublishAssetPrepareInput, rows []columnDeclaredRow) (ColumnPublishPreparedAssets, error) {
+	generation := uint64(1)
+	if hookInput.CurrentManifest != nil {
+		generation = hookInput.CurrentManifest.Generation + 1
+	}
+	return (columnPhysicalAssetBuildContext{
+		rootDir:      c.db.ColumnAssetRootDir(),
+		registry:     c.db.StableResourceIdentityPinRegistry(),
+		singleOutput: ordinaryColumnStableAuthorityEnabled(),
+	}).prepareRows(prepared, input, hookInput, rows, nil, nil, generation, columnPhysicalRowAssetPartID+input.partIDOffset, typedColumnPartAssetPartID)
 }
 
 func columnStoreCompactionUpdatedMeta(base CollectionMeta, identity ColumnManifestIdentity) (CollectionMeta, error) {
