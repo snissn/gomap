@@ -28,7 +28,7 @@ import (
 const (
 	primary   = 1
 	secondary = 2
-	maxFrame  = 2 << 20
+	maxFrame  = 4 << 20
 
 	scanFlagReverse       = 0x01
 	scanFlagOmitPayload   = 0x02
@@ -37,7 +37,7 @@ const (
 	frameHeaderLen = 40
 	maxCursors     = 16
 	maxReadCache   = 256
-	maxRetainOut   = 512 << 10
+	maxRetainOut   = 1536 << 10
 	maxRetainTmp   = 128 << 10
 
 	defaultPointerThreshold = 1536
@@ -74,6 +74,7 @@ type cursorSlot struct {
 	snap        td.Snapshot // non-nil only for one-shot read-only snapshot cursors
 	kind        byte
 	omitPayload bool
+	pageNum     uint32
 	isEcho      bool
 	echoReverse bool
 	echoNext    int64
@@ -670,7 +671,7 @@ func (s *conn) dispatch(b []byte, out []byte) ([]byte, error) {
 		}
 		n := le.Uint32(p)
 		p = p[4:]
-		if n == 0 || n > 256 {
+		if n == 0 || n > 512 {
 			return nil, errBadRequest
 		}
 		if n > 1 {
@@ -802,9 +803,24 @@ func (s *conn) pageSlot(out []byte, slot int) ([]byte, bool, error) {
 	out = add32(out, 0)
 	n := 0
 
+	maxRows := 128
+	maxBytes := 256 << 10
+	if c.pageNum == 0 {
+		if c.omitPayload {
+			maxRows = 512
+		}
+	} else {
+		if c.omitPayload {
+			maxRows = 4096
+		} else {
+			maxRows = 256
+			maxBytes = 1 << 20
+		}
+	}
+
 	if c.isEcho {
 		done := false
-		for n < 128 && len(out)-frameHeaderLen < (256<<10) {
+		for n < maxRows && len(out)-frameHeaderLen < maxBytes {
 			id := c.echoNext
 			out = appendWireRow(out, id, echoBucket(id), echoPayload, c.omitPayload)
 			n++
@@ -826,6 +842,8 @@ func (s *conn) pageSlot(out []byte, slot int) ([]byte, bool, error) {
 		if done {
 			flags |= 1 << 31
 			s.closeSlot(slot)
+		} else {
+			c.pageNum++
 		}
 		le.PutUint32(out[at:], flags)
 		return out, done, nil
@@ -838,7 +856,7 @@ func (s *conn) pageSlot(out []byte, slot int) ([]byte, bool, error) {
 		src = s.tx
 	}
 
-	for c.it.Valid() && n < 128 && len(out)-frameHeaderLen < (256<<10) {
+	for c.it.Valid() && n < maxRows && len(out)-frameHeaderLen < maxBytes {
 		k := c.it.Key()
 		if c.kind == primary && len(k) == 9 {
 			id := decodeInt64(k[1:])
@@ -886,6 +904,8 @@ func (s *conn) pageSlot(out []byte, slot int) ([]byte, bool, error) {
 	if terminal {
 		flags |= 1 << 31
 		s.closeSlot(slot)
+	} else {
+		c.pageNum++
 	}
 	le.PutUint32(out[at:], flags)
 	return out, terminal, nil
@@ -1025,6 +1045,8 @@ func session(c net.Conn, db *td.DB, secret string) {
 func defaultOwnerOptions(dir string) td.Options {
 	o := td.OptionsFor(td.ProfileCommandWALDurable, dir)
 	o.MemtableMode = "cow_btree"
+	o.COWMemtableLimits = td.StandaloneCOWMemtableLimits()
+	o.LeafPageReadCacheEntries = 32768
 	o.IndexOuterLeavesInValueLog = false
 	o.ValueLog.PointerThreshold = defaultPointerThreshold
 	o.ValueLog.Compression = td.ValueLogCompressionOff

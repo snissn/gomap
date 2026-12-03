@@ -15,7 +15,7 @@
 | `ValueLogCompressionBlock` | 160.0 ms | 17.85 µs | 19.08 µs | 8.10 MiB |
 | `ValueLogCompressionAuto` | 171.0 ms | 21.31 µs | 19.37 µs | 8.10 MiB |
 
-- **Memtable sharding:** `o.MemtableMode = "cow_btree"`, `o.IndexOuterLeavesInValueLog = false`, `o.MemtableShards = 1` (benchmarked `1` vs `2` vs `4`: 1 shard won 1-client point `5.45 µs` vs `6.24/6.11 µs`, 4-client point `323.7k` vs `299.7k/291.7k qps`, and 4-client range128 `22.0k` vs `20.6k/19.8k qps` because `cow_btree` reads are already lock-free and 1 shard avoids multi-shard merge overhead).
+- **Memtable limits, leaf cache & sharding:** `o.MemtableMode = "cow_btree"`, `o.COWMemtableLimits = td.StandaloneCOWMemtableLimits()` (scales `MaxInFlightBytes` 64 MiB → 1 GiB and conflict-history ring 4,096 → 65,536 slots so 4-client disjoint batch updates never expire conflict history), `o.LeafPageReadCacheEntries = 32768` (lazy 128 MiB cap matching `OptionsForSemantic`), `o.IndexOuterLeavesInValueLog = false`, `o.MemtableShards = 1` (benchmarked `1` vs `2` vs `4`: 1 shard won 1-client point `5.45 µs` vs `6.24/6.11 µs`, 4-client point `323.7k` vs `299.7k/291.7k qps`, and 4-client range128 `22.0k` vs `20.6k/19.8k qps` because `cow_btree` reads are already lock-free and 1 shard avoids multi-shard merge overhead).
 
 ## Two experiments, not one
 
@@ -112,13 +112,53 @@ Expanded `AF_UNIX` 4-client no-op controls (candidate): `sql_echo` vs `ipc_echo`
 
 *Note on 4 KiB 1c `point`:* median latency improves `-9.2% p50` while mean QPS is `-15.2%`, reflecting the warm-uncheckpointed value-log read vs inline 500 B chunk tradeoff on single-client point lookups; range and secondary workloads win `40–57%` on p50 (up to `+114.6%` QPS) while durable disk footprint drops `-61.9%` (`2.62×` smaller).
 
+### 5. Heavy Multi-GB Benchmark (500,000 × 4 KiB = 2.0 GiB raw, 50 buckets, Settled vs Unsettled & 4-Client)
+
+To validate scaling beyond 128k small rows and eliminate unfair PostgreSQL TOAST compression, all three engines were seeded with **500,000 incompressible 4 KiB rows** (2.0 GiB raw payload, 50 buckets = 10,000 rows/bucket) on NVMe (`i5-11400F`, `GOMAXPROCS=4`, PG 17.5 with `fsync=on, synchronous_commit=on, full_page_writes=on`), measured both **Unsettled** (immediately post-seed) and **Settled** (`VACUUM ANALYZE` + `CHECKPOINT` for `PG_heap`; graceful close + reopen checkpoint for `TreeDB #6107` and `TreeDB #6117`).
+
+#### Kernel durability proof (`strace -f -e trace=fdatasync,fsync`)
+
+Tracing the live `owner` process across 10 committed write transactions (5 `INSERT` + 5 `UPDATE`) and 10 read-only `SELECT`s recorded **13 `fdatasync` + 32 `fsync` = 45 kernel sync syscalls** (`fdatasync` on every committed write transaction's `CommitSync()` in `XACT_EVENT_PRE_COMMIT`, plus `fsync` on DB init/segment rotation/checkpoint, and zero syncs on read-only queries).
+
+#### Seed, disk footprint, and RSS (`#6107` vs `#6117` memtable/storage discrepancy)
+
+| Metric (500k × 4 KiB incompressible) | `PG_heap` (17.5) | `TreeDB #6107` (in-process, 500 B chunks) | **`TreeDB #6117` (shared owner, single-KV + vlog)** |
+|---|---:|---:|---:|
+| Seed time / throughput | 26.94 s (`18,563` rows/s, `72.5` MiB/s) | 11.79 s (`42,422` rows/s, `165.7` MiB/s) | **15.64 s (`31,975` rows/s, `124.9` MiB/s)** |
+| Unsettled disk footprint | `3,719.7` MiB (`2,695.7` rel + `1,024.0` `pg_wal`) | `5,132.0` MiB (`2,952.0` `index.db` + `2,180.0` `wal`) | **`2,044.4` MiB** (`4.0` `index.db` + `1,980.3` `value_vlog` + `60.1` `wal`) |
+| Settled disk footprint | `3,788.1` MiB (`2,764.1` rel + `1,024.0` `pg_wal`) | `2,968.0` MiB (`2,964.0` `index.db` + `4.0` `wal`) | **`2,061.8` MiB** (`28.0` `index.db` + `2,029.8` `value_vlog` + `4.0` `wal`) |
+| Unsettled RSS | `17.6` MiB/backend (+`128` MiB `shared_buffers`) | `3,125.4` MiB (single PG backend) | **`838.7` MiB** (shared owner across all backends) |
+| Settled RSS | `151.4` MiB/backend (+`128` MiB `shared_buffers`) | `1,717.3` MiB (single PG backend) | **`578.0` MiB** post-restart / **`666.2` MiB** post-bench |
+
+**Why `#6107` and `#6117` diverge so sharply on disk and RSS:** `#6107` sets `ValueLog.PointerThreshold = inlinePointerThreshold` and splits every 4 KiB row into 9 inline 500-byte B+tree chunks (`0` bytes in `value_vlog`), inflating its COW memtable, unsettled WAL (`2,180` MiB), and settled `index.db` (`2,964` MiB; backend RSS `3,125` MiB unsettled / `1,717` MiB settled). `#6117` keeps `PointerThreshold = 1536`, landing 4 KiB values directly in `value_vlog` (`2,029.8` MiB) while keeping only compact 16-byte `ValuePtr`s in `index.db` (**`28.0` MiB settled — `105×` smaller index** that fits inside the 128 MiB leaf read cache) and WAL (`60.1` MiB unsettled / `4.0` MiB settled), cutting peak unsettled disk by **`2.51×`**, settled disk by **`30.5%`** vs `#6107` (`25.4%` vs `PG_heap` relation size), and RSS by **`2.6–3.7×`**.
+
+#### Query & concurrent batch-update latency (Settled vs Unsettled, 1c & 4c, `AF_UNIX`)
+
+| Workload | State | `PG_heap` (1c) | `TreeDB #6107` (1c) | **`TreeDB #6117` (1c)** | `PG_heap` (4c) | **`TreeDB #6117` (4c)** |
+|---|---|---:|---:|---:|---:|---:|
+| `point_burst_512` (wall / p50) | Unsettled | 71.67 ms / 137.2 µs | 50.81 ms / 94.2 µs | **66.07 ms / 124.8 µs** | 117.58 ms / 166.2 µs | **93.32 ms / 163.4 µs** |
+| `point_burst_512` (wall / p50) | Settled | 62.33 ms / 118.1 µs | 51.41 ms / 100.9 µs | **66.04 ms / 123.2 µs** | 84.87 ms / 155.7 µs | **93.98 ms / 166.9 µs** |
+| `range_10k_full` (median ms) | Unsettled | 142.20 ms | 87.34 ms | **92.76 ms** | 185.12 ms | **148.83 ms** |
+| `range_10k_full` (median ms) | Settled | 114.93 ms | 76.84 ms | **92.83 ms** | 158.11 ms | **137.31 ms** |
+| `secondary_10k_full` (median ms) | Unsettled | 155.07 ms | 112.27 ms | **111.92 ms** | 188.55 ms | **178.27 ms** |
+| `secondary_10k_full` (median ms) | Settled | 179.48 ms | 110.06 ms | **123.93 ms** | 186.92 ms | **205.56 ms** |
+| `full_500k_groupby` (median ms) | Unsettled | 47.13 ms | 407.06 ms | **147.28 ms** | 69.78 ms | **526.21 ms** |
+| `full_500k_groupby` (median ms) | Settled | 34.74 ms | 351.68 ms | **138.38 ms** | 64.76 ms | **531.56 ms** |
+| `indexed_update_500` (med / ok) | Unsettled | 37.20 ms (5/5) | 39.94 ms (5/5) | **21.07 ms (5/5)** | 52.63 ms (20/20) | **47.76 ms (20/20, 0 err)** |
+| `indexed_update_500` (med / ok) | Settled | 26.24 ms (5/5) | 15.59 ms (5/5) | **26.92 ms (5/5)** | 47.25 ms (20/20) | **50.16 ms (20/20, 0 err)** |
+
+Key engineering takeaways on 2.0 GiB:
+- **Zero 4-client conflict-history expiry:** `StandaloneCOWMemtableLimits()` raises the conflict ring from 4,096 to 65,536 slots, turning 4-client concurrent 500-row indexed `UPDATE`s (1,500 KV mutations/commit × 20 commits) from `15/20` into **`20/20 OK, 0 errors`** in both Unsettled (`47.76 ms`, beating `PG_heap` `52.63 ms`) and Settled (`50.16 ms` vs `PG_heap` `47.25 ms`) states.
+- **Batched `UPDATE`/`DELETE` over IPC:** Buffering up to 256 rows / 512 KiB per `M`/`m` frame (disabled automatically for `RETURNING` and triggers, flushed before every non-mutation RPC, discarded on abort/error) collapses 25 × 500-row × 4 KiB updates (12,500 rows) into **100 `M` RPCs** (`4` RPCs/update instead of `500` — **`125×` fewer write RPCs**), achieving **`21.07 ms`** unsettled / **`26.92 ms`** settled 1c latency.
+- **Adaptive multi-page scan ramp-up:** Keeping page 1 bounded (`128` full / `512` key-only, `256 KiB`) while ramping page 2+ to `4,096` key-only rows (`64 KiB`) or `256` full rows (`1 MiB`) drops `full_500k_groupby` from `3,907` RTTs to `123` RTTs (**`138.38–147.28 ms`** 1c — **`2.54–2.76×` faster than `#6107`**) and lets `#6117` beat `PG_heap` on `range_10k_full` (both 1c and 4c) and 1c `secondary_10k_full`. `PG_heap` still leads `full_500k_groupby` (`34.7–47.1 ms` 1c, `64.8–69.8 ms` 4c) via in-process parallel Index-Only Scan without FDW tuple materialization or IPC copies.
+
 ## Durability, planner, and safety boundaries tested
 
 Verified in Go (`go test -race`) and through live PostgreSQL 17.5 SQL on both `AF_UNIX` and `TCP`:
 - **Buffered socket framing:** 1-byte split headers/bodies over `net.Pipe()`, coalesced 16-frame bursts (single coalesced `Write` per response and buffered `Read`), malformed/oversized frame rejection, and C `rxbuf` reset (`rxpos = rxlen = 0`) + socket close on every `EINTR`/cancel/timeout/error (`drop()`).
 - **Single-KV large values (`4 KiB`, `8 KiB`, `64 KiB`, `1 MiB`):** zero prefix-3 chunk keys, staged read-your-own-writes inside `ConditionalTxn`, `ErrConcurrentModification` conflict detection, resize/shrink/delete, and `Close`+reopen durability.
 - **One-shot snapshot isolation:** standalone autocommit range/secondary queries pin ONE lightweight `Snapshot` (not a 184 KiB `ConditionalTxn`), preserve snapshot isolation across concurrent commits between page 1 and page 2, and always release the snapshot on exhaustion, early `LIMIT` (`X`), mid-scan PG `elog(ERROR)` (`XACT_EVENT_ABORT`), or client disconnect.
-- **Transaction atomicity & no pre-`PRE_COMMIT` commit:** `BEGIN; UPDATE; ROLLBACK`, `SAVEPOINT` rejection, `AFTER` trigger raising an error on `INSERT` and `UPDATE`, intra-batch duplicate PK (`INSERT VALUES (1,...), (1,...)`), and multi-row `UPDATE` failing on row 2 all roll back with zero partial writes.
+- **Transaction atomicity & no pre-`PRE_COMMIT` commit:** `BEGIN; UPDATE; ROLLBACK`, `SAVEPOINT` rejection, `AFTER` trigger raising an error on `INSERT` and `UPDATE`, intra-batch duplicate PK (`INSERT VALUES (1,...), (1,...)`), multi-row `UPDATE` failing on row 2 or row 200 (NOT NULL violation inside a 500-row batched `UPDATE`), `UPDATE`/`DELETE ... RETURNING` and `AFTER UPDATE` triggers (unbuffered path), and 500-row batched `DELETE` all preserve exact atomicity and primary/secondary index parity with zero leaked batch state.
 - **Planner pushdowns:** `EXPLAIN` verifies PostgreSQL `Sort` elimination for `ORDER BY id ASC/DESC`, `ORDER BY bucket, id`, `ORDER BY bucket DESC, id DESC`, and `WHERE bucket = $1 ... ORDER BY id ASC/DESC`; `omit_payload` activates on key-only/`COUNT(*)` queries and is strictly excluded for `varattno == 0` (`SELECT ipc_t`), unpushed payload quals (`octet_length(payload) > 0`), `RETURNING`, DML target scans, and `FOR UPDATE`.
 - **Crash, lost-ACK, and cancellation oracles:** 4 attributed process SIGKILLs (2 owner + 2 PG backend) against an fsynced ack oracle, deliberate ACK drop after `CommitSync()`, and `pg_cancel_backend()` against a `SIGSTOP`ped owner followed by backend reuse all pass on both `AF_UNIX` and `TCP`.
 

@@ -988,3 +988,281 @@ func TestCursorIDWrapAndMutationLengthGuard(t *testing.T) {
 		t.Fatalf("expected errBadRequest for 0xffffffff payload length")
 	}
 }
+
+func TestConcurrentDisjointBatchUpdatesNoHistoryExpiry(t *testing.T) {
+	dir := t.TempDir()
+	db := openTestDB(t, dir)
+	defer db.Close()
+
+	// Seed 4,000 rows with 4 KiB payloads across 50 initial buckets.
+	const (
+		totalRows   = 4000
+		numClients  = 4
+		rounds      = 5
+		batchRows   = 500
+		chunkSize   = 250
+		payloadSize = 4096
+	)
+	seedTC, closeSeed := startSessionPipe(t, db)
+	initPayload := bytes.Repeat([]byte{'s'}, payloadSize)
+	for base := 0; base < totalRows; base += chunkSize {
+		items := make([]mutItem, 0, chunkSize)
+		for i := 0; i < chunkSize && base+i < totalRows; i++ {
+			id := int64(base + i)
+			items = append(items, mutItem{op: 1, id: id, bucket: id % 50, payload: initPayload})
+		}
+		seedTC.mustCall(encodeMuts('m', items...))
+		seedTC.mustCall([]byte{'C'})
+	}
+	closeSeed()
+
+	// Spawn 4 concurrent IPC sessions; each executes 5 x 500-row disjoint
+	// indexed UPDATEs modifying both bucket and payload (1,500 KV mutations/commit).
+	// Synchronizing after Begin ensures all 4 sessions hold snapshots across
+	// each other's commits (>4,096 KV mutations in flight per round).
+	clients := make([]*testClient, numClients)
+	closers := make([]func(), numClients)
+	for w := 0; w < numClients; w++ {
+		clients[w], closers[w] = startSessionPipe(t, db)
+		defer closers[w]()
+	}
+
+	barriers := make([]chan struct{}, rounds)
+	for r := range barriers {
+		barriers[r] = make(chan struct{})
+	}
+	var started [rounds]atomic.Int32
+	abortCh := make(chan struct{})
+	var abortOnce sync.Once
+	failWorker := func(err error, errs chan<- error) {
+		errs <- err
+		abortOnce.Do(func() { close(abortCh) })
+	}
+	errs := make(chan error, numClients*rounds)
+	var wg sync.WaitGroup
+
+	for w := 0; w < numClients; w++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			tc := clients[worker]
+			idStart := int64(worker * 1000)
+			for r := 0; r < rounds; r++ {
+				if _, err := tc.call([]byte("Bbench")); err != nil {
+					failWorker(err, errs)
+					return
+				}
+				if started[r].Add(1) == numClients {
+					close(barriers[r])
+				}
+				select {
+				case <-barriers[r]:
+				case <-abortCh:
+					_, _ = tc.call([]byte{'A'})
+					return
+				}
+
+				p := bytes.Repeat([]byte{byte('a' + worker*rounds + r)}, payloadSize)
+				newBucketBase := int64(100 + (r+1)*100 + worker*10)
+				for off := 0; off < batchRows; off += chunkSize {
+					items := make([]mutItem, 0, chunkSize)
+					for j := 0; j < chunkSize && off+j < batchRows; j++ {
+						id := idStart + int64(off+j)
+						items = append(items, mutItem{
+							op:      2,
+							id:      id,
+							bucket:  newBucketBase + int64(j%10),
+							payload: p,
+						})
+					}
+					if _, err := tc.call(encodeMuts('M', items...)); err != nil {
+						failWorker(err, errs)
+						return
+					}
+				}
+				if _, err := tc.call([]byte{'C'}); err != nil {
+					failWorker(err, errs)
+					return
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(errs)
+
+	var failed []error
+	for err := range errs {
+		failed = append(failed, err)
+	}
+	if len(failed) > 0 {
+		t.Fatalf("expected 20/20 commits to succeed, got %d error(s); first=%v", len(failed), failed[0])
+	}
+
+	// Verify exact primary and secondary index consistency across all 4,000 rows.
+	verifyTC, closeVerify := startSessionPipe(t, db)
+	defer closeVerify()
+
+	expectedBucket := make(map[int64]int64, totalRows)
+	expectedByte := make(map[int64]byte, totalRows)
+	for id := int64(0); id < totalRows; id++ {
+		w := int(id / 1000)
+		off := int(id % 1000)
+		if off < batchRows {
+			r := rounds - 1
+			j := off % chunkSize
+			expectedBucket[id] = int64(100 + (r+1)*100 + w*10 + (j % 10))
+			expectedByte[id] = byte('a' + w*rounds + r)
+		} else {
+			expectedBucket[id] = id % 50
+			expectedByte[id] = 's'
+		}
+	}
+
+	// Full primary scan.
+	req := []byte{'r', primary}
+	req = le.AppendUint64(req, uint64(0))
+	req = le.AppendUint64(req, uint64(totalRows-1))
+	req = append(req, 0)
+	cid, term, rows := decodePage(verifyTC.mustCall(req), true, false)
+	primSeen := 0
+	for {
+		for _, row := range rows {
+			primSeen++
+			if row.bucket != expectedBucket[row.id] {
+				t.Fatalf("primary id=%d bucket=%d want %d", row.id, row.bucket, expectedBucket[row.id])
+			}
+			if len(row.payload) != payloadSize || row.payload[0] != expectedByte[row.id] || row.payload[payloadSize-1] != expectedByte[row.id] {
+				t.Fatalf("primary id=%d payload mismatch (len=%d first=%q want=%q)", row.id, len(row.payload), row.payload[0], expectedByte[row.id])
+			}
+		}
+		if term {
+			break
+		}
+		_, term, rows = decodePage(verifyTC.mustCall(append([]byte{'N'}, le.AppendUint64(nil, cid)...)), false, false)
+	}
+	if primSeen != totalRows {
+		t.Fatalf("primary scan count=%d want %d", primSeen, totalRows)
+	}
+
+	// Full key-only secondary index scan.
+	reqSec := []byte{'r', secondary}
+	reqSec = le.AppendUint64(reqSec, uint64(0))
+	reqSec = le.AppendUint64(reqSec, uint64(10000))
+	reqSec = append(reqSec, scanFlagOmitPayload)
+	cid, term, rows = decodePage(verifyTC.mustCall(reqSec), true, true)
+	secSeen := 0
+	for {
+		for _, row := range rows {
+			secSeen++
+			wantB, ok := expectedBucket[row.id]
+			if !ok || row.bucket != wantB {
+				t.Fatalf("secondary entry (bucket=%d, id=%d) mismatch; want bucket=%d (ok=%v)", row.bucket, row.id, wantB, ok)
+			}
+		}
+		if term {
+			break
+		}
+		_, term, rows = decodePage(verifyTC.mustCall(append([]byte{'N'}, le.AppendUint64(nil, cid)...)), false, true)
+	}
+	if secSeen != totalRows {
+		t.Fatalf("secondary scan count=%d want %d", secSeen, totalRows)
+	}
+}
+
+func TestAdaptiveScanPageRampUp(t *testing.T) {
+	dir := t.TempDir()
+	db := openTestDB(t, dir)
+	defer db.Close()
+
+	tc, closeConn := startSessionPipe(t, db)
+	defer closeConn()
+
+	// 1. Seed 6,000 compact rows for key-only ramp-up check.
+	const keyOnlyTotal = 6000
+	smallPayload := bytes.Repeat([]byte{'k'}, 32)
+	for base := 0; base < keyOnlyTotal; base += 250 {
+		items := make([]mutItem, 0, 250)
+		for i := 0; i < 250 && base+i < keyOnlyTotal; i++ {
+			id := int64(base + i)
+			items = append(items, mutItem{op: 1, id: id, bucket: id % 50, payload: smallPayload})
+		}
+		tc.mustCall(encodeMuts('m', items...))
+		tc.mustCall([]byte{'C'})
+	}
+
+	reqKeyOnly := []byte{'r', primary}
+	reqKeyOnly = le.AppendUint64(reqKeyOnly, uint64(0))
+	reqKeyOnly = le.AppendUint64(reqKeyOnly, uint64(keyOnlyTotal-1))
+	reqKeyOnly = append(reqKeyOnly, scanFlagOmitPayload)
+
+	cid, term, p1 := decodePage(tc.mustCall(reqKeyOnly), true, true)
+	if term || cid == 0 {
+		t.Fatalf("key-only page 1 unexpectedly terminal: cid=%d term=%v rows=%d", cid, term, len(p1))
+	}
+	if len(p1) == 0 || len(p1) > 512 {
+		t.Fatalf("key-only page 1 row count=%d, want 1..512", len(p1))
+	}
+
+	_, term2, p2 := decodePage(tc.mustCall(append([]byte{'N'}, le.AppendUint64(nil, cid)...)), false, true)
+	if len(p2) <= 512 || len(p2) > 4096 {
+		t.Fatalf("key-only page 2 row count=%d, want 513..4096 (adaptive ramp-up)", len(p2))
+	}
+	totalKeyOnly := len(p1) + len(p2)
+	for !term2 {
+		var rows []decodedRow
+		_, term2, rows = decodePage(tc.mustCall(append([]byte{'N'}, le.AppendUint64(nil, cid)...)), false, true)
+		totalKeyOnly += len(rows)
+	}
+	if totalKeyOnly != keyOnlyTotal {
+		t.Fatalf("key-only scan total=%d want %d", totalKeyOnly, keyOnlyTotal)
+	}
+
+	// 2. Seed 600 x 4 KiB rows (ids 10000..10599) for full-row ramp-up check.
+	const (
+		fullBase    = 10000
+		fullTotal   = 600
+		payloadSize = 4096
+	)
+	bigPayload := bytes.Repeat([]byte{'b'}, payloadSize)
+	for base := 0; base < fullTotal; base += 100 {
+		items := make([]mutItem, 0, 100)
+		for i := 0; i < 100 && base+i < fullTotal; i++ {
+			id := int64(fullBase + base + i)
+			items = append(items, mutItem{op: 1, id: id, bucket: id % 50, payload: bigPayload})
+		}
+		tc.mustCall(encodeMuts('m', items...))
+		tc.mustCall([]byte{'C'})
+	}
+
+	reqFull := []byte{'r', primary}
+	reqFull = le.AppendUint64(reqFull, uint64(fullBase))
+	reqFull = le.AppendUint64(reqFull, uint64(fullBase+fullTotal-1))
+	reqFull = append(reqFull, 0)
+
+	raw1 := tc.mustCall(reqFull)
+	cid, term, fp1 := decodePage(raw1, true, false)
+	if term || cid == 0 {
+		t.Fatalf("full page 1 unexpectedly terminal: cid=%d term=%v rows=%d", cid, term, len(fp1))
+	}
+	if len(fp1) == 0 || len(fp1) > 128 {
+		t.Fatalf("full page 1 row count=%d, want 1..128", len(fp1))
+	}
+
+	raw2 := tc.mustCall(append([]byte{'N'}, le.AppendUint64(nil, cid)...))
+	_, fterm2, fp2 := decodePage(raw2, false, false)
+	if len(raw2) <= (256 << 10) {
+		t.Fatalf("full page 2 byte len=%d, want > 256 KiB (adaptive 1 MiB ramp-up)", len(raw2))
+	}
+	if len(fp2) > 256 {
+		t.Fatalf("full page 2 row count=%d, want <= 256", len(fp2))
+	}
+	totalFull := len(fp1) + len(fp2)
+	for !fterm2 {
+		var rows []decodedRow
+		_, fterm2, rows = decodePage(tc.mustCall(append([]byte{'N'}, le.AppendUint64(nil, cid)...)), false, false)
+		totalFull += len(rows)
+	}
+	if totalFull != fullTotal {
+		t.Fatalf("full scan total=%d want %d", totalFull, fullTotal)
+	}
+}

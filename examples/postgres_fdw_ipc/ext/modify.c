@@ -13,6 +13,11 @@
 /* SQL functions and triggers can start nested executors which never appear in
  * the outer planned RTEs. An active native writer has no command-start view
  * for another executor. Track the statement, not the whole SQL transaction. */
+typedef struct TreeModifyState {
+  AttrNumber id_attr;
+  bool batch_writes;
+} TreeModifyState;
+
 static EState *writer;
 
 void t_check_estate(EState *state) {
@@ -23,8 +28,10 @@ void t_check_estate(EState *state) {
 }
 
 static void leave_writer(void *arg) {
-  if (writer == arg)
+  if (writer == arg) {
+    ipc_discard_write_batch();
     writer = NULL;
+  }
 }
 
 static void enter_writer(EState *state) {
@@ -79,18 +86,24 @@ static void begin(ModifyTableState *mt, ResultRelInfo *r, List *priv, int i,
   t_store(r->ri_RelationDesc, true, false);
   enter_writer(mt->ps.state);
   if (mt->operation == CMD_UPDATE || mt->operation == CMD_DELETE) {
-    AttrNumber *junk = palloc(sizeof(*junk));
-    *junk = ExecFindJunkAttributeInTlist(outerPlanState(mt)->plan->targetlist,
-                                         "treedb_row_id");
-    if (!AttributeNumberIsValid(*junk))
+    TreeModifyState *ms = palloc0(sizeof(*ms));
+    ms->id_attr = ExecFindJunkAttributeInTlist(
+        outerPlanState(mt)->plan->targetlist, "treedb_row_id");
+    if (!AttributeNumberIsValid(ms->id_attr))
       elog(ERROR, "TreeDB row identity is missing");
-    r->ri_FdwState = junk;
+    ms->batch_writes =
+        (r->ri_projectReturning == NULL) &&
+        (r->ri_RelationDesc->trigdesc == NULL ||
+         r->ri_RelationDesc->trigdesc->numtriggers == 0);
+    r->ri_FdwState = ms;
+    ipc_begin_write_batch(ms->batch_writes);
   }
 }
 
 static int64_t oldid(ResultRelInfo *r, TupleTableSlot *p) {
+  TreeModifyState *ms = (TreeModifyState *)r->ri_FdwState;
   bool null;
-  Datum d = ExecGetJunkAttribute(p, *(AttrNumber *)r->ri_FdwState, &null);
+  Datum d = ExecGetJunkAttribute(p, ms->id_attr, &null);
   if (null)
     elog(ERROR, "NULL TreeDB row identity");
   return DatumGetInt64(d);
@@ -154,7 +167,14 @@ static TupleTableSlot *del(EState *e, ResultRelInfo *r, TupleTableSlot *s,
   return s;
 }
 
-static void end(EState *e, ResultRelInfo *r) { leave_writer(e); }
+static void end(EState *e, ResultRelInfo *r) {
+  TreeModifyState *ms = (TreeModifyState *)r->ri_FdwState;
+  if (ms && ms->batch_writes) {
+    ms->batch_writes = false;
+    t_check(ipc_flush_write_batch(), ERRCODE_FDW_ERROR);
+  }
+  leave_writer(e);
+}
 
 static int batch_size(ResultRelInfo *r) { return 128; }
 

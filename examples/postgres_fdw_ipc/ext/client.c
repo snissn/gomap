@@ -17,10 +17,12 @@
 #include <time.h>
 #include <unistd.h>
 
-#define MAXFRAME (2 << 20)
+#define MAXFRAME (4 << 20)
 #define RXBUF_INIT (64 << 10)
 #define MAX_CACHED_PAGES 4
-#define MAX_RETAIN_PAGE_BUF (512 << 10)
+#define MAX_RETAIN_PAGE_BUF (1536 << 10)
+#define MUT_BATCH_MAX_ROWS 256
+#define MUT_BATCH_MAX_BYTES (512 << 10)
 
 static bool timing = false;
 static uint64_t sends, recvs, waits, send_ns, recv_ns, wait_ns;
@@ -47,6 +49,11 @@ static size_t rxcap, rxpos, rxlen;
 /* Reusable response body and write-pack buffers. */
 static unsigned char *buf, *packed;
 static size_t capbuf, cappacked, bodylen;
+
+/* Bounded mutation write buffer for UPDATE/DELETE batching. */
+static bool mut_buf_enabled = false;
+static int mut_buf_count = 0;
+static size_t mut_buf_bytes = 5;
 
 typedef struct IpcPage {
   uint64_t local_id;
@@ -158,6 +165,9 @@ static void drop(void) {
   pending_begin = false;
   has_mutated = false;
   point_retry = false;
+  mut_buf_enabled = false;
+  mut_buf_count = 0;
+  mut_buf_bytes = 5;
   seq = 0;
   pages_release_all(true);
 }
@@ -457,6 +467,7 @@ char *ipc_open(const char *store, bool write, bool want_oneshot,
   pending_begin = false;
   has_mutated = false;
   point_retry = false;
+  ipc_discard_write_batch();
   if (oneshot) {
     active = true;
     return NULL;
@@ -477,12 +488,62 @@ char *ipc_open(const char *store, bool write, bool want_oneshot,
   return e;
 }
 
+static char *flush_mut_buf(void) {
+  if (mut_buf_count == 0)
+    return NULL;
+  int count = mut_buf_count;
+  size_t bytes = mut_buf_bytes;
+  mut_buf_count = 0;
+  mut_buf_bytes = 5;
+  packed[0] = pending_begin ? 'm' : 'M';
+  w32(packed + 1, count);
+  char *e = frame(3, packed, bytes);
+  if (!e) {
+    pending_begin = false;
+    has_mutated = true;
+  }
+  return e;
+}
+
+void ipc_begin_write_batch(bool allow_batch) {
+  mut_buf_count = 0;
+  mut_buf_bytes = 5;
+  mut_buf_enabled = allow_batch;
+}
+
+char *ipc_flush_write_batch(void) {
+  char *e = flush_mut_buf();
+  mut_buf_enabled = false;
+  return e;
+}
+
+void ipc_discard_write_batch(void) {
+  mut_buf_enabled = false;
+  mut_buf_count = 0;
+  mut_buf_bytes = 5;
+}
+
 char *ipc_end(bool commit) {
+  if (!commit)
+    ipc_discard_write_batch();
   if (!active || busy) {
+    ipc_discard_write_batch();
     if (busy)
       drop();
     return NULL;
   }
+  if (commit && mut_buf_count > 0) {
+    char *fe = ipc_flush_write_batch();
+    if (fe) {
+      active = false;
+      pending_begin = false;
+      has_mutated = false;
+      point_retry = false;
+      pages_release_all(false);
+      return fe;
+    }
+  }
+  mut_buf_enabled = false;
   if (pending_begin) {
     active = false;
     pending_begin = false;
@@ -576,6 +637,11 @@ static char *unpack(const unsigned char *s, size_t len, bool omit_payload,
 
 char *ipc_point(int64_t id, bool omit_payload, int *present, int64_t *b,
                 void *p, size_t c, size_t *n) {
+  if (mut_buf_count > 0) {
+    char *fe = flush_mut_buf();
+    if (fe)
+      return fe;
+  }
   unsigned char q[10];
   size_t qlen = 9;
   q[0] = oneshot ? (is_echo ? 'H' : 'G') : (pending_begin ? 'p' : 'P');
@@ -616,7 +682,7 @@ static char *take_page(IpcPage *p, size_t off) {
   p->left = flags & 0x7fffffff;
   p->terminal = (flags >> 31) != 0;
   p->off = off + 4;
-  if (p->left > 128)
+  if (p->left > 4096)
     return strdup("oversized row count");
   return NULL;
 }
@@ -640,6 +706,11 @@ static char *finish_scan_open(bool omit_payload, uint64_t *out_cursor) {
 
 char *ipc_scan_open(int kind, int64_t lo, int64_t hi, uint8_t flags,
                     uint64_t *out_cursor) {
+  if (mut_buf_count > 0) {
+    char *fe = flush_mut_buf();
+    if (fe)
+      return fe;
+  }
   unsigned char q[19];
   if (oneshot) {
     q[0] = is_echo ? 'h' : 'r';
@@ -661,6 +732,11 @@ char *ipc_scan_open(int kind, int64_t lo, int64_t hi, uint8_t flags,
 
 char *ipc_composite_open(int64_t bucket, int64_t lo, int64_t hi, uint8_t flags,
                          uint64_t *out_cursor) {
+  if (mut_buf_count > 0) {
+    char *fe = flush_mut_buf();
+    if (fe)
+      return fe;
+  }
   unsigned char q[26];
   if (oneshot) {
     q[0] = is_echo ? 'h' : 'd';
@@ -681,6 +757,11 @@ char *ipc_composite_open(int64_t bucket, int64_t lo, int64_t hi, uint8_t flags,
 }
 
 void ipc_scan_close(uint64_t local_id) {
+  if (mut_buf_count > 0) {
+    char *fe = flush_mut_buf();
+    if (fe)
+      t_check(fe, ERRCODE_FDW_ERROR);
+  }
   IpcPage **pp = &pages;
   while (*pp && (*pp)->local_id != local_id)
     pp = &(*pp)->next;
@@ -702,6 +783,11 @@ void ipc_scan_close(uint64_t local_id) {
 
 char *ipc_next(uint64_t local_id, int *present, int64_t *rid, int64_t *b,
                void *dst, size_t cap, size_t *n) {
+  if (mut_buf_count > 0) {
+    char *fe = flush_mut_buf();
+    if (fe)
+      return fe;
+  }
   IpcPage *p = pages;
   while (p && p->local_id != local_id)
     p = p->next;
@@ -751,7 +837,28 @@ static size_t addrow(unsigned char *q, int op, int64_t id, int64_t bucket,
 char *ipc_mutate(int op, int64_t id, int64_t bucket, const void *p, int n,
                  int *dup) {
   *dup = 0;
-  if (n < 0 || n > (1 << 20) || !grow(&packed, &cappacked, 26 + n))
+  if (n < 0 || n > (1 << 20))
+    return strdup("write buffer too large");
+  if (mut_buf_enabled && (op == 2 || op == 3)) {
+    if (mut_buf_count > 0 &&
+        (mut_buf_count >= MUT_BATCH_MAX_ROWS ||
+         mut_buf_bytes + 21 + (size_t)n > MUT_BATCH_MAX_BYTES)) {
+      char *fe = flush_mut_buf();
+      if (fe)
+        return fe;
+    }
+    if (!grow(&packed, &cappacked, mut_buf_bytes + 21 + (size_t)n))
+      return strdup("write buffer too large");
+    mut_buf_bytes += addrow(packed + mut_buf_bytes, op, id, bucket, p, n);
+    mut_buf_count++;
+    return NULL;
+  }
+  if (mut_buf_count > 0) {
+    char *fe = flush_mut_buf();
+    if (fe)
+      return fe;
+  }
+  if (!grow(&packed, &cappacked, 26 + (size_t)n))
     return strdup("write buffer too large");
   packed[0] = pending_begin ? 'm' : 'M';
   w32(packed + 1, 1);
@@ -779,6 +886,11 @@ static void flushrows(int count, size_t bytes) {
 }
 
 void ipc_batch_insert(TupleTableSlot **slots, int n) {
+  if (mut_buf_count > 0) {
+    char *fe = flush_mut_buf();
+    if (fe)
+      t_check(fe, ERRCODE_FDW_ERROR);
+  }
   size_t used = 5;
   int count = 0;
   for (int i = 0; i < n; i++) {

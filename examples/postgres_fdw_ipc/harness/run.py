@@ -334,12 +334,101 @@ def correctness(cluster, owner, check_v2=True):
             finally:
                 a.query("DROP ROLE treedb_non_su")
 
+            # 6. Batched UPDATE & DELETE safety tests (500 x 4 KiB rows, mid-batch abort, RETURNING, AFTER UPDATE triggers).
+            a.query(
+                "INSERT INTO ipc_t SELECT -2500 + g, g % 10, decode(repeat('31', 4096), 'hex') FROM generate_series(0, 499) g"
+            )
+            assert a.scalar("SELECT count(*) FROM ipc_t WHERE id >= -2500 AND id < -2000") == b"500"
+
+            # 6a. 500-row batched UPDATE modifying both bucket and 4 KiB payload.
+            a.query(
+                "UPDATE ipc_t SET bucket = bucket + 20, payload = decode(repeat('32', 4096), 'hex') "
+                "WHERE id >= -2500 AND id < -2000"
+            )
+            assert a.scalar(
+                "SELECT count(*) FROM ipc_t WHERE id >= -2500 AND id < -2000 "
+                "AND bucket >= 20 AND bucket <= 29 AND octet_length(payload) = 4096 AND get_byte(payload, 0) = 50"
+            ) == b"500"
+            # Verify secondary index updated cleanly (500 in new buckets, 0 stale in old buckets).
+            assert a.scalar("SELECT count(*) FROM ipc_t WHERE bucket >= 20 AND bucket <= 29 AND id >= -2500 AND id < -2000") == b"500"
+            assert a.scalar("SELECT count(*) FROM ipc_t WHERE bucket >= 0 AND bucket <= 9 AND id >= -2500 AND id < -2000") == b"0"
+
+            # 6b. Multi-row batched UPDATE failing on row 200 (NOT NULL violation -> 0 partial writes, clean recovery).
+            null_err = expecterr(
+                lambda: a.query(
+                    "UPDATE ipc_t SET bucket = CASE WHEN id = -2301 THEN NULL ELSE bucket + 100 END "
+                    "WHERE id >= -2500 AND id < -2000"
+                )
+            )
+            assert "cannot be null" in null_err.lower(), null_err
+            assert a.scalar("SELECT count(*) FROM ipc_t WHERE bucket >= 100 AND id >= -2500 AND id < -2000") == b"0"
+            assert a.scalar("SELECT count(*) FROM ipc_t WHERE bucket >= 20 AND bucket <= 29 AND id >= -2500 AND id < -2000") == b"500"
+            # Next statement on same session works cleanly (no stale batch buffer).
+            a.query("UPDATE ipc_t SET bucket = 25 WHERE id = -2500")
+            assert a.scalar("SELECT bucket FROM ipc_t WHERE id = -2500") == b"25"
+            a.query("UPDATE ipc_t SET bucket = 20 WHERE id = -2500")
+
+            # 6c. UPDATE ... RETURNING & DELETE ... RETURNING (immediate unbuffered path).
+            ret_upd = [(int(r[0]), int(r[1])) for r in a.query(
+                "UPDATE ipc_t SET bucket = 77 WHERE id >= -2010 AND id < -2000 RETURNING id, bucket"
+            )[2]]
+            assert sorted(ret_upd) == [(-2010 + g, 77) for g in range(10)], ret_upd
+            ret_del = [int(r[0]) for r in a.query(
+                "DELETE FROM ipc_t WHERE id >= -2005 AND id < -2000 RETURNING id"
+            )[2]]
+            assert sorted(ret_del) == list(range(-2005, -2000)), ret_del
+            assert a.scalar("SELECT count(*) FROM ipc_t WHERE id >= -2500 AND id < -2000") == b"495"
+
+            # 6d. AFTER UPDATE trigger reading ipc_t (and explicit error) -> unbuffered path + full rollback.
+            a.query(
+                "CREATE OR REPLACE FUNCTION after_upd_read_and_fail() RETURNS trigger LANGUAGE plpgsql AS $$ "
+                "DECLARE c bigint; BEGIN "
+                "SELECT count(*) INTO c FROM ipc_t WHERE id = NEW.id; "
+                "RAISE EXCEPTION 'boom_after_read_%', c; "
+                "END $$"
+            )
+            a.query("CREATE TRIGGER ipc_after_upd_read AFTER UPDATE ON ipc_t FOR EACH ROW EXECUTE FUNCTION after_upd_read_and_fail()")
+            try:
+                trig_read_err = expecterr(
+                    lambda: a.query("UPDATE ipc_t SET bucket = 88 WHERE id >= -2500 AND id < -2490")
+                )
+                assert ("nested treedb" in trig_read_err.lower() or "boom_after_read_" in trig_read_err.lower()), trig_read_err
+                assert a.scalar("SELECT count(*) FROM ipc_t WHERE bucket = 88 AND id >= -2500 AND id < -2000") == b"0"
+                assert a.scalar("SELECT count(*) FROM ipc_t WHERE bucket >= 20 AND bucket <= 29 AND id >= -2500 AND id < -2490") == b"10"
+            finally:
+                a.query("DROP TRIGGER ipc_after_upd_read ON ipc_t")
+                a.query("DROP FUNCTION after_upd_read_and_fail()")
+
+            a.query(
+                "CREATE OR REPLACE FUNCTION after_upd_fail_200() RETURNS trigger LANGUAGE plpgsql AS $$ "
+                "BEGIN IF NEW.id = -2301 THEN RAISE EXCEPTION 'boom_after_200'; END IF; RETURN NULL; END $$"
+            )
+            a.query("CREATE TRIGGER ipc_after_upd_200 AFTER UPDATE ON ipc_t FOR EACH ROW EXECUTE FUNCTION after_upd_fail_200()")
+            try:
+                trig_200_err = expecterr(
+                    lambda: a.query("UPDATE ipc_t SET bucket = 89 WHERE id >= -2500 AND id < -2005")
+                )
+                assert "boom_after_200" in trig_200_err, trig_200_err
+                assert a.scalar("SELECT count(*) FROM ipc_t WHERE bucket = 89 AND id >= -2500 AND id < -2000") == b"0"
+            finally:
+                a.query("DROP TRIGGER ipc_after_upd_200 ON ipc_t")
+                a.query("DROP FUNCTION after_upd_fail_200()")
+
+            # 6e. Batched multi-row DELETE (re-insert 5 rows so full 500-row batched DELETE runs).
+            a.query(
+                "INSERT INTO ipc_t SELECT -2005 + g, 77, decode(repeat('33', 4096), 'hex') FROM generate_series(0, 4) g"
+            )
+            assert a.scalar("SELECT count(*) FROM ipc_t WHERE id >= -2500 AND id < -2000") == b"500"
+            a.query("DELETE FROM ipc_t WHERE id >= -2500 AND id < -2000")
+            assert a.scalar("SELECT count(*) FROM ipc_t WHERE id >= -2500 AND id < -2000") == b"0"
+            assert a.scalar("SELECT count(*) FROM ipc_t WHERE bucket >= 20 AND bucket <= 77 AND id >= -2500 AND id < -2000") == b"0"
+
             # Clean up temporary rows.
             a.query("DELETE FROM ipc_t WHERE id >= -1000 AND id < -700")
             assert a.scalar("SELECT count(*) FROM ipc_t WHERE id >= -1000 AND id < -700") == b"0"
 
     emit(
-        check="rollback, RYW, pinned cut, write conflict, secondary, mixed-heap, savepoint, trigger-abort, multirow-abort, sort-elim, omit_payload, multipage-oneshot",
+        check="rollback, RYW, pinned cut, write conflict, secondary, mixed-heap, savepoint, trigger-abort, multirow-abort, sort-elim, omit_payload, multipage-oneshot, batched-update-delete",
         ok=True,
         conflict=err,
         mixed=cross,

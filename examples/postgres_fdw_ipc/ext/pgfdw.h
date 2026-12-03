@@ -26,6 +26,9 @@ char *ipc_next(uint64_t cursor, int *present, int64_t *id, int64_t *bucket,
 void ipc_scan_close(uint64_t cursor);
 char *ipc_mutate(int op, int64_t id, int64_t bucket, const void *payload,
                  int len, int *dup);
+void ipc_begin_write_batch(bool allow_batch);
+char *ipc_flush_write_batch(void);
+void ipc_discard_write_batch(void);
 void ipc_batch_insert(TupleTableSlot **slots, int count);
 
 /* Extension lifecycle (extension.c) */

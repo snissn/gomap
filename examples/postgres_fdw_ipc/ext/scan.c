@@ -304,8 +304,7 @@ static bool fetch_row(uint64_t cursor, bool point, bool omit_payload,
   memset(slot->tts_isnull, false, 3 * sizeof(bool));
   ExecStoreVirtualTuple(slot);
   *hint = Max((size_t)128, Min(n, (size_t)8192));
-  if (point)
-    point_payload_hint = *hint;
+  point_payload_hint = *hint;
   return true;
 }
 
