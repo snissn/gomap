@@ -70,8 +70,9 @@ type TextIndexMaintenanceOptions struct {
 	MaxDuration            time.Duration `json:"max_duration,omitempty"`
 	MaxIndexes             int           `json:"max_indexes,omitempty"`
 
-	RunStorageCompaction     bool                  `json:"run_storage_compaction,omitempty"`
-	StorageCompactionOptions CompactStorageOptions `json:"storage_compaction_options,omitempty"`
+	RunStorageCompaction              bool                  `json:"run_storage_compaction,omitempty"`
+	RunStorageCompactionOnStorageDebt bool                  `json:"run_storage_compaction_on_storage_debt,omitempty"`
+	StorageCompactionOptions          CompactStorageOptions `json:"storage_compaction_options,omitempty"`
 }
 
 // TextIndexMaintenanceDebt reports logical rewrite debt observed while planning
@@ -188,6 +189,7 @@ func (m *CollectionManager) MaintainTextIndexes(ctx context.Context, opts TextIn
 	}
 	logicalOpts := opts
 	logicalOpts.RunStorageCompaction = false
+	logicalOpts.RunStorageCompactionOnStorageDebt = false
 	for _, meta := range metas {
 		if !collectionMetaHasTextV2MaintenanceIndexes(meta) {
 			continue
@@ -224,14 +226,19 @@ func (m *CollectionManager) MaintainTextIndexes(ctx context.Context, opts TextIn
 			break
 		}
 	}
-	if opts.RunStorageCompaction && stats.IndexesRewritten != 0 && !stats.BudgetExhausted && !opts.DryRun {
-		compact, err := m.CompactStorage(ctx, opts.StorageCompactionOptions)
-		if err != nil {
-			return stats, err
-		}
-		stats.StorageCompacted = true
-		stats.StorageCompaction = &compact
+	compacted, compact, err := maybeCompactStorageAfterTextMaintenance(
+		ctx,
+		opts,
+		stats.IndexesRewritten,
+		stats.BudgetExhausted,
+		m.CompactStoragePlan,
+		m.CompactStorage,
+	)
+	if err != nil {
+		return stats, err
 	}
+	stats.StorageCompacted = compacted
+	stats.StorageCompaction = compact
 	return stats, nil
 }
 
@@ -255,14 +262,19 @@ func (c *Collection) MaintainTextIndex(ctx context.Context, indexName string, op
 	stats.IndexesScanned = 1
 	stats.Indexes = append(stats.Indexes, idx)
 	accumulateTextIndexMaintenanceStats(&stats, idx)
-	if opts.RunStorageCompaction && stats.IndexesRewritten != 0 && !stats.BudgetExhausted && !opts.DryRun {
-		compact, err := c.CompactStorage(ctx, opts.StorageCompactionOptions)
-		if err != nil {
-			return stats, err
-		}
-		stats.StorageCompacted = true
-		stats.StorageCompaction = &compact
+	compacted, compact, err := maybeCompactStorageAfterTextMaintenance(
+		ctx,
+		opts,
+		stats.IndexesRewritten,
+		stats.BudgetExhausted,
+		c.CompactStoragePlan,
+		c.CompactStorage,
+	)
+	if err != nil {
+		return stats, err
 	}
+	stats.StorageCompacted = compacted
+	stats.StorageCompaction = compact
 	return stats, nil
 }
 
@@ -303,15 +315,63 @@ func (c *Collection) MaintainTextIndexes(ctx context.Context, opts TextIndexMain
 			break
 		}
 	}
-	if opts.RunStorageCompaction && stats.IndexesRewritten != 0 && !stats.BudgetExhausted && !opts.DryRun {
-		compact, err := c.CompactStorage(ctx, opts.StorageCompactionOptions)
-		if err != nil {
-			return stats, err
-		}
-		stats.StorageCompacted = true
-		stats.StorageCompaction = &compact
+	compacted, compact, err := maybeCompactStorageAfterTextMaintenance(
+		ctx,
+		opts,
+		stats.IndexesRewritten,
+		stats.BudgetExhausted,
+		c.CompactStoragePlan,
+		c.CompactStorage,
+	)
+	if err != nil {
+		return stats, err
 	}
+	stats.StorageCompacted = compacted
+	stats.StorageCompaction = compact
 	return stats, nil
+}
+
+func maybeCompactStorageAfterTextMaintenance(
+	ctx context.Context,
+	opts TextIndexMaintenanceOptions,
+	indexesRewritten uint64,
+	budgetExhausted bool,
+	planFn func(context.Context, CompactStorageOptions) (CompactStorageStats, error),
+	compactFn func(context.Context, CompactStorageOptions) (CompactStorageStats, error),
+) (bool, *CompactStorageStats, error) {
+	if !opts.RunStorageCompaction || budgetExhausted || opts.DryRun {
+		return false, nil, nil
+	}
+	shouldCompact := indexesRewritten != 0
+	var plan CompactStorageStats
+	var havePlan bool
+	if !shouldCompact && opts.RunStorageCompactionOnStorageDebt {
+		var err error
+		plan, err = planFn(ctx, opts.StorageCompactionOptions)
+		if err != nil {
+			return false, nil, err
+		}
+		havePlan = true
+		shouldCompact = plan.HasDebt()
+	}
+	if !shouldCompact {
+		return false, nil, nil
+	}
+	if opts.StorageCompactionOptions.DryRun {
+		if !havePlan {
+			var err error
+			plan, err = planFn(ctx, opts.StorageCompactionOptions)
+			if err != nil {
+				return false, nil, err
+			}
+		}
+		return false, &plan, nil
+	}
+	compact, err := compactFn(ctx, opts.StorageCompactionOptions)
+	if err != nil {
+		return false, nil, err
+	}
+	return true, &compact, nil
 }
 
 func collectionMetaHasTextV2MaintenanceIndexes(meta CollectionMeta) bool {

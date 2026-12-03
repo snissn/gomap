@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime"
 	"strconv"
 	"sync"
 	"testing"
@@ -607,6 +608,254 @@ func TestTextV2MaintenancePolicyStorageComposition2732(t *testing.T) {
 	if err := closeDB(); err != nil {
 		t.Fatalf("close: %v", err)
 	}
+}
+
+func TestCompactStorageStatsHasDebt(t *testing.T) {
+	var clean CompactStorageStats
+	if clean.HasDebt() {
+		t.Fatalf("zero CompactStorageStats reported HasDebt=true")
+	}
+	withIndexDebt := CompactStorageStats{
+		Storage: backenddb.CompactStorageStats{
+			RemainingDebt: backenddb.CompactStorageDebt{IndexVacuumRequired: true, IndexVacuumReason: "chunk_slack"},
+		},
+	}
+	if !withIndexDebt.HasDebt() {
+		t.Fatalf("CompactStorageStats with IndexVacuumRequired reported HasDebt=false")
+	}
+	withLeafGC := CompactStorageStats{
+		Storage: backenddb.CompactStorageStats{
+			RemainingDebt: backenddb.CompactStorageDebt{LeafGCGenerations: 1, LeafGCBytes: 4096},
+		},
+	}
+	if !withLeafGC.HasDebt() {
+		t.Fatalf("CompactStorageStats with LeafGCGenerations reported HasDebt=false")
+	}
+}
+
+func TestMaintainTextIndexesRunsStorageCompactionOnStorageDebtWithoutRewrite(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("online vacuum unsupported on windows")
+	}
+
+	newFixture := func(t *testing.T) (*CollectionManager, *Collection, func() error) {
+		t.Helper()
+		dir := t.TempDir()
+		opts := treedb.OptionsFor(treedb.ProfileNoWALFast, dir)
+		opts.IndexOuterLeavesInValueLog = true
+		opts.BackgroundIndexVacuumInterval = -1
+		opts.BackgroundCheckpointInterval = -1
+		opts.BackgroundCheckpointIdleDuration = -1
+		d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(opts)
+		if err != nil {
+			t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+		}
+		mgr := NewCollectionManager(d)
+		if _, err := mgr.CreateCollection(&CollectionMeta{
+			Name: "docs",
+			TextIndexes: []TextIndexDefinition{{
+				Name:    "lexical",
+				Version: TextIndexVersionV2,
+				Fields:  []TextIndexField{{Field: "body"}},
+			}},
+		}); err != nil {
+			_ = cleanup()
+			t.Fatalf("CreateCollection: %v", err)
+		}
+		col, err := mgr.OpenCollection("docs")
+		if err != nil {
+			_ = cleanup()
+			t.Fatalf("OpenCollection: %v", err)
+		}
+		ids := make([][]byte, 24)
+		docs := make([][]byte, 24)
+		for i := range ids {
+			ids[i] = []byte(fmt.Sprintf("doc-%03d", i))
+			docs[i] = []byte(fmt.Sprintf(`{"body":"steady document %d refund policy"}`, i))
+		}
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			_ = cleanup()
+			t.Fatalf("InsertBatch: %v", err)
+		}
+		if err := d.Checkpoint(); err != nil {
+			_ = cleanup()
+			t.Fatalf("Checkpoint: %v", err)
+		}
+		return mgr, col, cleanup
+	}
+
+	highPolicy := TextIndexMaintenancePolicy{
+		MinDeletedDocuments:     10_000,
+		MinMicroPostingBlocks:   10_000,
+		MinDeltaPostingBlocks:   10_000,
+		MinStalePostings:        10_000,
+		MinRewritePostingBlocks: 10_000,
+	}
+
+	t.Run("manager_opt_in_compacts_debt_then_idle_skips", func(t *testing.T) {
+		mgr, _, cleanup := newFixture(t)
+		defer func() { _ = cleanup() }()
+
+		planBefore, err := mgr.CompactStoragePlan(context.Background(), CompactStorageOptions{})
+		if err != nil {
+			t.Fatalf("CompactStoragePlan before: %v", err)
+		}
+		if !planBefore.HasDebt() {
+			t.Fatalf("expected initial storage debt (index chunk_slack), got %+v", planBefore.Storage.RemainingDebt)
+		}
+
+		// Opt-in disabled: IndexesRewritten == 0 must NOT compact.
+		noOptIn, err := mgr.MaintainTextIndexes(context.Background(), TextIndexMaintenanceOptions{
+			Policy:               highPolicy,
+			RunStorageCompaction: true,
+		})
+		if err != nil {
+			t.Fatalf("MaintainTextIndexes without opt-in: %v", err)
+		}
+		if noOptIn.IndexesRewritten != 0 || noOptIn.StorageCompacted || noOptIn.StorageCompaction != nil {
+			t.Fatalf("without opt-in want zero rewrites and no compaction, got %+v", noOptIn)
+		}
+
+		// DryRun with opt-in enabled must NOT compact.
+		dryRun, err := mgr.MaintainTextIndexes(context.Background(), TextIndexMaintenanceOptions{
+			Policy:                            highPolicy,
+			DryRun:                            true,
+			RunStorageCompaction:              true,
+			RunStorageCompactionOnStorageDebt: true,
+		})
+		if err != nil {
+			t.Fatalf("MaintainTextIndexes dry run: %v", err)
+		}
+		if dryRun.StorageCompacted || dryRun.StorageCompaction != nil {
+			t.Fatalf("dry run unexpectedly compacted storage: %+v", dryRun)
+		}
+
+		// Nested StorageCompactionOptions.DryRun reports the dry-run plan without
+		// mutating storage or reporting StorageCompacted=true.
+		nestedDryRun, err := mgr.MaintainTextIndexes(context.Background(), TextIndexMaintenanceOptions{
+			Policy:                            highPolicy,
+			RunStorageCompaction:              true,
+			RunStorageCompactionOnStorageDebt: true,
+			StorageCompactionOptions:          CompactStorageOptions{DryRun: true},
+		})
+		if err != nil {
+			t.Fatalf("MaintainTextIndexes nested storage dry run: %v", err)
+		}
+		if nestedDryRun.StorageCompacted {
+			t.Fatalf("nested storage dry run falsely reported StorageCompacted=true: %+v", nestedDryRun)
+		}
+		if nestedDryRun.StorageCompaction == nil || !nestedDryRun.StorageCompaction.Storage.DryRun || !nestedDryRun.StorageCompaction.HasDebt() {
+			t.Fatalf("nested storage dry run=%+v want non-nil dry-run plan with debt preserved", nestedDryRun.StorageCompaction)
+		}
+
+		// Opt-in enabled: IndexesRewritten == 0 MUST compact because plan.HasDebt() is true.
+		first, err := mgr.MaintainTextIndexes(context.Background(), TextIndexMaintenanceOptions{
+			Policy:                            highPolicy,
+			RunStorageCompaction:              true,
+			RunStorageCompactionOnStorageDebt: true,
+		})
+		if err != nil {
+			t.Fatalf("MaintainTextIndexes first debt-gated run: %v", err)
+		}
+		if first.IndexesRewritten != 0 || !first.StorageCompacted || first.StorageCompaction == nil {
+			t.Fatalf("first debt-gated run=%+v want IndexesRewritten=0 StorageCompacted=true", first)
+		}
+		if first.StorageCompaction.HasDebt() {
+			t.Fatalf("first debt-gated run did not clear debt: %+v", first.StorageCompaction.Storage.RemainingDebt)
+		}
+
+		planAfter, err := mgr.CompactStoragePlan(context.Background(), CompactStorageOptions{})
+		if err != nil {
+			t.Fatalf("CompactStoragePlan after: %v", err)
+		}
+		if planAfter.HasDebt() {
+			t.Fatalf("expected zero remaining debt after compaction, got %+v", planAfter.Storage.RemainingDebt)
+		}
+
+		// Second idle call: zero debt => zero compaction (no thrashing).
+		second, err := mgr.MaintainTextIndexes(context.Background(), TextIndexMaintenanceOptions{
+			Policy:                            highPolicy,
+			RunStorageCompaction:              true,
+			RunStorageCompactionOnStorageDebt: true,
+		})
+		if err != nil {
+			t.Fatalf("MaintainTextIndexes second idle run: %v", err)
+		}
+		if second.IndexesRewritten != 0 || second.StorageCompacted || second.StorageCompaction != nil {
+			t.Fatalf("second idle run=%+v want StorageCompacted=false", second)
+		}
+	})
+
+	t.Run("collection_methods_opt_in_and_idle_skip", func(t *testing.T) {
+		for _, singleIndex := range []bool{false, true} {
+			name := "MaintainTextIndexes"
+			if singleIndex {
+				name = "MaintainTextIndex"
+			}
+			t.Run(name, func(t *testing.T) {
+				_, col, cleanup := newFixture(t)
+				defer func() { _ = cleanup() }()
+
+				opts := TextIndexMaintenanceOptions{
+					Policy:                            highPolicy,
+					RunStorageCompaction:              true,
+					RunStorageCompactionOnStorageDebt: true,
+				}
+				var first, second TextIndexMaintenanceStats
+				var err error
+				if singleIndex {
+					first, err = col.MaintainTextIndex(context.Background(), "lexical", opts)
+				} else {
+					first, err = col.MaintainTextIndexes(context.Background(), opts)
+				}
+				if err != nil {
+					t.Fatalf("%s first: %v", name, err)
+				}
+				if first.IndexesRewritten != 0 || !first.StorageCompacted || first.StorageCompaction == nil {
+					t.Fatalf("%s first=%+v want IndexesRewritten=0 StorageCompacted=true", name, first)
+				}
+				if first.StorageCompaction.HasDebt() {
+					t.Fatalf("%s first left debt: %+v", name, first.StorageCompaction.Storage.RemainingDebt)
+				}
+
+				if singleIndex {
+					second, err = col.MaintainTextIndex(context.Background(), "lexical", opts)
+				} else {
+					second, err = col.MaintainTextIndexes(context.Background(), opts)
+				}
+				if err != nil {
+					t.Fatalf("%s second: %v", name, err)
+				}
+				if second.IndexesRewritten != 0 || second.StorageCompacted || second.StorageCompaction != nil {
+					t.Fatalf("%s second=%+v want StorageCompacted=false", name, second)
+				}
+			})
+		}
+	})
+
+	t.Run("budget_exhaustion_still_skips_debt_gated_compaction", func(t *testing.T) {
+		mgr, col, cleanup := newFixture(t)
+		defer func() { _ = cleanup() }()
+		if _, _, err := col.CreateTextIndex(TextIndexDefinition{
+			Name:    "lexical_extra",
+			Version: TextIndexVersionV2,
+			Fields:  []TextIndexField{{Field: "body"}},
+		}); err != nil {
+			t.Fatalf("CreateTextIndex lexical_extra: %v", err)
+		}
+		stats, err := mgr.MaintainTextIndexes(context.Background(), TextIndexMaintenanceOptions{
+			Policy:                            highPolicy,
+			MaxIndexes:                        1,
+			RunStorageCompaction:              true,
+			RunStorageCompactionOnStorageDebt: true,
+		})
+		if err != nil {
+			t.Fatalf("MaintainTextIndexes budgeted: %v", err)
+		}
+		if !stats.BudgetExhausted || stats.StorageCompacted || stats.StorageCompaction != nil {
+			t.Fatalf("budgeted stats=%+v want BudgetExhausted=true and StorageCompacted=false", stats)
+		}
+	})
 }
 
 func BenchmarkTextV2MaintenancePolicyRewriteMerge2732(b *testing.B) {

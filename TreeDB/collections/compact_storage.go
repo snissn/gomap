@@ -16,6 +16,12 @@ type CompactStorageStats struct {
 	Storage      backenddb.CompactStorageStats                   `json:"storage"`
 }
 
+// HasDebt reports whether collection-aware storage compaction still has
+// remaining debt.
+func (s CompactStorageStats) HasDebt() bool {
+	return !s.Storage.RemainingDebt.Empty()
+}
+
 // CompactStoragePlan reports collection-aware storage compaction debt without
 // folding root overlays or mutating storage.
 func (c *Collection) CompactStoragePlan(ctx context.Context, opts CompactStorageOptions) (CompactStorageStats, error) {
