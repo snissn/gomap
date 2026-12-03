@@ -1,25 +1,85 @@
 package collections
 
 import (
+	"bytes"
 	"context"
+	"errors"
 
 	backenddb "github.com/snissn/gomap/TreeDB/db"
+	"github.com/snissn/gomap/TreeDB/internal/rootpublication"
 )
+
+// DefaultTypedStorageCompactPartThreshold is the default live typed-storage
+// base part count above which CompactStorage compacts fragmented parts.
+const DefaultTypedStorageCompactPartThreshold = 16
 
 // CompactStorageOptions controls collection-aware storage compaction.
 type CompactStorageOptions = backenddb.CompactStorageOptions
 
-// CompactStorageStats summarizes collection root-overlay compaction plus the
-// underlying TreeDB storage compaction report.
+// TypedStorageCompactionStats summarizes typed-storage asset debt and
+// maintenance actions performed for one collection during CompactStorage.
+type TypedStorageCompactionStats struct {
+	Enabled bool `json:"enabled,omitempty"`
+
+	MutationPartsBefore         int   `json:"mutation_parts_before,omitempty"`
+	LivePartsBefore             int   `json:"live_parts_before,omitempty"`
+	PartCompactionNeeded        bool  `json:"part_compaction_needed,omitempty"`
+	RewriteEligibleSegments     int   `json:"rewrite_eligible_segments,omitempty"`
+	RewriteReclaimableBytes     int64 `json:"rewrite_reclaimable_bytes,omitempty"`
+	GCReclaimableSegmentsBefore int   `json:"gc_reclaimable_segments_before,omitempty"`
+	GCReclaimableBytesBefore    int64 `json:"gc_reclaimable_bytes_before,omitempty"`
+
+	PartsCompacted           bool  `json:"parts_compacted,omitempty"`
+	VectorIndexesRebuilt     int   `json:"vector_indexes_rebuilt,omitempty"`
+	RewriteSegmentsRewritten int   `json:"rewrite_segments_rewritten,omitempty"`
+	RewriteBytesCopied       int64 `json:"rewrite_bytes_copied,omitempty"`
+	DurableFallbackAdvanced  bool  `json:"durable_fallback_advanced,omitempty"`
+	GCSegmentsDeleted        int   `json:"gc_segments_deleted,omitempty"`
+	GCBytesDeleted           int64 `json:"gc_bytes_deleted,omitempty"`
+
+	MutationPartsAfter          int   `json:"mutation_parts_after,omitempty"`
+	LivePartsAfter              int   `json:"live_parts_after,omitempty"`
+	RemainingPartCompactionDebt bool  `json:"remaining_part_compaction_debt,omitempty"`
+	RemainingRewriteSegments    int   `json:"remaining_rewrite_segments,omitempty"`
+	RemainingRewriteBytes       int64 `json:"remaining_rewrite_bytes,omitempty"`
+	RemainingGCSegments         int   `json:"remaining_gc_segments,omitempty"`
+	RemainingGCBytes            int64 `json:"remaining_gc_bytes,omitempty"`
+}
+
+// HasDebt reports whether this typed-storage collection still has remaining
+// part-compaction, mixed-segment rewrite, or segment-reclamation debt.
+func (s TypedStorageCompactionStats) HasDebt() bool {
+	if !s.Enabled {
+		return false
+	}
+	return s.RemainingPartCompactionDebt ||
+		s.RemainingRewriteSegments > 0 ||
+		s.RemainingRewriteBytes > 0 ||
+		s.RemainingGCSegments > 0 ||
+		s.RemainingGCBytes > 0
+}
+
+// CompactStorageStats summarizes collection root-overlay compaction,
+// typed-storage asset maintenance, and the underlying TreeDB storage
+// compaction report.
 type CompactStorageStats struct {
 	RootOverlays map[string]CollectionRootOverlayCompactionStats `json:"root_overlays,omitempty"`
+	TypedStorage map[string]TypedStorageCompactionStats          `json:"typed_storage,omitempty"`
 	Storage      backenddb.CompactStorageStats                   `json:"storage"`
 }
 
 // HasDebt reports whether collection-aware storage compaction still has
 // remaining debt.
 func (s CompactStorageStats) HasDebt() bool {
-	return !s.Storage.RemainingDebt.Empty()
+	if !s.Storage.RemainingDebt.Empty() {
+		return true
+	}
+	for _, ts := range s.TypedStorage {
+		if ts.HasDebt() {
+			return true
+		}
+	}
+	return false
 }
 
 // CompactStoragePlan reports collection-aware storage compaction debt without
@@ -29,7 +89,8 @@ func (c *Collection) CompactStoragePlan(ctx context.Context, opts CompactStorage
 	return c.CompactStorage(ctx, opts)
 }
 
-// CompactStorage folds this collection's root overlays and then runs the
+// CompactStorage folds this collection's root overlays, compacts fragmented
+// typed-storage parts and reclaims superseded segments, and then runs the
 // recommended full TreeDB storage compaction sequence.
 func (c *Collection) CompactStorage(ctx context.Context, opts CompactStorageOptions) (CompactStorageStats, error) {
 	var stats CompactStorageStats
@@ -43,6 +104,15 @@ func (c *Collection) CompactStorage(ctx context.Context, opts CompactStorageOpti
 		ctx = context.Background()
 	}
 	if opts.DryRun {
+		tsStats, err := c.planTypedStorageCompaction(ctx)
+		if err != nil {
+			return stats, err
+		}
+		if tsStats.Enabled {
+			stats.TypedStorage = map[string]TypedStorageCompactionStats{
+				c.currentMeta().Name: tsStats,
+			}
+		}
 		storage, err := c.db.CompactStoragePlan(ctx, backenddb.CompactStorageOptions(opts))
 		stats.Storage = storage
 		return stats, err
@@ -51,11 +121,25 @@ func (c *Collection) CompactStorage(ctx context.Context, opts CompactStorageOpti
 	if err != nil {
 		return stats, err
 	}
+	colName := c.currentMeta().Name
 	stats.RootOverlays = map[string]CollectionRootOverlayCompactionStats{
-		c.currentMeta().Name: rootResult.stats,
+		colName: rootResult.stats,
 	}
-	if err := checkpointCollectionCompactStorageFoldedRoots(c.db, rootResult); err != nil {
+	tsStats, err := c.compactTypedStorage(ctx, opts)
+	if err != nil {
 		return stats, err
+	}
+	if tsStats.Enabled {
+		stats.TypedStorage = map[string]TypedStorageCompactionStats{
+			colName: tsStats,
+		}
+	}
+	needCheckpoint := rootResult.systemRootID != 0 ||
+		(!tsStats.DurableFallbackAdvanced && (tsStats.PartsCompacted || tsStats.VectorIndexesRebuilt > 0 || tsStats.RewriteSegmentsRewritten > 0))
+	if needCheckpoint {
+		if err := c.db.Checkpoint(); err != nil {
+			return stats, err
+		}
 	}
 	storage, err := c.db.CompactStorage(ctx, backenddb.CompactStorageOptions(opts))
 	if err != nil {
@@ -72,8 +156,9 @@ func (m *CollectionManager) CompactStoragePlan(ctx context.Context, opts Compact
 	return m.CompactStorage(ctx, opts)
 }
 
-// CompactStorage folds root overlays for all known collections and then runs
-// the recommended full TreeDB storage compaction sequence.
+// CompactStorage folds root overlays and compacts typed-storage assets for all
+// known collections, and then runs the recommended full TreeDB storage
+// compaction sequence.
 func (m *CollectionManager) CompactStorage(ctx context.Context, opts CompactStorageOptions) (CompactStorageStats, error) {
 	var stats CompactStorageStats
 	if m == nil {
@@ -86,6 +171,32 @@ func (m *CollectionManager) CompactStorage(ctx context.Context, opts CompactStor
 		ctx = context.Background()
 	}
 	if opts.DryRun {
+		metas, err := m.ListCollections()
+		if err != nil {
+			return stats, err
+		}
+		for _, meta := range metas {
+			if err := ctx.Err(); err != nil {
+				return stats, err
+			}
+			if meta.Options.ColumnStore == nil || !meta.Options.ColumnStore.Enabled {
+				continue
+			}
+			collection, err := m.OpenCollection(meta.Name)
+			if err != nil {
+				return stats, err
+			}
+			tsStats, err := collection.planTypedStorageCompaction(ctx)
+			if err != nil {
+				return stats, err
+			}
+			if tsStats.Enabled {
+				if stats.TypedStorage == nil {
+					stats.TypedStorage = make(map[string]TypedStorageCompactionStats)
+				}
+				stats.TypedStorage[meta.Name] = tsStats
+			}
+		}
 		storage, err := m.db.CompactStoragePlan(ctx, backenddb.CompactStorageOptions(opts))
 		stats.Storage = storage
 		return stats, err
@@ -96,6 +207,7 @@ func (m *CollectionManager) CompactStorage(ctx context.Context, opts CompactStor
 	}
 	stats.RootOverlays = make(map[string]CollectionRootOverlayCompactionStats, len(metas))
 	rootResults := make([]collectionRootOverlayCompactionResult, 0, len(metas))
+	typedStorageMutatedWithoutCheckpoint := false
 	for _, meta := range metas {
 		if err := ctx.Err(); err != nil {
 			return stats, err
@@ -110,15 +222,388 @@ func (m *CollectionManager) CompactStorage(ctx context.Context, opts CompactStor
 		}
 		stats.RootOverlays[meta.Name] = rootResult.stats
 		rootResults = append(rootResults, rootResult)
+		if meta.Options.ColumnStore != nil && meta.Options.ColumnStore.Enabled {
+			tsStats, err := collection.compactTypedStorage(ctx, opts)
+			if err != nil {
+				return stats, err
+			}
+			if tsStats.Enabled {
+				if stats.TypedStorage == nil {
+					stats.TypedStorage = make(map[string]TypedStorageCompactionStats)
+				}
+				stats.TypedStorage[meta.Name] = tsStats
+				if !tsStats.DurableFallbackAdvanced && (tsStats.PartsCompacted || tsStats.VectorIndexesRebuilt > 0 || tsStats.RewriteSegmentsRewritten > 0) {
+					typedStorageMutatedWithoutCheckpoint = true
+				}
+			}
+		}
 	}
 	if err := checkpointCollectionCompactStorageFoldedRoots(m.db, rootResults...); err != nil {
 		return stats, err
+	}
+	if typedStorageMutatedWithoutCheckpoint {
+		if err := m.db.Checkpoint(); err != nil {
+			return stats, err
+		}
 	}
 	storage, err := m.db.CompactStorage(ctx, backenddb.CompactStorageOptions(opts))
 	if err != nil {
 		return stats, err
 	}
 	stats.Storage = storage
+	return stats, nil
+}
+
+type typedStorageManifestSummary struct {
+	enabled              bool
+	hasActiveManifest    bool
+	mutationParts        int
+	liveParts            int
+	liveRows             int
+	partCompactionNeeded bool
+}
+
+func (c *Collection) inspectTypedStorageManifestSummary(ctx context.Context) (typedStorageManifestSummary, error) {
+	if err := ctx.Err(); err != nil {
+		return typedStorageManifestSummary{}, err
+	}
+	snap := c.db.AcquireSnapshot()
+	if snap == nil {
+		return typedStorageManifestSummary{}, backenddb.ErrClosed
+	}
+	defer func() { _ = snap.Close() }()
+
+	catalog, err := loadCollectionCatalog(snap, c.currentMeta().Name)
+	if err != nil {
+		return typedStorageManifestSummary{}, err
+	}
+	if catalog == nil {
+		return typedStorageManifestSummary{}, errCollectionNotFound
+	}
+	cfg := catalog.meta.Options.ColumnStore
+	if cfg == nil || !cfg.Enabled {
+		return typedStorageManifestSummary{enabled: false}, nil
+	}
+	if cfg.ActiveManifest == nil || cfg.RecoveryAuthoritativeManifest == nil || cfg.AssetManager == nil {
+		return typedStorageManifestSummary{enabled: true, hasActiveManifest: false}, nil
+	}
+	rootName := collectionColumnManifestRootName(catalog.meta.Name)
+	if cfg.ManifestRoot != nil && cfg.ManifestRoot.Name != "" {
+		rootName = cfg.ManifestRoot.Name
+	}
+	baseRoot := catalog.rootID(rootName)
+	if baseRoot == 0 {
+		return typedStorageManifestSummary{enabled: true, hasActiveManifest: false}, nil
+	}
+	records, err := loadColumnManifestRecordsFromRoot(snap, baseRoot)
+	if err != nil {
+		return typedStorageManifestSummary{}, err
+	}
+	manifest, err := decodeColumnManifestSnapshotForScan(records)
+	if err != nil {
+		return typedStorageManifestSummary{}, err
+	}
+
+	mutationParts := 0
+	if cfg.PhysicalMutationParts > uint64(maxCollectionInt) {
+		mutationParts = maxCollectionInt
+	} else {
+		mutationParts = int(cfg.PhysicalMutationParts)
+	}
+	livePartGens := make(map[uint64]struct{})
+	for _, rec := range records {
+		if !bytes.HasPrefix(rec.key, columnManifestPartRecordPrefixBytes) {
+			continue
+		}
+		part, err := decodeColumnManifestPartRecord(rec.value)
+		if err != nil {
+			return typedStorageManifestSummary{}, err
+		}
+		if part.PartRole == ColumnManifestPartRoleTombstone || part.PartRole == ColumnManifestPartRoleDelta {
+			if mutationParts == 0 {
+				mutationParts++
+			}
+			continue
+		}
+		if part.AssetRef.Kind == ColumnAssetKindTCS1PartImage {
+			livePartGens[part.AssetRef.Generation] = struct{}{}
+		}
+	}
+
+	liveParts := len(livePartGens)
+	partCompactionNeeded := mutationParts > 0
+	if !partCompactionNeeded && liveParts > DefaultTypedStorageCompactPartThreshold {
+		windows, hasMut, err := planInsertOnlyCompactionMergeWindows(records, 0, false)
+		if err != nil {
+			return typedStorageManifestSummary{}, err
+		}
+		partCompactionNeeded = hasMut || len(windows) > 0
+	}
+
+	return typedStorageManifestSummary{
+		enabled:              true,
+		hasActiveManifest:    true,
+		mutationParts:        mutationParts,
+		liveParts:            liveParts,
+		liveRows:             manifest.RowCount,
+		partCompactionNeeded: partCompactionNeeded,
+	}, nil
+}
+
+func (c *Collection) planTypedStorageCompaction(ctx context.Context) (TypedStorageCompactionStats, error) {
+	summary, err := c.inspectTypedStorageManifestSummary(ctx)
+	if err != nil || !summary.enabled {
+		return TypedStorageCompactionStats{Enabled: summary.enabled}, err
+	}
+	stats := TypedStorageCompactionStats{
+		Enabled:                     true,
+		MutationPartsBefore:         summary.mutationParts,
+		LivePartsBefore:             summary.liveParts,
+		PartCompactionNeeded:        summary.partCompactionNeeded,
+		MutationPartsAfter:          summary.mutationParts,
+		LivePartsAfter:              summary.liveParts,
+		RemainingPartCompactionDebt: summary.partCompactionNeeded,
+	}
+	if !summary.hasActiveManifest {
+		return stats, nil
+	}
+
+	gcDry, err := c.ColumnAssetGC(ctx, ColumnAssetGCOptions{DryRun: true})
+	if err != nil {
+		return stats, err
+	}
+	stats.GCReclaimableSegmentsBefore = gcDry.SegmentsEligible
+	stats.GCReclaimableBytesBefore = gcDry.BytesEligible
+	stats.RemainingGCSegments = gcDry.SegmentsEligible
+	stats.RemainingGCBytes = gcDry.BytesEligible
+
+	if gcDry.Plan.Complete && gcDry.Plan.Segments.Mixed > 0 {
+		rwDry, err := c.ColumnAssetRewrite(ctx, ColumnAssetRewriteOptions{DryRun: true})
+		if err != nil {
+			return stats, err
+		}
+		stats.RewriteEligibleSegments = rwDry.SegmentsEligible
+		stats.RewriteReclaimableBytes = rwDry.BytesReclaimable
+		stats.RemainingRewriteSegments = rwDry.SegmentsEligible
+		stats.RemainingRewriteBytes = rwDry.BytesReclaimable
+	}
+	return stats, nil
+}
+
+func (c *Collection) builtColumnGraphVectorIndexNames(ctx context.Context) ([]string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	snap := c.db.AcquireSnapshot()
+	if snap == nil {
+		return nil, backenddb.ErrClosed
+	}
+	defer func() { _ = snap.Close() }()
+
+	catalog, err := loadCollectionCatalog(snap, c.currentMeta().Name)
+	if err != nil {
+		return nil, err
+	}
+	if catalog == nil {
+		return nil, errCollectionNotFound
+	}
+	cfg := catalog.meta.Options.ColumnStore
+	if cfg == nil || !cfg.Enabled || cfg.ActiveManifest == nil {
+		return nil, nil
+	}
+	rootName := collectionColumnManifestRootName(catalog.meta.Name)
+	if cfg.ManifestRoot != nil && cfg.ManifestRoot.Name != "" {
+		rootName = cfg.ManifestRoot.Name
+	}
+	baseRoot := catalog.rootID(rootName)
+	if baseRoot == 0 {
+		return nil, nil
+	}
+	records, err := loadColumnManifestRecordsFromRoot(snap, baseRoot)
+	if err != nil {
+		return nil, err
+	}
+	var built []string
+	for _, def := range catalog.meta.VectorIndexes {
+		if def.Strategy != VectorIndexStrategyColumnGraph {
+			continue
+		}
+		if _, ok := findColumnVectorGraphManifestRecord(records, def.Name); ok {
+			built = append(built, def.Name)
+		}
+	}
+	return built, nil
+}
+
+func (c *Collection) runColumnAssetGCWithStaleRetry(ctx context.Context, opts ColumnAssetGCOptions) (ColumnAssetGCStats, error) {
+	const maxAttempts = 3
+	var lastStats ColumnAssetGCStats
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return lastStats, err
+		}
+		lastStats, lastErr = c.ColumnAssetGC(ctx, opts)
+		if lastErr == nil {
+			return lastStats, nil
+		}
+		if lastStats.SegmentsDeleted > 0 || (!errors.Is(lastErr, ErrColumnAssetGCPlanStale) && !errors.Is(lastErr, backenddb.ErrRecoverableRootSetStale)) {
+			return lastStats, lastErr
+		}
+	}
+	return lastStats, lastErr
+}
+
+func (c *Collection) compactTypedStorage(ctx context.Context, opts CompactStorageOptions) (TypedStorageCompactionStats, error) {
+	if err := c.flushBufferedWrites(); err != nil {
+		return TypedStorageCompactionStats{}, err
+	}
+	summary, err := c.inspectTypedStorageManifestSummary(ctx)
+	if err != nil || !summary.enabled {
+		return TypedStorageCompactionStats{Enabled: summary.enabled}, err
+	}
+	before, err := c.planTypedStorageCompaction(ctx)
+	if err != nil {
+		return before, err
+	}
+	if !summary.hasActiveManifest {
+		return before, nil
+	}
+
+	stats := before
+	stats.RemainingPartCompactionDebt = false
+	stats.RemainingRewriteSegments = 0
+	stats.RemainingRewriteBytes = 0
+	stats.RemainingGCSegments = 0
+	stats.RemainingGCBytes = 0
+
+	var allSuperseded []ColumnAssetRef
+	var loadedVectorIndexes []string
+
+	if stats.PartCompactionNeeded {
+		loadedVectorIndexes, err = c.builtColumnGraphVectorIndexNames(ctx)
+		if err != nil {
+			return stats, err
+		}
+		compactStats, err := c.ColumnStoreCompact(ctx, ColumnStoreCompactOptions{
+			MergeInsertOnlyParts: true,
+		})
+		if err != nil {
+			return stats, err
+		}
+		stats.PartsCompacted = compactStats.Compacted
+		allSuperseded = append(allSuperseded, compactStats.SupersededRefs...)
+	}
+
+	// Release stale prepared search handles so superseded graph mmaps cannot
+	// pin old segments during mixed-segment rewrite or GC.
+	c.closeCollectionAndSiblingVectorIndexPreparedSearchCaches()
+
+	// Evacuate live refs out of mixed segments before rebuilding vector indexes
+	// so BaseManifestChecksum and base-part FileID/Offset are final when
+	// TCMG/TVIS are generated.
+	gcDry, err := c.ColumnAssetGC(ctx, ColumnAssetGCOptions{
+		DryRun:        true,
+		CandidateRefs: allSuperseded,
+	})
+	if err != nil {
+		return stats, err
+	}
+	if gcDry.Plan.Complete && gcDry.Plan.Segments.Mixed > 0 {
+		rwDry, err := c.ColumnAssetRewrite(ctx, ColumnAssetRewriteOptions{
+			DryRun:        true,
+			CandidateRefs: allSuperseded,
+		})
+		if err != nil {
+			return stats, err
+		}
+		if rwDry.Plan.Complete && rwDry.SegmentsEligible > 0 {
+			if !stats.PartCompactionNeeded {
+				loadedVectorIndexes, err = c.builtColumnGraphVectorIndexNames(ctx)
+				if err != nil {
+					return stats, err
+				}
+			}
+			rwStats, err := c.ColumnAssetRewrite(ctx, ColumnAssetRewriteOptions{
+				CandidateRefs: allSuperseded,
+			})
+			if err != nil {
+				return stats, err
+			}
+			stats.RewriteSegmentsRewritten = rwStats.SegmentsRewritten
+			stats.RewriteBytesCopied = rwStats.BytesCopied
+			allSuperseded = append(allSuperseded, rwStats.SupersededRefs...)
+			c.closeCollectionAndSiblingVectorIndexPreparedSearchCaches()
+		}
+	}
+
+	// Serving continuity: if any declared column_graph vector index was loaded
+	// prior to compaction/rewrite and live rows remain, rebuild it against the
+	// final compacted and rewritten manifest so CompactStorage never leaves
+	// live vector search offline.
+	if len(loadedVectorIndexes) > 0 && (stats.PartsCompacted || stats.RewriteSegmentsRewritten > 0) {
+		postSummary, err := c.inspectTypedStorageManifestSummary(ctx)
+		if err != nil {
+			return stats, err
+		}
+		if postSummary.liveRows > 0 {
+			for _, idxName := range loadedVectorIndexes {
+				if err := ctx.Err(); err != nil {
+					return stats, err
+				}
+				if !stats.PartsCompacted {
+					st, stErr := c.VectorIndexStatus(idxName)
+					if stErr == nil && st.Loaded && !st.RebuildNeeded {
+						continue
+					}
+				}
+				if _, err := c.RebuildVectorIndex(idxName); err != nil {
+					return stats, err
+				}
+				stats.VectorIndexesRebuilt++
+			}
+			c.closeCollectionAndSiblingVectorIndexPreparedSearchCaches()
+		}
+	}
+
+	if stats.RewriteSegmentsRewritten > 0 || stats.VectorIndexesRebuilt > 0 {
+		gcDry, err = c.ColumnAssetGC(ctx, ColumnAssetGCOptions{
+			DryRun:        true,
+			CandidateRefs: allSuperseded,
+		})
+		if err != nil {
+			return stats, err
+		}
+	}
+
+	if gcDry.SegmentsEligible > 0 {
+		if rootpublication.StableRelativeNamespaceSupported() || opts.Mode == backenddb.CompactStorageExhaustive {
+			if err := c.AdvanceColumnAssetDurableFallback(ctx); err != nil {
+				return stats, err
+			}
+			stats.DurableFallbackAdvanced = true
+			gcStats, err := c.runColumnAssetGCWithStaleRetry(ctx, ColumnAssetGCOptions{
+				CandidateRefs: allSuperseded,
+			})
+			if err != nil {
+				return stats, err
+			}
+			stats.GCSegmentsDeleted = gcStats.SegmentsDeleted
+			stats.GCBytesDeleted = gcStats.BytesDeleted
+		}
+	}
+
+	after, err := c.planTypedStorageCompaction(ctx)
+	if err != nil {
+		return stats, err
+	}
+	stats.MutationPartsAfter = after.MutationPartsBefore
+	stats.LivePartsAfter = after.LivePartsBefore
+	stats.RemainingPartCompactionDebt = after.PartCompactionNeeded
+	stats.RemainingRewriteSegments = after.RewriteEligibleSegments
+	stats.RemainingRewriteBytes = after.RewriteReclaimableBytes
+	stats.RemainingGCSegments = after.GCReclaimableSegmentsBefore
+	stats.RemainingGCBytes = after.GCReclaimableBytesBefore
 	return stats, nil
 }
 

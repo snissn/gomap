@@ -85,10 +85,21 @@ func planInsertOnlyCompactionMergeWindows(records []columnManifestRecord, target
 	return windows, false, nil
 }
 
-func filterManifestRecordsExcludingGenerations(records []columnManifestRecord, exclude map[uint64]struct{}) ([]columnManifestRecord, []ColumnAssetRef, error) {
+func filterManifestRecordsExcludingGenerations(records []columnManifestRecord, exclude map[uint64]struct{}, activeGeneration uint64, expectedNamespace string) ([]columnManifestRecord, []ColumnAssetRef, error) {
 	retained := make([]columnManifestRecord, 0, len(records))
-	var superseded []ColumnAssetRef
+	retainedRefs := make(map[ColumnAssetRef]struct{}, len(records))
+	var rawSuperseded []ColumnAssetRef
 	for _, rec := range records {
+		if vecRefs, isVec, err := columnStoreCompactionVectorRefsFromRecord(rec, activeGeneration, expectedNamespace); err != nil {
+			return nil, nil, err
+		} else if isVec {
+			// Merging any base generation changes BaseManifestGeneration,
+			// BaseManifestChecksum, and row_refs into base .tca parts; stale
+			// TCMG/TVIS records must be dropped atomically and their assets
+			// reported as superseded for reclamation.
+			rawSuperseded = append(rawSuperseded, vecRefs...)
+			continue
+		}
 		if bytes.HasPrefix(rec.key, columnManifestPartRecordPrefixBytes) ||
 			bytes.HasPrefix(rec.key, columnManifestAggregateMetadataRecordPrefixBytes) ||
 			bytes.HasPrefix(rec.key, columnManifestDictionaryCodesRecordPrefixBytes) ||
@@ -98,11 +109,27 @@ func filterManifestRecordsExcludingGenerations(records []columnManifestRecord, e
 				return nil, nil, err
 			}
 			if _, drop := exclude[part.AssetRef.Generation]; drop {
-				superseded = append(superseded, part.AssetRef)
+				rawSuperseded = append(rawSuperseded, part.AssetRef)
 				continue
 			}
+			retainedRefs[part.AssetRef] = struct{}{}
 		}
 		retained = append(retained, rec)
+	}
+	if len(rawSuperseded) == 0 {
+		return retained, nil, nil
+	}
+	superseded := make([]ColumnAssetRef, 0, len(rawSuperseded))
+	seen := make(map[ColumnAssetRef]struct{}, len(rawSuperseded))
+	for _, ref := range rawSuperseded {
+		if _, stillLive := retainedRefs[ref]; stillLive {
+			continue
+		}
+		if _, dup := seen[ref]; dup {
+			continue
+		}
+		seen[ref] = struct{}{}
+		superseded = append(superseded, ref)
 	}
 	return retained, superseded, nil
 }
@@ -270,6 +297,11 @@ func (c *Collection) columnStoreCompactInsertOnlyMerge(ctx context.Context, wind
 			closeState()
 			continue
 		}
+		retainedRecords, supersededRefs, err := filterManifestRecordsExcludingGenerations(state.records, genSet, state.manifest.Generation, state.cfg.AssetManager.Namespace)
+		if err != nil {
+			closeState()
+			return stats, err
+		}
 		prepCfg := state.cfg.copy()
 		allowCompactionZSTD := false
 		if opts.TypedColumnCompression != "" {
@@ -306,11 +338,6 @@ func (c *Collection) columnStoreCompactInsertOnlyMerge(ctx context.Context, wind
 			}
 		}
 		if err := runColumnStoreCompactionAfterPrepareHook(prepared); err != nil {
-			closeState()
-			return stats, cleanupPrepared(err)
-		}
-		retainedRecords, supersededRefs, err := filterManifestRecordsExcludingGenerations(state.records, genSet)
-		if err != nil {
 			closeState()
 			return stats, cleanupPrepared(err)
 		}
