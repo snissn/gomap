@@ -1100,3 +1100,78 @@ func TestLateMaterializationRoute1AllowArrayValuesAndExtendedJSON(t *testing.T) 
 		})
 	}
 }
+
+func TestQueryRowsWithIndexesResidualOrderedExtendedJSONParity(t *testing.T) {
+	ctx := context.Background()
+	for _, mode := range []struct {
+		name   string
+		format DocumentFormat
+		native bool
+	}{
+		{name: "NativeJSON", format: DocumentFormatJSON, native: true},
+		{name: "LegacyJSON", format: DocumentFormatJSON, native: false},
+		{name: "NativeTemplateV1", format: DocumentFormatTemplateV1, native: true},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			col, cleanup := openLateMatCollection(t, mode.format, mode.native, []IndexDefinition{
+				{Name: "idx_score", Field: "score", ValueType: IndexValueInt64},
+			})
+			defer func() { _ = cleanup() }()
+			ids := [][]byte{[]byte("a"), []byte("z")}
+			rawJSON := [][]byte{
+				[]byte(`{"_id":"a","score":{"$numberLong":"2"}}`),
+				[]byte(`{"_id":"z","score":{"$numberLong":"1"}}`),
+			}
+			if mode.format == DocumentFormatTemplateV1 {
+				var enc TemplateV1Encoder
+				docs := make([][]byte, len(rawJSON))
+				for i, j := range rawJSON {
+					var err error
+					docs[i], err = enc.EncodeDocumentJSON(j)
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				if _, err := col.InsertBatchWithTemplateV1Encoder(ids, docs, &enc); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if _, err := col.InsertBatch(ids, rawJSON); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			pred := IndexedScalarPredicate{
+				IndexName: "idx_score",
+				Op:        IndexedPredicateRange,
+				Lower:     IndexRangeBound{Value: int64(0), Inclusive: true},
+				Upper:     IndexRangeBound{Value: int64(10), Inclusive: true},
+			}
+			baseRes, err := col.QueryRowsWithIndexes(ctx, IndexedRowQueryRequest{
+				Predicates: []IndexedScalarPredicate{pred},
+				OrderBy:    []SortSpec{{Field: "score", Desc: false, NullsLast: true}},
+				Limit:      1,
+			})
+			if err != nil {
+				t.Fatalf("non-residual QueryRowsWithIndexes: %v", err)
+			}
+			residualRes, err := col.QueryRowsWithIndexes(ctx, IndexedRowQueryRequest{
+				Predicates: []IndexedScalarPredicate{pred},
+				ResidualFilter: &IndexPartialFilter{
+					Conditions: []IndexPartialCondition{{Field: "score", Op: "exists", Value: true}},
+				},
+				OrderBy: []SortSpec{{Field: "score", Desc: false, NullsLast: true}},
+				Limit:   1,
+			})
+			if err != nil {
+				t.Fatalf("residual QueryRowsWithIndexes: %v", err)
+			}
+			if len(baseRes.Rows) != 1 || string(baseRes.Rows[0].ID) != "z" {
+				t.Fatalf("non-residual got %v, want [z]", baseRes.Rows)
+			}
+			if len(residualRes.Rows) != 1 || string(residualRes.Rows[0].ID) != "z" {
+				t.Fatalf("residual got %v, want [z]", residualRes.Rows)
+			}
+		})
+	}
+}

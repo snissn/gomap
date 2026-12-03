@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"testing"
 
 	treedb "github.com/snissn/gomap/TreeDB"
@@ -838,5 +839,57 @@ func TestTemplateV1PatchExactNumericEqualityAndZeroDeltaInc(t *testing.T) {
 	}, resolver, &scratch)
 	if err != nil || changed || st.UnchangedNoOp != 1 {
 		t.Fatalf("zero-delta int inc on fractional: changed=%v st=%+v err=%v", changed, st, err)
+	}
+}
+
+func TestLegacyTemplateV1PatchConcurrentNewTemplates(t *testing.T) {
+	col, cleanup := openLateMatCollection(t, DocumentFormatTemplateV1, false, nil)
+	defer func() { _ = cleanup() }()
+
+	var enc TemplateV1Encoder
+	doc, err := enc.EncodeDocumentJSON([]byte(`{"_id":"shared","base":1}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := col.InsertBatchWithTemplateV1Encoder([][]byte{[]byte("shared")}, [][]byte{doc}, &enc); err != nil {
+		t.Fatal(err)
+	}
+
+	const perWorker = 20
+	var wg sync.WaitGroup
+	errs := make(chan error, 2*perWorker)
+	for w := 0; w < 2; w++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := 0; i < perWorker; i++ {
+				field := fmt.Sprintf("w%d_f%d", worker, i)
+				_, _, patchErr := col.UpdateTemplateV1PatchBatch([]TemplateV1PatchBatchItem{
+					{
+						DocumentID: []byte("shared"),
+						Patches:    []TemplateV1FieldPatch{PatchSetInt64(field, int64(i+1))},
+					},
+				})
+				if patchErr != nil {
+					errs <- fmt.Errorf("worker %d iter %d: %w", worker, i, patchErr)
+					return
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(errs)
+	for e := range errs {
+		t.Fatal(e)
+	}
+
+	decoded := decodeDocMap(t, col, []byte("shared"))
+	for w := 0; w < 2; w++ {
+		for i := 0; i < perWorker; i++ {
+			field := fmt.Sprintf("w%d_f%d", w, i)
+			if _, ok := decoded[field]; !ok {
+				t.Fatalf("missing field %q in final doc", field)
+			}
+		}
 	}
 }

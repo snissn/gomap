@@ -2177,33 +2177,6 @@ func (c *Collection) legacyUpdateTemplateV1PatchBatch(items []TemplateV1PatchBat
 		return nil, TemplateV1PatchStats{}, nil
 	}
 
-	snap := c.db.AcquireSnapshot()
-	if snap == nil {
-		return nil, TemplateV1PatchStats{}, backenddb.ErrClosed
-	}
-	defer func() { _ = snap.Close() }()
-
-	catalog, err := c.catalogForSnapshot(snap)
-	if err != nil {
-		return nil, TemplateV1PatchStats{}, err
-	}
-	if catalog == nil {
-		return nil, TemplateV1PatchStats{}, errCollectionNotFound
-	}
-	opts := collectionOptionsWithTemplateV1Resolver(collectionOptions{documentFormat: DocumentFormatTemplateV1}, snap, catalog)
-	var bufferedTemplateRuns []memtable.Table
-	if c.writeDomain != nil {
-		bufferedTemplateRuns, err = cloneBufferedTemplateV1Runs(c.writeDomain, meta.Name)
-		if err != nil {
-			return nil, TemplateV1PatchStats{}, err
-		}
-		defer func() { resetCollectionTables(bufferedTemplateRuns) }()
-		if len(bufferedTemplateRuns) > 0 {
-			opts = collectionOptionsWithBufferedTemplateV1RunsResolver(opts, bufferedTemplateRuns)
-		}
-	}
-
-	var stats TemplateV1PatchStats
 	var scratch TemplateV1PatchScratch
 	// Group duplicate DocumentIDs so Command-WAL payload never receives duplicate IDs.
 	// Track original item indices for each unique DocumentID.
@@ -2226,64 +2199,67 @@ func (c *Collection) legacyUpdateTemplateV1PatchBatch(items []TemplateV1PatchBat
 		}
 	}
 	results := make([]UpdateBatchResult, len(items))
+	groupStats := make([]TemplateV1PatchStats, len(groups))
 	ownedItems := make([]updateBatchItem, len(groups))
 	for gi := range groups {
+		groupIdx := gi
 		grp := groups[gi]
 		ownedItems[gi] = updateBatchItem{
 			UpdateBatchItem: UpdateBatchItem{
 				DocumentID: grp.id,
-				Update: func(current []byte) ([]byte, bool, error) {
-					cur := current
-					curResolver := opts.templateResolver
-					anyChanged := false
-					var groupNewTemplates []templateV1Record
-					var groupNewHashes map[[32]byte]struct{}
-					for _, itemIdx := range grp.itemIndices {
-						results[itemIdx].Matched = true
-						patched, changed, itemStats, err := PatchTemplateV1StoredDocumentInto(nil, cur, items[itemIdx].Patches, curResolver, &scratch)
-						if err != nil {
-							return nil, false, err
-						}
-						stats.add(itemStats)
-						if changed {
-							results[itemIdx].Modified = true
-							anyChanged = true
-							if hasTemplateV1Magic(patched, templateV1StoredMagic) {
-								cur = patched
-							} else {
-								parsed, parseErr := parseTemplateV1InsertEnvelope(patched)
-								if parseErr != nil {
-									return nil, false, parseErr
-								}
-								if len(parsed.records) > 0 {
-									if groupNewHashes == nil {
-										groupNewHashes = make(map[[32]byte]struct{}, len(parsed.records))
-									}
-									for _, rec := range parsed.records {
-										if _, seen := groupNewHashes[rec.hash]; !seen {
-											groupNewHashes[rec.hash] = struct{}{}
-											groupNewTemplates = append(groupNewTemplates, rec)
-										}
-									}
-								}
-								norm, _, _, nextResolver, prepErr := prepareTemplateV1InsertDocuments([][]byte{patched}, curResolver, false, false)
-								if prepErr != nil {
-									return nil, false, prepErr
-								}
-								cur = norm[0]
-								curResolver = nextResolver
+			},
+			updateWithResolver: func(current []byte, curResolver templateV1Resolver) ([]byte, bool, error) {
+				cur := current
+				anyChanged := false
+				var attemptStats TemplateV1PatchStats
+				var groupNewTemplates []templateV1Record
+				var groupNewHashes map[[32]byte]struct{}
+				for _, itemIdx := range grp.itemIndices {
+					results[itemIdx] = UpdateBatchResult{Matched: true}
+					patched, changed, itemStats, err := PatchTemplateV1StoredDocumentInto(nil, cur, items[itemIdx].Patches, curResolver, &scratch)
+					if err != nil {
+						return nil, false, err
+					}
+					attemptStats.add(itemStats)
+					if changed {
+						results[itemIdx].Modified = true
+						anyChanged = true
+						if hasTemplateV1Magic(patched, templateV1StoredMagic) {
+							cur = patched
+						} else {
+							parsed, parseErr := parseTemplateV1InsertEnvelope(patched)
+							if parseErr != nil {
+								return nil, false, parseErr
 							}
+							if len(parsed.records) > 0 {
+								if groupNewHashes == nil {
+									groupNewHashes = make(map[[32]byte]struct{}, len(parsed.records))
+								}
+								for _, rec := range parsed.records {
+									if _, seen := groupNewHashes[rec.hash]; !seen {
+										groupNewHashes[rec.hash] = struct{}{}
+										groupNewTemplates = append(groupNewTemplates, rec)
+									}
+								}
+							}
+							norm, _, _, nextResolver, prepErr := prepareTemplateV1InsertDocuments([][]byte{patched}, curResolver, false, false)
+							if prepErr != nil {
+								return nil, false, prepErr
+							}
+							cur = norm[0]
+							curResolver = nextResolver
 						}
 					}
-					if anyChanged && len(groupNewTemplates) > 0 {
-						hashDoc, convErr := convertStoredTemplateV1ToHashDocument(nil, cur, curResolver)
-						if convErr != nil {
-							return nil, false, convErr
-						}
-						return wrapTemplateV1IngestEnvelope(groupNewTemplates, hashDoc), true, nil
+				}
+				groupStats[groupIdx] = attemptStats
+				if anyChanged && len(groupNewTemplates) > 0 {
+					hashDoc, convErr := convertStoredTemplateV1ToHashDocument(nil, cur, curResolver)
+					if convErr != nil {
+						return nil, false, convErr
 					}
-					return cur, anyChanged, nil
-				},
+					return wrapTemplateV1IngestEnvelope(groupNewTemplates, hashDoc), true, nil
+				}
+				return cur, anyChanged, nil
 			},
 			allowTemplateV1StoredDocument: true,
 		}
@@ -2292,6 +2268,16 @@ func (c *Collection) legacyUpdateTemplateV1PatchBatch(items []TemplateV1PatchBat
 	groupResults, _, err := c.updateBatchOwnedItemsWithCommandWALIntent(ownedItems, updateBatchModeAny, nil, admission)
 	if err != nil {
 		return nil, TemplateV1PatchStats{}, err
+	}
+	var stats TemplateV1PatchStats
+	for gi, grp := range groups {
+		if !groupResults[gi].Matched {
+			for _, itemIdx := range grp.itemIndices {
+				results[itemIdx] = UpdateBatchResult{}
+			}
+			continue
+		}
+		stats.add(groupStats[gi])
 	}
 	rawItems := make([]UpdateBatchItem, len(ownedItems))
 	for i := range ownedItems {
