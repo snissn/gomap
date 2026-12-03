@@ -315,6 +315,40 @@ func TestCoveringDistinctPreservesTimestampAndNumericBSONTypes(t *testing.T) {
 			t.Fatalf("i32[%d] type=%s want int32", i, v.Type)
 		}
 	}
+
+	// 4. Legacy IndexValueDouble index storing int32 must preserve bson.TypeInt32
+	// on filtered distinct rather than widening to double.
+	if _, err := server.Collections.CreateCollection(&collections.CollectionMeta{
+		Name:    "typeddb.legacy_dbl",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+		Indexes: []collections.IndexDefinition{
+			{Name: "v_1", Field: "v", ValueType: collections.IndexValueDouble},
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection legacy_dbl: %v", err)
+	}
+	assertOK(t, serveCommand(t, server, 6, bson.D{
+		{Key: "insert", Value: "legacy_dbl"},
+		{Key: "documents", Value: bson.A{
+			bson.D{{Key: "_id", Value: int32(1)}, {Key: "v", Value: int32(5)}},
+		}},
+		{Key: "$db", Value: "typeddb"},
+	}))
+	legDist := serveCommand(t, server, 7, bson.D{
+		{Key: "distinct", Value: "legacy_dbl"},
+		{Key: "key", Value: "v"},
+		{Key: "query", Value: bson.D{{Key: "v", Value: float64(5.0)}}},
+		{Key: "$db", Value: "typeddb"},
+	})
+	assertOK(t, legDist)
+	legArr, _ := legDist.Lookup("values").ArrayOK()
+	legVals, _ := legArr.Values()
+	if len(legVals) != 1 || legVals[0].Type != bson.TypeInt32 {
+		t.Fatalf("legacy IndexValueDouble distinct values=%v want single int32(5)", legVals)
+	}
+	if v, ok := legVals[0].Int32OK(); !ok || v != 5 {
+		t.Fatalf("legacy IndexValueDouble distinct value=%v ok=%v want 5", v, ok)
+	}
 }
 
 func TestCoveringDistinctSkipsExplicitMultiKeyIndex(t *testing.T) {
