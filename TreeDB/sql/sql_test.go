@@ -2738,3 +2738,43 @@ func TestSQLReviewFixesRound22(t *testing.T) {
 		}
 	})
 }
+
+func TestSQLReviewFixesRound23(t *testing.T) {
+	formats := []struct {
+		name string
+		fmt  collections.DocumentFormat
+	}{
+		{"json", collections.DocumentFormatJSON},
+		{"template_v1", collections.DocumentFormatTemplateV1},
+		{"bson", collections.DocumentFormatBSON},
+	}
+	for _, tc := range formats {
+		t.Run(tc.name, func(t *testing.T) {
+			mgr, cleanup := openTestManager(t)
+			defer cleanup()
+			if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+				Name: "t",
+				Options: collections.CollectionOptions{
+					DocumentFormat: tc.fmt,
+				},
+			}); err != nil {
+				t.Fatalf("create: %v", err)
+			}
+			db := tdbsql.OpenDB(mgr)
+			defer func() { _ = db.Close() }()
+
+			if _, err := db.Exec(`INSERT INTO t (_id, doc) VALUES ('1', '{"arr":[10,20]}')`); err != nil {
+				t.Fatalf("insert: %v", err)
+			}
+
+			var a0 int64
+			var rootDoc string
+			if err := db.QueryRow(`SELECT JSON_EXTRACT(doc, '$.arr[0]'), JSON_EXTRACT(doc, '$') FROM t WHERE JSON_EXTRACT(doc, '$.arr[0]') = 10`).Scan(&a0, &rootDoc); err != nil {
+				t.Fatalf("query (%s): %v", tc.name, err)
+			}
+			if a0 != 10 || rootDoc == "" {
+				t.Fatalf("%s: got (%d, %q), want (10, non-empty)", tc.name, a0, rootDoc)
+			}
+		})
+	}
+}

@@ -12,6 +12,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/buger/jsonparser"
+	"github.com/snissn/gomap/TreeDB/collections"
+	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
 )
 
 // ExprKind discriminates AST expression node kinds.
@@ -146,10 +148,12 @@ func Call(name string, args ...*Expr) *Expr { return &Expr{Kind: ExprFunc, FuncN
 
 // RowMeta carries per-row metadata accessible via META(...) or special field names.
 type RowMeta struct {
-	ID       []byte
-	Score    float64
-	HasScore bool
-	Document []byte
+	ID        []byte
+	Score     float64
+	HasScore  bool
+	Document  []byte
+	DocFormat collections.DocumentFormat
+	Mat       *collections.StoredDocumentJSONMaterializer
 }
 
 type funcID uint8
@@ -1158,7 +1162,34 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 		if src.Kind != KindString && src.Kind != KindBytes {
 			return NullValue(), nil
 		}
-		raw, dt, _, err := jsonparser.Get(src.Bytes, path...)
+		jsonBytes := src.Bytes
+		if src.Kind == KindBytes && ce.args[0].kind == ExprFieldRef && ce.args[0].slotIdx == specialSlotDoc {
+			switch meta.DocFormat {
+			case collections.DocumentFormatBSON:
+				rootVal, err := bsonCoreValueToQueryValue(bsoncore.Value{
+					Type: bsoncore.TypeEmbeddedDocument,
+					Data: src.Bytes,
+				}, arena)
+				if err != nil {
+					return NullValue(), nil
+				}
+				res := traverseObjectPath(rootVal, path)
+				if res.Kind == KindMissing {
+					return NullValue(), nil
+				}
+				return res, nil
+			case collections.DocumentFormatTemplateV1:
+				if meta.Mat == nil {
+					return NullValue(), nil
+				}
+				matBytes, err := meta.Mat.MaterializeJSONInto(nil, src.Bytes)
+				if err != nil {
+					return Value{}, err
+				}
+				jsonBytes = matBytes
+			}
+		}
+		raw, dt, _, err := jsonparser.Get(jsonBytes, path...)
 		if err != nil {
 			return NullValue(), nil
 		}
