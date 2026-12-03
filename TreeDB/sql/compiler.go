@@ -29,6 +29,7 @@ type joinFieldExtract struct {
 type CompiledSelect struct {
 	Plan         *query.CompiledPlan
 	Explain      bool
+	LimitZero    bool
 	Columns      []string
 	JoinExtracts []joinFieldExtract
 	DocColIdx    int // >= 0 if SELECT * projects _doc that may need JSON materialization
@@ -99,6 +100,7 @@ func CompileSelect(
 	return &CompiledSelect{
 		Plan:         cp,
 		Explain:      stmt.Explain,
+		LimitZero:    c.limitZero,
 		Columns:      c.outColumns,
 		JoinExtracts: c.joinExtracts,
 		DocColIdx:    c.docColIdx,
@@ -126,6 +128,8 @@ type selectCompiler struct {
 	aggs     []query.AggSpec
 	aggIndex map[string]string // canonical key -> synthetic agg column name
 
+	limitZero        bool
+	joinNeedsFullObj bool
 	joinFieldsNeeded []string
 	joinFieldsSeen   map[string]struct{}
 	joinExtracts     []joinFieldExtract
@@ -145,6 +149,9 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 		n, err := c.evalIntParam(c.stmt.Limit, "LIMIT")
 		if err != nil {
 			return plan, err
+		}
+		if n == 0 {
+			c.limitZero = true
 		}
 		plan.Limit = n
 	}
@@ -201,6 +208,9 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 
 	// Scan for MATCH / VECTOR_DISTANCE in WHERE, SELECT, ORDER BY.
 	if c.stmt.Where != nil {
+		if c.stmt.Join != nil && c.exprReferencesForeign(c.stmt.Where) {
+			return plan, fmt.Errorf("%w: WHERE predicates referencing joined table %q are not supported", ErrUnsupportedSQL, c.joinAlias)
+		}
 		filt, err := c.lowerWhere(c.stmt.Where)
 		if err != nil {
 			return plan, err
@@ -334,8 +344,22 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 		c.joinExtracts = dense
 	}
 
-	if plan.Lookup != nil && len(c.joinFieldsNeeded) > 0 {
-		plan.Lookup.ForeignFields = c.joinFieldsNeeded
+	if plan.Lookup != nil {
+		for _, item := range c.stmt.Select {
+			if !item.Star {
+				c.collectForeignFields(item.Expr)
+			}
+		}
+		for _, ge := range c.stmt.GroupBy {
+			c.collectForeignFields(ge)
+		}
+		c.collectForeignFields(c.stmt.Having)
+		for _, ob := range c.stmt.OrderBy {
+			c.collectForeignFields(ob.Expr)
+		}
+		if !c.joinNeedsFullObj && len(c.joinFieldsNeeded) > 0 {
+			plan.Lookup.ForeignFields = c.joinFieldsNeeded
+		}
 	}
 
 	// HAVING.
@@ -1067,20 +1091,154 @@ func defaultExprName(e Expr, fallback string) string {
 	}
 }
 
+func (c *selectCompiler) isForeignPrefix(name string) bool {
+	if name == "" {
+		return false
+	}
+	return (c.joinAlias != "" && name == c.joinAlias) || (c.joinTable != "" && name == c.joinTable)
+}
+
+func (c *selectCompiler) exprReferencesForeign(e Expr) bool {
+	if e == nil || (c.joinAlias == "" && c.joinTable == "") {
+		return false
+	}
+	switch n := e.(type) {
+	case *IdentExpr:
+		return len(n.Parts) > 0 && c.isForeignPrefix(n.Parts[0])
+	case *JSONPathExpr:
+		return c.exprReferencesForeign(n.Target)
+	case *BinaryExpr:
+		return c.exprReferencesForeign(n.Left) || c.exprReferencesForeign(n.Right)
+	case *UnaryExpr:
+		return c.exprReferencesForeign(n.Child)
+	case *InExpr:
+		if c.exprReferencesForeign(n.Child) {
+			return true
+		}
+		for _, item := range n.List {
+			if c.exprReferencesForeign(item) {
+				return true
+			}
+		}
+		return false
+	case *BetweenExpr:
+		return c.exprReferencesForeign(n.Child) || c.exprReferencesForeign(n.Low) || c.exprReferencesForeign(n.High)
+	case *LikeExpr:
+		return c.exprReferencesForeign(n.Child) || c.exprReferencesForeign(n.Pattern)
+	case *FuncExpr:
+		for _, a := range n.Args {
+			if c.exprReferencesForeign(a) {
+				return true
+			}
+		}
+		return false
+	case *CastExpr:
+		return c.exprReferencesForeign(n.Expr)
+	case *CaseExpr:
+		if c.exprReferencesForeign(n.Operand) || c.exprReferencesForeign(n.Else) {
+			return true
+		}
+		for _, w := range n.Whens {
+			if c.exprReferencesForeign(w.Cond) || c.exprReferencesForeign(w.Result) {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+func (c *selectCompiler) collectForeignFields(e Expr) {
+	if e == nil || (c.joinAlias == "" && c.joinTable == "") {
+		return
+	}
+	switch n := e.(type) {
+	case *IdentExpr:
+		if len(n.Parts) > 0 && c.isForeignPrefix(n.Parts[0]) {
+			if len(n.Parts) == 1 {
+				c.joinNeedsFullObj = true
+			} else {
+				c.recordJoinField(strings.Join(n.Parts[1:], "."))
+			}
+		}
+	case *JSONPathExpr:
+		if id, ok := n.Target.(*IdentExpr); ok && len(id.Parts) > 0 && c.isForeignPrefix(id.Parts[0]) {
+			parts := append([]string(nil), id.Parts[1:]...)
+			parts = append(parts, n.Path...)
+			if len(parts) == 0 {
+				c.joinNeedsFullObj = true
+			} else {
+				c.recordJoinField(strings.Join(parts, "."))
+			}
+			return
+		}
+		c.collectForeignFields(n.Target)
+	case *BinaryExpr:
+		c.collectForeignFields(n.Left)
+		c.collectForeignFields(n.Right)
+	case *UnaryExpr:
+		c.collectForeignFields(n.Child)
+	case *InExpr:
+		c.collectForeignFields(n.Child)
+		for _, item := range n.List {
+			c.collectForeignFields(item)
+		}
+	case *BetweenExpr:
+		c.collectForeignFields(n.Child)
+		c.collectForeignFields(n.Low)
+		c.collectForeignFields(n.High)
+	case *LikeExpr:
+		c.collectForeignFields(n.Child)
+		c.collectForeignFields(n.Pattern)
+	case *FuncExpr:
+		for _, a := range n.Args {
+			c.collectForeignFields(a)
+		}
+	case *CastExpr:
+		c.collectForeignFields(n.Expr)
+	case *CaseExpr:
+		c.collectForeignFields(n.Operand)
+		for _, w := range n.Whens {
+			c.collectForeignFields(w.Cond)
+			c.collectForeignFields(w.Result)
+		}
+		c.collectForeignFields(n.Else)
+	}
+}
+
 func exprCanonicalKey(e Expr) string {
+	if e == nil {
+		return "nil"
+	}
 	switch n := e.(type) {
 	case *IdentExpr:
 		return "id:" + n.Path()
 	case *LiteralExpr:
-		return fmt.Sprintf("lit:%d:%v:%d:%g:%s", n.Val.Kind, n.Val.Bool, n.Val.I64, n.Val.F64, string(n.Val.Bytes))
+		return fmt.Sprintf("lit:%d:%v:%d:%g:%x", n.Val.Kind, n.Val.Bool, n.Val.I64, n.Val.F64, n.Val.Bytes)
 	case *ParamExpr:
 		return fmt.Sprintf("param:%d", n.Index)
 	case *JSONPathExpr:
-		return "jp:" + exprCanonicalKey(n.Target) + ":" + strings.Join(n.Path, ".")
+		return fmt.Sprintf("jp:%v:%s:%s", n.AsText, exprCanonicalKey(n.Target), strings.Join(n.Path, "."))
 	case *BinaryExpr:
 		return fmt.Sprintf("bin:%d(%s,%s)", n.Op, exprCanonicalKey(n.Left), exprCanonicalKey(n.Right))
 	case *UnaryExpr:
 		return fmt.Sprintf("un:%d(%s)", n.Op, exprCanonicalKey(n.Child))
+	case *InExpr:
+		var b strings.Builder
+		fmt.Fprintf(&b, "in:%v(%s:[", n.Negated, exprCanonicalKey(n.Child))
+		for i, item := range n.List {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteString(exprCanonicalKey(item))
+		}
+		b.WriteString("])")
+		return b.String()
+	case *BetweenExpr:
+		return fmt.Sprintf("between:%v(%s,%s,%s)", n.Negated, exprCanonicalKey(n.Child), exprCanonicalKey(n.Low), exprCanonicalKey(n.High))
+	case *LikeExpr:
+		return fmt.Sprintf("like:%v:%v(%s,%s)", n.Negated, n.CaseInsensitive, exprCanonicalKey(n.Child), exprCanonicalKey(n.Pattern))
 	case *FuncExpr:
 		var b strings.Builder
 		b.WriteString("fn:")
@@ -1102,6 +1260,20 @@ func exprCanonicalKey(e Expr) string {
 		return b.String()
 	case *CastExpr:
 		return "cast:" + n.TargetType + "(" + exprCanonicalKey(n.Expr) + ")"
+	case *CaseExpr:
+		var b strings.Builder
+		b.WriteString("case(")
+		b.WriteString(exprCanonicalKey(n.Operand))
+		for _, w := range n.Whens {
+			b.WriteString("|when:")
+			b.WriteString(exprCanonicalKey(w.Cond))
+			b.WriteString("=>")
+			b.WriteString(exprCanonicalKey(w.Result))
+		}
+		b.WriteString("|else:")
+		b.WriteString(exprCanonicalKey(n.Else))
+		b.WriteByte(')')
+		return b.String()
 	default:
 		return fmt.Sprintf("%T", e)
 	}

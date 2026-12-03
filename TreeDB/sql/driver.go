@@ -410,6 +410,9 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 	if cs.Explain {
 		return &explainRows{plan: cs.Plan.Explain()}, nil
 	}
+	if cs.LimitZero {
+		return newQueryRows(cs, nil), nil
+	}
 	res, err := cs.Plan.Execute(ctx)
 	if err != nil {
 		return nil, err

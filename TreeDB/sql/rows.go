@@ -72,10 +72,14 @@ func (r *queryRows) Columns() []string {
 }
 
 func (r *queryRows) Close() error {
+	var err error
+	if r.mat != nil {
+		err = r.mat.Close()
+		r.mat = nil
+	}
 	r.rows = nil
-	r.mat = nil
 	r.matBuf = nil
-	return nil
+	return err
 }
 
 func (r *queryRows) Next(dest []driver.Value) error {

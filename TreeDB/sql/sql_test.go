@@ -1109,3 +1109,141 @@ func TestSQLDuplicateInsertColumnsAndCanceledQueryCtx(t *testing.T) {
 		t.Fatalf("expected context.Canceled for canceled EXPLAIN query, got %v", err)
 	}
 }
+
+func TestSQLReviewFixesRound1(t *testing.T) {
+	t.Run("DistinctCaseAggregatesCanonicalKey", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "emps"}); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		db := tdbsql.OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+
+		if _, err := db.Exec(`INSERT INTO emps (_id, dept, salary) VALUES ('e1', 'eng', 100), ('e2', 'sales', 200)`); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+		var engSum, salesSum int64
+		if err := db.QueryRow(`
+			SELECT
+				SUM(CASE WHEN dept = 'eng' THEN salary ELSE 0 END) AS eng_sum,
+				SUM(CASE WHEN dept = 'sales' THEN salary ELSE 0 END) AS sales_sum
+			FROM emps`).Scan(&engSum, &salesSum); err != nil {
+			t.Fatalf("query: %v", err)
+		}
+		if engSum != 100 || salesSum != 200 {
+			t.Fatalf("got (%d, %d), want (100, 200)", engSum, salesSum)
+		}
+	})
+
+	t.Run("TemplateV1SelectStarClosesMaterializer", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "docs",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatTemplateV1},
+		}); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		db := tdbsql.OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+
+		if _, err := db.Exec(`INSERT INTO docs (_id, a, b, c, d) VALUES ('d1', 1, 2, 3, 4)`); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+		rows, err := db.Query(`SELECT * FROM docs`)
+		if err != nil {
+			t.Fatalf("query: %v", err)
+		}
+		var id, doc string
+		if !rows.Next() {
+			t.Fatalf("expected 1 row")
+		}
+		if err := rows.Scan(&id, &doc); err != nil {
+			t.Fatalf("scan: %v", err)
+		}
+		if err := rows.Close(); err != nil {
+			t.Fatalf("close: %v", err)
+		}
+		if id != "d1" || doc == "" {
+			t.Fatalf("unexpected row: id=%q doc=%q", id, doc)
+		}
+	})
+
+	t.Run("ForeignWhereRejectedFailClosed", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+		for _, name := range []string{"posts", "authors"} {
+			if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: name}); err != nil {
+				t.Fatalf("create %s: %v", name, err)
+			}
+		}
+		db := tdbsql.OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+
+		_, err := db.Query(`SELECT a.name FROM posts p JOIN authors a ON p.uid = a._id WHERE a.age = 30`)
+		if !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+			t.Fatalf("expected ErrUnsupportedSQL for foreign-table WHERE, got %v", err)
+		}
+	})
+
+	t.Run("JoinCollectsForeignFieldsFromExpressions", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+		for _, name := range []string{"posts", "authors"} {
+			if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: name}); err != nil {
+				t.Fatalf("create %s: %v", name, err)
+			}
+		}
+		db := tdbsql.OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+
+		if _, err := db.Exec(`INSERT INTO authors (_id, name, age) VALUES ('a1', 'Alice', -30)`); err != nil {
+			t.Fatalf("insert author: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO posts (_id, uid, title) VALUES ('p1', 'a1', 'Hello')`); err != nil {
+			t.Fatalf("insert post: %v", err)
+		}
+		var name string
+		var absAge int64
+		if err := db.QueryRow(`SELECT a.name, ABS(a.age) FROM posts p JOIN authors a ON p.uid = a._id`).Scan(&name, &absAge); err != nil {
+			t.Fatalf("query: %v", err)
+		}
+		if name != "Alice" || absAge != 30 {
+			t.Fatalf("got (%q, %d), want (Alice, 30)", name, absAge)
+		}
+	})
+
+	t.Run("LimitZeroReturnsEmptyResult", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "emps"}); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		db := tdbsql.OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+
+		if _, err := db.Exec(`INSERT INTO emps (_id, name) VALUES ('e1', 'Alice'), ('e2', 'Bob')`); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+		// Literal LIMIT 0
+		rows, err := db.Query(`SELECT _id FROM emps LIMIT 0`)
+		if err != nil {
+			t.Fatalf("limit 0 literal: %v", err)
+		}
+		if rows.Next() {
+			t.Fatalf("expected 0 rows for LIMIT 0")
+		}
+		_ = rows.Close()
+
+		// Bound parameter LIMIT ?
+		rows2, err := db.Query(`SELECT _id FROM emps LIMIT ?`, 0)
+		if err != nil {
+			t.Fatalf("limit 0 param: %v", err)
+		}
+		if rows2.Next() {
+			t.Fatalf("expected 0 rows for LIMIT ? (0)")
+		}
+		_ = rows2.Close()
+	})
+}
