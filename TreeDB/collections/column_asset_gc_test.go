@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
@@ -190,7 +191,7 @@ func TestColumnAssetGCDryRunSummaryOmitsSegmentEntriesAndMissingRetainedM15B(t *
 
 	stats, err := col.ColumnAssetGC(context.Background(), ColumnAssetGCOptions{
 		DryRun: true,
-		CandidateRefs: []ColumnAssetRef{{
+		PinnedRefs: []ColumnAssetRef{{
 			Kind:       ColumnAssetKindTCS1PartImage,
 			Namespace:  cfg.AssetManager.Namespace,
 			Generation: 1,
@@ -2295,6 +2296,335 @@ func TestColumnAssetGCTruncateUnpublishedTails5922(t *testing.T) {
 		}
 		if info, err := os.Stat(liveEntry.Path); err != nil || info.Size() != committedSize {
 			t.Fatalf("post-snapshot-release segment size=%d err=%v want %d", info.Size(), err, committedSize)
+		}
+	})
+}
+
+func TestColumnAssetGCAfterCompactionAndCompactStorageColumnShredded6123(t *testing.T) {
+	requireColumnAssetExactDestructiveGCTest(t)
+	ctx := context.Background()
+
+	openShreddedCollectionInDir := func(t *testing.T) (string, *backenddb.DB, *Collection) {
+		t.Helper()
+		dir := prepareColumnAssetReachabilityCommandWALDirM15A(t)
+		d := openCollectionCommandWALDB(t, dir)
+		mgr := NewCollectionManager(d)
+		if _, err := mgr.CreateCollection(&CollectionMeta{
+			Name: "bluesky",
+			Options: CollectionOptions{
+				PrimaryLayout: PrimaryLayoutColumnShredded,
+				ColumnStore: &ColumnStoreConfig{
+					Enabled: true,
+					Columns: []ColumnStoreColumn{
+						{Name: "time_us", Path: "time_us", ValueType: ColumnStoreValueInt64},
+						{Name: "kind", Path: "kind", ValueType: ColumnStoreValueString},
+						{Name: "did", Path: "did", ValueType: ColumnStoreValueString},
+					},
+					RetainedPayload:         ColumnRetainedPayloadNonColumn,
+					RetainedPayloadEncoding: ColumnRetainedPayloadEncodingSemanticStreamV1,
+					Reconstruction:          ColumnReconstructionRetainedPayloadAndColumns,
+				},
+			},
+		}); err != nil {
+			_ = d.Close()
+			t.Fatalf("CreateCollection: %v", err)
+		}
+		col, err := mgr.OpenCollection("bluesky")
+		if err != nil {
+			_ = d.Close()
+			t.Fatalf("OpenCollection: %v", err)
+		}
+		// Insert multiple batches so compaction has multiple insert-only parts to merge.
+		for batch := 0; batch < 3; batch++ {
+			ids := make([][]byte, 0, 10)
+			docs := make([][]byte, 0, 10)
+			for i := 0; i < 10; i++ {
+				n := batch*10 + i
+				ids = append(ids, []byte(fmt.Sprintf("doc-%04d", n)))
+				docs = append(docs, []byte(fmt.Sprintf(`{"time_us":%d,"kind":"commit","did":"did:plc:%04d","extra":"payload-%d"}`, 1700000000+n, n, n)))
+			}
+			if _, err := col.InsertBatch(ids, docs); err != nil {
+				_ = d.Close()
+				t.Fatalf("InsertBatch %d: %v", batch, err)
+			}
+		}
+		return dir, d, col
+	}
+
+	openShreddedCollection := func(t *testing.T) (*backenddb.DB, *Collection) {
+		t.Helper()
+		_, d, col := openShreddedCollectionInDir(t)
+		t.Cleanup(func() { _ = d.Close() })
+		return d, col
+	}
+
+	t.Run("jsonbench_compact_after_load_sequence", func(t *testing.T) {
+		d, col := openShreddedCollection(t)
+
+		mergeStats, err := col.ColumnStoreCompact(ctx, ColumnStoreCompactOptions{
+			MergeInsertOnlyParts:   true,
+			TargetMergedPartRows:   DefaultTargetMergedPartRows,
+			TypedColumnCompression: ColumnStoreTypedColumnCompressionZSTD,
+		})
+		if err != nil {
+			t.Fatalf("ColumnStoreCompact: %v", err)
+		}
+		if !mergeStats.Compacted || len(mergeStats.SupersededRefs) == 0 {
+			t.Fatalf("expected insert-only merge compaction with superseded refs, got %+v", mergeStats)
+		}
+
+		rwStats, err := col.ColumnAssetRewrite(ctx, ColumnAssetRewriteOptions{
+			CandidateRefs: mergeStats.SupersededRefs,
+		})
+		if err != nil {
+			t.Fatalf("ColumnAssetRewrite: %v", err)
+		}
+		supersededRefs := make([]ColumnAssetRef, 0, len(mergeStats.SupersededRefs)+len(rwStats.SupersededRefs))
+		supersededRefs = append(supersededRefs, mergeStats.SupersededRefs...)
+		supersededRefs = append(supersededRefs, rwStats.SupersededRefs...)
+
+		if err := d.Checkpoint(); err != nil {
+			t.Fatalf("Checkpoint: %v", err)
+		}
+		if _, err := col.CompactStorage(ctx, CompactStorageOptions{SyncEachPhase: true}); err != nil {
+			t.Fatalf("CompactStorage: %v", err)
+		}
+		if err := col.AdvanceColumnAssetDurableFallback(ctx); err != nil {
+			t.Fatalf("AdvanceColumnAssetDurableFallback: %v", err)
+		}
+		gcStats, err := col.ColumnAssetGC(ctx, ColumnAssetGCOptions{
+			CandidateRefs: supersededRefs,
+		})
+		if err != nil {
+			t.Fatalf("ColumnAssetGC after CompactStorage: %v", err)
+		}
+		if !gcStats.Plan.Complete || gcStats.Plan.Segments.Missing != 0 {
+			t.Fatalf("post-compaction GC plan incomplete or missing: %+v", gcStats.Plan.Segments)
+		}
+
+		// Verify documents remain fully readable and reconstructible.
+		got, err := col.Get([]byte("doc-0015"))
+		if err != nil {
+			t.Fatalf("Get doc-0015 after compaction+GC: %v", err)
+		}
+		if !strings.Contains(string(got), `"payload-15"`) || !strings.Contains(string(got), `"did:plc:0015"`) {
+			t.Fatalf("unexpected reconstructed doc-0015: %s", got)
+		}
+	})
+
+	t.Run("idempotent_gc_with_already_reclaimed_candidate_refs", func(t *testing.T) {
+		_, col := openShreddedCollection(t)
+
+		mergeStats, err := col.ColumnStoreCompact(ctx, ColumnStoreCompactOptions{
+			MergeInsertOnlyParts:   true,
+			TargetMergedPartRows:   DefaultTargetMergedPartRows,
+			TypedColumnCompression: ColumnStoreTypedColumnCompressionZSTD,
+		})
+		if err != nil {
+			t.Fatalf("ColumnStoreCompact: %v", err)
+		}
+		if !mergeStats.Compacted || len(mergeStats.SupersededRefs) == 0 {
+			t.Fatalf("expected insert-only merge compaction with superseded refs, got %+v", mergeStats)
+		}
+		if err := col.AdvanceColumnAssetDurableFallback(ctx); err != nil {
+			t.Fatalf("AdvanceColumnAssetDurableFallback: %v", err)
+		}
+		firstGC, err := col.ColumnAssetGC(ctx, ColumnAssetGCOptions{
+			CandidateRefs: mergeStats.SupersededRefs,
+		})
+		if err != nil {
+			t.Fatalf("first ColumnAssetGC: %v", err)
+		}
+		if firstGC.SegmentsDeleted == 0 {
+			t.Fatalf("expected first ColumnAssetGC to delete superseded segment, got %+v", firstGC)
+		}
+		// Calling ColumnAssetGC again with the same already-reclaimed CandidateRefs
+		// must succeed as a no-op instead of failing with missing_segments=1.
+		secondGC, err := col.ColumnAssetGC(ctx, ColumnAssetGCOptions{
+			CandidateRefs: mergeStats.SupersededRefs,
+		})
+		if err != nil {
+			t.Fatalf("second ColumnAssetGC with already-reclaimed CandidateRefs: %v", err)
+		}
+		if !secondGC.Plan.Complete || secondGC.Plan.Segments.Missing != 0 || secondGC.SegmentsDeleted != 0 {
+			t.Fatalf("second GC stats=%+v plan=%+v want complete no-op", secondGC, secondGC.Plan.Segments)
+		}
+	})
+
+	t.Run("fail_closed_when_missing_segment_is_protected_or_snapshot_pinned", func(t *testing.T) {
+		d, col := openShreddedCollection(t)
+
+		// Pin an older snapshot before compaction so CandidateRefs are promoted
+		// to PinnedSnapshot (Protected) during destructive GC.
+		olderSnap := d.AcquireSnapshot()
+		defer func() { _ = olderSnap.Close() }()
+
+		mergeStats, err := col.ColumnStoreCompact(ctx, ColumnStoreCompactOptions{
+			MergeInsertOnlyParts:   true,
+			TargetMergedPartRows:   DefaultTargetMergedPartRows,
+			TypedColumnCompression: ColumnStoreTypedColumnCompressionZSTD,
+		})
+		if err != nil {
+			t.Fatalf("ColumnStoreCompact: %v", err)
+		}
+		if !mergeStats.Compacted || len(mergeStats.SupersededRefs) == 0 {
+			t.Fatalf("expected insert-only merge compaction with superseded refs, got %+v", mergeStats)
+		}
+		if err := col.AdvanceColumnAssetDurableFallback(ctx); err != nil {
+			t.Fatalf("AdvanceColumnAssetDurableFallback: %v", err)
+		}
+		// Remove the superseded segment out-of-band while olderSnap still pins it.
+		supersededPath, err := columnAssetSegmentPath(d.ColumnAssetRootDir(), mergeStats.SupersededRefs[0])
+		if err != nil {
+			t.Fatalf("columnAssetSegmentPath: %v", err)
+		}
+		if err := os.Remove(supersededPath); err != nil {
+			t.Fatalf("os.Remove superseded segment: %v", err)
+		}
+
+		// Because olderSnap is pinned, ProtectCandidateRefsForOlderSnapshots marks
+		// CandidateRefs as Protected; the missing segment MUST still fail closed.
+		_, err = col.ColumnAssetGC(ctx, ColumnAssetGCOptions{
+			CandidateRefs: mergeStats.SupersededRefs,
+		})
+		if !errors.Is(err, ErrColumnAssetReachabilityIncomplete) || !strings.Contains(err.Error(), "missing_segments=1") {
+			t.Fatalf("ColumnAssetGC with snapshot-pinned missing candidate err=%v want ErrColumnAssetReachabilityIncomplete with missing_segments=1", err)
+		}
+
+		// A missing segment referenced by PinnedRefs must also fail closed even
+		// after the older snapshot is closed.
+		if err := olderSnap.Close(); err != nil {
+			t.Fatalf("olderSnap.Close: %v", err)
+		}
+		_, err = col.ColumnAssetGC(ctx, ColumnAssetGCOptions{
+			PinnedRefs: []ColumnAssetRef{mergeStats.SupersededRefs[0]},
+		})
+		if !errors.Is(err, ErrColumnAssetReachabilityIncomplete) || !strings.Contains(err.Error(), "missing_segments=1") {
+			t.Fatalf("ColumnAssetGC with missing PinnedRef err=%v want ErrColumnAssetReachabilityIncomplete with missing_segments=1", err)
+		}
+	})
+
+	t.Run("reopen_with_already_reclaimed_candidate_refs", func(t *testing.T) {
+		dir, d, col := openShreddedCollectionInDir(t)
+
+		mergeStats, err := col.ColumnStoreCompact(ctx, ColumnStoreCompactOptions{
+			MergeInsertOnlyParts:   true,
+			TargetMergedPartRows:   DefaultTargetMergedPartRows,
+			TypedColumnCompression: ColumnStoreTypedColumnCompressionZSTD,
+		})
+		if err != nil {
+			_ = d.Close()
+			t.Fatalf("ColumnStoreCompact: %v", err)
+		}
+		if !mergeStats.Compacted || len(mergeStats.SupersededRefs) == 0 {
+			_ = d.Close()
+			t.Fatalf("expected insert-only merge compaction with superseded refs, got %+v", mergeStats)
+		}
+		if err := d.Checkpoint(); err != nil {
+			_ = d.Close()
+			t.Fatalf("Checkpoint: %v", err)
+		}
+		if _, err := col.CompactStorage(ctx, CompactStorageOptions{SyncEachPhase: true}); err != nil {
+			_ = d.Close()
+			t.Fatalf("CompactStorage: %v", err)
+		}
+		if err := d.Close(); err != nil {
+			t.Fatalf("Close before reopen: %v", err)
+		}
+
+		// Reopen the database and run ColumnAssetGC with the previously
+		// collected (and already reclaimed) CandidateRefs.
+		reopenedDB := openCollectionCommandWALDB(t, dir)
+		defer func() { _ = reopenedDB.Close() }()
+		reopenedCol, err := NewCollectionManager(reopenedDB).OpenCollection("bluesky")
+		if err != nil {
+			t.Fatalf("OpenCollection after reopen: %v", err)
+		}
+		gcStats, err := reopenedCol.ColumnAssetGC(ctx, ColumnAssetGCOptions{
+			CandidateRefs: mergeStats.SupersededRefs,
+		})
+		if err != nil {
+			t.Fatalf("ColumnAssetGC after reopen with already-reclaimed CandidateRefs: %v", err)
+		}
+		if !gcStats.Plan.Complete || gcStats.Plan.Segments.Missing != 0 || gcStats.SegmentsDeleted != 0 {
+			t.Fatalf("post-reopen GC stats=%+v plan=%+v want complete no-op", gcStats, gcStats.Plan.Segments)
+		}
+
+		got, err := reopenedCol.Get([]byte("doc-0015"))
+		if err != nil {
+			t.Fatalf("Get doc-0015 after reopen+GC: %v", err)
+		}
+		if !strings.Contains(string(got), `"payload-15"`) || !strings.Contains(string(got), `"did:plc:0015"`) {
+			t.Fatalf("unexpected reconstructed doc-0015 after reopen: %s", got)
+		}
+	})
+
+	t.Run("reopen_fail_closed_when_recovery_protected_segment_missing", func(t *testing.T) {
+		dir, d, col := openShreddedCollectionInDir(t)
+
+		mergeStats, err := col.ColumnStoreCompact(ctx, ColumnStoreCompactOptions{
+			MergeInsertOnlyParts:   true,
+			TargetMergedPartRows:   DefaultTargetMergedPartRows,
+			TypedColumnCompression: ColumnStoreTypedColumnCompressionZSTD,
+		})
+		if err != nil {
+			_ = d.Close()
+			t.Fatalf("ColumnStoreCompact: %v", err)
+		}
+		if !mergeStats.Compacted || len(mergeStats.SupersededRefs) == 0 || len(mergeStats.PublishedRefs) == 0 {
+			_ = d.Close()
+			t.Fatalf("expected insert-only merge compaction with superseded and published refs, got %+v", mergeStats)
+		}
+		if err := d.Checkpoint(); err != nil {
+			_ = d.Close()
+			t.Fatalf("Checkpoint: %v", err)
+		}
+		if _, err := col.CompactStorage(ctx, CompactStorageOptions{SyncEachPhase: true}); err != nil {
+			_ = d.Close()
+			t.Fatalf("CompactStorage: %v", err)
+		}
+		liveSegPath, err := columnAssetSegmentPath(d.ColumnAssetRootDir(), mergeStats.PublishedRefs[0])
+		if err != nil {
+			_ = d.Close()
+			t.Fatalf("columnAssetSegmentPath live segment: %v", err)
+		}
+		if err := d.Close(); err != nil {
+			t.Fatalf("Close before reopen: %v", err)
+		}
+
+		reopenedDB := openCollectionCommandWALDB(t, dir)
+		defer func() { _ = reopenedDB.Close() }()
+		reopenedCol, err := NewCollectionManager(reopenedDB).OpenCollection("bluesky")
+		if err != nil {
+			t.Fatalf("OpenCollection after reopen: %v", err)
+		}
+
+		// A missing segment referenced by PinnedRefs must fail closed after reopen.
+		_, err = reopenedCol.ColumnAssetGC(ctx, ColumnAssetGCOptions{
+			PinnedRefs: []ColumnAssetRef{mergeStats.SupersededRefs[0]},
+		})
+		if !errors.Is(err, ErrColumnAssetReachabilityIncomplete) || !strings.Contains(err.Error(), "missing_segments=1") {
+			t.Fatalf("ColumnAssetGC after reopen with missing PinnedRef err=%v want ErrColumnAssetReachabilityIncomplete with missing_segments=1", err)
+		}
+
+		// Delete the active/recovery-protected live segment after reopen.
+		// Even with already-reclaimed CandidateRefs passed in, GC must fail
+		// closed on the missing recovery-protected live segment without
+		// deleting anything.
+		if err := os.Remove(liveSegPath); err != nil {
+			t.Fatalf("os.Remove live segment after reopen: %v", err)
+		}
+		gcStats, err := reopenedCol.ColumnAssetGC(ctx, ColumnAssetGCOptions{
+			CandidateRefs: mergeStats.SupersededRefs,
+		})
+		if err == nil {
+			t.Fatalf("ColumnAssetGC after reopen with missing recovery-protected segment succeeded unexpectedly: %+v", gcStats)
+		}
+		if !errors.Is(err, ErrColumnAssetReachabilityIncomplete) && !strings.Contains(err.Error(), filepath.Base(liveSegPath)) {
+			t.Fatalf("ColumnAssetGC after reopen with missing recovery-protected segment err=%v want fail-closed error referencing %s", err, filepath.Base(liveSegPath))
+		}
+		if gcStats.SegmentsDeleted != 0 {
+			t.Fatalf("ColumnAssetGC deleted segments despite missing recovery-protected segment: %+v", gcStats)
 		}
 	})
 }

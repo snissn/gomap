@@ -4068,6 +4068,16 @@ authority:
    whole-segment reclamation without partial `CandidateRefs` only when
    `Plan.Sources.PinnedRefs == 0` and no active snapshot predates
    `Plan.PlanCommitSeq`.
+4. In typed-asset reachability planning (`PlanColumnAssetReachability`,
+   `ColumnAssetGC`, and `ColumnAssetRewrite`), an absent on-disk segment
+   referenced exclusively by reclaimable `CandidateRefs` (with zero active or
+   recovery manifest, pending, prepared, quarantine, owned, snapshot-pinned,
+   mapped-resource-pinned, or uncertain references) is treated as already
+   reclaimed rather than a missing segment (`missing_segments`). Any absent
+   segment still referenced by a protected, owned, or uncertain source
+   (including recovery-authoritative manifest refs or `CandidateRefs` promoted
+   to snapshot-pinned while an older snapshot is active) continues to fail
+   closed with `ErrColumnAssetReachabilityIncomplete`.
 
 # Freelist Generation V1 (active durable-root allocator format)
 
