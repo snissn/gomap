@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
+	"strconv"
 	"strings"
 
 	"github.com/snissn/gomap/TreeDB/collections"
@@ -711,13 +713,21 @@ func applyOpsToMap(m map[string]any, ops []compiledUpdateOp) error {
 				if op.IsFloat {
 					setNestedMap(m, op.Path, float64(cv)+op.DeltaF64)
 				} else {
-					setNestedMap(m, op.Path, cv+op.DeltaI64)
+					sum, err := checkedAddInt64(cv, op.DeltaI64, op.Path)
+					if err != nil {
+						return err
+					}
+					setNestedMap(m, op.Path, sum)
 				}
 			case int32:
 				if op.IsFloat {
 					setNestedMap(m, op.Path, float64(cv)+op.DeltaF64)
 				} else {
-					setNestedMap(m, op.Path, int64(cv)+op.DeltaI64)
+					sum, err := checkedAddInt64(int64(cv), op.DeltaI64, op.Path)
+					if err != nil {
+						return err
+					}
+					setNestedMap(m, op.Path, sum)
 				}
 			case float64:
 				if op.IsFloat {
@@ -728,7 +738,11 @@ func applyOpsToMap(m map[string]any, ops []compiledUpdateOp) error {
 			case json.Number:
 				if !op.IsFloat {
 					if i, err := cv.Int64(); err == nil {
-						setNestedMap(m, op.Path, i+op.DeltaI64)
+						sum, err := checkedAddInt64(i, op.DeltaI64, op.Path)
+						if err != nil {
+							return err
+						}
+						setNestedMap(m, op.Path, sum)
 						continue
 					}
 				}
@@ -771,14 +785,11 @@ func extractPointIDPredicate(where Expr, params []ParamValue) ([]byte, bool, err
 	if err != nil {
 		return nil, false, err
 	}
-	if v.IsNullOrMissing() {
+	if v.Kind != query.KindString && v.Kind != query.KindBytes {
+		// Only string/bytes literals match string-typed _id metadata in query evaluation.
 		return nil, false, nil
 	}
-	idBytes, err := queryValueToIDBytes(v)
-	if err != nil {
-		return nil, false, err
-	}
-	return idBytes, true, nil
+	return append([]byte(nil), v.Bytes...), true, nil
 }
 
 func resolveMatchingIDs(
@@ -874,13 +885,20 @@ func encodeRawDocForFormat(raw []byte, format collections.DocumentFormat, id []b
 	case collections.DocumentFormatBSON:
 		trimmed := bytes.TrimSpace(raw)
 		if len(trimmed) > 0 && trimmed[0] == '{' {
+			dec := json.NewDecoder(bytes.NewReader(trimmed))
+			dec.UseNumber()
 			var m map[string]any
-			if err := json.Unmarshal(trimmed, &m); err != nil {
+			if err := dec.Decode(&m); err != nil {
 				return nil, err
 			}
 			if m == nil {
 				m = make(map[string]any)
 			}
+			converted, err := convertJSONNumbersForBSON(m)
+			if err != nil {
+				return nil, err
+			}
+			m = converted.(map[string]any)
 			if len(id) > 0 {
 				if _, exists := m["_id"]; !exists {
 					m["_id"] = string(id)
@@ -983,4 +1001,50 @@ func deleteNestedMap(m map[string]any, path string) {
 		cur = next
 	}
 	delete(cur, parts[len(parts)-1])
+}
+
+func checkedAddInt64(a, b int64, path string) (int64, error) {
+	if (b > 0 && a > math.MaxInt64-b) || (b < 0 && a < math.MinInt64-b) {
+		return 0, fmt.Errorf("integer overflow updating field %q", path)
+	}
+	return a + b, nil
+}
+
+func convertJSONNumbersForBSON(v any) (any, error) {
+	switch x := v.(type) {
+	case map[string]any:
+		for k, val := range x {
+			c, err := convertJSONNumbersForBSON(val)
+			if err != nil {
+				return nil, err
+			}
+			x[k] = c
+		}
+		return x, nil
+	case []any:
+		for i, elem := range x {
+			c, err := convertJSONNumbersForBSON(elem)
+			if err != nil {
+				return nil, err
+			}
+			x[i] = c
+		}
+		return x, nil
+	case json.Number:
+		s := x.String()
+		if !strings.ContainsAny(s, ".eE") {
+			i, err := strconv.ParseInt(s, 10, 64)
+			if err != nil {
+				return nil, fmt.Errorf("integer %q out of int64 range for BSON encoding: %w", s, err)
+			}
+			return i, nil
+		}
+		f, err := strconv.ParseFloat(s, 64)
+		if err != nil {
+			return nil, err
+		}
+		return f, nil
+	default:
+		return v, nil
+	}
 }

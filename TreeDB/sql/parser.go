@@ -23,7 +23,9 @@ type lruEntry struct {
 }
 
 // ParseCache is a thread-safe fixed-capacity LRU cache of schema-independent
-// parsed SQL ASTs. Cache hits perform zero heap allocations.
+// parsed SQL ASTs. Cache hits perform zero heap allocations by returning a
+// shared read-only Stmt; callers must treat cached ASTs as immutable and use
+// ParseUncached if they need a mutable copy.
 type ParseCache struct {
 	mu      sync.Mutex
 	cap     int32

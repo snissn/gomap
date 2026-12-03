@@ -1329,3 +1329,144 @@ func TestSQLReviewFixesRound2(t *testing.T) {
 		}
 	})
 }
+
+func TestSQLCodeRabbitFixes(t *testing.T) {
+	t.Run("UnnestAliasWhereRejectedFailClosed", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "articles"}); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		db := tdbsql.OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+
+		_, err := db.Query(`SELECT tag FROM articles CROSS JOIN UNNEST(tags) AS tag WHERE tag = 'go'`)
+		if !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+			t.Fatalf("expected ErrUnsupportedSQL for UNNEST alias WHERE, got %v", err)
+		}
+	})
+
+	t.Run("JoinOnBothForeignRejected", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+		for _, name := range []string{"posts", "authors"} {
+			if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: name}); err != nil {
+				t.Fatalf("create: %v", err)
+			}
+		}
+		db := tdbsql.OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+
+		_, err := db.Query(`SELECT a.name FROM posts p JOIN authors a ON a.parent = a._id`)
+		if !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+			t.Fatalf("expected ErrUnsupportedSQL for both-foreign JOIN ON, got %v", err)
+		}
+	})
+
+	t.Run("JSONTextArrowPreservesText", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "nums"}); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		db := tdbsql.OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+
+		if _, err := db.Exec(`INSERT INTO nums (_id, doc) VALUES ('d1', '{"n":42}')`); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+		var asText string
+		if err := db.QueryRow(`SELECT doc->>'n' FROM nums WHERE _id = 'd1'`).Scan(&asText); err != nil {
+			t.Fatalf("query ->>: %v", err)
+		}
+		if asText != "42" {
+			t.Fatalf("got %q, want \"42\"", asText)
+		}
+	})
+
+	t.Run("IntegerOverflowRejectedOnIncrement", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "ov"}); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		db := tdbsql.OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+
+		if _, err := db.Exec(`INSERT INTO ov (_id, counter) VALUES ('c1', ?)`, int64(math.MaxInt64)); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+		if _, err := db.Exec(`UPDATE ov SET counter = counter + 1 WHERE _id = 'c1'`); err == nil {
+			t.Fatalf("expected integer overflow error on MaxInt64 + 1")
+		}
+	})
+
+	t.Run("IntegerIDPredicateConsistentWithAndTrue", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "t"}); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		db := tdbsql.OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+
+		if _, err := db.Exec(`INSERT INTO t (_id, v) VALUES ('7', 1)`); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+		res1, err := db.Exec(`UPDATE t SET v = 2 WHERE _id = 7`)
+		if err != nil {
+			t.Fatalf("update _id = 7: %v", err)
+		}
+		n1, _ := res1.RowsAffected()
+		res2, err := db.Exec(`UPDATE t SET v = 3 WHERE _id = 7 AND TRUE`)
+		if err != nil {
+			t.Fatalf("update _id = 7 AND TRUE: %v", err)
+		}
+		n2, _ := res2.RowsAffected()
+		if n1 != n2 || n1 != 0 {
+			t.Fatalf("expected consistent 0 rows affected for integer _id predicate, got n1=%d n2=%d", n1, n2)
+		}
+	})
+
+	t.Run("BSONInsertRawJSONPreservesInt64Precision", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "big",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+		}); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		db := tdbsql.OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+
+		if _, err := db.Exec(`INSERT INTO big (_id, doc) VALUES ('b1', '{"n":9007199254740993}')`); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+		var n int64
+		if err := db.QueryRow(`SELECT n FROM big WHERE _id = 'b1'`).Scan(&n); err != nil {
+			t.Fatalf("select: %v", err)
+		}
+		if n != 9007199254740993 {
+			t.Fatalf("got %d, want 9007199254740993", n)
+		}
+		if _, err := db.Exec(`INSERT INTO big (_id, doc) VALUES ('b2', '{"n":99999999999999999999999999999}')`); err == nil {
+			t.Fatalf("expected out-of-range integer error for BSON insert")
+		}
+	})
+
+	t.Run("BeginTxRejectsUnsupportedIsolation", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+		db := tdbsql.OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+
+		_, err := db.BeginTx(context.Background(), &stdsql.TxOptions{
+			ReadOnly:  true,
+			Isolation: stdsql.LevelSerializable,
+		})
+		if !errors.Is(err, tdbsql.ErrTransactionsUnsupported) {
+			t.Fatalf("expected ErrTransactionsUnsupported for LevelSerializable, got %v", err)
+		}
+	})
+}

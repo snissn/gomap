@@ -318,7 +318,7 @@ func (c *sqlConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if !opts.ReadOnly {
+	if !opts.ReadOnly || opts.Isolation != 0 {
 		return nil, ErrTransactionsUnsupported
 	}
 	c.inReadOnlyTx = true

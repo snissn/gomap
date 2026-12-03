@@ -211,6 +211,9 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 		if c.stmt.Join != nil && c.exprReferencesForeign(c.stmt.Where) {
 			return plan, fmt.Errorf("%w: WHERE predicates referencing joined table %q are not supported", ErrUnsupportedSQL, c.joinAlias)
 		}
+		if c.stmt.Unnest != nil && c.exprReferencesAlias(c.stmt.Where, c.unnestAlias) {
+			return plan, fmt.Errorf("%w: WHERE predicates referencing UNNEST alias %q are not supported", ErrUnsupportedSQL, c.unnestAlias)
+		}
 		filt, err := c.lowerWhere(c.stmt.Where)
 		if err != nil {
 			return plan, err
@@ -490,11 +493,16 @@ func (c *selectCompiler) resolveJoinOn(left, right string) (localField, foreignF
 		}
 		return "", false
 	}
-	if ff, ok := isForeign(right); ok {
-		return c.stripPrimaryPrefix(left), ff, nil
+	leftFF, leftIsForeign := isForeign(left)
+	rightFF, rightIsForeign := isForeign(right)
+	if leftIsForeign && rightIsForeign {
+		return "", "", fmt.Errorf("%w: JOIN ON must reference one local and one foreign operand (got %s = %s)", ErrUnsupportedSQL, left, right)
 	}
-	if ff, ok := isForeign(left); ok {
-		return c.stripPrimaryPrefix(right), ff, nil
+	if rightIsForeign {
+		return c.stripPrimaryPrefix(left), rightFF, nil
+	}
+	if leftIsForeign {
+		return c.stripPrimaryPrefix(right), leftFF, nil
 	}
 	return "", "", fmt.Errorf("%w: JOIN ON must reference joined table %q (got %s = %s)", ErrSyntax, c.joinAlias, left, right)
 }
@@ -707,20 +715,27 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 	case *JSONPathExpr:
 		// Lower doc->'user'->>'country' or field->'a'->>'b' directly onto dotted Field path
 		// when target is _doc, doc, table alias, or an identifier path.
+		var out *query.Expr
 		if id, ok := n.Target.(*IdentExpr); ok {
 			base := id.Path()
 			if base == "_doc" || base == "doc" || base == c.primaryAlias || base == c.primaryTable {
-				return query.Field(strings.Join(n.Path, ".")), nil
+				out = query.Field(strings.Join(n.Path, "."))
+			} else {
+				base = c.stripPrimaryPrefix(base)
+				full := append([]string{base}, n.Path...)
+				out = query.Field(strings.Join(full, "."))
 			}
-			base = c.stripPrimaryPrefix(base)
-			full := append([]string{base}, n.Path...)
-			return query.Field(strings.Join(full, ".")), nil
+		} else {
+			targetExpr, err := c.lowerExprWithGroup(n.Target, inPostGroup, groupKeyNames)
+			if err != nil {
+				return nil, err
+			}
+			out = query.Call("JSON_EXTRACT", targetExpr, query.Lit(query.StringValue("$."+strings.Join(n.Path, "."))))
 		}
-		targetExpr, err := c.lowerExprWithGroup(n.Target, inPostGroup, groupKeyNames)
-		if err != nil {
-			return nil, err
+		if n.AsText {
+			return query.Call("CAST", out, query.Lit(query.StringValue("TEXT"))), nil
 		}
-		return query.Call("JSON_EXTRACT", targetExpr, query.Lit(query.StringValue("$."+strings.Join(n.Path, ".")))), nil
+		return out, nil
 
 	case *BinaryExpr:
 		l, err := c.lowerExprWithGroup(n.Left, inPostGroup, groupKeyNames)
@@ -1100,6 +1115,57 @@ func defaultExprName(e Expr, fallback string) string {
 	}
 }
 
+func (c *selectCompiler) exprReferencesAlias(e Expr, alias string) bool {
+	if e == nil || alias == "" {
+		return false
+	}
+	switch n := e.(type) {
+	case *IdentExpr:
+		return len(n.Parts) > 0 && n.Parts[0] == alias
+	case *JSONPathExpr:
+		return c.exprReferencesAlias(n.Target, alias)
+	case *BinaryExpr:
+		return c.exprReferencesAlias(n.Left, alias) || c.exprReferencesAlias(n.Right, alias)
+	case *UnaryExpr:
+		return c.exprReferencesAlias(n.Child, alias)
+	case *InExpr:
+		if c.exprReferencesAlias(n.Child, alias) {
+			return true
+		}
+		for _, item := range n.List {
+			if c.exprReferencesAlias(item, alias) {
+				return true
+			}
+		}
+		return false
+	case *BetweenExpr:
+		return c.exprReferencesAlias(n.Child, alias) || c.exprReferencesAlias(n.Low, alias) || c.exprReferencesAlias(n.High, alias)
+	case *LikeExpr:
+		return c.exprReferencesAlias(n.Child, alias) || c.exprReferencesAlias(n.Pattern, alias)
+	case *FuncExpr:
+		for _, a := range n.Args {
+			if c.exprReferencesAlias(a, alias) {
+				return true
+			}
+		}
+		return false
+	case *CastExpr:
+		return c.exprReferencesAlias(n.Expr, alias)
+	case *CaseExpr:
+		if c.exprReferencesAlias(n.Operand, alias) || c.exprReferencesAlias(n.Else, alias) {
+			return true
+		}
+		for _, w := range n.Whens {
+			if c.exprReferencesAlias(w.Cond, alias) || c.exprReferencesAlias(w.Result, alias) {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
+	}
+}
+
 func (c *selectCompiler) isForeignPrefix(name string) bool {
 	if name == "" {
 		return false
@@ -1222,13 +1288,15 @@ func exprCanonicalKey(e Expr) string {
 	}
 	switch n := e.(type) {
 	case *IdentExpr:
-		return "id:" + n.Path()
+		p := n.Path()
+		return fmt.Sprintf("id:%d:%s", len(p), p)
 	case *LiteralExpr:
 		return fmt.Sprintf("lit:%d:%v:%d:%g:%x", n.Val.Kind, n.Val.Bool, n.Val.I64, n.Val.F64, n.Val.Bytes)
 	case *ParamExpr:
 		return fmt.Sprintf("param:%d", n.Index)
 	case *JSONPathExpr:
-		return fmt.Sprintf("jp:%v:%s:%s", n.AsText, exprCanonicalKey(n.Target), strings.Join(n.Path, "."))
+		jp := strings.Join(n.Path, ".")
+		return fmt.Sprintf("jp:%v:%s:%d:%s", n.AsText, exprCanonicalKey(n.Target), len(jp), jp)
 	case *BinaryExpr:
 		return fmt.Sprintf("bin:%d(%s,%s)", n.Op, exprCanonicalKey(n.Left), exprCanonicalKey(n.Right))
 	case *UnaryExpr:
