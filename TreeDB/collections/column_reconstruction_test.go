@@ -2,6 +2,7 @@ package collections
 
 import (
 	"bytes"
+	"encoding/json"
 	"math"
 	"reflect"
 	"testing"
@@ -324,4 +325,86 @@ func columnReconstructionArenaTestConfig1888() ColumnStoreConfig {
 		{Name: "kind", Path: "kind", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart},
 		{Name: "note", Path: "note", ValueType: ColumnStoreValueString, Owner: TypedStorageOwnerColumnPart, Nullable: true},
 	}}
+}
+
+func TestReconstructTemplateV1RetainedPayloadTrailingWhitespace(t *testing.T) {
+	cfg := ColumnStoreConfig{
+		Enabled:                 true,
+		RetainedPayload:         ColumnRetainedPayloadNonColumn,
+		RetainedPayloadEncoding: ColumnRetainedPayloadEncodingTemplateV1,
+		Columns: []ColumnStoreColumn{
+			{Name: "embedding", Path: "embedding", ValueType: ColumnStoreValueFloat32Vector, VectorDims: 4, Owner: TypedStorageOwnerColumnPart},
+		},
+	}
+	rawDocs := [][]byte{
+		[]byte(`{"id":"issue-1","title":"trailing newline","z_body":"line one\n"}`),
+		[]byte(`{"id":"issue-2","title":"trailing spaces","z_body":"hello   "}`),
+		[]byte(`{"id":"issue-3","title":"trailing tab","z_body":"hello\t"}`),
+	}
+	inputs := make([][]byte, len(rawDocs))
+	for i, raw := range rawDocs {
+		enc, err := EncodeTemplateV1DocumentJSON(raw)
+		if err != nil {
+			t.Fatalf("EncodeTemplateV1DocumentJSON(%d): %v", i, err)
+		}
+		inputs[i] = enc
+	}
+	stored, _, _, resolver, err := prepareTemplateV1InsertDocuments(inputs, nil, false, false)
+	if err != nil {
+		t.Fatalf("prepareTemplateV1InsertDocuments: %v", err)
+	}
+	projection := &documentProjection{exclude: map[string]struct{}{"embedding": {}}}
+	arena := make([]byte, 0, 256)
+	arena = append(arena, "prefix-already-in-arena"...)
+	for i, retained := range stored {
+		if len(retained) == 0 || (retained[len(retained)-1] != '\n' && retained[len(retained)-1] != ' ' && retained[len(retained)-1] != '\t') {
+			t.Fatalf("stored doc %d did not end in ASCII whitespace byte as expected (last=%#x)", i, retained[len(retained)-1])
+		}
+		var doc []byte
+		arena, doc, err = reconstructColumnJSONDocumentProjectedIntoWithResolver(arena, cfg, retained, nil, projection, nil, resolver)
+		if err != nil {
+			t.Fatalf("projected reconstruct doc %d: %v", i, err)
+		}
+		var got, want map[string]any
+		if err := json.Unmarshal(doc, &got); err != nil {
+			t.Fatalf("unmarshal projected doc %d: %v", i, err)
+		}
+		if err := json.Unmarshal(rawDocs[i], &want); err != nil {
+			t.Fatalf("unmarshal raw doc %d: %v", i, err)
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("projected doc %d = %#v, want %#v", i, got, want)
+		}
+		obj, err := decodeColumnRetainedPayloadObject(cfg, retained, resolver)
+		if err != nil {
+			t.Fatalf("decodeColumnRetainedPayloadObject doc %d: %v", i, err)
+		}
+		if !reflect.DeepEqual(obj, want) {
+			t.Fatalf("decoded retained object %d = %#v, want %#v", i, obj, want)
+		}
+	}
+}
+
+func TestReconstructTemplateV1RetainedPayloadErrorDoesNotPanicWithNonEmptyArena(t *testing.T) {
+	cfg := ColumnStoreConfig{
+		Enabled:                 true,
+		RetainedPayload:         ColumnRetainedPayloadNonColumn,
+		RetainedPayloadEncoding: ColumnRetainedPayloadEncodingTemplateV1,
+		Columns: []ColumnStoreColumn{
+			{Name: "embedding", Path: "embedding", ValueType: ColumnStoreValueFloat32Vector, VectorDims: 4, Owner: TypedStorageOwnerColumnPart},
+		},
+	}
+	projection := &documentProjection{exclude: map[string]struct{}{"embedding": {}}}
+	arena := append(make([]byte, 0, 128), "existing-arena-bytes"...)
+	startLen := len(arena)
+	corrupt := append([]byte(nil), templateV1StoredMagic...)
+	corrupt = append(corrupt, 0xff, 0xff)
+
+	outArena, doc, err := reconstructColumnJSONDocumentProjectedIntoWithResolver(arena, cfg, corrupt, nil, projection, nil, nil)
+	if err == nil {
+		t.Fatalf("expected error for corrupt template-v1 retained payload, got doc=%q", string(doc))
+	}
+	if len(outArena) != startLen || string(outArena) != "existing-arena-bytes" {
+		t.Fatalf("arena not restored on error: got %q, want %q", string(outArena), "existing-arena-bytes")
+	}
 }
