@@ -1175,3 +1175,101 @@ func TestQueryRowsWithIndexesResidualOrderedExtendedJSONParity(t *testing.T) {
 		})
 	}
 }
+
+func TestLateMaterializationAndIndexedQueryTypedReconstruction(t *testing.T) {
+	ctx := context.Background()
+	for _, native := range []bool{true, false} {
+		modeName := "LegacyJSON"
+		if native {
+			modeName = "NativeJSON"
+		}
+		t.Run(modeName, func(t *testing.T) {
+			opts := treedb.OptionsFor(treedb.ProfileCommandWALDurable, t.TempDir())
+			opts.MemtableMode = "cow_btree"
+			opts.FlushThreshold = 1 << 30
+			opts.BackgroundCheckpointInterval = -1
+			opts.BackgroundCheckpointIdleDuration = -1
+			opts.MaxWALBytes = -1
+
+			var mgr *CollectionManager
+			var closeDB func() error
+			if native {
+				owner, err := treedb.Open(opts)
+				if err != nil {
+					t.Fatal(err)
+				}
+				d, err := owner.NativeSemanticBackend()
+				if err != nil {
+					_ = owner.Close()
+					t.Fatal(err)
+				}
+				mgr = NewCollectionManager(d)
+				closeDB = func() error { return errors.Join(mgr.Close(), owner.Close()) }
+			} else {
+				d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(opts)
+				if err != nil {
+					t.Fatal(err)
+				}
+				mgr = NewCollectionManager(d)
+				closeDB = func() error { return errors.Join(mgr.Close(), cleanup()) }
+			}
+			defer func() { _ = closeDB() }()
+
+			var meta CollectionMeta
+			if err := json.Unmarshal([]byte(`{
+				"name": "typed_recon_docs",
+				"options": {
+					"document_format": "json",
+					"column_store": {
+						"enabled": true,
+						"retained_payload": "non-column",
+						"retained_payload_encoding": "semantic-stream-v1",
+						"columns": [
+							{"name": "score", "path": "score", "value_type": "int64", "owner": "typed_row_asset"}
+						]
+					}
+				}
+			}`), &meta); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := mgr.CreateCollection(&meta); err != nil {
+				t.Fatal(err)
+			}
+			col, err := mgr.OpenCollection(meta.Name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := col.InsertBatch(
+				[][]byte{[]byte("d1"), []byte("d2")},
+				[][]byte{
+					[]byte(`{"_id":"d1","score":42,"payload":"yes"}`),
+					[]byte(`{"_id":"d2","score":10,"payload":"no"}`),
+				},
+			); err != nil {
+				t.Fatal(err)
+			}
+
+			res1, err := col.QueryLateMaterialized(ctx, LateMaterializedQueryRequest{
+				OrderBy:             []SortSpec{{Field: "score", Desc: true, NullsLast: true}},
+				Limit:               1,
+				ProjectFields:       []string{"score", "payload"},
+				MaterializeFullDocs: true,
+			})
+			if err != nil {
+				t.Fatalf("QueryLateMaterialized limit 1: %v", err)
+			}
+			if len(res1.Rows) != 1 || string(res1.Rows[0].ID) != "d1" {
+				t.Fatalf("got %v, want [d1]", res1.Rows)
+			}
+			if res1.Rows[0].Values[0].Kind != ProjectedScalarInt64 || res1.Rows[0].Values[0].Int64 != 42 {
+				t.Fatalf("score=%+v, want int64(42)", res1.Rows[0].Values[0])
+			}
+			if res1.Rows[0].Values[1].Kind != ProjectedScalarString || string(res1.Rows[0].Values[1].Bytes) != "yes" {
+				t.Fatalf("payload=%+v, want string(yes)", res1.Rows[0].Values[1])
+			}
+			if !strings.Contains(string(res1.Rows[0].Document), `"score":42`) || !strings.Contains(string(res1.Rows[0].Document), `"payload":"yes"`) {
+				t.Fatalf("reconstructed doc=%s, want score=42 & payload=yes", res1.Rows[0].Document)
+			}
+		})
+	}
+}

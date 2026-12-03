@@ -1008,6 +1008,12 @@ func (c *Collection) runNativeIndexOrderEarlyStop(
 				} else {
 					rawDoc = entry.Value
 				}
+				if nativeColumnNeedsReconstruct(&r.meta) {
+					rawDoc, err = reconstructNativeDocLocked(r, docID, rawDoc)
+					if err != nil {
+						return false, err
+					}
+				}
 				stats.RowsExamined++
 				if scanProjector != nil {
 					if _, err := scanProjector.Extract(rawDoc, slots); err != nil {
@@ -1340,6 +1346,18 @@ func fetchNativePrimaryDocsLocked(ctx context.Context, r *NativeJSONRead, ids []
 			ptrReads++
 		}
 	}
+	if nativeColumnNeedsReconstruct(&r.meta) {
+		for i := range docs {
+			if err := ctx.Err(); err != nil {
+				return nil, 0, err
+			}
+			reconstructed, err := reconstructNativeDocLocked(r, docs[i].id, docs[i].rawDoc)
+			if err != nil {
+				return nil, 0, err
+			}
+			docs[i].rawDoc = reconstructed
+		}
+	}
 	return docs, ptrReads, nil
 }
 
@@ -1563,6 +1581,12 @@ func (c *Collection) runLegacyIndexOrderEarlyStop(
 					stats.PointerSortedReads++
 				} else {
 					rawDoc = entry.Value
+				}
+				if columnStoreCanReconstructDocument(catalog.meta) {
+					rawDoc, err = c.reconstructColumnDocumentAtSnapshot(snap, catalog, docID, rawDoc)
+					if err != nil {
+						return false, err
+					}
 				}
 				stats.RowsExamined++
 				if scanProjector != nil {
@@ -1863,6 +1887,18 @@ func (c *Collection) fetchLegacyPrimaryDocs(ctx context.Context, snap *backenddb
 			ptrReads++
 		}
 	}
+	if columnStoreCanReconstructDocument(catalog.meta) {
+		for i := range docs {
+			if err := ctx.Err(); err != nil {
+				return nil, 0, err
+			}
+			reconstructed, err := c.reconstructColumnDocumentAtSnapshot(snap, catalog, docs[i].id, docs[i].rawDoc)
+			if err != nil {
+				return nil, 0, err
+			}
+			docs[i].rawDoc = reconstructed
+		}
+	}
 	return docs, ptrReads, nil
 }
 
@@ -1947,4 +1983,14 @@ func buildMaterializedRows(
 		res.Rows = append(res.Rows, row)
 	}
 	return res, nil
+}
+
+func reconstructNativeDocLocked(r *NativeJSONRead, id, rawDoc []byte) ([]byte, error) {
+	if !nativeColumnNeedsReconstruct(&r.meta) {
+		return rawDoc, nil
+	}
+	if val, handled, err := r.pendingTypedValueLocked(id, nativeTypedMeta(r.meta), nil); handled || err != nil {
+		return val, err
+	}
+	return r.reconstructColumnDocument(id, rawDoc)
 }

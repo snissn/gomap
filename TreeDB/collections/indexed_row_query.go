@@ -574,6 +574,18 @@ func (c *Collection) queryNativeRowsWithIndexes(
 			res.Diagnostics.PointerSortedReads++
 		}
 	}
+	if nativeColumnNeedsReconstruct(&r.meta) {
+		for i := range docs {
+			if err := ctx.Err(); err != nil {
+				return res, nil, err
+			}
+			reconstructed, err := reconstructNativeDocLocked(r, docs[i].id, docs[i].rawDoc)
+			if err != nil {
+				return res, nil, err
+			}
+			docs[i].rawDoc = reconstructed
+		}
+	}
 
 	// Release r.mu before constructing/running RowFieldProjector while keeping r
 	// open so template-v1 lookups bind to this exact same MVCC snapshot without
@@ -758,6 +770,18 @@ func (c *Collection) queryLegacyRowsWithIndexesOnce(
 			}
 			docs[idx].rawDoc = val
 			res.Diagnostics.PointerSortedReads++
+		}
+	}
+	if columnStoreCanReconstructDocument(catalog.meta) {
+		for i := range docs {
+			if err := ctx.Err(); err != nil {
+				return res, nil, err
+			}
+			reconstructed, err := c.reconstructColumnDocumentAtSnapshot(snap, catalog, docs[i].id, docs[i].rawDoc)
+			if err != nil {
+				return res, nil, err
+			}
+			docs[i].rawDoc = reconstructed
 		}
 	}
 
