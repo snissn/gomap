@@ -322,6 +322,9 @@ func (cp *CompiledPlan) applyLookup(
 			lv = StringBytesValue(rows[i].id)
 		} else if cp.lookupLocalIdx >= 0 && cp.lookupLocalIdx < len(rows[i].tuple) {
 			lv = rows[i].tuple[cp.lookupLocalIdx]
+			if len(cp.lookupLocalSubPath) > 0 {
+				lv = traverseObjectPath(lv, cp.lookupLocalSubPath)
+			}
 		}
 		if lv.IsNullOrMissing() {
 			continue
@@ -370,7 +373,7 @@ func (cp *CompiledPlan) applyLookup(
 	}
 
 	switch {
-	case spec.ForeignField == "_id":
+	case spec.ForeignField == "_id" && foreignFmt != collections.DocumentFormatBSON:
 		// Strategy 1: direct _id point lookups.
 		scratch := AcquireExecutorScratch(maxMem)
 		defer scratch.Release()
@@ -397,10 +400,12 @@ func (cp *CompiledPlan) applyLookup(
 					return nil, err
 				}
 			}
-			keyBytes, err := FormatValueString(k, &scratch.RowArena)
-			if err != nil {
-				return nil, err
+			// Foreign document IDs on JSON/TemplateV1 collections are KindString;
+			// non-string local keys (e.g. int64, float64, bytes, bool) never match.
+			if k.Kind != KindString {
+				continue
 			}
+			keyBytes := k.Bytes
 			var found bool
 			var docFmt collections.DocumentFormat
 			scratch.DocBuf, docFmt, found, err = foreignCol.GetIntoWithFormat(keyBytes, scratch.DocBuf[:0])
@@ -685,6 +690,9 @@ func (cp *CompiledPlan) applyLookup(
 			lv = StringBytesValue(r.id)
 		} else if cp.lookupLocalIdx >= 0 && cp.lookupLocalIdx < len(r.tuple) {
 			lv = r.tuple[cp.lookupLocalIdx]
+			if len(cp.lookupLocalSubPath) > 0 {
+				lv = traverseObjectPath(lv, cp.lookupLocalSubPath)
+			}
 		}
 		matchScratch = matchScratch[:0]
 		if !lv.IsNullOrMissing() {

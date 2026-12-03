@@ -22,12 +22,13 @@ type CompiledPlan struct {
 	totalRowSlots   int
 
 	// Compiled expressions over row tuple.
-	filterExpr     *CompiledExpr
-	preProject     []compiledNamedExpr
-	unnestAliasIdx int
-	unnestIndexIdx int
-	lookupLocalIdx int
-	lookupAsIdx    int
+	filterExpr         *CompiledExpr
+	preProject         []compiledNamedExpr
+	unnestAliasIdx     int
+	unnestIndexIdx     int
+	lookupLocalIdx     int
+	lookupLocalSubPath []string
+	lookupAsIdx        int
 
 	// Compiled GroupBy (input exprs over row tuple; Having/PostProject/OrderBy over group tuple if GroupBy != nil).
 	hasGroupBy   bool
@@ -271,7 +272,20 @@ func Compile(col *collections.Collection, resolver CollectionResolver, plan Quer
 		if plan.Lookup.LocalField == "_id" {
 			cp.lookupLocalIdx = specialSlotID
 		} else {
-			idx, ok := cp.slotIndex[plan.Lookup.LocalField]
+			lf := plan.Lookup.LocalField
+			idx, ok := cp.slotIndex[lf]
+			if !ok {
+				for i := len(lf) - 1; i > 0; i-- {
+					if lf[i] == '.' {
+						if baseIdx, baseOK := cp.slotIndex[lf[:i]]; baseOK {
+							idx = baseIdx
+							ok = true
+							cp.lookupLocalSubPath = strings.Split(lf[i+1:], ".")
+							break
+						}
+					}
+				}
+			}
 			if !ok {
 				return nil, fmt.Errorf("%w: lookup LocalField %q could not be resolved", ErrUnsupportedPlan, plan.Lookup.LocalField)
 			}

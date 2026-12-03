@@ -1950,3 +1950,114 @@ func TestReviewFixesRound7_StructuredJoinKeyAndDottedAliasPath(t *testing.T) {
 		}
 	})
 }
+
+func TestReviewFixesRound8_DirectIDKeyTypesAndDottedLocalLookup(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Direct _id lookup with numeric local key 2 or KindBytes("2") must NOT match string foreign _id "2".
+	t.Run("DirectIDLookupPreservesKeyTypes", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+
+		localCol := createAndOpenCollection(t, mgr, &collections.CollectionMeta{
+			Name:    "id_local",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+		})
+		foreignCol := createAndOpenCollection(t, mgr, &collections.CollectionMeta{
+			Name:    "id_foreign",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+		})
+		if _, err := localCol.InsertBatch(
+			[][]byte{[]byte("l_num"), []byte("l_str")},
+			[][]byte{[]byte(`{"_id":"l_num","ref":2}`), []byte(`{"_id":"l_str","ref":"2"}`)},
+		); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := foreignCol.InsertBatch([][]byte{[]byte("2")}, [][]byte{[]byte(`{"_id":"2","name":"two"}`)}); err != nil {
+			t.Fatal(err)
+		}
+
+		cp, err := query.Compile(localCol, mgr, query.QueryPlan{
+			Lookup: &query.LookupSpec{
+				ForeignCollection: "id_foreign",
+				LocalField:        "ref",
+				ForeignField:      "_id",
+				As:                "joined",
+				JoinKind:          query.JoinLeftArray,
+			},
+			PostProject: []query.NamedExpr{
+				{Name: "id", Expr: query.Field("_id")},
+				{Name: "joined", Expr: query.Field("joined")},
+			},
+			OrderBy: []query.OrderBySpec{{Field: "_id"}},
+		}, query.QueryOptions{NullSemantics: query.NullSemanticsSQL})
+		if err != nil {
+			t.Fatalf("compile: %v", err)
+		}
+		res, err := cp.Execute(ctx)
+		if err != nil {
+			t.Fatalf("execute: %v", err)
+		}
+		if len(res.Rows) != 2 {
+			t.Fatalf("got %d rows, want 2", len(res.Rows))
+		}
+		if string(res.Rows[0].ID) != "l_num" || len(res.Rows[0].Values[1].Elems) != 0 {
+			t.Fatalf("l_num got %+v, want 0 matches", res.Rows[0])
+		}
+		if string(res.Rows[1].ID) != "l_str" || len(res.Rows[1].Values[1].Elems) != 1 {
+			t.Fatalf("l_str got %+v, want 1 match", res.Rows[1])
+		}
+	})
+
+	// 2. Lookup.LocalField referencing a dotted path beneath an Unnest object alias ("elem.key").
+	t.Run("DottedLocalLookupThroughUnnestAlias", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+
+		orders := createAndOpenCollection(t, mgr, &collections.CollectionMeta{
+			Name:    "dl_orders",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+		})
+		catalog := createAndOpenCollection(t, mgr, &collections.CollectionMeta{
+			Name:    "dl_catalog",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+		})
+		if _, err := orders.InsertBatch(
+			[][]byte{[]byte("o1")},
+			[][]byte{[]byte(`{"_id":"o1","arr":[{"key":2},{"key":3}]}`)},
+		); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := catalog.InsertBatch(
+			[][]byte{[]byte("c2")},
+			[][]byte{[]byte(`{"_id":"c2","key":2,"title":"widget"}`)},
+		); err != nil {
+			t.Fatal(err)
+		}
+
+		cp, err := query.Compile(orders, mgr, query.QueryPlan{
+			Unnest: &query.UnnestSpec{Path: "arr", Alias: "elem"},
+			Lookup: &query.LookupSpec{
+				ForeignCollection: "dl_catalog",
+				LocalField:        "elem.key",
+				ForeignField:      "key",
+				As:                "joined",
+				JoinKind:          query.JoinInner,
+			},
+			PostProject: []query.NamedExpr{
+				{Name: "key", Expr: query.Field("elem.key")},
+				{Name: "title", Expr: query.Field("joined.title")},
+			},
+		}, query.QueryOptions{})
+		if err != nil {
+			t.Fatalf("compile dotted local lookup: %v", err)
+		}
+		res, err := cp.Execute(ctx)
+		if err != nil {
+			t.Fatalf("exec dotted local lookup: %v", err)
+		}
+		if len(res.Rows) != 1 || res.Rows[0].Values[0].I64 != 2 || res.Rows[0].Values[1].AsString() != "widget" {
+			t.Fatalf("got %+v, want [2, widget]", res.Rows)
+		}
+	})
+}
