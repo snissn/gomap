@@ -1958,3 +1958,59 @@ func TestSQLReviewFixesRound7(t *testing.T) {
 		}
 	})
 }
+
+func TestSQLReviewFixesRound8(t *testing.T) {
+	t.Run("RejectScalarFilterWithMatch", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name: "docs",
+			TextIndexes: []collections.TextIndexDefinition{
+				{Name: "txt_body", Fields: []collections.TextIndexField{{Field: "body", Weight: 1.0}}},
+			},
+		}); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		db := tdbsql.OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+
+		_, err := db.Query(`SELECT _id FROM docs WHERE MATCH(body, 'hello') AND x = 1 LIMIT 1`)
+		if !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+			t.Fatalf("expected ErrUnsupportedSQL for MATCH + scalar WHERE, got %v", err)
+		}
+	})
+
+	t.Run("GroupByTextArrowKeyPreserved", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "docs"}); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		db := tdbsql.OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+
+		if _, err := db.Exec(`INSERT INTO docs (_id, x) VALUES ('d1', 0), ('d2', 1)`); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+		rows, err := db.Query(`SELECT doc->>'x', COUNT(*) FROM docs GROUP BY doc->>'x' ORDER BY 1 ASC`)
+		if err != nil {
+			t.Fatalf("query group by ->>: %v", err)
+		}
+		defer func() { _ = rows.Close() }()
+		type row struct {
+			x   string
+			cnt int64
+		}
+		var got []row
+		for rows.Next() {
+			var r row
+			if err := rows.Scan(&r.x, &r.cnt); err != nil {
+				t.Fatalf("scan: %v", err)
+			}
+			got = append(got, r)
+		}
+		if len(got) != 2 || got[0] != (row{"0", 1}) || got[1] != (row{"1", 1}) {
+			t.Fatalf("got %+v, want [{0 1} {1 1}]", got)
+		}
+	})
+}

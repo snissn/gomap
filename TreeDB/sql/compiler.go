@@ -92,6 +92,9 @@ func CompileSelect(
 	if err != nil {
 		return nil, err
 	}
+	if (plan.TextSearch != nil || plan.HybridSearch != nil) && plan.Filter != nil {
+		return nil, fmt.Errorf("%w: scalar WHERE predicates cannot be combined with TopK MATCH/hybrid text search", ErrUnsupportedSQL)
+	}
 	if plan.VectorSearch != nil && plan.Filter != nil {
 		exp := cp.Explain()
 		if len(exp.SelectedIndexes) == 0 || !c.filterFullyIndexed(plan.Filter, exp.SelectedIndexes) {
@@ -325,7 +328,7 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 		var qe *query.Expr
 		var err error
 		isTopLevelAsText := false
-		if jp, ok := item.Expr.(*JSONPathExpr); ok && jp.AsText && !c.stmt.Distinct {
+		if jp, ok := item.Expr.(*JSONPathExpr); ok && jp.AsText && !c.stmt.Distinct && !c.hasAgg {
 			// Lower without CAST(..., TEXT) so rows.go serializes objects/arrays as
 			// real JSON text and scalars as strings while preserving NULL.
 			plain := *jp
