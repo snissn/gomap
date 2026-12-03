@@ -170,6 +170,8 @@ const (
 	fnCase
 	fnJSONExtract
 	fnMeta
+	fnMongoConcat
+	fnMakeArray
 )
 
 func lookupFuncID(name string) (funcID, bool) {
@@ -202,6 +204,10 @@ func lookupFuncID(name string) (funcID, bool) {
 		return fnJSONExtract, true
 	case "META":
 		return fnMeta, true
+	case "MONGO_CONCAT":
+		return fnMongoConcat, true
+	case "MAKE_ARRAY":
+		return fnMakeArray, true
 	default:
 		return 0, false
 	}
@@ -372,6 +378,7 @@ func CompileExpr(e *Expr, resolveSlot func(path string) int, params []Value) (*C
 			re:              re,
 			caseInsensitive: e.CaseInsensitive,
 			negated:         e.Negated,
+			matchArrayElem:  e.MatchArrayElem,
 		}, nil
 
 	case ExprFunc:
@@ -470,7 +477,7 @@ func (ce *CompiledExpr) EvalBool(tuple []Value, meta RowMeta, arena *ByteArena, 
 	if err != nil {
 		return false, err
 	}
-	return valueTruthy(v), nil
+	return valueTruthyWith(v, semantics), nil
 }
 
 func traverseObjectPath(v Value, parts []string) Value {
@@ -495,7 +502,13 @@ func traverseObjectPath(v Value, parts []string) Value {
 }
 
 func valueTruthy(v Value) bool {
+	return valueTruthyWith(v, NullSemanticsSQL)
+}
+
+func valueTruthyWith(v Value, semantics NullSemantics) bool {
 	switch v.Kind {
+	case KindMissing, KindNull:
+		return false
 	case KindBool:
 		return v.Bool
 	case KindInt64:
@@ -503,16 +516,20 @@ func valueTruthy(v Value) bool {
 	case KindFloat64:
 		return v.F64 != 0 && !math.IsNaN(v.F64)
 	default:
-		return false
+		return semantics == NullSemanticsMongo
 	}
 }
 
 // triBool converts a Value to (-1 = Unknown/Null, 0 = False, 1 = True).
 func valueTriBool(v Value) int8 {
+	return valueTriBoolWith(v, NullSemanticsSQL)
+}
+
+func valueTriBoolWith(v Value, semantics NullSemantics) int8 {
 	if v.IsNullOrMissing() {
 		return -1
 	}
-	if valueTruthy(v) {
+	if valueTruthyWith(v, semantics) {
 		return 1
 	}
 	return 0
@@ -559,7 +576,7 @@ func (ce *CompiledExpr) evalBinary(tuple []Value, meta RowMeta, arena *ByteArena
 		if err != nil {
 			return Value{}, err
 		}
-		lt := valueTriBool(lv)
+		lt := valueTriBoolWith(lv, semantics)
 		if lt == 0 {
 			return BoolValue(false), nil
 		}
@@ -567,7 +584,7 @@ func (ce *CompiledExpr) evalBinary(tuple []Value, meta RowMeta, arena *ByteArena
 		if err != nil {
 			return Value{}, err
 		}
-		rt := valueTriBool(rv)
+		rt := valueTriBoolWith(rv, semantics)
 		if rt == 0 {
 			return BoolValue(false), nil
 		}
@@ -584,7 +601,7 @@ func (ce *CompiledExpr) evalBinary(tuple []Value, meta RowMeta, arena *ByteArena
 		if err != nil {
 			return Value{}, err
 		}
-		lt := valueTriBool(lv)
+		lt := valueTriBoolWith(lv, semantics)
 		if lt == 1 {
 			return BoolValue(true), nil
 		}
@@ -592,7 +609,7 @@ func (ce *CompiledExpr) evalBinary(tuple []Value, meta RowMeta, arena *ByteArena
 		if err != nil {
 			return Value{}, err
 		}
-		rt := valueTriBool(rv)
+		rt := valueTriBoolWith(rv, semantics)
 		if rt == 1 {
 			return BoolValue(true), nil
 		}
@@ -854,6 +871,19 @@ func (ce *CompiledExpr) evalRegex(tuple []Value, meta RowMeta, arena *ByteArena,
 			return NullValue(), nil
 		}
 		return BoolValue(ce.negated), nil
+	}
+	if ce.matchArrayElem && v.Kind == KindArray {
+		matched := false
+		for _, elem := range v.Elems {
+			if elem.Kind == KindString && ce.re.Match(elem.Bytes) {
+				matched = true
+				break
+			}
+		}
+		if ce.negated {
+			return BoolValue(!matched), nil
+		}
+		return BoolValue(matched), nil
 	}
 	if v.Kind != KindString && v.Kind != KindBytes {
 		return BoolValue(ce.negated), nil
@@ -1174,6 +1204,44 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 			return NullValue(), nil
 		}
 		return parseJSONParserValue(raw, dt, arena)
+
+	case fnMongoConcat:
+		var buf []byte
+		for _, a := range ce.args {
+			v, err := a.Eval(tuple, meta, arena, semantics)
+			if err != nil {
+				return Value{}, err
+			}
+			if v.IsNullOrMissing() {
+				return NullValue(), nil
+			}
+			if v.Kind != KindString {
+				return Value{}, fmt.Errorf("%w: $concat only supports strings, not %s", ErrUnsupportedPlan, v.Kind)
+			}
+			buf = append(buf, v.Bytes...)
+		}
+		if arena != nil {
+			cp, err := arena.CopyBytes(buf)
+			if err != nil {
+				return Value{}, err
+			}
+			return StringBytesValue(cp), nil
+		}
+		return StringBytesValue(buf), nil
+
+	case fnMakeArray:
+		elems := make([]Value, len(ce.args))
+		for i, a := range ce.args {
+			v, err := a.Eval(tuple, meta, arena, semantics)
+			if err != nil {
+				return Value{}, err
+			}
+			if v.Kind == KindMissing {
+				v = NullValue()
+			}
+			elems[i] = v
+		}
+		return ArrayValue(elems), nil
 
 	case fnMeta:
 		if len(ce.args) != 1 {

@@ -1422,7 +1422,7 @@ func markMatchArrayElem(e *query.Expr) {
 	if e == nil {
 		return
 	}
-	if e.Kind == query.ExprBinary || e.Kind == query.ExprInList {
+	if e.Kind == query.ExprBinary || e.Kind == query.ExprInList || e.Kind == query.ExprRegex {
 		e.MatchArrayElem = true
 	}
 	markMatchArrayElem(e.Left)
@@ -1752,7 +1752,7 @@ func compileMongoAggExpr(val bson.RawValue) (*query.Expr, error) {
 			if err != nil {
 				return nil, err
 			}
-			return query.Call("CONCAT", args...), nil
+			return query.Call("MONGO_CONCAT", args...), nil
 		case "$size":
 			inner, err := compileMongoAggExpr(arg)
 			if err != nil {
@@ -1763,6 +1763,20 @@ func compileMongoAggExpr(val bson.RawValue) (*query.Expr, error) {
 			return nil, fmt.Errorf("Mongo gateway aggregate does not support expression operator %q", op)
 		}
 
+	case bson.TypeArray:
+		vals, err := val.Array().Values()
+		if err != nil {
+			return nil, err
+		}
+		args := make([]*query.Expr, len(vals))
+		for i, item := range vals {
+			ce, err := compileMongoAggExpr(item)
+			if err != nil {
+				return nil, err
+			}
+			args[i] = ce
+		}
+		return query.Call("MAKE_ARRAY", args...), nil
 	default:
 		qv, err := bsonRawToQueryValue(val)
 		if err != nil {

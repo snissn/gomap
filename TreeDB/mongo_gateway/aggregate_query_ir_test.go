@@ -2253,3 +2253,88 @@ func TestMongoGatewayAggregateReviewFixesRound7(t *testing.T) {
 		}
 	})
 }
+
+func TestMongoGatewayAggregateReviewFixesRound8(t *testing.T) {
+	_, client, cleanup := startOfficialDriverServerWithOptions(t, collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	coll := client.Database("r8agg").Collection("docs")
+	if _, err := coll.InsertMany(ctx, []any{
+		bson.D{{Key: "_id", Value: "d1"}, {Key: "x", Value: int32(3)}, {Key: "s", Value: "hi"}, {Key: "arr", Value: bson.A{"foo", "bar"}}},
+	}); err != nil {
+		t.Fatalf("InsertMany: %v", err)
+	}
+
+	t.Run("ArrayExpressionEval", func(t *testing.T) {
+		cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$project", Value: bson.D{{Key: "_id", Value: int32(0)}, {Key: "result", Value: bson.A{"$x", bson.D{{Key: "$add", Value: bson.A{"$x", int32(1)}}}}}}}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate array expr: %v", err)
+		}
+		var rows []bson.M
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("All: %v", err)
+		}
+		res, _ := rows[0]["result"].(bson.A)
+		if len(res) != 2 || toInt64Test(res[0]) != 3 || toInt64Test(res[1]) != 4 {
+			t.Fatalf("got %+v, want [3 4]", rows)
+		}
+	})
+
+	t.Run("RegexArrayElementMatch", func(t *testing.T) {
+		cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$match", Value: bson.D{{Key: "arr", Value: bson.D{{Key: "$regex", Value: "^fo"}}}}}},
+			{{Key: "$set", Value: bson.D{{Key: "z", Value: int32(1)}}}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate regex array: %v", err)
+		}
+		var rows []bson.M
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("All: %v", err)
+		}
+		if len(rows) != 1 || toInt64Test(rows[0]["z"]) != 1 {
+			t.Fatalf("got %+v, want 1 row with z=1", rows)
+		}
+	})
+
+	t.Run("ConcatNullPropagation", func(t *testing.T) {
+		cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$project", Value: bson.D{{Key: "_id", Value: int32(0)}, {Key: "result", Value: bson.D{{Key: "$concat", Value: bson.A{"$s", "$missing"}}}}}}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate $concat: %v", err)
+		}
+		var rows []bson.M
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("All: %v", err)
+		}
+		if len(rows) != 1 || rows[0]["result"] != nil {
+			t.Fatalf("got %+v, want result=nil", rows)
+		}
+	})
+
+	t.Run("MongoTruthinessInCond", func(t *testing.T) {
+		cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$project", Value: bson.D{
+				{Key: "_id", Value: int32(0)},
+				{Key: "c1", Value: bson.D{{Key: "$cond", Value: bson.A{"$s", "yes", "no"}}}},
+				{Key: "c2", Value: bson.D{{Key: "$cond", Value: bson.A{bson.A{}, "yes", "no"}}}},
+			}}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate $cond: %v", err)
+		}
+		var rows []bson.M
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("All: %v", err)
+		}
+		if len(rows) != 1 || rows[0]["c1"] != "yes" || rows[0]["c2"] != "yes" {
+			t.Fatalf("got %+v, want c1=yes c2=yes", rows)
+		}
+	})
+}
