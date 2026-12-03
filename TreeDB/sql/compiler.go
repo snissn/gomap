@@ -607,6 +607,9 @@ func (c *selectCompiler) stripPrimaryPrefix(path string) string {
 			return path[len(c.primaryAlias)+1:]
 		}
 	}
+	if c.joinAlias != "" && strings.HasPrefix(path, c.joinAlias+".") {
+		return path
+	}
 	if c.primaryTable != "" {
 		if strings.HasPrefix(path, c.primaryTable+".") {
 			return path[len(c.primaryTable)+1:]

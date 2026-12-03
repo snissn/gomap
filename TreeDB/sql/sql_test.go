@@ -2315,3 +2315,36 @@ func TestSQLReviewFixesRound14(t *testing.T) {
 		}
 	})
 }
+
+func TestSQLReviewFixesRound15(t *testing.T) {
+	t.Run("SelfJoinForeignAliasMatchesTableNameInCompoundExpr", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "t"}); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		db := tdbsql.OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+
+		if _, err := db.Exec(`INSERT INTO t (_id, x, uid) VALUES ('a', 1, 'b'), ('b', 2, 'a')`); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+		rows, err := db.Query(`SELECT e.x, t.x, t.x + 0 FROM t e JOIN t t ON e.uid = t._id ORDER BY e.x ASC`)
+		if err != nil {
+			t.Fatalf("self-join compound expr query: %v", err)
+		}
+		defer func() { _ = rows.Close() }()
+		type triple struct{ a, b, c int64 }
+		var got []triple
+		for rows.Next() {
+			var r triple
+			if err := rows.Scan(&r.a, &r.b, &r.c); err != nil {
+				t.Fatalf("scan: %v", err)
+			}
+			got = append(got, r)
+		}
+		if len(got) != 2 || got[0] != (triple{1, 2, 2}) || got[1] != (triple{2, 1, 1}) {
+			t.Fatalf("got %+v, want [{1 2 2} {2 1 1}]", got)
+		}
+	})
+}
