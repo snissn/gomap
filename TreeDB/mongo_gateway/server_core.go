@@ -816,7 +816,7 @@ func (s *Server) handleMessageIntoWithID(ctx context.Context, dst []byte, h wire
 	case wire.OpMsg:
 		return s.handleMsgIntoWithID(ctx, dst, h, body, cursorOwner, nextRespID)
 	case wire.OpCompressed:
-		return nil, false, fmt.Errorf("%w: OP_COMPRESSED", wire.ErrUnsupported)
+		return s.handleCompressedIntoWithID(ctx, dst, h, body, cursorOwner, nextRespID)
 	default:
 		return nil, false, fmt.Errorf("%w: opcode %d", wire.ErrUnsupported, h.OpCode)
 	}
@@ -1026,11 +1026,13 @@ var mongoGatewaySupportedCommands = map[string]struct{}{
 	"aggregate": {}, "buildInfo": {}, "connectionStatus": {}, "count": {},
 	"collStats": {}, "dbStats": {},
 	"create": {}, "createIndexes": {}, "createUser": {}, "delete": {},
-	"distinct": {}, "dropIndexes": {}, "dropUser": {}, "endSessions": {}, "explain": {},
+	"distinct": {}, "drop": {}, "dropDatabase": {}, "dropIndexes": {}, "dropUser": {},
+	"endSessions": {}, "explain": {},
 	"find": {}, "findAndModify": {}, "getMore": {}, "hello": {},
 	"hostInfo": {}, "insert": {}, "isMaster": {}, "ismaster": {},
-	"killCursors": {}, "listCollections": {}, "listDatabases": {}, "listIndexes": {},
-	"ping": {}, "saslContinue": {}, "saslStart": {}, "update": {}, "updateUser": {},
+	"killCursors": {}, "listCollections": {}, "listCommands": {}, "listDatabases": {}, "listIndexes": {},
+	"ping": {}, "refreshSessions": {}, "saslContinue": {}, "saslStart": {}, "startSession": {},
+	"update": {}, "updateUser": {},
 	"usersInfo": {}, "serverStatus": {}, "top": {},
 }
 
@@ -1059,6 +1061,16 @@ func (s *Server) dispatchCommandResponse(ctx context.Context, name string, comma
 		return s.saslContinueResponse(command, cursorOwner)
 	case "create":
 		return s.createCollectionResponse(ctx, command)
+	case "drop":
+		return s.dropResponse(ctx, command)
+	case "dropDatabase":
+		return s.dropDatabaseResponse(ctx, command)
+	case "listCommands":
+		return listCommandsResponse()
+	case "startSession":
+		return startSessionResponse()
+	case "refreshSessions":
+		return refreshSessionsResponse(command)
 	case "endSessions":
 		return endSessionsResponse(command)
 	case "hostInfo":
@@ -1106,7 +1118,7 @@ func (s *Server) dispatchCommandResponse(ctx context.Context, name string, comma
 
 func commandRejectsTransactionMarkers(name string) bool {
 	switch name {
-	case "aggregate", "count", "create", "createIndexes", "createUser", "delete", "distinct", "dropIndexes", "dropUser", "find", "findAndModify", "getMore", "insert", "killCursors", "listCollections", "listDatabases", "listIndexes", "update", "updateUser", "usersInfo":
+	case "aggregate", "count", "create", "createIndexes", "createUser", "delete", "distinct", "drop", "dropDatabase", "dropIndexes", "dropUser", "find", "findAndModify", "getMore", "insert", "killCursors", "listCollections", "listDatabases", "listIndexes", "update", "updateUser", "usersInfo":
 		return true
 	default:
 		return false
@@ -1131,7 +1143,97 @@ func (s *Server) helloResponse(ctx context.Context, command wire.Document) bson.
 			response = append(response, bson.E{Key: "saslSupportedMechs", Value: bson.A{"SCRAM-SHA-256"}})
 		}
 	}
+	if negotiated := negotiatedHelloCompressors(command); len(negotiated) > 0 {
+		response = append(response, bson.E{Key: "compression", Value: negotiated})
+	}
 	return response
+}
+
+func negotiatedHelloCompressors(command wire.Document) bson.A {
+	arr, ok := bson.Raw(command).Lookup("compression").ArrayOK()
+	if !ok {
+		return nil
+	}
+	vals, err := arr.Values()
+	if err != nil || len(vals) == 0 {
+		return nil
+	}
+	out := make(bson.A, 0, len(vals))
+	seen := make(map[string]struct{}, 3)
+	for _, v := range vals {
+		name, ok := v.StringValueOK()
+		if !ok {
+			continue
+		}
+		if _, supported := wire.ParseCompressorName(name); !supported {
+			continue
+		}
+		if _, dup := seen[name]; dup {
+			continue
+		}
+		seen[name] = struct{}{}
+		out = append(out, name)
+	}
+	return out
+}
+
+var compressedScratchPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, 0, 4096)
+		return &buf
+	},
+}
+
+func (s *Server) handleCompressedIntoWithID(ctx context.Context, dst []byte, h wire.Header, body []byte, cursorOwner int64, nextRespID *int32) ([]byte, bool, error) {
+	inScratchPtr := compressedScratchPool.Get().(*[]byte)
+	defer func() {
+		if cap(*inScratchPtr) <= maxRetainedWireReadBuffer {
+			*inScratchPtr = (*inScratchPtr)[:0]
+			compressedScratchPool.Put(inScratchPtr)
+		}
+	}()
+	decoded, err := wire.ParseCompressedInto(body, (*inScratchPtr)[:0], s.maxMessageLength())
+	if err != nil {
+		return nil, false, err
+	}
+	*inScratchPtr = decoded.Body
+	innerHeader := wire.Header{
+		MessageLength: int32(wire.HeaderLen + len(decoded.Body)),
+		RequestID:     h.RequestID,
+		ResponseTo:    h.ResponseTo,
+		OpCode:        decoded.OriginalOpCode,
+	}
+	replyScratchPtr := compressedScratchPool.Get().(*[]byte)
+	defer func() {
+		if cap(*replyScratchPtr) <= maxRetainedWireWriteBuffer {
+			*replyScratchPtr = (*replyScratchPtr)[:0]
+			compressedScratchPool.Put(replyScratchPtr)
+		}
+	}()
+	var innerReply []byte
+	switch decoded.OriginalOpCode {
+	case wire.OpQuery:
+		innerReply, _, err = s.handleQueryIntoWithID(ctx, (*replyScratchPtr)[:0], innerHeader, decoded.Body, cursorOwner, nextRespID)
+	case wire.OpMsg:
+		innerReply, _, err = s.handleMsgIntoWithID(ctx, (*replyScratchPtr)[:0], innerHeader, decoded.Body, cursorOwner, nextRespID)
+	default:
+		return nil, false, fmt.Errorf("%w: OP_COMPRESSED inner opcode %d", wire.ErrUnsupported, decoded.OriginalOpCode)
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	*replyScratchPtr = innerReply
+	if len(innerReply) == 0 {
+		return nil, true, nil
+	}
+	if decoded.CompressorID == wire.CompressorNoop {
+		return append(dst, innerReply...), true, nil
+	}
+	compressedReply, err := wire.AppendCompressedMessage(dst, innerReply, decoded.CompressorID)
+	if err != nil {
+		return nil, false, err
+	}
+	return compressedReply, true, nil
 }
 
 func helloResponse(maxMessageLength int32, writablePrimary bool) bson.D {

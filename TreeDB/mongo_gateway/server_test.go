@@ -8152,7 +8152,13 @@ func TestServerHandlesPartialWrites(t *testing.T) {
 }
 
 func TestServerRejectsCompressedMessages(t *testing.T) {
-	req, err := wire.AppendMessage(nil, 300, 0, wire.OpCompressed, nil)
+	// Unsupported compressor ID (99) must fail closed with wire.ErrUnsupported.
+	badBody := []byte{
+		byte(wire.OpMsg & 0xff), byte((wire.OpMsg >> 8) & 0xff), 0, 0,
+		4, 0, 0, 0,
+		99, // unknown compressor ID
+	}
+	req, err := wire.AppendMessage(nil, 300, 0, wire.OpCompressed, badBody)
 	if err != nil {
 		t.Fatalf("AppendMessage: %v", err)
 	}

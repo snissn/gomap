@@ -110,4 +110,32 @@ func BenchmarkMongoGatewayTier1HotPaths(b *testing.B) {
 			}
 		})
 	}
+
+	b.Run("op_compressed_zstd_find_by_id", func(b *testing.B) {
+		rawCmd := mustDocument(b, bson.D{{Key: "find", Value: "tier1_bench"}, {Key: "filter", Value: bson.D{{Key: "_id", Value: int32(42)}}}, {Key: "$db", Value: "app"}})
+		inner, err := wire.AppendMsgMessage(nil, 1, 0, 0, rawCmd)
+		if err != nil {
+			b.Fatalf("AppendMsgMessage: %v", err)
+		}
+		compBytes, err := wire.AppendCompressedMessage(nil, inner, wire.CompressorZstd)
+		if err != nil {
+			b.Fatalf("AppendCompressedMessage: %v", err)
+		}
+		hdr, err := wire.ParseHeader(compBytes[:wire.HeaderLen])
+		if err != nil {
+			b.Fatalf("ParseHeader: %v", err)
+		}
+		body := compBytes[wire.HeaderLen:]
+		dst := make([]byte, 0, 4096)
+
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			resp, _, err := server.handleMessageInto(context.Background(), dst[:0], hdr, body, 0)
+			if err != nil {
+				b.Fatal(err)
+			}
+			benchmarkTier1ReplySink = resp
+		}
+	})
 }

@@ -336,6 +336,11 @@ func TestAuthorizationEverySupportedCommandHasExplicitPrivilege(t *testing.T) {
 		"top":              authorizationServerAdmin,
 		"dbStats":          authorizationMetadataRead,
 		"collStats":        authorizationMetadataRead,
+		"drop":             authorizationDBAdmin,
+		"dropDatabase":     authorizationDBAdmin,
+		"listCommands":     authorizationPublic,
+		"startSession":     authorizationPublic,
+		"refreshSessions":  authorizationPublic,
 	}
 	if len(cases) != len(mongoGatewaySupportedCommands) {
 		t.Fatalf("authorization cases=%d dispatched commands=%d", len(cases), len(mongoGatewaySupportedCommands))

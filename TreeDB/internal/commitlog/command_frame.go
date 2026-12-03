@@ -114,6 +114,7 @@ const (
 	CommandKindCollectionRewriteTextIndex     CommandKind = 108
 	CommandKindCatalogCreateCollection        CommandKind = 200
 	CommandKindCatalogIndexMutation           CommandKind = 201
+	CommandKindCatalogDropCollection          CommandKind = 202
 	CommandKindCatalogMutationPlaceholder     CommandKind = CommandKindCatalogCreateCollection
 	CommandKindDurablePrefixBarrier           CommandKind = 300
 )
@@ -149,6 +150,7 @@ const (
 	PayloadFormatCollectionSplitVectorInsertV1  PayloadFormat = 15
 	PayloadFormatCollectionVectorPrepareV1      PayloadFormat = 16
 	PayloadFormatCatalogIndexMutationV1         PayloadFormat = 17
+	PayloadFormatCatalogDropCollectionV1        PayloadFormat = 18
 	PayloadFormatCollectionRewriteTextIndexV1   PayloadFormat = 18
 )
 
@@ -2264,6 +2266,10 @@ func validateCommandEnvelopeIdentity(env CommandEnvelope) error {
 		if env.Scope != CommandScopeCatalog || env.PayloadFormat != PayloadFormatCatalogCreateCollectionV1 {
 			return ErrCorrupt
 		}
+	case CommandKindCatalogDropCollection:
+		if env.Scope != CommandScopeCatalog || env.PayloadFormat != PayloadFormatCatalogDropCollectionV1 {
+			return ErrCorrupt
+		}
 	default:
 		return ErrCommandWALUnsupportedKind
 	}
@@ -2322,6 +2328,11 @@ func validateCommandEnvelopePayload(env CommandEnvelope) error {
 		return validateCatalogIndexMutationPayload(env.Payload)
 	case CommandKindCatalogCreateCollection:
 		return validateCatalogCreateCollectionPayload(env.Payload)
+	case CommandKindCatalogDropCollection:
+		if len(env.Payload) == 0 {
+			return ErrCorrupt
+		}
+		return nil
 	default:
 		return nil
 	}
