@@ -40,6 +40,31 @@ func putJSONMutationBuf(bp *[]byte) {
 	}
 }
 
+func normalizeFieldValueForJSONComparison(v FieldValue) (FieldValue, bool) {
+	switch v.Kind {
+	case FieldValueNull, FieldValueBool, FieldValueInt32, FieldValueInt64, FieldValueFloat64, FieldValueString:
+		return v, true
+	case FieldValueDateTime:
+		return FieldString(time.UnixMilli(v.Int64).UTC().Format(time.RFC3339Nano)), true
+	case FieldValueTimestamp:
+		return FieldInt64(int64(v.TimestampT)), true
+	case FieldValueRawJSON:
+		trimmed := bytes.TrimSpace(v.Bytes)
+		if len(trimmed) == 0 || !json.Valid(trimmed) {
+			return FieldValue{}, false
+		}
+		dec := json.NewDecoder(bytes.NewReader(trimmed))
+		dec.UseNumber()
+		var out any
+		if err := dec.Decode(&out); err != nil {
+			return FieldValue{}, false
+		}
+		return jsonAnyToFieldValue(out)
+	default:
+		return FieldValue{}, false
+	}
+}
+
 func appendJSONFieldValue(dst []byte, v FieldValue) ([]byte, error) {
 	switch v.Kind {
 	case FieldValueNull:
@@ -378,7 +403,11 @@ func evalJSONFastOp(raw []byte, dt jsonparser.ValueType, op *FieldMutation, now 
 		if !ok {
 			return nil, false, fmt.Errorf("collections: unsupported JSON $min/$max existing field %q", op.Path)
 		}
-		cmp := compareFieldValues(curFV, op.Value)
+		tgtFV, ok := normalizeFieldValueForJSONComparison(op.Value)
+		if !ok {
+			return nil, false, fmt.Errorf("collections: unsupported JSON $min/$max operand kind %d", op.Value.Kind)
+		}
+		cmp := compareFieldValues(curFV, tgtFV)
 		replace := (op.Op == FieldOpMin && cmp > 0) || (op.Op == FieldOpMax && cmp < 0)
 		if !replace {
 			return nil, false, nil
@@ -626,7 +655,11 @@ func applyJSONMapMutationOp(root map[string]any, op *FieldMutation, now time.Tim
 		if !ok {
 			return false, fmt.Errorf("collections: unsupported JSON $min/$max field %q", op.Path)
 		}
-		cmp := compareFieldValues(curFV, op.Value)
+		tgtFV, ok := normalizeFieldValueForJSONComparison(op.Value)
+		if !ok {
+			return false, fmt.Errorf("collections: unsupported JSON $min/$max operand kind %d", op.Value.Kind)
+		}
+		cmp := compareFieldValues(curFV, tgtFV)
 		if (op.Op == FieldOpMin && cmp > 0) || (op.Op == FieldOpMax && cmp < 0) {
 			av, err := fieldValueToJSONAny(op.Value)
 			if err != nil {

@@ -308,12 +308,7 @@ func (c *Collection) Distinct(ctx context.Context, field string, filter Document
 		if empty {
 			return DistinctResult{Covering: true}, nil
 		}
-		// RunCoveringIndexQuery deduplicates values including at most one
-		// ProjectedScalarMissing sentinel; request Limit+1 when bounded so
-		// skipping a missing sentinel does not under-return real values.
-		if opts.Limit > 0 {
-			req.Limit = opts.Limit + 1
-		}
+		req.DistinctExcludeMissing = true
 		covRes, err := c.RunCoveringIndexQuery(ctx, req)
 		if err != nil {
 			return DistinctResult{}, err

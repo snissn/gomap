@@ -1477,3 +1477,146 @@ func TestRawBSONScalarFilterOperands(t *testing.T) {
 		})
 	}
 }
+
+func TestJSONAndTemplateV1TemporalMinMaxConsistency(t *testing.T) {
+	ctx := context.Background()
+	oldTime := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
+	oldTimeStr := oldTime.Format(time.RFC3339Nano)
+	for _, format := range []DocumentFormat{DocumentFormatJSON, DocumentFormatTemplateV1} {
+		t.Run(string(format), func(t *testing.T) {
+			mgr, cleanup := openTestCollectionManagerForTier1(t, false)
+			defer cleanup()
+			if _, err := mgr.CreateCollection(&CollectionMeta{
+				Name:    "temporal",
+				Options: CollectionOptions{DocumentFormat: format},
+			}); err != nil {
+				t.Fatalf("CreateCollection: %v", err)
+			}
+			c, err := mgr.OpenCollection("temporal")
+			if err != nil {
+				t.Fatalf("OpenCollection: %v", err)
+			}
+			for _, id := range []string{"doc_direct", "doc_filter"} {
+				raw := encodeTestDocForFormat(t, format, fmt.Sprintf(`{"_id":%q,"when":"2026-12-03T00:00:00Z","ts":2000}`, id))
+				if _, err := c.Insert([]byte(id), raw); err != nil {
+					t.Fatalf("Insert %s: %v", id, err)
+				}
+			}
+			readMap := func(id string) map[string]any {
+				t.Helper()
+				raw, err := c.Get([]byte(id))
+				if err != nil || raw == nil {
+					t.Fatalf("Get %s: %v", id, err)
+				}
+				return decodeTestDocToMap(t, c, format, raw)
+			}
+
+			maxOlder := DocumentMutation{
+				Ops: []FieldMutation{
+					{Op: FieldOpMax, Path: "when", Value: FieldDateTime(oldTime.UnixMilli())},
+					{Op: FieldOpMax, Path: "ts", Value: FieldTimestamp(1000, 1)},
+				},
+			}
+			r1, err := c.MutateDocument([]byte("doc_direct"), maxOlder, MutateOptions{})
+			if err != nil || r1.MatchedCount != 1 || r1.ModifiedCount != 0 {
+				t.Fatalf("MutateDocument $max older=(%+v, %v), want matched=1 modified=0", r1, err)
+			}
+			r2, err := c.MutateByFilter(ctx, DocumentFilter{
+				Predicates: []FieldPredicate{{Field: "_id", Op: FilterOpEq, Value: FieldString("doc_filter")}},
+			}, maxOlder, MutateByFilterOptions{Multi: true})
+			if err != nil || r2.MatchedCount != 1 || r2.ModifiedCount != 0 {
+				t.Fatalf("MutateByFilter $max older=(%+v, %v), want matched=1 modified=0", r2, err)
+			}
+			for _, id := range []string{"doc_direct", "doc_filter"} {
+				m := readMap(id)
+				if m["when"] != "2026-12-03T00:00:00Z" || m["ts"] != float64(2000) {
+					t.Fatalf("%s after $max older: when=%v ts=%v", id, m["when"], m["ts"])
+				}
+			}
+
+			minOlder := DocumentMutation{
+				Ops: []FieldMutation{
+					{Op: FieldOpMin, Path: "when", Value: FieldDateTime(oldTime.UnixMilli())},
+					{Op: FieldOpMin, Path: "ts", Value: FieldTimestamp(1000, 1)},
+				},
+			}
+			r3, err := c.MutateDocument([]byte("doc_direct"), minOlder, MutateOptions{})
+			if err != nil || r3.MatchedCount != 1 || r3.ModifiedCount != 1 {
+				t.Fatalf("MutateDocument $min older=(%+v, %v), want matched=1 modified=1", r3, err)
+			}
+			r4, err := c.MutateByFilter(ctx, DocumentFilter{
+				Predicates: []FieldPredicate{{Field: "_id", Op: FilterOpEq, Value: FieldString("doc_filter")}},
+			}, minOlder, MutateByFilterOptions{Multi: true})
+			if err != nil || r4.MatchedCount != 1 || r4.ModifiedCount != 1 {
+				t.Fatalf("MutateByFilter $min older=(%+v, %v), want matched=1 modified=1", r4, err)
+			}
+			for _, id := range []string{"doc_direct", "doc_filter"} {
+				m := readMap(id)
+				if m["when"] != oldTimeStr || m["ts"] != float64(1000) {
+					t.Fatalf("%s after $min older: when=%v ts=%v, want when=%q ts=1000", id, m["when"], m["ts"], oldTimeStr)
+				}
+			}
+		})
+	}
+}
+
+func TestDistinctBoundedLimitAtExactMaxScan(t *testing.T) {
+	ctx := context.Background()
+	for _, format := range []DocumentFormat{DocumentFormatJSON, DocumentFormatTemplateV1, DocumentFormatBSON} {
+		for _, indexed := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s_indexed_%t", format, indexed), func(t *testing.T) {
+				mgr, cleanup := openTestCollectionManagerForTier1(t, false)
+				defer cleanup()
+				var idxs []IndexDefinition
+				if indexed {
+					idxs = []IndexDefinition{{Name: "idx_a", Field: "a", ValueType: IndexValueBSONOrderedV2}}
+				}
+				if _, err := mgr.CreateCollection(&CollectionMeta{
+					Name:    "bounded",
+					Options: CollectionOptions{DocumentFormat: format},
+					Indexes: idxs,
+				}); err != nil {
+					t.Fatalf("CreateCollection: %v", err)
+				}
+				c, err := mgr.OpenCollection("bounded")
+				if err != nil {
+					t.Fatalf("OpenCollection: %v", err)
+				}
+				if _, err := c.Insert([]byte("1"), encodeTestDocForFormat(t, format, `{"_id":"1","a":1}`)); err != nil {
+					t.Fatalf("Insert 1: %v", err)
+				}
+				if _, err := c.Insert([]byte("2"), encodeTestDocForFormat(t, format, `{"_id":"2","a":2}`)); err != nil {
+					t.Fatalf("Insert 2: %v", err)
+				}
+
+				res, err := c.Distinct(ctx, "a", DocumentFilter{}, DistinctOptions{Limit: 1, MaxScanDocuments: 1})
+				if err != nil || len(res.Values) != 1 || res.Covering != indexed {
+					t.Fatalf("Distinct(Limit=1,MaxScan=1)=(%+v, %v), want 1 value covering=%t", res, err, indexed)
+				}
+
+				// With a missing-field document plus a present value, Limit=1 MaxScan=2 must skip missing and return [1].
+				if _, err := mgr.CreateCollection(&CollectionMeta{
+					Name:    "bounded_missing",
+					Options: CollectionOptions{DocumentFormat: format},
+					Indexes: idxs,
+				}); err != nil {
+					t.Fatalf("CreateCollection bounded_missing: %v", err)
+				}
+				cm, err := mgr.OpenCollection("bounded_missing")
+				if err != nil {
+					t.Fatalf("OpenCollection bounded_missing: %v", err)
+				}
+				if _, err := cm.Insert([]byte("0"), encodeTestDocForFormat(t, format, `{"_id":"0","other":true}`)); err != nil {
+					t.Fatalf("Insert 0: %v", err)
+				}
+				if _, err := cm.Insert([]byte("1"), encodeTestDocForFormat(t, format, `{"_id":"1","a":1}`)); err != nil {
+					t.Fatalf("Insert 1: %v", err)
+				}
+				resM, err := cm.Distinct(ctx, "a", DocumentFilter{}, DistinctOptions{Limit: 1, MaxScanDocuments: 2})
+				if err != nil || len(resM.Values) != 1 || resM.Covering != indexed {
+					t.Fatalf("Distinct missing+value(Limit=1,MaxScan=2)=(%+v, %v), want 1 value covering=%t", resM, err, indexed)
+				}
+			})
+		}
+	}
+}

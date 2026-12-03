@@ -162,6 +162,8 @@ func fieldValueToTemplateV1PatchValue(v FieldValue) (TemplateV1PatchValue, bool)
 		return TemplateV1PatchValue{Kind: TemplateV1PatchValueString, Str: v.Str}, true
 	case FieldValueDateTime:
 		return TemplateV1PatchValue{Kind: TemplateV1PatchValueString, Str: time.UnixMilli(v.Int64).UTC().Format(time.RFC3339Nano)}, true
+	case FieldValueTimestamp:
+		return TemplateV1PatchValue{Kind: TemplateV1PatchValueInt64, Int64: int64(v.TimestampT)}, true
 	case FieldValueRawJSON:
 		return TemplateV1PatchValue{Kind: TemplateV1PatchValueRawJSON, RawJSON: v.Bytes}, true
 	default:

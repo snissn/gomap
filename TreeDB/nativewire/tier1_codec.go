@@ -961,6 +961,9 @@ func appendCoveringIndexQueryReq(dst []byte, req collections.CoveringIndexQueryR
 	if req.AllowPartialOrSparse {
 		flags |= 1 << 2
 	}
+	if req.DistinctExcludeMissing {
+		flags |= 1 << 3
+	}
 	dst = append(dst, flags)
 	dst = appendVarintI64(dst, int64(req.Limit))
 	dst = appendVarintI64(dst, req.MaxScanEntries)
@@ -1024,18 +1027,19 @@ func decodeCoveringIndexQueryReq(raw []byte) (collections.CoveringIndexQueryRequ
 		return collections.CoveringIndexQueryRequest{}, err
 	}
 	return collections.CoveringIndexQueryRequest{
-		IndexName:            idxName,
-		Kind:                 collections.CoveringIndexQueryKind(kind),
-		Prefix:               prefix,
-		Lower:                lower,
-		Upper:                upper,
-		TargetComponent:      int(targetComp),
-		GroupByComponents:    int(groupComps),
-		GroupByComputeMin:    flags&(1<<0) != 0,
-		GroupByComputeMax:    flags&(1<<1) != 0,
-		AllowPartialOrSparse: flags&(1<<2) != 0,
-		Limit:                int(limit),
-		MaxScanEntries:       maxScan,
+		IndexName:              idxName,
+		Kind:                   collections.CoveringIndexQueryKind(kind),
+		Prefix:                 prefix,
+		Lower:                  lower,
+		Upper:                  upper,
+		TargetComponent:        int(targetComp),
+		GroupByComponents:      int(groupComps),
+		GroupByComputeMin:      flags&(1<<0) != 0,
+		GroupByComputeMax:      flags&(1<<1) != 0,
+		AllowPartialOrSparse:   flags&(1<<2) != 0,
+		DistinctExcludeMissing: flags&(1<<3) != 0,
+		Limit:                  int(limit),
+		MaxScanEntries:         maxScan,
 	}, nil
 }
 
