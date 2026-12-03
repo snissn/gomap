@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 	"testing"
 
 	treedb "github.com/snissn/gomap/TreeDB"
@@ -14,6 +15,7 @@ import (
 	backenddb "github.com/snissn/gomap/TreeDB/db"
 	"github.com/snissn/gomap/TreeDB/query"
 	tdbsql "github.com/snissn/gomap/TreeDB/sql"
+	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 func openTestManager(t testing.TB) (*collections.CollectionManager, func()) {
@@ -3212,4 +3214,60 @@ func TestSQLReviewFixesRound33(t *testing.T) {
 	if v != 6 {
 		t.Fatalf("got %d, want 6", v)
 	}
+}
+
+func TestSQLReviewFixesRound34(t *testing.T) {
+	// 1. Grouped string-encoded JSON target with -> and HAVING must use JSON-aware fallback.
+	t.Run("GroupedStringJSONTarget", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "r34_grp"}); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		db := tdbsql.OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+
+		if _, err := db.Exec(`INSERT INTO r34_grp (_id, s) VALUES ('1', '{"v":6}')`); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+		var arrowVal, extVal, cnt int64
+		if err := db.QueryRow(`SELECT s->'v', JSON_EXTRACT(s, '$.v'), COUNT(*) FROM r34_grp GROUP BY s HAVING s->'v' = 6`).Scan(&arrowVal, &extVal, &cnt); err != nil {
+			t.Fatalf("query: %v", err)
+		}
+		if arrowVal != 6 || extVal != 6 || cnt != 1 {
+			t.Fatalf("got (%d, %d, %d), want (6, 6, 1)", arrowVal, extVal, cnt)
+		}
+	})
+
+	// 2. Raw BSON document whose length low byte is 0x7b ('{', e.g., 123 bytes) must insert as BSON, not JSON.
+	t.Run("InsertRawBSONLength0x7B", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "r34_bson",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+		}); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		db := tdbsql.OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+
+		rawBSON, err := bson.Marshal(bson.D{{Key: "s", Value: strings.Repeat("a", 110)}})
+		if err != nil {
+			t.Fatalf("bson.Marshal: %v", err)
+		}
+		if len(rawBSON) != 123 || rawBSON[0] != '{' {
+			t.Fatalf("expected 123-byte BSON starting with 0x7b, got len=%d first=0x%x", len(rawBSON), rawBSON[0])
+		}
+		if _, err := db.Exec(`INSERT INTO r34_bson (_id, doc) VALUES (?, ?)`, "b1", rawBSON); err != nil {
+			t.Fatalf("INSERT 123-byte BSON failed: %v", err)
+		}
+		var got string
+		if err := db.QueryRow(`SELECT s FROM r34_bson WHERE _id = 'b1'`).Scan(&got); err != nil {
+			t.Fatalf("SELECT: %v", err)
+		}
+		if got != strings.Repeat("a", 110) {
+			t.Fatalf("got len=%d, want 110", len(got))
+		}
+	})
 }

@@ -3,6 +3,7 @@ package sql
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -946,8 +947,9 @@ func queryValueToGo(v query.Value) any {
 func encodeRawDocForFormat(raw []byte, format collections.DocumentFormat, id []byte) ([]byte, error) {
 	switch format {
 	case collections.DocumentFormatBSON:
+		isValidBSON := len(raw) >= 5 && raw[len(raw)-1] == 0 && int(binary.LittleEndian.Uint32(raw[:4])) == len(raw) && bson.Raw(raw).Validate() == nil
 		trimmed := bytes.TrimSpace(raw)
-		if len(trimmed) > 0 && trimmed[0] == '{' {
+		if !isValidBSON && len(trimmed) > 0 && trimmed[0] == '{' {
 			dec := json.NewDecoder(bytes.NewReader(trimmed))
 			dec.UseNumber()
 			var m map[string]any

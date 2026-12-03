@@ -915,7 +915,7 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 					suffix := append(append([]string(nil), id.Parts[1:]...), n.Path...)
 					if aliased.Kind == query.ExprFieldRef {
 						full := append([]string{aliased.Path}, suffix...)
-						out = query.Field(strings.Join(full, "."))
+						out = query.Call("COALESCE", query.Field(strings.Join(full, ".")), query.Call("JSON_EXTRACT", query.Field(aliased.Path), query.Lit(query.StringValue("$."+strings.Join(suffix, ".")))))
 					} else {
 						out = query.Call("JSON_EXTRACT", aliased, query.Lit(query.StringValue("$."+strings.Join(suffix, "."))))
 					}
@@ -925,9 +925,9 @@ func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNa
 				for k := len(id.Parts); k >= 1; k-- {
 					prefix := &IdentExpr{Parts: id.Parts[:k]}
 					if keyName, found := groupKeyNames[c.canonicalKey(prefix)]; found {
-						full := append([]string{keyName}, id.Parts[k:]...)
-						full = append(full, n.Path...)
-						out = query.Field(strings.Join(full, "."))
+						base := strings.Join(append([]string{keyName}, id.Parts[k:]...), ".")
+						full := append([]string{base}, n.Path...)
+						out = query.Call("COALESCE", query.Field(strings.Join(full, ".")), query.Call("JSON_EXTRACT", query.Field(base), query.Lit(query.StringValue("$."+strings.Join(n.Path, ".")))))
 						break
 					}
 				}
