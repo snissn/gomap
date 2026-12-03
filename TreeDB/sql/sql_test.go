@@ -3271,3 +3271,35 @@ func TestSQLReviewFixesRound34(t *testing.T) {
 		}
 	})
 }
+
+func TestSQLReviewFixesRound35(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "r35_bson_oid",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+	}); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	oid := bson.NewObjectID()
+	rawBSON, err := bson.Marshal(bson.D{{Key: "oid", Value: oid}, {Key: "name", Value: "alice"}})
+	if err != nil {
+		t.Fatalf("bson.Marshal: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO r35_bson_oid (_id, doc) VALUES (?, ?)`, "o1", rawBSON); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+	var id, doc string
+	if err := db.QueryRow(`SELECT * FROM r35_bson_oid WHERE _id = 'o1'`).Scan(&id, &doc); err != nil {
+		t.Fatalf("SELECT *: %v", err)
+	}
+	if !strings.Contains(doc, oid.Hex()) {
+		t.Fatalf("expected _doc to preserve ObjectID hex %q, got %s", oid.Hex(), doc)
+	}
+	if strings.Contains(doc, `"oid":null`) || strings.Contains(doc, `"oid": null`) {
+		t.Fatalf("_doc lost ObjectID to null: %s", doc)
+	}
+}

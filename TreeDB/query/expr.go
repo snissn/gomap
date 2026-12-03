@@ -13,7 +13,7 @@ import (
 
 	"github.com/buger/jsonparser"
 	"github.com/snissn/gomap/TreeDB/collections"
-	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
+	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 // ExprKind discriminates AST expression node kinds.
@@ -427,10 +427,22 @@ func (ce *CompiledExpr) Eval(tuple []Value, meta RowMeta, arena *ByteArena, sema
 			}
 			switch meta.DocFormat {
 			case collections.DocumentFormatBSON:
-				return bsonCoreValueToQueryValue(bsoncore.Value{
-					Type: bsoncore.TypeEmbeddedDocument,
-					Data: meta.Document,
-				}, arena)
+				rawDoc := bson.Raw(meta.Document)
+				if err := rawDoc.Validate(); err != nil {
+					return Value{}, err
+				}
+				extJSON, err := bson.MarshalExtJSON(rawDoc, false, false)
+				if err != nil {
+					return Value{}, err
+				}
+				if arena != nil {
+					cp, err := arena.CopyBytes(extJSON)
+					if err != nil {
+						return Value{}, err
+					}
+					return BytesValue(cp), nil
+				}
+				return BytesValue(extJSON), nil
 			case collections.DocumentFormatTemplateV1:
 				if meta.Mat == nil {
 					return NullValue(), nil
