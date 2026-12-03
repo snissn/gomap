@@ -605,8 +605,17 @@ func (cp *CompiledPlan) applyLookup(
 				if err != nil {
 					return err
 				}
-				fk := ValueFromProjectedScalar(scratch.Projected[0])
+				var fk Value
+				if scratch.Projected[0].Kind == collections.ProjectedScalarOther {
+					fk, err = extractStructuredFieldValue(foreignFmt, rec.Document, spec.ForeignField, mat, scratch)
+					if err != nil {
+						return err
+					}
+				} else {
+					fk = ValueFromProjectedScalar(scratch.Projected[0])
+				}
 				if fk.IsNullOrMissing() {
+					scratch.RowArena.Reset()
 					continue
 				}
 				// Only retain foreign rows whose join key is needed by at least one local row!
@@ -619,6 +628,7 @@ func (cp *CompiledPlan) applyLookup(
 					}
 				}
 				if !needed {
+					scratch.RowArena.Reset()
 					continue
 				}
 				var obj Value

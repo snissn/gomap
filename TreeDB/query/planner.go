@@ -152,8 +152,8 @@ func Compile(col *collections.Collection, resolver CollectionResolver, plan Quer
 		if idx, ok := cp.slotIndex[path]; ok {
 			return idx
 		}
-		if _, isVirt := virtualSlots[path]; isVirt {
-			// Virtual slots are assigned after projected slots; placeholder resolved below.
+		if hasVirtualAliasPrefix(path, virtualSlots) {
+			// Virtual slots (and dotted paths beneath computed object aliases) are resolved below.
 			return -100
 		}
 		idx := len(cp.projectedFields)
@@ -665,6 +665,20 @@ func extractConjunctiveConstraints(e *Expr, params []Value) (constraints []field
 	default:
 		return nil, true
 	}
+}
+
+func hasVirtualAliasPrefix(path string, virtualSlots map[string]struct{}) bool {
+	if _, ok := virtualSlots[path]; ok {
+		return true
+	}
+	for i := len(path) - 1; i > 0; i-- {
+		if path[i] == '.' {
+			if _, ok := virtualSlots[path[:i]]; ok {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func metaArgNeedsFullDoc(e *Expr, params []Value) bool {

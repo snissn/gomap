@@ -208,7 +208,8 @@ func lookupFuncID(name string) (funcID, bool) {
 // CompiledExpr is a pre-resolved, allocation-free expression evaluation DAG.
 type CompiledExpr struct {
 	kind            ExprKind
-	slotIdx         int // resolved integer slot index for ExprFieldRef (-1 = _id, -2 = _score, -3 = _doc)
+	slotIdx         int      // resolved integer slot index for ExprFieldRef (-1 = _id, -2 = _score, -3 = _doc)
+	subPath         []string // optional dotted sub-path traversed inside a KindObject slot
 	lit             Value
 	binOp           BinaryOp
 	left            *CompiledExpr
@@ -254,6 +255,19 @@ func CompileExpr(e *Expr, resolveSlot func(path string) int, params []Value) (*C
 			return &CompiledExpr{kind: ExprFieldRef, slotIdx: specialSlotDoc}, nil
 		}
 		idx := resolveSlot(e.Path)
+		if idx < 0 {
+			for i := len(e.Path) - 1; i > 0; i-- {
+				if e.Path[i] == '.' {
+					if baseIdx := resolveSlot(e.Path[:i]); baseIdx >= 0 {
+						return &CompiledExpr{
+							kind:    ExprFieldRef,
+							slotIdx: baseIdx,
+							subPath: strings.Split(e.Path[i+1:], "."),
+						}, nil
+					}
+				}
+			}
+		}
 		return &CompiledExpr{kind: ExprFieldRef, slotIdx: idx}, nil
 
 	case ExprLiteral:
@@ -409,7 +423,11 @@ func (ce *CompiledExpr) Eval(tuple []Value, meta RowMeta, arena *ByteArena, sema
 			if ce.slotIdx < 0 || ce.slotIdx >= len(tuple) {
 				return MissingValue(), nil
 			}
-			return tuple[ce.slotIdx], nil
+			v := tuple[ce.slotIdx]
+			if len(ce.subPath) > 0 {
+				return traverseObjectPath(v, ce.subPath), nil
+			}
+			return v, nil
 		}
 
 	case ExprUnary:
@@ -446,6 +464,27 @@ func (ce *CompiledExpr) EvalBool(tuple []Value, meta RowMeta, arena *ByteArena, 
 		return false, err
 	}
 	return valueTruthy(v), nil
+}
+
+func traverseObjectPath(v Value, parts []string) Value {
+	cur := v
+	for _, p := range parts {
+		if cur.Kind != KindObject {
+			return MissingValue()
+		}
+		found := false
+		for i := 0; i+1 < len(cur.Elems); i += 2 {
+			if cur.Elems[i].Kind == KindString && string(cur.Elems[i].Bytes) == p {
+				cur = cur.Elems[i+1]
+				found = true
+				break
+			}
+		}
+		if !found {
+			return MissingValue()
+		}
+	}
+	return cur
 }
 
 func valueTruthy(v Value) bool {

@@ -1829,3 +1829,124 @@ func TestReviewFixesRound6(t *testing.T) {
 		}
 	})
 }
+
+func TestReviewFixesRound7_StructuredJoinKeyAndDottedAliasPath(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Unindexed foreign join key containing an array [1,2] must match local [1,2].
+	t.Run("StructuredForeignJoinKeyMatches", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+
+		localCol := createAndOpenCollection(t, mgr, &collections.CollectionMeta{
+			Name:    "sk_local",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+		})
+		foreignCol := createAndOpenCollection(t, mgr, &collections.CollectionMeta{
+			Name:    "sk_foreign",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+		})
+		if _, err := localCol.InsertBatch([][]byte{[]byte("l1")}, [][]byte{[]byte(`{"_id":"l1","x":[1,2]}`)}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := foreignCol.InsertBatch([][]byte{[]byte("f1")}, [][]byte{[]byte(`{"_id":"f1","x":[1,2],"label":"matched"}`)}); err != nil {
+			t.Fatal(err)
+		}
+
+		cp, err := query.Compile(localCol, mgr, query.QueryPlan{
+			Lookup: &query.LookupSpec{
+				ForeignCollection: "sk_foreign",
+				LocalField:        "x",
+				ForeignField:      "x",
+				As:                "joined",
+				JoinKind:          query.JoinLeftArray,
+			},
+			PostProject: []query.NamedExpr{
+				{Name: "joined", Expr: query.Field("joined")},
+			},
+		}, query.QueryOptions{NullSemantics: query.NullSemanticsSQL})
+		if err != nil {
+			t.Fatalf("compile: %v", err)
+		}
+		res, err := cp.Execute(ctx)
+		if err != nil {
+			t.Fatalf("execute: %v", err)
+		}
+		if len(res.Rows) != 1 || res.Rows[0].Values[0].Kind != query.KindArray || len(res.Rows[0].Values[0].Elems) != 1 {
+			t.Fatalf("expected 1 structured foreign match, got %+v", res.Rows)
+		}
+	})
+
+	// 2. Dotted Field("joined.x") and Field("elem.name") must resolve through computed object aliases.
+	t.Run("DottedFieldThroughLookupAndUnnestAlias", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+
+		orders := createAndOpenCollection(t, mgr, &collections.CollectionMeta{
+			Name:    "da_orders",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+		})
+		customers := createAndOpenCollection(t, mgr, &collections.CollectionMeta{
+			Name:    "da_customers",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+		})
+		if _, err := orders.InsertBatch(
+			[][]byte{[]byte("o1")},
+			[][]byte{[]byte(`{"_id":"o1","cid":7,"items":[{"name":"a","qty":2},{"name":"b","qty":5}]}`)},
+		); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := customers.InsertBatch(
+			[][]byte{[]byte("c1")},
+			[][]byte{[]byte(`{"_id":"c1","cid":7,"tier":"gold","meta":{"region":"us"}}`)},
+		); err != nil {
+			t.Fatal(err)
+		}
+
+		// Lookup JoinInner + dotted Field("joined.tier") and Field("joined.meta.region")
+		cpJoin, err := query.Compile(orders, mgr, query.QueryPlan{
+			Lookup: &query.LookupSpec{
+				ForeignCollection: "da_customers",
+				LocalField:        "cid",
+				ForeignField:      "cid",
+				As:                "joined",
+				JoinKind:          query.JoinInner,
+			},
+			PostProject: []query.NamedExpr{
+				{Name: "tier", Expr: query.Field("joined.tier")},
+				{Name: "region", Expr: query.Field("joined.meta.region")},
+			},
+			OrderBy: []query.OrderBySpec{{Field: "joined.tier"}},
+		}, query.QueryOptions{})
+		if err != nil {
+			t.Fatalf("compile join dotted: %v", err)
+		}
+		resJoin, err := cpJoin.Execute(ctx)
+		if err != nil {
+			t.Fatalf("exec join dotted: %v", err)
+		}
+		if len(resJoin.Rows) != 1 || resJoin.Rows[0].Values[0].AsString() != "gold" || resJoin.Rows[0].Values[1].AsString() != "us" {
+			t.Fatalf("join dotted got %+v, want [gold, us]", resJoin.Rows)
+		}
+
+		// Unnest object array + dotted Field("elem.name") and GroupBy on Field("elem.name")
+		cpUnnest, err := query.Compile(orders, mgr, query.QueryPlan{
+			Unnest: &query.UnnestSpec{Path: "items", Alias: "elem"},
+			PostProject: []query.NamedExpr{
+				{Name: "name", Expr: query.Field("elem.name")},
+				{Name: "qty", Expr: query.Field("elem.qty")},
+			},
+			OrderBy: []query.OrderBySpec{{Field: "elem.qty", Desc: true}},
+		}, query.QueryOptions{})
+		if err != nil {
+			t.Fatalf("compile unnest dotted: %v", err)
+		}
+		resUnnest, err := cpUnnest.Execute(ctx)
+		if err != nil {
+			t.Fatalf("exec unnest dotted: %v", err)
+		}
+		if len(resUnnest.Rows) != 2 || resUnnest.Rows[0].Values[0].AsString() != "b" || resUnnest.Rows[0].Values[1].I64 != 5 {
+			t.Fatalf("unnest dotted got %+v, want first row [b, 5]", resUnnest.Rows)
+		}
+	})
+}
