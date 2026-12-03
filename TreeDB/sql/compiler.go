@@ -1,0 +1,1072 @@
+package sql
+
+import (
+	"encoding/json"
+	"fmt"
+	"strings"
+
+	"github.com/snissn/gomap/TreeDB/collections"
+	"github.com/snissn/gomap/TreeDB/query"
+)
+
+// ParamValue holds a bound SQL parameter value. When IsVec is true, Vec holds
+// a float32 vector directly without string conversion.
+type ParamValue struct {
+	Val   query.Value
+	Vec   []float32
+	IsVec bool
+}
+
+// joinFieldExtract records a post-extraction from a Lookup join object slot.
+type joinFieldExtract struct {
+	OutColIdx    int
+	SourceColIdx int
+	Field        string // empty means whole object
+}
+
+// CompiledSelect pairs a compiled TreeDB/query physical plan with SQL-level
+// output metadata (EXPLAIN mode, column names, join field extraction, star format).
+type CompiledSelect struct {
+	Plan         *query.CompiledPlan
+	Explain      bool
+	Columns      []string
+	JoinExtracts []joinFieldExtract
+	DocColIdx    int // >= 0 if SELECT * projects _doc that may need JSON materialization
+	DocFormat    collections.DocumentFormat
+	Collection   *collections.Collection
+}
+
+// CompileSelect lowers a parsed SelectStmt onto a TreeDB/query CompiledPlan
+// with NullSemanticsSQL.
+func CompileSelect(
+	col *collections.Collection,
+	resolver query.CollectionResolver,
+	stmt *SelectStmt,
+	params []ParamValue,
+	opts query.QueryOptions,
+) (*CompiledSelect, error) {
+	if col == nil {
+		return nil, fmt.Errorf("%w: nil collection", ErrSyntax)
+	}
+	if stmt == nil {
+		return nil, fmt.Errorf("%w: nil select statement", ErrSyntax)
+	}
+
+	opts.NullSemantics = query.NullSemanticsSQL
+	qParams := make([]query.Value, len(params))
+	for i, p := range params {
+		if p.IsVec {
+			qParams[i] = query.NullValue()
+		} else {
+			qParams[i] = p.Val
+		}
+	}
+	opts.Params = qParams
+
+	c := &selectCompiler{
+		col:          col,
+		meta:         col.Meta(),
+		stmt:         stmt,
+		params:       params,
+		primaryTable: stmt.From.Name,
+		primaryAlias: stmt.From.Alias,
+		aggIndex:     make(map[string]string),
+		docColIdx:    -1,
+	}
+	if stmt.Unnest != nil {
+		c.unnestAlias = stmt.Unnest.Alias
+	}
+	if stmt.Join != nil {
+		c.joinTable = stmt.Join.Table
+		c.joinAlias = stmt.Join.Alias
+	}
+
+	plan, err := c.buildPlan()
+	if err != nil {
+		return nil, err
+	}
+
+	cp, err := query.Compile(col, resolver, plan, opts)
+	if err != nil {
+		return nil, err
+	}
+
+	docFmt := c.meta.Options.DocumentFormat
+	if docFmt == collections.DocumentFormatDefault {
+		docFmt = collections.DocumentFormatJSON
+	}
+
+	return &CompiledSelect{
+		Plan:         cp,
+		Explain:      stmt.Explain,
+		Columns:      c.outColumns,
+		JoinExtracts: c.joinExtracts,
+		DocColIdx:    c.docColIdx,
+		DocFormat:    docFmt,
+		Collection:   col,
+	}, nil
+}
+
+type selectCompiler struct {
+	col          *collections.Collection
+	meta         collections.CollectionMeta
+	stmt         *SelectStmt
+	params       []ParamValue
+	primaryTable string
+	primaryAlias string
+	unnestAlias  string
+	joinTable    string
+	joinAlias    string
+
+	textSearch   *query.TextSearchSpec
+	vectorSearch *query.VectorSearchSpec
+	vectorMetric string
+
+	hasAgg   bool
+	aggs     []query.AggSpec
+	aggIndex map[string]string // canonical key -> synthetic agg column name
+
+	joinFieldsNeeded []string
+	joinFieldsSeen   map[string]struct{}
+	joinExtracts     []joinFieldExtract
+	outColumns       []string
+	docColIdx        int
+	aliasToExpr      map[string]*query.Expr
+}
+
+func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
+	plan := query.QueryPlan{
+		CollectionName: c.stmt.From.Name,
+		Distinct:       c.stmt.Distinct,
+	}
+
+	// LIMIT and OFFSET.
+	if c.stmt.Limit != nil {
+		n, err := c.evalIntParam(c.stmt.Limit, "LIMIT")
+		if err != nil {
+			return plan, err
+		}
+		plan.Limit = n
+	}
+	if c.stmt.Offset != nil {
+		n, err := c.evalIntParam(c.stmt.Offset, "OFFSET")
+		if err != nil {
+			return plan, err
+		}
+		plan.Offset = n
+	}
+
+	// UNNEST.
+	if c.stmt.Unnest != nil {
+		plan.Unnest = &query.UnnestSpec{
+			Path:  c.stripPrimaryPrefix(c.stmt.Unnest.Path),
+			Alias: c.stmt.Unnest.Alias,
+		}
+	}
+
+	// JOIN -> Lookup.
+	if c.stmt.Join != nil {
+		j := c.stmt.Join
+		localField, foreignField, err := c.resolveJoinOn(j.LeftField, j.RightField)
+		if err != nil {
+			return plan, err
+		}
+		plan.Lookup = &query.LookupSpec{
+			ForeignCollection: j.Table,
+			LocalField:        localField,
+			ForeignField:      foreignField,
+			As:                j.Alias,
+			JoinKind:          j.Kind,
+		}
+	}
+
+	// Detect whether this is an aggregate query.
+	c.hasAgg = len(c.stmt.GroupBy) > 0 || c.stmt.Having != nil
+	if !c.hasAgg {
+		for _, item := range c.stmt.Select {
+			if !item.Star && containsAggregate(item.Expr) {
+				c.hasAgg = true
+				break
+			}
+		}
+	}
+	if !c.hasAgg {
+		for _, ob := range c.stmt.OrderBy {
+			if containsAggregate(ob.Expr) {
+				c.hasAgg = true
+				break
+			}
+		}
+	}
+
+	// Scan for MATCH / VECTOR_DISTANCE in WHERE, SELECT, ORDER BY.
+	if c.stmt.Where != nil {
+		filt, err := c.lowerWhere(c.stmt.Where)
+		if err != nil {
+			return plan, err
+		}
+		plan.Filter = filt
+	}
+
+	// Compile GROUP BY keys first so SELECT / HAVING / ORDER BY can reference them.
+	var groupKeyNames map[string]string
+	if c.hasAgg {
+		groupKeyNames = make(map[string]string, len(c.stmt.GroupBy))
+		gb := &query.GroupBySpec{}
+		for i, ge := range c.stmt.GroupBy {
+			qe, err := c.lowerExpr(ge, false)
+			if err != nil {
+				return plan, err
+			}
+			keyName := defaultExprName(ge, fmt.Sprintf("g%d", i))
+			if id, ok := ge.(*IdentExpr); ok {
+				keyName = c.stripPrimaryPrefix(id.Path())
+			}
+			gb.Keys = append(gb.Keys, query.NamedExpr{
+				Name: keyName,
+				Expr: qe,
+			})
+			groupKeyNames[exprCanonicalKey(ge)] = keyName
+			if id, ok := ge.(*IdentExpr); ok {
+				groupKeyNames[c.stripPrimaryPrefix(id.Path())] = keyName
+			}
+		}
+		plan.GroupBy = gb
+	}
+
+	// Compile SELECT list into PostProject.
+	c.aliasToExpr = make(map[string]*query.Expr, len(c.stmt.Select))
+	var postProject []query.NamedExpr
+	joinObjColIdx := -1
+
+	ensureJoinObjCol := func() int {
+		if joinObjColIdx >= 0 {
+			return joinObjColIdx
+		}
+		joinObjColIdx = len(postProject)
+		postProject = append(postProject, query.NamedExpr{
+			Name: "__join_obj_" + c.joinAlias,
+			Expr: query.Field(c.joinAlias),
+		})
+		return joinObjColIdx
+	}
+
+	for i, item := range c.stmt.Select {
+		if item.Star {
+			idIdx := len(postProject)
+			_ = idIdx
+			postProject = append(postProject,
+				query.NamedExpr{Name: "_id", Expr: query.Field("_id")},
+				query.NamedExpr{Name: "_doc", Expr: query.Field("_doc")},
+			)
+			c.docColIdx = len(c.outColumns) + 1
+			c.outColumns = append(c.outColumns, "_id", "_doc")
+			continue
+		}
+
+		colName := item.Alias
+		if colName == "" {
+			colName = defaultExprName(item.Expr, fmt.Sprintf("col%d", i))
+		}
+
+		// Check if this SELECT item is a direct reference to a joined foreign field (e.g. u.name).
+		if c.joinAlias != "" && !c.hasAgg {
+			if fField, ok := c.matchJoinField(item.Expr); ok {
+				c.recordJoinField(fField)
+				srcIdx := ensureJoinObjCol()
+				outIdx := len(c.outColumns)
+				c.outColumns = append(c.outColumns, colName)
+				c.joinExtracts = append(c.joinExtracts, joinFieldExtract{
+					OutColIdx:    outIdx,
+					SourceColIdx: srcIdx,
+					Field:        fField,
+				})
+				continue
+			}
+		}
+
+		qe, err := c.lowerExprWithGroup(item.Expr, c.hasAgg, groupKeyNames)
+		if err != nil {
+			return plan, err
+		}
+		outIdx := len(c.outColumns)
+		srcIdx := len(postProject)
+		postProject = append(postProject, query.NamedExpr{
+			Name: colName,
+			Expr: qe,
+		})
+		c.outColumns = append(c.outColumns, colName)
+		if outIdx != srcIdx {
+			// Record pass-through mapping when join extracts shifted indices.
+			c.joinExtracts = append(c.joinExtracts, joinFieldExtract{
+				OutColIdx:    outIdx,
+				SourceColIdx: srcIdx,
+				Field:        "",
+			})
+		}
+		if item.Alias != "" {
+			c.aliasToExpr[item.Alias] = qe
+		}
+	}
+
+	// If any joinExtracts were added, ensure all non-join columns also have an
+	// entry in joinExtracts? Actually, cleaner: if len(c.joinExtracts) > 0,
+	// we rebuild a dense mapping of length len(c.outColumns) in rows.go.
+	// Let's track dense projection entries directly when joinExtracts is non-empty!
+	if len(c.joinExtracts) > 0 {
+		dense := make([]joinFieldExtract, len(c.outColumns))
+		assigned := make([]bool, len(c.outColumns))
+		for _, je := range c.joinExtracts {
+			dense[je.OutColIdx] = je
+			assigned[je.OutColIdx] = true
+		}
+		for i := range dense {
+			if !assigned[i] {
+				dense[i] = joinFieldExtract{OutColIdx: i, SourceColIdx: i}
+			}
+		}
+		c.joinExtracts = dense
+	}
+
+	if plan.Lookup != nil && len(c.joinFieldsNeeded) > 0 {
+		plan.Lookup.ForeignFields = c.joinFieldsNeeded
+	}
+
+	// HAVING.
+	if c.stmt.Having != nil {
+		he, err := c.lowerExprWithGroup(c.stmt.Having, true, groupKeyNames)
+		if err != nil {
+			return plan, err
+		}
+		plan.Having = he
+	}
+
+	// ORDER BY.
+	for _, ob := range c.stmt.OrderBy {
+		var qe *query.Expr
+		if id, ok := ob.Expr.(*IdentExpr); ok && len(id.Parts) == 1 {
+			if aliased, found := c.aliasToExpr[id.Parts[0]]; found {
+				qe = aliased
+			}
+		}
+		if qe == nil {
+			var err error
+			qe, err = c.lowerExprWithGroup(ob.Expr, c.hasAgg, groupKeyNames)
+			if err != nil {
+				return plan, err
+			}
+		}
+		nullsLast := ob.NullsLast
+		if !ob.HasNullsOrder {
+			// Standard SQL default: ASC puts NULLS LAST, DESC puts NULLS FIRST.
+			nullsLast = !ob.Desc
+		}
+		spec := query.OrderBySpec{
+			Expr:      qe,
+			Desc:      ob.Desc,
+			NullsLast: nullsLast,
+		}
+		// If simple field ref, also populate Field for planner fast-path recognition
+		// (e.g. Late-Materialized Top-N).
+		if qe != nil && qe.Kind == query.ExprFieldRef {
+			spec.Field = qe.Path
+		}
+		plan.OrderBy = append(plan.OrderBy, spec)
+	}
+
+	// Finalize GroupBy aggregates.
+	if plan.GroupBy != nil {
+		plan.GroupBy.Aggs = c.aggs
+	}
+	plan.PostProject = postProject
+
+	// Attach TextSearch / VectorSearch / HybridSearch.
+	if c.textSearch != nil && c.vectorSearch != nil {
+		topK := plan.Offset + plan.Limit
+		if topK <= 0 {
+			topK = 10
+		}
+		c.textSearch.TopK = topK
+		c.vectorSearch.TopK = topK
+		plan.HybridSearch = &query.HybridSearchSpec{
+			Text:   c.textSearch,
+			Vector: c.vectorSearch,
+			TopK:   topK,
+		}
+	} else if c.vectorSearch != nil {
+		topK := plan.Offset + plan.Limit
+		if topK <= 0 {
+			topK = 10
+		}
+		c.vectorSearch.TopK = topK
+		plan.VectorSearch = c.vectorSearch
+	} else if c.textSearch != nil {
+		topK := plan.Offset + plan.Limit
+		if topK <= 0 {
+			topK = 10
+		}
+		c.textSearch.TopK = topK
+		plan.TextSearch = c.textSearch
+	}
+
+	return plan, nil
+}
+
+func (c *selectCompiler) stripPrimaryPrefix(path string) string {
+	if c.primaryAlias != "" {
+		if strings.HasPrefix(path, c.primaryAlias+".") {
+			return path[len(c.primaryAlias)+1:]
+		}
+	}
+	if c.primaryTable != "" {
+		if strings.HasPrefix(path, c.primaryTable+".") {
+			return path[len(c.primaryTable)+1:]
+		}
+	}
+	return path
+}
+
+func (c *selectCompiler) matchJoinField(e Expr) (string, bool) {
+	id, ok := e.(*IdentExpr)
+	if !ok || len(id.Parts) < 2 {
+		return "", false
+	}
+	if id.Parts[0] == c.joinAlias || id.Parts[0] == c.joinTable {
+		return strings.Join(id.Parts[1:], "."), true
+	}
+	return "", false
+}
+
+func (c *selectCompiler) recordJoinField(field string) {
+	if c.joinFieldsSeen == nil {
+		c.joinFieldsSeen = make(map[string]struct{})
+	}
+	if _, ok := c.joinFieldsSeen[field]; !ok {
+		c.joinFieldsSeen[field] = struct{}{}
+		c.joinFieldsNeeded = append(c.joinFieldsNeeded, field)
+	}
+}
+
+func (c *selectCompiler) resolveJoinOn(left, right string) (localField, foreignField string, err error) {
+	isForeign := func(path string) (string, bool) {
+		if c.joinAlias != "" && strings.HasPrefix(path, c.joinAlias+".") {
+			return path[len(c.joinAlias)+1:], true
+		}
+		if c.joinTable != "" && strings.HasPrefix(path, c.joinTable+".") {
+			return path[len(c.joinTable)+1:], true
+		}
+		return "", false
+	}
+	if ff, ok := isForeign(right); ok {
+		return c.stripPrimaryPrefix(left), ff, nil
+	}
+	if ff, ok := isForeign(left); ok {
+		return c.stripPrimaryPrefix(right), ff, nil
+	}
+	return "", "", fmt.Errorf("%w: JOIN ON must reference joined table %q (got %s = %s)", ErrSyntax, c.joinAlias, left, right)
+}
+
+func (c *selectCompiler) lowerWhere(e Expr) (*query.Expr, error) {
+	if e == nil {
+		return nil, nil
+	}
+	// Check for MATCH(field_or_index, query) predicate.
+	if fn, ok := e.(*FuncExpr); ok && fn.Name == "MATCH" {
+		if err := c.registerTextSearch(fn); err != nil {
+			return nil, err
+		}
+		return nil, nil
+	}
+	// Flatten AND conjunctions containing MATCH(...).
+	if bin, ok := e.(*BinaryExpr); ok && bin.Op == query.OpAnd {
+		l, err := c.lowerWhere(bin.Left)
+		if err != nil {
+			return nil, err
+		}
+		r, err := c.lowerWhere(bin.Right)
+		if err != nil {
+			return nil, err
+		}
+		if l == nil {
+			return r, nil
+		}
+		if r == nil {
+			return l, nil
+		}
+		return query.And(l, r), nil
+	}
+	return c.lowerExpr(e, false)
+}
+
+func (c *selectCompiler) registerTextSearch(fn *FuncExpr) error {
+	if len(fn.Args) != 2 {
+		return fmt.Errorf("%w: MATCH requires 2 arguments: MATCH(field_or_index, query)", ErrSyntax)
+	}
+	target, err := c.extractIdentOrString(fn.Args[0])
+	if err != nil {
+		return fmt.Errorf("%w: MATCH first argument must be an index or field name: %v", ErrSyntax, err)
+	}
+	qVal, err := c.evalStaticValue(fn.Args[1])
+	if err != nil {
+		return fmt.Errorf("%w: MATCH query must be a string literal or parameter: %v", ErrSyntax, err)
+	}
+	if qVal.Kind != query.KindString {
+		return fmt.Errorf("%w: MATCH query must be a string", ErrSyntax)
+	}
+	idxName, err := c.resolveTextIndex(target)
+	if err != nil {
+		return err
+	}
+	c.textSearch = &query.TextSearchSpec{
+		IndexName: idxName,
+		Query:     qVal.AsString(),
+	}
+	return nil
+}
+
+func (c *selectCompiler) registerVectorSearch(fn *FuncExpr) (*query.Expr, error) {
+	if len(fn.Args) < 2 || len(fn.Args) > 3 {
+		return nil, fmt.Errorf("%w: VECTOR_DISTANCE requires 2 or 3 arguments", ErrSyntax)
+	}
+	target, err := c.extractIdentOrString(fn.Args[0])
+	if err != nil {
+		return nil, fmt.Errorf("%w: VECTOR_DISTANCE first argument must be an index or field name: %v", ErrSyntax, err)
+	}
+	vec, err := c.evalVectorArg(fn.Args[1])
+	if err != nil {
+		return nil, err
+	}
+	metric := "cosine"
+	if len(fn.Args) == 3 {
+		mv, err := c.evalStaticValue(fn.Args[2])
+		if err != nil || mv.Kind != query.KindString {
+			return nil, fmt.Errorf("%w: VECTOR_DISTANCE metric must be a string ('cosine', 'l2', or 'ip')", ErrSyntax)
+		}
+		metric = strings.ToLower(strings.TrimSpace(mv.AsString()))
+		switch metric {
+		case "cosine", "l2", "ip":
+		default:
+			return nil, fmt.Errorf("%w: unsupported VECTOR_DISTANCE metric %q", ErrUnsupportedSQL, metric)
+		}
+	}
+	idxName, err := c.resolveVectorIndex(target)
+	if err != nil {
+		return nil, err
+	}
+	if c.vectorSearch == nil {
+		c.vectorSearch = &query.VectorSearchSpec{
+			IndexName: idxName,
+			Query:     vec,
+		}
+		c.vectorMetric = metric
+	}
+	// TreeDB vector search scores are cosine similarity (higher = closer).
+	// Distance = 1.0 - _score so ORDER BY VECTOR_DISTANCE(...) ASC returns closest first.
+	if metric == "ip" {
+		return query.Neg(query.Field("_score")), nil
+	}
+	return query.Bin(query.OpSub, query.Lit(query.Float64Value(1.0)), query.Field("_score")), nil
+}
+
+func (c *selectCompiler) resolveTextIndex(target string) (string, error) {
+	target = c.stripPrimaryPrefix(target)
+	for _, idx := range c.meta.TextIndexes {
+		if idx.Name == target {
+			return idx.Name, nil
+		}
+	}
+	for _, idx := range c.meta.TextIndexes {
+		for _, f := range idx.Fields {
+			if f.Field == target {
+				return idx.Name, nil
+			}
+		}
+	}
+	if len(c.meta.TextIndexes) == 1 && target == "" {
+		return c.meta.TextIndexes[0].Name, nil
+	}
+	return "", fmt.Errorf("%w: no text index matching %q on collection %q", ErrUnsupportedSQL, target, c.meta.Name)
+}
+
+func (c *selectCompiler) resolveVectorIndex(target string) (string, error) {
+	target = c.stripPrimaryPrefix(target)
+	for _, idx := range c.meta.VectorIndexes {
+		if idx.Name == target {
+			return idx.Name, nil
+		}
+	}
+	for _, idx := range c.meta.VectorIndexes {
+		if idx.Field == target {
+			return idx.Name, nil
+		}
+	}
+	if len(c.meta.VectorIndexes) == 1 && target == "" {
+		return c.meta.VectorIndexes[0].Name, nil
+	}
+	return "", fmt.Errorf("%w: no vector index matching %q on collection %q", ErrUnsupportedSQL, target, c.meta.Name)
+}
+
+func (c *selectCompiler) lowerExpr(e Expr, inPostGroup bool) (*query.Expr, error) {
+	return c.lowerExprWithGroup(e, inPostGroup, nil)
+}
+
+func (c *selectCompiler) lowerExprWithGroup(e Expr, inPostGroup bool, groupKeyNames map[string]string) (*query.Expr, error) {
+	if e == nil {
+		return nil, nil
+	}
+
+	// If inPostGroup, check if the expression matches a GROUP BY key.
+	if inPostGroup && groupKeyNames != nil {
+		if keyName, ok := groupKeyNames[exprCanonicalKey(e)]; ok {
+			return query.Field(keyName), nil
+		}
+		if id, ok := e.(*IdentExpr); ok {
+			if keyName, ok := groupKeyNames[c.stripPrimaryPrefix(id.Path())]; ok {
+				return query.Field(keyName), nil
+			}
+		}
+	}
+
+	switch n := e.(type) {
+	case *LiteralExpr:
+		return query.Lit(n.Val), nil
+
+	case *ParamExpr:
+		if n.Index < 0 || n.Index >= len(c.params) {
+			return nil, fmt.Errorf("%w: parameter index %d out of range (have %d)", ErrSyntax, n.Index+1, len(c.params))
+		}
+		return query.Param(n.Index), nil
+
+	case *IdentExpr:
+		path := c.stripPrimaryPrefix(n.Path())
+		return query.Field(path), nil
+
+	case *JSONPathExpr:
+		// Lower doc->'user'->>'country' or field->'a'->>'b' directly onto dotted Field path
+		// when target is _doc, doc, table alias, or an identifier path.
+		if id, ok := n.Target.(*IdentExpr); ok {
+			base := id.Path()
+			if base == "_doc" || base == "doc" || base == c.primaryAlias || base == c.primaryTable {
+				return query.Field(strings.Join(n.Path, ".")), nil
+			}
+			base = c.stripPrimaryPrefix(base)
+			full := append([]string{base}, n.Path...)
+			return query.Field(strings.Join(full, ".")), nil
+		}
+		targetExpr, err := c.lowerExprWithGroup(n.Target, inPostGroup, groupKeyNames)
+		if err != nil {
+			return nil, err
+		}
+		return query.Call("JSON_EXTRACT", targetExpr, query.Lit(query.StringValue("$."+strings.Join(n.Path, ".")))), nil
+
+	case *BinaryExpr:
+		l, err := c.lowerExprWithGroup(n.Left, inPostGroup, groupKeyNames)
+		if err != nil {
+			return nil, err
+		}
+		r, err := c.lowerExprWithGroup(n.Right, inPostGroup, groupKeyNames)
+		if err != nil {
+			return nil, err
+		}
+		return query.Bin(n.Op, l, r), nil
+
+	case *UnaryExpr:
+		ch, err := c.lowerExprWithGroup(n.Child, inPostGroup, groupKeyNames)
+		if err != nil {
+			return nil, err
+		}
+		return &query.Expr{Kind: query.ExprUnary, UnOp: n.Op, Child: ch}, nil
+
+	case *BetweenExpr:
+		ch, err := c.lowerExprWithGroup(n.Child, inPostGroup, groupKeyNames)
+		if err != nil {
+			return nil, err
+		}
+		lo, err := c.lowerExprWithGroup(n.Low, inPostGroup, groupKeyNames)
+		if err != nil {
+			return nil, err
+		}
+		hi, err := c.lowerExprWithGroup(n.High, inPostGroup, groupKeyNames)
+		if err != nil {
+			return nil, err
+		}
+		expr := query.And(query.Gte(ch, lo), query.Lte(ch, hi))
+		if n.Negated {
+			return query.Not(expr), nil
+		}
+		return expr, nil
+
+	case *InExpr:
+		ch, err := c.lowerExprWithGroup(n.Child, inPostGroup, groupKeyNames)
+		if err != nil {
+			return nil, err
+		}
+		vals := make([]query.Value, len(n.List))
+		for i, item := range n.List {
+			v, err := c.evalStaticValue(item)
+			if err != nil {
+				return nil, fmt.Errorf("%w: IN list elements must be literals or parameters: %v", ErrUnsupportedSQL, err)
+			}
+			vals[i] = v
+		}
+		if n.Negated {
+			return query.NotIn(ch, vals...), nil
+		}
+		return query.In(ch, vals...), nil
+
+	case *LikeExpr:
+		ch, err := c.lowerExprWithGroup(n.Child, inPostGroup, groupKeyNames)
+		if err != nil {
+			return nil, err
+		}
+		pv, err := c.evalStaticValue(n.Pattern)
+		if err != nil || pv.Kind != query.KindString {
+			return nil, fmt.Errorf("%w: LIKE/ILIKE pattern must be a string literal or parameter", ErrUnsupportedSQL)
+		}
+		qe := &query.Expr{
+			Kind:            query.ExprLike,
+			Child:           ch,
+			Pattern:         pv.AsString(),
+			CaseInsensitive: n.CaseInsensitive,
+			Negated:         n.Negated,
+		}
+		return qe, nil
+
+	case *CastExpr:
+		inner, err := c.lowerExprWithGroup(n.Expr, inPostGroup, groupKeyNames)
+		if err != nil {
+			return nil, err
+		}
+		return query.Call("CAST", inner, query.Lit(query.StringValue(n.TargetType))), nil
+
+	case *CaseExpr:
+		var args []*query.Expr
+		var opExpr *query.Expr
+		if n.Operand != nil {
+			var err error
+			opExpr, err = c.lowerExprWithGroup(n.Operand, inPostGroup, groupKeyNames)
+			if err != nil {
+				return nil, err
+			}
+		}
+		for _, w := range n.Whens {
+			cond, err := c.lowerExprWithGroup(w.Cond, inPostGroup, groupKeyNames)
+			if err != nil {
+				return nil, err
+			}
+			if opExpr != nil {
+				cond = query.Eq(opExpr, cond)
+			}
+			res, err := c.lowerExprWithGroup(w.Result, inPostGroup, groupKeyNames)
+			if err != nil {
+				return nil, err
+			}
+			args = append(args, cond, res)
+		}
+		if n.Else != nil {
+			el, err := c.lowerExprWithGroup(n.Else, inPostGroup, groupKeyNames)
+			if err != nil {
+				return nil, err
+			}
+			args = append(args, el)
+		}
+		return query.Call("CASE", args...), nil
+
+	case *FuncExpr:
+		return c.lowerFunc(n, inPostGroup, groupKeyNames)
+
+	default:
+		return nil, fmt.Errorf("%w: unsupported expression %T", ErrUnsupportedSQL, e)
+	}
+}
+
+func (c *selectCompiler) lowerFunc(fn *FuncExpr, inPostGroup bool, groupKeyNames map[string]string) (*query.Expr, error) {
+	switch fn.Name {
+	case "BM25_SCORE":
+		if len(fn.Args) != 0 {
+			return nil, fmt.Errorf("%w: BM25_SCORE() takes no arguments", ErrSyntax)
+		}
+		return query.Field("_score"), nil
+
+	case "VECTOR_DISTANCE":
+		return c.registerVectorSearch(fn)
+
+	case "MATCH":
+		return nil, fmt.Errorf("%w: MATCH(...) must appear in WHERE", ErrUnsupportedSQL)
+
+	case "JSON_EXTRACT":
+		if len(fn.Args) != 2 {
+			return nil, fmt.Errorf("%w: JSON_EXTRACT requires 2 arguments", ErrSyntax)
+		}
+		pv, err := c.evalStaticValue(fn.Args[1])
+		if err == nil && pv.Kind == query.KindString {
+			path := strings.TrimPrefix(pv.AsString(), "$.")
+			path = strings.TrimPrefix(path, "$")
+			if id, ok := fn.Args[0].(*IdentExpr); ok && path != "" {
+				base := id.Path()
+				if base == "_doc" || base == "doc" || base == c.primaryAlias || base == c.primaryTable {
+					return query.Field(path), nil
+				}
+			}
+		}
+		a0, err := c.lowerExprWithGroup(fn.Args[0], inPostGroup, groupKeyNames)
+		if err != nil {
+			return nil, err
+		}
+		a1, err := c.lowerExprWithGroup(fn.Args[1], inPostGroup, groupKeyNames)
+		if err != nil {
+			return nil, err
+		}
+		return query.Call("JSON_EXTRACT", a0, a1), nil
+
+	case "COUNT", "SUM", "AVG", "MIN", "MAX":
+		if !inPostGroup {
+			return nil, fmt.Errorf("%w: aggregate %s() not permitted in this clause", ErrSyntax, fn.Name)
+		}
+		return c.registerAggregate(fn)
+
+	default:
+		args := make([]*query.Expr, len(fn.Args))
+		for i, a := range fn.Args {
+			qa, err := c.lowerExprWithGroup(a, inPostGroup, groupKeyNames)
+			if err != nil {
+				return nil, err
+			}
+			args[i] = qa
+		}
+		return query.Call(fn.Name, args...), nil
+	}
+}
+
+func (c *selectCompiler) registerAggregate(fn *FuncExpr) (*query.Expr, error) {
+	canon := exprCanonicalKey(fn)
+	if existing, ok := c.aggIndex[canon]; ok {
+		return query.Field(existing), nil
+	}
+
+	var op query.AggOp
+	var argExpr *query.Expr
+	var err error
+	switch fn.Name {
+	case "COUNT":
+		if fn.Star {
+			op = query.AggCountStar
+		} else {
+			if len(fn.Args) != 1 {
+				return nil, fmt.Errorf("%w: COUNT requires 1 argument", ErrSyntax)
+			}
+			argExpr, err = c.lowerExpr(fn.Args[0], false)
+			if err != nil {
+				return nil, err
+			}
+			if fn.Distinct {
+				op = query.AggCountDistinct
+			} else {
+				op = query.AggCount
+			}
+		}
+	case "SUM":
+		if len(fn.Args) != 1 {
+			return nil, fmt.Errorf("%w: SUM requires 1 argument", ErrSyntax)
+		}
+		op = query.AggSum
+		argExpr, err = c.lowerExpr(fn.Args[0], false)
+	case "AVG":
+		if len(fn.Args) != 1 {
+			return nil, fmt.Errorf("%w: AVG requires 1 argument", ErrSyntax)
+		}
+		op = query.AggAvg
+		argExpr, err = c.lowerExpr(fn.Args[0], false)
+	case "MIN":
+		if len(fn.Args) != 1 {
+			return nil, fmt.Errorf("%w: MIN requires 1 argument", ErrSyntax)
+		}
+		op = query.AggMin
+		argExpr, err = c.lowerExpr(fn.Args[0], false)
+	case "MAX":
+		if len(fn.Args) != 1 {
+			return nil, fmt.Errorf("%w: MAX requires 1 argument", ErrSyntax)
+		}
+		op = query.AggMax
+		argExpr, err = c.lowerExpr(fn.Args[0], false)
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	aggName := fmt.Sprintf("__agg_%d", len(c.aggs))
+	c.aggs = append(c.aggs, query.AggSpec{
+		Name: aggName,
+		Op:   op,
+		Expr: argExpr,
+	})
+	c.aggIndex[canon] = aggName
+	return query.Field(aggName), nil
+}
+
+func (c *selectCompiler) evalStaticValue(e Expr) (query.Value, error) {
+	switch n := e.(type) {
+	case *LiteralExpr:
+		return n.Val, nil
+	case *ParamExpr:
+		if n.Index < 0 || n.Index >= len(c.params) {
+			return query.Value{}, fmt.Errorf("%w: parameter index %d out of range", ErrSyntax, n.Index+1)
+		}
+		return c.params[n.Index].Val, nil
+	default:
+		return query.Value{}, fmt.Errorf("%w: expected literal or parameter", ErrSyntax)
+	}
+}
+
+func (c *selectCompiler) evalIntParam(e Expr, clause string) (int, error) {
+	v, err := c.evalStaticValue(e)
+	if err != nil {
+		return 0, fmt.Errorf("%w: %s requires integer literal or parameter", ErrSyntax, clause)
+	}
+	if v.Kind != query.KindInt64 || v.I64 < 0 {
+		return 0, fmt.Errorf("%w: %s must be a non-negative integer", ErrSyntax, clause)
+	}
+	return int(v.I64), nil
+}
+
+func (c *selectCompiler) evalVectorArg(e Expr) ([]float32, error) {
+	if p, ok := e.(*ParamExpr); ok {
+		if p.Index < 0 || p.Index >= len(c.params) {
+			return nil, fmt.Errorf("%w: vector parameter index %d out of range", ErrSyntax, p.Index+1)
+		}
+		pv := c.params[p.Index]
+		if pv.IsVec {
+			return pv.Vec, nil
+		}
+		if pv.Val.Kind == query.KindString {
+			return parseFloat32VectorJSON(pv.Val.AsString())
+		}
+		if pv.Val.Kind == query.KindBytes {
+			return parseFloat32VectorJSON(string(pv.Val.Bytes))
+		}
+		return nil, fmt.Errorf("%w: VECTOR_DISTANCE parameter must be []float32 or JSON float array", ErrSyntax)
+	}
+	if lit, ok := e.(*LiteralExpr); ok && lit.Val.Kind == query.KindString {
+		return parseFloat32VectorJSON(lit.Val.AsString())
+	}
+	return nil, fmt.Errorf("%w: VECTOR_DISTANCE query vector must be a []float32 parameter or JSON array string", ErrSyntax)
+}
+
+func parseFloat32VectorJSON(s string) ([]float32, error) {
+	var vec []float32
+	if err := json.Unmarshal([]byte(s), &vec); err != nil {
+		return nil, fmt.Errorf("%w: invalid vector JSON: %v", ErrSyntax, err)
+	}
+	if len(vec) == 0 {
+		return nil, fmt.Errorf("%w: query vector must be non-empty", ErrSyntax)
+	}
+	return vec, nil
+}
+
+func (c *selectCompiler) extractIdentOrString(e Expr) (string, error) {
+	switch n := e.(type) {
+	case *IdentExpr:
+		return n.Path(), nil
+	case *LiteralExpr:
+		if n.Val.Kind == query.KindString {
+			return n.Val.AsString(), nil
+		}
+	}
+	return "", fmt.Errorf("expected identifier or string literal")
+}
+
+func containsAggregate(e Expr) bool {
+	if e == nil {
+		return false
+	}
+	switch n := e.(type) {
+	case *FuncExpr:
+		switch n.Name {
+		case "COUNT", "SUM", "AVG", "MIN", "MAX":
+			return true
+		}
+		for _, a := range n.Args {
+			if containsAggregate(a) {
+				return true
+			}
+		}
+	case *BinaryExpr:
+		return containsAggregate(n.Left) || containsAggregate(n.Right)
+	case *UnaryExpr:
+		return containsAggregate(n.Child)
+	case *BetweenExpr:
+		return containsAggregate(n.Child) || containsAggregate(n.Low) || containsAggregate(n.High)
+	case *InExpr:
+		return containsAggregate(n.Child)
+	case *LikeExpr:
+		return containsAggregate(n.Child)
+	case *CastExpr:
+		return containsAggregate(n.Expr)
+	case *CaseExpr:
+		if containsAggregate(n.Operand) || containsAggregate(n.Else) {
+			return true
+		}
+		for _, w := range n.Whens {
+			if containsAggregate(w.Cond) || containsAggregate(w.Result) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func defaultExprName(e Expr, fallback string) string {
+	switch n := e.(type) {
+	case *IdentExpr:
+		return n.Path()
+	case *JSONPathExpr:
+		return strings.Join(n.Path, ".")
+	case *FuncExpr:
+		if n.Star {
+			return strings.ToLower(n.Name) + "(*)"
+		}
+		return strings.ToLower(n.Name)
+	default:
+		return fallback
+	}
+}
+
+func exprCanonicalKey(e Expr) string {
+	switch n := e.(type) {
+	case *IdentExpr:
+		return "id:" + n.Path()
+	case *LiteralExpr:
+		return fmt.Sprintf("lit:%d:%v:%d:%g:%s", n.Val.Kind, n.Val.Bool, n.Val.I64, n.Val.F64, string(n.Val.Bytes))
+	case *ParamExpr:
+		return fmt.Sprintf("param:%d", n.Index)
+	case *JSONPathExpr:
+		return "jp:" + exprCanonicalKey(n.Target) + ":" + strings.Join(n.Path, ".")
+	case *BinaryExpr:
+		return fmt.Sprintf("bin:%d(%s,%s)", n.Op, exprCanonicalKey(n.Left), exprCanonicalKey(n.Right))
+	case *UnaryExpr:
+		return fmt.Sprintf("un:%d(%s)", n.Op, exprCanonicalKey(n.Child))
+	case *FuncExpr:
+		var b strings.Builder
+		b.WriteString("fn:")
+		b.WriteString(n.Name)
+		if n.Distinct {
+			b.WriteString(":D")
+		}
+		if n.Star {
+			b.WriteString(":*")
+		}
+		b.WriteByte('(')
+		for i, a := range n.Args {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteString(exprCanonicalKey(a))
+		}
+		b.WriteByte(')')
+		return b.String()
+	case *CastExpr:
+		return "cast:" + n.TargetType + "(" + exprCanonicalKey(n.Expr) + ")"
+	default:
+		return fmt.Sprintf("%T", e)
+	}
+}

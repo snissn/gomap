@@ -1,0 +1,531 @@
+package sql
+
+import (
+	"context"
+	stdsql "database/sql"
+	"database/sql/driver"
+	"fmt"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+
+	treedb "github.com/snissn/gomap/TreeDB"
+	"github.com/snissn/gomap/TreeDB/collections"
+	"github.com/snissn/gomap/TreeDB/query"
+)
+
+func init() {
+	stdsql.Register("treedb", &treedbDriver{})
+}
+
+// Option configures a TreeDB SQL Connector or *sql.DB.
+type Option func(*connectorConfig)
+
+type connectorConfig struct {
+	queryOpts     query.QueryOptions
+	dmlChunkSize  int
+	defaultFormat collections.DocumentFormat
+	parseCache    *ParseCache
+}
+
+// WithMaxMemoryBytes sets the per-query memory budget (defaults to 64 MiB).
+func WithMaxMemoryBytes(n int64) Option {
+	return func(c *connectorConfig) { c.queryOpts.MaxMemoryBytes = n }
+}
+
+// WithMaxScanDocs sets the maximum number of documents scanned per query.
+func WithMaxScanDocs(n int64) Option {
+	return func(c *connectorConfig) { c.queryOpts.MaxScanDocs = n }
+}
+
+// WithMaxResultBytes sets the maximum materialized result size per query.
+func WithMaxResultBytes(n int64) Option {
+	return func(c *connectorConfig) { c.queryOpts.MaxResultBytes = n }
+}
+
+// WithWorkers sets the worker concurrency for parallel projected scans.
+func WithWorkers(n int) Option {
+	return func(c *connectorConfig) { c.queryOpts.Workers = n }
+}
+
+// WithDMLChunkSize sets the batch chunk size for query-wide UPDATE/DELETE.
+func WithDMLChunkSize(n int) Option {
+	return func(c *connectorConfig) { c.dmlChunkSize = n }
+}
+
+// WithDefaultFormat sets the default DocumentFormat used when auto-creating
+// a collection on INSERT via DSN or configured Connector.
+func WithDefaultFormat(f collections.DocumentFormat) Option {
+	return func(c *connectorConfig) { c.defaultFormat = f }
+}
+
+// WithParseCache overrides the default 256-entry LRU parsed-AST cache.
+func WithParseCache(cache *ParseCache) Option {
+	return func(c *connectorConfig) { c.parseCache = cache }
+}
+
+// Connector implements database/sql/driver.Connector and io.Closer.
+type Connector struct {
+	mgr       *collections.CollectionManager
+	owned     bool
+	cleanup   func() error
+	cfg       connectorConfig
+	closeOnce sync.Once
+	closeErr  error
+
+	statsMu     sync.Mutex
+	updateStats UpdateStats
+}
+
+// NewConnector creates a driver.Connector backed by a caller-owned
+// CollectionManager. Calling Close on the Connector or *sql.DB will NOT close mgr.
+func NewConnector(mgr *collections.CollectionManager, opts ...Option) *Connector {
+	cfg := connectorConfig{
+		dmlChunkSize: defaultDMLChunkSize,
+		parseCache:   defaultParseCache,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	if cfg.parseCache == nil {
+		cfg.parseCache = defaultParseCache
+	}
+	return &Connector{
+		mgr:   mgr,
+		owned: false,
+		cfg:   cfg,
+	}
+}
+
+// OpenDB opens a *database/sql.DB backed by a caller-owned CollectionManager.
+// Calling db.Close() will NOT close mgr.
+func OpenDB(mgr *collections.CollectionManager, opts ...Option) *stdsql.DB {
+	return stdsql.OpenDB(NewConnector(mgr, opts...))
+}
+
+// Connect implements driver.Connector.
+func (c *Connector) Connect(ctx context.Context) (driver.Conn, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return &sqlConn{connector: c}, nil
+}
+
+// Driver implements driver.Connector.
+func (c *Connector) Driver() driver.Driver {
+	return &treedbDriver{}
+}
+
+// Close closes the underlying CollectionManager and TreeDB database if and only
+// if this Connector owns them (opened via sql.Open("treedb", dsn)).
+// Borrowed CollectionManagers created via NewConnector/OpenDB are never closed.
+func (c *Connector) Close() error {
+	if !c.owned {
+		return nil
+	}
+	c.closeOnce.Do(func() {
+		var firstErr error
+		if c.mgr != nil {
+			if err := c.mgr.Close(); err != nil {
+				firstErr = err
+			}
+		}
+		if c.cleanup != nil {
+			if err := c.cleanup(); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+		c.closeErr = firstErr
+	})
+	return c.closeErr
+}
+
+// UpdateStats returns a snapshot of accumulated DML UPDATE execution counters
+// (including TemplateV1PatchStats.FastPathSpliced).
+func (c *Connector) UpdateStats() UpdateStats {
+	c.statsMu.Lock()
+	s := c.updateStats
+	c.statsMu.Unlock()
+	return s
+}
+
+// ResetUpdateStats clears accumulated DML UPDATE counters.
+func (c *Connector) ResetUpdateStats() {
+	c.statsMu.Lock()
+	c.updateStats = UpdateStats{}
+	c.statsMu.Unlock()
+}
+
+func (c *Connector) recordUpdateStats(s UpdateStats) {
+	c.statsMu.Lock()
+	c.updateStats.add(s)
+	c.statsMu.Unlock()
+}
+
+// --- database/sql/driver.Driver & DriverContext ---
+
+type treedbDriver struct{}
+
+func (d *treedbDriver) Open(dsn string) (driver.Conn, error) {
+	conn, err := d.OpenConnector(dsn)
+	if err != nil {
+		return nil, err
+	}
+	c := conn.(*Connector)
+	return &sqlConn{connector: c, closeConnectorOnConnClose: true}, nil
+}
+
+// OpenConnector implements driver.DriverContext so database/sql calls
+// Connector.Close() when sql.DB.Close() is invoked.
+func (d *treedbDriver) OpenConnector(dsn string) (driver.Connector, error) {
+	dir, format, durability, err := parseDSN(dsn)
+	if err != nil {
+		return nil, err
+	}
+	opts := treedb.OptionsFor(treedb.ProfileDurable, dir)
+	if durability == "wal_off_relaxed" {
+		opts = treedb.OptionsFor(treedb.ProfileFast, dir)
+	}
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+
+	backend, cleanup, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		return nil, err
+	}
+	mgr := collections.NewCollectionManager(backend)
+	return &Connector{
+		mgr:     mgr,
+		owned:   true,
+		cleanup: cleanup,
+		cfg: connectorConfig{
+			dmlChunkSize:  defaultDMLChunkSize,
+			defaultFormat: format,
+			parseCache:    defaultParseCache,
+		},
+	}, nil
+}
+
+func parseDSN(dsn string) (dir string, format collections.DocumentFormat, durability string, err error) {
+	dsn = strings.TrimSpace(dsn)
+	if dsn == "" {
+		return "", "", "", fmt.Errorf("treedb/sql: empty DSN")
+	}
+	format = collections.DocumentFormatJSON
+	if strings.HasPrefix(dsn, "file://") {
+		u, uerr := url.Parse(dsn)
+		if uerr != nil {
+			return "", "", "", fmt.Errorf("treedb/sql: invalid DSN %q: %w", dsn, uerr)
+		}
+		dir = u.Host + u.Path
+		if f := u.Query().Get("format"); f != "" {
+			switch collections.DocumentFormat(strings.ToLower(strings.TrimSpace(f))) {
+			case collections.DocumentFormatJSON:
+				format = collections.DocumentFormatJSON
+			case collections.DocumentFormatTemplateV1:
+				format = collections.DocumentFormatTemplateV1
+			case collections.DocumentFormatBSON:
+				format = collections.DocumentFormatBSON
+			default:
+				return "", "", "", fmt.Errorf("treedb/sql: unsupported DSN format %q", f)
+			}
+		}
+		durability = strings.ToLower(strings.TrimSpace(u.Query().Get("durability")))
+	} else {
+		// Bare directory path (optionally with ?query).
+		if qIdx := strings.IndexByte(dsn, '?'); qIdx >= 0 {
+			dir = dsn[:qIdx]
+			q, qerr := url.ParseQuery(dsn[qIdx+1:])
+			if qerr != nil {
+				return "", "", "", fmt.Errorf("treedb/sql: invalid DSN query: %w", qerr)
+			}
+			if f := q.Get("format"); f != "" {
+				switch collections.DocumentFormat(strings.ToLower(strings.TrimSpace(f))) {
+				case collections.DocumentFormatJSON:
+					format = collections.DocumentFormatJSON
+				case collections.DocumentFormatTemplateV1:
+					format = collections.DocumentFormatTemplateV1
+				case collections.DocumentFormatBSON:
+					format = collections.DocumentFormatBSON
+				default:
+					return "", "", "", fmt.Errorf("treedb/sql: unsupported DSN format %q", f)
+				}
+			}
+			durability = strings.ToLower(strings.TrimSpace(q.Get("durability")))
+		} else {
+			dir = dsn
+		}
+	}
+	if dir == "" {
+		return "", "", "", fmt.Errorf("treedb/sql: DSN missing directory path")
+	}
+	return dir, format, durability, nil
+}
+
+// --- Connection ---
+
+type sqlConn struct {
+	connector                 *Connector
+	closeConnectorOnConnClose bool
+}
+
+var (
+	_ driver.Conn               = (*sqlConn)(nil)
+	_ driver.QueryerContext     = (*sqlConn)(nil)
+	_ driver.ExecerContext      = (*sqlConn)(nil)
+	_ driver.ConnPrepareContext = (*sqlConn)(nil)
+	_ driver.ConnBeginTx        = (*sqlConn)(nil)
+	_ driver.NamedValueChecker  = (*sqlConn)(nil)
+)
+
+func (c *sqlConn) Prepare(queryStr string) (driver.Stmt, error) {
+	return c.PrepareContext(context.Background(), queryStr)
+}
+
+func (c *sqlConn) PrepareContext(ctx context.Context, queryStr string) (driver.Stmt, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	stmt, err := c.connector.cfg.parseCache.Parse(queryStr)
+	if err != nil {
+		return nil, err
+	}
+	return &sqlStmt{
+		conn: c,
+		raw:  queryStr,
+		ast:  stmt,
+	}, nil
+}
+
+func (c *sqlConn) Close() error {
+	if c.closeConnectorOnConnClose {
+		return c.connector.Close()
+	}
+	return nil
+}
+
+func (c *sqlConn) Begin() (driver.Tx, error) {
+	return nil, ErrTransactionsUnsupported
+}
+
+func (c *sqlConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if !opts.ReadOnly {
+		return nil, ErrTransactionsUnsupported
+	}
+	return &readOnlyTx{}, nil
+}
+
+type readOnlyTx struct{}
+
+func (t *readOnlyTx) Commit() error   { return nil }
+func (t *readOnlyTx) Rollback() error { return nil }
+
+// CheckNamedValue implements driver.NamedValueChecker so []float32 vectors
+// (and standard Go scalars) pass directly without string conversion.
+func (c *sqlConn) CheckNamedValue(nv *driver.NamedValue) error {
+	return checkNamedValue(nv)
+}
+
+func checkNamedValue(nv *driver.NamedValue) error {
+	switch nv.Value.(type) {
+	case nil, bool, int, int8, int16, int32, int64,
+		uint, uint8, uint16, uint32, uint64,
+		float32, float64, string, []byte, time.Time,
+		[]float32:
+		return nil
+	default:
+		return driver.ErrSkip
+	}
+}
+
+func (c *sqlConn) QueryContext(ctx context.Context, queryStr string, args []driver.NamedValue) (driver.Rows, error) {
+	stmt, err := c.connector.cfg.parseCache.Parse(queryStr)
+	if err != nil {
+		return nil, err
+	}
+	return c.execQueryAST(ctx, stmt, args)
+}
+
+func (c *sqlConn) ExecContext(ctx context.Context, queryStr string, args []driver.NamedValue) (driver.Result, error) {
+	stmt, err := c.connector.cfg.parseCache.Parse(queryStr)
+	if err != nil {
+		return nil, err
+	}
+	return c.execDMLAST(ctx, stmt, args)
+}
+
+func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.NamedValue) (driver.Rows, error) {
+	sel, ok := stmt.(*SelectStmt)
+	if !ok {
+		return nil, fmt.Errorf("%w: Query requires a SELECT or EXPLAIN SELECT statement", ErrSyntax)
+	}
+	params, err := convertNamedValues(args)
+	if err != nil {
+		return nil, err
+	}
+	col, err := c.connector.mgr.OpenCollection(sel.From.Name)
+	if err != nil {
+		return nil, err
+	}
+	cs, err := CompileSelect(col, c.connector.mgr, sel, params, c.connector.cfg.queryOpts)
+	if err != nil {
+		return nil, err
+	}
+	if cs.Explain {
+		return &explainRows{plan: cs.Plan.Explain()}, nil
+	}
+	res, err := cs.Plan.Execute(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return newQueryRows(cs, res), nil
+}
+
+func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.NamedValue) (driver.Result, error) {
+	params, err := convertNamedValues(args)
+	if err != nil {
+		return nil, err
+	}
+	switch s := stmt.(type) {
+	case *InsertStmt:
+		n, err := ExecInsert(ctx, c.connector.mgr, s, params, c.connector.cfg.defaultFormat)
+		if err != nil {
+			return nil, err
+		}
+		return driver.RowsAffected(n), nil
+
+	case *UpdateStmt:
+		n, st, err := ExecUpdate(ctx, c.connector.mgr, s, params, c.connector.cfg.queryOpts, c.connector.cfg.dmlChunkSize)
+		c.connector.recordUpdateStats(st)
+		if err != nil {
+			return nil, err
+		}
+		return driver.RowsAffected(n), nil
+
+	case *DeleteStmt:
+		n, err := ExecDelete(ctx, c.connector.mgr, s, params, c.connector.cfg.queryOpts, c.connector.cfg.dmlChunkSize)
+		if err != nil {
+			return nil, err
+		}
+		return driver.RowsAffected(n), nil
+
+	default:
+		return nil, fmt.Errorf("%w: Exec requires INSERT, UPDATE, or DELETE", ErrSyntax)
+	}
+}
+
+// --- Prepared Statement ---
+
+type sqlStmt struct {
+	conn *sqlConn
+	raw  string
+	ast  Stmt
+}
+
+var (
+	_ driver.Stmt              = (*sqlStmt)(nil)
+	_ driver.StmtQueryContext  = (*sqlStmt)(nil)
+	_ driver.StmtExecContext   = (*sqlStmt)(nil)
+	_ driver.NamedValueChecker = (*sqlStmt)(nil)
+)
+
+func (s *sqlStmt) Close() error { return nil }
+
+func (s *sqlStmt) NumInput() int {
+	switch n := s.ast.(type) {
+	case *SelectStmt:
+		return n.NumParam
+	case *InsertStmt:
+		return n.NumParam
+	case *UpdateStmt:
+		return n.NumParam
+	case *DeleteStmt:
+		return n.NumParam
+	default:
+		return -1
+	}
+}
+
+func (s *sqlStmt) CheckNamedValue(nv *driver.NamedValue) error {
+	return checkNamedValue(nv)
+}
+
+func (s *sqlStmt) Exec(args []driver.Value) (driver.Result, error) {
+	return s.ExecContext(context.Background(), valuesToNamed(args))
+}
+
+func (s *sqlStmt) Query(args []driver.Value) (driver.Rows, error) {
+	return s.QueryContext(context.Background(), valuesToNamed(args))
+}
+
+func (s *sqlStmt) ExecContext(ctx context.Context, args []driver.NamedValue) (driver.Result, error) {
+	return s.conn.execDMLAST(ctx, s.ast, args)
+}
+
+func (s *sqlStmt) QueryContext(ctx context.Context, args []driver.NamedValue) (driver.Rows, error) {
+	return s.conn.execQueryAST(ctx, s.ast, args)
+}
+
+func valuesToNamed(args []driver.Value) []driver.NamedValue {
+	out := make([]driver.NamedValue, len(args))
+	for i, a := range args {
+		out[i] = driver.NamedValue{Ordinal: i + 1, Value: a}
+	}
+	return out
+}
+
+func convertNamedValues(args []driver.NamedValue) ([]ParamValue, error) {
+	if len(args) == 0 {
+		return nil, nil
+	}
+	params := make([]ParamValue, len(args))
+	for i, a := range args {
+		switch v := a.Value.(type) {
+		case nil:
+			params[i] = ParamValue{Val: query.NullValue()}
+		case bool:
+			params[i] = ParamValue{Val: query.BoolValue(v)}
+		case int:
+			params[i] = ParamValue{Val: query.Int64Value(int64(v))}
+		case int8:
+			params[i] = ParamValue{Val: query.Int64Value(int64(v))}
+		case int16:
+			params[i] = ParamValue{Val: query.Int64Value(int64(v))}
+		case int32:
+			params[i] = ParamValue{Val: query.Int64Value(int64(v))}
+		case int64:
+			params[i] = ParamValue{Val: query.Int64Value(v)}
+		case uint:
+			params[i] = ParamValue{Val: query.Int64Value(int64(v))}
+		case uint8:
+			params[i] = ParamValue{Val: query.Int64Value(int64(v))}
+		case uint16:
+			params[i] = ParamValue{Val: query.Int64Value(int64(v))}
+		case uint32:
+			params[i] = ParamValue{Val: query.Int64Value(int64(v))}
+		case uint64:
+			params[i] = ParamValue{Val: query.Int64Value(int64(v))}
+		case float32:
+			params[i] = ParamValue{Val: query.Float64Value(float64(v))}
+		case float64:
+			params[i] = ParamValue{Val: query.Float64Value(v)}
+		case string:
+			params[i] = ParamValue{Val: query.StringValue(v)}
+		case []byte:
+			params[i] = ParamValue{Val: query.BytesValue(v)}
+		case time.Time:
+			params[i] = ParamValue{Val: query.StringValue(v.Format(time.RFC3339Nano))}
+		case []float32:
+			params[i] = ParamValue{Vec: v, IsVec: true}
+		default:
+			return nil, fmt.Errorf("treedb/sql: unsupported parameter type %T", a.Value)
+		}
+	}
+	return params, nil
+}

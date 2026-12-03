@@ -1,0 +1,902 @@
+package sql
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+
+	"github.com/snissn/gomap/TreeDB/collections"
+	"github.com/snissn/gomap/TreeDB/query"
+	"go.mongodb.org/mongo-driver/v2/bson"
+)
+
+const defaultDMLChunkSize = 512
+
+// UpdateStats reports DML execution fast-path counters for UPDATE statements.
+type UpdateStats struct {
+	TemplateV1PatchStats collections.TemplateV1PatchStats
+	BSONSetUsed          int64
+	JSONPatchUsed        int64
+	ChunksExecuted       int64
+}
+
+func (s *UpdateStats) add(other UpdateStats) {
+	s.TemplateV1PatchStats.FastPathSpliced += other.TemplateV1PatchStats.FastPathSpliced
+	s.TemplateV1PatchStats.TemplateReusedWithoutJSON += other.TemplateV1PatchStats.TemplateReusedWithoutJSON
+	s.TemplateV1PatchStats.NewTemplatePrepared += other.TemplateV1PatchStats.NewTemplatePrepared
+	s.TemplateV1PatchStats.UnchangedNoOp += other.TemplateV1PatchStats.UnchangedNoOp
+	s.BSONSetUsed += other.BSONSetUsed
+	s.JSONPatchUsed += other.JSONPatchUsed
+	s.ChunksExecuted += other.ChunksExecuted
+}
+
+// ExecInsert executes a parsed INSERT statement against the target collection,
+// encoding documents to match the collection's DocumentFormat (json, template-v1, bson).
+func ExecInsert(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	stmt *InsertStmt,
+	params []ParamValue,
+	defaultFormat collections.DocumentFormat,
+) (int64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	col, err := openOrAutoCreateCollection(mgr, stmt.Table, defaultFormat)
+	if err != nil {
+		return 0, err
+	}
+	format := normalizeDocFormat(col.Meta().Options.DocumentFormat)
+
+	idColIdx := -1
+	docColIdx := -1
+	for i, c := range stmt.Columns {
+		if c == "_id" {
+			idColIdx = i
+		} else if (c == "doc" || c == "_doc") && (len(stmt.Columns) == 1 || (len(stmt.Columns) == 2 && idColIdx >= 0)) {
+			docColIdx = i
+		}
+	}
+	// Handle (_id, doc) or (doc, _id) regardless of column order.
+	if docColIdx < 0 && len(stmt.Columns) == 2 && idColIdx >= 0 {
+		other := 1 - idColIdx
+		if stmt.Columns[other] == "doc" || stmt.Columns[other] == "_doc" {
+			docColIdx = other
+		}
+	}
+
+	ids := make([][]byte, len(stmt.Rows))
+	docs := make([][]byte, len(stmt.Rows))
+
+	for ri, row := range stmt.Rows {
+		if idColIdx >= 0 {
+			iv, err := evalDMLExpr(row[idColIdx], params)
+			if err != nil {
+				return 0, err
+			}
+			idBytes, err := queryValueToIDBytes(iv)
+			if err != nil {
+				return 0, err
+			}
+			ids[ri] = idBytes
+		}
+
+		if docColIdx >= 0 {
+			dv, err := evalDMLExpr(row[docColIdx], params)
+			if err != nil {
+				return 0, err
+			}
+			var raw []byte
+			switch dv.Kind {
+			case query.KindString, query.KindBytes:
+				raw = dv.Bytes
+			default:
+				return 0, fmt.Errorf("%w: INSERT doc column must be JSON string or bytes", ErrSyntax)
+			}
+			encoded, err := encodeRawDocForFormat(raw, format)
+			if err != nil {
+				return 0, err
+			}
+			docs[ri] = encoded
+		} else {
+			docMap := make(map[string]any, len(stmt.Columns))
+			for ci, colName := range stmt.Columns {
+				if ci == idColIdx {
+					continue
+				}
+				v, err := evalDMLExpr(row[ci], params)
+				if err != nil {
+					return 0, err
+				}
+				setNestedMap(docMap, colName, queryValueToGo(v))
+			}
+			encoded, err := encodeMapForFormat(docMap, format)
+			if err != nil {
+				return 0, err
+			}
+			docs[ri] = encoded
+		}
+	}
+
+	if format == collections.DocumentFormatTemplateV1 {
+		var enc collections.TemplateV1Encoder
+		encoded := make([][]byte, len(docs))
+		for i, rawJSON := range docs {
+			b, err := enc.EncodeDocumentJSON(rawJSON)
+			if err != nil {
+				return 0, err
+			}
+			encoded[i] = b
+		}
+		if _, err := col.InsertBatchWithTemplateV1Encoder(ids, encoded, &enc); err != nil {
+			return 0, err
+		}
+		return int64(len(stmt.Rows)), nil
+	}
+
+	if _, err := col.InsertBatch(ids, docs); err != nil {
+		return 0, err
+	}
+	return int64(len(stmt.Rows)), nil
+}
+
+// ExecUpdate executes a parsed UPDATE statement using format-aware mutation
+// paths (template-v1 patch splicing, BSON $set, or JSON field patching).
+func ExecUpdate(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	stmt *UpdateStmt,
+	params []ParamValue,
+	qOpts query.QueryOptions,
+	chunkSize int,
+) (int64, UpdateStats, error) {
+	var stats UpdateStats
+	if err := ctx.Err(); err != nil {
+		return 0, stats, err
+	}
+	if chunkSize <= 0 {
+		chunkSize = defaultDMLChunkSize
+	}
+	col, err := mgr.OpenCollection(stmt.Table)
+	if err != nil {
+		return 0, stats, err
+	}
+	format := normalizeDocFormat(col.Meta().Options.DocumentFormat)
+
+	// Compile assignments into structured patch ops.
+	ops, err := compileUpdateOps(stmt.Assignments, params)
+	if err != nil {
+		return 0, stats, err
+	}
+
+	// Fast path: WHERE _id = ? (point update, no scan).
+	if pointID, ok, err := extractPointIDPredicate(stmt.Where, params); err != nil {
+		return 0, stats, err
+	} else if ok {
+		affected, st, err := applyUpdateSingle(col, format, pointID, ops)
+		stats.add(st)
+		return affected, stats, err
+	}
+
+	// Query-wide update: resolve matching _ids via TreeDB/query, then mutate in chunks.
+	ids, err := resolveMatchingIDs(ctx, col, mgr, stmt.Table, stmt.Where, params, qOpts)
+	if err != nil {
+		return 0, stats, err
+	}
+	if len(ids) == 0 {
+		return 0, stats, nil
+	}
+
+	var totalAffected int64
+	for start := 0; start < len(ids); start += chunkSize {
+		if err := ctx.Err(); err != nil {
+			return totalAffected, stats, err
+		}
+		end := start + chunkSize
+		if end > len(ids) {
+			end = len(ids)
+		}
+		chunk := ids[start:end]
+		affected, st, err := applyUpdateChunk(col, format, chunk, ops)
+		stats.add(st)
+		stats.ChunksExecuted++
+		totalAffected += affected
+		if err != nil {
+			return totalAffected, stats, err
+		}
+	}
+	return totalAffected, stats, nil
+}
+
+// ExecDelete executes a parsed DELETE statement via fast _id point delete or
+// query-resolved chunked DeleteBatch.
+func ExecDelete(
+	ctx context.Context,
+	mgr *collections.CollectionManager,
+	stmt *DeleteStmt,
+	params []ParamValue,
+	qOpts query.QueryOptions,
+	chunkSize int,
+) (int64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if chunkSize <= 0 {
+		chunkSize = defaultDMLChunkSize
+	}
+	col, err := mgr.OpenCollection(stmt.Table)
+	if err != nil {
+		return 0, err
+	}
+
+	// Fast path: WHERE _id = ?
+	if pointID, ok, err := extractPointIDPredicate(stmt.Where, params); err != nil {
+		return 0, err
+	} else if ok {
+		deleted, err := col.DeleteDocument(pointID)
+		if err != nil {
+			return 0, err
+		}
+		if deleted {
+			return 1, nil
+		}
+		return 0, nil
+	}
+
+	ids, err := resolveMatchingIDs(ctx, col, mgr, stmt.Table, stmt.Where, params, qOpts)
+	if err != nil {
+		return 0, err
+	}
+	if len(ids) == 0 {
+		return 0, nil
+	}
+
+	var totalDeleted int64
+	for start := 0; start < len(ids); start += chunkSize {
+		if err := ctx.Err(); err != nil {
+			return totalDeleted, err
+		}
+		end := start + chunkSize
+		if end > len(ids) {
+			end = len(ids)
+		}
+		n, err := col.DeleteBatch(ids[start:end])
+		totalDeleted += int64(n)
+		if err != nil {
+			return totalDeleted, err
+		}
+	}
+	return totalDeleted, nil
+}
+
+// --- Internal DML Helpers ---
+
+type updateOpKind uint8
+
+const (
+	updateOpSet updateOpKind = iota + 1
+	updateOpInc
+	updateOpUnset
+)
+
+type compiledUpdateOp struct {
+	Path     string
+	Kind     updateOpKind
+	Val      query.Value
+	DeltaI64 int64
+	DeltaF64 float64
+	IsFloat  bool
+}
+
+func compileUpdateOps(assignments []Assignment, params []ParamValue) ([]compiledUpdateOp, error) {
+	ops := make([]compiledUpdateOp, 0, len(assignments))
+	for _, a := range assignments {
+		if a.Column == "_id" {
+			return nil, fmt.Errorf("%w: updating _id is not supported", ErrUnsupportedSQL)
+		}
+		// Check for increment pattern: col = col + delta or col = col - delta.
+		if bin, ok := a.Value.(*BinaryExpr); ok && (bin.Op == query.OpAdd || bin.Op == query.OpSub) {
+			if id, ok := bin.Left.(*IdentExpr); ok && id.Path() == a.Column {
+				dv, err := evalDMLExpr(bin.Right, params)
+				if err != nil {
+					return nil, err
+				}
+				sign := int64(1)
+				if bin.Op == query.OpSub {
+					sign = -1
+				}
+				switch dv.Kind {
+				case query.KindInt64:
+					ops = append(ops, compiledUpdateOp{
+						Path:     a.Column,
+						Kind:     updateOpInc,
+						DeltaI64: sign * dv.I64,
+					})
+					continue
+				case query.KindFloat64:
+					ops = append(ops, compiledUpdateOp{
+						Path:     a.Column,
+						Kind:     updateOpInc,
+						DeltaF64: float64(sign) * dv.F64,
+						IsFloat:  true,
+					})
+					continue
+				default:
+					return nil, fmt.Errorf("%w: increment delta for %q must be numeric", ErrSyntax, a.Column)
+				}
+			}
+		}
+
+		v, err := evalDMLExpr(a.Value, params)
+		if err != nil {
+			return nil, err
+		}
+		ops = append(ops, compiledUpdateOp{
+			Path: a.Column,
+			Kind: updateOpSet,
+			Val:  v,
+		})
+	}
+	return ops, nil
+}
+
+func buildTemplateV1Patches(ops []compiledUpdateOp) ([]collections.TemplateV1FieldPatch, error) {
+	patches := make([]collections.TemplateV1FieldPatch, 0, len(ops))
+	for _, op := range ops {
+		switch op.Kind {
+		case updateOpInc:
+			if op.IsFloat {
+				patches = append(patches, collections.PatchIncFloat64(op.Path, op.DeltaF64))
+			} else {
+				patches = append(patches, collections.PatchIncInt64(op.Path, op.DeltaI64))
+			}
+		case updateOpUnset:
+			patches = append(patches, collections.PatchUnset(op.Path))
+		case updateOpSet:
+			switch op.Val.Kind {
+			case query.KindNull, query.KindMissing:
+				patches = append(patches, collections.PatchSetNull(op.Path))
+			case query.KindBool:
+				patches = append(patches, collections.PatchSetBool(op.Path, op.Val.Bool))
+			case query.KindInt64:
+				patches = append(patches, collections.PatchSetInt64(op.Path, op.Val.I64))
+			case query.KindFloat64:
+				patches = append(patches, collections.PatchSetFloat64(op.Path, op.Val.F64))
+			case query.KindString:
+				patches = append(patches, collections.PatchSetString(op.Path, op.Val.AsString()))
+			default:
+				raw, err := json.Marshal(queryValueToGo(op.Val))
+				if err != nil {
+					return nil, err
+				}
+				patches = append(patches, collections.PatchSetRawJSON(op.Path, raw))
+			}
+		}
+	}
+	return patches, nil
+}
+
+func canUseBSONSet(ops []compiledUpdateOp) bool {
+	for _, op := range ops {
+		if op.Kind != updateOpSet {
+			return false
+		}
+		if strings.Contains(op.Path, ".") {
+			return false
+		}
+	}
+	return len(ops) > 0
+}
+
+func buildBSONSetFields(ops []compiledUpdateOp) ([]collections.BSONSetField, error) {
+	fields := make([]collections.BSONSetField, len(ops))
+	for i, op := range ops {
+		if op.Val.IsNullOrMissing() {
+			fields[i] = collections.BSONSetField{
+				Key:   op.Path,
+				Value: bson.RawValue{Type: bson.TypeNull},
+			}
+			continue
+		}
+		t, raw, err := bson.MarshalValue(queryValueToGo(op.Val))
+		if err != nil {
+			return nil, err
+		}
+		fields[i] = collections.BSONSetField{
+			Key:   op.Path,
+			Value: bson.RawValue{Type: t, Value: raw},
+		}
+	}
+	return fields, nil
+}
+
+func applyUpdateSingle(
+	col *collections.Collection,
+	format collections.DocumentFormat,
+	id []byte,
+	ops []compiledUpdateOp,
+) (int64, UpdateStats, error) {
+	var stats UpdateStats
+	switch format {
+	case collections.DocumentFormatTemplateV1:
+		patches, err := buildTemplateV1Patches(ops)
+		if err != nil {
+			return 0, stats, err
+		}
+		matched, _, pstats, err := col.UpdateTemplateV1Patch(id, patches)
+		stats.TemplateV1PatchStats = pstats
+		if err != nil {
+			return 0, stats, err
+		}
+		if matched {
+			return 1, stats, nil
+		}
+		return 0, stats, nil
+
+	case collections.DocumentFormatBSON:
+		if canUseBSONSet(ops) {
+			fields, err := buildBSONSetFields(ops)
+			if err != nil {
+				return 0, stats, err
+			}
+			matched, _, err := col.UpdateBSONSet(id, fields)
+			if err != nil {
+				return 0, stats, err
+			}
+			stats.BSONSetUsed++
+			if matched {
+				return 1, stats, nil
+			}
+			return 0, stats, nil
+		}
+		matched, _, err := col.Update(id, func(current []byte) ([]byte, bool, error) {
+			return patchBSONDocument(current, ops)
+		})
+		if err != nil {
+			return 0, stats, err
+		}
+		if matched {
+			return 1, stats, nil
+		}
+		return 0, stats, nil
+
+	default:
+		matched, _, err := col.Update(id, func(current []byte) ([]byte, bool, error) {
+			return patchJSONDocument(current, ops)
+		})
+		if err != nil {
+			return 0, stats, err
+		}
+		stats.JSONPatchUsed++
+		if matched {
+			return 1, stats, nil
+		}
+		return 0, stats, nil
+	}
+}
+
+func applyUpdateChunk(
+	col *collections.Collection,
+	format collections.DocumentFormat,
+	ids [][]byte,
+	ops []compiledUpdateOp,
+) (int64, UpdateStats, error) {
+	var stats UpdateStats
+	switch format {
+	case collections.DocumentFormatTemplateV1:
+		patches, err := buildTemplateV1Patches(ops)
+		if err != nil {
+			return 0, stats, err
+		}
+		items := make([]collections.TemplateV1PatchBatchItem, len(ids))
+		for i, id := range ids {
+			items[i] = collections.TemplateV1PatchBatchItem{
+				DocumentID: id,
+				Patches:    patches,
+			}
+		}
+		results, pstats, err := col.UpdateTemplateV1PatchBatch(items)
+		stats.TemplateV1PatchStats = pstats
+		if err != nil {
+			return 0, stats, err
+		}
+		var matched int64
+		for _, r := range results {
+			if r.Matched {
+				matched++
+			}
+		}
+		return matched, stats, nil
+
+	case collections.DocumentFormatBSON:
+		if canUseBSONSet(ops) {
+			fields, err := buildBSONSetFields(ops)
+			if err != nil {
+				return 0, stats, err
+			}
+			bItems := make([]collections.BSONSetUpdateBatchItem, len(ids))
+			for i, id := range ids {
+				bItems[i] = collections.BSONSetUpdateBatchItem{
+					DocumentID: id,
+					Fields:     fields,
+				}
+			}
+			results, batched, err := col.UpdateBSONSetBatchIfNoSecondaryUniqueIndexChanges(bItems)
+			if err != nil {
+				return 0, stats, err
+			}
+			if batched {
+				stats.BSONSetUsed += int64(len(ids))
+				var matched int64
+				for _, r := range results {
+					if r.Matched {
+						matched++
+					}
+				}
+				return matched, stats, nil
+			}
+			var matched int64
+			for _, id := range ids {
+				m, _, err := col.UpdateBSONSet(id, fields)
+				if err != nil {
+					return matched, stats, err
+				}
+				stats.BSONSetUsed++
+				if m {
+					matched++
+				}
+			}
+			return matched, stats, nil
+		}
+		items := make([]collections.UpdateBatchItem, len(ids))
+		for i, id := range ids {
+			items[i] = collections.UpdateBatchItem{
+				DocumentID: id,
+				Update: func(current []byte) ([]byte, bool, error) {
+					return patchBSONDocument(current, ops)
+				},
+			}
+		}
+		results, err := col.UpdateBatch(items)
+		if err != nil {
+			return 0, stats, err
+		}
+		var matched int64
+		for _, r := range results {
+			if r.Matched {
+				matched++
+			}
+		}
+		return matched, stats, nil
+
+	default:
+		items := make([]collections.UpdateBatchItem, len(ids))
+		for i, id := range ids {
+			items[i] = collections.UpdateBatchItem{
+				DocumentID: id,
+				Update: func(current []byte) ([]byte, bool, error) {
+					return patchJSONDocument(current, ops)
+				},
+			}
+		}
+		results, err := col.UpdateBatch(items)
+		if err != nil {
+			return 0, stats, err
+		}
+		stats.JSONPatchUsed += int64(len(ids))
+		var matched int64
+		for _, r := range results {
+			if r.Matched {
+				matched++
+			}
+		}
+		return matched, stats, nil
+	}
+}
+
+func patchJSONDocument(current []byte, ops []compiledUpdateOp) ([]byte, bool, error) {
+	dec := json.NewDecoder(bytes.NewReader(current))
+	dec.UseNumber()
+	var m map[string]any
+	if err := dec.Decode(&m); err != nil {
+		return nil, false, err
+	}
+	if m == nil {
+		m = make(map[string]any)
+	}
+	if err := applyOpsToMap(m, ops); err != nil {
+		return nil, false, err
+	}
+	out, err := json.Marshal(m)
+	if err != nil {
+		return nil, false, err
+	}
+	return out, !bytes.Equal(current, out), nil
+}
+
+func patchBSONDocument(current []byte, ops []compiledUpdateOp) ([]byte, bool, error) {
+	var m map[string]any
+	if err := bson.Unmarshal(current, &m); err != nil {
+		return nil, false, err
+	}
+	if m == nil {
+		m = make(map[string]any)
+	}
+	if err := applyOpsToMap(m, ops); err != nil {
+		return nil, false, err
+	}
+	out, err := bson.Marshal(m)
+	if err != nil {
+		return nil, false, err
+	}
+	return out, !bytes.Equal(current, out), nil
+}
+
+func applyOpsToMap(m map[string]any, ops []compiledUpdateOp) error {
+	for _, op := range ops {
+		switch op.Kind {
+		case updateOpSet:
+			setNestedMap(m, op.Path, queryValueToGo(op.Val))
+		case updateOpUnset:
+			deleteNestedMap(m, op.Path)
+		case updateOpInc:
+			cur, exists := getNestedMap(m, op.Path)
+			if !exists || cur == nil {
+				if op.IsFloat {
+					setNestedMap(m, op.Path, op.DeltaF64)
+				} else {
+					setNestedMap(m, op.Path, op.DeltaI64)
+				}
+				continue
+			}
+			switch cv := cur.(type) {
+			case int64:
+				if op.IsFloat {
+					setNestedMap(m, op.Path, float64(cv)+op.DeltaF64)
+				} else {
+					setNestedMap(m, op.Path, cv+op.DeltaI64)
+				}
+			case int32:
+				if op.IsFloat {
+					setNestedMap(m, op.Path, float64(cv)+op.DeltaF64)
+				} else {
+					setNestedMap(m, op.Path, int64(cv)+op.DeltaI64)
+				}
+			case float64:
+				if op.IsFloat {
+					setNestedMap(m, op.Path, cv+op.DeltaF64)
+				} else {
+					setNestedMap(m, op.Path, cv+float64(op.DeltaI64))
+				}
+			case json.Number:
+				if !op.IsFloat {
+					if i, err := cv.Int64(); err == nil {
+						setNestedMap(m, op.Path, i+op.DeltaI64)
+						continue
+					}
+				}
+				f, err := cv.Float64()
+				if err != nil {
+					return fmt.Errorf("non-numeric field %q for increment", op.Path)
+				}
+				if op.IsFloat {
+					setNestedMap(m, op.Path, f+op.DeltaF64)
+				} else {
+					setNestedMap(m, op.Path, f+float64(op.DeltaI64))
+				}
+			default:
+				return fmt.Errorf("non-numeric field %q (%T) for increment", op.Path, cur)
+			}
+		}
+	}
+	return nil
+}
+
+func extractPointIDPredicate(where Expr, params []ParamValue) ([]byte, bool, error) {
+	bin, ok := where.(*BinaryExpr)
+	if !ok || bin.Op != query.OpEq {
+		return nil, false, nil
+	}
+	var valExpr Expr
+	if id, ok := bin.Left.(*IdentExpr); ok && id.Path() == "_id" {
+		valExpr = bin.Right
+	} else if id, ok := bin.Right.(*IdentExpr); ok && id.Path() == "_id" {
+		valExpr = bin.Left
+	} else {
+		return nil, false, nil
+	}
+	v, err := evalDMLExpr(valExpr, params)
+	if err != nil {
+		return nil, false, err
+	}
+	idBytes, err := queryValueToIDBytes(v)
+	if err != nil {
+		return nil, false, err
+	}
+	return idBytes, true, nil
+}
+
+func resolveMatchingIDs(
+	ctx context.Context,
+	col *collections.Collection,
+	mgr *collections.CollectionManager,
+	table string,
+	where Expr,
+	params []ParamValue,
+	qOpts query.QueryOptions,
+) ([][]byte, error) {
+	sel := &SelectStmt{
+		Select: []SelectItem{{Expr: &IdentExpr{Parts: []string{"_id"}}}},
+		From:   TableRef{Name: table},
+		Where:  where,
+	}
+	cs, err := CompileSelect(col, mgr, sel, params, qOpts)
+	if err != nil {
+		return nil, err
+	}
+	res, err := cs.Plan.Execute(ctx)
+	if err != nil {
+		return nil, err
+	}
+	ids := make([][]byte, 0, len(res.Rows))
+	for _, r := range res.Rows {
+		var id []byte
+		if len(r.ID) > 0 {
+			id = append([]byte(nil), r.ID...)
+		} else if len(r.Values) > 0 && (r.Values[0].Kind == query.KindString || r.Values[0].Kind == query.KindBytes) {
+			id = append([]byte(nil), r.Values[0].Bytes...)
+		}
+		if len(id) > 0 {
+			ids = append(ids, id)
+		}
+	}
+	return ids, nil
+}
+
+func evalDMLExpr(e Expr, params []ParamValue) (query.Value, error) {
+	switch n := e.(type) {
+	case *LiteralExpr:
+		return n.Val, nil
+	case *ParamExpr:
+		if n.Index < 0 || n.Index >= len(params) {
+			return query.Value{}, fmt.Errorf("%w: parameter index %d out of range", ErrSyntax, n.Index+1)
+		}
+		if params[n.Index].IsVec {
+			b, err := json.Marshal(params[n.Index].Vec)
+			if err != nil {
+				return query.Value{}, err
+			}
+			return query.StringBytesValue(b), nil
+		}
+		return params[n.Index].Val, nil
+	default:
+		return query.Value{}, fmt.Errorf("%w: unsupported DML value expression %T", ErrUnsupportedSQL, e)
+	}
+}
+
+func queryValueToIDBytes(v query.Value) ([]byte, error) {
+	switch v.Kind {
+	case query.KindString, query.KindBytes:
+		return append([]byte(nil), v.Bytes...), nil
+	case query.KindInt64:
+		return []byte(fmt.Sprintf("%d", v.I64)), nil
+	default:
+		return nil, fmt.Errorf("%w: _id must be string, bytes, or integer", ErrSyntax)
+	}
+}
+
+func queryValueToGo(v query.Value) any {
+	switch v.Kind {
+	case query.KindMissing, query.KindNull:
+		return nil
+	case query.KindBool:
+		return v.Bool
+	case query.KindInt64:
+		return v.I64
+	case query.KindFloat64:
+		return v.F64
+	case query.KindString:
+		return v.AsString()
+	case query.KindBytes:
+		return append([]byte(nil), v.Bytes...)
+	default:
+		return nil
+	}
+}
+
+func encodeRawDocForFormat(raw []byte, format collections.DocumentFormat) ([]byte, error) {
+	switch format {
+	case collections.DocumentFormatBSON:
+		trimmed := bytes.TrimSpace(raw)
+		if len(trimmed) > 0 && trimmed[0] == '{' {
+			var m map[string]any
+			if err := json.Unmarshal(trimmed, &m); err != nil {
+				return nil, err
+			}
+			return bson.Marshal(m)
+		}
+		return raw, nil
+	default:
+		// Both JSON and template-v1 (encoded in caller) start from JSON bytes.
+		return raw, nil
+	}
+}
+
+func encodeMapForFormat(m map[string]any, format collections.DocumentFormat) ([]byte, error) {
+	if format == collections.DocumentFormatBSON {
+		return bson.Marshal(m)
+	}
+	return json.Marshal(m)
+}
+
+func openOrAutoCreateCollection(mgr *collections.CollectionManager, name string, defaultFormat collections.DocumentFormat) (*collections.Collection, error) {
+	col, err := mgr.OpenCollection(name)
+	if err == nil {
+		return col, nil
+	}
+	if defaultFormat == "" {
+		return nil, err
+	}
+	if _, cerr := mgr.CreateCollection(&collections.CollectionMeta{
+		Name: name,
+		Options: collections.CollectionOptions{
+			DocumentFormat: defaultFormat,
+		},
+	}); cerr != nil {
+		return nil, cerr
+	}
+	return mgr.OpenCollection(name)
+}
+
+func normalizeDocFormat(f collections.DocumentFormat) collections.DocumentFormat {
+	if f == collections.DocumentFormatDefault {
+		return collections.DocumentFormatJSON
+	}
+	return f
+}
+
+func setNestedMap(m map[string]any, path string, val any) {
+	parts := strings.Split(path, ".")
+	cur := m
+	for i := 0; i < len(parts)-1; i++ {
+		next, ok := cur[parts[i]].(map[string]any)
+		if !ok {
+			next = make(map[string]any)
+			cur[parts[i]] = next
+		}
+		cur = next
+	}
+	cur[parts[len(parts)-1]] = val
+}
+
+func getNestedMap(m map[string]any, path string) (any, bool) {
+	parts := strings.Split(path, ".")
+	var cur any = m
+	for _, p := range parts {
+		cm, ok := cur.(map[string]any)
+		if !ok {
+			return nil, false
+		}
+		v, exists := cm[p]
+		if !exists {
+			return nil, false
+		}
+		cur = v
+	}
+	return cur, true
+}
+
+func deleteNestedMap(m map[string]any, path string) {
+	parts := strings.Split(path, ".")
+	cur := m
+	for i := 0; i < len(parts)-1; i++ {
+		next, ok := cur[parts[i]].(map[string]any)
+		if !ok {
+			return
+		}
+		cur = next
+	}
+	delete(cur, parts[len(parts)-1])
+}

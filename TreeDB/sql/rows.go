@@ -1,0 +1,246 @@
+package sql
+
+import (
+	"database/sql/driver"
+	"encoding/json"
+	"io"
+	"strings"
+
+	"github.com/snissn/gomap/TreeDB/collections"
+	"github.com/snissn/gomap/TreeDB/query"
+	"go.mongodb.org/mongo-driver/v2/bson"
+)
+
+type explainRows struct {
+	plan query.ExplainPlan
+	done bool
+}
+
+func (r *explainRows) Columns() []string {
+	return []string{"route", "selected_indexes", "pushed_predicates", "notes"}
+}
+
+func (r *explainRows) Close() error {
+	r.done = true
+	return nil
+}
+
+func (r *explainRows) Next(dest []driver.Value) error {
+	if r.done {
+		return io.EOF
+	}
+	r.done = true
+	dest[0] = string(r.plan.Route)
+	dest[1] = strings.Join(r.plan.SelectedIndexes, ",")
+	dest[2] = strings.Join(r.plan.PushedPredicates, ",")
+	dest[3] = strings.Join(r.plan.Notes, "; ")
+	return nil
+}
+
+type queryRows struct {
+	cols         []string
+	rows         []query.Row
+	pos          int
+	joinExtracts []joinFieldExtract
+	docColIdx    int
+	docFormat    collections.DocumentFormat
+	col          *collections.Collection
+	mat          *collections.StoredDocumentJSONMaterializer
+	matBuf       []byte
+}
+
+func newQueryRows(cs *CompiledSelect, res *query.QueryResult) *queryRows {
+	cols := cs.Columns
+	if len(cols) == 0 && res != nil {
+		cols = res.Columns
+	}
+	var rows []query.Row
+	if res != nil {
+		rows = res.Rows
+	}
+	return &queryRows{
+		cols:         cols,
+		rows:         rows,
+		joinExtracts: cs.JoinExtracts,
+		docColIdx:    cs.DocColIdx,
+		docFormat:    cs.DocFormat,
+		col:          cs.Collection,
+	}
+}
+
+func (r *queryRows) Columns() []string {
+	return r.cols
+}
+
+func (r *queryRows) Close() error {
+	r.rows = nil
+	r.mat = nil
+	r.matBuf = nil
+	return nil
+}
+
+func (r *queryRows) Next(dest []driver.Value) error {
+	if r.pos >= len(r.rows) {
+		return io.EOF
+	}
+	row := r.rows[r.pos]
+	r.pos++
+
+	if len(r.joinExtracts) > 0 {
+		for _, je := range r.joinExtracts {
+			if je.OutColIdx >= len(dest) {
+				continue
+			}
+			var v query.Value
+			if je.SourceColIdx >= 0 && je.SourceColIdx < len(row.Values) {
+				v = row.Values[je.SourceColIdx]
+			}
+			if je.Field != "" {
+				v = lookupObjectPath(v, je.Field)
+			}
+			dest[je.OutColIdx] = queryValueToDriverValue(v)
+		}
+		return nil
+	}
+
+	for i := range dest {
+		if i >= len(row.Values) {
+			dest[i] = nil
+			continue
+		}
+		if i == r.docColIdx {
+			dv, err := r.formatDocValue(row.Values[i])
+			if err != nil {
+				return err
+			}
+			dest[i] = dv
+			continue
+		}
+		dest[i] = queryValueToDriverValue(row.Values[i])
+	}
+	return nil
+}
+
+func (r *queryRows) formatDocValue(v query.Value) (driver.Value, error) {
+	if v.IsNullOrMissing() {
+		return nil, nil
+	}
+	raw := v.Bytes
+	if len(raw) == 0 {
+		return "", nil
+	}
+	switch r.docFormat {
+	case collections.DocumentFormatTemplateV1:
+		if r.mat == nil && r.col != nil {
+			m, err := r.col.NewStoredDocumentJSONMaterializer()
+			if err != nil {
+				return nil, err
+			}
+			r.mat = m
+		}
+		if r.mat != nil {
+			var err error
+			r.matBuf, err = r.mat.MaterializeJSONInto(r.matBuf[:0], raw)
+			if err != nil {
+				return nil, err
+			}
+			return string(r.matBuf), nil
+		}
+		return string(raw), nil
+
+	case collections.DocumentFormatBSON:
+		var m map[string]any
+		if err := bson.Unmarshal(raw, &m); err != nil {
+			return string(raw), nil
+		}
+		b, err := json.Marshal(m)
+		if err != nil {
+			return nil, err
+		}
+		return string(b), nil
+
+	default:
+		return string(raw), nil
+	}
+}
+
+func lookupObjectPath(v query.Value, path string) query.Value {
+	if v.Kind != query.KindObject {
+		return query.NullValue()
+	}
+	if !strings.Contains(path, ".") {
+		val, ok := v.LookupObjectField(path)
+		if !ok {
+			return query.NullValue()
+		}
+		return val
+	}
+	cur := v
+	for _, seg := range strings.Split(path, ".") {
+		if cur.Kind != query.KindObject {
+			return query.NullValue()
+		}
+		next, ok := cur.LookupObjectField(seg)
+		if !ok {
+			return query.NullValue()
+		}
+		cur = next
+	}
+	return cur
+}
+
+func queryValueToDriverValue(v query.Value) driver.Value {
+	switch v.Kind {
+	case query.KindMissing, query.KindNull:
+		return nil
+	case query.KindBool:
+		return v.Bool
+	case query.KindInt64:
+		return v.I64
+	case query.KindFloat64:
+		return v.F64
+	case query.KindString:
+		return v.AsString()
+	case query.KindBytes:
+		return append([]byte(nil), v.Bytes...)
+	case query.KindArray, query.KindObject:
+		b, err := json.Marshal(queryValueToJSONAny(v))
+		if err != nil {
+			return nil
+		}
+		return string(b)
+	default:
+		return nil
+	}
+}
+
+func queryValueToJSONAny(v query.Value) any {
+	switch v.Kind {
+	case query.KindMissing, query.KindNull:
+		return nil
+	case query.KindBool:
+		return v.Bool
+	case query.KindInt64:
+		return v.I64
+	case query.KindFloat64:
+		return v.F64
+	case query.KindString:
+		return v.AsString()
+	case query.KindBytes:
+		return v.Bytes
+	case query.KindArray:
+		out := make([]any, len(v.Elems))
+		for i, e := range v.Elems {
+			out[i] = queryValueToJSONAny(e)
+		}
+		return out
+	case query.KindObject:
+		out := make(map[string]any, len(v.Elems)/2)
+		for i := 0; i+1 < len(v.Elems); i += 2 {
+			out[v.Elems[i].AsString()] = queryValueToJSONAny(v.Elems[i+1])
+		}
+		return out
+	default:
+		return nil
+	}
+}
