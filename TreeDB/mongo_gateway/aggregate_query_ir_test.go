@@ -1881,3 +1881,99 @@ func TestMongoGatewayAggregateReviewFixesRound3(t *testing.T) {
 		}
 	})
 }
+
+func TestMongoGatewayAggregateReviewFixesRound4(t *testing.T) {
+	_, client, cleanup := startOfficialDriverServerWithOptions(t, collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	db := client.Database("r4agg")
+	docs := db.Collection("docs")
+	items := db.Collection("items")
+
+	if _, err := docs.InsertMany(ctx, []any{
+		bson.D{{Key: "_id", Value: "a"}, {Key: "keys", Value: bson.A{int32(1), int32(2)}}},
+	}); err != nil {
+		t.Fatalf("InsertMany docs: %v", err)
+	}
+	if _, err := items.InsertMany(ctx, []any{
+		bson.D{{Key: "_id", Value: "i1"}, {Key: "key", Value: int32(2)}, {Key: "label", Value: "two"}},
+	}); err != nil {
+		t.Fatalf("InsertMany items: %v", err)
+	}
+
+	t.Run("AggEqDoesNotUseArrayElementMatch", func(t *testing.T) {
+		cur, err := docs.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$project", Value: bson.D{{Key: "_id", Value: int32(0)}, {Key: "eq", Value: bson.D{{Key: "$eq", Value: bson.A{"$keys", int32(2)}}}}}}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate $eq: %v", err)
+		}
+		var rows []bson.M
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("All: %v", err)
+		}
+		if len(rows) != 1 || rows[0]["eq"] != false {
+			t.Fatalf("got %+v, want eq=false", rows)
+		}
+	})
+
+	t.Run("LookupLocalID", func(t *testing.T) {
+		cur, err := docs.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$lookup", Value: bson.D{
+				{Key: "from", Value: "docs"},
+				{Key: "localField", Value: "_id"},
+				{Key: "foreignField", Value: "_id"},
+				{Key: "as", Value: "self"},
+			}}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate self-lookup: %v", err)
+		}
+		var rows []bson.M
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("All: %v", err)
+		}
+		selfArr, _ := rows[0]["self"].(bson.A)
+		if len(rows) != 1 || len(selfArr) != 1 {
+			t.Fatalf("got %+v, want 1 self-joined doc", rows)
+		}
+	})
+
+	t.Run("LookupArrayLocalField", func(t *testing.T) {
+		cur, err := docs.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$lookup", Value: bson.D{
+				{Key: "from", Value: "items"},
+				{Key: "localField", Value: "keys"},
+				{Key: "foreignField", Value: "key"},
+				{Key: "as", Value: "matched"},
+			}}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate array lookup: %v", err)
+		}
+		var rows []bson.M
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("All: %v", err)
+		}
+		mArr, _ := rows[0]["matched"].(bson.A)
+		if len(rows) != 1 || len(mArr) != 1 {
+			t.Fatalf("got %+v, want 1 matched item", rows)
+		}
+	})
+
+	t.Run("RejectDottedLookupAs", func(t *testing.T) {
+		if _, err := docs.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$lookup", Value: bson.D{
+				{Key: "from", Value: "items"},
+				{Key: "localField", Value: "keys"},
+				{Key: "foreignField", Value: "key"},
+				{Key: "as", Value: "nested.joined"},
+			}}},
+		}); err == nil {
+			t.Fatalf("expected error for dotted $lookup.as")
+		}
+	})
+}

@@ -358,17 +358,22 @@ func (cp *CompiledPlan) applyLookup(
 		if cp.opts.NullSemantics == NullSemanticsSQL && lv.IsNullOrMissing() {
 			continue
 		}
-		h := HashValue(lv)
-		dup := false
-		for _, idx := range seenHashes[h] {
-			if ValuesEqualForGroup(uniqueKeys[idx], lv, cp.opts.NullSemantics) {
-				dup = true
-				break
+		addUniqueKey := func(k Value) {
+			h := HashValue(k)
+			for _, idx := range seenHashes[h] {
+				if ValuesEqualForGroup(uniqueKeys[idx], k, cp.opts.NullSemantics) {
+					return
+				}
 			}
-		}
-		if !dup {
 			seenHashes[h] = append(seenHashes[h], len(uniqueKeys))
-			uniqueKeys = append(uniqueKeys, lv)
+			uniqueKeys = append(uniqueKeys, k)
+		}
+		if cp.opts.NullSemantics == NullSemanticsMongo && lv.Kind == KindArray {
+			for _, elem := range lv.Elems {
+				addUniqueKey(elem)
+			}
+		} else {
+			addUniqueKey(lv)
 		}
 	}
 
@@ -734,7 +739,16 @@ func (cp *CompiledPlan) applyLookup(
 			}
 		}
 		matchScratch = matchScratch[:0]
-		if cp.opts.NullSemantics != NullSemanticsSQL || !lv.IsNullOrMissing() {
+		if cp.opts.NullSemantics == NullSemanticsMongo && lv.Kind == KindArray {
+			for _, elem := range lv.Elems {
+				h := HashValue(elem)
+				for _, m := range foreignMap[h] {
+					if ValuesEqualForGroup(m.key, elem, cp.opts.NullSemantics) {
+						matchScratch = append(matchScratch, m.obj)
+					}
+				}
+			}
+		} else if cp.opts.NullSemantics != NullSemanticsSQL || !lv.IsNullOrMissing() {
 			h := HashValue(lv)
 			for _, m := range foreignMap[h] {
 				if ValuesEqualForGroup(m.key, lv, cp.opts.NullSemantics) {

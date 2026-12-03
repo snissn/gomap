@@ -1009,8 +1009,8 @@ func parseLookupStage(db string, doc wire.Document) (*query.LookupSpec, string, 
 			foreignField = v
 		case "as":
 			v, ok := elem.Value().StringValueOK()
-			if !ok || v == "" || strings.HasPrefix(v, "$") {
-				return nil, "", errors.New("Mongo gateway aggregate $lookup.as must be a non-empty field name")
+			if !ok || v == "" || strings.HasPrefix(v, "$") || strings.Contains(v, ".") {
+				return nil, "", errors.New("Mongo gateway aggregate $lookup.as must be a non-empty top-level field name")
 			}
 			as = v
 		default:
@@ -1400,7 +1400,23 @@ func compileMongoMatchFilter(doc wire.Document, postGroup bool) (*query.Expr, er
 		}
 		root = combineAndExpr(root, sub)
 	}
+	markMatchArrayElem(root)
 	return root, nil
+}
+
+func markMatchArrayElem(e *query.Expr) {
+	if e == nil {
+		return
+	}
+	if e.Kind == query.ExprBinary || e.Kind == query.ExprInList {
+		e.MatchArrayElem = true
+	}
+	markMatchArrayElem(e.Left)
+	markMatchArrayElem(e.Right)
+	markMatchArrayElem(e.Child)
+	for _, a := range e.Args {
+		markMatchArrayElem(a)
+	}
 }
 
 func bsonPredicateValueToQueryValue(field string, v bson.RawValue, postGroup bool) (query.Value, error) {

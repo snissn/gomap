@@ -219,7 +219,7 @@ func Compile(col *collections.Collection, resolver CollectionResolver, plan Quer
 
 	// Stage 4: Lookup reads LocalField (from doc/Unnest/PreProject) and produces As.
 	if plan.Lookup != nil {
-		if plan.Lookup.LocalField != "_id" {
+		if plan.Lookup.LocalField != "_id" || opts.NullSemantics == NullSemanticsMongo {
 			addRowSlot(plan.Lookup.LocalField)
 		}
 		virtualSlots[plan.Lookup.As] = struct{}{}
@@ -324,7 +324,7 @@ func Compile(col *collections.Collection, resolver CollectionResolver, plan Quer
 		}
 	}
 	if plan.Lookup != nil {
-		if plan.Lookup.LocalField == "_id" {
+		if plan.Lookup.LocalField == "_id" && opts.NullSemantics != NullSemanticsMongo {
 			if _, exact := activeVirtual["_id"]; exact {
 				cp.lookupLocalIdx = cp.slotIndex["_id"]
 			} else {

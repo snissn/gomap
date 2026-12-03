@@ -105,6 +105,7 @@ type Expr struct {
 	Child           *Expr
 	List            []Value // ExprInList
 	Negated         bool    // ExprInList, ExprLike, ExprRegex
+	MatchArrayElem  bool    // when true (Mongo $match), scalar comparisons against KindArray use any-element semantics
 	Pattern         string  // ExprLike, ExprRegex
 	CaseInsensitive bool    // ExprLike (ILike), ExprRegex
 	FuncName        string  // ExprFunc
@@ -219,6 +220,7 @@ type CompiledExpr struct {
 	inList          []Value
 	inHasNull       bool
 	negated         bool
+	matchArrayElem  bool
 	patternBytes    []byte
 	caseInsensitive bool
 	re              *regexp.Regexp
@@ -294,7 +296,7 @@ func CompileExpr(e *Expr, resolveSlot func(path string) int, params []Value) (*C
 		if err != nil {
 			return nil, err
 		}
-		return &CompiledExpr{kind: ExprBinary, binOp: e.BinOp, left: l, right: r}, nil
+		return &CompiledExpr{kind: ExprBinary, binOp: e.BinOp, left: l, right: r, matchArrayElem: e.MatchArrayElem}, nil
 
 	case ExprUnary:
 		if e.Child == nil {
@@ -323,11 +325,12 @@ func CompileExpr(e *Expr, resolveSlot func(path string) int, params []Value) (*C
 			}
 		}
 		return &CompiledExpr{
-			kind:      ExprInList,
-			child:     c,
-			inList:    list,
-			inHasNull: hasNull,
-			negated:   e.Negated,
+			kind:           ExprInList,
+			child:          c,
+			inList:         list,
+			inHasNull:      hasNull,
+			negated:        e.Negated,
+			matchArrayElem: e.MatchArrayElem,
 		}, nil
 
 	case ExprLike:
@@ -612,7 +615,7 @@ func (ce *CompiledExpr) evalBinary(tuple []Value, meta RowMeta, arena *ByteArena
 
 	switch ce.binOp {
 	case OpEq, OpNeq, OpLt, OpLte, OpGt, OpGte:
-		if semantics == NullSemanticsMongo && lv.Kind == KindArray && rv.Kind != KindArray {
+		if ce.matchArrayElem && lv.Kind == KindArray && rv.Kind != KindArray {
 			matched := false
 			for _, elem := range lv.Elems {
 				cmp, ok := CompareValues(elem, rv, semantics)
@@ -732,7 +735,7 @@ func (ce *CompiledExpr) evalInList(tuple []Value, meta RowMeta, arena *ByteArena
 		return NullValue(), nil
 	}
 	matched := false
-	if semantics == NullSemanticsMongo && v.Kind == KindArray {
+	if ce.matchArrayElem && v.Kind == KindArray {
 		for _, elem := range v.Elems {
 			for i := range ce.inList {
 				if cmp, ok := CompareValues(elem, ce.inList[i], semantics); ok && cmp == 0 {
