@@ -703,11 +703,7 @@ func applyOpsToMap(m map[string]any, ops []compiledUpdateOp) error {
 		case updateOpInc:
 			cur, exists := getNestedMap(m, op.Path)
 			if !exists || cur == nil {
-				if op.IsFloat {
-					setNestedMap(m, op.Path, op.DeltaF64)
-				} else {
-					setNestedMap(m, op.Path, op.DeltaI64)
-				}
+				// SQL arithmetic: NULL + delta remains NULL (missing stays unchanged).
 				continue
 			}
 			switch cv := cur.(type) {

@@ -297,6 +297,9 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 					SourceColIdx: srcIdx,
 					Field:        fField,
 				})
+				if item.Alias != "" {
+					c.aliasToExpr[item.Alias] = query.Field(c.joinAlias + "." + fField)
+				}
 				continue
 			}
 		}
@@ -929,11 +932,17 @@ func (c *selectCompiler) registerAggregate(fn *FuncExpr) (*query.Expr, error) {
 		if len(fn.Args) != 1 {
 			return nil, fmt.Errorf("%w: SUM requires 1 argument", ErrSyntax)
 		}
+		if fn.Distinct {
+			return nil, fmt.Errorf("%w: SUM(DISTINCT ...) is not supported", ErrUnsupportedSQL)
+		}
 		op = query.AggSum
 		argExpr, err = c.lowerExpr(fn.Args[0], false)
 	case "AVG":
 		if len(fn.Args) != 1 {
 			return nil, fmt.Errorf("%w: AVG requires 1 argument", ErrSyntax)
+		}
+		if fn.Distinct {
+			return nil, fmt.Errorf("%w: AVG(DISTINCT ...) is not supported", ErrUnsupportedSQL)
 		}
 		op = query.AggAvg
 		argExpr, err = c.lowerExpr(fn.Args[0], false)

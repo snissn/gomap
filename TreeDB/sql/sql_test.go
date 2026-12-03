@@ -1247,3 +1247,85 @@ func TestSQLReviewFixesRound1(t *testing.T) {
 		_ = rows2.Close()
 	})
 }
+
+func TestSQLReviewFixesRound2(t *testing.T) {
+	t.Run("RejectSumAndAvgDistinct", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "nums"}); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		db := tdbsql.OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+
+		for _, q := range []string{
+			`SELECT SUM(DISTINCT x) FROM nums`,
+			`SELECT AVG(DISTINCT x) FROM nums`,
+		} {
+			_, err := db.Query(q)
+			if !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+				t.Fatalf("query %q: expected ErrUnsupportedSQL, got %v", q, err)
+			}
+		}
+	})
+
+	t.Run("OrderByAliasedJoinedField", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+		for _, name := range []string{"posts", "authors"} {
+			if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: name}); err != nil {
+				t.Fatalf("create %s: %v", name, err)
+			}
+		}
+		db := tdbsql.OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+
+		if _, err := db.Exec(`INSERT INTO authors (_id, name) VALUES ('a1', 'Zoe'), ('a2', 'Alice')`); err != nil {
+			t.Fatalf("insert authors: %v", err)
+		}
+		if _, err := db.Exec(`INSERT INTO posts (_id, uid) VALUES ('p1', 'a1'), ('p2', 'a2')`); err != nil {
+			t.Fatalf("insert posts: %v", err)
+		}
+		var first string
+		if err := db.QueryRow(`SELECT a.name AS n FROM posts p JOIN authors a ON p.uid = a._id ORDER BY n ASC LIMIT 1`).Scan(&first); err != nil {
+			t.Fatalf("query: %v", err)
+		}
+		if first != "Alice" {
+			t.Fatalf("got %q, want Alice", first)
+		}
+	})
+
+	t.Run("IncrementPreservesNull", func(t *testing.T) {
+		for _, fmtOpt := range []collections.DocumentFormat{
+			collections.DocumentFormatJSON,
+			collections.DocumentFormatBSON,
+		} {
+			t.Run(string(fmtOpt), func(t *testing.T) {
+				mgr, cleanup := openTestManager(t)
+				defer cleanup()
+				if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+					Name:    "emps",
+					Options: collections.CollectionOptions{DocumentFormat: fmtOpt},
+				}); err != nil {
+					t.Fatalf("create: %v", err)
+				}
+				db := tdbsql.OpenDB(mgr)
+				defer func() { _ = db.Close() }()
+
+				if _, err := db.Exec(`INSERT INTO emps (_id, x) VALUES ('e1', NULL)`); err != nil {
+					t.Fatalf("insert: %v", err)
+				}
+				if _, err := db.Exec(`UPDATE emps SET x = x + 1 WHERE _id = 'e1'`); err != nil {
+					t.Fatalf("update: %v", err)
+				}
+				var x stdsql.NullInt64
+				if err := db.QueryRow(`SELECT x FROM emps WHERE _id = 'e1'`).Scan(&x); err != nil {
+					t.Fatalf("select: %v", err)
+				}
+				if x.Valid {
+					t.Fatalf("expected NULL x after NULL + 1, got %d", x.Int64)
+				}
+			})
+		}
+	})
+}
