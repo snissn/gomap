@@ -4549,3 +4549,33 @@ func TestMongoGatewayAggregateReviewFixesRound39(t *testing.T) {
 		}
 	})
 }
+
+func TestMongoGatewayAggregateReviewFixesRound43(t *testing.T) {
+	_, client, cleanup := startOfficialDriverServerWithOptions(t, collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	coll := client.Database("r43agg").Collection("bin_regex")
+	if _, err := coll.InsertMany(ctx, []any{
+		bson.D{{Key: "_id", Value: "bin"}, {Key: "b", Value: bson.Binary{Subtype: 0, Data: []byte("abc")}}},
+		bson.D{{Key: "_id", Value: "str"}, {Key: "b", Value: "abc"}},
+	}); err != nil {
+		t.Fatalf("InsertMany: %v", err)
+	}
+	cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+		{{Key: "$match", Value: bson.D{{Key: "b", Value: bson.D{{Key: "$regex", Value: "abc"}}}}}},
+		{{Key: "$set", Value: bson.D{{Key: "z", Value: int32(1)}}}},
+	})
+	if err != nil {
+		t.Fatalf("Aggregate: %v", err)
+	}
+	var rows []bson.M
+	if err := cur.All(ctx, &rows); err != nil {
+		t.Fatalf("All: %v", err)
+	}
+	if len(rows) != 1 || rows[0]["_id"] != "str" {
+		t.Fatalf("expected only string doc to match $regex, got %+v", rows)
+	}
+}

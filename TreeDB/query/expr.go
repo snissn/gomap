@@ -1138,7 +1138,7 @@ func (ce *CompiledExpr) evalRegex(tuple []Value, meta RowMeta, arena *ByteArena,
 		}
 		return BoolValue(matched), nil
 	}
-	if v.Kind != KindString && v.Kind != KindBytes {
+	if v.Kind != KindString && (semantics == NullSemanticsMongo || v.Kind != KindBytes) {
 		return BoolValue(ce.negated), nil
 	}
 	matched := ce.re.Match(v.Bytes)
