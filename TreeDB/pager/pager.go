@@ -74,12 +74,14 @@ type Pager struct {
 	durableFileSize atomic.Int64
 	dirtyMu         sync.Mutex // serializes GetForWrite dirtyChunks.set under p.mu.RLock (lock order: p.mu -> p.dirtyMu)
 	dirtyChunks     dirtyChunkBits
-	closing         bool
-	mu              sync.RWMutex
-	allocMu         sync.Mutex
-	path            string
-	readOnly        bool
-	memoryOnly      bool
+	// Browser-only lock serializes buffered writes and physical retirement.
+	mappingIO  mappedWritebackMutex
+	closing    bool
+	mu         sync.RWMutex
+	allocMu    sync.Mutex
+	path       string
+	readOnly   bool
+	memoryOnly bool
 	// pageIDBase gives private overlay pagers a disjoint logical ID namespace.
 	// IDs below the base are read through fallback and are never writable here.
 	pageIDBase         uint64
@@ -1156,6 +1158,18 @@ func (p *Pager) syncIndexDataWithStableFileAtPath(file *os.File, path string, w 
 	return p.syncDirtyChunksWithFileWork(true, 0, file, w, true, callerRecords, callerBytes, path)
 }
 
+// p.mu must protect the mapped directory. Native memory mappings already
+// back the file even if retired; a retired buffered browser chunk did not.
+func (p *Pager) syncDirtyChunk(idx int) error {
+	if idx >= len(p.chunks) || len(p.chunks[idx]) == 0 {
+		if bufferedMappedWriteback {
+			return fmt.Errorf("pager: buffered dirty chunk %d retired before writeback", idx)
+		}
+		return nil
+	}
+	return syncMappedRange(p.file, int64(idx)*p.chunkSize, p.chunks[idx])
+}
+
 func (p *Pager) syncDirtyChunks(syncFile bool, firstChunk int) error {
 	return p.syncDirtyChunksWithFile(syncFile, firstChunk, nil)
 }
@@ -1174,7 +1188,13 @@ func (p *Pager) syncDirtyChunksWithFileWork(syncFile bool, firstChunk int, syncT
 	if p.memoryOnly {
 		return true, nil
 	}
+	p.mappingIO.Lock()
+	defer p.mappingIO.Unlock()
 	p.mu.Lock()
+	if bufferedMappedWriteback && p.closing {
+		p.mu.Unlock()
+		return false, errors.New("pager: buffered index is closing")
+	}
 	path := p.path
 	if len(indexPath) != 0 {
 		path = indexPath[0]
@@ -1188,6 +1208,11 @@ func (p *Pager) syncDirtyChunksWithFileWork(syncFile bool, firstChunk int, syncT
 	workers := min(uint64(max(1, concurrency)), n)
 	records := uint64(5) + 4*span + 5*n + workers
 	traffic := uint64(4096) + 128*span + 256*n + 1024*workers
+	if bufferedMappedWriteback {
+		// Unlike mmap, draining a buffered chunk copies the file bytes across
+		// the Go/JS boundary. Charge the conservative whole dirty extent.
+		traffic += n * uint64(p.chunkSize)
+	}
 	if indexCut {
 		traffic += uint64(len(path))*8 + 2048
 	}
@@ -1289,11 +1314,9 @@ func (p *Pager) syncDirtyChunksWithFileWork(syncFile bool, firstChunk int, syncT
 		concurrency := int(p.syncConcurrency.Load())
 		if concurrency <= 1 || len(toSync) <= 1 {
 			for _, idx := range toSync {
-				if idx < len(p.chunks) {
-					if err := msyncFile(p.chunks[idx]); err != nil {
-						syncErr = err
-						break // Stop on first error
-					}
+				if err := p.syncDirtyChunk(idx); err != nil {
+					syncErr = err
+					break // Stop on first error
 				}
 			}
 		} else {
@@ -1310,10 +1333,7 @@ func (p *Pager) syncDirtyChunksWithFileWork(syncFile bool, firstChunk int, syncT
 				go func() {
 					defer wg.Done()
 					for idx := range jobs {
-						if idx >= len(p.chunks) {
-							continue
-						}
-						if err := msyncFile(p.chunks[idx]); err != nil {
+						if err := p.syncDirtyChunk(idx); err != nil {
 							select {
 							case errCh <- err:
 							default:
@@ -1450,6 +1470,8 @@ func (p *Pager) SyncPagesWithStableFileWithWork(file *os.File, pageIDs []uint64,
 	return p.SyncPagesWithStableFileWithCallerControl(file, pageIDs, w, 0, 0)
 }
 func (p *Pager) SyncPagesWithStableFileWithCallerControl(file *os.File, pageIDs []uint64, w *iterator.OrdinalScanWork, callerRecords, callerBytes uint64) (done bool, err error) {
+	p.mappingIO.Lock()
+	defer p.mappingIO.Unlock()
 	if p.readOnly {
 		return false, ErrReadOnly
 	}
@@ -1551,7 +1573,7 @@ func (p *Pager) SyncPagesWithStableFileWithCallerControl(file *os.File, pageIDs 
 	}
 	if !handled && mappedRangeSyncRequired() {
 		for _, r := range ranges {
-			err := msyncFile(p.chunks[r.chunk][r.start:r.end])
+			err := syncMappedRange(syncHandle, int64(r.chunk)*p.chunkSize+int64(r.start), p.chunks[r.chunk][r.start:r.end])
 			if err != nil {
 				p.mu.RUnlock()
 				return false, err
