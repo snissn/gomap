@@ -122,6 +122,10 @@ func (s *Server) satisfyMutationAckPolicy(sections []iwire.Section, col *collect
 	if err != nil {
 		return false, err
 	}
+	return s.satisfyMutationAckPolicyValue(ack, col)
+}
+
+func (s *Server) satisfyMutationAckPolicyValue(ack iwire.AckPolicy, col *collections.Collection) (bool, error) {
 	switch ack {
 	case iwire.AckVisible:
 		return false, nil
@@ -179,16 +183,52 @@ func (s *Server) handleDropCollection(state *connState, sections []iwire.Section
 	if err := managerRequired(s.collections); err != nil {
 		return nil, err
 	}
-	if _, err := s.admitMutationAckPolicy(sections); err != nil {
-		return nil, err
+	var (
+		rawRef []byte
+		hasRef bool
+		rawAck []byte
+		hasAck bool
+	)
+	for _, sec := range sections {
+		switch sec.ID {
+		case iwire.SectionCollectionRef:
+			if hasRef {
+				return nil, protocolError(iwire.ErrInvalidCommand, "duplicate singleton section %d", iwire.SectionCollectionRef)
+			}
+			rawRef = sec.Bytes
+			hasRef = true
+		case iwire.SectionAckPolicy:
+			if hasAck {
+				return nil, protocolError(iwire.ErrInvalidCommand, "duplicate singleton section %d", iwire.SectionAckPolicy)
+			}
+			rawAck = sec.Bytes
+			hasAck = true
+		}
 	}
-	rawRef, ok, err := singletonSection(sections, iwire.SectionCollectionRef)
-	if err != nil {
-		return nil, err
+	ack := s.defaultAckPolicy
+	if hasAck {
+		v, n := binary.Uvarint(rawAck)
+		if n <= 0 || n != len(rawAck) {
+			return nil, protocolError(iwire.ErrMalformedFrame, "invalid ack_policy")
+		}
+		ack = iwire.AckPolicy(v)
 	}
-	if !ok {
+	switch ack {
+	case iwire.AckVisible, iwire.AckFlushed:
+	case iwire.AckSynced:
+		if err := s.admitSyncedAck(); err != nil {
+			return nil, err
+		}
+	case iwire.AckRaftCommitted:
+		return nil, protocolError(iwire.ErrDurabilityUnavailable, "raft_committed ack requires replicated cluster")
+	default:
+		return nil, protocolError(iwire.ErrInvalidCommand, "unsupported ack policy %d", ack)
+	}
+	if !hasRef {
 		return nil, protocolError(iwire.ErrInvalidCommand, "drop_collection missing collection_ref")
 	}
+	s.metadataMu.Lock()
+	defer s.metadataMu.Unlock()
 	name, _, err := decodeCollectionRef(state, rawRef)
 	if err != nil {
 		return nil, err
@@ -201,7 +241,7 @@ func (s *Server) handleDropCollection(state *connState, sections []iwire.Section
 		s.catalogVersion.Add(1)
 		s.invalidateDroppedCollections(state, name)
 	}
-	if _, err := s.satisfyMutationAckPolicy(sections, nil); err != nil {
+	if _, err := s.satisfyMutationAckPolicyValue(ack, nil); err != nil {
 		return nil, err
 	}
 	var dst []byte
@@ -239,7 +279,8 @@ func (s *Server) handleDropCollectionsByPrefix(state *connState, sections []iwir
 	if err := managerRequired(s.collections); err != nil {
 		return nil, err
 	}
-	if _, err := s.admitMutationAckPolicy(sections); err != nil {
+	ack, err := s.admitMutationAckPolicy(sections)
+	if err != nil {
 		return nil, err
 	}
 	rawRef, ok, err := singletonSection(sections, iwire.SectionCollectionRef)
@@ -249,6 +290,8 @@ func (s *Server) handleDropCollectionsByPrefix(state *connState, sections []iwir
 	if !ok {
 		return nil, protocolError(iwire.ErrInvalidCommand, "drop_collections_by_prefix missing collection_ref")
 	}
+	s.metadataMu.Lock()
+	defer s.metadataMu.Unlock()
 	prefix, _, err := decodeCollectionRef(state, rawRef)
 	if err != nil {
 		return nil, err
@@ -261,7 +304,7 @@ func (s *Server) handleDropCollectionsByPrefix(state *connState, sections []iwir
 		s.catalogVersion.Add(1)
 		s.invalidateDroppedCollections(state, dropped...)
 	}
-	if _, err := s.satisfyMutationAckPolicy(sections, nil); err != nil {
+	if _, err := s.satisfyMutationAckPolicyValue(ack, nil); err != nil {
 		return nil, err
 	}
 	return []iwire.Section{{
@@ -345,7 +388,7 @@ func (s *Server) handleMutateDocuments(ctx context.Context, state *connState, se
 	if err != nil {
 		return nil, err
 	}
-	if _, err := s.satisfyMutationAckPolicy(sections, col); err != nil {
+	if _, err := s.satisfyMutationAckPolicyValue(ack, col); err != nil {
 		return nil, err
 	}
 	var resBuf [64]byte
@@ -357,7 +400,8 @@ func (s *Server) handleMutateDocuments(ctx context.Context, state *connState, se
 }
 
 func (s *Server) handleDeleteByFilter(ctx context.Context, state *connState, sections []iwire.Section) ([]byte, error) {
-	if _, err := s.admitMutationAckPolicy(sections); err != nil {
+	ack, err := s.admitMutationAckPolicy(sections)
+	if err != nil {
 		return nil, err
 	}
 	_, col, err := s.openCollectionRef(state, sections)
@@ -379,7 +423,7 @@ func (s *Server) handleDeleteByFilter(ctx context.Context, state *connState, sec
 	if err != nil {
 		return nil, err
 	}
-	if _, err := s.satisfyMutationAckPolicy(sections, col); err != nil {
+	if _, err := s.satisfyMutationAckPolicyValue(ack, col); err != nil {
 		return nil, err
 	}
 	var varintBuf [16]byte
@@ -411,7 +455,8 @@ func (s *Server) maxFindAndModifyDocumentBytes(req collections.FindAndModifyRequ
 }
 
 func (s *Server) handleFindAndModify(ctx context.Context, state *connState, sections []iwire.Section) ([]byte, error) {
-	if _, err := s.admitMutationAckPolicy(sections); err != nil {
+	ack, err := s.admitMutationAckPolicy(sections)
+	if err != nil {
 		return nil, err
 	}
 	_, col, err := s.openCollectionRef(state, sections)
@@ -440,7 +485,7 @@ func (s *Server) handleFindAndModify(ctx context.Context, state *connState, sect
 	if err != nil {
 		return nil, err
 	}
-	if _, err := s.satisfyMutationAckPolicy(sections, col); err != nil {
+	if _, err := s.satisfyMutationAckPolicyValue(ack, col); err != nil {
 		return nil, err
 	}
 	resPayload := appendFindAndModifyResult(nil, res)

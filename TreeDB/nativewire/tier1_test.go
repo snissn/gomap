@@ -2401,3 +2401,308 @@ func BenchmarkNativeWireConcurrentMutate(b *testing.B) {
 		})
 	}
 }
+
+func TestNativeWireDropRecreateAndDeleteAcrossProfilesAndFormats(t *testing.T) {
+	type profileCase struct {
+		name       string
+		commandWAL bool
+		durability backenddb.DurabilityMode
+		checkpoint bool
+	}
+	profiles := []profileCase{
+		{
+			name:       "command_wal_durable",
+			commandWAL: true,
+			durability: backenddb.DurabilityDurable,
+		},
+		{
+			name:       "command_wal_relaxed",
+			commandWAL: true,
+			durability: backenddb.DurabilityWALOnRelaxed,
+		},
+		{
+			name:       "no_wal_fast",
+			commandWAL: false,
+			durability: backenddb.DurabilityWALOffRelaxed,
+			checkpoint: true,
+		},
+	}
+	formats := []collections.DocumentFormat{
+		collections.DocumentFormatBSON,
+		collections.DocumentFormatJSON,
+		collections.DocumentFormatTemplateV1,
+	}
+
+	openNativeWire := func(t *testing.T, dir string, pc profileCase) (*Client, func()) {
+		t.Helper()
+		db, err := backenddb.Open(backenddb.Options{
+			Dir:        dir,
+			CommandWAL: pc.commandWAL,
+			Durability: pc.durability,
+		})
+		if err != nil {
+			t.Fatalf("backenddb.Open(%s): %v", pc.name, err)
+		}
+		mgr := collections.NewCollectionManager(db)
+		srv := NewServer(ServerOptions{
+			Collections: mgr,
+			Backend:     db,
+		})
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		client, closeClient, err := NewInProcessClient(ctx, srv)
+		cancel()
+		if err != nil {
+			_ = srv.Close()
+			_ = mgr.Close()
+			_ = db.Close()
+			t.Fatalf("NewInProcessClient: %v", err)
+		}
+		cleanup := func() {
+			_ = closeClient()
+			_ = srv.Close()
+			_ = mgr.Close()
+			_ = db.Close()
+		}
+		return client, cleanup
+	}
+
+	for _, pc := range profiles {
+		for _, format := range formats {
+			t.Run(pc.name+"/"+string(format), func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+				defer cancel()
+				dir := t.TempDir()
+
+				client, close1 := openNativeWire(t, dir, pc)
+				scratchName := "app.drop_recreate_" + string(format)
+				liveName := "app.delete_live_" + string(format)
+
+				scratchMeta := collections.CollectionMeta{
+					Name: scratchName,
+					Options: collections.CollectionOptions{
+						DocumentFormat: format,
+					},
+				}
+				seedIDs := make([][]byte, 8)
+				seedDocs := make([][]byte, 8)
+				for i := range seedIDs {
+					id := fmt.Sprintf("s%d", i)
+					seedIDs[i] = []byte(id)
+					seedDocs[i] = encodeWireTestDoc(t, format, fmt.Sprintf(`{"_id":%q,"v":"seed-%d"}`, id, i))
+				}
+
+				// 3 drop+recreate cycles without explicit flush between insert and drop.
+				for cycle := 0; cycle < 3; cycle++ {
+					if _, err := client.CreateCollection(ctx, scratchMeta); err != nil {
+						close1()
+						t.Fatalf("cycle %d CreateCollection: %v", cycle, err)
+					}
+					if err := client.InsertBatchNoResult(ctx, scratchName, format, seedIDs, seedDocs, AckVisible); err != nil {
+						close1()
+						t.Fatalf("cycle %d InsertBatchNoResult: %v", cycle, err)
+					}
+					dropped, err := client.DropCollection(ctx, scratchName)
+					if err != nil || !dropped {
+						close1()
+						t.Fatalf("cycle %d DropCollection=(%v,%v), want (true,nil)", cycle, dropped, err)
+					}
+				}
+				// Dropping a non-existent collection returns (false, nil).
+				if dropped, err := client.DropCollection(ctx, scratchName); err != nil || dropped {
+					close1()
+					t.Fatalf("second DropCollection=(%v,%v), want (false,nil)", dropped, err)
+				}
+
+				// Recreate scratchName and verify no prior-incarnation docs leaked.
+				if _, err := client.CreateCollection(ctx, scratchMeta); err != nil {
+					close1()
+					t.Fatalf("recreate CreateCollection: %v", err)
+				}
+				_, present, err := client.GetMany(ctx, scratchName, seedIDs[:2])
+				if err != nil {
+					close1()
+					t.Fatalf("GetMany after recreate: %v", err)
+				}
+				for i, p := range present {
+					if p {
+						close1()
+						t.Fatalf("doc %d leaked across drop+recreate", i)
+					}
+				}
+
+				// Exercise single-id and multi-id DeleteBatch on an indexed collection.
+				liveMeta := collections.CollectionMeta{
+					Name: liveName,
+					Options: collections.CollectionOptions{
+						DocumentFormat: format,
+					},
+					Indexes: []collections.IndexDefinition{
+						{Name: "tag_1", Field: "tag", ValueType: collections.IndexValueString},
+					},
+				}
+				if _, err := client.CreateCollection(ctx, liveMeta); err != nil {
+					close1()
+					t.Fatalf("CreateCollection live: %v", err)
+				}
+				liveIDs := [][]byte{[]byte("d0"), []byte("d1"), []byte("d2"), []byte("d3")}
+				liveDocs := [][]byte{
+					encodeWireTestDoc(t, format, `{"_id":"d0","tag":"t0"}`),
+					encodeWireTestDoc(t, format, `{"_id":"d1","tag":"t1"}`),
+					encodeWireTestDoc(t, format, `{"_id":"d2","tag":"t2"}`),
+					encodeWireTestDoc(t, format, `{"_id":"d3","tag":"t3"}`),
+				}
+				if _, err := client.InsertBatch(ctx, liveName, format, liveIDs, liveDocs, AckVisible); err != nil {
+					close1()
+					t.Fatalf("InsertBatch live: %v", err)
+				}
+				if err := client.FlushCollection(ctx, liveName); err != nil {
+					close1()
+					t.Fatalf("FlushCollection live: %v", err)
+				}
+				if deleted, err := client.DeleteBatch(ctx, liveName, [][]byte{[]byte("d0")}, AckVisible); err != nil || deleted != 1 {
+					close1()
+					t.Fatalf("DeleteBatch(single)=(%d,%v), want (1,nil)", deleted, err)
+				}
+				if deleted, err := client.DeleteBatch(ctx, liveName, [][]byte{[]byte("d1"), []byte("d2")}, AckVisible); err != nil || deleted != 2 {
+					close1()
+					t.Fatalf("DeleteBatch(multi)=(%d,%v), want (2,nil)", deleted, err)
+				}
+				if deleted, err := client.DeleteBatch(ctx, liveName, [][]byte{[]byte("d0")}, AckVisible); err != nil || deleted != 0 {
+					close1()
+					t.Fatalf("DeleteBatch(missing)=(%d,%v), want (0,nil)", deleted, err)
+				}
+				if pc.checkpoint {
+					if err := client.Checkpoint(ctx); err != nil {
+						close1()
+						t.Fatalf("Checkpoint: %v", err)
+					}
+				}
+				close1()
+
+				// Reopen and verify durable/relaxed/fast post-reopen state.
+				client2, close2 := openNativeWire(t, dir, pc)
+				defer close2()
+
+				_, present2, err := client2.GetMany(ctx, scratchName, seedIDs[:2])
+				if err != nil {
+					t.Fatalf("reopen GetMany scratch: %v", err)
+				}
+				for i, p := range present2 {
+					if p {
+						t.Fatalf("reopen: doc %d leaked in recreated scratch collection", i)
+					}
+				}
+				_, livePresent, err := client2.GetMany(ctx, liveName, liveIDs)
+				if err != nil {
+					t.Fatalf("reopen GetMany live: %v", err)
+				}
+				wantPresent := []bool{false, false, false, true}
+				for i, want := range wantPresent {
+					if livePresent[i] != want {
+						t.Fatalf("reopen live doc d%d present=%v, want %v", i, livePresent[i], want)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestNativeWireDropRecreateAndDeleteConcurrentRace(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	dir := t.TempDir()
+	db, err := backenddb.Open(backenddb.Options{
+		Dir:        dir,
+		CommandWAL: false,
+		Durability: backenddb.DurabilityWALOffRelaxed,
+	})
+	if err != nil {
+		t.Fatalf("backenddb.Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	mgr := collections.NewCollectionManager(db)
+	defer func() { _ = mgr.Close() }()
+	srv := NewServer(ServerOptions{Collections: mgr, Backend: db})
+	defer func() { _ = srv.Close() }()
+
+	c1, cl1, err := NewInProcessClient(ctx, srv)
+	if err != nil {
+		t.Fatalf("NewInProcessClient 1: %v", err)
+	}
+	defer func() { _ = cl1() }()
+	c2, cl2, err := NewInProcessClient(ctx, srv)
+	if err != nil {
+		t.Fatalf("NewInProcessClient 2: %v", err)
+	}
+	defer func() { _ = cl2() }()
+
+	const liveName = "app.race_delete"
+	if _, err := c1.CreateCollection(ctx, collections.CollectionMeta{
+		Name:    liveName,
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+	}); err != nil {
+		t.Fatalf("CreateCollection live: %v", err)
+	}
+	ids := make([][]byte, 32)
+	docs := make([][]byte, 32)
+	for i := range ids {
+		id := fmt.Sprintf("r%02d", i)
+		ids[i] = []byte(id)
+		docs[i] = []byte(fmt.Sprintf(`{"_id":%q,"n":%d}`, id, i))
+	}
+	if _, err := c1.InsertBatch(ctx, liveName, collections.DocumentFormatJSON, ids, docs, AckVisible); err != nil {
+		t.Fatalf("InsertBatch live: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 2)
+
+	// Worker 1: repeatedly create + insert + drop a scratch collection.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		scratchMeta := collections.CollectionMeta{
+			Name:    "app.race_scratch",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+		}
+		for i := 0; i < 20; i++ {
+			if _, err := c1.CreateCollection(ctx, scratchMeta); err != nil {
+				errCh <- fmt.Errorf("create %d: %w", i, err)
+				return
+			}
+			if err := c1.InsertBatchNoResult(ctx, scratchMeta.Name, collections.DocumentFormatJSON, ids[:4], docs[:4], AckVisible); err != nil {
+				errCh <- fmt.Errorf("insert %d: %w", i, err)
+				return
+			}
+			if _, err := c1.DropCollection(ctx, scratchMeta.Name); err != nil {
+				errCh <- fmt.Errorf("drop %d: %w", i, err)
+				return
+			}
+		}
+	}()
+
+	// Worker 2: delete documents concurrently on liveName.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < len(ids); i++ {
+			for attempt := 0; attempt < 16; attempt++ {
+				_, err := c2.DeleteBatch(ctx, liveName, ids[i:i+1], AckVisible)
+				if err == nil {
+					break
+				}
+				if !isRemoteError(err, iwire.ErrCatalogVersionMismatch) {
+					errCh <- fmt.Errorf("delete %d: %w", i, err)
+					return
+				}
+			}
+		}
+	}()
+
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+}
