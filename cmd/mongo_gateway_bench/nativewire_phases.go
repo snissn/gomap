@@ -376,6 +376,15 @@ func runNativeWireCoreAndTier1Phases(ctx context.Context, cfg config, target *be
 		result.Phases = append(result.Phases, tier1Results...)
 	}
 
+	// 8b. Tier 2 query predicate phases over nativewire across template-v1, bson, json
+	if len(cfg.Tier2Phases) > 0 {
+		tier2Results, err := runTier2NativeWirePhases(ctx, cfg, target, profiler, client, collName)
+		if err != nil {
+			return err
+		}
+		result.Phases = append(result.Phases, tier2Results...)
+	}
+
 	// 9. id_delete_one
 	if cfg.Deletes > 0 {
 		// Prime client's cached catalog version once before timing deletes so
@@ -1012,7 +1021,7 @@ func runTier1DirectPhases(ctx context.Context, cfg config, target *benchTarget, 
 	srv := nativewire.NewServer(nativewire.ServerOptions{
 		Collections:      target.collections,
 		Backend:          target.db,
-		MaxScanDocuments: max(1, cfg.Documents, cfg.Tier1Ops, 2000),
+		MaxScanDocuments: max(1, cfg.Documents, cfg.Tier1Ops, cfg.Tier2Ops, 2000),
 	})
 	defer func() { _ = srv.Close() }()
 

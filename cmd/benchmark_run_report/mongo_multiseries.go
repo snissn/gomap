@@ -217,15 +217,35 @@ func mongoLoadProducerMultiSeries(loadRows []mongoSummaryRow, idx int, counts []
 }
 
 func renderMongoTier1Section(b *strings.Builder, rows []mongoSummaryRow) {
-	var tier1Rows []mongoSummaryRow
+	renderMongoTierSection(
+		b,
+		rows,
+		"tier1_",
+		"MongoDB Compatibility Tier 1 Phases",
+		"Side-by-side throughput (ops/sec) and speedup vs MongoDB across all Tier 1 compatibility phases ($inc, findAndModify, filtered count, estimatedDocumentCount, indexed distinct, updateMany, drop+recreate, wire compression, extended update operators, sorted remove, and retryable writes).",
+	)
+}
+
+func renderMongoTier2Section(b *strings.Builder, rows []mongoSummaryRow) {
+	renderMongoTierSection(
+		b,
+		rows,
+		"tier2_",
+		"MongoDB Compatibility Tier 2 Query Predicate Phases",
+		"Side-by-side throughput (ops/sec) and speedup vs MongoDB across Tier 2 query predicate phases (anchored prefix $regex index pushdown, $elemMatch, combined $type/$size/$all/$mod, and logical $or/$nor/$not/$ne/$nin/$exists).",
+	)
+}
+
+func renderMongoTierSection(b *strings.Builder, rows []mongoSummaryRow, phasePrefix, title, subtitle string) {
+	var tierRows []mongoSummaryRow
 	phaseSet := make(map[string]struct{})
 	for _, r := range rows {
-		if strings.HasPrefix(r.Phase, "tier1_") {
-			tier1Rows = append(tier1Rows, r)
+		if strings.HasPrefix(r.Phase, phasePrefix) {
+			tierRows = append(tierRows, r)
 			phaseSet[r.Phase] = struct{}{}
 		}
 	}
-	if len(tier1Rows) == 0 {
+	if len(tierRows) == 0 {
 		return
 	}
 	phases := make([]string, 0, len(phaseSet))
@@ -233,11 +253,11 @@ func renderMongoTier1Section(b *strings.Builder, rows []mongoSummaryRow) {
 		phases = append(phases, p)
 	}
 	sort.Strings(phases)
-	configs := distinctMongoTreeDBConfigs(tier1Rows)
+	configs := distinctMongoTreeDBConfigs(tierRows)
 	single := len(configs) <= 1
 
-	b.WriteString("<div class=\"chart-group\"><h3>MongoDB Compatibility Tier 1 Phases</h3>")
-	b.WriteString("<p class=\"subtle\">Side-by-side throughput (ops/sec) and speedup vs MongoDB across all Tier 1 compatibility phases ($inc, findAndModify, filtered count, estimatedDocumentCount, indexed distinct, updateMany, drop+recreate, wire compression, extended update operators, sorted remove, and retryable writes).</p>")
+	b.WriteString("<div class=\"chart-group\"><h3>" + esc(title) + "</h3>")
+	b.WriteString("<p class=\"subtle\">" + esc(subtitle) + "</p>")
 
 	headers := []string{"indexes", "phase", "MongoDB ops/s"}
 	numCols := []int{0, 2}
@@ -248,13 +268,13 @@ func renderMongoTier1Section(b *strings.Builder, rows []mongoSummaryRow) {
 		numCols = append(numCols, colOps, colOps+1)
 	}
 
-	indexes := mongoDistinctIndexCounts(tier1Rows)
+	indexes := mongoDistinctIndexCounts(tierRows)
 	var body [][]string
 	for _, idx := range indexes {
 		for _, phase := range phases {
 			var mongoOps float64
 			byCfg := make(map[string]mongoSummaryRow, len(configs))
-			for _, r := range tier1Rows {
+			for _, r := range tierRows {
 				if r.SecondaryIndexes != idx || r.Phase != phase {
 					continue
 				}
