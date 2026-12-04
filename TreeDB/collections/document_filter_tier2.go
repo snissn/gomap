@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/bits"
 	"regexp"
 	"regexp/syntax"
 	"strings"
@@ -417,12 +418,25 @@ func (p *compiledFieldPredicate) pathSegments() []string {
 	return p.inlineSegs[:p.inlineSegLen]
 }
 
+func (p *compiledFieldPredicate) firstSegment() string {
+	if p.segs != nil {
+		return p.segs[0]
+	}
+	return p.inlineSegs[0]
+}
+
+func (p *compiledFieldPredicate) isSingleSegment() bool {
+	return p.segs == nil && p.inlineSegLen == 1
+}
+
 type compiledDocumentFilter struct {
 	predicates       []compiledFieldPredicate
 	or               []*compiledDocumentFilter
 	nor              []*compiledDocumentFilter
 	not              *compiledDocumentFilter
 	requiresDocument bool
+	jsonSinglePass   bool
+	jsonAllPredMask  uint64
 }
 
 func compileDocumentFilter(f DocumentFilter) (*compiledDocumentFilter, error) {
@@ -557,6 +571,24 @@ func compileDocumentFilterDepth(f DocumentFilter, depth int, allowEmptyField boo
 				dst.modRemainder = src.ModRemainder
 			default:
 				return nil, fmt.Errorf("collections: unsupported filter op %d", src.Op)
+			}
+		}
+	}
+
+	if len(cf.predicates) >= 2 && len(cf.predicates) <= 64 {
+		allHaveField := true
+		for i := range cf.predicates {
+			if cf.predicates[i].field == "" {
+				allHaveField = false
+				break
+			}
+		}
+		if allHaveField {
+			cf.jsonSinglePass = true
+			if len(cf.predicates) == 64 {
+				cf.jsonAllPredMask = ^uint64(0)
+			} else {
+				cf.jsonAllPredMask = (uint64(1) << uint(len(cf.predicates))) - 1
 			}
 		}
 	}
@@ -1043,7 +1075,340 @@ func (p *compiledFieldPredicate) matchBSONValue(val bsoncore.Value) (bool, error
 
 // --- Compiled JSON / Template-V1 Evaluation ---
 
+func filterSkipJSONWhitespace(raw []byte, pos int) int {
+	for pos < len(raw) {
+		switch raw[pos] {
+		case ' ', '\t', '\r', '\n':
+			pos++
+		default:
+			return pos
+		}
+	}
+	return pos
+}
+
+// scanJSONStringEnd scans a JSON string starting right after the opening '"'.
+// It returns the index right after the closing '"', or -1 if malformed.
+func filterScanJSONStringEnd(raw []byte, pos int) (int, bool) {
+	hasEscape := false
+	for i := pos; i < len(raw); i++ {
+		c := raw[i]
+		if c == '"' {
+			return i + 1, hasEscape
+		}
+		if c == '\\' {
+			hasEscape = true
+			i++
+			if i >= len(raw) {
+				return -1, true
+			}
+		}
+	}
+	return -1, hasEscape
+}
+
+func filterScanJSONBlockEnd(raw []byte, start int, openCh, closeCh byte) int {
+	depth := 0
+	inStr := false
+	for i := start; i < len(raw); i++ {
+		c := raw[i]
+		if inStr {
+			if c == '\\' {
+				i++
+				continue
+			}
+			if c == '"' {
+				inStr = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inStr = true
+		case openCh:
+			depth++
+		case closeCh:
+			depth--
+			if depth == 0 {
+				return i + 1
+			}
+		}
+	}
+	return -1
+}
+
+func filterScanJSONPrimitiveEnd(raw []byte, pos int) int {
+	for pos < len(raw) {
+		switch raw[pos] {
+		case ' ', '\t', '\r', '\n', ',', '}', ']':
+			return pos
+		default:
+			pos++
+		}
+	}
+	return pos
+}
+
+func filterSkipJSONValue(raw []byte, pos int) int {
+	if pos >= len(raw) {
+		return -1
+	}
+	switch raw[pos] {
+	case '"':
+		end, _ := filterScanJSONStringEnd(raw, pos+1)
+		return end
+	case '{':
+		return filterScanJSONBlockEnd(raw, pos, '{', '}')
+	case '[':
+		return filterScanJSONBlockEnd(raw, pos, '[', ']')
+	case 't':
+		if pos+4 <= len(raw) && raw[pos+1] == 'r' && raw[pos+2] == 'u' && raw[pos+3] == 'e' {
+			return pos + 4
+		}
+		return -1
+	case 'f':
+		if pos+5 <= len(raw) && raw[pos+1] == 'a' && raw[pos+2] == 'l' && raw[pos+3] == 's' && raw[pos+4] == 'e' {
+			return pos + 5
+		}
+		return -1
+	case 'n':
+		if pos+4 <= len(raw) && raw[pos+1] == 'u' && raw[pos+2] == 'l' && raw[pos+3] == 'l' {
+			return pos + 4
+		}
+		return -1
+	case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+		return filterScanJSONPrimitiveEnd(raw, pos+1)
+	default:
+		return -1
+	}
+}
+
+func filterParseJSONValueAt(raw []byte, pos int) ([]byte, jsonparser.ValueType, int, bool) {
+	if pos >= len(raw) {
+		return nil, jsonparser.NotExist, -1, false
+	}
+	switch raw[pos] {
+	case '"':
+		end, _ := filterScanJSONStringEnd(raw, pos+1)
+		if end < 0 {
+			return nil, jsonparser.Unknown, -1, false
+		}
+		return raw[pos+1 : end-1], jsonparser.String, end, true
+	case '{':
+		end := filterScanJSONBlockEnd(raw, pos, '{', '}')
+		if end < 0 {
+			return nil, jsonparser.Unknown, -1, false
+		}
+		return raw[pos:end], jsonparser.Object, end, true
+	case '[':
+		end := filterScanJSONBlockEnd(raw, pos, '[', ']')
+		if end < 0 {
+			return nil, jsonparser.Unknown, -1, false
+		}
+		return raw[pos:end], jsonparser.Array, end, true
+	case 't':
+		if pos+4 <= len(raw) && raw[pos+1] == 'r' && raw[pos+2] == 'u' && raw[pos+3] == 'e' {
+			return raw[pos : pos+4], jsonparser.Boolean, pos + 4, true
+		}
+		return nil, jsonparser.Unknown, -1, false
+	case 'f':
+		if pos+5 <= len(raw) && raw[pos+1] == 'a' && raw[pos+2] == 'l' && raw[pos+3] == 's' && raw[pos+4] == 'e' {
+			return raw[pos : pos+5], jsonparser.Boolean, pos + 5, true
+		}
+		return nil, jsonparser.Unknown, -1, false
+	case 'n':
+		if pos+4 <= len(raw) && raw[pos+1] == 'u' && raw[pos+2] == 'l' && raw[pos+3] == 'l' {
+			return raw[pos : pos+4], jsonparser.Null, pos + 4, true
+		}
+		return nil, jsonparser.Unknown, -1, false
+	case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+		end := filterScanJSONPrimitiveEnd(raw, pos+1)
+		return raw[pos:end], jsonparser.Number, end, true
+	default:
+		return nil, jsonparser.Unknown, -1, false
+	}
+}
+
+func startJSONArrayScan(raw []byte) (int, bool) {
+	pos := filterSkipJSONWhitespace(raw, 0)
+	if pos >= len(raw) || raw[pos] != '[' {
+		return -1, false
+	}
+	return filterSkipJSONWhitespace(raw, pos+1), true
+}
+
+// nextJSONArrayElement advances through a JSON array starting at pos (first
+// non-whitespace byte of the next element or ']').
+func nextJSONArrayElement(raw []byte, pos int) (elRaw []byte, elDT jsonparser.ValueType, nextPos int, done bool, ok bool) {
+	if pos >= len(raw) {
+		return nil, jsonparser.NotExist, -1, false, false
+	}
+	if raw[pos] == ']' {
+		return nil, jsonparser.NotExist, pos + 1, true, true
+	}
+	val, dt, end, parsed := filterParseJSONValueAt(raw, pos)
+	if !parsed {
+		return nil, jsonparser.Unknown, -1, false, false
+	}
+	after := filterSkipJSONWhitespace(raw, end)
+	if after >= len(raw) {
+		return nil, jsonparser.Unknown, -1, false, false
+	}
+	switch raw[after] {
+	case ',':
+		return val, dt, filterSkipJSONWhitespace(raw, after+1), false, true
+	case ']':
+		return val, dt, after, false, true
+	default:
+		return nil, jsonparser.Unknown, -1, false, false
+	}
+}
+
+// matchJSONPredicatesSinglePass evaluates cf.predicates in a single pass over a
+// top-level JSON object. It returns handled=false when raw is not a valid JSON
+// object so the caller can fall back to per-predicate jsonparser.Get for exact
+// error/missing-field parity.
+func (cf *compiledDocumentFilter) matchJSONPredicatesSinglePass(raw []byte) (matched bool, handled bool, err error) {
+	pos := filterSkipJSONWhitespace(raw, 0)
+	if pos >= len(raw) || raw[pos] != '{' {
+		return false, false, nil
+	}
+	pos = filterSkipJSONWhitespace(raw, pos+1)
+	if pos >= len(raw) {
+		return false, false, nil
+	}
+
+	var seen uint64
+	allMask := cf.jsonAllPredMask
+	var keyUnescBuf [128]byte
+
+	if raw[pos] != '}' {
+		for {
+			if pos >= len(raw) || raw[pos] != '"' {
+				return false, false, nil
+			}
+			keyStart := pos + 1
+			keyEnd, keyEsc := filterScanJSONStringEnd(raw, keyStart)
+			if keyEnd < 0 {
+				return false, false, nil
+			}
+			key := raw[keyStart : keyEnd-1]
+			if keyEsc {
+				var uErr error
+				key, uErr = jsonparser.Unescape(key, keyUnescBuf[:0])
+				if uErr != nil {
+					return false, false, nil
+				}
+			}
+
+			pos = filterSkipJSONWhitespace(raw, keyEnd)
+			if pos >= len(raw) || raw[pos] != ':' {
+				return false, false, nil
+			}
+			pos = filterSkipJSONWhitespace(raw, pos+1)
+			if pos >= len(raw) {
+				return false, false, nil
+			}
+
+			// Find whether any unseen predicate references this top-level key.
+			var matchBits uint64
+			unseen := allMask &^ seen
+			for u := unseen; u != 0; {
+				i := bits.TrailingZeros64(u)
+				u &= u - 1
+				first := cf.predicates[i].firstSegment()
+				if len(key) == len(first) && string(key) == first {
+					matchBits |= uint64(1) << uint(i)
+				}
+			}
+
+			if matchBits == 0 {
+				nextPos := filterSkipJSONValue(raw, pos)
+				if nextPos < 0 {
+					return false, false, nil
+				}
+				pos = nextPos
+			} else {
+				val, dt, nextPos, parsed := filterParseJSONValueAt(raw, pos)
+				if !parsed {
+					return false, false, nil
+				}
+				pos = nextPos
+				seen |= matchBits
+				for m := matchBits; m != 0; {
+					i := bits.TrailingZeros64(m)
+					m &= m - 1
+					p := &cf.predicates[i]
+					if p.isSingleSegment() {
+						ok, mErr := p.matchJSONValue(val, dt)
+						if mErr != nil || !ok {
+							return false, true, mErr
+						}
+					} else {
+						if dt != jsonparser.Object {
+							if !p.matchesMissingField() {
+								return false, true, nil
+							}
+						} else {
+							subVal, subDT, _, gErr := jsonparser.Get(val, p.pathSegments()[1:]...)
+							if gErr != nil {
+								if errors.Is(gErr, jsonparser.KeyPathNotFoundError) {
+									if !p.matchesMissingField() {
+										return false, true, nil
+									}
+								} else {
+									return false, true, gErr
+								}
+							} else {
+								ok, mErr := p.matchJSONValue(subVal, subDT)
+								if mErr != nil || !ok {
+									return false, true, mErr
+								}
+							}
+						}
+					}
+				}
+				if seen == allMask {
+					return true, true, nil
+				}
+			}
+
+			pos = filterSkipJSONWhitespace(raw, pos)
+			if pos >= len(raw) {
+				return false, false, nil
+			}
+			if raw[pos] == ',' {
+				pos = filterSkipJSONWhitespace(raw, pos+1)
+				continue
+			}
+			if raw[pos] == '}' {
+				break
+			}
+			return false, false, nil
+		}
+	}
+
+	unseen := allMask &^ seen
+	for unseen != 0 {
+		i := bits.TrailingZeros64(unseen)
+		unseen &= unseen - 1
+		if !cf.predicates[i].matchesMissingField() {
+			return false, true, nil
+		}
+	}
+	return true, true, nil
+}
+
 func (cf *compiledDocumentFilter) matchJSON(raw []byte) (bool, error) {
+	if cf.jsonSinglePass {
+		matched, handled, err := cf.matchJSONPredicatesSinglePass(raw)
+		if handled {
+			if err != nil || !matched {
+				return false, err
+			}
+			goto checkLogical
+		}
+	}
 	for i := range cf.predicates {
 		p := &cf.predicates[i]
 		val, dt, _, err := jsonparser.Get(raw, p.pathSegments()...)
@@ -1061,6 +1426,7 @@ func (cf *compiledDocumentFilter) matchJSON(raw []byte) (bool, error) {
 			return false, err
 		}
 	}
+checkLogical:
 	if len(cf.or) > 0 {
 		matchedAny := false
 		for _, sub := range cf.or {
@@ -1105,6 +1471,15 @@ func (cf *compiledDocumentFilter) matchJSONElement(elemRaw []byte, elemDT jsonpa
 	if cf.requiresDocument && !isObj {
 		return false, nil
 	}
+	if isObj && cf.jsonSinglePass {
+		matched, handled, err := cf.matchJSONPredicatesSinglePass(elemRaw)
+		if handled {
+			if err != nil || !matched {
+				return false, err
+			}
+			goto checkElemLogical
+		}
+	}
 	for i := range cf.predicates {
 		p := &cf.predicates[i]
 		if p.field == "" {
@@ -1135,6 +1510,7 @@ func (cf *compiledDocumentFilter) matchJSONElement(elemRaw []byte, elemDT jsonpa
 			return false, err
 		}
 	}
+checkElemLogical:
 	if len(cf.or) > 0 {
 		matchedAny := false
 		for _, sub := range cf.or {
@@ -1296,6 +1672,28 @@ func (p *compiledFieldPredicate) matchJSONValue(raw []byte, dt jsonparser.ValueT
 		if dt != jsonparser.Array {
 			return false, nil
 		}
+		if pos, ok := startJSONArrayScan(raw); ok {
+			count := 0
+			valid := true
+			for {
+				_, _, nextPos, done, elemOK := nextJSONArrayElement(raw, pos)
+				if !elemOK {
+					valid = false
+					break
+				}
+				if done {
+					break
+				}
+				count++
+				if count > p.sizeVal {
+					return false, nil
+				}
+				pos = nextPos
+			}
+			if valid {
+				return count == p.sizeVal, nil
+			}
+		}
 		count := 0
 		_, err := jsonparser.ArrayEach(raw, func(_ []byte, _ jsonparser.ValueType, _ int, _ error) {
 			count++
@@ -1307,6 +1705,30 @@ func (p *compiledFieldPredicate) matchJSONValue(raw []byte, dt jsonparser.ValueT
 	case FilterOpElemMatch:
 		if dt != jsonparser.Array {
 			return false, nil
+		}
+		if pos, ok := startJSONArrayScan(raw); ok {
+			valid := true
+			for {
+				elRaw, elDT, nextPos, done, elemOK := nextJSONArrayElement(raw, pos)
+				if !elemOK {
+					valid = false
+					break
+				}
+				if done {
+					return false, nil
+				}
+				m, err := p.elemMatch.matchJSONElement(elRaw, elDT)
+				if err != nil {
+					return false, err
+				}
+				if m {
+					return true, nil
+				}
+				pos = nextPos
+			}
+			if valid {
+				return false, nil
+			}
 		}
 		matched := false
 		var matchErr error
@@ -1341,6 +1763,43 @@ func (p *compiledFieldPredicate) matchJSONValue(raw []byte, dt jsonparser.ValueT
 			}
 			return false, nil
 		}
+		if len(p.values) <= 64 {
+			if pos, ok := startJSONArrayScan(raw); ok {
+				var wantMask uint64
+				if len(p.values) == 64 {
+					wantMask = ^uint64(0)
+				} else {
+					wantMask = (uint64(1) << uint(len(p.values))) - 1
+				}
+				var foundMask uint64
+				valid := true
+				for {
+					elRaw, elDT, nextPos, done, elemOK := nextJSONArrayElement(raw, pos)
+					if !elemOK {
+						valid = false
+						break
+					}
+					if done {
+						break
+					}
+					for rem := wantMask &^ foundMask; rem != 0; {
+						idx := bits.TrailingZeros64(rem)
+						rem &= rem - 1
+						cmp, eqOK := compareJSONScalarWithFieldValue(elRaw, elDT, p.values[idx])
+						if eqOK && cmp == 0 {
+							foundMask |= uint64(1) << uint(idx)
+						}
+					}
+					if foundMask == wantMask {
+						return true, nil
+					}
+					pos = nextPos
+				}
+				if valid {
+					return foundMask == wantMask, nil
+				}
+			}
+		}
 		for _, target := range p.values {
 			found := false
 			_, err := jsonparser.ArrayEach(raw, func(elRaw []byte, elDT jsonparser.ValueType, _ int, _ error) {
@@ -1367,6 +1826,26 @@ func (p *compiledFieldPredicate) matchJSONValue(raw []byte, dt jsonparser.ValueT
 		if dt != jsonparser.Array {
 			return false, nil
 		}
+		if pos, ok := startJSONArrayScan(raw); ok {
+			valid := true
+			for {
+				elRaw, elDT, nextPos, done, elemOK := nextJSONArrayElement(raw, pos)
+				if !elemOK {
+					valid = false
+					break
+				}
+				if done {
+					return false, nil
+				}
+				if (jsonValueToFilterTypeMask(elRaw, elDT) & p.typeMask) != 0 {
+					return true, nil
+				}
+				pos = nextPos
+			}
+			if valid {
+				return false, nil
+			}
+		}
 		matched := false
 		_, err := jsonparser.ArrayEach(raw, func(elRaw []byte, elDT jsonparser.ValueType, _ int, _ error) {
 			if matched {
@@ -1383,6 +1862,27 @@ func (p *compiledFieldPredicate) matchJSONValue(raw []byte, dt jsonparser.ValueT
 	case FilterOpNe:
 		if dt != jsonparser.Array {
 			return p.matchJSONScalar(raw, dt)
+		}
+		if pos, ok := startJSONArrayScan(raw); ok {
+			valid := true
+			for {
+				elRaw, elDT, nextPos, done, elemOK := nextJSONArrayElement(raw, pos)
+				if !elemOK {
+					valid = false
+					break
+				}
+				if done {
+					return true, nil
+				}
+				cmp, eqOK := compareJSONScalarWithFieldValue(elRaw, elDT, p.value)
+				if eqOK && cmp == 0 {
+					return false, nil
+				}
+				pos = nextPos
+			}
+			if valid {
+				return true, nil
+			}
 		}
 		hasEq := false
 		_, err := jsonparser.ArrayEach(raw, func(elRaw []byte, elDT jsonparser.ValueType, _ int, _ error) {
@@ -1401,6 +1901,29 @@ func (p *compiledFieldPredicate) matchJSONValue(raw []byte, dt jsonparser.ValueT
 	case FilterOpNin:
 		if dt != jsonparser.Array {
 			return p.matchJSONScalar(raw, dt)
+		}
+		if pos, ok := startJSONArrayScan(raw); ok {
+			valid := true
+			for {
+				elRaw, elDT, nextPos, done, elemOK := nextJSONArrayElement(raw, pos)
+				if !elemOK {
+					valid = false
+					break
+				}
+				if done {
+					return true, nil
+				}
+				for _, candidate := range p.values {
+					cmp, eqOK := compareJSONScalarWithFieldValue(elRaw, elDT, candidate)
+					if eqOK && cmp == 0 {
+						return false, nil
+					}
+				}
+				pos = nextPos
+			}
+			if valid {
+				return true, nil
+			}
 		}
 		hasIn := false
 		_, err := jsonparser.ArrayEach(raw, func(elRaw []byte, elDT jsonparser.ValueType, _ int, _ error) {
@@ -1422,6 +1945,30 @@ func (p *compiledFieldPredicate) matchJSONValue(raw []byte, dt jsonparser.ValueT
 	default:
 		if dt != jsonparser.Array {
 			return p.matchJSONScalar(raw, dt)
+		}
+		if pos, ok := startJSONArrayScan(raw); ok {
+			valid := true
+			for {
+				elRaw, elDT, nextPos, done, elemOK := nextJSONArrayElement(raw, pos)
+				if !elemOK {
+					valid = false
+					break
+				}
+				if done {
+					return false, nil
+				}
+				m, err := p.matchJSONScalar(elRaw, elDT)
+				if err != nil {
+					return false, err
+				}
+				if m {
+					return true, nil
+				}
+				pos = nextPos
+			}
+			if valid {
+				return false, nil
+			}
 		}
 		matched := false
 		var matchErr error

@@ -1094,6 +1094,130 @@ func TestScanDocumentsByFilterBorrowedSafetyAndBounds(t *testing.T) {
 	}
 }
 
+func TestDocumentFilterTier2JSONSinglePassEdgeCases(t *testing.T) {
+	t.Run("duplicate_keys_first_wins", func(t *testing.T) {
+		raw := []byte(`{"a":1,"b":2,"a":99,"b":100}`)
+		cfMatch, err := compileDocumentFilter(DocumentFilter{
+			Predicates: []FieldPredicate{
+				{Field: "a", Op: FilterOpEq, Value: FieldInt64(1)},
+				{Field: "b", Op: FilterOpEq, Value: FieldInt64(2)},
+			},
+		})
+		if err != nil {
+			t.Fatalf("compileDocumentFilter: %v", err)
+		}
+		if !cfMatch.jsonSinglePass {
+			t.Fatalf("expected jsonSinglePass=true")
+		}
+		ok, err := cfMatch.matchJSON(raw)
+		if err != nil || !ok {
+			t.Fatalf("matchJSON(first key match) = (%v, %v), want (true, nil)", ok, err)
+		}
+
+		cfNoMatch, err := compileDocumentFilter(DocumentFilter{
+			Predicates: []FieldPredicate{
+				{Field: "a", Op: FilterOpEq, Value: FieldInt64(99)},
+				{Field: "b", Op: FilterOpEq, Value: FieldInt64(2)},
+			},
+		})
+		if err != nil {
+			t.Fatalf("compileDocumentFilter: %v", err)
+		}
+		ok, err = cfNoMatch.matchJSON(raw)
+		if err != nil || ok {
+			t.Fatalf("matchJSON(second duplicate key) = (%v, %v), want (false, nil)", ok, err)
+		}
+	})
+
+	t.Run("escaped_keys", func(t *testing.T) {
+		raw := []byte(`{"\u0074ags":["go","db","fast"],"sc\u006fre":15}`)
+		cf, err := compileDocumentFilter(DocumentFilter{
+			Predicates: []FieldPredicate{
+				{Field: "tags", Op: FilterOpAll, Values: []FieldValue{FieldString("db"), FieldString("go")}},
+				{Field: "tags", Op: FilterOpSize, Value: FieldInt64(3)},
+				{Field: "score", Op: FilterOpType, Value: FieldString("number")},
+				{Field: "score", Op: FilterOpMod, ModDivisor: 5, ModRemainder: 0},
+			},
+		})
+		if err != nil {
+			t.Fatalf("compileDocumentFilter: %v", err)
+		}
+		ok, err := cf.matchJSON(raw)
+		if err != nil || !ok {
+			t.Fatalf("matchJSON(escaped keys) = (%v, %v), want (true, nil)", ok, err)
+		}
+	})
+
+	t.Run("missing_fields_and_mixed_nested", func(t *testing.T) {
+		raw := []byte(`{"dept":"eng","meta":{"tier":2}}`)
+		cf, err := compileDocumentFilter(DocumentFilter{
+			Predicates: []FieldPredicate{
+				{Field: "dept", Op: FilterOpEq, Value: FieldString("eng")},
+				{Field: "meta.tier", Op: FilterOpEq, Value: FieldInt64(2)},
+				{Field: "absent", Op: FilterOpExists, Value: FieldBool(false)},
+				{Field: "other", Op: FilterOpNe, Value: FieldString("x")},
+				{Field: "nullable", Op: FilterOpEq, Value: FieldNull()},
+			},
+		})
+		if err != nil {
+			t.Fatalf("compileDocumentFilter: %v", err)
+		}
+		ok, err := cf.matchJSON(raw)
+		if err != nil || !ok {
+			t.Fatalf("matchJSON(missing+nested) = (%v, %v), want (true, nil)", ok, err)
+		}
+
+		// Non-object parent for nested predicate treats nested path as missing.
+		rawNonObj := []byte(`{"dept":"eng","meta":42}`)
+		ok, err = cf.matchJSON(rawNonObj)
+		if err != nil || ok {
+			t.Fatalf("matchJSON(non-object parent) = (%v, %v), want (false, nil)", ok, err)
+		}
+	})
+
+	t.Run("more_than_64_predicates_fallback", func(t *testing.T) {
+		preds := make([]FieldPredicate, 65)
+		var b strings.Builder
+		b.WriteByte('{')
+		for i := range preds {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			k := fmt.Sprintf("f%02d", i)
+			fmt.Fprintf(&b, "%q:%d", k, i)
+			preds[i] = FieldPredicate{Field: k, Op: FilterOpEq, Value: FieldInt64(int64(i))}
+		}
+		b.WriteByte('}')
+		cf, err := compileDocumentFilter(DocumentFilter{Predicates: preds})
+		if err != nil {
+			t.Fatalf("compileDocumentFilter(65 preds): %v", err)
+		}
+		if cf.jsonSinglePass {
+			t.Fatalf("expected jsonSinglePass=false for >64 predicates")
+		}
+		ok, err := cf.matchJSON([]byte(b.String()))
+		if err != nil || !ok {
+			t.Fatalf("matchJSON(65 preds) = (%v, %v), want (true, nil)", ok, err)
+		}
+	})
+
+	t.Run("non_object_json_fallback", func(t *testing.T) {
+		cf, err := compileDocumentFilter(DocumentFilter{
+			Predicates: []FieldPredicate{
+				{Field: "a", Op: FilterOpExists, Value: FieldBool(false)},
+				{Field: "b", Op: FilterOpNe, Value: FieldInt64(1)},
+			},
+		})
+		if err != nil {
+			t.Fatalf("compileDocumentFilter: %v", err)
+		}
+		ok, err := cf.matchJSON([]byte(`[1,2,3]`))
+		if err != nil || !ok {
+			t.Fatalf("matchJSON(array fallback) = (%v, %v), want (true, nil)", ok, err)
+		}
+	})
+}
+
 func TestDocumentFilterTier2ZeroAllocs(t *testing.T) {
 	if collectionsRaceEnabled {
 		t.Skip("AllocsPerRun is not stable under -race")
