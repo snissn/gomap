@@ -459,6 +459,12 @@ func TestCommandJournalPoolRecoveryVerifiesActiveDescriptorIdentity(t *testing.T
 			if lane != targetLane {
 				return
 			}
+			// Keep an open handle to the original file until cleanup so the
+			// filesystem cannot immediately recycle its inode number.
+			orig, openErr := os.Open(path)
+			if openErr == nil {
+				t.Cleanup(func() { _ = orig.Close() })
+			}
 			data, readErr := os.ReadFile(path)
 			if readErr != nil {
 				return

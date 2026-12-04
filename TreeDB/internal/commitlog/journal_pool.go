@@ -284,6 +284,21 @@ func openCommandJournalPool(walDir string, opts CommandJournalPoolOptions, produ
 		if testPoolBeforeOpenActiveLane != nil {
 			testPoolBeforeOpenActiveLane(lane, filepath.Join(walDir, CommandSegmentName(lane, laneSeqs[lane])))
 		}
+		if scannedID, hadExisting := scan.activeIdentityByLane[lane]; hadExisting {
+			segName := CommandSegmentName(lane, laneSeqs[lane])
+			checkFile, checkErr := rootpublication.OpenStableChildFile(stableParent, segName, os.O_RDONLY, 0)
+			if checkErr != nil {
+				return failOpen(fmt.Errorf("commitlog: verify active lane %d segment before writer open: %w", lane, checkErr), pool.lanes[:lane])
+			}
+			curID, idErr := rootpublication.StableIdentityFromFile(checkFile)
+			_ = checkFile.Close()
+			if idErr != nil {
+				return failOpen(fmt.Errorf("commitlog: stat active lane %d segment before writer open: %w", lane, idErr), pool.lanes[:lane])
+			}
+			if !rootpublication.SamePhysicalIdentity(scannedID, curID) {
+				return failOpen(fmt.Errorf("commitlog: active lane %d segment identity changed between recovery scan and writer open", lane), pool.lanes[:lane])
+			}
+		}
 		j, err := openCommandJournalWithOwner(walDir, owner, true, scan.activeMaxByLane[lane], laneOpts, productionMediumPolicy)
 		if err != nil {
 			return failOpen(err, pool.lanes[:lane])
@@ -294,7 +309,11 @@ func openCommandJournalPool(walDir string, opts CommandJournalPoolOptions, produ
 			if snapErr != nil {
 				return failOpen(fmt.Errorf("commitlog: verify opened active lane %d identity: %w", lane, snapErr), pool.lanes[:lane+1])
 			}
-			if !rootpublication.SamePhysicalIdentity(scannedID, snap.ActiveIdentity) {
+			// On Linux, opening a zero-byte empty segment promotes it in place
+			// to a fresh fixed-WAL container via atomic rename; in all other
+			// cases the opened writer must hold the exact scanned inode.
+			promotedEmptyFixed := scan.activeLogicalSizeByLane[lane] == 0 && snap.FixedContainer && snap.ActiveBytes == 0
+			if !promotedEmptyFixed && !rootpublication.SamePhysicalIdentity(scannedID, snap.ActiveIdentity) {
 				return failOpen(fmt.Errorf("commitlog: active lane %d segment identity changed between recovery scan and writer open", lane), pool.lanes[:lane+1])
 			}
 		}
@@ -308,11 +327,12 @@ type poolSuffixLSNRef struct {
 }
 
 type poolInitialScanResult struct {
-	observedMaxLSN       uint64
-	activeMaxByLane      map[int]uint64
-	activeIdentityByLane map[int]rootpublication.StableIdentity
-	unsyncedSuffix       map[uint64]poolSuffixLSNRef
-	closedHandles        map[string]*retainedClosedSegment
+	observedMaxLSN          uint64
+	activeMaxByLane         map[int]uint64
+	activeIdentityByLane    map[int]rootpublication.StableIdentity
+	activeLogicalSizeByLane map[int]int64
+	unsyncedSuffix          map[uint64]poolSuffixLSNRef
+	closedHandles           map[string]*retainedClosedSegment
 }
 
 // scanCommandSegmentV2FromFile scans a command segment strictly from the
@@ -452,11 +472,12 @@ func commandJournalPoolInitialScan(
 	opts CommandJournalOptions,
 ) (poolInitialScanResult, error) {
 	res := poolInitialScanResult{
-		observedMaxLSN:       opts.InitialLSN,
-		activeMaxByLane:      make(map[int]uint64, len(activePaths)),
-		activeIdentityByLane: make(map[int]rootpublication.StableIdentity, len(activePaths)),
-		unsyncedSuffix:       make(map[uint64]poolSuffixLSNRef),
-		closedHandles:        make(map[string]*retainedClosedSegment),
+		observedMaxLSN:          opts.InitialLSN,
+		activeMaxByLane:         make(map[int]uint64, len(activePaths)),
+		activeIdentityByLane:    make(map[int]rootpublication.StableIdentity, len(activePaths)),
+		activeLogicalSizeByLane: make(map[int]int64, len(activePaths)),
+		unsyncedSuffix:          make(map[uint64]poolSuffixLSNRef),
+		closedHandles:           make(map[string]*retainedClosedSegment),
 	}
 	cleanupHandles := func() {
 		for _, h := range res.closedHandles {
@@ -543,8 +564,11 @@ func commandJournalPoolInitialScan(
 		if typed && maxLSN > res.observedMaxLSN {
 			res.observedMaxLSN = maxLSN
 		}
-		if isTargetActive && typed && maxLSN > res.activeMaxByLane[targetLane] {
-			res.activeMaxByLane[targetLane] = maxLSN
+		if isTargetActive {
+			res.activeLogicalSizeByLane[targetLane] = logicalSize
+			if typed && maxLSN > res.activeMaxByLane[targetLane] {
+				res.activeMaxByLane[targetLane] = maxLSN
+			}
 		}
 	}
 	// Globally validate that every LSN in (InitialLSN, observedMaxLSN] is present
