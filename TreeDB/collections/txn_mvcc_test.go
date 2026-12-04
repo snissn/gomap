@@ -1095,6 +1095,54 @@ func TestCollectionTxn_LegacyTemplateV1FailClosed(t *testing.T) {
 	}
 }
 
+func TestCollectionTxn_LegacyTypedStorageFullPayloadFailClosed(t *testing.T) {
+	_, mgr, _ := openTxnTestManager(t)
+
+	opts, err := NewHybridCollectionOptions(EnginePresetConfig{
+		DocumentFormat:  DocumentFormatJSON,
+		RetainedPayload: ColumnRetainedPayloadFull,
+		Columns:         testTypedStorageCompatibilityConfig(ColumnRetainedPayloadFull).Columns,
+	})
+	if err != nil {
+		t.Fatalf("NewHybridCollectionOptions: %v", err)
+	}
+	meta := &CollectionMeta{
+		Name:    "typed_full_items",
+		Options: opts,
+	}
+	if _, err := mgr.CreateCollection(meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("typed_full_items")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	curMeta := col.Meta()
+	if !columnStoreWriteEnabled(curMeta) {
+		t.Fatalf("expected typed storage enabled on collection metadata")
+	}
+	if columnStoreCanReconstructDocument(curMeta) {
+		t.Fatalf("expected full retained payload (no columnar reconstruction)")
+	}
+
+	tx, err := mgr.BeginTransaction(TransactionOptions{})
+	if err != nil {
+		t.Fatalf("BeginTransaction: %v", err)
+	}
+	defer func() { _ = tx.Abort() }()
+
+	if _, err := tx.Insert("typed_full_items", []byte("k1"), []byte(`{"time_us":1,"tag":"alpha"}`)); !errors.Is(err, ErrTxnUnsupportedSchema) {
+		t.Fatalf("tx.Insert on legacy typed-storage full-payload collection = %v, want ErrTxnUnsupportedSchema", err)
+	}
+	if _, err := tx.Get("typed_full_items", []byte("k1")); !errors.Is(err, ErrTxnUnsupportedSchema) {
+		t.Fatalf("tx.Get on legacy typed-storage full-payload collection = %v, want ErrTxnUnsupportedSchema", err)
+	}
+
+	if got, err := col.Get([]byte("k1")); err != nil || got != nil {
+		t.Fatalf("col.Get(k1) = (%s, %v), want (nil, nil)", got, err)
+	}
+}
+
 func TestCollectionTxn_DropAndRecreateCollectionConflicts(t *testing.T) {
 	modes := []struct {
 		name string

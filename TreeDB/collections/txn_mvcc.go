@@ -755,6 +755,12 @@ func (tx *Transaction) ensureCollectionLocked(name string) (*txnCollectionState,
 		}
 		return nil, fmt.Errorf("%w: collection %q uses template-v1 document format not supported in legacy multi-document transactions", ErrTxnUnsupportedSchema, name)
 	}
+	if tx.manager.nativeJSON == nil && (columnStoreWriteEnabled(meta) || meta.Options.ColumnSidecars != nil) {
+		if view != nil {
+			_ = view.Close()
+		}
+		return nil, fmt.Errorf("%w: collection %q uses typed storage not yet supported in legacy multi-document transactions", ErrTxnUnsupportedSchema, name)
+	}
 	if columnStoreCanReconstructDocument(meta) || nativeColumnNeedsReconstruct(&meta) {
 		if view != nil {
 			_ = view.Close()
@@ -1359,6 +1365,9 @@ func (tx *Transaction) commitLegacyLocked(ctx context.Context, replayIntent *bac
 		}
 		if normalizedDocumentFormat(cat.meta.Options.DocumentFormat) == DocumentFormatTemplateV1 {
 			return fmt.Errorf("%w: collection %q uses template-v1 document format not supported in legacy multi-document transactions", ErrTxnUnsupportedSchema, colName)
+		}
+		if columnStoreWriteEnabled(cat.meta) || cat.meta.Options.ColumnSidecars != nil {
+			return fmt.Errorf("%w: collection %q uses typed storage not yet supported in legacy multi-document transactions", ErrTxnUnsupportedSchema, colName)
 		}
 		if len(cat.rootOverlays) > 0 || collectionMetaUsesIndexedOverlayRoots(cat.meta) {
 			return fmt.Errorf("%w: collection %q uses buffered indexed overlay roots not yet supported in legacy multi-document transactions", ErrTxnUnsupportedSchema, colName)
