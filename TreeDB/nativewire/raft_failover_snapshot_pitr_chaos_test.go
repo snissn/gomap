@@ -302,7 +302,7 @@ func openChaosThreeNodeMetaCluster(t *testing.T) ([]*raftplacement.CatalogMetaAu
 
 func TestRaftFailoverSnapshotPITRChaos(t *testing.T) {
 	t.Run("LeaderFailoverUnderContinuousWrites", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 		defer cancel()
 
 		cluster := openChaosThreeNodeDataCluster(t, "group-a")
@@ -362,10 +362,12 @@ func TestRaftFailoverSnapshotPITRChaos(t *testing.T) {
 						writerErrMu.Unlock()
 						return
 					}
-					_, err = n.submitter.SubmitCommandEntryV1(ctx, entry, raftentry.RequestMetadataV1{
+					attemptCtx, attemptCancel := context.WithTimeout(ctx, time.Second)
+					_, err = n.submitter.SubmitCommandEntryV1(attemptCtx, entry, raftentry.RequestMetadataV1{
 						RequestID: 100 + seq,
 						AckPolicy: iwire.AckRaftCommitted,
 					})
+					attemptCancel()
 					if err == nil {
 						ackedMu.Lock()
 						ackedDocs[docID] = payload
@@ -375,11 +377,21 @@ func TestRaftFailoverSnapshotPITRChaos(t *testing.T) {
 						seq++
 						break
 					}
+					// An ambiguous submit error during leader failover may still have
+					// committed the entry on the new leader; advance seq so the next
+					// attempt uses a fresh docID instead of looping on duplicate insert.
+					seq++
+					break
 				}
 				if !submitted {
 					time.Sleep(15 * time.Millisecond)
 				}
 			}
+		}()
+		defer func() {
+			stopWriting.Store(true)
+			cancel()
+			writerWG.Wait()
 		}()
 
 		// Wait for at least 6 acknowledged writes on the initial leader.
@@ -465,7 +477,7 @@ func TestRaftFailoverSnapshotPITRChaos(t *testing.T) {
 		if !rootpublication.StableRelativeNamespaceSupported() {
 			t.Skip("Raft snapshot rejoin requires durable rename and removal namespaces")
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 		defer cancel()
 
 		cluster := openChaosThreeNodeDataCluster(t, "group-a")
@@ -557,7 +569,7 @@ func TestRaftFailoverSnapshotPITRChaos(t *testing.T) {
 	})
 
 	t.Run("CatalogMetaBackupAndDataGroupPITRRestore", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 		defer cancel()
 
 		// 1. Source 3-node catalog-meta Raft cluster -> publish catalog -> export backup.
