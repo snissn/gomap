@@ -402,6 +402,18 @@ func compileUpdateOps(assignments []Assignment, params []ParamValue, schema *col
 						RowCol:   rowCol,
 					})
 					continue
+				case query.KindUint64:
+					if rowCol != nil && rowCol.Type != collections.RowColFloat64 {
+						return nil, fmt.Errorf("treedb/sql: float increment not allowed on %s column %q", rowCol.Type, rowCol.Name)
+					}
+					ops = append(ops, compiledUpdateOp{
+						Path:     a.Column,
+						Kind:     updateOpInc,
+						DeltaF64: float64(sign) * float64(dv.U64),
+						IsFloat:  true,
+						RowCol:   rowCol,
+					})
+					continue
 				default:
 					return nil, fmt.Errorf("%w: increment delta for %q must be numeric", ErrSyntax, a.Column)
 				}

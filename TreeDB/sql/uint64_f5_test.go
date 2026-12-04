@@ -38,3 +38,35 @@ func TestSQLRowSchemaUpdateUint64Literal(t *testing.T) {
 		t.Fatalf("got f=%v, want %v", gotF, float64(wantU))
 	}
 }
+
+func TestSQLRowSchemaUpdateUint64IncrementAndJSONExtract(t *testing.T) {
+	ctx := context.Background()
+	mgr, cleanup := openCommandWALTestManager(t, t.TempDir())
+	defer cleanup()
+
+	db := tdbsql.OpenDB(mgr)
+	defer db.Close()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE u64_inc (id INT64 PRIMARY KEY, u UINT64, f DOUBLE) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO u64_inc (id, u, f) VALUES (1, 9223372036854775808, 1.0)`); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE u64_inc SET f = f + 9223372036854775808 WHERE id = 1`); err != nil {
+		t.Fatalf("UPDATE f = f + uint64: %v", err)
+	}
+
+	var gotF float64
+	var gotExtract uint64
+	if err := db.QueryRowContext(ctx, `SELECT f, JSON_EXTRACT(u, '$') FROM u64_inc WHERE id = 1`).Scan(&gotF, &gotExtract); err != nil {
+		t.Fatalf("SELECT: %v", err)
+	}
+	const wantU uint64 = 9223372036854775808
+	if gotF != float64(wantU)+1.0 {
+		t.Fatalf("got f=%v, want %v", gotF, float64(wantU)+1.0)
+	}
+	if gotExtract != wantU {
+		t.Fatalf("got JSON_EXTRACT(u, '$')=%d, want %d", gotExtract, wantU)
+	}
+}
