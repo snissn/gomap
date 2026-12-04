@@ -325,6 +325,9 @@ func hasFindIndexProbe(meta collections.CollectionMeta, plan findPlan) bool {
 
 func selectFindPlannerSelection(meta collections.CollectionMeta, plan findPlan) findPlannerSelection {
 	if len(plan.orBranches) != 0 {
+		if _, ok, err := planOrUnion(meta, plan); err == nil && ok {
+			return findPlannerSelection{stage: "or_index_union"}
+		}
 		return findPlannerSelection{stage: "bounded_scan"}
 	}
 	if !plan.hint.present {
@@ -508,7 +511,7 @@ func (s *Server) executeFindWithView(col *collections.Collection, meta collectio
 		plan.recordReturned(len(filtered))
 		return findResultSet{docs: filtered, projection: plan.projection}, nil
 	}
-	if docs, ok, err := s.findUnsortedScanDocumentsWithMeta(col, meta, decoder, plan); ok || err != nil {
+	if docs, ok, err := s.findUnsortedScanDocumentsWithMeta(col, meta, view, decoder, plan); ok || err != nil {
 		if err != nil {
 			return findResultSet{}, err
 		}
@@ -744,6 +747,12 @@ func pureIndexedEqualityLimitPlanMeta(meta *collections.CollectionMeta, plan fin
 func (s *Server) findCandidateDocumentsWithView(col *collections.Collection, meta collections.CollectionMeta, view *collections.CollectionReadView, decoder findDocumentDecoder, plan findPlan) ([]wire.Document, error) {
 	maxDocuments := s.maxFindScanDocuments()
 	if len(plan.orBranches) != 0 {
+		if docs, ok, err := s.findOrUnionCandidateDocuments(col, meta, view, decoder, plan, maxDocuments); ok || err != nil {
+			if err != nil {
+				return nil, err
+			}
+			return s.limitCandidateDocuments(docs)
+		}
 		plan.recordWinner("bounded_scan", "")
 		records, truncated, err := col.ScanDocuments(maxDocuments)
 		if err != nil {
@@ -819,7 +828,12 @@ func (s *Server) findCandidateDocumentsWithView(col *collections.Collection, met
 	return out, nil
 }
 
-func (s *Server) findUnsortedScanDocumentsWithMeta(col *collections.Collection, meta collections.CollectionMeta, decoder findDocumentDecoder, plan findPlan) ([]wire.Document, bool, error) {
+func (s *Server) findUnsortedScanDocumentsWithMeta(col *collections.Collection, meta collections.CollectionMeta, view *collections.CollectionReadView, decoder findDocumentDecoder, plan findPlan) ([]wire.Document, bool, error) {
+	if len(plan.orBranches) > 0 && !plan.hint.present && plan.sort.field == "" {
+		if docs, ok, err := s.findOrUnionUnsortedDocuments(col, meta, view, decoder, plan); ok || err != nil {
+			return docs, true, err
+		}
+	}
 	if plan.stats == nil {
 		return s.findUnsortedScanDocumentsWithoutStats(col, meta, decoder, plan)
 	}

@@ -565,11 +565,17 @@ func explainPlannerWithoutCandidatePlans(planner bson.D) bson.D {
 }
 
 func explainPlannerSelection(col *collections.Collection, plan findPlan) findPlannerSelection {
-	// $or needs a union of branch candidate sets, which this metadata-only
-	// selector cannot represent. $nor is different: its sibling positive
-	// predicates remain safe index probes and the negative branches are
-	// rechecked as residual filters by the executor.
+	// $or uses or_index_union when every branch has a usable index/primary
+	// candidate or is provably empty; otherwise it falls back to bounded_scan.
+	// $nor is different: its sibling positive predicates remain safe index
+	// probes and the negative branches are rechecked as residual filters by
+	// the executor.
 	if len(plan.orBranches) != 0 {
+		if col != nil {
+			if _, ok, err := planOrUnion(col.MetaView(), plan); err == nil && ok {
+				return findPlannerSelection{stage: "or_index_union"}
+			}
+		}
 		return findPlannerSelection{stage: "bounded_scan"}
 	}
 	candidatePlans := explainCandidatePlans(col, plan)
@@ -583,7 +589,7 @@ func explainPlannerSelection(col *collections.Collection, plan findPlan) findPla
 }
 
 func findPlanHasResidualFilter(plan findPlan, selection findPlannerSelection) bool {
-	if len(plan.orBranches) != 0 || len(plan.norBranches) != 0 || selection.stage == "bounded_scan" || selection.stage == "adaptive_candidate_selection" {
+	if len(plan.orBranches) != 0 || len(plan.norBranches) != 0 || selection.stage == "bounded_scan" || selection.stage == "adaptive_candidate_selection" || selection.stage == "or_index_union" {
 		return len(plan.predicates) != 0 || len(plan.orBranches) != 0 || len(plan.norBranches) != 0
 	}
 	if selection.stage == "primary_lookup" {
@@ -663,6 +669,27 @@ func explainUsableIndexes(col *collections.Collection, plan findPlan) bson.A {
 	}
 	out := bson.A{}
 	seen := make(map[string]struct{})
+	if len(plan.orBranches) != 0 {
+		if orPlan, ok, err := planOrUnion(col.MetaView(), plan); err == nil && ok {
+			for _, branch := range orPlan.branches {
+				var stage string
+				switch branch.kind {
+				case orUnionBranchIndexEq:
+					stage = "secondary_equality_lookup"
+				case orUnionBranchIndexRange:
+					stage = "secondary_range_lookup"
+				default:
+					continue
+				}
+				if _, dup := seen[branch.idx.Name]; dup {
+					continue
+				}
+				seen[branch.idx.Name] = struct{}{}
+				out = append(out, bson.D{{Key: "name", Value: branch.idx.Name}, {Key: "field", Value: branch.idx.Field}, {Key: "kind", Value: stage}})
+			}
+		}
+		return out
+	}
 	for _, probe := range findIndexProbes(col.MetaView(), plan) {
 		if _, ok := seen[probe.idx.Name]; ok {
 			continue
