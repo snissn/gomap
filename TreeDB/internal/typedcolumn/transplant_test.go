@@ -617,6 +617,9 @@ func TestTypedColumnTransplantNoProductionPublication(t *testing.T) {
 		filepath.Clean(filepath.Join(collectionsDir, "typed_column_publication.go")): {},
 		filepath.Clean(filepath.Join(collectionsDir, "column_publish_write.go")):     {},
 		filepath.Clean(filepath.Join(collectionsDir, "native_typed_materialize.go")): {},
+		// #6151/#6153 inspects part manifest compression metadata during
+		// compaction merge without changing publication ownership.
+		filepath.Clean(filepath.Join(collectionsDir, "column_store_compaction_merge.go")): {},
 		// #1929 keeps primitive scalar adapter build/read helpers in a narrow
 		// typed-column adapter extension rather than publishing a generic data plane.
 		filepath.Clean(filepath.Join(collectionsDir, "typed_column_scalar_primitive.go")): {},
