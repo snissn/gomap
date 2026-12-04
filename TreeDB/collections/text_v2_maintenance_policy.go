@@ -401,6 +401,11 @@ func (c *Collection) maintainTextIndexWithRetry(ctx context.Context, indexName s
 		if !isRetriableCollectionMutationError(err) {
 			return stats, err
 		}
+		if c.db != nil {
+			if poisonErr := c.db.CheckCommandWALPublishReady(); poisonErr != nil {
+				return TextIndexMaintenanceIndexStats{}, errors.Join(err, poisonErr)
+			}
+		}
 		lastErr = err
 		if err := ctx.Err(); err != nil {
 			return TextIndexMaintenanceIndexStats{}, err

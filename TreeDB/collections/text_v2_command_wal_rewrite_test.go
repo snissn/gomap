@@ -1467,3 +1467,154 @@ func BenchmarkTextV2RewriteCommandWAL(b *testing.B) {
 	b.ReportMetric(float64(last.StalePostingsPurged), "stale_postings_purged/op")
 	b.ReportMetric(float64(last.TombstoneDocIDEntriesPurged), "tombstones_purged/op")
 }
+
+func TestTextV2RewriteConcurrentVacuumIndexOnlineDoesNotPoisonCommandWAL(t *testing.T) {
+	dir := t.TempDir()
+	opts := treedb.OptionsFor(treedb.ProfileCommandWALDurable, dir)
+	opts.IndexOuterLeavesInValueLog = true
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	d, closeDB, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = closeDB()
+	})
+
+	mgr, _ := newTextV2CommandWALManager5829(t, d)
+	meta := &CollectionMeta{
+		Name: "docs",
+		TextIndexes: []TextIndexDefinition{{
+			Name:    "lexical",
+			Version: TextIndexVersionV2,
+			Fields:  []TextIndexField{{Field: "body"}},
+		}},
+	}
+	if _, err := mgr.CreateCollection(meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("docs")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	const docsN = 48
+	ids := make([][]byte, docsN)
+	docs := make([][]byte, docsN)
+	for i := range ids {
+		ids[i] = []byte(fmt.Sprintf("doc-%04d", i))
+		docs[i] = []byte(fmt.Sprintf(`{"body":"alpha beta common token%d"}`, i%8))
+	}
+	if _, err := col.InsertBatch(ids, docs); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+	for i := 0; i < 8; i++ {
+		if _, _, err := col.Update(ids[i], func([]byte) ([]byte, bool, error) {
+			return []byte(`{"body":"updated common policy"}`), true, nil
+		}); err != nil {
+			t.Fatalf("Update(%d): %v", i, err)
+		}
+	}
+	if deleted, err := col.DeleteBatch(ids[8:16]); err != nil || deleted != 8 {
+		t.Fatalf("DeleteBatch deleted=%d err=%v", deleted, err)
+	}
+
+	var hookCalls atomic.Int32
+	restoreHook := setTextV2RewriteBeforePublishTestHook(func() error {
+		if hookCalls.Add(1) == 1 {
+			if err := d.VacuumIndexOnline(context.Background()); err != nil {
+				return fmt.Errorf("VacuumIndexOnline in hook: %w", err)
+			}
+		}
+		return nil
+	})
+	defer restoreHook()
+
+	stats, err := col.MaintainTextIndexes(context.Background(), TextIndexMaintenanceOptions{Force: true})
+	if err != nil {
+		t.Fatalf("MaintainTextIndexes failed after concurrent VacuumIndexOnline: %v (CheckCommandWALPublishReady=%v CheckStorageMaintenanceReady=%v)",
+			err, d.CheckCommandWALPublishReady(), d.CheckStorageMaintenanceReady())
+	}
+	if stats.IndexesRewritten != 1 {
+		t.Fatalf("IndexesRewritten=%d, want 1", stats.IndexesRewritten)
+	}
+	if got := hookCalls.Load(); got < 2 {
+		t.Fatalf("expected rewrite retry after concurrent VacuumIndexOnline, hookCalls=%d", got)
+	}
+	if err := d.CheckCommandWALPublishReady(); err != nil {
+		t.Fatalf("CheckCommandWALPublishReady poisoned after concurrent VacuumIndexOnline: %v", err)
+	}
+	if err := d.CheckStorageMaintenanceReady(); err != nil {
+		t.Fatalf("CheckStorageMaintenanceReady not ready after concurrent VacuumIndexOnline: %v", err)
+	}
+
+	// Verify subsequent writes still succeed on the same handle.
+	if _, err := col.InsertBatch([][]byte{[]byte("doc-after")}, [][]byte{[]byte(`{"body":"after vacuum rewrite"}`)}); err != nil {
+		t.Fatalf("InsertBatch after MaintainTextIndexes: %v", err)
+	}
+}
+
+func TestMaintainTextIndexWithRetryDoesNotRetryRecoveryRequired(t *testing.T) {
+	if isRetriableCollectionMutationError(backenddb.ErrRecoveryRequired) {
+		t.Fatal("backenddb.ErrRecoveryRequired must not be retriable")
+	}
+	if isRetriableCollectionMutationError(ErrRecoveryRequired) {
+		t.Fatal("collections.ErrRecoveryRequired must not be retriable")
+	}
+	joined := errors.Join(ErrConcurrentMutation, backenddb.ErrRecoveryRequired)
+	if isRetriableCollectionMutationError(joined) {
+		t.Fatal("joined ErrConcurrentMutation + backenddb.ErrRecoveryRequired must not be retriable")
+	}
+	joinedCol := errors.Join(ErrConcurrentMutation, ErrRecoveryRequired)
+	if isRetriableCollectionMutationError(joinedCol) {
+		t.Fatal("joined ErrConcurrentMutation + collections.ErrRecoveryRequired must not be retriable")
+	}
+
+	dir := t.TempDir()
+	d, _ := openTextV2CommandWALOrdinaryDB5829(t, treedb.ProfileCommandWALDurable, dir)
+	mgr, _ := newTextV2CommandWALManager5829(t, d)
+	meta := &CollectionMeta{
+		Name: "docs",
+		TextIndexes: []TextIndexDefinition{{
+			Name:    "lexical",
+			Version: TextIndexVersionV2,
+			Fields:  []TextIndexField{{Field: "body"}},
+		}},
+	}
+	if _, err := mgr.CreateCollection(meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("docs")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	if _, err := col.InsertBatch([][]byte{[]byte("doc-1")}, [][]byte{[]byte(`{"body":"hello world"}`)}); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+
+	// Case 1: handle is poisoned with ErrConcurrentMutation returned on first attempt.
+	// maintainTextIndexWithRetry must NOT retry and must preserve the original cause.
+	originalCause := fmt.Errorf("injected concurrent failure: %w", ErrConcurrentMutation)
+	var attempts atomic.Int32
+	restoreHook := setTextV2RewriteBeforePublishTestHook(func() error {
+		attempts.Add(1)
+		d.MarkCommandWALRecoveryRequired()
+		return originalCause
+	})
+	defer restoreHook()
+
+	_, err = col.maintainTextIndexWithRetry(context.Background(), "lexical", TextIndexMaintenanceOptions{Force: true})
+	if err == nil {
+		t.Fatal("expected error from maintainTextIndexWithRetry")
+	}
+	if got := attempts.Load(); got != 1 {
+		t.Fatalf("maintainTextIndexWithRetry retried poisoned handle: attempts=%d, want 1", got)
+	}
+	if !errors.Is(err, originalCause) {
+		t.Fatalf("original failure cause lost: err=%v, want %v", err, originalCause)
+	}
+	if !errors.Is(err, backenddb.ErrRecoveryRequired) {
+		t.Fatalf("expected ErrRecoveryRequired to be surfaced: err=%v", err)
+	}
+}

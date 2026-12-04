@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"sync"
 	"time"
 
 	backenddb "github.com/snissn/gomap/TreeDB/db"
@@ -26,6 +27,33 @@ const (
 )
 
 var errTextV2RewriteBudgetExhausted = errors.New("collections: text-v2 rewrite budget exhausted")
+
+var textV2RewriteBeforePublishTestHook struct {
+	sync.Mutex
+	hook func() error
+}
+
+func setTextV2RewriteBeforePublishTestHook(hook func() error) func() {
+	textV2RewriteBeforePublishTestHook.Lock()
+	previous := textV2RewriteBeforePublishTestHook.hook
+	textV2RewriteBeforePublishTestHook.hook = hook
+	textV2RewriteBeforePublishTestHook.Unlock()
+	return func() {
+		textV2RewriteBeforePublishTestHook.Lock()
+		textV2RewriteBeforePublishTestHook.hook = previous
+		textV2RewriteBeforePublishTestHook.Unlock()
+	}
+}
+
+func runTextV2RewriteBeforePublishTestHook() error {
+	textV2RewriteBeforePublishTestHook.Lock()
+	hook := textV2RewriteBeforePublishTestHook.hook
+	textV2RewriteBeforePublishTestHook.Unlock()
+	if hook != nil {
+		return hook()
+	}
+	return nil
+}
 
 // TextIndexRewriteOptions controls logical text-v2 rewrite/merge maintenance.
 // The rewrite is a normal ordered-root mutation: it publishes replacement
@@ -464,6 +492,12 @@ func (c *Collection) rewriteTextIndexWithCommandWALIntent(ctx context.Context, i
 	}
 	baseCommitSeq := snapshotCommitSeq(snap)
 	baseSystemRoot := snapshotSystemRoot(snap)
+	if err := runTextV2RewriteBeforePublishTestHook(); err != nil {
+		return empty, emptyStorage, "", err
+	}
+	preflight := func() error {
+		return c.validateRootDescriptorSystemDelta(baseCommitSeq, baseSystemRoot, rootNames, baseRootIDs)
+	}
 	buildSystemDelta := func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
 		return c.buildRootDescriptorSystemDeltaIterator(baseCommitSeq, baseSystemRoot, rootNames, baseRootIDs, rootIDs)
 	}
@@ -474,9 +508,9 @@ func (c *Collection) rewriteTextIndexWithCommandWALIntent(ctx context.Context, i
 		if intentErr != nil {
 			return empty, emptyStorage, "", intentErr
 		}
-		newSystemRoot, rootIDs, err = c.db.PublishOrderedRootDeltaGroupWithCommandWALAndSystemDeltaBuilder(ordered, intent, buildSystemDelta)
+		newSystemRoot, rootIDs, err = c.db.PublishOrderedRootDeltaGroupWithPreflightCommandWALAndSystemDeltaBuilder(ordered, preflight, intent, buildSystemDelta)
 	} else {
-		newSystemRoot, rootIDs, err = c.db.PublishOrderedRootDeltaGroupWithSystemDeltaBuilder(ordered, buildSystemDelta)
+		newSystemRoot, rootIDs, err = c.db.PublishOrderedRootDeltaGroupWithPreflightAndSystemDeltaBuilder(ordered, preflight, buildSystemDelta)
 	}
 	if err != nil {
 		return empty, emptyStorage, "", err
