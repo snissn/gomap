@@ -355,7 +355,17 @@ func (c *Collection) ScanProjectedColumnsParallel(
 						partsScanned.Add(1)
 						continue
 					}
-				} else if opts.IncludeDocIDs {
+				}
+
+				// Decode typed columns before reading the physical TCS1 image for
+				// document IDs so ReadAt/Windows/remote-asset paths that reuse
+				// rc's internal scratch buffer cannot overwrite part's backing bytes.
+				if err := typedColumnAdapterDecodeProjectedBatch(part, resolvedNames, resolvedFields, scanDst, &scanColNames, &batch); err != nil {
+					setErr(err)
+					return
+				}
+
+				if (visState == nil || visState.resolver == nil) && opts.IncludeDocIDs {
 					if task.physical.Ref.Kind != ColumnAssetKindTCS1PartImage {
 						setErr(fmt.Errorf("%w: physical ref kind=%q unsupported for doc ID projection", ErrColumnQueryPlanUnsupported, task.physical.Ref.Kind))
 						return
@@ -391,11 +401,6 @@ func (c *Collection) ScanProjectedColumnsParallel(
 						return
 					}
 					batch.DocIDs = docIDs
-				}
-
-				if err := typedColumnAdapterDecodeProjectedBatch(part, resolvedNames, resolvedFields, scanDst, &scanColNames, &batch); err != nil {
-					setErr(err)
-					return
 				}
 
 				rowsScanned.Add(int64(rowCount))
