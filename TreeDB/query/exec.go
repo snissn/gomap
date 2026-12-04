@@ -572,6 +572,9 @@ func (cp *CompiledPlan) processSearchHits(ctx context.Context, hits []searchHitD
 					scratch.Tuple[pi] = v
 				} else {
 					scratch.Tuple[pi] = ValueFromProjectedScalar(scratch.Projected[pi])
+					if cp.opts.NullSemantics == NullSemanticsMongo && scratch.Tuple[pi].Kind == KindMissing && cp.projectedFields[pi] == "_id" && len(h.id) > 0 {
+						scratch.Tuple[pi] = StringBytesValue(h.id)
+					}
 				}
 			}
 		}
@@ -964,6 +967,9 @@ func (cp *CompiledPlan) execLateMaterializedTopN(ctx context.Context, stats *Exe
 							scratch.Tuple[pi] = v
 						} else {
 							scratch.Tuple[pi] = ValueFromProjectedScalar(scratch.Projected[pi])
+							if cp.opts.NullSemantics == NullSemanticsMongo && scratch.Tuple[pi].Kind == KindMissing && cp.projectedFields[pi] == "_id" && len(rec.ID) > 0 {
+								scratch.Tuple[pi] = StringBytesValue(rec.ID)
+							}
 						}
 					}
 				}
@@ -1117,6 +1123,9 @@ func (cp *CompiledPlan) execLateMaterializedTopN(ctx context.Context, stats *Exe
 					scratch.Tuple[pi] = v
 				} else {
 					scratch.Tuple[pi] = ValueFromProjectedScalar(scratch.Projected[pi])
+					if cp.opts.NullSemantics == NullSemanticsMongo && scratch.Tuple[pi].Kind == KindMissing && cp.projectedFields[pi] == "_id" && len(wid) > 0 {
+						scratch.Tuple[pi] = StringBytesValue(wid)
+					}
 				}
 			}
 		}
@@ -1491,6 +1500,9 @@ func (cp *CompiledPlan) execParallelProjectedScan(ctx context.Context, stats *Ex
 						scratch.Tuple[pi] = v
 					} else {
 						scratch.Tuple[pi] = ValueFromProjectedScalar(scratch.Projected[pi])
+						if cp.opts.NullSemantics == NullSemanticsMongo && scratch.Tuple[pi].Kind == KindMissing && cp.projectedFields[pi] == "_id" && len(rec.ID) > 0 {
+							scratch.Tuple[pi] = StringBytesValue(rec.ID)
+						}
 					}
 				}
 			}
@@ -1678,6 +1690,9 @@ func (cp *CompiledPlan) execParallelGroupBy(
 						scratch.Tuple[pi] = v
 					} else {
 						scratch.Tuple[pi] = ValueFromProjectedScalar(scratch.Projected[pi])
+						if cp.opts.NullSemantics == NullSemanticsMongo && scratch.Tuple[pi].Kind == KindMissing && cp.projectedFields[pi] == "_id" && len(rec.ID) > 0 {
+							scratch.Tuple[pi] = StringBytesValue(rec.ID)
+						}
 					}
 				}
 				if scanErr != nil {

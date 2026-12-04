@@ -413,7 +413,7 @@ func (s *Server) findAndModifyFilterExisting(col *collections.Collection, item m
 			} else if item.pureSet {
 				updated, changed, err = applySetUpdate(raw, item.updateDoc)
 			} else {
-				updated, changed, err = applyMongoMutation(raw, item.mutation)
+				updated, changed, err = applyMongoMutationWithContext(raw, item.mutation, false, item.plan, item.elemMatchPreds)
 			}
 			if err != nil {
 				return nil, false, err

@@ -2,6 +2,7 @@ package query
 
 import (
 	"math"
+	"math/big"
 	"sync/atomic"
 	"unsafe"
 )
@@ -23,6 +24,7 @@ type aggState struct {
 	count    int64
 	sumInt   int64
 	sumFloat float64
+	sumBig   *big.Int // allocated only on int64 overflow for exact integer subtotals
 	hasFloat bool
 	hasVal   bool
 	val      Value // Min, Max, First, Last
@@ -331,9 +333,11 @@ func (t *arenaGroupTable) updateAggState(st *aggState, v Value) error {
 			st.count++
 			if st.hasFloat {
 				st.sumFloat += float64(v.I64)
+			} else if st.sumBig != nil {
+				st.sumBig.Add(st.sumBig, big.NewInt(v.I64))
 			} else if (v.I64 > 0 && st.sumInt > math.MaxInt64-v.I64) || (v.I64 < 0 && st.sumInt < math.MinInt64-v.I64) {
-				st.sumFloat = float64(st.sumInt) + float64(v.I64)
-				st.hasFloat = true
+				st.sumBig = big.NewInt(st.sumInt)
+				st.sumBig.Add(st.sumBig, big.NewInt(v.I64))
 			} else {
 				st.sumInt += v.I64
 			}
@@ -341,7 +345,12 @@ func (t *arenaGroupTable) updateAggState(st *aggState, v Value) error {
 			if !math.IsNaN(v.F64) {
 				st.count++
 				if !st.hasFloat {
-					st.sumFloat = float64(st.sumInt)
+					if st.sumBig != nil {
+						st.sumFloat, _ = new(big.Float).SetInt(st.sumBig).Float64()
+						st.sumBig = nil
+					} else {
+						st.sumFloat = float64(st.sumInt)
+					}
 					st.hasFloat = true
 				}
 				st.sumFloat += v.F64
@@ -517,17 +526,34 @@ func (t *arenaGroupTable) mergeAggState(dst, src *aggState) error {
 		dst.count += src.count
 		if dst.hasFloat || src.hasFloat {
 			if !dst.hasFloat {
-				dst.sumFloat = float64(dst.sumInt)
+				if dst.sumBig != nil {
+					dst.sumFloat, _ = new(big.Float).SetInt(dst.sumBig).Float64()
+					dst.sumBig = nil
+				} else {
+					dst.sumFloat = float64(dst.sumInt)
+				}
 				dst.hasFloat = true
 			}
 			if src.hasFloat {
 				dst.sumFloat += src.sumFloat
+			} else if src.sumBig != nil {
+				sf, _ := new(big.Float).SetInt(src.sumBig).Float64()
+				dst.sumFloat += sf
 			} else {
 				dst.sumFloat += float64(src.sumInt)
 			}
+		} else if dst.sumBig != nil || src.sumBig != nil {
+			if dst.sumBig == nil {
+				dst.sumBig = big.NewInt(dst.sumInt)
+			}
+			if src.sumBig != nil {
+				dst.sumBig.Add(dst.sumBig, src.sumBig)
+			} else {
+				dst.sumBig.Add(dst.sumBig, big.NewInt(src.sumInt))
+			}
 		} else if (src.sumInt > 0 && dst.sumInt > math.MaxInt64-src.sumInt) || (src.sumInt < 0 && dst.sumInt < math.MinInt64-src.sumInt) {
-			dst.sumFloat = float64(dst.sumInt) + float64(src.sumInt)
-			dst.hasFloat = true
+			dst.sumBig = big.NewInt(dst.sumInt)
+			dst.sumBig.Add(dst.sumBig, big.NewInt(src.sumInt))
 		} else {
 			dst.sumInt += src.sumInt
 		}
@@ -607,6 +633,13 @@ func (t *arenaGroupTable) finalizeAgg(st *aggState) Value {
 		}
 		if st.hasFloat {
 			return Float64Value(st.sumFloat)
+		}
+		if st.sumBig != nil {
+			if st.sumBig.IsInt64() {
+				return Int64Value(st.sumBig.Int64())
+			}
+			f, _ := new(big.Float).SetInt(st.sumBig).Float64()
+			return Float64Value(f)
 		}
 		return Int64Value(st.sumInt)
 	case AggAvg:

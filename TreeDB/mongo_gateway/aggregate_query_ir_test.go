@@ -3205,8 +3205,8 @@ func TestMongoGatewayAggregateReviewFixesRound19(t *testing.T) {
 		if err := cur.All(ctx, &rows); err != nil {
 			t.Fatalf("All: %v", err)
 		}
-		if len(rows) != 2 || rows[0]["_id"] != "a1" || rows[1]["_id"] != "n1" {
-			t.Fatalf("got %+v, want [a1, n1]", rows)
+		if len(rows) != 3 || rows[0]["_id"] != "a1" || rows[1]["_id"] != "m1" || rows[2]["_id"] != "n1" {
+			t.Fatalf("got %+v, want [a1, m1, n1]", rows)
 		}
 	})
 }
@@ -3418,6 +3418,160 @@ func TestMongoGatewayAggregateReviewFixesRound23(t *testing.T) {
 			{{Key: "$set", Value: bson.D{{Key: "z", Value: int32(1)}}}},
 		}); err == nil {
 			t.Fatalf("expected error for dotted $match $size predicate, got nil")
+		}
+	})
+}
+
+func TestMongoGatewayAggregateReviewFixesRound24(t *testing.T) {
+	_, client, cleanup := startOfficialDriverServerWithOptions(t, collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	// 1. Nonzero numeric $project flag (e.g. 2) is treated as inclusion, not a constant.
+	t.Run("NonzeroNumericProjectFlagIsInclusion", func(t *testing.T) {
+		coll := client.Database("r24agg").Collection("proj2")
+		if _, err := coll.InsertOne(ctx, bson.D{{Key: "_id", Value: "1"}, {Key: "x", Value: int32(7)}}); err != nil {
+			t.Fatalf("InsertOne: %v", err)
+		}
+		cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$project", Value: bson.D{{Key: "_id", Value: int32(0)}, {Key: "x", Value: int32(2)}}}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate: %v", err)
+		}
+		var rows []bson.M
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("All: %v", err)
+		}
+		if len(rows) != 1 || rows[0]["x"] != int32(7) {
+			t.Fatalf("got %+v, want [{x: 7}]", rows)
+		}
+	})
+
+	// 2. Dotted $match with array operand is rejected instead of matching concatenated leaves.
+	t.Run("RejectArrayOperandOnDottedMatch", func(t *testing.T) {
+		coll := client.Database("r24agg").Collection("dotarr")
+		if _, err := coll.InsertOne(ctx, bson.D{
+			{Key: "_id", Value: "1"},
+			{Key: "items", Value: bson.A{
+				bson.D{{Key: "tags", Value: bson.A{"a"}}},
+				bson.D{{Key: "tags", Value: bson.A{"b"}}},
+			}},
+		}); err != nil {
+			t.Fatalf("InsertOne: %v", err)
+		}
+		if _, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$match", Value: bson.D{{Key: "items.tags", Value: bson.A{"a", "b"}}}}},
+			{{Key: "$set", Value: bson.D{{Key: "z", Value: int32(1)}}}},
+		}); err == nil {
+			t.Fatalf("expected error for array operand on dotted $match path, got nil")
+		}
+	})
+
+	// 3. Exact integer $sum across overflow + cancellation (MaxInt64 + 1 - MaxInt64 == 1).
+	t.Run("ExactIntegerSumAcrossOverflow", func(t *testing.T) {
+		coll := client.Database("r24agg").Collection("bigsum")
+		if _, err := coll.InsertMany(ctx, []any{
+			bson.D{{Key: "_id", Value: "1"}, {Key: "x", Value: int64(math.MaxInt64)}},
+			bson.D{{Key: "_id", Value: "2"}, {Key: "x", Value: int64(1)}},
+			bson.D{{Key: "_id", Value: "3"}, {Key: "x", Value: int64(-math.MaxInt64)}},
+		}); err != nil {
+			t.Fatalf("InsertMany: %v", err)
+		}
+		cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$group", Value: bson.D{{Key: "_id", Value: nil}, {Key: "s", Value: bson.D{{Key: "$sum", Value: "$x"}}}}}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate: %v", err)
+		}
+		var rows []bson.M
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("All: %v", err)
+		}
+		if len(rows) != 1 || rows[0]["s"] != int64(1) {
+			t.Fatalf("got %+v, want s=int64(1)", rows)
+		}
+	})
+
+	// 4. Empty array sorts before null and missing in Mongo ascending sort.
+	t.Run("EmptyArraySortsBeforeNull", func(t *testing.T) {
+		coll := client.Database("r24agg").Collection("earrsort")
+		if _, err := coll.InsertMany(ctx, []any{
+			bson.D{{Key: "_id", Value: "n1"}, {Key: "k", Value: nil}},
+			bson.D{{Key: "_id", Value: "e1"}, {Key: "k", Value: bson.A{}}},
+		}); err != nil {
+			t.Fatalf("InsertMany: %v", err)
+		}
+		cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$set", Value: bson.D{{Key: "z", Value: int32(1)}}}},
+			{{Key: "$sort", Value: bson.D{{Key: "k", Value: int32(1)}}}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate: %v", err)
+		}
+		var rows []bson.M
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("All: %v", err)
+		}
+		if len(rows) != 2 || rows[0]["_id"] != "e1" || rows[1]["_id"] != "n1" {
+			t.Fatalf("got [%v, %v], want [e1, n1]", rows[0]["_id"], rows[1]["_id"])
+		}
+	})
+
+	// 5. Nested array element $eq and DateTime offset rounding + dotted BSON DateTime match.
+	t.Run("NestedArrayEqAndDateRoundingAndDottedDate", func(t *testing.T) {
+		coll := client.Database("r24agg").Collection("combo")
+		if _, err := coll.InsertOne(ctx, bson.D{
+			{Key: "_id", Value: "c1"},
+			{Key: "a", Value: bson.A{bson.A{int32(1), int32(2)}, int32(3)}},
+			{Key: "sub", Value: bson.D{{Key: "d", Value: bson.DateTime(1000)}}},
+		}); err != nil {
+			t.Fatalf("InsertOne: %v", err)
+		}
+		cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$match", Value: bson.D{
+				{Key: "a", Value: bson.D{{Key: "$eq", Value: bson.A{int32(1), int32(2)}}}},
+				{Key: "sub.d", Value: bson.DateTime(1000)},
+			}}},
+			{{Key: "$project", Value: bson.D{
+				{Key: "_id", Value: int32(0)},
+				{Key: "dplus", Value: bson.D{{Key: "$add", Value: bson.A{"$sub.d", float64(1.6)}}}},
+			}}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate: %v", err)
+		}
+		var rows []bson.M
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("All: %v", err)
+		}
+		if len(rows) != 1 || rows[0]["dplus"] != bson.DateTime(1002) {
+			t.Fatalf("got %+v, want [{dplus: DateTime(1002)}]", rows)
+		}
+	})
+
+	// 6. Filtered findAndModify applies positional $ update.
+	t.Run("FilteredFindAndModifyPositionalUpdate", func(t *testing.T) {
+		coll := client.Database("r24agg").Collection("fampos")
+		if _, err := coll.InsertOne(ctx, bson.D{{Key: "_id", Value: "f1"}, {Key: "tags", Value: bson.A{"a", "b"}}}); err != nil {
+			t.Fatalf("InsertOne: %v", err)
+		}
+		var out bson.M
+		err := coll.FindOneAndUpdate(ctx, bson.D{{Key: "tags", Value: "b"}}, bson.D{
+			{Key: "$set", Value: bson.D{{Key: "tags.$", Value: "c"}}},
+		}).Decode(&out)
+		if err != nil {
+			t.Fatalf("FindOneAndUpdate: %v", err)
+		}
+		var after bson.M
+		if err := coll.FindOne(ctx, bson.D{{Key: "_id", Value: "f1"}}).Decode(&after); err != nil {
+			t.Fatalf("FindOne: %v", err)
+		}
+		tags, ok := after["tags"].(bson.A)
+		if !ok || len(tags) != 2 || tags[0] != "a" || tags[1] != "c" {
+			t.Fatalf("got tags=%+v, want [a c]", after["tags"])
 		}
 	})
 }

@@ -419,12 +419,29 @@ func (cp *CompiledPlan) applyLookup(
 		nextForeignSeq++
 		seq := nextForeignSeq
 		if cp.opts.NullSemantics == NullSemanticsMongo && k.Kind == KindArray {
+			var seenForeignKeys map[uint64][]Value
+			if len(k.Elems) > 8 {
+				seenForeignKeys = make(map[uint64][]Value, len(k.Elems))
+			}
 			for ei, elem := range k.Elems {
+				h := HashValue(elem)
 				dup := false
-				for pi := 0; pi < ei; pi++ {
-					if ValuesEqualForGroup(k.Elems[pi], elem, cp.opts.NullSemantics) {
-						dup = true
-						break
+				if seenForeignKeys != nil {
+					for _, prev := range seenForeignKeys[h] {
+						if ValuesEqualForGroup(prev, elem, cp.opts.NullSemantics) {
+							dup = true
+							break
+						}
+					}
+					if !dup {
+						seenForeignKeys[h] = append(seenForeignKeys[h], elem)
+					}
+				} else {
+					for pi := 0; pi < ei; pi++ {
+						if ValuesEqualForGroup(k.Elems[pi], elem, cp.opts.NullSemantics) {
+							dup = true
+							break
+						}
 					}
 				}
 				if dup {
@@ -434,7 +451,6 @@ func (cp *CompiledPlan) applyLookup(
 				if maxMem > 0 && memUsed > maxMem {
 					return ErrMemoryLimitExceeded
 				}
-				h := HashValue(elem)
 				foreignMap[h] = append(foreignMap[h], foreignMatch{docSeq: seq, key: elem, obj: obj})
 			}
 			memUsed += ValueApproxBytes(obj)
@@ -804,30 +820,60 @@ func (cp *CompiledPlan) applyLookup(
 		matchScratch = matchScratch[:0]
 		if cp.opts.NullSemantics == NullSemanticsMongo && lv.Kind == KindArray {
 			var seenSeqs []int
+			var seenSeqSet map[int]struct{}
+			var seenLocalKeys map[uint64][]Value
+			if len(lv.Elems) > 8 {
+				seenLocalKeys = make(map[uint64][]Value, len(lv.Elems))
+			}
 			for ei, elem := range lv.Elems {
+				h := HashValue(elem)
 				dup := false
-				for pi := 0; pi < ei; pi++ {
-					if ValuesEqualForGroup(lv.Elems[pi], elem, cp.opts.NullSemantics) {
-						dup = true
-						break
+				if seenLocalKeys != nil {
+					for _, prev := range seenLocalKeys[h] {
+						if ValuesEqualForGroup(prev, elem, cp.opts.NullSemantics) {
+							dup = true
+							break
+						}
+					}
+					if !dup {
+						seenLocalKeys[h] = append(seenLocalKeys[h], elem)
+					}
+				} else {
+					for pi := 0; pi < ei; pi++ {
+						if ValuesEqualForGroup(lv.Elems[pi], elem, cp.opts.NullSemantics) {
+							dup = true
+							break
+						}
 					}
 				}
 				if dup {
 					continue
 				}
-				h := HashValue(elem)
 				for _, m := range foreignMap[h] {
 					if ValuesEqualForGroup(m.key, elem, cp.opts.NullSemantics) {
-						already := false
-						for _, s := range seenSeqs {
-							if s == m.docSeq {
-								already = true
-								break
+						if seenSeqSet != nil {
+							if _, ok := seenSeqSet[m.docSeq]; !ok {
+								seenSeqSet[m.docSeq] = struct{}{}
+								matchScratch = append(matchScratch, m.obj)
 							}
-						}
-						if !already {
-							seenSeqs = append(seenSeqs, m.docSeq)
-							matchScratch = append(matchScratch, m.obj)
+						} else {
+							already := false
+							for _, s := range seenSeqs {
+								if s == m.docSeq {
+									already = true
+									break
+								}
+							}
+							if !already {
+								seenSeqs = append(seenSeqs, m.docSeq)
+								if len(seenSeqs) > 8 {
+									seenSeqSet = make(map[int]struct{}, len(seenSeqs)*2)
+									for _, s := range seenSeqs {
+										seenSeqSet[s] = struct{}{}
+									}
+								}
+								matchScratch = append(matchScratch, m.obj)
+							}
 						}
 					}
 				}
@@ -1033,5 +1079,5 @@ func extractStructuredFieldValue(
 		}
 		return Value{}, err
 	}
-	return parseJSONParserValue(val, dt, &scratch.RowArena)
+	return parseExtJSONParserValue(val, dt, &scratch.RowArena)
 }

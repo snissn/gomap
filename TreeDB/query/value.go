@@ -589,6 +589,23 @@ func CompareForSort(a, b Value, semantics NullSemantics, desc, nullsLast bool) i
 	if semantics == NullSemanticsMongo {
 		a = mongoSortKey(a, desc)
 		b = mongoSortKey(b, desc)
+		aEmpty := a.Kind == KindArray && len(a.Elems) == 0
+		bEmpty := b.Kind == KindArray && len(b.Elems) == 0
+		if aEmpty || bEmpty {
+			if aEmpty && bEmpty {
+				return 0
+			}
+			if aEmpty {
+				if desc {
+					return 1
+				}
+				return -1
+			}
+			if desc {
+				return -1
+			}
+			return 1
+		}
 	}
 	aNull := a.IsNullOrMissing()
 	bNull := b.IsNullOrMissing()

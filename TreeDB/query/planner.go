@@ -1571,6 +1571,9 @@ func (cp *CompiledPlan) tryPlanLateMaterializedTopN() bool {
 	if len(plan.OrderBy) == 0 || plan.Limit <= 0 || plan.Offset < 0 || plan.Offset > math.MaxInt-plan.Limit {
 		return false
 	}
+	if cp.opts.NullSemantics == NullSemanticsMongo && exprRefsFieldName(plan.Filter, "_id") {
+		return false
+	}
 
 	postProjectRawExpr := make(map[string]*Expr, len(cp.postProject))
 	for i, p := range cp.postProject {
@@ -1640,4 +1643,22 @@ func (cp *CompiledPlan) tryPlanLateMaterializedTopN() bool {
 	cp.explain.Route = RouteLateMaterializedTopN
 	cp.explain.Notes = append(cp.explain.Notes, fmt.Sprintf("two-phase late-materialized Top-N (Limit=%d, scanFields=%d)", plan.Limit, len(scanFields)))
 	return true
+}
+
+func exprRefsFieldName(e *Expr, name string) bool {
+	if e == nil {
+		return false
+	}
+	if e.Kind == ExprFieldRef && e.Path == name {
+		return true
+	}
+	if exprRefsFieldName(e.Left, name) || exprRefsFieldName(e.Right, name) || exprRefsFieldName(e.Child, name) {
+		return true
+	}
+	for _, a := range e.Args {
+		if exprRefsFieldName(a, name) {
+			return true
+		}
+	}
+	return false
 }

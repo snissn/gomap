@@ -9,6 +9,7 @@ import (
 
 	"github.com/snissn/gomap/TreeDB/collections"
 	"github.com/snissn/gomap/TreeDB/mongo_gateway/wire"
+	"github.com/snissn/gomap/TreeDB/tree"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
 )
@@ -493,8 +494,7 @@ func applySinglePositionalOpRawBSON(
 		if op.kind == positionalFirst {
 			return nil, false, fmt.Errorf("Mongo gateway positional '$' target array %q not found", op.arrayKey)
 		}
-		// $[] on missing field is a no-op.
-		return doc, false, nil
+		return nil, false, fmt.Errorf("Mongo gateway positional '$[]' target array %q not found", op.arrayKey)
 	}
 	return wire.Document(out), changed, nil
 }
@@ -887,6 +887,34 @@ func (s *Server) selectPositionalElemMatchWriteKey(col *collections.Collection, 
 	}
 	defer materializer.Close()
 	var key []byte
+	if exactID, ok := planExactIDKey(update.plan); ok {
+		if err := update.budget.charge(); err != nil {
+			return nil, false, err
+		}
+		raw, err := col.Get(exactID)
+		if err != nil {
+			if errors.Is(err, tree.ErrKeyNotFound) {
+				return nil, false, nil
+			}
+			return nil, false, err
+		}
+		if len(raw) == 0 {
+			return nil, false, nil
+		}
+		doc, err := storedDocumentToBSON(col, materializer, raw)
+		if err != nil {
+			return nil, false, err
+		}
+		m1, err := documentMatchesPlan(doc, update.plan)
+		if err != nil || !m1 {
+			return nil, false, err
+		}
+		m2, err := documentMatchesPositionalElemMatch(doc, update.elemMatchPreds)
+		if err != nil || !m2 {
+			return nil, false, err
+		}
+		return exactID, true, nil
+	}
 	limit := s.maxFindScanDocuments()
 	if update.budget != nil && mongoWriteScanLookahead(update.budget.examinedRemaining) < limit {
 		limit = mongoWriteScanLookahead(update.budget.examinedRemaining)
@@ -933,45 +961,56 @@ func (s *Server) runPositionalElemMatchUpdateMany(col *collections.Collection, u
 	}
 	defer materializer.Close()
 	var keys [][]byte
-	limit := s.maxFindScanDocuments()
-	if update.budget != nil && mongoWriteScanLookahead(update.budget.examinedRemaining) < limit {
-		limit = mongoWriteScanLookahead(update.budget.examinedRemaining)
-	}
-	truncated, err := col.ScanDocumentsFunc(limit, func(record collections.DocumentRecord) (bool, error) {
-		if err := update.budget.charge(); err != nil {
-			return false, err
-		}
-		doc, err := storedDocumentToBSON(col, materializer, record.Document)
+	if _, ok := planExactIDKey(update.plan); ok {
+		k, found, err := s.selectPositionalElemMatchWriteKey(col, update)
 		if err != nil {
-			return false, err
+			return 0, 0, false, err
 		}
-		m1, err := documentMatchesPlan(doc, update.plan)
-		if err != nil || !m1 {
-			return err == nil, err
+		if !found {
+			return 0, 0, false, nil
 		}
-		m2, err := documentMatchesPositionalElemMatch(doc, update.elemMatchPreds)
-		if err != nil || !m2 {
-			return err == nil, err
+		keys = [][]byte{k}
+	} else {
+		limit := s.maxFindScanDocuments()
+		if update.budget != nil && mongoWriteScanLookahead(update.budget.examinedRemaining) < limit {
+			limit = mongoWriteScanLookahead(update.budget.examinedRemaining)
 		}
-		id := bson.Raw(doc).Lookup("_id")
-		if id.IsZero() {
-			return false, errors.New("Mongo gateway selected document has no _id")
-		}
-		key, err := encodePrimaryKey(id)
+		truncated, err := col.ScanDocumentsFunc(limit, func(record collections.DocumentRecord) (bool, error) {
+			if err := update.budget.charge(); err != nil {
+				return false, err
+			}
+			doc, err := storedDocumentToBSON(col, materializer, record.Document)
+			if err != nil {
+				return false, err
+			}
+			m1, err := documentMatchesPlan(doc, update.plan)
+			if err != nil || !m1 {
+				return err == nil, err
+			}
+			m2, err := documentMatchesPositionalElemMatch(doc, update.elemMatchPreds)
+			if err != nil || !m2 {
+				return err == nil, err
+			}
+			id := bson.Raw(doc).Lookup("_id")
+			if id.IsZero() {
+				return false, errors.New("Mongo gateway selected document has no _id")
+			}
+			key, err := encodePrimaryKey(id)
+			if err != nil {
+				return false, err
+			}
+			if err := update.budget.reserveTargetKey(len(key)); err != nil {
+				return false, err
+			}
+			keys = append(keys, key)
+			return true, nil
+		})
 		if err != nil {
-			return false, err
+			return 0, 0, false, err
 		}
-		if err := update.budget.reserveTargetKey(len(key)); err != nil {
-			return false, err
+		if truncated {
+			return 0, 0, false, fmt.Errorf("Mongo gateway multi update requires a bounded scan and exceeded %d documents", s.maxFindScanDocuments())
 		}
-		keys = append(keys, key)
-		return true, nil
-	})
-	if err != nil {
-		return 0, 0, false, err
-	}
-	if truncated {
-		return 0, 0, false, fmt.Errorf("Mongo gateway multi update requires a bounded scan and exceeded %d documents", s.maxFindScanDocuments())
 	}
 	var matched, modified int32
 	for _, key := range keys {
@@ -1014,4 +1053,18 @@ func (s *Server) runPositionalElemMatchUpdateMany(col *collections.Collection, u
 		}
 	}
 	return matched, modified, false, nil
+}
+
+func planExactIDKey(plan findPlan) ([]byte, bool) {
+	if len(plan.orBranches) > 0 {
+		return nil, false
+	}
+	for _, pred := range plan.predicates {
+		if !pred.negate && pred.field == "_id" && pred.op == findPredicateEq && len(pred.values) == 1 {
+			if key, err := encodePrimaryKey(pred.values[0]); err == nil && len(key) > 0 {
+				return key, true
+			}
+		}
+	}
+	return nil, false
 }

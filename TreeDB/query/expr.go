@@ -739,6 +739,24 @@ func (ce *CompiledExpr) evalBinary(tuple []Value, meta RowMeta, arena *ByteArena
 
 	switch ce.binOp {
 	case OpEq, OpNeq, OpLt, OpLte, OpGt, OpGte:
+		if ce.matchArrayElem && lv.Kind == KindArray && rv.Kind == KindArray && (ce.binOp == OpEq || ce.binOp == OpNeq) {
+			matched := false
+			if cmp, ok := CompareValues(lv, rv, semantics); ok && cmp == 0 {
+				matched = true
+			}
+			if !matched {
+				for _, elem := range lv.Elems {
+					if cmp, ok := CompareValues(elem, rv, semantics); ok && cmp == 0 {
+						matched = true
+						break
+					}
+				}
+			}
+			if ce.binOp == OpNeq {
+				return BoolValue(!matched), nil
+			}
+			return BoolValue(matched), nil
+		}
 		if ce.matchArrayElem && lv.Kind == KindArray && rv.Kind != KindArray {
 			matched := false
 			isRange := ce.binOp == OpLt || ce.binOp == OpLte || ce.binOp == OpGt || ce.binOp == OpGte
@@ -791,7 +809,7 @@ func (ce *CompiledExpr) evalBinary(tuple []Value, meta RowMeta, arena *ByteArena
 			return BoolValue(matched), nil
 		}
 		if ce.matchArrayElem && (ce.binOp == OpLt || ce.binOp == OpLte || ce.binOp == OpGt || ce.binOp == OpGte) {
-			if lv.Kind == KindNull && rv.Kind == KindNull {
+			if lv.IsNullOrMissing() && rv.Kind == KindNull {
 				return BoolValue(ce.binOp == OpLte || ce.binOp == OpGte), nil
 			}
 			if lv.IsNullOrMissing() || rv.IsNullOrMissing() || bsonTypeRankWith(lv.Kind, semantics) != bsonTypeRankWith(rv.Kind, semantics) {
@@ -822,30 +840,78 @@ func (ce *CompiledExpr) evalBinary(tuple []Value, meta RowMeta, arena *ByteArena
 			return NullValue(), nil
 		}
 		if semantics == NullSemanticsMongo && (lv.Kind == KindDateTime || rv.Kind == KindDateTime) {
+			toOffset := func(v Value) (int64, error) {
+				switch v.Kind {
+				case KindInt64:
+					return v.I64, nil
+				case KindFloat64:
+					if math.IsNaN(v.F64) || math.IsInf(v.F64, 0) {
+						return 0, errors.New("date arithmetic offset must be finite")
+					}
+					r := math.Round(v.F64)
+					if r < math.MinInt64 || r >= 9223372036854775808.0 {
+						return 0, errors.New("date arithmetic offset out of int64 range")
+					}
+					return int64(r), nil
+				default:
+					return 0, errors.New("date arithmetic requires numeric offset")
+				}
+			}
+			addChecked := func(a, b int64) (int64, error) {
+				if (b > 0 && a > math.MaxInt64-b) || (b < 0 && a < math.MinInt64-b) {
+					return 0, errors.New("date arithmetic overflow")
+				}
+				return a + b, nil
+			}
+			subChecked := func(a, b int64) (int64, error) {
+				if (b < 0 && a > math.MaxInt64+b) || (b > 0 && a < math.MinInt64+b) {
+					return 0, errors.New("date arithmetic overflow")
+				}
+				return a - b, nil
+			}
 			switch ce.binOp {
 			case OpAdd:
 				if lv.Kind == KindDateTime && rv.Kind == KindDateTime {
 					return Value{}, errors.New("can't $add two dates")
 				}
 				if lv.Kind == KindDateTime {
-					if rf, ok := rv.AsFloat64(); ok {
-						return DateTimeValue(lv.I64 + int64(rf)), nil
+					off, err := toOffset(rv)
+					if err != nil {
+						return Value{}, err
 					}
-					return Value{}, errors.New("$add requires numeric or date operands")
+					res, err := addChecked(lv.I64, off)
+					if err != nil {
+						return Value{}, err
+					}
+					return DateTimeValue(res), nil
 				}
-				if lf, ok := lv.AsFloat64(); ok {
-					return DateTimeValue(rv.I64 + int64(lf)), nil
+				off, err := toOffset(lv)
+				if err != nil {
+					return Value{}, err
 				}
-				return Value{}, errors.New("$add requires numeric or date operands")
+				res, err := addChecked(rv.I64, off)
+				if err != nil {
+					return Value{}, err
+				}
+				return DateTimeValue(res), nil
 			case OpSub:
 				if lv.Kind == KindDateTime && rv.Kind == KindDateTime {
-					return Int64Value(lv.I64 - rv.I64), nil
+					res, err := subChecked(lv.I64, rv.I64)
+					if err != nil {
+						return Value{}, err
+					}
+					return Int64Value(res), nil
 				}
 				if lv.Kind == KindDateTime {
-					if rf, ok := rv.AsFloat64(); ok {
-						return DateTimeValue(lv.I64 - int64(rf)), nil
+					off, err := toOffset(rv)
+					if err != nil {
+						return Value{}, err
 					}
-					return Value{}, errors.New("$subtract requires numeric or date operands")
+					res, err := subChecked(lv.I64, off)
+					if err != nil {
+						return Value{}, err
+					}
+					return DateTimeValue(res), nil
 				}
 				return Value{}, errors.New("can't $subtract a date from a number")
 			default:
@@ -1504,9 +1570,15 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 		if len(ce.args) != 2 {
 			return MissingValue(), nil
 		}
-		docVal, err := ce.args[0].Eval(tuple, meta, arena, semantics)
-		if err != nil {
-			return Value{}, err
+		var docVal Value
+		var err error
+		if ce.args[0].kind == ExprFieldRef && ce.args[0].slotIdx == specialSlotDoc && meta.DocFormat == collections.DocumentFormatBSON && len(meta.Document) > 0 {
+			docVal = BytesValue(meta.Document)
+		} else {
+			docVal, err = ce.args[0].Eval(tuple, meta, arena, semantics)
+			if err != nil {
+				return Value{}, err
+			}
 		}
 		if docVal.IsNullOrMissing() {
 			return MissingValue(), nil
@@ -1622,6 +1694,14 @@ func evalCastValue(v Value, target string, arena *ByteArena) (Value, error) {
 }
 
 func parseJSONParserValue(raw []byte, dt jsonparser.ValueType, arena *ByteArena) (Value, error) {
+	return parseJSONParserValueOpts(raw, dt, arena, false)
+}
+
+func parseExtJSONParserValue(raw []byte, dt jsonparser.ValueType, arena *ByteArena) (Value, error) {
+	return parseJSONParserValueOpts(raw, dt, arena, true)
+}
+
+func parseJSONParserValueOpts(raw []byte, dt jsonparser.ValueType, arena *ByteArena, decodeExtJSON bool) (Value, error) {
 	switch dt {
 	case jsonparser.Null, jsonparser.NotExist:
 		return NullValue(), nil
@@ -1666,7 +1746,7 @@ func parseJSONParserValue(raw []byte, dt jsonparser.ValueType, arena *ByteArena)
 				recErr = err
 				return
 			}
-			ev, perr := parseJSONParserValue(val, vdt, arena)
+			ev, perr := parseJSONParserValueOpts(val, vdt, arena, decodeExtJSON)
 			if perr != nil {
 				recErr = perr
 				return
@@ -1683,7 +1763,7 @@ func parseJSONParserValue(raw []byte, dt jsonparser.ValueType, arena *ByteArena)
 	case jsonparser.Object:
 		var kv []Value
 		err := jsonparser.ObjectEach(raw, func(key, val []byte, vdt jsonparser.ValueType, _ int) error {
-			ev, perr := parseJSONParserValue(val, vdt, arena)
+			ev, perr := parseJSONParserValueOpts(val, vdt, arena, decodeExtJSON)
 			if perr != nil {
 				return perr
 			}
@@ -1693,7 +1773,7 @@ func parseJSONParserValue(raw []byte, dt jsonparser.ValueType, arena *ByteArena)
 		if err != nil {
 			return Value{}, err
 		}
-		if len(kv) == 2 && kv[0].Kind == KindString {
+		if decodeExtJSON && len(kv) == 2 && kv[0].Kind == KindString {
 			switch string(kv[0].Bytes) {
 			case "$numberInt", "$numberLong":
 				if kv[1].Kind == KindString {
@@ -1741,7 +1821,7 @@ func evalMongoPathValue(docVal Value, parts []string, arena *ByteArena, flattenL
 			if raw[0] == '[' {
 				dt = jsonparser.Array
 			}
-			parsed, err := parseJSONParserValue(raw, dt, arena)
+			parsed, err := parseExtJSONParserValue(raw, dt, arena)
 			if err != nil {
 				return MissingValue(), nil
 			}

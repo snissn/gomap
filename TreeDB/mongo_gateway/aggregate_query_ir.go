@@ -1332,29 +1332,15 @@ func bsonProjectBoolFlag(v bson.RawValue) (bool, bool) {
 	case bson.TypeBoolean:
 		return v.Boolean(), true
 	case bson.TypeInt32:
-		n := v.Int32()
-		if n == 0 {
-			return false, true
-		}
-		if n == 1 {
-			return true, true
-		}
+		return v.Int32() != 0, true
 	case bson.TypeInt64:
-		n := v.Int64()
-		if n == 0 {
-			return false, true
-		}
-		if n == 1 {
-			return true, true
-		}
+		return v.Int64() != 0, true
 	case bson.TypeDouble:
 		f := v.Double()
-		if f == 0 {
-			return false, true
-		}
-		if f == 1 {
+		if math.IsNaN(f) {
 			return true, true
 		}
+		return f != 0, true
 	}
 	return false, false
 }
@@ -1539,7 +1525,11 @@ func bsonPredicateArrayToQueryValues(field string, v bson.RawValue, postGroup bo
 
 func compileMongoFieldPredicate(field string, val bson.RawValue, postGroup bool) (*query.Expr, error) {
 	fieldExpr := query.Field(field)
-	if !postGroup && strings.Contains(field, ".") {
+	isDottedRaw := !postGroup && strings.Contains(field, ".")
+	if isDottedRaw {
+		if val.Type == bson.TypeArray {
+			return nil, fmt.Errorf("Mongo gateway $match does not support array operand on dotted path %q", field)
+		}
 		fieldExpr = query.Call("MONGO_PATH", query.Field("_doc"), query.Lit(query.StringValue(field)))
 	}
 	if val.Type == bson.TypeEmbeddedDocument {
@@ -1561,12 +1551,18 @@ func compileMongoFieldPredicate(field string, val bson.RawValue, postGroup bool)
 				var pred *query.Expr
 				switch op {
 				case "$eq":
+					if isDottedRaw && ov.Type == bson.TypeArray {
+						return nil, fmt.Errorf("Mongo gateway $match does not support array operand on dotted path %q", field)
+					}
 					qv, err := bsonPredicateValueToQueryValue(field, ov, postGroup)
 					if err != nil {
 						return nil, err
 					}
 					pred = query.Eq(fieldExpr, query.Lit(qv))
 				case "$ne":
+					if isDottedRaw && ov.Type == bson.TypeArray {
+						return nil, fmt.Errorf("Mongo gateway $match does not support array operand on dotted path %q", field)
+					}
 					qv, err := bsonPredicateValueToQueryValue(field, ov, postGroup)
 					if err != nil {
 						return nil, err
