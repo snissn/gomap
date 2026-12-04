@@ -1724,7 +1724,14 @@ func rowValueToIDBytes(col collections.RowColumnDef, v collections.RowValue) ([]
 		}
 		return append([]byte(nil), v.Bytes...), nil
 	case collections.RowColFloat64:
-		return []byte(strconv.FormatFloat(v.Float64, 'g', -1, 64)), nil
+		if math.IsNaN(v.Float64) || math.IsInf(v.Float64, 0) {
+			return nil, fmt.Errorf("treedb/sql: %s %q cannot be NaN or Inf", label, col.Name)
+		}
+		f := v.Float64
+		if f == 0 {
+			f = 0 // canonicalize -0.0 to +0.0 so SQL-equal zeroes map to one ID
+		}
+		return []byte(strconv.FormatFloat(f, 'g', -1, 64)), nil
 	case collections.RowColBool:
 		if v.Bool {
 			return []byte("true"), nil

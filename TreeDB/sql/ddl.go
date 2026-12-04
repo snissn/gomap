@@ -578,12 +578,21 @@ func ExecCreateTable(ctx context.Context, mgr *collections.CollectionManager, st
 		if len(stmt.Columns) > 0 {
 			var indices []int
 			if hasColumnFilter {
+				projected := make(map[string]struct{}, len(columnFilter))
 				for _, name := range columnFilter {
 					idx, ok := colIdxByName[name]
 					if !ok {
 						return fmt.Errorf("treedb/sql: WITH columns references undeclared column %q", name)
 					}
 					indices = append(indices, idx)
+					projected[name] = struct{}{}
+				}
+				for i, col := range stmt.Columns {
+					if mappedCols[i].isVector && col.VectorDims > 0 {
+						if _, ok := projected[col.Name]; !ok {
+							return fmt.Errorf("%w: fixed-dimension VECTOR(%d) column %q must be included in WITH (columns = ...) on ENGINE = vector (or use unbounded VECTOR)", ErrUnsupportedSQL, col.VectorDims, col.Name)
+						}
+					}
 				}
 			} else {
 				for i := range stmt.Columns {

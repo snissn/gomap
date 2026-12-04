@@ -6,6 +6,7 @@ import (
 	stdsql "database/sql"
 	"encoding/json"
 	"errors"
+	"math"
 	"strings"
 	"testing"
 
@@ -1245,5 +1246,35 @@ func TestSQLDDLColumnEngineDeclaredDocColumnInsert(t *testing.T) {
 	}
 	if gotX != 42 {
 		t.Fatalf("SELECT x FROM craw = %d want 42", gotX)
+	}
+}
+
+func TestSQLDDLVectorEngineExcludedFixedVectorDimAndFloatZeroPK(t *testing.T) {
+	mgr, cleanup := openCommandWALTestManager(t, t.TempDir())
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	if _, err := db.Exec(`CREATE TABLE bad_vec_excl (emb VECTOR(4), n INT) ENGINE = vector WITH (columns = (n))`); err == nil {
+		t.Fatalf("expected CREATE TABLE ENGINE = vector excluding fixed-dim VECTOR(4) to fail")
+	}
+
+	if _, err := db.Exec(`CREATE TABLE float_pk (id DOUBLE PRIMARY KEY) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE float_pk failed: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO float_pk (id) VALUES (0.0), (-0.0)`); err == nil {
+		t.Fatalf("expected duplicate primary key error for 0.0 and -0.0 in same INSERT")
+	}
+	if _, err := db.Exec(`INSERT INTO float_pk (id) VALUES (0.0)`); err != nil {
+		t.Fatalf("INSERT 0.0 failed: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO float_pk (id) VALUES (-0.0)`); err == nil {
+		t.Fatalf("expected duplicate primary key error inserting -0.0 after 0.0")
+	}
+	if _, err := db.Exec(`INSERT INTO float_pk (id) VALUES ($1)`, math.NaN()); err == nil {
+		t.Fatalf("expected NaN primary key to be rejected")
+	}
+	if _, err := db.Exec(`INSERT INTO float_pk (id) VALUES ($1)`, math.Inf(1)); err == nil {
+		t.Fatalf("expected +Inf primary key to be rejected")
 	}
 }
