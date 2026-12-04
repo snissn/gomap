@@ -319,11 +319,25 @@ func RestorePITRBackup(archiveDir, targetDir string, opts PITRRestoreOptions) (P
 		}
 	}
 
-	// Open the staged DB and replay Command WAL frames up to targetLSN.
-	restoredDB, err := Open(Options{
+	// Preserve any persisted durability profile from archived format.json when
+	// opening the staged database so profile-gated stores restore cleanly.
+	openOpts := Options{
 		Dir:                    stageDir,
 		DisableBackgroundPrune: true,
-	})
+	}
+	if rawFmt, fmtErr := os.ReadFile(filepath.Join(stageDir, formatConfigFileName)); fmtErr == nil {
+		var cfg FormatConfig
+		if jErr := json.Unmarshal(rawFmt, &cfg); jErr != nil {
+			return PITRRestoreResult{}, fmt.Errorf("treedb: pitr decode staged format.json: %w", jErr)
+		}
+		if cfg.DurabilityProfile != "" {
+			openOpts.ResolvedProfile = cfg.DurabilityProfile
+		}
+	} else if !errors.Is(fmtErr, os.ErrNotExist) {
+		return PITRRestoreResult{}, fmt.Errorf("treedb: pitr read staged format.json: %w", fmtErr)
+	}
+	// Open the staged DB and replay Command WAL frames up to targetLSN.
+	restoredDB, err := Open(openOpts)
 	if err != nil {
 		return PITRRestoreResult{}, fmt.Errorf("treedb: pitr open staged restore: %w", err)
 	}
