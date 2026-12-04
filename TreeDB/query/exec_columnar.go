@@ -389,6 +389,7 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 	}
 
 	zonePreds := cp.extractColumnarZonePredicates()
+	fastFilter, hasFastFilter := compileColumnarFastFilter(cp.filterExpr)
 	emptyMeta := RowMeta{}
 	_, err := cp.col.ScanProjectedColumnsParallel(ctx, cp.columnarFields, collections.ColumnarBatchScanOptions{
 		Workers:        workers,
@@ -397,6 +398,48 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 		tbl, scratch, err := getWorkerState(workerID)
 		if err != nil {
 			return err
+		}
+		if hasFastFilter && maxScan <= 0 {
+			var selRows []int
+			var lutScratch []uint8
+			if matched, ok := evalColumnarFastFilterMask(batch, fastFilter, selRows, &lutScratch); ok {
+				visCount := int64(batch.Rows)
+				if batch.Visible != nil {
+					visCount = 0
+					for _, v := range batch.Visible {
+						if v {
+							visCount++
+						}
+					}
+				}
+				scanCount.Add(visCount)
+				// Ultra-fast COUNT(*) with no group keys and no preProject: no tuple materialization at all!
+				if len(cp.groupKeys) == 0 && len(cp.preProject) == 0 && len(cp.groupAggs) == 1 && cp.groupAggs[0].op == AggCountStar {
+					if len(matched) > 0 {
+						idx, err := tbl.findOrCreateGroupWithHash(0, nil)
+						if err != nil {
+							return err
+						}
+						tbl.aggs[idx*len(tbl.aggSpecs)].count += int64(len(matched))
+					}
+					return nil
+				}
+				for _, r := range matched {
+					fillTupleFromColumnBatch(scratch.Tuple, batch.Columns, r)
+					for _, pp := range cp.preProject {
+						v, err := pp.expr.Eval(scratch.Tuple, emptyMeta, &scratch.RowArena, cp.opts.NullSemantics)
+						if err != nil {
+							return err
+						}
+						scratch.Tuple[pp.slotIdx] = v
+					}
+					if err := tbl.UpdateRow(scratch.Tuple, emptyMeta, cp.groupKeys, scratch.GroupKeys, &scratch.RowArena); err != nil {
+						return err
+					}
+					scratch.RowArena.Reset()
+				}
+				return nil
+			}
 		}
 		var localScanned int64
 		for r := 0; r < batch.Rows; r++ {
@@ -568,6 +611,7 @@ func (cp *CompiledPlan) execColumnarRows(
 	}
 
 	emptyMeta := RowMeta{}
+	fastFilter, hasFastFilter := compileColumnarFastFilter(cp.filterExpr)
 	_, err := cp.col.ScanProjectedColumnsParallel(ctx, cp.columnarFields, collections.ColumnarBatchScanOptions{
 		Workers:        workers,
 		IncludeDocIDs:  true,
@@ -607,6 +651,135 @@ func (cp *CompiledPlan) execColumnarRows(
 			}
 			return nil
 		}
+		stageMatchedRow := func(r int) error {
+			if canEarlyStop && emitCount.Add(1) > earlyStopTarget {
+				if err := flushLocal(); err != nil {
+					return recordFatal(err)
+				}
+				return errUnnestEarlyStop
+			}
+			for _, pp := range cp.preProject {
+				v, err := pp.expr.Eval(scratch.Tuple, emptyMeta, &scratch.RowArena, cp.opts.NullSemantics)
+				if err != nil {
+					return recordFatal(err)
+				}
+				scratch.Tuple[pp.slotIdx] = v
+			}
+			if localHeap != nil {
+				// Fast pre-check against shared/local numeric Top-K bound before cloning tuple.
+				if topKOrderSlot >= 0 && len(localHeap.entries) >= topKCap {
+					cand := scratch.Tuple[topKOrderSlot]
+					if cand.Kind == KindInt64 && topKBound != nil {
+						if bVal, active := topKBound.Current(); active {
+							if (topKBound.Desc && cand.I64 < bVal) || (!topKBound.Desc && cand.I64 > bVal) {
+								scratch.RowArena.Reset()
+								return nil
+							}
+						}
+					}
+				}
+				keys := make([]Value, len(cp.orderBy))
+				entryBytes := int64(len(cp.orderBy)+cp.totalRowSlots) * valueElemSize
+				for oi, ob := range cp.orderBy {
+					kv, err := ob.expr.Eval(scratch.Tuple, emptyMeta, &scratch.RowArena, cp.opts.NullSemantics)
+					if err != nil {
+						return recordFatal(err)
+					}
+					keys[oi] = CloneValueOwned(kv)
+					entryBytes += ValueApproxBytes(keys[oi])
+				}
+				var idCopy []byte
+				if r < len(batch.DocIDs) && len(batch.DocIDs[r]) > 0 {
+					idCopy = append([]byte(nil), batch.DocIDs[r]...)
+					entryBytes += int64(len(idCopy))
+				}
+				candEntry := columnarTopKEntry{id: idCopy, keys: keys, bytes: entryBytes}
+				if len(localHeap.entries) >= localHeap.limit && localHeap.cmp(candEntry, localHeap.entries[0]) >= 0 {
+					scratch.RowArena.Reset()
+					return nil
+				}
+				tup := make([]Value, cp.totalRowSlots)
+				for ti := range tup {
+					tup[ti] = CloneValueOwned(scratch.Tuple[ti])
+					entryBytes += ValueApproxBytes(tup[ti])
+				}
+				candEntry.tuple = tup
+				candEntry.bytes = entryBytes
+				deltaBytes := entryBytes
+				if len(localHeap.entries) >= localHeap.limit {
+					deltaBytes -= localHeap.entries[0].bytes
+				}
+				if totalMem.Add(deltaBytes) > maxMem {
+					totalMem.Add(-deltaBytes)
+					return recordFatal(ErrMemoryLimitExceeded)
+				}
+				localHeap.push(candEntry)
+				if topKBound != nil && len(localHeap.entries) >= topKCap && len(localHeap.entries[0].keys) > 0 && localHeap.entries[0].keys[0].Kind == KindInt64 {
+					topKBound.Update(localHeap.entries[0].keys[0].I64)
+				}
+				scratch.RowArena.Reset()
+				return nil
+			}
+			tup := make([]Value, cp.totalRowSlots)
+			rowBytes := int64(cp.totalRowSlots) * valueElemSize
+			for ti := range tup {
+				tup[ti] = CloneValueOwned(scratch.Tuple[ti])
+				rowBytes += ValueApproxBytes(tup[ti])
+			}
+			var idCopy []byte
+			if r < len(batch.DocIDs) && len(batch.DocIDs[r]) > 0 {
+				idCopy = append([]byte(nil), batch.DocIDs[r]...)
+				rowBytes += int64(len(idCopy))
+			}
+			if totalMem.Add(rowBytes) > maxMem {
+				return recordFatal(ErrMemoryLimitExceeded)
+			}
+			local = append(local, stagedRow{id: idCopy, tuple: tup})
+			scratch.RowArena.Reset()
+			if canEarlyStop && emitCount.Load() >= earlyStopTarget {
+				if err := flushLocal(); err != nil {
+					return recordFatal(err)
+				}
+				return errUnnestEarlyStop
+			}
+			return nil
+		}
+
+		if hasFastFilter && maxScan <= 0 {
+			var selRows []int
+			var lutScratch []uint8
+			if matched, ok := evalColumnarFastFilterMask(batch, fastFilter, selRows, &lutScratch); ok {
+				visCount := int64(batch.Rows)
+				if batch.Visible != nil {
+					visCount = 0
+					for _, v := range batch.Visible {
+						if v {
+							visCount++
+						}
+					}
+				}
+				localScanned = visCount
+				for i, r := range matched {
+					if i&1023 == 0 {
+						if err := ctx.Err(); err != nil {
+							return recordFatal(err)
+						}
+					}
+					if canEarlyStop && emitCount.Load() >= earlyStopTarget {
+						if err := flushLocal(); err != nil {
+							return recordFatal(err)
+						}
+						return errUnnestEarlyStop
+					}
+					fillTupleFromColumnBatch(scratch.Tuple, batch.Columns, r)
+					if err := stageMatchedRow(r); err != nil {
+						return err
+					}
+				}
+				return recordFatal(flushLocal())
+			}
+		}
+
 		for r := 0; r < batch.Rows; r++ {
 			if r&1023 == 0 {
 				if err := ctx.Err(); err != nil {
@@ -637,95 +810,8 @@ func (cp *CompiledPlan) execColumnarRows(
 					continue
 				}
 			}
-			if canEarlyStop && emitCount.Add(1) > earlyStopTarget {
-				if err := flushLocal(); err != nil {
-					return recordFatal(err)
-				}
-				return errUnnestEarlyStop
-			}
-			for _, pp := range cp.preProject {
-				v, err := pp.expr.Eval(scratch.Tuple, emptyMeta, &scratch.RowArena, cp.opts.NullSemantics)
-				if err != nil {
-					return recordFatal(err)
-				}
-				scratch.Tuple[pp.slotIdx] = v
-			}
-			if localHeap != nil {
-				// Fast pre-check against shared/local numeric Top-K bound before cloning tuple.
-				if topKOrderSlot >= 0 && len(localHeap.entries) >= topKCap {
-					cand := scratch.Tuple[topKOrderSlot]
-					if cand.Kind == KindInt64 && topKBound != nil {
-						if bVal, active := topKBound.Current(); active {
-							if (topKBound.Desc && cand.I64 < bVal) || (!topKBound.Desc && cand.I64 > bVal) {
-								scratch.RowArena.Reset()
-								continue
-							}
-						}
-					}
-				}
-				keys := make([]Value, len(cp.orderBy))
-				entryBytes := int64(len(cp.orderBy)+cp.totalRowSlots) * valueElemSize
-				for oi, ob := range cp.orderBy {
-					kv, err := ob.expr.Eval(scratch.Tuple, emptyMeta, &scratch.RowArena, cp.opts.NullSemantics)
-					if err != nil {
-						return recordFatal(err)
-					}
-					keys[oi] = CloneValueOwned(kv)
-					entryBytes += ValueApproxBytes(keys[oi])
-				}
-				var idCopy []byte
-				if r < len(batch.DocIDs) && len(batch.DocIDs[r]) > 0 {
-					idCopy = append([]byte(nil), batch.DocIDs[r]...)
-					entryBytes += int64(len(idCopy))
-				}
-				candEntry := columnarTopKEntry{id: idCopy, keys: keys, bytes: entryBytes}
-				if len(localHeap.entries) >= localHeap.limit && localHeap.cmp(candEntry, localHeap.entries[0]) >= 0 {
-					scratch.RowArena.Reset()
-					continue
-				}
-				tup := make([]Value, cp.totalRowSlots)
-				for ti := range tup {
-					tup[ti] = CloneValueOwned(scratch.Tuple[ti])
-					entryBytes += ValueApproxBytes(tup[ti])
-				}
-				candEntry.tuple = tup
-				candEntry.bytes = entryBytes
-				deltaBytes := entryBytes
-				if len(localHeap.entries) >= localHeap.limit {
-					deltaBytes -= localHeap.entries[0].bytes
-				}
-				if totalMem.Add(deltaBytes) > maxMem {
-					totalMem.Add(-deltaBytes)
-					return recordFatal(ErrMemoryLimitExceeded)
-				}
-				localHeap.push(candEntry)
-				if topKBound != nil && len(localHeap.entries) >= topKCap && len(localHeap.entries[0].keys) > 0 && localHeap.entries[0].keys[0].Kind == KindInt64 {
-					topKBound.Update(localHeap.entries[0].keys[0].I64)
-				}
-				scratch.RowArena.Reset()
-				continue
-			}
-			tup := make([]Value, cp.totalRowSlots)
-			rowBytes := int64(cp.totalRowSlots) * valueElemSize
-			for ti := range tup {
-				tup[ti] = CloneValueOwned(scratch.Tuple[ti])
-				rowBytes += ValueApproxBytes(tup[ti])
-			}
-			var idCopy []byte
-			if r < len(batch.DocIDs) && len(batch.DocIDs[r]) > 0 {
-				idCopy = append([]byte(nil), batch.DocIDs[r]...)
-				rowBytes += int64(len(idCopy))
-			}
-			if totalMem.Add(rowBytes) > maxMem {
-				return recordFatal(ErrMemoryLimitExceeded)
-			}
-			local = append(local, stagedRow{id: idCopy, tuple: tup})
-			scratch.RowArena.Reset()
-			if canEarlyStop && emitCount.Load() >= earlyStopTarget {
-				if err := flushLocal(); err != nil {
-					return recordFatal(err)
-				}
-				return errUnnestEarlyStop
+			if err := stageMatchedRow(r); err != nil {
+				return err
 			}
 		}
 		return recordFatal(flushLocal())
