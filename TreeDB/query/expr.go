@@ -559,7 +559,7 @@ func (ce *CompiledExpr) evalUnary(tuple []Value, meta RowMeta, arena *ByteArena,
 		if semantics == NullSemanticsSQL && v.IsNullOrMissing() {
 			return NullValue(), nil
 		}
-		return BoolValue(!valueTruthy(v)), nil
+		return BoolValue(!valueTruthyWith(v, semantics)), nil
 	case OpNeg:
 		if v.IsNullOrMissing() {
 			return NullValue(), nil
@@ -710,6 +710,37 @@ func (ce *CompiledExpr) evalBinary(tuple []Value, meta RowMeta, arena *ByteArena
 	case OpAdd, OpSub, OpMul, OpDiv, OpMod:
 		if lv.IsNullOrMissing() || rv.IsNullOrMissing() {
 			return NullValue(), nil
+		}
+		if semantics == NullSemanticsMongo && (lv.Kind == KindDateTime || rv.Kind == KindDateTime) {
+			switch ce.binOp {
+			case OpAdd:
+				if lv.Kind == KindDateTime && rv.Kind == KindDateTime {
+					return Value{}, errors.New("can't $add two dates")
+				}
+				if lv.Kind == KindDateTime {
+					if rf, ok := rv.AsFloat64(); ok {
+						return DateTimeValue(lv.I64 + int64(rf)), nil
+					}
+					return Value{}, errors.New("$add requires numeric or date operands")
+				}
+				if lf, ok := lv.AsFloat64(); ok {
+					return DateTimeValue(rv.I64 + int64(lf)), nil
+				}
+				return Value{}, errors.New("$add requires numeric or date operands")
+			case OpSub:
+				if lv.Kind == KindDateTime && rv.Kind == KindDateTime {
+					return Int64Value(lv.I64 - rv.I64), nil
+				}
+				if lv.Kind == KindDateTime {
+					if rf, ok := rv.AsFloat64(); ok {
+						return DateTimeValue(lv.I64 - int64(rf)), nil
+					}
+					return Value{}, errors.New("$subtract requires numeric or date operands")
+				}
+				return Value{}, errors.New("can't $subtract a date from a number")
+			default:
+				return Value{}, errors.New("date operands are only supported for $add and $subtract")
+			}
 		}
 		if lv.Kind == KindInt64 && rv.Kind == KindInt64 {
 			a, b := lv.I64, rv.I64

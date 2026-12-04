@@ -3037,3 +3037,67 @@ func TestMongoGatewayAggregateReviewFixesRound16(t *testing.T) {
 		}
 	})
 }
+
+func TestMongoGatewayAggregateReviewFixesRound17(t *testing.T) {
+	_, client, cleanup := startOfficialDriverServerWithOptions(t, collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	// 1. Date arithmetic in $add and $subtract.
+	t.Run("DateArithmeticAddSubtract", func(t *testing.T) {
+		coll := client.Database("r17agg").Collection("dates")
+		if _, err := coll.InsertMany(ctx, []any{
+			bson.D{{Key: "_id", Value: "d1"}, {Key: "d1", Value: bson.DateTime(1000)}, {Key: "d2", Value: bson.DateTime(250)}},
+		}); err != nil {
+			t.Fatalf("InsertMany: %v", err)
+		}
+		cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$project", Value: bson.D{
+				{Key: "_id", Value: int32(0)},
+				{Key: "plus", Value: bson.D{{Key: "$add", Value: bson.A{"$d1", int32(10)}}}},
+				{Key: "minus", Value: bson.D{{Key: "$subtract", Value: bson.A{"$d1", int32(10)}}}},
+				{Key: "diff", Value: bson.D{{Key: "$subtract", Value: bson.A{"$d1", "$d2"}}}},
+			}}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate: %v", err)
+		}
+		var rows []bson.M
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("All: %v", err)
+		}
+		if len(rows) != 1 || rows[0]["plus"] != bson.DateTime(1010) || rows[0]["minus"] != bson.DateTime(990) || rows[0]["diff"] != int64(750) {
+			t.Fatalf("got %+v, want plus=DateTime(1010) minus=DateTime(990) diff=750", rows)
+		}
+	})
+
+	// 2. $not uses Mongo truthiness (non-empty string, array, object are truthy -> $not is false).
+	t.Run("NotUsesMongoTruthiness", func(t *testing.T) {
+		coll := client.Database("r17agg").Collection("truthy")
+		if _, err := coll.InsertMany(ctx, []any{
+			bson.D{{Key: "_id", Value: "t1"}, {Key: "s", Value: "hi"}, {Key: "arr", Value: bson.A{}}, {Key: "obj", Value: bson.D{}}},
+		}); err != nil {
+			t.Fatalf("InsertMany: %v", err)
+		}
+		cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$project", Value: bson.D{
+				{Key: "_id", Value: int32(0)},
+				{Key: "ns", Value: bson.D{{Key: "$not", Value: bson.A{"$s"}}}},
+				{Key: "na", Value: bson.D{{Key: "$not", Value: bson.A{"$arr"}}}},
+				{Key: "no", Value: bson.D{{Key: "$not", Value: bson.A{"$obj"}}}},
+			}}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate: %v", err)
+		}
+		var rows []bson.M
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("All: %v", err)
+		}
+		if len(rows) != 1 || rows[0]["ns"] != false || rows[0]["na"] != false || rows[0]["no"] != false {
+			t.Fatalf("got %+v, want ns=false na=false no=false", rows)
+		}
+	})
+}
