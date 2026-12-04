@@ -57,9 +57,17 @@ jobs:
           (cd "$bench"
             if [[ ! -f Cargo.lock ]]; then cargo +1.100.1 generate-lockfile; fi
             cp Cargo.lock "$record/Cargo.lock"
-            TREEDB_C_ARCHIVE_DIR="$build" cargo +1.100.1 build --release --locked)
+            cargo +1.100.1 build --release --locked --no-default-features --features native-peers
+            cp target/release/treedb-rust-engine-bench "$build/native-peers"
+            TREEDB_C_ARCHIVE_DIR="$build" cargo +1.100.1 build --release --locked
+            cp target/release/treedb-rust-engine-bench "$build/treedb-cabi")
+          nm "$build/native-peers" > "$build/peer-nm.txt"
+          if grep -Eq '[[:space:]](tdb_open|_rt0_amd64_lib)$' "$build/peer-nm.txt"; then
+            echo "pure-Rust executable unexpectedly links TreeDB/Go" >&2
+            exit 1
+          fi
           git rev-parse HEAD HEAD:TreeDB > "$record/source.txt"
-          sha256sum "$build/libtreedb_engine_ffi.a" "$bench/target/release/treedb-rust-engine-bench" > "$record/binary-sha.txt"
+          sha256sum "$build/libtreedb_engine_ffi.a" "$build/treedb-cabi" "$build/native-peers" > "$record/binary-sha.txt"
 
       - name: Rotate real durable trials and verify recovery
         run: |
@@ -71,7 +79,8 @@ jobs:
           trace=()
           if command -v strace >/dev/null; then trace=(--trace); fi
           bench="$GITHUB_WORKSPACE/examples/treedb_rust_engines"
-          python3 "$bench/compare.py" "$bench/target/release/treedb-rust-engine-bench" \
+          build=$(cat "$record/build-dir")
+          python3 "$bench/compare.py" "$build/treedb-cabi" "$build/native-peers" \
             "$data" "$record/receipts" --engine-source-commit "$(git rev-parse HEAD)" \
             --crash "${trace[@]}" | tee "$record/run-summary.json"
 

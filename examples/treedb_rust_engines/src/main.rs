@@ -1,5 +1,13 @@
+#[cfg(feature = "native-peers")]
 mod adapters;
+#[cfg(feature = "treedb-cabi")]
 mod treedb;
+
+#[cfg(any(
+    all(feature = "native-peers", feature = "treedb-cabi"),
+    not(any(feature = "native-peers", feature = "treedb-cabi"))
+))]
+compile_error!("select exactly one of native-peers or treedb-cabi");
 
 use serde::Serialize;
 use std::{
@@ -41,10 +49,13 @@ fn fail(message: impl Into<String>) -> Box<dyn Error + Send + Sync> {
     io::Error::other(message.into()).into()
 }
 
-fn engine(name: &str, root: &Path, width: usize) -> Result<Box<dyn Engine>> {
+fn engine(name: &str, root: &Path, _width: usize) -> Result<Box<dyn Engine>> {
     Ok(match name {
-        "treedb" => Box::new(treedb::TreeDb::open(root, width)?),
+        #[cfg(feature = "treedb-cabi")]
+        "treedb" => Box::new(treedb::TreeDb::open(root, _width)?),
+        #[cfg(feature = "native-peers")]
         "redb" => Box::new(adapters::Redb::open(root)?),
+        #[cfg(feature = "native-peers")]
         "fjall" => Box::new(adapters::Fjall::open(root)?),
         _ => return Err(fail(format!("unknown engine {name}"))),
     })

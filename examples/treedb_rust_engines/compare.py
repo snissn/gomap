@@ -125,7 +125,13 @@ def crash_fixture(binary, name, volume):
 
 
 def main(args):
-    binary = Path(args.binary).resolve(strict=True)
+    binaries = {
+        "treedb": Path(args.treedb_binary).resolve(strict=True),
+        "redb": Path(args.peer_binary).resolve(strict=True),
+        "fjall": Path(args.peer_binary).resolve(strict=True),
+    }
+    if binaries["treedb"] == binaries["redb"]:
+        raise RuntimeError("peers need an executable which does not link the Go runtime")
     dest = Path(args.results).resolve()
     dest.mkdir(mode=0o700, parents=True, exist_ok=False)
     volume = Path(args.volume).resolve(strict=True)
@@ -138,12 +144,16 @@ def main(args):
         raise RuntimeError(f"refusing volatile measured storage: {mounted}")
     cpu = next((x.split(":", 1)[1].strip() for x in Path("/proc/cpuinfo").read_text().splitlines()
                 if x.startswith("model name")), "unknown")
-    with binary.open("rb") as f:
-        binary_sha = hashlib.file_digest(f, "sha256").hexdigest()
+    binary_shas = {}
+    for lane, binary in binaries.items():
+        with binary.open("rb") as f:
+            binary_shas[lane] = hashlib.file_digest(f, "sha256").hexdigest()
+    if binary_shas["treedb"] == binary_shas["redb"]:
+        raise RuntimeError("TreeDB and peer executables have identical contents")
     config = {
         "n": args.records, "singles": args.single_updates, "mixed": args.mixed,
         "reps": args.reps, "mount": mounted, "device_id": st_dev,
-        "platform": platform.platform(), "cpu": cpu, "binary_sha256": binary_sha,
+        "platform": platform.platform(), "cpu": cpu, "binary_sha256": binary_shas,
         "engine_source_commit": args.engine_source_commit,
         "clock_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "method": "one caller per native process, stock caches, 90/8/2 schedule, benchmark two windows",
@@ -159,7 +169,7 @@ def main(args):
                     root = Path(temp)
                     if root.stat().st_dev != st_dev:
                         raise RuntimeError("store filesystem differs from declared volume")
-                    d = invoke(binary,name,root,args.records,width,args.single_updates,args.mixed)
+                    d = invoke(binaries[name],name,root,args.records,width,args.single_updates,args.mixed)
                 runs[width][name].append(d)
                 raw = json.dumps(d, separators=(",", ":")).encode()
                 (dest/f"{name}-{width}-r{rep+1}.json.gz").write_bytes(gzip.compress(raw,mtime=0))
@@ -172,20 +182,21 @@ def main(args):
     if args.crash:
         recovered = []
         for name in ENGINES:
-            recovered.extend(crash_fixture(binary,name,volume))
+            recovered.extend(crash_fixture(binaries[name],name,volume))
         (dest/"crash.json").write_text(json.dumps(recovered,indent=2)+"\n")
 
     if args.trace:
         # A different small correctness-only fixture: never mix tracing overhead into timings.
         for name in ENGINES:
             with tempfile.TemporaryDirectory(prefix=f"{name}-trace-",dir=volume) as root:
-                invoke(binary,name,Path(root),128,128,32,128,dest/f"{name}-sync.trace")
+                invoke(binaries[name],name,Path(root),128,128,32,128,dest/f"{name}-sync.trace")
     print(json.dumps(summary,indent=2,sort_keys=True))
 
 
 if __name__ == "__main__":
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument("binary")
+    p.add_argument("treedb_binary")
+    p.add_argument("peer_binary", help="same harness source compiled with native-peers and no Go archive")
     p.add_argument("volume",help="existing private block-backed root for disposable databases")
     p.add_argument("results",help="new path for receipts, outside the DB roots")
     p.add_argument("--records",type=int,default=16384)
