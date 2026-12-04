@@ -456,7 +456,7 @@ var typedStorageLegacyNameAllowlist = []typedStorageLegacyNameAllowlistEntry{
 	// public schema field and the existing statistics eligibility boundary.
 	{path: "TreeDB/docs/document-service-native-constructor.md", classification: typedStorageLegacyCompatibility, matchingLines: 1, occurrences: 1},
 	{path: "TreeDB/docs/spec/collections-write-domain.md", classification: typedStorageLegacyCompatibility, matchingLines: 1, occurrences: 1},
-	{path: "TreeDB/docs/spec/contracts.md", classification: typedStorageLegacyCompatibility, matchingLines: 3, occurrences: 3},
+	{path: "TreeDB/docs/spec/contracts.md", classification: typedStorageLegacyCompatibility, matchingLines: 8, occurrences: 8},
 	{path: "TreeDB/collections/native_index_ddl_replay.go", classification: typedStorageLegacyCompatibility, matchingLines: 3, occurrences: 4},
 	// Native source/graph adapters consume the retained public physical schema.
 	{path: "TreeDB/collections/command_wal.go", classification: typedStorageLegacyCompatibility, matchingLines: 3, occurrences: 4},
@@ -571,6 +571,7 @@ var typedStorageLegacyNameAllowlist = []typedStorageLegacyNameAllowlistEntry{
 	{path: "TreeDB/mongo_gateway/cluster_submitter.go", classification: typedStorageLegacyCompatibility, matchingLines: 1, occurrences: 1},
 	{path: "TreeDB/mongo_gateway/standalone.go", classification: typedStorageLegacyCompatibility, matchingLines: 2, occurrences: 2},
 	{path: "TreeDB/mongo_gateway/standalone_pager_metadata_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 3, occurrences: 4},
+	{path: "TreeDB/nativewire/metadata_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 3, occurrences: 3},
 	{path: "TreeDB/nativewire/pager_metadata_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 9, occurrences: 11},
 	// Complete-row read fixtures use the retained public schema configuration.
 	{path: "TreeDB/collections/r1_reads_5058_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 1, occurrences: 4},
@@ -749,7 +750,9 @@ var typedStorageLegacyNameAllowlist = []typedStorageLegacyNameAllowlistEntry{
 	{path: "TreeDB/collections/column_store_sidecar_helper.go", classification: typedStorageLegacyCompatibility, matchingLines: 7, occurrences: 7},
 	{path: "TreeDB/collections/prepared_insert_row_hybrid.go", classification: typedStorageLegacyCompatibility, matchingLines: 20, occurrences: 20},
 	{path: "TreeDB/collections/prepared_insert_row_hybrid_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 31, occurrences: 31},
-	{path: "TreeDB/collections/storage_layout_options.go", classification: typedStorageLegacyCompatibility, matchingLines: 33, occurrences: 38},
+	{path: "TreeDB/collections/engine_preset.go", classification: typedStorageLegacyCompatibility, matchingLines: 4, occurrences: 6},
+	{path: "TreeDB/collections/engine_preset_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 25, occurrences: 42},
+	{path: "TreeDB/collections/storage_layout_options.go", classification: typedStorageLegacyCompatibility, matchingLines: 37, occurrences: 42},
 	{path: "TreeDB/collections/storage_layout_options_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 25, occurrences: 33},
 	{path: "TreeDB/native_prepared_insert_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 1, occurrences: 2},
 	{path: "TreeDB/collections/prepared_insert_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 37, occurrences: 47},

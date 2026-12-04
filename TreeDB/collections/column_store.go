@@ -1364,6 +1364,7 @@ func copyCollectionOptions(opts CollectionOptions) CollectionOptions {
 
 func collectionOptionsEqual(a, b CollectionOptions) bool {
 	if a.AllowArrayValuesInIndex != b.AllowArrayValuesInIndex ||
+		a.Engine != b.Engine ||
 		a.DocumentFormat != b.DocumentFormat ||
 		a.PrimaryLayout != b.PrimaryLayout ||
 		a.DataRootStoragePolicy != b.DataRootStoragePolicy ||

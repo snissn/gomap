@@ -77,9 +77,11 @@ func projectedColumnSidecarsConfigEqual(a, b *ProjectedColumnSidecarsConfig) boo
 	return true
 }
 
-// StorageLayoutSummary reports the effective primary storage layout, document
-// format, and projected column sidecar configuration of a collection.
+// StorageLayoutSummary reports the effective collection engine, primary
+// storage layout, document format, and projected column sidecar configuration
+// of a collection.
 type StorageLayoutSummary struct {
+	Engine                  CollectionEngine              `json:"engine"`
 	PrimaryLayout           PrimaryStorageLayout          `json:"primary_layout"`
 	DocumentFormat          DocumentFormat                `json:"document_format"`
 	HasColumnSidecars       bool                          `json:"has_column_sidecars"`
@@ -97,10 +99,23 @@ func (c *Collection) StorageLayoutSummary() StorageLayoutSummary {
 	return storageLayoutSummaryForMeta(c.currentMeta())
 }
 
-func storageLayoutSummaryForMeta(meta CollectionMeta) StorageLayoutSummary {
+func effectiveDocumentFormatForOptions(opts CollectionOptions) DocumentFormat {
+	if strings.TrimSpace(string(opts.DocumentFormat)) == "" {
+		engine := CollectionEngine(strings.ToLower(strings.TrimSpace(string(opts.Engine))))
+		if engineDefaultsDocumentFormatToTemplateV1(engine) {
+			return DocumentFormatTemplateV1
+		}
+	}
+	return normalizedDocumentFormat(opts.DocumentFormat)
+}
+
+func storageLayoutSummaryBase(meta CollectionMeta) StorageLayoutSummary {
 	summary := StorageLayoutSummary{
 		PrimaryLayout:  PrimaryLayoutRow,
-		DocumentFormat: normalizedDocumentFormat(meta.Options.DocumentFormat),
+		DocumentFormat: effectiveDocumentFormatForOptions(meta.Options),
+	}
+	if meta.Options.PrimaryLayout == PrimaryLayoutColumnShredded {
+		summary.PrimaryLayout = PrimaryLayoutColumnShredded
 	}
 	cfg := meta.Options.ColumnStore
 	if cfg != nil && cfg.Enabled {
@@ -129,6 +144,12 @@ func storageLayoutSummaryForMeta(meta CollectionMeta) StorageLayoutSummary {
 	return summary
 }
 
+func storageLayoutSummaryForMeta(meta CollectionMeta) StorageLayoutSummary {
+	summary := storageLayoutSummaryBase(meta)
+	summary.Engine = inferCollectionEngine(meta, summary)
+	return summary
+}
+
 func fullRetainedPayloadEncodingForDocumentFormat(format DocumentFormat) (ColumnRetainedPayloadEncoding, error) {
 	switch normalizedDocumentFormat(format) {
 	case DocumentFormatJSON:
@@ -143,10 +164,60 @@ func fullRetainedPayloadEncodingForDocumentFormat(format DocumentFormat) (Column
 }
 
 func normalizeStorageLayoutOptions(meta *CollectionMeta, docFormat DocumentFormat) error {
+	engine, err := normalizeCollectionEngine(meta.Options.Engine)
+	if err != nil {
+		return err
+	}
+	meta.Options.Engine = engine
+
 	switch meta.Options.PrimaryLayout {
 	case PrimaryLayoutDefault, PrimaryLayoutRow, PrimaryLayoutColumnShredded:
 	default:
 		return fmt.Errorf("collections: unsupported primary_layout %q", meta.Options.PrimaryLayout)
+	}
+
+	switch engine {
+	case EngineDefault:
+		// Legacy backward-compatible behavior.
+	case EngineDocument, EngineRow:
+		if meta.Options.PrimaryLayout == PrimaryLayoutColumnShredded {
+			return fmt.Errorf("collections: engine %q conflicts with primary_layout %q", engine, meta.Options.PrimaryLayout)
+		}
+		if meta.Options.PrimaryLayout == PrimaryLayoutDefault {
+			meta.Options.PrimaryLayout = PrimaryLayoutRow
+		}
+		if cfg := meta.Options.ColumnStore; cfg != nil && cfg.Enabled && cfg.RetainedPayload != ColumnRetainedPayloadFull {
+			return fmt.Errorf("collections: engine %q conflicts with column_store retained_payload %q", engine, cfg.RetainedPayload)
+		}
+	case EngineColumn:
+		if meta.Options.PrimaryLayout == PrimaryLayoutRow {
+			return fmt.Errorf("collections: engine %q conflicts with primary_layout %q", engine, meta.Options.PrimaryLayout)
+		}
+		if meta.Options.ColumnSidecars != nil {
+			return fmt.Errorf("collections: engine %q cannot be combined with column_sidecars", engine)
+		}
+		if meta.Options.PrimaryLayout == PrimaryLayoutDefault {
+			meta.Options.PrimaryLayout = PrimaryLayoutColumnShredded
+		}
+		cfg := meta.Options.ColumnStore
+		if cfg == nil || !cfg.Enabled || cfg.RetainedPayload == ColumnRetainedPayloadFull {
+			return fmt.Errorf("collections: engine %q requires enabled column_store with non-full retained_payload", engine)
+		}
+	case EngineHybrid:
+		if meta.Options.PrimaryLayout == PrimaryLayoutColumnShredded {
+			return fmt.Errorf("collections: engine %q conflicts with primary_layout %q", engine, meta.Options.PrimaryLayout)
+		}
+		if meta.Options.PrimaryLayout == PrimaryLayoutDefault {
+			meta.Options.PrimaryLayout = PrimaryLayoutRow
+		}
+		if meta.Options.ColumnSidecars == nil {
+			cfg := meta.Options.ColumnStore
+			if cfg == nil || !cfg.Enabled || cfg.RetainedPayload != ColumnRetainedPayloadFull {
+				return fmt.Errorf("collections: engine %q requires column_sidecars or enabled column_store with full retained_payload", engine)
+			}
+		}
+	case EngineVector:
+		// Allows row or column_shredded; internal conflicts checked below.
 	}
 
 	if meta.Options.ColumnSidecars != nil {
@@ -170,6 +241,14 @@ func normalizeStorageLayoutOptions(meta *CollectionMeta, docFormat DocumentForma
 		}
 		meta.Options.ColumnStore = sidecarCfg
 		meta.Options.ColumnSidecars = nil
+	}
+
+	if engine == EngineVector && meta.Options.PrimaryLayout == PrimaryLayoutDefault {
+		if cfg := meta.Options.ColumnStore; cfg != nil && cfg.Enabled && cfg.RetainedPayload != ColumnRetainedPayloadFull {
+			meta.Options.PrimaryLayout = PrimaryLayoutColumnShredded
+		} else {
+			meta.Options.PrimaryLayout = PrimaryLayoutRow
+		}
 	}
 
 	if meta.Options.PrimaryLayout == PrimaryLayoutColumnShredded {

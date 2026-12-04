@@ -1299,8 +1299,12 @@ type IndexComponent struct {
 }
 
 type CollectionOptions struct {
-	AllowArrayValuesInIndex bool           `json:"allow_array_values_in_index,omitempty"`
-	DocumentFormat          DocumentFormat `json:"document_format,omitempty"`
+	AllowArrayValuesInIndex bool `json:"allow_array_values_in_index,omitempty"`
+	// Engine declares the first-class storage and query engine preset for this
+	// collection ("document", "row", "column", "hybrid", or "vector"). Empty
+	// preserves legacy backward-compatible inference and defaults.
+	Engine         CollectionEngine `json:"engine,omitempty"`
+	DocumentFormat DocumentFormat   `json:"document_format,omitempty"`
 	// PrimaryLayout declares whether the collection stores full primary rows
 	// ("row") or column-shredded parts ("column_shredded"). Empty defaults to
 	// row-primary unless a shredded ColumnStore is explicitly configured.
@@ -28278,11 +28282,20 @@ func normalizeCollectionMetaSyntax(meta CollectionMeta) (CollectionMeta, error) 
 	if _, err := backendRootStoragePolicy(meta.Options.IndexStateStoragePolicy); err != nil {
 		return CollectionMeta{}, err
 	}
-	documentFormat, err := normalizeDocumentFormat(meta.Options.DocumentFormat)
+	engine, err := normalizeCollectionEngine(meta.Options.Engine)
 	if err != nil {
 		return CollectionMeta{}, err
 	}
-	if documentFormat == DocumentFormatJSON {
+	meta.Options.Engine = engine
+	rawDocFormat := meta.Options.DocumentFormat
+	if strings.TrimSpace(string(rawDocFormat)) == "" && engineDefaultsDocumentFormatToTemplateV1(engine) {
+		rawDocFormat = DocumentFormatTemplateV1
+	}
+	documentFormat, err := normalizeDocumentFormat(rawDocFormat)
+	if err != nil {
+		return CollectionMeta{}, err
+	}
+	if documentFormat == DocumentFormatJSON && !engineDefaultsDocumentFormatToTemplateV1(engine) {
 		meta.Options.DocumentFormat = DocumentFormatDefault
 	} else {
 		meta.Options.DocumentFormat = documentFormat
