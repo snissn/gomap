@@ -182,6 +182,7 @@ const (
 	fnMakeArray
 	fnMongoPath
 	fnMongoAggPath
+	fnMongoSize
 )
 
 func lookupFuncID(name string) (funcID, bool) {
@@ -224,6 +225,8 @@ func lookupFuncID(name string) (funcID, bool) {
 		return fnMongoPath, true
 	case "MONGO_AGG_PATH":
 		return fnMongoAggPath, true
+	case "MONGO_SIZE":
+		return fnMongoSize, true
 	default:
 		return 0, false
 	}
@@ -1312,10 +1315,20 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 			return Value{}, err
 		}
 		if v.Kind != KindArray {
-			if semantics == NullSemanticsMongo {
-				return Value{}, fmt.Errorf("The argument to $size must be an array, but was of type: %s", v.Kind)
-			}
 			return NullValue(), nil
+		}
+		return Int64Value(int64(len(v.Elems))), nil
+
+	case fnMongoSize:
+		if len(ce.args) != 1 {
+			return Value{}, errors.New("$size requires exactly 1 argument")
+		}
+		v, err := ce.args[0].Eval(tuple, meta, arena, semantics)
+		if err != nil {
+			return Value{}, err
+		}
+		if v.Kind != KindArray {
+			return Value{}, fmt.Errorf("The argument to $size must be an array, but was of type: %s", v.Kind)
 		}
 		return Int64Value(int64(len(v.Elems))), nil
 

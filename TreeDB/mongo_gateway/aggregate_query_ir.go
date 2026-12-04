@@ -1637,6 +1637,11 @@ func compileMongoFieldPredicate(field string, val bson.RawValue, postGroup bool)
 						hasRegex = true
 					case bson.TypeRegex:
 						p, opts := ov.Regex()
+						for _, ch := range opts {
+							if ch != 'i' {
+								return nil, fmt.Errorf("Mongo gateway $regex on %q does not support option %q", field, string(ch))
+							}
+						}
 						regexPattern = p
 						regexCI = strings.Contains(opts, "i")
 						hasRegex = true
@@ -1647,6 +1652,11 @@ func compileMongoFieldPredicate(field string, val bson.RawValue, postGroup bool)
 					opts, ok := ov.StringValueOK()
 					if !ok {
 						return nil, fmt.Errorf("Mongo gateway $options on %q must be a string", field)
+					}
+					for _, ch := range opts {
+						if ch != 'i' {
+							return nil, fmt.Errorf("Mongo gateway $regex on %q does not support option %q", field, string(ch))
+						}
 					}
 					regexCI = strings.Contains(opts, "i")
 				case "$size":
@@ -1845,7 +1855,7 @@ func compileMongoAggExpr(val bson.RawValue) (*query.Expr, error) {
 			if err != nil {
 				return nil, err
 			}
-			return query.Call("ARRAY_LENGTH", inner), nil
+			return query.Call("MONGO_SIZE", inner), nil
 		default:
 			return nil, fmt.Errorf("Mongo gateway aggregate does not support expression operator %q", op)
 		}

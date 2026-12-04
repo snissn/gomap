@@ -379,9 +379,9 @@ func bsonTypeRankWith(k ValueKind, semantics NullSemantics) uint8 {
 		return 5
 	case KindBytes:
 		return 6
-	case KindBool:
-		return 7
 	case KindObjectID:
+		return 7
+	case KindBool:
 		return 8
 	default:
 		return 10

@@ -3285,3 +3285,76 @@ func TestMongoGatewayAggregateReviewFixesRound20(t *testing.T) {
 		}
 	})
 }
+
+func TestMongoGatewayAggregateReviewFixesRound21(t *testing.T) {
+	_, client, cleanup := startOfficialDriverServerWithOptions(t, collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	// 1. Query-predicate $match {$size: 1} returns false (non-matching) for non-arrays without erroring.
+	t.Run("MatchSizeNonArrayDoesNotError", func(t *testing.T) {
+		coll := client.Database("r21agg").Collection("msz")
+		if _, err := coll.InsertMany(ctx, []any{
+			bson.D{{Key: "_id", Value: "1"}, {Key: "a", Value: bson.A{"x"}}},
+			bson.D{{Key: "_id", Value: "2"}, {Key: "a", Value: int32(42)}},
+			bson.D{{Key: "_id", Value: "3"}, {Key: "other", Value: int32(1)}},
+		}); err != nil {
+			t.Fatalf("InsertMany: %v", err)
+		}
+		cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$match", Value: bson.D{{Key: "a", Value: bson.D{{Key: "$size", Value: int32(1)}}}}}},
+			{{Key: "$set", Value: bson.D{{Key: "z", Value: int32(1)}}}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate: %v", err)
+		}
+		var rows []bson.M
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("All: %v", err)
+		}
+		if len(rows) != 1 || rows[0]["_id"] != "1" {
+			t.Fatalf("got %+v, want [1]", rows)
+		}
+	})
+
+	// 2. ObjectIDs rank before booleans in Mongo BSON sort order.
+	t.Run("ObjectIDRanksBeforeBoolean", func(t *testing.T) {
+		coll := client.Database("r21agg").Collection("oidbool")
+		if _, err := coll.InsertMany(ctx, []any{
+			bson.D{{Key: "_id", Value: "b1"}, {Key: "v", Value: false}},
+			bson.D{{Key: "_id", Value: "o1"}, {Key: "v", Value: bson.NewObjectID()}},
+		}); err != nil {
+			t.Fatalf("InsertMany: %v", err)
+		}
+		cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$set", Value: bson.D{{Key: "z", Value: int32(1)}}}},
+			{{Key: "$sort", Value: bson.D{{Key: "v", Value: int32(1)}}}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate: %v", err)
+		}
+		var rows []bson.M
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("All: %v", err)
+		}
+		if len(rows) != 2 || rows[0]["_id"] != "o1" || rows[1]["_id"] != "b1" {
+			t.Fatalf("got [%v, %v], want [o1, b1]", rows[0]["_id"], rows[1]["_id"])
+		}
+	})
+
+	// 3. Non-'i' $regex options (e.g. 'm') are explicitly rejected on the IR path.
+	t.Run("RejectNonIRegexOptions", func(t *testing.T) {
+		coll := client.Database("r21agg").Collection("rxopt")
+		if _, err := coll.InsertOne(ctx, bson.D{{Key: "_id", Value: "1"}, {Key: "s", Value: "a\nb"}}); err != nil {
+			t.Fatalf("InsertOne: %v", err)
+		}
+		if _, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$match", Value: bson.D{{Key: "s", Value: bson.D{{Key: "$regex", Value: "^b"}, {Key: "$options", Value: "m"}}}}}},
+			{{Key: "$set", Value: bson.D{{Key: "z", Value: int32(1)}}}},
+		}); err == nil {
+			t.Fatalf("expected error for unsupported $regex option 'm', got nil")
+		}
+	})
+}
