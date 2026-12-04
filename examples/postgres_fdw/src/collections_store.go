@@ -3384,6 +3384,7 @@ func (cs *collSession) handleQueryOpen(p []byte, out []byte) ([]byte, error) {
 						return bytes.Compare(a.ID, b.ID)
 					})
 					matches := make([][]collCell, 0, vecSpec.TopK)
+					var fastResultBytes int64
 					fastErr := error(nil)
 					for _, hit := range vResp.Results {
 						var cells []collCell
@@ -3435,6 +3436,14 @@ func (cs *collSession) handleQueryOpen(p []byte, out []byte) ([]byte, error) {
 						}
 						if fastErr != nil {
 							break
+						}
+						rowBytes := int64(len(row)) * 32
+						for _, cell := range row {
+							rowBytes += int64(len(cell.str) + len(cell.raw) + len(cell.vec)*4)
+						}
+						fastResultBytes += rowBytes
+						if collMaxQueryResultBytes > 0 && fastResultBytes > collMaxQueryResultBytes {
+							return nil, fmt.Errorf("ERR_QUERY_LIMIT: query result exceeded %d byte limit", collMaxQueryResultBytes)
 						}
 						matches = append(matches, row)
 						if len(matches) >= vecSpec.TopK {
