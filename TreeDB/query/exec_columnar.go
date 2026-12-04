@@ -293,7 +293,8 @@ func (cp *CompiledPlan) execColumnarRows(
 	emptyMeta := RowMeta{}
 
 	_, err := cp.col.ScanProjectedColumnsParallel(ctx, cp.columnarFields, collections.ColumnarBatchScanOptions{
-		Workers: workers,
+		Workers:       workers,
+		IncludeDocIDs: true,
 	}, func(workerID int, batch *collections.ProjectedColumnBatch) error {
 		scratch := AcquireExecutorScratch(maxMem)
 		defer scratch.Release()
@@ -301,6 +302,18 @@ func (cp *CompiledPlan) execColumnarRows(
 
 		var local []stagedRow
 		var localScanned int64
+		flushLocal := func() error {
+			if maxScan <= 0 {
+				scanCount.Add(localScanned)
+			}
+			if len(local) > 0 {
+				if workerID < 0 || workerID >= len(workerRows) {
+					return collections.ErrColumnQueryPlanUnsupported
+				}
+				workerRows[workerID] = append(workerRows[workerID], local...)
+			}
+			return nil
+		}
 		for r := 0; r < batch.Rows; r++ {
 			if r&1023 == 0 {
 				if err := ctx.Err(); err != nil {
@@ -309,6 +322,12 @@ func (cp *CompiledPlan) execColumnarRows(
 			}
 			if batch.Visible != nil && !batch.Visible[r] {
 				continue
+			}
+			if canEarlyStop && emitCount.Load() >= earlyStopTarget {
+				if err := flushLocal(); err != nil {
+					return err
+				}
+				return errUnnestEarlyStop
 			}
 			localScanned++
 			if maxScan > 0 && scanCount.Add(1) > maxScan {
@@ -326,14 +345,8 @@ func (cp *CompiledPlan) execColumnarRows(
 				}
 			}
 			if canEarlyStop && emitCount.Add(1) > earlyStopTarget {
-				if maxScan <= 0 {
-					scanCount.Add(localScanned)
-				}
-				if len(local) > 0 {
-					if workerID < 0 || workerID >= len(workerRows) {
-						return collections.ErrColumnQueryPlanUnsupported
-					}
-					workerRows[workerID] = append(workerRows[workerID], local...)
+				if err := flushLocal(); err != nil {
+					return err
 				}
 				return errUnnestEarlyStop
 			}
@@ -350,22 +363,24 @@ func (cp *CompiledPlan) execColumnarRows(
 				tup[ti] = CloneValueOwned(scratch.Tuple[ti])
 				rowBytes += ValueApproxBytes(tup[ti])
 			}
+			var idCopy []byte
+			if r < len(batch.DocIDs) && len(batch.DocIDs[r]) > 0 {
+				idCopy = append([]byte(nil), batch.DocIDs[r]...)
+				rowBytes += int64(len(idCopy))
+			}
 			if totalMem.Add(rowBytes) > maxMem {
 				return ErrMemoryLimitExceeded
 			}
-			local = append(local, stagedRow{tuple: tup})
+			local = append(local, stagedRow{id: idCopy, tuple: tup})
 			scratch.RowArena.Reset()
-		}
-		if maxScan <= 0 {
-			scanCount.Add(localScanned)
-		}
-		if len(local) > 0 {
-			if workerID < 0 || workerID >= len(workerRows) {
-				return collections.ErrColumnQueryPlanUnsupported
+			if canEarlyStop && emitCount.Load() >= earlyStopTarget {
+				if err := flushLocal(); err != nil {
+					return err
+				}
+				return errUnnestEarlyStop
 			}
-			workerRows[workerID] = append(workerRows[workerID], local...)
 		}
-		return nil
+		return flushLocal()
 	})
 	if err != nil && !errors.Is(err, errUnnestEarlyStop) {
 		if errors.Is(err, collections.ErrColumnQueryPlanUnsupported) {

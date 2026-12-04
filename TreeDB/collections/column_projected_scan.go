@@ -33,7 +33,8 @@ type ProjectedColumnSlice struct {
 type ProjectedColumnBatch struct {
 	Rows       int
 	Columns    []ProjectedColumnSlice
-	Visible    []bool // nil when all rows in the batch are visible (insert-only)
+	Visible    []bool   // nil when all rows in the batch are visible (insert-only)
+	DocIDs     [][]byte // populated only when ColumnarBatchScanOptions.IncludeDocIDs is true
 	PartIdx    int
 	Granules   int
 	Generation uint64
@@ -44,6 +45,7 @@ type ProjectedColumnBatch struct {
 type ColumnarBatchScanOptions struct {
 	Workers       int
 	ReadIntegrity ColumnAssetReadIntegrity
+	IncludeDocIDs bool
 }
 
 // ColumnarBatchScanStats summarizes a completed parallel projected columnar scan.
@@ -155,6 +157,18 @@ func (c *Collection) ScanProjectedColumnsParallel(
 		return ColumnarBatchScanStats{}, fmt.Errorf("%w: %v", ErrColumnQueryPlanUnsupported, err)
 	}
 
+	if opts.IncludeDocIDs && typedColumnRefsHaveSortKey(refsByGeneration) {
+		return ColumnarBatchScanStats{}, fmt.Errorf("%w: document ID projection unsupported for sorted typed_column_part", ErrColumnQueryPlanUnsupported)
+	}
+
+	var idOnlyProjection columnPhysicalScanProjection
+	if opts.IncludeDocIDs {
+		idOnlyProjection.outputByColumn = make([]int, len(view.Config.Columns))
+		for i := range idOnlyProjection.outputByColumn {
+			idOnlyProjection.outputByColumn[i] = -1
+		}
+	}
+
 	var visState *typedColumnLatestVisibilityState
 	if view.MutationParts != 0 {
 		if typedColumnRefsHaveSortKey(refsByGeneration) {
@@ -246,6 +260,9 @@ func (c *Collection) ScanProjectedColumnsParallel(
 			defer func() { _ = rc.close() }()
 
 			var rawScratch []byte
+			var physScratch []byte
+			var docIDArena []byte
+			var docIDs [][]byte
 			scanDst := make(map[string][]int64, len(resolvedNames))
 			var scanColNames []string
 			batch := ProjectedColumnBatch{
@@ -283,6 +300,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 				batch.Generation = task.typedRef.Ref.Generation
 				batch.PartID = task.typedRef.Ref.PartID
 				batch.Visible = nil
+				batch.DocIDs = nil
 
 				visCount := int64(rowCount)
 				if visState != nil && visState.resolver != nil {
@@ -294,6 +312,9 @@ func (c *Collection) ScanProjectedColumnsParallel(
 						continue
 					}
 					partVis := &visState.resolver.parts[partVisIdx]
+					if opts.IncludeDocIDs {
+						batch.DocIDs = partVis.DocumentIDs
+					}
 					if cap(batch.Visible) < rowCount {
 						batch.Visible = make([]bool, rowCount)
 					} else {
@@ -312,6 +333,42 @@ func (c *Collection) ScanProjectedColumnsParallel(
 						partsScanned.Add(1)
 						continue
 					}
+				} else if opts.IncludeDocIDs {
+					if task.physical.Ref.Kind != ColumnAssetKindTCS1PartImage {
+						setErr(fmt.Errorf("%w: physical ref kind=%q unsupported for doc ID projection", ErrColumnQueryPlanUnsupported, task.physical.Ref.Kind))
+						return
+					}
+					physRaw, err := rc.read(task.physical.Ref, physScratch)
+					if err != nil {
+						setErr(fmt.Errorf("collections: columnar scan physical read generation=%d part_id=%d: %w", task.physical.Ref.Generation, task.physical.Ref.PartID, err))
+						return
+					}
+					physScratch = physRaw
+					if cap(docIDs) < rowCount {
+						docIDs = make([][]byte, rowCount)
+					} else {
+						docIDs = docIDs[:rowCount]
+						for i := range docIDs {
+							docIDs[i] = nil
+						}
+					}
+					docIDArena = docIDArena[:0]
+					_, err = scanColumnPhysicalAssetRowsWithManifestOperation(physRaw, task.physical.Ref, view.CollectionName, &view.Config, idOnlyProjection, task.physical.Reason, func(row columnPhysicalScanRowView) error {
+						if row.RowIndex < 0 || row.RowIndex >= rowCount {
+							return fmt.Errorf("collections: columnar scan doc ID row_index=%d outside part rows=%d", row.RowIndex, rowCount)
+						}
+						if len(row.ID) > 0 {
+							start := len(docIDArena)
+							docIDArena = append(docIDArena, row.ID...)
+							docIDs[row.RowIndex] = docIDArena[start:len(docIDArena)]
+						}
+						return nil
+					})
+					if err != nil {
+						setErr(fmt.Errorf("collections: columnar scan doc ID decode generation=%d part_id=%d: %w", task.physical.Ref.Generation, task.physical.Ref.PartID, err))
+						return
+					}
+					batch.DocIDs = docIDs
 				}
 
 				if err := typedColumnAdapterDecodeProjectedBatch(part, resolvedNames, resolvedFields, scanDst, &scanColNames, &batch); err != nil {

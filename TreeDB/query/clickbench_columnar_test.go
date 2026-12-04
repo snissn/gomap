@@ -299,9 +299,17 @@ func TestClickBenchColumnarScanRouteAndParity(t *testing.T) {
 					t.Fatalf("%s: rows=%d want %d", col.Name(), len(got.Rows), len(want.Rows))
 				}
 				if tc.name == "unordered_limit_early_stop" {
+					for ri := range got.Rows {
+						if len(got.Rows[ri].ID) == 0 {
+							t.Fatalf("%s row %d: expected non-empty Row.ID on unordered limit", col.Name(), ri)
+						}
+					}
 					continue
 				}
 				for ri := range want.Rows {
+					if string(got.Rows[ri].ID) != string(want.Rows[ri].ID) {
+						t.Fatalf("%s row %d: ID=%q want %q", col.Name(), ri, got.Rows[ri].ID, want.Rows[ri].ID)
+					}
 					if len(got.Rows[ri].Values) != len(want.Rows[ri].Values) {
 						t.Fatalf("%s row %d: cols=%d want %d", col.Name(), ri, len(got.Rows[ri].Values), len(want.Rows[ri].Values))
 					}
@@ -314,6 +322,42 @@ func TestClickBenchColumnarScanRouteAndParity(t *testing.T) {
 			}
 		})
 	}
+
+	// Verify single-worker LIMIT 3 with MaxScanDocs 3 stops immediately after staging 3 rows.
+	t.Run("limit_exact_max_scan_docs", func(t *testing.T) {
+		p := query.QueryPlan{
+			PostProject: []query.NamedExpr{
+				{Name: "Title", Expr: query.Field("Title")},
+			},
+			Limit: 3,
+		}
+		scanOpts := query.QueryOptions{
+			NullSemantics: query.NullSemanticsSQL,
+			Workers:       1,
+			MaxScanDocs:   3,
+		}
+		for _, col := range []*collections.Collection{sidecarCol, shreddedCol} {
+			colPlan, err := query.Compile(col, mgr, p, scanOpts)
+			if err != nil {
+				t.Fatalf("compile %s: %v", col.Name(), err)
+			}
+			got, err := colPlan.Execute(ctx)
+			if err != nil {
+				t.Fatalf("exec %s: %v", col.Name(), err)
+			}
+			if got.Stats.Route != query.RouteColumnarScan {
+				t.Fatalf("%s: route=%s want %s", col.Name(), got.Stats.Route, query.RouteColumnarScan)
+			}
+			if len(got.Rows) != 3 {
+				t.Fatalf("%s: rows=%d want 3", col.Name(), len(got.Rows))
+			}
+			for ri := range got.Rows {
+				if len(got.Rows[ri].ID) == 0 {
+					t.Fatalf("%s row %d: expected non-empty Row.ID", col.Name(), ri)
+				}
+			}
+		}
+	})
 
 	// Verify SQL driver routes transparently and matches row results.
 	t.Run("sql_driver_parity", func(t *testing.T) {
