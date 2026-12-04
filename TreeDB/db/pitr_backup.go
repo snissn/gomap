@@ -176,6 +176,11 @@ func ExportPITRBackup(db *DB, archiveDir string) (PITRManifest, error) {
 	if maxWALLSN > maxLSN {
 		maxLSN = maxWALLSN
 	}
+	if maxLSN > baseLSN {
+		if err := validatePITRWALCoverage(walFrames, baseLSN, maxLSN); err != nil {
+			return PITRManifest{}, fmt.Errorf("treedb: pitr export WAL coverage gap after base LSN %d: %w", baseLSN, err)
+		}
+	}
 
 	sort.Slice(files, func(i, j int) bool {
 		return files[i].RelPath < files[j].RelPath
@@ -196,7 +201,7 @@ func ExportPITRBackup(db *DB, archiveDir string) (PITRManifest, error) {
 	if err := writeFileSync(filepath.Join(stageDir, pitrManifestFileName), rawManifest, 0o600); err != nil {
 		return PITRManifest{}, err
 	}
-	if err := syncDirPITR(stageDir); err != nil {
+	if err := syncDirTreeBottomUpPITR(stageDir); err != nil {
 		return PITRManifest{}, err
 	}
 	if err := promotePITRStageDir(stageDir, archiveDir); err != nil {
@@ -314,7 +319,7 @@ func RestorePITRBackup(archiveDir, targetDir string, opts PITRRestoreOptions) (P
 		return PITRRestoreResult{}, fmt.Errorf("treedb: pitr close staged restore: %w", err)
 	}
 
-	if err := syncDirPITR(stageDir); err != nil {
+	if err := syncDirTreeBottomUpPITR(stageDir); err != nil {
 		return PITRRestoreResult{}, err
 	}
 	if err := promotePITRStageDir(stageDir, targetDir); err != nil {
@@ -994,4 +999,32 @@ func copyPITRTreeFiles(srcRoot, stageDir, relPrefix, kind string) ([]PITRFileEnt
 		out = append(out, entry)
 	}
 	return out, nil
+}
+
+func syncDirTreeBottomUpPITR(root string) error {
+	var dirs []string
+	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() {
+			dirs = append(dirs, p)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	sort.Slice(dirs, func(i, j int) bool {
+		if len(dirs[i]) != len(dirs[j]) {
+			return len(dirs[i]) > len(dirs[j])
+		}
+		return dirs[i] > dirs[j]
+	})
+	for _, dir := range dirs {
+		if err := syncDirPITR(dir); err != nil {
+			return err
+		}
+	}
+	return nil
 }
