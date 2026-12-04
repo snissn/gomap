@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1304,5 +1305,166 @@ func TestQueryTier2ReviewFixesRound22(t *testing.T) {
 				t.Fatalf("row[%d] retained %d bytes of full Document on _id-only projection", i, len(r.Document))
 			}
 		}
+	})
+}
+
+func TestQueryRawBSONElemMatchPositionalMergeAndDecimal128Compare(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "tier2_pos_dec",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("tier2_pos_dec")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	mustBSON := func(d bson.D) []byte {
+		raw, err := bson.Marshal(d)
+		if err != nil {
+			t.Fatalf("bson.Marshal: %v", err)
+		}
+		return raw
+	}
+	mustDec := func(str string) bson.Decimal128 {
+		d, err := bson.ParseDecimal128(str)
+		if err != nil {
+			t.Fatalf("ParseDecimal128(%q): %v", str, err)
+		}
+		return d
+	}
+
+	docs := []struct {
+		id  string
+		doc bson.D
+	}{
+		{"d1", bson.D{
+			{Key: "_id", Value: "d1"},
+			{Key: "a", Value: bson.A{
+				bson.D{{Key: "b", Value: bson.A{bson.D{{Key: "x", Value: int32(1)}, {Key: "y", Value: int32(2)}, {Key: "skip", Value: mustDec("10")}}}}},
+			}},
+			{Key: "nums", Value: bson.A{mustDec("10")}},
+		}},
+		{"d2", bson.D{
+			{Key: "_id", Value: "d2"},
+			{Key: "a", Value: bson.A{
+				bson.D{{Key: "b", Value: bson.A{
+					bson.D{{Key: "x", Value: int32(1)}, {Key: "y", Value: int32(9)}},
+					bson.D{{Key: "x", Value: int32(8)}, {Key: "y", Value: int32(2)}},
+				}}},
+			}},
+			{Key: "nums", Value: bson.A{mustDec("-0")}},
+		}},
+		{"d3", bson.D{
+			{Key: "_id", Value: "d3"},
+			{Key: "nums", Value: bson.A{mustDec("Infinity")}},
+		}},
+		{"d4", bson.D{
+			{Key: "_id", Value: "d4"},
+			{Key: "nums", Value: bson.A{mustDec("-Infinity")}},
+		}},
+		{"d5", bson.D{
+			{Key: "_id", Value: "d5"},
+			{Key: "nums", Value: bson.A{mustDec("NaN")}},
+		}},
+	}
+	for _, d := range docs {
+		if _, err := col.Insert([]byte(d.id), mustBSON(d.doc)); err != nil {
+			t.Fatalf("Insert(%s): %v", d.id, err)
+		}
+	}
+
+	ctx := context.Background()
+	run := func(t *testing.T, filter *query.Expr, want []string) {
+		t.Helper()
+		cp, err := query.Compile(col, mgr, query.QueryPlan{
+			CollectionName: "tier2_pos_dec",
+			Filter:         filter,
+			OrderBy:        []query.OrderBySpec{{Field: "_id"}},
+			Limit:          10,
+			PostProject:    []query.NamedExpr{{Name: "_id", Expr: query.Field("_id")}},
+		}, query.QueryOptions{NullSemantics: query.NullSemanticsMongo})
+		if err != nil {
+			t.Fatalf("Compile: %v", err)
+		}
+		res, err := cp.Execute(ctx)
+		if err != nil {
+			t.Fatalf("Execute: %v", err)
+		}
+		got := make([]string, len(res.Rows))
+		for i, r := range res.Rows {
+			got[i] = r.Values[0].AsString()
+		}
+		if len(got) != len(want) {
+			t.Fatalf("got %v, want %v", got, want)
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Fatalf("got %v, want %v", got, want)
+			}
+		}
+	}
+
+	t.Run("doc_elemMatch_merge_positional_and_fanout", func(t *testing.T) {
+		b0x := query.Call("MONGO_PATH", query.Field("$elem"), query.Lit(query.StringValue("b.0.x")))
+		by := query.Call("MONGO_PATH", query.Field("$elem"), query.Lit(query.StringValue("b.y")))
+		c1 := query.Eq(b0x, query.Lit(query.Int64Value(1)))
+		c1.MatchArrayElem = true
+		c2 := query.Eq(by, query.Lit(query.Int64Value(2)))
+		c2.MatchArrayElem = true
+		run(t, query.Call("MONGO_ELEM_MATCH", query.Field("a"), query.And(c1, c2), query.Lit(query.BoolValue(true))), []string{"d1", "d2"})
+	})
+
+	t.Run("scalar_elemMatch_decimal128_comparisons", func(t *testing.T) {
+		elem := query.Field("$elem")
+		mkBin := func(op query.BinaryOp, l, r *query.Expr) *query.Expr {
+			e := &query.Expr{Kind: query.ExprBinary, BinOp: op, Left: l, Right: r, MongoTypeBracket: true}
+			return query.Call("MONGO_ELEM_MATCH", query.Field("nums"), e, query.Lit(query.BoolValue(false)))
+		}
+		run(t, mkBin(query.OpGt, elem, query.Lit(query.Int64Value(5))), []string{"d1", "d3"})
+		run(t, mkBin(query.OpLt, query.Lit(query.Int64Value(5)), elem), []string{"d1", "d3"}) // flipped literal-on-left
+		run(t, mkBin(query.OpLt, elem, query.Lit(query.Int64Value(5))), []string{"d2", "d4"})
+		run(t, mkBin(query.OpGte, elem, query.Lit(query.Int64Value(10))), []string{"d1", "d3"})
+		run(t, mkBin(query.OpLte, elem, query.Lit(query.Int64Value(10))), []string{"d1", "d2", "d4"})
+		run(t, mkBin(query.OpEq, elem, query.Lit(query.Int64Value(10))), []string{"d1"})
+		run(t, mkBin(query.OpEq, elem, query.Lit(query.Int64Value(0))), []string{"d2"})
+		run(t, mkBin(query.OpEq, elem, query.Lit(query.Float64Value(math.Inf(1)))), []string{"d3"})
+		run(t, mkBin(query.OpEq, elem, query.Lit(query.Float64Value(math.Inf(-1)))), []string{"d4"})
+		run(t, mkBin(query.OpEq, elem, query.Lit(query.Float64Value(math.NaN()))), nil)
+		run(t, mkBin(query.OpNeq, elem, query.Lit(query.Int64Value(10))), []string{"d2", "d3", "d4", "d5"})
+
+		inPred := &query.Expr{
+			Kind:  query.ExprInList,
+			Child: elem,
+			List:  []query.Value{query.Int64Value(10), query.Int64Value(20)},
+		}
+		run(t, query.Call("MONGO_ELEM_MATCH", query.Field("nums"), inPred, query.Lit(query.BoolValue(false))), []string{"d1"})
+
+		ninPred := &query.Expr{
+			Kind:    query.ExprInList,
+			Child:   elem,
+			List:    []query.Value{query.Int64Value(10), query.Int64Value(20)},
+			Negated: true,
+		}
+		run(t, query.Call("MONGO_ELEM_MATCH", query.Field("nums"), ninPred, query.Lit(query.BoolValue(false))), []string{"d2", "d3", "d4", "d5"})
+
+		notGt20 := query.Not(&query.Expr{Kind: query.ExprBinary, BinOp: query.OpGt, Left: elem, Right: query.Lit(query.Int64Value(20)), MongoTypeBracket: true})
+		run(t, query.Call("MONGO_ELEM_MATCH", query.Field("nums"), notGt20, query.Lit(query.BoolValue(false))), []string{"d1", "d2", "d4", "d5"})
+
+		andRange := query.And(
+			&query.Expr{Kind: query.ExprBinary, BinOp: query.OpGt, Left: elem, Right: query.Lit(query.Int64Value(5)), MongoTypeBracket: true},
+			&query.Expr{Kind: query.ExprBinary, BinOp: query.OpLt, Left: elem, Right: query.Lit(query.Int64Value(15)), MongoTypeBracket: true},
+		)
+		run(t, query.Call("MONGO_ELEM_MATCH", query.Field("nums"), andRange, query.Lit(query.BoolValue(false))), []string{"d1"})
+
+		orPred := query.Or(
+			&query.Expr{Kind: query.ExprBinary, BinOp: query.OpEq, Left: elem, Right: query.Lit(query.Int64Value(10)), MongoTypeBracket: true},
+			&query.Expr{Kind: query.ExprBinary, BinOp: query.OpEq, Left: elem, Right: query.Lit(query.Int64Value(0)), MongoTypeBracket: true},
+		)
+		run(t, query.Call("MONGO_ELEM_MATCH", query.Field("nums"), orPred, query.Lit(query.BoolValue(false))), []string{"d1", "d2"})
 	})
 }

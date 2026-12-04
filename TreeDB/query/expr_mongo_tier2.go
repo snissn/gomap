@@ -1127,6 +1127,55 @@ func collectRawBSONValueArrayLeaves(rv bsoncore.Value, segs []string, out *[]bso
 	}
 }
 
+func nonPositionalElemMatchKeyNode(tree *elemMatchKeyNode) *elemMatchKeyNode {
+	if tree == nil || tree.all || len(tree.children) == 0 {
+		return nil
+	}
+	var docNode *elemMatchKeyNode
+	for k, v := range tree.children {
+		if _, isPos := mongoDottedArrayIndex(k); isPos {
+			continue
+		}
+		if docNode == nil {
+			docNode = &elemMatchKeyNode{children: make(map[string]*elemMatchKeyNode, len(tree.children))}
+		}
+		docNode.children[k] = v
+	}
+	return docNode
+}
+
+func mergeElemMatchKeyNodes(a, b *elemMatchKeyNode) *elemMatchKeyNode {
+	if a == nil {
+		return b
+	}
+	if b == nil {
+		return a
+	}
+	if a.all || b.all {
+		return &elemMatchKeyNode{all: true}
+	}
+	if len(a.children) == 0 {
+		return b
+	}
+	if len(b.children) == 0 {
+		return a
+	}
+	merged := &elemMatchKeyNode{
+		children: make(map[string]*elemMatchKeyNode, len(a.children)+len(b.children)),
+	}
+	for k, v := range a.children {
+		merged.children[k] = v
+	}
+	for k, v := range b.children {
+		if existing, ok := merged.children[k]; ok {
+			merged.children[k] = mergeElemMatchKeyNodes(existing, v)
+		} else {
+			merged.children[k] = v
+		}
+	}
+	return merged
+}
+
 func bsonCoreDocToQueryObjectProjected(doc bsoncore.Document, tree *elemMatchKeyNode, arena *ByteArena) (Value, error) {
 	elems, err := doc.Elements()
 	if err != nil {
@@ -1173,11 +1222,16 @@ func bsonCoreValueToQueryValueProjected(rv bsoncore.Value, tree *elemMatchKeyNod
 		if err != nil {
 			return Value{}, err
 		}
+		docNode := nonPositionalElemMatchKeyNode(tree)
 		out := make([]Value, len(vals))
 		for i, elem := range vals {
 			idxKey := strconv.Itoa(i)
 			if idxChild, ok := tree.children[idxKey]; ok {
-				qv, err := bsonCoreValueToQueryValueProjected(elem, idxChild, arena)
+				node := idxChild
+				if elem.Type == bsoncore.TypeEmbeddedDocument && docNode != nil {
+					node = mergeElemMatchKeyNodes(idxChild, docNode)
+				}
+				qv, err := bsonCoreValueToQueryValueProjected(elem, node, arena)
 				if err != nil {
 					return Value{}, err
 				}
@@ -1185,7 +1239,11 @@ func bsonCoreValueToQueryValueProjected(rv bsoncore.Value, tree *elemMatchKeyNod
 				continue
 			}
 			if elem.Type == bsoncore.TypeEmbeddedDocument {
-				qv, err := bsonCoreDocToQueryObjectProjected(bsoncore.Document(elem.Data), tree, arena)
+				if docNode == nil {
+					out[i] = ObjectValue(nil)
+					continue
+				}
+				qv, err := bsonCoreDocToQueryObjectProjected(bsoncore.Document(elem.Data), docNode, arena)
 				if err != nil {
 					return Value{}, err
 				}
@@ -1279,17 +1337,48 @@ func evalScalarElemPredOnUnsupportedBSON(ce *CompiledExpr, elem bsoncore.Value, 
 			return false, false, nil
 		case OpEq, OpNeq, OpLt, OpLte, OpGt, OpGte:
 			var lit Value
+			op := ce.binOp
 			if ce.left != nil && ce.left.kind == ExprFieldRef && ce.left.slotIdx == 0 && ce.right != nil && ce.right.kind == ExprLiteral {
 				lit = ce.right.lit
 			} else if ce.right != nil && ce.right.kind == ExprFieldRef && ce.right.slotIdx == 0 && ce.left != nil && ce.left.kind == ExprLiteral {
 				lit = ce.left.lit
+				switch op {
+				case OpLt:
+					op = OpGt
+				case OpLte:
+					op = OpGte
+				case OpGt:
+					op = OpLt
+				case OpGte:
+					op = OpLte
+				}
 			} else {
 				return false, false, nil
+			}
+			if elem.Type == bsoncore.TypeDecimal128 && (lit.Kind == KindInt64 || lit.Kind == KindFloat64) {
+				if _, _, ok := elem.Decimal128OK(); !ok {
+					return false, false, nil
+				}
+				cmp, comparable := rawBSONDecimal128CompareQueryNumber(elem, lit)
+				switch op {
+				case OpEq:
+					return comparable && cmp == 0, true, nil
+				case OpNeq:
+					return !comparable || cmp != 0, true, nil
+				case OpLt:
+					return comparable && cmp < 0, true, nil
+				case OpLte:
+					return comparable && cmp <= 0, true, nil
+				case OpGt:
+					return comparable && cmp > 0, true, nil
+				case OpGte:
+					return comparable && cmp >= 0, true, nil
+				}
 			}
 			if unsupportedBSONTypeSharesBracket(elem.Type, lit) {
 				return false, false, nil
 			}
-			switch ce.binOp {
+			switch op {
 			case OpEq:
 				return false, true, nil
 			case OpNeq:
@@ -1303,6 +1392,24 @@ func evalScalarElemPredOnUnsupportedBSON(ce *CompiledExpr, elem bsoncore.Value, 
 		}
 	case ExprInList:
 		if ce.child != nil && ce.child.kind == ExprFieldRef && ce.child.slotIdx == 0 {
+			if elem.Type == bsoncore.TypeDecimal128 {
+				if _, _, ok := elem.Decimal128OK(); !ok {
+					return false, false, nil
+				}
+				matched := false
+				for _, item := range ce.inList {
+					if item.Kind == KindInt64 || item.Kind == KindFloat64 {
+						if rawBSONDecimal128EqualsQueryNumber(elem, item) {
+							matched = true
+							break
+						}
+					}
+				}
+				if ce.negated {
+					return !matched, true, nil
+				}
+				return matched, true, nil
+			}
 			for _, item := range ce.inList {
 				if unsupportedBSONTypeSharesBracket(elem.Type, item) {
 					return false, false, nil
@@ -1436,34 +1543,66 @@ func rawBSONValueMatchesAllReq(rv bsoncore.Value, req Value) bool {
 	return false
 }
 
-func rawBSONDecimal128EqualsQueryNumber(rv bsoncore.Value, req Value) bool {
+// rawBSONDecimal128CompareQueryNumber compares a raw BSON Decimal128 value
+// against a numeric query.Value (KindInt64 or KindFloat64).
+// Returns (cmp, true) when both operands are ordered (finite or ±Inf), or
+// (0, false) when either operand is NaN, invalid, or non-numeric.
+func rawBSONDecimal128CompareQueryNumber(rv bsoncore.Value, req Value) (int, bool) {
+	if rv.Type != bsoncore.TypeDecimal128 {
+		return 0, false
+	}
 	h, l, ok := rv.Decimal128OK()
 	if !ok {
-		return false
+		return 0, false
 	}
 	d := bson.NewDecimal128(h, l)
 	if d.IsNaN() {
-		return false
+		return 0, false
 	}
-	if inf := d.IsInf(); inf != 0 {
-		return req.Kind == KindFloat64 && math.IsInf(req.F64, inf)
+	if req.Kind != KindInt64 && req.Kind != KindFloat64 {
+		return 0, false
+	}
+	if req.Kind == KindFloat64 && math.IsNaN(req.F64) {
+		return 0, false
+	}
+	dInf := d.IsInf()
+	reqInf := 0
+	if req.Kind == KindFloat64 {
+		if math.IsInf(req.F64, 1) {
+			reqInf = 1
+		} else if math.IsInf(req.F64, -1) {
+			reqInf = -1
+		}
+	}
+	if dInf != 0 || reqInf != 0 {
+		switch {
+		case dInf < reqInf:
+			return -1, true
+		case dInf > reqInf:
+			return 1, true
+		default:
+			return 0, true
+		}
 	}
 	r, rok := new(big.Rat).SetString(d.String())
 	if !rok {
-		return false
+		return 0, false
 	}
-	switch req.Kind {
-	case KindInt64:
-		return r.IsInt() && r.Num().IsInt64() && r.Num().Int64() == req.I64
-	case KindFloat64:
-		if math.IsNaN(req.F64) || math.IsInf(req.F64, 0) {
-			return false
+	var other *big.Rat
+	if req.Kind == KindInt64 {
+		other = new(big.Rat).SetInt64(req.I64)
+	} else {
+		other = new(big.Rat).SetFloat64(req.F64)
+		if other == nil {
+			return 0, false
 		}
-		fr := new(big.Rat).SetFloat64(req.F64)
-		return fr != nil && r.Cmp(fr) == 0
-	default:
-		return false
 	}
+	return r.Cmp(other), true
+}
+
+func rawBSONDecimal128EqualsQueryNumber(rv bsoncore.Value, req Value) bool {
+	cmp, ok := rawBSONDecimal128CompareQueryNumber(rv, req)
+	return ok && cmp == 0
 }
 
 func rawBSONValueEqualsQueryValue(rv bsoncore.Value, req Value) bool {
