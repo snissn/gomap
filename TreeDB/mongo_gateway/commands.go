@@ -2178,6 +2178,16 @@ func (b *mongoWriteBudget) refundTargets(count int) {
 	}
 }
 
+func (b *mongoWriteBudget) refundTargetKey(keyBytes int) {
+	if b == nil {
+		return
+	}
+	b.targetsRemaining++
+	if keyBytes > 0 {
+		b.retainedKeyBytesRemaining += keyBytes
+	}
+}
+
 func (b *mongoWriteBudget) reserveError() error {
 	if b == nil {
 		return nil

@@ -96,7 +96,8 @@ type compiledMongoAggregate struct {
 	postGroupComputedID bool
 	hasGroup            bool
 	projectCols         []string
-	sizeFields          map[string]string // output col -> field path for $size fallback on raw BSON/JSON arrays
+	sizeFields          map[string]string
+	hasDocScratchCol    bool // output col -> field path for $size fallback on raw BSON/JSON arrays
 	vectorSearchPath    string
 	vectorSearchFilter  *query.Expr
 	textSearchPaths     []string
@@ -525,6 +526,7 @@ func (s *Server) compileMongoAggregatePipeline(
 						Name: "__treedb_doc",
 						Expr: query.Field("_doc"),
 					})
+					compiled.hasDocScratchCol = true
 				}
 			}
 
@@ -2487,20 +2489,19 @@ func encodeGroupRowToRawBSON(dst []byte, compiled *compiledMongoAggregate, row *
 
 func encodeProjectionRowToRawBSON(dst []byte, col *collections.Collection, materializer *collections.StoredDocumentJSONMaterializer, compiled *compiledMongoAggregate, row *query.Row) ([]byte, error) {
 	var rawDocBytes []byte
+	scratchIdx := -1
+	if compiled.hasDocScratchCol && len(row.Columns) > 0 && row.Columns[len(row.Columns)-1] == "__treedb_doc" {
+		scratchIdx = len(row.Columns) - 1
+	}
 	if len(compiled.sizeFields) > 0 {
 		rawDocBytes = row.Document
-		if len(rawDocBytes) == 0 {
-			for ci, cn := range row.Columns {
-				if cn == "__treedb_doc" && ci < len(row.Values) && row.Values[ci].Kind == query.KindBytes {
-					rawDocBytes = row.Values[ci].Bytes
-					break
-				}
-			}
+		if len(rawDocBytes) == 0 && scratchIdx >= 0 && scratchIdx < len(row.Values) && row.Values[scratchIdx].Kind == query.KindBytes {
+			rawDocBytes = row.Values[scratchIdx].Bytes
 		}
 	}
 	idx, b := bsoncore.AppendDocumentStart(dst)
 	for ci, colName := range row.Columns {
-		if colName == "__treedb_doc" {
+		if ci == scratchIdx {
 			continue
 		}
 		if ci >= len(row.Values) {

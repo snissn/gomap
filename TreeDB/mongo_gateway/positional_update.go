@@ -876,6 +876,7 @@ func (s *Server) runPositionalElemMatchUpdateOne(col *collections.Collection, up
 		if err != nil || predicateMatched {
 			return matched, modified, err
 		}
+		update.budget.refundTargetKey(len(key))
 	}
 	return false, false, fmt.Errorf("Mongo gateway filter write exceeded %d predicate-drift retries", mongoFilterWriteMaxAttempts)
 }

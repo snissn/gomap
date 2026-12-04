@@ -4579,3 +4579,98 @@ func TestMongoGatewayAggregateReviewFixesRound43(t *testing.T) {
 		t.Fatalf("expected only string doc to match $regex, got %+v", rows)
 	}
 }
+
+func TestMongoGatewayAggregateReviewFixesRound44(t *testing.T) {
+	_, client, cleanup := startOfficialDriverServerWithOptions(t, collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	t.Run("DottedMatchPreservesMissingCandidateInArray", func(t *testing.T) {
+		coll := client.Database("r44agg").Collection("missing_arr")
+		if _, err := coll.InsertOne(ctx, bson.D{
+			{Key: "_id", Value: "m1"},
+			{Key: "a", Value: bson.A{bson.D{{Key: "b", Value: int32(1)}}, bson.D{}}},
+		}); err != nil {
+			t.Fatalf("InsertOne: %v", err)
+		}
+		cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$match", Value: bson.D{{Key: "a.b", Value: nil}}}},
+			{{Key: "$set", Value: bson.D{{Key: "z", Value: int32(1)}}}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate eq null: %v", err)
+		}
+		var rows []bson.M
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("All eq null: %v", err)
+		}
+		if len(rows) != 1 {
+			t.Fatalf("expected {a:[{b:1},{}]} to match a.b:null, got %+v", rows)
+		}
+
+		cur, err = coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$match", Value: bson.D{{Key: "a.b", Value: bson.D{{Key: "$ne", Value: nil}}}}}},
+			{{Key: "$set", Value: bson.D{{Key: "z", Value: int32(1)}}}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate ne null: %v", err)
+		}
+		rows = nil
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("All ne null: %v", err)
+		}
+		if len(rows) != 0 {
+			t.Fatalf("expected {a:[{b:1},{}]} NOT to match a.b:{$ne:null}, got %+v", rows)
+		}
+	})
+
+	t.Run("DottedMatchSkipsDirectlyNestedArrays", func(t *testing.T) {
+		coll := client.Database("r44agg").Collection("nested_match")
+		if _, err := coll.InsertOne(ctx, bson.D{
+			{Key: "_id", Value: "n1"},
+			{Key: "a", Value: bson.A{bson.A{bson.D{{Key: "b", Value: int32(1)}}}}},
+		}); err != nil {
+			t.Fatalf("InsertOne: %v", err)
+		}
+		cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$match", Value: bson.D{{Key: "a.b", Value: int32(1)}}}},
+			{{Key: "$set", Value: bson.D{{Key: "z", Value: int32(1)}}}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate: %v", err)
+		}
+		var rows []bson.M
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("All: %v", err)
+		}
+		if len(rows) != 0 {
+			t.Fatalf("expected {a:[[{b:1}]]} NOT to match a.b:1, got %+v", rows)
+		}
+	})
+
+	t.Run("UserFieldNamedTreedbDocPreservedInProject", func(t *testing.T) {
+		coll := client.Database("r44agg").Collection("user_doc_col")
+		if _, err := coll.InsertOne(ctx, bson.D{
+			{Key: "_id", Value: "u1"},
+			{Key: "__treedb_doc", Value: int32(7)},
+		}); err != nil {
+			t.Fatalf("InsertOne: %v", err)
+		}
+		cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$set", Value: bson.D{{Key: "z", Value: int32(1)}}}},
+			{{Key: "$project", Value: bson.D{{Key: "_id", Value: 0}, {Key: "__treedb_doc", Value: 1}}}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate: %v", err)
+		}
+		var rows []bson.M
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("All: %v", err)
+		}
+		if len(rows) != 1 || (rows[0]["__treedb_doc"] != int64(7) && rows[0]["__treedb_doc"] != int32(7)) {
+			t.Fatalf("expected __treedb_doc=7, got %+v", rows)
+		}
+	})
+}

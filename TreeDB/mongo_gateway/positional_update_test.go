@@ -668,7 +668,8 @@ func TestPositionalElemMatchExactIDReservesTargetBudget(t *testing.T) {
 	})
 	var reply bson.M
 	err := res.Decode(&reply)
-	if err == nil {
-		t.Fatalf("expected write error when second exact-ID $elemMatch update exceeds mongoWriteTargetLimit=1, got reply=%+v", reply)
+	var we mongo.WriteException
+	if !errors.As(err, &we) || len(we.WriteErrors) != 1 || we.WriteErrors[0].Index != 1 || !strings.Contains(we.WriteErrors[0].Message, "retained-target budget") {
+		t.Fatalf("expected single WriteError at index 1 for retained-target budget, got err=%v reply=%+v", err, reply)
 	}
 }
