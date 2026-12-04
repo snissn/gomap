@@ -3,6 +3,7 @@ package sql
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
@@ -191,10 +192,12 @@ func ExecUpdate(
 	if err != nil {
 		return 0, stats, err
 	}
-	format := normalizeDocFormat(col.Meta().Options.DocumentFormat)
+	meta := col.Meta()
+	schema := meta.Options.RowSchema
+	format := normalizeDocFormat(col.StorageLayoutSummary().DocumentFormat)
 
 	// Compile assignments into structured patch ops.
-	ops, err := compileUpdateOps(stmt.Assignments, params)
+	ops, err := compileUpdateOps(stmt.Assignments, params, schema)
 	if err != nil {
 		return 0, stats, err
 	}
@@ -313,16 +316,45 @@ type compiledUpdateOp struct {
 	Path     string
 	Kind     updateOpKind
 	Val      query.Value
+	Vec      []float32
+	IsVec    bool
 	DeltaI64 int64
 	DeltaF64 float64
 	IsFloat  bool
+	RowCol   *collections.RowColumnDef
 }
 
-func compileUpdateOps(assignments []Assignment, params []ParamValue) ([]compiledUpdateOp, error) {
+func compileUpdateOps(assignments []Assignment, params []ParamValue, schema *collections.RowSchema) ([]compiledUpdateOp, error) {
 	ops := make([]compiledUpdateOp, 0, len(assignments))
 	for _, a := range assignments {
 		if a.Column == "_id" {
 			return nil, fmt.Errorf("%w: updating _id is not supported", ErrUnsupportedSQL)
+		}
+		var rowCol *collections.RowColumnDef
+		if schema != nil {
+			if dot := strings.IndexByte(a.Column, '.'); dot >= 0 {
+				top := a.Column[:dot]
+				sc, ok := rowSchemaColumnByName(schema, top)
+				if !ok {
+					return nil, fmt.Errorf("treedb/sql: unknown column %q for row_schema table", top)
+				}
+				if sc.PrimaryKey {
+					return nil, fmt.Errorf("%w: updating PRIMARY KEY column %q is not supported", ErrUnsupportedSQL, top)
+				}
+				if sc.Type != collections.RowColJSON {
+					return nil, fmt.Errorf("treedb/sql: nested path %q only allowed on json columns", a.Column)
+				}
+			} else {
+				sc, ok := rowSchemaColumnByName(schema, a.Column)
+				if !ok {
+					return nil, fmt.Errorf("treedb/sql: unknown column %q for row_schema table", a.Column)
+				}
+				if sc.PrimaryKey {
+					return nil, fmt.Errorf("%w: updating PRIMARY KEY column %q is not supported", ErrUnsupportedSQL, a.Column)
+				}
+				scCopy := sc
+				rowCol = &scCopy
+			}
 		}
 		// Check for increment pattern: col = col + delta or col = col - delta.
 		if bin, ok := a.Value.(*BinaryExpr); ok && (bin.Op == query.OpAdd || bin.Op == query.OpSub) {
@@ -340,18 +372,29 @@ func compileUpdateOps(assignments []Assignment, params []ParamValue) ([]compiled
 					if bin.Op == query.OpSub && dv.I64 == math.MinInt64 {
 						return nil, fmt.Errorf("integer overflow negating subtraction delta for field %q", a.Column)
 					}
+					if rowCol != nil && rowCol.Type != collections.RowColInt64 && rowCol.Type != collections.RowColUint64 && rowCol.Type != collections.RowColFloat64 {
+						return nil, fmt.Errorf("treedb/sql: numeric increment not allowed on %s column %q", rowCol.Type, rowCol.Name)
+					}
 					ops = append(ops, compiledUpdateOp{
 						Path:     a.Column,
 						Kind:     updateOpInc,
 						DeltaI64: sign * dv.I64,
+						RowCol:   rowCol,
 					})
 					continue
 				case query.KindFloat64:
+					if math.IsNaN(dv.F64) || math.IsInf(dv.F64, 0) {
+						return nil, fmt.Errorf("treedb/sql: increment delta for %q must be finite", a.Column)
+					}
+					if rowCol != nil && rowCol.Type != collections.RowColFloat64 {
+						return nil, fmt.Errorf("treedb/sql: float increment not allowed on %s column %q", rowCol.Type, rowCol.Name)
+					}
 					ops = append(ops, compiledUpdateOp{
 						Path:     a.Column,
 						Kind:     updateOpInc,
 						DeltaF64: float64(sign) * dv.F64,
 						IsFloat:  true,
+						RowCol:   rowCol,
 					})
 					continue
 				default:
@@ -360,17 +403,185 @@ func compileUpdateOps(assignments []Assignment, params []ParamValue) ([]compiled
 			}
 		}
 
-		v, err := evalDMLExpr(a.Value, params)
-		if err != nil {
-			return nil, err
+		op := compiledUpdateOp{
+			Path:   a.Column,
+			Kind:   updateOpSet,
+			RowCol: rowCol,
 		}
-		ops = append(ops, compiledUpdateOp{
-			Path: a.Column,
-			Kind: updateOpSet,
-			Val:  v,
-		})
+		if pe, ok := a.Value.(*ParamExpr); ok {
+			if pe.Index < 0 || pe.Index >= len(params) {
+				return nil, fmt.Errorf("%w: parameter index %d out of range", ErrSyntax, pe.Index+1)
+			}
+			if params[pe.Index].IsVec {
+				if rowCol != nil && rowCol.Type != collections.RowColFloat32Vector {
+					return nil, fmt.Errorf("treedb/sql: vector parameter cannot be assigned to %s column %q", rowCol.Type, rowCol.Name)
+				}
+				if params[pe.Index].Vec == nil {
+					op.Val = query.NullValue()
+				} else {
+					op.IsVec = true
+					op.Vec = params[pe.Index].Vec
+					v, err := evalDMLExpr(a.Value, params)
+					if err != nil {
+						return nil, err
+					}
+					op.Val = v
+				}
+			} else {
+				op.Val = params[pe.Index].Val
+			}
+		} else {
+			v, err := evalDMLExpr(a.Value, params)
+			if err != nil {
+				return nil, err
+			}
+			op.Val = v
+		}
+		if rowCol != nil {
+			if _, err := buildTemplateV1PatchForRowColumn(op); err != nil {
+				return nil, err
+			}
+		}
+		ops = append(ops, op)
 	}
 	return ops, nil
+}
+
+func buildTemplateV1PatchForRowColumn(op compiledUpdateOp) (collections.TemplateV1FieldPatch, error) {
+	col := *op.RowCol
+	if op.IsVec {
+		if col.Type != collections.RowColFloat32Vector {
+			return collections.TemplateV1FieldPatch{}, fmt.Errorf("treedb/sql: vector parameter cannot be assigned to %s column %q", col.Type, col.Name)
+		}
+		if op.Vec == nil {
+			if !col.Nullable {
+				return collections.TemplateV1FieldPatch{}, fmt.Errorf("treedb/sql: column %q is NOT NULL", col.Name)
+			}
+			return collections.PatchSetNull(op.Path), nil
+		}
+		if len(op.Vec) == 0 {
+			return collections.TemplateV1FieldPatch{}, fmt.Errorf("treedb/sql: column %q float32_vector cannot be empty", col.Name)
+		}
+		for i, elem := range op.Vec {
+			f := float64(elem)
+			if math.IsNaN(f) || math.IsInf(f, 0) {
+				return collections.TemplateV1FieldPatch{}, fmt.Errorf("treedb/sql: column %q float32_vector[%d] must be finite", col.Name, i)
+			}
+		}
+		return collections.PatchSetFloat32Vector(op.Path, append([]float32(nil), op.Vec...)), nil
+	}
+	if op.Val.IsNullOrMissing() {
+		if !col.Nullable {
+			return collections.TemplateV1FieldPatch{}, fmt.Errorf("treedb/sql: column %q is NOT NULL", col.Name)
+		}
+		return collections.PatchSetNull(op.Path), nil
+	}
+	switch col.Type {
+	case collections.RowColInt64:
+		if op.Val.Kind != query.KindInt64 {
+			return collections.TemplateV1FieldPatch{}, fmt.Errorf("treedb/sql: column %q requires int64", col.Name)
+		}
+		return collections.PatchSetInt64(op.Path, op.Val.I64), nil
+	case collections.RowColUint64:
+		if op.Val.Kind != query.KindInt64 {
+			return collections.TemplateV1FieldPatch{}, fmt.Errorf("treedb/sql: column %q requires uint64", col.Name)
+		}
+		if op.Val.I64 < 0 {
+			return collections.TemplateV1FieldPatch{}, fmt.Errorf("treedb/sql: column %q requires non-negative uint64", col.Name)
+		}
+		return collections.PatchSetUint64(op.Path, uint64(op.Val.I64)), nil
+	case collections.RowColFloat64:
+		switch op.Val.Kind {
+		case query.KindFloat64:
+			if math.IsNaN(op.Val.F64) || math.IsInf(op.Val.F64, 0) {
+				return collections.TemplateV1FieldPatch{}, fmt.Errorf("treedb/sql: column %q float64 must be finite", col.Name)
+			}
+			return collections.PatchSetFloat64(op.Path, op.Val.F64), nil
+		case query.KindInt64:
+			return collections.PatchSetFloat64(op.Path, float64(op.Val.I64)), nil
+		default:
+			return collections.TemplateV1FieldPatch{}, fmt.Errorf("treedb/sql: column %q requires float64", col.Name)
+		}
+	case collections.RowColBool:
+		if op.Val.Kind != query.KindBool {
+			return collections.TemplateV1FieldPatch{}, fmt.Errorf("treedb/sql: column %q requires bool", col.Name)
+		}
+		return collections.PatchSetBool(op.Path, op.Val.Bool), nil
+	case collections.RowColString:
+		if op.Val.Kind != query.KindString {
+			return collections.TemplateV1FieldPatch{}, fmt.Errorf("treedb/sql: column %q requires string", col.Name)
+		}
+		return collections.PatchSetString(op.Path, op.Val.AsString()), nil
+	case collections.RowColBytes:
+		switch op.Val.Kind {
+		case query.KindBytes:
+			return collections.PatchSetBytes(op.Path, append([]byte(nil), op.Val.Bytes...)), nil
+		case query.KindString:
+			decoded, err := base64.StdEncoding.DecodeString(op.Val.AsString())
+			if err != nil {
+				return collections.TemplateV1FieldPatch{}, fmt.Errorf("treedb/sql: column %q requires bytes or valid base64 string: %w", col.Name, err)
+			}
+			return collections.PatchSetBytes(op.Path, decoded), nil
+		default:
+			return collections.TemplateV1FieldPatch{}, fmt.Errorf("treedb/sql: column %q requires bytes", col.Name)
+		}
+	case collections.RowColJSON:
+		switch op.Val.Kind {
+		case query.KindString, query.KindBytes:
+			trimmed := bytes.TrimSpace(op.Val.Bytes)
+			if len(trimmed) == 0 || !json.Valid(trimmed) {
+				return collections.TemplateV1FieldPatch{}, fmt.Errorf("treedb/sql: column %q requires valid JSON", col.Name)
+			}
+			if bytes.Equal(trimmed, []byte("null")) {
+				if !col.Nullable {
+					return collections.TemplateV1FieldPatch{}, fmt.Errorf("treedb/sql: column %q is NOT NULL", col.Name)
+				}
+				return collections.PatchSetNull(op.Path), nil
+			}
+			return collections.PatchSetRawJSON(op.Path, append([]byte(nil), trimmed...)), nil
+		default:
+			raw, err := json.Marshal(queryValueToGo(op.Val))
+			if err != nil {
+				return collections.TemplateV1FieldPatch{}, err
+			}
+			return collections.PatchSetRawJSON(op.Path, raw), nil
+		}
+	case collections.RowColFloat32Vector:
+		switch op.Val.Kind {
+		case query.KindArray:
+			if len(op.Val.Elems) == 0 {
+				return collections.TemplateV1FieldPatch{}, fmt.Errorf("treedb/sql: column %q float32_vector cannot be empty", col.Name)
+			}
+			vec := make([]float32, len(op.Val.Elems))
+			for i, e := range op.Val.Elems {
+				f, ok := e.AsFloat64()
+				if !ok || math.IsNaN(f) || math.IsInf(f, 0) {
+					return collections.TemplateV1FieldPatch{}, fmt.Errorf("treedb/sql: column %q requires finite numeric float32 vector elements", col.Name)
+				}
+				vec[i] = float32(f)
+			}
+			return collections.PatchSetFloat32Vector(op.Path, vec), nil
+		case query.KindString, query.KindBytes:
+			vec, err := parseFloat32VectorJSON(string(op.Val.Bytes))
+			if err != nil {
+				return collections.TemplateV1FieldPatch{}, fmt.Errorf("treedb/sql: column %q requires float32 vector: %w", col.Name, err)
+			}
+			if len(vec) == 0 {
+				return collections.TemplateV1FieldPatch{}, fmt.Errorf("treedb/sql: column %q float32_vector cannot be empty", col.Name)
+			}
+			for i, elem := range vec {
+				f := float64(elem)
+				if math.IsNaN(f) || math.IsInf(f, 0) {
+					return collections.TemplateV1FieldPatch{}, fmt.Errorf("treedb/sql: column %q float32_vector[%d] must be finite", col.Name, i)
+				}
+			}
+			return collections.PatchSetFloat32Vector(op.Path, vec), nil
+		default:
+			return collections.TemplateV1FieldPatch{}, fmt.Errorf("treedb/sql: column %q requires float32 vector", col.Name)
+		}
+	default:
+		return collections.TemplateV1FieldPatch{}, fmt.Errorf("treedb/sql: unsupported row_schema type %q for column %q", col.Type, col.Name)
+	}
 }
 
 func buildTemplateV1Patches(ops []compiledUpdateOp) ([]collections.TemplateV1FieldPatch, error) {
@@ -386,6 +597,24 @@ func buildTemplateV1Patches(ops []compiledUpdateOp) ([]collections.TemplateV1Fie
 		case updateOpUnset:
 			patches = append(patches, collections.PatchUnset(op.Path))
 		case updateOpSet:
+			if op.RowCol != nil {
+				p, err := buildTemplateV1PatchForRowColumn(op)
+				if err != nil {
+					return nil, err
+				}
+				patches = append(patches, p)
+				continue
+			}
+			if op.IsVec {
+				if op.Vec == nil {
+					patches = append(patches, collections.PatchSetNull(op.Path))
+				} else if len(op.Vec) > 0 {
+					patches = append(patches, collections.PatchSetFloat32Vector(op.Path, append([]float32(nil), op.Vec...)))
+				} else {
+					patches = append(patches, collections.PatchSetRawJSON(op.Path, []byte("[]")))
+				}
+				continue
+			}
 			switch op.Val.Kind {
 			case query.KindNull, query.KindMissing:
 				patches = append(patches, collections.PatchSetNull(op.Path))
@@ -397,6 +626,8 @@ func buildTemplateV1Patches(ops []compiledUpdateOp) ([]collections.TemplateV1Fie
 				patches = append(patches, collections.PatchSetFloat64(op.Path, op.Val.F64))
 			case query.KindString:
 				patches = append(patches, collections.PatchSetString(op.Path, op.Val.AsString()))
+			case query.KindBytes:
+				patches = append(patches, collections.PatchSetBytes(op.Path, append([]byte(nil), op.Val.Bytes...)))
 			default:
 				raw, err := json.Marshal(queryValueToGo(op.Val))
 				if err != nil {
@@ -908,6 +1139,9 @@ func evalDMLExpr(e Expr, params []ParamValue) (query.Value, error) {
 			return query.Value{}, fmt.Errorf("%w: parameter index %d out of range", ErrSyntax, n.Index+1)
 		}
 		if params[n.Index].IsVec {
+			if params[n.Index].Vec == nil {
+				return query.NullValue(), nil
+			}
 			vec := params[n.Index].Vec
 			elems := make([]query.Value, len(vec))
 			for i, f := range vec {
@@ -1199,16 +1433,21 @@ func filterTemplateV1IncOpsForDoc(
 	return out, true, nil
 }
 
-func rowSchemaHasColumn(schema *collections.RowSchema, name string) bool {
+func rowSchemaColumnByName(schema *collections.RowSchema, name string) (collections.RowColumnDef, bool) {
 	if schema == nil {
-		return false
+		return collections.RowColumnDef{}, false
 	}
 	for _, c := range schema.Columns {
 		if c.Name == name {
-			return true
+			return c, true
 		}
 	}
-	return false
+	return collections.RowColumnDef{}, false
+}
+
+func rowSchemaHasColumn(schema *collections.RowSchema, name string) bool {
+	_, ok := rowSchemaColumnByName(schema, name)
+	return ok
 }
 
 func execInsertRowSchema(
@@ -1227,13 +1466,23 @@ func execInsertRowSchema(
 			pkSchemaIdx = i
 		}
 	}
+	idSchemaIdx := -1
+	if idx, ok := schemaColByName["_id"]; ok {
+		idSchemaIdx = idx
+	}
+	hasDeclaredIDCol := idSchemaIdx >= 0
 
 	// Map each INSERT column to its schema index; reject unknown columns fail-closed.
 	insertToSchema := make([]int, len(stmt.Columns))
 	provided := make([]bool, numSchemaCols)
 	for ci, colName := range stmt.Columns {
 		if ci == idColIdx {
-			insertToSchema[ci] = -1
+			if hasDeclaredIDCol {
+				insertToSchema[ci] = idSchemaIdx
+				provided[idSchemaIdx] = true
+			} else {
+				insertToSchema[ci] = -1
+			}
 			continue
 		}
 		si, ok := schemaColByName[colName]
@@ -1257,7 +1506,8 @@ func execInsertRowSchema(
 		for si := range cells {
 			cells[si] = collections.RowNull()
 		}
-		if idColIdx >= 0 {
+		var explicitID []byte
+		if idColIdx >= 0 && !hasDeclaredIDCol {
 			iv, err := evalDMLExpr(row[idColIdx], params)
 			if err != nil {
 				return 0, err
@@ -1266,13 +1516,13 @@ func execInsertRowSchema(
 			if err != nil {
 				return 0, err
 			}
-			ids[ri] = idBytes
+			explicitID = idBytes
 		}
 		for ci, expr := range row {
-			if ci == idColIdx {
+			si := insertToSchema[ci]
+			if si < 0 {
 				continue
 			}
-			si := insertToSchema[ci]
 			sc := schema.Columns[si]
 			rv, err := evalExprToRowValue(expr, params, sc)
 			if err != nil {
@@ -1280,15 +1530,33 @@ func execInsertRowSchema(
 			}
 			cells[si] = rv
 		}
-		if len(ids[ri]) == 0 {
-			if pkSchemaIdx < 0 {
-				return 0, fmt.Errorf("treedb/sql: INSERT into row_schema table %q requires _id or a PRIMARY KEY column", stmt.Table)
+		if idColIdx >= 0 && hasDeclaredIDCol {
+			idBytes, err := rowValueToIDBytes(schema.Columns[idSchemaIdx], cells[idSchemaIdx])
+			if err != nil {
+				return 0, err
 			}
+			explicitID = idBytes
+		}
+
+		if pkSchemaIdx >= 0 && pkSchemaIdx != idSchemaIdx {
+			pkID, err := rowValueToIDBytes(schema.Columns[pkSchemaIdx], cells[pkSchemaIdx])
+			if err != nil {
+				return 0, err
+			}
+			if len(explicitID) > 0 && !bytes.Equal(explicitID, pkID) {
+				return 0, fmt.Errorf("treedb/sql: explicit _id %q conflicts with PRIMARY KEY column %q value %q", string(explicitID), schema.Columns[pkSchemaIdx].Name, string(pkID))
+			}
+			ids[ri] = pkID
+		} else if len(explicitID) > 0 {
+			ids[ri] = explicitID
+		} else if pkSchemaIdx >= 0 {
 			idBytes, err := rowValueToIDBytes(schema.Columns[pkSchemaIdx], cells[pkSchemaIdx])
 			if err != nil {
 				return 0, err
 			}
 			ids[ri] = idBytes
+		} else {
+			return 0, fmt.Errorf("treedb/sql: INSERT into row_schema table %q requires _id or a PRIMARY KEY column", stmt.Table)
 		}
 		rowValues[ri] = cells
 	}
@@ -1307,6 +1575,12 @@ func evalExprToRowValue(expr Expr, params []ParamValue, col collections.RowColum
 		if params[pe.Index].IsVec {
 			if col.Type != collections.RowColFloat32Vector {
 				return collections.RowValue{}, fmt.Errorf("treedb/sql: vector parameter cannot be assigned to %s column %q", col.Type, col.Name)
+			}
+			if params[pe.Index].Vec == nil {
+				if !col.Nullable {
+					return collections.RowValue{}, fmt.Errorf("treedb/sql: column %q is NOT NULL", col.Name)
+				}
+				return collections.RowNull(), nil
 			}
 			return collections.RowFloat32Vector(params[pe.Index].Vec), nil
 		}
@@ -1398,8 +1672,12 @@ func evalExprToRowValue(expr Expr, params []ParamValue, col collections.RowColum
 }
 
 func rowValueToIDBytes(col collections.RowColumnDef, v collections.RowValue) ([]byte, error) {
+	label := "ID column"
+	if col.PrimaryKey {
+		label = "PRIMARY KEY column"
+	}
 	if v.IsNull {
-		return nil, fmt.Errorf("treedb/sql: PRIMARY KEY column %q cannot be NULL", col.Name)
+		return nil, fmt.Errorf("treedb/sql: %s %q cannot be NULL", label, col.Name)
 	}
 	switch col.Type {
 	case collections.RowColInt64:
@@ -1408,12 +1686,12 @@ func rowValueToIDBytes(col collections.RowColumnDef, v collections.RowValue) ([]
 		return []byte(strconv.FormatUint(v.Uint64, 10)), nil
 	case collections.RowColString:
 		if len(v.String) == 0 {
-			return nil, fmt.Errorf("treedb/sql: PRIMARY KEY column %q cannot be empty", col.Name)
+			return nil, fmt.Errorf("treedb/sql: %s %q cannot be empty", label, col.Name)
 		}
 		return []byte(v.String), nil
 	case collections.RowColBytes:
 		if len(v.Bytes) == 0 {
-			return nil, fmt.Errorf("treedb/sql: PRIMARY KEY column %q cannot be empty", col.Name)
+			return nil, fmt.Errorf("treedb/sql: %s %q cannot be empty", label, col.Name)
 		}
 		return append([]byte(nil), v.Bytes...), nil
 	case collections.RowColFloat64:
@@ -1424,6 +1702,6 @@ func rowValueToIDBytes(col collections.RowColumnDef, v collections.RowValue) ([]
 		}
 		return []byte("false"), nil
 	default:
-		return nil, fmt.Errorf("treedb/sql: PRIMARY KEY column %q of type %s cannot be converted to row ID", col.Name, col.Type)
+		return nil, fmt.Errorf("treedb/sql: %s %q of type %s cannot be converted to row ID", label, col.Name, col.Type)
 	}
 }

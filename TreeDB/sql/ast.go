@@ -132,12 +132,22 @@ type ColumnDef struct {
 	PrimaryKey bool
 }
 
+// DDLListDirection records the optional sort direction attached to an item in a
+// parenthesized WITH (...) option list.
+type DDLListDirection uint8
+
+const (
+	DDLListDirNone DDLListDirection = iota
+	DDLListDirAsc
+	DDLListDirDesc
+)
+
 // DDLOption represents one key = value option inside a WITH (...) DDL clause.
 type DDLOption struct {
-	Key    string   // normalized lowercase option key
-	Value  string   // scalar value when !IsList
-	List   []string // list elements when IsList
-	Dirs   []bool   // optional DESC flags aligned with List
+	Key    string             // normalized lowercase option key
+	Value  string             // scalar value when !IsList
+	List   []string           // list elements when IsList
+	Dirs   []DDLListDirection // optional explicit ASC/DESC flags aligned with List
 	IsList bool
 }
 

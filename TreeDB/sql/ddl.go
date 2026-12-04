@@ -22,43 +22,43 @@ type TableInfo struct {
 }
 
 type mappedSQLColumnType struct {
-	rowType      collections.RowColumnType
-	colStoreType collections.ColumnStoreValueType
-	isJSON       bool
-	isVector     bool
+	rowType  collections.RowColumnType
+	colType  collections.ColumnStoreValueType
+	isJSON   bool
+	isVector bool
 }
 
 func mapSQLColumnType(col ColumnDef) (mappedSQLColumnType, error) {
 	switch strings.ToUpper(strings.TrimSpace(col.TypeName)) {
 	case "BIGINT", "INT8", "INT64", "INT", "INTEGER", "INT4", "SMALLINT", "INT2":
 		return mappedSQLColumnType{
-			rowType:      collections.RowColInt64,
-			colStoreType: collections.ColumnStoreValueInt64,
+			rowType: collections.RowColInt64,
+			colType: collections.ColumnStoreValueInt64,
 		}, nil
 	case "UBIGINT", "UINT64", "UINT", "UINT32":
 		return mappedSQLColumnType{
-			rowType:      collections.RowColUint64,
-			colStoreType: collections.ColumnStoreValueUint64,
+			rowType: collections.RowColUint64,
+			colType: collections.ColumnStoreValueUint64,
 		}, nil
 	case "DOUBLE", "DOUBLE PRECISION", "FLOAT8", "FLOAT64", "FLOAT", "REAL", "FLOAT4":
 		return mappedSQLColumnType{
-			rowType:      collections.RowColFloat64,
-			colStoreType: collections.ColumnStoreValueDouble,
+			rowType: collections.RowColFloat64,
+			colType: collections.ColumnStoreValueDouble,
 		}, nil
 	case "BOOL", "BOOLEAN":
 		return mappedSQLColumnType{
-			rowType:      collections.RowColBool,
-			colStoreType: collections.ColumnStoreValueBool,
+			rowType: collections.RowColBool,
+			colType: collections.ColumnStoreValueBool,
 		}, nil
 	case "TEXT", "STRING", "VARCHAR", "CHAR":
 		return mappedSQLColumnType{
-			rowType:      collections.RowColString,
-			colStoreType: collections.ColumnStoreValueString,
+			rowType: collections.RowColString,
+			colType: collections.ColumnStoreValueString,
 		}, nil
 	case "BYTEA", "BYTES", "BLOB", "BINARY", "VARBINARY":
 		return mappedSQLColumnType{
-			rowType:      collections.RowColBytes,
-			colStoreType: collections.ColumnStoreValueBytes,
+			rowType: collections.RowColBytes,
+			colType: collections.ColumnStoreValueBytes,
 		}, nil
 	case "JSON", "JSONB":
 		return mappedSQLColumnType{
@@ -67,9 +67,9 @@ func mapSQLColumnType(col ColumnDef) (mappedSQLColumnType, error) {
 		}, nil
 	case "VECTOR":
 		return mappedSQLColumnType{
-			rowType:      collections.RowColFloat32Vector,
-			colStoreType: collections.ColumnStoreValueFloat32Vector,
-			isVector:     true,
+			rowType:  collections.RowColFloat32Vector,
+			colType:  collections.ColumnStoreValueFloat32Vector,
+			isVector: true,
 		}, nil
 	default:
 		return mappedSQLColumnType{}, fmt.Errorf("treedb/sql: unsupported column type %q for column %q", col.TypeName, col.Name)
@@ -162,7 +162,7 @@ func parseDDLSortKey(opt DDLOption) ([]collections.ColumnSortKey, error) {
 				return nil, fmt.Errorf("treedb/sql: sort_key entry cannot be empty")
 			}
 			dir := collections.ColumnSortAscending
-			if i < len(opt.Dirs) && opt.Dirs[i] {
+			if i < len(opt.Dirs) && opt.Dirs[i] == DDLListDirDesc {
 				dir = collections.ColumnSortDescending
 			}
 			out = append(out, collections.ColumnSortKey{Column: col, Direction: dir})
@@ -199,7 +199,7 @@ func parseDDLColumnNameList(opt DDLOption) ([]string, error) {
 	var items []string
 	if opt.IsList {
 		for i, item := range opt.List {
-			if i < len(opt.Dirs) && opt.Dirs[i] {
+			if i < len(opt.Dirs) && opt.Dirs[i] != DDLListDirNone {
 				return nil, fmt.Errorf("treedb/sql: option %q does not accept sort directions", opt.Key)
 			}
 			col := strings.TrimSpace(item)
@@ -379,6 +379,10 @@ func ExecCreateTable(ctx context.Context, mgr *collections.CollectionManager, st
 	// Validate declared columns & map SQL types fail-closed.
 	mappedCols := make([]mappedSQLColumnType, len(stmt.Columns))
 	colIdxByName := make(map[string]int, len(stmt.Columns))
+	var (
+		hasPrimaryKey bool
+		pkColName     string
+	)
 	for i, col := range stmt.Columns {
 		if _, dup := colIdxByName[col.Name]; dup {
 			return fmt.Errorf("treedb/sql: duplicate column %q in CREATE TABLE %q", col.Name, stmt.Name)
@@ -387,6 +391,16 @@ func ExecCreateTable(ctx context.Context, mgr *collections.CollectionManager, st
 		mc, err := mapSQLColumnType(col)
 		if err != nil {
 			return err
+		}
+		if col.PrimaryKey {
+			if mc.isJSON || mc.isVector {
+				return fmt.Errorf("treedb/sql: PRIMARY KEY is not supported on %s column %q", col.TypeName, col.Name)
+			}
+			if hasPrimaryKey {
+				return fmt.Errorf("treedb/sql: multiple PRIMARY KEY columns (%q and %q) are not supported", pkColName, col.Name)
+			}
+			hasPrimaryKey = true
+			pkColName = col.Name
 		}
 		mappedCols[i] = mc
 	}
@@ -407,26 +421,30 @@ func ExecCreateTable(ctx context.Context, mgr *collections.CollectionManager, st
 		return &collections.RowSchema{Columns: cols}
 	}
 
-	buildColumnStoreCol := func(idx int) (collections.ColumnStoreColumn, error) {
+	usedVectorDim := false
+	buildTypedColumn := func(idx int) (collections.ColumnStoreColumn, error) {
 		col := stmt.Columns[idx]
 		mc := mappedCols[idx]
 		if mc.isJSON {
-			return collections.ColumnStoreColumn{}, fmt.Errorf("treedb/sql: column %q of type %s cannot be stored in typed column store", col.Name, col.TypeName)
+			return collections.ColumnStoreColumn{}, fmt.Errorf("treedb/sql: column %q of type %s cannot be stored in typed column storage", col.Name, col.TypeName)
 		}
 		out := collections.ColumnStoreColumn{
 			Name:      col.Name,
 			Path:      col.Name,
-			ValueType: mc.colStoreType,
+			ValueType: mc.colType,
 			Nullable:  col.Nullable,
 		}
-		if mc.colStoreType == collections.ColumnStoreValueString {
+		if mc.colType == collections.ColumnStoreValueString {
 			out.Dictionary = true
 		}
-		if mc.colStoreType == collections.ColumnStoreValueBytes {
+		if mc.colType == collections.ColumnStoreValueBytes {
 			out.Owner = collections.TypedStorageOwnerColumnPart
 		}
 		if mc.isVector {
 			dim := col.VectorDims
+			if hasVectorDim {
+				usedVectorDim = true
+			}
 			if dim > 0 && hasVectorDim && dim != vectorDim {
 				return collections.ColumnStoreColumn{}, fmt.Errorf("treedb/sql: column %q dimension %d conflicts with WITH vector_dim=%d", col.Name, dim, vectorDim)
 			}
@@ -461,6 +479,9 @@ func ExecCreateTable(ctx context.Context, mgr *collections.CollectionManager, st
 		}
 
 	case collections.EngineColumn:
+		if hasPrimaryKey {
+			return fmt.Errorf("treedb/sql: PRIMARY KEY column %q is not supported on ENGINE = column", pkColName)
+		}
 		if len(stmt.Columns) > 0 {
 			var indices []int
 			if hasColumnFilter {
@@ -479,7 +500,7 @@ func ExecCreateTable(ctx context.Context, mgr *collections.CollectionManager, st
 			}
 			cfg.Columns = make([]collections.ColumnStoreColumn, 0, len(indices))
 			for _, idx := range indices {
-				c, err := buildColumnStoreCol(idx)
+				c, err := buildTypedColumn(idx)
 				if err != nil {
 					return err
 				}
@@ -493,6 +514,8 @@ func ExecCreateTable(ctx context.Context, mgr *collections.CollectionManager, st
 		if len(stmt.Columns) > 0 {
 			if cfg.DocumentFormat == "" || cfg.DocumentFormat == collections.DocumentFormatTemplateV1 {
 				cfg.RowSchema = buildRowSchema()
+			} else if hasPrimaryKey {
+				return fmt.Errorf("treedb/sql: PRIMARY KEY column %q on ENGINE = hybrid requires document_format = 'template-v1' (got %q)", pkColName, cfg.DocumentFormat)
 			}
 			var indices []int
 			if hasColumnFilter {
@@ -512,7 +535,7 @@ func ExecCreateTable(ctx context.Context, mgr *collections.CollectionManager, st
 			}
 			cfg.Columns = make([]collections.ColumnStoreColumn, 0, len(indices))
 			for _, idx := range indices {
-				c, err := buildColumnStoreCol(idx)
+				c, err := buildTypedColumn(idx)
 				if err != nil {
 					return err
 				}
@@ -523,6 +546,9 @@ func ExecCreateTable(ctx context.Context, mgr *collections.CollectionManager, st
 		}
 
 	case collections.EngineVector:
+		if hasPrimaryKey {
+			return fmt.Errorf("treedb/sql: PRIMARY KEY column %q is not supported on ENGINE = vector", pkColName)
+		}
 		if len(stmt.Columns) > 0 {
 			var indices []int
 			if hasColumnFilter {
@@ -542,7 +568,7 @@ func ExecCreateTable(ctx context.Context, mgr *collections.CollectionManager, st
 			}
 			cfg.Columns = make([]collections.ColumnStoreColumn, 0, len(indices))
 			for _, idx := range indices {
-				c, err := buildColumnStoreCol(idx)
+				c, err := buildTypedColumn(idx)
 				if err != nil {
 					return err
 				}
@@ -552,6 +578,9 @@ func ExecCreateTable(ctx context.Context, mgr *collections.CollectionManager, st
 			return fmt.Errorf("treedb/sql: WITH columns requires table column definitions")
 		}
 		if hasVectorMetric || hasVectorField {
+			if hasVectorDim {
+				usedVectorDim = true
+			}
 			fieldName := vectorField
 			dim := vectorDim
 			if fieldName == "" {
@@ -569,13 +598,21 @@ func ExecCreateTable(ctx context.Context, mgr *collections.CollectionManager, st
 				}
 				fieldName = stmt.Columns[vecIdx].Name
 				if stmt.Columns[vecIdx].VectorDims > 0 {
+					if dim > 0 && dim != stmt.Columns[vecIdx].VectorDims {
+						return fmt.Errorf("treedb/sql: vector_dim=%d conflicts with column %q dimension %d", dim, fieldName, stmt.Columns[vecIdx].VectorDims)
+					}
 					dim = stmt.Columns[vecIdx].VectorDims
 				}
-			} else if idx, ok := colIdxByName[fieldName]; ok && stmt.Columns[idx].VectorDims > 0 {
-				if dim > 0 && dim != stmt.Columns[idx].VectorDims {
-					return fmt.Errorf("treedb/sql: vector_dim=%d conflicts with column %q dimension %d", dim, fieldName, stmt.Columns[idx].VectorDims)
+			} else if idx, ok := colIdxByName[fieldName]; ok {
+				if !mappedCols[idx].isVector {
+					return fmt.Errorf("treedb/sql: vector_field %q references non-VECTOR column of type %s", fieldName, stmt.Columns[idx].TypeName)
 				}
-				dim = stmt.Columns[idx].VectorDims
+				if stmt.Columns[idx].VectorDims > 0 {
+					if dim > 0 && dim != stmt.Columns[idx].VectorDims {
+						return fmt.Errorf("treedb/sql: vector_dim=%d conflicts with column %q dimension %d", dim, fieldName, stmt.Columns[idx].VectorDims)
+					}
+					dim = stmt.Columns[idx].VectorDims
+				}
 			}
 			if dim <= 0 {
 				return fmt.Errorf("treedb/sql: ENGINE = vector index on %q requires positive dimension (VECTOR(N) or WITH vector_dim = N)", fieldName)
@@ -592,6 +629,9 @@ func ExecCreateTable(ctx context.Context, mgr *collections.CollectionManager, st
 					Metric:     metric,
 				},
 			}
+		}
+		if hasVectorDim && !usedVectorDim {
+			return fmt.Errorf("treedb/sql: CREATE TABLE option \"vector_dim\" on ENGINE = vector requires a VECTOR column or WITH (vector_field = ...)")
 		}
 	}
 
@@ -616,7 +656,7 @@ func ExecCreateTable(ctx context.Context, mgr *collections.CollectionManager, st
 		Options:       opts,
 		VectorIndexes: initialVectorIndexes,
 	}
-	_, existed, err := mgr.CreateCollectionWithStatus(meta)
+	createdMeta, existed, err := mgr.CreateCollectionWithStatus(meta)
 	if err != nil {
 		return err
 	}
@@ -627,9 +667,15 @@ func ExecCreateTable(ctx context.Context, mgr *collections.CollectionManager, st
 		return fmt.Errorf("treedb/sql: table %q already exists", stmt.Name)
 	}
 
-	// Fail closed if a column-store / hybrid table was created on a DB without
+	// Fail closed if a typed-column or hybrid table was created on a DB without
 	// Command WAL v1 + durable mode, rolling back the newly created catalog entry.
-	if opts.ColumnStore != nil || opts.ColumnSidecars != nil {
+	needsTypedColumnWAL := opts.ColumnSidecars != nil
+	if !needsTypedColumnWAL && createdMeta != nil {
+		if layout, layoutErr := collections.ResolveTypedStorageLayout(*createdMeta); layoutErr == nil && layout.Enabled {
+			needsTypedColumnWAL = true
+		}
+	}
+	if needsTypedColumnWAL {
 		col, preErr := mgr.OpenCollection(stmt.Name)
 		if preErr == nil {
 			preErr = col.PreflightCommandWALMutation(collections.ColumnPublishOperationInsert)
@@ -683,13 +729,6 @@ func ExecCreateIndex(ctx context.Context, mgr *collections.CollectionManager, st
 
 	switch stmt.Kind {
 	case IndexKindBTree:
-		if stmt.IfNotExists {
-			for _, existing := range meta.Indexes {
-				if existing.Name == stmt.Name {
-					return nil
-				}
-			}
-		}
 		var (
 			valueType  collections.IndexValueType
 			hasValType bool
@@ -786,6 +825,13 @@ func ExecCreateIndex(ctx context.Context, mgr *collections.CollectionManager, st
 		if valueType == collections.IndexValueBSONOrderedV2 || len(components) > 1 || components[0].Direction == collections.IndexDirectionDescending {
 			def.Components = components
 		}
+		if stmt.IfNotExists {
+			for _, existing := range meta.Indexes {
+				if existing.Name == stmt.Name {
+					return nil
+				}
+			}
+		}
 		if _, err := col.CreateIndex(def); err != nil {
 			return err
 		}
@@ -794,13 +840,6 @@ func ExecCreateIndex(ctx context.Context, mgr *collections.CollectionManager, st
 	case IndexKindText:
 		if stmt.Unique {
 			return fmt.Errorf("%w: TEXT index cannot be UNIQUE", ErrSyntax)
-		}
-		if stmt.IfNotExists {
-			for _, existing := range meta.TextIndexes {
-				if existing.Name == stmt.Name {
-					return nil
-				}
-			}
 		}
 		fields := make([]collections.TextIndexField, len(stmt.Columns))
 		for i, c := range stmt.Columns {
@@ -847,6 +886,13 @@ func ExecCreateIndex(ctx context.Context, mgr *collections.CollectionManager, st
 				return fmt.Errorf("treedb/sql: unsupported CREATE TEXT INDEX option %q", opt.Key)
 			}
 		}
+		if stmt.IfNotExists {
+			for _, existing := range meta.TextIndexes {
+				if existing.Name == stmt.Name {
+					return nil
+				}
+			}
+		}
 		if _, _, err := col.CreateTextIndex(def); err != nil {
 			return err
 		}
@@ -862,29 +908,27 @@ func ExecCreateIndex(ctx context.Context, mgr *collections.CollectionManager, st
 		if stmt.Columns[0].Desc {
 			return fmt.Errorf("%w: VECTOR index column %q cannot specify DESC", ErrSyntax, stmt.Columns[0].Column)
 		}
-		if stmt.IfNotExists {
-			for _, existing := range meta.VectorIndexes {
-				if existing.Name == stmt.Name {
-					return nil
-				}
-			}
-		}
 		def := collections.VectorIndexDefinition{
 			Name:   stmt.Name,
 			Field:  stmt.Columns[0].Column,
 			Metric: collections.VectorMetricCosine,
 		}
+		hasDim := false
 		for _, opt := range stmt.Options {
 			if opt.IsList {
 				return fmt.Errorf("treedb/sql: CREATE VECTOR INDEX option %q does not accept a list", opt.Key)
 			}
 			switch opt.Key {
 			case "dimensions", "dim", "vector_dim":
+				if hasDim {
+					return fmt.Errorf("treedb/sql: duplicate dimension option %q in CREATE VECTOR INDEX", opt.Key)
+				}
 				n, err := parseDDLPositiveInt(opt.Key, opt.Value)
 				if err != nil {
 					return err
 				}
 				def.Dimensions = n
+				hasDim = true
 			case "metric":
 				m, err := parseDDLVectorMetric(opt.Value)
 				if err != nil {
@@ -921,16 +965,33 @@ func ExecCreateIndex(ctx context.Context, mgr *collections.CollectionManager, st
 				return fmt.Errorf("treedb/sql: unsupported CREATE VECTOR INDEX option %q", opt.Key)
 			}
 		}
-		if def.Dimensions <= 0 && meta.Options.ColumnStore != nil {
-			for _, c := range meta.Options.ColumnStore.Columns {
-				if (c.Name == def.Field || c.Path == def.Field) && c.VectorDims > 0 {
-					def.Dimensions = c.VectorDims
-					break
+		if def.Dimensions <= 0 {
+			if layout, layoutErr := collections.ResolveTypedStorageLayout(meta); layoutErr == nil {
+				for _, f := range layout.Fields {
+					if (f.Name == def.Field || f.Path == def.Field) && f.VectorDims > 0 {
+						def.Dimensions = f.VectorDims
+						break
+					}
+				}
+			}
+			if def.Dimensions <= 0 && meta.Options.ColumnSidecars != nil {
+				for _, c := range meta.Options.ColumnSidecars.Columns {
+					if (c.Name == def.Field || c.Path == def.Field) && c.VectorDims > 0 {
+						def.Dimensions = c.VectorDims
+						break
+					}
 				}
 			}
 		}
 		if def.Dimensions <= 0 {
 			return fmt.Errorf("treedb/sql: CREATE VECTOR INDEX %q requires WITH (dimensions = N)", stmt.Name)
+		}
+		if stmt.IfNotExists {
+			for _, existing := range meta.VectorIndexes {
+				if existing.Name == stmt.Name {
+					return nil
+				}
+			}
 		}
 		if _, err := col.CreateVectorIndex(def); err != nil {
 			return err
@@ -1001,8 +1062,8 @@ func fallbackStorageLayoutSummary(meta collections.CollectionMeta) collections.S
 	if meta.Options.PrimaryLayout == collections.PrimaryLayoutColumnShredded {
 		summary.PrimaryLayout = collections.PrimaryLayoutColumnShredded
 	}
-	if cfg := meta.Options.ColumnStore; cfg != nil && cfg.Enabled {
-		if cfg.RetainedPayload == collections.ColumnRetainedPayloadFull {
+	if layout, err := collections.ResolveTypedStorageLayout(meta); err == nil && layout.Enabled {
+		if layout.RetainedPayload == collections.ColumnRetainedPayloadFull {
 			summary.PrimaryLayout = collections.PrimaryLayoutRow
 			summary.HasColumnSidecars = true
 		} else {

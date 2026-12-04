@@ -1766,15 +1766,16 @@ func (p *parser) parseWithOptions() ([]DDLOption, error) {
 				if err != nil {
 					return nil, err
 				}
-				desc := false
+				dir := DDLListDirNone
 				if p.cur.Kind == TokAsc {
+					dir = DDLListDirAsc
 					p.advance()
 				} else if p.cur.Kind == TokDesc {
-					desc = true
+					dir = DDLListDirDesc
 					p.advance()
 				}
 				opt.List = append(opt.List, val)
-				opt.Dirs = append(opt.Dirs, desc)
+				opt.Dirs = append(opt.Dirs, dir)
 				if p.cur.Kind == TokComma {
 					p.advance()
 					continue

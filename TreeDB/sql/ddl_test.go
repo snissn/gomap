@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	stdsql "database/sql"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -732,5 +733,395 @@ func TestSQLDDLTypeAliasesDefaultEnginesAndDSN(t *testing.T) {
 	var itemName string
 	if err := dsnDB.QueryRow(`SELECT name FROM items WHERE id = 7`).Scan(&itemName); err != nil || itemName != "widget" {
 		t.Fatalf("DSN SELECT got %q err=%v, want widget", itemName, err)
+	}
+}
+
+func TestSQLDDLRowSchemaDeclaredIDAndPrimaryKeyUniqueness(t *testing.T) {
+	mgr, cleanup := openNonWALBackendTestManager(t, t.TempDir())
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	// 1. Declared _id PRIMARY KEY column in RowSchema.
+	if _, err := db.Exec(`CREATE TABLE a (_id TEXT PRIMARY KEY, n INT) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE a: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO a (_id, n) VALUES ('k1', 1)`); err != nil {
+		t.Fatalf("INSERT into a with declared _id PK: %v", err)
+	}
+	var gotID string
+	var gotN int64
+	if err := db.QueryRow(`SELECT _id, n FROM a WHERE _id = 'k1'`).Scan(&gotID, &gotN); err != nil {
+		t.Fatalf("SELECT from a: %v", err)
+	}
+	if gotID != "k1" || gotN != 1 {
+		t.Fatalf("SELECT from a got (%q, %d), want (k1, 1)", gotID, gotN)
+	}
+	colA, err := mgr.OpenCollection("a")
+	if err != nil {
+		t.Fatalf("OpenCollection(a): %v", err)
+	}
+	rowA, found, err := colA.GetRow([]byte("k1"), nil)
+	if err != nil || !found {
+		t.Fatalf("GetRow(a, k1): found=%t err=%v", found, err)
+	}
+	if len(rowA) != 2 || rowA[0].IsNull || rowA[0].String != "k1" || rowA[1].Int64 != 1 {
+		t.Fatalf("GetRow(a, k1) got %+v, want [k1, 1]", rowA)
+	}
+	if _, err := db.Exec(`INSERT INTO a (n) VALUES (2)`); err == nil {
+		t.Fatalf("expected error when omitting NOT NULL _id PK column")
+	}
+
+	// 2. Declared nullable _id column in RowSchema.
+	if _, err := db.Exec(`CREATE TABLE a_null (_id TEXT, n INT) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE a_null: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO a_null (_id, n) VALUES ('k2', 7)`); err != nil {
+		t.Fatalf("INSERT into a_null with non-null _id: %v", err)
+	}
+	colANull, err := mgr.OpenCollection("a_null")
+	if err != nil {
+		t.Fatalf("OpenCollection(a_null): %v", err)
+	}
+	rowANull, found, err := colANull.GetRow([]byte("k2"), nil)
+	if err != nil || !found {
+		t.Fatalf("GetRow(a_null, k2): found=%t err=%v", found, err)
+	}
+	if len(rowANull) != 2 || rowANull[0].IsNull || rowANull[0].String != "k2" || rowANull[1].Int64 != 7 {
+		t.Fatalf("GetRow(a_null, k2) got %+v, want [k2, 7]", rowANull)
+	}
+	if _, err := db.Exec(`INSERT INTO a_null (_id, n) VALUES (NULL, 8)`); err == nil {
+		t.Fatalf("expected fail-closed error when inserting NULL _id without another PK")
+	}
+
+	// 3. Explicit _id cannot bypass PRIMARY KEY uniqueness on a separate PK column.
+	if _, err := db.Exec(`CREATE TABLE b (id INT PRIMARY KEY, n INT) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE b: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO b (_id, id, n) VALUES ('a', 1, 1), ('b', 1, 2)`); err == nil {
+		t.Fatalf("expected fail-closed error when explicit _id conflicts with PRIMARY KEY")
+	}
+	if _, err := db.Exec(`INSERT INTO b (_id, id, n) VALUES ('1', 1, 10)`); err != nil {
+		t.Fatalf("INSERT into b with matching explicit _id: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO b (_id, id, n) VALUES ('1', 1, 20)`); err == nil {
+		t.Fatalf("expected duplicate PK error on matching explicit _id")
+	}
+	if _, err := db.Exec(`INSERT INTO b (id, n) VALUES (1, 30)`); err == nil {
+		t.Fatalf("expected duplicate PK error on implicit _id")
+	}
+	var count int64
+	if err := db.QueryRow(`SELECT COUNT(*) FROM b`).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("SELECT COUNT(*) FROM b got %d err=%v, want 1", count, err)
+	}
+}
+
+func TestSQLDDLRowSchemaTypedUpdateAndNilVectorParam(t *testing.T) {
+	mgr, cleanup := openNonWALBackendTestManager(t, t.TempDir())
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	if _, err := db.Exec(`CREATE TABLE u (
+		id BIGINT PRIMARY KEY,
+		uid UINT64 NOT NULL,
+		name TEXT NOT NULL,
+		payload BYTEA,
+		meta JSON,
+		emb VECTOR(4),
+		emb_req VECTOR(4) NOT NULL
+	) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE u: %v", err)
+	}
+
+	var nilVec []float32
+	initVec := []float32{1, 0, 0, 0}
+	if _, err := db.Exec(
+		`INSERT INTO u (id, uid, name, payload, meta, emb, emb_req) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		int64(1), int64(10), "Alice", []byte{0xaa, 0xbb}, `{"tier":"silver"}`, nilVec, initVec,
+	); err != nil {
+		t.Fatalf("INSERT with nil []float32 on nullable VECTOR column: %v", err)
+	}
+	// Typed []float32(nil) on NOT NULL VECTOR column must fail closed.
+	if _, err := db.Exec(
+		`INSERT INTO u (id, uid, name, emb_req) VALUES (?, ?, ?, ?)`,
+		int64(2), int64(20), "Bob", nilVec,
+	); err == nil {
+		t.Fatalf("expected NOT NULL error for []float32(nil) on NOT NULL VECTOR column")
+	}
+
+	col, err := mgr.OpenCollection("u")
+	if err != nil {
+		t.Fatalf("OpenCollection(u): %v", err)
+	}
+	row, found, err := col.GetRow([]byte("1"), nil)
+	if err != nil || !found {
+		t.Fatalf("GetRow(1): found=%t err=%v", found, err)
+	}
+	if !row[5].IsNull {
+		t.Fatalf("expected nullable emb column to be NULL after []float32(nil) insert, got %+v", row[5])
+	}
+
+	// UPDATE BYTEA via raw []byte param.
+	newBytes := []byte{0x01, 0x02, 0x03, 0xff}
+	if _, err := db.Exec(`UPDATE u SET payload = ? WHERE _id = '1'`, newBytes); err != nil {
+		t.Fatalf("UPDATE BYTEA raw bytes: %v", err)
+	}
+	row, _, err = col.GetRow([]byte("1"), nil)
+	if err != nil {
+		t.Fatalf("GetRow after BYTEA raw update: %v", err)
+	}
+	if row[3].IsNull || !bytes.Equal(row[3].Bytes, newBytes) {
+		t.Fatalf("BYTEA raw update got %+v, want %x", row[3], newBytes)
+	}
+
+	// UPDATE BYTEA via valid base64 string.
+	if _, err := db.Exec(`UPDATE u SET payload = 'AQID' WHERE _id = '1'`); err != nil {
+		t.Fatalf("UPDATE BYTEA base64 string: %v", err)
+	}
+	row, _, err = col.GetRow([]byte("1"), nil)
+	if err != nil {
+		t.Fatalf("GetRow after BYTEA base64 update: %v", err)
+	}
+	if row[3].IsNull || !bytes.Equal(row[3].Bytes, []byte{1, 2, 3}) {
+		t.Fatalf("BYTEA base64 update got %+v, want 010203", row[3])
+	}
+
+	// UPDATE BYTEA via invalid base64 string must fail closed.
+	if _, err := db.Exec(`UPDATE u SET payload = '!!!not-base64!!!' WHERE _id = '1'`); err == nil {
+		t.Fatalf("expected error on UPDATE BYTEA with invalid base64 string")
+	}
+
+	// UPDATE JSON with valid JSON object must store structured TD1D value (not escaped string).
+	if _, err := db.Exec(`UPDATE u SET meta = '{"tier":"platinum","n":42}' WHERE _id = '1'`); err != nil {
+		t.Fatalf("UPDATE JSON valid object: %v", err)
+	}
+	var gotTier string
+	if err := db.QueryRow(`SELECT meta->>'tier' FROM u WHERE id = 1`).Scan(&gotTier); err != nil || gotTier != "platinum" {
+		t.Fatalf("SELECT meta->>tier after JSON UPDATE got %q err=%v, want platinum", gotTier, err)
+	}
+
+	// UPDATE JSON with invalid JSON must fail closed.
+	if _, err := db.Exec(`UPDATE u SET meta = '{bad json' WHERE _id = '1'`); err == nil {
+		t.Fatalf("expected error on UPDATE JSON with invalid JSON")
+	}
+
+	// UPDATE VECTOR with []float32 param, then with []float32(nil) on nullable vs NOT NULL.
+	updVec := []float32{0.25, 0.5, 0.75, 1.0}
+	if _, err := db.Exec(`UPDATE u SET emb = ? WHERE _id = '1'`, updVec); err != nil {
+		t.Fatalf("UPDATE VECTOR with []float32: %v", err)
+	}
+	row, _, err = col.GetRow([]byte("1"), nil)
+	if err != nil {
+		t.Fatalf("GetRow after VECTOR update: %v", err)
+	}
+	if row[5].IsNull || len(row[5].Float32Vector) != 4 || row[5].Float32Vector[0] != 0.25 || row[5].Float32Vector[3] != 1.0 {
+		t.Fatalf("VECTOR update got %+v, want %v", row[5], updVec)
+	}
+	if _, err := db.Exec(`UPDATE u SET emb = ? WHERE _id = '1'`, nilVec); err != nil {
+		t.Fatalf("UPDATE nullable VECTOR with []float32(nil): %v", err)
+	}
+	row, _, err = col.GetRow([]byte("1"), nil)
+	if err != nil {
+		t.Fatalf("GetRow after VECTOR nil update: %v", err)
+	}
+	if !row[5].IsNull {
+		t.Fatalf("expected emb to be NULL after []float32(nil) UPDATE, got %+v", row[5])
+	}
+	if _, err := db.Exec(`UPDATE u SET emb_req = ? WHERE _id = '1'`, nilVec); err == nil {
+		t.Fatalf("expected NOT NULL error on UPDATE NOT NULL VECTOR with []float32(nil)")
+	}
+
+	// UPDATE UINT64 via query-wide WHERE id = 1 (chunked path) succeeds, negative fails closed.
+	if _, err := db.Exec(`UPDATE u SET uid = 999 WHERE id = 1`); err != nil {
+		t.Fatalf("UPDATE UINT64 positive: %v", err)
+	}
+	row, _, err = col.GetRow([]byte("1"), nil)
+	if err != nil {
+		t.Fatalf("GetRow after UINT64 update: %v", err)
+	}
+	if row[1].IsNull || row[1].Uint64 != 999 {
+		t.Fatalf("UINT64 update got %+v, want 999", row[1])
+	}
+	if _, err := db.Exec(`UPDATE u SET uid = -1 WHERE _id = '1'`); err == nil {
+		t.Fatalf("expected error on UPDATE UINT64 with negative value")
+	}
+
+	// UPDATE NOT NULL violation, unknown column, and PRIMARY KEY mutation fail closed.
+	if _, err := db.Exec(`UPDATE u SET name = NULL WHERE _id = '1'`); err == nil {
+		t.Fatalf("expected NOT NULL error on UPDATE name = NULL")
+	}
+	if _, err := db.Exec(`UPDATE u SET unknown_col = 1 WHERE _id = '1'`); err == nil {
+		t.Fatalf("expected unknown column error on UPDATE unknown_col")
+	}
+	if _, err := db.Exec(`UPDATE u SET id = 999 WHERE _id = '1'`); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+		t.Fatalf("expected ErrUnsupportedSQL on PRIMARY KEY UPDATE, got %v", err)
+	}
+}
+
+func TestSQLDDLCreateVectorIndexAutoInferDimensions(t *testing.T) {
+	// End-to-end CREATE VECTOR INDEX without WITH (dimensions = ...) on both
+	// ENGINE = hybrid (projected column sidecars) and ENGINE = vector tables.
+	mgr, cleanup := openNonWALBackendTestManager(t, t.TempDir())
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	createTypedVectorMeta := func(rawJSON string) {
+		t.Helper()
+		var meta collections.CollectionMeta
+		if err := json.Unmarshal([]byte(rawJSON), &meta); err != nil {
+			t.Fatalf("unmarshal meta: %v", err)
+		}
+		if _, err := mgr.CreateCollection(&meta); err != nil {
+			t.Fatalf("CreateCollection(%s): %v", meta.Name, err)
+		}
+	}
+
+	createTypedVectorMeta(`{
+		"name": "hyb_vec",
+		"options": {
+			"engine": "hybrid",
+			"document_format": "template-v1",
+			"primary_layout": "row",
+			"column_sidecars": {
+				"columns": [
+					{"name": "label", "path": "label", "value_type": "string", "dictionary": true},
+					{"name": "emb", "path": "emb", "value_type": "float32_vector", "vector_dims": 4}
+				]
+			}
+		}
+	}`)
+	if _, err := db.Exec(`CREATE VECTOR INDEX idx_hyb_emb ON hyb_vec (emb)`); err != nil {
+		t.Fatalf("CREATE VECTOR INDEX without dimensions on ENGINE = hybrid: %v", err)
+	}
+	colHyb, err := mgr.OpenCollection("hyb_vec")
+	if err != nil {
+		t.Fatalf("OpenCollection(hyb_vec): %v", err)
+	}
+	if got := colHyb.Meta().VectorIndexes; len(got) != 1 || got[0].Dimensions != 4 {
+		t.Fatalf("hyb_vec VectorIndexes=%+v, want 1 index with Dimensions=4", got)
+	}
+
+	createTypedVectorMeta(`{
+		"name": "vec_only",
+		"options": {
+			"engine": "vector",
+			"document_format": "json",
+			"primary_layout": "row",
+			"column_sidecars": {
+				"columns": [
+					{"name": "label", "path": "label", "value_type": "string", "dictionary": true},
+					{"name": "emb", "path": "emb", "value_type": "float32_vector", "vector_dims": 4}
+				]
+			}
+		}
+	}`)
+	if _, err := db.Exec(`CREATE VECTOR INDEX idx_vec_emb ON vec_only (emb)`); err != nil {
+		t.Fatalf("CREATE VECTOR INDEX without dimensions on ENGINE = vector: %v", err)
+	}
+	colVec, err := mgr.OpenCollection("vec_only")
+	if err != nil {
+		t.Fatalf("OpenCollection(vec_only): %v", err)
+	}
+	if got := colVec.Meta().VectorIndexes; len(got) != 1 || got[0].Dimensions != 4 {
+		t.Fatalf("vec_only VectorIndexes=%+v, want 1 index with Dimensions=4", got)
+	}
+
+	// Also verify SQL-created ENGINE = hybrid and ENGINE = vector tables expose
+	// VectorDims=4 through ResolveTypedStorageLayout for dimension auto-inference.
+	mgrWAL, cleanupWAL := openCommandWALTestManager(t, t.TempDir())
+	defer cleanupWAL()
+	dbWAL := tdbsql.OpenDB(mgrWAL)
+	defer func() { _ = dbWAL.Close() }()
+
+	if _, err := dbWAL.Exec(`CREATE TABLE hyb_sql (id BIGINT PRIMARY KEY, label TEXT NOT NULL, emb VECTOR(4) NOT NULL) ENGINE = hybrid`); err != nil {
+		t.Fatalf("CREATE TABLE hyb_sql: %v", err)
+	}
+	if _, err := dbWAL.Exec(`CREATE TABLE vec_sql (label TEXT NOT NULL, emb VECTOR(4) NOT NULL) ENGINE = vector`); err != nil {
+		t.Fatalf("CREATE TABLE vec_sql: %v", err)
+	}
+	for _, tbl := range []string{"hyb_sql", "vec_sql"} {
+		c, err := mgrWAL.OpenCollection(tbl)
+		if err != nil {
+			t.Fatalf("OpenCollection(%s): %v", tbl, err)
+		}
+		layout, err := collections.ResolveTypedStorageLayout(c.Meta())
+		if err != nil {
+			t.Fatalf("ResolveTypedStorageLayout(%s): %v", tbl, err)
+		}
+		foundDims := 0
+		for _, f := range layout.Fields {
+			if f.Name == "emb" {
+				foundDims = f.VectorDims
+			}
+		}
+		if foundDims != 4 {
+			t.Fatalf("%s ResolveTypedStorageLayout emb VectorDims=%d, want 4", tbl, foundDims)
+		}
+	}
+}
+
+func TestSQLDDLReviewValidationGapsFailClosed(t *testing.T) {
+	mgr, cleanup := openCommandWALTestManager(t, t.TempDir())
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	// PRIMARY KEY rejected on engines/formats without RowSchema and on JSON/VECTOR columns.
+	badCreateCases := []struct {
+		name string
+		sql  string
+	}{
+		{"pk_on_column", `CREATE TABLE bad_pk_col (id BIGINT PRIMARY KEY, dept TEXT) ENGINE = column`},
+		{"pk_on_vector", `CREATE TABLE bad_pk_vec (id BIGINT PRIMARY KEY, emb VECTOR(4)) ENGINE = vector`},
+		{"pk_on_hybrid_json", `CREATE TABLE bad_pk_hyb (id BIGINT PRIMARY KEY, dept TEXT) ENGINE = hybrid WITH (document_format = 'json')`},
+		{"pk_on_json_col", `CREATE TABLE bad_pk_json (meta JSON PRIMARY KEY, n INT) ENGINE = row`},
+		{"pk_on_vector_col", `CREATE TABLE bad_pk_vec_col (emb VECTOR(4) PRIMARY KEY, n INT) ENGINE = row`},
+		{"vector_dim_unused_no_cols", `CREATE TABLE bad_vdim1 ENGINE = vector WITH (vector_dim = 4)`},
+		{"vector_dim_unused_no_vec_col", `CREATE TABLE bad_vdim2 (label TEXT) ENGINE = vector WITH (vector_dim = 4)`},
+		{"vector_field_non_vector_col", `CREATE TABLE bad_vfield (label TEXT, emb VECTOR(4)) ENGINE = vector WITH (vector_field = 'label', vector_dim = 4)`},
+		{"columns_with_asc_direction", `CREATE TABLE bad_cols_asc (dept TEXT, salary BIGINT) ENGINE = column WITH (columns = (dept ASC))`},
+	}
+	for _, tc := range badCreateCases {
+		if _, err := db.Exec(tc.sql); err == nil {
+			t.Errorf("%s: expected error for %q", tc.name, tc.sql)
+		}
+	}
+
+	// CREATE INDEX IF NOT EXISTS must still validate options and directions BEFORE early-return.
+	mgrIdx, cleanupIdx := openNonWALBackendTestManager(t, t.TempDir())
+	defer cleanupIdx()
+	dbIdx := tdbsql.OpenDB(mgrIdx)
+	defer func() { _ = dbIdx.Close() }()
+
+	if _, err := dbIdx.Exec(`CREATE TABLE idx_t ENGINE = document WITH (document_format = 'json')`); err != nil {
+		t.Fatalf("CREATE TABLE idx_t: %v", err)
+	}
+	if _, err := dbIdx.Exec(`CREATE INDEX idx_b ON idx_t (sku)`); err != nil {
+		t.Fatalf("CREATE INDEX idx_b: %v", err)
+	}
+	if _, err := dbIdx.Exec(`CREATE TEXT INDEX idx_txt ON idx_t (body)`); err != nil {
+		t.Fatalf("CREATE TEXT INDEX idx_txt: %v", err)
+	}
+	if _, err := dbIdx.Exec(`CREATE VECTOR INDEX idx_vec ON idx_t (emb) WITH (dimensions = 4)`); err != nil {
+		t.Fatalf("CREATE VECTOR INDEX idx_vec: %v", err)
+	}
+
+	badIndexCases := []struct {
+		name string
+		sql  string
+	}{
+		{"btree_if_not_exists_bad_opt", `CREATE INDEX IF NOT EXISTS idx_b ON idx_t (sku) WITH (bad_opt = 1)`},
+		{"text_if_not_exists_desc", `CREATE TEXT INDEX IF NOT EXISTS idx_txt ON idx_t (body DESC)`},
+		{"text_if_not_exists_bad_opt", `CREATE TEXT INDEX IF NOT EXISTS idx_txt ON idx_t (body) WITH (bad_opt = 1)`},
+		{"vector_if_not_exists_bad_opt", `CREATE VECTOR INDEX IF NOT EXISTS idx_vec ON idx_t (emb) WITH (dimensions = 4, bad_opt = 1)`},
+		{"vector_dup_dim_alias", `CREATE VECTOR INDEX idx_vec2 ON idx_t (emb) WITH (dimensions = 4, dim = 4)`},
+		{"vector_dup_dim_alias_2", `CREATE VECTOR INDEX idx_vec3 ON idx_t (emb) WITH (dim = 4, vector_dim = 8)`},
+	}
+	for _, tc := range badIndexCases {
+		if _, err := dbIdx.Exec(tc.sql); err == nil {
+			t.Errorf("%s: expected error for %q", tc.name, tc.sql)
+		}
 	}
 }
