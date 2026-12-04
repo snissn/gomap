@@ -54,9 +54,251 @@ func (cp *CompiledPlan) execColumnarScan(ctx context.Context, stats *ExecutionSt
 	}
 
 	if cp.hasGroupBy {
+		// Metadata-direct fast path for unfiltered global aggregates
+		// (COUNT/SUM/SUM(col +/-/* const)/AVG/MIN/MAX -> GranulesDecoded == 0).
+		if rows, ok, err := cp.tryExecColumnarMetadataAggs(ctx, maxScan, stats); ok || err != nil {
+			return rows, err
+		}
 		return cp.execColumnarGroupBy(ctx, workers, maxMem, maxScan, stats)
 	}
 	return cp.execColumnarRows(ctx, workers, maxMem, maxScan, stats)
+}
+
+func (cp *CompiledPlan) tryExecColumnarMetadataAggs(ctx context.Context, maxScan int64, stats *ExecutionStats) ([]Row, bool, error) {
+	if len(cp.groupKeys) != 0 || cp.filterExpr != nil || len(cp.preProject) != 0 || len(cp.groupAggs) == 0 || maxScan > 0 {
+		return nil, false, nil
+	}
+	specs := make([]collections.ColumnMetadataAggSpec, len(cp.groupAggs))
+	for i, a := range cp.groupAggs {
+		switch a.op {
+		case AggCountStar:
+			specs[i] = collections.ColumnMetadataAggSpec{Op: collections.ColumnMetadataAggCountStar}
+		case AggCount:
+			if a.fastKind != aggFastField || a.fastSlot < 0 || a.fastSlot >= len(cp.columnarFields) {
+				return nil, false, nil
+			}
+			specs[i] = collections.ColumnMetadataAggSpec{Op: collections.ColumnMetadataAggCount, Column: cp.columnarFields[a.fastSlot]}
+		case AggSum:
+			if a.fastSlot < 0 || a.fastSlot >= len(cp.columnarFields) {
+				return nil, false, nil
+			}
+			colName := cp.columnarFields[a.fastSlot]
+			switch a.fastKind {
+			case aggFastField:
+				specs[i] = collections.ColumnMetadataAggSpec{Op: collections.ColumnMetadataAggSum, Column: colName}
+			case aggFastFieldAddInt:
+				specs[i] = collections.ColumnMetadataAggSpec{Op: collections.ColumnMetadataAggSumAddConst, Column: colName, Const: a.fastConst}
+			case aggFastFieldSubInt:
+				specs[i] = collections.ColumnMetadataAggSpec{Op: collections.ColumnMetadataAggSumSubConst, Column: colName, Const: a.fastConst}
+			case aggFastFieldMulInt:
+				specs[i] = collections.ColumnMetadataAggSpec{Op: collections.ColumnMetadataAggSumMulConst, Column: colName, Const: a.fastConst}
+			default:
+				return nil, false, nil
+			}
+		case AggAvg:
+			if a.fastKind != aggFastField || a.fastSlot < 0 || a.fastSlot >= len(cp.columnarFields) {
+				return nil, false, nil
+			}
+			specs[i] = collections.ColumnMetadataAggSpec{Op: collections.ColumnMetadataAggAvg, Column: cp.columnarFields[a.fastSlot]}
+		case AggMin:
+			if a.fastKind != aggFastField || a.fastSlot < 0 || a.fastSlot >= len(cp.columnarFields) {
+				return nil, false, nil
+			}
+			specs[i] = collections.ColumnMetadataAggSpec{Op: collections.ColumnMetadataAggMin, Column: cp.columnarFields[a.fastSlot]}
+		case AggMax:
+			if a.fastKind != aggFastField || a.fastSlot < 0 || a.fastSlot >= len(cp.columnarFields) {
+				return nil, false, nil
+			}
+			specs[i] = collections.ColumnMetadataAggSpec{Op: collections.ColumnMetadataAggMax, Column: cp.columnarFields[a.fastSlot]}
+		default:
+			return nil, false, nil
+		}
+	}
+
+	res, err := cp.col.QueryColumnMetadataAggregates(ctx, specs)
+	if err != nil {
+		if errors.Is(err, collections.ErrColumnQueryPlanUnsupported) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	stats.RowsExamined = res.RowsExamined
+	stats.PrimaryDocsRead = 0
+	stats.FullDocsMaterialized = 0
+	stats.GroupsCreated = 1
+	tup := make([]Value, len(res.Values))
+	for i, v := range res.Values {
+		if !v.HasValue {
+			tup[i] = NullValue()
+		} else if v.IsFloat {
+			tup[i] = Float64Value(v.Float64)
+		} else {
+			tup[i] = Int64Value(v.Int64)
+		}
+	}
+	rows, err := cp.finalizeGroupedTuples(ctx, [][]Value{tup}, stats)
+	return rows, true, err
+}
+
+func (cp *CompiledPlan) extractColumnarZonePredicates() []collections.ColumnZonePredicate {
+	if cp.plan.Filter == nil {
+		return nil
+	}
+	colByPath := make(map[string]string, len(cp.projectedFields))
+	for i, p := range cp.projectedFields {
+		if i < len(cp.columnarFields) {
+			colByPath[p] = cp.columnarFields[i]
+		}
+	}
+	var out []collections.ColumnZonePredicate
+	var walk func(e *Expr)
+	walk = func(e *Expr) {
+		if e == nil {
+			return
+		}
+		if e.Kind == ExprBinary && e.BinOp == OpAnd {
+			walk(e.Left)
+			walk(e.Right)
+			return
+		}
+		if e.Kind == ExprLike && e.Child != nil && e.Child.Kind == ExprFieldRef {
+			if col, ok := colByPath[e.Child.Path]; ok {
+				out = append(out, collections.ColumnZonePredicate{
+					Column:          col,
+					Op:              collections.ColumnZoneOpLike,
+					IsString:        true,
+					StrVal:          e.Pattern,
+					CaseInsensitive: e.CaseInsensitive,
+					Negated:         e.Negated,
+				})
+			}
+			return
+		}
+		if e.Kind == ExprInList && e.Child != nil && e.Child.Kind == ExprFieldRef && len(e.List) > 0 {
+			col, ok := colByPath[e.Child.Path]
+			if !ok {
+				return
+			}
+			if e.List[0].Kind == KindInt64 {
+				set := make([]int64, 0, len(e.List))
+				allInt := true
+				for _, v := range e.List {
+					if v.Kind != KindInt64 {
+						allInt = false
+						break
+					}
+					set = append(set, v.I64)
+				}
+				if allInt {
+					out = append(out, collections.ColumnZonePredicate{
+						Column:  col,
+						Op:      collections.ColumnZoneOpIn,
+						IntSet:  set,
+						Negated: e.Negated,
+					})
+				}
+			} else if e.List[0].Kind == KindString {
+				set := make([]string, 0, len(e.List))
+				allStr := true
+				for _, v := range e.List {
+					if v.Kind != KindString {
+						allStr = false
+						break
+					}
+					set = append(set, v.AsString())
+				}
+				if allStr {
+					out = append(out, collections.ColumnZonePredicate{
+						Column:   col,
+						Op:       collections.ColumnZoneOpIn,
+						IsString: true,
+						StrSet:   set,
+						Negated:  e.Negated,
+					})
+				}
+			}
+			return
+		}
+		if e.Kind == ExprBinary && e.Left != nil && e.Right != nil {
+			var fieldPath string
+			var lit Value
+			var op BinaryOp
+			if e.Left.Kind == ExprFieldRef && (e.Right.Kind == ExprLiteral || e.Right.Kind == ExprParamRef) {
+				fieldPath = e.Left.Path
+				lit = resolveZoneLit(e.Right, cp.opts.Params)
+				op = e.BinOp
+			} else if e.Right.Kind == ExprFieldRef && (e.Left.Kind == ExprLiteral || e.Left.Kind == ExprParamRef) {
+				fieldPath = e.Right.Path
+				lit = resolveZoneLit(e.Left, cp.opts.Params)
+				op = flipZoneBinOp(e.BinOp)
+			} else {
+				return
+			}
+			col, ok := colByPath[fieldPath]
+			if !ok {
+				return
+			}
+			var zop collections.ColumnZoneOp
+			switch op {
+			case OpEq:
+				zop = collections.ColumnZoneOpEq
+			case OpNeq:
+				zop = collections.ColumnZoneOpNeq
+			case OpLt:
+				zop = collections.ColumnZoneOpLt
+			case OpLte:
+				zop = collections.ColumnZoneOpLte
+			case OpGt:
+				zop = collections.ColumnZoneOpGt
+			case OpGte:
+				zop = collections.ColumnZoneOpGte
+			default:
+				return
+			}
+			switch lit.Kind {
+			case KindInt64:
+				out = append(out, collections.ColumnZonePredicate{
+					Column: col,
+					Op:     zop,
+					IntVal: lit.I64,
+				})
+			case KindString:
+				out = append(out, collections.ColumnZonePredicate{
+					Column:   col,
+					Op:       zop,
+					IsString: true,
+					StrVal:   lit.AsString(),
+				})
+			}
+		}
+	}
+	walk(cp.plan.Filter)
+	return out
+}
+
+func resolveZoneLit(e *Expr, params []Value) Value {
+	if e.Kind == ExprLiteral {
+		return e.Lit
+	}
+	if e.Kind == ExprParamRef && e.ParamIndex >= 0 && e.ParamIndex < len(params) {
+		return params[e.ParamIndex]
+	}
+	return NullValue()
+}
+
+func flipZoneBinOp(op BinaryOp) BinaryOp {
+	switch op {
+	case OpLt:
+		return OpGt
+	case OpLte:
+		return OpGte
+	case OpGt:
+		return OpLt
+	case OpGte:
+		return OpLte
+	default:
+		return op
+	}
 }
 
 func fillTupleFromColumnBatch(dst []Value, cols []collections.ProjectedColumnSlice, rowIdx int) {
@@ -149,9 +391,11 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 		return tbl, scratch, nil
 	}
 
+	zonePreds := cp.extractColumnarZonePredicates()
 	emptyMeta := RowMeta{}
 	_, err := cp.col.ScanProjectedColumnsParallel(ctx, cp.columnarFields, collections.ColumnarBatchScanOptions{
-		Workers: workers,
+		Workers:        workers,
+		ZonePredicates: zonePreds,
 	}, func(workerID int, batch *collections.ProjectedColumnBatch) error {
 		tbl, scratch, err := getWorkerState(workerID)
 		if err != nil {
@@ -301,17 +545,48 @@ func (cp *CompiledPlan) execColumnarRows(
 		}
 		return e
 	}
-	emptyMeta := RowMeta{}
+	zonePreds := cp.extractColumnarZonePredicates()
+	var topKBound *collections.ColumnTopKBound
+	topKOrderSlot := -1
+	useBoundedTopK := !cp.plan.Distinct && len(cp.orderBy) > 0 && cp.plan.Limit > 0 && cp.havingExpr == nil
+	var topKCap int
+	if useBoundedTopK {
+		off64 := int64(cp.plan.Offset)
+		lim64 := int64(cp.plan.Limit)
+		if lim64 > math.MaxInt64-off64 || off64+lim64 > int64(math.MaxInt) || off64+lim64 > 100000 {
+			useBoundedTopK = false
+		} else {
+			topKCap = int(off64 + lim64)
+			if slot := directFieldSlot(cp.orderBy[0].expr); slot >= 0 && slot < len(cp.columnarFields) {
+				topKOrderSlot = slot
+				topKBound = &collections.ColumnTopKBound{
+					Column: cp.columnarFields[slot],
+					Desc:   cp.orderBy[0].desc,
+				}
+			}
+		}
+	}
 
+	emptyMeta := RowMeta{}
 	_, err := cp.col.ScanProjectedColumnsParallel(ctx, cp.columnarFields, collections.ColumnarBatchScanOptions{
-		Workers:       workers,
-		IncludeDocIDs: true,
+		Workers:        workers,
+		IncludeDocIDs:  true,
+		ZonePredicates: zonePreds,
+		TopKBound:      topKBound,
 	}, func(workerID int, batch *collections.ProjectedColumnBatch) error {
 		scratch := AcquireExecutorScratch(maxMem)
 		defer scratch.Release()
 		scratch.EnsureTuple(cp.totalRowSlots)
 
 		var local []stagedRow
+		var localHeap *columnarTopKHeap
+		if useBoundedTopK {
+			localHeap = &columnarTopKHeap{
+				limit:     topKCap,
+				orderBy:   cp.orderBy,
+				semantics: cp.opts.NullSemantics,
+			}
+		}
 		var localScanned int64
 		flushLocal := func() error {
 			if maxScan <= 0 {
@@ -368,6 +643,42 @@ func (cp *CompiledPlan) execColumnarRows(
 				}
 				scratch.Tuple[pp.slotIdx] = v
 			}
+			if localHeap != nil {
+				// Fast pre-check against shared/local numeric Top-K bound before cloning tuple.
+				if topKOrderSlot >= 0 && len(localHeap.entries) >= topKCap {
+					cand := scratch.Tuple[topKOrderSlot]
+					if cand.Kind == KindInt64 && topKBound != nil {
+						if bVal, active := topKBound.Current(); active {
+							if (topKBound.Desc && cand.I64 < bVal) || (!topKBound.Desc && cand.I64 > bVal) {
+								scratch.RowArena.Reset()
+								continue
+							}
+						}
+					}
+				}
+				keys := make([]Value, len(cp.orderBy))
+				for oi, ob := range cp.orderBy {
+					kv, err := ob.expr.Eval(scratch.Tuple, emptyMeta, &scratch.RowArena, cp.opts.NullSemantics)
+					if err != nil {
+						return recordFatal(err)
+					}
+					keys[oi] = CloneValueOwned(kv)
+				}
+				tup := make([]Value, cp.totalRowSlots)
+				for ti := range tup {
+					tup[ti] = CloneValueOwned(scratch.Tuple[ti])
+				}
+				var idCopy []byte
+				if r < len(batch.DocIDs) && len(batch.DocIDs[r]) > 0 {
+					idCopy = append([]byte(nil), batch.DocIDs[r]...)
+				}
+				localHeap.push(columnarTopKEntry{id: idCopy, keys: keys, tuple: tup})
+				if topKBound != nil && len(localHeap.entries) >= topKCap && len(localHeap.entries[0].keys) > 0 && localHeap.entries[0].keys[0].Kind == KindInt64 {
+					topKBound.Update(localHeap.entries[0].keys[0].I64)
+				}
+				scratch.RowArena.Reset()
+				continue
+			}
 			tup := make([]Value, cp.totalRowSlots)
 			rowBytes := int64(cp.totalRowSlots) * valueElemSize
 			for ti := range tup {
@@ -389,6 +700,11 @@ func (cp *CompiledPlan) execColumnarRows(
 					return recordFatal(err)
 				}
 				return errUnnestEarlyStop
+			}
+		}
+		if localHeap != nil {
+			for _, e := range localHeap.entries {
+				local = append(local, stagedRow{id: e.id, tuple: e.tuple})
 			}
 		}
 		return recordFatal(flushLocal())
@@ -418,4 +734,68 @@ func (cp *CompiledPlan) execColumnarRows(
 		staged = append(staged, lr...)
 	}
 	return cp.finishStagedPipeline(ctx, staged, stats)
+}
+
+type columnarTopKEntry struct {
+	id    []byte
+	keys  []Value
+	tuple []Value
+}
+
+type columnarTopKHeap struct {
+	limit     int
+	orderBy   []compiledOrderBy
+	semantics NullSemantics
+	entries   []columnarTopKEntry
+}
+
+func (h *columnarTopKHeap) cmp(a, b columnarTopKEntry) int {
+	return compareQueryTopK(a.keys, a.id, b.keys, b.id, h.orderBy, h.semantics)
+}
+
+func (h *columnarTopKHeap) push(e columnarTopKEntry) {
+	if h.limit <= 0 {
+		return
+	}
+	if len(h.entries) < h.limit {
+		h.entries = append(h.entries, e)
+		h.siftUp(len(h.entries) - 1)
+		return
+	}
+	if h.cmp(e, h.entries[0]) >= 0 {
+		return
+	}
+	h.entries[0] = e
+	h.siftDown(0)
+}
+
+func (h *columnarTopKHeap) siftUp(idx int) {
+	for idx > 0 {
+		parent := (idx - 1) / 2
+		if h.cmp(h.entries[parent], h.entries[idx]) >= 0 {
+			break
+		}
+		h.entries[parent], h.entries[idx] = h.entries[idx], h.entries[parent]
+		idx = parent
+	}
+}
+
+func (h *columnarTopKHeap) siftDown(idx int) {
+	n := len(h.entries)
+	for {
+		left := 2*idx + 1
+		if left >= n {
+			break
+		}
+		best := left
+		right := left + 1
+		if right < n && h.cmp(h.entries[right], h.entries[left]) > 0 {
+			best = right
+		}
+		if h.cmp(h.entries[idx], h.entries[best]) >= 0 {
+			break
+		}
+		h.entries[idx], h.entries[best] = h.entries[best], h.entries[idx]
+		idx = best
+	}
 }
