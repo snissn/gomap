@@ -53,8 +53,9 @@ const (
 	RouteParallelProjectedScan RouteKind = "parallel_projected_scan"
 )
 
-// ExplainPlan exposes the planner's selected physical route and index/predicate pushdowns.
+// ExplainPlan exposes the collection engine, selected physical route, and index/predicate pushdowns.
 type ExplainPlan struct {
+	Engine           collections.CollectionEngine
 	Route            RouteKind
 	SelectedIndexes  []string
 	PushedPredicates []string

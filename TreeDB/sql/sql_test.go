@@ -96,8 +96,8 @@ func TestSQLFailClosedUnsupported(t *testing.T) {
 		{"window_over", "SELECT ROW_NUMBER() OVER (ORDER BY x) FROM a"},
 		{"right_join", "SELECT a.x FROM a RIGHT JOIN b ON a.id = b._id"},
 		{"full_join", "SELECT a.x FROM a FULL OUTER JOIN b ON a.id = b._id"},
-		{"ddl_create", "CREATE TABLE users (id INT)"},
-		{"ddl_drop", "DROP TABLE users"},
+		{"ddl_create_view", "CREATE VIEW v AS SELECT * FROM users"},
+		{"ddl_drop_view", "DROP VIEW v"},
 		{"ddl_alter", "ALTER TABLE users ADD COLUMN age INT"},
 		{"ddl_truncate", "TRUNCATE TABLE users"},
 		{"multi_statement", "SELECT a FROM t; SELECT b FROM t"},
@@ -324,9 +324,12 @@ func TestSQLFormatsParity(t *testing.T) {
 					`EXPLAIN SELECT dept, COUNT(*) FROM emps GROUP BY dept`,
 					`EXPLAIN SELECT dept, MAX(salary) FROM emps GROUP BY dept`,
 				} {
-					var route, idxs, preds, notes string
-					if err := db.QueryRow(q).Scan(&route, &idxs, &preds, &notes); err != nil {
+					var engine, route, idxs, preds, notes string
+					if err := db.QueryRow(q).Scan(&engine, &route, &idxs, &preds, &notes); err != nil {
 						t.Fatalf("EXPLAIN %q: %v", q, err)
+					}
+					if engine != string(collections.EngineHybrid) {
+						t.Fatalf("expected engine %q for %q, got %q", collections.EngineHybrid, q, engine)
 					}
 					if route != string(query.RouteColumnSidecar) {
 						t.Fatalf("expected route %q for %q, got %q (notes=%q)", query.RouteColumnSidecar, q, route, notes)
@@ -506,8 +509,8 @@ func TestSQLHybridAI(t *testing.T) {
 	}
 
 	// 5a. BM25F MATCH + BM25_SCORE() + EXPLAIN.
-	var route, idxs, preds, notes string
-	if err := db.QueryRow(`EXPLAIN SELECT _id, BM25_SCORE() AS score FROM products WHERE MATCH(desc, ?) LIMIT 3`, "embedded database").Scan(&route, &idxs, &preds, &notes); err != nil {
+	var engine, route, idxs, preds, notes string
+	if err := db.QueryRow(`EXPLAIN SELECT _id, BM25_SCORE() AS score FROM products WHERE MATCH(desc, ?) LIMIT 3`, "embedded database").Scan(&engine, &route, &idxs, &preds, &notes); err != nil {
 		t.Fatalf("EXPLAIN text: %v", err)
 	}
 	if route != string(query.RouteTextBM25F) {
@@ -537,7 +540,7 @@ func TestSQLHybridAI(t *testing.T) {
 
 	// 5b. 3-route filtered VECTOR_DISTANCE with []float32 parameter directly!
 	qVec := []float32{1.0, 0.0, 0.0, 0.0}
-	if err := db.QueryRow(`EXPLAIN SELECT _id, VECTOR_DISTANCE(embedding, ?, 'cosine') AS dist FROM products WHERE category = ? ORDER BY dist ASC LIMIT 2`, qVec, "books").Scan(&route, &idxs, &preds, &notes); err != nil {
+	if err := db.QueryRow(`EXPLAIN SELECT _id, VECTOR_DISTANCE(embedding, ?, 'cosine') AS dist FROM products WHERE category = ? ORDER BY dist ASC LIMIT 2`, qVec, "books").Scan(&engine, &route, &idxs, &preds, &notes); err != nil {
 		t.Fatalf("EXPLAIN vector: %v", err)
 	}
 	if route != string(query.RouteVectorFilteredANN) {
@@ -571,7 +574,7 @@ func TestSQLHybridAI(t *testing.T) {
 	}
 
 	// 5c. Hybrid RRF combining MATCH + ORDER BY VECTOR_DISTANCE.
-	if err := db.QueryRow(`EXPLAIN SELECT _id FROM products WHERE MATCH(desc, ?) ORDER BY VECTOR_DISTANCE(embedding, ?) LIMIT 3`, "embedded database", qVec).Scan(&route, &idxs, &preds, &notes); err != nil {
+	if err := db.QueryRow(`EXPLAIN SELECT _id FROM products WHERE MATCH(desc, ?) ORDER BY VECTOR_DISTANCE(embedding, ?) LIMIT 3`, "embedded database", qVec).Scan(&engine, &route, &idxs, &preds, &notes); err != nil {
 		t.Fatalf("EXPLAIN hybrid: %v", err)
 	}
 	if route != string(query.RouteHybridRRF) {

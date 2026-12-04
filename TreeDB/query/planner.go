@@ -141,6 +141,7 @@ func (cp *CompiledPlan) Explain() ExplainPlan {
 		return ExplainPlan{}
 	}
 	return ExplainPlan{
+		Engine:           cp.explain.Engine,
 		Route:            cp.explain.Route,
 		SelectedIndexes:  append([]string(nil), cp.explain.SelectedIndexes...),
 		PushedPredicates: append([]string(nil), cp.explain.PushedPredicates...),
@@ -584,6 +585,7 @@ func Compile(col *collections.Collection, resolver CollectionResolver, plan Quer
 
 func (cp *CompiledPlan) selectRoute() error {
 	meta := cp.col.Meta()
+	cp.explain.Engine = collections.InferCollectionEngine(meta)
 	plan := cp.plan
 
 	// 1. Hybrid RRF (explicit HybridSearch or combined TextSearch + VectorSearch).

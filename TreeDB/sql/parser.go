@@ -243,7 +243,7 @@ func (p *parser) expectIdent() (string, error) {
 
 func isSoftIdentKeyword(k TokenKind) bool {
 	switch k {
-	case TokDesc, TokAsc, TokFirst, TokLast, TokValues, TokSet, TokOffset:
+	case TokDesc, TokAsc, TokFirst, TokLast, TokValues, TokSet, TokOffset, TokShow:
 		return true
 	default:
 		return false
@@ -263,7 +263,13 @@ func (p *parser) parseStatement() (Stmt, error) {
 	switch p.cur.Kind {
 	case TokWith:
 		return nil, fmt.Errorf("%w: CTEs (WITH) are not supported", ErrUnsupportedSQL)
-	case TokCreate, TokDrop, TokAlter, TokTruncate:
+	case TokCreate:
+		stmt, err = p.parseCreate()
+	case TokDrop:
+		stmt, err = p.parseDrop()
+	case TokShow:
+		stmt, err = p.parseShow()
+	case TokAlter, TokTruncate:
 		return nil, fmt.Errorf("%w: DDL statements (%s) are not supported", ErrUnsupportedSQL, strings.ToUpper(p.cur.Raw))
 	case TokBegin, TokCommit, TokRollback:
 		return nil, fmt.Errorf("%w: SQL transaction control (%s) is not supported", ErrUnsupportedSQL, strings.ToUpper(p.cur.Raw))
@@ -1328,4 +1334,509 @@ func (p *parser) parseCase() (Expr, error) {
 		return nil, err
 	}
 	return ce, nil
+}
+
+func (p *parser) isIdentWord(upper string) bool {
+	return p.cur.Kind == TokIdent && eqFoldASCII(p.cur.Raw, upper)
+}
+
+func (p *parser) parseCreate() (Stmt, error) {
+	if _, err := p.expect(TokCreate); err != nil {
+		return nil, err
+	}
+	if p.isIdentWord("TABLE") {
+		return p.parseCreateTable()
+	}
+	if p.isIdentWord("INDEX") {
+		return p.parseCreateIndex(IndexKindBTree, false)
+	}
+	if p.isIdentWord("UNIQUE") {
+		p.advance()
+		if p.isIdentWord("INDEX") {
+			return p.parseCreateIndex(IndexKindBTree, true)
+		}
+		if p.isIdentWord("TEXT") || p.isIdentWord("VECTOR") {
+			return nil, fmt.Errorf("%w: UNIQUE cannot be combined with %s INDEX", ErrSyntax, strings.ToUpper(p.cur.Raw))
+		}
+		return nil, fmt.Errorf("%w: expected INDEX after CREATE UNIQUE, got %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
+	}
+	if p.isIdentWord("TEXT") {
+		p.advance()
+		if !p.isIdentWord("INDEX") {
+			return nil, fmt.Errorf("%w: expected INDEX after CREATE TEXT, got %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
+		}
+		return p.parseCreateIndex(IndexKindText, false)
+	}
+	if p.isIdentWord("VECTOR") {
+		p.advance()
+		if !p.isIdentWord("INDEX") {
+			return nil, fmt.Errorf("%w: expected INDEX after CREATE VECTOR, got %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
+		}
+		return p.parseCreateIndex(IndexKindVector, false)
+	}
+	if p.cur.Kind == TokEOF {
+		return nil, fmt.Errorf("%w: unexpected EOF after CREATE", ErrSyntax)
+	}
+	return nil, fmt.Errorf("%w: DDL statement CREATE %s is not supported", ErrUnsupportedSQL, strings.ToUpper(p.cur.Raw))
+}
+
+func (p *parser) parseDrop() (Stmt, error) {
+	if _, err := p.expect(TokDrop); err != nil {
+		return nil, err
+	}
+	if !p.isIdentWord("TABLE") {
+		if p.cur.Kind == TokEOF {
+			return nil, fmt.Errorf("%w: unexpected EOF after DROP", ErrSyntax)
+		}
+		return nil, fmt.Errorf("%w: DDL statement DROP %s is not supported", ErrUnsupportedSQL, strings.ToUpper(p.cur.Raw))
+	}
+	p.advance() // consume TABLE
+	stmt := &DropTableStmt{}
+	if p.isIdentWord("IF") {
+		p.advance()
+		if !p.isIdentWord("EXISTS") {
+			return nil, fmt.Errorf("%w: expected EXISTS after IF, got %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
+		}
+		p.advance()
+		stmt.IfExists = true
+	}
+	name, err := p.expectIdent()
+	if err != nil {
+		return nil, err
+	}
+	stmt.Name = name
+	return stmt, nil
+}
+
+func (p *parser) parseShow() (Stmt, error) {
+	if _, err := p.expect(TokShow); err != nil {
+		return nil, err
+	}
+	if p.isIdentWord("TABLES") {
+		p.advance()
+		return &ShowTablesStmt{}, nil
+	}
+	if p.cur.Kind == TokEOF {
+		return nil, fmt.Errorf("%w: unexpected EOF after SHOW", ErrSyntax)
+	}
+	return nil, fmt.Errorf("%w: SHOW %s is not supported", ErrUnsupportedSQL, strings.ToUpper(p.cur.Raw))
+}
+
+func (p *parser) parseIfNotExists() (bool, error) {
+	if !p.isIdentWord("IF") {
+		return false, nil
+	}
+	p.advance()
+	if _, err := p.expect(TokNot); err != nil {
+		return false, err
+	}
+	if !p.isIdentWord("EXISTS") {
+		return false, fmt.Errorf("%w: expected EXISTS after IF NOT, got %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
+	}
+	p.advance()
+	return true, nil
+}
+
+func (p *parser) parseCreateTable() (*CreateTableStmt, error) {
+	p.advance() // consume TABLE
+	stmt := &CreateTableStmt{}
+	ine, err := p.parseIfNotExists()
+	if err != nil {
+		return nil, err
+	}
+	stmt.IfNotExists = ine
+
+	name, err := p.expectIdent()
+	if err != nil {
+		return nil, err
+	}
+	stmt.Name = name
+
+	if p.cur.Kind == TokLParen {
+		p.advance()
+		if p.cur.Kind == TokRParen {
+			return nil, fmt.Errorf("%w: CREATE TABLE column list cannot be empty", ErrSyntax)
+		}
+		for {
+			col, err := p.parseColumnDef()
+			if err != nil {
+				return nil, err
+			}
+			stmt.Columns = append(stmt.Columns, col)
+			if p.cur.Kind == TokComma {
+				p.advance()
+				continue
+			}
+			break
+		}
+		if _, err := p.expect(TokRParen); err != nil {
+			return nil, err
+		}
+	}
+
+	hasWith := false
+	for {
+		if p.isIdentWord("ENGINE") {
+			if stmt.HasEngine {
+				return nil, fmt.Errorf("%w: duplicate ENGINE clause in CREATE TABLE", ErrSyntax)
+			}
+			p.advance()
+			if p.cur.Kind == TokEq {
+				p.advance()
+			}
+			var eng string
+			switch p.cur.Kind {
+			case TokString:
+				eng = unescapeSQLQuote(p.cur.Raw, '\'')
+				p.advance()
+			case TokIdent, TokQuotedIdent:
+				var err error
+				eng, err = p.expectIdent()
+				if err != nil {
+					return nil, err
+				}
+			default:
+				return nil, fmt.Errorf("%w: expected engine name after ENGINE, got %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
+			}
+			stmt.Engine = eng
+			stmt.HasEngine = true
+			continue
+		}
+		if p.cur.Kind == TokWith {
+			if hasWith {
+				return nil, fmt.Errorf("%w: duplicate WITH clause in CREATE TABLE", ErrSyntax)
+			}
+			opts, err := p.parseWithOptions()
+			if err != nil {
+				return nil, err
+			}
+			stmt.Options = opts
+			hasWith = true
+			continue
+		}
+		break
+	}
+
+	return stmt, nil
+}
+
+func (p *parser) parseColumnDef() (ColumnDef, error) {
+	name, err := p.expectIdent()
+	if err != nil {
+		return ColumnDef{}, err
+	}
+	typeName, vecDims, err := p.parseSQLColumnType()
+	if err != nil {
+		return ColumnDef{}, err
+	}
+	col := ColumnDef{
+		Name:       name,
+		TypeName:   typeName,
+		VectorDims: vecDims,
+		Nullable:   true,
+	}
+	explicitNull := false
+	explicitNotNull := false
+	for {
+		if p.cur.Kind == TokNot {
+			p.advance()
+			if _, err := p.expect(TokNull); err != nil {
+				return ColumnDef{}, err
+			}
+			if explicitNull {
+				return ColumnDef{}, fmt.Errorf("%w: column %q cannot specify both NULL and NOT NULL", ErrSyntax, name)
+			}
+			explicitNotNull = true
+			col.Nullable = false
+			continue
+		}
+		if p.cur.Kind == TokNull {
+			p.advance()
+			if explicitNotNull || col.PrimaryKey {
+				return ColumnDef{}, fmt.Errorf("%w: column %q cannot be NULL when NOT NULL or PRIMARY KEY is specified", ErrSyntax, name)
+			}
+			explicitNull = true
+			col.Nullable = true
+			continue
+		}
+		if p.isIdentWord("PRIMARY") {
+			p.advance()
+			if !p.isIdentWord("KEY") {
+				return ColumnDef{}, fmt.Errorf("%w: expected KEY after PRIMARY, got %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
+			}
+			p.advance()
+			if explicitNull {
+				return ColumnDef{}, fmt.Errorf("%w: PRIMARY KEY column %q cannot be NULL", ErrSyntax, name)
+			}
+			col.PrimaryKey = true
+			col.Nullable = false
+			continue
+		}
+		break
+	}
+	return col, nil
+}
+
+func (p *parser) parseSQLColumnType() (string, int, error) {
+	rawType, err := p.expectIdent()
+	if err != nil {
+		return "", 0, err
+	}
+	upper := strings.ToUpper(rawType)
+	if upper == "DOUBLE" && p.isIdentWord("PRECISION") {
+		p.advance()
+		upper = "DOUBLE PRECISION"
+	} else if upper == "CHARACTER" && p.isIdentWord("VARYING") {
+		p.advance()
+		upper = "VARCHAR"
+	}
+
+	// Handle VECTOR(N) or VARCHAR(N) / CHAR(N)
+	if p.cur.Kind == TokLParen {
+		p.advance()
+		if p.cur.Kind != TokInt {
+			return "", 0, fmt.Errorf("%w: expected positive integer type parameter for %s, got %q at offset %d", ErrSyntax, upper, p.cur.Raw, p.cur.Pos)
+		}
+		n, err := strconv.Atoi(p.cur.Raw)
+		if err != nil || n <= 0 {
+			return "", 0, fmt.Errorf("%w: type parameter for %s must be a positive integer, got %q", ErrSyntax, upper, p.cur.Raw)
+		}
+		p.advance()
+		if _, err := p.expect(TokRParen); err != nil {
+			return "", 0, err
+		}
+		if upper == "VECTOR" {
+			return "VECTOR", n, nil
+		}
+		if upper == "VARCHAR" || upper == "CHAR" {
+			return upper, 0, nil
+		}
+		return "", 0, fmt.Errorf("%w: type %s does not accept length/dimension parameter", ErrSyntax, upper)
+	}
+
+	// Handle FLOAT32[N] / FLOAT32[] / FLOAT4[N] / FLOAT4[]
+	if p.cur.Kind == TokLBracket {
+		p.advance()
+		dim := 0
+		if p.cur.Kind != TokRBracket {
+			if p.cur.Kind != TokInt {
+				return "", 0, fmt.Errorf("%w: expected positive integer array dimension for %s, got %q at offset %d", ErrSyntax, upper, p.cur.Raw, p.cur.Pos)
+			}
+			n, err := strconv.Atoi(p.cur.Raw)
+			if err != nil || n <= 0 {
+				return "", 0, fmt.Errorf("%w: array dimension for %s must be a positive integer, got %q", ErrSyntax, upper, p.cur.Raw)
+			}
+			dim = n
+			p.advance()
+		}
+		if _, err := p.expect(TokRBracket); err != nil {
+			return "", 0, err
+		}
+		if upper == "FLOAT32" || upper == "FLOAT4" {
+			return "VECTOR", dim, nil
+		}
+		return "", 0, fmt.Errorf("%w: array type %s[] is not supported", ErrSyntax, upper)
+	}
+
+	return upper, 0, nil
+}
+
+func (p *parser) parseCreateIndex(kind IndexKind, unique bool) (*CreateIndexStmt, error) {
+	p.advance() // consume INDEX
+	stmt := &CreateIndexStmt{
+		Kind:   kind,
+		Unique: unique,
+	}
+	ine, err := p.parseIfNotExists()
+	if err != nil {
+		return nil, err
+	}
+	stmt.IfNotExists = ine
+
+	idxName, err := p.expectIdent()
+	if err != nil {
+		return nil, err
+	}
+	stmt.Name = idxName
+
+	if _, err := p.expect(TokOn); err != nil {
+		return nil, err
+	}
+	tblName, err := p.expectIdent()
+	if err != nil {
+		return nil, err
+	}
+	stmt.Table = tblName
+
+	if _, err := p.expect(TokLParen); err != nil {
+		return nil, err
+	}
+	if p.cur.Kind == TokRParen {
+		return nil, fmt.Errorf("%w: CREATE INDEX requires at least one column", ErrSyntax)
+	}
+	for {
+		colPath, err := p.parseDottedIdentPath()
+		if err != nil {
+			return nil, err
+		}
+		spec := IndexColumnSpec{Column: colPath}
+		if p.cur.Kind == TokAsc {
+			p.advance()
+		} else if p.cur.Kind == TokDesc {
+			spec.Desc = true
+			p.advance()
+		}
+		stmt.Columns = append(stmt.Columns, spec)
+		if p.cur.Kind == TokComma {
+			p.advance()
+			continue
+		}
+		break
+	}
+	if _, err := p.expect(TokRParen); err != nil {
+		return nil, err
+	}
+
+	if p.cur.Kind == TokWith {
+		opts, err := p.parseWithOptions()
+		if err != nil {
+			return nil, err
+		}
+		stmt.Options = opts
+	}
+	return stmt, nil
+}
+
+func (p *parser) parseDottedIdentPath() (string, error) {
+	first, err := p.expectIdent()
+	if err != nil {
+		return "", err
+	}
+	if p.cur.Kind != TokDot {
+		return first, nil
+	}
+	var sb strings.Builder
+	sb.WriteString(first)
+	for p.cur.Kind == TokDot {
+		p.advance()
+		part, err := p.expectIdent()
+		if err != nil {
+			return "", err
+		}
+		sb.WriteByte('.')
+		sb.WriteString(part)
+	}
+	return sb.String(), nil
+}
+
+func (p *parser) parseWithOptions() ([]DDLOption, error) {
+	if _, err := p.expect(TokWith); err != nil {
+		return nil, err
+	}
+	if _, err := p.expect(TokLParen); err != nil {
+		return nil, err
+	}
+	if p.cur.Kind == TokRParen {
+		return nil, fmt.Errorf("%w: WITH option list cannot be empty", ErrSyntax)
+	}
+	var opts []DDLOption
+	seen := make(map[string]struct{}, 4)
+	for {
+		key, err := p.expectIdent()
+		if err != nil {
+			return nil, err
+		}
+		normKey := strings.ToLower(strings.TrimSpace(key))
+		if _, dup := seen[normKey]; dup {
+			return nil, fmt.Errorf("%w: duplicate WITH option %q", ErrSyntax, normKey)
+		}
+		seen[normKey] = struct{}{}
+		if _, err := p.expect(TokEq); err != nil {
+			return nil, err
+		}
+		opt := DDLOption{Key: normKey}
+		if p.cur.Kind == TokLParen {
+			p.advance()
+			if p.cur.Kind == TokRParen {
+				return nil, fmt.Errorf("%w: WITH option %q list cannot be empty", ErrSyntax, normKey)
+			}
+			opt.IsList = true
+			for {
+				val, err := p.parseDDLOptionScalar()
+				if err != nil {
+					return nil, err
+				}
+				dir := DDLListDirNone
+				if p.cur.Kind == TokAsc {
+					dir = DDLListDirAsc
+					p.advance()
+				} else if p.cur.Kind == TokDesc {
+					dir = DDLListDirDesc
+					p.advance()
+				}
+				opt.List = append(opt.List, val)
+				opt.Dirs = append(opt.Dirs, dir)
+				if p.cur.Kind == TokComma {
+					p.advance()
+					continue
+				}
+				break
+			}
+			if _, err := p.expect(TokRParen); err != nil {
+				return nil, err
+			}
+		} else {
+			val, err := p.parseDDLOptionScalar()
+			if err != nil {
+				return nil, err
+			}
+			opt.Value = val
+		}
+		opts = append(opts, opt)
+		if p.cur.Kind == TokComma {
+			p.advance()
+			continue
+		}
+		break
+	}
+	if _, err := p.expect(TokRParen); err != nil {
+		return nil, err
+	}
+	return opts, nil
+}
+
+func (p *parser) parseDDLOptionScalar() (string, error) {
+	switch p.cur.Kind {
+	case TokString:
+		val := unescapeSQLQuote(p.cur.Raw, '\'')
+		p.advance()
+		return val, nil
+	case TokInt, TokFloat:
+		val := p.cur.Raw
+		p.advance()
+		return val, nil
+	case TokMinus:
+		p.advance()
+		if p.cur.Kind != TokInt && p.cur.Kind != TokFloat {
+			return "", fmt.Errorf("%w: expected number after '-', got %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
+		}
+		val := "-" + p.cur.Raw
+		p.advance()
+		return val, nil
+	case TokTrue:
+		p.advance()
+		return "true", nil
+	case TokFalse:
+		p.advance()
+		return "false", nil
+	case TokIdent, TokQuotedIdent:
+		return p.expectIdent()
+	default:
+		if isSoftIdentKeyword(p.cur.Kind) || p.cur.Kind == TokFull {
+			val := p.cur.Raw
+			p.advance()
+			return val, nil
+		}
+		return "", fmt.Errorf("%w: expected option value, got %q at offset %d", ErrSyntax, p.cur.Raw, p.cur.Pos)
+	}
 }

@@ -106,7 +106,12 @@ db, err := sql.Open("treedb", "file:///path/to/dir?format=template-v1")
     accepting `[]float32` parameters directly via `driver.NamedValueChecker`,
     combined with scalar `WHERE` predicates and `ORDER BY ... ASC LIMIT K`.
   - Hybrid RRF fusion: combining `MATCH(...)` and `VECTOR_DISTANCE(...)` in the same query.
-- **Query plan inspection**: `EXPLAIN SELECT ...` returns `route`,
+- **Table & index DDL**:
+  - `CREATE TABLE [IF NOT EXISTS] name [(col type [NOT NULL | NULL] [PRIMARY KEY], ...)] [ENGINE = document|row|column|hybrid|vector] [WITH (...)]`
+  - `DROP TABLE [IF EXISTS] name`
+  - `CREATE [UNIQUE | TEXT | VECTOR] INDEX [IF NOT EXISTS] idx ON tbl (col [ASC|DESC], ...) [WITH (...)]`
+  - `SHOW TABLES` (returns sorted `name`, `engine`, `primary_layout`, `document_format`, `has_column_sidecars`, `index_count`)
+- **Query plan inspection**: `EXPLAIN SELECT ...` returns `engine`, `route`,
   `selected_indexes`, `pushed_predicates`, and `notes`.
 - **Format-aware DML**:
   - `INSERT INTO col (_id, doc) VALUES (?, ?)` and multi-row
@@ -127,7 +132,7 @@ embedded analytical/document subset:
 - Common Table Expressions (`WITH ...`)
 - Window functions (`OVER (...)`)
 - `RIGHT` and `FULL` joins
-- SQL DDL (`CREATE`, `DROP`, `ALTER`, `TRUNCATE`)
+- Unsupported SQL DDL (`ALTER`, `TRUNCATE`, `CREATE VIEW`, `DROP VIEW`, `DROP INDEX`)
 - Multi-statement `;` batches
 
 Read-write transactions (`db.Begin()` or `db.BeginTx(ctx, &sql.TxOptions{ReadOnly: false})`)

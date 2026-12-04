@@ -105,7 +105,7 @@ func CompileSelect(
 		}
 	}
 
-	docFmt := c.meta.Options.DocumentFormat
+	docFmt := col.StorageLayoutSummary().DocumentFormat
 	if docFmt == collections.DocumentFormatDefault {
 		docFmt = collections.DocumentFormatJSON
 	}
