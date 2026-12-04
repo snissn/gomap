@@ -973,6 +973,9 @@ func (s *Server) txnFindResponse(tx *collections.Transaction, txnKey mongoTxnKey
 	if err != nil {
 		return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
 	}
+	if code, codeName, msg, failed := s.validateTxnFindHint(tx, colName, plan.hint); failed {
+		return commandError(code, codeName, msg)
+	}
 
 	var rows []struct {
 		id  []byte
@@ -1035,6 +1038,46 @@ func (s *Server) txnFindResponse(tx *collections.Transaction, txnKey mongoTxnKey
 		return commandError(commandCodeBadValue, "BadValue", err.Error())
 	}
 	return marshalCursorResponseWithID(ns, cursorID, "firstBatch", firstBatch)
+}
+
+func isPrimaryIDFindHint(hint findHint) bool {
+	if !hint.present {
+		return false
+	}
+	if hint.name != "" {
+		return hint.name == "_id_"
+	}
+	return len(hint.components) == 1 &&
+		hint.components[0].Field == "_id" &&
+		hint.components[0].Direction == collections.IndexDirectionAscending
+}
+
+func (s *Server) validateTxnFindHint(tx *collections.Transaction, colName string, hint findHint) (int32, string, string, bool) {
+	if !hint.present {
+		return 0, "", "", false
+	}
+	if _, err := s.openCollectionCached(colName); err != nil {
+		if errors.Is(err, collections.ErrCollectionNotFound) {
+			return commandCodeBadValue, "BadValue", "Mongo gateway find hint does not name an existing index", true
+		}
+		return mongoTxnCodeInternalError, "InternalError", err.Error(), true
+	}
+	meta, err := tx.Meta(colName)
+	if err != nil {
+		if errors.Is(err, collections.ErrCollectionNotFound) {
+			return commandCodeBadValue, "BadValue", "Mongo gateway find hint does not name an existing index", true
+		}
+		return mongoTxnCodeInternalError, "InternalError", err.Error(), true
+	}
+	if isPrimaryIDFindHint(hint) {
+		return 0, "", "", false
+	}
+	for _, idx := range meta.Indexes {
+		if findHintMatchesIndex(hint, idx) {
+			return commandCodeBadValue, "BadValue", "Mongo gateway secondary index hints are not supported inside transactions", true
+		}
+	}
+	return commandCodeBadValue, "BadValue", "Mongo gateway find hint does not name an existing index", true
 }
 
 func (s *Server) txnOpenOrCreateCollection(colName string) (*collections.Collection, error) {

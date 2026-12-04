@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -2263,4 +2264,107 @@ func TestMongoTxn_FindAndModifyRejectsConflictingRemoveOptions(t *testing.T) {
 	if len(vals) != 1 {
 		t.Fatalf("expected doc1 to survive rejected findAndModify calls, got %d docs", len(vals))
 	}
+}
+
+func TestMongoTxn_FindHintValidation(t *testing.T) {
+	server := newMongoCompatibilityMatrixServer(t)
+
+	assertOK(t, serveCommand(t, server, 1, bson.D{
+		{Key: "insert", Value: "items"},
+		{Key: "documents", Value: bson.A{
+			bson.D{{Key: "_id", Value: "doc1"}, {Key: "v", Value: int64(10)}},
+			bson.D{{Key: "_id", Value: "doc2"}, {Key: "v", Value: int64(20)}},
+		}},
+		{Key: "$db", Value: "app"},
+	}))
+	assertOK(t, serveCommand(t, server, 2, bson.D{
+		{Key: "createIndexes", Value: "items"},
+		{Key: "indexes", Value: bson.A{
+			bson.D{
+				{Key: "key", Value: bson.D{{Key: "v", Value: int32(1)}}},
+				{Key: "name", Value: "v_1"},
+			},
+		}},
+		{Key: "$db", Value: "app"},
+	}))
+
+	lsid := makeTestLSID(0x64)
+	reqID := int32(3)
+	txnNumber := int64(1)
+
+	runTxnFind := func(col string, filter bson.D, hint any) bson.Raw {
+		t.Helper()
+		cmd := bson.D{
+			{Key: "find", Value: col},
+			{Key: "filter", Value: filter},
+			{Key: "hint", Value: hint},
+			{Key: "lsid", Value: lsid},
+			{Key: "txnNumber", Value: txnNumber},
+			{Key: "startTransaction", Value: true},
+			{Key: "autocommit", Value: false},
+			{Key: "$db", Value: "app"},
+		}
+		resp := serveCommand(t, server, reqID, cmd)
+		reqID++
+		txnNumber++
+		return resp
+	}
+
+	t.Run("missing_index_exact_id", func(t *testing.T) {
+		resp := runTxnFind("items", bson.D{{Key: "_id", Value: "doc1"}}, "missing_index")
+		assertCommandErrorCode(t, resp, commandCodeBadValue, "BadValue")
+		if errmsg := resp.Lookup("errmsg").StringValue(); !strings.Contains(errmsg, "does not name an existing index") {
+			t.Fatalf("unexpected errmsg %q", errmsg)
+		}
+	})
+
+	t.Run("missing_index_general_filter", func(t *testing.T) {
+		resp := runTxnFind("items", bson.D{{Key: "v", Value: int64(10)}}, "missing_index")
+		assertCommandErrorCode(t, resp, commandCodeBadValue, "BadValue")
+		if errmsg := resp.Lookup("errmsg").StringValue(); !strings.Contains(errmsg, "does not name an existing index") {
+			t.Fatalf("unexpected errmsg %q", errmsg)
+		}
+	})
+
+	t.Run("missing_collection_with_hint", func(t *testing.T) {
+		resp := runTxnFind("no_such_col", bson.D{{Key: "_id", Value: "doc1"}}, "_id_")
+		assertCommandErrorCode(t, resp, commandCodeBadValue, "BadValue")
+		if errmsg := resp.Lookup("errmsg").StringValue(); !strings.Contains(errmsg, "does not name an existing index") {
+			t.Fatalf("unexpected errmsg %q", errmsg)
+		}
+	})
+
+	t.Run("primary_id_name_exact_id", func(t *testing.T) {
+		resp := runTxnFind("items", bson.D{{Key: "_id", Value: "doc1"}}, "_id_")
+		assertOK(t, resp)
+		vals, err := resp.Lookup("cursor", "firstBatch").Array().Values()
+		if err != nil || len(vals) != 1 || vals[0].Document().Lookup("_id").StringValue() != "doc1" {
+			t.Fatalf("unexpected firstBatch for _id_ exact lookup: err=%v vals=%v", err, vals)
+		}
+	})
+
+	t.Run("primary_id_key_pattern_general_filter", func(t *testing.T) {
+		resp := runTxnFind("items", bson.D{{Key: "v", Value: int64(20)}}, bson.D{{Key: "_id", Value: int32(1)}})
+		assertOK(t, resp)
+		vals, err := resp.Lookup("cursor", "firstBatch").Array().Values()
+		if err != nil || len(vals) != 1 || vals[0].Document().Lookup("_id").StringValue() != "doc2" {
+			t.Fatalf("unexpected firstBatch for {_id:1} general filter: err=%v vals=%v", err, vals)
+		}
+	})
+
+	t.Run("secondary_index_by_name_rejected", func(t *testing.T) {
+		resp := runTxnFind("items", bson.D{{Key: "v", Value: int64(10)}}, "v_1")
+		assertCommandErrorCode(t, resp, commandCodeBadValue, "BadValue")
+		if errmsg := resp.Lookup("errmsg").StringValue(); !strings.Contains(errmsg, "secondary index hints are not supported inside transactions") {
+			t.Fatalf("unexpected errmsg %q", errmsg)
+		}
+	})
+
+	t.Run("secondary_index_by_key_pattern_rejected", func(t *testing.T) {
+		resp := runTxnFind("items", bson.D{{Key: "v", Value: int64(10)}}, bson.D{{Key: "v", Value: int32(1)}})
+		assertCommandErrorCode(t, resp, commandCodeBadValue, "BadValue")
+		if errmsg := resp.Lookup("errmsg").StringValue(); !strings.Contains(errmsg, "secondary index hints are not supported inside transactions") {
+			t.Fatalf("unexpected errmsg %q", errmsg)
+		}
+	})
 }
