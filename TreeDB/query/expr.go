@@ -8,6 +8,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -174,7 +176,81 @@ const (
 	fnJSONExtract
 	fnJSONText
 	fnMeta
+	fnDateTrunc
+	fnExtract
+	fnRegexpReplace
 )
+
+type dateTruncUnit uint8
+
+const (
+	dateUnitDynamic dateTruncUnit = iota
+	dateUnitSecond
+	dateUnitMinute
+	dateUnitHour
+	dateUnitDay
+	dateUnitMonth
+	dateUnitYear
+)
+
+func parseDateTruncUnit(raw string) (dateTruncUnit, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "second":
+		return dateUnitSecond, true
+	case "minute":
+		return dateUnitMinute, true
+	case "hour":
+		return dateUnitHour, true
+	case "day":
+		return dateUnitDay, true
+	case "month":
+		return dateUnitMonth, true
+	case "year":
+		return dateUnitYear, true
+	default:
+		return dateUnitDynamic, false
+	}
+}
+
+type extractFieldKind uint8
+
+const (
+	extractFieldDynamic extractFieldKind = iota
+	extractFieldYear
+	extractFieldMonth
+	extractFieldDay
+	extractFieldHour
+	extractFieldMinute
+	extractFieldSecond
+	extractFieldDOW
+	extractFieldDOY
+	extractFieldEpoch
+)
+
+func parseExtractField(raw string) (extractFieldKind, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "year":
+		return extractFieldYear, true
+	case "month":
+		return extractFieldMonth, true
+	case "day":
+		return extractFieldDay, true
+	case "hour":
+		return extractFieldHour, true
+	case "minute":
+		return extractFieldMinute, true
+	case "second":
+		return extractFieldSecond, true
+	case "dow":
+		return extractFieldDOW, true
+	case "doy":
+		return extractFieldDOY, true
+	case "epoch":
+		return extractFieldEpoch, true
+	default:
+		return extractFieldDynamic, false
+	}
+}
 
 func lookupFuncID(name string) (funcID, bool) {
 	switch strings.ToUpper(strings.TrimSpace(name)) {
@@ -208,6 +284,12 @@ func lookupFuncID(name string) (funcID, bool) {
 		return fnJSONText, true
 	case "META":
 		return fnMeta, true
+	case "DATE_TRUNC":
+		return fnDateTrunc, true
+	case "EXTRACT":
+		return fnExtract, true
+	case "REGEXP_REPLACE":
+		return fnRegexpReplace, true
 	default:
 		return 0, false
 	}
@@ -232,7 +314,11 @@ type CompiledExpr struct {
 	re              *regexp.Regexp
 	fn              funcID
 	args            []*CompiledExpr
-	jsonPath        []string // pre-split path for JSON_EXTRACT when constant
+	jsonPath        []string         // pre-split path for JSON_EXTRACT when constant
+	dateUnit        dateTruncUnit    // pre-parsed unit for DATE_TRUNC when constant
+	extractField    extractFieldKind // pre-parsed field for EXTRACT when constant
+	replBytes       []byte           // pre-translated replacement bytes for REGEXP_REPLACE when constant
+	hasConstRepl    bool             // true when replBytes is pre-translated from a constant literal
 }
 
 const (
@@ -392,8 +478,60 @@ func CompileExpr(e *Expr, resolveSlot func(path string) int, params []Value) (*C
 			args[i] = ca
 		}
 		ce := &CompiledExpr{kind: ExprFunc, fn: fid, args: args}
-		if fid == fnJSONExtract && len(args) == 2 && args[1].kind == ExprLiteral && args[1].lit.Kind == KindString {
-			ce.jsonPath = parseJSONPathSegments(args[1].lit.AsString())
+		switch fid {
+		case fnJSONExtract:
+			if len(args) == 2 && args[1].kind == ExprLiteral && args[1].lit.Kind == KindString {
+				ce.jsonPath = parseJSONPathSegments(args[1].lit.AsString())
+			}
+		case fnDateTrunc:
+			if len(args) != 2 {
+				return nil, fmt.Errorf("%w: DATE_TRUNC requires 2 arguments", ErrUnsupportedPlan)
+			}
+			if args[0].kind == ExprLiteral && !args[0].lit.IsNullOrMissing() {
+				if args[0].lit.Kind != KindString && args[0].lit.Kind != KindBytes {
+					return nil, fmt.Errorf("%w: DATE_TRUNC unit must be a string", ErrUnsupportedPlan)
+				}
+				u, ok := parseDateTruncUnit(args[0].lit.AsStringUnsafe())
+				if !ok {
+					return nil, fmt.Errorf("%w: DATE_TRUNC unsupported unit %q", ErrUnsupportedPlan, args[0].lit.AsString())
+				}
+				ce.dateUnit = u
+			}
+		case fnExtract:
+			if len(args) != 2 {
+				return nil, fmt.Errorf("%w: EXTRACT requires 2 arguments", ErrUnsupportedPlan)
+			}
+			if args[0].kind == ExprLiteral && !args[0].lit.IsNullOrMissing() {
+				if args[0].lit.Kind != KindString && args[0].lit.Kind != KindBytes {
+					return nil, fmt.Errorf("%w: EXTRACT field must be a string", ErrUnsupportedPlan)
+				}
+				f, ok := parseExtractField(args[0].lit.AsStringUnsafe())
+				if !ok {
+					return nil, fmt.Errorf("%w: EXTRACT unsupported field %q", ErrUnsupportedPlan, args[0].lit.AsString())
+				}
+				ce.extractField = f
+			}
+		case fnRegexpReplace:
+			if len(args) != 3 {
+				return nil, fmt.Errorf("%w: REGEXP_REPLACE requires 3 arguments", ErrUnsupportedPlan)
+			}
+			if args[1].kind == ExprLiteral && !args[1].lit.IsNullOrMissing() {
+				if args[1].lit.Kind != KindString && args[1].lit.Kind != KindBytes {
+					return nil, fmt.Errorf("%w: REGEXP_REPLACE pattern must be a string", ErrUnsupportedPlan)
+				}
+				pat := args[1].lit.AsString()
+				re, err := regexp.Compile(pat)
+				if err != nil {
+					return nil, fmt.Errorf("%w: REGEXP_REPLACE invalid regex %q: %v", ErrUnsupportedPlan, pat, err)
+				}
+				ce.re = re
+			}
+			if args[2].kind == ExprLiteral && !args[2].lit.IsNullOrMissing() {
+				if args[2].lit.Kind == KindString || args[2].lit.Kind == KindBytes {
+					ce.replBytes = []byte(translateSQLRegexpRepl(args[2].lit.AsString()))
+					ce.hasConstRepl = true
+				}
+			}
 		}
 		return ce, nil
 
@@ -1293,6 +1431,15 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 		default:
 			return NullValue(), nil
 		}
+
+	case fnDateTrunc:
+		return ce.evalDateTrunc(tuple, meta, arena, semantics)
+
+	case fnExtract:
+		return ce.evalExtract(tuple, meta, arena, semantics)
+
+	case fnRegexpReplace:
+		return ce.evalRegexpReplace(tuple, meta, arena, semantics)
 	}
 	return NullValue(), nil
 }
@@ -1440,4 +1587,453 @@ func parseJSONParserValue(raw []byte, dt jsonparser.ValueType, arena *ByteArena)
 	default:
 		return NullValue(), nil
 	}
+}
+
+const regexpCacheMaxEntries = 256
+
+var regexpCache struct {
+	mu sync.RWMutex
+	m  map[string]*regexp.Regexp
+}
+
+func compileCachedRegexp(pat string) (*regexp.Regexp, error) {
+	regexpCache.mu.RLock()
+	re, ok := regexpCache.m[pat]
+	regexpCache.mu.RUnlock()
+	if ok {
+		return re, nil
+	}
+	re, err := regexp.Compile(pat)
+	if err != nil {
+		return nil, err
+	}
+	regexpCache.mu.Lock()
+	if regexpCache.m == nil {
+		regexpCache.m = make(map[string]*regexp.Regexp, 32)
+	} else if len(regexpCache.m) >= regexpCacheMaxEntries {
+		clear(regexpCache.m)
+	}
+	regexpCache.m[pat] = re
+	regexpCache.mu.Unlock()
+	return re, nil
+}
+
+// translateSQLRegexpRepl converts SQL/PCRE-style replacement backreferences
+// (\0..\9 and \\) into Go regexp expansion syntax (${0}..${9}), while escaping
+// literal '$' characters as '$$' so Go's ReplaceAll treats them literally.
+func translateSQLRegexpRepl(repl string) string {
+	if !strings.ContainsAny(repl, `\$`) {
+		return repl
+	}
+	var b strings.Builder
+	b.Grow(len(repl) + 4)
+	for i := 0; i < len(repl); i++ {
+		c := repl[i]
+		if c == '$' {
+			b.WriteString("$$")
+			continue
+		}
+		if c == '\\' && i+1 < len(repl) {
+			next := repl[i+1]
+			if next == '\\' {
+				b.WriteByte('\\')
+				i++
+				continue
+			}
+			if next >= '0' && next <= '9' {
+				b.WriteString("${")
+				b.WriteByte(next)
+				b.WriteByte('}')
+				i++
+				continue
+			}
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
+}
+
+func parse2Digits(a, b byte) (int, bool) {
+	if a < '0' || a > '9' || b < '0' || b > '9' {
+		return 0, false
+	}
+	return int(a-'0')*10 + int(b-'0'), true
+}
+
+func parse4Digits(a, b, c, d byte) (int, bool) {
+	if a < '0' || a > '9' || b < '0' || b > '9' || c < '0' || c > '9' || d < '0' || d > '9' {
+		return 0, false
+	}
+	return int(a-'0')*1000 + int(b-'0')*100 + int(c-'0')*10 + int(d-'0'), true
+}
+
+func parseASCIIDate(b []byte) (year, month, day int, ok bool) {
+	if len(b) != 10 || b[4] != '-' || b[7] != '-' {
+		return 0, 0, 0, false
+	}
+	y, ok := parse4Digits(b[0], b[1], b[2], b[3])
+	if !ok {
+		return 0, 0, 0, false
+	}
+	mo, ok := parse2Digits(b[5], b[6])
+	if !ok || mo < 1 || mo > 12 {
+		return 0, 0, 0, false
+	}
+	d, ok := parse2Digits(b[8], b[9])
+	if !ok || d < 1 || d > 31 {
+		return 0, 0, 0, false
+	}
+	return y, mo, d, true
+}
+
+func parseASCIIDateTimePrefix(b []byte) (year, month, day, hour, min, sec int, sep byte, ok bool) {
+	if len(b) < 19 || b[4] != '-' || b[7] != '-' || (b[10] != ' ' && b[10] != 'T') || b[13] != ':' || b[16] != ':' {
+		return 0, 0, 0, 0, 0, 0, 0, false
+	}
+	y, ok := parse4Digits(b[0], b[1], b[2], b[3])
+	if !ok {
+		return 0, 0, 0, 0, 0, 0, 0, false
+	}
+	mo, ok := parse2Digits(b[5], b[6])
+	if !ok || mo < 1 || mo > 12 {
+		return 0, 0, 0, 0, 0, 0, 0, false
+	}
+	d, ok := parse2Digits(b[8], b[9])
+	if !ok || d < 1 || d > 31 {
+		return 0, 0, 0, 0, 0, 0, 0, false
+	}
+	h, ok := parse2Digits(b[11], b[12])
+	if !ok || h > 23 {
+		return 0, 0, 0, 0, 0, 0, 0, false
+	}
+	mi, ok := parse2Digits(b[14], b[15])
+	if !ok || mi > 59 {
+		return 0, 0, 0, 0, 0, 0, 0, false
+	}
+	s, ok := parse2Digits(b[17], b[18])
+	if !ok || s > 59 {
+		return 0, 0, 0, 0, 0, 0, 0, false
+	}
+	return y, mo, d, h, mi, s, b[10], true
+}
+
+func parseTimestampValue(v Value) (time.Time, bool) {
+	switch v.Kind {
+	case KindInt64:
+		return time.Unix(v.I64, 0).UTC(), true
+	case KindFloat64:
+		if math.IsNaN(v.F64) || math.IsInf(v.F64, 0) {
+			return time.Time{}, false
+		}
+		return time.Unix(int64(v.F64), 0).UTC(), true
+	case KindString, KindBytes:
+		s := strings.TrimSpace(v.AsStringUnsafe())
+		if s == "" {
+			return time.Time{}, false
+		}
+		for _, layout := range [...]string{
+			time.RFC3339Nano,
+			time.RFC3339,
+			"2006-01-02 15:04:05.999999999",
+			"2006-01-02 15:04:05",
+			"2006-01-02T15:04:05.999999999",
+			"2006-01-02T15:04:05",
+			"2006-01-02",
+		} {
+			if t, err := time.Parse(layout, s); err == nil {
+				return t, true
+			}
+		}
+		return time.Time{}, false
+	default:
+		return time.Time{}, false
+	}
+}
+
+func allocDateTruncBuf(arena *ByteArena) ([]byte, error) {
+	if arena != nil {
+		return arena.Alloc(19)
+	}
+	return make([]byte, 19), nil
+}
+
+func (ce *CompiledExpr) evalDateTrunc(tuple []Value, meta RowMeta, arena *ByteArena, semantics NullSemantics) (Value, error) {
+	if len(ce.args) != 2 {
+		return NullValue(), nil
+	}
+	unit := ce.dateUnit
+	if unit == dateUnitDynamic {
+		uv, err := ce.args[0].Eval(tuple, meta, arena, semantics)
+		if err != nil {
+			return Value{}, err
+		}
+		if uv.IsNullOrMissing() {
+			return NullValue(), nil
+		}
+		if uv.Kind != KindString && uv.Kind != KindBytes {
+			return Value{}, fmt.Errorf("DATE_TRUNC: unit must be a string")
+		}
+		var ok bool
+		unit, ok = parseDateTruncUnit(uv.AsStringUnsafe())
+		if !ok {
+			return Value{}, fmt.Errorf("DATE_TRUNC: unsupported unit %q", uv.AsString())
+		}
+	}
+	tv, err := ce.args[1].Eval(tuple, meta, arena, semantics)
+	if err != nil {
+		return Value{}, err
+	}
+	if tv.IsNullOrMissing() {
+		return NullValue(), nil
+	}
+
+	if tv.Kind == KindString || tv.Kind == KindBytes {
+		b := tv.Bytes
+		if _, _, _, _, _, _, sep, ok := parseASCIIDateTimePrefix(b); ok {
+			if unit == dateUnitSecond && len(b) == 19 {
+				return StringBytesValue(b), nil
+			}
+			dst, err := allocDateTruncBuf(arena)
+			if err != nil {
+				return Value{}, err
+			}
+			switch unit {
+			case dateUnitSecond:
+				copy(dst, b[:19])
+			case dateUnitMinute:
+				copy(dst[:16], b[:16])
+				dst[16] = ':'
+				dst[17] = '0'
+				dst[18] = '0'
+			case dateUnitHour:
+				copy(dst[:13], b[:13])
+				copy(dst[13:], ":00:00")
+			case dateUnitDay:
+				copy(dst[:10], b[:10])
+				dst[10] = sep
+				copy(dst[11:], "00:00:00")
+			case dateUnitMonth:
+				copy(dst[:7], b[:7])
+				dst[7] = '-'
+				dst[8] = '0'
+				dst[9] = '1'
+				dst[10] = sep
+				copy(dst[11:], "00:00:00")
+			case dateUnitYear:
+				copy(dst[:4], b[:4])
+				copy(dst[4:10], "-01-01")
+				dst[10] = sep
+				copy(dst[11:], "00:00:00")
+			}
+			return StringBytesValue(dst), nil
+		}
+		if _, _, _, ok := parseASCIIDate(b); ok {
+			dst, err := allocDateTruncBuf(arena)
+			if err != nil {
+				return Value{}, err
+			}
+			switch unit {
+			case dateUnitSecond, dateUnitMinute, dateUnitHour, dateUnitDay:
+				copy(dst[:10], b[:10])
+				copy(dst[10:], " 00:00:00")
+			case dateUnitMonth:
+				copy(dst[:7], b[:7])
+				copy(dst[7:], "-01 00:00:00")
+			case dateUnitYear:
+				copy(dst[:4], b[:4])
+				copy(dst[4:], "-01-01 00:00:00")
+			}
+			return StringBytesValue(dst), nil
+		}
+	}
+
+	t, ok := parseTimestampValue(tv)
+	if !ok {
+		return NullValue(), nil
+	}
+	var trunc time.Time
+	switch unit {
+	case dateUnitSecond:
+		trunc = time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), 0, t.Location())
+	case dateUnitMinute:
+		trunc = time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), 0, 0, t.Location())
+	case dateUnitHour:
+		trunc = time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), 0, 0, 0, t.Location())
+	case dateUnitDay:
+		trunc = time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, t.Location())
+	case dateUnitMonth:
+		trunc = time.Date(t.Year(), t.Month(), 1, 0, 0, 0, 0, t.Location())
+	case dateUnitYear:
+		trunc = time.Date(t.Year(), time.January, 1, 0, 0, 0, 0, t.Location())
+	}
+	var tmp [32]byte
+	out := trunc.AppendFormat(tmp[:0], "2006-01-02 15:04:05")
+	if arena != nil {
+		cp, err := arena.CopyBytes(out)
+		if err != nil {
+			return Value{}, err
+		}
+		return StringBytesValue(cp), nil
+	}
+	return StringBytesValue(bytes.Clone(out)), nil
+}
+
+func extractFromTime(field extractFieldKind, t time.Time) Value {
+	switch field {
+	case extractFieldYear:
+		return Int64Value(int64(t.Year()))
+	case extractFieldMonth:
+		return Int64Value(int64(t.Month()))
+	case extractFieldDay:
+		return Int64Value(int64(t.Day()))
+	case extractFieldHour:
+		return Int64Value(int64(t.Hour()))
+	case extractFieldMinute:
+		return Int64Value(int64(t.Minute()))
+	case extractFieldSecond:
+		return Int64Value(int64(t.Second()))
+	case extractFieldDOW:
+		return Int64Value(int64(t.Weekday()))
+	case extractFieldDOY:
+		return Int64Value(int64(t.YearDay()))
+	case extractFieldEpoch:
+		return Int64Value(t.Unix())
+	default:
+		return NullValue()
+	}
+}
+
+func (ce *CompiledExpr) evalExtract(tuple []Value, meta RowMeta, arena *ByteArena, semantics NullSemantics) (Value, error) {
+	if len(ce.args) != 2 {
+		return NullValue(), nil
+	}
+	field := ce.extractField
+	if field == extractFieldDynamic {
+		fv, err := ce.args[0].Eval(tuple, meta, arena, semantics)
+		if err != nil {
+			return Value{}, err
+		}
+		if fv.IsNullOrMissing() {
+			return NullValue(), nil
+		}
+		if fv.Kind != KindString && fv.Kind != KindBytes {
+			return Value{}, fmt.Errorf("EXTRACT: field must be a string")
+		}
+		var ok bool
+		field, ok = parseExtractField(fv.AsStringUnsafe())
+		if !ok {
+			return Value{}, fmt.Errorf("EXTRACT: unsupported field %q", fv.AsString())
+		}
+	}
+	tv, err := ce.args[1].Eval(tuple, meta, arena, semantics)
+	if err != nil {
+		return Value{}, err
+	}
+	if tv.IsNullOrMissing() {
+		return NullValue(), nil
+	}
+
+	if tv.Kind == KindInt64 {
+		if field == extractFieldEpoch {
+			return Int64Value(tv.I64), nil
+		}
+		return extractFromTime(field, time.Unix(tv.I64, 0).UTC()), nil
+	}
+
+	if tv.Kind == KindString || tv.Kind == KindBytes {
+		b := tv.Bytes
+		if y, mo, d, h, mi, s, _, ok := parseASCIIDateTimePrefix(b); ok {
+			switch field {
+			case extractFieldYear:
+				return Int64Value(int64(y)), nil
+			case extractFieldMonth:
+				return Int64Value(int64(mo)), nil
+			case extractFieldDay:
+				return Int64Value(int64(d)), nil
+			case extractFieldHour:
+				return Int64Value(int64(h)), nil
+			case extractFieldMinute:
+				return Int64Value(int64(mi)), nil
+			case extractFieldSecond:
+				return Int64Value(int64(s)), nil
+			default:
+				if len(b) == 19 {
+					return extractFromTime(field, time.Date(y, time.Month(mo), d, h, mi, s, 0, time.UTC)), nil
+				}
+			}
+		} else if y, mo, d, ok := parseASCIIDate(b); ok {
+			switch field {
+			case extractFieldYear:
+				return Int64Value(int64(y)), nil
+			case extractFieldMonth:
+				return Int64Value(int64(mo)), nil
+			case extractFieldDay:
+				return Int64Value(int64(d)), nil
+			case extractFieldHour, extractFieldMinute, extractFieldSecond:
+				return Int64Value(0), nil
+			default:
+				return extractFromTime(field, time.Date(y, time.Month(mo), d, 0, 0, 0, 0, time.UTC)), nil
+			}
+		}
+	}
+
+	t, ok := parseTimestampValue(tv)
+	if !ok {
+		return NullValue(), nil
+	}
+	return extractFromTime(field, t), nil
+}
+
+func (ce *CompiledExpr) evalRegexpReplace(tuple []Value, meta RowMeta, arena *ByteArena, semantics NullSemantics) (Value, error) {
+	if len(ce.args) != 3 {
+		return NullValue(), nil
+	}
+	sv, err := ce.args[0].Eval(tuple, meta, arena, semantics)
+	if err != nil {
+		return Value{}, err
+	}
+	if sv.IsNullOrMissing() {
+		return NullValue(), nil
+	}
+	if sv.Kind != KindString && sv.Kind != KindBytes {
+		return NullValue(), nil
+	}
+
+	re := ce.re
+	if re == nil {
+		pv, err := ce.args[1].Eval(tuple, meta, arena, semantics)
+		if err != nil {
+			return Value{}, err
+		}
+		if pv.IsNullOrMissing() {
+			return NullValue(), nil
+		}
+		if pv.Kind != KindString && pv.Kind != KindBytes {
+			return NullValue(), nil
+		}
+		re, err = compileCachedRegexp(pv.AsStringUnsafe())
+		if err != nil {
+			return Value{}, fmt.Errorf("REGEXP_REPLACE: invalid regex %q: %w", pv.AsString(), err)
+		}
+	}
+
+	var replBytes []byte
+	if ce.hasConstRepl {
+		replBytes = ce.replBytes
+	} else {
+		rv, err := ce.args[2].Eval(tuple, meta, arena, semantics)
+		if err != nil {
+			return Value{}, err
+		}
+		if rv.IsNullOrMissing() {
+			return NullValue(), nil
+		}
+		if rv.Kind != KindString && rv.Kind != KindBytes {
+			return NullValue(), nil
+		}
+		replBytes = []byte(translateSQLRegexpRepl(rv.AsStringUnsafe()))
+	}
+
+	out := re.ReplaceAll(sv.Bytes, replBytes)
+	return StringBytesValue(out), nil
 }
