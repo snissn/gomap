@@ -2683,7 +2683,7 @@ func parseMongoUpdateItemInto(index int, update wire.Document, keyBuf []byte, fi
 	} else if uDoc, ok := bson.Raw(update).Lookup("u").DocumentOK(); ok {
 		rawUpdateForPos = wire.Document(uDoc)
 	}
-	if len(rawUpdateForPos) > 0 && updateDocumentHasPositionalOp(rawUpdateForPos) {
+	if bytes.Contains(rawUpdateForPos, []byte(".$")) && updateDocumentHasPositionalOp(rawUpdateForPos) {
 		var emErr error
 		filter, elemMatchPreds, emErr = extractPositionalElemMatchFromFilter(filter)
 		if emErr != nil {

@@ -1496,3 +1496,59 @@ func TestSQLGroupByBinaryIgnoresSubtype(t *testing.T) {
 		t.Fatalf("Mongo GROUP BY binary got %d rows, want 2 distinct subtype groups", len(resMongo.Rows))
 	}
 }
+
+func TestSQLArithmeticAndSumOnBSONDateTime(t *testing.T) {
+	ctx := context.Background()
+	d, err := backenddb.Open(backenddb.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("open backend: %v", err)
+	}
+	mgr := collections.NewCollectionManager(d)
+	defer func() {
+		_ = mgr.Close()
+		_ = d.Close()
+	}()
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "sql_dt_num",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+	}); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	col, err := mgr.OpenCollection("sql_dt_num")
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	raw, _ := bson.Marshal(bson.D{{Key: "_id", Value: "a"}, {Key: "x", Value: bson.DateTime(1000)}})
+	if _, err := col.Insert([]byte("a"), raw); err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+	// x + 1 -> 1001
+	cpAdd, err := query.Compile(col, mgr, query.QueryPlan{
+		CollectionName: "sql_dt_num",
+		PostProject:    []query.NamedExpr{{Name: "p", Expr: &query.Expr{Kind: query.ExprBinary, BinOp: query.OpAdd, Left: query.Field("x"), Right: query.Lit(query.Int64Value(1))}}},
+	}, query.QueryOptions{NullSemantics: query.NullSemanticsSQL})
+	if err != nil {
+		t.Fatalf("compile add: %v", err)
+	}
+	resAdd, err := cpAdd.Execute(ctx)
+	if err != nil || len(resAdd.Rows) != 1 || resAdd.Rows[0].Values[0].I64 != 1001 {
+		t.Fatalf("SQL DateTime + 1 got err=%v rows=%+v, want 1001", err, resAdd.Rows)
+	}
+	// SUM(x) -> 1000, AVG(x) -> 1000
+	cpAgg, err := query.Compile(col, mgr, query.QueryPlan{
+		CollectionName: "sql_dt_num",
+		GroupBy: &query.GroupBySpec{
+			Aggs: []query.AggSpec{
+				{Name: "s", Op: query.AggSum, Expr: query.Field("x")},
+				{Name: "a", Op: query.AggAvg, Expr: query.Field("x")},
+			},
+		},
+	}, query.QueryOptions{NullSemantics: query.NullSemanticsSQL})
+	if err != nil {
+		t.Fatalf("compile agg: %v", err)
+	}
+	resAgg, err := cpAgg.Execute(ctx)
+	if err != nil || len(resAgg.Rows) != 1 || resAgg.Rows[0].Values[0].I64 != 1000 || resAgg.Rows[0].Values[1].F64 != 1000 {
+		t.Fatalf("SQL SUM/AVG DateTime got err=%v rows=%+v, want 1000/1000", err, resAgg.Rows)
+	}
+}

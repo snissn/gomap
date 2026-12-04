@@ -328,6 +328,9 @@ func (t *arenaGroupTable) updateAggState(st *aggState, v Value) error {
 		if v.IsNullOrMissing() {
 			return nil
 		}
+		if t.semantics == NullSemanticsSQL && v.Kind == KindDateTime {
+			v = Int64Value(v.I64)
+		}
 		switch v.Kind {
 		case KindInt64:
 			st.count++
@@ -363,6 +366,9 @@ func (t *arenaGroupTable) updateAggState(st *aggState, v Value) error {
 	case AggAvg:
 		if v.IsNullOrMissing() {
 			return nil
+		}
+		if t.semantics == NullSemanticsSQL && v.Kind == KindDateTime {
+			v = Int64Value(v.I64)
 		}
 		if f, ok := v.AsFloat64(); ok && (t.semantics == NullSemanticsMongo || !math.IsNaN(f)) {
 			st.count++

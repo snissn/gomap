@@ -992,6 +992,14 @@ func (ce *CompiledExpr) evalBinary(tuple []Value, meta RowMeta, arena *ByteArena
 		if lv.IsNullOrMissing() || rv.IsNullOrMissing() {
 			return NullValue(), nil
 		}
+		if semantics == NullSemanticsSQL {
+			if lv.Kind == KindDateTime {
+				lv = Int64Value(lv.I64)
+			}
+			if rv.Kind == KindDateTime {
+				rv = Int64Value(rv.I64)
+			}
+		}
 		if semantics == NullSemanticsMongo && (lv.Kind == KindDateTime || rv.Kind == KindDateTime) {
 			toOffset := func(v Value) (int64, error) {
 				switch v.Kind {
