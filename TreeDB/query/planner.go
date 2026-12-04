@@ -796,6 +796,18 @@ func isBSONDocFormat(fmt collections.DocumentFormat) bool {
 	return strings.EqualFold(string(fmt), string(collections.DocumentFormatBSON))
 }
 
+func isRowSchemaBytesField(meta collections.CollectionMeta, field string) bool {
+	if meta.Options.RowSchema == nil {
+		return false
+	}
+	for _, col := range meta.Options.RowSchema.Columns {
+		if col.Name == field && col.Type == collections.RowColBytes {
+			return true
+		}
+	}
+	return false
+}
+
 // valueCompatibleForIndexEquality reports whether an equality/IN literal v can
 // be lowered onto an index of type vt on a collection with document format docFmt
 // without missing documents whose decoded query Value equals v.
@@ -904,6 +916,9 @@ func (cp *CompiledPlan) extractIndexPredicates(meta collections.CollectionMeta) 
 		pred.IndexName = idx.Name
 
 		for ci, field := range comps {
+			if isRowSchemaBytesField(meta, field) {
+				break
+			}
 			cs := byField[field]
 			if len(cs) == 0 {
 				break
@@ -949,7 +964,7 @@ func (cp *CompiledPlan) extractIndexPredicates(meta collections.CollectionMeta) 
 				usedConstraints[field] = true
 				pushed = append(pushed, fmt.Sprintf("%s == %v", field, ValueToAny(*eqVal)))
 				matchedAny = true
-				if ci == len(comps)-1 || len(byField[comps[ci+1]]) == 0 {
+				if ci == len(comps)-1 || len(byField[comps[ci+1]]) == 0 || isRowSchemaBytesField(meta, comps[ci+1]) {
 					pred.Op = collections.IndexedPredicateEq
 					pred.Prefix = prefix
 					pred.Value = ValueToAny(*eqVal)
@@ -1383,19 +1398,11 @@ func (cp *CompiledPlan) tryPlanCoveringIndex(meta collections.CollectionMeta) bo
 	// returned target or group-by field is a RowColBytes column so results match
 	// scan types and ordering 1-for-1 (COUNT(*) remains eligible).
 	if meta.Options.RowSchema != nil && wantKind != collections.CoveringIndexQueryCount {
-		isBytesCol := func(field string) bool {
-			for _, col := range meta.Options.RowSchema.Columns {
-				if col.Name == field && col.Type == collections.RowColBytes {
-					return true
-				}
-			}
-			return false
-		}
-		if wantTargetField != "" && isBytesCol(wantTargetField) {
+		if wantTargetField != "" && isRowSchemaBytesField(meta, wantTargetField) {
 			return false
 		}
 		for _, gf := range wantGroupFields {
-			if isBytesCol(gf) {
+			if isRowSchemaBytesField(meta, gf) {
 				return false
 			}
 		}
@@ -1429,6 +1436,10 @@ func (cp *CompiledPlan) tryPlanCoveringIndex(meta collections.CollectionMeta) bo
 		for ci, f := range comps {
 			cs := byField[f]
 			if len(cs) == 0 {
+				break
+			}
+			if isRowSchemaBytesField(meta, f) {
+				validFilter = false
 				break
 			}
 			var eqVal *Value

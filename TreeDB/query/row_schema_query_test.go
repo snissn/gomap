@@ -199,3 +199,177 @@ func TestEngineRowBytesCoveringDistinctMatchesScan(t *testing.T) {
 		t.Fatalf("COUNT(*) = %+v, want 2", resCount.Rows)
 	}
 }
+
+func TestEngineRowBytesIndexPredicatesDoNotMatchStrings(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+
+	opts, err := collections.NewRowCollectionOptionsWithSchema(collections.DocumentFormatTemplateV1, &collections.RowSchema{
+		Columns: []collections.RowColumnDef{
+			{Name: "status", Type: collections.RowColString, Nullable: false},
+			{Name: "bin", Type: collections.RowColBytes, Nullable: false},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewRowCollectionOptionsWithSchema: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "row_bytes_pred",
+		Options: opts,
+		Indexes: []collections.IndexDefinition{
+			{Name: "idx_bin", Field: "bin", ValueType: collections.IndexValueBSONOrderedV2},
+			{
+				Name:      "idx_status_bin",
+				ValueType: collections.IndexValueBSONOrderedV2,
+				Components: []collections.IndexComponent{
+					{Field: "status", Direction: collections.IndexDirectionAscending},
+					{Field: "bin", Direction: collections.IndexDirectionAscending},
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("row_bytes_pred")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	if _, err := col.InsertRowBatch(
+		[][]byte{[]byte("r1")},
+		[][]collections.RowValue{
+			{collections.RowString("ok"), collections.RowBytes([]byte("abc"))},
+		},
+	); err != nil {
+		t.Fatalf("InsertRowBatch: %v", err)
+	}
+
+	// 1. String equality against base64("abc")="YWJj" must NOT match RowColBytes.
+	for _, tc := range []struct {
+		name   string
+		filter *query.Expr
+	}{
+		{name: "eq_string", filter: query.Eq(query.Field("bin"), query.Lit(query.StringValue("YWJj")))},
+		{name: "in_string", filter: query.In(query.Field("bin"), query.StringValue("YWJj"))},
+		{name: "range_string", filter: query.And(
+			query.Gte(query.Field("bin"), query.Lit(query.StringValue("YWJa"))),
+			query.Lte(query.Field("bin"), query.Lit(query.StringValue("YWJk"))),
+		)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cp, err := query.Compile(col, mgr, query.QueryPlan{
+				CollectionName: "row_bytes_pred",
+				Filter:         tc.filter,
+				PostProject:    []query.NamedExpr{{Name: "id", Expr: query.Field("_id")}},
+			}, query.QueryOptions{Workers: 1})
+			if err != nil {
+				t.Fatalf("Compile: %v", err)
+			}
+			if cp.Explain().Route == query.RouteIndexedRowScan {
+				t.Fatalf("expected non-indexed route for RowColBytes string predicate, got %+v", cp.Explain())
+			}
+			res, err := cp.Execute(context.Background())
+			if err != nil {
+				t.Fatalf("Execute: %v", err)
+			}
+			if len(res.Rows) != 0 {
+				t.Fatalf("expected 0 rows for string predicate against RowColBytes, got %d", len(res.Rows))
+			}
+		})
+	}
+
+	// 2. Filtered COUNT(*) with string equality on RowColBytes must decline covering index and return 0.
+	cpCnt, err := query.Compile(col, mgr, query.QueryPlan{
+		CollectionName: "row_bytes_pred",
+		Filter:         query.Eq(query.Field("bin"), query.Lit(query.StringValue("YWJj"))),
+		GroupBy: &query.GroupBySpec{
+			Aggs: []query.AggSpec{{Name: "cnt", Op: query.AggCountStar}},
+		},
+	}, query.QueryOptions{Workers: 1})
+	if err != nil {
+		t.Fatalf("Compile filtered count: %v", err)
+	}
+	if cpCnt.Explain().Route == query.RouteCoveringIndex {
+		t.Fatalf("expected non-covering route for RowColBytes filtered COUNT(*), got %+v", cpCnt.Explain())
+	}
+	resCnt, err := cpCnt.Execute(context.Background())
+	if err != nil {
+		t.Fatalf("Execute filtered count: %v", err)
+	}
+	if len(resCnt.Rows) != 1 || resCnt.Rows[0].Values[0].I64 != 0 {
+		t.Fatalf("filtered COUNT(*) = %+v, want 0", resCnt.Rows)
+	}
+
+	// 3. Compound index (status, bin): status="ok" still uses indexed_row_scan while bin="YWJj" stays residual.
+	cpCompound, err := query.Compile(col, mgr, query.QueryPlan{
+		CollectionName: "row_bytes_pred",
+		Filter: query.And(
+			query.Eq(query.Field("status"), query.Lit(query.StringValue("ok"))),
+			query.Eq(query.Field("bin"), query.Lit(query.StringValue("YWJj"))),
+		),
+		PostProject: []query.NamedExpr{{Name: "id", Expr: query.Field("_id")}},
+	}, query.QueryOptions{Workers: 1})
+	if err != nil {
+		t.Fatalf("Compile compound: %v", err)
+	}
+	if cpCompound.Explain().Route != query.RouteIndexedRowScan {
+		t.Fatalf("expected RouteIndexedRowScan for leading status predicate, got %+v", cpCompound.Explain())
+	}
+	resCompound, err := cpCompound.Execute(context.Background())
+	if err != nil {
+		t.Fatalf("Execute compound: %v", err)
+	}
+	if len(resCompound.Rows) != 0 {
+		t.Fatalf("expected 0 rows for compound status+bin(string), got %d", len(resCompound.Rows))
+	}
+
+	// 4. Bytes literal equality still matches the row.
+	cpBytes, err := query.Compile(col, mgr, query.QueryPlan{
+		CollectionName: "row_bytes_pred",
+		Filter:         query.Eq(query.Field("bin"), query.Lit(query.BytesValue([]byte("abc")))),
+		PostProject:    []query.NamedExpr{{Name: "id", Expr: query.Field("_id")}},
+	}, query.QueryOptions{Workers: 1})
+	if err != nil {
+		t.Fatalf("Compile bytes: %v", err)
+	}
+	resBytes, err := cpBytes.Execute(context.Background())
+	if err != nil {
+		t.Fatalf("Execute bytes: %v", err)
+	}
+	if len(resBytes.Rows) != 1 || resBytes.Rows[0].Values[0].AsString() != "r1" {
+		t.Fatalf("bytes filter rows = %+v, want [r1]", resBytes.Rows)
+	}
+
+	// 5. Lookup join with local string "YWJj" against foreign indexed RowColBytes must NOT match.
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "local_keys"}); err != nil {
+		t.Fatalf("CreateCollection local_keys: %v", err)
+	}
+	localCol, err := mgr.OpenCollection("local_keys")
+	if err != nil {
+		t.Fatalf("OpenCollection local_keys: %v", err)
+	}
+	if _, err := localCol.InsertBatch([][]byte{[]byte("l1")}, [][]byte{[]byte(`{"k":"YWJj"}`)}); err != nil {
+		t.Fatalf("InsertBatch local_keys: %v", err)
+	}
+	cpJoin, err := query.Compile(localCol, mgr, query.QueryPlan{
+		CollectionName: "local_keys",
+		Lookup: &query.LookupSpec{
+			ForeignCollection: "row_bytes_pred",
+			LocalField:        "k",
+			ForeignField:      "bin",
+			As:                "matches",
+		},
+		PostProject: []query.NamedExpr{
+			{Name: "matches", Expr: query.Field("matches")},
+		},
+	}, query.QueryOptions{Workers: 1})
+	if err != nil {
+		t.Fatalf("Compile lookup: %v", err)
+	}
+	resJoin, err := cpJoin.Execute(context.Background())
+	if err != nil {
+		t.Fatalf("Execute lookup: %v", err)
+	}
+	if len(resJoin.Rows) != 1 || len(resJoin.Rows[0].Values[0].Elems) != 0 {
+		t.Fatalf("lookup join string vs RowColBytes = %+v, want empty matches", resJoin.Rows)
+	}
+}
