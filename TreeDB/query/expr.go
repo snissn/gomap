@@ -959,6 +959,9 @@ func (ce *CompiledExpr) evalBinary(tuple []Value, meta RowMeta, arena *ByteArena
 		lf, lok := lv.AsFloat64()
 		rf, rok := rv.AsFloat64()
 		if !lok || !rok {
+			if semantics == NullSemanticsMongo {
+				return Value{}, fmt.Errorf("arithmetic operator %s requires numeric operands, got %s and %s", ce.binOp, lv.Kind, rv.Kind)
+			}
 			return NullValue(), nil
 		}
 		switch ce.binOp {
@@ -1829,11 +1832,12 @@ func evalMongoPathValue(docVal Value, parts []string, arena *ByteArena, flattenL
 		}
 		var out []Value
 		traversedArray := false
-		if err := traverseBSONDocMongoPath(bsoncore.Document(raw), parts, arena, flattenLeafArrays, &out, &traversedArray); err != nil {
+		foundLeaf := false
+		if err := traverseBSONDocMongoPath(bsoncore.Document(raw), parts, arena, flattenLeafArrays, &out, &traversedArray, &foundLeaf); err != nil {
 			return Value{}, err
 		}
 		if len(out) == 0 {
-			if !flattenLeafArrays && traversedArray {
+			if (!flattenLeafArrays && traversedArray) || (flattenLeafArrays && foundLeaf) {
 				return ArrayValue(nil), nil
 			}
 			return MissingValue(), nil
@@ -1845,9 +1849,10 @@ func evalMongoPathValue(docVal Value, parts []string, arena *ByteArena, flattenL
 	case KindObject, KindArray:
 		var out []Value
 		traversedArray := false
-		traverseValueMongoPath(docVal, parts, flattenLeafArrays, &out, &traversedArray)
+		foundLeaf := false
+		traverseValueMongoPath(docVal, parts, flattenLeafArrays, &out, &traversedArray, &foundLeaf)
 		if len(out) == 0 {
-			if !flattenLeafArrays && traversedArray {
+			if (!flattenLeafArrays && traversedArray) || (flattenLeafArrays && foundLeaf) {
 				return ArrayValue(nil), nil
 			}
 			return MissingValue(), nil
@@ -1882,7 +1887,8 @@ func parseNonNegArrayIndex(s string) (int, bool) {
 	return n, true
 }
 
-func appendMongoPathLeaf(v Value, traversedArray, flattenLeafArrays bool, out *[]Value) {
+func appendMongoPathLeaf(v Value, traversedArray, flattenLeafArrays bool, out *[]Value, foundLeaf *bool) {
+	*foundLeaf = true
 	if traversedArray && flattenLeafArrays && v.Kind == KindArray {
 		*out = append(*out, v.Elems...)
 		return
@@ -1890,7 +1896,7 @@ func appendMongoPathLeaf(v Value, traversedArray, flattenLeafArrays bool, out *[
 	*out = append(*out, v)
 }
 
-func traverseBSONDocMongoPath(doc bsoncore.Document, parts []string, arena *ByteArena, flattenLeafArrays bool, out *[]Value, traversedArray *bool) error {
+func traverseBSONDocMongoPath(doc bsoncore.Document, parts []string, arena *ByteArena, flattenLeafArrays bool, out *[]Value, traversedArray, foundLeaf *bool) error {
 	if len(parts) == 0 {
 		return nil
 	}
@@ -1903,21 +1909,21 @@ func traverseBSONDocMongoPath(doc bsoncore.Document, parts []string, arena *Byte
 		if err != nil {
 			return err
 		}
-		appendMongoPathLeaf(qv, *traversedArray, flattenLeafArrays, out)
+		appendMongoPathLeaf(qv, *traversedArray, flattenLeafArrays, out, foundLeaf)
 		return nil
 	}
 	rest := parts[1:]
 	switch rv.Type {
 	case bsoncore.TypeEmbeddedDocument:
-		return traverseBSONDocMongoPath(rv.Document(), rest, arena, flattenLeafArrays, out, traversedArray)
+		return traverseBSONDocMongoPath(rv.Document(), rest, arena, flattenLeafArrays, out, traversedArray, foundLeaf)
 	case bsoncore.TypeArray:
-		return traverseBSONArrayMongoPath(rv.Array(), rest, arena, flattenLeafArrays, out, traversedArray)
+		return traverseBSONArrayMongoPath(rv.Array(), rest, arena, flattenLeafArrays, out, traversedArray, foundLeaf)
 	default:
 		return nil
 	}
 }
 
-func traverseBSONArrayMongoPath(arr bsoncore.Array, parts []string, arena *ByteArena, flattenLeafArrays bool, out *[]Value, traversedArray *bool) error {
+func traverseBSONArrayMongoPath(arr bsoncore.Array, parts []string, arena *ByteArena, flattenLeafArrays bool, out *[]Value, traversedArray, foundLeaf *bool) error {
 	if len(parts) == 0 {
 		return nil
 	}
@@ -1933,17 +1939,17 @@ func traverseBSONArrayMongoPath(arr bsoncore.Array, parts []string, arena *ByteA
 			if err != nil {
 				return err
 			}
-			appendMongoPathLeaf(qv, *traversedArray, flattenLeafArrays, out)
+			appendMongoPathLeaf(qv, *traversedArray, flattenLeafArrays, out, foundLeaf)
 		} else {
 			rest := parts[1:]
 			switch ev.Type {
 			case bsoncore.TypeEmbeddedDocument:
-				if err := traverseBSONDocMongoPath(ev.Document(), rest, arena, flattenLeafArrays, out, traversedArray); err != nil {
+				if err := traverseBSONDocMongoPath(ev.Document(), rest, arena, flattenLeafArrays, out, traversedArray, foundLeaf); err != nil {
 					return err
 				}
 			case bsoncore.TypeArray:
 				*traversedArray = true
-				if err := traverseBSONArrayMongoPath(ev.Array(), rest, arena, flattenLeafArrays, out, traversedArray); err != nil {
+				if err := traverseBSONArrayMongoPath(ev.Array(), rest, arena, flattenLeafArrays, out, traversedArray, foundLeaf); err != nil {
 					return err
 				}
 			}
@@ -1953,12 +1959,12 @@ func traverseBSONArrayMongoPath(arr bsoncore.Array, parts []string, arena *ByteA
 		switch ev.Type {
 		case bsoncore.TypeEmbeddedDocument:
 			*traversedArray = true
-			if err := traverseBSONDocMongoPath(ev.Document(), parts, arena, flattenLeafArrays, out, traversedArray); err != nil {
+			if err := traverseBSONDocMongoPath(ev.Document(), parts, arena, flattenLeafArrays, out, traversedArray, foundLeaf); err != nil {
 				return err
 			}
 		case bsoncore.TypeArray:
 			*traversedArray = true
-			if err := traverseBSONArrayMongoPath(ev.Array(), parts, arena, flattenLeafArrays, out, traversedArray); err != nil {
+			if err := traverseBSONArrayMongoPath(ev.Array(), parts, arena, flattenLeafArrays, out, traversedArray, foundLeaf); err != nil {
 				return err
 			}
 		}
@@ -1966,28 +1972,28 @@ func traverseBSONArrayMongoPath(arr bsoncore.Array, parts []string, arena *ByteA
 	return nil
 }
 
-func traverseValueMongoPath(v Value, parts []string, flattenLeafArrays bool, out *[]Value, traversedArray *bool) {
+func traverseValueMongoPath(v Value, parts []string, flattenLeafArrays bool, out *[]Value, traversedArray, foundLeaf *bool) {
 	if len(parts) == 0 {
-		appendMongoPathLeaf(v, *traversedArray, flattenLeafArrays, out)
+		appendMongoPathLeaf(v, *traversedArray, flattenLeafArrays, out, foundLeaf)
 		return
 	}
 	switch v.Kind {
 	case KindObject:
 		for i := 0; i+1 < len(v.Elems); i += 2 {
 			if v.Elems[i].AsStringUnsafe() == parts[0] {
-				traverseValueMongoPath(v.Elems[i+1], parts[1:], flattenLeafArrays, out, traversedArray)
+				traverseValueMongoPath(v.Elems[i+1], parts[1:], flattenLeafArrays, out, traversedArray, foundLeaf)
 				return
 			}
 		}
 	case KindArray:
 		*traversedArray = true
 		if idx, ok := parseNonNegArrayIndex(parts[0]); ok && idx < len(v.Elems) {
-			traverseValueMongoPath(v.Elems[idx], parts[1:], flattenLeafArrays, out, traversedArray)
+			traverseValueMongoPath(v.Elems[idx], parts[1:], flattenLeafArrays, out, traversedArray, foundLeaf)
 		}
 		for _, elem := range v.Elems {
 			if elem.Kind == KindObject || elem.Kind == KindArray {
 				*traversedArray = true
-				traverseValueMongoPath(elem, parts, flattenLeafArrays, out, traversedArray)
+				traverseValueMongoPath(elem, parts, flattenLeafArrays, out, traversedArray, foundLeaf)
 			}
 		}
 	}

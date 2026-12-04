@@ -3641,3 +3641,54 @@ func TestMongoGatewayAggregateReviewFixesRound25(t *testing.T) {
 		}
 	})
 }
+
+func TestMongoGatewayAggregateReviewFixesRound26(t *testing.T) {
+	_, client, cleanup := startOfficialDriverServerWithOptions(t, collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	// 1. Dotted $exists: true matches when array traversal reaches an existing empty leaf array.
+	t.Run("DottedExistsMatchesEmptyLeafArray", func(t *testing.T) {
+		coll := client.Database("r26agg").Collection("exists")
+		if _, err := coll.InsertMany(ctx, []any{
+			bson.D{{Key: "_id", Value: "1"}, {Key: "items", Value: bson.A{bson.D{{Key: "tags", Value: bson.A{}}}}}},
+			bson.D{{Key: "_id", Value: "2"}, {Key: "items", Value: bson.A{bson.D{{Key: "other", Value: int32(1)}}}}},
+		}); err != nil {
+			t.Fatalf("InsertMany: %v", err)
+		}
+		cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$match", Value: bson.D{{Key: "items.tags", Value: bson.D{{Key: "$exists", Value: true}}}}}},
+			{{Key: "$set", Value: bson.D{{Key: "z", Value: int32(1)}}}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate: %v", err)
+		}
+		var rows []bson.M
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("All: %v", err)
+		}
+		if len(rows) != 1 || rows[0]["_id"] != "1" {
+			t.Fatalf("got %+v, want [1]", rows)
+		}
+	})
+
+	// 2. Non-null non-numeric arithmetic operands (e.g. array, string, bool) return an error under Mongo semantics.
+	t.Run("RejectNonNumericArithmeticOperands", func(t *testing.T) {
+		coll := client.Database("r26agg").Collection("arith")
+		if _, err := coll.InsertOne(ctx, bson.D{{Key: "_id", Value: "1"}, {Key: "k", Value: bson.A{"a", "b"}}}); err != nil {
+			t.Fatalf("InsertOne: %v", err)
+		}
+		cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$project", Value: bson.D{{Key: "v", Value: bson.D{{Key: "$add", Value: bson.A{"$k", int32(1)}}}}}}},
+		})
+		if err == nil {
+			var rows []bson.M
+			err = cur.All(ctx, &rows)
+		}
+		if err == nil {
+			t.Fatalf("expected error for $add with array operand, got nil")
+		}
+	})
+}
