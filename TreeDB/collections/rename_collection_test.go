@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sync"
 	"testing"
+	"time"
 
 	treedb "github.com/snissn/gomap/TreeDB"
 	backenddb "github.com/snissn/gomap/TreeDB/db"
@@ -687,4 +689,148 @@ func TestRenameCollectionRebindsColumnManifestDescriptor(t *testing.T) {
 			t.Fatalf("reopen Get e1 = (%q, %v)", raw, err)
 		}
 	})
+}
+
+func TestRenameCollectionConcurrentWithInFlightNativeCheckpoint(t *testing.T) {
+	dir := t.TempDir()
+	opts := treedb.OptionsFor(treedb.ProfileDurable, dir)
+	opts.MemtableMode = "cow_btree"
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	owner, err := treedb.Open(opts)
+	if err != nil {
+		t.Fatalf("open treedb: %v", err)
+	}
+	backend, err := owner.NativeSemanticBackend()
+	if err != nil {
+		_ = owner.Close()
+		t.Fatalf("NativeSemanticBackend: %v", err)
+	}
+	mgr := NewCollectionManager(backend)
+	if mgr.nativeJSON == nil {
+		_ = owner.Close()
+		t.Fatalf("expected nativeJSON manager to be active")
+	}
+
+	var typedMeta CollectionMeta
+	if err := json.Unmarshal([]byte(`{"name":"typed_anchor","options":{"document_format":"json","column_sidecars":{"columns":[{"name":"ts","path":"ts","owner":"typed_column_part","value_type":"int64"}]}}}`), &typedMeta); err != nil {
+		_ = owner.Close()
+		t.Fatalf("json.Unmarshal typedMeta: %v", err)
+	}
+	if _, err := mgr.nativeJSON.CreateCollection(typedMeta); err != nil {
+		_ = owner.Close()
+		t.Fatalf("CreateCollection typed_anchor: %v", err)
+	}
+	if _, err := mgr.nativeJSON.CreateCollection(CollectionMeta{
+		Name:    "docs_src",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+		Indexes: []IndexDefinition{{Name: "k_1", Field: "k", ValueType: IndexValueString}},
+	}); err != nil {
+		_ = owner.Close()
+		t.Fatalf("CreateCollection docs_src: %v", err)
+	}
+
+	if err := mgr.nativeJSON.InsertBatch("typed_anchor", [][]byte{[]byte("t1")}, [][]byte{[]byte(`{"ts":1}`)}); err != nil {
+		_ = owner.Close()
+		t.Fatalf("InsertBatch typed_anchor: %v", err)
+	}
+	if err := mgr.nativeJSON.InsertBatch("docs_src",
+		[][]byte{[]byte("d1"), []byte("d2")},
+		[][]byte{[]byte(`{"k":"alpha","v":1}`), []byte(`{"k":"beta","v":2}`)},
+	); err != nil {
+		_ = owner.Close()
+		t.Fatalf("InsertBatch docs_src: %v", err)
+	}
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var holdOnce sync.Once
+	restore := setColumnPhysicalAssetPreparationAfterPrepareTestHook(func(ColumnPublishPreparedAssets) error {
+		holdOnce.Do(func() {
+			close(entered)
+			<-release
+		})
+		return nil
+	})
+	defer restore()
+
+	ckptErrCh := make(chan error, 1)
+	go func() {
+		ckptErrCh <- owner.Checkpoint()
+	}()
+
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		close(release)
+		_ = owner.Close()
+		t.Fatalf("timed out waiting for checkpoint to pause at typed-asset preparation")
+	}
+
+	renameErrCh := make(chan error, 1)
+	go func() {
+		renameErrCh <- mgr.RenameCollection("docs_src", "docs_dst", false)
+	}()
+
+	// RenameCollection must wait for the in-flight checkpoint rather than racing
+	// ahead while the build holds docs_src's captured rootKey.
+	select {
+	case err := <-renameErrCh:
+		close(release)
+		_ = owner.Close()
+		t.Fatalf("RenameCollection completed while checkpoint was still paused (err=%v)", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	close(release)
+
+	if err := <-ckptErrCh; err != nil {
+		_ = owner.Close()
+		t.Fatalf("first Checkpoint: %v", err)
+	}
+	if err := <-renameErrCh; err != nil {
+		_ = owner.Close()
+		t.Fatalf("RenameCollection: %v", err)
+	}
+	if err := owner.Checkpoint(); err != nil {
+		_ = owner.Close()
+		t.Fatalf("second Checkpoint: %v", err)
+	}
+	if err := mgr.Close(); err != nil {
+		_ = owner.Close()
+		t.Fatalf("mgr.Close: %v", err)
+	}
+	if err := owner.Close(); err != nil {
+		t.Fatalf("owner.Close: %v", err)
+	}
+
+	owner2, err := treedb.Open(opts)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer func() { _ = owner2.Close() }()
+	backend2, err := owner2.NativeSemanticBackend()
+	if err != nil {
+		t.Fatalf("reopen NativeSemanticBackend: %v", err)
+	}
+	mgr2 := NewCollectionManager(backend2)
+	defer func() { _ = mgr2.Close() }()
+
+	if _, err := mgr2.OpenCollection("docs_src"); !errors.Is(err, ErrCollectionNotFound) {
+		t.Fatalf("reopen docs_src err=%v, want ErrCollectionNotFound", err)
+	}
+	dstCol, err := mgr2.OpenCollection("docs_dst")
+	if err != nil {
+		t.Fatalf("reopen docs_dst: %v", err)
+	}
+	if raw, err := dstCol.Get([]byte("d1")); err != nil || string(raw) != `{"k":"alpha","v":1}` {
+		t.Fatalf("reopen Get d1 = (%q, %v)", raw, err)
+	}
+	if raw, err := dstCol.Get([]byte("d2")); err != nil || string(raw) != `{"k":"beta","v":2}` {
+		t.Fatalf("reopen Get d2 = (%q, %v)", raw, err)
+	}
+	ids, err := dstCol.FindByIndex("k_1", "alpha")
+	if err != nil || len(ids) != 1 || !bytes.Equal(ids[0], []byte("d1")) {
+		t.Fatalf("reopen FindByIndex got (%q, %v), want ([d1], nil)", ids, err)
+	}
 }

@@ -393,7 +393,7 @@ func collectRetiringDomainsForCollection(m *CollectionManager, coord *collection
 
 // RenameCollection atomically renames a collection in the native COW catalog
 // state and persists the catalog delta through the native publication pipeline.
-func (m *NativeJSONManager) RenameCollection(from, to string, dropTarget bool) (resultErr error) {
+func (m *NativeJSONManager) RenameCollection(from, to string, dropTarget bool) error {
 	if m == nil || m.db == nil {
 		return backenddb.ErrClosed
 	}
@@ -406,9 +406,35 @@ func (m *NativeJSONManager) RenameCollection(from, to string, dropTarget bool) (
 	if err := m.db.PrepareNativeProducer(); err != nil {
 		return err
 	}
+	if collectionDBSchemaCoordinatorForDB(m.db) == nil {
+		return backenddb.ErrClosed
+	}
+
+	const maxAttempts = 8
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		// Drain any in-flight native checkpoint build and flush pending domain
+		// writes before re-keying collection metadata/roots. Otherwise an
+		// in-flight build that captured from's incarnation under the old
+		// collection-qualified rootKey could persist roots under from's name
+		// and hand them off into the renamed collection.
+		if err := m.db.SyncNativeSemanticPrefix(); err != nil && !errors.Is(err, backenddb.ErrNativeSemanticUnsupported) {
+			return err
+		}
+		retry, err := m.renameCollectionOnce(from, to, dropTarget)
+		if err == nil {
+			return nil
+		}
+		if !retry {
+			return err
+		}
+	}
+	return ErrConcurrentMutation
+}
+
+func (m *NativeJSONManager) renameCollectionOnce(from, to string, dropTarget bool) (retry bool, resultErr error) {
 	coord := collectionDBSchemaCoordinatorForDB(m.db)
 	if coord == nil {
-		return backenddb.ErrClosed
+		return false, backenddb.ErrClosed
 	}
 	coord.nativeCreateMu.Lock()
 	defer coord.nativeCreateMu.Unlock()
@@ -417,13 +443,13 @@ func (m *NativeJSONManager) RenameCollection(from, to string, dropTarget bool) (
 
 	capture, err := m.db.CaptureNativeSemanticState()
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer func() { resultErr = errors.Join(resultErr, capture.Close()) }()
 	basis := capture.State()
 	base, ok := basis.(*nativeEngineVersion)
 	if basis != nil && !ok {
-		return backenddb.ErrNativeSemanticUnsupported
+		return false, backenddb.ErrNativeSemanticUnsupported
 	}
 	if base == nil {
 		base, err = importNativeJSONCatalog(capture)
@@ -435,34 +461,40 @@ func (m *NativeJSONManager) RenameCollection(from, to string, dropTarget bool) (
 			}()
 		}
 		if err != nil {
-			return err
+			return false, err
 		}
 	}
 
 	existing, found := base.names.Get(from)
 	if !found || existing == nil {
-		return ErrCollectionNotFound
+		return false, ErrCollectionNotFound
 	}
 	target, targetFound := base.names.Get(to)
 	if targetFound && target != nil && !dropTarget {
-		return ErrCollectionExists
+		return false, ErrCollectionExists
+	}
+	// If a concurrent writer staged new pending mutations on from (or target)
+	// after SyncNativeSemanticPrefix returned, retry to flush them before
+	// re-keying so no checkpoint build can capture pending writes under from.
+	if existing.pending.Len() > 0 || (target != nil && target.pending.Len() > 0) {
+		return true, backenddb.ErrRootPublicationBasisMismatch
 	}
 
 	toMeta, err := normalizeCollectionMeta(rebindRenamedCollectionMeta(*existing.schema.meta, to))
 	if err != nil {
-		return err
+		return false, err
 	}
 	encodedMeta, err := encodeCollectionMeta(toMeta)
 	if err != nil {
-		return err
+		return false, err
 	}
 	counter, err := nativeCatalogIdentityRecord(base.nextIncarnation, true)
 	if err != nil {
-		return err
+		return false, err
 	}
 	identity, err := nativeCatalogIdentityRecord(existing.incarnation, false)
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	effectMap := make(map[string]memtable.COWMutation, 16)
@@ -538,7 +570,7 @@ func (m *NativeJSONManager) RenameCollection(from, to string, dropTarget bool) (
 		if next != nil {
 			err = errors.Join(err, finishPrivateNative(next.Release()))
 		}
-		return err
+		return false, err
 	}
 	native := &backenddb.NativePreparedPublication{
 		State:         next,
@@ -547,7 +579,7 @@ func (m *NativeJSONManager) RenameCollection(from, to string, dropTarget bool) (
 	}
 	payload, err := commitlog.EncodeCatalogRenameCollectionPayload(from, to, dropTarget)
 	if err != nil {
-		return errors.Join(err, cancelPrivateNativePublication(native))
+		return false, errors.Join(err, cancelPrivateNativePublication(native))
 	}
 	intent, err := m.db.NewTrustedCommandWALIntent(
 		commitlog.CommandKindCatalogRenameCollection,
@@ -556,7 +588,7 @@ func (m *NativeJSONManager) RenameCollection(from, to string, dropTarget bool) (
 		payload,
 	)
 	if err != nil {
-		return errors.Join(err, cancelPrivateNativePublication(native))
+		return false, errors.Join(err, cancelPrivateNativePublication(native))
 	}
 	result, err := m.db.WriteNativePublication(native, intent, false)
 	if !result.Consumed {
@@ -571,14 +603,17 @@ func (m *NativeJSONManager) RenameCollection(from, to string, dropTarget bool) (
 		}
 	}
 	if err != nil {
-		return err
+		if !result.Assigned && !result.LogicalInstalled && !result.Uncertain && errors.Is(err, backenddb.ErrRootPublicationBasisMismatch) {
+			return true, err
+		}
+		return false, err
 	}
 	m.openCache.Delete(from)
 	m.openCache.Delete(to)
 	if c := collectionSchemaCoordinatorForDBCollection(m.db, to); c != nil {
 		c.secondaryIndexCount.Store(int32(len(toMeta.Indexes)))
 	}
-	return nil
+	return false, nil
 }
 
 // prepareNativeCatalogRename builds the next nativeEngineVersion for renaming
