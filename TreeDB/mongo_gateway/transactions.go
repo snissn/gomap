@@ -188,7 +188,8 @@ func (m *mongoTxnManager) AbortAll() {
 }
 
 func (s *Server) dropTxnSessionsFromEndSessions(command wire.Document) {
-	if s == nil || s.txnMgr == nil {
+	mgr := s.txnManagerForServer()
+	if mgr == nil {
 		return
 	}
 	arr, ok := bson.Raw(command).Lookup("endSessions").ArrayOK()
@@ -210,7 +211,7 @@ func (s *Server) dropTxnSessionsFromEndSessions(command wire.Document) {
 		}
 		var uuid [16]byte
 		copy(uuid[:], data)
-		s.txnMgr.DropSession(uuid)
+		mgr.DropSession(uuid)
 	}
 }
 
