@@ -2281,3 +2281,102 @@ func TestEngineRowPatchRowEscapesBackslashColumnNames(t *testing.T) {
 		t.Fatalf("got = (%d, %d, %d), want (100, 20, 300)", got[0].Int64, got[1].Int64, got[2].Int64)
 	}
 }
+
+func TestTemplateV1UniqueIndexDistinguishesBytesFromBase64String(t *testing.T) {
+	_, mgr := openRowSchemaTestDB(t)
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name: "hetero_bin_str",
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatTemplateV1,
+		},
+		Indexes: []IndexDefinition{
+			{Name: "u_val", Field: "val", ValueType: IndexValueBSONOrderedV2, Unique: true},
+			{
+				Name:      "idx_val_desc",
+				ValueType: IndexValueBSONOrderedV2,
+				Components: []IndexComponent{
+					{Field: "val", Direction: IndexDirectionDescending},
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("hetero_bin_str")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	// Schemaless template-v1: []byte("abc") and string "YWJj" MUST have distinct
+	// BSONOrderedV2 index keys so unique index allows both under different doc IDs.
+	if _, err := col.InsertBatch(
+		[][]byte{[]byte("d_bytes")},
+		[][]byte{mustEncodeTemplateV1Val(t, []byte("abc"))},
+	); err != nil {
+		t.Fatalf("InsertBatch bytes: %v", err)
+	}
+	if _, err := col.InsertBatch(
+		[][]byte{[]byte("d_str")},
+		[][]byte{mustEncodeTemplateV1Val(t, "YWJj")},
+	); err != nil {
+		t.Fatalf("InsertBatch string YWJj must NOT conflict with []byte(abc): %v", err)
+	}
+	// Binary values containing NUL and non-UTF-8 bytes must also round-trip cleanly
+	// in ascending and descending BSONOrderedV2 indexes.
+	rawBin := []byte{0x00, 0xff, 0xfe, 0x00, 0x01}
+	if _, err := col.InsertBatch(
+		[][]byte{[]byte("d_raw")},
+		[][]byte{mustEncodeTemplateV1Val(t, rawBin)},
+	); err != nil {
+		t.Fatalf("InsertBatch raw binary: %v", err)
+	}
+	// Duplicate []byte("abc") must still fail unique index enforcement.
+	if _, err := col.InsertBatch(
+		[][]byte{[]byte("d_dup")},
+		[][]byte{mustEncodeTemplateV1Val(t, []byte("abc"))},
+	); err == nil {
+		t.Fatalf("expected unique conflict on duplicate []byte(abc), got nil")
+	}
+
+	// Verify RunCoveringIndexQuery DISTINCT on both ascending and descending indexes
+	// decodes distinct string "YWJj" and binary []byte("abc") / rawBin losslessly.
+	for _, idxName := range []string{"u_val", "idx_val_desc"} {
+		res, err := col.RunCoveringIndexQuery(context.Background(), CoveringIndexQueryRequest{
+			IndexName:       idxName,
+			Kind:            CoveringIndexQueryDistinct,
+			Lower:           IndexRangeBound{Unbounded: true},
+			Upper:           IndexRangeBound{Unbounded: true},
+			TargetComponent: 0,
+		})
+		if err != nil {
+			t.Fatalf("RunCoveringIndexQuery(%s): %v", idxName, err)
+		}
+		if len(res.DistinctValues) != 3 {
+			t.Fatalf("%s DistinctValues len=%d (%+v), want 3", idxName, len(res.DistinctValues), res.DistinctValues)
+		}
+		var sawStr, sawABC, sawRaw bool
+		for _, dv := range res.DistinctValues {
+			if dv.Kind == ProjectedScalarString && dv.String == "YWJj" {
+				sawStr = true
+			}
+			if dv.Kind == ProjectedScalarBytes && dv.String == "abc" {
+				sawABC = true
+			}
+			if dv.Kind == ProjectedScalarBytes && dv.String == string(rawBin) {
+				sawRaw = true
+			}
+		}
+		if !sawStr || !sawABC || !sawRaw {
+			t.Fatalf("%s missing distinct values: sawStr=%v sawABC=%v sawRaw=%v vals=%+v", idxName, sawStr, sawABC, sawRaw, res.DistinctValues)
+		}
+	}
+}
+
+func mustEncodeTemplateV1Val(t *testing.T, val any) []byte {
+	t.Helper()
+	encoded, err := EncodeTemplateV1Document([]string{"val"}, []any{val})
+	if err != nil {
+		t.Fatalf("EncodeTemplateV1Document: %v", err)
+	}
+	return encoded
+}

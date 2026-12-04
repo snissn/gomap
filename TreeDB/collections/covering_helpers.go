@@ -683,6 +683,13 @@ func planCoveringCountQuery(meta CollectionMeta, filter DocumentFilter, limit in
 	}
 	// All predicates must target the same field with supported range/eq operators.
 	targetField := filter.Predicates[0].Field
+	if meta.Options.RowSchema != nil {
+		for _, col := range meta.Options.RowSchema.Columns {
+			if col.Name == targetField && col.Type == RowColBytes {
+				return CoveringIndexQueryRequest{}, false, false
+			}
+		}
+	}
 	for _, p := range filter.Predicates {
 		if p.Field != targetField {
 			return CoveringIndexQueryRequest{}, false, false

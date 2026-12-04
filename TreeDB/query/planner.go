@@ -796,16 +796,17 @@ func isBSONDocFormat(fmt collections.DocumentFormat) bool {
 	return strings.EqualFold(string(fmt), string(collections.DocumentFormatBSON))
 }
 
-func isRowSchemaBytesField(meta collections.CollectionMeta, field string) bool {
-	if meta.Options.RowSchema == nil {
-		return false
-	}
-	for _, col := range meta.Options.RowSchema.Columns {
-		if col.Name == field && col.Type == collections.RowColBytes {
-			return true
-		}
-	}
-	return false
+const (
+	// uint64 values above math.MaxInt64 project to float64 in [2^63, 2^64]
+	// (row_field_projector.go) while BSONOrderedV2 indexes retain exact decimal
+	// unsigned integers. Decline BSONOrderedV2 predicate pushdown for float64
+	// literals inside this rounding range so indexed and unindexed queries match.
+	uint64ProjectedFloatMin = 9223372036854775808.0  // 2^63
+	uint64ProjectedFloatMax = 18446744073709551616.0 // 2^64 (float64(math.MaxUint64))
+)
+
+func float64OverlapsProjectedUint64(f float64) bool {
+	return f >= uint64ProjectedFloatMin && f <= uint64ProjectedFloatMax
 }
 
 // valueCompatibleForIndexEquality reports whether an equality/IN literal v can
@@ -819,6 +820,9 @@ func valueCompatibleForIndexEquality(vt collections.IndexValueType, docFmt colle
 	// but is indexed under the BSON DateTime tag rather than Number, so numeric
 	// index equality/IN would miss matching DateTime documents.
 	if isBSONDocFormat(docFmt) && (v.Kind == KindInt64 || v.Kind == KindFloat64) {
+		return false
+	}
+	if vt == collections.IndexValueBSONOrderedV2 && v.Kind == KindFloat64 && float64OverlapsProjectedUint64(v.F64) {
 		return false
 	}
 	return true
@@ -838,7 +842,7 @@ func valueCompatibleWithIndexType(vt collections.IndexValueType, v Value) bool {
 	switch vt {
 	case collections.IndexValueBSONOrderedV2:
 		switch v.Kind {
-		case KindInt64, KindString, KindBool:
+		case KindInt64, KindString, KindBytes, KindBool:
 			return true
 		case KindFloat64:
 			return !math.IsNaN(v.F64)
@@ -911,14 +915,12 @@ func (cp *CompiledPlan) extractIndexPredicates(meta collections.CollectionMeta) 
 		// Try to match leading equality prefix + optional trailing eq/in/range.
 		var prefix []any
 		var pushed []string
+		var idxUsedFields []string
 		matchedAny := false
 		var pred collections.IndexedScalarPredicate
 		pred.IndexName = idx.Name
 
 		for ci, field := range comps {
-			if isRowSchemaBytesField(meta, field) {
-				break
-			}
 			cs := byField[field]
 			if len(cs) == 0 {
 				break
@@ -961,10 +963,10 @@ func (cp *CompiledPlan) extractIndexPredicates(meta collections.CollectionMeta) 
 				if !valueCompatibleForIndexEquality(idx.ValueType, meta.Options.DocumentFormat, *eqVal) {
 					break
 				}
-				usedConstraints[field] = true
+				idxUsedFields = append(idxUsedFields, field)
 				pushed = append(pushed, fmt.Sprintf("%s == %v", field, ValueToAny(*eqVal)))
 				matchedAny = true
-				if ci == len(comps)-1 || len(byField[comps[ci+1]]) == 0 || isRowSchemaBytesField(meta, comps[ci+1]) {
+				if ci == len(comps)-1 || len(byField[comps[ci+1]]) == 0 {
 					pred.Op = collections.IndexedPredicateEq
 					pred.Prefix = prefix
 					pred.Value = ValueToAny(*eqVal)
@@ -985,7 +987,7 @@ func (cp *CompiledPlan) extractIndexPredicates(meta collections.CollectionMeta) 
 				if !allCompat {
 					break
 				}
-				usedConstraints[field] = true
+				idxUsedFields = append(idxUsedFields, field)
 				vals := make([]any, len(inVals))
 				for i, v := range inVals {
 					vals[i] = ValueToAny(v)
@@ -1005,17 +1007,17 @@ func (cp *CompiledPlan) extractIndexPredicates(meta collections.CollectionMeta) 
 				if idx.ValueType != collections.IndexValueBSONOrderedV2 || isBSONDocFormat(meta.Options.DocumentFormat) {
 					break
 				}
-				if (lowerVal != nil && !valueCompatibleWithIndexType(idx.ValueType, *lowerVal)) ||
-					(upperVal != nil && !valueCompatibleWithIndexType(idx.ValueType, *upperVal)) {
+				if (lowerVal != nil && (!valueCompatibleWithIndexType(idx.ValueType, *lowerVal) || (lowerVal.Kind == KindFloat64 && float64OverlapsProjectedUint64(lowerVal.F64)))) ||
+					(upperVal != nil && (!valueCompatibleWithIndexType(idx.ValueType, *upperVal) || (upperVal.Kind == KindFloat64 && float64OverlapsProjectedUint64(upperVal.F64)))) {
 					break
 				}
-				usedConstraints[field] = true
+				idxUsedFields = append(idxUsedFields, field)
 				pred.Op = collections.IndexedPredicateRange
 				pred.Prefix = prefix
 				pred.Lower = lower
 				pred.Upper = upper
 				// BSONOrderedV2 indexes order heterogeneous types (Missing < Null <
-				// Number < String < Bool), so range scans with an unbounded lower or
+				// Number < String < Binary < Bool), so range scans with an unbounded lower or
 				// upper end can visit Null/Missing or other-typed entries that SQL or
 				// Mongo comparison semantics must exclude via residual evaluation.
 				if idx.ValueType == collections.IndexValueBSONOrderedV2 {
@@ -1028,7 +1030,15 @@ func (cp *CompiledPlan) extractIndexPredicates(meta collections.CollectionMeta) 
 			break
 		}
 
+		if matchedAny && pred.Op == "" && len(prefix) > 0 {
+			pred.Op = collections.IndexedPredicateEq
+			pred.Value = prefix[len(prefix)-1]
+			pred.Prefix = prefix[:len(prefix)-1]
+		}
 		if matchedAny && pred.Op != "" {
+			for _, f := range idxUsedFields {
+				usedConstraints[f] = true
+			}
 			cp.indexPreds = append(cp.indexPreds, pred)
 			cp.explain.SelectedIndexes = append(cp.explain.SelectedIndexes, idx.Name)
 			cp.explain.PushedPredicates = append(cp.explain.PushedPredicates, pushed...)
@@ -1392,21 +1402,6 @@ func (cp *CompiledPlan) tryPlanCoveringIndex(meta collections.CollectionMeta) bo
 		wantKind != collections.CoveringIndexQueryCount {
 		return false
 	}
-	// On RowSchema collections, RowColBytes columns are indexed as base64 strings
-	// in BSONOrderedV2 while row scans project native KindBytes. Decline
-	// value-returning covering plans (DISTINCT/MIN/MAX/GROUP BY) whenever any
-	// returned target or group-by field is a RowColBytes column so results match
-	// scan types and ordering 1-for-1 (COUNT(*) remains eligible).
-	if meta.Options.RowSchema != nil && wantKind != collections.CoveringIndexQueryCount {
-		if wantTargetField != "" && isRowSchemaBytesField(meta, wantTargetField) {
-			return false
-		}
-		for _, gf := range wantGroupFields {
-			if isRowSchemaBytesField(meta, gf) {
-				return false
-			}
-		}
-	}
 	// When a tight custom MaxMemoryBytes budget is configured, stream DISTINCT and
 	// GROUP BY through the memory-bounded scan/group-table executor rather than
 	// materializing all index groups upfront in RunCoveringIndexQuery.
@@ -1436,10 +1431,6 @@ func (cp *CompiledPlan) tryPlanCoveringIndex(meta collections.CollectionMeta) bo
 		for ci, f := range comps {
 			cs := byField[f]
 			if len(cs) == 0 {
-				break
-			}
-			if isRowSchemaBytesField(meta, f) {
-				validFilter = false
 				break
 			}
 			var eqVal *Value

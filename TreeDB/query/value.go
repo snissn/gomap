@@ -235,6 +235,8 @@ func ValueFromCoveringIndexValue(cv collections.CoveringIndexValue) Value {
 		return Float64Value(cv.Float64)
 	case collections.ProjectedScalarString:
 		return StringValue(cv.String)
+	case collections.ProjectedScalarBytes:
+		return BytesValue([]byte(cv.String))
 	default:
 		return NullValue()
 	}

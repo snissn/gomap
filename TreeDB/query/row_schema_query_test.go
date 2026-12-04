@@ -167,8 +167,8 @@ func TestEngineRowBytesCoveringDistinctMatchesScan(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Compile: %v", err)
 	}
-	if cp.Explain().Route == query.RouteCoveringIndex {
-		t.Fatalf("expected non-covering route for RowColBytes DISTINCT, got %s", cp.Explain().Route)
+	if cp.Explain().Route != query.RouteCoveringIndex {
+		t.Fatalf("expected RouteCoveringIndex for RowColBytes DISTINCT with native binary tag, got %s", cp.Explain().Route)
 	}
 	res, err := cp.Execute(context.Background())
 	if err != nil {
@@ -264,9 +264,7 @@ func TestEngineRowBytesIndexPredicatesDoNotMatchStrings(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Compile: %v", err)
 			}
-			if cp.Explain().Route == query.RouteIndexedRowScan {
-				t.Fatalf("expected non-indexed route for RowColBytes string predicate, got %+v", cp.Explain())
-			}
+			// Binary tag 0x50 is distinct from String tag 0x30; indexed or scan must return 0 rows.
 			res, err := cp.Execute(context.Background())
 			if err != nil {
 				t.Fatalf("Execute: %v", err)
@@ -288,9 +286,7 @@ func TestEngineRowBytesIndexPredicatesDoNotMatchStrings(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Compile filtered count: %v", err)
 	}
-	if cpCnt.Explain().Route == query.RouteCoveringIndex {
-		t.Fatalf("expected non-covering route for RowColBytes filtered COUNT(*), got %+v", cpCnt.Explain())
-	}
+	// Binary tag 0x50 does not match String tag 0x30 even via covering index.
 	resCnt, err := cpCnt.Execute(context.Background())
 	if err != nil {
 		t.Fatalf("Execute filtered count: %v", err)
@@ -371,5 +367,192 @@ func TestEngineRowBytesIndexPredicatesDoNotMatchStrings(t *testing.T) {
 	}
 	if len(resJoin.Rows) != 1 || len(resJoin.Rows[0].Values[0].Elems) != 0 {
 		t.Fatalf("lookup join string vs RowColBytes = %+v, want empty matches", resJoin.Rows)
+	}
+}
+
+func TestEngineRowUint64ProjectedFloatPredicateParity(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+
+	opts, err := collections.NewRowCollectionOptionsWithSchema(collections.DocumentFormatTemplateV1, &collections.RowSchema{
+		Columns: []collections.RowColumnDef{
+			{Name: "status", Type: collections.RowColString, Nullable: false},
+			{Name: "u", Type: collections.RowColUint64, Nullable: false},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewRowCollectionOptionsWithSchema: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "row_u64_unindexed",
+		Options: opts,
+	}); err != nil {
+		t.Fatalf("CreateCollection unindexed: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "row_u64_indexed",
+		Options: opts,
+		Indexes: []collections.IndexDefinition{
+			{Name: "idx_u", Field: "u", ValueType: collections.IndexValueBSONOrderedV2},
+			{
+				Name:      "idx_status_u",
+				ValueType: collections.IndexValueBSONOrderedV2,
+				Components: []collections.IndexComponent{
+					{Field: "status", Direction: collections.IndexDirectionAscending},
+					{Field: "u", Direction: collections.IndexDirectionAscending},
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection indexed: %v", err)
+	}
+
+	uCol, err := mgr.OpenCollection("row_u64_unindexed")
+	if err != nil {
+		t.Fatalf("OpenCollection unindexed: %v", err)
+	}
+	iCol, err := mgr.OpenCollection("row_u64_indexed")
+	if err != nil {
+		t.Fatalf("OpenCollection indexed: %v", err)
+	}
+
+	ids := [][]byte{[]byte("r1"), []byte("r2")}
+	rows := [][]collections.RowValue{
+		{collections.RowString("ok"), collections.RowUint64(9223372036854775809)},
+		{collections.RowString("ok"), collections.RowUint64(42)},
+	}
+	if _, err := uCol.InsertRowBatch(ids, rows); err != nil {
+		t.Fatalf("InsertRowBatch unindexed: %v", err)
+	}
+	if _, err := iCol.InsertRowBatch(ids, rows); err != nil {
+		t.Fatalf("InsertRowBatch indexed: %v", err)
+	}
+
+	rounded := float64(uint64(9223372036854775809)) // 9223372036854775808.0
+	for _, tc := range []struct {
+		name    string
+		filter  *query.Expr
+		wantIDs []string
+	}{
+		{
+			name:    "eq_rounded_float64",
+			filter:  query.Eq(query.Field("u"), query.Lit(query.Float64Value(rounded))),
+			wantIDs: []string{"r1"},
+		},
+		{
+			name:    "in_rounded_float64",
+			filter:  query.In(query.Field("u"), query.Float64Value(rounded)),
+			wantIDs: []string{"r1"},
+		},
+		{
+			name:    "lte_rounded_float64",
+			filter:  query.Lte(query.Field("u"), query.Lit(query.Float64Value(rounded))),
+			wantIDs: []string{"r1", "r2"},
+		},
+		{
+			name: "compound_status_and_rounded_float64",
+			filter: query.And(
+				query.Eq(query.Field("status"), query.Lit(query.StringValue("ok"))),
+				query.Eq(query.Field("u"), query.Lit(query.Float64Value(rounded))),
+			),
+			wantIDs: []string{"r1"},
+		},
+		{
+			name:    "exact_int64_fast_path",
+			filter:  query.Eq(query.Field("u"), query.Lit(query.Int64Value(42))),
+			wantIDs: []string{"r2"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			plan := query.QueryPlan{
+				Filter:      tc.filter,
+				PostProject: []query.NamedExpr{{Name: "id", Expr: query.Field("_id")}},
+				OrderBy:     []query.OrderBySpec{{Field: "id"}},
+			}
+			planU := plan
+			planU.CollectionName = "row_u64_unindexed"
+			cpU, err := query.Compile(uCol, mgr, planU, query.QueryOptions{Workers: 1})
+			if err != nil {
+				t.Fatalf("Compile unindexed: %v", err)
+			}
+			resU, err := cpU.Execute(context.Background())
+			if err != nil {
+				t.Fatalf("Execute unindexed: %v", err)
+			}
+
+			planI := plan
+			planI.CollectionName = "row_u64_indexed"
+			cpI, err := query.Compile(iCol, mgr, planI, query.QueryOptions{Workers: 1})
+			if err != nil {
+				t.Fatalf("Compile indexed: %v", err)
+			}
+			resI, err := cpI.Execute(context.Background())
+			if err != nil {
+				t.Fatalf("Execute indexed: %v", err)
+			}
+			if tc.name == "exact_int64_fast_path" && cpI.Explain().Route != query.RouteIndexedRowScan {
+				t.Fatalf("expected RouteIndexedRowScan for int64=42, got %+v", cpI.Explain())
+			}
+			if tc.name == "compound_status_and_rounded_float64" && cpI.Explain().Route != query.RouteIndexedRowScan {
+				t.Fatalf("expected RouteIndexedRowScan for leading status predicate, got %+v", cpI.Explain())
+			}
+			if len(resU.Rows) != len(tc.wantIDs) || len(resI.Rows) != len(tc.wantIDs) {
+				t.Fatalf("row count mismatch: unindexed=%d indexed=%d want=%d", len(resU.Rows), len(resI.Rows), len(tc.wantIDs))
+			}
+			for i, want := range tc.wantIDs {
+				if resU.Rows[i].Values[0].AsString() != want || resI.Rows[i].Values[0].AsString() != want {
+					t.Fatalf("row %d mismatch: unindexed=%q indexed=%q want=%q", i, resU.Rows[i].Values[0].AsString(), resI.Rows[i].Values[0].AsString(), want)
+				}
+			}
+		})
+	}
+
+	// Filtered COUNT(*) with rounded float64 must also match unindexed scan (=1).
+	cpCnt, err := query.Compile(iCol, mgr, query.QueryPlan{
+		CollectionName: "row_u64_indexed",
+		Filter:         query.Eq(query.Field("u"), query.Lit(query.Float64Value(rounded))),
+		GroupBy:        &query.GroupBySpec{Aggs: []query.AggSpec{{Name: "cnt", Op: query.AggCountStar}}},
+	}, query.QueryOptions{Workers: 1})
+	if err != nil {
+		t.Fatalf("Compile count: %v", err)
+	}
+	resCnt, err := cpCnt.Execute(context.Background())
+	if err != nil {
+		t.Fatalf("Execute count: %v", err)
+	}
+	if len(resCnt.Rows) != 1 || resCnt.Rows[0].Values[0].I64 != 1 {
+		t.Fatalf("filtered COUNT(*) = %+v, want 1", resCnt.Rows)
+	}
+
+	// Lookup join with rounded float64 local key must match foreign uint64=9223372036854775809.
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "local_f64_keys"}); err != nil {
+		t.Fatalf("CreateCollection local_f64_keys: %v", err)
+	}
+	localCol, err := mgr.OpenCollection("local_f64_keys")
+	if err != nil {
+		t.Fatalf("OpenCollection local_f64_keys: %v", err)
+	}
+	if _, err := localCol.InsertBatch([][]byte{[]byte("l1")}, [][]byte{[]byte(`{"k":9223372036854775808.0}`)}); err != nil {
+		t.Fatalf("InsertBatch local_f64_keys: %v", err)
+	}
+	cpJoin, err := query.Compile(localCol, mgr, query.QueryPlan{
+		CollectionName: "local_f64_keys",
+		Lookup: &query.LookupSpec{
+			ForeignCollection: "row_u64_indexed",
+			LocalField:        "k",
+			ForeignField:      "u",
+			As:                "matches",
+		},
+		PostProject: []query.NamedExpr{{Name: "matches", Expr: query.Field("matches")}},
+	}, query.QueryOptions{Workers: 1})
+	if err != nil {
+		t.Fatalf("Compile join: %v", err)
+	}
+	resJoin, err := cpJoin.Execute(context.Background())
+	if err != nil {
+		t.Fatalf("Execute join: %v", err)
+	}
+	if len(resJoin.Rows) != 1 || len(resJoin.Rows[0].Values[0].Elems) != 1 {
+		t.Fatalf("lookup join rounded float64 vs uint64 = %+v, want 1 match", resJoin.Rows)
 	}
 }

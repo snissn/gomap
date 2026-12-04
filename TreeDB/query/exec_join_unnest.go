@@ -368,11 +368,7 @@ func (cp *CompiledPlan) applyLookup(
 	}
 
 	// Check which lookup strategy applies.
-	foreignMeta := foreignCol.Meta()
-	foreignIdxName, foreignIdxVT := findSingleOrPrefixIndex(foreignMeta, spec.ForeignField)
-	if foreignIdxName != "" && isRowSchemaBytesField(foreignMeta, spec.ForeignField) {
-		foreignIdxName = ""
-	}
+	foreignIdxName, foreignIdxVT := findSingleOrPrefixIndex(foreignCol.Meta(), spec.ForeignField)
 	if foreignIdxName != "" {
 		for _, k := range uniqueKeys {
 			if !valueCompatibleForIndexEquality(foreignIdxVT, foreignFmt, k) {

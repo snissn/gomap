@@ -2,7 +2,6 @@ package collections
 
 import (
 	"bytes"
-	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -65,7 +64,7 @@ func (v CoveringIndexValue) equal(other CoveringIndexValue) bool {
 			return true
 		}
 		return v.Float64 == other.Float64
-	case ProjectedScalarString:
+	case ProjectedScalarString, ProjectedScalarBytes:
 		return v.String == other.String
 	default:
 		return v.String == other.String
@@ -262,16 +261,16 @@ func compareCoveringNumericValues(a, b CoveringIndexValue) (int, bool) {
 
 // coveringValueTypeRank returns the canonical BSON ordered-v2 cross-type sort
 // rank matching bson_index_key_codec_v2.go tag ordering:
-// Missing < Null < Number < String < ObjectID < Bool < DateTime < Timestamp.
+// Missing < Null < Number < String < Binary < ObjectID < Bool < DateTime < Timestamp.
 func coveringValueTypeRank(v CoveringIndexValue) int {
 	if v.IsBSONTimestamp {
-		return 7
+		return 8
 	}
 	if v.IsTime {
-		return 6
+		return 7
 	}
 	if v.IsObjectID {
-		return 4
+		return 5
 	}
 	if v.IsDecimal {
 		return 2
@@ -285,10 +284,12 @@ func coveringValueTypeRank(v CoveringIndexValue) int {
 		return 2
 	case ProjectedScalarString:
 		return 3
+	case ProjectedScalarBytes:
+		return 4
 	case ProjectedScalarBool:
-		return 5
+		return 6
 	default:
-		return 8
+		return 9
 	}
 }
 
@@ -349,7 +350,7 @@ func compareCoveringIndexValues(a, b CoveringIndexValue) (int, bool) {
 			return -c, ok
 		}
 		return 0, false
-	case 3, 4:
+	case 3, 4, 5:
 		if a.String < b.String {
 			return -1, true
 		}
@@ -357,7 +358,7 @@ func compareCoveringIndexValues(a, b CoveringIndexValue) (int, bool) {
 			return 1, true
 		}
 		return 0, true
-	case 5:
+	case 6:
 		if a.Bool == b.Bool {
 			return 0, true
 		}
@@ -365,7 +366,7 @@ func compareCoveringIndexValues(a, b CoveringIndexValue) (int, bool) {
 			return -1, true
 		}
 		return 1, true
-	case 6:
+	case 7:
 		if a.Timestamp < b.Timestamp {
 			return -1, true
 		}
@@ -373,7 +374,7 @@ func compareCoveringIndexValues(a, b CoveringIndexValue) (int, bool) {
 			return 1, true
 		}
 		return 0, true
-	case 7:
+	case 8:
 		if a.TimestampT < b.TimestampT {
 			return -1, true
 		}
@@ -410,7 +411,32 @@ func appendAnyIndexKeyComponentV2(dst []byte, value any, found bool) ([]byte, []
 		}
 		return appendBSONIndexKeyComponentV2(dst, bson.RawValue{Type: bson.TypeBoolean, Value: []byte{b}})
 	case []byte:
-		return appendAnyIndexKeyComponentV2(dst, base64.StdEncoding.EncodeToString(v), true)
+		start := len(dst)
+		if start > math.MaxInt-bsonIndexKeyComponentV2MaxBytes {
+			return dst, nil, errBSONIndexKeyV2TooLarge
+		}
+		if len(v) > bsonIndexKeyComponentV2MaxBytes-4 {
+			return dst, nil, fmt.Errorf("%w: binary length %d", errBSONIndexKeyV2TooLarge, len(v))
+		}
+		escapedLen := len(v)
+		for i := 0; i < len(v); i++ {
+			if v[i] == 0 {
+				escapedLen++
+			}
+		}
+		if escapedLen > bsonIndexKeyComponentV2MaxBytes-4 {
+			return dst, nil, fmt.Errorf("%w: escaped binary length %d", errBSONIndexKeyV2TooLarge, escapedLen)
+		}
+		dst = append(dst, bsonIndexKeyComponentV2AscendingMarker, bsonIndexKeyTagBinaryV2)
+		for i := 0; i < len(v); i++ {
+			if v[i] == 0 {
+				dst = append(dst, 0, 0xff)
+			} else {
+				dst = append(dst, v[i])
+			}
+		}
+		dst = append(dst, 0, 0)
+		return dst, dst[start:len(dst):len(dst)], nil
 	case string:
 		if !utf8.ValidString(v) {
 			return dst, nil, fmt.Errorf("%w: invalid UTF-8 string", errBSONIndexKeyV2Malformed)
@@ -927,6 +953,8 @@ func decodeBSONIndexKeyValueV2(encoded []byte) (CoveringIndexValue, int, error) 
 		return CoveringIndexValue{Kind: ProjectedScalarBool, Bool: decoded.Canonical == "true"}, consumed, nil
 	case bsonIndexKeyKindStringV2:
 		return CoveringIndexValue{Kind: ProjectedScalarString, String: decoded.Canonical}, consumed, nil
+	case bsonIndexKeyKindBinaryV2:
+		return CoveringIndexValue{Kind: ProjectedScalarBytes, String: decoded.Canonical}, consumed, nil
 	case bsonIndexKeyKindObjectIDV2:
 		return CoveringIndexValue{Kind: ProjectedScalarString, String: decoded.Canonical, IsObjectID: true}, consumed, nil
 	case bsonIndexKeyKindDateTimeV2:
