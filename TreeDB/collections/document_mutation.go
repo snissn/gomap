@@ -676,9 +676,16 @@ func (c *Collection) MutateByFilter(ctx context.Context, filter DocumentFilter, 
 				},
 			})
 		}
-		results, err := c.UpdateBatch(items)
+		results, batched, err := c.UpdateBatchIfNoSecondaryUniqueIndexChanges(items)
 		if err != nil {
 			return total.result(), err
+		}
+		if !batched {
+			clear(matchedFlags)
+			results, err = c.UpdateBatch(items)
+			if err != nil {
+				return total.result(), err
+			}
 		}
 		for i, r := range results {
 			if r.Matched && matchedFlags[i] {
