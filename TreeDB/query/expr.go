@@ -1603,7 +1603,8 @@ func compileCachedRegexp(pat string) (*regexp.Regexp, error) {
 	if ok {
 		return re, nil
 	}
-	re, err := regexp.Compile(pat)
+	ownedPat := strings.Clone(pat)
+	re, err := regexp.Compile(ownedPat)
 	if err != nil {
 		return nil, err
 	}
@@ -1613,7 +1614,7 @@ func compileCachedRegexp(pat string) (*regexp.Regexp, error) {
 	} else if len(regexpCache.m) >= regexpCacheMaxEntries {
 		clear(regexpCache.m)
 	}
-	regexpCache.m[pat] = re
+	regexpCache.m[ownedPat] = re
 	regexpCache.mu.Unlock()
 	return re, nil
 }
@@ -1667,6 +1668,57 @@ func parse4Digits(a, b, c, d byte) (int, bool) {
 	return int(a-'0')*1000 + int(b-'0')*100 + int(c-'0')*10 + int(d-'0'), true
 }
 
+func daysInMonth(year, month int) int {
+	switch month {
+	case 4, 6, 9, 11:
+		return 30
+	case 2:
+		if (year%4 == 0 && year%100 != 0) || year%400 == 0 {
+			return 29
+		}
+		return 28
+	default:
+		return 31
+	}
+}
+
+func validASCIIDateTimeSuffix(b []byte) bool {
+	if len(b) == 0 {
+		return true
+	}
+	if b[0] == '.' {
+		i := 1
+		for i < len(b) && b[i] >= '0' && b[i] <= '9' {
+			i++
+		}
+		if i == 1 {
+			return false
+		}
+		b = b[i:]
+		if len(b) == 0 {
+			return true
+		}
+	}
+	switch b[0] {
+	case 'Z', 'z':
+		return len(b) == 1
+	case '+', '-':
+		if len(b) == 6 && b[3] == ':' {
+			h, hok := parse2Digits(b[1], b[2])
+			m, mok := parse2Digits(b[4], b[5])
+			return hok && mok && h <= 23 && m <= 59
+		}
+		if len(b) == 5 {
+			h, hok := parse2Digits(b[1], b[2])
+			m, mok := parse2Digits(b[3], b[4])
+			return hok && mok && h <= 23 && m <= 59
+		}
+		return false
+	default:
+		return false
+	}
+}
+
 func parseASCIIDate(b []byte) (year, month, day int, ok bool) {
 	if len(b) != 10 || b[4] != '-' || b[7] != '-' {
 		return 0, 0, 0, false
@@ -1680,7 +1732,7 @@ func parseASCIIDate(b []byte) (year, month, day int, ok bool) {
 		return 0, 0, 0, false
 	}
 	d, ok := parse2Digits(b[8], b[9])
-	if !ok || d < 1 || d > 31 {
+	if !ok || d < 1 || d > daysInMonth(y, mo) {
 		return 0, 0, 0, false
 	}
 	return y, mo, d, true
@@ -1699,7 +1751,7 @@ func parseASCIIDateTimePrefix(b []byte) (year, month, day, hour, min, sec int, s
 		return 0, 0, 0, 0, 0, 0, 0, false
 	}
 	d, ok := parse2Digits(b[8], b[9])
-	if !ok || d < 1 || d > 31 {
+	if !ok || d < 1 || d > daysInMonth(y, mo) {
 		return 0, 0, 0, 0, 0, 0, 0, false
 	}
 	h, ok := parse2Digits(b[11], b[12])
@@ -1712,6 +1764,9 @@ func parseASCIIDateTimePrefix(b []byte) (year, month, day, hour, min, sec int, s
 	}
 	s, ok := parse2Digits(b[17], b[18])
 	if !ok || s > 59 {
+		return 0, 0, 0, 0, 0, 0, 0, false
+	}
+	if !validASCIIDateTimeSuffix(b[19:]) {
 		return 0, 0, 0, 0, 0, 0, 0, false
 	}
 	return y, mo, d, h, mi, s, b[10], true

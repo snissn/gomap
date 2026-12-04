@@ -43,6 +43,7 @@ func TestDateTruncScalar(t *testing.T) {
 		{"day_rfc3339", " day ", query.StringValue("2013-07-14T12:34:56+02:00"), "2013-07-14T00:00:00"},
 		{"month_date_only", "month", query.StringValue("2013-07-14"), "2013-07-01 00:00:00"},
 		{"year_date_only", "year", query.StringValue("2013-07-14"), "2013-01-01 00:00:00"},
+		{"leap_day", "day", query.StringValue("2012-02-29"), "2012-02-29 00:00:00"},
 		{"minute_unix_int", "minute", query.Int64Value(1373805296), "2013-07-14 12:34:00"},
 	}
 
@@ -74,12 +75,16 @@ func TestDateTruncScalar(t *testing.T) {
 		}
 	})
 
-	// NULL and unparseable inputs.
+	// NULL and unparseable inputs (including invalid calendar dates and trailing junk).
 	t.Run("null_and_invalid_ts", func(t *testing.T) {
 		for _, expr := range []*query.Expr{
 			query.Call("DATE_TRUNC", query.Lit(query.StringValue("minute")), query.Lit(query.NullValue())),
 			query.Call("DATE_TRUNC", query.Lit(query.NullValue()), query.Lit(query.StringValue("2013-07-14 12:34:56"))),
 			query.Call("DATE_TRUNC", query.Lit(query.StringValue("minute")), query.Lit(query.StringValue("not-a-timestamp"))),
+			query.Call("DATE_TRUNC", query.Lit(query.StringValue("minute")), query.Lit(query.StringValue("2013-07-14 12:34:56junk"))),
+			query.Call("DATE_TRUNC", query.Lit(query.StringValue("minute")), query.Lit(query.StringValue("2013-02-31 12:34:56"))),
+			query.Call("DATE_TRUNC", query.Lit(query.StringValue("day")), query.Lit(query.StringValue("2013-02-29"))),
+			query.Call("DATE_TRUNC", query.Lit(query.StringValue("minute")), query.Lit(query.StringValue("2013-07-14T12:34:56+25:00"))),
 		} {
 			got, err := evalTestExpr(t, expr, slots, nil)
 			if err != nil {
@@ -150,9 +155,17 @@ func TestExtractScalar(t *testing.T) {
 	}
 
 	t.Run("null_and_errors", func(t *testing.T) {
-		got, err := evalTestExpr(t, query.Call("EXTRACT", query.Lit(query.StringValue("minute")), query.Lit(query.NullValue())), slots, nil)
-		if err != nil || !got.IsNullOrMissing() {
-			t.Fatalf("expected NULL, got (%v, %v)", got, err)
+		for _, expr := range []*query.Expr{
+			query.Call("EXTRACT", query.Lit(query.StringValue("minute")), query.Lit(query.NullValue())),
+			query.Call("EXTRACT", query.Lit(query.StringValue("minute")), query.Lit(query.StringValue("2013-07-14 12:34:56junk"))),
+			query.Call("EXTRACT", query.Lit(query.StringValue("day")), query.Lit(query.StringValue("2013-02-31 12:34:56"))),
+			query.Call("EXTRACT", query.Lit(query.StringValue("day")), query.Lit(query.StringValue("2013-02-29"))),
+			query.Call("EXTRACT", query.Lit(query.StringValue("minute")), query.Lit(query.StringValue("2013-07-14T12:34:56+25:00"))),
+		} {
+			got, err := evalTestExpr(t, expr, slots, nil)
+			if err != nil || !got.IsNullOrMissing() {
+				t.Fatalf("expected NULL, got (%v, %v)", got, err)
+			}
 		}
 		if _, err := query.CompileExpr(query.Call("EXTRACT", query.Lit(query.StringValue("century")), query.Field("ts")), func(string) int { return 0 }, nil); !errors.Is(err, query.ErrUnsupportedPlan) {
 			t.Fatalf("expected ErrUnsupportedPlan for unsupported field, got %v", err)
@@ -235,6 +248,44 @@ func TestRegexpReplaceScalar(t *testing.T) {
 			}()
 		}
 		wg.Wait()
+	})
+
+	// Regression test: dynamic regex pattern backed by reset ByteArena (e.g. LOWER(pat))
+	// must copy the key before caching so subsequent arena resets do not corrupt the cache.
+	t.Run("dynamic_arena_reset_no_aliasing", func(t *testing.T) {
+		expr := query.Call("REGEXP_REPLACE",
+			query.Field("s"),
+			query.Call("LOWER", query.Field("pat")),
+			query.Lit(query.StringValue("X")),
+		)
+		ce, err := query.CompileExpr(expr, func(path string) int { return slots[path] }, nil)
+		if err != nil {
+			t.Fatalf("compile: %v", err)
+		}
+		arena := query.NewByteArena(256)
+		rows := []struct {
+			s    string
+			pat  string
+			want string
+		}{
+			{"alpha_beta", "ALPHA", "X_beta"},
+			{"gamma_delta", "GAMMA", "X_delta"},
+			{"alpha_again", "ALPHA", "X_again"},
+			{"gamma_again", "GAMMA", "X_again"},
+		}
+		for i, r := range rows {
+			arena.Reset()
+			got, err := ce.Eval([]query.Value{
+				query.StringValue(r.s),
+				query.StringValue(r.pat),
+			}, query.RowMeta{}, arena, query.NullSemanticsSQL)
+			if err != nil {
+				t.Fatalf("row %d eval failed: %v", i, err)
+			}
+			if got.AsString() != r.want {
+				t.Fatalf("row %d: got %q, want %q", i, got.AsString(), r.want)
+			}
+		}
 	})
 
 	// NULL propagation and error checks.
