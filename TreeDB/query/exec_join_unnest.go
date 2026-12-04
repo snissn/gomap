@@ -541,7 +541,7 @@ func (cp *CompiledPlan) applyLookup(
 				for fi, fn := range spec.ForeignFields {
 					var fv Value
 					if scratch.Projected[fi].Kind == collections.ProjectedScalarOther {
-						fv, err = extractStructuredFieldValue(docFmt, scratch.DocBuf, fn, mat, scratch)
+						fv, err = extractStructuredFieldValue(docFmt, scratch.DocBuf, fn, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
 						if err != nil {
 							return nil, err
 						}
@@ -638,7 +638,7 @@ func (cp *CompiledPlan) applyLookup(
 								docLoaded = true
 							}
 							if docFound && len(scratch.DocBuf) > 0 {
-								fv, err = extractStructuredFieldValue(rowFmt, scratch.DocBuf, fn, mat, scratch)
+								fv, err = extractStructuredFieldValue(rowFmt, scratch.DocBuf, fn, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
 								if err != nil {
 									return nil, err
 								}
@@ -727,7 +727,7 @@ func (cp *CompiledPlan) applyLookup(
 				}
 				var fk Value
 				if scratch.Projected[0].Kind == collections.ProjectedScalarOther {
-					fk, err = extractStructuredFieldValue(foreignFmt, rec.Document, spec.ForeignField, mat, scratch)
+					fk, err = extractStructuredFieldValue(foreignFmt, rec.Document, spec.ForeignField, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
 					if err != nil {
 						return err
 					}
@@ -769,7 +769,7 @@ func (cp *CompiledPlan) applyLookup(
 					for fi, fn := range spec.ForeignFields {
 						var fv Value
 						if scratch.Projected[fi+1].Kind == collections.ProjectedScalarOther {
-							fv, err = extractStructuredFieldValue(foreignFmt, rec.Document, fn, mat, scratch)
+							fv, err = extractStructuredFieldValue(foreignFmt, rec.Document, fn, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
 							if err != nil {
 								return err
 							}
@@ -1051,6 +1051,7 @@ func extractStructuredFieldValue(
 	fieldPath string,
 	mat *collections.StoredDocumentJSONMaterializer,
 	scratch *ExecutorScratch,
+	decodeExtJSON bool,
 ) (Value, error) {
 	if len(rawDoc) == 0 {
 		return MissingValue(), nil
@@ -1086,5 +1087,5 @@ func extractStructuredFieldValue(
 		}
 		return Value{}, err
 	}
-	return parseExtJSONParserValue(val, dt, &scratch.RowArena)
+	return parseJSONParserValueOpts(val, dt, &scratch.RowArena, decodeExtJSON)
 }

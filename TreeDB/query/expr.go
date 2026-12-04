@@ -1992,6 +1992,33 @@ func traverseBSONArrayMongoPath(arr bsoncore.Array, parts []string, arena *ByteA
 	if err != nil {
 		return nil
 	}
+	if !flattenLeafArrays {
+		for _, ev := range vals {
+			var subOut []Value
+			subTraversed := false
+			subFound := false
+			switch ev.Type {
+			case bsoncore.TypeEmbeddedDocument:
+				if err := traverseBSONDocMongoPath(ev.Document(), parts, arena, false, &subOut, &subTraversed, &subFound); err != nil {
+					return err
+				}
+			case bsoncore.TypeArray:
+				if err := traverseBSONArrayMongoPath(ev.Array(), parts, arena, false, &subOut, &subTraversed, &subFound); err != nil {
+					return err
+				}
+			default:
+				continue
+			}
+			if subTraversed {
+				*foundLeaf = true
+				*out = append(*out, ArrayValue(subOut))
+			} else if subFound {
+				*foundLeaf = true
+				*out = append(*out, subOut...)
+			}
+		}
+		return nil
+	}
 	if idx, ok := parseNonNegArrayIndex(parts[0]); ok && idx < len(vals) {
 		ev := vals[idx]
 		if len(parts) == 1 {
@@ -2047,6 +2074,25 @@ func traverseValueMongoPath(v Value, parts []string, flattenLeafArrays bool, out
 		}
 	case KindArray:
 		*traversedArray = true
+		if !flattenLeafArrays {
+			for _, elem := range v.Elems {
+				if elem.Kind != KindObject && elem.Kind != KindArray {
+					continue
+				}
+				var subOut []Value
+				subTraversed := false
+				subFound := false
+				traverseValueMongoPath(elem, parts, false, &subOut, &subTraversed, &subFound)
+				if subTraversed {
+					*foundLeaf = true
+					*out = append(*out, ArrayValue(subOut))
+				} else if subFound {
+					*foundLeaf = true
+					*out = append(*out, subOut...)
+				}
+			}
+			return
+		}
 		if idx, ok := parseNonNegArrayIndex(parts[0]); ok && idx < len(v.Elems) {
 			traverseValueMongoPath(v.Elems[idx], parts[1:], flattenLeafArrays, out, traversedArray, foundLeaf)
 		}

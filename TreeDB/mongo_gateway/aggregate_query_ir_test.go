@@ -4203,3 +4203,100 @@ func TestMongoGatewayAggregateReviewFixesRound33(t *testing.T) {
 		}
 	})
 }
+
+func TestMongoGatewayAggregateReviewFixesRound34(t *testing.T) {
+	_, client, cleanup := startOfficialDriverServerWithOptions(t, collections.CollectionOptions{})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	t.Run("LookupUsesOverriddenMetadataLocalField", func(t *testing.T) {
+		localColl := client.Database("r34agg").Collection("lu_local")
+		foreignColl := client.Database("r34agg").Collection("lu_foreign")
+		if _, err := localColl.InsertOne(ctx, bson.D{{Key: "_id", Value: "l1"}, {Key: "_score", Value: int32(9)}}); err != nil {
+			t.Fatalf("InsertOne local: %v", err)
+		}
+		if _, err := foreignColl.InsertMany(ctx, []any{
+			bson.D{{Key: "_id", Value: "f9"}, {Key: "key", Value: int32(9)}},
+			bson.D{{Key: "_id", Value: "f2"}, {Key: "key", Value: int32(2)}},
+		}); err != nil {
+			t.Fatalf("InsertMany foreign: %v", err)
+		}
+		cur, err := localColl.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$set", Value: bson.D{{Key: "_score", Value: int32(2)}}}},
+			{{Key: "$lookup", Value: bson.D{
+				{Key: "from", Value: "lu_foreign"},
+				{Key: "localField", Value: "_score"},
+				{Key: "foreignField", Value: "key"},
+				{Key: "as", Value: "joined"},
+			}}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate: %v", err)
+		}
+		var rows []bson.M
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("All: %v", err)
+		}
+		if len(rows) != 1 {
+			t.Fatalf("got %d rows, want 1", len(rows))
+		}
+		joined, ok := rows[0]["joined"].(bson.A)
+		if !ok || len(joined) != 1 {
+			t.Fatalf("got joined=%T(%+v), want 1 doc", rows[0]["joined"], rows[0]["joined"])
+		}
+		jdoc := joined[0].(bson.D)
+		var fid any
+		for _, e := range jdoc {
+			if e.Key == "_id" {
+				fid = e.Value
+			}
+		}
+		if fid != "f2" {
+			t.Fatalf("joined wrong foreign doc: got _id=%v, want f2", fid)
+		}
+	})
+
+	t.Run("NestedArrayPathPreservesIntermediateBoundaries", func(t *testing.T) {
+		coll := client.Database("r34agg").Collection("nested_arr")
+		if _, err := coll.InsertOne(ctx, bson.D{
+			{Key: "_id", Value: "n1"},
+			{Key: "a", Value: bson.A{
+				bson.D{{Key: "b", Value: bson.A{bson.D{{Key: "c", Value: int32(1)}}, bson.D{{Key: "c", Value: int32(2)}}}}},
+				bson.D{{Key: "b", Value: bson.A{bson.D{{Key: "c", Value: int32(3)}}}}},
+			}},
+		}); err != nil {
+			t.Fatalf("InsertOne: %v", err)
+		}
+		cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$project", Value: bson.D{
+				{Key: "_id", Value: 0},
+				{Key: "copy", Value: "$a.b.c"},
+				{Key: "sz", Value: bson.D{{Key: "$size", Value: "$a.b.c"}}},
+			}}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate: %v", err)
+		}
+		var rows []bson.M
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("All: %v", err)
+		}
+		if len(rows) != 1 {
+			t.Fatalf("got %d rows, want 1", len(rows))
+		}
+		if rows[0]["sz"] != int64(2) && rows[0]["sz"] != int32(2) {
+			t.Fatalf("got sz=%T(%v), want 2", rows[0]["sz"], rows[0]["sz"])
+		}
+		outer, ok := rows[0]["copy"].(bson.A)
+		if !ok || len(outer) != 2 {
+			t.Fatalf("got copy=%T(%+v), want [[1, 2], [3]]", rows[0]["copy"], rows[0]["copy"])
+		}
+		inner0, ok0 := outer[0].(bson.A)
+		inner1, ok1 := outer[1].(bson.A)
+		if !ok0 || !ok1 || len(inner0) != 2 || len(inner1) != 1 {
+			t.Fatalf("got copy=%+v, want [[1, 2], [3]]", outer)
+		}
+	})
+}

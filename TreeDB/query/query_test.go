@@ -1285,3 +1285,47 @@ func TestReviewFixesRound15(t *testing.T) {
 		}
 	})
 }
+
+func TestSQLProjectionPreservesLiteralExtJSONObject(t *testing.T) {
+	ctx := context.Background()
+	d, err := backenddb.Open(backenddb.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("open backend: %v", err)
+	}
+	mgr := collections.NewCollectionManager(d)
+	defer func() {
+		_ = mgr.Close()
+		_ = d.Close()
+	}()
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "sql_extjson_docs",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+	}); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	col, err := mgr.OpenCollection("sql_extjson_docs")
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if _, err := col.Insert([]byte("d1"), []byte(`{"obj":{"$numberLong":"42"}}`)); err != nil {
+		t.Fatalf("put: %v", err)
+	}
+	cp, err := query.Compile(col, mgr, query.QueryPlan{
+		CollectionName: "sql_extjson_docs",
+		PostProject:    []query.NamedExpr{{Name: "obj", Expr: query.Field("obj")}},
+	}, query.QueryOptions{NullSemantics: query.NullSemanticsSQL})
+	if err != nil {
+		t.Fatalf("compile: %v", err)
+	}
+	res, err := cp.Execute(ctx)
+	if err != nil {
+		t.Fatalf("execute: %v", err)
+	}
+	if len(res.Rows) != 1 {
+		t.Fatalf("expected 1 row, got %d", len(res.Rows))
+	}
+	got := res.Rows[0].Values[0]
+	if got.Kind != query.KindObject || len(got.Elems) != 2 || got.Elems[0].AsStringUnsafe() != "$numberLong" || got.Elems[1].AsStringUnsafe() != "42" {
+		t.Fatalf("expected literal KindObject {\"$numberLong\":\"42\"}, got %+v", got)
+	}
+}

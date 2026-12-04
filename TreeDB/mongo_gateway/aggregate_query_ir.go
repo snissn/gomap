@@ -287,6 +287,9 @@ func (s *Server) compileMongoAggregatePipeline(
 			if lookupSpec.As == "_doc" {
 				return nil, errors.New("Mongo gateway aggregate $lookup does not support reserved field name _doc")
 			}
+			if ov, ok := stageOverrides[lookupSpec.LocalField]; ok && ov != nil && ov.Kind == query.ExprFieldRef {
+				lookupSpec.LocalField = ov.Path
+			}
 			compiled.plan.Lookup = lookupSpec
 			compiled.lookupAs = lookupSpec.As
 			compiled.lookupFrom = fromCol

@@ -565,7 +565,7 @@ func (cp *CompiledPlan) processSearchHits(ctx context.Context, hits []searchHitD
 			}
 			for pi := range cp.projectedFields {
 				if scratch.Projected[pi].Kind == collections.ProjectedScalarOther {
-					v, err := extractStructuredFieldValue(docFmt, h.doc, cp.projectedFields[pi], mat, scratch)
+					v, err := extractStructuredFieldValue(docFmt, h.doc, cp.projectedFields[pi], mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
 					if err != nil {
 						return nil, err
 					}
@@ -843,7 +843,7 @@ func (cp *CompiledPlan) execLateMaterializedTopN(ctx context.Context, stats *Exe
 								return nil, mErr
 							}
 						}
-						v, sErr := extractStructuredFieldValue(rowFmt, scratch.DocBuf, cp.lateMatScanFields[pi], mat, scratch)
+						v, sErr := extractStructuredFieldValue(rowFmt, scratch.DocBuf, cp.lateMatScanFields[pi], mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
 						if sErr != nil {
 							return nil, sErr
 						}
@@ -960,7 +960,7 @@ func (cp *CompiledPlan) execLateMaterializedTopN(ctx context.Context, stats *Exe
 									return mErr
 								}
 							}
-							v, sErr := extractStructuredFieldValue(docFmt, rec.Document, cp.lateMatScanFields[pi], mat, scratch)
+							v, sErr := extractStructuredFieldValue(docFmt, rec.Document, cp.lateMatScanFields[pi], mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
 							if sErr != nil {
 								return sErr
 							}
@@ -1116,7 +1116,7 @@ func (cp *CompiledPlan) execLateMaterializedTopN(ctx context.Context, stats *Exe
 							return nil, err
 						}
 					}
-					v, err := extractStructuredFieldValue(rowFmt, scratch.DocBuf, cp.projectedFields[pi], mat, scratch)
+					v, err := extractStructuredFieldValue(rowFmt, scratch.DocBuf, cp.projectedFields[pi], mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
 					if err != nil {
 						return nil, err
 					}
@@ -1234,7 +1234,7 @@ func (cp *CompiledPlan) execIndexedRowScan(ctx context.Context, stats *Execution
 							return mErr
 						}
 					}
-					v, sErr := extractStructuredFieldValue(rowFmt, scratch.DocBuf, cp.projectedFields[pi], mat, scratch)
+					v, sErr := extractStructuredFieldValue(rowFmt, scratch.DocBuf, cp.projectedFields[pi], mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
 					if sErr != nil {
 						return sErr
 					}
@@ -1493,7 +1493,7 @@ func (cp *CompiledPlan) execParallelProjectedScan(ctx context.Context, stats *Ex
 				}
 				for pi := range cp.projectedFields {
 					if scratch.Projected[pi].Kind == collections.ProjectedScalarOther {
-						v, err := extractStructuredFieldValue(docFmt, rec.Document, cp.projectedFields[pi], mat, scratch)
+						v, err := extractStructuredFieldValue(docFmt, rec.Document, cp.projectedFields[pi], mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
 						if err != nil {
 							return err
 						}
@@ -1682,7 +1682,7 @@ func (cp *CompiledPlan) execParallelGroupBy(
 								break
 							}
 						}
-						v, sErr := extractStructuredFieldValue(docFmt, rec.Document, cp.projectedFields[pi], mat, scratch)
+						v, sErr := extractStructuredFieldValue(docFmt, rec.Document, cp.projectedFields[pi], mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
 						if sErr != nil {
 							scanErr = sErr
 							break
