@@ -4381,6 +4381,7 @@ func (db *DB) publishOrderedRootDeltaBatchGroupWithCommandWALContextAndSystemDel
 		commandWALIntent.inner.kind != commitlog.CommandKindRawKVBatch &&
 		!db.commandWALFlushPoisoned.Load() &&
 		db.commandJournal != nil &&
+		db.commandJournalPool == nil &&
 		!db.closing.Load()
 
 	var lsn uint64

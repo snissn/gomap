@@ -28,14 +28,16 @@ type durableWALCleanupRootV1 struct {
 // frontier observed at the same durable-root publication cut. Callers must
 // revalidate it immediately before unlinking any segment.
 type durableWALCleanupProofV1 struct {
-	selectedSlot   uint64
-	roots          [2]durableWALCleanupRootV1
-	rootCount      int
-	cleanupThrough uint64
-	durableWALLSN  uint64
-	journalOwner   *commitlog.CommandJournal
-	journal        commitlog.CommandJournalCleanupSnapshot
-	segments       []commandWALSegmentCleanupDecision
+	selectedSlot     uint64
+	roots            [2]durableWALCleanupRootV1
+	rootCount        int
+	cleanupThrough   uint64
+	durableWALLSN    uint64
+	journalOwner     *commitlog.CommandJournal
+	journalPool      *commitlog.CommandJournalPool
+	journal          commitlog.CommandJournalCleanupSnapshot
+	journalSnapshots []commitlog.CommandJournalCleanupSnapshot
+	segments         []commandWALSegmentCleanupDecision
 }
 
 func (db *DB) captureDurableWALCleanupProofV1() (durableWALCleanupProofV1, error) {
@@ -43,6 +45,7 @@ func (db *DB) captureDurableWALCleanupProofV1() (durableWALCleanupProofV1, error
 		return durableWALCleanupProofV1{}, fmt.Errorf("%w: nil DB", errDurableWALCleanupProofUnavailable)
 	}
 	journal := db.commandJournal
+	journalPool := db.commandJournalPool
 	if journal == nil {
 		return durableWALCleanupProofV1{}, fmt.Errorf("%w: command journal owner is not live", errDurableWALCleanupProofUnavailable)
 	}
@@ -52,10 +55,28 @@ func (db *DB) captureDurableWALCleanupProofV1() (durableWALCleanupProofV1, error
 	if err != nil {
 		return durableWALCleanupProofV1{}, err
 	}
-	if db.commandJournal != journal {
+	if db.commandJournal != journal || db.commandJournalPool != journalPool {
 		return durableWALCleanupProofV1{}, fmt.Errorf("%w: command journal owner changed during capture", errDurableWALCleanupProofUnavailable)
 	}
 	proof.journalOwner = journal
+	proof.journalPool = journalPool
+	if journalPool != nil {
+		snaps, snapErr := journalPool.CaptureCleanupSnapshots()
+		if snapErr != nil {
+			return durableWALCleanupProofV1{}, fmt.Errorf("%w: capture journal pool namespace: %v", errDurableWALCleanupProofUnavailable, snapErr)
+		}
+		if len(snaps) == 0 {
+			return durableWALCleanupProofV1{}, fmt.Errorf("%w: command journal pool has no active lanes", errDurableWALCleanupProofUnavailable)
+		}
+		for _, snap := range snaps {
+			if err := validateCommandJournalCleanupSnapshotV1(snap); err != nil {
+				return durableWALCleanupProofV1{}, err
+			}
+		}
+		proof.journalSnapshots = snaps
+		proof.journal = snaps[0]
+		return proof, nil
+	}
 	proof.journal, err = journal.CaptureCleanupSnapshot()
 	if err != nil {
 		return durableWALCleanupProofV1{}, fmt.Errorf("%w: capture journal namespace: %v", errDurableWALCleanupProofUnavailable, err)
@@ -135,7 +156,7 @@ func (db *DB) revalidateDurableWALCleanupProofV1(proof durableWALCleanupProofV1)
 	if db == nil {
 		return fmt.Errorf("%w: nil DB", errDurableWALCleanupProofStale)
 	}
-	if proof.journalOwner == nil || db.commandJournal != proof.journalOwner {
+	if proof.journalOwner == nil || db.commandJournal != proof.journalOwner || db.commandJournalPool != proof.journalPool {
 		return fmt.Errorf("%w: command journal owner changed", errDurableWALCleanupProofStale)
 	}
 	current, err := captureDurableWALCleanupProofFromRuntimeV1(db.durableRoot, db.commandWALDurableLSN.Load())
@@ -148,7 +169,7 @@ func (db *DB) revalidateDurableWALCleanupProofV1(proof durableWALCleanupProofV1)
 	if current.durableWALLSN < proof.durableWALLSN {
 		return fmt.Errorf("%w: durable WAL LSN regressed from %d to %d", errDurableWALCleanupProofStale, proof.durableWALLSN, current.durableWALLSN)
 	}
-	if db.commandJournal != proof.journalOwner {
+	if db.commandJournal != proof.journalOwner || db.commandJournalPool != proof.journalPool {
 		return fmt.Errorf("%w: command journal owner changed during revalidation", errDurableWALCleanupProofStale)
 	}
 	return nil

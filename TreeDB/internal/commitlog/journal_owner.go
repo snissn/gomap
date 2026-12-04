@@ -1572,6 +1572,10 @@ type CommandAppendOptions struct {
 	// TrustedPayload promises that env.Payload was constructed by the matching
 	// canonical commitlog encoder so redundant payload re-decoding can be skipped.
 	TrustedPayload bool
+	// RequireNoImplicitBarrier instructs CommandJournalPool to sync all prior
+	// lanes and emit this durable frame directly under exclusive appendRW lock
+	// so no extra implicit DurablePrefixBarrier LSN is allocated.
+	RequireNoImplicitBarrier bool
 	// DeferFixedFlush keeps newly appended fixed-container frames in w.fixed.pending
 	// (including across a fresh fixed rotation whose header is already synced) so a
 	// durable group-commit barrier can flush and sync them outside writer locks.
@@ -1910,6 +1914,10 @@ func (j *CommandJournal) AppendRawKVPointCommandV2ObservedAndFlush(
 	}
 	syncRotation := class == CommandDurabilityDurable
 	deferRotationNamespace := class == CommandDurabilityRelaxed
+	if j.sharedOwner {
+		syncRotation = true
+		deferRotationNamespace = false
+	}
 	previousSegment := j.segmentSeq
 	if err := j.maybeRotateForFrameLockedObservedWithNamespaceDebt(size, syncRotation, deferRotationNamespace, observe); err != nil {
 		return 0, false, err
@@ -1927,6 +1935,10 @@ func (j *CommandJournal) AppendRawKVPointCommandV2ObservedAndFlush(
 		return 0, false, err
 	}
 	if err := j.writer.appendRawKVPointCommandV2Direct(class, lsn, baseAppliedLSN, op, key, value, revision, valueLen, payloadLen, size); err != nil {
+		if j.sharedOwner {
+			j.fileSync.recordFailure(err)
+			return lsn, false, err
+		}
 		if rollbackErr := j.owner.rollbackReservedLSN(lsn); rollbackErr != nil {
 			return 0, false, errors.Join(err, rollbackErr)
 		}

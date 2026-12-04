@@ -295,7 +295,14 @@ func writeCommandWALWriterBufferStats(stats map[string]string, db *DB) {
 	if stats == nil || db == nil || db.commandJournal == nil {
 		return
 	}
-	snap := db.commandJournal.WriterBufferStats()
+	var snap commitlog.WriterBufferStats
+	if db.commandJournalPool != nil {
+		snap = db.commandJournalPool.WriterBufferStats()
+		stats["treedb.command_wal.lanes"] = fmt.Sprintf("%d", db.commandJournalPool.LaneCount())
+	} else {
+		snap = db.commandJournal.WriterBufferStats()
+		stats["treedb.command_wal.lanes"] = "1"
+	}
 	stats["treedb.command_wal.writer.path"] = snap.ActivePath
 	stats["treedb.command_wal.writer.container"] = snap.Container
 	stats["treedb.command_wal.writer.container_reason"] = snap.ContainerReason
@@ -318,7 +325,12 @@ func writeCommandWALDurabilityStats(stats map[string]string, db *DB) {
 	if stats == nil || db == nil || db.commandJournal == nil {
 		return
 	}
-	snap := db.commandJournal.WriterDurabilityStats()
+	var snap commitlog.DurabilityStats
+	if db.commandJournalPool != nil {
+		snap = db.commandJournalPool.WriterDurabilityStats()
+	} else {
+		snap = db.commandJournal.WriterDurabilityStats()
+	}
 	stats["treedb.command_wal.write.syscalls_total"] = fmt.Sprintf("%d", snap.WriteSyscalls)
 	stats["treedb.command_wal.write.bytes_total"] = fmt.Sprintf("%d", snap.WriteBytes)
 	stats["treedb.command_wal.write.ns_total"] = fmt.Sprintf("%d", snap.WriteNs)
