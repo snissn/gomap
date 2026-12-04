@@ -3354,6 +3354,36 @@ V2 also reserves command kind `300`, system scope, and payload format `8` for
 `DurablePrefixBarrierV1`. It is a durable, empty/no-op frame whose LSN advances
 the recovery frontier without carrying a user mutation.
 
+#### Multi-lane `CommandJournalPool` durability boundaries
+
+When a store opens multiple command-WAL lanes through `CommandJournalPool`, all
+configured lanes (`0..Lanes-1`) share a single directory-wide `JournalOwner`
+lock and monotonic global LSN allocator while writing to independent per-lane
+segment files:
+
+- **Cross-lane payload emission and barrier sealing:** In multi-lane mode,
+  concurrent payload frames on all lanes are emitted with durability class
+  `CommandDurabilityRelaxed` so recovery can never observe a durable frame on
+  one lane ahead of an unsynced lower-LSN frame on another lane. A durable
+  request synchronizes its own lane, waits/synchronizes every unsynced
+  predecessor lane (and any retained closed/unconfigured recovered segment
+  handles), quiesces concurrent appends, and seals the contiguous prefix by
+  appending and syncing a coalesced `DurablePrefixBarrierV1` frame on lane 0.
+- **Shared-owner rotation synchronization:** Unlike single-lane relaxed appends
+  (which may defer rotation namespace syncs via ordered debt entries), shared-owner
+  lanes inside `CommandJournalPool` always synchronize rotated segments and their
+  parent directory namespace during rotation (`syncRotation=true`,
+  `deferRotationNamespace=false`) so cross-lane durable barriers never depend on
+  unsynced predecessor segment renames.
+- **Descriptor-bound recovery:** Pool open enumerates segment names without
+  pathname size skipping, opens every segment through the retained stable parent
+  handle, decodes strictly with V2 frame validation, rejects duplicate LSNs,
+  non-contiguous LSN holes above `InitialLSN`, incomplete tails, and active
+  legacy payloads, retains `O_RDWR` handles for unsynced closed/unconfigured
+  suffix segments, and verifies each opened active lane writer's physical
+  identity against the scanned descriptor (allowing Linux zero-byte empty
+  segments to promote cleanly to initialized fixed-WAL containers).
+
 Current command kinds:
 
 | Value | Kind | Scope | Payload format | Status |
