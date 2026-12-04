@@ -13,6 +13,7 @@
 #include "utils/memutils.h"
 #include "utils/rel.h"
 #include "pgfdw.h"
+#include "utils/guc.h"
 #include <ctype.h>
 #include <stdlib.h>
 
@@ -224,6 +225,17 @@ static void finish(XactEvent event, void *unused) {
 }
 
 void _PG_init(void) {
+  DefineCustomIntVariable(
+      "treedb_ipc.rpc_timeout_ms",
+      "Socket wait timeout in milliseconds for TreeDB IPC RPCs.",
+      NULL,
+      &treedb_ipc_rpc_timeout_ms,
+      60000,
+      1000,
+      600000,
+      PGC_USERSET,
+      GUC_UNIT_MS,
+      NULL, NULL, NULL);
   RegisterXactCallback(finish, NULL);
   prior_executor_run = ExecutorRun_hook;
   ExecutorRun_hook = run_executor;

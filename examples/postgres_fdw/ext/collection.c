@@ -23,6 +23,7 @@
 #include "optimizer/restrictinfo.h"
 #include "optimizer/tlist.h"
 #include "parser/parsetree.h"
+#include "utils/acl.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
 #include "utils/fmgroids.h"
@@ -47,6 +48,7 @@
 #define COLL_MUT_BATCH_LIMIT_ROWS 256
 
 PG_FUNCTION_INFO_V1(treedb_vector_distance);
+PG_FUNCTION_INFO_V1(treedb_rebuild_vector_index);
 
 /* --- Exact SQL fallback & distance function --- */
 
@@ -2965,4 +2967,52 @@ void col_explain_modify(ModifyTableState *mtstate, ResultRelInfo *rinfo,
   (void)subplan_index;
   if (ms)
     ExplainPropertyText("TreeDB engine", t_engine_name(ms->meta.engine), es);
+}
+
+Datum treedb_rebuild_vector_index(PG_FUNCTION_ARGS) {
+  Oid relid = PG_GETARG_OID(0);
+  if (XactReadOnly)
+    ereport(ERROR, (errcode(ERRCODE_READ_ONLY_SQL_TRANSACTION),
+                    errmsg("cannot rebuild TreeDB vector index in a read-only transaction")));
+
+  Relation rel = table_open(relid, AccessShareLock);
+  if (rel->rd_rel->relkind != RELKIND_FOREIGN_TABLE) {
+    table_close(rel, AccessShareLock);
+    ereport(ERROR, (errcode(ERRCODE_WRONG_OBJECT_TYPE),
+                    errmsg("treedb_rebuild_vector_index requires a TreeDB foreign table")));
+  }
+  if (!object_ownercheck(RelationRelationId, relid, GetUserId()) &&
+      pg_class_aclcheck(relid, GetUserId(), ACL_UPDATE) != ACLCHECK_OK) {
+    table_close(rel, AccessShareLock);
+    aclcheck_error(ACLCHECK_NO_PRIV, OBJECT_FOREIGN_TABLE, get_rel_name(relid));
+  }
+  ForeignTable *ft = GetForeignTable(relid);
+  ForeignServer *fs = GetForeignServer(ft->serverid);
+  ForeignDataWrapper *fdw = GetForeignDataWrapper(fs->fdwid);
+  if (strcmp(fdw->fdwname, "treedb_ipc") != 0) {
+    table_close(rel, AccessShareLock);
+    ereport(ERROR, (errcode(ERRCODE_WRONG_OBJECT_TYPE),
+                    errmsg("treedb_rebuild_vector_index requires a treedb_ipc foreign table")));
+  }
+
+  ColTableMeta m;
+  col_load_meta(rel, &m);
+  table_close(rel, AccessShareLock);
+
+  if (m.engine == TREE_ENGINE_KV || m.vec_col_idx < 0)
+    ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                    errmsg("table has no TreeDB vector index")));
+
+  uint32_t handle = col_ensure_open(&m, false, false);
+  WireBuf wb;
+  wb_init(&wb, 16);
+  wb_u8(&wb, COLL_OP_PREFIX);
+  wb_u8(&wb, COLL_SUB_REBUILD_VECTOR);
+  wb_u32(&wb, handle);
+  const unsigned char *resp = NULL;
+  size_t resp_len = 0;
+  char *err = ipc_raw_call(wb.data, wb.len, &resp, &resp_len);
+  wb_free(&wb);
+  t_check_coll_err(err);
+  PG_RETURN_VOID();
 }
