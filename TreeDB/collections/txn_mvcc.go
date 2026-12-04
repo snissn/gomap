@@ -61,7 +61,16 @@ const (
 type txnStagedWrite struct {
 	op       txnStagedOp
 	docID    []byte
-	document []byte // owned copy for txnOpPut; nil for txnOpDelete
+	document []byte // owned non-nil copy for txnOpPut; nil for txnOpDelete
+}
+
+func cloneTxnDocumentBytes(doc []byte) []byte {
+	if len(doc) == 0 {
+		return []byte{}
+	}
+	out := make([]byte, len(doc))
+	copy(out, doc)
+	return out
 }
 
 type txnCollectionState struct {
@@ -210,7 +219,11 @@ func (tx *Transaction) GetInto(collectionName string, documentID []byte, dst []b
 			if w.op == txnOpDelete {
 				return dst[:0], false, nil
 			}
-			return append(dst[:0], w.document...), true, nil
+			out := append(dst[:0], w.document...)
+			if out == nil {
+				out = []byte{}
+			}
+			return out, true, nil
 		}
 	}
 	return tx.readFromViewLocked(st, documentID, dst)
@@ -264,7 +277,7 @@ func (tx *Transaction) Scan(collectionName string, maxDocuments int, fn func(Doc
 		emitted++
 		cont, cbErr := fn(DocumentRecord{
 			ID:       append([]byte(nil), id...),
-			Document: append([]byte(nil), doc...),
+			Document: cloneTxnDocumentBytes(doc),
 		})
 		if cbErr != nil {
 			stopped = true
@@ -352,7 +365,7 @@ func (tx *Transaction) Insert(collectionName string, id, document []byte) ([]byt
 		return nil, err
 	}
 	ownedID := append([]byte(nil), id...)
-	ownedDoc := append([]byte(nil), document...)
+	ownedDoc := cloneTxnDocumentBytes(document)
 	tx.stageWriteLocked(st, txnStagedWrite{
 		op:       txnOpPut,
 		docID:    ownedID,
@@ -392,7 +405,7 @@ func (tx *Transaction) Replace(collectionName string, id, document []byte) (bool
 	tx.stageWriteLocked(st, txnStagedWrite{
 		op:       txnOpPut,
 		docID:    append([]byte(nil), id...),
-		document: append([]byte(nil), document...),
+		document: cloneTxnDocumentBytes(document),
 	})
 	return true, nil
 }
@@ -428,7 +441,7 @@ func (tx *Transaction) Update(collectionName string, id []byte, update func(curr
 			if w.op == txnOpDelete {
 				return false, false, nil
 			}
-			current = append([]byte(nil), w.document...)
+			current = cloneTxnDocumentBytes(w.document)
 			found = true
 		}
 	}
@@ -454,7 +467,7 @@ func (tx *Transaction) Update(collectionName string, id []byte, update func(curr
 	tx.stageWriteLocked(st, txnStagedWrite{
 		op:       txnOpPut,
 		docID:    append([]byte(nil), id...),
-		document: append([]byte(nil), replacement...),
+		document: cloneTxnDocumentBytes(replacement),
 	})
 	return true, true, nil
 }
@@ -515,7 +528,7 @@ func (tx *Transaction) putForReplay(collectionName string, id, document []byte) 
 	tx.stageWriteLocked(st, txnStagedWrite{
 		op:       txnOpPut,
 		docID:    append([]byte(nil), id...),
-		document: append([]byte(nil), document...),
+		document: cloneTxnDocumentBytes(document),
 	})
 	return nil
 }
@@ -783,11 +796,18 @@ func (tx *Transaction) readFromViewLocked(st *txnCollectionState, id, dst []byte
 		if doc == nil {
 			return dst[:0], false, nil
 		}
-		return append(dst[:0], doc...), true, nil
+		out := append(dst[:0], doc...)
+		if out == nil {
+			out = []byte{}
+		}
+		return out, true, nil
 	}
 	val, found, err := collectionGetAppendAtCatalogRoot(st.view.snapshot, st.view.catalog, st.view.catalog.primaryRootName, id, dst)
 	if err != nil || !found {
 		return dst[:0], false, err
+	}
+	if val == nil {
+		val = []byte{}
 	}
 	return val, true, nil
 }
@@ -850,7 +870,7 @@ func (tx *Transaction) captureSnapshotBaselineLocked(st *txnCollectionState, id 
 	}
 	st.snapExisted[key] = found
 	if found {
-		st.snapDocCache[key] = append([]byte(nil), doc...)
+		st.snapDocCache[key] = cloneTxnDocumentBytes(doc)
 	} else {
 		st.snapDocCache[key] = nil
 	}
@@ -1432,8 +1452,9 @@ func (tx *Transaction) commitLegacyLocked(ctx context.Context, replayIntent *bac
 				if !snapExists {
 					docCountDelta++
 				}
-				item.document = w.document
-				item.primaryDocument = w.document
+				doc := cloneTxnDocumentBytes(w.document)
+				item.document = doc
+				item.primaryDocument = doc
 				item.hasPrimaryDocument = true
 				if len(runtimes) > 0 {
 					newState, err := orderedIndexStateForDocument(w.document, runtimes, planner.options)

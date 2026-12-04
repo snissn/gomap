@@ -147,7 +147,13 @@ func DecodeCollectionTxnBatchPayload(payload []byte) ([]CollectionTxnBatch, erro
 			if docLen < 0 || docLen > len(payload)-off {
 				return nil, ErrCorrupt
 			}
-			doc := append([]byte(nil), payload[off:off+docLen]...)
+			var doc []byte
+			if docLen == 0 {
+				doc = []byte{}
+			} else {
+				doc = make([]byte, docLen)
+				copy(doc, payload[off:off+docLen])
+			}
 			off += docLen
 			puts = append(puts, CollectionDocument{ID: id, Document: doc})
 		}

@@ -1555,3 +1555,178 @@ func TestCollectionTxn_NativeNoNetMutationsCommit(t *testing.T) {
 		t.Fatalf("k1=%q, want absent (nil)", got)
 	}
 }
+
+func TestCollectionTxn_EmptyDocumentPreservedNotTombstone(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		commandWAL bool
+	}{
+		{name: "LegacyWALOff", commandWAL: false},
+		{name: "LegacyCommandWAL", commandWAL: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			opts := backenddb.Options{
+				Dir:                    dir,
+				CommandWAL:             tc.commandWAL,
+				DisableBackgroundPrune: true,
+			}
+			db, err := backenddb.Open(opts)
+			if err != nil {
+				t.Fatalf("open db: %v", err)
+			}
+			mgr := NewCollectionManager(db)
+			if mgr.nativeJSON != nil {
+				_ = mgr.Close()
+				_ = db.Close()
+				t.Fatal("expected legacy-backed CollectionManager")
+			}
+
+			if _, err := mgr.CreateCollection(&CollectionMeta{Name: "blobs"}); err != nil {
+				_ = mgr.Close()
+				_ = db.Close()
+				t.Fatalf("create blobs: %v", err)
+			}
+			col, err := mgr.OpenCollection("blobs")
+			if err != nil {
+				_ = mgr.Close()
+				_ = db.Close()
+				t.Fatalf("open blobs: %v", err)
+			}
+			if _, err := col.Insert([]byte("existing_replace"), []byte("non-empty-1")); err != nil {
+				t.Fatalf("seed existing_replace: %v", err)
+			}
+			if _, err := col.Insert([]byte("existing_update"), []byte("non-empty-2")); err != nil {
+				t.Fatalf("seed existing_update: %v", err)
+			}
+
+			tx, err := mgr.BeginTransaction(TransactionOptions{})
+			if err != nil {
+				t.Fatalf("BeginTransaction: %v", err)
+			}
+			if _, err := tx.Insert("blobs", []byte("empty_insert"), []byte{}); err != nil {
+				t.Fatalf("tx.Insert empty_insert: %v", err)
+			}
+			if ok, err := tx.Replace("blobs", []byte("existing_replace"), []byte{}); err != nil || !ok {
+				t.Fatalf("tx.Replace existing_replace: ok=%v err=%v", ok, err)
+			}
+			if found, changed, err := tx.Update("blobs", []byte("existing_update"), func(current []byte) ([]byte, bool, error) {
+				if string(current) != "non-empty-2" {
+					t.Fatalf("unexpected current doc %q", current)
+				}
+				return []byte{}, true, nil
+			}); err != nil || !found || !changed {
+				t.Fatalf("tx.Update existing_update: found=%v changed=%v err=%v", found, changed, err)
+			}
+
+			// Verify read-your-own-writes inside the transaction via Get, GetInto, and Scan.
+			for _, id := range []string{"empty_insert", "existing_replace", "existing_update"} {
+				got, err := tx.Get("blobs", []byte(id))
+				if err != nil {
+					t.Fatalf("in-txn tx.Get(%s): %v", id, err)
+				}
+				if got == nil || len(got) != 0 {
+					t.Fatalf("in-txn tx.Get(%s) = %#v, want non-nil empty []byte{}", id, got)
+				}
+				gotInto, ok, err := tx.GetInto("blobs", []byte(id), nil)
+				if err != nil || !ok || gotInto == nil || len(gotInto) != 0 {
+					t.Fatalf("in-txn tx.GetInto(%s) = (%#v, %v, %v), want ([]byte{}, true, nil)", id, gotInto, ok, err)
+				}
+			}
+			var scanned []DocumentRecord
+			if _, err := tx.Scan("blobs", 16, func(rec DocumentRecord) (bool, error) {
+				scanned = append(scanned, rec)
+				return true, nil
+			}); err != nil {
+				t.Fatalf("in-txn tx.Scan: %v", err)
+			}
+			if len(scanned) != 3 {
+				t.Fatalf("in-txn tx.Scan count=%d, want 3", len(scanned))
+			}
+			for _, rec := range scanned {
+				if rec.Document == nil || len(rec.Document) != 0 {
+					t.Fatalf("in-txn tx.Scan(%s) doc=%#v, want non-nil empty []byte{}", rec.ID, rec.Document)
+				}
+			}
+
+			if err := tx.Commit(context.Background()); err != nil {
+				t.Fatalf("tx.Commit: %v", err)
+			}
+
+			verifyEmptyDocs := func(phase string, c *Collection, m *CollectionManager, ids ...string) {
+				t.Helper()
+				readTx, err := m.BeginTransaction(TransactionOptions{ReadOnly: true})
+				if err != nil {
+					t.Fatalf("%s: BeginTransaction: %v", phase, err)
+				}
+				defer func() { _ = readTx.Abort() }()
+				for _, id := range ids {
+					got, err := c.Get([]byte(id))
+					if err != nil {
+						t.Fatalf("%s: col.Get(%s): %v", phase, id, err)
+					}
+					if got == nil || len(got) != 0 {
+						t.Fatalf("%s: col.Get(%s) = %#v, want non-nil empty []byte{}", phase, id, got)
+					}
+					gotInto, ok, err := readTx.GetInto("blobs", []byte(id), nil)
+					if err != nil || !ok || gotInto == nil || len(gotInto) != 0 {
+						t.Fatalf("%s: readTx.GetInto(%s) = (%#v, %v, %v), want ([]byte{}, true, nil)", phase, id, gotInto, ok, err)
+					}
+				}
+			}
+
+			verifyEmptyDocs("post-commit", col, mgr, "empty_insert", "existing_replace", "existing_update")
+
+			nextLSN := uint64(0)
+			if tc.commandWAL {
+				nextLSN = db.CommandWALNextLSN()
+			}
+			if err := mgr.Close(); err != nil {
+				t.Fatalf("mgr.Close: %v", err)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatalf("db.Close: %v", err)
+			}
+
+			if tc.commandWAL {
+				// Also verify unapplied CommandKindCollectionTxnBatch replay preserves []byte{}.
+				replayPayload, err := commitlog.EncodeCollectionTxnBatchPayload([]commitlog.CollectionTxnBatch{
+					{
+						Collection: "blobs",
+						Puts: []commitlog.CollectionDocument{
+							{ID: []byte("replayed_empty"), Document: []byte{}},
+						},
+					},
+				})
+				if err != nil {
+					t.Fatalf("EncodeCollectionTxnBatchPayload: %v", err)
+				}
+				decoded, err := commitlog.DecodeCollectionTxnBatchPayload(replayPayload)
+				if err != nil {
+					t.Fatalf("DecodeCollectionTxnBatchPayload: %v", err)
+				}
+				if len(decoded) != 1 || len(decoded[0].Puts) != 1 || decoded[0].Puts[0].Document == nil || len(decoded[0].Puts[0].Document) != 0 {
+					t.Fatalf("decoded empty doc = %#v, want non-nil empty []byte{}", decoded)
+				}
+				writeCollectionCommandWALFrame(t, dir, nextLSN, commitlog.CommandKindCollectionTxnBatch, commitlog.PayloadFormatCollectionTxnBatchV1, replayPayload)
+			}
+
+			db2, err := backenddb.Open(opts)
+			if err != nil {
+				t.Fatalf("reopen db2: %v", err)
+			}
+			defer func() { _ = db2.Close() }()
+			mgr2 := NewCollectionManager(db2)
+			defer func() { _ = mgr2.Close() }()
+			col2, err := mgr2.OpenCollection("blobs")
+			if err != nil {
+				t.Fatalf("reopen blobs: %v", err)
+			}
+			ids := []string{"empty_insert", "existing_replace", "existing_update"}
+			if tc.commandWAL {
+				ids = append(ids, "replayed_empty")
+			}
+			verifyEmptyDocs("post-reopen", col2, mgr2, ids...)
+		})
+	}
+}
