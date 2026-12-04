@@ -1525,11 +1525,18 @@ func bsonPredicateArrayToQueryValues(field string, v bson.RawValue, postGroup bo
 
 func compileMongoFieldPredicate(field string, val bson.RawValue, postGroup bool) (*query.Expr, error) {
 	fieldExpr := query.Field(field)
-	isDottedRaw := !postGroup && strings.Contains(field, ".")
+	isDottedRaw := strings.Contains(field, ".")
 	if isDottedRaw {
 		if val.Type == bson.TypeArray {
 			return nil, fmt.Errorf("Mongo gateway $match does not support array operand on dotted path %q", field)
 		}
+		if !postGroup {
+			fieldExpr = query.Call("MONGO_PATH", query.Field("_doc"), query.Lit(query.StringValue(field)))
+		} else {
+			dot := strings.IndexByte(field, '.')
+			fieldExpr = query.Call("MONGO_PATH", query.Field(field[:dot]), query.Lit(query.StringValue(field[dot+1:])))
+		}
+	} else if !postGroup && (field == "_score" || field == "_doc") {
 		fieldExpr = query.Call("MONGO_PATH", query.Field("_doc"), query.Lit(query.StringValue(field)))
 	}
 	if val.Type == bson.TypeEmbeddedDocument {
@@ -1656,7 +1663,7 @@ func compileMongoFieldPredicate(field string, val bson.RawValue, postGroup bool)
 					}
 					regexCI = strings.Contains(opts, "i")
 				case "$size":
-					if !postGroup && strings.Contains(field, ".") {
+					if isDottedRaw {
 						return nil, fmt.Errorf("Mongo gateway $match does not support dotted $size predicate on %q", field)
 					}
 					n, ok := strictBSONInt64(ov)
@@ -1705,8 +1712,15 @@ func compileMongoAggExpr(val bson.RawValue) (*query.Expr, error) {
 				return nil, errors.New("Mongo gateway aggregate field reference cannot be empty")
 			}
 			path := s[1:]
+			if path == "_score" || path == "_doc" {
+				return query.Call("MONGO_AGG_PATH", query.Field("_doc"), query.Lit(query.StringValue(path))), nil
+			}
 			if dot := strings.IndexByte(path, '.'); dot > 0 && !strings.HasPrefix(path, "__treedb_") {
-				return query.Call("MONGO_AGG_PATH", query.Field(path[:dot]), query.Lit(query.StringValue(path[dot+1:]))), nil
+				root := path[:dot]
+				if root == "_score" || root == "_doc" {
+					return query.Call("MONGO_AGG_PATH", query.Field("_doc"), query.Lit(query.StringValue(path))), nil
+				}
+				return query.Call("MONGO_AGG_PATH", query.Field(root), query.Lit(query.StringValue(path[dot+1:]))), nil
 			}
 			return query.Field(path), nil
 		}

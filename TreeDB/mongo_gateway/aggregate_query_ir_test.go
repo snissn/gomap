@@ -3575,3 +3575,69 @@ func TestMongoGatewayAggregateReviewFixesRound24(t *testing.T) {
 		}
 	})
 }
+
+func TestMongoGatewayAggregateReviewFixesRound25(t *testing.T) {
+	_, client, cleanup := startOfficialDriverServerWithOptions(t, collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	// 1. Post-group dotted $match traverses arrays of embedded documents produced by $push.
+	t.Run("PostGroupDottedArrayMatch", func(t *testing.T) {
+		coll := client.Database("r25agg").Collection("pgarr")
+		if _, err := coll.InsertOne(ctx, bson.D{
+			{Key: "_id", Value: "1"},
+			{Key: "obj", Value: bson.D{{Key: "x", Value: int32(7)}}},
+		}); err != nil {
+			t.Fatalf("InsertOne: %v", err)
+		}
+		cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$group", Value: bson.D{
+				{Key: "_id", Value: nil},
+				{Key: "v", Value: bson.D{{Key: "$push", Value: "$obj"}}},
+			}}},
+			{{Key: "$match", Value: bson.D{{Key: "v.x", Value: int32(7)}}}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate: %v", err)
+		}
+		var rows []bson.M
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("All: %v", err)
+		}
+		if len(rows) != 1 {
+			t.Fatalf("got %d rows, want 1: %+v", len(rows), rows)
+		}
+	})
+
+	// 2. User document fields named _score and _doc resolve to stored values, not query-engine metadata.
+	t.Run("UserFieldsNamedScoreAndDoc", func(t *testing.T) {
+		coll := client.Database("r25agg").Collection("meta")
+		if _, err := coll.InsertOne(ctx, bson.D{
+			{Key: "_id", Value: "1"},
+			{Key: "_score", Value: int32(9)},
+			{Key: "_doc", Value: "payload"},
+		}); err != nil {
+			t.Fatalf("InsertOne: %v", err)
+		}
+		cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$match", Value: bson.D{{Key: "_score", Value: int32(9)}, {Key: "_doc", Value: "payload"}}}},
+			{{Key: "$project", Value: bson.D{
+				{Key: "_id", Value: int32(0)},
+				{Key: "scoreCopy", Value: "$_score"},
+				{Key: "docCopy", Value: "$_doc"},
+			}}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate: %v", err)
+		}
+		var rows []bson.M
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("All: %v", err)
+		}
+		if len(rows) != 1 || rows[0]["scoreCopy"] != int64(9) || rows[0]["docCopy"] != "payload" {
+			t.Fatalf("got %+v, want [{scoreCopy: 9, docCopy: payload}]", rows)
+		}
+	})
+}
