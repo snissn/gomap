@@ -20,38 +20,57 @@ const templateV1MaxExactFloat64Int = 1 << 53
 // template (for example, repeated $elemMatch element objects) with zero heap
 // allocations.
 type templateV1LookupCache struct {
-	id0  uint64
-	tpl0 *templateV1Template
-	id1  uint64
-	tpl1 *templateV1Template
+	id0      uint64
+	tpl0     *templateV1Template
+	invalid0 bool
+	id1      uint64
+	tpl1     *templateV1Template
+	invalid1 bool
+}
+
+func templateV1HasInvalidUTF8Field(fields []string) bool {
+	for _, f := range fields {
+		if !utf8.ValidString(f) {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *templateV1LookupCache) lookup(id uint64, resolver templateV1Resolver) (*templateV1Template, error) {
+	tpl, _, err := c.lookupWithFlags(id, resolver)
+	return tpl, err
+}
+
+func (c *templateV1LookupCache) lookupWithFlags(id uint64, resolver templateV1Resolver) (*templateV1Template, bool, error) {
 	if c != nil {
 		if c.tpl0 != nil && c.id0 == id {
-			return c.tpl0, nil
+			return c.tpl0, c.invalid0, nil
 		}
 		if c.tpl1 != nil && c.id1 == id {
-			return c.tpl1, nil
+			return c.tpl1, c.invalid1, nil
 		}
 	}
 	if resolver == nil {
-		return nil, errTemplateV1MissingResolver
+		return nil, false, errTemplateV1MissingResolver
 	}
 	tpl, err := resolver.lookupTemplateV1(id)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
+	hasInvalid := templateV1HasInvalidUTF8Field(tpl.fields)
 	if c != nil {
 		if c.tpl0 == nil {
 			c.id0 = id
 			c.tpl0 = tpl
+			c.invalid0 = hasInvalid
 		} else {
 			c.id1 = id
 			c.tpl1 = tpl
+			c.invalid1 = hasInvalid
 		}
 	}
-	return tpl, nil
+	return tpl, hasInvalid, nil
 }
 
 func (cf *compiledDocumentFilter) matchTemplateV1(root templateV1ObjectRef, resolver templateV1Resolver) (bool, error) {
@@ -201,13 +220,36 @@ func (cf *compiledDocumentFilter) matchTemplateV1Element(elemRaw []byte, resolve
 }
 
 func lookupTemplateV1ObjectField(obj templateV1ObjectRef, field string, resolver templateV1Resolver, cache *templateV1LookupCache) ([]byte, bool, error) {
-	tpl, err := cache.lookup(obj.templateID, resolver)
+	tpl, hasInvalidUTF8, err := cache.lookupWithFlags(obj.templateID, resolver)
 	if err != nil {
 		return nil, false, err
 	}
-	ord := sort.SearchStrings(tpl.fields, field)
-	if ord >= len(tpl.fields) || tpl.fields[ord] != field {
-		return nil, false, nil
+	var ord int
+	if !hasInvalidUTF8 {
+		ord = sort.SearchStrings(tpl.fields, field)
+		if ord >= len(tpl.fields) || tpl.fields[ord] != field {
+			return nil, false, nil
+		}
+	} else {
+		ord = -1
+		if utf8.ValidString(field) {
+			for i, candidate := range tpl.fields {
+				if utf8.ValidString(candidate) {
+					if candidate == field {
+						ord = i
+						break
+					}
+					continue
+				}
+				if string(normalizeTemplateV1UTF8Bytes([]byte(candidate))) == field {
+					ord = i
+					break
+				}
+			}
+		}
+		if ord < 0 {
+			return nil, false, nil
+		}
 	}
 	if obj.slotted {
 		table, fieldValues, err := td1sSplitSlottedBody(obj.values, obj.wide, len(tpl.fields))

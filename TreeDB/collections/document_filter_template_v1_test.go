@@ -652,3 +652,68 @@ func TestDocumentFilterTemplateV1InvalidUTF8NormalizationParity(t *testing.T) {
 		}
 	}
 }
+
+func TestDocumentFilterTemplateV1InvalidUTF8FieldNameParity(t *testing.T) {
+	input, err := EncodeTemplateV1Document(
+		[]string{"_id", "a\xffb", "nested\xffk", "x\xff\xfey"},
+		[]any{
+			"badkey",
+			int64(7),
+			map[string]any{"inner\xfek": int64(42)},
+			int64(99),
+		},
+	)
+	if err != nil {
+		t.Fatalf("EncodeTemplateV1Document: %v", err)
+	}
+	prepared, _, _, resolver, err := prepareTemplateV1InsertDocuments([][]byte{input}, nil, false, false)
+	if err != nil {
+		t.Fatalf("prepareTemplateV1InsertDocuments: %v", err)
+	}
+	raw := prepared[0]
+	mat := &StoredDocumentJSONMaterializer{
+		documentFormat:   DocumentFormatTemplateV1,
+		templateResolver: resolver,
+	}
+	jsonBytes, err := mat.MaterializeJSONInto(nil, raw)
+	if err != nil {
+		t.Fatalf("MaterializeJSONInto: %v", err)
+	}
+	root, err := parseTemplateV1StoredDocument(raw)
+	if err != nil {
+		t.Fatalf("parseTemplateV1StoredDocument: %v", err)
+	}
+
+	filters := []struct {
+		name      string
+		filter    DocumentFilter
+		wantMatch bool
+	}{
+		{"eq_normalized_key", DocumentFilter{Predicates: []FieldPredicate{{Field: "a\ufffdb", Op: FilterOpEq, Value: FieldInt64(7)}}}, true},
+		{"eq_raw_invalid_key", DocumentFilter{Predicates: []FieldPredicate{{Field: "a\xffb", Op: FilterOpEq, Value: FieldInt64(7)}}}, false},
+		{"exists_true_normalized_key", DocumentFilter{Predicates: []FieldPredicate{{Field: "a\ufffdb", Op: FilterOpExists, Value: FieldBool(true)}}}, true},
+		{"exists_false_normalized_key", DocumentFilter{Predicates: []FieldPredicate{{Field: "a\ufffdb", Op: FilterOpExists, Value: FieldBool(false)}}}, false},
+		{"exists_true_raw_invalid_key", DocumentFilter{Predicates: []FieldPredicate{{Field: "a\xffb", Op: FilterOpExists, Value: FieldBool(true)}}}, false},
+		{"exists_false_raw_invalid_key", DocumentFilter{Predicates: []FieldPredicate{{Field: "a\xffb", Op: FilterOpExists, Value: FieldBool(false)}}}, true},
+		{"eq_multi_invalid_key", DocumentFilter{Predicates: []FieldPredicate{{Field: "x\ufffd\ufffdy", Op: FilterOpEq, Value: FieldInt64(99)}}}, true},
+		{"nested_normalized_path", DocumentFilter{Predicates: []FieldPredicate{{Field: "nested\ufffdk.inner\ufffdk", Op: FilterOpEq, Value: FieldInt64(42)}}}, true},
+		{"nested_raw_invalid_path", DocumentFilter{Predicates: []FieldPredicate{{Field: "nested\xffk.inner\xfek", Op: FilterOpEq, Value: FieldInt64(42)}}}, false},
+		{"nested_exists_true_normalized", DocumentFilter{Predicates: []FieldPredicate{{Field: "nested\ufffdk.inner\ufffdk", Op: FilterOpExists, Value: FieldBool(true)}}}, true},
+	}
+
+	for _, tc := range filters {
+		compiled, err := compileDocumentFilter(tc.filter)
+		if err != nil {
+			t.Fatalf("compile(%s): %v", tc.name, err)
+		}
+		want, wantErr := compiled.matchJSON(jsonBytes)
+		got, gotErr := compiled.matchTemplateV1(root, resolver)
+		if (gotErr != nil) != (wantErr != nil) || got != want {
+			t.Fatalf("invalid UTF-8 field name parity mismatch %s: direct=(%v,%v) json=(%v,%v) jsonDoc=%s",
+				tc.name, got, gotErr, want, wantErr, string(jsonBytes))
+		}
+		if got != tc.wantMatch {
+			t.Fatalf("invalid UTF-8 field name %s = %v, want %v (jsonDoc=%s)", tc.name, got, tc.wantMatch, string(jsonBytes))
+		}
+	}
+}
