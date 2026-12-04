@@ -75,6 +75,19 @@ func TestClickBenchCB3GroupByCountDistinctAndRewrites(t *testing.T) {
 			},
 		},
 		{
+			name: "empty_filter_match_groupby_and_count_distinct",
+			plan: query.QueryPlan{
+				Filter: query.Eq(query.Field("ResolutionWidth"), query.Lit(query.Int64Value(1100))),
+				GroupBy: &query.GroupBySpec{
+					Keys: []query.NamedExpr{{Name: "AdvEngineID", Expr: query.Field("AdvEngineID")}},
+					Aggs: []query.AggSpec{
+						{Name: "cnt", Op: query.AggCountStar},
+						{Name: "uniq_counter", Op: query.AggCountDistinct, Expr: query.Field("CounterID")},
+					},
+				},
+			},
+		},
+		{
 			name: "or_to_in_rewrite_and_having_key_pushdown",
 			plan: query.QueryPlan{
 				Filter: query.Or(

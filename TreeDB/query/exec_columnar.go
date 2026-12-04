@@ -424,14 +424,14 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 					}
 				}
 			}
-			if handled, err := accumulateDictKeyPart(batch, fastKeySlot, fastAggs, nil, tbl, scratch); handled {
+			if handled, err := accumulateDictKeyPart(batch, fastKeySlot, fastAggs, false, nil, tbl, scratch); handled {
 				if err != nil {
 					return err
 				}
 				scanCount.Add(visCount)
 				return nil
 			}
-			if handled, err := accumulateInt64KeyPart(batch, fastKeySlot, fastAggs, nil, tbl, scratch); handled {
+			if handled, err := accumulateInt64KeyPart(batch, fastKeySlot, fastAggs, false, nil, tbl, scratch); handled {
 				if err != nil {
 					return err
 				}
@@ -465,10 +465,10 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 					return nil
 				}
 				if hasFastSingleKey {
-					if handled, err := accumulateDictKeyPart(batch, fastKeySlot, fastAggs, matched, tbl, scratch); handled {
+					if handled, err := accumulateDictKeyPart(batch, fastKeySlot, fastAggs, true, matched, tbl, scratch); handled {
 						return err
 					}
-					if handled, err := accumulateInt64KeyPart(batch, fastKeySlot, fastAggs, matched, tbl, scratch); handled {
+					if handled, err := accumulateInt64KeyPart(batch, fastKeySlot, fastAggs, true, matched, tbl, scratch); handled {
 						return err
 					}
 				}

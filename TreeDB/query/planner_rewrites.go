@@ -134,6 +134,11 @@ func substituteHavingKeyRefs(e *Expr, keyExprs map[string]*Expr, aggNames map[st
 			cp.Right = r
 			return &cp, true
 		case ExprUnary:
+			if n.UnOp == OpExists {
+				// Group keys normalize Missing -> Null, so EXISTS(key) is
+				// not equivalent before vs after grouping.
+				return nil, false
+			}
 			c, ok := walk(n.Child)
 			if !ok {
 				return nil, false
@@ -188,6 +193,7 @@ func rewriteOrToIn(e *Expr) *Expr {
 func tryFoldOrChainToIn(e *Expr) (*Expr, bool) {
 	var fieldPath string
 	var litKind ValueKind
+	var matchArrayElem bool
 	var vals []Value
 
 	var walk func(n *Expr) bool
@@ -219,7 +225,8 @@ func tryFoldOrChainToIn(e *Expr) (*Expr, bool) {
 			if fieldPath == "" {
 				fieldPath = f.Path
 				litKind = lit.Kind
-			} else if f.Path != fieldPath || lit.Kind != litKind {
+				matchArrayElem = n.MatchArrayElem
+			} else if f.Path != fieldPath || lit.Kind != litKind || n.MatchArrayElem != matchArrayElem {
 				return false
 			}
 			vals = append(vals, lit)
@@ -232,8 +239,9 @@ func tryFoldOrChainToIn(e *Expr) (*Expr, bool) {
 		return nil, false
 	}
 	return &Expr{
-		Kind:  ExprInList,
-		Child: Field(fieldPath),
-		List:  vals,
+		Kind:           ExprInList,
+		Child:          Field(fieldPath),
+		List:           vals,
+		MatchArrayElem: matchArrayElem,
 	}, true
 }

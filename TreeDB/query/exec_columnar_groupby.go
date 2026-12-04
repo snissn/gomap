@@ -21,6 +21,12 @@ func fmix64(k uint64) uint64 {
 	return k
 }
 
+// pairHash computes an order-sensitive 64-bit hash for (k, v) pairs so k == v
+// never cancels to a constant.
+func pairHash(k, v int64) uint64 {
+	return fmix64(fmix64(uint64(k)) ^ (fmix64(uint64(v))*0x9e3779b97f4a7c15 + 0x517cc1b727220a95))
+}
+
 // fastIntAggSpec describes a simple columnar aggregate that can accumulate
 // directly over an int64 column slice without tuple materialization.
 type fastIntAggSpec struct {
@@ -214,7 +220,8 @@ func accumulateDictKeyPart(
 	batch *collections.ProjectedColumnBatch,
 	keySlot int,
 	aggs []fastIntAggSpec,
-	matched []int, // nil means all visible rows in batch
+	filtered bool,
+	matched []int,
 	tbl *arenaGroupTable,
 	scratch *ExecutorScratch,
 ) (bool, error) {
@@ -227,6 +234,9 @@ func accumulateDictKeyPart(
 	}
 	if !fastIntAggColumnsReady(batch, aggs) {
 		return false, nil
+	}
+	if filtered && len(matched) == 0 {
+		return true, nil
 	}
 
 	dictLen := len(keyCol.DictBytes)
@@ -269,7 +279,7 @@ func accumulateDictKeyPart(
 		}
 	}
 
-	if matched != nil {
+	if filtered {
 		for _, r := range matched {
 			updateRow(r)
 		}
@@ -386,6 +396,7 @@ func accumulateInt64KeyPart(
 	batch *collections.ProjectedColumnBatch,
 	keySlot int,
 	aggs []fastIntAggSpec,
+	filtered bool,
 	matched []int,
 	tbl *arenaGroupTable,
 	scratch *ExecutorScratch,
@@ -399,6 +410,9 @@ func accumulateInt64KeyPart(
 	}
 	if !fastIntAggColumnsReady(batch, aggs) {
 		return false, nil
+	}
+	if filtered && len(matched) == 0 {
+		return true, nil
 	}
 
 	numAggs := len(aggs)
@@ -431,7 +445,7 @@ func accumulateInt64KeyPart(
 		}
 	}
 
-	if matched != nil {
+	if filtered {
 		for _, r := range matched {
 			updateRow(r)
 		}
@@ -501,7 +515,7 @@ func (s *pairHashSet) grow() {
 	newSlot := make([]int32, newCap)
 	mask := uint64(newCap - 1)
 	for i, p := range s.pairs {
-		h := fmix64(fmix64(uint64(p.k)) ^ fmix64(uint64(p.v)))
+		h := pairHash(p.k, p.v)
 		tag := uint8(h>>56) | 1
 		pos := h & mask
 		for newTags[pos] != 0 {
@@ -696,13 +710,13 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 			if needCountStar {
 				ws.counts[k]++
 			}
-			h := fmix64(fmix64(uint64(k)) ^ fmix64(uint64(v)))
+			h := pairHash(k, v)
 			if ws.parts[h&(pairHashPartitions-1)].insertWithHash(k, v, h) {
 				newPairs++
 			}
 		}
 
-		if matched != nil {
+		if hasFastFilter {
 			for i, r := range matched {
 				insertRow(r)
 				if i&1023 == 1023 && maxMem > 0 && newPairs > 0 {
@@ -773,7 +787,7 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 						continue
 					}
 					for _, kv := range ws.parts[pi].pairs {
-						h := fmix64(fmix64(uint64(kv.k)) ^ fmix64(uint64(kv.v)))
+						h := pairHash(kv.k, kv.v)
 						mergedSet.insertWithHash(kv.k, kv.v, h)
 					}
 				}
