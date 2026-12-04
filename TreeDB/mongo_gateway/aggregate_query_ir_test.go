@@ -3893,3 +3893,64 @@ func TestMongoGatewayAggregateReviewFixesRound30(t *testing.T) {
 		}
 	})
 }
+
+func TestMongoGatewayAggregateReviewFixesRound31(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		fmt  collections.DocumentFormat
+	}{
+		{"json", collections.DocumentFormatJSON},
+		{"template_v1", collections.DocumentFormatTemplateV1},
+	} {
+		t.Run("LookupDecodesExtJSON_"+tc.name, func(t *testing.T) {
+			_, client, cleanup := startOfficialDriverServerWithOptions(t, collections.CollectionOptions{DocumentFormat: tc.fmt})
+			defer cleanup()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+
+			coll := client.Database("r31agg").Collection("docs")
+			if _, err := coll.InsertOne(ctx, bson.D{{Key: "_id", Value: "a"}, {Key: "x", Value: int32(12)}}); err != nil {
+				t.Fatalf("InsertOne: %v", err)
+			}
+			cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+				{{Key: "$lookup", Value: bson.D{
+					{Key: "from", Value: "docs"},
+					{Key: "localField", Value: "_id"},
+					{Key: "foreignField", Value: "_id"},
+					{Key: "as", Value: "joined"},
+				}}},
+			})
+			if err != nil {
+				t.Fatalf("Aggregate: %v", err)
+			}
+			var rows []bson.M
+			if err := cur.All(ctx, &rows); err != nil {
+				t.Fatalf("All: %v", err)
+			}
+			if len(rows) != 1 {
+				t.Fatalf("got %d rows, want 1", len(rows))
+			}
+			joined, ok := rows[0]["joined"].(bson.A)
+			if !ok || len(joined) != 1 {
+				t.Fatalf("got joined=%T(%+v), want 1 doc", rows[0]["joined"], rows[0]["joined"])
+			}
+			jdoc, ok := joined[0].(bson.D)
+			if !ok {
+				t.Fatalf("got joined[0]=%T(%+v), want bson.D", joined[0], joined[0])
+			}
+			foundX := false
+			for _, e := range jdoc {
+				if e.Key == "x" {
+					foundX = true
+					if e.Value != int64(12) && e.Value != int32(12) {
+						t.Fatalf("got joined[0].x=%T(%+v), want numeric 12", e.Value, e.Value)
+					}
+				}
+			}
+			if !foundX {
+				t.Fatalf("joined[0] missing x: %+v", jdoc)
+			}
+		})
+	}
+}

@@ -261,6 +261,7 @@ func decodeDocumentAsObject(
 	doc []byte,
 	mat *collections.StoredDocumentJSONMaterializer,
 	scratch *ExecutorScratch,
+	decodeExtJSON bool,
 ) (Value, error) {
 	switch format {
 	case collections.DocumentFormatBSON:
@@ -295,21 +296,21 @@ func decodeDocumentAsObject(
 		if err != nil {
 			return NullValue(), err
 		}
-		return decodeJSONBytesAsObject(id, scratch.JSONBuf)
+		return decodeJSONBytesAsObject(id, scratch.JSONBuf, decodeExtJSON)
 
 	default:
-		return decodeJSONBytesAsObject(id, doc)
+		return decodeJSONBytesAsObject(id, doc, decodeExtJSON)
 	}
 }
 
-func decodeJSONBytesAsObject(id, jsonDoc []byte) (Value, error) {
+func decodeJSONBytesAsObject(id, jsonDoc []byte, decodeExtJSON bool) (Value, error) {
 	var kv []Value
 	hasID := false
 	err := jsonparser.ObjectEach(jsonDoc, func(key, val []byte, dt jsonparser.ValueType, _ int) error {
 		if string(key) == "_id" {
 			hasID = true
 		}
-		qv, err := parseJSONParserValue(val, dt, nil)
+		qv, err := parseJSONParserValueOpts(val, dt, nil, decodeExtJSON)
 		if err != nil {
 			return err
 		}
@@ -548,7 +549,7 @@ func (cp *CompiledPlan) applyLookup(
 				}
 				obj = buildProjectedForeignObject(spec.ForeignFields, fVals)
 			} else {
-				obj, err = decodeDocumentAsObject(docFmt, keyBytes, scratch.DocBuf, mat, scratch)
+				obj, err = decodeDocumentAsObject(docFmt, keyBytes, scratch.DocBuf, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
 				if err != nil {
 					return nil, err
 				}
@@ -661,7 +662,7 @@ func (cp *CompiledPlan) applyLookup(
 					if !found {
 						continue
 					}
-					obj, err = decodeDocumentAsObject(docFmt, r.ID, scratch.DocBuf, mat, scratch)
+					obj, err = decodeDocumentAsObject(docFmt, r.ID, scratch.DocBuf, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
 					if err != nil {
 						return nil, err
 					}
@@ -776,7 +777,7 @@ func (cp *CompiledPlan) applyLookup(
 					}
 					obj = buildProjectedForeignObject(spec.ForeignFields, fVals)
 				} else {
-					obj, err = decodeDocumentAsObject(foreignFmt, rec.ID, rec.Document, mat, scratch)
+					obj, err = decodeDocumentAsObject(foreignFmt, rec.ID, rec.Document, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
 					if err != nil {
 						return err
 					}
