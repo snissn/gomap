@@ -186,6 +186,10 @@ func (e *localEndpoint) roundTrip(ctx context.Context, streamID uint64, typ iwir
 }
 
 func (e *localEndpoint) roundTripVersion(ctx context.Context, streamID uint64, typ iwire.FrameType, requestID uint64, body []byte, want iwire.FrameType, limits iwire.Limits, responseDst []byte, copyResponse bool, denseVersion uint64) (iwire.Header, []byte, error) {
+	return e.roundTripVersionFlags(ctx, streamID, typ, 0, requestID, body, want, limits, responseDst, copyResponse, denseVersion)
+}
+
+func (e *localEndpoint) roundTripVersionFlags(ctx context.Context, streamID uint64, typ iwire.FrameType, flags uint32, requestID uint64, body []byte, want iwire.FrameType, limits iwire.Limits, responseDst []byte, copyResponse bool, denseVersion uint64) (iwire.Header, []byte, error) {
 	if e == nil {
 		return iwire.Header{}, nil, &requestNotSubmittedError{io.ErrClosedPipe}
 	}
@@ -211,6 +215,7 @@ func (e *localEndpoint) roundTripVersion(ctx context.Context, streamID uint64, t
 	request := iwire.Header{
 		Version:   iwire.Version{Major: iwire.ProtocolMajorV1, Minor: iwire.ProtocolMinorV1},
 		Type:      typ,
+		Flags:     flags,
 		StreamID:  streamID,
 		RequestID: requestID,
 	}

@@ -22,6 +22,43 @@ func (m *CollectionManager) DropCollection(name string) (bool, error) {
 	return m.dropCollectionWithCommandWALIntent(name, nil)
 }
 
+// DropCollectionsByPrefix drops every collection whose name starts with prefix
+// (for example, "mydb." to mirror dropDatabase) and returns the sorted list of
+// dropped collection names.
+func (m *CollectionManager) DropCollectionsByPrefix(prefix string) ([]string, error) {
+	if m == nil {
+		return nil, fmt.Errorf("collections: nil manager")
+	}
+	if m.isClosing() {
+		return nil, fmt.Errorf("collections: manager is closing")
+	}
+	if strings.TrimSpace(prefix) == "" {
+		return nil, fmt.Errorf("collections: drop prefix must be non-empty")
+	}
+	metas, err := m.ListCollections()
+	if err != nil {
+		return nil, err
+	}
+	targets := make([]string, 0, len(metas))
+	for _, meta := range metas {
+		if strings.HasPrefix(meta.Name, prefix) {
+			targets = append(targets, meta.Name)
+		}
+	}
+	sort.Strings(targets)
+	dropped := make([]string, 0, len(targets))
+	for _, name := range targets {
+		ok, err := m.DropCollection(name)
+		if err != nil {
+			return dropped, err
+		}
+		if ok {
+			dropped = append(dropped, name)
+		}
+	}
+	return dropped, nil
+}
+
 func (m *CollectionManager) dropCollectionWithCommandWALIntent(name string, replay *backenddb.CommandWALIntent) (bool, error) {
 	if m == nil {
 		return false, fmt.Errorf("collections: nil manager")

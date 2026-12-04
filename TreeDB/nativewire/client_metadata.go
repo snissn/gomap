@@ -177,7 +177,17 @@ func (c *Client) replicatedMetadataGuard(ctx context.Context, command string) ([
 			return nil, err
 		}
 	}
-	return c.replicatedGuardForVersion(command, version, opts)
+	sections, err := c.replicatedGuardForVersion(command, version, opts)
+	if err != nil {
+		return nil, err
+	}
+	if rk, ok := retryWriteKeyFromContext(ctx); ok {
+		sections = append(sections, iwire.Section{
+			ID:    iwire.SectionRetryWriteKey,
+			Bytes: appendRetryWriteKey(nil, rk),
+		})
+	}
+	return sections, nil
 }
 
 func (c *Client) replicatedMutationGuard(ctx context.Context, command string) ([]iwire.Section, error) {
@@ -195,7 +205,17 @@ func (c *Client) replicatedMutationGuard(ctx context.Context, command string) ([
 			}
 		}
 	}
-	return c.replicatedGuardForVersion(command, version, opts)
+	sections, err := c.replicatedGuardForVersion(command, version, opts)
+	if err != nil {
+		return nil, err
+	}
+	if rk, ok := retryWriteKeyFromContext(ctx); ok {
+		sections = append(sections, iwire.Section{
+			ID:    iwire.SectionRetryWriteKey,
+			Bytes: appendRetryWriteKey(nil, rk),
+		})
+	}
+	return sections, nil
 }
 
 func (c *Client) replicatedGuardForVersion(command string, version uint64, opts metadataGuardOptions) ([]iwire.Section, error) {

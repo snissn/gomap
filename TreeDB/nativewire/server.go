@@ -131,6 +131,11 @@ type Server struct {
 	connectionIdleTimeout           time.Duration
 	documentService                 *documentservice.Service
 	catalogVersion                  atomic.Uint64
+	dropEpoch                       atomic.Uint64
+	dropMu                          sync.RWMutex
+	droppedEpochs                   map[string]uint64
+	droppedEpochFloor               uint64
+	retryCache                      nativeRetryWriteCache
 	insertBatchCombiner             nativewireInsertBatchCombiner
 
 	closed              atomic.Bool
@@ -159,43 +164,49 @@ type Server struct {
 }
 
 type serverCursor struct {
-	owner     uint64
-	records   []collections.DocumentRecord
-	pos       int
-	lastUsed  time.Time
-	bytes     int
-	truncated bool
-	readMeta  ReadMetadata
+	owner      uint64
+	collection string
+	records    []collections.DocumentRecord
+	pos        int
+	lastUsed   time.Time
+	bytes      int
+	truncated  bool
+	readMeta   ReadMetadata
 }
 
 type connState struct {
-	id          uint64
-	hello       bool
-	mu          sync.Mutex
-	nextHandle  uint64
-	handles     map[CollectionHandle]string
-	handleCols  map[CollectionHandle]*collections.Collection
-	collections map[string]*collections.Collection
+	id              uint64
+	hello           bool
+	compression     CompressionCodec
+	syncedDropEpoch uint64
+	mu              sync.Mutex
+	nextHandle      uint64
+	handles         map[CollectionHandle]string
+	handleCols      map[CollectionHandle]*collections.Collection
+	handleEpochs    map[CollectionHandle]uint64
+	collections     map[string]*collections.Collection
 
-	readBody        []byte
-	writeBody       []byte
-	responseBody    []byte
-	sections        []iwire.Section
-	commandScratch  iwire.CommandScratch
-	idsScratch      [][]byte
-	docsScratch     [][]byte
-	getManyLengths  []int
-	getManyPresence []byte
-	getManyPayload  []byte
-	updateNames     [][]byte
-	updateValues    [][]byte
-	updateFields    []collections.BSONSetField
-	vectorQuery     []float32
-	vectorPinned    *public.PinnedSearchSnapshotV1
-	denseFilter     documentservice.Filter
-	denseFilters    []documentservice.Filter
-	denseMeta       []byte
-	denseResults    []documentservice.RawDenseVectorResult
+	readBody          []byte
+	writeBody         []byte
+	responseBody      []byte
+	compressScratch   []byte
+	decompressScratch []byte
+	sections          []iwire.Section
+	commandScratch    iwire.CommandScratch
+	idsScratch        [][]byte
+	docsScratch       [][]byte
+	getManyLengths    []int
+	getManyPresence   []byte
+	getManyPayload    []byte
+	updateNames       [][]byte
+	updateValues      [][]byte
+	updateFields      []collections.BSONSetField
+	vectorQuery       []float32
+	vectorPinned      *public.PinnedSearchSnapshotV1
+	denseFilter       documentservice.Filter
+	denseFilters      []documentservice.Filter
+	denseMeta         []byte
+	denseResults      []documentservice.RawDenseVectorResult
 }
 
 func (s *connState) closeVectorPinned() error {
@@ -231,6 +242,10 @@ func (s *connState) addCollectionHandle(name string, collection *collections.Col
 	}
 	handle := CollectionHandle(s.nextHandle)
 	s.handles[handle] = name
+	if s.handleEpochs == nil {
+		s.handleEpochs = make(map[CollectionHandle]uint64)
+	}
+	s.handleEpochs[handle] = s.syncedDropEpoch
 	if collection != nil {
 		if s.handleCols == nil {
 			s.handleCols = make(map[CollectionHandle]*collections.Collection)
@@ -278,6 +293,7 @@ func (s *connState) closeCollectionHandle(handle CollectionHandle) bool {
 	}
 	delete(s.handles, handle)
 	delete(s.handleCols, handle)
+	delete(s.handleEpochs, handle)
 	return true
 }
 
@@ -310,6 +326,52 @@ func (s *connState) responseScratch() []byte {
 		return nil
 	}
 	return s.responseBody[:0]
+}
+
+func (s *connState) evictCollections(names ...string) {
+	if s == nil || len(names) == 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, name := range names {
+		delete(s.collections, name)
+		for h, hName := range s.handles {
+			if hName == name {
+				delete(s.handles, h)
+				delete(s.handleCols, h)
+				delete(s.handleEpochs, h)
+			}
+		}
+	}
+}
+
+func (s *connState) syncDropEpoch(srv *Server) {
+	if s == nil || srv == nil {
+		return
+	}
+	epoch := srv.dropEpoch.Load()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.syncedDropEpoch == epoch {
+		return
+	}
+	clear(s.collections)
+	clear(s.handleCols)
+	for h, hName := range s.handles {
+		if droppedAt, floor, ok := srv.droppedEpochFor(hName); (ok && droppedAt > s.handleEpochs[h]) || floor > s.handleEpochs[h] {
+			delete(s.handles, h)
+			delete(s.handleEpochs, h)
+			continue
+		}
+		if srv.collections != nil {
+			if _, err := srv.collections.OpenCollection(hName); err != nil {
+				delete(s.handles, h)
+				delete(s.handleEpochs, h)
+			}
+		}
+	}
+	s.syncedDropEpoch = epoch
 }
 
 // NewServer creates a native-wire server with defaulted limits and policies.
@@ -615,6 +677,9 @@ func (s *Server) unregisterConn(conn net.Conn) {
 	}
 	s.connMu.Lock()
 	delete(s.conns, conn)
+	if len(s.conns) == 0 && len(s.locals) == 0 {
+		s.reclaimDroppedEpochsLocked()
+	}
 	s.connMu.Unlock()
 	s.connWG.Done()
 	s.counters.inc("connections.closed_total")
@@ -673,6 +738,9 @@ func (s *Server) unregisterLocalEndpoint(endpoint *localEndpoint) {
 	}
 	s.connMu.Lock()
 	delete(s.locals, endpoint)
+	if len(s.conns) == 0 && len(s.locals) == 0 {
+		s.reclaimDroppedEpochsLocked()
+	}
 	s.connMu.Unlock()
 	s.counters.inc("connections.closed_total")
 }
@@ -688,7 +756,10 @@ func (s *Server) handleFrame(ctx context.Context, w io.Writer, state *connState,
 	}
 	switch header.Type {
 	case iwire.FrameHello:
-		if err := s.validateHelloBody(body); err != nil {
+		if header.Flags&iwire.FrameFlagCompressed != 0 {
+			return s.writeError(w, header, protocolError(iwire.ErrUnsupportedFeature, "hello frame cannot be compressed"))
+		}
+		if err := s.validateHelloBody(body, state); err != nil {
 			return s.writeError(w, header, err)
 		}
 		return s.writeHelloOK(w, header, state)
@@ -709,6 +780,17 @@ func (s *Server) handleFrame(ctx context.Context, w io.Writer, state *connState,
 	case iwire.FrameRequest:
 		if state != nil && !state.hello {
 			return s.writeError(w, header, protocolError(iwire.ErrInvalidCommand, "hello required before request"))
+		}
+		if header.Flags&iwire.FrameFlagCompressed != 0 {
+			if state == nil || state.compression == CompressionNone {
+				return s.writeError(w, header, protocolError(iwire.ErrUnsupportedFeature, "compressed frame received without negotiated compression"))
+			}
+			var decErr error
+			body, decErr = decompressFrameBody(body, s.limits, state.decompressScratch)
+			if decErr != nil {
+				return s.writeError(w, header, decErr)
+			}
+			state.decompressScratch = body[:0]
 		}
 		return s.handleRequest(ctx, w, state, header, body)
 	default:
@@ -806,13 +888,64 @@ func (s *Server) handleRequest(ctx context.Context, w io.Writer, state *connStat
 	var responseSections []iwire.Section
 	var responseBody []byte
 	responseBodySet := false
-	if _, scoped, scopeErr := singletonSection(cmd.Known, iwire.SectionColocatedVectorMutationScopeV1); scopeErr != nil || scoped {
+	var (
+		retryKey      RetryWriteKey
+		hasRetryKey   bool
+		retryRes      *retryReservation
+		retryReplayed bool
+	)
+	if s.clusterSubmitter == nil && cmd.Schema.Kind == iwire.CommandKindMutation {
+		retryKey, hasRetryKey, err = retryWriteKeySectionFromSections(cmd.Known)
+		if err == nil && hasRetryKey {
+			var (
+				outcome     retryReserveOutcome
+				cached      []byte
+				achievedAck iwire.AckPolicy
+				resErr      error
+			)
+			outcome, cached, achievedAck, retryRes, resErr = s.retryCache.Reserve(retryKey, cmd.Header.ID, cmd.Header.Flags, state.responseScratch())
+			if resErr != nil {
+				err = resErr
+			} else if outcome == retryOutcomeReplay {
+				ack, ackErr := s.admitMutationAckPolicy(cmd.Known)
+				if ackErr != nil {
+					err = ackErr
+				} else if ack > achievedAck {
+					if _, barrierErr := s.satisfyMutationAckPolicy(cmd.Known, nil); barrierErr != nil {
+						err = barrierErr
+					} else {
+						s.retryCache.MarkAckLevel(retryKey, ack)
+					}
+				}
+				if err == nil {
+					responseBody = cached
+					responseBodySet = true
+					retryReplayed = true
+				}
+			}
+		}
+	}
+	if err != nil || retryReplayed {
+		// Handled by retry cache (either error or 0-alloc cached replay).
+	} else if _, scoped, scopeErr := singletonSection(cmd.Known, iwire.SectionColocatedVectorMutationScopeV1); scopeErr != nil || scoped {
 		err = protocolError(iwire.ErrUnsupportedFeature, "colocated scope requires the dedicated authenticated producer")
 	} else if cmd.Header.ID == iwire.CommandSplitVectorInsertV1 {
 		err = protocolError(iwire.ErrUnsupportedFeature, "split insert deterministic command requires the dedicated authenticated runtime producer")
 	} else if err = s.rejectClusterRoutedLocalMetadataRead(cmd.Header.ID); err != nil {
 		// The common error path below records command/request counters.
-	} else if s.clusterSubmitter != nil && (cmd.Header.ID == iwire.CommandTypedDocumentUpsert || cmd.Header.ID == iwire.CommandTypedSourceReplace || cmd.Header.ID == iwire.CommandTypedMetadataUpdate || (cmd.Header.ID == iwire.CommandGetMany && cmd.Header.Version == 2)) {
+	} else if s.clusterSubmitter != nil && (cmd.Header.ID == iwire.CommandTypedDocumentUpsert ||
+		cmd.Header.ID == iwire.CommandTypedSourceReplace ||
+		cmd.Header.ID == iwire.CommandTypedMetadataUpdate ||
+		cmd.Header.ID == iwire.CommandDropCollection ||
+		cmd.Header.ID == iwire.CommandDropCollectionsByPrefix ||
+		cmd.Header.ID == iwire.CommandMutateDocuments ||
+		cmd.Header.ID == iwire.CommandDeleteByFilter ||
+		cmd.Header.ID == iwire.CommandFindAndModify ||
+		cmd.Header.ID == iwire.CommandCoveringIndexQuery ||
+		cmd.Header.ID == iwire.CommandCountDocuments ||
+		cmd.Header.ID == iwire.CommandDistinct ||
+		cmd.Header.ID == iwire.CommandEndRetrySessions ||
+		(cmd.Header.ID == iwire.CommandGetMany && cmd.Header.Version == 2)) {
 		err = protocolError(iwire.ErrUnsupportedFeature, "local-only command is unavailable through cluster submission")
 	} else if s.clusterSubmitter != nil && cmd.Schema.Kind == iwire.CommandKindMutation && cmd.Header.ID != iwire.CommandVectorInsert && cmd.Header.ID != iwire.CommandVectorReplace && cmd.Header.ID != iwire.CommandVectorDelete {
 		responseSections, err = s.handleClusterMutation(ctx, header, cmd)
@@ -848,7 +981,9 @@ func (s *Server) handleRequest(ctx context.Context, w io.Writer, state *connStat
 		case iwire.CommandCloseCollection:
 			responseSections, err = s.handleCloseCollection(state, cmd.Known)
 		case iwire.CommandDropCollection:
-			err = unsupportedDropCollection()
+			responseSections, err = s.handleDropCollection(state, cmd.Known)
+		case iwire.CommandDropCollectionsByPrefix:
+			responseSections, err = s.handleDropCollectionsByPrefix(state, cmd.Known)
 		case iwire.CommandInsertBatch:
 			includeResultIDs := cmd.Header.Flags&iwire.CommandFlagOmitResultIDs == 0
 			includeMeta := cmd.Header.Flags&iwire.CommandFlagOmitResponseMeta == 0
@@ -860,6 +995,15 @@ func (s *Server) handleRequest(ctx context.Context, w io.Writer, state *connStat
 			responseSections, err = s.handleDeleteBatch(state, cmd.Known)
 		case iwire.CommandUpdateBSONSet:
 			responseSections, err = s.handleUpdateBSONSet(state, cmd.Known)
+		case iwire.CommandMutateDocuments:
+			responseBody, err = s.handleMutateDocuments(ctx, state, cmd.Known)
+			responseBodySet = true
+		case iwire.CommandDeleteByFilter:
+			responseBody, err = s.handleDeleteByFilter(ctx, state, cmd.Known)
+			responseBodySet = true
+		case iwire.CommandFindAndModify:
+			responseBody, err = s.handleFindAndModify(ctx, state, cmd.Known)
+			responseBodySet = true
 		case iwire.CommandFlushCollection:
 			responseSections, err = s.handleFlushCollection(state, cmd.Known)
 		case iwire.CommandFlushAll:
@@ -873,6 +1017,18 @@ func (s *Server) handleRequest(ctx context.Context, w io.Writer, state *connStat
 			iwire.CommandCursorNext,
 			iwire.CommandCursorClose:
 			responseSections, responseBody, responseBodySet, err = s.handleRead(ctx, header, state, cmd)
+		case iwire.CommandCoveringIndexQuery:
+			responseBody, err = s.handleCoveringIndexQuery(ctx, state, cmd.Known)
+			responseBodySet = true
+		case iwire.CommandCountDocuments:
+			responseBody, err = s.handleCountDocuments(ctx, state, cmd.Known)
+			responseBodySet = true
+		case iwire.CommandDistinct:
+			responseBody, err = s.handleDistinct(ctx, state, cmd.Known)
+			responseBodySet = true
+		case iwire.CommandEndRetrySessions:
+			responseBody, err = s.handleEndRetrySessions(state, cmd.Known)
+			responseBodySet = true
 		case iwire.CommandDenseVectorSearch:
 			responseBody, err = s.handleVersionedDenseVectorSearch(ctx, state, cmd.Header.Version, cmd.Known, state.responseScratch())
 			responseBodySet = true
@@ -900,6 +1056,9 @@ func (s *Server) handleRequest(ctx context.Context, w io.Writer, state *connStat
 	dispatchDone = time.Now()
 	s.counters.addDispatchNanos(uint64(dispatchDone.Sub(start).Nanoseconds()))
 	if err != nil {
+		if retryRes != nil {
+			s.retryCache.Complete(retryRes, nil, 0, err)
+		}
 		requestErr = err
 		s.counters.incRequestsFailed()
 		s.counters.incCommandError(cmd.Header.ID, cmd.Schema.Name)
@@ -910,9 +1069,16 @@ func (s *Server) handleRequest(ctx context.Context, w io.Writer, state *connStat
 		for _, section := range responseSections {
 			responseBody, err = iwire.AppendSection(responseBody, section)
 			if err != nil {
+				if retryRes != nil {
+					s.retryCache.Complete(retryRes, nil, 0, err)
+				}
 				return err
 			}
 		}
+	}
+	if retryRes != nil {
+		ack, _ := s.requestedAckPolicy(cmd.Known)
+		s.retryCache.Complete(retryRes, responseBody, ack, nil)
 	}
 	s.counters.incRequestsCompleted()
 	requestErr = s.writeSimpleFrameBuffered(w, state, iwire.Header{Type: iwire.FrameResponse, StreamID: header.StreamID, RequestID: header.RequestID}, responseBody)
@@ -933,6 +1099,7 @@ func (s *Server) writeHelloOK(w io.Writer, header iwire.Header, state *connState
 		"default_ack_policy": strconv.FormatUint(uint64(s.defaultAckPolicy), 10),
 	}
 	caps["max_frame_size"] = strconv.FormatUint(s.limits.MaxFrameSize, 10)
+	caps["compressions"] = supportedCompressionCapability
 	if s.clusterSubmitter == nil && s.collections != nil {
 		if _, ok := s.registry.LookupCommand(iwire.CommandGetMany, 1); ok {
 			caps["get_many_versions"] = "1"
@@ -969,10 +1136,19 @@ func (s *Server) writeHelloOK(w io.Writer, header iwire.Header, state *connState
 	if err != nil {
 		return err
 	}
+	if state != nil && state.compression != CompressionNone {
+		body, err = iwire.AppendSection(body, iwire.Section{ID: iwire.SectionCompression, Bytes: []byte{byte(state.compression)}})
+		if err != nil {
+			return err
+		}
+	}
 	return s.writeSimpleFrame(w, iwire.Header{Type: iwire.FrameHelloOK, StreamID: header.StreamID, RequestID: header.RequestID}, body)
 }
 
-func (s *Server) validateHelloBody(body []byte) error {
+func (s *Server) validateHelloBody(body []byte, state *connState) error {
+	if state != nil {
+		state.compression = CompressionNone
+	}
 	if len(body) == 0 {
 		return nil
 	}
@@ -983,8 +1159,19 @@ func (s *Server) validateHelloBody(body []byte) error {
 	for _, section := range sections {
 		switch section.ID {
 		case iwire.SectionCapabilitySet,
-			iwire.SectionTraceContext,
-			iwire.SectionCompression:
+			iwire.SectionTraceContext:
+			continue
+		case iwire.SectionCompression:
+			if len(section.Bytes) != 1 {
+				return protocolError(iwire.ErrMalformedFrame, "invalid hello compression section length %d", len(section.Bytes))
+			}
+			codec := CompressionCodec(section.Bytes[0])
+			if !validCompressionCodec(codec) {
+				return protocolError(iwire.ErrUnsupportedFeature, "unsupported hello compression codec %d", codec)
+			}
+			if state != nil {
+				state.compression = codec
+			}
 			continue
 		default:
 			if section.Critical() {
@@ -1076,6 +1263,10 @@ func (s *Server) writeError(w io.Writer, request iwire.Header, err error) error 
 }
 
 func wireErrorMessage(code iwire.ErrorCode, err error) string {
+	var cachedErr *cachedRetryError
+	if errors.As(err, &cachedErr) && cachedErr != nil && cachedErr.message != "" {
+		return cachedErr.message
+	}
 	var protocolErr *iwire.ProtocolError
 	if errors.As(err, &protocolErr) && protocolErr.Reason != "" {
 		return protocolErr.Reason
@@ -1151,7 +1342,19 @@ func (s *Server) writeSimpleFrame(w io.Writer, header iwire.Header, body []byte)
 }
 
 func (s *Server) writeSimpleFrameBuffered(w io.Writer, state *connState, header iwire.Header, body []byte) error {
-	if err := s.validateFrameSize(body); err != nil {
+	wireBody := body
+	if header.Type == iwire.FrameResponse && state != nil && state.compression != CompressionNone {
+		compressed, ok, compErr := compressFrameBody(state.compression, body, state.compressScratch)
+		if compErr != nil {
+			return compErr
+		}
+		if ok {
+			wireBody = compressed
+			state.compressScratch = compressed[:0]
+			header.Flags |= iwire.FrameFlagCompressed
+		}
+	}
+	if err := s.validateFrameSize(wireBody); err != nil {
 		return err
 	}
 	if s.connectionIdleTimeout > 0 {
@@ -1163,9 +1366,9 @@ func (s *Server) writeSimpleFrameBuffered(w io.Writer, state *connState, header 
 	}
 	var err error
 	if state != nil {
-		state.writeBody, err = writeFrameBuffered(w, header, body, state.writeBody)
+		state.writeBody, err = writeFrameBuffered(w, header, wireBody, state.writeBody)
 	} else {
-		err = writeFrame(w, header, body)
+		err = writeFrame(w, header, wireBody)
 	}
 	if state != nil {
 		state.responseBody = retainSmallPayloadScratch(body)
@@ -1174,7 +1377,7 @@ func (s *Server) writeSimpleFrameBuffered(w io.Writer, state *connState, header 
 		return err
 	}
 	s.counters.incFramesOut()
-	s.counters.addBytesOut(uint64(iwire.FrameHeaderLenV1) + uint64(len(body)))
+	s.counters.addBytesOut(uint64(iwire.FrameHeaderLenV1) + uint64(len(wireBody)))
 	return nil
 }
 

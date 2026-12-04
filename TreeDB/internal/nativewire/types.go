@@ -29,7 +29,9 @@ const (
 )
 
 const (
-	frameRequiredFlagsMask = uint32(0x0000ffff)
+	frameRequiredFlagsMask  = uint32(0x0000ffff)
+	FrameFlagCompressed     = uint32(1 << 0)
+	knownRequiredFrameFlags = FrameFlagCompressed
 )
 
 type SectionID uint64
@@ -109,19 +111,22 @@ const (
 	SectionVectorPrepareV1                SectionID = 147
 	SectionVectorIndexDefinition          SectionID = 152
 	SectionTextIndexDefinition            SectionID = 153
+	SectionRetryWriteKey                  SectionID = 154
+	SectionTier1Payload                   SectionID = 155
 )
 
 type CommandID uint64
 
 const (
-	CommandCreateCollection CommandID = 10
-	CommandListCollections  CommandID = 11
-	CommandCreateIndex      CommandID = 12
-	CommandListIndexes      CommandID = 13
-	CommandDropIndex        CommandID = 14
-	CommandOpenCollection   CommandID = 15
-	CommandCloseCollection  CommandID = 16
-	CommandDropCollection   CommandID = 17
+	CommandCreateCollection        CommandID = 10
+	CommandListCollections         CommandID = 11
+	CommandCreateIndex             CommandID = 12
+	CommandListIndexes             CommandID = 13
+	CommandDropIndex               CommandID = 14
+	CommandOpenCollection          CommandID = 15
+	CommandCloseCollection         CommandID = 16
+	CommandDropCollection          CommandID = 17
+	CommandDropCollectionsByPrefix CommandID = 18
 
 	CommandInsertBatch     CommandID = 30
 	CommandReplaceBatch    CommandID = 31
@@ -130,6 +135,9 @@ const (
 	CommandFlushAll        CommandID = 34
 	CommandCheckpoint      CommandID = 35
 	CommandUpdateBSONSet   CommandID = 36
+	CommandMutateDocuments CommandID = 37
+	CommandDeleteByFilter  CommandID = 38
+	CommandFindAndModify   CommandID = 39
 
 	CommandGetMany     CommandID = 50
 	CommandIndexLookup CommandID = 51
@@ -159,6 +167,10 @@ const (
 	CommandDropVectorIndex           CommandID = 74
 	CommandCreateTextIndex           CommandID = 75
 	CommandDropTextIndex             CommandID = 76
+	CommandCoveringIndexQuery        CommandID = 77
+	CommandCountDocuments            CommandID = 78
+	CommandDistinct                  CommandID = 79
+	CommandEndRetrySessions          CommandID = 80
 )
 
 type DocumentFormat uint64

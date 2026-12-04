@@ -40,7 +40,7 @@ func (s *Server) handleRead(ctx context.Context, header iwire.Header, state *con
 	case iwire.CommandIndexRange:
 		responseSections, err = s.handleIndexRange(state, cmd.Known)
 	case iwire.CommandOpenScan:
-		responseSections, err = s.handleOpenScan(state, cmd.Known, readMeta)
+		responseSections, err = s.handleOpenScan(ctx, state, cmd.Known, readMeta)
 	case iwire.CommandCursorNext:
 		responseSections, readMeta, err = s.handleCursorNext(state, header.StreamID, cmd.Known)
 	case iwire.CommandCursorClose:
@@ -712,18 +712,37 @@ func (s *Server) handleIndexRange(state *connState, sections []iwire.Section) ([
 	}, nil
 }
 
-func (s *Server) handleOpenScan(state *connState, sections []iwire.Section, readMeta ReadMetadata) ([]iwire.Section, error) {
+func (s *Server) handleOpenScan(ctx context.Context, state *connState, sections []iwire.Section, readMeta ReadMetadata) ([]iwire.Section, error) {
 	limits, err := optionalCursorLimits(sections)
 	if err != nil {
 		return nil, err
 	}
-	_, collection, err := s.openCollectionRef(state, sections)
+	name, collection, err := s.openCollectionRef(state, sections)
 	if err != nil {
 		return nil, err
 	}
-	records, truncated, err := collection.ScanDocuments(s.maxScanDocuments)
+	filterPayload, hasFilter, err := singletonSection(sections, iwire.SectionTier1Payload)
 	if err != nil {
-		return nil, metadataWrap(err)
+		return nil, err
+	}
+	var (
+		records   []collections.DocumentRecord
+		truncated bool
+	)
+	if hasFilter {
+		filter, resultLimit, err := decodeScanFilterReq(filterPayload)
+		if err != nil {
+			return nil, err
+		}
+		records, truncated, err = collection.ScanDocumentsByFilter(ctx, filter, resultLimit, s.maxScanDocuments)
+		if err != nil {
+			return nil, metadataWrap(err)
+		}
+	} else {
+		records, truncated, err = collection.ScanDocuments(s.maxScanDocuments)
+		if err != nil {
+			return nil, metadataWrap(err)
+		}
 	}
 	end, bytes, err := s.splitCursorBatchForWire(records, 0, limits, truncated, readMeta)
 	if err != nil {
@@ -741,7 +760,7 @@ func (s *Server) handleOpenScan(state *connState, sections []iwire.Section, read
 		return responseForRecords(records[:end], CursorMeta{Items: end, Bytes: bytes}, true)
 	}
 	batch := append([]collections.DocumentRecord(nil), records[:end]...)
-	cursorID, err := s.storeCursor(state.id, records, end, truncated, readMeta)
+	cursorID, err := s.storeCursor(state.id, name, records, end, truncated, readMeta)
 	if err != nil {
 		return nil, err
 	}

@@ -1,0 +1,942 @@
+package nativewire
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	treedb "github.com/snissn/gomap/TreeDB"
+	"github.com/snissn/gomap/TreeDB/collections"
+	iwire "github.com/snissn/gomap/TreeDB/internal/nativewire"
+	"go.mongodb.org/mongo-driver/v2/bson"
+)
+
+func encodeWireTestDoc(t testing.TB, format collections.DocumentFormat, jsonText string) []byte {
+	t.Helper()
+	switch format {
+	case collections.DocumentFormatTemplateV1:
+		out, err := collections.EncodeTemplateV1DocumentJSON([]byte(jsonText))
+		if err != nil {
+			t.Fatalf("EncodeTemplateV1DocumentJSON: %v", err)
+		}
+		return out
+	case collections.DocumentFormatBSON:
+		var doc bson.D
+		if err := bson.UnmarshalExtJSON([]byte(jsonText), false, &doc); err != nil {
+			t.Fatalf("UnmarshalExtJSON: %v", err)
+		}
+		raw, err := bson.Marshal(doc)
+		if err != nil {
+			t.Fatalf("bson.Marshal: %v", err)
+		}
+		return raw
+	default:
+		return []byte(jsonText)
+	}
+}
+
+func decodeWireTestDocMap(t testing.TB, format collections.DocumentFormat, raw []byte) map[string]any {
+	t.Helper()
+	var jsonBytes []byte
+	switch format {
+	case collections.DocumentFormatBSON:
+		var err error
+		jsonBytes, err = bson.MarshalExtJSON(bson.Raw(raw), false, false)
+		if err != nil {
+			t.Fatalf("MarshalExtJSON: %v", err)
+		}
+	default:
+		jsonBytes = raw
+	}
+	var m map[string]any
+	if err := json.Unmarshal(jsonBytes, &m); err != nil {
+		t.Fatalf("json.Unmarshal(%q): %v", string(jsonBytes), err)
+	}
+	return m
+}
+
+func TestNativeWireTier1MultiFormatLifecycle(t *testing.T) {
+	formats := []collections.DocumentFormat{
+		collections.DocumentFormatTemplateV1,
+		collections.DocumentFormatBSON,
+		collections.DocumentFormatJSON,
+	}
+	for _, inProc := range []bool{false, true} {
+		transport := "tcp"
+		if inProc {
+			transport = "inproc"
+		}
+		for _, format := range formats {
+			t.Run(transport+"_"+string(format), func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+
+				var (
+					client  *Client
+					cleanup func()
+				)
+				if inProc {
+					_, server, _, _ := serveCollectionPipeWithServer(t)
+					c, cClose, err := NewInProcessClient(ctx, server)
+					if err != nil {
+						t.Fatalf("NewInProcessClient: %v", err)
+					}
+					client = c
+					cleanup = func() {
+						_ = cClose()
+					}
+				} else {
+					c, _, _ := serveCollectionPipe(t)
+					if err := c.Hello(ctx); err != nil {
+						t.Fatalf("Hello: %v", err)
+					}
+					client = c
+					cleanup = func() {}
+				}
+				defer cleanup()
+
+				meta := collections.CollectionMeta{
+					Name:    "app.users",
+					Options: collections.CollectionOptions{DocumentFormat: format},
+					Indexes: []collections.IndexDefinition{
+						{Name: "dept_1", Field: "dept", ValueType: collections.IndexValueBSONOrderedV2},
+						{Name: "age_1", Field: "age", ValueType: collections.IndexValueBSONOrderedV2},
+					},
+				}
+				if _, err := client.CreateCollection(ctx, meta); err != nil {
+					t.Fatalf("CreateCollection: %v", err)
+				}
+				ref := CollectionNameRef("app.users")
+
+				ids := [][]byte{[]byte("u1"), []byte("u2"), []byte("u3")}
+				docs := [][]byte{
+					encodeWireTestDoc(t, format, `{"_id":"u1","dept":"eng","age":25,"score":10}`),
+					encodeWireTestDoc(t, format, `{"_id":"u2","dept":"eng","age":35,"score":30}`),
+					encodeWireTestDoc(t, format, `{"_id":"u3","dept":"ops","age":45,"score":20}`),
+				}
+				if _, err := client.InsertBatch(ctx, "app.users", format, ids, docs, AckVisible); err != nil {
+					t.Fatalf("InsertBatch: %v", err)
+				}
+
+				// EstimatedDocumentCount
+				est, err := client.EstimatedDocumentCount(ctx, ref)
+				if err != nil || est != 3 {
+					t.Fatalf("EstimatedDocumentCount=(%d, %v), want (3, nil)", est, err)
+				}
+
+				// CountDocuments (covering)
+				cnt, err := client.CountDocuments(ctx, ref, collections.DocumentFilter{
+					Predicates: []collections.FieldPredicate{{Field: "dept", Op: collections.FilterOpEq, Value: collections.FieldString("eng")}},
+				}, collections.CountOptions{})
+				if err != nil || cnt.Count != 2 || !cnt.Covering || cnt.PrimaryDocsRead != 0 {
+					t.Fatalf("CountDocuments=%+v err=%v", cnt, err)
+				}
+
+				// Distinct (covering)
+				dist, err := client.Distinct(ctx, ref, "dept", collections.DocumentFilter{}, collections.DistinctOptions{})
+				if err != nil || len(dist.Values) != 2 || !dist.Covering || dist.PrimaryDocsRead != 0 {
+					t.Fatalf("Distinct=%+v err=%v", dist, err)
+				}
+
+				// RunCoveringIndexQuery directly
+				cov, err := client.RunCoveringIndexQuery(ctx, ref, collections.CoveringIndexQueryRequest{
+					IndexName: "dept_1",
+					Kind:      collections.CoveringIndexQueryCount,
+					Lower:     collections.IndexRangeBound{Value: "eng", Inclusive: true},
+					Upper:     collections.IndexRangeBound{Value: "eng", Inclusive: true},
+				})
+				if err != nil || cov.Count != 2 || cov.Diagnostics.PrimaryDocsRead != 0 {
+					t.Fatalf("RunCoveringIndexQuery=%+v err=%v", cov, err)
+				}
+
+				// MutateDocument ($inc + $mul + $set)
+				mutRes, err := client.MutateDocument(ctx, ref, []byte("u1"), collections.DocumentMutation{
+					Ops: []collections.FieldMutation{
+						{Op: collections.FieldOpInc, Path: "age", Value: collections.FieldInt64(5)},
+						{Op: collections.FieldOpMul, Path: "score", Value: collections.FieldInt64(2)},
+					},
+				}, collections.MutateOptions{})
+				if err != nil || mutRes.MatchedCount != 1 || mutRes.ModifiedCount != 1 {
+					t.Fatalf("MutateDocument=%+v err=%v", mutRes, err)
+				}
+
+				// MutateByFilter (multi)
+				mutMany, err := client.MutateByFilter(ctx, ref, collections.DocumentFilter{
+					Predicates: []collections.FieldPredicate{{Field: "dept", Op: collections.FilterOpEq, Value: collections.FieldString("eng")}},
+				}, collections.DocumentMutation{
+					Ops: []collections.FieldMutation{{Op: collections.FieldOpInc, Path: "age", Value: collections.FieldInt64(1)}},
+				}, collections.MutateByFilterOptions{Multi: true})
+				if err != nil || mutMany.MatchedCount != 2 || mutMany.ModifiedCount != 2 {
+					t.Fatalf("MutateByFilter=%+v err=%v", mutMany, err)
+				}
+
+				// FindAndModify (remove + sort desc)
+				remRes, err := client.FindAndModify(ctx, ref, collections.FindAndModifyRequest{
+					Sort:   &collections.FindAndModifySort{Field: "score", Descending: true},
+					Remove: true,
+				})
+				if err != nil || !remRes.Found {
+					t.Fatalf("FindAndModify remove=%+v err=%v", remRes, err)
+				}
+				if m := decodeWireTestDocMap(t, format, remRes.Document); m["_id"] != "u2" {
+					t.Fatalf("expected u2 removed, got %v", m)
+				}
+
+				// DeleteByFilter
+				delN, err := client.DeleteByFilter(ctx, ref, collections.DocumentFilter{
+					Predicates: []collections.FieldPredicate{{Field: "dept", Op: collections.FilterOpEq, Value: collections.FieldString("ops")}},
+				}, collections.DeleteByFilterOptions{Multi: true})
+				if err != nil || delN != 1 {
+					t.Fatalf("DeleteByFilter=(%d, %v), want (1, nil)", delN, err)
+				}
+
+				// DropCollectionsByPrefix
+				dropped, err := client.DropCollectionsByPrefix(ctx, "app.")
+				if err != nil || len(dropped) != 1 || dropped[0] != "app.users" {
+					t.Fatalf("DropCollectionsByPrefix=(%v, %v), want ([app.users], nil)", dropped, err)
+				}
+			})
+		}
+	}
+}
+
+func TestNativeWireRetryableWritesAndReplay(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	client, _, _ := serveCollectionPipe(t)
+	if err := client.Hello(ctx); err != nil {
+		t.Fatalf("Hello: %v", err)
+	}
+	if _, err := client.CreateCollection(ctx, collections.CollectionMeta{
+		Name:    "counters",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	if _, err := client.InsertBatch(ctx, "counters", collections.DocumentFormatJSON,
+		[][]byte{[]byte("c1")},
+		[][]byte{[]byte(`{"_id":"c1","n":10}`)},
+		AckVisible,
+	); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+
+	var sid [16]byte
+	copy(sid[:], "session-uuid-001")
+	ref := CollectionNameRef("counters")
+	mut := collections.DocumentMutation{
+		Ops: []collections.FieldMutation{{Op: collections.FieldOpInc, Path: "n", Value: collections.FieldInt64(5)}},
+	}
+
+	// Execute txn 1 once, then replay txn 1 twice: counter must only increment ONCE (10 -> 15).
+	retryCtx1 := WithRetryWriteKey(ctx, sid, 1, 0)
+	res1, err := client.MutateDocument(retryCtx1, ref, []byte("c1"), mut, collections.MutateOptions{})
+	if err != nil || res1.ModifiedCount != 1 {
+		t.Fatalf("initial retryable MutateDocument=%+v err=%v", res1, err)
+	}
+	resReplay, err := client.MutateDocument(retryCtx1, ref, []byte("c1"), mut, collections.MutateOptions{})
+	if err != nil || resReplay.ModifiedCount != 1 {
+		t.Fatalf("replayed retryable MutateDocument=%+v err=%v", resReplay, err)
+	}
+	docs, present, err := client.GetMany(ctx, "counters", [][]byte{[]byte("c1")})
+	if err != nil || !present[0] {
+		t.Fatalf("GetMany c1 err=%v present=%v", err, present)
+	}
+	if m := decodeWireTestDocMap(t, collections.DocumentFormatJSON, docs[0]); m["n"] != float64(15) {
+		t.Fatalf("counter after replay = %v, want 15 (must not double-apply)", m["n"])
+	}
+
+	// Advance to txn 2, then stale txn 1 must be rejected with ErrIdempotencyConflict.
+	retryCtx2 := WithRetryWriteKey(ctx, sid, 2, 0)
+	if _, err := client.MutateDocument(retryCtx2, ref, []byte("c1"), mut, collections.MutateOptions{}); err != nil {
+		t.Fatalf("txn 2 MutateDocument: %v", err)
+	}
+	if _, err := client.MutateDocument(retryCtx1, ref, []byte("c1"), mut, collections.MutateOptions{}); !isRemoteError(err, iwire.ErrIdempotencyConflict) {
+		t.Fatalf("stale txn 1 err=%v, want ErrIdempotencyConflict", err)
+	}
+
+	// EndRetrySessions evicts session state.
+	removed, err := client.EndRetrySessions(ctx, [][16]byte{sid})
+	if err != nil || removed != 1 {
+		t.Fatalf("EndRetrySessions=(%d, %v), want (1, nil)", removed, err)
+	}
+}
+
+func TestNativeRetryWriteCacheOversizedReplyPreventsReexecution(t *testing.T) {
+	// Unit-level: sequential retry and concurrent waiter on a >256 KiB reply
+	// must NOT re-execute the committed mutation.
+	var cache nativeRetryWriteCache
+	var sid [16]byte
+	copy(sid[:], "oversized-sess-1")
+	key := RetryWriteKey{SessionUUID: sid, TxnNumber: 1, StmtID: 0}
+	oversized := make([]byte, retryCacheMaxSingleReply+1024)
+
+	outcome, _, _, res, err := cache.Reserve(key, iwire.CommandFindAndModify, 0, nil)
+	if err != nil || outcome != retryOutcomeExecute || res == nil {
+		t.Fatalf("initial Reserve=(%v, %v, %v), want execute", outcome, res, err)
+	}
+
+	waiterDone := make(chan error, 1)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		wOutcome, _, _, wRes, wErr := cache.Reserve(key, iwire.CommandFindAndModify, 0, nil)
+		if wOutcome == retryOutcomeExecute || wRes != nil {
+			waiterDone <- protocolError(iwire.ErrInternal, "concurrent waiter unexpectedly allowed to re-execute")
+			return
+		}
+		waiterDone <- wErr
+	}()
+	// Give the concurrent waiter a moment to attach to the in-flight entry.
+	time.Sleep(10 * time.Millisecond)
+
+	cache.Complete(res, oversized, iwire.AckSynced, nil)
+	wg.Wait()
+	if wErr := <-waiterDone; codeOf(wErr) != iwire.ErrIdempotencyConflict {
+		t.Fatalf("concurrent waiter err=%v (code=%d), want ErrIdempotencyConflict", wErr, codeOf(wErr))
+	}
+
+	// Sequential retry must also return ErrIdempotencyConflict without re-executing.
+	outcome2, _, _, res2, err2 := cache.Reserve(key, iwire.CommandFindAndModify, 0, nil)
+	if outcome2 == retryOutcomeExecute || res2 != nil || codeOf(err2) != iwire.ErrIdempotencyConflict {
+		t.Fatalf("sequential retry Reserve=(%v, %v, %v), want ErrIdempotencyConflict", outcome2, res2, err2)
+	}
+
+	// End-to-end client/server test: FindAndModify returning a >256 KiB document
+	// with WithRetryWriteKey commits once and rejects retry instead of double-incrementing.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	fix := openCOWBSONFixture(t, treedb.ProfileFast, t.TempDir())
+	client := fix.client
+	if _, err := client.CreateCollection(ctx, collections.CollectionMeta{
+		Name: "bigdocs",
+		Options: collections.CollectionOptions{
+			DocumentFormat: collections.DocumentFormatJSON,
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	bigBlob := strings.Repeat("x", retryCacheMaxSingleReply+4096)
+	rawDoc := []byte(`{"_id":"b1","n":1,"blob":"` + bigBlob + `"}`)
+	if _, err := client.InsertBatch(ctx, "bigdocs", collections.DocumentFormatJSON,
+		[][]byte{[]byte("b1")}, [][]byte{rawDoc}, AckVisible); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+	ref := CollectionNameRef("bigdocs")
+	mut := collections.DocumentMutation{
+		Ops: []collections.FieldMutation{{Op: collections.FieldOpInc, Path: "n", Value: collections.FieldInt64(1)}},
+	}
+	var e2eSID [16]byte
+	copy(e2eSID[:], "oversized-e2e-01")
+	retryCtx := WithRetryWriteKey(ctx, e2eSID, 1, 0)
+	famReq := collections.FindAndModifyRequest{
+		Filter:    collections.DocumentFilter{Predicates: []collections.FieldPredicate{{Field: "_id", Op: collections.FilterOpEq, Value: collections.FieldString("b1")}}},
+		Mutation:  &mut,
+		ReturnNew: true,
+	}
+	got1, err := client.FindAndModify(retryCtx, ref, famReq)
+	if err != nil || !got1.Found {
+		t.Fatalf("initial oversized FindAndModify=(%+v, %v)", got1, err)
+	}
+	if _, err := client.FindAndModify(retryCtx, ref, famReq); !isRemoteError(err, iwire.ErrIdempotencyConflict) {
+		t.Fatalf("retry oversized FindAndModify err=%v, want ErrIdempotencyConflict", err)
+	}
+	docs, present, err := client.GetMany(ctx, "bigdocs", [][]byte{[]byte("b1")})
+	if err != nil || !present[0] {
+		t.Fatalf("GetMany b1 err=%v present=%v", err, present)
+	}
+	if m := decodeWireTestDocMap(t, collections.DocumentFormatJSON, docs[0]); m["n"] != float64(2) {
+		t.Fatalf("oversized retry mutated doc twice: n=%v want 2", m["n"])
+	}
+}
+
+func TestNativeWireTier1RejectsUnsupportedAckBeforeMutation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	client, _, _ := serveCollectionPipeWithOptions(t, ServerOptions{DefaultAckPolicy: iwire.AckRaftCommitted})
+	if err := client.Hello(ctx); err != nil {
+		t.Fatalf("Hello: %v", err)
+	}
+	if _, err := client.CreateCollection(ctx, collections.CollectionMeta{
+		Name:    "ack_check",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	// Seed directly with AckVisible so the initial document exists.
+	if _, err := client.InsertBatch(ctx, "ack_check", collections.DocumentFormatJSON,
+		[][]byte{[]byte("d1")}, [][]byte{[]byte(`{"_id":"d1","a":15}`)}, AckVisible); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+
+	ref := CollectionNameRef("ack_check")
+	mut := collections.DocumentMutation{
+		Ops: []collections.FieldMutation{{Op: collections.FieldOpInc, Path: "a", Value: collections.FieldInt64(1)}},
+	}
+	// DefaultAckPolicy is AckRaftCommitted on a single-node server: mutation must
+	// be rejected BEFORE mutating {"a":15}.
+	if _, err := client.MutateDocument(ctx, ref, []byte("d1"), mut, collections.MutateOptions{}); !isRemoteError(err, iwire.ErrDurabilityUnavailable) {
+		t.Fatalf("MutateDocument with AckRaftCommitted err=%v, want ErrDurabilityUnavailable", err)
+	}
+	docs, present, err := client.GetMany(ctx, "ack_check", [][]byte{[]byte("d1")})
+	if err != nil || !present[0] {
+		t.Fatalf("GetMany d1 err=%v present=%v", err, present)
+	}
+	if m := decodeWireTestDocMap(t, collections.DocumentFormatJSON, docs[0]); m["a"] != float64(15) {
+		t.Fatalf("document was mutated despite rejected ack policy: a=%v want 15", m["a"])
+	}
+}
+
+func TestNativeRetryWriteCacheEnforcesPerSessionBudget(t *testing.T) {
+	var cache nativeRetryWriteCache
+	var sid [16]byte
+	copy(sid[:], "budget-session-1")
+
+	// Fill session byte budget with two 256 KiB replies (512 KiB total).
+	chunk := make([]byte, retryCacheMaxSingleReply)
+	for stmt := int32(0); stmt < 2; stmt++ {
+		key := RetryWriteKey{SessionUUID: sid, TxnNumber: 1, StmtID: stmt}
+		outcome, _, _, res, err := cache.Reserve(key, iwire.CommandInsertBatch, 0, nil)
+		if err != nil || outcome != retryOutcomeExecute || res == nil {
+			t.Fatalf("stmt %d Reserve=(%v, %v, %v), want execute", stmt, outcome, res, err)
+		}
+		cache.Complete(res, chunk, iwire.AckSynced, nil)
+	}
+	// Third distinct stmt in same session/txn must be rejected before execution.
+	key3 := RetryWriteKey{SessionUUID: sid, TxnNumber: 1, StmtID: 2}
+	if _, _, _, _, err := cache.Reserve(key3, iwire.CommandInsertBatch, 0, nil); codeOf(err) != iwire.ErrResourceExhausted {
+		t.Fatalf("stmt 2 over session byte budget err=%v, want ErrResourceExhausted", err)
+	}
+
+	// Separate session hitting statement count limit.
+	var sid2 [16]byte
+	copy(sid2[:], "budget-session-2")
+	for stmt := int32(0); stmt < retryCacheMaxStmtsPerSession; stmt++ {
+		key := RetryWriteKey{SessionUUID: sid2, TxnNumber: 1, StmtID: stmt}
+		_, _, _, res, err := cache.Reserve(key, iwire.CommandMutateDocuments, 0, nil)
+		if err != nil {
+			t.Fatalf("sid2 stmt %d Reserve: %v", stmt, err)
+		}
+		cache.Complete(res, []byte("ok"), iwire.AckSynced, nil)
+	}
+	if _, _, _, _, err := cache.Reserve(RetryWriteKey{SessionUUID: sid2, TxnNumber: 1, StmtID: retryCacheMaxStmtsPerSession}, iwire.CommandMutateDocuments, 0, nil); codeOf(err) != iwire.ErrResourceExhausted {
+		t.Fatalf("sid2 over stmt limit err=%v, want ErrResourceExhausted", err)
+	}
+}
+
+func TestNativeRetryWriteCachePartialFailureAndStaleInFlightIsolation(t *testing.T) {
+	// 1. Completing an older txn's reservation must NOT remove a newer txn's in-flight reservation.
+	var cache nativeRetryWriteCache
+	var sid [16]byte
+	copy(sid[:], "inflight-iso-001")
+	k1 := RetryWriteKey{SessionUUID: sid, TxnNumber: 1, StmtID: 0}
+	k2 := RetryWriteKey{SessionUUID: sid, TxnNumber: 2, StmtID: 0}
+
+	o1, _, _, res1, err1 := cache.Reserve(k1, iwire.CommandMutateDocuments, 0, nil)
+	if err1 != nil || o1 != retryOutcomeExecute || res1 == nil {
+		t.Fatalf("k1 Reserve=(%v, %v, %v)", o1, res1, err1)
+	}
+	o2, _, _, res2, err2 := cache.Reserve(k2, iwire.CommandMutateDocuments, 0, nil)
+	if err2 != nil || o2 != retryOutcomeExecute || res2 == nil {
+		t.Fatalf("k2 Reserve=(%v, %v, %v)", o2, res2, err2)
+	}
+	// Complete k1 while k2 is still in flight.
+	cache.Complete(res1, []byte("r1"), iwire.AckSynced, nil)
+
+	// A duplicate k2 request must wait on res2 (NOT get retryOutcomeExecute).
+	dupDone := make(chan []byte, 1)
+	go func() {
+		oDup, out, _, rDup, eDup := cache.Reserve(k2, iwire.CommandMutateDocuments, 0, nil)
+		if eDup != nil || oDup != retryOutcomeReplay || rDup != nil {
+			dupDone <- nil
+			return
+		}
+		dupDone <- out
+	}()
+	time.Sleep(10 * time.Millisecond)
+	cache.Complete(res2, []byte("r2"), iwire.AckSynced, nil)
+	if got := <-dupDone; string(got) != "r2" {
+		t.Fatalf("duplicate k2 got %q, want %q (stale k1 completion erased k2 in-flight)", string(got), "r2")
+	}
+
+	// 2. End-to-end: partial failure in a retry-keyed multi-batch update must NOT
+	// re-apply already-applied batches when retried with the same RetryWriteKey.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	client, _, _ := serveCollectionPipe(t)
+	if err := client.Hello(ctx); err != nil {
+		t.Fatalf("Hello: %v", err)
+	}
+	if _, err := client.CreateCollection(ctx, collections.CollectionMeta{
+		Name:    "partial_fail",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	if _, err := client.InsertBatch(ctx, "partial_fail", collections.DocumentFormatJSON,
+		[][]byte{[]byte("a"), []byte("b")},
+		[][]byte{[]byte(`{"_id":"a","n":0}`), []byte(`{"_id":"b","n":"not-a-number"}`)},
+		AckVisible,
+	); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+	ref := CollectionNameRef("partial_fail")
+	mut := collections.DocumentMutation{
+		Ops: []collections.FieldMutation{{Op: collections.FieldOpInc, Path: "n", Value: collections.FieldInt64(1)}},
+	}
+	var pfSID [16]byte
+	copy(pfSID[:], "partial-fail-001")
+	retryCtx := WithRetryWriteKey(ctx, pfSID, 1, 0)
+	if _, err := client.MutateByFilter(retryCtx, ref, collections.DocumentFilter{}, mut, collections.MutateByFilterOptions{Multi: true, BatchSize: 1}); err == nil {
+		t.Fatalf("expected error on second doc type mismatch")
+	}
+	if _, err := client.MutateByFilter(retryCtx, ref, collections.DocumentFilter{}, mut, collections.MutateByFilterOptions{Multi: true, BatchSize: 1}); err == nil {
+		t.Fatalf("expected replayed error on retry")
+	}
+	docs, present, err := client.GetMany(ctx, "partial_fail", [][]byte{[]byte("a")})
+	if err != nil || !present[0] {
+		t.Fatalf("GetMany a err=%v present=%v", err, present)
+	}
+	if m := decodeWireTestDocMap(t, collections.DocumentFormatJSON, docs[0]); m["n"] != float64(1) {
+		t.Fatalf("doc a incremented twice across partial-failure retry: n=%v want 1", m["n"])
+	}
+}
+
+func TestNativeRetryWriteCachePinsInFlightSessionsDuringEviction(t *testing.T) {
+	// Helper: generate distinct session UUIDs that all map to shard 0
+	// (shardFor hashes uuid[0] ^ (uuid[1]<<8) ^ (uuid[15]<<1) & 63).
+	sameShardUUID := func(idx int) [16]byte {
+		var u [16]byte
+		u[2] = byte(idx)
+		u[3] = byte(idx >> 8)
+		return u
+	}
+
+	var cache nativeRetryWriteCache
+	pinnedKey := RetryWriteKey{SessionUUID: sameShardUUID(0), TxnNumber: 1, StmtID: 0}
+	o0, _, _, res0, err0 := cache.Reserve(pinnedKey, iwire.CommandMutateDocuments, 0, nil)
+	if err0 != nil || o0 != retryOutcomeExecute || res0 == nil {
+		t.Fatalf("pinned Reserve=(%v, %v, %v)", o0, res0, err0)
+	}
+
+	// Admit retryCacheMaxSessionsShard additional completed sessions in the same shard.
+	for i := 1; i <= retryCacheMaxSessionsShard; i++ {
+		k := RetryWriteKey{SessionUUID: sameShardUUID(i), TxnNumber: 1, StmtID: 0}
+		o, _, _, r, err := cache.Reserve(k, iwire.CommandMutateDocuments, 0, nil)
+		if err != nil || o != retryOutcomeExecute || r == nil {
+			t.Fatalf("completed session %d Reserve=(%v, %v, %v)", i, o, r, err)
+		}
+		cache.Complete(r, []byte("ok"), iwire.AckSynced, nil)
+	}
+
+	// Pinned in-flight session 0 must still be present so a duplicate waits on res0.
+	dupDone := make(chan []byte, 1)
+	go func() {
+		o, out, _, r, err := cache.Reserve(pinnedKey, iwire.CommandMutateDocuments, 0, nil)
+		if err != nil || o != retryOutcomeReplay || r != nil {
+			dupDone <- nil
+			return
+		}
+		dupDone <- out
+	}()
+	time.Sleep(10 * time.Millisecond)
+	cache.Complete(res0, []byte("pinned-reply"), iwire.AckSynced, nil)
+	if got := <-dupDone; string(got) != "pinned-reply" {
+		t.Fatalf("pinned in-flight duplicate got %q, want %q", string(got), "pinned-reply")
+	}
+
+	// When ALL retryCacheMaxSessionsShard sessions in a shard are in-flight,
+	// a new session must be rejected with ErrResourceExhausted instead of evicting one.
+	var fullCache nativeRetryWriteCache
+	reservations := make([]*retryReservation, 0, retryCacheMaxSessionsShard)
+	for i := 0; i < retryCacheMaxSessionsShard; i++ {
+		k := RetryWriteKey{SessionUUID: sameShardUUID(i), TxnNumber: 1, StmtID: 0}
+		_, _, _, r, err := fullCache.Reserve(k, iwire.CommandMutateDocuments, 0, nil)
+		if err != nil {
+			t.Fatalf("fullCache session %d Reserve: %v", i, err)
+		}
+		reservations = append(reservations, r)
+	}
+	overKey := RetryWriteKey{SessionUUID: sameShardUUID(retryCacheMaxSessionsShard), TxnNumber: 1, StmtID: 0}
+	if _, _, _, _, err := fullCache.Reserve(overKey, iwire.CommandMutateDocuments, 0, nil); codeOf(err) != iwire.ErrResourceExhausted {
+		t.Fatalf("over-capacity all-in-flight Reserve err=%v, want ErrResourceExhausted", err)
+	}
+	for _, r := range reservations {
+		fullCache.Complete(r, []byte("ok"), iwire.AckSynced, nil)
+	}
+
+	// EndSessions must remove ended session entries from sh.order so repeated
+	// write/end cycles do not grow sh.order without bound.
+	var leakCache nativeRetryWriteCache
+	for i := 0; i < 512; i++ {
+		u := sameShardUUID(i)
+		k := RetryWriteKey{SessionUUID: u, TxnNumber: 1, StmtID: 0}
+		_, _, _, r, err := leakCache.Reserve(k, iwire.CommandMutateDocuments, 0, nil)
+		if err != nil {
+			t.Fatalf("leakCache cycle %d Reserve: %v", i, err)
+		}
+		leakCache.Complete(r, []byte("ok"), iwire.AckVisible, nil)
+		leakCache.EndSessions([][16]byte{u})
+	}
+	sh := leakCache.shardFor(sameShardUUID(0))
+	if len(sh.order) != 0 || len(sh.sessions) != 0 {
+		t.Fatalf("EndSessions leaked order/sessions: order=%d sessions=%d", len(sh.order), len(sh.sessions))
+	}
+}
+
+func TestDropCollectionPreservesUnrelatedCursors(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	client, _, _ := serveCollectionPipe(t)
+	if err := client.Hello(ctx); err != nil {
+		t.Fatalf("Hello: %v", err)
+	}
+	for _, name := range []string{"keep", "drop"} {
+		if _, err := client.CreateCollection(ctx, collections.CollectionMeta{
+			Name:    name,
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection %s: %v", name, err)
+		}
+	}
+	if _, err := client.InsertBatch(ctx, "keep", collections.DocumentFormatJSON,
+		[][]byte{[]byte("k1"), []byte("k2")},
+		[][]byte{[]byte(`{"_id":"k1","v":1}`), []byte(`{"_id":"k2","v":2}`)},
+		AckVisible,
+	); err != nil {
+		t.Fatalf("InsertBatch keep: %v", err)
+	}
+
+	// Open a cursor on "keep" with batch size 1.
+	page1, err := client.OpenScan(ctx, "keep", CursorLimits{MaxItems: 1})
+	if err != nil || !page1.Cursor.HasMore || page1.Cursor.CursorID == 0 {
+		t.Fatalf("OpenScan keep=(%+v, %v), want HasMore cursor", page1, err)
+	}
+
+	// Dropping unrelated collection "drop" must NOT invalidate "keep"'s cursor.
+	if _, err := client.DropCollection(ctx, "drop"); err != nil {
+		t.Fatalf("DropCollection drop: %v", err)
+	}
+	page2, err := client.CursorNext(ctx, page1.Cursor.CursorID, CursorLimits{MaxItems: 1})
+	if err != nil || len(page2.Docs) != 1 {
+		t.Fatalf("CursorNext keep after dropping unrelated collection=(%+v, %v), want 1 document", page2, err)
+	}
+}
+
+func TestNativeRetryWriteCacheBoundsErrorPayloads(t *testing.T) {
+	var cache nativeRetryWriteCache
+	var sid [16]byte
+	copy(sid[:], "err-budget-00001")
+
+	hugeReason := strings.Repeat("x", 64<<10)
+	hugeErr := protocolError(iwire.ErrInvalidCommand, "invalid path: %s", hugeReason)
+
+	for stmt := int32(0); stmt < retryCacheMaxStmtsPerSession; stmt++ {
+		key := RetryWriteKey{SessionUUID: sid, TxnNumber: 1, StmtID: stmt}
+		outcome, _, _, res, err := cache.Reserve(key, iwire.CommandMutateDocuments, 0, nil)
+		if err != nil || outcome != retryOutcomeExecute || res == nil {
+			t.Fatalf("stmt %d Reserve=(%v, %v, %v)", stmt, outcome, res, err)
+		}
+		cache.Complete(res, nil, 0, hugeErr)
+	}
+
+	sh := cache.shardFor(sid)
+	sh.mu.Lock()
+	sess := sh.sessions[sid]
+	sessBytes := sess.bytes
+	shBytes := sh.bytes
+	sh.mu.Unlock()
+
+	wantPerStmt := retryUncachedEntryOverhead + retryCacheMaxErrorBytes
+	wantTotal := retryCacheMaxStmtsPerSession * wantPerStmt
+	if sessBytes != wantTotal || shBytes != wantTotal {
+		t.Fatalf("accounted bytes=(sess=%d, shard=%d), want %d", sessBytes, shBytes, wantTotal)
+	}
+	if sessBytes > retryCacheMaxBytesPerSession {
+		t.Fatalf("sessBytes %d exceeded retryCacheMaxBytesPerSession %d", sessBytes, retryCacheMaxBytesPerSession)
+	}
+
+	// Replaying a cached failure returns bounded message with original wire code & retryability.
+	outcome, _, _, _, replayErr := cache.Reserve(RetryWriteKey{SessionUUID: sid, TxnNumber: 1, StmtID: 0}, iwire.CommandMutateDocuments, 0, nil)
+	if outcome != retryOutcomeReplay || replayErr == nil {
+		t.Fatalf("replay Reserve=(%v, %v), want replay error", outcome, replayErr)
+	}
+	if code := errorCodeFor(replayErr); code != iwire.ErrInvalidCommand {
+		t.Fatalf("replayed error code=%d want %d", code, iwire.ErrInvalidCommand)
+	}
+	if retryableError(replayErr, errorCodeFor(replayErr)) {
+		t.Fatalf("replayed ErrInvalidCommand unexpectedly retryable")
+	}
+	if len(replayErr.Error()) > retryCacheMaxErrorBytes {
+		t.Fatalf("replayed error message length=%d exceeds %d", len(replayErr.Error()), retryCacheMaxErrorBytes)
+	}
+
+	// Non-retryable ErrRecoveryRequired must remain non-retryable on replay.
+	var sid2 [16]byte
+	copy(sid2[:], "err-budget-00002")
+	kRec := RetryWriteKey{SessionUUID: sid2, TxnNumber: 1, StmtID: 0}
+	_, _, _, resRec, err := cache.Reserve(kRec, iwire.CommandMutateDocuments, 0, nil)
+	if err != nil {
+		t.Fatalf("Reserve recovery: %v", err)
+	}
+	cache.Complete(resRec, nil, 0, collections.ErrRecoveryRequired)
+	_, _, _, _, replayRec := cache.Reserve(kRec, iwire.CommandMutateDocuments, 0, nil)
+	if code := errorCodeFor(replayRec); code != iwire.ErrDurabilityUnavailable {
+		t.Fatalf("replayed recovery code=%d want %d", code, iwire.ErrDurabilityUnavailable)
+	}
+	if retryableError(replayRec, errorCodeFor(replayRec)) {
+		t.Fatalf("replayed ErrRecoveryRequired must remain non-retryable")
+	}
+}
+
+func TestNativeRetryWriteCacheAdvanceTxnRetainsInFlightPin(t *testing.T) {
+	var cache nativeRetryWriteCache
+	var sid [16]byte
+	sid[0] = 7 // target shard
+
+	// Retain txn N in-flight.
+	keyN := RetryWriteKey{SessionUUID: sid, TxnNumber: 1, StmtID: 0}
+	outcome, _, _, resN, err := cache.Reserve(keyN, iwire.CommandMutateDocuments, 0, nil)
+	if err != nil || outcome != retryOutcomeExecute || resN == nil {
+		t.Fatalf("Reserve(N)=(%v, %v, %v), want execute", outcome, resN, err)
+	}
+
+	// Advance session to txn N+1 and complete N+1 while N is still executing.
+	keyNext := RetryWriteKey{SessionUUID: sid, TxnNumber: 2, StmtID: 0}
+	outcome, _, _, resNext, err := cache.Reserve(keyNext, iwire.CommandMutateDocuments, 0, nil)
+	if err != nil || outcome != retryOutcomeExecute || resNext == nil {
+		t.Fatalf("Reserve(N+1)=(%v, %v, %v), want execute", outcome, resNext, err)
+	}
+	cache.Complete(resNext, []byte("ok-2"), iwire.AckVisible, nil)
+
+	// Admit retryCacheMaxSessionsShard additional completed sessions into the same shard.
+	for i := 0; i < retryCacheMaxSessionsShard; i++ {
+		var other [16]byte
+		other[0] = sid[0] // same shard (other[1]=0, other[15]=0)
+		other[2] = byte(i >> 8)
+		other[3] = byte(i)
+		other[4] = 1
+		if cache.shardFor(other) != cache.shardFor(sid) {
+			t.Fatalf("other session %d mapped to different shard", i)
+		}
+		k := RetryWriteKey{SessionUUID: other, TxnNumber: 1, StmtID: 0}
+		o, _, _, r, err := cache.Reserve(k, iwire.CommandMutateDocuments, 0, nil)
+		if err != nil || o != retryOutcomeExecute || r == nil {
+			t.Fatalf("Reserve(other %d)=(%v, %v, %v), want execute", i, o, r, err)
+		}
+		cache.Complete(r, []byte("ok"), iwire.AckVisible, nil)
+	}
+
+	// Session must remain pinned while txn N is still in-flight; retrying N must reject as stale.
+	retryOutcome, _, _, retryRes, retryErr := cache.Reserve(keyN, iwire.CommandMutateDocuments, 0, nil)
+	if retryOutcome != retryOutcomeStaleTxn || retryRes != nil || errorCodeFor(retryErr) != iwire.ErrIdempotencyConflict {
+		t.Fatalf("retry N while pinned=(%v, %v, %v), want stale ErrIdempotencyConflict", retryOutcome, retryRes, retryErr)
+	}
+
+	// Completing N releases the pin so EndSessions / eviction can reclaim the session.
+	cache.Complete(resN, []byte("ok-1"), iwire.AckVisible, nil)
+	if removed := cache.EndSessions([][16]byte{sid}); removed != 1 {
+		t.Fatalf("EndSessions=%d want 1", removed)
+	}
+	sh := cache.shardFor(sid)
+	sh.mu.Lock()
+	_, stillPresent := sh.sessions[sid]
+	sh.mu.Unlock()
+	if stillPresent {
+		t.Fatalf("session still present after N completed and EndSessions called")
+	}
+}
+
+func TestServerReclaimsDroppedCollectionEpochs(t *testing.T) {
+	srv := NewServer(ServerOptions{})
+	// 1. Bounded compaction under long-lived connections (> maxDroppedEpochEntries drops).
+	for i := 0; i < maxDroppedEpochEntries+64; i++ {
+		srv.invalidateDroppedCollections(nil, fmt.Sprintf("ephemeral_%d", i))
+	}
+	srv.dropMu.RLock()
+	gotLen := len(srv.droppedEpochs)
+	gotFloor := srv.droppedEpochFloor
+	srv.dropMu.RUnlock()
+	if gotLen > maxDroppedEpochEntries {
+		t.Fatalf("droppedEpochs len=%d exceeded cap %d", gotLen, maxDroppedEpochEntries)
+	}
+	if gotFloor == 0 {
+		t.Fatalf("expected droppedEpochFloor > 0 after compaction")
+	}
+
+	// Pre-floor handle must be invalidated conservatively on syncDropEpoch.
+	st := &connState{
+		handles:      map[CollectionHandle]string{1: "ephemeral_0"},
+		handleEpochs: map[CollectionHandle]uint64{1: gotFloor - 1},
+	}
+	st.syncDropEpoch(srv)
+	if _, ok := st.handles[1]; ok {
+		t.Fatalf("pre-floor handle was not invalidated")
+	}
+
+	// 2. Full reclamation when last connection closes.
+	ep := &localEndpoint{}
+	if !srv.registerLocalEndpoint(ep) {
+		t.Fatalf("registerLocalEndpoint failed")
+	}
+	srv.invalidateDroppedCollections(nil, "temp_drop_after_compact")
+	srv.unregisterLocalEndpoint(ep)
+	srv.dropMu.RLock()
+	afterCloseLen := len(srv.droppedEpochs)
+	srv.dropMu.RUnlock()
+	if afterCloseLen != 0 {
+		t.Fatalf("droppedEpochs len=%d after all connections closed, want 0", afterCloseLen)
+	}
+}
+
+func TestNativeWireOpenScanFilterAllFormats(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	for _, format := range []collections.DocumentFormat{
+		collections.DocumentFormatTemplateV1,
+		collections.DocumentFormatBSON,
+		collections.DocumentFormatJSON,
+	} {
+		t.Run(string(format), func(t *testing.T) {
+			client, _, _ := serveCollectionPipe(t)
+			if err := client.Hello(ctx); err != nil {
+				t.Fatalf("Hello: %v", err)
+			}
+			if _, err := client.CreateCollection(ctx, collections.CollectionMeta{
+				Name:    "users",
+				Options: collections.CollectionOptions{DocumentFormat: format},
+			}); err != nil {
+				t.Fatalf("CreateCollection: %v", err)
+			}
+			ids := [][]byte{[]byte("u1"), []byte("u2"), []byte("u3"), []byte("u4"), []byte("u5")}
+			docs := [][]byte{
+				encodeWireTestDoc(t, format, `{"_id":"u1","age":19}`),
+				encodeWireTestDoc(t, format, `{"_id":"u2","age":25}`),
+				encodeWireTestDoc(t, format, `{"_id":"u3","age":30}`),
+				encodeWireTestDoc(t, format, `{"_id":"u4","age":35}`),
+				encodeWireTestDoc(t, format, `{"_id":"u5","age":40}`),
+			}
+			if _, err := client.InsertBatch(ctx, "users", format, ids, docs, AckVisible); err != nil {
+				t.Fatalf("InsertBatch: %v", err)
+			}
+
+			filter := collections.DocumentFilter{
+				Predicates: []collections.FieldPredicate{
+					{Field: "age", Op: collections.FilterOpGte, Value: collections.FieldInt64(25)},
+				},
+			}
+
+			// resultLimit=3 with batch size 2 exercises both server-side limit and cursor pagination.
+			page1, err := client.OpenScanFilter(ctx, "users", filter, 3, CursorLimits{MaxItems: 2})
+			if err != nil {
+				t.Fatalf("OpenScanFilter: %v", err)
+			}
+			if len(page1.Docs) != 2 || !page1.Cursor.HasMore || page1.Cursor.CursorID == 0 {
+				t.Fatalf("page1=(len=%d, hasMore=%t, cursor=%d), want len=2 hasMore=true", len(page1.Docs), page1.Cursor.HasMore, page1.Cursor.CursorID)
+			}
+			page2, err := client.CursorNext(ctx, page1.Cursor.CursorID, CursorLimits{MaxItems: 2})
+			if err != nil {
+				t.Fatalf("CursorNext: %v", err)
+			}
+			if len(page2.Docs) != 1 || page2.Cursor.HasMore {
+				t.Fatalf("page2=(len=%d, hasMore=%t), want len=1 hasMore=false", len(page2.Docs), page2.Cursor.HasMore)
+			}
+		})
+	}
+}
+
+func TestNativeWireFindAndModifyRejectsOversizedReplyBeforeMutation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	client, mgr, _ := serveCollectionPipeWithOptions(t, ServerOptions{
+		Limits: iwire.Limits{MaxFrameSize: 1024},
+	})
+	if err := client.Hello(ctx); err != nil {
+		t.Fatalf("Hello: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "oversized_fam",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("oversized_fam")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	bigDoc := []byte(`{"_id":"big1","n":1,"blob":"` + strings.Repeat("z", 2048) + `"}`)
+	if _, err := col.Insert([]byte("big1"), bigDoc); err != nil {
+		t.Fatalf("Insert big1: %v", err)
+	}
+
+	ref := CollectionNameRef("oversized_fam")
+	// 1. Remove with MaxResponseBytes unset must fail before deleting the document.
+	if _, err := client.FindAndModify(ctx, ref, collections.FindAndModifyRequest{
+		Remove: true,
+	}); !isRemoteError(err, iwire.ErrResourceExhausted) {
+		t.Fatalf("oversized FindAndModify remove err=%v, want ErrResourceExhausted", err)
+	}
+	stillThere, err := col.Get([]byte("big1"))
+	if err != nil || stillThere == nil {
+		t.Fatalf("oversized FindAndModify remove deleted document despite error: (%v, %v)", stillThere != nil, err)
+	}
+
+	// 2. Mutation with MaxResponseBytes unset must fail before mutating the document.
+	if _, err := client.FindAndModify(ctx, ref, collections.FindAndModifyRequest{
+		Mutation: &collections.DocumentMutation{
+			Ops: []collections.FieldMutation{{Op: collections.FieldOpInc, Path: "n", Value: collections.FieldInt64(1)}},
+		},
+		ReturnNew: true,
+	}); !isRemoteError(err, iwire.ErrResourceExhausted) {
+		t.Fatalf("oversized FindAndModify mutate err=%v, want ErrResourceExhausted", err)
+	}
+	afterMut, err := col.Get([]byte("big1"))
+	if err != nil || afterMut == nil {
+		t.Fatalf("Get big1 after failed mutate: %v", err)
+	}
+	if m := decodeWireTestDocMap(t, collections.DocumentFormatJSON, afterMut); m["n"] != float64(1) {
+		t.Fatalf("oversized FindAndModify mutated document despite error: n=%v want 1", m["n"])
+	}
+}
+
+func TestDecompressFrameBodyZlibRejectsCorruptChecksumAndTrailingBytes(t *testing.T) {
+	raw := []byte(strings.Repeat(`{"_id":"z","msg":"zlib-checksum-test"}`, 32))
+	compressed, ok, err := compressFrameBody(CompressionZlib, raw, nil)
+	if err != nil || !ok {
+		t.Fatalf("compressFrameBody(zlib)=(ok=%t, err=%v), want ok=true", ok, err)
+	}
+	limits := iwire.DefaultLimits()
+	decoded, err := decompressFrameBody(compressed, limits, nil)
+	if err != nil || string(decoded) != string(raw) {
+		t.Fatalf("valid zlib decompress=(len=%d, err=%v), want len=%d", len(decoded), err, len(raw))
+	}
+
+	// Corrupt final Adler-32 checksum byte (deflate payload still expands to len(raw)).
+	corrupt := append([]byte(nil), compressed...)
+	corrupt[len(corrupt)-1] ^= 0xff
+	if _, err := decompressFrameBody(corrupt, limits, nil); codeOf(err) != iwire.ErrMalformedFrame {
+		t.Fatalf("corrupt zlib checksum err=%v code=%d, want ErrMalformedFrame", err, codeOf(err))
+	}
+
+	// Truncate Adler-32 checksum trailer.
+	truncated := append([]byte(nil), compressed[:len(compressed)-2]...)
+	if _, err := decompressFrameBody(truncated, limits, nil); codeOf(err) != iwire.ErrMalformedFrame {
+		t.Fatalf("truncated zlib trailer err=%v code=%d, want ErrMalformedFrame", err, codeOf(err))
+	}
+
+	// Trailing garbage byte after valid zlib trailer.
+	trailing := append(append([]byte(nil), compressed...), 0x42)
+	if _, err := decompressFrameBody(trailing, limits, nil); codeOf(err) != iwire.ErrMalformedFrame {
+		t.Fatalf("trailing zlib byte err=%v code=%d, want ErrMalformedFrame", err, codeOf(err))
+	}
+}

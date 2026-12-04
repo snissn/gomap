@@ -3107,32 +3107,51 @@ func renderMongoFullSweep(b *strings.Builder, rows []mongoSummaryRow) {
 		return
 	}
 	b.WriteString("<section id=\"mongo-full\"><h2>Mongo API Full Sweep</h2>")
-	b.WriteString("<p class=\"subtle\">Full BSON `driver-command-raw` TreeDB-vs-MongoDB phase comparison. Headline charts and summaries are shown first; raw `summary.tsv` rows are collapsed below.</p>")
+	b.WriteString("<p class=\"subtle\">TreeDB Mongo gateway (BSON) and TreeDB Native (template-v1, BSON, JSON) vs MongoDB phase comparison. Headline charts and summaries are shown first; raw `summary.tsv` rows are collapsed below.</p>")
 	b.WriteString("<div class=\"chart-group\"><h3>Index-count overview</h3>")
-	b.WriteString("<p class=\"subtle\">These two charts show the headline insert throughput and physical disk footprint as secondary indexes are added.</p>")
+	b.WriteString("<p class=\"subtle\">These charts show headline insert throughput and physical disk footprint as secondary indexes are added.</p>")
 	b.WriteString(fullSweepLoadNote(rows))
 	b.WriteString("<div class=\"chart-grid\">")
 	indexes := sortedMongoIndexes(rows)
 	loadRows := mongoRowsForPhase(rows, "load_insert_many")
 	if len(loadRows) > 0 {
-		indexLabels := mongoRowIndexLabels(loadRows)
-		b.WriteString(lineChart("Insert throughput vs secondary indexes", indexLabels, "secondary indexes", "docs/sec", []chartSeries{
-			{Name: "TreeDB", Values: mongoRowOps(loadRows, "tree"), Color: colorTreeDBPrimary},
-			{Name: "MongoDB", Values: mongoRowOps(loadRows, "mongo"), Color: colorMongoDB},
-		}, "docs/sec"))
-		if hasMongoSettledLoadRows(loadRows) {
-			b.WriteString(lineChart("Settled insert throughput vs secondary indexes (with Checkpoint / fsync:1)", indexLabels, "secondary indexes", "docs/sec", []chartSeries{
-				{Name: "TreeDB settled", Values: mongoRowSettledOps(loadRows, "tree"), Color: colorTreeDBPrimary},
-				{Name: "MongoDB settled", Values: mongoRowSettledOps(loadRows, "mongo"), Color: colorMongoDB},
+		loadIndexCounts := mongoDistinctIndexCounts(loadRows)
+		indexLabels := mongoIndexLabelsFromCounts(loadIndexCounts)
+		if len(distinctMongoTreeDBConfigs(loadRows)) <= 1 {
+			indexLabels = mongoRowIndexLabels(loadRows)
+			b.WriteString(lineChart("Insert throughput vs secondary indexes", indexLabels, "secondary indexes", "docs/sec", []chartSeries{
+				{Name: "TreeDB", Values: mongoRowOps(loadRows, "tree"), Color: colorTreeDBPrimary},
+				{Name: "MongoDB", Values: mongoRowOps(loadRows, "mongo"), Color: colorMongoDB},
 			}, "docs/sec"))
+			if hasMongoSettledLoadRows(loadRows) {
+				b.WriteString(lineChart("Settled insert throughput vs secondary indexes (with Checkpoint / fsync:1)", indexLabels, "secondary indexes", "docs/sec", []chartSeries{
+					{Name: "TreeDB settled", Values: mongoRowSettledOps(loadRows, "tree"), Color: colorTreeDBPrimary},
+					{Name: "MongoDB settled", Values: mongoRowSettledOps(loadRows, "mongo"), Color: colorMongoDB},
+				}, "docs/sec"))
+			}
+		} else {
+			b.WriteString(lineChart("Insert throughput vs secondary indexes", indexLabels, "secondary indexes", "docs/sec",
+				mongoLoadIndexMultiSeries(loadRows, loadIndexCounts, func(r mongoSummaryRow) float64 { return r.TreeDBOpsSec }, func(r mongoSummaryRow) float64 { return r.MongoOpsSec }, ""),
+				"docs/sec"))
+			if hasMongoSettledLoadRows(loadRows) {
+				b.WriteString(lineChart("Settled insert throughput vs secondary indexes (with Checkpoint / fsync:1)", indexLabels, "secondary indexes", "docs/sec",
+					mongoLoadIndexMultiSeries(loadRows, loadIndexCounts, func(r mongoSummaryRow) float64 { return r.TreeDBSettledOpsSec }, func(r mongoSummaryRow) float64 { return r.MongoSettledOpsSec }, "settled"),
+					"docs/sec"))
+			}
 		}
-		b.WriteString(lineChart("Post-Load Data and Index Storage", indexLabels, "secondary indexes", "storage bytes", []chartSeries{
-			{Name: "TreeDB data+index", Values: mongoRowPostLoadLogicalDisk(loadRows, "tree"), Color: colorTreeDBPrimary},
-			{Name: "MongoDB dbStats.totalSize", Values: mongoRowPostLoadLogicalDisk(loadRows, "mongo"), Color: colorMongoDB},
-			{Name: "TreeDB physical du", Values: mongoRowPhysicalDisk(loadRows, "tree"), Color: colorTreeDBTemplateV1Raw},
-			{Name: "MongoDB physical du", Values: mongoRowPhysicalDisk(loadRows, "mongo"), Color: colorTreeDBJSON},
-		}, "bytes"))
-		if postUpdateRows := mongoPostUpdateStorageRows(rows, loadRows); len(postUpdateRows) > 0 {
+		if len(distinctMongoTreeDBConfigs(loadRows)) <= 1 {
+			b.WriteString(lineChart("Post-Load Data and Index Storage", indexLabels, "secondary indexes", "storage bytes", []chartSeries{
+				{Name: "TreeDB data+index", Values: mongoRowPostLoadLogicalDisk(loadRows, "tree"), Color: colorTreeDBPrimary},
+				{Name: "MongoDB dbStats.totalSize", Values: mongoRowPostLoadLogicalDisk(loadRows, "mongo"), Color: colorMongoDB},
+				{Name: "TreeDB physical du", Values: mongoRowPhysicalDisk(loadRows, "tree"), Color: colorTreeDBTemplateV1Raw},
+				{Name: "MongoDB physical du", Values: mongoRowPhysicalDisk(loadRows, "mongo"), Color: colorTreeDBJSON},
+			}, "bytes"))
+		} else {
+			b.WriteString(lineChart("Post-Load Data and Index Storage", indexLabels, "secondary indexes", "storage bytes",
+				mongoLoadIndexMultiSeries(loadRows, loadIndexCounts, func(r mongoSummaryRow) float64 { return r.TreeDBDiskBytes }, func(r mongoSummaryRow) float64 { return r.MongoDBStatsTotalSize }, "data+index"),
+				"bytes"))
+		}
+		if postUpdateRows := mongoPostUpdateStorageRows(rows, loadRows); len(postUpdateRows) > 0 && len(distinctMongoTreeDBConfigs(loadRows)) <= 1 {
 			postUpdateLabels := mongoRowIndexLabels(postUpdateRows)
 			b.WriteString(lineChart("Post-Update Storage", postUpdateLabels, "secondary indexes", "storage bytes", []chartSeries{
 				{Name: "TreeDB data+index", Values: mongoRowFinalLogicalDisk(postUpdateRows, "tree"), Color: colorTreeDBPrimary},
@@ -3145,6 +3164,7 @@ func renderMongoFullSweep(b *strings.Builder, rows []mongoSummaryRow) {
 		writeMongoIndexRetentionTable(b, loadRows)
 	}
 	b.WriteString("</div></div>")
+	renderMongoTier1Section(b, rows)
 	for _, idx := range indexes {
 		indexLabel := indexCountTitleLabel(idx)
 		throughputRows := mongoOperationThroughputRows(rows, idx, true)
@@ -3175,24 +3195,15 @@ func renderMongoFullSweep(b *strings.Builder, rows []mongoSummaryRow) {
 			if len(readerCounts) == 0 {
 				continue
 			}
-			b.WriteString(lineChart(spec.Title, countLabels(readerCounts), "client count", "ops/sec", []chartSeries{
-				{Name: "TreeDB", Values: mongoSweep(rows, idx, spec.Prefix, "tree", readerCounts), Color: colorTreeDBPrimary},
-				{Name: "MongoDB", Values: mongoSweep(rows, idx, spec.Prefix, "mongo", readerCounts), Color: colorMongoDB},
-			}, "ops/sec"))
+			b.WriteString(lineChart(spec.Title, countLabels(readerCounts), "client count", "ops/sec", mongoSweepMultiSeries(rows, idx, spec.Prefix, readerCounts, true), "ops/sec"))
 		}
 		writerCounts := mongoSweepCountsInPrimaryScope(rows, idx, "concurrent_id_update_set_w")
 		if len(writerCounts) > 0 {
-			b.WriteString(lineChart("_id update one: throughput vs writer clients", countLabels(writerCounts), "client count", "ops/sec", []chartSeries{
-				{Name: "TreeDB", Values: mongoSweep(rows, idx, "concurrent_id_update_set_w", "tree", writerCounts), Color: colorTreeDBPrimary},
-				{Name: "MongoDB", Values: mongoSweep(rows, idx, "concurrent_id_update_set_w", "mongo", writerCounts), Color: colorMongoDB},
-			}, "ops/sec"))
+			b.WriteString(lineChart("_id update one: throughput vs writer clients", countLabels(writerCounts), "client count", "ops/sec", mongoSweepMultiSeries(rows, idx, "concurrent_id_update_set_w", writerCounts, true), "ops/sec"))
 		}
 		pingCounts := mongoSweepCountsInPrimaryScope(rows, idx, "concurrent_ping_c")
 		if len(pingCounts) > 0 {
-			b.WriteString(lineChart("Ping control sweep: throughput vs client count", countLabels(pingCounts), "client count", "ops/sec", []chartSeries{
-				{Name: "TreeDB", Values: mongoSweep(rows, idx, "concurrent_ping_c", "tree", pingCounts), Color: colorTreeDBPrimary},
-				{Name: "MongoDB", Values: mongoSweep(rows, idx, "concurrent_ping_c", "mongo", pingCounts), Color: colorMongoDB},
-			}, "ops/sec"))
+			b.WriteString(lineChart("Ping control sweep: throughput vs client count", countLabels(pingCounts), "client count", "ops/sec", mongoSweepMultiSeries(rows, idx, "concurrent_ping_c", pingCounts, true), "ops/sec"))
 			b.WriteString(lineChart("Ping control sweep: latency (p50 / p95) vs client count", countLabels(pingCounts), "client count", "latency (us)", []chartSeries{
 				{Name: "TreeDB p50", Values: mongoSweepLatency(rows, idx, "concurrent_ping_c", "tree", "p50", pingCounts), Color: colorTreeDBPrimary},
 				{Name: "TreeDB p95", Values: mongoSweepLatency(rows, idx, "concurrent_ping_c", "tree", "p95", pingCounts), Color: colorTreeDBTemplateV1Raw},
@@ -3266,10 +3277,7 @@ func renderMongoLoadScaling(b *strings.Builder, rows []mongoSummaryRow) {
 		if len(counts) == 0 {
 			continue
 		}
-		b.WriteString(lineChart("Insert throughput vs insert producers, "+indexCountLabel(idx), countLabels(counts), "insert producers", "docs/sec", []chartSeries{
-			{Name: "TreeDB", Values: mongoLoadProducerOps(loadRows, idx, counts, "tree"), Color: colorTreeDBPrimary},
-			{Name: "MongoDB", Values: mongoLoadProducerOps(loadRows, idx, counts, "mongo"), Color: colorMongoDB},
-		}, "docs/sec"))
+		b.WriteString(lineChart("Insert throughput vs insert producers, "+indexCountLabel(idx), countLabels(counts), "insert producers", "docs/sec", mongoLoadProducerMultiSeries(loadRows, idx, counts), "docs/sec"))
 	}
 	b.WriteString("</div>")
 	writeMongoLoadScalingSummaryTable(b, loadRows)
@@ -3541,20 +3549,14 @@ func renderMongoScaling(b *strings.Builder, byIndex map[int][]mongoSummaryRow) {
 		b.WriteString("<div class=\"chart-grid\">")
 		writerCounts := mongoSweepCounts(rows, idx, "concurrent_id_update_set_w")
 		if len(writerCounts) > 0 {
-			b.WriteString(lineChart("_id update one: throughput vs writer client count, "+indexLabel, countLabels(writerCounts), "client count", "ops/sec", []chartSeries{
-				{Name: "TreeDB", Values: mongoSweepAny(rows, idx, "concurrent_id_update_set_w", "tree", writerCounts), Color: colorTreeDBPrimary},
-				{Name: "MongoDB", Values: mongoSweepAny(rows, idx, "concurrent_id_update_set_w", "mongo", writerCounts), Color: colorMongoDB},
-			}, "ops/sec"))
+			b.WriteString(lineChart("_id update one: throughput vs writer client count, "+indexLabel, countLabels(writerCounts), "client count", "ops/sec", mongoSweepMultiSeries(rows, idx, "concurrent_id_update_set_w", writerCounts, false), "ops/sec"))
 		}
 		for _, spec := range mongoConcurrentReadSweepSpecs() {
 			readerCounts := mongoSweepCounts(rows, idx, spec.Prefix)
 			if len(readerCounts) == 0 {
 				continue
 			}
-			b.WriteString(lineChart(spec.Title+", "+indexLabel, countLabels(readerCounts), "client count", "ops/sec", []chartSeries{
-				{Name: "TreeDB", Values: mongoSweepAny(rows, idx, spec.Prefix, "tree", readerCounts), Color: colorTreeDBPrimary},
-				{Name: "MongoDB", Values: mongoSweepAny(rows, idx, spec.Prefix, "mongo", readerCounts), Color: colorMongoDB},
-			}, "ops/sec"))
+			b.WriteString(lineChart(spec.Title+", "+indexLabel, countLabels(readerCounts), "client count", "ops/sec", mongoSweepMultiSeries(rows, idx, spec.Prefix, readerCounts, false), "ops/sec"))
 		}
 		b.WriteString("</div>")
 		summaryRows := mongoOperationThroughputRows(rows, idx, false)
@@ -4475,19 +4477,36 @@ func loadModeLabel(row loadModeRow) string {
 		config = row.Target + "_driver"
 	}
 	config = strings.TrimPrefix(config, row.Target+"_")
+	if strings.Contains(config, "native_wire") {
+		switch {
+		case strings.HasPrefix(config, "template_v1_"):
+			return "template-v1 " + strings.TrimPrefix(config, "template_v1_")
+		case strings.HasPrefix(config, "json_"):
+			return "JSON " + strings.TrimPrefix(config, "json_")
+		default:
+			config = strings.TrimPrefix(config, "bson_")
+			return "BSON " + config
+		}
+	}
 	config = strings.TrimPrefix(config, "bson_")
 	return "BSON " + config
 }
 
 func loadModeOrder(mode string) string {
 	order := map[string]int{
-		"BSON driver":             0,
-		"BSON driver_command":     1,
-		"BSON driver_command_raw": 2,
-		"BSON driver_unack":       3,
-		"BSON direct":             4,
-		"BSON raw_wire_tcp":       5,
-		"BSON raw_wire":           6,
+		"BSON driver":                    0,
+		"BSON driver_command":            1,
+		"BSON driver_command_raw":        2,
+		"BSON driver_unack":              3,
+		"BSON direct":                    4,
+		"BSON raw_wire_tcp":              5,
+		"BSON raw_wire":                  6,
+		"template-v1 native_wire_tcp":    7,
+		"BSON native_wire_tcp":           8,
+		"JSON native_wire_tcp":           9,
+		"template-v1 native_wire_inproc": 10,
+		"BSON native_wire_inproc":        11,
+		"JSON native_wire_inproc":        12,
 	}
 	if idx, ok := order[mode]; ok {
 		return fmt.Sprintf("%02d_%s", idx, mode)
@@ -4499,6 +4518,10 @@ func loadModeOrder(mode string) string {
 		return "05_" + mode
 	case "raw_wire":
 		return "06_" + mode
+	case "native_wire_tcp":
+		return "07_" + mode
+	case "native_wire_inproc":
+		return "10_" + mode
 	}
 	return "99_" + mode
 }
@@ -4506,6 +4529,8 @@ func loadModeOrder(mode string) string {
 func loadModeKind(mode string) string {
 	normalized := strings.ToLower(strings.TrimSpace(mode))
 	normalized = strings.TrimPrefix(normalized, "bson ")
+	normalized = strings.TrimPrefix(normalized, "template-v1 ")
+	normalized = strings.TrimPrefix(normalized, "json ")
 	switch {
 	case normalized == "direct" || strings.HasSuffix(normalized, "_direct"):
 		return "direct"
@@ -4513,6 +4538,10 @@ func loadModeKind(mode string) string {
 		return "raw_wire_tcp"
 	case normalized == "raw_wire" || strings.HasSuffix(normalized, "_raw_wire"):
 		return "raw_wire"
+	case normalized == "native_wire_tcp" || strings.HasSuffix(normalized, "_native_wire_tcp"):
+		return "native_wire_tcp"
+	case normalized == "native_wire_inproc" || strings.HasSuffix(normalized, "_native_wire_inproc"):
+		return "native_wire_inproc"
 	default:
 		return ""
 	}

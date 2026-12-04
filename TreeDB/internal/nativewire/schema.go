@@ -521,6 +521,20 @@ func v1CommandSchemas() []CommandSchema {
 			LocalOnly: true,
 			Sections: []SectionRule{
 				{ID: SectionCollectionRef, Name: "collection_ref", Required: true},
+				{ID: SectionAckPolicy, Name: "ack_policy"},
+				{ID: SectionRetryWriteKey, Name: "retry_write_key"},
+			},
+		},
+		{
+			ID:        CommandDropCollectionsByPrefix,
+			Version:   1,
+			Name:      "drop_collections_by_prefix",
+			Kind:      CommandKindMutation,
+			LocalOnly: true,
+			Sections: []SectionRule{
+				{ID: SectionCollectionRef, Name: "collection_ref", Required: true},
+				{ID: SectionAckPolicy, Name: "ack_policy"},
+				{ID: SectionRetryWriteKey, Name: "retry_write_key"},
 			},
 		},
 		{
@@ -541,6 +555,7 @@ func v1CommandSchemas() []CommandSchema {
 				{ID: SectionTemplateRecords, Name: "template_records", Deterministic: true},
 				{ID: SectionExpectedCatalogVersion, Name: "expected_catalog_version", Deterministic: true},
 				{ID: SectionAckPolicy, Name: "ack_policy"},
+				{ID: SectionRetryWriteKey, Name: "retry_write_key"},
 			},
 		},
 		{
@@ -562,6 +577,7 @@ func v1CommandSchemas() []CommandSchema {
 				{ID: SectionReplacementMode, Name: "replacement_mode", Required: true, Deterministic: true},
 				{ID: SectionColocatedVectorMutationScopeV1, Name: "colocated_vector_mutation_scope", Deterministic: true},
 				{ID: SectionAckPolicy, Name: "ack_policy"},
+				{ID: SectionRetryWriteKey, Name: "retry_write_key"},
 			},
 		},
 		{
@@ -579,6 +595,7 @@ func v1CommandSchemas() []CommandSchema {
 				{ID: SectionExpectedCatalogVersion, Name: "expected_catalog_version", Deterministic: true},
 				{ID: SectionColocatedVectorMutationScopeV1, Name: "colocated_vector_mutation_scope", Deterministic: true},
 				{ID: SectionAckPolicy, Name: "ack_policy"},
+				{ID: SectionRetryWriteKey, Name: "retry_write_key"},
 			},
 		},
 		{
@@ -597,6 +614,46 @@ func v1CommandSchemas() []CommandSchema {
 				{ID: SectionUpdateFieldValues, Name: "update_field_values", Required: true, Deterministic: true},
 				{ID: SectionExpectedCatalogVersion, Name: "expected_catalog_version", Deterministic: true},
 				{ID: SectionAckPolicy, Name: "ack_policy"},
+				{ID: SectionRetryWriteKey, Name: "retry_write_key"},
+			},
+		},
+		{
+			ID:        CommandMutateDocuments,
+			Version:   1,
+			Name:      "mutate_documents",
+			Kind:      CommandKindMutation,
+			LocalOnly: true,
+			Sections: []SectionRule{
+				{ID: SectionCollectionRef, Name: "collection_ref", Required: true},
+				{ID: SectionTier1Payload, Name: "tier1_payload", Required: true},
+				{ID: SectionAckPolicy, Name: "ack_policy"},
+				{ID: SectionRetryWriteKey, Name: "retry_write_key"},
+			},
+		},
+		{
+			ID:        CommandDeleteByFilter,
+			Version:   1,
+			Name:      "delete_by_filter",
+			Kind:      CommandKindMutation,
+			LocalOnly: true,
+			Sections: []SectionRule{
+				{ID: SectionCollectionRef, Name: "collection_ref", Required: true},
+				{ID: SectionTier1Payload, Name: "tier1_payload", Required: true},
+				{ID: SectionAckPolicy, Name: "ack_policy"},
+				{ID: SectionRetryWriteKey, Name: "retry_write_key"},
+			},
+		},
+		{
+			ID:        CommandFindAndModify,
+			Version:   1,
+			Name:      "find_and_modify",
+			Kind:      CommandKindMutation,
+			LocalOnly: true,
+			Sections: []SectionRule{
+				{ID: SectionCollectionRef, Name: "collection_ref", Required: true},
+				{ID: SectionTier1Payload, Name: "tier1_payload", Required: true},
+				{ID: SectionAckPolicy, Name: "ack_policy"},
+				{ID: SectionRetryWriteKey, Name: "retry_write_key"},
 			},
 		},
 		{
@@ -686,6 +743,7 @@ func v1CommandSchemas() []CommandSchema {
 			Sections: []SectionRule{
 				{ID: SectionCollectionRef, Name: "collection_ref", Required: true},
 				{ID: SectionCursorLimits, Name: "cursor_limits"},
+				{ID: SectionTier1Payload, Name: "tier1_payload"},
 			},
 		},
 		{
@@ -852,6 +910,49 @@ func v1CommandSchemas() []CommandSchema {
 			Sections: []SectionRule{
 				{ID: SectionDeadline, Name: "deadline", Required: true},
 				{ID: SectionVectorInsertRequest, Name: "vector_insert_request", Required: true},
+			},
+		},
+		{
+			ID:        CommandCoveringIndexQuery,
+			Version:   1,
+			Name:      "covering_index_query",
+			Kind:      CommandKindRead,
+			LocalOnly: true,
+			Sections: []SectionRule{
+				{ID: SectionCollectionRef, Name: "collection_ref", Required: true},
+				{ID: SectionTier1Payload, Name: "tier1_payload", Required: true},
+			},
+		},
+		{
+			ID:        CommandCountDocuments,
+			Version:   1,
+			Name:      "count_documents",
+			Kind:      CommandKindRead,
+			LocalOnly: true,
+			Sections: []SectionRule{
+				{ID: SectionCollectionRef, Name: "collection_ref", Required: true},
+				{ID: SectionTier1Payload, Name: "tier1_payload", Required: true},
+			},
+		},
+		{
+			ID:        CommandDistinct,
+			Version:   1,
+			Name:      "distinct",
+			Kind:      CommandKindRead,
+			LocalOnly: true,
+			Sections: []SectionRule{
+				{ID: SectionCollectionRef, Name: "collection_ref", Required: true},
+				{ID: SectionTier1Payload, Name: "tier1_payload", Required: true},
+			},
+		},
+		{
+			ID:        CommandEndRetrySessions,
+			Version:   1,
+			Name:      "end_retry_sessions",
+			Kind:      CommandKindRead,
+			LocalOnly: true,
+			Sections: []SectionRule{
+				{ID: SectionTier1Payload, Name: "tier1_payload", Required: true},
 			},
 		},
 	}
