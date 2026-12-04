@@ -1088,107 +1088,109 @@ func arrayOrElementMatchesType(arrayVal bson.RawValue, mask uint32) (bool, error
 }
 
 func valueMatchesAll(value bson.RawValue, items []findAllItem, remainingDecimal128Normalizations *int) (bool, error) {
-	if len(items) == 0 {
+	var one [1]bson.RawValue
+	one[0] = value
+	return valuesMatchAll(one[:], items, remainingDecimal128Normalizations)
+}
+
+// valuesMatchAll evaluates MongoDB $all as an AND of independent requirements
+// across all values resolved along a path (including dotted paths that traverse
+// arrays of documents), while keeping each resolved value's own array boundary
+// intact so nested arrays are not doubly flattened.
+func valuesMatchAll(values []bson.RawValue, items []findAllItem, remainingDecimal128Normalizations *int) (bool, error) {
+	if len(items) == 0 || len(values) == 0 {
 		return false, nil
 	}
-	if value.Type != bson.TypeArray {
-		for _, req := range items {
-			switch req.kind {
-			case findAllItemElemMatch:
-				return false, nil
-			case findAllItemRegex:
-				if value.Type != bson.TypeString {
-					return false, nil
-				}
-				s, ok := value.StringValueOK()
-				if !ok || !req.regex.re.MatchString(s) {
-					return false, nil
-				}
-			case findAllItemValue:
-				eq, err := rawValuesEqualModeBudget(value, req.value, false, remainingDecimal128Normalizations)
-				if err != nil {
-					return false, err
-				}
-				if !eq {
-					return false, nil
-				}
+	for _, req := range items {
+		matched := false
+		for _, value := range values {
+			ok, err := valueMatchesAllItem(value, req, remainingDecimal128Normalizations)
+			if err != nil {
+				return false, err
+			}
+			if ok {
+				matched = true
+				break
 			}
 		}
-		return true, nil
-	}
-
-	contents, ok := rawBSONContainerContents(value)
-	if !ok {
-		return false, errors.New("Mongo gateway invalid BSON array")
-	}
-	for _, req := range items {
-		switch req.kind {
-		case findAllItemElemMatch:
-			matched, err := valueMatchesElemMatch(value, req.elemMatch, remainingDecimal128Normalizations)
-			if err != nil {
-				return false, err
-			}
-			if !matched {
-				return false, nil
-			}
-		case findAllItemRegex:
-			matched := false
-			rem := contents
-			for len(rem) != 0 {
-				elem, next, ok := bsoncore.ReadElement(rem)
-				if !ok {
-					return false, errors.New("Mongo gateway invalid BSON array")
-				}
-				rawVal, err := elem.ValueErr()
-				if err != nil {
-					return false, err
-				}
-				if bson.Type(rawVal.Type) == bson.TypeString {
-					s, ok := bson.RawValue{Type: bson.TypeString, Value: rawVal.Data}.StringValueOK()
-					if ok && req.regex.re.MatchString(s) {
-						matched = true
-						break
-					}
-				}
-				rem = next
-			}
-			if !matched {
-				return false, nil
-			}
-		case findAllItemValue:
-			eqSelf, err := rawValuesEqualModeBudget(value, req.value, false, remainingDecimal128Normalizations)
-			if err != nil {
-				return false, err
-			}
-			if eqSelf {
-				continue
-			}
-			matched := false
-			rem := contents
-			for len(rem) != 0 {
-				elem, next, ok := bsoncore.ReadElement(rem)
-				if !ok {
-					return false, errors.New("Mongo gateway invalid BSON array")
-				}
-				rawVal, err := elem.ValueErr()
-				if err != nil {
-					return false, err
-				}
-				elemVal := bson.RawValue{Type: bson.Type(rawVal.Type), Value: rawVal.Data}
-				eq, err := rawValuesEqualModeBudget(elemVal, req.value, false, remainingDecimal128Normalizations)
-				if err != nil {
-					return false, err
-				}
-				if eq {
-					matched = true
-					break
-				}
-				rem = next
-			}
-			if !matched {
-				return false, nil
-			}
+		if !matched {
+			return false, nil
 		}
 	}
 	return true, nil
+}
+
+func valueMatchesAllItem(value bson.RawValue, req findAllItem, remainingDecimal128Normalizations *int) (bool, error) {
+	if value.Type != bson.TypeArray {
+		switch req.kind {
+		case findAllItemElemMatch:
+			return false, nil
+		case findAllItemRegex:
+			if value.Type != bson.TypeString {
+				return false, nil
+			}
+			s, ok := value.StringValueOK()
+			return ok && req.regex.re.MatchString(s), nil
+		case findAllItemValue:
+			return rawValuesEqualModeBudget(value, req.value, false, remainingDecimal128Normalizations)
+		default:
+			return false, nil
+		}
+	}
+
+	switch req.kind {
+	case findAllItemElemMatch:
+		return valueMatchesElemMatch(value, req.elemMatch, remainingDecimal128Normalizations)
+	case findAllItemRegex:
+		contents, ok := rawBSONContainerContents(value)
+		if !ok {
+			return false, errors.New("Mongo gateway invalid BSON array")
+		}
+		for len(contents) != 0 {
+			elem, next, ok := bsoncore.ReadElement(contents)
+			if !ok {
+				return false, errors.New("Mongo gateway invalid BSON array")
+			}
+			rawVal, err := elem.ValueErr()
+			if err != nil {
+				return false, err
+			}
+			if bson.Type(rawVal.Type) == bson.TypeString {
+				s, ok := bson.RawValue{Type: bson.TypeString, Value: rawVal.Data}.StringValueOK()
+				if ok && req.regex.re.MatchString(s) {
+					return true, nil
+				}
+			}
+			contents = next
+		}
+		return false, nil
+	case findAllItemValue:
+		eqSelf, err := rawValuesEqualModeBudget(value, req.value, false, remainingDecimal128Normalizations)
+		if err != nil || eqSelf {
+			return eqSelf, err
+		}
+		contents, ok := rawBSONContainerContents(value)
+		if !ok {
+			return false, errors.New("Mongo gateway invalid BSON array")
+		}
+		for len(contents) != 0 {
+			elem, next, ok := bsoncore.ReadElement(contents)
+			if !ok {
+				return false, errors.New("Mongo gateway invalid BSON array")
+			}
+			rawVal, err := elem.ValueErr()
+			if err != nil {
+				return false, err
+			}
+			elemVal := bson.RawValue{Type: bson.Type(rawVal.Type), Value: rawVal.Data}
+			eq, err := rawValuesEqualModeBudget(elemVal, req.value, false, remainingDecimal128Normalizations)
+			if err != nil || eq {
+				return eq, err
+			}
+			contents = next
+		}
+		return false, nil
+	default:
+		return false, nil
+	}
 }

@@ -2864,14 +2864,24 @@ func documentMatchesPredicatesWithBudget(doc wire.Document, predicates []findPre
 			return false, nil
 		}
 		matched := false
-		for _, value := range values {
-			match, err := valueMatchesPredicateWithBudget(value, pred, remainingDecimal128Normalizations)
+		if pred.op == findPredicateAll {
+			if pred.tier2 == nil {
+				return false, errors.New("Mongo gateway internal missing Tier 2 predicate spec")
+			}
+			matched, err = valuesMatchAll(values, pred.tier2.allItems, remainingDecimal128Normalizations)
 			if err != nil {
 				return false, err
 			}
-			if match {
-				matched = true
-				break
+		} else {
+			for _, value := range values {
+				match, err := valueMatchesPredicateWithBudget(value, pred, remainingDecimal128Normalizations)
+				if err != nil {
+					return false, err
+				}
+				if match {
+					matched = true
+					break
+				}
 			}
 		}
 		if matched == pred.negate {

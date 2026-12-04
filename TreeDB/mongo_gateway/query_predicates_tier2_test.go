@@ -605,3 +605,90 @@ func assertIDSliceEqual(t *testing.T, got, want []string) {
 		}
 	}
 }
+
+func TestTier2AllDottedArrayPathAndNestedArrays(t *testing.T) {
+	server := newMongoCompatibilityMatrixServer(t)
+	server.MaxFindScanDocuments = 256
+
+	docs := bson.A{
+		bson.D{
+			{Key: "_id", Value: "m1"},
+			{Key: "a", Value: bson.A{
+				bson.D{{Key: "b", Value: int32(1)}},
+				bson.D{{Key: "b", Value: int32(2)}},
+			}},
+			{Key: "names", Value: bson.A{
+				bson.D{{Key: "s", Value: "alpha"}},
+				bson.D{{Key: "s", Value: "alice"}},
+			}},
+			{Key: "groups", Value: bson.A{
+				bson.D{{Key: "items", Value: bson.A{bson.D{{Key: "x", Value: int32(1)}, {Key: "y", Value: int32(2)}}}}},
+				bson.D{{Key: "items", Value: bson.A{bson.D{{Key: "x", Value: int32(3)}, {Key: "y", Value: int32(4)}}}}},
+			}},
+			{Key: "nested", Value: bson.A{bson.A{int32(1), int32(2)}, bson.A{int32(3), int32(4)}}},
+		},
+		bson.D{
+			{Key: "_id", Value: "m2"},
+			{Key: "a", Value: bson.A{
+				bson.D{{Key: "b", Value: int32(1)}},
+				bson.D{{Key: "b", Value: int32(3)}},
+			}},
+			{Key: "names", Value: bson.A{
+				bson.D{{Key: "s", Value: "alpha"}},
+				bson.D{{Key: "s", Value: "beta"}},
+			}},
+			{Key: "groups", Value: bson.A{
+				bson.D{{Key: "items", Value: bson.A{bson.D{{Key: "x", Value: int32(1)}, {Key: "y", Value: int32(2)}}}}},
+				bson.D{{Key: "items", Value: bson.A{bson.D{{Key: "x", Value: int32(3)}, {Key: "y", Value: int32(9)}}}}},
+			}},
+			{Key: "nested", Value: bson.A{bson.A{int32(1), int32(2)}}},
+		},
+		bson.D{
+			{Key: "_id", Value: "m3"},
+			{Key: "a", Value: bson.A{
+				bson.D{{Key: "b", Value: bson.A{int32(1), int32(3)}}},
+				bson.D{{Key: "b", Value: bson.A{int32(2), int32(4)}}},
+			}},
+			{Key: "nested", Value: bson.A{int32(1), int32(2)}},
+		},
+		bson.D{
+			{Key: "_id", Value: "m4"},
+			{Key: "a", Value: bson.D{{Key: "b", Value: int32(1)}}},
+		},
+	}
+	assertOK(t, serveCommand(t, server, 1, bson.D{{Key: "insert", Value: "all_dotted"}, {Key: "documents", Value: docs}, {Key: "$db", Value: "app"}}))
+
+	findIDs := func(reqID int32, filter bson.D) []string {
+		t.Helper()
+		resp := serveCommand(t, server, reqID, bson.D{
+			{Key: "find", Value: "all_dotted"},
+			{Key: "filter", Value: filter},
+			{Key: "sort", Value: bson.D{{Key: "_id", Value: int32(1)}}},
+			{Key: "$db", Value: "app"},
+		})
+		return batchIDs(t, cursorFirstBatch(t, resp))
+	}
+
+	// Dotted path traversing array of docs: {a: [{b:1}, {b:2}]} and {a: [{b:[1,3]}, {b:[2,4]}]} match,
+	// while {a: [{b:1}, {b:3}]} and scalar {a: {b:1}} do not.
+	assertIDSliceEqual(t, findIDs(10, bson.D{{Key: "a.b", Value: bson.D{{Key: "$all", Value: bson.A{int32(1), int32(2)}}}}}), []string{"m1", "m3"})
+
+	// Empty $all on dotted path matches nothing.
+	assertIDSliceEqual(t, findIDs(11, bson.D{{Key: "a.b", Value: bson.D{{Key: "$all", Value: bson.A{}}}}}), nil)
+
+	// Dotted $all with BSON regex across distinct elements of the array path.
+	assertIDSliceEqual(t, findIDs(12, bson.D{{Key: "names.s", Value: bson.D{{Key: "$all", Value: bson.A{bson.Regex{Pattern: "^al"}, bson.Regex{Pattern: "ce$"}}}}}}), []string{"m1"})
+
+	// Dotted $all with $elemMatch across distinct elements of the array path.
+	assertIDSliceEqual(t, findIDs(13, bson.D{{Key: "groups.items", Value: bson.D{{Key: "$all", Value: bson.A{
+		bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "x", Value: int32(1)}, {Key: "y", Value: int32(2)}}}},
+		bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "x", Value: int32(3)}, {Key: "y", Value: int32(4)}}}},
+	}}}}}), []string{"m1"})
+
+	// Nested arrays: direct elements [1,2] and [3,4] match, but scalars [1, 2] do NOT flatten through nested arrays.
+	assertIDSliceEqual(t, findIDs(14, bson.D{{Key: "nested", Value: bson.D{{Key: "$all", Value: bson.A{bson.A{int32(1), int32(2)}, bson.A{int32(3), int32(4)}}}}}}), []string{"m1"})
+	assertIDSliceEqual(t, findIDs(15, bson.D{{Key: "nested", Value: bson.D{{Key: "$all", Value: bson.A{int32(1), int32(2)}}}}}), []string{"m3"})
+
+	// Negated dotted $all.
+	assertIDSliceEqual(t, findIDs(16, bson.D{{Key: "a.b", Value: bson.D{{Key: "$not", Value: bson.D{{Key: "$all", Value: bson.A{int32(1), int32(2)}}}}}}}), []string{"m2", "m4"})
+}
