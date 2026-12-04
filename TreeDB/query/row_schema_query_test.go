@@ -556,3 +556,87 @@ func TestEngineRowUint64ProjectedFloatPredicateParity(t *testing.T) {
 		t.Fatalf("lookup join rounded float64 vs uint64 = %+v, want 1 match", resJoin.Rows)
 	}
 }
+
+func TestEngineRowLegacyStringAndDoubleIndexRetainTypeAwareResidual(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+
+	opts, err := collections.NewRowCollectionOptionsWithSchema(collections.DocumentFormatTemplateV1, &collections.RowSchema{
+		Columns: []collections.RowColumnDef{
+			{Name: "bin", Type: collections.RowColBytes, Nullable: false},
+			{Name: "big", Type: collections.RowColInt64, Nullable: false},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewRowCollectionOptionsWithSchema: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "row_legacy_idx",
+		Options: opts,
+		Indexes: []collections.IndexDefinition{
+			{Name: "idx_bin_str", Field: "bin", ValueType: collections.IndexValueString},
+			{Name: "idx_big_dbl", Field: "big", ValueType: collections.IndexValueDouble},
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("row_legacy_idx")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	if _, err := col.InsertRowBatch(
+		[][]byte{[]byte("r1")},
+		[][]collections.RowValue{
+			{collections.RowBytes([]byte("abc")), collections.RowInt64((1 << 53) + 1)},
+		},
+	); err != nil {
+		t.Fatalf("InsertRowBatch: %v", err)
+	}
+
+	// 1. String equality against IndexValueString on RowColBytes must return 0 rows
+	// (residual rejects KindBytes("abc") == KindString("abc")), including with LIMIT.
+	for _, filter := range []*query.Expr{
+		query.Eq(query.Field("bin"), query.Lit(query.StringValue("abc"))),
+		query.In(query.Field("bin"), query.StringValue("abc")),
+	} {
+		cp, err := query.Compile(col, mgr, query.QueryPlan{
+			CollectionName: "row_legacy_idx",
+			Filter:         filter,
+			PostProject:    []query.NamedExpr{{Name: "id", Expr: query.Field("_id")}},
+			Limit:          1,
+		}, query.QueryOptions{Workers: 1})
+		if err != nil {
+			t.Fatalf("Compile bin: %v", err)
+		}
+		res, err := cp.Execute(context.Background())
+		if err != nil {
+			t.Fatalf("Execute bin: %v", err)
+		}
+		if len(res.Rows) != 0 {
+			t.Fatalf("expected 0 rows for StringValue(abc) against RowColBytes IndexValueString, got %d", len(res.Rows))
+		}
+	}
+
+	// 2. Float64/Int64 equality at 2^53 against IndexValueDouble storing int64(2^53+1)
+	// must return 0 rows (residual rejects 9007199254740993 == 9007199254740992).
+	for _, lit := range []query.Value{
+		query.Float64Value(float64(int64(1 << 53))),
+		query.Int64Value(1 << 53),
+	} {
+		cp, err := query.Compile(col, mgr, query.QueryPlan{
+			CollectionName: "row_legacy_idx",
+			Filter:         query.Eq(query.Field("big"), query.Lit(lit)),
+			PostProject:    []query.NamedExpr{{Name: "id", Expr: query.Field("_id")}},
+		}, query.QueryOptions{Workers: 1})
+		if err != nil {
+			t.Fatalf("Compile big: %v", err)
+		}
+		res, err := cp.Execute(context.Background())
+		if err != nil {
+			t.Fatalf("Execute big: %v", err)
+		}
+		if len(res.Rows) != 0 {
+			t.Fatalf("expected 0 rows for %v against int64(2^53+1) in IndexValueDouble, got %d", lit, len(res.Rows))
+		}
+	}
+}

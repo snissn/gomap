@@ -1036,6 +1036,16 @@ func (cp *CompiledPlan) extractIndexPredicates(meta collections.CollectionMeta) 
 			pred.Prefix = prefix[:len(prefix)-1]
 		}
 		if matchedAny && pred.Op != "" {
+			// Legacy untagged IndexValueString indexes on template-v1/auto collections
+			// can index native TD1D bytes alongside strings, and IndexValueDouble can
+			// round int64 values > 2^53 to float64. Retain the type-aware residual
+			// filter so adding a legacy index never changes query results.
+			if (idx.ValueType == collections.IndexValueString &&
+				meta.Options.DocumentFormat != collections.DocumentFormatJSON &&
+				meta.Options.DocumentFormat != collections.DocumentFormatBSON) ||
+				idx.ValueType == collections.IndexValueDouble {
+				residual = true
+			}
 			for _, f := range idxUsedFields {
 				usedConstraints[f] = true
 			}
