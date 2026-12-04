@@ -938,6 +938,7 @@ func (s *Server) handleRequest(ctx context.Context, w io.Writer, state *connStat
 		cmd.Header.ID == iwire.CommandTypedMetadataUpdate ||
 		cmd.Header.ID == iwire.CommandDropCollection ||
 		cmd.Header.ID == iwire.CommandDropCollectionsByPrefix ||
+		cmd.Header.ID == iwire.CommandRenameCollection ||
 		cmd.Header.ID == iwire.CommandMutateDocuments ||
 		cmd.Header.ID == iwire.CommandDeleteByFilter ||
 		cmd.Header.ID == iwire.CommandFindAndModify ||
@@ -984,6 +985,8 @@ func (s *Server) handleRequest(ctx context.Context, w io.Writer, state *connStat
 			responseSections, err = s.handleDropCollection(state, cmd.Known)
 		case iwire.CommandDropCollectionsByPrefix:
 			responseSections, err = s.handleDropCollectionsByPrefix(state, cmd.Known)
+		case iwire.CommandRenameCollection:
+			responseSections, err = s.handleRenameCollection(state, cmd.Known)
 		case iwire.CommandInsertBatch:
 			includeResultIDs := cmd.Header.Flags&iwire.CommandFlagOmitResultIDs == 0
 			includeMeta := cmd.Header.Flags&iwire.CommandFlagOmitResponseMeta == 0

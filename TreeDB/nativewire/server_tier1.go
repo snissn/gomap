@@ -3,6 +3,7 @@ package nativewire
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"strconv"
 	"strings"
 
@@ -312,6 +313,96 @@ func (s *Server) handleDropCollectionsByPrefix(state *connState, sections []iwir
 		Bytes: appendStringMap(nil, map[string]string{
 			"dropped":         strings.Join(dropped, ","),
 			"dropped_count":   strconv.Itoa(len(dropped)),
+			"catalog_version": strconv.FormatUint(s.catalogVersion.Load(), 10),
+		}),
+	}}, nil
+}
+
+const renameCollectionPayloadVersion = uint64(1)
+
+func appendRenameCollectionReq(dst []byte, to string, dropTarget bool) []byte {
+	dst = binary.AppendUvarint(dst, renameCollectionPayloadVersion)
+	dst = appendString(dst, to)
+	if dropTarget {
+		dst = append(dst, 1)
+	} else {
+		dst = append(dst, 0)
+	}
+	return dst
+}
+
+func decodeRenameCollectionReq(src []byte) (to string, dropTarget bool, err error) {
+	r := tier1Reader{b: src}
+	ver, err := r.readUvarint()
+	if err != nil {
+		return "", false, err
+	}
+	if ver != renameCollectionPayloadVersion {
+		return "", false, protocolError(iwire.ErrUnsupportedVersion, "rename_collection payload version %d", ver)
+	}
+	toBytes, err := r.readBytes()
+	if err != nil {
+		return "", false, err
+	}
+	dropByte, err := r.readByte()
+	if err != nil {
+		return "", false, err
+	}
+	if dropByte > 1 || r.off != len(r.b) {
+		return "", false, protocolError(iwire.ErrMalformedFrame, "invalid rename_collection payload")
+	}
+	return string(toBytes), dropByte == 1, nil
+}
+
+func (s *Server) handleRenameCollection(state *connState, sections []iwire.Section) ([]iwire.Section, error) {
+	if err := managerRequired(s.collections); err != nil {
+		return nil, err
+	}
+	ack, err := s.admitMutationAckPolicy(sections)
+	if err != nil {
+		return nil, err
+	}
+	rawRef, ok, err := singletonSection(sections, iwire.SectionCollectionRef)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, protocolError(iwire.ErrInvalidCommand, "rename_collection missing collection_ref")
+	}
+	rawPayload, ok, err := singletonSection(sections, iwire.SectionTier1Payload)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, protocolError(iwire.ErrInvalidCommand, "rename_collection missing tier1_payload")
+	}
+	to, dropTarget, err := decodeRenameCollectionReq(rawPayload)
+	if err != nil {
+		return nil, err
+	}
+	s.metadataMu.Lock()
+	defer s.metadataMu.Unlock()
+	from, _, err := decodeCollectionRef(state, rawRef)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.collections.RenameCollection(from, to, dropTarget); err != nil {
+		if errors.Is(err, collections.ErrCollectionNotFound) {
+			return nil, protocolError(iwire.ErrCollectionNotFound, "%v", err)
+		}
+		if errors.Is(err, collections.ErrCollectionExists) {
+			return nil, protocolError(iwire.ErrInvalidCommand, "%v", err)
+		}
+		return nil, metadataWrap(err)
+	}
+	s.catalogVersion.Add(1)
+	s.invalidateDroppedCollections(state, from, to)
+	if _, err := s.satisfyMutationAckPolicyValue(ack, nil); err != nil {
+		return nil, err
+	}
+	return []iwire.Section{{
+		ID: iwire.SectionResponseMeta,
+		Bytes: appendStringMap(nil, map[string]string{
 			"catalog_version": strconv.FormatUint(s.catalogVersion.Load(), 10),
 		}),
 	}}, nil

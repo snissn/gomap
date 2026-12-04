@@ -308,6 +308,8 @@ func commandCounterName(id iwire.CommandID) string {
 		return "drop_collection"
 	case iwire.CommandDropCollectionsByPrefix:
 		return "drop_collections_by_prefix"
+	case iwire.CommandRenameCollection:
+		return "rename_collection"
 	case iwire.CommandInsertBatch:
 		return "insert_batch"
 	case iwire.CommandReplaceBatch:

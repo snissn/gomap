@@ -2781,3 +2781,96 @@ func TestCommandWALRawKVBatchDeleteRangeMalformedDecodeFailsClosed(t *testing.T)
 		}
 	}
 }
+
+func TestCommandWALCatalogRenameCollectionPayloadAndFrame(t *testing.T) {
+	for _, dropTarget := range []bool{false, true} {
+		payload, err := EncodeCatalogRenameCollectionPayload("db.src", "db.dst", dropTarget)
+		if err != nil {
+			t.Fatalf("EncodeCatalogRenameCollectionPayload(dropTarget=%v): %v", dropTarget, err)
+		}
+		decoded, err := DecodeCatalogRenameCollectionPayload(payload)
+		if err != nil {
+			t.Fatalf("DecodeCatalogRenameCollectionPayload(dropTarget=%v): %v", dropTarget, err)
+		}
+		if decoded.From != "db.src" || decoded.To != "db.dst" || decoded.DropTarget != dropTarget {
+			t.Fatalf("decoded=%+v want {db.src db.dst %v}", decoded, dropTarget)
+		}
+
+		// Round-trip through full CommandEnvelope frame encoding/decoding.
+		dir := t.TempDir()
+		segPath := filepath.Join(dir, "commit-l0-000001.log")
+		w, err := NewWriter(segPath)
+		if err != nil {
+			t.Fatalf("NewWriter: %v", err)
+		}
+		if err := w.AppendCommand(CommandEnvelope{
+			Version:         CommandFrameVersionV2,
+			LSN:             1,
+			DurabilityClass: CommandDurabilityDurable,
+			Kind:            CommandKindCatalogRenameCollection,
+			Scope:           CommandScopeCatalog,
+			PayloadFormat:   PayloadFormatCatalogRenameCollectionV1,
+			Payload:         payload,
+		}); err != nil {
+			_ = w.Close()
+			t.Fatalf("AppendCommand: %v", err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatalf("Close writer: %v", err)
+		}
+		r, err := NewReader(segPath)
+		if err != nil {
+			t.Fatalf("NewReader: %v", err)
+		}
+		env, err := r.ReadCommandFrame()
+		_ = r.Close()
+		if err != nil {
+			t.Fatalf("ReadCommandFrame: %v", err)
+		}
+		if env.Kind != CommandKindCatalogRenameCollection || env.Scope != CommandScopeCatalog || env.PayloadFormat != PayloadFormatCatalogRenameCollectionV1 {
+			t.Fatalf("unexpected envelope header: %+v", env)
+		}
+		got, err := DecodeCatalogRenameCollectionPayload(env.Payload)
+		if err != nil {
+			t.Fatalf("DecodeCatalogRenameCollectionPayload from frame: %v", err)
+		}
+		if got != decoded {
+			t.Fatalf("frame decoded=%+v want %+v", got, decoded)
+		}
+	}
+
+	// Reject invalid inputs.
+	for _, bad := range [][2]string{
+		{"", "dst"},
+		{"   ", "dst"},
+		{"src", ""},
+		{"src", " \t"},
+		{"same", "same"},
+	} {
+		if _, err := EncodeCatalogRenameCollectionPayload(bad[0], bad[1], false); !errors.Is(err, ErrCorrupt) {
+			t.Fatalf("Encode(%q, %q) err=%v want ErrCorrupt", bad[0], bad[1], err)
+		}
+	}
+
+	// Reject malformed / unsupported-version payloads.
+	valid, err := EncodeCatalogRenameCollectionPayload("a", "b", true)
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	badVersion := append([]byte(nil), valid...)
+	binary.LittleEndian.PutUint16(badVersion[0:2], 99)
+	if _, err := DecodeCatalogRenameCollectionPayload(badVersion); !errors.Is(err, ErrCommandWALUnsupportedVersion) {
+		t.Fatalf("bad version err=%v want ErrCommandWALUnsupportedVersion", err)
+	}
+	badFlags := append([]byte(nil), valid...)
+	badFlags[2] = 0x02
+	if _, err := DecodeCatalogRenameCollectionPayload(badFlags); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("bad flags err=%v want ErrCorrupt", err)
+	}
+	if _, err := DecodeCatalogRenameCollectionPayload(valid[:len(valid)-1]); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("truncated payload err=%v want ErrCorrupt", err)
+	}
+	if _, err := DecodeCatalogRenameCollectionPayload(append(append([]byte(nil), valid...), 0x00)); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("trailing byte err=%v want ErrCorrupt", err)
+	}
+}
