@@ -5447,4 +5447,56 @@ func TestMongoGatewayAggregateReviewFixesRound54(t *testing.T) {
 			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "$eq", Value: math.NaN()}}}}}}, nil)
 		})
 	})
+
+	t.Run("AllStoredBSONRegexParity", func(t *testing.T) {
+		coll := client.Database("r55agg").Collection("all_stored_regex")
+		docs := []any{
+			bson.D{{Key: "_id", Value: "d1"}, {Key: "a", Value: bson.A{bson.Regex{Pattern: "^a", Options: "i"}}}},
+			bson.D{{Key: "_id", Value: "d2"}, {Key: "a", Value: bson.A{bson.Regex{Pattern: "^a", Options: "m"}}}},
+			bson.D{{Key: "_id", Value: "d3"}, {Key: "a", Value: bson.A{bson.Regex{Pattern: "^a", Options: ""}}}},
+			bson.D{{Key: "_id", Value: "d4"}, {Key: "a", Value: bson.A{"Alpha"}}},
+			bson.D{{Key: "_id", Value: "d5"}, {Key: "a", Value: bson.Regex{Pattern: "^a", Options: "i"}}},
+		}
+		if _, err := coll.InsertMany(ctx, docs); err != nil {
+			t.Fatalf("InsertMany: %v", err)
+		}
+		t.Run("all_regex_ci_matches_stored_regex_and_string", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$all", Value: bson.A{bson.Regex{Pattern: "^a", Options: "i"}}}}}}, []string{"d1", "d4", "d5"})
+		})
+		t.Run("all_regex_no_opts_excludes_ci_and_m", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$all", Value: bson.A{bson.Regex{Pattern: "^a", Options: ""}}}}}}, []string{"d3"})
+		})
+	})
+
+	t.Run("AllNaNInequalityParity", func(t *testing.T) {
+		coll := client.Database("r55agg").Collection("all_nan_inequality")
+		mustDec := func(str string) bson.Decimal128 {
+			d, err := bson.ParseDecimal128(str)
+			if err != nil {
+				t.Fatalf("ParseDecimal128(%q): %v", str, err)
+			}
+			return d
+		}
+		docs := []any{
+			bson.D{{Key: "_id", Value: "d1"}, {Key: "a", Value: bson.A{math.NaN()}}},
+			bson.D{{Key: "_id", Value: "d2"}, {Key: "a", Value: bson.A{mustDec("NaN")}}},
+			bson.D{{Key: "_id", Value: "d3"}, {Key: "a", Value: bson.A{bson.A{math.NaN()}}}},
+			bson.D{{Key: "_id", Value: "d4"}, {Key: "a", Value: bson.A{1.5}}},
+		}
+		if _, err := coll.InsertMany(ctx, docs); err != nil {
+			t.Fatalf("InsertMany: %v", err)
+		}
+		t.Run("all_float_nan_returns_empty", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$all", Value: bson.A{math.NaN()}}}}}, nil)
+		})
+		t.Run("all_decimal128_nan_returns_empty", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$all", Value: bson.A{mustDec("NaN")}}}}}, nil)
+		})
+		t.Run("all_nested_nan_returns_empty", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$all", Value: bson.A{bson.A{math.NaN()}}}}}}, nil)
+		})
+		t.Run("all_finite_still_matches", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$all", Value: bson.A{1.5}}}}}, []string{"d4"})
+		})
+	})
 }

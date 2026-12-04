@@ -354,6 +354,31 @@ func mongoAllValueEqual(a, b Value) bool {
 	if a.Kind == KindNull || b.Kind == KindNull {
 		return false
 	}
+	if (a.Kind == KindFloat64 && math.IsNaN(a.F64)) || (b.Kind == KindFloat64 && math.IsNaN(b.F64)) {
+		return false
+	}
+	if a.Kind == KindArray && b.Kind == KindArray {
+		if len(a.Elems) != len(b.Elems) {
+			return false
+		}
+		for i := range a.Elems {
+			if !mongoAllValueEqual(a.Elems[i], b.Elems[i]) {
+				return false
+			}
+		}
+		return true
+	}
+	if a.Kind == KindObject && b.Kind == KindObject {
+		if len(a.Elems) != len(b.Elems) {
+			return false
+		}
+		for i := 0; i+1 < len(a.Elems); i += 2 {
+			if !bytes.Equal(a.Elems[i].Bytes, b.Elems[i].Bytes) || !mongoAllValueEqual(a.Elems[i+1], b.Elems[i+1]) {
+				return false
+			}
+		}
+		return true
+	}
 	return ValuesEqualForGroup(a, b, NullSemanticsMongo)
 }
 
@@ -1701,7 +1726,30 @@ func rawBSONValueEqualsQueryValue(rv bsoncore.Value, req Value) bool {
 	}
 }
 
-func rawBSONSegmentsMatchRegex(doc bsoncore.Document, segs []string, re *regexp.Regexp, negated bool, semantics NullSemantics) Value {
+func rawBSONValueMatchesRegex(rv bsoncore.Value, re *regexp.Regexp, pattern string, caseInsensitive bool) bool {
+	switch rv.Type {
+	case bsoncore.TypeString:
+		s, ok := rv.StringValueOK()
+		return ok && re.MatchString(s)
+	case bsoncore.TypeRegex:
+		storedPat, storedOpts, ok := rv.RegexOK()
+		if !ok || storedPat != pattern {
+			return false
+		}
+		var hasI bool
+		for i := 0; i < len(storedOpts); i++ {
+			if storedOpts[i] != 'i' {
+				return false
+			}
+			hasI = true
+		}
+		return hasI == caseInsensitive
+	default:
+		return false
+	}
+}
+
+func rawBSONSegmentsMatchRegex(doc bsoncore.Document, segs []string, re *regexp.Regexp, pattern string, caseInsensitive bool, negated bool, semantics NullSemantics) Value {
 	if len(segs) == 0 || re == nil {
 		return BoolValue(negated)
 	}
@@ -1731,8 +1779,8 @@ func rawBSONSegmentsMatchRegex(doc bsoncore.Document, segs []string, re *regexp.
 	matched := false
 	for _, rv := range resolved {
 		switch rv.Type {
-		case bsoncore.TypeString:
-			if s, ok := rv.StringValueOK(); ok && re.MatchString(s) {
+		case bsoncore.TypeString, bsoncore.TypeRegex:
+			if rawBSONValueMatchesRegex(rv, re, pattern, caseInsensitive) {
 				matched = true
 			}
 		case bsoncore.TypeArray:
@@ -1745,11 +1793,9 @@ func rawBSONSegmentsMatchRegex(doc bsoncore.Document, segs []string, re *regexp.
 				continue
 			}
 			for _, elem := range vals {
-				if elem.Type == bsoncore.TypeString {
-					if s, ok := elem.StringValueOK(); ok && re.MatchString(s) {
-						matched = true
-						break
-					}
+				if rawBSONValueMatchesRegex(elem, re, pattern, caseInsensitive) {
+					matched = true
+					break
 				}
 			}
 		}

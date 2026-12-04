@@ -356,6 +356,7 @@ type CompiledExpr struct {
 	likeFast            likeFastKind
 	likeNeedle          []byte
 	re                  *regexp.Regexp
+	regexPattern        string
 	reMode              regexpMatchMode
 	fn                  funcID
 	args                []*CompiledExpr
@@ -525,6 +526,7 @@ func CompileExpr(e *Expr, resolveSlot func(path string) int, params []Value) (*C
 			kind:            ExprRegex,
 			child:           c,
 			re:              re,
+			regexPattern:    e.Pattern,
 			caseInsensitive: e.CaseInsensitive,
 			negated:         e.Negated,
 			matchArrayElem:  e.MatchArrayElem,
@@ -1476,7 +1478,7 @@ func matchSQLLike(str, pat []byte, foldCase bool) bool {
 
 func (ce *CompiledExpr) evalRegex(tuple []Value, meta RowMeta, arena *ByteArena, semantics NullSemantics) (Value, error) {
 	if ce.matchArrayElem && len(ce.mongoRawSegs) > 0 && meta.DocFormat == collections.DocumentFormatBSON && len(meta.Document) > 0 {
-		return rawBSONSegmentsMatchRegex(bsoncore.Document(meta.Document), ce.mongoRawSegs, ce.re, ce.negated, semantics), nil
+		return rawBSONSegmentsMatchRegex(bsoncore.Document(meta.Document), ce.mongoRawSegs, ce.re, ce.regexPattern, ce.caseInsensitive, ce.negated, semantics), nil
 	}
 	v, err := ce.child.Eval(tuple, meta, arena, semantics)
 	if err != nil {

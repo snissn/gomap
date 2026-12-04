@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1466,5 +1467,167 @@ func TestQueryRawBSONElemMatchPositionalMergeAndDecimal128Compare(t *testing.T) 
 			&query.Expr{Kind: query.ExprBinary, BinOp: query.OpEq, Left: elem, Right: query.Lit(query.Int64Value(0)), MongoTypeBracket: true},
 		)
 		run(t, query.Call("MONGO_ELEM_MATCH", query.Field("nums"), orPred, query.Lit(query.BoolValue(false))), []string{"d1", "d2"})
+	})
+}
+
+func TestMongoTier2RawBSON_AllStoredRegexAndNaN(t *testing.T) {
+	ctx := context.Background()
+	mustDec := func(str string) bson.Decimal128 {
+		d, err := bson.ParseDecimal128(str)
+		if err != nil {
+			t.Fatalf("ParseDecimal128(%q): %v", str, err)
+		}
+		return d
+	}
+
+	t.Run("StoredRegexInArrayAndScalar", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "all_regex_bson",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection: %v", err)
+		}
+		col, err := mgr.OpenCollection("all_regex_bson")
+		if err != nil {
+			t.Fatalf("OpenCollection: %v", err)
+		}
+		docs := []struct {
+			id  string
+			doc bson.D
+		}{
+			{"d1", bson.D{{Key: "_id", Value: "d1"}, {Key: "a", Value: bson.A{bson.Regex{Pattern: "^a", Options: "i"}}}}},
+			{"d2", bson.D{{Key: "_id", Value: "d2"}, {Key: "a", Value: bson.A{bson.Regex{Pattern: "^a", Options: "ii"}}}}},
+			{"d3", bson.D{{Key: "_id", Value: "d3"}, {Key: "a", Value: bson.A{bson.Regex{Pattern: "^a", Options: "m"}}}}},
+			{"d4", bson.D{{Key: "_id", Value: "d4"}, {Key: "a", Value: bson.A{bson.Regex{Pattern: "^a", Options: "im"}}}}},
+			{"d5", bson.D{{Key: "_id", Value: "d5"}, {Key: "a", Value: bson.A{bson.Regex{Pattern: "^a", Options: ""}}}}},
+			{"d6", bson.D{{Key: "_id", Value: "d6"}, {Key: "a", Value: bson.Regex{Pattern: "^a", Options: "i"}}}},
+		}
+		for _, tc := range docs {
+			raw, err := bson.Marshal(tc.doc)
+			if err != nil {
+				t.Fatalf("Marshal(%s): %v", tc.id, err)
+			}
+			if _, err := col.Insert([]byte(tc.id), raw); err != nil {
+				t.Fatalf("Insert(%s): %v", tc.id, err)
+			}
+		}
+
+		rxCI := query.Regex(query.Field("a"), "^a", true)
+		rxCI.MatchArrayElem = true
+		cp, err := query.Compile(col, mgr, query.QueryPlan{
+			CollectionName: "all_regex_bson",
+			Filter:         rxCI,
+			OrderBy:        []query.OrderBySpec{{Field: "_id"}},
+			Limit:          10,
+			PostProject:    []query.NamedExpr{{Name: "_id", Expr: query.Field("_id")}},
+		}, query.QueryOptions{NullSemantics: query.NullSemanticsMongo})
+		if err != nil {
+			t.Fatalf("Compile(rxCI): %v", err)
+		}
+		res, err := cp.Execute(ctx)
+		if err != nil {
+			t.Fatalf("Execute(rxCI): %v", err)
+		}
+		got := make([]string, len(res.Rows))
+		for i, r := range res.Rows {
+			got[i] = r.Values[0].AsString()
+		}
+		want := []string{"d1", "d2", "d6"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("rxCI got %v, want %v", got, want)
+		}
+	})
+
+	t.Run("AllNaNInequalityRawAndTuple", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "all_nan_bson",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection: %v", err)
+		}
+		col, err := mgr.OpenCollection("all_nan_bson")
+		if err != nil {
+			t.Fatalf("OpenCollection: %v", err)
+		}
+		docs := []struct {
+			id  string
+			doc bson.D
+		}{
+			{"d1", bson.D{{Key: "_id", Value: "d1"}, {Key: "a", Value: bson.A{math.NaN()}}}},
+			{"d2", bson.D{{Key: "_id", Value: "d2"}, {Key: "a", Value: bson.A{mustDec("NaN")}}}},
+			{"d3", bson.D{{Key: "_id", Value: "d3"}, {Key: "a", Value: bson.A{bson.A{math.NaN()}}}}},
+			{"d4", bson.D{{Key: "_id", Value: "d4"}, {Key: "a", Value: bson.A{bson.D{{Key: "x", Value: math.NaN()}}}}}},
+			{"d5", bson.D{{Key: "_id", Value: "d5"}, {Key: "a", Value: bson.A{1.5}}}},
+		}
+		for _, tc := range docs {
+			raw, err := bson.Marshal(tc.doc)
+			if err != nil {
+				t.Fatalf("Marshal(%s): %v", tc.id, err)
+			}
+			if _, err := col.Insert([]byte(tc.id), raw); err != nil {
+				t.Fatalf("Insert(%s): %v", tc.id, err)
+			}
+		}
+
+		for _, tc := range []struct {
+			name string
+			req  query.Value
+			want []string
+		}{
+			{"float_nan", query.Float64Value(math.NaN()), nil},
+			{"nested_arr_nan", query.ArrayValue([]query.Value{query.Float64Value(math.NaN())}), nil},
+			{"nested_obj_nan", query.ObjectValue([]query.Value{query.StringValue("x"), query.Float64Value(math.NaN())}), nil},
+			{"finite", query.Float64Value(1.5), []string{"d5"}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				cp, err := query.Compile(col, mgr, query.QueryPlan{
+					CollectionName: "all_nan_bson",
+					Filter:         query.Call("MONGO_ALL", query.Field("a"), query.Lit(query.ArrayValue([]query.Value{tc.req}))),
+					OrderBy:        []query.OrderBySpec{{Field: "_id"}},
+					Limit:          10,
+					PostProject:    []query.NamedExpr{{Name: "_id", Expr: query.Field("_id")}},
+				}, query.QueryOptions{NullSemantics: query.NullSemanticsMongo})
+				if err != nil {
+					t.Fatalf("Compile(%s): %v", tc.name, err)
+				}
+				res, err := cp.Execute(ctx)
+				if err != nil {
+					t.Fatalf("Execute(%s): %v", tc.name, err)
+				}
+				var got []string
+				for _, r := range res.Rows {
+					got = append(got, r.Values[0].AsString())
+				}
+				if !slices.Equal(got, tc.want) {
+					t.Fatalf("Execute(%s) got %v, want %v", tc.name, got, tc.want)
+				}
+			})
+		}
+
+		// Also verify tuple-value (non-raw-BSON) MONGO_ALL evaluation.
+		ce, err := query.CompileExpr(
+			query.Call("MONGO_ALL", query.Field("a"), query.Lit(query.ArrayValue([]query.Value{query.Float64Value(math.NaN())}))),
+			func(path string) int { return 0 },
+			nil,
+		)
+		if err != nil {
+			t.Fatalf("CompileExpr: %v", err)
+		}
+		got, err := ce.EvalBool(
+			[]query.Value{query.ArrayValue([]query.Value{query.Float64Value(math.NaN())})},
+			query.RowMeta{},
+			nil,
+			query.NullSemanticsMongo,
+		)
+		if err != nil {
+			t.Fatalf("EvalBool: %v", err)
+		}
+		if got {
+			t.Fatalf("tuple MONGO_ALL([NaN], [NaN]) = true, want false")
+		}
 	})
 }
