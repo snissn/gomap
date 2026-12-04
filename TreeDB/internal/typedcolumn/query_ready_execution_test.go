@@ -2311,3 +2311,132 @@ func TestQueryReadyDirectGroupDistinctSharedAtomicParity(t *testing.T) {
 		}
 	})
 }
+
+func TestQueryReadyGroupDistinctCellBound(t *testing.T) {
+	if queryReadyMaxGroupDistinctCells != 1024<<20 {
+		t.Fatalf("queryReadyMaxGroupDistinctCells=%d want %d", queryReadyMaxGroupDistinctCells, 1024<<20)
+	}
+
+	t.Run("helper_bounds_and_overflow_safety", func(t *testing.T) {
+		validCases := []struct {
+			name      string
+			groups    int
+			distinct  int
+			wantWords int
+		}{
+			{name: "zero_groups", groups: 0, distinct: 10_255_905, wantWords: 0},
+			{name: "zero_distinct", groups: 45, distinct: 0, wantWords: 0},
+			{name: "bluesky_1b_q2", groups: 45, distinct: 10_255_905, wantWords: (45*10_255_905 + 63) / 64},
+			{name: "exact_cell_bound_square", groups: 32_768, distinct: 32_768, wantWords: (1024 << 20) / 64},
+			{name: "exact_cell_bound_1024x1M", groups: 1024, distinct: 1 << 20, wantWords: (1024 << 20) / 64},
+			{name: "exact_cell_bound_1xMax", groups: 1, distinct: queryReadyMaxGroupDistinctCells, wantWords: queryReadyMaxGroupDistinctCells / 64},
+		}
+		for _, tc := range validCases {
+			t.Run(tc.name, func(t *testing.T) {
+				words, err := queryReadyGroupDistinctBitWords(tc.groups, tc.distinct)
+				if err != nil {
+					t.Fatalf("queryReadyGroupDistinctBitWords(%d, %d) unexpected error: %v", tc.groups, tc.distinct, err)
+				}
+				if words != tc.wantWords {
+					t.Fatalf("queryReadyGroupDistinctBitWords(%d, %d)=%d want %d", tc.groups, tc.distinct, words, tc.wantWords)
+				}
+			})
+		}
+
+		exceedCases := []struct {
+			name     string
+			groups   int
+			distinct int
+		}{
+			{name: "one_over_bound", groups: 1, distinct: queryReadyMaxGroupDistinctCells + 1},
+			{name: "bluesky_groups_over_bound", groups: 45, distinct: queryReadyMaxGroupDistinctCells/45 + 1},
+			{name: "square_plus_one", groups: 32_769, distinct: 32_768},
+			{name: "overflow_2xMaxInt", groups: 2, distinct: math.MaxInt},
+			{name: "overflow_MaxIntx2", groups: math.MaxInt, distinct: 2},
+			{name: "overflow_MaxIntx1", groups: math.MaxInt, distinct: 1},
+			{name: "overflow_1Mx1M", groups: 1 << 20, distinct: 1 << 20},
+		}
+		for _, tc := range exceedCases {
+			t.Run(tc.name, func(t *testing.T) {
+				if _, err := queryReadyGroupDistinctBitWords(tc.groups, tc.distinct); err == nil || !strings.Contains(err.Error(), "exceed cell bound") {
+					t.Fatalf("queryReadyGroupDistinctBitWords(%d, %d) err=%v want error containing %q", tc.groups, tc.distinct, err, "exceed cell bound")
+				}
+			})
+		}
+
+		if _, err := queryReadyGroupDistinctBitWords(-1, 10); err == nil {
+			t.Fatalf("expected error for negative groups")
+		}
+		if _, err := queryReadyGroupDistinctBitWords(10, -1); err == nil {
+			t.Fatalf("expected error for negative distinct")
+		}
+	})
+
+	t.Run("prepare_operator_enforces_bound", func(t *testing.T) {
+		buildReader := func(t *testing.T, groupCount, distinctCount int) *QueryReadyBaseDeltaReader {
+			t.Helper()
+			rows := max(groupCount, distinctCount)
+			ids := make([]int64, rows)
+			event := make([]string, rows)
+			did := make([]string, rows)
+			kind := make([]string, rows)
+			operation := make([]string, rows)
+			times := make([]int64, rows)
+			for i := 0; i < rows; i++ {
+				ids[i] = int64(i + 1)
+				event[i] = fmt.Sprintf("g%d", i%groupCount)
+				did[i] = fmt.Sprintf("d%d", i%distinctCount)
+				kind[i] = "commit"
+				operation[i] = "create"
+				times[i] = int64(i)
+			}
+			img := queryReadyJSONBenchImageWithGranules(t, uint64(9991+groupCount), ids, event, did, kind, operation, times, 4096)
+			built, err := BuildQueryReadyBaseGeneration(queryReadyBaseTestIdentity(1), []QueryReadyBasePartInput{
+				{SourceGeneration: 1, Image: img},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			base, err := OpenQueryReadyBaseGeneration(built.Bytes, queryReadyBaseTestIdentity(1))
+			if err != nil {
+				t.Fatal(err)
+			}
+			reader, err := NewQueryReadyBaseDeltaReader(base, nil, QueryReadyBaseDeltaOptions{
+				SnapshotGeneration: 1,
+				Bound:              QueryReadyDeltaBoundPolicy{MaxVisibleGenerations: 1, MaxAccumulatedDeltaParts: 1, MaxRows: int64(rows), MaxBytes: 1 << 28},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return reader
+		}
+
+		// 32,767 non-empty values + 1 empty domain slot = 32,768 per dimension:
+		// 32,768 x 32,768 = 1,073,741,824 = 1024 << 20 (exact bound, above old 64 << 20).
+		atBound := buildReader(t, 32_767, 32_767)
+		for _, kind := range []QueryReadyOperatorKind{QueryReadyOperatorGroupCountDistinct, QueryReadyOperatorGroupCountAndDistinct} {
+			op, err := PrepareQueryReadyOperator(atBound, QueryReadyOperatorRequest{
+				Kind: kind, GroupColumn: "event", DistinctColumn: "did",
+			})
+			if err != nil {
+				t.Fatalf("PrepareQueryReadyOperator(%s) at exact bound failed: %v", kind, err)
+			}
+			if op.groupDomain.len() != 32_768 || op.distinctDomain.len() != 32_768 {
+				t.Fatalf("PrepareQueryReadyOperator(%s) domain lens=%dx%d want 32768x32768", kind, op.groupDomain.len(), op.distinctDomain.len())
+			}
+			if op.distinctBitWords != (1024<<20)/64 {
+				t.Fatalf("PrepareQueryReadyOperator(%s) distinctBitWords=%d want %d", kind, op.distinctBitWords, (1024<<20)/64)
+			}
+		}
+
+		// 32,769 x 32,768 = 1,073,774,592 > 1024 << 20 (must fail closed).
+		overBound := buildReader(t, 32_768, 32_767)
+		for _, kind := range []QueryReadyOperatorKind{QueryReadyOperatorGroupCountDistinct, QueryReadyOperatorGroupCountAndDistinct} {
+			if _, err := PrepareQueryReadyOperator(overBound, QueryReadyOperatorRequest{
+				Kind: kind, GroupColumn: "event", DistinctColumn: "did",
+			}); err == nil || !strings.Contains(err.Error(), "exceed cell bound") {
+				t.Fatalf("PrepareQueryReadyOperator(%s) over bound err=%v want error containing %q", kind, err, "exceed cell bound")
+			}
+		}
+	})
+}
