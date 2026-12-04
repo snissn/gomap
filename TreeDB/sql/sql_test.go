@@ -3468,3 +3468,24 @@ func TestSQLReviewFixesRound40(t *testing.T) {
 		t.Fatalf("got pv=%d cnt=%d, want pv=9 cnt=1", pv, cnt)
 	}
 }
+
+func TestSQLReviewFixesRound41(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "r41_br"}); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	if _, err := db.Exec(`INSERT INTO r41_br (_id, doc) VALUES ('1', '{"o":{"[0]":9}}')`); err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+	var v, cnt int64
+	if err := db.QueryRow(`SELECT o->'[0]', COUNT(*) FROM r41_br GROUP BY o HAVING o->'[0]' = 9`).Scan(&v, &cnt); err != nil {
+		t.Fatalf("query: %v", err)
+	}
+	if v != 9 || cnt != 1 {
+		t.Fatalf("got (%d, %d), want (9, 1)", v, cnt)
+	}
+}

@@ -553,10 +553,7 @@ func parseJSONPathSegments(raw string) []string {
 func traverseObjectPath(v Value, parts []string) Value {
 	cur := v
 	for _, p := range parts {
-		if len(p) >= 3 && p[0] == '[' && p[len(p)-1] == ']' {
-			if cur.Kind != KindArray {
-				return MissingValue()
-			}
+		if cur.Kind == KindArray && len(p) >= 3 && p[0] == '[' && p[len(p)-1] == ']' {
 			idx, err := strconv.Atoi(p[1 : len(p)-1])
 			if err != nil || idx < 0 || idx >= len(cur.Elems) {
 				return MissingValue()
