@@ -1150,6 +1150,9 @@ func TestQueryReadyEncodedDirectParallelHighCardinalityMatchesSequential(t *test
 				t.Fatal(err)
 			}
 			firstGroups := slices.Clone(first.Groups)
+			if len(firstGroups) == 0 || first.Stats.RowsMatched == 0 {
+				t.Fatalf("expected non-empty groups and matched rows, got groups=%d matched=%d", len(firstGroups), first.Stats.RowsMatched)
+			}
 			second, err := op.Run()
 			if err != nil {
 				t.Fatal(err)
@@ -1219,6 +1222,22 @@ func TestQueryReadyEncodedDirectParallelLargeTopKCap(t *testing.T) {
 				Predicates:        queryReadyPostPredicates(),
 			},
 		},
+		{
+			name: "min_int64_no_matches",
+			req: QueryReadyOperatorRequest{
+				Kind:              QueryReadyOperatorGroupMinInt64,
+				GroupColumn:       "did",
+				ValueColumn:       "time_us",
+				TopK:              hugeTopK,
+				Order:             QueryReadyOrderInt64Asc,
+				SkipEmptyGroupKey: true,
+				Predicates: []QueryReadyStringPredicate{
+					{Column: "kind", Values: []string{"commit"}},
+					{Column: "operation", Values: []string{"create"}},
+					{Column: "event", Values: []string{"nonexistent.event"}},
+				},
+			},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1229,6 +1248,9 @@ func TestQueryReadyEncodedDirectParallelLargeTopKCap(t *testing.T) {
 			parRes, err := op.Run()
 			if err != nil {
 				t.Fatal(err)
+			}
+			if tc.name != "min_int64_no_matches" && len(parRes.Groups) == 0 {
+				t.Fatalf("expected non-empty result groups for %s", tc.name)
 			}
 			prev := runtime.GOMAXPROCS(1)
 			seqOp, err := PrepareQueryReadyOperator(reader, tc.req)
@@ -1456,7 +1478,7 @@ func queryReadyJSONBenchBenchmarkReaderPartsWithCardinality(b testing.TB, baseRo
 			ids[i] = firstID + int64(i)
 			event[i] = events[i%len(events)]
 			did[i] = didTable[i%didCardinality]
-			if i%5 == 0 {
+			if i%6 == 0 {
 				kind[i] = "identity"
 			} else {
 				kind[i] = "commit"

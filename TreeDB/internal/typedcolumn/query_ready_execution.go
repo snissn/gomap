@@ -2631,7 +2631,6 @@ func (r *QueryReadyOperator) shapeBoundedTopKInt64(_ bool) int {
 		}
 		return considered
 	}
-	groups := len(r.int64Values)
 	workerTops := make([][]QueryReadyOperatorGroup, shapeWorkers)
 	workerConsidered := make([]int, shapeWorkers)
 	var wg sync.WaitGroup
@@ -2642,11 +2641,19 @@ func (r *QueryReadyOperator) shapeBoundedTopKInt64(_ bool) int {
 		}
 		wordStart := w * seenWords / shapeWorkers
 		wordEnd := (w + 1) * seenWords / shapeWorkers
-		chunkGroups := max(0, min(groups, wordEnd<<6)-(wordStart<<6))
-		localTop := make([]QueryReadyOperatorGroup, 0, min(topK, chunkGroups))
+		seenBits := r.seenBits
+		chunkSeen := 0
+		for wIdx := wordStart; wIdx < wordEnd; wIdx++ {
+			if word := seenBits[wIdx]; word != 0 {
+				chunkSeen += bits.OnesCount64(word)
+			}
+		}
+		if chunkSeen == 0 {
+			return
+		}
+		localTop := make([]QueryReadyOperatorGroup, 0, min(topK, chunkSeen))
 		considered := 0
 		vals := r.int64Values
-		seenBits := r.seenBits
 		for wIdx := wordStart; wIdx < wordEnd; wIdx++ {
 			word := seenBits[wIdx]
 			if word == 0 {
@@ -2736,7 +2743,6 @@ func (r *QueryReadyOperator) shapeBoundedTopKSpan() (int, error) {
 		}
 		return considered, nil
 	}
-	groups := len(r.int64Values)
 	workerTops := make([][]QueryReadyOperatorGroup, shapeWorkers)
 	workerConsidered := make([]int, shapeWorkers)
 	workerErrs := make([]error, shapeWorkers)
@@ -2748,12 +2754,20 @@ func (r *QueryReadyOperator) shapeBoundedTopKSpan() (int, error) {
 		}
 		wordStart := w * seenWords / shapeWorkers
 		wordEnd := (w + 1) * seenWords / shapeWorkers
-		chunkGroups := max(0, min(groups, wordEnd<<6)-(wordStart<<6))
-		localTop := make([]QueryReadyOperatorGroup, 0, min(topK, chunkGroups))
+		seenBits := r.seenBits
+		chunkSeen := 0
+		for wIdx := wordStart; wIdx < wordEnd; wIdx++ {
+			if word := seenBits[wIdx]; word != 0 {
+				chunkSeen += bits.OnesCount64(word)
+			}
+		}
+		if chunkSeen == 0 {
+			return
+		}
+		localTop := make([]QueryReadyOperatorGroup, 0, min(topK, chunkSeen))
 		considered := 0
 		mins := r.int64Values
 		maxs := r.int64Max
-		seenBits := r.seenBits
 		for wIdx := wordStart; wIdx < wordEnd; wIdx++ {
 			word := seenBits[wIdx]
 			if word == 0 {
