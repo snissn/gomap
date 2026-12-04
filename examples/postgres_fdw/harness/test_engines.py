@@ -966,7 +966,74 @@ def run_suite(args):
                 c.query("UPDATE f8_ovf SET f = 10.5 WHERE id = 1")
                 c.query("UPDATE f8_ovf SET f = 20.5 WHERE id = 2")
                 assert c.query("SELECT SUM(f), AVG(f) FROM f8_ovf")[2] == [(b'31', b'15.5')]
-                print("  PASS: all review-fix regressions (B1-B10 + Codex P1/P2 + PR #6204 follow-ups + hardening)")
+
+                # 19. Issue #6176: EngineVector > OnlineDeltaMaxVectors (4096) with physical typed-column assets
+                #     for BOTH indexes 'category' AND columns 'category', unfiltered + filtered ANN recall@10.
+                import math as _math
+                import random as _random
+                _rng = _random.Random(6176)
+                _vec_n = 6000
+                _vec_dim = 16
+                _vec_rows = []
+                _vec_data = []
+                for _i in range(_vec_n):
+                    _raw = [_rng.gauss(0.0, 1.0) for _ in range(_vec_dim)]
+                    _norm = _math.sqrt(sum(x * x for x in _raw)) or 1.0
+                    _v = [x / _norm for x in _raw]
+                    _cat = _i % 10
+                    _vec_data.append((_i + 1, _cat, _v))
+                    _arr = "{" + ",".join(f"{x:.6f}" for x in _v) + "}"
+                    _vec_rows.append(f"{_i + 1}\t{_cat}\t{_arr}\n")
+                _vec_copy_bytes = "".join(_vec_rows).encode()
+                _qraw = [_rng.gauss(0.0, 1.0) for _ in range(_vec_dim)]
+                _qnorm = _math.sqrt(sum(x * x for x in _qraw)) or 1.0
+                _qvec = [x / _qnorm for x in _qraw]
+                _qarr = "ARRAY[" + ",".join(f"{x:.6f}" for x in _qvec) + "]::float4[]"
+
+                def _exact_topk(_filter_cat):
+                    scored = []
+                    for _id, _cat, _v in _vec_data:
+                        if _filter_cat is not None and _cat != _filter_cat:
+                            continue
+                        dot = sum(a * b for a, b in zip(_v, _qvec))
+                        scored.append((1.0 - dot, _id))
+                    scored.sort()
+                    return {str(_id).encode() for _, _id in scored[:10]}
+
+                _exact_unf = _exact_topk(None)
+                _exact_flt = _exact_topk(0)
+
+                c.query(
+                    "CREATE FOREIGN TABLE vec_big_idx ("
+                    "id bigint NOT NULL, category bigint NOT NULL, emb float4[] NOT NULL"
+                    ") SERVER tdb OPTIONS (store 'e4_vec_big_idx', engine 'vector', indexes 'category', vector_col 'emb', vector_dim '16', metric 'cosine')"
+                )
+                c.query(
+                    "CREATE FOREIGN TABLE vec_big_col ("
+                    "id bigint NOT NULL, category bigint NOT NULL, emb float4[] NOT NULL"
+                    ") SERVER tdb OPTIONS (store 'e4_vec_big_col', engine 'vector', columns 'category', vector_col 'emb', vector_dim '16', metric 'cosine')"
+                )
+                copy_text(c, "COPY vec_big_idx FROM STDIN", _vec_copy_bytes)
+                copy_text(c, "COPY vec_big_col FROM STDIN", _vec_copy_bytes)
+
+                for _tbl in ("vec_big_idx", "vec_big_col"):
+                    _t0 = time.perf_counter()
+                    _urows = c.query(f"SELECT id, treedb_vector_distance(emb, {_qarr}, 'cosine') AS d FROM {_tbl} ORDER BY d LIMIT 10")[2]
+                    _tu = (time.perf_counter() - _t0) * 1000.0
+                    assert len(_urows) == 10, (_tbl, len(_urows))
+                    _urec = sum(1 for r in _urows if r[0] in _exact_unf) / 10.0
+                    assert _urec >= 0.95, f"{_tbl} unfiltered recall@10={_urec:.2f} < 0.95"
+
+                    _t0 = time.perf_counter()
+                    _frows = c.query(f"SELECT id, category, treedb_vector_distance(emb, {_qarr}, 'cosine') AS d FROM {_tbl} WHERE category = 0 ORDER BY d LIMIT 10")[2]
+                    _tf = (time.perf_counter() - _t0) * 1000.0
+                    assert len(_frows) == 10, (_tbl, len(_frows))
+                    assert all(r[1] == b"0" for r in _frows), (_tbl, _frows)
+                    _frec = sum(1 for r in _frows if r[0] in _exact_flt) / 10.0
+                    assert _frec >= 0.95, f"{_tbl} filtered recall@10={_frec:.2f} < 0.95"
+                    print(f"  PASS: {_tbl} ({_vec_n} rows > 4096) unfiltered recall={_urec:.2f} ({_tu:.1f}ms), filtered recall={_frec:.2f} ({_tf:.1f}ms)")
+
+                print("  PASS: all review-fix regressions (B1-B10 + Codex P1/P2 + PR #6204 follow-ups + #6176 scale vector + hardening)")
 
                 # --- 8. Owner restart durability + schema drift + sanity timing ---
                 print("[8/8] Checking restart durability, schema drift fail-closed, and EngineRow vs KV timing...")
@@ -991,6 +1058,11 @@ def run_suite(args):
                 assert c.scalar("SELECT count(*) FROM col_t") == b"5"
                 assert c.scalar("SELECT count(*) FROM hyb_t") == b"3"
                 assert c.scalar("SELECT count(*) FROM vec_cos") == b"5"
+                for _tbl in ("vec_big_idx", "vec_big_col"):
+                    _urows2 = c.query(f"SELECT id, treedb_vector_distance(emb, {_qarr}, 'cosine') AS d FROM {_tbl} ORDER BY d LIMIT 10")[2]
+                    assert len(_urows2) == 10 and sum(1 for r in _urows2 if r[0] in _exact_unf) / 10.0 >= 0.95
+                    _frows2 = c.query(f"SELECT id, category, treedb_vector_distance(emb, {_qarr}, 'cosine') AS d FROM {_tbl} WHERE category = 0 ORDER BY d LIMIT 10")[2]
+                    assert len(_frows2) == 10 and all(r[1] == b"0" for r in _frows2) and sum(1 for r in _frows2 if r[0] in _exact_flt) / 10.0 >= 0.95
 
                 c.query("""
                     CREATE FOREIGN TABLE drift_eng (
@@ -1043,7 +1115,13 @@ def run_suite(args):
 
                 print("  PASS: restart durability + schema drift fail-closed")
                 print(f"  TIMING (4000 x 4 KiB): KV COPY={t_kv_copy:.3f}s ({4000/t_kv_copy:.0f} rows/s), Row COPY={t_row_copy:.3f}s ({4000/t_row_copy:.0f} rows/s)")
+                t0 = time.perf_counter()
+                c.query("UPDATE bench_row SET bucket = bucket + 100 WHERE id < 500")
+                t_row_upd500 = (time.perf_counter() - t0) * 1000.0
+                assert c.scalar("SELECT count(*) FROM bench_row WHERE id < 500 AND bucket >= 100") == b"500"
+
                 print(f"  TIMING (200 point reads): KV={t_kv_pt:.3f} ms/op, Row={t_row_pt:.3f} ms/op")
+                print(f"  TIMING (500-row 4 KiB Row UPDATE): {t_row_upd500:.1f} ms")
 
         print("ALL 8 E4 POSTGRES 17 MULTI-ENGINE E2E SUITES PASSED!")
     except BaseException as exc:
