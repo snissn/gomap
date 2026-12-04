@@ -349,6 +349,20 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 	maxScan int64,
 	stats *ExecutionStats,
 ) ([]Row, error) {
+	if phPlan, ok := cp.compilePairHashCountDistinct(); ok {
+		rows, used, err := cp.execColumnarPairHashCountDistinct(ctx, phPlan, workers, maxMem, maxScan, stats)
+		if err != nil {
+			if errors.Is(err, collections.ErrColumnQueryPlanUnsupported) {
+				stats.Route = RouteParallelProjectedScan
+				return cp.execParallelProjectedScan(ctx, stats)
+			}
+			return nil, err
+		}
+		if used {
+			return rows, nil
+		}
+	}
+
 	var (
 		scanCount atomic.Int64
 		totalMem  atomic.Int64
@@ -390,6 +404,7 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 
 	zonePreds := cp.extractColumnarZonePredicates()
 	fastFilter, hasFastFilter := compileColumnarFastFilter(cp.filterExpr)
+	fastKeySlot, fastAggs, hasFastSingleKey := cp.compileFastSingleKeyGroupBy()
 	emptyMeta := RowMeta{}
 	_, err := cp.col.ScanProjectedColumnsParallel(ctx, cp.columnarFields, collections.ColumnarBatchScanOptions{
 		Workers:        workers,
@@ -398,6 +413,31 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 		tbl, scratch, err := getWorkerState(workerID)
 		if err != nil {
 			return err
+		}
+		if cp.filterExpr == nil && maxScan <= 0 && hasFastSingleKey {
+			visCount := int64(batch.Rows)
+			if batch.Visible != nil {
+				visCount = 0
+				for _, v := range batch.Visible {
+					if v {
+						visCount++
+					}
+				}
+			}
+			if handled, err := accumulateDictKeyPart(batch, fastKeySlot, fastAggs, nil, tbl, scratch); handled {
+				if err != nil {
+					return err
+				}
+				scanCount.Add(visCount)
+				return nil
+			}
+			if handled, err := accumulateInt64KeyPart(batch, fastKeySlot, fastAggs, nil, tbl, scratch); handled {
+				if err != nil {
+					return err
+				}
+				scanCount.Add(visCount)
+				return nil
+			}
 		}
 		if hasFastFilter && maxScan <= 0 {
 			var selRows []int
@@ -423,6 +463,14 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 						tbl.aggs[idx*len(tbl.aggSpecs)].count += int64(len(matched))
 					}
 					return nil
+				}
+				if hasFastSingleKey {
+					if handled, err := accumulateDictKeyPart(batch, fastKeySlot, fastAggs, matched, tbl, scratch); handled {
+						return err
+					}
+					if handled, err := accumulateInt64KeyPart(batch, fastKeySlot, fastAggs, matched, tbl, scratch); handled {
+						return err
+					}
 				}
 				for _, r := range matched {
 					fillTupleFromColumnBatch(scratch.Tuple, batch.Columns, r)
