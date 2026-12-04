@@ -810,7 +810,7 @@ func (ce *CompiledExpr) evalBinary(tuple []Value, meta RowMeta, arena *ByteArena
 			return BoolValue(matched), nil
 		}
 		if ce.matchArrayElem && (ce.binOp == OpLt || ce.binOp == OpLte || ce.binOp == OpGt || ce.binOp == OpGte) {
-			if lv.IsNullOrMissing() && rv.Kind == KindNull {
+			if lv.Kind == KindNull && rv.Kind == KindNull {
 				return BoolValue(ce.binOp == OpLte || ce.binOp == OpGte), nil
 			}
 			if lv.IsNullOrMissing() || rv.IsNullOrMissing() || bsonTypeRankWith(lv.Kind, semantics) != bsonTypeRankWith(rv.Kind, semantics) {

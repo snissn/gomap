@@ -1364,6 +1364,9 @@ func parseSortStageToOrderBy(doc wire.Document, compiled *compiledMongoAggregate
 		if strings.Contains(field, ".") {
 			return nil, fmt.Errorf("Mongo gateway aggregate does not support dotted $sort key %q", field)
 		}
+		if !compiled.hasGroup && (field == "_score" || field == "_doc") {
+			return nil, fmt.Errorf("Mongo gateway aggregate does not support $sort on reserved metadata field %q", field)
+		}
 		if compiled.hasGroup && !compiled.postGroupComputedID && compiled.groupIDKind == groupIDSingle && field == "_id" {
 			field = "__treedb_group_id"
 		}

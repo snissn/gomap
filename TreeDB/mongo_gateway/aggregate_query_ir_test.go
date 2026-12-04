@@ -3205,8 +3205,8 @@ func TestMongoGatewayAggregateReviewFixesRound19(t *testing.T) {
 		if err := cur.All(ctx, &rows); err != nil {
 			t.Fatalf("All: %v", err)
 		}
-		if len(rows) != 3 || rows[0]["_id"] != "a1" || rows[1]["_id"] != "m1" || rows[2]["_id"] != "n1" {
-			t.Fatalf("got %+v, want [a1, m1, n1]", rows)
+		if len(rows) != 2 || rows[0]["_id"] != "a1" || rows[1]["_id"] != "n1" {
+			t.Fatalf("got %+v, want [a1, n1]", rows)
 		}
 	})
 }
@@ -3736,5 +3736,30 @@ func TestMongoGatewayAggregateReviewFixesRound27(t *testing.T) {
 	}
 	if len(rows) != len(docs) {
 		t.Fatalf("got %d rows, want %d (both 91-byte and 123-byte BSON docs)", len(rows), len(docs))
+	}
+}
+
+func TestMongoGatewayAggregateReviewFixesRound28(t *testing.T) {
+	_, client, cleanup := startOfficialDriverServerWithOptions(t, collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	// Pre-group $sort on reserved internal metadata names (_score, _doc) is explicitly rejected.
+	coll := client.Database("r28agg").Collection("sortmeta")
+	if _, err := coll.InsertMany(ctx, []any{
+		bson.D{{Key: "_id", Value: "1"}, {Key: "_score", Value: int32(2)}},
+		bson.D{{Key: "_id", Value: "2"}, {Key: "_score", Value: int32(1)}},
+	}); err != nil {
+		t.Fatalf("InsertMany: %v", err)
+	}
+	for _, field := range []string{"_score", "_doc"} {
+		if _, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$set", Value: bson.D{{Key: "z", Value: int32(1)}}}},
+			{{Key: "$sort", Value: bson.D{{Key: field, Value: int32(1)}}}},
+		}); err == nil {
+			t.Fatalf("expected error for $sort on reserved field %q, got nil", field)
+		}
 	}
 }
