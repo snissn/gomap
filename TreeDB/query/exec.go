@@ -90,7 +90,7 @@ func (cp *CompiledPlan) Execute(ctx context.Context) (*QueryResult, error) {
 func (cp *CompiledPlan) execColumnSidecar(ctx context.Context, stats *ExecutionStats) ([]Row, error) {
 	res, err := cp.col.RunColumnAnalyticalQuery(ctx, *cp.columnReq)
 	if err != nil {
-		if errors.Is(err, collections.ErrColumnQueryPlanUnsupported) {
+		if errors.Is(err, collections.ErrColumnQueryPlanUnsupported) || errors.Is(err, collections.ErrColumnInt64SumOverflow) {
 			stats.Route = RouteParallelProjectedScan
 			return cp.execParallelProjectedScan(ctx, stats)
 		}

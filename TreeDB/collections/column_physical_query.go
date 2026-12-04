@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -36,6 +37,7 @@ const (
 	ColumnPhysicalQueryGroupHourCount        ColumnPhysicalQueryKind = "group_hour_count"
 	ColumnPhysicalQueryGroupMinInt64         ColumnPhysicalQueryKind = "group_min_int64"
 	ColumnPhysicalQueryGroupMaxInt64         ColumnPhysicalQueryKind = "group_max_int64"
+	ColumnPhysicalQueryGroupSumInt64         ColumnPhysicalQueryKind = "group_sum_int64"
 	ColumnPhysicalQueryGroupInt64Span        ColumnPhysicalQueryKind = "group_int64_span"
 	ColumnPhysicalQuerySumSecondOfDaySquare  ColumnPhysicalQueryKind = "sum_second_of_day_square"
 )
@@ -295,6 +297,17 @@ type ColumnPhysicalQueryRunner struct {
 
 var errColumnPhysicalScanCancelled = errors.New("collections: physical column scan cancelled")
 
+// ErrColumnInt64SumOverflow is returned when a ColumnPhysicalQueryGroupSumInt64
+// accumulation overflows signed int64 range.
+var ErrColumnInt64SumOverflow = errors.New("collections: int64 sum overflow")
+
+func addCheckedInt64(cur, val int64) (int64, bool) {
+	if (val > 0 && cur > math.MaxInt64-val) || (val < 0 && cur < math.MinInt64-val) {
+		return 0, false
+	}
+	return cur + val, true
+}
+
 func validateColumnPhysicalQueryRequest(req ColumnPhysicalQueryRequest) error {
 	if err := validateColumnPhysicalGroupCountAndDistinctRequest(req); err != nil {
 		return err
@@ -348,7 +361,7 @@ func validateColumnPhysicalTopKRequest(req ColumnPhysicalQueryRequest) error {
 		return nil
 	}
 	switch req.Kind {
-	case ColumnPhysicalQueryGroupMinInt64, ColumnPhysicalQueryGroupMaxInt64, ColumnPhysicalQueryGroupInt64Span:
+	case ColumnPhysicalQueryGroupMinInt64, ColumnPhysicalQueryGroupMaxInt64, ColumnPhysicalQueryGroupSumInt64, ColumnPhysicalQueryGroupInt64Span:
 	default:
 		return fmt.Errorf("%w: physical column query top-K requires an int64 aggregate kind", ErrColumnQueryPlanUnsupported)
 	}
@@ -691,7 +704,10 @@ func (r *ColumnPhysicalQueryRunner) Run() (ColumnPhysicalQueryResult, error) {
 		return result, nil
 	}
 	if r.dictInt64 != nil {
-		result := r.dictInt64.run(r.view, r.req)
+		result, err := r.dictInt64.run(r.view, r.req)
+		if err != nil {
+			return ColumnPhysicalQueryResult{}, err
+		}
 		finalizeColumnPhysicalQueryResultGroups(r.req, &result)
 		annotateColumnPhysicalQueryResult(&result, ColumnPhysicalQueryStorageSourceCompatibilityDictionaryCodeInt64Asset, ColumnPhysicalQueryFallbackNone)
 		return result, nil
@@ -1069,7 +1085,7 @@ func columnManifestScanSidecarsForPhysicalQuery(req ColumnPhysicalQueryRequest) 
 			return columnManifestScanSidecarFilter{Int64Values: true, Int64Column: req.ValueColumn}
 		case ColumnPhysicalQueryGroupHourCount:
 			return columnManifestScanSidecarFilter{DictionaryCodes: true, DictionaryColumn: req.GroupColumn, Int64Values: true, Int64Column: req.ValueColumn}
-		case ColumnPhysicalQueryGroupMinInt64, ColumnPhysicalQueryGroupMaxInt64, ColumnPhysicalQueryGroupInt64Span:
+		case ColumnPhysicalQueryGroupMinInt64, ColumnPhysicalQueryGroupMaxInt64, ColumnPhysicalQueryGroupSumInt64, ColumnPhysicalQueryGroupInt64Span:
 			return columnManifestScanSidecarFilter{DictionaryCodes: true, DictionaryColumn: req.GroupColumn, Int64Values: true, Int64Column: req.ValueColumn}
 		default:
 			return columnManifestScanNoSidecars()
@@ -1104,7 +1120,7 @@ func columnManifestScanSidecarsForPhysicalQuery(req ColumnPhysicalQueryRequest) 
 		addDictionaryColumn(req.GroupColumn)
 		filter.Int64Values = true
 		filter.Int64Column = req.ValueColumn
-	case ColumnPhysicalQueryGroupMinInt64, ColumnPhysicalQueryGroupMaxInt64, ColumnPhysicalQueryGroupInt64Span:
+	case ColumnPhysicalQueryGroupMinInt64, ColumnPhysicalQueryGroupMaxInt64, ColumnPhysicalQueryGroupSumInt64, ColumnPhysicalQueryGroupInt64Span:
 		addDictionaryColumn(req.GroupColumn)
 		filter.Int64Values = true
 		filter.Int64Column = req.ValueColumn
@@ -1294,7 +1310,10 @@ func (c *Collection) runColumnPhysicalQueryDictionaryInt64InSnapshotView(view co
 		}
 		return ColumnPhysicalQueryResult{}, false, nil
 	}
-	result := runner.run(view, req)
+	result, err := runner.run(view, req)
+	if err != nil {
+		return ColumnPhysicalQueryResult{}, true, err
+	}
 	result.Diagnostics.SegmentFileCacheHits = readCache.hits
 	result.Diagnostics.SegmentFileCacheMisses = readCache.misses
 	finalizeColumnPhysicalQueryResultGroups(req, &result)
@@ -1755,7 +1774,7 @@ func newColumnPhysicalQueryExecutor(cfg ColumnStoreConfig, req ColumnPhysicalQue
 		exec.distinct = make(map[string]map[string]struct{})
 	case ColumnPhysicalQueryHourCount:
 		exec.valueIdx, exec.valueColumnIdx, err = addProjection(req.ValueColumn, ColumnStoreValueInt64, "value")
-	case ColumnPhysicalQueryGroupMinInt64, ColumnPhysicalQueryGroupMaxInt64:
+	case ColumnPhysicalQueryGroupMinInt64, ColumnPhysicalQueryGroupMaxInt64, ColumnPhysicalQueryGroupSumInt64:
 		exec.groupIdx, exec.groupColumnIdx, err = addProjection(req.GroupColumn, ColumnStoreValueString, "group")
 		if err == nil {
 			exec.valueIdx, exec.valueColumnIdx, err = addProjection(req.ValueColumn, ColumnStoreValueInt64, "value")
@@ -1847,7 +1866,7 @@ func (e *columnPhysicalQueryExecutor) supportsDirectAssetReduce() bool {
 		return e.groupColumnIdx >= 0 && e.distinctColumnIdx >= 0
 	case ColumnPhysicalQueryHourCount:
 		return e.valueColumnIdx >= 0
-	case ColumnPhysicalQueryGroupMinInt64, ColumnPhysicalQueryGroupMaxInt64, ColumnPhysicalQueryGroupInt64Span:
+	case ColumnPhysicalQueryGroupMinInt64, ColumnPhysicalQueryGroupMaxInt64, ColumnPhysicalQueryGroupSumInt64, ColumnPhysicalQueryGroupInt64Span:
 		return e.groupColumnIdx >= 0 && e.valueColumnIdx >= 0
 	case ColumnPhysicalQuerySumSecondOfDaySquare:
 		return e.valueColumnIdx >= 0
@@ -1934,6 +1953,20 @@ func (e *columnPhysicalQueryExecutor) visitValues(values []columnDeclaredValue) 
 		}
 		if cur, ok := e.int64Values[key]; !ok || value > cur {
 			e.int64Values[key] = value
+		}
+	case ColumnPhysicalQueryGroupSumInt64:
+		key, value, err := e.stringInt64Values(values)
+		if err != nil {
+			return err
+		}
+		if cur, ok := e.int64Values[key]; !ok {
+			e.int64Values[key] = value
+		} else {
+			next, ok := addCheckedInt64(cur, value)
+			if !ok {
+				return ErrColumnInt64SumOverflow
+			}
+			e.int64Values[key] = next
 		}
 	case ColumnPhysicalQueryGroupInt64Span:
 		key, value, err := e.stringInt64Values(values)
@@ -2022,6 +2055,10 @@ func reduceColumnPhysicalAssetDirect(raw []byte, ref ColumnAssetRef, expectedCol
 			}
 		case ColumnPhysicalQueryGroupMaxInt64:
 			if err := exec.visitDirectGroupMaxInt64(group, groupOK, value, valueOK); err != nil {
+				return columnPhysicalAssetScanSummary{}, err
+			}
+		case ColumnPhysicalQueryGroupSumInt64:
+			if err := exec.visitDirectGroupSumInt64(group, groupOK, value, valueOK); err != nil {
 				return columnPhysicalAssetScanSummary{}, err
 			}
 		case ColumnPhysicalQueryGroupInt64Span:
@@ -2244,6 +2281,27 @@ func (e *columnPhysicalQueryExecutor) visitDirectGroupMaxInt64(group []byte, gro
 	return nil
 }
 
+func (e *columnPhysicalQueryExecutor) visitDirectGroupSumInt64(group []byte, groupOK bool, value int64, valueOK bool) error {
+	if !groupOK {
+		return fmt.Errorf("%w: physical column query missing string group value", ErrColumnQueryPlanUnsupported)
+	}
+	if !valueOK {
+		return fmt.Errorf("%w: physical column query missing int64 value", ErrColumnQueryPlanUnsupported)
+	}
+	key := e.interner.internBytes(group)
+	if cur, ok := e.int64Values[key]; !ok {
+		e.int64Values[key] = value
+	} else {
+		next, ok := addCheckedInt64(cur, value)
+		if !ok {
+			return ErrColumnInt64SumOverflow
+		}
+		e.int64Values[key] = next
+	}
+	e.reduceRows++
+	return nil
+}
+
 func (e *columnPhysicalQueryExecutor) visitDirectGroupInt64Span(group []byte, groupOK bool, value int64, valueOK bool) error {
 	if !groupOK {
 		return fmt.Errorf("%w: physical column query missing string group value", ErrColumnQueryPlanUnsupported)
@@ -2342,7 +2400,7 @@ func (e *columnPhysicalQueryExecutor) groups() []ColumnPhysicalQueryGroup {
 			}
 			e.resultGroups = append(e.resultGroups, ColumnPhysicalQueryGroup{Key: columnPhysicalQueryHourKey(hour), Count: count})
 		}
-	case ColumnPhysicalQueryGroupMinInt64, ColumnPhysicalQueryGroupMaxInt64:
+	case ColumnPhysicalQueryGroupMinInt64, ColumnPhysicalQueryGroupMaxInt64, ColumnPhysicalQueryGroupSumInt64:
 		for key, value := range e.int64Values {
 			e.resultGroups = append(e.resultGroups, ColumnPhysicalQueryGroup{Key: key, Int64: value})
 		}
@@ -2631,6 +2689,18 @@ func (e *columnPhysicalQueryExecutor) mergeFrom(other *columnPhysicalQueryExecut
 		for key, value := range other.int64Values {
 			if cur, ok := e.int64Values[key]; !ok || value > cur {
 				e.int64Values[key] = value
+			}
+		}
+	case ColumnPhysicalQueryGroupSumInt64:
+		for key, value := range other.int64Values {
+			if cur, ok := e.int64Values[key]; !ok {
+				e.int64Values[key] = value
+			} else {
+				next, ok := addCheckedInt64(cur, value)
+				if !ok {
+					return ErrColumnInt64SumOverflow
+				}
+				e.int64Values[key] = next
 			}
 		}
 	case ColumnPhysicalQueryGroupInt64Span:

@@ -127,6 +127,9 @@ func (r *QueryReadyColumnPhysicalQueryRunner) Run() (ColumnPhysicalQueryResult, 
 		return ColumnPhysicalQueryResult{}, errors.New("collections: query-ready physical query runner is closed")
 	}
 	result, err := r.operator.Run()
+	if errors.Is(err, typedcolumn.ErrQueryReadyInt64SumOverflow) {
+		err = fmt.Errorf("%w: %w", ErrColumnInt64SumOverflow, err)
+	}
 	if cap(r.groups) < len(result.Groups) {
 		r.groups = make([]ColumnPhysicalQueryGroup, len(result.Groups))
 	} else {
@@ -219,7 +222,7 @@ func queryReadyColumnOpenFiles(identity ColumnStoreCacheIdentity, files QueryRea
 func queryReadyColumnOperatorRequest(request ColumnPhysicalQueryRequest) (typedcolumn.QueryReadyOperatorRequest, error) {
 	kind := typedcolumn.QueryReadyOperatorKind(request.Kind)
 	switch request.Kind {
-	case ColumnPhysicalQueryGroupCount, ColumnPhysicalQueryGroupCountDistinct, ColumnPhysicalQueryGroupCountAndDistinct, ColumnPhysicalQueryHourCount, ColumnPhysicalQueryGroupHourCount, ColumnPhysicalQueryGroupMinInt64, ColumnPhysicalQueryGroupMaxInt64, ColumnPhysicalQueryGroupInt64Span, ColumnPhysicalQuerySumSecondOfDaySquare:
+	case ColumnPhysicalQueryGroupCount, ColumnPhysicalQueryGroupCountDistinct, ColumnPhysicalQueryGroupCountAndDistinct, ColumnPhysicalQueryHourCount, ColumnPhysicalQueryGroupHourCount, ColumnPhysicalQueryGroupMinInt64, ColumnPhysicalQueryGroupMaxInt64, ColumnPhysicalQueryGroupSumInt64, ColumnPhysicalQueryGroupInt64Span, ColumnPhysicalQuerySumSecondOfDaySquare:
 	default:
 		return typedcolumn.QueryReadyOperatorRequest{}, fmt.Errorf("%w: query-ready physical query kind %q", ErrColumnQueryPlanUnsupported, request.Kind)
 	}
