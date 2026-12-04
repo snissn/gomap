@@ -955,6 +955,17 @@ def run_suite(args):
                 )
                 assert c.query("SELECT count(*), min(val), max(val) FROM stream_auto")[2] == [(b"513", b"2", b"2")]
 
+                # 18. Codex P2 #4802235948: float8 SUM/AVG overflow matches PG out-of-range error.
+                c.query("DROP FOREIGN TABLE IF EXISTS f8_ovf")
+                c.query("CREATE FOREIGN TABLE f8_ovf (id bigint NOT NULL, f double precision) SERVER tdb OPTIONS (store 'e4_f8_ovf', engine 'row', pk 'id')")
+                c.query("INSERT INTO f8_ovf VALUES (1, 1e308), (2, 1e308)")
+                sum_err = expecterr(lambda: c.query("SELECT SUM(f) FROM f8_ovf"))
+                assert 'out of range' in sum_err or 'overflow' in sum_err, sum_err
+                avg_err = expecterr(lambda: c.query("SELECT AVG(f) FROM f8_ovf"))
+                assert 'out of range' in avg_err or 'overflow' in avg_err, avg_err
+                c.query("UPDATE f8_ovf SET f = 10.5 WHERE id = 1")
+                c.query("UPDATE f8_ovf SET f = 20.5 WHERE id = 2")
+                assert c.query("SELECT SUM(f), AVG(f) FROM f8_ovf")[2] == [(b'31', b'15.5')]
                 print("  PASS: all review-fix regressions (B1-B10 + Codex P1/P2 + PR #6204 follow-ups + hardening)")
 
                 # --- 8. Owner restart durability + schema drift + sanity timing ---

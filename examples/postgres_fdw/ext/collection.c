@@ -1642,6 +1642,8 @@ void col_add_upper_paths(PlannerInfo *root, UpperRelationKind stage,
       if (!match_col_or_jsonb_field(tle->expr, input_rel->relid, &m, false, &ci,
                                     jpath, sizeof(jpath), &gtype))
         return;
+      if (gtype == FLOAT8OID)
+        return;
       if (gtype == TEXTOID &&
           !collation_is_deterministic(exprCollation((Node *)tle->expr)))
         return;
@@ -1684,11 +1686,7 @@ void col_add_upper_paths(PlannerInfo *root, UpperRelationKind stage,
           aop = COLL_AGG_COUNT;
           break;
         case F_SUM_INT4:
-        case F_SUM_FLOAT8:
           aop = COLL_AGG_SUM;
-          break;
-        case F_AVG_FLOAT8:
-          aop = COLL_AGG_AVG;
           break;
         case F_MIN_INT8:
         case F_MIN_INT4:
