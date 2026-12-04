@@ -11,7 +11,9 @@ import (
 	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
 )
 
-const mongoTypeMaskRawBSONExact uint32 = (1 << uint(bson.TypeInt32)) |
+const mongoTypeMaskRawBSONExact uint32 = (1 << uint(bson.TypeDouble)) |
+	(1 << uint(bson.TypeNull)) |
+	(1 << uint(bson.TypeInt32)) |
 	(1 << uint(bson.TypeInt64)) |
 	(1 << uint(bson.TypeDecimal128)) |
 	(1 << uint(bson.TypeTimestamp)) |
@@ -496,21 +498,26 @@ func rawBSONValueDescentMatchesTypeMask(rv bsoncore.Value, segs []string, mask u
 		return rawBSONSegmentsMatchTypeMask(bsoncore.Document(rv.Data), segs, mask)
 	case bsoncore.TypeArray:
 		arr := bsoncore.Array(rv.Data)
+		anyFound := false
 		if idx, err := strconv.Atoi(segs[0]); err == nil && idx >= 0 {
 			if elem, err := arr.IndexErr(uint(idx)); err == nil {
 				if len(segs) == 1 {
-					return rawBSONValueMatchesTypeMask(elem, mask), true
-				}
-				if m, f := rawBSONValueDescentMatchesTypeMask(elem, segs[1:], mask); f {
-					return m, true
+					anyFound = true
+					if rawBSONValueMatchesTypeMask(elem, mask) {
+						return true, true
+					}
+				} else if m, f := rawBSONValueDescentMatchesTypeMask(elem, segs[1:], mask); f {
+					anyFound = true
+					if m {
+						return true, true
+					}
 				}
 			}
 		}
 		vals, err := arr.Values()
 		if err != nil {
-			return false, false
+			return false, anyFound
 		}
-		anyFound := false
 		for _, elem := range vals {
 			if elem.Type == bsoncore.TypeEmbeddedDocument {
 				m, f := rawBSONSegmentsMatchTypeMask(bsoncore.Document(elem.Data), segs, mask)

@@ -1773,6 +1773,9 @@ func compileMongoFieldPredicateForExpr(field string, fieldExpr *query.Expr, val 
 					}
 					pred = query.Not(inner)
 				case "$type":
+					if depth > 0 {
+						return nil, fmt.Errorf("Mongo gateway $match does not support nested $type inside $elemMatch on %q", field)
+					}
 					if _, err := parseTypeOperand(ov); err != nil {
 						return nil, err
 					}
@@ -1807,6 +1810,9 @@ func compileMongoFieldPredicateForExpr(field string, fieldExpr *query.Expr, val 
 									return nil, ierr
 								}
 								if len(itemElems) == 1 && itemElems[0].Key() == "$elemMatch" {
+									if isDottedRaw {
+										return nil, fmt.Errorf("Mongo gateway $match does not support dotted $all/$elemMatch predicate on %q", field)
+									}
 									emExpr, emErr := compileMongoElemMatchPredicate(fieldExpr, itemElems[0].Value(), depth+1)
 									if emErr != nil {
 										return nil, emErr

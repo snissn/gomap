@@ -198,16 +198,6 @@ func bsonCoreValueToQueryValueOpts(rv bsoncore.Value, arena *ByteArena, mongoMod
 	case bsoncore.TypeDouble:
 		f, _ := rv.DoubleOK()
 		return Float64Value(f), nil
-	case bsoncore.TypeDecimal128:
-		h, l, ok := rv.Decimal128OK()
-		if !ok {
-			return NullValue(), nil
-		}
-		f, err := strconv.ParseFloat(bson.NewDecimal128(h, l).String(), 64)
-		if err != nil {
-			return NullValue(), nil
-		}
-		return Float64Value(f), nil
 	case bsoncore.TypeDateTime:
 		dt, _ := rv.DateTimeOK()
 		if !mongoMode {
@@ -1086,6 +1076,17 @@ func extractStructuredFieldValue(
 		rv, err := bsoncore.Document(rawDoc).LookupErr(parts...)
 		if err != nil {
 			return MissingValue(), nil
+		}
+		if rv.Type == bsoncore.TypeDecimal128 {
+			h, l, ok := rv.Decimal128OK()
+			if !ok {
+				return NullValue(), nil
+			}
+			f, perr := strconv.ParseFloat(bson.NewDecimal128(h, l).String(), 64)
+			if perr != nil {
+				return NullValue(), nil
+			}
+			return Float64Value(f), nil
 		}
 		return bsonCoreValueToQueryValueOpts(rv, &scratch.RowArena, decodeExtJSON)
 	}
