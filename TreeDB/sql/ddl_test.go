@@ -133,7 +133,7 @@ func TestSQLDDLAllFiveEnginesLifecycleAndExplain(t *testing.T) {
 		active BOOL NOT NULL,
 		payload BYTEA,
 		meta JSON,
-		emb VECTOR(4)
+		emb VECTOR
 	) ENGINE = row`); err != nil {
 		t.Fatalf("CREATE TABLE users: %v", err)
 	}
@@ -663,8 +663,14 @@ func TestSQLDDLTypeAliasesDefaultEnginesAndDSN(t *testing.T) {
 		s VARCHAR(64) NOT NULL,
 		raw BLOB,
 		j JSONB,
-		v FLOAT32[4]
+		v VECTOR
 	)`); err != nil {
+		t.Fatalf("CREATE TABLE default_row: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE hybrid_f32_alias (
+		id INTEGER PRIMARY KEY,
+		v FLOAT32[4] NOT NULL
+	) ENGINE = hybrid`); err != nil {
 		t.Fatalf("CREATE TABLE default_row: %v", err)
 	}
 	if _, err := db.Exec(`CREATE TABLE col_tuple (
@@ -828,8 +834,8 @@ func TestSQLDDLRowSchemaTypedUpdateAndNilVectorParam(t *testing.T) {
 		name TEXT NOT NULL,
 		payload BYTEA,
 		meta JSON,
-		emb VECTOR(4),
-		emb_req VECTOR(4) NOT NULL
+		emb VECTOR,
+		emb_req VECTOR NOT NULL
 	) ENGINE = row`); err != nil {
 		t.Fatalf("CREATE TABLE u: %v", err)
 	}
@@ -1123,5 +1129,64 @@ func TestSQLDDLReviewValidationGapsFailClosed(t *testing.T) {
 		if _, err := dbIdx.Exec(tc.sql); err == nil {
 			t.Errorf("%s: expected error for %q", tc.name, tc.sql)
 		}
+	}
+}
+
+func TestSQLDDLRowByteaStringConsistencyAndFixedVectorDimRejection(t *testing.T) {
+	mgr, cleanup := openCommandWALTestManager(t, t.TempDir())
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	// 1. Fixed-dimension VECTOR(N) must be rejected on ENGINE = row and when omitted
+	// from WITH (columns = ...) on ENGINE = hybrid / column.
+	if _, err := db.Exec(`CREATE TABLE bad_row_vec (id BIGINT PRIMARY KEY, emb VECTOR(4)) ENGINE = row`); err == nil {
+		t.Fatalf("expected error for fixed-dimension VECTOR(4) on ENGINE = row")
+	}
+	if _, err := db.Exec(`CREATE TABLE bad_hyb_vec (id BIGINT PRIMARY KEY, tag TEXT, emb VECTOR(4)) ENGINE = hybrid WITH (columns = (tag))`); err == nil {
+		t.Fatalf("expected error for fixed-dimension VECTOR(4) excluded from WITH (columns = ...) on ENGINE = hybrid")
+	}
+	if _, err := db.Exec(`CREATE TABLE bad_col_vec (tag TEXT, emb VECTOR(4)) ENGINE = column WITH (columns = (tag))`); err == nil {
+		t.Fatalf("expected error for fixed-dimension VECTOR(4) excluded from WITH (columns = ...) on ENGINE = column")
+	}
+
+	// 2. BYTEA string literals must decode consistently (base64) across INSERT and UPDATE,
+	// while raw []byte params store verbatim bytes and invalid base64 fails closed.
+	if _, err := db.Exec(`CREATE TABLE bin_tbl (id BIGINT PRIMARY KEY, payload BYTEA NOT NULL) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE bin_tbl: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO bin_tbl (id, payload) VALUES (1, 'AQID')`); err != nil {
+		t.Fatalf("INSERT BYTEA base64 string: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO bin_tbl (id, payload) VALUES (2, ?)`, []byte{0x01, 0x02, 0x03}); err != nil {
+		t.Fatalf("INSERT BYTEA raw []byte: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO bin_tbl (id, payload) VALUES (3, '!!!not-base64!!!')`); err == nil {
+		t.Fatalf("expected error on INSERT BYTEA with invalid base64 string")
+	}
+	// Empty explicit _id must fail closed against declared PRIMARY KEY.
+	if _, err := db.Exec(`INSERT INTO bin_tbl (_id, id, payload) VALUES ('', 4, 'AQID')`); err == nil {
+		t.Fatalf("expected error on empty explicit _id with declared PRIMARY KEY")
+	}
+
+	col, err := mgr.OpenCollection("bin_tbl")
+	if err != nil {
+		t.Fatalf("OpenCollection bin_tbl: %v", err)
+	}
+	r1, found, err := col.GetRow([]byte("1"), nil)
+	if err != nil || !found || !bytes.Equal(r1[1].Bytes, []byte{0x01, 0x02, 0x03}) {
+		t.Fatalf("INSERT 'AQID' got (%x, found=%v, err=%v), want 010203", r1[1].Bytes, found, err)
+	}
+	r2, found, err := col.GetRow([]byte("2"), nil)
+	if err != nil || !found || !bytes.Equal(r2[1].Bytes, []byte{0x01, 0x02, 0x03}) {
+		t.Fatalf("INSERT raw []byte got (%x, found=%v, err=%v), want 010203", r2[1].Bytes, found, err)
+	}
+	// UPDATE with the same 'AQID' string must preserve the exact same bytes 0x010203.
+	if _, err := db.Exec(`UPDATE bin_tbl SET payload = 'AQID' WHERE id = 1`); err != nil {
+		t.Fatalf("UPDATE BYTEA base64 string: %v", err)
+	}
+	r1After, found, err := col.GetRow([]byte("1"), nil)
+	if err != nil || !found || !bytes.Equal(r1After[1].Bytes, r1[1].Bytes) {
+		t.Fatalf("UPDATE 'AQID' changed bytes: before=%x after=%x (err=%v)", r1[1].Bytes, r1After[1].Bytes, err)
 	}
 }

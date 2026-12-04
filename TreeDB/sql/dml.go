@@ -1543,7 +1543,7 @@ func execInsertRowSchema(
 			if err != nil {
 				return 0, err
 			}
-			if len(explicitID) > 0 && !bytes.Equal(explicitID, pkID) {
+			if idColIdx >= 0 && !bytes.Equal(explicitID, pkID) {
 				return 0, fmt.Errorf("treedb/sql: explicit _id %q conflicts with PRIMARY KEY column %q value %q", string(explicitID), schema.Columns[pkSchemaIdx].Name, string(pkID))
 			}
 			ids[ri] = pkID
@@ -1634,10 +1634,16 @@ func evalExprToRowValue(expr Expr, params []ParamValue, col collections.RowColum
 		return collections.RowString(v.AsString()), nil
 	case collections.RowColBytes:
 		switch v.Kind {
-		case query.KindBytes, query.KindString:
+		case query.KindBytes:
 			return collections.RowBytes(append([]byte(nil), v.Bytes...)), nil
+		case query.KindString:
+			decoded, err := base64.StdEncoding.DecodeString(v.AsString())
+			if err != nil {
+				return collections.RowValue{}, fmt.Errorf("treedb/sql: column %q requires bytes or valid base64 string: %w", col.Name, err)
+			}
+			return collections.RowBytes(decoded), nil
 		default:
-			return collections.RowValue{}, fmt.Errorf("treedb/sql: column %q requires bytes", col.Name)
+			return collections.RowValue{}, fmt.Errorf("treedb/sql: column %q requires bytes or valid base64 string", col.Name)
 		}
 	case collections.RowColJSON:
 		switch v.Kind {
