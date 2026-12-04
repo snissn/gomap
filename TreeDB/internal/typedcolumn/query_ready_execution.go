@@ -2631,6 +2631,7 @@ func (r *QueryReadyOperator) shapeBoundedTopKInt64(_ bool) int {
 		}
 		return considered
 	}
+	groups := len(r.int64Values)
 	workerTops := make([][]QueryReadyOperatorGroup, shapeWorkers)
 	workerConsidered := make([]int, shapeWorkers)
 	var wg sync.WaitGroup
@@ -2641,7 +2642,8 @@ func (r *QueryReadyOperator) shapeBoundedTopKInt64(_ bool) int {
 		}
 		wordStart := w * seenWords / shapeWorkers
 		wordEnd := (w + 1) * seenWords / shapeWorkers
-		localTop := make([]QueryReadyOperatorGroup, 0, topK)
+		chunkGroups := max(0, min(groups, wordEnd<<6)-(wordStart<<6))
+		localTop := make([]QueryReadyOperatorGroup, 0, min(topK, chunkGroups))
 		considered := 0
 		vals := r.int64Values
 		seenBits := r.seenBits
@@ -2734,6 +2736,7 @@ func (r *QueryReadyOperator) shapeBoundedTopKSpan() (int, error) {
 		}
 		return considered, nil
 	}
+	groups := len(r.int64Values)
 	workerTops := make([][]QueryReadyOperatorGroup, shapeWorkers)
 	workerConsidered := make([]int, shapeWorkers)
 	workerErrs := make([]error, shapeWorkers)
@@ -2745,7 +2748,8 @@ func (r *QueryReadyOperator) shapeBoundedTopKSpan() (int, error) {
 		}
 		wordStart := w * seenWords / shapeWorkers
 		wordEnd := (w + 1) * seenWords / shapeWorkers
-		localTop := make([]QueryReadyOperatorGroup, 0, topK)
+		chunkGroups := max(0, min(groups, wordEnd<<6)-(wordStart<<6))
+		localTop := make([]QueryReadyOperatorGroup, 0, min(topK, chunkGroups))
 		considered := 0
 		mins := r.int64Values
 		maxs := r.int64Max

@@ -1183,6 +1183,74 @@ func TestQueryReadyEncodedDirectParallelHighCardinalityMatchesSequential(t *test
 	}
 }
 
+func TestQueryReadyEncodedDirectParallelLargeTopKCap(t *testing.T) {
+	if runtime.GOMAXPROCS(0) < 2 {
+		t.Skip("parallel direct test requires at least two runnable workers")
+	}
+	// 20,000 groups >= queryReadyParallelGroupMergeThreshold (16384) with TopK = 1<<30
+	// verifies worker-local TopK slices are capped by chunk group count rather than TopK.
+	reader := queryReadyJSONBenchBenchmarkReaderPartsWithCardinality(t, 20_000, 0, 5_000, 20_000)
+	const hugeTopK = 1 << 30
+	cases := []struct {
+		name string
+		req  QueryReadyOperatorRequest
+	}{
+		{
+			name: "min_int64",
+			req: QueryReadyOperatorRequest{
+				Kind:              QueryReadyOperatorGroupMinInt64,
+				GroupColumn:       "did",
+				ValueColumn:       "time_us",
+				TopK:              hugeTopK,
+				Order:             QueryReadyOrderInt64Asc,
+				SkipEmptyGroupKey: true,
+				Predicates:        queryReadyPostPredicates(),
+			},
+		},
+		{
+			name: "int64_span",
+			req: QueryReadyOperatorRequest{
+				Kind:              QueryReadyOperatorGroupInt64Span,
+				GroupColumn:       "did",
+				ValueColumn:       "time_us",
+				TopK:              hugeTopK,
+				Order:             QueryReadyOrderInt64Desc,
+				SkipEmptyGroupKey: true,
+				Predicates:        queryReadyPostPredicates(),
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			op, err := PrepareQueryReadyOperator(reader, tc.req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			parRes, err := op.Run()
+			if err != nil {
+				t.Fatal(err)
+			}
+			prev := runtime.GOMAXPROCS(1)
+			seqOp, err := PrepareQueryReadyOperator(reader, tc.req)
+			if err != nil {
+				runtime.GOMAXPROCS(prev)
+				t.Fatal(err)
+			}
+			seqRes, err := seqOp.Run()
+			runtime.GOMAXPROCS(prev)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(parRes.Groups, seqRes.Groups) {
+				t.Fatalf("parallel vs sequential mismatch: par len=%d seq len=%d", len(parRes.Groups), len(seqRes.Groups))
+			}
+			if parRes.Stats.GroupsConsidered != seqRes.Stats.GroupsConsidered {
+				t.Fatalf("considered mismatch: par=%d seq=%d", parRes.Stats.GroupsConsidered, seqRes.Stats.GroupsConsidered)
+			}
+		})
+	}
+}
+
 func BenchmarkQueryReadyEncodedJSONBenchOperators(b *testing.B) {
 	reader := queryReadyJSONBenchBenchmarkReader(b, 100_000, 20_000)
 	requests := map[string]QueryReadyOperatorRequest{
