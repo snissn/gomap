@@ -545,9 +545,21 @@ func (s *Server) dispatchTransactionalCommand(ctx context.Context, name string, 
 
 	switch name {
 	case "find":
-		return s.txnFindResponse(entry.tx, command)
+		return s.txnFindResponse(entry.tx, command, cursorOwner)
 	case "insert":
-		return s.txnInsertResponse(entry.tx, command, sequences)
+		resp, aborted, err := s.txnInsertResponse(entry.tx, command, sequences)
+		if aborted {
+			entry.tx.Abort()
+			entry.closed = true
+			mgr := s.txnManagerForServer()
+			mgr.mu.Lock()
+			if mgr.active[hdr.key] == entry {
+				delete(mgr.active, hdr.key)
+			}
+			mgr.recordCompletedLocked(hdr.key, mongoTxnOutcomeAborted, nil, time.Now().UnixNano())
+			mgr.mu.Unlock()
+		}
+		return resp, err
 	case "update":
 		return s.txnUpdateResponse(entry.tx, command, sequences)
 	case "delete":
@@ -629,7 +641,7 @@ func (s *Server) txnScanCollectionDocs(tx *collections.Transaction, colName stri
 	return out, format, col, nil
 }
 
-func (s *Server) txnFindResponse(tx *collections.Transaction, command wire.Document) (wire.Document, error) {
+func (s *Server) txnFindResponse(tx *collections.Transaction, command wire.Document, cursorOwner int64) (wire.Document, error) {
 	collection, err := commandString(command, "find")
 	if err != nil {
 		return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
@@ -687,19 +699,16 @@ func (s *Server) txnFindResponse(tx *collections.Transaction, command wire.Docum
 		matched = matched[:plan.limit]
 	}
 
-	if plan.projection.mode != projectionNone {
-		projected := make([]wire.Document, 0, len(matched))
-		for _, doc := range matched {
-			p, err := projectDocumentWithProjection(doc, plan.projection)
-			if err != nil {
-				return commandError(commandCodeBadValue, "BadValue", err.Error())
-			}
-			projected = append(projected, p)
-		}
-		matched = projected
+	batchSize, batchSizeSet, err := optionalInt32FieldWithPresence(command, "batchSize")
+	if err != nil {
+		return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
 	}
-
-	return marshalCursorDocumentsResponseWithID(db+"."+collection, 0, "firstBatch", matched)
+	ns := db + "." + collection
+	cursorID, firstBatch, err := s.openCursor(ns, matched, plan.projection, int(batchSize), batchSizeSet, defaultCursorBatchSize, cursorOwner)
+	if err != nil {
+		return commandError(commandCodeBadValue, "BadValue", err.Error())
+	}
+	return marshalCursorResponseWithID(ns, cursorID, "firstBatch", firstBatch)
 }
 
 func (s *Server) txnOpenOrCreateCollection(colName string) (*collections.Collection, error) {
@@ -717,35 +726,41 @@ func (s *Server) txnOpenOrCreateCollection(colName string) (*collections.Collect
 	return col, err
 }
 
-func (s *Server) txnInsertResponse(tx *collections.Transaction, command wire.Document, sequences []wire.DocumentSequence) (wire.Document, error) {
+func (s *Server) txnInsertResponse(tx *collections.Transaction, command wire.Document, sequences []wire.DocumentSequence) (wire.Document, bool, error) {
 	collection, err := commandString(command, "insert")
 	if err != nil {
-		return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
+		doc, err := commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
+		return doc, false, err
 	}
 	db, err := commandString(command, "$db")
 	if err != nil {
-		return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
+		doc, err := commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
+		return doc, false, err
 	}
 	colName, err := gatewayCollectionName(db, collection)
 	if err != nil {
-		return commandError(commandCodeBadValue, "BadValue", err.Error())
+		doc, err := commandError(commandCodeBadValue, "BadValue", err.Error())
+		return doc, false, err
 	}
 	docs, err := commandDocuments(command, sequences, "documents")
 	if err != nil {
-		return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
+		doc, err := commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
+		return doc, false, err
 	}
 	ordered := true
 	if ov := bson.Raw(command).Lookup("ordered"); !ov.IsZero() {
 		v, ok := ov.BooleanOK()
 		if !ok {
-			return commandError(commandCodeFailedToParse, "FailedToParse", `Mongo command field "ordered" must be a boolean`)
+			doc, err := commandError(commandCodeFailedToParse, "FailedToParse", `Mongo command field "ordered" must be a boolean`)
+			return doc, false, err
 		}
 		ordered = v
 	}
 
 	col, err := s.txnOpenOrCreateCollection(colName)
 	if err != nil {
-		return commandError(mongoTxnCodeInternalError, "InternalError", err.Error())
+		doc, err := commandError(mongoTxnCodeInternalError, "InternalError", err.Error())
+		return doc, false, err
 	}
 	format := txnCollectionDocFormat(col)
 
@@ -754,7 +769,8 @@ func (s *Server) txnInsertResponse(tx *collections.Transaction, command wire.Doc
 	for i, doc := range docs {
 		id, payload, err := prepareInsertDocument(doc, format)
 		if err != nil {
-			return commandError(commandCodeBadValue, "BadValue", err.Error())
+			doc, err := commandError(commandCodeBadValue, "BadValue", err.Error())
+			return doc, false, err
 		}
 		if _, err := tx.Insert(colName, id, payload); err != nil {
 			if errors.Is(err, collections.ErrDocumentExists) || errors.Is(err, collections.ErrUniqueIndexConflict) {
@@ -768,7 +784,8 @@ func (s *Server) txnInsertResponse(tx *collections.Transaction, command wire.Doc
 				}
 				continue
 			}
-			return commandError(mongoTxnCodeInternalError, "InternalError", err.Error())
+			doc, err := commandError(mongoTxnCodeInternalError, "InternalError", err.Error())
+			return doc, false, err
 		}
 		inserted++
 	}
@@ -780,7 +797,8 @@ func (s *Server) txnInsertResponse(tx *collections.Transaction, command wire.Doc
 	if len(writeErrors) > 0 {
 		resp = append(resp, bson.E{Key: "writeErrors", Value: writeErrors})
 	}
-	return marshalDocument(resp)
+	doc, err := marshalDocument(resp)
+	return doc, len(writeErrors) > 0, err
 }
 
 func (s *Server) txnUpdateResponse(tx *collections.Transaction, command wire.Document, sequences []wire.DocumentSequence) (wire.Document, error) {
@@ -881,6 +899,12 @@ func (s *Server) txnUpdateResponse(tx *collections.Transaction, command wire.Doc
 			ok, err := documentMatchesPlan(row.doc, item.plan)
 			if err != nil {
 				return commandError(commandCodeBadValue, "BadValue", err.Error())
+			}
+			if ok && len(item.elemMatchPreds) > 0 {
+				ok, err = documentMatchesPositionalElemMatch(row.doc, item.elemMatchPreds)
+				if err != nil {
+					return commandError(commandCodeBadValue, "BadValue", err.Error())
+				}
 			}
 			if !ok {
 				continue

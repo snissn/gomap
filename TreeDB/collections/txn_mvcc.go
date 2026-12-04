@@ -661,6 +661,12 @@ func (tx *Transaction) ensureCollectionLocked(name string) (*txnCollectionState,
 	} else {
 		meta = col.Meta()
 	}
+	if columnStoreCanReconstructDocument(meta) || nativeColumnNeedsReconstruct(&meta) {
+		if view != nil {
+			_ = view.Close()
+		}
+		return nil, fmt.Errorf("%w: collection %q uses retained columnar storage not yet supported in multi-document transactions", ErrTxnUnsupportedSchema, name)
+	}
 	st := &txnCollectionState{
 		name: name,
 		col:  col,
