@@ -697,6 +697,126 @@ func TestPositionalArrayMutationsErrors(t *testing.T) {
 	}
 }
 
+func TestPositionalArrayMutationsPreserveMixedOpOrder(t *testing.T) {
+	formats := []DocumentFormat{
+		DocumentFormatBSON,
+		DocumentFormatJSON,
+		DocumentFormatTemplateV1,
+	}
+
+	rawArray10 := func(format DocumentFormat) FieldValue {
+		if format == DocumentFormatBSON {
+			tVal, data, err := bson.MarshalValue(bson.A{int64(10)})
+			if err != nil {
+				t.Fatalf("bson.MarshalValue: %v", err)
+			}
+			return FieldRawBSON(byte(tVal), data)
+		}
+		return FieldRawJSON([]byte("[10]"))
+	}
+
+	rawArray100 := func(format DocumentFormat) FieldValue {
+		if format == DocumentFormatBSON {
+			tVal, data, err := bson.MarshalValue(bson.A{int64(100)})
+			if err != nil {
+				t.Fatalf("bson.MarshalValue: %v", err)
+			}
+			return FieldRawBSON(byte(tVal), data)
+		}
+		return FieldRawJSON([]byte("[100]"))
+	}
+
+	for _, format := range formats {
+		t.Run(string(format), func(t *testing.T) {
+			mgr, closeDB := openTestCollectionManagerForTier1(t, false)
+			defer closeDB()
+
+			col := createAndOpenPositionalCollection(t, mgr, &CollectionMeta{
+				Name:    "order_pos_" + string(format),
+				Options: CollectionOptions{DocumentFormat: format},
+			})
+
+			for _, doc := range []struct {
+				id   string
+				body string
+			}{
+				{"m1", `{"_id":"m1","a":[1]}`},
+				{"m2", `{"_id":"m2","a":[1]}`},
+				{"m3", `{"_id":"m3","a":[1]}`},
+				{"m4", `{"_id":"m4","a":[1,2]}`},
+			} {
+				if _, err := col.Insert([]byte(doc.id), encodePositionalTestDoc(t, format, doc.body)); err != nil {
+					t.Fatalf("Insert %s: %v", doc.id, err)
+				}
+			}
+
+			// 1. Positional $inc followed by ordinary $set on same array: [1] -> [2] -> [10].
+			res, err := col.MutateDocument([]byte("m1"), DocumentMutation{Ops: []FieldMutation{
+				{Op: FieldOpInc, Path: "a.$[]", Value: FieldInt64(1)},
+				{Op: FieldOpSet, Path: "a", Value: rawArray10(format)},
+			}}, MutateOptions{})
+			if err != nil || res.MatchedCount != 1 || res.ModifiedCount != 1 {
+				t.Fatalf("MutateDocument m1: res=%+v err=%v", res, err)
+			}
+			got1 := decodePositionalTestDocMap(t, col, format, []byte("m1"))
+			a1 := got1["a"].([]any)
+			if len(a1) != 1 || asInt64Test(t, a1[0]) != 10 {
+				t.Fatalf("m1: got a=%#v, want [10]", a1)
+			}
+
+			// 2. Reverse order: ordinary $set followed by positional $inc: [1] -> [10] -> [11].
+			res, err = col.MutateDocument([]byte("m2"), DocumentMutation{Ops: []FieldMutation{
+				{Op: FieldOpSet, Path: "a", Value: rawArray10(format)},
+				{Op: FieldOpInc, Path: "a.$[]", Value: FieldInt64(1)},
+			}}, MutateOptions{})
+			if err != nil || res.MatchedCount != 1 || res.ModifiedCount != 1 {
+				t.Fatalf("MutateDocument m2: res=%+v err=%v", res, err)
+			}
+			got2 := decodePositionalTestDocMap(t, col, format, []byte("m2"))
+			a2 := got2["a"].([]any)
+			if len(a2) != 1 || asInt64Test(t, a2[0]) != 11 {
+				t.Fatalf("m2: got a=%#v, want [11]", a2)
+			}
+
+			// 3. Interleaved positional -> ordinary $push -> positional: [1] -> [2] -> [2,5] -> [12,15].
+			res, err = col.MutateDocument([]byte("m3"), DocumentMutation{Ops: []FieldMutation{
+				{Op: FieldOpInc, Path: "a.$[]", Value: FieldInt64(1)},
+				{Op: FieldOpPush, Path: "a", Value: FieldInt64(5)},
+				{Op: FieldOpInc, Path: "a.$[]", Value: FieldInt64(10)},
+			}}, MutateOptions{})
+			if err != nil || res.MatchedCount != 1 || res.ModifiedCount != 1 {
+				t.Fatalf("MutateDocument m3: res=%+v err=%v", res, err)
+			}
+			got3 := decodePositionalTestDocMap(t, col, format, []byte("m3"))
+			a3 := got3["a"].([]any)
+			if len(a3) != 2 || asInt64Test(t, a3[0]) != 12 || asInt64Test(t, a3[1]) != 15 {
+				t.Fatalf("m3: got a=%#v, want [12, 15]", a3)
+			}
+
+			// 4. Filtered positional '$' followed by ordinary $set on same array: [1,2] -> [1,7] -> [100].
+			res, err = col.MutateByFilter(context.Background(),
+				DocumentFilter{Predicates: []FieldPredicate{
+					{Field: "_id", Op: FilterOpEq, Value: FieldString("m4")},
+					{Field: "a", Op: FilterOpEq, Value: FieldInt64(2)},
+				}},
+				DocumentMutation{Ops: []FieldMutation{
+					{Op: FieldOpInc, Path: "a.$", Value: FieldInt64(5)},
+					{Op: FieldOpSet, Path: "a", Value: rawArray100(format)},
+				}},
+				MutateByFilterOptions{},
+			)
+			if err != nil || res.MatchedCount != 1 || res.ModifiedCount != 1 {
+				t.Fatalf("MutateByFilter m4: res=%+v err=%v", res, err)
+			}
+			got4 := decodePositionalTestDocMap(t, col, format, []byte("m4"))
+			a4 := got4["a"].([]any)
+			if len(a4) != 1 || asInt64Test(t, a4[0]) != 100 {
+				t.Fatalf("m4: got a=%#v, want [100]", a4)
+			}
+		})
+	}
+}
+
 func TestPositionalArrayMutationsConcurrentRace(t *testing.T) {
 	formats := []DocumentFormat{
 		DocumentFormatBSON,

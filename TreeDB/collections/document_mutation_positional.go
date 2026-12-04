@@ -169,26 +169,27 @@ func validatePositionalMutationAgainstFilter(mut DocumentMutation, filter *Docum
 	return nil
 }
 
-func splitPositionalMutationOps(mut DocumentMutation) (nonPos []FieldMutation, pos []parsedPositionalMutationOp, err error) {
+func parseOrderedPositionalMutationOps(mut DocumentMutation) ([]parsedPositionalMutationOp, error) {
+	ordered := make([]parsedPositionalMutationOp, len(mut.Ops))
 	for i := range mut.Ops {
 		op := mut.Ops[i]
 		arrayPath, kind, subPath, pErr := parsePositionalMutationPath(op.Path)
 		if pErr != nil {
-			return nil, nil, fmt.Errorf("collections: mutation op[%d] path %q: %w", i, op.Path, pErr)
+			return nil, fmt.Errorf("collections: mutation op[%d] path %q: %w", i, op.Path, pErr)
 		}
-		if kind == positionalNone {
-			nonPos = append(nonPos, op)
-			continue
+		var arrayKey string
+		if kind != positionalNone {
+			arrayKey = strings.Join(arrayPath, ".")
 		}
-		pos = append(pos, parsedPositionalMutationOp{
+		ordered[i] = parsedPositionalMutationOp{
 			op:        op,
 			arrayPath: arrayPath,
-			arrayKey:  strings.Join(arrayPath, "."),
+			arrayKey:  arrayKey,
 			kind:      kind,
 			subPath:   subPath,
-		})
+		}
 	}
-	return nonPos, pos, nil
+	return ordered, nil
 }
 
 func (c *Collection) mutatePositionalDocument(id []byte, format DocumentFormat, mut DocumentMutation) (MutateResult, error) {
@@ -383,7 +384,7 @@ func applyDocumentMutationBSONWithFilter(current []byte, compiledFilter *compile
 	if err := bsoncore.Document(current).Validate(); err != nil {
 		return nil, false, err
 	}
-	nonPosOps, posOps, err := splitPositionalMutationOps(mut)
+	orderedOps, err := parseOrderedPositionalMutationOps(mut)
 	if err != nil {
 		return nil, false, err
 	}
@@ -391,8 +392,8 @@ func applyDocumentMutationBSONWithFilter(current []byte, compiledFilter *compile
 	// Resolve positional '$' indices ONCE per arrayKey against the pre-mutation document.
 	var resolvedMatchIdx map[string]int
 	origDoc := bsoncore.Document(current)
-	for i := range posOps {
-		op := &posOps[i]
+	for i := range orderedOps {
+		op := &orderedOps[i]
 		if op.kind != positionalFirst {
 			continue
 		}
@@ -422,19 +423,24 @@ func applyDocumentMutationBSONWithFilter(current []byte, compiledFilter *compile
 	cur := current
 	totalChanged := false
 
-	if len(nonPosOps) > 0 {
-		next, changed, err := applyDocumentMutationBSON(cur, DocumentMutation{Ops: nonPosOps, Now: mut.Now})
-		if err != nil {
-			return nil, false, err
+	for i := 0; i < len(orderedOps); {
+		if orderedOps[i].kind == positionalNone {
+			j := i + 1
+			for j < len(orderedOps) && orderedOps[j].kind == positionalNone {
+				j++
+			}
+			next, changed, err := applyDocumentMutationBSON(cur, DocumentMutation{Ops: mut.Ops[i:j], Now: mut.Now})
+			if err != nil {
+				return nil, false, err
+			}
+			if changed {
+				cur = next
+				totalChanged = true
+			}
+			i = j
+			continue
 		}
-		if changed {
-			cur = next
-			totalChanged = true
-		}
-	}
-
-	for i := range posOps {
-		op := &posOps[i]
+		op := &orderedOps[i]
 		matchIdx := -1
 		if op.kind == positionalFirst {
 			matchIdx = resolvedMatchIdx[op.arrayKey]
@@ -447,6 +453,7 @@ func applyDocumentMutationBSONWithFilter(current []byte, compiledFilter *compile
 			cur = next
 			totalChanged = true
 		}
+		i++
 	}
 
 	if !totalChanged {
@@ -862,15 +869,15 @@ func applyDocumentMutationJSONWithFilter(current []byte, compiledFilter *compile
 	if !mutationHasPositionalOps(mut) {
 		return applyDocumentMutationJSON(current, mut)
 	}
-	nonPosOps, posOps, err := splitPositionalMutationOps(mut)
+	orderedOps, err := parseOrderedPositionalMutationOps(mut)
 	if err != nil {
 		return nil, false, err
 	}
 
 	// Resolve positional '$' indices ONCE per arrayKey against the pre-mutation JSON document.
 	var resolvedMatchIdx map[string]int
-	for i := range posOps {
-		op := &posOps[i]
+	for i := range orderedOps {
+		op := &orderedOps[i]
 		if op.kind != positionalFirst {
 			continue
 		}
@@ -903,50 +910,67 @@ func applyDocumentMutationJSONWithFilter(current []byte, compiledFilter *compile
 	cur := current
 	totalChanged := false
 
-	if len(nonPosOps) > 0 {
-		next, changed, err := applyDocumentMutationJSON(cur, DocumentMutation{Ops: nonPosOps, Now: mut.Now})
-		if err != nil {
+	for i := 0; i < len(orderedOps); {
+		if orderedOps[i].kind == positionalNone {
+			j := i + 1
+			for j < len(orderedOps) && orderedOps[j].kind == positionalNone {
+				j++
+			}
+			next, changed, err := applyDocumentMutationJSON(cur, DocumentMutation{Ops: mut.Ops[i:j], Now: mut.Now})
+			if err != nil {
+				return nil, false, err
+			}
+			if changed {
+				cur = next
+				totalChanged = true
+			}
+			i = j
+			continue
+		}
+
+		j := i + 1
+		for j < len(orderedOps) && orderedOps[j].kind != positionalNone {
+			j++
+		}
+		dec := json.NewDecoder(bytes.NewReader(cur))
+		dec.UseNumber()
+		var root map[string]any
+		if err := dec.Decode(&root); err != nil {
 			return nil, false, err
 		}
-		if changed {
-			cur = next
+		if root == nil {
+			return nil, false, errors.New("collections: JSON document must be an object")
+		}
+		runChanged := false
+		for k := i; k < j; k++ {
+			op := &orderedOps[k]
+			matchIdx := -1
+			if op.kind == positionalFirst {
+				matchIdx = resolvedMatchIdx[op.arrayKey]
+			}
+			changed, err := applySinglePositionalOpJSONMap(root, op, matchIdx)
+			if err != nil {
+				return nil, false, err
+			}
+			if changed {
+				runChanged = true
+			}
+		}
+		if runChanged {
+			out, err := json.Marshal(root)
+			if err != nil {
+				return nil, false, err
+			}
+			cur = out
 			totalChanged = true
 		}
-	}
-
-	dec := json.NewDecoder(bytes.NewReader(cur))
-	dec.UseNumber()
-	var root map[string]any
-	if err := dec.Decode(&root); err != nil {
-		return nil, false, err
-	}
-	if root == nil {
-		return nil, false, errors.New("collections: JSON document must be an object")
-	}
-
-	for i := range posOps {
-		op := &posOps[i]
-		matchIdx := -1
-		if op.kind == positionalFirst {
-			matchIdx = resolvedMatchIdx[op.arrayKey]
-		}
-		changed, err := applySinglePositionalOpJSONMap(root, op, matchIdx)
-		if err != nil {
-			return nil, false, err
-		}
-		if changed {
-			totalChanged = true
-		}
+		i = j
 	}
 
 	if !totalChanged {
 		return nil, false, nil
 	}
-	out, err := json.Marshal(root)
-	if err != nil {
-		return nil, false, err
-	}
-	return out, true, nil
+	return cur, true, nil
 }
 
 func applySinglePositionalOpJSONMap(root map[string]any, op *parsedPositionalMutationOp, matchIdx int) (bool, error) {
