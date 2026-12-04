@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
@@ -129,7 +130,7 @@ func ExportPITRBackup(db *DB, archiveDir string) (PITRManifest, error) {
 	files = append(files, indexEntry)
 
 	if cut.PrimarySizeBytes() > 0 {
-		primaryEntry, err := writePITRStreamFile(stageDir, "primary.db", "primary", func(w io.Writer) error {
+		primaryEntry, err := writePITRStreamFile(stageDir, primaryIndexFileName, "primary", func(w io.Writer) error {
 			return cut.WritePrimaryToContext(ctx, w)
 		})
 		if err != nil {
@@ -503,6 +504,11 @@ func exportPITRWALAndVLogUnderBarrier(ctx context.Context, db *DB, layout storag
 		}
 		vlogEntries = append(vlogEntries, entries...)
 	}
+	assetEntries, err := copyPITRTreeFiles(filepath.Join(db.dir, "column_assets"), stageDir, "column_assets", "column_asset")
+	if err != nil {
+		return nil, nil, err
+	}
+	vlogEntries = append(vlogEntries, assetEntries...)
 	return walEntries, vlogEntries, nil
 }
 
@@ -945,4 +951,47 @@ func syncDirPITR(dir string) error {
 		return syncErr
 	}
 	return closeErr
+}
+
+func copyPITRTreeFiles(srcRoot, stageDir, relPrefix, kind string) ([]PITRFileEntry, error) {
+	info, err := os.Stat(srcRoot)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !info.IsDir() {
+		return nil, nil
+	}
+	var relPaths []string
+	err = filepath.WalkDir(srcRoot, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() {
+			return nil
+		}
+		rel, err := filepath.Rel(srcRoot, p)
+		if err != nil {
+			return err
+		}
+		relPaths = append(relPaths, rel)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	sort.Strings(relPaths)
+	out := make([]PITRFileEntry, 0, len(relPaths))
+	for _, rel := range relPaths {
+		srcPath := filepath.Join(srcRoot, rel)
+		archiveRel := path.Join(relPrefix, filepath.ToSlash(rel))
+		entry, err := copyPITRFileWithHash(srcPath, stageDir, archiveRel, kind)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, entry)
+	}
+	return out, nil
 }

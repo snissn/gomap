@@ -266,7 +266,7 @@ A valid PITR archive directory contains:
   hex `sha256`, and `kind`).
 - `index.db` (`kind: "index"`) — required base index image exported from an
   immutable `PhysicalSnapshotCutV1`.
-- `primary.db` (`kind: "primary"`) — optional primary storage image exported
+- `index.db.primary` (`kind: "primary"`) — optional primary storage image exported
   from the same `PhysicalSnapshotCutV1` when primary storage is enabled.
 - `format.json` (`kind: "format"`) — optional store format metadata copied from
   the source DB directory when present.
@@ -286,11 +286,11 @@ directory into the empty target `archiveDir`:
 1. `CheckpointWithoutCommandWALCleanup` establishes a checkpointed base while
    retaining Command WAL history for point-in-time replay.
 2. `CapturePhysicalSnapshotCutV1` captures an immutable physical cut of
-   `index.db` (and `primary.db`), pinning referenced value-log segments until
+   `index.db` (and `index.db.primary`), pinning referenced value-log segments until
    cut release. `BaseLSN` is read from `cut.StateToken().AppliedCommandLSN`
    rather than live mutable DB state.
 3. Command WAL segment prefixes (`wal/`) and persistent value-log dependencies
-   (`value_vlog/`, `leaf_vlog/`) are captured together under one storage barrier
+   (`value_vlog/`, `leaf_vlog/`, and `column_assets/` (when present)) are captured together under one storage barrier
    (`maintenanceMu`, `teardownMu`, command-WAL admission/publish, and `writeMu`)
    so concurrent writes cannot append a Command WAL frame referencing an
    uncopied value-log RID.
@@ -304,12 +304,12 @@ directory into the empty target `archiveDir`:
 - `TargetLSN` (`PITRRestoreOptions.TargetLSN`): inclusive replay target:
   - `TargetLSN == 0` restores to `Manifest.MaxLSN`.
   - `TargetLSN > Manifest.MaxLSN` fails closed with `ErrPITRTargetLSNOutOfRange`.
-  - `TargetLSN >= Manifest.BaseLSN` restores `index.db` (and `primary.db`),
-    `format.json`, `value_vlog/`, and `leaf_vlog/`, then replays archived
+  - `TargetLSN >= Manifest.BaseLSN` restores `index.db` (and `index.db.primary`),
+    `format.json`, `value_vlog/`, and `leaf_vlog/`, and `column_assets/` (when present), then replays archived
     Command WAL frames `BaseLSN+1..TargetLSN`.
   - `TargetLSN < Manifest.BaseLSN` requires complete Command WAL lineage
     starting at LSN `1` (`MinWALLSN == 1`); restore omits `index.db` /
-    `primary.db`, opens a fresh index at LSN `0`, and replays frames
+    `index.db.primary`, opens a fresh index at LSN `0`, and replays frames
     `1..TargetLSN`.
 
 ### 5.4 Verification and Fail-Closed Restore Rules
