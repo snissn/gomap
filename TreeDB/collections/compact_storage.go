@@ -774,7 +774,7 @@ func (m *CollectionManager) maintainStorageIfNeeded(ctx context.Context) (bool, 
 		}
 		return false, err
 	}
-	if !plan.HasDebt() {
+	if !plan.HasDebt() && !m.hasPendingRootOverlays(ctx) {
 		return false, nil
 	}
 	if _, err := m.CompactStorage(ctx, CompactStorageOptions{Mode: backenddb.CompactStorageDefault}); err != nil {
@@ -784,6 +784,41 @@ func (m *CollectionManager) maintainStorageIfNeeded(ctx context.Context) (bool, 
 		return false, err
 	}
 	return true, nil
+}
+
+func (m *CollectionManager) hasPendingRootOverlays(ctx context.Context) bool {
+	if m == nil || m.isClosing() || m.db == nil {
+		return false
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return false
+	}
+	metas, err := m.ListCollections()
+	if err != nil || len(metas) == 0 {
+		return false
+	}
+	snap := m.db.AcquireSnapshot()
+	if snap == nil {
+		return false
+	}
+	defer func() { _ = snap.Close() }()
+	for _, meta := range metas {
+		if ctx != nil && ctx.Err() != nil {
+			return false
+		}
+		col, err := m.OpenCollection(meta.Name)
+		if err != nil || col == nil {
+			continue
+		}
+		catalog, err := col.catalogForSnapshot(snap)
+		if err != nil || catalog == nil {
+			continue
+		}
+		if len(catalog.overlayRootNames()) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func isBenignCollectionAutoMaintainError(err error) bool {

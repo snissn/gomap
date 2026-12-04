@@ -57,6 +57,12 @@ func TestBackgroundStorageCompactionDefaultOnAndOptOut(t *testing.T) {
 	if dbRO.bgStorageMaintain.Enabled() {
 		t.Fatal("expected background storage compaction disabled for ReadOnly DB")
 	}
+
+	// ProfileBenchUnsafe disables background storage compaction by default.
+	benchOpts := OptionsForBenchmark(ProfileBenchUnsafe, t.TempDir())
+	if benchOpts.BackgroundStorageCompactionInterval >= 0 {
+		t.Fatalf("expected ProfileBenchUnsafe to set BackgroundStorageCompactionInterval < 0, got %v", benchOpts.BackgroundStorageCompactionInterval)
+	}
 }
 
 func TestBackgroundStorageCompactionHookAndIdempotentCleanNoOp(t *testing.T) {
