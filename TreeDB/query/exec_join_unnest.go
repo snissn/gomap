@@ -457,11 +457,6 @@ func (cp *CompiledPlan) applyLookup(
 				}
 				foreignMap[h] = append(foreignMap[h], foreignMatch{docSeq: seq, key: elem, obj: obj})
 			}
-			memUsed += ValueApproxBytes(obj)
-			if maxMem > 0 && memUsed > maxMem {
-				return ErrMemoryLimitExceeded
-			}
-			return nil
 		}
 		memUsed += ValueApproxBytes(k) + ValueApproxBytes(obj) + 32
 		if maxMem > 0 && memUsed > maxMem {
@@ -749,15 +744,14 @@ func (cp *CompiledPlan) applyLookup(
 					}
 					return false
 				}
-				if cp.opts.NullSemantics == NullSemanticsMongo && fk.Kind == KindArray {
+				needed = checkKeyNeeded(fk)
+				if !needed && cp.opts.NullSemantics == NullSemanticsMongo && fk.Kind == KindArray {
 					for _, elem := range fk.Elems {
 						if checkKeyNeeded(elem) {
 							needed = true
 							break
 						}
 					}
-				} else {
-					needed = checkKeyNeeded(fk)
 				}
 				if !needed {
 					scratch.RowArena.Reset()

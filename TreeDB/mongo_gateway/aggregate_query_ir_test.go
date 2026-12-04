@@ -4674,3 +4674,48 @@ func TestMongoGatewayAggregateReviewFixesRound44(t *testing.T) {
 		}
 	})
 }
+
+func TestMongoGatewayAggregateReviewFixesRound45(t *testing.T) {
+	_, client, cleanup := startOfficialDriverServerWithOptions(t, collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	localColl := client.Database("r45agg").Collection("lu_local")
+	foreignColl := client.Database("r45agg").Collection("lu_foreign")
+	if _, err := localColl.InsertOne(ctx, bson.D{
+		{Key: "_id", Value: "l1"},
+		{Key: "k", Value: bson.A{bson.A{int32(1), int32(2)}}},
+	}); err != nil {
+		t.Fatalf("InsertOne local: %v", err)
+	}
+	if _, err := foreignColl.InsertOne(ctx, bson.D{
+		{Key: "_id", Value: "f1"},
+		{Key: "k", Value: bson.A{int32(1), int32(2)}},
+	}); err != nil {
+		t.Fatalf("InsertOne foreign: %v", err)
+	}
+	cur, err := localColl.Aggregate(ctx, mongo.Pipeline{
+		{{Key: "$lookup", Value: bson.D{
+			{Key: "from", Value: "lu_foreign"},
+			{Key: "localField", Value: "k"},
+			{Key: "foreignField", Value: "k"},
+			{Key: "as", Value: "joined"},
+		}}},
+	})
+	if err != nil {
+		t.Fatalf("Aggregate: %v", err)
+	}
+	var rows []bson.M
+	if err := cur.All(ctx, &rows); err != nil {
+		t.Fatalf("All: %v", err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("got %d rows, want 1", len(rows))
+	}
+	joined, ok := rows[0]["joined"].(bson.A)
+	if !ok || len(joined) != 1 {
+		t.Fatalf("expected whole-array lookup match for local [[1,2]] vs foreign [1,2], got joined=%+v", rows[0]["joined"])
+	}
+}
