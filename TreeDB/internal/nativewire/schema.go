@@ -957,5 +957,18 @@ func v1CommandSchemas() []CommandSchema {
 				{ID: SectionTier1Payload, Name: "tier1_payload", Required: true},
 			},
 		},
+		{
+			ID:        CommandRenameCollection,
+			Version:   1,
+			Name:      "rename_collection",
+			Kind:      CommandKindMutation,
+			LocalOnly: true,
+			Sections: []SectionRule{
+				{ID: SectionCollectionRef, Name: "collection_ref", Required: true},
+				{ID: SectionTier1Payload, Name: "tier1_payload", Required: true},
+				{ID: SectionAckPolicy, Name: "ack_policy"},
+				{ID: SectionRetryWriteKey, Name: "retry_write_key"},
+			},
+		},
 	}
 }

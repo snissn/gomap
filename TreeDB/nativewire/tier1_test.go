@@ -3100,3 +3100,141 @@ func TestNativeWireOpenScanFilterIndexedAnchoredRegexAndOrUnion(t *testing.T) {
 		})
 	}
 }
+
+func TestNativeWireRenameCollection(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	client, server, _, _ := serveCollectionPipeWithServer(t)
+	if err := client.Hello(ctx); err != nil {
+		t.Fatalf("Hello: %v", err)
+	}
+
+	// Create source, target, and unrelated collections.
+	for _, meta := range []collections.CollectionMeta{
+		{
+			Name:    "app.src",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+			Indexes: []collections.IndexDefinition{{Name: "dept_1", Field: "dept", ValueType: collections.IndexValueString}},
+		},
+		{
+			Name:    "app.dst",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+		},
+		{
+			Name:    "app.other",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+		},
+	} {
+		if _, err := client.CreateCollection(ctx, meta); err != nil {
+			t.Fatalf("CreateCollection(%s): %v", meta.Name, err)
+		}
+	}
+
+	if _, err := client.InsertBatch(ctx, "app.src", collections.DocumentFormatJSON,
+		[][]byte{[]byte("s1"), []byte("s2"), []byte("s3")},
+		[][]byte{[]byte(`{"dept":"eng","n":1}`), []byte(`{"dept":"sales","n":2}`), []byte(`{"dept":"eng","n":3}`)},
+		AckVisible,
+	); err != nil {
+		t.Fatalf("InsertBatch src: %v", err)
+	}
+	if _, err := client.InsertBatch(ctx, "app.dst", collections.DocumentFormatJSON,
+		[][]byte{[]byte("d1"), []byte("d2")},
+		[][]byte{[]byte(`{"old":1}`), []byte(`{"old":2}`)},
+		AckVisible,
+	); err != nil {
+		t.Fatalf("InsertBatch dst: %v", err)
+	}
+	if _, err := client.InsertBatch(ctx, "app.other", collections.DocumentFormatJSON,
+		[][]byte{[]byte("o1"), []byte("o2"), []byte("o3")},
+		[][]byte{[]byte(`{"k":1}`), []byte(`{"k":2}`), []byte(`{"k":3}`)},
+		AckVisible,
+	); err != nil {
+		t.Fatalf("InsertBatch other: %v", err)
+	}
+
+	// Error cases: missing source, same name, and dropTarget=false conflict.
+	if err := client.RenameCollection(ctx, "app.missing", "app.new", false); err == nil {
+		t.Fatalf("expected error for missing source")
+	} else if !isRemoteError(err, iwire.ErrCollectionNotFound) {
+		t.Fatalf("missing source err=%v, want remote ErrCollectionNotFound", err)
+	}
+	if err := client.RenameCollection(ctx, "app.src", "app.src", false); err == nil {
+		t.Fatalf("expected error for from == to")
+	}
+	if err := client.RenameCollection(ctx, "app.src", "app.dst", false); err == nil {
+		t.Fatalf("expected error for dropTarget=false when target exists")
+	}
+
+	// Open handles on src and dst, plus cursors on src, dst, and unrelated app.other.
+	srcHandle, err := client.OpenCollection(ctx, "app.src")
+	if err != nil {
+		t.Fatalf("OpenCollection src: %v", err)
+	}
+	dstHandle, err := client.OpenCollection(ctx, "app.dst")
+	if err != nil {
+		t.Fatalf("OpenCollection dst: %v", err)
+	}
+	srcScan, err := client.OpenScan(ctx, "app.src", CursorLimits{MaxItems: 1})
+	if err != nil || !srcScan.Cursor.HasMore {
+		t.Fatalf("OpenScan src: page=%+v err=%v", srcScan, err)
+	}
+	dstScan, err := client.OpenScan(ctx, "app.dst", CursorLimits{MaxItems: 1})
+	if err != nil || !dstScan.Cursor.HasMore {
+		t.Fatalf("OpenScan dst: page=%+v err=%v", dstScan, err)
+	}
+	otherScan, err := client.OpenScan(ctx, "app.other", CursorLimits{MaxItems: 1})
+	if err != nil || !otherScan.Cursor.HasMore {
+		t.Fatalf("OpenScan other: page=%+v err=%v", otherScan, err)
+	}
+
+	beforeVer := server.catalogVersion.Load()
+	if err := client.RenameCollection(ctx, "app.src", "app.dst", true); err != nil {
+		t.Fatalf("RenameCollection(dropTarget=true): %v", err)
+	}
+	if afterVer := server.catalogVersion.Load(); afterVer <= beforeVer {
+		t.Fatalf("catalogVersion did not advance: before=%d after=%d", beforeVer, afterVer)
+	}
+
+	// Stale cursors on src and dst must be invalidated.
+	if _, err := client.CursorNext(ctx, srcScan.Cursor.CursorID, CursorLimits{MaxItems: 2}); err == nil {
+		t.Fatalf("expected src cursor to be invalidated after rename")
+	}
+	if _, err := client.CursorNext(ctx, dstScan.Cursor.CursorID, CursorLimits{MaxItems: 2}); err == nil {
+		t.Fatalf("expected dst cursor to be invalidated after rename")
+	}
+
+	// Unrelated cursor on app.other must remain valid.
+	otherNext, err := client.CursorNext(ctx, otherScan.Cursor.CursorID, CursorLimits{MaxItems: 10})
+	if err != nil {
+		t.Fatalf("unrelated cursor should survive rename, got err=%v", err)
+	}
+	if len(otherNext.IDs) != 2 {
+		t.Fatalf("unrelated cursor remaining items=%d, want 2", len(otherNext.IDs))
+	}
+
+	// Stale handles on src and dst must fail closed.
+	if _, _, err := client.GetManyHandle(ctx, srcHandle, [][]byte{[]byte("s1")}); err == nil {
+		t.Fatalf("expected stale src handle to fail after rename")
+	}
+	if _, _, err := client.GetManyHandle(ctx, dstHandle, [][]byte{[]byte("s1")}); err == nil {
+		t.Fatalf("expected stale dst handle to fail after rename")
+	}
+
+	// Renamed collection app.dst must serve src's documents and secondary index,
+	// and must not contain dst's old documents.
+	_, present, err := client.GetMany(ctx, "app.dst", [][]byte{[]byte("s1"), []byte("d1")})
+	if err != nil {
+		t.Fatalf("GetMany app.dst: %v", err)
+	}
+	if len(present) != 2 || !present[0] || present[1] {
+		t.Fatalf("GetMany app.dst present=%v, want [true false]", present)
+	}
+	idxIDs, _, err := client.IndexLookup(ctx, "app.dst", "dept_1", "eng", CursorLimits{MaxItems: 10})
+	if err != nil {
+		t.Fatalf("IndexLookup app.dst dept_1=eng: %v", err)
+	}
+	if len(idxIDs) != 2 {
+		t.Fatalf("IndexLookup app.dst got %d ids, want 2", len(idxIDs))
+	}
+}

@@ -389,6 +389,8 @@ func nativeWireCommandName(t *testing.T, id iwire.CommandID) string {
 		return "CommandDropCollection"
 	case iwire.CommandDropCollectionsByPrefix:
 		return "CommandDropCollectionsByPrefix"
+	case iwire.CommandRenameCollection:
+		return "CommandRenameCollection"
 	case iwire.CommandInsertBatch:
 		return "CommandInsertBatch"
 	case iwire.CommandReplaceBatch:
