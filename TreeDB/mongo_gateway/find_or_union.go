@@ -100,6 +100,9 @@ func planOrUnionBranch(meta collections.CollectionMeta, predicates []findPredica
 			if pred.op != findPredicateEq && pred.op != findPredicateIn {
 				continue
 			}
+			if !orUnionIndexEqPredicateUsable(pred, idx) {
+				continue
+			}
 			if !hasEq || len(pred.values) < len(bestEq.pred.values) {
 				bestEq = orUnionBranchPlan{
 					kind: orUnionBranchIndexEq,
@@ -170,16 +173,37 @@ func planOrUnionBranch(meta collections.CollectionMeta, predicates []findPredica
 	return orUnionBranchPlan{}, false, nil
 }
 
+// orUnionIndexEqPredicateUsable reports whether every operand in an equality/$in
+// predicate can be encoded as an index scalar for idx. Whole-array, document,
+// regex, null/undefined, or otherwise unencodable operands must not be silently
+// skipped during index probing; decline the index candidate so another probe or
+// bounded_scan handles the branch.
+func orUnionIndexEqPredicateUsable(pred findPredicate, idx collections.IndexDefinition) bool {
+	for _, value := range pred.values {
+		switch value.Type {
+		case bson.TypeNull, bson.TypeUndefined, bson.TypeRegex, bson.TypeArray, bson.TypeEmbeddedDocument:
+			return false
+		}
+		if _, ok := indexScalarForBSONValue(value, idx.ValueType); !ok {
+			return false
+		}
+	}
+	return true
+}
+
 // orUnionPrimaryPredicateExact reports whether every value in a primary _id
 // equality/$in predicate can be looked up soundly by exact encodePrimaryKey
-// bytes. Numeric BSON values match across numeric types (int32, int64, double,
-// Decimal128 with arbitrary scales) under rawScalarValuesEqualModeBudget, while
-// encodePrimaryKey includes the BSON type byte; decline exact primary probes
-// for numeric/array/regex _id values so the branch uses a secondary index or
-// falls back to bounded_scan.
+// bytes. Only scalar BSON types with strict byte-for-byte equality under
+// rawScalarValuesEqualModeBudget are allowed; numeric, embedded-document
+// (which compares nested numeric fields recursively), array, regex, and
+// null/undefined _id values are declined so the branch uses a secondary index
+// or falls back to bounded_scan.
 func orUnionPrimaryPredicateExact(pred findPredicate) bool {
 	for _, value := range pred.values {
-		if value.IsNumber() || value.Type == bson.TypeArray || value.Type == bson.TypeRegex {
+		switch value.Type {
+		case bson.TypeObjectID, bson.TypeString, bson.TypeBoolean,
+			bson.TypeDateTime, bson.TypeTimestamp, bson.TypeBinary:
+		default:
 			return false
 		}
 	}

@@ -817,3 +817,106 @@ func TestMongoFindOrIndexUnion_NumericPrimaryIDFallback(t *testing.T) {
 		})
 	}
 }
+
+func TestMongoFindOrIndexUnion_WholeArrayEqAndDocumentPrimaryIDFallback(t *testing.T) {
+	db, err := backenddb.Open(backenddb.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	server := NewServer()
+	server.DefaultCollectionOptions = collections.CollectionOptions{
+		DocumentFormat:          collections.DocumentFormatBSON,
+		AllowArrayValuesInIndex: true,
+	}
+	server.Collections = collections.NewCollectionManager(db)
+
+	assertOK(t, serveCommand(t, server, 1, bson.D{
+		{Key: "insert", Value: "items"},
+		{Key: "documents", Value: bson.A{
+			bson.D{{Key: "_id", Value: "array"}, {Key: "score", Value: bson.A{int32(2), int32(9)}}},
+			bson.D{{Key: "_id", Value: "scalar"}, {Key: "score", Value: int32(99)}},
+			bson.D{{Key: "_id", Value: bson.D{{Key: "n", Value: int32(7)}}}, {Key: "score", Value: int32(5)}},
+		}},
+		{Key: "$db", Value: "app"},
+	}))
+	assertOK(t, serveCommand(t, server, 2, bson.D{
+		{Key: "createIndexes", Value: "items"},
+		{Key: "indexes", Value: bson.A{
+			bson.D{{Key: "key", Value: bson.D{{Key: "score", Value: int32(1)}}}, {Key: "name", Value: "score_1"}},
+		}},
+		{Key: "$db", Value: "app"},
+	}))
+
+	// 1. Whole-array equality on an array-capable index falls back cleanly to bounded_scan.
+	for _, tc := range []struct {
+		name    string
+		filter  bson.D
+		wantIDs []string
+	}{
+		{
+			name: "whole_array_eq",
+			filter: bson.D{{Key: "$or", Value: bson.A{
+				bson.D{{Key: "score", Value: bson.A{int32(2), int32(9)}}},
+				bson.D{{Key: "_id", Value: "absent"}},
+			}}},
+			wantIDs: []string{"array"},
+		},
+		{
+			name: "whole_array_in",
+			filter: bson.D{{Key: "$or", Value: bson.A{
+				bson.D{{Key: "score", Value: bson.D{{Key: "$in", Value: bson.A{bson.A{int32(2), int32(9)}, int32(99)}}}}},
+				bson.D{{Key: "_id", Value: "absent"}},
+			}}},
+			wantIDs: []string{"array", "scalar"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			findCmd := bson.D{
+				{Key: "find", Value: "items"},
+				{Key: "filter", Value: tc.filter},
+				{Key: "$db", Value: "app"},
+			}
+			resp := serveCommand(t, server, 10, findCmd)
+			assertOK(t, resp)
+			gotIDs := extractBatchIDs(t, cursorFirstBatch(t, resp))
+			sort.Strings(gotIDs)
+			assertStringSlicesEqual(t, gotIDs, tc.wantIDs)
+
+			stage, _, _, _, returned := explainStageAndStats(t, server, findCmd)
+			if stage != "bounded_scan" || returned != int64(len(tc.wantIDs)) {
+				t.Fatalf("stage=%q returned=%d want bounded_scan/%d", stage, returned, len(tc.wantIDs))
+			}
+		})
+	}
+
+	// 2. Embedded-document primary _id with nested numeric type mismatch falls back cleanly.
+	t.Run("document_primary_id_nested_numeric", func(t *testing.T) {
+		findCmd := bson.D{
+			{Key: "find", Value: "items"},
+			{Key: "filter", Value: bson.D{{Key: "$or", Value: bson.A{
+				bson.D{{Key: "_id", Value: bson.D{{Key: "n", Value: int64(7)}}}},
+				bson.D{{Key: "_id", Value: "absent"}},
+			}}}},
+			{Key: "$db", Value: "app"},
+		}
+		resp := serveCommand(t, server, 20, findCmd)
+		assertOK(t, resp)
+		batch := cursorFirstBatch(t, resp)
+		if len(batch) != 1 {
+			t.Fatalf("got %d docs want 1", len(batch))
+		}
+		idDoc, ok := batch[0].Lookup("_id").DocumentOK()
+		if !ok {
+			t.Fatalf("expected document _id in %s", batch[0])
+		}
+		if n, ok := idDoc.Lookup("n").Int32OK(); !ok || n != 7 {
+			t.Fatalf("got _id.n=%v ok=%v want int32(7)", n, ok)
+		}
+		stage, _, _, _, returned := explainStageAndStats(t, server, findCmd)
+		if stage != "bounded_scan" || returned != 1 {
+			t.Fatalf("stage=%q returned=%d want bounded_scan/1", stage, returned)
+		}
+	})
+}
