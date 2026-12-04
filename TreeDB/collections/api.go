@@ -473,6 +473,7 @@ type Collection struct {
 	catalogSystemRoot                    uint64
 	catalog                              *collectionCatalog
 	catalogCache                         atomic.Pointer[cachedCollectionCatalog]
+	semanticStreamBlockIDFallback        semanticStreamBlockIDAllocatorState
 	insertStatsMu                        sync.RWMutex
 	lastInsertStats                      *CollectionInsertStats
 	updateStatsMu                        sync.RWMutex
@@ -14713,7 +14714,7 @@ func (c *Collection) insertBatchNoIndex(
 				fullDocumentIDs[i] = entries[i].id
 				fullDocuments[i] = entries[i].document
 			}
-			prepared, err = prepareColumnRetainedPayloadInsertBatchStorageDocumentsWithIDs(*c.currentMeta().Options.ColumnStore, fullDocumentIDs, fullDocuments, columnRetainedPayloadTemplateResolver(snap, catalog))
+			prepared, err = prepareColumnRetainedPayloadInsertBatchStorageDocumentsWithIDsAndAllocator(*c.currentMeta().Options.ColumnStore, fullDocumentIDs, fullDocuments, columnRetainedPayloadTemplateResolver(snap, catalog), c.semanticStreamBlockIDAllocator(snap, catalog))
 			if err != nil {
 				return nil, err
 			}
@@ -18989,7 +18990,7 @@ func (c *Collection) updateDocumentOnceApply(documentID []byte, update func(curr
 		if retainedFallback == nil {
 			retainedFallback = columnRetainedPayloadTemplateResolver(snap, catalog)
 		}
-		prepared, err := prepareColumnRetainedPayloadInsertBatchStorageDocuments(*meta.Options.ColumnStore, [][]byte{document}, retainedFallback)
+		prepared, err := prepareColumnRetainedPayloadInsertBatchStorageDocumentsWithIDsAndAllocator(*meta.Options.ColumnStore, nil, [][]byte{document}, retainedFallback, c.semanticStreamBlockIDAllocator(snap, catalog))
 		if err != nil {
 			_ = snap.Close()
 			return false, false, err
@@ -21318,7 +21319,7 @@ func (c *Collection) buildUpdateBatchPlan(items []updateBatchItem, mode updateBa
 		if retainedFallback == nil {
 			retainedFallback = columnRetainedPayloadTemplateResolver(snap, catalog)
 		}
-		prepared, err := prepareColumnRetainedPayloadInsertBatchStorageDocuments(*meta.Options.ColumnStore, preparedDocuments, retainedFallback)
+		prepared, err := prepareColumnRetainedPayloadInsertBatchStorageDocumentsWithIDsAndAllocator(*meta.Options.ColumnStore, nil, preparedDocuments, retainedFallback, c.semanticStreamBlockIDAllocator(snap, catalog))
 		if err != nil {
 			_ = snap.Close()
 			return nil, err
