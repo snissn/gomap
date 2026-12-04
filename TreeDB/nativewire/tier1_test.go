@@ -1772,6 +1772,221 @@ func decodeStoredTestDocMap(t testing.TB, col *collections.Collection, format co
 	return decodeWireTestDocMap(t, format, raw)
 }
 
+func TestMutateCombinerTemplateV1BackslashPathParity(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// Eligibility predicate must reject backslash paths so they fall back to
+	// standalone MutateDocument instead of being misinterpreted by escaped-path
+	// splitting in UpdateTemplateV1PatchBatch.
+	if isValidTemplateV1PatchPath(`a\b`) {
+		t.Fatal(`isValidTemplateV1PatchPath("a\\b") = true, want false`)
+	}
+
+	_, srv, mgr, _ := serveCollectionPipeWithServer(t)
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "app.tv1_backslash",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatTemplateV1},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("app.tv1_backslash")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	ids := [][]byte{[]byte("solo"), []byte("comb1"), []byte("comb2")}
+	docs := [][]byte{
+		encodeWireTestDoc(t, collections.DocumentFormatTemplateV1, `{"_id":"solo","a\\b":1}`),
+		encodeWireTestDoc(t, collections.DocumentFormatTemplateV1, `{"_id":"comb1","a\\b":1}`),
+		encodeWireTestDoc(t, collections.DocumentFormatTemplateV1, `{"_id":"comb2","a\\b":1}`),
+	}
+	if _, err := col.InsertBatch(ids, docs); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+
+	mut := collections.DocumentMutation{
+		Ops: []collections.FieldMutation{
+			{Op: collections.FieldOpSet, Path: `a\b`, Value: collections.FieldInt64(42)},
+		},
+	}
+
+	// Standalone reference mutation.
+	soloRes, err := col.MutateDocument([]byte("solo"), mut, collections.MutateOptions{})
+	if err != nil {
+		t.Fatalf("standalone MutateDocument: %v", err)
+	}
+	if soloRes.MatchedCount != 1 || soloRes.ModifiedCount != 1 {
+		t.Fatalf("standalone result=(%d,%d), want (1,1)", soloRes.MatchedCount, soloRes.ModifiedCount)
+	}
+
+	// Combined wave mutation through applyMutateCombineWave.
+	item1 := acquireMutateCombineItem(mutateCombineRequest{
+		collectionName: "app.tv1_backslash",
+		collection:     col,
+		docID:          []byte("comb1"),
+		mutation:       mut,
+		ack:            AckVisible,
+	})
+	item2 := acquireMutateCombineItem(mutateCombineRequest{
+		collectionName: "app.tv1_backslash",
+		collection:     col,
+		docID:          []byte("comb2"),
+		mutation:       mut,
+		ack:            AckVisible,
+	})
+	applyMutateCombineWave(srv, []*mutateCombineItem{item1, item2})
+	res1 := <-item1.done
+	res2 := <-item2.done
+	releaseMutateCombineItem(item1)
+	releaseMutateCombineItem(item2)
+	if res1.err != nil || res2.err != nil {
+		t.Fatalf("combined wave errs=(%v, %v)", res1.err, res2.err)
+	}
+	if res1.res.MatchedCount != soloRes.MatchedCount || res1.res.ModifiedCount != soloRes.ModifiedCount ||
+		res2.res.MatchedCount != soloRes.MatchedCount || res2.res.ModifiedCount != soloRes.ModifiedCount {
+		t.Fatalf("combined results=(%+v, %+v) != standalone %+v", res1.res, res2.res, soloRes)
+	}
+
+	// Verify exact field parity: only "_id" and literal `a\b` exist, never a second field.
+	for _, id := range ids {
+		raw, err := col.Get(id)
+		if err != nil {
+			t.Fatalf("Get(%q): %v", id, err)
+		}
+		m := decodeStoredTestDocMap(t, col, collections.DocumentFormatTemplateV1, raw)
+		if len(m) != 2 || m[`a\b`] != float64(42) {
+			t.Fatalf("doc %q = %#v, want exact 2 keys with a\\b=42", id, m)
+		}
+	}
+
+	// Also exercise concurrent wire clients with backslash path under -race.
+	c1, cl1, err := NewInProcessClient(ctx, srv)
+	if err != nil {
+		t.Fatalf("NewInProcessClient 1: %v", err)
+	}
+	defer func() { _ = cl1() }()
+	c2, cl2, err := NewInProcessClient(ctx, srv)
+	if err != nil {
+		t.Fatalf("NewInProcessClient 2: %v", err)
+	}
+	defer func() { _ = cl2() }()
+
+	mut2 := collections.DocumentMutation{
+		Ops: []collections.FieldMutation{
+			{Op: collections.FieldOpSet, Path: `a\b`, Value: collections.FieldInt64(99)},
+		},
+	}
+	ref := CollectionNameRef("app.tv1_backslash")
+	var wg sync.WaitGroup
+	errCh := make(chan error, 2)
+	for i, c := range []*Client{c1, c2} {
+		wg.Add(1)
+		go func(id []byte, client *Client) {
+			defer wg.Done()
+			res, err := client.MutateDocument(ctx, ref, id, mut2, collections.MutateOptions{})
+			if err != nil {
+				errCh <- err
+				return
+			}
+			if res.MatchedCount != 1 || res.ModifiedCount != 1 {
+				errCh <- fmt.Errorf("wire result=(%d,%d) want (1,1)", res.MatchedCount, res.ModifiedCount)
+			}
+		}(ids[i+1], c)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+	for _, id := range ids[1:] {
+		raw, err := col.Get(id)
+		if err != nil {
+			t.Fatalf("Get(%q): %v", id, err)
+		}
+		m := decodeStoredTestDocMap(t, col, collections.DocumentFormatTemplateV1, raw)
+		if len(m) != 2 || m[`a\b`] != float64(99) {
+			t.Fatalf("after wire mutate doc %q = %#v, want exact 2 keys with a\\b=99", id, m)
+		}
+	}
+}
+
+func TestMutateCombinerJSONEscapedStringNoOpParity(t *testing.T) {
+	_, srv, mgr, _ := serveCollectionPipeWithServer(t)
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "app.json_esc_noop",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("app.json_esc_noop")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	rawDoc := []byte(`{"_id":"solo","v":"\u0061"}`)
+	if _, err := col.InsertBatch(
+		[][]byte{[]byte("solo"), []byte("comb1"), []byte("comb2")},
+		[][]byte{
+			rawDoc,
+			[]byte(`{"_id":"comb1","v":"\u0061"}`),
+			[]byte(`{"_id":"comb2","v":"\u0061"}`),
+		},
+	); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+
+	mutStr := collections.DocumentMutation{
+		Ops: []collections.FieldMutation{
+			{Op: collections.FieldOpSet, Path: "v", Value: collections.FieldString("a")},
+		},
+	}
+	mutRaw := collections.DocumentMutation{
+		Ops: []collections.FieldMutation{
+			{Op: collections.FieldOpSet, Path: "v", Value: collections.FieldRawJSON([]byte(`"a"`))},
+		},
+	}
+
+	// Standalone reference must report MatchedCount=1, ModifiedCount=0.
+	soloRes, err := col.MutateDocument([]byte("solo"), mutStr, collections.MutateOptions{})
+	if err != nil {
+		t.Fatalf("standalone MutateDocument: %v", err)
+	}
+	if soloRes.MatchedCount != 1 || soloRes.ModifiedCount != 0 {
+		t.Fatalf("standalone result=(%d,%d), want (1,0)", soloRes.MatchedCount, soloRes.ModifiedCount)
+	}
+
+	// Combined wave must also report MatchedCount=1, ModifiedCount=0 for both FieldString and FieldRawJSON.
+	item1 := acquireMutateCombineItem(mutateCombineRequest{
+		collectionName: "app.json_esc_noop",
+		collection:     col,
+		docID:          []byte("comb1"),
+		mutation:       mutStr,
+		ack:            AckVisible,
+	})
+	item2 := acquireMutateCombineItem(mutateCombineRequest{
+		collectionName: "app.json_esc_noop",
+		collection:     col,
+		docID:          []byte("comb2"),
+		mutation:       mutRaw,
+		ack:            AckVisible,
+	})
+	applyMutateCombineWave(srv, []*mutateCombineItem{item1, item2})
+	res1 := <-item1.done
+	res2 := <-item2.done
+	releaseMutateCombineItem(item1)
+	releaseMutateCombineItem(item2)
+	if res1.err != nil || res2.err != nil {
+		t.Fatalf("combined wave errs=(%v, %v)", res1.err, res2.err)
+	}
+	if res1.res.MatchedCount != 1 || res1.res.ModifiedCount != 0 {
+		t.Fatalf("combined FieldString result=(%d,%d), want (1,0)", res1.res.MatchedCount, res1.res.ModifiedCount)
+	}
+	if res2.res.MatchedCount != 1 || res2.res.ModifiedCount != 0 {
+		t.Fatalf("combined FieldRawJSON result=(%d,%d), want (1,0)", res2.res.MatchedCount, res2.res.ModifiedCount)
+	}
+}
+
 func BenchmarkNativeWireConcurrentMutate(b *testing.B) {
 	ctx := context.Background()
 	formats := []collections.DocumentFormat{

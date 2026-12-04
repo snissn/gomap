@@ -720,7 +720,7 @@ func encodeMutateFieldValueBSON(v collections.FieldValue) (byte, []byte, bool) {
 }
 
 func isValidTemplateV1PatchPath(path string) bool {
-	if path == "" || path == "_id" || strings.HasPrefix(path, "$") || strings.ContainsRune(path, '\x00') {
+	if path == "" || path == "_id" || strings.HasPrefix(path, "$") || strings.IndexByte(path, '\\') >= 0 || strings.IndexByte(path, '\x00') >= 0 {
 		return false
 	}
 	if strings.HasPrefix(path, ".") || strings.HasSuffix(path, ".") || strings.Contains(path, "..") {
@@ -925,15 +925,19 @@ func applyJSONSimpleSetMutation(current []byte, mut collections.DocumentMutation
 			return nil
 		}
 		seen[matchedIdx] = true
-		encoded := appendJSONFieldValue(valBuf[:0], mut.Ops[matchedIdx].Value)
-		if dataType == jsonparser.String {
-			if len(encoded) != len(value)+2 || encoded[0] != '"' || encoded[len(encoded)-1] != '"' || !bytes.Equal(encoded[1:len(encoded)-1], value) {
-				changed = true
-			}
-		} else if !bytes.Equal(encoded, value) {
+		val := mut.Ops[matchedIdx].Value
+		encoded := appendJSONFieldValue(valBuf[:0], val)
+		opChanged := jsonSimpleSetValueChanged(value, dataType, val, encoded)
+		if opChanged {
 			changed = true
+			dst = append(dst, encoded...)
+		} else if dataType == jsonparser.String {
+			dst = append(dst, '"')
+			dst = append(dst, value...)
+			dst = append(dst, '"')
+		} else {
+			dst = append(dst, value...)
 		}
-		dst = append(dst, encoded...)
 		return nil
 	})
 	if err != nil {
@@ -957,6 +961,42 @@ func applyJSONSimpleSetMutation(current []byte, mut collections.DocumentMutation
 		return current, false, nil
 	}
 	return dst, true, nil
+}
+
+func jsonSimpleSetValueChanged(raw []byte, dataType jsonparser.ValueType, v collections.FieldValue, encoded []byte) bool {
+	if dataType == jsonparser.String {
+		switch v.Kind {
+		case collections.FieldValueString:
+			if bytes.IndexByte(raw, '\\') < 0 {
+				return string(raw) != v.Str
+			}
+			var unescBuf [64]byte
+			if unesc, err := jsonparser.Unescape(raw, unescBuf[:0]); err == nil {
+				return string(unesc) != v.Str
+			}
+			return true
+		case collections.FieldValueRawJSON:
+			if len(encoded) >= 2 && encoded[0] == '"' {
+				var want string
+				if json.Unmarshal(encoded, &want) == nil {
+					if bytes.IndexByte(raw, '\\') < 0 {
+						return string(raw) != want
+					}
+					var unescBuf [64]byte
+					if unesc, err := jsonparser.Unescape(raw, unescBuf[:0]); err == nil {
+						return string(unesc) != want
+					}
+				}
+			}
+			return true
+		default:
+			return true
+		}
+	}
+	if len(encoded) == 0 || encoded[0] != '"' {
+		return !bytes.Equal(bytes.TrimSpace(raw), encoded)
+	}
+	return true
 }
 
 func appendJSONFieldValue(dst []byte, v collections.FieldValue) []byte {
