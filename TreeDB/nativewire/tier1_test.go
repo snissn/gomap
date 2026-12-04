@@ -2106,6 +2106,107 @@ func TestMutateCombinerTemplateV1UniqueSwapConflict(t *testing.T) {
 	}
 }
 
+func TestMutateCombinerJSONRawJSONWhitespaceNoOpParity(t *testing.T) {
+	_, srv, mgr, _ := serveCollectionPipeWithServer(t)
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "app.json_raw_ws",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("app.json_raw_ws")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	if _, err := col.InsertBatch(
+		[][]byte{[]byte("solo_num"), []byte("num_noop"), []byte("str_noop"), []byte("num_upd")},
+		[][]byte{
+			[]byte(`{"_id":"solo_num","v":1}`),
+			[]byte(`{"_id":"num_noop","v":1}`),
+			[]byte(`{"_id":"str_noop","v":"a"}`),
+			[]byte(`{"_id":"num_upd","v":1}`),
+		},
+	); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+
+	mutNumNoOp := collections.DocumentMutation{
+		Ops: []collections.FieldMutation{
+			{Op: collections.FieldOpSet, Path: "v", Value: collections.FieldRawJSON([]byte(" 1 "))},
+		},
+	}
+	mutStrNoOp := collections.DocumentMutation{
+		Ops: []collections.FieldMutation{
+			{Op: collections.FieldOpSet, Path: "v", Value: collections.FieldRawJSON([]byte(` "a" `))},
+		},
+	}
+	mutNumUpd := collections.DocumentMutation{
+		Ops: []collections.FieldMutation{
+			{Op: collections.FieldOpSet, Path: "v", Value: collections.FieldRawJSON([]byte(" 2 "))},
+		},
+	}
+
+	// Standalone reference must report MatchedCount=1, ModifiedCount=0.
+	soloRes, err := col.MutateDocument([]byte("solo_num"), mutNumNoOp, collections.MutateOptions{})
+	if err != nil {
+		t.Fatalf("standalone MutateDocument: %v", err)
+	}
+	if soloRes.MatchedCount != 1 || soloRes.ModifiedCount != 0 {
+		t.Fatalf("standalone result=(%d,%d), want (1,0)", soloRes.MatchedCount, soloRes.ModifiedCount)
+	}
+
+	// Combined wave must match standalone no-op behavior and trim whitespace on writes.
+	item1 := acquireMutateCombineItem(mutateCombineRequest{
+		collectionName: "app.json_raw_ws",
+		collection:     col,
+		docID:          []byte("num_noop"),
+		mutation:       mutNumNoOp,
+		ack:            AckVisible,
+	})
+	item2 := acquireMutateCombineItem(mutateCombineRequest{
+		collectionName: "app.json_raw_ws",
+		collection:     col,
+		docID:          []byte("str_noop"),
+		mutation:       mutStrNoOp,
+		ack:            AckVisible,
+	})
+	item3 := acquireMutateCombineItem(mutateCombineRequest{
+		collectionName: "app.json_raw_ws",
+		collection:     col,
+		docID:          []byte("num_upd"),
+		mutation:       mutNumUpd,
+		ack:            AckVisible,
+	})
+	applyMutateCombineWave(srv, []*mutateCombineItem{item1, item2, item3})
+	res1 := <-item1.done
+	res2 := <-item2.done
+	res3 := <-item3.done
+	releaseMutateCombineItem(item1)
+	releaseMutateCombineItem(item2)
+	releaseMutateCombineItem(item3)
+
+	if res1.err != nil || res2.err != nil || res3.err != nil {
+		t.Fatalf("combined wave errs=(%v, %v, %v)", res1.err, res2.err, res3.err)
+	}
+	if res1.res.MatchedCount != 1 || res1.res.ModifiedCount != 0 {
+		t.Fatalf("num_noop result=(%d,%d), want (1,0)", res1.res.MatchedCount, res1.res.ModifiedCount)
+	}
+	if res2.res.MatchedCount != 1 || res2.res.ModifiedCount != 0 {
+		t.Fatalf("str_noop result=(%d,%d), want (1,0)", res2.res.MatchedCount, res2.res.ModifiedCount)
+	}
+	if res3.res.MatchedCount != 1 || res3.res.ModifiedCount != 1 {
+		t.Fatalf("num_upd result=(%d,%d), want (1,1)", res3.res.MatchedCount, res3.res.ModifiedCount)
+	}
+	rawUpd, err := col.Get([]byte("num_upd"))
+	if err != nil {
+		t.Fatalf("Get(num_upd): %v", err)
+	}
+	if string(rawUpd) != `{"_id":"num_upd","v":2}` {
+		t.Fatalf("num_upd stored=%q, want %q", string(rawUpd), `{"_id":"num_upd","v":2}`)
+	}
+}
+
 func BenchmarkNativeWireConcurrentMutate(b *testing.B) {
 	ctx := context.Background()
 	formats := []collections.DocumentFormat{

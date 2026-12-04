@@ -879,10 +879,11 @@ func fieldValueToTemplateV1PatchValue(v collections.FieldValue) (collections.Tem
 	case collections.FieldValueString:
 		return collections.TemplateV1PatchValue{Kind: collections.TemplateV1PatchValueString, Str: v.Str}, true
 	case collections.FieldValueRawJSON:
-		if !json.Valid(v.Bytes) {
+		trimmed := bytes.TrimSpace(v.Bytes)
+		if len(trimmed) == 0 || !json.Valid(trimmed) {
 			return collections.TemplateV1PatchValue{}, false
 		}
-		return collections.TemplateV1PatchValue{Kind: collections.TemplateV1PatchValueRawJSON, RawJSON: v.Bytes}, true
+		return collections.TemplateV1PatchValue{Kind: collections.TemplateV1PatchValueRawJSON, RawJSON: trimmed}, true
 	default:
 		return collections.TemplateV1PatchValue{}, false
 	}
@@ -928,7 +929,8 @@ func canBatchJSONSimpleSetMutation(mut collections.DocumentMutation) bool {
 				return false
 			}
 		case collections.FieldValueRawJSON:
-			if !json.Valid(op.Value.Bytes) {
+			trimmed := bytes.TrimSpace(op.Value.Bytes)
+			if len(trimmed) == 0 || !json.Valid(trimmed) {
 				return false
 			}
 		default:
@@ -1065,16 +1067,14 @@ func appendJSONFieldValue(dst []byte, v collections.FieldValue) []byte {
 			return append(dst, "true"...)
 		}
 		return append(dst, "false"...)
-	case collections.FieldValueInt32:
-		return strconv.AppendInt(dst, int64(int32(v.Int64)), 10)
-	case collections.FieldValueInt64:
+	case collections.FieldValueInt32, collections.FieldValueInt64:
 		return strconv.AppendInt(dst, v.Int64, 10)
 	case collections.FieldValueFloat64:
 		return strconv.AppendFloat(dst, v.Float64, 'g', -1, 64)
 	case collections.FieldValueString:
 		return appendJSONQuotedString(dst, v.Str)
 	case collections.FieldValueRawJSON:
-		return append(dst, v.Bytes...)
+		return append(dst, bytes.TrimSpace(v.Bytes)...)
 	default:
 		return append(dst, "null"...)
 	}
