@@ -540,6 +540,18 @@ func CompareValues(a, b Value, semantics NullSemantics) (int, bool) {
 		}
 		return 0, true
 	case 6:
+		if len(a.Bytes) != len(b.Bytes) {
+			if len(a.Bytes) < len(b.Bytes) {
+				return -1, true
+			}
+			return 1, true
+		}
+		if a.I64 != b.I64 {
+			if a.I64 < b.I64 {
+				return -1, true
+			}
+			return 1, true
+		}
 		return bytes.Compare(a.Bytes, b.Bytes), true
 	case 8:
 		return bytes.Compare(a.Bytes, b.Bytes), true
@@ -661,7 +673,7 @@ func HashValue(v Value) uint64 {
 	case KindString:
 		return xxh3.Hash(v.Bytes) ^ 0x9e3779b97f4a7c15
 	case KindBytes:
-		return xxh3.Hash(v.Bytes) ^ 0xc2b2ae3d27d4eb4f
+		return xxh3.Hash(v.Bytes) ^ (uint64(byte(v.I64)) * 0x9e3779b97f4a7c15) ^ 0xc2b2ae3d27d4eb4f
 	case KindArray:
 		h := uint64(0x517cc1b727220a95)
 		for i := range v.Elems {

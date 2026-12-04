@@ -2869,3 +2869,99 @@ func TestMongoGatewayAggregateReviewFixesRound14(t *testing.T) {
 		}
 	})
 }
+
+func TestMongoGatewayAggregateReviewFixesRound15(t *testing.T) {
+	_, client, cleanup := startOfficialDriverServerWithOptions(t, collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	// 1. String group _id "$items.sku" traverses arrays of embedded documents.
+	t.Run("GroupByDottedArrayPath", func(t *testing.T) {
+		coll := client.Database("r15agg").Collection("grp")
+		if _, err := coll.InsertMany(ctx, []any{
+			bson.D{{Key: "_id", Value: "1"}, {Key: "items", Value: bson.A{bson.D{{Key: "sku", Value: "a"}}}}},
+			bson.D{{Key: "_id", Value: "2"}, {Key: "items", Value: bson.A{bson.D{{Key: "sku", Value: "b"}}}}},
+		}); err != nil {
+			t.Fatalf("InsertMany: %v", err)
+		}
+		cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$group", Value: bson.D{
+				{Key: "_id", Value: "$items.sku"},
+				{Key: "n", Value: bson.D{{Key: "$sum", Value: int32(1)}}},
+			}}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate: %v", err)
+		}
+		var rows []bson.M
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("All: %v", err)
+		}
+		if len(rows) != 2 {
+			t.Fatalf("got %d groups, want 2: %+v", len(rows), rows)
+		}
+	})
+
+	// 2. Aggregation path traversal preserves nested array leaves ($items.tags -> [["red","blue"]]).
+	t.Run("PreserveNestedArrayLeaves", func(t *testing.T) {
+		coll := client.Database("r15agg").Collection("nested")
+		if _, err := coll.InsertMany(ctx, []any{
+			bson.D{{Key: "_id", Value: "1"}, {Key: "items", Value: bson.A{
+				bson.D{{Key: "tags", Value: bson.A{"red", "blue"}}},
+			}}},
+		}); err != nil {
+			t.Fatalf("InsertMany: %v", err)
+		}
+		cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$project", Value: bson.D{{Key: "_id", Value: int32(0)}, {Key: "copy", Value: "$items.tags"}}}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate: %v", err)
+		}
+		var rows []bson.M
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("All: %v", err)
+		}
+		if len(rows) != 1 {
+			t.Fatalf("got %d rows, want 1", len(rows))
+		}
+		outer, ok := rows[0]["copy"].(bson.A)
+		if !ok || len(outer) != 1 {
+			t.Fatalf("got copy=%T(%+v), want [[red blue]]", rows[0]["copy"], rows[0]["copy"])
+		}
+		inner, ok := outer[0].(bson.A)
+		if !ok || len(inner) != 2 || inner[0] != "red" || inner[1] != "blue" {
+			t.Fatalf("got inner=%T(%+v), want [red blue]", outer[0], outer[0])
+		}
+	})
+
+	// 3. Binary values with identical bytes but different subtypes do not collapse in $group.
+	t.Run("BinarySubtypeDistinguishedInGroup", func(t *testing.T) {
+		coll := client.Database("r15agg").Collection("binsub")
+		payload := []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+		if _, err := coll.InsertMany(ctx, []any{
+			bson.D{{Key: "_id", Value: "b0"}, {Key: "b", Value: bson.Binary{Subtype: 0, Data: payload}}},
+			bson.D{{Key: "_id", Value: "b4"}, {Key: "b", Value: bson.Binary{Subtype: 4, Data: payload}}},
+		}); err != nil {
+			t.Fatalf("InsertMany: %v", err)
+		}
+		cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$group", Value: bson.D{
+				{Key: "_id", Value: "$b"},
+				{Key: "n", Value: bson.D{{Key: "$sum", Value: int32(1)}}},
+			}}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate: %v", err)
+		}
+		var rows []bson.M
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("All: %v", err)
+		}
+		if len(rows) != 2 {
+			t.Fatalf("got %d groups, want 2 (subtypes 0 and 4 distinct): %+v", len(rows), rows)
+		}
+	})
+}

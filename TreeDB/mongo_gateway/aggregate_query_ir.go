@@ -1086,8 +1086,12 @@ func parseGroupStage(doc wire.Document) (*query.GroupBySpec, mongoAggregateGroup
 			case bson.TypeString:
 				s := val.StringValue()
 				if strings.HasPrefix(s, "$") && len(s) > 1 {
+					expr, err := compileMongoAggExpr(val)
+					if err != nil {
+						return nil, groupIDNone, bson.RawValue{}, nil, err
+					}
 					idKind = groupIDSingle
-					spec.Keys = []query.NamedExpr{{Name: "__treedb_group_id", Expr: query.Field(s[1:])}}
+					spec.Keys = []query.NamedExpr{{Name: "__treedb_group_id", Expr: expr}}
 				} else {
 					idKind = groupIDConst
 					constVal = cloneBSONRawValue(val)
@@ -1641,7 +1645,7 @@ func compileMongoAggExpr(val bson.RawValue) (*query.Expr, error) {
 			}
 			path := s[1:]
 			if dot := strings.IndexByte(path, '.'); dot > 0 && !strings.HasPrefix(path, "__treedb_") {
-				return query.Call("MONGO_PATH", query.Field(path[:dot]), query.Lit(query.StringValue(path[dot+1:]))), nil
+				return query.Call("MONGO_AGG_PATH", query.Field(path[:dot]), query.Lit(query.StringValue(path[dot+1:]))), nil
 			}
 			return query.Field(path), nil
 		}
