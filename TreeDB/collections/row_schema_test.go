@@ -1842,3 +1842,84 @@ func BenchmarkEngineRow_vs_Document(b *testing.B) {
 		b.ReportMetric(storedPerRow, "stored_bytes/row")
 	})
 }
+
+func TestEngineHybridNullableSidecarDirectTD1DNullAndMissingFlags(t *testing.T) {
+	// Unit-level parity with convertColumnDeclaredValue:
+	nullableCol := ColumnStoreColumn{Name: "score", Path: "score", ValueType: ColumnStoreValueInt64, Nullable: true}
+	nonNullCol := ColumnStoreColumn{Name: "req", Path: "req", ValueType: ColumnStoreValueInt64, Nullable: false}
+
+	missingVal, err := convertColumnDeclaredTemplateV1Value(nullableCol, nil, false)
+	if err != nil {
+		t.Fatalf("missing nullable value: %v", err)
+	}
+	if missingVal.Present || !missingVal.Null {
+		t.Fatalf("missing nullable value = %+v, want Present=false Null=true", missingVal)
+	}
+
+	explicitNullVal, err := convertColumnDeclaredTemplateV1Value(nullableCol, []byte{templateV1KindNull}, true)
+	if err != nil {
+		t.Fatalf("explicit null nullable value: %v", err)
+	}
+	if !explicitNullVal.Present || !explicitNullVal.Null {
+		t.Fatalf("explicit null nullable value = %+v, want Present=true Null=true", explicitNullVal)
+	}
+
+	if _, err := convertColumnDeclaredTemplateV1Value(nonNullCol, nil, false); err == nil {
+		t.Fatalf("expected error for missing non-null declared column")
+	}
+	if _, err := convertColumnDeclaredTemplateV1Value(nonNullCol, []byte{templateV1KindNull}, true); err == nil {
+		t.Fatalf("expected error for explicit null on non-null declared column")
+	}
+
+	// End-to-end EngineHybrid + RowSchema + nullable int64 sidecar insert with RowNull()
+	// and PatchRow(RowNull()) must publish cleanly without physical asset invariant failure.
+	_, mgr := openRowSchemaTestDB(t)
+	opts, err := NewHybridCollectionOptions(EnginePresetConfig{
+		DocumentFormat: DocumentFormatTemplateV1,
+		RowSchema: &RowSchema{
+			Columns: []RowColumnDef{
+				{Name: "id", Type: RowColInt64, Nullable: false},
+				{Name: "score", Type: RowColInt64, Nullable: true},
+			},
+		},
+		Columns: []ColumnStoreColumn{
+			{Name: "score", Path: "score", ValueType: ColumnStoreValueInt64, Nullable: true, Owner: TypedStorageOwnerColumnPart},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewHybridCollectionOptions: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&CollectionMeta{Name: "hybrid_nullable", Options: opts}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("hybrid_nullable")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	if _, err := col.InsertRowBatch(
+		[][]byte{[]byte("r1"), []byte("r2")},
+		[][]RowValue{
+			{RowInt64(1), RowNull()},
+			{RowInt64(2), RowInt64(99)},
+		},
+	); err != nil {
+		t.Fatalf("InsertRowBatch with RowNull on nullable hybrid sidecar: %v", err)
+	}
+	got1, found1, err := col.GetRow([]byte("r1"), nil)
+	if err != nil || !found1 {
+		t.Fatalf("GetRow r1: found=%v err=%v", found1, err)
+	}
+	if got1[0].Int64 != 1 || !got1[1].IsNull {
+		t.Fatalf("r1 = %+v, want (1, NULL)", got1)
+	}
+	if _, _, err := col.PatchRow([]byte("r2"), []RowFieldPatch{{Column: "score", Value: RowNull()}}); err != nil {
+		t.Fatalf("PatchRow r2 to RowNull on nullable hybrid sidecar: %v", err)
+	}
+	got2, found2, err := col.GetRow([]byte("r2"), nil)
+	if err != nil || !found2 {
+		t.Fatalf("GetRow r2: found=%v err=%v", found2, err)
+	}
+	if got2[0].Int64 != 2 || !got2[1].IsNull {
+		t.Fatalf("r2 = %+v, want (2, NULL)", got2)
+	}
+}

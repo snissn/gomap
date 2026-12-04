@@ -411,8 +411,20 @@ func columnStoreSupportsDirectTemplateV1Extract(cfg ColumnStoreConfig) bool {
 }
 
 func convertColumnDeclaredTemplateV1Value(col ColumnStoreColumn, raw []byte, found bool) (columnDeclaredValue, error) {
-	if !found || len(raw) == 0 || raw[0] == templateV1KindNull {
-		return columnDeclaredValue{Type: col.ValueType, Present: false}, nil
+	if !found {
+		if col.Nullable {
+			return columnDeclaredValue{Type: col.ValueType, Present: false, Null: true}, nil
+		}
+		return columnDeclaredValue{}, errors.New("missing non-null declared value")
+	}
+	if len(raw) == 0 {
+		return columnDeclaredValue{}, errors.New("malformed empty template-v1 value")
+	}
+	if raw[0] == templateV1KindNull {
+		if col.Nullable {
+			return columnDeclaredValue{Type: col.ValueType, Present: true, Null: true}, nil
+		}
+		return columnDeclaredValue{}, errors.New("missing non-null declared value")
 	}
 	val := columnDeclaredValue{Type: col.ValueType, Present: true}
 	kind := raw[0]
