@@ -122,6 +122,10 @@ func (c *Collection) ScanProjectedColumnsParallel(
 		return ColumnarBatchScanStats{}, err
 	}
 
+	if err := c.flushBufferedWrites(); err != nil {
+		return ColumnarBatchScanStats{}, err
+	}
+
 	view, closeView, err := c.prepareColumnPhysicalScanSnapshotViewWithContextAndSidecars(ctx, columnManifestScanNoSidecars())
 	if closeView != nil {
 		defer closeView()
