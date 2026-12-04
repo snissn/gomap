@@ -813,6 +813,42 @@ func TestPositionalArrayMutationsPreserveMixedOpOrder(t *testing.T) {
 			if len(a4) != 1 || asInt64Test(t, a4[0]) != 100 {
 				t.Fatalf("m4: got a=%#v, want [100]", a4)
 			}
+
+			// 5. Earlier operation shortens array so cached positional '$' index is out of bounds:
+			// {"a":[1,2]} filtered on a == 2, $set a = [5] followed by $set a.$ = 9 must fail
+			// and leave the stored document untouched across bson, json, and template-v1.
+			if _, err := col.Insert([]byte("m5"), encodePositionalTestDoc(t, format, `{"_id":"m5","a":[1,2]}`)); err != nil {
+				t.Fatalf("Insert m5: %v", err)
+			}
+			rawArray5 := func() FieldValue {
+				if format == DocumentFormatBSON {
+					tVal, data, err := bson.MarshalValue(bson.A{int64(5)})
+					if err != nil {
+						t.Fatalf("bson.MarshalValue: %v", err)
+					}
+					return FieldRawBSON(byte(tVal), data)
+				}
+				return FieldRawJSON([]byte("[5]"))
+			}()
+			_, err = col.MutateByFilter(context.Background(),
+				DocumentFilter{Predicates: []FieldPredicate{
+					{Field: "_id", Op: FilterOpEq, Value: FieldString("m5")},
+					{Field: "a", Op: FilterOpEq, Value: FieldInt64(2)},
+				}},
+				DocumentMutation{Ops: []FieldMutation{
+					{Op: FieldOpSet, Path: "a", Value: rawArray5},
+					{Op: FieldOpSet, Path: "a.$", Value: FieldInt64(9)},
+				}},
+				MutateByFilterOptions{},
+			)
+			if err == nil || !strings.Contains(err.Error(), "did not match any element") {
+				t.Fatalf("m5: expected out-of-bounds positional '$' error, got %v", err)
+			}
+			got5 := decodePositionalTestDocMap(t, col, format, []byte("m5"))
+			a5 := got5["a"].([]any)
+			if len(a5) != 2 || asInt64Test(t, a5[0]) != 1 || asInt64Test(t, a5[1]) != 2 {
+				t.Fatalf("m5: stored document was modified on error: got a=%#v, want [1, 2]", a5)
+			}
 		})
 	}
 }

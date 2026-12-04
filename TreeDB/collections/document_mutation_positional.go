@@ -647,6 +647,10 @@ func rewriteBSONArrayForPositional(
 		elemIdx++
 	}
 
+	if op.kind == positionalFirst && matchIdx >= elemIdx {
+		return nil, false, fmt.Errorf("collections: positional '$' operator did not match any element in %q", op.arrayKey)
+	}
+
 	var err error
 	out, err = bsoncore.AppendArrayEnd(out, arrStart)
 	if err != nil {
