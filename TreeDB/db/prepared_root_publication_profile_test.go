@@ -1,6 +1,7 @@
 package db
 
 import (
+	"fmt"
 	"math"
 	"testing"
 
@@ -140,5 +141,80 @@ func TestPreparedRootPublicationVisibleInstallRejectsManagerGrowthBeforePin(t *t
 	}
 	if got := database.valueLogManager.RegisteredFileCountNoRefresh(); got != registered {
 		t.Fatalf("failed visible install changed registered files: %d, want %d", got, registered)
+	}
+}
+
+func TestRootPublicationVisibleMembersCompactsOnOverlappingPrefixDrains(t *testing.T) {
+	runtime := &rootPublicationRuntimeV1{}
+	// Seed one overlapping member so visibleHead never catches up to len(visibleMembers).
+	runtime.visibleMembers = append(runtime.visibleMembers, &rootPublicationVisibleMemberV1{sequence: 1})
+	const total = 5000
+	for seq := uint64(2); seq <= total; seq++ {
+		runtime.visibleMembers = append(runtime.visibleMembers, &rootPublicationVisibleMemberV1{sequence: seq})
+		runtime.removeVisibleMember(seq - 1)
+	}
+	if active := len(runtime.visibleMembers) - runtime.visibleHead; active != 1 {
+		t.Fatalf("active visibleMembers=%d, want 1", active)
+	}
+	if len(runtime.visibleMembers) > 128 || cap(runtime.visibleMembers) > 256 {
+		t.Fatalf("visibleMembers did not compact: len=%d head=%d cap=%d", len(runtime.visibleMembers), runtime.visibleHead, cap(runtime.visibleMembers))
+	}
+	if got := runtime.visibleMember(total); got == nil || got.sequence != total {
+		t.Fatalf("latest visibleMember(%d)=%v, want sequence %d", total, got, total)
+	}
+	runtime.removeVisibleMember(total)
+	if len(runtime.visibleMembers) != 0 || runtime.visibleHead != 0 {
+		t.Fatalf("after final drain: len=%d head=%d, want 0, 0", len(runtime.visibleMembers), runtime.visibleHead)
+	}
+}
+
+func TestPreparedRootPublicationBaseProfileBoundedAfterManySealedCommits(t *testing.T) {
+	dir := t.TempDir()
+	database, err := Open(Options{
+		Dir:                    dir,
+		DisableBackgroundPrune: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	const commits = 600
+	for i := 0; i < commits; i++ {
+		key := []byte(fmt.Sprintf("k-%06d", i))
+		val := []byte(fmt.Sprintf("v-%06d", i))
+		if err := database.Set(key, val); err != nil {
+			t.Fatalf("Set %d: %v", i, err)
+		}
+		if (i+1)%100 == 0 {
+			if err := database.Checkpoint(); err != nil {
+				t.Fatalf("Checkpoint %d: %v", i, err)
+			}
+		}
+	}
+	if err := database.Checkpoint(); err != nil {
+		t.Fatalf("final Checkpoint: %v", err)
+	}
+
+	database.writeMu.Lock()
+	profile := database.PreparedRootPublicationBaseProfile()
+	var vmLen, vmCap, vmHead int
+	if database.rootPublication != nil {
+		database.rootPublication.mu.Lock()
+		vmLen = len(database.rootPublication.visibleMembers)
+		vmCap = cap(database.rootPublication.visibleMembers)
+		vmHead = database.rootPublication.visibleHead
+		database.rootPublication.mu.Unlock()
+	}
+	database.writeMu.Unlock()
+
+	if profile.VisibleMembers != 0 || profile.AllocatorDebt != 0 || profile.Seals != 0 || profile.SealPrefixEntries != 0 {
+		t.Fatalf("sealed profile retained unpruned runtime state after %d commits: %+v", commits, profile)
+	}
+	if profile.VisibleResources > 16 {
+		t.Fatalf("VisibleResources=%d after %d commits, want bounded O(active files)", profile.VisibleResources, commits)
+	}
+	if vmLen != 0 || vmHead != 0 || vmCap > 256 {
+		t.Fatalf("visibleMembers backing grew unboundedly: len=%d head=%d cap=%d", vmLen, vmHead, vmCap)
 	}
 }

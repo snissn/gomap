@@ -45,6 +45,8 @@ type nativeJSONTxnBinding struct {
 	learnTemplates     bool
 	primaryOnlyBSONSet bool
 	trustedBSON        bool
+	docCountDelta      int64
+	docCountInvalidate bool
 	singlePlan         nativeJSONLogicalInsert
 	singleMutation     [1]memtable.COWMutation
 	singleEffect       [1]txnhistory.Effect
@@ -936,10 +938,45 @@ func (t *NativeJSONTxn) commitNativePlanWithJournal(sealed bool, apply *nativeCo
 		// ownership, the original native descriptor is still cancelled below.
 		t.bindings[0].plan.custody = nil
 	}
+	var countCoordBuf [2]*collectionSchemaCoordinator
+	var countCoords []*collectionSchemaCoordinator
+	if t.count <= len(countCoordBuf) {
+		countCoords = countCoordBuf[:t.count]
+	} else {
+		countCoords = make([]*collectionSchemaCoordinator, t.count)
+	}
+	for i := 0; i < t.count; i++ {
+		g := &t.bindings[i]
+		if g.docCountDelta == 0 && !g.docCountInvalidate {
+			continue
+		}
+		if coord := collectionSchemaCoordinatorForDBCollection(t.db, g.name); coord != nil {
+			coord.liveDocCount.beginMutation()
+			countCoords[i] = coord
+		}
+	}
 	t.custody = nil
 	committing = native
 	result, err := t.core.CommitNative(native, intent, sync)
 	committing = nil
+	for i := 0; i < t.count; i++ {
+		coord := countCoords[i]
+		if coord == nil {
+			continue
+		}
+		g := &t.bindings[i]
+		if err == nil {
+			if g.docCountInvalidate {
+				coord.liveDocCount.endMutationInvalidate()
+			} else {
+				coord.liveDocCount.endMutation(g.docCountDelta)
+			}
+		} else if result.Assigned || result.LogicalInstalled || result.Uncertain || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous) {
+			coord.liveDocCount.endMutationInvalidate()
+		} else {
+			coord.liveDocCount.endMutationNoop()
+		}
+	}
 	if journal != nil && journal.requested {
 		journal.completion = result.Journal
 	}

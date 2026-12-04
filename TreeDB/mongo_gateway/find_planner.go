@@ -37,6 +37,12 @@ const (
 	findPredicateNE
 	findPredicateNIN
 	findPredicateExists
+	findPredicateRegex
+	findPredicateElemMatch
+	findPredicateSize
+	findPredicateType
+	findPredicateAll
+	findPredicateMod
 )
 
 type findPredicate struct {
@@ -48,6 +54,9 @@ type findPredicate struct {
 	// negate is used only for field-level $not.  It deliberately remains a
 	// residual predicate: no complement/index-union claim is safe here.
 	negate bool
+	// tier2 holds pre-parsed state for Tier 2 operators ($regex, $elemMatch,
+	// $size, $type, $all, $mod). Nil for all Tier 1 predicates.
+	tier2 *findTier2Spec
 }
 
 type findSort struct {
@@ -79,35 +88,54 @@ type findPlan struct {
 	stats       *findExecutionStats
 }
 
-// cloneFindPlanForCursor detaches predicate BSON values from the wire command
-// buffer before a getMore may reuse that buffer on another request.
-func cloneFindPlanForCursor(plan findPlan) findPlan {
-	clonePredicates := func(in []findPredicate) []findPredicate {
-		out := make([]findPredicate, len(in))
-		for i := range in {
-			out[i] = in[i]
-			// Compound canonicalization is a request-local planning cache. It
-			// points at command-buffer BSON and is neither needed nor safe to
-			// retain in an ID cursor.
-			out[i].compoundCanonicalValues = nil
-			out[i].compoundCanonicalized = false
+func cloneFindPredicatesForCursor(in []findPredicate) []findPredicate {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]findPredicate, len(in))
+	for i := range in {
+		out[i] = in[i]
+		// Compound canonicalization is a request-local planning cache. It
+		// points at command-buffer BSON and is neither needed nor safe to
+		// retain in an ID cursor.
+		out[i].compoundCanonicalValues = nil
+		out[i].compoundCanonicalized = false
+		if len(in[i].values) > 0 {
 			out[i].values = make([]bson.RawValue, len(in[i].values))
 			for j := range in[i].values {
 				out[i].values[j] = in[i].values[j]
 				out[i].values[j].Value = bytes.Clone(in[i].values[j].Value)
 			}
+		} else {
+			out[i].values = nil
 		}
-		return out
+		if in[i].tier2 != nil {
+			out[i].tier2 = cloneFindTier2Spec(in[i].tier2)
+		}
 	}
+	return out
+}
+
+// cloneFindPlanForCursor detaches predicate BSON values from the wire command
+// buffer before a getMore may reuse that buffer on another request.
+func cloneFindPlanForCursor(plan findPlan) findPlan {
 	out := plan
-	out.predicates = clonePredicates(plan.predicates)
-	out.orBranches = make([][]findPredicate, len(plan.orBranches))
-	for i := range plan.orBranches {
-		out.orBranches[i] = clonePredicates(plan.orBranches[i])
+	out.predicates = cloneFindPredicatesForCursor(plan.predicates)
+	if len(plan.orBranches) > 0 {
+		out.orBranches = make([][]findPredicate, len(plan.orBranches))
+		for i := range plan.orBranches {
+			out.orBranches[i] = cloneFindPredicatesForCursor(plan.orBranches[i])
+		}
+	} else {
+		out.orBranches = nil
 	}
-	out.norBranches = make([][]findPredicate, len(plan.norBranches))
-	for i := range plan.norBranches {
-		out.norBranches[i] = clonePredicates(plan.norBranches[i])
+	if len(plan.norBranches) > 0 {
+		out.norBranches = make([][]findPredicate, len(plan.norBranches))
+		for i := range plan.norBranches {
+			out.norBranches[i] = cloneFindPredicatesForCursor(plan.norBranches[i])
+		}
+	} else {
+		out.norBranches = nil
 	}
 	out.sort.terms = append([]findSortTerm(nil), plan.sort.terms...)
 	out.hint.components = append([]collections.IndexComponent(nil), plan.hint.components...)
@@ -150,14 +178,7 @@ func findPlanCursorRetainedBytes(plan findPlan) int {
 		bytes += len(value)
 	}
 	add := func(predicates []findPredicate) {
-		bytes += len(predicates) * int(unsafe.Sizeof(findPredicate{}))
-		for _, predicate := range predicates {
-			bytes += len(predicate.values) * int(unsafe.Sizeof(bson.RawValue{}))
-			addString(predicate.field)
-			for _, value := range predicate.values {
-				bytes += len(value.Value)
-			}
-		}
+		bytes += findPredicatesRetainedBytes(predicates, addString)
 	}
 	add(plan.predicates)
 	for _, branch := range plan.orBranches {
@@ -176,6 +197,21 @@ func findPlanCursorRetainedBytes(plan findPlan) int {
 	addString(plan.hint.name)
 	for _, component := range plan.hint.components {
 		addString(component.Field)
+	}
+	return bytes
+}
+
+func findPredicatesRetainedBytes(predicates []findPredicate, addString func(string)) int {
+	bytes := len(predicates) * int(unsafe.Sizeof(findPredicate{}))
+	for _, predicate := range predicates {
+		bytes += len(predicate.values) * int(unsafe.Sizeof(bson.RawValue{}))
+		addString(predicate.field)
+		for _, value := range predicate.values {
+			bytes += len(value.Value)
+		}
+		if predicate.tier2 != nil {
+			bytes += findTier2SpecRetainedBytes(predicate.tier2, addString)
+		}
 	}
 	return bytes
 }
@@ -921,9 +957,9 @@ func storedDocumentMatchesPredicates(stored []byte, predicates []findPredicate) 
 	remainingDecimal128Normalizations := mongoQueryMaxDecimal128Normalizations
 	for _, pred := range predicates {
 		// The JSON bridge fast path cannot soundly distinguish missing from null
-		// for these operators. Fall back to BSON materialization rather than
-		// risking a false match or rejection.
-		if pred.negate || pred.op == findPredicateNE || pred.op == findPredicateNIN || pred.op == findPredicateExists {
+		// or evaluate Tier 2 BSON-typed/array predicates. Fall back to BSON
+		// materialization rather than risking a false match or rejection.
+		if pred.negate || pred.op == findPredicateNE || pred.op == findPredicateNIN || pred.op == findPredicateExists || pred.op >= findPredicateRegex {
 			return false, false, nil
 		}
 		if isRangePredicate(pred.op) {
@@ -1241,7 +1277,7 @@ func findPlanHasDirectCandidate(meta collections.CollectionMeta, predicates []fi
 			}
 			continue
 		}
-		if pred.negate || !isRangePredicate(pred.op) {
+		if pred.negate || (!isRangePredicate(pred.op) && !predicateHasRegexPrefixRange(pred)) {
 			continue
 		}
 		for _, idx := range meta.Indexes {
@@ -1315,7 +1351,7 @@ func indexedFindStage(plan findPlan, idx collections.IndexDefinition) string {
 		if pred.field != idx.Field {
 			continue
 		}
-		if !pred.negate && isRangePredicate(pred.op) {
+		if !pred.negate && (isRangePredicate(pred.op) || predicateHasRegexPrefixRange(pred)) {
 			return "secondary_range_lookup"
 		}
 		if !pred.negate && (pred.op == findPredicateEq || pred.op == findPredicateIn) {
@@ -1729,7 +1765,29 @@ func indexRangeOptionsForPredicates(predicates []findPredicate, idx collections.
 	var lower, upper indexRangeCandidateBound
 	found := false
 	for _, pred := range predicates {
-		if pred.field != idx.Field || pred.negate || !isRangePredicate(pred.op) {
+		if pred.field != idx.Field || pred.negate {
+			continue
+		}
+		if predicateHasRegexPrefixRange(pred) {
+			prefixLower, prefixUpper, hasUpper, ok := regexPrefixIndexRangeBounds(pred, idx.ValueType)
+			if !ok {
+				continue
+			}
+			found = true
+			var err error
+			lower, err = stricterLowerIndexBound(idx.ValueType, lower, prefixLower)
+			if err != nil {
+				return collections.IndexRangeOptions{}, true, false, err
+			}
+			if hasUpper {
+				upper, err = stricterUpperIndexBound(idx.ValueType, upper, prefixUpper)
+				if err != nil {
+					return collections.IndexRangeOptions{}, true, false, err
+				}
+			}
+			continue
+		}
+		if !isRangePredicate(pred.op) {
 			continue
 		}
 		found = true
@@ -1954,10 +2012,14 @@ func parseFindPredicates(filter wire.Document) ([]findPredicate, error) {
 }
 
 func parseFindFilter(filter wire.Document) ([]findPredicate, [][]findPredicate, [][]findPredicate, error) {
+	budget := findPredicateParseBudget{remaining: mongoQueryMaxBooleanPredicates}
+	return parseFindFilterWithBudget(filter, &budget, 0)
+}
+
+func parseFindFilterWithBudget(filter wire.Document, budget *findPredicateParseBudget, depth int) ([]findPredicate, [][]findPredicate, [][]findPredicate, error) {
 	if filter == nil {
 		return nil, nil, nil, nil
 	}
-	budget := findPredicateParseBudget{remaining: mongoQueryMaxBooleanPredicates}
 	var predicates []findPredicate
 	var valBuf []bson.RawValue
 	var orBranches [][]findPredicate
@@ -1971,7 +2033,7 @@ func parseFindFilter(filter wire.Document) ([]findPredicate, [][]findPredicate, 
 			if orBranches != nil {
 				return errors.New("Mongo gateway find supports only one top-level $or")
 			}
-			orBranches, err = parseBooleanBranches(elem.Value(), "$or", &budget)
+			orBranches, err = parseBooleanBranches(elem.Value(), "$or", budget, depth)
 			if err != nil {
 				return err
 			}
@@ -1981,14 +2043,14 @@ func parseFindFilter(filter wire.Document) ([]findPredicate, [][]findPredicate, 
 			if norBranches != nil {
 				return errors.New("Mongo gateway find supports only one top-level $nor")
 			}
-			norBranches, err = parseBooleanBranches(elem.Value(), "$nor", &budget)
+			norBranches, err = parseBooleanBranches(elem.Value(), "$nor", budget, depth)
 			if err != nil {
 				return err
 			}
 			return nil
 		}
 		if key == "$and" {
-			parsed, err := parseAndPredicates(elem.Value(), &budget)
+			parsed, err := parseAndPredicates(elem.Value(), budget, depth)
 			if err != nil {
 				return err
 			}
@@ -1999,7 +2061,7 @@ func parseFindFilter(filter wire.Document) ([]findPredicate, [][]findPredicate, 
 			return fmt.Errorf("Mongo gateway find does not support query operator %q", key)
 		}
 		before := len(predicates)
-		predicates, valBuf, err = appendFieldPredicates(predicates, valBuf, key, elem.Value())
+		predicates, valBuf, err = appendFieldPredicatesWithBudget(predicates, valBuf, key, elem.Value(), budget, depth)
 		if err != nil {
 			return err
 		}
@@ -2065,7 +2127,7 @@ func validateFindPredicateWork(predicates []findPredicate, orBranches, norBranch
 	return nil
 }
 
-func parseFindPredicateDocument(doc wire.Document, budget *findPredicateParseBudget) ([]findPredicate, error) {
+func parseFindPredicateDocument(doc wire.Document, budget *findPredicateParseBudget, depth int) ([]findPredicate, error) {
 	var out []findPredicate
 	var valBuf []bson.RawValue
 	err := forEachBoundedBSONDocumentElement(bson.Raw(doc), mongoQueryMaxBooleanPredicates, errFindPredicateCap, func(elem bson.RawElement) error {
@@ -2075,7 +2137,7 @@ func parseFindPredicateDocument(doc wire.Document, budget *findPredicateParseBud
 		}
 		value := elem.Value()
 		if key == "$and" {
-			preds, err := parseAndPredicates(value, budget)
+			preds, err := parseAndPredicates(value, budget, depth)
 			if err != nil {
 				return err
 			}
@@ -2083,7 +2145,7 @@ func parseFindPredicateDocument(doc wire.Document, budget *findPredicateParseBud
 			return nil
 		}
 		before := len(out)
-		out, valBuf, err = appendFieldPredicates(out, valBuf, key, value)
+		out, valBuf, err = appendFieldPredicatesWithBudget(out, valBuf, key, value, budget, depth)
 		if err != nil {
 			return err
 		}
@@ -2098,7 +2160,7 @@ func parseFindPredicateDocument(doc wire.Document, budget *findPredicateParseBud
 	return out, nil
 }
 
-func parseAndPredicates(value bson.RawValue, budget *findPredicateParseBudget) ([]findPredicate, error) {
+func parseAndPredicates(value bson.RawValue, budget *findPredicateParseBudget, depth int) ([]findPredicate, error) {
 	array, ok := value.ArrayOK()
 	if !ok {
 		return nil, errors.New("Mongo gateway $and must be an array")
@@ -2119,7 +2181,7 @@ func parseAndPredicates(value bson.RawValue, budget *findPredicateParseBudget) (
 		if !ok {
 			return nil, fmt.Errorf("Mongo gateway $and[%d] must be a document", i)
 		}
-		preds, err := parseFindPredicateDocument(wire.Document(doc), budget)
+		preds, err := parseFindPredicateDocument(wire.Document(doc), budget, depth)
 		if err != nil {
 			return nil, err
 		}
@@ -2130,10 +2192,10 @@ func parseAndPredicates(value bson.RawValue, budget *findPredicateParseBudget) (
 
 func parseOrPredicates(value bson.RawValue) ([][]findPredicate, error) {
 	budget := findPredicateParseBudget{remaining: mongoQueryMaxBooleanPredicates}
-	return parseBooleanBranches(value, "$or", &budget)
+	return parseBooleanBranches(value, "$or", &budget, 0)
 }
 
-func parseBooleanBranches(value bson.RawValue, operator string, budget *findPredicateParseBudget) ([][]findPredicate, error) {
+func parseBooleanBranches(value bson.RawValue, operator string, budget *findPredicateParseBudget, depth int) ([][]findPredicate, error) {
 	array, ok := value.ArrayOK()
 	if !ok {
 		return nil, fmt.Errorf("Mongo gateway %s must be an array", operator)
@@ -2151,7 +2213,7 @@ func parseBooleanBranches(value bson.RawValue, operator string, budget *findPred
 		if !ok {
 			return nil, fmt.Errorf("Mongo gateway %s[%d] must be a document", operator, i)
 		}
-		predicates, err := parseFindPredicateDocument(wire.Document(doc), budget)
+		predicates, err := parseFindPredicateDocument(wire.Document(doc), budget, depth)
 		if err != nil {
 			return nil, err
 		}
@@ -2262,7 +2324,7 @@ var (
 )
 
 const (
-	findOpBitIn uint16 = 1 << iota
+	findOpBitIn uint32 = 1 << iota
 	findOpBitNIN
 	findOpBitNE
 	findOpBitExists
@@ -2271,6 +2333,14 @@ const (
 	findOpBitGTE
 	findOpBitLT
 	findOpBitLTE
+	findOpBitRegex
+	findOpBitOptions
+	findOpBitElemMatch
+	findOpBitSize
+	findOpBitType
+	findOpBitAll
+	findOpBitMod
+	findOpBitEq
 )
 
 func parseFieldPredicate(field string, value bson.RawValue) ([]findPredicate, error) {
@@ -2279,8 +2349,43 @@ func parseFieldPredicate(field string, value bson.RawValue) ([]findPredicate, er
 }
 
 func appendFieldPredicates(dst []findPredicate, valBuf []bson.RawValue, field string, value bson.RawValue) ([]findPredicate, []bson.RawValue, error) {
+	budget := findPredicateParseBudget{remaining: mongoQueryMaxBooleanPredicates}
+	return appendFieldPredicatesWithBudget(dst, valBuf, field, value, &budget, 0)
+}
+
+func appendFieldPredicatesWithBudget(dst []findPredicate, valBuf []bson.RawValue, field string, value bson.RawValue, budget *findPredicateParseBudget, depth int) ([]findPredicate, []bson.RawValue, error) {
 	if err := validateMongoDocumentPath(field); err != nil {
 		return nil, nil, fmt.Errorf("Mongo gateway unsupported find predicate %q: %w", field, err)
+	}
+	if value.Type == bson.TypeRegex {
+		pattern, options, ok := value.RegexOK()
+		if !ok {
+			return nil, nil, fmt.Errorf("Mongo gateway find field %q has invalid BSON regex", field)
+		}
+		entry, err := compileCachedRegex(pattern, options)
+		if err != nil {
+			return nil, nil, err
+		}
+		if cap(dst) == 0 {
+			dst = make([]findPredicate, 0, 1)
+		}
+		pred := findPredicate{
+			field: field,
+			op:    findPredicateRegex,
+			tier2: &findTier2Spec{regex: entry},
+		}
+		// Preserve TypeRegex raw value on _id literals so write-path
+		// validateMongoWritePlan continues to reject {_id: bson.Regex{...}}.
+		if field == "_id" {
+			if cap(valBuf) == 0 {
+				valBuf = make([]bson.RawValue, 0, 1)
+			}
+			valStart := len(valBuf)
+			valBuf = append(valBuf, value)
+			pred.values = valBuf[valStart : valStart+1 : valStart+1]
+		}
+		dst = append(dst, pred)
+		return dst, valBuf, nil
 	}
 	if doc, ok := value.DocumentOK(); ok {
 		isOperatorDoc, opCount, err := operatorDocument(doc)
@@ -2305,135 +2410,7 @@ func appendFieldPredicates(dst []findPredicate, valBuf []bson.RawValue, field st
 		if cap(valBuf) == 0 && opCount > 0 {
 			valBuf = make([]bson.RawValue, 0, opCount)
 		}
-		var seenOps uint16
-		err = forEachBoundedBSONDocumentElement(doc, mongoQueryMaxBooleanPredicates, errFindPredicateCap, func(elem bson.RawElement) error {
-			opBytes, err := bsoncore.Element(elem).KeyBytesErr()
-			if err != nil {
-				return err
-			}
-			opValue := elem.Value()
-			switch string(opBytes) {
-			case "$in":
-				if seenOps&findOpBitIn != 0 {
-					return fmt.Errorf("Mongo gateway find field %q repeats operator %q", field, "$in")
-				}
-				seenOps |= findOpBitIn
-				array, ok := opValue.ArrayOK()
-				if !ok {
-					return fmt.Errorf("Mongo gateway find field %q $in must be an array", field)
-				}
-				values, err := array.Values()
-				if err != nil {
-					return err
-				}
-				dst = append(dst, findPredicate{field: field, op: findPredicateIn, values: values})
-			case "$nin":
-				if seenOps&findOpBitNIN != 0 {
-					return fmt.Errorf("Mongo gateway find field %q repeats operator %q", field, "$nin")
-				}
-				seenOps |= findOpBitNIN
-				array, ok := opValue.ArrayOK()
-				if !ok {
-					return fmt.Errorf("Mongo gateway find field %q $nin must be an array", field)
-				}
-				values, err := boundedBSONArrayValues(array, mongoQueryMaxNegativeChoices, "$nin")
-				if err != nil {
-					return err
-				}
-				dst = append(dst, findPredicate{field: field, op: findPredicateNIN, values: values})
-			case "$ne":
-				if seenOps&findOpBitNE != 0 {
-					return fmt.Errorf("Mongo gateway find field %q repeats operator %q", field, "$ne")
-				}
-				seenOps |= findOpBitNE
-				valStart := len(valBuf)
-				valBuf = append(valBuf, opValue)
-				dst = append(dst, findPredicate{field: field, op: findPredicateNE, values: valBuf[valStart : valStart+1 : valStart+1]})
-			case "$exists":
-				if seenOps&findOpBitExists != 0 {
-					return fmt.Errorf("Mongo gateway find field %q repeats operator %q", field, "$exists")
-				}
-				seenOps |= findOpBitExists
-				exists, ok := opValue.BooleanOK()
-				if !ok {
-					return fmt.Errorf("Mongo gateway find field %q $exists must be boolean", field)
-				}
-				raw := bsonBoolFalseBytes
-				if exists {
-					raw = bsonBoolTrueBytes
-				}
-				valStart := len(valBuf)
-				valBuf = append(valBuf, bson.RawValue{Type: bson.TypeBoolean, Value: raw})
-				dst = append(dst, findPredicate{field: field, op: findPredicateExists, values: valBuf[valStart : valStart+1 : valStart+1]})
-			case "$not":
-				if seenOps&findOpBitNot != 0 {
-					return fmt.Errorf("Mongo gateway find field %q repeats operator %q", field, "$not")
-				}
-				seenOps |= findOpBitNot
-				notDoc, ok := opValue.DocumentOK()
-				if !ok {
-					return fmt.Errorf("Mongo gateway find field %q $not must be an operator document", field)
-				}
-				if err := validateNotOperandWork(notDoc); err != nil {
-					return err
-				}
-				var innerPredBuf [2]findPredicate
-				var innerValBuf [2]bson.RawValue
-				inner, _, err := appendFieldPredicates(innerPredBuf[:0], innerValBuf[:0], field, bson.RawValue{Type: bson.TypeEmbeddedDocument, Value: notDoc})
-				if err != nil || len(inner) != 1 || inner[0].negate || !findPredicateSupportsNot(inner[0].op) {
-					if err != nil {
-						return err
-					}
-					return fmt.Errorf("Mongo gateway find field %q $not requires one supported operator", field)
-				}
-				if len(inner[0].values) == 1 && &inner[0].values[0] == &innerValBuf[0] {
-					valStart := len(valBuf)
-					valBuf = append(valBuf, inner[0].values[0])
-					inner[0].values = valBuf[valStart : valStart+1 : valStart+1]
-				}
-				inner[0].negate = true
-				dst = append(dst, inner[0])
-			case "$gt":
-				if seenOps&findOpBitGT != 0 {
-					return fmt.Errorf("Mongo gateway find field %q repeats operator %q", field, "$gt")
-				}
-				seenOps |= findOpBitGT
-				valStart := len(valBuf)
-				valBuf = append(valBuf, opValue)
-				dst = append(dst, findPredicate{field: field, op: findPredicateGT, values: valBuf[valStart : valStart+1 : valStart+1]})
-			case "$gte":
-				if seenOps&findOpBitGTE != 0 {
-					return fmt.Errorf("Mongo gateway find field %q repeats operator %q", field, "$gte")
-				}
-				seenOps |= findOpBitGTE
-				valStart := len(valBuf)
-				valBuf = append(valBuf, opValue)
-				dst = append(dst, findPredicate{field: field, op: findPredicateGTE, values: valBuf[valStart : valStart+1 : valStart+1]})
-			case "$lt":
-				if seenOps&findOpBitLT != 0 {
-					return fmt.Errorf("Mongo gateway find field %q repeats operator %q", field, "$lt")
-				}
-				seenOps |= findOpBitLT
-				valStart := len(valBuf)
-				valBuf = append(valBuf, opValue)
-				dst = append(dst, findPredicate{field: field, op: findPredicateLT, values: valBuf[valStart : valStart+1 : valStart+1]})
-			case "$lte":
-				if seenOps&findOpBitLTE != 0 {
-					return fmt.Errorf("Mongo gateway find field %q repeats operator %q", field, "$lte")
-				}
-				seenOps |= findOpBitLTE
-				valStart := len(valBuf)
-				valBuf = append(valBuf, opValue)
-				dst = append(dst, findPredicate{field: field, op: findPredicateLTE, values: valBuf[valStart : valStart+1 : valStart+1]})
-			default:
-				return fmt.Errorf("Mongo gateway unsupported find operator %q", string(opBytes))
-			}
-			return nil
-		})
-		if err != nil {
-			return nil, nil, err
-		}
-		return dst, valBuf, nil
+		return appendOperatorDocumentPredicates(dst, valBuf, field, doc, budget, depth, false)
 	}
 	if cap(dst) == 0 {
 		dst = make([]findPredicate, 0, 1)
@@ -2447,32 +2424,337 @@ func appendFieldPredicates(dst []findPredicate, valBuf []bson.RawValue, field st
 	return dst, valBuf, nil
 }
 
-// validateNotOperandWork admits the raw array before the recursive parser can
-// call RawArray.Values for the only supported $not inner predicate.
-func validateNotOperandWork(doc bson.Raw) error {
-	var op string
-	var value bson.RawValue
-	count := 0
-	err := forEachBoundedBSONDocumentElement(doc, 1, errFindNotSingleOperator, func(elem bson.RawElement) error {
-		var err error
-		op, err = elem.KeyErr()
+func appendOperatorDocumentPredicates(dst []findPredicate, valBuf []bson.RawValue, field string, doc bson.Raw, budget *findPredicateParseBudget, depth int, allowEq bool) ([]findPredicate, []bson.RawValue, error) {
+	var (
+		seenOps         uint32
+		hasRegex        bool
+		hasOptions      bool
+		regexPattern    string
+		regexOptions    string
+		regexFromRaw    bool
+		regexRawOptions string
+	)
+	err := forEachBoundedBSONDocumentElement(doc, mongoQueryMaxBooleanPredicates, errFindPredicateCap, func(elem bson.RawElement) error {
+		opBytes, err := bsoncore.Element(elem).KeyBytesErr()
 		if err != nil {
 			return err
 		}
-		value = elem.Value()
+		opValue := elem.Value()
+		switch string(opBytes) {
+		case "$eq":
+			if !allowEq {
+				return fmt.Errorf("Mongo gateway unsupported find operator %q", "$eq")
+			}
+			if seenOps&findOpBitEq != 0 {
+				return fmt.Errorf("Mongo gateway find field %q repeats operator %q", field, "$eq")
+			}
+			seenOps |= findOpBitEq
+			valStart := len(valBuf)
+			valBuf = append(valBuf, opValue)
+			dst = append(dst, findPredicate{field: field, op: findPredicateEq, values: valBuf[valStart : valStart+1 : valStart+1]})
+		case "$in":
+			if seenOps&findOpBitIn != 0 {
+				return fmt.Errorf("Mongo gateway find field %q repeats operator %q", field, "$in")
+			}
+			seenOps |= findOpBitIn
+			array, ok := opValue.ArrayOK()
+			if !ok {
+				return fmt.Errorf("Mongo gateway find field %q $in must be an array", field)
+			}
+			values, err := array.Values()
+			if err != nil {
+				return err
+			}
+			dst = append(dst, findPredicate{field: field, op: findPredicateIn, values: values})
+		case "$nin":
+			if seenOps&findOpBitNIN != 0 {
+				return fmt.Errorf("Mongo gateway find field %q repeats operator %q", field, "$nin")
+			}
+			seenOps |= findOpBitNIN
+			array, ok := opValue.ArrayOK()
+			if !ok {
+				return fmt.Errorf("Mongo gateway find field %q $nin must be an array", field)
+			}
+			values, err := boundedBSONArrayValues(array, mongoQueryMaxNegativeChoices, "$nin")
+			if err != nil {
+				return err
+			}
+			dst = append(dst, findPredicate{field: field, op: findPredicateNIN, values: values})
+		case "$ne":
+			if seenOps&findOpBitNE != 0 {
+				return fmt.Errorf("Mongo gateway find field %q repeats operator %q", field, "$ne")
+			}
+			seenOps |= findOpBitNE
+			valStart := len(valBuf)
+			valBuf = append(valBuf, opValue)
+			dst = append(dst, findPredicate{field: field, op: findPredicateNE, values: valBuf[valStart : valStart+1 : valStart+1]})
+		case "$exists":
+			if seenOps&findOpBitExists != 0 {
+				return fmt.Errorf("Mongo gateway find field %q repeats operator %q", field, "$exists")
+			}
+			seenOps |= findOpBitExists
+			exists, ok := opValue.BooleanOK()
+			if !ok {
+				return fmt.Errorf("Mongo gateway find field %q $exists must be boolean", field)
+			}
+			raw := bsonBoolFalseBytes
+			if exists {
+				raw = bsonBoolTrueBytes
+			}
+			valStart := len(valBuf)
+			valBuf = append(valBuf, bson.RawValue{Type: bson.TypeBoolean, Value: raw})
+			dst = append(dst, findPredicate{field: field, op: findPredicateExists, values: valBuf[valStart : valStart+1 : valStart+1]})
+		case "$not":
+			if seenOps&findOpBitNot != 0 {
+				return fmt.Errorf("Mongo gateway find field %q repeats operator %q", field, "$not")
+			}
+			seenOps |= findOpBitNot
+			if opValue.Type == bson.TypeRegex {
+				pattern, options, ok := opValue.RegexOK()
+				if !ok {
+					return fmt.Errorf("Mongo gateway find field %q $not has invalid BSON regex", field)
+				}
+				entry, err := compileCachedRegex(pattern, options)
+				if err != nil {
+					return err
+				}
+				dst = append(dst, findPredicate{
+					field:  field,
+					op:     findPredicateRegex,
+					negate: true,
+					tier2:  &findTier2Spec{regex: entry},
+				})
+				return nil
+			}
+			notDoc, ok := opValue.DocumentOK()
+			if !ok {
+				return fmt.Errorf("Mongo gateway find field %q $not must be an operator document", field)
+			}
+			if err := validateNotOperandWork(notDoc); err != nil {
+				return err
+			}
+			var innerPredBuf [2]findPredicate
+			var innerValBuf [2]bson.RawValue
+			inner, _, err := appendOperatorDocumentPredicates(innerPredBuf[:0], innerValBuf[:0], field, notDoc, budget, depth, allowEq)
+			if err != nil || len(inner) != 1 || inner[0].negate || !findPredicateSupportsNot(inner[0].op) {
+				if err != nil {
+					return err
+				}
+				return fmt.Errorf("Mongo gateway find field %q $not requires one supported operator", field)
+			}
+			if len(inner[0].values) == 1 && &inner[0].values[0] == &innerValBuf[0] {
+				valStart := len(valBuf)
+				valBuf = append(valBuf, inner[0].values[0])
+				inner[0].values = valBuf[valStart : valStart+1 : valStart+1]
+			}
+			inner[0].negate = true
+			dst = append(dst, inner[0])
+		case "$gt":
+			if seenOps&findOpBitGT != 0 {
+				return fmt.Errorf("Mongo gateway find field %q repeats operator %q", field, "$gt")
+			}
+			seenOps |= findOpBitGT
+			valStart := len(valBuf)
+			valBuf = append(valBuf, opValue)
+			dst = append(dst, findPredicate{field: field, op: findPredicateGT, values: valBuf[valStart : valStart+1 : valStart+1]})
+		case "$gte":
+			if seenOps&findOpBitGTE != 0 {
+				return fmt.Errorf("Mongo gateway find field %q repeats operator %q", field, "$gte")
+			}
+			seenOps |= findOpBitGTE
+			valStart := len(valBuf)
+			valBuf = append(valBuf, opValue)
+			dst = append(dst, findPredicate{field: field, op: findPredicateGTE, values: valBuf[valStart : valStart+1 : valStart+1]})
+		case "$lt":
+			if seenOps&findOpBitLT != 0 {
+				return fmt.Errorf("Mongo gateway find field %q repeats operator %q", field, "$lt")
+			}
+			seenOps |= findOpBitLT
+			valStart := len(valBuf)
+			valBuf = append(valBuf, opValue)
+			dst = append(dst, findPredicate{field: field, op: findPredicateLT, values: valBuf[valStart : valStart+1 : valStart+1]})
+		case "$lte":
+			if seenOps&findOpBitLTE != 0 {
+				return fmt.Errorf("Mongo gateway find field %q repeats operator %q", field, "$lte")
+			}
+			seenOps |= findOpBitLTE
+			valStart := len(valBuf)
+			valBuf = append(valBuf, opValue)
+			dst = append(dst, findPredicate{field: field, op: findPredicateLTE, values: valBuf[valStart : valStart+1 : valStart+1]})
+		case "$regex":
+			if seenOps&findOpBitRegex != 0 {
+				return fmt.Errorf("Mongo gateway find field %q repeats operator %q", field, "$regex")
+			}
+			seenOps |= findOpBitRegex
+			hasRegex = true
+			switch opValue.Type {
+			case bson.TypeString:
+				p, ok := opValue.StringValueOK()
+				if !ok {
+					return fmt.Errorf("Mongo gateway find field %q $regex must be a string", field)
+				}
+				regexPattern = p
+			case bson.TypeRegex:
+				p, o, ok := opValue.RegexOK()
+				if !ok {
+					return fmt.Errorf("Mongo gateway find field %q $regex has invalid BSON regex", field)
+				}
+				regexPattern = p
+				regexRawOptions = o
+				regexFromRaw = true
+			default:
+				return fmt.Errorf("Mongo gateway find field %q $regex must be a string", field)
+			}
+		case "$options":
+			if seenOps&findOpBitOptions != 0 {
+				return fmt.Errorf("Mongo gateway find field %q repeats operator %q", field, "$options")
+			}
+			seenOps |= findOpBitOptions
+			o, ok := opValue.StringValueOK()
+			if !ok {
+				return fmt.Errorf("Mongo gateway find field %q $options must be a string", field)
+			}
+			hasOptions = true
+			regexOptions = o
+		case "$elemMatch":
+			if seenOps&findOpBitElemMatch != 0 {
+				return fmt.Errorf("Mongo gateway find field %q repeats operator %q", field, "$elemMatch")
+			}
+			seenOps |= findOpBitElemMatch
+			spec, err := parseElemMatchSpec(opValue, budget, depth+1)
+			if err != nil {
+				return err
+			}
+			dst = append(dst, findPredicate{
+				field: field,
+				op:    findPredicateElemMatch,
+				tier2: &findTier2Spec{elemMatch: spec},
+			})
+		case "$size":
+			if seenOps&findOpBitSize != 0 {
+				return fmt.Errorf("Mongo gateway find field %q repeats operator %q", field, "$size")
+			}
+			seenOps |= findOpBitSize
+			sizeVal, err := parseSizeOperand(opValue)
+			if err != nil {
+				return err
+			}
+			dst = append(dst, findPredicate{
+				field: field,
+				op:    findPredicateSize,
+				tier2: &findTier2Spec{size: sizeVal},
+			})
+		case "$type":
+			if seenOps&findOpBitType != 0 {
+				return fmt.Errorf("Mongo gateway find field %q repeats operator %q", field, "$type")
+			}
+			seenOps |= findOpBitType
+			typeMask, err := parseTypeOperand(opValue)
+			if err != nil {
+				return err
+			}
+			dst = append(dst, findPredicate{
+				field: field,
+				op:    findPredicateType,
+				tier2: &findTier2Spec{typeMask: typeMask},
+			})
+		case "$all":
+			if seenOps&findOpBitAll != 0 {
+				return fmt.Errorf("Mongo gateway find field %q repeats operator %q", field, "$all")
+			}
+			seenOps |= findOpBitAll
+			allItems, err := parseAllOperand(opValue, budget, depth+1)
+			if err != nil {
+				return err
+			}
+			dst = append(dst, findPredicate{
+				field: field,
+				op:    findPredicateAll,
+				tier2: &findTier2Spec{allItems: allItems},
+			})
+		case "$mod":
+			if seenOps&findOpBitMod != 0 {
+				return fmt.Errorf("Mongo gateway find field %q repeats operator %q", field, "$mod")
+			}
+			seenOps |= findOpBitMod
+			div, rem, err := parseModOperand(opValue)
+			if err != nil {
+				return err
+			}
+			dst = append(dst, findPredicate{
+				field: field,
+				op:    findPredicateMod,
+				tier2: &findTier2Spec{modDiv: div, modRem: rem},
+			})
+		default:
+			return fmt.Errorf("Mongo gateway unsupported find operator %q", string(opBytes))
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	if hasOptions && !hasRegex {
+		return nil, nil, fmt.Errorf("Mongo gateway find field %q $options requires $regex", field)
+	}
+	if hasRegex {
+		effectiveOptions := regexOptions
+		if regexFromRaw {
+			if hasOptions && regexRawOptions != "" {
+				return nil, nil, fmt.Errorf("Mongo gateway find field %q cannot specify both BSON regex options and $options", field)
+			}
+			if !hasOptions {
+				effectiveOptions = regexRawOptions
+			}
+		}
+		entry, err := compileCachedRegex(regexPattern, effectiveOptions)
+		if err != nil {
+			return nil, nil, err
+		}
+		dst = append(dst, findPredicate{
+			field: field,
+			op:    findPredicateRegex,
+			tier2: &findTier2Spec{regex: entry},
+		})
+	}
+	return dst, valBuf, nil
+}
+
+// validateNotOperandWork admits the raw array before the recursive parser can
+// call RawArray.Values for the only supported $not inner predicate.
+func validateNotOperandWork(doc bson.Raw) error {
+	var (
+		ops    [2]string
+		values [2]bson.RawValue
+		count  int
+	)
+	err := forEachBoundedBSONDocumentElement(doc, 2, errFindNotSingleOperator, func(elem bson.RawElement) error {
+		key, err := elem.KeyErr()
+		if err != nil {
+			return err
+		}
+		ops[count] = key
+		values[count] = elem.Value()
 		count++
 		return nil
 	})
 	if err != nil {
 		return err
 	}
-	if count != 1 {
+	if count == 0 {
 		return errFindNotSingleOperator
 	}
+	if count == 2 {
+		if !((ops[0] == "$regex" && ops[1] == "$options") || (ops[0] == "$options" && ops[1] == "$regex")) {
+			return errFindNotSingleOperator
+		}
+		return nil
+	}
+	op := ops[0]
 	if op != "$in" && op != "$nin" {
 		return nil
 	}
-	array, ok := value.ArrayOK()
+	array, ok := values[0].ArrayOK()
 	if !ok {
 		return errors.New("Mongo gateway $not array operand must be an array")
 	}
@@ -2483,7 +2765,9 @@ func validateNotOperandWork(doc bson.Raw) error {
 func findPredicateSupportsNot(op findPredicateOp) bool {
 	switch op {
 	case findPredicateIn, findPredicateNIN, findPredicateNE, findPredicateExists,
-		findPredicateGT, findPredicateGTE, findPredicateLT, findPredicateLTE:
+		findPredicateGT, findPredicateGTE, findPredicateLT, findPredicateLTE,
+		findPredicateRegex, findPredicateElemMatch, findPredicateSize,
+		findPredicateType, findPredicateAll, findPredicateMod:
 		return true
 	default:
 		return false
@@ -2560,7 +2844,16 @@ func documentMatchesPredicatesWithBudget(doc wire.Document, predicates []findPre
 		if predicateRejectsArrayTraversal(pred) && documentPathContainsArray(doc, pred.field) {
 			return false, fmt.Errorf("Mongo gateway %s predicate does not support array path %q", findPredicateName(pred), pred.field)
 		}
-		values, ok, err := lookupDocumentPredicateValues(doc, pred.field)
+		var (
+			values []bson.RawValue
+			ok     bool
+			err    error
+		)
+		if predicateUsesDirectFieldLookup(pred.op) {
+			values, ok, err = lookupDocumentDirectValues(doc, pred.field)
+		} else {
+			values, ok, err = lookupDocumentPredicateValues(doc, pred.field)
+		}
 		if err != nil {
 			return false, err
 		}
@@ -2571,14 +2864,24 @@ func documentMatchesPredicatesWithBudget(doc wire.Document, predicates []findPre
 			return false, nil
 		}
 		matched := false
-		for _, value := range values {
-			match, err := valueMatchesPredicateWithBudget(value, pred, remainingDecimal128Normalizations)
+		if pred.op == findPredicateAll {
+			if pred.tier2 == nil {
+				return false, errors.New("Mongo gateway internal missing Tier 2 predicate spec")
+			}
+			matched, err = valuesMatchAll(values, pred.tier2.allItems, remainingDecimal128Normalizations)
 			if err != nil {
 				return false, err
 			}
-			if match {
-				matched = true
-				break
+		} else {
+			for _, value := range values {
+				match, err := valueMatchesPredicateWithBudget(value, pred, remainingDecimal128Normalizations)
+				if err != nil {
+					return false, err
+				}
+				if match {
+					matched = true
+					break
+				}
 			}
 		}
 		if matched == pred.negate {
@@ -2589,6 +2892,9 @@ func documentMatchesPredicatesWithBudget(doc wire.Document, predicates []findPre
 }
 
 func predicateRejectsArrayTraversal(pred findPredicate) bool {
+	if pred.op >= findPredicateRegex {
+		return false
+	}
 	return pred.negate || pred.op == findPredicateNE || pred.op == findPredicateNIN || pred.op == findPredicateExists
 }
 
@@ -2603,6 +2909,18 @@ func findPredicateName(pred findPredicate) string {
 		return "$nin"
 	case findPredicateExists:
 		return "$exists"
+	case findPredicateRegex:
+		return "$regex"
+	case findPredicateElemMatch:
+		return "$elemMatch"
+	case findPredicateSize:
+		return "$size"
+	case findPredicateType:
+		return "$type"
+	case findPredicateAll:
+		return "$all"
+	case findPredicateMod:
+		return "$mod"
 	default:
 		return "query"
 	}
@@ -2650,7 +2968,11 @@ func validateFindSortDocuments(docs []wire.Document, sortSpec findSort) error {
 
 func documentMatchesPlan(doc wire.Document, plan findPlan) (bool, error) {
 	remainingDecimal128Normalizations := mongoQueryMaxDecimal128Normalizations
-	match, err := documentMatchesPredicatesWithBudget(doc, plan.predicates, &remainingDecimal128Normalizations)
+	return documentMatchesPlanWithBudget(doc, plan, &remainingDecimal128Normalizations)
+}
+
+func documentMatchesPlanWithBudget(doc wire.Document, plan findPlan, remainingDecimal128Normalizations *int) (bool, error) {
+	match, err := documentMatchesPredicatesWithBudget(doc, plan.predicates, remainingDecimal128Normalizations)
 	if err != nil || !match {
 		return match, err
 	}
@@ -2658,7 +2980,7 @@ func documentMatchesPlan(doc wire.Document, plan findPlan) (bool, error) {
 		match = false
 	}
 	for _, branch := range plan.orBranches {
-		branchMatch, err := documentMatchesPredicatesWithBudget(doc, branch, &remainingDecimal128Normalizations)
+		branchMatch, err := documentMatchesPredicatesWithBudget(doc, branch, remainingDecimal128Normalizations)
 		if err != nil {
 			return false, err
 		}
@@ -2671,7 +2993,7 @@ func documentMatchesPlan(doc wire.Document, plan findPlan) (bool, error) {
 		return false, nil
 	}
 	for _, branch := range plan.norBranches {
-		match, err := documentMatchesPredicatesWithBudget(doc, branch, &remainingDecimal128Normalizations)
+		match, err := documentMatchesPredicatesWithBudget(doc, branch, remainingDecimal128Normalizations)
 		if err != nil {
 			return false, err
 		}
@@ -2695,6 +3017,16 @@ func missingValueMatchesPredicate(pred findPredicate) bool {
 	case findPredicateExists:
 		exists, _ := pred.values[0].BooleanOK()
 		return !exists
+	case findPredicateAll:
+		if pred.tier2 == nil || len(pred.tier2.allItems) == 0 {
+			return false
+		}
+		for _, item := range pred.tier2.allItems {
+			if item.kind != findAllItemValue || (!rawValueIsNull(item.value) && item.value.Type != bson.TypeUndefined) {
+				return false
+			}
+		}
+		return true
 	default:
 		return false
 	}
@@ -2768,6 +3100,9 @@ func valueMatchesPredicateWithBudget(value bson.RawValue, pred findPredicate, re
 		default:
 			return cmp <= 0, nil
 		}
+	case findPredicateRegex, findPredicateElemMatch, findPredicateSize,
+		findPredicateType, findPredicateAll, findPredicateMod:
+		return valueMatchesTier2Predicate(value, pred, remainingDecimal128Normalizations)
 	default:
 		return false, errors.New("Mongo gateway internal unknown predicate")
 	}

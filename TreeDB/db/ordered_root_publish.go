@@ -2686,6 +2686,22 @@ func (db *DB) PublishStagedOrderedRootDeltaGroupWithCommandWALAndSystemDeltaBuil
 	return db.publishOrderedRootDeltaGroupWithSystemDeltaBuilderWithOptions(ordered, nil, intent, buildSystemDeltaIter, orderedRootDeltaGroupSystemPublishLogical, orderedRootCommandWALPublishOptions{rawPublishLocked: true, teardownPinned: true})
 }
 
+// PublishOrderedRootDeltaGroupWithPreflightCommandWALAndSystemDeltaBuilder is
+// like PublishOrderedRootDeltaGroupWithCommandWALAndSystemDeltaBuilder, but
+// runs preflight under the DB write lock before appending the command-WAL frame
+// or applying root-local deltas.
+func (db *DB) PublishOrderedRootDeltaGroupWithPreflightCommandWALAndSystemDeltaBuilder(ordered []OrderedRootDeltaPublishInput, preflight OrderedRootGroupPreflight, intent *CommandWALIntent, buildSystemDeltaIter OrderedRootGroupSystemBuilder) (uint64, []uint64, error) {
+	return db.publishOrderedRootDeltaGroupWithSystemDeltaBuilder(ordered, preflight, intent, buildSystemDeltaIter, orderedRootDeltaGroupSystemPublishLogical)
+}
+
+// PublishStagedOrderedRootDeltaGroupWithPreflightCommandWALAndSystemDeltaBuilder
+// is like PublishOrderedRootDeltaGroupWithPreflightCommandWALAndSystemDeltaBuilder,
+// but assumes the caller already holds the command-WAL raw publish lock and its
+// teardown lease.
+func (db *DB) PublishStagedOrderedRootDeltaGroupWithPreflightCommandWALAndSystemDeltaBuilder(ordered []OrderedRootDeltaPublishInput, preflight OrderedRootGroupPreflight, intent *CommandWALIntent, buildSystemDeltaIter OrderedRootGroupSystemBuilder) (uint64, []uint64, error) {
+	return db.publishOrderedRootDeltaGroupWithSystemDeltaBuilderWithOptions(ordered, preflight, intent, buildSystemDeltaIter, orderedRootDeltaGroupSystemPublishLogical, orderedRootCommandWALPublishOptions{rawPublishLocked: true, teardownPinned: true})
+}
+
 // PublishOrderedRootDeltaGroupWithCommandWALContextAndSystemDeltaBuilder is
 // like PublishOrderedRootDeltaGroupWithCommandWALAndSystemDeltaBuilder, but the
 // system-delta builder receives the command-WAL LSN assigned to this publish.
@@ -4331,6 +4347,18 @@ func (db *DB) publishOrderedRootDeltaBatchGroupWithCommandWALContextAndSystemDel
 			db.commitMu.Unlock()
 		}
 	}()
+	// Re-verify index generation and metadata under commitMu before appending
+	// the command-WAL frame so a concurrent commit or index vacuum between
+	// preflight and commitMu.Lock() fails cleanly without poisoning the WAL.
+	db.mu.RLock()
+	preAppendUserRoot := db.meta.UserRootPageID
+	preAppendSystemRoot := db.meta.SystemRootPageID
+	preAppendSeq := db.meta.CommitSeq
+	db.mu.RUnlock()
+	if db.idx.Load() != idxGen || preAppendSeq != baseSeq || preAppendUserRoot != userRoot || preAppendSystemRoot != baseSystemRoot {
+		err = errOrderedRootCommandWALContextConcurrentModification(userRoot, preAppendUserRoot, baseSystemRoot, preAppendSystemRoot)
+		return 0, nil, err
+	}
 	// When publishing a durable non-raw-KV command whose caller deltas are
 	// already materialized (buildContextDeltas == nil), the command-WAL append +
 	// fdatasync touches only db.commandJournal/db.commandWALDebt while the COW
@@ -4832,6 +4860,13 @@ func (db *DB) finalizeOrderedRootPublishWithCommandWALOptions(newRootID uint64, 
 		defer unlockCommandWALPublish()
 	}
 	db.commitMu.Lock()
+	db.mu.RLock()
+	curSeq := db.meta.CommitSeq
+	db.mu.RUnlock()
+	if curSeq != baseSeq {
+		db.commitMu.Unlock()
+		return false, errors.New("concurrent modification detected during ordered root group publish")
+	}
 	if _, err := db.appendPublicCommandWALIntent(intent, sync); err != nil {
 		db.commitMu.Unlock()
 		return false, err

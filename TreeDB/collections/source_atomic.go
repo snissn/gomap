@@ -707,8 +707,22 @@ func (c *Collection) publishSourceReplacementPlan(plan *sourceReplacementPlan, h
 		newSystemRoot, rootIDs, err = c.publishRootDeltaBatchGroupWithoutColumn(ordered, preflight, input)
 		return err
 	}
+	coord := c.collectionSchemaCoordinator()
+	if coord != nil {
+		coord.liveDocCount.beginMutation()
+	}
 	if err = c.withCommandWALPublishCoordinatorAdmission(plan.commandWAL, collectionCommandWALAdmissionArgument(admissions), preflight, publish); err != nil {
+		if coord != nil {
+			if backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous) {
+				coord.liveDocCount.endMutationInvalidate()
+			} else {
+				coord.liveDocCount.endMutationNoop()
+			}
+		}
 		return err
+	}
+	if coord != nil {
+		coord.liveDocCount.endMutationInvalidate()
 	}
 	if len(rootIDs) != len(publishRootNames) {
 		return &CommitAmbiguousError{

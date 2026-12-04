@@ -70,6 +70,20 @@ func (a *ByteArena) UsedBytes() int64 {
 	return total
 }
 
+// maxContiguousAlloc returns the largest single Alloc(n) that can currently
+// succeed within the arena's maxBytes budget (-1 if unlimited).
+func (a *ByteArena) maxContiguousAlloc() int64 {
+	if a == nil || a.maxBytes <= 0 {
+		return -1
+	}
+	curFree := int64(cap(a.cur) - len(a.cur))
+	remBudget := a.maxBytes - a.allocatedBytes
+	if remBudget > curFree {
+		return remBudget
+	}
+	return curFree
+}
+
 func (a *ByteArena) ensureChunk(minCap int) error {
 	if len(a.chunks) == 0 && minCap <= defaultByteArenaChunkSize {
 		if a.maxBytes > 0 && int64(defaultByteArenaChunkSize) > a.maxBytes {

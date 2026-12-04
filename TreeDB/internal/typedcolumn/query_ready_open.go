@@ -56,11 +56,12 @@ type QueryReadyGenerationFile struct {
 // physical file set. Selection and reachability remain with the collection
 // publication/lifecycle owners; open only validates and prepares these files.
 type QueryReadyGenerationOpenFiles struct {
-	Key                QueryReadyGenerationOpenKey
-	Base               QueryReadyGenerationFile
-	Deltas             []QueryReadyGenerationFile
-	SnapshotGeneration uint64
-	Bound              QueryReadyDeltaBoundPolicy
+	Key                  QueryReadyGenerationOpenKey
+	Base                 QueryReadyGenerationFile
+	Deltas               []QueryReadyGenerationFile
+	SnapshotGeneration   uint64
+	Bound                QueryReadyDeltaBoundPolicy
+	SkipPayloadChecksums bool
 }
 
 type QueryReadyGenerationOpenStats struct {
@@ -205,16 +206,18 @@ func (p *QueryReadyPreparedGeneration) Close() error {
 // Callers create a new cache when their existing authoritative identity changes
 // and close the old cache only after readers are quiescent.
 type QueryReadyGenerationOpenCache struct {
-	mu           sync.Mutex
-	cond         *sync.Cond
-	key          QueryReadyGenerationOpenKey
-	state        QueryReadyOpenState
-	prepared     *QueryReadyPreparedGeneration
-	lastErr      error
-	stats        QueryReadyGenerationOpenStats
-	bound        QueryReadyDeltaBoundPolicy
-	needsRebuild bool
-	closed       bool
+	mu                       sync.Mutex
+	cond                     *sync.Cond
+	key                      QueryReadyGenerationOpenKey
+	state                    QueryReadyOpenState
+	prepared                 *QueryReadyPreparedGeneration
+	retired                  []*QueryReadyPreparedGeneration
+	payloadChecksumsVerified bool
+	lastErr                  error
+	stats                    QueryReadyGenerationOpenStats
+	bound                    QueryReadyDeltaBoundPolicy
+	needsRebuild             bool
+	closed                   bool
 }
 
 func NewQueryReadyGenerationOpenCache(key QueryReadyGenerationOpenKey) *QueryReadyGenerationOpenCache {
@@ -246,6 +249,11 @@ func (c *QueryReadyGenerationOpenCache) Open(files QueryReadyGenerationOpenFiles
 				err := &QueryReadyGenerationOpenError{State: QueryReadyOpenUnsupportedOrStale, Err: errors.New("query-ready warm open identity is stale")}
 				c.mu.Unlock()
 				return nil, err
+			}
+			if !files.SkipPayloadChecksums && !c.payloadChecksumsVerified {
+				// An unverified (SkipPayloadChecksums) cached entry must never
+				// satisfy a full-verification request. Upgrade via singleflight.
+				break
 			}
 			if files.Bound != c.bound {
 				if err := validateQueryReadyGenerationOpenFiles(c.key, files); err != nil {
@@ -295,11 +303,20 @@ func (c *QueryReadyGenerationOpenCache) Open(files QueryReadyGenerationOpenFiles
 		var boundErr *QueryReadyDeltaBoundError
 		if errors.As(err, &boundErr) {
 			// Bounds belong to the caller, not the physical generation. Keep
-			// the cache retryable so a concurrent or later permissive request
-			// can validate and publish the same otherwise valid assets.
-			c.state, c.stats.State, c.lastErr = QueryReadyOpenAbsentRebuildable, QueryReadyOpenAbsentRebuildable, nil
+			// the cache retryable (or restore a prior prepared view) so a
+			// concurrent or later permissive request can proceed.
+			if c.prepared != nil {
+				c.state, c.stats.State, c.lastErr = QueryReadyOpenReady, QueryReadyOpenReady, nil
+			} else {
+				c.state, c.stats.State, c.lastErr = QueryReadyOpenAbsentRebuildable, QueryReadyOpenAbsentRebuildable, nil
+			}
 			c.cond.Broadcast()
 			return nil, wrapped
+		}
+		if c.prepared != nil {
+			c.retired = append(c.retired, c.prepared)
+			c.prepared = nil
+			c.payloadChecksumsVerified = false
 		}
 		c.state, c.stats.State, c.lastErr = state, state, wrapped
 		if state == QueryReadyOpenAbsentRebuildable {
@@ -315,7 +332,11 @@ func (c *QueryReadyGenerationOpenCache) Open(files QueryReadyGenerationOpenFiles
 		c.cond.Broadcast()
 		return nil, wrapped
 	}
+	if c.prepared != nil {
+		c.retired = append(c.retired, c.prepared)
+	}
 	c.prepared = prepared
+	c.payloadChecksumsVerified = !files.SkipPayloadChecksums
 	c.bound = files.Bound
 	c.state, c.stats.State = QueryReadyOpenReady, QueryReadyOpenReady
 	c.stats.ColdOpens++
@@ -356,13 +377,22 @@ func (c *QueryReadyGenerationOpenCache) Close() error {
 	}
 	c.closed = true
 	prepared := c.prepared
+	retired := c.retired
 	c.prepared = nil
+	c.retired = nil
+	c.payloadChecksumsVerified = false
 	c.state, c.stats.State = QueryReadyOpenUnsupportedOrStale, QueryReadyOpenUnsupportedOrStale
 	c.mu.Unlock()
+	var errs []error
 	if prepared != nil {
-		return prepared.Close()
+		errs = append(errs, prepared.Close())
 	}
-	return nil
+	for _, r := range retired {
+		if r != nil {
+			errs = append(errs, r.Close())
+		}
+	}
+	return errors.Join(errs...)
 }
 
 func openQueryReadyPreparedGeneration(key QueryReadyGenerationOpenKey, files QueryReadyGenerationOpenFiles) (*QueryReadyPreparedGeneration, QueryReadyGenerationOpenStats, error) {
@@ -374,11 +404,12 @@ func openQueryReadyPreparedGeneration(key QueryReadyGenerationOpenKey, files Que
 	var base *QueryReadyBaseGeneration
 	var consolidated *QueryReadyDeltaGeneration
 	var err error
+	baseOpts := QueryReadyBaseOpenOptions{SkipPayloadChecksums: files.SkipPayloadChecksums}
 	switch files.Base.Kind {
 	case QueryReadyGenerationBase:
-		base, err = OpenQueryReadyBaseGenerationFileRange(files.Base.Path, files.Base.Offset, files.Base.Length, files.Base.Identity)
+		base, err = OpenQueryReadyBaseGenerationFileRangeWithOptions(files.Base.Path, files.Base.Offset, files.Base.Length, files.Base.Identity, baseOpts)
 	case QueryReadyGenerationConsolidatedBase:
-		consolidated, err = OpenQueryReadyConsolidatedBaseGenerationFileRange(files.Base.Path, files.Base.Offset, files.Base.Length, files.Base.Identity)
+		consolidated, err = OpenQueryReadyConsolidatedBaseGenerationFileRangeWithOptions(files.Base.Path, files.Base.Offset, files.Base.Length, files.Base.Identity, baseOpts)
 	default:
 		err = fmt.Errorf("typedcolumn: unsupported query-ready base file kind %d", files.Base.Kind)
 	}

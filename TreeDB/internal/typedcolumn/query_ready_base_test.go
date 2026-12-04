@@ -808,3 +808,381 @@ func TestQueryReadyBaseGenerationRejectsBitFlipsAndLegacyVersion(t *testing.T) {
 		}
 	})
 }
+
+func TestValidateQueryReadyBasePartStructuresVerifiedSkipsCRCOnly(t *testing.T) {
+	image, _ := queryReadyBaseVariableWidthImage(t, 722, 16, 8, 4)
+
+	t.Run("skips section crc32 while full validator rejects", func(t *testing.T) {
+		corrupt := cloneColumnPartImageBytes(image)
+		_, valuesSection, ok := corrupt.columnOffsetsListSections("opaque")
+		if !ok || valuesSection.Length == 0 {
+			t.Fatal("missing opaque values section")
+		}
+		corrupt.Bytes[valuesSection.Offset] ^= 0x01
+		if err := validateQueryReadyBasePartStructures(corrupt); err == nil || !strings.Contains(err.Error(), "checksum=") {
+			t.Fatalf("validateQueryReadyBasePartStructures err=%v want section checksum mismatch", err)
+		}
+		if err := validateQueryReadyBasePartStructuresVerified(corrupt); err != nil {
+			t.Fatalf("validateQueryReadyBasePartStructuresVerified unexpected err=%v", err)
+		}
+	})
+
+	t.Run("still enforces structural invariants", func(t *testing.T) {
+		corrupt := cloneColumnPartImageBytes(image)
+		offsetsSection, _, ok := corrupt.columnOffsetsListSections("opaque")
+		if !ok {
+			t.Fatal("missing opaque offsets section")
+		}
+		binary.LittleEndian.PutUint64(corrupt.Bytes[offsetsSection.Offset+2*8:], 0)
+		if err := validateQueryReadyBasePartStructuresVerified(corrupt); err == nil || !strings.Contains(err.Error(), "before previous") {
+			t.Fatalf("validateQueryReadyBasePartStructuresVerified err=%v want non-monotonic offset rejection", err)
+		}
+	})
+}
+
+func TestParallelCRC32CMatchesStandard(t *testing.T) {
+	const maxLen = 12<<20 + 777
+	buf := make([]byte, maxLen)
+	// Deterministic non-trivial pattern covering all byte values.
+	var state uint64 = 0x9e3779b97f4a7c15
+	for i := range buf {
+		state ^= state >> 12
+		state ^= state << 25
+		state ^= state >> 27
+		buf[i] = byte((state * 0x2545f4914f6cdd1d) >> 56)
+	}
+
+	lengths := []int{0, 1, 7, 1024, 4<<20 - 1, 4 << 20, 4<<20 + 13, 12<<20 + 777}
+	workerCounts := []int{1, 2, 4, 8}
+	for _, n := range lengths {
+		data := buf[:n]
+		want := crc32.Checksum(data, queryReadyBaseCRCTable)
+		for _, w := range workerCounts {
+			if got := parallelCRC32C(data, w); got != want {
+				t.Fatalf("parallelCRC32C(len=%d, workers=%d)=%08x want %08x", n, w, got, want)
+			}
+		}
+	}
+
+	// Direct crc32cCombine edge cases.
+	sample := buf[:4096+37]
+	wantFull := crc32.Checksum(sample, queryReadyBaseCRCTable)
+	for _, split := range []int{0, 1, 7, 63, 64, 513, len(sample) - 1, len(sample)} {
+		c1 := crc32.Checksum(sample[:split], queryReadyBaseCRCTable)
+		c2 := crc32.Checksum(sample[split:], queryReadyBaseCRCTable)
+		if got := crc32cCombine(c1, c2, int64(len(sample)-split)); got != wantFull {
+			t.Fatalf("crc32cCombine(split=%d)=%08x want %08x", split, got, wantFull)
+		}
+	}
+}
+
+func buildSyntheticPersistedGlobalDictView(numParts int, partSizes []int, numValues int) (queryReadyPersistedGlobalDictView, [][]int) {
+	totalRemaps := 0
+	for _, sz := range partSizes {
+		totalRemaps += sz
+	}
+	partOffs := make([]byte, (numParts+1)*4)
+	remaps := make([]byte, totalRemaps*4)
+	expected := make([][]int, numParts)
+	off := 0
+	for p := 0; p < numParts; p++ {
+		binary.LittleEndian.PutUint32(partOffs[p*4:], uint32(off))
+		sz := partSizes[p]
+		exp := make([]int, sz)
+		for i := 0; i < sz; i++ {
+			val := (p*131 + i*7) % numValues
+			if i%97 == 0 {
+				val = -1
+			}
+			exp[i] = val
+			binary.LittleEndian.PutUint32(remaps[(off+i)*4:], uint32(int32(val)))
+		}
+		expected[p] = exp
+		off += sz
+	}
+	binary.LittleEndian.PutUint32(partOffs[numParts*4:], uint32(off))
+	return queryReadyPersistedGlobalDictView{
+		name:        "did",
+		emptyGlobal: -1,
+		numValues:   numValues,
+		numParts:    numParts,
+		partOffs:    partOffs,
+		remaps:      remaps,
+	}, expected
+}
+
+func TestMaterializePersistedQueryReadyDomainParallel(t *testing.T) {
+	t.Run("multi-part parallel", func(t *testing.T) {
+		// 16 parts including an empty part, total > 65536 remaps, numValues > 4096 (lazy persisted path).
+		sizes := make([]int, 16)
+		for i := range sizes {
+			if i == 5 {
+				sizes[i] = 0
+			} else {
+				sizes[i] = 5000 + i*137
+			}
+		}
+		view, expected := buildSyntheticPersistedGlobalDictView(len(sizes), sizes, 10000)
+		dom, err := materializePersistedQueryReadyDomain(view, len(sizes), nil, false)
+		if err != nil {
+			t.Fatalf("materializePersistedQueryReadyDomain: %v", err)
+		}
+		if dom.persisted == nil {
+			t.Fatalf("expected lazy persisted view for numValues=%d", view.numValues)
+		}
+		if len(dom.byPart) != len(expected) {
+			t.Fatalf("len(byPart)=%d want %d", len(dom.byPart), len(expected))
+		}
+		for p := range expected {
+			if !slices.Equal(dom.byPart[p], expected[p]) {
+				t.Fatalf("part[%d] remap mismatch (len=%d want %d)", p, len(dom.byPart[p]), len(expected[p]))
+			}
+		}
+	})
+
+	t.Run("few-part chunked parallel", func(t *testing.T) {
+		sizes := []int{40000, 45000}
+		view, expected := buildSyntheticPersistedGlobalDictView(len(sizes), sizes, 10000)
+		dom, err := materializePersistedQueryReadyDomain(view, len(sizes), nil, false)
+		if err != nil {
+			t.Fatalf("materializePersistedQueryReadyDomain: %v", err)
+		}
+		for p := range expected {
+			if !slices.Equal(dom.byPart[p], expected[p]) {
+				t.Fatalf("part[%d] remap mismatch", p)
+			}
+		}
+	})
+
+	t.Run("invalid partOffs rejected", func(t *testing.T) {
+		sizes := []int{20000, 20000, 20000, 20000}
+		view, _ := buildSyntheticPersistedGlobalDictView(len(sizes), sizes, 10000)
+		// Corrupt part 2 end offset to exceed remapsCount.
+		binary.LittleEndian.PutUint32(view.partOffs[3*4:], 999999)
+		if _, err := materializePersistedQueryReadyDomain(view, len(sizes), nil, false); err == nil || !strings.Contains(err.Error(), "invalid part[2] remap range") {
+			t.Fatalf("err=%v want invalid part[2] remap range", err)
+		}
+	})
+}
+
+func BenchmarkParallelCRC32C(b *testing.B) {
+	const size = 16 << 20
+	data := make([]byte, size)
+	for i := range data {
+		data[i] = byte(i*31 + 7)
+	}
+	want := crc32.Checksum(data, queryReadyBaseCRCTable)
+
+	b.Run("standard", func(b *testing.B) {
+		b.SetBytes(size)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if got := crc32.Checksum(data, queryReadyBaseCRCTable); got != want {
+				b.Fatalf("got=%08x want=%08x", got, want)
+			}
+		}
+	})
+
+	for _, w := range []int{1, runtime.GOMAXPROCS(0)} {
+		workers := w
+		b.Run("workers_"+strconv.Itoa(workers), func(b *testing.B) {
+			b.SetBytes(size)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if got := parallelCRC32C(data, workers); got != want {
+					b.Fatalf("got=%08x want=%08x", got, want)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkMaterializePersistedQueryReadyDomain(b *testing.B) {
+	const (
+		numParts     = 197
+		remapsPerPrt = 40000
+		numValues    = 100000
+	)
+	sizes := make([]int, numParts)
+	for i := range sizes {
+		sizes[i] = remapsPerPrt
+	}
+	view, _ := buildSyntheticPersistedGlobalDictView(numParts, sizes, numValues)
+	b.SetBytes(int64(len(view.remaps)))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		dom, err := materializePersistedQueryReadyDomain(view, numParts, nil, false)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if len(dom.byPart) != numParts {
+			b.Fatalf("len(byPart)=%d", len(dom.byPart))
+		}
+	}
+}
+
+func TestQueryReadyBaseGenerationOpenOptions_VerifyVsSkipPayloadChecksums(t *testing.T) {
+	identity := queryReadyBaseTestIdentity(61)
+	img1 := mustTransplantImage(t, mustTransplantPart(t, 801, transplantTestOptions(nil), transplantTestBatch()))
+	img2 := mustTransplantImage(t, mustTransplantPart(t, 802, transplantTestOptions(nil), transplantTestBatch()))
+	result, err := BuildQueryReadyBaseGeneration(identity, []QueryReadyBasePartInput{
+		{SourceGeneration: 30, Image: img1},
+		{SourceGeneration: 31, Image: img2},
+	})
+	if err != nil {
+		t.Fatalf("BuildQueryReadyBaseGeneration: %v", err)
+	}
+	gdOffset := int(binary.LittleEndian.Uint64(result.Bytes[80:88]))
+	gdLength := int(binary.LittleEndian.Uint64(result.Bytes[88:96]))
+	if gdLength == 0 {
+		t.Fatal("expected non-empty persisted global dictionary section")
+	}
+	entry := result.Bytes[queryReadyBaseHeaderBytes : queryReadyBaseHeaderBytes+queryReadyBasePartEntryBytes]
+	partOffset := int(binary.LittleEndian.Uint64(entry[16:24]))
+	partLength := int(binary.LittleEndian.Uint64(entry[24:32]))
+	execOffset := int(binary.LittleEndian.Uint64(entry[96:104]))
+	execLength := int(binary.LittleEndian.Uint64(entry[104:112]))
+
+	verified, err := OpenQueryReadyBaseGenerationWithOptions(result.Bytes, identity, QueryReadyBaseOpenOptions{})
+	if err != nil {
+		t.Fatalf("OpenQueryReadyBaseGenerationWithOptions(verify): %v", err)
+	}
+	defer func() { _ = verified.Close() }()
+	if verified.Stats.BytesValidated != int64(len(result.Bytes)) {
+		t.Fatalf("verify BytesValidated=%d want %d", verified.Stats.BytesValidated, len(result.Bytes))
+	}
+
+	skipped, err := OpenQueryReadyBaseGenerationWithOptions(result.Bytes, identity, QueryReadyBaseOpenOptions{SkipPayloadChecksums: true})
+	if err != nil {
+		t.Fatalf("OpenQueryReadyBaseGenerationWithOptions(skip): %v", err)
+	}
+	defer func() { _ = skipped.Close() }()
+	wantHeaderAndTable := int64(queryReadyBaseHeaderBytes + 2*queryReadyBasePartEntryBytes)
+	if skipped.Stats.BytesValidated != wantHeaderAndTable {
+		t.Fatalf("skip BytesValidated=%d want header+table=%d", skipped.Stats.BytesValidated, wantHeaderAndTable)
+	}
+	if len(skipped.Parts) != len(verified.Parts) || skipped.Stats.Rows != verified.Stats.Rows || len(skipped.GlobalDicts) != len(verified.GlobalDicts) {
+		t.Fatalf("skip view mismatch: parts=%d/%d rows=%d/%d dicts=%d/%d",
+			len(skipped.Parts), len(verified.Parts), skipped.Stats.Rows, verified.Stats.Rows, len(skipped.GlobalDicts), len(verified.GlobalDicts))
+	}
+
+	t.Run("default Verify rejects payload, execution, and globalDict corruption", func(t *testing.T) {
+		corruptPart := slices.Clone(result.Bytes)
+		corruptPart[partOffset+partLength-1] ^= 0x01
+		if _, err := OpenQueryReadyBaseGeneration(corruptPart, identity); err == nil || !strings.Contains(err.Error(), "checksum") {
+			t.Fatalf("part payload corruption err=%v want checksum error", err)
+		}
+
+		corruptExec := slices.Clone(result.Bytes)
+		corruptExec[execOffset+execLength-1] ^= 0x01
+		if _, err := OpenQueryReadyBaseGeneration(corruptExec, identity); err == nil || !strings.Contains(err.Error(), "execution checksum") {
+			t.Fatalf("execution payload corruption err=%v want execution checksum error", err)
+		}
+
+		corruptGD := slices.Clone(result.Bytes)
+		corruptGD[gdOffset+gdLength-1] ^= 0x01
+		if _, err := OpenQueryReadyBaseGeneration(corruptGD, identity); err == nil || !strings.Contains(err.Error(), "global dict checksum") {
+			t.Fatalf("global dict corruption err=%v want global dict checksum error", err)
+		}
+	})
+
+	t.Run("SkipPayloadChecksums still rejects header, table, magic, version, and identity errors", func(t *testing.T) {
+		opts := QueryReadyBaseOpenOptions{SkipPayloadChecksums: true}
+
+		corruptHeader := slices.Clone(result.Bytes)
+		corruptHeader[52] ^= 0x01
+		if _, err := OpenQueryReadyBaseGenerationWithOptions(corruptHeader, identity, opts); err == nil || !strings.Contains(err.Error(), "header checksum") {
+			t.Fatalf("header corruption err=%v want header checksum error", err)
+		}
+
+		corruptTable := slices.Clone(result.Bytes)
+		corruptTable[queryReadyBaseHeaderBytes+2] ^= 0x01
+		if _, err := OpenQueryReadyBaseGenerationWithOptions(corruptTable, identity, opts); err == nil || !strings.Contains(err.Error(), "table checksum") {
+			t.Fatalf("table corruption err=%v want table checksum error", err)
+		}
+
+		badMagic := slices.Clone(result.Bytes)
+		badMagic[0] ^= 0xff
+		if _, err := OpenQueryReadyBaseGenerationWithOptions(badMagic, identity, opts); err == nil || !strings.Contains(err.Error(), "magic") {
+			t.Fatalf("bad magic err=%v want magic error", err)
+		}
+
+		badVersion := slices.Clone(result.Bytes)
+		binary.LittleEndian.PutUint16(badVersion[4:6], queryReadyBaseVersion-1)
+		binary.LittleEndian.PutUint32(badVersion[52:56], queryReadyBaseHeaderChecksum(badVersion[:queryReadyBaseHeaderBytes]))
+		if _, err := OpenQueryReadyBaseGenerationWithOptions(badVersion, identity, opts); err == nil || !strings.Contains(err.Error(), "version") {
+			t.Fatalf("bad version err=%v want version error", err)
+		}
+
+		wrongGen := identity
+		wrongGen.Generation++
+		if _, err := OpenQueryReadyBaseGenerationWithOptions(result.Bytes, wrongGen, opts); err == nil || !strings.Contains(err.Error(), "generation") {
+			t.Fatalf("wrong generation err=%v want generation error", err)
+		}
+
+		wrongSchema := identity
+		wrongSchema.SchemaHash[0] ^= 0xff
+		if _, err := OpenQueryReadyBaseGenerationWithOptions(result.Bytes, wrongSchema, opts); err == nil || !strings.Contains(err.Error(), "schema") {
+			t.Fatalf("wrong schema err=%v want schema error", err)
+		}
+	})
+
+	if queryReadyBaseMmapSupported() {
+		t.Run("file open with SkipPayloadChecksums", func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "base.qrbg")
+			if err := os.WriteFile(path, result.Bytes, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			opened, err := OpenQueryReadyBaseGenerationFileWithOptions(path, identity, QueryReadyBaseOpenOptions{SkipPayloadChecksums: true})
+			if err != nil {
+				t.Fatalf("OpenQueryReadyBaseGenerationFileWithOptions: %v", err)
+			}
+			defer func() { _ = opened.Close() }()
+			if !opened.Stats.Mapped || opened.Stats.BytesValidated != wantHeaderAndTable {
+				t.Fatalf("file skip stats=%+v want mapped=true BytesValidated=%d", opened.Stats, wantHeaderAndTable)
+			}
+		})
+	}
+}
+
+func BenchmarkQueryReadyBaseGenerationOpen_VerifyVsSkipChecksums(b *testing.B) {
+	const (
+		partCount   = 8
+		rowsPerPart = 16384
+	)
+	identity := queryReadyBaseTestIdentity(6182)
+	inputs := make([]QueryReadyBasePartInput, partCount)
+	for p := 0; p < partCount; p++ {
+		img := queryReadyBaseBenchmarkImage(b, uint64(900+p), rowsPerPart)
+		inputs[p] = QueryReadyBasePartInput{SourceGeneration: uint64(p + 1), Image: img}
+	}
+	built, err := BuildQueryReadyBaseGeneration(identity, inputs)
+	if err != nil {
+		b.Fatalf("BuildQueryReadyBaseGeneration: %v", err)
+	}
+	data := built.Bytes
+
+	for _, tc := range []struct {
+		name string
+		opts QueryReadyBaseOpenOptions
+	}{
+		{name: "verify", opts: QueryReadyBaseOpenOptions{SkipPayloadChecksums: false}},
+		{name: "skip_checksums", opts: QueryReadyBaseOpenOptions{SkipPayloadChecksums: true}},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.SetBytes(int64(len(data)))
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				opened, err := OpenQueryReadyBaseGenerationWithOptions(data, identity, tc.opts)
+				if err != nil {
+					b.Fatalf("open: %v", err)
+				}
+				queryReadyBaseGenerationSink = opened
+			}
+		})
+	}
+}

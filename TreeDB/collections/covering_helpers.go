@@ -3,12 +3,14 @@ package collections
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"math"
 	"strconv"
 	"strings"
 
 	"github.com/buger/jsonparser"
+	backenddb "github.com/snissn/gomap/TreeDB/db"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
 )
@@ -42,21 +44,74 @@ type DistinctResult struct {
 }
 
 // EstimatedDocumentCount returns the total number of documents in the
-// collection using a key-only primary B+Tree scan without reading document
-// payloads or the value log.
+// collection using a shared O(1) live document counter lazy-initialized via a
+// single key-only primary B+Tree scan (0 value-log reads) and maintained across
+// committed mutations. Falls back to ScanDocumentIDsFunc if shared count state
+// is unavailable.
 func (c *Collection) EstimatedDocumentCount() (int64, error) {
+	return c.estimatedDocumentCount(nil)
+}
+
+func (c *Collection) estimatedDocumentCount(ctx context.Context) (int64, error) {
 	if c == nil {
 		return 0, errCollectionNil
 	}
-	var count int64
-	_, err := c.ScanDocumentIDsFunc(math.MaxInt, func(_ []byte) (bool, error) {
-		count++
-		return true, nil
-	})
-	if err != nil {
-		return 0, err
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
 	}
-	return count, nil
+	if c.manager != nil && c.manager.isClosing() {
+		return 0, backenddb.ErrClosed
+	}
+	if c.nativeJSON != nil {
+		if c.nativeJSON.db == nil || c.nativeJSON.db.IsClosing() {
+			return 0, backenddb.ErrClosed
+		}
+	} else {
+		if c.db == nil {
+			return 0, errCollectionDBNil
+		}
+		if c.db.IsClosing() {
+			return 0, backenddb.ErrClosed
+		}
+		if c.writeDomain != nil && c.writeDomain.dropped.Load() {
+			return 0, backenddb.ErrClosed
+		}
+	}
+	scanCount := func() (int64, error) {
+		var lastErr error
+		for attempt := 0; attempt < maxCollectionMutationRetries; attempt++ {
+			if ctx != nil {
+				if err := ctx.Err(); err != nil {
+					return 0, err
+				}
+			}
+			var count int64
+			_, err := c.ScanDocumentIDsFunc(math.MaxInt, func(_ []byte) (bool, error) {
+				if ctx != nil {
+					if err := ctx.Err(); err != nil {
+						return false, err
+					}
+				}
+				count++
+				return true, nil
+			})
+			if err == nil {
+				return count, nil
+			}
+			if !errors.Is(err, ErrConcurrentMutation) {
+				return 0, err
+			}
+			lastErr = err
+			waitBeforeCollectionMutationRetry(attempt)
+		}
+		return 0, lastErr
+	}
+	if coord := c.collectionSchemaCoordinator(); coord != nil {
+		return coord.liveDocCount.getOrInit(ctx, scanCount)
+	}
+	return scanCount()
 }
 
 // CountDocuments counts documents matching filter across template-v1, BSON, and
@@ -72,13 +127,25 @@ func (c *Collection) CountDocuments(ctx context.Context, filter DocumentFilter, 
 	if err := ctx.Err(); err != nil {
 		return CountResult{}, err
 	}
+	compiledFilter, err := compileDocumentFilter(filter)
+	if err != nil {
+		return CountResult{}, err
+	}
 	maxScan := opts.MaxScanDocuments
 	if maxScan <= 0 {
 		maxScan = filter.MaxScanDocuments
 	}
 
-	// Empty filter: key-only primary ID scan (0 value-log reads).
-	if len(filter.Predicates) == 0 {
+	// Empty filter: O(1) live document count when unbounded; otherwise key-only
+	// primary ID scan (0 value-log reads).
+	if filter.IsEmpty() {
+		if opts.Limit <= 0 && maxScan <= 0 {
+			count, err := c.estimatedDocumentCount(ctx)
+			if err != nil {
+				return CountResult{}, err
+			}
+			return CountResult{Count: count, Covering: true}, nil
+		}
 		var count int64
 		limit := math.MaxInt
 		if maxScan > 0 {
@@ -158,7 +225,7 @@ func (c *Collection) CountDocuments(ctx context.Context, filter DocumentFilter, 
 			}
 			docScratch = doc
 			res.PrimaryDocsRead++
-			ok, err := matchStoredDocumentFilter(format, doc, filter, mat, &jsonScratch)
+			ok, err := matchCompiledStoredDocumentFilter(format, doc, compiledFilter, mat, &jsonScratch)
 			if err != nil {
 				return CountResult{}, err
 			}
@@ -179,7 +246,7 @@ func (c *Collection) CountDocuments(ctx context.Context, filter DocumentFilter, 
 	if maxScan > 0 {
 		limit = maxScan + 1
 	}
-	_, err := c.ScanDocumentsFunc(limit, func(rec DocumentRecord) (bool, error) {
+	_, err = c.ScanDocumentsFunc(limit, func(rec DocumentRecord) (bool, error) {
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
@@ -187,7 +254,7 @@ func (c *Collection) CountDocuments(ctx context.Context, filter DocumentFilter, 
 		if maxScan > 0 && res.PrimaryDocsRead > int64(maxScan) {
 			return false, fmt.Errorf("collections: count exceeded max scan limit %d", maxScan)
 		}
-		ok, err := matchStoredDocumentFilter(format, rec.Document, filter, mat, &jsonScratch)
+		ok, err := matchCompiledStoredDocumentFilter(format, rec.Document, compiledFilter, mat, &jsonScratch)
 		if err != nil {
 			return false, err
 		}
@@ -223,10 +290,9 @@ func (c *Collection) ScanDocumentsByFilter(ctx context.Context, filter DocumentF
 	if maxResults < 0 {
 		return nil, false, fmt.Errorf("collections: max results must not be negative")
 	}
-	for i := range filter.Predicates {
-		if err := validateMutationPath(filter.Predicates[i].Field); err != nil {
-			return nil, false, fmt.Errorf("collections: invalid filter field %q: %w", filter.Predicates[i].Field, err)
-		}
+	compiledFilter, err := compileDocumentFilter(filter)
+	if err != nil {
+		return nil, false, err
 	}
 	scanCap := maxScan
 	if filter.MaxScanDocuments > 0 && (scanCap <= 0 || filter.MaxScanDocuments < scanCap) {
@@ -258,7 +324,7 @@ func (c *Collection) ScanDocumentsByFilter(ctx context.Context, filter DocumentF
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
-		ok, err := matchStoredDocumentFilter(format, rec.Document, filter, mat, &jsonScratch)
+		ok, err := matchCompiledStoredDocumentFilter(format, rec.Document, compiledFilter, mat, &jsonScratch)
 		if err != nil {
 			return false, err
 		}
@@ -296,6 +362,10 @@ func (c *Collection) Distinct(ctx context.Context, field string, filter Document
 	}
 	if err := validateMutationPath(field); err != nil {
 		return DistinctResult{}, fmt.Errorf("collections: invalid distinct field %q: %w", field, err)
+	}
+	compiledFilter, err := compileDocumentFilter(filter)
+	if err != nil {
+		return DistinctResult{}, err
 	}
 	maxScan := opts.MaxScanDocuments
 	if maxScan <= 0 {
@@ -383,7 +453,7 @@ func (c *Collection) Distinct(ctx context.Context, field string, filter Document
 			}
 			docScratch = doc
 			res.PrimaryDocsRead++
-			ok, err := matchStoredDocumentFilter(format, doc, filter, mat, &jsonScratch)
+			ok, err := matchCompiledStoredDocumentFilter(format, doc, compiledFilter, mat, &jsonScratch)
 			if err != nil {
 				return DistinctResult{}, err
 			}
@@ -406,7 +476,7 @@ func (c *Collection) Distinct(ctx context.Context, field string, filter Document
 	if maxScan > 0 {
 		limit = maxScan + 1
 	}
-	_, err := c.ScanDocumentsFunc(limit, func(rec DocumentRecord) (bool, error) {
+	_, err = c.ScanDocumentsFunc(limit, func(rec DocumentRecord) (bool, error) {
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
@@ -414,7 +484,7 @@ func (c *Collection) Distinct(ctx context.Context, field string, filter Document
 		if maxScan > 0 && res.PrimaryDocsRead > int64(maxScan) {
 			return false, fmt.Errorf("collections: distinct exceeded max scan limit %d", maxScan)
 		}
-		ok, err := matchStoredDocumentFilter(format, rec.Document, filter, mat, &jsonScratch)
+		ok, err := matchCompiledStoredDocumentFilter(format, rec.Document, compiledFilter, mat, &jsonScratch)
 		if err != nil {
 			return false, err
 		}
@@ -483,6 +553,29 @@ func intersectSingleFieldIndexPredicates(idx IndexDefinition, predicates []Field
 		if p.Field != idxField {
 			if requireAllOnField {
 				return IndexRangeBound{}, IndexRangeBound{}, false, false
+			}
+			continue
+		}
+		if p.Op == FilterOpRegex && !requireAllOnField {
+			if p.Value.Kind == FieldValueString {
+				if prefix, upperStr, hasUpperStr, ok := extractAnchoredRegexPrefix(p.Value.Str, p.RegexOptions); ok {
+					lowerVal := FieldString(prefix)
+					if indexValueTypeMatchesFieldValue(idx.ValueType, lowerVal) {
+						pRank, rankOK := fieldValueBSONRankOf(lowerVal)
+						if rankOK {
+							if bracketRank == 0 {
+								bracketRank = pRank
+							} else if pRank != bracketRank {
+								crossBracketEmpty = true
+							}
+							matchedAny = true
+							tightenLower(lowerVal, true)
+							if hasUpperStr {
+								tightenUpper(FieldString(upperStr), false)
+							}
+						}
+					}
+				}
 			}
 			continue
 		}
@@ -585,7 +678,7 @@ func isAscendingSingleFieldIndex(idx IndexDefinition, field string) bool {
 }
 
 func planCoveringCountQuery(meta CollectionMeta, filter DocumentFilter, limit int64, maxScan int) (CoveringIndexQueryRequest, bool, bool) {
-	if len(filter.Predicates) == 0 {
+	if len(filter.Predicates) == 0 || filter.hasLogicalCombinators() {
 		return CoveringIndexQueryRequest{}, false, false
 	}
 	// All predicates must target the same field with supported range/eq operators.
@@ -594,7 +687,7 @@ func planCoveringCountQuery(meta CollectionMeta, filter DocumentFilter, limit in
 		if p.Field != targetField {
 			return CoveringIndexQueryRequest{}, false, false
 		}
-		if p.Op == FilterOpIn {
+		if p.Op != FilterOpEq && p.Op != FilterOpGt && p.Op != FilterOpGte && p.Op != FilterOpLt && p.Op != FilterOpLte {
 			return CoveringIndexQueryRequest{}, false, false
 		}
 	}
@@ -624,7 +717,7 @@ func planCoveringCountQuery(meta CollectionMeta, filter DocumentFilter, limit in
 func planCoveringDistinctQuery(meta CollectionMeta, field string, filter DocumentFilter, limit int, maxScan int) (CoveringIndexQueryRequest, bool, bool) {
 	// Case 1: Empty filter and a single-field non-sparse/non-multikey BSONOrderedV2
 	// index on field (legacy typed indexes omit explicit null / mismatched-type values).
-	if len(filter.Predicates) == 0 {
+	if filter.IsEmpty() {
 		for _, idx := range meta.Indexes {
 			if !shouldDedupeIndexDocumentIDs(idx, meta.Options) && isAscendingSingleFieldIndex(idx, field) && idx.ValueType == IndexValueBSONOrderedV2 {
 				return CoveringIndexQueryRequest{
@@ -638,6 +731,9 @@ func planCoveringDistinctQuery(meta CollectionMeta, field string, filter Documen
 				}, false, true
 			}
 		}
+		return CoveringIndexQueryRequest{}, false, false
+	}
+	if filter.hasLogicalCombinators() {
 		return CoveringIndexQueryRequest{}, false, false
 	}
 

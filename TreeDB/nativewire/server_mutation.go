@@ -393,7 +393,7 @@ func (s *Server) handleReplaceBatch(state *connState, sections []iwire.Section) 
 		return nil, err
 	}
 	catalogVersion, hasCatalogVersion := s.mutationCatalogVersion()
-	return []iwire.Section{ackMetaCountsVersion(actualAck, catalogVersion, hasCatalogVersion,
+	return []iwire.Section{ackMetaCountsVersionInto(state, actualAck, catalogVersion, hasCatalogVersion,
 		responseMetaCount{key: "matched_count", value: matched},
 		responseMetaCount{key: "modified_count", value: modified},
 	)}, nil
@@ -490,7 +490,7 @@ func (s *Server) handleUpdateBSONSet(state *connState, sections []iwire.Section)
 		return nil, err
 	}
 	catalogVersion, hasCatalogVersion := s.mutationCatalogVersion()
-	return []iwire.Section{ackMetaCountsVersion(actualAck, catalogVersion, hasCatalogVersion,
+	return []iwire.Section{ackMetaCountsVersionInto(state, actualAck, catalogVersion, hasCatalogVersion,
 		responseMetaCount{key: "matched_count", value: boolCount(matched)},
 		responseMetaCount{key: "modified_count", value: boolCount(modified)},
 	)}, nil
@@ -605,33 +605,106 @@ func (s *Server) handleDeleteBatch(state *connState, sections []iwire.Section) (
 	if err := s.rejectClusterLocalMutation("delete_batch"); err != nil {
 		return nil, err
 	}
-	s.metadataMu.Lock()
-	defer s.metadataMu.Unlock()
-	if err := s.checkCatalogGuard(sections); err != nil {
-		return nil, err
+	var (
+		rawCatalog    []byte
+		hasCatalog    bool
+		rawCollection []byte
+		hasCollection bool
+		rawIDs        []byte
+		hasIDs        bool
+		rawAck        []byte
+		hasAck        bool
+	)
+	for _, sec := range sections {
+		switch sec.ID {
+		case iwire.SectionExpectedCatalogVersion:
+			if hasCatalog {
+				return nil, protocolError(iwire.ErrInvalidCommand, "duplicate singleton section %d", iwire.SectionExpectedCatalogVersion)
+			}
+			rawCatalog = sec.Bytes
+			hasCatalog = true
+		case iwire.SectionCollectionRef:
+			if hasCollection {
+				return nil, protocolError(iwire.ErrInvalidCommand, "duplicate singleton section %d", iwire.SectionCollectionRef)
+			}
+			rawCollection = sec.Bytes
+			hasCollection = true
+		case iwire.SectionDocumentIDs:
+			if hasIDs {
+				return nil, protocolError(iwire.ErrInvalidCommand, "duplicate singleton section %d", iwire.SectionDocumentIDs)
+			}
+			rawIDs = sec.Bytes
+			hasIDs = true
+		case iwire.SectionAckPolicy:
+			if hasAck {
+				return nil, protocolError(iwire.ErrInvalidCommand, "duplicate singleton section %d", iwire.SectionAckPolicy)
+			}
+			rawAck = sec.Bytes
+			hasAck = true
+		}
 	}
-	_, collection, err := s.openCollectionRef(state, sections)
+
+	s.metadataMu.RLock()
+	defer s.metadataMu.RUnlock()
+	if hasCatalog {
+		expected, n, err := readUvarint(rawCatalog)
+		if err != nil {
+			return nil, err
+		}
+		if n != len(rawCatalog) {
+			return nil, protocolError(iwire.ErrMalformedFrame, "expected_catalog_version has trailing bytes")
+		}
+		actual, err := s.currentCatalogVersion()
+		if err != nil {
+			return nil, err
+		}
+		if actual != expected {
+			return nil, protocolError(iwire.ErrCatalogVersionMismatch, "catalog version %d does not match expected %d", actual, expected)
+		}
+	}
+	if !hasCollection {
+		return nil, protocolError(iwire.ErrInvalidCommand, "missing required section %d", iwire.SectionCollectionRef)
+	}
+	_, collection, err := s.openCollectionRawRef(state, rawCollection)
 	if err != nil {
 		return nil, err
+	}
+	if !hasIDs {
+		return nil, protocolError(iwire.ErrInvalidCommand, "missing required section %d", iwire.SectionDocumentIDs)
 	}
 	var ids [][]byte
 	if state != nil {
-		ids, err = decodeIDVectorInto(state.idsScratch, sections, s.limits)
+		ids, err = decodeByteVectorBorrowedInto(state.idsScratch, rawIDs, s.limits)
 		state.idsScratch = ids
 	} else {
-		ids, err = decodeIDVector(sections, s.limits)
+		ids, err = decodeByteVectorBorrowed(rawIDs, s.limits)
 	}
 	if err != nil {
 		return nil, err
 	}
-	ack, err := ackPolicyFromSections(sections, s.defaultAckPolicy)
-	if err != nil {
+	if err := rejectDuplicateIDs(ids); err != nil {
 		return nil, err
+	}
+	ack := s.defaultAckPolicy
+	if hasAck {
+		ack, err = ackPolicyFromPayload(rawAck, s.defaultAckPolicy)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if err := s.admitMutationAck(ack); err != nil {
 		return nil, err
 	}
-	deleted, err := collection.DeleteBatch(ids)
+	var deleted int
+	if len(ids) == 1 {
+		ok, delErr := collection.DeleteDocument(ids[0])
+		err = delErr
+		if ok {
+			deleted = 1
+		}
+	} else {
+		deleted, err = collection.DeleteBatch(ids)
+	}
 	if err != nil {
 		return nil, metadataWrap(err)
 	}
@@ -640,7 +713,33 @@ func (s *Server) handleDeleteBatch(state *connState, sections []iwire.Section) (
 		return nil, err
 	}
 	catalogVersion, hasCatalogVersion := s.mutationCatalogVersion()
-	return []iwire.Section{ackMetaCountsVersion(actualAck, catalogVersion, hasCatalogVersion, responseMetaCount{key: "deleted_count", value: deleted})}, nil
+	return []iwire.Section{ackMetaSingleCountVersionInto(state, actualAck, catalogVersion, hasCatalogVersion, "deleted_count", deleted)}, nil
+}
+
+func ackMetaSingleCountVersionInto(state *connState, policy AckPolicy, catalogVersion uint64, hasCatalogVersion bool, key string, value int) iwire.Section {
+	var dst []byte
+	if state != nil {
+		dst = state.denseMeta[:0]
+	}
+	var count [1]responseMetaCount
+	count[0] = responseMetaCount{key: key, value: value}
+	dst = appendAckMetaPayloadVersion(dst, policy, catalogVersion, hasCatalogVersion, count[:]...)
+	if state != nil {
+		state.denseMeta = dst
+	}
+	return iwire.Section{ID: iwire.SectionResponseMeta, Bytes: dst}
+}
+
+func ackMetaCountsVersionInto(state *connState, policy AckPolicy, catalogVersion uint64, hasCatalogVersion bool, counts ...responseMetaCount) iwire.Section {
+	var dst []byte
+	if state != nil {
+		dst = state.denseMeta[:0]
+	}
+	dst = appendAckMetaPayloadVersion(dst, policy, catalogVersion, hasCatalogVersion, counts...)
+	if state != nil {
+		state.denseMeta = dst
+	}
+	return iwire.Section{ID: iwire.SectionResponseMeta, Bytes: dst}
 }
 
 func (s *Server) handleFlushCollection(state *connState, sections []iwire.Section) ([]iwire.Section, error) {

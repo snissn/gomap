@@ -57,6 +57,14 @@ func (c *Collection) CompactVectorIndex(ctx context.Context, indexName string) (
 	if c.db == nil {
 		return VectorIndexCompactionStats{}, errCollectionDBNil
 	}
+
+	cs := c.getOnlineVectorCollectionState()
+	releaseCompact, err := cs.acquireCompact(ctx)
+	if err != nil {
+		return VectorIndexCompactionStats{}, err
+	}
+	defer releaseCompact()
+
 	if err := c.flushBufferedWrites(); err != nil {
 		return VectorIndexCompactionStats{}, err
 	}
@@ -84,7 +92,6 @@ func (c *Collection) CompactVectorIndex(ctx context.Context, indexName string) (
 		return VectorIndexCompactionStats{}, err
 	}
 
-	cs := c.getOnlineVectorCollectionState()
 	st := cs.getOrCreate(def)
 
 	// When typed-column asset storage is enabled, rebuild the immutable

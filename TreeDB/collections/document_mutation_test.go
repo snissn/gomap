@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -2169,6 +2170,1148 @@ func TestFindAndModifyIndexedSortStopsEarlyAllFormats(t *testing.T) {
 					t.Fatalf("FindAndModify over MaxScanDocuments=5 err=%v, want max scan limit error", err)
 				}
 			})
+		}
+	}
+}
+
+func TestDocumentMutationBufferedReadYourOwnWritesAndIndexConsistency(t *testing.T) {
+	profiles := []struct {
+		name       string
+		commandWAL bool
+		durability backenddb.DurabilityMode
+	}{
+		{name: "command_wal_durable", commandWAL: true, durability: backenddb.DurabilityDurable},
+		{name: "command_wal_relaxed", commandWAL: true, durability: backenddb.DurabilityWALOnRelaxed},
+		{name: "no_wal_fast", commandWAL: false, durability: backenddb.DurabilityWALOffRelaxed},
+	}
+	formats := []DocumentFormat{DocumentFormatTemplateV1, DocumentFormatBSON, DocumentFormatJSON}
+
+	for _, prof := range profiles {
+		for _, format := range formats {
+			t.Run(prof.name+"/"+string(format), func(t *testing.T) {
+				db, err := backenddb.Open(backenddb.Options{
+					Dir:                    t.TempDir(),
+					CommandWAL:             prof.commandWAL,
+					Durability:             prof.durability,
+					DisableBackgroundPrune: true,
+				})
+				if err != nil {
+					t.Fatalf("open db: %v", err)
+				}
+				mgr := NewCollectionManager(db)
+				defer func() {
+					_ = mgr.Close()
+					_ = db.Close()
+				}()
+
+				if _, err := mgr.CreateCollection(&CollectionMeta{
+					Name: "users",
+					Indexes: []IndexDefinition{
+						{Name: "by_age", Field: "age", ValueType: IndexValueInt64},
+						{Name: "by_email", Field: "email", ValueType: IndexValueString, Unique: true},
+					},
+					Options: CollectionOptions{
+						DocumentFormat:        format,
+						BufferedIndexedWrites: true,
+					},
+				}); err != nil {
+					t.Fatalf("create collection: %v", err)
+				}
+				col, err := mgr.OpenCollection("users")
+				if err != nil {
+					t.Fatalf("open collection: %v", err)
+				}
+
+				seedIDs := [][]byte{[]byte("u1"), []byte("u2")}
+				seedDocs := [][]byte{
+					encodeTestDocForFormat(t, format, `{"_id":"u1","age":30,"email":"u1@example.com","score":10,"tier1_min":50,"tier1_max":5}`),
+					encodeTestDocForFormat(t, format, `{"_id":"u2","age":40,"email":"u2@example.com","score":20,"tier1_min":60,"tier1_max":6}`),
+				}
+				if _, err := col.InsertBatch(seedIDs, seedDocs); err != nil {
+					t.Fatalf("seed InsertBatch: %v", err)
+				}
+				if err := col.Flush(); err != nil {
+					t.Fatalf("seed Flush: %v", err)
+				}
+
+				// 1. Non-indexed $set, $inc, and $min/$max/$currentDate should stage in the
+				// buffered write domain without forcing a per-call publish, while remaining
+				// immediately visible to Get and keeping secondary index lookups consistent.
+				if res, err := col.MutateDocument([]byte("u1"), DocumentMutation{
+					Ops: []FieldMutation{{Op: FieldOpSet, Path: "score", Value: FieldInt64(15)}},
+				}, MutateOptions{}); err != nil || res.MatchedCount != 1 || res.ModifiedCount != 1 {
+					t.Fatalf("MutateDocument $set=(%+v, %v)", res, err)
+				}
+				if res, err := col.MutateDocument([]byte("u1"), DocumentMutation{
+					Ops: []FieldMutation{{Op: FieldOpInc, Path: "score", Value: FieldInt64(7)}},
+				}, MutateOptions{}); err != nil || res.MatchedCount != 1 || res.ModifiedCount != 1 {
+					t.Fatalf("MutateDocument $inc=(%+v, %v)", res, err)
+				}
+				if res, err := col.MutateDocument([]byte("u1"), DocumentMutation{
+					Ops: []FieldMutation{
+						{Op: FieldOpMin, Path: "tier1_min", Value: FieldInt64(25)},
+						{Op: FieldOpMax, Path: "tier1_max", Value: FieldInt64(99)},
+						{Op: FieldOpCurrentDate, Path: "tier1_ts"},
+					},
+				}, MutateOptions{}); err != nil || res.MatchedCount != 1 || res.ModifiedCount != 1 {
+					t.Fatalf("MutateDocument extended=(%+v, %v)", res, err)
+				}
+
+				// Read-your-own-writes immediately before Flush.
+				rawU1, err := col.Get([]byte("u1"))
+				if err != nil || len(rawU1) == 0 {
+					t.Fatalf("Get(u1)=(%d bytes, %v)", len(rawU1), err)
+				}
+				docU1 := decodeTestDocToMap(t, col, format, rawU1)
+				if got := docU1["score"]; got != float64(22) {
+					t.Fatalf("u1.score=%v want 22", got)
+				}
+				if got := docU1["tier1_min"]; got != float64(25) {
+					t.Fatalf("u1.tier1_min=%v want 25", got)
+				}
+				if got := docU1["tier1_max"]; got != float64(99) {
+					t.Fatalf("u1.tier1_max=%v want 99", got)
+				}
+				if _, ok := docU1["tier1_ts"]; !ok {
+					t.Fatalf("u1.tier1_ts missing after $currentDate: %v", docU1)
+				}
+
+				// Secondary index lookup must still match u1 at age=30.
+				ids, _, err := col.FindByIndexRange("by_age", IndexRangeOptions{
+					Lower: IndexRangeBound{Value: int64(30), Inclusive: true},
+					Upper: IndexRangeBound{Value: int64(30), Inclusive: true},
+				})
+				if err != nil || len(ids) != 1 || string(ids[0]) != "u1" {
+					t.Fatalf("FindByIndexRange(age=30)=(%q, %v), want [u1]", ids, err)
+				}
+
+				// 2. New template introduction (TD1T) via adding a brand-new field + $unset.
+				if res, err := col.MutateDocument([]byte("u2"), DocumentMutation{
+					Ops: []FieldMutation{
+						{Op: FieldOpSet, Path: "brand_new_field", Value: FieldString("hello-td1t")},
+						{Op: FieldOpUnset, Path: "tier1_max"},
+					},
+				}, MutateOptions{}); err != nil || res.MatchedCount != 1 || res.ModifiedCount != 1 {
+					t.Fatalf("MutateDocument new-template=(%+v, %v)", res, err)
+				}
+				rawU2, err := col.Get([]byte("u2"))
+				if err != nil || len(rawU2) == 0 {
+					t.Fatalf("Get(u2)=(%d bytes, %v)", len(rawU2), err)
+				}
+				docU2 := decodeTestDocToMap(t, col, format, rawU2)
+				if got := docU2["brand_new_field"]; got != "hello-td1t" {
+					t.Fatalf("u2.brand_new_field=%v want hello-td1t", got)
+				}
+				if _, exists := docU2["tier1_max"]; exists {
+					t.Fatalf("u2.tier1_max should have been unset: %v", docU2)
+				}
+
+				// 3. Indexed field updates + unique conflict rejection + JSON indexState coherency.
+				if _, err := col.MutateDocument([]byte("u1"), DocumentMutation{
+					Ops: []FieldMutation{{Op: FieldOpSet, Path: "email", Value: FieldString("u2@example.com")}},
+				}, MutateOptions{}); !errors.Is(err, ErrUniqueIndexConflict) {
+					t.Fatalf("unique conflict err=%v want ErrUniqueIndexConflict", err)
+				}
+				if res, err := col.MutateDocument([]byte("u1"), DocumentMutation{
+					Ops: []FieldMutation{{Op: FieldOpSet, Path: "age", Value: FieldInt64(35)}},
+				}, MutateOptions{}); err != nil || res.MatchedCount != 1 || res.ModifiedCount != 1 {
+					t.Fatalf("MutateDocument age=35=(%+v, %v)", res, err)
+				}
+				// Update age a second time to verify JSON indexState had 35 (not stale 30).
+				if res, err := col.MutateDocument([]byte("u1"), DocumentMutation{
+					Ops: []FieldMutation{{Op: FieldOpSet, Path: "age", Value: FieldInt64(36)}},
+				}, MutateOptions{}); err != nil || res.MatchedCount != 1 || res.ModifiedCount != 1 {
+					t.Fatalf("MutateDocument age=36=(%+v, %v)", res, err)
+				}
+				for _, oldAge := range []int64{30, 35} {
+					oldIDs, _, err := col.FindByIndexRange("by_age", IndexRangeOptions{
+						Lower: IndexRangeBound{Value: oldAge, Inclusive: true},
+						Upper: IndexRangeBound{Value: oldAge, Inclusive: true},
+					})
+					if err != nil || len(oldIDs) != 0 {
+						t.Fatalf("stale index entry for age=%d: %q, %v", oldAge, oldIDs, err)
+					}
+				}
+				newIDs, _, err := col.FindByIndexRange("by_age", IndexRangeOptions{
+					Lower: IndexRangeBound{Value: int64(36), Inclusive: true},
+					Upper: IndexRangeBound{Value: int64(36), Inclusive: true},
+				})
+				if err != nil || len(newIDs) != 1 || string(newIDs[0]) != "u1" {
+					t.Fatalf("FindByIndexRange(age=36)=(%q, %v), want [u1]", newIDs, err)
+				}
+
+				// 4. Upsert + EstimatedDocumentCount (Opt-1 liveDocCount exactness).
+				if res, err := col.MutateDocument([]byte("u3"), DocumentMutation{
+					Ops: []FieldMutation{
+						{Op: FieldOpSet, Path: "age", Value: FieldInt64(50)},
+						{Op: FieldOpSet, Path: "email", Value: FieldString("u3@example.com")},
+						{Op: FieldOpSet, Path: "score", Value: FieldInt64(30)},
+					},
+				}, MutateOptions{Upsert: true}); err != nil || !res.Upserted {
+					t.Fatalf("MutateDocument upsert u3=(%+v, %v)", res, err)
+				}
+				estCount, err := col.EstimatedDocumentCount()
+				if err != nil || estCount != 3 {
+					t.Fatalf("EstimatedDocumentCount=(%d, %v), want 3", estCount, err)
+				}
+			})
+		}
+	}
+}
+
+func TestDocumentMutationBufferedUncheckpointedReopenRecovery(t *testing.T) {
+	profiles := []struct {
+		name         string
+		commandWAL   bool
+		durability   backenddb.DurabilityMode
+		checkpoint   bool
+		simulateDrop bool
+	}{
+		{name: "command_wal_durable_uncheckpointed", commandWAL: true, durability: backenddb.DurabilityDurable, checkpoint: false, simulateDrop: true},
+		{name: "command_wal_relaxed_uncheckpointed", commandWAL: true, durability: backenddb.DurabilityWALOnRelaxed, checkpoint: false, simulateDrop: true},
+		{name: "no_wal_fast_checkpointed", commandWAL: false, durability: backenddb.DurabilityWALOffRelaxed, checkpoint: true, simulateDrop: false},
+	}
+	formats := []DocumentFormat{DocumentFormatTemplateV1, DocumentFormatBSON, DocumentFormatJSON}
+
+	for _, prof := range profiles {
+		for _, format := range formats {
+			t.Run(prof.name+"/"+string(format), func(t *testing.T) {
+				dir := t.TempDir()
+				openOpts := backenddb.Options{
+					Dir:                    dir,
+					CommandWAL:             prof.commandWAL,
+					Durability:             prof.durability,
+					DisableBackgroundPrune: true,
+				}
+				db, err := backenddb.Open(openOpts)
+				if err != nil {
+					t.Fatalf("open db: %v", err)
+				}
+				mgr := NewCollectionManager(db)
+				if _, err := mgr.CreateCollection(&CollectionMeta{
+					Name: "items",
+					Indexes: []IndexDefinition{
+						{Name: "by_age", Field: "age", ValueType: IndexValueInt64},
+						{Name: "by_city", Field: "city", ValueType: IndexValueString},
+					},
+					Options: CollectionOptions{
+						DocumentFormat:        format,
+						BufferedIndexedWrites: true,
+					},
+				}); err != nil {
+					t.Fatalf("create collection: %v", err)
+				}
+				col, err := mgr.OpenCollection("items")
+				if err != nil {
+					t.Fatalf("open collection: %v", err)
+				}
+
+				seedIDs := [][]byte{[]byte("d1"), []byte("d2"), []byte("d3")}
+				seedDocs := [][]byte{
+					encodeTestDocForFormat(t, format, `{"_id":"d1","age":21,"city":"honolulu","score":10,"tier1_min":100,"tier1_max":10}`),
+					encodeTestDocForFormat(t, format, `{"_id":"d2","age":22,"city":"hilo","score":20,"tier1_min":200,"tier1_max":20}`),
+					encodeTestDocForFormat(t, format, `{"_id":"d3","age":23,"city":"kona","score":30,"tier1_min":300,"tier1_max":30}`),
+				}
+				if _, err := col.InsertBatch(seedIDs, seedDocs); err != nil {
+					t.Fatalf("seed InsertBatch: %v", err)
+				}
+				if err := col.Flush(); err != nil {
+					t.Fatalf("seed Flush: %v", err)
+				}
+				if err := db.Checkpoint(); err != nil {
+					t.Fatalf("seed Checkpoint: %v", err)
+				}
+
+				// Perform buffered mutations across $set, $inc, $min/$max/$currentDate,
+				// indexed field change, and new-template (TD1T) introduction.
+				if _, err := col.MutateDocument([]byte("d1"), DocumentMutation{
+					Ops: []FieldMutation{{Op: FieldOpSet, Path: "score", Value: FieldInt64(111)}},
+				}, MutateOptions{}); err != nil {
+					t.Fatalf("d1 $set: %v", err)
+				}
+				if _, err := col.MutateDocument([]byte("d1"), DocumentMutation{
+					Ops: []FieldMutation{{Op: FieldOpInc, Path: "score", Value: FieldInt64(9)}},
+				}, MutateOptions{}); err != nil {
+					t.Fatalf("d1 $inc: %v", err)
+				}
+				if _, err := col.MutateDocument([]byte("d2"), DocumentMutation{
+					Ops: []FieldMutation{
+						{Op: FieldOpMin, Path: "tier1_min", Value: FieldInt64(50)},
+						{Op: FieldOpMax, Path: "tier1_max", Value: FieldInt64(500)},
+						{Op: FieldOpCurrentDate, Path: "tier1_ts"},
+					},
+				}, MutateOptions{}); err != nil {
+					t.Fatalf("d2 extended: %v", err)
+				}
+				// New template (TD1T) introduction on d3 + indexed age update on d3.
+				if _, err := col.MutateDocument([]byte("d3"), DocumentMutation{
+					Ops: []FieldMutation{
+						{Op: FieldOpSet, Path: "new_schema_tag", Value: FieldString("v2-td1t")},
+						{Op: FieldOpSet, Path: "age", Value: FieldInt64(99)},
+					},
+				}, MutateOptions{}); err != nil {
+					t.Fatalf("d3 new-template+indexed: %v", err)
+				}
+				// Follow up with another buffered non-indexed update after TD1T.
+				if _, err := col.MutateDocument([]byte("d3"), DocumentMutation{
+					Ops: []FieldMutation{{Op: FieldOpInc, Path: "score", Value: FieldInt64(5)}},
+				}, MutateOptions{}); err != nil {
+					t.Fatalf("d3 post-td1t $inc: %v", err)
+				}
+
+				if prof.checkpoint {
+					if err := col.Flush(); err != nil {
+						t.Fatalf("Flush before checkpoint: %v", err)
+					}
+					if err := db.Checkpoint(); err != nil {
+						t.Fatalf("Checkpoint: %v", err)
+					}
+					if err := mgr.Close(); err != nil {
+						t.Fatalf("mgr.Close: %v", err)
+					}
+				} else if !prof.simulateDrop {
+					if err := mgr.Close(); err != nil {
+						t.Fatalf("mgr.Close: %v", err)
+					}
+				}
+				// For command_wal_* uncheckpointed profiles, close db directly WITHOUT
+				// mgr.Close()/Flush()/Checkpoint() so Command-WAL replay must recover
+				// all buffered mutations!
+				if err := db.Close(); err != nil {
+					t.Fatalf("db.Close: %v", err)
+				}
+
+				// Reopen and verify full recovery.
+				reopenDB, err := backenddb.Open(openOpts)
+				if err != nil {
+					t.Fatalf("reopen db: %v", err)
+				}
+				reopenMgr := NewCollectionManager(reopenDB)
+				defer func() {
+					_ = reopenMgr.Close()
+					_ = reopenDB.Close()
+				}()
+				reopenCol, err := reopenMgr.OpenCollection("items")
+				if err != nil {
+					t.Fatalf("reopen OpenCollection: %v", err)
+				}
+
+				rawD1, err := reopenCol.Get([]byte("d1"))
+				if err != nil || len(rawD1) == 0 {
+					t.Fatalf("reopen Get(d1)=(%d, %v)", len(rawD1), err)
+				}
+				docD1 := decodeTestDocToMap(t, reopenCol, format, rawD1)
+				if docD1["score"] != float64(120) {
+					t.Fatalf("reopen d1.score=%v want 120", docD1["score"])
+				}
+
+				rawD2, err := reopenCol.Get([]byte("d2"))
+				if err != nil || len(rawD2) == 0 {
+					t.Fatalf("reopen Get(d2)=(%d, %v)", len(rawD2), err)
+				}
+				docD2 := decodeTestDocToMap(t, reopenCol, format, rawD2)
+				if docD2["tier1_min"] != float64(50) || docD2["tier1_max"] != float64(500) {
+					t.Fatalf("reopen d2 min/max=(%v, %v) want (50, 500)", docD2["tier1_min"], docD2["tier1_max"])
+				}
+				if _, ok := docD2["tier1_ts"]; !ok {
+					t.Fatalf("reopen d2.tier1_ts missing")
+				}
+
+				rawD3, err := reopenCol.Get([]byte("d3"))
+				if err != nil || len(rawD3) == 0 {
+					t.Fatalf("reopen Get(d3)=(%d, %v)", len(rawD3), err)
+				}
+				docD3 := decodeTestDocToMap(t, reopenCol, format, rawD3)
+				if docD3["new_schema_tag"] != "v2-td1t" || docD3["age"] != float64(99) || docD3["score"] != float64(35) {
+					t.Fatalf("reopen d3=%v want new_schema_tag=v2-td1t age=99 score=35", docD3)
+				}
+
+				// Verify secondary index after reopen AND subsequent indexed mutation (JSON indexState check).
+				ids99, _, err := reopenCol.FindByIndexRange("by_age", IndexRangeOptions{
+					Lower: IndexRangeBound{Value: int64(99), Inclusive: true},
+					Upper: IndexRangeBound{Value: int64(99), Inclusive: true},
+				})
+				if err != nil || len(ids99) != 1 || string(ids99[0]) != "d3" {
+					t.Fatalf("reopen FindByIndexRange(age=99)=(%q, %v), want [d3]", ids99, err)
+				}
+				if _, err := reopenCol.MutateDocument([]byte("d3"), DocumentMutation{
+					Ops: []FieldMutation{{Op: FieldOpSet, Path: "age", Value: FieldInt64(100)}},
+				}, MutateOptions{}); err != nil {
+					t.Fatalf("post-reopen indexed update d3: %v", err)
+				}
+				ids99After, _, err := reopenCol.FindByIndexRange("by_age", IndexRangeOptions{
+					Lower: IndexRangeBound{Value: int64(99), Inclusive: true},
+					Upper: IndexRangeBound{Value: int64(99), Inclusive: true},
+				})
+				if err != nil || len(ids99After) != 0 {
+					t.Fatalf("post-reopen stale age=99 entry: %q, %v", ids99After, err)
+				}
+				ids100, _, err := reopenCol.FindByIndexRange("by_age", IndexRangeOptions{
+					Lower: IndexRangeBound{Value: int64(100), Inclusive: true},
+					Upper: IndexRangeBound{Value: int64(100), Inclusive: true},
+				})
+				if err != nil || len(ids100) != 1 || string(ids100[0]) != "d3" {
+					t.Fatalf("post-reopen FindByIndexRange(age=100)=(%q, %v), want [d3]", ids100, err)
+				}
+			})
+		}
+	}
+}
+
+func TestDocumentMutationBufferedConcurrentWritersAndReadersRace(t *testing.T) {
+	profiles := []struct {
+		name       string
+		commandWAL bool
+		durability backenddb.DurabilityMode
+	}{
+		{name: "command_wal_relaxed", commandWAL: true, durability: backenddb.DurabilityWALOnRelaxed},
+		{name: "no_wal_fast", commandWAL: false, durability: backenddb.DurabilityWALOffRelaxed},
+	}
+	formats := []DocumentFormat{DocumentFormatTemplateV1, DocumentFormatBSON, DocumentFormatJSON}
+
+	for _, prof := range profiles {
+		for _, format := range formats {
+			t.Run(prof.name+"/"+string(format), func(t *testing.T) {
+				db, err := backenddb.Open(backenddb.Options{
+					Dir:                    t.TempDir(),
+					CommandWAL:             prof.commandWAL,
+					Durability:             prof.durability,
+					DisableBackgroundPrune: true,
+				})
+				if err != nil {
+					t.Fatalf("open db: %v", err)
+				}
+				mgr := NewCollectionManager(db)
+				defer func() {
+					_ = mgr.Close()
+					_ = db.Close()
+				}()
+
+				if _, err := mgr.CreateCollection(&CollectionMeta{
+					Name: "concurrent_items",
+					Indexes: []IndexDefinition{
+						{Name: "by_age", Field: "age", ValueType: IndexValueInt64},
+						{Name: "by_city", Field: "city", ValueType: IndexValueString},
+					},
+					Options: CollectionOptions{
+						DocumentFormat:        format,
+						BufferedIndexedWrites: true,
+					},
+				}); err != nil {
+					t.Fatalf("create collection: %v", err)
+				}
+				col, err := mgr.OpenCollection("concurrent_items")
+				if err != nil {
+					t.Fatalf("open collection: %v", err)
+				}
+
+				const docCount = 32
+				ids := make([][]byte, docCount)
+				docs := make([][]byte, docCount)
+				for i := 0; i < docCount; i++ {
+					ids[i] = []byte(fmt.Sprintf("doc-%02d", i))
+					docs[i] = encodeTestDocForFormat(t, format, fmt.Sprintf(`{"_id":"doc-%02d","age":%d,"city":"city-%d","score":0,"tier1_min":1000,"tier1_max":0}`, i, 20+i, i%4))
+				}
+				if _, err := col.InsertBatch(ids, docs); err != nil {
+					t.Fatalf("seed InsertBatch: %v", err)
+				}
+				if err := col.Flush(); err != nil {
+					t.Fatalf("seed Flush: %v", err)
+				}
+
+				const workers = 4
+				const iters = 40
+				errCh := make(chan error, workers+2)
+				doneWriters := make(chan struct{})
+				var wg sync.WaitGroup
+				for w := 0; w < workers; w++ {
+					workerID := w
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						for i := 0; i < iters; i++ {
+							docIdx := (workerID*iters + i) % docCount
+							var mut DocumentMutation
+							switch i % 4 {
+							case 0:
+								mut = DocumentMutation{Ops: []FieldMutation{{Op: FieldOpSet, Path: "score", Value: FieldInt64(int64(workerID*1000 + i))}}}
+							case 1:
+								mut = DocumentMutation{Ops: []FieldMutation{{Op: FieldOpInc, Path: "score", Value: FieldInt64(1)}}}
+							case 2:
+								mut = DocumentMutation{Ops: []FieldMutation{
+									{Op: FieldOpMin, Path: "tier1_min", Value: FieldInt64(int64(500 - i))},
+									{Op: FieldOpMax, Path: "tier1_max", Value: FieldInt64(int64(i + 1))},
+									{Op: FieldOpCurrentDate, Path: "tier1_ts"},
+								}}
+							default:
+								mut = DocumentMutation{Ops: []FieldMutation{{Op: FieldOpSet, Path: fmt.Sprintf("tag_%d", workerID), Value: FieldString("ok")}}}
+							}
+							res, mErr := col.MutateDocument(ids[docIdx], mut, MutateOptions{})
+							if mErr != nil {
+								errCh <- fmt.Errorf("worker %d iter %d: %w", workerID, i, mErr)
+								return
+							}
+							if res.MatchedCount != 1 {
+								errCh <- fmt.Errorf("worker %d iter %d matched=%d want 1", workerID, i, res.MatchedCount)
+								return
+							}
+						}
+					}()
+				}
+
+				var readerWG sync.WaitGroup
+				for r := 0; r < 2; r++ {
+					readerID := r
+					readerWG.Add(1)
+					go func() {
+						defer readerWG.Done()
+						for i := 0; ; i++ {
+							select {
+							case <-doneWriters:
+								return
+							default:
+							}
+							if _, gErr := col.Get(ids[(readerID+i)%docCount]); gErr != nil {
+								errCh <- fmt.Errorf("reader %d Get: %w", readerID, gErr)
+								return
+							}
+							if _, _, fErr := col.FindByIndexRange("by_age", IndexRangeOptions{
+								Lower: IndexRangeBound{Value: int64(20), Inclusive: true},
+								Upper: IndexRangeBound{Value: int64(25), Inclusive: true},
+							}); fErr != nil {
+								errCh <- fmt.Errorf("reader %d FindByIndexRange: %w", readerID, fErr)
+								return
+							}
+						}
+					}()
+				}
+
+				wg.Wait()
+				close(doneWriters)
+				readerWG.Wait()
+				close(errCh)
+				for e := range errCh {
+					t.Fatal(e)
+				}
+
+				est, err := col.EstimatedDocumentCount()
+				if err != nil || est != docCount {
+					t.Fatalf("EstimatedDocumentCount=(%d, %v), want %d", est, err, docCount)
+				}
+				if err := col.Flush(); err != nil {
+					t.Fatalf("final Flush: %v", err)
+				}
+			})
+		}
+	}
+}
+
+func BenchmarkMutateDocumentAllFormats(b *testing.B) {
+	profiles := []struct {
+		name       string
+		commandWAL bool
+		durability backenddb.DurabilityMode
+	}{
+		{name: "command_wal_relaxed", commandWAL: true, durability: backenddb.DurabilityWALOnRelaxed},
+		{name: "no_wal_fast", commandWAL: false, durability: backenddb.DurabilityWALOffRelaxed},
+	}
+	formats := []struct {
+		name   string
+		format DocumentFormat
+	}{
+		{name: "template_v1", format: DocumentFormatTemplateV1},
+		{name: "bson", format: DocumentFormatBSON},
+		{name: "json", format: DocumentFormatJSON},
+	}
+	ops := []struct {
+		name string
+		mut  func(i int) DocumentMutation
+	}{
+		{
+			name: "set",
+			mut: func(i int) DocumentMutation {
+				return DocumentMutation{
+					Ops: []FieldMutation{{Op: FieldOpSet, Path: "score", Value: FieldInt64(int64(100 + i))}},
+				}
+			},
+		},
+		{
+			name: "inc",
+			mut: func(i int) DocumentMutation {
+				return DocumentMutation{
+					Ops: []FieldMutation{{Op: FieldOpInc, Path: "score", Value: FieldInt64(1)}},
+				}
+			},
+		},
+		{
+			name: "extended",
+			mut: func(i int) DocumentMutation {
+				return DocumentMutation{
+					Ops: []FieldMutation{
+						{Op: FieldOpMin, Path: "tier1_min", Value: FieldInt64(int64(1000 - (i % 500)))},
+						{Op: FieldOpMax, Path: "tier1_max", Value: FieldInt64(int64(i % 500))},
+						{Op: FieldOpCurrentDate, Path: "tier1_ts"},
+					},
+				}
+			},
+		},
+	}
+
+	const seedCount = 256
+	for _, prof := range profiles {
+		for _, fmtSpec := range formats {
+			for _, op := range ops {
+				b.Run(prof.name+"/"+fmtSpec.name+"/"+op.name, func(b *testing.B) {
+					db, err := backenddb.Open(backenddb.Options{
+						Dir:                    b.TempDir(),
+						CommandWAL:             prof.commandWAL,
+						Durability:             prof.durability,
+						DisableBackgroundPrune: true,
+					})
+					if err != nil {
+						b.Fatalf("open db: %v", err)
+					}
+					mgr := NewCollectionManager(db)
+					defer func() {
+						_ = mgr.Close()
+						_ = db.Close()
+					}()
+					if _, err := mgr.CreateCollection(&CollectionMeta{
+						Name: "items",
+						Indexes: []IndexDefinition{
+							{Name: "by_age", Field: "age", ValueType: IndexValueInt64},
+							{Name: "by_city", Field: "city", ValueType: IndexValueString},
+						},
+						Options: CollectionOptions{
+							DocumentFormat:        fmtSpec.format,
+							BufferedIndexedWrites: true,
+						},
+					}); err != nil {
+						b.Fatalf("create collection: %v", err)
+					}
+					col, err := mgr.OpenCollection("items")
+					if err != nil {
+						b.Fatalf("open collection: %v", err)
+					}
+
+					ids := make([][]byte, seedCount)
+					docs := make([][]byte, seedCount)
+					for i := 0; i < seedCount; i++ {
+						ids[i] = []byte(fmt.Sprintf("doc-%04d", i))
+						docs[i] = encodeTestDocForFormat(b, fmtSpec.format, fmt.Sprintf(`{"_id":"doc-%04d","age":%d,"city":"city-%d","score":%d,"tier1_min":500,"tier1_max":10,"tier1_ts":"2026-01-01T00:00:00Z"}`, i, 20+(i%50), i%10, i))
+					}
+					if _, err := col.InsertBatch(ids, docs); err != nil {
+						b.Fatalf("seed InsertBatch: %v", err)
+					}
+					if err := col.Flush(); err != nil {
+						b.Fatalf("seed Flush: %v", err)
+					}
+
+					b.ReportAllocs()
+					b.ResetTimer()
+					for i := 0; i < b.N; i++ {
+						res, err := col.MutateDocument(ids[i%seedCount], op.mut(i), MutateOptions{})
+						if err != nil {
+							b.Fatalf("MutateDocument: %v", err)
+						}
+						if res.MatchedCount != 1 {
+							b.Fatalf("MutateDocument matched=%d want 1", res.MatchedCount)
+						}
+					}
+					b.StopTimer()
+				})
+			}
+		}
+	}
+}
+
+func TestTemplateV1ExtendedFieldAddingFastPathZeroAllocs(t *testing.T) {
+	baseJSON := []byte(`{"_id":"doc-1","age":30,"city":"austin","score":100}`)
+	targetJSON := []byte(`{"_id":"doc-1","age":30,"city":"austin","score":105,"tier1_max":42,"tier1_min":500,"tier1_mul":0,"tier1_ts":"2026-06-01T12:00:00Z"}`)
+
+	baseEncoded := encodeTestDocForFormat(t, DocumentFormatTemplateV1, string(baseJSON))
+	targetEncoded := encodeTestDocForFormat(t, DocumentFormatTemplateV1, string(targetJSON))
+	resolver := &templateV1MemoryResolver{}
+	opts := collectionOptions{
+		documentFormat:   DocumentFormatTemplateV1,
+		templateResolver: resolver,
+		learnTemplateIDs: true,
+	}
+	prepared, _, _, nextRes, err := prepareInsertDocuments([][]byte{baseEncoded, targetEncoded}, opts)
+	if err != nil {
+		t.Fatalf("prepareInsertDocuments: %v", err)
+	}
+	current := prepared[0]
+
+	patches := []TemplateV1FieldPatch{
+		PatchIncInt64("score", 5),
+		{Path: "tier1_min", Op: TemplateV1PatchMin, Value: TemplateV1PatchValue{Kind: TemplateV1PatchValueInt64, Int64: 500}},
+		{Path: "tier1_max", Op: TemplateV1PatchMax, Value: TemplateV1PatchValue{Kind: TemplateV1PatchValueInt64, Int64: 42}},
+		{Path: "tier1_mul", Op: TemplateV1PatchMul, Value: TemplateV1PatchValue{Kind: TemplateV1PatchValueInt64, Int64: 7}},
+		{Path: "tier1_ts", Op: TemplateV1PatchCurrentDate, Value: TemplateV1PatchValue{Kind: TemplateV1PatchValueString, Str: "2026-06-01T12:00:00Z"}},
+	}
+
+	var scratch TemplateV1PatchScratch
+	dst := make([]byte, 0, 512)
+	out, changed, stats, err := PatchTemplateV1StoredDocumentInto(dst[:0], current, patches, nextRes, &scratch)
+	if err != nil {
+		t.Fatalf("PatchTemplateV1StoredDocumentInto: %v", err)
+	}
+	if !changed || stats.TemplateReusedWithoutJSON != 1 || stats.FastPathSpliced != 0 || stats.NewTemplatePrepared != 0 {
+		t.Fatalf("unexpected stats: changed=%v stats=%+v", changed, stats)
+	}
+
+	decoded, err := appendTemplateV1StoredDocumentJSON(nil, out, nextRes)
+	if err != nil {
+		t.Fatalf("decodeTemplateV1DocumentJSON: %v", err)
+	}
+	var gotObj, wantObj map[string]any
+	if err := json.Unmarshal(decoded, &gotObj); err != nil {
+		t.Fatalf("unmarshal got: %v", err)
+	}
+	if err := json.Unmarshal(targetJSON, &wantObj); err != nil {
+		t.Fatalf("unmarshal want: %v", err)
+	}
+	gotCanon, _ := json.Marshal(gotObj)
+	wantCanon, _ := json.Marshal(wantObj)
+	if string(gotCanon) != string(wantCanon) {
+		t.Fatalf("decoded mismatch:\n got=%s\nwant=%s", gotCanon, wantCanon)
+	}
+
+	dst = out[:0]
+	allocs := testing.AllocsPerRun(50, func() {
+		var ch bool
+		var st TemplateV1PatchStats
+		var perr error
+		dst, ch, st, perr = PatchTemplateV1StoredDocumentInto(dst[:0], current, patches, nextRes, &scratch)
+		if perr != nil || !ch || st.TemplateReusedWithoutJSON != 1 {
+			t.Fatalf("unexpected result in alloc check: ch=%v st=%+v err=%v", ch, st, perr)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("field-adding TemplateReusedWithoutJSON allocs/op = %.1f, want 0", allocs)
+	}
+}
+
+func TestDocumentMutationTemplateV1ExtendedFieldAddingRecovery(t *testing.T) {
+	profiles := []struct {
+		name              string
+		profile           treedb.Profile
+		requireCheckpoint bool
+	}{
+		{name: "command_wal_durable", profile: treedb.ProfileCommandWALDurable, requireCheckpoint: false},
+		{name: "command_wal_relaxed", profile: treedb.ProfileCommandWALRelaxed, requireCheckpoint: false},
+		{name: "no_wal_fast", profile: treedb.ProfileNoWALFast, requireCheckpoint: true},
+	}
+
+	for _, tc := range profiles {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			openStandalone := func() (*treedb.DB, *CollectionManager) {
+				opts := treedb.OptionsFor(tc.profile, dir)
+				opts.ValueLog.PointerThreshold = 128
+				opts.MemtableMode = "cow_btree"
+				opts.FlushThreshold = 1 << 30
+				opts.BackgroundCheckpointInterval = -1
+				opts.BackgroundCheckpointIdleDuration = -1
+				owner, err := treedb.Open(opts)
+				if err != nil {
+					t.Fatalf("open treedb (%s): %v", tc.name, err)
+				}
+				d, err := owner.NativeSemanticBackend()
+				if err != nil {
+					_ = owner.Close()
+					t.Fatalf("NativeSemanticBackend: %v", err)
+				}
+				mgr := NewCollectionManager(d)
+				return owner, mgr
+			}
+
+			owner, mgr := openStandalone()
+			if _, err := mgr.CreateCollection(&CollectionMeta{
+				Name: "ext_items",
+				Indexes: []IndexDefinition{
+					{Name: "by_email", Field: "email", ValueType: IndexValueString, Unique: true},
+					{Name: "by_age", Field: "age", ValueType: IndexValueInt64},
+				},
+				Options: CollectionOptions{
+					DocumentFormat:        DocumentFormatTemplateV1,
+					BufferedIndexedWrites: true,
+				},
+			}); err != nil {
+				_ = mgr.Close()
+				_ = owner.Close()
+				t.Fatalf("CreateCollection: %v", err)
+			}
+			col, err := mgr.OpenCollection("ext_items")
+			if err != nil {
+				_ = mgr.Close()
+				_ = owner.Close()
+				t.Fatalf("OpenCollection: %v", err)
+			}
+
+			const docCount = 16
+			ids := make([][]byte, docCount)
+			docs := make([][]byte, docCount)
+			for i := 0; i < docCount; i++ {
+				ids[i] = []byte(fmt.Sprintf("doc-%03d", i))
+				docs[i] = encodeTestDocForFormat(t, DocumentFormatTemplateV1, fmt.Sprintf(`{"_id":"doc-%03d","email":"u%d@example.com","age":%d,"city":"city-%d","score":%d}`, i, i, 20+i, i%4, i*10))
+			}
+			if _, err := col.InsertBatch(ids, docs); err != nil {
+				t.Fatalf("InsertBatch: %v", err)
+			}
+
+			// First pass: add 3 new top-level scalar fields ($min/$max/$currentDate).
+			// Doc 0 prepares the new template; docs 1..docCount-1 hit the fast
+			// field-adding TemplateReusedWithoutJSON path.
+			for i := 0; i < docCount; i++ {
+				mut := DocumentMutation{
+					Ops: []FieldMutation{
+						{Op: FieldOpMin, Path: "tier1_min", Value: FieldInt64(int64(1000 - i))},
+						{Op: FieldOpMax, Path: "tier1_max", Value: FieldInt64(int64(10 + i))},
+						{Op: FieldOpCurrentDate, Path: "tier1_ts"},
+					},
+				}
+				res, err := col.MutateDocument(ids[i], mut, MutateOptions{})
+				if err != nil {
+					t.Fatalf("pass1 MutateDocument(%d): %v", i, err)
+				}
+				if res.MatchedCount != 1 || res.ModifiedCount != 1 {
+					t.Fatalf("pass1 MutateDocument(%d): got %+v, want matched=1 modified=1", i, res)
+				}
+			}
+
+			// Rollback check: adding a brand-new field alongside a unique email
+			// conflict must fail closed without poisoning the template cache.
+			conflictMut := DocumentMutation{
+				Ops: []FieldMutation{
+					{Op: FieldOpSet, Path: "email", Value: FieldString("u0@example.com")},
+					{Op: FieldOpSet, Path: "rollback_only_field", Value: FieldInt64(999)},
+				},
+			}
+			if _, err := col.MutateDocument(ids[1], conflictMut, MutateOptions{}); err == nil {
+				t.Fatalf("expected unique conflict error on rollback check")
+			}
+
+			// Second pass: update existing extended fields ($min lower, $max higher)
+			// on the already-transitioned template.
+			for i := 0; i < docCount; i++ {
+				mut := DocumentMutation{
+					Ops: []FieldMutation{
+						{Op: FieldOpMin, Path: "tier1_min", Value: FieldInt64(int64(500 - i))},
+						{Op: FieldOpMax, Path: "tier1_max", Value: FieldInt64(int64(100 + i))},
+					},
+				}
+				res, err := col.MutateDocument(ids[i], mut, MutateOptions{})
+				if err != nil {
+					t.Fatalf("pass2 MutateDocument(%d): %v", i, err)
+				}
+				if res.MatchedCount != 1 || res.ModifiedCount != 1 {
+					t.Fatalf("pass2 MutateDocument(%d): got %+v, want matched=1 modified=1", i, res)
+				}
+			}
+
+			if tc.requireCheckpoint {
+				if err := owner.Checkpoint(); err != nil {
+					t.Fatalf("Checkpoint: %v", err)
+				}
+			}
+			if err := mgr.Close(); err != nil {
+				t.Fatalf("mgr.Close: %v", err)
+			}
+			if err := owner.Close(); err != nil {
+				t.Fatalf("owner.Close: %v", err)
+			}
+
+			// Reopen and verify every document survived recovery with exact fields.
+			reopenedOwner, reopenedMgr := openStandalone()
+			defer func() {
+				_ = reopenedMgr.Close()
+				_ = reopenedOwner.Close()
+			}()
+			reopenedCol, err := reopenedMgr.OpenCollection("ext_items")
+			if err != nil {
+				t.Fatalf("reopen OpenCollection: %v", err)
+			}
+			for i := 0; i < docCount; i++ {
+				raw, err := reopenedCol.Get(ids[i])
+				if err != nil {
+					t.Fatalf("reopen Get(%d): %v", i, err)
+				}
+				got := decodeTestDocToMap(t, reopenedCol, DocumentFormatTemplateV1, raw)
+				if got["tier1_min"] != float64(500-i) {
+					t.Fatalf("doc %d tier1_min=%v want %d", i, got["tier1_min"], 500-i)
+				}
+				if got["tier1_max"] != float64(100+i) {
+					t.Fatalf("doc %d tier1_max=%v want %d", i, got["tier1_max"], 100+i)
+				}
+				if ts, ok := got["tier1_ts"].(string); !ok || ts == "" {
+					t.Fatalf("doc %d tier1_ts=%v want non-empty timestamp string", i, got["tier1_ts"])
+				}
+				if _, leaked := got["rollback_only_field"]; leaked {
+					t.Fatalf("doc %d unexpectedly contains rolled-back field", i)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkTemplateV1FieldAddingExtended(b *testing.B) {
+	b.Run("PatchStoredDocumentInto/existing_target_template", func(b *testing.B) {
+		baseJSON := []byte(`{"_id":"doc-0001","age":30,"city":"city-1","email":"user1@example.com","score":42}`)
+		targetJSON := []byte(`{"_id":"doc-0001","age":30,"city":"city-1","email":"user1@example.com","score":42,"tier1_max":10,"tier1_min":500,"tier1_ts":"2026-01-01T00:00:00Z"}`)
+		baseEncoded := encodeTestDocForFormat(b, DocumentFormatTemplateV1, string(baseJSON))
+		targetEncoded := encodeTestDocForFormat(b, DocumentFormatTemplateV1, string(targetJSON))
+		resolver := &templateV1MemoryResolver{}
+		opts := collectionOptions{
+			documentFormat:   DocumentFormatTemplateV1,
+			templateResolver: resolver,
+			learnTemplateIDs: true,
+		}
+		prepared, _, _, nextRes, err := prepareInsertDocuments([][]byte{baseEncoded, targetEncoded}, opts)
+		if err != nil {
+			b.Fatalf("prepareInsertDocuments: %v", err)
+		}
+		current := prepared[0]
+		patches := []TemplateV1FieldPatch{
+			{Path: "tier1_min", Op: TemplateV1PatchMin, Value: TemplateV1PatchValue{Kind: TemplateV1PatchValueInt64, Int64: 500}},
+			{Path: "tier1_max", Op: TemplateV1PatchMax, Value: TemplateV1PatchValue{Kind: TemplateV1PatchValueInt64, Int64: 10}},
+			{Path: "tier1_ts", Op: TemplateV1PatchCurrentDate, Value: TemplateV1PatchValue{Kind: TemplateV1PatchValueString, Str: "2026-01-01T00:00:00Z"}},
+		}
+		var scratch TemplateV1PatchScratch
+		dst := make([]byte, 0, 512)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			var ch bool
+			var st TemplateV1PatchStats
+			dst, ch, st, err = PatchTemplateV1StoredDocumentInto(dst[:0], current, patches, nextRes, &scratch)
+			if err != nil || !ch || st.TemplateReusedWithoutJSON != 1 {
+				b.Fatalf("PatchTemplateV1StoredDocumentInto: ch=%v st=%+v err=%v", ch, st, err)
+			}
+		}
+	})
+
+	profiles := []struct {
+		name    string
+		profile treedb.Profile
+	}{
+		{name: "command_wal_relaxed", profile: treedb.ProfileCommandWALRelaxed},
+		{name: "no_wal_fast", profile: treedb.ProfileNoWALFast},
+	}
+	for _, prof := range profiles {
+		b.Run("MutateDocument_standalone/"+prof.name, func(b *testing.B) {
+			opts := treedb.OptionsFor(prof.profile, b.TempDir())
+			opts.ValueLog.PointerThreshold = 128
+			opts.MemtableMode = "cow_btree"
+			opts.FlushThreshold = 1 << 30
+			opts.BackgroundCheckpointInterval = -1
+			opts.BackgroundCheckpointIdleDuration = -1
+			owner, err := treedb.Open(opts)
+			if err != nil {
+				b.Fatalf("open treedb: %v", err)
+			}
+			d, err := owner.NativeSemanticBackend()
+			if err != nil {
+				_ = owner.Close()
+				b.Fatalf("NativeSemanticBackend: %v", err)
+			}
+			mgr := NewCollectionManager(d)
+			defer func() {
+				_ = mgr.Close()
+				_ = owner.Close()
+			}()
+			if _, err := mgr.CreateCollection(&CollectionMeta{
+				Name: "items",
+				Indexes: []IndexDefinition{
+					{Name: "by_age", Field: "age", ValueType: IndexValueInt64},
+					{Name: "by_city", Field: "city", ValueType: IndexValueString},
+				},
+				Options: CollectionOptions{
+					DocumentFormat:        DocumentFormatTemplateV1,
+					BufferedIndexedWrites: true,
+				},
+			}); err != nil {
+				b.Fatalf("CreateCollection: %v", err)
+			}
+			col, err := mgr.OpenCollection("items")
+			if err != nil {
+				b.Fatalf("OpenCollection: %v", err)
+			}
+
+			seedCount := max(256, b.N+1)
+			ids := make([][]byte, seedCount)
+			docs := make([][]byte, seedCount)
+			for i := 0; i < seedCount; i++ {
+				ids[i] = []byte(fmt.Sprintf("doc-%06d", i))
+				docs[i] = encodeTestDocForFormat(b, DocumentFormatTemplateV1, fmt.Sprintf(`{"_id":"doc-%06d","age":%d,"city":"city-%d","score":%d}`, i, 20+(i%50), i%10, i))
+			}
+			for start := 0; start < seedCount; start += 500 {
+				end := min(start+500, seedCount)
+				if _, err := col.InsertBatch(ids[start:end], docs[start:end]); err != nil {
+					b.Fatalf("seed InsertBatch: %v", err)
+				}
+			}
+			// Warm doc 0 so the target 3-field-added template already exists.
+			warmMut := DocumentMutation{
+				Ops: []FieldMutation{
+					{Op: FieldOpMin, Path: "tier1_min", Value: FieldInt64(1000)},
+					{Op: FieldOpMax, Path: "tier1_max", Value: FieldInt64(1)},
+					{Op: FieldOpCurrentDate, Path: "tier1_ts"},
+				},
+			}
+			if _, err := col.MutateDocument(ids[0], warmMut, MutateOptions{}); err != nil {
+				b.Fatalf("warm MutateDocument: %v", err)
+			}
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				mut := DocumentMutation{
+					Ops: []FieldMutation{
+						{Op: FieldOpMin, Path: "tier1_min", Value: FieldInt64(int64(1000 - (i % 500)))},
+						{Op: FieldOpMax, Path: "tier1_max", Value: FieldInt64(int64(i % 500))},
+						{Op: FieldOpCurrentDate, Path: "tier1_ts"},
+					},
+				}
+				res, err := col.MutateDocument(ids[1+(i%(seedCount-1))], mut, MutateOptions{})
+				if err != nil || res.MatchedCount != 1 {
+					b.Fatalf("MutateDocument(%d): res=%+v err=%v", i, res, err)
+				}
+			}
+			b.StopTimer()
+		})
+	}
+}
+
+func TestTemplateV1CommittedCacheLifetimeIsolationAcrossSequentialDBs(t *testing.T) {
+	openStandalone := func(dir string) (*treedb.DB, *backenddb.DB, *CollectionManager) {
+		opts := treedb.OptionsFor(treedb.ProfileNoWALFast, dir)
+		opts.ValueLog.PointerThreshold = 128
+		opts.MemtableMode = "cow_btree"
+		opts.FlushThreshold = 1 << 30
+		opts.BackgroundCheckpointInterval = -1
+		opts.BackgroundCheckpointIdleDuration = -1
+		owner, err := treedb.Open(opts)
+		if err != nil {
+			t.Fatalf("open treedb: %v", err)
+		}
+		d, err := owner.NativeSemanticBackend()
+		if err != nil {
+			_ = owner.Close()
+			t.Fatalf("NativeSemanticBackend: %v", err)
+		}
+		return owner, d, NewCollectionManager(d)
+	}
+
+	var firstDBID uint64
+	func() {
+		owner, d, mgr := openStandalone(t.TempDir())
+		defer func() {
+			_ = mgr.Close()
+			_ = owner.Close()
+		}()
+		if _, err := mgr.CreateCollection(&CollectionMeta{
+			Name: "items",
+			Options: CollectionOptions{
+				DocumentFormat:        DocumentFormatTemplateV1,
+				BufferedIndexedWrites: true,
+			},
+		}); err != nil {
+			t.Fatalf("db1 CreateCollection: %v", err)
+		}
+		col, err := mgr.OpenCollection("items")
+		if err != nil {
+			t.Fatalf("db1 OpenCollection: %v", err)
+		}
+		ids := [][]byte{[]byte("doc-1"), []byte("doc-2")}
+		docs := [][]byte{
+			encodeTestDocForFormat(t, DocumentFormatTemplateV1, `{"_id":"doc-1","alpha":1,"beta":"b1","gamma":3,"score":10}`),
+			encodeTestDocForFormat(t, DocumentFormatTemplateV1, `{"_id":"doc-2","alpha":2,"beta":"b2","gamma":4,"score":20}`),
+		}
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			t.Fatalf("db1 InsertBatch: %v", err)
+		}
+		if err := owner.Checkpoint(); err != nil {
+			t.Fatalf("db1 Checkpoint: %v", err)
+		}
+		for i, id := range ids {
+			mut := DocumentMutation{
+				Ops: []FieldMutation{
+					{Op: FieldOpMin, Path: "tier1_min", Value: FieldInt64(int64(100 - i))},
+					{Op: FieldOpMax, Path: "tier1_max", Value: FieldInt64(int64(10 + i))},
+					{Op: FieldOpCurrentDate, Path: "tier1_ts"},
+				},
+			}
+			if _, err := col.MutateDocument(id, mut, MutateOptions{}); err != nil {
+				t.Fatalf("db1 MutateDocument(%d): %v", i, err)
+			}
+		}
+		firstDBID = globalTemplateV1CommittedCache.dbID(d)
+	}()
+
+	runtime.GC()
+	runtime.GC()
+
+	owner2, d2, mgr2 := openStandalone(t.TempDir())
+	defer func() {
+		_ = mgr2.Close()
+		_ = owner2.Close()
+	}()
+	secondDBID := globalTemplateV1CommittedCache.dbID(d2)
+	if secondDBID <= firstDBID {
+		t.Fatalf("expected strictly monotonic dbID across sequential DBs: first=%d second=%d", firstDBID, secondDBID)
+	}
+	if _, err := mgr2.CreateCollection(&CollectionMeta{
+		Name: "items",
+		Options: CollectionOptions{
+			DocumentFormat:        DocumentFormatTemplateV1,
+			BufferedIndexedWrites: true,
+		},
+	}); err != nil {
+		t.Fatalf("db2 CreateCollection: %v", err)
+	}
+	col2, err := mgr2.OpenCollection("items")
+	if err != nil {
+		t.Fatalf("db2 OpenCollection: %v", err)
+	}
+	ids2 := [][]byte{[]byte("doc-1"), []byte("doc-2")}
+	docs2 := [][]byte{
+		encodeTestDocForFormat(t, DocumentFormatTemplateV1, `{"_id":"doc-1","delta":11,"epsilon":"e1","zeta":33,"score":100}`),
+		encodeTestDocForFormat(t, DocumentFormatTemplateV1, `{"_id":"doc-2","delta":22,"epsilon":"e2","zeta":44,"score":200}`),
+	}
+	if _, err := col2.InsertBatch(ids2, docs2); err != nil {
+		t.Fatalf("db2 InsertBatch: %v", err)
+	}
+	if err := owner2.Checkpoint(); err != nil {
+		t.Fatalf("db2 Checkpoint: %v", err)
+	}
+	for i, id := range ids2 {
+		mut := DocumentMutation{
+			Ops: []FieldMutation{
+				{Op: FieldOpMin, Path: "tier1_min", Value: FieldInt64(int64(500 - i))},
+				{Op: FieldOpMax, Path: "tier1_max", Value: FieldInt64(int64(50 + i))},
+				{Op: FieldOpCurrentDate, Path: "tier1_ts"},
+			},
+		}
+		res, err := col2.MutateDocument(id, mut, MutateOptions{})
+		if err != nil || res.MatchedCount != 1 || res.ModifiedCount != 1 {
+			t.Fatalf("db2 MutateDocument(%d): res=%+v err=%v", i, res, err)
+		}
+		raw, err := col2.Get(id)
+		if err != nil {
+			t.Fatalf("db2 Get(%d): %v", i, err)
+		}
+		got := decodeTestDocToMap(t, col2, DocumentFormatTemplateV1, raw)
+		if got["delta"] != float64(11*(i+1)) || got["epsilon"] != fmt.Sprintf("e%d", i+1) || got["zeta"] != float64(11*(i+3)) {
+			t.Fatalf("db2 doc %d corrupted fields: %+v", i, got)
+		}
+		if _, leaked := got["alpha"]; leaked {
+			t.Fatalf("db2 doc %d leaked db1 template field alpha: %+v", i, got)
+		}
+		if got["tier1_min"] != float64(500-i) || got["tier1_max"] != float64(50+i) {
+			t.Fatalf("db2 doc %d unexpected extended fields: %+v", i, got)
 		}
 	}
 }

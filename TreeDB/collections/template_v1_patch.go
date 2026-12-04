@@ -2,19 +2,24 @@ package collections
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"unsafe"
+	"weak"
 
 	backenddb "github.com/snissn/gomap/TreeDB/db"
 	"github.com/snissn/gomap/TreeDB/internal/commitlog"
 	"github.com/snissn/gomap/TreeDB/internal/memtable"
+	"github.com/snissn/gomap/TreeDB/internal/txnhistory"
 )
 
 // TemplateV1PatchOp selects the field patch operation applied to a template-v1 document.
@@ -225,14 +230,23 @@ type templateV1SlotReplacement struct {
 	encEnd   int
 }
 
+type templateV1SlotAddition struct {
+	field    string
+	encStart int
+	encEnd   int
+}
+
 // TemplateV1PatchScratch holds reusable buffers for zero-allocation hot-path
-// slotted TD1D byte-splice patching. Not safe for concurrent use.
+// slotted TD1D byte-splice patching and field-adding template transitions.
+// Not safe for concurrent use.
 type TemplateV1PatchScratch struct {
 	parsed        []templateV1ParsedPatch
 	replacements  []templateV1SlotReplacement
+	additions     []templateV1SlotAddition
 	nestedRepls   []templateV1SlotReplacement
 	encBuf        []byte
 	nestedEncBuf  []byte
+	tplRawBuf     []byte
 	offsets       []int
 	nestedOffsets []int
 	numBuf        [32]byte
@@ -241,11 +255,54 @@ type TemplateV1PatchScratch struct {
 func (s *TemplateV1PatchScratch) reset() {
 	s.parsed = s.parsed[:0]
 	s.replacements = s.replacements[:0]
+	s.additions = s.additions[:0]
 	s.nestedRepls = s.nestedRepls[:0]
 	s.encBuf = s.encBuf[:0]
 	s.nestedEncBuf = s.nestedEncBuf[:0]
+	s.tplRawBuf = s.tplRawBuf[:0]
 	s.offsets = s.offsets[:0]
 	s.nestedOffsets = s.nestedOffsets[:0]
+}
+
+const templateV1PatchScratchMaxRetainBytes = 64 << 10
+
+type templateV1PatchWorkBuf struct {
+	scratch  TemplateV1PatchScratch
+	patchDst []byte
+}
+
+var templateV1PatchWorkPool = sync.Pool{
+	New: func() any {
+		return &templateV1PatchWorkBuf{}
+	},
+}
+
+func acquireTemplateV1PatchWorkBuf() *templateV1PatchWorkBuf {
+	return templateV1PatchWorkPool.Get().(*templateV1PatchWorkBuf)
+}
+
+func releaseTemplateV1PatchWorkBuf(w *templateV1PatchWorkBuf) {
+	if w == nil {
+		return
+	}
+	w.scratch.reset()
+	if cap(w.scratch.encBuf) > templateV1PatchScratchMaxRetainBytes {
+		w.scratch.encBuf = nil
+	}
+	if cap(w.scratch.nestedEncBuf) > templateV1PatchScratchMaxRetainBytes {
+		w.scratch.nestedEncBuf = nil
+	}
+	if cap(w.scratch.tplRawBuf) > templateV1PatchScratchMaxRetainBytes {
+		w.scratch.tplRawBuf = nil
+	}
+	if cap(w.patchDst) > templateV1PatchScratchMaxRetainBytes {
+		w.patchDst = nil
+	} else {
+		w.patchDst = w.patchDst[:0]
+	}
+	clear(w.scratch.parsed[:cap(w.scratch.parsed)])
+	clear(w.scratch.additions[:cap(w.scratch.additions)])
+	templateV1PatchWorkPool.Put(w)
 }
 
 // validateAndParseTemplateV1Patches validates all patches fail-closed and writes
@@ -1113,15 +1170,19 @@ func PatchTemplateV1StoredDocumentInto(
 		return current, false, TemplateV1PatchStats{UnchangedNoOp: 1}, nil
 	}
 
-	// Fast path: slotted TD1D root.
+	// Fast path: slotted TD1D root (same-template splice and existing-template
+	// top-level scalar field additions).
 	if root.slotted {
-		out, changed, needsSchemaChange, err := patchSlottedRootFastPath(dst, current, root, patches, resolver, scratch)
+		out, changed, templateReused, needsSchemaChange, err := patchSlottedRootFastPath(dst, current, root, patches, resolver, scratch)
 		if err != nil {
 			return nil, false, TemplateV1PatchStats{}, err
 		}
 		if !needsSchemaChange {
 			if !changed {
 				return current, false, TemplateV1PatchStats{UnchangedNoOp: 1}, nil
+			}
+			if templateReused {
+				return out, true, TemplateV1PatchStats{TemplateReusedWithoutJSON: 1}, nil
 			}
 			return out, true, TemplateV1PatchStats{FastPathSpliced: 1}, nil
 		}
@@ -1131,24 +1192,46 @@ func PatchTemplateV1StoredDocumentInto(
 	return patchTemplateV1General(dst, current, root, patches, resolver, scratch)
 }
 
+func computeMergedTemplateV1Hash(oldFields []string, additions []templateV1SlotAddition, buf *[]byte) [32]byte {
+	raw := (*buf)[:0]
+	raw = append(raw, templateV1RecordMagic...)
+	raw = appendTemplateV1Uvarint(raw, uint64(len(oldFields)+len(additions)))
+	oi := 0
+	ai := 0
+	for oi < len(oldFields) || ai < len(additions) {
+		var field string
+		if ai >= len(additions) || (oi < len(oldFields) && oldFields[oi] < additions[ai].field) {
+			field = oldFields[oi]
+			oi++
+		} else {
+			field = additions[ai].field
+			ai++
+		}
+		raw = appendTemplateV1Uvarint(raw, uint64(len(field)))
+		raw = append(raw, field...)
+	}
+	*buf = raw
+	return sha256.Sum256(raw)
+}
+
 func patchSlottedRootFastPath(
 	dst, current []byte,
 	root templateV1ObjectRef,
 	patches []TemplateV1FieldPatch,
 	resolver templateV1Resolver,
 	scratch *TemplateV1PatchScratch,
-) (out []byte, changed bool, needsSchemaChange bool, err error) {
+) (out []byte, changed bool, templateReused bool, needsSchemaChange bool, err error) {
 	tpl, err := resolver.lookupTemplateV1(root.templateID)
 	if err != nil {
-		return nil, false, false, err
+		return nil, false, false, false, err
 	}
 	fieldCount := len(tpl.fields)
 	if fieldCount < td1sSlottedMinFields {
-		return nil, false, true, nil
+		return nil, false, false, true, nil
 	}
 	table, fieldValues, err := td1sSplitSlottedBody(root.values, root.wide, fieldCount)
 	if err != nil {
-		return nil, false, false, err
+		return nil, false, false, false, err
 	}
 
 	parsed := scratch.parsed
@@ -1174,13 +1257,43 @@ func patchSlottedRootFastPath(
 				i = j
 				continue
 			}
-			// Adding a new field ($set / $inc on missing) -> schema-change path.
-			return nil, false, true, nil
+			// Direct top-level scalar field addition: accumulate in scratch.additions
+			// so existing-template transitions emit slotted TD1D directly without
+			// falling back to patchTemplateV1General.
+			if len(parsed[i].segs) == 1 {
+				p := &patches[parsed[i].patchIdx]
+				encStart := len(scratch.encBuf)
+				var needsGeneral bool
+				if p.Op == TemplateV1PatchMul {
+					zeroVal := TemplateV1PatchValue{Kind: TemplateV1PatchValueInt64, Int64: 0}
+					if p.Value.Kind == TemplateV1PatchValueFloat64 {
+						zeroVal = TemplateV1PatchValue{Kind: TemplateV1PatchValueFloat64, Float64: 0}
+					}
+					scratch.encBuf, needsGeneral, err = appendEncodedScalarPatchValue(scratch.encBuf, zeroVal, &scratch.numBuf)
+				} else {
+					scratch.encBuf, needsGeneral, err = appendEncodedScalarPatchValue(scratch.encBuf, p.Value, &scratch.numBuf)
+				}
+				if err != nil {
+					return nil, false, false, false, err
+				}
+				if needsGeneral {
+					return nil, false, false, true, nil
+				}
+				scratch.additions = append(scratch.additions, templateV1SlotAddition{
+					field:    topField,
+					encStart: encStart,
+					encEnd:   len(scratch.encBuf),
+				})
+				i = j
+				continue
+			}
+			// Nested addition under missing top-level field -> schema-change path.
+			return nil, false, false, true, nil
 		}
 
 		start, end, err := td1sSlotRange(table, fieldValues, root.wide, fieldCount, slotIdx)
 		if err != nil {
-			return nil, false, false, err
+			return nil, false, false, false, err
 		}
 		slotRaw := fieldValues[start:end]
 
@@ -1190,16 +1303,16 @@ func patchSlottedRootFastPath(
 			switch p.Op {
 			case TemplateV1PatchUnset:
 				// Removing an existing field -> schema-change path.
-				return nil, false, true, nil
+				return nil, false, false, true, nil
 			case TemplateV1PatchSet, TemplateV1PatchCurrentDate:
 				encStart := len(scratch.encBuf)
 				var needsGeneral bool
 				scratch.encBuf, needsGeneral, err = appendEncodedScalarPatchValue(scratch.encBuf, p.Value, &scratch.numBuf)
 				if err != nil {
-					return nil, false, false, err
+					return nil, false, false, false, err
 				}
 				if needsGeneral {
-					return nil, false, true, nil
+					return nil, false, false, true, nil
 				}
 				newSlot := scratch.encBuf[encStart:]
 				if bytes.Equal(slotRaw, newSlot) || slotNumericEqual(slotRaw, p.Value) {
@@ -1218,7 +1331,7 @@ func patchSlottedRootFastPath(
 				var slotChanged bool
 				scratch.encBuf, slotChanged, err = appendIncSlotValue(scratch.encBuf, slotRaw, p.Value, &scratch.numBuf)
 				if err != nil {
-					return nil, false, false, err
+					return nil, false, false, false, err
 				}
 				if slotChanged {
 					scratch.replacements = append(scratch.replacements, templateV1SlotReplacement{
@@ -1234,7 +1347,7 @@ func patchSlottedRootFastPath(
 				var slotChanged bool
 				scratch.encBuf, slotChanged, err = appendMulSlotValue(scratch.encBuf, slotRaw, p.Value, &scratch.numBuf)
 				if err != nil {
-					return nil, false, false, err
+					return nil, false, false, false, err
 				}
 				if slotChanged {
 					scratch.replacements = append(scratch.replacements, templateV1SlotReplacement{
@@ -1250,7 +1363,7 @@ func patchSlottedRootFastPath(
 				var slotChanged bool
 				scratch.encBuf, slotChanged, err = appendMinMaxSlotValue(scratch.encBuf, slotRaw, p.Value, p.Op == TemplateV1PatchMax, &scratch.numBuf)
 				if err != nil {
-					return nil, false, false, err
+					return nil, false, false, false, err
 				}
 				if slotChanged {
 					scratch.replacements = append(scratch.replacements, templateV1SlotReplacement{
@@ -1265,17 +1378,17 @@ func patchSlottedRootFastPath(
 		} else {
 			// Nested patch(es) under existing top-level slot.
 			if len(slotRaw) == 0 {
-				return nil, false, false, errors.New("collections: malformed template-v1 slot value")
+				return nil, false, false, false, errors.New("collections: malformed template-v1 slot value")
 			}
 			switch slotRaw[0] {
 			case templateV1KindSlottedObject:
 				pos := 1
 				nestedObj, err := td1sReadStoredSlottedObject(slotRaw, &pos)
 				if err != nil {
-					return nil, false, false, err
+					return nil, false, false, false, err
 				}
 				if pos != len(slotRaw) {
-					return nil, false, false, errors.New("collections: trailing nested slotted object bytes")
+					return nil, false, false, false, errors.New("collections: trailing nested slotted object bytes")
 				}
 				encStart := len(scratch.encBuf)
 				var nestedChanged, nestedSchemaChange bool
@@ -1283,10 +1396,10 @@ func patchSlottedRootFastPath(
 					scratch.encBuf, nestedObj, parsed[i:j], 1, patches, resolver, scratch,
 				)
 				if err != nil {
-					return nil, false, false, err
+					return nil, false, false, false, err
 				}
 				if nestedSchemaChange {
-					return nil, false, true, nil
+					return nil, false, false, true, nil
 				}
 				if nestedChanged {
 					scratch.replacements = append(scratch.replacements, templateV1SlotReplacement{
@@ -1301,12 +1414,12 @@ func patchSlottedRootFastPath(
 				}
 			case templateV1KindObject:
 				// Unslotted nested object -> schema-change / general path.
-				return nil, false, true, nil
+				return nil, false, false, true, nil
 			default:
 				// Non-object parent: fail closed on $set/$inc, no-op on $unset.
 				for k := i; k < j; k++ {
 					if patches[parsed[k].patchIdx].Op != TemplateV1PatchUnset {
-						return nil, false, false, ErrTemplateV1PatchInvalidParent
+						return nil, false, false, false, ErrTemplateV1PatchInvalidParent
 					}
 				}
 			}
@@ -1314,8 +1427,133 @@ func patchSlottedRootFastPath(
 		i = j
 	}
 
-	if len(scratch.replacements) == 0 {
-		return current, false, false, nil
+	if len(scratch.replacements) == 0 && len(scratch.additions) == 0 {
+		return current, false, false, false, nil
+	}
+
+	if len(scratch.additions) > 0 {
+		dstHash := computeMergedTemplateV1Hash(tpl.fields, scratch.additions, &scratch.tplRawBuf)
+		dstTpl, err := resolver.lookupTemplateV1ByHash(dstHash)
+		if err != nil {
+			if isMissingTemplateV1Lookup(err) {
+				// Brand-new template: fall back to patchTemplateV1General so
+				// TD1T + TD1I + TD1H creation stays atomic and fail-closed.
+				return nil, false, false, true, nil
+			}
+			return nil, false, false, false, err
+		}
+		newFieldCount := fieldCount + len(scratch.additions)
+		if len(dstTpl.fields) != newFieldCount {
+			return nil, false, false, true, nil
+		}
+
+		newValuesLen := len(fieldValues)
+		for _, r := range scratch.replacements {
+			newValuesLen += (r.encEnd - r.encStart) - (r.oldEnd - r.oldStart)
+		}
+		for _, a := range scratch.additions {
+			newValuesLen += a.encEnd - a.encStart
+		}
+		if cap(scratch.offsets) < newFieldCount-1 {
+			scratch.offsets = make([]int, newFieldCount-1)
+		} else {
+			scratch.offsets = scratch.offsets[:newFieldCount-1]
+		}
+
+		pos := 0
+		outSlot := 0
+		oldSlot := 0
+		replIdx := 0
+		addIdx := 0
+		for oldSlot < fieldCount || addIdx < len(scratch.additions) {
+			if outSlot > 0 {
+				scratch.offsets[outSlot-1] = pos
+			}
+			if addIdx >= len(scratch.additions) || (oldSlot < fieldCount && tpl.fields[oldSlot] < scratch.additions[addIdx].field) {
+				if replIdx < len(scratch.replacements) && scratch.replacements[replIdx].slotIdx == oldSlot {
+					r := scratch.replacements[replIdx]
+					pos += r.encEnd - r.encStart
+					replIdx++
+				} else {
+					start, end, rangeErr := td1sSlotRange(table, fieldValues, root.wide, fieldCount, oldSlot)
+					if rangeErr != nil {
+						return nil, false, false, false, rangeErr
+					}
+					pos += end - start
+				}
+				oldSlot++
+			} else {
+				a := scratch.additions[addIdx]
+				pos += a.encEnd - a.encStart
+				addIdx++
+			}
+			outSlot++
+		}
+
+		meta, wide, tableLen := td1sMeta(newFieldCount, newValuesLen)
+		needed := len(templateV1StoredMagic) + 1 + binary.MaxVarintLen64*2 + tableLen + newValuesLen
+		out = dst[:0]
+		if cap(out) < needed {
+			out = make([]byte, 0, needed)
+		}
+		out = append(out, templateV1StoredMagic...)
+		out = append(out, td1sSlottedRootSentinel)
+		out = appendTemplateV1Uvarint(out, dstTpl.id)
+		out = appendTemplateV1Uvarint(out, meta)
+		if !wide {
+			var buf [2]byte
+			for k := 0; k < newFieldCount-1; k++ {
+				binary.LittleEndian.PutUint16(buf[:], uint16(scratch.offsets[k]))
+				out = append(out, buf[:]...)
+			}
+		} else {
+			var buf [4]byte
+			for k := 0; k < newFieldCount-1; k++ {
+				binary.LittleEndian.PutUint32(buf[:], uint32(scratch.offsets[k]))
+				out = append(out, buf[:]...)
+			}
+		}
+
+		oldSlot = 0
+		replIdx = 0
+		addIdx = 0
+		spanStart := -1
+		spanEnd := -1
+		for oldSlot < fieldCount || addIdx < len(scratch.additions) {
+			if addIdx >= len(scratch.additions) || (oldSlot < fieldCount && tpl.fields[oldSlot] < scratch.additions[addIdx].field) {
+				if replIdx < len(scratch.replacements) && scratch.replacements[replIdx].slotIdx == oldSlot {
+					if spanStart >= 0 {
+						out = append(out, fieldValues[spanStart:spanEnd]...)
+						spanStart = -1
+					}
+					r := scratch.replacements[replIdx]
+					out = append(out, scratch.encBuf[r.encStart:r.encEnd]...)
+					replIdx++
+				} else {
+					start, end, rangeErr := td1sSlotRange(table, fieldValues, root.wide, fieldCount, oldSlot)
+					if rangeErr != nil {
+						return nil, false, false, false, rangeErr
+					}
+					if spanStart < 0 {
+						spanStart = start
+					}
+					spanEnd = end
+				}
+				oldSlot++
+			} else {
+				if spanStart >= 0 {
+					out = append(out, fieldValues[spanStart:spanEnd]...)
+					spanStart = -1
+				}
+				a := scratch.additions[addIdx]
+				out = append(out, scratch.encBuf[a.encStart:a.encEnd]...)
+				addIdx++
+			}
+		}
+		if spanStart >= 0 {
+			out = append(out, fieldValues[spanStart:spanEnd]...)
+		}
+		return out, true, true, false, nil
 	}
 
 	// Splice replacements into dst[:0] without mutating current.
@@ -1379,7 +1617,7 @@ func patchSlottedRootFastPath(
 	if cursor < len(fieldValues) {
 		out = append(out, fieldValues[cursor:]...)
 	}
-	return out, true, false, nil
+	return out, true, false, false, nil
 }
 
 // patchSlottedNestedFastPath splices a nested templateV1KindSlottedObject in-place
@@ -2167,6 +2405,12 @@ func patchTemplateV1General(
 // UpdateTemplateV1Patch applies value-typed field patches ($set/$inc/$unset) to
 // a single document in a template-v1 collection.
 func (c *Collection) UpdateTemplateV1Patch(docID []byte, patches []TemplateV1FieldPatch) (matched, modified bool, stats TemplateV1PatchStats, err error) {
+	if c == nil {
+		return false, false, TemplateV1PatchStats{}, errCollectionNil
+	}
+	if c.nativeJSON == nil {
+		return c.legacyUpdateTemplateV1PatchSingle(docID, patches)
+	}
 	items := [1]TemplateV1PatchBatchItem{{DocumentID: docID, Patches: patches}}
 	results, stats, err := c.UpdateTemplateV1PatchBatch(items[:])
 	if err != nil {
@@ -2311,6 +2555,257 @@ func (c *Collection) nativeUpdateTemplateV1PatchBatchCommit(items []TemplateV1Pa
 	return results, stats, committed, nil
 }
 
+type templateV1DomainCacheKey struct {
+	dbID             uint64
+	incarnation      uint64
+	baseRoot         uint64
+	catalogRoot      uint64
+	interpretation   uint64
+	sourceGeneration uint64
+	pendingPtr       uintptr
+	capturedPtr      uintptr
+}
+
+type templateV1IDCacheKey struct {
+	domain templateV1DomainCacheKey
+	id     uint64
+}
+
+type templateV1HashCacheKey struct {
+	domain templateV1DomainCacheKey
+	hash   [32]byte
+}
+
+type templateV1DBCleanup struct {
+	wp   weak.Pointer[backenddb.DB]
+	dbID uint64
+}
+
+const templateV1CommittedCacheMaxEntries = 256
+
+type templateV1CommittedCache struct {
+	mu       sync.RWMutex
+	nextDBID uint64
+	dbIDs    map[weak.Pointer[backenddb.DB]]uint64
+	byID     map[templateV1IDCacheKey]*templateV1Template
+	byHash   map[templateV1HashCacheKey]*templateV1Template
+}
+
+var globalTemplateV1CommittedCache templateV1CommittedCache
+
+func evictTemplateV1DBCache(arg templateV1DBCleanup) {
+	c := &globalTemplateV1CommittedCache
+	c.mu.Lock()
+	delete(c.dbIDs, arg.wp)
+	for k := range c.byID {
+		if k.domain.dbID == arg.dbID {
+			delete(c.byID, k)
+		}
+	}
+	for k := range c.byHash {
+		if k.domain.dbID == arg.dbID {
+			delete(c.byHash, k)
+		}
+	}
+	c.mu.Unlock()
+}
+
+func (c *templateV1CommittedCache) dbID(db *backenddb.DB) uint64 {
+	if db == nil {
+		return 0
+	}
+	wp := weak.Make(db)
+	c.mu.RLock()
+	id, ok := c.dbIDs[wp]
+	c.mu.RUnlock()
+	if ok {
+		return id
+	}
+	c.mu.Lock()
+	if id, ok = c.dbIDs[wp]; ok {
+		c.mu.Unlock()
+		return id
+	}
+	if c.dbIDs == nil {
+		c.dbIDs = make(map[weak.Pointer[backenddb.DB]]uint64, 8)
+	}
+	c.nextDBID++
+	id = c.nextDBID
+	c.dbIDs[wp] = id
+	c.mu.Unlock()
+	runtime.AddCleanup(db, evictTemplateV1DBCache, templateV1DBCleanup{wp: wp, dbID: id})
+	return id
+}
+
+func (c *templateV1CommittedCache) lookupID(domain templateV1DomainCacheKey, id uint64) (*templateV1Template, bool) {
+	c.mu.RLock()
+	tpl := c.byID[templateV1IDCacheKey{domain: domain, id: id}]
+	c.mu.RUnlock()
+	return tpl, tpl != nil
+}
+
+func (c *templateV1CommittedCache) lookupHash(domain templateV1DomainCacheKey, hash [32]byte) (*templateV1Template, bool) {
+	c.mu.RLock()
+	tpl := c.byHash[templateV1HashCacheKey{domain: domain, hash: hash}]
+	c.mu.RUnlock()
+	return tpl, tpl != nil
+}
+
+func (c *templateV1CommittedCache) store(domain templateV1DomainCacheKey, tpl *templateV1Template) {
+	if tpl == nil {
+		return
+	}
+	c.mu.Lock()
+	if c.byID == nil || len(c.byID) >= templateV1CommittedCacheMaxEntries {
+		c.byID = make(map[templateV1IDCacheKey]*templateV1Template, 32)
+		c.byHash = make(map[templateV1HashCacheKey]*templateV1Template, 32)
+	}
+	c.byID[templateV1IDCacheKey{domain: domain, id: tpl.id}] = tpl
+	c.byHash[templateV1HashCacheKey{domain: domain, hash: tpl.hash}] = tpl
+	c.mu.Unlock()
+}
+
+func nativeTemplateDomainCacheKey(g *nativeJSONTxnBinding) (templateV1DomainCacheKey, bool) {
+	if g == nil || g.probe.database == nil || g.probe.collection == nil || len(g.templateRecords) != 0 {
+		return templateV1DomainCacheKey{}, false
+	}
+	domain, ok := g.probe.collection.domains.Get("templates")
+	if !ok || domain == nil {
+		return templateV1DomainCacheKey{}, false
+	}
+	return templateV1DomainCacheKey{
+		dbID:             globalTemplateV1CommittedCache.dbID(g.probe.database),
+		incarnation:      g.probe.collection.incarnation,
+		baseRoot:         domain.baseRoot,
+		catalogRoot:      domain.catalogRoot,
+		interpretation:   domain.interpretation,
+		sourceGeneration: domain.sourceGeneration,
+		pendingPtr:       uintptr(unsafe.Pointer(domain.pending)),
+		capturedPtr:      uintptr(unsafe.Pointer(domain.captured)),
+	}, true
+}
+
+type nativePatchMemoTemplateResolver struct {
+	txn          *NativeJSONTxn
+	binding      *nativeJSONTxnBinding
+	base         templateV1Resolver
+	domainKey    templateV1DomainCacheKey
+	hasDomainKey bool
+	localInline  [4]*templateV1Template
+	localCount   int
+	localExtra   []*templateV1Template
+}
+
+func (r *nativePatchMemoTemplateResolver) findLocalByID(id uint64) *templateV1Template {
+	for i := 0; i < r.localCount; i++ {
+		if r.localInline[i].id == id {
+			return r.localInline[i]
+		}
+	}
+	for _, tpl := range r.localExtra {
+		if tpl.id == id {
+			return tpl
+		}
+	}
+	return nil
+}
+
+func (r *nativePatchMemoTemplateResolver) findLocalByHash(hash [32]byte) *templateV1Template {
+	for i := 0; i < r.localCount; i++ {
+		if r.localInline[i].hash == hash {
+			return r.localInline[i]
+		}
+	}
+	for _, tpl := range r.localExtra {
+		if tpl.hash == hash {
+			return tpl
+		}
+	}
+	return nil
+}
+
+func (r *nativePatchMemoTemplateResolver) rememberLocal(tpl *templateV1Template) {
+	if tpl == nil || r.findLocalByID(tpl.id) != nil {
+		return
+	}
+	if r.localCount < len(r.localInline) {
+		r.localInline[r.localCount] = tpl
+		r.localCount++
+		return
+	}
+	r.localExtra = append(r.localExtra, tpl)
+}
+
+func (r *nativePatchMemoTemplateResolver) trackTemplateKey(key []byte) error {
+	ns := r.binding.namespace()
+	ns.Domain = 2
+	return r.txn.trackDependency(ns, txnhistory.PointEffect, key, nil)
+}
+
+func (r *nativePatchMemoTemplateResolver) lookupTemplateV1(id uint64) (*templateV1Template, error) {
+	if tpl := r.findLocalByID(id); tpl != nil {
+		return tpl, nil
+	}
+	if r.hasDomainKey {
+		if tpl, ok := globalTemplateV1CommittedCache.lookupID(r.domainKey, id); ok {
+			var keyBuf [1 + binary.MaxVarintLen64]byte
+			keyBuf[0] = 0x02
+			n := binary.PutUvarint(keyBuf[1:], id)
+			if err := r.trackTemplateKey(keyBuf[:1+n]); err != nil {
+				return nil, err
+			}
+			r.rememberLocal(tpl)
+			return tpl, nil
+		}
+	}
+	tpl, err := r.base.lookupTemplateV1(id)
+	if err != nil {
+		return nil, err
+	}
+	if r.hasDomainKey && len(r.binding.templateRecords) == 0 {
+		globalTemplateV1CommittedCache.store(r.domainKey, tpl)
+	}
+	r.rememberLocal(tpl)
+	return tpl, nil
+}
+
+func (r *nativePatchMemoTemplateResolver) lookupTemplateV1ByHash(hash [32]byte) (*templateV1Template, error) {
+	if tpl := r.findLocalByHash(hash); tpl != nil {
+		return tpl, nil
+	}
+	if r.hasDomainKey {
+		if tpl, ok := globalTemplateV1CommittedCache.lookupHash(r.domainKey, hash); ok {
+			var hashKeyBuf [1 + 32]byte
+			hashKeyBuf[0] = 0x01
+			copy(hashKeyBuf[1:], hash[:])
+			if err := r.trackTemplateKey(hashKeyBuf[:]); err != nil {
+				return nil, err
+			}
+			var recKeyBuf [1 + binary.MaxVarintLen64]byte
+			recKeyBuf[0] = 0x02
+			n := binary.PutUvarint(recKeyBuf[1:], tpl.id)
+			if err := r.trackTemplateKey(recKeyBuf[:1+n]); err != nil {
+				return nil, err
+			}
+			r.rememberLocal(tpl)
+			return tpl, nil
+		}
+	}
+	tpl, err := r.base.lookupTemplateV1ByHash(hash)
+	if err != nil {
+		return nil, err
+	}
+	if r.hasDomainKey && len(r.binding.templateRecords) == 0 {
+		globalTemplateV1CommittedCache.store(r.domainKey, tpl)
+	}
+	r.rememberLocal(tpl)
+	return tpl, nil
+}
+
+func (r *nativePatchMemoTemplateResolver) nextTemplateV1ID() (uint64, error) {
+	return r.base.nextTemplateV1ID()
+}
+
 func (t *NativeJSONTxn) updateTemplateV1PatchBatchInto(name string, items []TemplateV1PatchBatchItem) (result []UpdateBatchResult, stats TemplateV1PatchStats, resultErr error) {
 	if t == nil {
 		return nil, TemplateV1PatchStats{}, backenddb.ErrClosed
@@ -2371,6 +2866,16 @@ func (t *NativeJSONTxn) updateTemplateV1PatchBatchInto(name string, items []Temp
 	if err != nil {
 		return nil, TemplateV1PatchStats{}, err
 	}
+	domainKey, hasDomainKey := nativeTemplateDomainCacheKey(g)
+	memoResolver := &nativePatchMemoTemplateResolver{
+		txn:          t,
+		binding:      g,
+		base:         planner.options.templateResolver,
+		domainKey:    domainKey,
+		hasDomainKey: hasDomainKey,
+	}
+	g.templates = memoResolver
+	planner.options.templateResolver = memoResolver
 
 	result = make([]UpdateBatchResult, len(items))
 	var singleDoc [1]commitlog.CollectionDocument
@@ -2380,10 +2885,18 @@ func (t *NativeJSONTxn) updateTemplateV1PatchBatchInto(name string, items []Temp
 	} else {
 		docs = make([]commitlog.CollectionDocument, 0, len(items))
 	}
-	changedIndices := make([]int, 0, len(items))
+	var singleChangedIdx [1]int
+	var changedIndices []int
+	if len(items) <= len(singleChangedIdx) {
+		changedIndices = singleChangedIdx[:0]
+	} else {
+		changedIndices = make([]int, 0, len(items))
+	}
 
-	var scratch TemplateV1PatchScratch
-	var patchDst []byte
+	workBuf := acquireTemplateV1PatchWorkBuf()
+	defer releaseTemplateV1PatchWorkBuf(workBuf)
+	scratch := &workBuf.scratch
+	patchDst := workBuf.patchDst[:0]
 	// Track live in-batch document bytes, WAL docs index, and every new TD1T
 	// record introduced anywhere in this batch so Command-WAL replay never
 	// loses template definitions when a docID is patched multiple times or when
@@ -2411,7 +2924,7 @@ func (t *NativeJSONTxn) updateTemplateV1PatchBatchInto(name string, items []Temp
 			}
 		}
 
-		patched, changed, itemStats, err := PatchTemplateV1StoredDocumentInto(patchDst[:0], curDoc, item.Patches, planner.options.templateResolver, &scratch)
+		patched, changed, itemStats, err := PatchTemplateV1StoredDocumentInto(patchDst[:0], curDoc, item.Patches, planner.options.templateResolver, scratch)
 		if err != nil {
 			return nil, TemplateV1PatchStats{}, updateBatchItemError(i, err)
 		}
@@ -2420,6 +2933,7 @@ func (t *NativeJSONTxn) updateTemplateV1PatchBatchInto(name string, items []Temp
 			continue
 		}
 		patchDst = patched
+		workBuf.patchDst = patched
 
 		if err = t.admitRowDocument(g, row.id, patched); err != nil {
 			return nil, TemplateV1PatchStats{}, err
@@ -2551,6 +3065,71 @@ func (t *NativeJSONTxn) updateTemplateV1PatchBatchInto(name string, items []Temp
 	return result, stats, nil
 }
 
+func (c *Collection) legacyUpdateTemplateV1PatchSingle(docID []byte, patches []TemplateV1FieldPatch) (matched, modified bool, stats TemplateV1PatchStats, err error) {
+	if c.db == nil {
+		return false, false, TemplateV1PatchStats{}, errCollectionDBNil
+	}
+	if err := c.ensureWriteDomainOpen(); err != nil {
+		return false, false, TemplateV1PatchStats{}, err
+	}
+	if len(docID) == 0 {
+		return false, false, TemplateV1PatchStats{}, updateBatchItemError(0, errors.New("collections: document ID cannot be empty"))
+	}
+	var preScratch TemplateV1PatchScratch
+	if err := validateAndParseTemplateV1Patches(patches, &preScratch); err != nil {
+		return false, false, TemplateV1PatchStats{}, updateBatchItemError(0, err)
+	}
+
+	unlockSchema := c.lockCollectionSchemaRead()
+	meta := c.metadataForIngress()
+	if normalizedDocumentFormat(meta.Options.DocumentFormat) != DocumentFormatTemplateV1 {
+		unlockSchema()
+		return false, false, TemplateV1PatchStats{}, ErrTemplateV1PatchRequiresTemplateV1
+	}
+	if err := c.validateUpdateIngressMeta(meta); err != nil {
+		unlockSchema()
+		return false, false, TemplateV1PatchStats{}, err
+	}
+	unlockSchema()
+
+	workBuf := acquireTemplateV1PatchWorkBuf()
+	defer releaseTemplateV1PatchWorkBuf(workBuf)
+	var attemptStats TemplateV1PatchStats
+	updateFn := func(current []byte, curResolver templateV1Resolver) ([]byte, bool, error) {
+		attemptStats = TemplateV1PatchStats{}
+		patched, changed, itemStats, patchErr := PatchTemplateV1StoredDocumentInto(workBuf.patchDst[:0], current, patches, curResolver, &workBuf.scratch)
+		if patchErr != nil {
+			return nil, false, patchErr
+		}
+		attemptStats = itemStats
+		if !changed {
+			return current, false, nil
+		}
+		workBuf.patchDst = patched
+		return bytes.Clone(patched), true, nil
+	}
+
+	if combiner, domain := c.updateFastPathWithoutCreatingCombiner(); combiner != nil {
+		matched, modified, err = combiner.updateTemplateV1(c, docID, updateFn)
+	} else if domain != nil {
+		defer domain.finishInlineUpdateWithoutCombiner()
+		domain.observeUpdateCombineInline()
+		matched, modified, err = c.updateSingleInlineTemplateV1WithoutCombiner(domain, docID, updateFn)
+	} else if combiner := c.updateCombiner(); combiner != nil {
+		matched, modified, err = combiner.updateTemplateV1(c, docID, updateFn)
+	} else {
+		matched, modified, err = c.updateDirectTemplateV1(docID, updateFn)
+	}
+	err = c.invalidateVectorIndexCoverageOnAcceptedMutation(err)
+	if err != nil {
+		return false, false, TemplateV1PatchStats{}, err
+	}
+	if !matched {
+		return false, false, TemplateV1PatchStats{}, nil
+	}
+	return matched, modified, attemptStats, nil
+}
+
 func (c *Collection) legacyUpdateTemplateV1PatchBatch(items []TemplateV1PatchBatchItem) ([]UpdateBatchResult, TemplateV1PatchStats, error) {
 	if c.db == nil {
 		return nil, TemplateV1PatchStats{}, errCollectionDBNil
@@ -2668,7 +3247,10 @@ func (c *Collection) legacyUpdateTemplateV1PatchBatch(items []TemplateV1PatchBat
 		}
 	}
 
-	groupResults, _, err := c.updateBatchOwnedItemsWithCommandWALIntent(ownedItems, updateBatchModeAny, nil, admission)
+	groupResults, batched, err := c.updateBatchOwnedItemsWithCommandWALIntent(ownedItems, updateBatchModeNoSecondaryUniqueIndexChanges, nil, admission)
+	if err == nil && !batched {
+		groupResults, _, err = c.updateBatchOwnedItemsWithCommandWALIntent(ownedItems, updateBatchModeAny, nil, admission)
+	}
 	if err != nil {
 		return nil, TemplateV1PatchStats{}, err
 	}

@@ -2,11 +2,63 @@ package rootpublication
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"github.com/snissn/gomap/TreeDB/internal/retainedalloc"
+	"math"
 	"slices"
 	"unsafe"
 )
+
+const (
+	coalesceHashOffset64 uint64 = 14695981039346656037
+	coalesceHashPrime64  uint64 = 1099511628211
+)
+
+func hashMixUint64(h, v uint64) uint64 {
+	h ^= v
+	h *= coalesceHashPrime64
+	h ^= h >> 33
+	return h
+}
+
+func hashMixString(h uint64, s string) uint64 {
+	h = hashMixUint64(h, uint64(len(s)))
+	for i := 0; i < len(s); i++ {
+		h ^= uint64(s[i])
+		h *= coalesceHashPrime64
+	}
+	return h
+}
+
+func hashLogicalResourceKey(k stableLogicalResourceKey) uint64 {
+	h := coalesceHashOffset64
+	h = hashMixString(h, string(k.kind))
+	h = hashMixString(h, k.lane)
+	h = hashMixString(h, k.resourceID)
+	h = hashMixUint64(h, k.generation)
+	return h
+}
+
+func hashPhysicalIdentityKey(k stablePhysicalIdentityKey) uint64 {
+	h := coalesceHashOffset64
+	h = hashMixString(h, k.platform)
+	h = hashMixUint64(h, k.volumeID)
+	h = hashMixUint64(h, binary.LittleEndian.Uint64(k.objectID[:8]))
+	h = hashMixUint64(h, binary.LittleEndian.Uint64(k.objectID[8:]))
+	return h
+}
+
+func hashPhysicalResourceKey(k stablePhysicalResourceKey) uint64 {
+	h := coalesceHashOffset64
+	h = hashMixString(h, string(k.kind))
+	h = hashMixString(h, k.platform)
+	h = hashMixUint64(h, k.volumeID)
+	h = hashMixUint64(h, binary.LittleEndian.Uint64(k.objectID[:8]))
+	h = hashMixUint64(h, binary.LittleEndian.Uint64(k.objectID[8:]))
+	h = hashMixUint64(h, k.generation)
+	return h
+}
 
 // This scratch owns only temporary entry edges. Each output token has its own
 // physical pin and each output summary has its own retained allocation edges.
@@ -31,11 +83,40 @@ func rebuildOwnedResourceKindCollision(left, right *resourceKindBacking, owner *
 	if uint64(count) > ^uint64(0)/width {
 		return nil, retainedalloc.ErrCapacity
 	}
-	scratch, err := newResourceAllocation(owner, retainedalloc.AllocationCharge(uint64(count)*width))
+	var tableSize int
+	if count > 0 {
+		if uint64(count) > uint64(math.MaxInt32-1) {
+			return nil, retainedalloc.ErrCapacity
+		}
+		need := uint64(count) * 2
+		ts := uint64(8)
+		for ts < need {
+			ts <<= 1
+		}
+		if ts > uint64(int(^uint(0)>>1))/3 {
+			return nil, retainedalloc.ErrCapacity
+		}
+		tableSize = int(ts)
+	}
+	entriesCharge := retainedalloc.AllocationCharge(uint64(count) * width)
+	bucketsCharge := retainedalloc.AllocationCharge(uint64(3*tableSize) * uint64(unsafe.Sizeof(int32(0))))
+	if bucketsCharge > ^uint64(0)-entriesCharge {
+		return nil, retainedalloc.ErrCapacity
+	}
+	scratch, err := newResourceAllocation(owner, entriesCharge+bucketsCharge)
 	if err != nil {
 		return nil, err
 	}
 	entries := make([]privateEntry, 0, count)
+	var buckets []int32
+	if tableSize > 0 {
+		buckets = make([]int32, 3*tableSize)
+	}
+	logicalBuckets := buckets[:tableSize]
+	physIdentBuckets := buckets[tableSize : 2*tableSize]
+	physCoalesceBuckets := buckets[2*tableSize : 3*tableSize]
+	mask := uint64(tableSize - 1)
+	maskInt := tableSize - 1
 	// Each refused release already retains its SAME original allocation. Link
 	// that receipt before the scratch drops its alias; never replace custody
 	// with a wrapper or insert an already reachable receipt into its own chain.
@@ -63,50 +144,188 @@ func rebuildOwnedResourceKindCollision(left, right *resourceKindBacking, owner *
 			}
 		}
 		clear(entries[:cap(entries)])
+		clear(buckets)
 		scratch.drop()
 		scratch.refund()
 	}()
+	hasLogicalConflict := func(key stableLogicalResourceKey, incoming *StableResourceToken) bool {
+		slot := int(hashLogicalResourceKey(key) & mask)
+		for {
+			pos := logicalBuckets[slot]
+			if pos == 0 {
+				return false
+			}
+			existing := entries[int(pos-1)].backing.entries[0].token
+			if existing.logicalKey() == key && !existing.samePhysicalIdentity(incoming) {
+				return true
+			}
+			slot = (slot + 1) & maskInt
+		}
+	}
+	insertLogical := func(key stableLogicalResourceKey, idx int) {
+		slot := int(hashLogicalResourceKey(key) & mask)
+		for logicalBuckets[slot] != 0 {
+			slot = (slot + 1) & maskInt
+		}
+		logicalBuckets[slot] = int32(idx + 1)
+	}
+	deleteLogical := func(key stableLogicalResourceKey, idx int) {
+		slot := int(hashLogicalResourceKey(key) & mask)
+		for {
+			pos := logicalBuckets[slot]
+			if pos == 0 {
+				return
+			}
+			if int(pos-1) == idx {
+				break
+			}
+			slot = (slot + 1) & maskInt
+		}
+		// Backward-shift deletion preserves linear-probing chains with zero tombstones.
+		empty := slot
+		for {
+			slot = (slot + 1) & maskInt
+			pos := logicalBuckets[slot]
+			if pos == 0 {
+				logicalBuckets[empty] = 0
+				return
+			}
+			home := int(hashLogicalResourceKey(entries[int(pos-1)].backing.entries[0].token.logicalKey()) & mask)
+			if ((empty - home) & maskInt) < ((slot - home) & maskInt) {
+				logicalBuckets[empty] = pos
+				empty = slot
+			}
+		}
+	}
+	lookupPhysIdent := func(key stablePhysicalIdentityKey) (int, bool) {
+		slot := int(hashPhysicalIdentityKey(key) & mask)
+		for {
+			pos := physIdentBuckets[slot]
+			if pos == 0 {
+				return -1, false
+			}
+			idx := int(pos - 1)
+			if entries[idx].backing.entries[0].token.physicalIdentityKey() == key {
+				return idx, true
+			}
+			slot = (slot + 1) & maskInt
+		}
+	}
+	insertPhysIdent := func(key stablePhysicalIdentityKey, idx int) {
+		slot := int(hashPhysicalIdentityKey(key) & mask)
+		for {
+			pos := physIdentBuckets[slot]
+			if pos == 0 {
+				physIdentBuckets[slot] = int32(idx + 1)
+				return
+			}
+			if entries[int(pos-1)].backing.entries[0].token.physicalIdentityKey() == key {
+				return
+			}
+			slot = (slot + 1) & maskInt
+		}
+	}
+	lookupPhysCoalesce := func(key stablePhysicalResourceKey) (int, bool) {
+		slot := int(hashPhysicalResourceKey(key) & mask)
+		for {
+			pos := physCoalesceBuckets[slot]
+			if pos == 0 {
+				return -1, false
+			}
+			idx := int(pos - 1)
+			if entries[idx].backing.entries[0].token.physicalCoalescingKey() == key {
+				return idx, true
+			}
+			slot = (slot + 1) & maskInt
+		}
+	}
+	insertPhysCoalesce := func(key stablePhysicalResourceKey, idx int) {
+		slot := int(hashPhysicalResourceKey(key) & mask)
+		for {
+			pos := physCoalesceBuckets[slot]
+			if pos == 0 {
+				physCoalesceBuckets[slot] = int32(idx + 1)
+				return
+			}
+			if entries[int(pos-1)].backing.entries[0].token.physicalCoalescingKey() == key {
+				physCoalesceBuckets[slot] = int32(idx + 1)
+				return
+			}
+			slot = (slot + 1) & maskInt
+		}
+	}
 	var buildErr error
 	for _, source := range [2]*resourceKindBacking{left, right} {
 		rangeStableResourceKindViews(source, func(incoming *stableResourceEntry) bool {
-			for i, private := range entries {
-				backing := private.backing
-				existing := &backing.entries[0]
-				if existing.token.kind == incoming.token.kind && existing.token.logicalKey() == incoming.token.logicalKey() && !existing.token.samePhysicalIdentity(incoming.token) {
-					buildErr = ErrResourceConflict
+			if hasLogicalConflict(incoming.token.logicalKey(), incoming.token) {
+				buildErr = ErrResourceConflict
+				return false
+			}
+			if repIdx, ok := lookupPhysIdent(incoming.token.physicalIdentityKey()); ok {
+				rep := entries[repIdx].backing.entries[0].token
+				if rep.stability != incoming.token.stability {
+					_, buildErr = stableResourcesCoalesce(rep, incoming.token)
 					return false
 				}
+				switch rep.stability {
+				case ResourceMutableAppend:
+					// Mutable header digest conflicts are checked when mutablePhysicalKey matches below.
+				case ResourceImmutable:
+					if rep.digest != incoming.token.digest {
+						_, buildErr = stableResourcesCoalesce(rep, incoming.token)
+						return false
+					}
+				default:
+					_, buildErr = stableResourcesCoalesce(rep, incoming.token)
+					return false
+				}
+			}
+			if i, ok := lookupPhysCoalesce(incoming.token.physicalCoalescingKey()); ok {
+				backing := entries[i].backing
+				existing := &backing.entries[0]
 				coalesce, e := stableResourcesCoalesce(existing.token, incoming.token)
 				if e != nil {
 					buildErr = e
 					return false
 				}
-				if !coalesce {
-					continue
+				if coalesce {
+					if !existing.token.namespaceCompatible(incoming.token) || !frontierCompatible(existing.frontier, incoming.frontier) {
+						buildErr = ErrResourceConflict
+						return false
+					}
+					replacement, e := cloneOwnedResourceEntryUnion(existing, incoming, owner)
+					if e != nil {
+						buildErr = e
+						return false
+					}
+					oldLogicalKey := existing.token.logicalKey()
+					newLogicalKey := replacement.entries[0].token.logicalKey()
+					if oldLogicalKey != newLogicalKey {
+						deleteLogical(oldLogicalKey, i)
+						entries[i] = privateEntry{backing: replacement}
+						insertLogical(newLogicalKey, i)
+					} else {
+						entries[i] = privateEntry{backing: replacement}
+					}
+					releaseEntry(backing)
+					if retErr != nil {
+						buildErr = retErr
+						return false
+					}
+					return true
 				}
-				if !existing.token.namespaceCompatible(incoming.token) || !frontierCompatible(existing.frontier, incoming.frontier) {
-					buildErr = ErrResourceConflict
-					return false
-				}
-				replacement, e := cloneOwnedResourceEntryUnion(existing, incoming, owner)
-				if e != nil {
-					buildErr = e
-					return false
-				}
-				entries[i] = privateEntry{backing: replacement}
-				releaseEntry(backing)
-				if retErr != nil {
-					buildErr = retErr
-					return false
-				}
-				return true
 			}
 			backing, e := cloneOwnedResourceEntryUnion(incoming, nil, owner)
 			if e != nil {
 				buildErr = e
 				return false
 			}
+			idx := len(entries)
 			entries = append(entries, privateEntry{backing: backing})
+			tok := backing.entries[0].token
+			insertLogical(tok.logicalKey(), idx)
+			insertPhysIdent(tok.physicalIdentityKey(), idx)
+			insertPhysCoalesce(tok.physicalCoalescingKey(), idx)
 			return true
 		})
 		if buildErr != nil {
@@ -610,13 +829,26 @@ func canCoalesceOwnedPhysicalHistory(target, incoming *resourceKindBacking) (boo
 		if ok {
 			old = findStableResourceLogical(current.logical, child.token.logicalKey())
 		}
-		// A new logical entry must also be physically new across ALL kinds.
-		// Otherwise the general route chooses/validates its representative.
+		// A new or updated logical entry may share a physical file with
+		// orthogonal entries (for example different ResourceKinds on the same
+		// mutable column segment or different immutable generations). Only a
+		// distinct entry that actually coalesces or conflicts with child needs
+		// the general collision reconstruction route.
 		for _, c := range target.cells {
 			physical := findStableResourcePhysical(c.view.physical, child.token.physicalIdentityKey())
-			if len(physical) != 0 && (old == nil || c.kind != child.token.kind || len(physical) != 1 || physical[0] != old) {
-				handled = false
-				return false
+			for _, other := range physical {
+				if other == old {
+					continue
+				}
+				coalesce, e := stableResourcesCoalesce(other.token, child.token)
+				if e != nil {
+					validationErr = e
+					return false
+				}
+				if coalesce {
+					handled = false
+					return false
+				}
 			}
 		}
 		if old == nil {
@@ -627,7 +859,7 @@ func canCoalesceOwnedPhysicalHistory(target, incoming *resourceKindBacking) (boo
 			return false
 		}
 		physical := findStableResourcePhysical(current.physical, old.token.physicalIdentityKey())
-		if len(physical) != 1 || physical[0] != old || old.token.namespace == nil && child.token.namespace != nil {
+		if !slices.Contains(physical, old) || old.token.namespace == nil && child.token.namespace != nil {
 			handled = false
 			return false
 		}

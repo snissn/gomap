@@ -96,6 +96,9 @@ func TestVacuumRetiresCoordinatorBeforeAcceptedBatchWait(t *testing.T) {
 			if !receipt.Sealed() {
 				t.Fatalf("vacuum did not durably cover the exact accepted batch %d", seq)
 			}
+			if err := receipt.Wait(ctx); err != nil {
+				t.Fatalf("receipt.Wait after vacuum retired coordinator: %v", err)
+			}
 			releaseWriter()
 			if writeErr != nil {
 				t.Fatalf("accepted batch returned an error after vacuum: %v", writeErr)

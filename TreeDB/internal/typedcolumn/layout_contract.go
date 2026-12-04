@@ -234,6 +234,10 @@ func DecodeColumnPartLayoutContract(data []byte) (ColumnPartLayoutContract, erro
 }
 
 func CertifyColumnPartLayoutContract(image ColumnPartImage, desc ColumnPartDescriptor, columns map[string]ColumnPartColumn, descriptorRaw []byte, contractRaw []byte) (ColumnPartLayoutCertification, error) {
+	return certifyColumnPartLayoutContract(image, desc, columns, descriptorRaw, contractRaw, true)
+}
+
+func certifyColumnPartLayoutContract(image ColumnPartImage, desc ColumnPartDescriptor, columns map[string]ColumnPartColumn, descriptorRaw []byte, contractRaw []byte, verifyChecksums bool) (ColumnPartLayoutCertification, error) {
 	if len(contractRaw) == 0 {
 		return ColumnPartLayoutCertification{}, fmt.Errorf("typedcolumn: missing writer-certified layout contract (pre-alpha typed-column assets must be rebuilt)")
 	}
@@ -271,7 +275,7 @@ func CertifyColumnPartLayoutContract(image ColumnPartImage, desc ColumnPartDescr
 	if len(descriptorRaw) != descriptorSection.Length {
 		return cert, fmt.Errorf("typedcolumn: descriptor bytes=%d want section length=%d", len(descriptorRaw), descriptorSection.Length)
 	}
-	if err := certifyLayoutContractSection("descriptor", contract.Descriptor, descriptorSection, descriptorRaw); err != nil {
+	if err := certifyLayoutContractSection("descriptor", contract.Descriptor, descriptorSection, descriptorRaw, verifyChecksums); err != nil {
 		return cert, err
 	}
 	if len(contract.Columns) != len(desc.Columns) {
@@ -290,7 +294,7 @@ func CertifyColumnPartLayoutContract(image ColumnPartImage, desc ColumnPartDescr
 		if !ok {
 			return cert, fmt.Errorf("typedcolumn: layout contract descriptor column %s missing decoded column", columnDesc.Name)
 		}
-		if err := certifyLayoutContractColumn(image, desc, columnDesc, column, contractColumn); err != nil {
+		if err := certifyLayoutContractColumn(image, desc, columnDesc, column, contractColumn, verifyChecksums); err != nil {
 			return cert, err
 		}
 		if contractColumn.DirectViewCertified {
@@ -623,12 +627,12 @@ func physicalColumnLayoutForContract(logicalType string, def ColumnDefinition) c
 	}
 }
 
-func certifyLayoutContractColumn(image ColumnPartImage, desc ColumnPartDescriptor, columnDesc ColumnPartColumnDescriptor, column ColumnPartColumn, contract ColumnPartLayoutContractColumn) error {
+func certifyLayoutContractColumn(image ColumnPartImage, desc ColumnPartDescriptor, columnDesc ColumnPartColumnDescriptor, column ColumnPartColumn, contract ColumnPartLayoutContractColumn, verifyChecksums bool) error {
 	if contract.Encoding == EncodingRawUint32OffsetsList || column.Definition.Encoding == EncodingRawUint32OffsetsList {
-		return certifyLayoutContractOffsetsListColumn(image, desc, columnDesc, column, contract)
+		return certifyLayoutContractOffsetsListColumn(image, desc, columnDesc, column, contract, verifyChecksums)
 	}
 	if contract.Encoding == EncodingRawBytesOffsets || column.Definition.Encoding == EncodingRawBytesOffsets {
-		return certifyLayoutContractBytesColumn(image, desc, columnDesc, column, contract)
+		return certifyLayoutContractBytesColumn(image, desc, columnDesc, column, contract, verifyChecksums)
 	}
 	section, ok := image.columnDataSection(columnDesc.Name)
 	if !ok {
@@ -638,7 +642,7 @@ func certifyLayoutContractColumn(image ColumnPartImage, desc ColumnPartDescripto
 	if section.Offset >= 0 && section.Length >= 0 && section.Offset <= len(image.Bytes)-section.Length {
 		sectionRaw = image.sectionBytes(section)
 	}
-	if err := certifyLayoutContractSection("column "+columnDesc.Name, contract.Section, section, sectionRaw); err != nil {
+	if err := certifyLayoutContractSection("column "+columnDesc.Name, contract.Section, section, sectionRaw, verifyChecksums); err != nil {
 		return err
 	}
 	if contract.Type != columnDesc.Type || contract.Type != column.Definition.Type {
@@ -689,7 +693,7 @@ func certifyLayoutContractColumn(image ColumnPartImage, desc ColumnPartDescripto
 		} else if contract.DictionarySection.Offset != dictSection.Offset || contract.DictionarySection.Length != dictSection.Length {
 			return fmt.Errorf("typedcolumn: layout contract column %s dictionary section offset/length=(%d,%d) want (%d,%d)", columnDesc.Name, contract.DictionarySection.Offset, contract.DictionarySection.Length, dictSection.Offset, dictSection.Length)
 		} else if dictSection.Offset >= 0 && dictSection.Length >= 0 && dictSection.Offset <= len(image.Bytes)-dictSection.Length {
-			if err := certifyLayoutContractSection("column "+columnDesc.Name+" dictionary", contract.DictionarySection, dictSection, image.sectionBytes(dictSection)); err != nil {
+			if err := certifyLayoutContractSection("column "+columnDesc.Name+" dictionary", contract.DictionarySection, dictSection, image.sectionBytes(dictSection), verifyChecksums); err != nil {
 				return err
 			}
 		}
@@ -722,7 +726,7 @@ func certifyLayoutContractColumn(image ColumnPartImage, desc ColumnPartDescripto
 	return nil
 }
 
-func certifyLayoutContractOffsetsListColumn(image ColumnPartImage, desc ColumnPartDescriptor, columnDesc ColumnPartColumnDescriptor, column ColumnPartColumn, contract ColumnPartLayoutContractColumn) error {
+func certifyLayoutContractOffsetsListColumn(image ColumnPartImage, desc ColumnPartDescriptor, columnDesc ColumnPartColumnDescriptor, column ColumnPartColumn, contract ColumnPartLayoutContractColumn, verifyChecksums bool) error {
 	offsetsSection, valuesSection, ok := image.columnOffsetsListSections(columnDesc.Name)
 	if !ok {
 		return fmt.Errorf("typedcolumn: layout contract column %s missing offsets-list image sections", columnDesc.Name)
@@ -752,10 +756,10 @@ func certifyLayoutContractOffsetsListColumn(image ColumnPartImage, desc ColumnPa
 	if contract.Dictionary || contract.DictionarySection != (ColumnPartLayoutContractSection{}) {
 		return fmt.Errorf("typedcolumn: layout contract column %s offsets-list dictionary metadata present", columnDesc.Name)
 	}
-	if err := certifyLayoutContractSection("column "+columnDesc.Name+" offsets", contract.OffsetsSection, offsetsSection, image.sectionBytes(offsetsSection)); err != nil {
+	if err := certifyLayoutContractSection("column "+columnDesc.Name+" offsets", contract.OffsetsSection, offsetsSection, image.sectionBytes(offsetsSection), verifyChecksums); err != nil {
 		return err
 	}
-	if err := certifyLayoutContractSection("column "+columnDesc.Name+" values", contract.ValuesSection, valuesSection, image.sectionBytes(valuesSection)); err != nil {
+	if err := certifyLayoutContractSection("column "+columnDesc.Name+" values", contract.ValuesSection, valuesSection, image.sectionBytes(valuesSection), verifyChecksums); err != nil {
 		return err
 	}
 	if contract.OffsetsBytes != offsetsSection.Length || contract.ValuesBytes != valuesSection.Length {
@@ -818,7 +822,7 @@ func certifyLayoutContractOffsetsListColumn(image ColumnPartImage, desc ColumnPa
 	return nil
 }
 
-func certifyLayoutContractBytesColumn(image ColumnPartImage, desc ColumnPartDescriptor, columnDesc ColumnPartColumnDescriptor, column ColumnPartColumn, contract ColumnPartLayoutContractColumn) error {
+func certifyLayoutContractBytesColumn(image ColumnPartImage, desc ColumnPartDescriptor, columnDesc ColumnPartColumnDescriptor, column ColumnPartColumn, contract ColumnPartLayoutContractColumn, verifyChecksums bool) error {
 	offsetsSection, valuesSection, ok := image.columnOffsetsListSections(columnDesc.Name)
 	if !ok {
 		return fmt.Errorf("typedcolumn: layout contract column %s missing bytes image sections", columnDesc.Name)
@@ -848,10 +852,10 @@ func certifyLayoutContractBytesColumn(image ColumnPartImage, desc ColumnPartDesc
 	if contract.Dictionary || contract.DictionarySection != (ColumnPartLayoutContractSection{}) {
 		return fmt.Errorf("typedcolumn: layout contract column %s bytes dictionary metadata present", columnDesc.Name)
 	}
-	if err := certifyLayoutContractSection("column "+columnDesc.Name+" offsets", contract.OffsetsSection, offsetsSection, image.sectionBytes(offsetsSection)); err != nil {
+	if err := certifyLayoutContractSection("column "+columnDesc.Name+" offsets", contract.OffsetsSection, offsetsSection, image.sectionBytes(offsetsSection), verifyChecksums); err != nil {
 		return err
 	}
-	if err := certifyLayoutContractSection("column "+columnDesc.Name+" values", contract.ValuesSection, valuesSection, image.sectionBytes(valuesSection)); err != nil {
+	if err := certifyLayoutContractSection("column "+columnDesc.Name+" values", contract.ValuesSection, valuesSection, image.sectionBytes(valuesSection), verifyChecksums); err != nil {
 		return err
 	}
 	if contract.OffsetsBytes != offsetsSection.Length || contract.ValuesBytes != valuesSection.Length {
@@ -966,7 +970,7 @@ func certifyLayoutContractBlock(column string, index int, contract ColumnPartLay
 	return nil
 }
 
-func certifyLayoutContractSection(name string, contract ColumnPartLayoutContractSection, section ColumnPartImageSection, raw []byte) error {
+func certifyLayoutContractSection(name string, contract ColumnPartLayoutContractSection, section ColumnPartImageSection, raw []byte, verifyChecksum bool) error {
 	if contract.Offset != section.Offset || contract.Length != section.Length {
 		return fmt.Errorf("typedcolumn: layout contract %s section offset/length=(%d,%d) want (%d,%d)", name, contract.Offset, contract.Length, section.Offset, section.Length)
 	}
@@ -974,8 +978,10 @@ func certifyLayoutContractSection(name string, contract ColumnPartLayoutContract
 		if len(raw) != section.Length {
 			return fmt.Errorf("typedcolumn: layout contract %s raw bytes=%d want %d", name, len(raw), section.Length)
 		}
-		if got := crc.Checksum(raw); got != contract.Checksum {
-			return fmt.Errorf("typedcolumn: layout contract %s checksum=%08x want %08x", name, got, contract.Checksum)
+		if verifyChecksum {
+			if got := crc.Checksum(raw); got != contract.Checksum {
+				return fmt.Errorf("typedcolumn: layout contract %s checksum=%08x want %08x", name, got, contract.Checksum)
+			}
 		}
 	}
 	return nil

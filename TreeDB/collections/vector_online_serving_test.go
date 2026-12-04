@@ -8,7 +8,9 @@ import (
 	"math"
 	"math/rand"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	backenddb "github.com/snissn/gomap/TreeDB/db"
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -1343,5 +1345,165 @@ func TestOnlineVectorBoundedDeltaWithColumnAssets(t *testing.T) {
 	}
 	if !snapAfterDel.IsDocIDTombstoned([]byte("d5")) && !snapAfterDel.IsBaseOrdinalTombstoned(0) && snapAfterDel.TombstoneCount() == 0 {
 		t.Fatalf("expected d5 tombstoned after delete, snap=%+v", snapAfterDel)
+	}
+}
+
+func TestOnlineVectorCompactVectorIndexSerializesConcurrentCompactions(t *testing.T) {
+	dir := t.TempDir()
+	const dims = 8
+	d, mgr, col, def := openOnlineColumnGraphTestCollection(t, dir, VectorMetricInnerProduct, dims, 64)
+	defer func() {
+		_ = mgr.Close()
+		_ = d.Close()
+	}()
+
+	for i := 0; i < 10; i++ {
+		id := fmt.Sprintf("ser-%02d", i)
+		vec := []float32{float32(i + 1), 1, 0, 0, 0, 0, 0, 0}
+		if _, err := col.Insert([]byte(id), makeOnlineJSONDoc(t, id, vec, "ser")); err != nil {
+			t.Fatalf("Insert %s: %v", id, err)
+		}
+	}
+
+	var buildCalls atomic.Int32
+	var firstInRebuild atomic.Bool
+	var secondOverlapped atomic.Bool
+	secondEnteredCh := make(chan struct{})
+	var secondEnteredOnce sync.Once
+
+	restoreBuild := setColumnVectorGraphRebuildBeforeBuildTestHook(func() {
+		switch buildCalls.Add(1) {
+		case 1:
+			firstInRebuild.Store(true)
+		case 2:
+			if firstInRebuild.Load() {
+				secondOverlapped.Store(true)
+				secondEnteredOnce.Do(func() { close(secondEnteredCh) })
+			}
+		}
+	})
+	defer restoreBuild()
+
+	var publishCalls atomic.Int32
+	restorePublish := setColumnVectorGraphRebuildBeforePublishTestHook(func() {
+		if publishCalls.Add(1) == 1 {
+			firstInRebuild.Store(false)
+		}
+	})
+	defer restorePublish()
+
+	var triggered atomic.Bool
+	secondErrCh := make(chan error, 1)
+	restoreHandoff := setColumnVectorGraphRebuildAfterMutationReleaseTestHook(func(current *Collection) {
+		if current != col || !triggered.CompareAndSwap(false, true) {
+			return
+		}
+		go func() {
+			_, err := col.CompactVectorIndex(context.Background(), def.Name)
+			secondErrCh <- err
+		}()
+		select {
+		case <-secondEnteredCh:
+		case <-time.After(50 * time.Millisecond):
+		}
+	})
+	defer restoreHandoff()
+
+	_, firstErr := col.CompactVectorIndex(context.Background(), def.Name)
+	if firstErr != nil {
+		t.Fatalf("first CompactVectorIndex: %v", firstErr)
+	}
+	if !triggered.Load() {
+		t.Fatal("expected handoff hook to trigger concurrent CompactVectorIndex")
+	}
+	select {
+	case secondErr := <-secondErrCh:
+		if secondErr != nil {
+			t.Fatalf("second CompactVectorIndex: %v", secondErr)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("timed out waiting for second CompactVectorIndex")
+	}
+	if secondOverlapped.Load() {
+		t.Fatal("second CompactVectorIndex entered RebuildVectorIndex concurrently with first compaction")
+	}
+	if got := buildCalls.Load(); got != 2 {
+		t.Fatalf("buildCalls=%d, want 2", got)
+	}
+}
+
+func TestOnlineVectorCompactVectorIndexRespectsContextCancelWhileWaiting(t *testing.T) {
+	dir := t.TempDir()
+	const dims = 8
+	d, mgr, col, def := openOnlineColumnGraphTestCollection(t, dir, VectorMetricInnerProduct, dims, 64)
+	defer func() {
+		_ = mgr.Close()
+		_ = d.Close()
+	}()
+
+	for i := 0; i < 6; i++ {
+		id := fmt.Sprintf("ctx-%02d", i)
+		vec := []float32{float32(i + 1), 1, 0, 0, 0, 0, 0, 0}
+		if _, err := col.Insert([]byte(id), makeOnlineJSONDoc(t, id, vec, "ctx")); err != nil {
+			t.Fatalf("Insert %s: %v", id, err)
+		}
+	}
+
+	firstInBuild := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseFirst) }) }
+	defer release()
+
+	var hooked atomic.Bool
+	restoreBuild := setColumnVectorGraphRebuildBeforeBuildTestHook(func() {
+		if hooked.CompareAndSwap(false, true) {
+			close(firstInBuild)
+			<-releaseFirst
+		}
+	})
+	defer restoreBuild()
+
+	firstErrCh := make(chan error, 1)
+	go func() {
+		_, err := col.CompactVectorIndex(context.Background(), def.Name)
+		firstErrCh <- err
+	}()
+
+	select {
+	case <-firstInBuild:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for first CompactVectorIndex to enter build")
+	}
+
+	waitCtx, cancel := context.WithCancel(context.Background())
+	secondErrCh := make(chan error, 1)
+	go func() {
+		_, err := col.CompactVectorIndex(waitCtx, def.Name)
+		secondErrCh <- err
+	}()
+
+	// Give the waiting goroutine a moment to enter CompactVectorIndex before canceling.
+	time.Sleep(20 * time.Millisecond)
+	cancel()
+
+	select {
+	case err := <-secondErrCh:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled waiting CompactVectorIndex err=%v, want context.Canceled", err)
+		}
+	case <-time.After(3 * time.Second):
+		release()
+		t.Fatal("canceled waiting CompactVectorIndex did not unblock while first compaction was in flight")
+	}
+
+	release()
+	select {
+	case err := <-firstErrCh:
+		if err != nil {
+			t.Fatalf("first CompactVectorIndex: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for first CompactVectorIndex")
 	}
 }

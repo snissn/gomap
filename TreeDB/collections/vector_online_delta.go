@@ -713,21 +713,45 @@ func (s *onlineVectorIndexState) shouldAutoCompactLocked() bool {
 // onlineVectorCollectionState holds per-collection online vector index states
 // and coordinates background compaction lifecycle cleanly on Close.
 type onlineVectorCollectionState struct {
-	mu       sync.RWMutex
-	indexes  map[string]*onlineVectorIndexState
-	bgMu     sync.Mutex
-	bgCtx    context.Context
-	bgCancel context.CancelFunc
-	bgWG     sync.WaitGroup
-	closed   atomic.Bool
+	mu         sync.RWMutex
+	indexes    map[string]*onlineVectorIndexState
+	compactSem chan struct{}
+	bgMu       sync.Mutex
+	bgCtx      context.Context
+	bgCancel   context.CancelFunc
+	bgWG       sync.WaitGroup
+	closed     atomic.Bool
 }
 
 func newOnlineVectorCollectionState() *onlineVectorCollectionState {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &onlineVectorCollectionState{
-		indexes:  make(map[string]*onlineVectorIndexState),
-		bgCtx:    ctx,
-		bgCancel: cancel,
+		indexes:    make(map[string]*onlineVectorIndexState),
+		compactSem: make(chan struct{}, 1),
+		bgCtx:      ctx,
+		bgCancel:   cancel,
+	}
+}
+
+// acquireCompact serializes CompactVectorIndex runs on the same collection
+// (including background auto-compaction vs explicit CompactVectorIndex calls)
+// while respecting caller/close context cancellation.
+func (cs *onlineVectorCollectionState) acquireCompact(ctx context.Context) (func(), error) {
+	if cs == nil || cs.compactSem == nil {
+		return func() {}, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	select {
+	case cs.compactSem <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			<-cs.compactSem
+			return nil, err
+		}
+		return func() { <-cs.compactSem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
 }
 
