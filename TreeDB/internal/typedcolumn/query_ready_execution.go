@@ -169,6 +169,8 @@ type queryReadyDirectPredicatePart struct {
 	column       QueryReadyExecutionColumnView
 	allowed8     *[256]bool
 	emptyAllowed bool
+	singleCode   bool
+	targetCode   uint8
 }
 
 func (p *queryReadyDirectPredicatePart) matches8(row int) bool {
@@ -218,9 +220,11 @@ type QueryReadyOperator struct {
 
 const (
 	queryReadyMaxGroupDistinctCells       = 64 << 20
-	queryReadyMaxFusedParallelWorkerBytes = 64 << 20
+	queryReadyMaxFusedParallelWorkerBytes = 32 << 20
 	queryReadyDirectMatchBatchSize        = 256
 	queryReadyParallelGroupMergeThreshold = 16384
+	queryReadySWARLo7                     = uint64(0x7f7f7f7f7f7f7f7f)
+	queryReadySWARHi1                     = uint64(0x8080808080808080)
 )
 
 // PrepareQueryReadyOperator binds query-shaped predicates and bounded scratch
@@ -337,13 +341,23 @@ func PrepareQueryReadyOperator(reader *QueryReadyBaseDeltaReader, request QueryR
 			directPredicate := queryReadyDirectPredicatePart{column: column, emptyAllowed: predicate.domain.emptyGlobal >= 0 && predicate.allowed[predicate.domain.emptyGlobal]}
 			if column.kind == QueryReadyExecutionColumnCode && column.codeWidth == 1 && partIndex < len(predicate.allowedLocal) {
 				table := new([256]bool)
+				allowedCount := 0
+				var targetCode uint8
 				for code, allowed := range predicate.allowedLocal[partIndex] {
 					if code >= len(table) {
 						break
 					}
 					table[code] = allowed
+					if allowed {
+						allowedCount++
+						targetCode = uint8(code)
+					}
 				}
 				directPredicate.allowed8 = table
+				if !directPredicate.emptyAllowed && len(column.absent) == 0 && allowedCount == 1 {
+					directPredicate.singleCode = true
+					directPredicate.targetCode = targetCode
+				}
 			}
 			directPredicates[predicateIndex] = directPredicate
 		}
@@ -395,15 +409,7 @@ func PrepareQueryReadyOperator(reader *QueryReadyBaseDeltaReader, request QueryR
 			if request.Kind == QueryReadyOperatorGroupInt64Span {
 				perWorkerBytes = int64(groups)*16 + int64(seenWords)*8
 			}
-			localWorkers := workers
-			if perWorkerBytes > 0 {
-				maxLocalWorkers := 1 + int(queryReadyMaxFusedParallelWorkerBytes/perWorkerBytes)
-				if maxLocalWorkers < localWorkers {
-					localWorkers = maxLocalWorkers
-				}
-			}
-			if localWorkers >= 2 {
-				workers = localWorkers
+			if int64(workers-1)*perWorkerBytes <= queryReadyMaxFusedParallelWorkerBytes {
 				runner.fusedWorkerLocal = true
 				extra := (workers - 1) * groups
 				extraSeen := (workers - 1) * seenWords
@@ -413,8 +419,10 @@ func PrepareQueryReadyOperator(reader *QueryReadyBaseDeltaReader, request QueryR
 					runner.fusedWorkerMaxBuf = make([]int64, extra)
 				}
 			} else {
-				runner.fusedMin = make([]atomic.Int64, groups)
 				runner.fusedSeen = make([]atomic.Bool, groups)
+				if request.Kind != QueryReadyOperatorGroupMaxInt64 {
+					runner.fusedMin = make([]atomic.Int64, groups)
+				}
 				if request.Kind == QueryReadyOperatorGroupMaxInt64 || request.Kind == QueryReadyOperatorGroupInt64Span {
 					runner.fusedMax = make([]atomic.Int64, groups)
 				}
@@ -1244,7 +1252,10 @@ func (r *QueryReadyOperator) runDirectFusedParallel(stats QueryReadyExecutionSta
 			return queryReadyFusedParallelResult{}, false
 		}
 	} else {
-		if len(r.fusedMin) != groups || len(r.fusedSeen) != groups {
+		if len(r.fusedSeen) != groups {
+			return queryReadyFusedParallelResult{}, false
+		}
+		if r.request.Kind != QueryReadyOperatorGroupMaxInt64 && len(r.fusedMin) != groups {
 			return queryReadyFusedParallelResult{}, false
 		}
 		if (r.request.Kind == QueryReadyOperatorGroupMaxInt64 || r.request.Kind == QueryReadyOperatorGroupInt64Span) && len(r.fusedMax) != groups {
@@ -1273,13 +1284,7 @@ func (r *QueryReadyOperator) runDirectFusedParallel(stats QueryReadyExecutionSta
 	}
 
 	if !r.fusedWorkerLocal {
-		for group := range r.fusedSeen {
-			r.fusedSeen[group].Store(false)
-			r.fusedMin[group].Store(math.MaxInt64)
-			if len(r.fusedMax) != 0 {
-				r.fusedMax[group].Store(math.MinInt64)
-			}
-		}
+		r.resetFusedAtomic(r.request.Kind, workers, groups)
 	}
 	clear(r.fusedWorkerErrors)
 	clear(r.fusedWorkerRows)
@@ -1374,20 +1379,7 @@ func (r *QueryReadyOperator) runDirectFusedParallel(stats QueryReadyExecutionSta
 	if useLocal {
 		r.mergeFusedWorkerLocal(kind, workers, groups, seenWords)
 	} else {
-		for group := range r.fusedSeen {
-			if !r.fusedSeen[group].Load() {
-				continue
-			}
-			r.seenBits[group>>6] |= uint64(1) << uint(group&63)
-			switch kind {
-			case QueryReadyOperatorGroupMinInt64:
-				r.int64Values[group] = r.fusedMin[group].Load()
-			case QueryReadyOperatorGroupMaxInt64:
-				r.int64Values[group] = r.fusedMax[group].Load()
-			case QueryReadyOperatorGroupInt64Span:
-				r.int64Values[group], r.int64Max[group] = r.fusedMin[group].Load(), r.fusedMax[group].Load()
-			}
-		}
+		r.finalizeFusedAtomic(kind, workers, groups, seenWords)
 	}
 	stats.FusedPredicateReductionExecutions = 1
 	stats.FusedPredicateReductionWorkers = workers
@@ -1467,8 +1459,49 @@ func nextMatchedDirectBatch2(start, rows int, p0, p1 *queryReadyDirectPredicateP
 		a0, a1 := p0.allowed8, p1.allowed8
 		abs0, abs1 := p0.column.absent, p1.column.absent
 		if len(abs0) == 0 && len(abs1) == 0 {
+			if p0.singleCode && p1.singleCode {
+				c0, c1 := p0.targetCode, p1.targetCode
+				mask0 := uint64(c0) * 0x0101010101010101
+				mask1 := uint64(c1) * 0x0101010101010101
+				row := start
+				for row+8 <= rows && limit-n >= 8 {
+					w := (binary.LittleEndian.Uint64(v1[row:]) ^ mask1) | (binary.LittleEndian.Uint64(v0[row:]) ^ mask0)
+					eq := queryReadySWARHi1 &^ (((w & queryReadySWARLo7) + queryReadySWARLo7) | w)
+					if eq == queryReadySWARHi1 {
+						dst[n] = row
+						dst[n+1] = row + 1
+						dst[n+2] = row + 2
+						dst[n+3] = row + 3
+						dst[n+4] = row + 4
+						dst[n+5] = row + 5
+						dst[n+6] = row + 6
+						dst[n+7] = row + 7
+						n += 8
+					} else {
+						for eq != 0 {
+							dst[n] = row + (bits.TrailingZeros64(eq) >> 3)
+							n++
+							eq &= eq - 1
+						}
+					}
+					row += 8
+				}
+				if n == limit {
+					return row, n
+				}
+				for ; row < rows; row++ {
+					if v1[row] == c1 && v0[row] == c0 {
+						dst[n] = row
+						n++
+						if n == limit {
+							return row + 1, n
+						}
+					}
+				}
+				return rows, n
+			}
 			for row := start; row < rows; row++ {
-				if a0[v0[row]] && a1[v1[row]] {
+				if a1[v1[row]] && a0[v0[row]] {
 					dst[n] = row
 					n++
 					if n == limit {
@@ -1514,8 +1547,39 @@ func nextMatchedDirectBatch3(start, rows int, p0, p1, p2 *queryReadyDirectPredic
 		a0, a1, a2 := p0.allowed8, p1.allowed8, p2.allowed8
 		abs0, abs1, abs2 := p0.column.absent, p1.column.absent, p2.column.absent
 		if len(abs0) == 0 && len(abs1) == 0 && len(abs2) == 0 {
+			if p0.singleCode && p1.singleCode && p2.singleCode {
+				c0, c1, c2 := p0.targetCode, p1.targetCode, p2.targetCode
+				mask2 := uint64(c2) * 0x0101010101010101
+				row := start
+				for row+8 <= rows && limit-n >= 8 {
+					w := binary.LittleEndian.Uint64(v2[row:]) ^ mask2
+					eq := queryReadySWARHi1 &^ (((w & queryReadySWARLo7) + queryReadySWARLo7) | w)
+					for eq != 0 {
+						r := row + (bits.TrailingZeros64(eq) >> 3)
+						if v1[r] == c1 && v0[r] == c0 {
+							dst[n] = r
+							n++
+						}
+						eq &= eq - 1
+					}
+					row += 8
+				}
+				if n == limit {
+					return row, n
+				}
+				for ; row < rows; row++ {
+					if v2[row] == c2 && v1[row] == c1 && v0[row] == c0 {
+						dst[n] = row
+						n++
+						if n == limit {
+							return row + 1, n
+						}
+					}
+				}
+				return rows, n
+			}
 			for row := start; row < rows; row++ {
-				if a0[v0[row]] && a1[v1[row]] && a2[v2[row]] {
+				if a2[v2[row]] && a1[v1[row]] && a0[v0[row]] {
 					dst[n] = row
 					n++
 					if n == limit {
@@ -2088,6 +2152,147 @@ func reduceFusedBatchLocal(
 	return translated, nil
 }
 
+func (r *QueryReadyOperator) resetFusedAtomic(kind QueryReadyOperatorKind, workers, groups int) {
+	if groups == 0 {
+		return
+	}
+	initWorkers := 1
+	if groups >= queryReadyParallelGroupMergeThreshold && workers > 1 {
+		initWorkers = min(workers, groups/4096)
+		if initWorkers < 1 {
+			initWorkers = 1
+		}
+	}
+	initRange := func(start, end int) {
+		seen := r.fusedSeen[start:end]
+		for i := range seen {
+			seen[i].Store(false)
+		}
+		if kind != QueryReadyOperatorGroupMaxInt64 {
+			mins := r.fusedMin[start:end]
+			for i := range mins {
+				mins[i].Store(math.MaxInt64)
+			}
+		}
+		if kind != QueryReadyOperatorGroupMinInt64 {
+			maxs := r.fusedMax[start:end]
+			for i := range maxs {
+				maxs[i].Store(math.MinInt64)
+			}
+		}
+	}
+	if initWorkers < 2 {
+		initRange(0, groups)
+		return
+	}
+	var wg sync.WaitGroup
+	wg.Add(initWorkers - 1)
+	runChunk := func(w int) {
+		if w != 0 {
+			defer wg.Done()
+		}
+		start := w * groups / initWorkers
+		end := (w + 1) * groups / initWorkers
+		initRange(start, end)
+	}
+	for w := 1; w < initWorkers; w++ {
+		go runChunk(w)
+	}
+	runChunk(0)
+	wg.Wait()
+}
+
+func (r *QueryReadyOperator) finalizeFusedAtomic(kind QueryReadyOperatorKind, workers, groups, seenWords int) {
+	if groups == 0 || seenWords == 0 {
+		return
+	}
+	finWorkers := 1
+	if groups >= queryReadyParallelGroupMergeThreshold && workers > 1 {
+		finWorkers = min(workers, seenWords/64)
+		if finWorkers < 1 {
+			finWorkers = 1
+		}
+	}
+	if finWorkers < 2 {
+		r.finalizeFusedAtomicRange(kind, groups, 0, seenWords)
+		return
+	}
+	var wg sync.WaitGroup
+	wg.Add(finWorkers - 1)
+	runChunk := func(w int) {
+		if w != 0 {
+			defer wg.Done()
+		}
+		wordStart := w * seenWords / finWorkers
+		wordEnd := (w + 1) * seenWords / finWorkers
+		r.finalizeFusedAtomicRange(kind, groups, wordStart, wordEnd)
+	}
+	for w := 1; w < finWorkers; w++ {
+		go runChunk(w)
+	}
+	runChunk(0)
+	wg.Wait()
+}
+
+func (r *QueryReadyOperator) finalizeFusedAtomicRange(kind QueryReadyOperatorKind, groups, wordStart, wordEnd int) {
+	fusedSeen := r.fusedSeen
+	dstSeen := r.seenBits
+	dstVals := r.int64Values
+	switch kind {
+	case QueryReadyOperatorGroupMinInt64:
+		fusedMin := r.fusedMin
+		for wIdx := wordStart; wIdx < wordEnd; wIdx++ {
+			base := wIdx << 6
+			end := min(base+64, groups)
+			var word uint64
+			for g := base; g < end; g++ {
+				if fusedSeen[g].Load() {
+					word |= uint64(1) << uint(g-base)
+					dstVals[g] = fusedMin[g].Load()
+				}
+			}
+			if word != 0 {
+				dstSeen[wIdx] = word
+			}
+		}
+	case QueryReadyOperatorGroupMaxInt64:
+		fusedMax := r.fusedMax
+		for wIdx := wordStart; wIdx < wordEnd; wIdx++ {
+			base := wIdx << 6
+			end := min(base+64, groups)
+			var word uint64
+			for g := base; g < end; g++ {
+				if fusedSeen[g].Load() {
+					word |= uint64(1) << uint(g-base)
+					dstVals[g] = fusedMax[g].Load()
+				}
+			}
+			if word != 0 {
+				dstSeen[wIdx] = word
+			}
+		}
+	case QueryReadyOperatorGroupInt64Span:
+		fusedMin := r.fusedMin
+		fusedMax := r.fusedMax
+		dstMax := r.int64Max
+		for wIdx := wordStart; wIdx < wordEnd; wIdx++ {
+			base := wIdx << 6
+			end := min(base+64, groups)
+			var word uint64
+			for g := base; g < end; g++ {
+				if fusedSeen[g].Load() {
+					word |= uint64(1) << uint(g-base)
+					dstVals[g] = fusedMin[g].Load()
+					dstMax[g] = fusedMax[g].Load()
+				}
+			}
+			if word != 0 {
+				dstSeen[wIdx] = word
+			}
+		}
+	}
+}
+
 func (r *QueryReadyOperator) reduceFusedBatchAtomic(
 	kind QueryReadyOperatorKind,
 	batch []int,
@@ -2102,46 +2307,67 @@ func (r *QueryReadyOperator) reduceFusedBatchAtomic(
 		return 0, err
 	}
 	valBytes := valueColumn.values[:rows*8]
+	fusedSeen := r.fusedSeen
 	switch kind {
 	case QueryReadyOperatorGroupMinInt64:
+		fusedMin := r.fusedMin
 		for i, row := range batch {
 			g := groupsBuf[i]
 			v := int64(binary.LittleEndian.Uint64(valBytes[row*8:]))
-			r.fusedSeen[g].Store(true)
-			atomicMinInt64(&r.fusedMin[g], v)
+			if !fusedSeen[g].Load() {
+				fusedSeen[g].Store(true)
+			}
+			if cur := fusedMin[g].Load(); v < cur {
+				atomicMinInt64From(&fusedMin[g], cur, v)
+			}
 		}
 	case QueryReadyOperatorGroupMaxInt64:
+		fusedMax := r.fusedMax
 		for i, row := range batch {
 			g := groupsBuf[i]
 			v := int64(binary.LittleEndian.Uint64(valBytes[row*8:]))
-			r.fusedSeen[g].Store(true)
-			atomicMaxInt64(&r.fusedMax[g], v)
+			if !fusedSeen[g].Load() {
+				fusedSeen[g].Store(true)
+			}
+			if cur := fusedMax[g].Load(); v > cur {
+				atomicMaxInt64From(&fusedMax[g], cur, v)
+			}
 		}
 	case QueryReadyOperatorGroupInt64Span:
+		fusedMin := r.fusedMin
+		fusedMax := r.fusedMax
 		for i, row := range batch {
 			g := groupsBuf[i]
 			v := int64(binary.LittleEndian.Uint64(valBytes[row*8:]))
-			r.fusedSeen[g].Store(true)
-			atomicMinInt64(&r.fusedMin[g], v)
-			atomicMaxInt64(&r.fusedMax[g], v)
+			if !fusedSeen[g].Load() {
+				fusedSeen[g].Store(true)
+			}
+			if cur := fusedMin[g].Load(); v < cur {
+				atomicMinInt64From(&fusedMin[g], cur, v)
+			}
+			if cur := fusedMax[g].Load(); v > cur {
+				atomicMaxInt64From(&fusedMax[g], cur, v)
+			}
 		}
 	}
 	return translated, nil
 }
 
-func atomicMinInt64(cell *atomic.Int64, value int64) {
-	for current := cell.Load(); value < current; current = cell.Load() {
+func atomicMinInt64From(cell *atomic.Int64, current, value int64) {
+	for value < current {
 		if cell.CompareAndSwap(current, value) {
 			return
 		}
+		current = cell.Load()
 	}
 }
 
-func atomicMaxInt64(cell *atomic.Int64, value int64) {
-	for current := cell.Load(); value > current; current = cell.Load() {
+func atomicMaxInt64From(cell *atomic.Int64, current, value int64) {
+	for value > current {
 		if cell.CompareAndSwap(current, value) {
 			return
 		}
+		current = cell.Load()
 	}
 }
 
