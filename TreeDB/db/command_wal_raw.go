@@ -453,6 +453,14 @@ type CommandWALRequestTiming struct {
 // that need a recoverable explicit-sync frontier use FlushCommandWALBarrier,
 // which first closes dependency debt and appends a durable V2 barrier.
 func (db *DB) FlushCommandWAL(sync bool) error {
+	if db == nil {
+		return nil
+	}
+	db.teardownMu.RLock()
+	defer db.teardownMu.RUnlock()
+	if db.closing.Load() {
+		return ErrClosed
+	}
 	return db.flushCommandWAL(sync, true)
 }
 
@@ -517,7 +525,7 @@ func (db *DB) flushCommandWALBarrierLocked(sync bool, privateOwner *transactiono
 			}
 			return result, err
 		}
-		return result, db.FlushCommandWAL(true)
+		return result, db.flushCommandWAL(true, true)
 	}
 
 	if appender := db.currentValueLogAppender(); appender != nil {
@@ -533,7 +541,7 @@ func (db *DB) flushCommandWALBarrierLocked(sync bool, privateOwner *transactiono
 			return result, err
 		}
 	}
-	return result, db.FlushCommandWAL(sync)
+	return result, db.flushCommandWAL(sync, true)
 }
 
 // SyncCommandWALAppliedPrefix closes a dependency-complete durable command-WAL
@@ -644,9 +652,13 @@ func (db *DB) appendCommandWALPrefixBarrierForOwnerWithOptions(captured bool, pr
 			// The raw sequencer still excludes other appenders. The
 			// journal records an assigned frame before its after-append
 			// callbacks, even if a callback unwinds without a receipt.
-			if lsn := db.commandJournal.AppendedLSN(); lsn > frontier {
+			appended := db.commandJournal.AppendedLSN()
+			if db.commandJournalPool != nil {
+				appended = db.commandJournalPool.AppendedLSN()
+			}
+			if appended > frontier {
 				db.MarkCommandWALRecoveryRequired()
-				_ = ticket.RecordAssigned(lsn, ErrRecoveryRequired, false)
+				_ = ticket.RecordAssigned(appended, ErrRecoveryRequired, false)
 			} else {
 				_ = ticket.CancelAccepted()
 			}
@@ -684,7 +696,17 @@ func (db *DB) flushCommandWAL(sync bool, observe bool) error {
 }
 
 func (db *DB) flushCommandWALForPath(sync bool, observe bool, path commandWALAppendStatsPath) error {
-	if db == nil || !db.commandWAL || db.commandJournal == nil {
+	if db == nil || !db.commandWAL {
+		return nil
+	}
+	if db.closing.Load() {
+		return ErrClosed
+	}
+	db.mu.RLock()
+	pool := db.commandJournalPool
+	journal := db.commandJournal
+	db.mu.RUnlock()
+	if pool == nil && journal == nil {
 		return nil
 	}
 	if err := db.commandWALPoisonedError(); err != nil {
@@ -696,7 +718,11 @@ func (db *DB) flushCommandWALForPath(sync bool, observe bool, path commandWALApp
 	if observe {
 		start = time.Now()
 	}
-	err = db.commandJournal.FlushObserved(actualSync)
+	if pool != nil {
+		err = pool.FlushObserved(actualSync)
+	} else {
+		err = journal.FlushObserved(actualSync)
+	}
 	if err == nil && db.testFailCommandWALFlush.Load() {
 		err = errTestCommandWALFlushFailpoint
 	}
@@ -765,6 +791,9 @@ func (db *DB) commandWALActiveSegmentSnapshot() (path string, bytes int64) {
 	if db == nil || !db.commandWAL || db.commandJournal == nil {
 		return "", 0
 	}
+	if db.commandJournalPool != nil {
+		return db.commandJournalPool.LanePath(0), db.commandJournalPool.ActiveBytes()
+	}
 	return db.commandJournal.ActiveSegmentSnapshot()
 }
 
@@ -791,6 +820,7 @@ func (db *DB) NewCommandWALPressureSampler() func() (int64, bool) {
 	}
 	db.mu.RLock()
 	journal := db.commandJournal
+	pool := db.commandJournalPool
 	db.mu.RUnlock()
 	if journal == nil {
 		return nil
@@ -799,7 +829,13 @@ func (db *DB) NewCommandWALPressureSampler() func() (int64, bool) {
 		if db.closing.Load() {
 			return 0, true
 		}
-		active, ok := journal.TryActiveBytes()
+		var active int64
+		var ok bool
+		if pool != nil {
+			active, ok = pool.TryActiveBytes()
+		} else {
+			active, ok = journal.TryActiveBytes()
+		}
 		if !ok {
 			return 0, false
 		}
@@ -814,11 +850,83 @@ func (db *DB) observeCommandWALSegmentRotated(closedBytes int64) {
 	db.commandWALClosedBytes.Add(closedBytes)
 }
 
+func (db *DB) recordCommandWALPoolBarrierLSN(barrierLSN uint64) {
+	if db == nil || barrierLSN == 0 {
+		return
+	}
+	db.commandWALPoolBarrierMu.Lock()
+	if db.commandWALPoolBarrierLSNs == nil {
+		db.commandWALPoolBarrierLSNs = make(map[uint64]struct{})
+	}
+	db.commandWALPoolBarrierLSNs[barrierLSN] = struct{}{}
+	db.commandWALPoolBarrierMu.Unlock()
+	db.closeCommandWALDurablePrefixThrough(barrierLSN)
+}
+
+// absorbCommandWALPoolBarriersLocked includes any root-neutral
+// CommandKindDurablePrefixBarrier LSNs emitted by CommandJournalPool that
+// bridge db.meta.AppliedCommandLSN through (and immediately past)
+// opts.appliedCommandLSN so contiguous AppliedCommandLSN validation stays exact.
+func (db *DB) absorbCommandWALPoolBarriersLocked(opts *finalizeCommitOptions) {
+	if db == nil || opts == nil {
+		return
+	}
+	db.commandWALPoolBarrierMu.Lock()
+	if len(db.commandWALPoolBarrierLSNs) == 0 {
+		db.commandWALPoolBarrierMu.Unlock()
+		return
+	}
+	var extras []CommandWALLSNRange
+	for lsn := range db.commandWALPoolBarrierLSNs {
+		if lsn > db.meta.AppliedCommandLSN && lsn <= opts.appliedCommandLSN {
+			extras = append(extras, CommandWALLSNRange{First: lsn, Last: lsn})
+		}
+	}
+	// Also absorb any contiguous barrier LSNs sitting immediately after
+	// opts.appliedCommandLSN so no trailing barrier is left uncovered.
+	for next := opts.appliedCommandLSN + 1; next > opts.appliedCommandLSN; next++ {
+		if _, ok := db.commandWALPoolBarrierLSNs[next]; !ok {
+			break
+		}
+		extras = append(extras, CommandWALLSNRange{First: next, Last: next})
+		opts.appliedCommandLSN = next
+	}
+	db.commandWALPoolBarrierMu.Unlock()
+	if len(extras) == 0 {
+		return
+	}
+	merged := make([]CommandWALLSNRange, 0, len(opts.appliedRanges)+len(extras))
+	merged = append(merged, opts.appliedRanges...)
+	merged = append(merged, extras...)
+	opts.appliedRanges = merged
+}
+
+func (db *DB) pruneCommandWALPoolBarriersThrough(lsn uint64) {
+	if db == nil || lsn == 0 {
+		return
+	}
+	db.commandWALPoolBarrierMu.Lock()
+	for b := range db.commandWALPoolBarrierLSNs {
+		if b <= lsn {
+			delete(db.commandWALPoolBarrierLSNs, b)
+		}
+	}
+	db.commandWALPoolBarrierMu.Unlock()
+}
+
 func (db *DB) refreshCommandWALClosedBytes() {
 	if db == nil || !db.commandWAL {
 		return
 	}
-	activePath, _ := db.commandWALActiveSegmentSnapshot()
+	var activePaths []string
+	if db.commandJournalPool != nil {
+		activePaths = db.commandJournalPool.ActivePaths()
+	} else {
+		activePath, _ := db.commandWALActiveSegmentSnapshot()
+		if activePath != "" {
+			activePaths = []string{activePath}
+		}
+	}
 	segments, err := listWALSegments(db.dir)
 	if err != nil {
 		return
@@ -828,7 +936,14 @@ func (db *DB) refreshCommandWALClosedBytes() {
 		if seg.valueLog || !isCommandWALLaneSegment(seg) || seg.size <= 0 {
 			continue
 		}
-		if activePath != "" && samePath(seg.path, activePath) {
+		isActive := false
+		for _, ap := range activePaths {
+			if ap != "" && samePath(seg.path, ap) {
+				isActive = true
+				break
+			}
+		}
+		if isActive {
 			continue
 		}
 		closed += seg.size
@@ -853,6 +968,9 @@ func (db *DB) CommandWALNextLSN() uint64 {
 	if db == nil || !db.commandWAL || db.commandJournal == nil {
 		return 0
 	}
+	if db.commandJournalPool != nil {
+		return db.commandJournalPool.NextLSN()
+	}
 	return db.commandJournal.NextLSN()
 }
 
@@ -866,6 +984,9 @@ func (db *DB) RotateCommandWALActiveSegment(sync bool) error {
 	if err := db.commandWALPoisonedError(); err != nil {
 		return err
 	}
+	if db.commandJournalPool != nil {
+		return db.commandJournalPool.RotateActiveSegments(sync)
+	}
 	return db.commandJournal.RotateActiveSegment(sync)
 }
 
@@ -878,6 +999,9 @@ func (db *DB) PrepareFixedWALCheckpointReserve() error {
 	}
 	if err := db.commandWALPoisonedError(); err != nil {
 		return err
+	}
+	if db.commandJournalPool != nil {
+		return db.commandJournalPool.PrepareFixedWALCheckpointReserves()
 	}
 	return db.commandJournal.PrepareFixedWALCheckpointReserve()
 }
@@ -990,6 +1114,33 @@ func (decision *commandWALSegmentCleanupDecision) protectedByCapture(captured *c
 		(decision.lane == captured.Lane && decision.seq >= captured.SegmentSeq)
 }
 
+func retainCommandWALCleanupAuthoritySegmentsMulti(decisions []commandWALSegmentCleanupDecision, captured, current []commitlog.CommandJournalCleanupSnapshot) error {
+	for i := range decisions {
+		decision := &decisions[i]
+		if !decision.Covered {
+			continue
+		}
+		if !decision.generationKnown || decision.lane < 0 {
+			return errors.Join(ErrRecoveryRequired, fmt.Errorf("command WAL cleanup candidate has invalid generation: %s", filepath.Base(decision.Path)))
+		}
+		for idx := range captured {
+			if decision.protectedByCapture(&captured[idx]) {
+				decision.Active = true
+				break
+			}
+		}
+		if !decision.Active {
+			for idx := range current {
+				if rootpublication.SamePhysicalIdentity(decision.identity, current[idx].ActiveIdentity) {
+					decision.Active = true
+					break
+				}
+			}
+		}
+	}
+	return nil
+}
+
 func retainCommandWALCleanupAuthoritySegments(decisions []commandWALSegmentCleanupDecision, captured, current commitlog.CommandJournalCleanupSnapshot) error {
 	for i := range decisions {
 		decision := &decisions[i]
@@ -1091,22 +1242,41 @@ func (db *DB) cleanupCommandWALCoveredSegmentsWithPreScanV1(scanSealedPrefix, al
 	if err == nil {
 		db.durablePublishMu.Lock()
 		if err = db.revalidateDurableWALCleanupProofV1(proof); err == nil {
-			err = proof.journalOwner.WithCleanupSnapshot(proof.journal, func(registry *rootpublication.IdentityPinRegistry, current commitlog.CommandJournalCleanupSnapshot) (bool, error) {
-				if poisonErr := db.commandWALPoisonedError(); poisonErr != nil {
-					return false, poisonErr
-				}
-				if retainErr := retainCommandWALCleanupAuthoritySegments(proof.segments, proof.journal, current); retainErr != nil {
-					return false, retainErr
-				}
-				var removeErr error
-				proof.segments, removeErr = removeCoveredCommandWALSegmentsWithRegistry(proof.segments, registry)
-				for i := range proof.segments {
-					if proof.segments[i].Removed {
-						return true, removeErr
+			if proof.journalPool != nil {
+				err = proof.journalPool.WithCleanupSnapshots(proof.journalSnapshots, func(registries []*rootpublication.IdentityPinRegistry, current []commitlog.CommandJournalCleanupSnapshot) (bool, error) {
+					if poisonErr := db.commandWALPoisonedError(); poisonErr != nil {
+						return false, poisonErr
 					}
-				}
-				return false, removeErr
-			})
+					if retainErr := retainCommandWALCleanupAuthoritySegmentsMulti(proof.segments, proof.journalSnapshots, current); retainErr != nil {
+						return false, retainErr
+					}
+					var removeErr error
+					proof.segments, removeErr = removeCoveredCommandWALSegmentsWithRegistries(proof.segments, registries)
+					for i := range proof.segments {
+						if proof.segments[i].Removed {
+							return true, removeErr
+						}
+					}
+					return false, removeErr
+				})
+			} else {
+				err = proof.journalOwner.WithCleanupSnapshot(proof.journal, func(registry *rootpublication.IdentityPinRegistry, current commitlog.CommandJournalCleanupSnapshot) (bool, error) {
+					if poisonErr := db.commandWALPoisonedError(); poisonErr != nil {
+						return false, poisonErr
+					}
+					if retainErr := retainCommandWALCleanupAuthoritySegments(proof.segments, proof.journal, current); retainErr != nil {
+						return false, retainErr
+					}
+					var removeErr error
+					proof.segments, removeErr = removeCoveredCommandWALSegmentsWithRegistry(proof.segments, registry)
+					for i := range proof.segments {
+						if proof.segments[i].Removed {
+							return true, removeErr
+						}
+					}
+					return false, removeErr
+				})
+			}
 		}
 		db.durablePublishMu.Unlock()
 	}
@@ -2893,9 +3063,19 @@ func (db *DB) appendRawKVPointCommandWALV2Direct(op commitlog.RawKVOp, key, valu
 		}
 		return nil
 	}
-	lsn, flushAttempted, err := db.commandJournal.AppendRawKVPointCommandV2ObservedAndFlush(
-		class, baseAppliedLSN, op, key, value, revision, !capturedDurable, sync, beforeAppend, afterAppend,
-	)
+	var lsn uint64
+	var flushAttempted bool
+	var err error
+	if db.commandJournalPool != nil {
+		lsn, flushAttempted, err = db.commandJournalPool.AppendRawKVPointCommandV2ObservedAndFlush(
+			db.commandJournalPool.NextLaneIndex(),
+			class, baseAppliedLSN, op, key, value, revision, !capturedDurable, sync, db.acceptedPrefix.Load() != nil, beforeAppend, afterAppend,
+		)
+	} else {
+		lsn, flushAttempted, err = db.commandJournal.AppendRawKVPointCommandV2ObservedAndFlush(
+			class, baseAppliedLSN, op, key, value, revision, !capturedDurable, sync, beforeAppend, afterAppend,
+		)
+	}
 	if lsn != 0 || err == nil {
 		db.observeCommandWALAppend(commandWALAppendStatsPoint, 0)
 	}
@@ -2906,7 +3086,7 @@ func (db *DB) appendRawKVPointCommandWALV2Direct(op commitlog.RawKVOp, key, valu
 			}
 			return lsn, err
 		}
-		if capturedDurable {
+		if capturedDurable && db.commandJournalPool == nil {
 			commandWALStoreMax(&db.commandWALDurableMarkerLSN, lsn)
 		}
 		db.observeCommandWALAccepted(lsn)
@@ -3337,7 +3517,7 @@ func (db *DB) appendCommandWALIntentWithTiming(intent *commandWALBatchIntent, sy
 	}
 	var beforeAppend func() error
 	if sync || intent.capturedDurable {
-		deferRotNS := (intent.deferRotationNamespaceSync || (intent.capturedDurable && !sync && db.commandJournal.CanShareFixedWriter())) && !durabilitycut.Enabled()
+		deferRotNS := db.commandJournalPool == nil && (intent.deferRotationNamespaceSync || (intent.capturedDurable && !sync && db.commandJournal.CanShareFixedWriter())) && !durabilitycut.Enabled()
 		beforeAppend = func() error {
 			return db.syncCommandWALDependenciesWithOptions(^uint64(0), dependencies, commitlog.SealedRotationDebt{}, deferRotNS)
 		}
@@ -3367,24 +3547,49 @@ func (db *DB) appendCommandWALIntentWithTiming(intent *commandWALBatchIntent, sy
 	if sync || intent.capturedDurable {
 		class = commitlog.CommandDurabilityDurable
 	}
-	deferCapturedFixed := !sync && (intent.capturedDurable || intent.deferredDurableParticipant)
+	deferCapturedFixed := db.commandJournalPool == nil && !sync && (intent.capturedDurable || intent.deferredDurableParticipant)
 	appendStart := time.Now()
-	lsn, fixedFlushDeferred, err := db.commandJournal.AppendCommandObservedWithOptions(commitlog.CommandEnvelope{
-		Version:         commitlog.CommandFrameVersionV2,
-		DurabilityClass: class,
-		Kind:            intent.kind,
-		Scope:           intent.scope,
-		BaseAppliedLSN:  baseAppliedLSN,
-		PayloadFormat:   intent.payloadFormat,
-		Payload:         intent.payload,
-	}, commitlog.CommandAppendOptions{
-		ImmutableHooks:         true,
-		TrustedPayload:         intent.trustedPayload,
-		DeferFixedFlush:        deferCapturedFixed,
-		DeferRotationNamespace: deferCapturedFixed && !durabilitycut.Enabled() && db.commandJournal.CanShareFixedWriter(),
-		PayloadCRC:             intent.payloadCRC,
-		HasPayloadCRC:          intent.hasPayloadCRC,
-	}, beforeAppend, afterAppend)
+	var lsn uint64
+	var fixedFlushDeferred bool
+	poolHandledFlush := false
+	if db.commandJournalPool != nil {
+		lsn, fixedFlushDeferred, err = db.commandJournalPool.AppendCommandOnLane(
+			db.commandJournalPool.NextLaneIndex(),
+			commitlog.CommandEnvelope{
+				Version:         commitlog.CommandFrameVersionV2,
+				DurabilityClass: class,
+				Kind:            intent.kind,
+				Scope:           intent.scope,
+				BaseAppliedLSN:  baseAppliedLSN,
+				PayloadFormat:   intent.payloadFormat,
+				Payload:         intent.payload,
+			}, commitlog.CommandAppendOptions{
+				ImmutableHooks:           true,
+				TrustedPayload:           intent.trustedPayload,
+				RequireNoImplicitBarrier: intent.privateCOWOwner != nil || db.acceptedPrefix.Load() != nil,
+				DeferFixedFlush:          intent.capturedDurable,
+				PayloadCRC:               intent.payloadCRC,
+				HasPayloadCRC:            intent.hasPayloadCRC,
+			}, sync, beforeAppend, afterAppend)
+		poolHandledFlush = true
+	} else {
+		lsn, fixedFlushDeferred, err = db.commandJournal.AppendCommandObservedWithOptions(commitlog.CommandEnvelope{
+			Version:         commitlog.CommandFrameVersionV2,
+			DurabilityClass: class,
+			Kind:            intent.kind,
+			Scope:           intent.scope,
+			BaseAppliedLSN:  baseAppliedLSN,
+			PayloadFormat:   intent.payloadFormat,
+			Payload:         intent.payload,
+		}, commitlog.CommandAppendOptions{
+			ImmutableHooks:         true,
+			TrustedPayload:         intent.trustedPayload,
+			DeferFixedFlush:        deferCapturedFixed,
+			DeferRotationNamespace: deferCapturedFixed && !durabilitycut.Enabled() && db.commandJournal.CanShareFixedWriter(),
+			PayloadCRC:             intent.payloadCRC,
+			HasPayloadCRC:          intent.hasPayloadCRC,
+		}, beforeAppend, afterAppend)
+	}
 	appendElapsed := time.Since(appendStart)
 	postAppendStart := time.Time{}
 	if requestTiming != nil {
@@ -3412,7 +3617,7 @@ func (db *DB) appendCommandWALIntentWithTiming(intent *commandWALBatchIntent, sy
 		}
 		return lsn, err
 	}
-	if intent.capturedDurable {
+	if intent.capturedDurable && (db.commandJournalPool == nil || intent.kind == commitlog.CommandKindDurablePrefixBarrier) {
 		commandWALStoreMax(&db.commandWALDurableMarkerLSN, lsn)
 	}
 	actualSync := sync
@@ -3420,7 +3625,7 @@ func (db *DB) appendCommandWALIntentWithTiming(intent *commandWALBatchIntent, sy
 		requestTiming.PostAppendPendingLSNBookkeeping += time.Since(postAppendStart)
 	}
 	flushStart := time.Time{}
-	skipPostAppendFlush := intent.capturedDurable || fixedFlushDeferred
+	skipPostAppendFlush := intent.capturedDurable || fixedFlushDeferred || poolHandledFlush
 	if requestTiming != nil {
 		requestTiming.FlushObserved = !skipPostAppendFlush
 		requestTiming.Sync = actualSync
@@ -3430,6 +3635,8 @@ func (db *DB) appendCommandWALIntentWithTiming(intent *commandWALBatchIntent, sy
 	var flushErr error
 	if !skipPostAppendFlush {
 		flushErr = db.flushCommandWALForPath(sync, true, appendPath)
+	} else if poolHandledFlush && !intent.capturedDurable && db.testFailCommandWALFlush.Load() {
+		flushErr = errTestCommandWALFlushFailpoint
 	}
 	if requestTiming != nil {
 		requestTiming.Flush = time.Since(flushStart)

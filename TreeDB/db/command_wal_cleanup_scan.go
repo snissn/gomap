@@ -156,7 +156,7 @@ func (db *DB) StartCommandWALClosedSegmentPreScan() *CommandWALClosedSegmentPreS
 		return nil
 	}
 	db.teardownMu.RLock()
-	if db.closing.Load() || db.commandJournal == nil || db.commandWALPoisonedError() != nil {
+	if db.closing.Load() || db.commandJournal == nil || db.commandJournalPool != nil || db.commandWALPoisonedError() != nil {
 		db.teardownMu.RUnlock()
 		return nil
 	}
@@ -326,12 +326,18 @@ func (db *DB) scanCommandWALCleanupProofWithPreScan(proof durableWALCleanupProof
 		}
 	}
 	scan := newCommandWALCleanupScan(proof.cleanupThrough, proof.durableWALLSN, db.walMaxSegmentBytes, beforeSegment, &proof.journal)
-	if !scanSealedPrefix {
-		// Checkpoint, Close, and explicit cleanup use the original locked scan.
+	if !scanSealedPrefix || proof.journalPool != nil {
+		// Checkpoint, Close, explicit cleanup, and multi-lane pools use the
+		// direct locked scan under full lane exclusion.
 		// Reuse one read-ahead buffer across closed stream segments (fixed
 		// containers bypass buffering inside CleanupReadBuffer.Open).
 		if !proof.journal.FixedContainer {
 			scan.closedStreamBuffer = new(commitlog.CleanupReadBuffer)
+		}
+		if proof.journalPool != nil {
+			return scan.finish(proof.journalPool.WithCleanupScanSnapshots(proof.journalSnapshots, func(_ []commitlog.CommandJournalCleanupSnapshot) error {
+				return scan.scanLockedDirectory(db.dir)
+			}))
 		}
 		return scan.finish(proof.journalOwner.WithCleanupScan(proof.journal, func() error {
 			return scan.scanLockedDirectory(db.dir)
@@ -513,7 +519,7 @@ func (db *DB) hasZeroFrontierReclaimableCommandWALCandidate(proof durableWALClea
 	)
 	var hasCandidate bool
 	var probe [fixedWALWitnessSize]byte
-	err := proof.journalOwner.WithCleanupScan(proof.journal, func() error {
+	scanFn := func() error {
 		segments, err := listSegments(resolveStorageLayout(db.dir).walDir, true)
 		if err != nil {
 			return err
@@ -561,7 +567,15 @@ func (db *DB) hasZeroFrontierReclaimableCommandWALCandidate(proof durableWALClea
 			}
 		}
 		return nil
-	})
+	}
+	var err error
+	if proof.journalPool != nil {
+		err = proof.journalPool.WithCleanupScanSnapshots(proof.journalSnapshots, func(_ []commitlog.CommandJournalCleanupSnapshot) error {
+			return scanFn()
+		})
+	} else {
+		err = proof.journalOwner.WithCleanupScan(proof.journal, scanFn)
+	}
 	return hasCandidate, err
 }
 
@@ -572,7 +586,7 @@ func (db *DB) hasZeroFrontierReclaimableCommandWALCandidate(proof durableWALClea
 // no-op checkpoints when nothing is reclaimable.
 func (db *DB) hasClosedNonActiveCommandWALSegment(proof durableWALCleanupProofV1) (bool, error) {
 	var hasClosed bool
-	err := proof.journalOwner.WithCleanupScan(proof.journal, func() error {
+	checkClosed := func() error {
 		segments, err := listSegments(resolveStorageLayout(db.dir).walDir, true)
 		if err != nil {
 			return err
@@ -588,7 +602,15 @@ func (db *DB) hasClosedNonActiveCommandWALSegment(proof durableWALCleanupProofV1
 			}
 		}
 		return nil
-	})
+	}
+	var err error
+	if proof.journalPool != nil {
+		err = proof.journalPool.WithCleanupScanSnapshots(proof.journalSnapshots, func(_ []commitlog.CommandJournalCleanupSnapshot) error {
+			return checkClosed()
+		})
+	} else {
+		err = proof.journalOwner.WithCleanupScan(proof.journal, checkClosed)
+	}
 	return hasClosed, err
 }
 

@@ -1086,7 +1086,14 @@ func removeCoveredCommandWALSegments(decisions []commandWALSegmentCleanupDecisio
 	return removeCoveredCommandWALSegmentsWithRegistry(decisions, nil)
 }
 
-func removeCoveredCommandWALSegmentsWithRegistry(decisions []commandWALSegmentCleanupDecision, registry *rootpublication.IdentityPinRegistry) (_ []commandWALSegmentCleanupDecision, retErr error) {
+func removeCoveredCommandWALSegmentsWithRegistry(decisions []commandWALSegmentCleanupDecision, registry *rootpublication.IdentityPinRegistry) ([]commandWALSegmentCleanupDecision, error) {
+	if registry == nil {
+		return removeCoveredCommandWALSegmentsWithRegistries(decisions, nil)
+	}
+	return removeCoveredCommandWALSegmentsWithRegistries(decisions, []*rootpublication.IdentityPinRegistry{registry})
+}
+
+func removeCoveredCommandWALSegmentsWithRegistries(decisions []commandWALSegmentCleanupDecision, registries []*rootpublication.IdentityPinRegistry) (_ []commandWALSegmentCleanupDecision, retErr error) {
 	defer func() {
 		if closeErr := closeCommandWALCleanupDecisions(decisions); closeErr != nil {
 			retErr = errors.Join(retErr, closeErr)
@@ -1094,14 +1101,19 @@ func removeCoveredCommandWALSegmentsWithRegistry(decisions []commandWALSegmentCl
 	}()
 	type cleanupLease struct {
 		decision int
-		lease    *rootpublication.IdentityDeleteLease
+		leases   []*rootpublication.IdentityDeleteLease
 	}
 	leases := make([]cleanupLease, 0, len(decisions))
+	abortEntry := func(entry cleanupLease) {
+		for _, l := range entry.leases {
+			if l != nil {
+				l.Abort()
+			}
+		}
+	}
 	abortLeases := func() {
 		for i := range leases {
-			if leases[i].lease != nil {
-				leases[i].lease.Abort()
-			}
+			abortEntry(leases[i])
 		}
 	}
 	for i := range decisions {
@@ -1133,17 +1145,24 @@ func removeCoveredCommandWALSegmentsWithRegistry(decisions []commandWALSegmentCl
 			abortLeases()
 			return decisions, err
 		}
-		var lease *rootpublication.IdentityDeleteLease
-		if registry != nil {
-			lease, err = registry.BeginDeleteAt(decision.identity, filepath.Clean(decision.Path))
+		var entryLeases []*rootpublication.IdentityDeleteLease
+		for _, registry := range registries {
+			if registry == nil {
+				continue
+			}
+			lease, err := registry.BeginDeleteAt(decision.identity, filepath.Clean(decision.Path))
 			if err != nil {
+				for _, acquired := range entryLeases {
+					acquired.Abort()
+				}
 				decision.Pinned = errors.Is(err, rootpublication.ErrResourcePinned)
 				decision.Error = err.Error()
 				abortLeases()
 				return decisions, err
 			}
+			entryLeases = append(entryLeases, lease)
 		}
-		leases = append(leases, cleanupLease{decision: i, lease: lease})
+		leases = append(leases, cleanupLease{decision: i, leases: entryLeases})
 	}
 	// The scan handles keep the discovered physical objects alive while every
 	// deletion lease is acquired. Close those handles before the final pathname
@@ -1173,9 +1192,7 @@ func removeCoveredCommandWALSegmentsWithRegistry(decisions []commandWALSegmentCl
 		if err := durabilitycut.EmitPath(durabilitycut.BeforeWALOrAssetUnlink, durabilitycut.ResourceCommandWAL, "", decision.Path); err != nil {
 			decision.Error = err.Error()
 			for i := leaseIndex; i < len(leases); i++ {
-				if leases[i].lease != nil {
-					leases[i].lease.Abort()
-				}
+				abortEntry(leases[i])
 			}
 			return decisions, err
 		}
@@ -1183,9 +1200,7 @@ func removeCoveredCommandWALSegmentsWithRegistry(decisions []commandWALSegmentCl
 		if openErr != nil {
 			decision.Error = openErr.Error()
 			for i := leaseIndex; i < len(leases); i++ {
-				if leases[i].lease != nil {
-					leases[i].lease.Abort()
-				}
+				abortEntry(leases[i])
 			}
 			return decisions, errors.Join(ErrRecoveryRequired, fmt.Errorf("revalidate command WAL cleanup target %s: %w", filepath.Base(decision.Path), openErr))
 		}
@@ -1198,9 +1213,7 @@ func removeCoveredCommandWALSegmentsWithRegistry(decisions []commandWALSegmentCl
 			}
 			decision.Error = revalidateErr.Error()
 			for i := leaseIndex; i < len(leases); i++ {
-				if leases[i].lease != nil {
-					leases[i].lease.Abort()
-				}
+				abortEntry(leases[i])
 			}
 			return decisions, errors.Join(ErrRecoveryRequired, revalidateErr)
 		}
@@ -1208,16 +1221,16 @@ func removeCoveredCommandWALSegmentsWithRegistry(decisions []commandWALSegmentCl
 		if removeErr != nil && !os.IsNotExist(removeErr) {
 			decision.Error = removeErr.Error()
 			for i := leaseIndex; i < len(leases); i++ {
-				if leases[i].lease != nil {
-					leases[i].lease.Abort()
-				}
+				abortEntry(leases[i])
 			}
 			return decisions, removeErr
 		}
-		if entry.lease != nil {
-			entry.lease.CommitDeleted()
-			entry.lease = nil
+		for _, l := range entry.leases {
+			if l != nil {
+				l.CommitDeleted()
+			}
 		}
+		entry.leases = nil
 		after := durabilitycut.Event{
 			Point:    durabilitycut.AfterWALOrAssetUnlink,
 			Resource: durabilitycut.ResourceCommandWAL,
@@ -1233,9 +1246,7 @@ func removeCoveredCommandWALSegmentsWithRegistry(decisions []commandWALSegmentCl
 		if err := durabilitycut.Emit(after); err != nil {
 			decision.Error = err.Error()
 			for i := leaseIndex + 1; i < len(leases); i++ {
-				if leases[i].lease != nil {
-					leases[i].lease.Abort()
-				}
+				abortEntry(leases[i])
 			}
 			if removeErr == nil {
 				return decisions, errors.Join(err, ErrRecoveryRequired)
