@@ -421,38 +421,84 @@ func (ce *CompiledExpr) evalMongoElemMatch(tuple []Value, meta RowMeta, arena *B
 		return BoolValue(false), nil
 	}
 	if len(ce.mongoRawSegs) > 0 && meta.DocFormat == collections.DocumentFormatBSON && len(meta.Document) > 0 {
-		rv, found := lookupRawBSONValueBySegs(bsoncore.Document(meta.Document), ce.mongoRawSegs)
-		if !found || rv.Type != bsoncore.TypeArray {
-			return BoolValue(false), nil
+		var oneArr [1]bsoncore.Array
+		var arrays []bsoncore.Array
+		if len(ce.mongoRawSegs) == 1 {
+			rv, err := bsoncore.Document(meta.Document).LookupErr(ce.mongoRawSegs[0])
+			if err == nil && rv.Type == bsoncore.TypeArray {
+				if arr, ok := rv.ArrayOK(); ok {
+					oneArr[0] = arr
+					arrays = oneArr[:]
+				}
+			}
+		} else {
+			collectRawBSONArrayLeavesBySegs(bsoncore.Document(meta.Document), ce.mongoRawSegs, &arrays)
 		}
-		arr, ok := rv.ArrayOK()
-		if !ok {
-			return BoolValue(false), nil
-		}
-		vals, err := arr.Values()
-		if err != nil || len(vals) == 0 {
+		if len(arrays) == 0 {
 			return BoolValue(false), nil
 		}
 		elemPred := ce.args[1]
 		var elemTuple [1]Value
 		var elemMeta RowMeta
-		if ce.mongoElemDocOnly {
-			for _, elem := range vals {
-				if elem.Type != bsoncore.TypeEmbeddedDocument {
-					continue
-				}
-				elemMeta = RowMeta{
-					Document:  elem.Data,
-					DocFormat: collections.DocumentFormatBSON,
-				}
-				if ce.mongoElemKeys == nil || len(ce.mongoElemKeys) > 0 {
-					objVal, err := bsonCoreDocToQueryObjectFiltered(bsoncore.Document(elem.Data), ce.mongoElemKeys, arena)
+		var elemDocBuf []byte
+		for _, arr := range arrays {
+			vals, err := arr.Values()
+			if err != nil || len(vals) == 0 {
+				continue
+			}
+			if ce.mongoElemDocOnly {
+				for _, elem := range vals {
+					if elem.Type != bsoncore.TypeEmbeddedDocument {
+						continue
+					}
+					elemMeta = RowMeta{
+						Document:  elem.Data,
+						DocFormat: collections.DocumentFormatBSON,
+					}
+					if ce.mongoElemKeyTree == nil || ce.mongoElemKeyTree.all || len(ce.mongoElemKeyTree.children) > 0 {
+						objVal, err := bsonCoreDocToQueryObjectProjected(bsoncore.Document(elem.Data), ce.mongoElemKeyTree, arena)
+						if err != nil {
+							return Value{}, err
+						}
+						elemTuple[0] = objVal
+					} else {
+						elemTuple[0] = Value{}
+					}
+					matched, err := elemPred.EvalBool(elemTuple[:], elemMeta, arena, NullSemanticsMongo)
 					if err != nil {
 						return Value{}, err
 					}
-					elemTuple[0] = objVal
-				} else {
-					elemTuple[0] = Value{}
+					if matched {
+						return BoolValue(true), nil
+					}
+				}
+				continue
+			}
+			for _, elem := range vals {
+				idx, elemDoc := bsoncore.AppendDocumentStart(elemDocBuf[:0])
+				elemDoc = bsoncore.AppendValueElement(elemDoc, "$elem", elem)
+				elemDoc, _ = bsoncore.AppendDocumentEnd(elemDoc, idx)
+				elemDocBuf = elemDoc
+				elemMeta = RowMeta{
+					Document:  elemDoc,
+					DocFormat: collections.DocumentFormatBSON,
+				}
+				if ce.mongoElemNeedsTuple {
+					qv, err := bsonCoreValueToQueryValueOpts(elem, arena, true)
+					if err != nil {
+						matched, handled, evalErr := evalScalarElemPredOnUnsupportedBSON(elemPred, elem, elemMeta, arena)
+						if evalErr != nil {
+							return Value{}, evalErr
+						}
+						if !handled {
+							return Value{}, err
+						}
+						if matched {
+							return BoolValue(true), nil
+						}
+						continue
+					}
+					elemTuple[0] = qv
 				}
 				matched, err := elemPred.EvalBool(elemTuple[:], elemMeta, arena, NullSemanticsMongo)
 				if err != nil {
@@ -461,32 +507,6 @@ func (ce *CompiledExpr) evalMongoElemMatch(tuple []Value, meta RowMeta, arena *B
 				if matched {
 					return BoolValue(true), nil
 				}
-			}
-			return BoolValue(false), nil
-		}
-		var elemDocBuf []byte
-		for _, elem := range vals {
-			idx, elemDoc := bsoncore.AppendDocumentStart(elemDocBuf[:0])
-			elemDoc = bsoncore.AppendValueElement(elemDoc, "$elem", elem)
-			elemDoc, _ = bsoncore.AppendDocumentEnd(elemDoc, idx)
-			elemDocBuf = elemDoc
-			elemMeta = RowMeta{
-				Document:  elemDoc,
-				DocFormat: collections.DocumentFormatBSON,
-			}
-			if ce.mongoElemNeedsTuple {
-				qv, err := bsonCoreValueToQueryValueOpts(elem, arena, true)
-				if err != nil {
-					return Value{}, err
-				}
-				elemTuple[0] = qv
-			}
-			matched, err := elemPred.EvalBool(elemTuple[:], elemMeta, arena, NullSemanticsMongo)
-			if err != nil {
-				return Value{}, err
-			}
-			if matched {
-				return BoolValue(true), nil
 			}
 		}
 		return BoolValue(false), nil
@@ -723,7 +743,7 @@ func compiledExprUsesSlot0(ce *CompiledExpr) bool {
 }
 
 func mongoDottedArrayIndex(part string) (int, bool) {
-	if part == "" {
+	if part == "" || (len(part) > 1 && part[0] == '0') {
 		return 0, false
 	}
 	for i := 0; i < len(part); i++ {
@@ -785,30 +805,61 @@ func isElemRawTarget(arg *Expr) bool {
 	return false
 }
 
-func collectElemMatchReferencedKeys(e *Expr) (map[string]struct{}, bool) {
-	keys := make(map[string]struct{})
-	allKeys := false
+type elemMatchKeyNode struct {
+	all      bool
+	children map[string]*elemMatchKeyNode
+}
+
+func (n *elemMatchKeyNode) addPath(path string) {
+	if n.all {
+		return
+	}
+	if path == "" {
+		n.all = true
+		n.children = nil
+		return
+	}
+	parts := strings.Split(path, ".")
+	cur := n
+	for _, part := range parts {
+		if cur.all {
+			return
+		}
+		if part == "" {
+			cur.all = true
+			cur.children = nil
+			return
+		}
+		if cur.children == nil {
+			cur.children = make(map[string]*elemMatchKeyNode, 4)
+		}
+		child, ok := cur.children[part]
+		if !ok {
+			child = &elemMatchKeyNode{}
+			cur.children[part] = child
+		}
+		cur = child
+	}
+	cur.all = true
+	cur.children = nil
+}
+
+func collectElemMatchReferencedPaths(e *Expr) (*elemMatchKeyNode, bool) {
+	root := &elemMatchKeyNode{}
 	var walk func(n *Expr)
 	walk = func(n *Expr) {
-		if n == nil || allKeys {
+		if n == nil || root.all {
 			return
 		}
 		switch n.Kind {
 		case ExprFieldRef:
 			if n.Path == "$elem" {
-				allKeys = true
+				root.all = true
 				return
 			}
 			if strings.HasPrefix(n.Path, "$elem.") {
 				rest := strings.TrimPrefix(n.Path, "$elem.")
-				if dot := strings.IndexByte(rest, '.'); dot >= 0 {
-					rest = rest[:dot]
-				}
-				if rest != "" {
-					keys[rest] = struct{}{}
-				} else {
-					allKeys = true
-				}
+				root.addPath(rest)
 			}
 		case ExprBinary:
 			walk(n.Left)
@@ -821,15 +872,12 @@ func collectElemMatchReferencedKeys(e *Expr) (map[string]struct{}, bool) {
 					if n.Args[1] != nil && n.Args[1].Kind == ExprLiteral && n.Args[1].Lit.Kind == KindString {
 						p := strings.TrimPrefix(n.Args[1].Lit.AsString(), "$.")
 						p = strings.TrimPrefix(p, "$")
-						if dot := strings.IndexByte(p, '.'); dot >= 0 {
-							p = p[:dot]
-						}
 						if p != "" {
-							keys[p] = struct{}{}
+							root.addPath(p)
 							return
 						}
 					}
-					allKeys = true
+					root.all = true
 					return
 				}
 			}
@@ -855,10 +903,10 @@ func collectElemMatchReferencedKeys(e *Expr) (map[string]struct{}, bool) {
 		}
 	}
 	walk(e)
-	if allKeys {
+	if root.all {
 		return nil, true
 	}
-	return keys, false
+	return root, false
 }
 
 func (ce *CompiledExpr) stripShadowedMongoRawBindings(activeVirtual map[string]struct{}, allShadowed bool) {
@@ -1000,38 +1048,60 @@ func rawBSONValueDescentMatchesMod(rv bsoncore.Value, segs []string, divisor, re
 	}
 }
 
-func lookupRawBSONValueBySegs(doc bsoncore.Document, segs []string) (bsoncore.Value, bool) {
+func collectRawBSONArrayLeavesBySegs(doc bsoncore.Document, segs []string, out *[]bsoncore.Array) {
 	if len(segs) == 0 {
-		return bsoncore.Value{}, false
+		return
 	}
 	rv, err := doc.LookupErr(segs[0])
 	if err != nil {
-		return bsoncore.Value{}, false
+		return
 	}
-	for _, seg := range segs[1:] {
-		switch rv.Type {
-		case bsoncore.TypeEmbeddedDocument:
-			rv, err = bsoncore.Document(rv.Data).LookupErr(seg)
-			if err != nil {
-				return bsoncore.Value{}, false
+	if len(segs) == 1 {
+		if rv.Type == bsoncore.TypeArray {
+			if arr, ok := rv.ArrayOK(); ok {
+				*out = append(*out, arr)
 			}
-		case bsoncore.TypeArray:
-			idx, ok := mongoDottedArrayIndex(seg)
-			if !ok {
-				return bsoncore.Value{}, false
-			}
-			rv, err = bsoncore.Array(rv.Data).IndexErr(uint(idx))
-			if err != nil {
-				return bsoncore.Value{}, false
-			}
-		default:
-			return bsoncore.Value{}, false
 		}
+		return
 	}
-	return rv, true
+	collectRawBSONValueArrayLeaves(rv, segs[1:], out)
 }
 
-func bsonCoreDocToQueryObjectFiltered(doc bsoncore.Document, allowedKeys map[string]struct{}, arena *ByteArena) (Value, error) {
+func collectRawBSONValueArrayLeaves(rv bsoncore.Value, segs []string, out *[]bsoncore.Array) {
+	switch rv.Type {
+	case bsoncore.TypeEmbeddedDocument:
+		collectRawBSONArrayLeavesBySegs(bsoncore.Document(rv.Data), segs, out)
+	case bsoncore.TypeArray:
+		arr := bsoncore.Array(rv.Data)
+		if idx, ok := mongoDottedArrayIndex(segs[0]); ok {
+			elem, err := arr.IndexErr(uint(idx))
+			if err != nil {
+				return
+			}
+			if len(segs) == 1 {
+				if elem.Type == bsoncore.TypeArray {
+					if leafArr, ok := elem.ArrayOK(); ok {
+						*out = append(*out, leafArr)
+					}
+				}
+				return
+			}
+			collectRawBSONValueArrayLeaves(elem, segs[1:], out)
+			return
+		}
+		vals, err := arr.Values()
+		if err != nil {
+			return
+		}
+		for _, elem := range vals {
+			if elem.Type == bsoncore.TypeEmbeddedDocument {
+				collectRawBSONArrayLeavesBySegs(bsoncore.Document(elem.Data), segs, out)
+			}
+		}
+	}
+}
+
+func bsonCoreDocToQueryObjectProjected(doc bsoncore.Document, tree *elemMatchKeyNode, arena *ByteArena) (Value, error) {
 	elems, err := doc.Elements()
 	if err != nil {
 		return NullValue(), err
@@ -1039,18 +1109,195 @@ func bsonCoreDocToQueryObjectFiltered(doc bsoncore.Document, allowedKeys map[str
 	kv := make([]Value, 0, len(elems)*2)
 	for _, el := range elems {
 		k := el.Key()
-		if allowedKeys != nil {
-			if _, ok := allowedKeys[k]; !ok {
+		var child *elemMatchKeyNode
+		if tree != nil && !tree.all {
+			var ok bool
+			child, ok = tree.children[k]
+			if !ok {
 				continue
 			}
 		}
-		qv, err := bsonCoreValueToQueryValueOpts(el.Value(), arena, true)
+		var qv Value
+		if child == nil || child.all {
+			qv, err = bsonCoreValueToQueryValueOpts(el.Value(), arena, true)
+		} else {
+			qv, err = bsonCoreValueToQueryValueProjected(el.Value(), child, arena)
+		}
 		if err != nil {
 			return Value{}, err
 		}
 		kv = append(kv, StringValue(k), qv)
 	}
 	return ObjectValue(kv), nil
+}
+
+func bsonCoreValueToQueryValueProjected(rv bsoncore.Value, tree *elemMatchKeyNode, arena *ByteArena) (Value, error) {
+	if tree == nil || tree.all {
+		return bsonCoreValueToQueryValueOpts(rv, arena, true)
+	}
+	switch rv.Type {
+	case bsoncore.TypeEmbeddedDocument:
+		return bsonCoreDocToQueryObjectProjected(bsoncore.Document(rv.Data), tree, arena)
+	case bsoncore.TypeArray:
+		arr, ok := rv.ArrayOK()
+		if !ok {
+			return ArrayValue(nil), nil
+		}
+		vals, err := arr.Values()
+		if err != nil {
+			return Value{}, err
+		}
+		out := make([]Value, len(vals))
+		for i, elem := range vals {
+			idxKey := strconv.Itoa(i)
+			if idxChild, ok := tree.children[idxKey]; ok {
+				qv, err := bsonCoreValueToQueryValueProjected(elem, idxChild, arena)
+				if err != nil {
+					return Value{}, err
+				}
+				out[i] = qv
+				continue
+			}
+			if elem.Type == bsoncore.TypeEmbeddedDocument {
+				qv, err := bsonCoreDocToQueryObjectProjected(bsoncore.Document(elem.Data), tree, arena)
+				if err != nil {
+					return Value{}, err
+				}
+				out[i] = qv
+				continue
+			}
+			// Non-document array element when only deeper field paths or other positional
+			// indices are referenced: keep a non-object placeholder without failing on
+			// unreferenced unsupported BSON types.
+			out[i] = MissingValue()
+		}
+		return ArrayValue(out), nil
+	default:
+		// Scalar value cannot satisfy nested field paths; avoid failing on unreferenced
+		// unsupported BSON scalars (e.g. regex) when descending deeper paths.
+		qv, err := bsonCoreValueToQueryValueOpts(rv, arena, true)
+		if err != nil {
+			return NullValue(), nil
+		}
+		return qv, nil
+	}
+}
+
+func unsupportedBSONTypeSharesBracket(bt bsoncore.Type, lit Value) bool {
+	if bt == bsoncore.TypeDecimal128 {
+		return lit.Kind == KindInt64 || lit.Kind == KindFloat64
+	}
+	return false
+}
+
+// evalScalarElemPredOnUnsupportedBSON evaluates a scalar $elemMatch predicate
+// against a raw BSON element whose BSON type cannot be decoded to query.Value
+// (e.g. regex, timestamp, decimal128). Returns (matched, handled, err).
+// When handled is false, the caller fails closed with the original decode error.
+func evalScalarElemPredOnUnsupportedBSON(ce *CompiledExpr, elem bsoncore.Value, elemMeta RowMeta, arena *ByteArena) (bool, bool, error) {
+	if ce == nil {
+		return false, false, nil
+	}
+	switch ce.kind {
+	case ExprLiteral:
+		m, err := ce.EvalBool(nil, elemMeta, arena, NullSemanticsMongo)
+		return m, true, err
+	case ExprUnary:
+		if ce.unOp == OpNot {
+			m, ok, err := evalScalarElemPredOnUnsupportedBSON(ce.child, elem, elemMeta, arena)
+			if err != nil || !ok {
+				return false, false, err
+			}
+			return !m, true, nil
+		}
+		return false, false, nil
+	case ExprBinary:
+		switch ce.binOp {
+		case OpAnd:
+			lm, lok, lerr := evalScalarElemPredOnUnsupportedBSON(ce.left, elem, elemMeta, arena)
+			if lerr != nil {
+				return false, false, lerr
+			}
+			if lok && !lm {
+				return false, true, nil
+			}
+			rm, rok, rerr := evalScalarElemPredOnUnsupportedBSON(ce.right, elem, elemMeta, arena)
+			if rerr != nil {
+				return false, false, rerr
+			}
+			if rok && !rm {
+				return false, true, nil
+			}
+			if lok && rok {
+				return lm && rm, true, nil
+			}
+			return false, false, nil
+		case OpOr:
+			lm, lok, lerr := evalScalarElemPredOnUnsupportedBSON(ce.left, elem, elemMeta, arena)
+			if lerr != nil {
+				return false, false, lerr
+			}
+			if lok && lm {
+				return true, true, nil
+			}
+			rm, rok, rerr := evalScalarElemPredOnUnsupportedBSON(ce.right, elem, elemMeta, arena)
+			if rerr != nil {
+				return false, false, rerr
+			}
+			if rok && rm {
+				return true, true, nil
+			}
+			if lok && rok {
+				return lm || rm, true, nil
+			}
+			return false, false, nil
+		case OpEq, OpNeq, OpLt, OpLte, OpGt, OpGte:
+			var lit Value
+			if ce.left != nil && ce.left.kind == ExprFieldRef && ce.left.slotIdx == 0 && ce.right != nil && ce.right.kind == ExprLiteral {
+				lit = ce.right.lit
+			} else if ce.right != nil && ce.right.kind == ExprFieldRef && ce.right.slotIdx == 0 && ce.left != nil && ce.left.kind == ExprLiteral {
+				lit = ce.left.lit
+			} else {
+				return false, false, nil
+			}
+			if unsupportedBSONTypeSharesBracket(elem.Type, lit) {
+				return false, false, nil
+			}
+			switch ce.binOp {
+			case OpEq:
+				return false, true, nil
+			case OpNeq:
+				return true, true, nil
+			default:
+				if ce.mongoTypeBracket {
+					return false, true, nil
+				}
+				return false, false, nil
+			}
+		}
+	case ExprInList:
+		if ce.child != nil && ce.child.kind == ExprFieldRef && ce.child.slotIdx == 0 {
+			for _, item := range ce.inList {
+				if unsupportedBSONTypeSharesBracket(elem.Type, item) {
+					return false, false, nil
+				}
+			}
+			return ce.negated, true, nil
+		}
+	case ExprRegex:
+		if ce.child != nil && ce.child.kind == ExprFieldRef && ce.child.slotIdx == 0 {
+			return ce.negated, true, nil
+		}
+	case ExprFunc:
+		switch ce.fn {
+		case fnMongoType, fnMongoMod, fnMongoAll, fnMongoElemMatch:
+			if len(ce.mongoRawSegs) > 0 {
+				m, err := ce.EvalBool(nil, elemMeta, arena, NullSemanticsMongo)
+				return m, true, err
+			}
+		}
+	}
+	return false, false, nil
 }
 
 func rawBSONSegmentsMatchAll(doc bsoncore.Document, segs []string, reqList []Value) bool {

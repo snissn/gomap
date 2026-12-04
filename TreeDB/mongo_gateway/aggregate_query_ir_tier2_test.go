@@ -8,6 +8,7 @@ import (
 	"github.com/snissn/gomap/TreeDB/collections"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
 )
 
 func TestAggregateQueryIR_Tier2MatchOperators(t *testing.T) {
@@ -242,8 +243,8 @@ func TestAggregateQueryIR_Tier2LateMaterializedTopN(t *testing.T) {
 			default:
 				t.Fatalf("fullDocsMaterialized has type %T, want a numeric value", rawMat)
 			}
-			if got := toInt64Test(rawMat); got > 5 {
-				t.Fatalf("fullDocsMaterialized = %d, want <= 5 (limit)", got)
+			if got := toInt64Test(rawMat); got != int64(len(tc.want)) {
+				t.Fatalf("fullDocsMaterialized = %d, want %d", got, len(tc.want))
 			}
 
 			cur, err := coll.Aggregate(ctx, pipeline)
@@ -749,4 +750,122 @@ func TestAggregateTier2ReviewRound5_IDType_StructuralType_NumericArrayStop(t *te
 	if got := runTopN("a1_mod_5_0_oob", bson.D{{Key: "a.1", Value: bson.D{{Key: "$mod", Value: bson.A{int32(5), int32(0)}}}}}); len(got) != 0 {
 		t.Fatalf("a.1 $mod [5,0] got %v, want []", got)
 	}
+}
+
+func TestAggregateTier2ReviewFixesRound22(t *testing.T) {
+	_, client, cleanup := startOfficialDriverServerWithOptions(t, collections.CollectionOptions{
+		DocumentFormat: collections.DocumentFormatBSON,
+	})
+	defer cleanup()
+
+	ctx := context.Background()
+	coll := client.Database("app").Collection("tier2_r22")
+
+	docs := []any{
+		// Item 1 (Codex P2 r4805294968): {a: [{b: [{"0": 10}]}]}
+		bson.D{{Key: "_id", Value: "nested_b_zero_key"}, {Key: "a", Value: bson.A{bson.D{{Key: "b", Value: bson.A{bson.D{{Key: "0", Value: int32(10)}}}}}}}, {Key: "score", Value: int32(100)}},
+		// Item 2 (CR 4805322345): {a: [10]} vs {a: {"00": 10}}
+		bson.D{{Key: "_id", Value: "arr_zero"}, {Key: "a", Value: bson.A{int32(10)}}, {Key: "score", Value: int32(90)}},
+		bson.D{{Key: "_id", Value: "obj_00"}, {Key: "a", Value: bson.D{{Key: "00", Value: int32(10)}}}, {Key: "score", Value: int32(80)}},
+		// Item 5 (CR 4805322288): regex field for $match + computed $project
+		bson.D{{Key: "_id", Value: "rx_doc"}, {Key: "rx", Value: bson.Regex{Pattern: "^foo", Options: "i"}}, {Key: "score", Value: int32(70)}},
+		// Item 8a (CR 4805322320): [<BSON regex>, 20]
+		bson.D{{Key: "_id", Value: "rx_and_int"}, {Key: "vals", Value: bson.A{bson.Regex{Pattern: "abc"}, int32(20)}}, {Key: "score", Value: int32(60)}},
+		// Item 8b (CR 4805322366): {items: [{meta: {tier: "gold", rx: <BSON regex>}}]}
+		bson.D{{Key: "_id", Value: "nested_meta_rx"}, {Key: "items", Value: bson.A{bson.D{{Key: "meta", Value: bson.D{{Key: "tier", Value: "gold"}, {Key: "rx", Value: bson.Regex{Pattern: "abc"}}}}}}}, {Key: "score", Value: int32(50)}},
+	}
+	if _, err := coll.InsertMany(ctx, docs); err != nil {
+		t.Fatalf("InsertMany: %v", err)
+	}
+
+	assertFindAggTopNParity := func(t *testing.T, name string, filter bson.D, want []string) {
+		t.Helper()
+		t.Run(name, func(t *testing.T) {
+			fcur, err := coll.Find(ctx, filter, options.Find().SetSort(bson.D{{Key: "score", Value: -1}}).SetLimit(10))
+			if err != nil {
+				t.Fatalf("Find(%s): %v", name, err)
+			}
+			var frows []bson.M
+			if err := fcur.All(ctx, &frows); err != nil {
+				t.Fatalf("Find.All(%s): %v", name, err)
+			}
+			var fids []string
+			for _, r := range frows {
+				fids = append(fids, fmt.Sprint(r["_id"]))
+			}
+
+			pipeline := bson.A{
+				bson.D{{Key: "$match", Value: filter}},
+				bson.D{{Key: "$sort", Value: bson.D{{Key: "score", Value: -1}}}},
+				bson.D{{Key: "$limit", Value: 10}},
+			}
+			acur, err := coll.Aggregate(ctx, pipeline)
+			if err != nil {
+				t.Fatalf("Aggregate(%s): %v", name, err)
+			}
+			var arows []bson.M
+			if err := acur.All(ctx, &arows); err != nil {
+				t.Fatalf("Aggregate.All(%s): %v", name, err)
+			}
+			var aids []string
+			for _, r := range arows {
+				aids = append(aids, fmt.Sprint(r["_id"]))
+			}
+
+			if fmt.Sprint(fids) != fmt.Sprint(want) {
+				t.Fatalf("Find(%s) got %v, want %v", name, fids, want)
+			}
+			if fmt.Sprint(aids) != fmt.Sprint(want) {
+				t.Fatalf("Aggregate(%s) got %v, want %v (find=%v)", name, aids, want, fids)
+			}
+		})
+	}
+
+	// 1. Codex P2 r4805294968: positional index b.0 must stop before embedded-doc fan-out for key "0".
+	assertFindAggTopNParity(t, "codex_p2_elemMatch_b0_stops_positional",
+		bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "b.0", Value: bson.D{{Key: "$gt", Value: int32(5)}}}}}}}},
+		nil,
+	)
+
+	// 2. CR 4805322345: "00" is NOT array index 0.
+	assertFindAggTopNParity(t, "leading_zero_00_type_int",
+		bson.D{{Key: "a.00", Value: bson.D{{Key: "$type", Value: "int"}}}},
+		[]string{"obj_00"},
+	)
+	assertFindAggTopNParity(t, "leading_zero_00_mod_5_0",
+		bson.D{{Key: "a.00", Value: bson.D{{Key: "$mod", Value: bson.A{int32(5), int32(0)}}}}},
+		[]string{"obj_00"},
+	)
+
+	// 5. CR 4805322288: $match {rx: {$type: "regex"}} + computed $project succeeds.
+	t.Run("type_regex_with_computed_project", func(t *testing.T) {
+		pipeline := bson.A{
+			bson.D{{Key: "$match", Value: bson.D{{Key: "rx", Value: bson.D{{Key: "$type", Value: "regex"}}}}}},
+			bson.D{{Key: "$project", Value: bson.D{{Key: "matched", Value: bson.D{{Key: "$literal", Value: true}}}}}},
+		}
+		cur, err := coll.Aggregate(ctx, pipeline)
+		if err != nil {
+			t.Fatalf("Aggregate $type regex + computed $project: %v", err)
+		}
+		defer cur.Close(ctx)
+		var rows []bson.M
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("All: %v", err)
+		}
+		if len(rows) != 1 || rows[0]["_id"] != "rx_doc" || rows[0]["matched"] != true {
+			t.Fatalf("got %+v, want [{_id:rx_doc matched:true}]", rows)
+		}
+	})
+
+	// 8a. CR 4805322320: scalar $elemMatch skips non-matching regex in [<regex>, 20].
+	assertFindAggTopNParity(t, "scalar_elemMatch_regex_and_int_gt10",
+		bson.D{{Key: "vals", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "$gt", Value: int32(10)}}}}}},
+		[]string{"rx_and_int"},
+	)
+
+	// 8b. CR 4805322366: doc $elemMatch skips unreferenced nested regex meta.rx.
+	assertFindAggTopNParity(t, "doc_elemMatch_nested_meta_tier_skips_rx",
+		bson.D{{Key: "items", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "meta.tier", Value: "gold"}}}}}},
+		[]string{"nested_meta_rx"},
+	)
 }

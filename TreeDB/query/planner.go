@@ -37,11 +37,12 @@ type CompiledPlan struct {
 	groupColumns []string
 
 	// Compiled post-stage expressions (against group tuple if hasGroupBy, else row tuple).
-	havingExpr   *CompiledExpr
-	postProject  []compiledNamedExpr
-	orderBy      []compiledOrderBy
-	outputCols   []string
-	needsFullDoc bool
+	havingExpr      *CompiledExpr
+	postProject     []compiledNamedExpr
+	orderBy         []compiledOrderBy
+	outputCols      []string
+	needsFullDoc    bool
+	scanNeedsRawDoc bool
 
 	// Route-specific lowered requests.
 	columnReq         *collections.ColumnPhysicalQueryRequest
@@ -218,15 +219,19 @@ func Compile(col *collections.Collection, resolver CollectionResolver, plan Quer
 	// Pre-scan ASTs in execution-stage order so PreProject/Unnest/Lookup output
 	// aliases never shadow document input fields needed by Filter or earlier
 	// PreProject expressions (e.g. PreProject{Name: "x", Expr: Field("x") + 1}).
-	var discoverFields func(e *Expr)
-	discoverFields = func(e *Expr) {
+	var discoverFields func(e *Expr, retainFullDoc bool)
+	discoverFields = func(e *Expr, retainFullDoc bool) {
 		if e == nil {
 			return
 		}
 		switch e.Kind {
 		case ExprFieldRef:
 			if e.Path == "_doc" {
-				cp.needsFullDoc = true
+				if retainFullDoc {
+					cp.needsFullDoc = true
+				} else {
+					cp.scanNeedsRawDoc = true
+				}
 				return
 			}
 			if (e.Path == "_id" && opts.NullSemantics != NullSemanticsMongo) || e.Path == "_score" || e.Path == "" {
@@ -234,32 +239,36 @@ func Compile(col *collections.Collection, resolver CollectionResolver, plan Quer
 			}
 			addRowSlot(e.Path)
 		case ExprBinary:
-			discoverFields(e.Left)
-			discoverFields(e.Right)
+			discoverFields(e.Left, retainFullDoc)
+			discoverFields(e.Right, retainFullDoc)
 		case ExprUnary:
-			discoverFields(e.Child)
+			discoverFields(e.Child, retainFullDoc)
 		case ExprInList, ExprLike, ExprRegex:
-			discoverFields(e.Child)
+			discoverFields(e.Child, retainFullDoc)
 		case ExprFunc:
 			isBSON := isBSONDocFormat(col.StorageLayoutSummary().DocumentFormat)
 			if metaArgNeedsFullDoc(e, cp.opts.Params) ||
 				(isBSON && (mongoTypeNeedsFullDoc(e, cp.opts.Params) || mongoModUsesRawBSON(e) || mongoAllUsesRawBSON(e) || mongoElemMatchUsesRawBSON(e, cp.opts.Params))) {
-				cp.needsFullDoc = true
+				if retainFullDoc {
+					cp.needsFullDoc = true
+				} else {
+					cp.scanNeedsRawDoc = true
+				}
 			}
 			if isBSON && len(e.Args) >= 2 && e.Args[0] != nil && e.Args[0].Kind == ExprFieldRef && isMongoRawTargetField(e.Args[0].Path) {
 				if _, isVirt := virtualSlots[e.Args[0].Path]; !isVirt {
 					if mongoTypeGuaranteedRawBSON(e, cp.opts.Params) {
-						discoverFields(e.Args[1])
+						discoverFields(e.Args[1], retainFullDoc)
 						return
 					}
 					if mongoModUsesRawBSON(e) {
 						for _, a := range e.Args[1:] {
-							discoverFields(a)
+							discoverFields(a, retainFullDoc)
 						}
 						return
 					}
 					if mongoAllUsesRawBSON(e) {
-						discoverFields(e.Args[1])
+						discoverFields(e.Args[1], retainFullDoc)
 						return
 					}
 					if mongoElemMatchUsesRawBSON(e, cp.opts.Params) {
@@ -269,18 +278,19 @@ func Compile(col *collections.Collection, resolver CollectionResolver, plan Quer
 			}
 			if isMongoElemMatchFuncName(e.FuncName) {
 				if len(e.Args) > 0 {
-					discoverFields(e.Args[0])
+					discoverFields(e.Args[0], retainFullDoc)
 				}
 				return
 			}
 			for _, a := range e.Args {
-				discoverFields(a)
+				discoverFields(a, retainFullDoc)
 			}
 		}
 	}
 
-	// Stage 1: Filter always reads raw document fields.
-	discoverFields(plan.Filter)
+	// Stage 1: Filter runs during scan with borrowed raw document bytes, so it does
+	// not require retaining full cloned documents in post-scan staged rows.
+	discoverFields(plan.Filter, false)
 
 	// Stage 2: Unnest produces its alias/index slots before PreProject.
 	if plan.Unnest != nil {
@@ -292,7 +302,7 @@ func Compile(col *collections.Collection, resolver CollectionResolver, plan Quer
 
 	// Stage 3: Each PreProject reads inputs before shadowing its own output name.
 	for _, pp := range plan.PreProject {
-		discoverFields(pp.Expr)
+		discoverFields(pp.Expr, true)
 		if pp.Name != "" {
 			virtualSlots[pp.Name] = struct{}{}
 		}
@@ -307,19 +317,19 @@ func Compile(col *collections.Collection, resolver CollectionResolver, plan Quer
 	}
 	if plan.GroupBy != nil {
 		for _, k := range plan.GroupBy.Keys {
-			discoverFields(k.Expr)
+			discoverFields(k.Expr, true)
 		}
 		for _, a := range plan.GroupBy.Aggs {
-			discoverFields(a.Expr)
+			discoverFields(a.Expr, true)
 		}
 	} else {
-		discoverFields(plan.Having)
+		discoverFields(plan.Having, true)
 		for _, p := range plan.PostProject {
-			discoverFields(p.Expr)
+			discoverFields(p.Expr, true)
 		}
 		for _, o := range plan.OrderBy {
 			if o.Expr != nil {
-				discoverFields(o.Expr)
+				discoverFields(o.Expr, true)
 			} else if o.Field == "_doc" {
 				cp.needsFullDoc = true
 			} else if o.Field != "" && (o.Field != "_id" || opts.NullSemantics == NullSemanticsMongo) && o.Field != "_score" {
@@ -705,7 +715,7 @@ func (cp *CompiledPlan) selectRoute() error {
 	}
 
 	// 7. Indexed Row Scan.
-	if len(cp.indexPreds) > 0 && plan.Unnest == nil && !cp.needsFullDoc {
+	if len(cp.indexPreds) > 0 && plan.Unnest == nil && !cp.needsFullDoc && !cp.scanNeedsRawDoc {
 		cp.explain.Route = RouteIndexedRowScan
 		cp.explain.Notes = append(cp.explain.Notes, "lowered onto Collection.QueryRowsWithIndexes")
 		return nil

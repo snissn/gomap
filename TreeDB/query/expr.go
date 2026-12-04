@@ -359,21 +359,21 @@ type CompiledExpr struct {
 	reMode              regexpMatchMode
 	fn                  funcID
 	args                []*CompiledExpr
-	jsonPath            []string            // pre-split path for JSON_EXTRACT when constant
-	dateUnit            dateTruncUnit       // pre-parsed unit for DATE_TRUNC when constant
-	extractField        extractFieldKind    // pre-parsed field for EXTRACT when constant
-	replBytes           []byte              // pre-translated replacement bytes for REGEXP_REPLACE when constant
-	hasConstRepl        bool                // true when replBytes is pre-translated from a constant literal
-	mongoTypeMask       uint32              // pre-parsed BSON type bitmask for MONGO_TYPE
-	mongoRawSegs        []string            // pre-normalized path segments for raw BSON evaluation ($type, $mod, $elemMatch)
-	mongoRawFromDoc     bool                // true when mongoRawSegs originated from MONGO_PATH(_doc, ...)
-	modDivisor          int64               // pre-parsed divisor for MONGO_MOD
-	modRemainder        int64               // pre-parsed remainder for MONGO_MOD
-	hasConstMod         bool                // true when modDivisor/modRemainder are constant
-	mongoModScalarOnly  bool                // true when MONGO_MOD must not descend into array elements
-	mongoElemDocOnly    bool                // true when MONGO_ELEM_MATCH requires KindObject elements
-	mongoElemNeedsTuple bool                // true when scalar-mode raw BSON MONGO_ELEM_MATCH predicate reads tuple slot 0
-	mongoElemKeys       map[string]struct{} // referenced top-level $elem keys for doc-mode raw BSON MONGO_ELEM_MATCH (nil = all)
+	jsonPath            []string          // pre-split path for JSON_EXTRACT when constant
+	dateUnit            dateTruncUnit     // pre-parsed unit for DATE_TRUNC when constant
+	extractField        extractFieldKind  // pre-parsed field for EXTRACT when constant
+	replBytes           []byte            // pre-translated replacement bytes for REGEXP_REPLACE when constant
+	hasConstRepl        bool              // true when replBytes is pre-translated from a constant literal
+	mongoTypeMask       uint32            // pre-parsed BSON type bitmask for MONGO_TYPE
+	mongoRawSegs        []string          // pre-normalized path segments for raw BSON evaluation ($type, $mod, $elemMatch)
+	mongoRawFromDoc     bool              // true when mongoRawSegs originated from MONGO_PATH(_doc, ...)
+	modDivisor          int64             // pre-parsed divisor for MONGO_MOD
+	modRemainder        int64             // pre-parsed remainder for MONGO_MOD
+	hasConstMod         bool              // true when modDivisor/modRemainder are constant
+	mongoModScalarOnly  bool              // true when MONGO_MOD must not descend into array elements
+	mongoElemDocOnly    bool              // true when MONGO_ELEM_MATCH requires KindObject elements
+	mongoElemNeedsTuple bool              // true when scalar-mode raw BSON MONGO_ELEM_MATCH predicate reads tuple slot 0
+	mongoElemKeyTree    *elemMatchKeyNode // referenced $elem path tree for doc-mode raw BSON MONGO_ELEM_MATCH (nil = all)
 }
 
 const (
@@ -531,8 +531,8 @@ func CompileExpr(e *Expr, resolveSlot func(path string) int, params []Value) (*C
 			return nil, fmt.Errorf("%w: unsupported function %q", ErrUnsupportedPlan, e.FuncName)
 		}
 		if fid == fnMongoElemMatch {
-			if len(e.Args) < 2 || len(e.Args) > 3 {
-				return nil, fmt.Errorf("%w: MONGO_ELEM_MATCH requires 2 or 3 arguments", ErrUnsupportedPlan)
+			if len(e.Args) < 2 || len(e.Args) > 3 || e.Args[0] == nil || e.Args[1] == nil {
+				return nil, fmt.Errorf("%w: MONGO_ELEM_MATCH requires 2 or 3 non-nil arguments", ErrUnsupportedPlan)
 			}
 			arrArg, err := CompileExpr(e.Args[0], resolveSlot, params)
 			if err != nil {
@@ -565,12 +565,12 @@ func CompileExpr(e *Expr, resolveSlot func(path string) int, params []Value) (*C
 				args = append(args, docArg)
 			}
 			rawSegs, fromDoc := extractMongoRawTarget(e.Args[0], arrArg)
-			var elemKeys map[string]struct{}
+			var elemKeyTree *elemMatchKeyNode
 			elemNeedsTuple := false
 			if docOnly {
-				keys, allKeys := collectElemMatchReferencedKeys(e.Args[1])
+				tree, allKeys := collectElemMatchReferencedPaths(e.Args[1])
 				if !allKeys {
-					elemKeys = keys
+					elemKeyTree = tree
 				}
 			} else {
 				elemNeedsTuple = compiledExprUsesSlot0(predArg)
@@ -583,7 +583,7 @@ func CompileExpr(e *Expr, resolveSlot func(path string) int, params []Value) (*C
 				mongoElemNeedsTuple: elemNeedsTuple,
 				mongoRawSegs:        rawSegs,
 				mongoRawFromDoc:     fromDoc,
-				mongoElemKeys:       elemKeys,
+				mongoElemKeyTree:    elemKeyTree,
 			}, nil
 		}
 		args := make([]*CompiledExpr, len(e.Args))
@@ -637,8 +637,8 @@ func CompileExpr(e *Expr, resolveSlot func(path string) int, params []Value) (*C
 				ce.extractField = f
 			}
 		case fnMongoType:
-			if len(args) != 2 {
-				return nil, fmt.Errorf("%w: MONGO_TYPE requires 2 arguments", ErrUnsupportedPlan)
+			if len(args) != 2 || args[0] == nil || args[1] == nil {
+				return nil, fmt.Errorf("%w: MONGO_TYPE requires 2 non-nil arguments", ErrUnsupportedPlan)
 			}
 			if args[1].kind == ExprLiteral {
 				mask, err := parseMongoTypeMaskValue(args[1].lit)
@@ -649,8 +649,8 @@ func CompileExpr(e *Expr, resolveSlot func(path string) int, params []Value) (*C
 			}
 			ce.mongoRawSegs, ce.mongoRawFromDoc = extractMongoRawTarget(e.Args[0], args[0])
 		case fnMongoMod:
-			if len(args) < 3 || len(args) > 4 {
-				return nil, fmt.Errorf("%w: MONGO_MOD requires 3 or 4 arguments", ErrUnsupportedPlan)
+			if len(args) < 3 || len(args) > 4 || args[0] == nil || args[1] == nil || args[2] == nil {
+				return nil, fmt.Errorf("%w: MONGO_MOD requires 3 or 4 non-nil arguments", ErrUnsupportedPlan)
 			}
 			if len(args) == 4 {
 				if args[3] == nil || args[3].kind != ExprLiteral || args[3].lit.Kind != KindBool {
@@ -673,8 +673,8 @@ func CompileExpr(e *Expr, resolveSlot func(path string) int, params []Value) (*C
 			}
 			ce.mongoRawSegs, ce.mongoRawFromDoc = extractMongoRawTarget(e.Args[0], args[0])
 		case fnMongoAll:
-			if len(args) != 2 {
-				return nil, fmt.Errorf("%w: MONGO_ALL requires 2 arguments", ErrUnsupportedPlan)
+			if len(args) != 2 || args[0] == nil || args[1] == nil {
+				return nil, fmt.Errorf("%w: MONGO_ALL requires 2 non-nil arguments", ErrUnsupportedPlan)
 			}
 			if args[1].kind == ExprLiteral {
 				if args[1].lit.Kind != KindArray {
@@ -2425,28 +2425,31 @@ func traverseBSONArrayMongoPath(arr bsoncore.Array, parts []string, arena *ByteA
 		}
 		return nil
 	}
-	if idx, ok := parseNonNegArrayIndex(parts[0]); ok && idx < len(vals) {
-		ev := vals[idx]
-		if len(parts) == 1 {
-			qv, err := bsonCoreValueToQueryValue(ev, arena)
-			if err != nil {
-				return err
-			}
-			appendMongoPathLeaf(qv, *traversedArray, flattenLeafArrays, out, foundLeaf)
-		} else {
-			rest := parts[1:]
-			switch ev.Type {
-			case bsoncore.TypeEmbeddedDocument:
-				if err := traverseBSONDocMongoPath(ev.Document(), rest, arena, flattenLeafArrays, out, traversedArray, foundLeaf); err != nil {
+	if idx, ok := parseNonNegArrayIndex(parts[0]); ok {
+		if idx < len(vals) {
+			ev := vals[idx]
+			if len(parts) == 1 {
+				qv, err := bsonCoreValueToQueryValue(ev, arena)
+				if err != nil {
 					return err
 				}
-			case bsoncore.TypeArray:
-				*traversedArray = true
-				if err := traverseBSONArrayMongoPath(ev.Array(), rest, arena, flattenLeafArrays, out, traversedArray, foundLeaf); err != nil {
-					return err
+				appendMongoPathLeaf(qv, *traversedArray, flattenLeafArrays, out, foundLeaf)
+			} else {
+				rest := parts[1:]
+				switch ev.Type {
+				case bsoncore.TypeEmbeddedDocument:
+					if err := traverseBSONDocMongoPath(ev.Document(), rest, arena, flattenLeafArrays, out, traversedArray, foundLeaf); err != nil {
+						return err
+					}
+				case bsoncore.TypeArray:
+					*traversedArray = true
+					if err := traverseBSONArrayMongoPath(ev.Array(), rest, arena, flattenLeafArrays, out, traversedArray, foundLeaf); err != nil {
+						return err
+					}
 				}
 			}
 		}
+		return nil
 	}
 	for _, ev := range vals {
 		if ev.Type == bsoncore.TypeEmbeddedDocument {
@@ -2496,8 +2499,11 @@ func traverseValueMongoPath(v Value, parts []string, flattenLeafArrays bool, out
 			}
 			return
 		}
-		if idx, ok := parseNonNegArrayIndex(parts[0]); ok && idx < len(v.Elems) {
-			traverseValueMongoPath(v.Elems[idx], parts[1:], flattenLeafArrays, out, traversedArray, foundLeaf)
+		if idx, ok := parseNonNegArrayIndex(parts[0]); ok {
+			if idx < len(v.Elems) {
+				traverseValueMongoPath(v.Elems[idx], parts[1:], flattenLeafArrays, out, traversedArray, foundLeaf)
+			}
+			return
 		}
 		for _, elem := range v.Elems {
 			if elem.Kind == KindObject {

@@ -1105,3 +1105,186 @@ func TestQueryRawBSONDocElemMatchAndAllDecimal128(t *testing.T) {
 		run(t, query.Call("MONGO_ALL", pathExpr, query.Lit(query.ArrayValue([]query.Value{query.StringValue("x")}))), []string{"d3"})
 	})
 }
+
+func TestQueryTier2ReviewFixesRound22(t *testing.T) {
+	// 1. CR 4805322378: CompileExpr rejects nil required args for MONGO_TYPE/MONGO_MOD/MONGO_ALL without panicking.
+	t.Run("nil_args_rejected_without_panic", func(t *testing.T) {
+		cases := []struct {
+			name string
+			expr *query.Expr
+		}{
+			{"mongo_type_nil_arg1", query.Call("MONGO_TYPE", query.Field("n"), nil)},
+			{"mongo_type_nil_arg0", query.Call("MONGO_TYPE", nil, query.Lit(query.StringValue("int")))},
+			{"mongo_mod_nil_arg1", query.Call("MONGO_MOD", query.Field("n"), nil, query.Lit(query.Int64Value(0)))},
+			{"mongo_mod_nil_arg2", query.Call("MONGO_MOD", query.Field("n"), query.Lit(query.Int64Value(5)), nil)},
+			{"mongo_mod_nil_arg0", query.Call("MONGO_MOD", nil, query.Lit(query.Int64Value(5)), query.Lit(query.Int64Value(0)))},
+			{"mongo_all_nil_arg1", query.Call("MONGO_ALL", query.Field("tags"), nil)},
+			{"mongo_all_nil_arg0", query.Call("MONGO_ALL", nil, query.Lit(query.ArrayValue(nil)))},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				if _, err := query.CompileExpr(tc.expr, func(string) int { return 0 }, nil); err == nil {
+					t.Fatalf("CompileExpr(%s): expected error, got nil", tc.name)
+				}
+			})
+		}
+	})
+
+	ctx := context.Background()
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "tier2_r22",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("tier2_r22")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	mustBSON := func(d bson.D) []byte {
+		b, err := bson.Marshal(d)
+		if err != nil {
+			t.Fatalf("bson.Marshal: %v", err)
+		}
+		return b
+	}
+
+	docs := []struct {
+		id  string
+		raw []byte
+	}{
+		{"arr_zero", mustBSON(bson.D{{Key: "_id", Value: "arr_zero"}, {Key: "a", Value: bson.A{int32(10)}}})},
+		{"obj_00", mustBSON(bson.D{{Key: "_id", Value: "obj_00"}, {Key: "a", Value: bson.D{{Key: "00", Value: int32(10)}}}})},
+		{"nested_arr_leaf", mustBSON(bson.D{{Key: "_id", Value: "nested_arr_leaf"}, {Key: "a", Value: bson.A{bson.D{{Key: "b", Value: bson.A{int32(10)}}}}}})},
+		{"nested_scalar_leaf", mustBSON(bson.D{{Key: "_id", Value: "nested_scalar_leaf"}, {Key: "a", Value: bson.A{bson.D{{Key: "b", Value: int32(10)}}}}})},
+		{"regex_and_int", mustBSON(bson.D{{Key: "_id", Value: "regex_and_int"}, {Key: "vals", Value: bson.A{bson.Regex{Pattern: "abc", Options: "i"}, int32(20)}}})},
+		{"regex_only", mustBSON(bson.D{{Key: "_id", Value: "regex_only"}, {Key: "vals", Value: bson.A{bson.Regex{Pattern: "xyz"}}}})},
+		{"doc_nested_regex", mustBSON(bson.D{{Key: "_id", Value: "doc_nested_regex"}, {Key: "items", Value: bson.A{bson.D{{Key: "meta", Value: bson.D{{Key: "tier", Value: "gold"}, {Key: "rx", Value: bson.Regex{Pattern: "abc"}}}}}}}})},
+	}
+	for _, d := range docs {
+		if _, err := col.Insert([]byte(d.id), d.raw); err != nil {
+			t.Fatalf("Insert(%s): %v", d.id, err)
+		}
+	}
+
+	run := func(t *testing.T, filter *query.Expr, want []string) {
+		t.Helper()
+		cp, err := query.Compile(col, mgr, query.QueryPlan{
+			CollectionName: "tier2_r22",
+			Filter:         filter,
+			OrderBy:        []query.OrderBySpec{{Field: "_id"}},
+			Limit:          10,
+			PostProject:    []query.NamedExpr{{Name: "_id", Expr: query.Field("_id")}},
+		}, query.QueryOptions{NullSemantics: query.NullSemanticsMongo})
+		if err != nil {
+			t.Fatalf("Compile: %v", err)
+		}
+		res, err := cp.Execute(ctx)
+		if err != nil {
+			t.Fatalf("Execute: %v", err)
+		}
+		got := make([]string, len(res.Rows))
+		for i, r := range res.Rows {
+			got[i] = r.Values[0].AsString()
+		}
+		if len(got) != len(want) {
+			t.Fatalf("got %v, want %v", got, want)
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Fatalf("got[%d]=%q, want %q (all=%v)", i, got[i], want[i], got)
+			}
+		}
+	}
+
+	// 2. CR 4805322345: "00" is a literal object key, NOT array offset 0.
+	t.Run("leading_zero_00_type_and_mod", func(t *testing.T) {
+		path00 := query.Call("MONGO_PATH", query.Field("_doc"), query.Lit(query.StringValue("a.00")))
+		run(t, query.Call("MONGO_TYPE", path00, query.Lit(query.StringValue("int"))), []string{"obj_00"})
+		run(t, query.Call("MONGO_MOD", path00, query.Lit(query.Int64Value(5)), query.Lit(query.Int64Value(0))), []string{"obj_00"})
+	})
+
+	// 3. CR 4805322308: dotted raw MONGO_ELEM_MATCH visits actual array leaves without synthesizing arrays from scalars.
+	t.Run("dotted_raw_elemMatch_array_leaves", func(t *testing.T) {
+		pathAB := query.Call("MONGO_PATH", query.Field("_doc"), query.Lit(query.StringValue("a.b")))
+		elemEq10 := query.Eq(query.Field("$elem"), query.Lit(query.Int64Value(10)))
+		run(t, query.Call("MONGO_ELEM_MATCH", pathAB, elemEq10, query.Lit(query.BoolValue(false))), []string{"nested_arr_leaf"})
+	})
+
+	// 4. CR 4805322320: scalar $elemMatch skips non-matching unsupported BSON type (regex) on bracketed comparison.
+	t.Run("scalar_elemMatch_regex_and_int", func(t *testing.T) {
+		gt10 := &query.Expr{
+			Kind:             query.ExprBinary,
+			BinOp:            query.OpGt,
+			Left:             query.Field("$elem"),
+			Right:            query.Lit(query.Int64Value(10)),
+			MongoTypeBracket: true,
+		}
+		run(t, query.Call("MONGO_ELEM_MATCH", query.Field("vals"), gt10, query.Lit(query.BoolValue(false))), []string{"regex_and_int"})
+		run(t, query.Call("MONGO_ELEM_MATCH", query.Field("vals"), query.Not(gt10), query.Lit(query.BoolValue(false))), []string{"regex_and_int", "regex_only"})
+	})
+
+	// 5. CR 4805322366: doc $elemMatch does not decode unreferenced nested descendants (meta.rx).
+	t.Run("doc_elemMatch_nested_projection_skips_unreferenced_regex", func(t *testing.T) {
+		tierPath := query.Call("MONGO_PATH", query.Field("$elem"), query.Lit(query.StringValue("meta.tier")))
+		pred := query.Eq(tierPath, query.Lit(query.StringValue("gold")))
+		run(t, query.Call("MONGO_ELEM_MATCH", query.Field("items"), pred, query.Lit(query.BoolValue(true))), []string{"doc_nested_regex"})
+	})
+
+	// 6. CR 4805322390: _id-only projection with raw-BSON $type filter must NOT retain full doc copies in staged rows.
+	t.Run("scan_only_raw_bson_filter_does_not_retain_full_docs", func(t *testing.T) {
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "tier2_r22_big",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection: %v", err)
+		}
+		bigCol, err := mgr.OpenCollection("tier2_r22_big")
+		if err != nil {
+			t.Fatalf("OpenCollection: %v", err)
+		}
+		payload := string(make([]byte, 32*1024))
+		for i := 0; i < 20; i++ {
+			id := fmt.Sprintf("big-%02d", i)
+			raw := mustBSON(bson.D{
+				{Key: "_id", Value: id},
+				{Key: "n", Value: int32(i)},
+				{Key: "payload", Value: payload},
+			})
+			if _, err := bigCol.Insert([]byte(id), raw); err != nil {
+				t.Fatalf("Insert(%s): %v", id, err)
+			}
+		}
+		// 20 docs * 32 KiB = 640 KiB total raw BSON; with MaxMemoryBytes = 128 KiB,
+		// retaining full docs would exceed MaxMemoryBytes and fail.
+		cp, err := query.Compile(bigCol, mgr, query.QueryPlan{
+			CollectionName: "tier2_r22_big",
+			Filter:         query.Call("MONGO_TYPE", query.Field("n"), query.Lit(query.StringValue("int"))),
+			PostProject: []query.NamedExpr{
+				{Name: "_id", Expr: query.Field("_id")},
+			},
+		}, query.QueryOptions{
+			NullSemantics:  query.NullSemanticsMongo,
+			MaxMemoryBytes: 128 * 1024,
+		})
+		if err != nil {
+			t.Fatalf("Compile: %v", err)
+		}
+		res, err := cp.Execute(ctx)
+		if err != nil {
+			t.Fatalf("Execute with tight memory budget failed (full docs likely retained): %v", err)
+		}
+		if len(res.Rows) != 20 {
+			t.Fatalf("got %d rows, want 20", len(res.Rows))
+		}
+		for i, r := range res.Rows {
+			if len(r.Document) != 0 {
+				t.Fatalf("row[%d] retained %d bytes of full Document on _id-only projection", i, len(r.Document))
+			}
+		}
+	})
+}
