@@ -10189,6 +10189,11 @@ func typedColumnAdapterPartMatchesZone(
 		}
 
 		// Integer zone check via ColumnStats (primary) or block Granule Min/Max.
+		// Restrict strictly to logical integer columns (never bool or dict-string codes).
+		colMeta, hasColMeta := part.columnByName(pred.Column)
+		if !hasColMeta || projectedColumnKindForValueType(colMeta.Field.ValueType) != ProjectedColumnInt64 {
+			continue
+		}
 		hasRange := false
 		var minV, maxV int64
 		var nullCount int
@@ -10267,16 +10272,19 @@ func typedColumnAdapterPartMatchesZone(
 	// Dynamic Top-K bound pruning: skip parts whose [Min, Max] cannot enter the heap.
 	// Require NullCount == 0 and ValueCount == Rows so neither NULL nor Missing rows can be pruned.
 	if boundVal, active := topKBound.Current(); active && topKBound.Column != "" {
-		if st, ok := part.Part.ColumnStats.Int64Column(topKBound.Column); ok && st.HasMinMax && st.NullCount == 0 && st.ValueCount == st.Count {
-			if topKBound.Desc {
-				// Keeping largest K values; if part Max < current worst in heap, skip!
-				if st.Max < boundVal {
-					return false
-				}
-			} else {
-				// Keeping smallest K values; if part Min > current worst in heap, skip!
-				if st.Min > boundVal {
-					return false
+		colMeta, hasColMeta := part.columnByName(topKBound.Column)
+		if hasColMeta && projectedColumnKindForValueType(colMeta.Field.ValueType) == ProjectedColumnInt64 {
+			if st, ok := part.Part.ColumnStats.Int64Column(topKBound.Column); ok && st.HasMinMax && st.NullCount == 0 && st.ValueCount == st.Count {
+				if topKBound.Desc {
+					// Keeping largest K values; if part Max < current worst in heap, skip!
+					if st.Max < boundVal {
+						return false
+					}
+				} else {
+					// Keeping smallest K values; if part Min > current worst in heap, skip!
+					if st.Min > boundVal {
+						return false
+					}
 				}
 			}
 		}

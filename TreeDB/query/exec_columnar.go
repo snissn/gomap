@@ -141,7 +141,7 @@ func (cp *CompiledPlan) tryExecColumnarMetadataAggs(ctx context.Context, maxScan
 }
 
 func (cp *CompiledPlan) extractColumnarZonePredicates() []collections.ColumnZonePredicate {
-	if cp.plan.Filter == nil {
+	if cp.plan.Filter == nil || cp.opts.NullSemantics != NullSemanticsSQL {
 		return nil
 	}
 	colByPath := make(map[string]string, len(cp.projectedFields))

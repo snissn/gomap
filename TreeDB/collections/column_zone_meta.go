@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"math/big"
 	"math/bits"
 	"strings"
 	"sync"
@@ -142,6 +143,22 @@ func signedInt128ToInt64Exact(lo uint64, hi int64) (int64, bool) {
 		return v, true
 	}
 	return 0, false
+}
+
+func signedInt128ToBigInt(lo uint64, hi int64) *big.Int {
+	b := big.NewInt(hi)
+	b.Lsh(b, 64)
+	var loBig big.Int
+	loBig.SetUint64(lo)
+	return b.Add(b, &loBig)
+}
+
+func bigIntToMetadataAggValue(total *big.Int) ColumnMetadataAggValue {
+	if total.IsInt64() {
+		return ColumnMetadataAggValue{HasValue: true, Int64: total.Int64()}
+	}
+	f, _ := new(big.Float).SetInt(total).Float64()
+	return ColumnMetadataAggValue{HasValue: true, IsFloat: true, Float64: f}
 }
 
 func signedInt128ToFloat64(lo uint64, hi int64) float64 {
@@ -393,58 +410,26 @@ func (c *Collection) QueryColumnMetadataAggregates(
 			if a.count == 0 {
 				continue
 			}
-			// SUM(col + c) = SUM(col) + count*c
-			base := signedInt128ToFloat64(a.sumLo, a.sumHi)
-			if exact, ok := signedInt128ToInt64Exact(a.sumLo, a.sumHi); ok {
-				hi, lo := bits.Mul64(uint64(absInt64(a.count)), uint64(absInt64(sp.Const)))
-				if hi == 0 && lo <= math.MaxInt64 {
-					delta := int64(lo)
-					if (a.count < 0) != (sp.Const < 0) {
-						delta = -delta
-					}
-					if (delta >= 0 && exact <= math.MaxInt64-delta) || (delta < 0 && exact >= math.MinInt64-delta) {
-						out[i] = ColumnMetadataAggValue{HasValue: true, Int64: exact + delta}
-						continue
-					}
-				}
-			}
-			out[i] = ColumnMetadataAggValue{HasValue: true, IsFloat: true, Float64: base + float64(a.count)*float64(sp.Const)}
+			// SUM(col + c) = SUM(col) + count*c using exact wide integer arithmetic.
+			total := signedInt128ToBigInt(a.sumLo, a.sumHi)
+			delta := new(big.Int).Mul(big.NewInt(a.count), big.NewInt(sp.Const))
+			total.Add(total, delta)
+			out[i] = bigIntToMetadataAggValue(total)
 		case ColumnMetadataAggSumSubConst:
 			if a.count == 0 {
 				continue
 			}
-			base := signedInt128ToFloat64(a.sumLo, a.sumHi)
-			if exact, ok := signedInt128ToInt64Exact(a.sumLo, a.sumHi); ok {
-				hi, lo := bits.Mul64(uint64(absInt64(a.count)), uint64(absInt64(sp.Const)))
-				if hi == 0 && lo <= math.MaxInt64 {
-					delta := int64(lo)
-					if (a.count < 0) != (sp.Const < 0) {
-						delta = -delta
-					}
-					if (delta >= 0 && exact >= math.MinInt64+delta) || (delta < 0 && exact <= math.MaxInt64+delta) {
-						out[i] = ColumnMetadataAggValue{HasValue: true, Int64: exact - delta}
-						continue
-					}
-				}
-			}
-			out[i] = ColumnMetadataAggValue{HasValue: true, IsFloat: true, Float64: base - float64(a.count)*float64(sp.Const)}
+			total := signedInt128ToBigInt(a.sumLo, a.sumHi)
+			delta := new(big.Int).Mul(big.NewInt(a.count), big.NewInt(sp.Const))
+			total.Sub(total, delta)
+			out[i] = bigIntToMetadataAggValue(total)
 		case ColumnMetadataAggSumMulConst:
 			if a.count == 0 {
 				continue
 			}
-			base := signedInt128ToFloat64(a.sumLo, a.sumHi)
-			if exact, ok := signedInt128ToInt64Exact(a.sumLo, a.sumHi); ok {
-				hi, lo := bits.Mul64(uint64(absInt64(exact)), uint64(absInt64(sp.Const)))
-				if hi == 0 && lo <= math.MaxInt64 {
-					prod := int64(lo)
-					if (exact < 0) != (sp.Const < 0) {
-						prod = -prod
-					}
-					out[i] = ColumnMetadataAggValue{HasValue: true, Int64: prod}
-					continue
-				}
-			}
-			out[i] = ColumnMetadataAggValue{HasValue: true, IsFloat: true, Float64: base * float64(sp.Const)}
+			total := signedInt128ToBigInt(a.sumLo, a.sumHi)
+			total.Mul(total, big.NewInt(sp.Const))
+			out[i] = bigIntToMetadataAggValue(total)
 		case ColumnMetadataAggAvg:
 			if a.count == 0 {
 				continue
@@ -508,14 +493,14 @@ func matchWildcardRunes(s, p []rune) bool {
 	si, pi := 0, 0
 	starIdx, matchIdx := -1, 0
 	for si < len(s) {
-		if pi < len(p) && (p[pi] == '_' || p[pi] == s[si]) {
-			si++
-			pi++
-			continue
-		}
 		if pi < len(p) && p[pi] == '%' {
 			starIdx = pi
 			matchIdx = si
+			pi++
+			continue
+		}
+		if pi < len(p) && (p[pi] == '_' || p[pi] == s[si]) {
+			si++
 			pi++
 			continue
 		}
