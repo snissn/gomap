@@ -1152,6 +1152,28 @@ func (r *FixedPeerTCPRuntimeV1) serve(w http.ResponseWriter, request *http.Reque
 			err = raftcluster.ErrRouteTargetUnknown
 			return
 		}
+		if body.Metadata.ClusterRouteKnown || body.Metadata.CatalogMetaEpoch != 0 || body.Metadata.CatalogMetaDigest != "" {
+			if err = r.ValidateCatalogRouteMetadata(ctx, body.Metadata); err != nil {
+				return
+			}
+		}
+		if body.Metadata.HasExpectedCatalogVersion {
+			var curVer uint64
+			var ok bool
+			curVer, ok, err = local.fsm.CurrentCatalogVersion(ctx)
+			if err != nil {
+				err = errors.Join(raftcluster.ErrMissingCatalogVersion, err)
+				return
+			}
+			if !ok {
+				err = raftcluster.ErrMissingCatalogVersion
+				return
+			}
+			if curVer != body.Metadata.ExpectedCatalogVersion {
+				err = errors.Join(raftcluster.ErrCatalogVersionMismatch, fmt.Errorf("group %q catalog version %d does not match expected %d", group, curVer, body.Metadata.ExpectedCatalogVersion))
+				return
+			}
+		}
 		var proof raftcluster.ReadIndexProof
 		proof, err = local.provider.ReadIndex(ctx, raftcluster.ReadIndexBarrier{NodeID: r.config.NodeID, GroupID: group})
 		if err == nil {

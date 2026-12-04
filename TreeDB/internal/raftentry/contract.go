@@ -66,6 +66,8 @@ type RequestMetadataV1 struct {
 	ClusterRoutePartitionID   string
 	CatalogMetaEpoch          uint64
 	CatalogMetaDigest         string
+	ExpectedCatalogVersion    uint64 `json:"ExpectedCatalogVersion,omitempty"`
+	HasExpectedCatalogVersion bool   `json:"HasExpectedCatalogVersion,omitempty"`
 }
 
 type CommandDigestV1 [32]byte
