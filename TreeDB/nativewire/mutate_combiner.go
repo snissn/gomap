@@ -331,14 +331,16 @@ func applyMutateCombineBatch(s *Server, batch []*mutateCombineItem) {
 		return
 	}
 
-	// Fast path: if all doc IDs in the batch are unique, run as a single wave.
-	if !hasDuplicateMutateDocIDs(batch) {
+	// Fast path: if all doc IDs in the batch are unique and target the same
+	// collection incarnation, run as a single wave.
+	if !hasDuplicateMutateDocIDs(batch) && mutateCombineWaveUsesSingleCollection(batch) {
 		applyMutateCombineWave(s, batch)
 		return
 	}
 
-	// Partition duplicate _ids into FIFO-ordered unique-ID waves so concurrent
-	// updates to the same _id never fail with duplicate-ID errors or reorder.
+	// Partition duplicate _ids and distinct collection incarnations (e.g. across
+	// a concurrent drop/recreate) into FIFO-ordered waves where every wave has
+	// unique _ids and one collection incarnation.
 	var remBuf [32]*mutateCombineItem
 	var waveBuf [32]*mutateCombineItem
 	var nextBuf [32]*mutateCombineItem
@@ -351,10 +353,18 @@ func applyMutateCombineBatch(s *Server, batch []*mutateCombineItem) {
 		wave = wave[:0]
 		next = next[:0]
 		clear(seen)
+		var waveCol *collections.Collection
 		for _, item := range remaining {
+			if waveCol != nil && !mutateCombineSameCollection(waveCol, item.req.collection) {
+				next = append(next, item)
+				continue
+			}
 			if _, dup := seen[string(item.req.docID)]; dup {
 				next = append(next, item)
 			} else {
+				if waveCol == nil {
+					waveCol = item.req.collection
+				}
 				seen[string(item.req.docID)] = struct{}{}
 				wave = append(wave, item)
 			}
@@ -362,6 +372,29 @@ func applyMutateCombineBatch(s *Server, batch []*mutateCombineItem) {
 		applyMutateCombineWave(s, wave)
 		remaining = append(remaining[:0], next...)
 	}
+}
+
+func mutateCombineSameCollection(a, b *collections.Collection) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return a == b || a.SameCachedCatalog(b)
+}
+
+func mutateCombineWaveUsesSingleCollection(wave []*mutateCombineItem) bool {
+	if len(wave) == 0 {
+		return true
+	}
+	col := wave[0].req.collection
+	if col == nil {
+		return false
+	}
+	for i := 1; i < len(wave); i++ {
+		if !mutateCombineSameCollection(col, wave[i].req.collection) {
+			return false
+		}
+	}
+	return true
 }
 
 func hasDuplicateMutateDocIDs(batch []*mutateCombineItem) bool {
@@ -397,6 +430,16 @@ func applyMutateCombineWave(s *Server, wave []*mutateCombineItem) {
 		applySingleMutateCombineItem(s, wave[0])
 		if s != nil {
 			s.counters.add("mutate_combiner.single_requests_total", 1)
+		}
+		return
+	}
+
+	if !mutateCombineWaveUsesSingleCollection(wave) {
+		for _, item := range wave {
+			applySingleMutateCombineItem(s, item)
+		}
+		if s != nil {
+			s.counters.add("mutate_combiner.fallback_requests_total", uint64(len(wave)))
 		}
 		return
 	}

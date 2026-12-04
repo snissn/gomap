@@ -2207,6 +2207,121 @@ func TestMutateCombinerJSONRawJSONWhitespaceNoOpParity(t *testing.T) {
 	}
 }
 
+func TestMutateCombinerDropRecreateStaleHandleIsolation(t *testing.T) {
+	_, srv, mgr, _ := serveCollectionPipeWithServer(t)
+	const collName = "app.stale_incarnation"
+	meta := &collections.CollectionMeta{
+		Name:    collName,
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+	}
+	if _, err := mgr.CreateCollection(meta); err != nil {
+		t.Fatalf("CreateCollection(1): %v", err)
+	}
+	staleCol, err := mgr.OpenCollection(collName)
+	if err != nil {
+		t.Fatalf("OpenCollection(stale): %v", err)
+	}
+	if _, err := staleCol.Insert([]byte("d1"), []byte(`{"_id":"d1","v":"old"}`)); err != nil {
+		t.Fatalf("Insert(stale): %v", err)
+	}
+
+	// Drop and recreate the collection with the same name.
+	if dropped, err := mgr.DropCollection(collName); err != nil || !dropped {
+		t.Fatalf("DropCollection=(%v, %v), want (true, nil)", dropped, err)
+	}
+	if _, err := mgr.CreateCollection(meta); err != nil {
+		t.Fatalf("CreateCollection(2): %v", err)
+	}
+	freshCol, err := mgr.OpenCollection(collName)
+	if err != nil {
+		t.Fatalf("OpenCollection(fresh): %v", err)
+	}
+	if _, err := freshCol.InsertBatch(
+		[][]byte{[]byte("d1"), []byte("d2")},
+		[][]byte{
+			[]byte(`{"_id":"d1","v":"init1"}`),
+			[]byte(`{"_id":"d2","v":"init2"}`),
+		},
+	); err != nil {
+		t.Fatalf("InsertBatch(fresh): %v", err)
+	}
+
+	mkItem := func(col *collections.Collection, id, val string) *mutateCombineItem {
+		return acquireMutateCombineItem(mutateCombineRequest{
+			collectionName: collName,
+			collection:     col,
+			docID:          []byte(id),
+			mutation: collections.DocumentMutation{
+				Ops: []collections.FieldMutation{
+					{Op: collections.FieldOpSet, Path: "v", Value: collections.FieldString(val)},
+				},
+			},
+			ack: AckVisible,
+		})
+	}
+
+	// 1. Batch [freshReq, staleReq]: staleReq must fail and NOT touch freshCol,
+	// while freshReq succeeds on freshCol.
+	fresh1 := mkItem(freshCol, "d1", "fresh_ok_1")
+	stale1 := mkItem(staleCol, "d2", "stale_should_fail_1")
+	applyMutateCombineBatch(srv, []*mutateCombineItem{fresh1, stale1})
+	fRes1 := <-fresh1.done
+	sRes1 := <-stale1.done
+	releaseMutateCombineItem(fresh1)
+	releaseMutateCombineItem(stale1)
+
+	if fRes1.err != nil || fRes1.res.ModifiedCount != 1 {
+		t.Fatalf("fresh1=(%+v, %v), want ModifiedCount=1 err=nil", fRes1.res, fRes1.err)
+	}
+	if sRes1.err == nil {
+		t.Fatal("stale1 unexpectedly succeeded against recreated collection")
+	}
+	if raw, err := freshCol.Get([]byte("d2")); err != nil || string(raw) != `{"_id":"d2","v":"init2"}` {
+		t.Fatalf("stale1 modified freshCol d2: raw=%q err=%v", string(raw), err)
+	}
+
+	// 2. Reverse order [staleReq, freshReq] (and direct applyMutateCombineWave defense-in-depth).
+	stale2 := mkItem(staleCol, "d2", "stale_should_fail_2")
+	fresh2 := mkItem(freshCol, "d1", "fresh_ok_2")
+	applyMutateCombineWave(srv, []*mutateCombineItem{stale2, fresh2})
+	sRes2 := <-stale2.done
+	fRes2 := <-fresh2.done
+	releaseMutateCombineItem(stale2)
+	releaseMutateCombineItem(fresh2)
+
+	if sRes2.err == nil {
+		t.Fatal("stale2 unexpectedly succeeded against recreated collection")
+	}
+	if fRes2.err != nil || fRes2.res.ModifiedCount != 1 {
+		t.Fatalf("fresh2=(%+v, %v), want ModifiedCount=1 err=nil", fRes2.res, fRes2.err)
+	}
+	if raw, err := freshCol.Get([]byte("d2")); err != nil || string(raw) != `{"_id":"d2","v":"init2"}` {
+		t.Fatalf("stale2 modified freshCol d2: raw=%q err=%v", string(raw), err)
+	}
+
+	// 3. Two distinct live handles to the same collection incarnation must still combine.
+	freshCol2, err := mgr.OpenCollection(collName)
+	if err != nil {
+		t.Fatalf("OpenCollection(fresh2): %v", err)
+	}
+	beforeBatches := srv.counters.snapshot()["mutate_combiner.batches_total"]
+	live1 := mkItem(freshCol, "d1", "live_combined_1")
+	live2 := mkItem(freshCol2, "d2", "live_combined_2")
+	applyMutateCombineBatch(srv, []*mutateCombineItem{live1, live2})
+	lRes1 := <-live1.done
+	lRes2 := <-live2.done
+	releaseMutateCombineItem(live1)
+	releaseMutateCombineItem(live2)
+
+	if lRes1.err != nil || lRes2.err != nil {
+		t.Fatalf("live distinct handles errs=(%v, %v)", lRes1.err, lRes2.err)
+	}
+	afterBatches := srv.counters.snapshot()["mutate_combiner.batches_total"]
+	if afterBatches <= beforeBatches {
+		t.Fatalf("expected two live handles to combine (batches_total=%d, before=%d)", afterBatches, beforeBatches)
+	}
+}
+
 func BenchmarkNativeWireConcurrentMutate(b *testing.B) {
 	ctx := context.Background()
 	formats := []collections.DocumentFormat{
