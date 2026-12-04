@@ -2276,7 +2276,7 @@ func TestReviewFixesRound11_BSONCoveringMinMaxBytesBoundAndStageShadowing(t *tes
 			GroupBy: &query.GroupBySpec{
 				Aggs: []query.AggSpec{{Name: "mn", Op: query.AggMin, Expr: query.Field("x")}},
 			},
-		}, query.QueryOptions{})
+		}, query.QueryOptions{NullSemantics: query.NullSemanticsMongo})
 		if err != nil {
 			t.Fatalf("MIN(x) on BSON failed: %v", err)
 		}

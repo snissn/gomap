@@ -1,6 +1,7 @@
 package query_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -1353,5 +1354,60 @@ func TestCompareForSortPreservesSQLBytesOrder(t *testing.T) {
 	}
 	if c := query.CompareForSort(query.BytesValue([]byte{255}), query.BytesValue([]byte{0, 0}), query.NullSemanticsMongo, false, false); c >= 0 {
 		t.Fatalf("Mongo CompareForSort({255}, {0,0}) got %d, want <0", c)
+	}
+}
+
+func TestSQLMinMaxPreservesLexicographicBytesOrder(t *testing.T) {
+	ctx := context.Background()
+	d, err := backenddb.Open(backenddb.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("open backend: %v", err)
+	}
+	mgr := collections.NewCollectionManager(d)
+	defer func() {
+		_ = mgr.Close()
+		_ = d.Close()
+	}()
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "sql_bin_minmax",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+	}); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	col, err := mgr.OpenCollection("sql_bin_minmax")
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	b1, _ := bson.Marshal(bson.D{{Key: "_id", Value: "a"}, {Key: "b", Value: bson.Binary{Subtype: 0, Data: []byte{255}}}})
+	b2, _ := bson.Marshal(bson.D{{Key: "_id", Value: "b"}, {Key: "b", Value: bson.Binary{Subtype: 0, Data: []byte{0, 0}}}})
+	if _, err := col.Insert([]byte("a"), b1); err != nil {
+		t.Fatalf("insert a: %v", err)
+	}
+	if _, err := col.Insert([]byte("b"), b2); err != nil {
+		t.Fatalf("insert b: %v", err)
+	}
+	cp, err := query.Compile(col, mgr, query.QueryPlan{
+		CollectionName: "sql_bin_minmax",
+		GroupBy: &query.GroupBySpec{
+			Aggs: []query.AggSpec{
+				{Name: "mn", Op: query.AggMin, Expr: query.Field("b")},
+				{Name: "mx", Op: query.AggMax, Expr: query.Field("b")},
+			},
+		},
+	}, query.QueryOptions{NullSemantics: query.NullSemanticsSQL})
+	if err != nil {
+		t.Fatalf("compile: %v", err)
+	}
+	res, err := cp.Execute(ctx)
+	if err != nil {
+		t.Fatalf("execute: %v", err)
+	}
+	if len(res.Rows) != 1 {
+		t.Fatalf("got %d rows, want 1", len(res.Rows))
+	}
+	mn := res.Rows[0].Values[0].Bytes
+	mx := res.Rows[0].Values[1].Bytes
+	if !bytes.Equal(mn, []byte{0, 0}) || !bytes.Equal(mx, []byte{255}) {
+		t.Fatalf("SQL MIN/MAX bytes got min=%v max=%v, want min=[0 0] max=[255]", mn, mx)
 	}
 }

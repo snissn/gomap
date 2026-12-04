@@ -547,7 +547,7 @@ func CompareValues(a, b Value, semantics NullSemantics) (int, bool) {
 			n = len(b.Elems)
 		}
 		for i := 0; i < n; i++ {
-			c, ok := CompareValues(a.Elems[i], b.Elems[i], NullSemanticsMongo)
+			c, ok := CompareValues(a.Elems[i], b.Elems[i], semantics)
 			if !ok || c != 0 {
 				return c, true
 			}
@@ -663,7 +663,7 @@ func ValuesEqualForGroup(a, b Value, semantics NullSemantics) bool {
 	if a.IsNullOrMissing() || b.IsNullOrMissing() {
 		return false
 	}
-	c, ok := CompareValues(a, b, NullSemanticsMongo)
+	c, ok := CompareValues(a, b, semantics)
 	return ok && c == 0
 }
 

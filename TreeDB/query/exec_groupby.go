@@ -384,7 +384,7 @@ func (t *arenaGroupTable) updateAggState(st *aggState, v Value) error {
 			st.hasVal = true
 			return nil
 		}
-		if cmp, ok := CompareValues(v, st.val, NullSemanticsMongo); ok && cmp < 0 {
+		if cmp, ok := CompareValues(v, st.val, t.semantics); ok && cmp < 0 {
 			cv, err := CloneValueInto(v, t.byteArena, t.valArena)
 			if err != nil {
 				return err
@@ -406,7 +406,7 @@ func (t *arenaGroupTable) updateAggState(st *aggState, v Value) error {
 			st.hasVal = true
 			return nil
 		}
-		if cmp, ok := CompareValues(v, st.val, NullSemanticsMongo); ok && cmp > 0 {
+		if cmp, ok := CompareValues(v, st.val, t.semantics); ok && cmp > 0 {
 			cv, err := CloneValueInto(v, t.byteArena, t.valArena)
 			if err != nil {
 				return err

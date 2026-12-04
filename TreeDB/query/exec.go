@@ -259,7 +259,7 @@ func (cp *CompiledPlan) execCoveringIndex(ctx context.Context, stats *ExecutionS
 					if !inc.IsNullOrMissing() {
 						if cur.IsNullOrMissing() {
 							dst[info.keyCount+ai] = inc
-						} else if cmp, ok := CompareValues(inc, cur, NullSemanticsMongo); ok && cmp < 0 {
+						} else if cmp, ok := CompareValues(inc, cur, cp.opts.NullSemantics); ok && cmp < 0 {
 							dst[info.keyCount+ai] = inc
 						}
 					}
@@ -267,7 +267,7 @@ func (cp *CompiledPlan) execCoveringIndex(ctx context.Context, stats *ExecutionS
 					if !inc.IsNullOrMissing() {
 						if cur.IsNullOrMissing() {
 							dst[info.keyCount+ai] = inc
-						} else if cmp, ok := CompareValues(inc, cur, NullSemanticsMongo); ok && cmp > 0 {
+						} else if cmp, ok := CompareValues(inc, cur, cp.opts.NullSemantics); ok && cmp > 0 {
 							dst[info.keyCount+ai] = inc
 						}
 					}
