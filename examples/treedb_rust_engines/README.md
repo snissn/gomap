@@ -39,3 +39,5 @@ compaction; RSS follows the final reopen and full verification.
 Separate optional `--trace` produces sync syscall counts for a small untimed
 fixture if strace is installed. `--crash` tests cleanly acknowledged data after
 killing the writer process, not after an OS reboot or power loss.
+
+[Hosted results, matrix, resource tradeoffs, and raw evidence](HOSTED-BENCHMARK.md).
