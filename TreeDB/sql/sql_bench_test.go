@@ -126,8 +126,8 @@ func BenchmarkTreeDBSQL(b *testing.B) {
 		defer func() { _ = db.Close() }()
 
 		const q = `SELECT dept, COUNT(*) AS cnt FROM emps_sidecar GROUP BY dept`
-		var route, idxs, preds, notes string
-		if err := db.QueryRow("EXPLAIN "+q).Scan(&route, &idxs, &preds, &notes); err != nil {
+		var engine, route, idxs, preds, notes string
+		if err := db.QueryRow("EXPLAIN "+q).Scan(&engine, &route, &idxs, &preds, &notes); err != nil {
 			b.Fatalf("EXPLAIN: %v", err)
 		}
 		if route != string(query.RouteColumnSidecar) {
@@ -213,8 +213,8 @@ func BenchmarkTreeDBSQL(b *testing.B) {
 		defer func() { _ = db.Close() }()
 
 		const q = `SELECT _id, dept, salary FROM emps_topn ORDER BY salary DESC LIMIT 20`
-		var route, idxs, preds, notes string
-		if err := db.QueryRow("EXPLAIN "+q).Scan(&route, &idxs, &preds, &notes); err != nil {
+		var engine, route, idxs, preds, notes string
+		if err := db.QueryRow("EXPLAIN "+q).Scan(&engine, &route, &idxs, &preds, &notes); err != nil {
 			b.Fatalf("EXPLAIN: %v", err)
 		}
 		if route != string(query.RouteLateMaterializedTopN) {
@@ -323,8 +323,8 @@ func BenchmarkTreeDBSQL(b *testing.B) {
 
 		qVec := []float32{1.0, 0.0, 0.2, 0.1, 0.2, 0.3, 0.4, 0.5}
 		const q = `SELECT _id, VECTOR_DISTANCE(embedding, ?) AS dist FROM vecs WHERE category = ? ORDER BY dist ASC LIMIT 10`
-		var route, idxs, preds, notes string
-		if err := db.QueryRow("EXPLAIN "+q, qVec, "books").Scan(&route, &idxs, &preds, &notes); err != nil {
+		var engine, route, idxs, preds, notes string
+		if err := db.QueryRow("EXPLAIN "+q, qVec, "books").Scan(&engine, &route, &idxs, &preds, &notes); err != nil {
 			b.Fatalf("EXPLAIN: %v", err)
 		}
 		if route != string(query.RouteVectorFilteredANN) {

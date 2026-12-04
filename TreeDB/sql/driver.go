@@ -395,9 +395,19 @@ func (c *sqlConn) execQueryAST(ctx context.Context, stmt Stmt, args []driver.Nam
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if _, ok := stmt.(*ShowTablesStmt); ok {
+		if len(args) != 0 {
+			return nil, fmt.Errorf("%w: SHOW TABLES takes no arguments, got %d", ErrSyntax, len(args))
+		}
+		tables, err := ListTables(ctx, c.connector.mgr)
+		if err != nil {
+			return nil, err
+		}
+		return &showTablesRows{tables: tables}, nil
+	}
 	sel, ok := stmt.(*SelectStmt)
 	if !ok {
-		return nil, fmt.Errorf("%w: Query requires a SELECT or EXPLAIN SELECT statement", ErrSyntax)
+		return nil, fmt.Errorf("%w: Query requires a SELECT, EXPLAIN SELECT, or SHOW TABLES statement", ErrSyntax)
 	}
 	if len(args) != sel.NumParam {
 		return nil, fmt.Errorf("%w: expected %d query arguments, got %d", ErrSyntax, sel.NumParam, len(args))
@@ -461,8 +471,26 @@ func (c *sqlConn) execDMLAST(ctx context.Context, stmt Stmt, args []driver.Named
 		}
 		return driver.RowsAffected(n), nil
 
+	case *CreateTableStmt:
+		if err := ExecCreateTable(ctx, c.connector.mgr, s); err != nil {
+			return nil, err
+		}
+		return driver.RowsAffected(0), nil
+
+	case *DropTableStmt:
+		if err := ExecDropTable(ctx, c.connector.mgr, s); err != nil {
+			return nil, err
+		}
+		return driver.RowsAffected(0), nil
+
+	case *CreateIndexStmt:
+		if err := ExecCreateIndex(ctx, c.connector.mgr, s); err != nil {
+			return nil, err
+		}
+		return driver.RowsAffected(0), nil
+
 	default:
-		return nil, fmt.Errorf("%w: Exec requires INSERT, UPDATE, or DELETE", ErrSyntax)
+		return nil, fmt.Errorf("%w: Exec requires INSERT, UPDATE, DELETE, CREATE, or DROP", ErrSyntax)
 	}
 }
 
@@ -493,6 +521,8 @@ func stmtNumParams(ast Stmt) int {
 		return n.NumParam
 	case *DeleteStmt:
 		return n.NumParam
+	case *CreateTableStmt, *DropTableStmt, *CreateIndexStmt, *ShowTablesStmt:
+		return 0
 	default:
 		return -1
 	}

@@ -1,0 +1,1016 @@
+package sql
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/snissn/gomap/TreeDB/collections"
+)
+
+// TableInfo describes one table returned by SHOW TABLES.
+type TableInfo struct {
+	Name              string
+	Engine            collections.CollectionEngine
+	PrimaryLayout     collections.PrimaryStorageLayout
+	DocumentFormat    collections.DocumentFormat
+	HasColumnSidecars bool
+	IndexCount        int64
+}
+
+type mappedSQLColumnType struct {
+	rowType      collections.RowColumnType
+	colStoreType collections.ColumnStoreValueType
+	isJSON       bool
+	isVector     bool
+}
+
+func mapSQLColumnType(col ColumnDef) (mappedSQLColumnType, error) {
+	switch strings.ToUpper(strings.TrimSpace(col.TypeName)) {
+	case "BIGINT", "INT8", "INT64", "INT", "INTEGER", "INT4", "SMALLINT", "INT2":
+		return mappedSQLColumnType{
+			rowType:      collections.RowColInt64,
+			colStoreType: collections.ColumnStoreValueInt64,
+		}, nil
+	case "UBIGINT", "UINT64", "UINT", "UINT32":
+		return mappedSQLColumnType{
+			rowType:      collections.RowColUint64,
+			colStoreType: collections.ColumnStoreValueUint64,
+		}, nil
+	case "DOUBLE", "DOUBLE PRECISION", "FLOAT8", "FLOAT64", "FLOAT", "REAL", "FLOAT4":
+		return mappedSQLColumnType{
+			rowType:      collections.RowColFloat64,
+			colStoreType: collections.ColumnStoreValueDouble,
+		}, nil
+	case "BOOL", "BOOLEAN":
+		return mappedSQLColumnType{
+			rowType:      collections.RowColBool,
+			colStoreType: collections.ColumnStoreValueBool,
+		}, nil
+	case "TEXT", "STRING", "VARCHAR", "CHAR":
+		return mappedSQLColumnType{
+			rowType:      collections.RowColString,
+			colStoreType: collections.ColumnStoreValueString,
+		}, nil
+	case "BYTEA", "BYTES", "BLOB", "BINARY", "VARBINARY":
+		return mappedSQLColumnType{
+			rowType:      collections.RowColBytes,
+			colStoreType: collections.ColumnStoreValueBytes,
+		}, nil
+	case "JSON", "JSONB":
+		return mappedSQLColumnType{
+			rowType: collections.RowColJSON,
+			isJSON:  true,
+		}, nil
+	case "VECTOR":
+		return mappedSQLColumnType{
+			rowType:      collections.RowColFloat32Vector,
+			colStoreType: collections.ColumnStoreValueFloat32Vector,
+			isVector:     true,
+		}, nil
+	default:
+		return mappedSQLColumnType{}, fmt.Errorf("treedb/sql: unsupported column type %q for column %q", col.TypeName, col.Name)
+	}
+}
+
+func parseDDLDocumentFormat(raw string) (collections.DocumentFormat, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "template-v1", "template_v1":
+		return collections.DocumentFormatTemplateV1, nil
+	case "json":
+		return collections.DocumentFormatJSON, nil
+	case "bson":
+		return collections.DocumentFormatBSON, nil
+	default:
+		return "", fmt.Errorf("treedb/sql: unsupported document_format %q (expected template-v1, json, or bson)", raw)
+	}
+}
+
+func parseDDLRetainedPayload(raw string) (collections.ColumnRetainedPayloadPolicy, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "none":
+		return collections.ColumnRetainedPayloadNone, nil
+	case "non-column", "non_column":
+		return collections.ColumnRetainedPayloadNonColumn, nil
+	case "full":
+		return collections.ColumnRetainedPayloadFull, nil
+	default:
+		return "", fmt.Errorf("treedb/sql: unsupported retained_payload %q (expected none, non-column, or full)", raw)
+	}
+}
+
+func parseDDLProfileSupport(raw string) (collections.ColumnStoreProfileSupport, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "durable-only", "durable_only":
+		return collections.ColumnStoreProfileDurableOnly, nil
+	case "benchmark-relaxed", "benchmark_relaxed":
+		return collections.ColumnStoreProfileBenchmarkRelaxed, nil
+	default:
+		return "", fmt.Errorf("treedb/sql: unsupported profile_support %q (expected durable-only or benchmark-relaxed)", raw)
+	}
+}
+
+func parseDDLVectorMetric(raw string) (collections.VectorMetric, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "cosine":
+		return collections.VectorMetricCosine, nil
+	case "l2", "euclidean":
+		return collections.VectorMetricL2, nil
+	case "ip", "inner_product", "dot":
+		return collections.VectorMetricInnerProduct, nil
+	default:
+		return 0, fmt.Errorf("treedb/sql: unsupported vector metric %q (expected cosine, l2, or ip)", raw)
+	}
+}
+
+func parseDDLBool(key, raw string) (bool, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "true", "1", "yes":
+		return true, nil
+	case "false", "0", "no":
+		return false, nil
+	default:
+		return false, fmt.Errorf("treedb/sql: option %q requires a boolean value, got %q", key, raw)
+	}
+}
+
+func parseDDLPositiveInt(key, raw string) (int, error) {
+	n, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil || n <= 0 {
+		return 0, fmt.Errorf("treedb/sql: option %q requires a positive integer, got %q", key, raw)
+	}
+	return n, nil
+}
+
+func parseDDLNonNegativeInt64(key, raw string) (int64, error) {
+	n, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+	if err != nil || n < 0 {
+		return 0, fmt.Errorf("treedb/sql: option %q requires a non-negative integer, got %q", key, raw)
+	}
+	return n, nil
+}
+
+func parseDDLSortKey(opt DDLOption) ([]collections.ColumnSortKey, error) {
+	var out []collections.ColumnSortKey
+	if opt.IsList {
+		for i, item := range opt.List {
+			col := strings.TrimSpace(item)
+			if col == "" {
+				return nil, fmt.Errorf("treedb/sql: sort_key entry cannot be empty")
+			}
+			dir := collections.ColumnSortAscending
+			if i < len(opt.Dirs) && opt.Dirs[i] {
+				dir = collections.ColumnSortDescending
+			}
+			out = append(out, collections.ColumnSortKey{Column: col, Direction: dir})
+		}
+		return out, nil
+	}
+	raw := strings.TrimSpace(opt.Value)
+	if raw == "" {
+		return nil, fmt.Errorf("treedb/sql: sort_key cannot be empty")
+	}
+	parts := strings.Split(raw, ",")
+	for _, part := range parts {
+		fields := strings.Fields(part)
+		if len(fields) == 0 || len(fields) > 2 {
+			return nil, fmt.Errorf("treedb/sql: invalid sort_key entry %q", strings.TrimSpace(part))
+		}
+		dir := collections.ColumnSortAscending
+		if len(fields) == 2 {
+			switch strings.ToUpper(fields[1]) {
+			case "ASC":
+				dir = collections.ColumnSortAscending
+			case "DESC":
+				dir = collections.ColumnSortDescending
+			default:
+				return nil, fmt.Errorf("treedb/sql: invalid sort_key direction %q", fields[1])
+			}
+		}
+		out = append(out, collections.ColumnSortKey{Column: fields[0], Direction: dir})
+	}
+	return out, nil
+}
+
+func parseDDLColumnNameList(opt DDLOption) ([]string, error) {
+	var items []string
+	if opt.IsList {
+		for i, item := range opt.List {
+			if i < len(opt.Dirs) && opt.Dirs[i] {
+				return nil, fmt.Errorf("treedb/sql: option %q does not accept sort directions", opt.Key)
+			}
+			col := strings.TrimSpace(item)
+			if col == "" {
+				return nil, fmt.Errorf("treedb/sql: option %q contains empty column name", opt.Key)
+			}
+			items = append(items, col)
+		}
+	} else {
+		raw := strings.TrimSpace(opt.Value)
+		if raw == "" {
+			return nil, fmt.Errorf("treedb/sql: option %q cannot be empty", opt.Key)
+		}
+		for _, part := range strings.Split(raw, ",") {
+			col := strings.TrimSpace(part)
+			if col == "" {
+				return nil, fmt.Errorf("treedb/sql: option %q contains empty column name", opt.Key)
+			}
+			items = append(items, col)
+		}
+	}
+	seen := make(map[string]struct{}, len(items))
+	for _, col := range items {
+		if _, dup := seen[col]; dup {
+			return nil, fmt.Errorf("treedb/sql: option %q has duplicate column %q", opt.Key, col)
+		}
+		seen[col] = struct{}{}
+	}
+	return items, nil
+}
+
+func tableExists(mgr *collections.CollectionManager, name string) (bool, error) {
+	if _, err := mgr.OpenCollection(name); err == nil {
+		return true, nil
+	} else if errors.Is(err, collections.ErrCollectionNotFound) {
+		return false, nil
+	}
+	metas, err := mgr.ListCollections()
+	if err != nil {
+		return false, err
+	}
+	for _, m := range metas {
+		if m.Name == name {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// ExecCreateTable executes a parsed CREATE TABLE statement against mgr.
+func ExecCreateTable(ctx context.Context, mgr *collections.CollectionManager, stmt *CreateTableStmt) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if mgr == nil {
+		return errors.New("treedb/sql: nil CollectionManager")
+	}
+	if stmt == nil {
+		return fmt.Errorf("%w: nil CREATE TABLE statement", ErrSyntax)
+	}
+	if err := collections.ValidateCollectionName(stmt.Name); err != nil {
+		return err
+	}
+
+	// Resolve collection engine preset.
+	var engine collections.CollectionEngine
+	if stmt.HasEngine {
+		parsed, err := collections.ParseCollectionEngine(stmt.Engine)
+		if err != nil {
+			return err
+		}
+		engine = parsed
+	} else if len(stmt.Columns) > 0 {
+		engine = collections.EngineRow
+	} else {
+		engine = collections.EngineDocument
+	}
+
+	// Parse and validate WITH (...) options fail-closed.
+	var (
+		cfg             collections.EnginePresetConfig
+		columnFilter    []string
+		hasColumnFilter bool
+		vectorField     string
+		hasVectorField  bool
+		vectorDim       int
+		hasVectorDim    bool
+		vectorMetric    collections.VectorMetric
+		hasVectorMetric bool
+	)
+	for _, opt := range stmt.Options {
+		switch opt.Key {
+		case "document_format":
+			if opt.IsList {
+				return fmt.Errorf("treedb/sql: option %q does not accept a list", opt.Key)
+			}
+			f, err := parseDDLDocumentFormat(opt.Value)
+			if err != nil {
+				return err
+			}
+			cfg.DocumentFormat = f
+		case "sort_key":
+			sk, err := parseDDLSortKey(opt)
+			if err != nil {
+				return err
+			}
+			cfg.SortKey = sk
+		case "retained_payload":
+			if opt.IsList {
+				return fmt.Errorf("treedb/sql: option %q does not accept a list", opt.Key)
+			}
+			rp, err := parseDDLRetainedPayload(opt.Value)
+			if err != nil {
+				return err
+			}
+			cfg.RetainedPayload = rp
+		case "columns":
+			cols, err := parseDDLColumnNameList(opt)
+			if err != nil {
+				return err
+			}
+			columnFilter = cols
+			hasColumnFilter = true
+		case "profile_support":
+			if opt.IsList {
+				return fmt.Errorf("treedb/sql: option %q does not accept a list", opt.Key)
+			}
+			ps, err := parseDDLProfileSupport(opt.Value)
+			if err != nil {
+				return err
+			}
+			cfg.ProfileSupport = ps
+		case "vector_field":
+			if opt.IsList {
+				return fmt.Errorf("treedb/sql: option %q does not accept a list", opt.Key)
+			}
+			if engine != collections.EngineVector {
+				return fmt.Errorf("treedb/sql: CREATE TABLE option %q is only valid for ENGINE = vector", opt.Key)
+			}
+			vf := strings.TrimSpace(opt.Value)
+			if vf == "" {
+				return fmt.Errorf("treedb/sql: option %q cannot be empty", opt.Key)
+			}
+			vectorField = vf
+			hasVectorField = true
+		case "vector_dim":
+			if opt.IsList {
+				return fmt.Errorf("treedb/sql: option %q does not accept a list", opt.Key)
+			}
+			if engine != collections.EngineVector {
+				return fmt.Errorf("treedb/sql: CREATE TABLE option %q is only valid for ENGINE = vector", opt.Key)
+			}
+			dim, err := parseDDLPositiveInt(opt.Key, opt.Value)
+			if err != nil {
+				return err
+			}
+			vectorDim = dim
+			hasVectorDim = true
+		case "metric":
+			if opt.IsList {
+				return fmt.Errorf("treedb/sql: option %q does not accept a list", opt.Key)
+			}
+			if engine != collections.EngineVector {
+				return fmt.Errorf("treedb/sql: CREATE TABLE option %q is only valid for ENGINE = vector", opt.Key)
+			}
+			m, err := parseDDLVectorMetric(opt.Value)
+			if err != nil {
+				return err
+			}
+			vectorMetric = m
+			hasVectorMetric = true
+		default:
+			return fmt.Errorf("treedb/sql: unsupported CREATE TABLE option %q", opt.Key)
+		}
+	}
+
+	// Validate declared columns & map SQL types fail-closed.
+	mappedCols := make([]mappedSQLColumnType, len(stmt.Columns))
+	colIdxByName := make(map[string]int, len(stmt.Columns))
+	for i, col := range stmt.Columns {
+		if _, dup := colIdxByName[col.Name]; dup {
+			return fmt.Errorf("treedb/sql: duplicate column %q in CREATE TABLE %q", col.Name, stmt.Name)
+		}
+		colIdxByName[col.Name] = i
+		mc, err := mapSQLColumnType(col)
+		if err != nil {
+			return err
+		}
+		mappedCols[i] = mc
+	}
+
+	buildRowSchema := func() *collections.RowSchema {
+		if len(stmt.Columns) == 0 {
+			return nil
+		}
+		cols := make([]collections.RowColumnDef, len(stmt.Columns))
+		for i, col := range stmt.Columns {
+			cols[i] = collections.RowColumnDef{
+				Name:       col.Name,
+				Type:       mappedCols[i].rowType,
+				Nullable:   col.Nullable,
+				PrimaryKey: col.PrimaryKey,
+			}
+		}
+		return &collections.RowSchema{Columns: cols}
+	}
+
+	buildColumnStoreCol := func(idx int) (collections.ColumnStoreColumn, error) {
+		col := stmt.Columns[idx]
+		mc := mappedCols[idx]
+		if mc.isJSON {
+			return collections.ColumnStoreColumn{}, fmt.Errorf("treedb/sql: column %q of type %s cannot be stored in typed column store", col.Name, col.TypeName)
+		}
+		out := collections.ColumnStoreColumn{
+			Name:      col.Name,
+			Path:      col.Name,
+			ValueType: mc.colStoreType,
+			Nullable:  col.Nullable,
+		}
+		if mc.colStoreType == collections.ColumnStoreValueString {
+			out.Dictionary = true
+		}
+		if mc.colStoreType == collections.ColumnStoreValueBytes {
+			out.Owner = collections.TypedStorageOwnerColumnPart
+		}
+		if mc.isVector {
+			dim := col.VectorDims
+			if dim > 0 && hasVectorDim && dim != vectorDim {
+				return collections.ColumnStoreColumn{}, fmt.Errorf("treedb/sql: column %q dimension %d conflicts with WITH vector_dim=%d", col.Name, dim, vectorDim)
+			}
+			if dim == 0 {
+				dim = vectorDim
+			}
+			if dim <= 0 {
+				return collections.ColumnStoreColumn{}, fmt.Errorf("treedb/sql: VECTOR column %q requires positive dimension (e.g. VECTOR(128)) or WITH (vector_dim = N)", col.Name)
+			}
+			out.VectorDims = dim
+		}
+		return out, nil
+	}
+
+	var initialVectorIndexes []collections.VectorIndexDefinition
+
+	switch engine {
+	case collections.EngineDocument:
+		if len(stmt.Columns) > 0 {
+			return fmt.Errorf("treedb/sql: ENGINE = document does not support typed column definitions (use ENGINE = row, column, hybrid, or vector)")
+		}
+		if hasColumnFilter {
+			return fmt.Errorf("treedb/sql: CREATE TABLE option \"columns\" is not supported for ENGINE = document")
+		}
+
+	case collections.EngineRow:
+		if hasColumnFilter {
+			return fmt.Errorf("treedb/sql: CREATE TABLE option \"columns\" is not supported for ENGINE = row")
+		}
+		if len(stmt.Columns) > 0 {
+			cfg.RowSchema = buildRowSchema()
+		}
+
+	case collections.EngineColumn:
+		if len(stmt.Columns) > 0 {
+			var indices []int
+			if hasColumnFilter {
+				for _, name := range columnFilter {
+					idx, ok := colIdxByName[name]
+					if !ok {
+						return fmt.Errorf("treedb/sql: WITH columns references undeclared column %q", name)
+					}
+					indices = append(indices, idx)
+				}
+			} else {
+				indices = make([]int, len(stmt.Columns))
+				for i := range stmt.Columns {
+					indices[i] = i
+				}
+			}
+			cfg.Columns = make([]collections.ColumnStoreColumn, 0, len(indices))
+			for _, idx := range indices {
+				c, err := buildColumnStoreCol(idx)
+				if err != nil {
+					return err
+				}
+				cfg.Columns = append(cfg.Columns, c)
+			}
+		} else if hasColumnFilter {
+			return fmt.Errorf("treedb/sql: WITH columns requires table column definitions")
+		}
+
+	case collections.EngineHybrid:
+		if len(stmt.Columns) > 0 {
+			if cfg.DocumentFormat == "" || cfg.DocumentFormat == collections.DocumentFormatTemplateV1 {
+				cfg.RowSchema = buildRowSchema()
+			}
+			var indices []int
+			if hasColumnFilter {
+				for _, name := range columnFilter {
+					idx, ok := colIdxByName[name]
+					if !ok {
+						return fmt.Errorf("treedb/sql: WITH columns references undeclared column %q", name)
+					}
+					indices = append(indices, idx)
+				}
+			} else {
+				for i := range stmt.Columns {
+					if !mappedCols[i].isJSON {
+						indices = append(indices, i)
+					}
+				}
+			}
+			cfg.Columns = make([]collections.ColumnStoreColumn, 0, len(indices))
+			for _, idx := range indices {
+				c, err := buildColumnStoreCol(idx)
+				if err != nil {
+					return err
+				}
+				cfg.Columns = append(cfg.Columns, c)
+			}
+		} else if hasColumnFilter {
+			return fmt.Errorf("treedb/sql: WITH columns requires table column definitions")
+		}
+
+	case collections.EngineVector:
+		if len(stmt.Columns) > 0 {
+			var indices []int
+			if hasColumnFilter {
+				for _, name := range columnFilter {
+					idx, ok := colIdxByName[name]
+					if !ok {
+						return fmt.Errorf("treedb/sql: WITH columns references undeclared column %q", name)
+					}
+					indices = append(indices, idx)
+				}
+			} else {
+				for i := range stmt.Columns {
+					if !mappedCols[i].isJSON {
+						indices = append(indices, i)
+					}
+				}
+			}
+			cfg.Columns = make([]collections.ColumnStoreColumn, 0, len(indices))
+			for _, idx := range indices {
+				c, err := buildColumnStoreCol(idx)
+				if err != nil {
+					return err
+				}
+				cfg.Columns = append(cfg.Columns, c)
+			}
+		} else if hasColumnFilter {
+			return fmt.Errorf("treedb/sql: WITH columns requires table column definitions")
+		}
+		if hasVectorMetric || hasVectorField {
+			fieldName := vectorField
+			dim := vectorDim
+			if fieldName == "" {
+				vecIdx := -1
+				for i := range stmt.Columns {
+					if mappedCols[i].isVector {
+						if vecIdx >= 0 {
+							return fmt.Errorf("treedb/sql: ENGINE = vector WITH (metric = ...) is ambiguous with multiple VECTOR columns (specify vector_field)")
+						}
+						vecIdx = i
+					}
+				}
+				if vecIdx < 0 {
+					return fmt.Errorf("treedb/sql: ENGINE = vector WITH (metric = ...) requires a VECTOR column or vector_field option")
+				}
+				fieldName = stmt.Columns[vecIdx].Name
+				if stmt.Columns[vecIdx].VectorDims > 0 {
+					dim = stmt.Columns[vecIdx].VectorDims
+				}
+			} else if idx, ok := colIdxByName[fieldName]; ok && stmt.Columns[idx].VectorDims > 0 {
+				if dim > 0 && dim != stmt.Columns[idx].VectorDims {
+					return fmt.Errorf("treedb/sql: vector_dim=%d conflicts with column %q dimension %d", dim, fieldName, stmt.Columns[idx].VectorDims)
+				}
+				dim = stmt.Columns[idx].VectorDims
+			}
+			if dim <= 0 {
+				return fmt.Errorf("treedb/sql: ENGINE = vector index on %q requires positive dimension (VECTOR(N) or WITH vector_dim = N)", fieldName)
+			}
+			metric := collections.VectorMetricCosine
+			if hasVectorMetric {
+				metric = vectorMetric
+			}
+			initialVectorIndexes = []collections.VectorIndexDefinition{
+				{
+					Name:       "vec_" + fieldName,
+					Field:      fieldName,
+					Dimensions: dim,
+					Metric:     metric,
+				},
+			}
+		}
+	}
+
+	opts, err := collections.CollectionOptionsForEngine(engine, cfg)
+	if err != nil {
+		return err
+	}
+
+	// If IF NOT EXISTS was requested and the table already exists, return no-op.
+	if stmt.IfNotExists {
+		exists, err := tableExists(mgr, stmt.Name)
+		if err != nil {
+			return err
+		}
+		if exists {
+			return nil
+		}
+	}
+
+	meta := collections.CollectionMeta{
+		Name:          stmt.Name,
+		Options:       opts,
+		VectorIndexes: initialVectorIndexes,
+	}
+	_, existed, err := mgr.CreateCollectionWithStatus(meta)
+	if err != nil {
+		return err
+	}
+	if existed {
+		if stmt.IfNotExists {
+			return nil
+		}
+		return fmt.Errorf("treedb/sql: table %q already exists", stmt.Name)
+	}
+
+	// Fail closed if a column-store / hybrid table was created on a DB without
+	// Command WAL v1 + durable mode, rolling back the newly created catalog entry.
+	if opts.ColumnStore != nil || opts.ColumnSidecars != nil {
+		col, preErr := mgr.OpenCollection(stmt.Name)
+		if preErr == nil {
+			preErr = col.PreflightCommandWALMutation(collections.ColumnPublishOperationInsert)
+		}
+		if preErr != nil {
+			_, _ = mgr.DropCollection(stmt.Name)
+			return fmt.Errorf("treedb/sql: CREATE TABLE %q ENGINE = %s requires Command WAL v1 on a durable backend: %w", stmt.Name, engine, preErr)
+		}
+	}
+
+	return nil
+}
+
+// ExecDropTable executes a parsed DROP TABLE [IF EXISTS] statement against mgr.
+func ExecDropTable(ctx context.Context, mgr *collections.CollectionManager, stmt *DropTableStmt) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if mgr == nil {
+		return errors.New("treedb/sql: nil CollectionManager")
+	}
+	if stmt == nil {
+		return fmt.Errorf("%w: nil DROP TABLE statement", ErrSyntax)
+	}
+	dropped, err := mgr.DropCollection(stmt.Name)
+	if err != nil {
+		return err
+	}
+	if !dropped && !stmt.IfExists {
+		return fmt.Errorf("%w: table %q does not exist", collections.ErrCollectionNotFound, stmt.Name)
+	}
+	return nil
+}
+
+// ExecCreateIndex executes a parsed CREATE [UNIQUE|TEXT|VECTOR] INDEX statement against mgr.
+func ExecCreateIndex(ctx context.Context, mgr *collections.CollectionManager, stmt *CreateIndexStmt) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if mgr == nil {
+		return errors.New("treedb/sql: nil CollectionManager")
+	}
+	if stmt == nil {
+		return fmt.Errorf("%w: nil CREATE INDEX statement", ErrSyntax)
+	}
+	col, err := mgr.OpenCollection(stmt.Table)
+	if err != nil {
+		return err
+	}
+	meta := col.Meta()
+
+	switch stmt.Kind {
+	case IndexKindBTree:
+		if stmt.IfNotExists {
+			for _, existing := range meta.Indexes {
+				if existing.Name == stmt.Name {
+					return nil
+				}
+			}
+		}
+		var (
+			valueType  collections.IndexValueType
+			hasValType bool
+			sparse     bool
+			multiKey   bool
+			ttlSecs    *int64
+		)
+		for _, opt := range stmt.Options {
+			if opt.IsList {
+				return fmt.Errorf("treedb/sql: CREATE INDEX option %q does not accept a list", opt.Key)
+			}
+			switch opt.Key {
+			case "value_type":
+				switch strings.ToLower(strings.TrimSpace(opt.Value)) {
+				case "string":
+					valueType = collections.IndexValueString
+				case "bool":
+					valueType = collections.IndexValueBool
+				case "int64":
+					valueType = collections.IndexValueInt64
+				case "double":
+					valueType = collections.IndexValueDouble
+				case "bson-ordered-v2", "bson_ordered_v2":
+					valueType = collections.IndexValueBSONOrderedV2
+				default:
+					return fmt.Errorf("treedb/sql: unsupported index value_type %q", opt.Value)
+				}
+				hasValType = true
+			case "sparse":
+				v, err := parseDDLBool(opt.Key, opt.Value)
+				if err != nil {
+					return err
+				}
+				sparse = v
+			case "multi_key":
+				v, err := parseDDLBool(opt.Key, opt.Value)
+				if err != nil {
+					return err
+				}
+				multiKey = v
+			case "expire_after_seconds":
+				v, err := parseDDLNonNegativeInt64(opt.Key, opt.Value)
+				if err != nil {
+					return err
+				}
+				ttlSecs = &v
+			default:
+				return fmt.Errorf("treedb/sql: unsupported CREATE INDEX option %q", opt.Key)
+			}
+		}
+
+		components := make([]collections.IndexComponent, len(stmt.Columns))
+		for i, c := range stmt.Columns {
+			dir := collections.IndexDirectionAscending
+			if c.Desc {
+				dir = collections.IndexDirectionDescending
+			}
+			components[i] = collections.IndexComponent{
+				Field:     c.Column,
+				Direction: dir,
+			}
+		}
+
+		if !hasValType {
+			valueType = collections.IndexValueBSONOrderedV2
+			if len(components) == 1 && components[0].Direction == collections.IndexDirectionAscending && meta.Options.RowSchema != nil {
+				for _, rc := range meta.Options.RowSchema.Columns {
+					if rc.Name == components[0].Field {
+						switch rc.Type {
+						case collections.RowColInt64:
+							valueType = collections.IndexValueInt64
+						case collections.RowColFloat64:
+							valueType = collections.IndexValueDouble
+						case collections.RowColBool:
+							valueType = collections.IndexValueBool
+						case collections.RowColString:
+							valueType = collections.IndexValueString
+						}
+						break
+					}
+				}
+			}
+		}
+
+		def := collections.IndexDefinition{
+			Name:               stmt.Name,
+			Field:              components[0].Field,
+			ValueType:          valueType,
+			Unique:             stmt.Unique,
+			MultiKey:           multiKey,
+			Sparse:             sparse,
+			ExpireAfterSeconds: ttlSecs,
+		}
+		if valueType == collections.IndexValueBSONOrderedV2 || len(components) > 1 || components[0].Direction == collections.IndexDirectionDescending {
+			def.Components = components
+		}
+		if _, err := col.CreateIndex(def); err != nil {
+			return err
+		}
+		return nil
+
+	case IndexKindText:
+		if stmt.Unique {
+			return fmt.Errorf("%w: TEXT index cannot be UNIQUE", ErrSyntax)
+		}
+		if stmt.IfNotExists {
+			for _, existing := range meta.TextIndexes {
+				if existing.Name == stmt.Name {
+					return nil
+				}
+			}
+		}
+		fields := make([]collections.TextIndexField, len(stmt.Columns))
+		for i, c := range stmt.Columns {
+			if c.Desc {
+				return fmt.Errorf("%w: TEXT index column %q cannot specify DESC", ErrSyntax, c.Column)
+			}
+			fields[i] = collections.TextIndexField{Field: c.Column, Weight: 1.0}
+		}
+		def := collections.TextIndexDefinition{
+			Name:   stmt.Name,
+			Fields: fields,
+		}
+		for _, opt := range stmt.Options {
+			if opt.IsList {
+				return fmt.Errorf("treedb/sql: CREATE TEXT INDEX option %q does not accept a list", opt.Key)
+			}
+			switch opt.Key {
+			case "analyzer":
+				def.Analyzer = collections.TextAnalyzer(strings.ToLower(strings.TrimSpace(opt.Value)))
+			case "store_positions":
+				v, err := parseDDLBool(opt.Key, opt.Value)
+				if err != nil {
+					return err
+				}
+				def.StorePositions = v
+			case "store_offsets":
+				v, err := parseDDLBool(opt.Key, opt.Value)
+				if err != nil {
+					return err
+				}
+				def.StoreOffsets = v
+			case "max_token_bytes":
+				n, err := parseDDLPositiveInt(opt.Key, opt.Value)
+				if err != nil {
+					return err
+				}
+				if def.AnalyzerOptions == nil {
+					def.AnalyzerOptions = &collections.TextAnalyzerOptions{}
+				}
+				def.AnalyzerOptions.MaxTokenBytes = n
+			case "version":
+				def.Version = collections.TextIndexVersion(strings.ToLower(strings.TrimSpace(opt.Value)))
+			default:
+				return fmt.Errorf("treedb/sql: unsupported CREATE TEXT INDEX option %q", opt.Key)
+			}
+		}
+		if _, _, err := col.CreateTextIndex(def); err != nil {
+			return err
+		}
+		return nil
+
+	case IndexKindVector:
+		if stmt.Unique {
+			return fmt.Errorf("%w: VECTOR index cannot be UNIQUE", ErrSyntax)
+		}
+		if len(stmt.Columns) != 1 {
+			return fmt.Errorf("%w: VECTOR index requires exactly one column, got %d", ErrSyntax, len(stmt.Columns))
+		}
+		if stmt.Columns[0].Desc {
+			return fmt.Errorf("%w: VECTOR index column %q cannot specify DESC", ErrSyntax, stmt.Columns[0].Column)
+		}
+		if stmt.IfNotExists {
+			for _, existing := range meta.VectorIndexes {
+				if existing.Name == stmt.Name {
+					return nil
+				}
+			}
+		}
+		def := collections.VectorIndexDefinition{
+			Name:   stmt.Name,
+			Field:  stmt.Columns[0].Column,
+			Metric: collections.VectorMetricCosine,
+		}
+		for _, opt := range stmt.Options {
+			if opt.IsList {
+				return fmt.Errorf("treedb/sql: CREATE VECTOR INDEX option %q does not accept a list", opt.Key)
+			}
+			switch opt.Key {
+			case "dimensions", "dim", "vector_dim":
+				n, err := parseDDLPositiveInt(opt.Key, opt.Value)
+				if err != nil {
+					return err
+				}
+				def.Dimensions = n
+			case "metric":
+				m, err := parseDDLVectorMetric(opt.Value)
+				if err != nil {
+					return err
+				}
+				def.Metric = m
+			case "strategy":
+				def.Strategy = collections.VectorIndexStrategy(strings.ToLower(strings.TrimSpace(opt.Value)))
+			case "m":
+				n, err := parseDDLPositiveInt(opt.Key, opt.Value)
+				if err != nil {
+					return err
+				}
+				def.M = n
+			case "ef_construction":
+				n, err := parseDDLPositiveInt(opt.Key, opt.Value)
+				if err != nil {
+					return err
+				}
+				def.EfConstruction = n
+			case "ef_search":
+				n, err := parseDDLPositiveInt(opt.Key, opt.Value)
+				if err != nil {
+					return err
+				}
+				def.EfSearch = n
+			case "online_delta_max_vectors":
+				n, err := parseDDLPositiveInt(opt.Key, opt.Value)
+				if err != nil {
+					return err
+				}
+				def.OnlineDeltaMaxVectors = n
+			default:
+				return fmt.Errorf("treedb/sql: unsupported CREATE VECTOR INDEX option %q", opt.Key)
+			}
+		}
+		if def.Dimensions <= 0 && meta.Options.ColumnStore != nil {
+			for _, c := range meta.Options.ColumnStore.Columns {
+				if (c.Name == def.Field || c.Path == def.Field) && c.VectorDims > 0 {
+					def.Dimensions = c.VectorDims
+					break
+				}
+			}
+		}
+		if def.Dimensions <= 0 {
+			return fmt.Errorf("treedb/sql: CREATE VECTOR INDEX %q requires WITH (dimensions = N)", stmt.Name)
+		}
+		if _, err := col.CreateVectorIndex(def); err != nil {
+			return err
+		}
+		return nil
+
+	default:
+		return fmt.Errorf("%w: unsupported index kind", ErrUnsupportedSQL)
+	}
+}
+
+// ListTables returns sorted metadata for all collections in mgr for SHOW TABLES.
+func ListTables(ctx context.Context, mgr *collections.CollectionManager) ([]TableInfo, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if mgr == nil {
+		return nil, errors.New("treedb/sql: nil CollectionManager")
+	}
+	metas, err := mgr.ListCollections()
+	if err != nil {
+		return nil, err
+	}
+	slices.SortFunc(metas, func(a, b collections.CollectionMeta) int {
+		return strings.Compare(a.Name, b.Name)
+	})
+
+	out := make([]TableInfo, 0, len(metas))
+	for _, meta := range metas {
+		var summary collections.StorageLayoutSummary
+		if col, openErr := mgr.OpenCollection(meta.Name); openErr == nil {
+			summary = col.StorageLayoutSummary()
+		} else {
+			summary = fallbackStorageLayoutSummary(meta)
+		}
+		out = append(out, TableInfo{
+			Name:              meta.Name,
+			Engine:            collections.InferCollectionEngine(meta),
+			PrimaryLayout:     summary.PrimaryLayout,
+			DocumentFormat:    summary.DocumentFormat,
+			HasColumnSidecars: summary.HasColumnSidecars,
+			IndexCount:        int64(len(meta.Indexes) + len(meta.TextIndexes) + len(meta.VectorIndexes)),
+		})
+	}
+	return out, nil
+}
+
+func fallbackStorageLayoutSummary(meta collections.CollectionMeta) collections.StorageLayoutSummary {
+	engine := collections.InferCollectionEngine(meta)
+	docFmt := meta.Options.DocumentFormat
+	if docFmt == collections.DocumentFormatDefault {
+		switch engine {
+		case collections.EngineDocument, collections.EngineRow, collections.EngineHybrid:
+			if meta.Options.Engine != collections.EngineDefault {
+				docFmt = collections.DocumentFormatTemplateV1
+			} else {
+				docFmt = collections.DocumentFormatJSON
+			}
+		default:
+			docFmt = collections.DocumentFormatJSON
+		}
+	}
+	summary := collections.StorageLayoutSummary{
+		Engine:         engine,
+		PrimaryLayout:  collections.PrimaryLayoutRow,
+		DocumentFormat: docFmt,
+	}
+	if meta.Options.PrimaryLayout == collections.PrimaryLayoutColumnShredded {
+		summary.PrimaryLayout = collections.PrimaryLayoutColumnShredded
+	}
+	if cfg := meta.Options.ColumnStore; cfg != nil && cfg.Enabled {
+		if cfg.RetainedPayload == collections.ColumnRetainedPayloadFull {
+			summary.PrimaryLayout = collections.PrimaryLayoutRow
+			summary.HasColumnSidecars = true
+		} else {
+			summary.PrimaryLayout = collections.PrimaryLayoutColumnShredded
+		}
+	} else if meta.Options.ColumnSidecars != nil {
+		summary.PrimaryLayout = collections.PrimaryLayoutRow
+		summary.HasColumnSidecars = true
+	}
+	return summary
+}

@@ -9,7 +9,7 @@ import (
 
 var (
 	// ErrUnsupportedSQL is returned fail-closed for unsupported SQL constructs
-	// (subqueries, CTEs, window functions, RIGHT/FULL joins, DDL, multi-statement batches).
+	// (subqueries, CTEs, window functions, RIGHT/FULL joins, ALTER/TRUNCATE/unsupported DDL, multi-statement batches).
 	ErrUnsupportedSQL = errors.New("treedb/sql: unsupported SQL construct")
 
 	// ErrSyntax is returned when SQL input cannot be parsed.
@@ -122,6 +122,85 @@ type DeleteStmt struct {
 }
 
 func (*DeleteStmt) stmtNode() {}
+
+// ColumnDef declares one typed column in a CREATE TABLE statement.
+type ColumnDef struct {
+	Name       string
+	TypeName   string // normalized uppercase SQL type name
+	VectorDims int    // optional positive dimension for VECTOR(N) / FLOAT32[N]
+	Nullable   bool   // true unless NOT NULL or PRIMARY KEY is specified
+	PrimaryKey bool
+}
+
+// DDLOption represents one key = value option inside a WITH (...) DDL clause.
+type DDLOption struct {
+	Key    string   // normalized lowercase option key
+	Value  string   // scalar value when !IsList
+	List   []string // list elements when IsList
+	Dirs   []bool   // optional DESC flags aligned with List
+	IsList bool
+}
+
+// CreateTableStmt represents:
+// CREATE TABLE [IF NOT EXISTS] name [(col type [NOT NULL | NULL] [PRIMARY KEY], ...)]
+//
+//	[ENGINE = document|row|column|hybrid|vector]
+//	[WITH (key = val, ...)]
+type CreateTableStmt struct {
+	Name        string
+	IfNotExists bool
+	Columns     []ColumnDef
+	Engine      string
+	HasEngine   bool
+	Options     []DDLOption
+}
+
+func (*CreateTableStmt) stmtNode() {}
+
+// DropTableStmt represents DROP TABLE [IF EXISTS] name.
+type DropTableStmt struct {
+	Name     string
+	IfExists bool
+}
+
+func (*DropTableStmt) stmtNode() {}
+
+// IndexKind classifies the physical index family declared by CREATE INDEX.
+type IndexKind uint8
+
+const (
+	IndexKindBTree IndexKind = iota
+	IndexKindText
+	IndexKindVector
+)
+
+// IndexColumnSpec represents one column (or dotted field path) and optional
+// direction in a CREATE INDEX statement.
+type IndexColumnSpec struct {
+	Column string
+	Desc   bool
+}
+
+// CreateIndexStmt represents:
+// CREATE [UNIQUE | TEXT | VECTOR] INDEX [IF NOT EXISTS] name
+//
+//	ON table (col [ASC|DESC], ...) [WITH (key = val, ...)]
+type CreateIndexStmt struct {
+	Name        string
+	Table       string
+	Kind        IndexKind
+	Unique      bool
+	IfNotExists bool
+	Columns     []IndexColumnSpec
+	Options     []DDLOption
+}
+
+func (*CreateIndexStmt) stmtNode() {}
+
+// ShowTablesStmt represents SHOW TABLES.
+type ShowTablesStmt struct{}
+
+func (*ShowTablesStmt) stmtNode() {}
 
 // IdentExpr represents a simple or dotted identifier path (e.g. user.country or "user.country").
 type IdentExpr struct {

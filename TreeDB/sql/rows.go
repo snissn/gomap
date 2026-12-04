@@ -17,7 +17,7 @@ type explainRows struct {
 }
 
 func (r *explainRows) Columns() []string {
-	return []string{"route", "selected_indexes", "pushed_predicates", "notes"}
+	return []string{"engine", "route", "selected_indexes", "pushed_predicates", "notes"}
 }
 
 func (r *explainRows) Close() error {
@@ -30,10 +30,40 @@ func (r *explainRows) Next(dest []driver.Value) error {
 		return io.EOF
 	}
 	r.done = true
-	dest[0] = string(r.plan.Route)
-	dest[1] = strings.Join(r.plan.SelectedIndexes, ",")
-	dest[2] = strings.Join(r.plan.PushedPredicates, ",")
-	dest[3] = strings.Join(r.plan.Notes, "; ")
+	dest[0] = string(r.plan.Engine)
+	dest[1] = string(r.plan.Route)
+	dest[2] = strings.Join(r.plan.SelectedIndexes, ",")
+	dest[3] = strings.Join(r.plan.PushedPredicates, ",")
+	dest[4] = strings.Join(r.plan.Notes, "; ")
+	return nil
+}
+
+type showTablesRows struct {
+	tables []TableInfo
+	pos    int
+}
+
+func (r *showTablesRows) Columns() []string {
+	return []string{"name", "engine", "primary_layout", "document_format", "has_column_sidecars", "index_count"}
+}
+
+func (r *showTablesRows) Close() error {
+	r.pos = len(r.tables)
+	return nil
+}
+
+func (r *showTablesRows) Next(dest []driver.Value) error {
+	if r.pos >= len(r.tables) {
+		return io.EOF
+	}
+	t := r.tables[r.pos]
+	r.pos++
+	dest[0] = t.Name
+	dest[1] = string(t.Engine)
+	dest[2] = string(t.PrimaryLayout)
+	dest[3] = string(t.DocumentFormat)
+	dest[4] = t.HasColumnSidecars
+	dest[5] = t.IndexCount
 	return nil
 }
 

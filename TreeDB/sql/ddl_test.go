@@ -1,0 +1,736 @@
+package sql_test
+
+import (
+	"bytes"
+	"context"
+	stdsql "database/sql"
+	"errors"
+	"strings"
+	"testing"
+
+	treedb "github.com/snissn/gomap/TreeDB"
+	"github.com/snissn/gomap/TreeDB/collections"
+	backenddb "github.com/snissn/gomap/TreeDB/db"
+	"github.com/snissn/gomap/TreeDB/query"
+	tdbsql "github.com/snissn/gomap/TreeDB/sql"
+)
+
+func openCommandWALTestManager(t testing.TB, dir string) (*collections.CollectionManager, func()) {
+	t.Helper()
+	if err := backenddb.SaveFormatConfig(dir, backenddb.FormatConfig{
+		RequiredFeatures: []string{backenddb.RequiredFeatureCommandWALV1},
+	}); err != nil {
+		t.Fatalf("SaveFormatConfig: %v", err)
+	}
+	d, err := backenddb.Open(backenddb.Options{
+		Dir:        dir,
+		Durability: backenddb.DurabilityDurable,
+	})
+	if err != nil {
+		t.Fatalf("open command-wal backend: %v", err)
+	}
+	mgr := collections.NewCollectionManager(d)
+	return mgr, func() {
+		_ = mgr.Close()
+		_ = d.Close()
+	}
+}
+
+func openNonWALBackendTestManager(t testing.TB, dir string) (*collections.CollectionManager, func()) {
+	t.Helper()
+	d, err := backenddb.Open(backenddb.Options{
+		Dir:        dir,
+		Durability: backenddb.DurabilityDurable,
+	})
+	if err != nil {
+		t.Fatalf("open non-wal backend: %v", err)
+	}
+	mgr := collections.NewCollectionManager(d)
+	return mgr, func() {
+		_ = mgr.Close()
+		_ = d.Close()
+	}
+}
+
+type showTableRow struct {
+	name              string
+	engine            string
+	primaryLayout     string
+	documentFormat    string
+	hasColumnSidecars bool
+	indexCount        int64
+}
+
+func queryShowTables(t testing.TB, db *stdsql.DB) []showTableRow {
+	t.Helper()
+	rows, err := db.Query(`SHOW TABLES`)
+	if err != nil {
+		t.Fatalf("SHOW TABLES: %v", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	cols, err := rows.Columns()
+	if err != nil {
+		t.Fatalf("SHOW TABLES Columns: %v", err)
+	}
+	wantCols := []string{"name", "engine", "primary_layout", "document_format", "has_column_sidecars", "index_count"}
+	if len(cols) != len(wantCols) {
+		t.Fatalf("SHOW TABLES columns=%v, want %v", cols, wantCols)
+	}
+	for i := range wantCols {
+		if cols[i] != wantCols[i] {
+			t.Fatalf("SHOW TABLES column[%d]=%q, want %q", i, cols[i], wantCols[i])
+		}
+	}
+
+	var out []showTableRow
+	for rows.Next() {
+		var r showTableRow
+		if err := rows.Scan(&r.name, &r.engine, &r.primaryLayout, &r.documentFormat, &r.hasColumnSidecars, &r.indexCount); err != nil {
+			t.Fatalf("SHOW TABLES scan: %v", err)
+		}
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("SHOW TABLES rows.Err: %v", err)
+	}
+	return out
+}
+
+func TestSQLDDLAllFiveEnginesLifecycleAndExplain(t *testing.T) {
+	mgr, cleanup := openCommandWALTestManager(t, t.TempDir())
+	defer cleanup()
+
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	// 1. ENGINE = document
+	if _, err := db.Exec(`CREATE TABLE docs ENGINE = document WITH (document_format = 'template-v1')`); err != nil {
+		t.Fatalf("CREATE TABLE docs: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO docs (_id, title, views) VALUES ('d1', 'hello', 10), ('d2', 'world', 20)`); err != nil {
+		t.Fatalf("INSERT docs: %v", err)
+	}
+	var docEngine, docRoute, docIdxs, docPreds, docNotes string
+	if err := db.QueryRow(`EXPLAIN SELECT _id, title FROM docs WHERE views >= 15`).Scan(&docEngine, &docRoute, &docIdxs, &docPreds, &docNotes); err != nil {
+		t.Fatalf("EXPLAIN docs: %v", err)
+	}
+	if docEngine != string(collections.EngineDocument) || docRoute != string(query.RouteParallelProjectedScan) {
+		t.Fatalf("EXPLAIN docs got engine=%q route=%q, want document / parallel_projected_scan", docEngine, docRoute)
+	}
+	var gotTitle string
+	if err := db.QueryRow(`SELECT title FROM docs WHERE views >= 15`).Scan(&gotTitle); err != nil || gotTitle != "world" {
+		t.Fatalf("SELECT docs got %q err=%v, want world", gotTitle, err)
+	}
+
+	// 2. ENGINE = row (strict RowSchema with native TD1D types + PK + NOT NULL + BYTEA + JSON + VECTOR)
+	if _, err := db.Exec(`CREATE TABLE users (
+		id BIGINT PRIMARY KEY,
+		uid UINT64 NOT NULL,
+		name TEXT NOT NULL,
+		score DOUBLE,
+		active BOOL NOT NULL,
+		payload BYTEA,
+		meta JSON,
+		emb VECTOR(4)
+	) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE users: %v", err)
+	}
+	rawBytes := []byte{0x00, 0x01, 0xfe, 0xff}
+	vec := []float32{1.0, 0.5, 0.25, 0.0}
+	if _, err := db.Exec(
+		`INSERT INTO users (id, uid, name, score, active, payload, meta, emb) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		int64(101), int64(500), "Alice", 98.5, true, rawBytes, `{"tier":"gold"}`, vec,
+	); err != nil {
+		t.Fatalf("INSERT users: %v", err)
+	}
+	if _, err := db.Exec(
+		`INSERT INTO users (id, uid, name, score, active) VALUES (?, ?, ?, NULL, ?)`,
+		int64(102), int64(501), "Bob", false,
+	); err != nil {
+		t.Fatalf("INSERT users nullable: %v", err)
+	}
+	// Fail closed on NOT NULL violation in strict RowSchema.
+	if _, err := db.Exec(`INSERT INTO users (id, uid, name, active) VALUES (103, 502, NULL, true)`); err == nil {
+		t.Fatalf("expected NOT NULL failure on ENGINE = row")
+	}
+	// Fail closed on unknown column in strict RowSchema.
+	if _, err := db.Exec(`INSERT INTO users (id, uid, name, active, unknown_col) VALUES (104, 503, 'Eve', true, 1)`); err == nil {
+		t.Fatalf("expected unknown column failure on ENGINE = row")
+	}
+
+	var rowEngine, rowRoute, rowIdxs, rowPreds, rowNotes string
+	if err := db.QueryRow(`EXPLAIN SELECT id, name, payload FROM users WHERE active = true`).Scan(&rowEngine, &rowRoute, &rowIdxs, &rowPreds, &rowNotes); err != nil {
+		t.Fatalf("EXPLAIN users: %v", err)
+	}
+	if rowEngine != string(collections.EngineRow) || rowRoute != string(query.RouteParallelProjectedScan) {
+		t.Fatalf("EXPLAIN users got engine=%q route=%q, want row / parallel_projected_scan", rowEngine, rowRoute)
+	}
+	var gotID int64
+	var gotName string
+	var gotPayload []byte
+	if err := db.QueryRow(`SELECT id, name, payload FROM users WHERE active = true`).Scan(&gotID, &gotName, &gotPayload); err != nil {
+		t.Fatalf("SELECT users: %v", err)
+	}
+	if gotID != 101 || gotName != "Alice" || !bytes.Equal(gotPayload, rawBytes) {
+		t.Fatalf("SELECT users mismatch: id=%d name=%q payload=%x", gotID, gotName, gotPayload)
+	}
+	// UPDATE and DELETE on ENGINE = row.
+	if _, err := db.Exec(`UPDATE users SET score = 99.5 WHERE _id = '101'`); err != nil {
+		t.Fatalf("UPDATE users: %v", err)
+	}
+	var gotScore float64
+	if err := db.QueryRow(`SELECT score FROM users WHERE id = 101`).Scan(&gotScore); err != nil || gotScore != 99.5 {
+		t.Fatalf("SELECT updated score got %v err=%v, want 99.5", gotScore, err)
+	}
+	if _, err := db.Exec(`DELETE FROM users WHERE _id = '102'`); err != nil {
+		t.Fatalf("DELETE users: %v", err)
+	}
+
+	// 3. ENGINE = column
+	if _, err := db.Exec(`CREATE TABLE metrics (
+		dept TEXT NOT NULL,
+		salary BIGINT NOT NULL
+	) ENGINE = column WITH (sort_key = 'dept', retained_payload = 'non-column')`); err != nil {
+		t.Fatalf("CREATE TABLE metrics: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO metrics (_id, dept, salary) VALUES ('m1', 'eng', 100), ('m2', 'eng', 200), ('m3', 'sales', 80)`); err != nil {
+		t.Fatalf("INSERT metrics: %v", err)
+	}
+	var colEngine, colRoute, colIdxs, colPreds, colNotes string
+	if err := db.QueryRow(`EXPLAIN SELECT dept, MAX(salary) FROM metrics GROUP BY dept`).Scan(&colEngine, &colRoute, &colIdxs, &colPreds, &colNotes); err != nil {
+		t.Fatalf("EXPLAIN metrics: %v", err)
+	}
+	if colEngine != string(collections.EngineColumn) || colRoute != string(query.RouteColumnSidecar) {
+		t.Fatalf("EXPLAIN metrics got engine=%q route=%q, want column / column_sidecar", colEngine, colRoute)
+	}
+	var mDept string
+	var mCnt, mSum int64
+	if err := db.QueryRow(`SELECT dept, COUNT(*), SUM(salary) FROM metrics WHERE dept = 'eng' GROUP BY dept`).Scan(&mDept, &mCnt, &mSum); err != nil {
+		t.Fatalf("SELECT metrics: %v", err)
+	}
+	if mDept != "eng" || mCnt != 2 || mSum != 300 {
+		t.Fatalf("SELECT metrics got (%q, %d, %d), want (eng, 2, 300)", mDept, mCnt, mSum)
+	}
+
+	// 4. ENGINE = hybrid (row-primary + RowSchema + projected column sidecars)
+	if _, err := db.Exec(`CREATE TABLE events (
+		id BIGINT PRIMARY KEY,
+		dept TEXT NOT NULL,
+		amount BIGINT NOT NULL,
+		extra JSON
+	) ENGINE = hybrid WITH (columns = 'dept,amount')`); err != nil {
+		t.Fatalf("CREATE TABLE events: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO events (id, dept, amount, extra) VALUES (1, 'ops', 40, '{"region":"us"}'), (2, 'ops', 60, '{"region":"eu"}')`); err != nil {
+		t.Fatalf("INSERT events: %v", err)
+	}
+	var hybEngine, hybRoute, hybIdxs, hybPreds, hybNotes string
+	if err := db.QueryRow(`EXPLAIN SELECT dept, MAX(amount) FROM events GROUP BY dept`).Scan(&hybEngine, &hybRoute, &hybIdxs, &hybPreds, &hybNotes); err != nil {
+		t.Fatalf("EXPLAIN events: %v", err)
+	}
+	if hybEngine != string(collections.EngineHybrid) || hybRoute != string(query.RouteColumnSidecar) {
+		t.Fatalf("EXPLAIN events got engine=%q route=%q, want hybrid / column_sidecar", hybEngine, hybRoute)
+	}
+	var hDept string
+	var hSum int64
+	if err := db.QueryRow(`SELECT dept, SUM(amount) FROM events GROUP BY dept`).Scan(&hDept, &hSum); err != nil || hDept != "ops" || hSum != 100 {
+		t.Fatalf("SELECT events got (%q, %d) err=%v, want (ops, 100)", hDept, hSum, err)
+	}
+
+	// 5. ENGINE = vector (with atomic initial vector index under Command WAL)
+	if _, err := db.Exec(`CREATE TABLE embeddings ENGINE = vector WITH (vector_field = 'emb', vector_dim = 4, metric = 'cosine')`); err != nil {
+		t.Fatalf("CREATE TABLE embeddings: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO embeddings (_id, label, emb) VALUES (?, ?, ?), (?, ?, ?)`,
+		"v1", "a", []float32{1, 0, 0, 0},
+		"v2", "b", []float32{0, 1, 0, 0},
+	); err != nil {
+		t.Fatalf("INSERT embeddings: %v", err)
+	}
+	var vecEngine, vecRoute, vecIdxs, vecPreds, vecNotes string
+	if err := db.QueryRow(`EXPLAIN SELECT _id, VECTOR_DISTANCE(emb, ?) AS dist FROM embeddings ORDER BY dist ASC LIMIT 1`, []float32{1, 0, 0, 0}).Scan(&vecEngine, &vecRoute, &vecIdxs, &vecPreds, &vecNotes); err != nil {
+		t.Fatalf("EXPLAIN embeddings: %v", err)
+	}
+	if vecEngine != string(collections.EngineVector) || vecRoute != string(query.RouteVectorFilteredANN) {
+		t.Fatalf("EXPLAIN embeddings got engine=%q route=%q, want vector / vector_filtered_ann", vecEngine, vecRoute)
+	}
+	var topID string
+	var topDist float64
+	if err := db.QueryRow(`SELECT _id, VECTOR_DISTANCE(emb, ?) AS dist FROM embeddings ORDER BY dist ASC LIMIT 1`, []float32{1, 0, 0, 0}).Scan(&topID, &topDist); err != nil || topID != "v1" {
+		t.Fatalf("SELECT embeddings got (%q, %v) err=%v, want v1", topID, topDist, err)
+	}
+
+	// 6. SHOW TABLES sorted & exact metadata across all 5 engines.
+	tables := queryShowTables(t, db)
+	want := []showTableRow{
+		{name: "docs", engine: "document", primaryLayout: "row", documentFormat: "template-v1", hasColumnSidecars: false, indexCount: 0},
+		{name: "embeddings", engine: "vector", primaryLayout: "row", documentFormat: "json", hasColumnSidecars: false, indexCount: 1},
+		{name: "events", engine: "hybrid", primaryLayout: "row", documentFormat: "template-v1", hasColumnSidecars: true, indexCount: 0},
+		{name: "metrics", engine: "column", primaryLayout: "column_shredded", documentFormat: "json", hasColumnSidecars: false, indexCount: 0},
+		{name: "users", engine: "row", primaryLayout: "row", documentFormat: "template-v1", hasColumnSidecars: false, indexCount: 0},
+	}
+	if len(tables) != len(want) {
+		t.Fatalf("SHOW TABLES len=%d (%+v), want %d (%+v)", len(tables), tables, len(want), want)
+	}
+	for i := range want {
+		if tables[i] != want[i] {
+			t.Fatalf("SHOW TABLES[%d] = %+v, want %+v", i, tables[i], want[i])
+		}
+	}
+
+	// 7. DROP TABLE and DROP TABLE IF EXISTS.
+	if _, err := db.Exec(`DROP TABLE docs`); err != nil {
+		t.Fatalf("DROP TABLE docs: %v", err)
+	}
+	if _, err := db.Exec(`DROP TABLE docs`); err == nil {
+		t.Fatalf("expected error dropping missing table without IF EXISTS")
+	}
+	if _, err := db.Exec(`DROP TABLE IF EXISTS docs`); err != nil {
+		t.Fatalf("DROP TABLE IF EXISTS docs: %v", err)
+	}
+	if got := len(queryShowTables(t, db)); got != 4 {
+		t.Fatalf("SHOW TABLES after DROP len=%d, want 4", got)
+	}
+}
+
+func TestSQLDDLCreateIndexesAndReopenPersistence(t *testing.T) {
+	dir := t.TempDir()
+	mgr, cleanup := openNonWALBackendTestManager(t, dir)
+	db := tdbsql.OpenDB(mgr)
+
+	// Create document + row + vector tables and B-Tree, UNIQUE, TEXT, and VECTOR indexes.
+	if _, err := db.Exec(`CREATE TABLE catalog ENGINE = document WITH (document_format = 'json')`); err != nil {
+		t.Fatalf("CREATE TABLE catalog: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS catalog ENGINE = document WITH (document_format = 'json')`); err != nil {
+		t.Fatalf("CREATE TABLE IF NOT EXISTS catalog: %v", err)
+	}
+	if _, err := db.Exec(`CREATE UNIQUE INDEX idx_sku ON catalog (sku ASC)`); err != nil {
+		t.Fatalf("CREATE UNIQUE INDEX: %v", err)
+	}
+	if _, err := db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_sku ON catalog (sku ASC)`); err != nil {
+		t.Fatalf("CREATE UNIQUE INDEX IF NOT EXISTS: %v", err)
+	}
+	if _, err := db.Exec(`CREATE INDEX idx_cat_price ON catalog (category ASC, price DESC)`); err != nil {
+		t.Fatalf("CREATE compound INDEX: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TEXT INDEX idx_desc ON catalog (description) WITH (analyzer = 'simple')`); err != nil {
+		t.Fatalf("CREATE TEXT INDEX: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TEXT INDEX IF NOT EXISTS idx_desc ON catalog (description) WITH (analyzer = 'simple')`); err != nil {
+		t.Fatalf("CREATE TEXT INDEX IF NOT EXISTS: %v", err)
+	}
+	if _, err := db.Exec(`CREATE VECTOR INDEX idx_emb ON catalog (emb) WITH (dimensions = 4, metric = 'cosine')`); err != nil {
+		t.Fatalf("CREATE VECTOR INDEX: %v", err)
+	}
+	if _, err := db.Exec(`CREATE VECTOR INDEX IF NOT EXISTS idx_emb ON catalog (emb) WITH (dimensions = 4, metric = 'cosine')`); err != nil {
+		t.Fatalf("CREATE VECTOR INDEX IF NOT EXISTS: %v", err)
+	}
+
+	// Duplicate index without IF NOT EXISTS must fail closed.
+	if _, err := db.Exec(`CREATE INDEX idx_sku ON catalog (sku)`); err == nil {
+		t.Fatalf("expected error on duplicate index without IF NOT EXISTS")
+	}
+
+	// Also create a strict row table to verify persistence across reopen.
+	if _, err := db.Exec(`CREATE TABLE accounts (id BIGINT PRIMARY KEY, email TEXT NOT NULL) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE accounts: %v", err)
+	}
+	if _, err := db.Exec(`CREATE UNIQUE INDEX idx_email ON accounts (email)`); err != nil {
+		t.Fatalf("CREATE UNIQUE INDEX on row table: %v", err)
+	}
+
+	// Insert rows and verify unique constraint + text search + vector search.
+	if _, err := db.Exec(`INSERT INTO accounts (id, email) VALUES (1, 'a@example.com')`); err != nil {
+		t.Fatalf("INSERT accounts 1: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO accounts (id, email) VALUES (2, 'a@example.com')`); err == nil {
+		t.Fatalf("expected unique index violation on duplicate email")
+	}
+	if _, err := db.Exec(`INSERT INTO catalog (_id, sku, category, price, description, emb) VALUES (?, ?, ?, ?, ?, ?)`,
+		"c1", "SKU-1", "books", 25, "embedded storage engine", []float32{1, 0, 0, 0},
+	); err != nil {
+		t.Fatalf("INSERT catalog: %v", err)
+	}
+	if err := mgr.FlushAll(); err != nil {
+		t.Fatalf("FlushAll: %v", err)
+	}
+
+	// Verify SHOW TABLES reports index_count = 4 on catalog (2 B-tree + 1 text + 1 vector) and 1 on accounts.
+	before := queryShowTables(t, db)
+	if len(before) != 2 || before[0].name != "accounts" || before[0].indexCount != 1 || before[1].name != "catalog" || before[1].indexCount != 4 {
+		t.Fatalf("SHOW TABLES before reopen = %+v", before)
+	}
+
+	_ = db.Close()
+	cleanup()
+
+	// Reopen from disk and verify tables, engines, indexes, and rows persist!
+	mgr2, cleanup2 := openNonWALBackendTestManager(t, dir)
+	defer cleanup2()
+	db2 := tdbsql.OpenDB(mgr2)
+	defer func() { _ = db2.Close() }()
+
+	after := queryShowTables(t, db2)
+	if len(after) != len(before) {
+		t.Fatalf("SHOW TABLES after reopen len=%d, want %d", len(after), len(before))
+	}
+	for i := range before {
+		if after[i] != before[i] {
+			t.Fatalf("SHOW TABLES after reopen[%d] = %+v, want %+v", i, after[i], before[i])
+		}
+	}
+
+	// Verify EXPLAIN uses the persisted text index and scalar index after reopen.
+	var eng, route, idxs, preds, notes string
+	if err := db2.QueryRow(`EXPLAIN SELECT _id, BM25_SCORE() FROM catalog WHERE MATCH(description, 'storage') LIMIT 1`).Scan(&eng, &route, &idxs, &preds, &notes); err != nil {
+		t.Fatalf("EXPLAIN text after reopen: %v", err)
+	}
+	if eng != "document" || route != string(query.RouteTextBM25F) {
+		t.Fatalf("EXPLAIN text after reopen got engine=%q route=%q", eng, route)
+	}
+	if err := db2.QueryRow(`EXPLAIN SELECT id FROM accounts WHERE email = 'a@example.com'`).Scan(&eng, &route, &idxs, &preds, &notes); err != nil {
+		t.Fatalf("EXPLAIN row index after reopen: %v", err)
+	}
+	if eng != "row" || route != string(query.RouteIndexedRowScan) {
+		t.Fatalf("EXPLAIN row index after reopen got engine=%q route=%q", eng, route)
+	}
+	var gotID int64
+	if err := db2.QueryRow(`SELECT id FROM accounts WHERE email = 'a@example.com'`).Scan(&gotID); err != nil || gotID != 1 {
+		t.Fatalf("SELECT persisted account got %d err=%v, want 1", gotID, err)
+	}
+}
+
+func TestSQLDDLReopenPersistenceAllFiveEngines(t *testing.T) {
+	dir := t.TempDir()
+	mgr, cleanup := openCommandWALTestManager(t, dir)
+	db := tdbsql.OpenDB(mgr)
+
+	ddls := []string{
+		`CREATE TABLE p_doc ENGINE = document`,
+		`CREATE TABLE p_row (id BIGINT PRIMARY KEY, val TEXT NOT NULL) ENGINE = row`,
+		`CREATE TABLE p_col (dept TEXT NOT NULL, cnt BIGINT NOT NULL) ENGINE = column`,
+		`CREATE TABLE p_hyb (id BIGINT PRIMARY KEY, dept TEXT NOT NULL) ENGINE = hybrid`,
+		`CREATE TABLE p_vec ENGINE = vector WITH (vector_field = 'emb', vector_dim = 4, metric = 'l2')`,
+	}
+	for _, stmt := range ddls {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatalf("exec %q: %v", stmt, err)
+		}
+	}
+	before := queryShowTables(t, db)
+	_ = db.Close()
+	cleanup()
+
+	d2, err := backenddb.Open(backenddb.Options{
+		Dir:        dir,
+		Durability: backenddb.DurabilityDurable,
+	})
+	if err != nil {
+		t.Fatalf("reopen command-wal backend: %v", err)
+	}
+	mgr2 := collections.NewCollectionManager(d2)
+	defer func() {
+		_ = mgr2.Close()
+		_ = d2.Close()
+	}()
+	db2 := tdbsql.OpenDB(mgr2)
+	defer func() { _ = db2.Close() }()
+
+	after := queryShowTables(t, db2)
+	if len(after) != 5 {
+		t.Fatalf("SHOW TABLES after reopen len=%d (%+v), want 5", len(after), after)
+	}
+	for i := range before {
+		if after[i] != before[i] {
+			t.Fatalf("reopen mismatch[%d]: got %+v, want %+v", i, after[i], before[i])
+		}
+	}
+}
+
+func TestSQLDDLFailClosedNegativeCases(t *testing.T) {
+	t.Run("InvalidEnginesOptionsAndColumns", func(t *testing.T) {
+		mgr, cleanup := openCommandWALTestManager(t, t.TempDir())
+		defer cleanup()
+		db := tdbsql.OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+
+		badDDLs := []struct {
+			name string
+			sql  string
+		}{
+			{"engine_kv", `CREATE TABLE t1 ENGINE = kv`},
+			{"engine_unknown", `CREATE TABLE t2 ENGINE = unknown_engine`},
+			{"engine_empty_str", `CREATE TABLE t3 ENGINE = ''`},
+			{"unknown_with_option", `CREATE TABLE t4 ENGINE = document WITH (bogus_opt = 'x')`},
+			{"duplicate_with_option", `CREATE TABLE t5 ENGINE = document WITH (document_format = 'json', document_format = 'bson')`},
+			{"column_missing_columns", `CREATE TABLE t6 ENGINE = column`},
+			{"hybrid_missing_columns", `CREATE TABLE t7 ENGINE = hybrid`},
+			{"column_full_retained_conflict", `CREATE TABLE t8 (dept TEXT NOT NULL) ENGINE = column WITH (retained_payload = 'full')`},
+			{"hybrid_none_retained_conflict", `CREATE TABLE t9 (dept TEXT NOT NULL) ENGINE = hybrid WITH (retained_payload = 'none')`},
+			{"document_with_columns_conflict", `CREATE TABLE t10 (id BIGINT) ENGINE = document`},
+			{"document_with_sort_key_conflict", `CREATE TABLE t11 ENGINE = document WITH (sort_key = 'id')`},
+			{"row_with_metric_conflict", `CREATE TABLE t12 (id BIGINT) ENGINE = row WITH (metric = 'cosine')`},
+			{"invalid_column_type", `CREATE TABLE t13 (x BOGUSTYPE) ENGINE = row`},
+			{"unknown_columns_subset", `CREATE TABLE t14 (id BIGINT, dept TEXT NOT NULL) ENGINE = hybrid WITH (columns = 'missing_col')`},
+			{"row_json_format_conflict", `CREATE TABLE t15 (id BIGINT) ENGINE = row WITH (document_format = 'json')`},
+			{"drop_missing_table", `DROP TABLE does_not_exist`},
+		}
+		for _, tc := range badDDLs {
+			t.Run(tc.name, func(t *testing.T) {
+				if _, err := db.Exec(tc.sql); err == nil {
+					t.Fatalf("expected error for %q, got nil", tc.sql)
+				}
+			})
+		}
+		if tables := queryShowTables(t, db); len(tables) != 0 {
+			t.Fatalf("failed CREATE TABLE statements mutated catalog: %+v", tables)
+		}
+
+		// Duplicate CREATE TABLE without IF NOT EXISTS must fail closed.
+		if _, err := db.Exec(`CREATE TABLE dup_tbl ENGINE = document`); err != nil {
+			t.Fatalf("initial create: %v", err)
+		}
+		if _, err := db.Exec(`CREATE TABLE dup_tbl ENGINE = document`); err == nil {
+			t.Fatalf("expected error on duplicate CREATE TABLE without IF NOT EXISTS")
+		}
+		if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS dup_tbl ENGINE = document`); err != nil {
+			t.Fatalf("CREATE TABLE IF NOT EXISTS should succeed: %v", err)
+		}
+
+		// Unsupported DDL still returns ErrUnsupportedSQL.
+		for _, unsup := range []string{
+			`ALTER TABLE dup_tbl ADD COLUMN x INT`,
+			`TRUNCATE TABLE dup_tbl`,
+			`CREATE VIEW v AS SELECT * FROM dup_tbl`,
+			`DROP VIEW v`,
+			`SHOW DATABASES`,
+		} {
+			if _, err := tdbsql.ParseUncached(unsup); !errors.Is(err, tdbsql.ErrUnsupportedSQL) {
+				t.Fatalf("ParseUncached(%q) err=%v, want ErrUnsupportedSQL", unsup, err)
+			}
+		}
+
+		// Read-only transaction rejects DDL writes but permits SHOW TABLES.
+		tx, err := db.BeginTx(context.Background(), &stdsql.TxOptions{ReadOnly: true})
+		if err != nil {
+			t.Fatalf("BeginTx(ReadOnly): %v", err)
+		}
+		defer func() { _ = tx.Rollback() }()
+		if _, err := tx.Exec(`CREATE TABLE ro_fail ENGINE = document`); !errors.Is(err, tdbsql.ErrTransactionsUnsupported) {
+			t.Fatalf("CREATE TABLE in read-only tx err=%v, want ErrTransactionsUnsupported", err)
+		}
+		rows, err := tx.Query(`SHOW TABLES`)
+		if err != nil {
+			t.Fatalf("SHOW TABLES in read-only tx: %v", err)
+		}
+		_ = rows.Close()
+	})
+
+	t.Run("ColumnAndHybridWithoutCommandWALFailClosed", func(t *testing.T) {
+		// 1. Durable backend WITHOUT Command WAL v1.
+		mgrNoWAL, cleanupNoWAL := openNonWALBackendTestManager(t, t.TempDir())
+		defer cleanupNoWAL()
+		dbNoWAL := tdbsql.OpenDB(mgrNoWAL)
+		defer func() { _ = dbNoWAL.Close() }()
+
+		for _, q := range []string{
+			`CREATE TABLE col_nowal (dept TEXT NOT NULL, v BIGINT NOT NULL) ENGINE = column`,
+			`CREATE TABLE hyb_nowal (id BIGINT PRIMARY KEY, dept TEXT NOT NULL) ENGINE = hybrid`,
+		} {
+			_, err := dbNoWAL.Exec(q)
+			if err == nil {
+				t.Fatalf("expected Command WAL error for %q on non-WAL backend, got nil", q)
+			}
+			if !strings.Contains(strings.ToLower(err.Error()), "command wal") && !errors.Is(err, backenddb.ErrCommandWALRejected) {
+				t.Fatalf("expected clear Command WAL error for %q, got %v", q, err)
+			}
+		}
+		if tables := queryShowTables(t, dbNoWAL); len(tables) != 0 {
+			t.Fatalf("failed non-WAL column/hybrid creates left stale tables: %+v", tables)
+		}
+
+		// 2. Fast (wal_off_relaxed) backend WITHOUT Command WAL.
+		opts := treedb.OptionsFor(treedb.ProfileFast, t.TempDir())
+		opts.BackgroundCheckpointInterval = -1
+		opts.BackgroundCheckpointIdleDuration = -1
+		dFast, cleanupFast, err := treedb.OpenBackendWithCachedLeafLog(opts)
+		if err != nil {
+			t.Fatalf("open fast backend: %v", err)
+		}
+		mgrFast := collections.NewCollectionManager(dFast)
+		defer func() {
+			_ = mgrFast.Close()
+			_ = cleanupFast()
+		}()
+		dbFast := tdbsql.OpenDB(mgrFast)
+		defer func() { _ = dbFast.Close() }()
+
+		for _, q := range []string{
+			`CREATE TABLE col_fast (dept TEXT NOT NULL) ENGINE = column`,
+			`CREATE TABLE hyb_fast (dept TEXT NOT NULL) ENGINE = hybrid`,
+			`CREATE TABLE col_fast_relaxed (dept TEXT NOT NULL) ENGINE = column WITH (profile_support = 'benchmark-relaxed')`,
+		} {
+			if _, err := dbFast.Exec(q); err == nil {
+				t.Fatalf("expected error for %q on ProfileFast backend, got nil", q)
+			}
+		}
+		if tables := queryShowTables(t, dbFast); len(tables) != 0 {
+			t.Fatalf("failed fast-profile creates left stale tables: %+v", tables)
+		}
+	})
+}
+
+func TestSQLDDLParseCacheZeroAllocs(t *testing.T) {
+	cache := tdbsql.NewParseCache(256)
+	stmts := []string{
+		`CREATE TABLE IF NOT EXISTS users (id BIGINT PRIMARY KEY, name TEXT NOT NULL, emb VECTOR(128)) ENGINE = row WITH (document_format = 'template-v1')`,
+		`DROP TABLE IF EXISTS users`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_u ON users (name ASC, id DESC)`,
+		`CREATE TEXT INDEX idx_t ON docs (body) WITH (analyzer = 'simple')`,
+		`CREATE VECTOR INDEX idx_v ON vecs (emb) WITH (dimensions = 128, metric = 'cosine')`,
+		`SHOW TABLES`,
+	}
+	for _, q := range stmts {
+		if _, err := cache.Parse(q); err != nil {
+			t.Fatalf("initial parse %q: %v", q, err)
+		}
+		allocs := testing.AllocsPerRun(200, func() {
+			s, err := cache.Parse(q)
+			if err != nil || s == nil {
+				t.Fatalf("cached parse %q failed: %v", q, err)
+			}
+		})
+		if allocs != 0 {
+			t.Fatalf("parse cache hit for %q allocated %.2f allocs/op, want 0", q, allocs)
+		}
+	}
+}
+
+func BenchmarkSQLParseCacheHit(b *testing.B) {
+	cache := tdbsql.NewParseCache(256)
+	queries := []struct {
+		name string
+		sql  string
+	}{
+		{
+			name: "Select",
+			sql:  `SELECT dept, COUNT(*) AS cnt, SUM(salary) AS total FROM emps WHERE status = $1 GROUP BY dept ORDER BY total DESC LIMIT 20`,
+		},
+		{
+			name: "CreateTable",
+			sql:  `CREATE TABLE IF NOT EXISTS users (id BIGINT PRIMARY KEY, dept TEXT NOT NULL, salary BIGINT NOT NULL) ENGINE = hybrid WITH (sort_key = 'dept')`,
+		},
+		{
+			name: "ShowTables",
+			sql:  `SHOW TABLES`,
+		},
+	}
+	for _, tc := range queries {
+		b.Run(tc.name, func(b *testing.B) {
+			if _, err := cache.Parse(tc.sql); err != nil {
+				b.Fatalf("warm parse: %v", err)
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				s, err := cache.Parse(tc.sql)
+				if err != nil || s == nil {
+					b.Fatalf("cache.Parse: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestSQLDDLTypeAliasesDefaultEnginesAndDSN(t *testing.T) {
+	// 1. Default omitted ENGINE + type aliases + tuple WITH options + vector column auto-index.
+	mgr, cleanup := openCommandWALTestManager(t, t.TempDir())
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	if _, err := db.Exec(`CREATE TABLE default_doc`); err != nil {
+		t.Fatalf("CREATE TABLE default_doc: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE default_row (
+		id INTEGER PRIMARY KEY,
+		u UBIGINT NOT NULL,
+		f DOUBLE PRECISION,
+		b BOOLEAN NOT NULL,
+		s VARCHAR(64) NOT NULL,
+		raw BLOB,
+		j JSONB,
+		v FLOAT32[4]
+	)`); err != nil {
+		t.Fatalf("CREATE TABLE default_row: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE col_tuple (
+		dept VARCHAR(32) NOT NULL,
+		salary INT8 NOT NULL
+	) ENGINE = column WITH (sort_key = (dept ASC, salary DESC), retained_payload = 'none')`); err != nil {
+		t.Fatalf("CREATE TABLE col_tuple: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE vec_typed (
+		tag TEXT NOT NULL,
+		emb VECTOR(4) NOT NULL
+	) ENGINE = vector WITH (metric = 'cosine')`); err != nil {
+		t.Fatalf("CREATE TABLE vec_typed: %v", err)
+	}
+
+	tables := queryShowTables(t, db)
+	byName := make(map[string]showTableRow, len(tables))
+	for _, r := range tables {
+		byName[r.name] = r
+	}
+	if byName["default_doc"].engine != "document" {
+		t.Fatalf("default_doc engine=%q, want document", byName["default_doc"].engine)
+	}
+	if byName["default_row"].engine != "row" {
+		t.Fatalf("default_row engine=%q, want row", byName["default_row"].engine)
+	}
+	if byName["col_tuple"].engine != "column" || byName["col_tuple"].primaryLayout != "column_shredded" {
+		t.Fatalf("col_tuple=%+v, want column/column_shredded", byName["col_tuple"])
+	}
+	if byName["vec_typed"].engine != "vector" || !byName["vec_typed"].hasColumnSidecars || byName["vec_typed"].indexCount != 1 {
+		t.Fatalf("vec_typed=%+v, want vector with sidecars & 1 index", byName["vec_typed"])
+	}
+
+	// 2. Dotted field index + code text analyzer options on non-WAL DB.
+	mgrIdx, cleanupIdx := openNonWALBackendTestManager(t, t.TempDir())
+	defer cleanupIdx()
+	dbIdx := tdbsql.OpenDB(mgrIdx)
+	defer func() { _ = dbIdx.Close() }()
+
+	if _, err := dbIdx.Exec(`CREATE TABLE articles ENGINE = document`); err != nil {
+		t.Fatalf("CREATE TABLE articles: %v", err)
+	}
+	if _, err := dbIdx.Exec(`CREATE INDEX idx_author_country ON articles (author.country ASC)`); err != nil {
+		t.Fatalf("CREATE dotted INDEX: %v", err)
+	}
+	if _, err := dbIdx.Exec(`CREATE TEXT INDEX idx_code ON articles (snippet) WITH (analyzer = 'code', store_positions = true, store_offsets = true)`); err != nil {
+		t.Fatalf("CREATE code TEXT INDEX: %v", err)
+	}
+	idxTables := queryShowTables(t, dbIdx)
+	if len(idxTables) != 1 || idxTables[0].indexCount != 2 {
+		t.Fatalf("articles SHOW TABLES=%+v, want index_count=2", idxTables)
+	}
+
+	// 3. End-to-end standard sql.Open("treedb", dir) DSN DDL lifecycle.
+	dsnDB, err := stdsql.Open("treedb", t.TempDir())
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	defer func() { _ = dsnDB.Close() }()
+	if _, err := dsnDB.Exec(`CREATE TABLE items (id BIGINT PRIMARY KEY, name TEXT NOT NULL) ENGINE = row`); err != nil {
+		t.Fatalf("DSN CREATE TABLE: %v", err)
+	}
+	if _, err := dsnDB.Exec(`INSERT INTO items (id, name) VALUES (7, 'widget')`); err != nil {
+		t.Fatalf("DSN INSERT: %v", err)
+	}
+	var itemName string
+	if err := dsnDB.QueryRow(`SELECT name FROM items WHERE id = 7`).Scan(&itemName); err != nil || itemName != "widget" {
+		t.Fatalf("DSN SELECT got %q err=%v, want widget", itemName, err)
+	}
+}

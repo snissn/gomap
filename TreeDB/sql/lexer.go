@@ -25,6 +25,8 @@ const (
 	// Punctuation & operators
 	TokLParen      // (
 	TokRParen      // )
+	TokLBracket    // [
+	TokRBracket    // ]
 	TokComma       // ,
 	TokDot         // .
 	TokSemicolon   // ;
@@ -98,6 +100,7 @@ const (
 	TokDrop
 	TokAlter
 	TokTruncate
+	TokShow
 	TokBegin
 	TokCommit
 	TokRollback
@@ -284,6 +287,10 @@ func (l *Lexer) Next() Token {
 		return Token{Kind: TokLParen, Raw: s[start:l.pos], Pos: start}
 	case ')':
 		return Token{Kind: TokRParen, Raw: s[start:l.pos], Pos: start}
+	case '[':
+		return Token{Kind: TokLBracket, Raw: s[start:l.pos], Pos: start}
+	case ']':
+		return Token{Kind: TokRBracket, Raw: s[start:l.pos], Pos: start}
 	case ',':
 		return Token{Kind: TokComma, Raw: s[start:l.pos], Pos: start}
 	case '.':
@@ -441,6 +448,9 @@ func lookupKeyword(raw string) TokenKind {
 		}
 		if eqFoldASCII(raw, "OVER") {
 			return TokOver
+		}
+		if eqFoldASCII(raw, "SHOW") {
+			return TokShow
 		}
 		if eqFoldASCII(raw, "THEN") {
 			return TokThen
