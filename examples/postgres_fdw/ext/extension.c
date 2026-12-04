@@ -13,6 +13,8 @@
 #include "utils/memutils.h"
 #include "utils/rel.h"
 #include "pgfdw.h"
+#include <ctype.h>
+#include <stdlib.h>
 
 PG_MODULE_MAGIC;
 PG_FUNCTION_INFO_V1(treedb_ipc_handler);
@@ -70,13 +72,6 @@ static void run_executor(QueryDesc *query, ScanDirection direction,
   PG_END_TRY();
 }
 
-/*
- * Init of a nested modifying executor can occur while the surrounding SELECT
- * is running a volatile SQL function. A scan in the outer SELECT may not
- * have fetched its first row, so checking only the currently open native
- * cursors would miss it. Bound the guard to actively running executors, not
- * idle portals or subsequent statements in the same transaction.
- */
 void t_check_nested_writer(EState *estate) {
   TreeExecFrame *frame;
   for (frame = running; frame; frame = frame->parent) {
@@ -101,40 +96,131 @@ void t_check(char *error, int code) {
   }
 }
 
-static void close_session(int code, Datum arg) { ipc_close_session(); }
+void t_check_coll_err(char *error) {
+  if (!error)
+    return;
+  int code = ERRCODE_FDW_ERROR;
+  if (strncmp(error, "ERR_RYW:", 8) == 0 ||
+      strncmp(error, "ERR_UNSUPPORTED:", 16) == 0)
+    code = ERRCODE_FEATURE_NOT_SUPPORTED;
+  else if (strncmp(error, "ERR_DUP:", 8) == 0)
+    code = ERRCODE_UNIQUE_VIOLATION;
+  else if (strncmp(error, "ERR_NOT_NULL:", 13) == 0)
+    code = ERRCODE_NOT_NULL_VIOLATION;
+  else if (strncmp(error, "ERR_CONFLICT:", 13) == 0)
+    code = ERRCODE_T_R_SERIALIZATION_FAILURE;
+  else if (strncmp(error, "ERR_STAGING_LIMIT:", 18) == 0 ||
+           strncmp(error, "ERR_QUERY_LIMIT:", 16) == 0)
+    code = ERRCODE_PROGRAM_LIMIT_EXCEEDED;
+  t_check(error, code);
+}
+
+static bool parse_engine_str(const char *s, TreeEngineKind *out) {
+  if (!s)
+    return false;
+  if (pg_strcasecmp(s, "kv") == 0) {
+    *out = TREE_ENGINE_KV;
+    return true;
+  }
+  if (pg_strcasecmp(s, "row") == 0) {
+    *out = TREE_ENGINE_ROW;
+    return true;
+  }
+  if (pg_strcasecmp(s, "document") == 0) {
+    *out = TREE_ENGINE_DOCUMENT;
+    return true;
+  }
+  if (pg_strcasecmp(s, "column") == 0) {
+    *out = TREE_ENGINE_COLUMN;
+    return true;
+  }
+  if (pg_strcasecmp(s, "hybrid") == 0) {
+    *out = TREE_ENGINE_HYBRID;
+    return true;
+  }
+  if (pg_strcasecmp(s, "vector") == 0) {
+    *out = TREE_ENGINE_VECTOR;
+    return true;
+  }
+  return false;
+}
+
+const char *t_engine_name(TreeEngineKind eng) {
+  switch (eng) {
+  case TREE_ENGINE_KV:
+    return "kv";
+  case TREE_ENGINE_ROW:
+    return "row";
+  case TREE_ENGINE_DOCUMENT:
+    return "document";
+  case TREE_ENGINE_COLUMN:
+    return "column";
+  case TREE_ENGINE_HYBRID:
+    return "hybrid";
+  case TREE_ENGINE_VECTOR:
+    return "vector";
+  default:
+    return "unknown";
+  }
+}
+
+TreeEngineKind t_rel_engine_oid(Oid relid) {
+  ForeignTable *ft = GetForeignTable(relid);
+  ListCell *lc;
+  foreach (lc, ft->options) {
+    DefElem *d = lfirst(lc);
+    if (strcmp(d->defname, "engine") == 0) {
+      TreeEngineKind eng = TREE_ENGINE_KV;
+      if (!parse_engine_str(defGetString(d), &eng))
+        ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                        errmsg("invalid TreeDB engine: %s", defGetString(d))));
+      return eng;
+    }
+  }
+  return TREE_ENGINE_KV;
+}
+
+static void close_session(int code, Datum arg) {
+  (void)code;
+  (void)arg;
+  ipc_close_session();
+}
 
 static void finish(XactEvent event, void *unused) {
   char *error;
-  if (!owned[0])
-    return;
-  if (event == XACT_EVENT_PRE_PREPARE)
+  (void)unused;
+
+  if (event == XACT_EVENT_PRE_PREPARE && (owned[0] || col_xact_is_active()))
     ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
                     errmsg("TreeDB does not support prepared transactions")));
-  if (event == XACT_EVENT_PRE_COMMIT) {
-    /* Ordinary local writes (heap, index, catalog) assign a PG XID.
-     * Reject even explicit XID allocation rather than reporting false
-     * atomicity. */
-    if (writing && TransactionIdIsValid(GetTopTransactionIdIfAny()))
-      ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-                      errmsg("cannot commit TreeDB writes in a transaction "
-                             "with a PostgreSQL XID"),
-                      errhint("Commit TreeDB and ordinary PostgreSQL writes in "
-                              "separate transactions.")));
-    error = ipc_end(writing);
-    owned[0] = 0;
-    writing = false;
-    opened_oneshot = false;
-    t_check(error, ERRCODE_FDW_ERROR);
-  } else if (event == XACT_EVENT_ABORT || event == XACT_EVENT_PARALLEL_ABORT) {
-    error = ipc_end(false);
-    owned[0] = 0;
-    writing = false;
-    opened_oneshot = false;
-    if (error) {
-      elog(WARNING, "TreeDB abort cleanup: %s", error);
-      free(error);
+
+  if (owned[0]) {
+    if (event == XACT_EVENT_PRE_COMMIT) {
+      if (writing && TransactionIdIsValid(GetTopTransactionIdIfAny()))
+        ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                        errmsg("cannot commit TreeDB writes in a transaction "
+                               "with a PostgreSQL XID"),
+                        errhint("Commit TreeDB and ordinary PostgreSQL writes "
+                                "in separate transactions.")));
+      error = ipc_end(writing);
+      owned[0] = 0;
+      writing = false;
+      opened_oneshot = false;
+      t_check(error, ERRCODE_FDW_ERROR);
+    } else if (event == XACT_EVENT_ABORT ||
+               event == XACT_EVENT_PARALLEL_ABORT) {
+      error = ipc_end(false);
+      owned[0] = 0;
+      writing = false;
+      opened_oneshot = false;
+      if (error) {
+        elog(WARNING, "TreeDB abort cleanup: %s", error);
+        free(error);
+      }
     }
   }
+
+  col_xact_callback(event);
 }
 
 void _PG_init(void) {
@@ -149,27 +235,230 @@ static bool valid_store(const char *s) {
          strspn(s, "abcdefghijklmnopqrstuvwxyz0123456789_") == strlen(s);
 }
 
+static bool valid_ident(const char *s) {
+  size_t len = strlen(s);
+  if (len == 0 || len > 63)
+    return false;
+  if (!(isalpha((unsigned char)s[0]) || s[0] == '_'))
+    return false;
+  for (size_t i = 1; i < len; i++) {
+    if (!(isalnum((unsigned char)s[i]) || s[i] == '_'))
+      return false;
+  }
+  return true;
+}
+
+static bool valid_metric(const char *s) {
+  return pg_strcasecmp(s, "cosine") == 0 || pg_strcasecmp(s, "l2") == 0 ||
+         pg_strcasecmp(s, "euclidean") == 0 || pg_strcasecmp(s, "ip") == 0 ||
+         pg_strcasecmp(s, "dot") == 0 || pg_strcasecmp(s, "inner_product") == 0;
+}
+
+static bool valid_doc_format(const char *s) {
+  return pg_strcasecmp(s, "json") == 0 ||
+         pg_strcasecmp(s, "template-v1") == 0 ||
+         pg_strcasecmp(s, "template_v1") == 0;
+}
+
 Datum treedb_ipc_validator(PG_FUNCTION_ARGS) {
   Oid catalog = PG_GETARG_OID(1);
   List *options = untransformRelOptions(PG_GETARG_DATUM(0));
-  bool found = false;
+  bool has_store = false, has_engine = false, has_pk = false,
+       has_indexes = false, has_columns = false, has_sort_key = false,
+       has_vector_col = false, has_vector_dim = false, has_metric = false,
+       has_doc_format = false;
+  const char *doc_format_val = NULL;
+  TreeEngineKind engine = TREE_ENGINE_KV;
   ListCell *lc;
+
   if (catalog == ForeignTableRelationId && !superuser())
     ereport(ERROR, (errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
                     errmsg("only a superuser can map a TreeDB store")));
+
   foreach (lc, options) {
     DefElem *d = lfirst(lc);
-    if (catalog != ForeignTableRelationId || strcmp(d->defname, "store") != 0 ||
-        found)
+    const char *name = d->defname;
+    const char *val = defGetString(d);
+
+    if (catalog != ForeignTableRelationId)
       ereport(ERROR, (errcode(ERRCODE_FDW_INVALID_OPTION_NAME),
-                      errmsg("invalid TreeDB IPC option: %s", d->defname)));
-    if (!valid_store(defGetString(d)))
-      elog(ERROR, "store must be 1 to 48 lowercase ASCII letters, digits or "
-                  "underscores");
-    found = true;
+                      errmsg("invalid TreeDB IPC option: %s", name)));
+
+    if (strcmp(name, "store") == 0) {
+      if (has_store)
+        ereport(ERROR, (errcode(ERRCODE_FDW_INVALID_OPTION_NAME),
+                        errmsg("duplicate TreeDB IPC option: %s", name)));
+      if (!valid_store(val))
+        elog(ERROR, "store must be 1 to 48 lowercase ASCII letters, digits or "
+                    "underscores");
+      has_store = true;
+    } else if (strcmp(name, "engine") == 0) {
+      if (has_engine)
+        ereport(ERROR, (errcode(ERRCODE_FDW_INVALID_OPTION_NAME),
+                        errmsg("duplicate TreeDB IPC option: %s", name)));
+      if (!parse_engine_str(val, &engine))
+        ereport(ERROR,
+                (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                 errmsg("invalid TreeDB engine \"%s\" (expected one of: kv, row, "
+                        "document, column, hybrid, vector)",
+                        val)));
+      has_engine = true;
+    } else if (strcmp(name, "pk") == 0) {
+      if (has_pk)
+        ereport(ERROR, (errcode(ERRCODE_FDW_INVALID_OPTION_NAME),
+                        errmsg("duplicate TreeDB IPC option: %s", name)));
+      if (!valid_ident(val))
+        ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                        errmsg("invalid pk column identifier: %s", val)));
+      has_pk = true;
+    } else if (strcmp(name, "indexes") == 0) {
+      if (has_indexes)
+        ereport(ERROR, (errcode(ERRCODE_FDW_INVALID_OPTION_NAME),
+                        errmsg("duplicate TreeDB IPC option: %s", name)));
+      if (strlen(val) >= 512)
+        ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+                        errmsg("indexes option exceeds maximum length 511")));
+      has_indexes = true;
+    } else if (strcmp(name, "columns") == 0) {
+      if (has_columns)
+        ereport(ERROR, (errcode(ERRCODE_FDW_INVALID_OPTION_NAME),
+                        errmsg("duplicate TreeDB IPC option: %s", name)));
+      if (strlen(val) == 0)
+        ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                        errmsg("columns option cannot be empty")));
+      if (strlen(val) >= 1024)
+        ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+                        errmsg("columns option exceeds maximum length 1023")));
+      has_columns = true;
+    } else if (strcmp(name, "sort_key") == 0) {
+      if (has_sort_key)
+        ereport(ERROR, (errcode(ERRCODE_FDW_INVALID_OPTION_NAME),
+                        errmsg("duplicate TreeDB IPC option: %s", name)));
+      if (strlen(val) == 0)
+        ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                        errmsg("sort_key option cannot be empty")));
+      if (strlen(val) >= 256)
+        ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+                        errmsg("sort_key option exceeds maximum length 255")));
+      has_sort_key = true;
+    } else if (strcmp(name, "vector_col") == 0) {
+      if (has_vector_col)
+        ereport(ERROR, (errcode(ERRCODE_FDW_INVALID_OPTION_NAME),
+                        errmsg("duplicate TreeDB IPC option: %s", name)));
+      if (!valid_ident(val))
+        ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                        errmsg("invalid vector_col identifier: %s", val)));
+      has_vector_col = true;
+    } else if (strcmp(name, "vector_dim") == 0) {
+      char *endp = NULL;
+      long dim;
+      if (has_vector_dim)
+        ereport(ERROR, (errcode(ERRCODE_FDW_INVALID_OPTION_NAME),
+                        errmsg("duplicate TreeDB IPC option: %s", name)));
+      dim = strtol(val, &endp, 10);
+      if (!endp || *endp != '\0' || dim <= 0 || dim > 65536)
+        ereport(ERROR,
+                (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                 errmsg("vector_dim must be an integer between 1 and 65536")));
+      has_vector_dim = true;
+    } else if (strcmp(name, "metric") == 0) {
+      if (has_metric)
+        ereport(ERROR, (errcode(ERRCODE_FDW_INVALID_OPTION_NAME),
+                        errmsg("duplicate TreeDB IPC option: %s", name)));
+      if (!valid_metric(val))
+        ereport(ERROR,
+                (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                 errmsg("invalid vector metric \"%s\" (expected cosine, l2, or ip)",
+                        val)));
+      has_metric = true;
+    } else if (strcmp(name, "document_format") == 0) {
+      if (has_doc_format)
+        ereport(ERROR, (errcode(ERRCODE_FDW_INVALID_OPTION_NAME),
+                        errmsg("duplicate TreeDB IPC option: %s", name)));
+      doc_format_val = val;
+      has_doc_format = true;
+    } else {
+      ereport(ERROR, (errcode(ERRCODE_FDW_INVALID_OPTION_NAME),
+                      errmsg("invalid TreeDB IPC option: %s", name)));
+    }
   }
-  if (catalog == ForeignTableRelationId && !found)
-    elog(ERROR, "TreeDB foreign table requires OPTION store");
+
+  if (catalog == ForeignTableRelationId) {
+    if (!has_store)
+      elog(ERROR, "TreeDB foreign table requires OPTION store");
+
+    if (engine == TREE_ENGINE_KV) {
+      if (has_pk || has_indexes || has_columns || has_sort_key ||
+          has_vector_col || has_vector_dim || has_metric || has_doc_format)
+        ereport(ERROR,
+                (errcode(ERRCODE_FDW_INVALID_OPTION_NAME),
+                 errmsg("collection engine options (pk, indexes, columns, "
+                        "sort_key, vector_col, vector_dim, metric, "
+                        "document_format) are not valid for engine 'kv'")));
+    } else {
+      if ((engine == TREE_ENGINE_COLUMN || engine == TREE_ENGINE_HYBRID) &&
+          !has_columns)
+        ereport(ERROR,
+                (errcode(ERRCODE_FDW_OPTION_NAME_NOT_FOUND),
+                 errmsg("TreeDB engine '%s' requires OPTION columns",
+                        t_engine_name(engine))));
+      if ((engine == TREE_ENGINE_ROW || engine == TREE_ENGINE_DOCUMENT) &&
+          (has_columns || has_sort_key))
+        ereport(ERROR,
+                (errcode(ERRCODE_FDW_INVALID_OPTION_NAME),
+                 errmsg("options columns/sort_key are only valid for column, "
+                        "hybrid, or vector engines")));
+      if (has_sort_key && !has_columns)
+        ereport(ERROR, (errcode(ERRCODE_FDW_OPTION_NAME_NOT_FOUND),
+                        errmsg("option sort_key requires option columns")));
+      if (engine == TREE_ENGINE_VECTOR && (!has_vector_col || !has_vector_dim))
+        ereport(ERROR,
+                (errcode(ERRCODE_FDW_OPTION_NAME_NOT_FOUND),
+                 errmsg("TreeDB engine 'vector' requires OPTION "
+                        "vector_col and OPTION vector_dim")));
+      if (has_vector_col != has_vector_dim)
+        ereport(ERROR,
+                (errcode(ERRCODE_FDW_OPTION_NAME_NOT_FOUND),
+                 errmsg("options vector_col and vector_dim must be specified "
+                        "together")));
+      if (has_metric && !has_vector_col)
+        ereport(ERROR, (errcode(ERRCODE_FDW_OPTION_NAME_NOT_FOUND),
+                        errmsg("option metric requires vector_col")));
+      if (has_doc_format) {
+        if (pg_strcasecmp(doc_format_val, "bson") == 0) {
+          if (engine == TREE_ENGINE_ROW)
+            ereport(ERROR,
+                    (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                     errmsg("document_format 'bson' is not supported by "
+                            "postgres_fdw; use 'template_v1' for engine "
+                            "'row'")));
+          ereport(ERROR,
+                  (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                   errmsg("document_format 'bson' is not supported by "
+                          "postgres_fdw; use 'template_v1' or 'json'")));
+        }
+        if (!valid_doc_format(doc_format_val)) {
+          if (engine == TREE_ENGINE_ROW)
+            ereport(ERROR,
+                    (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                     errmsg("invalid document_format \"%s\" (expected "
+                            "template_v1 for engine 'row')",
+                            doc_format_val)));
+          ereport(ERROR,
+                  (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                   errmsg("invalid document_format \"%s\" (expected json or "
+                          "template_v1)",
+                          doc_format_val)));
+        }
+        if (engine == TREE_ENGINE_ROW &&
+            pg_strcasecmp(doc_format_val, "json") == 0)
+          ereport(ERROR,
+                  (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                   errmsg("document_format 'json' is not supported for "
+                          "engine 'row'; use 'template_v1'")));
+      }
+    }
+  }
   PG_RETURN_VOID();
 }
 
@@ -199,6 +488,10 @@ void t_store(Relation rel, bool write, bool oneshot) {
   if (write && XactReadOnly)
     ereport(ERROR, (errcode(ERRCODE_READ_ONLY_SQL_TRANSACTION),
                     errmsg("read-only transaction")));
+  if (write && col_xact_has_writes())
+    ereport(ERROR,
+            (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+             errmsg("cannot modify multiple TreeDB stores in one transaction")));
   if (write && staged_readers != 0)
     ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
                     errmsg("close the TreeDB cursor over staged writes before "
@@ -230,6 +523,7 @@ void t_store(Relation rel, bool write, bool oneshot) {
 
 Datum treedb_ipc_handler(PG_FUNCTION_ARGS) {
   FdwRoutine *r = makeNode(FdwRoutine);
+  (void)fcinfo;
   t_register_scans(r);
   t_register_writes(r);
   PG_RETURN_POINTER(r);

@@ -183,9 +183,23 @@ void t_add_foreign_upper_paths(PlannerInfo *root, UpperRelationKind stage,
   double out_rows;
   Cost startup_cost, total_cost;
 
+  if (!input_rel || !output_rel)
+    return;
+  if (input_rel->reloptkind == RELOPT_BASEREL &&
+      input_rel->rtekind == RTE_RELATION && input_rel->relid != 0 &&
+      input_rel->lateral_relids == NULL) {
+    RangeTblEntry *check_rte = planner_rt_fetch(input_rel->relid, root);
+    if (check_rte->rtekind == RTE_RELATION &&
+        check_rte->relkind == RELKIND_FOREIGN_TABLE &&
+        t_rel_engine_oid(check_rte->relid) != TREE_ENGINE_KV) {
+      col_add_upper_paths(root, stage, input_rel, output_rel, extra,
+                          check_rte->relid);
+      return;
+    }
+  }
   if (stage != UPPERREL_GROUP_AGG)
     return;
-  if (!input_rel || !output_rel || input_rel->reloptkind != RELOPT_BASEREL ||
+  if (input_rel->reloptkind != RELOPT_BASEREL ||
       input_rel->rtekind != RTE_RELATION || input_rel->relid == 0 ||
       input_rel->lateral_relids != NULL)
     return;
@@ -383,6 +397,8 @@ void t_add_foreign_upper_paths(PlannerInfo *root, UpperRelationKind stage,
 ForeignScan *t_agg_plan(PlannerInfo *root, RelOptInfo *output_rel,
                         ForeignPath *best_path, List *tlist, Plan *outer) {
   List *priv = best_path->fdw_private;
+  (void)root;
+  (void)output_rel;
   Index base_rtindex = (Index)intVal(list_nth(priv, 0));
   int index_kind = intVal(list_nth(priv, 1));
   int grouped = intVal(list_nth(priv, 2));
@@ -662,6 +678,8 @@ void t_agg_explain(ForeignScanState *node, ExplainState *es) {
     ExplainPropertyUInteger("TreeDB rows scanned", NULL, a->total_rows_scanned,
                             es);
   }
+  ExplainPropertyText("TreeDB engine", "kv", es);
+  ExplainPropertyText("TreeDB route", "kv_agg", es);
   ExplainPropertyText(
       "TreeDB access",
       index_kind == 2 ? "secondary (bucket,id) B+tree aggregate pushdown"
