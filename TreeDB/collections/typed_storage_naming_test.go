@@ -566,7 +566,7 @@ var typedStorageLegacyNameAllowlist = []typedStorageLegacyNameAllowlistEntry{
 	// Raft snapshot M1 fixture names the public compatibility configuration and
 	// stable typed-column append API while proving ready-manifest transport.
 	{path: "TreeDB/internal/raftfsm/raft_snapshot_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 2, occurrences: 5},
-	{path: "TreeDB/collections/api.go", classification: typedStorageLegacyCompatibility, matchingLines: 75, occurrences: 81},
+	{path: "TreeDB/collections/api.go", classification: typedStorageLegacyCompatibility, matchingLines: 79, occurrences: 85},
 	// Gateway policy selection and metadata tests preserve the public typed-column configuration.
 	{path: "TreeDB/mongo_gateway/cluster_submitter.go", classification: typedStorageLegacyCompatibility, matchingLines: 1, occurrences: 1},
 	{path: "TreeDB/mongo_gateway/standalone.go", classification: typedStorageLegacyCompatibility, matchingLines: 2, occurrences: 2},
@@ -803,7 +803,7 @@ var typedStorageLegacyNameAllowlist = []typedStorageLegacyNameAllowlistEntry{
 	{path: "TreeDB/collections/column_primary_row_locator_range_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 3, occurrences: 4},
 	{path: "TreeDB/collections/column_store_compaction.go", classification: typedStorageLegacyCompatibility, matchingLines: 41, occurrences: 48},
 	{path: "TreeDB/collections/column_store_compaction_merge.go", classification: typedStorageLegacyCompatibility, matchingLines: 11, occurrences: 14},
-	{path: "TreeDB/collections/column_store_compaction_merge_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 37, occurrences: 42},
+	{path: "TreeDB/collections/column_store_compaction_merge_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 60, occurrences: 69},
 	{path: "TreeDB/collections/column_store_compaction_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 78, occurrences: 90},
 	// Typed-storage compaction wiring and soak/benchmark coverage consume the
 	// compatibility-retained schema options and compaction method names.

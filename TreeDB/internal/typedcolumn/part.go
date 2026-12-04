@@ -4,7 +4,9 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"runtime"
 	"sort"
+	"sync"
 )
 
 const columnPartDescriptorVersion = 3
@@ -307,13 +309,49 @@ func (b *ColumnPartBuilder) Build(partID uint64, batch Batch) (*ColumnPart, erro
 	if err := b.buildGranulesAndLocators(part, batch, pkColumn); err != nil {
 		return nil, err
 	}
-	for _, def := range b.opts.Columns {
-		column, descriptor, err := b.buildColumn(batch, def)
-		if err != nil {
-			return nil, err
+	if b.opts.BuildCodec == nil && len(b.opts.Columns) > 1 && rows >= 1024 && runtime.GOMAXPROCS(0) > 1 {
+		numCols := len(b.opts.Columns)
+		workers := min(runtime.GOMAXPROCS(0), numCols)
+		builtCols := make([]ColumnPartColumn, numCols)
+		builtDescs := make([]ColumnPartColumnDescriptor, numCols)
+		builtErrs := make([]error, numCols)
+		colCh := make(chan int, numCols)
+		for i := 0; i < numCols; i++ {
+			colCh <- i
 		}
-		part.Columns[def.Name] = column
-		part.Descriptor.Columns = append(part.Descriptor.Columns, descriptor)
+		close(colCh)
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for w := 0; w < workers; w++ {
+			go func() {
+				defer wg.Done()
+				local := ColumnPartBuilder{
+					opts:    b.opts,
+					order:   b.order,
+					builder: NewGranuleBuilder(Config{}),
+				}
+				for idx := range colCh {
+					builtCols[idx], builtDescs[idx], builtErrs[idx] = local.buildColumn(batch, b.opts.Columns[idx])
+				}
+			}()
+		}
+		wg.Wait()
+		for i, def := range b.opts.Columns {
+			if builtErrs[i] != nil {
+				return nil, builtErrs[i]
+			}
+			part.Columns[def.Name] = builtCols[i]
+			part.Descriptor.Columns = append(part.Descriptor.Columns, builtDescs[i])
+		}
+	} else {
+		for _, def := range b.opts.Columns {
+			column, descriptor, err := b.buildColumn(batch, def)
+			if err != nil {
+				return nil, err
+			}
+			part.Columns[def.Name] = column
+			part.Descriptor.Columns = append(part.Descriptor.Columns, descriptor)
+		}
 	}
 	if err := b.buildAggregateMetadata(part, batch); err != nil {
 		return nil, err

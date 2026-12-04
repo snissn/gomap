@@ -28,6 +28,10 @@ type ColumnStoreCompactOptions struct {
 	// TargetMergedPartRows targets this many rows per merged generation when
 	// MergeInsertOnlyParts is enabled. Zero defaults to DefaultTargetMergedPartRows.
 	TargetMergedPartRows int
+	// MaxWindowsPerCommit bounds how many insert-only merge windows are
+	// combined into a single atomic root-publication commit wave. Zero defaults
+	// to DefaultMaxInsertOnlyMergeWindowsPerCommit.
+	MaxWindowsPerCommit int
 	// TypedColumnCompression optionally overrides declared-column granule
 	// compression (e.g. zstd) for merged parts built during compaction.
 	TypedColumnCompression ColumnStoreTypedColumnCompression
@@ -83,6 +87,7 @@ type ColumnStoreCompactStats struct {
 	DeletedRows       int
 	RowsCompacted     int
 	PhysicalBytesRead int64
+	Commits           int
 
 	AssetsPublished            int
 	AggregateMetadataPublished int
@@ -415,6 +420,7 @@ func (c *Collection) columnStoreCompact(ctx context.Context, opts ColumnStoreCom
 	stats.PublishedRefs = columnStoreCompactionPreparedRefs(prepared.Assets)
 	stats.SupersededRefs = supersededRefs
 	stats.Compacted = true
+	stats.Commits = 1
 	stats.ManifestRoot = rootIDs[0]
 	stats.SystemRoot = newSystemRoot
 	stats.MutationPartsAfter = 0
