@@ -527,3 +527,128 @@ func TestDocumentFilterTemplateV1DirectZeroAllocs(t *testing.T) {
 		}
 	}
 }
+
+func TestDocumentFilterTemplateV1LargeFloat64CanonicalJSONParity(t *testing.T) {
+	// float64(1000000000000000128) is above 2^53 and materializes via
+	// appendTemplateV1Float64JSON as "1000000000000000100".
+	const largeFloat = float64(1000000000000000128)
+	const jsonInt int64 = 1000000000000000100
+	const exactFloatInt int64 = 1000000000000000128
+
+	mem := &templateV1MemoryResolver{
+		templatesByID:   make(map[uint64]*templateV1Template),
+		templatesByHash: make(map[[32]byte]*templateV1Template),
+	}
+	fields := []string{"arr", "neg", "pos"}
+	var vals []byte
+	vals = append(vals, templateV1KindArray, 1)
+	vals = appendEncodedTD1Float64(vals, largeFloat)
+	vals = appendEncodedTD1Float64(vals, -largeFloat)
+	vals = appendEncodedTD1Float64(vals, largeFloat)
+
+	raw := buildUnslottedTD1D(t, mem, 1, fields, vals)
+	jsonBytes, err := appendTemplateV1StoredDocumentJSON(nil, raw, mem)
+	if err != nil {
+		t.Fatalf("appendTemplateV1StoredDocumentJSON: %v", err)
+	}
+	root, err := parseTemplateV1StoredDocument(raw)
+	if err != nil {
+		t.Fatalf("parseTemplateV1StoredDocument: %v", err)
+	}
+
+	filters := []struct {
+		name      string
+		filter    DocumentFilter
+		wantMatch bool
+	}{
+		{"eq_json_int", DocumentFilter{Predicates: []FieldPredicate{{Field: "pos", Op: FilterOpEq, Value: FieldInt64(jsonInt)}}}, true},
+		{"eq_exact_float_int", DocumentFilter{Predicates: []FieldPredicate{{Field: "pos", Op: FilterOpEq, Value: FieldInt64(exactFloatInt)}}}, false},
+		{"ne_json_int", DocumentFilter{Predicates: []FieldPredicate{{Field: "pos", Op: FilterOpNe, Value: FieldInt64(jsonInt)}}}, false},
+		{"gt_json_int_minus_1", DocumentFilter{Predicates: []FieldPredicate{{Field: "pos", Op: FilterOpGt, Value: FieldInt64(jsonInt - 1)}}}, true},
+		{"lt_exact_float_int", DocumentFilter{Predicates: []FieldPredicate{{Field: "pos", Op: FilterOpLt, Value: FieldInt64(exactFloatInt)}}}, true},
+		{"in_json_int", DocumentFilter{Predicates: []FieldPredicate{{Field: "pos", Op: FilterOpIn, Values: []FieldValue{FieldInt64(1), FieldInt64(jsonInt)}}}}, true},
+		{"nin_json_int", DocumentFilter{Predicates: []FieldPredicate{{Field: "pos", Op: FilterOpNin, Values: []FieldValue{FieldInt64(jsonInt)}}}}, false},
+		{"all_arr_json_int", DocumentFilter{Predicates: []FieldPredicate{{Field: "arr", Op: FilterOpAll, Values: []FieldValue{FieldInt64(jsonInt)}}}}, true},
+		{"mod_3_rem_2", DocumentFilter{Predicates: []FieldPredicate{{Field: "pos", Op: FilterOpMod, ModDivisor: 3, ModRemainder: 2}}}, true},
+		{"mod_3_rem_0", DocumentFilter{Predicates: []FieldPredicate{{Field: "pos", Op: FilterOpMod, ModDivisor: 3, ModRemainder: 0}}}, false},
+		{"neg_eq_neg_json_int", DocumentFilter{Predicates: []FieldPredicate{{Field: "neg", Op: FilterOpEq, Value: FieldInt64(-jsonInt)}}}, true},
+		{"neg_mod_3_rem_neg2", DocumentFilter{Predicates: []FieldPredicate{{Field: "neg", Op: FilterOpMod, ModDivisor: 3, ModRemainder: -2}}}, true},
+		{"type_long", DocumentFilter{Predicates: []FieldPredicate{{Field: "pos", Op: FilterOpType, Value: FieldString("long")}}}, true},
+		{"type_double", DocumentFilter{Predicates: []FieldPredicate{{Field: "pos", Op: FilterOpType, Value: FieldString("double")}}}, false},
+		{"type_number", DocumentFilter{Predicates: []FieldPredicate{{Field: "pos", Op: FilterOpType, Value: FieldString("number")}}}, true},
+	}
+
+	for _, tc := range filters {
+		compiled, err := compileDocumentFilter(tc.filter)
+		if err != nil {
+			t.Fatalf("compile(%s): %v", tc.name, err)
+		}
+		want, wantErr := compiled.matchJSON(jsonBytes)
+		got, gotErr := compiled.matchTemplateV1(root, mem)
+		if (gotErr != nil) != (wantErr != nil) || got != want {
+			t.Fatalf("large float parity mismatch %s: direct=(%v,%v) json=(%v,%v) jsonDoc=%s",
+				tc.name, got, gotErr, want, wantErr, string(jsonBytes))
+		}
+		if got != tc.wantMatch {
+			t.Fatalf("large float %s = %v, want %v (jsonDoc=%s)", tc.name, got, tc.wantMatch, string(jsonBytes))
+		}
+	}
+}
+
+func TestDocumentFilterTemplateV1InvalidUTF8NormalizationParity(t *testing.T) {
+	input, err := EncodeTemplateV1Document(
+		[]string{"_id", "multi", "s", "tags"},
+		[]any{"badutf8", "x\xff\xfey", "a\xffb", []any{"a\xffb", "ok"}},
+	)
+	if err != nil {
+		t.Fatalf("EncodeTemplateV1Document: %v", err)
+	}
+	prepared, _, _, resolver, err := prepareTemplateV1InsertDocuments([][]byte{input}, nil, false, false)
+	if err != nil {
+		t.Fatalf("prepareTemplateV1InsertDocuments: %v", err)
+	}
+	raw := prepared[0]
+	mat := &StoredDocumentJSONMaterializer{
+		documentFormat:   DocumentFormatTemplateV1,
+		templateResolver: resolver,
+	}
+	jsonBytes, err := mat.MaterializeJSONInto(nil, raw)
+	if err != nil {
+		t.Fatalf("MaterializeJSONInto: %v", err)
+	}
+	root, err := parseTemplateV1StoredDocument(raw)
+	if err != nil {
+		t.Fatalf("parseTemplateV1StoredDocument: %v", err)
+	}
+
+	filters := []struct {
+		name      string
+		filter    DocumentFilter
+		wantMatch bool
+	}{
+		{"eq_replacement", DocumentFilter{Predicates: []FieldPredicate{{Field: "s", Op: FilterOpEq, Value: FieldString("a\ufffdb")}}}, true},
+		{"eq_raw_invalid", DocumentFilter{Predicates: []FieldPredicate{{Field: "s", Op: FilterOpEq, Value: FieldString("a\xffb")}}}, false},
+		{"ne_replacement", DocumentFilter{Predicates: []FieldPredicate{{Field: "s", Op: FilterOpNe, Value: FieldString("a\ufffdb")}}}, false},
+		{"in_replacement", DocumentFilter{Predicates: []FieldPredicate{{Field: "s", Op: FilterOpIn, Values: []FieldValue{FieldString("other"), FieldString("a\ufffdb")}}}}, true},
+		{"nin_replacement", DocumentFilter{Predicates: []FieldPredicate{{Field: "s", Op: FilterOpNin, Values: []FieldValue{FieldString("a\ufffdb")}}}}, false},
+		{"all_tags_replacement", DocumentFilter{Predicates: []FieldPredicate{{Field: "tags", Op: FilterOpAll, Values: []FieldValue{FieldString("a\ufffdb"), FieldString("ok")}}}}, true},
+		{"regex_replacement", DocumentFilter{Predicates: []FieldPredicate{{Field: "s", Op: FilterOpRegex, Value: FieldString("^a\ufffdb$")}}}, true},
+		{"multi_consecutive_invalid_bytes", DocumentFilter{Predicates: []FieldPredicate{{Field: "multi", Op: FilterOpEq, Value: FieldString("x\ufffd\ufffdy")}}}, true},
+	}
+
+	for _, tc := range filters {
+		compiled, err := compileDocumentFilter(tc.filter)
+		if err != nil {
+			t.Fatalf("compile(%s): %v", tc.name, err)
+		}
+		want, wantErr := compiled.matchJSON(jsonBytes)
+		got, gotErr := compiled.matchTemplateV1(root, resolver)
+		if (gotErr != nil) != (wantErr != nil) || got != want {
+			t.Fatalf("invalid UTF-8 parity mismatch %s: direct=(%v,%v) json=(%v,%v) jsonDoc=%s",
+				tc.name, got, gotErr, want, wantErr, string(jsonBytes))
+		}
+		if got != tc.wantMatch {
+			t.Fatalf("invalid UTF-8 %s = %v, want %v (jsonDoc=%s)", tc.name, got, tc.wantMatch, string(jsonBytes))
+		}
+	}
+}

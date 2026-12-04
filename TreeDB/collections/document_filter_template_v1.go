@@ -7,9 +7,12 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"unicode/utf8"
 
 	"github.com/buger/jsonparser"
 )
+
+const templateV1MaxExactFloat64Int = 1 << 53
 
 // templateV1LookupCache is a stack-allocated 2-slot cache of resolved templates
 // passed by pointer through direct TD1D filter evaluation. Slot 0 keeps the
@@ -478,6 +481,63 @@ func compareTemplateV1StringBytesWithFieldValue(strBytes []byte, target FieldVal
 	return compareBytesToString(strBytes, norm.Str), true
 }
 
+func normalizeTemplateV1UTF8Bytes(raw []byte) []byte {
+	if utf8.Valid(raw) {
+		return raw
+	}
+	// Match appendJSONQuotedBytes: each invalid UTF-8 byte (RuneError with size 1)
+	// becomes one U+FFFD replacement character.
+	out := make([]byte, 0, len(raw)+8)
+	start := 0
+	for i := 0; i < len(raw); {
+		if raw[i] < utf8.RuneSelf {
+			i++
+			continue
+		}
+		c, size := utf8.DecodeRune(raw[i:])
+		if c == utf8.RuneError && size == 1 {
+			if start < i {
+				out = append(out, raw[start:i]...)
+			}
+			out = utf8.AppendRune(out, utf8.RuneError)
+			i++
+			start = i
+			continue
+		}
+		i += size
+	}
+	if start < len(raw) {
+		out = append(out, raw[start:]...)
+	}
+	return out
+}
+
+func compareTemplateV1JSONNumberBytesWithFieldValue(numBytes []byte, target FieldValue) (int, bool) {
+	if iv, ok := parseInt64Bytes(numBytes); ok {
+		return compareTemplateV1FieldValue(FieldInt64(iv), target)
+	}
+	fv, err := parseFloat64Bytes(numBytes)
+	if err != nil {
+		return 0, false
+	}
+	return compareTemplateV1FieldValue(FieldFloat64(fv), target)
+}
+
+func templateV1JSONNumberBytesModMatch(numBytes []byte, divisor, remainder int64) bool {
+	if iv, ok := parseInt64Bytes(numBytes); ok {
+		return iv%divisor == remainder
+	}
+	fv, err := parseFloat64Bytes(numBytes)
+	if err != nil {
+		return false
+	}
+	tr := math.Trunc(fv)
+	if tr < -9223372036854775808.0 || tr >= 9223372036854775808.0 {
+		return false
+	}
+	return int64(tr)%divisor == remainder
+}
+
 func compareTemplateV1ScalarWithFieldValue(raw []byte, target FieldValue) (int, bool, error) {
 	if len(raw) == 0 {
 		return 0, false, errors.New("collections: malformed template-v1 value")
@@ -497,6 +557,7 @@ func compareTemplateV1ScalarWithFieldValue(raw []byte, target FieldValue) (int, 
 		if err != nil {
 			return 0, false, err
 		}
+		strBytes = normalizeTemplateV1UTF8Bytes(strBytes)
 		cmp, ok := compareTemplateV1StringBytesWithFieldValue(strBytes, target)
 		return cmp, ok, nil
 	case templateV1KindBytes:
@@ -541,6 +602,15 @@ func compareTemplateV1ScalarWithFieldValue(raw []byte, target FieldValue) (int, 
 		if math.IsInf(fv, 0) || math.IsNaN(fv) {
 			return 0, false, fmt.Errorf("collections: unsupported template-v1 float64 value %v", fv)
 		}
+		if math.Abs(fv) > templateV1MaxExactFloat64Int {
+			var numBuf [64]byte
+			numBytes, err := appendTemplateV1Float64JSON(numBuf[:0], fv)
+			if err != nil {
+				return 0, false, err
+			}
+			cmp, ok := compareTemplateV1JSONNumberBytesWithFieldValue(numBytes, target)
+			return cmp, ok, nil
+		}
 		cmp, ok := compareTemplateV1FieldValue(FieldFloat64(fv), target)
 		return cmp, ok, nil
 	case templateV1KindJSONNumber:
@@ -549,15 +619,7 @@ func compareTemplateV1ScalarWithFieldValue(raw []byte, target FieldValue) (int, 
 		if err != nil {
 			return 0, false, err
 		}
-		if iv, ok := parseInt64Bytes(numBytes); ok {
-			cmp, ok := compareTemplateV1FieldValue(FieldInt64(iv), target)
-			return cmp, ok, nil
-		}
-		fv, err := parseFloat64Bytes(numBytes)
-		if err != nil {
-			return 0, false, nil
-		}
-		cmp, ok := compareTemplateV1FieldValue(FieldFloat64(fv), target)
+		cmp, ok := compareTemplateV1JSONNumberBytesWithFieldValue(numBytes, target)
 		return cmp, ok, nil
 	case templateV1KindObject, templateV1KindSlottedObject, templateV1KindArray:
 		return 0, false, nil
@@ -575,6 +637,7 @@ func templateV1ScalarMatchesAny(raw []byte, candidates []FieldValue) (bool, erro
 		if err != nil {
 			return false, err
 		}
+		strBytes = normalizeTemplateV1UTF8Bytes(strBytes)
 		for _, candidate := range candidates {
 			if candidate.Kind == FieldValueString {
 				if string(strBytes) == candidate.Str {
@@ -644,10 +707,18 @@ func templateV1ValueToFilterTypeMask(raw []byte) (filterTypeMask, error) {
 		if math.IsInf(fv, 0) || math.IsNaN(fv) {
 			return 0, fmt.Errorf("collections: unsupported template-v1 float64 value %v", fv)
 		}
+		if math.Abs(fv) > templateV1MaxExactFloat64Int {
+			var numBuf [64]byte
+			numBytes, err := appendTemplateV1Float64JSON(numBuf[:0], fv)
+			if err != nil {
+				return 0, err
+			}
+			return jsonValueToFilterTypeMask(numBytes, jsonparser.Number), nil
+		}
 		// Match appendTemplateV1Float64JSON -> jsonValueToFilterTypeMask:
-		// finite integral floats in [-2^63, 2^63) format without a decimal point
+		// finite integral floats in [-2^53, 2^53] format without a decimal point
 		// or exponent and parse as int64 (int if within int32 range, else long).
-		if math.Trunc(fv) == fv && fv >= -9223372036854775808.0 && fv < 9223372036854775808.0 {
+		if math.Trunc(fv) == fv {
 			iv := int64(fv)
 			if iv >= math.MinInt32 && iv <= math.MaxInt32 {
 				return filterTypeInt, nil
@@ -695,10 +766,15 @@ func templateV1NumericModMatch(raw []byte, divisor, remainder int64) (bool, erro
 		if math.IsInf(fv, 0) || math.IsNaN(fv) {
 			return false, fmt.Errorf("collections: unsupported template-v1 float64 value %v", fv)
 		}
-		tr := math.Trunc(fv)
-		if tr < -9223372036854775808.0 || tr >= 9223372036854775808.0 {
-			return false, nil
+		if math.Abs(fv) > templateV1MaxExactFloat64Int {
+			var numBuf [64]byte
+			numBytes, err := appendTemplateV1Float64JSON(numBuf[:0], fv)
+			if err != nil {
+				return false, err
+			}
+			return templateV1JSONNumberBytesModMatch(numBytes, divisor, remainder), nil
 		}
+		tr := math.Trunc(fv)
 		return int64(tr)%divisor == remainder, nil
 	case templateV1KindJSONNumber:
 		pos := 1
@@ -706,18 +782,7 @@ func templateV1NumericModMatch(raw []byte, divisor, remainder int64) (bool, erro
 		if err != nil {
 			return false, err
 		}
-		if iv, ok := parseInt64Bytes(numBytes); ok {
-			return iv%divisor == remainder, nil
-		}
-		fv, err := parseFloat64Bytes(numBytes)
-		if err != nil {
-			return false, nil
-		}
-		tr := math.Trunc(fv)
-		if tr < -9223372036854775808.0 || tr >= 9223372036854775808.0 {
-			return false, nil
-		}
-		return int64(tr)%divisor == remainder, nil
+		return templateV1JSONNumberBytesModMatch(numBytes, divisor, remainder), nil
 	default:
 		return false, nil
 	}
@@ -764,6 +829,7 @@ func (p *compiledFieldPredicate) matchTemplateV1Scalar(raw []byte) (bool, error)
 			if err != nil {
 				return false, err
 			}
+			strBytes = normalizeTemplateV1UTF8Bytes(strBytes)
 			return p.re.Match(strBytes), nil
 		case templateV1KindBytes:
 			payload, err := readTemplateV1LengthPrefixedPayload(raw)
