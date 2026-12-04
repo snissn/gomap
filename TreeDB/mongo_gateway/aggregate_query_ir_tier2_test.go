@@ -340,3 +340,58 @@ func TestAggregateTier2ReviewRegression_TypeLongTopN_EmptyElemMatch_AllNull(t *t
 		t.Fatalf("$all:[null] got %v, want [missing]", allOut)
 	}
 }
+
+func TestAggregateTier2CodexRegression_NestedTypeLong_WholeArrayAll(t *testing.T) {
+	_, client, cleanup := startOfficialDriverServerWithOptions(t, collections.CollectionOptions{
+		DocumentFormat: collections.DocumentFormatBSON,
+	})
+	defer cleanup()
+
+	ctx := context.Background()
+	col := client.Database("qref_codex").Collection("docs")
+	_, err := col.InsertMany(ctx, []any{
+		bson.D{{Key: "_id", Value: "sub32"}, {Key: "sub", Value: bson.D{{Key: "x", Value: int32(7)}}}, {Key: "tags", Value: bson.A{"a", "b"}}},
+		bson.D{{Key: "_id", Value: "sub64"}, {Key: "sub", Value: bson.D{{Key: "x", Value: int64(7)}}}, {Key: "tags", Value: bson.A{"b", "a"}}},
+	})
+	if err != nil {
+		t.Fatalf("InsertMany: %v", err)
+	}
+
+	// 1. Nested dotted path "sub.x": {$type: "long"} vs "int"
+	for _, tc := range []struct {
+		typ    string
+		wantID string
+	}{
+		{"long", "sub64"},
+		{"int", "sub32"},
+	} {
+		cur, err := col.Aggregate(ctx, bson.A{
+			bson.D{{Key: "$match", Value: bson.D{{Key: "sub.x", Value: bson.D{{Key: "$type", Value: tc.typ}}}}}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate sub.x $type=%s: %v", tc.typ, err)
+		}
+		var out []bson.M
+		if err := cur.All(ctx, &out); err != nil {
+			t.Fatalf("cur.All: %v", err)
+		}
+		if len(out) != 1 || out[0]["_id"] != tc.wantID {
+			t.Fatalf("sub.x $type=%s got %v, want [%s]", tc.typ, out, tc.wantID)
+		}
+	}
+
+	// 2. Whole-array $all: {tags: {$all: [["a", "b"]]}} matches {tags: ["a", "b"]}
+	cur, err := col.Aggregate(ctx, bson.A{
+		bson.D{{Key: "$match", Value: bson.D{{Key: "tags", Value: bson.D{{Key: "$all", Value: bson.A{bson.A{"a", "b"}}}}}}}},
+	})
+	if err != nil {
+		t.Fatalf("Aggregate whole-array $all: %v", err)
+	}
+	var out []bson.M
+	if err := cur.All(ctx, &out); err != nil {
+		t.Fatalf("cur.All: %v", err)
+	}
+	if len(out) != 1 || out[0]["_id"] != "sub32" {
+		t.Fatalf("whole-array $all got %v, want [sub32]", out)
+	}
+}

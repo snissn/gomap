@@ -619,6 +619,12 @@ func CompileExpr(e *Expr, resolveSlot func(path string) int, params []Value) (*C
 			}
 			if e.Args[0] != nil && e.Args[0].Kind == ExprFieldRef && !strings.Contains(e.Args[0].Path, ".") {
 				ce.mongoFieldName = e.Args[0].Path
+			} else if e.Args[0] != nil && e.Args[0].Kind == ExprFunc && strings.EqualFold(strings.TrimSpace(e.Args[0].FuncName), "MONGO_PATH") && len(e.Args[0].Args) == 2 {
+				if e.Args[0].Args[0] != nil && e.Args[0].Args[0].Kind == ExprFieldRef && e.Args[0].Args[0].Path == "_doc" {
+					if args[0].args != nil && len(args[0].args) == 2 && args[0].args[1].kind == ExprLiteral && args[0].args[1].lit.Kind == KindString && args[0].args[1].lit.AsStringUnsafe() != "" {
+						ce.mongoFieldName = args[0].args[1].lit.AsStringUnsafe()
+					}
+				}
 			}
 		case fnMongoMod:
 			if len(args) != 3 {

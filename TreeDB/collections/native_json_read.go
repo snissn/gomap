@@ -589,7 +589,7 @@ func (r *NativeJSONRead) getIntoWithFormat(id, dst []byte) ([]byte, DocumentForm
 	if r.domain.domain == nil {
 		return dst[:0], format, false, nil
 	}
-	entry, _, err := r.lookupEntry(id, false)
+	entry, _, err := r.lookupEntry(id, true)
 	if err != nil {
 		if errors.Is(err, tree.ErrKeyNotFound) {
 			return dst[:0], format, false, nil

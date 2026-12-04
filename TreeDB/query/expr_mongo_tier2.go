@@ -3,6 +3,7 @@ package query
 import (
 	"fmt"
 	"math"
+	"strconv"
 	"strings"
 
 	"github.com/snissn/gomap/TreeDB/collections"
@@ -243,9 +244,10 @@ func (ce *CompiledExpr) evalMongoType(tuple []Value, meta RowMeta, arena *ByteAr
 		meta.DocFormat == collections.DocumentFormatBSON &&
 		len(meta.Document) > 0 &&
 		(mask&mongoTypeMaskRawBSONExact) != 0 {
-		if rv, err := bsoncore.Document(meta.Document).LookupErr(ce.mongoFieldName); err == nil {
-			return BoolValue(rawBSONValueMatchesTypeMask(rv, mask)), nil
+		if matched, found := rawBSONPathMatchesTypeMask(bsoncore.Document(meta.Document), ce.mongoFieldName, mask); found {
+			return BoolValue(matched), nil
 		}
+		return BoolValue(false), nil
 	}
 	v, err := ce.args[0].Eval(tuple, meta, arena, semantics)
 	if err != nil {
@@ -382,6 +384,9 @@ func (ce *CompiledExpr) evalMongoAll(tuple []Value, meta RowMeta, arena *ByteAre
 	}
 	if v.Kind == KindArray {
 		for _, req := range reqList {
+			if mongoAllValueEqual(v, req) {
+				continue
+			}
 			matched := false
 			for _, elem := range v.Elems {
 				if mongoAllValueEqual(elem, req) {
@@ -455,4 +460,75 @@ func mongoTypeNeedsFullDoc(e *Expr, params []Value) bool {
 		return true
 	}
 	return (mask & mongoTypeMaskRawBSONExact) != 0
+}
+
+func rawBSONPathMatchesTypeMask(doc bsoncore.Document, path string, mask uint32) (matched bool, found bool) {
+	if !strings.Contains(path, ".") {
+		rv, err := doc.LookupErr(path)
+		if err != nil {
+			return false, false
+		}
+		return rawBSONValueMatchesTypeMask(rv, mask), true
+	}
+	return rawBSONSegmentsMatchTypeMask(doc, strings.Split(path, "."), mask)
+}
+
+func rawBSONSegmentsMatchTypeMask(doc bsoncore.Document, segs []string, mask uint32) (matched bool, found bool) {
+	if len(segs) == 0 {
+		return false, false
+	}
+	rv, err := doc.LookupErr(segs[0])
+	if err != nil {
+		return false, false
+	}
+	if len(segs) == 1 {
+		return rawBSONValueMatchesTypeMask(rv, mask), true
+	}
+	return rawBSONValueDescentMatchesTypeMask(rv, segs[1:], mask)
+}
+
+func rawBSONValueDescentMatchesTypeMask(rv bsoncore.Value, segs []string, mask uint32) (matched bool, found bool) {
+	switch rv.Type {
+	case bsoncore.TypeEmbeddedDocument:
+		return rawBSONSegmentsMatchTypeMask(bsoncore.Document(rv.Data), segs, mask)
+	case bsoncore.TypeArray:
+		arr := bsoncore.Array(rv.Data)
+		if idx, err := strconv.Atoi(segs[0]); err == nil && idx >= 0 {
+			if elem, err := arr.IndexErr(uint(idx)); err == nil {
+				if len(segs) == 1 {
+					return rawBSONValueMatchesTypeMask(elem, mask), true
+				}
+				if m, f := rawBSONValueDescentMatchesTypeMask(elem, segs[1:], mask); f {
+					return m, true
+				}
+			}
+		}
+		vals, err := arr.Values()
+		if err != nil {
+			return false, false
+		}
+		anyFound := false
+		for _, elem := range vals {
+			if elem.Type == bsoncore.TypeEmbeddedDocument {
+				m, f := rawBSONSegmentsMatchTypeMask(bsoncore.Document(elem.Data), segs, mask)
+				if f {
+					anyFound = true
+					if m {
+						return true, true
+					}
+				}
+			} else if elem.Type == bsoncore.TypeArray {
+				m, f := rawBSONValueDescentMatchesTypeMask(elem, segs, mask)
+				if f {
+					anyFound = true
+					if m {
+						return true, true
+					}
+				}
+			}
+		}
+		return false, anyFound
+	default:
+		return false, false
+	}
 }
