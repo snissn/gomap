@@ -5,8 +5,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"runtime"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -1568,6 +1570,21 @@ func (cp *CompiledPlan) execParallelProjectedScan(ctx context.Context, stats *Ex
 	return cp.finishStagedPipeline(ctx, staged, stats)
 }
 
+func (cp *CompiledPlan) canUseFastCountStar() bool {
+	if len(cp.groupKeys) != 0 || cp.filterExpr != nil || len(cp.preProject) != 0 || cp.plan.Unnest != nil || cp.plan.Lookup != nil {
+		return false
+	}
+	if len(cp.groupAggs) == 0 {
+		return false
+	}
+	for i := range cp.groupAggs {
+		if cp.groupAggs[i].op != AggCountStar {
+			return false
+		}
+	}
+	return true
+}
+
 func (cp *CompiledPlan) execParallelGroupBy(
 	ctx context.Context,
 	workers int,
@@ -1576,6 +1593,33 @@ func (cp *CompiledPlan) execParallelGroupBy(
 	baseProj *collections.RowFieldProjector,
 	stats *ExecutionStats,
 ) ([]Row, error) {
+	// Fast path: unfiltered global COUNT(*) (e.g. SELECT COUNT(*) FROM t)
+	// uses exact O(1) liveDocCount / key-only primary ID scan with 0 value-log reads.
+	if cp.canUseFastCountStar() {
+		cntOpts := collections.CountOptions{}
+		if maxScan > 0 && maxScan < int64(math.MaxInt) {
+			cntOpts.MaxScanDocuments = int(maxScan)
+		}
+		cntRes, err := cp.col.CountDocuments(ctx, collections.DocumentFilter{}, cntOpts)
+		if err != nil {
+			if maxScan > 0 && strings.Contains(err.Error(), "exceeded max scan limit") {
+				return nil, ErrScanLimitExceeded
+			}
+			return nil, err
+		}
+		if maxScan > 0 && cntRes.Count > maxScan {
+			return nil, ErrScanLimitExceeded
+		}
+		stats.RowsExamined = cntRes.Count
+		stats.PrimaryDocsRead = 0
+		stats.GroupsCreated = 1
+		tup := make([]Value, len(cp.groupAggs))
+		for i := range tup {
+			tup[i] = Int64Value(cntRes.Count)
+		}
+		return cp.finalizeGroupedTuples(ctx, [][]Value{tup}, stats)
+	}
+
 	docFmt := cp.col.StorageLayoutSummary().DocumentFormat
 	var (
 		scanCount atomic.Int64
@@ -1586,7 +1630,9 @@ func (cp *CompiledPlan) execParallelGroupBy(
 	)
 	defer func() {
 		for _, s := range scratches {
-			s.Release()
+			if s != nil {
+				s.Release()
+			}
 		}
 	}()
 
@@ -1740,13 +1786,33 @@ func (cp *CompiledPlan) execParallelGroupBy(
 		return cp.finalizeGroupedTuples(ctx, emptyTbl.Finalize(), stats)
 	}
 
-	merged := tables[0]
+	// Pick the largest worker table as the merge target so its entries are not re-inserted.
+	bestIdx := 0
+	totalEntries := len(tables[0].entries)
 	for i := 1; i < len(tables); i++ {
+		n := len(tables[i].entries)
+		totalEntries += n
+		if n > len(tables[bestIdx].entries) {
+			bestIdx = i
+		}
+	}
+	merged := tables[bestIdx]
+	merged.reserveForMerge(totalEntries - len(merged.entries))
+	for i := 0; i < len(tables); i++ {
+		if i == bestIdx {
+			continue
+		}
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		if err := merged.Merge(tables[i]); err != nil {
 			return nil, err
+		}
+		// Release merged source worker's arenas promptly to reduce live heap.
+		tables[i] = nil
+		if scratches[i] != nil {
+			scratches[i].Release()
+			scratches[i] = nil
 		}
 	}
 	stats.GroupsCreated = int64(len(merged.entries))
@@ -1755,7 +1821,7 @@ func (cp *CompiledPlan) execParallelGroupBy(
 	} else {
 		stats.MemoryBytesUsed = merged.memoryUsed()
 	}
-	return cp.finalizeGroupedTuples(ctx, merged.Finalize(), stats)
+	return cp.finalizeGroupedTable(ctx, merged, stats)
 }
 
 // --- Shared Post-Processing Pipeline ---
@@ -1811,6 +1877,185 @@ func (cp *CompiledPlan) finishStagedPipeline(ctx context.Context, staged []stage
 	}
 
 	return cp.finalizeStagedRows(ctx, staged, true, stats)
+}
+
+type topKGroupEntry struct {
+	entryIdx int
+	keys     []Value
+}
+
+// compareTopKGroup returns < 0 if a should come BEFORE b in the final sorted output
+// (breaking ties by smaller entryIdx to preserve sort.SliceStable semantics).
+func (cp *CompiledPlan) compareTopKGroup(aKeys []Value, aIdx int, bKeys []Value, bIdx int) int {
+	for oi, ob := range cp.orderBy {
+		c := CompareForSort(aKeys[oi], bKeys[oi], cp.opts.NullSemantics, ob.desc, ob.nullsLast)
+		if c != 0 {
+			return c
+		}
+	}
+	if aIdx < bIdx {
+		return -1
+	}
+	if aIdx > bIdx {
+		return 1
+	}
+	return 0
+}
+
+// finalizeGroupedTable avoids materializing all group tuples when LIMIT (with
+// or without ORDER BY) selects a small subset of a large group table.
+func (cp *CompiledPlan) finalizeGroupedTable(ctx context.Context, tbl *arenaGroupTable, stats *ExecutionStats) ([]Row, error) {
+	n := len(tbl.entries)
+	if n == 0 || cp.plan.Distinct || cp.plan.Limit <= 0 {
+		return cp.finalizeGroupedTuples(ctx, tbl.Finalize(), stats)
+	}
+	offset := cp.plan.Offset
+	if offset < 0 {
+		offset = 0
+	}
+	if offset >= n {
+		return nil, nil
+	}
+	keep := n
+	if cp.plan.Limit < n-offset {
+		keep = offset + cp.plan.Limit
+	}
+
+	// Fast path A: no ORDER BY, no HAVING, LIMIT < total groups.
+	if len(cp.orderBy) == 0 && cp.havingExpr == nil && keep < n {
+		selected := make([][]Value, 0, keep-offset)
+		for i := offset; i < keep; i++ {
+			selected = append(selected, tbl.materializeEntryOwned(i))
+		}
+		return cp.emitGroupedRows(ctx, selected, stats)
+	}
+
+	// Fast path B: ORDER BY + LIMIT where keep is much smaller than n.
+	// Maintain a bounded max-heap of size keep so rejected groups allocate 0 bytes.
+	if len(cp.orderBy) > 0 && keep > 0 && keep < n/4 {
+		maxMem := cp.opts.effectiveMaxMemoryBytes()
+		scratch := AcquireExecutorScratch(maxMem)
+		defer scratch.Release()
+
+		tupScratch := make([]Value, tbl.keyCount+len(tbl.aggSpecs))
+		keyScratch := make([]Value, len(cp.orderBy))
+		h := make([]topKGroupEntry, 0, keep)
+
+		// Max-heap: h[0] is the WORST entry currently in the top-K.
+		worse := func(i, j int) bool {
+			return cp.compareTopKGroup(h[i].keys, h[i].entryIdx, h[j].keys, h[j].entryIdx) > 0
+		}
+		siftUp := func(i int) {
+			for i > 0 {
+				p := (i - 1) / 2
+				if !worse(i, p) {
+					break
+				}
+				h[i], h[p] = h[p], h[i]
+				i = p
+			}
+		}
+		siftDown := func(i int) {
+			hn := len(h)
+			for {
+				l := 2*i + 1
+				if l >= hn {
+					break
+				}
+				best := l
+				if r := l + 1; r < hn && worse(r, l) {
+					best = r
+				}
+				if !worse(best, i) {
+					break
+				}
+				h[i], h[best] = h[best], h[i]
+				i = best
+			}
+		}
+
+		var heapMem int64
+		for i := 0; i < n; i++ {
+			if i&1023 == 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
+			tbl.fillEntryBorrowed(i, tupScratch)
+			if cp.havingExpr != nil {
+				ok, err := cp.havingExpr.EvalBool(tupScratch, RowMeta{}, &scratch.RowArena, cp.opts.NullSemantics)
+				if err != nil {
+					return nil, err
+				}
+				scratch.RowArena.Reset()
+				if !ok {
+					continue
+				}
+			}
+			for oi, ob := range cp.orderBy {
+				v, err := ob.expr.Eval(tupScratch, RowMeta{}, &scratch.RowArena, cp.opts.NullSemantics)
+				if err != nil {
+					return nil, err
+				}
+				keyScratch[oi] = v
+			}
+
+			if len(h) < keep {
+				owned := make([]Value, len(cp.orderBy))
+				entryBytes := int64(len(owned)) * valueElemSize
+				for oi := range owned {
+					owned[oi] = CloneValueOwned(keyScratch[oi])
+					entryBytes += ValueApproxBytes(owned[oi])
+				}
+				scratch.RowArena.Reset()
+				heapMem += entryBytes
+				if maxMem > 0 && heapMem > maxMem {
+					return nil, ErrMemoryLimitExceeded
+				}
+				h = append(h, topKGroupEntry{entryIdx: i, keys: owned})
+				siftUp(len(h) - 1)
+				continue
+			}
+
+			// Replace root only if candidate is strictly better than h[0].
+			if cp.compareTopKGroup(keyScratch, i, h[0].keys, h[0].entryIdx) < 0 {
+				owned := h[0].keys
+				var oldBytes, newBytes int64
+				for oi := range owned {
+					oldBytes += ValueApproxBytes(owned[oi])
+					owned[oi] = CloneValueOwned(keyScratch[oi])
+					newBytes += ValueApproxBytes(owned[oi])
+				}
+				scratch.RowArena.Reset()
+				heapMem += newBytes - oldBytes
+				if maxMem > 0 && heapMem > maxMem {
+					return nil, ErrMemoryLimitExceeded
+				}
+				h[0] = topKGroupEntry{entryIdx: i, keys: owned}
+				siftDown(0)
+			} else {
+				scratch.RowArena.Reset()
+			}
+		}
+
+		sort.Slice(h, func(i, j int) bool {
+			return cp.compareTopKGroup(h[i].keys, h[i].entryIdx, h[j].keys, h[j].entryIdx) < 0
+		})
+		if cp.plan.Offset >= len(h) {
+			return nil, nil
+		}
+		h = h[cp.plan.Offset:]
+		if len(h) > cp.plan.Limit {
+			h = h[:cp.plan.Limit]
+		}
+		selected := make([][]Value, len(h))
+		for i, item := range h {
+			selected[i] = tbl.materializeEntryOwned(item.entryIdx)
+		}
+		return cp.emitGroupedRows(ctx, selected, stats)
+	}
+
+	return cp.finalizeGroupedTuples(ctx, tbl.Finalize(), stats)
 }
 
 func (cp *CompiledPlan) finalizeGroupedTuples(ctx context.Context, tuples [][]Value, stats *ExecutionStats) ([]Row, error) {
@@ -1899,6 +2144,14 @@ func (cp *CompiledPlan) finalizeGroupedTuples(ctx context.Context, tuples [][]Va
 			filtered = filtered[:cp.plan.Limit]
 		}
 	}
+
+	return cp.emitGroupedRows(ctx, filtered, stats)
+}
+
+func (cp *CompiledPlan) emitGroupedRows(ctx context.Context, filtered [][]Value, stats *ExecutionStats) ([]Row, error) {
+	maxMem := cp.opts.effectiveMaxMemoryBytes()
+	scratch := AcquireExecutorScratch(maxMem)
+	defer scratch.Release()
 
 	// Apply PostProject (or emit group tuple directly) and optional Distinct.
 	rows := make([]Row, 0, len(filtered))

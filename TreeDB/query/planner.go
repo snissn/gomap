@@ -59,15 +59,66 @@ type CompiledPlan struct {
 }
 
 type compiledNamedExpr struct {
-	name    string
-	slotIdx int // target slot in row tuple for PreProject
-	expr    *CompiledExpr
+	name     string
+	slotIdx  int // target slot in row tuple for PreProject
+	expr     *CompiledExpr
+	fastSlot int // >= 0 when expr is a direct tuple FieldRef
 }
 
+type aggFastKind uint8
+
+const (
+	aggFastNone aggFastKind = iota
+	aggFastField
+	aggFastFieldAddInt
+	aggFastFieldSubInt
+	aggFastFieldMulInt
+)
+
 type compiledAggSpec struct {
-	name string
-	op   AggOp
-	expr *CompiledExpr
+	name      string
+	op        AggOp
+	expr      *CompiledExpr
+	fastKind  aggFastKind
+	fastSlot  int
+	fastConst int64
+}
+
+func directFieldSlot(ce *CompiledExpr) int {
+	if ce != nil && ce.kind == ExprFieldRef && ce.slotIdx >= 0 && len(ce.subPath) == 0 {
+		return ce.slotIdx
+	}
+	return -1
+}
+
+func classifyAggFastExpr(ce *CompiledExpr) (aggFastKind, int, int64) {
+	if ce == nil {
+		return aggFastNone, -1, 0
+	}
+	if slot := directFieldSlot(ce); slot >= 0 {
+		return aggFastField, slot, 0
+	}
+	if ce.kind == ExprBinary && ce.left != nil && ce.right != nil {
+		if slot := directFieldSlot(ce.left); slot >= 0 && ce.right.kind == ExprLiteral && ce.right.lit.Kind == KindInt64 {
+			switch ce.binOp {
+			case OpAdd:
+				return aggFastFieldAddInt, slot, ce.right.lit.I64
+			case OpSub:
+				return aggFastFieldSubInt, slot, ce.right.lit.I64
+			case OpMul:
+				return aggFastFieldMulInt, slot, ce.right.lit.I64
+			}
+		}
+		if slot := directFieldSlot(ce.right); slot >= 0 && ce.left.kind == ExprLiteral && ce.left.lit.Kind == KindInt64 {
+			switch ce.binOp {
+			case OpAdd:
+				return aggFastFieldAddInt, slot, ce.left.lit.I64
+			case OpMul:
+				return aggFastFieldMulInt, slot, ce.left.lit.I64
+			}
+		}
+	}
+	return aggFastNone, -1, 0
 }
 
 type compiledOrderBy struct {
@@ -394,7 +445,12 @@ func Compile(col *collections.Collection, resolver CollectionResolver, plan Quer
 			if name == "" {
 				name = fmt.Sprintf("key_%d", i)
 			}
-			cp.groupKeys[i] = compiledNamedExpr{name: name, slotIdx: i, expr: ce}
+			cp.groupKeys[i] = compiledNamedExpr{
+				name:     name,
+				slotIdx:  i,
+				expr:     ce,
+				fastSlot: directFieldSlot(ce),
+			}
 			groupSlotMap[name] = i
 			cp.groupColumns = append(cp.groupColumns, name)
 		}
@@ -417,7 +473,15 @@ func Compile(col *collections.Collection, resolver CollectionResolver, plan Quer
 				name = fmt.Sprintf("agg_%d", i)
 			}
 			idx := len(plan.GroupBy.Keys) + i
-			cp.groupAggs[i] = compiledAggSpec{name: name, op: a.Op, expr: ce}
+			fastKind, fastSlot, fastConst := classifyAggFastExpr(ce)
+			cp.groupAggs[i] = compiledAggSpec{
+				name:      name,
+				op:        a.Op,
+				expr:      ce,
+				fastKind:  fastKind,
+				fastSlot:  fastSlot,
+				fastConst: fastConst,
+			}
 			groupSlotMap[name] = idx
 			cp.groupColumns = append(cp.groupColumns, name)
 		}
