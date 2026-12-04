@@ -265,6 +265,9 @@ func (t *FSSTTable) DecodeInto(dst, src []byte) ([]byte, error) {
 			return nil, fmt.Errorf("typedcolumn: fsst code=%d out of range count=%d", code, count)
 		}
 		l := int(t.Lens[code])
+		if l == 0 || l > 8 {
+			return nil, fmt.Errorf("typedcolumn: invalid fsst symbol[%d] len=%d", code, l)
+		}
 		dst = append(dst, t.Symbols[code][:l]...)
 	}
 	return dst, nil
@@ -343,7 +346,11 @@ func (t *FSSTTable) DecodeFastInto(dst, src []byte) ([]byte, error) {
 		if c >= count {
 			return nil, fmt.Errorf("typedcolumn: fsst code=%d out of range count=%d", c, count)
 		}
-		expanded += int(t.Lens[c])
+		l := int(t.Lens[c])
+		if l == 0 || l > 8 {
+			return nil, fmt.Errorf("typedcolumn: invalid fsst symbol[%d] len=%d", c, l)
+		}
+		expanded += l
 	}
 	base := len(dst)
 	need := base + expanded + 8

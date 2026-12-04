@@ -235,19 +235,23 @@ func evalColumnarFastFilterMask(
 					m = !m
 				}
 			case colPredDictLike:
-				switch p.likeFast {
-				case likeFastMatchAll:
-					m = true
-				case likeFastExact:
-					m = bytes.Equal(b, p.likeNeedle)
-				case likeFastPrefix:
-					m = bytes.HasPrefix(b, p.likeNeedle)
-				case likeFastSuffix:
-					m = bytes.HasSuffix(b, p.likeNeedle)
-				case likeFastContains:
-					m = bytes.Contains(b, p.likeNeedle)
-				default:
-					m = matchSQLLike(b, p.likePattern, p.caseInsensitive)
+				if p.caseInsensitive {
+					m = matchSQLLike(b, p.likePattern, true)
+				} else {
+					switch p.likeFast {
+					case likeFastMatchAll:
+						m = true
+					case likeFastExact:
+						m = bytes.Equal(b, p.likeNeedle)
+					case likeFastPrefix:
+						m = bytes.HasPrefix(b, p.likeNeedle)
+					case likeFastSuffix:
+						m = bytes.HasSuffix(b, p.likeNeedle)
+					case likeFastContains:
+						m = bytes.Contains(b, p.likeNeedle)
+					default:
+						m = matchSQLLike(b, p.likePattern, false)
+					}
 				}
 				if p.negated {
 					m = !m
