@@ -1987,6 +1987,125 @@ func TestMutateCombinerJSONEscapedStringNoOpParity(t *testing.T) {
 	}
 }
 
+func TestMutateCombinerTemplateV1UniqueSwapConflict(t *testing.T) {
+	_, srv, mgr, _ := serveCollectionPipeWithServer(t)
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "app.tv1_unique_swap",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatTemplateV1},
+		Indexes: []collections.IndexDefinition{
+			{Name: "email_1", Field: "email", ValueType: collections.IndexValueString, Unique: true},
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("app.tv1_unique_swap")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	if _, err := col.InsertBatch(
+		[][]byte{[]byte("u1"), []byte("u2")},
+		[][]byte{
+			encodeWireTestDoc(t, collections.DocumentFormatTemplateV1, `{"_id":"u1","email":"a@x","score":1}`),
+			encodeWireTestDoc(t, collections.DocumentFormatTemplateV1, `{"_id":"u2","email":"b@x","score":2}`),
+		},
+	); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+
+	// 1. Swapping unique email values across u1 and u2 in one combined wave must
+	// fall back to sequential MutateDocument execution so BOTH fail with a
+	// unique-index conflict (matching standalone MutateDocument).
+	item1 := acquireMutateCombineItem(mutateCombineRequest{
+		collectionName: "app.tv1_unique_swap",
+		collection:     col,
+		docID:          []byte("u1"),
+		mutation: collections.DocumentMutation{
+			Ops: []collections.FieldMutation{
+				{Op: collections.FieldOpSet, Path: "email", Value: collections.FieldString("b@x")},
+			},
+		},
+		ack: AckVisible,
+	})
+	item2 := acquireMutateCombineItem(mutateCombineRequest{
+		collectionName: "app.tv1_unique_swap",
+		collection:     col,
+		docID:          []byte("u2"),
+		mutation: collections.DocumentMutation{
+			Ops: []collections.FieldMutation{
+				{Op: collections.FieldOpSet, Path: "email", Value: collections.FieldString("a@x")},
+			},
+		},
+		ack: AckVisible,
+	})
+	applyMutateCombineWave(srv, []*mutateCombineItem{item1, item2})
+	res1 := <-item1.done
+	res2 := <-item2.done
+	releaseMutateCombineItem(item1)
+	releaseMutateCombineItem(item2)
+
+	if !errors.Is(res1.err, collections.ErrUniqueIndexConflict) {
+		t.Fatalf("u1 swap err=%v, want ErrUniqueIndexConflict", res1.err)
+	}
+	if !errors.Is(res2.err, collections.ErrUniqueIndexConflict) {
+		t.Fatalf("u2 swap err=%v, want ErrUniqueIndexConflict", res2.err)
+	}
+
+	// Verify both documents retained their original emails.
+	for id, wantEmail := range map[string]string{"u1": "a@x", "u2": "b@x"} {
+		raw, err := col.Get([]byte(id))
+		if err != nil {
+			t.Fatalf("Get(%q): %v", id, err)
+		}
+		m := decodeStoredTestDocMap(t, col, collections.DocumentFormatTemplateV1, raw)
+		if m["email"] != wantEmail {
+			t.Fatalf("doc %q email=%v, want %q", id, m["email"], wantEmail)
+		}
+	}
+
+	// 2. Mutating a non-unique field ("score") on the same collection with a
+	// unique "email" index must still combine into a single batch wave.
+	beforeBatches := srv.counters.snapshot()["mutate_combiner.batches_total"]
+	score1 := acquireMutateCombineItem(mutateCombineRequest{
+		collectionName: "app.tv1_unique_swap",
+		collection:     col,
+		docID:          []byte("u1"),
+		mutation: collections.DocumentMutation{
+			Ops: []collections.FieldMutation{
+				{Op: collections.FieldOpSet, Path: "score", Value: collections.FieldInt64(10)},
+			},
+		},
+		ack: AckVisible,
+	})
+	score2 := acquireMutateCombineItem(mutateCombineRequest{
+		collectionName: "app.tv1_unique_swap",
+		collection:     col,
+		docID:          []byte("u2"),
+		mutation: collections.DocumentMutation{
+			Ops: []collections.FieldMutation{
+				{Op: collections.FieldOpSet, Path: "score", Value: collections.FieldInt64(20)},
+			},
+		},
+		ack: AckVisible,
+	})
+	applyMutateCombineWave(srv, []*mutateCombineItem{score1, score2})
+	sRes1 := <-score1.done
+	sRes2 := <-score2.done
+	releaseMutateCombineItem(score1)
+	releaseMutateCombineItem(score2)
+
+	if sRes1.err != nil || sRes2.err != nil {
+		t.Fatalf("non-unique score wave errs=(%v, %v)", sRes1.err, sRes2.err)
+	}
+	if sRes1.res.ModifiedCount != 1 || sRes2.res.ModifiedCount != 1 {
+		t.Fatalf("non-unique score wave results=(%+v, %+v), want ModifiedCount=1", sRes1.res, sRes2.res)
+	}
+	afterBatches := srv.counters.snapshot()["mutate_combiner.batches_total"]
+	if afterBatches != beforeBatches+1 {
+		t.Fatalf("expected non-unique score wave to combine (batches_total=%d, want %d)", afterBatches, beforeBatches+1)
+	}
+}
+
 func BenchmarkNativeWireConcurrentMutate(b *testing.B) {
 	ctx := context.Background()
 	formats := []collections.DocumentFormat{

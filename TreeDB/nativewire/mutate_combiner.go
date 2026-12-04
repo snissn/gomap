@@ -413,7 +413,7 @@ func applyMutateCombineWave(s *Server, wave []*mutateCombineItem) {
 	case collections.DocumentFormatBSON:
 		results, batched, err = tryApplyBSONSetMutateWave(col, wave)
 	case collections.DocumentFormatTemplateV1:
-		results, batched, err = tryApplyTemplateV1MutateWave(col, wave)
+		results, batched, err = tryApplyTemplateV1MutateWave(s, col, wave)
 	default:
 		results, batched, err = tryApplyJSONSetMutateWave(col, wave)
 	}
@@ -590,7 +590,7 @@ func tryApplyBSONSetMutateWave(col *collections.Collection, wave []*mutateCombin
 	return col.UpdateBSONSetBatchIfNoSecondaryUniqueIndexChanges(items)
 }
 
-func tryApplyTemplateV1MutateWave(col *collections.Collection, wave []*mutateCombineItem) ([]collections.UpdateBatchResult, bool, error) {
+func tryApplyTemplateV1MutateWave(s *Server, col *collections.Collection, wave []*mutateCombineItem) ([]collections.UpdateBatchResult, bool, error) {
 	var inlineItems [32]collections.TemplateV1PatchBatchItem
 	items := inlineItems[:0]
 	if len(wave) > len(inlineItems) {
@@ -609,11 +609,68 @@ func tryApplyTemplateV1MutateWave(col *collections.Collection, wave []*mutateCom
 			Patches:    patches,
 		})
 	}
+	if s != nil {
+		s.metadataMu.RLock()
+		defer s.metadataMu.RUnlock()
+	}
+	if templateV1PatchWaveTouchesUniqueIndex(col.MetaView().Indexes, items) {
+		return nil, false, nil
+	}
 	results, _, err := col.UpdateTemplateV1PatchBatch(items)
 	if err != nil {
 		return nil, false, err
 	}
 	return results, true, nil
+}
+
+func templateV1PatchWaveTouchesUniqueIndex(indexes []collections.IndexDefinition, items []collections.TemplateV1PatchBatchItem) bool {
+	for i := range indexes {
+		idx := &indexes[i]
+		if !idx.Unique {
+			continue
+		}
+		hasInspectableField := false
+		if idx.Field != "" {
+			hasInspectableField = true
+			if templateV1PatchItemsOverlapField(items, idx.Field) {
+				return true
+			}
+		}
+		for j := range idx.Components {
+			if field := idx.Components[j].Field; field != "" {
+				hasInspectableField = true
+				if templateV1PatchItemsOverlapField(items, field) {
+					return true
+				}
+			}
+		}
+		if idx.PartialFilter != nil {
+			for j := range idx.PartialFilter.Conditions {
+				if field := idx.PartialFilter.Conditions[j].Field; field != "" {
+					if templateV1PatchItemsOverlapField(items, field) {
+						return true
+					}
+				}
+			}
+		}
+		if !hasInspectableField {
+			// Fail closed if a unique index has no inspectable field paths.
+			return true
+		}
+	}
+	return false
+}
+
+func templateV1PatchItemsOverlapField(items []collections.TemplateV1PatchBatchItem, field string) bool {
+	for i := range items {
+		for j := range items[i].Patches {
+			p := items[i].Patches[j].Path
+			if p == field || strings.HasPrefix(p, field+".") || strings.HasPrefix(field, p+".") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func tryApplyJSONSetMutateWave(col *collections.Collection, wave []*mutateCombineItem) ([]collections.UpdateBatchResult, bool, error) {
