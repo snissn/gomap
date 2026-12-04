@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"regexp"
+	"regexp/syntax"
 	"strconv"
 	"strings"
 	"sync"
@@ -313,21 +314,70 @@ func (c *filterRegexLRUCache) put(key regexCacheKey, re *regexp.Regexp) {
 }
 
 // extractAnchoredRegexPrefix extracts a sound [lower, upper) byte-prefix range
-// for case-sensitive anchored $regex predicates (e.g. "^foo.*").
+// for case-sensitive anchored $regex predicates (e.g. "^foo.*", "^foo[0-9]+", "^foo?").
 func extractAnchoredRegexPrefix(pattern, options string) (lower string, upper string, hasUpper bool, ok bool) {
-	if options != "" || !strings.HasPrefix(pattern, "^") {
+	if strings.ContainsAny(options, "im") {
 		return "", "", false, false
 	}
-	re, err := compileFilterRegex(pattern, options)
+	if _, err := compileFilterRegex(pattern, options); err != nil {
+		return "", "", false, false
+	}
+	re, err := syntax.Parse(pattern, syntax.Perl)
 	if err != nil {
 		return "", "", false, false
 	}
-	prefix, _ := re.LiteralPrefix()
+	re = re.Simplify()
+	prefix := extractAnchoredSyntaxPrefix(re)
 	if prefix == "" {
 		return "", "", false, false
 	}
 	upper, hasUpper = nextPrefixString(prefix)
 	return prefix, upper, hasUpper, true
+}
+
+func extractAnchoredSyntaxPrefix(re *syntax.Regexp) string {
+	var b strings.Builder
+	seenBegin := false
+	var walk func(n *syntax.Regexp) bool
+	walk = func(n *syntax.Regexp) bool {
+		if n == nil {
+			return false
+		}
+		switch n.Op {
+		case syntax.OpConcat:
+			for _, sub := range n.Sub {
+				if !walk(sub) {
+					return false
+				}
+			}
+			return true
+		case syntax.OpCapture:
+			if len(n.Sub) != 1 {
+				return false
+			}
+			return walk(n.Sub[0])
+		case syntax.OpBeginText:
+			seenBegin = true
+			return true
+		case syntax.OpEmptyMatch:
+			return true
+		case syntax.OpLiteral:
+			if !seenBegin || n.Flags&syntax.FoldCase != 0 {
+				return false
+			}
+			for _, r := range n.Rune {
+				b.WriteRune(r)
+			}
+			return true
+		default:
+			return false
+		}
+	}
+	walk(re)
+	if !seenBegin {
+		return ""
+	}
+	return b.String()
 }
 
 func nextPrefixString(prefix string) (string, bool) {
@@ -368,10 +418,11 @@ func (p *compiledFieldPredicate) pathSegments() []string {
 }
 
 type compiledDocumentFilter struct {
-	predicates []compiledFieldPredicate
-	or         []*compiledDocumentFilter
-	nor        []*compiledDocumentFilter
-	not        *compiledDocumentFilter
+	predicates       []compiledFieldPredicate
+	or               []*compiledDocumentFilter
+	nor              []*compiledDocumentFilter
+	not              *compiledDocumentFilter
+	requiresDocument bool
 }
 
 func compileDocumentFilter(f DocumentFilter) (*compiledDocumentFilter, error) {
@@ -409,6 +460,7 @@ func compileDocumentFilterDepth(f DocumentFilter, depth int, allowEmptyField boo
 			dst := &cf.predicates[i]
 			dst.field = src.Field
 			if src.Field != "" {
+				cf.requiresDocument = true
 				if strings.ContainsRune(src.Field, '.') {
 					dst.segs = strings.Split(src.Field, ".")
 				} else {
@@ -496,6 +548,9 @@ func compileDocumentFilterDepth(f DocumentFilter, depth int, allowEmptyField boo
 			if err != nil {
 				return nil, err
 			}
+			if sub.requiresDocument {
+				cf.requiresDocument = true
+			}
 			cf.or[i] = sub
 		}
 	}
@@ -506,6 +561,9 @@ func compileDocumentFilterDepth(f DocumentFilter, depth int, allowEmptyField boo
 			if err != nil {
 				return nil, err
 			}
+			if sub.requiresDocument {
+				cf.requiresDocument = true
+			}
 			cf.nor[i] = sub
 		}
 	}
@@ -513,6 +571,9 @@ func compileDocumentFilterDepth(f DocumentFilter, depth int, allowEmptyField boo
 		sub, err := compileDocumentFilterDepth(*f.Not, depth+1, allowEmptyField)
 		if err != nil {
 			return nil, err
+		}
+		if sub.requiresDocument {
+			cf.requiresDocument = true
 		}
 		cf.not = sub
 	}
@@ -604,6 +665,9 @@ func (cf *compiledDocumentFilter) matchBSON(doc bsoncore.Document) (bool, error)
 
 func (cf *compiledDocumentFilter) matchBSONElement(elem bsoncore.Value) (bool, error) {
 	isDoc := elem.Type == bsoncore.TypeEmbeddedDocument
+	if cf.requiresDocument && !isDoc {
+		return false, nil
+	}
 	var subDoc bsoncore.Document
 	if isDoc {
 		subDoc = bsoncore.Document(elem.Data)
@@ -1014,6 +1078,9 @@ func (cf *compiledDocumentFilter) matchJSON(raw []byte) (bool, error) {
 
 func (cf *compiledDocumentFilter) matchJSONElement(elemRaw []byte, elemDT jsonparser.ValueType) (bool, error) {
 	isObj := elemDT == jsonparser.Object
+	if cf.requiresDocument && !isObj {
+		return false, nil
+	}
 	for i := range cf.predicates {
 		p := &cf.predicates[i]
 		if p.field == "" {

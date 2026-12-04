@@ -617,6 +617,229 @@ func TestDocumentFilterTier2RegexLRUCacheConcurrent(t *testing.T) {
 	}
 }
 
+func TestDocumentFilterTier2ElemMatchRejectsScalarsForFieldPredicates(t *testing.T) {
+	formats := []DocumentFormat{DocumentFormatBSON, DocumentFormatJSON, DocumentFormatTemplateV1}
+	ctx := context.Background()
+
+	cases := []struct {
+		name   string
+		filter DocumentFilter
+		want   []string
+	}{
+		{
+			name: "exists_false",
+			filter: DocumentFilter{
+				Predicates: []FieldPredicate{
+					{
+						Field: "items",
+						Op:    FilterOpElemMatch,
+						ElemMatch: &DocumentFilter{
+							Predicates: []FieldPredicate{
+								{Field: "k", Op: FilterOpExists, Value: FieldBool(false)},
+							},
+						},
+					},
+				},
+			},
+			want: []string{"d1", "d2"},
+		},
+		{
+			name: "ne_field",
+			filter: DocumentFilter{
+				Predicates: []FieldPredicate{
+					{
+						Field: "items",
+						Op:    FilterOpElemMatch,
+						ElemMatch: &DocumentFilter{
+							Predicates: []FieldPredicate{
+								{Field: "k", Op: FilterOpNe, Value: FieldInt64(1)},
+							},
+						},
+					},
+				},
+			},
+			want: []string{"d1", "d2"},
+		},
+		{
+			name: "not_nested_field",
+			filter: DocumentFilter{
+				Predicates: []FieldPredicate{
+					{
+						Field: "items",
+						Op:    FilterOpElemMatch,
+						ElemMatch: &DocumentFilter{
+							Not: &DocumentFilter{
+								Predicates: []FieldPredicate{
+									{Field: "k", Op: FilterOpEq, Value: FieldInt64(1)},
+								},
+							},
+						},
+					},
+				},
+			},
+			want: []string{"d1", "d2"},
+		},
+		{
+			name: "or_nested_field",
+			filter: DocumentFilter{
+				Predicates: []FieldPredicate{
+					{
+						Field: "items",
+						Op:    FilterOpElemMatch,
+						ElemMatch: &DocumentFilter{
+							Or: []DocumentFilter{
+								{Predicates: []FieldPredicate{{Field: "k", Op: FilterOpExists, Value: FieldBool(false)}}},
+							},
+						},
+					},
+				},
+			},
+			want: []string{"d1", "d2"},
+		},
+		{
+			name: "scalar_empty_field_still_matches_scalars",
+			filter: DocumentFilter{
+				Predicates: []FieldPredicate{
+					{
+						Field: "items",
+						Op:    FilterOpElemMatch,
+						ElemMatch: &DocumentFilter{
+							Predicates: []FieldPredicate{
+								{Field: "", Op: FilterOpEq, Value: FieldInt64(5)},
+							},
+						},
+					},
+				},
+			},
+			want: []string{"s1"},
+		},
+	}
+
+	for _, format := range formats {
+		t.Run(string(format), func(t *testing.T) {
+			mgr, cleanup := openTestCollectionManagerForTier1(t, false)
+			defer cleanup()
+			col := createTier2TestCollection(t, mgr, &CollectionMeta{
+				Name:    "elem_match_scalars",
+				Options: CollectionOptions{DocumentFormat: format},
+			})
+			docs := []struct {
+				id  string
+				doc string
+			}{
+				{"s1", `{"_id":"s1","items":[5]}`},
+				{"s2", `{"_id":"s2","items":["str",null]}`},
+				{"s3", `{"_id":"s3","items":[true,[1,2]]}`},
+				{"d1", `{"_id":"d1","items":[{}]}`},
+				{"d2", `{"_id":"d2","items":[{"other":1}]}`},
+				{"d3", `{"_id":"d3","items":[{"k":1}]}`},
+			}
+			for _, d := range docs {
+				if _, err := col.Insert([]byte(d.id), encodeTestDocForFormat(t, format, d.doc)); err != nil {
+					t.Fatalf("Insert %s: %v", d.id, err)
+				}
+			}
+
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					recs, _, err := col.ScanDocumentsByFilter(ctx, tc.filter, 0, 0)
+					if err != nil {
+						t.Fatalf("ScanDocumentsByFilter: %v", err)
+					}
+					got := sortedIDsFromRecords(recs)
+					if !equalStringSlices(got, tc.want) {
+						t.Fatalf("ScanDocumentsByFilter = %v, want %v", got, tc.want)
+					}
+					cnt, err := col.CountDocuments(ctx, tc.filter, CountOptions{})
+					if err != nil {
+						t.Fatalf("CountDocuments: %v", err)
+					}
+					if cnt.Count != int64(len(tc.want)) {
+						t.Fatalf("CountDocuments = %d, want %d", cnt.Count, len(tc.want))
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestDocumentFilterTier2AnchoredRegexPrefixExtractionAndPushdown(t *testing.T) {
+	prefixCases := []struct {
+		pattern    string
+		options    string
+		wantPrefix string
+		wantOK     bool
+	}{
+		{"^Alpha-.*", "", "Alpha-", true},
+		{"^Alpha-[0-9]+", "", "Alpha-", true},
+		{"^Alpha-?", "", "Alpha", true},
+		{"^(Alpha-).*", "", "Alpha-", true},
+		{"^Alpha-(?:01|02)", "", "Alpha-0", true},
+		{"^Alpha-(?:a1|b2)", "", "Alpha-", true},
+		{"^Alpha-.*", "s", "Alpha-", true},
+		{"^Alpha-|Beta", "", "", false},
+		{"(?i)^Alpha-.*", "", "", false},
+		{"(?m)^Alpha-.*", "", "", false},
+		{"^Alpha-.*", "i", "", false},
+		{"^Alpha-.*", "m", "", false},
+		{"^.*", "", "", false},
+	}
+	for _, tc := range prefixCases {
+		got, _, _, ok := extractAnchoredRegexPrefix(tc.pattern, tc.options)
+		if ok != tc.wantOK || got != tc.wantPrefix {
+			t.Fatalf("extractAnchoredRegexPrefix(%q, %q) = (%q, ok=%v), want (%q, ok=%v)",
+				tc.pattern, tc.options, got, ok, tc.wantPrefix, tc.wantOK)
+		}
+	}
+
+	ctx := context.Background()
+	for _, format := range []DocumentFormat{DocumentFormatBSON, DocumentFormatJSON, DocumentFormatTemplateV1} {
+		t.Run(string(format), func(t *testing.T) {
+			mgr, cleanup := openTestCollectionManagerForTier1(t, false)
+			defer cleanup()
+			col := createTier2TestCollection(t, mgr, &CollectionMeta{
+				Name:    "regex_pushdown",
+				Options: CollectionOptions{DocumentFormat: format},
+				Indexes: []IndexDefinition{
+					{Name: "name_1", Field: "name", ValueType: IndexValueBSONOrderedV2},
+				},
+			})
+			for i := 0; i < 20; i++ {
+				id := fmt.Sprintf("b%02d", i)
+				doc := fmt.Sprintf(`{"_id":%q,"name":"Beta-%02d"}`, id, i)
+				if _, err := col.Insert([]byte(id), encodeTestDocForFormat(t, format, doc)); err != nil {
+					t.Fatalf("Insert %s: %v", id, err)
+				}
+			}
+			for i := 1; i <= 2; i++ {
+				id := fmt.Sprintf("a%02d", i)
+				doc := fmt.Sprintf(`{"_id":%q,"name":"Alpha-%02d"}`, id, i)
+				if _, err := col.Insert([]byte(id), encodeTestDocForFormat(t, format, doc)); err != nil {
+					t.Fatalf("Insert %s: %v", id, err)
+				}
+			}
+
+			for _, pattern := range []string{"^Alpha-.*", "^Alpha-[0-9]+", "^Alpha-?"} {
+				cnt, err := col.CountDocuments(ctx, DocumentFilter{
+					Predicates: []FieldPredicate{
+						{Field: "name", Op: FilterOpRegex, Value: FieldString(pattern)},
+					},
+					MaxScanDocuments: 5,
+				}, CountOptions{})
+				if err != nil {
+					t.Fatalf("CountDocuments(%q) with MaxScanDocuments=5 failed: %v", pattern, err)
+				}
+				if cnt.Count != 2 {
+					t.Fatalf("CountDocuments(%q) = %d, want 2", pattern, cnt.Count)
+				}
+				if cnt.PrimaryDocsRead > 2 {
+					t.Fatalf("CountDocuments(%q) PrimaryDocsRead = %d, want <= 2 (index pushdown)", pattern, cnt.PrimaryDocsRead)
+				}
+			}
+		})
+	}
+}
+
 func BenchmarkDocumentFilterTier2(b *testing.B) {
 	docJSON := `{"_id":"u1","name":"Alpha-01","dept":"eng","score":15,"tags":["go","db","fast"],"items":[{"k":"a","v":10},{"k":"b","v":25}]}`
 	formats := []DocumentFormat{DocumentFormatBSON, DocumentFormatJSON, DocumentFormatTemplateV1}
