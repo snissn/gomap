@@ -104,22 +104,23 @@ const (
 
 // Expr is a logical expression AST node.
 type Expr struct {
-	Kind            ExprKind
-	Path            string // ExprFieldRef
-	Lit             Value  // ExprLiteral
-	ParamIndex      int    // ExprParamRef (0-based)
-	BinOp           BinaryOp
-	Left            *Expr
-	Right           *Expr
-	UnOp            UnaryOp
-	Child           *Expr
-	List            []Value // ExprInList
-	Negated         bool    // ExprInList, ExprLike, ExprRegex
-	MatchArrayElem  bool    // when true (Mongo $match), scalar comparisons against KindArray use any-element semantics
-	Pattern         string  // ExprLike, ExprRegex
-	CaseInsensitive bool    // ExprLike (ILike), ExprRegex
-	FuncName        string  // ExprFunc
-	Args            []*Expr // ExprFunc
+	Kind             ExprKind
+	Path             string // ExprFieldRef
+	Lit              Value  // ExprLiteral
+	ParamIndex       int    // ExprParamRef (0-based)
+	BinOp            BinaryOp
+	Left             *Expr
+	Right            *Expr
+	UnOp             UnaryOp
+	Child            *Expr
+	List             []Value // ExprInList
+	Negated          bool    // ExprInList, ExprLike, ExprRegex
+	MatchArrayElem   bool    // when true (Mongo $match), scalar comparisons against KindArray use any-element semantics
+	MongoTypeBracket bool    // when true (Mongo $match / scalar $elemMatch), range comparisons enforce MongoDB BSON type bracketing
+	Pattern          string  // ExprLike, ExprRegex
+	CaseInsensitive  bool    // ExprLike (ILike), ExprRegex
+	FuncName         string  // ExprFunc
+	Args             []*Expr // ExprFunc
 }
 
 // Fluent AST constructors.
@@ -336,38 +337,42 @@ func lookupFuncID(name string) (funcID, bool) {
 
 // CompiledExpr is a pre-resolved, allocation-free expression evaluation DAG.
 type CompiledExpr struct {
-	kind             ExprKind
-	slotIdx          int      // resolved integer slot index for ExprFieldRef (-1 = _id, -2 = _score, -3 = _doc)
-	subPath          []string // optional dotted sub-path traversed inside a KindObject slot
-	lit              Value
-	binOp            BinaryOp
-	left             *CompiledExpr
-	right            *CompiledExpr
-	unOp             UnaryOp
-	child            *CompiledExpr
-	inList           []Value
-	inHasNull        bool
-	negated          bool
-	matchArrayElem   bool
-	patternBytes     []byte
-	caseInsensitive  bool
-	likeFast         likeFastKind
-	likeNeedle       []byte
-	re               *regexp.Regexp
-	reMode           regexpMatchMode
-	fn               funcID
-	args             []*CompiledExpr
-	jsonPath         []string         // pre-split path for JSON_EXTRACT when constant
-	dateUnit         dateTruncUnit    // pre-parsed unit for DATE_TRUNC when constant
-	extractField     extractFieldKind // pre-parsed field for EXTRACT when constant
-	replBytes        []byte           // pre-translated replacement bytes for REGEXP_REPLACE when constant
-	hasConstRepl     bool             // true when replBytes is pre-translated from a constant literal
-	mongoTypeMask    uint32           // pre-parsed BSON type bitmask for MONGO_TYPE
-	mongoFieldName   string           // direct top-level field name for raw BSON exact-type check
-	modDivisor       int64            // pre-parsed divisor for MONGO_MOD
-	modRemainder     int64            // pre-parsed remainder for MONGO_MOD
-	hasConstMod      bool             // true when modDivisor/modRemainder are constant
-	mongoElemDocOnly bool             // true when MONGO_ELEM_MATCH requires KindObject elements
+	kind               ExprKind
+	slotIdx            int      // resolved integer slot index for ExprFieldRef (-1 = _id, -2 = _score, -3 = _doc)
+	subPath            []string // optional dotted sub-path traversed inside a KindObject slot
+	lit                Value
+	binOp              BinaryOp
+	left               *CompiledExpr
+	right              *CompiledExpr
+	unOp               UnaryOp
+	child              *CompiledExpr
+	inList             []Value
+	inHasNull          bool
+	negated            bool
+	matchArrayElem     bool
+	mongoTypeBracket   bool
+	patternBytes       []byte
+	caseInsensitive    bool
+	likeFast           likeFastKind
+	likeNeedle         []byte
+	re                 *regexp.Regexp
+	reMode             regexpMatchMode
+	fn                 funcID
+	args               []*CompiledExpr
+	jsonPath           []string            // pre-split path for JSON_EXTRACT when constant
+	dateUnit           dateTruncUnit       // pre-parsed unit for DATE_TRUNC when constant
+	extractField       extractFieldKind    // pre-parsed field for EXTRACT when constant
+	replBytes          []byte              // pre-translated replacement bytes for REGEXP_REPLACE when constant
+	hasConstRepl       bool                // true when replBytes is pre-translated from a constant literal
+	mongoTypeMask      uint32              // pre-parsed BSON type bitmask for MONGO_TYPE
+	mongoRawSegs       []string            // pre-normalized path segments for raw BSON evaluation ($type, $mod, $elemMatch)
+	mongoRawFromDoc    bool                // true when mongoRawSegs originated from MONGO_PATH(_doc, ...)
+	modDivisor         int64               // pre-parsed divisor for MONGO_MOD
+	modRemainder       int64               // pre-parsed remainder for MONGO_MOD
+	hasConstMod        bool                // true when modDivisor/modRemainder are constant
+	mongoModScalarOnly bool                // true when MONGO_MOD must not descend into array elements
+	mongoElemDocOnly   bool                // true when MONGO_ELEM_MATCH requires KindObject elements
+	mongoElemKeys      map[string]struct{} // referenced top-level $elem keys for doc-mode raw BSON MONGO_ELEM_MATCH (nil = all)
 }
 
 const (
@@ -437,7 +442,7 @@ func CompileExpr(e *Expr, resolveSlot func(path string) int, params []Value) (*C
 		if err != nil {
 			return nil, err
 		}
-		return &CompiledExpr{kind: ExprBinary, binOp: e.BinOp, left: l, right: r, matchArrayElem: e.MatchArrayElem}, nil
+		return &CompiledExpr{kind: ExprBinary, binOp: e.BinOp, left: l, right: r, matchArrayElem: e.MatchArrayElem, mongoTypeBracket: e.MongoTypeBracket}, nil
 
 	case ExprUnary:
 		if e.Child == nil {
@@ -545,16 +550,36 @@ func CompileExpr(e *Expr, resolveSlot func(path string) int, params []Value) (*C
 			docOnly := false
 			args := []*CompiledExpr{arrArg, predArg}
 			if len(e.Args) == 3 {
+				if e.Args[2] == nil {
+					return nil, fmt.Errorf("%w: MONGO_ELEM_MATCH mode argument must be a boolean literal", ErrUnsupportedPlan)
+				}
 				docArg, err := CompileExpr(e.Args[2], resolveSlot, params)
 				if err != nil {
 					return nil, err
 				}
-				if docArg.kind == ExprLiteral && docArg.lit.Kind == KindBool {
-					docOnly = docArg.lit.Bool
+				if docArg == nil || docArg.kind != ExprLiteral || docArg.lit.Kind != KindBool {
+					return nil, fmt.Errorf("%w: MONGO_ELEM_MATCH mode argument must be a boolean literal", ErrUnsupportedPlan)
 				}
+				docOnly = docArg.lit.Bool
 				args = append(args, docArg)
 			}
-			return &CompiledExpr{kind: ExprFunc, fn: fid, args: args, mongoElemDocOnly: docOnly}, nil
+			rawSegs, fromDoc := extractMongoRawTarget(e.Args[0], arrArg)
+			var elemKeys map[string]struct{}
+			if docOnly {
+				keys, allKeys := collectElemMatchReferencedKeys(e.Args[1])
+				if !allKeys {
+					elemKeys = keys
+				}
+			}
+			return &CompiledExpr{
+				kind:             ExprFunc,
+				fn:               fid,
+				args:             args,
+				mongoElemDocOnly: docOnly,
+				mongoRawSegs:     rawSegs,
+				mongoRawFromDoc:  fromDoc,
+				mongoElemKeys:    elemKeys,
+			}, nil
 		}
 		args := make([]*CompiledExpr, len(e.Args))
 		for i, a := range e.Args {
@@ -617,18 +642,16 @@ func CompileExpr(e *Expr, resolveSlot func(path string) int, params []Value) (*C
 				}
 				ce.mongoTypeMask = mask
 			}
-			if e.Args[0] != nil && e.Args[0].Kind == ExprFieldRef && !strings.Contains(e.Args[0].Path, ".") {
-				ce.mongoFieldName = e.Args[0].Path
-			} else if e.Args[0] != nil && e.Args[0].Kind == ExprFunc && strings.EqualFold(strings.TrimSpace(e.Args[0].FuncName), "MONGO_PATH") && len(e.Args[0].Args) == 2 {
-				if e.Args[0].Args[0] != nil && e.Args[0].Args[0].Kind == ExprFieldRef && e.Args[0].Args[0].Path == "_doc" {
-					if args[0].args != nil && len(args[0].args) == 2 && args[0].args[1].kind == ExprLiteral && args[0].args[1].lit.Kind == KindString && args[0].args[1].lit.AsStringUnsafe() != "" {
-						ce.mongoFieldName = args[0].args[1].lit.AsStringUnsafe()
-					}
-				}
-			}
+			ce.mongoRawSegs, ce.mongoRawFromDoc = extractMongoRawTarget(e.Args[0], args[0])
 		case fnMongoMod:
-			if len(args) != 3 {
-				return nil, fmt.Errorf("%w: MONGO_MOD requires 3 arguments", ErrUnsupportedPlan)
+			if len(args) < 3 || len(args) > 4 {
+				return nil, fmt.Errorf("%w: MONGO_MOD requires 3 or 4 arguments", ErrUnsupportedPlan)
+			}
+			if len(args) == 4 {
+				if args[3] == nil || args[3].kind != ExprLiteral || args[3].lit.Kind != KindBool {
+					return nil, fmt.Errorf("%w: MONGO_MOD scalarOnly argument must be a boolean literal", ErrUnsupportedPlan)
+				}
+				ce.mongoModScalarOnly = args[3].lit.Bool
 			}
 			if args[1].kind == ExprLiteral && args[2].kind == ExprLiteral {
 				div, ok := truncateValueToInt64(args[1].lit)
@@ -643,6 +666,7 @@ func CompileExpr(e *Expr, resolveSlot func(path string) int, params []Value) (*C
 				ce.modRemainder = rem
 				ce.hasConstMod = true
 			}
+			ce.mongoRawSegs, ce.mongoRawFromDoc = extractMongoRawTarget(e.Args[0], args[0])
 		case fnMongoAll:
 			if len(args) != 2 {
 				return nil, fmt.Errorf("%w: MONGO_ALL requires 2 arguments", ErrUnsupportedPlan)
@@ -1068,7 +1092,7 @@ func (ce *CompiledExpr) evalBinary(tuple []Value, meta RowMeta, arena *ByteArena
 			}
 			return BoolValue(matched), nil
 		}
-		if ce.matchArrayElem && (ce.binOp == OpLt || ce.binOp == OpLte || ce.binOp == OpGt || ce.binOp == OpGte) {
+		if (ce.matchArrayElem || ce.mongoTypeBracket) && (ce.binOp == OpLt || ce.binOp == OpLte || ce.binOp == OpGt || ce.binOp == OpGte) {
 			if lv.Kind == KindNull && rv.Kind == KindNull {
 				return BoolValue(ce.binOp == OpLte || ce.binOp == OpGte), nil
 			}

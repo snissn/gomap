@@ -972,7 +972,7 @@ func (cp *CompiledPlan) execLateMaterializedTopN(ctx context.Context, stats *Exe
 							scratch.Tuple[pi] = v
 						} else {
 							scratch.Tuple[pi] = ValueFromProjectedScalar(scratch.Projected[pi])
-							if cp.opts.NullSemantics == NullSemanticsMongo && scratch.Tuple[pi].Kind == KindMissing && cp.projectedFields[pi] == "_id" && len(rec.ID) > 0 {
+							if cp.opts.NullSemantics == NullSemanticsMongo && scratch.Tuple[pi].Kind == KindMissing && cp.lateMatScanFields[pi] == "_id" && len(rec.ID) > 0 {
 								scratch.Tuple[pi] = StringBytesValue(rec.ID)
 							}
 						}

@@ -1548,10 +1548,15 @@ func markMatchArrayElem(e *query.Expr) {
 			markMatchArrayElem(e.Args[0])
 		}
 		// Document-mode $elemMatch allows array-element matching on embedded document fields;
-		// scalar-mode $elemMatch evaluates operators directly on each array element.
+		// scalar-mode $elemMatch evaluates operators directly on each array element while
+		// preserving MongoDB range type bracketing.
 		docMode := len(e.Args) >= 3 && e.Args[2].Kind == query.ExprLiteral && e.Args[2].Lit.Kind == query.KindBool && e.Args[2].Lit.Bool
-		if docMode && len(e.Args) > 1 {
-			markMatchArrayElem(e.Args[1])
+		if len(e.Args) > 1 {
+			if docMode {
+				markMatchArrayElem(e.Args[1])
+			} else {
+				markMongoScalarElemPredicate(e.Args[1])
+			}
 		}
 		return
 	}
@@ -1563,6 +1568,35 @@ func markMatchArrayElem(e *query.Expr) {
 	markMatchArrayElem(e.Child)
 	for _, a := range e.Args {
 		markMatchArrayElem(a)
+	}
+}
+
+func markMongoScalarElemPredicate(e *query.Expr) {
+	if e == nil {
+		return
+	}
+	if e.Kind == query.ExprFunc && strings.EqualFold(e.FuncName, "MONGO_ELEM_MATCH") {
+		if len(e.Args) > 0 {
+			markMongoScalarElemPredicate(e.Args[0])
+		}
+		docMode := len(e.Args) >= 3 && e.Args[2].Kind == query.ExprLiteral && e.Args[2].Lit.Kind == query.KindBool && e.Args[2].Lit.Bool
+		if len(e.Args) > 1 {
+			if docMode {
+				markMatchArrayElem(e.Args[1])
+			} else {
+				markMongoScalarElemPredicate(e.Args[1])
+			}
+		}
+		return
+	}
+	if e.Kind == query.ExprBinary {
+		e.MongoTypeBracket = true
+	}
+	markMongoScalarElemPredicate(e.Left)
+	markMongoScalarElemPredicate(e.Right)
+	markMongoScalarElemPredicate(e.Child)
+	for _, a := range e.Args {
+		markMongoScalarElemPredicate(a)
 	}
 }
 
@@ -1792,7 +1826,11 @@ func compileMongoFieldPredicateForExpr(field string, fieldExpr *query.Expr, val 
 					if err != nil {
 						return nil, err
 					}
-					pred = query.Call("MONGO_MOD", fieldExpr, query.Lit(query.Int64Value(divisor)), query.Lit(query.Int64Value(remainder)))
+					if field == "$elem" {
+						pred = query.Call("MONGO_MOD", fieldExpr, query.Lit(query.Int64Value(divisor)), query.Lit(query.Int64Value(remainder)), query.Lit(query.BoolValue(true)))
+					} else {
+						pred = query.Call("MONGO_MOD", fieldExpr, query.Lit(query.Int64Value(divisor)), query.Lit(query.Int64Value(remainder)))
+					}
 				case "$all":
 					if isDottedRaw {
 						return nil, fmt.Errorf("Mongo gateway $match does not support dotted $all predicate on %q", field)
@@ -1809,6 +1847,8 @@ func compileMongoFieldPredicateForExpr(field string, fieldExpr *query.Expr, val 
 						pred = query.Call("MONGO_ALL", fieldExpr, query.Lit(query.ArrayValue(nil)))
 					} else {
 						var plainVals []query.Value
+						sawElemMatch := false
+						sawNonElemMatch := false
 						for _, item := range vals {
 							if item.Type == bson.TypeEmbeddedDocument {
 								itemElems, ierr := item.Document().Elements()
@@ -1816,6 +1856,10 @@ func compileMongoFieldPredicateForExpr(field string, fieldExpr *query.Expr, val 
 									return nil, ierr
 								}
 								if len(itemElems) == 1 && itemElems[0].Key() == "$elemMatch" {
+									if sawNonElemMatch {
+										return nil, fmt.Errorf("Mongo gateway $all on %q cannot mix $elemMatch with non-$elemMatch elements", field)
+									}
+									sawElemMatch = true
 									if isDottedRaw {
 										return nil, fmt.Errorf("Mongo gateway $match does not support dotted $all/$elemMatch predicate on %q", field)
 									}
@@ -1827,6 +1871,10 @@ func compileMongoFieldPredicateForExpr(field string, fieldExpr *query.Expr, val 
 									continue
 								}
 							}
+							if sawElemMatch {
+								return nil, fmt.Errorf("Mongo gateway $all on %q cannot mix $elemMatch with non-$elemMatch elements", field)
+							}
+							sawNonElemMatch = true
 							if item.Type == bson.TypeRegex {
 								p, opts := item.Regex()
 								for _, ch := range opts {

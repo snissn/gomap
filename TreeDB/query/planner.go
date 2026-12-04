@@ -241,15 +241,26 @@ func Compile(col *collections.Collection, resolver CollectionResolver, plan Quer
 		case ExprInList, ExprLike, ExprRegex:
 			discoverFields(e.Child)
 		case ExprFunc:
-			if metaArgNeedsFullDoc(e, cp.opts.Params) || mongoTypeNeedsFullDoc(e, cp.opts.Params) {
+			isBSON := isBSONDocFormat(col.StorageLayoutSummary().DocumentFormat)
+			if metaArgNeedsFullDoc(e, cp.opts.Params) ||
+				(isBSON && (mongoTypeNeedsFullDoc(e, cp.opts.Params) || mongoModUsesRawBSON(e) || mongoDocElemMatchUsesRawBSON(e, cp.opts.Params))) {
 				cp.needsFullDoc = true
 			}
-			if col.StorageLayoutSummary().DocumentFormat == collections.DocumentFormatBSON &&
-				mongoTypeNeedsFullDoc(e, cp.opts.Params) &&
-				len(e.Args) == 2 && e.Args[0] != nil && e.Args[0].Kind == ExprFieldRef && !strings.Contains(e.Args[0].Path, ".") {
+			if isBSON && len(e.Args) >= 2 && e.Args[0] != nil && e.Args[0].Kind == ExprFieldRef && !strings.Contains(e.Args[0].Path, ".") {
 				if _, isVirt := virtualSlots[e.Args[0].Path]; !isVirt {
-					discoverFields(e.Args[1])
-					return
+					if mongoTypeGuaranteedRawBSON(e, cp.opts.Params) {
+						discoverFields(e.Args[1])
+						return
+					}
+					if mongoModUsesRawBSON(e) {
+						for _, a := range e.Args[1:] {
+							discoverFields(a)
+						}
+						return
+					}
+					if mongoDocElemMatchUsesRawBSON(e, cp.opts.Params) {
+						return
+					}
 				}
 			}
 			if isMongoElemMatchFuncName(e.FuncName) {
@@ -381,6 +392,7 @@ func Compile(col *collections.Collection, resolver CollectionResolver, plan Quer
 			if err != nil {
 				return nil, err
 			}
+			ce.stripShadowedMongoRawBindings(activeVirtual, false)
 			cp.preProject[i] = compiledNamedExpr{
 				name:    pp.Name,
 				slotIdx: cp.slotIndex[pp.Name],
@@ -453,6 +465,7 @@ func Compile(col *collections.Collection, resolver CollectionResolver, plan Quer
 			if err != nil {
 				return nil, err
 			}
+			ce.stripShadowedMongoRawBindings(activeVirtual, false)
 			name := k.Name
 			if name == "" && k.Expr != nil && k.Expr.Kind == ExprFieldRef {
 				name = k.Expr.Path
@@ -482,6 +495,7 @@ func Compile(col *collections.Collection, resolver CollectionResolver, plan Quer
 				if err != nil {
 					return nil, err
 				}
+				ce.stripShadowedMongoRawBindings(activeVirtual, false)
 			}
 			name := a.Name
 			if name == "" {
@@ -518,6 +532,7 @@ func Compile(col *collections.Collection, resolver CollectionResolver, plan Quer
 		if err != nil {
 			return nil, err
 		}
+		cp.havingExpr.stripShadowedMongoRawBindings(activeVirtual, cp.hasGroupBy)
 	}
 
 	if len(plan.PostProject) > 0 {
@@ -528,6 +543,7 @@ func Compile(col *collections.Collection, resolver CollectionResolver, plan Quer
 			if err != nil {
 				return nil, err
 			}
+			ce.stripShadowedMongoRawBindings(activeVirtual, cp.hasGroupBy)
 			name := p.Name
 			if name == "" && p.Expr != nil && p.Expr.Kind == ExprFieldRef {
 				name = p.Expr.Path
@@ -570,6 +586,7 @@ func Compile(col *collections.Collection, resolver CollectionResolver, plan Quer
 				if err != nil {
 					return nil, err
 				}
+				ce.stripShadowedMongoRawBindings(activeVirtual, cp.hasGroupBy)
 			} else if ob.Field != "" {
 				if aliasCE, ok := postProjectAliasExpr[ob.Field]; ok {
 					ce = aliasCE
@@ -848,7 +865,7 @@ func metaArgNeedsFullDoc(e *Expr, params []Value) bool {
 	return true
 }
 
-func exprNeedsFullDoc(e *Expr, params []Value) bool {
+func exprNeedsFullDoc(e *Expr, docFmt collections.DocumentFormat, params []Value) bool {
 	if e == nil {
 		return false
 	}
@@ -856,15 +873,16 @@ func exprNeedsFullDoc(e *Expr, params []Value) bool {
 	case ExprFieldRef:
 		return e.Path == "_doc"
 	case ExprBinary:
-		return exprNeedsFullDoc(e.Left, params) || exprNeedsFullDoc(e.Right, params)
+		return exprNeedsFullDoc(e.Left, docFmt, params) || exprNeedsFullDoc(e.Right, docFmt, params)
 	case ExprUnary, ExprInList, ExprLike, ExprRegex:
-		return exprNeedsFullDoc(e.Child, params)
+		return exprNeedsFullDoc(e.Child, docFmt, params)
 	case ExprFunc:
-		if metaArgNeedsFullDoc(e, params) || mongoTypeNeedsFullDoc(e, params) {
+		if metaArgNeedsFullDoc(e, params) ||
+			(isBSONDocFormat(docFmt) && (mongoTypeNeedsFullDoc(e, params) || mongoModUsesRawBSON(e) || mongoDocElemMatchUsesRawBSON(e, params))) {
 			return true
 		}
 		for _, a := range e.Args {
-			if exprNeedsFullDoc(a, params) {
+			if exprNeedsFullDoc(a, docFmt, params) {
 				return true
 			}
 		}
@@ -961,7 +979,7 @@ func (cp *CompiledPlan) extractIndexPredicates(meta collections.CollectionMeta) 
 		cp.indexResidual = cp.plan.Filter != nil
 		return
 	}
-	if exprNeedsFullDoc(cp.plan.Filter, cp.opts.Params) {
+	if exprNeedsFullDoc(cp.plan.Filter, cp.col.StorageLayoutSummary().DocumentFormat, cp.opts.Params) {
 		cp.indexResidual = true
 		return
 	}
@@ -1714,9 +1732,65 @@ func (cp *CompiledPlan) tryPlanLateMaterializedTopN() bool {
 		orderExprs[i] = Field(field)
 	}
 
-	// Build minimal Phase-1 projection list: ONLY fields referenced by Filter + OrderBy.
+	// Build minimal Phase-1 projection list: ONLY fields referenced by Filter + OrderBy,
+	// eliding top-level BSON fields evaluated directly against raw BSON documents.
 	var scanFields []string
 	scanSlots := make(map[string]int, len(orderExprs)+4)
+	addScanSlot := func(path string) {
+		if isMetadataField(path) || path == "" {
+			return
+		}
+		if _, ok := scanSlots[path]; ok {
+			return
+		}
+		scanSlots[path] = len(scanFields)
+		scanFields = append(scanFields, path)
+	}
+	isBSON := isBSONDocFormat(cp.col.StorageLayoutSummary().DocumentFormat)
+	var discoverScanFields func(e *Expr)
+	discoverScanFields = func(e *Expr) {
+		if e == nil {
+			return
+		}
+		switch e.Kind {
+		case ExprFieldRef:
+			addScanSlot(e.Path)
+		case ExprBinary:
+			discoverScanFields(e.Left)
+			discoverScanFields(e.Right)
+		case ExprUnary, ExprInList, ExprLike, ExprRegex:
+			discoverScanFields(e.Child)
+		case ExprFunc:
+			if isBSON && len(e.Args) >= 2 && e.Args[0] != nil && e.Args[0].Kind == ExprFieldRef && !strings.Contains(e.Args[0].Path, ".") {
+				if mongoTypeGuaranteedRawBSON(e, cp.opts.Params) {
+					discoverScanFields(e.Args[1])
+					return
+				}
+				if mongoModUsesRawBSON(e) {
+					for _, a := range e.Args[1:] {
+						discoverScanFields(a)
+					}
+					return
+				}
+				if mongoDocElemMatchUsesRawBSON(e, cp.opts.Params) {
+					return
+				}
+			}
+			if isMongoElemMatchFuncName(e.FuncName) {
+				if len(e.Args) > 0 {
+					discoverScanFields(e.Args[0])
+				}
+				return
+			}
+			for _, a := range e.Args {
+				discoverScanFields(a)
+			}
+		}
+	}
+	discoverScanFields(plan.Filter)
+	for _, oe := range orderExprs {
+		discoverScanFields(oe)
+	}
 	resolveScanSlot := func(path string) int {
 		if isMetadataField(path) {
 			return -100
@@ -1724,10 +1798,7 @@ func (cp *CompiledPlan) tryPlanLateMaterializedTopN() bool {
 		if idx, ok := scanSlots[path]; ok {
 			return idx
 		}
-		idx := len(scanFields)
-		scanSlots[path] = idx
-		scanFields = append(scanFields, path)
-		return idx
+		return -100
 	}
 
 	var filterExpr *CompiledExpr

@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
-	"strconv"
 	"strings"
 
 	"github.com/buger/jsonparser"
@@ -1081,7 +1080,7 @@ func extractStructuredFieldValue(
 		if rv.Type == bsoncore.TypeDecimal128 {
 			h, l, ok := rv.Decimal128OK()
 			if !ok {
-				return NullValue(), nil
+				return Value{}, fmt.Errorf("%w: invalid BSON Decimal128", ErrUnsupportedPlan)
 			}
 			ds := bson.NewDecimal128(h, l).String()
 			if r, rok := new(big.Rat).SetString(ds); rok && r.IsInt() {
@@ -1089,11 +1088,7 @@ func extractStructuredFieldValue(
 					return Int64Value(num.Int64()), nil
 				}
 			}
-			f, perr := strconv.ParseFloat(ds, 64)
-			if perr != nil {
-				return NullValue(), nil
-			}
-			return Float64Value(f), nil
+			return Value{}, fmt.Errorf("%w: BSON Decimal128 %s is not an exact int64", ErrUnsupportedPlan, ds)
 		}
 		return bsonCoreValueToQueryValueOpts(rv, &scratch.RowArena, decodeExtJSON)
 	}

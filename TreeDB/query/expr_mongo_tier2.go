@@ -3,6 +3,7 @@ package query
 import (
 	"fmt"
 	"math"
+	"math/big"
 	"strconv"
 	"strings"
 
@@ -242,11 +243,11 @@ func (ce *CompiledExpr) evalMongoType(tuple []Value, meta RowMeta, arena *ByteAr
 	// When evaluating a direct top-level field against a raw BSON document and the
 	// mask includes BSON-specific types (int32 vs int64, decimal128, timestamp, regex),
 	// check the raw BSON element type without allocating.
-	if ce.mongoFieldName != "" &&
+	if len(ce.mongoRawSegs) > 0 &&
 		meta.DocFormat == collections.DocumentFormatBSON &&
 		len(meta.Document) > 0 &&
-		((mask&mongoTypeMaskRawBSONExact) != 0 || strings.Contains(ce.mongoFieldName, ".")) {
-		if matched, found := rawBSONPathMatchesTypeMask(bsoncore.Document(meta.Document), ce.mongoFieldName, mask); found {
+		((mask&mongoTypeMaskRawBSONExact) != 0 || len(ce.mongoRawSegs) > 1) {
+		if matched, found := rawBSONSegmentsMatchTypeMask(bsoncore.Document(meta.Document), ce.mongoRawSegs, mask); found {
 			return BoolValue(matched), nil
 		}
 		return BoolValue(false), nil
@@ -285,7 +286,7 @@ func int64MongoModMatches(v, divisor, remainder int64) bool {
 	return v%divisor == remainder
 }
 
-func valueMatchesMongoMod(v Value, divisor, remainder int64) bool {
+func valueMatchesMongoMod(v Value, divisor, remainder int64, scalarOnly bool) bool {
 	switch v.Kind {
 	case KindInt64:
 		return int64MongoModMatches(v.I64, divisor, remainder)
@@ -296,6 +297,9 @@ func valueMatchesMongoMod(v Value, divisor, remainder int64) bool {
 		}
 		return int64MongoModMatches(iv, divisor, remainder)
 	case KindArray:
+		if scalarOnly {
+			return false
+		}
 		for _, elem := range v.Elems {
 			if elem.Kind == KindInt64 || elem.Kind == KindFloat64 {
 				if iv, ok := truncateValueToInt64(elem); ok && int64MongoModMatches(iv, divisor, remainder) {
@@ -310,7 +314,7 @@ func valueMatchesMongoMod(v Value, divisor, remainder int64) bool {
 }
 
 func (ce *CompiledExpr) evalMongoMod(tuple []Value, meta RowMeta, arena *ByteArena, semantics NullSemantics) (Value, error) {
-	if len(ce.args) != 3 {
+	if len(ce.args) < 3 || len(ce.args) > 4 {
 		return BoolValue(false), nil
 	}
 	divisor := ce.modDivisor
@@ -334,11 +338,14 @@ func (ce *CompiledExpr) evalMongoMod(tuple []Value, meta RowMeta, arena *ByteAre
 			return Value{}, fmt.Errorf("%w: MONGO_MOD remainder must be a finite number", ErrUnsupportedPlan)
 		}
 	}
+	if len(ce.mongoRawSegs) > 0 && meta.DocFormat == collections.DocumentFormatBSON && len(meta.Document) > 0 {
+		return BoolValue(rawBSONSegmentsMatchMod(bsoncore.Document(meta.Document), ce.mongoRawSegs, divisor, remainder, ce.mongoModScalarOnly)), nil
+	}
 	v, err := ce.args[0].Eval(tuple, meta, arena, semantics)
 	if err != nil {
 		return Value{}, err
 	}
-	return BoolValue(valueMatchesMongoMod(v, divisor, remainder)), nil
+	return BoolValue(valueMatchesMongoMod(v, divisor, remainder, ce.mongoModScalarOnly)), nil
 }
 
 func mongoAllValueEqual(a, b Value) bool {
@@ -415,6 +422,41 @@ func (ce *CompiledExpr) evalMongoElemMatch(tuple []Value, meta RowMeta, arena *B
 	if len(ce.args) < 2 {
 		return BoolValue(false), nil
 	}
+	if ce.mongoElemDocOnly && len(ce.mongoRawSegs) > 0 && meta.DocFormat == collections.DocumentFormatBSON && len(meta.Document) > 0 {
+		rv, found := lookupRawBSONValueBySegs(bsoncore.Document(meta.Document), ce.mongoRawSegs)
+		if !found || rv.Type != bsoncore.TypeArray {
+			return BoolValue(false), nil
+		}
+		arr, ok := rv.ArrayOK()
+		if !ok {
+			return BoolValue(false), nil
+		}
+		vals, err := arr.Values()
+		if err != nil || len(vals) == 0 {
+			return BoolValue(false), nil
+		}
+		elemPred := ce.args[1]
+		var elemTuple [1]Value
+		var elemMeta RowMeta
+		for _, elem := range vals {
+			if elem.Type != bsoncore.TypeEmbeddedDocument {
+				continue
+			}
+			objVal, err := bsonCoreDocToQueryObjectFiltered(bsoncore.Document(elem.Data), ce.mongoElemKeys, arena)
+			if err != nil {
+				return Value{}, err
+			}
+			elemTuple[0] = objVal
+			matched, err := elemPred.EvalBool(elemTuple[:], elemMeta, arena, NullSemanticsMongo)
+			if err != nil {
+				return Value{}, err
+			}
+			if matched {
+				return BoolValue(true), nil
+			}
+		}
+		return BoolValue(false), nil
+	}
 	v, err := ce.args[0].Eval(tuple, meta, arena, semantics)
 	if err != nil {
 		return Value{}, err
@@ -467,17 +509,6 @@ func mongoTypeNeedsFullDoc(e *Expr, params []Value) bool {
 	return (mask & mongoTypeMaskRawBSONExact) != 0
 }
 
-func rawBSONPathMatchesTypeMask(doc bsoncore.Document, path string, mask uint32) (matched bool, found bool) {
-	if !strings.Contains(path, ".") {
-		rv, err := doc.LookupErr(path)
-		if err != nil {
-			return false, false
-		}
-		return rawBSONValueMatchesTypeMask(rv, mask), true
-	}
-	return rawBSONSegmentsMatchTypeMask(doc, strings.Split(path, "."), mask)
-}
-
 func rawBSONSegmentsMatchTypeMask(doc bsoncore.Document, segs []string, mask uint32) (matched bool, found bool) {
 	if len(segs) == 0 {
 		return false, false
@@ -503,7 +534,7 @@ func rawBSONValueDescentMatchesTypeMask(rv bsoncore.Value, segs []string, mask u
 			if elem, err := arr.IndexErr(uint(idx)); err == nil {
 				if len(segs) == 1 {
 					anyFound = true
-					if rawBSONValueMatchesTypeMask(elem, mask) {
+					if elem.Type < 32 && (mask&(1<<uint(elem.Type))) != 0 {
 						return true, true
 					}
 				} else if m, f := rawBSONValueDescentMatchesTypeMask(elem, segs[1:], mask); f {
@@ -527,18 +558,311 @@ func rawBSONValueDescentMatchesTypeMask(rv bsoncore.Value, segs []string, mask u
 						return true, true
 					}
 				}
-			} else if elem.Type == bsoncore.TypeArray {
-				m, f := rawBSONValueDescentMatchesTypeMask(elem, segs, mask)
-				if f {
-					anyFound = true
-					if m {
-						return true, true
-					}
-				}
 			}
 		}
 		return false, anyFound
 	default:
 		return false, false
 	}
+}
+
+func mongoTypeGuaranteedRawBSON(e *Expr, params []Value) bool {
+	if e == nil || e.Kind != ExprFunc || len(e.Args) != 2 {
+		return false
+	}
+	if fid, ok := lookupFuncID(e.FuncName); !ok || fid != fnMongoType {
+		return false
+	}
+	typeVal, ok := resolveLiteralOrParam(e.Args[1], params)
+	if !ok {
+		return false
+	}
+	mask, err := parseMongoTypeMaskValue(typeVal)
+	if err != nil {
+		return false
+	}
+	return (mask & mongoTypeMaskRawBSONExact) != 0
+}
+
+func mongoModUsesRawBSON(e *Expr) bool {
+	if e == nil || e.Kind != ExprFunc || len(e.Args) < 3 || len(e.Args) > 4 {
+		return false
+	}
+	if fid, ok := lookupFuncID(e.FuncName); !ok || fid != fnMongoMod {
+		return false
+	}
+	if e.Args[0] == nil {
+		return false
+	}
+	if e.Args[0].Kind == ExprFieldRef && e.Args[0].Path != "" && !strings.Contains(e.Args[0].Path, ".") && !isMetadataField(e.Args[0].Path) {
+		return true
+	}
+	if e.Args[0].Kind == ExprFunc && strings.EqualFold(strings.TrimSpace(e.Args[0].FuncName), "MONGO_PATH") && len(e.Args[0].Args) == 2 {
+		if e.Args[0].Args[0] != nil && e.Args[0].Args[0].Kind == ExprFieldRef && e.Args[0].Args[0].Path == "_doc" {
+			return true
+		}
+	}
+	return false
+}
+
+func mongoDocElemMatchUsesRawBSON(e *Expr, params []Value) bool {
+	if e == nil || e.Kind != ExprFunc || len(e.Args) != 3 {
+		return false
+	}
+	if !isMongoElemMatchFuncName(e.FuncName) {
+		return false
+	}
+	modeVal, ok := resolveLiteralOrParam(e.Args[2], params)
+	if !ok || modeVal.Kind != KindBool || !modeVal.Bool {
+		return false
+	}
+	return e.Args[0] != nil && e.Args[0].Kind == ExprFieldRef && e.Args[0].Path != "" && !strings.Contains(e.Args[0].Path, ".") && !isMetadataField(e.Args[0].Path)
+}
+
+func extractMongoRawTarget(astArg *Expr, compiledArg *CompiledExpr) ([]string, bool) {
+	if astArg == nil {
+		return nil, false
+	}
+	if astArg.Kind == ExprFieldRef && astArg.Path != "" && !strings.Contains(astArg.Path, ".") && !isMetadataField(astArg.Path) {
+		return []string{astArg.Path}, false
+	}
+	if astArg.Kind == ExprFunc && strings.EqualFold(strings.TrimSpace(astArg.FuncName), "MONGO_PATH") && len(astArg.Args) == 2 {
+		if astArg.Args[0] != nil && astArg.Args[0].Kind == ExprFieldRef && astArg.Args[0].Path == "_doc" && compiledArg != nil && len(compiledArg.jsonPath) > 0 {
+			return compiledArg.jsonPath, true
+		}
+	}
+	return nil, false
+}
+
+func collectElemMatchReferencedKeys(e *Expr) (map[string]struct{}, bool) {
+	keys := make(map[string]struct{})
+	allKeys := false
+	var walk func(n *Expr)
+	walk = func(n *Expr) {
+		if n == nil || allKeys {
+			return
+		}
+		switch n.Kind {
+		case ExprFieldRef:
+			if n.Path == "$elem" {
+				allKeys = true
+				return
+			}
+			if strings.HasPrefix(n.Path, "$elem.") {
+				rest := strings.TrimPrefix(n.Path, "$elem.")
+				if dot := strings.IndexByte(rest, '.'); dot >= 0 {
+					rest = rest[:dot]
+				}
+				if rest != "" {
+					keys[rest] = struct{}{}
+				} else {
+					allKeys = true
+				}
+			}
+		case ExprBinary:
+			walk(n.Left)
+			walk(n.Right)
+		case ExprUnary, ExprInList, ExprLike, ExprRegex:
+			walk(n.Child)
+		case ExprFunc:
+			if strings.EqualFold(strings.TrimSpace(n.FuncName), "MONGO_PATH") && len(n.Args) == 2 {
+				if n.Args[0] != nil && n.Args[0].Kind == ExprFieldRef && n.Args[0].Path == "$elem" {
+					if n.Args[1] != nil && n.Args[1].Kind == ExprLiteral && n.Args[1].Lit.Kind == KindString {
+						p := strings.TrimPrefix(n.Args[1].Lit.AsString(), "$.")
+						p = strings.TrimPrefix(p, "$")
+						if dot := strings.IndexByte(p, '.'); dot >= 0 {
+							p = p[:dot]
+						}
+						if p != "" {
+							keys[p] = struct{}{}
+							return
+						}
+					}
+					allKeys = true
+					return
+				}
+			}
+			if isMongoElemMatchFuncName(n.FuncName) {
+				if len(n.Args) > 0 {
+					walk(n.Args[0])
+				}
+				return
+			}
+			for _, a := range n.Args {
+				walk(a)
+			}
+		}
+	}
+	walk(e)
+	if allKeys {
+		return nil, true
+	}
+	return keys, false
+}
+
+func (ce *CompiledExpr) stripShadowedMongoRawBindings(activeVirtual map[string]struct{}, allShadowed bool) {
+	if ce == nil {
+		return
+	}
+	if len(ce.mongoRawSegs) > 0 {
+		if allShadowed {
+			ce.mongoRawSegs = nil
+		} else if len(activeVirtual) > 0 {
+			if ce.mongoRawFromDoc {
+				if _, shadowed := activeVirtual["_doc"]; shadowed {
+					ce.mongoRawSegs = nil
+				}
+			} else if _, shadowed := activeVirtual[ce.mongoRawSegs[0]]; shadowed {
+				ce.mongoRawSegs = nil
+			}
+		}
+	}
+	ce.left.stripShadowedMongoRawBindings(activeVirtual, allShadowed)
+	ce.right.stripShadowedMongoRawBindings(activeVirtual, allShadowed)
+	ce.child.stripShadowedMongoRawBindings(activeVirtual, allShadowed)
+	for _, a := range ce.args {
+		a.stripShadowedMongoRawBindings(activeVirtual, allShadowed)
+	}
+}
+
+func rawBSONScalarMatchesMod(rv bsoncore.Value, divisor, remainder int64) bool {
+	switch rv.Type {
+	case bsoncore.TypeInt32:
+		v, ok := rv.Int32OK()
+		return ok && int64MongoModMatches(int64(v), divisor, remainder)
+	case bsoncore.TypeInt64:
+		v, ok := rv.Int64OK()
+		return ok && int64MongoModMatches(v, divisor, remainder)
+	case bsoncore.TypeDouble:
+		f, ok := rv.DoubleOK()
+		if !ok {
+			return false
+		}
+		iv, ok := truncateValueToInt64(Float64Value(f))
+		return ok && int64MongoModMatches(iv, divisor, remainder)
+	case bsoncore.TypeDecimal128:
+		h, l, ok := rv.Decimal128OK()
+		if !ok {
+			return false
+		}
+		d := bson.NewDecimal128(h, l)
+		if d.IsNaN() || d.IsInf() != 0 {
+			return false
+		}
+		r, rok := new(big.Rat).SetString(d.String())
+		if !rok {
+			return false
+		}
+		quot := new(big.Int).Quo(r.Num(), r.Denom())
+		if !quot.IsInt64() {
+			return false
+		}
+		return int64MongoModMatches(quot.Int64(), divisor, remainder)
+	default:
+		return false
+	}
+}
+
+func rawBSONValueMatchesMod(rv bsoncore.Value, divisor, remainder int64, scalarOnly bool) bool {
+	if rv.Type == bsoncore.TypeArray {
+		if scalarOnly {
+			return false
+		}
+		arr, ok := rv.ArrayOK()
+		if !ok {
+			return false
+		}
+		vals, err := arr.Values()
+		if err != nil {
+			return false
+		}
+		for _, elem := range vals {
+			if rawBSONScalarMatchesMod(elem, divisor, remainder) {
+				return true
+			}
+		}
+		return false
+	}
+	return rawBSONScalarMatchesMod(rv, divisor, remainder)
+}
+
+func rawBSONSegmentsMatchMod(doc bsoncore.Document, segs []string, divisor, remainder int64, scalarOnly bool) bool {
+	if len(segs) == 0 {
+		return false
+	}
+	rv, err := doc.LookupErr(segs[0])
+	if err != nil {
+		return false
+	}
+	if len(segs) == 1 {
+		return rawBSONValueMatchesMod(rv, divisor, remainder, scalarOnly)
+	}
+	return rawBSONValueDescentMatchesMod(rv, segs[1:], divisor, remainder, scalarOnly)
+}
+
+func rawBSONValueDescentMatchesMod(rv bsoncore.Value, segs []string, divisor, remainder int64, scalarOnly bool) bool {
+	switch rv.Type {
+	case bsoncore.TypeEmbeddedDocument:
+		return rawBSONSegmentsMatchMod(bsoncore.Document(rv.Data), segs, divisor, remainder, scalarOnly)
+	case bsoncore.TypeArray:
+		arr := bsoncore.Array(rv.Data)
+		if idx, err := strconv.Atoi(segs[0]); err == nil && idx >= 0 {
+			if elem, err := arr.IndexErr(uint(idx)); err == nil {
+				if len(segs) == 1 {
+					if rawBSONScalarMatchesMod(elem, divisor, remainder) {
+						return true
+					}
+				} else if rawBSONValueDescentMatchesMod(elem, segs[1:], divisor, remainder, scalarOnly) {
+					return true
+				}
+			}
+		}
+		vals, err := arr.Values()
+		if err != nil {
+			return false
+		}
+		for _, elem := range vals {
+			if elem.Type == bsoncore.TypeEmbeddedDocument {
+				if rawBSONSegmentsMatchMod(bsoncore.Document(elem.Data), segs, divisor, remainder, scalarOnly) {
+					return true
+				}
+			}
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+func lookupRawBSONValueBySegs(doc bsoncore.Document, segs []string) (bsoncore.Value, bool) {
+	if len(segs) == 0 {
+		return bsoncore.Value{}, false
+	}
+	rv, err := doc.LookupErr(segs...)
+	if err != nil {
+		return bsoncore.Value{}, false
+	}
+	return rv, true
+}
+
+func bsonCoreDocToQueryObjectFiltered(doc bsoncore.Document, allowedKeys map[string]struct{}, arena *ByteArena) (Value, error) {
+	elems, err := doc.Elements()
+	if err != nil {
+		return NullValue(), err
+	}
+	kv := make([]Value, 0, len(elems)*2)
+	for _, el := range elems {
+		k := el.Key()
+		if allowedKeys != nil {
+			if _, ok := allowedKeys[k]; !ok {
+				continue
+			}
+		}
+		qv, err := bsonCoreValueToQueryValueOpts(el.Value(), arena, true)
+		if err != nil {
+			return Value{}, err
+		}
+		kv = append(kv, StringValue(k), qv)
+	}
+	return ObjectValue(kv), nil
 }

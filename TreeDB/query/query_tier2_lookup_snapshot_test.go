@@ -2,6 +2,7 @@ package query_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/snissn/gomap/TreeDB/collections"
 	"github.com/snissn/gomap/TreeDB/query"
+	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 func TestMongoTier2Expr_TypeModAllElemMatch(t *testing.T) {
@@ -357,10 +359,13 @@ func TestLookupChunkedSnapshotConsistency(t *testing.T) {
 		// Concurrently advance all 640 foreign rows atomically from ver=v to ver=v+1.
 		var stop atomic.Bool
 		var writeErr atomic.Value
+		firstCommit := make(chan struct{})
+		var closeFirst sync.Once
 		var wg sync.WaitGroup
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			defer closeFirst.Do(func() { close(firstCommit) })
 			items := make([]collections.UpdateBatchItem, numKeys)
 			for ver := 2; !stop.Load(); ver++ {
 				v := ver
@@ -377,11 +382,16 @@ func TestLookupChunkedSnapshotConsistency(t *testing.T) {
 					writeErr.Store(err)
 					return
 				}
+				closeFirst.Do(func() { close(firstCommit) })
 			}
 		}()
 
 		const readIters = 30
+		var maxVer int64
 		for iter := 0; iter < readIters; iter++ {
+			if iter == 1 {
+				<-firstCommit
+			}
 			res, err := cp.Execute(context.Background())
 			if err != nil {
 				stop.Store(true)
@@ -427,12 +437,18 @@ func TestLookupChunkedSnapshotConsistency(t *testing.T) {
 					t.Fatalf("iter %d TORN SNAPSHOT across lookup: row %d saw ver=%d, earlier rows saw ver=%d", iter, ri, ver, expectedVer)
 				}
 			}
+			if expectedVer > maxVer {
+				maxVer = expectedVer
+			}
 		}
 
 		stop.Store(true)
 		wg.Wait()
 		if v := writeErr.Load(); v != nil {
 			t.Fatalf("concurrent writer failed: %v", v)
+		}
+		if maxVer <= 1 {
+			t.Fatalf("no foreign update became visible during %d lookups; snapshot check did not run under concurrent writes", readIters)
 		}
 	}
 
@@ -584,4 +600,249 @@ func BenchmarkLookupChunkedSnapshot(b *testing.B) {
 			b.Fatalf("got %d rows, want %d", len(res.Rows), numKeys)
 		}
 	}
+}
+
+func TestTier2ReviewRound4_Decimal128Lookup_ElemMatchArg_RawTypeBinding_TopN_JSONIndex(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+
+	// Create BSON collection for CR #4, #8, #9, #10, #11, #12.
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "r4_bson",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+	}); err != nil {
+		t.Fatalf("CreateCollection r4_bson: %v", err)
+	}
+	bsonCol, err := mgr.OpenCollection("r4_bson")
+	if err != nil {
+		t.Fatalf("OpenCollection r4_bson: %v", err)
+	}
+
+	mustBSON := func(d bson.D) []byte {
+		t.Helper()
+		b, err := bson.Marshal(d)
+		if err != nil {
+			t.Fatalf("bson.Marshal: %v", err)
+		}
+		return b
+	}
+
+	bigDec, err := bson.ParseDecimal128("9223372036854775808.1")
+	if err != nil {
+		t.Fatalf("ParseDecimal128: %v", err)
+	}
+	if _, err := bsonCol.Insert([]byte("d_int32"), mustBSON(bson.D{{Key: "n", Value: int32(7)}, {Key: "score", Value: int32(10)}})); err != nil {
+		t.Fatalf("Put d_int32: %v", err)
+	}
+	if _, err := bsonCol.Insert([]byte("d_int64"), mustBSON(bson.D{{Key: "n", Value: int64(7)}})); err != nil { // intentionally missing score (CR #12)
+		t.Fatalf("Put d_int64: %v", err)
+	}
+	if _, err := bsonCol.Insert([]byte("d_dyn"), mustBSON(bson.D{{Key: "n", Value: "red"}, {Key: "typeName", Value: "string"}, {Key: "score", Value: int32(20)}})); err != nil {
+		t.Fatalf("Put d_dyn: %v", err)
+	}
+	if _, err := bsonCol.Insert([]byte("d_dec"), mustBSON(bson.D{{Key: "big", Value: bigDec}})); err != nil {
+		t.Fatalf("Put d_dec: %v", err)
+	}
+
+	// CR #4: Non-exact-int64 Decimal128 in structured field projection fails with ErrUnsupportedPlan.
+	t.Run("CR4_Decimal128NonInt64FailsClosed", func(t *testing.T) {
+		cp, err := query.Compile(bsonCol, mgr, query.QueryPlan{
+			CollectionName: "r4_bson",
+			PostProject:    []query.NamedExpr{{Name: "big", Expr: query.Field("big")}},
+		}, query.QueryOptions{NullSemantics: query.NullSemanticsMongo})
+		if err != nil {
+			t.Fatalf("Compile: %v", err)
+		}
+		_, err = cp.Execute(context.Background())
+		if !errors.Is(err, query.ErrUnsupportedPlan) {
+			t.Fatalf("expected ErrUnsupportedPlan for non-int64 Decimal128 projection, got %v", err)
+		}
+	})
+
+	// CR #8: Nil or non-bool-literal 3rd arg in MONGO_ELEM_MATCH returns error instead of panicking.
+	t.Run("CR8_ElemMatchModeArgValidation", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			arg  *query.Expr
+		}{
+			{"nil_arg", nil},
+			{"string_arg", query.Lit(query.StringValue("true"))},
+			{"field_arg", query.Field("n")},
+		} {
+			_, err := query.Compile(bsonCol, mgr, query.QueryPlan{
+				CollectionName: "r4_bson",
+				Filter:         query.Call("MONGO_ELEM_MATCH", query.Field("items"), query.Eq(query.Field("$elem"), query.Lit(query.Int64Value(1))), tc.arg),
+			}, query.QueryOptions{NullSemantics: query.NullSemanticsMongo})
+			if err == nil {
+				t.Fatalf("%s: expected compile error, got nil", tc.name)
+			}
+		}
+		// Bool parameter resolves cleanly to bool literal.
+		if _, err := query.Compile(bsonCol, mgr, query.QueryPlan{
+			CollectionName: "r4_bson",
+			Filter:         query.Call("MONGO_ELEM_MATCH", query.Field("items"), query.Eq(query.Field("$elem"), query.Lit(query.Int64Value(1))), query.Param(0)),
+		}, query.QueryOptions{NullSemantics: query.NullSemanticsMongo, Params: []query.Value{query.BoolValue(false)}}); err != nil {
+			t.Fatalf("bool param should compile cleanly: %v", err)
+		}
+	})
+
+	// CR #9: PreProject shadowing n=int32(7) with "red" must evaluate MONGO_TYPE against computed slot, not raw BSON.
+	t.Run("CR9_PreProjectShadowedMongoType", func(t *testing.T) {
+		cp, err := query.Compile(bsonCol, mgr, query.QueryPlan{
+			CollectionName: "r4_bson",
+			Filter:         query.Eq(query.Field("_id"), query.Lit(query.StringValue("d_int32"))),
+			PreProject: []query.NamedExpr{
+				{Name: "n", Expr: query.Lit(query.StringValue("red"))},
+			},
+			PostProject: []query.NamedExpr{
+				{Name: "isInt", Expr: query.Call("MONGO_TYPE", query.Field("n"), query.Lit(query.StringValue("int")))},
+				{Name: "isStr", Expr: query.Call("MONGO_TYPE", query.Field("n"), query.Lit(query.StringValue("string")))},
+			},
+		}, query.QueryOptions{NullSemantics: query.NullSemanticsMongo})
+		if err != nil {
+			t.Fatalf("Compile: %v", err)
+		}
+		res, err := cp.Execute(context.Background())
+		if err != nil {
+			t.Fatalf("Execute: %v", err)
+		}
+		if len(res.Rows) != 1 {
+			t.Fatalf("got %d rows, want 1", len(res.Rows))
+		}
+		if res.Rows[0].Values[0].Bool {
+			t.Fatalf("isInt = true on shadowed string slot, want false")
+		}
+		if !res.Rows[0].Values[1].Bool {
+			t.Fatalf("isStr = false on shadowed string slot, want true")
+		}
+	})
+
+	// CR #10: MONGO_TYPE(MONGO_PATH(_doc, "$.n"), "long") normalizes $.n to n.
+	t.Run("CR10_MongoPathNormalizedDollarPrefix", func(t *testing.T) {
+		cp, err := query.Compile(bsonCol, mgr, query.QueryPlan{
+			CollectionName: "r4_bson",
+			Filter:         query.Call("MONGO_TYPE", query.Call("MONGO_PATH", query.Field("_doc"), query.Lit(query.StringValue("$.n"))), query.Lit(query.StringValue("long"))),
+			PostProject:    []query.NamedExpr{{Name: "_id", Expr: query.Field("_id")}},
+		}, query.QueryOptions{NullSemantics: query.NullSemanticsMongo})
+		if err != nil {
+			t.Fatalf("Compile: %v", err)
+		}
+		res, err := cp.Execute(context.Background())
+		if err != nil {
+			t.Fatalf("Execute: %v", err)
+		}
+		if len(res.Rows) != 1 || res.Rows[0].Values[0].AsString() != "d_int64" {
+			t.Fatalf("got %v, want [d_int64]", res.Rows)
+		}
+	})
+
+	// CR #11: Dynamic $type mask retains projected operand so non-raw masks like "string" match,
+	// while still keeping raw BSON available for exact tags like "long".
+	t.Run("CR11_DynamicTypeMaskRetainsOperand", func(t *testing.T) {
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "r4_bson_dyn",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+		}); err != nil {
+			t.Fatalf("CreateCollection r4_bson_dyn: %v", err)
+		}
+		dynCol, err := mgr.OpenCollection("r4_bson_dyn")
+		if err != nil {
+			t.Fatalf("OpenCollection r4_bson_dyn: %v", err)
+		}
+		if _, err := dynCol.Insert([]byte("dyn_str"), mustBSON(bson.D{{Key: "n", Value: "red"}, {Key: "typeName", Value: "string"}})); err != nil {
+			t.Fatalf("Insert dyn_str: %v", err)
+		}
+		if _, err := dynCol.Insert([]byte("dyn_long"), mustBSON(bson.D{{Key: "n", Value: int64(7)}, {Key: "typeName", Value: "long"}})); err != nil {
+			t.Fatalf("Insert dyn_long: %v", err)
+		}
+		if _, err := dynCol.Insert([]byte("dyn_int32_miss"), mustBSON(bson.D{{Key: "n", Value: int32(7)}, {Key: "typeName", Value: "long"}})); err != nil {
+			t.Fatalf("Insert dyn_int32_miss: %v", err)
+		}
+		cp, err := query.Compile(dynCol, mgr, query.QueryPlan{
+			CollectionName: "r4_bson_dyn",
+			Filter:         query.Call("MONGO_TYPE", query.Field("n"), query.Field("typeName")),
+			PostProject:    []query.NamedExpr{{Name: "_id", Expr: query.Field("_id")}},
+		}, query.QueryOptions{NullSemantics: query.NullSemanticsMongo})
+		if err != nil {
+			t.Fatalf("Compile: %v", err)
+		}
+		res, err := cp.Execute(context.Background())
+		if err != nil {
+			t.Fatalf("Execute: %v", err)
+		}
+		if len(res.Rows) != 2 {
+			t.Fatalf("got %d rows (%v), want 2 [dyn_long, dyn_str]", len(res.Rows), res.Rows)
+		}
+	})
+
+	// CR #12: BSON MONGO_TYPE(n, "long") + OrderBy score + Limit 1 with missing score must NOT panic.
+	t.Run("CR12_LateMatTopNMissingSortKeyNoPanic", func(t *testing.T) {
+		cp, err := query.Compile(bsonCol, mgr, query.QueryPlan{
+			CollectionName: "r4_bson",
+			Filter:         query.Call("MONGO_TYPE", query.Field("n"), query.Lit(query.StringValue("long"))),
+			OrderBy:        []query.OrderBySpec{{Field: "score", Desc: true}},
+			Limit:          1,
+			PostProject:    []query.NamedExpr{{Name: "_id", Expr: query.Field("_id")}},
+		}, query.QueryOptions{NullSemantics: query.NullSemanticsMongo})
+		if err != nil {
+			t.Fatalf("Compile: %v", err)
+		}
+		if cp.Explain().Route != query.RouteLateMaterializedTopN {
+			t.Fatalf("route = %s, want %s", cp.Explain().Route, query.RouteLateMaterializedTopN)
+		}
+		res, err := cp.Execute(context.Background())
+		if err != nil {
+			t.Fatalf("Execute: %v", err)
+		}
+		if len(res.Rows) != 1 || res.Rows[0].Values[0].AsString() != "d_int64" {
+			t.Fatalf("got %v, want [d_int64]", res.Rows)
+		}
+	})
+
+	// CR #13: JSON collection with status index keeps index selection when combined with MONGO_TYPE.
+	t.Run("CR13_JSONIndexSelectionWithMongoType", func(t *testing.T) {
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "r4_json",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+			Indexes: []collections.IndexDefinition{
+				{Name: "idx_status", Field: "status", ValueType: collections.IndexValueString},
+			},
+		}); err != nil {
+			t.Fatalf("CreateCollection r4_json: %v", err)
+		}
+		jsonCol, err := mgr.OpenCollection("r4_json")
+		if err != nil {
+			t.Fatalf("OpenCollection r4_json: %v", err)
+		}
+		if _, err := jsonCol.Insert([]byte("j1"), []byte(`{"status":"active","n":7}`)); err != nil {
+			t.Fatalf("Put j1: %v", err)
+		}
+		if _, err := jsonCol.Insert([]byte("j2"), []byte(`{"status":"active","n":"str"}`)); err != nil {
+			t.Fatalf("Put j2: %v", err)
+		}
+		if _, err := jsonCol.Insert([]byte("j3"), []byte(`{"status":"inactive","n":7}`)); err != nil {
+			t.Fatalf("Put j3: %v", err)
+		}
+		cp, err := query.Compile(jsonCol, mgr, query.QueryPlan{
+			CollectionName: "r4_json",
+			Filter: query.And(
+				query.Eq(query.Field("status"), query.Lit(query.StringValue("active"))),
+				query.Call("MONGO_TYPE", query.Field("n"), query.Lit(query.StringValue("int"))),
+			),
+			PostProject: []query.NamedExpr{{Name: "_id", Expr: query.Field("_id")}},
+		}, query.QueryOptions{NullSemantics: query.NullSemanticsMongo})
+		if err != nil {
+			t.Fatalf("Compile: %v", err)
+		}
+		if len(cp.Explain().SelectedIndexes) == 0 || cp.Explain().SelectedIndexes[0] != "idx_status" {
+			t.Fatalf("SelectedIndexes = %v, want [idx_status]", cp.Explain().SelectedIndexes)
+		}
+		res, err := cp.Execute(context.Background())
+		if err != nil {
+			t.Fatalf("Execute: %v", err)
+		}
+		if len(res.Rows) != 1 || string(res.Rows[0].ID) != "j1" {
+			t.Fatalf("got %v, want [j1]", res.Rows)
+		}
+	})
 }

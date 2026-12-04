@@ -233,7 +233,16 @@ func TestAggregateQueryIR_Tier2LateMaterializedTopN(t *testing.T) {
 				t.Fatalf("treedbQueryRoute = %v, want late_materialized_topn", qp["treedbQueryRoute"])
 			}
 			es := bsonDocToMap(t, explainDoc["executionStats"])
-			if got := toInt64Test(es["fullDocsMaterialized"]); got > 5 {
+			rawMat, ok := es["fullDocsMaterialized"]
+			if !ok {
+				t.Fatalf("executionStats has no fullDocsMaterialized, want a numeric value")
+			}
+			switch rawMat.(type) {
+			case int32, int64, float64:
+			default:
+				t.Fatalf("fullDocsMaterialized has type %T, want a numeric value", rawMat)
+			}
+			if got := toInt64Test(rawMat); got > 5 {
 				t.Fatalf("fullDocsMaterialized = %d, want <= 5 (limit)", got)
 			}
 
@@ -542,5 +551,123 @@ func TestAggregateTier2CodexRound3_Decimal128BigInt_RegexType_DottedAll(t *testi
 	}
 	if len(out) != 1 || out[0]["_id"] != "nested_arr" {
 		t.Fatalf("dotted $all got %v, want [nested_arr]", out)
+	}
+}
+
+func TestAggregateTier2ReviewRound4_ScalarElemMatch_DocElemMatchDecimal128_AllMix_ModTrunc_TypeArrays(t *testing.T) {
+	_, client, cleanup := startOfficialDriverServerWithOptions(t, collections.CollectionOptions{
+		DocumentFormat: collections.DocumentFormatBSON,
+	})
+	defer cleanup()
+
+	ctx := context.Background()
+	col := client.Database("qref_review4").Collection("docs")
+
+	dec10, err := bson.ParseDecimal128("10")
+	if err != nil {
+		t.Fatalf("ParseDecimal128(10): %v", err)
+	}
+	dec999, err := bson.ParseDecimal128("9.999999999999999999")
+	if err != nil {
+		t.Fatalf("ParseDecimal128(9.999...): %v", err)
+	}
+
+	_, err = col.InsertMany(ctx, []any{
+		bson.D{{Key: "_id", Value: "str_elem"}, {Key: "a", Value: bson.A{"z"}}, {Key: "score", Value: int32(10)}},
+		bson.D{{Key: "_id", Value: "num_elem"}, {Key: "a", Value: bson.A{int32(20)}}, {Key: "score", Value: int32(20)}},
+		bson.D{{Key: "_id", Value: "nested_mod"}, {Key: "a", Value: bson.A{bson.A{int32(1), int32(2)}}}, {Key: "score", Value: int32(30)}},
+		bson.D{{Key: "_id", Value: "doc_mod"}, {Key: "items", Value: bson.A{bson.D{{Key: "vals", Value: bson.A{int32(1), int32(2)}}}}}, {Key: "score", Value: int32(35)}},
+		bson.D{{Key: "_id", Value: "dec_item"}, {Key: "items", Value: bson.A{bson.D{{Key: "qty", Value: int32(1)}, {Key: "price", Value: dec10}}}}, {Key: "score", Value: int32(40)}},
+		bson.D{{Key: "_id", Value: "dec_trunc"}, {Key: "n", Value: dec999}, {Key: "score", Value: int32(50)}},
+		bson.D{{Key: "_id", Value: "arr_in_arr"}, {Key: "a", Value: bson.A{bson.A{int32(7)}}}, {Key: "score", Value: int32(60)}},
+		bson.D{{Key: "_id", Value: "nested_doc_arr"}, {Key: "a", Value: bson.A{bson.A{bson.D{{Key: "b", Value: int32(7)}}}}}, {Key: "score", Value: int32(70)}},
+		bson.D{{Key: "_id", Value: "flat_doc_arr"}, {Key: "a", Value: bson.A{bson.D{{Key: "b", Value: int32(7)}}}}, {Key: "score", Value: int32(80)}},
+	})
+	if err != nil {
+		t.Fatalf("InsertMany: %v", err)
+	}
+
+	runTopN := func(name string, match bson.D) []string {
+		t.Helper()
+		cur, err := col.Aggregate(ctx, bson.A{
+			bson.D{{Key: "$match", Value: match}},
+			bson.D{{Key: "$sort", Value: bson.D{{Key: "score", Value: -1}}}},
+			bson.D{{Key: "$limit", Value: 10}},
+		})
+		if err != nil {
+			t.Fatalf("%s Aggregate: %v", name, err)
+		}
+		defer cur.Close(ctx)
+		var rows []bson.M
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("%s All: %v", name, err)
+		}
+		ids := make([]string, len(rows))
+		for i, r := range rows {
+			ids[i], _ = r["_id"].(string)
+		}
+		return ids
+	}
+
+	// 1. Codex #1: scalar $elemMatch preserves Mongo range type bracketing ({a: ["z"]} must NOT match $gt: 10).
+	if got := runTopN("scalar_elemMatch_gt", bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "$gt", Value: int32(10)}}}}}}); len(got) != 1 || got[0] != "num_elem" {
+		t.Fatalf("scalar $elemMatch $gt got %v, want [num_elem]", got)
+	}
+
+	// 2. Codex #2 / CR #2: scalar $elemMatch $mod must NOT descend into nested sub-arrays ({a: [[1, 2]]}).
+	if got := runTopN("scalar_elemMatch_mod", bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "$mod", Value: bson.A{int32(2), int32(0)}}}}}}}); len(got) != 1 || got[0] != "num_elem" {
+		t.Fatalf("scalar $elemMatch $mod got %v, want [num_elem]", got)
+	}
+	// Document-mode $elemMatch field $mod still matches array-valued subfields.
+	if got := runTopN("doc_elemMatch_mod", bson.D{{Key: "items", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "vals", Value: bson.D{{Key: "$mod", Value: bson.A{int32(2), int32(0)}}}}}}}}}); len(got) != 1 || got[0] != "doc_mod" {
+		t.Fatalf("doc $elemMatch $mod got %v, want [doc_mod]", got)
+	}
+
+	// 3. Codex #3: document $elemMatch on BSON ignores uninspected Decimal128 fields.
+	if got := runTopN("doc_elemMatch_decimal128", bson.D{{Key: "items", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "qty", Value: int32(1)}}}}}}); len(got) != 1 || got[0] != "dec_item" {
+		t.Fatalf("doc $elemMatch uninspected Decimal128 got %v, want [dec_item]", got)
+	}
+
+	// 4. CR #3: $all mixing $elemMatch and ordinary values is rejected in both Aggregate and Find.
+	mixedAllFilter := bson.D{{Key: "items", Value: bson.D{{Key: "$all", Value: bson.A{
+		bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "qty", Value: int32(1)}}}},
+		int32(7),
+	}}}}}
+	if cur, err := col.Aggregate(ctx, bson.A{
+		bson.D{{Key: "$match", Value: mixedAllFilter}},
+		bson.D{{Key: "$sort", Value: bson.D{{Key: "score", Value: -1}}}},
+		bson.D{{Key: "$limit", Value: 5}},
+	}); err == nil {
+		var rows []bson.M
+		if cerr := cur.All(ctx, &rows); cerr == nil {
+			t.Fatalf("expected error for mixed $all/$elemMatch in Aggregate, got %v", rows)
+		}
+	}
+	if cur, err := col.Find(ctx, mixedAllFilter); err == nil {
+		var rows []bson.M
+		if cerr := cur.All(ctx, &rows); cerr == nil {
+			t.Fatalf("expected error for mixed $all/$elemMatch in Find, got %v", rows)
+		}
+	}
+
+	// 5. CR #5: Decimal128("9.999999999999999999") truncates to 9 (NOT float64 10) for $mod [5, 4].
+	if got := runTopN("dec_trunc_mod", bson.D{{Key: "n", Value: bson.D{{Key: "$mod", Value: bson.A{int32(5), int32(4)}}}}}); len(got) != 1 || got[0] != "dec_trunc" {
+		t.Fatalf("Decimal128 truncation $mod got %v, want [dec_trunc]", got)
+	}
+
+	// 6. CR #6: terminal array index a.0 tests selected element type directly ({a: [[7]]} is array, NOT int).
+	if got := runTopN("type_a0_int", bson.D{{Key: "a.0", Value: bson.D{{Key: "$type", Value: "int"}}}}); len(got) != 1 || got[0] != "num_elem" {
+		t.Fatalf("a.0 $type int got %v, want [num_elem]", got)
+	}
+	if got := runTopN("type_a0_array", bson.D{{Key: "a.0", Value: bson.D{{Key: "$type", Value: "array"}}}}); len(got) != 3 {
+		t.Fatalf("a.0 $type array got %v, want 3 docs [nested_doc_arr arr_in_arr nested_mod]", got)
+	}
+
+	// 7. CR #7: a.b must NOT descend into unindexed nested array ({a: [[{b: 7}]]}); a.0.b MUST match it.
+	if got := runTopN("type_ab_int", bson.D{{Key: "a.b", Value: bson.D{{Key: "$type", Value: "int"}}}}); len(got) != 1 || got[0] != "flat_doc_arr" {
+		t.Fatalf("a.b $type int got %v, want [flat_doc_arr]", got)
+	}
+	if got := runTopN("type_a0b_int", bson.D{{Key: "a.0.b", Value: bson.D{{Key: "$type", Value: "int"}}}}); len(got) != 2 {
+		t.Fatalf("a.0.b $type int got %v, want 2 docs [flat_doc_arr nested_doc_arr]", got)
 	}
 }
