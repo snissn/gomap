@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"reflect"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 )
 
@@ -416,6 +418,97 @@ func TestScanDocumentsByFilterIndexedAnchoredRegexAndOrUnion(t *testing.T) {
 				})
 			})
 		}
+	}
+}
+
+func TestScanDocumentsByFilterOrUnionSnapshotConsistency(t *testing.T) {
+	ctx := context.Background()
+	filter := DocumentFilter{
+		Or: []DocumentFilter{
+			{Predicates: []FieldPredicate{{Field: "x", Op: FilterOpEq, Value: FieldInt64(1)}}},
+			{Predicates: []FieldPredicate{{Field: "x", Op: FilterOpEq, Value: FieldInt64(2)}}},
+		},
+	}
+
+	for _, backend := range scanFilterTestBackends() {
+		t.Run(backend.name, func(t *testing.T) {
+			meta := CollectionMeta{
+				Name:    "snap_union",
+				Options: CollectionOptions{DocumentFormat: DocumentFormatBSON},
+				Indexes: []IndexDefinition{
+					{Name: "idx_x", Field: "x", ValueType: IndexValueBSONOrderedV2},
+				},
+			}
+			col, cleanup := backend.open(t, meta)
+			defer cleanup()
+
+			docX1 := encodeTestDocForFormat(t, DocumentFormatBSON, `{"_id":"target","x":1}`)
+			docX2 := encodeTestDocForFormat(t, DocumentFormatBSON, `{"_id":"target","x":2}`)
+			if _, err := col.Insert([]byte("target"), docX2); err != nil {
+				t.Fatalf("Insert target: %v", err)
+			}
+			// Seed decoy docs so the collection has non-trivial index pages.
+			for i := 0; i < 64; i++ {
+				id := fmt.Sprintf("d%03d", i)
+				raw := fmt.Sprintf(`{"_id":%q,"x":%d}`, id, 100+i)
+				if _, err := col.Insert([]byte(id), encodeTestDocForFormat(t, DocumentFormatBSON, raw)); err != nil {
+					t.Fatalf("Insert decoy %s: %v", id, err)
+				}
+			}
+
+			var stop atomic.Bool
+			var writerErr atomic.Value
+			var wg sync.WaitGroup
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				flip := false
+				for !stop.Load() {
+					doc := docX1
+					if flip {
+						doc = docX2
+					}
+					flip = !flip
+					if _, err := col.Replace([]byte("target"), doc); err != nil {
+						writerErr.Store(err)
+						return
+					}
+				}
+			}()
+
+			const iterations = 400
+			for i := 0; i < iterations; i++ {
+				recs, truncated, err := col.ScanDocumentsByFilter(ctx, filter, 0, 0)
+				if err != nil {
+					stop.Store(true)
+					wg.Wait()
+					t.Fatalf("iter %d ScanDocumentsByFilter: %v", i, err)
+				}
+				if truncated || len(recs) != 1 || string(recs[0].ID) != "target" {
+					stop.Store(true)
+					wg.Wait()
+					t.Fatalf("iter %d ScanDocumentsByFilter missed or duplicated target across $or union: len=%d truncated=%t recs=%v", i, len(recs), truncated, sortedIDsFromRecords(recs))
+				}
+
+				countRes, err := col.CountDocuments(ctx, filter, CountOptions{})
+				if err != nil {
+					stop.Store(true)
+					wg.Wait()
+					t.Fatalf("iter %d CountDocuments: %v", i, err)
+				}
+				if countRes.Count != 1 {
+					stop.Store(true)
+					wg.Wait()
+					t.Fatalf("iter %d CountDocuments missed or duplicated target across $or union: count=%d", i, countRes.Count)
+				}
+			}
+
+			stop.Store(true)
+			wg.Wait()
+			if errVal := writerErr.Load(); errVal != nil {
+				t.Fatalf("concurrent Replace failed: %v", errVal)
+			}
+		})
 	}
 }
 
