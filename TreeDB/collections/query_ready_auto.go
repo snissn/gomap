@@ -7,7 +7,6 @@ import (
 	"math"
 	"runtime"
 	"sort"
-	"strings"
 	"sync"
 	"time"
 
@@ -928,7 +927,7 @@ func (c *Collection) RunColumnAnalyticalQuery(ctx context.Context, req ColumnPhy
 		if ctx.Err() != nil {
 			return ColumnPhysicalQueryResult{}, ctx.Err()
 		}
-		if strings.Contains(err.Error(), "active column manifest") {
+		if errors.Is(err, errColumnPhysicalNoActiveManifest) {
 			if fullPayloadAvailable {
 				return c.runColumnAnalyticalQueryRowFallback(ctx, req)
 			}

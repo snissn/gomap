@@ -11,6 +11,8 @@ import (
 	"time"
 )
 
+var errColumnPhysicalNoActiveManifest = errors.New("collections: physical column scan requires active column manifest")
+
 // ColumnPhysicalQueryKind names the small M13B physical aggregate/projection
 // shapes supported directly by the column asset scanner.
 type ColumnPhysicalQueryKind string
@@ -887,7 +889,7 @@ func (c *Collection) scanColumnPhysicalQueryDirectInSnapshotViewWithReadCache(
 		return diag, errors.New("collections: physical column scan requires enabled column_store")
 	}
 	if cfg.ActiveManifest == nil {
-		return diag, errors.New("collections: physical column scan requires active column manifest")
+		return diag, errColumnPhysicalNoActiveManifest
 	}
 	if view.MutationParts != 0 {
 		return diag, errColumnPhysicalQueryNeedsVisibility
