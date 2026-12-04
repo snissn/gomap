@@ -387,8 +387,11 @@ func ExecCreateTable(ctx context.Context, mgr *collections.CollectionManager, st
 		if col.Name == "_doc" || col.Name == "_score" {
 			return fmt.Errorf("treedb/sql: column name %q is reserved for a query virtual column", col.Name)
 		}
-		if strings.Contains(col.Name, ".") {
-			return fmt.Errorf("treedb/sql: column name %q cannot contain '.'", col.Name)
+		if col.Name == "" {
+			return fmt.Errorf("treedb/sql: column name cannot be empty in CREATE TABLE %q", stmt.Name)
+		}
+		if strings.ContainsAny(col.Name, ".\\\x00") {
+			return fmt.Errorf("treedb/sql: column name %q cannot contain '.', '\\', or NUL characters", col.Name)
 		}
 		if _, dup := colIdxByName[col.Name]; dup {
 			return fmt.Errorf("treedb/sql: duplicate column %q in CREATE TABLE %q", col.Name, stmt.Name)
@@ -683,16 +686,18 @@ func ExecCreateTable(ctx context.Context, mgr *collections.CollectionManager, st
 	if _, hasDeclaredID := colIdxByName["_id"]; hasDeclaredID && cfg.RowSchema == nil {
 		return fmt.Errorf("treedb/sql: declared column \"_id\" is only supported on tables with a strict row schema (ENGINE = row or template_v1 ENGINE = hybrid)")
 	}
-	if _, hasDeclaredDoc := colIdxByName["doc"]; hasDeclaredDoc && cfg.RowSchema == nil {
-		projectedDoc := false
+	if cfg.RowSchema == nil && len(stmt.Columns) > 0 {
+		projected := make(map[string]struct{}, len(cfg.Columns))
 		for _, c := range cfg.Columns {
-			if c.Name == "doc" || c.Path == "doc" {
-				projectedDoc = true
-				break
+			projected[c.Name] = struct{}{}
+			if c.Path != "" {
+				projected[c.Path] = struct{}{}
 			}
 		}
-		if !projectedDoc {
-			return fmt.Errorf("treedb/sql: declared column \"doc\" must be in a strict row schema or projected typed column (otherwise it conflicts with raw-document INSERT)")
+		for _, col := range stmt.Columns {
+			if _, ok := projected[col.Name]; !ok {
+				return fmt.Errorf("treedb/sql: declared column %q on ENGINE = %s without a strict row schema must be projected into typed storage (include it in WITH columns or use ENGINE = row / template-v1 ENGINE = hybrid)", col.Name, engine)
+			}
 		}
 	}
 

@@ -1299,6 +1299,7 @@ func TestSQLDDLReservedVirtualColumnsAndTextIDRestriction(t *testing.T) {
 		{"reserved_score_row", `CREATE TABLE bad_score (id INT PRIMARY KEY, _score DOUBLE NOT NULL) ENGINE = row`, `reserved for a query virtual column`},
 		{"reserved_score_col", `CREATE TABLE bad_score_col (_score DOUBLE NOT NULL) ENGINE = column`, `reserved for a query virtual column`},
 		{"dotted_col", `CREATE TABLE bad_dot ("a.b" TEXT NOT NULL) ENGINE = row`, `cannot contain '.'`},
+		{"backslash_col", `CREATE TABLE bad_slash (id INT PRIMARY KEY, "a\b" INT) ENGINE = row`, `cannot contain '.'`},
 	}
 	for _, tc := range negCases {
 		if _, err := db.Exec(tc.sql); err == nil {
@@ -1359,11 +1360,20 @@ func TestSQLDDLRejectsUnprojectedDocColumnWithoutRowSchema(t *testing.T) {
 	db := tdbsql.OpenDB(mgr)
 	defer func() { _ = db.Close() }()
 
-	if _, err := db.Exec(`CREATE TABLE hdoc_json (doc JSON, n INT) ENGINE = hybrid WITH (document_format = 'json')`); err == nil || !strings.Contains(err.Error(), `declared column "doc" must be in a strict row schema or projected typed column`) {
-		t.Fatalf("expected unprojected doc JSON on json-format hybrid table to fail, got err=%v", err)
+	unprojCases := []struct {
+		name string
+		sql  string
+	}{
+		{"hybrid_json_doc_json", `CREATE TABLE hdoc_json (doc JSON, n INT) ENGINE = hybrid WITH (document_format = 'json')`},
+		{"column_excl_doc", `CREATE TABLE cdoc_excl (doc TEXT, n INT) ENGINE = column WITH (columns = (n))`},
+		{"column_excl_notnull", `CREATE TABLE c_excl_nn (n INT, required TEXT NOT NULL) ENGINE = column WITH (columns = (n))`},
+		{"hybrid_json_excl_col", `CREATE TABLE h_excl_col (n INT, extra TEXT NOT NULL) ENGINE = hybrid WITH (document_format = 'json', columns = (n))`},
+		{"vector_excl_col", `CREATE TABLE v_excl_col (emb VECTOR(4), extra TEXT NOT NULL) ENGINE = vector WITH (columns = (emb))`},
 	}
-	if _, err := db.Exec(`CREATE TABLE cdoc_excl (doc TEXT, n INT) ENGINE = column WITH (columns = (n))`); err == nil || !strings.Contains(err.Error(), `declared column "doc" must be in a strict row schema or projected typed column`) {
-		t.Fatalf("expected unprojected doc TEXT on column table to fail, got err=%v", err)
+	for _, tc := range unprojCases {
+		if _, err := db.Exec(tc.sql); err == nil || !strings.Contains(err.Error(), `must be projected into typed storage`) {
+			t.Fatalf("%s: expected unprojected column rejection, got err=%v", tc.name, err)
+		}
 	}
 	// Projected doc column on json-format hybrid table still works.
 	if _, err := db.Exec(`CREATE TABLE hdoc_proj (doc TEXT, n INT) ENGINE = hybrid WITH (document_format = 'json', columns = (doc, n))`); err != nil {
