@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -724,6 +726,15 @@ func TestRaftFailoverSnapshotPITRChaos(t *testing.T) {
 		// Restore to latest LSN (5) and verify clean close/reopen.
 		restoreLatest := filepath.Join(t.TempDir(), "restore-latest")
 		resLatest, err := backenddb.RestorePITRBackup(pitrArchive, restoreLatest, backenddb.PITRRestoreOptions{TargetLSN: 0})
+		if !rootpublication.StableRelativeNamespaceSupported() {
+			if !errors.Is(err, rootpublication.ErrNamespacePersistenceUnsupported) {
+				t.Fatalf("RestorePITRBackup(latest) on unsupported namespace: err=%v want ErrNamespacePersistenceUnsupported", err)
+			}
+			if _, statErr := os.Stat(restoreLatest); !os.IsNotExist(statErr) {
+				t.Fatalf("partial target state left behind on unsupported namespace: %v", statErr)
+			}
+			return
+		}
 		if err != nil {
 			t.Fatalf("RestorePITRBackup(latest): %v", err)
 		}
