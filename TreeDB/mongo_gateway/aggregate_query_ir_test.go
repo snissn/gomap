@@ -3819,3 +3819,77 @@ func TestMongoGatewayAggregateReviewFixesRound29(t *testing.T) {
 		}
 	})
 }
+
+func TestMongoGatewayAggregateReviewFixesRound30(t *testing.T) {
+	_, client, cleanup := startOfficialDriverServerWithOptions(t, collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	// 1. Composite group _id preserves missing vs explicit null as separate groups and omits missing keys.
+	t.Run("CompositeGroupIDPreservesMissingVsNull", func(t *testing.T) {
+		coll := client.Database("r30agg").Collection("comp")
+		if _, err := coll.InsertMany(ctx, []any{
+			bson.D{{Key: "_id", Value: "1"}, {Key: "a", Value: nil}},
+			bson.D{{Key: "_id", Value: "2"}, {Key: "other", Value: int32(1)}},
+		}); err != nil {
+			t.Fatalf("InsertMany: %v", err)
+		}
+		cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$group", Value: bson.D{
+				{Key: "_id", Value: bson.D{{Key: "a", Value: "$a"}, {Key: "b", Value: int32(1)}}},
+				{Key: "n", Value: bson.D{{Key: "$sum", Value: int32(1)}}},
+			}}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate: %v", err)
+		}
+		var rows []bson.M
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("All: %v", err)
+		}
+		if len(rows) != 2 {
+			t.Fatalf("got %d groups, want 2 (missing vs null distinct): %+v", len(rows), rows)
+		}
+	})
+
+	// 2. Single-operand $add and $multiply validate non-numeric operands and normalize missing to null.
+	t.Run("SingleOperandAddMultiplyValidation", func(t *testing.T) {
+		coll := client.Database("r30agg").Collection("sarith")
+		if _, err := coll.InsertOne(ctx, bson.D{{Key: "_id", Value: "1"}, {Key: "s", Value: "hi"}}); err != nil {
+			t.Fatalf("InsertOne: %v", err)
+		}
+		for _, op := range []string{"$add", "$multiply"} {
+			cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+				{{Key: "$project", Value: bson.D{{Key: "v", Value: bson.D{{Key: op, Value: bson.A{"$s"}}}}}}},
+			})
+			if err == nil {
+				var rows []bson.M
+				err = cur.All(ctx, &rows)
+			}
+			if err == nil {
+				t.Fatalf("expected error for single-operand %s with string operand, got nil", op)
+			}
+		}
+		cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$project", Value: bson.D{
+				{Key: "_id", Value: int32(0)},
+				{Key: "v", Value: bson.D{{Key: "$add", Value: bson.A{"$missing"}}}},
+			}}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate missing: %v", err)
+		}
+		var rows []bson.M
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("All: %v", err)
+		}
+		if len(rows) != 1 {
+			t.Fatalf("got %d rows, want 1", len(rows))
+		}
+		if v, ok := rows[0]["v"]; !ok || v != nil {
+			t.Fatalf("expected v: null for single-operand $add on missing, got ok=%v v=%v", ok, v)
+		}
+	})
+}

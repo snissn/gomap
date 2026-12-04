@@ -184,6 +184,7 @@ const (
 	fnMongoPath
 	fnMongoAggPath
 	fnMongoSize
+	fnMakeObject
 )
 
 func lookupFuncID(name string) (funcID, bool) {
@@ -228,6 +229,8 @@ func lookupFuncID(name string) (funcID, bool) {
 		return fnMongoAggPath, true
 	case "MONGO_SIZE":
 		return fnMongoSize, true
+	case "MAKE_OBJECT":
+		return fnMakeObject, true
 	default:
 		return 0, false
 	}
@@ -1569,6 +1572,24 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 			elems[i] = v
 		}
 		return ArrayValue(elems), nil
+
+	case fnMakeObject:
+		kv := make([]Value, 0, len(ce.args))
+		for i := 0; i+1 < len(ce.args); i += 2 {
+			k, err := ce.args[i].Eval(tuple, meta, arena, semantics)
+			if err != nil {
+				return Value{}, err
+			}
+			v, err := ce.args[i+1].Eval(tuple, meta, arena, semantics)
+			if err != nil {
+				return Value{}, err
+			}
+			if v.Kind == KindMissing {
+				continue
+			}
+			kv = append(kv, k, v)
+		}
+		return ObjectValue(kv), nil
 
 	case fnMongoPath, fnMongoAggPath:
 		if len(ce.args) != 2 {

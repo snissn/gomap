@@ -422,13 +422,10 @@ func (s *Server) compileMongoAggregatePipeline(
 							compiled.includeID = false
 							compiled.postGroupComputedID = true
 						} else if compiled.groupIDKind == groupIDComposite && parsedProj.includeID {
-							for ki := range compiled.groupCompositeIDs {
-								gidAlias := fmt.Sprintf("__treedb_gid_%d", ki)
-								postGroupProjs = append(postGroupProjs, query.NamedExpr{
-									Name: gidAlias,
-									Expr: query.Field(gidAlias),
-								})
-							}
+							postGroupProjs = append(postGroupProjs, query.NamedExpr{
+								Name: "__treedb_gid_obj",
+								Expr: query.Field("__treedb_gid_obj"),
+							})
 						}
 						for _, ne := range parsedProj.namedExprs {
 							if ne.Name == "_id" && ne.Expr != nil && ne.Expr.Kind == query.ExprFieldRef && ne.Expr.Path == "_id" {
@@ -1161,15 +1158,16 @@ func parseGroupStage(doc wire.Document) (*query.GroupBySpec, mongoAggregateGroup
 					spec.Keys = []query.NamedExpr{{Name: "__treedb_group_id", Expr: expr}}
 				} else {
 					idKind = groupIDComposite
+					objArgs := make([]*query.Expr, 0, len(idElems)*2)
 					for _, ie := range idElems {
 						expr, err := compileMongoAggExpr(ie.Value())
 						if err != nil {
 							return nil, groupIDNone, bson.RawValue{}, nil, err
 						}
-						gidAlias := fmt.Sprintf("__treedb_gid_%d", len(compositeKeys))
-						spec.Keys = append(spec.Keys, query.NamedExpr{Name: gidAlias, Expr: expr})
+						objArgs = append(objArgs, query.Lit(query.StringValue(ie.Key())), expr)
 						compositeKeys = append(compositeKeys, ie.Key())
 					}
+					spec.Keys = []query.NamedExpr{{Name: "__treedb_gid_obj", Expr: query.Call("MAKE_OBJECT", objArgs...)}}
 				}
 			case bson.TypeArray:
 				idExpr, err := compileMongoAggExpr(val)
@@ -1377,9 +1375,7 @@ func parseSortStageToOrderBy(doc wire.Document, compiled *compiledMongoAggregate
 			field = "__treedb_group_id"
 		}
 		if compiled.hasGroup && !compiled.postGroupComputedID && compiled.groupIDKind == groupIDComposite && field == "_id" {
-			for ki := range compiled.groupCompositeIDs {
-				orderBy = append(orderBy, query.OrderBySpec{Field: fmt.Sprintf("__treedb_gid_%d", ki), Desc: desc, NullsLast: desc})
-			}
+			orderBy = append(orderBy, query.OrderBySpec{Field: "__treedb_gid_obj", Desc: desc, NullsLast: desc})
 			continue
 		}
 		orderBy = append(orderBy, query.OrderBySpec{Field: field, Desc: desc, NullsLast: desc})
@@ -1952,8 +1948,15 @@ func compileFoldBinaryExpr(binOp query.BinaryOp, val bson.RawValue, opName strin
 		return nil, fmt.Errorf("Mongo gateway aggregate %s requires at least 1 argument", opName)
 	}
 	acc := args[0]
-	if len(args) == 1 && (binOp == query.OpAnd || binOp == query.OpOr) {
-		return query.And(acc, query.Lit(query.BoolValue(true))), nil
+	if len(args) == 1 {
+		switch binOp {
+		case query.OpAnd, query.OpOr:
+			return query.And(acc, query.Lit(query.BoolValue(true))), nil
+		case query.OpAdd:
+			return query.Bin(query.OpAdd, acc, query.Lit(query.Int64Value(0))), nil
+		case query.OpMul:
+			return query.Bin(query.OpMul, acc, query.Lit(query.Int64Value(1))), nil
+		}
 	}
 	for i := 1; i < len(args); i++ {
 		acc = query.Bin(binOp, acc, args[i])
@@ -2368,16 +2371,8 @@ func encodeGroupRowToRawBSON(dst []byte, compiled *compiledMongoAggregate, row *
 					Data: compiled.groupIDConstVal.Value,
 				})
 			case groupIDComposite:
-				subIdx, sb := bsoncore.AppendDocumentElementStart(b, "_id")
-				for ki, kName := range compiled.groupCompositeIDs {
-					if ki < len(row.Values) {
-						sb = appendQueryValueBSONElement(sb, kName, row.Values[ki])
-					}
-				}
-				var err error
-				b, err = bsoncore.AppendDocumentEnd(sb, subIdx)
-				if err != nil {
-					return nil, err
+				if len(row.Values) > 0 {
+					b = appendQueryValueBSONElement(b, "_id", row.Values[0])
 				}
 			}
 		}
@@ -2416,21 +2411,10 @@ func encodeGroupRowToRawBSON(dst []byte, compiled *compiledMongoAggregate, row *
 		}
 		aggStart = 1
 	case groupIDComposite:
-		nKeys := len(compiled.groupCompositeIDs)
-		if _, excl := compiled.excludedFields["_id"]; !excl {
-			subIdx, sb := bsoncore.AppendDocumentElementStart(b, "_id")
-			for ki, kName := range compiled.groupCompositeIDs {
-				if ki < len(row.Values) {
-					sb = appendQueryValueBSONElement(sb, kName, row.Values[ki])
-				}
-			}
-			var err error
-			b, err = bsoncore.AppendDocumentEnd(sb, subIdx)
-			if err != nil {
-				return nil, err
-			}
+		if _, excl := compiled.excludedFields["_id"]; !excl && len(row.Values) > 0 {
+			b = appendQueryValueBSONElement(b, "_id", row.Values[0])
 		}
-		aggStart = nKeys
+		aggStart = 1
 	}
 
 	for ai := aggStart; ai < len(row.Columns) && ai < len(row.Values); ai++ {
