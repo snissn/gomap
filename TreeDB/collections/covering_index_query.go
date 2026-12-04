@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"unsafe"
 
 	backenddb "github.com/snissn/gomap/TreeDB/db"
 	"github.com/snissn/gomap/TreeDB/internal/iterator"
@@ -504,9 +505,30 @@ func visitNativeReadSecondaryIndexRangeLocked(
 		return err
 	}
 	csc := indexRangeCursorScratchPool.Get().(*indexRangeCursorScratch)
-	var scratch *nativeDomainReadScratch
-	var readLeaf func(page.LeafLogPtr, []byte) ([]byte, error)
+	var (
+		scratch  *nativeDomainReadScratch
+		readLeaf func(page.LeafLogPtr, []byte) ([]byte, error)
+		admit    func(uint64) error
+		lease    *memtable.COWExternalLease
+	)
 	if !desc {
+		charge := memtable.COWAllocationCharge(page.PageSize+1) +
+			memtable.COWAllocationCharge(uint64(unsafe.Sizeof(nativeDomainCursor{})))
+		lease, err = r.capture.NativeAllocator().AdmitNativeBytes(charge)
+		if err != nil {
+			indexRangeCursorScratchPool.Put(csc)
+			return err
+		}
+		admit = func(n uint64) error {
+			if n > ^uint64(0)-charge {
+				return memtable.ErrCOWCapacity
+			}
+			if err := lease.Resize(charge + n); err != nil {
+				return err
+			}
+			charge += n
+			return nil
+		}
 		csc.physical = nativeDomainCursor{read: read, start: start, end: end}
 		readLeaf = r.cursorReadLeaf()
 	} else {
@@ -522,6 +544,9 @@ func visitNativeReadSecondaryIndexRangeLocked(
 			resultErr = errors.Join(resultErr, csc.physical.close())
 		}
 		indexRangeCursorScratchPool.Put(csc)
+		if lease != nil {
+			lease.Close()
+		}
 	}()
 	cursor := csc.cursor[:]
 	curStart, curEnd := start, end
@@ -538,7 +563,7 @@ func visitNativeReadSecondaryIndexRangeLocked(
 		var entry node.LeafEntry
 		var found bool
 		if !desc {
-			entry, found, err = csc.physical.read.seekWithCursor(curStart, curEnd, nil, readLeaf, false, nil, &csc.physical, forward, nil)
+			entry, found, err = csc.physical.read.seekWithCursor(curStart, curEnd, nil, readLeaf, false, nil, &csc.physical, forward, admit)
 		} else {
 			entry, found, err = read.seek(curStart, curEnd, scratch, readLeaf, true, nil)
 		}

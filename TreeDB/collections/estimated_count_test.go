@@ -523,6 +523,109 @@ func TestEstimatedDocumentCount_ConcurrentWriters(t *testing.T) {
 	}
 }
 
+func TestCoveringCountDocuments_AfterCheckpoint(t *testing.T) {
+	formats := []DocumentFormat{DocumentFormatTemplateV1, DocumentFormatBSON, DocumentFormatJSON}
+	ctx := context.Background()
+
+	for _, format := range formats {
+		t.Run(string(format), func(t *testing.T) {
+			opts := treedb.OptionsFor(treedb.ProfileCommandWALRelaxed, t.TempDir())
+			opts.ValueLog.PointerThreshold = 128
+			opts.MemtableMode = "cow_btree"
+			opts.FlushThreshold = 1 << 30
+			opts.BackgroundCheckpointInterval = -1
+			opts.BackgroundCheckpointIdleDuration = -1
+			owner, err := treedb.Open(opts)
+			if err != nil {
+				t.Fatalf("open native db: %v", err)
+			}
+			defer func() { _ = owner.Close() }()
+			d, err := owner.NativeSemanticBackend()
+			if err != nil {
+				t.Fatalf("native backend: %v", err)
+			}
+			mgr := NewCollectionManager(d)
+			defer func() { _ = mgr.Close() }()
+
+			_, err = mgr.CreateCollection(&CollectionMeta{
+				Name:    "ckpt_items",
+				Options: CollectionOptions{DocumentFormat: format},
+				Indexes: []IndexDefinition{
+					{Name: "age_1", Field: "age", ValueType: IndexValueInt64},
+				},
+			})
+			if err != nil {
+				t.Fatalf("CreateCollection: %v", err)
+			}
+			col, err := mgr.OpenCollection("ckpt_items")
+			if err != nil {
+				t.Fatalf("OpenCollection: %v", err)
+			}
+
+			const n = 120
+			ids := make([][]byte, n)
+			docs := make([][]byte, n)
+			for i := 0; i < n; i++ {
+				ids[i] = []byte(fmt.Sprintf("k%03d", i))
+				docs[i] = encodeTestDocForFormat(t, format, fmt.Sprintf(`{"_id":"k%03d","age":%d}`, i, 20+(i%6)))
+			}
+			if _, err := col.InsertBatch(ids, docs); err != nil {
+				t.Fatalf("InsertBatch: %v", err)
+			}
+			if err := owner.Checkpoint(); err != nil {
+				t.Fatalf("Checkpoint: %v", err)
+			}
+
+			// Persisted base root exercises nativeDomainCursor.physicalEntry + admit callback.
+			res, err := col.CountDocuments(ctx, DocumentFilter{
+				Predicates: []FieldPredicate{{Field: "age", Op: FilterOpEq, Value: FieldInt64(22)}},
+			}, CountOptions{})
+			if err != nil {
+				t.Fatalf("CountDocuments(age=22) after Checkpoint: %v", err)
+			}
+			if res.Count != 20 || !res.Covering || res.PrimaryDocsRead != 0 {
+				t.Fatalf("CountDocuments(age=22)=%+v want Count=20 Covering=true PrimaryDocsRead=0", res)
+			}
+			assertEstimatedAndEmptyCount(t, col, n, "after-checkpoint")
+		})
+	}
+}
+
+func TestEstimatedDocumentCount_DeleteChunkedDocument(t *testing.T) {
+	db, err := backenddb.Open(backenddb.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("open legacy db: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	mgr := NewCollectionManager(db)
+	defer func() { _ = mgr.Close() }()
+
+	_, err = mgr.CreateCollection(&CollectionMeta{
+		Name:    "chunked_items",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+	})
+	if err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("chunked_items")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	if _, err := col.Insert([]byte("parent-1"), []byte(`{"_id":"parent-1","body":"hello"}`)); err != nil {
+		t.Fatalf("Insert parent-1: %v", err)
+	}
+	assertEstimatedAndEmptyCount(t, col, 1, "before-delete-chunked")
+
+	deleted, err := col.DeleteChunkedDocument([]byte("parent-1"))
+	if err != nil {
+		t.Fatalf("DeleteChunkedDocument: %v", err)
+	}
+	if deleted != 1 {
+		t.Fatalf("DeleteChunkedDocument deleted=%d want 1", deleted)
+	}
+	assertEstimatedAndEmptyCount(t, col, 0, "after-delete-chunked")
+}
+
 func BenchmarkEstimatedDocumentCount(b *testing.B) {
 	sizes := []int{100, 5000}
 	modes := []struct {
