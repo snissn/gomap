@@ -5435,3 +5435,24 @@ and filtered-ANN delta/tombstone helper hooks.
   and `TreeDB/query/row_schema_query_test.go`:
   verify `nativewire` v7 `RowSchema` round-trips and `TreeDB/query` execution
   over `EngineRow` native `TD1D` kinds.
+
+### Mongo Gateway Query IR Tier-2 `$match` Operators and `$lookup` Snapshot Consistency (#6221)
+
+- `TreeDB/query/query_tier2_lookup_snapshot_test.go`
+  (`TestMongoTier2Expr_TypeModAllElemMatch`, `TestMongoTier2_LateMaterializedTopN`,
+  `TestLookupChunkedSnapshotConsistency`, `TestQueryRawBSONDocElemMatchAndAllDecimal128`,
+  `TestQueryTier2ReviewFixesRound22`):
+  verifies native Query IR evaluation for `MONGO_TYPE`, `MONGO_MOD`, `MONGO_ALL`,
+  and `MONGO_ELEM_MATCH` (raw BSON exact types including `regex`/`decimal`,
+  canonical array index spelling rejecting leading zeros, dotted array-leaf
+  traversal, projected nested `$elemMatch` subtrees, scan-only raw BSON without
+  full-doc retention, and nil-arg rejection) plus single-snapshot consistency
+  across local and foreign `$lookup` collections.
+- `TreeDB/mongo_gateway/aggregate_query_ir_tier2_test.go`
+  (`TestAggregateQueryIR_Tier2MatchOperators`,
+  `TestAggregateQueryIR_Tier2LateMaterializedTopN`,
+  `TestAggregateTier2ReviewRegression_TypeLongTopN_EmptyElemMatch_AllNull`,
+  `TestAggregateTier2ReviewFixesRound22`):
+  verifies end-to-end `$match` (`$type`, `$mod`, `$all`, `$elemMatch`) parity
+  with `find`, late-materialized Top-N exact winner materialization counts,
+  computed `$project` with raw-BSON `$type`, and positional index termination.

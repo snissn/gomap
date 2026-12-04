@@ -3974,7 +3974,7 @@ func appendRawValueDescendantsWithMissing(dst []bson.RawValue, value bson.RawVal
 }
 
 func dottedArrayIndex(part string) (int, bool) {
-	if part == "" {
+	if part == "" || (len(part) > 1 && part[0] == '0') {
 		return 0, false
 	}
 	for _, r := range part {

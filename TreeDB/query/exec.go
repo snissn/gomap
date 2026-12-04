@@ -304,7 +304,7 @@ func (cp *CompiledPlan) execVectorFilteredANN(ctx context.Context, stats *Execut
 		}
 	}
 
-	needDocs := len(cp.projectedFields) > 0 || cp.needsFullDoc || cp.plan.Filter != nil || cp.plan.Unnest != nil
+	needDocs := len(cp.projectedFields) > 0 || cp.needsFullDoc || cp.scanNeedsRawDoc || cp.plan.Filter != nil || cp.plan.Unnest != nil
 	vecOpts := collections.VectorIndexSearchOptions{
 		Context:          ctx,
 		IndexName:        cp.vectorIndex,
@@ -370,7 +370,7 @@ func (cp *CompiledPlan) execTextBM25F(ctx context.Context, stats *ExecutionStats
 			topK = 10
 		}
 	}
-	needDocs := len(cp.projectedFields) > 0 || cp.needsFullDoc || cp.plan.Filter != nil || cp.plan.Unnest != nil
+	needDocs := len(cp.projectedFields) > 0 || cp.needsFullDoc || cp.scanNeedsRawDoc || cp.plan.Filter != nil || cp.plan.Unnest != nil
 	resp, err := cp.col.SearchText(collections.TextSearchOptions{
 		IndexName:        cp.textIndex,
 		Query:            spec.Query,
@@ -429,7 +429,7 @@ func (cp *CompiledPlan) execHybridRRF(ctx context.Context, stats *ExecutionStats
 			topK = 10
 		}
 	}
-	needDocs := len(cp.projectedFields) > 0 || cp.needsFullDoc || cp.plan.Filter != nil || cp.plan.Unnest != nil
+	needDocs := len(cp.projectedFields) > 0 || cp.needsFullDoc || cp.scanNeedsRawDoc || cp.plan.Filter != nil || cp.plan.Unnest != nil
 
 	opts := collections.HybridSearchOptions{
 		Context:          ctx,
@@ -976,7 +976,7 @@ func (cp *CompiledPlan) execLateMaterializedTopN(ctx context.Context, stats *Exe
 							scratch.Tuple[pi] = v
 						} else {
 							scratch.Tuple[pi] = ValueFromProjectedScalar(scratch.Projected[pi])
-							if cp.opts.NullSemantics == NullSemanticsMongo && scratch.Tuple[pi].Kind == KindMissing && cp.projectedFields[pi] == "_id" && len(rec.ID) > 0 {
+							if cp.opts.NullSemantics == NullSemanticsMongo && scratch.Tuple[pi].Kind == KindMissing && cp.lateMatScanFields[pi] == "_id" && len(rec.ID) > 0 {
 								scratch.Tuple[pi] = StringBytesValue(rec.ID)
 							}
 						}

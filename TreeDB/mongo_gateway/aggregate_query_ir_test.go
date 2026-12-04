@@ -5055,3 +5055,810 @@ func TestMongoGatewayAggregateReviewFixesRound52(t *testing.T) {
 		t.Fatalf("expected positive float64 promotion for overflowing $add in $sum/$avg, got %+v", rows[0])
 	}
 }
+
+func TestMongoGatewayAggregateReviewFixesRound53(t *testing.T) {
+	_, client, cleanup := startOfficialDriverServerWithOptions(t, collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	t.Run("ScalarElemMatchDecimal128Mod", func(t *testing.T) {
+		coll := client.Database("r53agg").Collection("dec_em")
+		dec10, err := bson.ParseDecimal128("10")
+		if err != nil {
+			t.Fatalf("ParseDecimal128(10): %v", err)
+		}
+		dec11, err := bson.ParseDecimal128("11")
+		if err != nil {
+			t.Fatalf("ParseDecimal128(11): %v", err)
+		}
+		if _, err := coll.InsertOne(ctx, bson.D{{Key: "_id", Value: "d1"}, {Key: "a", Value: bson.A{dec10}}}); err != nil {
+			t.Fatalf("InsertOne d1: %v", err)
+		}
+		if _, err := coll.InsertOne(ctx, bson.D{{Key: "_id", Value: "d2"}, {Key: "a", Value: bson.A{dec11}}}); err != nil {
+			t.Fatalf("InsertOne d2: %v", err)
+		}
+
+		filter := bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "$mod", Value: bson.A{int32(5), int32(0)}}}}}}}
+		findCur, err := coll.Find(ctx, filter)
+		if err != nil {
+			t.Fatalf("Find: %v", err)
+		}
+		var findRows []bson.M
+		if err := findCur.All(ctx, &findRows); err != nil {
+			t.Fatalf("Find.All: %v", err)
+		}
+		if len(findRows) != 1 || findRows[0]["_id"] != "d1" {
+			t.Fatalf("Find got %+v, want [_id=d1]", findRows)
+		}
+
+		aggCur, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$match", Value: filter}},
+			{{Key: "$sort", Value: bson.D{{Key: "_id", Value: int32(1)}}}},
+			{{Key: "$limit", Value: int32(5)}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate: %v", err)
+		}
+		var aggRows []bson.M
+		if err := aggCur.All(ctx, &aggRows); err != nil {
+			t.Fatalf("Aggregate.All: %v", err)
+		}
+		if len(aggRows) != 1 || aggRows[0]["_id"] != "d1" {
+			t.Fatalf("Aggregate got %+v, want [_id=d1]", aggRows)
+		}
+
+		notFilter := bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "$not", Value: bson.D{{Key: "$mod", Value: bson.A{int32(5), int32(0)}}}}}}}}}
+		notCur, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$match", Value: notFilter}},
+			{{Key: "$sort", Value: bson.D{{Key: "_id", Value: int32(1)}}}},
+			{{Key: "$limit", Value: int32(5)}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate $not $mod: %v", err)
+		}
+		var notRows []bson.M
+		if err := notCur.All(ctx, &notRows); err != nil {
+			t.Fatalf("Aggregate $not $mod All: %v", err)
+		}
+		if len(notRows) != 1 || notRows[0]["_id"] != "d2" {
+			t.Fatalf("Aggregate $not $mod got %+v, want [_id=d2]", notRows)
+		}
+	})
+
+	t.Run("RejectSignedArrayIndexInTypeAndMod", func(t *testing.T) {
+		coll := client.Database("r53agg").Collection("signed_idx")
+		if _, err := coll.InsertOne(ctx, bson.D{{Key: "_id", Value: "d1"}, {Key: "a", Value: bson.A{int32(10)}}}); err != nil {
+			t.Fatalf("InsertOne: %v", err)
+		}
+
+		cases := []struct {
+			name   string
+			filter bson.D
+			want   int
+		}{
+			{name: "type_plus0", filter: bson.D{{Key: "a.+0", Value: bson.D{{Key: "$type", Value: "int"}}}}, want: 0},
+			{name: "type_minus0", filter: bson.D{{Key: "a.-0", Value: bson.D{{Key: "$type", Value: "int"}}}}, want: 0},
+			{name: "mod_minus0", filter: bson.D{{Key: "a.-0", Value: bson.D{{Key: "$mod", Value: bson.A{int32(5), int32(0)}}}}}, want: 0},
+			{name: "mod_plus0", filter: bson.D{{Key: "a.+0", Value: bson.D{{Key: "$mod", Value: bson.A{int32(5), int32(0)}}}}}, want: 0},
+			{name: "type_0", filter: bson.D{{Key: "a.0", Value: bson.D{{Key: "$type", Value: "int"}}}}, want: 1},
+			{name: "mod_0", filter: bson.D{{Key: "a.0", Value: bson.D{{Key: "$mod", Value: bson.A{int32(5), int32(0)}}}}}, want: 1},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				findCur, err := coll.Find(ctx, tc.filter)
+				if err != nil {
+					t.Fatalf("Find: %v", err)
+				}
+				var findRows []bson.M
+				if err := findCur.All(ctx, &findRows); err != nil {
+					t.Fatalf("Find.All: %v", err)
+				}
+				if len(findRows) != tc.want {
+					t.Fatalf("Find got %d rows, want %d", len(findRows), tc.want)
+				}
+
+				aggCur, err := coll.Aggregate(ctx, mongo.Pipeline{
+					{{Key: "$match", Value: tc.filter}},
+					{{Key: "$sort", Value: bson.D{{Key: "_id", Value: int32(1)}}}},
+					{{Key: "$limit", Value: int32(5)}},
+				})
+				if err != nil {
+					t.Fatalf("Aggregate: %v", err)
+				}
+				var aggRows []bson.M
+				if err := aggCur.All(ctx, &aggRows); err != nil {
+					t.Fatalf("Aggregate.All: %v", err)
+				}
+				if len(aggRows) != tc.want {
+					t.Fatalf("Aggregate got %d rows (%+v), want %d", len(aggRows), aggRows, tc.want)
+				}
+			})
+		}
+	})
+}
+
+func TestMongoGatewayAggregateReviewFixesRound54(t *testing.T) {
+	_, client, cleanup := startOfficialDriverServerWithOptions(t, collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	assertFindAggParity := func(t *testing.T, coll *mongo.Collection, filter bson.D, wantIDs []string) {
+		t.Helper()
+		findCur, err := coll.Find(ctx, filter, options.Find().SetSort(bson.D{{Key: "_id", Value: int32(1)}}))
+		if err != nil {
+			t.Fatalf("Find: %v", err)
+		}
+		var findRows []bson.M
+		if err := findCur.All(ctx, &findRows); err != nil {
+			t.Fatalf("Find.All: %v", err)
+		}
+		gotFind := make([]string, len(findRows))
+		for i, r := range findRows {
+			gotFind[i] = r["_id"].(string)
+		}
+		if len(gotFind) != len(wantIDs) {
+			t.Fatalf("Find got %v, want %v", gotFind, wantIDs)
+		}
+		for i := range wantIDs {
+			if gotFind[i] != wantIDs[i] {
+				t.Fatalf("Find got %v, want %v", gotFind, wantIDs)
+			}
+		}
+
+		aggCur, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$match", Value: filter}},
+			{{Key: "$sort", Value: bson.D{{Key: "_id", Value: int32(1)}}}},
+			{{Key: "$limit", Value: int32(5)}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate: %v", err)
+		}
+		var aggRows []bson.M
+		if err := aggCur.All(ctx, &aggRows); err != nil {
+			t.Fatalf("Aggregate.All: %v", err)
+		}
+		gotAgg := make([]string, len(aggRows))
+		for i, r := range aggRows {
+			gotAgg[i] = r["_id"].(string)
+		}
+		if len(gotAgg) != len(wantIDs) {
+			t.Fatalf("Aggregate got %v, want %v", gotAgg, wantIDs)
+		}
+		for i := range wantIDs {
+			if gotAgg[i] != wantIDs[i] {
+				t.Fatalf("Aggregate got %v, want %v", gotAgg, wantIDs)
+			}
+		}
+	}
+
+	t.Run("DocElemMatchDecimal128ModAndType", func(t *testing.T) {
+		coll := client.Database("r54agg").Collection("doc_em_dec")
+		dec10, err := bson.ParseDecimal128("10")
+		if err != nil {
+			t.Fatalf("ParseDecimal128(10): %v", err)
+		}
+		dec11, err := bson.ParseDecimal128("11")
+		if err != nil {
+			t.Fatalf("ParseDecimal128(11): %v", err)
+		}
+		docs := []any{
+			bson.D{{Key: "_id", Value: "d1"}, {Key: "a", Value: bson.A{bson.D{{Key: "n", Value: dec10}, {Key: "k", Value: int32(1)}}}}},
+			bson.D{{Key: "_id", Value: "d2"}, {Key: "a", Value: bson.A{bson.D{{Key: "n", Value: dec11}, {Key: "k", Value: int32(2)}}}}},
+			bson.D{{Key: "_id", Value: "d3"}, {Key: "a", Value: bson.A{bson.D{{Key: "x", Value: bson.D{{Key: "n", Value: dec10}}}}}}},
+		}
+		if _, err := coll.InsertMany(ctx, docs); err != nil {
+			t.Fatalf("InsertMany: %v", err)
+		}
+
+		t.Run("mod", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "n", Value: bson.D{{Key: "$mod", Value: bson.A{int32(5), int32(0)}}}}}}}}}, []string{"d1"})
+		})
+		t.Run("type_decimal", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "n", Value: bson.D{{Key: "$type", Value: "decimal"}}}}}}}}, []string{"d1", "d2"})
+		})
+		t.Run("type_string_no_error", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "n", Value: bson.D{{Key: "$type", Value: "string"}}}}}}}}, nil)
+		})
+		t.Run("mod_and_eq", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "n", Value: bson.D{{Key: "$mod", Value: bson.A{int32(5), int32(0)}}}}, {Key: "k", Value: int32(1)}}}}}}, []string{"d1"})
+		})
+		t.Run("dotted_mod", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "x.n", Value: bson.D{{Key: "$mod", Value: bson.A{int32(5), int32(0)}}}}}}}}}, []string{"d3"})
+		})
+		t.Run("dotted_type_decimal", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "x.n", Value: bson.D{{Key: "$type", Value: "decimal"}}}}}}}}, []string{"d3"})
+		})
+	})
+
+	t.Run("PlainAllWithDecimal128Sibling", func(t *testing.T) {
+		coll := client.Database("r54agg").Collection("all_dec")
+		dec10, err := bson.ParseDecimal128("10")
+		if err != nil {
+			t.Fatalf("ParseDecimal128(10): %v", err)
+		}
+		dec20, err := bson.ParseDecimal128("20")
+		if err != nil {
+			t.Fatalf("ParseDecimal128(20): %v", err)
+		}
+		docs := []any{
+			bson.D{{Key: "_id", Value: "d1"}, {Key: "a", Value: bson.A{dec10, "x"}}},
+			bson.D{{Key: "_id", Value: "d2"}, {Key: "a", Value: bson.A{dec10, "y"}}},
+			bson.D{{Key: "_id", Value: "d3"}, {Key: "a", Value: bson.A{dec20, "x", "z"}}},
+			bson.D{{Key: "_id", Value: "d4"}, {Key: "nested", Value: bson.D{{Key: "a", Value: bson.A{dec10, "x"}}}}},
+		}
+		if _, err := coll.InsertMany(ctx, docs); err != nil {
+			t.Fatalf("InsertMany: %v", err)
+		}
+
+		t.Run("all_string_match", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$all", Value: bson.A{"x"}}}}}, []string{"d1", "d3"})
+		})
+		t.Run("all_string_nomatch", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$all", Value: bson.A{"w"}}}}}, nil)
+		})
+		t.Run("all_numeric_and_string", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$all", Value: bson.A{int32(10), "x"}}}}}, []string{"d1"})
+		})
+		t.Run("all_multi_string", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$all", Value: bson.A{"x", "z"}}}}}, []string{"d3"})
+		})
+		t.Run("all_dotted", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "nested.a", Value: bson.D{{Key: "$all", Value: bson.A{"x"}}}}}, []string{"d4"})
+		})
+		t.Run("all_decimal_target_fallback", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$all", Value: bson.A{dec10}}}}}, []string{"d1", "d2"})
+		})
+	})
+
+	t.Run("RegexAllWithDecimal128Sibling", func(t *testing.T) {
+		coll := client.Database("r54agg").Collection("all_regex_dec")
+		dec10, err := bson.ParseDecimal128("10")
+		if err != nil {
+			t.Fatalf("ParseDecimal128(10): %v", err)
+		}
+		docs := []any{
+			bson.D{{Key: "_id", Value: "d1"}, {Key: "a", Value: bson.A{dec10, "abc"}}},
+			bson.D{{Key: "_id", Value: "d2"}, {Key: "a", Value: bson.A{dec10, "def"}}},
+			bson.D{{Key: "_id", Value: "d3"}, {Key: "a", Value: "abc"}},
+			bson.D{{Key: "_id", Value: "d4"}, {Key: "a", Value: bson.A{dec10, bson.D{{Key: "x", Value: "abc"}}}}},
+		}
+		if _, err := coll.InsertMany(ctx, docs); err != nil {
+			t.Fatalf("InsertMany: %v", err)
+		}
+
+		t.Run("all_regex_and_plain", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$all", Value: bson.A{bson.Regex{Pattern: "^a"}, "abc"}}}}}, []string{"d1", "d3"})
+		})
+		t.Run("all_regex_only_match", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$all", Value: bson.A{bson.Regex{Pattern: "^a"}}}}}}, []string{"d1", "d3"})
+		})
+		t.Run("all_regex_only_nomatch", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$all", Value: bson.A{bson.Regex{Pattern: "^z"}}}}}}, nil)
+		})
+		t.Run("all_regex_ci_and_numeric", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$all", Value: bson.A{bson.Regex{Pattern: "^A", Options: "i"}, int32(10)}}}}}, []string{"d1"})
+		})
+		t.Run("all_elemmatch_scalar", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$all", Value: bson.A{bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "$eq", Value: "abc"}}}}}}}}}, []string{"d1"})
+		})
+		t.Run("all_elemmatch_doc", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$all", Value: bson.A{bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "x", Value: "abc"}}}}}}}}}, []string{"d4"})
+		})
+	})
+
+	t.Run("DocElemMatchPositionalAndFanOutMerge", func(t *testing.T) {
+		coll := client.Database("r55agg").Collection("em_pos_fanout")
+		dec10, err := bson.ParseDecimal128("10")
+		if err != nil {
+			t.Fatalf("ParseDecimal128(10): %v", err)
+		}
+		docs := []any{
+			bson.D{{Key: "_id", Value: "d1"}, {Key: "a", Value: bson.A{
+				bson.D{{Key: "b", Value: bson.A{bson.D{{Key: "x", Value: int32(1)}, {Key: "y", Value: int32(2)}, {Key: "skip", Value: dec10}}}}},
+			}}},
+			bson.D{{Key: "_id", Value: "d2"}, {Key: "a", Value: bson.A{
+				bson.D{{Key: "b", Value: bson.A{
+					bson.D{{Key: "x", Value: int32(1)}, {Key: "y", Value: int32(9)}},
+					bson.D{{Key: "x", Value: int32(8)}, {Key: "y", Value: int32(2)}},
+				}}},
+			}}},
+			bson.D{{Key: "_id", Value: "d3"}, {Key: "a", Value: bson.A{
+				bson.D{{Key: "b", Value: bson.A{bson.D{{Key: "x", Value: int32(1)}, {Key: "y", Value: int32(9)}}}}},
+			}}},
+			bson.D{{Key: "_id", Value: "d4"}, {Key: "a", Value: bson.A{
+				bson.D{{Key: "b", Value: bson.A{
+					bson.D{{Key: "c", Value: bson.A{bson.D{{Key: "x", Value: int32(1)}, {Key: "y", Value: int32(2)}}}}},
+				}}},
+			}}},
+		}
+		if _, err := coll.InsertMany(ctx, docs); err != nil {
+			t.Fatalf("InsertMany: %v", err)
+		}
+		t.Run("same_elem_pos_and_fanout", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "b.0.x", Value: int32(1)}, {Key: "b.y", Value: int32(2)}}}}}}, []string{"d1", "d2"})
+		})
+		t.Run("nested_pos_and_fanout", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "b.0.c.0.x", Value: int32(1)}, {Key: "b.c.y", Value: int32(2)}}}}}}, []string{"d4"})
+		})
+	})
+
+	t.Run("ScalarElemMatchDecimal128Comparisons", func(t *testing.T) {
+		coll := client.Database("r55agg").Collection("dec_em_cmp")
+		mustDec := func(s string) bson.Decimal128 {
+			d, err := bson.ParseDecimal128(s)
+			if err != nil {
+				t.Fatalf("ParseDecimal128(%q): %v", s, err)
+			}
+			return d
+		}
+		docs := []any{
+			bson.D{{Key: "_id", Value: "d10"}, {Key: "a", Value: bson.A{mustDec("10")}}},
+			bson.D{{Key: "_id", Value: "dneg0"}, {Key: "a", Value: bson.A{mustDec("-0")}}},
+			bson.D{{Key: "_id", Value: "dpinf"}, {Key: "a", Value: bson.A{mustDec("Infinity")}}},
+			bson.D{{Key: "_id", Value: "dninf"}, {Key: "a", Value: bson.A{mustDec("-Infinity")}}},
+			bson.D{{Key: "_id", Value: "dnan"}, {Key: "a", Value: bson.A{mustDec("NaN")}}},
+		}
+		if _, err := coll.InsertMany(ctx, docs); err != nil {
+			t.Fatalf("InsertMany: %v", err)
+		}
+
+		t.Run("gt_5", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "$gt", Value: int32(5)}}}}}}, []string{"d10", "dpinf"})
+		})
+		t.Run("lt_5", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "$lt", Value: int32(5)}}}}}}, []string{"dneg0", "dninf"})
+		})
+		t.Run("gte_10", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "$gte", Value: int32(10)}}}}}}, []string{"d10", "dpinf"})
+		})
+		t.Run("lte_10", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "$lte", Value: int32(10)}}}}}}, []string{"d10", "dneg0", "dninf"})
+		})
+		t.Run("eq_10", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "$eq", Value: int32(10)}}}}}}, []string{"d10"})
+		})
+		t.Run("ne_10", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "$ne", Value: int32(10)}}}}}}, []string{"dnan", "dneg0", "dninf", "dpinf"})
+		})
+		t.Run("in_10_20", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "$in", Value: bson.A{int32(10), int32(20)}}}}}}}, []string{"d10"})
+		})
+		t.Run("nin_10_20", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "$nin", Value: bson.A{int32(10), int32(20)}}}}}}}, []string{"dnan", "dneg0", "dninf", "dpinf"})
+		})
+		t.Run("not_gt_20", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "$not", Value: bson.D{{Key: "$gt", Value: int32(20)}}}}}}}}, []string{"d10", "dnan", "dneg0", "dninf"})
+		})
+		t.Run("eq_0_matches_neg0", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "$eq", Value: int32(0)}}}}}}, []string{"dneg0"})
+		})
+		t.Run("eq_pinf", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "$eq", Value: math.Inf(1)}}}}}}, []string{"dpinf"})
+		})
+		t.Run("eq_ninf", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "$eq", Value: math.Inf(-1)}}}}}}, []string{"dninf"})
+		})
+		t.Run("eq_nan_parity", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "$eq", Value: math.NaN()}}}}}}, nil)
+		})
+	})
+
+	t.Run("AllStoredBSONRegexParity", func(t *testing.T) {
+		coll := client.Database("r55agg").Collection("all_stored_regex")
+		docs := []any{
+			bson.D{{Key: "_id", Value: "d1"}, {Key: "a", Value: bson.A{bson.Regex{Pattern: "^a", Options: "i"}}}},
+			bson.D{{Key: "_id", Value: "d2"}, {Key: "a", Value: bson.A{bson.Regex{Pattern: "^a", Options: "m"}}}},
+			bson.D{{Key: "_id", Value: "d3"}, {Key: "a", Value: bson.A{bson.Regex{Pattern: "^a", Options: ""}}}},
+			bson.D{{Key: "_id", Value: "d4"}, {Key: "a", Value: bson.A{"Alpha"}}},
+			bson.D{{Key: "_id", Value: "d5"}, {Key: "a", Value: bson.Regex{Pattern: "^a", Options: "i"}}},
+		}
+		if _, err := coll.InsertMany(ctx, docs); err != nil {
+			t.Fatalf("InsertMany: %v", err)
+		}
+		t.Run("all_regex_ci_matches_stored_regex_and_string", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$all", Value: bson.A{bson.Regex{Pattern: "^a", Options: "i"}}}}}}, []string{"d1", "d4", "d5"})
+		})
+		t.Run("all_regex_no_opts_excludes_ci_and_m", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$all", Value: bson.A{bson.Regex{Pattern: "^a", Options: ""}}}}}}, []string{"d3"})
+		})
+	})
+
+	t.Run("AllNaNInequalityParity", func(t *testing.T) {
+		coll := client.Database("r55agg").Collection("all_nan_inequality")
+		mustDec := func(str string) bson.Decimal128 {
+			d, err := bson.ParseDecimal128(str)
+			if err != nil {
+				t.Fatalf("ParseDecimal128(%q): %v", str, err)
+			}
+			return d
+		}
+		docs := []any{
+			bson.D{{Key: "_id", Value: "d1"}, {Key: "a", Value: bson.A{math.NaN()}}},
+			bson.D{{Key: "_id", Value: "d2"}, {Key: "a", Value: bson.A{mustDec("NaN")}}},
+			bson.D{{Key: "_id", Value: "d3"}, {Key: "a", Value: bson.A{bson.A{math.NaN()}}}},
+			bson.D{{Key: "_id", Value: "d4"}, {Key: "a", Value: bson.A{1.5}}},
+		}
+		if _, err := coll.InsertMany(ctx, docs); err != nil {
+			t.Fatalf("InsertMany: %v", err)
+		}
+		t.Run("all_float_nan_returns_empty", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$all", Value: bson.A{math.NaN()}}}}}, nil)
+		})
+		t.Run("all_decimal128_nan_returns_empty", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$all", Value: bson.A{mustDec("NaN")}}}}}, nil)
+		})
+		t.Run("all_nested_nan_returns_empty", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$all", Value: bson.A{bson.A{math.NaN()}}}}}}, nil)
+		})
+		t.Run("all_finite_still_matches", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$all", Value: bson.A{1.5}}}}}, []string{"d4"})
+		})
+	})
+
+	t.Run("ScalarElemMatchCompositeDecimal128Parity", func(t *testing.T) {
+		coll := client.Database("r55agg").Collection("scalar_em_composite_dec")
+		mustDec := func(str string) bson.Decimal128 {
+			d, err := bson.ParseDecimal128(str)
+			if err != nil {
+				t.Fatalf("ParseDecimal128(%q): %v", str, err)
+			}
+			return d
+		}
+		docs := []any{
+			bson.D{{Key: "_id", Value: "d_arr"}, {Key: "a", Value: bson.A{bson.A{mustDec("10")}}}},
+			bson.D{{Key: "_id", Value: "d_doc"}, {Key: "a", Value: bson.A{bson.D{{Key: "k", Value: mustDec("10")}}}}},
+		}
+		if _, err := coll.InsertMany(ctx, docs); err != nil {
+			t.Fatalf("InsertMany: %v", err)
+		}
+		t.Run("arr_eq_10", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "$eq", Value: bson.A{int32(10)}}}}}}}, []string{"d_arr"})
+		})
+		t.Run("arr_ne_10", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "$ne", Value: bson.A{int32(10)}}}}}}}, []string{"d_doc"})
+		})
+		t.Run("arr_in_10", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "$in", Value: bson.A{bson.A{int32(10)}}}}}}}}, []string{"d_arr"})
+		})
+		t.Run("arr_nin_10", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "$nin", Value: bson.A{bson.A{int32(10)}}}}}}}}, []string{"d_doc"})
+		})
+		t.Run("arr_gt_5", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "$gt", Value: bson.A{int32(5)}}}}}}}, []string{"d_arr"})
+		})
+		t.Run("arr_lt_5", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "$lt", Value: bson.A{int32(5)}}}}}}}, nil)
+		})
+		t.Run("doc_eq_k10", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "$eq", Value: bson.D{{Key: "k", Value: int32(10)}}}}}}}}, []string{"d_doc"})
+		})
+		t.Run("doc_ne_k10", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "$ne", Value: bson.D{{Key: "k", Value: int32(10)}}}}}}}}, []string{"d_arr"})
+		})
+		t.Run("doc_in_k10", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "$in", Value: bson.A{bson.D{{Key: "k", Value: int32(10)}}}}}}}}}, []string{"d_doc"})
+		})
+		t.Run("doc_gt_k5", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "$gt", Value: bson.D{{Key: "k", Value: int32(5)}}}}}}}}, []string{"d_doc"})
+		})
+		t.Run("doc_lt_k5", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "$lt", Value: bson.D{{Key: "k", Value: int32(5)}}}}}}}}, nil)
+		})
+	})
+
+	t.Run("ScalarElemMatchStoredBSONRegexParity", func(t *testing.T) {
+		coll := client.Database("r55agg").Collection("scalar_em_stored_regex")
+		docs := []any{
+			bson.D{{Key: "_id", Value: "d1"}, {Key: "a", Value: bson.A{bson.Regex{Pattern: "^a", Options: "i"}}}},
+		}
+		if _, err := coll.InsertMany(ctx, docs); err != nil {
+			t.Fatalf("InsertMany: %v", err)
+		}
+		t.Run("regex_i_matches", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "$regex", Value: "^a"}, {Key: "$options", Value: "i"}}}}}}, []string{"d1"})
+		})
+		t.Run("regex_m_no_match", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "$regex", Value: "^a"}, {Key: "$options", Value: "m"}}}}}}, nil)
+		})
+		t.Run("regex_no_opts_no_match", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "$regex", Value: "^a"}}}}}}, nil)
+		})
+	})
+
+	t.Run("DocElemMatchDecimal128Parity", func(t *testing.T) {
+		coll := client.Database("r55agg").Collection("doc_em_dec128")
+		mustDec := func(str string) bson.Decimal128 {
+			d, err := bson.ParseDecimal128(str)
+			if err != nil {
+				t.Fatalf("ParseDecimal128(%q): %v", str, err)
+			}
+			return d
+		}
+		docs := []any{
+			bson.D{{Key: "_id", Value: "d1"}, {Key: "a", Value: bson.A{bson.D{{Key: "n", Value: mustDec("10")}}}}},
+			bson.D{{Key: "_id", Value: "d2"}, {Key: "a", Value: bson.A{bson.D{{Key: "n", Value: mustDec("10")}, {Key: "tag", Value: "ok"}}}}},
+		}
+		if _, err := coll.InsertMany(ctx, docs); err != nil {
+			t.Fatalf("InsertMany: %v", err)
+		}
+		t.Run("gt_5", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "n", Value: bson.D{{Key: "$gt", Value: int32(5)}}}}}}}}, []string{"d1", "d2"})
+		})
+		t.Run("lt_5", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "n", Value: bson.D{{Key: "$lt", Value: int32(5)}}}}}}}}, nil)
+		})
+		t.Run("eq_10_implicit", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "n", Value: int32(10)}}}}}}, []string{"d1", "d2"})
+		})
+		t.Run("eq_10_explicit_agg", func(t *testing.T) {
+			cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+				bson.D{{Key: "$match", Value: bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "n", Value: bson.D{{Key: "$eq", Value: int32(10)}}}}}}}}}},
+				bson.D{{Key: "$sort", Value: bson.D{{Key: "_id", Value: 1}}}},
+				bson.D{{Key: "$limit", Value: 10}},
+			})
+			if err != nil {
+				t.Fatalf("Aggregate: %v", err)
+			}
+			var res []bson.M
+			if err := cur.All(ctx, &res); err != nil {
+				t.Fatalf("Aggregate cursor: %v", err)
+			}
+			var got []string
+			for _, d := range res {
+				got = append(got, fmt.Sprint(d["_id"]))
+			}
+			if len(got) != 2 || got[0] != "d1" || got[1] != "d2" {
+				t.Fatalf("Aggregate got %v, want [d1 d2]", got)
+			}
+		})
+		t.Run("ne_10", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "n", Value: bson.D{{Key: "$ne", Value: int32(10)}}}}}}}}, nil)
+		})
+		t.Run("in_10_20", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "n", Value: bson.D{{Key: "$in", Value: bson.A{int32(10), int32(20)}}}}}}}}}, []string{"d1", "d2"})
+		})
+		t.Run("gt_5_and_tag_ok", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "n", Value: bson.D{{Key: "$gt", Value: int32(5)}}}, {Key: "tag", Value: "ok"}}}}}}, []string{"d2"})
+		})
+	})
+}
+
+func TestMongoGatewayAggregateReviewFixesRound55(t *testing.T) {
+	_, client, cleanup := startOfficialDriverServerWithOptions(t, collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	assertAggIDs := func(t *testing.T, coll *mongo.Collection, filter bson.D, wantIDs []string) {
+		t.Helper()
+		aggCur, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$match", Value: filter}},
+			{{Key: "$sort", Value: bson.D{{Key: "_id", Value: int32(1)}}}},
+			{{Key: "$limit", Value: int32(20)}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate: %v", err)
+		}
+		var aggRows []bson.M
+		if err := aggCur.All(ctx, &aggRows); err != nil {
+			t.Fatalf("Aggregate.All: %v", err)
+		}
+		gotAgg := make([]string, len(aggRows))
+		for i, r := range aggRows {
+			gotAgg[i] = r["_id"].(string)
+		}
+		if len(gotAgg) != len(wantIDs) {
+			t.Fatalf("Aggregate got %v, want %v", gotAgg, wantIDs)
+		}
+		for i := range wantIDs {
+			if gotAgg[i] != wantIDs[i] {
+				t.Fatalf("Aggregate got %v, want %v", gotAgg, wantIDs)
+			}
+		}
+	}
+
+	assertFindAggParity := func(t *testing.T, coll *mongo.Collection, filter bson.D, wantIDs []string) {
+		t.Helper()
+		findCur, err := coll.Find(ctx, filter, options.Find().SetSort(bson.D{{Key: "_id", Value: int32(1)}}))
+		if err != nil {
+			t.Fatalf("Find: %v", err)
+		}
+		var findRows []bson.M
+		if err := findCur.All(ctx, &findRows); err != nil {
+			t.Fatalf("Find.All: %v", err)
+		}
+		gotFind := make([]string, len(findRows))
+		for i, r := range findRows {
+			gotFind[i] = r["_id"].(string)
+		}
+		if len(gotFind) != len(wantIDs) {
+			t.Fatalf("Find got %v, want %v", gotFind, wantIDs)
+		}
+		for i := range wantIDs {
+			if gotFind[i] != wantIDs[i] {
+				t.Fatalf("Find got %v, want %v", gotFind, wantIDs)
+			}
+		}
+		assertAggIDs(t, coll, filter, wantIDs)
+	}
+
+	t.Run("DocElemMatchEmptyArrayTraversal", func(t *testing.T) {
+		coll := client.Database("r55agg_p2").Collection("empty_arr_trav")
+		mustDec := func(str string) bson.Decimal128 {
+			d, err := bson.ParseDecimal128(str)
+			if err != nil {
+				t.Fatalf("ParseDecimal128(%q): %v", str, err)
+			}
+			return d
+		}
+		docs := []any{
+			bson.D{{Key: "_id", Value: "d_empty"}, {Key: "a", Value: bson.A{bson.D{{Key: "b", Value: bson.A{}}}}}},
+			bson.D{{Key: "_id", Value: "d_empty_dec"}, {Key: "a", Value: bson.A{bson.D{{Key: "b", Value: bson.A{}}, {Key: "d", Value: mustDec("1")}}}}},
+			bson.D{{Key: "_id", Value: "d_missing"}, {Key: "a", Value: bson.A{bson.D{{Key: "c", Value: int32(1)}}}}},
+			bson.D{{Key: "_id", Value: "d_missing_dec"}, {Key: "a", Value: bson.A{bson.D{{Key: "c", Value: int32(1)}, {Key: "d", Value: mustDec("1")}}}}},
+			bson.D{{Key: "_id", Value: "d_missing_sub"}, {Key: "a", Value: bson.A{bson.D{{Key: "b", Value: bson.A{bson.D{{Key: "y", Value: int32(1)}}}}}}}},
+			bson.D{{Key: "_id", Value: "d_scalar"}, {Key: "a", Value: bson.A{bson.D{{Key: "b", Value: bson.A{int32(1)}}}}}},
+			bson.D{{Key: "_id", Value: "d_leaf_empty"}, {Key: "a", Value: bson.A{bson.D{{Key: "b", Value: bson.A{bson.D{{Key: "x", Value: bson.A{}}}}}}}}},
+			bson.D{{Key: "_id", Value: "d_null"}, {Key: "a", Value: bson.A{bson.D{{Key: "b", Value: bson.A{bson.D{{Key: "x", Value: nil}}}}}}}},
+			bson.D{{Key: "_id", Value: "d_val"}, {Key: "a", Value: bson.A{bson.D{{Key: "b", Value: bson.A{bson.D{{Key: "x", Value: int32(1)}}}}}}}},
+		}
+		if _, err := coll.InsertMany(ctx, docs); err != nil {
+			t.Fatalf("InsertMany: %v", err)
+		}
+		t.Run("eq_null_parity", func(t *testing.T) {
+			assertFindAggParity(t, coll,
+				bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "b.x", Value: nil}}}}}},
+				[]string{"d_missing", "d_missing_dec", "d_missing_sub", "d_null"},
+			)
+		})
+		t.Run("in_null_parity", func(t *testing.T) {
+			assertFindAggParity(t, coll,
+				bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "b.x", Value: bson.D{{Key: "$in", Value: bson.A{nil}}}}}}}}},
+				[]string{"d_missing", "d_missing_dec", "d_missing_sub", "d_null"},
+			)
+		})
+		t.Run("nin_null_parity", func(t *testing.T) {
+			assertFindAggParity(t, coll,
+				bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "b.x", Value: bson.D{{Key: "$nin", Value: bson.A{nil}}}}}}}}},
+				[]string{"d_empty", "d_empty_dec", "d_leaf_empty", "d_scalar", "d_val"},
+			)
+		})
+		t.Run("ne_null_agg", func(t *testing.T) {
+			assertAggIDs(t, coll,
+				bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "b.x", Value: bson.D{{Key: "$ne", Value: nil}}}}}}}},
+				[]string{"d_empty", "d_empty_dec", "d_leaf_empty", "d_scalar", "d_val"},
+			)
+		})
+		t.Run("exists_true_agg", func(t *testing.T) {
+			assertAggIDs(t, coll,
+				bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "b.x", Value: bson.D{{Key: "$exists", Value: true}}}}}}}},
+				[]string{"d_leaf_empty", "d_null", "d_val"},
+			)
+		})
+		t.Run("exists_false_agg", func(t *testing.T) {
+			assertAggIDs(t, coll,
+				bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "b.x", Value: bson.D{{Key: "$exists", Value: false}}}}}}}},
+				[]string{"d_empty", "d_empty_dec", "d_missing", "d_missing_dec", "d_missing_sub", "d_scalar"},
+			)
+		})
+		// Also verify Find parity on a collection without array-valued b (only missing b) for $ne:null and $exists.
+		collMissingOnly := client.Database("r55agg_p2").Collection("missing_only")
+		if _, err := collMissingOnly.InsertMany(ctx, []any{
+			bson.D{{Key: "_id", Value: "m1"}, {Key: "a", Value: bson.A{bson.D{{Key: "c", Value: int32(1)}}}}},
+			bson.D{{Key: "_id", Value: "m2"}, {Key: "a", Value: bson.A{bson.D{{Key: "b", Value: bson.D{{Key: "x", Value: int32(1)}}}}}}},
+		}); err != nil {
+			t.Fatalf("InsertMany: %v", err)
+		}
+		t.Run("missing_only_ne_null_parity", func(t *testing.T) {
+			assertFindAggParity(t, collMissingOnly,
+				bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "b.x", Value: bson.D{{Key: "$ne", Value: nil}}}}}}}},
+				[]string{"m2"},
+			)
+		})
+		t.Run("missing_only_exists_true_parity", func(t *testing.T) {
+			assertFindAggParity(t, collMissingOnly,
+				bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "b.x", Value: bson.D{{Key: "$exists", Value: true}}}}}}}},
+				[]string{"m2"},
+			)
+		})
+		t.Run("missing_only_exists_false_parity", func(t *testing.T) {
+			assertFindAggParity(t, collMissingOnly,
+				bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "b.x", Value: bson.D{{Key: "$exists", Value: false}}}}}}}},
+				[]string{"m1"},
+			)
+		})
+	})
+
+	t.Run("ElemMatchSizeDecimal128Parity", func(t *testing.T) {
+		coll := client.Database("r55agg_p2").Collection("em_size_dec128")
+		mustDec := func(str string) bson.Decimal128 {
+			d, err := bson.ParseDecimal128(str)
+			if err != nil {
+				t.Fatalf("ParseDecimal128(%q): %v", str, err)
+			}
+			return d
+		}
+		docs := []any{
+			bson.D{{Key: "_id", Value: "scalar_arr1"}, {Key: "a", Value: bson.A{bson.A{mustDec("10")}}}},
+			bson.D{{Key: "_id", Value: "scalar_nonarr"}, {Key: "a", Value: bson.A{mustDec("10")}}},
+			bson.D{{Key: "_id", Value: "doc_arr1"}, {Key: "a", Value: bson.A{bson.D{{Key: "b", Value: bson.A{mustDec("10")}}}}}},
+			bson.D{{Key: "_id", Value: "doc_nonarr"}, {Key: "a", Value: bson.A{bson.D{{Key: "b", Value: mustDec("10")}}}}},
+		}
+		if _, err := coll.InsertMany(ctx, docs); err != nil {
+			t.Fatalf("InsertMany: %v", err)
+		}
+		t.Run("scalar_size_1", func(t *testing.T) {
+			assertFindAggParity(t, coll,
+				bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "$size", Value: int32(1)}}}}}},
+				[]string{"scalar_arr1"},
+			)
+		})
+		t.Run("scalar_size_2", func(t *testing.T) {
+			assertFindAggParity(t, coll,
+				bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "$size", Value: int32(2)}}}}}},
+				nil,
+			)
+		})
+		t.Run("doc_size_1", func(t *testing.T) {
+			assertFindAggParity(t, coll,
+				bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "b", Value: bson.D{{Key: "$size", Value: int32(1)}}}}}}}},
+				[]string{"doc_arr1"},
+			)
+		})
+		t.Run("doc_size_2", func(t *testing.T) {
+			assertFindAggParity(t, coll,
+				bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "b", Value: bson.D{{Key: "$size", Value: int32(2)}}}}}}}},
+				nil,
+			)
+		})
+	})
+
+	t.Run("ScalarElemMatchExistsDecimal128Parity", func(t *testing.T) {
+		coll := client.Database("r55agg_p2").Collection("scalar_em_exists_dec128")
+		mustDec := func(str string) bson.Decimal128 {
+			d, err := bson.ParseDecimal128(str)
+			if err != nil {
+				t.Fatalf("ParseDecimal128(%q): %v", str, err)
+			}
+			return d
+		}
+		docs := []any{
+			bson.D{{Key: "_id", Value: "dec"}, {Key: "a", Value: bson.A{mustDec("10")}}},
+			bson.D{{Key: "_id", Value: "empty"}, {Key: "a", Value: bson.A{}}},
+			bson.D{{Key: "_id", Value: "null_elem"}, {Key: "a", Value: bson.A{nil}}},
+		}
+		if _, err := coll.InsertMany(ctx, docs); err != nil {
+			t.Fatalf("InsertMany: %v", err)
+		}
+		t.Run("exists_true", func(t *testing.T) {
+			assertFindAggParity(t, coll,
+				bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "$exists", Value: true}}}}}},
+				[]string{"dec", "null_elem"},
+			)
+		})
+		t.Run("exists_false", func(t *testing.T) {
+			assertFindAggParity(t, coll,
+				bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "$exists", Value: false}}}}}},
+				nil,
+			)
+		})
+		t.Run("eq_null", func(t *testing.T) {
+			assertFindAggParity(t, coll,
+				bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "$eq", Value: nil}}}}}},
+				[]string{"null_elem"},
+			)
+		})
+		t.Run("ne_null", func(t *testing.T) {
+			assertFindAggParity(t, coll,
+				bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "$ne", Value: nil}}}}}},
+				[]string{"dec"},
+			)
+		})
+	})
+}

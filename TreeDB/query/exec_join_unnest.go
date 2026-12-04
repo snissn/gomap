@@ -5,10 +5,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/big"
 	"strings"
 
 	"github.com/buger/jsonparser"
 	"github.com/snissn/gomap/TreeDB/collections"
+	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
 )
 
@@ -370,7 +372,16 @@ func (cp *CompiledPlan) applyLookup(
 	}
 
 	maxMem := cp.opts.effectiveMaxMemoryBytes()
-	foreignFmt := foreignCol.StorageLayoutSummary().DocumentFormat
+	foreignView, err := foreignCol.OpenCollectionReadView()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = foreignView.Close() }()
+	foreignMeta, err := foreignView.Meta()
+	if err != nil {
+		return nil, err
+	}
+	foreignFmt := foreignMeta.Options.DocumentFormat
 
 	// Collect unique non-null local join keys.
 	uniqueKeys := make([]Value, 0, min(len(rows), 256))
@@ -475,7 +486,7 @@ func (cp *CompiledPlan) applyLookup(
 	}
 
 	// Check which lookup strategy applies.
-	foreignIdxName, foreignIdxVT := findSingleOrPrefixIndex(foreignCol.Meta(), spec.ForeignField)
+	foreignIdxName, foreignIdxVT := findSingleOrPrefixIndex(foreignMeta, spec.ForeignField)
 	if foreignIdxName != "" {
 		for _, k := range uniqueKeys {
 			if !valueCompatibleForIndexEquality(foreignIdxVT, foreignFmt, k) {
@@ -521,7 +532,7 @@ func (cp *CompiledPlan) applyLookup(
 			keyBytes := k.Bytes
 			var found bool
 			var docFmt collections.DocumentFormat
-			scratch.DocBuf, docFmt, found, err = foreignCol.GetIntoWithFormat(keyBytes, scratch.DocBuf[:0])
+			scratch.DocBuf, docFmt, found, err = foreignView.GetIntoWithFormat(keyBytes, scratch.DocBuf[:0])
 			if err != nil {
 				return nil, err
 			}
@@ -600,7 +611,7 @@ func (cp *CompiledPlan) applyLookup(
 			for i := start; i < end; i++ {
 				batchVals[i-start] = ValueToAny(uniqueKeys[i])
 			}
-			res, err := foreignCol.QueryRowsWithIndexes(ctx, collections.IndexedRowQueryRequest{
+			res, err := foreignView.QueryRowsWithIndexes(ctx, collections.IndexedRowQueryRequest{
 				Predicates: []collections.IndexedScalarPredicate{
 					{
 						IndexName: foreignIdxName,
@@ -629,7 +640,7 @@ func (cp *CompiledPlan) applyLookup(
 						var fv Value
 						if r.Values[fi+1].Kind == collections.ProjectedScalarOther {
 							if !docLoaded {
-								scratch.DocBuf, rowFmt, docFound, err = foreignCol.GetIntoWithFormat(r.ID, scratch.DocBuf[:0])
+								scratch.DocBuf, rowFmt, docFound, err = foreignView.GetIntoWithFormat(r.ID, scratch.DocBuf[:0])
 								if err != nil {
 									return nil, err
 								}
@@ -659,7 +670,7 @@ func (cp *CompiledPlan) applyLookup(
 					}
 					var found bool
 					var docFmt collections.DocumentFormat
-					scratch.DocBuf, docFmt, found, err = foreignCol.GetIntoWithFormat(r.ID, scratch.DocBuf[:0])
+					scratch.DocBuf, docFmt, found, err = foreignView.GetIntoWithFormat(r.ID, scratch.DocBuf[:0])
 					if err != nil {
 						return nil, err
 					}
@@ -1065,6 +1076,19 @@ func extractStructuredFieldValue(
 		rv, err := bsoncore.Document(rawDoc).LookupErr(parts...)
 		if err != nil {
 			return MissingValue(), nil
+		}
+		if rv.Type == bsoncore.TypeDecimal128 {
+			h, l, ok := rv.Decimal128OK()
+			if !ok {
+				return Value{}, fmt.Errorf("%w: invalid BSON Decimal128", ErrUnsupportedPlan)
+			}
+			ds := bson.NewDecimal128(h, l).String()
+			if r, rok := new(big.Rat).SetString(ds); rok && r.IsInt() {
+				if num := r.Num(); num.IsInt64() {
+					return Int64Value(num.Int64()), nil
+				}
+			}
+			return Value{}, fmt.Errorf("%w: BSON Decimal128 %s is not an exact int64", ErrUnsupportedPlan, ds)
 		}
 		return bsonCoreValueToQueryValueOpts(rv, &scratch.RowArena, decodeExtJSON)
 	}
