@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/big"
 	"runtime"
 	"sort"
 	"strconv"
@@ -807,11 +808,8 @@ func slotNumericEqual(slotRaw []byte, v TemplateV1PatchValue) bool {
 			if isIntegerJSONNumberBytes(trimmed) {
 				return false
 			}
-			f, err := parseFloat64Bytes(trimmed)
-			if err != nil {
-				return false
-			}
-			return exactInt64EqualsFloat64(curI, f)
+			vI, ok := exactJSONNumberInt64(trimmed)
+			return ok && curI == vI
 		}
 	case templateV1KindUint64:
 		if len(slotRaw) != 9 {
@@ -833,11 +831,8 @@ func slotNumericEqual(slotRaw []byte, v TemplateV1PatchValue) bool {
 			if isIntegerJSONNumberBytes(trimmed) {
 				return false
 			}
-			f, err := parseFloat64Bytes(trimmed)
-			if err != nil {
-				return false
-			}
-			return exactUint64EqualsFloat64(curU, f)
+			vU, ok := exactJSONNumberUint64(trimmed)
+			return ok && curU == vU
 		}
 	case templateV1KindJSONNumber:
 		pos := 1
@@ -1122,6 +1117,9 @@ func appendMulSlotValue(dst []byte, existing []byte, factor TemplateV1PatchValue
 			binary.LittleEndian.PutUint64(buf[1:], uint64(next))
 			return append(dst, buf[:]...), true, nil
 		}
+		if factor.Float64 == 1 {
+			return dst, false, nil
+		}
 		nextF := float64(cur) * factor.Float64
 		if math.IsNaN(nextF) || math.IsInf(nextF, 0) {
 			return dst, false, errors.New("collections: template-v1 $mul float64 overflow")
@@ -1154,6 +1152,9 @@ func appendMulSlotValue(dst []byte, existing []byte, factor TemplateV1PatchValue
 			buf[0] = templateV1KindUint64
 			binary.LittleEndian.PutUint64(buf[1:], next)
 			return append(dst, buf[:]...), true, nil
+		}
+		if factor.Float64 == 1 {
+			return dst, false, nil
 		}
 		nextF := float64(cur) * factor.Float64
 		if math.IsNaN(nextF) || math.IsInf(nextF, 0) {
@@ -3678,4 +3679,34 @@ func (c *Collection) legacyUpdateTemplateV1PatchBatch(items []TemplateV1PatchBat
 	}
 	err = commitAmbiguousError("UpdateTemplateV1PatchBatch vector index maintenance", c.notifyVectorIndexesUpdateBatch(rawItems, groupResults))
 	return results, stats, c.invalidateVectorIndexCoverageOnAcceptedMutation(err)
+}
+
+func exactJSONNumberInt64(raw []byte) (int64, bool) {
+	if len(raw) == 0 || len(raw) > 256 {
+		return 0, false
+	}
+	var r big.Rat
+	if _, ok := r.SetString(string(raw)); !ok || !r.IsInt() {
+		return 0, false
+	}
+	num := r.Num()
+	if !num.IsInt64() {
+		return 0, false
+	}
+	return num.Int64(), true
+}
+
+func exactJSONNumberUint64(raw []byte) (uint64, bool) {
+	if len(raw) == 0 || len(raw) > 256 {
+		return 0, false
+	}
+	var r big.Rat
+	if _, ok := r.SetString(string(raw)); !ok || !r.IsInt() {
+		return 0, false
+	}
+	num := r.Num()
+	if !num.IsUint64() {
+		return 0, false
+	}
+	return num.Uint64(), true
 }

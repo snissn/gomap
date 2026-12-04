@@ -5408,3 +5408,30 @@ and filtered-ANN delta/tombstone helper hooks.
   verify full online vector, text, and extended secondary index DDL round-trips
   across JSON/BSON collections, `listIndexes`, `dropIndexes`, catalog version
   bumps, and prepared search cache invalidation.
+
+### Strict `RowSchema`, `EngineRow`, and native `TD1D` scalar/bytes kinds `13..15` (#6173)
+
+- `TreeDB/collections/row_schema_test.go`
+  (`TestTemplateV1KindTagValuesMatchSpec`, `TestRowSchemaValidationAndNormalization`,
+  `TestEngineRowTypedRoundTripAndPrecision`, `TestEngineRowPatchRowAndSecondaryIndexes`,
+  `TestEngineRowGenericPatchAndMutationValidationFailClosed`,
+  `TestEngineRowAndHybridPreparedInsertBatchOwnedEnforcesRowSchema`,
+  `TestEngineHybridNullableSidecarDirectTD1DNullAndMissingFlags`,
+  `TestRowSchemaDirectTD1DColumnExtractionParityAndBounds`,
+  `TestEngineRowReopenValueLogGCAndCrashRecovery`,
+  `TestEngineRowBufferedFastPathCommandWALCrashReplay`):
+  verifies exact `TD1D` value kind tags `4..15` (`int64=13`, `uint64=14`,
+  `bytes=15`), strict `RowSchema` enforcement across `InsertRowBatch`,
+  `GetRow`, `PatchRow`, `PrepareInsertBatchOwned`, `UpdateTemplateV1Patch`, and
+  `MutateDocument`, reopen/ValueLogGC durability, and Command-WAL crash replay
+  of buffered fast-path `TD1D` batches.
+- `TreeDB/collections/template_v1_patch_test.go`
+  (`TestTemplateV1PatchMinMaxUint64ExactComparison`,
+  `TestTemplateV1PatchInt64Uint64JSONNumberAndMulIdentity`):
+  verifies exact unsigned `$min`/`$max` comparisons above `math.MaxInt64`, exact
+  JSON-number equality against `int64`/`uint64` slots, and `$mul` by `1.0`
+  integer preservation.
+- `TreeDB/nativewire/metadata_test.go` (`TestCollectionMetaV7RowSchemaRoundTrip`)
+  and `TreeDB/query/row_schema_query_test.go`:
+  verify `nativewire` v7 `RowSchema` round-trips and `TreeDB/query` execution
+  over `EngineRow` native `TD1D` kinds.

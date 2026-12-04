@@ -92,7 +92,10 @@ type RowFieldPatch struct {
 
 // InsertBatchStats reports summary metrics for a typed InsertRowBatch call.
 type InsertBatchStats struct {
-	Rows           int
+	Rows int
+	// StoredBytes is the total encoded TD1D bytes written on warm template-reuse
+	// batches, or the total encoded TD1I/TD1H input-envelope bytes on initial
+	// cold template-learning batches.
 	StoredBytes    int64
 	TemplateReused bool
 }

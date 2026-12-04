@@ -5232,22 +5232,22 @@ columns) use slotted encoding: root `TD1D` documents carry a leading `0x00`
 sentinel byte immediately after `"TD1D"` followed by `uvarint(root_id)`,
 `uvarint(meta)`, a `(field_count-1)` little-endian `uint16`/`uint32` offset
 table, and concatenated field values; nested objects with 4 or more fields use
-value kind `8` (`templateV1KindSlottedObject`) with the same `meta` +
+value kind `12` (`templateV1KindSlottedObject`) with the same `meta` +
 offset-table layout.
 
-In addition to JSON-compatible value kinds `0..8`, `TD1D` supports three
+In addition to JSON-compatible value kinds `4..12`, `TD1D` supports three
 backward-compatible native binary scalar kinds:
 
-- `9` (`templateV1KindInt64`): 8-byte little-endian `int64` (exact 64-bit
+- `13` (`templateV1KindInt64`): 8-byte little-endian `int64` (exact 64-bit
   integer precision without `float64` truncation or ASCII parse/format).
-- `10` (`templateV1KindUint64`): 8-byte little-endian `uint64`.
-- `11` (`templateV1KindBytes`): `uvarint(len)` followed by raw binary bytes
+- `14` (`templateV1KindUint64`): 8-byte little-endian `uint64`.
+- `15` (`templateV1KindBytes`): `uvarint(len)` followed by raw binary bytes
   (stored verbatim with zero base64 expansion; JSON materialization encodes
   as a standard base64 JSON string only when JSON text is requested).
 
 See [collections-document-formats.md](collections-document-formats.md) for the
 complete wire and storage specification, including arbitrary non-NUL UTF-8 field
-names and backward compatibility with unslotted `TD1D` and `kind = 5` objects.
+names and backward compatibility with unslotted `TD1D` and `kind = 9` objects.
 
 ### Collection Engine Preset, Primary Layout, and Projected Column Sidecar Metadata
 

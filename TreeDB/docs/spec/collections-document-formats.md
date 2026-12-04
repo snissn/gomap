@@ -124,27 +124,27 @@ relative to the start of `field_values` (field `0` starts at offset `0`).
 
 Values are encoded with a one-byte kind followed by kind-specific payload:
 
-- `0`: null
-- `1`: false
-- `2`: true
-- `3`: float64 (8-byte big-endian IEEE 754)
-- `4`: string (`uvarint(len)` + UTF-8 bytes)
-- `5`: object (unslotted; used when nested `field_count < 4`)
-- `6`: array (`uvarint(count)` + elements)
-- `7`: json_number (`uvarint(len)` + canonical JSON number literal bytes)
-- `8`: slotted_object (used when nested `field_count >= 4`)
-- `9`: int64 (8-byte little-endian `int64`)
-- `10`: uint64 (8-byte little-endian `uint64`)
-- `11`: bytes (`uvarint(len)` + raw binary bytes; JSON materialization formats as standard base64 string)
+- `4`: null
+- `5`: false
+- `6`: true
+- `7`: float64 (8-byte big-endian IEEE 754)
+- `8`: string (`uvarint(len)` + UTF-8 bytes)
+- `9`: object (unslotted; used when nested `field_count < 4`)
+- `10`: array (`uvarint(count)` + elements)
+- `11`: json_number (`uvarint(len)` + canonical JSON number literal bytes)
+- `12`: slotted_object (used when nested `field_count >= 4`)
+- `13`: int64 (8-byte little-endian `int64`)
+- `14`: uint64 (8-byte little-endian `uint64`)
+- `15`: bytes (`uvarint(len)` + raw binary bytes; JSON materialization formats as standard base64 string)
 
-Unslotted object values (`kind = 5`) store a nested template reference
+Unslotted object values (`kind = 9`) store a nested template reference
 (numeric template ID in `TD1D`, 32-byte template hash in `TD1H`) followed by
 values in that nested template's field order.
 
-Slotted object values (`kind = 8`) store:
+Slotted object values (`kind = 12`) store:
 
 ```text
-byte    8
+byte    12
 ref     nested_template_ref        # uvarint ID in TD1D, 32-byte hash in TD1H
 uvarint meta                       # (body_len << 1) | wide_flag
 bytes   offsets[(field_count-1) * offset_width]

@@ -2,6 +2,7 @@ package collections
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1036,5 +1037,43 @@ func TestTemplateV1PatchMinMaxUint64ExactComparison(t *testing.T) {
 		if got := compareFieldUint64Float64(tc.u, tc.f); got != tc.want {
 			t.Errorf("compareFieldUint64Float64(%d, %g) = %d, want %d", tc.u, tc.f, got, tc.want)
 		}
+	}
+}
+
+func TestTemplateV1PatchInt64Uint64JSONNumberAndMulIdentity(t *testing.T) {
+	// 1. slotNumericEqual must treat 1 == 1.0 as no-op, and 1 != 1.0000000000000001 as distinct.
+	var iSlot [9]byte
+	iSlot[0] = templateV1KindInt64
+	binary.LittleEndian.PutUint64(iSlot[1:], uint64(int64(1)))
+	if !slotNumericEqual(iSlot[:], TemplateV1PatchValue{Kind: TemplateV1PatchValueJSONNumber, Str: "1.0"}) {
+		t.Fatalf("expected int64(1) == JSONNumber(1.0)")
+	}
+	if slotNumericEqual(iSlot[:], TemplateV1PatchValue{Kind: TemplateV1PatchValueJSONNumber, Str: "1.0000000000000001"}) {
+		t.Fatalf("expected int64(1) != JSONNumber(1.0000000000000001)")
+	}
+
+	var uSlot [9]byte
+	uSlot[0] = templateV1KindUint64
+	binary.LittleEndian.PutUint64(uSlot[1:], uint64(1))
+	if !slotNumericEqual(uSlot[:], TemplateV1PatchValue{Kind: TemplateV1PatchValueJSONNumber, Str: "1.0"}) {
+		t.Fatalf("expected uint64(1) == JSONNumber(1.0)")
+	}
+	if slotNumericEqual(uSlot[:], TemplateV1PatchValue{Kind: TemplateV1PatchValueJSONNumber, Str: "1.0000000000000001"}) {
+		t.Fatalf("expected uint64(1) != JSONNumber(1.0000000000000001)")
+	}
+
+	// 2. Multiplying native int64/uint64 > 2^53 by 1.0 must be an exact no-op without float64 rounding.
+	const bigInt int64 = 9007199254740993
+	binary.LittleEndian.PutUint64(iSlot[1:], uint64(bigInt))
+	out, modified, err := appendMulSlotValue(nil, iSlot[:], TemplateV1PatchValue{Kind: TemplateV1PatchValueFloat64, Float64: 1.0}, new([32]byte))
+	if err != nil || modified || len(out) != 0 {
+		t.Fatalf("int64(9007199254740993) * 1.0: out=%x modified=%v err=%v, want exact no-op", out, modified, err)
+	}
+
+	const bigUint uint64 = math.MaxUint64 - 1
+	binary.LittleEndian.PutUint64(uSlot[1:], bigUint)
+	out, modified, err = appendMulSlotValue(nil, uSlot[:], TemplateV1PatchValue{Kind: TemplateV1PatchValueFloat64, Float64: 1.0}, new([32]byte))
+	if err != nil || modified || len(out) != 0 {
+		t.Fatalf("uint64(MaxUint64-1) * 1.0: out=%x modified=%v err=%v, want exact no-op", out, modified, err)
 	}
 }

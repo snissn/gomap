@@ -1131,8 +1131,10 @@ mismatches fail closed.
 
 Typed row APIs on `*Collection` (`InsertRowBatch`, `GetRow`, `PatchRow`) operate
 directly on native slotted `TD1D` binary records (including 8-byte little-endian
-`int64`/`uint64` and raw `bytes` kinds `9..11`) without JSON parsing, map
-allocation, or base64 expansion:
+`int64`/`uint64` and raw `bytes` kinds `13..15`); native scalar, string, raw
+`bytes`, and `float32_vector` columns bypass JSON parsing, map allocation, and
+base64 expansion (while `RowColJSON` cells are decoded with `json.Decoder` and
+encoded into `TD1D`):
 
 - `InsertRowBatch(ids, rows)` validates all rows fail-closed before publishing
   through the standard collection index, sidecar, and Command-WAL path.

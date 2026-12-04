@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -1921,5 +1922,118 @@ func TestEngineHybridNullableSidecarDirectTD1DNullAndMissingFlags(t *testing.T) 
 	}
 	if got2[0].Int64 != 2 || !got2[1].IsNull {
 		t.Fatalf("r2 = %+v, want (2, NULL)", got2)
+	}
+}
+
+func TestTemplateV1KindTagValuesMatchSpec(t *testing.T) {
+	want := []struct {
+		name string
+		got  byte
+		want byte
+	}{
+		{"null", templateV1KindNull, 4},
+		{"false", templateV1KindFalse, 5},
+		{"true", templateV1KindTrue, 6},
+		{"float64", templateV1KindFloat64, 7},
+		{"string", templateV1KindString, 8},
+		{"object", templateV1KindObject, 9},
+		{"array", templateV1KindArray, 10},
+		{"json_number", templateV1KindJSONNumber, 11},
+		{"slotted_object", templateV1KindSlottedObject, 12},
+		{"int64", templateV1KindInt64, 13},
+		{"uint64", templateV1KindUint64, 14},
+		{"bytes", templateV1KindBytes, 15},
+	}
+	for _, tc := range want {
+		if tc.got != tc.want {
+			t.Fatalf("templateV1Kind %s = %d, want %d", tc.name, tc.got, tc.want)
+		}
+	}
+}
+
+func TestEngineRowAndHybridPreparedInsertBatchOwnedEnforcesRowSchema(t *testing.T) {
+	_, mgr := openRowSchemaTestDB(t)
+
+	schema := &RowSchema{
+		Columns: []RowColumnDef{
+			{Name: "v", Type: RowColInt64, Nullable: false},
+		},
+	}
+	rowOpts, err := NewRowCollectionOptionsWithSchema(DocumentFormatTemplateV1, schema)
+	if err != nil {
+		t.Fatalf("NewRowCollectionOptionsWithSchema: %v", err)
+	}
+	hybridOpts, err := NewHybridCollectionOptions(EnginePresetConfig{
+		DocumentFormat: DocumentFormatTemplateV1,
+		RowSchema:      schema,
+		Columns: []ColumnStoreColumn{
+			{Name: "v", Path: "v", ValueType: ColumnStoreValueInt64, Nullable: false, Owner: TypedStorageOwnerColumnPart},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewHybridCollectionOptions: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		opts CollectionOptions
+	}{
+		{name: "prep_row", opts: rowOpts},
+		{name: "prep_hybrid", opts: hybridOpts},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := mgr.CreateCollection(&CollectionMeta{Name: tc.name, Options: tc.opts}); err != nil {
+				t.Fatalf("CreateCollection: %v", err)
+			}
+			col, err := mgr.OpenCollection(tc.name)
+			if err != nil {
+				t.Fatalf("OpenCollection: %v", err)
+			}
+
+			// Invalid documents (wrong type + extra column) must fail closed on Prepare/Commit.
+			badDocs := [][]byte{[]byte(`{"v":"oops","extra":true}`)}
+			prepBad, err := col.PrepareInsertBatchOwned([][]byte{[]byte("bad-1")}, badDocs, preparedInsertTestRequestLimit)
+			if err != nil {
+				if errors.Is(err, ErrPreparedInsertResourceLimit) {
+					t.Fatalf("unexpected resource limit error on bad-1: %v", err)
+				}
+			} else {
+				_, commitErr := prepBad.Commit()
+				if commitErr == nil {
+					t.Fatalf("expected PrepareInsertBatchOwned.Commit to reject schema-violating document")
+				}
+			}
+
+			// Extra undeclared field on valid type must also fail closed.
+			extraDocs := [][]byte{[]byte(`{"v":7,"extra":true}`)}
+			prepExtra, err := col.PrepareInsertBatchOwned([][]byte{[]byte("bad-2")}, extraDocs, preparedInsertTestRequestLimit)
+			if err != nil {
+				if errors.Is(err, ErrPreparedInsertResourceLimit) {
+					t.Fatalf("unexpected resource limit error on bad-2: %v", err)
+				}
+			} else {
+				_, commitErr := prepExtra.Commit()
+				if commitErr == nil {
+					t.Fatalf("expected PrepareInsertBatchOwned.Commit to reject undeclared column")
+				}
+			}
+
+			// Valid document must succeed and decode cleanly via GetRow.
+			goodDocs := [][]byte{[]byte(`{"v":42}`)}
+			prepGood, err := col.PrepareInsertBatchOwned([][]byte{[]byte("ok-1")}, goodDocs, preparedInsertTestRequestLimit)
+			if err != nil {
+				t.Fatalf("PrepareInsertBatchOwned valid: %v", err)
+			}
+			if _, err := prepGood.Commit(); err != nil {
+				t.Fatalf("PrepareInsertBatchOwned.Commit valid: %v", err)
+			}
+			got, found, err := col.GetRow([]byte("ok-1"), nil)
+			if err != nil || !found {
+				t.Fatalf("GetRow ok-1: found=%v err=%v", found, err)
+			}
+			if len(got) != 1 || got[0].IsNull || got[0].Int64 != 42 {
+				t.Fatalf("GetRow ok-1 = %+v, want [42]", got)
+			}
+		})
 	}
 }
