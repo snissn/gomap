@@ -4499,3 +4499,53 @@ func TestMongoGatewayAggregateReviewFixesRound38(t *testing.T) {
 		t.Fatalf("expected NaN for sum and avg, got %+v", rows[0])
 	}
 }
+
+func TestMongoGatewayAggregateReviewFixesRound39(t *testing.T) {
+	_, client, cleanup := startOfficialDriverServerWithOptions(t, collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	t.Run("DirectBSONRegexRejectsUnsupportedOptions", func(t *testing.T) {
+		coll := client.Database("r39agg").Collection("re_docs")
+		if _, err := coll.InsertOne(ctx, bson.D{{Key: "_id", Value: "r1"}, {Key: "s", Value: "a\nb"}}); err != nil {
+			t.Fatalf("InsertOne: %v", err)
+		}
+		if _, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$match", Value: bson.D{{Key: "s", Value: bson.Regex{Pattern: "^b", Options: "m"}}}}},
+			{{Key: "$set", Value: bson.D{{Key: "z", Value: int32(1)}}}},
+		}); err == nil {
+			t.Fatalf("expected error for direct BSON regex option 'm', got nil")
+		}
+	})
+
+	t.Run("UnaryOperatorsUnwrapSingleElementArgList", func(t *testing.T) {
+		coll := client.Database("r39agg").Collection("unary_docs")
+		if _, err := coll.InsertOne(ctx, bson.D{
+			{Key: "_id", Value: "u1"},
+			{Key: "a", Value: bson.A{int32(1), int32(2), int32(3)}},
+			{Key: "s", Value: "AbC"},
+		}); err != nil {
+			t.Fatalf("InsertOne: %v", err)
+		}
+		cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$project", Value: bson.D{
+				{Key: "_id", Value: 0},
+				{Key: "n", Value: bson.D{{Key: "$size", Value: bson.A{"$a"}}}},
+				{Key: "lo", Value: bson.D{{Key: "$toLower", Value: bson.A{"$s"}}}},
+				{Key: "hi", Value: bson.D{{Key: "$toUpper", Value: bson.A{"$s"}}}},
+			}}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate: %v", err)
+		}
+		var rows []bson.M
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("All: %v", err)
+		}
+		if len(rows) != 1 || (rows[0]["n"] != int64(3) && rows[0]["n"] != int32(3)) || rows[0]["lo"] != "abc" || rows[0]["hi"] != "ABC" {
+			t.Fatalf("unexpected unary arg-list result: %+v", rows)
+		}
+	})
+}

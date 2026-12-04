@@ -1736,6 +1736,11 @@ func compileMongoFieldPredicate(field string, val bson.RawValue, postGroup bool)
 	}
 	if val.Type == bson.TypeRegex {
 		p, opts := val.Regex()
+		for _, ch := range opts {
+			if ch != 'i' {
+				return nil, fmt.Errorf("Mongo gateway $match does not support regex option %q on field %q", string(ch), field)
+			}
+		}
 		return query.Regex(fieldExpr, p, strings.Contains(opts, "i")), nil
 	}
 	qv, err := bsonPredicateValueToQueryValue(field, val, postGroup)
@@ -1909,17 +1914,23 @@ func compileMongoAggExprWithOverrides(val bson.RawValue, overrides map[string]*q
 			}
 			return query.Call("COALESCE", args...), nil
 		case "$toLower":
-			inner, err := compileMongoAggExprWithOverrides(arg, overrides)
+			args, err := compileExprArgsListWithOverrides(arg, op, overrides)
 			if err != nil {
 				return nil, err
 			}
-			return query.Call("LOWER", inner), nil
+			if len(args) != 1 {
+				return nil, errors.New("Mongo gateway aggregate $toLower requires exactly 1 argument")
+			}
+			return query.Call("LOWER", args[0]), nil
 		case "$toUpper":
-			inner, err := compileMongoAggExprWithOverrides(arg, overrides)
+			args, err := compileExprArgsListWithOverrides(arg, op, overrides)
 			if err != nil {
 				return nil, err
 			}
-			return query.Call("UPPER", inner), nil
+			if len(args) != 1 {
+				return nil, errors.New("Mongo gateway aggregate $toUpper requires exactly 1 argument")
+			}
+			return query.Call("UPPER", args[0]), nil
 		case "$concat":
 			args, err := compileExprArgsListWithOverrides(arg, op, overrides)
 			if err != nil {
@@ -1927,11 +1938,14 @@ func compileMongoAggExprWithOverrides(val bson.RawValue, overrides map[string]*q
 			}
 			return query.Call("MONGO_CONCAT", args...), nil
 		case "$size":
-			inner, err := compileMongoAggExprWithOverrides(arg, overrides)
+			args, err := compileExprArgsListWithOverrides(arg, op, overrides)
 			if err != nil {
 				return nil, err
 			}
-			return query.Call("MONGO_SIZE", inner), nil
+			if len(args) != 1 {
+				return nil, errors.New("Mongo gateway aggregate $size requires exactly 1 argument")
+			}
+			return query.Call("MONGO_SIZE", args[0]), nil
 		default:
 			return nil, fmt.Errorf("Mongo gateway aggregate does not support expression operator %q", op)
 		}
