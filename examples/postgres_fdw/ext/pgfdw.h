@@ -46,6 +46,7 @@ typedef enum TreeEngineKind {
 #define COLL_SUB_QUERY_NEXT 5
 #define COLL_SUB_QUERY_CLOSE 6
 #define COLL_SUB_TXN_END 7
+#define COLL_SUB_REBUILD_VECTOR 8
 
 #define COL_TYPE_INT8 1
 #define COL_TYPE_INT4 2
@@ -101,6 +102,9 @@ typedef enum TreeEngineKind {
 
 /* Magic tag placed as linitial(fdw_private) for collection upper plans */
 #define COLL_UPPER_PLAN_TAG 0x434F4C4C
+
+/* Configurable GUC: socket wait timeout in ms (extension.c / client.c) */
+extern int treedb_ipc_rpc_timeout_ms;
 
 /* Client transport & protocol (client.c) */
 char *ipc_open(const char *store, bool write, bool oneshot, bool defer_begin);
