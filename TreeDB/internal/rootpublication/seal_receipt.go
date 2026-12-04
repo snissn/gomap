@@ -26,7 +26,22 @@ func (receipt PhysicalSealReceipt) Wait(ctx context.Context) error {
 	if !receipt.Valid() {
 		return ErrAcceptedReceipt
 	}
-	return receipt.coordinator.WaitThrough(ctx, receipt.sequence)
+	err := receipt.coordinator.WaitThrough(ctx, receipt.sequence)
+	if err != nil && receipt.drainedAfterStop(err) {
+		return nil
+	}
+	return err
+}
+func (receipt PhysicalSealReceipt) drainedAfterStop(waitErr error) bool {
+	if !receipt.Valid() || (waitErr != ErrClosed && waitErr != ErrPublicationStopped) {
+		return false
+	}
+	c := receipt.coordinator
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return (c.stopping || c.stopped) && c.poison == nil && c.stopErr == nil && c.recoveryHandoffErr == nil &&
+		c.activeDispatch == 0 && len(c.pending) == 0 &&
+		c.durable.commitSeq >= c.visible.commitSeq && c.durable.commitSeq >= receipt.sequence
 }
 func (receipt PhysicalSealReceipt) Sealed() bool {
 	if !receipt.Valid() {
