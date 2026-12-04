@@ -650,3 +650,87 @@ func TestMongoFindOrIndexUnion_EarlyStopSmallLimitOnBroadBranch(t *testing.T) {
 		})
 	}
 }
+
+func TestMongoFindOrIndexUnion_MultikeyDisjointAndSplitRangeBounds(t *testing.T) {
+	db, err := backenddb.Open(backenddb.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	server := NewServer()
+	server.DefaultCollectionOptions = collections.CollectionOptions{
+		DocumentFormat:          collections.DocumentFormatBSON,
+		AllowArrayValuesInIndex: true,
+	}
+	server.Collections = collections.NewCollectionManager(db)
+
+	assertOK(t, serveCommand(t, server, 1, bson.D{
+		{Key: "insert", Value: "items"},
+		{Key: "documents", Value: bson.A{
+			bson.D{{Key: "_id", Value: "array"}, {Key: "score", Value: bson.A{int32(2), int32(9)}}},
+			bson.D{{Key: "_id", Value: "scalar_mid"}, {Key: "score", Value: int32(4)}},
+			bson.D{{Key: "_id", Value: "scalar_high"}, {Key: "score", Value: int32(99)}},
+		}},
+		{Key: "$db", Value: "app"},
+	}))
+	assertOK(t, serveCommand(t, server, 2, bson.D{
+		{Key: "createIndexes", Value: "items"},
+		{Key: "indexes", Value: bson.A{
+			bson.D{{Key: "key", Value: bson.D{{Key: "score", Value: int32(1)}}}, {Key: "name", Value: "score_1"}},
+		}},
+		{Key: "$db", Value: "app"},
+	}))
+
+	for _, tc := range []struct {
+		name    string
+		filter  bson.D
+		wantIDs []string
+	}{
+		{
+			name: "primary_plus_disjoint_multikey_range",
+			filter: bson.D{{Key: "$or", Value: bson.A{
+				bson.D{{Key: "_id", Value: "array"}, {Key: "score", Value: bson.D{{Key: "$gt", Value: int32(5)}, {Key: "$lt", Value: int32(3)}}}},
+				bson.D{{Key: "_id", Value: "absent"}},
+			}}},
+			wantIDs: []string{"array"},
+		},
+		{
+			name: "multikey_disjoint_range_plus_eq",
+			filter: bson.D{{Key: "$or", Value: bson.A{
+				bson.D{{Key: "score", Value: bson.D{{Key: "$gt", Value: int32(5)}, {Key: "$lt", Value: int32(3)}}}},
+				bson.D{{Key: "score", Value: int32(99)}},
+			}}},
+			wantIDs: []string{"array", "scalar_high"},
+		},
+		{
+			name: "multikey_split_range_plus_eq",
+			filter: bson.D{{Key: "$or", Value: bson.A{
+				bson.D{{Key: "score", Value: bson.D{{Key: "$gt", Value: int32(3)}, {Key: "$lt", Value: int32(5)}}}},
+				bson.D{{Key: "score", Value: int32(99)}},
+			}}},
+			wantIDs: []string{"array", "scalar_high", "scalar_mid"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			findCmd := bson.D{
+				{Key: "find", Value: "items"},
+				{Key: "filter", Value: tc.filter},
+				{Key: "$db", Value: "app"},
+			}
+			resp := serveCommand(t, server, 10, findCmd)
+			assertOK(t, resp)
+			gotIDs := extractBatchIDs(t, cursorFirstBatch(t, resp))
+			sort.Strings(gotIDs)
+			assertStringSlicesEqual(t, gotIDs, tc.wantIDs)
+
+			stage, _, _, _, returned := explainStageAndStats(t, server, findCmd)
+			if stage != "or_index_union" {
+				t.Fatalf("stage=%q want or_index_union", stage)
+			}
+			if returned != int64(len(tc.wantIDs)) {
+				t.Fatalf("nReturned=%d want %d", returned, len(tc.wantIDs))
+			}
+		})
+	}
+}

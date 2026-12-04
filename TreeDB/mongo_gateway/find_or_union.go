@@ -105,20 +105,52 @@ func planOrUnionBranch(meta collections.CollectionMeta, predicates []findPredica
 				hasEq = true
 			}
 		}
-		opts, ok, empty, err := indexRangeOptionsForPredicates(predicates, idx)
-		if err != nil {
-			return orUnionBranchPlan{}, false, err
-		}
-		if ok && empty {
-			return orUnionBranchPlan{kind: orUnionBranchEmpty}, true, nil
-		}
-		if ok && !hasRange {
-			bestRange = orUnionBranchPlan{
-				kind:      orUnionBranchIndexRange,
-				idx:       idx,
-				rangeOpts: opts,
+		arrayCapable := idx.MultiKey || meta.Options.AllowArrayValuesInIndex
+		if arrayCapable {
+			// Array-capable (multikey) indexes evaluate each predicate
+			// independently across array elements: a document like
+			// {score: [2, 9]} satisfies {$gt: 5, $lt: 3} and {$gt: 3, $lt: 5}
+			// even though no single element lies in the intersected interval.
+			// Never intersect multiple range predicates on an array-capable
+			// index; probe a single safe individual predicate instead and let
+			// full residual filtering check the remaining bounds.
+			for i := range predicates {
+				pred := predicates[i]
+				if pred.field != idx.Field || pred.negate || (!isRangePredicate(pred.op) && !predicateHasRegexPrefixRange(pred)) {
+					continue
+				}
+				opts, ok, empty, err := indexRangeOptionsForPredicates(predicates[i:i+1], idx)
+				if err != nil {
+					return orUnionBranchPlan{}, false, err
+				}
+				if ok && empty {
+					return orUnionBranchPlan{kind: orUnionBranchEmpty}, true, nil
+				}
+				if ok && !hasRange {
+					bestRange = orUnionBranchPlan{
+						kind:      orUnionBranchIndexRange,
+						idx:       idx,
+						rangeOpts: opts,
+					}
+					hasRange = true
+				}
 			}
-			hasRange = true
+		} else {
+			opts, ok, empty, err := indexRangeOptionsForPredicates(predicates, idx)
+			if err != nil {
+				return orUnionBranchPlan{}, false, err
+			}
+			if ok && empty {
+				return orUnionBranchPlan{kind: orUnionBranchEmpty}, true, nil
+			}
+			if ok && !hasRange {
+				bestRange = orUnionBranchPlan{
+					kind:      orUnionBranchIndexRange,
+					idx:       idx,
+					rangeOpts: opts,
+				}
+				hasRange = true
+			}
 		}
 	}
 
