@@ -181,15 +181,33 @@ Foreground records use `archive_bytes` for the native snapshot size.
 For standalone CPU/allocation profiling of `BenchmarkMongoGatewayTier1HotPaths`
 in `TreeDB/mongo_gateway` (covering `OP_COMPRESSED`, covering `count`/`distinct`,
 extended update operators, `findAndModify` remove+sort, and retryable-write
-replay), run:
+replay), plus the TreeDB native-wire microbenchmarks
+`BenchmarkNativeRetryWriteCacheReplayZeroAllocs` and
+`BenchmarkTreeDBNativeTier1HotPaths` in `TreeDB/nativewire`, run:
 
 ```sh
 OUT_DIR=/tmp/mongo_tier1_profile scripts/mongo_gateway_tier1_profile.sh
 ```
 
+To reproduce driver/client runs across native client modes and document formats
+(and optionally compare against MongoDB), pass `--client-mode`
+(`mongo|native-wire-tcp|native-wire-inproc|direct`), `--document-format`
+(`template-v1|bson|json`), `--tier1-phases` (`baseline|all|<csv>`),
+`--tier1-ops`, and `--compare-mongo`:
+
+```sh
+OUT_DIR=/tmp/native_tier1_profile scripts/mongo_gateway_tier1_profile.sh \
+  --client-mode native-wire-tcp \
+  --document-format template-v1 \
+  --tier1-phases all \
+  --tier1-ops 500
+```
+
 It emits `tier1_micro_bench.txt`, `tier1_micro_cpu.pprof`,
-`tier1_micro_mem.pprof`, `tier1_micro_cpu_top.txt`, and
-`tier1_micro_mem_top.txt`. These Go test profiles are standalone package
+`tier1_micro_mem.pprof`, `tier1_micro_cpu_top.txt`,
+`tier1_micro_alloc_space_top.txt`, `tier1_micro_alloc_objects_top.txt`,
+`tier1_native_micro_bench.txt`, `treedb_bench.json`, `treedb_profile/`, and
+optional `mongo_bench.json`. These Go test profiles are standalone package
 artifacts inspected directly with `go tool pprof`; they are not
 `unified-bench -profile-dir` outputs or `benchprof` inputs.
 

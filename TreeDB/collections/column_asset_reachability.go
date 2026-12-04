@@ -305,6 +305,21 @@ func (set *columnAssetReachabilityRangeSet) appendRange(r columnAssetReachabilit
 	}
 }
 
+func (set columnAssetReachabilityRangeSet) allReclaimable() bool {
+	if set.count == 0 {
+		return false
+	}
+	if set.ranges == nil {
+		return set.first.status == ColumnAssetReachabilityReclaimable
+	}
+	for _, r := range set.ranges {
+		if r.status != ColumnAssetReachabilityReclaimable {
+			return false
+		}
+	}
+	return true
+}
+
 type columnAssetReachabilityInterval struct {
 	start int64
 	end   int64
@@ -1142,6 +1157,13 @@ func buildColumnAssetReachabilityPlan(ctx context.Context, input columnAssetReac
 			}
 		}
 		ranges := rangesByFile[fileID]
+		// An absent segment referenced exclusively by reclaimable CandidateRefs
+		// (with no protected, pinned, quarantine, owned, or uncertain references)
+		// has already been reclaimed/unlinked (for example by an earlier GC or
+		// CompactStorage pass) and is not a missing live asset.
+		if _, owned := input.ownedSegments[fileID]; !owned && ranges.allReclaimable() {
+			continue
+		}
 		plan.Segments.Total++
 		plan.Segments.Missing++
 		plan.Complete = false

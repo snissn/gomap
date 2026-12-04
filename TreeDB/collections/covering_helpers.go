@@ -1,0 +1,903 @@
+package collections
+
+import (
+	"context"
+	"encoding/hex"
+	"fmt"
+	"math"
+	"strconv"
+	"strings"
+
+	"github.com/buger/jsonparser"
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
+)
+
+// CountOptions configures Collection.CountDocuments.
+type CountOptions struct {
+	Limit            int64
+	MaxScanDocuments int
+}
+
+// CountResult reports the document count and execution path diagnostics.
+type CountResult struct {
+	Count               int64
+	Covering            bool
+	PrimaryDocsRead     int64
+	IndexEntriesScanned int64
+}
+
+// DistinctOptions configures Collection.Distinct.
+type DistinctOptions struct {
+	Limit            int
+	MaxScanDocuments int
+}
+
+// DistinctResult reports the distinct scalar values and execution diagnostics.
+type DistinctResult struct {
+	Values              []FieldValue
+	Covering            bool
+	PrimaryDocsRead     int64
+	IndexEntriesScanned int64
+}
+
+// EstimatedDocumentCount returns the total number of documents in the
+// collection using a key-only primary B+Tree scan without reading document
+// payloads or the value log.
+func (c *Collection) EstimatedDocumentCount() (int64, error) {
+	if c == nil {
+		return 0, errCollectionNil
+	}
+	var count int64
+	_, err := c.ScanDocumentIDsFunc(math.MaxInt, func(_ []byte) (bool, error) {
+		count++
+		return true, nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return count, nil
+}
+
+// CountDocuments counts documents matching filter across template-v1, BSON, and
+// JSON collections. When a secondary index covers the filter, it executes via
+// RunCoveringIndexQuery with PrimaryDocsRead == 0.
+func (c *Collection) CountDocuments(ctx context.Context, filter DocumentFilter, opts CountOptions) (CountResult, error) {
+	if c == nil {
+		return CountResult{}, errCollectionNil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return CountResult{}, err
+	}
+	maxScan := opts.MaxScanDocuments
+	if maxScan <= 0 {
+		maxScan = filter.MaxScanDocuments
+	}
+
+	// Empty filter: key-only primary ID scan (0 value-log reads).
+	if len(filter.Predicates) == 0 {
+		var count int64
+		limit := math.MaxInt
+		if maxScan > 0 {
+			limit = maxScan + 1
+		}
+		_, err := c.ScanDocumentIDsFunc(limit, func(_ []byte) (bool, error) {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+			if maxScan > 0 && count >= int64(maxScan) {
+				return false, fmt.Errorf("collections: count exceeded max scan limit %d", maxScan)
+			}
+			count++
+			if opts.Limit > 0 && count >= opts.Limit {
+				return false, nil
+			}
+			return true, nil
+		})
+		if err != nil {
+			return CountResult{}, err
+		}
+		return CountResult{Count: count, Covering: true}, nil
+	}
+
+	// Covering index fast path.
+	meta := c.currentMeta()
+	if req, empty, ok := planCoveringCountQuery(meta, filter, opts.Limit, maxScan); ok {
+		if empty {
+			return CountResult{Count: 0, Covering: true}, nil
+		}
+		covRes, err := c.RunCoveringIndexQuery(ctx, req)
+		if err != nil {
+			return CountResult{}, err
+		}
+		return CountResult{
+			Count:               covRes.Count,
+			Covering:            true,
+			PrimaryDocsRead:     covRes.Diagnostics.PrimaryDocsRead,
+			IndexEntriesScanned: covRes.Diagnostics.IndexEntriesScanned,
+		}, nil
+	}
+
+	// Fallback: index-narrowed or primary scan with predicate evaluation.
+	format := normalizedDocumentFormat(meta.Options.DocumentFormat)
+	var mat *StoredDocumentJSONMaterializer
+	if format == DocumentFormatTemplateV1 {
+		var err error
+		mat, err = c.NewStoredDocumentJSONMaterializer()
+		if err != nil {
+			return CountResult{}, err
+		}
+		defer func() { _ = mat.Close() }()
+	}
+	var jsonScratch []byte
+	var res CountResult
+
+	if idx, rangeOpts, empty, ok := c.planIndexRangeForFilter(meta, filter, maxScan); ok {
+		if empty {
+			return CountResult{}, nil
+		}
+		ids, truncated, err := c.FindByIndexRange(idx.Name, rangeOpts)
+		if err != nil {
+			return CountResult{}, err
+		}
+		res.IndexEntriesScanned = int64(len(ids))
+		var docScratch []byte
+		for _, id := range ids {
+			if err := ctx.Err(); err != nil {
+				return CountResult{}, err
+			}
+			doc, found, err := c.GetInto(id, docScratch[:0])
+			if err != nil {
+				return CountResult{}, err
+			}
+			if !found {
+				continue
+			}
+			docScratch = doc
+			res.PrimaryDocsRead++
+			ok, err := matchStoredDocumentFilter(format, doc, filter, mat, &jsonScratch)
+			if err != nil {
+				return CountResult{}, err
+			}
+			if ok {
+				res.Count++
+				if opts.Limit > 0 && res.Count >= opts.Limit {
+					return res, nil
+				}
+			}
+		}
+		if truncated && maxScan > 0 {
+			return CountResult{}, fmt.Errorf("collections: count exceeded max scan limit %d", maxScan)
+		}
+		return res, nil
+	}
+
+	limit := math.MaxInt
+	if maxScan > 0 {
+		limit = maxScan + 1
+	}
+	_, err := c.ScanDocumentsFunc(limit, func(rec DocumentRecord) (bool, error) {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		res.PrimaryDocsRead++
+		if maxScan > 0 && res.PrimaryDocsRead > int64(maxScan) {
+			return false, fmt.Errorf("collections: count exceeded max scan limit %d", maxScan)
+		}
+		ok, err := matchStoredDocumentFilter(format, rec.Document, filter, mat, &jsonScratch)
+		if err != nil {
+			return false, err
+		}
+		if ok {
+			res.Count++
+			if opts.Limit > 0 && res.Count >= opts.Limit {
+				return false, nil
+			}
+		}
+		return true, nil
+	})
+	if err != nil {
+		return CountResult{}, err
+	}
+	return res, nil
+}
+
+// ScanDocumentsByFilter scans primary collection documents matching filter up
+// to maxScan inspected documents (bounded by filter.MaxScanDocuments when
+// smaller) and stops early once maxResults matching documents are collected
+// (when maxResults > 0). The returned truncated flag reports whether the scan
+// hit the maxScan bound before exhausting the collection or reaching maxResults.
+func (c *Collection) ScanDocumentsByFilter(ctx context.Context, filter DocumentFilter, maxResults int, maxScan int) ([]DocumentRecord, bool, error) {
+	if c == nil {
+		return nil, false, errCollectionNil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	if maxResults < 0 {
+		return nil, false, fmt.Errorf("collections: max results must not be negative")
+	}
+	for i := range filter.Predicates {
+		if err := validateMutationPath(filter.Predicates[i].Field); err != nil {
+			return nil, false, fmt.Errorf("collections: invalid filter field %q: %w", filter.Predicates[i].Field, err)
+		}
+	}
+	scanCap := maxScan
+	if filter.MaxScanDocuments > 0 && (scanCap <= 0 || filter.MaxScanDocuments < scanCap) {
+		scanCap = filter.MaxScanDocuments
+	}
+	if scanCap <= 0 {
+		scanCap = math.MaxInt
+	}
+
+	meta := c.currentMeta()
+	format := normalizedDocumentFormat(meta.Options.DocumentFormat)
+	var mat *StoredDocumentJSONMaterializer
+	if format == DocumentFormatTemplateV1 {
+		var err error
+		mat, err = c.NewStoredDocumentJSONMaterializer()
+		if err != nil {
+			return nil, false, err
+		}
+		defer func() { _ = mat.Close() }()
+	}
+	var jsonScratch []byte
+	initialCap := 16
+	if maxResults > 0 && maxResults < initialCap {
+		initialCap = maxResults
+	}
+	out := make([]DocumentRecord, 0, initialCap)
+	reachedLimit := false
+	scanTruncated, err := c.ScanDocumentsFunc(scanCap, func(rec DocumentRecord) (bool, error) {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		ok, err := matchStoredDocumentFilter(format, rec.Document, filter, mat, &jsonScratch)
+		if err != nil {
+			return false, err
+		}
+		if !ok {
+			return true, nil
+		}
+		out = append(out, rec)
+		if maxResults > 0 && len(out) >= maxResults {
+			reachedLimit = true
+			return false, nil
+		}
+		return true, nil
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	if reachedLimit {
+		scanTruncated = false
+	}
+	return out, scanTruncated, nil
+}
+
+// Distinct returns distinct scalar values for field across documents matching
+// filter. When a secondary index covers (filter, field), it executes via
+// RunCoveringIndexQuery with PrimaryDocsRead == 0.
+func (c *Collection) Distinct(ctx context.Context, field string, filter DocumentFilter, opts DistinctOptions) (DistinctResult, error) {
+	if c == nil {
+		return DistinctResult{}, errCollectionNil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return DistinctResult{}, err
+	}
+	if err := validateMutationPath(field); err != nil {
+		return DistinctResult{}, fmt.Errorf("collections: invalid distinct field %q: %w", field, err)
+	}
+	maxScan := opts.MaxScanDocuments
+	if maxScan <= 0 {
+		maxScan = filter.MaxScanDocuments
+	}
+
+	meta := c.currentMeta()
+	format := normalizedDocumentFormat(meta.Options.DocumentFormat)
+	if req, empty, ok := planCoveringDistinctQuery(meta, field, filter, opts.Limit, maxScan); ok {
+		if empty {
+			return DistinctResult{Covering: true}, nil
+		}
+		req.DistinctExcludeMissing = true
+		covRes, err := c.RunCoveringIndexQuery(ctx, req)
+		if err != nil {
+			return DistinctResult{}, err
+		}
+		vals := make([]FieldValue, 0, len(covRes.DistinctValues))
+		coveringOK := true
+		for _, cv := range covRes.DistinctValues {
+			if cv.Kind == ProjectedScalarMissing {
+				continue
+			}
+			fv, ok := coveringIndexValueToFieldValueForFormat(format, cv)
+			if !ok {
+				coveringOK = false
+				break
+			}
+			vals = append(vals, fv)
+			if opts.Limit > 0 && len(vals) >= opts.Limit {
+				break
+			}
+		}
+		if coveringOK {
+			return DistinctResult{
+				Values:              vals,
+				Covering:            true,
+				PrimaryDocsRead:     covRes.Diagnostics.PrimaryDocsRead,
+				IndexEntriesScanned: covRes.Diagnostics.IndexEntriesScanned,
+			}, nil
+		}
+	}
+
+	var mat *StoredDocumentJSONMaterializer
+	if format == DocumentFormatTemplateV1 {
+		var err error
+		mat, err = c.NewStoredDocumentJSONMaterializer()
+		if err != nil {
+			return DistinctResult{}, err
+		}
+		defer func() { _ = mat.Close() }()
+	}
+	var jsonScratch []byte
+	var res DistinctResult
+	addDistinct := func(v FieldValue) bool {
+		for _, existing := range res.Values {
+			if fieldValuesEqual(existing, v) {
+				return false
+			}
+		}
+		res.Values = append(res.Values, v)
+		return opts.Limit > 0 && len(res.Values) >= opts.Limit
+	}
+
+	if idx, rangeOpts, empty, ok := c.planIndexRangeForFilter(meta, filter, maxScan); ok {
+		if empty {
+			return DistinctResult{}, nil
+		}
+		ids, truncated, err := c.FindByIndexRange(idx.Name, rangeOpts)
+		if err != nil {
+			return DistinctResult{}, err
+		}
+		res.IndexEntriesScanned = int64(len(ids))
+		var docScratch []byte
+		for _, id := range ids {
+			if err := ctx.Err(); err != nil {
+				return DistinctResult{}, err
+			}
+			doc, found, err := c.GetInto(id, docScratch[:0])
+			if err != nil {
+				return DistinctResult{}, err
+			}
+			if !found {
+				continue
+			}
+			docScratch = doc
+			res.PrimaryDocsRead++
+			ok, err := matchStoredDocumentFilter(format, doc, filter, mat, &jsonScratch)
+			if err != nil {
+				return DistinctResult{}, err
+			}
+			if !ok {
+				continue
+			}
+			for _, v := range extractStoredDistinctValues(format, doc, field, mat, &jsonScratch) {
+				if addDistinct(v) {
+					return res, nil
+				}
+			}
+		}
+		if truncated && maxScan > 0 {
+			return DistinctResult{}, fmt.Errorf("collections: distinct exceeded max scan limit %d", maxScan)
+		}
+		return res, nil
+	}
+
+	limit := math.MaxInt
+	if maxScan > 0 {
+		limit = maxScan + 1
+	}
+	_, err := c.ScanDocumentsFunc(limit, func(rec DocumentRecord) (bool, error) {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		res.PrimaryDocsRead++
+		if maxScan > 0 && res.PrimaryDocsRead > int64(maxScan) {
+			return false, fmt.Errorf("collections: distinct exceeded max scan limit %d", maxScan)
+		}
+		ok, err := matchStoredDocumentFilter(format, rec.Document, filter, mat, &jsonScratch)
+		if err != nil {
+			return false, err
+		}
+		if !ok {
+			return true, nil
+		}
+		for _, v := range extractStoredDistinctValues(format, rec.Document, field, mat, &jsonScratch) {
+			if addDistinct(v) {
+				return false, nil
+			}
+		}
+		return true, nil
+	})
+	if err != nil {
+		return DistinctResult{}, err
+	}
+	return res, nil
+}
+
+// intersectSingleFieldIndexPredicates intersects all supported range/equality
+// predicates targeting idx.Field, preserving the tightest lower/upper bounds
+// and detecting contradictory (empty) intersections. When requireAllOnField is
+// true, any predicate targeting another field or an unsupported operator causes
+// ok=false.
+func intersectSingleFieldIndexPredicates(idx IndexDefinition, predicates []FieldPredicate, requireAllOnField bool) (lower IndexRangeBound, upper IndexRangeBound, empty bool, ok bool) {
+	lower = IndexRangeBound{Unbounded: true}
+	upper = IndexRangeBound{Unbounded: true}
+	var (
+		lowerFV           FieldValue
+		lowerInc          bool
+		hasLower          bool
+		upperFV           FieldValue
+		upperInc          bool
+		hasUpper          bool
+		matchedAny        bool
+		bracketRank       int
+		crossBracketEmpty bool
+		indexUsable       = true
+	)
+	tightenLower := func(v FieldValue, inc bool) {
+		if !hasLower {
+			lowerFV, lowerInc, hasLower = v, inc, true
+			return
+		}
+		cmp := compareFieldValues(v, lowerFV)
+		if cmp > 0 {
+			lowerFV, lowerInc = v, inc
+		} else if cmp == 0 {
+			lowerInc = lowerInc && inc
+		}
+	}
+	tightenUpper := func(v FieldValue, inc bool) {
+		if !hasUpper {
+			upperFV, upperInc, hasUpper = v, inc, true
+			return
+		}
+		cmp := compareFieldValues(v, upperFV)
+		if cmp < 0 {
+			upperFV, upperInc = v, inc
+		} else if cmp == 0 {
+			upperInc = upperInc && inc
+		}
+	}
+	idxField := singleFieldIndexTarget(idx)
+	for _, p := range predicates {
+		if p.Field != idxField {
+			if requireAllOnField {
+				return IndexRangeBound{}, IndexRangeBound{}, false, false
+			}
+			continue
+		}
+		if p.Op != FilterOpEq && p.Op != FilterOpGt && p.Op != FilterOpGte && p.Op != FilterOpLt && p.Op != FilterOpLte {
+			if requireAllOnField {
+				return IndexRangeBound{}, IndexRangeBound{}, false, false
+			}
+			continue
+		}
+		normVal, normOK := normalizeScalarFieldValue(p.Value)
+		pRank, rankOK := fieldValueBSONRankOf(normVal)
+		if !normOK || !rankOK {
+			if requireAllOnField {
+				return IndexRangeBound{}, IndexRangeBound{}, false, false
+			}
+			indexUsable = false
+			continue
+		}
+		if bracketRank == 0 {
+			bracketRank = pRank
+		} else if pRank != bracketRank {
+			crossBracketEmpty = true
+		}
+		val := normVal.Any()
+		if normVal.Kind == FieldValueNull || val == nil || !indexValueTypeMatchesFieldValue(idx.ValueType, normVal) {
+			indexUsable = false
+		}
+		matchedAny = true
+		switch p.Op {
+		case FilterOpEq:
+			tightenLower(normVal, true)
+			tightenUpper(normVal, true)
+		case FilterOpGt:
+			tightenLower(normVal, false)
+		case FilterOpGte:
+			tightenLower(normVal, true)
+		case FilterOpLt:
+			tightenUpper(normVal, false)
+		case FilterOpLte:
+			tightenUpper(normVal, true)
+		}
+	}
+	if !matchedAny {
+		return IndexRangeBound{}, IndexRangeBound{}, false, false
+	}
+	if crossBracketEmpty {
+		return IndexRangeBound{}, IndexRangeBound{}, true, true
+	}
+	if hasLower && hasUpper {
+		cmp := compareFieldValues(lowerFV, upperFV)
+		if cmp > 0 || (cmp == 0 && (!lowerInc || !upperInc)) {
+			return IndexRangeBound{}, IndexRangeBound{}, true, true
+		}
+	}
+	if !indexUsable || (!hasLower && !hasUpper) {
+		return IndexRangeBound{}, IndexRangeBound{}, false, false
+	}
+	// BSON v2 indexes require both bounds on the same BSON type bracket for
+	// range scans so cross-type values aren't silently included.
+	if idx.ValueType == IndexValueBSONOrderedV2 {
+		if !hasLower || !hasUpper {
+			return IndexRangeBound{}, IndexRangeBound{}, false, false
+		}
+		lr, lok := fieldValueBSONRankOf(lowerFV)
+		ur, uok := fieldValueBSONRankOf(upperFV)
+		if !lok || !uok || lr != ur {
+			return IndexRangeBound{}, IndexRangeBound{}, false, false
+		}
+	}
+	if hasLower {
+		lower = IndexRangeBound{Value: lowerFV.Any(), Inclusive: lowerInc}
+	}
+	if hasUpper {
+		upper = IndexRangeBound{Value: upperFV.Any(), Inclusive: upperInc}
+	}
+	return lower, upper, false, true
+}
+
+func singleFieldIndexTarget(idx IndexDefinition) string {
+	if idx.Field != "" {
+		return idx.Field
+	}
+	if len(idx.Components) == 1 {
+		return idx.Components[0].Field
+	}
+	return ""
+}
+
+func isAscendingSingleFieldIndex(idx IndexDefinition, field string) bool {
+	if idx.Sparse || idx.PartialFilter != nil {
+		return false
+	}
+	if len(idx.Components) > 0 {
+		if len(idx.Components) != 1 || idx.Components[0].Direction < 0 {
+			return false
+		}
+		return field == "" || idx.Components[0].Field == field
+	}
+	return field == "" || idx.Field == field
+}
+
+func planCoveringCountQuery(meta CollectionMeta, filter DocumentFilter, limit int64, maxScan int) (CoveringIndexQueryRequest, bool, bool) {
+	if len(filter.Predicates) == 0 {
+		return CoveringIndexQueryRequest{}, false, false
+	}
+	// All predicates must target the same field with supported range/eq operators.
+	targetField := filter.Predicates[0].Field
+	for _, p := range filter.Predicates {
+		if p.Field != targetField {
+			return CoveringIndexQueryRequest{}, false, false
+		}
+		if p.Op == FilterOpIn {
+			return CoveringIndexQueryRequest{}, false, false
+		}
+	}
+	for _, idx := range meta.Indexes {
+		if shouldDedupeIndexDocumentIDs(idx, meta.Options) || !isAscendingSingleFieldIndex(idx, targetField) {
+			continue
+		}
+		lower, upper, empty, ok := intersectSingleFieldIndexPredicates(idx, filter.Predicates, true)
+		if !ok {
+			continue
+		}
+		if empty {
+			return CoveringIndexQueryRequest{}, true, true
+		}
+		return CoveringIndexQueryRequest{
+			IndexName:      idx.Name,
+			Kind:           CoveringIndexQueryCount,
+			Lower:          lower,
+			Upper:          upper,
+			Limit:          int(limit),
+			MaxScanEntries: int64(maxScan),
+		}, false, true
+	}
+	return CoveringIndexQueryRequest{}, false, false
+}
+
+func planCoveringDistinctQuery(meta CollectionMeta, field string, filter DocumentFilter, limit int, maxScan int) (CoveringIndexQueryRequest, bool, bool) {
+	// Case 1: Empty filter and a single-field non-sparse/non-multikey BSONOrderedV2
+	// index on field (legacy typed indexes omit explicit null / mismatched-type values).
+	if len(filter.Predicates) == 0 {
+		for _, idx := range meta.Indexes {
+			if !shouldDedupeIndexDocumentIDs(idx, meta.Options) && isAscendingSingleFieldIndex(idx, field) && idx.ValueType == IndexValueBSONOrderedV2 {
+				return CoveringIndexQueryRequest{
+					IndexName:       idx.Name,
+					Kind:            CoveringIndexQueryDistinct,
+					Lower:           IndexRangeBound{Unbounded: true},
+					Upper:           IndexRangeBound{Unbounded: true},
+					TargetComponent: 0,
+					Limit:           limit,
+					MaxScanEntries:  int64(maxScan),
+				}, false, true
+			}
+		}
+		return CoveringIndexQueryRequest{}, false, false
+	}
+
+	// Case 2: All filter predicates target field itself and are covered by a
+	// single-field index on field.
+	if countReq, empty, ok := planCoveringCountQuery(meta, filter, 0, maxScan); ok {
+		if filter.Predicates[0].Field == field {
+			if empty {
+				return CoveringIndexQueryRequest{}, true, true
+			}
+			countReq.Kind = CoveringIndexQueryDistinct
+			countReq.TargetComponent = 0
+			countReq.Limit = limit
+			return countReq, false, true
+		}
+	}
+
+	// Case 3: Compound index where leading equality predicates form Prefix and
+	// the next component is field.
+	eqByField := make(map[string]FieldValue, len(filter.Predicates))
+	for _, p := range filter.Predicates {
+		if p.Op != FilterOpEq {
+			return CoveringIndexQueryRequest{}, false, false
+		}
+		normVal, normOK := normalizeScalarFieldValue(p.Value)
+		if !normOK {
+			return CoveringIndexQueryRequest{}, false, false
+		}
+		if prev, exists := eqByField[p.Field]; exists && !fieldValuesEqual(prev, normVal) {
+			return CoveringIndexQueryRequest{}, true, true
+		}
+		eqByField[p.Field] = normVal
+	}
+	for _, idx := range meta.Indexes {
+		if len(idx.Components) < len(eqByField)+1 || shouldDedupeIndexDocumentIDs(idx, meta.Options) || idx.Sparse || idx.PartialFilter != nil || idx.ValueType != IndexValueBSONOrderedV2 {
+			continue
+		}
+		prefix := make([]any, 0, len(eqByField))
+		matched := true
+		for i := 0; i < len(eqByField); i++ {
+			comp := idx.Components[i]
+			if comp.Direction < 0 {
+				matched = false
+				break
+			}
+			fv, ok := eqByField[comp.Field]
+			if !ok {
+				matched = false
+				break
+			}
+			val := fv.Any()
+			if fv.Kind == FieldValueNull || val == nil {
+				matched = false
+				break
+			}
+			prefix = append(prefix, val)
+		}
+		if !matched {
+			continue
+		}
+		if idx.Components[len(eqByField)].Field != field || idx.Components[len(eqByField)].Direction < 0 {
+			continue
+		}
+		return CoveringIndexQueryRequest{
+			IndexName:       idx.Name,
+			Kind:            CoveringIndexQueryDistinct,
+			Prefix:          prefix,
+			Lower:           IndexRangeBound{Unbounded: true},
+			Upper:           IndexRangeBound{Unbounded: true},
+			TargetComponent: len(eqByField),
+			Limit:           limit,
+			MaxScanEntries:  int64(maxScan),
+		}, false, true
+	}
+	return CoveringIndexQueryRequest{}, false, false
+}
+
+func coveringIndexValueToFieldValueForFormat(format DocumentFormat, cv CoveringIndexValue) (FieldValue, bool) {
+	if format != DocumentFormatBSON {
+		if cv.IsBSONTimestamp || cv.IsTime || cv.IsObjectID {
+			return FieldValue{}, false
+		}
+		if cv.IsDecimal {
+			if iv, ok := parseCanonicalDecimalInt64(cv.Decimal); ok {
+				return FieldInt64(iv), true
+			}
+			if fv, err := strconv.ParseFloat(cv.Decimal, 64); err == nil && !math.IsNaN(fv) && !math.IsInf(fv, 0) {
+				return FieldFloat64(fv), true
+			}
+			return FieldValue{}, false
+		}
+		switch cv.Kind {
+		case ProjectedScalarNull:
+			return FieldNull(), true
+		case ProjectedScalarBool:
+			return FieldBool(cv.Bool), true
+		case ProjectedScalarInt64:
+			return FieldInt64(cv.Int64), true
+		case ProjectedScalarFloat64:
+			if math.IsNaN(cv.Float64) || math.IsInf(cv.Float64, 0) {
+				return FieldValue{}, false
+			}
+			return FieldFloat64(cv.Float64), true
+		case ProjectedScalarString:
+			return FieldString(cv.String), true
+		default:
+			return FieldValue{}, false
+		}
+	}
+	if cv.IsBSONTimestamp {
+		return FieldTimestamp(cv.TimestampT, cv.TimestampI), true
+	}
+	if cv.IsTime {
+		return FieldDateTime(cv.Timestamp), true
+	}
+	if cv.IsObjectID {
+		var oid [12]byte
+		if decoded, err := hex.DecodeString(cv.String); err == nil && len(decoded) == 12 {
+			copy(oid[:], decoded)
+			return FieldObjectID(oid), true
+		}
+		return FieldString(cv.String), true
+	}
+	if cv.IsDecimal {
+		if d, err := bson.ParseDecimal128(cv.Decimal); err == nil {
+			h, l := d.GetBytes()
+			return FieldRawBSON(byte(bson.TypeDecimal128), bsoncore.AppendDecimal128(nil, h, l)), true
+		}
+		if iv, err := strconv.ParseInt(cv.Decimal, 10, 64); err == nil {
+			return FieldInt64(iv), true
+		}
+		if fv, err := strconv.ParseFloat(cv.Decimal, 64); err == nil {
+			return FieldFloat64(fv), true
+		}
+	}
+	switch cv.Kind {
+	case ProjectedScalarNull:
+		return FieldNull(), true
+	case ProjectedScalarBool:
+		return FieldBool(cv.Bool), true
+	case ProjectedScalarInt64:
+		return FieldInt64(cv.Int64), true
+	case ProjectedScalarFloat64:
+		return FieldFloat64(cv.Float64), true
+	case ProjectedScalarString:
+		return FieldString(cv.String), true
+	default:
+		return FieldNull(), true
+	}
+}
+
+func extractStoredDistinctValues(format DocumentFormat, current []byte, field string, mat *StoredDocumentJSONMaterializer, jsonScratch *[]byte) []FieldValue {
+	switch format {
+	case DocumentFormatBSON:
+		return extractBSONDistinctValues(current, field)
+	case DocumentFormatTemplateV1:
+		if mat == nil {
+			return nil
+		}
+		raw, err := mat.MaterializeJSONInto((*jsonScratch)[:0], current)
+		if err != nil {
+			return nil
+		}
+		*jsonScratch = raw
+		return extractJSONDistinctValues(raw, field)
+	default:
+		return extractJSONDistinctValues(current, field)
+	}
+}
+
+func extractBSONDistinctValues(raw []byte, field string) []FieldValue {
+	segs := strings.Split(field, ".")
+	val, err := bson.Raw(raw).LookupErr(segs...)
+	if err != nil {
+		return nil
+	}
+	if val.Type == bson.TypeArray {
+		elems, err := val.Array().Values()
+		if err != nil {
+			return nil
+		}
+		out := make([]FieldValue, 0, len(elems))
+		for _, el := range elems {
+			if fv, ok := bsonCoreValueToFieldValue(bsoncore.Value{Type: bsoncore.Type(el.Type), Data: el.Value}); ok {
+				out = append(out, fv)
+			}
+		}
+		return out
+	}
+	if fv, ok := bsonCoreValueToFieldValue(bsoncore.Value{Type: bsoncore.Type(val.Type), Data: val.Value}); ok {
+		return []FieldValue{fv}
+	}
+	return nil
+}
+
+func extractJSONDistinctValues(raw []byte, field string) []FieldValue {
+	segs := strings.Split(field, ".")
+	val, dt, _, err := jsonparser.Get(raw, segs...)
+	if err != nil {
+		return nil
+	}
+	if dt == jsonparser.Array {
+		var out []FieldValue
+		_, _ = jsonparser.ArrayEach(val, func(elem []byte, elemType jsonparser.ValueType, _ int, _ error) {
+			if fv, ok := jsonRawToFieldValue(elem, elemType); ok {
+				out = append(out, fv)
+			}
+		})
+		return out
+	}
+	if fv, ok := jsonRawToFieldValue(val, dt); ok {
+		return []FieldValue{fv}
+	}
+	return nil
+}
+
+func fieldValuesEqual(a, b FieldValue) bool {
+	aNorm, aOK := normalizeScalarFieldValue(a)
+	bNorm, bOK := normalizeScalarFieldValue(b)
+	if !aOK || !bOK {
+		return false
+	}
+	a, b = aNorm, bNorm
+	// Compare numeric values canonically first so Decimal128 values with
+	// different scales (e.g. 1.0 vs 1.00) and cross-type numbers agree with
+	// IndexValueBSONOrderedV2.
+	if isNumericFieldValue(a) && isNumericFieldValue(b) {
+		if a.Kind == b.Kind && (a.Kind == FieldValueInt32 || a.Kind == FieldValueInt64) {
+			return a.Int64 == b.Int64
+		}
+		return compareFieldValues(a, b) == 0
+	}
+	if a.Kind == b.Kind {
+		switch a.Kind {
+		case FieldValueNull:
+			return true
+		case FieldValueBool:
+			return a.Bool == b.Bool
+		case FieldValueDateTime:
+			return a.Int64 == b.Int64
+		case FieldValueString:
+			return a.Str == b.Str
+		case FieldValueBytes, FieldValueRawJSON:
+			return string(a.Bytes) == string(b.Bytes)
+		case FieldValueTimestamp:
+			return a.TimestampT == b.TimestampT && a.TimestampI == b.TimestampI
+		case FieldValueObjectID:
+			return a.ObjectID == b.ObjectID
+		case FieldValueRawBSON:
+			return a.BSONType == b.BSONType && string(a.Bytes) == string(b.Bytes)
+		}
+	}
+	return false
+}
+
+func isNumericFieldValue(v FieldValue) bool {
+	norm, ok := normalizeScalarFieldValue(v)
+	if !ok {
+		return false
+	}
+	return norm.Kind == FieldValueInt32 || norm.Kind == FieldValueInt64 || norm.Kind == FieldValueFloat64 ||
+		(norm.Kind == FieldValueRawBSON && bsoncore.Type(norm.BSONType) == bsoncore.TypeDecimal128)
+}

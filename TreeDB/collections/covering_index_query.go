@@ -79,6 +79,9 @@ type CoveringIndexQueryRequest struct {
 	// For CoveringIndexQueryCount, Limit > 0 stops counting once Limit entries are
 	// counted.
 	Limit int
+	// DistinctExcludeMissing skips ProjectedScalarMissing sentinels during
+	// CoveringIndexQueryDistinct before counting toward Limit.
+	DistinctExcludeMissing bool
 	// MaxScanEntries caps the number of index entries scanned during execution
 	// (0 = unlimited). When exceeded, RunCoveringIndexQuery stops immediately and
 	// returns ErrCoveringIndexScanLimitExceeded.
@@ -323,6 +326,9 @@ func runCoveringIndexQueryAtSnapshot(ctx context.Context, req CoveringIndexQuery
 				return true, nil
 			}
 			v := vals[targetComp]
+			if req.DistinctExcludeMissing && v.Kind == ProjectedScalarMissing {
+				return true, nil
+			}
 			if orderedAdjacent {
 				if hasLast && lastVal.equal(v) {
 					return true, nil

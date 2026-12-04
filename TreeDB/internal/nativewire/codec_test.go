@@ -39,7 +39,11 @@ func TestFrameHeaderRejectsMalformedAndUnsupported(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AppendHeader: %v", err)
 	}
-	header[12] = 1 // unknown required frame flag.
+	header[12] = byte(FrameFlagCompressed) // known required compression flag must decode.
+	if h, err := DecodeHeader(header, Limits{}); err != nil || h.Flags != FrameFlagCompressed {
+		t.Fatalf("compressed flag decode h=%#v err=%v", h, err)
+	}
+	header[12] = 2 // unknown required frame flag (1 << 1).
 	if _, err := DecodeHeader(header, Limits{}); codeOf(err) != ErrUnsupportedFeature {
 		t.Fatalf("required flag err=%v code=%d", err, codeOf(err))
 	}
@@ -81,7 +85,7 @@ func TestAppendHeaderPreservesDstOnValidationError(t *testing.T) {
 		t.Fatalf("AppendHeader invalid type returned %q want original prefix %q", got, prefix)
 	}
 
-	got, err = AppendHeader(prefix, Header{Type: FrameRequest, Flags: 1})
+	got, err = AppendHeader(prefix, Header{Type: FrameRequest, Flags: 2})
 	if codeOf(err) != ErrUnsupportedFeature {
 		t.Fatalf("AppendHeader err=%v code=%d want unsupported feature", err, codeOf(err))
 	}

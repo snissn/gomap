@@ -202,6 +202,9 @@ func (s *Server) decodeInsertBatchFastRequest(state *connState, sections []iwire
 			if err := seen.mark(section.ID); err != nil {
 				return insertBatchFastRequest{}, true, err
 			}
+		case iwire.SectionRetryWriteKey:
+			// Route retryable InsertBatch through the retry-cache path in handleRequest.
+			return insertBatchFastRequest{}, false, nil
 		default:
 			if section.Critical() {
 				return insertBatchFastRequest{}, true, protocolError(iwire.ErrUnsupportedFeature, "unknown critical section %d", section.ID)

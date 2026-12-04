@@ -9,6 +9,7 @@ type columnAggregateMetadataPredicateSpec struct {
 	column              string
 	kind                ColumnPhysicalQueryPredicateKind
 	values              []string
+	valueSet            map[string]struct{}
 	columnIdx           int
 	missingMatchesEmpty bool
 }
@@ -59,6 +60,7 @@ func columnAggregateMetadataPredicateSpecs(cfg ColumnStoreConfig, predicates []C
 		default:
 			return nil, fmt.Errorf("%w: unsupported aggregate metadata predicate kind %q for column %q", ErrColumnQueryPlanUnsupported, predicate.Kind, predicate.Column)
 		}
+		var valueSet map[string]struct{}
 		if kind == ColumnPhysicalQueryPredicateInList {
 			sort.Strings(values)
 			for valueIdx := 1; valueIdx < len(values); valueIdx++ {
@@ -66,11 +68,18 @@ func columnAggregateMetadataPredicateSpecs(cfg ColumnStoreConfig, predicates []C
 					return nil, fmt.Errorf("%w: aggregate metadata predicate column %q has duplicate in-list value %q", ErrColumnQueryPlanUnsupported, predicate.Column, values[valueIdx])
 				}
 			}
+			if len(values) > 8 {
+				valueSet = make(map[string]struct{}, len(values))
+				for _, value := range values {
+					valueSet[value] = struct{}{}
+				}
+			}
 		}
 		specs = append(specs, columnAggregateMetadataPredicateSpec{
 			column:              predicate.Column,
 			kind:                kind,
 			values:              values,
+			valueSet:            valueSet,
 			columnIdx:           columnIdx,
 			missingMatchesEmpty: col.Nullable && columnAggregateMetadataPredicateValuesContainEmpty(values),
 		})
@@ -168,34 +177,47 @@ func columnAggregateMetadataEqual(left, right ColumnAggregateMetadata) bool {
 		columnPhysicalQueryPredicatesExactEqual(left.Predicates, right.Predicates)
 }
 
+func columnAggregateMetadataPredicateSpecMatchesRow(spec *columnAggregateMetadataPredicateSpec, values []columnDeclaredValue) (bool, error) {
+	if spec.columnIdx < 0 || spec.columnIdx >= len(values) {
+		return false, fmt.Errorf("collections: aggregate metadata predicate column %q is missing declared row value", spec.column)
+	}
+	value := &values[spec.columnIdx]
+	if value.Null || !value.Present {
+		return spec.missingMatchesEmpty, nil
+	}
+	if value.Type != ColumnStoreValueString {
+		return false, fmt.Errorf("%w: aggregate metadata predicate column %q encountered incompatible row value type %q", ErrColumnQueryPlanUnsupported, spec.column, value.Type)
+	}
+	rowValue := value.String
+	if rowValue == "" && value.StringBytes != nil {
+		rowValue = string(value.StringBytes)
+	}
+	if len(spec.values) == 1 {
+		return rowValue == spec.values[0], nil
+	}
+	if spec.valueSet != nil {
+		_, ok := spec.valueSet[rowValue]
+		return ok, nil
+	}
+	for _, want := range spec.values {
+		if rowValue == want {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 func columnAggregateMetadataPredicatesMatchRow(specs []columnAggregateMetadataPredicateSpec, values []columnDeclaredValue) (bool, error) {
-	for _, spec := range specs {
-		if spec.columnIdx < 0 || spec.columnIdx >= len(values) {
-			return false, fmt.Errorf("collections: aggregate metadata predicate column %q is missing declared row value", spec.column)
-		}
-		value := values[spec.columnIdx]
-		if value.Null || !value.Present {
-			if spec.missingMatchesEmpty {
-				continue
-			}
-			return false, nil
-		}
-		if value.Type != ColumnStoreValueString {
-			return false, fmt.Errorf("%w: aggregate metadata predicate column %q encountered incompatible row value type %q", ErrColumnQueryPlanUnsupported, spec.column, value.Type)
-		}
-		rowValue := value.String
-		if rowValue == "" && value.StringBytes != nil {
-			rowValue = string(value.StringBytes)
-		}
-		matched := false
-		for _, want := range spec.values {
-			if rowValue == want {
-				matched = true
-				break
-			}
-		}
-		if !matched {
-			return false, nil
+	if len(specs) == 0 {
+		return true, nil
+	}
+	if len(specs) == 1 {
+		return columnAggregateMetadataPredicateSpecMatchesRow(&specs[0], values)
+	}
+	for i := range specs {
+		matched, err := columnAggregateMetadataPredicateSpecMatchesRow(&specs[i], values)
+		if err != nil || !matched {
+			return false, err
 		}
 	}
 	return true, nil

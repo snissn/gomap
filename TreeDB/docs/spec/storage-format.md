@@ -661,9 +661,9 @@ version iterators cannot surface it as a logical record. The zero marker plus
 `M` identifies metadata and leaves nonzero codec version markers available for
 future versioned-key formats.
 
-## 1.2 Query-Ready Typed-Column Base Generation V4
+## 1.2 Query-Ready Typed-Column Base Generation V5
 
-A query-ready base generation (`QRBG` V4) is a rebuildable, non-authoritative
+A query-ready base generation (`QRBG` V5) is a rebuildable, non-authoritative
 container for a snapshot-visible set of immutable typed-column part images plus
 an optional persisted merged global string dictionary section (`QRGD` V1). It
 is a local derived format: it is not an index root, WAL record, recovery
@@ -676,7 +676,7 @@ All integer fields are little-endian. The 128-byte header is:
 ```text
 offset  size  field
 0       4     magic = "QRBG" (bytes 51 52 42 47)
-4       2     version = 4
+4       2     version = 5
 6       2     reserved = 0
 8       8     exact base generation (nonzero)
 16      32    exact collection schema SHA-256 (nonzero)
@@ -709,13 +709,15 @@ offset  size  field
 24      8     embedded image byte length
 32      8     row count
 40      8     typed-column manifest byte length
-48      32    SHA-256 of the complete embedded image
+48      16    XXH3-128 checksum of the complete embedded image (big-endian)
+64      16    reserved = 0
 80      8     signed primary-ID base, encoded as two's-complement uint64
 88      1     primary-ID mode
 89      7     reserved = 0
 96      8     query-ready execution sidecar offset
 104     8     query-ready execution sidecar byte length
-112     32    SHA-256 of the complete execution sidecar
+112     16    XXH3-128 checksum of the complete execution sidecar (big-endian)
+128     16    reserved = 0
 ```
 
 Entries are strictly ordered by `(source generation, part ID)`. Source
@@ -4068,6 +4070,16 @@ authority:
    whole-segment reclamation without partial `CandidateRefs` only when
    `Plan.Sources.PinnedRefs == 0` and no active snapshot predates
    `Plan.PlanCommitSeq`.
+4. In typed-asset reachability planning (`PlanColumnAssetReachability`,
+   `ColumnAssetGC`, and `ColumnAssetRewrite`), an absent on-disk segment
+   referenced exclusively by reclaimable `CandidateRefs` (with zero active or
+   recovery manifest, pending, prepared, quarantine, owned, snapshot-pinned,
+   mapped-resource-pinned, or uncertain references) is treated as already
+   reclaimed rather than a missing segment (`missing_segments`). Any absent
+   segment still referenced by a protected, owned, or uncertain source
+   (including recovery-authoritative manifest refs or `CandidateRefs` promoted
+   to snapshot-pinned while an older snapshot is active) continues to fail
+   closed with `ErrColumnAssetReachabilityIncomplete`.
 
 # Freelist Generation V1 (active durable-root allocator format)
 

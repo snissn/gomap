@@ -29,6 +29,7 @@ TITLE="${TITLE:-Mongo API InsertMany Producer Scaling}"
 TREEDB_PROFILE="${TREEDB_PROFILE:-bench_unsafe}"
 TREEDB_OPEN_MODE="${TREEDB_OPEN_MODE:-legacy}"
 TREEDB_MEMTABLE_MODE="${TREEDB_MEMTABLE_MODE:-}"
+TREEDB_SPECS="${TREEDB_SPECS:-}"
 
 usage() {
   cat <<'EOF'
@@ -317,6 +318,7 @@ for producers in $PRODUCERS_LIST; do
     TREEDB_MEMTABLE_MODE="$TREEDB_MEMTABLE_MODE" \
     TREEDB_DOCUMENT_FORMATS=bson \
     TREEDB_CLIENT_MODES=driver-command-raw \
+    TREEDB_SPECS="$TREEDB_SPECS" \
     MONGO_CLIENT_MODES=driver-command-raw \
     BATCH_SIZE="$BATCH_SIZE" \
     INSERT_PRODUCERS="$producers" \

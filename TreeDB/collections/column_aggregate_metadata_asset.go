@@ -69,8 +69,14 @@ type columnAggregateMetadataAccumulatorKey struct {
 }
 
 type columnAggregateMetadataAccumulator struct {
-	spec    columnAggregateMetadataBuildSpec
-	entries map[columnAggregateMetadataEntryKey]columnAggregateMetadataEntry
+	spec             columnAggregateMetadataBuildSpec
+	kind             columnAggregateMetadataAccumulatorKind
+	entries          []columnAggregateMetadataEntry
+	indexByGroup     map[string]int
+	indexByGroupHour map[columnAggregateMetadataEntryKey]int
+	lastGroup        string
+	lastHour         int
+	lastIdx          int
 }
 
 func encodeColumnAggregateMetadataAsset(asset columnAggregateMetadataAsset) ([]byte, error) {
@@ -559,6 +565,22 @@ func writeColumnAggregateMetadataPredicateAccumulatorKeyString(b *strings.Builde
 	b.WriteByte(';')
 }
 
+func newColumnAggregateMetadataAccumulator(spec columnAggregateMetadataBuildSpec) columnAggregateMetadataAccumulator {
+	kind := spec.accumulatorKind()
+	acc := columnAggregateMetadataAccumulator{
+		spec:    spec,
+		kind:    kind,
+		entries: make([]columnAggregateMetadataEntry, 0, 8),
+		lastIdx: -1,
+	}
+	if kind == columnAggregateMetadataAccumulatorGroupHourCount {
+		acc.indexByGroupHour = make(map[columnAggregateMetadataEntryKey]int, 8)
+	} else {
+		acc.indexByGroup = make(map[string]int, 8)
+	}
+	return acc
+}
+
 func newColumnAggregateMetadataAccumulators(specs []columnAggregateMetadataBuildSpec) ([]columnAggregateMetadataAccumulator, []int) {
 	accumulators := make([]columnAggregateMetadataAccumulator, 0, len(specs))
 	specAccumulatorIdx := make([]int, len(specs))
@@ -572,26 +594,27 @@ func newColumnAggregateMetadataAccumulators(specs []columnAggregateMetadataBuild
 		accumulatorIdx := len(accumulators)
 		byKey[key] = accumulatorIdx
 		specAccumulatorIdx[specIdx] = accumulatorIdx
-		accumulators = append(accumulators, columnAggregateMetadataAccumulator{
-			spec:    spec,
-			entries: make(map[columnAggregateMetadataEntryKey]columnAggregateMetadataEntry),
-		})
+		accumulators = append(accumulators, newColumnAggregateMetadataAccumulator(spec))
 	}
 	return accumulators, specAccumulatorIdx
 }
 
-func (spec columnAggregateMetadataBuildSpec) accumulatorKey() columnAggregateMetadataAccumulatorKey {
-	kind := columnAggregateMetadataAccumulatorMinMax
+func (spec columnAggregateMetadataBuildSpec) accumulatorKind() columnAggregateMetadataAccumulatorKind {
 	switch spec.aggregate.Kind {
 	case ColumnAggregateCount:
-		kind = columnAggregateMetadataAccumulatorCount
+		return columnAggregateMetadataAccumulatorCount
 	case ColumnAggregateGroupHourCount:
-		kind = columnAggregateMetadataAccumulatorGroupHourCount
+		return columnAggregateMetadataAccumulatorGroupHourCount
 	case ColumnAggregateMin, ColumnAggregateMax:
-		kind = columnAggregateMetadataAccumulatorMinMax
+		return columnAggregateMetadataAccumulatorMinMax
+	default:
+		return columnAggregateMetadataAccumulatorMinMax
 	}
+}
+
+func (spec columnAggregateMetadataBuildSpec) accumulatorKey() columnAggregateMetadataAccumulatorKey {
 	return columnAggregateMetadataAccumulatorKey{
-		kind:         kind,
+		kind:         spec.accumulatorKind(),
 		groupIdx:     spec.groupIdx,
 		valueIdx:     spec.valueIdx,
 		predicateKey: spec.predicateKey,
@@ -747,14 +770,9 @@ func mergeColumnAggregateMetadataEntrySetResults(specs []columnAggregateMetadata
 
 func buildColumnAggregateMetadataEntrySetForSpecs(specs []columnAggregateMetadataBuildSpec, rows []columnDeclaredRow) ([][]columnAggregateMetadataEntry, error) {
 	accumulators, specAccumulatorIdx := newColumnAggregateMetadataAccumulators(specs)
-	for _, row := range rows {
-		if row.Deleted {
-			continue
-		}
-		for idx := range accumulators {
-			if err := accumulators[idx].spec.appendRow(accumulators[idx].entries, row); err != nil {
-				return nil, err
-			}
+	for idx := range accumulators {
+		if err := accumulators[idx].appendRows(rows); err != nil {
+			return nil, err
 		}
 	}
 	return sortedColumnAggregateMetadataEntriesBySpec(specs, accumulators, specAccumulatorIdx), nil
@@ -762,15 +780,9 @@ func buildColumnAggregateMetadataEntrySetForSpecs(specs []columnAggregateMetadat
 
 func buildColumnAggregateMetadataEntrySetForSpecsByRowOrder(specs []columnAggregateMetadataBuildSpec, rows []columnDeclaredRow, order []int) ([][]columnAggregateMetadataEntry, error) {
 	accumulators, specAccumulatorIdx := newColumnAggregateMetadataAccumulators(specs)
-	for _, rowIdx := range order {
-		row := rows[rowIdx]
-		if row.Deleted {
-			continue
-		}
-		for idx := range accumulators {
-			if err := accumulators[idx].spec.appendRow(accumulators[idx].entries, row); err != nil {
-				return nil, err
-			}
+	for idx := range accumulators {
+		if err := accumulators[idx].appendRowsByOrder(rows, order); err != nil {
+			return nil, err
 		}
 	}
 	return sortedColumnAggregateMetadataEntriesBySpec(specs, accumulators, specAccumulatorIdx), nil
@@ -779,7 +791,7 @@ func buildColumnAggregateMetadataEntrySetForSpecsByRowOrder(specs []columnAggreg
 func sortedColumnAggregateMetadataEntriesBySpec(specs []columnAggregateMetadataBuildSpec, accumulators []columnAggregateMetadataAccumulator, specAccumulatorIdx []int) [][]columnAggregateMetadataEntry {
 	entriesByAccumulator := make([][]columnAggregateMetadataEntry, len(accumulators))
 	for idx := range accumulators {
-		entriesByAccumulator[idx] = sortedColumnAggregateMetadataEntries(accumulators[idx].entries)
+		entriesByAccumulator[idx] = accumulators[idx].sortedEntries()
 	}
 	entriesBySpec := make([][]columnAggregateMetadataEntry, len(specs))
 	for idx := range specs {
@@ -798,18 +810,161 @@ func buildColumnAggregateMetadataEntriesForSpec(spec columnAggregateMetadataBuil
 		if end > len(rows) {
 			end = len(rows)
 		}
-		entriesByKey := make(map[columnAggregateMetadataEntryKey]columnAggregateMetadataEntry)
-		for _, row := range rows[start:end] {
-			if row.Deleted {
-				continue
-			}
-			if err := spec.appendRow(entriesByKey, row); err != nil {
-				return nil, err
-			}
+		acc := newColumnAggregateMetadataAccumulator(spec)
+		if err := acc.appendRows(rows[start:end]); err != nil {
+			return nil, err
 		}
-		entries = append(entries, sortedColumnAggregateMetadataEntries(entriesByKey)...)
+		entries = append(entries, acc.sortedEntries()...)
 	}
 	return entries, nil
+}
+
+func (a *columnAggregateMetadataAccumulator) sortedEntries() []columnAggregateMetadataEntry {
+	entries := a.entries
+	if len(entries) > 1 {
+		sort.Slice(entries, func(i, j int) bool {
+			if entries[i].Group != entries[j].Group {
+				return entries[i].Group < entries[j].Group
+			}
+			return entries[i].Hour < entries[j].Hour
+		})
+	}
+	return entries
+}
+
+func (a *columnAggregateMetadataAccumulator) appendRows(rows []columnDeclaredRow) error {
+	for i := range rows {
+		if rows[i].Deleted {
+			continue
+		}
+		if err := a.appendRowValues(rows[i].Values); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (a *columnAggregateMetadataAccumulator) appendRowsByOrder(rows []columnDeclaredRow, order []int) error {
+	for _, rowIdx := range order {
+		if rows[rowIdx].Deleted {
+			continue
+		}
+		if err := a.appendRowValues(rows[rowIdx].Values); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (a *columnAggregateMetadataAccumulator) appendRowValues(values []columnDeclaredValue) error {
+	spec := &a.spec
+	groupIdx := spec.groupIdx
+	valueIdx := spec.valueIdx
+	if groupIdx >= len(values) || (a.kind != columnAggregateMetadataAccumulatorCount && valueIdx >= len(values)) {
+		return errors.New("collections: aggregate metadata row is missing declared values")
+	}
+	if len(spec.predicateSpecs) != 0 {
+		matched, err := columnAggregateMetadataPredicatesMatchRow(spec.predicateSpecs, values)
+		if err != nil {
+			return fmt.Errorf("collections: aggregate metadata %q predicate evaluation: %w", spec.aggregate.Name, err)
+		}
+		if !matched {
+			return nil
+		}
+	}
+	groupValue := &values[groupIdx]
+	var group string
+	if !groupValue.Null && groupValue.Present {
+		if groupValue.Type != "string" {
+			return fmt.Errorf("%w: aggregate metadata %q encountered incompatible row value types", ErrColumnQueryPlanUnsupported, spec.aggregate.Name)
+		}
+		group = groupValue.String
+		if group == "" && groupValue.StringBytes != nil {
+			group = string(groupValue.StringBytes)
+		}
+	}
+	switch a.kind {
+	case columnAggregateMetadataAccumulatorCount:
+		if a.lastIdx >= 0 && a.lastGroup == group {
+			a.entries[a.lastIdx].Count++
+			return nil
+		}
+		pos, ok := a.indexByGroup[group]
+		if !ok {
+			pos = len(a.entries)
+			a.entries = append(a.entries, columnAggregateMetadataEntry{Group: group, Count: 1})
+			a.indexByGroup[group] = pos
+		} else {
+			a.entries[pos].Count++
+		}
+		a.lastGroup = group
+		a.lastIdx = pos
+		return nil
+	case columnAggregateMetadataAccumulatorGroupHourCount:
+		valueValue := &values[valueIdx]
+		if valueValue.Null || !valueValue.Present {
+			return fmt.Errorf("%w: aggregate metadata %q does not support null or missing values", ErrColumnQueryPlanUnsupported, spec.aggregate.Name)
+		}
+		if valueValue.Type != "int64" {
+			return fmt.Errorf("%w: aggregate metadata %q encountered incompatible row value types", ErrColumnQueryPlanUnsupported, spec.aggregate.Name)
+		}
+		hour := columnPhysicalQueryUTCHour(valueValue.Int64)
+		if a.lastIdx >= 0 && a.lastHour == hour && a.lastGroup == group {
+			a.entries[a.lastIdx].Count++
+			return nil
+		}
+		key := columnAggregateMetadataEntryKey{group: group, hour: hour}
+		pos, ok := a.indexByGroupHour[key]
+		if !ok {
+			pos = len(a.entries)
+			a.entries = append(a.entries, columnAggregateMetadataEntry{Group: group, Hour: hour, Count: 1})
+			a.indexByGroupHour[key] = pos
+		} else {
+			a.entries[pos].Count++
+		}
+		a.lastGroup = group
+		a.lastHour = hour
+		a.lastIdx = pos
+		return nil
+	default:
+		valueValue := &values[valueIdx]
+		if valueValue.Null || !valueValue.Present {
+			return fmt.Errorf("%w: aggregate metadata %q does not support null or missing values", ErrColumnQueryPlanUnsupported, spec.aggregate.Name)
+		}
+		if valueValue.Type != "int64" {
+			return fmt.Errorf("%w: aggregate metadata %q encountered incompatible row value types", ErrColumnQueryPlanUnsupported, spec.aggregate.Name)
+		}
+		v := valueValue.Int64
+		if a.lastIdx >= 0 && a.lastGroup == group {
+			cur := &a.entries[a.lastIdx]
+			cur.Count++
+			if v < cur.Min {
+				cur.Min = v
+			}
+			if v > cur.Max {
+				cur.Max = v
+			}
+			return nil
+		}
+		pos, ok := a.indexByGroup[group]
+		if !ok {
+			pos = len(a.entries)
+			a.entries = append(a.entries, columnAggregateMetadataEntry{Group: group, Count: 1, Min: v, Max: v})
+			a.indexByGroup[group] = pos
+		} else {
+			cur := &a.entries[pos]
+			cur.Count++
+			if v < cur.Min {
+				cur.Min = v
+			}
+			if v > cur.Max {
+				cur.Max = v
+			}
+		}
+		a.lastGroup = group
+		a.lastIdx = pos
+		return nil
+	}
 }
 
 func (spec columnAggregateMetadataBuildSpec) appendRow(entriesByKey map[columnAggregateMetadataEntryKey]columnAggregateMetadataEntry, row columnDeclaredRow) error {

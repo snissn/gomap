@@ -1925,7 +1925,7 @@ func readColumnVectorGraphQuantizedAssetResourceBytesWithSourceAccess(ctx contex
 		}
 		return raw, &columnVectorGraphQuantizedAssetResource{manager: manager, handle: handle, readCache: &readCache}, mappedresource.SourceMapped, nil
 	}
-	raw, err := readColumnPhysicalAssetFromFileWithChecksum(reader.file, ref, nil, false)
+	raw, err := readColumnPhysicalAssetFromReaderAtWithChecksum(reader.readerAt(), ref, nil, false)
 	if err != nil {
 		_ = readCache.close()
 		return nil, nil, "", err

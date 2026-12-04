@@ -208,6 +208,7 @@ func (s *Server) handleOpenCollection(state *connState, sections []iwire.Section
 	if err != nil {
 		return nil, metadataWrap(err)
 	}
+	state.syncDropEpoch(s)
 	handle, err := state.addCollectionHandle(name, collection, s.maxCollectionHandles, s.maxCachedCollections)
 	if err != nil {
 		return nil, err

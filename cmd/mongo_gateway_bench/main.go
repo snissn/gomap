@@ -1625,7 +1625,7 @@ func openTreeDBTarget(ctx context.Context, cfg config) (*benchTarget, error) {
 		nativeServer = nativewire.NewServer(nativewire.ServerOptions{
 			Collections:      manager,
 			Backend:          db,
-			MaxScanDocuments: max(1, cfg.Documents),
+			MaxScanDocuments: max(1, cfg.Documents, cfg.Tier1Ops, 2000),
 		})
 	}
 
@@ -2239,37 +2239,49 @@ func runBenchmark(ctx context.Context, cfg config, target *benchTarget, profiler
 		result.MongoCompact = cfg.MongoCompact
 		result.MongoWriteConcern, result.MongoLoadWriteConcern = resolveMongoWriteConcerns(cfg)
 	}
-	if err := createIndexes(ctx, db, coll, cfg.SecondaryIndexes, cfg.RangeIndex, cfg.Target == "treedb"); err != nil {
+	if cfg.Target == "treedb" && isNativeWireClientMode(cfg.ClientMode) {
+		if err := ensureNativeWireBenchmarkCollection(cfg, target); err != nil {
+			return nil, err
+		}
+	} else if err := createIndexes(ctx, db, coll, cfg.SecondaryIndexes, cfg.RangeIndex, cfg.Target == "treedb"); err != nil {
 		return nil, err
 	}
 	if err := recordEffectiveTreeDBCollectionOptions(result, cfg, target); err != nil {
 		return nil, err
 	}
 	if len(cfg.PingSweep) > 0 {
-		maxPingClients := 0
-		for _, c := range cfg.PingSweep {
-			if c > maxPingClients {
-				maxPingClients = c
-			}
-		}
-		if err := prewarmMongoPool(ctx, db, maxPingClients); err != nil {
-			return nil, fmt.Errorf("prewarm mongo pool for ping sweep: %w", err)
-		}
-		pingCmd := bson.D{{Key: "ping", Value: int32(1)}}
-		for _, clients := range cfg.PingSweep {
-			phaseName := fmt.Sprintf("concurrent_ping_c%d", clients)
-			pingPhase, err := measureTreeDBProfiledPhase(target, profiler, phaseName, cfg.PingOps, func(sample func(time.Duration)) error {
-				return runConcurrentOperations(ctx, clients, cfg.PingOps, func(int) error {
-					begin := time.Now()
-					err := db.RunCommand(ctx, pingCmd).Err()
-					sample(time.Since(begin))
-					return err
-				})
-			})
+		if cfg.Target == "treedb" && isNativeWireClientMode(cfg.ClientMode) {
+			pingPhases, err := runNativeWirePingSweep(ctx, cfg, target, profiler)
 			if err != nil {
 				return nil, err
 			}
-			result.Phases = append(result.Phases, pingPhase)
+			result.Phases = append(result.Phases, pingPhases...)
+		} else {
+			maxPingClients := 0
+			for _, c := range cfg.PingSweep {
+				if c > maxPingClients {
+					maxPingClients = c
+				}
+			}
+			if err := prewarmMongoPool(ctx, db, maxPingClients); err != nil {
+				return nil, fmt.Errorf("prewarm mongo pool for ping sweep: %w", err)
+			}
+			pingCmd := bson.D{{Key: "ping", Value: int32(1)}}
+			for _, clients := range cfg.PingSweep {
+				phaseName := fmt.Sprintf("concurrent_ping_c%d", clients)
+				pingPhase, err := measureTreeDBProfiledPhase(target, profiler, phaseName, cfg.PingOps, func(sample func(time.Duration)) error {
+					return runConcurrentOperations(ctx, clients, cfg.PingOps, func(int) error {
+						begin := time.Now()
+						err := db.RunCommand(ctx, pingCmd).Err()
+						sample(time.Since(begin))
+						return err
+					})
+				})
+				if err != nil {
+					return nil, err
+				}
+				result.Phases = append(result.Phases, pingPhase)
+			}
 		}
 	}
 	var updatedCityValues []string
@@ -2384,6 +2396,19 @@ func runBenchmark(ctx context.Context, cfg config, target *benchTarget, profiler
 	}
 	if err := collectAfterLoadStats(ctx, cfg, target, result); err != nil {
 		return nil, err
+	}
+
+	if cfg.Target == "treedb" && isNativeWireClientMode(cfg.ClientMode) {
+		if err := runNativeWireCoreAndTier1Phases(ctx, cfg, target, profiler, result, updatedCityValuesForUpdate); err != nil {
+			return nil, err
+		}
+		if err := collectFinalStats(ctx, cfg, target, result); err != nil {
+			return nil, err
+		}
+		if target.poolStats != nil {
+			result.MongoPoolStatsFinal = target.poolStats.Snapshot()
+		}
+		return result, nil
 	}
 
 	idPhase, err := runIDFindPhase(ctx, cfg, target, profiler, coll)
@@ -2743,6 +2768,14 @@ func runDirectTreeDBBenchmark(ctx context.Context, cfg config, target *benchTarg
 		result.Phases = append(result.Phases, concurrentWritePhase)
 	}
 
+	if len(cfg.Tier1Phases) > 0 {
+		tier1Results, err := runTier1DirectPhases(ctx, cfg, target, profiler)
+		if err != nil {
+			return nil, err
+		}
+		result.Phases = append(result.Phases, tier1Results...)
+	}
+
 	if cfg.Deletes > 0 {
 		deletePhase, err := runTreeDBProfiledPhase(target, profiler, "id_delete_one", func() (phaseResult, error) {
 			return runDirectTreeDBDeletePhase(ctx, cfg, collection, directKeys)
@@ -2880,7 +2913,7 @@ func directEncodeStoredDocument(raw bson.Raw, format collections.DocumentFormat)
 		}
 		return bytes.Clone(raw), nil
 	case collections.DocumentFormatDefault, collections.DocumentFormatJSON:
-		return bson.MarshalExtJSON(raw, true, false)
+		return bson.MarshalExtJSON(raw, false, false)
 	case collections.DocumentFormatTemplateV1:
 		stored, err := bson.MarshalExtJSON(raw, false, false)
 		if err != nil {
@@ -6808,9 +6841,10 @@ func nativeWirePrebuildStoredDocuments(cfg config, prebuilt []bson.D, prebuiltRa
 	if !cfg.PrebuildDocuments {
 		return nil, nil
 	}
+	extra := effectiveDocExtraIndexFields(cfg)
 	out := make([][]byte, cfg.Documents)
 	for i := range out {
-		doc, err := nativeWireStoredDocument(cfg.TreeDBDocumentFormat, cfg.DocumentShape, i, prebuilt, prebuiltRaw, nil)
+		doc, err := nativeWireStoredDocumentWithExtra(cfg.TreeDBDocumentFormat, cfg.DocumentShape, extra, i, prebuilt, prebuiltRaw, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -6820,11 +6854,12 @@ func nativeWirePrebuildStoredDocuments(cfg config, prebuilt []bson.D, prebuiltRa
 }
 
 func nativeWireInsertBatch(cfg config, start, end int, prebuilt []bson.D, prebuiltRaw []bson.Raw, prebuiltNative [][]byte) ([][]byte, [][]byte, error) {
+	extra := effectiveDocExtraIndexFields(cfg)
 	ids := make([][]byte, end-start)
 	docs := make([][]byte, end-start)
 	for i := start; i < end; i++ {
 		ids[i-start] = nativeWireMongoPrimaryID(cfg.DocumentShape, i)
-		doc, err := nativeWireStoredDocument(cfg.TreeDBDocumentFormat, cfg.DocumentShape, i, prebuilt, prebuiltRaw, prebuiltNative)
+		doc, err := nativeWireStoredDocumentWithExtra(cfg.TreeDBDocumentFormat, cfg.DocumentShape, extra, i, prebuilt, prebuiltRaw, prebuiltNative)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -6845,30 +6880,38 @@ func nativeWireMongoPrimaryID(shape string, i int) []byte {
 }
 
 func nativeWireStoredDocument(format collections.DocumentFormat, shape string, i int, prebuilt []bson.D, prebuiltRaw []bson.Raw, prebuiltNative [][]byte) ([]byte, error) {
+	return nativeWireStoredDocumentWithExtra(format, shape, 0, i, prebuilt, prebuiltRaw, prebuiltNative)
+}
+
+func nativeWireStoredDocumentWithExtra(format collections.DocumentFormat, shape string, extraIndexFields int, i int, prebuilt []bson.D, prebuiltRaw []bson.Raw, prebuiltNative [][]byte) ([]byte, error) {
 	if prebuiltNative != nil {
 		return prebuiltNative[i], nil
 	}
 	switch format {
 	case collections.DocumentFormatBSON:
-		raw, err := benchmarkBSONRaw(i, shape, prebuilt, prebuiltRaw)
+		raw, err := benchmarkBSONRawWithExtra(i, shape, extraIndexFields, prebuilt, prebuiltRaw)
 		if err != nil {
 			return nil, err
 		}
 		return raw, nil
 	case collections.DocumentFormatDefault, collections.DocumentFormatJSON:
-		return nativeWireBenchmarkJSONDocument(i, shape, prebuilt)
+		return nativeWireBenchmarkJSONDocument(i, shape, extraIndexFields, prebuilt)
 	case collections.DocumentFormatTemplateV1:
-		raw, err := nativeWireBenchmarkJSONDocument(i, shape, prebuilt)
+		raw, err := nativeWireBenchmarkJSONDocument(i, shape, extraIndexFields, prebuilt)
 		if err != nil {
 			return nil, err
 		}
 		return collections.EncodeTemplateV1DocumentJSON(raw)
 	default:
-		return nativeWireBenchmarkJSONDocument(i, shape, prebuilt)
+		return nativeWireBenchmarkJSONDocument(i, shape, extraIndexFields, prebuilt)
 	}
 }
 
 func benchmarkBSONRaw(i int, shape string, prebuilt []bson.D, prebuiltRaw []bson.Raw) (bson.Raw, error) {
+	return benchmarkBSONRawWithExtra(i, shape, 0, prebuilt, prebuiltRaw)
+}
+
+func benchmarkBSONRawWithExtra(i int, shape string, extraIndexFields int, prebuilt []bson.D, prebuiltRaw []bson.Raw) (bson.Raw, error) {
 	if prebuiltRaw != nil {
 		return prebuiltRaw[i], nil
 	}
@@ -6876,7 +6919,7 @@ func benchmarkBSONRaw(i int, shape string, prebuilt []bson.D, prebuiltRaw []bson
 	if prebuilt != nil {
 		doc = prebuilt[i]
 	} else {
-		doc = benchmarkDocumentForShape(shape, i)
+		doc = benchmarkDocumentForShapeWithExtra(shape, i, extraIndexFields)
 	}
 	raw, err := bson.Marshal(doc)
 	if err != nil {
@@ -6885,7 +6928,7 @@ func benchmarkBSONRaw(i int, shape string, prebuilt []bson.D, prebuiltRaw []bson
 	return bson.Raw(raw), nil
 }
 
-func nativeWireBenchmarkJSONDocument(i int, shape string, prebuilt []bson.D) ([]byte, error) {
+func nativeWireBenchmarkJSONDocument(i int, shape string, extraIndexFields int, prebuilt []bson.D) ([]byte, error) {
 	if prebuilt != nil {
 		return bson.MarshalExtJSON(prebuilt[i], false, false)
 	}
@@ -6897,8 +6940,10 @@ func nativeWireBenchmarkJSONDocument(i int, shape string, prebuilt []bson.D) ([]
 		return bson.MarshalExtJSON(bson.Raw(raw), false, false)
 	}
 	city := benchmarkCity(i)
-	return []byte(fmt.Sprintf(
-		`{"_id":%q,"email":%q,"city":%q,"age":%d,"active":%t,"score":%.1f,"tags":[%q,%q],"profile":{"rank":%d,"bio":%q}}`,
+	var b strings.Builder
+	b.Grow(320 + extraIndexFields*28)
+	fmt.Fprintf(&b,
+		`{"_id":%q,"email":%q,"city":%q,"age":%d,"active":%t,"score":%.1f,"tags":[%q,%q],"profile":{"rank":%d,"bio":%q}`,
 		benchmarkID(i),
 		benchmarkEmail(i),
 		city,
@@ -6909,7 +6954,13 @@ func nativeWireBenchmarkJSONDocument(i int, shape string, prebuilt []bson.D) ([]
 		fmt.Sprintf("bucket-%02d", i%32),
 		int32(i%1000),
 		strings.Repeat("x", 96),
-	)), nil
+	)
+	for k := 0; k < extraIndexFields; k++ {
+		fieldIdx := 3 + k
+		fmt.Fprintf(&b, `,%q:%q`, extraSecondaryIndexFieldName(fieldIdx), fmt.Sprintf("v-%02d-%04d", fieldIdx, i%256))
+	}
+	b.WriteByte('}')
+	return []byte(b.String()), nil
 }
 
 func rawWireDocuments(start, end int, shape string, prebuilt []bson.D, prebuiltRaw []bson.Raw) ([]wire.Document, error) {

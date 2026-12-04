@@ -237,6 +237,10 @@ func errorCodeFor(err error) iwire.ErrorCode {
 	if err == nil {
 		return 0
 	}
+	var cachedErr *cachedRetryError
+	if errors.As(err, &cachedErr) && cachedErr != nil {
+		return cachedErr.code
+	}
 	if code, ok := iwire.ErrorCodeOf(err); ok {
 		return code
 	}
@@ -283,6 +287,8 @@ func errorCodeFor(err error) iwire.ErrorCode {
 		return iwire.ErrDocumentExists
 	case errors.Is(err, collections.ErrUniqueIndexConflict):
 		return iwire.ErrUniqueIndexConflict
+	case errors.Is(err, collections.ErrResponseTooLarge):
+		return iwire.ErrResourceExhausted
 	case errors.Is(err, collections.ErrDurabilityUnavailable):
 		return iwire.ErrDurabilityUnavailable
 	case errors.Is(err, collections.ErrCommitAmbiguous):
@@ -309,6 +315,10 @@ func isMalformedProtocolError(err error) bool {
 }
 
 func retryableError(err error, code iwire.ErrorCode) bool {
+	var cachedErr *cachedRetryError
+	if errors.As(err, &cachedErr) && cachedErr != nil {
+		return cachedErr.retryable
+	}
 	// Recovery-required means the handle must be reopened and reconciled before
 	// another mutation. It currently shares the durability-unavailable wire
 	// code, but must not inherit that code's ordinary pre-commit retry hint.

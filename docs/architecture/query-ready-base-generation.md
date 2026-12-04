@@ -1,6 +1,6 @@
-# Query-ready typed-column base generation v3
+# Query-ready typed-column base generation v5
 
-TreeDB's query-ready base generation (`QRBG` v3) is an immutable,
+TreeDB's query-ready base generation (`QRBG` v5) is an immutable,
 query-independent container for a snapshot-visible set of typed-column part
 images. It is a rebuildable derived asset: it is not a primary document store,
 durability root, WAL record, recovery selector, or GC owner.
@@ -14,7 +14,7 @@ rather than migrated.
 
 The part table is sorted by source generation and part ID. Each dependency
 records the source generation, part ID, row count, byte range, manifest length,
-SHA-256 image checksum, and primary-ID translation metadata. Production
+XXH3-128 image checksum, and primary-ID translation metadata. Production
 insert-only preparation validates each source part's zero-based dense local
 row-ID domain and persists a cumulative base, so independently numbered source
 parts remain disjoint after reopen without rewriting their payloads. Generic
@@ -56,7 +56,7 @@ exposing only the logical QRBG range, so close always unmaps the correct owner.
 Callers must close file-backed views before replacing or deleting their files.
 Lifecycle registration, authoritative publication/recovery, and reclamation
 remain owned by the existing asset-root and GC work. A caller may place QRBG
-files in the column asset manager's prepared namespace, but QRBG v3 does not
+files in the column asset manager's prepared namespace, but QRBG v5 does not
 publish or unlink them itself.
 
 ## Performance guardrails

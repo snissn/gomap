@@ -39,6 +39,10 @@ type Client struct {
 	denseTypedQuantizedNegotiated bool
 	denseNormalizedNegotiated     bool
 	denseOrdinaryNegotiated       bool
+	requestedCompression          CompressionCodec
+	activeCompression             CompressionCodec
+	compressScratch               []byte
+	decompressScratch             []byte
 }
 
 // requestNotSubmittedError marks failures before local handler dispatch or a
@@ -90,13 +94,33 @@ func (c *Client) Hello(ctx context.Context) error {
 	c.denseTypedQuantizedNegotiated = false
 	c.denseNormalizedNegotiated = false
 	c.denseOrdinaryNegotiated = false
-	_, response, err := c.roundTripLocked(ctx, iwire.FrameHello, nil, iwire.FrameHelloOK)
+	c.activeCompression = CompressionNone
+	var helloBody []byte
+	if c.requestedCompression != CompressionNone {
+		var err error
+		helloBody, err = iwire.AppendSection(nil, iwire.Section{
+			ID:    iwire.SectionCompression,
+			Bytes: []byte{byte(c.requestedCompression)},
+		})
+		if err != nil {
+			return err
+		}
+	}
+	_, response, err := c.roundTripLocked(ctx, iwire.FrameHello, helloBody, iwire.FrameHelloOK)
 	if err != nil {
 		return err
 	}
 	sections, err := iwire.DecodeSections(response, c.limits)
 	if err != nil {
 		return err
+	}
+	if compRaw, compFound, compErr := singletonSection(sections, iwire.SectionCompression); compErr != nil {
+		return compErr
+	} else if compFound && len(compRaw) == 1 {
+		codec := CompressionCodec(compRaw[0])
+		if validCompressionCodec(codec) {
+			c.activeCompression = codec
+		}
 	}
 	raw, found, err := singletonSection(sections, iwire.SectionCapabilitySet)
 	if err != nil || !found {
@@ -204,9 +228,30 @@ func (c *Client) roundTripLockedStreamVersion(ctx context.Context, streamID uint
 	}
 	c.clearBorrowedResponseViews()
 	c.readBody = retainSmallPayloadScratch(c.readBody)
+	var reqFlags uint32
+	wireBody := body
+	if typ == iwire.FrameRequest && c.activeCompression != CompressionNone {
+		compressed, ok, compErr := compressFrameBody(c.activeCompression, body, c.compressScratch)
+		if compErr != nil {
+			return iwire.Header{}, nil, &requestNotSubmittedError{compErr}
+		}
+		if ok {
+			wireBody = compressed
+			c.compressScratch = compressed[:0]
+			reqFlags |= iwire.FrameFlagCompressed
+		}
+	}
 	if c.local != nil {
-		header, response, err := c.local.roundTripVersion(ctx, streamID, typ, c.nextReq.Add(1), body, want, c.limits, c.readBody, true, denseVersion)
+		header, response, err := c.local.roundTripVersionFlags(ctx, streamID, typ, reqFlags, c.nextReq.Add(1), wireBody, want, c.limits, c.readBody, true, denseVersion)
 		c.readBody = response[:0]
+		if err == nil && header.Flags&iwire.FrameFlagCompressed != 0 {
+			var decErr error
+			response, decErr = decompressFrameBody(response, c.limits, c.decompressScratch)
+			if decErr != nil {
+				return header, nil, decErr
+			}
+			c.decompressScratch = response[:0]
+		}
 		return header, response, err
 	}
 	if c.conn == nil {
@@ -240,9 +285,10 @@ func (c *Client) roundTripLockedStreamVersion(ctx context.Context, streamID uint
 	c.writeBody, err = writeFrameBuffered(c.conn, iwire.Header{
 		Version:   iwire.Version{Major: iwire.ProtocolMajorV1, Minor: iwire.ProtocolMinorV1},
 		Type:      typ,
+		Flags:     reqFlags,
 		StreamID:  streamID,
 		RequestID: requestID,
-	}, body, c.writeBody)
+	}, wireBody, c.writeBody)
 	if err != nil {
 		return iwire.Header{}, nil, c.closeOnProtocolError(c.errorOrCanceledOnWire(ctx, onWire, err))
 	}
@@ -256,6 +302,17 @@ func (c *Client) roundTripLockedStreamVersion(ctx context.Context, streamID uint
 	}
 	if header.RequestID != requestID {
 		return header, response, c.closeOnProtocolError(protocolError(iwire.ErrMalformedFrame, "response request_id %d want %d", header.RequestID, requestID))
+	}
+	if header.Flags&iwire.FrameFlagCompressed != 0 {
+		if c.activeCompression == CompressionNone {
+			return header, nil, c.closeOnProtocolError(protocolError(iwire.ErrUnsupportedFeature, "unnegotiated compressed response frame"))
+		}
+		var decErr error
+		response, decErr = decompressFrameBody(response, c.limits, c.decompressScratch)
+		if decErr != nil {
+			return header, nil, c.closeOnProtocolError(decErr)
+		}
+		c.decompressScratch = response[:0]
 	}
 	if header.Type == iwire.FrameError {
 		return header, response, c.closeOnProtocolError(decodeWireErrorVersion(response, c.limits, denseVersion))
@@ -272,8 +329,21 @@ func (c *Client) roundTripLockedDiscardResponse(ctx context.Context, typ iwire.F
 	}
 	c.clearBorrowedResponseViews()
 	c.readBody = retainSmallPayloadScratch(c.readBody)
+	var reqFlags uint32
+	wireBody := body
+	if typ == iwire.FrameRequest && c.activeCompression != CompressionNone {
+		compressed, ok, compErr := compressFrameBody(c.activeCompression, body, c.compressScratch)
+		if compErr != nil {
+			return compErr
+		}
+		if ok {
+			wireBody = compressed
+			c.compressScratch = compressed[:0]
+			reqFlags |= iwire.FrameFlagCompressed
+		}
+	}
 	if c.local != nil {
-		_, _, err := c.local.roundTrip(ctx, 0, typ, c.nextReq.Add(1), body, want, c.limits, nil, false, false)
+		_, _, err := c.local.roundTripVersionFlags(ctx, 0, typ, reqFlags, c.nextReq.Add(1), wireBody, want, c.limits, nil, false, 0)
 		return err
 	}
 	if c.conn == nil {
@@ -307,8 +377,9 @@ func (c *Client) roundTripLockedDiscardResponse(ctx context.Context, typ iwire.F
 	c.writeBody, err = writeFrameBuffered(c.conn, iwire.Header{
 		Version:   iwire.Version{Major: iwire.ProtocolMajorV1, Minor: iwire.ProtocolMinorV1},
 		Type:      typ,
+		Flags:     reqFlags,
 		RequestID: requestID,
-	}, body, c.writeBody)
+	}, wireBody, c.writeBody)
 	if err != nil {
 		return c.errorOrCanceledOnWire(ctx, onWire, err)
 	}

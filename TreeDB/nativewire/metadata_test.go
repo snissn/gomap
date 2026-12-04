@@ -403,8 +403,9 @@ func TestMetadataUnsupportedCatalogCommandsReturnUnsupportedFeature(t *testing.T
 	if _, err := client.DropIndex(ctx, "users", "email"); !isRemoteError(err, iwire.ErrUnsupportedFeature) {
 		t.Fatalf("DropIndex command WAL rejection err=%v, want unsupported feature", err)
 	}
-	if _, _, err := client.roundTrip(ctx, iwire.FrameRequest, mustCommandBody(t, iwire.CommandDropCollection, collectionNameRef("users")), iwire.FrameResponse); !isRemoteError(err, iwire.ErrUnsupportedFeature) {
-		t.Fatalf("DropCollection command WAL rejection err=%v, want unsupported feature", err)
+	dropped, err := client.DropCollection(ctx, "users")
+	if err != nil || !dropped {
+		t.Fatalf("DropCollection under command WAL = (%v, %v), want (true, nil)", dropped, err)
 	}
 }
 
@@ -928,9 +929,26 @@ func TestDropCollectionReserved(t *testing.T) {
 	if err := client.Hello(ctx); err != nil {
 		t.Fatalf("Hello: %v", err)
 	}
-	_, _, err := client.roundTrip(ctx, iwire.FrameRequest, mustCommandBody(t, iwire.CommandDropCollection, collectionNameRef("users")), iwire.FrameResponse)
-	if !isRemoteError(err, iwire.ErrUnsupportedFeature) {
-		t.Fatalf("drop_collection error=%v want unsupported feature", err)
+	if _, err := client.CreateCollection(ctx, collections.CollectionMeta{Name: "users"}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	handle, err := client.OpenCollection(ctx, "users")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	dropped, err := client.DropCollection(ctx, "users")
+	if err != nil || !dropped {
+		t.Fatalf("DropCollection = (%v, %v), want (true, nil)", dropped, err)
+	}
+	if _, _, err := client.GetManyHandle(ctx, handle, [][]byte{[]byte("k1")}); !isRemoteError(err, iwire.ErrCollectionNotFound) {
+		t.Fatalf("stale handle GetManyHandle err=%v want collection not found", err)
+	}
+	// Recreating the same collection name must NOT revive a pre-drop handle.
+	if _, err := client.CreateCollection(ctx, collections.CollectionMeta{Name: "users"}); err != nil {
+		t.Fatalf("recreate CreateCollection: %v", err)
+	}
+	if _, _, err := client.GetManyHandle(ctx, handle, [][]byte{[]byte("k1")}); !isRemoteError(err, iwire.ErrCollectionNotFound) {
+		t.Fatalf("pre-drop handle after recreate err=%v want collection not found", err)
 	}
 }
 
