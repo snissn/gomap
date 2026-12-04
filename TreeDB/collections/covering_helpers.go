@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -918,6 +919,11 @@ func coveringIndexValueToFieldValueForFormat(format DocumentFormat, cv CoveringI
 		return FieldBool(cv.Bool), true
 	case ProjectedScalarInt64:
 		return FieldInt64(cv.Int64), true
+	case ProjectedScalarUint64:
+		if cv.Uint64 <= math.MaxInt64 {
+			return FieldInt64(int64(cv.Uint64)), true
+		}
+		return FieldFloat64(float64(cv.Uint64)), true
 	case ProjectedScalarFloat64:
 		return FieldFloat64(cv.Float64), true
 	case ProjectedScalarString:
@@ -937,6 +943,9 @@ func extractStoredDistinctValues(format DocumentFormat, current []byte, field st
 		if mat == nil {
 			return nil
 		}
+		if vals, ok := extractTemplateV1DistinctValues(current, field, mat.activeTemplateV1Resolver()); ok {
+			return vals
+		}
 		raw, err := mat.MaterializeJSONInto((*jsonScratch)[:0], current)
 		if err != nil {
 			return nil
@@ -946,6 +955,90 @@ func extractStoredDistinctValues(format DocumentFormat, current []byte, field st
 	default:
 		return extractJSONDistinctValues(current, field)
 	}
+}
+
+func extractTemplateV1DistinctValues(raw []byte, field string, resolver templateV1Resolver) ([]FieldValue, bool) {
+	root, err := parseTemplateV1StoredDocument(raw)
+	if err != nil {
+		return nil, false
+	}
+	segs := strings.Split(field, ".")
+	if len(segs) == 0 {
+		return nil, true
+	}
+	rawVal, found, err := templateV1ObjectFieldValue(root, segs[0], resolver)
+	if err != nil {
+		return nil, false
+	}
+	if !found || len(rawVal) == 0 {
+		return nil, true
+	}
+	pos := 0
+	cur, err := decodeTemplateV1Value(rawVal, &pos, resolver)
+	if err != nil {
+		return nil, false
+	}
+	for _, seg := range segs[1:] {
+		obj, ok := cur.(map[string]any)
+		if !ok {
+			return nil, true
+		}
+		next, exists := obj[seg]
+		if !exists {
+			return nil, true
+		}
+		cur = next
+	}
+	convertScalar := func(v any) (FieldValue, bool) {
+		switch x := v.(type) {
+		case nil:
+			return FieldNull(), true
+		case bool:
+			return FieldBool(x), true
+		case int64:
+			return FieldInt64(x), true
+		case uint64:
+			if x <= math.MaxInt64 {
+				return FieldInt64(int64(x)), true
+			}
+			return FieldFloat64(float64(x)), true
+		case float64:
+			if math.IsNaN(x) || math.IsInf(x, 0) {
+				return FieldValue{}, false
+			}
+			return FieldFloat64(x), true
+		case json.Number:
+			if i, ok := parseCanonicalDecimalInt64(x.String()); ok {
+				return FieldInt64(i), true
+			}
+			if f, err := x.Float64(); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
+				return FieldFloat64(f), true
+			}
+			return FieldValue{}, false
+		case string:
+			return FieldString(x), true
+		case []byte:
+			return FieldBinary(bytes.Clone(x)), true
+		default:
+			return FieldValue{}, false
+		}
+	}
+	if arr, ok := cur.([]any); ok {
+		out := make([]FieldValue, 0, len(arr))
+		for _, el := range arr {
+			fv, ok := convertScalar(el)
+			if !ok {
+				return nil, false
+			}
+			out = append(out, fv)
+		}
+		return out, true
+	}
+	fv, ok := convertScalar(cur)
+	if !ok {
+		return nil, false
+	}
+	return []FieldValue{fv}, true
 }
 
 func extractBSONDistinctValues(raw []byte, field string) []FieldValue {

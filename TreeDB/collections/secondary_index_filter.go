@@ -469,6 +469,11 @@ func projectedScalarToPartialScalar(v ProjectedScalar) (partialScalarValue, bool
 		return partialScalarValue{kind: partialScalarBool, b: v.Bool}, true
 	case ProjectedScalarInt64:
 		return partialScalarValue{kind: partialScalarInt64, i64: v.Int64}, true
+	case ProjectedScalarUint64:
+		if v.Uint64 <= math.MaxInt64 {
+			return partialScalarValue{kind: partialScalarInt64, i64: int64(v.Uint64)}, true
+		}
+		return partialScalarValue{kind: partialScalarFloat64, f64: float64(v.Uint64)}, true
 	case ProjectedScalarFloat64:
 		return partialScalarValue{kind: partialScalarFloat64, f64: v.Float64}, true
 	case ProjectedScalarString:

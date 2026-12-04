@@ -1,6 +1,7 @@
 package collections
 
 import (
+	"bytes"
 	"context"
 	"testing"
 )
@@ -100,6 +101,138 @@ func TestDocumentFilterTD1DBytesVsBase64String(t *testing.T) {
 		}
 		if len(recs) != 1 || string(recs[0].ID) != tc.wantID {
 			t.Fatalf("%s: got %d docs, want [%s]", tc.name, len(recs), tc.wantID)
+		}
+	}
+}
+
+func TestQueryRowsWithIndexes_Uint64ResidualFilter(t *testing.T) {
+	ctx := context.Background()
+	_, mgr := openRowSchemaTestDB(t)
+
+	meta := &CollectionMeta{
+		Name: "uint64_residual_f5",
+		Options: CollectionOptions{
+			Engine:         EngineRow,
+			DocumentFormat: DocumentFormatTemplateV1,
+			RowSchema: &RowSchema{
+				Columns: []RowColumnDef{
+					{Name: "k", Type: RowColInt64},
+					{Name: "u", Type: RowColUint64},
+				},
+			},
+		},
+		Indexes: []IndexDefinition{
+			{Name: "idx_k", Field: "k", ValueType: IndexValueInt64},
+		},
+	}
+	if _, err := mgr.CreateCollection(meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("uint64_residual_f5")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	const bigU64 uint64 = 9223372036854775808 // 2^63 (> math.MaxInt64)
+	if _, err := col.InsertRowBatch(
+		[][]byte{[]byte("r1"), []byte("r2")},
+		[][]RowValue{
+			{RowInt64(1), RowUint64(bigU64)},
+			{RowInt64(1), RowUint64(0)},
+		},
+	); err != nil {
+		t.Fatalf("InsertRowBatch: %v", err)
+	}
+
+	res, err := col.QueryRowsWithIndexes(ctx, IndexedRowQueryRequest{
+		Predicates: []IndexedScalarPredicate{
+			{IndexName: "idx_k", Op: IndexedPredicateEq, Value: int64(1)},
+		},
+		ResidualFilter: &IndexPartialFilter{
+			Conditions: []IndexPartialCondition{
+				{Field: "u", Op: IndexPartialOpGt, Value: int64(0)},
+			},
+		},
+		ProjectFields: []string{"k", "u"},
+	})
+	if err != nil {
+		t.Fatalf("QueryRowsWithIndexes: %v", err)
+	}
+	if len(res.Rows) != 1 {
+		t.Fatalf("got %d rows, want 1", len(res.Rows))
+	}
+	if string(res.Rows[0].ID) != "r1" {
+		t.Fatalf("got ID %q, want r1", res.Rows[0].ID)
+	}
+	gotU := res.Rows[0].Values[1]
+	if gotU.Kind != ProjectedScalarUint64 || gotU.Uint64 != bigU64 {
+		t.Fatalf("got u=%+v, want ProjectedScalarUint64(%d)", gotU, bigU64)
+	}
+}
+
+func TestDistinct_TemplateV1Bytes_CoveringAndFallbackParity(t *testing.T) {
+	ctx := context.Background()
+	_, mgr := openRowSchemaTestDB(t)
+
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name: "td1d_distinct_bytes_f5",
+		Options: CollectionOptions{
+			Engine:         EngineRow,
+			DocumentFormat: DocumentFormatTemplateV1,
+			RowSchema: &RowSchema{
+				Columns: []RowColumnDef{
+					{Name: "k", Type: RowColInt64},
+					{Name: "bin", Type: RowColBytes},
+				},
+			},
+		},
+		Indexes: []IndexDefinition{
+			{Name: "idx_bin", Field: "bin", ValueType: IndexValueBSONOrderedV2},
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("td1d_distinct_bytes_f5")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	if _, err := col.InsertRowBatch(
+		[][]byte{[]byte("d1")},
+		[][]RowValue{{RowInt64(1), RowBytes([]byte("abc"))}},
+	); err != nil {
+		t.Fatalf("InsertRowBatch: %v", err)
+	}
+
+	covRes, err := col.Distinct(ctx, "bin", DocumentFilter{}, DistinctOptions{})
+	if err != nil {
+		t.Fatalf("covering Distinct: %v", err)
+	}
+	if !covRes.Covering || covRes.PrimaryDocsRead != 0 {
+		t.Fatalf("expected covering Distinct, got %+v", covRes)
+	}
+
+	fbRes, err := col.Distinct(ctx, "bin", DocumentFilter{
+		Predicates: []FieldPredicate{{Field: "k", Op: FilterOpGt, Value: FieldInt64(0)}},
+	}, DistinctOptions{})
+	if err != nil {
+		t.Fatalf("fallback Distinct: %v", err)
+	}
+	if fbRes.Covering || fbRes.PrimaryDocsRead == 0 {
+		t.Fatalf("expected fallback Distinct, got %+v", fbRes)
+	}
+
+	for _, tc := range []struct {
+		name string
+		vals []FieldValue
+	}{
+		{"covering", covRes.Values},
+		{"fallback", fbRes.Values},
+	} {
+		if len(tc.vals) != 1 {
+			t.Fatalf("%s: got %d distinct values, want 1 (%+v)", tc.name, len(tc.vals), tc.vals)
+		}
+		if tc.vals[0].Kind != FieldValueBytes || !bytes.Equal(tc.vals[0].Bytes, []byte("abc")) {
+			t.Fatalf("%s: got %+v, want FieldValueBytes(abc)", tc.name, tc.vals[0])
 		}
 	}
 }

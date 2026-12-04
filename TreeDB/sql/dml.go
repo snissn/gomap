@@ -488,13 +488,17 @@ func buildTemplateV1PatchForRowColumn(op compiledUpdateOp) (collections.Template
 		}
 		return collections.PatchSetInt64(op.Path, op.Val.I64), nil
 	case collections.RowColUint64:
-		if op.Val.Kind != query.KindInt64 {
+		switch op.Val.Kind {
+		case query.KindUint64:
+			return collections.PatchSetUint64(op.Path, op.Val.U64), nil
+		case query.KindInt64:
+			if op.Val.I64 < 0 {
+				return collections.TemplateV1FieldPatch{}, fmt.Errorf("treedb/sql: column %q requires non-negative uint64", col.Name)
+			}
+			return collections.PatchSetUint64(op.Path, uint64(op.Val.I64)), nil
+		default:
 			return collections.TemplateV1FieldPatch{}, fmt.Errorf("treedb/sql: column %q requires uint64", col.Name)
 		}
-		if op.Val.I64 < 0 {
-			return collections.TemplateV1FieldPatch{}, fmt.Errorf("treedb/sql: column %q requires non-negative uint64", col.Name)
-		}
-		return collections.PatchSetUint64(op.Path, uint64(op.Val.I64)), nil
 	case collections.RowColFloat64:
 		switch op.Val.Kind {
 		case query.KindFloat64:
@@ -504,6 +508,8 @@ func buildTemplateV1PatchForRowColumn(op compiledUpdateOp) (collections.Template
 			return collections.PatchSetFloat64(op.Path, op.Val.F64), nil
 		case query.KindInt64:
 			return collections.PatchSetFloat64(op.Path, float64(op.Val.I64)), nil
+		case query.KindUint64:
+			return collections.PatchSetFloat64(op.Path, float64(op.Val.U64)), nil
 		default:
 			return collections.TemplateV1FieldPatch{}, fmt.Errorf("treedb/sql: column %q requires float64", col.Name)
 		}
