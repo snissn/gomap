@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"testing"
+
+	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 func TestDocumentFilterTD1DBytesVsBase64String(t *testing.T) {
@@ -260,5 +262,44 @@ func TestDistinct_TemplateV1ArrayIndexTraversal(t *testing.T) {
 	}
 	if len(res.Values) != 1 || res.Values[0].Kind != FieldValueInt64 || res.Values[0].Int64 != 10 {
 		t.Fatalf("Distinct(a.[0]) = %+v, want [10]", res.Values)
+	}
+}
+
+func TestDocumentFilterBSONBinarySubtypeEquality(t *testing.T) {
+	ctx := context.Background()
+	_, mgr := openRowSchemaTestDB(t)
+
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name:    "bson_bin_subtype_f5",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatBSON},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("bson_bin_subtype_f5")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	docSub0, err := bson.Marshal(bson.D{{Key: "val", Value: bson.Binary{Subtype: 0, Data: []byte("abc")}}})
+	if err != nil {
+		t.Fatalf("Marshal sub0: %v", err)
+	}
+	docSub128, err := bson.Marshal(bson.D{{Key: "val", Value: bson.Binary{Subtype: 128, Data: []byte("abc")}}})
+	if err != nil {
+		t.Fatalf("Marshal sub128: %v", err)
+	}
+	if _, err := col.Insert([]byte("d0"), docSub0); err != nil {
+		t.Fatalf("Insert d0: %v", err)
+	}
+	if _, err := col.Insert([]byte("d128"), docSub128); err != nil {
+		t.Fatalf("Insert d128: %v", err)
+	}
+	cnt, err := col.CountDocuments(ctx, DocumentFilter{
+		Predicates: []FieldPredicate{{Field: "val", Op: FilterOpEq, Value: FieldBinary([]byte("abc"))}},
+	}, CountOptions{})
+	if err != nil {
+		t.Fatalf("CountDocuments: %v", err)
+	}
+	if cnt.Count != 1 {
+		t.Fatalf("got count=%d, want 1 (only subtype 0)", cnt.Count)
 	}
 }

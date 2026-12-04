@@ -130,15 +130,23 @@ type compiledOrderBy struct {
 	nullsLast bool
 }
 
+type coveringNumericSchemaKind uint8
+
+const (
+	coveringNumericUnknown coveringNumericSchemaKind = iota
+	coveringNumericUint64
+	coveringNumericFloat64
+)
+
 type coveringLoweringInfo struct {
-	kind           collections.CoveringIndexQueryKind
-	keyCount       int
-	aggOps         []AggOp
-	distinctCol    string
-	targetSlotIdx  int
-	targetIsUint64 bool
-	groupIsUint64  []bool
-	aggIsUint64    bool
+	kind              collections.CoveringIndexQueryKind
+	keyCount          int
+	aggOps            []AggOp
+	distinctCol       string
+	targetSlotIdx     int
+	targetNumericKind coveringNumericSchemaKind
+	groupNumericKinds []coveringNumericSchemaKind
+	aggNumericKind    coveringNumericSchemaKind
 }
 
 type pkRangeSpec struct {
@@ -1840,39 +1848,47 @@ func (cp *CompiledPlan) tryPlanCoveringIndex(meta collections.CollectionMeta) bo
 			targetSlotIdx = cp.slotIndex[wantTargetField]
 		}
 
-		isUint64Field := func(field string) bool {
+		numericKindForField := func(field string) coveringNumericSchemaKind {
 			if field == "" || cp.col == nil {
-				return false
+				return coveringNumericUnknown
 			}
-			rs := cp.col.Meta().Options.RowSchema
-			if rs == nil {
-				return false
-			}
-			for _, c := range rs.Columns {
-				if c.Name == field {
-					return c.Type == collections.RowColUint64
+			meta := cp.col.Meta()
+			if rs := meta.Options.RowSchema; rs != nil {
+				for _, c := range rs.Columns {
+					if c.Name == field {
+						switch c.Type {
+						case collections.RowColUint64:
+							return coveringNumericUint64
+						case collections.RowColFloat64:
+							return coveringNumericFloat64
+						}
+					}
 				}
+				return coveringNumericUnknown
 			}
-			return false
+			if meta.Options.DocumentFormat == collections.DocumentFormatTemplateV1 {
+				return coveringNumericUnknown
+			}
+			return coveringNumericFloat64
 		}
-		var groupIsUint64 []bool
+		var groupNumericKinds []coveringNumericSchemaKind
 		if len(wantGroupFields) > 0 {
-			groupIsUint64 = make([]bool, len(wantGroupFields))
+			groupNumericKinds = make([]coveringNumericSchemaKind, len(wantGroupFields))
 			for i, gf := range wantGroupFields {
-				groupIsUint64[i] = isUint64Field(gf)
+				groupNumericKinds[i] = numericKindForField(gf)
 			}
 		}
 
 		cp.coveringReq = &req
 		cp.coveringPlan = &coveringLoweringInfo{
-			kind:           wantKind,
-			keyCount:       len(wantGroupFields),
-			aggOps:         wantAggOps,
-			distinctCol:    wantDistinctCol,
-			targetSlotIdx:  targetSlotIdx,
-			targetIsUint64: isUint64Field(wantTargetField),
-			groupIsUint64:  groupIsUint64,
-			aggIsUint64:    isUint64Field(wantTargetField),
+			kind:              wantKind,
+			keyCount:          len(wantGroupFields),
+			aggOps:            wantAggOps,
+			distinctCol:       wantDistinctCol,
+			targetSlotIdx:     targetSlotIdx,
+			targetNumericKind: numericKindForField(wantTargetField),
+			groupNumericKinds: groupNumericKinds,
+			aggNumericKind:    numericKindForField(wantTargetField),
 		}
 		cp.explain.Route = RouteCoveringIndex
 		cp.explain.SelectedIndexes = []string{idx.Name}

@@ -148,7 +148,12 @@ func (cp *CompiledPlan) execCoveringIndex(ctx context.Context, stats *ExecutionS
 		stats.GroupsCreated = 1
 		val := NullValue()
 		if res.HasScalar {
-			val = valueFromCoveringIndexValueForSchema(res.Scalar, info.targetIsUint64)
+			var ok bool
+			val, ok = valueFromCoveringIndexValueForSchema(res.Scalar, info.targetNumericKind)
+			if !ok {
+				stats.Route = RouteParallelProjectedScan
+				return cp.execParallelProjectedScan(ctx, stats)
+			}
 		}
 		tuples := [][]Value{{val}}
 		return cp.finalizeGroupedTuples(ctx, tuples, stats)
@@ -160,7 +165,11 @@ func (cp *CompiledPlan) execCoveringIndex(ctx context.Context, stats *ExecutionS
 		staged := make([]stagedRow, 0, initCap)
 		seen := make(map[uint64][]Value, initCap)
 		for _, dv := range res.DistinctValues {
-			v := valueFromCoveringIndexValueForSchema(dv, info.targetIsUint64)
+			v, ok := valueFromCoveringIndexValueForSchema(dv, info.targetNumericKind)
+			if !ok {
+				stats.Route = RouteParallelProjectedScan
+				return cp.execParallelProjectedScan(ctx, stats)
+			}
 			if v.Kind == KindMissing {
 				v = NullValue()
 			}
@@ -201,8 +210,15 @@ func (cp *CompiledPlan) execCoveringIndex(ctx context.Context, stats *ExecutionS
 		for _, g := range res.Groups {
 			tup := make([]Value, info.keyCount+len(info.aggOps))
 			for k := 0; k < info.keyCount && k < len(g.Keys); k++ {
-				isU64 := k < len(info.groupIsUint64) && info.groupIsUint64[k]
-				kv := valueFromCoveringIndexValueForSchema(g.Keys[k], isU64)
+				numKind := coveringNumericUnknown
+				if k < len(info.groupNumericKinds) {
+					numKind = info.groupNumericKinds[k]
+				}
+				kv, ok := valueFromCoveringIndexValueForSchema(g.Keys[k], numKind)
+				if !ok {
+					stats.Route = RouteParallelProjectedScan
+					return cp.execParallelProjectedScan(ctx, stats)
+				}
 				if kv.Kind == KindMissing {
 					kv = NullValue()
 				}
@@ -214,13 +230,23 @@ func (cp *CompiledPlan) execCoveringIndex(ctx context.Context, stats *ExecutionS
 					tup[info.keyCount+ai] = Int64Value(g.Count)
 				case AggMin:
 					if g.HasMin {
-						tup[info.keyCount+ai] = valueFromCoveringIndexValueForSchema(g.Min, info.aggIsUint64)
+						v, ok := valueFromCoveringIndexValueForSchema(g.Min, info.aggNumericKind)
+						if !ok {
+							stats.Route = RouteParallelProjectedScan
+							return cp.execParallelProjectedScan(ctx, stats)
+						}
+						tup[info.keyCount+ai] = v
 					} else {
 						tup[info.keyCount+ai] = NullValue()
 					}
 				case AggMax:
 					if g.HasMax {
-						tup[info.keyCount+ai] = valueFromCoveringIndexValueForSchema(g.Max, info.aggIsUint64)
+						v, ok := valueFromCoveringIndexValueForSchema(g.Max, info.aggNumericKind)
+						if !ok {
+							stats.Route = RouteParallelProjectedScan
+							return cp.execParallelProjectedScan(ctx, stats)
+						}
+						tup[info.keyCount+ai] = v
 					} else {
 						tup[info.keyCount+ai] = NullValue()
 					}
@@ -2695,10 +2721,17 @@ func (cp *CompiledPlan) enforceMaxResultBytes(rows []Row) error {
 	return nil
 }
 
-func valueFromCoveringIndexValueForSchema(cv collections.CoveringIndexValue, isUint64Col bool) Value {
+func valueFromCoveringIndexValueForSchema(cv collections.CoveringIndexValue, kind coveringNumericSchemaKind) (Value, bool) {
 	v := ValueFromCoveringIndexValue(cv)
-	if v.Kind == KindUint64 && !isUint64Col {
-		return Float64Value(float64(v.U64))
+	if v.Kind == KindUint64 {
+		switch kind {
+		case coveringNumericUint64:
+			return v, true
+		case coveringNumericFloat64:
+			return Float64Value(float64(v.U64)), true
+		default:
+			return Value{}, false
+		}
 	}
-	return v
+	return v, true
 }

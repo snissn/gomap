@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/snissn/gomap/TreeDB/collections"
+	backenddb "github.com/snissn/gomap/TreeDB/db"
 	"github.com/snissn/gomap/TreeDB/query"
 )
 
@@ -253,5 +254,78 @@ func TestUint64RowSchemaFilterGroupByAndIndexPushdown(t *testing.T) {
 	})
 	if len(canonGB.Rows) != 1 || canonGB.Rows[0].Values[1].I64 != 2 {
 		t.Fatalf("GROUP BY int64(5) vs uint64(5) got %+v, want 1 group with count=2", canonGB.Rows)
+	}
+}
+
+func TestCoveringDistinctSchemalessTemplateV1Uint64Fallback(t *testing.T) {
+	ctx := context.Background()
+	rawDB, err := backenddb.Open(backenddb.Options{Dir: t.TempDir(), Durability: backenddb.DurabilityWALOffRelaxed})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer rawDB.Close()
+	mgr := collections.NewCollectionManager(rawDB)
+	defer mgr.Close()
+
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "schemaless_u64_cov_f5",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatTemplateV1},
+		Indexes: []collections.IndexDefinition{
+			{Name: "idx_v", Field: "v", ValueType: collections.IndexValueBSONOrderedV2},
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("schemaless_u64_cov_f5")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	const u1 uint64 = 9223372036854775809
+	const u2 uint64 = 9223372036854775810
+	d1, err := collections.EncodeTemplateV1Document([]string{"v"}, []any{int64(1)})
+	if err != nil {
+		t.Fatalf("EncodeTemplateV1Document d1: %v", err)
+	}
+	d2, err := collections.EncodeTemplateV1Document([]string{"v"}, []any{int64(2)})
+	if err != nil {
+		t.Fatalf("EncodeTemplateV1Document d2: %v", err)
+	}
+	if _, err := col.Insert([]byte("d1"), d1); err != nil {
+		t.Fatalf("Insert d1: %v", err)
+	}
+	if _, err := col.Insert([]byte("d2"), d2); err != nil {
+		t.Fatalf("Insert d2: %v", err)
+	}
+	if _, _, _, err := col.UpdateTemplateV1Patch([]byte("d1"), []collections.TemplateV1FieldPatch{collections.PatchSetUint64("v", u1)}); err != nil {
+		t.Fatalf("PatchTemplateV1 d1: %v", err)
+	}
+	if _, _, _, err := col.UpdateTemplateV1Patch([]byte("d2"), []collections.TemplateV1FieldPatch{collections.PatchSetUint64("v", u2)}); err != nil {
+		t.Fatalf("PatchTemplateV1 d2: %v", err)
+	}
+
+	compiled, err := query.Compile(col, mgr, query.QueryPlan{
+		CollectionName: "schemaless_u64_cov_f5",
+		Distinct:       true,
+		PostProject:    []query.NamedExpr{{Name: "v", Expr: query.Field("v")}},
+	}, query.QueryOptions{NullSemantics: query.NullSemanticsSQL})
+	if err != nil {
+		t.Fatalf("Compile DISTINCT: %v", err)
+	}
+	res, err := compiled.Execute(ctx)
+	if err != nil {
+		t.Fatalf("Execute DISTINCT: %v", err)
+	}
+	if len(res.Rows) != 2 {
+		t.Fatalf("got %d distinct rows, want 2: %+v", len(res.Rows), res.Rows)
+	}
+	got := map[uint64]bool{}
+	for _, r := range res.Rows {
+		if r.Values[0].Kind != query.KindUint64 {
+			t.Fatalf("got kind %v, want KindUint64", r.Values[0].Kind)
+		}
+		got[r.Values[0].U64] = true
+	}
+	if !got[u1] || !got[u2] {
+		t.Fatalf("got distinct uint64s %v, want {%d, %d}", got, u1, u2)
 	}
 }
