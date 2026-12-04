@@ -5,6 +5,7 @@ import (
 	"math"
 	"math/big"
 	"sync"
+	"sync/atomic"
 
 	"github.com/snissn/gomap/TreeDB/collections"
 )
@@ -484,9 +485,13 @@ func newPairHashSet(initCap int) *pairHashSet {
 	if initCap < 64 {
 		initCap = 64
 	}
+	c := 64
+	for c < initCap {
+		c <<= 1
+	}
 	return &pairHashSet{
-		tags:    make([]uint8, initCap),
-		slotIdx: make([]int32, initCap),
+		tags:    make([]uint8, c),
+		slotIdx: make([]int32, c),
 	}
 }
 
@@ -607,9 +612,11 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 	var (
 		scanCount   int64
 		scanMu      sync.Mutex
+		usedMem     atomic.Int64
 		fallbackHit bool
 		fallbackMu  sync.Mutex
 	)
+	const pairEntryBytes = 24 // 16B pairHashKV + ~8B table/tag overhead
 
 	_, err := cp.col.ScanProjectedColumnsParallel(ctx, cp.columnarFields, collections.ColumnarBatchScanOptions{
 		Workers:        workers,
@@ -651,6 +658,10 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 
 		ws := workerStates[workerID]
 		if ws == nil {
+			initBytes := int64(pairHashPartitions) * 64 * 5
+			if maxMem > 0 && usedMem.Add(initBytes) > maxMem {
+				return ErrMemoryLimitExceeded
+			}
 			ws = &workerPairState{}
 			for pi := 0; pi < pairHashPartitions; pi++ {
 				ws.parts[pi] = newPairHashSet(64)
@@ -677,6 +688,7 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 		ks := kCol.Int64s
 		vs := vCol.Int64s
 		needCountStar := len(p.countStarAggIdxs) > 0
+		var newPairs int64
 
 		insertRow := func(r int) {
 			k := ks[r]
@@ -685,12 +697,20 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 				ws.counts[k]++
 			}
 			h := fmix64(fmix64(uint64(k)) ^ fmix64(uint64(v)))
-			ws.parts[h&(pairHashPartitions-1)].insertWithHash(k, v, h)
+			if ws.parts[h&(pairHashPartitions-1)].insertWithHash(k, v, h) {
+				newPairs++
+			}
 		}
 
 		if matched != nil {
-			for _, r := range matched {
+			for i, r := range matched {
 				insertRow(r)
+				if i&1023 == 1023 && maxMem > 0 && newPairs > 0 {
+					if usedMem.Add(newPairs*pairEntryBytes) > maxMem {
+						return ErrMemoryLimitExceeded
+					}
+					newPairs = 0
+				}
 			}
 		} else {
 			vis := batch.Visible
@@ -699,6 +719,17 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 					continue
 				}
 				insertRow(r)
+				if r&1023 == 1023 && maxMem > 0 && newPairs > 0 {
+					if usedMem.Add(newPairs*pairEntryBytes) > maxMem {
+						return ErrMemoryLimitExceeded
+					}
+					newPairs = 0
+				}
+			}
+		}
+		if maxMem > 0 && newPairs > 0 {
+			if usedMem.Add(newPairs*pairEntryBytes) > maxMem {
+				return ErrMemoryLimitExceeded
 			}
 		}
 		return nil
