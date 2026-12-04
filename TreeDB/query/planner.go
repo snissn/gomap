@@ -201,6 +201,8 @@ func Compile(col *collections.Collection, resolver CollectionResolver, plan Quer
 		return nil, fmt.Errorf("%w: Having requires GroupBy", ErrUnsupportedPlan)
 	}
 
+	plan = rewriteQueryPlanForExecution(plan)
+
 	cp := &CompiledPlan{
 		col:             col,
 		resolver:        resolver,
