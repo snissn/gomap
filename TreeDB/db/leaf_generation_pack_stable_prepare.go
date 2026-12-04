@@ -13,6 +13,7 @@ import (
 	"unsafe"
 
 	"github.com/snissn/gomap/TreeDB/internal/retainedalloc"
+	"github.com/snissn/gomap/TreeDB/internal/stableio"
 
 	"github.com/snissn/gomap/TreeDB/internal/durabilitycut"
 	"github.com/snissn/gomap/TreeDB/internal/rootpublication"
@@ -438,7 +439,7 @@ func cleanupLeafGenerationPackStablePreparedSegmentsWithCustody(parent *os.File,
 		// deletion namespace durably and keeps cleanup idempotent.
 		if err := durabilitycut.EmitPath(durabilitycut.BeforeDeletionDirectorySync, durabilitycut.ResourceOuterLeaf, diagnosticDir, diagnosticDir); err != nil {
 			errs = append(errs, errors.Join(err, ErrRecoveryRequired))
-		} else if err := parent.Sync(); err != nil {
+		} else if err := stableio.SyncDirectory(parent); err != nil {
 			errs = append(errs, errors.Join(err, ErrRecoveryRequired))
 		} else if err := durabilitycut.EmitPath(durabilitycut.AfterDeletionDirectorySync, durabilitycut.ResourceOuterLeaf, diagnosticDir, diagnosticDir); err != nil {
 			errs = append(errs, errors.Join(err, ErrRecoveryRequired))

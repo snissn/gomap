@@ -12,6 +12,7 @@ import (
 
 	"github.com/snissn/gomap/TreeDB/internal/durabilitycut"
 	"github.com/snissn/gomap/TreeDB/internal/rootpublication"
+	"github.com/snissn/gomap/TreeDB/internal/stableio"
 )
 
 // The segment phase can publish new manifests. Its old recovery capture is
@@ -389,7 +390,7 @@ func (s *leafGenerationManifestStore) deleteRevisionLocked(f leafManifestRevisio
 	if err := durabilitycut.EmitPath(durabilitycut.BeforeDeletionDirectorySync, durabilitycut.ResourceOuterLeaf, s.leafDir, s.leafDir); err != nil {
 		return s.ambiguous(err)
 	}
-	if err := s.parent.Sync(); err != nil {
+	if err := stableio.SyncDirectory(s.parent); err != nil {
 		return s.ambiguous(err)
 	}
 	if err := durabilitycut.EmitPath(durabilitycut.AfterDeletionDirectorySync, durabilitycut.ResourceOuterLeaf, s.leafDir, s.leafDir); err != nil {

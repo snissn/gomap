@@ -1,4 +1,4 @@
-//go:build !unix && !windows && !js
+//go:build !unix && !windows && !js && !wasip1
 
 package lockfile
 
