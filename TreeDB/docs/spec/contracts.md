@@ -1071,7 +1071,54 @@ lifetime while giving each worker its own zero-lock plan cache and scratch
 buffers. Both the parent projector and every clone must be closed when
 finished.
 
-## Row-primary layout, projected column sidecars, and binary-row formats
+## First-class `CollectionEngine` presets, row-primary layout, projected column sidecars, and binary-row formats
+
+`CollectionOptions.Engine` (`options.engine`) declares a collection's
+first-class engine preset without changing the underlying `ColumnStoreConfig`
+or engine storage format:
+
+- `EngineDefault` (`""`, omitted): legacy backward-compatible metadata whose
+  empty `DocumentFormat` defaults to `DocumentFormatJSON` and whose effective
+  engine is inferred deterministically.
+- `EngineDocument` (`"document"`) and `EngineRow` (`"row"`): row-primary
+  collections (`PrimaryLayoutRow`). An omitted `DocumentFormat` defaults to
+  `DocumentFormatTemplateV1` (explicit `"json"`, `"template-v1"`, and `"bson"`
+  are preserved verbatim). Rejects `PrimaryLayoutColumnShredded` and enabled
+  `ColumnStore` configurations with non-full `RetainedPayload`.
+- `EngineColumn` (`"column"`): column-shredded analytical collection
+  (`PrimaryLayoutColumnShredded`). Requires an enabled `ColumnStore` with
+  non-full `RetainedPayload` (`"non-column"` or `"none"`), and rejects
+  `PrimaryLayoutRow`, `ColumnSidecars`, and `RetainedPayload = "full"`.
+- `EngineHybrid` (`"hybrid"`): row-primary HTAP collection (`PrimaryLayoutRow`)
+  with projected typed column sidecars. An omitted `DocumentFormat` defaults to
+  `DocumentFormatTemplateV1`. Requires `ColumnSidecars` or an enabled
+  `ColumnStore` with `RetainedPayload = "full"`, and rejects
+  `PrimaryLayoutColumnShredded`.
+- `EngineVector` (`"vector"`): vector-oriented collection supporting either
+  `PrimaryLayoutRow` (with or without projected `ColumnSidecars`) or
+  `PrimaryLayoutColumnShredded` (with non-full `ColumnStore`), while rejecting
+  internally conflicting layout/sidecar/typed-column combinations.
+
+`ParseCollectionEngine` parses explicit engine names case-insensitively and
+fails closed on empty strings, `"kv"`, and unknown names. Validated option
+constructors (`NewDocumentCollectionOptions`, `NewRowCollectionOptions`,
+`NewColumnCollectionOptions`, `NewHybridCollectionOptions`,
+`NewVectorCollectionOptions`, and `CollectionOptionsForEngine`) build
+canonical `CollectionOptions` for each preset. `CreateCollection` compares
+`CollectionOptions.Engine` as part of schema equality so re-creating an
+existing collection with a different explicit engine (for example
+`EngineDocument` vs `EngineRow`) fails closed instead of succeeding as an
+idempotent no-op. Unknown `options.engine` values fail closed before any
+catalog or command-WAL write.
+
+`InferCollectionEngine(meta)` and `StorageLayoutSummary.Engine` resolve the
+effective engine with deterministic precedence:
+
+1. Explicit `meta.Options.Engine` (normalized lowercase) when non-empty.
+2. `PrimaryLayoutColumnShredded`: `EngineVector` if `len(meta.VectorIndexes) > 0`, else `EngineColumn`.
+3. `HasColumnSidecars`: `EngineHybrid`.
+4. `len(meta.VectorIndexes) > 0`: `EngineVector`.
+5. Otherwise: `EngineDocument`.
 
 `CollectionOptions.PrimaryLayout` declares whether a collection stores full
 primary documents in its primary B+Tree (`PrimaryLayoutRow = "row"`, the
@@ -1095,7 +1142,7 @@ matching `DocumentFormat`:
 
 Explicit encoding mismatches on `ColumnRetainedPayloadFull` are rejected at
 normalization time, while an empty `RetainedPayloadEncoding` defaults from
-`DocumentFormat`. `Collection.StorageLayoutSummary()` reports the effective
+`DocumentFormat`. `Collection.StorageLayoutSummary()` reports the effective `Engine`,
 `PrimaryLayout`, `DocumentFormat`, `HasColumnSidecars`, column and aggregate
 counts, and retained-payload policy/encoding.
 

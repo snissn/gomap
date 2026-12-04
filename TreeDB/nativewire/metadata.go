@@ -52,22 +52,28 @@ func appendCollectionHandleRefPayload(dst []byte, handle CollectionHandle) []byt
 	return binary.AppendUvarint(dst, uint64(handle))
 }
 
+func collectionMetaNeedsV7(meta collections.CollectionMeta) bool {
+	if len(meta.TextIndexes) != 0 ||
+		meta.Options.Engine != "" ||
+		meta.Options.PrimaryLayout != "" ||
+		meta.Options.ColumnSidecars != nil {
+		return true
+	}
+	for _, idx := range meta.Indexes {
+		if indexDefinitionHasExtendedOptions(idx) || len(idx.Components) > 1 {
+			return true
+		}
+	}
+	return false
+}
+
 func encodeCollectionMeta(meta collections.CollectionMeta) ([]byte, error) {
 	for _, def := range meta.VectorIndexes {
 		if def.Strategy != collections.VectorIndexStrategyColumnGraph {
 			return nil, invalidMetadata("vector index %q requires an explicit column_graph strategy", def.Name)
 		}
 	}
-	needsV7 := len(meta.TextIndexes) != 0
-	if !needsV7 {
-		for _, idx := range meta.Indexes {
-			if indexDefinitionHasExtendedOptions(idx) || len(idx.Components) > 1 {
-				needsV7 = true
-				break
-			}
-		}
-	}
-	if needsV7 {
+	if collectionMetaNeedsV7(meta) {
 		payload, err := collections.EncodeCatalogCreateCollectionCommandWALPayload(meta)
 		if err != nil {
 			return nil, invalidMetadata("%v", err)
@@ -1507,7 +1513,8 @@ func normalizeClientCollectionMeta(meta collections.CollectionMeta) (collections
 			return collections.CollectionMeta{}, err
 		}
 	}
-	if meta.Options.ColumnStore != nil {
+	needsV7 := collectionMetaNeedsV7(meta)
+	if !needsV7 && meta.Options.ColumnStore != nil {
 		raw, err := collections.EncodeColumnStoreWireConfigV1(meta.Name, meta.Options.ColumnStore, true)
 		if err != nil {
 			return collections.CollectionMeta{}, invalidMetadata("%v", err)
@@ -1531,14 +1538,22 @@ func normalizeClientCollectionMeta(meta collections.CollectionMeta) (collections
 		}
 		meta = normalized
 	}
-	if len(meta.TextIndexes) != 0 {
+	if needsV7 {
 		payload, err := collections.EncodeCatalogCreateCollectionCommandWALPayload(meta)
 		if err != nil {
-			return collections.CollectionMeta{}, invalidMetadata("%v", err)
+			code := iwire.ErrInvalidCommand
+			if errors.Is(err, backenddb.ErrNativeSemanticUnsupported) {
+				code = iwire.ErrUnsupportedFeature
+			}
+			return collections.CollectionMeta{}, fmt.Errorf("%w: %w", protocolError(code, "collection_meta"), err)
 		}
 		meta, err = collections.DecodeCatalogCreateCollectionCommandWALPayload(payload, true)
 		if err != nil {
-			return collections.CollectionMeta{}, invalidMetadata("%v", err)
+			code := iwire.ErrInvalidCommand
+			if errors.Is(err, backenddb.ErrNativeSemanticUnsupported) {
+				code = iwire.ErrUnsupportedFeature
+			}
+			return collections.CollectionMeta{}, fmt.Errorf("%w: %w", protocolError(code, "collection_meta"), err)
 		}
 	}
 	return meta, nil

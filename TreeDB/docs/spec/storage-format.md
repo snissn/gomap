@@ -5236,9 +5236,46 @@ See [collections-document-formats.md](collections-document-formats.md) for the
 complete wire and storage specification, including arbitrary non-NUL UTF-8 field
 names and backward compatibility with unslotted `TD1D` and `kind = 9` objects.
 
-### Collection Primary Layout and Projected Column Sidecar Metadata
+### Collection Engine Preset, Primary Layout, and Projected Column Sidecar Metadata
 
-Collection metadata under `options` supports an explicit `primary_layout` field:
+Collection metadata under `options` supports an explicit `engine` field
+(`CollectionOptions.Engine`, JSON key `"engine"`, omitted when empty):
+
+- `""` (omitted, legacy compatibility default): preserves legacy behavior
+  (empty `document_format` resolves to `"json"`; effective engine is inferred
+  by `InferCollectionEngine` in order: `column_shredded` + vector indexes ->
+  `"vector"`, `column_shredded` -> `"column"`, column sidecars -> `"hybrid"`,
+  vector indexes -> `"vector"`, otherwise `"document"`).
+- `"document"` (`EngineDocument`) / `"row"` (`EngineRow`): defaults empty
+  `primary_layout` to `"row"` and empty `document_format` to `"template-v1"`
+  (preserving explicit `"json"`, `"template-v1"`, or `"bson"`). Rejects
+  `primary_layout: "column_shredded"` or enabled `column_store` with non-full
+  `retained_payload`.
+- `"column"` (`EngineColumn`): defaults empty `primary_layout` to
+  `"column_shredded"`. Requires enabled `column_store` with non-full
+  `retained_payload` (`"non-column"` or `"none"`); rejects `primary_layout: "row"`,
+  `options.column_sidecars`, and `retained_payload: "full"`.
+- `"hybrid"` (`EngineHybrid`): defaults empty `primary_layout` to `"row"` and
+  empty `document_format` to `"template-v1"`. Requires `options.column_sidecars`
+  or enabled `column_store` with `retained_payload: "full"`; rejects
+  `primary_layout: "column_shredded"`.
+- `"vector"` (`EngineVector`): permits `"row"` (with or without projected
+  sidecars) or `"column_shredded"` (with non-full `column_store`), rejecting
+  internally conflicting layout/sidecar/typed-column flags.
+- Any other value (including `"kv"`): rejected fail-closed during metadata
+  normalization before catalog or command-WAL mutation.
+
+Over `nativewire`, collection metadata carrying non-empty `options.engine`,
+non-empty `options.primary_layout`, or non-nil `options.column_sidecars` is
+encoded using collection metadata wire version `7` (canonical command-WAL
+catalog payload), while legacy metadata without v7 fields retains existing
+`v5`/`v6` wire encoding.
+
+`StorageLayoutSummary` exposes the effective `engine` (`StorageLayoutSummary.Engine`)
+alongside `primary_layout`, `document_format`, `has_column_sidecars`, column
+and aggregate counts, and retained-payload policy/encoding.
+
+Collection metadata under `options` also supports an explicit `primary_layout` field:
 
 - `""` (omitted, legacy compatibility default): row-primary unless a shredded
   typed-column layout (`retained_payload: "non-column"` or `"none"`) is

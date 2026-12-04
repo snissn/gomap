@@ -1016,3 +1016,182 @@ func mustEncodeIndexDefinitionForTest(t *testing.T, def collections.IndexDefinit
 	}
 	return b
 }
+
+func TestCollectionMetaEngineV7RoundTrip(t *testing.T) {
+	cols := []collections.ColumnStoreColumn{
+		{Name: "row_id", Path: "row_id", ValueType: collections.ColumnStoreValueInt64, Owner: collections.TypedStorageOwnerColumnPart},
+		{Name: "kind", Path: "kind", ValueType: collections.ColumnStoreValueString, Dictionary: true, Owner: collections.TypedStorageOwnerColumnPart},
+	}
+
+	// Legacy plain metadata must remain on wire version 5.
+	legacyRaw, err := encodeCollectionMeta(collections.CollectionMeta{Name: "legacy_v5"})
+	if err != nil {
+		t.Fatalf("encodeCollectionMeta(legacy): %v", err)
+	}
+	if ver, _, err := readUvarint(legacyRaw); err != nil || ver != 5 {
+		t.Fatalf("legacy wire version=%d err=%v, want 5", ver, err)
+	}
+
+	docOpts, err := collections.NewDocumentCollectionOptions(collections.DocumentFormatDefault)
+	if err != nil {
+		t.Fatal(err)
+	}
+	docJSONOpts, err := collections.NewDocumentCollectionOptions(collections.DocumentFormatJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rowOpts, err := collections.NewRowCollectionOptions(collections.DocumentFormatBSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	colOpts, err := collections.NewColumnCollectionOptions(collections.EnginePresetConfig{
+		Columns:         cols,
+		RetainedPayload: collections.ColumnRetainedPayloadNonColumn,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hybOpts, err := collections.NewHybridCollectionOptions(collections.EnginePresetConfig{
+		Columns: cols,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	vecOpts, err := collections.NewVectorCollectionOptions(collections.EnginePresetConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	v7Cases := []collections.CollectionMeta{
+		{Name: "eng_doc", Options: docOpts},
+		{Name: "eng_doc_json", Options: docJSONOpts},
+		{Name: "eng_row", Options: rowOpts},
+		{Name: "eng_col", Options: colOpts},
+		{Name: "eng_hyb", Options: hybOpts},
+		{
+			Name:    "eng_vec",
+			Options: vecOpts,
+			VectorIndexes: []collections.VectorIndexDefinition{{
+				Name:       "emb",
+				Field:      "embedding",
+				Dimensions: 4,
+				Metric:     collections.VectorMetricCosine,
+				Strategy:   collections.VectorIndexStrategyColumnGraph,
+			}},
+		},
+		{
+			Name:    "layout_only",
+			Options: collections.CollectionOptions{PrimaryLayout: collections.PrimaryLayoutRow},
+		},
+		{
+			Name: "sidecars_only",
+			Options: collections.CollectionOptions{
+				ColumnSidecars: &collections.ProjectedColumnSidecarsConfig{Columns: cols},
+			},
+		},
+	}
+
+	for _, tc := range v7Cases {
+		t.Run("wire/"+tc.Name, func(t *testing.T) {
+			raw, err := encodeCollectionMeta(tc)
+			if err != nil {
+				t.Fatalf("encodeCollectionMeta(%s): %v", tc.Name, err)
+			}
+			ver, _, err := readUvarint(raw)
+			if err != nil || ver != 7 {
+				t.Fatalf("wire version=%d err=%v, want 7", ver, err)
+			}
+			decoded, err := decodeCollectionMetaForPurpose(raw, true)
+			if err != nil {
+				t.Fatalf("decodeCollectionMetaForPurpose(%s): %v", tc.Name, err)
+			}
+			want, err := collections.NormalizeCollectionMetaV1(tc)
+			if err != nil {
+				t.Fatalf("NormalizeCollectionMetaV1(%s): %v", tc.Name, err)
+			}
+			if !reflect.DeepEqual(decoded, want) {
+				t.Fatalf("decoded mismatch:\ngot:  %+v\nwant: %+v", decoded, want)
+			}
+		})
+	}
+
+	// Live Client/Server CreateCollection + ListCollections round-trip across all 5 engines.
+	client, mgr, _ := serveCommandWALCollectionPipe(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if err := client.Hello(ctx); err != nil {
+		t.Fatalf("Hello: %v", err)
+	}
+
+	// Reject invalid engine fail-closed before crossing catalog/WAL.
+	if _, err := client.CreateCollection(ctx, collections.CollectionMeta{
+		Name:    "bad_eng",
+		Options: collections.CollectionOptions{Engine: collections.CollectionEngine("kv")},
+	}); nativeCodeOf(err) != iwire.ErrInvalidCommand {
+		t.Fatalf("invalid engine err=%v code=%d, want ErrInvalidCommand", err, nativeCodeOf(err))
+	}
+
+	expected := make(map[string]collections.CollectionMeta, len(v7Cases))
+	for _, tc := range v7Cases {
+		created, err := client.CreateCollection(ctx, tc)
+		if err != nil {
+			t.Fatalf("client.CreateCollection(%s): %v", tc.Name, err)
+		}
+		wantNorm, err := collections.NormalizeCollectionMetaV1(tc)
+		if err != nil {
+			t.Fatalf("NormalizeCollectionMetaV1(%s): %v", tc.Name, err)
+		}
+		if created.Options.Engine != wantNorm.Options.Engine ||
+			created.Options.PrimaryLayout != wantNorm.Options.PrimaryLayout ||
+			created.Options.DocumentFormat != wantNorm.Options.DocumentFormat {
+			t.Fatalf("CreateCollection(%s) options mismatch: got=(engine=%q layout=%q format=%q) want=(engine=%q layout=%q format=%q)",
+				tc.Name,
+				created.Options.Engine, created.Options.PrimaryLayout, created.Options.DocumentFormat,
+				wantNorm.Options.Engine, wantNorm.Options.PrimaryLayout, wantNorm.Options.DocumentFormat)
+		}
+		local, err := mgr.OpenCollection(tc.Name)
+		if err != nil {
+			t.Fatalf("mgr.OpenCollection(%s): %v", tc.Name, err)
+		}
+		want := local.Meta()
+		createdNorm, err := collections.NormalizeCollectionMetaV1(created)
+		if err != nil {
+			t.Fatalf("NormalizeCollectionMetaV1(created %s): %v", tc.Name, err)
+		}
+		wantCanon, err := collections.NormalizeCollectionMetaV1(want)
+		if err != nil {
+			t.Fatalf("NormalizeCollectionMetaV1(want %s): %v", tc.Name, err)
+		}
+		if !reflect.DeepEqual(createdNorm, wantCanon) {
+			t.Fatalf("CreateCollection(%s) mismatch vs durable meta:\ngot:  %+v\nwant: %+v", tc.Name, createdNorm, wantCanon)
+		}
+		if tc.Options.Engine != "" || tc.Options.PrimaryLayout != "" {
+			if !reflect.DeepEqual(created, want) {
+				t.Fatalf("CreateCollection(%s) exact v7 mismatch:\ngot:  %+v\nwant: %+v", tc.Name, created, want)
+			}
+		}
+		expected[tc.Name] = wantCanon
+	}
+
+	listed, err := client.ListCollections(ctx)
+	if err != nil {
+		t.Fatalf("ListCollections: %v", err)
+	}
+	if len(listed) != len(expected) {
+		t.Fatalf("ListCollections len=%d, want %d", len(listed), len(expected))
+	}
+	for _, got := range listed {
+		want, ok := expected[got.Name]
+		if !ok {
+			t.Fatalf("unexpected listed collection %q", got.Name)
+		}
+		gotNorm, err := collections.NormalizeCollectionMetaV1(got)
+		if err != nil {
+			t.Fatalf("NormalizeCollectionMetaV1(listed %s): %v", got.Name, err)
+		}
+		if !reflect.DeepEqual(gotNorm, want) {
+			t.Fatalf("ListCollections(%s) mismatch:\ngot:  %+v\nwant: %+v", got.Name, gotNorm, want)
+		}
+	}
+}
