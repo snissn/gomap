@@ -1625,7 +1625,7 @@ func openTreeDBTarget(ctx context.Context, cfg config) (*benchTarget, error) {
 		nativeServer = nativewire.NewServer(nativewire.ServerOptions{
 			Collections:      manager,
 			Backend:          db,
-			MaxScanDocuments: max(1, cfg.Documents),
+			MaxScanDocuments: max(1, cfg.Documents, cfg.Tier1Ops, 2000),
 		})
 	}
 

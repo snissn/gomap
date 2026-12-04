@@ -5,8 +5,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"math/rand"
-	"strconv"
 	"sync"
 	"time"
 
@@ -653,18 +651,17 @@ func runTier1NativeWirePhases(ctx context.Context, cfg config, target *benchTarg
 		switch phaseName {
 		case tier1PhaseUpdateInc:
 			phase, err = measureTreeDBProfiledPhaseWithBudget(target, profiler, cfg, tier1PhaseUpdateInc, ops, func(sample func(time.Duration), shouldStop func() bool) error {
+				mut := collections.DocumentMutation{
+					Ops: []collections.FieldMutation{
+						{Op: collections.FieldOpInc, Path: "tier1_counter", Value: collections.FieldInt64(1)},
+					},
+				}
 				for i := 0; i < ops; i++ {
 					if i > 0 && shouldStop() {
 						break
 					}
 					ordinal := benchmarkDocumentOrdinal(i, 41, cfg.Documents)
 					id := nativeWireMongoPrimaryID(cfg.DocumentShape, ordinal)
-					mut := collections.DocumentMutation{
-						Ops: []collections.FieldMutation{
-							{Op: collections.FieldOpInc, Path: "score", Value: collections.FieldFloat64(1.5)},
-							{Op: collections.FieldOpSet, Path: "tier1_tag", Value: collections.FieldString("inc")},
-						},
-					}
 					begin := time.Now()
 					res, err := client.MutateDocument(ctx, ref, id, mut, collections.MutateOptions{})
 					sample(time.Since(begin))
@@ -680,20 +677,25 @@ func runTier1NativeWirePhases(ctx context.Context, cfg config, target *benchTarg
 
 		case tier1PhaseFindAndModify:
 			phase, err = measureTreeDBProfiledPhaseWithBudget(target, profiler, cfg, tier1PhaseFindAndModify, ops, func(sample func(time.Duration), shouldStop func() bool) error {
+				mut := collections.DocumentMutation{
+					Ops: []collections.FieldMutation{
+						{Op: collections.FieldOpInc, Path: "tier1_seq", Value: collections.FieldInt64(1)},
+					},
+				}
 				for i := 0; i < ops; i++ {
 					if i > 0 && shouldStop() {
 						break
 					}
 					ordinal := benchmarkDocumentOrdinal(i, 43, cfg.Documents)
-					email := benchmarkEmail(ordinal)
-					mut := collections.DocumentMutation{
-						Ops: []collections.FieldMutation{
-							{Op: collections.FieldOpInc, Path: "score", Value: collections.FieldFloat64(1.0)},
-						},
+					var pred collections.FieldPredicate
+					if cfg.DocumentShape != documentShapeYCSB && cfg.SecondaryIndexes >= 1 {
+						pred = collections.FieldPredicate{Field: "email", Op: collections.FilterOpEq, Value: collections.FieldString(benchmarkEmail(ordinal))}
+					} else {
+						pred = collections.FieldPredicate{Field: "_id", Op: collections.FilterOpEq, Value: collections.FieldString(benchmarkIDForShape(cfg.DocumentShape, ordinal))}
 					}
 					req := collections.FindAndModifyRequest{
 						Filter: collections.DocumentFilter{
-							Predicates: []collections.FieldPredicate{{Field: "email", Op: collections.FilterOpEq, Value: collections.FieldString(email)}},
+							Predicates: []collections.FieldPredicate{pred},
 						},
 						Mutation:  &mut,
 						ReturnNew: true,
@@ -704,23 +706,22 @@ func runTier1NativeWirePhases(ctx context.Context, cfg config, target *benchTarg
 					if err != nil {
 						return err
 					}
-					if !res.Found {
-						return fmt.Errorf("nativewire %s missing email=%s", tier1PhaseFindAndModify, email)
+					if !res.Found || len(res.Document) == 0 {
+						return fmt.Errorf("nativewire %s missing or empty doc ordinal=%d", tier1PhaseFindAndModify, ordinal)
 					}
 				}
 				return nil
 			})
 
 		case tier1PhaseCountFiltered:
-			n := min(ops, 200)
-			phase, err = measureTreeDBProfiledPhaseWithBudget(target, profiler, cfg, tier1PhaseCountFiltered, n, func(sample func(time.Duration), shouldStop func() bool) error {
-				for i := 0; i < n; i++ {
+			phase, err = measureTreeDBProfiledPhaseWithBudget(target, profiler, cfg, tier1PhaseCountFiltered, ops, func(sample func(time.Duration), shouldStop func() bool) error {
+				for i := 0; i < ops; i++ {
 					if i > 0 && shouldStop() {
 						break
 					}
-					city := benchmarkCity(i)
+					age := int64(18 + (i % 60))
 					filter := collections.DocumentFilter{
-						Predicates: []collections.FieldPredicate{{Field: "city", Op: collections.FilterOpEq, Value: collections.FieldString(city)}},
+						Predicates: []collections.FieldPredicate{{Field: "age", Op: collections.FilterOpEq, Value: collections.FieldInt64(age)}},
 					}
 					begin := time.Now()
 					_, err := client.CountDocuments(ctx, ref, filter, collections.CountOptions{})
@@ -733,9 +734,8 @@ func runTier1NativeWirePhases(ctx context.Context, cfg config, target *benchTarg
 			})
 
 		case tier1PhaseEstimatedCount:
-			n := min(ops, 500)
-			phase, err = measureTreeDBProfiledPhaseWithBudget(target, profiler, cfg, tier1PhaseEstimatedCount, n, func(sample func(time.Duration), shouldStop func() bool) error {
-				for i := 0; i < n; i++ {
+			phase, err = measureTreeDBProfiledPhaseWithBudget(target, profiler, cfg, tier1PhaseEstimatedCount, ops, func(sample func(time.Duration), shouldStop func() bool) error {
+				for i := 0; i < ops; i++ {
 					if i > 0 && shouldStop() {
 						break
 					}
@@ -745,27 +745,32 @@ func runTier1NativeWirePhases(ctx context.Context, cfg config, target *benchTarg
 					if err != nil {
 						return err
 					}
-					if cnt <= 0 {
-						return fmt.Errorf("nativewire %s count=%d want >0", tier1PhaseEstimatedCount, cnt)
+					if cnt != int64(cfg.Documents) {
+						return fmt.Errorf("nativewire %s=%d want %d", tier1PhaseEstimatedCount, cnt, cfg.Documents)
 					}
 				}
 				return nil
 			})
 
 		case tier1PhaseDistinctIndexed:
-			n := min(ops, 200)
-			phase, err = measureTreeDBProfiledPhaseWithBudget(target, profiler, cfg, tier1PhaseDistinctIndexed, n, func(sample func(time.Duration), shouldStop func() bool) error {
-				for i := 0; i < n; i++ {
+			phase, err = measureTreeDBProfiledPhaseWithBudget(target, profiler, cfg, tier1PhaseDistinctIndexed, ops, func(sample func(time.Duration), shouldStop func() bool) error {
+				filter := collections.DocumentFilter{
+					Predicates: []collections.FieldPredicate{
+						{Field: "age", Op: collections.FilterOpGte, Value: collections.FieldInt64(25)},
+						{Field: "age", Op: collections.FilterOpLte, Value: collections.FieldInt64(35)},
+					},
+				}
+				for i := 0; i < ops; i++ {
 					if i > 0 && shouldStop() {
 						break
 					}
 					begin := time.Now()
-					res, err := client.Distinct(ctx, ref, "city", collections.DocumentFilter{}, collections.DistinctOptions{})
+					res, err := client.Distinct(ctx, ref, "age", filter, collections.DistinctOptions{})
 					sample(time.Since(begin))
 					if err != nil {
 						return err
 					}
-					if len(res.Values) == 0 {
+					if len(res.Values) == 0 && cfg.Documents > 0 {
 						return fmt.Errorf("nativewire %s returned 0 values", tier1PhaseDistinctIndexed)
 					}
 				}
@@ -801,38 +806,37 @@ func runTier1NativeWirePhases(ctx context.Context, cfg config, target *benchTarg
 			})
 
 		case tier1PhaseDropRecreate:
-			n := min(ops, 50)
 			scratchName := cfg.Database + ".tier1_drop_scratch"
-			phase, err = measureTreeDBProfiledPhaseWithBudget(target, profiler, cfg, tier1PhaseDropRecreate, n, func(sample func(time.Duration), shouldStop func() bool) error {
-				seedIDs := make([][]byte, 10)
-				seedDocs := make([][]byte, 10)
-				for j := 0; j < 10; j++ {
-					seedIDs[j] = nativeWireMongoPrimaryID(cfg.DocumentShape, j)
-					var encErr error
-					seedDocs[j], encErr = nativeWireStoredDocumentWithExtra(cfg.TreeDBDocumentFormat, cfg.DocumentShape, 0, j, nil, nil, nil)
-					if encErr != nil {
-						return encErr
-					}
+			_, _ = client.DropCollection(ctx, scratchName)
+			seedIDs := make([][]byte, 16)
+			seedDocs := make([][]byte, 16)
+			for j := 0; j < 16; j++ {
+				idStr := fmt.Sprintf("%d", j)
+				seedIDs[j] = []byte(idStr)
+				rawJSON := fmt.Sprintf(`{"_id":%q,"v":"drop-test"}`, idStr)
+				var encErr error
+				seedDocs[j], encErr = encodeNativeWireScratchDoc(cfg.TreeDBDocumentFormat, rawJSON)
+				if encErr != nil {
+					return nil, encErr
 				}
-				for i := 0; i < n; i++ {
+			}
+			meta := collections.CollectionMeta{
+				Name:    scratchName,
+				Options: treeDBBenchmarkCollectionOptions(cfg),
+			}
+			phase, err = measureTreeDBProfiledPhaseWithBudget(target, profiler, cfg, tier1PhaseDropRecreate, ops, func(sample func(time.Duration), shouldStop func() bool) error {
+				for i := 0; i < ops; i++ {
 					if i > 0 && shouldStop() {
 						break
 					}
 					begin := time.Now()
-					if _, err := client.DropCollection(ctx, scratchName); err != nil {
-						return err
-					}
-					meta := collections.CollectionMeta{
-						Name:    scratchName,
-						Options: treeDBBenchmarkCollectionOptions(cfg),
-						Indexes: []collections.IndexDefinition{
-							{Name: "email_1", Field: "email", ValueType: collections.IndexValueString},
-						},
-					}
 					if _, err := client.CreateCollection(ctx, meta); err != nil {
 						return err
 					}
 					if _, err := client.InsertBatch(ctx, scratchName, cfg.TreeDBDocumentFormat, seedIDs, seedDocs, nativewire.AckVisible); err != nil {
+						return err
+					}
+					if _, err := client.DropCollection(ctx, scratchName); err != nil {
 						return err
 					}
 					sample(time.Since(begin))
@@ -870,21 +874,18 @@ func runTier1NativeWirePhases(ctx context.Context, cfg config, target *benchTarg
 			compPool.Close()
 
 		case tier1PhaseUpdateExtended:
-			n := min(ops, 500)
-			phase, err = measureTreeDBProfiledPhaseWithBudget(target, profiler, cfg, tier1PhaseUpdateExtended, n, func(sample func(time.Duration), shouldStop func() bool) error {
-				sliceLimit := 4
-				for i := 0; i < n; i++ {
+			phase, err = measureTreeDBProfiledPhaseWithBudget(target, profiler, cfg, tier1PhaseUpdateExtended, ops, func(sample func(time.Duration), shouldStop func() bool) error {
+				for i := 0; i < ops; i++ {
 					if i > 0 && shouldStop() {
 						break
 					}
-					ordinal := benchmarkDocumentOrdinal(i, 59, cfg.Documents)
+					ordinal := benchmarkDocumentOrdinal(i, 53, cfg.Documents)
 					id := nativeWireMongoPrimaryID(cfg.DocumentShape, ordinal)
 					mut := collections.DocumentMutation{
 						Ops: []collections.FieldMutation{
-							{Op: collections.FieldOpMul, Path: "score", Value: collections.FieldFloat64(1.0)},
-							{Op: collections.FieldOpMin, Path: "age", Value: collections.FieldInt64(99)},
+							{Op: collections.FieldOpMin, Path: "tier1_min", Value: collections.FieldInt64(int64(1000 - (i % 500)))},
+							{Op: collections.FieldOpMax, Path: "tier1_max", Value: collections.FieldInt64(int64(i % 500))},
 							{Op: collections.FieldOpCurrentDate, Path: "tier1_ts"},
-							{Op: collections.FieldOpPush, Path: "tags", HasEach: true, Values: []collections.FieldValue{collections.FieldString("t" + strconv.Itoa(i%16))}, Slice: &sliceLimit},
 						},
 					}
 					begin := time.Now()
@@ -901,25 +902,23 @@ func runTier1NativeWirePhases(ctx context.Context, cfg config, target *benchTarg
 			})
 
 		case tier1PhaseFindAndModifyRemoveSrt:
-			n := min(ops, 200)
 			queueName := cfg.Database + ".tier1_queue_scratch"
 			_, _ = client.DropCollection(ctx, queueName)
 			if _, err := client.CreateCollection(ctx, collections.CollectionMeta{
 				Name:    queueName,
 				Options: treeDBBenchmarkCollectionOptions(cfg),
 				Indexes: []collections.IndexDefinition{
-					{Name: "priority_1", Field: "priority", ValueType: collections.IndexValueInt64},
+					{Name: "priority_1", Field: "priority", ValueType: collections.IndexValueBSONOrderedV2},
 				},
 			}); err != nil {
 				return nil, err
 			}
-			qIDs := make([][]byte, n)
-			qDocs := make([][]byte, n)
-			rng := rand.New(rand.NewSource(42))
-			for j := 0; j < n; j++ {
+			qIDs := make([][]byte, ops)
+			qDocs := make([][]byte, ops)
+			for j := 0; j < ops; j++ {
 				idStr := fmt.Sprintf("job-%06d", j)
 				qIDs[j] = []byte(idStr)
-				rawJSON := fmt.Sprintf(`{"_id":%q,"priority":%d,"state":"queued"}`, idStr, rng.Intn(1000))
+				rawJSON := fmt.Sprintf(`{"_id":%q,"priority":%d}`, idStr, ops-j)
 				var encErr error
 				qDocs[j], encErr = encodeNativeWireScratchDoc(cfg.TreeDBDocumentFormat, rawJSON)
 				if encErr != nil {
@@ -930,21 +929,22 @@ func runTier1NativeWirePhases(ctx context.Context, cfg config, target *benchTarg
 				return nil, err
 			}
 			qRef := nativewire.CollectionNameRef(queueName)
-			phase, err = measureTreeDBProfiledPhaseWithBudget(target, profiler, cfg, tier1PhaseFindAndModifyRemoveSrt, n, func(sample func(time.Duration), shouldStop func() bool) error {
-				for i := 0; i < n; i++ {
+			phase, err = measureTreeDBProfiledPhaseWithBudget(target, profiler, cfg, tier1PhaseFindAndModifyRemoveSrt, ops, func(sample func(time.Duration), shouldStop func() bool) error {
+				for i := 0; i < ops; i++ {
 					if i > 0 && shouldStop() {
 						break
 					}
 					begin := time.Now()
 					res, err := client.FindAndModify(ctx, qRef, collections.FindAndModifyRequest{
-						Sort:   &collections.FindAndModifySort{Field: "priority", Descending: false},
-						Remove: true,
+						Sort:             &collections.FindAndModifySort{Field: "priority", Descending: false},
+						Remove:           true,
+						MaxScanDocuments: ops,
 					})
 					sample(time.Since(begin))
 					if err != nil {
 						return err
 					}
-					if !res.Found {
+					if !res.Found || len(res.Document) == 0 {
 						return fmt.Errorf("nativewire %s queue unexpectedly empty at op %d", tier1PhaseFindAndModifyRemoveSrt, i)
 					}
 				}
@@ -953,42 +953,35 @@ func runTier1NativeWirePhases(ctx context.Context, cfg config, target *benchTarg
 			_, _ = client.DropCollection(ctx, queueName)
 
 		case tier1PhaseRetryableWrites:
-			n := min(ops, 500)
 			var sid [16]byte
 			binary.LittleEndian.PutUint64(sid[0:8], 0x5452454544425257)
 			binary.LittleEndian.PutUint64(sid[8:16], uint64(time.Now().UnixNano()))
-			phase, err = measureTreeDBProfiledPhaseWithBudget(target, profiler, cfg, tier1PhaseRetryableWrites, n*2, func(sample func(time.Duration), shouldStop func() bool) error {
-				for i := 0; i < n; i++ {
+			mut := collections.DocumentMutation{
+				Ops: []collections.FieldMutation{
+					{Op: collections.FieldOpInc, Path: "tier1_retry_counter", Value: collections.FieldInt64(1)},
+				},
+			}
+			phase, err = measureTreeDBProfiledPhaseWithBudget(target, profiler, cfg, tier1PhaseRetryableWrites, ops, func(sample func(time.Duration), shouldStop func() bool) error {
+				var txnNumber int64
+				for i := 0; i < ops; i++ {
 					if i > 0 && shouldStop() {
 						break
 					}
-					ordinal := benchmarkDocumentOrdinal(i, 61, cfg.Documents)
+					pairIdx := i / 2
+					if i%2 == 0 {
+						txnNumber = int64(pairIdx + 1)
+					}
+					ordinal := benchmarkDocumentOrdinal(pairIdx, 59, cfg.Documents)
 					id := nativeWireMongoPrimaryID(cfg.DocumentShape, ordinal)
-					mut := collections.DocumentMutation{
-						Ops: []collections.FieldMutation{
-							{Op: collections.FieldOpInc, Path: "score", Value: collections.FieldFloat64(1.0)},
-						},
-					}
-					rctx := nativewire.WithRetryWriteKey(ctx, sid, int64(i+1), 0)
-					// First attempt (execute)
+					rctx := nativewire.WithRetryWriteKey(ctx, sid, txnNumber, 0)
 					begin := time.Now()
-					res1, err := client.MutateDocument(rctx, ref, id, mut, collections.MutateOptions{})
+					res, err := client.MutateDocument(rctx, ref, id, mut, collections.MutateOptions{})
 					sample(time.Since(begin))
 					if err != nil {
 						return err
 					}
-					if res1.MatchedCount != 1 {
-						return fmt.Errorf("nativewire %s matched=%d want 1", tier1PhaseRetryableWrites, res1.MatchedCount)
-					}
-					// Second attempt (0-alloc idempotent replay)
-					begin = time.Now()
-					res2, err := client.MutateDocument(rctx, ref, id, mut, collections.MutateOptions{})
-					sample(time.Since(begin))
-					if err != nil {
-						return err
-					}
-					if res2.MatchedCount != 1 {
-						return fmt.Errorf("nativewire %s replay matched=%d want 1", tier1PhaseRetryableWrites, res2.MatchedCount)
+					if res.MatchedCount != 1 {
+						return fmt.Errorf("nativewire %s matched=%d want 1", tier1PhaseRetryableWrites, res.MatchedCount)
 					}
 				}
 				return nil
@@ -1013,7 +1006,7 @@ func runTier1DirectPhases(ctx context.Context, cfg config, target *benchTarget, 
 	srv := nativewire.NewServer(nativewire.ServerOptions{
 		Collections:      target.collections,
 		Backend:          target.db,
-		MaxScanDocuments: max(1, cfg.Documents),
+		MaxScanDocuments: max(1, cfg.Documents, cfg.Tier1Ops, 2000),
 	})
 	defer func() { _ = srv.Close() }()
 
