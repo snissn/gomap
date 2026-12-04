@@ -199,6 +199,11 @@ func ExportPITRBackup(db *DB, archiveDir string) (PITRManifest, error) {
 		if err := validatePITRWALCoverage(walFrames, baseLSN, maxLSN); err != nil {
 			return PITRManifest{}, fmt.Errorf("treedb: pitr export WAL coverage gap after base LSN %d: %w", baseLSN, err)
 		}
+		if ok, err := pitrRangeRIDsAvailable(stageDir, db, walFrames, baseLSN+1, maxLSN); err != nil {
+			return PITRManifest{}, err
+		} else if !ok {
+			return PITRManifest{}, fmt.Errorf("%w: post-base WAL range [%d..%d] references missing value-log RID", ErrPITRInvalidArchive, baseLSN+1, maxLSN)
+		}
 	}
 
 	sort.Slice(files, func(i, j int) bool {
@@ -1049,9 +1054,17 @@ func syncDirTreeBottomUpPITR(root string) error {
 }
 
 func pitrHistoricalRIDsAvailable(stageDir string, sourceDB *DB, frames []commandWALV2PhysicalFrame, baseLSN uint64) (bool, error) {
+	return pitrRangeRIDsAvailable(stageDir, sourceDB, frames, 1, baseLSN)
+}
+
+func pitrRangeRIDsAvailable(stageDir string, sourceDB *DB, frames []commandWALV2PhysicalFrame, minLSN, maxLSN uint64) (bool, error) {
 	needRIDs := make(map[uint64]struct{})
 	for i := range frames {
-		if frames[i].Envelope.LSN > baseLSN {
+		lsn := frames[i].Envelope.LSN
+		if lsn < minLSN {
+			continue
+		}
+		if lsn > maxLSN {
 			break
 		}
 		for _, rid := range frames[i].RequiredRIDs {
