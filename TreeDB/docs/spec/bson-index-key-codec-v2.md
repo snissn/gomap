@@ -29,13 +29,18 @@ The second byte is the ordered type tag:
 | null | `0x10` |
 | numeric | `0x20` |
 | UTF-8 string | `0x30` |
+| binary (`[]byte`, native TD1D/Go extension) | `0x50` |
 | ObjectID | `0x70` |
 | bool | `0x80` |
 | DateTime | `0x90` |
 | Timestamp | `0xa0` |
 
-Missing and null are deliberately distinct. Unsupported values, including
-embedded documents, arrays, binary, MinKey, and MaxKey, fail closed.
+Missing and null are deliberately distinct. Native Go/`TD1D` byte slices
+(`[]byte` / `templateV1KindBytes`) encode under tag `0x50` (between UTF-8 string
+`0x30` and ObjectID `0x70`, matching BSON comparison order and keeping binary
+values distinct from base64 strings in unique and secondary indexes). Raw BSON
+values of unsupported types—including embedded documents, arrays, raw
+`bson.TypeBinary`, MinKey, and MaxKey—continue to fail closed.
 
 ## Numeric normalization
 
@@ -69,13 +74,17 @@ text, so exact Decimal128 `0.1` sorts before binary Double `0.1`.
 ## Variable and fixed-width payloads
 
 Strings preserve UTF-8 byte order. A zero byte is escaped as `00 ff` and the
-string terminator is `00 00`. ObjectID stores 12 raw bytes. Bool stores `00` or
+string terminator is `00 00`. Native binary (`0x50`) preserves raw unsigned byte
+order using the same prefix-free zero-byte escaping (`00` -> `00 ff`) and
+`00 00` terminator without UTF-8 validation (arbitrary non-UTF-8 and NUL bytes
+are allowed); its descending form is the bitwise complement of the complete
+ascending component (beginning with `0x4d 0xaf`). ObjectID stores 12 raw bytes. Bool stores `00` or
 `01`. DateTime stores signed milliseconds with the sign bit flipped. Timestamp
 stores seconds then ordinal as two unsigned big-endian 32-bit words.
 
 Malformed raw BSON, invalid UTF-8, non-canonical numeric coefficients,
 unterminated components, invalid fixed-width payloads, and components exceeding
-1 MiB are rejected. String and document-ID escape growth is counted before
+1 MiB are rejected. String, native-binary, and document-ID escape growth is counted before
 append, so embedded NUL bytes cannot cross that bound through expansion.
 Finite numeric coefficients are limited to 2,048 decimal digits and normalized
 decimal exponents to the inclusive range `[-10000, 10000]`; decoding applies

@@ -66,6 +66,11 @@ func ScalarString(v string) ProjectedScalar {
 	return ProjectedScalar{Kind: ProjectedScalarString, Bytes: []byte(v)}
 }
 
+// ScalarBytes constructs a ProjectedScalar representing raw binary bytes.
+func ScalarBytes(v []byte) ProjectedScalar {
+	return ProjectedScalar{Kind: ProjectedScalarBytes, Bytes: v}
+}
+
 // ScalarFilterLeaf is a value-typed scalar predicate evaluated directly on
 // []ProjectedScalar with zero heap allocations per row.
 type ScalarFilterLeaf struct {
@@ -376,7 +381,7 @@ func projectedScalarsEqual(a, b ProjectedScalar) bool {
 			return a.Int64 == b.Int64
 		case ProjectedScalarFloat64:
 			return a.Float64 == b.Float64
-		case ProjectedScalarString:
+		case ProjectedScalarString, ProjectedScalarBytes:
 			return bytes.Equal(a.Bytes, b.Bytes)
 		default:
 			return false
@@ -426,7 +431,7 @@ func compareComparableScalars(a, b ProjectedScalar) (int, bool) {
 				return 1, true
 			}
 			return 0, true
-		case ProjectedScalarString:
+		case ProjectedScalarString, ProjectedScalarBytes:
 			return bytes.Compare(a.Bytes, b.Bytes), true
 		default:
 			return 0, false
@@ -449,8 +454,10 @@ func scalarSortRank(k ProjectedScalarKind) int {
 		return 2
 	case ProjectedScalarString:
 		return 3
-	case ProjectedScalarOther:
+	case ProjectedScalarBytes:
 		return 4
+	case ProjectedScalarOther:
+		return 5
 	default:
 		return 0
 	}
@@ -561,7 +568,7 @@ func (e *topKEntry) assignFrom(docID []byte, keys []ProjectedScalar) {
 	// the per-worker RowFieldProjector never aliases or corrupts heap entries.
 	totalStr := 0
 	for i := range keys {
-		if keys[i].Kind == ProjectedScalarString {
+		if keys[i].Kind == ProjectedScalarString || keys[i].Kind == ProjectedScalarBytes {
 			totalStr += len(keys[i].Bytes)
 		}
 	}
@@ -572,7 +579,7 @@ func (e *topKEntry) assignFrom(docID []byte, keys []ProjectedScalar) {
 	}
 	for i := range keys {
 		sv := keys[i]
-		if sv.Kind == ProjectedScalarString {
+		if sv.Kind == ProjectedScalarString || sv.Kind == ProjectedScalarBytes {
 			start := len(e.strBuf)
 			e.strBuf = append(e.strBuf, sv.Bytes...)
 			sv.Bytes = e.strBuf[start:len(e.strBuf)]
@@ -2040,7 +2047,7 @@ func buildMaterializedRows(
 			}
 			vals := make([]ProjectedScalar, len(slots))
 			for i, sv := range slots {
-				if sv.Kind == ProjectedScalarString && len(sv.Bytes) > 0 {
+				if (sv.Kind == ProjectedScalarString || sv.Kind == ProjectedScalarBytes) && len(sv.Bytes) > 0 {
 					sv.Bytes = bytes.Clone(sv.Bytes)
 				}
 				vals[i] = sv

@@ -284,6 +284,7 @@ type updateBatchItem struct {
 	bsonSet                       bsonSetUpdate
 	hasBSONSet                    bool
 	allowTemplateV1StoredDocument bool
+	trustedRowSchema              bool
 }
 
 func newBSONSetUpdateBatchItem(documentID []byte, spec bsonSetUpdate) updateBatchItem {
@@ -400,6 +401,7 @@ func collectionPlannerOptionsForDB(db *backenddb.DB, meta CollectionMeta) (colle
 		db:                      db,
 		allowArrayValuesInIndex: meta.Options.AllowArrayValuesInIndex,
 		documentFormat:          documentFormat,
+		rowSchema:               meta.Options.RowSchema,
 		dataStoragePolicy:       dataPolicy,
 		indexStateStoragePolicy: indexStatePolicy,
 	}, nil
@@ -517,6 +519,9 @@ type Collection struct {
 
 	onlineVectorStateMu sync.Mutex
 	onlineVectorState   *onlineVectorCollectionState
+
+	rowSchemaCompiled atomic.Pointer[compiledRowSchema]
+	rowTemplateID     atomic.Uint64
 }
 
 // CollectionDocumentScanStats describes the most recent ScanDocumentsFunc
@@ -585,6 +590,16 @@ func (m *StoredDocumentJSONMaterializer) Close() error {
 	m.nativeRead = nil
 	m.templateResolver = nil
 	return closeFn()
+}
+
+func (m *StoredDocumentJSONMaterializer) activeTemplateV1Resolver() templateV1Resolver {
+	if m == nil {
+		return nil
+	}
+	if m.nativeRead != nil {
+		return m.nativeRead.templateResolver(func(uint64) error { return nil })
+	}
+	return m.templateResolver
 }
 
 // DocumentFormat returns the collection storage format this materializer was
@@ -1305,6 +1320,9 @@ type CollectionOptions struct {
 	// preserves legacy backward-compatible inference and defaults.
 	Engine         CollectionEngine `json:"engine,omitempty"`
 	DocumentFormat DocumentFormat   `json:"document_format,omitempty"`
+	// RowSchema declares an optional strict column schema for EngineRow and
+	// EngineHybrid collections backed by native binary TD1D storage.
+	RowSchema *RowSchema `json:"row_schema,omitempty"`
 	// PrimaryLayout declares whether the collection stores full primary rows
 	// ("row") or column-shredded parts ("column_shredded"). Empty defaults to
 	// row-primary unless a shredded ColumnStore is explicitly configured.
@@ -5635,15 +5653,28 @@ func (c *Collection) canUseCommandWALIndexedInsertBuffer(meta CollectionMeta, fo
 		return false
 	}
 	switch normalizedDocumentFormat(format) {
-	case DocumentFormatJSON, DocumentFormatBSON:
+	case DocumentFormatJSON, DocumentFormatBSON, DocumentFormatTemplateV1:
 		return true
 	default:
 		return false
 	}
 }
 
-func (c *Collection) canBufferCommandWALIndexedInsertBatch(meta CollectionMeta, format DocumentFormat, commandWALIntent *backenddb.CommandWALIntent, documentCount int) bool {
+func templateV1BatchHasInputEnvelope(documents [][]byte) bool {
+	for _, doc := range documents {
+		if len(doc) >= 4 && doc[0] == 'T' && doc[1] == 'D' && doc[2] == '1' && doc[3] == 'I' {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *Collection) canBufferCommandWALIndexedInsertBatch(meta CollectionMeta, format DocumentFormat, commandWALIntent *backenddb.CommandWALIntent, documents [][]byte) bool {
+	documentCount := len(documents)
 	if documentCount <= 0 || !c.canUseCommandWALIndexedInsertBuffer(meta, format, commandWALIntent) {
+		return false
+	}
+	if normalizedDocumentFormat(format) == DocumentFormatTemplateV1 && templateV1BatchHasInputEnvelope(documents) {
 		return false
 	}
 	return documentCount < DefaultIndexedWriteMemtableDirectBatchDocuments ||
@@ -12470,6 +12501,10 @@ func (c *Collection) insertBatchWithStats(ids, documents [][]byte) ([][]byte, Co
 // EncodeDocument calls on the same encoder can then emit compact TD1D stored
 // documents directly instead of hash-addressed TD1H insert documents.
 func (c *Collection) InsertBatchWithTemplateV1Encoder(ids, documents [][]byte, encoder *TemplateV1Encoder) ([][]byte, error) {
+	return c.insertBatchWithTemplateV1EncoderTrusted(ids, documents, encoder, false)
+}
+
+func (c *Collection) insertBatchWithTemplateV1EncoderTrusted(ids, documents [][]byte, encoder *TemplateV1Encoder, trustedRowSchema bool) ([][]byte, error) {
 	if encoder == nil {
 		return nil, errors.New("collections: template-v1 encoder cannot be nil")
 	}
@@ -12481,8 +12516,13 @@ func (c *Collection) InsertBatchWithTemplateV1Encoder(ids, documents [][]byte, e
 	admissionState := c.lockCollectionCommandWALAdmission()
 	admission := &admissionState
 	defer admission.unlock()
-	resultIDs, err := c.insertBatchSchemaLocked(ids, documents, false, encoder, admission)
-	if err == nil {
+	needResultIDs := !trustedRowSchema || len(c.currentMeta().VectorIndexes) > 0
+	resultIDs, err := c.insertBatchWithCommandWALIntentSchemaLocked(ids, documents, false, encoder, nil, insertBatchExecutionOptions{
+		admission:        admission,
+		returnResultIDs:  needResultIDs,
+		trustedRowSchema: trustedRowSchema,
+	})
+	if err == nil && len(resultIDs) > 0 {
 		err = commitAmbiguousError("InsertBatchWithTemplateV1Encoder vector index maintenance", c.notifyVectorIndexesUpsert(resultIDs))
 	}
 	return resultIDs, c.invalidateVectorIndexCoverageOnAcceptedMutation(err)
@@ -12772,6 +12812,7 @@ type insertBatchExecutionOptions struct {
 	returnResultIDs          bool
 	insertStats              *CollectionInsertStats
 	trustedFloat32Projection *trustedFloat32Projection
+	trustedRowSchema         bool
 	prepared                 *PreparedInsertBatch
 	templateEncoder          *TemplateV1Encoder
 	rawCommandDocuments      [][]byte
@@ -13421,7 +13462,7 @@ func (c *Collection) insertBatchOnceWithLockState(
 	commandWALNoIndexBufferEnabled := c.canUseCommandWALNoIndexInsertBuffer(meta, plannerOptions.documentFormat, commandWALIntent)
 	commandWALNoIndexBufferedMode := c.canBufferCommandWALNoIndexInsertBatch(meta, plannerOptions.documentFormat, commandWALIntent, len(documents))
 	commandWALIndexedBufferEnabled := c.canUseCommandWALIndexedInsertBuffer(meta, plannerOptions.documentFormat, commandWALIntent)
-	commandWALIndexedBufferedMode := c.canBufferCommandWALIndexedInsertBatch(meta, plannerOptions.documentFormat, commandWALIntent, len(documents))
+	commandWALIndexedBufferedMode := c.canBufferCommandWALIndexedInsertBatch(meta, plannerOptions.documentFormat, commandWALIntent, documents)
 	commandWALBufferedMode := commandWALNoIndexBufferedMode || commandWALIndexedBufferedMode
 	indexedMemtablesEnabled := (!commandWALActive && c.shouldBufferIndexedInserts(meta)) || commandWALNoIndexBufferEnabled || commandWALIndexedBufferEnabled
 	bufferIndexedInserts := (!commandWALActive && c.shouldBufferIndexedInsertBatch(meta, len(documents))) || commandWALBufferedMode
@@ -13477,7 +13518,7 @@ func (c *Collection) insertBatchOnceWithLockState(
 		commandWALNoIndexBufferEnabled = c.canUseCommandWALNoIndexInsertBuffer(meta, plannerOptions.documentFormat, commandWALIntent)
 		commandWALNoIndexBufferedMode = c.canBufferCommandWALNoIndexInsertBatch(meta, plannerOptions.documentFormat, commandWALIntent, len(documents))
 		commandWALIndexedBufferEnabled = c.canUseCommandWALIndexedInsertBuffer(meta, plannerOptions.documentFormat, commandWALIntent)
-		commandWALIndexedBufferedMode = c.canBufferCommandWALIndexedInsertBatch(meta, plannerOptions.documentFormat, commandWALIntent, len(documents))
+		commandWALIndexedBufferedMode = c.canBufferCommandWALIndexedInsertBatch(meta, plannerOptions.documentFormat, commandWALIntent, documents)
 		commandWALBufferedMode = commandWALNoIndexBufferedMode || commandWALIndexedBufferedMode
 		indexedMemtablesEnabled = (!commandWALActive && c.shouldBufferIndexedInserts(meta)) || commandWALNoIndexBufferEnabled || commandWALIndexedBufferEnabled
 		bufferIndexedInserts = (!commandWALActive && c.shouldBufferIndexedInsertBatch(meta, len(documents))) || commandWALBufferedMode
@@ -13504,7 +13545,7 @@ func (c *Collection) insertBatchOnceWithLockState(
 				commandWALNoIndexBufferEnabled = c.canUseCommandWALNoIndexInsertBuffer(meta, plannerOptions.documentFormat, commandWALIntent)
 				commandWALNoIndexBufferedMode = c.canBufferCommandWALNoIndexInsertBatch(meta, plannerOptions.documentFormat, commandWALIntent, len(documents))
 				commandWALIndexedBufferEnabled = c.canUseCommandWALIndexedInsertBuffer(meta, plannerOptions.documentFormat, commandWALIntent)
-				commandWALIndexedBufferedMode = c.canBufferCommandWALIndexedInsertBatch(meta, plannerOptions.documentFormat, commandWALIntent, len(documents))
+				commandWALIndexedBufferedMode = c.canBufferCommandWALIndexedInsertBatch(meta, plannerOptions.documentFormat, commandWALIntent, documents)
 				commandWALBufferedMode = commandWALNoIndexBufferedMode || commandWALIndexedBufferedMode
 				indexedMemtablesEnabled = (!commandWALActive && c.shouldBufferIndexedInserts(meta)) || commandWALNoIndexBufferEnabled || commandWALIndexedBufferEnabled
 				bufferIndexedInserts = (!commandWALActive && c.shouldBufferIndexedInsertBatch(meta, len(documents))) || commandWALBufferedMode
@@ -13533,6 +13574,7 @@ func (c *Collection) insertBatchOnceWithLockState(
 		}
 	}
 	plannerOptions.typedProjection = execOpts.trustedFloat32Projection
+	plannerOptions.trustedRowSchema = execOpts.trustedRowSchema
 	baseSystemRoot := snapshotSystemRoot(snap)
 	baseCommitSeq := snapshotCommitSeq(snap)
 	if len(meta.Indexes) == 0 && !commandWALIndexedBufferedMode && execOpts.splitInsert == nil && !commandWALNoIndexBufferedMode {
@@ -16225,13 +16267,14 @@ func (c *Collection) updateDirectOwnedItem(item updateBatchItem, admissions ...*
 	return results[0].Matched, results[0].Modified, nil
 }
 
-func (c *Collection) updateDirectTemplateV1(documentID []byte, updateWithResolver func(current []byte, resolver templateV1Resolver) ([]byte, bool, error), admissions ...*collectionCommandWALAdmission) (bool, bool, error) {
+func (c *Collection) updateDirectTemplateV1(documentID []byte, updateWithResolver func(current []byte, resolver templateV1Resolver) ([]byte, bool, error), trustedRowSchema bool, admissions ...*collectionCommandWALAdmission) (bool, bool, error) {
 	return c.updateDirectOwnedItem(updateBatchItem{
 		UpdateBatchItem: UpdateBatchItem{
 			DocumentID: bytes.Clone(documentID),
 		},
 		updateWithResolver:            updateWithResolver,
 		allowTemplateV1StoredDocument: true,
+		trustedRowSchema:              trustedRowSchema,
 	}, admissions...)
 }
 
@@ -16651,6 +16694,7 @@ type collectionUpdateCombineRequest struct {
 	update                        func(current []byte) (replacement []byte, changed bool, err error)
 	updateWithResolver            func(current []byte, resolver templateV1Resolver) ([]byte, bool, error)
 	allowTemplateV1StoredDocument bool
+	trustedRowSchema              bool
 	bsonSet                       bsonSetUpdate
 	hasBSONSet                    bool
 	queuedAt                      time.Time
@@ -16736,15 +16780,15 @@ func (domain *collectionWriteDomain) waitInlineUpdateWithoutCombiner() {
 }
 
 func (c *Collection) updateSingleInlineWithoutCombiner(domain *collectionWriteDomain, documentID []byte, update func(current []byte) (replacement []byte, changed bool, err error), bsonSet bsonSetUpdate, hasBSONSet bool) (matched bool, modified bool, err error) {
-	return c.updateSingleInlineItemWithoutCombiner(domain, documentID, update, nil, false, bsonSet, hasBSONSet)
+	return c.updateSingleInlineItemWithoutCombiner(domain, documentID, update, nil, false, false, bsonSet, hasBSONSet)
 }
 
-func (c *Collection) updateSingleInlineTemplateV1WithoutCombiner(domain *collectionWriteDomain, documentID []byte, updateWithResolver func(current []byte, resolver templateV1Resolver) ([]byte, bool, error)) (matched bool, modified bool, err error) {
-	return c.updateSingleInlineItemWithoutCombiner(domain, documentID, nil, updateWithResolver, true, bsonSetUpdate{}, false)
+func (c *Collection) updateSingleInlineTemplateV1WithoutCombiner(domain *collectionWriteDomain, documentID []byte, updateWithResolver func(current []byte, resolver templateV1Resolver) ([]byte, bool, error), trustedRowSchema bool) (matched bool, modified bool, err error) {
+	return c.updateSingleInlineItemWithoutCombiner(domain, documentID, nil, updateWithResolver, true, trustedRowSchema, bsonSetUpdate{}, false)
 }
 
-func (c *Collection) updateSingleInlineItemWithoutCombiner(domain *collectionWriteDomain, documentID []byte, update func(current []byte) (replacement []byte, changed bool, err error), updateWithResolver func(current []byte, resolver templateV1Resolver) ([]byte, bool, error), allowTemplateV1StoredDocument bool, bsonSet bsonSetUpdate, hasBSONSet bool) (matched bool, modified bool, err error) {
-	items := domain.prepareInlineUpdateItems(documentID, update, updateWithResolver, allowTemplateV1StoredDocument, bsonSet, hasBSONSet)
+func (c *Collection) updateSingleInlineItemWithoutCombiner(domain *collectionWriteDomain, documentID []byte, update func(current []byte) (replacement []byte, changed bool, err error), updateWithResolver func(current []byte, resolver templateV1Resolver) ([]byte, bool, error), allowTemplateV1StoredDocument bool, trustedRowSchema bool, bsonSet bsonSetUpdate, hasBSONSet bool) (matched bool, modified bool, err error) {
+	items := domain.prepareInlineUpdateItems(documentID, update, updateWithResolver, allowTemplateV1StoredDocument, trustedRowSchema, bsonSet, hasBSONSet)
 	defer domain.clearInlineUpdateItems()
 	defer func() {
 		if recovered := recover(); recovered != nil {
@@ -16762,7 +16806,7 @@ func (c *Collection) updateSingleInlineItemWithoutCombiner(domain *collectionWri
 			return c.updateDirectBSONSet(items[0].DocumentID, items[0].bsonSet)
 		}
 		if items[0].updateWithResolver != nil {
-			return c.updateDirectTemplateV1(items[0].DocumentID, items[0].updateWithResolver)
+			return c.updateDirectTemplateV1(items[0].DocumentID, items[0].updateWithResolver, items[0].trustedRowSchema)
 		}
 		return c.updateDirect(items[0].DocumentID, items[0].Update)
 	}
@@ -16779,7 +16823,7 @@ func (c *Collection) updateSingleInlineItemWithoutCombiner(domain *collectionWri
 	return results[0].Matched, results[0].Modified, nil
 }
 
-func (domain *collectionWriteDomain) prepareInlineUpdateItems(documentID []byte, update func(current []byte) (replacement []byte, changed bool, err error), updateWithResolver func(current []byte, resolver templateV1Resolver) ([]byte, bool, error), allowTemplateV1StoredDocument bool, bsonSet bsonSetUpdate, hasBSONSet bool) []updateBatchItem {
+func (domain *collectionWriteDomain) prepareInlineUpdateItems(documentID []byte, update func(current []byte) (replacement []byte, changed bool, err error), updateWithResolver func(current []byte, resolver templateV1Resolver) ([]byte, bool, error), allowTemplateV1StoredDocument bool, trustedRowSchema bool, bsonSet bsonSetUpdate, hasBSONSet bool) []updateBatchItem {
 	if domain == nil {
 		return []updateBatchItem{{
 			UpdateBatchItem: UpdateBatchItem{
@@ -16788,6 +16832,7 @@ func (domain *collectionWriteDomain) prepareInlineUpdateItems(documentID []byte,
 			},
 			updateWithResolver:            updateWithResolver,
 			allowTemplateV1StoredDocument: allowTemplateV1StoredDocument,
+			trustedRowSchema:              trustedRowSchema,
 			bsonSet:                       bsonSet,
 			hasBSONSet:                    hasBSONSet,
 		}}
@@ -16812,6 +16857,7 @@ func (domain *collectionWriteDomain) prepareInlineUpdateItems(documentID []byte,
 		},
 		updateWithResolver:            updateWithResolver,
 		allowTemplateV1StoredDocument: allowTemplateV1StoredDocument,
+		trustedRowSchema:              trustedRowSchema,
 		bsonSet:                       bsonSet,
 		hasBSONSet:                    hasBSONSet,
 	}
@@ -16951,14 +16997,14 @@ func (domain *collectionWriteDomain) drainUpdateCombiner(mode updateCombinerDrai
 }
 
 func (combiner *collectionUpdateCombiner) update(c *Collection, documentID []byte, update func(current []byte) (replacement []byte, changed bool, err error), bsonSet bsonSetUpdate, hasBSONSet bool) (bool, bool, error) {
-	return combiner.updateItem(c, documentID, update, nil, false, bsonSet, hasBSONSet)
+	return combiner.updateItem(c, documentID, update, nil, false, false, bsonSet, hasBSONSet)
 }
 
-func (combiner *collectionUpdateCombiner) updateTemplateV1(c *Collection, documentID []byte, updateWithResolver func(current []byte, resolver templateV1Resolver) ([]byte, bool, error)) (bool, bool, error) {
-	return combiner.updateItem(c, documentID, nil, updateWithResolver, true, bsonSetUpdate{}, false)
+func (combiner *collectionUpdateCombiner) updateTemplateV1(c *Collection, documentID []byte, updateWithResolver func(current []byte, resolver templateV1Resolver) ([]byte, bool, error), trustedRowSchema bool) (bool, bool, error) {
+	return combiner.updateItem(c, documentID, nil, updateWithResolver, true, trustedRowSchema, bsonSetUpdate{}, false)
 }
 
-func (combiner *collectionUpdateCombiner) updateItem(c *Collection, documentID []byte, update func(current []byte) (replacement []byte, changed bool, err error), updateWithResolver func(current []byte, resolver templateV1Resolver) ([]byte, bool, error), allowTemplateV1StoredDocument bool, bsonSet bsonSetUpdate, hasBSONSet bool) (bool, bool, error) {
+func (combiner *collectionUpdateCombiner) updateItem(c *Collection, documentID []byte, update func(current []byte) (replacement []byte, changed bool, err error), updateWithResolver func(current []byte, resolver templateV1Resolver) ([]byte, bool, error), allowTemplateV1StoredDocument bool, trustedRowSchema bool, bsonSet bsonSetUpdate, hasBSONSet bool) (bool, bool, error) {
 	if combiner == nil || combiner.maxBatch <= 1 {
 		if err := c.ensureWriteDomainOpen(); err != nil {
 			return false, false, err
@@ -16967,12 +17013,12 @@ func (combiner *collectionUpdateCombiner) updateItem(c *Collection, documentID [
 			return c.updateBSONSetDirect(documentID, bsonSet)
 		}
 		if updateWithResolver != nil {
-			return c.updateDirectTemplateV1(documentID, updateWithResolver)
+			return c.updateDirectTemplateV1(documentID, updateWithResolver, trustedRowSchema)
 		}
 		return c.updateDirect(documentID, update)
 	}
 	waiter := combiner.getWaiter()
-	req := newCollectionUpdateCombineItemRequest(c, documentID, update, updateWithResolver, allowTemplateV1StoredDocument, bsonSet, hasBSONSet, waiter.ch)
+	req := newCollectionUpdateCombineItemRequest(c, documentID, update, updateWithResolver, allowTemplateV1StoredDocument, trustedRowSchema, bsonSet, hasBSONSet, waiter.ch)
 	detailedStats := combiner.domain != nil && combiner.domain.updateBatchDetailedStats.Load()
 	var enqueueStart time.Time
 	if detailedStats {
@@ -16996,7 +17042,7 @@ func (combiner *collectionUpdateCombiner) updateItem(c *Collection, documentID [
 			return c.updateBSONSetDirect(documentID, bsonSet)
 		}
 		if updateWithResolver != nil {
-			return c.updateDirectTemplateV1(documentID, updateWithResolver)
+			return c.updateDirectTemplateV1(documentID, updateWithResolver, trustedRowSchema)
 		}
 		return c.updateDirect(documentID, update)
 	}
@@ -17061,15 +17107,16 @@ func (combiner *collectionUpdateCombiner) start() {
 }
 
 func newCollectionUpdateCombineRequest(c *Collection, documentID []byte, update func(current []byte) (replacement []byte, changed bool, err error), bsonSet bsonSetUpdate, hasBSONSet bool, done chan collectionUpdateCombineResult) collectionUpdateCombineRequest {
-	return newCollectionUpdateCombineItemRequest(c, documentID, update, nil, false, bsonSet, hasBSONSet, done)
+	return newCollectionUpdateCombineItemRequest(c, documentID, update, nil, false, false, bsonSet, hasBSONSet, done)
 }
 
-func newCollectionUpdateCombineItemRequest(c *Collection, documentID []byte, update func(current []byte) (replacement []byte, changed bool, err error), updateWithResolver func(current []byte, resolver templateV1Resolver) ([]byte, bool, error), allowTemplateV1StoredDocument bool, bsonSet bsonSetUpdate, hasBSONSet bool, done chan collectionUpdateCombineResult) collectionUpdateCombineRequest {
+func newCollectionUpdateCombineItemRequest(c *Collection, documentID []byte, update func(current []byte) (replacement []byte, changed bool, err error), updateWithResolver func(current []byte, resolver templateV1Resolver) ([]byte, bool, error), allowTemplateV1StoredDocument bool, trustedRowSchema bool, bsonSet bsonSetUpdate, hasBSONSet bool, done chan collectionUpdateCombineResult) collectionUpdateCombineRequest {
 	req := collectionUpdateCombineRequest{
 		collection:                    c,
 		update:                        update,
 		updateWithResolver:            updateWithResolver,
 		allowTemplateV1StoredDocument: allowTemplateV1StoredDocument,
+		trustedRowSchema:              trustedRowSchema,
 		bsonSet:                       bsonSet,
 		hasBSONSet:                    hasBSONSet,
 		done:                          done,
@@ -17497,6 +17544,7 @@ func (combiner *collectionUpdateCombiner) prepareBatchWithScratch(batch []collec
 			},
 			updateWithResolver:            req.updateWithResolver,
 			allowTemplateV1StoredDocument: req.allowTemplateV1StoredDocument,
+			trustedRowSchema:              req.trustedRowSchema,
 			bsonSet:                       req.bsonSet,
 			hasBSONSet:                    req.hasBSONSet,
 		}
@@ -18377,6 +18425,7 @@ func (combiner *collectionUpdateCombiner) runBatchWithScratch(batch []collection
 			},
 			updateWithResolver:            req.updateWithResolver,
 			allowTemplateV1StoredDocument: req.allowTemplateV1StoredDocument,
+			trustedRowSchema:              req.trustedRowSchema,
 			bsonSet:                       req.bsonSet,
 			hasBSONSet:                    req.hasBSONSet,
 		}
@@ -18479,7 +18528,7 @@ func runUpdateCombineDirect(req collectionUpdateCombineRequest) collectionUpdate
 		return collectionUpdateCombineResult{matched: matched, modified: modified, err: err}
 	}
 	if req.updateWithResolver != nil {
-		matched, modified, err := req.collection.updateDirectTemplateV1((&req).documentIDBytes(), req.updateWithResolver, admission)
+		matched, modified, err := req.collection.updateDirectTemplateV1((&req).documentIDBytes(), req.updateWithResolver, req.trustedRowSchema, admission)
 		return collectionUpdateCombineResult{matched: matched, modified: modified, err: err}
 	}
 	matched, modified, err := req.collection.updateDirect((&req).documentIDBytes(), req.update, admission)
@@ -21222,6 +21271,20 @@ func (c *Collection) buildUpdateBatchPlan(items []updateBatchItem, mode updateBa
 		preparedDocuments = changedDocuments
 	} else {
 		var err error
+		if plannerOptions.rowSchema != nil {
+			allTrustedRowSchema := true
+			for i := range changed {
+				if !items[changed[i].itemIndex].trustedRowSchema {
+					allTrustedRowSchema = false
+					break
+				}
+			}
+			if allTrustedRowSchema {
+				plannerOptions.trustedRowSchema = true
+			} else if compiled := c.rowSchemaCompiled.Load(); compiled != nil {
+				plannerOptions.compiledRowSchema = compiled
+			}
+		}
 		preparedDocuments, templateRecords, _, templateResolver, err = prepareInsertDocuments(changedDocuments, plannerOptions)
 		stats.PrepareDocuments += updateBatchStatsSince(detailedStats, phaseStart)
 		if err != nil {

@@ -264,13 +264,13 @@ func td1sScanValuesAndOffsets(raw []byte, fieldCount int, offsets []int) (bool, 
 		case templateV1KindNull, templateV1KindFalse, templateV1KindTrue:
 			pos++
 			continue
-		case templateV1KindFloat64:
+		case templateV1KindFloat64, templateV1KindInt64, templateV1KindUint64:
 			if nRaw-pos < 9 {
 				return false, nil, errors.New("collections: malformed template-v1 number")
 			}
 			pos += 9
 			continue
-		case templateV1KindString:
+		case templateV1KindString, templateV1KindBytes:
 			if pos+1 < nRaw && raw[pos+1] < 0x80 {
 				next := pos + 2 + int(raw[pos+1])
 				if next > nRaw {

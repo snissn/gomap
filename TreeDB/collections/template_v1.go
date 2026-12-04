@@ -3,6 +3,7 @@ package collections
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -37,6 +38,9 @@ const (
 	templateV1KindArray
 	templateV1KindJSONNumber
 	templateV1KindSlottedObject
+	templateV1KindInt64
+	templateV1KindUint64
+	templateV1KindBytes
 
 	templateV1MaxArrayElements uint64 = 1 << 20
 	templateV1ArrayPreallocCap        = 4096
@@ -153,7 +157,16 @@ func prepareInsertDocumentsWithScratch(documents [][]byte, opts collectionOption
 		}
 		return prepareBSONInsertDocuments(documents)
 	case DocumentFormatTemplateV1:
-		return prepareTemplateV1InsertDocumentsWithScratch(documents, opts.templateResolver, opts.learnTemplateIDs, opts.allowTemplateV1Stored, scratch)
+		prepared, records, learned, resolver, err := prepareTemplateV1InsertDocumentsWithOptions(documents, opts.templateResolver, opts.learnTemplateIDs, opts.allowTemplateV1Stored, opts.rowSchema != nil, scratch)
+		if err != nil {
+			return nil, nil, nil, nil, err
+		}
+		if opts.rowSchema != nil && !opts.trustedRowSchema {
+			if err := validateTemplateV1DocumentsAgainstRowSchema(prepared, opts.rowSchema, opts.compiledRowSchema, resolver); err != nil {
+				return nil, nil, nil, nil, err
+			}
+		}
+		return prepared, records, learned, resolver, nil
 	default:
 		return nil, nil, nil, nil, fmt.Errorf("collections: unsupported document format %q", opts.documentFormat)
 	}
@@ -226,6 +239,10 @@ func prepareTemplateV1InsertDocuments(documents [][]byte, fallback templateV1Res
 }
 
 func prepareTemplateV1InsertDocumentsWithScratch(documents [][]byte, fallback templateV1Resolver, collectLearned bool, allowStored bool, scratch *insertBatchPlanScratch) ([][]byte, []templateV1Record, []templateV1LearnedTemplate, templateV1Resolver, error) {
+	return prepareTemplateV1InsertDocumentsWithOptions(documents, fallback, collectLearned, allowStored, false, scratch)
+}
+
+func prepareTemplateV1InsertDocumentsWithOptions(documents [][]byte, fallback templateV1Resolver, collectLearned bool, allowStored bool, forceSlotted bool, scratch *insertBatchPlanScratch) ([][]byte, []templateV1Record, []templateV1LearnedTemplate, templateV1Resolver, error) {
 	var hashDocumentOffsets []int
 	if scratch != nil && cap(scratch.templateHashOffsets) >= len(documents) {
 		hashDocumentOffsets = scratch.templateHashOffsets[:len(documents)]
@@ -360,7 +377,7 @@ func prepareTemplateV1InsertDocumentsWithScratch(documents [][]byte, fallback te
 					var lastHash [32]byte
 					var lastTpl *templateV1Template
 					for i := lo; i < hi; i++ {
-						nextArena, stored, nextLearned, tpl, convErr := appendTemplateV1InsertDocumentToStoredCached(
+						nextArena, stored, nextLearned, tpl, convErr := appendTemplateV1InsertDocumentToStoredCachedWithSlotted(
 							localArena,
 							documents[i][hashDocumentOffsets[i]:],
 							lockedRes,
@@ -369,6 +386,7 @@ func prepareTemplateV1InsertDocumentsWithScratch(documents [][]byte, fallback te
 							collectLearned,
 							lastHash,
 							lastTpl,
+							forceSlotted,
 						)
 						if convErr != nil {
 							errs[workerIdx] = convErr
@@ -436,7 +454,7 @@ func prepareTemplateV1InsertDocumentsWithScratch(documents [][]byte, fallback te
 			validatePrepared = append(validatePrepared, document)
 			continue
 		}
-		nextArena, stored, nextLearned, tpl, err := appendTemplateV1InsertDocumentToStoredCached(conversionArena, document[hashDocumentOffset:], resolver, learnedTemplates, learnedSet, collectLearned, lastHash, lastTpl)
+		nextArena, stored, nextLearned, tpl, err := appendTemplateV1InsertDocumentToStoredCachedWithSlotted(conversionArena, document[hashDocumentOffset:], resolver, learnedTemplates, learnedSet, collectLearned, lastHash, lastTpl, forceSlotted)
 		if err != nil {
 			return nil, nil, nil, nil, err
 		}
@@ -701,12 +719,12 @@ func validateTemplateV1PreparedDocuments(documents [][]byte, resolver templateV1
 			switch kind {
 			case templateV1KindNull, templateV1KindFalse, templateV1KindTrue:
 				pos++
-			case templateV1KindFloat64:
+			case templateV1KindFloat64, templateV1KindInt64, templateV1KindUint64:
 				if nRaw-pos < 9 {
 					return errors.New("collections: malformed template-v1 number")
 				}
 				pos += 9
-			case templateV1KindString:
+			case templateV1KindString, templateV1KindBytes:
 				if pos+1 < nRaw && raw[pos+1] < 0x80 {
 					n := int(raw[pos+1])
 					next := pos + 2 + n
@@ -1723,6 +1741,42 @@ func appendTemplateV1ValueJSON(dst []byte, raw []byte, pos *int, resolver templa
 		v := math.Float64frombits(binary.BigEndian.Uint64(raw[p:]))
 		*pos = p + 8
 		return appendTemplateV1Float64JSON(dst, v)
+	case templateV1KindInt64:
+		if len(raw)-p < 8 {
+			return nil, errors.New("collections: malformed template-v1 int64")
+		}
+		v := int64(binary.LittleEndian.Uint64(raw[p:]))
+		*pos = p + 8
+		return strconv.AppendInt(dst, v, 10), nil
+	case templateV1KindUint64:
+		if len(raw)-p < 8 {
+			return nil, errors.New("collections: malformed template-v1 uint64")
+		}
+		v := binary.LittleEndian.Uint64(raw[p:])
+		*pos = p + 8
+		return strconv.AppendUint(dst, v, 10), nil
+	case templateV1KindBytes:
+		var n uint64
+		if p < len(raw) && raw[p] < 0x80 {
+			n = uint64(raw[p])
+			p++
+			*pos = p
+		} else {
+			var err error
+			n, err = readTemplateV1Uvarint(raw, pos)
+			if err != nil {
+				return nil, err
+			}
+			p = *pos
+		}
+		if n > uint64(len(raw)-p) {
+			return nil, errors.New("collections: malformed template-v1 bytes")
+		}
+		valueEnd := p + int(n)
+		*pos = valueEnd
+		dst = append(dst, '"')
+		dst = base64.StdEncoding.AppendEncode(dst, raw[p:valueEnd])
+		return append(dst, '"'), nil
 	case templateV1KindJSONNumber:
 		var n uint64
 		if p < len(raw) && raw[p] < 0x80 {
@@ -1886,6 +1940,32 @@ func decodeTemplateV1Value(raw []byte, pos *int, resolver templateV1Resolver) (a
 		v := math.Float64frombits(binary.BigEndian.Uint64(raw[*pos:]))
 		*pos += 8
 		return v, nil
+	case templateV1KindInt64:
+		if len(raw)-*pos < 8 {
+			return nil, errors.New("collections: malformed template-v1 int64")
+		}
+		v := int64(binary.LittleEndian.Uint64(raw[*pos:]))
+		*pos += 8
+		return v, nil
+	case templateV1KindUint64:
+		if len(raw)-*pos < 8 {
+			return nil, errors.New("collections: malformed template-v1 uint64")
+		}
+		v := binary.LittleEndian.Uint64(raw[*pos:])
+		*pos += 8
+		return v, nil
+	case templateV1KindBytes:
+		n, err := readTemplateV1Uvarint(raw, pos)
+		if err != nil {
+			return nil, err
+		}
+		if n > uint64(len(raw)-*pos) {
+			return nil, errors.New("collections: malformed template-v1 bytes")
+		}
+		valueEnd := *pos + int(n)
+		value := bytes.Clone(raw[*pos:valueEnd])
+		*pos = valueEnd
+		return value, nil
 	case templateV1KindJSONNumber:
 		return readTemplateV1JSONNumber(raw, pos)
 	case templateV1KindString:
@@ -2075,7 +2155,7 @@ func (s *templateV1BuildState) appendKnownIDValue(dst []byte, raw []byte, pos *i
 	switch kind {
 	case templateV1KindNull, templateV1KindFalse, templateV1KindTrue:
 		return append(dst, raw[start:*pos]...), nil
-	case templateV1KindFloat64:
+	case templateV1KindFloat64, templateV1KindInt64, templateV1KindUint64:
 		if len(raw)-*pos < 8 {
 			return nil, errors.New("collections: malformed template-v1 number")
 		}
@@ -2086,7 +2166,7 @@ func (s *templateV1BuildState) appendKnownIDValue(dst []byte, raw []byte, pos *i
 			return nil, err
 		}
 		return append(dst, raw[start:*pos]...), nil
-	case templateV1KindString:
+	case templateV1KindString, templateV1KindBytes:
 		n, err := readTemplateV1Uvarint(raw, pos)
 		if err != nil {
 			return nil, err
@@ -2382,6 +2462,10 @@ func (s *templateV1BuildState) appendValue(dst []byte, value any) ([]byte, error
 		dst = append(dst, templateV1KindString)
 		dst = appendTemplateV1Uvarint(dst, uint64(len(v)))
 		return append(dst, v...), nil
+	case []byte:
+		dst = append(dst, templateV1KindBytes)
+		dst = appendTemplateV1Uvarint(dst, uint64(len(v)))
+		return append(dst, v...), nil
 	case bool:
 		if v {
 			return append(dst, templateV1KindTrue), nil
@@ -2533,6 +2617,10 @@ func appendTemplateV1InsertDocumentToStored(dst []byte, raw []byte, resolver tem
 }
 
 func appendTemplateV1InsertDocumentToStoredCached(dst []byte, raw []byte, resolver templateV1Resolver, learned []templateV1LearnedTemplate, learnedSet map[templateV1LearnedTemplate]struct{}, collectLearned bool, cachedHash [32]byte, cachedTpl *templateV1Template) ([]byte, []byte, []templateV1LearnedTemplate, *templateV1Template, error) {
+	return appendTemplateV1InsertDocumentToStoredCachedWithSlotted(dst, raw, resolver, learned, learnedSet, collectLearned, cachedHash, cachedTpl, false)
+}
+
+func appendTemplateV1InsertDocumentToStoredCachedWithSlotted(dst []byte, raw []byte, resolver templateV1Resolver, learned []templateV1LearnedTemplate, learnedSet map[templateV1LearnedTemplate]struct{}, collectLearned bool, cachedHash [32]byte, cachedTpl *templateV1Template, forceSlotted bool) ([]byte, []byte, []templateV1LearnedTemplate, *templateV1Template, error) {
 	if resolver == nil {
 		return dst, nil, learned, nil, errTemplateV1MissingResolver
 	}
@@ -2552,7 +2640,7 @@ func appendTemplateV1InsertDocumentToStoredCached(dst []byte, raw []byte, resolv
 	}
 	start := len(dst)
 	fieldCount := len(tpl.fields)
-	if fieldCount >= td1sSlottedMinFields {
+	if fieldCount >= td1sSlottedMinFields || (forceSlotted && fieldCount >= 1) {
 		var stackOffsets [64]int
 		needsConversion, offsets, err := td1sScanValuesAndOffsets(root.values, fieldCount, stackOffsets[:0])
 		if err != nil {
@@ -2638,13 +2726,13 @@ func templateV1ValuesNeedHashConversion(raw []byte, fieldCount int) (bool, error
 		case templateV1KindNull, templateV1KindFalse, templateV1KindTrue:
 			pos++
 			continue
-		case templateV1KindFloat64:
+		case templateV1KindFloat64, templateV1KindInt64, templateV1KindUint64:
 			if nRaw-pos < 9 {
 				return false, errors.New("collections: malformed template-v1 number")
 			}
 			pos += 9
 			continue
-		case templateV1KindString:
+		case templateV1KindString, templateV1KindBytes:
 			if pos+1 < nRaw && raw[pos+1] < 0x80 {
 				n := int(raw[pos+1])
 				next := pos + 2 + n
@@ -2675,7 +2763,7 @@ func templateV1ValueNeedsHashConversion(raw []byte, pos *int) (bool, error) {
 	switch kind {
 	case templateV1KindNull, templateV1KindFalse, templateV1KindTrue:
 		return false, nil
-	case templateV1KindFloat64:
+	case templateV1KindFloat64, templateV1KindInt64, templateV1KindUint64:
 		if len(raw)-*pos < 8 {
 			return false, errors.New("collections: malformed template-v1 number")
 		}
@@ -2686,7 +2774,7 @@ func templateV1ValueNeedsHashConversion(raw []byte, pos *int) (bool, error) {
 			return false, err
 		}
 		return false, nil
-	case templateV1KindString:
+	case templateV1KindString, templateV1KindBytes:
 		n, err := readTemplateV1Uvarint(raw, pos)
 		if err != nil {
 			return false, err
@@ -2728,7 +2816,7 @@ func appendTemplateV1ConvertedValue(dst []byte, raw []byte, pos *int, resolver t
 	switch kind {
 	case templateV1KindNull, templateV1KindFalse, templateV1KindTrue:
 		return append(dst, raw[start:*pos]...), learned, nil
-	case templateV1KindFloat64:
+	case templateV1KindFloat64, templateV1KindInt64, templateV1KindUint64:
 		if len(raw)-*pos < 8 {
 			return nil, learned, errors.New("collections: malformed template-v1 number")
 		}
@@ -2739,7 +2827,7 @@ func appendTemplateV1ConvertedValue(dst []byte, raw []byte, pos *int, resolver t
 			return nil, learned, err
 		}
 		return append(dst, raw[start:*pos]...), learned, nil
-	case templateV1KindString:
+	case templateV1KindString, templateV1KindBytes:
 		n, err := readTemplateV1Uvarint(raw, pos)
 		if err != nil {
 			return nil, learned, err
@@ -3048,12 +3136,12 @@ func templateV1RootIndexStateForDocumentWithArena(root templateV1ObjectRef, runt
 			switch kind {
 			case templateV1KindNull, templateV1KindFalse, templateV1KindTrue:
 				pos++
-			case templateV1KindFloat64:
+			case templateV1KindFloat64, templateV1KindInt64, templateV1KindUint64:
 				if nRaw-pos < 9 {
 					return nil, true, errors.New("collections: malformed template-v1 number")
 				}
 				pos += 9
-			case templateV1KindString:
+			case templateV1KindString, templateV1KindBytes:
 				if pos+1 < nRaw && raw[pos+1] < 0x80 {
 					next := pos + 2 + int(raw[pos+1])
 					if next > nRaw {
@@ -3111,6 +3199,17 @@ func templateV1RootIndexStateForDocumentWithArena(root templateV1ObjectRef, runt
 					continue
 				}
 			case IndexValueInt64:
+				if kind == templateV1KindInt64 {
+					if nRaw-pos < 9 {
+						return nil, true, errors.New("collections: malformed template-v1 int64")
+					}
+					v := int64(binary.LittleEndian.Uint64(raw[pos+1 : pos+9]))
+					pos += 9
+					start := len(encoder.buf)
+					encoder.buf = appendIndexInt64Component(encoder.buf, v)
+					state[fp.runtimeIdx] = encoder.appendSingleValueRef(encoder.buf[start:len(encoder.buf):len(encoder.buf)])
+					continue
+				}
 				if kind == templateV1KindFloat64 {
 					if nRaw-pos < 9 {
 						return nil, true, errors.New("collections: malformed template-v1 number")
@@ -3161,7 +3260,7 @@ func appendTemplateV1RootFieldIndexValues(state orderedDocumentIndexState, field
 		return appendTemplateV1RawIndexValueToRootStates(state, field, firstRuntimeIdx, runtimes, raw[valueStart:*pos], opts, encoder)
 	case templateV1KindTrue:
 		return appendTemplateV1RawIndexValueToRootStates(state, field, firstRuntimeIdx, runtimes, raw[valueStart:*pos], opts, encoder)
-	case templateV1KindFloat64:
+	case templateV1KindFloat64, templateV1KindInt64, templateV1KindUint64:
 		if len(raw)-*pos < 8 {
 			return errors.New("collections: malformed template-v1 number")
 		}
@@ -3172,7 +3271,7 @@ func appendTemplateV1RootFieldIndexValues(state orderedDocumentIndexState, field
 			return err
 		}
 		return appendTemplateV1RawIndexValueToRootStates(state, field, firstRuntimeIdx, runtimes, raw[valueStart:*pos], opts, encoder)
-	case templateV1KindString:
+	case templateV1KindString, templateV1KindBytes:
 		n, err := readTemplateV1Uvarint(raw, pos)
 		if err != nil {
 			return err
@@ -3453,8 +3552,8 @@ func appendTemplateV1IndexScalar(dst []byte, valueType IndexValueType, raw []byt
 	start := len(dst)
 	switch valueType {
 	case IndexValueString:
-		if raw[0] != templateV1KindString {
-			return dst, nil, fmt.Errorf("collections: indexed template-v1 value for type %q must be string, got kind %d", valueType, raw[0])
+		if raw[0] != templateV1KindString && raw[0] != templateV1KindBytes {
+			return dst, nil, fmt.Errorf("collections: indexed template-v1 value for type %q must be string or bytes, got kind %d", valueType, raw[0])
 		}
 		pos := 1
 		n, err := readTemplateV1Uvarint(raw, &pos)
@@ -3476,6 +3575,20 @@ func appendTemplateV1IndexScalar(dst []byte, valueType IndexValueType, raw []byt
 		}
 	case IndexValueInt64:
 		switch raw[0] {
+		case templateV1KindInt64:
+			if len(raw) != 1+8 {
+				return dst, nil, errors.New("collections: malformed template-v1 int64")
+			}
+			dst = appendIndexInt64Component(dst, int64(binary.LittleEndian.Uint64(raw[1:])))
+		case templateV1KindUint64:
+			if len(raw) != 1+8 {
+				return dst, nil, errors.New("collections: malformed template-v1 uint64")
+			}
+			u := binary.LittleEndian.Uint64(raw[1:])
+			if u > math.MaxInt64 {
+				return dst, nil, fmt.Errorf("collections: indexed template-v1 uint64 %d overflows int64 index", u)
+			}
+			dst = appendIndexInt64Component(dst, int64(u))
 		case templateV1KindFloat64:
 			if len(raw) != 1+8 {
 				return dst, nil, errors.New("collections: malformed template-v1 number")
@@ -3500,6 +3613,16 @@ func appendTemplateV1IndexScalar(dst []byte, valueType IndexValueType, raw []byt
 		}
 	case IndexValueDouble:
 		switch raw[0] {
+		case templateV1KindInt64:
+			if len(raw) != 1+8 {
+				return dst, nil, errors.New("collections: malformed template-v1 int64")
+			}
+			dst = appendIndexDoubleComponent(dst, float64(int64(binary.LittleEndian.Uint64(raw[1:]))))
+		case templateV1KindUint64:
+			if len(raw) != 1+8 {
+				return dst, nil, errors.New("collections: malformed template-v1 uint64")
+			}
+			dst = appendIndexDoubleComponent(dst, float64(binary.LittleEndian.Uint64(raw[1:])))
 		case templateV1KindFloat64:
 			if len(raw) != 1+8 {
 				return dst, nil, errors.New("collections: malformed template-v1 number")
@@ -3533,7 +3656,7 @@ func skipTemplateV1Value(raw []byte, pos *int, resolver templateV1Resolver) erro
 	switch kind {
 	case templateV1KindNull, templateV1KindFalse, templateV1KindTrue:
 		return nil
-	case templateV1KindFloat64:
+	case templateV1KindFloat64, templateV1KindInt64, templateV1KindUint64:
 		if len(raw)-*pos < 8 {
 			return errors.New("collections: malformed template-v1 number")
 		}
@@ -3542,7 +3665,7 @@ func skipTemplateV1Value(raw []byte, pos *int, resolver templateV1Resolver) erro
 	case templateV1KindJSONNumber:
 		_, err := readTemplateV1JSONNumberBytes(raw, pos)
 		return err
-	case templateV1KindString:
+	case templateV1KindString, templateV1KindBytes:
 		n, err := readTemplateV1Uvarint(raw, pos)
 		if err != nil {
 			return err
@@ -3854,6 +3977,20 @@ func vectorFromTemplateV1Field(document []byte, fieldPath []string, resolver tem
 				return nil, false, fmt.Errorf("element %d is not a finite float32", i)
 			}
 			out = append(out, float32(f))
+		case templateV1KindInt64:
+			if len(rawVal)-pos < 8 {
+				return nil, false, errors.New("collections: malformed template-v1 int64")
+			}
+			v := int64(binary.LittleEndian.Uint64(rawVal[pos : pos+8]))
+			pos += 8
+			out = append(out, float32(v))
+		case templateV1KindUint64:
+			if len(rawVal)-pos < 8 {
+				return nil, false, errors.New("collections: malformed template-v1 uint64")
+			}
+			v := binary.LittleEndian.Uint64(rawVal[pos : pos+8])
+			pos += 8
+			out = append(out, float32(v))
 		case templateV1KindJSONNumber:
 			numBytes, err := readTemplateV1JSONNumberBytes(rawVal, &pos)
 			if err != nil {
@@ -3891,7 +4028,7 @@ func templateV1ValueContainsObject(raw []byte, pos *int) (bool, error) {
 	switch kind {
 	case templateV1KindNull, templateV1KindFalse, templateV1KindTrue:
 		return false, nil
-	case templateV1KindFloat64:
+	case templateV1KindFloat64, templateV1KindInt64, templateV1KindUint64:
 		if len(raw)-*pos < 8 {
 			return false, errors.New("collections: malformed template-v1 number")
 		}
@@ -3900,7 +4037,7 @@ func templateV1ValueContainsObject(raw []byte, pos *int) (bool, error) {
 	case templateV1KindJSONNumber:
 		_, err := readTemplateV1JSONNumberBytes(raw, pos)
 		return false, err
-	case templateV1KindString:
+	case templateV1KindString, templateV1KindBytes:
 		n, err := readTemplateV1Uvarint(raw, pos)
 		if err != nil {
 			return false, err

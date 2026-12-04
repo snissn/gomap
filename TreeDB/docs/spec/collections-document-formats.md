@@ -127,12 +127,15 @@ Values are encoded with a one-byte kind followed by kind-specific payload:
 - `4`: null
 - `5`: false
 - `6`: true
-- `7`: float64
-- `8`: string
+- `7`: float64 (8-byte big-endian IEEE 754)
+- `8`: string (`uvarint(len)` + UTF-8 bytes)
 - `9`: object (unslotted; used when nested `field_count < 4`)
-- `10`: array
-- `11`: json_number
+- `10`: array (`uvarint(count)` + elements)
+- `11`: json_number (`uvarint(len)` + canonical JSON number literal bytes)
 - `12`: slotted_object (used when nested `field_count >= 4`)
+- `13`: int64 (8-byte little-endian `int64`)
+- `14`: uint64 (8-byte little-endian `uint64`)
+- `15`: bytes (`uvarint(len)` + raw binary bytes; JSON materialization formats as standard base64 string)
 
 Unslotted object values (`kind = 9`) store a nested template reference
 (numeric template ID in `TD1D`, 32-byte template hash in `TD1H`) followed by
@@ -147,6 +150,10 @@ uvarint meta                       # (body_len << 1) | wide_flag
 bytes   offsets[(field_count-1) * offset_width]
 bytes   field_values
 ```
+
+Collections with an explicit `options.row_schema` always use slotted root
+`TD1D` encoding for any `field_count >= 1` so `PatchRow` byte-splice updates
+activate even on narrow 1..3 column schemas.
 
 Readers support both unslotted and slotted roots and nested objects. Because
 `meta` encodes `body_len`, projectors can jump to projected fields in

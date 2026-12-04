@@ -364,7 +364,13 @@ func (c *Collection) MutateDocument(id []byte, mut DocumentMutation, opts Mutate
 	if err := mut.Validate(); err != nil {
 		return MutateResult{}, err
 	}
-	format := normalizedDocumentFormat(c.currentMeta().Options.DocumentFormat)
+	meta := c.currentMeta()
+	if meta.Options.RowSchema != nil {
+		if err := validateDocumentMutationAgainstRowSchema(mut, meta.Options.RowSchema); err != nil {
+			return MutateResult{}, err
+		}
+	}
+	format := normalizedDocumentFormat(meta.Options.DocumentFormat)
 
 	// Fast path 1: template-v1 slotted TD1D byte-splice patching (zero JSON materialization).
 	if format == DocumentFormatTemplateV1 {
@@ -522,7 +528,13 @@ func (c *Collection) MutateByFilter(ctx context.Context, filter DocumentFilter, 
 	if maxScan <= 0 {
 		maxScan = filter.MaxScanDocuments
 	}
-	format := normalizedDocumentFormat(c.currentMeta().Options.DocumentFormat)
+	meta := c.currentMeta()
+	if meta.Options.RowSchema != nil {
+		if err := validateDocumentMutationAgainstRowSchema(mut, meta.Options.RowSchema); err != nil {
+			return MutateResult{}, err
+		}
+	}
+	format := normalizedDocumentFormat(meta.Options.DocumentFormat)
 
 	// Single-document filter update with atomic predicate recheck and continued
 	// candidate selection on concurrent drift.
@@ -1043,6 +1055,9 @@ func (c *Collection) planIndexRangeForFilter(meta CollectionMeta, filter Documen
 	// Group predicates by field and intersect lower/upper bounds on the same field.
 	for _, idx := range meta.Indexes {
 		if !isAscendingSingleFieldIndex(idx, "") {
+			continue
+		}
+		if isRowSchemaBytesColumn(meta, singleFieldIndexTarget(idx)) {
 			continue
 		}
 		preds := filter.Predicates

@@ -1352,6 +1352,9 @@ func (cfg ColumnStoreConfig) copy() ColumnStoreConfig {
 }
 
 func copyCollectionOptions(opts CollectionOptions) CollectionOptions {
+	if opts.RowSchema != nil {
+		opts.RowSchema = copyRowSchema(opts.RowSchema)
+	}
 	if opts.ColumnSidecars != nil {
 		opts.ColumnSidecars = opts.ColumnSidecars.copy()
 	}
@@ -1380,7 +1383,7 @@ func collectionOptionsEqual(a, b CollectionOptions) bool {
 		a.BufferedIndexedAsyncFlushMaxQueuedUnits != b.BufferedIndexedAsyncFlushMaxQueuedUnits {
 		return false
 	}
-	return projectedColumnSidecarsConfigEqual(a.ColumnSidecars, b.ColumnSidecars) && columnStoreConfigEqual(a.ColumnStore, b.ColumnStore)
+	return rowSchemaEqual(a.RowSchema, b.RowSchema) && projectedColumnSidecarsConfigEqual(a.ColumnSidecars, b.ColumnSidecars) && columnStoreConfigEqual(a.ColumnStore, b.ColumnStore)
 }
 
 func columnStoreConfigEqual(a, b *ColumnStoreConfig) bool {

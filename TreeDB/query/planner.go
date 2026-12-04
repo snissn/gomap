@@ -860,6 +860,19 @@ func isBSONDocFormat(fmt collections.DocumentFormat) bool {
 	return strings.EqualFold(string(fmt), string(collections.DocumentFormatBSON))
 }
 
+const (
+	// uint64 values above math.MaxInt64 project to float64 in [2^63, 2^64]
+	// (row_field_projector.go) while BSONOrderedV2 indexes retain exact decimal
+	// unsigned integers. Decline BSONOrderedV2 predicate pushdown for float64
+	// literals inside this rounding range so indexed and unindexed queries match.
+	uint64ProjectedFloatMin = 9223372036854775808.0  // 2^63
+	uint64ProjectedFloatMax = 18446744073709551616.0 // 2^64 (float64(math.MaxUint64))
+)
+
+func float64OverlapsProjectedUint64(f float64) bool {
+	return f >= uint64ProjectedFloatMin && f <= uint64ProjectedFloatMax
+}
+
 // valueCompatibleForIndexEquality reports whether an equality/IN literal v can
 // be lowered onto an index of type vt on a collection with document format docFmt
 // without missing documents whose decoded query Value equals v.
@@ -871,6 +884,9 @@ func valueCompatibleForIndexEquality(vt collections.IndexValueType, docFmt colle
 	// but is indexed under the BSON DateTime tag rather than Number, so numeric
 	// index equality/IN would miss matching DateTime documents.
 	if isBSONDocFormat(docFmt) && (v.Kind == KindInt64 || v.Kind == KindFloat64) {
+		return false
+	}
+	if vt == collections.IndexValueBSONOrderedV2 && v.Kind == KindFloat64 && float64OverlapsProjectedUint64(v.F64) {
 		return false
 	}
 	return true
@@ -890,7 +906,7 @@ func valueCompatibleWithIndexType(vt collections.IndexValueType, v Value) bool {
 	switch vt {
 	case collections.IndexValueBSONOrderedV2:
 		switch v.Kind {
-		case KindInt64, KindString, KindBool:
+		case KindInt64, KindString, KindBytes, KindBool:
 			return true
 		case KindFloat64:
 			return !math.IsNaN(v.F64)
@@ -963,6 +979,7 @@ func (cp *CompiledPlan) extractIndexPredicates(meta collections.CollectionMeta) 
 		// Try to match leading equality prefix + optional trailing eq/in/range.
 		var prefix []any
 		var pushed []string
+		var idxUsedFields []string
 		matchedAny := false
 		var pred collections.IndexedScalarPredicate
 		pred.IndexName = idx.Name
@@ -1010,7 +1027,7 @@ func (cp *CompiledPlan) extractIndexPredicates(meta collections.CollectionMeta) 
 				if !valueCompatibleForIndexEquality(idx.ValueType, meta.Options.DocumentFormat, *eqVal) {
 					break
 				}
-				usedConstraints[field] = true
+				idxUsedFields = append(idxUsedFields, field)
 				pushed = append(pushed, fmt.Sprintf("%s == %v", field, ValueToAny(*eqVal)))
 				matchedAny = true
 				if ci == len(comps)-1 || len(byField[comps[ci+1]]) == 0 {
@@ -1034,7 +1051,7 @@ func (cp *CompiledPlan) extractIndexPredicates(meta collections.CollectionMeta) 
 				if !allCompat {
 					break
 				}
-				usedConstraints[field] = true
+				idxUsedFields = append(idxUsedFields, field)
 				vals := make([]any, len(inVals))
 				for i, v := range inVals {
 					vals[i] = ValueToAny(v)
@@ -1054,17 +1071,17 @@ func (cp *CompiledPlan) extractIndexPredicates(meta collections.CollectionMeta) 
 				if idx.ValueType != collections.IndexValueBSONOrderedV2 || isBSONDocFormat(meta.Options.DocumentFormat) {
 					break
 				}
-				if (lowerVal != nil && !valueCompatibleWithIndexType(idx.ValueType, *lowerVal)) ||
-					(upperVal != nil && !valueCompatibleWithIndexType(idx.ValueType, *upperVal)) {
+				if (lowerVal != nil && (!valueCompatibleWithIndexType(idx.ValueType, *lowerVal) || (lowerVal.Kind == KindFloat64 && float64OverlapsProjectedUint64(lowerVal.F64)))) ||
+					(upperVal != nil && (!valueCompatibleWithIndexType(idx.ValueType, *upperVal) || (upperVal.Kind == KindFloat64 && float64OverlapsProjectedUint64(upperVal.F64)))) {
 					break
 				}
-				usedConstraints[field] = true
+				idxUsedFields = append(idxUsedFields, field)
 				pred.Op = collections.IndexedPredicateRange
 				pred.Prefix = prefix
 				pred.Lower = lower
 				pred.Upper = upper
 				// BSONOrderedV2 indexes order heterogeneous types (Missing < Null <
-				// Number < String < Bool), so range scans with an unbounded lower or
+				// Number < String < Binary < Bool), so range scans with an unbounded lower or
 				// upper end can visit Null/Missing or other-typed entries that SQL or
 				// Mongo comparison semantics must exclude via residual evaluation.
 				if idx.ValueType == collections.IndexValueBSONOrderedV2 {
@@ -1077,7 +1094,25 @@ func (cp *CompiledPlan) extractIndexPredicates(meta collections.CollectionMeta) 
 			break
 		}
 
+		if matchedAny && pred.Op == "" && len(prefix) > 0 {
+			pred.Op = collections.IndexedPredicateEq
+			pred.Value = prefix[len(prefix)-1]
+			pred.Prefix = prefix[:len(prefix)-1]
+		}
 		if matchedAny && pred.Op != "" {
+			// Legacy untagged IndexValueString indexes on template-v1/auto collections
+			// can index native TD1D bytes alongside strings, and IndexValueDouble can
+			// round int64 values > 2^53 to float64. Retain the type-aware residual
+			// filter so adding a legacy index never changes query results.
+			if (idx.ValueType == collections.IndexValueString &&
+				meta.Options.DocumentFormat != collections.DocumentFormatJSON &&
+				meta.Options.DocumentFormat != collections.DocumentFormatBSON) ||
+				idx.ValueType == collections.IndexValueDouble {
+				residual = true
+			}
+			for _, f := range idxUsedFields {
+				usedConstraints[f] = true
+			}
 			cp.indexPreds = append(cp.indexPreds, pred)
 			cp.explain.SelectedIndexes = append(cp.explain.SelectedIndexes, idx.Name)
 			cp.explain.PushedPredicates = append(cp.explain.PushedPredicates, pushed...)

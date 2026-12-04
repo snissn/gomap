@@ -30,6 +30,7 @@ const (
 	ProjectedScalarFloat64
 	ProjectedScalarString
 	ProjectedScalarOther
+	ProjectedScalarBytes
 )
 
 // ProjectedScalar holds one field value projected from a stored document.
@@ -1318,6 +1319,57 @@ func (p *RowFieldProjector) extractTemplateV1Value(raw []byte, pos *int, child *
 			out[slot] = ProjectedScalar{Kind: ProjectedScalarFloat64, Float64: v}
 		}
 		return nil
+	case templateV1KindInt64:
+		if len(raw)-*pos < 8 {
+			return errors.New("collections: malformed template-v1 int64")
+		}
+		v := int64(binary.LittleEndian.Uint64(raw[*pos:]))
+		*pos += 8
+		for _, slot := range child.slotIndices {
+			out[slot] = ProjectedScalar{Kind: ProjectedScalarInt64, Int64: v}
+		}
+		return nil
+	case templateV1KindUint64:
+		if len(raw)-*pos < 8 {
+			return errors.New("collections: malformed template-v1 uint64")
+		}
+		u := binary.LittleEndian.Uint64(raw[*pos:])
+		*pos += 8
+		// ProjectedScalarKind is shared with query.Kind and nativewire Tier-1
+		// codecs (which carry int64 and float64 scalars, not a separate uint64
+		// tag). Project exact int64 up to math.MaxInt64 and fall back to
+		// float64 above math.MaxInt64; exact full-width uint64 reads use GetRow.
+		var sc ProjectedScalar
+		if u <= math.MaxInt64 {
+			sc = ProjectedScalar{Kind: ProjectedScalarInt64, Int64: int64(u)}
+		} else {
+			sc = ProjectedScalar{Kind: ProjectedScalarFloat64, Float64: float64(u)}
+		}
+		for _, slot := range child.slotIndices {
+			out[slot] = sc
+		}
+		return nil
+	case templateV1KindBytes:
+		var n uint64
+		if *pos < len(raw) && raw[*pos] < 0x80 {
+			n = uint64(raw[*pos])
+			*pos++
+		} else {
+			var err error
+			n, err = readTemplateV1Uvarint(raw, pos)
+			if err != nil {
+				return err
+			}
+		}
+		if n > uint64(len(raw)-*pos) {
+			return errors.New("collections: malformed template-v1 bytes")
+		}
+		binBytes := raw[*pos : *pos+int(n)]
+		*pos += int(n)
+		for _, slot := range child.slotIndices {
+			out[slot] = ProjectedScalar{Kind: ProjectedScalarBytes, Bytes: binBytes}
+		}
+		return nil
 	case templateV1KindJSONNumber:
 		var n uint64
 		if *pos < len(raw) && raw[*pos] < 0x80 {
@@ -1464,13 +1516,13 @@ func (p *RowFieldProjector) skipTemplateV1ValueFast(raw []byte, pos *int) error 
 	switch kind {
 	case templateV1KindNull, templateV1KindFalse, templateV1KindTrue:
 		return nil
-	case templateV1KindFloat64:
+	case templateV1KindFloat64, templateV1KindInt64, templateV1KindUint64:
 		if len(raw)-*pos < 8 {
 			return errors.New("collections: malformed template-v1 number")
 		}
 		*pos += 8
 		return nil
-	case templateV1KindString, templateV1KindJSONNumber:
+	case templateV1KindString, templateV1KindJSONNumber, templateV1KindBytes:
 		if *pos < len(raw) && raw[*pos] < 0x80 {
 			n := int(raw[*pos])
 			next := *pos + 1 + n

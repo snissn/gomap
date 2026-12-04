@@ -23,6 +23,7 @@ const (
 	bsonIndexKeyTagNullV2      byte = 0x10
 	bsonIndexKeyTagNumberV2    byte = 0x20
 	bsonIndexKeyTagStringV2    byte = 0x30
+	bsonIndexKeyTagBinaryV2    byte = 0x50
 	bsonIndexKeyTagObjectIDV2  byte = 0x70
 	bsonIndexKeyTagBoolV2      byte = 0x80
 	bsonIndexKeyTagDateTimeV2  byte = 0x90
@@ -55,6 +56,7 @@ const (
 	bsonIndexKeyKindNullV2
 	bsonIndexKeyKindNumberV2
 	bsonIndexKeyKindStringV2
+	bsonIndexKeyKindBinaryV2
 	bsonIndexKeyKindObjectIDV2
 	bsonIndexKeyKindBoolV2
 	bsonIndexKeyKindDateTimeV2
@@ -601,6 +603,38 @@ func decodeBSONIndexKeyComponentV2(encoded []byte) (bsonIndexKeyDecodedV2, int, 
 			}
 		}
 		return bsonIndexKeyDecodedV2{}, 0, fmt.Errorf("%w: unterminated string", errBSONIndexKeyV2Malformed)
+	case bsonIndexKeyTagBinaryV2:
+		decoded.Kind = bsonIndexKeyKindBinaryV2
+		payload := make([]byte, 0, 32)
+		for index := 2; index < len(encoded) && index < bsonIndexKeyComponentV2MaxBytes; {
+			value := logical(index)
+			index++
+			if value != 0 {
+				payload = append(payload, value)
+				continue
+			}
+			if index >= len(encoded) {
+				return bsonIndexKeyDecodedV2{}, 0, fmt.Errorf("%w: truncated binary escape", errBSONIndexKeyV2Malformed)
+			}
+			if index >= bsonIndexKeyComponentV2MaxBytes {
+				return bsonIndexKeyDecodedV2{}, 0, errBSONIndexKeyV2TooLarge
+			}
+			next := logical(index)
+			index++
+			switch next {
+			case 0:
+				decoded.Canonical = string(payload)
+				return decoded, index, nil
+			case 0xff:
+				payload = append(payload, 0)
+			default:
+				return bsonIndexKeyDecodedV2{}, 0, fmt.Errorf("%w: invalid binary escape", errBSONIndexKeyV2Malformed)
+			}
+		}
+		if len(encoded) >= bsonIndexKeyComponentV2MaxBytes {
+			return bsonIndexKeyDecodedV2{}, 0, errBSONIndexKeyV2TooLarge
+		}
+		return bsonIndexKeyDecodedV2{}, 0, fmt.Errorf("%w: unterminated binary", errBSONIndexKeyV2Malformed)
 	case bsonIndexKeyTagObjectIDV2:
 		if len(encoded) < 14 {
 			return bsonIndexKeyDecodedV2{}, 0, fmt.Errorf("%w: truncated ObjectID", errBSONIndexKeyV2Malformed)
@@ -740,6 +774,8 @@ func bsonIndexKeyComponentV2Length(encoded []byte) (int, error) {
 		return bsonIndexNumberV2Length(encoded, logical, 2)
 	case bsonIndexKeyTagStringV2:
 		return bsonIndexStringV2Length(encoded, logical, descending)
+	case bsonIndexKeyTagBinaryV2:
+		return bsonIndexBinaryV2Length(encoded, logical)
 	case bsonIndexKeyTagObjectIDV2:
 		if len(encoded) < 14 {
 			return 0, fmt.Errorf("%w: truncated ObjectID", errBSONIndexKeyV2Malformed)
@@ -766,6 +802,34 @@ func bsonIndexKeyComponentV2Length(encoded []byte) (int, error) {
 	default:
 		return 0, fmt.Errorf("%w: unknown tag 0x%02x", errBSONIndexKeyV2Malformed, tag)
 	}
+}
+
+func bsonIndexBinaryV2Length(encoded []byte, logical func(int) byte) (int, error) {
+	for index := 2; index < len(encoded) && index < bsonIndexKeyComponentV2MaxBytes; {
+		if logical(index) != 0 {
+			index++
+			continue
+		}
+		index++
+		if index >= len(encoded) {
+			return 0, fmt.Errorf("%w: truncated binary escape", errBSONIndexKeyV2Malformed)
+		}
+		if index >= bsonIndexKeyComponentV2MaxBytes {
+			return 0, errBSONIndexKeyV2TooLarge
+		}
+		switch logical(index) {
+		case 0:
+			return index + 1, nil
+		case 0xff:
+			index++
+		default:
+			return 0, fmt.Errorf("%w: invalid binary escape", errBSONIndexKeyV2Malformed)
+		}
+	}
+	if len(encoded) >= bsonIndexKeyComponentV2MaxBytes {
+		return 0, errBSONIndexKeyV2TooLarge
+	}
+	return 0, fmt.Errorf("%w: unterminated binary", errBSONIndexKeyV2Malformed)
 }
 
 func bsonIndexStringV2Length(encoded []byte, logical func(int) byte, descending bool) (int, error) {

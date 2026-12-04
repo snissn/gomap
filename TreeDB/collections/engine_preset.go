@@ -36,6 +36,7 @@ const (
 // constructing validated CollectionOptions for a CollectionEngine preset.
 type EnginePresetConfig struct {
 	DocumentFormat    DocumentFormat
+	RowSchema         *RowSchema
 	Columns           []ColumnStoreColumn
 	SortKey           []ColumnSortKey
 	AggregateMetadata []ColumnAggregateMetadata
@@ -150,14 +151,29 @@ func NewDocumentCollectionOptions(format DocumentFormat) (CollectionOptions, err
 // row-primary OLTP collection. An empty format defaults to
 // DocumentFormatTemplateV1.
 func NewRowCollectionOptions(format DocumentFormat) (CollectionOptions, error) {
+	return NewRowCollectionOptionsWithSchema(format, nil)
+}
+
+// NewRowCollectionOptionsWithSchema returns validated CollectionOptions for a
+// row-primary OLTP collection with an optional strict RowSchema.
+func NewRowCollectionOptionsWithSchema(format DocumentFormat, schema *RowSchema) (CollectionOptions, error) {
 	docFormat, err := presetDocumentFormatDefaultTemplateV1(format)
 	if err != nil {
 		return CollectionOptions{}, err
+	}
+	if schema != nil {
+		if err := ValidateRowSchema(schema); err != nil {
+			return CollectionOptions{}, err
+		}
+		if docFormat != DocumentFormatTemplateV1 {
+			return CollectionOptions{}, fmt.Errorf("collections: row_schema requires document_format %q, got %q", DocumentFormatTemplateV1, docFormat)
+		}
 	}
 	return CollectionOptions{
 		Engine:         EngineRow,
 		DocumentFormat: docFormat,
 		PrimaryLayout:  PrimaryLayoutRow,
+		RowSchema:      copyRowSchema(schema),
 	}, nil
 }
 
@@ -166,6 +182,9 @@ func NewRowCollectionOptions(format DocumentFormat) (CollectionOptions, error) {
 // defaults RetainedPayload to ColumnRetainedPayloadNonColumn when empty, and
 // rejects ColumnRetainedPayloadFull.
 func NewColumnCollectionOptions(cfg EnginePresetConfig) (CollectionOptions, error) {
+	if cfg.RowSchema != nil {
+		return CollectionOptions{}, errors.New("collections: column engine does not support row_schema")
+	}
 	if len(cfg.Columns) == 0 {
 		return CollectionOptions{}, errors.New("collections: column engine requires at least one declared column")
 	}
@@ -221,6 +240,7 @@ func NewHybridCollectionOptions(cfg EnginePresetConfig) (CollectionOptions, erro
 		Engine:         EngineHybrid,
 		DocumentFormat: docFormat,
 		PrimaryLayout:  PrimaryLayoutRow,
+		RowSchema:      copyRowSchema(cfg.RowSchema),
 		ColumnSidecars: &ProjectedColumnSidecarsConfig{
 			Columns:           slices.Clone(cfg.Columns),
 			SortKey:           slices.Clone(cfg.SortKey),
@@ -240,6 +260,9 @@ func NewHybridCollectionOptions(cfg EnginePresetConfig) (CollectionOptions, erro
 // RetainedPayload it configures row-primary + ColumnSidecars; with declared
 // columns and a non-full RetainedPayload it configures column-shredded storage.
 func NewVectorCollectionOptions(cfg EnginePresetConfig) (CollectionOptions, error) {
+	if cfg.RowSchema != nil {
+		return CollectionOptions{}, errors.New("collections: vector engine does not support row_schema")
+	}
 	docFormat, err := presetDocumentFormatDefaultJSON(cfg.DocumentFormat)
 	if err != nil {
 		return CollectionOptions{}, err
@@ -301,6 +324,9 @@ func CollectionOptionsForEngine(engine CollectionEngine, cfg EnginePresetConfig)
 	}
 	switch parsed {
 	case EngineDocument:
+		if cfg.RowSchema != nil {
+			return CollectionOptions{}, errors.New("collections: document engine does not support row_schema (use row or hybrid)")
+		}
 		if presetConfigHasColumnFields(cfg) {
 			return CollectionOptions{}, errors.New("collections: document engine does not accept column preset fields (use column, hybrid, or vector)")
 		}
@@ -309,7 +335,7 @@ func CollectionOptionsForEngine(engine CollectionEngine, cfg EnginePresetConfig)
 		if presetConfigHasColumnFields(cfg) {
 			return CollectionOptions{}, errors.New("collections: row engine does not accept column preset fields (use column, hybrid, or vector)")
 		}
-		return NewRowCollectionOptions(cfg.DocumentFormat)
+		return NewRowCollectionOptionsWithSchema(cfg.DocumentFormat, cfg.RowSchema)
 	case EngineColumn:
 		return NewColumnCollectionOptions(cfg)
 	case EngineHybrid:

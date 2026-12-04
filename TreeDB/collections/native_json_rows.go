@@ -2320,7 +2320,7 @@ func nativeTemplateV1MultiKeyBounds(document []byte) (numericElems, arrayElems i
 	var numCount, arrSum int
 	for i := 0; i < len(document); i++ {
 		switch document[i] {
-		case templateV1KindFloat64, templateV1KindJSONNumber:
+		case templateV1KindFloat64, templateV1KindJSONNumber, templateV1KindInt64, templateV1KindUint64:
 			numCount++
 		case templateV1KindArray:
 			pos := i + 1

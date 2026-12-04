@@ -1341,7 +1341,16 @@ func (p *PreparedInsertBatch) prepHybridCommitWithSealReceipt() (outIDs [][]byte
 			var storedDocs [][]byte
 			var templateRecords []templateV1Record
 			if normalizedDocumentFormat(meta.Options.DocumentFormat) == DocumentFormatTemplateV1 {
+				plannerOptions.learnTemplateIDs = false
 				plannerOptions.allowTemplateV1Stored = false
+				plannerOptions.trustedRowSchema = false
+				if meta.Options.RowSchema != nil {
+					compiled, cerr := c.compiledRowSchema()
+					if cerr != nil {
+						return nil, cerr
+					}
+					plannerOptions.compiledRowSchema = compiled
+				}
 				plannerOptions = collectionOptionsWithTemplateV1Resolver(plannerOptions, snap, catalog)
 				sortedDocs := make([][]byte, len(p.entries))
 				for i := range p.entries {
@@ -1350,8 +1359,8 @@ func (p *PreparedInsertBatch) prepHybridCommitWithSealReceipt() (outIDs [][]byte
 				planScratch := acquireInsertBatchPlanScratch()
 				defer releaseInsertBatchPlanScratch(planScratch)
 				var prepErr error
-				storedDocs, templateRecords, _, _, prepErr = prepareTemplateV1InsertDocumentsWithScratch(
-					sortedDocs, plannerOptions.templateResolver, false, false, planScratch,
+				storedDocs, templateRecords, _, _, prepErr = prepareInsertDocumentsWithScratch(
+					sortedDocs, plannerOptions, planScratch,
 				)
 				if prepErr != nil {
 					return nil, prepErr
@@ -1656,7 +1665,16 @@ func (p *PreparedInsertBatch) prepRowCommitWithSealReceipt() (outIDs [][]byte, r
 			var storedDocs [][]byte
 			var templateRecords []templateV1Record
 			if normalizedDocumentFormat(meta.Options.DocumentFormat) == DocumentFormatTemplateV1 {
+				plannerOptions.learnTemplateIDs = false
 				plannerOptions.allowTemplateV1Stored = false
+				plannerOptions.trustedRowSchema = false
+				if meta.Options.RowSchema != nil {
+					compiled, cerr := c.compiledRowSchema()
+					if cerr != nil {
+						return nil, cerr
+					}
+					plannerOptions.compiledRowSchema = compiled
+				}
 				plannerOptions = collectionOptionsWithTemplateV1Resolver(plannerOptions, snap, catalog)
 				sortedDocs := make([][]byte, len(p.entries))
 				for i := range p.entries {
@@ -1665,8 +1683,8 @@ func (p *PreparedInsertBatch) prepRowCommitWithSealReceipt() (outIDs [][]byte, r
 				planScratch := acquireInsertBatchPlanScratch()
 				defer releaseInsertBatchPlanScratch(planScratch)
 				var prepErr error
-				storedDocs, templateRecords, _, _, prepErr = prepareTemplateV1InsertDocumentsWithScratch(
-					sortedDocs, plannerOptions.templateResolver, false, false, planScratch,
+				storedDocs, templateRecords, _, _, prepErr = prepareInsertDocumentsWithScratch(
+					sortedDocs, plannerOptions, planScratch,
 				)
 				if prepErr != nil {
 					return nil, prepErr
