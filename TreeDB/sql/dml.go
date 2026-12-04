@@ -81,16 +81,18 @@ func ExecInsert(
 		}
 	}
 
+	// If doc/_doc is itself a declared typed column (on a strict RowSchema or a
+	// typed-column/hybrid/vector engine), treat it as a regular column value
+	// rather than a raw JSON document payload.
+	if docColIdx >= 0 && collectionDeclaresTypedColumn(meta, stmt.Columns[docColIdx]) {
+		docColIdx = -1
+	}
+
 	// If the collection has a strict RowSchema and the INSERT uses typed columns
-	// (not a raw doc/_doc JSON body unless doc is itself a schema column), use
-	// native InsertRowBatch directly for zero-JSON TD1D encoding.
-	if meta.Options.RowSchema != nil {
-		if docColIdx >= 0 && rowSchemaHasColumn(meta.Options.RowSchema, stmt.Columns[docColIdx]) {
-			docColIdx = -1
-		}
-		if docColIdx < 0 {
-			return execInsertRowSchema(col, meta.Options.RowSchema, stmt, params, idColIdx)
-		}
+	// (not a raw doc/_doc JSON body), use native InsertRowBatch directly for
+	// zero-JSON TD1D encoding.
+	if meta.Options.RowSchema != nil && docColIdx < 0 {
+		return execInsertRowSchema(col, meta.Options.RowSchema, stmt, params, idColIdx)
 	}
 
 	ids := make([][]byte, len(stmt.Rows))
@@ -1448,6 +1450,27 @@ func rowSchemaColumnByName(schema *collections.RowSchema, name string) (collecti
 func rowSchemaHasColumn(schema *collections.RowSchema, name string) bool {
 	_, ok := rowSchemaColumnByName(schema, name)
 	return ok
+}
+
+func collectionDeclaresTypedColumn(meta collections.CollectionMeta, name string) bool {
+	if rowSchemaHasColumn(meta.Options.RowSchema, name) {
+		return true
+	}
+	if layout, err := collections.ResolveTypedStorageLayout(meta); err == nil {
+		for _, f := range layout.Fields {
+			if f.Name == name || f.Path == name {
+				return true
+			}
+		}
+	}
+	if meta.Options.ColumnSidecars != nil {
+		for _, c := range meta.Options.ColumnSidecars.Columns {
+			if c.Name == name || c.Path == name {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func execInsertRowSchema(

@@ -1190,3 +1190,60 @@ func TestSQLDDLRowByteaStringConsistencyAndFixedVectorDimRejection(t *testing.T)
 		t.Fatalf("UPDATE 'AQID' changed bytes: before=%x after=%x (err=%v)", r1[1].Bytes, r1After[1].Bytes, err)
 	}
 }
+
+func TestSQLDDLColumnEngineDeclaredDocColumnInsert(t *testing.T) {
+	mgr, cleanup := openCommandWALTestManager(t, t.TempDir())
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	if _, err := db.Exec(`CREATE TABLE cdoc (doc TEXT NOT NULL) ENGINE = column`); err != nil {
+		t.Fatalf("CREATE TABLE cdoc failed: %v", err)
+	}
+	res, err := db.Exec(`INSERT INTO cdoc (_id, doc) VALUES ('a', 'hello')`)
+	if err != nil {
+		t.Fatalf("INSERT INTO cdoc failed: %v", err)
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		t.Fatalf("INSERT cdoc RowsAffected=%d want 1", n)
+	}
+	var got string
+	if err := db.QueryRow(`SELECT doc FROM cdoc`).Scan(&got); err != nil {
+		t.Fatalf("SELECT doc FROM cdoc failed: %v", err)
+	}
+	if got != "hello" {
+		t.Fatalf("SELECT doc FROM cdoc = %q want %q", got, "hello")
+	}
+
+	if _, err := db.Exec(`CREATE TABLE hdoc (doc TEXT NOT NULL) ENGINE = hybrid`); err != nil {
+		t.Fatalf("CREATE TABLE hdoc failed: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO hdoc (_id, doc) VALUES ('b', 'world')`); err != nil {
+		t.Fatalf("INSERT INTO hdoc failed: %v", err)
+	}
+	var gotH string
+	if err := db.QueryRow(`SELECT doc FROM hdoc`).Scan(&gotH); err != nil {
+		t.Fatalf("SELECT doc FROM hdoc failed: %v", err)
+	}
+	if gotH != "world" {
+		t.Fatalf("SELECT doc FROM hdoc = %q want %q", gotH, "world")
+	}
+
+	if _, err := db.Exec(`CREATE TABLE bad_vdoc (_doc TEXT NOT NULL) ENGINE = column`); err == nil {
+		t.Fatalf("expected CREATE TABLE with reserved _doc column to fail")
+	}
+
+	if _, err := db.Exec(`CREATE TABLE craw (x INT NOT NULL) ENGINE = column`); err != nil {
+		t.Fatalf("CREATE TABLE craw failed: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO craw (_id, doc) VALUES ('c', '{"x": 42}')`); err != nil {
+		t.Fatalf("raw-doc INSERT INTO craw failed: %v", err)
+	}
+	var gotX int64
+	if err := db.QueryRow(`SELECT x FROM craw`).Scan(&gotX); err != nil {
+		t.Fatalf("SELECT x FROM craw failed: %v", err)
+	}
+	if gotX != 42 {
+		t.Fatalf("SELECT x FROM craw = %d want 42", gotX)
+	}
+}

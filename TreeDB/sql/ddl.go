@@ -384,6 +384,9 @@ func ExecCreateTable(ctx context.Context, mgr *collections.CollectionManager, st
 		pkColName     string
 	)
 	for i, col := range stmt.Columns {
+		if col.Name == "_doc" {
+			return fmt.Errorf("treedb/sql: column name %q is reserved for the raw document virtual column", col.Name)
+		}
 		if _, dup := colIdxByName[col.Name]; dup {
 			return fmt.Errorf("treedb/sql: duplicate column %q in CREATE TABLE %q", col.Name, stmt.Name)
 		}
