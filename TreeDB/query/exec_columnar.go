@@ -71,13 +71,13 @@ func fillTupleFromColumnBatch(dst []Value, cols []collections.ProjectedColumnSli
 			continue
 		}
 		switch col.Kind {
-		case collections.ColumnStoreValueInt64:
+		case collections.ProjectedColumnInt64:
 			dst[ci] = Int64Value(col.Int64s[rowIdx])
-		case collections.ColumnStoreValueDouble:
+		case collections.ProjectedColumnFloat64:
 			dst[ci] = Float64Value(col.Float64s[rowIdx])
-		case collections.ColumnStoreValueBool:
+		case collections.ProjectedColumnBool:
 			dst[ci] = BoolValue(col.Bools[rowIdx])
-		case collections.ColumnStoreValueString:
+		case collections.ProjectedColumnString:
 			if col.DictBytes != nil {
 				code := col.DictCodes[rowIdx]
 				if code >= 0 && int(code) < len(col.DictBytes) {
@@ -95,7 +95,7 @@ func fillTupleFromColumnBatch(dst []Value, cols []collections.ProjectedColumnSli
 			} else {
 				dst[ci] = StringValue(col.Strings[rowIdx])
 			}
-		case collections.ColumnStoreValueBytes:
+		case collections.ProjectedColumnBytes:
 			dst[ci] = BytesValue(col.Bytes[rowIdx])
 		default:
 			dst[ci] = NullValue()

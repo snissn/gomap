@@ -9880,7 +9880,7 @@ func typedColumnAdapterDecodeProjectedBatch(
 		prev := batch.Columns[i]
 		dst := ProjectedColumnSlice{
 			Name: name,
-			Kind: field.ValueType,
+			Kind: projectedColumnKindForValueType(field.ValueType),
 		}
 
 		if !field.Nullable {
@@ -10037,7 +10037,7 @@ func typedColumnAdapterDecodeProjectedBatch(
 					ints[r] = int64(v.Uint8)
 				}
 			}
-			dst.Kind = ColumnStoreValueInt64
+			dst.Kind = ProjectedColumnInt64
 			dst.Int64s = ints
 		case ColumnStoreValueDouble, ColumnStoreValueFloat32:
 			flts := make([]float64, rowCount)
@@ -10059,7 +10059,7 @@ func typedColumnAdapterDecodeProjectedBatch(
 					flts[r] = v.Double
 				}
 			}
-			dst.Kind = ColumnStoreValueDouble
+			dst.Kind = ProjectedColumnFloat64
 			dst.Float64s = flts
 		case ColumnStoreValueBool:
 			bools := make([]bool, rowCount)

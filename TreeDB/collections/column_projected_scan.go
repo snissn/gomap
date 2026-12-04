@@ -9,12 +9,49 @@ import (
 	"sync/atomic"
 )
 
+// ProjectedColumnKind identifies the decoded Go slice representation carried
+// by a ProjectedColumnSlice.
+type ProjectedColumnKind uint8
+
+const (
+	ProjectedColumnUnknown ProjectedColumnKind = iota
+	ProjectedColumnInt64
+	ProjectedColumnFloat64
+	ProjectedColumnBool
+	ProjectedColumnString
+	ProjectedColumnBytes
+)
+
+func projectedColumnKindForValueType(vt ColumnStoreValueType) ProjectedColumnKind {
+	switch vt {
+	case ColumnStoreValueInt64,
+		ColumnStoreValueInt32,
+		ColumnStoreValueInt16,
+		ColumnStoreValueInt8,
+		ColumnStoreValueUint64,
+		ColumnStoreValueUint32,
+		ColumnStoreValueUint16,
+		ColumnStoreValueUint8:
+		return ProjectedColumnInt64
+	case ColumnStoreValueDouble, ColumnStoreValueFloat32:
+		return ProjectedColumnFloat64
+	case ColumnStoreValueBool:
+		return ProjectedColumnBool
+	case ColumnStoreValueString:
+		return ProjectedColumnString
+	case ColumnStoreValueBytes:
+		return ProjectedColumnBytes
+	default:
+		return ProjectedColumnUnknown
+	}
+}
+
 // ProjectedColumnSlice holds one decoded column for a columnar part batch.
 // Exactly one value slice (or Dict+DictBytes+DictCodes) is populated according
 // to Kind. Valid is nil when every row in the batch is present and non-null.
 type ProjectedColumnSlice struct {
 	Name      string
-	Kind      ColumnStoreValueType
+	Kind      ProjectedColumnKind
 	Int64s    []int64
 	Float64s  []float64
 	Bools     []bool
@@ -56,27 +93,10 @@ type ColumnarBatchScanStats struct {
 	PartsScanned    int64
 }
 
-// ColumnarProjectedScanSupportsType reports whether a declared column store
+// ColumnarProjectedScanSupportsType reports whether a declared typed-storage
 // value type can be projected directly by ScanProjectedColumnsParallel.
 func ColumnarProjectedScanSupportsType(vt ColumnStoreValueType) bool {
-	switch vt {
-	case ColumnStoreValueInt64,
-		ColumnStoreValueInt32,
-		ColumnStoreValueInt16,
-		ColumnStoreValueInt8,
-		ColumnStoreValueUint64,
-		ColumnStoreValueUint32,
-		ColumnStoreValueUint16,
-		ColumnStoreValueUint8,
-		ColumnStoreValueDouble,
-		ColumnStoreValueFloat32,
-		ColumnStoreValueBool,
-		ColumnStoreValueString,
-		ColumnStoreValueBytes:
-		return true
-	default:
-		return false
-	}
+	return projectedColumnKindForValueType(vt) != ProjectedColumnUnknown
 }
 
 // ScanProjectedColumnsParallel scans only the requested declared typed columns
@@ -111,7 +131,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 		return ColumnarBatchScanStats{}, err
 	}
 	if !view.ColumnStoreEnabled {
-		return ColumnarBatchScanStats{}, fmt.Errorf("%w: column store not enabled", ErrColumnQueryPlanUnsupported)
+		return ColumnarBatchScanStats{}, fmt.Errorf("%w: typed storage not enabled", ErrColumnQueryPlanUnsupported)
 	}
 	if len(view.AssetRefs) == 0 {
 		return ColumnarBatchScanStats{}, nil
