@@ -2966,34 +2966,47 @@ func documentMatchesDottedPredicateWithBudget(doc wire.Document, pred findPredic
 		return false, fmt.Errorf("Mongo gateway %s predicate does not support array path %q", findPredicateName(pred), pred.field)
 	}
 	var stackValues [4]bson.RawValue
-	var (
-		values []bson.RawValue
-		ok     bool
-		err    error
-	)
 	if predicateUsesDirectFieldLookup(pred.op) {
-		values, ok, err = appendDocumentDirectValues(stackValues[:0], doc, pred.field)
-	} else {
-		values, ok, err = appendDocumentPredicateValues(stackValues[:0], doc, pred.field)
-	}
-	if err != nil {
-		return false, err
-	}
-	if !ok {
-		return missingValueMatchesPredicate(pred) != pred.negate, nil
-	}
-	matched := false
-	if pred.op == findPredicateAll {
-		if pred.tier2 == nil {
-			return false, errors.New("Mongo gateway internal missing Tier 2 predicate spec")
-		}
-		matched, err = valuesMatchAll(values, pred.tier2.allItems, remainingDecimal128Normalizations)
+		values, ok, err := appendDocumentDirectValues(stackValues[:0], doc, pred.field)
 		if err != nil {
 			return false, err
 		}
-	} else if pred.op == findPredicateNIN {
-		matched = true
-		if len(pred.values) > 0 {
+		if !ok {
+			return missingValueMatchesPredicate(pred) != pred.negate, nil
+		}
+		matched := false
+		if pred.op == findPredicateAll {
+			if pred.tier2 == nil {
+				return false, errors.New("Mongo gateway internal missing Tier 2 predicate spec")
+			}
+			matched, err = valuesMatchAll(values, pred.tier2.allItems, remainingDecimal128Normalizations)
+			if err != nil {
+				return false, err
+			}
+		} else {
+			for _, value := range values {
+				match, err := valueMatchesPredicateWithBudget(value, pred, remainingDecimal128Normalizations)
+				if err != nil {
+					return false, err
+				}
+				if match {
+					matched = true
+					break
+				}
+			}
+		}
+		return matched != pred.negate, nil
+	}
+
+	values, hasMissing, err := appendDocumentPredicateValuesWithMissing(stackValues[:0], doc, pred.field)
+	if err != nil {
+		return false, err
+	}
+	if pred.op == findPredicateNIN {
+		matched := true
+		if hasMissing && !missingValueMatchesPredicate(pred) {
+			matched = false
+		} else if len(pred.values) > 0 {
 			for _, value := range values {
 				match, err := valueMatchesPredicateWithBudget(value, pred, remainingDecimal128Normalizations)
 				if err != nil {
@@ -3005,17 +3018,27 @@ func documentMatchesDottedPredicateWithBudget(doc wire.Document, pred findPredic
 				}
 			}
 		}
-	} else {
-		for _, value := range values {
-			match, err := valueMatchesPredicateWithBudget(value, pred, remainingDecimal128Normalizations)
-			if err != nil {
-				return false, err
-			}
-			if match {
-				matched = true
-				break
-			}
+		return matched != pred.negate, nil
+	}
+	if len(values) == 0 {
+		if !hasMissing {
+			return false != pred.negate, nil
 		}
+		return missingValueMatchesPredicate(pred) != pred.negate, nil
+	}
+	matched := false
+	for _, value := range values {
+		match, err := valueMatchesPredicateWithBudget(value, pred, remainingDecimal128Normalizations)
+		if err != nil {
+			return false, err
+		}
+		if match {
+			matched = true
+			break
+		}
+	}
+	if !matched && hasMissing && missingValueMatchesPredicate(pred) {
+		matched = true
 	}
 	return matched != pred.negate, nil
 }
@@ -3839,29 +3862,35 @@ func lookupDocumentValue(doc wire.Document, field string) (bson.RawValue, bool) 
 }
 
 func lookupDocumentPredicateValues(doc wire.Document, field string) ([]bson.RawValue, bool, error) {
-	return appendDocumentPredicateValues(nil, doc, field)
+	values, _, err := appendDocumentPredicateValuesWithMissing(nil, doc, field)
+	return values, len(values) > 0, err
 }
 
-func appendDocumentPredicateValues(dst []bson.RawValue, doc wire.Document, field string) ([]bson.RawValue, bool, error) {
+// appendDocumentPredicateValuesWithMissing resolves all predicate values along
+// field and separately tracks whether traversal encountered a genuinely missing
+// path (e.g. a missing field or an object in an array missing a sub-field).
+// Traversing an empty array (e.g. {"items": []} for "items.k") appends zero
+// values with hasMissing=false, matching MongoDB v8.0 nested-null semantics.
+func appendDocumentPredicateValuesWithMissing(dst []bson.RawValue, doc wire.Document, field string) ([]bson.RawValue, bool, error) {
 	if field == "" {
 		return dst, false, nil
 	}
 	var partBuf [8]string
 	parts := splitPathInto(field, partBuf[:0])
-	return appendRawValuesForParts(dst, bson.Raw(doc), parts)
+	return appendRawValuesForPartsWithMissing(dst, bson.Raw(doc), parts)
 }
 
-func appendRawValuesForParts(dst []bson.RawValue, current bson.Raw, parts []string) ([]bson.RawValue, bool, error) {
+func appendRawValuesForPartsWithMissing(dst []bson.RawValue, current bson.Raw, parts []string) ([]bson.RawValue, bool, error) {
 	if len(parts) == 0 {
 		return dst, false, nil
 	}
 	value, ok := lookupTopLevelRawValue(current, parts[0])
 	if !ok {
-		return dst, false, nil
+		return dst, true, nil
 	}
 	if len(parts) == 1 {
 		if value.Type != bson.TypeArray {
-			return append(dst, value), true, nil
+			return append(dst, value), false, nil
 		}
 		contents, ok := rawBSONContainerContents(value)
 		if !ok {
@@ -3880,17 +3909,17 @@ func appendRawValuesForParts(dst []bson.RawValue, current bson.Raw, parts []stri
 			dst = append(dst, bson.RawValue{Type: bson.Type(rawVal.Type), Value: rawVal.Data})
 			contents = next
 		}
-		return dst, true, nil
+		return dst, false, nil
 	}
-	return appendRawValueDescendants(dst, value, parts[1:])
+	return appendRawValueDescendantsWithMissing(dst, value, parts[1:])
 }
 
-func appendRawValueDescendants(dst []bson.RawValue, value bson.RawValue, parts []string) ([]bson.RawValue, bool, error) {
+func appendRawValueDescendantsWithMissing(dst []bson.RawValue, value bson.RawValue, parts []string) ([]bson.RawValue, bool, error) {
 	if value.Type == bson.TypeEmbeddedDocument {
-		return appendRawValuesForParts(dst, bson.Raw(value.Value), parts)
+		return appendRawValuesForPartsWithMissing(dst, bson.Raw(value.Value), parts)
 	}
 	if value.Type != bson.TypeArray {
-		return dst, false, nil
+		return dst, true, nil
 	}
 	contents, ok := rawBSONContainerContents(value)
 	if !ok {
@@ -3910,16 +3939,16 @@ func appendRawValueDescendants(dst []bson.RawValue, value bson.RawValue, parts [
 				}
 				elemVal := bson.RawValue{Type: bson.Type(rawVal.Type), Value: rawVal.Data}
 				if len(parts) == 1 {
-					return append(dst, elemVal), true, nil
+					return append(dst, elemVal), false, nil
 				}
-				return appendRawValueDescendants(dst, elemVal, parts[1:])
+				return appendRawValueDescendantsWithMissing(dst, elemVal, parts[1:])
 			}
 			cur++
 			contents = next
 		}
-		return dst, false, nil
+		return dst, true, nil
 	}
-	startLen := len(dst)
+	hasMissing := false
 	for len(contents) != 0 {
 		elem, next, ok := bsoncore.ReadElement(contents)
 		if !ok {
@@ -3930,19 +3959,18 @@ func appendRawValueDescendants(dst []bson.RawValue, value bson.RawValue, parts [
 			return dst, false, err
 		}
 		if bson.Type(rawVal.Type) == bson.TypeEmbeddedDocument {
-			var itemOK bool
-			dst, itemOK, err = appendRawValuesForParts(dst, bson.Raw(rawVal.Data), parts)
+			var itemMissing bool
+			dst, itemMissing, err = appendRawValuesForPartsWithMissing(dst, bson.Raw(rawVal.Data), parts)
 			if err != nil {
 				return dst, false, err
 			}
-			_ = itemOK
+			if itemMissing {
+				hasMissing = true
+			}
 		}
 		contents = next
 	}
-	if len(dst) == startLen {
-		return dst, false, nil
-	}
-	return dst, true, nil
+	return dst, hasMissing, nil
 }
 
 func dottedArrayIndex(part string) (int, bool) {

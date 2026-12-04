@@ -824,6 +824,13 @@ func TestMongoTier2NINArrayPaths(t *testing.T) {
 			{"nested_obj_array_miss", bson.D{{Key: "items.k", Value: bson.D{{Key: "$nin", Value: bson.A{"z"}}}}}, bson.D{{Key: "items", Value: bson.A{bson.D{{Key: "k", Value: "a"}}, bson.D{{Key: "k", Value: "b"}}}}}, true},
 			{"nested_obj_array_all_missing_subfield", bson.D{{Key: "items.k", Value: bson.D{{Key: "$nin", Value: bson.A{"a"}}}}}, bson.D{{Key: "items", Value: bson.A{bson.D{{Key: "other", Value: 1}}}}}, true},
 			{"nested_obj_array_all_missing_nin_null", bson.D{{Key: "items.k", Value: bson.D{{Key: "$nin", Value: bson.A{nil}}}}}, bson.D{{Key: "items", Value: bson.A{bson.D{{Key: "other", Value: 1}}}}}, false},
+			{"nested_obj_array_empty_array_nin_null", bson.D{{Key: "items.k", Value: bson.D{{Key: "$nin", Value: bson.A{nil}}}}}, bson.D{{Key: "items", Value: bson.A{}}}, true},
+			{"nested_obj_array_missing_parent_nin_null", bson.D{{Key: "items.k", Value: bson.D{{Key: "$nin", Value: bson.A{nil}}}}}, bson.D{}, false},
+			{"nested_obj_array_empty_obj_elem_nin_null", bson.D{{Key: "items.k", Value: bson.D{{Key: "$nin", Value: bson.A{nil}}}}}, bson.D{{Key: "items", Value: bson.A{bson.D{}}}}, false},
+			{"nested_obj_array_explicit_null_elem_nin_null", bson.D{{Key: "items.k", Value: bson.D{{Key: "$nin", Value: bson.A{nil}}}}}, bson.D{{Key: "items", Value: bson.A{bson.D{{Key: "k", Value: nil}}}}}, false},
+			{"nested_obj_array_present_scalar_elem_nin_null", bson.D{{Key: "items.k", Value: bson.D{{Key: "$nin", Value: bson.A{nil}}}}}, bson.D{{Key: "items", Value: bson.A{bson.D{{Key: "k", Value: int32(1)}}}}}, true},
+			{"nested_obj_array_mixed_missing_elem_nin_null", bson.D{{Key: "items.k", Value: bson.D{{Key: "$nin", Value: bson.A{nil}}}}}, bson.D{{Key: "items", Value: bson.A{bson.D{{Key: "k", Value: int32(1)}}, bson.D{}}}}, false},
+			{"nested_obj_array_scalar_elems_nin_null", bson.D{{Key: "items.k", Value: bson.D{{Key: "$nin", Value: bson.A{nil}}}}}, bson.D{{Key: "items", Value: bson.A{int32(1), int32(2)}}}, true},
 			{"nested_obj_array_inner_array_hit", bson.D{{Key: "items.k", Value: bson.D{{Key: "$nin", Value: bson.A{"y"}}}}}, bson.D{{Key: "items", Value: bson.A{bson.D{{Key: "k", Value: bson.A{"x", "y"}}}}}}, false},
 			{"nested_obj_array_inner_array_miss", bson.D{{Key: "items.k", Value: bson.D{{Key: "$nin", Value: bson.A{"z"}}}}}, bson.D{{Key: "items", Value: bson.A{bson.D{{Key: "k", Value: bson.A{"x", "y"}}}}}}, true},
 
