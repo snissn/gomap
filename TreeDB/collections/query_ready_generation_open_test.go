@@ -1,10 +1,12 @@
 package collections
 
 import (
+	"encoding/binary"
 	"errors"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	backenddb "github.com/snissn/gomap/TreeDB/db"
@@ -395,4 +397,100 @@ func queryReadyCollectionValidFiles(t *testing.T, identity ColumnStoreCacheIdent
 		Base:               typedcolumn.QueryReadyGenerationFile{Path: path, Identity: key.Identity, Kind: typedcolumn.QueryReadyGenerationBase},
 		SnapshotGeneration: key.Identity.Generation,
 	}
+}
+
+func TestQueryReadyColumnPhysicalQueryReadIntegrityPropagation(t *testing.T) {
+	identity := queryReadyCollectionTestIdentity()
+	opened := queryReadyCollectionValidFiles(t, identity, 8451)
+	files := QueryReadyColumnGenerationFiles{Base: QueryReadyColumnGenerationFile{
+		Path: opened.Base.Path, Offset: opened.Base.Offset, Length: opened.Base.Length,
+		Generation: opened.Base.Identity.Generation, Kind: QueryReadyColumnGenerationBase,
+	}}
+
+	t.Run("valid image reports read integrity and skips payload validation when requested", func(t *testing.T) {
+		col := &Collection{}
+		t.Cleanup(func() { _ = col.closeCollectionQueryReadyGenerationCache() })
+		req := ColumnPhysicalQueryRequest{
+			Kind:                     ColumnPhysicalQuerySumSecondOfDaySquare,
+			ValueColumn:              "value",
+			ColumnAssetReadIntegrity: ColumnAssetReadIntegritySkipChecksums,
+		}
+		runner, err := col.prepareQueryReadyColumnPhysicalQueryForIdentity(identity, files, req)
+		if err != nil {
+			t.Fatalf("prepare skip_checksums: %v", err)
+		}
+		res, err := runner.Run()
+		if err != nil {
+			t.Fatalf("run skip_checksums: %v", err)
+		}
+		if err := runner.Close(); err != nil {
+			t.Fatalf("close runner: %v", err)
+		}
+		if res.Diagnostics.ColumnAssetReadIntegrity != string(ColumnAssetReadIntegritySkipChecksums) {
+			t.Fatalf("diag read integrity=%q want %q", res.Diagnostics.ColumnAssetReadIntegrity, ColumnAssetReadIntegritySkipChecksums)
+		}
+		snap := col.collectionQueryReadyGenerationCacheSnapshot()
+		if snap.Open.BytesValidated >= snap.Open.LogicalImageBytes {
+			t.Fatalf("skip_checksums validated full payload: BytesValidated=%d LogicalImageBytes=%d", snap.Open.BytesValidated, snap.Open.LogicalImageBytes)
+		}
+	})
+
+	t.Run("skip_checksums followed by verify rejects payload corruption", func(t *testing.T) {
+		corruptOpened := queryReadyCollectionValidFiles(t, identity, 8452)
+		raw, err := os.ReadFile(corruptOpened.Base.Path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// QRBG header is 128 bytes; part entry 0 execution offset/len are at [96:112].
+		entry := raw[128 : 128+144]
+		execOffset := int(binary.LittleEndian.Uint64(entry[96:104]))
+		execLength := int(binary.LittleEndian.Uint64(entry[104:112]))
+		raw[execOffset+execLength-1] ^= 0x01
+		if err := os.WriteFile(corruptOpened.Base.Path, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		corruptFiles := QueryReadyColumnGenerationFiles{Base: QueryReadyColumnGenerationFile{
+			Path: corruptOpened.Base.Path, Offset: corruptOpened.Base.Offset, Length: corruptOpened.Base.Length,
+			Generation: corruptOpened.Base.Identity.Generation, Kind: QueryReadyColumnGenerationBase,
+		}}
+
+		col := &Collection{}
+		t.Cleanup(func() { _ = col.closeCollectionQueryReadyGenerationCache() })
+
+		skipReq := ColumnPhysicalQueryRequest{
+			Kind:                     ColumnPhysicalQuerySumSecondOfDaySquare,
+			ValueColumn:              "value",
+			ColumnAssetReadIntegrity: ColumnAssetReadIntegritySkipChecksums,
+		}
+		runner, err := col.prepareQueryReadyColumnPhysicalQueryForIdentity(identity, corruptFiles, skipReq)
+		if err != nil {
+			t.Fatalf("prepare skip_checksums on payload-corrupt image: %v", err)
+		}
+		if err := runner.Close(); err != nil {
+			t.Fatalf("close skip runner: %v", err)
+		}
+
+		for _, integrity := range []ColumnAssetReadIntegrity{"", ColumnAssetReadIntegrityVerify, ColumnAssetReadIntegrityCachedVerify} {
+			verifyReq := ColumnPhysicalQueryRequest{
+				Kind:                     ColumnPhysicalQuerySumSecondOfDaySquare,
+				ValueColumn:              "value",
+				ColumnAssetReadIntegrity: integrity,
+			}
+			if _, err := col.prepareQueryReadyColumnPhysicalQueryForIdentity(identity, corruptFiles, verifyReq); err == nil || !strings.Contains(err.Error(), "execution checksum") {
+				t.Fatalf("integrity=%q err=%v want execution checksum rejection", integrity, err)
+			}
+		}
+	})
+
+	t.Run("unsupported read integrity rejected", func(t *testing.T) {
+		col := &Collection{}
+		req := ColumnPhysicalQueryRequest{
+			Kind:                     ColumnPhysicalQuerySumSecondOfDaySquare,
+			ValueColumn:              "value",
+			ColumnAssetReadIntegrity: ColumnAssetReadIntegrity("bogus"),
+		}
+		if _, err := col.prepareQueryReadyColumnPhysicalQueryForIdentity(identity, files, req); err == nil || !strings.Contains(err.Error(), "unsupported column asset read integrity") {
+			t.Fatalf("bogus integrity err=%v want unsupported error", err)
+		}
+	})
 }

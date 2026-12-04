@@ -81,6 +81,10 @@ func (c *Collection) prepareQueryReadyColumnPhysicalQueryForIdentity(identity Co
 	if err := validateColumnPhysicalQueryRequest(request); err != nil {
 		return nil, err
 	}
+	verifyChecksums, err := columnAssetReadIntegrityVerifyChecksum(request.ColumnAssetReadIntegrity)
+	if err != nil {
+		return nil, err
+	}
 	if request.AggregateMetadataName != "" {
 		return nil, fmt.Errorf("%w: query-ready execution does not use query-specific aggregate metadata", ErrColumnQueryPlanUnsupported)
 	}
@@ -88,6 +92,7 @@ func (c *Collection) prepareQueryReadyColumnPhysicalQueryForIdentity(identity Co
 	if err != nil {
 		return nil, err
 	}
+	opened.SkipPayloadChecksums = !verifyChecksums
 	lease, err := c.openCollectionQueryReadyGenerationForIdentity(identity, opened)
 	if err != nil {
 		return nil, err
@@ -247,6 +252,7 @@ func applyQueryReadyExecutionDiagnostics(diag *ColumnPhysicalQueryDiagnostics, r
 	}
 	diag.StorageSource = ColumnPhysicalQueryStorageSourceQueryReadyBaseDelta
 	diag.FallbackReason = ColumnPhysicalQueryFallbackNone
+	diag.ColumnAssetReadIntegrity = columnAssetReadIntegrityLabel(request.ColumnAssetReadIntegrity)
 	diag.RowsScanned, diag.RowsMatched, diag.DeletedRows = stats.RowsScanned, stats.RowsMatched, stats.RowsDeleted
 	diag.MutationParts = stats.DeltaParts
 	diag.DecodedBlocks, diag.DecodedPayloadBytes = stats.DecodedBlocks, uint64(stats.DecodedBytes)
