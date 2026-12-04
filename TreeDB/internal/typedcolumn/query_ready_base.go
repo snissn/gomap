@@ -1522,7 +1522,9 @@ func openQueryReadyBaseGeneration(data []byte, expected QueryReadyBaseIdentity, 
 		}
 		// Decode only bounded structural metadata. Encoded column payloads and
 		// dictionaries remain mmap-backed and are not decoded or copied.
-		if err := validateQueryReadyBasePartStructures(image); err != nil {
+		// spec.partBytes was already verified above by the 128-bit XXH3 part
+		// checksum, so skip redundant per-section CRC32 passes here.
+		if err := validateQueryReadyBasePartStructuresVerified(image); err != nil {
 			return fmt.Errorf("typedcolumn: query-ready base part[%d] validate structures: %w", i, err)
 		}
 		if got := queryReadyBasePartChecksum(spec.executionBytes); got != spec.wantExecutionChecksum {
@@ -1611,10 +1613,23 @@ func openQueryReadyBaseGeneration(data []byte, expected QueryReadyBaseIdentity, 
 }
 
 // validateQueryReadyBasePartStructures validates the metadata and physical
-// layout needed to publish a query-ready direct view. It deliberately does not
-// attach block payloads: variable-width attachment decodes global offsets and
-// re-encodes every block, turning open into an O(payload) allocation path.
+// layout needed to publish a query-ready direct view, including per-section
+// layout-contract CRC32 verification. It deliberately does not attach block
+// payloads: variable-width attachment decodes global offsets and re-encodes
+// every block, turning open into an O(payload) allocation path.
 func validateQueryReadyBasePartStructures(image ColumnPartImage) error {
+	return validateQueryReadyBasePartStructuresWithChecksum(image, true)
+}
+
+// validateQueryReadyBasePartStructuresVerified validates all structural,
+// bounds, offset, descriptor, dictionary, and block-boundary invariants for a
+// part image whose full byte payload has already been verified by the QRBG
+// 128-bit XXH3 part checksum, skipping redundant per-section CRC32 passes.
+func validateQueryReadyBasePartStructuresVerified(image ColumnPartImage) error {
+	return validateQueryReadyBasePartStructuresWithChecksum(image, false)
+}
+
+func validateQueryReadyBasePartStructuresWithChecksum(image ColumnPartImage, verifySectionChecksums bool) error {
 	if image.TotalBytes() == 0 {
 		return errors.New("typedcolumn: empty part image")
 	}
@@ -1658,7 +1673,7 @@ func validateQueryReadyBasePartStructures(image ColumnPartImage) error {
 	if err != nil {
 		return err
 	}
-	if _, err := CertifyColumnPartLayoutContract(image, desc, columns, descriptorRaw, image.sectionBytes(contractSection)); err != nil {
+	if _, err := certifyColumnPartLayoutContract(image, desc, columns, descriptorRaw, image.sectionBytes(contractSection), verifySectionChecksums); err != nil {
 		return fmt.Errorf("certify layout: %w", err)
 	}
 	for _, columnDesc := range desc.Columns {
