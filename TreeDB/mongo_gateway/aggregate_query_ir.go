@@ -1836,6 +1836,9 @@ func compileMongoFieldPredicateForExpr(field string, fieldExpr *query.Expr, val 
 						}
 					}
 				case "$elemMatch":
+					if isDottedRaw {
+						return nil, fmt.Errorf("Mongo gateway $match does not support dotted $elemMatch predicate on %q", field)
+					}
 					emExpr, err := compileMongoElemMatchPredicate(fieldExpr, ov, depth+1)
 					if err != nil {
 						return nil, err

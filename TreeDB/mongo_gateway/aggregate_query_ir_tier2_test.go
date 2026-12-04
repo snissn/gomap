@@ -395,3 +395,80 @@ func TestAggregateTier2CodexRegression_NestedTypeLong_WholeArrayAll(t *testing.T
 		t.Fatalf("whole-array $all got %v, want [sub32]", out)
 	}
 }
+
+func TestAggregateTier2CodexRound2_DottedArrayBoundaries_Decimal128Mod(t *testing.T) {
+	_, client, cleanup := startOfficialDriverServerWithOptions(t, collections.CollectionOptions{
+		DocumentFormat: collections.DocumentFormatBSON,
+	})
+	defer cleanup()
+
+	ctx := context.Background()
+	col := client.Database("qref_codex2").Collection("docs")
+	d10, err := bson.ParseDecimal128("10")
+	if err != nil {
+		t.Fatalf("ParseDecimal128: %v", err)
+	}
+	d11, err := bson.ParseDecimal128("11")
+	if err != nil {
+		t.Fatalf("ParseDecimal128: %v", err)
+	}
+	_, err = col.InsertMany(ctx, []any{
+		bson.D{{Key: "_id", Value: "obj_leaf"}, {Key: "a", Value: bson.A{bson.D{{Key: "b", Value: bson.D{{Key: "x", Value: int32(1)}}}}}}, {Key: "n", Value: d10}, {Key: "score", Value: int32(10)}},
+		bson.D{{Key: "_id", Value: "scalar_leaves"}, {Key: "a", Value: bson.A{bson.D{{Key: "b", Value: int32(1)}}, bson.D{{Key: "b", Value: int32(2)}}}}, {Key: "n", Value: d11}, {Key: "score", Value: int32(20)}},
+		bson.D{{Key: "_id", Value: "arr_leaf"}, {Key: "a", Value: bson.A{bson.D{{Key: "b", Value: bson.A{bson.D{{Key: "x", Value: int32(1)}}}}}}}, {Key: "score", Value: int32(30)}},
+	})
+	if err != nil {
+		t.Fatalf("InsertMany: %v", err)
+	}
+
+	// 1. Dotted $elemMatch must NOT treat synthesized array of {b: {x: 1}} as an array leaf.
+	cur, err := col.Aggregate(ctx, bson.A{
+		bson.D{{Key: "$match", Value: bson.D{{Key: "a.b", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "x", Value: int32(1)}}}}}}}},
+		bson.D{{Key: "$sort", Value: bson.D{{Key: "score", Value: -1}}}},
+		bson.D{{Key: "$limit", Value: 5}},
+	})
+	if err != nil {
+		t.Fatalf("Aggregate dotted $elemMatch: %v", err)
+	}
+	var out []bson.M
+	if err := cur.All(ctx, &out); err != nil {
+		t.Fatalf("cur.All: %v", err)
+	}
+	if len(out) != 1 || out[0]["_id"] != "arr_leaf" {
+		t.Fatalf("dotted $elemMatch got %v, want [arr_leaf]", out)
+	}
+
+	// 2. Dotted $type: "array" must NOT match scalar leaves {a: [{b: 1}, {b: 2}]}.
+	cur, err = col.Aggregate(ctx, bson.A{
+		bson.D{{Key: "$match", Value: bson.D{{Key: "a.b", Value: bson.D{{Key: "$type", Value: "array"}}}}}},
+		bson.D{{Key: "$sort", Value: bson.D{{Key: "score", Value: -1}}}},
+		bson.D{{Key: "$limit", Value: 5}},
+	})
+	if err != nil {
+		t.Fatalf("Aggregate dotted $type array: %v", err)
+	}
+	out = nil
+	if err := cur.All(ctx, &out); err != nil {
+		t.Fatalf("cur.All: %v", err)
+	}
+	if len(out) != 1 || out[0]["_id"] != "arr_leaf" {
+		t.Fatalf("dotted $type array got %v, want [arr_leaf]", out)
+	}
+
+	// 3. Decimal128 $mod with $sort+$limit must match d10 without error.
+	cur, err = col.Aggregate(ctx, bson.A{
+		bson.D{{Key: "$match", Value: bson.D{{Key: "n", Value: bson.D{{Key: "$mod", Value: bson.A{int32(5), int32(0)}}}}}}},
+		bson.D{{Key: "$sort", Value: bson.D{{Key: "score", Value: -1}}}},
+		bson.D{{Key: "$limit", Value: 5}},
+	})
+	if err != nil {
+		t.Fatalf("Aggregate Decimal128 $mod: %v", err)
+	}
+	out = nil
+	if err := cur.All(ctx, &out); err != nil {
+		t.Fatalf("cur.All: %v", err)
+	}
+	if len(out) != 1 || out[0]["_id"] != "obj_leaf" {
+		t.Fatalf("Decimal128 $mod got %v, want [obj_leaf]", out)
+	}
+}

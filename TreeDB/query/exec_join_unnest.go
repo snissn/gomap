@@ -5,10 +5,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/buger/jsonparser"
 	"github.com/snissn/gomap/TreeDB/collections"
+	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
 )
 
@@ -195,6 +197,16 @@ func bsonCoreValueToQueryValueOpts(rv bsoncore.Value, arena *ByteArena, mongoMod
 		return Int64Value(n), nil
 	case bsoncore.TypeDouble:
 		f, _ := rv.DoubleOK()
+		return Float64Value(f), nil
+	case bsoncore.TypeDecimal128:
+		h, l, ok := rv.Decimal128OK()
+		if !ok {
+			return NullValue(), nil
+		}
+		f, err := strconv.ParseFloat(bson.NewDecimal128(h, l).String(), 64)
+		if err != nil {
+			return NullValue(), nil
+		}
 		return Float64Value(f), nil
 	case bsoncore.TypeDateTime:
 		dt, _ := rv.DateTimeOK()

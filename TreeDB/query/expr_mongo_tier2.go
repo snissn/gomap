@@ -243,7 +243,7 @@ func (ce *CompiledExpr) evalMongoType(tuple []Value, meta RowMeta, arena *ByteAr
 	if ce.mongoFieldName != "" &&
 		meta.DocFormat == collections.DocumentFormatBSON &&
 		len(meta.Document) > 0 &&
-		(mask&mongoTypeMaskRawBSONExact) != 0 {
+		((mask&mongoTypeMaskRawBSONExact) != 0 || strings.Contains(ce.mongoFieldName, ".")) {
 		if matched, found := rawBSONPathMatchesTypeMask(bsoncore.Document(meta.Document), ce.mongoFieldName, mask); found {
 			return BoolValue(matched), nil
 		}
@@ -450,6 +450,9 @@ func mongoTypeNeedsFullDoc(e *Expr, params []Value) bool {
 	}
 	if fid, ok := lookupFuncID(e.FuncName); !ok || fid != fnMongoType {
 		return false
+	}
+	if e.Args[0] != nil && e.Args[0].Kind == ExprFunc && strings.EqualFold(strings.TrimSpace(e.Args[0].FuncName), "MONGO_PATH") {
+		return true
 	}
 	typeVal, ok := resolveLiteralOrParam(e.Args[1], params)
 	if !ok {
