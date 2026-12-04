@@ -2,6 +2,7 @@ package query
 
 import (
 	"context"
+	"errors"
 	"math"
 	"math/big"
 	"sync"
@@ -128,6 +129,10 @@ func (a *fastIntAggAccum) applyToArenaState(tbl *arenaGroupTable, st *aggState, 
 		}
 		delta := int128ToBigInt(a.sumLo, a.sumHi)
 		extra.sumBig.Add(extra.sumBig, delta)
+		if extra.sumBig.IsInt64() {
+			st.setSumInt(extra.sumBig.Int64())
+			extra.sumBig = nil
+		}
 		st.count += a.count
 	case AggMin:
 		extra, err := tbl.ensureAggExtra(st)
@@ -244,6 +249,11 @@ func accumulateDictKeyPart(
 		return true, nil
 	}
 	numAggs := len(aggs)
+	// Decline the part-local direct-indexed array if its workspace would
+	// exceed half the query memory budget so selective queries can still run.
+	if tbl.maxMemBytes > 0 && int64(dictLen)*(int64(numAggs)*32+1) > tbl.maxMemBytes/2 {
+		return false, nil
+	}
 	active := make([]uint8, dictLen)
 	partAggs := make([]fastIntAggAccum, dictLen*numAggs)
 	codes := keyCol.DictCodes
@@ -670,6 +680,23 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 			}
 		}
 
+		visCount := int64(batch.Rows)
+		if batch.Visible != nil {
+			visCount = 0
+			for _, v := range batch.Visible {
+				if v {
+					visCount++
+				}
+			}
+		}
+		scanMu.Lock()
+		scanCount += visCount
+		scanMu.Unlock()
+
+		if hasFastFilter && len(matched) == 0 {
+			return nil
+		}
+
 		ws := workerStates[workerID]
 		if ws == nil {
 			initBytes := int64(pairHashPartitions) * 64 * 5
@@ -685,19 +712,6 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 			}
 			workerStates[workerID] = ws
 		}
-
-		visCount := int64(batch.Rows)
-		if batch.Visible != nil {
-			visCount = 0
-			for _, v := range batch.Visible {
-				if v {
-					visCount++
-				}
-			}
-		}
-		scanMu.Lock()
-		scanCount += visCount
-		scanMu.Unlock()
 
 		ks := kCol.Int64s
 		vs := vCol.Int64s
@@ -748,11 +762,11 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 		}
 		return nil
 	})
+	if err != nil && !errors.Is(err, errUnnestEarlyStop) {
+		return nil, true, err
+	}
 	if fallbackHit {
 		return nil, false, nil
-	}
-	if err != nil {
-		return nil, false, err
 	}
 
 	// Parallel skew-proof partition merge: each of the P disjoint partitions is
@@ -790,6 +804,8 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 						h := pairHash(kv.k, kv.v)
 						mergedSet.insertWithHash(kv.k, kv.v, h)
 					}
+					// Release source partition immediately after merging into mergedSet.
+					ws.parts[pi] = nil
 				}
 				if mergedSet == nil || len(mergedSet.pairs) == 0 {
 					continue

@@ -1,5 +1,7 @@
 package query
 
+import "fmt"
+
 // rewriteQueryPlanForExecution applies semantics-preserving algebraic rewrites
 // to a shallow copy of plan before slot discovery and route selection:
 //  1. HAVING-on-key pushdown: top-level AND conjuncts in HAVING that reference
@@ -26,10 +28,12 @@ func rewriteQueryPlanForExecution(plan QueryPlan) QueryPlan {
 func pushdownHavingKeyPredicates(plan QueryPlan) QueryPlan {
 	gb := plan.GroupBy
 	aggNames := make(map[string]struct{}, len(gb.Aggs))
-	for _, a := range gb.Aggs {
-		if a.Name != "" {
-			aggNames[a.Name] = struct{}{}
+	for i, a := range gb.Aggs {
+		name := a.Name
+		if name == "" {
+			name = fmt.Sprintf("agg_%d", i)
 		}
+		aggNames[name] = struct{}{}
 	}
 	keyExprByName := make(map[string]*Expr, len(gb.Keys))
 	for _, k := range gb.Keys {
@@ -123,6 +127,11 @@ func substituteHavingKeyRefs(e *Expr, keyExprs map[string]*Expr, aggNames map[st
 			refsKey = true
 			return ke, true
 		case ExprBinary:
+			if n.BinOp == OpDiv || n.BinOp == OpMod {
+				// Keep potentially failing arithmetic (e.g. divide-by-zero) in HAVING
+				// so short-circuiting on aggregate conjuncts is preserved.
+				return nil, false
+			}
 			l, lok := walk(n.Left)
 			if !lok {
 				return nil, false
@@ -212,7 +221,7 @@ func tryFoldOrChainToIn(e *Expr) (*Expr, bool) {
 			if n.Left.Kind == ExprFieldRef && n.Right.Kind == ExprLiteral {
 				f = n.Left
 				lit = n.Right.Lit
-			} else if n.Right.Kind == ExprFieldRef && n.Left.Kind == ExprLiteral {
+			} else if n.Right.Kind == ExprFieldRef && n.Left.Kind == ExprLiteral && !n.MatchArrayElem {
 				f = n.Right
 				lit = n.Left.Lit
 			} else {
