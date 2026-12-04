@@ -1,0 +1,453 @@
+#!/usr/bin/env python3
+"""End-to-end PostgreSQL 17 verification across all 6 TreeDB FDW engines:
+   kv, row, document, column, hybrid, vector.
+"""
+
+import argparse
+import ctypes as C
+import os
+import secrets
+import shutil
+import sys
+import tempfile
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+HARNESS_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(HARNESS_DIR))
+
+from pg_support import Cluster, PGError
+from run import Owner, expecterr, explain_text
+
+
+def copy_text(conn, sql, payload_bytes):
+    """Stream COPY ... FROM STDIN using libpq PQputCopyData/PQputCopyEnd."""
+    pq = conn.pq
+    pq.PQputCopyData.restype = C.c_int
+    pq.PQputCopyData.argtypes = [C.c_void_p, C.c_char_p, C.c_int]
+    pq.PQputCopyEnd.restype = C.c_int
+    pq.PQputCopyEnd.argtypes = [C.c_void_p, C.c_char_p]
+
+    res = pq.PQexecParams(conn.raw, sql.encode(), 0, None, None, None, None, 0)
+    try:
+        st = pq.PQresultStatus(res)
+        if st != 4:  # PGRES_COPY_IN
+            msg = pq.PQresultErrorMessage(res).decode(errors="replace").strip()
+            raise PGError(f"COPY start failed (status={st}): {msg}")
+    finally:
+        pq.PQclear(res)
+
+    view = memoryview(payload_bytes)
+    chunk = 65536
+    for off in range(0, len(view), chunk):
+        part = bytes(view[off : off + chunk])
+        if pq.PQputCopyData(conn.raw, part, len(part)) != 1:
+            raise PGError(pq.PQerrorMessage(conn.raw).decode(errors="replace"))
+    if pq.PQputCopyEnd(conn.raw, None) != 1:
+        raise PGError(pq.PQerrorMessage(conn.raw).decode(errors="replace"))
+
+    while res := pq.PQgetResult(conn.raw):
+        try:
+            st = pq.PQresultStatus(res)
+            if st != 1:  # PGRES_COMMAND_OK
+                msg = pq.PQresultErrorMessage(res).decode(errors="replace").strip()
+                raise PGError(f"COPY end failed: {msg}")
+        finally:
+            pq.PQclear(res)
+
+
+def run_suite(args):
+    os.environ["FDWIPC_SECRET"] = secrets.token_hex(32)
+    area = Path(tempfile.mkdtemp(prefix="e4-e2e-", dir=args.work_dir))
+    out_dir = area / "out"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    owner = Owner(area, "unix", out_dir, args.owner_bin)
+    owner.start()
+    cluster_args = SimpleNamespace(
+        pg_bindir=str(Path(args.pg_prefix) / "usr/lib/postgresql/17/bin"),
+        pg_sharedir=str(Path(args.pg_prefix) / "usr/share/postgresql/17"),
+        pg_prefix=args.pg_prefix,
+        work_dir=str(area),
+        output=out_dir,
+    )
+
+    try:
+        with Cluster(cluster_args, "e4") as cluster:
+            with cluster.connection() as c, cluster.connection() as c2:
+                c.query("CREATE EXTENSION treedb_ipc")
+                c.query("CREATE SERVER tdb FOREIGN DATA WRAPPER treedb_ipc")
+
+                # --- 1. Options validation fail-closed ---
+                print("[1/8] Checking FDW options validation (fail-closed)...")
+                err = expecterr(lambda: c.query(
+                    "CREATE FOREIGN TABLE bad1 (id bigint) SERVER tdb OPTIONS (store 's1', engine 'bogus')"
+                ))
+                assert "invalid TreeDB engine" in err, err
+
+                err = expecterr(lambda: c.query(
+                    "CREATE FOREIGN TABLE bad2 (id bigint, bucket bigint, payload bytea) SERVER tdb OPTIONS (store 'bench', engine 'kv', pk 'id')"
+                ))
+                assert "not valid for engine 'kv'" in err, err
+
+                err = expecterr(lambda: c.query(
+                    "CREATE FOREIGN TABLE bad3 (id bigint) SERVER tdb OPTIONS (store 's3', engine 'column')"
+                ))
+                assert "requires OPTION columns" in err, err
+
+                err = expecterr(lambda: c.query(
+                    "CREATE FOREIGN TABLE bad4 (id bigint) SERVER tdb OPTIONS (store 's4', engine 'hybrid')"
+                ))
+                assert "requires OPTION columns" in err, err
+
+                err = expecterr(lambda: c.query(
+                    "CREATE FOREIGN TABLE bad5 (id bigint, emb float4[]) SERVER tdb OPTIONS (store 's5', engine 'vector')"
+                ))
+                assert "requires OPTION vector_col" in err, err
+
+                err = expecterr(lambda: c.query(
+                    "CREATE FOREIGN TABLE bad6 (id bigint, emb float4[]) SERVER tdb OPTIONS (store 's6', engine 'vector', vector_col 'emb', vector_dim '0')"
+                ))
+                assert "vector_dim" in err, err
+
+                err = expecterr(lambda: c.query(
+                    "CREATE FOREIGN TABLE bad7 (id bigint, emb float4[]) SERVER tdb OPTIONS (store 's7', engine 'vector', vector_col 'emb', vector_dim '4', metric 'manhattan')"
+                ))
+                assert "invalid vector metric" in err, err
+
+                c.query(
+                    "CREATE FOREIGN TABLE bad_coltype (id bigint NOT NULL, n numeric) SERVER tdb OPTIONS (store 'bad_ct', engine 'row')"
+                )
+                err = expecterr(lambda: c.query("SELECT * FROM bad_coltype"))
+                assert "unsupported PostgreSQL type" in err, err
+                print("  PASS: options & column-type fail-closed checks")
+
+                # --- 2. Legacy engine='kv' (omitted and explicit) ---
+                print("[2/8] Checking legacy engine='kv' (omitted & explicit)...")
+                c.query(
+                    "CREATE FOREIGN TABLE kv_default (id bigint NOT NULL, bucket bigint NOT NULL, payload bytea NOT NULL) SERVER tdb OPTIONS (store 'bench')"
+                )
+                c.query(
+                    "CREATE FOREIGN TABLE kv_explicit (id bigint NOT NULL, bucket bigint NOT NULL, payload bytea NOT NULL) SERVER tdb OPTIONS (store 'bench', engine 'kv')"
+                )
+                c.query("INSERT INTO kv_default VALUES (1, 10, E'\\\\x616263'), (2, 10, E'\\\\x646566')")
+                assert c.scalar("SELECT count(*) FROM kv_explicit") == b"2"
+                exp_kv_pt = explain_text(c, "SELECT * FROM kv_explicit WHERE id = 1")
+                assert "TreeDB engine: kv" in exp_kv_pt and "TreeDB route: kv_point" in exp_kv_pt, exp_kv_pt
+                exp_kv_agg = explain_text(c, "SELECT bucket, count(*) FROM kv_explicit GROUP BY bucket")
+                assert "TreeDB engine: kv" in exp_kv_agg and "TreeDB route: kv_agg" in exp_kv_agg, exp_kv_agg
+                print("  PASS: engine='kv' zero-regression + EXPLAIN")
+
+                # --- 3. EngineRow ---
+                print("[3/8] Checking engine='row' (8 types, COPY, CRUD, GROUP BY, txn contract)...")
+                c.query("""
+                    CREATE FOREIGN TABLE row_t (
+                        id bigint NOT NULL,
+                        i4 int,
+                        score double precision,
+                        active boolean,
+                        name text,
+                        payload bytea,
+                        meta jsonb,
+                        emb float4[]
+                    ) SERVER tdb OPTIONS (store 'e4_row', engine 'row', pk 'id', indexes 'i4')
+                """)
+                big_id = 9007199254740993
+                neg_big_id = -9007199254740993
+                c.query(
+                    f"INSERT INTO row_t VALUES ({big_id}, 42, 3.5, true, 'alpha', E'\\\\x0001fffe00', '{{\"tier\":\"gold\"}}'::jsonb, ARRAY[1.0,2.5,-0.5]::float4[])"
+                )
+                c.query(
+                    f"INSERT INTO row_t VALUES ({neg_big_id}, NULL, NULL, false, NULL, NULL, NULL, NULL)"
+                )
+
+                copy_lines = []
+                for i in range(1, 501):
+                    copy_lines.append(
+                        f"{i}\t{i % 5}\t{float(i) * 0.5}\t{'t' if i % 2 == 0 else 'f'}\trow_{i}\t\\\\xdeadbeef{i:04x}\t{{\"k\":{i}}}\t{{{i}.0,1.0,0.0}}\n"
+                    )
+                copy_text(c, "COPY row_t FROM STDIN", "".join(copy_lines).encode())
+                assert c.scalar("SELECT count(*) FROM row_t") == b"502"
+
+                r = c.query(f"SELECT id, i4, score, active, name, encode(payload, 'hex'), meta->>'tier', emb[2] FROM row_t WHERE id = {big_id}")[2]
+                assert len(r) == 1, r
+                assert r[0] == (str(big_id).encode(), b"42", b"3.5", b"t", b"alpha", b"0001fffe00", b"gold", b"2.5"), r
+
+                exp_pt = explain_text(c, f"SELECT * FROM row_t WHERE id = {big_id}")
+                assert "TreeDB engine: row" in exp_pt and "TreeDB route: collection_point" in exp_pt, exp_pt
+                exp_idx = explain_text(c, "SELECT id, name FROM row_t WHERE i4 = 42")
+                assert "TreeDB engine: row" in exp_idx and "collection_index_scan" in exp_idx, exp_idx
+
+                upd_ret = c.query(f"UPDATE row_t SET name = 'beta', payload = E'\\\\x00cafebabe' WHERE id = {big_id} RETURNING id, name, encode(payload, 'hex')")[2]
+                assert upd_ret == [(str(big_id).encode(), b"beta", b"00cafebabe")], upd_ret
+
+                del_ret = c.query(f"DELETE FROM row_t WHERE id = {neg_big_id} RETURNING id, active")[2]
+                assert del_ret == [(str(neg_big_id).encode(), b"f")], del_ret
+                assert c.scalar("SELECT count(*) FROM row_t") == b"501"
+
+                gb = c.query("SELECT i4, count(*), min(score), max(score) FROM row_t WHERE i4 < 5 GROUP BY i4 ORDER BY i4")[2]
+                assert len(gb) == 5 and all(row[1] == b"100" for row in gb), gb
+
+                # Explicit Txn: RYW fail-closed
+                c.query("BEGIN")
+                c.query("INSERT INTO row_t (id, i4, name) VALUES (10001, 7, 'tx1')")
+                c.query("INSERT INTO row_t (id, i4, name) VALUES (10002, 7, 'tx2')")
+                ryw_err = expecterr(lambda: c.query("SELECT * FROM row_t WHERE id = 10001"))
+                assert "ERR_RYW" in ryw_err or "read-your-writes" in ryw_err, ryw_err
+                c.query("ROLLBACK")
+                assert c.query("SELECT * FROM row_t WHERE id = 10001")[2] == []
+
+                # Explicit Txn: ROLLBACK discards cleanly
+                c.query("BEGIN")
+                c.query("INSERT INTO row_t (id, i4, name) VALUES (10003, 7, 'rb')")
+                c.query("ROLLBACK")
+                assert c.query("SELECT * FROM row_t WHERE id = 10003")[2] == []
+
+                # Explicit Txn: COMMIT applies atomically
+                c.query("BEGIN")
+                c.query("INSERT INTO row_t (id, i4, name) VALUES (10004, 7, 'c1')")
+                c.query("INSERT INTO row_t (id, i4, name) VALUES (10005, 7, 'c2')")
+                c.query("COMMIT")
+                assert c.scalar("SELECT name FROM row_t WHERE id = 10004") == b"c1"
+                assert c.scalar("SELECT name FROM row_t WHERE id = 10005") == b"c2"
+
+                # Explicit BEGIN read-only: pinned snapshot isolation
+                c.query("BEGIN")
+                assert c.scalar("SELECT name FROM row_t WHERE id = 10004") == b"c1"
+                c2.query("UPDATE row_t SET name = 'c1_updated' WHERE id = 10004")
+                assert c2.scalar("SELECT name FROM row_t WHERE id = 10004") == b"c1_updated"
+                assert c.scalar("SELECT name FROM row_t WHERE id = 10004") == b"c1"
+                c.query("COMMIT")
+                assert c.scalar("SELECT name FROM row_t WHERE id = 10004") == b"c1_updated"
+                print("  PASS: engine='row' full CRUD + COPY + GROUP BY + txn contract")
+
+                # --- 4. EngineDocument ---
+                print("[4/8] Checking engine='document' (jsonb + secondary index)...")
+                c.query("""
+                    CREATE FOREIGN TABLE doc_t (
+                        id bigint NOT NULL,
+                        doc jsonb NOT NULL
+                    ) SERVER tdb OPTIONS (store 'e4_doc', engine 'document', indexes 'doc.cat')
+                """)
+                c.query("""
+                    INSERT INTO doc_t VALUES
+                      (1, '{"cat":"books","title":"A","price":10}'::jsonb),
+                      (2, '{"cat":"toys","title":"B","price":20}'::jsonb),
+                      (3, '{"cat":"books","title":"C","price":30}'::jsonb)
+                """)
+                books = c.query("SELECT id, doc->>'title' FROM doc_t WHERE doc->>'cat' = 'books' ORDER BY id")[2]
+                assert books == [(b"1", b"A"), (b"3", b"C")], books
+                exp_doc = explain_text(c, "SELECT id, doc FROM doc_t WHERE doc->>'cat' = 'books'")
+                assert "TreeDB engine: document" in exp_doc and "collection_index_scan" in exp_doc, exp_doc
+                print("  PASS: engine='document' JSONB + secondary index + EXPLAIN")
+
+                # --- 5. EngineColumn ---
+                print("[5/8] Checking engine='column' (typed columns + sort_key + GROUP BY)...")
+                c.query("""
+                    CREATE FOREIGN TABLE col_t (
+                        id bigint NOT NULL,
+                        region text NOT NULL,
+                        amount bigint NOT NULL,
+                        note text
+                    ) SERVER tdb OPTIONS (store 'e4_col', engine 'column', columns 'region,amount', sort_key 'region:asc')
+                """)
+                c.query("""
+                    INSERT INTO col_t VALUES
+                      (1, 'us', 10, 'n1'),
+                      (2, 'us', 30, 'n2'),
+                      (3, 'eu', 50, 'n3'),
+                      (4, 'eu', 70, 'n4'),
+                      (5, 'apac', 100, NULL)
+                """)
+                exp_col_agg = explain_text(c, "SELECT region, count(*) FROM col_t GROUP BY region")
+                assert "TreeDB engine: column" in exp_col_agg and "TreeDB route: collection_column_agg" in exp_col_agg, exp_col_agg
+                col_cnt = c.query("SELECT region, count(*) FROM col_t GROUP BY region ORDER BY region")[2]
+                assert col_cnt == [(b"apac", b"1"), (b"eu", b"2"), (b"us", b"2")], col_cnt
+                col_all = c.query("SELECT region, count(*), sum(amount), min(amount), max(amount), avg(amount)::float8 FROM col_t GROUP BY region ORDER BY region")[2]
+                assert col_all == [
+                    (b"apac", b"1", b"100", b"100", b"100", b"100"),
+                    (b"eu", b"2", b"120", b"50", b"70", b"60"),
+                    (b"us", b"2", b"40", b"10", b"30", b"20"),
+                ], col_all
+
+                c.query("""
+                    CREATE FOREIGN TABLE col_empty (
+                        id bigint NOT NULL,
+                        region text NOT NULL,
+                        amount bigint NOT NULL
+                    ) SERVER tdb OPTIONS (store 'e4_col_empty', engine 'column', columns 'region,amount')
+                """)
+                empty_agg = c.query("SELECT count(*), sum(amount) FROM col_empty")[2]
+                assert empty_agg == [(b"0", None)], empty_agg
+                print("  PASS: engine='column' RouteColumnSidecar + GROUP BY + EXPLAIN")
+
+                # --- 6. EngineHybrid ---
+                print("[6/8] Checking engine='hybrid' (jsonb + sidecars + point get + GROUP BY)...")
+                c.query("""
+                    CREATE FOREIGN TABLE hyb_t (
+                        id bigint NOT NULL,
+                        doc jsonb NOT NULL
+                    ) SERVER tdb OPTIONS (store 'e4_hyb', engine 'hybrid', columns 'doc.region:string,doc.amount:int64')
+                """)
+                c.query("""
+                    INSERT INTO hyb_t VALUES
+                      (1, '{"region":"us","amount":15,"extra":"hello"}'::jsonb),
+                      (2, '{"region":"us","amount":25,"extra":"world"}'::jsonb),
+                      (3, '{"region":"eu","amount":90,"extra":"bonjour"}'::jsonb)
+                """)
+                exp_hyb_pt = explain_text(c, "SELECT id, doc FROM hyb_t WHERE id = 3")
+                assert "TreeDB engine: hybrid" in exp_hyb_pt and "TreeDB route: collection_point" in exp_hyb_pt, exp_hyb_pt
+                assert c.scalar("SELECT doc->>'extra' FROM hyb_t WHERE id = 3") == b"bonjour"
+                exp_hyb_agg = explain_text(c, "SELECT doc->>'region', count(*) FROM hyb_t GROUP BY doc->>'region'")
+                assert "TreeDB engine: hybrid" in exp_hyb_agg and "TreeDB route: collection_column_agg" in exp_hyb_agg, exp_hyb_agg
+                hyb_cnt = c.query("SELECT doc->>'region', count(*) FROM hyb_t GROUP BY doc->>'region' ORDER BY 1")[2]
+                assert hyb_cnt == [(b"eu", b"1"), (b"us", b"2")], hyb_cnt
+                print("  PASS: engine='hybrid' point get + JSONB column sidecar agg + EXPLAIN")
+
+                # --- 7. EngineVector ---
+                print("[7/8] Checking engine='vector' (cosine/l2/ip, pushdown, exact fallback parity, filtered ANN)...")
+                c.query("""
+                    CREATE FOREIGN TABLE vec_cos (
+                        id bigint NOT NULL,
+                        cat text NOT NULL,
+                        tag text NOT NULL,
+                        emb float4[] NOT NULL
+                    ) SERVER tdb OPTIONS (store 'e4_vec_cos', engine 'vector', indexes 'cat', vector_col 'emb', vector_dim '4', metric 'cosine')
+                """)
+                c.query("""
+                    INSERT INTO vec_cos VALUES
+                      (1, 'books', 'common', ARRAY[1.0, 0.0, 0.0, 0.0]::float4[]),
+                      (2, 'toys',  'common', ARRAY[0.99, 0.05, 0.0, 0.0]::float4[]),
+                      (3, 'books', 'rare',   ARRAY[0.7, 0.7, 0.0, 0.0]::float4[]),
+                      (4, 'books', 'common', ARRAY[0.0, 0.0, 1.0, 0.0]::float4[]),
+                      (5, 'books', 'rare',   ARRAY[0.1, 0.9, 0.0, 0.0]::float4[])
+                """)
+                q_ann = "SELECT id, treedb_vector_distance(emb, ARRAY[1,0,0,0]::float4[], 'cosine') AS d FROM vec_cos ORDER BY d LIMIT 3"
+                exp_ann = explain_text(c, q_ann)
+                assert "TreeDB engine: vector" in exp_ann and "TreeDB route: collection_vector_ann" in exp_ann, exp_ann
+                assert "Sort" not in exp_ann, f"Expected Sort eliminated by vector pushdown:\n{exp_ann}"
+                ann_rows = c.query(q_ann)[2]
+                exact_rows = c.query(
+                    "SELECT id, treedb_vector_distance(emb, ARRAY[1,0,0,0]::float4[], 'cosine') AS d FROM vec_cos ORDER BY d"
+                )[2][:3]
+                assert [r[0] for r in ann_rows] == [r[0] for r in exact_rows], (ann_rows, exact_rows)
+                for a, b in zip(ann_rows, exact_rows):
+                    assert abs(float(a[1]) - float(b[1])) < 1e-5, (a, b)
+
+                q_fann = "SELECT id, cat, treedb_vector_distance(emb, ARRAY[1,0,0,0]::float4[], 'cosine') AS d FROM vec_cos WHERE cat = 'books' ORDER BY d LIMIT 2"
+                exp_fann = explain_text(c, q_fann)
+                assert "TreeDB engine: vector" in exp_fann and "collection_vector_filtered_ann" in exp_fann, exp_fann
+                fann_rows = c.query(q_fann)[2]
+                assert [r[0] for r in fann_rows] == [b"1", b"3"], fann_rows
+
+                q_uann = "SELECT id, tag, treedb_vector_distance(emb, ARRAY[1,0,0,0]::float4[], 'cosine') AS d FROM vec_cos WHERE tag = 'rare' ORDER BY d LIMIT 2"
+                uann_rows = c.query(q_uann)[2]
+                assert [r[0] for r in uann_rows] == [b"3", b"5"], uann_rows
+
+                c.query("""
+                    CREATE FOREIGN TABLE vec_l2 (
+                        id bigint NOT NULL,
+                        emb float4[] NOT NULL
+                    ) SERVER tdb OPTIONS (store 'e4_vec_l2', engine 'vector', vector_col 'emb', vector_dim '3', metric 'l2')
+                """)
+                c.query("INSERT INTO vec_l2 VALUES (1, ARRAY[0,0,0]::float4[]), (2, ARRAY[1,2,2]::float4[]), (3, ARRAY[3,0,0]::float4[])")
+                l2_ann = c.query("SELECT id, treedb_vector_distance(emb, ARRAY[1,0,0]::float4[], 'l2') AS d FROM vec_l2 ORDER BY d LIMIT 2")[2]
+                l2_exact = c.query("SELECT id, treedb_vector_distance(emb, ARRAY[1,0,0]::float4[], 'l2') AS d FROM vec_l2 ORDER BY d")[2][:2]
+                assert [r[0] for r in l2_ann] == [r[0] for r in l2_exact] == [b"1", b"3"], (l2_ann, l2_exact)
+                for a, b in zip(l2_ann, l2_exact):
+                    assert abs(float(a[1]) - float(b[1])) < 1e-5, (a, b)
+
+                c.query("""
+                    CREATE FOREIGN TABLE vec_ip (
+                        id bigint NOT NULL,
+                        emb float4[] NOT NULL
+                    ) SERVER tdb OPTIONS (store 'e4_vec_ip', engine 'vector', vector_col 'emb', vector_dim '3', metric 'ip')
+                """)
+                c.query("INSERT INTO vec_ip VALUES (1, ARRAY[1,0,0]::float4[]), (2, ARRAY[5,0,0]::float4[]), (3, ARRAY[-2,0,0]::float4[])")
+                ip_ann = c.query("SELECT id, treedb_vector_distance(emb, ARRAY[2,0,0]::float4[], 'ip') AS d FROM vec_ip ORDER BY d LIMIT 2")[2]
+                ip_exact = c.query("SELECT id, treedb_vector_distance(emb, ARRAY[2,0,0]::float4[], 'ip') AS d FROM vec_ip ORDER BY d")[2][:2]
+                assert [r[0] for r in ip_ann] == [r[0] for r in ip_exact] == [b"2", b"1"], (ip_ann, ip_exact)
+                for a, b in zip(ip_ann, ip_exact):
+                    assert abs(float(a[1]) - float(b[1])) < 1e-5, (a, b)
+                print("  PASS: engine='vector' cosine/l2/ip + filtered ANN + C fallback parity")
+
+                # --- 8. Owner restart durability + schema drift + sanity timing ---
+                print("[8/8] Checking restart durability, schema drift fail-closed, and EngineRow vs KV timing...")
+
+            owner.stop(kill=False)
+            owner.start()
+
+            with cluster.connection() as c:
+                assert c.scalar("SELECT count(*) FROM kv_explicit") == b"2"
+                assert c.scalar("SELECT count(*) FROM row_t") == b"503"
+                assert c.scalar("SELECT name FROM row_t WHERE id = 9007199254740993") == b"beta"
+                assert c.scalar("SELECT count(*) FROM doc_t") == b"3"
+                assert c.scalar("SELECT count(*) FROM col_t") == b"5"
+                assert c.scalar("SELECT count(*) FROM hyb_t") == b"3"
+                assert c.scalar("SELECT count(*) FROM vec_cos") == b"5"
+
+                c.query("""
+                    CREATE FOREIGN TABLE drift_eng (
+                        id bigint NOT NULL, i4 int, score double precision, active boolean,
+                        name text, payload bytea, meta jsonb, emb float4[]
+                    ) SERVER tdb OPTIONS (store 'e4_row', engine 'document')
+                """)
+                d_err1 = expecterr(lambda: c.query("SELECT * FROM drift_eng"))
+                assert "ERR_SCHEMA_DRIFT" in d_err1, d_err1
+
+                c.query("""
+                    CREATE FOREIGN TABLE drift_col (
+                        id bigint NOT NULL, i4 int, score double precision, active boolean,
+                        name bigint, payload bytea, meta jsonb, emb float4[]
+                    ) SERVER tdb OPTIONS (store 'e4_row', engine 'row', pk 'id', indexes 'i4')
+                """)
+                d_err2 = expecterr(lambda: c.query("SELECT * FROM drift_col"))
+                assert "ERR_SCHEMA_DRIFT" in d_err2, d_err2
+
+                c.query("""
+                    CREATE FOREIGN TABLE bench_row (
+                        id bigint NOT NULL,
+                        bucket bigint NOT NULL,
+                        payload bytea NOT NULL
+                    ) SERVER tdb OPTIONS (store 'bench_row', engine 'row', pk 'id', indexes 'bucket')
+                """)
+                hex4k = "ab" * 4096
+                rows_kv = "".join(f"{100000 + i}\t{i % 64}\t\\\\x{hex4k}\n" for i in range(4000)).encode()
+                rows_row = "".join(f"{i}\t{i % 64}\t\\\\x{hex4k}\n" for i in range(4000)).encode()
+
+                t0 = time.perf_counter()
+                copy_text(c, "COPY kv_default FROM STDIN", rows_kv)
+                t_kv_copy = time.perf_counter() - t0
+
+                t0 = time.perf_counter()
+                copy_text(c, "COPY bench_row FROM STDIN", rows_row)
+                t_row_copy = time.perf_counter() - t0
+
+                t0 = time.perf_counter()
+                for i in range(200):
+                    r = c.query("SELECT id, bucket, octet_length(payload) FROM kv_default WHERE id = $1", 100000 + i)[2]
+                    assert r == [(str(100000 + i).encode(), str(i % 64).encode(), b"4096")], r
+                t_kv_pt = (time.perf_counter() - t0) * 1000 / 200
+
+                t0 = time.perf_counter()
+                for i in range(200):
+                    r = c.query("SELECT id, bucket, octet_length(payload) FROM bench_row WHERE id = $1", i)[2]
+                    assert r == [(str(i).encode(), str(i % 64).encode(), b"4096")], r
+                t_row_pt = (time.perf_counter() - t0) * 1000 / 200
+
+                print("  PASS: restart durability + schema drift fail-closed")
+                print(f"  TIMING (4000 x 4 KiB): KV COPY={t_kv_copy:.3f}s ({4000/t_kv_copy:.0f} rows/s), Row COPY={t_row_copy:.3f}s ({4000/t_row_copy:.0f} rows/s)")
+                print(f"  TIMING (200 point reads): KV={t_kv_pt:.3f} ms/op, Row={t_row_pt:.3f} ms/op")
+
+        print("ALL 8 E4 POSTGRES 17 MULTI-ENGINE E2E SUITES PASSED!")
+    finally:
+        owner.stop(kill=False)
+        shutil.rmtree(area, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--pg-prefix", required=True)
+    ap.add_argument("--owner-bin", required=True)
+    ap.add_argument("--work-dir", default="/tmp")
+    run_suite(ap.parse_args())

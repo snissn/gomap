@@ -7,6 +7,7 @@
 #include "miscadmin.h"
 #include "nodes/makefuncs.h"
 #include "optimizer/appendinfo.h"
+#include "parser/parsetree.h"
 #include "utils/memutils.h"
 #include "utils/rel.h"
 #include "pgfdw.h"
@@ -49,11 +50,21 @@ static void enter_writer(EState *state) {
 
 static void targets(PlannerInfo *root, Index rt, RangeTblEntry *rte,
                     Relation rel) {
+  if (t_rel_engine_oid(RelationGetRelid(rel)) != TREE_ENGINE_KV) {
+    col_add_update_targets(root, rt, rte, rel);
+    return;
+  }
   Var *id = makeVar(rt, 1, INT8OID, -1, InvalidOid, 0);
+  (void)rte;
   add_row_identity_var(root, id, rt, "treedb_row_id");
 }
 
 static List *plan(PlannerInfo *root, ModifyTable *p, Index result, int i) {
+  RangeTblEntry *rte = planner_rt_fetch(result, root);
+  if (rte->rtekind == RTE_RELATION &&
+      t_rel_engine_oid(rte->relid) != TREE_ENGINE_KV)
+    return col_plan_modify(root, p, result, i);
+  (void)i;
   if ((p->operation == CMD_UPDATE || p->operation == CMD_DELETE) &&
       list_length(root->parse->jointree->fromlist) > 1)
     ereport(ERROR,
@@ -68,8 +79,14 @@ static List *plan(PlannerInfo *root, ModifyTable *p, Index result, int i) {
 
 static void begin(ModifyTableState *mt, ResultRelInfo *r, List *priv, int i,
                   int flags) {
+  if (t_rel_engine_oid(RelationGetRelid(r->ri_RelationDesc)) != TREE_ENGINE_KV) {
+    col_begin_modify(mt, r, priv, i, flags);
+    return;
+  }
   ListCell *lc;
   int foreign_refs = 0;
+  (void)priv;
+  (void)i;
 
   foreach (lc, mt->ps.state->es_plannedstmt->rtable) {
     RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
@@ -139,6 +156,10 @@ static TupleTableSlot *write_row(int op, ResultRelInfo *r, TupleTableSlot *s,
 }
 
 static void begin_insert(ModifyTableState *mt, ResultRelInfo *r) {
+  if (t_rel_engine_oid(RelationGetRelid(r->ri_RelationDesc)) != TREE_ENGINE_KV) {
+    col_begin_direct_insert(mt, r);
+    return;
+  }
   if (r->ri_RootResultRelInfo)
     ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
                     errmsg("TreeDB foreign partition routing is unsupported")));
@@ -149,16 +170,24 @@ static void begin_insert(ModifyTableState *mt, ResultRelInfo *r) {
 
 static TupleTableSlot *ins(EState *e, ResultRelInfo *r, TupleTableSlot *s,
                            TupleTableSlot *p) {
+  if (t_rel_engine_oid(RelationGetRelid(r->ri_RelationDesc)) != TREE_ENGINE_KV)
+    return col_exec_insert(e, r, s, p);
+  (void)e;
   return write_row(1, r, s, p);
 }
 
 static TupleTableSlot *upd(EState *e, ResultRelInfo *r, TupleTableSlot *s,
                            TupleTableSlot *p) {
+  if (t_rel_engine_oid(RelationGetRelid(r->ri_RelationDesc)) != TREE_ENGINE_KV)
+    return col_exec_update(e, r, s, p);
+  (void)e;
   return write_row(2, r, s, p);
 }
 
 static TupleTableSlot *del(EState *e, ResultRelInfo *r, TupleTableSlot *s,
                            TupleTableSlot *p) {
+  if (t_rel_engine_oid(RelationGetRelid(r->ri_RelationDesc)) != TREE_ENGINE_KV)
+    return col_exec_delete(e, r, s, p);
   int64_t id = oldid(r, p);
   if (r->ri_projectReturning) {
     MemoryContext old = MemoryContextSwitchTo(GetPerTupleMemoryContext(e));
@@ -172,6 +201,10 @@ static TupleTableSlot *del(EState *e, ResultRelInfo *r, TupleTableSlot *s,
 }
 
 static void end(EState *e, ResultRelInfo *r) {
+  if (t_rel_engine_oid(RelationGetRelid(r->ri_RelationDesc)) != TREE_ENGINE_KV) {
+    col_end_modify(e, r);
+    return;
+  }
   TreeModifyState *ms = (TreeModifyState *)r->ri_FdwState;
   if (ms && ms->batch_writes) {
     ms->batch_writes = false;
@@ -180,17 +213,41 @@ static void end(EState *e, ResultRelInfo *r) {
   leave_writer(e);
 }
 
-static int batch_size(ResultRelInfo *r) { return 128; }
+static void end_insert(EState *e, ResultRelInfo *r) {
+  if (t_rel_engine_oid(RelationGetRelid(r->ri_RelationDesc)) != TREE_ENGINE_KV) {
+    col_end_direct_insert(e, r);
+    return;
+  }
+  end(e, r);
+}
+
+static int batch_size(ResultRelInfo *r) {
+  if (t_rel_engine_oid(RelationGetRelid(r->ri_RelationDesc)) != TREE_ENGINE_KV)
+    return col_batch_size(r);
+  return 128;
+}
 
 static TupleTableSlot **batch_insert(EState *e, ResultRelInfo *r,
                                      TupleTableSlot **s, TupleTableSlot **p,
                                      int *n) {
+  if (t_rel_engine_oid(RelationGetRelid(r->ri_RelationDesc)) != TREE_ENGINE_KV)
+    return col_exec_batch_insert(e, r, s, p, n);
+  (void)e;
+  (void)r;
+  (void)p;
   ipc_batch_insert(s, *n);
   return s;
 }
 
 static void explain_modify(ModifyTableState *mt, ResultRelInfo *r, List *priv,
                            int subplan_index, ExplainState *es) {
+  if (t_rel_engine_oid(RelationGetRelid(r->ri_RelationDesc)) != TREE_ENGINE_KV) {
+    col_explain_modify(mt, r, priv, subplan_index, es);
+    return;
+  }
+  (void)priv;
+  (void)subplan_index;
+  ExplainPropertyText("TreeDB engine", "kv", es);
   if (mt->operation == CMD_UPDATE || mt->operation == CMD_DELETE) {
     bool batched =
         (((ModifyTable *)mt->ps.plan)->returningLists == NIL) &&
@@ -214,5 +271,5 @@ void t_register_writes(FdwRoutine *r) {
   r->ExecForeignUpdate = upd;
   r->ExecForeignDelete = del;
   r->EndForeignModify = end;
-  r->EndForeignInsert = end;
+  r->EndForeignInsert = end_insert;
 }

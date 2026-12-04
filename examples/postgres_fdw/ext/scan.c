@@ -68,7 +68,7 @@ int t_key_qual(RestrictInfo *ri, Index rel, int *strat, Expr **rhs) {
   if (!IsA(l, Var) || !(IsA(r, Const) || IsA(r, Param)))
     return 0;
   v = (Var *)l;
-  if (v->varno != rel || v->varlevelsup != 0 ||
+  if ((Index)v->varno != rel || v->varlevelsup != 0 ||
       (v->varattno != 1 && v->varattno != 2) || v->vartype != INT8OID)
     return 0;
   if (exprType(r) != INT2OID && exprType(r) != INT4OID &&
@@ -110,6 +110,11 @@ static int choose(RelOptInfo *r, List *clauses, List **rules, List **values,
 }
 
 static void size_rel(PlannerInfo *root, RelOptInfo *r, Oid id) {
+  if (t_rel_engine_oid(id) != TREE_ENGINE_KV) {
+    col_get_rel_size(root, r, id);
+    return;
+  }
+  (void)root;
   List *s = NIL, *v = NIL;
   int a = choose(r, r->baserestrictinfo, &s, &v, 0);
   r->rows = a == 1 && list_member_int(s, BTEqualStrategyNumber)   ? 1
@@ -131,7 +136,7 @@ static bool matches_key(PathKey *key, RelOptInfo *r, int attr) {
     if (!IsA(m->em_expr, Var) || !bms_equal(m->em_relids, r->relids))
       continue;
     v = (Var *)m->em_expr;
-    if (v->varno == r->relid && v->varlevelsup == 0 && v->varattno == attr &&
+    if ((Index)v->varno == r->relid && v->varlevelsup == 0 && v->varattno == attr &&
         v->vartype == INT8OID && bms_is_empty(v->varnullingrels))
       return true;
   }
@@ -165,6 +170,10 @@ static List *native_pathkeys(PlannerInfo *root, RelOptInfo *r, int attr,
 }
 
 static void paths(PlannerInfo *root, RelOptInfo *r, Oid id) {
+  if (t_rel_engine_oid(id) != TREE_ENGINE_KV) {
+    col_get_paths(root, r, id);
+    return;
+  }
   List *s = NIL, *v = NIL;
   int chosen = choose(r, r->baserestrictinfo, &s, &v, 0);
   int attr = chosen == 2 ? 2 : 1;
@@ -205,7 +214,7 @@ static bool is_physical_tlist(List *tlist, Index relid) {
     if (!IsA(tle->expr, Var))
       return false;
     Var *v = (Var *)tle->expr;
-    if (v->varno != relid || v->varattno != expected)
+    if ((Index)v->varno != relid || v->varattno != expected)
       return false;
     expected++;
   }
@@ -215,8 +224,13 @@ static bool is_physical_tlist(List *tlist, Index relid) {
 static ForeignScan *plan(PlannerInfo *root, RelOptInfo *r, Oid id,
                          ForeignPath *p, List *tlist, List *clauses,
                          Plan *outer) {
-  if (p->path.parent->reloptkind == RELOPT_UPPER_REL)
+  if (p->path.parent->reloptkind == RELOPT_UPPER_REL) {
+    if (col_is_upper_plan(p->fdw_private))
+      return col_get_upper_plan(root, r, p, tlist, outer);
     return t_agg_plan(root, r, p, tlist, outer);
+  }
+  if (t_rel_engine_oid(id) != TREE_ENGINE_KV)
+    return col_get_plan(root, r, id, p, tlist, clauses, outer);
   List *s = NIL, *v = NIL;
   /* Plan-time clauses can differ; an advertised order irrevocably fixes the
    * scan's index and direction. */
@@ -447,7 +461,15 @@ bool t_plan_oneshot_eligible(const PlannedStmt *ps,
 static void begin(ForeignScanState *node, int flags) {
   ForeignScan *p = (ForeignScan *)node->ss.ps.plan;
   if (p->scan.scanrelid == 0) {
+    if (col_is_upper_plan(p->fdw_private)) {
+      col_begin_scan(node, flags);
+      return;
+    }
     t_agg_begin(node, flags);
+    return;
+  }
+  if (col_is_base_plan(p->fdw_private)) {
+    col_begin_scan(node, flags);
     return;
   }
   TreeScan *s;
@@ -579,8 +601,14 @@ static void start(ForeignScanState *node, TreeScan *s) {
 }
 
 static TupleTableSlot *next(ForeignScanState *node) {
-  if (((ForeignScan *)node->ss.ps.plan)->scan.scanrelid == 0)
+  ForeignScan *p = (ForeignScan *)node->ss.ps.plan;
+  if (p->scan.scanrelid == 0) {
+    if (col_is_upper_plan(p->fdw_private))
+      return col_iterate_scan(node);
     return t_agg_next(node);
+  }
+  if (col_is_base_plan(p->fdw_private))
+    return col_iterate_scan(node);
   TreeScan *s = node->fdw_state;
   TupleTableSlot *out = node->ss.ss_ScanTupleSlot;
   t_check_estate(node->ss.ps.state);
@@ -603,8 +631,17 @@ static TupleTableSlot *next(ForeignScanState *node) {
 }
 
 static void reset_scan(ForeignScanState *node) {
-  if (((ForeignScan *)node->ss.ps.plan)->scan.scanrelid == 0) {
+  ForeignScan *p = (ForeignScan *)node->ss.ps.plan;
+  if (p->scan.scanrelid == 0) {
+    if (col_is_upper_plan(p->fdw_private)) {
+      col_rescan(node);
+      return;
+    }
     t_agg_rescan(node);
+    return;
+  }
+  if (col_is_base_plan(p->fdw_private)) {
+    col_rescan(node);
     return;
   }
   TreeScan *s = node->fdw_state;
@@ -620,8 +657,17 @@ static void reset_scan(ForeignScanState *node) {
 }
 
 static void end_scan(ForeignScanState *node) {
-  if (((ForeignScan *)node->ss.ps.plan)->scan.scanrelid == 0) {
+  ForeignScan *p = (ForeignScan *)node->ss.ps.plan;
+  if (p->scan.scanrelid == 0) {
+    if (col_is_upper_plan(p->fdw_private)) {
+      col_end_scan(node);
+      return;
+    }
     t_agg_end(node);
+    return;
+  }
+  if (col_is_base_plan(p->fdw_private)) {
+    col_end_scan(node);
     return;
   }
   TreeScan *s = node->fdw_state;
@@ -633,7 +679,15 @@ static void end_scan(ForeignScanState *node) {
 static void explain(ForeignScanState *node, ExplainState *es) {
   ForeignScan *p = (ForeignScan *)node->ss.ps.plan;
   if (p->scan.scanrelid == 0) {
+    if (col_is_upper_plan(p->fdw_private)) {
+      col_explain_scan(node, es);
+      return;
+    }
     t_agg_explain(node, es);
+    return;
+  }
+  if (col_is_base_plan(p->fdw_private)) {
+    col_explain_scan(node, es);
     return;
   }
   int a = intVal(linitial(p->fdw_private));
@@ -643,6 +697,12 @@ static void explain(ForeignScanState *node, ExplainState *es) {
   if (es->analyze && node->fdw_state)
     ExplainPropertyUInteger("TreeDB rows fetched", NULL,
                             ((TreeScan *)node->fdw_state)->visited, es);
+  ExplainPropertyText("TreeDB engine", "kv", es);
+  ExplainPropertyText(
+      "TreeDB route",
+      (a == 1 && list_member_int(rules, BTEqualStrategyNumber)) ? "kv_point"
+                                                                : "kv_scan",
+      es);
   ExplainPropertyText(
       "TreeDB access",
       a == 2 ? (omit_payload ? "secondary (bucket,id) B+tree covering scan"

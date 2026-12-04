@@ -1,0 +1,2736 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+
+	td "github.com/snissn/gomap/TreeDB"
+	"github.com/snissn/gomap/TreeDB/collections"
+	backenddb "github.com/snissn/gomap/TreeDB/db"
+	"github.com/snissn/gomap/TreeDB/query"
+)
+
+const (
+	collOpPrefix byte = 'E'
+
+	collSubOpen       byte = 1
+	collSubGet        byte = 2
+	collSubMutBatch   byte = 3
+	collSubQueryOpen  byte = 4
+	collSubQueryNext  byte = 5
+	collSubQueryClose byte = 6
+	collSubTxnEnd     byte = 7
+
+	wireEngineRow      byte = 1
+	wireEngineDocument byte = 2
+	wireEngineColumn   byte = 3
+	wireEngineHybrid   byte = 4
+	wireEngineVector   byte = 5
+
+	colTypeInt8        byte = 1
+	colTypeInt4        byte = 2
+	colTypeFloat8      byte = 3
+	colTypeBool        byte = 4
+	colTypeText        byte = 5
+	colTypeBytea       byte = 6
+	colTypeJSONB       byte = 7
+	colTypeFloat4Array byte = 8
+	colTypeNumericText byte = 9
+
+	collFlagWrite       byte = 0x01
+	collFlagExplicitTxn byte = 0x02
+	collFlagOneShot     byte = 0x04
+
+	collQueryFlagExplicitTxn byte = 0x01
+	collQueryFlagOneShot     byte = 0x02
+	collQueryFlagExplainOnly byte = 0x04
+	collQueryFlagIsAgg       byte = 0x08
+	collQueryFlagIsVector    byte = 0x10
+
+	collAggGroupKey  byte = 0
+	collAggCountStar byte = 1
+	collAggCount     byte = 2
+	collAggSum       byte = 3
+	collAggMin       byte = 4
+	collAggMax       byte = 5
+	collAggAvg       byte = 6
+
+	collPredEq        byte = 1
+	collPredNeq       byte = 2
+	collPredLt        byte = 3
+	collPredLte       byte = 4
+	collPredGt        byte = 5
+	collPredGte       byte = 6
+	collPredIsNull    byte = 7
+	collPredIsNotNull byte = 8
+
+	collLitNone    byte = 0
+	collLitInt64   byte = 1
+	collLitFloat64 byte = 2
+	collLitBool    byte = 3
+	collLitText    byte = 4
+
+	collMutInsert byte = 1
+	collMutUpdate byte = 2
+	collMutDelete byte = 3
+
+	collColStar  uint16 = 0xFFFF
+	collColScore uint16 = 0xFFFE
+
+	collMaxStagingBytes int64 = 64 << 20 // 64 MiB bounded explicit-txn staging buffer
+	collSchemaKeyPrefix       = "\xff__pgfdw_schema__/"
+)
+
+// fdwOwner manages the legacy KV TreeDB and lazily opens the shared
+// CollectionManager backend under <dir>/collections when a collection engine
+// is first accessed, preserving zero overhead for legacy engine='kv'.
+type fdwOwner struct {
+	dir string
+	db  *td.DB
+
+	colMu       sync.Mutex
+	colBackend  *backenddb.DB
+	colCleanup  func() error
+	colMgr      *collections.CollectionManager
+	colHandles  map[string]*collEntry
+	colVersions map[string]*atomic.Uint64
+}
+
+type collEntry struct {
+	spec            fdwTableSpec
+	col             *collections.Collection
+	engine          collections.CollectionEngine
+	useRowAPI       bool
+	isTemplateV1    bool
+	vectorIndexName string
+	vectorMetric    collections.VectorMetric
+	version         *atomic.Uint64
+}
+
+type fdwColumnSpec struct {
+	Name    string `json:"name"`
+	Type    byte   `json:"type"`
+	NotNull bool   `json:"not_null"`
+}
+
+type fdwTableSpec struct {
+	Store        string          `json:"store"`
+	Engine       byte            `json:"engine"`
+	PKIdx        uint16          `json:"pk_idx"`
+	DocFormat    string          `json:"doc_format,omitempty"`
+	IndexesOpt   string          `json:"indexes_opt,omitempty"`
+	ColumnsOpt   string          `json:"columns_opt,omitempty"`
+	SortKeyOpt   string          `json:"sort_key_opt,omitempty"`
+	VectorCol    string          `json:"vector_col,omitempty"`
+	VectorDim    uint32          `json:"vector_dim,omitempty"`
+	VectorMetric string          `json:"vector_metric,omitempty"`
+	Columns      []fdwColumnSpec `json:"columns"`
+}
+
+func openFDWOwner(dir string) (*fdwOwner, error) {
+	db, err := td.Open(defaultOwnerOptions(dir))
+	if err != nil {
+		return nil, err
+	}
+	return &fdwOwner{
+		dir:         dir,
+		db:          db,
+		colHandles:  make(map[string]*collEntry),
+		colVersions: make(map[string]*atomic.Uint64),
+	}, nil
+}
+
+func (o *fdwOwner) Close() error {
+	if o == nil {
+		return nil
+	}
+	var errs []error
+	o.colMu.Lock()
+	if o.colMgr != nil {
+		if err := o.colMgr.Close(); err != nil {
+			errs = append(errs, err)
+		}
+		o.colMgr = nil
+	}
+	if o.colCleanup != nil {
+		if err := o.colCleanup(); err != nil {
+			errs = append(errs, err)
+		}
+		o.colCleanup = nil
+		o.colBackend = nil
+	}
+	o.colMu.Unlock()
+	if o.db != nil {
+		if err := o.db.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (o *fdwOwner) ensureCollectionsLocked() error {
+	if o.colMgr != nil {
+		return nil
+	}
+	if o.dir == "" {
+		return errors.New("ERR_UNSUPPORTED: collection engines require a persistent owner directory")
+	}
+	colDir := filepath.Join(o.dir, "collections")
+	if err := os.MkdirAll(colDir, 0o700); err != nil {
+		return fmt.Errorf("create collections dir: %w", err)
+	}
+	opts := td.OptionsFor(td.ProfileCommandWALDurable, colDir)
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	opts.ValueLog.PointerThreshold = defaultPointerThreshold
+	opts.ValueLog.Compression = td.ValueLogCompressionOff
+	backend, cleanup, err := td.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		return fmt.Errorf("open collections backend: %w", err)
+	}
+	o.colBackend = backend
+	o.colCleanup = cleanup
+	o.colMgr = collections.NewCollectionManager(backend)
+	return nil
+}
+
+func wireEngineToCollectionEngine(e byte) (collections.CollectionEngine, error) {
+	switch e {
+	case wireEngineRow:
+		return collections.EngineRow, nil
+	case wireEngineDocument:
+		return collections.EngineDocument, nil
+	case wireEngineColumn:
+		return collections.EngineColumn, nil
+	case wireEngineHybrid:
+		return collections.EngineHybrid, nil
+	case wireEngineVector:
+		return collections.EngineVector, nil
+	default:
+		return collections.EngineDefault, fmt.Errorf("ERR_UNSUPPORTED: unknown wire engine code %d", e)
+	}
+}
+
+func pgTypeToRowColType(typ byte) (collections.RowColumnType, error) {
+	switch typ {
+	case colTypeInt8, colTypeInt4:
+		return collections.RowColInt64, nil
+	case colTypeFloat8:
+		return collections.RowColFloat64, nil
+	case colTypeBool:
+		return collections.RowColBool, nil
+	case colTypeText:
+		return collections.RowColString, nil
+	case colTypeBytea:
+		return collections.RowColBytes, nil
+	case colTypeJSONB:
+		return collections.RowColJSON, nil
+	case colTypeFloat4Array:
+		return collections.RowColFloat32Vector, nil
+	default:
+		return "", fmt.Errorf("ERR_UNSUPPORTED: unsupported column type code %d", typ)
+	}
+}
+
+func pgTypeToColumnStoreType(typ byte) (collections.ColumnStoreValueType, error) {
+	switch typ {
+	case colTypeInt8, colTypeInt4:
+		return collections.ColumnStoreValueInt64, nil
+	case colTypeFloat8:
+		return collections.ColumnStoreValueDouble, nil
+	case colTypeBool:
+		return collections.ColumnStoreValueBool, nil
+	case colTypeText:
+		return collections.ColumnStoreValueString, nil
+	default:
+		return "", fmt.Errorf("ERR_UNSUPPORTED: column type code %d cannot be projected into typed column store", typ)
+	}
+}
+
+func parseColumnStoreTypeString(raw string) (collections.ColumnStoreValueType, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "int64", "bigint", "int8", "int", "int4", "integer":
+		return collections.ColumnStoreValueInt64, nil
+	case "double", "float8", "float64", "float":
+		return collections.ColumnStoreValueDouble, nil
+	case "bool", "boolean":
+		return collections.ColumnStoreValueBool, nil
+	case "string", "text", "varchar":
+		return collections.ColumnStoreValueString, nil
+	default:
+		return "", fmt.Errorf("ERR_UNSUPPORTED: unsupported column store type %q", raw)
+	}
+}
+
+func parseVectorMetricOpt(raw string) (collections.VectorMetric, string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "cosine":
+		return collections.VectorMetricCosine, "cosine", nil
+	case "l2", "euclidean":
+		return collections.VectorMetricL2, "l2", nil
+	case "ip", "dot", "inner_product":
+		return collections.VectorMetricInnerProduct, "inner_product", nil
+	default:
+		return 0, "", fmt.Errorf("ERR_UNSUPPORTED: unsupported vector metric %q", raw)
+	}
+}
+
+func parseDocFormatOpt(raw string) (collections.DocumentFormat, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "":
+		return collections.DocumentFormatDefault, nil
+	case "json":
+		return collections.DocumentFormatJSON, nil
+	case "template-v1", "template_v1":
+		return collections.DocumentFormatTemplateV1, nil
+	case "bson":
+		return collections.DocumentFormatBSON, nil
+	default:
+		return "", fmt.Errorf("ERR_UNSUPPORTED: unsupported document_format %q", raw)
+	}
+}
+
+func normalizeTableSpec(spec fdwTableSpec) (fdwTableSpec, error) {
+	if spec.Store == "" || len(spec.Store) > 48 {
+		return spec, errors.New("invalid store name")
+	}
+	if len(spec.Columns) == 0 {
+		return spec, errors.New("ERR_UNSUPPORTED: foreign table must have at least one column")
+	}
+	if int(spec.PKIdx) >= len(spec.Columns) {
+		return spec, fmt.Errorf("invalid pk index %d", spec.PKIdx)
+	}
+	pkCol := spec.Columns[spec.PKIdx]
+	if pkCol.Type != colTypeInt8 && pkCol.Type != colTypeInt4 && pkCol.Type != colTypeText {
+		return spec, fmt.Errorf("ERR_UNSUPPORTED: primary key column %q must be int8, int4, or text", pkCol.Name)
+	}
+	if spec.VectorCol != "" {
+		_, normMetric, err := parseVectorMetricOpt(spec.VectorMetric)
+		if err != nil {
+			return spec, err
+		}
+		spec.VectorMetric = normMetric
+		if spec.VectorDim == 0 || spec.VectorDim > 65536 {
+			return spec, fmt.Errorf("ERR_UNSUPPORTED: invalid vector_dim %d", spec.VectorDim)
+		}
+		foundVec := false
+		for _, c := range spec.Columns {
+			if c.Name == spec.VectorCol {
+				if c.Type != colTypeFloat4Array {
+					return spec, fmt.Errorf("ERR_UNSUPPORTED: vector_col %q must have type float4[]", spec.VectorCol)
+				}
+				foundVec = true
+				break
+			}
+		}
+		if !foundVec {
+			return spec, fmt.Errorf("ERR_UNSUPPORTED: vector_col %q not found in foreign table", spec.VectorCol)
+		}
+	} else if spec.Engine == wireEngineVector {
+		return spec, errors.New("ERR_UNSUPPORTED: vector engine requires vector_col and vector_dim")
+	}
+	return spec, nil
+}
+
+func specsEqual(a, b fdwTableSpec) bool {
+	if a.Store != b.Store || a.Engine != b.Engine || a.PKIdx != b.PKIdx ||
+		a.DocFormat != b.DocFormat || a.IndexesOpt != b.IndexesOpt ||
+		a.ColumnsOpt != b.ColumnsOpt || a.SortKeyOpt != b.SortKeyOpt ||
+		a.VectorCol != b.VectorCol || a.VectorDim != b.VectorDim ||
+		a.VectorMetric != b.VectorMetric || len(a.Columns) != len(b.Columns) {
+		return false
+	}
+	for i := range a.Columns {
+		if a.Columns[i] != b.Columns[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func parseColumnsAndSortKey(spec fdwTableSpec) ([]collections.ColumnStoreColumn, []collections.ColumnSortKey, bool, error) {
+	if strings.TrimSpace(spec.ColumnsOpt) == "" {
+		return nil, nil, false, nil
+	}
+	colByName := make(map[string]fdwColumnSpec, len(spec.Columns))
+	for _, c := range spec.Columns {
+		colByName[c.Name] = c
+	}
+	parts := strings.Split(spec.ColumnsOpt, ",")
+	cols := make([]collections.ColumnStoreColumn, 0, len(parts))
+	colNames := make(map[string]struct{}, len(parts))
+	hasNestedPath := false
+	for _, raw := range parts {
+		item := strings.TrimSpace(raw)
+		if item == "" {
+			continue
+		}
+		var name, path string
+		var vt collections.ColumnStoreValueType
+		var err error
+		if colon := strings.IndexByte(item, ':'); colon >= 0 {
+			lhs := strings.TrimSpace(item[:colon])
+			rhs := strings.TrimSpace(item[colon+1:])
+			vt, err = parseColumnStoreTypeString(rhs)
+			if err != nil {
+				return nil, nil, false, err
+			}
+			if eq := strings.IndexByte(lhs, '='); eq >= 0 {
+				name = strings.TrimSpace(lhs[:eq])
+				path = strings.TrimSpace(lhs[eq+1:])
+			} else {
+				path = lhs
+				name = strings.ReplaceAll(lhs, ".", "_")
+			}
+			if strings.ContainsRune(path, '.') {
+				hasNestedPath = true
+			}
+		} else {
+			path = item
+			name = item
+			pgCol, ok := colByName[item]
+			if !ok {
+				return nil, nil, false, fmt.Errorf("ERR_UNSUPPORTED: columns option references unknown column %q (specify path:type for JSONB nested fields)", item)
+			}
+			vt, err = pgTypeToColumnStoreType(pgCol.Type)
+			if err != nil {
+				return nil, nil, false, err
+			}
+		}
+		if name == "" || path == "" {
+			return nil, nil, false, fmt.Errorf("ERR_UNSUPPORTED: invalid columns entry %q", item)
+		}
+		if _, dup := colNames[name]; dup {
+			return nil, nil, false, fmt.Errorf("ERR_UNSUPPORTED: duplicate column entry %q", name)
+		}
+		colNames[name] = struct{}{}
+		nullable := false
+		if pgCol, ok := colByName[path]; ok {
+			nullable = !pgCol.NotNull
+		}
+		cols = append(cols, collections.ColumnStoreColumn{
+			Name:       name,
+			Path:       path,
+			ValueType:  vt,
+			Nullable:   nullable,
+			Dictionary: vt == collections.ColumnStoreValueString,
+		})
+	}
+	var sortKeys []collections.ColumnSortKey
+	if strings.TrimSpace(spec.SortKeyOpt) != "" {
+		for _, raw := range strings.Split(spec.SortKeyOpt, ",") {
+			item := strings.TrimSpace(raw)
+			if item == "" {
+				continue
+			}
+			colName := item
+			dir := collections.ColumnSortAscending
+			if colon := strings.IndexByte(item, ':'); colon >= 0 {
+				colName = strings.TrimSpace(item[:colon])
+				d := strings.ToLower(strings.TrimSpace(item[colon+1:]))
+				switch d {
+				case "", "asc":
+					dir = collections.ColumnSortAscending
+				case "desc":
+					dir = collections.ColumnSortDescending
+				default:
+					return nil, nil, false, fmt.Errorf("ERR_UNSUPPORTED: invalid sort_key direction %q", d)
+				}
+			} else if sp := strings.Fields(item); len(sp) == 2 {
+				colName = sp[0]
+				switch strings.ToLower(sp[1]) {
+				case "asc":
+					dir = collections.ColumnSortAscending
+				case "desc":
+					dir = collections.ColumnSortDescending
+				default:
+					return nil, nil, false, fmt.Errorf("ERR_UNSUPPORTED: invalid sort_key direction %q", sp[1])
+				}
+			}
+			colName = strings.ReplaceAll(colName, ".", "_")
+			if _, ok := colNames[colName]; !ok {
+				return nil, nil, false, fmt.Errorf("ERR_UNSUPPORTED: sort_key column %q must be declared in columns", colName)
+			}
+			sortKeys = append(sortKeys, collections.ColumnSortKey{
+				Column:    colName,
+				Direction: dir,
+			})
+		}
+	}
+	return cols, sortKeys, hasNestedPath, nil
+}
+
+func parseIndexesOpt(spec fdwTableSpec) ([]collections.IndexDefinition, error) {
+	if strings.TrimSpace(spec.IndexesOpt) == "" {
+		return nil, nil
+	}
+	colByName := make(map[string]fdwColumnSpec, len(spec.Columns))
+	for _, c := range spec.Columns {
+		colByName[c.Name] = c
+	}
+	var out []collections.IndexDefinition
+	seen := make(map[string]struct{})
+	for _, raw := range strings.Split(spec.IndexesOpt, ",") {
+		item := strings.TrimSpace(raw)
+		if item == "" {
+			continue
+		}
+		field := item
+		var vt collections.IndexValueType
+		if colon := strings.IndexByte(item, ':'); colon >= 0 {
+			field = strings.TrimSpace(item[:colon])
+			tname := strings.ToLower(strings.TrimSpace(item[colon+1:]))
+			switch tname {
+			case "int64", "bigint", "int8", "int", "int4":
+				vt = collections.IndexValueInt64
+			case "double", "float8", "float64":
+				vt = collections.IndexValueDouble
+			case "bool", "boolean":
+				vt = collections.IndexValueBool
+			case "string", "text":
+				vt = collections.IndexValueString
+			case "bson", "any", "ordered":
+				vt = collections.IndexValueBSONOrderedV2
+			default:
+				return nil, fmt.Errorf("ERR_UNSUPPORTED: unsupported index value type %q", tname)
+			}
+		} else if pgCol, ok := colByName[field]; ok {
+			switch pgCol.Type {
+			case colTypeInt8, colTypeInt4:
+				vt = collections.IndexValueInt64
+			case colTypeFloat8:
+				vt = collections.IndexValueDouble
+			case colTypeBool:
+				vt = collections.IndexValueBool
+			case colTypeText:
+				vt = collections.IndexValueString
+			default:
+				return nil, fmt.Errorf("ERR_UNSUPPORTED: column %q cannot be indexed directly", field)
+			}
+		} else if strings.ContainsRune(field, '.') {
+			vt = collections.IndexValueBSONOrderedV2
+		} else {
+			return nil, fmt.Errorf("ERR_UNSUPPORTED: index field %q not found in foreign table", field)
+		}
+		idxName := "idx_" + strings.ReplaceAll(field, ".", "_")
+		if _, dup := seen[idxName]; dup {
+			continue
+		}
+		seen[idxName] = struct{}{}
+		out = append(out, collections.IndexDefinition{
+			Name:      idxName,
+			Field:     field,
+			ValueType: vt,
+		})
+	}
+	return out, nil
+}
+
+func (o *fdwOwner) openOrCreateCollection(spec fdwTableSpec) (*collEntry, error) {
+	spec, err := normalizeTableSpec(spec)
+	if err != nil {
+		return nil, err
+	}
+	o.colMu.Lock()
+	defer o.colMu.Unlock()
+
+	if err := o.ensureCollectionsLocked(); err != nil {
+		return nil, err
+	}
+
+	if existing, ok := o.colHandles[spec.Store]; ok {
+		if !specsEqual(existing.spec, spec) {
+			return nil, fmt.Errorf("ERR_SCHEMA_DRIFT: collection %q schema/options do not match persisted table definition", spec.Store)
+		}
+		return existing, nil
+	}
+
+	eng, err := wireEngineToCollectionEngine(spec.Engine)
+	if err != nil {
+		return nil, err
+	}
+
+	schemaKey := []byte(collSchemaKeyPrefix + spec.Store)
+	col, openErr := o.colMgr.OpenCollection(spec.Store)
+	if openErr == nil {
+		meta := col.Meta()
+		if meta.Options.Engine != eng {
+			return nil, fmt.Errorf("ERR_SCHEMA_DRIFT: collection %q has persisted engine %q, table requested %q", spec.Store, meta.Options.Engine, eng)
+		}
+		rawSpec, getErr := o.db.Get(schemaKey)
+		if getErr == nil && len(rawSpec) > 0 {
+			var persisted fdwTableSpec
+			if jerr := json.Unmarshal(rawSpec, &persisted); jerr != nil {
+				return nil, fmt.Errorf("ERR_SCHEMA_DRIFT: corrupt persisted schema for %q: %w", spec.Store, jerr)
+			}
+			if !specsEqual(persisted, spec) {
+				return nil, fmt.Errorf("ERR_SCHEMA_DRIFT: collection %q persisted PG table schema does not match current foreign table definition", spec.Store)
+			}
+		} else if meta.Options.RowSchema != nil {
+			// Verify RowSchema directly if persisted FDW record is absent.
+			if len(meta.Options.RowSchema.Columns) != len(spec.Columns) {
+				return nil, fmt.Errorf("ERR_SCHEMA_DRIFT: collection %q row_schema column count mismatch", spec.Store)
+			}
+			for i, rc := range meta.Options.RowSchema.Columns {
+				wantType, terr := pgTypeToRowColType(spec.Columns[i].Type)
+				if terr != nil || rc.Name != spec.Columns[i].Name || rc.Type != wantType {
+					return nil, fmt.Errorf("ERR_SCHEMA_DRIFT: collection %q column %d mismatch", spec.Store, i)
+				}
+			}
+		}
+		entry := o.buildCollEntryLocked(spec, col, eng)
+		o.colHandles[spec.Store] = entry
+		return entry, nil
+	}
+	if !errors.Is(openErr, collections.ErrCollectionNotFound) {
+		return nil, openErr
+	}
+
+	// Create new collection via E1/E2 presets.
+	docFmt, err := parseDocFormatOpt(spec.DocFormat)
+	if err != nil {
+		return nil, err
+	}
+	colDefs, sortKeys, hasNestedColPath, err := parseColumnsAndSortKey(spec)
+	if err != nil {
+		return nil, err
+	}
+	indexes, err := parseIndexesOpt(spec)
+	if err != nil {
+		return nil, err
+	}
+
+	var rowSchema *collections.RowSchema
+	wantRowSchema := eng == collections.EngineRow ||
+		(eng == collections.EngineHybrid && !hasNestedColPath && (docFmt == collections.DocumentFormatDefault || docFmt == collections.DocumentFormatTemplateV1))
+	if wantRowSchema {
+		if eng == collections.EngineRow && docFmt != collections.DocumentFormatDefault && docFmt != collections.DocumentFormatTemplateV1 {
+			return nil, fmt.Errorf("ERR_UNSUPPORTED: engine='row' with strict RowSchema requires document_format template-v1, got %q", docFmt)
+		}
+		rc := make([]collections.RowColumnDef, len(spec.Columns))
+		for i, c := range spec.Columns {
+			rt, rerr := pgTypeToRowColType(c.Type)
+			if rerr != nil {
+				return nil, rerr
+			}
+			isPK := uint16(i) == spec.PKIdx
+			rc[i] = collections.RowColumnDef{
+				Name:       c.Name,
+				Type:       rt,
+				Nullable:   !c.NotNull && !isPK,
+				PrimaryKey: isPK,
+			}
+		}
+		rowSchema = &collections.RowSchema{Columns: rc}
+	}
+
+	presetCfg := collections.EnginePresetConfig{
+		DocumentFormat: docFmt,
+		RowSchema:      rowSchema,
+		Columns:        colDefs,
+		SortKey:        sortKeys,
+	}
+	if eng == collections.EngineColumn {
+		presetCfg.RetainedPayload = collections.ColumnRetainedPayloadNonColumn
+	}
+	collOpts, err := collections.CollectionOptionsForEngine(eng, presetCfg)
+	if err != nil {
+		return nil, fmt.Errorf("ERR_UNSUPPORTED: %w", err)
+	}
+
+	var vecIndexes []collections.VectorIndexDefinition
+	if spec.VectorCol != "" {
+		metric, _, merr := parseVectorMetricOpt(spec.VectorMetric)
+		if merr != nil {
+			return nil, merr
+		}
+		vecIndexes = []collections.VectorIndexDefinition{
+			{
+				Name:       "vec_" + spec.VectorCol,
+				Field:      spec.VectorCol,
+				Metric:     metric,
+				Dimensions: int(spec.VectorDim),
+			},
+		}
+	}
+
+	if _, err := o.colMgr.CreateCollection(&collections.CollectionMeta{
+		Name:          spec.Store,
+		Options:       collOpts,
+		Indexes:       indexes,
+		VectorIndexes: vecIndexes,
+	}); err != nil {
+		return nil, err
+	}
+
+	specBytes, err := json.Marshal(spec)
+	if err != nil {
+		return nil, err
+	}
+	if err := o.db.SetSync(schemaKey, specBytes); err != nil {
+		return nil, err
+	}
+
+	col, err = o.colMgr.OpenCollection(spec.Store)
+	if err != nil {
+		return nil, err
+	}
+	entry := o.buildCollEntryLocked(spec, col, eng)
+	o.colHandles[spec.Store] = entry
+	return entry, nil
+}
+
+func (o *fdwOwner) buildCollEntryLocked(spec fdwTableSpec, col *collections.Collection, eng collections.CollectionEngine) *collEntry {
+	ver, ok := o.colVersions[spec.Store]
+	if !ok {
+		ver = &atomic.Uint64{}
+		o.colVersions[spec.Store] = ver
+	}
+	meta := col.Meta()
+	var vecName string
+	var vecMetric collections.VectorMetric
+	if len(meta.VectorIndexes) > 0 {
+		vecName = meta.VectorIndexes[0].Name
+		vecMetric = meta.VectorIndexes[0].Metric
+	}
+	return &collEntry{
+		spec:            spec,
+		col:             col,
+		engine:          eng,
+		useRowAPI:       meta.Options.RowSchema != nil,
+		isTemplateV1:    meta.Options.DocumentFormat == collections.DocumentFormatTemplateV1,
+		vectorIndexName: vecName,
+		vectorMetric:    vecMetric,
+		version:         ver,
+	}
+}
+
+// --- Session-scoped Collection State ---
+
+type collCell struct {
+	isNull bool
+	i64    int64
+	i32    int32
+	f64    float64
+	b      bool
+	str    string
+	raw    []byte
+	vec    []float32
+}
+
+type stagedMutOp struct {
+	op          byte
+	oldPK       []byte
+	newPK       []byte
+	changedMask uint64
+	cells       []collCell
+}
+
+type stagedCollectionTxn struct {
+	entry *collEntry
+	ops   []stagedMutOp
+}
+
+type pinnedReadEntry struct {
+	entry         *collEntry
+	view          *collections.CollectionReadView
+	pinnedVersion uint64
+}
+
+type collCursor struct {
+	id       uint64
+	rows     [][]collCell
+	outTypes []byte
+	pos      int
+	active   bool
+}
+
+type collSession struct {
+	owner         *fdwOwner
+	handles       map[uint32]*collEntry
+	handleByStore map[string]uint32
+	nextHandle    uint32
+
+	explicitTxn bool
+	dirtyCols   map[string]*collEntry
+	staged      map[string]*stagedCollectionTxn
+	stagedBytes int64
+	streamEntry *collEntry
+	streamOps   []stagedMutOp
+	streamBytes int64
+	pinnedReads map[string]*pinnedReadEntry
+
+	cursors    map[uint64]*collCursor
+	nextCursor uint64
+
+	rowValScratch []collections.RowValue
+}
+
+func newCollSession(owner *fdwOwner) *collSession {
+	return &collSession{
+		owner:         owner,
+		handles:       make(map[uint32]*collEntry),
+		handleByStore: make(map[string]uint32),
+		dirtyCols:     make(map[string]*collEntry),
+		staged:        make(map[string]*stagedCollectionTxn),
+		pinnedReads:   make(map[string]*pinnedReadEntry),
+		cursors:       make(map[uint64]*collCursor),
+	}
+}
+
+func (cs *collSession) closeAllCursors() {
+	clear(cs.cursors)
+}
+
+func (cs *collSession) closeAllPinnedReads() {
+	for k, pr := range cs.pinnedReads {
+		if pr.view != nil {
+			_ = pr.view.Close()
+		}
+		delete(cs.pinnedReads, k)
+	}
+}
+
+const (
+	collStreamFlushRows  = 4096
+	collStreamFlushBytes = 16 << 20
+)
+
+func (cs *collSession) flushStreamInserts() error {
+	if len(cs.streamOps) == 0 || cs.streamEntry == nil {
+		cs.streamEntry = nil
+		cs.streamOps = cs.streamOps[:0]
+		cs.streamBytes = 0
+		return nil
+	}
+	entry := cs.streamEntry
+	ops := cs.streamOps
+	cs.streamEntry = nil
+	cs.streamOps = nil
+	cs.streamBytes = 0
+	if err := cs.applyOpsToCollection(entry, ops); err != nil {
+		return err
+	}
+	cs.dirtyCols[entry.spec.Store] = entry
+	entry.version.Add(1)
+	return nil
+}
+
+func (cs *collSession) abort() {
+	cs.closeAllCursors()
+	cs.closeAllPinnedReads()
+	cs.streamEntry = nil
+	cs.streamOps = nil
+	cs.streamBytes = 0
+	clear(cs.staged)
+	cs.stagedBytes = 0
+	clear(cs.dirtyCols)
+	cs.explicitTxn = false
+}
+
+func (cs *collSession) hasStagedWrites(store string) bool {
+	st, ok := cs.staged[store]
+	return ok && len(st.ops) > 0
+}
+
+func (cs *collSession) ensurePinnedRead(entry *collEntry) (*pinnedReadEntry, error) {
+	if pr, ok := cs.pinnedReads[entry.spec.Store]; ok {
+		return pr, nil
+	}
+	ver := entry.version.Load()
+	view, err := entry.col.OpenCollectionReadView()
+	if err != nil {
+		return nil, err
+	}
+	pr := &pinnedReadEntry{
+		entry:         entry,
+		view:          view,
+		pinnedVersion: ver,
+	}
+	cs.pinnedReads[entry.spec.Store] = pr
+	return pr, nil
+}
+
+// --- Binary Wire Helpers ---
+
+func readU16Str(p []byte) (string, []byte, error) {
+	if len(p) < 2 {
+		return "", nil, errBadRequest
+	}
+	n := int(le.Uint16(p[:2]))
+	p = p[2:]
+	if len(p) < n {
+		return "", nil, errBadRequest
+	}
+	return string(p[:n]), p[n:], nil
+}
+
+func readU32Bytes(p []byte) ([]byte, []byte, error) {
+	if len(p) < 4 {
+		return nil, nil, errBadRequest
+	}
+	n := int(le.Uint32(p[:4]))
+	p = p[4:]
+	if len(p) < n {
+		return nil, nil, errBadRequest
+	}
+	return p[:n], p[n:], nil
+}
+
+func encodePKBytes(typ byte, c collCell) ([]byte, error) {
+	if c.isNull {
+		return nil, errors.New("ERR_NOT_NULL: primary key column cannot be NULL")
+	}
+	switch typ {
+	case colTypeInt8:
+		var raw [8]byte
+		binary.BigEndian.PutUint64(raw[:], uint64(c.i64)^(1<<63))
+		out := make([]byte, 16)
+		hex.Encode(out, raw[:])
+		return out, nil
+	case colTypeInt4:
+		var raw [8]byte
+		binary.BigEndian.PutUint64(raw[:], uint64(int64(c.i32))^(1<<63))
+		out := make([]byte, 16)
+		hex.Encode(out, raw[:])
+		return out, nil
+	case colTypeText:
+		if len(c.str) == 0 {
+			return nil, errors.New("ERR_UNSUPPORTED: text primary key cannot be empty")
+		}
+		return []byte(c.str), nil
+	default:
+		return nil, fmt.Errorf("ERR_UNSUPPORTED: unsupported primary key type %d", typ)
+	}
+}
+
+func readPKWire(p []byte, pkType byte) ([]byte, []byte, error) {
+	switch pkType {
+	case colTypeInt8:
+		if len(p) < 8 {
+			return nil, nil, errBadRequest
+		}
+		v := int64(le.Uint64(p[:8]))
+		pk, err := encodePKBytes(colTypeInt8, collCell{i64: v})
+		return pk, p[8:], err
+	case colTypeInt4:
+		if len(p) < 8 {
+			return nil, nil, errBadRequest
+		}
+		v := int32(int64(le.Uint64(p[:8])))
+		pk, err := encodePKBytes(colTypeInt4, collCell{i32: v})
+		return pk, p[8:], err
+	case colTypeText:
+		b, rest, err := readU32Bytes(p)
+		if err != nil {
+			return nil, nil, err
+		}
+		pk, err := encodePKBytes(colTypeText, collCell{str: string(b)})
+		return pk, rest, err
+	default:
+		return nil, nil, errBadRequest
+	}
+}
+
+func decodeWireRow(p []byte, cols []fdwColumnSpec) ([]collCell, []byte, int64, error) {
+	nCols := len(cols)
+	bmLen := (nCols + 7) / 8
+	if len(p) < bmLen {
+		return nil, nil, 0, errBadRequest
+	}
+	bm := p[:bmLen]
+	p = p[bmLen:]
+	cells := make([]collCell, nCols)
+	var approxBytes int64 = int64(nCols) * 32
+	for i, c := range cols {
+		if (bm[i/8]>>uint(i%8))&1 != 0 {
+			if c.NotNull {
+				return nil, nil, 0, fmt.Errorf("ERR_NOT_NULL: column %q cannot be NULL", c.Name)
+			}
+			cells[i].isNull = true
+			continue
+		}
+		switch c.Type {
+		case colTypeInt8:
+			if len(p) < 8 {
+				return nil, nil, 0, errBadRequest
+			}
+			cells[i].i64 = int64(le.Uint64(p[:8]))
+			p = p[8:]
+		case colTypeInt4:
+			if len(p) < 4 {
+				return nil, nil, 0, errBadRequest
+			}
+			cells[i].i32 = int32(le.Uint32(p[:4]))
+			p = p[4:]
+		case colTypeFloat8:
+			if len(p) < 8 {
+				return nil, nil, 0, errBadRequest
+			}
+			cells[i].f64 = math.Float64frombits(le.Uint64(p[:8]))
+			p = p[8:]
+		case colTypeBool:
+			if len(p) < 1 {
+				return nil, nil, 0, errBadRequest
+			}
+			cells[i].b = p[0] != 0
+			p = p[1:]
+		case colTypeText, colTypeJSONB:
+			b, rest, err := readU32Bytes(p)
+			if err != nil {
+				return nil, nil, 0, err
+			}
+			cells[i].str = string(b)
+			approxBytes += int64(len(b))
+			p = rest
+		case colTypeBytea:
+			b, rest, err := readU32Bytes(p)
+			if err != nil {
+				return nil, nil, 0, err
+			}
+			owned := make([]byte, len(b))
+			copy(owned, b)
+			cells[i].raw = owned
+			approxBytes += int64(len(b))
+			p = rest
+		case colTypeFloat4Array:
+			if len(p) < 4 {
+				return nil, nil, 0, errBadRequest
+			}
+			dim := int(le.Uint32(p[:4]))
+			p = p[4:]
+			if dim < 0 || len(p) < dim*4 {
+				return nil, nil, 0, errBadRequest
+			}
+			v := make([]float32, dim)
+			for k := 0; k < dim; k++ {
+				v[k] = math.Float32frombits(le.Uint32(p[:4]))
+				p = p[4:]
+			}
+			cells[i].vec = v
+			approxBytes += int64(dim) * 4
+		default:
+			return nil, nil, 0, errBadRequest
+		}
+	}
+	return cells, p, approxBytes, nil
+}
+
+func appendEncodedWireRow(out []byte, types []byte, cells []collCell) []byte {
+	n := len(types)
+	bmLen := (n + 7) / 8
+	bmStart := len(out)
+	for i := 0; i < bmLen; i++ {
+		out = append(out, 0)
+	}
+	for i, typ := range types {
+		c := cells[i]
+		if c.isNull {
+			out[bmStart+i/8] |= 1 << uint(i%8)
+			continue
+		}
+		switch typ {
+		case colTypeInt8:
+			out = le.AppendUint64(out, uint64(c.i64))
+		case colTypeInt4:
+			out = le.AppendUint32(out, uint32(c.i32))
+		case colTypeFloat8:
+			out = le.AppendUint64(out, math.Float64bits(c.f64))
+		case colTypeBool:
+			if c.b {
+				out = append(out, 1)
+			} else {
+				out = append(out, 0)
+			}
+		case colTypeText, colTypeJSONB, colTypeNumericText:
+			out = le.AppendUint32(out, uint32(len(c.str)))
+			out = append(out, c.str...)
+		case colTypeBytea:
+			out = le.AppendUint32(out, uint32(len(c.raw)))
+			out = append(out, c.raw...)
+		case colTypeFloat4Array:
+			out = le.AppendUint32(out, uint32(len(c.vec)))
+			for _, f := range c.vec {
+				out = le.AppendUint32(out, math.Float32bits(f))
+			}
+		}
+	}
+	return out
+}
+
+// --- RowValue & JSON Conversion ---
+
+func cellToRowValue(col fdwColumnSpec, c collCell) collections.RowValue {
+	if c.isNull {
+		return collections.RowNull()
+	}
+	switch col.Type {
+	case colTypeInt8:
+		return collections.RowInt64(c.i64)
+	case colTypeInt4:
+		return collections.RowInt64(int64(c.i32))
+	case colTypeFloat8:
+		return collections.RowFloat64(c.f64)
+	case colTypeBool:
+		return collections.RowBool(c.b)
+	case colTypeText:
+		return collections.RowString(c.str)
+	case colTypeBytea:
+		return collections.RowBytes(c.raw)
+	case colTypeJSONB:
+		return collections.RowJSON([]byte(c.str))
+	case colTypeFloat4Array:
+		return collections.RowFloat32Vector(c.vec)
+	default:
+		return collections.RowNull()
+	}
+}
+
+func rowValueToCell(col fdwColumnSpec, v collections.RowValue) collCell {
+	if v.IsNull {
+		return collCell{isNull: true}
+	}
+	switch col.Type {
+	case colTypeInt8:
+		return collCell{i64: v.Int64}
+	case colTypeInt4:
+		return collCell{i32: int32(v.Int64)}
+	case colTypeFloat8:
+		return collCell{f64: v.Float64}
+	case colTypeBool:
+		return collCell{b: v.Bool}
+	case colTypeText:
+		return collCell{str: v.String}
+	case colTypeBytea:
+		return collCell{raw: v.Bytes}
+	case colTypeJSONB:
+		if len(v.Bytes) > 0 {
+			return collCell{str: string(v.Bytes)}
+		}
+		return collCell{str: v.String}
+	case colTypeFloat4Array:
+		return collCell{vec: v.Float32Vector}
+	default:
+		return collCell{isNull: true}
+	}
+}
+
+func encodeCellsToJSON(cols []fdwColumnSpec, cells []collCell) ([]byte, error) {
+	var buf bytes.Buffer
+	buf.WriteByte('{')
+	for i, col := range cols {
+		if i > 0 {
+			buf.WriteByte(',')
+		}
+		keyBytes, _ := json.Marshal(col.Name)
+		buf.Write(keyBytes)
+		buf.WriteByte(':')
+		c := cells[i]
+		if c.isNull {
+			buf.WriteString("null")
+			continue
+		}
+		switch col.Type {
+		case colTypeInt8:
+			buf.WriteString(strconv.FormatInt(c.i64, 10))
+		case colTypeInt4:
+			buf.WriteString(strconv.FormatInt(int64(c.i32), 10))
+		case colTypeFloat8:
+			if math.IsNaN(c.f64) || math.IsInf(c.f64, 0) {
+				return nil, fmt.Errorf("ERR_UNSUPPORTED: NaN/Inf float8 not supported in JSON document column %q", col.Name)
+			}
+			buf.WriteString(strconv.FormatFloat(c.f64, 'g', -1, 64))
+		case colTypeBool:
+			if c.b {
+				buf.WriteString("true")
+			} else {
+				buf.WriteString("false")
+			}
+		case colTypeText:
+			sb, _ := json.Marshal(c.str)
+			buf.Write(sb)
+		case colTypeBytea:
+			enc := base64.StdEncoding.EncodeToString(c.raw)
+			buf.WriteByte('"')
+			buf.WriteString(enc)
+			buf.WriteByte('"')
+		case colTypeJSONB:
+			trimmed := strings.TrimSpace(c.str)
+			if trimmed == "" {
+				buf.WriteString("null")
+			} else {
+				buf.WriteString(trimmed)
+			}
+		case colTypeFloat4Array:
+			buf.WriteByte('[')
+			for k, f := range c.vec {
+				if k > 0 {
+					buf.WriteByte(',')
+				}
+				if math.IsNaN(float64(f)) || math.IsInf(float64(f), 0) {
+					return nil, fmt.Errorf("ERR_UNSUPPORTED: NaN/Inf in float4[] column %q", col.Name)
+				}
+				buf.WriteString(strconv.FormatFloat(float64(f), 'g', -1, 32))
+			}
+			buf.WriteByte(']')
+		}
+	}
+	buf.WriteByte('}')
+	return buf.Bytes(), nil
+}
+
+func decodeJSONToCells(doc []byte, cols []fdwColumnSpec) ([]collCell, error) {
+	dec := json.NewDecoder(bytes.NewReader(doc))
+	dec.UseNumber()
+	var obj map[string]any
+	if err := dec.Decode(&obj); err != nil {
+		return nil, fmt.Errorf("decode collection json: %w", err)
+	}
+	cells := make([]collCell, len(cols))
+	for i, col := range cols {
+		v, ok := obj[col.Name]
+		if !ok || v == nil {
+			cells[i].isNull = true
+			continue
+		}
+		switch col.Type {
+		case colTypeInt8:
+			n, err := anyToInt64(v)
+			if err != nil {
+				return nil, fmt.Errorf("column %q: %w", col.Name, err)
+			}
+			cells[i].i64 = n
+		case colTypeInt4:
+			n, err := anyToInt64(v)
+			if err != nil {
+				return nil, fmt.Errorf("column %q: %w", col.Name, err)
+			}
+			cells[i].i32 = int32(n)
+		case colTypeFloat8:
+			f, err := anyToFloat64(v)
+			if err != nil {
+				return nil, fmt.Errorf("column %q: %w", col.Name, err)
+			}
+			cells[i].f64 = f
+		case colTypeBool:
+			b, ok := v.(bool)
+			if !ok {
+				return nil, fmt.Errorf("column %q: expected bool", col.Name)
+			}
+			cells[i].b = b
+		case colTypeText:
+			s, ok := v.(string)
+			if !ok {
+				return nil, fmt.Errorf("column %q: expected string", col.Name)
+			}
+			cells[i].str = s
+		case colTypeBytea:
+			s, ok := v.(string)
+			if !ok {
+				return nil, fmt.Errorf("column %q: expected base64 string for bytea", col.Name)
+			}
+			b, err := base64.StdEncoding.DecodeString(s)
+			if err != nil {
+				// Fallback to raw bytes if stored as plain string.
+				b = []byte(s)
+			}
+			cells[i].raw = b
+		case colTypeJSONB:
+			b, err := json.Marshal(v)
+			if err != nil {
+				return nil, fmt.Errorf("column %q: %w", col.Name, err)
+			}
+			cells[i].str = string(b)
+		case colTypeFloat4Array:
+			arr, ok := v.([]any)
+			if !ok {
+				return nil, fmt.Errorf("column %q: expected float array", col.Name)
+			}
+			vec := make([]float32, len(arr))
+			for k, el := range arr {
+				f, err := anyToFloat64(el)
+				if err != nil {
+					return nil, fmt.Errorf("column %q[%d]: %w", col.Name, k, err)
+				}
+				vec[k] = float32(f)
+			}
+			cells[i].vec = vec
+		}
+	}
+	return cells, nil
+}
+
+func anyToInt64(v any) (int64, error) {
+	switch x := v.(type) {
+	case json.Number:
+		if i, err := x.Int64(); err == nil {
+			return i, nil
+		}
+		f, err := x.Float64()
+		if err != nil {
+			return 0, err
+		}
+		return int64(f), nil
+	case float64:
+		return int64(x), nil
+	case int64:
+		return x, nil
+	default:
+		return 0, fmt.Errorf("expected integer, got %T", v)
+	}
+}
+
+func anyToFloat64(v any) (float64, error) {
+	switch x := v.(type) {
+	case json.Number:
+		return x.Float64()
+	case float64:
+		return x, nil
+	case int64:
+		return float64(x), nil
+	default:
+		return 0, fmt.Errorf("expected float, got %T", v)
+	}
+}
+
+func queryValueToCell(typ byte, v query.Value) (collCell, error) {
+	if v.IsNullOrMissing() {
+		return collCell{isNull: true}, nil
+	}
+	switch typ {
+	case colTypeInt8:
+		switch v.Kind {
+		case query.KindInt64:
+			return collCell{i64: v.I64}, nil
+		case query.KindFloat64:
+			return collCell{i64: int64(v.F64)}, nil
+		default:
+			return collCell{}, fmt.Errorf("expected int64, got %s", v.Kind)
+		}
+	case colTypeInt4:
+		switch v.Kind {
+		case query.KindInt64:
+			return collCell{i32: int32(v.I64)}, nil
+		case query.KindFloat64:
+			return collCell{i32: int32(v.F64)}, nil
+		default:
+			return collCell{}, fmt.Errorf("expected int4, got %s", v.Kind)
+		}
+	case colTypeFloat8:
+		if f, ok := v.AsFloat64(); ok {
+			return collCell{f64: f}, nil
+		}
+		return collCell{}, fmt.Errorf("expected float8, got %s", v.Kind)
+	case colTypeNumericText:
+		switch v.Kind {
+		case query.KindInt64:
+			return collCell{str: strconv.FormatInt(v.I64, 10)}, nil
+		case query.KindFloat64:
+			return collCell{str: strconv.FormatFloat(v.F64, 'g', -1, 64)}, nil
+		case query.KindString:
+			return collCell{str: v.AsString()}, nil
+		default:
+			return collCell{}, fmt.Errorf("expected numeric, got %s", v.Kind)
+		}
+	case colTypeBool:
+		if v.Kind == query.KindBool {
+			return collCell{b: v.Bool}, nil
+		}
+		return collCell{}, fmt.Errorf("expected bool, got %s", v.Kind)
+	case colTypeText:
+		switch v.Kind {
+		case query.KindString, query.KindBytes:
+			return collCell{str: v.AsString()}, nil
+		case query.KindInt64:
+			return collCell{str: strconv.FormatInt(v.I64, 10)}, nil
+		case query.KindFloat64:
+			return collCell{str: strconv.FormatFloat(v.F64, 'g', -1, 64)}, nil
+		case query.KindBool:
+			return collCell{str: strconv.FormatBool(v.Bool)}, nil
+		default:
+			b, err := json.Marshal(query.ValueToAny(v))
+			if err != nil {
+				return collCell{}, err
+			}
+			return collCell{str: string(b)}, nil
+		}
+	case colTypeBytea:
+		switch v.Kind {
+		case query.KindBytes:
+			return collCell{raw: append([]byte(nil), v.Bytes...)}, nil
+		case query.KindString:
+			s := v.AsString()
+			if b, err := base64.StdEncoding.DecodeString(s); err == nil {
+				return collCell{raw: b}, nil
+			}
+			return collCell{raw: []byte(s)}, nil
+		default:
+			return collCell{}, fmt.Errorf("expected bytea, got %s", v.Kind)
+		}
+	case colTypeJSONB:
+		b, err := json.Marshal(query.ValueToAny(v))
+		if err != nil {
+			return collCell{}, err
+		}
+		return collCell{str: string(b)}, nil
+	case colTypeFloat4Array:
+		if v.Kind != query.KindArray {
+			return collCell{}, fmt.Errorf("expected float4[] array, got %s", v.Kind)
+		}
+		vec := make([]float32, len(v.Elems))
+		for i, el := range v.Elems {
+			f, ok := el.AsFloat64()
+			if !ok {
+				return collCell{}, fmt.Errorf("expected numeric element at %d, got %s", i, el.Kind)
+			}
+			vec[i] = float32(f)
+		}
+		return collCell{vec: vec}, nil
+	default:
+		return collCell{}, fmt.Errorf("unknown target wire type %d", typ)
+	}
+}
+
+// --- Collection RPC Dispatch ---
+
+func (s *conn) dispatchCollection(p []byte, out []byte) ([]byte, error) {
+	if len(p) < 1 {
+		return nil, errBadRequest
+	}
+	if s.owner == nil {
+		return nil, errors.New("ERR_UNSUPPORTED: collection owner not initialized")
+	}
+	if s.coll == nil {
+		s.coll = newCollSession(s.owner)
+	}
+	sub := p[0]
+	body := p[1:]
+	switch sub {
+	case collSubOpen:
+		return s.coll.handleOpen(body, out)
+	case collSubGet:
+		return s.coll.handleGet(body, out)
+	case collSubMutBatch:
+		return s.coll.handleMutBatch(body, out)
+	case collSubQueryOpen:
+		return s.coll.handleQueryOpen(body, out)
+	case collSubQueryNext:
+		return s.coll.handleQueryNext(body, out)
+	case collSubQueryClose:
+		return s.coll.handleQueryClose(body, out)
+	case collSubTxnEnd:
+		return s.coll.handleTxnEnd(body, out)
+	default:
+		return nil, errBadRequest
+	}
+}
+
+func (cs *collSession) handleOpen(p []byte, out []byte) ([]byte, error) {
+	if len(p) < 1 {
+		return nil, errBadRequest
+	}
+	flags := p[0]
+	p = p[1:]
+	store, p, err := readU16Str(p)
+	if err != nil {
+		return nil, err
+	}
+	if len(p) < 3 {
+		return nil, errBadRequest
+	}
+	engine := p[0]
+	pkIdx := le.Uint16(p[1:3])
+	p = p[3:]
+	docFmt, p, err := readU16Str(p)
+	if err != nil {
+		return nil, err
+	}
+	indexesOpt, p, err := readU16Str(p)
+	if err != nil {
+		return nil, err
+	}
+	columnsOpt, p, err := readU16Str(p)
+	if err != nil {
+		return nil, err
+	}
+	sortKeyOpt, p, err := readU16Str(p)
+	if err != nil {
+		return nil, err
+	}
+	vecCol, p, err := readU16Str(p)
+	if err != nil {
+		return nil, err
+	}
+	if len(p) < 4 {
+		return nil, errBadRequest
+	}
+	vecDim := le.Uint32(p[:4])
+	p = p[4:]
+	vecMetric, p, err := readU16Str(p)
+	if err != nil {
+		return nil, err
+	}
+	if len(p) < 2 {
+		return nil, errBadRequest
+	}
+	numCols := int(le.Uint16(p[:2]))
+	p = p[2:]
+	if numCols <= 0 || numCols > 256 {
+		return nil, errBadRequest
+	}
+	cols := make([]fdwColumnSpec, numCols)
+	for i := 0; i < numCols; i++ {
+		cname, rest, err := readU16Str(p)
+		if err != nil {
+			return nil, err
+		}
+		if len(rest) < 2 {
+			return nil, errBadRequest
+		}
+		cols[i] = fdwColumnSpec{
+			Name:    cname,
+			Type:    rest[0],
+			NotNull: rest[1] != 0,
+		}
+		p = rest[2:]
+	}
+	if len(p) != 0 {
+		return nil, errBadRequest
+	}
+
+	spec := fdwTableSpec{
+		Store:        store,
+		Engine:       engine,
+		PKIdx:        pkIdx,
+		DocFormat:    docFmt,
+		IndexesOpt:   indexesOpt,
+		ColumnsOpt:   columnsOpt,
+		SortKeyOpt:   sortKeyOpt,
+		VectorCol:    vecCol,
+		VectorDim:    vecDim,
+		VectorMetric: vecMetric,
+		Columns:      cols,
+	}
+	entry, err := cs.owner.openOrCreateCollection(spec)
+	if err != nil {
+		return nil, err
+	}
+
+	if (flags & collFlagExplicitTxn) != 0 {
+		cs.explicitTxn = true
+		if (flags&collFlagWrite) == 0 && !cs.hasStagedWrites(store) {
+			if _, err := cs.ensurePinnedRead(entry); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	h, ok := cs.handleByStore[store]
+	if !ok {
+		cs.nextHandle++
+		h = cs.nextHandle
+		cs.handleByStore[store] = h
+		cs.handles[h] = entry
+	} else {
+		cs.handles[h] = entry
+	}
+	return le.AppendUint32(out, h), nil
+}
+
+func (cs *collSession) lookupHandle(h uint32) (*collEntry, error) {
+	entry, ok := cs.handles[h]
+	if !ok {
+		return nil, errors.New("unknown collection handle")
+	}
+	return entry, nil
+}
+
+func (cs *collSession) decodeStoredDocumentForEntry(entry *collEntry, raw []byte) ([]collCell, error) {
+	if len(raw) >= 4 && string(raw[:4]) == "TD1D" {
+		mat, err := entry.col.NewStoredDocumentJSONMaterializer()
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = mat.Close() }()
+		jsonDoc, err := mat.StoredDocumentJSON(raw)
+		if err != nil {
+			return nil, err
+		}
+		return decodeJSONToCells(jsonDoc, entry.spec.Columns)
+	}
+	return decodeJSONToCells(raw, entry.spec.Columns)
+}
+
+func (cs *collSession) handleGet(p []byte, out []byte) ([]byte, error) {
+	if len(p) < 5 {
+		return nil, errBadRequest
+	}
+	handle := le.Uint32(p[:4])
+	flags := p[4]
+	p = p[5:]
+	entry, err := cs.lookupHandle(handle)
+	if err != nil {
+		return nil, err
+	}
+	pkType := entry.spec.Columns[entry.spec.PKIdx].Type
+	pkBytes, p, err := readPKWire(p, pkType)
+	if err != nil {
+		return nil, err
+	}
+	if len(p) != 8 {
+		return nil, errBadRequest
+	}
+	projMask := le.Uint64(p)
+
+	if err := cs.flushStreamInserts(); err != nil {
+		return nil, err
+	}
+	if cs.hasStagedWrites(entry.spec.Store) {
+		return nil, errors.New("ERR_RYW: read-your-writes on uncommitted collection writes in an explicit transaction is not supported")
+	}
+
+	var cells []collCell
+	var found bool
+
+	explicit := (flags&collFlagExplicitTxn) != 0 || cs.explicitTxn
+	if explicit {
+		pr, err := cs.ensurePinnedRead(entry)
+		if err != nil {
+			return nil, err
+		}
+		if entry.useRowAPI && entry.version.Load() == pr.pinnedVersion {
+			vals, ok, gerr := entry.col.GetRow(pkBytes, cs.rowValScratch[:0])
+			if gerr != nil {
+				return nil, gerr
+			}
+			cs.rowValScratch = vals[:0]
+			found = ok
+			if found {
+				cells = make([]collCell, len(entry.spec.Columns))
+				for i, c := range entry.spec.Columns {
+					cells[i] = rowValueToCell(c, vals[i])
+				}
+			}
+		} else {
+			resp, ferr := pr.view.FetchDocumentsByID([][]byte{pkBytes}, collections.DocumentFetchOptions{})
+			if ferr != nil {
+				return nil, ferr
+			}
+			if len(resp.Results) == 1 && resp.Results[0].Found {
+				found = true
+				cells, err = cs.decodeStoredDocumentForEntry(entry, resp.Results[0].Document)
+				if err != nil {
+					return nil, err
+				}
+			}
+		}
+	} else if entry.useRowAPI {
+		vals, ok, gerr := entry.col.GetRow(pkBytes, cs.rowValScratch[:0])
+		if gerr != nil {
+			return nil, gerr
+		}
+		cs.rowValScratch = vals[:0]
+		found = ok
+		if found {
+			cells = make([]collCell, len(entry.spec.Columns))
+			for i, c := range entry.spec.Columns {
+				cells[i] = rowValueToCell(c, vals[i])
+			}
+		}
+	} else {
+		raw, gerr := entry.col.Get(pkBytes)
+		if gerr != nil {
+			return nil, gerr
+		}
+		if raw != nil {
+			found = true
+			cells, err = cs.decodeStoredDocumentForEntry(entry, raw)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	if !found {
+		return append(out, 0), nil
+	}
+	out = append(out, 1)
+
+	if projMask == 0 {
+		types := make([]byte, len(entry.spec.Columns))
+		for i, c := range entry.spec.Columns {
+			types[i] = c.Type
+		}
+		return appendEncodedWireRow(out, types, cells), nil
+	}
+	var types []byte
+	var projCells []collCell
+	for i, c := range entry.spec.Columns {
+		if i < 64 && (projMask&(1<<uint(i))) != 0 {
+			types = append(types, c.Type)
+			projCells = append(projCells, cells[i])
+		}
+	}
+	return appendEncodedWireRow(out, types, projCells), nil
+}
+
+func (cs *collSession) handleMutBatch(p []byte, out []byte) ([]byte, error) {
+	if len(p) < 9 {
+		return nil, errBadRequest
+	}
+	handle := le.Uint32(p[:4])
+	flags := p[4]
+	numOps := le.Uint32(p[5:9])
+	p = p[9:]
+	if numOps == 0 || numOps > 4096 {
+		return nil, errBadRequest
+	}
+	entry, err := cs.lookupHandle(handle)
+	if err != nil {
+		return nil, err
+	}
+	pkType := entry.spec.Columns[entry.spec.PKIdx].Type
+	explicit := (flags&collFlagExplicitTxn) != 0 || cs.explicitTxn
+
+	ops := make([]stagedMutOp, 0, numOps)
+	var batchBytes int64
+	for i := uint32(0); i < numOps; i++ {
+		if len(p) < 1 {
+			return nil, errBadRequest
+		}
+		opType := p[0]
+		p = p[1:]
+		switch opType {
+		case collMutInsert:
+			cells, rest, approx, derr := decodeWireRow(p, entry.spec.Columns)
+			if derr != nil {
+				return nil, derr
+			}
+			pk, perr := encodePKBytes(pkType, cells[entry.spec.PKIdx])
+			if perr != nil {
+				return nil, perr
+			}
+			p = rest
+			batchBytes += approx + int64(len(pk)) + 64
+			ops = append(ops, stagedMutOp{op: collMutInsert, newPK: pk, cells: cells})
+		case collMutUpdate:
+			oldPK, rest, perr := readPKWire(p, pkType)
+			if perr != nil {
+				return nil, perr
+			}
+			if len(rest) < 8 {
+				return nil, errBadRequest
+			}
+			changedMask := le.Uint64(rest[:8])
+			rest = rest[8:]
+			cells, rest, approx, derr := decodeWireRow(rest, entry.spec.Columns)
+			if derr != nil {
+				return nil, derr
+			}
+			newPK, perr := encodePKBytes(pkType, cells[entry.spec.PKIdx])
+			if perr != nil {
+				return nil, perr
+			}
+			p = rest
+			batchBytes += approx + int64(len(oldPK)+len(newPK)) + 64
+			ops = append(ops, stagedMutOp{op: collMutUpdate, oldPK: oldPK, newPK: newPK, changedMask: changedMask, cells: cells})
+		case collMutDelete:
+			oldPK, rest, perr := readPKWire(p, pkType)
+			if perr != nil {
+				return nil, perr
+			}
+			p = rest
+			batchBytes += int64(len(oldPK)) + 32
+			ops = append(ops, stagedMutOp{op: collMutDelete, oldPK: oldPK})
+		default:
+			return nil, errBadRequest
+		}
+	}
+	if len(p) != 0 {
+		return nil, errBadRequest
+	}
+
+	if explicit {
+		cs.explicitTxn = true
+		if cs.stagedBytes+batchBytes > collMaxStagingBytes {
+			return nil, fmt.Errorf("ERR_STAGING_LIMIT: explicit transaction staging buffer exceeded 64 MiB limit")
+		}
+		st, ok := cs.staged[entry.spec.Store]
+		if !ok {
+			st = &stagedCollectionTxn{entry: entry}
+			cs.staged[entry.spec.Store] = st
+		}
+		st.ops = append(st.ops, ops...)
+		cs.stagedBytes += batchBytes
+		return le.AppendUint32(out, numOps), nil
+	}
+
+	allInserts := (flags & 0x02) == 0
+	if allInserts {
+		for _, op := range ops {
+			if op.op != collMutInsert {
+				allInserts = false
+				break
+			}
+		}
+	}
+	if allInserts {
+		if cs.streamEntry != nil && cs.streamEntry != entry {
+			if err := cs.flushStreamInserts(); err != nil {
+				return nil, err
+			}
+		}
+		cs.streamEntry = entry
+		cs.streamOps = append(cs.streamOps, ops...)
+		cs.streamBytes += batchBytes
+		if len(cs.streamOps) >= collStreamFlushRows || cs.streamBytes >= collStreamFlushBytes {
+			if err := cs.flushStreamInserts(); err != nil {
+				return nil, err
+			}
+		}
+		return le.AppendUint32(out, numOps), nil
+	}
+
+	if err := cs.flushStreamInserts(); err != nil {
+		return nil, err
+	}
+	if err := cs.applyOpsToCollection(entry, ops); err != nil {
+		return nil, err
+	}
+	cs.dirtyCols[entry.spec.Store] = entry
+	entry.version.Add(1)
+	if (flags & 0x02) != 0 {
+		if err := entry.col.Flush(); err != nil {
+			return nil, err
+		}
+		if _, err := cs.owner.colMgr.SyncForStandaloneWriteConcern(); err != nil {
+			return nil, err
+		}
+		delete(cs.dirtyCols, entry.spec.Store)
+	}
+	return le.AppendUint32(out, numOps), nil
+}
+
+func mapCollectionWriteErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, collections.ErrDocumentExists) {
+		return fmt.Errorf("ERR_DUP: %w", err)
+	}
+	return err
+}
+
+func (cs *collSession) applyOpsToCollection(entry *collEntry, ops []stagedMutOp) error {
+	// Batch contiguous INSERTs and contiguous DELETEs for maximum throughput
+	// (crucial for EngineRow 4 KiB COPY throughput via InsertRowBatch!).
+	i := 0
+	for i < len(ops) {
+		switch ops[i].op {
+		case collMutInsert:
+			j := i
+			for j < len(ops) && ops[j].op == collMutInsert {
+				j++
+			}
+			ids := make([][]byte, j-i)
+			if entry.useRowAPI {
+				rows := make([][]collections.RowValue, j-i)
+				numCols := len(entry.spec.Columns)
+				flat := make([]collections.RowValue, (j-i)*numCols)
+				for k := 0; k < j-i; k++ {
+					ids[k] = ops[i+k].newPK
+					row := flat[k*numCols : (k+1)*numCols]
+					for ci, col := range entry.spec.Columns {
+						row[ci] = cellToRowValue(col, ops[i+k].cells[ci])
+					}
+					rows[k] = row
+				}
+				if _, err := entry.col.InsertRowBatch(ids, rows); err != nil {
+					return mapCollectionWriteErr(err)
+				}
+			} else {
+				docs := make([][]byte, j-i)
+				for k := 0; k < j-i; k++ {
+					ids[k] = ops[i+k].newPK
+					doc, err := encodeCellsToJSON(entry.spec.Columns, ops[i+k].cells)
+					if err != nil {
+						return err
+					}
+					docs[k] = doc
+				}
+				if err := insertJSONDocs(entry, ids, docs); err != nil {
+					return mapCollectionWriteErr(err)
+				}
+			}
+			i = j
+
+		case collMutDelete:
+			j := i
+			for j < len(ops) && ops[j].op == collMutDelete {
+				j++
+			}
+			ids := make([][]byte, j-i)
+			for k := 0; k < j-i; k++ {
+				ids[k] = ops[i+k].oldPK
+			}
+			if _, err := entry.col.DeleteBatch(ids); err != nil {
+				return err
+			}
+			i = j
+
+		case collMutUpdate:
+			op := ops[i]
+			pkChanged := !bytes.Equal(op.oldPK, op.newPK)
+			if entry.useRowAPI && !pkChanged {
+				patches := make([]collections.RowFieldPatch, 0, len(entry.spec.Columns))
+				for ci, col := range entry.spec.Columns {
+					if uint16(ci) == entry.spec.PKIdx {
+						continue
+					}
+					if op.changedMask != 0 && ci < 64 && (op.changedMask&(1<<uint(ci))) == 0 {
+						continue
+					}
+					patches = append(patches, collections.RowFieldPatch{
+						Column: col.Name,
+						Value:  cellToRowValue(col, op.cells[ci]),
+					})
+				}
+				if len(patches) > 0 {
+					if _, _, err := entry.col.PatchRow(op.oldPK, patches); err != nil {
+						return err
+					}
+				}
+			} else if !pkChanged {
+				doc, err := encodeCellsToJSON(entry.spec.Columns, op.cells)
+				if err != nil {
+					return err
+				}
+				if entry.isTemplateV1 {
+					deleted, derr := entry.col.DeleteDocument(op.oldPK)
+					if derr != nil {
+						return derr
+					}
+					if !deleted {
+						return errMissingRow
+					}
+					if err := insertJSONDocs(entry, [][]byte{op.newPK}, [][]byte{doc}); err != nil {
+						return mapCollectionWriteErr(err)
+					}
+				} else {
+					matched, err := entry.col.Replace(op.oldPK, doc)
+					if err != nil {
+						return err
+					}
+					if !matched {
+						return errMissingRow
+					}
+				}
+			} else {
+				// PK changed: delete old, insert new.
+				deleted, err := entry.col.DeleteDocument(op.oldPK)
+				if err != nil {
+					return err
+				}
+				if !deleted {
+					return errMissingRow
+				}
+				if entry.useRowAPI {
+					row := make([]collections.RowValue, len(entry.spec.Columns))
+					for ci, col := range entry.spec.Columns {
+						row[ci] = cellToRowValue(col, op.cells[ci])
+					}
+					if _, err := entry.col.InsertRowBatch([][]byte{op.newPK}, [][]collections.RowValue{row}); err != nil {
+						return mapCollectionWriteErr(err)
+					}
+				} else {
+					doc, err := encodeCellsToJSON(entry.spec.Columns, op.cells)
+					if err != nil {
+						return err
+					}
+					if err := insertJSONDocs(entry, [][]byte{op.newPK}, [][]byte{doc}); err != nil {
+						return mapCollectionWriteErr(err)
+					}
+				}
+			}
+			i++
+		}
+	}
+	return nil
+}
+
+func (cs *collSession) handleTxnEnd(p []byte, out []byte) ([]byte, error) {
+	if len(p) != 1 {
+		return nil, errBadRequest
+	}
+	commit := p[0] != 0
+	cs.closeAllCursors()
+	cs.closeAllPinnedReads()
+
+	if !commit {
+		cs.streamEntry = nil
+		cs.streamOps = nil
+		cs.streamBytes = 0
+		clear(cs.staged)
+		cs.stagedBytes = 0
+		clear(cs.dirtyCols)
+		cs.explicitTxn = false
+		return out, nil
+	}
+
+	if err := cs.flushStreamInserts(); err != nil {
+		return nil, err
+	}
+
+	// Commit staged explicit-txn writes atomically per collection.
+	appliedAny := false
+	for store, st := range cs.staged {
+		if len(st.ops) == 0 {
+			continue
+		}
+		if err := cs.applyOpsToCollection(st.entry, st.ops); err != nil {
+			clear(cs.staged)
+			cs.stagedBytes = 0
+			cs.explicitTxn = false
+			return nil, err
+		}
+		st.entry.version.Add(1)
+		cs.dirtyCols[store] = st.entry
+		appliedAny = true
+	}
+	clear(cs.staged)
+	cs.stagedBytes = 0
+	cs.explicitTxn = false
+
+	// Flush and sync all dirty collections (both autocommit COPY/DML and explicit txn).
+	if len(cs.dirtyCols) > 0 || appliedAny {
+		for _, entry := range cs.dirtyCols {
+			if err := entry.col.Flush(); err != nil {
+				clear(cs.dirtyCols)
+				return nil, err
+			}
+		}
+		if _, err := cs.owner.colMgr.SyncForStandaloneWriteConcern(); err != nil {
+			clear(cs.dirtyCols)
+			return nil, err
+		}
+		clear(cs.dirtyCols)
+	}
+	return out, nil
+}
+
+// --- Query / Aggregate / Vector ANN Execution ---
+
+type wireAggOutSpec struct {
+	op       byte
+	colIdx   uint16
+	outType  byte
+	jsonPath string
+}
+
+func fieldPathForCol(spec fdwTableSpec, colIdx uint16, jsonPath string) (string, error) {
+	if int(colIdx) >= len(spec.Columns) {
+		return "", fmt.Errorf("invalid column index %d", colIdx)
+	}
+	base := spec.Columns[colIdx].Name
+	if jsonPath == "" {
+		return base, nil
+	}
+	return base + "." + jsonPath, nil
+}
+
+func mapRouteName(route query.RouteKind, isAgg bool, isVector bool, hasFilter bool) string {
+	switch route {
+	case query.RouteColumnSidecar:
+		if isAgg {
+			return "collection_column_agg"
+		}
+		return "collection_column_scan"
+	case query.RouteCoveringIndex:
+		if isAgg {
+			return "collection_covering_index_agg"
+		}
+		return "collection_covering_index_scan"
+	case query.RouteVectorFilteredANN:
+		if hasFilter {
+			return "collection_vector_filtered_ann"
+		}
+		return "collection_vector_ann"
+	case query.RouteLateMaterializedTopN:
+		return "collection_topn_scan"
+	case query.RouteIndexedRowScan:
+		return "collection_index_scan"
+	default:
+		if isVector {
+			if hasFilter {
+				return "collection_vector_filtered_ann"
+			}
+			return "collection_vector_ann"
+		}
+		if isAgg {
+			return "collection_agg"
+		}
+		return "collection_scan"
+	}
+}
+
+func (cs *collSession) handleQueryOpen(p []byte, out []byte) ([]byte, error) {
+	if len(p) < 7 {
+		return nil, errBadRequest
+	}
+	handle := le.Uint32(p[:4])
+	flags := p[4]
+	numProj := int(le.Uint16(p[5:7]))
+	p = p[7:]
+
+	entry, err := cs.lookupHandle(handle)
+	if err != nil {
+		return nil, err
+	}
+	explainOnly := (flags & collQueryFlagExplainOnly) != 0
+	isAgg := (flags & collQueryFlagIsAgg) != 0
+	isVector := (flags & collQueryFlagIsVector) != 0
+
+	if !explainOnly {
+		if err := cs.flushStreamInserts(); err != nil {
+			return nil, err
+		}
+	}
+	if !explainOnly && cs.hasStagedWrites(entry.spec.Store) {
+		return nil, errors.New("ERR_RYW: read-your-writes on uncommitted collection writes in an explicit transaction is not supported")
+	}
+
+	var projCols []uint16
+	var aggSpecs []wireAggOutSpec
+	var outTypes []byte
+
+	if isAgg {
+		if numProj <= 0 || numProj > 64 {
+			return nil, errBadRequest
+		}
+		aggSpecs = make([]wireAggOutSpec, numProj)
+		outTypes = make([]byte, numProj)
+		for i := 0; i < numProj; i++ {
+			if len(p) < 4 {
+				return nil, errBadRequest
+			}
+			op := p[0]
+			colIdx := le.Uint16(p[1:3])
+			outType := p[3]
+			p = p[4:]
+			jpath, rest, rerr := readU16Str(p)
+			if rerr != nil {
+				return nil, rerr
+			}
+			p = rest
+			aggSpecs[i] = wireAggOutSpec{op: op, colIdx: colIdx, outType: outType, jsonPath: jpath}
+			outTypes[i] = outType
+		}
+	} else {
+		if numProj < 0 || numProj > 256 || len(p) < numProj*2 {
+			return nil, errBadRequest
+		}
+		projCols = make([]uint16, numProj)
+		outTypes = make([]byte, numProj)
+		for i := 0; i < numProj; i++ {
+			ci := le.Uint16(p[:2])
+			p = p[2:]
+			projCols[i] = ci
+			if ci == collColScore {
+				outTypes[i] = colTypeFloat8
+			} else if int(ci) < len(entry.spec.Columns) {
+				outTypes[i] = entry.spec.Columns[ci].Type
+			} else {
+				return nil, errBadRequest
+			}
+		}
+	}
+
+	// Read WHERE predicates.
+	if len(p) < 2 {
+		return nil, errBadRequest
+	}
+	numPreds := int(le.Uint16(p[:2]))
+	p = p[2:]
+	var filterExpr *query.Expr
+	for i := 0; i < numPreds; i++ {
+		if len(p) < 2 {
+			return nil, errBadRequest
+		}
+		colIdx := le.Uint16(p[:2])
+		p = p[2:]
+		jpath, rest, rerr := readU16Str(p)
+		if rerr != nil {
+			return nil, rerr
+		}
+		p = rest
+		if len(p) < 2 {
+			return nil, errBadRequest
+		}
+		predOp := p[0]
+		litType := p[1]
+		p = p[2:]
+
+		var lit query.Value
+		switch litType {
+		case collLitNone:
+		case collLitInt64:
+			if len(p) < 8 {
+				return nil, errBadRequest
+			}
+			lit = query.Int64Value(int64(le.Uint64(p[:8])))
+			p = p[8:]
+		case collLitFloat64:
+			if len(p) < 8 {
+				return nil, errBadRequest
+			}
+			lit = query.Float64Value(math.Float64frombits(le.Uint64(p[:8])))
+			p = p[8:]
+		case collLitBool:
+			if len(p) < 1 {
+				return nil, errBadRequest
+			}
+			lit = query.BoolValue(p[0] != 0)
+			p = p[1:]
+		case collLitText:
+			b, rest, rerr := readU32Bytes(p)
+			if rerr != nil {
+				return nil, rerr
+			}
+			lit = query.StringValue(string(b))
+			p = rest
+		default:
+			return nil, errBadRequest
+		}
+
+		fpath, ferr := fieldPathForCol(entry.spec, colIdx, jpath)
+		if ferr != nil {
+			return nil, ferr
+		}
+		var pred *query.Expr
+		switch predOp {
+		case collPredEq:
+			pred = query.Eq(query.Field(fpath), query.Lit(lit))
+		case collPredNeq:
+			pred = query.Neq(query.Field(fpath), query.Lit(lit))
+		case collPredLt:
+			pred = query.Lt(query.Field(fpath), query.Lit(lit))
+		case collPredLte:
+			pred = query.Lte(query.Field(fpath), query.Lit(lit))
+		case collPredGt:
+			pred = query.Gt(query.Field(fpath), query.Lit(lit))
+		case collPredGte:
+			pred = query.Gte(query.Field(fpath), query.Lit(lit))
+		case collPredIsNull:
+			pred = query.IsNull(query.Field(fpath))
+		case collPredIsNotNull:
+			pred = query.IsNotNull(query.Field(fpath))
+		default:
+			return nil, errBadRequest
+		}
+		if filterExpr == nil {
+			filterExpr = pred
+		} else {
+			filterExpr = query.And(filterExpr, pred)
+		}
+	}
+
+	// Read ORDER BY specs.
+	if len(p) < 2 {
+		return nil, errBadRequest
+	}
+	numOrders := int(le.Uint16(p[:2]))
+	p = p[2:]
+	orders := make([]query.OrderBySpec, 0, numOrders)
+	for i := 0; i < numOrders; i++ {
+		if len(p) < 2 {
+			return nil, errBadRequest
+		}
+		colIdx := le.Uint16(p[:2])
+		p = p[2:]
+		jpath, rest, rerr := readU16Str(p)
+		if rerr != nil {
+			return nil, rerr
+		}
+		if len(rest) < 1 {
+			return nil, errBadRequest
+		}
+		oflags := rest[0]
+		p = rest[1:]
+		fpath, ferr := fieldPathForCol(entry.spec, colIdx, jpath)
+		if ferr != nil {
+			return nil, ferr
+		}
+		orders = append(orders, query.OrderBySpec{
+			Field:     fpath,
+			Desc:      (oflags & 0x01) != 0,
+			NullsLast: (oflags & 0x02) != 0,
+		})
+	}
+
+	if len(p) < 16 {
+		return nil, errBadRequest
+	}
+	limitVal := int64(le.Uint64(p[:8]))
+	offsetVal := int64(le.Uint64(p[8:16]))
+	p = p[16:]
+	if offsetVal < 0 {
+		return nil, errBadRequest
+	}
+
+	var vecSpec *query.VectorSearchSpec
+	var vecMetric collections.VectorMetric
+	if isVector {
+		if len(p) < 2 {
+			return nil, errBadRequest
+		}
+		vecColIdx := le.Uint16(p[:2])
+		p = p[2:]
+		metricStr, rest, rerr := readU16Str(p)
+		if rerr != nil {
+			return nil, rerr
+		}
+		p = rest
+		if len(p) < 8 {
+			return nil, errBadRequest
+		}
+		topK := int(le.Uint32(p[:4]))
+		dim := int(le.Uint32(p[4:8]))
+		p = p[8:]
+		if dim <= 0 || len(p) != dim*4 {
+			return nil, errBadRequest
+		}
+		if int(vecColIdx) >= len(entry.spec.Columns) || entry.spec.Columns[vecColIdx].Name != entry.spec.VectorCol {
+			return nil, errors.New("ERR_UNSUPPORTED: vector search column does not match table vector_col")
+		}
+		if entry.vectorIndexName == "" {
+			return nil, errors.New("ERR_UNSUPPORTED: table has no vector index")
+		}
+		m, _, merr := parseVectorMetricOpt(metricStr)
+		if merr != nil {
+			return nil, merr
+		}
+		if m != entry.vectorMetric {
+			return nil, fmt.Errorf("ERR_UNSUPPORTED: query vector metric %q does not match index metric %q", m, entry.vectorMetric)
+		}
+		vecMetric = m
+		qvec := make([]float32, dim)
+		for k := 0; k < dim; k++ {
+			qvec[k] = math.Float32frombits(le.Uint32(p[:4]))
+			p = p[4:]
+		}
+		if topK <= 0 {
+			topK = 10
+		}
+		vecSpec = &query.VectorSearchSpec{
+			IndexName: entry.vectorIndexName,
+			Query:     qvec,
+			TopK:      topK,
+		}
+	} else if len(p) != 0 {
+		return nil, errBadRequest
+	}
+
+	plan := query.QueryPlan{
+		CollectionName: entry.spec.Store,
+		Filter:         filterExpr,
+		VectorSearch:   vecSpec,
+		OrderBy:        orders,
+		Offset:         int(offsetVal),
+	}
+	if limitVal >= 0 {
+		plan.Limit = int(limitVal)
+	}
+
+	// Track output remapping for GROUP BY (query puts Keys first, Aggs second).
+	var aggOutOrder []int
+	if isAgg {
+		var keys []query.NamedExpr
+		var aggs []query.AggSpec
+		keyIndexBySpec := make([]int, len(aggSpecs))
+		aggIndexBySpec := make([]int, len(aggSpecs))
+		for i, sp := range aggSpecs {
+			keyIndexBySpec[i] = -1
+			aggIndexBySpec[i] = -1
+			if sp.op == collAggGroupKey {
+				fpath, ferr := fieldPathForCol(entry.spec, sp.colIdx, sp.jsonPath)
+				if ferr != nil {
+					return nil, ferr
+				}
+				keyIndexBySpec[i] = len(keys)
+				keys = append(keys, query.NamedExpr{Name: fpath, Expr: query.Field(fpath)})
+			} else {
+				var qop query.AggOp
+				switch sp.op {
+				case collAggCountStar:
+					qop = query.AggCountStar
+				case collAggCount:
+					qop = query.AggCount
+				case collAggSum:
+					qop = query.AggSum
+				case collAggMin:
+					qop = query.AggMin
+				case collAggMax:
+					qop = query.AggMax
+				case collAggAvg:
+					qop = query.AggAvg
+				default:
+					return nil, errBadRequest
+				}
+				var expr *query.Expr
+				if qop != query.AggCountStar {
+					fpath, ferr := fieldPathForCol(entry.spec, sp.colIdx, sp.jsonPath)
+					if ferr != nil {
+						return nil, ferr
+					}
+					expr = query.Field(fpath)
+				}
+				aggIndexBySpec[i] = len(aggs)
+				aggs = append(aggs, query.AggSpec{
+					Name: fmt.Sprintf("agg_%d", i),
+					Op:   qop,
+					Expr: expr,
+				})
+			}
+		}
+		plan.GroupBy = &query.GroupBySpec{Keys: keys, Aggs: aggs}
+		aggOutOrder = make([]int, len(aggSpecs))
+		for i := range aggSpecs {
+			if keyIndexBySpec[i] >= 0 {
+				aggOutOrder[i] = keyIndexBySpec[i]
+			} else {
+				aggOutOrder[i] = len(keys) + aggIndexBySpec[i]
+			}
+		}
+	} else {
+		postProj := make([]query.NamedExpr, len(projCols))
+		for i, ci := range projCols {
+			if ci == collColScore {
+				postProj[i] = query.NamedExpr{Name: "_score", Expr: query.Field("_score")}
+			} else {
+				cname := entry.spec.Columns[ci].Name
+				postProj[i] = query.NamedExpr{Name: cname, Expr: query.Field(cname)}
+			}
+		}
+		plan.PostProject = postProj
+	}
+
+	qOpts := query.QueryOptions{
+		NullSemantics: query.NullSemanticsSQL,
+	}
+	cp, err := query.Compile(entry.col, cs.owner.colMgr, plan, qOpts)
+	if err != nil {
+		return nil, fmt.Errorf("ERR_UNSUPPORTED: %w", err)
+	}
+	explain := cp.Explain()
+	routeName := mapRouteName(explain.Route, isAgg, isVector, filterExpr != nil)
+
+	// Return routeName first.
+	out = le.AppendUint16(out, uint16(len(routeName)))
+	out = append(out, routeName...)
+	if explainOnly {
+		return out, nil
+	}
+
+	ctx := context.Background()
+	var resultRows [][]collCell
+
+	// Special correctness path for vector search with an UNINDEXED WHERE filter:
+	// pre-filter document IDs via TreeDB/query, then execute SearchVectorIndexFiltered
+	// (with automatic RebuildVectorIndex fallback if online delta exceeded) so filtered
+	// top-K NEVER starves on selective unindexed predicates!
+	if isVector && filterExpr != nil && len(explain.PushedPredicates) < numPreds {
+		idPlan := query.QueryPlan{
+			CollectionName: entry.spec.Store,
+			Filter:         filterExpr,
+			PostProject:    []query.NamedExpr{{Name: "_id", Expr: query.Field("_id")}},
+		}
+		idCP, cerr := query.Compile(entry.col, cs.owner.colMgr, idPlan, qOpts)
+		if cerr != nil {
+			return nil, cerr
+		}
+		idRes, eerr := idCP.Execute(ctx)
+		if eerr != nil {
+			return nil, eerr
+		}
+		ids := make([][]byte, 0, len(idRes.Rows))
+		for _, r := range idRes.Rows {
+			if len(r.ID) > 0 {
+				ids = append(ids, r.ID)
+			} else if len(r.Values) > 0 && !r.Values[0].IsNullOrMissing() {
+				ids = append(ids, []byte(r.Values[0].AsString()))
+			}
+		}
+		if len(ids) > 0 {
+			allowSet := collections.NewSortedDocIDSet(ids)
+			vecOpts := collections.VectorIndexSearchOptions{
+				Context:          ctx,
+				IndexName:        entry.vectorIndexName,
+				Query:            vecSpec.Query,
+				TopK:             vecSpec.TopK,
+				IncludeDocuments: true,
+			}
+			vResp, verr := entry.col.SearchVectorIndexFiltered(ctx, vecOpts, allowSet)
+			if verr != nil && errors.Is(verr, collections.ErrVectorIndexSearchUnavailable) {
+				if _, rberr := entry.col.RebuildVectorIndex(entry.vectorIndexName); rberr == nil {
+					vResp, verr = entry.col.SearchVectorIndexFiltered(ctx, vecOpts, allowSet)
+				}
+			}
+			if verr != nil {
+				return nil, verr
+			}
+			// SearchVectorIndex returns descending similarity Score (higher = closer).
+			// Sort descending by Score (ascending distance), tie-breaking by ID.
+			slices.SortFunc(vResp.Results, func(a, b collections.VectorIndexSearchResult) int {
+				if a.Score > b.Score {
+					return -1
+				}
+				if a.Score < b.Score {
+					return 1
+				}
+				return bytes.Compare(a.ID, b.ID)
+			})
+			resultRows = make([][]collCell, 0, len(vResp.Results))
+			for _, hit := range vResp.Results {
+				fullCells, derr := cs.decodeStoredDocumentForEntry(entry, hit.Document)
+				if derr != nil {
+					return nil, derr
+				}
+				row := make([]collCell, len(projCols))
+				for i, ci := range projCols {
+					if ci == collColScore {
+						// Compute exact float64 distance matching metric for consistency.
+						row[i] = collCell{f64: exactVectorDistance(fullCells[vecColIndexByName(entry.spec, entry.spec.VectorCol)].vec, vecSpec.Query, vecMetric)}
+					} else {
+						row[i] = fullCells[ci]
+					}
+				}
+				resultRows = append(resultRows, row)
+			}
+		}
+	} else {
+		res, eerr := cp.Execute(ctx)
+		if eerr != nil && isVector && errors.Is(eerr, collections.ErrVectorIndexSearchUnavailable) {
+			if _, rberr := entry.col.RebuildVectorIndex(entry.vectorIndexName); rberr == nil {
+				res, eerr = cp.Execute(ctx)
+			}
+		}
+		if eerr != nil {
+			return nil, eerr
+		}
+		if isAgg && len(plan.GroupBy.Keys) == 0 && len(res.Rows) == 0 {
+			row := make([]collCell, len(outTypes))
+			for i, sp := range aggSpecs {
+				if sp.op == collAggCountStar || sp.op == collAggCount {
+					row[i] = collCell{i64: 0}
+				} else {
+					row[i] = collCell{isNull: true}
+				}
+			}
+			resultRows = [][]collCell{row}
+		} else {
+			resultRows = make([][]collCell, len(res.Rows))
+			for ri, qr := range res.Rows {
+				row := make([]collCell, len(outTypes))
+				if isAgg {
+					for i := range outTypes {
+						srcIdx := aggOutOrder[i]
+						if srcIdx >= len(qr.Values) {
+							row[i] = collCell{isNull: true}
+							continue
+						}
+						cell, cerr := queryValueToCell(outTypes[i], qr.Values[srcIdx])
+						if cerr != nil {
+							return nil, cerr
+						}
+						row[i] = cell
+					}
+				} else {
+					for i := range outTypes {
+						if i >= len(qr.Values) {
+							row[i] = collCell{isNull: true}
+							continue
+						}
+						cell, cerr := queryValueToCell(outTypes[i], qr.Values[i])
+						if cerr != nil {
+							return nil, cerr
+						}
+						if isVector && projCols[i] == collColScore && !cell.isNull {
+							cell.f64 = vectorScoreToDistance(cell.f64, vecMetric)
+						}
+						row[i] = cell
+					}
+				}
+				resultRows[ri] = row
+			}
+		}
+	}
+
+	cs.nextCursor++
+	cid := cs.nextCursor
+	cur := &collCursor{
+		id:       cid,
+		rows:     resultRows,
+		outTypes: outTypes,
+		pos:      0,
+		active:   true,
+	}
+	cs.cursors[cid] = cur
+
+	cidPos := len(out)
+	out = le.AppendUint64(out, cid)
+	out, terminal := cs.encodeCursorPage(out, cur)
+	if terminal {
+		le.PutUint64(out[cidPos:cidPos+8], 0)
+		delete(cs.cursors, cid)
+	}
+	return out, nil
+}
+
+func vecColIndexByName(spec fdwTableSpec, name string) int {
+	for i, c := range spec.Columns {
+		if c.Name == name {
+			return i
+		}
+	}
+	return 0
+}
+
+func vectorScoreToDistance(score float64, metric collections.VectorMetric) float64 {
+	switch metric {
+	case collections.VectorMetricCosine:
+		d := 1.0 - score
+		if d < 0 && d > -1e-7 {
+			d = 0
+		}
+		return d
+	case collections.VectorMetricL2:
+		d := -score
+		if d == 0 {
+			d = 0
+		}
+		return d
+	case collections.VectorMetricInnerProduct:
+		return -score
+	default:
+		return score
+	}
+}
+
+func exactVectorDistance(a, b []float32, metric collections.VectorMetric) float64 {
+	if len(a) != len(b) || len(a) == 0 {
+		return math.NaN()
+	}
+	switch metric {
+	case collections.VectorMetricCosine:
+		var normA, normB float64
+		for i := range a {
+			fa := float64(a[i])
+			fb := float64(b[i])
+			normA += fa * fa
+			normB += fb * fb
+		}
+		if normA == 0 || normB == 0 {
+			return math.NaN()
+		}
+		invA := 1.0 / math.Sqrt(normA)
+		invB := 1.0 / math.Sqrt(normB)
+		var sq float64
+		for i := range a {
+			d := float64(a[i])*invA - float64(b[i])*invB
+			sq += d * d
+		}
+		return 0.5 * sq
+	case collections.VectorMetricL2:
+		var sum float64
+		for i := range a {
+			d := float64(a[i]) - float64(b[i])
+			sum += d * d
+		}
+		return sum
+	case collections.VectorMetricInnerProduct:
+		var dot float64
+		for i := range a {
+			dot += float64(a[i]) * float64(b[i])
+		}
+		return -dot
+	default:
+		return math.NaN()
+	}
+}
+
+func (cs *collSession) encodeCursorPage(out []byte, cur *collCursor) ([]byte, bool) {
+	at := len(out)
+	out = le.AppendUint32(out, 0)
+	n := 0
+	const maxPageRows = 512
+	const maxPageBytes = 1 << 20
+	startLen := len(out)
+	for cur.pos < len(cur.rows) && n < maxPageRows && len(out)-startLen < maxPageBytes {
+		out = appendEncodedWireRow(out, cur.outTypes, cur.rows[cur.pos])
+		cur.pos++
+		n++
+	}
+	terminal := cur.pos >= len(cur.rows)
+	flags := uint32(n)
+	if terminal {
+		flags |= 1 << 31
+	}
+	le.PutUint32(out[at:at+4], flags)
+	return out, terminal
+}
+
+func (cs *collSession) handleQueryNext(p []byte, out []byte) ([]byte, error) {
+	if len(p) != 8 {
+		return nil, errBadRequest
+	}
+	cid := le.Uint64(p)
+	cur, ok := cs.cursors[cid]
+	if !ok || !cur.active {
+		return nil, errUnknownCursor
+	}
+	out, terminal := cs.encodeCursorPage(out, cur)
+	if terminal {
+		delete(cs.cursors, cid)
+	}
+	return out, nil
+}
+
+func (cs *collSession) handleQueryClose(p []byte, out []byte) ([]byte, error) {
+	if len(p) != 8 {
+		return nil, errBadRequest
+	}
+	delete(cs.cursors, le.Uint64(p))
+	return out, nil
+}
+
+func insertJSONDocs(entry *collEntry, ids, jsonDocs [][]byte) error {
+	if entry.isTemplateV1 {
+		var enc collections.TemplateV1Encoder
+		encoded := make([][]byte, len(jsonDocs))
+		for i, d := range jsonDocs {
+			b, err := enc.EncodeDocumentJSON(d)
+			if err != nil {
+				return err
+			}
+			encoded[i] = b
+		}
+		_, err := entry.col.InsertBatchWithTemplateV1Encoder(ids, encoded, &enc)
+		return err
+	}
+	_, err := entry.col.InsertBatch(ids, jsonDocs)
+	return err
+}

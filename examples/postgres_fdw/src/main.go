@@ -97,6 +97,8 @@ type readMeta struct {
 }
 
 type conn struct {
+	owner        *fdwOwner
+	coll         *collSession
 	db           *td.DB
 	tx           *td.ConditionalTxn
 	txBuf        td.ConditionalTxn
@@ -213,6 +215,9 @@ func (s *conn) beginBenchTxn() error {
 }
 
 func (s *conn) finish(commit bool) error {
+	if !commit && s.coll != nil {
+		s.coll.abort()
+	}
 	for i := range s.cursors {
 		if s.cursors[i].active {
 			s.closeSlot(i)
@@ -785,6 +790,9 @@ func (s *conn) dispatch(b []byte, out []byte) ([]byte, error) {
 		}
 		return out, s.finish(op == 'C')
 
+	case collOpPrefix:
+		return s.dispatchCollection(p, out)
+
 	default:
 		return nil, errBadRequest
 	}
@@ -908,6 +916,11 @@ func (s *conn) pageSlot(out []byte, slot int) ([]byte, bool, error) {
 }
 
 func session(c net.Conn, db *td.DB, secret string) {
+	sessionWithOwner(c, &fdwOwner{db: db}, secret)
+}
+
+func sessionWithOwner(c net.Conn, owner *fdwOwner, secret string) {
+	db := owner.db
 	defer c.Close()
 	if t, ok := c.(*net.TCPConn); ok {
 		if err := t.SetNoDelay(true); err != nil {
@@ -924,9 +937,10 @@ func session(c net.Conn, db *td.DB, secret string) {
 	}()
 
 	s := conn{
-		db:  db,
-		out: make([]byte, frameHeaderLen, 4096),
-		tmp: make([]byte, 0, 512),
+		owner: owner,
+		db:    db,
+		out:   make([]byte, frameHeaderLen, 4096),
+		tmp:   make([]byte, 0, 512),
 	}
 	defer s.finish(false)
 
@@ -1062,7 +1076,7 @@ func main() {
 	if len(secret) != 64 || *dir == "" || (*mode != "unix" && (*mode != "tcp" || !privateTCP(*address))) {
 		panic("private address and 64 hex-character session token required")
 	}
-	db, err := td.Open(defaultOwnerOptions(*dir))
+	owner, err := openFDWOwner(*dir)
 	if err != nil {
 		panic(err)
 	}
@@ -1089,13 +1103,13 @@ func main() {
 		select {
 		case slots <- struct{}{}:
 			wg.Add(1)
-			go func() { defer wg.Done(); defer func() { <-slots }(); session(c, db, secret) }()
+			go func() { defer wg.Done(); defer func() { <-slots }(); sessionWithOwner(c, owner, secret) }()
 		default:
 			_ = c.Close()
 		}
 	}
 	wg.Wait()
-	err = db.Close()
+	err = owner.Close()
 	fmt.Fprint(os.Stderr, "rpc_counts ")
 	for i := range counts {
 		if n := counts[i].Load(); n > 0 {

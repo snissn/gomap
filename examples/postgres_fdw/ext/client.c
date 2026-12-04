@@ -36,6 +36,7 @@ static uint64_t now_ns(void) {
 static int fd = -1;
 static WaitEventSet *rd_wes;
 static uint64_t seq;
+static uint64_t conn_gen = 1;
 static uint64_t next_local_cursor;
 static bool active = false, busy = false, oneshot = false, is_echo = false,
             pending_begin = false, has_mutated = false, point_retry = false;
@@ -181,6 +182,7 @@ static void drop(void) {
   if (fd >= 0)
     close(fd);
   fd = -1;
+  conn_gen++;
   rxpos = 0;
   rxlen = 0;
   active = false;
@@ -339,7 +341,7 @@ static bool rx_read(unsigned char *dst, size_t n, bool wait_first) {
 
 static char *frame(int typ, const void *data, size_t n) {
   unsigned char h[40] = {0};
-  char *fail = NULL;
+  char *volatile fail = NULL;
   if (fd < 0 || n > MAXFRAME - 40)
     return strdup("IPC not connected or oversized frame");
   uint64_t q = ++seq;
@@ -406,7 +408,7 @@ static char *dial(void) {
   const char *a = getenv("FDWIPC_ADDR"), *token = getenv("FDWIPC_SECRET");
   if (!a || !token || strlen(token) != 64)
     return strdup("private IPC endpoint is not configured");
-  int sock = -1;
+  int volatile sock = -1;
   int rc = -1;
   if (a[0] == '/') {
     struct sockaddr_un un = {.sun_family = AF_UNIX};
@@ -1091,4 +1093,23 @@ Datum treedb_ipc_probe(PG_FUNCTION_ARGS) {
                (unsigned long long)sends, (unsigned long long)recvs,
                (unsigned long long)waits, (unsigned long long)send_ns,
                (unsigned long long)recv_ns, (unsigned long long)wait_ns)));
+}
+
+uint64_t ipc_conn_generation(void) { return conn_gen; }
+
+char *ipc_raw_call(const void *req, size_t req_len,
+                   const unsigned char **out_body, size_t *out_len) {
+  if (fd < 0) {
+    char *e = dial();
+    if (e)
+      return e;
+  }
+  char *e = frame(3, req, req_len);
+  if (e)
+    return e;
+  if (out_body)
+    *out_body = buf;
+  if (out_len)
+    *out_len = bodylen;
+  return NULL;
 }
