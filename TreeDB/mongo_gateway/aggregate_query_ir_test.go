@@ -4878,3 +4878,80 @@ func TestMongoGatewayAggregateReviewFixesRound47(t *testing.T) {
 		}
 	})
 }
+
+func TestMongoGatewayAggregateReviewFixesRound48(t *testing.T) {
+	_, client, cleanup := startOfficialDriverServerWithOptions(t, collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	t.Run("NumericArrayIndexDoesNotInventMissingCandidate", func(t *testing.T) {
+		coll := client.Database("r48agg").Collection("num_idx")
+		if _, err := coll.InsertOne(ctx, bson.D{
+			{Key: "_id", Value: "a1"},
+			{Key: "a", Value: bson.A{bson.D{{Key: "b", Value: int32(1)}}}},
+		}); err != nil {
+			t.Fatalf("InsertOne: %v", err)
+		}
+		cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$match", Value: bson.D{{Key: "a.0.b", Value: nil}}}},
+			{{Key: "$set", Value: bson.D{{Key: "z", Value: int32(1)}}}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate: %v", err)
+		}
+		var rows []bson.M
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("All: %v", err)
+		}
+		if len(rows) != 0 {
+			t.Fatalf("expected {a:[{b:1}]} NOT to match a.0.b:null, got %+v", rows)
+		}
+	})
+
+	t.Run("LimitBeforeSortStaysOnLegacyRoute", func(t *testing.T) {
+		coll := client.Database("r48agg").Collection("lim_sort")
+		if _, err := coll.InsertMany(ctx, []any{
+			bson.D{{Key: "_id", Value: "a"}, {Key: "rank", Value: int32(2)}},
+			bson.D{{Key: "_id", Value: "b"}, {Key: "rank", Value: int32(1)}},
+		}); err != nil {
+			t.Fatalf("InsertMany: %v", err)
+		}
+		cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$limit", Value: 1}},
+			{{Key: "$sort", Value: bson.D{{Key: "rank", Value: 1}}}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate $limit->$sort: %v", err)
+		}
+		var rows []bson.M
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("All: %v", err)
+		}
+		if len(rows) != 1 {
+			t.Fatalf("expected 1 row for $limit->$sort, got %+v", rows)
+		}
+	})
+
+	t.Run("RejectLiteralNotAndInternalGroupAccumulator", func(t *testing.T) {
+		coll := client.Database("r48agg").Collection("rej_docs")
+		if _, err := coll.InsertOne(ctx, bson.D{{Key: "_id", Value: "r1"}, {Key: "rank", Value: int32(1)}}); err != nil {
+			t.Fatalf("InsertOne: %v", err)
+		}
+		if _, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$match", Value: bson.D{{Key: "rank", Value: bson.D{{Key: "$not", Value: int32(120)}}}}}},
+			{{Key: "$set", Value: bson.D{{Key: "z", Value: int32(1)}}}},
+		}); err == nil {
+			t.Fatalf("expected error for literal $not operand")
+		}
+		if _, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$group", Value: bson.D{
+				{Key: "_id", Value: "$rank"},
+				{Key: "__treedb_group_id", Value: bson.D{{Key: "$sum", Value: int32(1)}}},
+			}}},
+		}); err == nil {
+			t.Fatalf("expected error for accumulator named __treedb_group_id")
+		}
+	})
+}

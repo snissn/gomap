@@ -211,10 +211,11 @@ func filterHasArrayPredicateForPath(arrayKey string, plan findPlan, elemMatchPre
 	}
 	prefix := arrayKey + "."
 	for _, p := range plan.predicates {
-		if p.field == arrayKey && (p.negate || p.op == findPredicateNE || p.op == findPredicateNIN) {
+		onArray := p.field == arrayKey || strings.HasPrefix(p.field, prefix)
+		if onArray && (p.negate || p.op == findPredicateNE || p.op == findPredicateNIN) {
 			continue
 		}
-		if p.field == arrayKey || strings.HasPrefix(p.field, prefix) {
+		if onArray {
 			return true
 		}
 	}
@@ -1071,4 +1072,30 @@ func planExactIDKey(plan findPlan) ([]byte, bool) {
 		}
 	}
 	return nil, false
+}
+
+func updateDocumentHasPositionalOp(updateDoc wire.Document) bool {
+	elems, err := bson.Raw(updateDoc).Elements()
+	if err != nil {
+		return false
+	}
+	for _, opElem := range elems {
+		if !strings.HasPrefix(opElem.Key(), "$") {
+			continue
+		}
+		fieldsDoc, ok := opElem.Value().DocumentOK()
+		if !ok {
+			continue
+		}
+		fElems, err := fieldsDoc.Elements()
+		if err != nil {
+			continue
+		}
+		for _, fe := range fElems {
+			if _, kind, _, err := parsePositionalPath(fe.Key()); err == nil && kind != positionalNone {
+				return true
+			}
+		}
+	}
+	return false
 }

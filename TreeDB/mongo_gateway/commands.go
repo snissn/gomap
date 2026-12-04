@@ -2674,9 +2674,21 @@ func parseMongoUpdateItemInto(index int, update wire.Document, keyBuf []byte, fi
 			return mongoUpdateItem{}, mongoUpdateParseError{code: commandCodeFailedToParse, codeName: "FailedToParse", message: fmt.Sprintf("updates[%d]: %v", index, err)}
 		}
 	}
-	filter, elemMatchPreds, emErr := extractPositionalElemMatchFromFilter(filter)
-	if emErr != nil {
-		return mongoUpdateItem{}, mongoUpdateParseError{code: commandCodeBadValue, codeName: "BadValue", message: fmt.Sprintf("updates[%d]: %v", index, emErr)}
+	var elemMatchPreds []positionalElemMatchPredicate
+	var rawUpdateForPos wire.Document
+	if scannedOK && hasU {
+		if uDoc, ok := uVal.DocumentOK(); ok {
+			rawUpdateForPos = wire.Document(uDoc)
+		}
+	} else if uDoc, ok := bson.Raw(update).Lookup("u").DocumentOK(); ok {
+		rawUpdateForPos = wire.Document(uDoc)
+	}
+	if len(rawUpdateForPos) > 0 && updateDocumentHasPositionalOp(rawUpdateForPos) {
+		var emErr error
+		filter, elemMatchPreds, emErr = extractPositionalElemMatchFromFilter(filter)
+		if emErr != nil {
+			return mongoUpdateItem{}, mongoUpdateParseError{code: commandCodeBadValue, codeName: "BadValue", message: fmt.Sprintf("updates[%d]: %v", index, emErr)}
+		}
 	}
 	// Keep the long-standing scalar _id path allocation-light. Operator documents
 	// deliberately fall through to the find parser: {_id: {$eq: ...}} is an

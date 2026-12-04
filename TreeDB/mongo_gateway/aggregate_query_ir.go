@@ -878,6 +878,9 @@ func parseTextSearchStage(doc wire.Document) (*query.TextSearchSpec, *query.Expr
 				return fmt.Errorf("Mongo gateway $search text does not support option %q", te.Key())
 			}
 		}
+		if len(textPaths) == 0 {
+			return errors.New("Mongo gateway $search text clause requires path")
+		}
 		return nil
 	}
 	parsePhraseClause := func(v bson.RawValue) error {
@@ -916,6 +919,9 @@ func parseTextSearchStage(doc wire.Document) (*query.TextSearchSpec, *query.Expr
 			default:
 				return fmt.Errorf("Mongo gateway $search phrase does not support option %q", pe.Key())
 			}
+		}
+		if len(textPaths) == 0 {
+			return errors.New("Mongo gateway $search phrase clause requires path")
 		}
 		spec.Phrase = pq
 		return nil
@@ -989,6 +995,9 @@ func parseTextSearchStage(doc wire.Document) (*query.TextSearchSpec, *query.Expr
 							return nil, nil, nil, errors.New("Mongo gateway $search compound clause cannot mix search operators with filter fields")
 						}
 						if hasSearchOp {
+							if ce.Key() == "filter" {
+								return nil, nil, nil, errors.New("Mongo gateway $search compound.filter does not support scoring text or phrase clauses")
+							}
 							for _, se := range subElems {
 								switch se.Key() {
 								case "text":
@@ -1019,6 +1028,9 @@ func parseTextSearchStage(doc wire.Document) (*query.TextSearchSpec, *query.Expr
 	}
 	if !hasClause {
 		return nil, nil, nil, errors.New("Mongo gateway $search requires text or phrase clause")
+	}
+	if hasTextClause && hasPhraseClause {
+		return nil, nil, nil, errors.New("Mongo gateway $search does not support combining text and phrase clauses")
 	}
 	return spec, filterExpr, textPaths, nil
 }
@@ -1213,6 +1225,9 @@ func parseGroupStageWithOverrides(doc wire.Document, overrides map[string]*query
 		}
 
 		// Accumulator field
+		if key == "__treedb_group_id" || key == "__treedb_gid_obj" {
+			return nil, groupIDNone, bson.RawValue{}, nil, fmt.Errorf("Mongo gateway aggregate $group invalid accumulator field %q", key)
+		}
 		accDoc, ok := val.DocumentOK()
 		if !ok {
 			return nil, groupIDNone, bson.RawValue{}, nil, fmt.Errorf("Mongo gateway aggregate $group field %q must be an accumulator document", key)
@@ -1726,6 +1741,16 @@ func compileMongoFieldPredicate(field string, val bson.RawValue, postGroup bool)
 					}
 					pred = query.Eq(query.Call("ARRAY_LENGTH", fieldExpr), query.Lit(query.Int64Value(n)))
 				case "$not":
+					switch ov.Type {
+					case bson.TypeRegex:
+					case bson.TypeEmbeddedDocument:
+						notElems, nerr := ov.Document().Elements()
+						if nerr != nil || len(notElems) == 0 || !strings.HasPrefix(notElems[0].Key(), "$") {
+							return nil, fmt.Errorf("Mongo gateway $not on %q requires an operator document or regex", field)
+						}
+					default:
+						return nil, fmt.Errorf("Mongo gateway $not on %q requires an operator document or regex", field)
+					}
 					inner, err := compileMongoFieldPredicate(field, ov, postGroup)
 					if err != nil {
 						return nil, err
@@ -2288,6 +2313,7 @@ func (s *Server) compileQueryPlanForAggregate(
 			limitCap := maxScan
 			if limitCap <= 0 {
 				limitCap = 10000
+				baseOpts.MaxScanDocs = limitCap
 			}
 			compiled.plan.TextSearch.TopK = int(limitCap) + 1
 		}
@@ -2845,6 +2871,9 @@ func aggregatePipelineNeedsQueryIR(pipeline []wire.Document) bool {
 				return true
 			}
 		case "$sort":
+			if hasLimit {
+				return false
+			}
 			hasSort = true
 		case "$limit":
 			hasLimit = true

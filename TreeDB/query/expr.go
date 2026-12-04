@@ -2143,7 +2143,7 @@ func traverseBSONDocMongoPath(doc bsoncore.Document, parts []string, arena *Byte
 	}
 	rv, err := doc.LookupErr(parts[0])
 	if err != nil {
-		if flattenLeafArrays && *traversedArray {
+		if _, isIdx := parseNonNegArrayIndex(parts[0]); flattenLeafArrays && *traversedArray && !isIdx {
 			*out = append(*out, MissingValue())
 		}
 		return nil
@@ -2246,7 +2246,7 @@ func traverseValueMongoPath(v Value, parts []string, flattenLeafArrays bool, out
 				return
 			}
 		}
-		if flattenLeafArrays && *traversedArray {
+		if _, isIdx := parseNonNegArrayIndex(parts[0]); flattenLeafArrays && *traversedArray && !isIdx {
 			*out = append(*out, MissingValue())
 		}
 	case KindArray:
