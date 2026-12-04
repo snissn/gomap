@@ -1,0 +1,1202 @@
+package mongogateway
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"math"
+	"math/big"
+	"regexp"
+	"regexp/syntax"
+	"strings"
+	"sync"
+	"unicode/utf8"
+	"unsafe"
+
+	"github.com/snissn/gomap/TreeDB/collections"
+	"github.com/snissn/gomap/TreeDB/mongo_gateway/wire"
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
+)
+
+const (
+	mongoQueryMaxRegexPatternBytes = 1024
+	mongoQueryMaxRegexOptionsBytes = 16
+	mongoQueryMaxElemMatchDepth    = 8
+	mongoQueryMaxTypeChoices       = 64
+	mongoQueryMaxAllElements       = 256
+
+	regexCacheShardCount = 16
+	regexCacheShardCap   = 64
+)
+
+const (
+	regexFlagI uint8 = 1 << iota
+	regexFlagM
+	regexFlagS
+)
+
+type regexCacheKey struct {
+	flags   uint8
+	pattern string
+}
+
+type compiledRegexEntry struct {
+	re             *regexp.Regexp
+	pattern        string
+	flags          uint8
+	hasPrefix      bool
+	prefixLower    string
+	prefixUpper    string
+	prefixHasUpper bool
+	prefixLowerRaw bson.RawValue
+	prefixUpperRaw bson.RawValue
+}
+
+type regexCacheShard struct {
+	mu      sync.RWMutex
+	entries map[regexCacheKey]*compiledRegexEntry
+	ring    []regexCacheKey
+	next    int
+}
+
+var mongoRegexCache [regexCacheShardCount]regexCacheShard
+
+func hashRegexCacheKey(flags uint8, pattern string) uint32 {
+	var h uint32 = 2166136261
+	h ^= uint32(flags)
+	h *= 16777619
+	for i := 0; i < len(pattern); i++ {
+		h ^= uint32(pattern[i])
+		h *= 16777619
+	}
+	return h
+}
+
+func parseRegexOptions(options string) (uint8, error) {
+	if len(options) > mongoQueryMaxRegexOptionsBytes {
+		return 0, fmt.Errorf("Mongo gateway $regex $options exceeds %d bytes", mongoQueryMaxRegexOptionsBytes)
+	}
+	var flags uint8
+	for i := 0; i < len(options); i++ {
+		switch options[i] {
+		case 'i':
+			flags |= regexFlagI
+		case 'm':
+			flags |= regexFlagM
+		case 's':
+			flags |= regexFlagS
+		default:
+			return 0, fmt.Errorf("Mongo gateway $regex does not support option %q", string(options[i]))
+		}
+	}
+	return flags, nil
+}
+
+func compileCachedRegex(pattern, options string) (*compiledRegexEntry, error) {
+	if len(pattern) > mongoQueryMaxRegexPatternBytes {
+		return nil, fmt.Errorf("Mongo gateway $regex pattern exceeds %d bytes", mongoQueryMaxRegexPatternBytes)
+	}
+	flags, err := parseRegexOptions(options)
+	if err != nil {
+		return nil, err
+	}
+	shard := &mongoRegexCache[hashRegexCacheKey(flags, pattern)&(regexCacheShardCount-1)]
+	lookupKey := regexCacheKey{flags: flags, pattern: pattern}
+
+	shard.mu.RLock()
+	if shard.entries != nil {
+		if entry, ok := shard.entries[lookupKey]; ok {
+			shard.mu.RUnlock()
+			return entry, nil
+		}
+	}
+	shard.mu.RUnlock()
+
+	expr := pattern
+	if flags != 0 {
+		var flagBuf [6]byte
+		n := 0
+		flagBuf[n] = '('
+		n++
+		flagBuf[n] = '?'
+		n++
+		if flags&regexFlagI != 0 {
+			flagBuf[n] = 'i'
+			n++
+		}
+		if flags&regexFlagM != 0 {
+			flagBuf[n] = 'm'
+			n++
+		}
+		if flags&regexFlagS != 0 {
+			flagBuf[n] = 's'
+			n++
+		}
+		flagBuf[n] = ')'
+		n++
+		expr = string(flagBuf[:n]) + pattern
+	}
+	re, err := regexp.Compile(expr)
+	if err != nil {
+		return nil, fmt.Errorf("Mongo gateway invalid $regex pattern: %w", err)
+	}
+
+	ownedPattern := strings.Clone(pattern)
+	entry := &compiledRegexEntry{
+		re:      re,
+		pattern: ownedPattern,
+		flags:   flags,
+	}
+	if prefix, ok := extractAnchoredRegexPrefix(ownedPattern, flags); ok {
+		entry.hasPrefix = true
+		entry.prefixLower = prefix
+		entry.prefixLowerRaw = bson.RawValue{
+			Type:  bson.TypeString,
+			Value: bsoncore.AppendString(nil, prefix),
+		}
+		if upper, hasUpper := nextUTF8PrefixBound(prefix); hasUpper {
+			entry.prefixUpper = upper
+			entry.prefixHasUpper = true
+			entry.prefixUpperRaw = bson.RawValue{
+				Type:  bson.TypeString,
+				Value: bsoncore.AppendString(nil, upper),
+			}
+		}
+	}
+
+	storeKey := regexCacheKey{flags: flags, pattern: ownedPattern}
+	shard.mu.Lock()
+	if shard.entries == nil {
+		shard.entries = make(map[regexCacheKey]*compiledRegexEntry, regexCacheShardCap)
+		shard.ring = make([]regexCacheKey, 0, regexCacheShardCap)
+	}
+	if existing, ok := shard.entries[storeKey]; ok {
+		shard.mu.Unlock()
+		return existing, nil
+	}
+	if len(shard.ring) < regexCacheShardCap {
+		shard.ring = append(shard.ring, storeKey)
+	} else {
+		evict := shard.ring[shard.next]
+		delete(shard.entries, evict)
+		shard.ring[shard.next] = storeKey
+		shard.next = (shard.next + 1) % regexCacheShardCap
+	}
+	shard.entries[storeKey] = entry
+	shard.mu.Unlock()
+	return entry, nil
+}
+
+// extractAnchoredRegexPrefix extracts a leading case-sensitive literal prefix
+// from an anchored (^...) RE2 pattern suitable for a secondary index range
+// scan [prefix, nextUTF8PrefixBound(prefix)). Returns ("", false) whenever the
+// pattern is case-insensitive, multiline, unanchored, or starts with a
+// non-literal construct.
+func extractAnchoredRegexPrefix(pattern string, flags uint8) (string, bool) {
+	if flags&(regexFlagI|regexFlagM) != 0 || pattern == "" {
+		return "", false
+	}
+	re, err := syntax.Parse(pattern, syntax.Perl)
+	if err != nil {
+		return "", false
+	}
+	re = re.Simplify()
+	re = unwrapSyntaxCapture(re)
+	if re == nil || re.Op != syntax.OpConcat || len(re.Sub) < 2 {
+		return "", false
+	}
+	first := unwrapSyntaxCapture(re.Sub[0])
+	if first == nil || first.Op != syntax.OpBeginText {
+		return "", false
+	}
+	var b strings.Builder
+	for _, sub := range re.Sub[1:] {
+		if !appendLeadingSyntaxLiteral(&b, sub) {
+			break
+		}
+	}
+	if b.Len() == 0 {
+		return "", false
+	}
+	return b.String(), true
+}
+
+func unwrapSyntaxCapture(re *syntax.Regexp) *syntax.Regexp {
+	for re != nil && re.Op == syntax.OpCapture && len(re.Sub) == 1 {
+		re = re.Sub[0]
+	}
+	return re
+}
+
+func appendLeadingSyntaxLiteral(b *strings.Builder, sub *syntax.Regexp) bool {
+	if sub == nil {
+		return false
+	}
+	switch sub.Op {
+	case syntax.OpLiteral:
+		if sub.Flags&syntax.FoldCase != 0 {
+			return false
+		}
+		for _, r := range sub.Rune {
+			b.WriteRune(r)
+		}
+		return true
+	case syntax.OpEmptyMatch, syntax.OpBeginText:
+		return true
+	case syntax.OpCapture:
+		if len(sub.Sub) != 1 {
+			return false
+		}
+		return appendLeadingSyntaxLiteral(b, sub.Sub[0])
+	case syntax.OpConcat:
+		for _, child := range sub.Sub {
+			if !appendLeadingSyntaxLiteral(b, child) {
+				return false
+			}
+		}
+		return true
+	case syntax.OpPlus:
+		if len(sub.Sub) == 1 {
+			appendLeadingSyntaxLiteral(b, sub.Sub[0])
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+// nextUTF8PrefixBound returns the lexicographically smallest valid UTF-8
+// string strictly greater than every string having prefix. Returns ("", false)
+// only if prefix consists exclusively of utf8.MaxRune code points.
+func nextUTF8PrefixBound(prefix string) (string, bool) {
+	for len(prefix) > 0 {
+		r, size := utf8.DecodeLastRuneInString(prefix)
+		if r == utf8.RuneError && size == 1 {
+			b := prefix[len(prefix)-1]
+			if b < 0xff {
+				return prefix[:len(prefix)-1] + string(b+1), true
+			}
+			prefix = prefix[:len(prefix)-1]
+			continue
+		}
+		if r < utf8.MaxRune {
+			nextR := r + 1
+			if nextR >= 0xD800 && nextR <= 0xDFFF {
+				nextR = 0xE000
+			}
+			return prefix[:len(prefix)-size] + string(nextR), true
+		}
+		prefix = prefix[:len(prefix)-size]
+	}
+	return "", false
+}
+
+type findTier2Spec struct {
+	regex     *compiledRegexEntry
+	elemMatch *findElemMatchSpec
+	size      int64
+	typeMask  uint32
+	allItems  []findAllItem
+	modDiv    int64
+	modRem    int64
+}
+
+type findElemMatchSpec struct {
+	isScalar    bool
+	scalarPreds []findPredicate
+	docPlan     findPlan
+}
+
+type findAllItemKind uint8
+
+const (
+	findAllItemValue findAllItemKind = iota + 1
+	findAllItemElemMatch
+	findAllItemRegex
+)
+
+type findAllItem struct {
+	kind      findAllItemKind
+	value     bson.RawValue
+	elemMatch *findElemMatchSpec
+	regex     *compiledRegexEntry
+}
+
+func predicateHasRegexPrefixRange(pred findPredicate) bool {
+	return !pred.negate && pred.op == findPredicateRegex && pred.tier2 != nil && pred.tier2.regex != nil && pred.tier2.regex.hasPrefix
+}
+
+func regexPrefixIndexRangeBounds(pred findPredicate, valueType collections.IndexValueType) (lower indexRangeCandidateBound, upper indexRangeCandidateBound, hasUpper bool, ok bool) {
+	if !predicateHasRegexPrefixRange(pred) {
+		return indexRangeCandidateBound{}, indexRangeCandidateBound{}, false, false
+	}
+	entry := pred.tier2.regex
+	switch valueType {
+	case collections.IndexValueString:
+		lower = indexRangeCandidateBound{value: entry.prefixLower, inclusive: true, set: true}
+		if entry.prefixHasUpper {
+			upper = indexRangeCandidateBound{value: entry.prefixUpper, inclusive: false, set: true}
+			hasUpper = true
+		}
+		return lower, upper, hasUpper, true
+	case collections.IndexValueBSONOrderedV2:
+		lower = indexRangeCandidateBound{value: entry.prefixLowerRaw, inclusive: true, set: true}
+		if entry.prefixHasUpper {
+			upper = indexRangeCandidateBound{value: entry.prefixUpperRaw, inclusive: false, set: true}
+			hasUpper = true
+		}
+		return lower, upper, hasUpper, true
+	default:
+		return indexRangeCandidateBound{}, indexRangeCandidateBound{}, false, false
+	}
+}
+
+func cloneFindTier2Spec(in *findTier2Spec) *findTier2Spec {
+	if in == nil {
+		return nil
+	}
+	out := *in
+	if in.elemMatch != nil {
+		out.elemMatch = cloneFindElemMatchSpec(in.elemMatch)
+	}
+	if len(in.allItems) > 0 {
+		out.allItems = make([]findAllItem, len(in.allItems))
+		for i, item := range in.allItems {
+			out.allItems[i] = item
+			if item.kind == findAllItemValue {
+				out.allItems[i].value.Value = bytes.Clone(item.value.Value)
+			}
+			if item.elemMatch != nil {
+				out.allItems[i].elemMatch = cloneFindElemMatchSpec(item.elemMatch)
+			}
+		}
+	}
+	return &out
+}
+
+func cloneFindElemMatchSpec(in *findElemMatchSpec) *findElemMatchSpec {
+	if in == nil {
+		return nil
+	}
+	out := &findElemMatchSpec{isScalar: in.isScalar}
+	if in.isScalar {
+		out.scalarPreds = cloneFindPredicatesForCursor(in.scalarPreds)
+	} else {
+		out.docPlan = cloneFindPlanForCursor(in.docPlan)
+	}
+	return out
+}
+
+func findTier2SpecRetainedBytes(spec *findTier2Spec, addString func(string)) int {
+	if spec == nil {
+		return 0
+	}
+	total := int(unsafe.Sizeof(findTier2Spec{}))
+	if spec.regex != nil {
+		total += int(unsafe.Sizeof(compiledRegexEntry{}))
+		addString(spec.regex.pattern)
+		addString(spec.regex.prefixLower)
+		addString(spec.regex.prefixUpper)
+		total += len(spec.regex.prefixLowerRaw.Value) + len(spec.regex.prefixUpperRaw.Value)
+	}
+	if spec.elemMatch != nil {
+		total += findElemMatchSpecRetainedBytes(spec.elemMatch, addString)
+	}
+	if len(spec.allItems) > 0 {
+		total += len(spec.allItems) * int(unsafe.Sizeof(findAllItem{}))
+		for _, item := range spec.allItems {
+			total += len(item.value.Value)
+			if item.elemMatch != nil {
+				total += findElemMatchSpecRetainedBytes(item.elemMatch, addString)
+			}
+			if item.regex != nil {
+				addString(item.regex.pattern)
+			}
+		}
+	}
+	return total
+}
+
+func findElemMatchSpecRetainedBytes(spec *findElemMatchSpec, addString func(string)) int {
+	if spec == nil {
+		return 0
+	}
+	total := int(unsafe.Sizeof(findElemMatchSpec{}))
+	if spec.isScalar {
+		total += findPredicatesRetainedBytes(spec.scalarPreds, addString)
+	} else {
+		total += findPlanCursorRetainedBytes(spec.docPlan)
+	}
+	return total
+}
+
+func parseSizeOperand(value bson.RawValue) (int64, error) {
+	switch value.Type {
+	case bson.TypeInt32:
+		v, ok := value.Int32OK()
+		if !ok || v < 0 {
+			return 0, errors.New("Mongo gateway $size must be a non-negative integer")
+		}
+		return int64(v), nil
+	case bson.TypeInt64:
+		v, ok := value.Int64OK()
+		if !ok || v < 0 {
+			return 0, errors.New("Mongo gateway $size must be a non-negative integer")
+		}
+		return v, nil
+	case bson.TypeDouble:
+		v, ok := value.DoubleOK()
+		if !ok {
+			return 0, errors.New("Mongo gateway $size must be a non-negative integer")
+		}
+		intVal, exact := exactInt64FromFloat64(v)
+		if !exact || intVal < 0 {
+			return 0, errors.New("Mongo gateway $size must be a non-negative integer")
+		}
+		return intVal, nil
+	default:
+		return 0, errors.New("Mongo gateway $size must be a non-negative integer")
+	}
+}
+
+func bsonTypeMaskForCode(code int64) (uint32, bool) {
+	switch code {
+	case 1: // double
+		return 1 << uint(bson.TypeDouble), true
+	case 2: // string
+		return 1 << uint(bson.TypeString), true
+	case 3: // object
+		return 1 << uint(bson.TypeEmbeddedDocument), true
+	case 4: // array
+		return 1 << uint(bson.TypeArray), true
+	case 5: // binData
+		return 1 << uint(bson.TypeBinary), true
+	case 7: // objectId
+		return 1 << uint(bson.TypeObjectID), true
+	case 8: // bool
+		return 1 << uint(bson.TypeBoolean), true
+	case 9: // date
+		return 1 << uint(bson.TypeDateTime), true
+	case 10: // null
+		return 1 << uint(bson.TypeNull), true
+	case 11: // regex
+		return 1 << uint(bson.TypeRegex), true
+	case 16: // int
+		return 1 << uint(bson.TypeInt32), true
+	case 17: // timestamp
+		return 1 << uint(bson.TypeTimestamp), true
+	case 18: // long
+		return 1 << uint(bson.TypeInt64), true
+	case 19: // decimal
+		return 1 << uint(bson.TypeDecimal128), true
+	default:
+		return 0, false
+	}
+}
+
+func bsonTypeMaskForAlias(alias string) (uint32, bool) {
+	switch alias {
+	case "double":
+		return 1 << uint(bson.TypeDouble), true
+	case "string":
+		return 1 << uint(bson.TypeString), true
+	case "object":
+		return 1 << uint(bson.TypeEmbeddedDocument), true
+	case "array":
+		return 1 << uint(bson.TypeArray), true
+	case "binData":
+		return 1 << uint(bson.TypeBinary), true
+	case "objectId":
+		return 1 << uint(bson.TypeObjectID), true
+	case "bool":
+		return 1 << uint(bson.TypeBoolean), true
+	case "date":
+		return 1 << uint(bson.TypeDateTime), true
+	case "null":
+		return 1 << uint(bson.TypeNull), true
+	case "regex":
+		return 1 << uint(bson.TypeRegex), true
+	case "int":
+		return 1 << uint(bson.TypeInt32), true
+	case "timestamp":
+		return 1 << uint(bson.TypeTimestamp), true
+	case "long":
+		return 1 << uint(bson.TypeInt64), true
+	case "decimal":
+		return 1 << uint(bson.TypeDecimal128), true
+	case "number":
+		return (1 << uint(bson.TypeDouble)) |
+			(1 << uint(bson.TypeInt32)) |
+			(1 << uint(bson.TypeInt64)) |
+			(1 << uint(bson.TypeDecimal128)), true
+	default:
+		return 0, false
+	}
+}
+
+func parseSingleTypeMask(value bson.RawValue) (uint32, error) {
+	switch value.Type {
+	case bson.TypeString:
+		alias, ok := value.StringValueOK()
+		if !ok {
+			return 0, errors.New("Mongo gateway $type alias must be a valid string")
+		}
+		mask, ok := bsonTypeMaskForAlias(alias)
+		if !ok {
+			return 0, fmt.Errorf("Mongo gateway $type does not support alias %q", alias)
+		}
+		return mask, nil
+	case bson.TypeInt32:
+		code, ok := value.Int32OK()
+		if !ok {
+			return 0, errors.New("Mongo gateway $type code must be a valid integer")
+		}
+		mask, ok := bsonTypeMaskForCode(int64(code))
+		if !ok {
+			return 0, fmt.Errorf("Mongo gateway $type does not support code %d", code)
+		}
+		return mask, nil
+	case bson.TypeInt64:
+		code, ok := value.Int64OK()
+		if !ok {
+			return 0, errors.New("Mongo gateway $type code must be a valid integer")
+		}
+		mask, ok := bsonTypeMaskForCode(code)
+		if !ok {
+			return 0, fmt.Errorf("Mongo gateway $type does not support code %d", code)
+		}
+		return mask, nil
+	case bson.TypeDouble:
+		v, ok := value.DoubleOK()
+		if !ok {
+			return 0, errors.New("Mongo gateway $type code must be a valid integer")
+		}
+		code, exact := exactInt64FromFloat64(v)
+		if !exact {
+			return 0, errors.New("Mongo gateway $type code must be an integer")
+		}
+		mask, ok := bsonTypeMaskForCode(code)
+		if !ok {
+			return 0, fmt.Errorf("Mongo gateway $type does not support code %d", code)
+		}
+		return mask, nil
+	default:
+		return 0, errors.New("Mongo gateway $type operand must be a type code, alias, or non-empty array")
+	}
+}
+
+func parseTypeOperand(value bson.RawValue) (uint32, error) {
+	if arr, ok := value.ArrayOK(); ok {
+		values, err := boundedBSONArrayValues(arr, mongoQueryMaxTypeChoices, "$type")
+		if err != nil {
+			return 0, err
+		}
+		if len(values) == 0 {
+			return 0, errors.New("Mongo gateway $type array must not be empty")
+		}
+		var mask uint32
+		for _, item := range values {
+			itemMask, err := parseSingleTypeMask(item)
+			if err != nil {
+				return 0, err
+			}
+			mask |= itemMask
+		}
+		return mask, nil
+	}
+	return parseSingleTypeMask(value)
+}
+
+func truncateRawNumberToInt64(value bson.RawValue) (int64, bool) {
+	switch value.Type {
+	case bson.TypeInt32:
+		v, ok := value.Int32OK()
+		return int64(v), ok
+	case bson.TypeInt64:
+		return value.Int64OK()
+	case bson.TypeDouble:
+		v, ok := value.DoubleOK()
+		if !ok || math.IsNaN(v) || math.IsInf(v, 0) {
+			return 0, false
+		}
+		tr := math.Trunc(v)
+		const minInt64AsFloat64 = -9223372036854775808.0
+		const maxInt64PlusOneAsFloat64 = 9223372036854775808.0
+		if tr < minInt64AsFloat64 || tr >= maxInt64PlusOneAsFloat64 {
+			return 0, false
+		}
+		return int64(tr), true
+	case bson.TypeDecimal128:
+		v, ok := value.Decimal128OK()
+		if !ok || v.IsNaN() || v.IsInf() != 0 {
+			return 0, false
+		}
+		rat, ok := decimal128Rat(v)
+		if !ok {
+			return 0, false
+		}
+		quot := new(big.Int).Quo(rat.Num(), rat.Denom())
+		if !quot.IsInt64() {
+			return 0, false
+		}
+		return quot.Int64(), true
+	default:
+		return 0, false
+	}
+}
+
+func parseModOperand(value bson.RawValue) (int64, int64, error) {
+	arr, ok := value.ArrayOK()
+	if !ok {
+		return 0, 0, errors.New("Mongo gateway $mod operand must be a 2-element array")
+	}
+	values, err := boundedBSONArrayValues(arr, 2, "$mod")
+	if err != nil {
+		return 0, 0, errors.New("Mongo gateway $mod operand must be a 2-element array")
+	}
+	if len(values) != 2 {
+		return 0, 0, errors.New("Mongo gateway $mod operand must be a 2-element array")
+	}
+	divisor, ok := truncateRawNumberToInt64(values[0])
+	if !ok {
+		return 0, 0, errors.New("Mongo gateway $mod divisor must be a finite numeric value")
+	}
+	if divisor == 0 {
+		return 0, 0, errors.New("Mongo gateway $mod divisor cannot be 0")
+	}
+	remainder, ok := truncateRawNumberToInt64(values[1])
+	if !ok {
+		return 0, 0, errors.New("Mongo gateway $mod remainder must be a finite numeric value")
+	}
+	return divisor, remainder, nil
+}
+
+func parseElemMatchSpec(value bson.RawValue, budget *findPredicateParseBudget, depth int) (*findElemMatchSpec, error) {
+	if depth > mongoQueryMaxElemMatchDepth {
+		return nil, fmt.Errorf("Mongo gateway $elemMatch nesting exceeds %d levels", mongoQueryMaxElemMatchDepth)
+	}
+	doc, ok := value.DocumentOK()
+	if !ok {
+		return nil, errors.New("Mongo gateway $elemMatch operand must be a document")
+	}
+	sawFieldOp := false
+	sawBoolOp := false
+	sawNonOp := false
+	count := 0
+	err := forEachBoundedBSONDocumentElement(doc, mongoQueryMaxBooleanPredicates, errFindPredicateCap, func(elem bson.RawElement) error {
+		key, err := bsoncore.Element(elem).KeyBytesErr()
+		if err != nil {
+			return err
+		}
+		count++
+		if len(key) > 0 && key[0] == '$' {
+			switch string(key) {
+			case "$and", "$or", "$nor":
+				sawBoolOp = true
+			default:
+				sawFieldOp = true
+			}
+		} else {
+			sawNonOp = true
+		}
+		if sawFieldOp && (sawNonOp || sawBoolOp) {
+			return errors.New("Mongo gateway $elemMatch cannot mix element operators and document predicates")
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if count == 0 {
+		return nil, errors.New("Mongo gateway $elemMatch operand must not be empty")
+	}
+	if sawFieldOp {
+		preds, _, err := appendOperatorDocumentPredicates(nil, nil, "", doc, budget, depth, true)
+		if err != nil {
+			return nil, err
+		}
+		if err := budget.consume(len(preds)); err != nil {
+			return nil, err
+		}
+		return &findElemMatchSpec{
+			isScalar:    true,
+			scalarPreds: preds,
+		}, nil
+	}
+	preds, orBranches, norBranches, err := parseFindFilterWithBudget(wire.Document(doc), budget, depth)
+	if err != nil {
+		return nil, err
+	}
+	return &findElemMatchSpec{
+		isScalar: false,
+		docPlan: findPlan{
+			predicates:  preds,
+			orBranches:  orBranches,
+			norBranches: norBranches,
+		},
+	}, nil
+}
+
+func parseAllOperand(value bson.RawValue, budget *findPredicateParseBudget, depth int) ([]findAllItem, error) {
+	arr, ok := value.ArrayOK()
+	if !ok {
+		return nil, errors.New("Mongo gateway $all operand must be an array")
+	}
+	values, err := boundedBSONArrayValues(arr, mongoQueryMaxAllElements, "$all")
+	if err != nil {
+		return nil, err
+	}
+	if len(values) == 0 {
+		return nil, nil
+	}
+	items := make([]findAllItem, 0, len(values))
+	for _, elem := range values {
+		if elem.Type == bson.TypeRegex {
+			pattern, options, ok := elem.RegexOK()
+			if !ok {
+				return nil, errors.New("Mongo gateway invalid BSON regex in $all")
+			}
+			entry, err := compileCachedRegex(pattern, options)
+			if err != nil {
+				return nil, err
+			}
+			items = append(items, findAllItem{kind: findAllItemRegex, regex: entry})
+			continue
+		}
+		if doc, ok := elem.DocumentOK(); ok {
+			isOpDoc, opCount, err := operatorDocument(doc)
+			if err != nil {
+				return nil, err
+			}
+			if isOpDoc {
+				if opCount != 1 {
+					return nil, errors.New("Mongo gateway $all operator element only supports $elemMatch")
+				}
+				var elemMatchVal bson.RawValue
+				var opName string
+				err := forEachBoundedBSONDocumentElement(doc, 1, errFindPredicateCap, func(e bson.RawElement) error {
+					var keyErr error
+					opName, keyErr = e.KeyErr()
+					if keyErr != nil {
+						return keyErr
+					}
+					elemMatchVal = e.Value()
+					return nil
+				})
+				if err != nil {
+					return nil, err
+				}
+				if opName != "$elemMatch" {
+					return nil, fmt.Errorf("Mongo gateway $all does not support operator %q", opName)
+				}
+				spec, err := parseElemMatchSpec(elemMatchVal, budget, depth+1)
+				if err != nil {
+					return nil, err
+				}
+				items = append(items, findAllItem{kind: findAllItemElemMatch, elemMatch: spec})
+				continue
+			}
+		}
+		items = append(items, findAllItem{kind: findAllItemValue, value: elem})
+	}
+	return items, nil
+}
+
+// predicateUsesDirectFieldLookup reports whether the predicate operates on the
+// field's direct value (preserving BSON arrays without flattening their
+// elements as separate top-level candidates).
+func predicateUsesDirectFieldLookup(op findPredicateOp) bool {
+	switch op {
+	case findPredicateElemMatch, findPredicateSize, findPredicateAll:
+		return true
+	default:
+		return false
+	}
+}
+
+func lookupDocumentDirectValues(doc wire.Document, field string) ([]bson.RawValue, bool, error) {
+	if field == "" {
+		return nil, false, nil
+	}
+	if !strings.Contains(field, ".") {
+		value := bson.Raw(doc).Lookup(field)
+		if value.IsZero() {
+			return nil, false, nil
+		}
+		return []bson.RawValue{value}, true, nil
+	}
+	parts := strings.Split(field, ".")
+	return lookupDirectRawValuesForParts(bson.Raw(doc), parts)
+}
+
+func lookupDirectRawValuesForParts(current bson.Raw, parts []string) ([]bson.RawValue, bool, error) {
+	if len(parts) == 0 {
+		return nil, false, nil
+	}
+	value := current.Lookup(parts[0])
+	if value.IsZero() {
+		return nil, false, nil
+	}
+	if len(parts) == 1 {
+		return []bson.RawValue{value}, true, nil
+	}
+	return lookupDirectRawValueDescendants(value, parts[1:])
+}
+
+func lookupDirectRawValueDescendants(value bson.RawValue, parts []string) ([]bson.RawValue, bool, error) {
+	if doc, ok := value.DocumentOK(); ok {
+		return lookupDirectRawValuesForParts(doc, parts)
+	}
+	array, ok := value.ArrayOK()
+	if !ok {
+		return nil, false, nil
+	}
+	values, err := array.Values()
+	if err != nil {
+		return nil, false, err
+	}
+	if index, ok := dottedArrayIndex(parts[0]); ok {
+		if index >= len(values) {
+			return nil, false, nil
+		}
+		if len(parts) == 1 {
+			return []bson.RawValue{values[index]}, true, nil
+		}
+		return lookupDirectRawValueDescendants(values[index], parts[1:])
+	}
+	var out []bson.RawValue
+	for _, item := range values {
+		doc, ok := item.DocumentOK()
+		if !ok {
+			continue
+		}
+		itemValues, itemOK, err := lookupDirectRawValuesForParts(doc, parts)
+		if err != nil {
+			return nil, false, err
+		}
+		if itemOK {
+			out = append(out, itemValues...)
+		}
+	}
+	if len(out) == 0 {
+		return nil, false, nil
+	}
+	return out, true, nil
+}
+
+func valueMatchesTier2Predicate(value bson.RawValue, pred findPredicate, remainingDecimal128Normalizations *int) (bool, error) {
+	spec := pred.tier2
+	if spec == nil {
+		return false, errors.New("Mongo gateway internal missing Tier 2 predicate spec")
+	}
+	switch pred.op {
+	case findPredicateRegex:
+		return valueMatchesCompiledRegex(value, spec.regex), nil
+
+	case findPredicateSize:
+		return valueMatchesSize(value, spec.size)
+
+	case findPredicateType:
+		if value.Type >= 32 {
+			return false, nil
+		}
+		return (spec.typeMask & (1 << uint(value.Type))) != 0, nil
+
+	case findPredicateMod:
+		return valueMatchesMod(value, spec.modDiv, spec.modRem)
+
+	case findPredicateElemMatch:
+		return valueMatchesElemMatch(value, spec.elemMatch, remainingDecimal128Normalizations)
+
+	case findPredicateAll:
+		return valueMatchesAll(value, spec.allItems, remainingDecimal128Normalizations)
+
+	default:
+		return false, errors.New("Mongo gateway internal unknown Tier 2 predicate")
+	}
+}
+
+func valueMatchesSize(value bson.RawValue, want int64) (bool, error) {
+	if value.Type != bson.TypeArray {
+		return false, nil
+	}
+	contents, ok := rawBSONContainerContents(value)
+	if !ok {
+		return false, errors.New("Mongo gateway invalid BSON array")
+	}
+	var count int64
+	for len(contents) != 0 {
+		_, next, ok := bsoncore.ReadElement(contents)
+		if !ok {
+			return false, errors.New("Mongo gateway invalid BSON array")
+		}
+		count++
+		if count > want {
+			return false, nil
+		}
+		contents = next
+	}
+	return count == want, nil
+}
+
+func valueMatchesMod(value bson.RawValue, divisor, remainder int64) (bool, error) {
+	switch value.Type {
+	case bson.TypeInt32:
+		v, ok := value.Int32OK()
+		if !ok {
+			return false, nil
+		}
+		return int64ModMatches(int64(v), divisor, remainder), nil
+	case bson.TypeInt64:
+		v, ok := value.Int64OK()
+		if !ok {
+			return false, nil
+		}
+		return int64ModMatches(v, divisor, remainder), nil
+	case bson.TypeDouble:
+		v, ok := value.DoubleOK()
+		if !ok || math.IsNaN(v) || math.IsInf(v, 0) {
+			return false, nil
+		}
+		tr := math.Trunc(v)
+		const minInt64AsFloat64 = -9223372036854775808.0
+		const maxInt64PlusOneAsFloat64 = 9223372036854775808.0
+		if tr < minInt64AsFloat64 || tr >= maxInt64PlusOneAsFloat64 {
+			return false, nil
+		}
+		return int64ModMatches(int64(tr), divisor, remainder), nil
+	case bson.TypeDecimal128:
+		v, ok := value.Decimal128OK()
+		if !ok || v.IsNaN() || v.IsInf() != 0 {
+			return false, nil
+		}
+		rat, ok := decimal128Rat(v)
+		if !ok {
+			return false, nil
+		}
+		quot := new(big.Int).Quo(rat.Num(), rat.Denom())
+		if !quot.IsInt64() {
+			return false, nil
+		}
+		return int64ModMatches(quot.Int64(), divisor, remainder), nil
+	default:
+		return false, nil
+	}
+}
+
+func int64ModMatches(v, divisor, remainder int64) bool {
+	if divisor == 1 || divisor == -1 {
+		return remainder == 0
+	}
+	return v%divisor == remainder
+}
+
+func valueMatchesElemMatch(value bson.RawValue, spec *findElemMatchSpec, remainingDecimal128Normalizations *int) (bool, error) {
+	if spec == nil || value.Type != bson.TypeArray {
+		return false, nil
+	}
+	contents, ok := rawBSONContainerContents(value)
+	if !ok {
+		return false, errors.New("Mongo gateway invalid BSON array")
+	}
+	for len(contents) != 0 {
+		elem, next, ok := bsoncore.ReadElement(contents)
+		if !ok {
+			return false, errors.New("Mongo gateway invalid BSON array")
+		}
+		rawVal, err := elem.ValueErr()
+		if err != nil {
+			return false, err
+		}
+		item := bson.RawValue{Type: bson.Type(rawVal.Type), Value: rawVal.Data}
+		if spec.isScalar {
+			matched, err := scalarValueMatchesElemPredicates(item, spec.scalarPreds, remainingDecimal128Normalizations)
+			if err != nil {
+				return false, err
+			}
+			if matched {
+				return true, nil
+			}
+		} else if item.Type == bson.TypeEmbeddedDocument {
+			matched, err := documentMatchesPlanWithBudget(wire.Document(item.Value), spec.docPlan, remainingDecimal128Normalizations)
+			if err != nil {
+				return false, err
+			}
+			if matched {
+				return true, nil
+			}
+		}
+		contents = next
+	}
+	return false, nil
+}
+
+func scalarValueMatchesElemPredicates(item bson.RawValue, preds []findPredicate, remainingDecimal128Normalizations *int) (bool, error) {
+	for _, pred := range preds {
+		var matched bool
+		var err error
+		if pred.op == findPredicateType && item.Type == bson.TypeArray {
+			matched, err = arrayOrElementMatchesType(item, pred.tier2.typeMask)
+		} else {
+			matched, err = valueMatchesPredicateWithBudget(item, pred, remainingDecimal128Normalizations)
+		}
+		if err != nil {
+			return false, err
+		}
+		if matched == pred.negate {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+func arrayOrElementMatchesType(arrayVal bson.RawValue, mask uint32) (bool, error) {
+	if (mask & (1 << uint(bson.TypeArray))) != 0 {
+		return true, nil
+	}
+	contents, ok := rawBSONContainerContents(arrayVal)
+	if !ok {
+		return false, errors.New("Mongo gateway invalid BSON array")
+	}
+	for len(contents) != 0 {
+		elem, next, ok := bsoncore.ReadElement(contents)
+		if !ok {
+			return false, errors.New("Mongo gateway invalid BSON array")
+		}
+		rawVal, err := elem.ValueErr()
+		if err != nil {
+			return false, err
+		}
+		if rawVal.Type < 32 && (mask&(1<<uint(rawVal.Type))) != 0 {
+			return true, nil
+		}
+		contents = next
+	}
+	return false, nil
+}
+
+func valueMatchesAll(value bson.RawValue, items []findAllItem, remainingDecimal128Normalizations *int) (bool, error) {
+	var one [1]bson.RawValue
+	one[0] = value
+	return valuesMatchAll(one[:], items, remainingDecimal128Normalizations)
+}
+
+// valuesMatchAll evaluates MongoDB $all as an AND of independent requirements
+// across all values resolved along a path (including dotted paths that traverse
+// arrays of documents), while keeping each resolved value's own array boundary
+// intact so nested arrays are not doubly flattened.
+func valuesMatchAll(values []bson.RawValue, items []findAllItem, remainingDecimal128Normalizations *int) (bool, error) {
+	if len(items) == 0 || len(values) == 0 {
+		return false, nil
+	}
+	for _, req := range items {
+		matched := false
+		for _, value := range values {
+			ok, err := valueMatchesAllItem(value, req, remainingDecimal128Normalizations)
+			if err != nil {
+				return false, err
+			}
+			if ok {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+func valueMatchesAllItem(value bson.RawValue, req findAllItem, remainingDecimal128Normalizations *int) (bool, error) {
+	if value.Type != bson.TypeArray {
+		switch req.kind {
+		case findAllItemElemMatch:
+			return false, nil
+		case findAllItemRegex:
+			return valueMatchesCompiledRegex(value, req.regex), nil
+		case findAllItemValue:
+			return rawValuesEqualModeBudget(value, req.value, false, remainingDecimal128Normalizations)
+		default:
+			return false, nil
+		}
+	}
+
+	switch req.kind {
+	case findAllItemElemMatch:
+		return valueMatchesElemMatch(value, req.elemMatch, remainingDecimal128Normalizations)
+	case findAllItemRegex:
+		contents, ok := rawBSONContainerContents(value)
+		if !ok {
+			return false, errors.New("Mongo gateway invalid BSON array")
+		}
+		for len(contents) != 0 {
+			elem, next, ok := bsoncore.ReadElement(contents)
+			if !ok {
+				return false, errors.New("Mongo gateway invalid BSON array")
+			}
+			rawVal, err := elem.ValueErr()
+			if err != nil {
+				return false, err
+			}
+			elemVal := bson.RawValue{Type: bson.Type(rawVal.Type), Value: rawVal.Data}
+			if valueMatchesCompiledRegex(elemVal, req.regex) {
+				return true, nil
+			}
+			contents = next
+		}
+		return false, nil
+	case findAllItemValue:
+		eqSelf, err := rawValuesEqualModeBudget(value, req.value, false, remainingDecimal128Normalizations)
+		if err != nil || eqSelf {
+			return eqSelf, err
+		}
+		contents, ok := rawBSONContainerContents(value)
+		if !ok {
+			return false, errors.New("Mongo gateway invalid BSON array")
+		}
+		for len(contents) != 0 {
+			elem, next, ok := bsoncore.ReadElement(contents)
+			if !ok {
+				return false, errors.New("Mongo gateway invalid BSON array")
+			}
+			rawVal, err := elem.ValueErr()
+			if err != nil {
+				return false, err
+			}
+			elemVal := bson.RawValue{Type: bson.Type(rawVal.Type), Value: rawVal.Data}
+			eq, err := rawValuesEqualModeBudget(elemVal, req.value, false, remainingDecimal128Normalizations)
+			if err != nil || eq {
+				return eq, err
+			}
+			contents = next
+		}
+		return false, nil
+	default:
+		return false, nil
+	}
+}
+
+func valueMatchesCompiledRegex(value bson.RawValue, entry *compiledRegexEntry) bool {
+	if entry == nil {
+		return false
+	}
+	switch value.Type {
+	case bson.TypeString:
+		s, ok := value.StringValueOK()
+		return ok && entry.re.MatchString(s)
+	case bson.TypeRegex:
+		pattern, options, ok := value.RegexOK()
+		if !ok || pattern != entry.pattern {
+			return false
+		}
+		storedFlags, err := parseRegexOptions(options)
+		if err != nil {
+			return false
+		}
+		return storedFlags == entry.flags
+	default:
+		return false
+	}
+}

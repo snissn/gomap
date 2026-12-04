@@ -1124,3 +1124,26 @@ func compatibilityTestSlug(s string) string {
 	}
 	return strings.Trim(b.String(), "_")
 }
+
+func TestMongoCompatibilityMatrixTier2Predicates(t *testing.T) {
+	server := newMongoCompatibilityMatrixServer(t)
+	assertOK(t, serveCommand(t, server, 3001, bson.D{
+		{Key: "insert", Value: "tier2"},
+		{Key: "documents", Value: bson.A{
+			bson.D{{Key: "_id", Value: "t1"}, {Key: "name", Value: "alice_1"}, {Key: "tags", Value: bson.A{"go", "db"}}, {Key: "items", Value: bson.A{bson.D{{Key: "k", Value: "a"}, {Key: "v", Value: int32(10)}}}}, {Key: "n", Value: int32(6)}},
+			bson.D{{Key: "_id", Value: "t2"}, {Key: "name", Value: "bob_1"}, {Key: "tags", Value: bson.A{"rust"}}, {Key: "items", Value: bson.A{bson.D{{Key: "k", Value: "b"}, {Key: "v", Value: int32(2)}}}}, {Key: "n", Value: int32(7)}},
+		}},
+		{Key: "$db", Value: "app"},
+	}))
+	resp := serveCommand(t, server, 3002, bson.D{
+		{Key: "find", Value: "tier2"},
+		{Key: "filter", Value: bson.D{
+			{Key: "name", Value: bson.D{{Key: "$regex", Value: "^alice"}}},
+			{Key: "tags", Value: bson.D{{Key: "$all", Value: bson.A{"go", "db"}}, {Key: "$size", Value: int32(2)}}},
+			{Key: "items", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "k", Value: "a"}, {Key: "v", Value: bson.D{{Key: "$gte", Value: int32(10)}}}}}}},
+			{Key: "n", Value: bson.D{{Key: "$type", Value: "int"}, {Key: "$mod", Value: bson.A{int32(3), int32(0)}}}},
+		}},
+		{Key: "$db", Value: "app"},
+	})
+	assertBatchIDs(t, cursorFirstBatch(t, resp), []string{"t1"})
+}
