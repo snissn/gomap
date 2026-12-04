@@ -1335,6 +1335,10 @@ func (p *RowFieldProjector) extractTemplateV1Value(raw []byte, pos *int, child *
 		}
 		u := binary.LittleEndian.Uint64(raw[*pos:])
 		*pos += 8
+		// ProjectedScalarKind is shared with query.Kind and nativewire Tier-1
+		// codecs (which carry int64 and float64 scalars, not a separate uint64
+		// tag). Project exact int64 up to math.MaxInt64 and fall back to
+		// float64 above math.MaxInt64; exact full-width uint64 reads use GetRow.
 		var sc ProjectedScalar
 		if u <= math.MaxInt64 {
 			sc = ProjectedScalar{Kind: ProjectedScalarInt64, Int64: int64(u)}

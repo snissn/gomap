@@ -943,6 +943,439 @@ func TestEngineRowHybridColumnSidecarsAndCoveringScan(t *testing.T) {
 	}
 }
 
+func TestEngineRowGenericPatchAndMutationValidationFailClosed(t *testing.T) {
+	_, mgr := openRowSchemaTestDB(t)
+	schema := &RowSchema{
+		Columns: []RowColumnDef{
+			{Name: "id", Type: RowColInt64, PrimaryKey: true},
+			{Name: "i", Type: RowColInt64},
+			{Name: "i_unidx", Type: RowColInt64},
+			{Name: "u", Type: RowColUint64},
+			{Name: "f", Type: RowColFloat64},
+			{Name: "s", Type: RowColString},
+			{Name: "b", Type: RowColBytes},
+			{Name: "j", Type: RowColJSON},
+			{Name: "j_null", Type: RowColJSON, Nullable: true},
+			{Name: "v", Type: RowColFloat32Vector},
+			{Name: "flag", Type: RowColBool},
+		},
+	}
+	opts, err := NewRowCollectionOptionsWithSchema(DocumentFormatTemplateV1, schema)
+	if err != nil {
+		t.Fatalf("NewRowCollectionOptionsWithSchema: %v", err)
+	}
+	col := mustCreateAndOpenRowCol(t, mgr, &CollectionMeta{
+		Name:    "generic_patch_validation",
+		Options: opts,
+		Indexes: []IndexDefinition{
+			{Name: "idx_i", Field: "i", ValueType: IndexValueInt64},
+		},
+	})
+
+	seedRow := []RowValue{
+		{Int64: 1},
+		{Int64: 10},
+		{Int64: 11},
+		{Uint64: 20},
+		{Float64: 1.5},
+		{String: "hello"},
+		{Bytes: []byte{1, 2, 3}},
+		{Bytes: []byte(`{"ok":true}`)},
+		{Bytes: []byte(`{"opt":1}`)},
+		{Float32Vector: []float32{0.5, -0.5}},
+		{Bool: true},
+	}
+	if _, err := col.InsertRowBatch([][]byte{[]byte("r1")}, [][]RowValue{seedRow}); err != nil {
+		t.Fatalf("InsertRowBatch: %v", err)
+	}
+
+	assertRejectedPatch := func(name string, patch TemplateV1FieldPatch) {
+		t.Helper()
+		if _, _, _, err := col.UpdateTemplateV1Patch([]byte("r1"), []TemplateV1FieldPatch{patch}); err == nil {
+			t.Errorf("%s: UpdateTemplateV1Patch expected error, got nil", name)
+		}
+		if _, _, err := col.UpdateTemplateV1PatchBatch([]TemplateV1PatchBatchItem{{DocumentID: []byte("r1"), Patches: []TemplateV1FieldPatch{patch}}}); err == nil {
+			t.Errorf("%s: UpdateTemplateV1PatchBatch expected error, got nil", name)
+		}
+	}
+	assertRejectedMut := func(name string, op FieldMutation) {
+		t.Helper()
+		mut := DocumentMutation{Ops: []FieldMutation{op}}
+		if _, err := col.MutateDocument([]byte("r1"), mut, MutateOptions{}); err == nil {
+			t.Errorf("%s: MutateDocument expected error, got nil", name)
+		}
+		filter := DocumentFilter{Predicates: []FieldPredicate{{Field: "id", Op: FilterOpEq, Value: FieldInt64(1)}}}
+		if _, err := col.MutateByFilter(context.Background(), filter, mut, MutateByFilterOptions{}); err == nil {
+			t.Errorf("%s: MutateByFilter expected error, got nil", name)
+		}
+	}
+
+	// 1. $inc / $mul with float64 on RowColInt64 and RowColUint64 must fail closed.
+	assertRejectedPatch("inc_float_on_int64", PatchIncFloat64("i", 0.5))
+	assertRejectedPatch("inc_float_on_unindexed_int64", PatchIncFloat64("i_unidx", 0.5))
+	assertRejectedPatch("mul_float_on_int64", TemplateV1FieldPatch{Path: "i", Op: TemplateV1PatchMul, Value: TemplateV1PatchValue{Kind: TemplateV1PatchValueFloat64, Float64: 1.5}})
+	assertRejectedPatch("inc_float_on_uint64", PatchIncFloat64("u", 1.0))
+	assertRejectedPatch("mul_float_on_uint64", TemplateV1FieldPatch{Path: "u", Op: TemplateV1PatchMul, Value: TemplateV1PatchValue{Kind: TemplateV1PatchValueFloat64, Float64: 2.0}})
+	assertRejectedMut("mut_inc_float_on_int64", FieldMutation{Op: FieldOpInc, Path: "i", Value: FieldFloat64(0.5)})
+	assertRejectedMut("mut_mul_float_on_int64", FieldMutation{Op: FieldOpMul, Path: "i", Value: FieldFloat64(1.5)})
+	assertRejectedMut("mut_inc_float_on_uint64", FieldMutation{Op: FieldOpInc, Path: "u", Value: FieldFloat64(1.0)})
+	assertRejectedMut("mut_mul_float_on_uint64", FieldMutation{Op: FieldOpMul, Path: "u", Value: FieldFloat64(2.0)})
+
+	// 2. RowColJSON NOT NULL must reject RawJSON null.
+	assertRejectedPatch("json_not_null_raw_null", PatchSetRawJSON("j", []byte(" null ")))
+	assertRejectedMut("mut_json_not_null_raw_null", FieldMutation{Op: FieldOpSet, Path: "j", Value: FieldRawJSON([]byte("null"))})
+
+	// 3. RowColFloat32Vector RawJSON must be a non-empty JSON array of finite float32 elements.
+	for _, badVec := range [][]byte{
+		[]byte(`{"bad":1}`),
+		[]byte(`[]`),
+		[]byte(`null`),
+		[]byte(`[1e300]`),
+		[]byte(`["nope"]`),
+	} {
+		assertRejectedPatch("vec_raw_"+string(badVec), PatchSetRawJSON("v", badVec))
+		assertRejectedMut("mut_vec_raw_"+string(badVec), FieldMutation{Op: FieldOpSet, Path: "v", Value: FieldRawJSON(badVec)})
+	}
+
+	// 4. RowColBytes String must be valid base64.
+	assertRejectedPatch("bytes_bad_base64", PatchSetString("b", "not-valid-base64!!!"))
+	assertRejectedMut("mut_bytes_bad_base64", FieldMutation{Op: FieldOpSet, Path: "b", Value: FieldString("not-valid-base64!!!")})
+
+	// 5. RowColFloat64 JSONNumber must be finite float64.
+	assertRejectedPatch("float64_json_overflow", PatchSetJSONNumber("f", "1e999"))
+
+	// 6. FieldOpCurrentDate only allowed on RowColString / RowColJSON.
+	for _, badCol := range []string{"b", "i", "u", "f", "flag", "v"} {
+		assertRejectedMut("current_date_on_"+badCol, FieldMutation{Op: FieldOpCurrentDate, Path: badCol})
+	}
+	assertRejectedMut("current_date_timestamp_on_string", FieldMutation{Op: FieldOpCurrentDate, Path: "s", CurrentDateTimestamp: true})
+
+	// Verify row remained completely intact after all rejected patches/mutations.
+	got, found, err := col.GetRow([]byte("r1"), nil)
+	if err != nil || !found {
+		t.Fatalf("GetRow(r1): found=%v err=%v", found, err)
+	}
+	if got[1].Int64 != 10 || got[2].Int64 != 11 || got[3].Uint64 != 20 || got[4].Float64 != 1.5 || got[5].String != "hello" || !bytes.Equal(got[6].Bytes, []byte{1, 2, 3}) {
+		t.Fatalf("row corrupted after rejected mutations: %+v", got)
+	}
+
+	// Verify valid generic patches/mutations still succeed.
+	if _, mod, _, err := col.UpdateTemplateV1Patch([]byte("r1"), []TemplateV1FieldPatch{
+		PatchIncInt64("i", 5),
+		PatchSetRawJSON("j_null", []byte("null")),
+		PatchSetRawJSON("v", []byte(`[1.25,-2.5]`)),
+		PatchSetString("b", base64.StdEncoding.EncodeToString([]byte{9, 8, 7})),
+		PatchSetJSONNumber("f", "3.25"),
+	}); err != nil || !mod {
+		t.Fatalf("valid UpdateTemplateV1Patch failed: mod=%v err=%v", mod, err)
+	}
+	if res, err := col.MutateDocument([]byte("r1"), DocumentMutation{
+		Ops: []FieldMutation{
+			{Op: FieldOpCurrentDate, Path: "s"},
+			{Op: FieldOpCurrentDate, Path: "j"},
+		},
+	}, MutateOptions{}); err != nil || res.ModifiedCount != 1 {
+		t.Fatalf("valid FieldOpCurrentDate failed: res=%+v err=%v", res, err)
+	}
+	got, found, err = col.GetRow([]byte("r1"), nil)
+	if err != nil || !found {
+		t.Fatalf("GetRow(r1) after valid mutations: found=%v err=%v", found, err)
+	}
+	if got[1].Int64 != 15 || !got[8].IsNull || len(got[9].Float32Vector) != 2 || got[9].Float32Vector[0] != 1.25 || !bytes.Equal(got[6].Bytes, []byte{9, 8, 7}) || got[4].Float64 != 3.25 || got[5].String == "hello" {
+		t.Fatalf("unexpected row after valid mutations: %+v", got)
+	}
+}
+
+func TestEngineRowBufferedFastPathCommandWALCrashReplay(t *testing.T) {
+	schema := &RowSchema{
+		Columns: []RowColumnDef{
+			{Name: "id", Type: RowColInt64, PrimaryKey: true},
+			{Name: "bucket", Type: RowColInt64},
+			{Name: "payload", Type: RowColBytes},
+		},
+	}
+	opts, err := NewRowCollectionOptionsWithSchema(DocumentFormatTemplateV1, schema)
+	if err != nil {
+		t.Fatalf("NewRowCollectionOptionsWithSchema: %v", err)
+	}
+
+	dir := prepareCollectionCommandWALDir(t, CollectionMeta{
+		Name:    "buffered_wal_rows",
+		Options: opts,
+		Indexes: []IndexDefinition{
+			{Name: "idx_bucket", Field: "bucket", ValueType: IndexValueInt64},
+		},
+	})
+	d := openCollectionCommandWALDB(t, dir)
+	mgr := NewCollectionManager(d)
+	col, err := mgr.OpenCollection("buffered_wal_rows")
+	if err != nil {
+		_ = d.Close()
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	// Capture a clean pre-insert checkpoint snapshot so we can ALSO verify pure
+	// Command-WAL replay of BOTH batch 1 (TD1I) and batch 2 (buffered TD1D).
+	if err := d.Checkpoint(); err != nil {
+		_ = d.Close()
+		t.Fatalf("Checkpoint: %v", err)
+	}
+	var baseLSN uint64
+	for _, frame := range collectionCommandWALFrames(t, dir) {
+		if frame.LSN > baseLSN {
+			baseLSN = frame.LSN
+		}
+	}
+	pureReplayDir := t.TempDir()
+	copyDirForCrashSim(t, dir, pureReplayDir)
+
+	p1 := makeRandomBytes(t, 2048)
+	p2 := makeRandomBytes(t, 2048)
+	p3 := makeRandomBytes(t, 2048)
+	p4 := makeRandomBytes(t, 2048)
+
+	// Batch 1 teaches the template (TemplateReused == false, TD1I envelope).
+	st1, err := col.InsertRowBatch(
+		[][]byte{[]byte("b1-1"), []byte("b1-2")},
+		[][]RowValue{
+			{{Int64: 1}, {Int64: 100}, {Bytes: p1}},
+			{{Int64: 2}, {Int64: 200}, {Bytes: p2}},
+		},
+	)
+	if err != nil {
+		_ = d.Close()
+		t.Fatalf("InsertRowBatch(batch1): %v", err)
+	}
+	if st1.TemplateReused {
+		_ = d.Close()
+		t.Fatalf("batch1 expected TemplateReused=false, got true")
+	}
+
+	// Batch 2 reuses the template (TemplateReused == true, buffered TD1D fast path).
+	st2, err := col.InsertRowBatch(
+		[][]byte{[]byte("b2-1"), []byte("b2-2")},
+		[][]RowValue{
+			{{Int64: 3}, {Int64: 100}, {Bytes: p3}},
+			{{Int64: 4}, {Int64: 300}, {Bytes: p4}},
+		},
+	)
+	if err != nil {
+		_ = d.Close()
+		t.Fatalf("InsertRowBatch(batch2): %v", err)
+	}
+	if !st2.TemplateReused {
+		_ = d.Close()
+		t.Fatalf("batch2 expected TemplateReused=true, got false")
+	}
+
+	// Live crash snapshot WITHOUT Flush(), Checkpoint(), or Close().
+	liveCrashDir := t.TempDir()
+	copyDirForCrashSim(t, dir, liveCrashDir)
+
+	// Copy WAL frames generated by batch 1 + batch 2 into pureReplayDir.
+	for _, frame := range collectionCommandWALFrames(t, dir) {
+		if frame.LSN > baseLSN {
+			writeCollectionCommandWALFrame(t, pureReplayDir, frame.LSN, frame.Kind, frame.PayloadFormat, frame.Payload)
+		}
+	}
+
+	_ = mgr.Close()
+	_ = d.Close()
+
+	verifyDir := func(label, targetDir string) {
+		t.Helper()
+		reopenedDB := openCollectionCommandWALDB(t, targetDir)
+		defer reopenedDB.Close()
+		reopenedMgr := NewCollectionManager(reopenedDB)
+		defer reopenedMgr.Close()
+		reopenedCol, err := reopenedMgr.OpenCollection("buffered_wal_rows")
+		if err != nil {
+			t.Fatalf("%s: OpenCollection: %v", label, err)
+		}
+
+		wantRows := []struct {
+			id      string
+			numID   int64
+			bucket  int64
+			payload []byte
+		}{
+			{"b1-1", 1, 100, p1},
+			{"b1-2", 2, 200, p2},
+			{"b2-1", 3, 100, p3},
+			{"b2-2", 4, 300, p4},
+		}
+		for _, want := range wantRows {
+			got, found, err := reopenedCol.GetRow([]byte(want.id), nil)
+			if err != nil || !found {
+				t.Fatalf("%s: GetRow(%s): found=%v err=%v", label, want.id, found, err)
+			}
+			if got[0].Int64 != want.numID || got[1].Int64 != want.bucket || !bytes.Equal(got[2].Bytes, want.payload) {
+				t.Fatalf("%s: row %s mismatch: got=(%d,%d,len=%d)", label, want.id, got[0].Int64, got[1].Int64, len(got[2].Bytes))
+			}
+		}
+
+		ids100, err := reopenedCol.FindByIndexValue("idx_bucket", int64(100))
+		if err != nil || len(ids100) != 2 || string(ids100[0]) != "b1-1" || string(ids100[1]) != "b2-1" {
+			t.Fatalf("%s: FindByIndexValue(100) = %v, %v; want [b1-1 b2-1]", label, ids100, err)
+		}
+		ids200, err := reopenedCol.FindByIndexValue("idx_bucket", int64(200))
+		if err != nil || len(ids200) != 1 || string(ids200[0]) != "b1-2" {
+			t.Fatalf("%s: FindByIndexValue(200) = %v, %v; want [b1-2]", label, ids200, err)
+		}
+		ids300, err := reopenedCol.FindByIndexValue("idx_bucket", int64(300))
+		if err != nil || len(ids300) != 1 || string(ids300[0]) != "b2-2" {
+			t.Fatalf("%s: FindByIndexValue(300) = %v, %v; want [b2-2]", label, ids300, err)
+		}
+	}
+
+	verifyDir("live_crash_unflushed", liveCrashDir)
+	verifyDir("pure_wal_replay", pureReplayDir)
+}
+
+func TestRowSchemaDirectTD1DColumnExtractionParityAndBounds(t *testing.T) {
+	// Helper to build raw TD1D value bytes for unit testing convertColumnDeclaredTemplateV1Value.
+	encodeTD1DFloat64 := func(f float64) []byte {
+		var buf [9]byte
+		buf[0] = templateV1KindFloat64
+		binary.BigEndian.PutUint64(buf[1:], math.Float64bits(f))
+		return buf[:]
+	}
+	encodeTD1DString := func(s string) []byte {
+		out := []byte{templateV1KindString}
+		out = appendTemplateV1Uvarint(out, uint64(len(s)))
+		return append(out, s...)
+	}
+	encodeTD1DBytes := func(b []byte) []byte {
+		out := []byte{templateV1KindBytes}
+		out = appendTemplateV1Uvarint(out, uint64(len(b)))
+		return append(out, b...)
+	}
+	encodeTD1DInt64 := func(v int64) []byte {
+		var buf [9]byte
+		buf[0] = templateV1KindInt64
+		binary.LittleEndian.PutUint64(buf[1:], uint64(v))
+		return buf[:]
+	}
+	encodeTD1DUint64 := func(v uint64) []byte {
+		var buf [9]byte
+		buf[0] = templateV1KindUint64
+		binary.LittleEndian.PutUint64(buf[1:], v)
+		return buf[:]
+	}
+	encodeTD1DJSONNum := func(s string) []byte {
+		out := []byte{templateV1KindJSONNumber}
+		out = appendTemplateV1Uvarint(out, uint64(len(s)))
+		return append(out, s...)
+	}
+	encodeTD1DArray := func(elems ...[]byte) []byte {
+		out := []byte{templateV1KindArray}
+		out = appendTemplateV1Uvarint(out, uint64(len(elems)))
+		for _, e := range elems {
+			out = append(out, e...)
+		}
+		return out
+	}
+
+	// 1. Bytes column: native bytes, base64 string, and JSON byte array.
+	bytesCol := ColumnStoreColumn{Name: "b", Path: "b", ValueType: ColumnStoreValueBytes}
+	if v, err := convertColumnDeclaredTemplateV1Value(bytesCol, encodeTD1DBytes([]byte{1, 2, 255}), true); err != nil || !bytes.Equal(v.Bytes, []byte{1, 2, 255}) {
+		t.Fatalf("bytes native: v=%+v err=%v", v, err)
+	}
+	b64 := base64.StdEncoding.EncodeToString([]byte{10, 20, 30})
+	if v, err := convertColumnDeclaredTemplateV1Value(bytesCol, encodeTD1DString(b64), true); err != nil || !bytes.Equal(v.Bytes, []byte{10, 20, 30}) {
+		t.Fatalf("bytes base64 string: v=%+v err=%v", v, err)
+	}
+	if _, err := convertColumnDeclaredTemplateV1Value(bytesCol, encodeTD1DString("not-base64!!!"), true); err == nil {
+		t.Fatalf("bytes invalid base64 expected error")
+	}
+	arrBytes := encodeTD1DArray(encodeTD1DInt64(0), encodeTD1DUint64(1), encodeTD1DFloat64(2.0), encodeTD1DJSONNum("255"))
+	if v, err := convertColumnDeclaredTemplateV1Value(bytesCol, arrBytes, true); err != nil || !bytes.Equal(v.Bytes, []byte{0, 1, 2, 255}) {
+		t.Fatalf("bytes array: v=%+v err=%v", v, err)
+	}
+	for name, badArr := range map[string][]byte{
+		"out_of_range_high": encodeTD1DArray(encodeTD1DInt64(256)),
+		"out_of_range_neg":  encodeTD1DArray(encodeTD1DInt64(-1)),
+		"fractional_float":  encodeTD1DArray(encodeTD1DFloat64(1.5)),
+		"string_elem":       encodeTD1DArray(encodeTD1DString("1")),
+		"trailing_garbage":  append(append([]byte(nil), arrBytes...), 0x00),
+	} {
+		if _, err := convertColumnDeclaredTemplateV1Value(bytesCol, badArr, true); err == nil {
+			t.Errorf("bytes bad array %s: expected error", name)
+		}
+	}
+
+	// 2. Uint64 and Int8..Uint32: exact integer float64 accepted, fractional/out-of-range rejected.
+	u64Col := ColumnStoreColumn{Name: "u", Path: "u", ValueType: ColumnStoreValueUint64}
+	if v, err := convertColumnDeclaredTemplateV1Value(u64Col, encodeTD1DFloat64(42.0), true); err != nil || v.Uint64 != 42 {
+		t.Fatalf("uint64 exact float64(42.0): v=%+v err=%v", v, err)
+	}
+	if v, err := convertColumnDeclaredTemplateV1Value(u64Col, encodeTD1DFloat64(18446744073709549568.0), true); err != nil || v.Uint64 != 18446744073709549568 {
+		t.Fatalf("uint64 exact large float64: v=%+v err=%v", v, err)
+	}
+	for _, badF := range []float64{-1.0, 1.5, 18446744073709551616.0, math.NaN(), math.Inf(1)} {
+		if _, err := convertColumnDeclaredTemplateV1Value(u64Col, encodeTD1DFloat64(badF), true); err == nil {
+			t.Errorf("uint64 bad float64(%v): expected error", badF)
+		}
+	}
+
+	u8Col := ColumnStoreColumn{Name: "u8", Path: "u8", ValueType: ColumnStoreValueUint8}
+	if v, err := convertColumnDeclaredTemplateV1Value(u8Col, encodeTD1DFloat64(255.0), true); err != nil || v.Uint8 != 255 {
+		t.Fatalf("uint8 exact float64(255.0): v=%+v err=%v", v, err)
+	}
+	if _, err := convertColumnDeclaredTemplateV1Value(u8Col, encodeTD1DFloat64(256.0), true); err == nil {
+		t.Errorf("uint8 float64(256.0) expected error")
+	}
+	if _, err := convertColumnDeclaredTemplateV1Value(u8Col, encodeTD1DFloat64(12.5), true); err == nil {
+		t.Errorf("uint8 float64(12.5) expected error")
+	}
+
+	// 3. Float32Vector: count != uint64(dims) (huge count) and trailing bytes rejected.
+	vecCol := ColumnStoreColumn{Name: "v", Path: "v", ValueType: ColumnStoreValueFloat32Vector, VectorDims: 2}
+	goodVec := encodeTD1DArray(encodeTD1DFloat64(1.0), encodeTD1DFloat64(2.0))
+	if v, err := convertColumnDeclaredTemplateV1Value(vecCol, goodVec, true); err != nil || len(v.Float32Vector) != 2 || v.Float32Vector[0] != 1 || v.Float32Vector[1] != 2 {
+		t.Fatalf("good float32_vector: v=%+v err=%v", v, err)
+	}
+	trailingVec := append(append([]byte(nil), goodVec...), 0x7f)
+	if _, err := convertColumnDeclaredTemplateV1Value(vecCol, trailingVec, true); err == nil {
+		t.Errorf("float32_vector with trailing bytes expected error")
+	}
+	hugeCountVec := []byte{templateV1KindArray}
+	hugeCountVec = appendTemplateV1Uvarint(hugeCountVec, (uint64(1)<<32)+2)
+	hugeCountVec = append(hugeCountVec, encodeTD1DFloat64(1.0)...)
+	hugeCountVec = append(hugeCountVec, encodeTD1DFloat64(2.0)...)
+	if _, err := convertColumnDeclaredTemplateV1Value(vecCol, hugeCountVec, true); err == nil {
+		t.Errorf("float32_vector with huge count expected error")
+	}
+
+	// 4. End-to-end extractColumnDeclaredRows over JSON-encoded TD1D documents.
+	enc := &TemplateV1Encoder{}
+	jsonDoc := []byte(`{"b":"AQID","b_arr":[4,5,255],"u":42,"u8":255,"v":[1.5,-2.5]}`)
+	docEnv, err := enc.EncodeDocumentJSON(jsonDoc)
+	if err != nil {
+		t.Fatalf("EncodeDocumentJSON: %v", err)
+	}
+	arrCol := bytesCol
+	arrCol.Name = "b_arr"
+	arrCol.Path = "b_arr"
+	cfg := ColumnStoreConfig{
+		Columns: []ColumnStoreColumn{bytesCol, arrCol, u64Col, u8Col, vecCol},
+	}
+	rows, err := extractColumnDeclaredRowsFromTemplateV1Documents(cfg, []columnWriteDocument{{ID: []byte("d1"), Document: docEnv}}, nil)
+	if err != nil {
+		t.Fatalf("extractColumnDeclaredRows: %v", err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("extractColumnDeclaredRows len=%d want 1", len(rows))
+	}
+	if !bytes.Equal(rows[0].Values[0].Bytes, []byte{1, 2, 3}) ||
+		!bytes.Equal(rows[0].Values[1].Bytes, []byte{4, 5, 255}) ||
+		rows[0].Values[2].Uint64 != 42 ||
+		rows[0].Values[3].Uint8 != 255 ||
+		len(rows[0].Values[4].Float32Vector) != 2 || rows[0].Values[4].Float32Vector[0] != 1.5 || rows[0].Values[4].Float32Vector[1] != -2.5 {
+		t.Fatalf("extractColumnDeclaredRows mismatch: %+v", rows[0].Values)
+	}
+}
+
 func BenchmarkEngineRow_vs_Document(b *testing.B) {
 	const (
 		seedRows   = 256

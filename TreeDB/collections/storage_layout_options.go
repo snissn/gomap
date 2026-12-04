@@ -2,6 +2,7 @@ package collections
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -453,8 +454,8 @@ func convertColumnDeclaredTemplateV1Value(col ColumnStoreColumn, raw []byte, fou
 		case templateV1KindJSONNumber:
 			pos := 1
 			nb, err := readTemplateV1JSONNumberBytes(raw, &pos)
-			if err != nil {
-				return columnDeclaredValue{}, err
+			if err != nil || pos != len(raw) {
+				return columnDeclaredValue{}, errors.New("malformed template-v1 JSON number")
 			}
 			i, ok := parseInt64Bytes(nb)
 			if !ok {
@@ -480,11 +481,20 @@ func convertColumnDeclaredTemplateV1Value(col ColumnStoreColumn, raw []byte, fou
 				return columnDeclaredValue{}, errors.New("uint64 out of range")
 			}
 			val.Uint64 = uint64(i)
+		case templateV1KindFloat64:
+			if len(raw) != 9 {
+				return columnDeclaredValue{}, errors.New("malformed template-v1 float64")
+			}
+			u, err := exactFloat64AsUint64(math.Float64frombits(binary.BigEndian.Uint64(raw[1:9])))
+			if err != nil {
+				return columnDeclaredValue{}, err
+			}
+			val.Uint64 = u
 		case templateV1KindJSONNumber:
 			pos := 1
 			nb, err := readTemplateV1JSONNumberBytes(raw, &pos)
-			if err != nil {
-				return columnDeclaredValue{}, err
+			if err != nil || pos != len(raw) {
+				return columnDeclaredValue{}, errors.New("malformed template-v1 JSON number")
 			}
 			u, err := strconv.ParseUint(string(nb), 10, 64)
 			if err != nil {
@@ -556,6 +566,84 @@ func convertColumnDeclaredTemplateV1Value(col ColumnStoreColumn, raw []byte, fou
 				return columnDeclaredValue{}, errors.New("malformed template-v1 bytes")
 			}
 			val.Bytes = bytes.Clone(raw[pos:])
+		case templateV1KindString:
+			pos := 1
+			n, err := readTemplateV1Uvarint(raw, &pos)
+			if err != nil || n > uint64(len(raw)-pos) || pos+int(n) != len(raw) {
+				return columnDeclaredValue{}, errors.New("malformed template-v1 bytes string")
+			}
+			decoded, err := base64.StdEncoding.DecodeString(string(raw[pos:]))
+			if err != nil {
+				return columnDeclaredValue{}, fmt.Errorf("expected bytes or valid base64 string: %w", err)
+			}
+			val.Bytes = decoded
+		case templateV1KindArray:
+			pos := 1
+			count, err := readTemplateV1Uvarint(raw, &pos)
+			if err != nil {
+				return columnDeclaredValue{}, err
+			}
+			if err := validateTemplateV1ArrayCount(raw, &pos, count); err != nil {
+				return columnDeclaredValue{}, err
+			}
+			out := make([]byte, int(count))
+			for i := 0; i < len(out); i++ {
+				if pos >= len(raw) {
+					return columnDeclaredValue{}, errors.New("malformed bytes array element")
+				}
+				ek := raw[pos]
+				pos++
+				var b int64
+				switch ek {
+				case templateV1KindInt64:
+					if len(raw)-pos < 8 {
+						return columnDeclaredValue{}, errors.New("malformed bytes array int64")
+					}
+					b = int64(binary.LittleEndian.Uint64(raw[pos : pos+8]))
+					pos += 8
+				case templateV1KindUint64:
+					if len(raw)-pos < 8 {
+						return columnDeclaredValue{}, errors.New("malformed bytes array uint64")
+					}
+					u := binary.LittleEndian.Uint64(raw[pos : pos+8])
+					pos += 8
+					if u > 255 {
+						return columnDeclaredValue{}, fmt.Errorf("bytes[%d]=%d outside byte range", i, u)
+					}
+					b = int64(u)
+				case templateV1KindFloat64:
+					if len(raw)-pos < 8 {
+						return columnDeclaredValue{}, errors.New("malformed bytes array float64")
+					}
+					f := math.Float64frombits(binary.BigEndian.Uint64(raw[pos : pos+8]))
+					pos += 8
+					var err2 error
+					b, err2 = exactFloat64AsInt64(f)
+					if err2 != nil {
+						return columnDeclaredValue{}, fmt.Errorf("bytes[%d]: %w", i, err2)
+					}
+				case templateV1KindJSONNumber:
+					nb, err2 := readTemplateV1JSONNumberBytes(raw, &pos)
+					if err2 != nil {
+						return columnDeclaredValue{}, err2
+					}
+					var ok bool
+					b, ok = parseInt64Bytes(nb)
+					if !ok {
+						return columnDeclaredValue{}, fmt.Errorf("bytes[%d] expected integer got %q", i, string(nb))
+					}
+				default:
+					return columnDeclaredValue{}, fmt.Errorf("bytes[%d] expected integer got template-v1 kind %d", i, ek)
+				}
+				if b < 0 || b > 255 {
+					return columnDeclaredValue{}, fmt.Errorf("bytes[%d]=%d outside byte range", i, b)
+				}
+				out[i] = byte(b)
+			}
+			if pos != len(raw) {
+				return columnDeclaredValue{}, errors.New("trailing bytes array data")
+			}
+			val.Bytes = out
 		default:
 			return columnDeclaredValue{}, fmt.Errorf("expected bytes got template-v1 kind %d", kind)
 		}
@@ -577,11 +665,20 @@ func convertColumnDeclaredTemplateV1Value(col ColumnStoreColumn, raw []byte, fou
 				return columnDeclaredValue{}, errors.New("integer out of range")
 			}
 			n = int64(u)
+		case templateV1KindFloat64:
+			if len(raw) != 9 {
+				return columnDeclaredValue{}, errors.New("malformed template-v1 float64")
+			}
+			var err error
+			n, err = exactFloat64AsInt64(math.Float64frombits(binary.BigEndian.Uint64(raw[1:9])))
+			if err != nil {
+				return columnDeclaredValue{}, err
+			}
 		case templateV1KindJSONNumber:
 			pos := 1
 			nb, err := readTemplateV1JSONNumberBytes(raw, &pos)
-			if err != nil {
-				return columnDeclaredValue{}, err
+			if err != nil || pos != len(raw) {
+				return columnDeclaredValue{}, errors.New("malformed template-v1 JSON number")
 			}
 			var ok bool
 			n, ok = parseInt64Bytes(nb)
@@ -633,7 +730,7 @@ func convertColumnDeclaredTemplateV1Value(col ColumnStoreColumn, raw []byte, fou
 		}
 		pos := 1
 		count, err := readTemplateV1Uvarint(raw, &pos)
-		if err != nil || int(count) != dims {
+		if err != nil || count != uint64(dims) {
 			return columnDeclaredValue{}, fmt.Errorf("float32_vector dims=%d want %d", count, dims)
 		}
 		vec := make([]float32, dims)
@@ -681,11 +778,27 @@ func convertColumnDeclaredTemplateV1Value(col ColumnStoreColumn, raw []byte, fou
 			}
 			vec[i] = float32(f)
 		}
+		if pos != len(raw) {
+			return columnDeclaredValue{}, errors.New("trailing float32_vector bytes")
+		}
 		val.Float32Vector = vec
 	default:
 		return columnDeclaredValue{}, fmt.Errorf("unsupported template-v1 declared value type %q", col.ValueType)
 	}
 	return val, nil
+}
+
+func exactFloat64AsUint64(value float64) (uint64, error) {
+	const uint64UpperBoundAsFloat64 = 18446744073709551616.0 // 2^64, exact in float64
+	if math.IsNaN(value) || math.IsInf(value, 0) || math.Trunc(value) != value ||
+		value < 0 || value >= uint64UpperBoundAsFloat64 {
+		return 0, fmt.Errorf("collections: number %v is not a uint64", value)
+	}
+	out := uint64(value)
+	if float64(out) != value {
+		return 0, fmt.Errorf("collections: number %v is not exactly representable as uint64", value)
+	}
+	return out, nil
 }
 
 func splitColumnPathSegments(columns []ColumnStoreColumn) [][]string {

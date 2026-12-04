@@ -1159,6 +1159,9 @@ func appendMulSlotValue(dst []byte, existing []byte, factor TemplateV1PatchValue
 		if math.IsNaN(nextF) || math.IsInf(nextF, 0) {
 			return dst, false, errors.New("collections: template-v1 $mul float64 overflow")
 		}
+		if exactUint64EqualsFloat64(cur, nextF) {
+			return dst, false, nil
+		}
 		var buf [9]byte
 		buf[0] = templateV1KindFloat64
 		binary.BigEndian.PutUint64(buf[1:], math.Float64bits(nextF))
@@ -1297,7 +1300,8 @@ func compareTemplateV1SlotWithPatchValue(existing []byte, target TemplateV1Patch
 	case 2:
 		var ef float64
 		var ei int64
-		var eIsInt bool
+		var eu uint64
+		var eIsInt, eIsUint bool
 		switch existing[0] {
 		case templateV1KindInt64:
 			if len(existing) != 9 {
@@ -1310,10 +1314,8 @@ func compareTemplateV1SlotWithPatchValue(existing []byte, target TemplateV1Patch
 			if len(existing) != 9 {
 				return 0, errors.New("collections: malformed template-v1 uint64")
 			}
-			eu := binary.LittleEndian.Uint64(existing[1:9])
-			if eu <= math.MaxInt64 {
-				ei, eIsInt = int64(eu), true
-			}
+			eu = binary.LittleEndian.Uint64(existing[1:9])
+			eIsUint = true
 			ef = float64(eu)
 		case templateV1KindJSONNumber:
 			pos := 1
@@ -1325,6 +1327,9 @@ func compareTemplateV1SlotWithPatchValue(existing []byte, target TemplateV1Patch
 			if v, ok := parseInt64Bytes(nb); ok {
 				ei, eIsInt = v, true
 				ef = float64(v)
+			} else if u, uErr := strconv.ParseUint(string(nb), 10, 64); uErr == nil {
+				eu, eIsUint = u, true
+				ef = float64(u)
 			} else {
 				ef, err = parseFloat64Bytes(nb)
 				if err != nil {
@@ -1339,15 +1344,14 @@ func compareTemplateV1SlotWithPatchValue(existing []byte, target TemplateV1Patch
 		}
 		var tf float64
 		var ti int64
-		var tIsInt bool
+		var tu uint64
+		var tIsInt, tIsUint bool
 		switch target.Kind {
 		case TemplateV1PatchValueInt64:
 			ti, tIsInt = target.Int64, true
 			tf = float64(target.Int64)
 		case TemplateV1PatchValueUint64:
-			if target.Uint64 <= math.MaxInt64 {
-				ti, tIsInt = int64(target.Uint64), true
-			}
+			tu, tIsUint = target.Uint64, true
 			tf = float64(target.Uint64)
 		case TemplateV1PatchValueFloat64:
 			tf = target.Float64
@@ -1355,6 +1359,9 @@ func compareTemplateV1SlotWithPatchValue(existing []byte, target TemplateV1Patch
 			if v, ok := parseInt64Bytes([]byte(target.Str)); ok {
 				ti, tIsInt = v, true
 				tf = float64(v)
+			} else if u, uErr := strconv.ParseUint(target.Str, 10, 64); uErr == nil {
+				tu, tIsUint = u, true
+				tf = float64(u)
 			} else {
 				tf, err = parseFloat64Bytes([]byte(target.Str))
 				if err != nil {
@@ -1371,11 +1378,52 @@ func compareTemplateV1SlotWithPatchValue(existing []byte, target TemplateV1Patch
 			}
 			return 0, nil
 		}
+		if eIsUint && tIsUint {
+			if eu < tu {
+				return -1, nil
+			}
+			if eu > tu {
+				return 1, nil
+			}
+			return 0, nil
+		}
+		if eIsUint && tIsInt {
+			if ti < 0 {
+				return 1, nil
+			}
+			u := uint64(ti)
+			if eu < u {
+				return -1, nil
+			}
+			if eu > u {
+				return 1, nil
+			}
+			return 0, nil
+		}
+		if eIsInt && tIsUint {
+			if ei < 0 {
+				return -1, nil
+			}
+			u := uint64(ei)
+			if u < tu {
+				return -1, nil
+			}
+			if u > tu {
+				return 1, nil
+			}
+			return 0, nil
+		}
 		if eIsInt {
 			return compareFieldInt64Float64(ei, tf), nil
 		}
 		if tIsInt {
 			return -compareFieldInt64Float64(ti, ef), nil
+		}
+		if eIsUint {
+			return compareFieldUint64Float64(eu, tf), nil
+		}
+		if tIsUint {
+			return -compareFieldUint64Float64(tu, ef), nil
 		}
 		if math.IsNaN(ef) {
 			if math.IsNaN(tf) {
@@ -1419,6 +1467,30 @@ func compareTemplateV1SlotWithPatchValue(existing []byte, target TemplateV1Patch
 	default:
 		return 0, errors.New("collections: template-v1 $min/$max unsupported comparison")
 	}
+}
+
+func compareFieldUint64Float64(u uint64, f float64) int {
+	if math.IsNaN(f) {
+		return 1
+	}
+	const maxUint64Plus1 = 18446744073709551616.0 // 2^64, exact in float64
+	if f < 0 {
+		return 1
+	}
+	if f >= maxUint64Plus1 {
+		return -1
+	}
+	trunc := uint64(f)
+	if u < trunc {
+		return -1
+	}
+	if u > trunc {
+		return 1
+	}
+	if f > float64(trunc) {
+		return -1
+	}
+	return 0
 }
 
 // appendMinMaxSlotValue applies $min (isMax=false) or $max (isMax=true) to an existing slot.
@@ -2718,11 +2790,11 @@ func (c *Collection) UpdateTemplateV1Patch(docID []byte, patches []TemplateV1Fie
 	return c.updateTemplateV1PatchValidated(docID, patches, false)
 }
 
-func (c *Collection) updateTemplateV1PatchValidated(docID []byte, patches []TemplateV1FieldPatch, prevalidated bool) (matched, modified bool, stats TemplateV1PatchStats, err error) {
+func (c *Collection) updateTemplateV1PatchValidated(docID []byte, patches []TemplateV1FieldPatch, trustedRowSchema bool) (matched, modified bool, stats TemplateV1PatchStats, err error) {
 	if c == nil {
 		return false, false, TemplateV1PatchStats{}, errCollectionNil
 	}
-	if !prevalidated {
+	if !trustedRowSchema {
 		if schema := c.currentMeta().Options.RowSchema; schema != nil {
 			if err := validateTemplateV1PatchesAgainstRowSchema(patches, schema); err != nil {
 				return false, false, TemplateV1PatchStats{}, err
@@ -2730,10 +2802,10 @@ func (c *Collection) updateTemplateV1PatchValidated(docID []byte, patches []Temp
 		}
 	}
 	if c.nativeJSON == nil {
-		return c.legacyUpdateTemplateV1PatchSingle(docID, patches)
+		return c.legacyUpdateTemplateV1PatchSingle(docID, patches, trustedRowSchema)
 	}
 	items := [1]TemplateV1PatchBatchItem{{DocumentID: docID, Patches: patches}}
-	results, stats, err := c.updateTemplateV1PatchBatchValidated(items[:], true)
+	results, stats, err := c.updateTemplateV1PatchBatchValidated(items[:], true, trustedRowSchema)
 	if err != nil {
 		return false, false, TemplateV1PatchStats{}, err
 	}
@@ -2746,10 +2818,10 @@ func (c *Collection) updateTemplateV1PatchValidated(docID []byte, patches []Temp
 // UpdateTemplateV1PatchBatch applies value-typed field patches ($set/$inc/$unset)
 // atomically across a batch of documents in a template-v1 collection.
 func (c *Collection) UpdateTemplateV1PatchBatch(items []TemplateV1PatchBatchItem) ([]UpdateBatchResult, TemplateV1PatchStats, error) {
-	return c.updateTemplateV1PatchBatchValidated(items, false)
+	return c.updateTemplateV1PatchBatchValidated(items, false, false)
 }
 
-func (c *Collection) updateTemplateV1PatchBatchValidated(items []TemplateV1PatchBatchItem, prevalidated bool) ([]UpdateBatchResult, TemplateV1PatchStats, error) {
+func (c *Collection) updateTemplateV1PatchBatchValidated(items []TemplateV1PatchBatchItem, prevalidated bool, trustedRowSchema bool) ([]UpdateBatchResult, TemplateV1PatchStats, error) {
 	if c == nil {
 		return nil, TemplateV1PatchStats{}, errCollectionNil
 	}
@@ -2763,9 +2835,9 @@ func (c *Collection) updateTemplateV1PatchBatchValidated(items []TemplateV1Patch
 		}
 	}
 	if c.nativeJSON != nil {
-		return c.nativeUpdateTemplateV1PatchBatch(items)
+		return c.nativeUpdateTemplateV1PatchBatch(items, trustedRowSchema)
 	}
-	return c.legacyUpdateTemplateV1PatchBatch(items)
+	return c.legacyUpdateTemplateV1PatchBatch(items, trustedRowSchema)
 }
 
 func convertStoredTemplateV1ToHashDocument(dst []byte, stored []byte, resolver templateV1Resolver) ([]byte, error) {
@@ -2830,7 +2902,7 @@ func wrapTemplateV1IngestEnvelope(records []templateV1Record, hashDoc []byte) []
 	return append(out, hashDoc...)
 }
 
-func (c *Collection) nativeUpdateTemplateV1PatchBatch(items []TemplateV1PatchBatchItem) ([]UpdateBatchResult, TemplateV1PatchStats, error) {
+func (c *Collection) nativeUpdateTemplateV1PatchBatch(items []TemplateV1PatchBatchItem, trustedRowSchema bool) ([]UpdateBatchResult, TemplateV1PatchStats, error) {
 	if c.manager.isClosing() {
 		return nil, TemplateV1PatchStats{}, backenddb.ErrClosed
 	}
@@ -2846,7 +2918,7 @@ func (c *Collection) nativeUpdateTemplateV1PatchBatch(items []TemplateV1PatchBat
 		}
 	}
 
-	results, stats, committed, err := c.nativeUpdateTemplateV1PatchBatchCommit(items)
+	results, stats, committed, err := c.nativeUpdateTemplateV1PatchBatchCommit(items, trustedRowSchema)
 	if err != nil {
 		return nil, TemplateV1PatchStats{}, c.invalidateVectorIndexCoverageOnAcceptedMutation(err)
 	}
@@ -2861,7 +2933,7 @@ func (c *Collection) nativeUpdateTemplateV1PatchBatch(items []TemplateV1PatchBat
 	return results, stats, nil
 }
 
-func (c *Collection) nativeUpdateTemplateV1PatchBatchCommit(items []TemplateV1PatchBatchItem) (results []UpdateBatchResult, stats TemplateV1PatchStats, committed bool, resultErr error) {
+func (c *Collection) nativeUpdateTemplateV1PatchBatchCommit(items []TemplateV1PatchBatchItem, trustedRowSchema bool) (results []UpdateBatchResult, stats TemplateV1PatchStats, committed bool, resultErr error) {
 	lockVector, _, err := c.prepareNativeProducerMutationLock()
 	if err != nil {
 		return nil, TemplateV1PatchStats{}, false, err
@@ -2876,7 +2948,7 @@ func (c *Collection) nativeUpdateTemplateV1PatchBatchCommit(items []TemplateV1Pa
 		resultErr = errors.Join(resultErr, tx.releasePooled())
 	}()
 
-	results, stats, err = tx.updateTemplateV1PatchBatchInto(c.name, items)
+	results, stats, err = tx.updateTemplateV1PatchBatchInto(c.name, items, trustedRowSchema)
 	if err != nil {
 		return nil, TemplateV1PatchStats{}, false, err
 	}
@@ -3140,7 +3212,7 @@ func (r *nativePatchMemoTemplateResolver) nextTemplateV1ID() (uint64, error) {
 	return r.base.nextTemplateV1ID()
 }
 
-func (t *NativeJSONTxn) updateTemplateV1PatchBatchInto(name string, items []TemplateV1PatchBatchItem) (result []UpdateBatchResult, stats TemplateV1PatchStats, resultErr error) {
+func (t *NativeJSONTxn) updateTemplateV1PatchBatchInto(name string, items []TemplateV1PatchBatchItem, trustedRowSchema bool) (result []UpdateBatchResult, stats TemplateV1PatchStats, resultErr error) {
 	if t == nil {
 		return nil, TemplateV1PatchStats{}, backenddb.ErrClosed
 	}
@@ -3200,6 +3272,7 @@ func (t *NativeJSONTxn) updateTemplateV1PatchBatchInto(name string, items []Temp
 	if err != nil {
 		return nil, TemplateV1PatchStats{}, err
 	}
+	planner.options.trustedRowSchema = trustedRowSchema
 	domainKey, hasDomainKey := nativeTemplateDomainCacheKey(g)
 	memoResolver := &nativePatchMemoTemplateResolver{
 		txn:          t,
@@ -3399,7 +3472,7 @@ func (t *NativeJSONTxn) updateTemplateV1PatchBatchInto(name string, items []Temp
 	return result, stats, nil
 }
 
-func (c *Collection) legacyUpdateTemplateV1PatchSingle(docID []byte, patches []TemplateV1FieldPatch) (matched, modified bool, stats TemplateV1PatchStats, err error) {
+func (c *Collection) legacyUpdateTemplateV1PatchSingle(docID []byte, patches []TemplateV1FieldPatch, trustedRowSchema bool) (matched, modified bool, stats TemplateV1PatchStats, err error) {
 	if c.db == nil {
 		return false, false, TemplateV1PatchStats{}, errCollectionDBNil
 	}
@@ -3444,15 +3517,15 @@ func (c *Collection) legacyUpdateTemplateV1PatchSingle(docID []byte, patches []T
 	}
 
 	if combiner, domain := c.updateFastPathWithoutCreatingCombiner(); combiner != nil {
-		matched, modified, err = combiner.updateTemplateV1(c, docID, updateFn)
+		matched, modified, err = combiner.updateTemplateV1(c, docID, updateFn, trustedRowSchema)
 	} else if domain != nil {
 		defer domain.finishInlineUpdateWithoutCombiner()
 		domain.observeUpdateCombineInline()
-		matched, modified, err = c.updateSingleInlineTemplateV1WithoutCombiner(domain, docID, updateFn)
+		matched, modified, err = c.updateSingleInlineTemplateV1WithoutCombiner(domain, docID, updateFn, trustedRowSchema)
 	} else if combiner := c.updateCombiner(); combiner != nil {
-		matched, modified, err = combiner.updateTemplateV1(c, docID, updateFn)
+		matched, modified, err = combiner.updateTemplateV1(c, docID, updateFn, trustedRowSchema)
 	} else {
-		matched, modified, err = c.updateDirectTemplateV1(docID, updateFn)
+		matched, modified, err = c.updateDirectTemplateV1(docID, updateFn, trustedRowSchema)
 	}
 	err = c.invalidateVectorIndexCoverageOnAcceptedMutation(err)
 	if err != nil {
@@ -3464,7 +3537,7 @@ func (c *Collection) legacyUpdateTemplateV1PatchSingle(docID []byte, patches []T
 	return matched, modified, attemptStats, nil
 }
 
-func (c *Collection) legacyUpdateTemplateV1PatchBatch(items []TemplateV1PatchBatchItem) ([]UpdateBatchResult, TemplateV1PatchStats, error) {
+func (c *Collection) legacyUpdateTemplateV1PatchBatch(items []TemplateV1PatchBatchItem, trustedRowSchema bool) ([]UpdateBatchResult, TemplateV1PatchStats, error) {
 	if c.db == nil {
 		return nil, TemplateV1PatchStats{}, errCollectionDBNil
 	}
@@ -3578,6 +3651,7 @@ func (c *Collection) legacyUpdateTemplateV1PatchBatch(items []TemplateV1PatchBat
 				return cur, anyChanged, nil
 			},
 			allowTemplateV1StoredDocument: true,
+			trustedRowSchema:              trustedRowSchema,
 		}
 	}
 

@@ -893,3 +893,148 @@ func TestLegacyTemplateV1PatchConcurrentNewTemplates(t *testing.T) {
 		}
 	}
 }
+
+func TestTemplateV1PatchMinMaxUint64ExactComparison(t *testing.T) {
+	_, col, cleanup := openTestTemplateV1Collection(t, t.TempDir(), treedb.ProfileFast, nil)
+	defer func() { _ = cleanup() }()
+
+	enc := &TemplateV1Encoder{}
+	d1, err := enc.EncodeDocumentJSON([]byte(`{"v":0}`))
+	if err != nil {
+		t.Fatalf("EncodeDocumentJSON: %v", err)
+	}
+	if _, err := col.InsertBatchWithTemplateV1Encoder([][]byte{[]byte("u1")}, [][]byte{d1}, enc); err != nil {
+		t.Fatalf("InsertBatchWithTemplateV1Encoder: %v", err)
+	}
+	// Seed native templateV1KindUint64 = MaxUint64.
+	if _, mod, _, err := col.UpdateTemplateV1Patch([]byte("u1"), []TemplateV1FieldPatch{
+		PatchSetUint64("v", math.MaxUint64),
+	}); err != nil || !mod {
+		t.Fatalf("PatchSetUint64(MaxUint64): mod=%v err=%v", mod, err)
+	}
+
+	// $min(MaxUint64, MaxUint64-1) must update to MaxUint64-1 (lossy float64 would treat them equal!).
+	if _, mod, _, err := col.UpdateTemplateV1Patch([]byte("u1"), []TemplateV1FieldPatch{
+		{Path: "v", Op: TemplateV1PatchMin, Value: TemplateV1PatchValue{Kind: TemplateV1PatchValueUint64, Uint64: math.MaxUint64 - 1}},
+	}); err != nil || !mod {
+		t.Fatalf("$min(MaxUint64, MaxUint64-1): mod=%v err=%v; want mod=true", mod, err)
+	}
+	getJSON := func(id []byte) string {
+		t.Helper()
+		raw, err := col.Get(id)
+		if err != nil {
+			t.Fatalf("Get(%q): %v", id, err)
+		}
+		if col.nativeJSON != nil {
+			r, err := col.nativeJSON.Capture(col.name)
+			if err != nil {
+				t.Fatalf("Capture: %v", err)
+			}
+			defer func() { _ = r.Close() }()
+			jb, err := templateV1StoredDocumentJSON(raw, r.templateResolver(func(uint64) error { return nil }))
+			if err != nil {
+				t.Fatalf("templateV1StoredDocumentJSON: %v", err)
+			}
+			return string(jb)
+		}
+		snap := col.db.AcquireSnapshot()
+		defer func() { _ = snap.Close() }()
+		catalog, err := col.catalogForSnapshot(snap)
+		if err != nil {
+			t.Fatalf("catalogForSnapshot: %v", err)
+		}
+		opts := collectionOptionsWithTemplateV1Resolver(collectionOptions{documentFormat: DocumentFormatTemplateV1}, snap, catalog)
+		jb, err := templateV1StoredDocumentJSON(raw, opts.templateResolver)
+		if err != nil {
+			t.Fatalf("templateV1StoredDocumentJSON: %v", err)
+		}
+		return string(jb)
+	}
+	if gotJSON := getJSON([]byte("u1")); !strings.Contains(gotJSON, "18446744073709551614") {
+		t.Fatalf("after $min want MaxUint64-1, got %s", gotJSON)
+	}
+
+	// $min(MaxUint64-1, MaxUint64) must be a no-op.
+	if _, mod, _, err := col.UpdateTemplateV1Patch([]byte("u1"), []TemplateV1FieldPatch{
+		{Path: "v", Op: TemplateV1PatchMin, Value: TemplateV1PatchValue{Kind: TemplateV1PatchValueUint64, Uint64: math.MaxUint64}},
+	}); err != nil || mod {
+		t.Fatalf("$min(MaxUint64-1, MaxUint64): mod=%v err=%v; want mod=false", mod, err)
+	}
+
+	// $max(MaxUint64-1, MaxUint64) must update back to MaxUint64.
+	if _, mod, _, err := col.UpdateTemplateV1Patch([]byte("u1"), []TemplateV1FieldPatch{
+		{Path: "v", Op: TemplateV1PatchMax, Value: TemplateV1PatchValue{Kind: TemplateV1PatchValueUint64, Uint64: math.MaxUint64}},
+	}); err != nil || !mod {
+		t.Fatalf("$max(MaxUint64-1, MaxUint64): mod=%v err=%v; want mod=true", mod, err)
+	}
+	if gotJSON := getJSON([]byte("u1")); !strings.Contains(gotJSON, "18446744073709551615") {
+		t.Fatalf("after $max want MaxUint64, got %s", gotJSON)
+	}
+
+	// Set to MaxInt64+1 and compare against MaxInt64 (exact int64 vs uint64 boundary).
+	const maxInt64Plus1 = uint64(math.MaxInt64) + 1
+	if _, mod, _, err := col.UpdateTemplateV1Patch([]byte("u1"), []TemplateV1FieldPatch{
+		PatchSetUint64("v", maxInt64Plus1),
+	}); err != nil || !mod {
+		t.Fatalf("PatchSetUint64(MaxInt64+1): mod=%v err=%v", mod, err)
+	}
+	// $max(MaxInt64+1, MaxInt64) must be no-op.
+	if _, mod, _, err := col.UpdateTemplateV1Patch([]byte("u1"), []TemplateV1FieldPatch{
+		{Path: "v", Op: TemplateV1PatchMax, Value: TemplateV1PatchValue{Kind: TemplateV1PatchValueInt64, Int64: math.MaxInt64}},
+	}); err != nil || mod {
+		t.Fatalf("$max(MaxInt64+1, MaxInt64): mod=%v err=%v; want mod=false", mod, err)
+	}
+	// $min(MaxInt64+1, MaxInt64) must update to MaxInt64.
+	if _, mod, _, err := col.UpdateTemplateV1Patch([]byte("u1"), []TemplateV1FieldPatch{
+		{Path: "v", Op: TemplateV1PatchMin, Value: TemplateV1PatchValue{Kind: TemplateV1PatchValueInt64, Int64: math.MaxInt64}},
+	}); err != nil || !mod {
+		t.Fatalf("$min(MaxInt64+1, MaxInt64): mod=%v err=%v; want mod=true", mod, err)
+	}
+	if gotJSON := getJSON([]byte("u1")); !strings.Contains(gotJSON, "9223372036854775807") {
+		t.Fatalf("after $min(MaxInt64+1, MaxInt64) want MaxInt64, got %s", gotJSON)
+	}
+	// Now existing is int64(MaxInt64); $max(MaxInt64, MaxInt64+1) must update to MaxInt64+1.
+	if _, mod, _, err := col.UpdateTemplateV1Patch([]byte("u1"), []TemplateV1FieldPatch{
+		{Path: "v", Op: TemplateV1PatchMax, Value: TemplateV1PatchValue{Kind: TemplateV1PatchValueUint64, Uint64: maxInt64Plus1}},
+	}); err != nil || !mod {
+		t.Fatalf("$max(MaxInt64, MaxInt64+1): mod=%v err=%v; want mod=true", mod, err)
+	}
+	// Also test uint64 vs negative int64: $max(MaxInt64+1, -1) is no-op.
+	if _, mod, _, err := col.UpdateTemplateV1Patch([]byte("u1"), []TemplateV1FieldPatch{
+		{Path: "v", Op: TemplateV1PatchMax, Value: TemplateV1PatchValue{Kind: TemplateV1PatchValueInt64, Int64: -1}},
+	}); err != nil || mod {
+		t.Fatalf("$max(MaxInt64+1, -1): mod=%v err=%v; want mod=false", mod, err)
+	}
+	// Test $mul uint64 no-op when multiplying by 1.0 (exactUint64EqualsFloat64).
+	if _, mod, _, err := col.UpdateTemplateV1Patch([]byte("u1"), []TemplateV1FieldPatch{
+		PatchSetUint64("v", 42),
+	}); err != nil || !mod {
+		t.Fatalf("PatchSetUint64(42): mod=%v err=%v", mod, err)
+	}
+	if _, mod, _, err := col.UpdateTemplateV1Patch([]byte("u1"), []TemplateV1FieldPatch{
+		{Path: "v", Op: TemplateV1PatchMul, Value: TemplateV1PatchValue{Kind: TemplateV1PatchValueFloat64, Float64: 1.0}},
+	}); err != nil || mod {
+		t.Fatalf("$mul(uint64(42), 1.0): mod=%v err=%v; want mod=false", mod, err)
+	}
+
+	// Exact compareFieldUint64Float64 edge cases.
+	for _, tc := range []struct {
+		u    uint64
+		f    float64
+		want int
+	}{
+		{0, -0.0, 0},
+		{0, -1.0, 1},
+		{0, 0.5, -1},
+		{1, 0.5, 1},
+		{math.MaxUint64, float64(math.MaxUint64), -1}, // float64(MaxUint64) rounds to 2^64
+		{math.MaxUint64, 18446744073709549568.0, 1},   // 2^64 - 2048 < MaxUint64
+		{18446744073709549568, 18446744073709549568.0, 0},
+		{math.MaxUint64, math.Inf(1), -1},
+		{0, math.NaN(), 1},
+	} {
+		if got := compareFieldUint64Float64(tc.u, tc.f); got != tc.want {
+			t.Errorf("compareFieldUint64Float64(%d, %g) = %d, want %d", tc.u, tc.f, got, tc.want)
+		}
+	}
+}

@@ -1276,6 +1276,33 @@ func validateTD1DValueAgainstRowColumn(col RowColumnDef, raw []byte, pos *int, r
 	}
 }
 
+func validateRawJSONFloat32Vector(raw []byte) error {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '[' || !json.Valid(trimmed) {
+		return errors.New("expected non-empty JSON array of finite float32 elements")
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	var elems []any
+	if err := dec.Decode(&elems); err != nil {
+		return fmt.Errorf("invalid float32_vector JSON: %w", err)
+	}
+	if len(elems) == 0 {
+		return errors.New("float32_vector cannot be empty")
+	}
+	for i, elem := range elems {
+		num, ok := elem.(json.Number)
+		if !ok {
+			return fmt.Errorf("float32_vector[%d] must be a number", i)
+		}
+		f, err := strconv.ParseFloat(num.String(), 32)
+		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+			return fmt.Errorf("float32_vector[%d] out of finite float32 range", i)
+		}
+	}
+	return nil
+}
+
 func validateTemplateV1PatchesAgainstRowSchema(patches []TemplateV1FieldPatch, schema *RowSchema) error {
 	if schema == nil || len(patches) == 0 {
 		return nil
@@ -1306,10 +1333,45 @@ func validateTemplateV1PatchesAgainstRowSchema(patches []TemplateV1FieldPatch, s
 				return fmt.Errorf("collections: row_schema cannot unset NOT NULL column %q", col.Name)
 			}
 		case TemplateV1PatchInc, TemplateV1PatchMul:
-			if col.Type != RowColInt64 && col.Type != RowColUint64 && col.Type != RowColFloat64 {
+			switch col.Type {
+			case RowColInt64:
+				if p.Value.Kind != TemplateV1PatchValueInt64 {
+					return fmt.Errorf("collections: row_schema numeric op on int64 column %q requires integer operand", col.Name)
+				}
+			case RowColUint64:
+				if p.Value.Kind != TemplateV1PatchValueInt64 && p.Value.Kind != TemplateV1PatchValueUint64 {
+					return fmt.Errorf("collections: row_schema numeric op on uint64 column %q requires integer operand", col.Name)
+				}
+				if p.Op == TemplateV1PatchMul && p.Value.Kind == TemplateV1PatchValueInt64 && p.Value.Int64 < 0 {
+					return fmt.Errorf("collections: row_schema $mul on uint64 column %q requires non-negative integer operand", col.Name)
+				}
+			case RowColFloat64:
+				switch p.Value.Kind {
+				case TemplateV1PatchValueInt64, TemplateV1PatchValueUint64:
+				case TemplateV1PatchValueFloat64:
+					if math.IsNaN(p.Value.Float64) || math.IsInf(p.Value.Float64, 0) {
+						return fmt.Errorf("collections: row_schema column %q float64 must be finite", col.Name)
+					}
+				default:
+					return fmt.Errorf("collections: row_schema numeric op on float64 column %q requires numeric operand", col.Name)
+				}
+			default:
 				return fmt.Errorf("collections: row_schema numeric op not allowed on %s column %q", col.Type, col.Name)
 			}
-		case TemplateV1PatchSet, TemplateV1PatchMin, TemplateV1PatchMax, TemplateV1PatchCurrentDate:
+		case TemplateV1PatchCurrentDate:
+			switch col.Type {
+			case RowColString:
+				if p.Value.Kind != TemplateV1PatchValueString {
+					return fmt.Errorf("collections: row_schema $currentDate on string column %q requires string value", col.Name)
+				}
+			case RowColJSON:
+				if p.Value.Kind != TemplateV1PatchValueString && p.Value.Kind != TemplateV1PatchValueInt64 {
+					return fmt.Errorf("collections: row_schema $currentDate on json column %q requires string or int64 value", col.Name)
+				}
+			default:
+				return fmt.Errorf("collections: row_schema $currentDate not allowed on %s column %q", col.Type, col.Name)
+			}
+		case TemplateV1PatchSet, TemplateV1PatchMin, TemplateV1PatchMax:
 			if p.Value.Kind == TemplateV1PatchValueNull {
 				if !col.Nullable {
 					return fmt.Errorf("collections: row_schema column %q is NOT NULL", col.Name)
@@ -1343,7 +1405,16 @@ func validateTemplateV1PatchesAgainstRowSchema(patches []TemplateV1FieldPatch, s
 				}
 			case RowColFloat64:
 				switch p.Value.Kind {
-				case TemplateV1PatchValueFloat64, TemplateV1PatchValueInt64, TemplateV1PatchValueUint64, TemplateV1PatchValueJSONNumber:
+				case TemplateV1PatchValueInt64, TemplateV1PatchValueUint64:
+				case TemplateV1PatchValueFloat64:
+					if math.IsNaN(p.Value.Float64) || math.IsInf(p.Value.Float64, 0) {
+						return fmt.Errorf("collections: row_schema column %q float64 must be finite", col.Name)
+					}
+				case TemplateV1PatchValueJSONNumber:
+					f, err := strconv.ParseFloat(p.Value.Str, 64)
+					if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+						return fmt.Errorf("collections: row_schema column %q requires finite float64", col.Name)
+					}
 				default:
 					return fmt.Errorf("collections: row_schema column %q requires float64", col.Name)
 				}
@@ -1356,15 +1427,44 @@ func validateTemplateV1PatchesAgainstRowSchema(patches []TemplateV1FieldPatch, s
 					return fmt.Errorf("collections: row_schema column %q requires string", col.Name)
 				}
 			case RowColBytes:
-				if p.Value.Kind != TemplateV1PatchValueBytes && p.Value.Kind != TemplateV1PatchValueString {
+				switch p.Value.Kind {
+				case TemplateV1PatchValueBytes:
+				case TemplateV1PatchValueString:
+					if _, err := base64.StdEncoding.DecodeString(p.Value.Str); err != nil {
+						return fmt.Errorf("collections: row_schema column %q requires bytes or valid base64 string: %w", col.Name, err)
+					}
+				default:
 					return fmt.Errorf("collections: row_schema column %q requires bytes", col.Name)
 				}
 			case RowColFloat32Vector:
-				if p.Value.Kind != TemplateV1PatchValueFloat32Vector && p.Value.Kind != TemplateV1PatchValueRawJSON {
+				switch p.Value.Kind {
+				case TemplateV1PatchValueFloat32Vector:
+					if len(p.Value.Float32Vector) == 0 {
+						return fmt.Errorf("collections: row_schema column %q float32_vector cannot be empty", col.Name)
+					}
+					for i, elem := range p.Value.Float32Vector {
+						f := float64(elem)
+						if math.IsNaN(f) || math.IsInf(f, 0) {
+							return fmt.Errorf("collections: row_schema column %q float32_vector[%d] must be finite", col.Name, i)
+						}
+					}
+				case TemplateV1PatchValueRawJSON:
+					if err := validateRawJSONFloat32Vector(p.Value.RawJSON); err != nil {
+						return fmt.Errorf("collections: row_schema column %q: %w", col.Name, err)
+					}
+				default:
 					return fmt.Errorf("collections: row_schema column %q requires float32_vector", col.Name)
 				}
 			case RowColJSON:
-				// Any valid patch value allowed.
+				if p.Value.Kind == TemplateV1PatchValueRawJSON {
+					trimmed := bytes.TrimSpace(p.Value.RawJSON)
+					if len(trimmed) == 0 || !json.Valid(trimmed) {
+						return fmt.Errorf("collections: row_schema column %q has invalid JSON payload", col.Name)
+					}
+					if bytes.Equal(trimmed, []byte("null")) && !col.Nullable {
+						return fmt.Errorf("collections: row_schema column %q is NOT NULL", col.Name)
+					}
+				}
 			}
 		}
 	}
@@ -1413,6 +1513,14 @@ func validateDocumentMutationAgainstRowSchema(mut DocumentMutation, schema *RowS
 			if !col.Nullable {
 				return fmt.Errorf("collections: row_schema cannot unset NOT NULL column %q", col.Name)
 			}
+		case FieldOpCurrentDate:
+			if op.CurrentDateTimestamp {
+				if col.Type != RowColJSON {
+					return fmt.Errorf("collections: row_schema $currentDate timestamp not allowed on %s column %q", col.Type, col.Name)
+				}
+			} else if col.Type != RowColString && col.Type != RowColJSON {
+				return fmt.Errorf("collections: row_schema $currentDate not allowed on %s column %q", col.Type, col.Name)
+			}
 		case FieldOpSet, FieldOpSetOnInsert, FieldOpMin, FieldOpMax:
 			if op.Value.Kind == FieldValueNull {
 				if !col.Nullable {
@@ -1430,7 +1538,13 @@ func validateDocumentMutationAgainstRowSchema(mut DocumentMutation, schema *RowS
 					return fmt.Errorf("collections: row_schema column %q requires non-negative uint64", col.Name)
 				}
 			case RowColFloat64:
-				if op.Value.Kind != FieldValueFloat64 && op.Value.Kind != FieldValueInt64 && op.Value.Kind != FieldValueInt32 {
+				switch op.Value.Kind {
+				case FieldValueInt64, FieldValueInt32:
+				case FieldValueFloat64:
+					if math.IsNaN(op.Value.Float64) || math.IsInf(op.Value.Float64, 0) {
+						return fmt.Errorf("collections: row_schema column %q float64 must be finite", col.Name)
+					}
+				default:
 					return fmt.Errorf("collections: row_schema column %q requires float64", col.Name)
 				}
 			case RowColBool:
@@ -1442,17 +1556,57 @@ func validateDocumentMutationAgainstRowSchema(mut DocumentMutation, schema *RowS
 					return fmt.Errorf("collections: row_schema column %q requires string", col.Name)
 				}
 			case RowColBytes:
-				if op.Value.Kind != FieldValueBytes && op.Value.Kind != FieldValueString {
+				switch op.Value.Kind {
+				case FieldValueBytes:
+				case FieldValueString:
+					if _, err := base64.StdEncoding.DecodeString(op.Value.Str); err != nil {
+						return fmt.Errorf("collections: row_schema column %q requires bytes or valid base64 string: %w", col.Name, err)
+					}
+				default:
 					return fmt.Errorf("collections: row_schema column %q requires bytes", col.Name)
 				}
 			case RowColFloat32Vector:
 				if op.Value.Kind != FieldValueRawJSON {
 					return fmt.Errorf("collections: row_schema column %q requires float32_vector", col.Name)
 				}
+				if err := validateRawJSONFloat32Vector(op.Value.Bytes); err != nil {
+					return fmt.Errorf("collections: row_schema column %q: %w", col.Name, err)
+				}
 			case RowColJSON:
+				if op.Value.Kind == FieldValueRawJSON {
+					trimmed := bytes.TrimSpace(op.Value.Bytes)
+					if len(trimmed) == 0 || !json.Valid(trimmed) {
+						return fmt.Errorf("collections: row_schema column %q has invalid JSON payload", col.Name)
+					}
+					if bytes.Equal(trimmed, []byte("null")) && !col.Nullable {
+						return fmt.Errorf("collections: row_schema column %q is NOT NULL", col.Name)
+					}
+				}
 			}
 		case FieldOpInc, FieldOpMul:
-			if col.Type != RowColInt64 && col.Type != RowColUint64 && col.Type != RowColFloat64 {
+			switch col.Type {
+			case RowColInt64:
+				if op.Value.Kind != FieldValueInt64 && op.Value.Kind != FieldValueInt32 {
+					return fmt.Errorf("collections: row_schema numeric op on int64 column %q requires integer operand", col.Name)
+				}
+			case RowColUint64:
+				if op.Value.Kind != FieldValueInt64 && op.Value.Kind != FieldValueInt32 {
+					return fmt.Errorf("collections: row_schema numeric op on uint64 column %q requires integer operand", col.Name)
+				}
+				if op.Op == FieldOpMul && op.Value.Int64 < 0 {
+					return fmt.Errorf("collections: row_schema $mul on uint64 column %q requires non-negative integer operand", col.Name)
+				}
+			case RowColFloat64:
+				switch op.Value.Kind {
+				case FieldValueInt64, FieldValueInt32:
+				case FieldValueFloat64:
+					if math.IsNaN(op.Value.Float64) || math.IsInf(op.Value.Float64, 0) {
+						return fmt.Errorf("collections: row_schema column %q float64 must be finite", col.Name)
+					}
+				default:
+					return fmt.Errorf("collections: row_schema numeric op on float64 column %q requires numeric operand", col.Name)
+				}
+			default:
 				return fmt.Errorf("collections: row_schema numeric op not allowed on %s column %q", col.Type, col.Name)
 			}
 		case FieldOpPush, FieldOpAddToSet, FieldOpPop, FieldOpPull, FieldOpPullAll:
