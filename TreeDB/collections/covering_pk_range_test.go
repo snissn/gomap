@@ -133,3 +133,77 @@ func TestScanBorrowedDocumentsRangeFunc_BoundsAndReverse(t *testing.T) {
 		t.Fatalf("nullable typed index must not cover unbounded Distinct(opt)")
 	}
 }
+
+func TestScanBorrowedDocumentsRangeFunc_CheckpointedNativeReverseStreaming(t *testing.T) {
+	dir := t.TempDir()
+	db, err := backenddb.Open(backenddb.Options{Dir: dir})
+	if err != nil {
+		t.Fatalf("backenddb.Open: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	mgr := NewCollectionManager(db)
+	defer func() { _ = mgr.Close() }()
+
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name:    "rev_native",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("rev_native")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	for _, k := range []string{"a", "b", "c", "d"} {
+		if _, err := col.Insert([]byte(k), []byte(`{"k":"`+k+`"}`)); err != nil {
+			t.Fatalf("Insert %s: %v", k, err)
+		}
+	}
+	if err := col.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	if err := db.Checkpoint(); err != nil {
+		t.Fatalf("Checkpoint: %v", err)
+	}
+
+	opts := PrimaryKeyRangeScanOptions{
+		Start:          []byte("a"),
+		HasStart:       true,
+		StartInclusive: true,
+		End:            []byte("c"),
+		HasEnd:         true,
+		EndInclusive:   true,
+		Reverse:        true,
+	}
+
+	// Full reverse range [a, c] on checkpointed physical base must return c, b, a.
+	var got []string
+	trunc, err := col.ScanBorrowedDocumentsRangeFunc(opts, 100, func(rec BorrowedDocumentRecord) (bool, error) {
+		got = append(got, string(rec.ID))
+		return true, nil
+	})
+	if err != nil {
+		t.Fatalf("ScanBorrowedDocumentsRangeFunc reverse: %v", err)
+	}
+	if trunc {
+		t.Fatalf("expected truncated=false, got true")
+	}
+	want := []string{"c", "b", "a"}
+	if len(got) != len(want) || got[0] != "c" || got[1] != "b" || got[2] != "a" {
+		t.Fatalf("reverse [a,c] got=%v want=%v", got, want)
+	}
+
+	// Streaming early-stop with maxDocuments=1 must return only c and truncated=true.
+	got = got[:0]
+	trunc, err = col.ScanBorrowedDocumentsRangeFunc(opts, 1, func(rec BorrowedDocumentRecord) (bool, error) {
+		got = append(got, string(rec.ID))
+		return true, nil
+	})
+	if err != nil {
+		t.Fatalf("ScanBorrowedDocumentsRangeFunc reverse limit 1: %v", err)
+	}
+	if !trunc || len(got) != 1 || got[0] != "c" {
+		t.Fatalf("reverse limit 1 got=%v trunc=%v want=[c] trunc=true", got, trunc)
+	}
+}

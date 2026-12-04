@@ -1272,6 +1272,9 @@ func (r *NativeJSONRead) scanBorrowedDocumentsPKRange(startBound, endBound []byt
 		memtable.COWAllocationCharge(uint64(unsafe.Sizeof(nativeDomainCursor{}))) +
 		memtable.COWAllocationCharge(2*uint64(unsafe.Sizeof(uintptr(0)))) +
 		valueScratchCharge
+	if reverse {
+		charge += memtable.COWAllocationCharge(uint64(unsafe.Sizeof(nativeDomainReadScratch{})))
+	}
 	lease, err := r.capture.NativeAllocator().AdmitNativeBytes(charge)
 	if err != nil {
 		return false, err
@@ -1294,9 +1297,13 @@ func (r *NativeJSONRead) scanBorrowedDocumentsPKRange(startBound, endBound []byt
 			}
 		}
 		physical := nativeDomainCursor{read: r.domain}
+		var reverseScratch *nativeDomainReadScratch
+		if reverse {
+			reverseScratch = &nativeDomainReadScratch{}
+		}
 		defer func() {
 			operationErr = errors.Join(operationErr, physical.close())
-			cursor, start, curEnd, valueScratch = nil, nil, nil, nil
+			cursor, start, curEnd, valueScratch, reverseScratch = nil, nil, nil, nil, nil
 		}()
 		admit := func(n uint64) error {
 			if n > ^uint64(0)-charge {
@@ -1322,7 +1329,7 @@ func (r *NativeJSONRead) scanBorrowedDocumentsPKRange(startBound, endBound []byt
 			var entry node.LeafEntry
 			var found bool
 			if reverse {
-				entry, found, err = physical.read.seekWithCursor(start, curEnd, nil, readLeaf, true, nil, &physical, false, admit)
+				entry, found, err = r.domain.seek(start, curEnd, reverseScratch, readLeaf, true, nil)
 			} else {
 				entry, found, err = physical.read.seekWithCursor(start, nil, nil, readLeaf, false, nil, &physical, forward, admit)
 			}
