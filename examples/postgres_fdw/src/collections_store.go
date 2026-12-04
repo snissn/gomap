@@ -3383,7 +3383,7 @@ func (cs *collSession) handleQueryOpen(p []byte, out []byte) ([]byte, error) {
 						}
 						return bytes.Compare(a.ID, b.ID)
 					})
-					matches := make([][]collCell, 0, vecSpec.TopK)
+					matches := make([][]collCell, 0, min(vecSpec.TopK, len(vResp.Results)))
 					var fastResultBytes int64
 					fastErr := error(nil)
 					for _, hit := range vResp.Results {
