@@ -772,7 +772,10 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 	// Parallel skew-proof partition merge: each of the P disjoint partitions is
 	// deduplicated independently and tallies distinct counts per group key k.
 	partCounts := make([]map[int64]int64, pairHashPartitions)
-	var wg sync.WaitGroup
+	var (
+		wg       sync.WaitGroup
+		mergeErr atomic.Pointer[error]
+	)
 	partWorkers := workers
 	if partWorkers > pairHashPartitions {
 		partWorkers = pairHashPartitions
@@ -791,6 +794,9 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 		go func() {
 			defer wg.Done()
 			for pi := range partCh {
+				if mergeErr.Load() != nil {
+					return
+				}
 				var mergedSet *pairHashSet
 				for _, ws := range workerStates {
 					if ws == nil || ws.parts[pi] == nil || len(ws.parts[pi].pairs) == 0 {
@@ -798,14 +804,36 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 					}
 					if mergedSet == nil {
 						mergedSet = ws.parts[pi]
+						ws.parts[pi] = nil
 						continue
 					}
-					for _, kv := range ws.parts[pi].pairs {
+					srcPairs := ws.parts[pi].pairs
+					var added int64
+					for i, kv := range srcPairs {
 						h := pairHash(kv.k, kv.v)
-						mergedSet.insertWithHash(kv.k, kv.v, h)
+						if mergedSet.insertWithHash(kv.k, kv.v, h) {
+							added++
+							if i&1023 == 1023 && maxMem > 0 {
+								if usedMem.Add(added*pairEntryBytes) > maxMem {
+									e := ErrMemoryLimitExceeded
+									mergeErr.CompareAndSwap(nil, &e)
+									return
+								}
+								added = 0
+							}
+						}
 					}
-					// Release source partition immediately after merging into mergedSet.
+					if maxMem > 0 && added > 0 {
+						if usedMem.Add(added*pairEntryBytes) > maxMem {
+							e := ErrMemoryLimitExceeded
+							mergeErr.CompareAndSwap(nil, &e)
+							return
+						}
+					}
+					// Release source partition and reclaim its accounted bytes.
+					released := int64(len(srcPairs)) * pairEntryBytes
 					ws.parts[pi] = nil
+					usedMem.Add(-released)
 				}
 				if mergedSet == nil || len(mergedSet.pairs) == 0 {
 					continue
@@ -814,11 +842,21 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 				for _, kv := range mergedSet.pairs {
 					kc[kv.k]++
 				}
+				// Reclaim mergedSet bytes once collapsed into per-key counts.
+				usedMem.Add(-int64(len(mergedSet.pairs)) * pairEntryBytes)
+				if maxMem > 0 && usedMem.Add(int64(len(kc))*16) > maxMem {
+					e := ErrMemoryLimitExceeded
+					mergeErr.CompareAndSwap(nil, &e)
+					return
+				}
 				partCounts[pi] = kc
 			}
 		}()
 	}
 	wg.Wait()
+	if me := mergeErr.Load(); me != nil {
+		return nil, true, *me
+	}
 
 	// Combine partition distinct counts (and optional COUNT(*)) into final arenaGroupTable.
 	distinctTotal := make(map[int64]int64, 128)
@@ -847,7 +885,7 @@ func (cp *CompiledPlan) execColumnarPairHashCountDistinct(
 	} else {
 		scratch.GroupKeys = scratch.GroupKeys[:1]
 	}
-	finalTbl, err := newArenaGroupTable(1, cp.groupAggs, cp.opts.NullSemantics, &scratch.Bytes, &scratch.Values, maxMem, nil)
+	finalTbl, err := newArenaGroupTable(1, cp.groupAggs, cp.opts.NullSemantics, &scratch.Bytes, &scratch.Values, maxMem, &usedMem)
 	if err != nil {
 		return nil, true, err
 	}
