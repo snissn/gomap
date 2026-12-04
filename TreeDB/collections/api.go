@@ -451,6 +451,10 @@ type CollectionManager struct {
 	activeTxnCount atomic.Int64
 	txnKeyVer      map[txnKeyID]uint64
 	txnEvictedSeq  uint64
+
+	changeStreamActive atomic.Bool
+	changeStreamInitMu sync.Mutex
+	changeStreams      *changeStreamHub
 }
 
 type collectionManagerOptions struct {
@@ -2019,6 +2023,7 @@ func (m *CollectionManager) closeManagerOwned() error {
 		return nil
 	}
 	m.closing.Store(true)
+	m.closeChangeStreams()
 	m.StopTTLSweeper()
 	defer func() {
 		if m.legacyProducerRelease != nil {
@@ -5393,7 +5398,11 @@ func (c *Collection) Insert(id, document []byte) ([]byte, error) {
 				return nil, err
 			}
 		}
-		return c.insertOneNoIndexBuffered(id, document, &admission)
+		insertedID, err := c.insertOneNoIndexBuffered(id, document, &admission)
+		if err == nil && c.manager.changeStreamEnabled() {
+			c.manager.emitChangeEvent(ChangeOpInsert, c.name, insertedID, document, c.currentDocumentFormat())
+		}
+		return insertedID, err
 	}
 	return c.insertOneViaBatchSchemaLocked(id, document)
 }
@@ -12872,7 +12881,12 @@ func (c *Collection) insertBatchWithCommandWALIntentSchemaLocked(ids, documents 
 		}
 		return c.nativeInsertBatch(ids, documents, false)
 	}
-	defer func() { resultErr = c.invalidateVectorIndexCoverageOnAcceptedMutation(resultErr) }()
+	defer func() {
+		resultErr = c.invalidateVectorIndexCoverageOnAcceptedMutation(resultErr)
+		if resultErr == nil && c != nil && c.manager.changeStreamEnabled() && len(documents) > 0 {
+			c.emitInsertBatchChangeEvents(resultIDs, ids, documents)
+		}
+	}()
 
 	if c == nil {
 		return nil, errCollectionNil
@@ -15289,7 +15303,11 @@ func (c *Collection) DeleteDocumentIf(documentID []byte, predicate func(current 
 
 func (c *Collection) deleteDocumentIf(documentID []byte, predicate func(current []byte) (bool, error)) (bool, error) {
 	if c != nil && c.nativeJSON != nil {
-		return c.nativeDeleteDocumentIf(documentID, predicate)
+		deleted, err := c.nativeDeleteDocumentIf(documentID, predicate)
+		if err == nil && deleted && c.manager.changeStreamEnabled() {
+			c.manager.emitChangeEvent(ChangeOpDelete, c.name, documentID, nil, c.currentDocumentFormat())
+		}
+		return deleted, err
 	}
 	if c == nil {
 		return false, errCollectionNil
@@ -15342,7 +15360,11 @@ func (c *Collection) deleteDocumentIf(documentID []byte, predicate func(current 
 			mutationLocked = false
 			err = commitAmbiguousError("DeleteDocument vector index maintenance", c.notifyVectorIndexesDelete([][]byte{documentID}))
 		}
-		return deleted, c.invalidateVectorIndexCoverageOnAcceptedMutation(err)
+		err = c.invalidateVectorIndexCoverageOnAcceptedMutation(err)
+		if err == nil && deleted && c.manager.changeStreamEnabled() {
+			c.manager.emitChangeEvent(ChangeOpDelete, c.name, documentID, nil, c.currentDocumentFormat())
+		}
+		return deleted, err
 	}
 	return false, collectionMutationRetryExhausted(lastErr)
 }
@@ -15357,7 +15379,11 @@ func (c *Collection) deleteDocumentIf(documentID []byte, predicate func(current 
 // partial batch; post-commit failures must be commit-ambiguous.
 func (c *Collection) DeleteBatch(documentIDs [][]byte) (int, error) {
 	if c != nil && c.nativeJSON != nil {
-		return c.nativeDeleteBatch(documentIDs)
+		deleted, err := c.nativeDeleteBatch(documentIDs)
+		if err == nil && deleted > 0 && c.manager.changeStreamEnabled() {
+			c.emitDeleteBatchChangeEvents(documentIDs)
+		}
+		return deleted, err
 	}
 	if c == nil {
 		return 0, errCollectionNil
@@ -15416,7 +15442,11 @@ func (c *Collection) DeleteBatch(documentIDs [][]byte) (int, error) {
 		mutationLocked = false
 		err = commitAmbiguousError("DeleteBatch vector index maintenance", c.notifyVectorIndexesDelete(ids))
 	}
-	return deleted, c.invalidateVectorIndexCoverageOnAcceptedMutation(err)
+	err = c.invalidateVectorIndexCoverageOnAcceptedMutation(err)
+	if err == nil && deleted > 0 && c.manager.changeStreamEnabled() {
+		c.emitDeleteBatchChangeEvents(ids)
+	}
+	return deleted, err
 }
 
 // DeleteBatchWithCommandWALIntent applies an already-appended collection delete
@@ -16168,12 +16198,13 @@ func (c *Collection) deleteDocumentOnce(documentID []byte, predicate func(curren
 }
 
 func (c *Collection) Replace(documentID, document []byte) (bool, error) {
-	matched, _, err := c.Update(documentID, func(current []byte) ([]byte, bool, error) {
+	matched, modified, err := c.updateWithChangeOp(documentID, func(current []byte) ([]byte, bool, error) {
 		if bytes.Equal(current, document) {
 			return current, false, nil
 		}
 		return document, true, nil
-	})
+	}, ChangeOpReplace, document)
+	_ = modified
 	return matched, err
 }
 
@@ -16204,8 +16235,16 @@ func (c *Collection) Replace(documentID, document []byte) (bool, error) {
 // idempotent or protected by an application-level guard or durable idempotency
 // key.
 func (c *Collection) Update(documentID []byte, update func(current []byte) (replacement []byte, changed bool, err error)) (bool, bool, error) {
+	return c.updateWithChangeOp(documentID, update, ChangeOpUpdate, nil)
+}
+
+func (c *Collection) updateWithChangeOp(documentID []byte, update func(current []byte) (replacement []byte, changed bool, err error), changeOp ChangeOperationType, replaceDoc []byte) (bool, bool, error) {
 	if c != nil && c.nativeJSON != nil {
-		return c.nativeUpdateDocument(documentID, update)
+		matched, modified, err := c.nativeUpdateDocument(documentID, update)
+		if err == nil && modified && c.manager.changeStreamEnabled() {
+			c.manager.emitChangeEvent(changeOp, c.name, documentID, replaceDoc, c.currentDocumentFormat())
+		}
+		return matched, modified, err
 	}
 	if err := validateCollectionUpdateInput(c, documentID, update); err != nil {
 		return false, false, err
@@ -16235,7 +16274,11 @@ func (c *Collection) Update(documentID []byte, update func(current []byte) (repl
 		if results[0].Modified {
 			err = commitAmbiguousError("Update vector index maintenance", c.notifyVectorIndexesUpsert([][]byte{documentID}))
 		}
-		return results[0].Matched, results[0].Modified, c.invalidateVectorIndexCoverageOnAcceptedMutation(err)
+		err = c.invalidateVectorIndexCoverageOnAcceptedMutation(err)
+		if err == nil && results[0].Modified && c.manager.changeStreamEnabled() {
+			c.manager.emitChangeEvent(changeOp, c.name, documentID, replaceDoc, c.currentDocumentFormat())
+		}
+		return results[0].Matched, results[0].Modified, err
 	}
 	unlockSchema()
 	unlockSchema = func() {}
@@ -16252,7 +16295,11 @@ func (c *Collection) Update(documentID []byte, update func(current []byte) (repl
 	} else {
 		matched, modified, err = c.updateDirect(documentID, update)
 	}
-	return matched, modified, c.invalidateVectorIndexCoverageOnAcceptedMutation(err)
+	err = c.invalidateVectorIndexCoverageOnAcceptedMutation(err)
+	if err == nil && modified && c.manager.changeStreamEnabled() {
+		c.manager.emitChangeEvent(changeOp, c.name, documentID, replaceDoc, c.currentDocumentFormat())
+	}
+	return matched, modified, err
 }
 
 func (c *Collection) validateUpdateIngressMeta(meta CollectionMeta) error {
@@ -16435,7 +16482,11 @@ func (c *Collection) updateDirectBSONSet(documentID []byte, spec bsonSetUpdate, 
 // batch. Post-commit failures must be commit-ambiguous for the whole batch.
 func (c *Collection) UpdateBatch(items []UpdateBatchItem) ([]UpdateBatchResult, error) {
 	if c != nil && c.nativeJSON != nil {
-		return c.nativeUpdateBatch(items)
+		results, err := c.nativeUpdateBatch(items)
+		if err == nil && c.manager.changeStreamEnabled() {
+			c.emitUpdateBatchChangeEvents(items, results)
+		}
+		return results, err
 	}
 	unlockSchema := c.lockCollectionSchemaRead()
 	defer unlockSchema()
@@ -16457,7 +16508,11 @@ func (c *Collection) UpdateBatch(items []UpdateBatchItem) ([]UpdateBatchResult, 
 	if err == nil {
 		err = commitAmbiguousError("UpdateBatch vector index maintenance", c.notifyVectorIndexesUpdateBatch(items, results))
 	}
-	return results, c.invalidateVectorIndexCoverageOnAcceptedMutation(err)
+	err = c.invalidateVectorIndexCoverageOnAcceptedMutation(err)
+	if err == nil && c.manager.changeStreamEnabled() {
+		c.emitUpdateBatchChangeEvents(items, results)
+	}
+	return results, err
 }
 
 // UpdateBatchIfNoSecondaryUniqueIndexes applies UpdateBatch only when the
@@ -16467,7 +16522,11 @@ func (c *Collection) UpdateBatch(items []UpdateBatchItem) ([]UpdateBatchResult, 
 // batched=false and err=nil, the returned results are zero-valued with len(items).
 func (c *Collection) UpdateBatchIfNoSecondaryUniqueIndexes(items []UpdateBatchItem) ([]UpdateBatchResult, bool, error) {
 	if c != nil && c.nativeJSON != nil {
-		return c.nativeUpdateBatchMode(items, updateBatchModeNoSecondaryUniqueIndexes, nil)
+		results, batched, err := c.nativeUpdateBatchMode(items, updateBatchModeNoSecondaryUniqueIndexes, nil)
+		if err == nil && batched && c.manager.changeStreamEnabled() {
+			c.emitUpdateBatchChangeEvents(items, results)
+		}
+		return results, batched, err
 	}
 	unlockSchema := c.lockCollectionSchemaRead()
 	defer unlockSchema()
@@ -16478,7 +16537,11 @@ func (c *Collection) UpdateBatchIfNoSecondaryUniqueIndexes(items []UpdateBatchIt
 	if err == nil && batched {
 		err = commitAmbiguousError("UpdateBatchIfNoSecondaryUniqueIndexes vector index maintenance", c.notifyVectorIndexesUpdateBatch(items, results))
 	}
-	return results, batched, c.invalidateVectorIndexCoverageOnAcceptedMutation(err)
+	err = c.invalidateVectorIndexCoverageOnAcceptedMutation(err)
+	if err == nil && batched && c.manager.changeStreamEnabled() {
+		c.emitUpdateBatchChangeEvents(items, results)
+	}
+	return results, batched, err
 }
 
 // UpdateBatchIfNoSecondaryUniqueIndexChanges applies UpdateBatch only when no
@@ -16489,7 +16552,11 @@ func (c *Collection) UpdateBatchIfNoSecondaryUniqueIndexes(items []UpdateBatchIt
 // results are zero-valued with len(items).
 func (c *Collection) UpdateBatchIfNoSecondaryUniqueIndexChanges(items []UpdateBatchItem) ([]UpdateBatchResult, bool, error) {
 	if c != nil && c.nativeJSON != nil {
-		return c.nativeUpdateBatchMode(items, updateBatchModeNoSecondaryUniqueIndexChanges, nil)
+		results, batched, err := c.nativeUpdateBatchMode(items, updateBatchModeNoSecondaryUniqueIndexChanges, nil)
+		if err == nil && batched && c.manager.changeStreamEnabled() {
+			c.emitUpdateBatchChangeEvents(items, results)
+		}
+		return results, batched, err
 	}
 	unlockSchema := c.lockCollectionSchemaRead()
 	defer unlockSchema()
@@ -16500,7 +16567,11 @@ func (c *Collection) UpdateBatchIfNoSecondaryUniqueIndexChanges(items []UpdateBa
 	if err == nil && batched {
 		err = commitAmbiguousError("UpdateBatchIfNoSecondaryUniqueIndexChanges vector index maintenance", c.notifyVectorIndexesUpdateBatch(items, results))
 	}
-	return results, batched, c.invalidateVectorIndexCoverageOnAcceptedMutation(err)
+	err = c.invalidateVectorIndexCoverageOnAcceptedMutation(err)
+	if err == nil && batched && c.manager.changeStreamEnabled() {
+		c.emitUpdateBatchChangeEvents(items, results)
+	}
+	return results, batched, err
 }
 
 // ReplaceBatchWithCommandWALIntent applies existing-only full-document

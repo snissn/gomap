@@ -642,6 +642,9 @@ func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayInt
 
 	newSeq := m.txnSeq.Add(1)
 	tx.recordCommittedKeysLocked(newSeq)
+	if m.changeStreamEnabled() {
+		tx.emitChangeStreamEventsLocked()
+	}
 	if closeErr := tx.closeLocked(true); closeErr != nil {
 		return &txnCommittedCleanupError{err: closeErr}
 	}
@@ -1911,4 +1914,63 @@ func retryOrderedRootPublishConflict(fn func() error) error {
 		}
 	}
 	return err
+}
+
+func (tx *Transaction) emitChangeStreamEventsLocked() {
+	if tx == nil || tx.manager == nil || !tx.manager.changeStreamEnabled() || len(tx.collections) == 0 {
+		return
+	}
+	colNames := make([]string, 0, len(tx.collections))
+	for name, st := range tx.collections {
+		if st != nil && st.hasWrites && len(st.writes) > 0 {
+			colNames = append(colNames, name)
+		}
+	}
+	if len(colNames) == 0 {
+		return
+	}
+	sort.Strings(colNames)
+	var drafts []changeEventDraft
+	for _, colName := range colNames {
+		st := tx.collections[colName]
+		keys := make([]string, 0, len(st.writes))
+		for k := range st.writes {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		format := st.meta.Options.DocumentFormat
+		if format == "" {
+			format = DocumentFormatJSON
+		}
+		for _, k := range keys {
+			w := st.writes[k]
+			existed := st.snapExisted[k]
+			switch w.op {
+			case txnOpPut:
+				op := ChangeOpInsert
+				if existed {
+					op = ChangeOpReplace
+				}
+				drafts = append(drafts, changeEventDraft{
+					op:             op,
+					collection:     colName,
+					docID:          w.docID,
+					fullDocument:   w.document,
+					documentFormat: format,
+				})
+			case txnOpDelete:
+				if existed {
+					drafts = append(drafts, changeEventDraft{
+						op:             ChangeOpDelete,
+						collection:     colName,
+						docID:          w.docID,
+						documentFormat: format,
+					})
+				}
+			}
+		}
+	}
+	if len(drafts) > 0 {
+		tx.manager.emitChangeEvents(drafts)
+	}
 }

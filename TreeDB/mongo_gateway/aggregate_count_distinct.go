@@ -236,16 +236,19 @@ func (s *Server) aggregateResponse(ctx context.Context, command wire.Document, c
 	}); err != nil {
 		return commandError(commandCodeBadValue, "BadValue", err.Error())
 	}
-	db, collection, name, doc, err := s.mongoCollectionReadCommand(command, "aggregate")
-	if err != nil || doc != nil {
-		return doc, err
-	}
 	pipeline, err := commandBoundedDocumentArray(command, "pipeline", mongoAggregateMaxStages)
 	if err != nil {
 		if errors.Is(err, errMongoAggregateStageLimit) {
 			return commandError(commandCodeBadValue, "BadValue", err.Error())
 		}
 		return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
+	}
+	if isChangeStreamPipeline(pipeline) {
+		return s.changeStreamAggregateResponse(ctx, command, pipeline, cursorOwner)
+	}
+	db, collection, name, doc, err := s.mongoCollectionReadCommand(command, "aggregate")
+	if err != nil || doc != nil {
+		return doc, err
 	}
 	cursor, err := requiredDocumentField(command, "cursor")
 	if err != nil {

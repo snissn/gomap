@@ -70,7 +70,11 @@ func (m *CollectionManager) dropCollectionWithCommandWALIntent(name string, repl
 		return false, fmt.Errorf("collections: collection name must be non-empty")
 	}
 	if m.nativeJSON != nil && replay == nil {
-		return m.nativeJSON.DropCollection(name)
+		dropped, err := m.nativeJSON.DropCollection(name)
+		if err == nil && dropped && m.changeStreamEnabled() {
+			m.emitChangeEvent(ChangeOpDrop, name, nil, nil, "")
+		}
+		return dropped, err
 	}
 	if m.db == nil {
 		return false, fmt.Errorf("collections: nil manager")
@@ -340,6 +344,9 @@ func (m *CollectionManager) dropCollectionWithCommandWALIntent(name string, repl
 		domain.stopUpdateCombiner()
 	}
 
+	if replay == nil && m.changeStreamEnabled() {
+		m.emitChangeEvent(ChangeOpDrop, name, nil, nil, "")
+	}
 	return true, nil
 }
 

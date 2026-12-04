@@ -155,7 +155,12 @@ func (c *Collection) nativeInsertBatchWithJournal(ids, documents [][]byte, reque
 	return c.nativeInsertBatchWithJournalTrusted(ids, documents, requested, projection, returnResultIDs, retryProjectedGeneration, false, journal)
 }
 
-func (c *Collection) nativeInsertBatchWithJournalTrusted(ids, documents [][]byte, requested *CollectionInsertStats, projection *trustedFloat32Projection, returnResultIDs, retryProjectedGeneration, trustedBSON bool, journal *nativeOperationJournal) ([][]byte, error) {
+func (c *Collection) nativeInsertBatchWithJournalTrusted(ids, documents [][]byte, requested *CollectionInsertStats, projection *trustedFloat32Projection, returnResultIDs, retryProjectedGeneration, trustedBSON bool, journal *nativeOperationJournal) (outIDs [][]byte, outErr error) {
+	defer func() {
+		if outErr == nil && c != nil && c.manager.changeStreamEnabled() && len(documents) > 0 {
+			c.emitInsertBatchChangeEvents(outIDs, ids, documents)
+		}
+	}()
 	if c.manager.isClosing() {
 		return nil, backenddb.ErrClosed
 	}

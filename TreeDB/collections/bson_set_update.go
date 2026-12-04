@@ -58,7 +58,11 @@ var bsonSetBatchDocumentIDHashSeed = maphash.MakeSeed()
 // Flush/Close later publishes the covered roots.
 func (c *Collection) UpdateBSONSet(documentID []byte, fields []BSONSetField) (bool, bool, error) {
 	if c != nil && c.nativeJSON != nil {
-		return c.nativeUpdateBSONSet(documentID, fields)
+		matched, modified, err := c.nativeUpdateBSONSet(documentID, fields)
+		if err == nil && modified && c.manager.changeStreamEnabled() {
+			c.manager.emitChangeEvent(ChangeOpUpdate, c.name, documentID, nil, c.currentDocumentFormat())
+		}
+		return matched, modified, err
 	}
 	if err := validateCollectionUpdateDocumentInput(c, documentID); err != nil {
 		return false, false, err
@@ -86,7 +90,11 @@ func (c *Collection) UpdateBSONSet(documentID []byte, fields []BSONSetField) (bo
 	} else {
 		matched, modified, err = c.updateBSONSetDirect(documentID, spec)
 	}
-	return matched, modified, c.invalidateVectorIndexCoverageOnAcceptedMutation(err)
+	err = c.invalidateVectorIndexCoverageOnAcceptedMutation(err)
+	if err == nil && modified && c.manager.changeStreamEnabled() {
+		c.manager.emitChangeEvent(ChangeOpUpdate, c.name, documentID, nil, c.currentDocumentFormat())
+	}
+	return matched, modified, err
 }
 
 // CanParallelNativeBSONSet reports whether this collection supports concurrent
@@ -104,6 +112,9 @@ func (c *Collection) CanParallelNativeBSONSet() bool {
 func (c *Collection) UpdateBSONSetParallel(documentID []byte, fields []BSONSetField) (matched, modified, contended bool, err error) {
 	if c != nil && c.nativeJSON != nil {
 		matched, modified, _, contended, err = c.nativeUpdateBSONSetWithJournalObserved(documentID, fields, false)
+		if err == nil && modified && c.manager.changeStreamEnabled() {
+			c.manager.emitChangeEvent(ChangeOpUpdate, c.name, documentID, nil, c.currentDocumentFormat())
+		}
 		return matched, modified, contended, err
 	}
 	matched, modified, err = c.UpdateBSONSet(documentID, fields)
@@ -117,6 +128,9 @@ func (c *Collection) UpdateBSONSetWithJournalReceipt(documentID []byte, fields [
 		matched, modified, completion, err = c.nativeUpdateBSONSetWithJournal(documentID, fields, true)
 		if !c.nativeJSON.db.OwnsNativeJournalCompletion(completion) {
 			completion = backenddb.NativeJournalCompletion{}
+		}
+		if err == nil && modified && c.manager.changeStreamEnabled() {
+			c.manager.emitChangeEvent(ChangeOpUpdate, c.name, documentID, nil, c.currentDocumentFormat())
 		}
 		return
 	}
@@ -197,7 +211,11 @@ func (c *Collection) UpdateBSONSetBatchIfNoSecondaryUniqueIndexChanges(items []B
 		if items == nil {
 			items = []BSONSetUpdateBatchItem{}
 		}
-		return c.nativeUpdateBatchMode(nil, updateBatchModeNoSecondaryUniqueIndexChanges, items)
+		results, batched, err := c.nativeUpdateBatchMode(nil, updateBatchModeNoSecondaryUniqueIndexChanges, items)
+		if err == nil && batched && c.manager.changeStreamEnabled() {
+			c.emitBSONSetBatchChangeEvents(items, results)
+		}
+		return results, batched, err
 	}
 	unlockSchema := c.lockCollectionSchemaRead()
 	defer unlockSchema()
@@ -208,7 +226,11 @@ func (c *Collection) UpdateBSONSetBatchIfNoSecondaryUniqueIndexChanges(items []B
 	if err == nil && batched {
 		err = commitAmbiguousError("UpdateBSONSetBatchIfNoSecondaryUniqueIndexChanges vector index maintenance", c.notifyVectorIndexesBSONSetUpdateBatch(items, results))
 	}
-	return results, batched, c.invalidateVectorIndexCoverageOnAcceptedMutation(err)
+	err = c.invalidateVectorIndexCoverageOnAcceptedMutation(err)
+	if err == nil && batched && c.manager.changeStreamEnabled() {
+		c.emitBSONSetBatchChangeEvents(items, results)
+	}
+	return results, batched, err
 }
 
 // UpdateBSONSetBatchIfNoSecondaryUniqueIndexChangesWithJournalReceipt is the
@@ -232,6 +254,9 @@ func (c *Collection) UpdateBSONSetBatchIfNoSecondaryUniqueIndexChangesWithJourna
 	completion = journal.completion
 	if !c.nativeJSON.db.OwnsNativeJournalCompletion(completion) {
 		completion = backenddb.NativeJournalCompletion{}
+	}
+	if err == nil && batched && c.manager.changeStreamEnabled() {
+		c.emitBSONSetBatchChangeEvents(items, results)
 	}
 	return
 }

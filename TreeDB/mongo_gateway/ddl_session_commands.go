@@ -97,7 +97,7 @@ func (s *Server) evictCollectionRuntimeState(name string) {
 	if s.cursorCount.Load() > 0 {
 		s.cursorMu.Lock()
 		for id, cur := range s.cursors {
-			if cur != nil && cur.ns == name {
+			if cur != nil && cur.ns == name && cur.changeStream == nil {
 				s.deleteCursorLocked(id)
 			}
 		}

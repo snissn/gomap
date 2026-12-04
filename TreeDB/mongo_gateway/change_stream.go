@@ -1,0 +1,580 @@
+package mongogateway
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/snissn/gomap/TreeDB/collections"
+	"github.com/snissn/gomap/TreeDB/mongo_gateway/wire"
+	"go.mongodb.org/mongo-driver/v2/bson"
+)
+
+const (
+	commandCodeInvalidResumeToken      int32 = 260
+	commandCodeChangeStreamHistoryLost int32 = 286
+)
+
+type mongoChangeStreamStage struct {
+	isMatch   bool
+	matchPlan findPlan
+	proj      compiledProjection
+}
+
+type mongoChangeStreamCursor struct {
+	mu        sync.Mutex
+	stream    *collections.ChangeStream
+	stages    []mongoChangeStreamStage
+	lastToken collections.ChangeResumeToken
+	closed    bool
+}
+
+func (c *mongoChangeStreamCursor) close() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
+	c.closed = true
+	stream := c.stream
+	c.mu.Unlock()
+	if stream != nil {
+		_ = stream.Close()
+	}
+}
+
+func isChangeStreamPipeline(pipeline []wire.Document) bool {
+	if len(pipeline) == 0 {
+		return false
+	}
+	return !bson.Raw(pipeline[0]).Lookup("$changeStream").IsZero()
+}
+
+func isAggregateDatabaseTarget(command wire.Document) bool {
+	val := bson.Raw(command).Lookup("aggregate")
+	switch val.Type {
+	case bson.TypeInt32:
+		return val.Int32() == 1
+	case bson.TypeInt64:
+		return val.Int64() == 1
+	case bson.TypeDouble:
+		return val.Double() == 1
+	default:
+		return false
+	}
+}
+
+func parseResumeTokenField(doc bson.Raw, field string) (*collections.ChangeResumeToken, error) {
+	val := doc.Lookup(field)
+	if val.IsZero() {
+		return nil, nil
+	}
+	tokDoc, ok := val.DocumentOK()
+	if !ok {
+		return nil, fmt.Errorf("%s must be a document", field)
+	}
+	dataVal := tokDoc.Lookup("_data")
+	if dataVal.IsZero() {
+		return nil, collections.ErrChangeStreamInvalidToken
+	}
+	switch dataVal.Type {
+	case bson.TypeString:
+		tok, err := collections.ParseChangeResumeTokenHex(dataVal.StringValue())
+		if err != nil {
+			return nil, err
+		}
+		return &tok, nil
+	case bson.TypeBinary:
+		_, raw := dataVal.Binary()
+		tok, err := collections.ParseChangeResumeTokenBytes(raw)
+		if err != nil {
+			return nil, err
+		}
+		return &tok, nil
+	default:
+		return nil, collections.ErrChangeStreamInvalidToken
+	}
+}
+
+func parseChangeStreamOptions(stage wire.Document) (collections.WatchOptions, error) {
+	val := bson.Raw(stage).Lookup("$changeStream")
+	optsDoc, ok := val.DocumentOK()
+	if !ok {
+		return collections.WatchOptions{}, errors.New("$changeStream specification must be a document")
+	}
+
+	var opts collections.WatchOptions
+	elems, err := optsDoc.Elements()
+	if err != nil {
+		return collections.WatchOptions{}, err
+	}
+	for _, elem := range elems {
+		key, err := elem.KeyErr()
+		if err != nil {
+			return collections.WatchOptions{}, err
+		}
+		switch key {
+		case "resumeAfter":
+			tok, err := parseResumeTokenField(optsDoc, "resumeAfter")
+			if err != nil {
+				return collections.WatchOptions{}, err
+			}
+			opts.ResumeAfter = tok
+		case "startAfter":
+			tok, err := parseResumeTokenField(optsDoc, "startAfter")
+			if err != nil {
+				return collections.WatchOptions{}, err
+			}
+			opts.StartAfter = tok
+		case "fullDocument":
+			mode, ok := elem.Value().StringValueOK()
+			if !ok {
+				return collections.WatchOptions{}, errors.New("$changeStream.fullDocument must be a string")
+			}
+			if mode != "default" && mode != "updateLookup" {
+				return collections.WatchOptions{}, fmt.Errorf("unsupported $changeStream.fullDocument mode %q", mode)
+			}
+			opts.FullDocument = mode
+		case "fullDocumentBeforeChange":
+			mode, ok := elem.Value().StringValueOK()
+			if !ok || mode != "off" {
+				return collections.WatchOptions{}, errors.New("$changeStream.fullDocumentBeforeChange only supports 'off'")
+			}
+		default:
+			return collections.WatchOptions{}, fmt.Errorf("unsupported $changeStream option %q", key)
+		}
+	}
+	if opts.ResumeAfter != nil && opts.StartAfter != nil {
+		return collections.WatchOptions{}, errors.New("cannot specify both resumeAfter and startAfter")
+	}
+	return opts, nil
+}
+
+func compileChangeStreamDownstreamStages(pipeline []wire.Document) ([]mongoChangeStreamStage, error) {
+	if len(pipeline) <= 1 {
+		return nil, nil
+	}
+	stages := make([]mongoChangeStreamStage, 0, len(pipeline)-1)
+	for i := 1; i < len(pipeline); i++ {
+		elems, err := bson.Raw(pipeline[i]).Elements()
+		if err != nil {
+			return nil, err
+		}
+		if len(elems) != 1 {
+			return nil, fmt.Errorf("change stream pipeline stage %d must have exactly one operator", i)
+		}
+		op, err := elems[0].KeyErr()
+		if err != nil {
+			return nil, err
+		}
+		specDoc, ok := elems[0].Value().DocumentOK()
+		if !ok {
+			return nil, fmt.Errorf("change stream stage %s requires a document", op)
+		}
+		switch op {
+		case "$match":
+			plan, err := parseFindPlan(nil, wire.Document(specDoc))
+			if err != nil {
+				return nil, fmt.Errorf("invalid $match stage in change stream: %w", err)
+			}
+			stages = append(stages, mongoChangeStreamStage{
+				isMatch:   true,
+				matchPlan: plan,
+			})
+		case "$project":
+			proj, err := compileProjection(wire.Document(specDoc))
+			if err != nil {
+				return nil, fmt.Errorf("invalid $project stage in change stream: %w", err)
+			}
+			stages = append(stages, mongoChangeStreamStage{
+				isMatch: false,
+				proj:    proj,
+			})
+		default:
+			return nil, fmt.Errorf("unsupported change stream pipeline stage %q", op)
+		}
+	}
+	return stages, nil
+}
+
+func decodeChangeEventDocumentKey(docID []byte) any {
+	if len(docID) >= 2 && docID[0] == primaryKeyPrefixBSONValue {
+		rv := bson.RawValue{Type: bson.Type(docID[1]), Value: docID[2:]}
+		if rv.Validate() == nil {
+			return rv
+		}
+	}
+	return string(docID)
+}
+
+func encodeChangeEventFullDocument(ev collections.ChangeEvent) (bson.Raw, bool) {
+	if len(ev.FullDocument) == 0 {
+		return nil, false
+	}
+	if ev.DocumentFormat == collections.DocumentFormatBSON {
+		raw := bson.Raw(ev.FullDocument)
+		if raw.Validate() == nil {
+			return raw, true
+		}
+	}
+	if raw := bson.Raw(ev.FullDocument); raw.Validate() == nil {
+		return raw, true
+	}
+	var m map[string]any
+	if err := json.Unmarshal(ev.FullDocument, &m); err == nil {
+		if raw, err := bson.Marshal(m); err == nil {
+			return bson.Raw(raw), true
+		}
+	}
+	return nil, false
+}
+
+func formatChangeEventDocument(ev collections.ChangeEvent) (wire.Document, error) {
+	nsDB, nsColl := ev.Collection, ""
+	if idx := strings.IndexByte(ev.Collection, '.'); idx >= 0 {
+		nsDB = ev.Collection[:idx]
+		nsColl = ev.Collection[idx+1:]
+	}
+	tsSec := uint32(0)
+	if !ev.ClusterTime.IsZero() && ev.ClusterTime.Unix() > 0 {
+		tsSec = uint32(ev.ClusterTime.Unix())
+	}
+	doc := bson.D{
+		{Key: "_id", Value: bson.D{{Key: "_data", Value: ev.Token.EncodeHex()}}},
+		{Key: "operationType", Value: string(ev.OperationType)},
+		{Key: "clusterTime", Value: bson.Timestamp{T: tsSec, I: ev.Token.OpIndex + 1}},
+		{Key: "ns", Value: bson.D{
+			{Key: "db", Value: nsDB},
+			{Key: "coll", Value: nsColl},
+		}},
+	}
+	if ev.OperationType != collections.ChangeOpDrop && len(ev.DocumentID) > 0 {
+		doc = append(doc, bson.E{
+			Key:   "documentKey",
+			Value: bson.D{{Key: "_id", Value: decodeChangeEventDocumentKey(ev.DocumentID)}},
+		})
+	}
+	if fullRaw, ok := encodeChangeEventFullDocument(ev); ok {
+		doc = append(doc, bson.E{Key: "fullDocument", Value: fullRaw})
+	}
+	return marshalDocument(doc)
+}
+
+func applyChangeStreamStages(evDoc wire.Document, stages []mongoChangeStreamStage) (wire.Document, bool, error) {
+	cur := evDoc
+	for i := range stages {
+		st := &stages[i]
+		if st.isMatch {
+			ok, err := documentMatchesPlan(cur, st.matchPlan)
+			if err != nil {
+				return nil, false, err
+			}
+			if !ok {
+				return nil, false, nil
+			}
+		} else {
+			projected, err := projectDocumentWithProjection(cur, st.proj)
+			if err != nil {
+				return nil, false, err
+			}
+			cur = projected
+		}
+	}
+	return cur, true, nil
+}
+
+func marshalChangeStreamCursorResponse(ns string, cursorID int64, batchKey string, batch []wire.Document, postToken collections.ChangeResumeToken) (wire.Document, error) {
+	arr := make(bson.A, len(batch))
+	for i, d := range batch {
+		arr[i] = bson.Raw(d)
+	}
+	cursorDoc := bson.D{
+		{Key: batchKey, Value: arr},
+		{Key: "id", Value: cursorID},
+		{Key: "ns", Value: ns},
+		{Key: "postBatchResumeToken", Value: bson.D{{Key: "_data", Value: postToken.EncodeHex()}}},
+	}
+	return marshalDocument(bson.D{
+		{Key: "cursor", Value: cursorDoc},
+		{Key: "ok", Value: 1.0},
+	})
+}
+
+func (s *Server) changeStreamAggregateResponse(ctx context.Context, command wire.Document, pipeline []wire.Document, cursorOwner int64) (wire.Document, error) {
+	if s.clusterSubmitterConfigured() {
+		return commandError(commandCodeBadValue, "BadValue", "Mongo gateway $changeStream is disabled in cluster mode")
+	}
+	if s.Collections == nil {
+		return commandError(commandCodeBadValue, "BadValue", "Mongo gateway collection manager is not configured")
+	}
+
+	db, err := commandString(command, "$db")
+	if err != nil {
+		return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
+	}
+
+	cursorDoc, err := requiredDocumentField(command, "cursor")
+	if err != nil {
+		return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
+	}
+	if err := validateAggregateCursor(cursorDoc); err != nil {
+		return commandError(commandCodeBadValue, "BadValue", err.Error())
+	}
+	batchSizeRaw, batchSizeSet, err := optionalInt32FieldWithPresence(cursorDoc, "batchSize")
+	if err != nil {
+		return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
+	}
+	batchSize, err := normalizeBatchSize(int(batchSizeRaw), batchSizeSet, defaultCursorBatchSize)
+	if err != nil {
+		return commandError(commandCodeBadValue, "BadValue", err.Error())
+	}
+
+	watchOpts, err := parseChangeStreamOptions(pipeline[0])
+	if err != nil {
+		if errors.Is(err, collections.ErrChangeStreamInvalidToken) {
+			return commandError(commandCodeInvalidResumeToken, "InvalidResumeToken", err.Error())
+		}
+		return commandError(commandCodeBadValue, "BadValue", err.Error())
+	}
+
+	var ns string
+	if isAggregateDatabaseTarget(command) {
+		ns = db + ".$cmd.aggregate"
+		watchOpts.CollectionPrefix = db + "."
+	} else {
+		collection, err := commandString(command, "aggregate")
+		if err != nil {
+			return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
+		}
+		ns = db + "." + collection
+		watchOpts.Collection = db + "." + collection
+	}
+
+	stages, err := compileChangeStreamDownstreamStages(pipeline)
+	if err != nil {
+		return commandError(commandCodeBadValue, "BadValue", err.Error())
+	}
+
+	stream, err := s.Collections.Watch(ctx, watchOpts)
+	if err != nil {
+		if errors.Is(err, collections.ErrChangeStreamHistoryLost) {
+			return commandError(commandCodeChangeStreamHistoryLost, "ChangeStreamHistoryLost", err.Error())
+		}
+		if errors.Is(err, collections.ErrChangeStreamInvalidToken) {
+			return commandError(commandCodeInvalidResumeToken, "InvalidResumeToken", err.Error())
+		}
+		return commandError(commandCodeBadValue, "BadValue", err.Error())
+	}
+
+	csCursor := &mongoChangeStreamCursor{
+		stream:    stream,
+		stages:    stages,
+		lastToken: stream.ResumeToken(),
+	}
+
+	// Drain any immediately available replay events into firstBatch.
+	firstBatch, postToken, err := csCursor.drainImmediate(batchSize)
+	if err != nil {
+		csCursor.close()
+		if errors.Is(err, collections.ErrChangeStreamHistoryLost) {
+			return commandError(commandCodeChangeStreamHistoryLost, "ChangeStreamHistoryLost", err.Error())
+		}
+		return commandError(commandCodeBadValue, "BadValue", err.Error())
+	}
+
+	var principal AuthUser
+	if user := s.authUser(cursorOwner); user != nil {
+		principal = *user
+	}
+
+	s.cursorMu.Lock()
+	s.reapExpiredCursorsLocked(time.Now())
+	if s.maxOpenCursors() > 0 && len(s.cursors) >= s.maxOpenCursors() {
+		s.cursorMu.Unlock()
+		csCursor.close()
+		return commandError(commandCodeBadValue, "BadValue", "maximum number of open cursors reached")
+	}
+	cursorID := s.nextCursorID.Add(1)
+	s.addCursorLocked(cursorID, &serverCursor{
+		ns:           ns,
+		owner:        cursorOwner,
+		principal:    principal,
+		changeStream: csCursor,
+		lastUsed:     time.Now(),
+	})
+	s.cursorMu.Unlock()
+
+	return marshalChangeStreamCursorResponse(ns, cursorID, "firstBatch", firstBatch, postToken)
+}
+
+func (c *mongoChangeStreamCursor) drainImmediate(limit int) ([]wire.Document, collections.ChangeResumeToken, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.drainImmediateLocked(limit)
+}
+
+func (c *mongoChangeStreamCursor) drainImmediateLocked(limit int) ([]wire.Document, collections.ChangeResumeToken, error) {
+	var batch []wire.Document
+	for limit <= 0 || len(batch) < limit {
+		ev, ok, err := c.stream.TryNext()
+		if err != nil {
+			return nil, c.lastToken, err
+		}
+		if !ok {
+			break
+		}
+		c.lastToken = ev.Token
+		doc, err := formatChangeEventDocument(ev)
+		if err != nil {
+			return nil, c.lastToken, err
+		}
+		filtered, keep, err := applyChangeStreamStages(doc, c.stages)
+		if err != nil {
+			return nil, c.lastToken, err
+		}
+		if keep {
+			batch = append(batch, filtered)
+		}
+	}
+	return batch, c.lastToken, nil
+}
+
+func (s *Server) lookupChangeStreamCursor(cursorID int64, ns string, owner int64) (*mongoChangeStreamCursor, bool) {
+	s.cursorMu.Lock()
+	defer s.cursorMu.Unlock()
+	s.reapExpiredCursorsLocked(time.Now())
+	cursor := s.cursors[cursorID]
+	if cursor == nil || cursor.changeStream == nil {
+		return nil, false
+	}
+	if cursor.ns != ns || cursor.owner != owner || !cursorPrincipalMatches(cursor, s.authUser(owner)) {
+		return nil, false
+	}
+	cursor.lastUsed = time.Now()
+	return cursor.changeStream, true
+}
+
+func (s *Server) changeStreamGetMoreResponse(ctx context.Context, cursorID int64, ns string, owner int64, batchSize int, maxTimeMS int64) (wire.Document, bool, error) {
+	csCursor, ok := s.lookupChangeStreamCursor(cursorID, ns, owner)
+	if !ok {
+		return nil, false, nil
+	}
+
+	limit := batchSize
+	if limit <= 0 {
+		limit = defaultCursorBatchSize
+	}
+
+	csCursor.mu.Lock()
+	defer csCursor.mu.Unlock()
+
+	if csCursor.closed {
+		doc, err := commandError(commandCodeCursorNotFound, "CursorNotFound", fmt.Sprintf("cursor not found: %d", cursorID))
+		return doc, true, err
+	}
+
+	batch, postToken, err := csCursor.drainImmediateLocked(limit)
+	if err != nil {
+		if errors.Is(err, collections.ErrChangeStreamHistoryLost) {
+			doc, err2 := commandError(commandCodeChangeStreamHistoryLost, "ChangeStreamHistoryLost", err.Error())
+			return doc, true, err2
+		}
+		doc, err2 := commandError(commandCodeBadValue, "BadValue", err.Error())
+		return doc, true, err2
+	}
+
+	if len(batch) == 0 && maxTimeMS > 0 {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		waitCtx, cancel := context.WithTimeout(ctx, time.Duration(maxTimeMS)*time.Millisecond)
+		defer cancel()
+
+		for len(batch) == 0 {
+			ev, nextErr := csCursor.stream.Next(waitCtx)
+			if nextErr != nil {
+				if errors.Is(nextErr, context.DeadlineExceeded) {
+					break
+				}
+				if errors.Is(nextErr, context.Canceled) {
+					if ctx.Err() != nil {
+						doc, err2 := commandError(commandCodeShutdownInProgress, "Interrupted", ctx.Err().Error())
+						return doc, true, err2
+					}
+					break
+				}
+				if errors.Is(nextErr, collections.ErrChangeStreamHistoryLost) {
+					doc, err2 := commandError(commandCodeChangeStreamHistoryLost, "ChangeStreamHistoryLost", nextErr.Error())
+					return doc, true, err2
+				}
+				if errors.Is(nextErr, collections.ErrChangeStreamClosed) {
+					doc, err2 := commandError(commandCodeCursorNotFound, "CursorNotFound", fmt.Sprintf("cursor closed: %d", cursorID))
+					return doc, true, err2
+				}
+				doc, err2 := commandError(commandCodeBadValue, "BadValue", nextErr.Error())
+				return doc, true, err2
+			}
+			csCursor.lastToken = ev.Token
+			postToken = ev.Token
+			doc, fmtErr := formatChangeEventDocument(ev)
+			if fmtErr != nil {
+				errDoc, err2 := commandError(commandCodeBadValue, "BadValue", fmtErr.Error())
+				return errDoc, true, err2
+			}
+			filtered, keep, stErr := applyChangeStreamStages(doc, csCursor.stages)
+			if stErr != nil {
+				errDoc, err2 := commandError(commandCodeBadValue, "BadValue", stErr.Error())
+				return errDoc, true, err2
+			}
+			if keep {
+				batch = append(batch, filtered)
+				// Drain any additional immediately queued events up to limit.
+				if limit <= 0 || len(batch) < limit {
+					extra, extraTok, extraErr := csCursor.drainImmediateLocked(limit - len(batch))
+					if extraErr == nil {
+						batch = append(batch, extra...)
+						postToken = extraTok
+					}
+				}
+				break
+			}
+		}
+	}
+
+	s.cursorMu.Lock()
+	if cur := s.cursors[cursorID]; cur != nil {
+		cur.lastUsed = time.Now()
+	}
+	s.cursorMu.Unlock()
+
+	doc, err := marshalChangeStreamCursorResponse(ns, cursorID, "nextBatch", batch, postToken)
+	return doc, true, err
+}
+
+func optionalInt64Field(doc wire.Document, key string) (int64, bool, error) {
+	val := bson.Raw(doc).Lookup(key)
+	if val.IsZero() {
+		return 0, false, nil
+	}
+	switch val.Type {
+	case bson.TypeInt32:
+		return int64(val.Int32()), true, nil
+	case bson.TypeInt64:
+		return val.Int64(), true, nil
+	case bson.TypeDouble:
+		d := val.Double()
+		if d < 0 || d != float64(int64(d)) {
+			return 0, false, fmt.Errorf("%s must be a non-negative integer", key)
+		}
+		return int64(d), true, nil
+	default:
+		return 0, false, fmt.Errorf("%s must be an integer", key)
+	}
+}

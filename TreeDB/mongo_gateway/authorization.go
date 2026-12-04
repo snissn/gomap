@@ -752,6 +752,9 @@ func commandAuthorizationTarget(name string, command wire.Document) (authorizati
 	if name == "getMore" {
 		field = "collection"
 	}
+	if name == "aggregate" && isAggregateDatabaseTarget(command) {
+		return target, nil
+	}
 	collection, err := commandStringBytes(command, field)
 	if err != nil {
 		return target, err
