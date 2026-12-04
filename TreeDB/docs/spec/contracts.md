@@ -1133,8 +1133,10 @@ Typed row APIs on `*Collection` (`InsertRowBatch`, `GetRow`, `PatchRow`) operate
 directly on native slotted `TD1D` binary records (including 8-byte little-endian
 `int64`/`uint64` and raw `bytes` kinds `13..15`); native scalar, string, raw
 `bytes`, and `float32_vector` columns bypass JSON parsing, map allocation, and
-base64 expansion (while `RowColJSON` cells are decoded with `json.Decoder` and
-encoded into `TD1D`):
+base64 expansion across primary `TD1D` encoding and `BSONOrderedV2` index keys
+(which use native binary tag `0x50`; only JSON materialization/export encodes
+raw bytes as base64, while `RowColJSON` cells are decoded with `json.Decoder`
+and encoded into `TD1D`):
 
 - `InsertRowBatch(ids, rows)` validates all rows fail-closed before publishing
   through the standard collection index, sidecar, and Command-WAL path.

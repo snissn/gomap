@@ -677,18 +677,26 @@ func isAscendingSingleFieldIndex(idx IndexDefinition, field string) bool {
 	return field == "" || idx.Field == field
 }
 
+func isRowSchemaBytesColumn(meta CollectionMeta, field string) bool {
+	if meta.Options.RowSchema == nil {
+		return false
+	}
+	for _, col := range meta.Options.RowSchema.Columns {
+		if col.Name == field && col.Type == RowColBytes {
+			return true
+		}
+	}
+	return false
+}
+
 func planCoveringCountQuery(meta CollectionMeta, filter DocumentFilter, limit int64, maxScan int) (CoveringIndexQueryRequest, bool, bool) {
 	if len(filter.Predicates) == 0 || filter.hasLogicalCombinators() {
 		return CoveringIndexQueryRequest{}, false, false
 	}
 	// All predicates must target the same field with supported range/eq operators.
 	targetField := filter.Predicates[0].Field
-	if meta.Options.RowSchema != nil {
-		for _, col := range meta.Options.RowSchema.Columns {
-			if col.Name == targetField && col.Type == RowColBytes {
-				return CoveringIndexQueryRequest{}, false, false
-			}
-		}
+	if isRowSchemaBytesColumn(meta, targetField) {
+		return CoveringIndexQueryRequest{}, false, false
 	}
 	for _, p := range filter.Predicates {
 		if p.Field != targetField {
@@ -722,12 +730,8 @@ func planCoveringCountQuery(meta CollectionMeta, filter DocumentFilter, limit in
 }
 
 func planCoveringDistinctQuery(meta CollectionMeta, field string, filter DocumentFilter, limit int, maxScan int) (CoveringIndexQueryRequest, bool, bool) {
-	if meta.Options.RowSchema != nil {
-		for _, col := range meta.Options.RowSchema.Columns {
-			if col.Name == field && col.Type == RowColBytes {
-				return CoveringIndexQueryRequest{}, false, false
-			}
-		}
+	if isRowSchemaBytesColumn(meta, field) {
+		return CoveringIndexQueryRequest{}, false, false
 	}
 	// Case 1: Empty filter and a single-field non-sparse/non-multikey BSONOrderedV2
 	// index on field (legacy typed indexes omit explicit null / mismatched-type values).
@@ -769,7 +773,7 @@ func planCoveringDistinctQuery(meta CollectionMeta, field string, filter Documen
 	// the next component is field.
 	eqByField := make(map[string]FieldValue, len(filter.Predicates))
 	for _, p := range filter.Predicates {
-		if p.Op != FilterOpEq {
+		if p.Op != FilterOpEq || isRowSchemaBytesColumn(meta, p.Field) {
 			return CoveringIndexQueryRequest{}, false, false
 		}
 		normVal, normOK := normalizeScalarFieldValue(p.Value)

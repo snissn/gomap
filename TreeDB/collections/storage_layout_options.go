@@ -563,10 +563,11 @@ func convertColumnDeclaredTemplateV1Value(col ColumnStoreColumn, raw []byte, fou
 			return columnDeclaredValue{}, errors.New("non-finite float")
 		}
 		if col.ValueType == ColumnStoreValueFloat32 {
-			if math.Abs(f) > math.MaxFloat32 {
+			f32 := float32(f)
+			if math.IsNaN(float64(f32)) || math.IsInf(float64(f32), 0) {
 				return columnDeclaredValue{}, errors.New("float32 out of range")
 			}
-			val.Float32 = float32(f)
+			val.Float32 = f32
 		} else {
 			val.Double = f
 		}
@@ -800,10 +801,11 @@ func convertColumnDeclaredTemplateV1Value(col ColumnStoreColumn, raw []byte, fou
 			default:
 				return columnDeclaredValue{}, fmt.Errorf("float32_vector[%d] invalid kind %d", i, ek)
 			}
-			if math.IsNaN(f) || math.IsInf(f, 0) || math.Abs(f) > math.MaxFloat32 {
+			f32 := float32(f)
+			if math.IsNaN(float64(f32)) || math.IsInf(float64(f32), 0) {
 				return columnDeclaredValue{}, fmt.Errorf("float32_vector[%d] out of range", i)
 			}
-			vec[i] = float32(f)
+			vec[i] = f32
 		}
 		if pos != len(raw) {
 			return columnDeclaredValue{}, errors.New("trailing float32_vector bytes")

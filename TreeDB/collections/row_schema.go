@@ -1864,6 +1864,9 @@ func canonicalizeRowSchemaBytesPatches(patches []TemplateV1FieldPatch, schema *R
 		case RowColInt64:
 			switch p.Value.Kind {
 			case TemplateV1PatchValueJSONNumber:
+				if !isValidTemplateV1JSONNumber(p.Value.Str) {
+					return nil, fmt.Errorf("collections: row_schema patch column %q invalid JSON number %q", p.Path, p.Value.Str)
+				}
 				iv, ok := parseInt64Bytes([]byte(p.Value.Str))
 				if !ok {
 					iv, ok = exactJSONNumberInt64([]byte(p.Value.Str))
@@ -1882,6 +1885,9 @@ func canonicalizeRowSchemaBytesPatches(patches []TemplateV1FieldPatch, schema *R
 		case RowColUint64:
 			switch p.Value.Kind {
 			case TemplateV1PatchValueJSONNumber:
+				if !isValidTemplateV1JSONNumber(p.Value.Str) {
+					return nil, fmt.Errorf("collections: row_schema patch column %q invalid JSON number %q", p.Path, p.Value.Str)
+				}
 				uv, err := strconv.ParseUint(p.Value.Str, 10, 64)
 				if err != nil {
 					var ok bool

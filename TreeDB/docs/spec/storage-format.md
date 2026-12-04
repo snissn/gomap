@@ -1546,7 +1546,9 @@ ascending component named by `field`.
 Its ordered-root entry key is the concatenation of those frozen BSON v2 scalar
 components followed by one explicit BSON v2 document-ID suffix. The components
 are the self-delimiting `0xb2` ascending or `0x4d` descending encodings defined
-in `bson-index-key-codec-v2.md`; the suffix has its own marker, zero escaping,
+in `bson-index-key-codec-v2.md` (including the native binary `0x50` component
+tag used for `TD1D` `templateV1KindBytes` / `[]byte` values, distinct from
+UTF-8 string `0x30`); the suffix has its own marker, zero escaping,
 and terminator. It is not a scalar component and does not participate in scalar
 ordering. The suffix makes otherwise equal compound scalar keys unique per
 document.
@@ -5242,8 +5244,11 @@ backward-compatible native binary scalar kinds:
   integer precision without `float64` truncation or ASCII parse/format).
 - `14` (`templateV1KindUint64`): 8-byte little-endian `uint64`.
 - `15` (`templateV1KindBytes`): `uvarint(len)` followed by raw binary bytes
-  (stored verbatim with zero base64 expansion; JSON materialization encodes
-  as a standard base64 JSON string only when JSON text is requested).
+  (stored verbatim with zero base64 expansion, and indexed in `BSONOrderedV2`
+  secondary indexes using the dedicated `0x50` native-binary tag defined in
+  [bson-index-key-codec-v2.md](bson-index-key-codec-v2.md); JSON
+  materialization encodes as a standard base64 JSON string only when JSON text
+  is requested).
 
 See [collections-document-formats.md](collections-document-formats.md) for the
 complete wire and storage specification, including arbitrary non-NUL UTF-8 field

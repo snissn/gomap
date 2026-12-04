@@ -1057,6 +1057,9 @@ func (c *Collection) planIndexRangeForFilter(meta CollectionMeta, filter Documen
 		if !isAscendingSingleFieldIndex(idx, "") {
 			continue
 		}
+		if isRowSchemaBytesColumn(meta, singleFieldIndexTarget(idx)) {
+			continue
+		}
 		preds := filter.Predicates
 		if shouldDedupeIndexDocumentIDs(idx, meta.Options) {
 			// On a multikey (array) index, different predicates on the same field

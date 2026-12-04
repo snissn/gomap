@@ -13,6 +13,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 
@@ -1990,32 +1991,38 @@ func TestEngineRowAndHybridPreparedInsertBatchOwnedEnforcesRowSchema(t *testing.
 				t.Fatalf("OpenCollection: %v", err)
 			}
 
-			// Invalid documents (wrong type + extra column) must fail closed on Prepare/Commit.
-			badDocs := [][]byte{[]byte(`{"v":"oops","extra":true}`)}
+			// Invalid document (wrong type only) must fail closed on Prepare/Commit without publishing.
+			badDocs := [][]byte{[]byte(`{"v":"oops"}`)}
 			prepBad, err := col.PrepareInsertBatchOwned([][]byte{[]byte("bad-1")}, badDocs, preparedInsertTestRequestLimit)
 			if err != nil {
-				if errors.Is(err, ErrPreparedInsertResourceLimit) {
-					t.Fatalf("unexpected resource limit error on bad-1: %v", err)
+				if errors.Is(err, ErrPreparedInsertResourceLimit) || !strings.Contains(err.Error(), "row_schema") {
+					t.Fatalf("unexpected error on bad-1: %v", err)
 				}
 			} else {
 				_, commitErr := prepBad.Commit()
-				if commitErr == nil {
-					t.Fatalf("expected PrepareInsertBatchOwned.Commit to reject schema-violating document")
+				if commitErr == nil || !strings.Contains(commitErr.Error(), "row_schema") {
+					t.Fatalf("expected PrepareInsertBatchOwned.Commit row_schema error on bad-1, got %v", commitErr)
 				}
 			}
+			if _, found, err := col.GetRow([]byte("bad-1"), nil); err != nil || found {
+				t.Fatalf("rejected bad-1 must be absent, got found=%v err=%v", found, err)
+			}
 
-			// Extra undeclared field on valid type must also fail closed.
+			// Extra undeclared field on valid type must also fail closed without publishing.
 			extraDocs := [][]byte{[]byte(`{"v":7,"extra":true}`)}
 			prepExtra, err := col.PrepareInsertBatchOwned([][]byte{[]byte("bad-2")}, extraDocs, preparedInsertTestRequestLimit)
 			if err != nil {
-				if errors.Is(err, ErrPreparedInsertResourceLimit) {
-					t.Fatalf("unexpected resource limit error on bad-2: %v", err)
+				if errors.Is(err, ErrPreparedInsertResourceLimit) || !strings.Contains(err.Error(), "row_schema") {
+					t.Fatalf("unexpected error on bad-2: %v", err)
 				}
 			} else {
 				_, commitErr := prepExtra.Commit()
-				if commitErr == nil {
-					t.Fatalf("expected PrepareInsertBatchOwned.Commit to reject undeclared column")
+				if commitErr == nil || !strings.Contains(commitErr.Error(), "row_schema") {
+					t.Fatalf("expected PrepareInsertBatchOwned.Commit row_schema error on bad-2, got %v", commitErr)
 				}
+			}
+			if _, found, err := col.GetRow([]byte("bad-2"), nil); err != nil || found {
+				t.Fatalf("rejected bad-2 must be absent, got found=%v err=%v", found, err)
 			}
 
 			// Valid document must succeed and decode cleanly via GetRow.
@@ -2073,8 +2080,8 @@ func TestEngineRowBytesUniqueIndexCanonicalizesAcrossAPIs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EncodeJSON dup: %v", err)
 	}
-	if _, err := col.InsertBatchWithTemplateV1Encoder([][]byte{[]byte("r2")}, [][]byte{dupRaw}, &enc); err == nil {
-		t.Fatalf("expected unique conflict when inserting base64-encoded duplicate bytes via JSON/TD1I")
+	if _, err := col.InsertBatchWithTemplateV1Encoder([][]byte{[]byte("r2")}, [][]byte{dupRaw}, &enc); !errors.Is(err, ErrUniqueIndexConflict) {
+		t.Fatalf("expected ErrUniqueIndexConflict when inserting base64-encoded duplicate bytes via JSON/TD1I, got %v", err)
 	}
 
 	// 3. Inserting distinct base64 JSON {"v":"ZGVm"} ("def") must succeed and index raw "def".
@@ -2098,13 +2105,22 @@ func TestEngineRowBytesUniqueIndexCanonicalizesAcrossAPIs(t *testing.T) {
 	}
 
 	// 4. Patching r3 to base64 "YWJj" ("abc") via UpdateTemplateV1Patch or MutateDocument must fail unique constraint.
-	if _, _, _, err := col.UpdateTemplateV1Patch([]byte("r3"), []TemplateV1FieldPatch{PatchSetString("v", "YWJj")}); err == nil {
-		t.Fatalf("expected unique conflict on UpdateTemplateV1Patch(PatchSetString base64 dup)")
+	if _, _, _, err := col.UpdateTemplateV1Patch([]byte("r3"), []TemplateV1FieldPatch{PatchSetString("v", "YWJj")}); !errors.Is(err, ErrUniqueIndexConflict) {
+		t.Fatalf("expected ErrUniqueIndexConflict on UpdateTemplateV1Patch(PatchSetString base64 dup), got %v", err)
 	}
 	if _, err := col.MutateDocument([]byte("r3"), DocumentMutation{
 		Ops: []FieldMutation{{Op: FieldOpSet, Path: "v", Value: FieldString("YWJj")}},
-	}, MutateOptions{}); err == nil {
-		t.Fatalf("expected unique conflict on MutateDocument(Set base64 dup)")
+	}, MutateOptions{}); !errors.Is(err, ErrUniqueIndexConflict) {
+		t.Fatalf("expected ErrUniqueIndexConflict on MutateDocument(Set base64 dup), got %v", err)
+	}
+	// Rejected duplicate patches must leave r3 and its "def" index entry intact.
+	got3, found3, err = col.GetRow([]byte("r3"), nil)
+	if err != nil || !found3 || string(got3[0].Bytes) != "def" {
+		t.Fatalf("GetRow r3 after rejected patches = (%+v, %v, %v), want def", got3, found3, err)
+	}
+	ids, err = col.FindByIndexValue("idx_v", "def")
+	if err != nil || len(ids) != 1 || string(ids[0]) != "r3" {
+		t.Fatalf("FindByIndexValue(def) after rejected patches = (%q, %v), want [r3]", ids, err)
 	}
 
 	// 5. Patching r3 to distinct base64 "Z2hp" ("ghi") must succeed and index raw "ghi".
@@ -2203,8 +2219,8 @@ func TestEngineRowBytesBSONOrderedV2AndFloat32DirectPrecision(t *testing.T) {
 		t.Fatalf("InsertRowBatch BSONOrderedV2 bytes: %v", err)
 	}
 	// Duplicate binary value must fail unique constraint.
-	if _, err := col.InsertRowBatch([][]byte{[]byte("r2")}, [][]RowValue{{RowInt64(8), RowBytes(rawBin)}}); err == nil {
-		t.Fatalf("expected unique conflict on duplicate RowBytes in BSONOrderedV2 index")
+	if _, err := col.InsertRowBatch([][]byte{[]byte("r2")}, [][]RowValue{{RowInt64(8), RowBytes(rawBin)}}); !errors.Is(err, ErrUniqueIndexConflict) {
+		t.Fatalf("expected ErrUniqueIndexConflict on duplicate RowBytes in BSONOrderedV2 index, got %v", err)
 	}
 
 	// 2. Direct TD1D Float32 and Float32Vector JSONNumber parsing must match 32-bit precision (no double rounding).
@@ -2218,12 +2234,36 @@ func TestEngineRowBytesBSONOrderedV2AndFloat32DirectPrecision(t *testing.T) {
 	if err != nil || maxVal.Float32 != math.MaxFloat32 {
 		t.Fatalf("Float32(3.4028235e38) = (%v, %v), want math.MaxFloat32", maxVal.Float32, err)
 	}
+	makeBinF64 := func(v float64) []byte {
+		var b [9]byte
+		b[0] = templateV1KindFloat64
+		binary.BigEndian.PutUint64(b[1:], math.Float64bits(v))
+		return b[:]
+	}
+	binMaxVal, err := convertColumnDeclaredTemplateV1Value(f32Col, makeBinF64(3.4028235e38), true)
+	if err != nil || binMaxVal.Float32 != math.MaxFloat32 {
+		t.Fatalf("binary Float64(3.4028235e38) -> Float32 = (%v, %v), want math.MaxFloat32", binMaxVal.Float32, err)
+	}
+	if _, err := convertColumnDeclaredTemplateV1Value(f32Col, makeBinF64(3.5e38), true); err == nil {
+		t.Fatalf("expected binary Float64(3.5e38) -> Float32 to fail closed as Inf")
+	}
 	exactVal, err := convertColumnDeclaredTemplateV1Value(f32Col, makeJSONNum("1.0000000596046448"), true)
 	if err != nil || math.Float32bits(exactVal.Float32) != 0x3f800001 {
 		t.Fatalf("Float32(1.0000000596046448) bits = 0x%08x (err=%v), want 0x3f800001", math.Float32bits(exactVal.Float32), err)
 	}
 
 	vecCol := ColumnStoreColumn{Name: "vec", Path: "vec", ValueType: ColumnStoreValueFloat32Vector, VectorDims: 2}
+	binVecOK := append([]byte{templateV1KindArray, 2}, makeBinF64(3.4028235e38)...)
+	binVecOK = append(binVecOK, makeBinF64(1.5)...)
+	gotBinVec, err := convertColumnDeclaredTemplateV1Value(vecCol, binVecOK, true)
+	if err != nil || len(gotBinVec.Float32Vector) != 2 || gotBinVec.Float32Vector[0] != math.MaxFloat32 || gotBinVec.Float32Vector[1] != 1.5 {
+		t.Fatalf("binary Float64(3.4028235e38) -> Float32Vector = (%+v, %v)", gotBinVec.Float32Vector, err)
+	}
+	binVecInf := append([]byte{templateV1KindArray, 2}, makeBinF64(3.5e38)...)
+	binVecInf = append(binVecInf, makeBinF64(1.0)...)
+	if _, err := convertColumnDeclaredTemplateV1Value(vecCol, binVecInf, true); err == nil {
+		t.Fatalf("expected binary Float64(3.5e38) -> Float32Vector to fail closed as Inf")
+	}
 	vecRaw := []byte{templateV1KindArray}
 	vecRaw = appendTemplateV1Uvarint(vecRaw, 2)
 	vecRaw = append(vecRaw, makeJSONNum("3.4028235e38")...)
@@ -2379,4 +2419,125 @@ func mustEncodeTemplateV1Val(t *testing.T, val any) []byte {
 		t.Fatalf("EncodeTemplateV1Document: %v", err)
 	}
 	return encoded
+}
+
+func TestRowSchemaBytesCountAndCompoundDistinctParity(t *testing.T) {
+	_, mgr := openRowSchemaTestDB(t)
+	opts, err := NewRowCollectionOptionsWithSchema(DocumentFormatTemplateV1, &RowSchema{
+		Columns: []RowColumnDef{
+			{Name: "bin", Type: RowColBytes, Nullable: false},
+			{Name: "cat", Type: RowColString, Nullable: false},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewRowCollectionOptionsWithSchema: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name:    "bytes_filter_unindexed",
+		Options: opts,
+	}); err != nil {
+		t.Fatalf("CreateCollection unindexed: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name:    "bytes_filter_indexed",
+		Options: opts,
+		Indexes: []IndexDefinition{
+			{Name: "idx_bin", Field: "bin", ValueType: IndexValueBSONOrderedV2},
+			{
+				Name:      "idx_bin_cat",
+				ValueType: IndexValueBSONOrderedV2,
+				Components: []IndexComponent{
+					{Field: "bin", Direction: IndexDirectionAscending},
+					{Field: "cat", Direction: IndexDirectionAscending},
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection indexed: %v", err)
+	}
+	uCol, err := mgr.OpenCollection("bytes_filter_unindexed")
+	if err != nil {
+		t.Fatalf("OpenCollection unindexed: %v", err)
+	}
+	iCol, err := mgr.OpenCollection("bytes_filter_indexed")
+	if err != nil {
+		t.Fatalf("OpenCollection indexed: %v", err)
+	}
+
+	ids := [][]byte{[]byte("r1"), []byte("r2")}
+	rows := [][]RowValue{
+		{RowBytes([]byte("abc")), RowString("x")},
+		{RowBytes([]byte("def")), RowString("y")},
+	}
+	if _, err := uCol.InsertRowBatch(ids, rows); err != nil {
+		t.Fatalf("InsertRowBatch unindexed: %v", err)
+	}
+	if _, err := iCol.InsertRowBatch(ids, rows); err != nil {
+		t.Fatalf("InsertRowBatch indexed: %v", err)
+	}
+
+	filter := DocumentFilter{
+		Predicates: []FieldPredicate{{Field: "bin", Op: FilterOpEq, Value: FieldString("YWJj")}},
+	}
+	cntU, err := uCol.CountDocuments(context.Background(), filter, CountOptions{})
+	if err != nil {
+		t.Fatalf("CountDocuments unindexed: %v", err)
+	}
+	cntI, err := iCol.CountDocuments(context.Background(), filter, CountOptions{})
+	if err != nil {
+		t.Fatalf("CountDocuments indexed: %v", err)
+	}
+	if cntU.Count != 1 || cntI.Count != cntU.Count {
+		t.Fatalf("CountDocuments mismatch: unindexed=%d indexed=%d want=1", cntU.Count, cntI.Count)
+	}
+
+	distU, err := uCol.Distinct(context.Background(), "cat", filter, DistinctOptions{})
+	if err != nil {
+		t.Fatalf("Distinct unindexed: %v", err)
+	}
+	distI, err := iCol.Distinct(context.Background(), "cat", filter, DistinctOptions{})
+	if err != nil {
+		t.Fatalf("Distinct indexed: %v", err)
+	}
+	if len(distU.Values) != 1 || distU.Values[0].Str != "x" || len(distI.Values) != 1 || distI.Values[0].Str != "x" {
+		t.Fatalf("Distinct mismatch: unindexed=%+v indexed=%+v want=[x]", distU.Values, distI.Values)
+	}
+}
+
+func TestRowSchemaPatchJSONNumberValidationAndBinaryFloat32Rounding(t *testing.T) {
+	// 1. Invalid RFC 8259 JSON number spellings (leading zero) must be rejected on PatchSetJSONNumber.
+	_, mgr := openRowSchemaTestDB(t)
+	opts, err := NewRowCollectionOptionsWithSchema(DocumentFormatTemplateV1, &RowSchema{
+		Columns: []RowColumnDef{
+			{Name: "i", Type: RowColInt64, Nullable: false},
+			{Name: "u", Type: RowColUint64, Nullable: false},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewRowCollectionOptionsWithSchema: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&CollectionMeta{Name: "json_num_patch", Options: opts}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("json_num_patch")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	if _, err := col.InsertRowBatch([][]byte{[]byte("r1")}, [][]RowValue{{RowInt64(7), RowUint64(9)}}); err != nil {
+		t.Fatalf("InsertRowBatch: %v", err)
+	}
+	if _, _, _, err := col.UpdateTemplateV1Patch([]byte("r1"), []TemplateV1FieldPatch{PatchSetJSONNumber("i", "01")}); err == nil {
+		t.Fatalf("expected invalid JSON number error for PatchSetJSONNumber(i, 01)")
+	}
+	if _, _, _, err := col.UpdateTemplateV1Patch([]byte("r1"), []TemplateV1FieldPatch{PatchSetJSONNumber("u", "01")}); err == nil {
+		t.Fatalf("expected invalid JSON number error for PatchSetJSONNumber(u, 01)")
+	}
+	// Valid canonical JSON numbers remain accepted.
+	if matched, modified, _, err := col.UpdateTemplateV1Patch([]byte("r1"), []TemplateV1FieldPatch{
+		PatchSetJSONNumber("i", "1"),
+		PatchSetJSONNumber("u", "2"),
+	}); err != nil || !matched || !modified {
+		t.Fatalf("valid PatchSetJSONNumber failed: matched=%v modified=%v err=%v", matched, modified, err)
+	}
+
 }
