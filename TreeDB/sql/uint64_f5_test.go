@@ -156,4 +156,18 @@ func TestSQLJSONDocumentUint64LiteralParity(t *testing.T) {
 	if gotN != 9223372036854775809 {
 		t.Fatalf("got n=%d, want 9223372036854775809", gotN)
 	}
+	col, err := mgr.OpenCollection("json_u64_f5")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	if _, err := col.Insert([]byte("2"), []byte(`{"n":9223372036854775809.0}`)); err != nil {
+		t.Fatalf("Insert decimal .0 JSON: %v", err)
+	}
+	var cntFloat int64
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM json_u64_f5 WHERE n = 9223372036854775808`).Scan(&cntFloat); err != nil {
+		t.Fatalf("SELECT COUNT(*) decimal .0: %v", err)
+	}
+	if cntFloat != 1 {
+		t.Fatalf("got COUNT(*)=%d for 9223372036854775809.0 == 9223372036854775808, want 1", cntFloat)
+	}
 }
