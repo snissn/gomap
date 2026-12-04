@@ -659,6 +659,21 @@ def correctness(cluster, owner, check_v2=True):
             # Backend must remain cleanly reusable after early LIMIT 1 and mid-scan error!
             assert a.scalar("SELECT count(*) FROM ipc_t WHERE bucket = 42000") == b"1"
 
+            # 7k. Staged-read cursor guard: DECLARE CURSOR over pushed aggregate must block
+            #     writes until CLOSE c (matching ordinary scans), then allow writes after CLOSE c.
+            a.query("BEGIN")
+            a.query("DECLARE agg_c CURSOR FOR SELECT count(*) FROM ipc_t")
+            cursor_err = expecterr(lambda: a.query("INSERT INTO ipc_t VALUES (999999, 1, 'blocked'::bytea)"))
+            assert "close the treedb cursor" in cursor_err.lower(), cursor_err
+            a.query("ROLLBACK")
+            a.query("BEGIN")
+            a.query("DECLARE agg_c CURSOR FOR SELECT count(*) FROM ipc_t")
+            assert a.query("FETCH ALL FROM agg_c")[2] == [(str(hi_card).encode(),)]
+            a.query("CLOSE agg_c")
+            a.query("INSERT INTO ipc_t VALUES (999999, 1, 'after_close'::bytea)")
+            assert a.scalar("SELECT count(*) FROM ipc_t WHERE id = 999999") == b"1"
+            a.query("ROLLBACK")
+
             # Clean up aggregate test rows from both tables in bounded chunks.
             for start in range(0, hi_card, 10000):
                 a.query("DELETE FROM ipc_t WHERE id >= $1 AND id < $2", start, start + 10000)

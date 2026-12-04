@@ -48,6 +48,7 @@ typedef struct {
   uint64_t total_groups_fetched;
   Datum *values;
   bool *isnull;
+  void *staged_hold;
   MemoryContext resctx;
 } TreeAggScan;
 
@@ -467,6 +468,7 @@ void t_agg_begin(ForeignScanState *node, int flags) {
     idx++;
   }
   a->exprs = ExecInitExprList(p->fdw_exprs, &node->ss.ps);
+  a->staged_hold = t_hold_staged_read(node->ss.ps.state->es_query_cxt);
   a->resctx = AllocSetContextCreate(node->ss.ps.state->es_query_cxt,
                                     "TreeDB agg result",
                                     ALLOCSET_DEFAULT_SIZES);
@@ -642,6 +644,8 @@ void t_agg_end(ForeignScanState *node) {
     ipc_agg_close(a->agg_cursor);
     a->agg_cursor = 0;
   }
+  t_drop_staged_read(a->staged_hold);
+  a->staged_hold = NULL;
   if (a->resctx) {
     MemoryContextDelete(a->resctx);
     a->resctx = NULL;
