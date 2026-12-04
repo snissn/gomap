@@ -1174,12 +1174,13 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context) error {
 }
 
 type txnLegacyCollectionCommit struct {
-	col        *Collection
-	meta       CollectionMeta
-	catalog    *collectionCatalog
-	plan       *directBufferedInsertPlan
-	startIndex int
-	endIndex   int
+	col           *Collection
+	meta          CollectionMeta
+	catalog       *collectionCatalog
+	plan          *directBufferedInsertPlan
+	docCountDelta int64
+	startIndex    int
+	endIndex      int
 }
 
 func (tx *Transaction) commitLegacyLocked(ctx context.Context) error {
@@ -1354,6 +1355,7 @@ func (tx *Transaction) commitLegacyLocked(ctx context.Context) error {
 
 		changed := make([]preparedBatchUpdate, 0, len(sortedKeys))
 		replacedIDs := make(map[string]struct{}, len(sortedKeys))
+		var docCountDelta int64
 
 		for idx, k := range sortedKeys {
 			w := st.writes[k]
@@ -1381,6 +1383,9 @@ func (tx *Transaction) commitLegacyLocked(ctx context.Context) error {
 			}
 
 			if w.op == txnOpPut {
+				if !snapExists {
+					docCountDelta++
+				}
 				item.document = w.document
 				item.primaryDocument = w.document
 				item.hasPrimaryDocument = true
@@ -1391,6 +1396,8 @@ func (tx *Transaction) commitLegacyLocked(ctx context.Context) error {
 					}
 					item.newState = newState
 				}
+			} else if snapExists {
+				docCountDelta--
 			}
 
 			if len(runtimes) > 0 {
@@ -1475,12 +1482,13 @@ func (tx *Transaction) commitLegacyLocked(ctx context.Context) error {
 		}
 
 		commits = append(commits, txnLegacyCollectionCommit{
-			col:        st.col,
-			meta:       meta,
-			catalog:    cat,
-			plan:       plan,
-			startIndex: startIdx,
-			endIndex:   len(allOrdered),
+			col:           st.col,
+			meta:          meta,
+			catalog:       cat,
+			plan:          plan,
+			docCountDelta: docCountDelta,
+			startIndex:    startIdx,
+			endIndex:      len(allOrdered),
 		})
 	}
 
@@ -1495,11 +1503,37 @@ func (tx *Transaction) commitLegacyLocked(ctx context.Context) error {
 	}
 
 	// 3. Single atomic COW B+Tree + system catalog commit across ALL collections.
+	countCoords := make([]*collectionSchemaCoordinator, len(commits))
+	for i := range commits {
+		if commits[i].docCountDelta == 0 {
+			continue
+		}
+		if coord := commits[i].col.collectionSchemaCoordinator(); coord != nil {
+			coord.liveDocCount.beginMutation()
+			countCoords[i] = coord
+		}
+	}
 	var (
 		newSystemRoot uint64
 		newRootIDs    []uint64
+		publishErr    error
+		published     bool
 	)
-	if err := retryOrderedRootPublishConflict(func() error {
+	defer func() {
+		for i, coord := range countCoords {
+			if coord == nil {
+				continue
+			}
+			if published {
+				coord.liveDocCount.endMutation(commits[i].docCountDelta)
+			} else if publishErr != nil && (backenddb.CommitPublicationAccepted(publishErr) || errors.Is(publishErr, ErrCommitAmbiguous)) {
+				coord.liveDocCount.endMutationInvalidate()
+			} else {
+				coord.liveDocCount.endMutationNoop()
+			}
+		}
+	}()
+	publishErr = retryOrderedRootPublishConflict(func() error {
 		var pubErr error
 		newSystemRoot, newRootIDs, pubErr = m.db.PublishOrderedRootDeltaBatchGroupWithSystemDeltaBuilder(
 			allOrdered,
@@ -1521,9 +1555,11 @@ func (tx *Transaction) commitLegacyLocked(ctx context.Context) error {
 			},
 		)
 		return pubErr
-	}); err != nil {
-		return err
+	})
+	if publishErr != nil {
+		return publishErr
 	}
+	published = true
 
 	// 4. Refresh cached catalogs on all touched collections.
 	for _, c := range commits {

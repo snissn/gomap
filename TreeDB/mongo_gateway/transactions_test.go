@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	treedb "github.com/snissn/gomap/TreeDB"
 	"github.com/snissn/gomap/TreeDB/collections"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
@@ -1467,4 +1468,218 @@ func TestMongoGatewayTransaction_ConcurrentCommitRetryWaitsForInFlight(t *testin
 		assertCommandErrorCode(t, resp1, mongoTxnCodeWriteConflict, "WriteConflict")
 		assertCommandErrorCode(t, resp2, mongoTxnCodeWriteConflict, "WriteConflict")
 	})
+}
+
+func TestMongoGatewayTransaction_TemplateV1ScanAndMutations(t *testing.T) {
+	opts := treedb.OptionsFor(treedb.ProfileCommandWALRelaxed, t.TempDir())
+	opts.MemtableMode = "cow_btree"
+	opts.FlushThreshold = 1 << 30
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	owner, err := treedb.Open(opts)
+	if err != nil {
+		t.Fatalf("open native db: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := owner.Close(); err != nil {
+			t.Errorf("close native db: %v", err)
+		}
+	})
+	backend, err := owner.NativeSemanticBackend()
+	if err != nil {
+		t.Fatalf("NativeSemanticBackend: %v", err)
+	}
+	mgr := collections.NewCollectionManager(backend)
+	t.Cleanup(func() { _ = mgr.Close() })
+
+	server := NewServer()
+	server.Collections = mgr
+	server.DefaultCollectionOptions = collections.CollectionOptions{
+		DocumentFormat: collections.DocumentFormatTemplateV1,
+	}
+
+	// Seed documents in a template-v1 collection.
+	assertOK(t, serveCommand(t, server, 1, bson.D{
+		{Key: "insert", Value: "items"},
+		{Key: "documents", Value: bson.A{
+			bson.D{{Key: "_id", Value: "d1"}, {Key: "tag", Value: "alpha"}, {Key: "count", Value: int64(10)}},
+			bson.D{{Key: "_id", Value: "d2"}, {Key: "tag", Value: "beta"}, {Key: "count", Value: int64(20)}},
+		}},
+		{Key: "$db", Value: "app"},
+	}))
+
+	extractFirstBatch := func(resp bson.Raw) []bson.Raw {
+		t.Helper()
+		arr, ok := resp.Lookup("cursor", "firstBatch").ArrayOK()
+		if !ok {
+			t.Fatalf("missing cursor.firstBatch: %v", resp)
+		}
+		vals, err := arr.Values()
+		if err != nil {
+			t.Fatalf("cursor.firstBatch values: %v", err)
+		}
+		docs := make([]bson.Raw, 0, len(vals))
+		for _, v := range vals {
+			doc, ok := v.DocumentOK()
+			if !ok {
+				t.Fatalf("firstBatch element not document: %v", v)
+			}
+			docs = append(docs, doc)
+		}
+		return docs
+	}
+
+	// Verify non-transactional find works.
+	nonTxnFind := serveCommand(t, server, 2, bson.D{
+		{Key: "find", Value: "items"},
+		{Key: "sort", Value: bson.D{{Key: "_id", Value: int32(1)}}},
+		{Key: "$db", Value: "app"},
+	})
+	assertOK(t, nonTxnFind)
+	nonTxnDocs := extractFirstBatch(nonTxnFind)
+	if len(nonTxnDocs) != 2 {
+		t.Fatalf("non-txn find got %d docs, want 2", len(nonTxnDocs))
+	}
+
+	lsid := makeTestLSID(77)
+	txnNum := int64(1)
+
+	// 1. Transactional find on template-v1 collection.
+	txnFind := serveCommand(t, server, 3, bson.D{
+		{Key: "find", Value: "items"},
+		{Key: "filter", Value: bson.D{{Key: "tag", Value: "alpha"}}},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: txnNum},
+		{Key: "startTransaction", Value: true},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "app"},
+	})
+	assertOK(t, txnFind)
+	txnFindDocs := extractFirstBatch(txnFind)
+	if len(txnFindDocs) != 1 {
+		t.Fatalf("txn find got %d docs, want 1", len(txnFindDocs))
+	}
+	if id, _ := txnFindDocs[0].Lookup("_id").StringValueOK(); id != "d1" {
+		t.Fatalf("txn find doc _id=%q want d1", id)
+	}
+
+	// 2. Transactional aggregate on template-v1 collection.
+	txnAgg := serveCommand(t, server, 4, bson.D{
+		{Key: "aggregate", Value: "items"},
+		{Key: "pipeline", Value: bson.A{
+			bson.D{{Key: "$match", Value: bson.D{{Key: "tag", Value: "beta"}}}},
+			bson.D{{Key: "$project", Value: bson.D{{Key: "_id", Value: int32(1)}, {Key: "count", Value: int32(1)}}}},
+		}},
+		{Key: "cursor", Value: bson.D{}},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: txnNum},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "app"},
+	})
+	assertOK(t, txnAgg)
+	txnAggDocs := extractFirstBatch(txnAgg)
+	if len(txnAggDocs) != 1 {
+		t.Fatalf("txn aggregate got %d docs, want 1", len(txnAggDocs))
+	}
+	if id, _ := txnAggDocs[0].Lookup("_id").StringValueOK(); id != "d2" {
+		t.Fatalf("txn aggregate doc _id=%q want d2", id)
+	}
+
+	// 3. Transactional filter-based update on template-v1 collection.
+	txnUpd := serveCommand(t, server, 5, bson.D{
+		{Key: "update", Value: "items"},
+		{Key: "updates", Value: bson.A{bson.D{
+			{Key: "q", Value: bson.D{{Key: "tag", Value: "alpha"}}},
+			{Key: "u", Value: bson.D{{Key: "$inc", Value: bson.D{{Key: "count", Value: int64(5)}}}}},
+		}}},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: txnNum},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "app"},
+	})
+	assertOK(t, txnUpd)
+	if nMod, _ := txnUpd.Lookup("nModified").Int32OK(); nMod != 1 {
+		t.Fatalf("txn update nModified=%d want 1; resp=%v", nMod, txnUpd)
+	}
+
+	// 4. Transactional find after staged write (read-your-own-writes).
+	txnFindRYOW := serveCommand(t, server, 6, bson.D{
+		{Key: "find", Value: "items"},
+		{Key: "filter", Value: bson.D{{Key: "tag", Value: "alpha"}}},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: txnNum},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "app"},
+	})
+	assertOK(t, txnFindRYOW)
+	ryowDocs := extractFirstBatch(txnFindRYOW)
+	if len(ryowDocs) != 1 {
+		t.Fatalf("txn RYOW find got %d docs, want 1", len(ryowDocs))
+	}
+	if cnt, ok := ryowDocs[0].Lookup("count").AsInt64OK(); !ok || cnt != 15 {
+		t.Fatalf("txn RYOW find count=%d (ok=%v), want 15", cnt, ok)
+	}
+
+	// 5. Transactional findAndModify (new: true) on staged doc.
+	txnFAM := serveCommand(t, server, 7, bson.D{
+		{Key: "findAndModify", Value: "items"},
+		{Key: "query", Value: bson.D{{Key: "tag", Value: "alpha"}}},
+		{Key: "update", Value: bson.D{{Key: "$inc", Value: bson.D{{Key: "count", Value: int64(1)}}}}},
+		{Key: "new", Value: true},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: txnNum},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "app"},
+	})
+	assertOK(t, txnFAM)
+	famVal, ok := txnFAM.Lookup("value").DocumentOK()
+	if !ok {
+		t.Fatalf("txn findAndModify missing value doc: %v", txnFAM)
+	}
+	if cnt, ok := famVal.Lookup("count").AsInt64OK(); !ok || cnt != 16 {
+		t.Fatalf("txn findAndModify new value count=%d (ok=%v), want 16", cnt, ok)
+	}
+
+	// 6. Transactional filter-based delete on template-v1 collection.
+	txnDel := serveCommand(t, server, 8, bson.D{
+		{Key: "delete", Value: "items"},
+		{Key: "deletes", Value: bson.A{bson.D{
+			{Key: "q", Value: bson.D{{Key: "tag", Value: "beta"}}},
+			{Key: "limit", Value: int32(1)},
+		}}},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: txnNum},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "app"},
+	})
+	assertOK(t, txnDel)
+	if nDel, _ := txnDel.Lookup("n").Int32OK(); nDel != 1 {
+		t.Fatalf("txn delete n=%d want 1; resp=%v", nDel, txnDel)
+	}
+
+	// 7. Commit transaction.
+	assertOK(t, serveCommand(t, server, 9, bson.D{
+		{Key: "commitTransaction", Value: int32(1)},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: txnNum},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "admin"},
+	}))
+
+	// Verify final committed state via non-transactional find.
+	finalFind := serveCommand(t, server, 10, bson.D{
+		{Key: "find", Value: "items"},
+		{Key: "$db", Value: "app"},
+	})
+	assertOK(t, finalFind)
+	finalDocs := extractFirstBatch(finalFind)
+	if len(finalDocs) != 1 {
+		t.Fatalf("post-commit find got %d docs, want 1", len(finalDocs))
+	}
+	if id, _ := finalDocs[0].Lookup("_id").StringValueOK(); id != "d1" {
+		t.Fatalf("post-commit doc _id=%q want d1", id)
+	}
+	if cnt, ok := finalDocs[0].Lookup("count").AsInt64OK(); !ok || cnt != 16 {
+		t.Fatalf("post-commit doc count=%d (ok=%v), want 16", cnt, ok)
+	}
 }

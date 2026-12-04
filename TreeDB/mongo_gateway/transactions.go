@@ -788,13 +788,20 @@ func (s *Server) txnScanCollectionDocs(tx *collections.Transaction, colName stri
 		return nil, "", nil, err
 	}
 	format := txnMetaDocFormat(meta)
+	decoder, err := newFindDocumentDecoder(col, format)
+	if err != nil {
+		return nil, format, col, err
+	}
+	defer func() {
+		_ = decoder.Close()
+	}()
 	var out []struct {
 		id  []byte
 		doc wire.Document
 	}
 	limit := s.maxFindScanDocuments()
 	truncated, err := tx.Scan(colName, limit, func(rec collections.DocumentRecord) (bool, error) {
-		raw, err := storedDocumentToBSONWithFormat(col, format, nil, rec.Document)
+		raw, err := decoder.decode(rec.Document)
 		if err != nil {
 			return false, err
 		}
@@ -1395,8 +1402,10 @@ func (s *Server) txnFindAndModifyResponse(tx *collections.Transaction, command w
 	if matErr != nil {
 		return commandError(mongoTxnCodeInternalError, "InternalError", matErr.Error())
 	}
+	defer func() {
+		_ = mat.Close()
+	}()
 	replacement, changed, err := applyMongoUpdateToStoredDocument(col, mat, item, stored)
-	_ = mat.Close()
 	if err != nil {
 		return commandError(commandCodeBadValue, "BadValue", err.Error())
 	}
@@ -1411,7 +1420,7 @@ func (s *Server) txnFindAndModifyResponse(tx *collections.Transaction, command w
 		if changed && !bytes.Equal(stored, replacement) {
 			afterBytes = replacement
 		}
-		valDoc, err = storedDocumentToBSONWithFormat(col, format, nil, afterBytes)
+		valDoc, err = storedDocumentToBSONWithFormat(col, format, mat, afterBytes)
 		if err != nil {
 			return commandError(mongoTxnCodeInternalError, "InternalError", err.Error())
 		}

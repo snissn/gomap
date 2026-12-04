@@ -1240,3 +1240,99 @@ func TestCollectionTxn_DropAndRecreateCollectionConflicts(t *testing.T) {
 		})
 	}
 }
+
+func TestCollectionTxn_LegacyLiveDocCountUpdatedOnCommit(t *testing.T) {
+	_, mgr, _ := openTxnTestManager(t)
+	if _, err := mgr.CreateCollection(&CollectionMeta{Name: "items"}); err != nil {
+		t.Fatalf("CreateCollection items: %v", err)
+	}
+	col, err := mgr.OpenCollection("items")
+	if err != nil {
+		t.Fatalf("OpenCollection items: %v", err)
+	}
+
+	assertCounts := func(want int64, label string) {
+		t.Helper()
+		est, err := col.EstimatedDocumentCount()
+		if err != nil {
+			t.Fatalf("%s EstimatedDocumentCount: %v", label, err)
+		}
+		if est != want {
+			t.Fatalf("%s EstimatedDocumentCount = %d, want %d", label, est, want)
+		}
+		cnt, err := col.CountDocuments(context.Background(), DocumentFilter{}, CountOptions{})
+		if err != nil {
+			t.Fatalf("%s CountDocuments: %v", label, err)
+		}
+		if cnt.Count != want {
+			t.Fatalf("%s CountDocuments = %d, want %d", label, cnt.Count, want)
+		}
+	}
+
+	// Initialize cached liveDocCount on empty collection.
+	assertCounts(0, "empty")
+
+	// Commit transaction inserting 2 docs.
+	tx1, err := mgr.BeginTransaction(TransactionOptions{})
+	if err != nil {
+		t.Fatalf("BeginTransaction tx1: %v", err)
+	}
+	if _, err := tx1.Insert("items", []byte("k1"), []byte(`{"v":1}`)); err != nil {
+		t.Fatalf("tx1.Insert k1: %v", err)
+	}
+	if _, err := tx1.Insert("items", []byte("k2"), []byte(`{"v":2}`)); err != nil {
+		t.Fatalf("tx1.Insert k2: %v", err)
+	}
+	if err := tx1.Commit(context.Background()); err != nil {
+		t.Fatalf("tx1.Commit: %v", err)
+	}
+	assertCounts(2, "after insert commit")
+
+	// Aborted transaction must leave count unchanged.
+	tx2, err := mgr.BeginTransaction(TransactionOptions{})
+	if err != nil {
+		t.Fatalf("BeginTransaction tx2: %v", err)
+	}
+	if _, err := tx2.Insert("items", []byte("k3"), []byte(`{"v":3}`)); err != nil {
+		t.Fatalf("tx2.Insert k3: %v", err)
+	}
+	if _, err := tx2.Delete("items", []byte("k1")); err != nil {
+		t.Fatalf("tx2.Delete k1: %v", err)
+	}
+	if err := tx2.Abort(); err != nil {
+		t.Fatalf("tx2.Abort: %v", err)
+	}
+	assertCounts(2, "after abort")
+
+	// Commit transaction replacing 1 doc and deleting 1 doc -> net delta -1.
+	tx3, err := mgr.BeginTransaction(TransactionOptions{})
+	if err != nil {
+		t.Fatalf("BeginTransaction tx3: %v", err)
+	}
+	if _, err := tx3.Replace("items", []byte("k2"), []byte(`{"v":20}`)); err != nil {
+		t.Fatalf("tx3.Replace k2: %v", err)
+	}
+	if _, err := tx3.Delete("items", []byte("k1")); err != nil {
+		t.Fatalf("tx3.Delete k1: %v", err)
+	}
+	if err := tx3.Commit(context.Background()); err != nil {
+		t.Fatalf("tx3.Commit: %v", err)
+	}
+	assertCounts(1, "after replace+delete commit")
+
+	// Commit transaction inserting then deleting the same new key -> net delta 0.
+	tx4, err := mgr.BeginTransaction(TransactionOptions{})
+	if err != nil {
+		t.Fatalf("BeginTransaction tx4: %v", err)
+	}
+	if _, err := tx4.Insert("items", []byte("k4"), []byte(`{"v":4}`)); err != nil {
+		t.Fatalf("tx4.Insert k4: %v", err)
+	}
+	if _, err := tx4.Delete("items", []byte("k4")); err != nil {
+		t.Fatalf("tx4.Delete k4: %v", err)
+	}
+	if err := tx4.Commit(context.Background()); err != nil {
+		t.Fatalf("tx4.Commit: %v", err)
+	}
+	assertCounts(1, "after insert+delete same key")
+}

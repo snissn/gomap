@@ -622,6 +622,14 @@ func (m *StoredDocumentJSONMaterializer) StoredDocumentJSON(document []byte) ([]
 	if m == nil {
 		return nil, errCollectionNil
 	}
+	if m.documentFormat == DocumentFormatTemplateV1 &&
+		(hasTemplateV1Magic(document, templateV1InputMagic) || hasTemplateV1Magic(document, templateV1InsertDocumentMagic)) {
+		prepared, _, _, nextResolver, err := prepareTemplateV1InsertDocuments([][]byte{document}, nil, false, false)
+		if err != nil {
+			return nil, err
+		}
+		return templateV1StoredDocumentJSON(prepared[0], nextResolver)
+	}
 	if m.nativeRead != nil && m.documentFormat == DocumentFormatTemplateV1 {
 		return m.nativeRead.templateJSON(document)
 	}
