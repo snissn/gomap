@@ -941,3 +941,209 @@ func TestMongoTxn_FindAndAggregateGetMoreBatchSize(t *testing.T) {
 		t.Fatalf("commitTransaction failed: %v", commitResp)
 	}
 }
+
+func TestMongoTxn_WriteErrorAbortsTransactionAndPreventsPartialCommit(t *testing.T) {
+	server := newMongoCompatibilityMatrixServer(t)
+
+	seedResp := serveCommand(t, server, 1, bson.D{
+		{Key: "insert", Value: "items"},
+		{Key: "documents", Value: bson.A{
+			bson.D{{Key: "_id", Value: "d1"}, {Key: "n", Value: int32(10)}},
+			bson.D{{Key: "_id", Value: "d2"}, {Key: "n", Value: "not-a-number"}},
+		}},
+		{Key: "$db", Value: "app"},
+	})
+	if okVal, _ := seedResp.Lookup("ok").DoubleOK(); okVal != 1 {
+		t.Fatalf("seed insert failed: %v", seedResp)
+	}
+
+	lsid := makeTestLSID(0xa1)
+	txnNum := int64(1)
+
+	// Item 0 increments numeric field d1.n; item 1 fails $inc on string d2.n.
+	updResp := serveCommand(t, server, 1, bson.D{
+		{Key: "update", Value: "items"},
+		{Key: "updates", Value: bson.A{
+			bson.D{
+				{Key: "q", Value: bson.D{{Key: "_id", Value: "d1"}}},
+				{Key: "u", Value: bson.D{{Key: "$inc", Value: bson.D{{Key: "n", Value: int32(5)}}}}},
+			},
+			bson.D{
+				{Key: "q", Value: bson.D{{Key: "_id", Value: "d2"}}},
+				{Key: "u", Value: bson.D{{Key: "$inc", Value: bson.D{{Key: "n", Value: int32(5)}}}}},
+			},
+		}},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: txnNum},
+		{Key: "startTransaction", Value: true},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "app"},
+	})
+	if okVal, _ := updResp.Lookup("ok").DoubleOK(); okVal == 1 {
+		t.Fatalf("expected transactional update batch to fail on string $inc, got ok=1: %v", updResp)
+	}
+
+	// Subsequent commitTransaction must fail with NoSuchTransaction (251) because
+	// the write execution error aborted the transaction.
+	commitResp := serveCommand(t, server, 1, bson.D{
+		{Key: "commitTransaction", Value: int32(1)},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: txnNum},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "app"},
+	})
+	if okVal, _ := commitResp.Lookup("ok").DoubleOK(); okVal == 1 {
+		t.Fatalf("expected commitTransaction to fail after write error, got ok=1: %v", commitResp)
+	}
+	if code, _ := commitResp.Lookup("code").Int32OK(); code != mongoTxnCodeNoSuchTransaction {
+		t.Fatalf("commitTransaction code = %d, want %d (NoSuchTransaction); resp=%v", code, mongoTxnCodeNoSuchTransaction, commitResp)
+	}
+
+	// Verify item 0's increment was NOT persisted.
+	findResp := serveCommand(t, server, 1, bson.D{
+		{Key: "find", Value: "items"},
+		{Key: "filter", Value: bson.D{{Key: "_id", Value: "d1"}}},
+		{Key: "$db", Value: "app"},
+	})
+	if okVal, _ := findResp.Lookup("ok").DoubleOK(); okVal != 1 {
+		t.Fatalf("find d1 failed: %v", findResp)
+	}
+	cursorDoc, _ := findResp.Lookup("cursor").DocumentOK()
+	batchArr, _ := cursorDoc.Lookup("firstBatch").ArrayOK()
+	vals, err := batchArr.Values()
+	if err != nil || len(vals) != 1 {
+		t.Fatalf("expected 1 doc for d1, got vals=%v err=%v", vals, err)
+	}
+	doc, _ := vals[0].DocumentOK()
+	nVal, _ := doc.Lookup("n").Int32OK()
+	if nVal != 10 {
+		t.Fatalf("d1.n = %d, want 10 (partial transactional write must not persist)", nVal)
+	}
+}
+
+func TestMongoTxn_CursorBoundToTransactionClosedOnAbortAndRejectedOutsideTxn(t *testing.T) {
+	server := newMongoCompatibilityMatrixServer(t)
+
+	lsid1 := makeTestLSID(0xa2)
+	lsid2 := makeTestLSID(0xa3)
+	txnNum := int64(1)
+
+	// Start txn1 and insert 2 uncommitted documents.
+	insResp := serveCommand(t, server, 1, bson.D{
+		{Key: "insert", Value: "items"},
+		{Key: "documents", Value: bson.A{
+			bson.D{{Key: "_id", Value: "u1"}, {Key: "v", Value: "uncommitted-1"}},
+			bson.D{{Key: "_id", Value: "u2"}, {Key: "v", Value: "uncommitted-2"}},
+		}},
+		{Key: "lsid", Value: lsid1},
+		{Key: "txnNumber", Value: txnNum},
+		{Key: "startTransaction", Value: true},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "app"},
+	})
+	if okVal, _ := insResp.Lookup("ok").DoubleOK(); okVal != 1 {
+		t.Fatalf("txn1 insert failed: %v", insResp)
+	}
+
+	// Open a retained cursor inside txn1 with batchSize: 1.
+	findResp := serveCommand(t, server, 1, bson.D{
+		{Key: "find", Value: "items"},
+		{Key: "sort", Value: bson.D{{Key: "_id", Value: int32(1)}}},
+		{Key: "batchSize", Value: int32(1)},
+		{Key: "lsid", Value: lsid1},
+		{Key: "txnNumber", Value: txnNum},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "app"},
+	})
+	if okVal, _ := findResp.Lookup("ok").DoubleOK(); okVal != 1 {
+		t.Fatalf("txn1 find failed: %v", findResp)
+	}
+	findCursor, _ := findResp.Lookup("cursor").DocumentOK()
+	cursorID, _ := findCursor.Lookup("id").Int64OK()
+	if cursorID == 0 {
+		t.Fatalf("expected non-zero cursor id for batchSize=1 on 2 docs")
+	}
+
+	// Non-transactional getMore must reject a transaction-bound cursor even while txn1 is active.
+	nonTxnGM := serveCommand(t, server, 1, bson.D{
+		{Key: "getMore", Value: cursorID},
+		{Key: "collection", Value: "items"},
+		{Key: "batchSize", Value: int32(1)},
+		{Key: "$db", Value: "app"},
+	})
+	if okVal, _ := nonTxnGM.Lookup("ok").DoubleOK(); okVal == 1 {
+		t.Fatalf("expected non-transactional getMore on txn-bound cursor to fail, got: %v", nonTxnGM)
+	}
+	if code, _ := nonTxnGM.Lookup("code").Int32OK(); code != commandCodeCursorNotFound {
+		t.Fatalf("non-transactional getMore code = %d, want %d (CursorNotFound); resp=%v", code, commandCodeCursorNotFound, nonTxnGM)
+	}
+
+	// A different active transaction must also be rejected from reading txn1's cursor.
+	txn2Start := serveCommand(t, server, 1, bson.D{
+		{Key: "find", Value: "items"},
+		{Key: "lsid", Value: lsid2},
+		{Key: "txnNumber", Value: txnNum},
+		{Key: "startTransaction", Value: true},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "app"},
+	})
+	if okVal, _ := txn2Start.Lookup("ok").DoubleOK(); okVal != 1 {
+		t.Fatalf("txn2 start find failed: %v", txn2Start)
+	}
+	otherTxnGM := serveCommand(t, server, 1, bson.D{
+		{Key: "getMore", Value: cursorID},
+		{Key: "collection", Value: "items"},
+		{Key: "batchSize", Value: int32(1)},
+		{Key: "lsid", Value: lsid2},
+		{Key: "txnNumber", Value: txnNum},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "app"},
+	})
+	if okVal, _ := otherTxnGM.Lookup("ok").DoubleOK(); okVal == 1 {
+		t.Fatalf("expected cross-transaction getMore on txn1 cursor to fail, got: %v", otherTxnGM)
+	}
+	if code, _ := otherTxnGM.Lookup("code").Int32OK(); code != commandCodeCursorNotFound {
+		t.Fatalf("cross-transaction getMore code = %d, want %d (CursorNotFound); resp=%v", code, commandCodeCursorNotFound, otherTxnGM)
+	}
+
+	// Abort txn1; its retained cursor must be closed.
+	abortResp := serveCommand(t, server, 1, bson.D{
+		{Key: "abortTransaction", Value: int32(1)},
+		{Key: "lsid", Value: lsid1},
+		{Key: "txnNumber", Value: txnNum},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "app"},
+	})
+	if okVal, _ := abortResp.Lookup("ok").DoubleOK(); okVal != 1 {
+		t.Fatalf("abortTransaction failed: %v", abortResp)
+	}
+
+	// Ordinary getMore after abort must fail and must not leak u2.
+	postAbortGM := serveCommand(t, server, 1, bson.D{
+		{Key: "getMore", Value: cursorID},
+		{Key: "collection", Value: "items"},
+		{Key: "batchSize", Value: int32(1)},
+		{Key: "$db", Value: "app"},
+	})
+	if okVal, _ := postAbortGM.Lookup("ok").DoubleOK(); okVal == 1 {
+		t.Fatalf("expected post-abort getMore to fail, got: %v", postAbortGM)
+	}
+	if code, _ := postAbortGM.Lookup("code").Int32OK(); code != commandCodeCursorNotFound {
+		t.Fatalf("post-abort getMore code = %d, want %d (CursorNotFound); resp=%v", code, commandCodeCursorNotFound, postAbortGM)
+	}
+	if got := server.cursorCount.Load(); got != 0 {
+		t.Fatalf("cursorCount after abort = %d, want 0", got)
+	}
+
+	// Clean up txn2.
+	abort2Resp := serveCommand(t, server, 1, bson.D{
+		{Key: "abortTransaction", Value: int32(1)},
+		{Key: "lsid", Value: lsid2},
+		{Key: "txnNumber", Value: txnNum},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "app"},
+	})
+	if okVal, _ := abort2Resp.Lookup("ok").DoubleOK(); okVal != 1 {
+		t.Fatalf("abortTransaction txn2 failed: %v", abort2Resp)
+	}
+}

@@ -6082,6 +6082,10 @@ func (s *Server) dropIndexesResponse(command wire.Document) (wire.Document, erro
 }
 
 func (s *Server) getMoreResponse(command wire.Document, cursorOwner int64) (wire.Document, error) {
+	return s.getMoreResponseForTxn(command, cursorOwner, false, mongoTxnKey{})
+}
+
+func (s *Server) getMoreResponseForTxn(command wire.Document, cursorOwner int64, txnBound bool, txnKey mongoTxnKey) (wire.Document, error) {
 	if doc, rejected, err := rejectUnsupportedReadConcern(command); rejected {
 		return doc, err
 	}
@@ -6103,7 +6107,7 @@ func (s *Server) getMoreResponse(command wire.Document, cursorOwner int64) (wire
 	}
 	batchSizeValue, batchSizeSet := normalizeGetMoreBatchSize(batchSize, batchSizeSet)
 	ns := db + "." + collection
-	nextID, nextBatch, ok, err := s.getMore(cursorID, ns, cursorOwner, batchSizeValue, batchSizeSet, maxInt)
+	nextID, nextBatch, ok, err := s.getMoreWithTxn(cursorID, ns, cursorOwner, batchSizeValue, batchSizeSet, maxInt, txnBound, txnKey)
 	if err != nil {
 		return commandError(commandCodeBadValue, "BadValue", err.Error())
 	}
@@ -6663,6 +6667,14 @@ func bsonArrayIndexKey(index int) string {
 }
 
 func (s *Server) openCursor(ns string, docs []wire.Document, projection compiledProjection, batchSize int, explicitBatchSize bool, defaultBatchSize int, owner int64) (int64, bson.A, error) {
+	return s.openCursorWithTxn(ns, docs, projection, batchSize, explicitBatchSize, defaultBatchSize, owner, false, mongoTxnKey{})
+}
+
+func (s *Server) openCursorForTransaction(ns string, docs []wire.Document, projection compiledProjection, batchSize int, explicitBatchSize bool, defaultBatchSize int, owner int64, txnKey mongoTxnKey) (int64, bson.A, error) {
+	return s.openCursorWithTxn(ns, docs, projection, batchSize, explicitBatchSize, defaultBatchSize, owner, true, txnKey)
+}
+
+func (s *Server) openCursorWithTxn(ns string, docs []wire.Document, projection compiledProjection, batchSize int, explicitBatchSize bool, defaultBatchSize int, owner int64, txnBound bool, txnKey mongoTxnKey) (int64, bson.A, error) {
 	if s.isClosed() {
 		return 0, nil, errServerClosed
 	}
@@ -6688,7 +6700,7 @@ func (s *Server) openCursor(ns string, docs []wire.Document, projection compiled
 		return 0, firstBatch, nil
 	}
 	retainedDocs := append([]wire.Document(nil), docs[consumed:]...)
-	cursorID, err := s.openRetainedCursor(ns, retainedDocs, projection, owner)
+	cursorID, err := s.openRetainedCursorWithTxn(ns, retainedDocs, projection, owner, txnBound, txnKey)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -6696,6 +6708,10 @@ func (s *Server) openCursor(ns string, docs []wire.Document, projection compiled
 }
 
 func (s *Server) openRetainedCursor(ns string, docs []wire.Document, projection compiledProjection, owner int64) (int64, error) {
+	return s.openRetainedCursorWithTxn(ns, docs, projection, owner, false, mongoTxnKey{})
+}
+
+func (s *Server) openRetainedCursorWithTxn(ns string, docs []wire.Document, projection compiledProjection, owner int64, txnBound bool, txnKey mongoTxnKey) (int64, error) {
 	if len(docs) == 0 {
 		return 0, nil
 	}
@@ -6724,8 +6740,31 @@ func (s *Server) openRetainedCursor(ns string, docs []wire.Document, projection 
 	if user := s.authUser(owner); user != nil {
 		principal = *user
 	}
-	s.addCursorLocked(cursorID, &serverCursor{ns: ns, owner: owner, principal: principal, docs: docs, projection: projection, pos: 0, lastUsed: now})
+	s.addCursorLocked(cursorID, &serverCursor{
+		ns:         ns,
+		owner:      owner,
+		principal:  principal,
+		txnBound:   txnBound,
+		txnKey:     txnKey,
+		docs:       docs,
+		projection: projection,
+		pos:        0,
+		lastUsed:   now,
+	})
 	return cursorID, nil
+}
+
+func (s *Server) closeTransactionCursors(txnKey mongoTxnKey) {
+	if s == nil {
+		return
+	}
+	s.cursorMu.Lock()
+	defer s.cursorMu.Unlock()
+	for cursorID, cursor := range s.cursors {
+		if cursor != nil && cursor.txnBound && cursor.txnKey == txnKey {
+			s.deleteCursorLocked(cursorID)
+		}
+	}
 }
 
 // openCompoundIDCursor retains only ordered primary keys from the bounded
@@ -6906,7 +6945,24 @@ func (s *Server) compoundCursorBatch(col *collections.Collection, ids [][]byte, 
 	return out, decoded, materializedBytes, nil
 }
 
+func cursorTxnMatches(cursor *serverCursor, txnBound bool, txnKey mongoTxnKey) bool {
+	if cursor == nil {
+		return false
+	}
+	if cursor.txnBound != txnBound {
+		return false
+	}
+	if txnBound && cursor.txnKey != txnKey {
+		return false
+	}
+	return true
+}
+
 func (s *Server) getMore(cursorID int64, ns string, owner int64, batchSize int, explicitBatchSize bool, defaultBatchSize int) (int64, bson.A, bool, error) {
+	return s.getMoreWithTxn(cursorID, ns, owner, batchSize, explicitBatchSize, defaultBatchSize, false, mongoTxnKey{})
+}
+
+func (s *Server) getMoreWithTxn(cursorID int64, ns string, owner int64, batchSize int, explicitBatchSize bool, defaultBatchSize int, txnBound bool, txnKey mongoTxnKey) (int64, bson.A, bool, error) {
 	if cursorID == 0 {
 		return 0, nil, false, nil
 	}
@@ -6922,7 +6978,7 @@ func (s *Server) getMore(cursorID int64, ns string, owner int64, batchSize int, 
 		s.reapExpiredCursorsLocked(time.Now())
 		cursor := s.cursors[cursorID]
 		principal := s.authUser(owner)
-		if cursor == nil || cursor.ns != ns || cursor.owner != owner || !cursorPrincipalMatches(cursor, principal) {
+		if cursor == nil || cursor.ns != ns || cursor.owner != owner || !cursorPrincipalMatches(cursor, principal) || !cursorTxnMatches(cursor, txnBound, txnKey) {
 			s.cursorMu.Unlock()
 			return 0, nil, false, nil
 		}
@@ -6935,7 +6991,7 @@ func (s *Server) getMore(cursorID int64, ns string, owner int64, batchSize int, 
 			cursor.compoundBatchMu.Lock()
 			s.cursorMu.Lock()
 			current := s.cursors[cursorID]
-			if current == nil || current != cursor || current.ns != ns || current.owner != owner || !cursorPrincipalMatches(current, s.authUser(owner)) {
+			if current == nil || current != cursor || current.ns != ns || current.owner != owner || !cursorPrincipalMatches(current, s.authUser(owner)) || !cursorTxnMatches(current, txnBound, txnKey) {
 				s.cursorMu.Unlock()
 				cursor.compoundBatchMu.Unlock()
 				return 0, nil, false, nil
@@ -6963,7 +7019,7 @@ func (s *Server) getMore(cursorID int64, ns string, owner int64, batchSize int, 
 			}
 			s.cursorMu.Lock()
 			current = s.cursors[cursorID]
-			if current == nil || current != cursor || current.ns != ns || current.owner != owner || !cursorPrincipalMatches(current, s.authUser(owner)) {
+			if current == nil || current != cursor || current.ns != ns || current.owner != owner || !cursorPrincipalMatches(current, s.authUser(owner)) || !cursorTxnMatches(current, txnBound, txnKey) {
 				s.cursorMu.Unlock()
 				cursor.compoundBatchMu.Unlock()
 				return 0, nil, false, nil
@@ -7003,7 +7059,7 @@ func (s *Server) getMore(cursorID int64, ns string, owner int64, batchSize int, 
 
 		s.cursorMu.Lock()
 		current := s.cursors[cursorID]
-		if current == nil || current != cursor || current.ns != ns || current.owner != owner || !cursorPrincipalMatches(current, s.authUser(owner)) {
+		if current == nil || current != cursor || current.ns != ns || current.owner != owner || !cursorPrincipalMatches(current, s.authUser(owner)) || !cursorTxnMatches(current, txnBound, txnKey) {
 			s.cursorMu.Unlock()
 			return 0, nil, false, nil
 		}

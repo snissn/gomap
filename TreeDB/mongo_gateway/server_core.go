@@ -207,6 +207,8 @@ type serverCursor struct {
 	ns        string
 	owner     int64
 	principal AuthUser
+	txnBound  bool
+	txnKey    mongoTxnKey
 	docs      []wire.Document
 	// compoundIDs is an ordered, bounded index result. Unlike docs it contains
 	// no decoded BSON: getMore fetches and projects only the requested batch.
