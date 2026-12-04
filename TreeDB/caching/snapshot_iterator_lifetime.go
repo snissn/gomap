@@ -14,10 +14,13 @@ import (
 	"github.com/snissn/gomap/TreeDB/internal/merging"
 )
 
+var cowIteratorStripeSeq atomic.Uint32
+
 type snapshotBoundIterator struct {
 	lease          *memtable.COWExternalLease
 	previous, next *snapshotBoundIterator
 	cow            bool
+	stripe         uint32
 	moveMu         sync.Mutex
 	owner          *Snapshot
 	inner          merging.Iterator
@@ -40,11 +43,12 @@ func (s *Snapshot) bindNewIteratorAtGeneration(generation uint64, create func() 
 	if s == nil || create == nil {
 		return nil, backenddb.ErrClosed
 	}
+	stripe := cowIteratorStripeSeq.Add(1) & cowReadGateMask
 	if s.cowCache != nil {
-		if err := s.beginRead(); err != nil {
+		if err := s.beginReadStripe(stripe); err != nil {
 			return nil, err
 		}
-		defer s.endRead()
+		defer s.endReadStripe(stripe)
 	}
 	s.iteratorMu.Lock()
 	defer s.iteratorMu.Unlock()
@@ -64,7 +68,7 @@ func (s *Snapshot) bindNewIteratorAtGeneration(generation uint64, create func() 
 		lease.Close()
 		return nil, err
 	}
-	it, err := s.bindIteratorWithLeaseLocked(inner, lease)
+	it, err := s.bindIteratorWithLeaseLocked(inner, lease, stripe)
 	if err != nil {
 		_ = inner.Close()
 		lease.Close()
@@ -73,12 +77,12 @@ func (s *Snapshot) bindNewIteratorAtGeneration(generation uint64, create func() 
 }
 
 // bindIteratorWithLeaseLocked registers an admitted wrapper under iteratorMu.
-func (s *Snapshot) bindIteratorWithLeaseLocked(inner merging.Iterator, lease *memtable.COWExternalLease) (merging.Iterator, error) {
+func (s *Snapshot) bindIteratorWithLeaseLocked(inner merging.Iterator, lease *memtable.COWExternalLease, stripe uint32) (merging.Iterator, error) {
 	if inner == nil {
 		return nil, backenddb.ErrClosed
 	}
 	start, end := inner.Domain()
-	it := &snapshotBoundIterator{lease: lease, cow: s.cowCache != nil, owner: s, inner: inner, start: start, end: end}
+	it := &snapshotBoundIterator{lease: lease, cow: s.cowCache != nil, stripe: stripe & cowReadGateMask, owner: s, inner: inner, start: start, end: end}
 	if s.cowCache != nil {
 		it.next = s.cowIterators
 		if it.next != nil {
@@ -113,7 +117,7 @@ func (it *snapshotBoundIterator) begin() bool {
 	}
 	valid := !it.closed.Load() && it.inner != nil
 	if valid && it.cow {
-		valid = it.owner != nil && it.owner.beginRead() == nil
+		valid = it.owner != nil && it.owner.beginReadStripe(it.stripe) == nil
 	}
 	if !valid && it.cow {
 		it.moveMu.Unlock()
@@ -122,9 +126,50 @@ func (it *snapshotBoundIterator) begin() bool {
 }
 func (it *snapshotBoundIterator) endOperation() {
 	if it.cow {
-		it.owner.endRead()
+		it.owner.endReadStripe(it.stripe)
 		it.moveMu.Unlock()
 	}
+}
+
+// ForEachKey iterates forward from the iterator's current position, invoking fn
+// with each borrowed read-only key view until the iterator is exhausted, fn
+// returns false, an iterator error occurs, or the iterator/snapshot is closed.
+//
+// The key slice passed to fn is valid only for the duration of that call.
+// Callers must not close or mutate this iterator or its parent Snapshot from
+// within fn.
+func (it *snapshotBoundIterator) ForEachKey(fn func(key []byte) bool) error {
+	if it == nil || fn == nil {
+		return backenddb.ErrClosed
+	}
+	const chunkKeys = 1024
+	for {
+		more, err := it.forEachKeyChunk(fn, chunkKeys)
+		if err != nil || !more {
+			return err
+		}
+	}
+}
+
+func (it *snapshotBoundIterator) forEachKeyChunk(fn func(key []byte) bool, limit int) (more bool, err error) {
+	if !it.begin() {
+		return false, backenddb.ErrClosed
+	}
+	defer it.endOperation()
+	inner := it.inner
+	for i := 0; i < limit; i++ {
+		if !inner.Valid() {
+			return false, inner.Error()
+		}
+		if !fn(inner.Key()) {
+			return false, inner.Error()
+		}
+		inner.Next()
+	}
+	if !inner.Valid() {
+		return false, inner.Error()
+	}
+	return true, nil
 }
 
 func (it *snapshotBoundIterator) Valid() bool {

@@ -611,3 +611,113 @@ func BenchmarkConditionalInsert128(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkAgg500k(b *testing.B) {
+	const rows = 500000
+	db := openBenchDB(b)
+	// Seed 500k rows directly via ConditionalTxn batches so setup is fast.
+	payload := bytes.Repeat([]byte{'a'}, 128)
+	s := &conn{db: db, out: make([]byte, frameHeaderLen, 16384), tmp: make([]byte, 0, 512)}
+	for start := 0; start < rows; start += 2000 {
+		end := min(rows, start+2000)
+		if err := s.beginBenchTxn(); err != nil {
+			b.Fatalf("beginBenchTxn: %v", err)
+		}
+		for id := start; id < end; id++ {
+			if err := s.mut(1, int64(id), int64(id%128), payload); err != nil {
+				b.Fatalf("mut: %v", err)
+			}
+		}
+		if err := s.finish(true); err != nil {
+			b.Fatalf("commit: %v", err)
+		}
+	}
+	// Checkpoint so B+tree leaves reflect realistic durable state.
+	if err := db.Checkpoint(); err != nil {
+		b.Fatalf("Checkpoint: %v", err)
+	}
+
+	groupedReq := make([]byte, 0, 21+2*5)
+	groupedReq = append(groupedReq, 'q', secondary, 1, 0)
+	groupedReq = le.AppendUint64(groupedReq, ^uint64(0)>>1+1) // math.MinInt64
+	groupedReq = le.AppendUint64(groupedReq, ^uint64(0)>>1)   // math.MaxInt64
+	groupedReq = append(groupedReq, 5,
+		aggOpGroupKey, aggColBucket,
+		aggOpCount, aggColNone,
+		aggOpSum, aggColID,
+		aggOpMin, aggColID,
+		aggOpMax, aggColID,
+	)
+
+	ungroupedReq := make([]byte, 0, 21+2*5)
+	ungroupedReq = append(ungroupedReq, 'q', secondary, 0, 0)
+	ungroupedReq = le.AppendUint64(ungroupedReq, ^uint64(0)>>1+1)
+	ungroupedReq = le.AppendUint64(ungroupedReq, ^uint64(0)>>1)
+	ungroupedReq = append(ungroupedReq, 5,
+		aggOpCount, aggColNone,
+		aggOpSum, aggColID,
+		aggOpSum, aggColBucket,
+		aggOpMin, aggColID,
+		aggOpMax, aggColBucket,
+	)
+
+	b.Run("GroupedSecondary_1c", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			resp, err := s.dispatch(groupedReq, s.out[:frameHeaderLen])
+			if err != nil {
+				b.Fatal(err)
+			}
+			body := resp[frameHeaderLen:]
+			if le.Uint64(body[0:8]) != 0 || le.Uint64(body[8:16]) != rows || le.Uint32(body[16:20]) != 128 {
+				b.Fatalf("unexpected cid=%d rows=%d groups=%d", le.Uint64(body[0:8]), le.Uint64(body[8:16]), le.Uint32(body[16:20]))
+			}
+			s.out = resp[:frameHeaderLen]
+		}
+		b.StopTimer()
+		b.ReportMetric(float64(b.N*rows)/b.Elapsed().Seconds(), "rows/s")
+		b.ReportMetric(b.Elapsed().Seconds()*1000/float64(b.N), "ms/op")
+	})
+
+	b.Run("UngroupedSecondary_1c", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			resp, err := s.dispatch(ungroupedReq, s.out[:frameHeaderLen])
+			if err != nil {
+				b.Fatal(err)
+			}
+			body := resp[frameHeaderLen:]
+			if le.Uint64(body[0:8]) != 0 || le.Uint64(body[8:16]) != rows || le.Uint32(body[16:20]) != 1 {
+				b.Fatalf("unexpected cid=%d rows=%d groups=%d", le.Uint64(body[0:8]), le.Uint64(body[8:16]), le.Uint32(body[16:20]))
+			}
+			s.out = resp[:frameHeaderLen]
+		}
+		b.StopTimer()
+		b.ReportMetric(float64(b.N*rows)/b.Elapsed().Seconds(), "rows/s")
+		b.ReportMetric(b.Elapsed().Seconds()*1000/float64(b.N), "ms/op")
+	})
+
+	b.Run("GroupedSecondary_4c", func(b *testing.B) {
+		b.ReportAllocs()
+		b.SetParallelism(4)
+		b.ResetTimer()
+		b.RunParallel(func(pb *testing.PB) {
+			ls := &conn{db: db, out: make([]byte, frameHeaderLen, 16384), tmp: make([]byte, 0, 512)}
+			for pb.Next() {
+				resp, err := ls.dispatch(groupedReq, ls.out[:frameHeaderLen])
+				if err != nil {
+					b.Fatal(err)
+				}
+				body := resp[frameHeaderLen:]
+				if le.Uint64(body[0:8]) != 0 || le.Uint64(body[8:16]) != rows || le.Uint32(body[16:20]) != 128 {
+					b.Fatalf("unexpected cid=%d rows=%d groups=%d", le.Uint64(body[0:8]), le.Uint64(body[8:16]), le.Uint32(body[16:20]))
+				}
+				ls.out = resp[:frameHeaderLen]
+			}
+		})
+		b.StopTimer()
+		b.ReportMetric(float64(b.N*rows)/b.Elapsed().Seconds(), "rows/s")
+	})
+}

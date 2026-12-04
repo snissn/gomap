@@ -210,10 +210,12 @@ def correctness(cluster, owner, check_v2=True):
             # EXPLAIN omit_payload activation checks.
             for label, sql in [
                 ("key_only_sec", "SELECT id, bucket FROM ipc_t WHERE bucket = 3"),
-                ("count_sec", "SELECT count(*) FROM ipc_t WHERE bucket = 3"),
+                ("count_distinct_sec", "SELECT count(DISTINCT id) FROM ipc_t WHERE bucket = 3"),
             ]:
                 plan = explain_text(a, sql)
                 assert "omit_payload" in plan, (label, plan)
+            plan_count_sec = explain_text(a, "SELECT count(*) FROM ipc_t WHERE bucket = 3")
+            assert "aggregate pushdown" in plan_count_sec, plan_count_sec
 
             # EXPLAIN omit_payload EXCLUSION checks (MUST NEVER activate!).
             for label, sql in [
@@ -432,8 +434,254 @@ def correctness(cluster, owner, check_v2=True):
             a.query("DELETE FROM ipc_t WHERE id >= -1000 AND id < -700")
             assert a.scalar("SELECT count(*) FROM ipc_t WHERE id >= -1000 AND id < -700") == b"0"
 
+            # 7. Aggregate pushdown (GetForeignUpperPaths): empty table, GROUP BY bucket,
+            #    ungrouped, sort elimination, 128-bit SUM overflow, parameterized ranges,
+            #    RYW + rollback, pinned snapshot isolation, LATERAL/subquery ReScan, and
+            #    fail-closed fallback parity vs heap_t.
+            # Ensure both tables are completely empty before empty-table checks.
+            a.query("DELETE FROM ipc_t")
+            a.query("DELETE FROM heap_t")
+            assert a.scalar("SELECT count(*) FROM ipc_t") == b"0"
+            assert a.scalar("SELECT count(*) FROM heap_t") == b"0"
+
+            # 7a. Empty table parity (ungrouped & grouped).
+            empty_ung_sql = "SELECT count(*), count(id), count(bucket), sum(id), sum(bucket), min(id), max(bucket) FROM {t}"
+            got_ipc = a.query(empty_ung_sql.format(t="ipc_t"))[2]
+            got_heap = a.query(empty_ung_sql.format(t="heap_t"))[2]
+            assert got_ipc == got_heap == [(b"0", b"0", b"0", None, None, None, None)], (got_ipc, got_heap)
+            assert a.query("SELECT bucket, count(*) FROM ipc_t GROUP BY bucket")[2] == []
+            assert a.query("SELECT bucket, count(*) FROM heap_t GROUP BY bucket")[2] == []
+
+            # Populate identical rows in ipc_t and heap_t including negative values and
+            # INT64_MAX/INT64_MIN extremes for 128-bit SUM overflow parity.
+            i64_max = (1 << 63) - 1
+            i64_min = -(1 << 63)
+            agg_rows = [
+                (i64_min, i64_min),
+                (i64_min + 1, i64_min),
+                (i64_min + 2, i64_min),
+                (-50, -5),
+                (-10, -5),
+                (0, 0),
+                (1, 1),
+                (2, 1),
+                (3, 1),
+                (10, 2),
+                (20, 2),
+                (30, 5),
+                (i64_max - 2, i64_max),
+                (i64_max - 1, i64_max),
+                (i64_max, i64_max),
+            ]
+            for tbl in ("ipc_t", "heap_t"):
+                for rid, rb in agg_rows:
+                    a.query(f"INSERT INTO {tbl} VALUES ($1, $2, 'aggpay'::bytea)", rid, rb)
+
+            # 7b. EXPLAIN (ANALYZE) activation + sort elimination + exact parity vs heap_t.
+            gb_asc_sql = "SELECT bucket, count(*), sum(id), min(id), max(id) FROM {t} GROUP BY bucket ORDER BY bucket"
+            p_gb_asc = explain_text(a, gb_asc_sql.format(t="ipc_t"))
+            assert "secondary (bucket,id) B+tree aggregate pushdown" in p_gb_asc, p_gb_asc
+            assert "TreeDB execution: one-shot" in p_gb_asc, p_gb_asc
+            assert "Sort" not in p_gb_asc, p_gb_asc
+            assert "Aggregate" not in p_gb_asc, p_gb_asc
+            p_gb_ana = "\n".join(
+                r[0].decode() for r in a.query("EXPLAIN (ANALYZE) " + gb_asc_sql.format(t="ipc_t"))[2]
+            )
+            assert "TreeDB groups fetched: 7" in p_gb_ana, p_gb_ana
+            assert "TreeDB rows scanned: 15" in p_gb_ana, p_gb_ana
+            assert a.query(gb_asc_sql.format(t="ipc_t"))[2] == a.query(gb_asc_sql.format(t="heap_t"))[2]
+
+            # ORDER BY bucket DESC (pushdown + PG Sort descending)
+            gb_desc_sql = "SELECT bucket, count(*), sum(id), sum(bucket) FROM {t} GROUP BY bucket ORDER BY bucket DESC"
+            p_gb_desc = explain_text(a, gb_desc_sql.format(t="ipc_t"))
+            assert "aggregate pushdown" in p_gb_desc, p_gb_desc
+            assert a.query(gb_desc_sql.format(t="ipc_t"))[2] == a.query(gb_desc_sql.format(t="heap_t"))[2]
+
+            # 0-agg GROUP BY bucket (sort eliminated)
+            gb_zero_sql = "SELECT bucket FROM {t} GROUP BY bucket ORDER BY bucket"
+            p_gb_zero = explain_text(a, gb_zero_sql.format(t="ipc_t"))
+            assert "aggregate pushdown" in p_gb_zero and "Sort" not in p_gb_zero, p_gb_zero
+            assert a.query(gb_zero_sql.format(t="ipc_t"))[2] == a.query(gb_zero_sql.format(t="heap_t"))[2]
+
+            # Ungrouped multi-col mixed aggs including 128-bit SUM(id) and SUM(bucket)
+            ung_all_sql = (
+                "SELECT count(*), count(id), count(bucket), sum(id), sum(bucket), "
+                "min(id), max(id), min(bucket), max(bucket) FROM {t}"
+            )
+            p_ung = explain_text(a, ung_all_sql.format(t="ipc_t"))
+            assert "secondary (bucket,id) B+tree aggregate pushdown" in p_ung, p_ung
+            assert a.query(ung_all_sql.format(t="ipc_t"))[2] == a.query(ung_all_sql.format(t="heap_t"))[2]
+
+            # Reordered & duplicate specs in targetlist
+            dup_sql = "SELECT sum(id), bucket, count(*), sum(id), min(bucket), max(id), count(id) FROM {t} GROUP BY bucket ORDER BY bucket"
+            p_dup = explain_text(a, dup_sql.format(t="ipc_t"))
+            assert "aggregate pushdown" in p_dup and "Sort" not in p_dup, p_dup
+            assert a.query(dup_sql.format(t="ipc_t"))[2] == a.query(dup_sql.format(t="heap_t"))[2]
+
+            # 7c. Parameterized WHERE bucket BETWEEN $1 AND $2 (normal, inverted, NULL).
+            b_range_sql = "SELECT bucket, count(*), sum(id) FROM {t} WHERE bucket >= $1 AND bucket <= $2 GROUP BY bucket ORDER BY bucket"
+            p_br = explain_text(a, "SELECT bucket, count(*), sum(id) FROM ipc_t WHERE bucket >= -5 AND bucket <= 2 GROUP BY bucket ORDER BY bucket")
+            assert "secondary (bucket,id) B+tree aggregate pushdown" in p_br and "Sort" not in p_br, p_br
+            for lo_b, hi_b in [(-5, 2), (1, 1), (10, -10)]:
+                assert a.query(b_range_sql.format(t="ipc_t"), lo_b, hi_b)[2] == a.query(b_range_sql.format(t="heap_t"), lo_b, hi_b)[2], (lo_b, hi_b)
+            # NULL PARAM_EXTERN bound checks via PREPARE/EXECUTE (must return empty grouped & (0, NULL) ungrouped).
+            a.query("PREPARE agg_b_null(bigint, bigint) AS SELECT bucket, count(*), sum(id) FROM ipc_t WHERE bucket >= $1 AND bucket <= $2 GROUP BY bucket ORDER BY bucket")
+            a.query("PREPARE agg_u_null(bigint) AS SELECT count(*), sum(id) FROM ipc_t WHERE bucket = $1")
+            try:
+                assert a.query("EXECUTE agg_b_null(NULL, 2)")[2] == []
+                assert a.query("EXECUTE agg_b_null(1, NULL)")[2] == []
+                assert a.query("EXECUTE agg_u_null(NULL)")[2] == [(b"0", None)]
+            finally:
+                a.query("DEALLOCATE agg_b_null")
+                a.query("DEALLOCATE agg_u_null")
+
+            # 7d. Parameterized ungrouped WHERE id >= $1 AND id < $2 (primary B+tree aggregate pushdown).
+            id_range_sql = "SELECT count(*), count(id), sum(id), min(id), max(id) FROM {t} WHERE id >= $1 AND id < $2"
+            p_ir = explain_text(a, "SELECT count(*), count(id), sum(id), min(id), max(id) FROM ipc_t WHERE id >= -50 AND id < 30")
+            assert "primary B+tree aggregate pushdown" in p_ir, p_ir
+            for lo_i, hi_i in [(-50, 30), (1, 4), (100, 50)]:
+                assert a.query(id_range_sql.format(t="ipc_t"), lo_i, hi_i)[2] == a.query(id_range_sql.format(t="heap_t"), lo_i, hi_i)[2], (lo_i, hi_i)
+            a.query("PREPARE agg_id_null(bigint, bigint) AS SELECT count(*), sum(id), min(id), max(id) FROM ipc_t WHERE id >= $1 AND id < $2")
+            try:
+                assert a.query("EXECUTE agg_id_null(NULL, 10)")[2] == [(b"0", None, None, None)]
+            finally:
+                a.query("DEALLOCATE agg_id_null")
+
+            # 7e. RYW inside BEGIN with insert, bucket-changing UPDATE, DELETE + ROLLBACK.
+            a.query("BEGIN")
+            a.query("INSERT INTO ipc_t VALUES (999, 2, 'staged'::bytea)")
+            a.query("UPDATE ipc_t SET bucket = 5 WHERE id = 1")
+            a.query("DELETE FROM ipc_t WHERE id = 2")
+            p_intxn = explain_text(a, "SELECT bucket, count(*), sum(id) FROM ipc_t WHERE bucket >= 1 AND bucket <= 5 GROUP BY bucket ORDER BY bucket")
+            assert "aggregate pushdown" in p_intxn, p_intxn
+            got_ryw = a.query("SELECT bucket, count(*), sum(id) FROM ipc_t WHERE bucket >= 1 AND bucket <= 5 GROUP BY bucket ORDER BY bucket")[2]
+            # bucket 1 had (1,2,3) -> 1 moved to 5, 2 deleted -> only (3): count=1, sum=3
+            # bucket 2 had (10,20) + 999 -> count=3, sum=1029
+            # bucket 5 had (30) + 1 -> count=2, sum=31
+            assert got_ryw == [(b"1", b"1", b"3"), (b"2", b"3", b"1029"), (b"5", b"2", b"31")], got_ryw
+            a.query("ROLLBACK")
+            assert a.query("SELECT bucket, count(*), sum(id) FROM ipc_t WHERE bucket >= 1 AND bucket <= 5 GROUP BY bucket ORDER BY bucket")[2] ==                 a.query("SELECT bucket, count(*), sum(id) FROM heap_t WHERE bucket >= 1 AND bucket <= 5 GROUP BY bucket ORDER BY bucket")[2]
+
+            # 7f. Pinned snapshot visibility under concurrent writer.
+            a.query("BEGIN")
+            before_pin = a.query("SELECT count(*) FROM ipc_t WHERE bucket = 777")[2]
+            assert before_pin == [(b"0",)], before_pin
+            b.query("INSERT INTO ipc_t VALUES (7770, 777, 'conc'::bytea)")
+            # a still sees its pinned snapshot (0 rows in bucket 777).
+            during_pin = a.query("SELECT count(*) FROM ipc_t WHERE bucket = 777")[2]
+            assert during_pin == [(b"0",)], during_pin
+            a.query("COMMIT")
+            # Fresh autocommit one-shot aggregate now sees b's committed row.
+            after_pin = a.query("SELECT count(*), sum(id) FROM ipc_t WHERE bucket = 777")[2]
+            assert after_pin == [(b"1", b"7770")], after_pin
+            b.query("DELETE FROM ipc_t WHERE id = 7770")
+
+            # 7g. ReScan: LATERAL and correlated scalar subquery over pushed aggregate.
+            lat_sql = (
+                "SELECT g, s.cnt, s.sm FROM (VALUES (-5::bigint), (0), (1), (2), (NULL), (5)) AS v(g) "
+                "LEFT JOIN LATERAL (SELECT count(*) AS cnt, sum(id) AS sm FROM {t} WHERE bucket = v.g) s ON true "
+                "ORDER BY g NULLS LAST"
+            )
+            p_lat = explain_text(a, lat_sql.format(t="ipc_t"))
+            assert "aggregate pushdown" in p_lat, p_lat
+            assert a.query(lat_sql.format(t="ipc_t"))[2] == a.query(lat_sql.format(t="heap_t"))[2]
+
+            subq_sql = "SELECT g, (SELECT count(*) FROM {t} WHERE bucket = g) FROM generate_series(-5, 5) AS g ORDER BY g"
+            assert a.query(subq_sql.format(t="ipc_t"))[2] == a.query(subq_sql.format(t="heap_t"))[2]
+
+            # 7h. Fail-closed fallback checks: MUST NOT claim aggregate pushdown, YET 100% parity vs heap_t.
+            for label, tmpl in [
+                ("count_distinct", "SELECT count(DISTINCT id) FROM {t}"),
+                ("agg_filter", "SELECT count(*) FILTER (WHERE id > 0) FROM {t}"),
+                ("having", "SELECT bucket, count(*) FROM {t} GROUP BY bucket HAVING count(*) > 1 ORDER BY bucket"),
+                ("payload_agg", "SELECT sum(octet_length(payload)) FROM {t}"),
+                ("group_by_id", "SELECT id, count(*) FROM {t} GROUP BY id ORDER BY id LIMIT 10"),
+                ("where_id_group_bucket", "SELECT bucket, count(*) FROM {t} WHERE id >= 0 GROUP BY bucket ORDER BY bucket"),
+                ("multi_col_group_by", "SELECT bucket, id, count(*) FROM {t} GROUP BY bucket, id ORDER BY bucket, id LIMIT 10"),
+                ("where_id_sum_bucket", "SELECT count(*), sum(bucket) FROM {t} WHERE id >= 0"),
+                ("mixed_id_bucket_quals", "SELECT count(*) FROM {t} WHERE bucket >= 0 AND id >= 0"),
+                ("grouping_sets", "SELECT bucket, count(*) FROM {t} GROUP BY GROUPING SETS ((bucket), ()) ORDER BY bucket NULLS LAST"),
+                ("residual_payload_qual", "SELECT count(*) FROM {t} WHERE octet_length(payload) > 0"),
+                ("compound_tlist_expr", "SELECT bucket, count(*) + 1, coalesce(sum(id), 0) * 2 FROM {t} GROUP BY bucket ORDER BY bucket"),
+            ]:
+                plan = explain_text(a, tmpl.format(t="ipc_t"))
+                assert "aggregate pushdown" not in plan, (label, plan)
+                r_ipc = a.query(tmpl.format(t="ipc_t"))[2]
+                r_heap = a.query(tmpl.format(t="heap_t"))[2]
+                assert r_ipc == r_heap, (label, r_ipc, r_heap)
+
+            # 7i. Multi-page outer ipc_t scan + correlated LATERAL inner 'Q' aggregate
+            #     (regression guard against connection-shared startBuf/endBuf aliasing).
+            a.query("DELETE FROM ipc_t")
+            a.query("DELETE FROM heap_t")
+            wire_a = Binary(a)
+            for tbl in ("ipc_t", "heap_t"):
+                wire_a.copy(tbl, range(0, 750), 15, lambda i: b"latpay12")
+            mp_lat_sql = (
+                "SELECT t1.id, x.c FROM {t} t1, "
+                "LATERAL (SELECT count(*) AS c FROM {t} t2 WHERE t2.id >= t1.id AND t2.id < 750) x "
+                "WHERE t1.bucket >= 0 AND t1.bucket <= 10 ORDER BY t1.id"
+            )
+            p_mplat = explain_text(a, mp_lat_sql.format(t="ipc_t"))
+            assert "aggregate pushdown" in p_mplat, p_mplat
+            r_ipc_mp = a.query(mp_lat_sql.format(t="ipc_t"))[2]
+            r_heap_mp = a.query(mp_lat_sql.format(t="heap_t"))[2]
+            assert len(r_ipc_mp) == 550 and r_ipc_mp == r_heap_mp, (len(r_ipc_mp), len(r_heap_mp))
+
+            # 7j. High-cardinality GROUP BY bucket exceeding 4 MiB TDB1 frame limit (85,000 distinct buckets
+            #     * 53 B = ~4.5 MiB across 3+ paginated 'U' pages), plus LIMIT 1 early 'X' close
+            #     and mid-scan error abort + backend reuse.
+            a.query("DELETE FROM ipc_t")
+            a.query("DELETE FROM heap_t")
+            hi_card = 85000
+            for start in range(0, hi_card, 5000):
+                wire_a.copy("ipc_t", range(start, min(hi_card, start + 5000)), hi_card, lambda i: b"hc123456")
+            hc_sql = "SELECT bucket, count(*), sum(id), min(id), max(id) FROM ipc_t GROUP BY bucket ORDER BY bucket"
+            p_hc = explain_text(a, hc_sql)
+            assert "aggregate pushdown" in p_hc and "Sort" not in p_hc and "one-shot" in p_hc, p_hc
+            hc_rows = a.query(hc_sql)[2]
+            assert len(hc_rows) == hi_card, len(hc_rows)
+            assert hc_rows[0] == (b"0", b"1", b"0", b"0", b"0"), hc_rows[0]
+            assert hc_rows[-1] == (str(hi_card - 1).encode(), b"1", str(hi_card - 1).encode(), str(hi_card - 1).encode(), str(hi_card - 1).encode()), hc_rows[-1]
+            # Early LIMIT 1 closes the multi-page server aggregate cursor via 'X'.
+            hc_lim1 = a.query(hc_sql + " LIMIT 1")[2]
+            assert hc_lim1 == [(b"0", b"1", b"0", b"0", b"0")], hc_lim1
+            # Mid-scan error during multi-page pushed aggregate must close server cursor via 'X' in ipc_end.
+            hc_err_sql = (
+                "WITH g AS MATERIALIZED ("
+                "SELECT bucket, count(*), sum(id), min(id), max(id) FROM ipc_t GROUP BY bucket"
+                ") SELECT 1 / (bucket - 5) FROM g"
+            )
+            p_hc_err = explain_text(a, hc_err_sql)
+            assert "aggregate pushdown" in p_hc_err, p_hc_err
+            hc_err = expecterr(lambda: a.query(hc_err_sql))
+            assert "division by zero" in hc_err.lower(), hc_err
+            # Backend must remain cleanly reusable after early LIMIT 1 and mid-scan error!
+            assert a.scalar("SELECT count(*) FROM ipc_t WHERE bucket = 42000") == b"1"
+
+            # 7k. Staged-read cursor guard: DECLARE CURSOR over pushed aggregate must block
+            #     writes until CLOSE c (matching ordinary scans), then allow writes after CLOSE c.
+            a.query("BEGIN")
+            a.query("DECLARE agg_c CURSOR FOR SELECT count(*) FROM ipc_t")
+            cursor_err = expecterr(lambda: a.query("INSERT INTO ipc_t VALUES (999999, 1, 'blocked'::bytea)"))
+            assert "close the treedb cursor" in cursor_err.lower(), cursor_err
+            a.query("ROLLBACK")
+            a.query("BEGIN")
+            a.query("DECLARE agg_c CURSOR FOR SELECT count(*) FROM ipc_t")
+            assert a.query("FETCH ALL FROM agg_c")[2] == [(str(hi_card).encode(),)]
+            a.query("CLOSE agg_c")
+            a.query("INSERT INTO ipc_t VALUES (999999, 1, 'after_close'::bytea)")
+            assert a.scalar("SELECT count(*) FROM ipc_t WHERE id = 999999") == b"1"
+            a.query("ROLLBACK")
+
+            # Clean up aggregate test rows from both tables in bounded chunks.
+            for start in range(0, hi_card, 10000):
+                a.query("DELETE FROM ipc_t WHERE id >= $1 AND id < $2", start, start + 10000)
+            assert a.scalar("SELECT count(*) FROM ipc_t") == b"0"
+            a.query("DELETE FROM heap_t")
+
     emit(
-        check="rollback, RYW, pinned cut, write conflict, secondary, mixed-heap, savepoint, trigger-abort, multirow-abort, sort-elim, omit_payload, multipage-oneshot, batched-update-delete",
+        check="rollback, RYW, pinned cut, write conflict, secondary, mixed-heap, savepoint, trigger-abort, multirow-abort, sort-elim, omit_payload, multipage-oneshot, batched-update-delete, agg-pushdown",
         ok=True,
         conflict=err,
         mixed=cross,

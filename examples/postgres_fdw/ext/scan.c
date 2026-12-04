@@ -44,7 +44,7 @@ typedef struct {
 
 /* Recognize only integer-btree predicates with constant/parameter RHS.
  * Retain all original PostgreSQL quals for executor recheck. */
-static int key_qual(RestrictInfo *ri, Index rel, int *strat, Expr **rhs) {
+int t_key_qual(RestrictInfo *ri, Index rel, int *strat, Expr **rhs) {
   OpExpr *op;
   Var *v;
   Node *r, *l;
@@ -87,7 +87,7 @@ static int choose(RelOptInfo *r, List *clauses, List **rules, List **values,
     foreach (lc, clauses) {
       int s, rank, a;
       Expr *v;
-      a = key_qual(lfirst(lc), r->relid, &s, &v);
+      a = t_key_qual(lfirst(lc), r->relid, &s, &v);
       if (!a)
         continue;
       rank = (s == BTEqualStrategyNumber ? 4 : 0) + (a == 1 ? 2 : 1);
@@ -101,7 +101,7 @@ static int choose(RelOptInfo *r, List *clauses, List **rules, List **values,
     foreach (lc, clauses) {
       int s;
       Expr *v;
-      if (key_qual(lfirst(lc), r->relid, &s, &v) == best) {
+      if (t_key_qual(lfirst(lc), r->relid, &s, &v) == best) {
         *rules = lappend_int(*rules, s);
         *values = lappend(*values, v);
       }
@@ -215,6 +215,8 @@ static bool is_physical_tlist(List *tlist, Index relid) {
 static ForeignScan *plan(PlannerInfo *root, RelOptInfo *r, Oid id,
                          ForeignPath *p, List *tlist, List *clauses,
                          Plan *outer) {
+  if (p->path.parent->reloptkind == RELOPT_UPPER_REL)
+    return t_agg_plan(root, r, p, tlist, outer);
   List *s = NIL, *v = NIL;
   /* Plan-time clauses can differ; an advertised order irrevocably fixes the
    * scan's index and direction. */
@@ -432,7 +434,7 @@ static bool plan_tree_oneshot_safe(const Plan *plan, const ForeignScan *target,
   }
 }
 
-static bool plan_oneshot_eligible(const PlannedStmt *ps,
+bool t_plan_oneshot_eligible(const PlannedStmt *ps,
                                   const ForeignScan *p) {
   bool seen_target = false;
   if (!ps || ps->commandType != CMD_SELECT || ps->hasModifyingCTE ||
@@ -444,6 +446,10 @@ static bool plan_oneshot_eligible(const PlannedStmt *ps,
 
 static void begin(ForeignScanState *node, int flags) {
   ForeignScan *p = (ForeignScan *)node->ss.ps.plan;
+  if (p->scan.scanrelid == 0) {
+    t_agg_begin(node, flags);
+    return;
+  }
   TreeScan *s;
   PlannedStmt *ps = node->ss.ps.state->es_plannedstmt;
   if (flags & EXEC_FLAG_EXPLAIN_ONLY)
@@ -456,7 +462,7 @@ static void begin(ForeignScanState *node, int flags) {
   bool oneshot_ok =
       !ipc_nested_plan() && !IsTransactionBlock() && !t_has_active_txn() &&
       ActivePortal && list_length(ActivePortal->stmts) == 1 &&
-      linitial(ActivePortal->stmts) == ps && plan_oneshot_eligible(ps, p) &&
+      linitial(ActivePortal->stmts) == ps && t_plan_oneshot_eligible(ps, p) &&
       !getenv("FDWIPC_PIN_ALL");
 
   t_store(node->ss.ss_currentRelation, false, oneshot_ok);
@@ -476,12 +482,12 @@ static void begin(ForeignScanState *node, int flags) {
   s->payload_hint = point_payload_hint;
 }
 
-static bool range_bounds(ForeignScanState *node, TreeScan *s, List *strategies,
-                         int offset, int64_t *lo, int64_t *hi) {
+bool t_range_bounds(ForeignScanState *node, List *exprs, List *strategies,
+                    int offset, int64_t *lo, int64_t *hi) {
   ListCell *lc;
   bool empty = false;
   foreach (lc, strategies) {
-    ExprState *expr = list_nth(s->exprs, offset++);
+    ExprState *expr = list_nth(exprs, offset++);
     bool null;
     Datum d =
         ExecEvalExprSwitchContext(expr, node->ss.ps.ps_ExprContext, &null);
@@ -525,10 +531,10 @@ static void start(ForeignScanState *node, TreeScan *s) {
   uint8_t sflags = (s->reverse ? IPC_SCAN_REVERSE : 0) |
                    (s->omit_payload ? IPC_SCAN_OMIT_PAYLOAD : 0);
   s->started = true;
-  s->empty = !range_bounds(node, s, s->strategies, 0, &lo, &hi);
+  s->empty = !t_range_bounds(node, s->exprs, s->strategies, 0, &lo, &hi);
   s->composite = s->attr == 2 && !s->empty && lo == hi && s->id_strategies;
   if (s->composite)
-    s->empty = !range_bounds(node, s, s->id_strategies,
+    s->empty = !t_range_bounds(node, s->exprs, s->id_strategies,
                              list_length(s->strategies), &idlo, &idhi);
   s->point = s->attr == 1 && lo == hi;
   s->point_done = false;
@@ -573,6 +579,8 @@ static void start(ForeignScanState *node, TreeScan *s) {
 }
 
 static TupleTableSlot *next(ForeignScanState *node) {
+  if (((ForeignScan *)node->ss.ps.plan)->scan.scanrelid == 0)
+    return t_agg_next(node);
   TreeScan *s = node->fdw_state;
   TupleTableSlot *out = node->ss.ss_ScanTupleSlot;
   t_check_estate(node->ss.ps.state);
@@ -595,6 +603,10 @@ static TupleTableSlot *next(ForeignScanState *node) {
 }
 
 static void reset_scan(ForeignScanState *node) {
+  if (((ForeignScan *)node->ss.ps.plan)->scan.scanrelid == 0) {
+    t_agg_rescan(node);
+    return;
+  }
   TreeScan *s = node->fdw_state;
   if (!s)
     return;
@@ -608,6 +620,10 @@ static void reset_scan(ForeignScanState *node) {
 }
 
 static void end_scan(ForeignScanState *node) {
+  if (((ForeignScan *)node->ss.ps.plan)->scan.scanrelid == 0) {
+    t_agg_end(node);
+    return;
+  }
   TreeScan *s = node->fdw_state;
   reset_scan(node);
   if (s)
@@ -616,6 +632,10 @@ static void end_scan(ForeignScanState *node) {
 
 static void explain(ForeignScanState *node, ExplainState *es) {
   ForeignScan *p = (ForeignScan *)node->ss.ps.plan;
+  if (p->scan.scanrelid == 0) {
+    t_agg_explain(node, es);
+    return;
+  }
   int a = intVal(linitial(p->fdw_private));
   List *rules = lsecond(p->fdw_private);
   bool reverse = intVal(lthird(p->fdw_private)) != 0;
@@ -636,13 +656,14 @@ static void explain(ForeignScanState *node, ExplainState *es) {
     ExplainPropertyText("TreeDB direction", "reverse", es);
   if (omit_payload)
     ExplainPropertyText("TreeDB projection", "omit_payload", es);
-  if (plan_oneshot_eligible(node->ss.ps.state->es_plannedstmt, p))
+  if (t_plan_oneshot_eligible(node->ss.ps.state->es_plannedstmt, p))
     ExplainPropertyText("TreeDB execution", "one-shot", es);
 }
 
 void t_register_scans(FdwRoutine *r) {
   r->GetForeignRelSize = size_rel;
   r->GetForeignPaths = paths;
+  r->GetForeignUpperPaths = t_add_foreign_upper_paths;
   r->GetForeignPlan = plan;
   r->BeginForeignScan = begin;
   r->IterateForeignScan = next;
