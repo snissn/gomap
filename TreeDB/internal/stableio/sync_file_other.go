@@ -1,4 +1,4 @@
-//go:build !darwin && !linux && !freebsd && !netbsd && !openbsd && !windows && !js
+//go:build !darwin && !linux && !freebsd && !netbsd && !openbsd && !windows && !js && !wasip1
 
 package stableio
 

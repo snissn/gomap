@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/snissn/gomap/TreeDB/internal/iterator"
+	"github.com/snissn/gomap/TreeDB/internal/stableio"
 	"os"
 	"path/filepath"
 	"unsafe"
@@ -155,7 +156,7 @@ func (db *DB) syncOwnedDeletionParentV6(parent *os.File, path string, resource d
 	dir := filepath.Dir(path)
 	e := durabilitycut.EmitPath(durabilitycut.BeforeDeletionDirectorySync, resource, dir, dir)
 	if e == nil {
-		e = parent.Sync()
+		e = stableio.SyncDirectory(parent)
 	}
 	if e == nil {
 		e = durabilitycut.EmitPath(durabilitycut.AfterDeletionDirectorySync, resource, dir, dir)
