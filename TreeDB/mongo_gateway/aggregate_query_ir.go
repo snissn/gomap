@@ -1882,7 +1882,9 @@ func compileMongoFieldPredicateForExpr(field string, fieldExpr *query.Expr, val 
 										return nil, fmt.Errorf("Mongo gateway $all regex on %q does not support option %q", field, string(ch))
 									}
 								}
-								pred = combineAndExpr(pred, query.Regex(fieldExpr, p, strings.Contains(opts, "i")))
+								rxExpr := query.Regex(fieldExpr, p, strings.Contains(opts, "i"))
+								rxExpr.MatchArrayElem = true
+								pred = combineAndExpr(pred, rxExpr)
 								continue
 							}
 							qv, qerr := bsonPredicateValueToQueryValue(field, item, postGroup)
