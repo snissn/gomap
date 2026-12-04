@@ -1,35 +1,24 @@
 name: "TreeDB: opt-in Rust engine benchmark"
 
 on:
-  pull_request:
-    types: [opened, synchronize, reopened]
-    paths:
-      - "examples/treedb_rust_engines/Cargo.toml"
-      - "examples/treedb_rust_engines/build.rs"
-      - "examples/treedb_rust_engines/compare.py"
-      - "examples/treedb_rust_engines/src/**"
-      - "examples/treedb_rust_engines/ffi/**"
-      - ".github/workflows/treedb-rust-engines-benchmark.yml"
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: rust-engine-benchmark-${{ github.event.pull_request.number }}
+  group: rust-engine-benchmark-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   comparison:
-    if: >-
-      github.event.pull_request.head.repo.full_name == github.repository &&
-      github.head_ref == 'codex/6154-rust-engine-bench'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
-      - name: Checkout exact pilot head
+      - name: Checkout exact dispatch revision
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ github.sha }}
           persist-credentials: false
 
       - name: Go SDK
