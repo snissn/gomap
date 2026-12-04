@@ -408,11 +408,8 @@ func (t *arenaGroupTable) UpdateRow(
 				if v.Kind == KindInt64 {
 					switch spec.op {
 					case AggSum:
-						st.count++
-						if st.hasFloat() {
-							st.setSumFloat(st.sumFloat() + float64(v.I64))
-						} else {
-							st.addSumInt(v.I64)
+						if err := t.addAggSumInt(st, v.I64); err != nil {
+							return err
 						}
 						continue
 					case AggAvg:
@@ -444,11 +441,8 @@ func (t *arenaGroupTable) UpdateRow(
 					}
 					switch spec.op {
 					case AggSum:
-						st.count++
-						if st.hasFloat() {
-							st.setSumFloat(st.sumFloat() + float64(val))
-						} else {
-							st.addSumInt(val)
+						if err := t.addAggSumInt(st, val); err != nil {
+							return err
 						}
 						continue
 					case AggAvg:
@@ -501,20 +495,8 @@ func (t *arenaGroupTable) updateAggState(st *aggState, v Value) error {
 		}
 		switch v.Kind {
 		case KindInt64:
-			st.count++
-			if st.hasFloat() {
-				st.setSumFloat(st.sumFloat() + float64(v.I64))
-			} else if st.extraIdx >= 0 && t.aggExtras[st.extraIdx].sumBig != nil {
-				t.aggExtras[st.extraIdx].sumBig.Add(t.aggExtras[st.extraIdx].sumBig, big.NewInt(v.I64))
-			} else if cur := st.sumInt(); (v.I64 > 0 && cur > math.MaxInt64-v.I64) || (v.I64 < 0 && cur < math.MinInt64-v.I64) {
-				ex, err := t.ensureAggExtra(st)
-				if err != nil {
-					return err
-				}
-				ex.sumBig = big.NewInt(cur)
-				ex.sumBig.Add(ex.sumBig, big.NewInt(v.I64))
-			} else {
-				st.addSumInt(v.I64)
+			if err := t.addAggSumInt(st, v.I64); err != nil {
+				return err
 			}
 		case KindFloat64:
 			if t.semantics == NullSemanticsMongo || !math.IsNaN(v.F64) {
@@ -995,4 +977,28 @@ func (t *arenaGroupTable) Finalize() [][]Value {
 		out[i] = row
 	}
 	return out
+}
+
+func (t *arenaGroupTable) addAggSumInt(st *aggState, v int64) error {
+	st.count++
+	if st.hasFloat() {
+		st.setSumFloat(st.sumFloat() + float64(v))
+		return nil
+	}
+	if st.extraIdx >= 0 && t.aggExtras[st.extraIdx].sumBig != nil {
+		t.aggExtras[st.extraIdx].sumBig.Add(t.aggExtras[st.extraIdx].sumBig, big.NewInt(v))
+		return nil
+	}
+	cur := st.sumInt()
+	if (v > 0 && cur > math.MaxInt64-v) || (v < 0 && cur < math.MinInt64-v) {
+		ex, err := t.ensureAggExtra(st)
+		if err != nil {
+			return err
+		}
+		ex.sumBig = big.NewInt(cur)
+		ex.sumBig.Add(ex.sumBig, big.NewInt(v))
+		return nil
+	}
+	st.addSumInt(v)
+	return nil
 }
