@@ -1624,16 +1624,10 @@ func evalScalarElemPredOnUnsupportedBSON(ce *CompiledExpr, elem bsoncore.Value, 
 				lit = ce.right.lit
 			} else if ce.right != nil && ce.right.kind == ExprFieldRef && ce.right.slotIdx == 0 && ce.left != nil && ce.left.kind == ExprLiteral {
 				lit = ce.left.lit
-				switch op {
-				case OpLt:
-					op = OpGt
-				case OpLte:
-					op = OpGte
-				case OpGt:
-					op = OpLt
-				case OpGte:
-					op = OpLte
-				}
+				op = flipComparisonOp(op)
+			} else if arg, litVal, cmpOp, ok := extractArrayLengthCompareLit(ce); ok && arg.kind == ExprFieldRef && arg.slotIdx == 0 && len(arg.subPath) == 0 {
+				m, handled := evalRawBSONArrayLengthCompareLit(elem, true, cmpOp, litVal)
+				return m, handled, nil
 			} else {
 				return false, false, nil
 			}
@@ -1786,18 +1780,73 @@ func extractDocElemFieldSegs(ce *CompiledExpr) ([]string, bool) {
 	return nil, false
 }
 
+func extractArrayLengthCompareLit(ce *CompiledExpr) (arg *CompiledExpr, lit Value, op BinaryOp, ok bool) {
+	if ce == nil || ce.kind != ExprBinary {
+		return nil, Value{}, 0, false
+	}
+	if ce.left != nil && ce.left.kind == ExprFunc && ce.left.fn == fnArrayLength && len(ce.left.args) == 1 && ce.left.args[0] != nil &&
+		ce.right != nil && ce.right.kind == ExprLiteral {
+		return ce.left.args[0], ce.right.lit, ce.binOp, true
+	}
+	if ce.right != nil && ce.right.kind == ExprFunc && ce.right.fn == fnArrayLength && len(ce.right.args) == 1 && ce.right.args[0] != nil &&
+		ce.left != nil && ce.left.kind == ExprLiteral {
+		return ce.right.args[0], ce.left.lit, flipComparisonOp(ce.binOp), true
+	}
+	return nil, Value{}, 0, false
+}
+
+func evalRawBSONArrayLengthCompareLit(rv bsoncore.Value, exists bool, op BinaryOp, lit Value) (bool, bool) {
+	lhs := NullValue()
+	if exists && rv.Type == bsoncore.TypeArray {
+		arr, ok := rv.ArrayOK()
+		if !ok {
+			return false, false
+		}
+		vals, err := arr.Values()
+		if err != nil {
+			return false, false
+		}
+		lhs = Int64Value(int64(len(vals)))
+	}
+	cmp, ok := CompareValues(lhs, lit, NullSemanticsMongo)
+	if !ok {
+		return false, true
+	}
+	switch op {
+	case OpEq:
+		return cmp == 0, true
+	case OpNeq:
+		return cmp != 0, true
+	case OpLt:
+		return cmp < 0, true
+	case OpLte:
+		return cmp <= 0, true
+	case OpGt:
+		return cmp > 0, true
+	case OpGte:
+		return cmp >= 0, true
+	default:
+		return false, false
+	}
+}
+
 func resolveRawBSONBySegs(doc bsoncore.Document, segs []string) []bsoncore.Value {
+	vals, _ := resolveRawBSONBySegsWithMissing(doc, segs)
+	return vals
+}
+
+func resolveRawBSONBySegsWithMissing(doc bsoncore.Document, segs []string) ([]bsoncore.Value, bool) {
 	if len(segs) == 0 {
-		return nil
+		return nil, false
 	}
 	if len(segs) == 1 {
 		rv, err := doc.LookupErr(segs[0])
 		if err != nil {
-			return nil
+			return nil, true
 		}
-		return []bsoncore.Value{rv}
+		return []bsoncore.Value{rv}, false
 	}
-	return collectRawBSONValuesBySegs(doc, segs, nil)
+	return collectRawBSONValuesBySegsWithMissing(doc, segs, nil)
 }
 
 func evalRawBSONValueCompareLit(rv bsoncore.Value, op BinaryOp, lit Value, typeBracket bool) (bool, bool) {
@@ -1944,21 +1993,30 @@ func evalDocElemPredOnRawBSON(ce *CompiledExpr, doc bsoncore.Document, elemMeta 
 			} else if s, ok := extractDocElemFieldSegs(ce.right); ok && ce.left != nil && ce.left.kind == ExprLiteral {
 				segs = s
 				lit = ce.left.lit
-				switch op {
-				case OpLt:
-					op = OpGt
-				case OpLte:
-					op = OpGte
-				case OpGt:
-					op = OpLt
-				case OpGte:
-					op = OpLte
+				op = flipComparisonOp(op)
+			} else if arg, litVal, cmpOp, ok := extractArrayLengthCompareLit(ce); ok {
+				fieldSegs, ok := extractDocElemFieldSegs(arg)
+				if !ok || len(fieldSegs) != 1 {
+					return false, false, nil
 				}
+				rv, err := doc.LookupErr(fieldSegs[0])
+				m, handled := evalRawBSONArrayLengthCompareLit(rv, err == nil, cmpOp, litVal)
+				return m, handled, nil
 			} else {
 				return false, false, nil
 			}
-			resolved := resolveRawBSONBySegs(doc, segs)
+			resolved, hasMissing := resolveRawBSONBySegsWithMissing(doc, segs)
 			if len(resolved) == 0 {
+				if !hasMissing {
+					switch op {
+					case OpEq:
+						return false, true, nil
+					case OpNeq:
+						return true, true, nil
+					default:
+						return false, true, nil
+					}
+				}
 				switch op {
 				case OpEq:
 					return lit.Kind == KindNull, true, nil
@@ -2037,6 +2095,9 @@ func evalDocElemPredOnRawBSON(ce *CompiledExpr, doc bsoncore.Document, elemMeta 
 					break
 				}
 			}
+			if !matched && hasMissing && (op == OpEq || op == OpNeq) && lit.Kind == KindNull {
+				matched = true
+			}
 			if op == OpNeq {
 				return !matched, true, nil
 			}
@@ -2047,9 +2108,9 @@ func evalDocElemPredOnRawBSON(ce *CompiledExpr, doc bsoncore.Document, elemMeta 
 		if !ok {
 			return false, false, nil
 		}
-		resolved := resolveRawBSONBySegs(doc, segs)
+		resolved, hasMissing := resolveRawBSONBySegsWithMissing(doc, segs)
 		if len(resolved) == 0 {
-			matched := ce.inHasNull
+			matched := hasMissing && ce.inHasNull
 			if ce.negated {
 				matched = !matched
 			}
@@ -2108,6 +2169,9 @@ func evalDocElemPredOnRawBSON(ce *CompiledExpr, doc bsoncore.Document, elemMeta 
 			if matched {
 				break
 			}
+		}
+		if !matched && hasMissing && ce.inHasNull {
+			matched = true
 		}
 		if ce.negated {
 			matched = !matched
@@ -2187,47 +2251,57 @@ func rawBSONSegmentsMatchAll(doc bsoncore.Document, segs []string, reqList []Val
 }
 
 func collectRawBSONValuesBySegs(doc bsoncore.Document, segs []string, out []bsoncore.Value) []bsoncore.Value {
+	vals, _ := collectRawBSONValuesBySegsWithMissing(doc, segs, out)
+	return vals
+}
+
+func collectRawBSONValuesBySegsWithMissing(doc bsoncore.Document, segs []string, out []bsoncore.Value) ([]bsoncore.Value, bool) {
 	if len(segs) == 0 {
-		return out
+		return out, false
 	}
 	rv, err := doc.LookupErr(segs[0])
 	if err != nil {
-		return out
+		return out, true
 	}
 	if len(segs) == 1 {
-		return append(out, rv)
+		return append(out, rv), false
 	}
-	return collectRawBSONValuesDescent(rv, segs[1:], out)
+	return collectRawBSONValuesDescentWithMissing(rv, segs[1:], out)
 }
 
-func collectRawBSONValuesDescent(rv bsoncore.Value, segs []string, out []bsoncore.Value) []bsoncore.Value {
+func collectRawBSONValuesDescentWithMissing(rv bsoncore.Value, segs []string, out []bsoncore.Value) ([]bsoncore.Value, bool) {
 	switch rv.Type {
 	case bsoncore.TypeEmbeddedDocument:
-		return collectRawBSONValuesBySegs(bsoncore.Document(rv.Data), segs, out)
+		return collectRawBSONValuesBySegsWithMissing(bsoncore.Document(rv.Data), segs, out)
 	case bsoncore.TypeArray:
 		arr := bsoncore.Array(rv.Data)
 		if idx, ok := mongoDottedArrayIndex(segs[0]); ok {
 			elem, err := arr.IndexErr(uint(idx))
 			if err != nil {
-				return out
+				return out, true
 			}
 			if len(segs) == 1 {
-				return append(out, elem)
+				return append(out, elem), false
 			}
-			return collectRawBSONValuesDescent(elem, segs[1:], out)
+			return collectRawBSONValuesDescentWithMissing(elem, segs[1:], out)
 		}
 		vals, err := arr.Values()
 		if err != nil {
-			return out
+			return out, false
 		}
+		hasMissing := false
 		for _, elem := range vals {
 			if elem.Type == bsoncore.TypeEmbeddedDocument {
-				out = collectRawBSONValuesBySegs(bsoncore.Document(elem.Data), segs, out)
+				var itemMissing bool
+				out, itemMissing = collectRawBSONValuesBySegsWithMissing(bsoncore.Document(elem.Data), segs, out)
+				if itemMissing {
+					hasMissing = true
+				}
 			}
 		}
-		return out
+		return out, hasMissing
 	default:
-		return out
+		return out, true
 	}
 }
 

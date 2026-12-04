@@ -941,6 +941,13 @@ func valueTriBoolWith(v Value, semantics NullSemantics) int8 {
 }
 
 func (ce *CompiledExpr) evalUnary(tuple []Value, meta RowMeta, arena *ByteArena, semantics NullSemantics) (Value, error) {
+	if ce.unOp == OpExists && ce.child != nil && ce.child.kind == ExprFunc && ce.child.fn == fnMongoPath {
+		_, found, err := ce.child.evalMongoPathWithFound(tuple, meta, arena, semantics)
+		if err != nil {
+			return Value{}, err
+		}
+		return BoolValue(found), nil
+	}
 	v, err := ce.child.Eval(tuple, meta, arena, semantics)
 	if err != nil {
 		return Value{}, err
@@ -2010,39 +2017,8 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 		return Int64Value(int64(compareMongoAggValues(lv, rv))), nil
 
 	case fnMongoPath, fnMongoAggPath:
-		if len(ce.args) != 2 {
-			return MissingValue(), nil
-		}
-		var docVal Value
-		var err error
-		isRawDoc := ce.args[0].kind == ExprFieldRef && ce.args[0].slotIdx == specialSlotDoc
-		isRawBSON := false
-		if isRawDoc && meta.DocFormat == collections.DocumentFormatBSON && len(meta.Document) > 0 {
-			docVal = BytesValue(meta.Document)
-			isRawBSON = true
-		} else {
-			docVal, err = ce.args[0].Eval(tuple, meta, arena, semantics)
-			if err != nil {
-				return Value{}, err
-			}
-		}
-		if docVal.IsNullOrMissing() {
-			return MissingValue(), nil
-		}
-		pathParts := ce.jsonPath
-		if len(pathParts) == 0 {
-			pv, err := ce.args[1].Eval(tuple, meta, arena, semantics)
-			if err != nil {
-				return Value{}, err
-			}
-			p := strings.TrimPrefix(pv.AsString(), "$.")
-			p = strings.TrimPrefix(p, "$")
-			if p == "" {
-				return docVal, nil
-			}
-			pathParts = strings.Split(p, ".")
-		}
-		return evalMongoPathValue(docVal, pathParts, arena, ce.fn == fnMongoPath, isRawDoc, isRawBSON)
+		v, _, err := ce.evalMongoPathWithFound(tuple, meta, arena, semantics)
+		return v, err
 
 	case fnMeta:
 		if len(ce.args) != 1 {
@@ -2273,18 +2249,59 @@ func parseJSONParserValueOpts(raw []byte, dt jsonparser.ValueType, arena *ByteAr
 	}
 }
 
+func (ce *CompiledExpr) evalMongoPathWithFound(tuple []Value, meta RowMeta, arena *ByteArena, semantics NullSemantics) (Value, bool, error) {
+	if len(ce.args) != 2 {
+		return MissingValue(), false, nil
+	}
+	var docVal Value
+	var err error
+	isRawDoc := ce.args[0].kind == ExprFieldRef && ce.args[0].slotIdx == specialSlotDoc
+	isRawBSON := false
+	if isRawDoc && meta.DocFormat == collections.DocumentFormatBSON && len(meta.Document) > 0 {
+		docVal = BytesValue(meta.Document)
+		isRawBSON = true
+	} else {
+		docVal, err = ce.args[0].Eval(tuple, meta, arena, semantics)
+		if err != nil {
+			return Value{}, false, err
+		}
+	}
+	if docVal.IsNullOrMissing() {
+		return MissingValue(), false, nil
+	}
+	pathParts := ce.jsonPath
+	if len(pathParts) == 0 {
+		pv, err := ce.args[1].Eval(tuple, meta, arena, semantics)
+		if err != nil {
+			return Value{}, false, err
+		}
+		p := strings.TrimPrefix(pv.AsString(), "$.")
+		p = strings.TrimPrefix(p, "$")
+		if p == "" {
+			return docVal, true, nil
+		}
+		pathParts = strings.Split(p, ".")
+	}
+	return evalMongoPathValueWithFound(docVal, pathParts, arena, ce.fn == fnMongoPath, isRawDoc, isRawBSON)
+}
+
 func evalMongoPathValue(docVal Value, parts []string, arena *ByteArena, flattenLeafArrays, isRawDoc, isRawBSON bool) (Value, error) {
+	v, _, err := evalMongoPathValueWithFound(docVal, parts, arena, flattenLeafArrays, isRawDoc, isRawBSON)
+	return v, err
+}
+
+func evalMongoPathValueWithFound(docVal Value, parts []string, arena *ByteArena, flattenLeafArrays, isRawDoc, isRawBSON bool) (Value, bool, error) {
 	if len(parts) == 0 {
-		return docVal, nil
+		return docVal, !docVal.IsNullOrMissing(), nil
 	}
 	switch docVal.Kind {
 	case KindBytes:
 		if !isRawDoc {
-			return MissingValue(), nil
+			return MissingValue(), false, nil
 		}
 		raw := docVal.Bytes
 		if len(raw) == 0 {
-			return MissingValue(), nil
+			return MissingValue(), false, nil
 		}
 		if !isRawBSON {
 			isBSONFramed := len(raw) >= 5 && raw[len(raw)-1] == 0 && int(binary.LittleEndian.Uint32(raw[:4])) == len(raw) && bson.Raw(raw).Validate() == nil
@@ -2295,50 +2312,56 @@ func evalMongoPathValue(docVal Value, parts []string, arena *ByteArena, flattenL
 				}
 				parsed, err := parseExtJSONParserValue(raw, dt, arena)
 				if err != nil {
-					return MissingValue(), nil
+					return MissingValue(), false, nil
 				}
-				return evalMongoPathValue(parsed, parts, arena, flattenLeafArrays, false, false)
+				return evalMongoPathValueWithFound(parsed, parts, arena, flattenLeafArrays, false, false)
 			}
 		}
 		var out []Value
 		traversedArray := false
 		foundLeaf := false
 		if err := traverseBSONDocMongoPath(bsoncore.Document(raw), parts, arena, flattenLeafArrays, &out, &traversedArray, &foundLeaf); err != nil {
-			return Value{}, err
+			return Value{}, false, err
 		}
 		if flattenLeafArrays && !foundLeaf {
-			return MissingValue(), nil
+			if traversedArray && len(out) == 0 {
+				return ArrayValue(nil), false, nil
+			}
+			return MissingValue(), false, nil
 		}
 		if len(out) == 0 {
 			if (!flattenLeafArrays && traversedArray) || (flattenLeafArrays && foundLeaf) {
-				return ArrayValue(nil), nil
+				return ArrayValue(nil), foundLeaf, nil
 			}
-			return MissingValue(), nil
+			return MissingValue(), false, nil
 		}
 		if !traversedArray && len(out) == 1 {
-			return out[0], nil
+			return out[0], foundLeaf, nil
 		}
-		return ArrayValue(out), nil
+		return ArrayValue(out), foundLeaf, nil
 	case KindObject, KindArray:
 		var out []Value
 		traversedArray := false
 		foundLeaf := false
 		traverseValueMongoPath(docVal, parts, flattenLeafArrays, &out, &traversedArray, &foundLeaf)
 		if flattenLeafArrays && !foundLeaf {
-			return MissingValue(), nil
+			if traversedArray && len(out) == 0 {
+				return ArrayValue(nil), false, nil
+			}
+			return MissingValue(), false, nil
 		}
 		if len(out) == 0 {
 			if (!flattenLeafArrays && traversedArray) || (flattenLeafArrays && foundLeaf) {
-				return ArrayValue(nil), nil
+				return ArrayValue(nil), foundLeaf, nil
 			}
-			return MissingValue(), nil
+			return MissingValue(), false, nil
 		}
 		if !traversedArray && len(out) == 1 {
-			return out[0], nil
+			return out[0], foundLeaf, nil
 		}
-		return ArrayValue(out), nil
+		return ArrayValue(out), foundLeaf, nil
 	default:
-		return MissingValue(), nil
+		return MissingValue(), false, nil
 	}
 }
 
@@ -2458,8 +2481,12 @@ func traverseBSONArrayMongoPath(arr bsoncore.Array, parts []string, arena *ByteA
 					if err := traverseBSONArrayMongoPath(ev.Array(), rest, arena, flattenLeafArrays, out, traversedArray, foundLeaf); err != nil {
 						return err
 					}
+				default:
+					*out = append(*out, MissingValue())
 				}
 			}
+		} else {
+			*out = append(*out, MissingValue())
 		}
 		return nil
 	}
@@ -2514,6 +2541,8 @@ func traverseValueMongoPath(v Value, parts []string, flattenLeafArrays bool, out
 		if idx, ok := parseNonNegArrayIndex(parts[0]); ok {
 			if idx < len(v.Elems) {
 				traverseValueMongoPath(v.Elems[idx], parts[1:], flattenLeafArrays, out, traversedArray, foundLeaf)
+			} else {
+				*out = append(*out, MissingValue())
 			}
 			return
 		}
