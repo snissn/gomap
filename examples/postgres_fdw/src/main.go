@@ -216,9 +216,6 @@ func (s *conn) beginBenchTxn() error {
 }
 
 func (s *conn) finish(commit bool) error {
-	if !commit && s.coll != nil {
-		s.coll.abort()
-	}
 	for i := range s.cursors {
 		if s.cursors[i].active {
 			s.closeSlot(i)
@@ -948,7 +945,12 @@ func sessionWithOwner(c net.Conn, owner *fdwOwner, secret string) {
 		out:   make([]byte, frameHeaderLen, 4096),
 		tmp:   make([]byte, 0, 512),
 	}
-	defer s.finish(false)
+	defer func() {
+		_ = s.finish(false)
+		if s.coll != nil {
+			s.coll.abort()
+		}
+	}()
 
 	br := bufio.NewReaderSize(c, 64<<10)
 	var hdr [frameHeaderLen]byte
@@ -1022,6 +1024,9 @@ func sessionWithOwner(c net.Conn, owner *fdwOwner, secret string) {
 		resp, derr := s.dispatch(buf, s.out[:frameHeaderLen])
 		if derr != nil {
 			_ = s.finish(false)
+			if s.coll != nil {
+				s.coll.abort()
+			}
 			msg := derr.Error()
 			errPkt, err = nw.AppendHeader(errPkt[:0], nw.Header{Type: nw.FrameError, StreamID: 1, RequestID: seq, BodyLen: uint64(len(msg))})
 			if err != nil {

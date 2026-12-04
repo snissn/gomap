@@ -502,13 +502,116 @@ def run_suite(args):
                       (3, '{"region":"us","amount":42}'::jsonb)
                 """)
                 assert c.scalar("SELECT count(*) FROM hyb_nullable") == b"3"
-                print("  PASS: all review-fix regressions (B1-B10 + Codex P1s + hardening)")
+
+                # PR #6204 follow-up regressions:
+                # 1. Autocommit COPY > 4096 rows failing on late duplicate key -> ZERO rows persisted!
+                c.query("""
+                    CREATE FOREIGN TABLE copy_atomic_t (
+                        id bigint NOT NULL,
+                        val bigint NOT NULL
+                    ) SERVER tdb OPTIONS (store 'e4_copy_atomic', engine 'row', pk 'id')
+                """)
+                dup_copy_rows = "".join(
+                    f"{1 if i == 4500 else i}\t{i * 10}\n" for i in range(1, 4501)
+                ).encode()
+                copy_err = expecterr(lambda: copy_text(c, "COPY copy_atomic_t FROM STDIN", dup_copy_rows))
+                assert "ERR_DUP" in copy_err or "duplicate" in copy_err.lower(), copy_err
+                assert c.scalar("SELECT count(*) FROM copy_atomic_t") == b"0"
+
+                # 2. Autocommit UPDATE > 256 rows failing on row 257 (division by zero AND PK change) -> ZERO rows modified!
+                seed_300 = "".join(f"{i}\t{i}\n" for i in range(1, 301)).encode()
+                copy_text(c, "COPY copy_atomic_t FROM STDIN", seed_300)
+                assert c.scalar("SELECT count(*) FROM copy_atomic_t") == b"300"
+                upd_div0 = expecterr(lambda: c.query(
+                    "UPDATE copy_atomic_t SET val = CASE WHEN id = 257 THEN 1 / 0 ELSE val + 10000 END"
+                ))
+                assert "division by zero" in upd_div0.lower(), upd_div0
+                assert c.scalar("SELECT count(*) FROM copy_atomic_t WHERE val > 1000") == b"0"
+                assert c.scalar("SELECT val FROM copy_atomic_t WHERE id = 1") == b"1"
+                assert c.scalar("SELECT val FROM copy_atomic_t WHERE id = 256") == b"256"
+
+                upd_pk257 = expecterr(lambda: c.query(
+                    "UPDATE copy_atomic_t SET id = CASE WHEN id = 257 THEN 999999 ELSE id END, val = val + 5000"
+                ))
+                assert "primary key updates are unsupported" in upd_pk257.lower(), upd_pk257
+                assert c.scalar("SELECT count(*) FROM copy_atomic_t WHERE val > 1000") == b"0"
+
+                # Autocommit multi-row DELETE ... RETURNING must still work cleanly!
+                del_ret = c.query("DELETE FROM copy_atomic_t WHERE id <= 5 RETURNING id, val")[2]
+                assert sorted(del_ret) == [(str(i).encode(), str(i).encode()) for i in range(1, 6)], del_ret
+                assert c.scalar("SELECT count(*) FROM copy_atomic_t") == b"295"
+
+                # 3. Document & Row engines: jsonb NOT NULL storing 'null'::jsonb AND nullable jsonb
+                #    distinguishing SQL NULL vs 'null'::jsonb across point read, scan, IS NULL, IS NOT NULL, COUNT(col), UPDATE!
+                for tbl, eng in [("jnull_doc", "document"), ("jnull_row", "row")]:
+                    c.query(f"""
+                        CREATE FOREIGN TABLE {tbl} (
+                            id bigint NOT NULL,
+                            req_doc jsonb NOT NULL,
+                            opt_doc jsonb
+                        ) SERVER tdb OPTIONS (store 'e4_{tbl}', engine '{eng}', pk 'id')
+                    """)
+                    c.query(f"""
+                        INSERT INTO {tbl} VALUES
+                          (1, 'null'::jsonb, NULL),
+                          (2, 'null'::jsonb, 'null'::jsonb),
+                          (3, '{{"k":1}}'::jsonb, '{{"k":null}}'::jsonb)
+                    """)
+                    r1 = c.query(f"SELECT req_doc, opt_doc, req_doc IS NULL, opt_doc IS NULL FROM {tbl} WHERE id = 1")[2]
+                    assert r1 == [(b"null", None, b"f", b"t")], (tbl, r1)
+                    r2 = c.query(f"SELECT req_doc, opt_doc, req_doc IS NULL, opt_doc IS NULL FROM {tbl} WHERE id = 2")[2]
+                    assert r2 == [(b"null", b"null", b"f", b"f")], (tbl, r2)
+                    is_null_ids = c.query(f"SELECT id FROM {tbl} WHERE opt_doc IS NULL ORDER BY id")[2]
+                    assert is_null_ids == [(b"1",)], (tbl, is_null_ids)
+                    not_null_ids = c.query(f"SELECT id FROM {tbl} WHERE opt_doc IS NOT NULL ORDER BY id")[2]
+                    assert not_null_ids == [(b"2",), (b"3",)], (tbl, not_null_ids)
+                    req_null_ids = c.query(f"SELECT id FROM {tbl} WHERE req_doc IS NULL")[2]
+                    assert req_null_ids == [], (tbl, req_null_ids)
+                    assert c.scalar(f"SELECT count(opt_doc) FROM {tbl}") == b"2", tbl
+                    assert c.scalar(f"SELECT count(req_doc) FROM {tbl}") == b"3", tbl
+                    c.query(f"UPDATE {tbl} SET opt_doc = 'null'::jsonb WHERE id = 1")
+                    c.query(f"UPDATE {tbl} SET opt_doc = NULL WHERE id = 2")
+                    assert c.query(f"SELECT id FROM {tbl} WHERE opt_doc IS NULL ORDER BY id")[2] == [(b"2",)], tbl
+                    assert c.query(f"SELECT opt_doc FROM {tbl} WHERE id = 1")[2] == [(b"null",)], tbl
+
+                # 4. DO $$ block attempting multi-store write (2 collections OR collection + KV) rejected fail-closed!
+                do_err1 = expecterr(lambda: c.query("""
+                    DO $$
+                    BEGIN
+                        INSERT INTO copy_atomic_t VALUES (9001, 1);
+                        INSERT INTO row_t (id, i4, name) VALUES (90001, 1, 'do_mix');
+                    END $$;
+                """))
+                assert "cannot modify multiple TreeDB stores" in do_err1, do_err1
+                assert c.query("SELECT * FROM copy_atomic_t WHERE id = 9001")[2] == []
+                assert c.query("SELECT * FROM row_t WHERE id = 90001")[2] == []
+
+                do_err2 = expecterr(lambda: c.query("""
+                    DO $$
+                    BEGIN
+                        INSERT INTO copy_atomic_t VALUES (9002, 2);
+                        INSERT INTO kv_explicit VALUES (90002, 1, E'\\x01');
+                    END $$;
+                """))
+                assert "cannot modify multiple TreeDB stores" in do_err2, do_err2
+                assert c.query("SELECT * FROM copy_atomic_t WHERE id = 9002")[2] == []
+
+                print("  PASS: all review-fix regressions (B1-B10 + Codex P1/P2 + PR #6204 follow-ups + hardening)")
 
                 # --- 8. Owner restart durability + schema drift + sanity timing ---
                 print("[8/8] Checking restart durability, schema drift fail-closed, and EngineRow vs KV timing...")
 
-            owner.stop(kill=False)
-            owner.start()
+            # 5. XACT_EVENT_PRE_COMMIT disconnect detection: if owner restarts mid-txn after staging writes,
+            #    COMMIT MUST fail closed, NEVER silently redial an empty session and lose writes!
+            with cluster.connection() as c_disc:
+                c_disc.query("BEGIN")
+                c_disc.query("INSERT INTO copy_atomic_t VALUES (88888, 888)")
+                owner.stop(kill=False)
+                owner.start()
+                disc_err = expecterr(lambda: c_disc.query("COMMIT"))
+                assert disc_err != "", "expected COMMIT to fail after owner restart"
+                assert c_disc.query("SELECT * FROM copy_atomic_t WHERE id = 88888")[2] == []
+                print("  PASS: XACT_EVENT_PRE_COMMIT disconnect detection (no silent write loss)")
 
             with cluster.connection() as c:
                 assert c.scalar("SELECT count(*) FROM kv_explicit") == b"2"

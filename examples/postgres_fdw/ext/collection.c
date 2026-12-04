@@ -486,6 +486,7 @@ static CollHandleCache coll_cache[COLL_MAX_HANDLES];
 static int coll_cache_len = 0;
 static bool coll_xact_active = false;
 static bool coll_xact_writes = false;
+static uint64_t coll_write_conn_gen = 0;
 static char coll_write_store[49];
 static uint64_t coll_xact_seq = 1;
 
@@ -507,12 +508,18 @@ static uint32_t col_ensure_open(const ColTableMeta *m, bool write,
       ereport(ERROR, (errcode(ERRCODE_READ_ONLY_SQL_TRANSACTION),
                       errmsg("read-only transaction")));
     if (write) {
+      if (coll_xact_writes &&
+          (!ipc_is_connected() ||
+           ipc_conn_generation() != coll_write_conn_gen))
+        ereport(ERROR,
+                (errcode(ERRCODE_FDW_ERROR),
+                 errmsg("TreeDB IPC connection lost before commit")));
       if (t_has_writer())
         ereport(ERROR,
                 (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
                  errmsg("cannot modify multiple TreeDB stores in one "
                         "transaction")));
-      if (IsTransactionBlock() && coll_write_store[0] != '\0' &&
+      if (coll_write_store[0] != '\0' &&
           strcmp(coll_write_store, m->store) != 0)
         ereport(ERROR,
                 (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
@@ -525,15 +532,18 @@ static uint32_t col_ensure_open(const ColTableMeta *m, bool write,
   uint64_t gen = ipc_conn_generation();
 
   for (int i = 0; i < coll_cache_len; i++) {
-    if (coll_cache[i].relid == m->relid && coll_cache[i].conn_gen == gen &&
+    if (ipc_is_connected() && coll_cache[i].relid == m->relid &&
+        coll_cache[i].conn_gen == gen &&
         coll_cache[i].opened_xact_seq == coll_xact_seq &&
         (!write || coll_cache[i].opened_write)) {
       if (!explain_only) {
         coll_xact_active = true;
         if (write) {
-          coll_xact_writes = true;
-          if (explicit_txn)
-            strlcpy(coll_write_store, m->store, sizeof(coll_write_store));
+          if (!coll_xact_writes) {
+            coll_xact_writes = true;
+            coll_write_conn_gen = gen;
+          }
+          strlcpy(coll_write_store, m->store, sizeof(coll_write_store));
         }
       }
       return coll_cache[i].handle;
@@ -600,9 +610,11 @@ static uint32_t col_ensure_open(const ColTableMeta *m, bool write,
 
     coll_xact_active = true;
     if (write) {
-      coll_xact_writes = true;
-      if (explicit_txn)
-        strlcpy(coll_write_store, m->store, sizeof(coll_write_store));
+      if (!coll_xact_writes) {
+        coll_xact_writes = true;
+        coll_write_conn_gen = gen;
+      }
+      strlcpy(coll_write_store, m->store, sizeof(coll_write_store));
     }
   }
   return handle;
@@ -613,6 +625,23 @@ void col_xact_callback(XactEvent event) {
     return;
 
   if (event == XACT_EVENT_PRE_COMMIT) {
+    if (coll_xact_writes &&
+        (!ipc_is_connected() || ipc_conn_generation() != coll_write_conn_gen)) {
+      coll_xact_active = false;
+      coll_xact_writes = false;
+      coll_write_conn_gen = 0;
+      coll_write_store[0] = '\0';
+      coll_xact_seq++;
+      ereport(ERROR, (errcode(ERRCODE_FDW_ERROR),
+                      errmsg("TreeDB IPC connection lost before commit")));
+    }
+    if (!coll_xact_writes && !ipc_is_connected()) {
+      coll_xact_active = false;
+      coll_write_conn_gen = 0;
+      coll_write_store[0] = '\0';
+      coll_xact_seq++;
+      return;
+    }
     if (coll_xact_writes && TransactionIdIsValid(GetTopTransactionIdIfAny())) {
       if (ipc_is_connected()) {
         unsigned char abort_req[3] = {COLL_OP_PREFIX, COLL_SUB_TXN_END, 0};
@@ -622,6 +651,7 @@ void col_xact_callback(XactEvent event) {
       }
       coll_xact_active = false;
       coll_xact_writes = false;
+      coll_write_conn_gen = 0;
       coll_write_store[0] = '\0';
       coll_xact_seq++;
       ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
@@ -634,6 +664,7 @@ void col_xact_callback(XactEvent event) {
     char *err = ipc_raw_call(req, sizeof(req), NULL, NULL);
     coll_xact_active = false;
     coll_xact_writes = false;
+    coll_write_conn_gen = 0;
     coll_write_store[0] = '\0';
     coll_xact_seq++;
     t_check_coll_err(err);
@@ -645,6 +676,7 @@ void col_xact_callback(XactEvent event) {
     }
     coll_xact_active = false;
     coll_xact_writes = false;
+    coll_write_conn_gen = 0;
     coll_write_store[0] = '\0';
     coll_xact_seq++;
     if (err) {
@@ -1036,7 +1068,7 @@ static bool match_col_or_jsonb_field(const Expr *expr, Index relid,
     char *key = TextDatumGetCString(c->constvalue);
     size_t klen = strlen(key);
     if (klen == 0 || (out_jpath && klen >= jpath_cap) ||
-        strchr(key, '.') != NULL) {
+        strchr(key, '.') != NULL || strchr(key, '\\') != NULL) {
       pfree(key);
       return false;
     }
@@ -1181,6 +1213,7 @@ static bool extract_pushable_preds(List *clauses, Index relid,
                                    List **out_ops, List **out_rhs_types,
                                    List **out_exprs, Expr **out_pk_eq_expr) {
   bool all_pushed = true;
+  int pushed = list_length(*out_cols);
   ListCell *lc;
   if (out_pk_eq_expr)
     *out_pk_eq_expr = NULL;
@@ -1188,6 +1221,10 @@ static bool extract_pushable_preds(List *clauses, Index relid,
   foreach (lc, clauses) {
     RestrictInfo *ri = lfirst_node(RestrictInfo, lc);
     Expr *cl = ri->clause;
+    if (pushed >= 256) {
+      all_pushed = false;
+      continue;
+    }
     if (IsA(cl, NullTest)) {
       NullTest *nt = (NullTest *)cl;
       int ci = -1;
@@ -1195,12 +1232,20 @@ static bool extract_pushable_preds(List *clauses, Index relid,
       if (!nt->argisrow &&
           match_col_or_jsonb_field(nt->arg, relid, m, false, &ci, jpath,
                                    sizeof(jpath), NULL)) {
+        /* Decline IS NULL / IS NOT NULL pushdown on direct jsonb columns:
+         * TreeDB/query treats JSON null (KindNull) as NULL, whereas in PG
+         * 'null'::jsonb IS NULL is FALSE. */
+        if (m->col_types[ci] == COL_TYPE_JSONB && jpath[0] == '\0') {
+          all_pushed = false;
+          continue;
+        }
         *out_cols = lappend_int(*out_cols, ci);
         *out_jpaths = lappend(*out_jpaths, makeString(pstrdup(jpath)));
         *out_ops = lappend_int(*out_ops, nt->nulltesttype == IS_NULL
                                              ? COLL_PRED_IS_NULL
                                              : COLL_PRED_IS_NOT_NULL);
         *out_rhs_types = lappend_int(*out_rhs_types, 0);
+        pushed++;
         continue;
       }
       all_pushed = false;
@@ -1291,6 +1336,7 @@ static bool extract_pushable_preds(List *clauses, Index relid,
             *out_ops = lappend_int(*out_ops, (int)pcode);
             *out_rhs_types = lappend_int(*out_rhs_types, (int)rtype);
             *out_exprs = lappend(*out_exprs, rhs);
+            pushed++;
             continue;
           }
         }
@@ -1499,6 +1545,8 @@ void col_add_upper_paths(PlannerInfo *root, UpperRelationKind stage,
   Query *parse = root->parse;
   ColTableMeta m;
 
+  if (input_rel->reloptkind != RELOPT_BASEREL || input_rel->relid == 0)
+    return;
   if (parse->commandType != CMD_SELECT || parse->hasModifyingCTE ||
       parse->rowMarks != NIL || parse->hasWindowFuncs)
     return;
@@ -1621,6 +1669,9 @@ void col_add_upper_paths(PlannerInfo *root, UpperRelationKind stage,
             return;
           if (!match_col_or_jsonb_field(arg_tle->expr, input_rel->relid, &m,
                                         false, &ci, jpath, sizeof(jpath), NULL))
+            return;
+          if (aop == COLL_AGG_COUNT && m.col_types[ci] == COL_TYPE_JSONB &&
+              jpath[0] == '\0')
             return;
         }
         out_ops = lappend_int(out_ops, (int)aop);
@@ -2709,11 +2760,16 @@ TupleTableSlot *col_exec_update(EState *estate, ResultRelInfo *rinfo,
   else if (pk_t == COL_TYPE_INT4)
     pk_same = (DatumGetInt32(old_pk) == DatumGetInt32(slot->tts_values[pk_attidx]));
   else if (pk_t == COL_TYPE_TEXT) {
+    Datum new_pk = slot->tts_values[pk_attidx];
     text *ot = DatumGetTextPP(old_pk);
-    text *nt = DatumGetTextPP(slot->tts_values[pk_attidx]);
+    text *nt = DatumGetTextPP(new_pk);
     size_t ol = VARSIZE_ANY_EXHDR(ot);
     size_t nl = VARSIZE_ANY_EXHDR(nt);
     pk_same = (ol == nl && memcmp(VARDATA_ANY(ot), VARDATA_ANY(nt), ol) == 0);
+    if ((Pointer)ot != DatumGetPointer(old_pk))
+      pfree(ot);
+    if ((Pointer)nt != DatumGetPointer(new_pk))
+      pfree(nt);
   }
   if (!pk_same)
     ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),

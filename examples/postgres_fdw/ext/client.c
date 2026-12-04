@@ -463,6 +463,7 @@ static char *dial(void) {
   MemoryContextSwitchTo(oldctx);
 
   fd = sock;
+  conn_gen++;
   rd_wes = wes;
   seq = 0;
   rxpos = 0;

@@ -6,6 +6,8 @@ import (
 	"math"
 	"net"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 )
 
@@ -1196,7 +1198,8 @@ func TestCollectionReviewFixes_TemplateV1UpdateVectorAndPinnedRace(t *testing.T)
 	updMiss = le.AppendUint64(updMiss, 999)
 	updMiss = le.AppendUint64(updMiss, 0)
 	updMiss = encodeTestRow(updMiss, docCols, []testCell{{i64: 999}, {str: `{"a":3}`}})
-	_ = mustErrMsg(t, tc, updMiss)
+	tc.mustCall(updMiss)
+	_ = mustErrMsg(t, tc, []byte{collOpPrefix, collSubTxnEnd, 1})
 
 	// 2. Vector zero-norm cosine query fails closed, and wrong dim on insert fails.
 	vecCols := []testColSpec{
@@ -1331,5 +1334,523 @@ func TestCollectionReviewFixes_TemplateV1UpdateVectorAndPinnedRace(t *testing.T)
 	}
 	if _, _, err := cs.encodeCursorPage(nil, oversizeCur); err == nil || !strings.Contains(err.Error(), "ERR_FRAME_LIMIT") {
 		t.Fatalf("expected ERR_FRAME_LIMIT for oversized single row, got: %v", err)
+	}
+}
+
+func TestCollectionPR6204_AutocommitAtomicLargeCopyAndUpdateRollback(t *testing.T) {
+	dir := t.TempDir()
+	owner, cleanup := openTestOwner(t, dir)
+	defer cleanup()
+	tc, closeClient := startOwnerClient(t, owner)
+	defer closeClient()
+
+	cols := []testColSpec{
+		{name: "id", typ: colTypeInt8, notNull: true},
+		{name: "val", typ: colTypeInt8, notNull: true},
+	}
+	h := le.Uint32(tc.mustCall(buildOpenReq(testOpenReq{
+		flags:  collFlagWrite,
+		store:  "pr6204_atomic_auto",
+		engine: wireEngineRow,
+		pkIdx:  0,
+		cols:   cols,
+	}))[:4])
+
+	// 1. Autocommit COPY > 4096 rows (4500 rows) failing on duplicate key on row 4500
+	//    must persist ZERO rows (not flush early at 4096!).
+	const chunk = 500
+	for base := int64(1); base <= 4500; base += chunk {
+		m := []byte{collOpPrefix, collSubMutBatch}
+		m = le.AppendUint32(m, h)
+		m = append(m, 0) // autocommit (flags=0)
+		m = le.AppendUint32(m, chunk)
+		for k := int64(0); k < chunk; k++ {
+			id := base + k
+			if id == 4500 {
+				id = 1 // duplicate of row 1 on the very last row (> 4096)!
+			}
+			m = append(m, collMutInsert)
+			m = encodeTestRow(m, cols, []testCell{{i64: id}, {i64: id * 10}})
+		}
+		tc.mustCall(m)
+	}
+	if msg := mustErrMsg(t, tc, []byte{collOpPrefix, collSubTxnEnd, 1}); !strings.Contains(msg, "ERR_DUP") {
+		t.Fatalf("expected ERR_DUP on >4096-row autocommit COPY commit, got: %s", msg)
+	}
+	// Row 1 MUST NOT exist!
+	getRow := func(id int64) (bool, int64) {
+		g := []byte{collOpPrefix, collSubGet}
+		g = le.AppendUint32(g, h)
+		g = append(g, 0)
+		g = le.AppendUint64(g, uint64(id))
+		g = le.AppendUint64(g, 0)
+		resp := tc.mustCall(g)
+		if resp[0] == 0 {
+			return false, 0
+		}
+		got, _ := decodeTestRow(t, resp[1:], []byte{colTypeInt8, colTypeInt8})
+		return true, got[1].i64
+	}
+	if ok, _ := getRow(1); ok {
+		t.Fatalf("row 1 leaked from failed >4096-row autocommit COPY!")
+	}
+	if ok, _ := getRow(4096); ok {
+		t.Fatalf("row 4096 leaked from failed >4096-row autocommit COPY!")
+	}
+
+	// 2. Seed 300 rows, then run multi-batch autocommit UPDATE (>256 rows) where
+	//    batch 2 fails / statement aborts -> ZERO rows modified!
+	seed := []byte{collOpPrefix, collSubMutBatch}
+	seed = le.AppendUint32(seed, h)
+	seed = append(seed, 0)
+	seed = le.AppendUint32(seed, 300)
+	for id := int64(1); id <= 300; id++ {
+		seed = append(seed, collMutInsert)
+		seed = encodeTestRow(seed, cols, []testCell{{i64: id}, {i64: id}})
+	}
+	tc.mustCall(seed)
+	tc.mustCall([]byte{collOpPrefix, collSubTxnEnd, 1})
+
+	// Batch 1: update rows 1..256 in autocommit (staged, NOT applied live!).
+	u1 := []byte{collOpPrefix, collSubMutBatch}
+	u1 = le.AppendUint32(u1, h)
+	u1 = append(u1, 0)
+	u1 = le.AppendUint32(u1, 256)
+	for id := int64(1); id <= 256; id++ {
+		u1 = append(u1, collMutUpdate)
+		u1 = le.AppendUint64(u1, uint64(id))
+		u1 = le.AppendUint64(u1, 1<<1)
+		u1 = encodeTestRow(u1, cols, []testCell{{i64: id}, {i64: id + 10000}})
+	}
+	tc.mustCall(u1)
+
+	// Simulate statement abort (e.g. row 257 PK update or division by zero in PG -> TXN_END(0)).
+	tc.mustCall([]byte{collOpPrefix, collSubTxnEnd, 0})
+
+	// Rows 1 and 256 MUST still have their original values!
+	for _, id := range []int64{1, 128, 256} {
+		ok, v := getRow(id)
+		if !ok || v != id {
+			t.Fatalf("row %d mutated despite aborted autocommit UPDATE: ok=%v val=%d", id, ok, v)
+		}
+	}
+
+	// 3. Unconditional single-store exclusivity in autocommit (flags=0):
+	//    staging writes to store A then attempting write to store B in same txn must fail!
+	h2 := le.Uint32(tc.mustCall(buildOpenReq(testOpenReq{
+		flags:  collFlagWrite,
+		store:  "pr6204_atomic_auto_2",
+		engine: wireEngineRow,
+		pkIdx:  0,
+		cols:   cols,
+	}))[:4])
+	mA := []byte{collOpPrefix, collSubMutBatch}
+	mA = le.AppendUint32(mA, h)
+	mA = append(mA, 0)
+	mA = le.AppendUint32(mA, 1)
+	mA = append(mA, collMutInsert)
+	mA = encodeTestRow(mA, cols, []testCell{{i64: 500}, {i64: 500}})
+	tc.mustCall(mA)
+
+	mB := []byte{collOpPrefix, collSubMutBatch}
+	mB = le.AppendUint32(mB, h2)
+	mB = append(mB, 0)
+	mB = le.AppendUint32(mB, 1)
+	mB = append(mB, collMutInsert)
+	mB = encodeTestRow(mB, cols, []testCell{{i64: 501}, {i64: 501}})
+	if msg := mustErrMsg(t, tc, mB); !strings.Contains(msg, "ERR_UNSUPPORTED") {
+		t.Fatalf("expected ERR_UNSUPPORTED mixing two collections in autocommit txn, got: %s", msg)
+	}
+	// Verify row 500 was NOT persisted!
+	if ok, _ := getRow(500); ok {
+		t.Fatalf("row 500 leaked after rejected multi-store autocommit write!")
+	}
+}
+
+func TestCollectionPR6204_JSONBNullVsSQLNull(t *testing.T) {
+	dir := t.TempDir()
+	owner, cleanup := openTestOwner(t, dir)
+	defer cleanup()
+
+	for _, eng := range []struct {
+		name   string
+		engine byte
+		docFmt string
+	}{
+		{"document_template_v1", wireEngineDocument, "template_v1"},
+		{"document_json", wireEngineDocument, "json"},
+		{"row", wireEngineRow, ""},
+	} {
+		t.Run(eng.name, func(t *testing.T) {
+			tc, closeClient := startOwnerClient(t, owner)
+			defer closeClient()
+			cols := []testColSpec{
+				{name: "id", typ: colTypeInt8, notNull: true},
+				{name: "req_doc", typ: colTypeJSONB, notNull: true},
+				{name: "opt_doc", typ: colTypeJSONB, notNull: false},
+			}
+			h := le.Uint32(tc.mustCall(buildOpenReq(testOpenReq{
+				flags:     collFlagWrite,
+				store:     "pr6204_jnull_" + eng.name,
+				engine:    eng.engine,
+				docFormat: eng.docFmt,
+				pkIdx:     0,
+				cols:      cols,
+			}))[:4])
+
+			// Insert 3 rows:
+			// id=1: req_doc=null::jsonb, opt_doc=SQL NULL
+			// id=2: req_doc=null::jsonb, opt_doc=null::jsonb
+			// id=3: req_doc={a:1}::jsonb, opt_doc={b:null}::jsonb
+			ins := []byte{collOpPrefix, collSubMutBatch}
+			ins = le.AppendUint32(ins, h)
+			ins = append(ins, 0)
+			ins = le.AppendUint32(ins, 3)
+			ins = append(ins, collMutInsert)
+			ins = encodeTestRow(ins, cols, []testCell{{i64: 1}, {str: "null"}, {isNull: true}})
+			ins = append(ins, collMutInsert)
+			ins = encodeTestRow(ins, cols, []testCell{{i64: 2}, {str: "null"}, {str: "null"}})
+			ins = append(ins, collMutInsert)
+			ins = encodeTestRow(ins, cols, []testCell{{i64: 3}, {str: `{"a":1}`}, {str: `{"b":null}`}})
+			tc.mustCall(ins)
+			tc.mustCall([]byte{collOpPrefix, collSubTxnEnd, 1})
+
+			checkGet := func(explicit bool, id int64, wantReq string, wantOptNull bool, wantOpt string) {
+				t.Helper()
+				g := []byte{collOpPrefix, collSubGet}
+				g = le.AppendUint32(g, h)
+				if explicit {
+					g = append(g, collFlagExplicitTxn)
+				} else {
+					g = append(g, 0)
+				}
+				g = le.AppendUint64(g, uint64(id))
+				g = le.AppendUint64(g, 0)
+				resp := tc.mustCall(g)
+				if resp[0] != 1 {
+					t.Fatalf("get(explicit=%v, id=%d): not found", explicit, id)
+				}
+				got, _ := decodeTestRow(t, resp[1:], []byte{colTypeInt8, colTypeJSONB, colTypeJSONB})
+				if got[1].isNull || strings.TrimSpace(got[1].str) != wantReq {
+					t.Fatalf("get(explicit=%v, id=%d) req_doc: got null=%v %q, want %q", explicit, id, got[1].isNull, got[1].str, wantReq)
+				}
+				if got[2].isNull != wantOptNull || (!wantOptNull && strings.TrimSpace(got[2].str) != wantOpt) {
+					t.Fatalf("get(explicit=%v, id=%d) opt_doc: got null=%v %q, want null=%v %q", explicit, id, got[2].isNull, got[2].str, wantOptNull, wantOpt)
+				}
+			}
+
+			// Point Get (non-explicit)
+			checkGet(false, 1, "null", true, "")
+			checkGet(false, 2, "null", false, "null")
+			checkGet(false, 3, `{"a":1}`, false, `{"b":null}`)
+
+			// Point Get (explicit pinned view)
+			checkGet(true, 1, "null", true, "")
+			checkGet(true, 2, "null", false, "null")
+			tc.mustCall([]byte{collOpPrefix, collSubTxnEnd, 1})
+
+			// Query Scan (handleQueryOpen)
+			q := []byte{collOpPrefix, collSubQueryOpen}
+			q = le.AppendUint32(q, h)
+			q = append(q, 0)
+			q = le.AppendUint16(q, 3)
+			q = le.AppendUint16(q, 0)
+			q = le.AppendUint16(q, 1)
+			q = le.AppendUint16(q, 2)
+			q = le.AppendUint16(q, 0) // preds
+			q = le.AppendUint16(q, 1) // orders: id ASC
+			q = le.AppendUint16(q, 0)
+			q = appendU16Str(q, "")
+			q = append(q, 0)
+			q = le.AppendUint64(q, ^uint64(0))
+			q = le.AppendUint64(q, 0)
+			qResp := tc.mustCall(q)
+			_, rest, err := readU16Str(qResp)
+			if err != nil {
+				t.Fatalf("read route: %v", err)
+			}
+			// skip cid(8), pageHeader(4: terminal bit | nrows)
+			rowCount := int(le.Uint32(rest[8:12]) & 0x7fffffff)
+			if rowCount != 3 {
+				t.Fatalf("scan rowCount=%d want 3", rowCount)
+			}
+			rp := rest[12:]
+			types := []byte{colTypeInt8, colTypeJSONB, colTypeJSONB}
+			r1, rp := decodeTestRow(t, rp, types)
+			r2, rp := decodeTestRow(t, rp, types)
+			r3, _ := decodeTestRow(t, rp, types)
+			if r1[1].isNull || r1[1].str != "null" || !r1[2].isNull {
+				t.Fatalf("scan row 1 mismatch: %+v", r1)
+			}
+			if r2[1].isNull || r2[1].str != "null" || r2[2].isNull || r2[2].str != "null" {
+				t.Fatalf("scan row 2 mismatch: %+v", r2)
+			}
+			if r3[1].isNull || r3[1].str != `{"a":1}` || r3[2].isNull || r3[2].str != `{"b":null}` {
+				t.Fatalf("scan row 3 mismatch: %+v", r3)
+			}
+
+			// UPDATE: flip id=1 opt_doc NULL -> null::jsonb, and id=2 opt_doc null::jsonb -> NULL
+			upd := []byte{collOpPrefix, collSubMutBatch}
+			upd = le.AppendUint32(upd, h)
+			upd = append(upd, 0)
+			upd = le.AppendUint32(upd, 2)
+			upd = append(upd, collMutUpdate)
+			upd = le.AppendUint64(upd, 1)
+			upd = le.AppendUint64(upd, 1<<2)
+			upd = encodeTestRow(upd, cols, []testCell{{i64: 1}, {str: "null"}, {str: "null"}})
+			upd = append(upd, collMutUpdate)
+			upd = le.AppendUint64(upd, 2)
+			upd = le.AppendUint64(upd, 1<<2)
+			upd = encodeTestRow(upd, cols, []testCell{{i64: 2}, {str: "null"}, {isNull: true}})
+			tc.mustCall(upd)
+			tc.mustCall([]byte{collOpPrefix, collSubTxnEnd, 1})
+
+			checkGet(false, 1, "null", false, "null")
+			checkGet(false, 2, "null", true, "")
+		})
+	}
+}
+
+func TestCollectionPR6204_ConcurrentReadersWritersNoTornReads(t *testing.T) {
+	dir := t.TempDir()
+	owner, cleanup := openTestOwner(t, dir)
+	defer cleanup()
+
+	cols := []testColSpec{
+		{name: "id", typ: colTypeInt8, notNull: true},
+		{name: "a", typ: colTypeInt8, notNull: true},
+		{name: "b", typ: colTypeInt8, notNull: true},
+	}
+	tcSeed, closeSeed := startOwnerClient(t, owner)
+	hSeed := le.Uint32(tcSeed.mustCall(buildOpenReq(testOpenReq{
+		flags:  collFlagWrite,
+		store:  "pr6204_conc_race",
+		engine: wireEngineRow,
+		pkIdx:  0,
+		cols:   cols,
+	}))[:4])
+	seed := []byte{collOpPrefix, collSubMutBatch}
+	seed = le.AppendUint32(seed, hSeed)
+	seed = append(seed, 0)
+	seed = le.AppendUint32(seed, 2)
+	seed = append(seed, collMutInsert)
+	seed = encodeTestRow(seed, cols, []testCell{{i64: 1}, {i64: 0}, {i64: 0}})
+	seed = append(seed, collMutInsert)
+	seed = encodeTestRow(seed, cols, []testCell{{i64: 2}, {i64: 0}, {i64: 0}})
+	tcSeed.mustCall(seed)
+	tcSeed.mustCall([]byte{collOpPrefix, collSubTxnEnd, 1})
+	closeSeed()
+
+	// Invariant: row 1 and row 2 always satisfy row1.a == row1.b == row2.a == row2.b,
+	// even under concurrent multi-op updates + failing batches that roll back!
+	var stop atomic.Bool
+	var wg sync.WaitGroup
+	errCh := make(chan error, 16)
+
+	// Writer goroutine: atomically increments both row 1 and row 2 together.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		tcW, closeW := startOwnerClient(t, owner)
+		defer closeW()
+		hW := le.Uint32(tcW.mustCall(buildOpenReq(testOpenReq{
+			flags:  collFlagWrite,
+			store:  "pr6204_conc_race",
+			engine: wireEngineRow,
+			pkIdx:  0,
+			cols:   cols,
+		}))[:4])
+		for v := int64(1); v <= 80; v++ {
+			m := []byte{collOpPrefix, collSubMutBatch}
+			m = le.AppendUint32(m, hW)
+			m = append(m, 0)
+			m = le.AppendUint32(m, 2)
+			m = append(m, collMutUpdate)
+			m = le.AppendUint64(m, 1)
+			m = le.AppendUint64(m, (1<<1)|(1<<2))
+			m = encodeTestRow(m, cols, []testCell{{i64: 1}, {i64: v}, {i64: v}})
+			m = append(m, collMutUpdate)
+			m = le.AppendUint64(m, 2)
+			m = le.AppendUint64(m, (1<<1)|(1<<2))
+			m = encodeTestRow(m, cols, []testCell{{i64: 2}, {i64: v}, {i64: v}})
+			if _, err := tcW.call(m); err != nil {
+				errCh <- err
+				return
+			}
+			if _, err := tcW.call([]byte{collOpPrefix, collSubTxnEnd, 1}); err != nil {
+				errCh <- err
+				return
+			}
+		}
+		stop.Store(true)
+	}()
+
+	// 2 reader goroutines scanning both rows concurrently via handleQueryOpen.
+	for r := 0; r < 2; r++ {
+		wg.Add(1)
+		go func(useExplicit bool) {
+			defer wg.Done()
+			tcR, closeR := startOwnerClient(t, owner)
+			defer closeR()
+			hR := le.Uint32(tcR.mustCall(buildOpenReq(testOpenReq{
+				flags:  0,
+				store:  "pr6204_conc_race",
+				engine: wireEngineRow,
+				pkIdx:  0,
+				cols:   cols,
+			}))[:4])
+			for !stop.Load() {
+				q := []byte{collOpPrefix, collSubQueryOpen}
+				q = le.AppendUint32(q, hR)
+				if useExplicit {
+					q = append(q, collQueryFlagExplicitTxn)
+				} else {
+					q = append(q, 0)
+				}
+				q = le.AppendUint16(q, 3)
+				q = le.AppendUint16(q, 0)
+				q = le.AppendUint16(q, 1)
+				q = le.AppendUint16(q, 2)
+				q = le.AppendUint16(q, 0)
+				q = le.AppendUint16(q, 1)
+				q = le.AppendUint16(q, 0)
+				q = appendU16Str(q, "")
+				q = append(q, 0)
+				q = le.AppendUint64(q, ^uint64(0))
+				q = le.AppendUint64(q, 0)
+				resp, err := tcR.call(q)
+				if err != nil {
+					if useExplicit && strings.Contains(err.Error(), "invalidated pinned") {
+						_, _ = tcR.call([]byte{collOpPrefix, collSubTxnEnd, 0})
+						continue
+					}
+					errCh <- err
+					return
+				}
+				_, rest, rerr := readU16Str(resp)
+				if rerr != nil {
+					errCh <- rerr
+					return
+				}
+				nrows := int(le.Uint32(rest[8:12]) & 0x7fffffff)
+				if nrows != 2 {
+					errCh <- errBadRequest
+					return
+				}
+				types := []byte{colTypeInt8, colTypeInt8, colTypeInt8}
+				row1, rp := decodeTestRow(t, rest[12:], types)
+				row2, _ := decodeTestRow(t, rp, types)
+				if row1[1].i64 != row1[2].i64 || row2[1].i64 != row2[2].i64 || row1[1].i64 != row2[1].i64 {
+					t.Errorf("TORN READ observed: row1=(%d,%d) row2=(%d,%d)", row1[1].i64, row1[2].i64, row2[1].i64, row2[2].i64)
+					return
+				}
+				if useExplicit {
+					_, _ = tcR.call([]byte{collOpPrefix, collSubTxnEnd, 1})
+				}
+			}
+		}(r == 1)
+	}
+
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent reader/writer error: %v", err)
+	}
+}
+
+func TestCollectionPR6204_ReadU32BytesOverflowSafe(t *testing.T) {
+	bad := []byte{0xff, 0xff, 0xff, 0xff, 0x01, 0x02}
+	if _, _, err := readU32Bytes(bad); err == nil {
+		t.Fatalf("expected errBadRequest for 0xffffffff length prefix")
+	}
+}
+
+func TestCollectionPR6204_AutocommitDeleteReturningAndReadOnlyKVCoexistence(t *testing.T) {
+	dir := t.TempDir()
+	owner, cleanup := openTestOwner(t, dir)
+	defer cleanup()
+	tc, closeClient := startOwnerClient(t, owner)
+	defer closeClient()
+
+	cols := []testColSpec{
+		{name: "id", typ: colTypeInt8, notNull: true},
+		{name: "name", typ: colTypeText, notNull: true},
+	}
+	h := le.Uint32(tc.mustCall(buildOpenReq(testOpenReq{
+		flags:  collFlagWrite,
+		store:  "pr6204_del_ret",
+		engine: wireEngineRow,
+		pkIdx:  0,
+		cols:   cols,
+	}))[:4])
+
+	// Seed rows 1 and 2.
+	ins := []byte{collOpPrefix, collSubMutBatch}
+	ins = le.AppendUint32(ins, h)
+	ins = append(ins, 0)
+	ins = le.AppendUint32(ins, 2)
+	ins = append(ins, collMutInsert)
+	ins = encodeTestRow(ins, cols, []testCell{{i64: 1}, {str: "one"}})
+	ins = append(ins, collMutInsert)
+	ins = encodeTestRow(ins, cols, []testCell{{i64: 2}, {str: "two"}})
+	tc.mustCall(ins)
+	tc.mustCall([]byte{collOpPrefix, collSubTxnEnd, 1})
+
+	// Simulate autocommit DELETE ... RETURNING on rows 1 and 2:
+	// GET row 1 -> stage DELETE row 1 -> GET row 2 (must succeed without ERR_RYW!) -> stage DELETE row 2 -> TXN_END(1)
+	getRow := func(id int64) (bool, string) {
+		g := []byte{collOpPrefix, collSubGet}
+		g = le.AppendUint32(g, h)
+		g = append(g, 0) // autocommit
+		g = le.AppendUint64(g, uint64(id))
+		g = le.AppendUint64(g, 0)
+		resp := tc.mustCall(g)
+		if resp[0] == 0 {
+			return false, ""
+		}
+		got, _ := decodeTestRow(t, resp[1:], []byte{colTypeInt8, colTypeText})
+		return true, got[1].str
+	}
+	stageDel := func(id int64) {
+		d := []byte{collOpPrefix, collSubMutBatch}
+		d = le.AppendUint32(d, h)
+		d = append(d, 0)
+		d = le.AppendUint32(d, 1)
+		d = append(d, collMutDelete)
+		d = le.AppendUint64(d, uint64(id))
+		tc.mustCall(d)
+	}
+	ok1, s1 := getRow(1)
+	if !ok1 || s1 != "one" {
+		t.Fatalf("expected row 1=one, got ok=%v %q", ok1, s1)
+	}
+	stageDel(1)
+	ok2, s2 := getRow(2)
+	if !ok2 || s2 != "two" {
+		t.Fatalf("expected row 2=two while row 1 delete staged, got ok=%v %q", ok2, s2)
+	}
+	stageDel(2)
+	tc.mustCall([]byte{collOpPrefix, collSubTxnEnd, 1})
+	if ok, _ := getRow(1); ok {
+		t.Fatalf("expected row 1 deleted")
+	}
+	if ok, _ := getRow(2); ok {
+		t.Fatalf("expected row 2 deleted")
+	}
+
+	// Read-only KV txn (B + A) in the same PG txn as a collection write must NOT wipe staged collection writes!
+	tc.mustCall(append([]byte{'B'}, []byte("bench")...))
+	ins3 := []byte{collOpPrefix, collSubMutBatch}
+	ins3 = le.AppendUint32(ins3, h)
+	ins3 = append(ins3, 0)
+	ins3 = le.AppendUint32(ins3, 1)
+	ins3 = append(ins3, collMutInsert)
+	ins3 = encodeTestRow(ins3, cols, []testCell{{i64: 3}, {str: "three"}})
+	tc.mustCall(ins3)
+	// PG PRE_COMMIT closes read-only KV with 'A', then commits collection with COLL_SUB_TXN_END(1).
+	tc.mustCall([]byte{'A'})
+	tc.mustCall([]byte{collOpPrefix, collSubTxnEnd, 1})
+	if ok, s3 := getRow(3); !ok || s3 != "three" {
+		t.Fatalf("expected row 3=three preserved across read-only KV 'A', got ok=%v %q", ok, s3)
 	}
 }
