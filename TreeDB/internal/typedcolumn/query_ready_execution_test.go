@@ -1120,6 +1120,159 @@ func TestQueryReadyDirectParallelEdgeCasesAndAtomicFallbackParity(t *testing.T) 
 	}
 }
 
+func TestQueryReadyEncodedDirectParallelHighCardinalityMatchesSequential(t *testing.T) {
+	if runtime.GOMAXPROCS(0) < 2 {
+		t.Skip("parallel direct test requires at least two runnable workers")
+	}
+	// 60,000 unique DIDs across 8 parts exercises:
+	// - parallel mergeFusedWorkerLocal (groups >= 16384)
+	// - parallel shapeBoundedTopKInt64 / shapeBoundedTopKSpan (groups >= 16384)
+	// - parallel distinct bitset OR merge (bitWords = 5*60000/64 >= 4096)
+	reader := queryReadyJSONBenchBenchmarkReaderPartsWithCardinality(t, 64_000, 0, 8_000, 60_000)
+	requests := []struct {
+		name string
+		req  QueryReadyOperatorRequest
+	}{
+		{"q2", QueryReadyOperatorRequest{Kind: QueryReadyOperatorGroupCountAndDistinct, GroupColumn: "event", DistinctColumn: "did", Predicates: []QueryReadyStringPredicate{{Column: "kind", Values: []string{"commit"}}, {Column: "operation", Values: []string{"create"}}}}},
+		{"q2-nopred", QueryReadyOperatorRequest{Kind: QueryReadyOperatorGroupCountDistinct, GroupColumn: "event", DistinctColumn: "did"}},
+		{"q4", QueryReadyOperatorRequest{Kind: QueryReadyOperatorGroupMinInt64, GroupColumn: "did", ValueColumn: "time_us", TopK: 10, Order: QueryReadyOrderInt64Asc, SkipEmptyGroupKey: true, Predicates: queryReadyPostPredicates()}},
+		{"q4b", QueryReadyOperatorRequest{Kind: QueryReadyOperatorGroupMaxInt64, GroupColumn: "did", ValueColumn: "time_us", TopK: 10, Order: QueryReadyOrderInt64Desc, SkipEmptyGroupKey: true, Predicates: queryReadyPostPredicates()}},
+		{"q5", QueryReadyOperatorRequest{Kind: QueryReadyOperatorGroupInt64Span, GroupColumn: "did", ValueColumn: "time_us", TopK: 10, Order: QueryReadyOrderInt64Desc, SkipEmptyGroupKey: true, Predicates: queryReadyPostPredicates()}},
+	}
+	for _, tc := range requests {
+		t.Run(tc.name, func(t *testing.T) {
+			op, err := PrepareQueryReadyOperator(reader, tc.req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			first, err := op.Run()
+			if err != nil {
+				t.Fatal(err)
+			}
+			firstGroups := slices.Clone(first.Groups)
+			if len(firstGroups) == 0 || first.Stats.RowsMatched == 0 {
+				t.Fatalf("expected non-empty groups and matched rows, got groups=%d matched=%d", len(firstGroups), first.Stats.RowsMatched)
+			}
+			second, err := op.Run()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(firstGroups, second.Groups) {
+				t.Fatalf("repeat run mismatch: first=%+v second=%+v", firstGroups, second.Groups)
+			}
+			if first.Stats.GroupsConsidered != second.Stats.GroupsConsidered || first.Stats.RowsMatched != second.Stats.RowsMatched || first.Stats.CodeTranslations != second.Stats.CodeTranslations {
+				t.Fatalf("repeat stats mismatch: first=%+v second=%+v", first.Stats, second.Stats)
+			}
+			prev := runtime.GOMAXPROCS(1)
+			seqOp, err := PrepareQueryReadyOperator(reader, tc.req)
+			if err != nil {
+				runtime.GOMAXPROCS(prev)
+				t.Fatal(err)
+			}
+			seqRes, err := seqOp.Run()
+			runtime.GOMAXPROCS(prev)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(firstGroups, seqRes.Groups) {
+				t.Fatalf("parallel vs sequential mismatch:\nparallel=%+v\nsequential=%+v", firstGroups, seqRes.Groups)
+			}
+			if first.Stats.GroupsConsidered != seqRes.Stats.GroupsConsidered || first.Stats.RowsMatched != seqRes.Stats.RowsMatched || first.Stats.CodeTranslations != seqRes.Stats.CodeTranslations {
+				t.Fatalf("parallel vs sequential stats mismatch: par=(considered=%d matched=%d tr=%d) seq=(considered=%d matched=%d tr=%d)",
+					first.Stats.GroupsConsidered, first.Stats.RowsMatched, first.Stats.CodeTranslations,
+					seqRes.Stats.GroupsConsidered, seqRes.Stats.RowsMatched, seqRes.Stats.CodeTranslations)
+			}
+		})
+	}
+}
+
+func TestQueryReadyEncodedDirectParallelLargeTopKCap(t *testing.T) {
+	if runtime.GOMAXPROCS(0) < 2 {
+		t.Skip("parallel direct test requires at least two runnable workers")
+	}
+	// 20,000 groups >= queryReadyParallelGroupMergeThreshold (16384) with TopK = 1<<30
+	// verifies worker-local TopK slices are capped by chunk group count rather than TopK.
+	reader := queryReadyJSONBenchBenchmarkReaderPartsWithCardinality(t, 20_000, 0, 5_000, 20_000)
+	const hugeTopK = 1 << 30
+	cases := []struct {
+		name string
+		req  QueryReadyOperatorRequest
+	}{
+		{
+			name: "min_int64",
+			req: QueryReadyOperatorRequest{
+				Kind:              QueryReadyOperatorGroupMinInt64,
+				GroupColumn:       "did",
+				ValueColumn:       "time_us",
+				TopK:              hugeTopK,
+				Order:             QueryReadyOrderInt64Asc,
+				SkipEmptyGroupKey: true,
+				Predicates:        queryReadyPostPredicates(),
+			},
+		},
+		{
+			name: "int64_span",
+			req: QueryReadyOperatorRequest{
+				Kind:              QueryReadyOperatorGroupInt64Span,
+				GroupColumn:       "did",
+				ValueColumn:       "time_us",
+				TopK:              hugeTopK,
+				Order:             QueryReadyOrderInt64Desc,
+				SkipEmptyGroupKey: true,
+				Predicates:        queryReadyPostPredicates(),
+			},
+		},
+		{
+			name: "min_int64_no_matches",
+			req: QueryReadyOperatorRequest{
+				Kind:              QueryReadyOperatorGroupMinInt64,
+				GroupColumn:       "did",
+				ValueColumn:       "time_us",
+				TopK:              hugeTopK,
+				Order:             QueryReadyOrderInt64Asc,
+				SkipEmptyGroupKey: true,
+				Predicates: []QueryReadyStringPredicate{
+					{Column: "kind", Values: []string{"commit"}},
+					{Column: "operation", Values: []string{"create"}},
+					{Column: "event", Values: []string{"nonexistent.event"}},
+				},
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			op, err := PrepareQueryReadyOperator(reader, tc.req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			parRes, err := op.Run()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.name != "min_int64_no_matches" && len(parRes.Groups) == 0 {
+				t.Fatalf("expected non-empty result groups for %s", tc.name)
+			}
+			prev := runtime.GOMAXPROCS(1)
+			seqOp, err := PrepareQueryReadyOperator(reader, tc.req)
+			if err != nil {
+				runtime.GOMAXPROCS(prev)
+				t.Fatal(err)
+			}
+			seqRes, err := seqOp.Run()
+			runtime.GOMAXPROCS(prev)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(parRes.Groups, seqRes.Groups) {
+				t.Fatalf("parallel vs sequential mismatch: par len=%d seq len=%d", len(parRes.Groups), len(seqRes.Groups))
+			}
+			if parRes.Stats.GroupsConsidered != seqRes.Stats.GroupsConsidered {
+				t.Fatalf("considered mismatch: par=%d seq=%d", parRes.Stats.GroupsConsidered, seqRes.Stats.GroupsConsidered)
+			}
+		})
+	}
+}
+
 func BenchmarkQueryReadyEncodedJSONBenchOperators(b *testing.B) {
 	reader := queryReadyJSONBenchBenchmarkReader(b, 100_000, 20_000)
 	requests := map[string]QueryReadyOperatorRequest{
@@ -1175,6 +1328,41 @@ func BenchmarkQueryReadyEncodedFusedGroupedInt64(b *testing.B) {
 			}
 			if warm.Stats.FusedPredicateReductionExecutions != 1 {
 				b.Fatalf("fused predicate/reduction executions=%d want 1", warm.Stats.FusedPredicateReductionExecutions)
+			}
+			b.ReportAllocs()
+			b.SetBytes(int64(warm.Stats.RowsScanned))
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				queryReadyBenchmarkResult, err = runner.Run()
+				if err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.ReportMetric(float64(warm.Stats.DecodedBytes), "decoded_B/op")
+			b.ReportMetric(float64(warm.Stats.ScratchBytes), "scratch_B")
+		})
+	}
+}
+
+func BenchmarkQueryReadyEncodedFusedGroupedInt64HighCardinality(b *testing.B) {
+	if runtime.GOMAXPROCS(0) < 2 {
+		b.Skip("parallel fused benchmark requires at least two runnable workers")
+	}
+	reader := queryReadyJSONBenchBenchmarkReaderPartsWithCardinality(b, 1_000_000, 0, 16_000, 250_000)
+	requests := map[string]QueryReadyOperatorRequest{
+		"q2": {Kind: QueryReadyOperatorGroupCountAndDistinct, GroupColumn: "event", DistinctColumn: "did", Predicates: []QueryReadyStringPredicate{{Column: "kind", Values: []string{"commit"}}, {Column: "operation", Values: []string{"create"}}}},
+		"q4": {Kind: QueryReadyOperatorGroupMinInt64, GroupColumn: "did", ValueColumn: "time_us", TopK: 10, Order: QueryReadyOrderInt64Asc, SkipEmptyGroupKey: true, Predicates: queryReadyPostPredicates()},
+		"q5": {Kind: QueryReadyOperatorGroupInt64Span, GroupColumn: "did", ValueColumn: "time_us", TopK: 10, Order: QueryReadyOrderInt64Desc, SkipEmptyGroupKey: true, Predicates: queryReadyPostPredicates()},
+	}
+	for _, name := range []string{"q2", "q4", "q5"} {
+		b.Run(name, func(b *testing.B) {
+			runner, err := PrepareQueryReadyOperator(reader, requests[name])
+			if err != nil {
+				b.Fatal(err)
+			}
+			warm, err := runner.Run()
+			if err != nil {
+				b.Fatal(err)
 			}
 			b.ReportAllocs()
 			b.SetBytes(int64(warm.Stats.RowsScanned))
@@ -1268,7 +1456,19 @@ func queryReadyJSONBenchBenchmarkReader(b testing.TB, baseRows, deltaRows int) *
 }
 
 func queryReadyJSONBenchBenchmarkReaderParts(b testing.TB, baseRows, deltaRows, basePartRows int) *QueryReadyBaseDeltaReader {
+	return queryReadyJSONBenchBenchmarkReaderPartsWithCardinality(b, baseRows, deltaRows, basePartRows, 2048)
+}
+
+func queryReadyJSONBenchBenchmarkReaderPartsWithCardinality(b testing.TB, baseRows, deltaRows, basePartRows, didCardinality int) *QueryReadyBaseDeltaReader {
 	b.Helper()
+	didTable := make([]string, didCardinality)
+	for i := range didTable {
+		if didCardinality <= 2048 {
+			didTable[i] = "did:plc:" + string(rune(0x1000+i))
+		} else {
+			didTable[i] = fmt.Sprintf("did:plc:%06d", i)
+		}
+	}
 	buildRows := func(firstID int64, rows int) ([]int64, []string, []string, []string, []string, []int64) {
 		ids := make([]int64, rows)
 		event, did, kind, operation := make([]string, rows), make([]string, rows), make([]string, rows), make([]string, rows)
@@ -1277,8 +1477,8 @@ func queryReadyJSONBenchBenchmarkReaderParts(b testing.TB, baseRows, deltaRows, 
 		for i := 0; i < rows; i++ {
 			ids[i] = firstID + int64(i)
 			event[i] = events[i%len(events)]
-			did[i] = "did:plc:" + string(rune(0x1000+i%2048))
-			if i%5 == 0 {
+			did[i] = didTable[i%didCardinality]
+			if i%6 == 0 {
 				kind[i] = "identity"
 			} else {
 				kind[i] = "commit"
