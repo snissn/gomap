@@ -1221,14 +1221,31 @@ func prepRowRetryCommit(intent *backenddb.CommandWALIntent, run func() ([][]byte
 	return nil, collectionMutationRetryExhausted(lastErr)
 }
 
-func (p *PreparedInsertBatch) prepHybridCommitWithSealReceipt() ([][]byte, PreparedInsertSealReceipt, error) {
+func (p *PreparedInsertBatch) prepHybridCommitWithSealReceipt() (outIDs [][]byte, receipt PreparedInsertSealReceipt, resultErr error) {
 	var intent *backenddb.CommandWALIntent
+	c := p.collection
+	coord := c.collectionSchemaCoordinator()
+	if coord != nil {
+		coord.liveDocCount.beginMutation()
+		defer func() {
+			if resultErr == nil {
+				if len(outIDs) > 0 {
+					coord.liveDocCount.endMutation(int64(len(outIDs)))
+				} else {
+					coord.liveDocCount.endMutationNoop()
+				}
+			} else if backenddb.CommitPublicationAccepted(resultErr) || errors.Is(resultErr, ErrCommitAmbiguous) {
+				coord.liveDocCount.endMutationInvalidate()
+			} else {
+				coord.liveDocCount.endMutationNoop()
+			}
+		}()
+	}
 	defer func() {
 		intent.ReleaseSealedReceipt()
 		intent = nil
 		p.release()
 	}()
-	c := p.collection
 	resultIDs, err := func() ([][]byte, error) {
 		unlockSchema := c.lockCollectionSchemaRead()
 		defer unlockSchema()
@@ -1523,14 +1540,31 @@ func (p *PreparedInsertBatch) prepHybridCommitWithSealReceipt() ([][]byte, Prepa
 	return resultIDs, PreparedInsertSealReceipt{receipt: intent.ExactSealedReceipt()}, nil
 }
 
-func (p *PreparedInsertBatch) prepRowCommitWithSealReceipt() ([][]byte, PreparedInsertSealReceipt, error) {
+func (p *PreparedInsertBatch) prepRowCommitWithSealReceipt() (outIDs [][]byte, receipt PreparedInsertSealReceipt, resultErr error) {
 	var intent *backenddb.CommandWALIntent
+	c := p.collection
+	coord := c.collectionSchemaCoordinator()
+	if coord != nil {
+		coord.liveDocCount.beginMutation()
+		defer func() {
+			if resultErr == nil {
+				if len(outIDs) > 0 {
+					coord.liveDocCount.endMutation(int64(len(outIDs)))
+				} else {
+					coord.liveDocCount.endMutationNoop()
+				}
+			} else if backenddb.CommitPublicationAccepted(resultErr) || errors.Is(resultErr, ErrCommitAmbiguous) {
+				coord.liveDocCount.endMutationInvalidate()
+			} else {
+				coord.liveDocCount.endMutationNoop()
+			}
+		}()
+	}
 	defer func() {
 		intent.ReleaseSealedReceipt()
 		intent = nil
 		p.release()
 	}()
-	c := p.collection
 	resultIDs, err := func() ([][]byte, error) {
 		unlockSchema := c.lockCollectionSchemaRead()
 		defer unlockSchema()

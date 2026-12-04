@@ -885,6 +885,7 @@ func (t *NativeJSONTxn) attachNativeBulkInsertPreimage(pre *nativeBulkInsertPrei
 		prebuiltPrimary:   pre.prebuiltPrimary,
 		additional:        pre.additional,
 	}
+	g.docCountDelta = int64(len(pre.primary))
 	g.effects = pre.effects
 	if err := t.appendNativeMember(g, commitlog.CommandKindCollectionInsertBatchByID, commitlog.PayloadFormatCollectionInsertBatchByIDV1, pre.payload); err != nil {
 		return true, err

@@ -14,7 +14,127 @@ type chunkLifecycleLock struct {
 	token chan struct{}
 	refs  int
 }
+
+// collectionLiveDocCount maintains a shared, lazy-initialized O(1) live
+// document count per (db, collection) across all Collection handles.
+//
+// Zero value is valid and uninitialized: val stores count+1 when initialized
+// (0 means uninitialized/invalidated). Hot reads perform a single atomic load
+// with zero locks and zero allocations.
+type collectionLiveDocCount struct {
+	val      atomic.Int64
+	inFlight atomic.Int64
+	mu       sync.Mutex
+	initCh   chan struct{}
+	mutSeq   uint64
+}
+
+func (lc *collectionLiveDocCount) getOrInit(ctx context.Context, scanFn func() (int64, error)) (int64, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+	}
+	if encoded := lc.val.Load(); encoded > 0 {
+		return encoded - 1, nil
+	}
+	for {
+		lc.mu.Lock()
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				lc.mu.Unlock()
+				return 0, err
+			}
+		}
+		if encoded := lc.val.Load(); encoded > 0 {
+			lc.mu.Unlock()
+			return encoded - 1, nil
+		}
+		if lc.initCh != nil {
+			waitCh := lc.initCh
+			lc.mu.Unlock()
+			if ctx == nil {
+				<-waitCh
+			} else {
+				select {
+				case <-waitCh:
+				case <-ctx.Done():
+					return 0, ctx.Err()
+				}
+			}
+			continue
+		}
+		ch := make(chan struct{})
+		lc.initCh = ch
+		seqBefore := lc.mutSeq
+		inFlightBefore := lc.inFlight.Load()
+		lc.mu.Unlock()
+
+		var (
+			count int64
+			err   error
+		)
+		func() {
+			defer func() {
+				lc.mu.Lock()
+				if err == nil && count >= 0 && lc.val.Load() == 0 && inFlightBefore == 0 && lc.inFlight.Load() == 0 && lc.mutSeq == seqBefore {
+					lc.val.Store(count + 1)
+				}
+				lc.initCh = nil
+				close(ch)
+				lc.mu.Unlock()
+			}()
+			count, err = scanFn()
+		}()
+		if err != nil {
+			return 0, err
+		}
+		return count, nil
+	}
+}
+
+func (lc *collectionLiveDocCount) beginMutation() {
+	lc.inFlight.Add(1)
+}
+
+func (lc *collectionLiveDocCount) endMutation(delta int64) {
+	if delta != 0 {
+		lc.mu.Lock()
+		lc.mutSeq++
+		if cur := lc.val.Load(); cur > 0 {
+			next := cur + delta
+			if next <= 0 {
+				lc.val.Store(0)
+			} else {
+				lc.val.Store(next)
+			}
+		}
+		lc.mu.Unlock()
+	}
+	lc.inFlight.Add(-1)
+}
+
+func (lc *collectionLiveDocCount) endMutationInvalidate() {
+	lc.mu.Lock()
+	lc.mutSeq++
+	lc.val.Store(0)
+	lc.mu.Unlock()
+	lc.inFlight.Add(-1)
+}
+
+func (lc *collectionLiveDocCount) endMutationNoop() {
+	lc.inFlight.Add(-1)
+}
+
+func (lc *collectionLiveDocCount) invalidate() {
+	lc.mu.Lock()
+	lc.mutSeq++
+	lc.val.Store(0)
+	lc.mu.Unlock()
+}
+
 type collectionSchemaCoordinator struct {
+	liveDocCount            collectionLiveDocCount
 	typedGraphFoldActive    atomic.Bool // one unpublished candidate per collection, across managers
 	typedGraphOwners        typedGraphReadOwnerAccounting
 	typedGraphPhysical      typedGraphPhysicalResourceLedger

@@ -2101,6 +2101,16 @@ func (t *NativeJSONTxn) finalizeNativeRowsWithStats(graphSingleton bool, stats *
 			continue
 		}
 		admit := func(n uint64) error { return t.admitStage(g, n) }
+		var docCountDelta int64
+		for j := range g.rows.rows {
+			row := &g.rows.rows[j]
+			if row.opening == nil && row.current != nil {
+				docCountDelta++
+			} else if row.opening != nil && row.current == nil {
+				docCountDelta--
+			}
+		}
+		g.docCountDelta = docCountDelta
 		var opts collectionOptions
 		if normalizedDocumentFormat(g.probe.meta.Options.DocumentFormat) == DocumentFormatTemplateV1 {
 			var err error

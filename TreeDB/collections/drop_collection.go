@@ -198,14 +198,27 @@ func (m *CollectionManager) dropCollectionWithCommandWALIntent(name string, repl
 			})
 			return publishErr
 		}); err != nil {
+			if backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous) {
+				if countCoord := collectionSchemaCoordinatorForDBCollection(m.db, name); countCoord != nil {
+					countCoord.liveDocCount.invalidate()
+				}
+			}
 			return false, err
 		}
 	} else {
 		if _, _, err := m.db.PublishOrderedRootDeltaGroupWithSystemDeltaBuilder(nil, func([]uint64) (iterator.UnsafeIterator, error) {
 			return &systemTargetIterator{entries: entries}, nil
 		}); err != nil {
+			if backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous) {
+				if countCoord := collectionSchemaCoordinatorForDBCollection(m.db, name); countCoord != nil {
+					countCoord.liveDocCount.invalidate()
+				}
+			}
 			return false, err
 		}
+	}
+	if countCoord := collectionSchemaCoordinatorForDBCollection(m.db, name); countCoord != nil {
+		countCoord.liveDocCount.invalidate()
 	}
 
 	// Tombstones are now published. Mark every retiring domain dropped and
@@ -358,6 +371,11 @@ func (m *NativeJSONManager) DropCollection(name string) (dropped bool, resultErr
 	result, err := m.db.WriteNativePublication(native, intent, false)
 	if !result.Consumed {
 		err = errors.Join(err, cancelPrivateNativePublication(native))
+	}
+	if err == nil || result.Assigned || result.LogicalInstalled || result.Uncertain || backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous) {
+		if countCoord := collectionSchemaCoordinatorForDBCollection(m.db, name); countCoord != nil {
+			countCoord.liveDocCount.invalidate()
+		}
 	}
 	if err != nil {
 		return false, err
