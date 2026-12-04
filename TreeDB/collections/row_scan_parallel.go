@@ -186,6 +186,7 @@ func runParallelPrimaryRanges(
 			var curIt iterator.UnsafeIterator
 			var needAdvance bool
 			var rowsSinceCtxCheck int
+			var keyScratch []byte
 
 			closeCur := func() error {
 				if curIt == nil {
@@ -245,7 +246,8 @@ func runParallelPrimaryRanges(
 							curIt.Next()
 							continue
 						}
-						recID := curIt.UnsafeKey()
+						keyScratch = append(keyScratch[:0], curIt.UnsafeKey()...)
+						recID := keyScratch
 						doc := curIt.UnsafeValue()
 						if doc == nil {
 							if err := curIt.Error(); err != nil {
@@ -287,6 +289,7 @@ func runSingleWorkerIteratorFallback(
 	var needAdvance bool
 	var done bool
 	var rowsSinceCtxCheck int
+	var keyScratch []byte
 
 	next := func() (BorrowedDocumentRecord, bool, error) {
 		if done {
@@ -309,7 +312,8 @@ func runSingleWorkerIteratorFallback(
 				it.Next()
 				continue
 			}
-			id := it.UnsafeKey()
+			keyScratch = append(keyScratch[:0], it.UnsafeKey()...)
+			id := keyScratch
 			doc := it.UnsafeValue()
 			if doc == nil {
 				if err := it.Error(); err != nil {

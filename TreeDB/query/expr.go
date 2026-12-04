@@ -192,6 +192,10 @@ const (
 	fnDateTrunc
 	fnExtract
 	fnRegexpReplace
+	fnMongoType
+	fnMongoMod
+	fnMongoAll
+	fnMongoElemMatch
 )
 
 type dateTruncUnit uint8
@@ -317,6 +321,14 @@ func lookupFuncID(name string) (funcID, bool) {
 		return fnExtract, true
 	case "REGEXP_REPLACE":
 		return fnRegexpReplace, true
+	case "MONGO_TYPE":
+		return fnMongoType, true
+	case "MONGO_MOD":
+		return fnMongoMod, true
+	case "MONGO_ALL":
+		return fnMongoAll, true
+	case "MONGO_ELEM_MATCH":
+		return fnMongoElemMatch, true
 	default:
 		return 0, false
 	}
@@ -324,32 +336,38 @@ func lookupFuncID(name string) (funcID, bool) {
 
 // CompiledExpr is a pre-resolved, allocation-free expression evaluation DAG.
 type CompiledExpr struct {
-	kind            ExprKind
-	slotIdx         int      // resolved integer slot index for ExprFieldRef (-1 = _id, -2 = _score, -3 = _doc)
-	subPath         []string // optional dotted sub-path traversed inside a KindObject slot
-	lit             Value
-	binOp           BinaryOp
-	left            *CompiledExpr
-	right           *CompiledExpr
-	unOp            UnaryOp
-	child           *CompiledExpr
-	inList          []Value
-	inHasNull       bool
-	negated         bool
-	matchArrayElem  bool
-	patternBytes    []byte
-	caseInsensitive bool
-	likeFast        likeFastKind
-	likeNeedle      []byte
-	re              *regexp.Regexp
-	reMode          regexpMatchMode
-	fn              funcID
-	args            []*CompiledExpr
-	jsonPath        []string         // pre-split path for JSON_EXTRACT when constant
-	dateUnit        dateTruncUnit    // pre-parsed unit for DATE_TRUNC when constant
-	extractField    extractFieldKind // pre-parsed field for EXTRACT when constant
-	replBytes       []byte           // pre-translated replacement bytes for REGEXP_REPLACE when constant
-	hasConstRepl    bool             // true when replBytes is pre-translated from a constant literal
+	kind             ExprKind
+	slotIdx          int      // resolved integer slot index for ExprFieldRef (-1 = _id, -2 = _score, -3 = _doc)
+	subPath          []string // optional dotted sub-path traversed inside a KindObject slot
+	lit              Value
+	binOp            BinaryOp
+	left             *CompiledExpr
+	right            *CompiledExpr
+	unOp             UnaryOp
+	child            *CompiledExpr
+	inList           []Value
+	inHasNull        bool
+	negated          bool
+	matchArrayElem   bool
+	patternBytes     []byte
+	caseInsensitive  bool
+	likeFast         likeFastKind
+	likeNeedle       []byte
+	re               *regexp.Regexp
+	reMode           regexpMatchMode
+	fn               funcID
+	args             []*CompiledExpr
+	jsonPath         []string         // pre-split path for JSON_EXTRACT when constant
+	dateUnit         dateTruncUnit    // pre-parsed unit for DATE_TRUNC when constant
+	extractField     extractFieldKind // pre-parsed field for EXTRACT when constant
+	replBytes        []byte           // pre-translated replacement bytes for REGEXP_REPLACE when constant
+	hasConstRepl     bool             // true when replBytes is pre-translated from a constant literal
+	mongoTypeMask    uint32           // pre-parsed BSON type bitmask for MONGO_TYPE
+	mongoFieldName   string           // direct top-level field name for raw BSON exact-type check
+	modDivisor       int64            // pre-parsed divisor for MONGO_MOD
+	modRemainder     int64            // pre-parsed remainder for MONGO_MOD
+	hasConstMod      bool             // true when modDivisor/modRemainder are constant
+	mongoElemDocOnly bool             // true when MONGO_ELEM_MATCH requires KindObject elements
 }
 
 const (
@@ -506,6 +524,38 @@ func CompileExpr(e *Expr, resolveSlot func(path string) int, params []Value) (*C
 		if !ok {
 			return nil, fmt.Errorf("%w: unsupported function %q", ErrUnsupportedPlan, e.FuncName)
 		}
+		if fid == fnMongoElemMatch {
+			if len(e.Args) < 2 || len(e.Args) > 3 {
+				return nil, fmt.Errorf("%w: MONGO_ELEM_MATCH requires 2 or 3 arguments", ErrUnsupportedPlan)
+			}
+			arrArg, err := CompileExpr(e.Args[0], resolveSlot, params)
+			if err != nil {
+				return nil, err
+			}
+			elemResolveSlot := func(path string) int {
+				if path == "$elem" {
+					return 0
+				}
+				return -1
+			}
+			predArg, err := CompileExpr(e.Args[1], elemResolveSlot, params)
+			if err != nil {
+				return nil, err
+			}
+			docOnly := false
+			args := []*CompiledExpr{arrArg, predArg}
+			if len(e.Args) == 3 {
+				docArg, err := CompileExpr(e.Args[2], resolveSlot, params)
+				if err != nil {
+					return nil, err
+				}
+				if docArg.kind == ExprLiteral && docArg.lit.Kind == KindBool {
+					docOnly = docArg.lit.Bool
+				}
+				args = append(args, docArg)
+			}
+			return &CompiledExpr{kind: ExprFunc, fn: fid, args: args, mongoElemDocOnly: docOnly}, nil
+		}
 		args := make([]*CompiledExpr, len(e.Args))
 		for i, a := range e.Args {
 			ca, err := CompileExpr(a, resolveSlot, params)
@@ -555,6 +605,51 @@ func CompileExpr(e *Expr, resolveSlot func(path string) int, params []Value) (*C
 					return nil, fmt.Errorf("%w: EXTRACT unsupported field %q", ErrUnsupportedPlan, args[0].lit.AsString())
 				}
 				ce.extractField = f
+			}
+		case fnMongoType:
+			if len(args) != 2 {
+				return nil, fmt.Errorf("%w: MONGO_TYPE requires 2 arguments", ErrUnsupportedPlan)
+			}
+			if args[1].kind == ExprLiteral {
+				mask, err := parseMongoTypeMaskValue(args[1].lit)
+				if err != nil {
+					return nil, err
+				}
+				ce.mongoTypeMask = mask
+			}
+			if e.Args[0] != nil && e.Args[0].Kind == ExprFieldRef && !strings.Contains(e.Args[0].Path, ".") {
+				ce.mongoFieldName = e.Args[0].Path
+			}
+		case fnMongoMod:
+			if len(args) != 3 {
+				return nil, fmt.Errorf("%w: MONGO_MOD requires 3 arguments", ErrUnsupportedPlan)
+			}
+			if args[1].kind == ExprLiteral && args[2].kind == ExprLiteral {
+				div, ok := truncateValueToInt64(args[1].lit)
+				if !ok || div == 0 {
+					return nil, fmt.Errorf("%w: MONGO_MOD divisor must be a non-zero finite number", ErrUnsupportedPlan)
+				}
+				rem, ok := truncateValueToInt64(args[2].lit)
+				if !ok {
+					return nil, fmt.Errorf("%w: MONGO_MOD remainder must be a finite number", ErrUnsupportedPlan)
+				}
+				ce.modDivisor = div
+				ce.modRemainder = rem
+				ce.hasConstMod = true
+			}
+		case fnMongoAll:
+			if len(args) != 2 {
+				return nil, fmt.Errorf("%w: MONGO_ALL requires 2 arguments", ErrUnsupportedPlan)
+			}
+			if args[1].kind == ExprLiteral {
+				if args[1].lit.Kind != KindArray {
+					return nil, fmt.Errorf("%w: MONGO_ALL second argument must be an array", ErrUnsupportedPlan)
+				}
+				if args[1].lit.Elems == nil {
+					ce.inList = []Value{}
+				} else {
+					ce.inList = args[1].lit.Elems
+				}
 			}
 		case fnRegexpReplace:
 			if len(args) != 3 {
@@ -1934,6 +2029,18 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 
 	case fnRegexpReplace:
 		return ce.evalRegexpReplace(tuple, meta, arena, semantics)
+
+	case fnMongoType:
+		return ce.evalMongoType(tuple, meta, arena, semantics)
+
+	case fnMongoMod:
+		return ce.evalMongoMod(tuple, meta, arena, semantics)
+
+	case fnMongoAll:
+		return ce.evalMongoAll(tuple, meta, arena, semantics)
+
+	case fnMongoElemMatch:
+		return ce.evalMongoElemMatch(tuple, meta, arena, semantics)
 	}
 	return NullValue(), nil
 }

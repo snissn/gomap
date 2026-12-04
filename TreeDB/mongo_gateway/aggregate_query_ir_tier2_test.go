@@ -1,0 +1,259 @@
+package mongogateway
+
+import (
+	"context"
+	"fmt"
+	"testing"
+
+	"github.com/snissn/gomap/TreeDB/collections"
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+)
+
+func TestAggregateQueryIR_Tier2MatchOperators(t *testing.T) {
+	_, client, cleanup := startOfficialDriverServerWithOptions(t, collections.CollectionOptions{
+		DocumentFormat: collections.DocumentFormatBSON,
+	})
+	defer cleanup()
+
+	ctx := context.Background()
+	coll := client.Database("app").Collection("tier2_agg")
+
+	docs := []any{
+		bson.D{
+			{Key: "_id", Value: "d1"},
+			{Key: "val", Value: "hello"},
+			{Key: "n", Value: int32(10)},
+			{Key: "tags", Value: bson.A{"go", "db", "fast"}},
+			{Key: "scores", Value: bson.A{int32(5), int32(15), int32(25)}},
+			{Key: "items", Value: bson.A{
+				bson.D{{Key: "sku", Value: "a"}, {Key: "qty", Value: int32(3)}, {Key: "meta", Value: bson.D{{Key: "tier", Value: "gold"}}}},
+				bson.D{{Key: "sku", Value: "b"}, {Key: "qty", Value: int32(1)}},
+			}},
+		},
+		bson.D{
+			{Key: "_id", Value: "d2"},
+			{Key: "val", Value: bson.A{int32(1), "nested", true}},
+			{Key: "n", Value: bson.A{int32(4), int32(13), "skip"}},
+			{Key: "tags", Value: bson.A{"go", "rust"}},
+			{Key: "scores", Value: bson.A{int32(5), int32(25)}},
+			{Key: "items", Value: bson.A{
+				bson.D{{Key: "sku", Value: "a"}, {Key: "qty", Value: int32(1)}},
+				bson.D{{Key: "sku", Value: "b"}, {Key: "qty", Value: int32(5)}},
+			}},
+		},
+		bson.D{
+			{Key: "_id", Value: "d3"},
+			{Key: "val", Value: nil},
+			{Key: "n", Value: float64(10.9)},
+			{Key: "tags", Value: "go"},
+			{Key: "scores", Value: bson.A{int32(10), int32(19)}},
+			{Key: "items", Value: bson.A{int32(1), int32(2), int32(3)}},
+		},
+		bson.D{
+			{Key: "_id", Value: "d4"},
+			{Key: "n", Value: int64(7)},
+			{Key: "tags", Value: bson.A{}},
+			{Key: "scores", Value: bson.A{int32(20), int32(30)}},
+			{Key: "items", Value: bson.A{
+				bson.D{{Key: "qty", Value: int32(4)}},
+			}},
+		},
+	}
+	if _, err := coll.InsertMany(ctx, docs); err != nil {
+		t.Fatalf("InsertMany: %v", err)
+	}
+
+	aggIDs := func(name string, matchDoc bson.D) []string {
+		t.Helper()
+		cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$match", Value: matchDoc}},
+			{{Key: "$sort", Value: bson.D{{Key: "_id", Value: 1}}}},
+			{{Key: "$project", Value: bson.D{{Key: "_id", Value: 1}}}},
+		})
+		if err != nil {
+			t.Fatalf("%s: Aggregate: %v", name, err)
+		}
+		defer cur.Close(ctx)
+		var rows []bson.M
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("%s: All: %v", name, err)
+		}
+		out := make([]string, len(rows))
+		for i, r := range rows {
+			out[i], _ = r["_id"].(string)
+		}
+		return out
+	}
+
+	assertEq := func(name string, got, want []string) {
+		t.Helper()
+		if len(got) != len(want) {
+			t.Fatalf("%s: got %v, want %v", name, got, want)
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Fatalf("%s: got %v, want %v", name, got, want)
+			}
+		}
+	}
+
+	// $type: alias, code, array of aliases/codes, array-element matching
+	assertEq("type_string", aggIDs("type_string", bson.D{{Key: "val", Value: bson.D{{Key: "$type", Value: "string"}}}}), []string{"d1", "d2"})
+	assertEq("type_array_code", aggIDs("type_array_code", bson.D{{Key: "val", Value: bson.D{{Key: "$type", Value: int32(4)}}}}), []string{"d2"})
+	assertEq("type_array_alias", aggIDs("type_array_alias", bson.D{{Key: "val", Value: bson.D{{Key: "$type", Value: "array"}}}}), []string{"d2"})
+	assertEq("type_list", aggIDs("type_list", bson.D{{Key: "val", Value: bson.D{{Key: "$type", Value: bson.A{"bool", "null"}}}}}), []string{"d2", "d3"})
+	assertEq("type_long", aggIDs("type_long", bson.D{{Key: "n", Value: bson.D{{Key: "$type", Value: "long"}}}}), []string{"d4"})
+	assertEq("type_number", aggIDs("type_number", bson.D{{Key: "n", Value: bson.D{{Key: "$type", Value: "number"}}}}), []string{"d1", "d2", "d3", "d4"})
+
+	// $mod: scalar, array element, float truncation
+	assertEq("mod_3_1", aggIDs("mod_3_1", bson.D{{Key: "n", Value: bson.D{{Key: "$mod", Value: bson.A{int32(3), int32(1)}}}}}), []string{"d1", "d2", "d3", "d4"})
+	assertEq("mod_5_0", aggIDs("mod_5_0", bson.D{{Key: "n", Value: bson.D{{Key: "$mod", Value: bson.A{int32(5), int32(0)}}}}}), []string{"d1", "d3"})
+
+	// $all: array superset, scalar match, empty, $all with $elemMatch
+	assertEq("all_go_db", aggIDs("all_go_db", bson.D{{Key: "tags", Value: bson.D{{Key: "$all", Value: bson.A{"go", "db"}}}}}), []string{"d1"})
+	assertEq("all_go", aggIDs("all_go", bson.D{{Key: "tags", Value: bson.D{{Key: "$all", Value: bson.A{"go"}}}}}), []string{"d1", "d2", "d3"})
+	assertEq("all_empty", aggIDs("all_empty", bson.D{{Key: "tags", Value: bson.D{{Key: "$all", Value: bson.A{}}}}}), nil)
+	assertEq("all_elemMatch", aggIDs("all_elemMatch", bson.D{{Key: "items", Value: bson.D{{Key: "$all", Value: bson.A{
+		bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "sku", Value: "a"}, {Key: "qty", Value: bson.D{{Key: "$gt", Value: int32(2)}}}}}},
+		bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "sku", Value: "b"}}}},
+	}}}}}), []string{"d1"})
+
+	// $elemMatch: scalar operators & document predicates & dotted path & $exists: false
+	assertEq("elemMatch_scalar", aggIDs("elemMatch_scalar", bson.D{{Key: "scores", Value: bson.D{{Key: "$elemMatch", Value: bson.D{
+		{Key: "$gte", Value: int32(10)},
+		{Key: "$lt", Value: int32(20)},
+	}}}}}), []string{"d1", "d3"})
+	assertEq("elemMatch_doc", aggIDs("elemMatch_doc", bson.D{{Key: "items", Value: bson.D{{Key: "$elemMatch", Value: bson.D{
+		{Key: "sku", Value: "a"},
+		{Key: "qty", Value: bson.D{{Key: "$gt", Value: int32(2)}}},
+	}}}}}), []string{"d1"})
+	assertEq("elemMatch_doc_dotted", aggIDs("elemMatch_doc_dotted", bson.D{{Key: "items", Value: bson.D{{Key: "$elemMatch", Value: bson.D{
+		{Key: "sku", Value: "a"},
+		{Key: "meta.tier", Value: "gold"},
+	}}}}}), []string{"d1"})
+	assertEq("elemMatch_doc_exists_false", aggIDs("elemMatch_doc_exists_false", bson.D{{Key: "items", Value: bson.D{{Key: "$elemMatch", Value: bson.D{
+		{Key: "sku", Value: bson.D{{Key: "$exists", Value: false}}},
+	}}}}}), []string{"d4"})
+	assertEq("not_mod_5_0", aggIDs("not_mod_5_0", bson.D{{Key: "n", Value: bson.D{{Key: "$not", Value: bson.D{
+		{Key: "$mod", Value: bson.A{int32(5), int32(0)}},
+	}}}}}), []string{"d2", "d4"})
+}
+
+func TestAggregateQueryIR_Tier2LateMaterializedTopN(t *testing.T) {
+	_, client, cleanup := startOfficialDriverServerWithOptions(t, collections.CollectionOptions{
+		DocumentFormat: collections.DocumentFormatBSON,
+	})
+	defer cleanup()
+
+	ctx := context.Background()
+	coll := client.Database("app").Collection("tier2_topn")
+
+	const totalDocs = 200
+	docs := make([]any, totalDocs)
+	for i := 0; i < totalDocs; i++ {
+		val := any(int32(i))
+		if i%2 == 0 {
+			val = fmt.Sprintf("str-%d", i)
+		}
+		tags := bson.A{"common"}
+		if i%3 == 0 {
+			tags = bson.A{"common", "alpha", "beta"}
+		}
+		items := bson.A{bson.D{{Key: "sku", Value: "x"}, {Key: "qty", Value: int32(1)}}}
+		if i%4 == 0 {
+			items = bson.A{bson.D{{Key: "sku", Value: "a"}, {Key: "qty", Value: int32(5)}}}
+		}
+		docs[i] = bson.D{
+			{Key: "_id", Value: fmt.Sprintf("doc-%04d", i)},
+			{Key: "val", Value: val},
+			{Key: "n", Value: int32(i)},
+			{Key: "tags", Value: tags},
+			{Key: "items", Value: items},
+			{Key: "score", Value: int32(i * 10)},
+			{Key: "payload", Value: fmt.Sprintf("heavy-payload-%04d", i)},
+		}
+	}
+	if _, err := coll.InsertMany(ctx, docs); err != nil {
+		t.Fatalf("InsertMany: %v", err)
+	}
+
+	cases := []struct {
+		name  string
+		match bson.D
+		want  []string
+	}{
+		{
+			name:  "type",
+			match: bson.D{{Key: "val", Value: bson.D{{Key: "$type", Value: "string"}}}},
+			want:  []string{"doc-0198", "doc-0196", "doc-0194", "doc-0192", "doc-0190"},
+		},
+		{
+			name:  "mod",
+			match: bson.D{{Key: "n", Value: bson.D{{Key: "$mod", Value: bson.A{int32(10), int32(7)}}}}},
+			want:  []string{"doc-0197", "doc-0187", "doc-0177", "doc-0167", "doc-0157"},
+		},
+		{
+			name:  "all",
+			match: bson.D{{Key: "tags", Value: bson.D{{Key: "$all", Value: bson.A{"alpha", "beta"}}}}},
+			want:  []string{"doc-0198", "doc-0195", "doc-0192", "doc-0189", "doc-0186"},
+		},
+		{
+			name: "elemMatch",
+			match: bson.D{{Key: "items", Value: bson.D{{Key: "$elemMatch", Value: bson.D{
+				{Key: "sku", Value: "a"},
+				{Key: "qty", Value: bson.D{{Key: "$gt", Value: int32(2)}}},
+			}}}}},
+			want: []string{"doc-0196", "doc-0192", "doc-0188", "doc-0184", "doc-0180"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pipeline := bson.A{
+				bson.D{{Key: "$match", Value: tc.match}},
+				bson.D{{Key: "$sort", Value: bson.D{{Key: "score", Value: -1}}}},
+				bson.D{{Key: "$limit", Value: 5}},
+			}
+
+			var explainDoc bson.M
+			err := client.Database("app").RunCommand(ctx, bson.D{
+				{Key: "explain", Value: bson.D{
+					{Key: "aggregate", Value: "tier2_topn"},
+					{Key: "pipeline", Value: pipeline},
+					{Key: "cursor", Value: bson.D{}},
+				}},
+				{Key: "verbosity", Value: "executionStats"},
+			}).Decode(&explainDoc)
+			if err != nil {
+				t.Fatalf("explain: %v", err)
+			}
+			qp := bsonDocToMap(t, explainDoc["queryPlanner"])
+			if qp["treedbQueryRoute"] != "late_materialized_topn" {
+				t.Fatalf("treedbQueryRoute = %v, want late_materialized_topn", qp["treedbQueryRoute"])
+			}
+			es := bsonDocToMap(t, explainDoc["executionStats"])
+			if got := toInt64Test(es["fullDocsMaterialized"]); got > 5 {
+				t.Fatalf("fullDocsMaterialized = %d, want <= 5 (limit)", got)
+			}
+
+			cur, err := coll.Aggregate(ctx, pipeline)
+			if err != nil {
+				t.Fatalf("Aggregate: %v", err)
+			}
+			defer cur.Close(ctx)
+			var rows []bson.M
+			if err := cur.All(ctx, &rows); err != nil {
+				t.Fatalf("All: %v", err)
+			}
+			if len(rows) != len(tc.want) {
+				t.Fatalf("got %d rows, want %d", len(rows), len(tc.want))
+			}
+			for i, wantID := range tc.want {
+				if gotID, _ := rows[i]["_id"].(string); gotID != wantID {
+					t.Fatalf("row[%d]._id = %q, want %q", i, gotID, wantID)
+				}
+			}
+		})
+	}
+}

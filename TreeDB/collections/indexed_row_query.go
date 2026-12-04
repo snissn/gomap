@@ -342,6 +342,78 @@ func (c *Collection) QueryRowsWithIndexes(ctx context.Context, req IndexedRowQue
 	return res, err
 }
 
+// QueryRowsWithIndexes evaluates secondary index predicates and resolves
+// matching rows against this view's pinned snapshot without acquiring a new
+// snapshot or observing concurrent writes committed after OpenCollectionReadView.
+func (v *CollectionReadView) QueryRowsWithIndexes(ctx context.Context, req IndexedRowQueryRequest) (IndexedRowQueryResult, error) {
+	if v == nil || v.collection == nil {
+		return IndexedRowQueryResult{}, errCollectionNil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return IndexedRowQueryResult{}, err
+	}
+	if len(req.Predicates) == 0 {
+		return IndexedRowQueryResult{}, errors.New("collections: QueryRowsWithIndexes requires at least one predicate")
+	}
+	if req.Offset < 0 {
+		return IndexedRowQueryResult{}, errors.New("collections: QueryRowsWithIndexes offset cannot be negative")
+	}
+	if req.Limit < 0 {
+		return IndexedRowQueryResult{}, errors.New("collections: QueryRowsWithIndexes limit cannot be negative")
+	}
+	if len(req.OrderBy) > 0 || req.Offset > 0 {
+		return IndexedRowQueryResult{}, errors.New("collections: CollectionReadView.QueryRowsWithIndexes does not support OrderBy or Offset")
+	}
+	combinator := req.Combinator
+	if combinator == "" {
+		combinator = IndexedPredicateAnd
+	}
+	if combinator != IndexedPredicateAnd && combinator != IndexedPredicateOr {
+		return IndexedRowQueryResult{}, fmt.Errorf("collections: unsupported predicate combinator %q", combinator)
+	}
+	var compiledResidual *compiledPartialFilter
+	if req.ResidualFilter != nil {
+		var err error
+		compiledResidual, err = compilePartialFilter(req.ResidualFilter)
+		if err != nil {
+			return IndexedRowQueryResult{}, fmt.Errorf("collections: invalid residual filter: %w", err)
+		}
+	}
+	allFields := make([]string, 0, len(req.ProjectFields)+4)
+	fieldToSlot := make(map[string]int, len(req.ProjectFields)+4)
+	for _, f := range req.ProjectFields {
+		if _, exists := fieldToSlot[f]; !exists {
+			fieldToSlot[f] = len(allFields)
+			allFields = append(allFields, f)
+		}
+	}
+	if compiledResidual != nil {
+		for _, cond := range compiledResidual.conditions {
+			if _, exists := fieldToSlot[cond.field]; !exists {
+				fieldToSlot[cond.field] = len(allFields)
+				allFields = append(allFields, cond.field)
+			}
+		}
+	}
+	if v.nativeRead != nil {
+		if v.closed {
+			return IndexedRowQueryResult{}, backenddb.ErrClosed
+		}
+		res, _, err := v.collection.queryNativeReadRowsWithIndexes(ctx, v.nativeRead, req, combinator, compiledResidual, allFields, fieldToSlot, nil)
+		return res, err
+	}
+	if err := v.validateOpen(); err != nil {
+		return IndexedRowQueryResult{}, err
+	}
+	endForegroundRead := v.beginForegroundRead()
+	defer endForegroundRead()
+	res, _, err := v.collection.queryLegacySnapshotRowsWithIndexes(ctx, v.snapshot, v.catalog, nil, nil, req, combinator, compiledResidual, allFields, fieldToSlot, nil)
+	return res, err
+}
+
 func (c *Collection) queryRowsWithIndexesWithOrder(
 	ctx context.Context,
 	req IndexedRowQueryRequest,
@@ -433,6 +505,19 @@ func (c *Collection) queryNativeRowsWithIndexes(
 		return res, nil, err
 	}
 	defer func() { resultErr = errors.Join(resultErr, r.Close()) }()
+	return c.queryNativeReadRowsWithIndexes(ctx, r, req, combinator, compiledResidual, allFields, fieldToSlot, orderFields)
+}
+
+func (c *Collection) queryNativeReadRowsWithIndexes(
+	ctx context.Context,
+	r *NativeJSONRead,
+	req IndexedRowQueryRequest,
+	combinator IndexedPredicateCombinator,
+	compiledResidual *compiledPartialFilter,
+	allFields []string,
+	fieldToSlot map[string]int,
+	orderFields []string,
+) (res IndexedRowQueryResult, orderKeys [][]ProjectedScalar, resultErr error) {
 	r.mu.Lock()
 	if r.capture == nil || r.failure != nil || r.closing || r.visits == ^uint32(0) {
 		r.mu.Unlock()
@@ -697,7 +782,22 @@ func (c *Collection) queryLegacyRowsWithIndexesOnce(
 	if catalog == nil {
 		return res, nil, errCollectionNotFound
 	}
+	return c.queryLegacySnapshotRowsWithIndexes(ctx, snap, catalog, domain, unlockDomain, req, combinator, compiledResidual, allFields, fieldToSlot, orderFields)
+}
 
+func (c *Collection) queryLegacySnapshotRowsWithIndexes(
+	ctx context.Context,
+	snap *backenddb.Snapshot,
+	catalog *collectionCatalog,
+	domain *collectionWriteDomain,
+	unlockDomain func(),
+	req IndexedRowQueryRequest,
+	combinator IndexedPredicateCombinator,
+	compiledResidual *compiledPartialFilter,
+	allFields []string,
+	fieldToSlot map[string]int,
+	orderFields []string,
+) (res IndexedRowQueryResult, orderKeys [][]ProjectedScalar, resultErr error) {
 	// 1. Evaluate all secondary index predicates at this single snapshot.
 	sets := make([]SortedDocIDSet, len(req.Predicates))
 	for i, pred := range req.Predicates {
@@ -807,8 +907,13 @@ func (c *Collection) queryLegacyRowsWithIndexesOnce(
 
 	// Release domain.mu before constructing RowFieldProjector so template-v1
 	// buffer cloning never re-enters domain.mu.RLock while a writer is queued.
-	unlockDomain()
-	var projector *RowFieldProjector
+	if unlockDomain != nil {
+		unlockDomain()
+	}
+	var (
+		projector *RowFieldProjector
+		err       error
+	)
 	if len(allFields) > 0 {
 		projector, err = c.newRowFieldProjectorWithSnapshot(allFields, RowFieldProjectorOptions{}, snap, catalog)
 		if err != nil {

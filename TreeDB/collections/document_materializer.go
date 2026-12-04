@@ -218,6 +218,44 @@ func (v *CollectionReadView) Meta() (CollectionMeta, error) {
 	return *v.catalog.meta.copy(), nil
 }
 
+// GetIntoWithFormat reads one document by primary ID into dst from this view's
+// pinned snapshot and returns the collection's DocumentFormat from the same
+// captured catalog.
+func (v *CollectionReadView) GetIntoWithFormat(documentID []byte, dst []byte) ([]byte, DocumentFormat, bool, error) {
+	if len(documentID) == 0 {
+		return dst[:0], "", false, errors.New("collections: document id cannot be empty")
+	}
+	if v != nil && v.nativeRead != nil {
+		if v.closed {
+			return dst[:0], "", false, backenddb.ErrClosed
+		}
+		return v.nativeRead.getIntoWithFormat(documentID, dst)
+	}
+	if err := v.validateOpen(); err != nil {
+		return dst[:0], "", false, err
+	}
+	endForegroundRead := v.beginForegroundRead()
+	defer endForegroundRead()
+	format := v.catalog.meta.Options.DocumentFormat
+	value, found, err := collectionGetAppendAtCatalogRoot(v.snapshot, v.catalog, v.catalog.primaryRootName, documentID, dst)
+	if err != nil || !found {
+		return value, format, found, err
+	}
+	if !columnStoreCanReconstructDocument(v.catalog.meta) {
+		return value, format, true, nil
+	}
+	var reconstructed []byte
+	if v.catalog.rootID(collectionColumnRowLocatorRootName(v.catalog.meta.Name)) != 0 && v.catalog.meta.Options.ColumnStore.ActiveManifest.Format != columnSourceDirectoryFormatV2 {
+		reconstructed, err = v.materializeRetainedTypedDocument(documentID, value)
+	} else {
+		reconstructed, err = v.collection.reconstructColumnDocumentAtSnapshot(v.snapshot, v.catalog, documentID, value)
+	}
+	if err != nil {
+		return dst[:0], format, false, err
+	}
+	return append(dst[:0], reconstructed...), format, true, nil
+}
+
 // VisitIndexValueIDs visits every ID equal to value in the captured scalar
 // index. IDs are borrowed until the callback returns. Callback errors stop the
 // scan and are returned; a missing index is an error, not an empty result.

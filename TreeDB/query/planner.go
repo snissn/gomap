@@ -244,6 +244,12 @@ func Compile(col *collections.Collection, resolver CollectionResolver, plan Quer
 			if metaArgNeedsFullDoc(e, cp.opts.Params) {
 				cp.needsFullDoc = true
 			}
+			if isMongoElemMatchFuncName(e.FuncName) {
+				if len(e.Args) > 0 {
+					discoverFields(e.Args[0])
+				}
+				return
+			}
 			for _, a := range e.Args {
 				discoverFields(a)
 			}
@@ -1755,6 +1761,9 @@ func exprRefsFieldName(e *Expr, name string) bool {
 	}
 	if exprRefsFieldName(e.Left, name) || exprRefsFieldName(e.Right, name) || exprRefsFieldName(e.Child, name) {
 		return true
+	}
+	if e.Kind == ExprFunc && isMongoElemMatchFuncName(e.FuncName) {
+		return len(e.Args) > 0 && exprRefsFieldName(e.Args[0], name)
 	}
 	for _, a := range e.Args {
 		if exprRefsFieldName(a, name) {

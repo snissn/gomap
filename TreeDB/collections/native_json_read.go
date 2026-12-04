@@ -561,6 +561,73 @@ func (r *NativeJSONRead) Get(id []byte) ([]byte, error) {
 	return r.getAdmitted(id, nil)
 }
 
+// getIntoWithFormat reads one document into dst using this pinned native read
+// snapshot without acquiring a new capture.
+func (r *NativeJSONRead) getIntoWithFormat(id, dst []byte) ([]byte, DocumentFormat, bool, error) {
+	if r == nil {
+		return dst[:0], "", false, backenddb.ErrClosed
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.capture == nil || r.failure != nil || r.closing {
+		return dst[:0], "", false, backenddb.ErrClosed
+	}
+	format := r.meta.Options.DocumentFormat
+	typed := nativeTypedMeta(r.meta)
+	if value, handled, err := r.pendingTypedValueLocked(id, typed, nil); handled {
+		if err != nil {
+			if errors.Is(err, tree.ErrKeyNotFound) {
+				return dst[:0], format, false, nil
+			}
+			return dst[:0], format, false, err
+		}
+		if value == nil {
+			return dst[:0], format, false, nil
+		}
+		return append(dst[:0], value...), format, true, nil
+	}
+	if r.domain.domain == nil {
+		return dst[:0], format, false, nil
+	}
+	entry, _, err := r.lookupEntry(id, false)
+	if err != nil {
+		if errors.Is(err, tree.ErrKeyNotFound) {
+			return dst[:0], format, false, nil
+		}
+		return dst[:0], format, false, err
+	}
+	if entry.Flags&node.FlagTombstone != 0 {
+		return dst[:0], format, false, nil
+	}
+	var out []byte
+	if entry.Flags&node.FlagPointer != 0 {
+		if physical, ok := r.capture.(interface {
+			NativeValueAtPointerInto(page.ValuePtr, []byte, func(uint64) error) ([]byte, error)
+		}); ok {
+			out, err = physical.NativeValueAtPointerInto(entry.ValuePtr, dst[:0], nil)
+		} else {
+			var val []byte
+			val, err = r.readValue(entry.ValuePtr, nil)
+			if err == nil {
+				out = append(dst[:0], val...)
+			}
+		}
+		if err != nil {
+			return dst[:0], format, false, err
+		}
+	} else {
+		out = append(dst[:0], entry.Value...)
+	}
+	if nativeColumnNeedsReconstruct(&r.meta) {
+		reconstructed, rerr := r.reconstructColumnDocument(id, out)
+		if rerr != nil {
+			return dst[:0], format, false, rerr
+		}
+		out = append(dst[:0], reconstructed...)
+	}
+	return out, format, true, nil
+}
+
 // Internal ordinary readers retain their independent output on the enclosing
 // operation's original receipt. Public Get keeps its caller-owned output contract.
 func (r *NativeJSONRead) getAdmitted(id []byte, admitOutput func(uint64) error) ([]byte, error) {
