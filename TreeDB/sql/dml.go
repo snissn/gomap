@@ -627,6 +627,8 @@ func buildTemplateV1Patches(ops []compiledUpdateOp) ([]collections.TemplateV1Fie
 				patches = append(patches, collections.PatchSetBool(op.Path, op.Val.Bool))
 			case query.KindInt64:
 				patches = append(patches, collections.PatchSetInt64(op.Path, op.Val.I64))
+			case query.KindUint64:
+				patches = append(patches, collections.PatchSetUint64(op.Path, op.Val.U64))
 			case query.KindFloat64:
 				patches = append(patches, collections.PatchSetFloat64(op.Path, op.Val.F64))
 			case query.KindString:
@@ -1166,6 +1168,8 @@ func queryValueToIDBytes(v query.Value) ([]byte, error) {
 		return append([]byte(nil), v.Bytes...), nil
 	case query.KindInt64:
 		return []byte(fmt.Sprintf("%d", v.I64)), nil
+	case query.KindUint64:
+		return []byte(fmt.Sprintf("%d", v.U64)), nil
 	default:
 		return nil, fmt.Errorf("%w: _id must be string, bytes, or integer", ErrSyntax)
 	}
@@ -1179,6 +1183,8 @@ func queryValueToGo(v query.Value) any {
 		return v.Bool
 	case query.KindInt64:
 		return v.I64
+	case query.KindUint64:
+		return v.U64
 	case query.KindFloat64:
 		return v.F64
 	case query.KindString:
@@ -1626,6 +1632,11 @@ func evalExprToRowValue(expr Expr, params []ParamValue, col collections.RowColum
 		switch v.Kind {
 		case query.KindInt64:
 			return collections.RowInt64(v.I64), nil
+		case query.KindUint64:
+			if v.U64 > math.MaxInt64 {
+				return collections.RowValue{}, fmt.Errorf("treedb/sql: column %q int64 overflow", col.Name)
+			}
+			return collections.RowInt64(int64(v.U64)), nil
 		default:
 			return collections.RowValue{}, fmt.Errorf("treedb/sql: column %q requires int64", col.Name)
 		}
@@ -1636,6 +1647,8 @@ func evalExprToRowValue(expr Expr, params []ParamValue, col collections.RowColum
 				return collections.RowValue{}, fmt.Errorf("treedb/sql: column %q requires non-negative uint64", col.Name)
 			}
 			return collections.RowUint64(uint64(v.I64)), nil
+		case query.KindUint64:
+			return collections.RowUint64(v.U64), nil
 		default:
 			return collections.RowValue{}, fmt.Errorf("treedb/sql: column %q requires uint64", col.Name)
 		}
@@ -1645,6 +1658,8 @@ func evalExprToRowValue(expr Expr, params []ParamValue, col collections.RowColum
 			return collections.RowFloat64(v.F64), nil
 		case query.KindInt64:
 			return collections.RowFloat64(float64(v.I64)), nil
+		case query.KindUint64:
+			return collections.RowFloat64(float64(v.U64)), nil
 		default:
 			return collections.RowValue{}, fmt.Errorf("treedb/sql: column %q requires float64", col.Name)
 		}

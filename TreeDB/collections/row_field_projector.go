@@ -31,6 +31,7 @@ const (
 	ProjectedScalarString
 	ProjectedScalarOther
 	ProjectedScalarBytes
+	ProjectedScalarUint64
 )
 
 // ProjectedScalar holds one field value projected from a stored document.
@@ -41,6 +42,7 @@ type ProjectedScalar struct {
 	Kind    ProjectedScalarKind
 	Bool    bool
 	Int64   int64
+	Uint64  uint64
 	Float64 float64
 	Bytes   []byte
 }
@@ -1335,15 +1337,14 @@ func (p *RowFieldProjector) extractTemplateV1Value(raw []byte, pos *int, child *
 		}
 		u := binary.LittleEndian.Uint64(raw[*pos:])
 		*pos += 8
-		// ProjectedScalarKind is shared with query.Kind and nativewire Tier-1
-		// codecs (which carry int64 and float64 scalars, not a separate uint64
-		// tag). Project exact int64 up to math.MaxInt64 and fall back to
-		// float64 above math.MaxInt64; exact full-width uint64 reads use GetRow.
+		// Project exact int64 up to math.MaxInt64 and lossless ProjectedScalarUint64
+		// above math.MaxInt64 so comparisons, grouping, and BSONOrderedV2 index
+		// pushdown preserve full 64-bit unsigned precision without float64 rounding.
 		var sc ProjectedScalar
 		if u <= math.MaxInt64 {
 			sc = ProjectedScalar{Kind: ProjectedScalarInt64, Int64: int64(u)}
 		} else {
-			sc = ProjectedScalar{Kind: ProjectedScalarFloat64, Float64: float64(u)}
+			sc = ProjectedScalar{Kind: ProjectedScalarUint64, Uint64: u}
 		}
 		for _, slot := range child.slotIndices {
 			out[slot] = sc

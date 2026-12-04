@@ -1477,6 +1477,11 @@ func projectedScalarAsInt64(sc ProjectedScalar) (int64, bool) {
 	switch sc.Kind {
 	case ProjectedScalarInt64:
 		return sc.Int64, true
+	case ProjectedScalarUint64:
+		if sc.Uint64 <= math.MaxInt64 {
+			return int64(sc.Uint64), true
+		}
+		return 0, false
 	case ProjectedScalarFloat64:
 		f := sc.Float64
 		if math.IsNaN(f) || math.IsInf(f, 0) || f < -9223372036854775808.0 || f >= 9223372036854775808.0 || math.Trunc(f) != f {

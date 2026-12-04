@@ -20,6 +20,7 @@ type CoveringIndexValue struct {
 	Kind            ProjectedScalarKind
 	Bool            bool
 	Int64           int64
+	Uint64          uint64
 	Float64         float64
 	String          string
 	Timestamp       int64 // unix milliseconds for BSON DateTime/Timestamp values
@@ -59,6 +60,8 @@ func (v CoveringIndexValue) equal(other CoveringIndexValue) bool {
 		return v.Bool == other.Bool
 	case ProjectedScalarInt64:
 		return v.Int64 == other.Int64
+	case ProjectedScalarUint64:
+		return v.Uint64 == other.Uint64
 	case ProjectedScalarFloat64:
 		if math.IsNaN(v.Float64) && math.IsNaN(other.Float64) {
 			return true
@@ -182,6 +185,8 @@ func coveringNumericDecimal(v CoveringIndexValue) (normalizedDecimal, bool) {
 	switch v.Kind {
 	case ProjectedScalarInt64:
 		return parseNormalizedDecimal(strconv.FormatInt(v.Int64, 10))
+	case ProjectedScalarUint64:
+		return parseNormalizedDecimal(strconv.FormatUint(v.Uint64, 10))
 	case ProjectedScalarFloat64:
 		if math.IsNaN(v.Float64) || math.IsInf(v.Float64, 0) {
 			return normalizedDecimal{}, false
@@ -280,7 +285,7 @@ func coveringValueTypeRank(v CoveringIndexValue) int {
 		return 0
 	case ProjectedScalarNull:
 		return 1
-	case ProjectedScalarInt64, ProjectedScalarFloat64:
+	case ProjectedScalarInt64, ProjectedScalarUint64, ProjectedScalarFloat64:
 		return 2
 	case ProjectedScalarString:
 		return 3
@@ -316,6 +321,27 @@ func compareCoveringIndexValues(a, b CoveringIndexValue) (int, bool) {
 				return 1, true
 			}
 			return 0, true
+		}
+		if a.Kind == ProjectedScalarUint64 && b.Kind == ProjectedScalarUint64 {
+			if a.Uint64 < b.Uint64 {
+				return -1, true
+			}
+			if a.Uint64 > b.Uint64 {
+				return 1, true
+			}
+			return 0, true
+		}
+		if a.Kind == ProjectedScalarInt64 && b.Kind == ProjectedScalarUint64 {
+			return lmCompareInt64Uint64(a.Int64, b.Uint64), true
+		}
+		if a.Kind == ProjectedScalarUint64 && b.Kind == ProjectedScalarInt64 {
+			return -lmCompareInt64Uint64(b.Int64, a.Uint64), true
+		}
+		if a.Kind == ProjectedScalarUint64 && b.Kind == ProjectedScalarFloat64 {
+			return lmCompareUint64Float64(a.Uint64, b.Float64), true
+		}
+		if a.Kind == ProjectedScalarFloat64 && b.Kind == ProjectedScalarUint64 {
+			return -lmCompareUint64Float64(b.Uint64, a.Float64), true
 		}
 		if a.Kind == ProjectedScalarFloat64 && b.Kind == ProjectedScalarFloat64 {
 			aNaN, bNaN := math.IsNaN(a.Float64), math.IsNaN(b.Float64)
@@ -992,6 +1018,15 @@ func decodeBSONIndexKeyValueV2(encoded []byte) (CoveringIndexValue, int, error) 
 		if i, ok := parseCanonicalDecimalInt64(decoded.Canonical); ok {
 			return CoveringIndexValue{Kind: ProjectedScalarInt64, Int64: i}, consumed, nil
 		}
+		if u, ok := parseCanonicalDecimalUint64(decoded.Canonical); ok {
+			return CoveringIndexValue{
+				Kind:      ProjectedScalarUint64,
+				Uint64:    u,
+				Float64:   float64(u),
+				IsDecimal: true,
+				Decimal:   decoded.Canonical,
+			}, consumed, nil
+		}
 		f, err := strconv.ParseFloat(decoded.Canonical, 64)
 		if err != nil && !errors.Is(err, strconv.ErrRange) {
 			return CoveringIndexValue{}, 0, err
@@ -1005,6 +1040,102 @@ func decodeBSONIndexKeyValueV2(encoded []byte) (CoveringIndexValue, int, error) 
 	default:
 		return CoveringIndexValue{}, 0, errBSONIndexKeyV2Malformed
 	}
+}
+
+// parseCanonicalDecimalUint64 parses an exact uint64 from decimal or scientific
+// notation (such as "9223372036854775809e0" or "1.8446744073709551615e19")
+// without rounding through float64.
+func parseCanonicalDecimalUint64(s string) (uint64, bool) {
+	if len(s) == 0 {
+		return 0, false
+	}
+	switch s[0] {
+	case '-':
+		return 0, false
+	case '+':
+		s = s[1:]
+	}
+	if len(s) == 0 {
+		return 0, false
+	}
+	mantissa := s
+	exp := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] == 'e' || s[i] == 'E' {
+			mantissa = s[:i]
+			parsedExp, err := strconv.Atoi(s[i+1:])
+			if err != nil {
+				return 0, false
+			}
+			exp = parsedExp
+			break
+		}
+	}
+	if len(mantissa) == 0 {
+		return 0, false
+	}
+	var digits [21]byte
+	nDigits := 0
+	pendingZeros := 0
+	dotSeen := false
+	fracDigits := 0
+	for i := 0; i < len(mantissa); i++ {
+		ch := mantissa[i]
+		if ch == '.' {
+			if dotSeen {
+				return 0, false
+			}
+			dotSeen = true
+			continue
+		}
+		if ch < '0' || ch > '9' {
+			return 0, false
+		}
+		if dotSeen {
+			fracDigits++
+		}
+		if ch == '0' {
+			if nDigits > 0 {
+				pendingZeros++
+			}
+			continue
+		}
+		if nDigits+pendingZeros+1 > 20 {
+			return 0, false
+		}
+		for pendingZeros > 0 {
+			digits[nDigits] = '0'
+			nDigits++
+			pendingZeros--
+		}
+		digits[nDigits] = ch
+		nDigits++
+	}
+	if nDigits == 0 {
+		return 0, true
+	}
+	trailingZeros := pendingZeros + exp - fracDigits
+	if trailingZeros < 0 {
+		return 0, false
+	}
+	if nDigits+trailingZeros > 20 {
+		return 0, false
+	}
+	var val uint64
+	for i := 0; i < nDigits; i++ {
+		d := uint64(digits[i] - '0')
+		if val > (math.MaxUint64-d)/10 {
+			return 0, false
+		}
+		val = val*10 + d
+	}
+	for i := 0; i < trailingZeros; i++ {
+		if val > math.MaxUint64/10 {
+			return 0, false
+		}
+		val *= 10
+	}
+	return val, true
 }
 
 // parseCanonicalDecimalInt64 parses an exact int64 from decimal or scientific

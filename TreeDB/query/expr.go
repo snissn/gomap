@@ -775,6 +775,8 @@ func valueTruthyWith(v Value, semantics NullSemantics) bool {
 		return v.Bool
 	case KindInt64:
 		return v.I64 != 0
+	case KindUint64:
+		return v.U64 != 0
 	case KindFloat64:
 		if semantics == NullSemanticsMongo {
 			return v.F64 != 0
@@ -824,6 +826,14 @@ func (ce *CompiledExpr) evalUnary(tuple []Value, meta RowMeta, arena *ByteArena,
 		switch v.Kind {
 		case KindInt64:
 			return Int64Value(-v.I64), nil
+		case KindUint64:
+			if v.U64 <= math.MaxInt64 {
+				return Int64Value(-int64(v.U64)), nil
+			}
+			if v.U64 == uint64(1)<<63 {
+				return Int64Value(math.MinInt64), nil
+			}
+			return Float64Value(-float64(v.U64)), nil
 		case KindFloat64:
 			return Float64Value(-v.F64), nil
 		default:
@@ -1391,6 +1401,8 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 			case KindString:
 			case KindInt64:
 				v = StringValue(strconv.FormatInt(v.I64, 10))
+			case KindUint64:
+				v = StringValue(strconv.FormatUint(v.U64, 10))
 			case KindFloat64:
 				switch {
 				case math.IsNaN(v.F64):
@@ -1588,6 +1600,8 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 				return Int64Value(-v.I64), nil
 			}
 			return v, nil
+		case KindUint64:
+			return v, nil
 		case KindFloat64:
 			return Float64Value(math.Abs(v.F64)), nil
 		default:
@@ -1760,6 +1774,17 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 		case KindInt64:
 			var tmp [24]byte
 			b := strconv.AppendInt(tmp[:0], v.I64, 10)
+			if arena == nil {
+				return StringBytesValue(bytes.Clone(b)), nil
+			}
+			cp, err := arena.CopyBytes(b)
+			if err != nil {
+				return Value{}, err
+			}
+			return StringBytesValue(cp), nil
+		case KindUint64:
+			var tmp [24]byte
+			b := strconv.AppendUint(tmp[:0], v.U64, 10)
 			if arena == nil {
 				return StringBytesValue(bytes.Clone(b)), nil
 			}
@@ -1944,6 +1969,8 @@ func evalCastValue(v Value, target string, arena *ByteArena) (Value, error) {
 		switch v.Kind {
 		case KindInt64:
 			return v, nil
+		case KindUint64:
+			return Int64Value(int64(v.U64)), nil
 		case KindFloat64:
 			return Int64Value(int64(v.F64)), nil
 		case KindBool:
@@ -1966,6 +1993,8 @@ func evalCastValue(v Value, target string, arena *ByteArena) (Value, error) {
 			return v, nil
 		case KindInt64:
 			return Float64Value(float64(v.I64)), nil
+		case KindUint64:
+			return Float64Value(float64(v.U64)), nil
 		case KindBool:
 			if v.Bool {
 				return Float64Value(1), nil
@@ -1992,6 +2021,8 @@ func evalCastValue(v Value, target string, arena *ByteArena) (Value, error) {
 			return v, nil
 		case KindInt64:
 			return BoolValue(v.I64 != 0), nil
+		case KindUint64:
+			return BoolValue(v.U64 != 0), nil
 		case KindFloat64:
 			return BoolValue(v.F64 != 0 && !math.IsNaN(v.F64)), nil
 		case KindString:

@@ -83,6 +83,11 @@ func (v FieldValue) Any() any {
 		return v.Float64
 	case FieldValueString:
 		return v.Str
+	case FieldValueBytes:
+		if v.Bytes == nil {
+			return []byte{}
+		}
+		return v.Bytes
 	case FieldValueDateTime:
 		return time.UnixMilli(v.Int64).UTC()
 	case FieldValueObjectID:
@@ -1071,9 +1076,6 @@ func planFilterIndexScan(meta CollectionMeta, filter DocumentFilter, maxScan int
 	// Group predicates by field and intersect lower/upper bounds on the same field.
 	for _, idx := range meta.Indexes {
 		if !isAscendingSingleFieldIndex(idx, "") {
-			continue
-		}
-		if isRowSchemaBytesColumn(meta, singleFieldIndexTarget(idx)) {
 			continue
 		}
 		preds := filter.Predicates

@@ -1,0 +1,257 @@
+package query_test
+
+import (
+	"context"
+	"math"
+	"testing"
+
+	"github.com/snissn/gomap/TreeDB/collections"
+	"github.com/snissn/gomap/TreeDB/query"
+)
+
+func TestUint64ComparisonsAndHashExact(t *testing.T) {
+	u1 := query.Uint64Value(uint64(math.MaxInt64) + 1) // 2^63
+	u2 := query.Uint64Value(uint64(math.MaxInt64) + 2) // 2^63 + 1
+	u3 := query.Uint64Value(uint64(math.MaxInt64) + 3) // 2^63 + 2
+	uMax := query.Uint64Value(math.MaxUint64)
+	f2p63 := query.Float64Value(float64(uint64(1) << 63))
+	f2p64 := query.Float64Value(float64(math.MaxUint64)) // rounds to 2^64
+
+	// 2^63+1 != 2^63+2 and 2^63+1 < 2^63+2
+	if cmp, ok := query.CompareValues(u2, u3, query.NullSemanticsSQL); !ok || cmp != -1 {
+		t.Fatalf("CompareValues(2^63+1, 2^63+2) = (%d, %v), want (-1, true)", cmp, ok)
+	}
+	// uint64(2^63+1) > float64(2^63)
+	if cmp, ok := query.CompareValues(u2, f2p63, query.NullSemanticsSQL); !ok || cmp != 1 {
+		t.Fatalf("CompareValues(uint64(2^63+1), float64(2^63)) = (%d, %v), want (1, true)", cmp, ok)
+	}
+	if cmp, ok := query.CompareValues(f2p63, u2, query.NullSemanticsSQL); !ok || cmp != -1 {
+		t.Fatalf("CompareValues(float64(2^63), uint64(2^63+1)) = (%d, %v), want (-1, true)", cmp, ok)
+	}
+	// uint64(2^63) == float64(2^63) and identical hash
+	if cmp, ok := query.CompareValues(u1, f2p63, query.NullSemanticsSQL); !ok || cmp != 0 {
+		t.Fatalf("CompareValues(uint64(2^63), float64(2^63)) = (%d, %v), want (0, true)", cmp, ok)
+	}
+	if query.HashValue(u1) != query.HashValue(f2p63) {
+		t.Fatalf("HashValue(uint64(2^63)) != HashValue(float64(2^63))")
+	}
+	// uint64(MaxUint64) < float64(2^64)
+	if cmp, ok := query.CompareValues(uMax, f2p64, query.NullSemanticsSQL); !ok || cmp != -1 {
+		t.Fatalf("CompareValues(MaxUint64, float64(2^64)) = (%d, %v), want (-1, true)", cmp, ok)
+	}
+	// int64(-1) < uint64(5)
+	if cmp, ok := query.CompareValues(query.Int64Value(-1), query.Uint64Value(5), query.NullSemanticsSQL); !ok || cmp != -1 {
+		t.Fatalf("CompareValues(int64(-1), uint64(5)) = (%d, %v), want (-1, true)", cmp, ok)
+	}
+	if cmp, ok := query.CompareValues(query.Uint64Value(5), query.Int64Value(-1), query.NullSemanticsSQL); !ok || cmp != 1 {
+		t.Fatalf("CompareValues(uint64(5), int64(-1)) = (%d, %v), want (1, true)", cmp, ok)
+	}
+	// int64(5) == uint64(5) and identical hash
+	if cmp, ok := query.CompareValues(query.Int64Value(5), query.Uint64Value(5), query.NullSemanticsSQL); !ok || cmp != 0 {
+		t.Fatalf("CompareValues(int64(5), uint64(5)) = (%d, %v), want (0, true)", cmp, ok)
+	}
+	if query.HashValue(query.Int64Value(5)) != query.HashValue(query.Uint64Value(5)) {
+		t.Fatalf("HashValue(int64(5)) != HashValue(uint64(5))")
+	}
+	// int64(MaxInt64) < uint64(MaxInt64+1)
+	if cmp, ok := query.CompareValues(query.Int64Value(math.MaxInt64), u1, query.NullSemanticsSQL); !ok || cmp != -1 {
+		t.Fatalf("CompareValues(MaxInt64, 2^63) = (%d, %v), want (-1, true)", cmp, ok)
+	}
+}
+
+func TestUint64RowSchemaFilterGroupByAndIndexPushdown(t *testing.T) {
+	ctx := context.Background()
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+
+	schema := &collections.RowSchema{
+		Columns: []collections.RowColumnDef{
+			{Name: "u", Type: collections.RowColUint64, Nullable: false},
+			{Name: "grp", Type: collections.RowColString, Nullable: false},
+		},
+	}
+	opts, err := collections.NewRowCollectionOptionsWithSchema(collections.DocumentFormatTemplateV1, schema)
+	if err != nil {
+		t.Fatalf("NewRowCollectionOptionsWithSchema: %v", err)
+	}
+
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "u64_unindexed",
+		Options: opts,
+	}); err != nil {
+		t.Fatalf("CreateCollection unindexed: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "u64_indexed",
+		Options: opts,
+		Indexes: []collections.IndexDefinition{
+			{Name: "idx_u", Field: "u", ValueType: collections.IndexValueBSONOrderedV2},
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection indexed: %v", err)
+	}
+
+	uCol, err := mgr.OpenCollection("u64_unindexed")
+	if err != nil {
+		t.Fatalf("OpenCollection unindexed: %v", err)
+	}
+	iCol, err := mgr.OpenCollection("u64_indexed")
+	if err != nil {
+		t.Fatalf("OpenCollection indexed: %v", err)
+	}
+
+	vSmall := uint64(5)
+	v2p63Plus1 := (uint64(1) << 63) + 1
+	v2p63Plus2 := (uint64(1) << 63) + 2
+	vMax := uint64(math.MaxUint64)
+
+	ids := [][]byte{[]byte("r1"), []byte("r2"), []byte("r3"), []byte("r4")}
+	rows := [][]collections.RowValue{
+		{collections.RowUint64(vSmall), collections.RowString("a")},
+		{collections.RowUint64(v2p63Plus1), collections.RowString("a")},
+		{collections.RowUint64(v2p63Plus2), collections.RowString("a")},
+		{collections.RowUint64(vMax), collections.RowString("b")},
+	}
+	if _, err := uCol.InsertRowBatch(ids, rows); err != nil {
+		t.Fatalf("InsertRowBatch unindexed: %v", err)
+	}
+	if _, err := iCol.InsertRowBatch(ids, rows); err != nil {
+		t.Fatalf("InsertRowBatch indexed: %v", err)
+	}
+
+	execPlan := func(col *collections.Collection, colName string, p query.QueryPlan) *query.QueryResult {
+		t.Helper()
+		p.CollectionName = colName
+		cp, err := query.Compile(col, mgr, p, query.QueryOptions{NullSemantics: query.NullSemanticsSQL})
+		if err != nil {
+			t.Fatalf("Compile(%s): %v", colName, err)
+		}
+		res, err := cp.Execute(ctx)
+		if err != nil {
+			t.Fatalf("Execute(%s): %v", colName, err)
+		}
+		return res
+	}
+
+	// 1. Exact equality on 2^63+1 must NOT match 2^63+2 and must push down to BSONOrderedV2 index.
+	eqPlan := query.QueryPlan{
+		Filter:      query.Eq(query.Field("u"), query.Lit(query.Uint64Value(v2p63Plus1))),
+		PostProject: []query.NamedExpr{{Name: "u", Expr: query.Field("u")}},
+	}
+	uRes := execPlan(uCol, "u64_unindexed", eqPlan)
+	iRes := execPlan(iCol, "u64_indexed", eqPlan)
+	if len(uRes.Rows) != 1 || uRes.Rows[0].Values[0].Kind != query.KindUint64 || uRes.Rows[0].Values[0].U64 != v2p63Plus1 {
+		t.Fatalf("unindexed eq got %+v, want [Uint64(%d)]", uRes.Rows, v2p63Plus1)
+	}
+	if len(iRes.Rows) != 1 || iRes.Rows[0].Values[0].Kind != query.KindUint64 || iRes.Rows[0].Values[0].U64 != v2p63Plus1 {
+		t.Fatalf("indexed eq got %+v, want [Uint64(%d)]", iRes.Rows, v2p63Plus1)
+	}
+	if iRes.Stats.Route != query.RouteIndexedRowScan && iRes.Stats.Route != query.RouteCoveringIndex {
+		t.Fatalf("expected BSONOrderedV2 index pushdown for KindUint64 eq, got route %s", iRes.Stats.Route)
+	}
+
+	// 2. uint64(2^63+1) > float64(2^63): matches 3 rows (2^63+1, 2^63+2, MaxUint64).
+	gtFloatPlan := query.QueryPlan{
+		Filter: query.Gt(query.Field("u"), query.Lit(query.Float64Value(float64(uint64(1)<<63)))),
+		GroupBy: &query.GroupBySpec{
+			Aggs: []query.AggSpec{{Name: "cnt", Op: query.AggCountStar}},
+		},
+	}
+	uGt := execPlan(uCol, "u64_unindexed", gtFloatPlan)
+	iGt := execPlan(iCol, "u64_indexed", gtFloatPlan)
+	if uGt.Rows[0].Values[0].I64 != 3 || iGt.Rows[0].Values[0].I64 != 3 {
+		t.Fatalf("gt float64(2^63) count: unindexed=%v indexed=%v want=3", uGt.Rows[0].Values[0], iGt.Rows[0].Values[0])
+	}
+
+	// 3. MIN/MAX/SUM on uint64 > MaxInt64.
+	minMaxPlan := query.QueryPlan{
+		GroupBy: &query.GroupBySpec{
+			Aggs: []query.AggSpec{
+				{Name: "mn", Op: query.AggMin, Expr: query.Field("u")},
+				{Name: "mx", Op: query.AggMax, Expr: query.Field("u")},
+			},
+		},
+	}
+	uMM := execPlan(uCol, "u64_unindexed", minMaxPlan)
+	iMM := execPlan(iCol, "u64_indexed", minMaxPlan)
+	for _, tc := range []struct {
+		name string
+		res  *query.QueryResult
+	}{{"unindexed", uMM}, {"indexed", iMM}} {
+		mn := tc.res.Rows[0].Values[0]
+		mx := tc.res.Rows[0].Values[1]
+		if mn.Kind != query.KindInt64 || mn.I64 != 5 {
+			t.Fatalf("%s MIN = %+v, want Int64(5)", tc.name, mn)
+		}
+		if mx.Kind != query.KindUint64 || mx.U64 != vMax {
+			t.Fatalf("%s MAX = %+v, want Uint64(%d)", tc.name, mx, vMax)
+		}
+	}
+
+	// Exact SUM of 5 + (2^63+1) = 2^63+6 (fits in uint64, overflows int64).
+	sumPlan := query.QueryPlan{
+		Filter: query.Lte(query.Field("u"), query.Lit(query.Uint64Value(v2p63Plus1))),
+		GroupBy: &query.GroupBySpec{
+			Aggs: []query.AggSpec{{Name: "s", Op: query.AggSum, Expr: query.Field("u")}},
+		},
+	}
+	uSum := execPlan(uCol, "u64_unindexed", sumPlan)
+	iSum := execPlan(iCol, "u64_indexed", sumPlan)
+	wantSum := vSmall + v2p63Plus1
+	for _, tc := range []struct {
+		name string
+		res  *query.QueryResult
+	}{{"unindexed", uSum}, {"indexed", iSum}} {
+		got := tc.res.Rows[0].Values[0]
+		if got.Kind != query.KindUint64 || got.U64 != wantSum {
+			t.Fatalf("%s SUM = %+v, want Uint64(%d)", tc.name, got, wantSum)
+		}
+	}
+
+	// 4. GROUP BY on u must keep 2^63+1 and 2^63+2 as distinct groups.
+	gbPlan := query.QueryPlan{
+		GroupBy: &query.GroupBySpec{
+			Keys: []query.NamedExpr{{Name: "u", Expr: query.Field("u")}},
+			Aggs: []query.AggSpec{{Name: "cnt", Op: query.AggCountStar}},
+		},
+	}
+	uGB := execPlan(uCol, "u64_unindexed", gbPlan)
+	if len(uGB.Rows) != 4 {
+		t.Fatalf("GROUP BY u rows=%d, want 4 (2^63+1 and 2^63+2 must not collide)", len(uGB.Rows))
+	}
+
+	// 5. GROUP BY canonicalization of int64(5) vs uint64(5) in schemaless TD1D collection.
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "u64_gb_canon",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatTemplateV1},
+	}); err != nil {
+		t.Fatalf("CreateCollection u64_gb_canon: %v", err)
+	}
+	cCol, err := mgr.OpenCollection("u64_gb_canon")
+	if err != nil {
+		t.Fatalf("OpenCollection u64_gb_canon: %v", err)
+	}
+	d1, err := collections.EncodeTemplateV1Document([]string{"k"}, []any{int64(5)})
+	if err != nil {
+		t.Fatalf("EncodeTemplateV1Document int64: %v", err)
+	}
+	d2, err := collections.EncodeTemplateV1Document([]string{"k"}, []any{uint64(5)})
+	if err != nil {
+		t.Fatalf("EncodeTemplateV1Document uint64: %v", err)
+	}
+	if _, err := cCol.Insert([]byte("k1"), d1); err != nil {
+		t.Fatalf("Insert k1: %v", err)
+	}
+	if _, err := cCol.Insert([]byte("k2"), d2); err != nil {
+		t.Fatalf("Insert k2: %v", err)
+	}
+	canonGB := execPlan(cCol, "u64_gb_canon", query.QueryPlan{
+		GroupBy: &query.GroupBySpec{
+			Keys: []query.NamedExpr{{Name: "k", Expr: query.Field("k")}},
+			Aggs: []query.AggSpec{{Name: "cnt", Op: query.AggCountStar}},
+		},
+	})
+	if len(canonGB.Rows) != 1 || canonGB.Rows[0].Values[1].I64 != 2 {
+		t.Fatalf("GROUP BY int64(5) vs uint64(5) got %+v, want 1 group with count=2", canonGB.Rows)
+	}
+}

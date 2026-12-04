@@ -56,6 +56,11 @@ func ScalarInt64(v int64) ProjectedScalar {
 	return ProjectedScalar{Kind: ProjectedScalarInt64, Int64: v}
 }
 
+// ScalarUint64 constructs a ProjectedScalar representing a uint64.
+func ScalarUint64(v uint64) ProjectedScalar {
+	return ProjectedScalar{Kind: ProjectedScalarUint64, Uint64: v}
+}
+
 // ScalarFloat64 constructs a ProjectedScalar representing a float64.
 func ScalarFloat64(v float64) ProjectedScalar {
 	return ProjectedScalar{Kind: ProjectedScalarFloat64, Float64: v}
@@ -370,6 +375,47 @@ func lmCompareInt64Float64(i int64, f float64) int {
 	return 0
 }
 
+func lmCompareInt64Uint64(i int64, u uint64) int {
+	if i < 0 {
+		return -1
+	}
+	ui := uint64(i)
+	if ui < u {
+		return -1
+	}
+	if ui > u {
+		return 1
+	}
+	return 0
+}
+
+func lmCompareUint64Float64(u uint64, f float64) int {
+	if math.IsNaN(f) {
+		return 1
+	}
+	if math.IsInf(f, 1) {
+		return -1
+	}
+	if math.IsInf(f, -1) || f < 0 {
+		return 1
+	}
+	if f >= 18446744073709551616.0 { // 2^64
+		return -1
+	}
+	trunc := math.Trunc(f)
+	fu := uint64(trunc)
+	if u < fu {
+		return -1
+	}
+	if u > fu {
+		return 1
+	}
+	if f > trunc {
+		return -1
+	}
+	return 0
+}
+
 func projectedScalarsEqual(a, b ProjectedScalar) bool {
 	if a.Kind == b.Kind {
 		switch a.Kind {
@@ -379,6 +425,8 @@ func projectedScalarsEqual(a, b ProjectedScalar) bool {
 			return a.Bool == b.Bool
 		case ProjectedScalarInt64:
 			return a.Int64 == b.Int64
+		case ProjectedScalarUint64:
+			return a.Uint64 == b.Uint64
 		case ProjectedScalarFloat64:
 			return a.Float64 == b.Float64
 		case ProjectedScalarString, ProjectedScalarBytes:
@@ -386,6 +434,18 @@ func projectedScalarsEqual(a, b ProjectedScalar) bool {
 		default:
 			return false
 		}
+	}
+	if a.Kind == ProjectedScalarInt64 && b.Kind == ProjectedScalarUint64 {
+		return lmCompareInt64Uint64(a.Int64, b.Uint64) == 0
+	}
+	if a.Kind == ProjectedScalarUint64 && b.Kind == ProjectedScalarInt64 {
+		return lmCompareInt64Uint64(b.Int64, a.Uint64) == 0
+	}
+	if a.Kind == ProjectedScalarUint64 && b.Kind == ProjectedScalarFloat64 {
+		return !math.IsNaN(b.Float64) && lmCompareUint64Float64(a.Uint64, b.Float64) == 0
+	}
+	if a.Kind == ProjectedScalarFloat64 && b.Kind == ProjectedScalarUint64 {
+		return !math.IsNaN(a.Float64) && lmCompareUint64Float64(b.Uint64, a.Float64) == 0
 	}
 	if a.Kind == ProjectedScalarInt64 && b.Kind == ProjectedScalarFloat64 {
 		return lmCompareInt64Float64(a.Int64, b.Float64) == 0
@@ -423,6 +483,14 @@ func compareComparableScalars(a, b ProjectedScalar) (int, bool) {
 				return 1, true
 			}
 			return 0, true
+		case ProjectedScalarUint64:
+			if a.Uint64 < b.Uint64 {
+				return -1, true
+			}
+			if a.Uint64 > b.Uint64 {
+				return 1, true
+			}
+			return 0, true
 		case ProjectedScalarFloat64:
 			if a.Float64 < b.Float64 {
 				return -1, true
@@ -437,6 +505,18 @@ func compareComparableScalars(a, b ProjectedScalar) (int, bool) {
 			return 0, false
 		}
 	}
+	if a.Kind == ProjectedScalarInt64 && b.Kind == ProjectedScalarUint64 {
+		return lmCompareInt64Uint64(a.Int64, b.Uint64), true
+	}
+	if a.Kind == ProjectedScalarUint64 && b.Kind == ProjectedScalarInt64 {
+		return -lmCompareInt64Uint64(b.Int64, a.Uint64), true
+	}
+	if a.Kind == ProjectedScalarUint64 && b.Kind == ProjectedScalarFloat64 {
+		return lmCompareUint64Float64(a.Uint64, b.Float64), true
+	}
+	if a.Kind == ProjectedScalarFloat64 && b.Kind == ProjectedScalarUint64 {
+		return -lmCompareUint64Float64(b.Uint64, a.Float64), true
+	}
 	if a.Kind == ProjectedScalarInt64 && b.Kind == ProjectedScalarFloat64 {
 		return lmCompareInt64Float64(a.Int64, b.Float64), true
 	}
@@ -450,7 +530,7 @@ func scalarSortRank(k ProjectedScalarKind) int {
 	switch k {
 	case ProjectedScalarBool:
 		return 1
-	case ProjectedScalarInt64, ProjectedScalarFloat64:
+	case ProjectedScalarInt64, ProjectedScalarUint64, ProjectedScalarFloat64:
 		return 2
 	case ProjectedScalarString:
 		return 3

@@ -29,6 +29,7 @@ const (
 	KindObject
 	KindDateTime
 	KindObjectID
+	KindUint64
 )
 
 // String returns the human-readable name of k.
@@ -42,6 +43,8 @@ func (k ValueKind) String() string {
 		return "bool"
 	case KindInt64:
 		return "int64"
+	case KindUint64:
+		return "uint64"
 	case KindFloat64:
 		return "float64"
 	case KindString:
@@ -69,6 +72,7 @@ type Value struct {
 	Kind  ValueKind
 	Bool  bool
 	I64   int64
+	U64   uint64
 	F64   float64
 	Bytes []byte
 	Elems []Value
@@ -85,6 +89,9 @@ func BoolValue(b bool) Value { return Value{Kind: KindBool, Bool: b} }
 
 // Int64Value returns a KindInt64 Value.
 func Int64Value(n int64) Value { return Value{Kind: KindInt64, I64: n} }
+
+// Uint64Value returns a KindUint64 Value.
+func Uint64Value(n uint64) Value { return Value{Kind: KindUint64, U64: n} }
 
 // DateTimeValue returns a KindDateTime Value (milliseconds since Unix epoch).
 func DateTimeValue(ms int64) Value { return Value{Kind: KindDateTime, I64: ms} }
@@ -144,11 +151,13 @@ func (v Value) AsStringUnsafe() string {
 	return unsafe.String(unsafe.SliceData(v.Bytes), len(v.Bytes))
 }
 
-// AsFloat64 converts numeric values (KindInt64, KindFloat64) to float64.
+// AsFloat64 converts numeric values (KindInt64, KindUint64, KindFloat64) to float64.
 func (v Value) AsFloat64() (float64, bool) {
 	switch v.Kind {
 	case KindInt64:
 		return float64(v.I64), true
+	case KindUint64:
+		return float64(v.U64), true
 	case KindFloat64:
 		return v.F64, true
 	default:
@@ -212,6 +221,8 @@ func ValueFromProjectedScalar(ps collections.ProjectedScalar) Value {
 		return Value{Kind: KindBool, Bool: ps.Bool}
 	case collections.ProjectedScalarInt64:
 		return Value{Kind: KindInt64, I64: ps.Int64}
+	case collections.ProjectedScalarUint64:
+		return Value{Kind: KindUint64, U64: ps.Uint64}
 	case collections.ProjectedScalarFloat64:
 		return Value{Kind: KindFloat64, F64: ps.Float64}
 	case collections.ProjectedScalarString:
@@ -234,9 +245,18 @@ func ValueFromCoveringIndexValue(cv collections.CoveringIndexValue) Value {
 	if cv.IsObjectID {
 		return StringValue(cv.String)
 	}
+	if cv.Kind == collections.ProjectedScalarUint64 {
+		if cv.Uint64 <= math.MaxInt64 {
+			return Int64Value(int64(cv.Uint64))
+		}
+		return Uint64Value(cv.Uint64)
+	}
 	if cv.IsDecimal {
 		if i64, err := strconv.ParseInt(cv.Decimal, 10, 64); err == nil {
 			return Int64Value(i64)
+		}
+		if u64, err := strconv.ParseUint(cv.Decimal, 10, 64); err == nil {
+			return Uint64Value(u64)
 		}
 		if f64, err := strconv.ParseFloat(cv.Decimal, 64); err == nil {
 			return Float64Value(f64)
@@ -252,6 +272,8 @@ func ValueFromCoveringIndexValue(cv collections.CoveringIndexValue) Value {
 		return BoolValue(cv.Bool)
 	case collections.ProjectedScalarInt64:
 		return Int64Value(cv.Int64)
+	case collections.ProjectedScalarUint64:
+		return Uint64Value(cv.Uint64)
 	case collections.ProjectedScalarFloat64:
 		return Float64Value(cv.Float64)
 	case collections.ProjectedScalarString:
@@ -274,6 +296,8 @@ func ValueToProjectedScalar(v Value) (collections.ProjectedScalar, bool) {
 		return collections.ProjectedScalar{Kind: collections.ProjectedScalarBool, Bool: v.Bool}, true
 	case KindInt64:
 		return collections.ProjectedScalar{Kind: collections.ProjectedScalarInt64, Int64: v.I64}, true
+	case KindUint64:
+		return collections.ProjectedScalar{Kind: collections.ProjectedScalarUint64, Uint64: v.U64}, true
 	case KindFloat64:
 		return collections.ProjectedScalar{Kind: collections.ProjectedScalarFloat64, Float64: v.F64}, true
 	case KindString:
@@ -295,6 +319,8 @@ func ValueToAny(v Value) any {
 		return v.Bool
 	case KindInt64:
 		return v.I64
+	case KindUint64:
+		return v.U64
 	case KindDateTime:
 		return time.UnixMilli(v.I64).UTC()
 	case KindObjectID:
@@ -370,7 +396,7 @@ func bsonTypeRankWith(k ValueKind, semantics NullSemantics) uint8 {
 	switch k {
 	case KindMissing, KindNull:
 		return 1
-	case KindInt64, KindFloat64:
+	case KindInt64, KindUint64, KindFloat64:
 		return 2
 	case KindDateTime:
 		if semantics == NullSemanticsMongo {
@@ -438,6 +464,47 @@ func compareInt64Float64(i int64, f float64) int {
 	return 0
 }
 
+func compareInt64Uint64(i int64, u uint64) int {
+	if i < 0 {
+		return -1
+	}
+	ui := uint64(i)
+	if ui < u {
+		return -1
+	}
+	if ui > u {
+		return 1
+	}
+	return 0
+}
+
+func compareUint64Float64(u uint64, f float64) int {
+	if math.IsNaN(f) {
+		return 1
+	}
+	if math.IsInf(f, 1) {
+		return -1
+	}
+	if math.IsInf(f, -1) || f < 0 {
+		return 1
+	}
+	if f >= 18446744073709551616.0 { // 2^64
+		return -1
+	}
+	trunc := math.Trunc(f)
+	fu := uint64(trunc)
+	if u < fu {
+		return -1
+	}
+	if u > fu {
+		return 1
+	}
+	if f > trunc {
+		return -1
+	}
+	return 0
+}
+
 func compareNumbers(a, b Value) int {
 	aInt := a.Kind == KindInt64 || a.Kind == KindDateTime
 	bInt := b.Kind == KindInt64 || b.Kind == KindDateTime
@@ -449,6 +516,27 @@ func compareNumbers(a, b Value) int {
 			return 1
 		}
 		return 0
+	}
+	if a.Kind == KindUint64 && b.Kind == KindUint64 {
+		if a.U64 < b.U64 {
+			return -1
+		}
+		if a.U64 > b.U64 {
+			return 1
+		}
+		return 0
+	}
+	if aInt && b.Kind == KindUint64 {
+		return compareInt64Uint64(a.I64, b.U64)
+	}
+	if a.Kind == KindUint64 && bInt {
+		return -compareInt64Uint64(b.I64, a.U64)
+	}
+	if a.Kind == KindUint64 && b.Kind == KindFloat64 {
+		return compareUint64Float64(a.U64, b.F64)
+	}
+	if a.Kind == KindFloat64 && b.Kind == KindUint64 {
+		return -compareUint64Float64(b.U64, a.F64)
 	}
 	if aInt && b.Kind == KindFloat64 {
 		return compareInt64Float64(a.I64, b.F64)
@@ -706,6 +794,15 @@ func HashValue(v Value) uint64 {
 		buf[0] = 2
 		binary.LittleEndian.PutUint64(buf[1:9], uint64(v.I64))
 		return xxh3.Hash(buf[:9])
+	case KindUint64:
+		if v.U64 <= math.MaxInt64 {
+			buf[0] = 2
+			binary.LittleEndian.PutUint64(buf[1:9], v.U64)
+			return xxh3.Hash(buf[:9])
+		}
+		buf[0] = 23
+		binary.LittleEndian.PutUint64(buf[1:9], v.U64)
+		return xxh3.Hash(buf[:9])
 	case KindObjectID:
 		buf[0] = 8
 		n := copy(buf[1:], v.Bytes)
@@ -715,11 +812,17 @@ func HashValue(v Value) uint64 {
 		if f == 0 {
 			f = 0
 		}
-		if !math.IsNaN(f) && !math.IsInf(f, 0) && math.Trunc(f) == f &&
-			f >= -9223372036854775808.0 && f < 9223372036854775808.0 {
-			buf[0] = 2
-			binary.LittleEndian.PutUint64(buf[1:9], uint64(int64(f)))
-			return xxh3.Hash(buf[:9])
+		if !math.IsNaN(f) && !math.IsInf(f, 0) && math.Trunc(f) == f {
+			if f >= -9223372036854775808.0 && f < 9223372036854775808.0 {
+				buf[0] = 2
+				binary.LittleEndian.PutUint64(buf[1:9], uint64(int64(f)))
+				return xxh3.Hash(buf[:9])
+			}
+			if f >= 9223372036854775808.0 && f < 18446744073709551616.0 {
+				buf[0] = 23
+				binary.LittleEndian.PutUint64(buf[1:9], uint64(f))
+				return xxh3.Hash(buf[:9])
+			}
 		}
 		if math.IsNaN(f) {
 			buf[0] = 2
@@ -856,6 +959,13 @@ func FormatValueString(v Value, arena *ByteArena) ([]byte, error) {
 	case KindInt64:
 		var tmp [32]byte
 		b := strconv.AppendInt(tmp[:0], v.I64, 10)
+		if arena != nil {
+			return arena.CopyBytes(b)
+		}
+		return bytes.Clone(b), nil
+	case KindUint64:
+		var tmp [32]byte
+		b := strconv.AppendUint(tmp[:0], v.U64, 10)
 		if arena != nil {
 			return arena.CopyBytes(b)
 		}

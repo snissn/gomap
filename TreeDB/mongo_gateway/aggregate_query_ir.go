@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -2695,6 +2696,15 @@ func appendQueryValueBSONElement(dst []byte, key string, v query.Value) []byte {
 		return bsoncore.AppendBooleanElement(dst, key, v.Bool)
 	case query.KindInt64:
 		return bsoncore.AppendInt64Element(dst, key, v.I64)
+	case query.KindUint64:
+		if v.U64 <= math.MaxInt64 {
+			return bsoncore.AppendInt64Element(dst, key, int64(v.U64))
+		}
+		if d, err := bson.ParseDecimal128(strconv.FormatUint(v.U64, 10)); err == nil {
+			h, l := d.GetBytes()
+			return bsoncore.AppendDecimal128Element(dst, key, h, l)
+		}
+		return bsoncore.AppendDoubleElement(dst, key, float64(v.U64))
 	case query.KindDateTime:
 		return bsoncore.AppendDateTimeElement(dst, key, v.I64)
 	case query.KindObjectID:
