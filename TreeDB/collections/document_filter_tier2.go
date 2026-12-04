@@ -8,7 +8,6 @@ import (
 	"math"
 	"regexp"
 	"regexp/syntax"
-	"strconv"
 	"strings"
 	"sync"
 
@@ -393,7 +392,8 @@ func nextPrefixString(prefix string) (string, bool) {
 
 type compiledFieldPredicate struct {
 	field        string
-	singleSeg    [1]string
+	inlineSegs   [4]string
+	inlineSegLen uint8
 	segs         []string
 	op           FilterOp
 	value        FieldValue
@@ -411,10 +411,10 @@ func (p *compiledFieldPredicate) pathSegments() []string {
 	if p.segs != nil {
 		return p.segs
 	}
-	if p.field == "" {
+	if p.inlineSegLen == 0 {
 		return nil
 	}
-	return p.singleSeg[:]
+	return p.inlineSegs[:p.inlineSegLen]
 }
 
 type compiledDocumentFilter struct {
@@ -461,10 +461,30 @@ func compileDocumentFilterDepth(f DocumentFilter, depth int, allowEmptyField boo
 			dst.field = src.Field
 			if src.Field != "" {
 				cf.requiresDocument = true
-				if strings.ContainsRune(src.Field, '.') {
-					dst.segs = strings.Split(src.Field, ".")
-				} else {
-					dst.singleSeg[0] = src.Field
+				n := 0
+				rem := src.Field
+				for {
+					dot := strings.IndexByte(rem, '.')
+					if dot < 0 {
+						if n < len(dst.inlineSegs) {
+							dst.inlineSegs[n] = rem
+							n++
+						} else {
+							dst.segs = strings.Split(src.Field, ".")
+						}
+						break
+					}
+					if n < len(dst.inlineSegs) {
+						dst.inlineSegs[n] = rem[:dot]
+						n++
+						rem = rem[dot+1:]
+					} else {
+						dst.segs = strings.Split(src.Field, ".")
+						break
+					}
+				}
+				if dst.segs == nil {
+					dst.inlineSegLen = uint8(n)
 				}
 			}
 			dst.op = src.Op
@@ -808,6 +828,16 @@ func bsonNumericModMatch(val bsoncore.Value, divisor, remainder int64) bool {
 	}
 }
 
+func compareBytesString(b []byte, s string) int {
+	if string(b) == s {
+		return 0
+	}
+	if string(b) < s {
+		return -1
+	}
+	return 1
+}
+
 func bsonValueCompareStringFast(val bsoncore.Value, target FieldValue) (int, bool) {
 	if val.Type != bsoncore.TypeString || target.Kind != FieldValueString {
 		return 0, false
@@ -816,38 +846,39 @@ func bsonValueCompareStringFast(val bsoncore.Value, target FieldValue) (int, boo
 	if !ok {
 		return 0, false
 	}
-	return strings.Compare(string(b), target.Str), true
+	return compareBytesString(b, target.Str), true
+}
+
+func compareBSONValueWithFieldValueFast(val bsoncore.Value, target FieldValue) (int, error) {
+	if cmp, ok := bsonValueCompareStringFast(val, target); ok {
+		return cmp, nil
+	}
+	return compareBSONValueWithFieldValue(val, target)
 }
 
 func (p *compiledFieldPredicate) matchBSONScalar(val bsoncore.Value) (bool, error) {
 	switch p.op {
 	case FilterOpEq:
-		if cmp, ok := bsonValueCompareStringFast(val, p.value); ok {
-			return cmp == 0, nil
-		}
-		cmp, err := compareBSONValueWithFieldValue(val, p.value)
+		cmp, err := compareBSONValueWithFieldValueFast(val, p.value)
 		return err == nil && cmp == 0, nil
 	case FilterOpNe:
-		if cmp, ok := bsonValueCompareStringFast(val, p.value); ok {
-			return cmp != 0, nil
-		}
-		cmp, err := compareBSONValueWithFieldValue(val, p.value)
+		cmp, err := compareBSONValueWithFieldValueFast(val, p.value)
 		return err != nil || cmp != 0, nil
 	case FilterOpGt:
-		cmp, err := compareBSONValueWithFieldValue(val, p.value)
+		cmp, err := compareBSONValueWithFieldValueFast(val, p.value)
 		return err == nil && cmp > 0, nil
 	case FilterOpGte:
-		cmp, err := compareBSONValueWithFieldValue(val, p.value)
+		cmp, err := compareBSONValueWithFieldValueFast(val, p.value)
 		return err == nil && cmp >= 0, nil
 	case FilterOpLt:
-		cmp, err := compareBSONValueWithFieldValue(val, p.value)
+		cmp, err := compareBSONValueWithFieldValueFast(val, p.value)
 		return err == nil && cmp < 0, nil
 	case FilterOpLte:
-		cmp, err := compareBSONValueWithFieldValue(val, p.value)
+		cmp, err := compareBSONValueWithFieldValueFast(val, p.value)
 		return err == nil && cmp <= 0, nil
 	case FilterOpIn:
 		for _, candidate := range p.values {
-			cmp, err := compareBSONValueWithFieldValue(val, candidate)
+			cmp, err := compareBSONValueWithFieldValueFast(val, candidate)
 			if err == nil && cmp == 0 {
 				return true, nil
 			}
@@ -855,7 +886,7 @@ func (p *compiledFieldPredicate) matchBSONScalar(val bsoncore.Value) (bool, erro
 		return false, nil
 	case FilterOpNin:
 		for _, candidate := range p.values {
-			cmp, err := compareBSONValueWithFieldValue(val, candidate)
+			cmp, err := compareBSONValueWithFieldValueFast(val, candidate)
 			if err == nil && cmp == 0 {
 				return false, nil
 			}
@@ -914,7 +945,7 @@ func (p *compiledFieldPredicate) matchBSONValue(val bsoncore.Value) (bool, error
 		}
 		if val.Type != bsoncore.TypeArray {
 			if len(p.values) == 1 {
-				cmp, err := compareBSONValueWithFieldValue(val, p.values[0])
+				cmp, err := compareBSONValueWithFieldValueFast(val, p.values[0])
 				return err == nil && cmp == 0, nil
 			}
 			return false, nil
@@ -922,14 +953,7 @@ func (p *compiledFieldPredicate) matchBSONValue(val bsoncore.Value) (bool, error
 		for _, target := range p.values {
 			found := false
 			if err := iterateBSONArray(val.Data, func(el bsoncore.Value) (bool, error) {
-				if cmp, ok := bsonValueCompareStringFast(el, target); ok {
-					if cmp == 0 {
-						found = true
-						return false, nil
-					}
-					return true, nil
-				}
-				cmp, err := compareBSONValueWithFieldValue(el, target)
+				cmp, err := compareBSONValueWithFieldValueFast(el, target)
 				if err == nil && cmp == 0 {
 					found = true
 					return false, nil
@@ -967,7 +991,7 @@ func (p *compiledFieldPredicate) matchBSONValue(val bsoncore.Value) (bool, error
 		}
 		hasEq := false
 		if err := iterateBSONArray(val.Data, func(el bsoncore.Value) (bool, error) {
-			cmp, err := compareBSONValueWithFieldValue(el, p.value)
+			cmp, err := compareBSONValueWithFieldValueFast(el, p.value)
 			if err == nil && cmp == 0 {
 				hasEq = true
 				return false, nil
@@ -984,7 +1008,7 @@ func (p *compiledFieldPredicate) matchBSONValue(val bsoncore.Value) (bool, error
 		hasIn := false
 		if err := iterateBSONArray(val.Data, func(el bsoncore.Value) (bool, error) {
 			for _, candidate := range p.values {
-				cmp, err := compareBSONValueWithFieldValue(el, candidate)
+				cmp, err := compareBSONValueWithFieldValueFast(el, candidate)
 				if err == nil && cmp == 0 {
 					hasIn = true
 					return false, nil
@@ -1154,7 +1178,8 @@ func jsonStringMatchesRegex(raw []byte, re *regexp.Regexp) bool {
 	if bytes.IndexByte(raw, '\\') < 0 {
 		return re.Match(raw)
 	}
-	unesc, err := jsonparser.Unescape(raw, nil)
+	var stackBuf [128]byte
+	unesc, err := jsonparser.Unescape(raw, stackBuf[:0])
 	if err != nil {
 		return false
 	}
@@ -1165,8 +1190,8 @@ func jsonNumericModMatch(raw []byte, divisor, remainder int64) bool {
 	if iv, ok := parseInt64Bytes(raw); ok {
 		return iv%divisor == remainder
 	}
-	fv, err := strconv.ParseFloat(string(raw), 64)
-	if err != nil || math.IsNaN(fv) || math.IsInf(fv, 0) {
+	fv, err := parseFloat64Bytes(raw)
+	if err != nil {
 		return false
 	}
 	tr := math.Trunc(fv)
@@ -1177,8 +1202,26 @@ func jsonNumericModMatch(raw []byte, divisor, remainder int64) bool {
 }
 
 func compareJSONScalarWithFieldValue(raw []byte, dt jsonparser.ValueType, target FieldValue) (int, bool) {
-	if dt == jsonparser.String && target.Kind == FieldValueString && bytes.IndexByte(raw, '\\') < 0 {
-		return strings.Compare(string(raw), target.Str), true
+	if dt == jsonparser.String {
+		if target.Kind == FieldValueRawBSON {
+			norm, ok := normalizeScalarFieldValue(target)
+			if !ok {
+				return 0, false
+			}
+			target = norm
+		}
+		if target.Kind != FieldValueString {
+			return 0, false
+		}
+		if bytes.IndexByte(raw, '\\') < 0 {
+			return compareBytesString(raw, target.Str), true
+		}
+		var stackBuf [128]byte
+		unesc, err := jsonparser.Unescape(raw, stackBuf[:0])
+		if err != nil {
+			return 0, false
+		}
+		return compareBytesString(unesc, target.Str), true
 	}
 	fv, ok := jsonRawToFieldValue(raw, dt)
 	if !ok {
@@ -1213,33 +1256,17 @@ func (p *compiledFieldPredicate) matchJSONScalar(raw []byte, dt jsonparser.Value
 		cmp, ok := compareJSONScalarWithFieldValue(raw, dt, p.value)
 		return ok && cmp <= 0, nil
 	case FilterOpIn:
-		fv, ok := jsonRawToFieldValue(raw, dt)
-		if !ok {
-			return false, nil
-		}
-		fvRank, fvRankOK := fieldValueBSONRankOf(fv)
-		if !fvRankOK {
-			return false, nil
-		}
 		for _, candidate := range p.values {
-			cRank, cRankOK := fieldValueBSONRankOf(candidate)
-			if cRankOK && cRank == fvRank && compareFieldValues(fv, candidate) == 0 {
+			cmp, ok := compareJSONScalarWithFieldValue(raw, dt, candidate)
+			if ok && cmp == 0 {
 				return true, nil
 			}
 		}
 		return false, nil
 	case FilterOpNin:
-		fv, ok := jsonRawToFieldValue(raw, dt)
-		if !ok {
-			return true, nil
-		}
-		fvRank, fvRankOK := fieldValueBSONRankOf(fv)
-		if !fvRankOK {
-			return true, nil
-		}
 		for _, candidate := range p.values {
-			cRank, cRankOK := fieldValueBSONRankOf(candidate)
-			if cRankOK && cRank == fvRank && compareFieldValues(fv, candidate) == 0 {
+			cmp, ok := compareJSONScalarWithFieldValue(raw, dt, candidate)
+			if ok && cmp == 0 {
 				return false, nil
 			}
 		}
@@ -1380,17 +1407,9 @@ func (p *compiledFieldPredicate) matchJSONValue(raw []byte, dt jsonparser.ValueT
 			if hasIn {
 				return
 			}
-			fv, ok := jsonRawToFieldValue(elRaw, elDT)
-			if !ok {
-				return
-			}
-			fvRank, fvRankOK := fieldValueBSONRankOf(fv)
-			if !fvRankOK {
-				return
-			}
 			for _, candidate := range p.values {
-				cRank, cRankOK := fieldValueBSONRankOf(candidate)
-				if cRankOK && cRank == fvRank && compareFieldValues(fv, candidate) == 0 {
+				cmp, ok := compareJSONScalarWithFieldValue(elRaw, elDT, candidate)
+				if ok && cmp == 0 {
 					hasIn = true
 					return
 				}
