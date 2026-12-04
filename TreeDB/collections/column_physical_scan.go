@@ -428,7 +428,7 @@ func (c *Collection) prepareColumnPhysicalScanSnapshotViewAtSnapshotWithSidecars
 		return columnPhysicalScanSnapshotView{}, errors.New("collections: physical column scan requires enabled column_store")
 	}
 	if cfg.ActiveManifest == nil {
-		return columnPhysicalScanSnapshotView{}, errors.New("collections: physical column scan requires active column manifest")
+		return columnPhysicalScanSnapshotView{}, errColumnPhysicalNoActiveManifest
 	}
 	if cfg.RecoveryAuthoritativeManifest == nil {
 		return columnPhysicalScanSnapshotView{}, errors.New("collections: physical column scan requires recovery-authoritative column manifest")
@@ -519,7 +519,7 @@ func (c *Collection) scanColumnPhysicalRowsInSnapshotView(
 		return diag, errors.New("collections: physical column scan requires enabled column_store")
 	}
 	if cfg.ActiveManifest == nil {
-		return diag, errors.New("collections: physical column scan requires active column manifest")
+		return diag, errColumnPhysicalNoActiveManifest
 	}
 	projection, err := newColumnPhysicalScanProjection(cfg, req.ProjectedColumns)
 	if err != nil {

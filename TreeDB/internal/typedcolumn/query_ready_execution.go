@@ -28,9 +28,19 @@ const (
 	QueryReadyOperatorGroupHourCount        QueryReadyOperatorKind = "group_hour_count"
 	QueryReadyOperatorGroupMinInt64         QueryReadyOperatorKind = "group_min_int64"
 	QueryReadyOperatorGroupMaxInt64         QueryReadyOperatorKind = "group_max_int64"
+	QueryReadyOperatorGroupSumInt64         QueryReadyOperatorKind = "group_sum_int64"
 	QueryReadyOperatorGroupInt64Span        QueryReadyOperatorKind = "group_int64_span"
 	QueryReadyOperatorSumSecondOfDaySquare  QueryReadyOperatorKind = "sum_second_of_day_square"
 )
+
+var ErrQueryReadyInt64SumOverflow = errors.New("typedcolumn: query-ready int64 sum overflow")
+
+func addCheckedInt64(cur, val int64) (int64, bool) {
+	if (val > 0 && cur > math.MaxInt64-val) || (val < 0 && cur < math.MinInt64-val) {
+		return 0, false
+	}
+	return cur + val, true
+}
 
 type QueryReadyOperatorOrder string
 
@@ -409,7 +419,7 @@ func PrepareQueryReadyOperator(reader *QueryReadyBaseDeltaReader, request QueryR
 		runner.hourCounts = make([]int, 24)
 	case QueryReadyOperatorGroupHourCount:
 		runner.hourCounts = make([]int, groups*24)
-	case QueryReadyOperatorGroupMinInt64, QueryReadyOperatorGroupMaxInt64:
+	case QueryReadyOperatorGroupMinInt64, QueryReadyOperatorGroupMaxInt64, QueryReadyOperatorGroupSumInt64:
 		runner.int64Values, runner.seenBits = make([]int64, groups), make([]uint64, (groups+63)/64)
 	case QueryReadyOperatorGroupInt64Span:
 		runner.int64Values, runner.int64Max, runner.seenBits = make([]int64, groups), make([]int64, groups), make([]uint64, (groups+63)/64)
@@ -591,7 +601,7 @@ func validateQueryReadyOperatorRequest(request QueryReadyOperatorRequest) error 
 		if request.ValueColumn == "" {
 			return errors.New("typedcolumn: query-ready hour count requires value column")
 		}
-	case QueryReadyOperatorGroupHourCount, QueryReadyOperatorGroupMinInt64, QueryReadyOperatorGroupMaxInt64, QueryReadyOperatorGroupInt64Span:
+	case QueryReadyOperatorGroupHourCount, QueryReadyOperatorGroupMinInt64, QueryReadyOperatorGroupMaxInt64, QueryReadyOperatorGroupSumInt64, QueryReadyOperatorGroupInt64Span:
 		if request.GroupColumn == "" || request.ValueColumn == "" {
 			return errors.New("typedcolumn: query-ready grouped int64 operator requires group and value columns")
 		}
@@ -1149,7 +1159,7 @@ func (r *QueryReadyOperator) Run() (QueryReadyOperatorResult, error) {
 
 func (r *QueryReadyOperator) reduceFusedDecodedGroupedInt64(partIndex int, part *queryReadyExecutionPart, rows int, stats *QueryReadyExecutionStats) (int, bool, error) {
 	switch r.request.Kind {
-	case QueryReadyOperatorGroupMinInt64, QueryReadyOperatorGroupMaxInt64, QueryReadyOperatorGroupInt64Span:
+	case QueryReadyOperatorGroupMinInt64, QueryReadyOperatorGroupMaxInt64, QueryReadyOperatorGroupSumInt64, QueryReadyOperatorGroupInt64Span:
 	default:
 		return 0, false, nil
 	}
@@ -2585,6 +2595,19 @@ func (r *QueryReadyOperator) reduceDirectPart(partIndex int, part *queryReadyExe
 			} else if value > r.int64Values[group] {
 				r.int64Values[group] = value
 			}
+		case QueryReadyOperatorGroupSumInt64:
+			value := part.direct[r.valueProjected].int64AtUnchecked(row)
+			wIdx, bit := group>>6, uint64(1)<<uint(group&63)
+			if r.seenBits[wIdx]&bit == 0 {
+				r.int64Values[group] = value
+				r.seenBits[wIdx] |= bit
+			} else {
+				next, ok := addCheckedInt64(r.int64Values[group], value)
+				if !ok {
+					return ErrQueryReadyInt64SumOverflow
+				}
+				r.int64Values[group] = next
+			}
 		case QueryReadyOperatorGroupInt64Span:
 			value := part.direct[r.valueProjected].int64AtUnchecked(row)
 			wIdx, bit := group>>6, uint64(1)<<uint(group&63)
@@ -2709,6 +2732,19 @@ func (r *QueryReadyOperator) reduceRow(partIndex int, part *queryReadyExecutionP
 		} else if value > r.int64Values[group] {
 			r.int64Values[group] = value
 		}
+	case QueryReadyOperatorGroupSumInt64:
+		value := part.values[r.valueProjected][row]
+		wIdx, bit := group>>6, uint64(1)<<uint(group&63)
+		if r.seenBits[wIdx]&bit == 0 {
+			r.int64Values[group] = value
+			r.seenBits[wIdx] |= bit
+		} else {
+			next, ok := addCheckedInt64(r.int64Values[group], value)
+			if !ok {
+				return ErrQueryReadyInt64SumOverflow
+			}
+			r.int64Values[group] = next
+		}
 	case QueryReadyOperatorGroupInt64Span:
 		value := part.values[r.valueProjected][row]
 		wIdx, bit := group>>6, uint64(1)<<uint(group&63)
@@ -2777,7 +2813,7 @@ func (r *QueryReadyOperator) shapeGroups(expressionSum int64, stats *QueryReadyE
 				}
 			}
 		}
-	case QueryReadyOperatorGroupMinInt64, QueryReadyOperatorGroupMaxInt64:
+	case QueryReadyOperatorGroupMinInt64, QueryReadyOperatorGroupMaxInt64, QueryReadyOperatorGroupSumInt64:
 		if r.usesBoundedTopKShape() {
 			groupsConsidered = r.shapeBoundedTopKInt64(false)
 		} else {
@@ -2841,7 +2877,7 @@ func (r *QueryReadyOperator) usesBoundedTopKShape() bool {
 		return false
 	}
 	switch r.request.Kind {
-	case QueryReadyOperatorGroupMinInt64, QueryReadyOperatorGroupMaxInt64, QueryReadyOperatorGroupInt64Span:
+	case QueryReadyOperatorGroupMinInt64, QueryReadyOperatorGroupMaxInt64, QueryReadyOperatorGroupSumInt64, QueryReadyOperatorGroupInt64Span:
 		return true
 	default:
 		return false
@@ -3138,7 +3174,7 @@ func (r *QueryReadyOperator) compareOrderedGroup(left, right QueryReadyOperatorG
 		if left.Hour != right.Hour {
 			return left.Hour - right.Hour
 		}
-	case QueryReadyOperatorGroupMinInt64, QueryReadyOperatorGroupMaxInt64, QueryReadyOperatorGroupInt64Span:
+	case QueryReadyOperatorGroupMinInt64, QueryReadyOperatorGroupMaxInt64, QueryReadyOperatorGroupSumInt64, QueryReadyOperatorGroupInt64Span:
 		if left.Int64 != right.Int64 {
 			if r.request.Order == QueryReadyOrderInt64Desc {
 				if left.Int64 > right.Int64 {

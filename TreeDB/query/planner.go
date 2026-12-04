@@ -1285,7 +1285,7 @@ func (cp *CompiledPlan) tryPlanColumnSidecar(meta collections.CollectionMeta) bo
 				return false
 			}
 			aggMap[0] = 1
-		case AggMin, AggMax:
+		case AggMin, AggMax, AggSum:
 			if a.Expr == nil || a.Expr.Kind != ExprFieldRef || isMetadataField(a.Expr.Path) {
 				return false
 			}
@@ -1293,10 +1293,13 @@ func (cp *CompiledPlan) tryPlanColumnSidecar(meta collections.CollectionMeta) bo
 			if !ok || vf.ValueType != "int64" || vf.Nullable {
 				return false
 			}
-			if a.Op == AggMin {
+			switch a.Op {
+			case AggMin:
 				req.Kind = collections.ColumnPhysicalQueryGroupMinInt64
-			} else {
+			case AggMax:
 				req.Kind = collections.ColumnPhysicalQueryGroupMaxInt64
+			case AggSum:
+				req.Kind = collections.ColumnPhysicalQueryGroupSumInt64
 			}
 			req.ValueColumn = vf.Name
 			if req.ValueColumn == "" {
@@ -1337,8 +1340,8 @@ func (cp *CompiledPlan) tryPlanColumnSidecar(meta collections.CollectionMeta) bo
 		return false
 	}
 
-	// Optional TopK pushdown for Min/Max int64 when no Having and Offset == 0.
-	if (req.Kind == collections.ColumnPhysicalQueryGroupMinInt64 || req.Kind == collections.ColumnPhysicalQueryGroupMaxInt64) &&
+	// Optional TopK pushdown for Min/Max/Sum int64 when no Having and Offset == 0.
+	if (req.Kind == collections.ColumnPhysicalQueryGroupMinInt64 || req.Kind == collections.ColumnPhysicalQueryGroupMaxInt64 || req.Kind == collections.ColumnPhysicalQueryGroupSumInt64) &&
 		plan.Having == nil && plan.Offset == 0 && plan.Limit > 0 && len(plan.OrderBy) == 1 {
 		ob := plan.OrderBy[0]
 		aggName := cp.groupAggs[0].name
