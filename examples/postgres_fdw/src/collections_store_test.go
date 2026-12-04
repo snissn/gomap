@@ -467,6 +467,7 @@ func TestCollectionExplicitTxnContract(t *testing.T) {
 	if r := tcB.mustCall(checkB); r[0] != 0 {
 		t.Fatalf("staged row 10 leaked after abort!")
 	}
+	tcB.mustCall([]byte{collOpPrefix, collSubTxnEnd, 1})
 
 	// Explicit ROLLBACK test:
 	hA = openA(collFlagWrite | collFlagExplicitTxn)
@@ -482,6 +483,7 @@ func TestCollectionExplicitTxnContract(t *testing.T) {
 	if r := tcB.mustCall(checkB12); r[0] != 0 {
 		t.Fatalf("staged row 12 leaked after ROLLBACK!")
 	}
+	tcB.mustCall([]byte{collOpPrefix, collSubTxnEnd, 1})
 
 	// Explicit COMMIT test:
 	hA = openA(collFlagWrite | collFlagExplicitTxn)
@@ -500,6 +502,7 @@ func TestCollectionExplicitTxnContract(t *testing.T) {
 	if r := tcB.mustCall(checkB20); r[0] != 1 {
 		t.Fatalf("expected committed row 20 visible!")
 	}
+	tcB.mustCall([]byte{collOpPrefix, collSubTxnEnd, 1})
 
 	// 3. 64 MiB staging cap fail-closed!
 	hA = openA(collFlagWrite | collFlagExplicitTxn)
@@ -1747,9 +1750,7 @@ func TestCollectionPR6204_ConcurrentReadersWritersNoTornReads(t *testing.T) {
 					t.Errorf("TORN READ observed: row1=(%d,%d) row2=(%d,%d)", row1[1].i64, row1[2].i64, row2[1].i64, row2[2].i64)
 					return
 				}
-				if useExplicit {
-					_, _ = tcR.call([]byte{collOpPrefix, collSubTxnEnd, 1})
-				}
+				_, _ = tcR.call([]byte{collOpPrefix, collSubTxnEnd, 1})
 			}
 		}(r == 1)
 	}

@@ -782,22 +782,40 @@ static void encode_slot_row(WireBuf *wb, const ColTableMeta *m,
     }
     case COL_TYPE_FLOAT4ARRAY: {
       ArrayType *arr = DatumGetArrayTypeP(d);
-      if (ARR_ELEMTYPE(arr) != FLOAT4OID || ARR_NDIM(arr) != 1)
+      if (ARR_ELEMTYPE(arr) != FLOAT4OID || ARR_NDIM(arr) != 1) {
+        if ((Pointer)arr != DatumGetPointer(d))
+          pfree(arr);
         ereport(ERROR,
                 (errcode(ERRCODE_DATA_EXCEPTION),
                  errmsg("TreeDB float4[] column \"%s\" requires 1-D float4[]",
                         m->col_names[i])));
-      if (ARR_HASNULL(arr))
+      }
+      if (ARR_HASNULL(arr)) {
+        if ((Pointer)arr != DatumGetPointer(d))
+          pfree(arr);
         ereport(ERROR,
                 (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
                  errmsg("TreeDB float4[] column \"%s\" cannot contain NULL",
                         m->col_names[i])));
+      }
+      int lb = ARR_LBOUND(arr)[0];
+      if (lb != 1) {
+        if ((Pointer)arr != DatumGetPointer(d))
+          pfree(arr);
+        ereport(ERROR,
+                (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                 errmsg("TreeDB float4[] column \"%s\" requires 1-based lower bound (got %d)",
+                        m->col_names[i], lb)));
+      }
       int dim = ARR_DIMS(arr)[0];
-      if (dim < 0 || dim > COLL_MAX_FLOAT4_ELEMS)
+      if (dim < 0 || dim > COLL_MAX_FLOAT4_ELEMS) {
+        if ((Pointer)arr != DatumGetPointer(d))
+          pfree(arr);
         ereport(ERROR,
                 (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
                  errmsg("TreeDB float4[] column \"%s\" exceeds maximum length %d (got %d)",
                         m->col_names[i], COLL_MAX_FLOAT4_ELEMS, dim)));
+      }
       const float *vals = (const float *)ARR_DATA_PTR(arr);
       wb_u32(wb, (uint32_t)dim);
       for (int k = 0; k < dim; k++) {

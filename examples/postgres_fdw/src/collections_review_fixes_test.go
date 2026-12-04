@@ -456,7 +456,7 @@ func TestCollectionReviewFixes_DeleteRollbackRestoresPreDeleteRows(t *testing.T)
 	if err := cs.applyOpsToCollection(entry, []stagedMutOp{
 		{op: collMutInsert, newPK: pk1, cells: []collCell{{i64: 1}, {str: "one"}}},
 		{op: collMutInsert, newPK: pk2, cells: []collCell{{i64: 2}, {str: "two"}}},
-	}, nil); err != nil {
+	}, nil, nil); err != nil {
 		t.Fatalf("seed failed: %v", err)
 	}
 
@@ -664,7 +664,7 @@ func TestCollectionReviewFixes_DurabilityFailureRollsBackUnderLock(t *testing.T)
 	// Seed row 1 cleanly.
 	if err := cs.applyOpsToCollection(entry, []stagedMutOp{
 		{op: collMutInsert, newPK: pk1, cells: []collCell{{i64: 1}, {str: "one"}}},
-	}, nil); err != nil {
+	}, nil, nil); err != nil {
 		t.Fatalf("seed failed: %v", err)
 	}
 	v0 := entry.version.Load()
@@ -673,7 +673,7 @@ func TestCollectionReviewFixes_DurabilityFailureRollsBackUnderLock(t *testing.T)
 	flushErr := errors.New("injected flush failure")
 	err = cs.applyOpsToCollection(entry, []stagedMutOp{
 		{op: collMutInsert, newPK: pk2, cells: []collCell{{i64: 2}, {str: "two"}}},
-	}, func() error { return flushErr })
+	}, nil, func() error { return flushErr })
 	if !errors.Is(err, flushErr) {
 		t.Fatalf("expected flushErr on allInserts, got %v", err)
 	}
@@ -688,7 +688,7 @@ func TestCollectionReviewFixes_DurabilityFailureRollsBackUnderLock(t *testing.T)
 	err = cs.applyOpsToCollection(entry, []stagedMutOp{
 		{op: collMutUpdate, oldPK: pk1, newPK: pk1, changedMask: 1 << 1, cells: []collCell{{i64: 1}, {str: "modified"}}},
 		{op: collMutInsert, newPK: pk3, cells: []collCell{{i64: 3}, {str: "three"}}},
-	}, func() error { return flushErr })
+	}, nil, func() error { return flushErr })
 	if !errors.Is(err, flushErr) {
 		t.Fatalf("expected flushErr on mixed batch, got %v", err)
 	}
@@ -706,7 +706,7 @@ func TestCollectionReviewFixes_DurabilityFailureRollsBackUnderLock(t *testing.T)
 	vBeforeBroken := entry.version.Load()
 	err = cs.applyOpsToCollection(entry, []stagedMutOp{
 		{op: collMutUpdate, oldPK: pk1, newPK: pk1, changedMask: 1 << 1, cells: []collCell{{i64: 1}, {str: "broken"}}},
-	}, func() error {
+	}, nil, func() error {
 		_ = owner.colMgr.Close()
 		return flushErr
 	})
@@ -729,4 +729,253 @@ func TestCollectionReviewFixes_MapQueryExecErr(t *testing.T) {
 	if err := mapQueryExecErr(other); err != other {
 		t.Fatalf("expected passthrough for unrelated error, got %v", err)
 	}
+}
+
+func TestCollectionReviewFixes_ConflictingUpdatesFailClosed(t *testing.T) {
+	dir := t.TempDir()
+	owner, cleanup := openTestOwner(t, dir)
+	defer cleanup()
+
+	cols := []testColSpec{
+		{name: "id", typ: colTypeInt8, notNull: true},
+		{name: "n", typ: colTypeInt8, notNull: true},
+	}
+
+	tcA, closeA := startOwnerClient(t, owner)
+	defer closeA()
+	tcB, closeB := startOwnerClient(t, owner)
+	defer closeB()
+
+	hA := le.Uint32(tcA.mustCall(buildOpenReq(testOpenReq{
+		flags:  collFlagWrite,
+		store:  "conflict_upd",
+		engine: wireEngineRow,
+		pkIdx:  0,
+		cols:   cols,
+	}))[:4])
+	hB := le.Uint32(tcB.mustCall(buildOpenReq(testOpenReq{
+		flags:  collFlagWrite,
+		store:  "conflict_upd",
+		engine: wireEngineRow,
+		pkIdx:  0,
+		cols:   cols,
+	}))[:4])
+
+	// Seed (1, 0).
+	seed := []byte{collOpPrefix, collSubMutBatch}
+	seed = le.AppendUint32(seed, hA)
+	seed = append(seed, 0)
+	seed = le.AppendUint32(seed, 1)
+	seed = append(seed, collMutInsert)
+	seed = encodeTestRow(seed, cols, []testCell{{i64: 1}, {i64: 0}})
+	tcA.mustCall(seed)
+	tcA.mustCall([]byte{collOpPrefix, collSubTxnEnd, 1})
+
+	buildGet := func(h uint32, flags byte, id int64) []byte {
+		g := []byte{collOpPrefix, collSubGet}
+		g = le.AppendUint32(g, h)
+		g = append(g, flags)
+		g = le.AppendUint64(g, uint64(id))
+		g = le.AppendUint64(g, 0)
+		return g
+	}
+	buildUpd := func(h uint32, flags byte, id, val int64) []byte {
+		u := []byte{collOpPrefix, collSubMutBatch}
+		u = le.AppendUint32(u, h)
+		u = append(u, flags)
+		u = le.AppendUint32(u, 1)
+		u = append(u, collMutUpdate)
+		u = le.AppendUint64(u, uint64(id))
+		u = le.AppendUint64(u, 0)
+		u = encodeTestRow(u, cols, []testCell{{i64: id}, {i64: val}})
+		return u
+	}
+
+	// 1. Autocommit lost-update race: A and B both read (1, 0), A commits (1, 1), B tries to commit (1, 999).
+	rA := tcA.mustCall(buildGet(hA, 0, 1))
+	cA, _ := decodeTestRow(t, rA[1:], []byte{colTypeInt8, colTypeInt8})
+	if cA[1].i64 != 0 {
+		t.Fatalf("session A expected n=0, got %d", cA[1].i64)
+	}
+	rB := tcB.mustCall(buildGet(hB, 0, 1))
+	cB, _ := decodeTestRow(t, rB[1:], []byte{colTypeInt8, colTypeInt8})
+	if cB[1].i64 != 0 {
+		t.Fatalf("session B expected n=0, got %d", cB[1].i64)
+	}
+
+	tcA.mustCall(buildUpd(hA, 0, 1, 1))
+	tcA.mustCall([]byte{collOpPrefix, collSubTxnEnd, 1})
+
+	tcB.mustCall(buildUpd(hB, 0, 1, 999))
+	if _, err := tcB.call([]byte{collOpPrefix, collSubTxnEnd, 1}); err == nil || !strings.Contains(err.Error(), "ERR_CONFLICT:") {
+		t.Fatalf("expected ERR_CONFLICT on conflicting autocommit update commit, got %v", err)
+	}
+
+	// Verify final value is 1 (A won, B did NOT overwrite with 999).
+	rCheck := tcA.mustCall(buildGet(hA, 0, 1))
+	cCheck, _ := decodeTestRow(t, rCheck[1:], []byte{colTypeInt8, colTypeInt8})
+	if cCheck[1].i64 != 1 {
+		t.Fatalf("expected n=1 after B conflict abort, got %d", cCheck[1].i64)
+	}
+	tcA.mustCall([]byte{collOpPrefix, collSubTxnEnd, 1})
+
+	// 2. Explicit-txn lost-update race: A and B both read (1, 1), A commits (1, 2), B tries to commit (1, 888).
+	rA = tcA.mustCall(buildGet(hA, collFlagExplicitTxn, 1))
+	cA, _ = decodeTestRow(t, rA[1:], []byte{colTypeInt8, colTypeInt8})
+	if cA[1].i64 != 1 {
+		t.Fatalf("explicit session A expected n=1, got %d", cA[1].i64)
+	}
+	rB = tcB.mustCall(buildGet(hB, collFlagExplicitTxn, 1))
+	cB, _ = decodeTestRow(t, rB[1:], []byte{colTypeInt8, colTypeInt8})
+	if cB[1].i64 != 1 {
+		t.Fatalf("explicit session B expected n=1, got %d", cB[1].i64)
+	}
+
+	tcA.mustCall(buildUpd(hA, collFlagExplicitTxn, 1, 2))
+	tcA.mustCall([]byte{collOpPrefix, collSubTxnEnd, 1})
+
+	tcB.mustCall(buildUpd(hB, collFlagExplicitTxn, 1, 888))
+	if _, err := tcB.call([]byte{collOpPrefix, collSubTxnEnd, 1}); err == nil || !strings.Contains(err.Error(), "ERR_CONFLICT:") {
+		t.Fatalf("expected ERR_CONFLICT on conflicting explicit-txn update commit, got %v", err)
+	}
+
+	rCheck = tcA.mustCall(buildGet(hA, 0, 1))
+	cCheck, _ = decodeTestRow(t, rCheck[1:], []byte{colTypeInt8, colTypeInt8})
+	if cCheck[1].i64 != 2 {
+		t.Fatalf("expected n=2 after explicit B conflict abort, got %d", cCheck[1].i64)
+	}
+	tcA.mustCall([]byte{collOpPrefix, collSubTxnEnd, 1})
+
+	// 3. Second read within same uncommitted autocommit statement detects concurrent write.
+	tcB.mustCall(buildGet(hB, 0, 1))
+	tcA.mustCall(buildUpd(hA, 0, 1, 3))
+	tcA.mustCall([]byte{collOpPrefix, collSubTxnEnd, 1})
+	if _, err := tcB.call(buildGet(hB, 0, 1)); err == nil || !strings.Contains(err.Error(), "ERR_CONFLICT:") {
+		t.Fatalf("expected ERR_CONFLICT on stale second read in same transaction, got %v", err)
+	}
+	tcB.mustCall([]byte{collOpPrefix, collSubTxnEnd, 0})
+
+	// 4. After txn end clears readVersions, session B can read and update cleanly.
+	rB = tcB.mustCall(buildGet(hB, 0, 1))
+	cB, _ = decodeTestRow(t, rB[1:], []byte{colTypeInt8, colTypeInt8})
+	if cB[1].i64 != 3 {
+		t.Fatalf("session B expected fresh n=3 after abort, got %d", cB[1].i64)
+	}
+	tcB.mustCall(buildUpd(hB, 0, 1, 4))
+	tcB.mustCall([]byte{collOpPrefix, collSubTxnEnd, 1})
+
+	// 5. Blind pure INSERT on B without prior read does not falsely conflict with A writing another row.
+	insB := []byte{collOpPrefix, collSubMutBatch}
+	insB = le.AppendUint32(insB, hB)
+	insB = append(insB, 0)
+	insB = le.AppendUint32(insB, 1)
+	insB = append(insB, collMutInsert)
+	insB = encodeTestRow(insB, cols, []testCell{{i64: 2}, {i64: 20}})
+	tcB.mustCall(insB)
+
+	tcA.mustCall(buildUpd(hA, 0, 1, 5))
+	tcA.mustCall([]byte{collOpPrefix, collSubTxnEnd, 1})
+
+	tcB.mustCall([]byte{collOpPrefix, collSubTxnEnd, 1})
+	r2 := tcA.mustCall(buildGet(hA, 0, 2))
+	c2, _ := decodeTestRow(t, r2[1:], []byte{colTypeInt8, colTypeInt8})
+	if c2[1].i64 != 20 {
+		t.Fatalf("expected blind insert row 2 val=20, got %d", c2[1].i64)
+	}
+	tcA.mustCall([]byte{collOpPrefix, collSubTxnEnd, 1})
+}
+
+func TestCollectionReviewFixes_AutocommitStreamingScanSnapshotIsolation(t *testing.T) {
+	dir := t.TempDir()
+	owner, cleanup := openTestOwner(t, dir)
+	defer cleanup()
+
+	cols := []testColSpec{
+		{name: "id", typ: colTypeInt8, notNull: true},
+		{name: "val", typ: colTypeInt8, notNull: true},
+	}
+
+	tc1, close1 := startOwnerClient(t, owner)
+	defer close1()
+	tc2, close2 := startOwnerClient(t, owner)
+	defer close2()
+
+	h1 := le.Uint32(tc1.mustCall(buildOpenReq(testOpenReq{
+		flags:  collFlagWrite,
+		store:  "stream_auto_snap",
+		engine: wireEngineRow,
+		pkIdx:  0,
+		cols:   cols,
+	}))[:4])
+	h2 := le.Uint32(tc2.mustCall(buildOpenReq(testOpenReq{
+		flags:  collFlagWrite,
+		store:  "stream_auto_snap",
+		engine: wireEngineRow,
+		pkIdx:  0,
+		cols:   cols,
+	}))[:4])
+
+	// Seed 513 rows (exceeds 512-row streaming page boundary by 1 row).
+	const totalRows = 513
+	ins := []byte{collOpPrefix, collSubMutBatch}
+	ins = le.AppendUint32(ins, h1)
+	ins = append(ins, 0)
+	ins = le.AppendUint32(ins, totalRows)
+	for i := int64(1); i <= totalRows; i++ {
+		ins = append(ins, collMutInsert)
+		ins = encodeTestRow(ins, cols, []testCell{{i64: i}, {i64: 1}})
+	}
+	tc1.mustCall(ins)
+	tc1.mustCall([]byte{collOpPrefix, collSubTxnEnd, 1})
+
+	// Open an AUTOCOMMIT (flags=0) streaming scan on tc1 -> receives page 1 (512 rows, all val=1).
+	q := []byte{collOpPrefix, collSubQueryOpen}
+	q = le.AppendUint32(q, h1)
+	q = append(q, 0) // autocommit!
+	q = le.AppendUint16(q, 2)
+	q = le.AppendUint16(q, 0)
+	q = le.AppendUint16(q, 1)
+	q = le.AppendUint16(q, 0)
+	q = le.AppendUint16(q, 0)
+	q = le.AppendUint64(q, ^uint64(0))
+	q = le.AppendUint64(q, 0)
+	resp := tc1.mustCall(q)
+	rlen := int(le.Uint16(resp[:2]))
+	rest := resp[2+rlen:]
+	cid := le.Uint64(rest[:8])
+	rflags := le.Uint32(rest[8:12])
+	pageCount := int(rflags & 0x7fffffff)
+	if cid == 0 || (rflags&(1<<31)) != 0 || pageCount != 512 {
+		t.Fatalf("expected non-terminal 512-row page 1, got cid=%d terminal=%v count=%d", cid, (rflags&(1<<31)) != 0, pageCount)
+	}
+	body := rest[12:]
+	for i := 0; i < pageCount; i++ {
+		var cells []testCell
+		cells, body = decodeTestRow(t, body, []byte{colTypeInt8, colTypeInt8})
+		if cells[1].i64 != 1 {
+			t.Fatalf("page 1 row %d expected val=1, got %d", i, cells[1].i64)
+		}
+	}
+
+	// Concurrent writer tc2 atomically updates all 513 rows to val=2 between page 1 and page 2.
+	upd := []byte{collOpPrefix, collSubMutBatch}
+	upd = le.AppendUint32(upd, h2)
+	upd = append(upd, 0)
+	upd = le.AppendUint32(upd, totalRows)
+	for i := int64(1); i <= totalRows; i++ {
+		upd = append(upd, collMutUpdate)
+		upd = le.AppendUint64(upd, uint64(i))
+		upd = le.AppendUint64(upd, 0)
+		upd = encodeTestRow(upd, cols, []testCell{{i64: i}, {i64: 2}})
+	}
+	tc2.mustCall(upd)
+	tc2.mustCall([]byte{collOpPrefix, collSubTxnEnd, 1})
+
+	// Page 2 MUST fail closed with ERR_CONFLICT (never mix old page 1 val=1 with new page 2 val=2).
+	nextReq := []byte{collOpPrefix, collSubQueryNext}
+	nextReq = le.AppendUint64(nextReq, cid)
+	if _, err := tc1.call(nextReq); err == nil || !strings.Contains(err.Error(), "ERR_CONFLICT:") || !strings.Contains(err.Error(), "concurrent write invalidated") {
+		t.Fatalf("expected ERR_CONFLICT concurrent write invalidated on autocommit page 2, got %v", err)
+	}
+	tc1.mustCall([]byte{collOpPrefix, collSubTxnEnd, 0})
 }

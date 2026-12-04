@@ -10,6 +10,7 @@ import secrets
 import shutil
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -19,6 +20,41 @@ sys.path.insert(0, str(HARNESS_DIR))
 
 from pg_support import Cluster, PGError
 from run import Owner, expecterr, explain_text
+
+
+def query_expect_error_with_sqlstate(conn, sql):
+    """Execute sql and return (sqlstate_str, err_msg_str); fail if it succeeds."""
+    pq = conn.pq
+    pq.PQresultErrorField.restype = C.c_char_p
+    pq.PQresultErrorField.argtypes = [C.c_void_p, C.c_int]
+    res = pq.PQexecParams(conn.raw, sql.encode(), 0, None, None, None, None, 0)
+    if not res:
+        raise AssertionError(f"PQexecParams returned NULL for: {sql}")
+    try:
+        st = pq.PQresultStatus(res)
+        if st in (1, 2):  # PGRES_COMMAND_OK, PGRES_TUPLES_OK
+            raise AssertionError(f"expected error for {sql!r}, but query succeeded (status={st})")
+        state_b = pq.PQresultErrorField(res, ord("C"))
+        msg_b = pq.PQresultErrorMessage(res)
+        state = state_b.decode(errors="replace") if state_b else ""
+        msg = msg_b.decode(errors="replace").strip() if msg_b else ""
+        return state, msg
+    finally:
+        pq.PQclear(res)
+
+
+def wait_for_advisory_waiter(conn, timeout_s=10.0):
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        cnt = conn.scalar(
+            "SELECT count(*) FROM pg_stat_activity "
+            "WHERE wait_event_type = 'Lock' AND wait_event = 'advisory' "
+            "AND pid <> pg_backend_pid()"
+        )
+        if cnt != b"0":
+            return
+        time.sleep(0.01)
+    raise AssertionError("timed out waiting for peer session to block on advisory lock")
 
 
 def copy_text(conn, sql, payload_bytes):
@@ -812,6 +848,112 @@ def run_suite(args):
                 assert "exceeds maximum length" in big_arr_err, f"expected oversized float4[] rejection, got: {big_arr_err}"
                 c.query("INSERT INTO big_arr_doc VALUES (2, array_fill(1.5::float4, ARRAY[16]))")
                 assert c.query("SELECT id, cardinality(arr) FROM big_arr_doc ORDER BY id")[2] == [(b"2", b"16")]
+
+                # 15. Codex P2 #4801874203: reject non-default float4[] lower bounds fail-closed.
+                for bad_id, bad_arr in (
+                    (3, "[0:1]={10,20}"),
+                    (4, "[2:3]={10,20}"),
+                    (5, "[-1:0]={10,20}"),
+                ):
+                    lb_state, lb_err = query_expect_error_with_sqlstate(
+                        c, f"INSERT INTO big_arr_doc VALUES ({bad_id}, '{bad_arr}'::float4[])"
+                    )
+                    assert lb_state == "0A000", f"expected feature_not_supported (0A000), got {lb_state}: {lb_err}"
+                    assert "1-based lower bound" in lb_err, f"expected 1-based lower bound error, got: {lb_err}"
+                c.query("INSERT INTO big_arr_doc VALUES (6, '[1:2]={10,20}'::float4[])")
+                assert c.query("SELECT arr, array_lower(arr, 1) FROM big_arr_doc WHERE id = 6")[2] == [(b"{10,20}", b"1")]
+
+                # 16. Codex P1 #4801874164: detect conflicting updates before commit (explicit & autocommit, SQLSTATE 40001).
+                c.query("DROP FOREIGN TABLE IF EXISTS conc_upd")
+                c.query("""
+                    CREATE FOREIGN TABLE conc_upd (
+                        id bigint NOT NULL,
+                        n bigint NOT NULL
+                    ) SERVER tdb OPTIONS (store 'conc_upd_store', engine 'row', pk 'id')
+                """)
+                c.query("INSERT INTO conc_upd VALUES (1, 0)")
+
+                # 16a. Explicit two-session lost-update race: both read n=0 before either commits.
+                c.query("BEGIN")
+                c.query("UPDATE conc_upd SET n = n + 1 WHERE id = 1")
+                c2.query("BEGIN")
+                c2.query("UPDATE conc_upd SET n = n + 1 WHERE id = 1")
+                c.query("COMMIT")
+                c2_state, c2_err = query_expect_error_with_sqlstate(c2, "COMMIT")
+                assert c2_state == "40001", f"expected serialization_failure (40001), got {c2_state}: {c2_err}"
+                assert "ERR_CONFLICT" in c2_err, f"expected ERR_CONFLICT on conflicting explicit COMMIT, got: {c2_err}"
+                assert c.scalar("SELECT n FROM conc_upd WHERE id = 1") == b"1"
+
+                # 16b. Autocommit two-session lost-update race: c2 pauses after reading n=1, c commits n=2, c2 fails closed.
+                c.query("SELECT pg_advisory_lock(62041)")
+                auto_upd_res = {}
+                def run_c2_auto_update():
+                    try:
+                        auto_upd_res["err"] = query_expect_error_with_sqlstate(
+                            c2,
+                            "UPDATE conc_upd "
+                            "SET n = n + 1 + CASE WHEN n >= 0 AND pg_advisory_xact_lock(62041) IS NULL THEN 0 ELSE 0 END "
+                            "WHERE id = 1",
+                        )
+                    except BaseException as exc:
+                        auto_upd_res["exc"] = exc
+                t_upd = threading.Thread(target=run_c2_auto_update)
+                t_upd.start()
+                try:
+                    wait_for_advisory_waiter(c)
+                    c.query("UPDATE conc_upd SET n = n + 1 WHERE id = 1")
+                finally:
+                    c.query("SELECT pg_advisory_unlock(62041)")
+                    t_upd.join(timeout=15)
+                assert not t_upd.is_alive(), "autocommit update worker thread hung"
+                if "exc" in auto_upd_res:
+                    raise auto_upd_res["exc"]
+                au_state, au_err = auto_upd_res["err"]
+                assert au_state == "40001", f"expected serialization_failure (40001) on autocommit conflict, got {au_state}: {au_err}"
+                assert "ERR_CONFLICT" in au_err, f"expected ERR_CONFLICT on autocommit conflict, got: {au_err}"
+                assert c.scalar("SELECT n FROM conc_upd WHERE id = 1") == b"2"
+
+                # 17. Codex P1 #4801874180: 513-row autocommit streaming scan fails closed on concurrent write between page 1 and page 2.
+                c.query("DROP FOREIGN TABLE IF EXISTS stream_auto")
+                c.query("""
+                    CREATE FOREIGN TABLE stream_auto (
+                        id bigint NOT NULL,
+                        val bigint NOT NULL
+                    ) SERVER tdb OPTIONS (store 'stream_auto_store', engine 'row', pk 'id')
+                """)
+                c.query("INSERT INTO stream_auto SELECT g, 1 FROM generate_series(1, 513) g")
+                exp_stream = explain_text(c, "SELECT id, val FROM stream_auto")
+                assert "collection_scan" in exp_stream, exp_stream
+
+                c.query("SELECT pg_advisory_lock(62042)")
+                stream_res = {}
+                def run_c2_auto_stream():
+                    try:
+                        stream_res["err"] = query_expect_error_with_sqlstate(
+                            c2,
+                            "SELECT id, val, "
+                            "CASE WHEN id = 512 THEN (pg_advisory_xact_lock(62042) IS NULL) ELSE false END "
+                            "FROM stream_auto",
+                        )
+                    except BaseException as exc:
+                        stream_res["exc"] = exc
+                t_stream = threading.Thread(target=run_c2_auto_stream)
+                t_stream.start()
+                try:
+                    wait_for_advisory_waiter(c)
+                    c.query("UPDATE stream_auto SET val = 2")
+                finally:
+                    c.query("SELECT pg_advisory_unlock(62042)")
+                    t_stream.join(timeout=15)
+                assert not t_stream.is_alive(), "autocommit stream worker thread hung"
+                if "exc" in stream_res:
+                    raise stream_res["exc"]
+                st_state, st_err = stream_res["err"]
+                assert st_state == "40001", f"expected serialization_failure (40001) on invalidated autocommit stream, got {st_state}: {st_err}"
+                assert "ERR_CONFLICT" in st_err and "concurrent write invalidated" in st_err, (
+                    f"expected ERR_CONFLICT concurrent write invalidated on page 2, got: {st_err}"
+                )
+                assert c.query("SELECT count(*), min(val), max(val) FROM stream_auto")[2] == [(b"513", b"2", b"2")]
 
                 print("  PASS: all review-fix regressions (B1-B10 + Codex P1/P2 + PR #6204 follow-ups + hardening)")
 

@@ -107,6 +107,8 @@ void t_check_coll_err(char *error) {
     code = ERRCODE_UNIQUE_VIOLATION;
   else if (strncmp(error, "ERR_NOT_NULL:", 13) == 0)
     code = ERRCODE_NOT_NULL_VIOLATION;
+  else if (strncmp(error, "ERR_CONFLICT:", 13) == 0)
+    code = ERRCODE_T_R_SERIALIZATION_FAILURE;
   else if (strncmp(error, "ERR_STAGING_LIMIT:", 18) == 0 ||
            strncmp(error, "ERR_QUERY_LIMIT:", 16) == 0)
     code = ERRCODE_PROGRAM_LIMIT_EXCEEDED;

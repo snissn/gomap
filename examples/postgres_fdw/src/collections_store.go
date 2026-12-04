@@ -824,7 +824,6 @@ type collCursor struct {
 	projCols       []uint16
 	afterID        []byte
 	limitRemaining int64 // < 0 means unlimited
-	explicit       bool
 	pinnedVersion  uint64
 	streamDone     bool
 }
@@ -835,10 +834,11 @@ type collSession struct {
 	handleByStore map[string]uint32
 	nextHandle    uint32
 
-	explicitTxn bool
-	staged      map[string]*stagedCollectionTxn
-	stagedBytes int64
-	pinnedReads map[string]*pinnedReadEntry
+	explicitTxn  bool
+	staged       map[string]*stagedCollectionTxn
+	stagedBytes  int64
+	pinnedReads  map[string]*pinnedReadEntry
+	readVersions map[string]uint64
 
 	cursors    map[uint64]*collCursor
 	nextCursor uint64
@@ -879,10 +879,33 @@ func (cs *collSession) clearStaged() {
 	cs.explicitTxn = false
 }
 
+func (cs *collSession) clearReadVersions() {
+	cs.readVersions = nil
+}
+
+// recordReadVersionLocked records the collection version observed by this
+// session for store while the caller holds entry.mu.RLock(). If the same
+// transaction already observed a different version for store, it fails closed
+// with ERR_CONFLICT.
+func (cs *collSession) recordReadVersionLocked(store string, ver uint64) error {
+	if cs.readVersions == nil {
+		cs.readVersions = make(map[string]uint64)
+	}
+	if prev, ok := cs.readVersions[store]; ok {
+		if prev != ver {
+			return fmt.Errorf("ERR_CONFLICT: concurrent write on %q invalidated read version (%d != %d)", store, ver, prev)
+		}
+		return nil
+	}
+	cs.readVersions[store] = ver
+	return nil
+}
+
 func (cs *collSession) abort() {
 	cs.closeAllCursors()
 	cs.closeAllPinnedReads()
 	cs.clearStaged()
+	cs.clearReadVersions()
 }
 
 func (cs *collSession) hasStagedWrites(store string) bool {
@@ -1781,6 +1804,9 @@ func (cs *collSession) handleGet(p []byte, out []byte) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
+		if err := cs.recordReadVersionLocked(entry.spec.Store, pr.pinnedVersion); err != nil {
+			return nil, err
+		}
 		resp, ferr := pr.view.FetchDocumentsByID([][]byte{pkBytes}, collections.DocumentFetchOptions{})
 		if ferr != nil {
 			return nil, ferr
@@ -1792,29 +1818,34 @@ func (cs *collSession) handleGet(p []byte, out []byte) ([]byte, error) {
 				return nil, err
 			}
 		}
-	} else if entry.useRowAPI {
-		vals, ok, gerr := entry.col.GetRow(pkBytes, cs.rowValScratch[:0])
-		if gerr != nil {
-			return nil, gerr
-		}
-		cs.rowValScratch = vals[:0]
-		found = ok
-		if found {
-			cells = make([]collCell, len(entry.spec.Columns))
-			for i, c := range entry.spec.Columns {
-				cells[i] = rowValueToCell(c, vals[i])
-			}
-		}
 	} else {
-		raw, gerr := entry.col.Get(pkBytes)
-		if gerr != nil {
-			return nil, gerr
+		if err := cs.recordReadVersionLocked(entry.spec.Store, entry.version.Load()); err != nil {
+			return nil, err
 		}
-		if raw != nil {
-			found = true
-			cells, err = cs.decodeStoredDocumentForEntry(entry, raw)
-			if err != nil {
-				return nil, err
+		if entry.useRowAPI {
+			vals, ok, gerr := entry.col.GetRow(pkBytes, cs.rowValScratch[:0])
+			if gerr != nil {
+				return nil, gerr
+			}
+			cs.rowValScratch = vals[:0]
+			found = ok
+			if found {
+				cells = make([]collCell, len(entry.spec.Columns))
+				for i, c := range entry.spec.Columns {
+					cells[i] = rowValueToCell(c, vals[i])
+				}
+			}
+		} else {
+			raw, gerr := entry.col.Get(pkBytes)
+			if gerr != nil {
+				return nil, gerr
+			}
+			if raw != nil {
+				found = true
+				cells, err = cs.decodeStoredDocumentForEntry(entry, raw)
+				if err != nil {
+					return nil, err
+				}
 			}
 		}
 	}
@@ -2176,12 +2207,16 @@ func restoreSingleRowLocked(entry *collEntry, pk []byte, orig *collRowSnap) erro
 	return insertJSONDocs(entry, [][]byte{pk}, [][]byte{doc})
 }
 
-func (cs *collSession) applyOpsToCollection(entry *collEntry, ops []stagedMutOp, syncDurability func() error) error {
+func (cs *collSession) applyOpsToCollection(entry *collEntry, ops []stagedMutOp, expectedVersion *uint64, syncDurability func() error) error {
 	if len(ops) == 0 {
 		return nil
 	}
 	entry.mu.Lock()
 	defer entry.mu.Unlock()
+
+	if expectedVersion != nil && entry.version.Load() != *expectedVersion {
+		return fmt.Errorf("ERR_CONFLICT: concurrent write on %q invalidated read version before commit (%d != %d)", entry.spec.Store, entry.version.Load(), *expectedVersion)
+	}
 
 	// Fast path for pure-INSERT batches (e.g., COPY / InsertRowBatch):
 	// InsertRowBatch and InsertBatch are already atomic all-or-nothing in TreeDB.
@@ -2442,16 +2477,25 @@ func (cs *collSession) handleTxnEnd(p []byte, out []byte) ([]byte, error) {
 
 	if !commit {
 		cs.clearStaged()
+		cs.clearReadVersions()
 		return out, nil
 	}
 
+	readVers := cs.readVersions
+	cs.clearReadVersions()
+
 	// Commit all staged writes (both autocommit and explicit-txn) atomically per collection,
 	// running durability flush/sync under entry.mu.Lock() before bumping version or unlocking.
-	for _, st := range cs.staged {
+	for store, st := range cs.staged {
 		if len(st.ops) == 0 {
 			continue
 		}
 		entry := st.entry
+		var expectedVersion *uint64
+		if rv, ok := readVers[store]; ok {
+			v := rv
+			expectedVersion = &v
+		}
 		syncDurability := func() error {
 			if err := entry.col.Flush(); err != nil {
 				return err
@@ -2461,7 +2505,7 @@ func (cs *collSession) handleTxnEnd(p []byte, out []byte) ([]byte, error) {
 			}
 			return nil
 		}
-		if err := cs.applyOpsToCollection(entry, st.ops, syncDurability); err != nil {
+		if err := cs.applyOpsToCollection(entry, st.ops, expectedVersion, syncDurability); err != nil {
 			cs.clearStaged()
 			return nil, err
 		}
@@ -2915,6 +2959,7 @@ func (cs *collSession) handleQueryOpen(p []byte, out []byte) ([]byte, error) {
 	}()
 
 	var pinned *pinnedReadEntry
+	var observedVer uint64
 	if explicit {
 		cs.explicitTxn = true
 		if pr, ok := cs.pinnedReads[entry.spec.Store]; ok {
@@ -2929,6 +2974,12 @@ func (cs *collSession) handleQueryOpen(p []byte, out []byte) ([]byte, error) {
 			}
 			pinned = pr
 		}
+		observedVer = pinned.pinnedVersion
+	} else {
+		observedVer = entry.version.Load()
+	}
+	if err := cs.recordReadVersionLocked(entry.spec.Store, observedVer); err != nil {
+		return nil, err
 	}
 
 	// Incremental page-by-page streaming path for unfiltered full scans without
@@ -2936,14 +2987,9 @@ func (cs *collSession) handleQueryOpen(p []byte, out []byte) ([]byte, error) {
 	// materializing multi-GiB tables (e.g. 500k x 4 KiB) in RAM.
 	if !isAgg && !isVector && filterExpr == nil && len(orders) == 0 && offsetVal == 0 &&
 		explain.Route == query.RouteParallelProjectedScan {
-		var pinnedVer uint64
-		if explicit && pinned != nil {
-			pinnedVer = pinned.pinnedVersion
-		}
-		entry.mu.RUnlock()
-		rlocked = false
-
 		if limitVal == 0 {
+			entry.mu.RUnlock()
+			rlocked = false
 			out = le.AppendUint64(out, 0)
 			out = le.AppendUint32(out, 1<<31)
 			return out, nil
@@ -2958,13 +3004,14 @@ func (cs *collSession) handleQueryOpen(p []byte, out []byte) ([]byte, error) {
 			entry:          entry,
 			projCols:       projCols,
 			limitRemaining: limitVal,
-			explicit:       explicit,
-			pinnedVersion:  pinnedVer,
+			pinnedVersion:  observedVer,
 		}
 		cs.cursors[cid] = cur
 		cidPos := len(out)
 		out = le.AppendUint64(out, cid)
-		out, terminal, perr := cs.encodeCursorPage(out, cur)
+		out, terminal, perr := cs.encodeStreamCursorPageLocked(out, cur)
+		entry.mu.RUnlock()
+		rlocked = false
 		if perr != nil {
 			delete(cs.cursors, cid)
 			return nil, perr
@@ -2992,6 +3039,11 @@ func (cs *collSession) handleQueryOpen(p []byte, out []byte) ([]byte, error) {
 		}
 		if explicit && pinned != nil && entry.version.Load() != pinned.pinnedVersion {
 			return errors.New("ERR_UNSUPPORTED: concurrent write invalidated pinned collection scan snapshot")
+		}
+		if !explicit {
+			if err := cs.recordReadVersionLocked(entry.spec.Store, entry.version.Load()); err != nil {
+				return err
+			}
 		}
 		return nil
 	}
@@ -3044,7 +3096,7 @@ func (cs *collSession) handleQueryOpen(p []byte, out []byte) ([]byte, error) {
 			vResp, verr := entry.col.SearchVectorIndexFiltered(ctx, vecOpts, allowSet)
 			if verr != nil && errors.Is(verr, collections.ErrVectorIndexSearchUnavailable) {
 				if rberr := rebuildVectorIndexUnderLock(); rberr != nil {
-					if strings.HasPrefix(rberr.Error(), "ERR_UNSUPPORTED:") {
+					if strings.HasPrefix(rberr.Error(), "ERR_UNSUPPORTED:") || strings.HasPrefix(rberr.Error(), "ERR_CONFLICT:") {
 						return nil, rberr
 					}
 				} else {
@@ -3102,7 +3154,7 @@ func (cs *collSession) handleQueryOpen(p []byte, out []byte) ([]byte, error) {
 		res, eerr := cp.Execute(ctx)
 		if eerr != nil && isVector && errors.Is(eerr, collections.ErrVectorIndexSearchUnavailable) {
 			if rberr := rebuildVectorIndexUnderLock(); rberr != nil {
-				if strings.HasPrefix(rberr.Error(), "ERR_UNSUPPORTED:") {
+				if strings.HasPrefix(rberr.Error(), "ERR_UNSUPPORTED:") || strings.HasPrefix(rberr.Error(), "ERR_CONFLICT:") {
 					return nil, rberr
 				}
 			} else {
@@ -3355,6 +3407,12 @@ func exactVectorDistance(a, b []float32, metric collections.VectorMetric) (float
 }
 
 func (cs *collSession) encodeStreamCursorPage(out []byte, cur *collCursor) ([]byte, bool, error) {
+	cur.entry.mu.RLock()
+	defer cur.entry.mu.RUnlock()
+	return cs.encodeStreamCursorPageLocked(out, cur)
+}
+
+func (cs *collSession) encodeStreamCursorPageLocked(out []byte, cur *collCursor) ([]byte, bool, error) {
 	at := len(out)
 	out = le.AppendUint32(out, 0)
 	const maxPageRows = 512
@@ -3372,11 +3430,8 @@ func (cs *collSession) encodeStreamCursorPage(out []byte, cur *collCursor) ([]by
 		pageMax = int(cur.limitRemaining)
 	}
 
-	cur.entry.mu.RLock()
-	defer cur.entry.mu.RUnlock()
-
-	if cur.explicit && cur.entry.version.Load() != cur.pinnedVersion {
-		return nil, false, errors.New("ERR_UNSUPPORTED: concurrent write invalidated pinned collection scan snapshot")
+	if cur.entry.version.Load() != cur.pinnedVersion {
+		return nil, false, errors.New("ERR_CONFLICT: concurrent write invalidated pinned collection scan snapshot")
 	}
 
 	pageDocs := make([]collections.DocumentRecord, 0, min(pageMax, 64))
