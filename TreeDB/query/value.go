@@ -553,11 +553,11 @@ func CompareValues(a, b Value, semantics NullSemantics) (int, bool) {
 			return 1, true
 		}
 		return bytes.Compare(a.Bytes, b.Bytes), true
-	case 8:
+	case 7:
 		return bytes.Compare(a.Bytes, b.Bytes), true
 	case 9:
 		return compareNumbers(a, b), true
-	case 7:
+	case 8:
 		if a.Bool == b.Bool {
 			return 0, true
 		}
