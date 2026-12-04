@@ -1266,12 +1266,32 @@ func encodeQueryReadyBaseGeneration(identity QueryReadyBaseIdentity, plan queryR
 	}
 }
 
+// QueryReadyBaseOpenOptions controls optional read-time validation behavior
+// when opening a query-ready base generation. The zero value enforces full
+// fail-closed verification (header/table CRC32, zero-padding scans, per-part
+// XXH3-128 checksums, and global dictionary CRC32C).
+type QueryReadyBaseOpenOptions struct {
+	// SkipPayloadChecksums skips per-part XXH3-128 payload/execution hashing,
+	// multi-KB zero-padding scans, and global dictionary CRC32C while still
+	// enforcing magic, version, reserved header bytes, header/table CRC32,
+	// identity, alignment, bounds, and structural parsing.
+	SkipPayloadChecksums bool
+}
+
 func OpenQueryReadyBaseGeneration(data []byte, expected QueryReadyBaseIdentity) (*QueryReadyBaseGeneration, error) {
-	return openQueryReadyBaseGeneration(data, expected, false, nil)
+	return OpenQueryReadyBaseGenerationWithOptions(data, expected, QueryReadyBaseOpenOptions{})
+}
+
+func OpenQueryReadyBaseGenerationWithOptions(data []byte, expected QueryReadyBaseIdentity, opts QueryReadyBaseOpenOptions) (*QueryReadyBaseGeneration, error) {
+	return openQueryReadyBaseGeneration(data, expected, false, nil, opts)
 }
 
 func OpenQueryReadyBaseGenerationFile(path string, expected QueryReadyBaseIdentity) (*QueryReadyBaseGeneration, error) {
-	return OpenQueryReadyBaseGenerationFileRange(path, 0, 0, expected)
+	return OpenQueryReadyBaseGenerationFileWithOptions(path, expected, QueryReadyBaseOpenOptions{})
+}
+
+func OpenQueryReadyBaseGenerationFileWithOptions(path string, expected QueryReadyBaseIdentity, opts QueryReadyBaseOpenOptions) (*QueryReadyBaseGeneration, error) {
+	return OpenQueryReadyBaseGenerationFileRangeWithOptions(path, 0, 0, expected, opts)
 }
 
 // OpenQueryReadyBaseGenerationFileRange maps one exact QRBG image embedded in
@@ -1279,6 +1299,10 @@ func OpenQueryReadyBaseGenerationFile(path string, expected QueryReadyBaseIdenti
 // describe a non-empty in-bounds range. The mapping owner may include page
 // alignment prefix bytes; Stats.BytesMapped reports that actual mapped span.
 func OpenQueryReadyBaseGenerationFileRange(path string, offset, length int64, expected QueryReadyBaseIdentity) (*QueryReadyBaseGeneration, error) {
+	return OpenQueryReadyBaseGenerationFileRangeWithOptions(path, offset, length, expected, QueryReadyBaseOpenOptions{})
+}
+
+func OpenQueryReadyBaseGenerationFileRangeWithOptions(path string, offset, length int64, expected QueryReadyBaseIdentity, opts QueryReadyBaseOpenOptions) (*QueryReadyBaseGeneration, error) {
 	started := time.Now()
 	file, err := os.Open(path)
 	if err != nil {
@@ -1299,7 +1323,7 @@ func OpenQueryReadyBaseGenerationFileRange(path string, offset, length int64, ex
 		closeErr := file.Close()
 		return errors.Join(unmapErr, closeErr)
 	}
-	base, err := openQueryReadyBaseGeneration(data, expected, true, release)
+	base, err := openQueryReadyBaseGeneration(data, expected, true, release, opts)
 	if err != nil {
 		_ = release()
 		return nil, err
@@ -1327,7 +1351,7 @@ func queryReadyGenerationFileRange(file *os.File, offset, length int64) (int, er
 	return int(length), nil
 }
 
-func openQueryReadyBaseGeneration(data []byte, expected QueryReadyBaseIdentity, mapped bool, release func() error) (*QueryReadyBaseGeneration, error) {
+func openQueryReadyBaseGeneration(data []byte, expected QueryReadyBaseIdentity, mapped bool, release func() error, opts QueryReadyBaseOpenOptions) (*QueryReadyBaseGeneration, error) {
 	started := time.Now()
 	if err := validateQueryReadyBaseIdentity(expected); err != nil {
 		return nil, err
@@ -1375,14 +1399,20 @@ func openQueryReadyBaseGeneration(data []byte, expected QueryReadyBaseIdentity, 
 	if payloadOffset64 > uint64(len(data)) || payloadOffset64 < uint64(tableEnd) || payloadOffset64%queryReadyBasePayloadAlignment != 0 {
 		return nil, fmt.Errorf("typedcolumn: query-ready base payload offset=%d invalid for table_end=%d total=%d", payloadOffset64, tableEnd, len(data))
 	}
-	if err := queryReadyBaseValidateZeroPadding(data[tableEnd:int(payloadOffset64)], "header"); err != nil {
-		return nil, err
+	if !opts.SkipPayloadChecksums {
+		if err := queryReadyBaseValidateZeroPadding(data[tableEnd:int(payloadOffset64)], "header"); err != nil {
+			return nil, err
+		}
+	}
+	bytesValidated := int64(len(data))
+	if opts.SkipPayloadChecksums {
+		bytesValidated = queryReadyBaseHeaderBytes + int64(len(table))
 	}
 	stats := QueryReadyBaseOpenStats{
 		Mapped:         mapped,
 		BytesRead:      int64(len(data)),
 		BytesDecoded:   queryReadyBaseHeaderBytes + int64(len(table)),
-		BytesValidated: int64(len(data)),
+		BytesValidated: bytesValidated,
 	}
 	if mapped {
 		stats.BytesMapped = int64(len(data))
@@ -1436,16 +1466,20 @@ func openQueryReadyBaseGeneration(data []byte, expected QueryReadyBaseIdentity, 
 		if offset < previousEnd || offset%columnPartImageSectionAlignment != 0 || length < ColumnPartImageManifestHeaderBytes || length > len(data)-offset {
 			return nil, fmt.Errorf("typedcolumn: query-ready base part[%d] offset=%d length=%d invalid for previous_end=%d total=%d", i, offset, length, previousEnd, len(data))
 		}
-		if err := queryReadyBaseValidateZeroPadding(data[previousEnd:offset], fmt.Sprintf("before part[%d]", i)); err != nil {
-			return nil, err
+		if !opts.SkipPayloadChecksums {
+			if err := queryReadyBaseValidateZeroPadding(data[previousEnd:offset], fmt.Sprintf("before part[%d]", i)); err != nil {
+				return nil, err
+			}
 		}
 		executionOffset, executionLength := int(executionOffset64), int(executionLength64)
 		imageEnd := offset + length
 		if executionOffset < imageEnd || executionOffset%queryReadyExecutionImagePayloadAlign != 0 || executionLength < queryReadyExecutionImageHeaderBytes || executionLength > len(data)-executionOffset {
 			return nil, fmt.Errorf("typedcolumn: query-ready base part[%d] execution offset=%d length=%d invalid for image_end=%d total=%d", i, executionOffset, executionLength, imageEnd, len(data))
 		}
-		if err := queryReadyBaseValidateZeroPadding(data[imageEnd:executionOffset], fmt.Sprintf("before part[%d] execution", i)); err != nil {
-			return nil, err
+		if !opts.SkipPayloadChecksums {
+			if err := queryReadyBaseValidateZeroPadding(data[imageEnd:executionOffset], fmt.Sprintf("before part[%d] execution", i)); err != nil {
+				return nil, err
+			}
 		}
 		spec := partOpenSpec{
 			sourceGeneration: sourceGeneration,
@@ -1488,8 +1522,10 @@ func openQueryReadyBaseGeneration(data []byte, expected QueryReadyBaseIdentity, 
 		if gdOffset < previousEnd || gdOffset%queryReadyBasePayloadAlignment != 0 || gdLength > len(data)-gdOffset {
 			return nil, fmt.Errorf("typedcolumn: query-ready base global dict offset=%d length=%d invalid for previous_end=%d total=%d", gdOffset, gdLength, previousEnd, len(data))
 		}
-		if err := queryReadyBaseValidateZeroPadding(data[previousEnd:gdOffset], "before global dict"); err != nil {
-			return nil, err
+		if !opts.SkipPayloadChecksums {
+			if err := queryReadyBaseValidateZeroPadding(data[previousEnd:gdOffset], "before global dict"); err != nil {
+				return nil, err
+			}
 		}
 		if gdOffset+gdLength != len(data) {
 			return nil, fmt.Errorf("typedcolumn: query-ready base has %d trailing bytes after global dict", len(data)-(gdOffset+gdLength))
@@ -1501,9 +1537,11 @@ func openQueryReadyBaseGeneration(data []byte, expected QueryReadyBaseIdentity, 
 	decodedBytes := make([]int64, len(specs))
 	validatePart := func(i int) error {
 		spec := &specs[i]
-		gotChecksum := queryReadyBasePartChecksum(spec.partBytes)
-		if gotChecksum != spec.wantChecksum {
-			return fmt.Errorf("typedcolumn: query-ready base part[%d] checksum=%x want %x", i, gotChecksum, spec.wantChecksum)
+		if !opts.SkipPayloadChecksums {
+			gotChecksum := queryReadyBasePartChecksum(spec.partBytes)
+			if gotChecksum != spec.wantChecksum {
+				return fmt.Errorf("typedcolumn: query-ready base part[%d] checksum=%x want %x", i, gotChecksum, spec.wantChecksum)
+			}
 		}
 		manifestLength, err := ColumnPartImageManifestLength(spec.partBytes[:ColumnPartImageManifestHeaderBytes])
 		if err != nil {
@@ -1522,13 +1560,16 @@ func openQueryReadyBaseGeneration(data []byte, expected QueryReadyBaseIdentity, 
 		}
 		// Decode only bounded structural metadata. Encoded column payloads and
 		// dictionaries remain mmap-backed and are not decoded or copied.
-		// spec.partBytes was already verified above by the 128-bit XXH3 part
-		// checksum, so skip redundant per-section CRC32 passes here.
+		// When SkipPayloadChecksums is false, spec.partBytes was already verified
+		// above by the 128-bit XXH3 part checksum, so skip redundant per-section
+		// CRC32 passes here.
 		if err := validateQueryReadyBasePartStructuresVerified(image); err != nil {
 			return fmt.Errorf("typedcolumn: query-ready base part[%d] validate structures: %w", i, err)
 		}
-		if got := queryReadyBasePartChecksum(spec.executionBytes); got != spec.wantExecutionChecksum {
-			return fmt.Errorf("typedcolumn: query-ready base part[%d] execution checksum=%x want %x", i, got, spec.wantExecutionChecksum)
+		if !opts.SkipPayloadChecksums {
+			if got := queryReadyBasePartChecksum(spec.executionBytes); got != spec.wantExecutionChecksum {
+				return fmt.Errorf("typedcolumn: query-ready base part[%d] execution checksum=%x want %x", i, got, spec.wantExecutionChecksum)
+			}
 		}
 		execution, err := parseQueryReadyExecutionImage(spec.executionBytes, image.Rows)
 		if err != nil {
@@ -1550,9 +1591,11 @@ func openQueryReadyBaseGeneration(data []byte, expected QueryReadyBaseIdentity, 
 		gdWG.Add(1)
 		go func() {
 			defer gdWG.Done()
-			if got := parallelCRC32C(globalDictBytes, crcWorkers); got != wantGDCRC {
-				gdErr = fmt.Errorf("typedcolumn: query-ready base global dict checksum=%08x want %08x", got, wantGDCRC)
-				return
+			if !opts.SkipPayloadChecksums {
+				if got := parallelCRC32C(globalDictBytes, crcWorkers); got != wantGDCRC {
+					gdErr = fmt.Errorf("typedcolumn: query-ready base global dict checksum=%08x want %08x", got, wantGDCRC)
+					return
+				}
 			}
 			globalDicts, gdErr = parseQueryReadyGlobalDictSection(globalDictBytes, len(parts))
 		}()

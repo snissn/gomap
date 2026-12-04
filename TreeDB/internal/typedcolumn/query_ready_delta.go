@@ -220,7 +220,7 @@ func buildQueryReadyDeltaEnvelope(kind QueryReadyGenerationKind, identity QueryR
 }
 
 func OpenQueryReadyDeltaGeneration(data []byte, expected QueryReadyBaseIdentity) (*QueryReadyDeltaGeneration, error) {
-	return openQueryReadyDeltaEnvelope(data, expected, QueryReadyGenerationDelta)
+	return openQueryReadyDeltaEnvelope(data, expected, QueryReadyGenerationDelta, QueryReadyBaseOpenOptions{})
 }
 
 // OpenQueryReadyDeltaGenerationFile opens a QRDG through a read-only mapping.
@@ -232,11 +232,15 @@ func OpenQueryReadyDeltaGenerationFile(path string, expected QueryReadyBaseIdent
 }
 
 func OpenQueryReadyDeltaGenerationFileRange(path string, offset, length int64, expected QueryReadyBaseIdentity) (*QueryReadyDeltaGeneration, error) {
-	return openQueryReadyDeltaEnvelopeFileRange(path, offset, length, expected, QueryReadyGenerationDelta)
+	return openQueryReadyDeltaEnvelopeFileRange(path, offset, length, expected, QueryReadyGenerationDelta, QueryReadyBaseOpenOptions{})
 }
 
 func OpenQueryReadyConsolidatedBaseGeneration(data []byte, expected QueryReadyBaseIdentity) (*QueryReadyDeltaGeneration, error) {
-	return openQueryReadyDeltaEnvelope(data, expected, QueryReadyGenerationConsolidatedBase)
+	return OpenQueryReadyConsolidatedBaseGenerationWithOptions(data, expected, QueryReadyBaseOpenOptions{})
+}
+
+func OpenQueryReadyConsolidatedBaseGenerationWithOptions(data []byte, expected QueryReadyBaseIdentity, opts QueryReadyBaseOpenOptions) (*QueryReadyDeltaGeneration, error) {
+	return openQueryReadyDeltaEnvelope(data, expected, QueryReadyGenerationConsolidatedBase, opts)
 }
 
 func OpenQueryReadyConsolidatedBaseGenerationFile(path string, expected QueryReadyBaseIdentity) (*QueryReadyDeltaGeneration, error) {
@@ -244,10 +248,14 @@ func OpenQueryReadyConsolidatedBaseGenerationFile(path string, expected QueryRea
 }
 
 func OpenQueryReadyConsolidatedBaseGenerationFileRange(path string, offset, length int64, expected QueryReadyBaseIdentity) (*QueryReadyDeltaGeneration, error) {
-	return openQueryReadyDeltaEnvelopeFileRange(path, offset, length, expected, QueryReadyGenerationConsolidatedBase)
+	return OpenQueryReadyConsolidatedBaseGenerationFileRangeWithOptions(path, offset, length, expected, QueryReadyBaseOpenOptions{})
 }
 
-func openQueryReadyDeltaEnvelopeFileRange(path string, offset, length int64, expected QueryReadyBaseIdentity, kind QueryReadyGenerationKind) (*QueryReadyDeltaGeneration, error) {
+func OpenQueryReadyConsolidatedBaseGenerationFileRangeWithOptions(path string, offset, length int64, expected QueryReadyBaseIdentity, opts QueryReadyBaseOpenOptions) (*QueryReadyDeltaGeneration, error) {
+	return openQueryReadyDeltaEnvelopeFileRange(path, offset, length, expected, QueryReadyGenerationConsolidatedBase, opts)
+}
+
+func openQueryReadyDeltaEnvelopeFileRange(path string, offset, length int64, expected QueryReadyBaseIdentity, kind QueryReadyGenerationKind, opts QueryReadyBaseOpenOptions) (*QueryReadyDeltaGeneration, error) {
 	started := time.Now()
 	file, err := os.Open(path)
 	if err != nil {
@@ -266,7 +274,7 @@ func openQueryReadyDeltaEnvelopeFileRange(path string, offset, length int64, exp
 	release := func() error {
 		return errors.Join(munmapQueryReadyBaseFile(mapping), file.Close())
 	}
-	generation, err := openQueryReadyDeltaEnvelope(data, expected, kind)
+	generation, err := openQueryReadyDeltaEnvelope(data, expected, kind, opts)
 	if err != nil {
 		_ = release()
 		return nil, err
@@ -282,7 +290,7 @@ func openQueryReadyDeltaEnvelopeFileRange(path string, offset, length int64, exp
 	return generation, nil
 }
 
-func openQueryReadyDeltaEnvelope(data []byte, expected QueryReadyBaseIdentity, expectedKind QueryReadyGenerationKind) (*QueryReadyDeltaGeneration, error) {
+func openQueryReadyDeltaEnvelope(data []byte, expected QueryReadyBaseIdentity, expectedKind QueryReadyGenerationKind, opts QueryReadyBaseOpenOptions) (*QueryReadyDeltaGeneration, error) {
 	started := time.Now()
 	if err := validateQueryReadyBaseIdentity(expected); err != nil {
 		return nil, err
@@ -340,8 +348,10 @@ func openQueryReadyDeltaEnvelope(data []byte, expected QueryReadyBaseIdentity, e
 	if innerBytes64 != uint64(len(data))-payloadOffset64 {
 		return nil, fmt.Errorf("typedcolumn: query-ready delta inner bytes=%d want %d", innerBytes64, uint64(len(data))-payloadOffset64)
 	}
-	if err := queryReadyBaseValidateZeroPadding(data[tableEnd:int(payloadOffset64)], "query-ready delta header"); err != nil {
-		return nil, err
+	if !opts.SkipPayloadChecksums {
+		if err := queryReadyBaseValidateZeroPadding(data[tableEnd:int(payloadOffset64)], "query-ready delta header"); err != nil {
+			return nil, err
+		}
 	}
 	tombstones := make([]Tombstone, int(tombstoneCount))
 	for i := range tombstones {
@@ -355,7 +365,7 @@ func openQueryReadyDeltaEnvelope(data []byte, expected QueryReadyBaseIdentity, e
 		}
 	}
 	innerData := data[int(payloadOffset64):]
-	base, err := OpenQueryReadyBaseGeneration(innerData, identity)
+	base, err := OpenQueryReadyBaseGenerationWithOptions(innerData, identity, opts)
 	if err != nil {
 		return nil, fmt.Errorf("typedcolumn: open query-ready delta parts: %w", err)
 	}
@@ -372,13 +382,17 @@ func openQueryReadyDeltaEnvelope(data []byte, expected QueryReadyBaseIdentity, e
 	if kind == QueryReadyGenerationConsolidatedBase && originBaseParts+accumulatedDeltaParts != len(base.Parts) {
 		return nil, fmt.Errorf("typedcolumn: query-ready consolidated lineage parts=%d+%d want embedded=%d", originBaseParts, accumulatedDeltaParts, len(base.Parts))
 	}
+	bytesValidated := int64(len(data))
+	if opts.SkipPayloadChecksums {
+		bytesValidated = int64(queryReadyDeltaHeaderBytes+len(table)) + base.Stats.BytesValidated
+	}
 	return &QueryReadyDeltaGeneration{
 		Kind: kind, Identity: identity, Base: base, Tombstones: tombstones,
 		OriginBaseParts: originBaseParts, AccumulatedDeltaParts: accumulatedDeltaParts, data: data,
 		Stats: QueryReadyDeltaOpenStats{
 			Parts: len(base.Parts), Rows: base.Stats.Rows, Tombstones: len(tombstones),
 			BytesRead: int64(len(data)), BytesDecoded: int64(queryReadyDeltaHeaderBytes+len(table)) + base.Stats.BytesDecoded,
-			BytesValidated: int64(len(data)), OpenTime: time.Since(started),
+			BytesValidated: bytesValidated, OpenTime: time.Since(started),
 		},
 	}, nil
 }

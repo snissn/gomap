@@ -2,11 +2,13 @@ package typedcolumn
 
 import (
 	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -628,4 +630,85 @@ func requireQueryReadyGenerationFileOpen(tb testing.TB) {
 	if !QueryReadyGenerationFileOpenSupported() {
 		tb.Skip("query-ready generation file open requires read-only mmap support")
 	}
+}
+
+func TestQueryReadyGenerationOpenCache_SkipChecksumsVerifyIsolation(t *testing.T) {
+	requireQueryReadyGenerationFileOpen(t)
+
+	t.Run("skip_then_verify_rejects_corruption", func(t *testing.T) {
+		files := queryReadyOpenTestFiles(t)
+		raw := append([]byte(nil), mustReadQueryReadyOpenFile(t, files.Base.Path)...)
+		// Corrupt the final byte of part 0's execution payload while keeping
+		// QRBG header/table CRC32 and execution image headers intact.
+		entry := raw[queryReadyBaseHeaderBytes : queryReadyBaseHeaderBytes+queryReadyBasePartEntryBytes]
+		execOffset := int(binary.LittleEndian.Uint64(entry[96:104]))
+		execLength := int(binary.LittleEndian.Uint64(entry[104:112]))
+		raw[execOffset+execLength-1] ^= 0x01
+		if err := os.WriteFile(files.Base.Path, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		cache := NewQueryReadyGenerationOpenCache(files.Key)
+		skipFiles := files
+		skipFiles.SkipPayloadChecksums = true
+		prepared, err := cache.Open(skipFiles)
+		if err != nil || prepared == nil {
+			t.Fatalf("SkipChecksums open failed: prepared=%p err=%v", prepared, err)
+		}
+
+		verifyFiles := files
+		verifyFiles.SkipPayloadChecksums = false
+		if got, err := cache.Open(verifyFiles); err == nil || got != nil || !strings.Contains(err.Error(), "execution checksum") {
+			t.Fatalf("Verify after SkipChecksums prepared=%p err=%v want execution checksum error", got, err)
+		}
+		if state := cache.Stats().State; state != QueryReadyOpenCorrupt {
+			t.Fatalf("cache state=%s want %s", state, QueryReadyOpenCorrupt)
+		}
+		if _, err := cache.Open(skipFiles); err == nil {
+			t.Fatal("cache in corrupt state must reject subsequent SkipChecksums opens")
+		}
+		if err := cache.Close(); err != nil {
+			t.Fatalf("close cache: %v", err)
+		}
+	})
+
+	t.Run("skip_then_verify_upgrades_valid_entry", func(t *testing.T) {
+		files := queryReadyOpenTestFiles(t)
+		cache := NewQueryReadyGenerationOpenCache(files.Key)
+		t.Cleanup(func() { _ = cache.Close() })
+
+		skipFiles := files
+		skipFiles.SkipPayloadChecksums = true
+		p1, err := cache.Open(skipFiles)
+		if err != nil || p1 == nil {
+			t.Fatalf("SkipChecksums open: %v", err)
+		}
+		if stats := cache.Stats(); stats.ColdOpens != 1 || stats.CacheHits != 0 {
+			t.Fatalf("after skip open stats=%+v", stats)
+		}
+
+		verifyFiles := files
+		verifyFiles.SkipPayloadChecksums = false
+		p2, err := cache.Open(verifyFiles)
+		if err != nil || p2 == nil {
+			t.Fatalf("Verify upgrade open: %v", err)
+		}
+		if p2 == p1 {
+			t.Fatal("Verify open must not reuse unverified prepared generation")
+		}
+		if stats := cache.Stats(); stats.ColdOpens != 2 || stats.CacheHits != 0 {
+			t.Fatalf("after verify upgrade stats=%+v", stats)
+		}
+
+		// Verified entry satisfies both Verify and SkipChecksums as warm cache hits.
+		if p3, err := cache.Open(verifyFiles); err != nil || p3 != p2 {
+			t.Fatalf("warm verify open=%p want %p err=%v", p3, p2, err)
+		}
+		if p4, err := cache.Open(skipFiles); err != nil || p4 != p2 {
+			t.Fatalf("warm skip open after verify=%p want %p err=%v", p4, p2, err)
+		}
+		if stats := cache.Stats(); stats.ColdOpens != 2 || stats.CacheHits != 2 {
+			t.Fatalf("after warm hits stats=%+v", stats)
+		}
+	})
 }
