@@ -5408,3 +5408,12 @@ and filtered-ANN delta/tombstone helper hooks.
   verify full online vector, text, and extended secondary index DDL round-trips
   across JSON/BSON collections, `listIndexes`, `dropIndexes`, catalog version
   bumps, and prepared search cache invalidation.
+
+
+## Experimental js/wasm verification
+
+See the [browser Worker replay](../../../examples/treedb_browser/README.md) for
+Chromium CRUD and range ordering, an exclusive mount, checkpoint and clean
+reopen, and acknowledged command-WAL writes surviving forced Worker termination.
+The browser scope does not change the native verification matrix or establish
+power-loss guarantees for OPFS.

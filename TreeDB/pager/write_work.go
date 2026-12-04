@@ -162,6 +162,10 @@ func (p *Pager) writeOwnedSpanWithWork(first uint64, images [][]byte, durable, p
 		}
 		return companion.writeOwnedSpanWithWork(first-page.PrimaryBankNamespace, images, durable, publication, sealOffset, sealLength, beforeFence, work)
 	}
+	if durable {
+		p.mappingIO.Lock()
+		defer p.mappingIO.Unlock()
+	}
 	if p.readOnly {
 		return nil, false, ErrReadOnly
 	}
@@ -259,7 +263,7 @@ func (p *Pager) writeOwnedSpanWithWork(first uint64, images [][]byte, durable, p
 		if mappedRangeSyncRequired() {
 			// The owned span shares one mapping. Preserve unrelated dirty
 			// cells because this platform flushed only this exact physical range.
-			if err := msyncFile(p.chunks[chunk][flushStart:flushEnd]); err != nil {
+			if err := syncMappedRange(p.file, int64(chunk)*p.chunkSize+int64(flushStart), p.chunks[chunk][flushStart:flushEnd]); err != nil {
 				return nil, false, err
 			}
 		}

@@ -5280,3 +5280,13 @@ Collection metadata persists the following optional fields on each `IndexDefinit
 - `sparse` (`bool`, optional): when `true`, documents where any indexed component is missing or null emit zero entries in that secondary index root.
 - `partial_filter` (`*IndexPartialFilter`, optional): persists an AND conjunction of `{field, op, value, values}` scalar conditions (`eq`, `ne`, `gt`, `gte`, `lt`, `lte`, `in`, `exists` over string, int64/float64 numeric, and bool). Documents failing the filter emit zero entries in that secondary index root.
 - `expire_after_seconds` (`*int64`, optional, `>= 0`): declares a single-field, non-unique, non-multikey, non-bool TTL secondary index whose stored key values represent timestamps (`bson.DateTime`, `bson.Timestamp` where expiration uses `T` as unix seconds while increment `I` distinguishes ordered keys only, `int64` unix seconds or unix milliseconds, `float64` or `bson.Decimal128` unix seconds, or RFC3339/RFC3339Nano strings).
+
+
+## Experimental browser backing storage
+
+The [browser Worker example](../../../examples/treedb_browser/README.md) runs the
+existing TreeDB index, value log, and WAL formats on a browser-local filesystem.
+Its OPFS inode names and namespace journal are an adapter format, not a POSIX
+database directory. Its buffering is not shared-backed mmap; dirty index bytes
+are transferred at the existing pager fences. See the example for its limited
+write, recovery, and compatibility claims.
