@@ -2,6 +2,7 @@ package collections
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -408,6 +409,8 @@ func appendAnyIndexKeyComponentV2(dst []byte, value any, found bool) ([]byte, []
 			b = 1
 		}
 		return appendBSONIndexKeyComponentV2(dst, bson.RawValue{Type: bson.TypeBoolean, Value: []byte{b}})
+	case []byte:
+		return appendAnyIndexKeyComponentV2(dst, base64.StdEncoding.EncodeToString(v), true)
 	case string:
 		if !utf8.ValidString(v) {
 			return dst, nil, fmt.Errorf("%w: invalid UTF-8 string", errBSONIndexKeyV2Malformed)

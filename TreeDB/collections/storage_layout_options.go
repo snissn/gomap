@@ -537,8 +537,19 @@ func convertColumnDeclaredTemplateV1Value(col ColumnStoreColumn, raw []byte, fou
 		case templateV1KindJSONNumber:
 			pos := 1
 			nb, err := readTemplateV1JSONNumberBytes(raw, &pos)
-			if err != nil {
-				return columnDeclaredValue{}, err
+			if err != nil || pos != len(raw) {
+				return columnDeclaredValue{}, errors.New("malformed template-v1 JSON number")
+			}
+			if col.ValueType == ColumnStoreValueFloat32 {
+				f32, err2 := strconv.ParseFloat(string(nb), 32)
+				if err2 != nil {
+					return columnDeclaredValue{}, err2
+				}
+				if math.IsNaN(f32) || math.IsInf(f32, 0) {
+					return columnDeclaredValue{}, errors.New("non-finite float")
+				}
+				val.Float32 = float32(f32)
+				return val, nil
 			}
 			var err2 error
 			f, err2 = strconv.ParseFloat(string(nb), 64)
@@ -777,11 +788,15 @@ func convertColumnDeclaredTemplateV1Value(col ColumnStoreColumn, raw []byte, fou
 				if err != nil {
 					return columnDeclaredValue{}, err
 				}
-				var err2 error
-				f, err2 = strconv.ParseFloat(string(nb), 64)
+				f32, err2 := strconv.ParseFloat(string(nb), 32)
 				if err2 != nil {
 					return columnDeclaredValue{}, err2
 				}
+				if math.IsNaN(f32) || math.IsInf(f32, 0) {
+					return columnDeclaredValue{}, fmt.Errorf("float32_vector[%d] out of range", i)
+				}
+				vec[i] = float32(f32)
+				continue
 			default:
 				return columnDeclaredValue{}, fmt.Errorf("float32_vector[%d] invalid kind %d", i, ek)
 			}

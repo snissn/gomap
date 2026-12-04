@@ -2164,3 +2164,72 @@ func TestEngineRowJSONLoadedUint64SupportsPatchIncAboveMaxInt64(t *testing.T) {
 		t.Fatalf("GetRow = %+v, want uint64(%d)", got, want)
 	}
 }
+
+func TestEngineRowBytesBSONOrderedV2AndFloat32DirectPrecision(t *testing.T) {
+	// 1. Native bytes on RowSchema with IndexValueBSONOrderedV2 (single & compound) must insert and query cleanly.
+	_, mgr := openRowSchemaTestDB(t)
+	opts, err := NewRowCollectionOptionsWithSchema(DocumentFormatTemplateV1, &RowSchema{
+		Columns: []RowColumnDef{
+			{Name: "grp", Type: RowColInt64, Nullable: false},
+			{Name: "bin", Type: RowColBytes, Nullable: false},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewRowCollectionOptionsWithSchema: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name:    "bytes_bson_v2",
+		Options: opts,
+		Indexes: []IndexDefinition{
+			{Name: "idx_bin", Field: "bin", ValueType: IndexValueBSONOrderedV2, Unique: true},
+			{
+				Name:      "idx_grp_bin",
+				ValueType: IndexValueBSONOrderedV2,
+				Components: []IndexComponent{
+					{Field: "grp", Direction: IndexDirectionAscending},
+					{Field: "bin", Direction: IndexDirectionAscending},
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("bytes_bson_v2")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	rawBin := []byte{0x00, 0xff, 0xfe, 'a', 'b'}
+	if _, err := col.InsertRowBatch([][]byte{[]byte("r1")}, [][]RowValue{{RowInt64(7), RowBytes(rawBin)}}); err != nil {
+		t.Fatalf("InsertRowBatch BSONOrderedV2 bytes: %v", err)
+	}
+	// Duplicate binary value must fail unique constraint.
+	if _, err := col.InsertRowBatch([][]byte{[]byte("r2")}, [][]RowValue{{RowInt64(8), RowBytes(rawBin)}}); err == nil {
+		t.Fatalf("expected unique conflict on duplicate RowBytes in BSONOrderedV2 index")
+	}
+
+	// 2. Direct TD1D Float32 and Float32Vector JSONNumber parsing must match 32-bit precision (no double rounding).
+	makeJSONNum := func(num string) []byte {
+		b := []byte{templateV1KindJSONNumber}
+		b = appendTemplateV1Uvarint(b, uint64(len(num)))
+		return append(b, num...)
+	}
+	f32Col := ColumnStoreColumn{Name: "f", Path: "f", ValueType: ColumnStoreValueFloat32}
+	maxVal, err := convertColumnDeclaredTemplateV1Value(f32Col, makeJSONNum("3.4028235e38"), true)
+	if err != nil || maxVal.Float32 != math.MaxFloat32 {
+		t.Fatalf("Float32(3.4028235e38) = (%v, %v), want math.MaxFloat32", maxVal.Float32, err)
+	}
+	exactVal, err := convertColumnDeclaredTemplateV1Value(f32Col, makeJSONNum("1.0000000596046448"), true)
+	if err != nil || math.Float32bits(exactVal.Float32) != 0x3f800001 {
+		t.Fatalf("Float32(1.0000000596046448) bits = 0x%08x (err=%v), want 0x3f800001", math.Float32bits(exactVal.Float32), err)
+	}
+
+	vecCol := ColumnStoreColumn{Name: "vec", Path: "vec", ValueType: ColumnStoreValueFloat32Vector, VectorDims: 2}
+	vecRaw := []byte{templateV1KindArray}
+	vecRaw = appendTemplateV1Uvarint(vecRaw, 2)
+	vecRaw = append(vecRaw, makeJSONNum("3.4028235e38")...)
+	vecRaw = append(vecRaw, makeJSONNum("1.0000000596046448")...)
+	vecVal, err := convertColumnDeclaredTemplateV1Value(vecCol, vecRaw, true)
+	if err != nil || len(vecVal.Float32Vector) != 2 || vecVal.Float32Vector[0] != math.MaxFloat32 || math.Float32bits(vecVal.Float32Vector[1]) != 0x3f800001 {
+		t.Fatalf("Float32Vector = (%+v, %v), want [MaxFloat32, 0x3f800001]", vecVal.Float32Vector, err)
+	}
+}
