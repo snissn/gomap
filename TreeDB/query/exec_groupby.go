@@ -342,7 +342,7 @@ func (t *arenaGroupTable) updateAggState(st *aggState, v Value) error {
 				st.sumInt += v.I64
 			}
 		case KindFloat64:
-			if !math.IsNaN(v.F64) {
+			if t.semantics == NullSemanticsMongo || !math.IsNaN(v.F64) {
 				st.count++
 				if !st.hasFloat {
 					if st.sumBig != nil {
@@ -364,7 +364,7 @@ func (t *arenaGroupTable) updateAggState(st *aggState, v Value) error {
 		if v.IsNullOrMissing() {
 			return nil
 		}
-		if f, ok := v.AsFloat64(); ok && !math.IsNaN(f) {
+		if f, ok := v.AsFloat64(); ok && (t.semantics == NullSemanticsMongo || !math.IsNaN(f)) {
 			st.count++
 			st.sumFloat += f
 			st.hasFloat = true

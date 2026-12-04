@@ -628,6 +628,9 @@ func valueTruthyWith(v Value, semantics NullSemantics) bool {
 	case KindInt64:
 		return v.I64 != 0
 	case KindFloat64:
+		if semantics == NullSemanticsMongo {
+			return v.F64 != 0
+		}
 		return v.F64 != 0 && !math.IsNaN(v.F64)
 	default:
 		return semantics == NullSemanticsMongo

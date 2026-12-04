@@ -4440,3 +4440,62 @@ func TestMongoGatewayAggregateReviewFixesRound37(t *testing.T) {
 		t.Fatalf("expected binary field path $b.x to be omitted, got %+v", rows[0])
 	}
 }
+
+func TestMongoGatewayAggregateReviewFixesRound38(t *testing.T) {
+	_, client, cleanup := startOfficialDriverServerWithOptions(t, collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	coll := client.Database("r38agg").Collection("nan_docs")
+	if _, err := coll.InsertOne(ctx, bson.D{
+		{Key: "_id", Value: "n1"},
+		{Key: "x", Value: math.NaN()},
+	}); err != nil {
+		t.Fatalf("InsertOne: %v", err)
+	}
+
+	// 1. NaN is truthy in $cond / $not
+	cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+		{{Key: "$project", Value: bson.D{
+			{Key: "_id", Value: 0},
+			{Key: "truth", Value: bson.D{{Key: "$cond", Value: bson.A{"$x", "yes", "no"}}}},
+			{Key: "neg", Value: bson.D{{Key: "$not", Value: bson.A{"$x"}}}},
+		}}},
+	})
+	if err != nil {
+		t.Fatalf("Aggregate cond/not: %v", err)
+	}
+	var rows []bson.M
+	if err := cur.All(ctx, &rows); err != nil {
+		t.Fatalf("All cond/not: %v", err)
+	}
+	if len(rows) != 1 || rows[0]["truth"] != "yes" || rows[0]["neg"] != false {
+		t.Fatalf("expected truth=yes, neg=false for NaN, got %+v", rows)
+	}
+
+	// 2. NaN propagates through $sum and $avg
+	cur, err = coll.Aggregate(ctx, mongo.Pipeline{
+		{{Key: "$group", Value: bson.D{
+			{Key: "_id", Value: nil},
+			{Key: "sum", Value: bson.D{{Key: "$sum", Value: "$x"}}},
+			{Key: "avg", Value: bson.D{{Key: "$avg", Value: "$x"}}},
+		}}},
+	})
+	if err != nil {
+		t.Fatalf("Aggregate sum/avg: %v", err)
+	}
+	rows = nil
+	if err := cur.All(ctx, &rows); err != nil {
+		t.Fatalf("All sum/avg: %v", err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("got %d rows, want 1", len(rows))
+	}
+	sf, sok := rows[0]["sum"].(float64)
+	af, aok := rows[0]["avg"].(float64)
+	if !sok || !math.IsNaN(sf) || !aok || !math.IsNaN(af) {
+		t.Fatalf("expected NaN for sum and avg, got %+v", rows[0])
+	}
+}
