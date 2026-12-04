@@ -488,7 +488,7 @@ func encodeColumnManifestHeaderRecord(input ColumnPublishManifestEncodeInput, ge
 func columnManifestPreparedPartCountAtGeneration(assets []ColumnPreparedAsset, generation uint64) int {
 	count := 0
 	for _, asset := range assets {
-		if asset.Ref.Generation != generation {
+		if asset.Ref.Generation != 0 && asset.Ref.Generation != generation {
 			continue
 		}
 		if asset.Ref.Kind == ColumnAssetKindTCS1PartImage || asset.Ref.Kind == ColumnAssetKindTCS1TypedColumnPart {
