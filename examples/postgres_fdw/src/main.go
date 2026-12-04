@@ -257,33 +257,41 @@ func (s *conn) mut(op byte, id, bucket int64, v []byte) error {
 		return errInvalidMutation
 	}
 	pk := s.primaryKeySlice(id)
-	var oldBucket int64
 	if op == 1 {
-		// Check existence in transaction view (including earlier staged writes in this batch).
-		exists, err := s.tx.Has(pk)
+		encoded, err := encodeRow(s.tmp[:0], bucket, v)
 		if err != nil {
 			return err
 		}
-		if exists {
+		s.tmp = encoded
+		inserted, err := s.tx.SetIfAbsent(pk, encoded)
+		if err != nil {
+			return err
+		}
+		if !inserted {
 			return errDuplicateID
 		}
+		if err := s.tx.Set(s.secondaryKeySlice(bucket, id), secondaryValue); err != nil {
+			return err
+		}
+		s.putReadMeta(id, bucket)
+		return nil
+	}
+	var oldBucket int64
+	// Reuse primary read metadata cached earlier within the SAME ConditionalTxn,
+	// which already recorded pk's read revision for conflict detection.
+	if cachedBucket, ok := s.findReadMeta(id); ok {
+		oldBucket = cachedBucket
 	} else {
-		// Reuse primary read metadata cached earlier within the SAME ConditionalTxn,
-		// which already recorded pk's read revision for conflict detection.
-		if cachedBucket, ok := s.findReadMeta(id); ok {
-			oldBucket = cachedBucket
-		} else {
-			data, err := s.tx.GetAppend(pk, s.tmp[:0])
-			if errors.Is(err, td.ErrKeyNotFound) {
-				return errMissingRow
-			}
-			if err != nil {
-				return err
-			}
-			oldBucket, _, err = parseRow(data)
-			if err != nil {
-				return err
-			}
+		data, err := s.tx.GetAppend(pk, s.tmp[:0])
+		if errors.Is(err, td.ErrKeyNotFound) {
+			return errMissingRow
+		}
+		if err != nil {
+			return err
+		}
+		oldBucket, _, err = parseRow(data)
+		if err != nil {
+			return err
 		}
 	}
 	if op == 3 || (op == 2 && bucket != oldBucket) {
@@ -303,7 +311,7 @@ func (s *conn) mut(op byte, id, bucket int64, v []byte) error {
 	if err := s.tx.Set(pk, encoded); err != nil {
 		return err
 	}
-	if op == 1 || bucket != oldBucket {
+	if bucket != oldBucket {
 		if err := s.tx.Set(s.secondaryKeySlice(bucket, id), secondaryValue); err != nil {
 			return err
 		}

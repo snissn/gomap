@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -530,4 +531,83 @@ func BenchmarkOwner_MixedReadWrite(b *testing.B) {
 		}
 	}
 	b.StopTimer()
+}
+
+func BenchmarkConditionalInsert128(b *testing.B) {
+	const readSetStat = "treedb.cache.conditional_txn.read_set.entries_total"
+	payload := bytes.Repeat([]byte{'b'}, 128)
+	for _, walOff := range []bool{true, false} {
+		walName := "WALDurable"
+		if walOff {
+			walName = "NoWAL"
+		}
+		for _, mode := range []string{"HasAndSet", "SetIfAbsent"} {
+			b.Run(walName+"/"+mode, func(b *testing.B) {
+				opts := defaultOwnerOptions(b.TempDir())
+				if walOff {
+					opts.Durability = td.DurabilityWALOffRelaxed
+				}
+				db, err := td.Open(opts)
+				if err != nil {
+					b.Fatalf("td.Open: %v", err)
+				}
+				b.Cleanup(func() { _ = db.Close() })
+
+				s := &conn{db: db, tmp: make([]byte, 0, 512)}
+				var nextID int64
+				useSetIfAbsent := mode == "SetIfAbsent"
+				readSetBefore, _ := strconv.ParseInt(db.Stats()[readSetStat], 10, 64)
+
+				b.ReportAllocs()
+				b.ResetTimer()
+				for i := 0; i < b.N; i++ {
+					if err := s.beginBenchTxn(); err != nil {
+						b.Fatal(err)
+					}
+					for j := 0; j < 128; j++ {
+						id := nextID
+						nextID++
+						bucket := id % 128
+						if useSetIfAbsent {
+							if err := s.mut(1, id, bucket, payload); err != nil {
+								b.Fatal(err)
+							}
+						} else {
+							pk := s.primaryKeySlice(id)
+							exists, err := s.tx.Has(pk)
+							if err != nil {
+								b.Fatal(err)
+							}
+							if exists {
+								b.Fatal(errDuplicateID)
+							}
+							encoded, err := encodeRow(s.tmp[:0], bucket, payload)
+							if err != nil {
+								b.Fatal(err)
+							}
+							s.tmp = encoded
+							if err := s.tx.Set(pk, encoded); err != nil {
+								b.Fatal(err)
+							}
+							if err := s.tx.Set(s.secondaryKeySlice(bucket, id), secondaryValue); err != nil {
+								b.Fatal(err)
+							}
+							s.putReadMeta(id, bucket)
+						}
+					}
+					if err := s.tx.Commit(); err != nil {
+						b.Fatal(err)
+					}
+					s.tx = nil
+					s.active = false
+					s.readCacheLen = 0
+				}
+				b.StopTimer()
+				readSetAfter, _ := strconv.ParseInt(db.Stats()[readSetStat], 10, 64)
+				b.ReportMetric(float64(b.N)/b.Elapsed().Seconds(), "ops/s")
+				b.ReportMetric(float64(b.N*128)/b.Elapsed().Seconds(), "rows/s")
+				b.ReportMetric(float64(readSetAfter-readSetBefore)/float64(b.N), "read_set/op")
+			})
+		}
+	}
 }

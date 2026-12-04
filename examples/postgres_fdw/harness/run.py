@@ -15,10 +15,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 base = Path(__file__).resolve().parents[1]
-tests_dir = Path(os.environ.get("FDW_TESTS_DIR", str(base / "upstream" / "examples" / "postgres_fdw" / "tests")))
-sys.path.insert(0, str(tests_dir))
-from bench_compare import Binary, I64
-from support import Cluster, PGError, create_tables
+from pg_support import Binary, Cluster, I64, PGError
 
 
 def quant(samples, q):
@@ -800,7 +797,7 @@ if __name__ == "__main__":
     pa.add_argument("--pg-prefix", default=str(base / "pg"))
     pa.add_argument("--owner-bin", default=str(base / "owner"))
     pa.add_argument("--no-crashes", action="store_true")
-    pa.add_argument("--no-direct", action="store_true")
+    pa.add_argument("--no-direct", action="store_true", help=argparse.SUPPRESS)
     pa.add_argument("--baseline-compat", action="store_true")
     pa.add_argument("--mixed", action="store_true")
     a = pa.parse_args()
@@ -813,7 +810,6 @@ if __name__ == "__main__":
         pg_sharedir=prefix / "usr/share/postgresql/17",
         work_dir=out,
         output=out,
-        ownership="transaction",
     )
     os.environ["FDWIPC_SECRET"] = secrets.token_hex(32)
     os.environ["LIBPQ"] = os.environ.get("LIBPQ", "libpq.so.5")
@@ -823,33 +819,23 @@ if __name__ == "__main__":
         try:
             with Cluster(args, "ipc") as cluster:
                 with cluster.connection() as c:
-                    if a.no_direct:
-                        c.query(f"CREATE TABLE heap_t ({schema}, PRIMARY KEY (id))")
-                        c.query("CREATE INDEX heap_t_bucket_id ON heap_t (bucket, id)")
-                    else:
-                        create_tables(c, ownership="session")
+                    c.query(f"CREATE TABLE heap_t ({schema}, PRIMARY KEY (id))")
+                    c.query("CREATE INDEX heap_t_bucket_id ON heap_t (bucket, id)")
                     c.query("CREATE EXTENSION treedb_ipc")
                     c.query("CREATE SERVER svc FOREIGN DATA WRAPPER treedb_ipc")
                     for tbl, store in [("ipc_t", "bench"), ("ipc_echo", "echo")]:
                         c.query(f"CREATE FOREIGN TABLE {tbl} ({schema}) SERVER svc OPTIONS (store '{store}')")
                 correctness(cluster, own, check_v2=not a.baseline_compat)
                 probe(cluster, a.network)
-                seed_tables = ["heap_t", "ipc_t"] + ([] if a.no_direct else ["foreign_t"])
-                for t in seed_tables:
+                for t in ("heap_t", "ipc_t"):
                     with cluster.connection() as c:
                         seed(c, t, a.rows, a.payload_bytes)
-                    if t == "foreign_t":
-                        with cluster.connection() as c:
-                            for _ in range(200):
-                                if int(c.scalar("select count(*) from pg_stat_activity where pid <> pg_backend_pid() and backend_type = 'client backend'")) == 0:
-                                    break
-                                time.sleep(0.01)
                 emit(op="disk_footprint", table="ipc_t", rows=a.rows, payload_bytes=a.payload_bytes, bytes=dir_bytes(Path(td) / "db"))
                 ops = ["point", "hot", "range8", "range128", "secondary", "secondary_keyonly", "update"]
                 for r in range(a.reps):
                     for clients in [1, 4]:
                         for op in ops:
-                            ts = ["heap_t", "ipc_t"] + (["foreign_t"] if clients == 1 and not a.no_direct else [])
+                            ts = ["heap_t", "ipc_t"]
                             if op == "point":
                                 ts += ["sql_echo", "ipc_echo"]
                             elif op in ("range8", "range128", "secondary", "secondary_keyonly") and a.payload_bytes == 128:

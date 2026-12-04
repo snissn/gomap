@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1264,5 +1265,86 @@ func TestAdaptiveScanPageRampUp(t *testing.T) {
 	}
 	if totalFull != fullTotal {
 		t.Fatalf("full scan total=%d want %d", totalFull, fullTotal)
+	}
+}
+
+func TestInsertUsesSetIfAbsentNoRedundantReadSet(t *testing.T) {
+	const readSetStat = "treedb.cache.conditional_txn.read_set.entries_total"
+	db := openTestDB(t, t.TempDir())
+	defer db.Close()
+
+	tc1, close1 := startSessionPipe(t, db)
+	defer close1()
+	tc2, close2 := startSessionPipe(t, db)
+	defer close2()
+
+	before, err := strconv.ParseInt(db.Stats()[readSetStat], 10, 64)
+	if err != nil {
+		t.Fatalf("parse read_set stat before: %v", err)
+	}
+
+	// Fresh batch insert via SetIfAbsent must not grow the COW read set.
+	items := make([]mutItem, 32)
+	for i := range items {
+		items[i] = mutItem{op: 1, id: int64(100 + i), bucket: int64(i % 4), payload: []byte("fresh")}
+	}
+	tc1.mustCall(encodeMuts('m', items...))
+	tc1.mustCall([]byte{'C'})
+
+	after, err := strconv.ParseInt(db.Stats()[readSetStat], 10, 64)
+	if err != nil {
+		t.Fatalf("parse read_set stat after: %v", err)
+	}
+	if after != before {
+		t.Fatalf("fresh insert grew COW read set: %d -> %d", before, after)
+	}
+
+	// Duplicate against committed row must fail with errDuplicateID.
+	typ, body, err := tc1.rawCall(nw.FrameRequest, encodeMuts('m', mutItem{op: 1, id: 100, bucket: 0, payload: []byte("dup")}))
+	if err != nil {
+		t.Fatalf("duplicate insert rpc error: %v", err)
+	}
+	if typ != nw.FrameError || !strings.Contains(string(body), errDuplicateID.Error()) {
+		t.Fatalf("duplicate insert = (typ=%d body=%q), want %q", typ, body, errDuplicateID.Error())
+	}
+
+	// Delete then re-insert the same PK inside the same transaction must succeed
+	// and update both primary payload and secondary bucket index.
+	tc1.mustCall([]byte("Bbench"))
+	tc1.mustCall(encodeMuts('M',
+		mutItem{op: 3, id: 100, bucket: 0},
+		mutItem{op: 1, id: 100, bucket: 9, payload: []byte("reinserted")},
+	))
+	tc1.mustCall([]byte{'C'})
+
+	pReq := append([]byte{'p'}, le.AppendUint64(nil, 100)...)
+	pResp := tc1.mustCall(pReq)
+	if len(pResp) < 20 {
+		t.Fatalf("point lookup after delete+reinsert missing: %x", pResp)
+	}
+	if gotID := int64(le.Uint64(pResp[0:8])); gotID != 100 {
+		t.Fatalf("reinserted id = %d, want 100", gotID)
+	}
+	if gotBucket := int64(le.Uint64(pResp[8:16])); gotBucket != 9 {
+		t.Fatalf("reinserted bucket = %d, want 9", gotBucket)
+	}
+	if gotPayload := string(pResp[20 : 20+le.Uint32(pResp[16:20])]); gotPayload != "reinserted" {
+		t.Fatalf("reinserted payload = %q, want reinserted", gotPayload)
+	}
+	tc1.mustCall([]byte{'A'})
+
+	// Concurrent insert of the same absent PK across two open transactions:
+	// winner commits, loser must conflict on commit.
+	tc1.mustCall([]byte("Bbench"))
+	tc2.mustCall([]byte("Bbench"))
+	tc1.mustCall(encodeMuts('M', mutItem{op: 1, id: 999, bucket: 1, payload: []byte("winner")}))
+	tc1.mustCall([]byte{'C'})
+	tc2.mustCall(encodeMuts('M', mutItem{op: 1, id: 999, bucket: 2, payload: []byte("loser")}))
+	typ, body, err = tc2.rawCall(nw.FrameRequest, []byte{'C'})
+	if err != nil {
+		t.Fatalf("loser commit rpc error: %v", err)
+	}
+	if typ != nw.FrameError {
+		t.Fatalf("expected concurrent insert conflict, got typ=%d body=%q", typ, body)
 	}
 }
