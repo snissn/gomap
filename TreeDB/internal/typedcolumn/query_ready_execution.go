@@ -3300,18 +3300,33 @@ func (r *QueryReadyOperator) runDirectGroupCountParallel(stats QueryReadyExecuti
 				tLen := len(groupTranslation)
 				switch groupColumn.codeWidth {
 				case 1:
-					var groupMap [256]int
-					for i := range groupMap {
-						groupMap[i] = -1
+					var c0, c1, c2, c3 [256]int
+					values := groupColumn.values[:rows]
+					i := 0
+					for ; i+7 < rows; i += 8 {
+						s := values[i : i+8 : i+8]
+						c0[s[0]]++
+						c1[s[1]]++
+						c2[s[2]]++
+						c3[s[3]]++
+						c0[s[4]]++
+						c1[s[5]]++
+						c2[s[6]]++
+						c3[s[7]]++
 					}
-					copy(groupMap[:], groupTranslation)
-					for _, localCode := range groupColumn.values[:rows] {
-						group := groupMap[localCode]
-						if group < 0 {
-							workerErrs[worker] = fmt.Errorf("typedcolumn: query-ready direct group code=%d outside domain", localCode)
+					for ; i < rows; i++ {
+						c0[values[i]]++
+					}
+					for code := 0; code < 256; code++ {
+						cnt := c0[code] + c1[code] + c2[code] + c3[code]
+						if cnt == 0 {
+							continue
+						}
+						if code >= tLen || groupTranslation[code] < 0 {
+							workerErrs[worker] = fmt.Errorf("typedcolumn: query-ready direct group code=%d outside domain", code)
 							return
 						}
-						localCounts[group]++
+						localCounts[groupTranslation[code]] += cnt
 					}
 				case 2:
 					b := groupColumn.values[:rows*2]
@@ -3338,22 +3353,108 @@ func (r *QueryReadyOperator) runDirectGroupCountParallel(stats QueryReadyExecuti
 				}
 				translated += rows
 			} else if groupColumn.codeWidth == 1 {
+				tLen := len(groupTranslation)
 				values := groupColumn.values[:rows]
 				abs := groupColumn.absent
-				for row, localCode := range values {
-					group := r.groupDomain.emptyGlobal
-					if abs[row>>3]&(uint8(1)<<uint(row&7)) == 0 {
-						if int(localCode) >= len(groupTranslation) || groupTranslation[localCode] < 0 {
-							workerErrs[worker] = fmt.Errorf("typedcolumn: query-ready direct group code=%d outside domain", localCode)
-							return
+				var c0, c1, c2, c3 [256]int
+				absentCount := 0
+				row := 0
+				for ; row+64 <= rows; row += 64 {
+					byteIdx := row >> 3
+					absWord := binary.LittleEndian.Uint64(abs[byteIdx:])
+					if absWord == 0 {
+						blk := values[row : row+64 : row+64]
+						for j := 0; j < 64; j += 8 {
+							c0[blk[j]]++
+							c1[blk[j+1]]++
+							c2[blk[j+2]]++
+							c3[blk[j+3]]++
+							c0[blk[j+4]]++
+							c1[blk[j+5]]++
+							c2[blk[j+6]]++
+							c3[blk[j+7]]++
 						}
-						group = groupTranslation[localCode]
-						translated++
-					} else if group < 0 {
+						continue
+					}
+					if absWord == ^uint64(0) {
+						absentCount += 64
+						continue
+					}
+					for b := 0; b < 8; b++ {
+						absByte := abs[byteIdx+b]
+						base := row + b*8
+						if absByte == 0 {
+							s := values[base : base+8 : base+8]
+							c0[s[0]]++
+							c1[s[1]]++
+							c2[s[2]]++
+							c3[s[3]]++
+							c0[s[4]]++
+							c1[s[5]]++
+							c2[s[6]]++
+							c3[s[7]]++
+						} else if absByte == 0xff {
+							absentCount += 8
+						} else {
+							for bit := 0; bit < 8; bit++ {
+								if absByte&(uint8(1)<<uint(bit)) == 0 {
+									c0[values[base+bit]]++
+								} else {
+									absentCount++
+								}
+							}
+						}
+					}
+				}
+				for ; row+8 <= rows; row += 8 {
+					absByte := abs[row>>3]
+					if absByte == 0 {
+						s := values[row : row+8 : row+8]
+						c0[s[0]]++
+						c1[s[1]]++
+						c2[s[2]]++
+						c3[s[3]]++
+						c0[s[4]]++
+						c1[s[5]]++
+						c2[s[6]]++
+						c3[s[7]]++
+					} else if absByte == 0xff {
+						absentCount += 8
+					} else {
+						for bit := 0; bit < 8; bit++ {
+							if absByte&(uint8(1)<<uint(bit)) == 0 {
+								c0[values[row+bit]]++
+							} else {
+								absentCount++
+							}
+						}
+					}
+				}
+				for ; row < rows; row++ {
+					if abs[row>>3]&(uint8(1)<<uint(row&7)) == 0 {
+						c0[values[row]]++
+					} else {
+						absentCount++
+					}
+				}
+				if absentCount > 0 {
+					if r.groupDomain.emptyGlobal < 0 {
 						workerErrs[worker] = errors.New("typedcolumn: query-ready direct nullable group has no empty domain")
 						return
 					}
-					localCounts[group]++
+					localCounts[r.groupDomain.emptyGlobal] += absentCount
+				}
+				for code := 0; code < 256; code++ {
+					cnt := c0[code] + c1[code] + c2[code] + c3[code]
+					if cnt == 0 {
+						continue
+					}
+					if code >= tLen || groupTranslation[code] < 0 {
+						workerErrs[worker] = fmt.Errorf("typedcolumn: query-ready direct group code=%d outside domain", code)
+						return
+					}
+					localCounts[groupTranslation[code]] += cnt
+					translated += cnt
 				}
 			} else {
 				abs := groupColumn.absent

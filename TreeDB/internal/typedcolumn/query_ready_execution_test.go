@@ -2440,3 +2440,205 @@ func TestQueryReadyGroupDistinctCellBound(t *testing.T) {
 		}
 	})
 }
+
+func TestQueryReadyDirectGroupCountParallelPartLocalHistogramEdgeCases(t *testing.T) {
+	if runtime.GOMAXPROCS(0) < 2 {
+		t.Skip("parallel direct test requires at least two runnable workers")
+	}
+
+	buildParts := func(t *testing.T, rowCounts []int, absentFn func(partIdx, row int) bool) (*QueryReadyOperator, map[string]int, int) {
+		t.Helper()
+		dictVals := []string{"app.bsky.feed.like", "app.bsky.graph.follow", "app.bsky.feed.post", "app.bsky.feed.repost"}
+		want := make(map[string]int)
+		wantTranslated := 0
+		var parts []queryReadyExecutionPart
+		byPart := make([][]int, len(rowCounts))
+		for p, rows := range rowCounts {
+			vals := make([]byte, rows)
+			var abs []byte
+			if absentFn != nil {
+				abs = make([]byte, (rows+7)/8)
+			}
+			for r := 0; r < rows; r++ {
+				if absentFn != nil && absentFn(p, r) {
+					abs[r>>3] |= 1 << uint(r&7)
+					want[""]++
+					continue
+				}
+				code := byte((p + r*3) % len(dictVals))
+				vals[r] = code
+				want[dictVals[code]]++
+				wantTranslated++
+			}
+			parts = append(parts, queryReadyExecutionPart{
+				role: PartRoleBase,
+				part: &ColumnPart{Descriptor: ColumnPartDescriptor{RowCount: rows}},
+				direct: []QueryReadyExecutionColumnView{{
+					codeWidth: 1,
+					values:    vals,
+					absent:    abs,
+				}},
+			})
+			// Map local codes 0..3 -> global codes 0..3 (emptyGlobal = 4).
+			byPart[p] = []int{0, 1, 2, 3}
+		}
+		values := append([]string(nil), dictVals...)
+		values = append(values, "")
+		op := &QueryReadyOperator{
+			request:        QueryReadyOperatorRequest{Kind: QueryReadyOperatorGroupCount, GroupColumn: "event"},
+			parts:          parts,
+			groupProjected: 0,
+			counts:         make([]int, len(values)),
+			groupDomain: queryReadyExecutionDomain{
+				values:      values,
+				byPart:      byPart,
+				emptyGlobal: len(dictVals),
+			},
+		}
+		return op, want, wantTranslated
+	}
+
+	cases := []struct {
+		name      string
+		rowCounts []int
+		absentFn  func(partIdx, row int) bool
+	}{
+		{name: "non_nullable_various_lengths", rowCounts: []int{0, 1, 7, 8, 9, 63, 64, 65, 131, 513}, absentFn: nil},
+		{name: "nullable_zero_absent", rowCounts: []int{0, 1, 7, 63, 64, 65, 131, 513}, absentFn: func(int, int) bool { return false }},
+		{name: "nullable_sparse_bluesky", rowCounts: []int{1, 7, 63, 64, 65, 131, 513, 1029}, absentFn: func(p, r int) bool { return (p+r)%137 == 0 }},
+		{name: "nullable_mixed_byte_and_word", rowCounts: []int{7, 63, 64, 65, 131, 257}, absentFn: func(p, r int) bool {
+			// Exercise all-absent 64-row blocks, all-present 64-row blocks, all-absent 8-row bytes, and mixed bits.
+			blk := r / 64
+			switch blk % 4 {
+			case 0:
+				return false
+			case 1:
+				return true
+			case 2:
+				return (r/8)%2 == 1
+			default:
+				return (p+r)%3 == 0
+			}
+		}},
+		{name: "nullable_all_absent", rowCounts: []int{1, 7, 63, 64, 65, 131}, absentFn: func(int, int) bool { return true }},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			op, want, wantTranslated := buildParts(t, tc.rowCounts, tc.absentFn)
+			res, ok := op.runDirectGroupCountParallel(QueryReadyExecutionStats{}, 4)
+			if !ok {
+				t.Fatalf("runDirectGroupCountParallel returned ok=false")
+			}
+			if res.err != nil {
+				t.Fatalf("runDirectGroupCountParallel err=%v", res.err)
+			}
+			if res.result.Stats.CodeTranslations != wantTranslated {
+				t.Fatalf("CodeTranslations=%d want %d", res.result.Stats.CodeTranslations, wantTranslated)
+			}
+			got := make(map[string]int, len(res.result.Groups))
+			for _, g := range res.result.Groups {
+				got[g.Key] = g.Count
+			}
+			if len(got) != len(want) {
+				t.Fatalf("groups len=%d want %d (got=%v want=%v)", len(got), len(want), got, want)
+			}
+			for k, w := range want {
+				if got[k] != w {
+					t.Fatalf("group %q count=%d want %d", k, got[k], w)
+				}
+			}
+		})
+	}
+
+	t.Run("nullable_missing_empty_domain_errors", func(t *testing.T) {
+		op, _, _ := buildParts(t, []int{65, 70}, func(_, r int) bool { return r == 64 })
+		op.groupDomain.emptyGlobal = -1
+		res, ok := op.runDirectGroupCountParallel(QueryReadyExecutionStats{}, 2)
+		if !ok || res.err == nil || !strings.Contains(res.err.Error(), "no empty domain") {
+			t.Fatalf("got ok=%v err=%v want no empty domain error", ok, res.err)
+		}
+	})
+
+	t.Run("out_of_domain_code_errors", func(t *testing.T) {
+		for _, nullable := range []bool{false, true} {
+			var fn func(int, int) bool
+			if nullable {
+				fn = func(_, r int) bool { return r == 0 }
+			}
+			op, _, _ := buildParts(t, []int{65, 70}, fn)
+			op.parts[1].direct[0].values[66] = 99
+			res, ok := op.runDirectGroupCountParallel(QueryReadyExecutionStats{}, 2)
+			if !ok || res.err == nil || !strings.Contains(res.err.Error(), "outside domain") {
+				t.Fatalf("nullable=%v: got ok=%v err=%v want outside domain error", nullable, ok, res.err)
+			}
+		}
+	})
+}
+
+func BenchmarkQueryReadyDirectGroupCountParallelNullable(b *testing.B) {
+	if runtime.GOMAXPROCS(0) < 2 {
+		b.Skip("parallel direct benchmark requires at least two runnable workers")
+	}
+	const (
+		totalRows = 1_000_000
+		partRows  = 16_000
+		numParts  = totalRows / partRows
+		dictSize  = 45
+	)
+	values := make([]string, dictSize+1)
+	for i := 0; i < dictSize; i++ {
+		values[i] = fmt.Sprintf("app.bsky.feed.event_%02d", i)
+	}
+	parts := make([]queryReadyExecutionPart, numParts)
+	byPart := make([][]int, numParts)
+	for p := 0; p < numParts; p++ {
+		vals := make([]byte, partRows)
+		abs := make([]byte, (partRows+7)/8)
+		for r := 0; r < partRows; r++ {
+			if (p*partRows+r)%160 == 0 {
+				abs[r>>3] |= 1 << uint(r&7)
+				continue
+			}
+			vals[r] = byte((r * 7) % dictSize)
+		}
+		parts[p] = queryReadyExecutionPart{
+			role: PartRoleBase,
+			part: &ColumnPart{Descriptor: ColumnPartDescriptor{RowCount: partRows}},
+			direct: []QueryReadyExecutionColumnView{{
+				codeWidth: 1,
+				values:    vals,
+				absent:    abs,
+			}},
+		}
+		tr := make([]int, dictSize)
+		for i := range tr {
+			tr[i] = i
+		}
+		byPart[p] = tr
+	}
+	op := &QueryReadyOperator{
+		request:        QueryReadyOperatorRequest{Kind: QueryReadyOperatorGroupCount, GroupColumn: "event"},
+		parts:          parts,
+		groupProjected: 0,
+		counts:         make([]int, len(values)),
+		groupDomain: queryReadyExecutionDomain{
+			values:      values,
+			byPart:      byPart,
+			emptyGlobal: dictSize,
+		},
+	}
+	workers := runtime.GOMAXPROCS(0)
+	b.ReportAllocs()
+	b.SetBytes(totalRows)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		clear(op.counts)
+		op.resultGroups = op.resultGroups[:0]
+		res, ok := op.runDirectGroupCountParallel(QueryReadyExecutionStats{}, workers)
+		if !ok || res.err != nil {
+			b.Fatalf("ok=%v err=%v", ok, res.err)
+		}
+		queryReadyBenchmarkResult = res.result
+	}
+}
