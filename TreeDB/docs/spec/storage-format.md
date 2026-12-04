@@ -3409,12 +3409,14 @@ Format 20 (`CatalogRenameCollectionV1`) is accepted only for catalog rename kind
 - `to_len` bytes of target collection name (non-empty, non-whitespace UTF-8, must differ from `from`)
 
 Truncated payloads, trailing bytes, empty/whitespace names, or `from == to` fail
-closed as corrupt. Replay atomically moves the source collection's metadata
-(re-keying collection-qualified descriptors such as the manifest root name),
-incarnation marker, document generation, vector version metadata, and registered
-root/overlay entries to `to`, tombstoning `from` (and any replaced target
-entries when `dropTarget=true`); replaying a rename whose source is already
-absent publishes an idempotent no-op boundary that advances `AppliedCommandLSN`.
+closed as corrupt. Replay atomically moves the source collection's metadata,
+incarnation marker, document generation, and registered root/overlay entries to
+`to`, tombstoning `from` (and any replaced target entries when
+`dropTarget=true`); replaying a rename whose source is already absent publishes
+an idempotent no-op boundary that advances `AppliedCommandLSN`. Collections with
+typed-column storage or vector indexes (whose immutable binary manifest and
+physical asset headers embed the source collection name) fail closed with
+`ErrRenameCollectionUnsupported` before any catalog mutation or WAL append.
 
 Format 13 is accepted only for collection update kind 102. Its little-endian
 payload is u16 version 1, u64 schema hash, u32 column count, u32 row count, then

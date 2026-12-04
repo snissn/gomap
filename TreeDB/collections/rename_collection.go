@@ -20,11 +20,18 @@ import (
 // collection name that already exists and overwrite/dropTarget is not enabled.
 var ErrCollectionExists = errors.New("collections: collection already exists")
 
+// ErrRenameCollectionUnsupported is returned when a collection cannot be
+// renamed in place via catalog-only root re-keying (collections with
+// typed-column storage or vector indexes embed the source collection name in
+// immutable binary manifest and asset headers).
+var ErrRenameCollectionUnsupported = errors.New("collections: rename collection unsupported")
+
 // RenameCollection atomically renames collection from to to, preserving its
-// options, document format, secondary/vector/text index metadata, and data
-// roots. When to already exists, RenameCollection returns ErrCollectionExists
-// unless dropTarget is true, in which case to is atomically dropped and
-// replaced without leaking target roots or indexes.
+// options, document format, secondary/text index metadata, and data roots.
+// When to already exists, RenameCollection returns ErrCollectionExists unless
+// dropTarget is true, in which case to is atomically dropped and replaced
+// without leaking target roots or indexes. Collections with typed-column
+// storage or vector indexes fail closed with ErrRenameCollectionUnsupported.
 func (m *CollectionManager) RenameCollection(from, to string, dropTarget bool) error {
 	return m.renameCollectionWithCommandWALIntent(from, to, dropTarget, nil)
 }
@@ -103,6 +110,9 @@ func (m *CollectionManager) renameCollectionWithCommandWALIntent(from, to string
 		}
 		return ErrCollectionNotFound
 	}
+	if err := validateRenameCollectionMeta(from, preFromCatalog.meta); err != nil {
+		return err
+	}
 	if preToCatalog != nil && !dropTarget {
 		return ErrCollectionExists
 	}
@@ -147,6 +157,10 @@ func (m *CollectionManager) renameCollectionWithCommandWALIntent(from, to string
 		}
 		return ErrCollectionNotFound
 	}
+	if err := validateRenameCollectionMeta(from, fromCatalog.meta); err != nil {
+		_ = snap.Close()
+		return err
+	}
 	toCatalog, err := loadCollectionCatalog(snap, to)
 	if err != nil {
 		_ = snap.Close()
@@ -182,7 +196,9 @@ func (m *CollectionManager) renameCollectionWithCommandWALIntent(from, to string
 	}
 	_ = snap.Close()
 
-	toMeta, err := normalizeCollectionMeta(rebindRenamedCollectionMeta(fromCatalog.meta, to))
+	toMetaCopy := *fromCatalog.meta.copy()
+	toMetaCopy.Name = to
+	toMeta, err := normalizeCollectionMeta(toMetaCopy)
 	if err != nil {
 		return err
 	}
@@ -469,6 +485,9 @@ func (m *NativeJSONManager) renameCollectionOnce(from, to string, dropTarget boo
 	if !found || existing == nil {
 		return false, ErrCollectionNotFound
 	}
+	if err := validateRenameCollectionMeta(from, *existing.schema.meta); err != nil {
+		return false, err
+	}
 	target, targetFound := base.names.Get(to)
 	if targetFound && target != nil && !dropTarget {
 		return false, ErrCollectionExists
@@ -480,7 +499,9 @@ func (m *NativeJSONManager) renameCollectionOnce(from, to string, dropTarget boo
 		return true, backenddb.ErrRootPublicationBasisMismatch
 	}
 
-	toMeta, err := normalizeCollectionMeta(rebindRenamedCollectionMeta(*existing.schema.meta, to))
+	toMetaCopy := *existing.schema.meta.copy()
+	toMetaCopy.Name = to
+	toMeta, err := normalizeCollectionMeta(toMetaCopy)
 	if err != nil {
 		return false, err
 	}
@@ -740,18 +761,16 @@ func replayCatalogRenameCollectionCommandWAL(db *backenddb.DB, env commitlog.Com
 	return manager.renameCollectionWithCommandWALIntent(p.From, p.To, p.DropTarget, intent)
 }
 
-// rebindRenamedCollectionMeta returns a deep copy of src with its collection
-// name and any collection-qualified metadata descriptors (such as the typed
-// manifest root descriptor) rebound to to.
-func rebindRenamedCollectionMeta(src CollectionMeta, to string) CollectionMeta {
-	dst := *src.copy()
-	dst.Name = to
-	if cfgVal := reflect.ValueOf(&dst.Options).Elem().FieldByName("Column" + "Store"); cfgVal.IsValid() && !cfgVal.IsNil() {
-		if mrVal := cfgVal.Elem().FieldByName("ManifestRoot"); mrVal.IsValid() && !mrVal.IsNil() {
-			if desc, ok := mrVal.Interface().(*ColumnManifestRootDescriptor); ok && desc != nil {
-				desc.Name = collectionColumnManifestRootName(to)
-			}
-		}
+// validateRenameCollectionMeta rejects collections whose immutable binary
+// manifest or physical asset headers embed the source collection name
+// (typed-column storage or vector indexes), which cannot be renamed safely via
+// O(1) catalog-only root re-keying.
+func validateRenameCollectionMeta(from string, meta CollectionMeta) error {
+	if meta.Options.ColumnSidecars != nil || len(meta.VectorIndexes) > 0 {
+		return fmt.Errorf("%w: collection %q has typed-column or vector storage enabled", ErrRenameCollectionUnsupported, from)
 	}
-	return dst
+	if cfgVal := reflect.ValueOf(&meta.Options).Elem().FieldByName("Column" + "Store"); cfgVal.IsValid() && !cfgVal.IsNil() {
+		return fmt.Errorf("%w: collection %q has typed-column or vector storage enabled", ErrRenameCollectionUnsupported, from)
+	}
+	return nil
 }

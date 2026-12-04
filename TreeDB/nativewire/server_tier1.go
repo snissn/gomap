@@ -393,6 +393,9 @@ func (s *Server) handleRenameCollection(state *connState, sections []iwire.Secti
 		if errors.Is(err, collections.ErrCollectionExists) {
 			return nil, protocolError(iwire.ErrInvalidCommand, "%v", err)
 		}
+		if errors.Is(err, collections.ErrRenameCollectionUnsupported) {
+			return nil, protocolError(iwire.ErrUnsupportedFeature, "%v", err)
+		}
 		return nil, metadataWrap(err)
 	}
 	s.catalogVersion.Add(1)

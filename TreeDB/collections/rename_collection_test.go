@@ -561,8 +561,8 @@ func TestNativeJSONManagerRenameCollection(t *testing.T) {
 	}
 }
 
-func TestRenameCollectionRebindsColumnManifestDescriptor(t *testing.T) {
-	makeMeta := func(name string) CollectionMeta {
+func TestRenameCollectionRejectsColumnAndVectorCollections(t *testing.T) {
+	makeTypedMeta := func(name string) CollectionMeta {
 		var meta CollectionMeta
 		raw := fmt.Sprintf(`{"name":%q,"options":{"document_format":"json","column_sidecars":{"columns":[{"name":"ts","path":"ts","owner":"typed_column_part","value_type":"int64"}]}}}`, name)
 		if err := json.Unmarshal([]byte(raw), &meta); err != nil {
@@ -571,7 +571,7 @@ func TestRenameCollectionRebindsColumnManifestDescriptor(t *testing.T) {
 		return meta
 	}
 
-	t.Run("LegacyManager", func(t *testing.T) {
+	t.Run("LegacyManager_TypedColumn", func(t *testing.T) {
 		dir := t.TempDir()
 		if err := saveCollectionCommandWALFormat(dir); err != nil {
 			t.Fatalf("saveCollectionCommandWALFormat: %v", err)
@@ -581,52 +581,36 @@ func TestRenameCollectionRebindsColumnManifestDescriptor(t *testing.T) {
 		if err != nil {
 			t.Fatalf("open db: %v", err)
 		}
+		defer func() { _ = db.Close() }()
 		mgr := NewCollectionManager(db)
-		meta := makeMeta("events")
+		meta := makeTypedMeta("events")
 		if _, err := mgr.CreateCollection(&meta); err != nil {
-			_ = db.Close()
 			t.Fatalf("CreateCollection: %v", err)
 		}
 		col, err := mgr.OpenCollection("events")
 		if err != nil {
-			_ = db.Close()
 			t.Fatalf("OpenCollection events: %v", err)
 		}
 		if _, err := col.Insert([]byte("e1"), []byte(`{"ts":42}`)); err != nil {
-			_ = db.Close()
 			t.Fatalf("Insert: %v", err)
 		}
-		if err := mgr.RenameCollection("events", "renamed_events", false); err != nil {
-			_ = db.Close()
-			t.Fatalf("RenameCollection: %v", err)
+		if err := mgr.RenameCollection("events", "renamed_events", false); !errors.Is(err, ErrRenameCollectionUnsupported) {
+			t.Fatalf("RenameCollection err=%v, want ErrRenameCollectionUnsupported", err)
 		}
-		if err := db.Checkpoint(); err != nil {
-			_ = db.Close()
-			t.Fatalf("Checkpoint: %v", err)
+		// Source collection and data must remain completely intact, and target must not exist.
+		if _, err := mgr.OpenCollection("renamed_events"); !errors.Is(err, ErrCollectionNotFound) {
+			t.Fatalf("OpenCollection renamed_events err=%v, want ErrCollectionNotFound", err)
 		}
-		if err := db.Close(); err != nil {
-			t.Fatalf("Close: %v", err)
-		}
-
-		db2, err := backenddb.Open(opts)
+		stillOpen, err := mgr.OpenCollection("events")
 		if err != nil {
-			t.Fatalf("reopen: %v", err)
+			t.Fatalf("OpenCollection events after rejected rename: %v", err)
 		}
-		defer func() { _ = db2.Close() }()
-		mgr2 := NewCollectionManager(db2)
-		if _, err := mgr2.OpenCollection("events"); !errors.Is(err, ErrCollectionNotFound) {
-			t.Fatalf("reopen old events err=%v, want ErrCollectionNotFound", err)
-		}
-		renamed, err := mgr2.OpenCollection("renamed_events")
-		if err != nil {
-			t.Fatalf("reopen renamed_events: %v", err)
-		}
-		if raw, err := renamed.Get([]byte("e1")); err != nil || string(raw) != `{"ts":42}` {
-			t.Fatalf("reopen Get e1 = (%q, %v)", raw, err)
+		if raw, err := stillOpen.Get([]byte("e1")); err != nil || string(raw) != `{"ts":42}` {
+			t.Fatalf("Get e1 after rejected rename = (%q, %v)", raw, err)
 		}
 	})
 
-	t.Run("NativeJSONManager", func(t *testing.T) {
+	t.Run("NativeJSONManager_TypedColumn", func(t *testing.T) {
 		dir := t.TempDir()
 		opts := treedb.OptionsFor(treedb.ProfileDurable, dir)
 		opts.MemtableMode = "cow_btree"
@@ -636,57 +620,59 @@ func TestRenameCollectionRebindsColumnManifestDescriptor(t *testing.T) {
 		if err != nil {
 			t.Fatalf("open treedb: %v", err)
 		}
+		defer func() { _ = owner.Close() }()
 		backend, err := owner.NativeSemanticBackend()
 		if err != nil {
-			_ = owner.Close()
 			t.Fatalf("NativeSemanticBackend: %v", err)
 		}
 		mgr := NewCollectionManager(backend)
+		defer func() { _ = mgr.Close() }()
 		if mgr.nativeJSON == nil {
-			_ = owner.Close()
 			t.Fatalf("expected nativeJSON manager to be active")
 		}
-		if _, err := mgr.nativeJSON.CreateCollection(makeMeta("native_events")); err != nil {
-			_ = owner.Close()
+		if _, err := mgr.nativeJSON.CreateCollection(makeTypedMeta("native_events")); err != nil {
 			t.Fatalf("CreateCollection: %v", err)
 		}
 		if err := mgr.nativeJSON.InsertBatch("native_events", [][]byte{[]byte("e1")}, [][]byte{[]byte(`{"ts":99}`)}); err != nil {
-			_ = owner.Close()
 			t.Fatalf("InsertBatch: %v", err)
 		}
-		if err := mgr.nativeJSON.RenameCollection("native_events", "native_renamed", false); err != nil {
-			_ = owner.Close()
-			t.Fatalf("RenameCollection: %v", err)
+		if err := mgr.nativeJSON.RenameCollection("native_events", "native_renamed", false); !errors.Is(err, ErrRenameCollectionUnsupported) {
+			t.Fatalf("RenameCollection err=%v, want ErrRenameCollectionUnsupported", err)
 		}
-		if got, err := mgr.nativeJSON.Get("native_renamed", []byte("e1")); err != nil || string(got) != `{"ts":99}` {
-			_ = owner.Close()
-			t.Fatalf("Get native_renamed e1 = (%q, %v)", got, err)
+		if _, err := mgr.OpenCollection("native_renamed"); !errors.Is(err, ErrCollectionNotFound) {
+			t.Fatalf("OpenCollection native_renamed err=%v, want ErrCollectionNotFound", err)
 		}
-		if err := mgr.Close(); err != nil {
-			_ = owner.Close()
-			t.Fatalf("mgr.Close: %v", err)
+		if got, err := mgr.nativeJSON.Get("native_events", []byte("e1")); err != nil || string(got) != `{"ts":99}` {
+			t.Fatalf("Get native_events e1 after rejected rename = (%q, %v)", got, err)
 		}
-		if err := owner.Close(); err != nil {
-			t.Fatalf("owner.Close: %v", err)
-		}
+	})
 
-		owner2, err := treedb.Open(opts)
+	t.Run("VectorIndexedCollection", func(t *testing.T) {
+		dir := t.TempDir()
+		db, err := backenddb.Open(backenddb.Options{Dir: dir, DisableBackgroundPrune: true})
 		if err != nil {
-			t.Fatalf("reopen: %v", err)
+			t.Fatalf("open db: %v", err)
 		}
-		defer func() { _ = owner2.Close() }()
-		backend2, err := owner2.NativeSemanticBackend()
-		if err != nil {
-			t.Fatalf("reopen NativeSemanticBackend: %v", err)
+		defer func() { _ = db.Close() }()
+		mgr := NewCollectionManager(db)
+		meta := &CollectionMeta{
+			Name:    "vec_docs",
+			Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+			VectorIndexes: []VectorIndexDefinition{
+				{Name: "emb_idx", Field: "emb", Dimensions: 4, Metric: VectorMetricCosine},
+			},
 		}
-		mgr2 := NewCollectionManager(backend2)
-		defer func() { _ = mgr2.Close() }()
-		renamed, err := mgr2.OpenCollection("native_renamed")
-		if err != nil {
-			t.Fatalf("reopen native_renamed: %v", err)
+		if _, err := mgr.CreateCollection(meta); err != nil {
+			t.Fatalf("CreateCollection vec_docs: %v", err)
 		}
-		if raw, err := renamed.Get([]byte("e1")); err != nil || string(raw) != `{"ts":99}` {
-			t.Fatalf("reopen Get e1 = (%q, %v)", raw, err)
+		if err := mgr.RenameCollection("vec_docs", "vec_docs_renamed", false); !errors.Is(err, ErrRenameCollectionUnsupported) {
+			t.Fatalf("RenameCollection vec_docs err=%v, want ErrRenameCollectionUnsupported", err)
+		}
+		if _, err := mgr.OpenCollection("vec_docs_renamed"); !errors.Is(err, ErrCollectionNotFound) {
+			t.Fatalf("OpenCollection vec_docs_renamed err=%v, want ErrCollectionNotFound", err)
+		}
+		if _, err := mgr.OpenCollection("vec_docs"); err != nil {
+			t.Fatalf("OpenCollection vec_docs after rejected rename: %v", err)
 		}
 	})
 }
