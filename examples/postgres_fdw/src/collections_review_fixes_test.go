@@ -4,9 +4,13 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
+	"math/rand"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/snissn/gomap/TreeDB/query"
 )
@@ -978,4 +982,524 @@ func TestCollectionReviewFixes_AutocommitStreamingScanSnapshotIsolation(t *testi
 		t.Fatalf("expected ERR_CONFLICT concurrent write invalidated on autocommit page 2, got %v", err)
 	}
 	tc1.mustCall([]byte{collOpPrefix, collSubTxnEnd, 0})
+}
+
+func TestCollectionReviewFixes_EngineVectorExceedsOnlineDeltaMaxVectors(t *testing.T) {
+	const (
+		totalRows = 6000 // > OnlineDeltaMaxVectors=4096
+		dim       = 16
+		topK      = 10
+		numCats   = 10
+		batchSize = 500
+	)
+
+	// Deterministic unit vectors.
+	rng := rand.New(rand.NewSource(6176))
+	makeUnitVec := func() []float32 {
+		v := make([]float32, dim)
+		var norm float64
+		for d := 0; d < dim; d++ {
+			x := float32(rng.NormFloat64())
+			v[d] = x
+			norm += float64(x) * float64(x)
+		}
+		if norm == 0 {
+			v[0] = 1
+			return v
+		}
+		inv := float32(1.0 / math.Sqrt(norm))
+		for d := 0; d < dim; d++ {
+			v[d] *= inv
+		}
+		return v
+	}
+
+	vecs := make([][]float32, totalRows)
+	cats := make([]int64, totalRows)
+	for i := 0; i < totalRows; i++ {
+		vecs[i] = makeUnitVec()
+		cats[i] = int64(i % numCats)
+	}
+	queryVec := makeUnitVec()
+
+	// Precompute exact top-K IDs for unfiltered and filtered (category == 0).
+	type scoredID struct {
+		id   int64
+		dist float64
+	}
+	exactTopK := func(filterCat *int64) map[int64]struct{} {
+		all := make([]scoredID, 0, totalRows)
+		for i := 0; i < totalRows; i++ {
+			if filterCat != nil && cats[i] != *filterCat {
+				continue
+			}
+			var dot float64
+			for d := 0; d < dim; d++ {
+				dot += float64(vecs[i][d]) * float64(queryVec[d])
+			}
+			all = append(all, scoredID{id: int64(i + 1), dist: 1.0 - dot})
+		}
+		slices.SortFunc(all, func(a, b scoredID) int {
+			if a.dist < b.dist {
+				return -1
+			}
+			if a.dist > b.dist {
+				return 1
+			}
+			if a.id < b.id {
+				return -1
+			}
+			if a.id > b.id {
+				return 1
+			}
+			return 0
+		})
+		out := make(map[int64]struct{}, topK)
+		for i := 0; i < topK && i < len(all); i++ {
+			out[all[i].id] = struct{}{}
+		}
+		return out
+	}
+	cat0 := int64(0)
+	exactUnfiltered := exactTopK(nil)
+	exactFiltered := exactTopK(&cat0)
+
+	cases := []struct {
+		name       string
+		store      string
+		indexesOpt string
+		columnsOpt string
+	}{
+		{
+			name:       "indexes_category_auto_vector_col",
+			store:      "vec_6k_idx",
+			indexesOpt: "category",
+			columnsOpt: "",
+		},
+		{
+			name:       "columns_category_auto_vector_col",
+			store:      "vec_6k_col",
+			indexesOpt: "",
+			columnsOpt: "category",
+		},
+		{
+			name:       "indexes_and_explicit_emb_column",
+			store:      "vec_6k_idx_emb",
+			indexesOpt: "category",
+			columnsOpt: "category, emb",
+		},
+	}
+
+	vecCols := []testColSpec{
+		{name: "id", typ: colTypeInt8, notNull: true},
+		{name: "category", typ: colTypeInt8, notNull: true},
+		{name: "emb", typ: colTypeFloat4Array, notNull: true},
+	}
+
+	runVectorQuery := func(t *testing.T, tc *testClient, h uint32, filterCat *int64) ([]int64, time.Duration) {
+		t.Helper()
+		q := []byte{collOpPrefix, collSubQueryOpen}
+		q = le.AppendUint32(q, h)
+		q = append(q, collQueryFlagIsVector)
+		q = le.AppendUint16(q, 3) // id, category, _score
+		q = le.AppendUint16(q, 0)
+		q = le.AppendUint16(q, 1)
+		q = le.AppendUint16(q, collColScore)
+		if filterCat != nil {
+			q = le.AppendUint16(q, 1)
+			q = le.AppendUint16(q, 1) // category
+			q = appendU16Str(q, "")
+			q = append(q, collPredEq)
+			q = append(q, collLitInt64)
+			q = le.AppendUint64(q, uint64(*filterCat))
+		} else {
+			q = le.AppendUint16(q, 0)
+		}
+		q = le.AppendUint16(q, 0) // regular orders
+		q = le.AppendUint64(q, topK)
+		q = le.AppendUint64(q, 0)
+		q = le.AppendUint16(q, 2) // emb
+		q = appendU16Str(q, "cosine")
+		q = le.AppendUint32(q, topK)
+		q = le.AppendUint32(q, dim)
+		for _, f := range queryVec {
+			q = le.AppendUint32(q, math.Float32bits(f))
+		}
+		start := time.Now()
+		resp := tc.mustCall(q)
+		dur := time.Since(start)
+		rlen := int(le.Uint16(resp[:2]))
+		vp := resp[2+rlen:]
+		_ = le.Uint64(vp[:8])
+		vp = vp[8:]
+		vCount := int(le.Uint32(vp[:4]) & 0x7fffffff)
+		vp = vp[4:]
+		ids := make([]int64, 0, vCount)
+		for i := 0; i < vCount; i++ {
+			var cells []testCell
+			cells, vp = decodeTestRow(t, vp, []byte{colTypeInt8, colTypeInt8, colTypeFloat8})
+			if filterCat != nil && cells[1].i64 != *filterCat {
+				t.Fatalf("filtered ANN returned wrong category=%d want %d", cells[1].i64, *filterCat)
+			}
+			ids = append(ids, cells[0].i64)
+		}
+		return ids, dur
+	}
+
+	calcRecall := func(got []int64, exact map[int64]struct{}) float64 {
+		hits := 0
+		for _, id := range got {
+			if _, ok := exact[id]; ok {
+				hits++
+			}
+		}
+		return float64(hits) / float64(len(exact))
+	}
+
+	for _, tcCase := range cases {
+		t.Run(tcCase.name, func(t *testing.T) {
+			dir := t.TempDir()
+			openReq := testOpenReq{
+				flags:        collFlagWrite,
+				store:        tcCase.store,
+				engine:       wireEngineVector,
+				pkIdx:        0,
+				indexesOpt:   tcCase.indexesOpt,
+				columnsOpt:   tcCase.columnsOpt,
+				vectorCol:    "emb",
+				vectorDim:    dim,
+				vectorMetric: "cosine",
+				cols:         vecCols,
+			}
+
+			owner, cleanup := openTestOwner(t, dir)
+			tc, closeClient := startOwnerClient(t, owner)
+			h := le.Uint32(tc.mustCall(buildOpenReq(openReq))[:4])
+
+			for base := 0; base < totalRows; base += batchSize {
+				end := base + batchSize
+				if end > totalRows {
+					end = totalRows
+				}
+				ins := []byte{collOpPrefix, collSubMutBatch}
+				ins = le.AppendUint32(ins, h)
+				ins = append(ins, 0)
+				ins = le.AppendUint32(ins, uint32(end-base))
+				for i := base; i < end; i++ {
+					ins = append(ins, collMutInsert)
+					ins = encodeTestRow(ins, vecCols, []testCell{
+						{i64: int64(i + 1)},
+						{i64: cats[i]},
+						{vec: vecs[i]},
+					})
+				}
+				tc.mustCall(ins)
+				tc.mustCall([]byte{collOpPrefix, collSubTxnEnd, 1})
+			}
+
+			gotUnf, durUnf := runVectorQuery(t, tc, h, nil)
+			if len(gotUnf) != topK {
+				t.Fatalf("unfiltered ANN returned %d rows, want %d", len(gotUnf), topK)
+			}
+			recUnf := calcRecall(gotUnf, exactUnfiltered)
+			if recUnf < 0.95 {
+				t.Fatalf("unfiltered recall@%d=%.2f < 0.95 (got=%v)", topK, recUnf, gotUnf)
+			}
+
+			gotFilt, durFilt := runVectorQuery(t, tc, h, &cat0)
+			if len(gotFilt) != topK {
+				t.Fatalf("filtered ANN returned %d rows, want %d", len(gotFilt), topK)
+			}
+			recFilt := calcRecall(gotFilt, exactFiltered)
+			if recFilt < 0.95 {
+				t.Fatalf("filtered recall@%d=%.2f < 0.95 (got=%v)", topK, recFilt, gotFilt)
+			}
+			t.Logf("%s pre-restart (%d rows): unfiltered recall=%.2f (%v), filtered recall=%.2f (%v)",
+				tcCase.name, totalRows, recUnf, durUnf, recFilt, durFilt)
+
+			// Restart owner and verify persisted vector graph + filtered ANN still work cleanly.
+			closeClient()
+			cleanup()
+
+			owner2, cleanup2 := openTestOwner(t, dir)
+			defer cleanup2()
+			tc2, closeClient2 := startOwnerClient(t, owner2)
+			defer closeClient2()
+			h2 := le.Uint32(tc2.mustCall(buildOpenReq(openReq))[:4])
+
+			gotUnf2, durUnf2 := runVectorQuery(t, tc2, h2, nil)
+			if len(gotUnf2) != topK {
+				t.Fatalf("post-restart unfiltered ANN returned %d rows, want %d", len(gotUnf2), topK)
+			}
+			recUnf2 := calcRecall(gotUnf2, exactUnfiltered)
+			if recUnf2 < 0.95 {
+				t.Fatalf("post-restart unfiltered recall@%d=%.2f < 0.95", topK, recUnf2)
+			}
+
+			gotFilt2, durFilt2 := runVectorQuery(t, tc2, h2, &cat0)
+			if len(gotFilt2) != topK {
+				t.Fatalf("post-restart filtered ANN returned %d rows, want %d", len(gotFilt2), topK)
+			}
+			recFilt2 := calcRecall(gotFilt2, exactFiltered)
+			if recFilt2 < 0.95 {
+				t.Fatalf("post-restart filtered recall@%d=%.2f < 0.95", topK, recFilt2)
+			}
+			t.Logf("%s post-restart (%d rows): unfiltered recall=%.2f (%v), filtered recall=%.2f (%v)",
+				tcCase.name, totalRows, recUnf2, durUnf2, recFilt2, durFilt2)
+		})
+	}
+
+	// Non-vector-col float4[] in columns option MUST fail closed without vector_dim.
+	t.Run("non_vector_float4_array_in_columns_rejected", func(t *testing.T) {
+		dir := t.TempDir()
+		owner, cleanup := openTestOwner(t, dir)
+		defer cleanup()
+		tc, closeClient := startOwnerClient(t, owner)
+		defer closeClient()
+		badCols := []testColSpec{
+			{name: "id", typ: colTypeInt8, notNull: true},
+			{name: "arr", typ: colTypeFloat4Array, notNull: true},
+		}
+		msg := mustErrMsg(t, tc, buildOpenReq(testOpenReq{
+			flags:      collFlagWrite,
+			store:      "bad_float4_col",
+			engine:     wireEngineColumn,
+			pkIdx:      0,
+			columnsOpt: "arr",
+			cols:       badCols,
+		}))
+		if !strings.Contains(msg, "ERR_UNSUPPORTED") {
+			t.Fatalf("expected ERR_UNSUPPORTED for non-vector float4[] column, got: %s", msg)
+		}
+	})
+}
+
+func TestCollectionReviewFixes_BatchedTemplateV1UpdateAndRollback(t *testing.T) {
+	dir := t.TempDir()
+	owner, cleanup := openTestOwner(t, dir)
+	defer cleanup()
+	tc, closeClient := startOwnerClient(t, owner)
+	defer closeClient()
+
+	cols := []testColSpec{
+		{name: "id", typ: colTypeInt8, notNull: true},
+		{name: "val", typ: colTypeInt8, notNull: true},
+		{name: "payload", typ: colTypeText, notNull: true},
+	}
+	h := le.Uint32(tc.mustCall(buildOpenReq(testOpenReq{
+		flags:  collFlagWrite,
+		store:  "row_batch_upd",
+		engine: wireEngineRow,
+		pkIdx:  0,
+		cols:   cols,
+	}))[:4])
+
+	const nRows = 500
+	padA := strings.Repeat("a", 4000)
+	padB := strings.Repeat("b", 4000)
+
+	ins := []byte{collOpPrefix, collSubMutBatch}
+	ins = le.AppendUint32(ins, h)
+	ins = append(ins, 0)
+	ins = le.AppendUint32(ins, nRows)
+	for i := int64(1); i <= nRows; i++ {
+		ins = append(ins, collMutInsert)
+		ins = encodeTestRow(ins, cols, []testCell{
+			{i64: i},
+			{i64: i},
+			{str: fmt.Sprintf("%06d-%s", i, padA)},
+		})
+	}
+	tc.mustCall(ins)
+	tc.mustCall([]byte{collOpPrefix, collSubTxnEnd, 1})
+
+	getRow := func(id int64) (int64, string) {
+		t.Helper()
+		g := []byte{collOpPrefix, collSubGet}
+		g = le.AppendUint32(g, h)
+		g = append(g, 0)
+		g = le.AppendUint64(g, uint64(id))
+		g = le.AppendUint64(g, 0)
+		resp := tc.mustCall(g)
+		if len(resp) < 1 || resp[0] != 1 {
+			t.Fatalf("row %d not found", id)
+		}
+		cells, _ := decodeTestRow(t, resp[1:], []byte{colTypeInt8, colTypeInt8, colTypeText})
+		return cells[1].i64, cells[2].str
+	}
+
+	// 1. 500-row batched UPDATE on EngineRow (template_v1) with 4 KiB payloads.
+	upd := []byte{collOpPrefix, collSubMutBatch}
+	upd = le.AppendUint32(upd, h)
+	upd = append(upd, 0)
+	upd = le.AppendUint32(upd, nRows)
+	for i := int64(1); i <= nRows; i++ {
+		upd = append(upd, collMutUpdate)
+		upd = le.AppendUint64(upd, uint64(i))
+		upd = le.AppendUint64(upd, 0)
+		upd = encodeTestRow(upd, cols, []testCell{
+			{i64: i},
+			{i64: i + 10000},
+			{str: fmt.Sprintf("%06d-%s", i, padB)},
+		})
+	}
+	start := time.Now()
+	tc.mustCall(upd)
+	tc.mustCall([]byte{collOpPrefix, collSubTxnEnd, 1})
+	updDur := time.Since(start)
+	t.Logf("500-row 4 KiB template_v1 UPDATE committed in %v", updDur)
+
+	for _, id := range []int64{1, 123, 250, 500} {
+		v, p := getRow(id)
+		wantP := fmt.Sprintf("%06d-%s", id, padB)
+		if v != id+10000 || p != wantP {
+			t.Fatalf("row %d after 500-row batch update: val=%d want %d, payload match=%v", id, v, id+10000, p == wantP)
+		}
+	}
+
+	// 2. Duplicate-PK same-txn sequential update ordering.
+	dupUpd := []byte{collOpPrefix, collSubMutBatch}
+	dupUpd = le.AppendUint32(dupUpd, h)
+	dupUpd = append(dupUpd, 0)
+	dupSeq := []struct {
+		id  int64
+		val int64
+		tag string
+	}{
+		{10, 1001, "first-10"},
+		{11, 1101, "first-11"},
+		{10, 1002, "second-10"},
+		{12, 1201, "only-12"},
+		{10, 1003, "final-10"},
+		{11, 1102, "final-11"},
+	}
+	dupUpd = le.AppendUint32(dupUpd, uint32(len(dupSeq)))
+	for _, s := range dupSeq {
+		dupUpd = append(dupUpd, collMutUpdate)
+		dupUpd = le.AppendUint64(dupUpd, uint64(s.id))
+		dupUpd = le.AppendUint64(dupUpd, 0)
+		dupUpd = encodeTestRow(dupUpd, cols, []testCell{
+			{i64: s.id},
+			{i64: s.val},
+			{str: s.tag},
+		})
+	}
+	tc.mustCall(dupUpd)
+	tc.mustCall([]byte{collOpPrefix, collSubTxnEnd, 1})
+	if v, p := getRow(10); v != 1003 || p != "final-10" {
+		t.Fatalf("dup-PK ordering row 10: got (%d, %q), want (1003, final-10)", v, p)
+	}
+	if v, p := getRow(11); v != 1102 || p != "final-11" {
+		t.Fatalf("dup-PK ordering row 11: got (%d, %q), want (1102, final-11)", v, p)
+	}
+	if v, p := getRow(12); v != 1201 || p != "only-12" {
+		t.Fatalf("dup-PK ordering row 12: got (%d, %q), want (1201, only-12)", v, p)
+	}
+
+	// 3. Rollback on missing PK in a multi-row UPDATE batch (wire path).
+	missUpd := []byte{collOpPrefix, collSubMutBatch}
+	missUpd = le.AppendUint32(missUpd, h)
+	missUpd = append(missUpd, 0)
+	missUpd = le.AppendUint32(missUpd, 3)
+	for _, id := range []int64{20, 21, 999999} {
+		missUpd = append(missUpd, collMutUpdate)
+		missUpd = le.AppendUint64(missUpd, uint64(id))
+		missUpd = le.AppendUint64(missUpd, 0)
+		missUpd = encodeTestRow(missUpd, cols, []testCell{
+			{i64: id},
+			{i64: 777777},
+			{str: "should-not-commit"},
+		})
+	}
+	tc.mustCall(missUpd)
+	if msg := mustErrMsg(t, tc, []byte{collOpPrefix, collSubTxnEnd, 1}); !strings.Contains(msg, errMissingRow.Error()) {
+		t.Fatalf("expected missing row error, got: %s", msg)
+	}
+	for _, id := range []int64{20, 21} {
+		v, _ := getRow(id)
+		if v != id+10000 {
+			t.Fatalf("row %d mutated despite missing-PK batch error: got val=%d want %d", id, v, id+10000)
+		}
+	}
+
+	// 4. Mid-apply rollback after UpdateTemplateV1PatchBatch has actually written to TreeDB:
+	// force syncDurability failure and verify EVERY touched row is restored cleanly!
+	owner.colMu.Lock()
+	entry := owner.colHandles["row_batch_upd"]
+	owner.colMu.Unlock()
+	if entry == nil || !entry.isTemplateV1 {
+		t.Fatalf("expected template_v1 collEntry for row_batch_upd")
+	}
+	cs := &collSession{owner: owner}
+	ops := make([]stagedMutOp, 0, 25)
+	for id := int64(30); id < 55; id++ {
+		pk, err := encodePKBytes(colTypeInt8, collCell{i64: id})
+		if err != nil {
+			t.Fatalf("encodePKBytes: %v", err)
+		}
+		ops = append(ops, stagedMutOp{
+			op:    collMutUpdate,
+			oldPK: pk,
+			newPK: pk,
+			cells: []collCell{
+				{i64: id},
+				{i64: 888888},
+				{str: "must-be-rolled-back"},
+			},
+		})
+	}
+	forcedErr := errors.New("forced sync durability failure")
+	err := cs.applyOpsToCollection(entry, ops, nil, func() error { return forcedErr })
+	if !errors.Is(err, forcedErr) {
+		t.Fatalf("expected forced sync error, got %v", err)
+	}
+	for id := int64(30); id < 55; id++ {
+		v, p := getRow(id)
+		wantP := fmt.Sprintf("%06d-%s", id, padB)
+		if v != id+10000 || p != wantP {
+			t.Fatalf("row %d not restored after UpdateTemplateV1PatchBatch rollback: val=%d want %d, payload match=%v", id, v, id+10000, p == wantP)
+		}
+	}
+
+	// 5. Mid-apply rollback when a multi-row UpdateTemplateV1PatchBatch is followed by a failing op
+	// (e.g. second run updates PK 60..64, then a batch insert collides or invalid patch occurs) -> verify
+	// all rows mutated by the earlier UpdateTemplateV1PatchBatch run are restored!
+	// Specifically test: update rows 60..69, then duplicate PK 60 update whose cell fails buildTemplateV1Patches?
+	// Or test: update rows 60..64, delete row 65, then force sync error so BOTH UpdateTemplateV1PatchBatch and DeleteBatch roll back!
+	mixedOps := make([]stagedMutOp, 0, 7)
+	for id := int64(60); id < 65; id++ {
+		pk, err := encodePKBytes(colTypeInt8, collCell{i64: id})
+		if err != nil {
+			t.Fatalf("encodePKBytes: %v", err)
+		}
+		mixedOps = append(mixedOps, stagedMutOp{
+			op:    collMutUpdate,
+			oldPK: pk,
+			newPK: pk,
+			cells: []collCell{
+				{i64: id},
+				{i64: 999999},
+				{str: "mixed-rollback"},
+			},
+		})
+	}
+	pk65, err := encodePKBytes(colTypeInt8, collCell{i64: 65})
+	if err != nil {
+		t.Fatalf("encodePKBytes: %v", err)
+	}
+	mixedOps = append(mixedOps, stagedMutOp{
+		op:    collMutDelete,
+		oldPK: pk65,
+	})
+	err = cs.applyOpsToCollection(entry, mixedOps, nil, func() error { return forcedErr })
+	if !errors.Is(err, forcedErr) {
+		t.Fatalf("expected forced sync error on mixed batch, got %v", err)
+	}
+	for id := int64(60); id <= 65; id++ {
+		v, p := getRow(id)
+		wantP := fmt.Sprintf("%06d-%s", id, padB)
+		if v != id+10000 || p != wantP {
+			t.Fatalf("row %d not restored after mixed batch rollback: val=%d want %d, payload match=%v", id, v, id+10000, p == wantP)
+		}
+	}
 }

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -2997,5 +2998,243 @@ func TestNativeWireTier2DocumentFilterMalformedWireFailClosed(t *testing.T) {
 	})
 	if _, err := (&tier1Reader{b: modBytes[:len(modBytes)-1]}).readDocumentFilter(); err == nil {
 		t.Fatalf("expected error for truncated $mod payload")
+	}
+}
+
+func TestNativeWireOpenScanFilterIndexedAnchoredRegexAndOrUnion(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	for _, format := range []collections.DocumentFormat{
+		collections.DocumentFormatBSON,
+		collections.DocumentFormatJSON,
+		collections.DocumentFormatTemplateV1,
+	} {
+		t.Run(string(format), func(t *testing.T) {
+			// Tight MaxScanDocuments=15 over a 500-doc collection proves index
+			// pushdown activates end-to-end over wire for both anchored $regex
+			// and $or union-index filters.
+			client, _, _ := serveCollectionPipeWithOptions(t, ServerOptions{
+				MaxScanDocuments: 15,
+			})
+			if err := client.Hello(ctx); err != nil {
+				t.Fatalf("Hello: %v", err)
+			}
+			if _, err := client.CreateCollection(ctx, collections.CollectionMeta{
+				Name:    "users",
+				Options: collections.CollectionOptions{DocumentFormat: format},
+				Indexes: []collections.IndexDefinition{
+					{Name: "idx_label", Field: "label", ValueType: collections.IndexValueString},
+					{Name: "idx_age", Field: "age", ValueType: collections.IndexValueBSONOrderedV2},
+				},
+			}); err != nil {
+				t.Fatalf("CreateCollection: %v", err)
+			}
+
+			const total = 500
+			ids := make([][]byte, 0, total)
+			docs := make([][]byte, 0, total)
+			for i := 0; i < total; i++ {
+				id := fmt.Sprintf("u%04d", i)
+				label := fmt.Sprintf("Item-%04d", i)
+				if i == 17 || i == 250 || i == 495 {
+					label = fmt.Sprintf("Alpha-%04d", i)
+				}
+				age := 20 + (i % 100)
+				status := "active"
+				if i%2 == 1 {
+					status = "archived"
+				}
+				raw := fmt.Sprintf(`{"_id":%q,"label":%q,"age":%d,"status":%q}`, id, label, age, status)
+				ids = append(ids, []byte(id))
+				docs = append(docs, encodeWireTestDoc(t, format, raw))
+			}
+			if _, err := client.InsertBatch(ctx, "users", format, ids, docs, AckVisible); err != nil {
+				t.Fatalf("InsertBatch: %v", err)
+			}
+
+			collectIDs := func(filter collections.DocumentFilter) []string {
+				t.Helper()
+				page, err := client.OpenScanFilter(ctx, "users", filter, 0, CursorLimits{MaxItems: 32})
+				if err != nil {
+					t.Fatalf("OpenScanFilter: %v", err)
+				}
+				if page.Cursor.HasMore || page.Truncated {
+					t.Fatalf("expected single untruncated page, got HasMore=%t Truncated=%t", page.Cursor.HasMore, page.Truncated)
+				}
+				out := make([]string, len(page.IDs))
+				for i, id := range page.IDs {
+					out[i] = string(id)
+				}
+				sort.Strings(out)
+				return out
+			}
+
+			// 1. Anchored $regex prefix pushdown over wire.
+			regexIDs := collectIDs(collections.DocumentFilter{
+				Predicates: []collections.FieldPredicate{
+					{Field: "label", Op: collections.FilterOpRegex, Value: collections.FieldString("^Alpha-.*")},
+				},
+			})
+			wantRegex := []string{"u0017", "u0250", "u0495"}
+			if strings.Join(regexIDs, ",") != strings.Join(wantRegex, ",") {
+				t.Fatalf("anchored regex got %v, want %v", regexIDs, wantRegex)
+			}
+
+			// 2. $or union-index pushdown with $nor + overlapping cross-index dedup over wire.
+			orIDs := collectIDs(collections.DocumentFilter{
+				Or: []collections.DocumentFilter{
+					{Predicates: []collections.FieldPredicate{{Field: "age", Op: collections.FilterOpEq, Value: collections.FieldInt64(70)}}},
+					{Predicates: []collections.FieldPredicate{{Field: "label", Op: collections.FilterOpRegex, Value: collections.FieldString("^Alpha-.*")}}},
+				},
+				Nor: []collections.DocumentFilter{
+					{Predicates: []collections.FieldPredicate{{Field: "status", Op: collections.FilterOpEq, Value: collections.FieldString("archived")}}},
+				},
+			})
+			// age==70 (all even -> active): u0050, u0150, u0250, u0350, u0450
+			// Alpha-*: u0017 (odd/archived), u0250 (even/active, overlap), u0495 (odd/archived)
+			wantOr := []string{"u0050", "u0150", "u0250", "u0350", "u0450"}
+			if strings.Join(orIDs, ",") != strings.Join(wantOr, ",") {
+				t.Fatalf("$or union got %v, want %v", orIDs, wantOr)
+			}
+		})
+	}
+}
+
+func TestNativeWireRenameCollection(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	client, server, _, _ := serveCollectionPipeWithServer(t)
+	if err := client.Hello(ctx); err != nil {
+		t.Fatalf("Hello: %v", err)
+	}
+
+	// Create source, target, and unrelated collections.
+	for _, meta := range []collections.CollectionMeta{
+		{
+			Name:    "app.src",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+			Indexes: []collections.IndexDefinition{{Name: "dept_1", Field: "dept", ValueType: collections.IndexValueString}},
+		},
+		{
+			Name:    "app.dst",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+		},
+		{
+			Name:    "app.other",
+			Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+		},
+	} {
+		if _, err := client.CreateCollection(ctx, meta); err != nil {
+			t.Fatalf("CreateCollection(%s): %v", meta.Name, err)
+		}
+	}
+
+	if _, err := client.InsertBatch(ctx, "app.src", collections.DocumentFormatJSON,
+		[][]byte{[]byte("s1"), []byte("s2"), []byte("s3")},
+		[][]byte{[]byte(`{"dept":"eng","n":1}`), []byte(`{"dept":"sales","n":2}`), []byte(`{"dept":"eng","n":3}`)},
+		AckVisible,
+	); err != nil {
+		t.Fatalf("InsertBatch src: %v", err)
+	}
+	if _, err := client.InsertBatch(ctx, "app.dst", collections.DocumentFormatJSON,
+		[][]byte{[]byte("d1"), []byte("d2")},
+		[][]byte{[]byte(`{"old":1}`), []byte(`{"old":2}`)},
+		AckVisible,
+	); err != nil {
+		t.Fatalf("InsertBatch dst: %v", err)
+	}
+	if _, err := client.InsertBatch(ctx, "app.other", collections.DocumentFormatJSON,
+		[][]byte{[]byte("o1"), []byte("o2"), []byte("o3")},
+		[][]byte{[]byte(`{"k":1}`), []byte(`{"k":2}`), []byte(`{"k":3}`)},
+		AckVisible,
+	); err != nil {
+		t.Fatalf("InsertBatch other: %v", err)
+	}
+
+	// Error cases: missing source, same name, and dropTarget=false conflict.
+	if err := client.RenameCollection(ctx, "app.missing", "app.new", false); err == nil {
+		t.Fatalf("expected error for missing source")
+	} else if !isRemoteError(err, iwire.ErrCollectionNotFound) {
+		t.Fatalf("missing source err=%v, want remote ErrCollectionNotFound", err)
+	}
+	if err := client.RenameCollection(ctx, "app.src", "app.src", false); err == nil {
+		t.Fatalf("expected error for from == to")
+	}
+	if err := client.RenameCollection(ctx, "app.src", "app.dst", false); err == nil {
+		t.Fatalf("expected error for dropTarget=false when target exists")
+	}
+
+	// Open handles on src and dst, plus cursors on src, dst, and unrelated app.other.
+	srcHandle, err := client.OpenCollection(ctx, "app.src")
+	if err != nil {
+		t.Fatalf("OpenCollection src: %v", err)
+	}
+	dstHandle, err := client.OpenCollection(ctx, "app.dst")
+	if err != nil {
+		t.Fatalf("OpenCollection dst: %v", err)
+	}
+	srcScan, err := client.OpenScan(ctx, "app.src", CursorLimits{MaxItems: 1})
+	if err != nil || !srcScan.Cursor.HasMore {
+		t.Fatalf("OpenScan src: page=%+v err=%v", srcScan, err)
+	}
+	dstScan, err := client.OpenScan(ctx, "app.dst", CursorLimits{MaxItems: 1})
+	if err != nil || !dstScan.Cursor.HasMore {
+		t.Fatalf("OpenScan dst: page=%+v err=%v", dstScan, err)
+	}
+	otherScan, err := client.OpenScan(ctx, "app.other", CursorLimits{MaxItems: 1})
+	if err != nil || !otherScan.Cursor.HasMore {
+		t.Fatalf("OpenScan other: page=%+v err=%v", otherScan, err)
+	}
+
+	beforeVer := server.catalogVersion.Load()
+	if err := client.RenameCollection(ctx, "app.src", "app.dst", true); err != nil {
+		t.Fatalf("RenameCollection(dropTarget=true): %v", err)
+	}
+	if afterVer := server.catalogVersion.Load(); afterVer <= beforeVer {
+		t.Fatalf("catalogVersion did not advance: before=%d after=%d", beforeVer, afterVer)
+	}
+
+	// Stale cursors on src and dst must be invalidated.
+	if _, err := client.CursorNext(ctx, srcScan.Cursor.CursorID, CursorLimits{MaxItems: 2}); err == nil {
+		t.Fatalf("expected src cursor to be invalidated after rename")
+	}
+	if _, err := client.CursorNext(ctx, dstScan.Cursor.CursorID, CursorLimits{MaxItems: 2}); err == nil {
+		t.Fatalf("expected dst cursor to be invalidated after rename")
+	}
+
+	// Unrelated cursor on app.other must remain valid.
+	otherNext, err := client.CursorNext(ctx, otherScan.Cursor.CursorID, CursorLimits{MaxItems: 10})
+	if err != nil {
+		t.Fatalf("unrelated cursor should survive rename, got err=%v", err)
+	}
+	if len(otherNext.IDs) != 2 {
+		t.Fatalf("unrelated cursor remaining items=%d, want 2", len(otherNext.IDs))
+	}
+
+	// Stale handles on src and dst must fail closed.
+	if _, _, err := client.GetManyHandle(ctx, srcHandle, [][]byte{[]byte("s1")}); err == nil {
+		t.Fatalf("expected stale src handle to fail after rename")
+	}
+	if _, _, err := client.GetManyHandle(ctx, dstHandle, [][]byte{[]byte("s1")}); err == nil {
+		t.Fatalf("expected stale dst handle to fail after rename")
+	}
+
+	// Renamed collection app.dst must serve src's documents and secondary index,
+	// and must not contain dst's old documents.
+	_, present, err := client.GetMany(ctx, "app.dst", [][]byte{[]byte("s1"), []byte("d1")})
+	if err != nil {
+		t.Fatalf("GetMany app.dst: %v", err)
+	}
+	if len(present) != 2 || !present[0] || present[1] {
+		t.Fatalf("GetMany app.dst present=%v, want [true false]", present)
+	}
+	idxIDs, _, err := client.IndexLookup(ctx, "app.dst", "dept_1", "eng", CursorLimits{MaxItems: 10})
+	if err != nil {
+		t.Fatalf("IndexLookup app.dst dept_1=eng: %v", err)
+	}
+	if len(idxIDs) != 2 {
+		t.Fatalf("IndexLookup app.dst got %d ids, want 2", len(idxIDs))
 	}
 }

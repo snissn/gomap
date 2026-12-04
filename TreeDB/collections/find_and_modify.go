@@ -82,6 +82,11 @@ func (c *Collection) FindAndModify(ctx context.Context, req FindAndModifyRequest
 	if err := req.Filter.Validate(); err != nil {
 		return FindAndModifyResult{}, err
 	}
+	if req.Mutation != nil && mutationHasPositionalOps(*req.Mutation) {
+		if err := validatePositionalMutationAgainstFilter(*req.Mutation, &req.Filter, req.Upsert); err != nil {
+			return FindAndModifyResult{}, err
+		}
+	}
 	if req.Sort != nil && req.Sort.Field != "" {
 		if err := validateMutationPath(req.Sort.Field); err != nil {
 			return FindAndModifyResult{}, fmt.Errorf("collections: invalid sort field %q: %w", req.Sort.Field, err)
@@ -378,12 +383,16 @@ func (c *Collection) tryApplyFindAndModifyToID(id []byte, format DocumentFormat,
 		}, true, nil
 	}
 
+	compiledFilter, err := compileDocumentFilter(req.Filter)
+	if err != nil {
+		return FindAndModifyResult{}, false, err
+	}
 	var (
 		matched  bool
 		returned []byte
 	)
-	_, _, err := c.Update(id, func(current []byte) ([]byte, bool, error) {
-		ok, err := matchStoredDocumentFilter(format, current, req.Filter, mat, jsonScratch)
+	_, _, err = c.Update(id, func(current []byte) ([]byte, bool, error) {
+		ok, err := matchCompiledStoredDocumentFilter(format, current, compiledFilter, mat, jsonScratch)
 		if err != nil || !ok {
 			matched = false
 			return nil, false, err
@@ -403,7 +412,7 @@ func (c *Collection) tryApplyFindAndModifyToID(id []byte, format DocumentFormat,
 				return nil, false, err
 			}
 			*jsonScratch = raw
-			updatedJSON, ch, err := applyDocumentMutationJSON(raw, *req.Mutation)
+			updatedJSON, ch, err := applyDocumentMutationJSONWithFilter(raw, compiledFilter, *req.Mutation)
 			if err != nil {
 				return nil, false, err
 			}
@@ -417,7 +426,7 @@ func (c *Collection) tryApplyFindAndModifyToID(id []byte, format DocumentFormat,
 				}
 			}
 		} else {
-			next, changed, err = applyStoredDocumentMutation(format, current, *req.Mutation, mat, jsonScratch)
+			next, changed, err = applyStoredDocumentMutationWithFilter(format, current, compiledFilter, *req.Mutation, mat, jsonScratch)
 			if err != nil {
 				return nil, false, err
 			}

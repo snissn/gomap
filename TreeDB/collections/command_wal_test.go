@@ -4234,7 +4234,7 @@ func commandWALScopeForKind(kind commitlog.CommandKind) commitlog.CommandScope {
 	switch kind {
 	case commitlog.CommandKindRawKVBatch:
 		return commitlog.CommandScopeRawKV
-	case commitlog.CommandKindCatalogCreateCollection, commitlog.CommandKindCatalogDropCollection:
+	case commitlog.CommandKindCatalogCreateCollection, commitlog.CommandKindCatalogDropCollection, commitlog.CommandKindCatalogRenameCollection:
 		return commitlog.CommandScopeCatalog
 	default:
 		return commitlog.CommandScopeCollection

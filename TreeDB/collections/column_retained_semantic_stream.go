@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -32,7 +33,7 @@ const maxColumnRetainedSemanticStreamV1CompressedRawBlockBytes = 512 << 20
 const columnRetainedSemanticStreamV1ZSTDWindowSize = 1 << 20
 const columnRetainedSemanticStreamV1RawBlockScratchMaxRetainedBytes = 8 << 20
 const columnRetainedSemanticStreamV1RawBlockScratchPoolSlots = 4
-const columnRetainedSemanticStreamV1PrepareMaxWorkers = 8
+const columnRetainedSemanticStreamV2BlockKeySize = 8
 const preparedSemanticStreamEncoderReserveBytes = 8 << 20
 const preparedSemanticStreamBatchReserveBytes = 1 << 20
 const preparedSemanticStreamBatchHeaderBytesPerRow = 128
@@ -57,10 +58,11 @@ var (
 	columnRetainedSemanticStreamV1BlockMagic     = []byte("crss1blk\x00")
 	columnRetainedSemanticStreamV1BlockZSTDMagic = []byte("crss1zst\x00")
 	columnRetainedSemanticStreamV1LocatorMagic   = []byte("crss1loc\x00")
+	columnRetainedSemanticStreamV2LocatorMagic   = []byte("crss2loc\x00")
 )
 
 var columnRetainedSemanticStreamV1RawBlockScratchPool = make(chan []byte, columnRetainedSemanticStreamV1RawBlockScratchPoolSlots)
-var columnRetainedSemanticStreamV1ZSTDEncoderPool = make(chan *zstd.Encoder, columnRetainedSemanticStreamV1RawBlockScratchPoolSlots)
+var columnRetainedSemanticStreamV1ZSTDEncoderPool = make(chan *zstd.Encoder, max(columnRetainedSemanticStreamV1RawBlockScratchPoolSlots, min(runtime.GOMAXPROCS(0), 32)))
 var columnDeclaredValueSlabPool = make(chan []columnDeclaredValue, 8)
 
 type columnRetainedSemanticStreamSpan struct {
@@ -1015,14 +1017,120 @@ func (c *Collection) auditRetainedSemanticStreamV1BlockLayoutPathsAtSnapshot(sna
 	return paths, nil
 }
 
+type semanticStreamBlockIDAllocatorState struct {
+	mu     sync.Mutex
+	seeded atomic.Bool
+	next   atomic.Uint64
+}
+
+type columnRetainedSemanticStreamBlockIDAllocator func(count int) (uint64, error)
+
+func (c *Collection) semanticStreamBlockIDState() *semanticStreamBlockIDAllocatorState {
+	if c == nil {
+		return nil
+	}
+	if c.writeDomain != nil && c.writeDomain.schemaCoordinator != nil {
+		return &c.writeDomain.schemaCoordinator.semanticStreamBlockIDs
+	}
+	if c.nativeSchemaCoordinator != nil {
+		return &c.nativeSchemaCoordinator.semanticStreamBlockIDs
+	}
+	if coord := collectionSchemaCoordinatorForDBCollection(c.db, c.name); coord != nil {
+		return &coord.semanticStreamBlockIDs
+	}
+	return &c.semanticStreamBlockIDFallback
+}
+
+func (c *Collection) semanticStreamBlockIDAllocator(snap *backenddb.Snapshot, catalog *collectionCatalog) columnRetainedSemanticStreamBlockIDAllocator {
+	if c == nil {
+		return nil
+	}
+	return func(count int) (uint64, error) {
+		return c.allocateSemanticStreamBlockIDs(snap, catalog, count)
+	}
+}
+
+func (c *Collection) allocateSemanticStreamBlockIDs(snap *backenddb.Snapshot, catalog *collectionCatalog, count int) (uint64, error) {
+	if count <= 0 {
+		return 0, nil
+	}
+	state := c.semanticStreamBlockIDState()
+	if state == nil {
+		return 0, nil
+	}
+	if err := c.ensureSemanticStreamBlockIDSeeded(state, snap, catalog); err != nil {
+		return 0, err
+	}
+	end := state.next.Add(uint64(count))
+	return end - uint64(count) + 1, nil
+}
+
+func (c *Collection) ensureSemanticStreamBlockIDSeeded(state *semanticStreamBlockIDAllocatorState, snap *backenddb.Snapshot, catalog *collectionCatalog) error {
+	if c == nil || state == nil || state.seeded.Load() {
+		return nil
+	}
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if state.seeded.Load() {
+		return nil
+	}
+	var ownedSnap *backenddb.Snapshot
+	if snap == nil || catalog == nil {
+		if c.db == nil {
+			state.seeded.Store(true)
+			return nil
+		}
+		ownedSnap = c.db.AcquireSnapshot()
+		if ownedSnap == nil {
+			return backenddb.ErrClosed
+		}
+		defer func() { _ = ownedSnap.Close() }()
+		var err error
+		catalog, err = c.catalogForSnapshot(ownedSnap)
+		if err != nil {
+			return err
+		}
+		if catalog == nil {
+			return errCollectionNotFound
+		}
+		snap = ownedSnap
+	}
+	var maxID uint64
+	rootName := collectionRetainedSemanticStreamRootName(catalog.meta.Name)
+	it, err := collectionReverseIteratorAtCatalogRoot(snap, catalog, rootName, nil, nil, true)
+	if err != nil {
+		return err
+	}
+	if it != nil {
+		defer func() { _ = it.Close() }()
+		for ; it.Valid(); it.Next() {
+			key := it.UnsafeKey()
+			if len(key) == columnRetainedSemanticStreamV2BlockKeySize {
+				maxID = binary.BigEndian.Uint64(key)
+				break
+			}
+		}
+		if err := it.Error(); err != nil {
+			return err
+		}
+	}
+	state.next.Store(maxID)
+	state.seeded.Store(true)
+	return nil
+}
+
 func prepareColumnRetainedPayloadInsertBatchStorageDocuments(cfg ColumnStoreConfig, documents [][]byte, fallback templateV1Resolver) (columnRetainedPayloadStorageDocuments, error) {
-	return prepareColumnRetainedPayloadInsertBatchStorageDocumentsWithIDs(cfg, nil, documents, fallback)
+	return prepareColumnRetainedPayloadInsertBatchStorageDocumentsWithIDsAndAllocator(cfg, nil, documents, fallback, nil)
 }
 
 func prepareColumnRetainedPayloadInsertBatchStorageDocumentsWithIDs(cfg ColumnStoreConfig, ids, documents [][]byte, fallback templateV1Resolver) (columnRetainedPayloadStorageDocuments, error) {
+	return prepareColumnRetainedPayloadInsertBatchStorageDocumentsWithIDsAndAllocator(cfg, ids, documents, fallback, nil)
+}
+
+func prepareColumnRetainedPayloadInsertBatchStorageDocumentsWithIDsAndAllocator(cfg ColumnStoreConfig, ids, documents [][]byte, fallback templateV1Resolver, alloc columnRetainedSemanticStreamBlockIDAllocator) (columnRetainedPayloadStorageDocuments, error) {
 	if cfg.RetainedPayload == ColumnRetainedPayloadNonColumn &&
 		columnRetainedPayloadEffectiveEncoding(&cfg) == ColumnRetainedPayloadEncodingSemanticStreamV1 {
-		return prepareColumnRetainedSemanticStreamV1StorageDocumentsWithIDs(cfg, ids, documents)
+		return prepareColumnRetainedSemanticStreamV1StorageDocumentsWithIDsBudgetAndAllocator(cfg, ids, documents, 0, alloc)
 	}
 	return prepareColumnRetainedPayloadStorageDocuments(cfg, documents, fallback)
 }
@@ -1038,7 +1146,11 @@ func prepareColumnRetainedSemanticStreamV1StorageDocumentsWithIDs(cfg ColumnStor
 // The budgeted variant is used only by the owned prepared-insert API. The
 // ordinary insert path keeps its existing worker and allocation behavior.
 func prepareColumnRetainedSemanticStreamV1StorageDocumentsWithIDsBudget(cfg ColumnStoreConfig, ids, documents [][]byte, maxOwnedBytes int64) (columnRetainedPayloadStorageDocuments, error) {
-	return prepareColumnRetainedSemanticStreamV1StorageDocumentsWithIDsConstruction(cfg, ids, documents, maxOwnedBytes, false)
+	return prepareColumnRetainedSemanticStreamV1StorageDocumentsWithIDsBudgetAndAllocator(cfg, ids, documents, maxOwnedBytes, nil)
+}
+
+func prepareColumnRetainedSemanticStreamV1StorageDocumentsWithIDsBudgetAndAllocator(cfg ColumnStoreConfig, ids, documents [][]byte, maxOwnedBytes int64, alloc columnRetainedSemanticStreamBlockIDAllocator) (columnRetainedPayloadStorageDocuments, error) {
+	return prepareColumnRetainedSemanticStreamV1StorageDocumentsWithIDsConstructionWithAllocator(cfg, ids, documents, maxOwnedBytes, false, alloc)
 }
 
 // Partition the original preparation credit before either collection or encoding.
@@ -1077,6 +1189,10 @@ func columnRetainedSemanticStreamV1BlockBudgets(ids, documents [][]byte, maxOwne
 // Captured native construction uses the identical format and encoder policy,
 // but owns scratch locally and runs blocks serially under one original receipt.
 func prepareColumnRetainedSemanticStreamV1StorageDocumentsWithIDsConstruction(cfg ColumnStoreConfig, ids, documents [][]byte, maxOwnedBytes int64, localScratch bool) (columnRetainedPayloadStorageDocuments, error) {
+	return prepareColumnRetainedSemanticStreamV1StorageDocumentsWithIDsConstructionWithAllocator(cfg, ids, documents, maxOwnedBytes, localScratch, nil)
+}
+
+func prepareColumnRetainedSemanticStreamV1StorageDocumentsWithIDsConstructionWithAllocator(cfg ColumnStoreConfig, ids, documents [][]byte, maxOwnedBytes int64, localScratch bool, alloc columnRetainedSemanticStreamBlockIDAllocator) (columnRetainedPayloadStorageDocuments, error) {
 	blockBudgets, err := columnRetainedSemanticStreamV1BlockBudgets(ids, documents, maxOwnedBytes, localScratch)
 	if err != nil {
 		return columnRetainedPayloadStorageDocuments{}, err
@@ -1122,6 +1238,25 @@ func prepareColumnRetainedSemanticStreamV1StorageDocumentsWithIDsConstruction(cf
 	}
 	retainedSkipTrie := columnRetainedSemanticStreamV1RetainedSkipTrieForConfig(cfg)
 	blockCount := (len(documents) + columnRetainedSemanticStreamV1BlockRows - 1) / columnRetainedSemanticStreamV1BlockRows
+	workers := columnRetainedSemanticStreamV1PrepareWorkers(blockCount)
+	if localScratch {
+		workers = 1
+	}
+	var firstBlockID uint64
+	if !localScratch || alloc != nil {
+		if alloc != nil {
+			firstBlockID, err = alloc(blockCount)
+			if err != nil {
+				return columnRetainedPayloadStorageDocuments{}, err
+			}
+		} else {
+			firstBlockID = 1
+		}
+	}
+	var perm []int
+	if !localScratch && len(documents) > columnRetainedSemanticStreamV1BlockRows {
+		perm = columnRetainedSemanticStreamV1ClusterPermutation(cfg, documents, workers)
+	}
 	preparedBlocks := make([]columnRetainedSemanticStreamV1PreparedBlock, blockCount)
 	prepareBlock := func(blockIdx int) error {
 		start := blockIdx * columnRetainedSemanticStreamV1BlockRows
@@ -1129,12 +1264,38 @@ func prepareColumnRetainedSemanticStreamV1StorageDocumentsWithIDsConstruction(cf
 		if end > len(documents) {
 			end = len(documents)
 		}
-		prepared, err := prepareColumnRetainedSemanticStreamV1StorageBlockWithIDsConstruction(
+		var blockID uint64
+		if firstBlockID != 0 {
+			blockID = firstBlockID + uint64(blockIdx)
+		}
+		blockIDs := ids
+		blockDocs := documents
+		blockStart := start
+		blockEnd := end
+		if perm != nil {
+			rows := end - start
+			blockDocs = make([][]byte, rows)
+			if ids != nil {
+				blockIDs = make([][]byte, rows)
+				for r := 0; r < rows; r++ {
+					origIdx := perm[start+r]
+					blockIDs[r] = ids[origIdx]
+					blockDocs[r] = documents[origIdx]
+				}
+			} else {
+				for r := 0; r < rows; r++ {
+					blockDocs[r] = documents[perm[start+r]]
+				}
+			}
+			blockStart = 0
+			blockEnd = rows
+		}
+		prepared, err := prepareColumnRetainedSemanticStreamV1StorageBlockWithIDsConstructionAndBlockID(
 			cfg,
-			ids,
-			documents,
-			start,
-			end,
+			blockIDs,
+			blockDocs,
+			blockStart,
+			blockEnd,
 			rootPlan,
 			useRootFastPath,
 			retainedSkipTrie,
@@ -1147,16 +1308,14 @@ func prepareColumnRetainedSemanticStreamV1StorageDocumentsWithIDsConstruction(cf
 				return 0
 			}(),
 			localScratch,
+			blockID,
 		)
 		if err != nil {
 			return err
 		}
+		prepared.start = start
 		preparedBlocks[blockIdx] = prepared
 		return nil
-	}
-	workers := columnRetainedSemanticStreamV1PrepareWorkers(blockCount)
-	if localScratch {
-		workers = 1
 	}
 	metrics.WorkerCount = workers
 	blockPrepareStart := time.Now()
@@ -1180,11 +1339,25 @@ func prepareColumnRetainedSemanticStreamV1StorageDocumentsWithIDsConstruction(cf
 	for blockIdx := range preparedBlocks {
 		prepared := preparedBlocks[blockIdx]
 		out.declaredStringBackingBytes += prepared.declaredStringBackingBytes
-		copy(out.documents[prepared.start:prepared.start+prepared.rows], prepared.locators)
-		if len(prepared.declared) > 0 {
-			copy(out.declaredRows[prepared.start:prepared.start+prepared.rows], prepared.declared)
-			if len(prepared.declaredValues) > 0 {
-				out.declaredValueSlabs = append(out.declaredValueSlabs, prepared.declaredValues)
+		if perm == nil {
+			copy(out.documents[prepared.start:prepared.start+prepared.rows], prepared.locators)
+			if len(prepared.declared) > 0 {
+				copy(out.declaredRows[prepared.start:prepared.start+prepared.rows], prepared.declared)
+				if len(prepared.declaredValues) > 0 {
+					out.declaredValueSlabs = append(out.declaredValueSlabs, prepared.declaredValues)
+				}
+			}
+		} else {
+			for r := 0; r < prepared.rows; r++ {
+				out.documents[perm[prepared.start+r]] = prepared.locators[r]
+			}
+			if len(prepared.declared) > 0 {
+				for r := 0; r < prepared.rows; r++ {
+					out.declaredRows[perm[prepared.start+r]] = prepared.declared[r]
+				}
+				if len(prepared.declaredValues) > 0 {
+					out.declaredValueSlabs = append(out.declaredValueSlabs, prepared.declaredValues)
+				}
 			}
 		}
 		if localScratch {
@@ -1211,7 +1384,6 @@ func columnRetainedSemanticStreamV1PrepareWorkers(blocks int) int {
 		return 1
 	}
 	workers := min(blocks, procs)
-	workers = min(workers, columnRetainedSemanticStreamV1PrepareMaxWorkers)
 	if workers < 2 {
 		return 1
 	}
@@ -1312,6 +1484,19 @@ func prepareColumnRetainedSemanticStreamV1StorageBlockWithIDsConstruction(
 	declaredPathTrie *columnRetainedSemanticStreamV1DeclaredPathTrie,
 	useSemanticParserDeclaredRows bool, blockBudget int64, localScratch bool,
 ) (columnRetainedSemanticStreamV1PreparedBlock, error) {
+	return prepareColumnRetainedSemanticStreamV1StorageBlockWithIDsConstructionAndBlockID(
+		cfg, ids, documents, start, end, rootPlan, useRootFastPath,
+		retainedSkipTrie, declaredPathTrie, useSemanticParserDeclaredRows, blockBudget, localScratch, 0,
+	)
+}
+
+func prepareColumnRetainedSemanticStreamV1StorageBlockWithIDsConstructionAndBlockID(
+	cfg ColumnStoreConfig, ids, documents [][]byte, start, end int,
+	rootPlan columnRetainedSemanticStreamV1RootFastPathPlan, useRootFastPath bool,
+	retainedSkipTrie *columnRetainedSemanticStreamV1RetainedSkipTrie,
+	declaredPathTrie *columnRetainedSemanticStreamV1DeclaredPathTrie,
+	useSemanticParserDeclaredRows bool, blockBudget int64, localScratch bool, blockID uint64,
+) (columnRetainedSemanticStreamV1PreparedBlock, error) {
 	prepared, streams, checkedRawHint, err := collectColumnRetainedSemanticStreamV1StorageBlockWithIDsConstruction(
 		cfg, ids, documents, start, end, rootPlan, useRootFastPath,
 		retainedSkipTrie, declaredPathTrie, useSemanticParserDeclaredRows, blockBudget, localScratch,
@@ -1344,9 +1529,17 @@ func prepareColumnRetainedSemanticStreamV1StorageBlockWithIDsConstruction(
 	prepared.metrics.BlockRawEncode = rawEncode
 	prepared.metrics.BlockStoredEncode = storedEncode
 	finalizeStart := time.Now()
-	sum := sha256.Sum256(block)
-	blockKey := append([]byte(nil), sum[:]...)
-	locatorArena := make([]byte, 0, columnRetainedSemanticStreamV1LocatorBlockArenaCapacity(rows))
+	var blockKey []byte
+	var locatorArena []byte
+	if blockID != 0 {
+		blockKey = make([]byte, columnRetainedSemanticStreamV2BlockKeySize)
+		binary.BigEndian.PutUint64(blockKey, blockID)
+		locatorArena = make([]byte, 0, columnRetainedSemanticStreamV2LocatorBlockArenaCapacity(rows))
+	} else {
+		sum := sha256.Sum256(block)
+		blockKey = append([]byte(nil), sum[:]...)
+		locatorArena = make([]byte, 0, columnRetainedSemanticStreamV1LocatorBlockArenaCapacity(rows))
+	}
 	locators := make([][]byte, rows)
 	for row := 0; row < rows; row++ {
 		locatorStart := len(locatorArena)
@@ -1732,11 +1925,19 @@ func columnRetainedSemanticStreamV1JSONParserQuotedString(source []byte, value [
 }
 
 func encodeColumnRetainedSemanticStreamV1Locator(blockKey []byte, row uint64) []byte {
-	return appendColumnRetainedSemanticStreamV1Locator(make([]byte, 0, columnRetainedSemanticStreamV1LocatorLen(row)), blockKey, row)
+	capHint := columnRetainedSemanticStreamV1LocatorLen(row)
+	if len(blockKey) == columnRetainedSemanticStreamV2BlockKeySize {
+		capHint = columnRetainedSemanticStreamV2LocatorLen(row)
+	}
+	return appendColumnRetainedSemanticStreamV1Locator(make([]byte, 0, capHint), blockKey, row)
 }
 
 func appendColumnRetainedSemanticStreamV1Locator(out []byte, blockKey []byte, row uint64) []byte {
-	out = append(out, columnRetainedSemanticStreamV1LocatorMagic...)
+	if len(blockKey) == columnRetainedSemanticStreamV2BlockKeySize {
+		out = append(out, columnRetainedSemanticStreamV2LocatorMagic...)
+	} else {
+		out = append(out, columnRetainedSemanticStreamV1LocatorMagic...)
+	}
 	out = append(out, blockKey...)
 	return binary.AppendUvarint(out, row)
 }
@@ -1753,7 +1954,31 @@ func columnRetainedSemanticStreamV1LocatorLen(row uint64) int {
 	return len(columnRetainedSemanticStreamV1LocatorMagic) + sha256.Size + columnRetainedSemanticStreamV1UvarintSize(row)
 }
 
+func columnRetainedSemanticStreamV2LocatorBlockArenaCapacity(rows int) int {
+	capacity := 0
+	for row := 0; row < rows; row++ {
+		capacity += columnRetainedSemanticStreamV2LocatorLen(uint64(row))
+	}
+	return capacity
+}
+
+func columnRetainedSemanticStreamV2LocatorLen(row uint64) int {
+	return len(columnRetainedSemanticStreamV2LocatorMagic) + columnRetainedSemanticStreamV2BlockKeySize + columnRetainedSemanticStreamV1UvarintSize(row)
+}
+
 func parseColumnRetainedSemanticStreamV1Locator(raw []byte) ([]byte, uint64, bool, error) {
+	if bytes.HasPrefix(raw, columnRetainedSemanticStreamV2LocatorMagic) {
+		rest := raw[len(columnRetainedSemanticStreamV2LocatorMagic):]
+		if len(rest) < columnRetainedSemanticStreamV2BlockKeySize+1 {
+			return nil, 0, true, errors.New("collections: malformed semantic-stream-v2 retained locator")
+		}
+		blockKey := append([]byte(nil), rest[:columnRetainedSemanticStreamV2BlockKeySize]...)
+		row, n := binary.Uvarint(rest[columnRetainedSemanticStreamV2BlockKeySize:])
+		if n <= 0 || columnRetainedSemanticStreamV2BlockKeySize+n != len(rest) {
+			return nil, 0, true, errors.New("collections: malformed semantic-stream-v2 retained locator row")
+		}
+		return blockKey, row, true, nil
+	}
 	if !bytes.HasPrefix(raw, columnRetainedSemanticStreamV1LocatorMagic) {
 		return nil, 0, false, nil
 	}
@@ -3596,4 +3821,450 @@ func readColumnRetainedSemanticStreamV1Uvarint(block []byte, off int, context st
 		return 0, 0, fmt.Errorf("collections: malformed semantic-stream-v1 retained block %s", context)
 	}
 	return value, n, nil
+}
+
+const (
+	columnRetainedSemanticStreamClusterSampleRows        = 256
+	columnRetainedSemanticStreamClusterMaxDictDistinct   = 64
+	columnRetainedSemanticStreamClusterMaxShapeDepth     = 3
+	columnRetainedSemanticStreamClusterMaxDictValueBytes = 128
+)
+
+type columnRetainedSemanticStreamClusterDictChild struct {
+	key   string
+	child *columnRetainedSemanticStreamClusterDictTrie
+}
+
+type columnRetainedSemanticStreamClusterDictTrie struct {
+	colOrdinal int // -1 if non-terminal
+	entries    []columnRetainedSemanticStreamClusterDictChild
+	children   map[string]*columnRetainedSemanticStreamClusterDictTrie
+}
+
+func (t *columnRetainedSemanticStreamClusterDictTrie) hasChildren() bool {
+	return t != nil && (len(t.entries) > 0 || len(t.children) > 0)
+}
+
+func (t *columnRetainedSemanticStreamClusterDictTrie) lookupBytes(key []byte) *columnRetainedSemanticStreamClusterDictTrie {
+	if t == nil {
+		return nil
+	}
+	if t.children != nil {
+		return t.children[string(key)]
+	}
+	n := len(key)
+	if n == 0 {
+		for i := range t.entries {
+			if len(t.entries[i].key) == 0 {
+				return t.entries[i].child
+			}
+		}
+		return nil
+	}
+	b0 := key[0]
+	for i := range t.entries {
+		k := t.entries[i].key
+		if len(k) == n && k[0] == b0 && k == string(key) {
+			return t.entries[i].child
+		}
+	}
+	return nil
+}
+
+func (t *columnRetainedSemanticStreamClusterDictTrie) getOrAddChild(segment string) *columnRetainedSemanticStreamClusterDictTrie {
+	if t.children != nil {
+		child := t.children[segment]
+		if child == nil {
+			child = &columnRetainedSemanticStreamClusterDictTrie{colOrdinal: -1}
+			t.children[segment] = child
+		}
+		return child
+	}
+	for i := range t.entries {
+		if t.entries[i].key == segment {
+			return t.entries[i].child
+		}
+	}
+	child := &columnRetainedSemanticStreamClusterDictTrie{colOrdinal: -1}
+	t.entries = append(t.entries, columnRetainedSemanticStreamClusterDictChild{key: segment, child: child})
+	if len(t.entries) > columnRetainedSemanticStreamV1TrieLinearLimit {
+		t.children = make(map[string]*columnRetainedSemanticStreamClusterDictTrie, len(t.entries)*2)
+		for _, entry := range t.entries {
+			t.children[entry.key] = entry.child
+		}
+		t.entries = nil
+	}
+	return child
+}
+
+func columnRetainedSemanticStreamV1BuildClusterDictTrie(cfg ColumnStoreConfig, documents [][]byte) *columnRetainedSemanticStreamClusterDictTrie {
+	var candidatePaths []string
+	for _, col := range cfg.Columns {
+		if col.Path == "" || !col.Dictionary || col.ValueType != ColumnStoreValueString {
+			continue
+		}
+		candidatePaths = append(candidatePaths, col.Path)
+	}
+	if len(candidatePaths) == 0 || len(documents) == 0 {
+		return nil
+	}
+	candidateTrie := &columnRetainedSemanticStreamClusterDictTrie{colOrdinal: -1}
+	for ord, path := range candidatePaths {
+		cur := candidateTrie
+		for _, segment := range strings.Split(path, ".") {
+			cur = cur.getOrAddChild(segment)
+		}
+		cur.colOrdinal = ord
+	}
+	seen := make([]map[string]struct{}, len(candidatePaths))
+	for i := range seen {
+		seen[i] = make(map[string]struct{}, 16)
+	}
+	overflowed := make([]bool, len(candidatePaths))
+	sampleCount := min(len(documents), columnRetainedSemanticStreamClusterSampleRows)
+	for s := 0; s < sampleCount; s++ {
+		idx := (s * len(documents)) / sampleCount
+		columnRetainedSemanticStreamV1SampleClusterDictValues(documents[idx], candidateTrie, seen, overflowed)
+	}
+	finalTrie := &columnRetainedSemanticStreamClusterDictTrie{colOrdinal: -1}
+	kept := 0
+	for ord, path := range candidatePaths {
+		if overflowed[ord] || len(seen[ord]) > columnRetainedSemanticStreamClusterMaxDictDistinct {
+			continue
+		}
+		cur := finalTrie
+		for _, segment := range strings.Split(path, ".") {
+			cur = cur.getOrAddChild(segment)
+		}
+		cur.colOrdinal = kept
+		kept++
+	}
+	if kept == 0 {
+		return nil
+	}
+	return finalTrie
+}
+
+func columnRetainedSemanticStreamV1SampleClusterDictValues(doc []byte, dictTrie *columnRetainedSemanticStreamClusterDictTrie, seen []map[string]struct{}, overflowed []bool) {
+	columnRetainedSemanticStreamV1ScanJSONCluster(doc, dictTrie, false, func(ord int, val []byte) {
+		if overflowed[ord] {
+			return
+		}
+		if len(val) > columnRetainedSemanticStreamClusterMaxDictValueBytes {
+			overflowed[ord] = true
+			return
+		}
+		m := seen[ord]
+		if _, ok := m[string(val)]; !ok {
+			if len(m) >= columnRetainedSemanticStreamClusterMaxDictDistinct {
+				overflowed[ord] = true
+				return
+			}
+			m[string(val)] = struct{}{}
+		}
+	})
+}
+
+func columnRetainedSemanticStreamV1ClusterPermutation(cfg ColumnStoreConfig, documents [][]byte, workers int) []int {
+	n := len(documents)
+	if n <= columnRetainedSemanticStreamV1BlockRows {
+		return nil
+	}
+	dictTrie := columnRetainedSemanticStreamV1BuildClusterDictTrie(cfg, documents)
+	keys := make([]uint64, n)
+	if workers > 1 {
+		chunkSize := (n + workers - 1) / workers
+		var wg sync.WaitGroup
+		for w := 0; w < workers; w++ {
+			start := w * chunkSize
+			if start >= n {
+				break
+			}
+			end := start + chunkSize
+			if end > n {
+				end = n
+			}
+			wg.Add(1)
+			go func(start, end int) {
+				defer wg.Done()
+				for i := start; i < end; i++ {
+					keys[i] = columnRetainedSemanticStreamV1ClusterKey(documents[i], dictTrie)
+				}
+			}(start, end)
+		}
+		wg.Wait()
+	} else {
+		for i := 0; i < n; i++ {
+			keys[i] = columnRetainedSemanticStreamV1ClusterKey(documents[i], dictTrie)
+		}
+	}
+	firstKey := keys[0]
+	homogeneous := true
+	for i := 1; i < n; i++ {
+		if keys[i] != firstKey {
+			homogeneous = false
+			break
+		}
+	}
+	if homogeneous {
+		return nil
+	}
+	perm := make([]int, n)
+	for i := range perm {
+		perm[i] = i
+	}
+	slices.SortStableFunc(perm, func(a, b int) int {
+		ka, kb := keys[a], keys[b]
+		if ka < kb {
+			return -1
+		}
+		if ka > kb {
+			return 1
+		}
+		return 0
+	})
+	return perm
+}
+
+func columnRetainedSemanticStreamV1ClusterKey(doc []byte, dictTrie *columnRetainedSemanticStreamClusterDictTrie) uint64 {
+	return columnRetainedSemanticStreamV1ScanJSONCluster(doc, dictTrie, true, nil)
+}
+
+func columnRetainedSemanticStreamV1Mix64(x uint64) uint64 {
+	x ^= x >> 30
+	x *= 0xbf58476d1ce4e5b9
+	x ^= x >> 27
+	x *= 0x94d049bb133111eb
+	x ^= x >> 31
+	return x
+}
+
+func columnRetainedSemanticStreamV1HashPathBytes(seed uint64, b []byte) uint64 {
+	h := seed
+	for _, c := range b {
+		h ^= uint64(c)
+		h *= 1099511628211
+	}
+	return h
+}
+
+func columnRetainedSemanticStreamV1SkipWS(doc []byte, pos int) int {
+	for pos < len(doc) {
+		switch doc[pos] {
+		case ' ', '\t', '\n', '\r':
+			pos++
+		default:
+			return pos
+		}
+	}
+	return pos
+}
+
+func columnRetainedSemanticStreamV1ScanJSONString(doc []byte, pos int) (start, end, next int, ok bool) {
+	if pos >= len(doc) || doc[pos] != '"' {
+		return 0, 0, pos, false
+	}
+	pos++
+	start = pos
+	for pos < len(doc) {
+		c := doc[pos]
+		if c == '"' {
+			return start, pos, pos + 1, true
+		}
+		if c == '\\' {
+			pos += 2
+			continue
+		}
+		pos++
+	}
+	return 0, 0, len(doc), false
+}
+
+func columnRetainedSemanticStreamV1SkipJSONValue(doc []byte, pos int) int {
+	pos = columnRetainedSemanticStreamV1SkipWS(doc, pos)
+	if pos >= len(doc) {
+		return pos
+	}
+	switch doc[pos] {
+	case '"':
+		_, _, next, _ := columnRetainedSemanticStreamV1ScanJSONString(doc, pos)
+		return next
+	case '{', '[':
+		depth := 0
+		for pos < len(doc) {
+			c := doc[pos]
+			if c == '"' {
+				_, _, next, ok := columnRetainedSemanticStreamV1ScanJSONString(doc, pos)
+				if !ok {
+					return len(doc)
+				}
+				pos = next
+				continue
+			}
+			if c == '{' || c == '[' {
+				depth++
+			} else if c == '}' || c == ']' {
+				depth--
+				if depth == 0 {
+					return pos + 1
+				}
+			}
+			pos++
+		}
+		return len(doc)
+	default:
+		for pos < len(doc) {
+			switch doc[pos] {
+			case ',', '}', ']', ' ', '\t', '\n', '\r':
+				return pos
+			}
+			pos++
+		}
+		return pos
+	}
+}
+
+// Zero-allocation single-pass JSON structural + low-cardinality dictionary scanner.
+func columnRetainedSemanticStreamV1ScanJSONCluster(
+	doc []byte,
+	dictTrie *columnRetainedSemanticStreamClusterDictTrie,
+	computeShape bool,
+	onDictSample func(ord int, val []byte),
+) uint64 {
+	pos := columnRetainedSemanticStreamV1SkipWS(doc, 0)
+	if pos >= len(doc) || doc[pos] != '{' {
+		return 0
+	}
+	pos++
+
+	type frame struct {
+		pathHash uint64
+		dictNode *columnRetainedSemanticStreamClusterDictTrie
+		depth    int
+	}
+	var stack [8]frame
+	sp := 0
+	stack[0] = frame{
+		pathHash: 14695981039346656037,
+		dictNode: dictTrie,
+		depth:    1,
+	}
+
+	var shapeXor, shapeSum uint64
+	var dictXor, dictSum uint64
+	var hasDict bool
+
+	for sp >= 0 && pos < len(doc) {
+		pos = columnRetainedSemanticStreamV1SkipWS(doc, pos)
+		if pos >= len(doc) {
+			break
+		}
+		if doc[pos] == '}' {
+			pos++
+			sp--
+			if sp >= 0 {
+				pos = columnRetainedSemanticStreamV1SkipWS(doc, pos)
+				if pos < len(doc) && doc[pos] == ',' {
+					pos++
+				}
+			}
+			continue
+		}
+		if doc[pos] == ',' {
+			pos++
+			continue
+		}
+		kStart, kEnd, nextPos, ok := columnRetainedSemanticStreamV1ScanJSONString(doc, pos)
+		if !ok {
+			break
+		}
+		keyBytes := doc[kStart:kEnd]
+		pos = columnRetainedSemanticStreamV1SkipWS(doc, nextPos)
+		if pos >= len(doc) || doc[pos] != ':' {
+			break
+		}
+		pos = columnRetainedSemanticStreamV1SkipWS(doc, pos+1)
+		if pos >= len(doc) {
+			break
+		}
+
+		cur := stack[sp]
+		var childDict *columnRetainedSemanticStreamClusterDictTrie
+		if cur.dictNode != nil {
+			childDict = cur.dictNode.lookupBytes(keyBytes)
+		}
+
+		valByte := doc[pos]
+		var pathHash uint64
+		if computeShape && cur.depth <= columnRetainedSemanticStreamClusterMaxShapeDepth {
+			pathHash = columnRetainedSemanticStreamV1HashPathBytes(cur.pathHash, keyBytes)
+			kindByte := byte('0')
+			switch valByte {
+			case '{', '[', '"', 't', 'f', 'n':
+				kindByte = valByte
+			}
+			entryHash := columnRetainedSemanticStreamV1Mix64(pathHash ^ (uint64(kindByte) * 0x9e3779b97f4a7c15))
+			shapeXor ^= entryHash
+			shapeSum += entryHash
+		}
+
+		switch valByte {
+		case '{':
+			descendShape := computeShape && cur.depth < columnRetainedSemanticStreamClusterMaxShapeDepth
+			descendDict := childDict != nil && childDict.hasChildren()
+			if (descendShape || descendDict) && sp+1 < len(stack) {
+				if pathHash == 0 {
+					pathHash = columnRetainedSemanticStreamV1HashPathBytes(cur.pathHash, keyBytes)
+				}
+				sp++
+				stack[sp] = frame{
+					pathHash: pathHash*1099511628211 ^ '.',
+					dictNode: childDict,
+					depth:    cur.depth + 1,
+				}
+				pos++
+				continue
+			}
+			pos = columnRetainedSemanticStreamV1SkipJSONValue(doc, pos)
+		case '"':
+			vStart, vEnd, vNext, vOK := columnRetainedSemanticStreamV1ScanJSONString(doc, pos)
+			if !vOK {
+				return 0
+			}
+			if childDict != nil && childDict.colOrdinal >= 0 {
+				valBytes := doc[vStart:vEnd]
+				if onDictSample != nil {
+					onDictSample(childDict.colOrdinal, valBytes)
+				} else if len(valBytes) <= columnRetainedSemanticStreamClusterMaxDictValueBytes {
+					dh := columnRetainedSemanticStreamV1Mix64(
+						columnRetainedSemanticStreamV1HashPathBytes(
+							uint64(childDict.colOrdinal+1)*0x9e3779b97f4a7c15,
+							valBytes,
+						),
+					)
+					dictXor ^= dh
+					dictSum += dh
+					hasDict = true
+				}
+			}
+			pos = vNext
+		default:
+			pos = columnRetainedSemanticStreamV1SkipJSONValue(doc, pos)
+		}
+
+		pos = columnRetainedSemanticStreamV1SkipWS(doc, pos)
+		if pos < len(doc) && doc[pos] == ',' {
+			pos++
+		}
+	}
+
+	if !computeShape {
+		return 0
+	}
+	shapeHash32 := uint32(columnRetainedSemanticStreamV1Mix64(shapeXor ^ shapeSum))
+	var dictHash32 uint32
+	if hasDict {
+		dictHash32 = uint32(columnRetainedSemanticStreamV1Mix64(dictXor ^ dictSum))
+	}
+	return (uint64(dictHash32) << 32) | uint64(shapeHash32)
 }

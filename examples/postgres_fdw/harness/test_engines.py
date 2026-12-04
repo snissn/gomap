@@ -966,7 +966,74 @@ def run_suite(args):
                 c.query("UPDATE f8_ovf SET f = 10.5 WHERE id = 1")
                 c.query("UPDATE f8_ovf SET f = 20.5 WHERE id = 2")
                 assert c.query("SELECT SUM(f), AVG(f) FROM f8_ovf")[2] == [(b'31', b'15.5')]
-                print("  PASS: all review-fix regressions (B1-B10 + Codex P1/P2 + PR #6204 follow-ups + hardening)")
+
+                # 19. Issue #6176: EngineVector > OnlineDeltaMaxVectors (4096) with physical typed-column assets
+                #     for BOTH indexes 'category' AND columns 'category', unfiltered + filtered ANN recall@10.
+                import math as _math
+                import random as _random
+                _rng = _random.Random(6176)
+                _vec_n = 6000
+                _vec_dim = 16
+                _vec_rows = []
+                _vec_data = []
+                for _i in range(_vec_n):
+                    _raw = [_rng.gauss(0.0, 1.0) for _ in range(_vec_dim)]
+                    _norm = _math.sqrt(sum(x * x for x in _raw)) or 1.0
+                    _v = [x / _norm for x in _raw]
+                    _cat = _i % 10
+                    _vec_data.append((_i + 1, _cat, _v))
+                    _arr = "{" + ",".join(f"{x:.6f}" for x in _v) + "}"
+                    _vec_rows.append(f"{_i + 1}\t{_cat}\t{_arr}\n")
+                _vec_copy_bytes = "".join(_vec_rows).encode()
+                _qraw = [_rng.gauss(0.0, 1.0) for _ in range(_vec_dim)]
+                _qnorm = _math.sqrt(sum(x * x for x in _qraw)) or 1.0
+                _qvec = [x / _qnorm for x in _qraw]
+                _qarr = "ARRAY[" + ",".join(f"{x:.6f}" for x in _qvec) + "]::float4[]"
+
+                def _exact_topk(_filter_cat):
+                    scored = []
+                    for _id, _cat, _v in _vec_data:
+                        if _filter_cat is not None and _cat != _filter_cat:
+                            continue
+                        dot = sum(a * b for a, b in zip(_v, _qvec))
+                        scored.append((1.0 - dot, _id))
+                    scored.sort()
+                    return {str(_id).encode() for _, _id in scored[:10]}
+
+                _exact_unf = _exact_topk(None)
+                _exact_flt = _exact_topk(0)
+
+                c.query(
+                    "CREATE FOREIGN TABLE vec_big_idx ("
+                    "id bigint NOT NULL, category bigint NOT NULL, emb float4[] NOT NULL"
+                    ") SERVER tdb OPTIONS (store 'e4_vec_big_idx', engine 'vector', indexes 'category', vector_col 'emb', vector_dim '16', metric 'cosine')"
+                )
+                c.query(
+                    "CREATE FOREIGN TABLE vec_big_col ("
+                    "id bigint NOT NULL, category bigint NOT NULL, emb float4[] NOT NULL"
+                    ") SERVER tdb OPTIONS (store 'e4_vec_big_col', engine 'vector', columns 'category', vector_col 'emb', vector_dim '16', metric 'cosine')"
+                )
+                copy_text(c, "COPY vec_big_idx FROM STDIN", _vec_copy_bytes)
+                copy_text(c, "COPY vec_big_col FROM STDIN", _vec_copy_bytes)
+
+                for _tbl in ("vec_big_idx", "vec_big_col"):
+                    _t0 = time.perf_counter()
+                    _urows = c.query(f"SELECT id, treedb_vector_distance(emb, {_qarr}, 'cosine') AS d FROM {_tbl} ORDER BY d LIMIT 10")[2]
+                    _tu = (time.perf_counter() - _t0) * 1000.0
+                    assert len(_urows) == 10, (_tbl, len(_urows))
+                    _urec = sum(1 for r in _urows if r[0] in _exact_unf) / 10.0
+                    assert _urec >= 0.95, f"{_tbl} unfiltered recall@10={_urec:.2f} < 0.95"
+
+                    _t0 = time.perf_counter()
+                    _frows = c.query(f"SELECT id, category, treedb_vector_distance(emb, {_qarr}, 'cosine') AS d FROM {_tbl} WHERE category = 0 ORDER BY d LIMIT 10")[2]
+                    _tf = (time.perf_counter() - _t0) * 1000.0
+                    assert len(_frows) == 10, (_tbl, len(_frows))
+                    assert all(r[1] == b"0" for r in _frows), (_tbl, _frows)
+                    _frec = sum(1 for r in _frows if r[0] in _exact_flt) / 10.0
+                    assert _frec >= 0.95, f"{_tbl} filtered recall@10={_frec:.2f} < 0.95"
+                    print(f"  PASS: {_tbl} ({_vec_n} rows > 4096) unfiltered recall={_urec:.2f} ({_tu:.1f}ms), filtered recall={_frec:.2f} ({_tf:.1f}ms)")
+
+                print("  PASS: all review-fix regressions (B1-B10 + Codex P1/P2 + PR #6204 follow-ups + #6176 scale vector + hardening)")
 
                 # --- 8. Owner restart durability + schema drift + sanity timing ---
                 print("[8/8] Checking restart durability, schema drift fail-closed, and EngineRow vs KV timing...")
@@ -991,6 +1058,11 @@ def run_suite(args):
                 assert c.scalar("SELECT count(*) FROM col_t") == b"5"
                 assert c.scalar("SELECT count(*) FROM hyb_t") == b"3"
                 assert c.scalar("SELECT count(*) FROM vec_cos") == b"5"
+                for _tbl in ("vec_big_idx", "vec_big_col"):
+                    _urows2 = c.query(f"SELECT id, treedb_vector_distance(emb, {_qarr}, 'cosine') AS d FROM {_tbl} ORDER BY d LIMIT 10")[2]
+                    assert len(_urows2) == 10 and sum(1 for r in _urows2 if r[0] in _exact_unf) / 10.0 >= 0.95
+                    _frows2 = c.query(f"SELECT id, category, treedb_vector_distance(emb, {_qarr}, 'cosine') AS d FROM {_tbl} WHERE category = 0 ORDER BY d LIMIT 10")[2]
+                    assert len(_frows2) == 10 and all(r[1] == b"0" for r in _frows2) and sum(1 for r in _frows2 if r[0] in _exact_flt) / 10.0 >= 0.95
 
                 c.query("""
                     CREATE FOREIGN TABLE drift_eng (
@@ -1043,9 +1115,119 @@ def run_suite(args):
 
                 print("  PASS: restart durability + schema drift fail-closed")
                 print(f"  TIMING (4000 x 4 KiB): KV COPY={t_kv_copy:.3f}s ({4000/t_kv_copy:.0f} rows/s), Row COPY={t_row_copy:.3f}s ({4000/t_row_copy:.0f} rows/s)")
-                print(f"  TIMING (200 point reads): KV={t_kv_pt:.3f} ms/op, Row={t_row_pt:.3f} ms/op")
+                t0 = time.perf_counter()
+                c.query("UPDATE bench_row SET bucket = bucket + 100 WHERE id < 500")
+                t_row_upd500 = (time.perf_counter() - t0) * 1000.0
+                assert c.scalar("SELECT count(*) FROM bench_row WHERE id < 500 AND bucket >= 100") == b"500"
 
-        print("ALL 8 E4 POSTGRES 17 MULTI-ENGINE E2E SUITES PASSED!")
+                print(f"  TIMING (200 point reads): KV={t_kv_pt:.3f} ms/op, Row={t_row_pt:.3f} ms/op")
+                print(f"  TIMING (500-row 4 KiB Row UPDATE): {t_row_upd500:.1f} ms")
+
+
+                # --- 9. F4: PK range (collection_pk_range), GUC timeout, explicit vector rebuild, EngineVector lifecycle & 6k recall ---
+                print("[9/9] Checking F4 (PK range EXPLAIN + ranged UPDATE, rpc_timeout_ms GUC, treedb_rebuild_vector_index, EngineVector emb lifecycle, 6k recall@10)...")
+
+                # 9a. treedb_ipc.rpc_timeout_ms GUC
+                default_to = c.scalar("SELECT setting FROM pg_settings WHERE name = 'treedb_ipc.rpc_timeout_ms'")
+                assert default_to == b"60000", default_to
+                c.query("SET treedb_ipc.rpc_timeout_ms = 5000")
+                assert c.scalar("SELECT current_setting('treedb_ipc.rpc_timeout_ms')") in (b"5s", b"5000ms", b"5000")
+                err_low = expecterr(lambda: c.query("SET treedb_ipc.rpc_timeout_ms = 500"))
+                assert "outside the valid range" in err_low or "invalid value" in err_low, err_low
+                err_hi = expecterr(lambda: c.query("SET treedb_ipc.rpc_timeout_ms = 700000"))
+                assert "outside the valid range" in err_hi or "invalid value" in err_hi, err_hi
+                c.query("RESET treedb_ipc.rpc_timeout_ms")
+
+                # 9b. EngineRow PK range EXPLAIN (collection_pk_range) for SELECT & UPDATE + exactness
+                exp_pk_sel = explain_text(c, "SELECT id, bucket FROM bench_row WHERE id >= 100 AND id < 600")
+                assert "TreeDB route: collection_pk_range" in exp_pk_sel, exp_pk_sel
+                exp_pk_upd = explain_text(c, "UPDATE bench_row SET bucket = bucket + 7 WHERE id >= 1000 AND id < 1500")
+                assert "TreeDB route: collection_pk_range" in exp_pk_upd, exp_pk_upd
+                before_sum = int(c.scalar("SELECT sum(bucket) FROM bench_row WHERE id >= 1000 AND id < 1500"))
+                before_out = int(c.scalar("SELECT sum(bucket) FROM bench_row WHERE id < 1000 OR id >= 1500"))
+                c.query("UPDATE bench_row SET bucket = bucket + 7 WHERE id >= 1000 AND id < 1500")
+                after_sum = int(c.scalar("SELECT sum(bucket) FROM bench_row WHERE id >= 1000 AND id < 1500"))
+                after_out = int(c.scalar("SELECT sum(bucket) FROM bench_row WHERE id < 1000 OR id >= 1500"))
+                assert after_sum == before_sum + 500 * 7, (before_sum, after_sum)
+                assert after_out == before_out, (before_out, after_out)
+
+                # 9c. EngineVector SELECT emb lifecycle (before rebuild, after rebuild+GC, after non-vec & vec UPDATE)
+                c.query("""
+                    CREATE FOREIGN TABLE f4_vec_life (
+                        id bigint NOT NULL,
+                        cat text NOT NULL,
+                        emb float4[] NOT NULL
+                    ) SERVER tdb OPTIONS (store 'f4_vec_life', engine 'vector', indexes 'cat', vector_col 'emb', vector_dim '4', metric 'cosine')
+                """)
+                c.query("""
+                    INSERT INTO f4_vec_life VALUES
+                      (1, 'a', ARRAY[1.0, 0.0, 0.0, 0.0]::float4[]),
+                      (2, 'b', ARRAY[0.0, 1.0, 0.0, 0.0]::float4[]),
+                      (3, 'a', ARRAY[0.0, 0.0, 1.0, 0.0]::float4[])
+                """)
+                # Before RebuildVectorIndex
+                assert c.scalar("SELECT emb::text FROM f4_vec_life WHERE id = 1") == b"{1,0,0,0}"
+                # Explicit treedb_rebuild_vector_index(regclass) + ColumnAssetGC
+                c.query("SELECT treedb_rebuild_vector_index('f4_vec_life'::regclass)")
+                err_nonvec = expecterr(lambda: c.query("SELECT treedb_rebuild_vector_index('bench_row'::regclass)"))
+                assert "no TreeDB vector index" in err_nonvec, err_nonvec
+                # After RebuildVectorIndex + ColumnAssetGC
+                assert c.scalar("SELECT emb::text FROM f4_vec_life WHERE id = 1") == b"{1,0,0,0}"
+                # UPDATE non-vector column -> emb must NOT be lost
+                c.query("UPDATE f4_vec_life SET cat = 'updated' WHERE id = 1")
+                assert c.query("SELECT cat, emb::text FROM f4_vec_life WHERE id = 1")[2] == [(b"updated", b"{1,0,0,0}")]
+                # UPDATE vector column -> new emb read back
+                c.query("UPDATE f4_vec_life SET emb = ARRAY[0.0, 0.0, 0.0, 1.0]::float4[] WHERE id = 2")
+                assert c.scalar("SELECT emb::text FROM f4_vec_life WHERE id = 2") == b"{0,0,0,1}"
+
+                # 9d. 6000-row EngineVector recall@10 >= 0.95 via SQL
+                import math as _math, random as _random
+                c.query("""
+                    CREATE FOREIGN TABLE f4_vec_6k (
+                        id bigint NOT NULL,
+                        cat text NOT NULL,
+                        emb float4[] NOT NULL
+                    ) SERVER tdb OPTIONS (store 'f4_vec_6k', engine 'vector', indexes 'cat', vector_col 'emb', vector_dim '16', metric 'cosine')
+                """)
+                rng6 = _random.Random(2026)
+                lines6 = []
+                vecs6 = []
+                for i in range(6000):
+                    raw = [rng6.gauss(0.0, 1.0) for _ in range(16)]
+                    inv = 1.0 / _math.sqrt(sum(x * x for x in raw))
+                    v = [round(x * inv, 6) for x in raw]
+                    vecs6.append(v)
+                    arr = "{" + ",".join(f"{x:.6f}" for x in v) + "}"
+                    lines6.append(f"{i+1}\tc{i % 10}\t{arr}\n")
+                copy_text(c, "COPY f4_vec_6k FROM STDIN", "".join(lines6).encode())
+                c.query("SELECT treedb_rebuild_vector_index('f4_vec_6k'::regclass)")
+                hits6 = 0
+                num_q6 = 5
+                for _ in range(num_q6):
+                    raw = [rng6.gauss(0.0, 1.0) for _ in range(16)]
+                    inv = 1.0 / _math.sqrt(sum(x * x for x in raw))
+                    qv = [round(x * inv, 6) for x in raw]
+                    # Exact top-10 among cat='c0' (every 10th row)
+                    scored = []
+                    for i in range(0, 6000, 10):
+                        dot = sum(a * b for a, b in zip(vecs6[i], qv))
+                        scored.append((dot, i + 1))
+                    scored.sort(reverse=True)
+                    gt_ids = {rid for _, rid in scored[:10]}
+                    q_lit = "ARRAY[" + ",".join(f"{x:.6f}" for x in qv) + "]::float4[]"
+                    res6 = c.query(
+                        f"SELECT id, treedb_vector_distance(emb, {q_lit}, 'cosine') AS d "
+                        f"FROM f4_vec_6k WHERE cat = 'c0' ORDER BY d LIMIT 10"
+                    )[2]
+                    assert len(res6) == 10, len(res6)
+                    for r in res6:
+                        if int(r[0]) in gt_ids:
+                            hits6 += 1
+                recall6 = hits6 / (num_q6 * 10)
+                assert recall6 >= 0.95, f"6k PG EngineVector filtered recall@10={recall6:.3f} < 0.95"
+                print(f"  PASS: F4 PG suite (collection_pk_range, rpc_timeout_ms GUC, rebuild helper, emb lifecycle, 6k recall@10={recall6:.3f})")
+
+        print("ALL 9 E4+F4 POSTGRES 17 MULTI-ENGINE E2E SUITES PASSED!")
     except BaseException as exc:
         if "private cluster cleanup failed" in str(exc) or (
             exc.__context__ is not None and "private cluster cleanup failed" in str(exc.__context__)

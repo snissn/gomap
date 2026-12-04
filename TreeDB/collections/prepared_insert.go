@@ -485,7 +485,7 @@ func (c *Collection) PrepareInsertBatchOwned(ids, documents [][]byte, maxOwnedBy
 		return res
 	}
 	defer func() { _ = waitWAL() }()
-	retained, err := prepareColumnRetainedSemanticStreamV1StorageDocumentsWithIDsBudget(*cfg, orderedIDs, orderedDocs, semanticMaxOwned)
+	retained, err := prepareColumnRetainedSemanticStreamV1StorageDocumentsWithIDsBudgetAndAllocator(*cfg, orderedIDs, orderedDocs, semanticMaxOwned, c.semanticStreamBlockIDAllocator(nil, nil))
 	if err != nil {
 		waitWAL()
 		return nil, err

@@ -136,6 +136,35 @@ func (c *Client) DropCollectionsByPrefix(ctx context.Context, prefix string) ([]
 	return strings.Split(meta["dropped"], ","), nil
 }
 
+// RenameCollection renames collection from to to on the server, optionally
+// dropping an existing target collection when dropTarget is true.
+func (c *Client) RenameCollection(ctx context.Context, from, to string, dropTarget bool) error {
+	sections := []iwire.Section{
+		{ID: iwire.SectionCollectionRef, Bytes: appendCollectionNameRef(nil, from)},
+		{ID: iwire.SectionTier1Payload, Bytes: appendRenameCollectionReq(nil, to, dropTarget)},
+	}
+	sections = appendOptionalRetrySection(ctx, sections)
+	resp, err := c.commandSections(ctx, iwire.CommandRenameCollection, sections...)
+	if err != nil {
+		return err
+	}
+	raw, ok, err := singletonSection(resp, iwire.SectionResponseMeta)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return nil
+	}
+	meta, err := decodeStringMap(raw)
+	if err != nil {
+		return err
+	}
+	if v, err := strconv.ParseUint(meta["catalog_version"], 10, 64); err == nil {
+		c.catalogVersionPlusOne.Store(v + 1)
+	}
+	return nil
+}
+
 // MutateDocument applies a format-native DocumentMutation to a single document
 // by ID over the native-wire protocol.
 func (c *Client) MutateDocument(ctx context.Context, ref CollectionRef, id []byte, mut collections.DocumentMutation, opts collections.MutateOptions) (collections.MutateResult, error) {

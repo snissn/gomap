@@ -88,6 +88,16 @@ func (d RouteTokenBatchDecisionV1) FanoutRequired() bool {
 }
 
 func (c ResolvedCatalogV1) Route(req RouteRequestV1) (RouteDecisionV1, error) {
+	return c.route(req, true)
+}
+
+// routeReadOnly resolves req without cloning group member slices. Callers MUST
+// treat the returned RouteDecisionV1.Group.Members slice as immutable.
+func (c ResolvedCatalogV1) routeReadOnly(req RouteRequestV1) (RouteDecisionV1, error) {
+	return c.route(req, false)
+}
+
+func (c ResolvedCatalogV1) route(req RouteRequestV1, cloneGroup bool) (RouteDecisionV1, error) {
 	if err := validateCollectionRef(req.Collection); err != nil {
 		return RouteDecisionV1{}, errors.Join(ErrInvalidRouteRequest, err)
 	}
@@ -101,7 +111,7 @@ func (c ResolvedCatalogV1) Route(req RouteRequestV1) (RouteDecisionV1, error) {
 		if placement.Mode != PlacementModeCollectionV1 {
 			return RouteDecisionV1{}, errors.Join(ErrInvalidRouteRequest, ErrUnsupportedPlacementMode, fmt.Errorf("%s/%s/%s mode %q requires explicit token route request", req.Collection.Database, req.Collection.Catalog, req.Collection.Collection, placement.Mode))
 		}
-		group, err := c.routeGroup(placement.GroupID)
+		group, err := c.routeGroupWithClone(placement.GroupID, cloneGroup)
 		if err != nil {
 			return RouteDecisionV1{}, err
 		}
@@ -126,7 +136,7 @@ func (c ResolvedCatalogV1) Route(req RouteRequestV1) (RouteDecisionV1, error) {
 		if err != nil {
 			return RouteDecisionV1{}, errors.Join(ErrInvalidRouteRequest, err)
 		}
-		group, err := c.routeGroup(partition.GroupID)
+		group, err := c.routeGroupWithClone(partition.GroupID, cloneGroup)
 		if err != nil {
 			return RouteDecisionV1{}, err
 		}
@@ -271,6 +281,17 @@ func (c ResolvedCatalogV1) ClassifyDocumentTokenBatch(database, catalog, collect
 		decision.Group = groups[0]
 	}
 	return decision, nil
+}
+
+func (c ResolvedCatalogV1) routeGroupWithClone(id raftcluster.GroupID, clone bool) (ResolvedGroupV1, error) {
+	if !clone {
+		group, ok := c.groups[id]
+		if !ok {
+			return ResolvedGroupV1{}, errors.Join(ErrInvalidRouteRequest, ErrUnknownGroup, fmt.Errorf("group %q", id))
+		}
+		return group, nil
+	}
+	return c.routeGroup(id)
 }
 
 func (c ResolvedCatalogV1) routeGroup(id raftcluster.GroupID) (ResolvedGroupV1, error) {

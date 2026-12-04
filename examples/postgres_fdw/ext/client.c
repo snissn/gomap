@@ -33,6 +33,8 @@ static uint64_t now_ns(void) {
   return (uint64_t)ts.tv_sec * 1000000000ULL + ts.tv_nsec;
 }
 
+int treedb_ipc_rpc_timeout_ms = 60000;
+
 static int fd = -1;
 static WaitEventSet *rd_wes;
 static uint64_t seq;
@@ -241,7 +243,7 @@ static bool ioall(unsigned char *p, size_t n, bool wr) {
           MyLatch,
           WL_LATCH_SET | (wr ? WL_SOCKET_WRITEABLE : WL_SOCKET_READABLE) |
               WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
-          fd, 5000, PG_WAIT_EXTENSION);
+          fd, treedb_ipc_rpc_timeout_ms, PG_WAIT_EXTENSION);
       if (timing) {
         waits++;
         wait_ns += now_ns() - tick2;
@@ -264,13 +266,13 @@ static bool wait_readable(void) {
   int r = 0;
   if (rd_wes) {
     WaitEvent ev;
-    int got = WaitEventSetWait(rd_wes, 5000, &ev, 1, PG_WAIT_EXTENSION);
+    int got = WaitEventSetWait(rd_wes, treedb_ipc_rpc_timeout_ms, &ev, 1, PG_WAIT_EXTENSION);
     r = got == 0 ? WL_TIMEOUT : (int)ev.events;
   } else {
     r = WaitLatchOrSocket(
         MyLatch,
         WL_LATCH_SET | WL_SOCKET_READABLE | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
-        fd, 5000, PG_WAIT_EXTENSION);
+        fd, treedb_ipc_rpc_timeout_ms, PG_WAIT_EXTENSION);
   }
   if (timing) {
     waits++;

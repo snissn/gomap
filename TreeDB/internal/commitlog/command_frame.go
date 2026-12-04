@@ -115,6 +115,7 @@ const (
 	CommandKindCatalogCreateCollection        CommandKind = 200
 	CommandKindCatalogIndexMutation           CommandKind = 201
 	CommandKindCatalogDropCollection          CommandKind = 202
+	CommandKindCatalogRenameCollection        CommandKind = 203
 	CommandKindCatalogMutationPlaceholder     CommandKind = CommandKindCatalogCreateCollection
 	CommandKindDurablePrefixBarrier           CommandKind = 300
 )
@@ -152,6 +153,7 @@ const (
 	PayloadFormatCatalogIndexMutationV1         PayloadFormat = 17
 	PayloadFormatCollectionRewriteTextIndexV1   PayloadFormat = 18
 	PayloadFormatCatalogDropCollectionV1        PayloadFormat = 19
+	PayloadFormatCatalogRenameCollectionV1      PayloadFormat = 20
 )
 
 // RawKVOp is a deterministic raw key/value mutation inside a RawKVBatch
@@ -2274,6 +2276,10 @@ func validateCommandEnvelopeIdentity(env CommandEnvelope) error {
 		if env.Scope != CommandScopeCatalog || env.PayloadFormat != PayloadFormatCatalogDropCollectionV1 {
 			return ErrCorrupt
 		}
+	case CommandKindCatalogRenameCollection:
+		if env.Scope != CommandScopeCatalog || env.PayloadFormat != PayloadFormatCatalogRenameCollectionV1 {
+			return ErrCorrupt
+		}
 	default:
 		return ErrCommandWALUnsupportedKind
 	}
@@ -2339,6 +2345,9 @@ func validateCommandEnvelopePayload(env CommandEnvelope) error {
 			return ErrCorrupt
 		}
 		return nil
+	case CommandKindCatalogRenameCollection:
+		_, err := DecodeCatalogRenameCollectionPayload(env.Payload)
+		return err
 	default:
 		return nil
 	}
@@ -4601,4 +4610,80 @@ func scanCommandSegmentSummary(path string, opts Options, onLSN func(uint64) err
 
 func errorsIsEOFOrTail(err error) bool {
 	return err == io.EOF || errors.Is(err, ErrCommandWALTerminalTail)
+}
+
+const (
+	catalogRenameCollectionPayloadVersion    = uint16(1)
+	catalogRenameCollectionFlagDropTarget    = uint8(1 << 0)
+	catalogRenameCollectionKnownFlagsMask    = catalogRenameCollectionFlagDropTarget
+	catalogRenameCollectionPayloadHeaderSize = 2 + 1 + 4 + 4
+)
+
+// CatalogRenameCollectionPayload is the deterministic payload for
+// CommandKindCatalogRenameCollection (PayloadFormatCatalogRenameCollectionV1).
+type CatalogRenameCollectionPayload struct {
+	From       string
+	To         string
+	DropTarget bool
+}
+
+// EncodeCatalogRenameCollectionPayload encodes a deterministic catalog rename
+// collection command-WAL payload.
+func EncodeCatalogRenameCollectionPayload(from, to string, dropTarget bool) ([]byte, error) {
+	if len(bytes.TrimSpace([]byte(from))) == 0 || len(bytes.TrimSpace([]byte(to))) == 0 || from == to {
+		return nil, ErrCorrupt
+	}
+	if commandFrameIntExceedsUint32(len(from)) || commandFrameIntExceedsUint32(len(to)) {
+		return nil, ErrRecordTooLarge
+	}
+	total := uint64(catalogRenameCollectionPayloadHeaderSize) + uint64(len(from)) + uint64(len(to))
+	if total > maxCommandFrameUint32 || total > uint64(int(^uint(0)>>1)) {
+		return nil, ErrRecordTooLarge
+	}
+	out := make([]byte, int(total))
+	binary.LittleEndian.PutUint16(out[0:2], catalogRenameCollectionPayloadVersion)
+	if dropTarget {
+		out[2] = catalogRenameCollectionFlagDropTarget
+	}
+	binary.LittleEndian.PutUint32(out[3:7], uint32(len(from)))
+	binary.LittleEndian.PutUint32(out[7:11], uint32(len(to)))
+	off := catalogRenameCollectionPayloadHeaderSize
+	copy(out[off:off+len(from)], from)
+	off += len(from)
+	copy(out[off:off+len(to)], to)
+	return out, nil
+}
+
+// DecodeCatalogRenameCollectionPayload decodes and validates a
+// PayloadFormatCatalogRenameCollectionV1 command-WAL payload.
+func DecodeCatalogRenameCollectionPayload(payload []byte) (CatalogRenameCollectionPayload, error) {
+	if len(payload) < catalogRenameCollectionPayloadHeaderSize {
+		return CatalogRenameCollectionPayload{}, ErrCorrupt
+	}
+	version := binary.LittleEndian.Uint16(payload[0:2])
+	if version != catalogRenameCollectionPayloadVersion {
+		return CatalogRenameCollectionPayload{}, ErrCommandWALUnsupportedVersion
+	}
+	flags := payload[2]
+	if flags&^catalogRenameCollectionKnownFlagsMask != 0 {
+		return CatalogRenameCollectionPayload{}, ErrCorrupt
+	}
+	fromLen := binary.LittleEndian.Uint32(payload[3:7])
+	toLen := binary.LittleEndian.Uint32(payload[7:11])
+	want := uint64(catalogRenameCollectionPayloadHeaderSize) + uint64(fromLen) + uint64(toLen)
+	if want != uint64(len(payload)) {
+		return CatalogRenameCollectionPayload{}, ErrCorrupt
+	}
+	off := catalogRenameCollectionPayloadHeaderSize
+	from := string(payload[off : off+int(fromLen)])
+	off += int(fromLen)
+	to := string(payload[off : off+int(toLen)])
+	if len(bytes.TrimSpace([]byte(from))) == 0 || len(bytes.TrimSpace([]byte(to))) == 0 || from == to {
+		return CatalogRenameCollectionPayload{}, ErrCorrupt
+	}
+	return CatalogRenameCollectionPayload{
+		From:       from,
+		To:         to,
+		DropTarget: flags&catalogRenameCollectionFlagDropTarget != 0,
+	}, nil
 }

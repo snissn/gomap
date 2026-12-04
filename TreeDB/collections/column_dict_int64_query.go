@@ -17,6 +17,7 @@ type columnDictionaryInt64GroupRunner struct {
 	seen                 []uint64
 	minValues            []int64
 	maxValues            []int64
+	overflowed           bool
 	result               []ColumnPhysicalQueryGroup
 	assetBytes           int64
 	predicateBytes       int64
@@ -237,6 +238,9 @@ func runColumnDictionaryInt64GroupOneShot(view columnPhysicalScanSnapshotView, r
 	if blocks == 0 {
 		return ColumnPhysicalQueryResult{}, false, nil
 	}
+	if reducer.overflowed {
+		return ColumnPhysicalQueryResult{}, true, ErrColumnInt64SumOverflow
+	}
 	groups := reducer.groups(req)
 	diag := columnPhysicalQueryDiagnosticsFromScan(view.Diagnostics)
 	diag.WorkerCount = 1
@@ -258,6 +262,7 @@ func runColumnDictionaryInt64GroupOneShot(view columnPhysicalScanSnapshotView, r
 func columnDictionaryInt64GroupQueryKind(kind ColumnPhysicalQueryKind) bool {
 	return kind == ColumnPhysicalQueryGroupMinInt64 ||
 		kind == ColumnPhysicalQueryGroupMaxInt64 ||
+		kind == ColumnPhysicalQueryGroupSumInt64 ||
 		kind == ColumnPhysicalQueryGroupInt64Span
 }
 
@@ -300,9 +305,10 @@ func (r *columnDictionaryInt64GroupRunner) initScratch() {
 	r.result = make([]ColumnPhysicalQueryGroup, 0, groups)
 }
 
-func (r *columnDictionaryInt64GroupRunner) run(view columnPhysicalScanSnapshotView, req ColumnPhysicalQueryRequest) ColumnPhysicalQueryResult {
+func (r *columnDictionaryInt64GroupRunner) run(view columnPhysicalScanSnapshotView, req ColumnPhysicalQueryRequest) (ColumnPhysicalQueryResult, error) {
 	start := time.Now()
 	clear(r.seen)
+	r.overflowed = false
 	rows := 0
 	matched := 0
 	if len(r.predicateAssets) == 0 {
@@ -364,6 +370,9 @@ func (r *columnDictionaryInt64GroupRunner) run(view columnPhysicalScanSnapshotVi
 			}
 		}
 	}
+	if r.overflowed {
+		return ColumnPhysicalQueryResult{}, ErrColumnInt64SumOverflow
+	}
 	r.result = r.result[:0]
 	for code, key := range r.groupDict {
 		if !r.seenCode(uint32(code)) {
@@ -394,7 +403,7 @@ func (r *columnDictionaryInt64GroupRunner) run(view columnPhysicalScanSnapshotVi
 	diag.ColumnAssetReadIntegrity = columnAssetReadIntegrityLabel(req.ColumnAssetReadIntegrity)
 	applyColumnPhysicalQueryPredicateDiagnostics(&diag, r.predicateDiagnostics, matched, r.predicateCodeHit)
 	diag.ScanNanos = time.Since(start).Nanoseconds()
-	return ColumnPhysicalQueryResult{Groups: r.result, Diagnostics: diag}
+	return ColumnPhysicalQueryResult{Groups: r.result, Diagnostics: diag}, nil
 }
 
 func (r *columnDictionaryInt64GroupRunner) reduceValue(code uint32, value int64) {
@@ -418,6 +427,13 @@ func (r *columnDictionaryInt64GroupRunner) reduceValue(code uint32, value int64)
 		if value > r.minValues[idx] {
 			r.minValues[idx] = value
 		}
+	case ColumnPhysicalQueryGroupSumInt64:
+		next, ok := addCheckedInt64(r.minValues[idx], value)
+		if !ok {
+			r.overflowed = true
+			return
+		}
+		r.minValues[idx] = next
 	case ColumnPhysicalQueryGroupInt64Span:
 		if value < r.minValues[idx] {
 			r.minValues[idx] = value
@@ -441,6 +457,7 @@ type columnDictionaryInt64GroupOneShotReducer struct {
 	seen          []uint64
 	minValues     []int64
 	maxValues     []int64
+	overflowed    bool
 	result        []ColumnPhysicalQueryGroup
 }
 
@@ -567,6 +584,13 @@ func (r *columnDictionaryInt64GroupOneShotReducer) reduceValue(code uint32, valu
 		if value > r.minValues[idx] {
 			r.minValues[idx] = value
 		}
+	case ColumnPhysicalQueryGroupSumInt64:
+		next, ok := addCheckedInt64(r.minValues[idx], value)
+		if !ok {
+			r.overflowed = true
+			return
+		}
+		r.minValues[idx] = next
 	case ColumnPhysicalQueryGroupInt64Span:
 		if value < r.minValues[idx] {
 			r.minValues[idx] = value

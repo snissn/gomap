@@ -14,6 +14,7 @@ import (
 	"github.com/snissn/gomap/TreeDB/internal/commitlog"
 	"github.com/snissn/gomap/TreeDB/internal/iterator"
 	"github.com/snissn/gomap/TreeDB/internal/memtable"
+	"github.com/snissn/gomap/TreeDB/internal/rootpublication"
 	"github.com/snissn/gomap/TreeDB/internal/storagemaintenance"
 	"github.com/snissn/gomap/TreeDB/internal/typedcolumn"
 )
@@ -21,6 +22,14 @@ import (
 // DefaultTargetMergedPartRows is the default row budget per merged generation
 // when ColumnStoreCompact runs with MergeInsertOnlyParts enabled.
 const DefaultTargetMergedPartRows = 128000
+
+// DefaultMaxInsertOnlyMergeWindowsPerCommit is the default maximum number of
+// insert-only merge windows committed in a single root-publication wave.
+const DefaultMaxInsertOnlyMergeWindowsPerCommit = 32
+
+// maxInsertOnlyMergeWavePreparedBytes bounds the total prepared asset bytes
+// accumulated in a single commit wave before publishing atomically.
+const maxInsertOnlyMergeWavePreparedBytes = 512 << 20
 
 const maxInsertOnlyMergePublishRetries = 4
 
@@ -640,16 +649,34 @@ func (c *Collection) prepareColumnStoreCompactionAssetsWithConfig(state columnSt
 	}, rows)
 }
 
+func columnPrimaryRowLocatorRangeOverlapsAny(firstKey, lastKey []byte, prior []columnPrimaryRowLocatorWaveWindow) bool {
+	for i := range prior {
+		if !prior[i].hasRange {
+			continue
+		}
+		if bytes.Compare(firstKey, prior[i].lastKey) <= 0 && bytes.Compare(lastKey, prior[i].firstKey) >= 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *Collection) columnStoreCompactInsertOnlyMerge(ctx context.Context, windows [][]uint64, opts ColumnStoreCompactOptions, initialStats ColumnStoreCompactStats) (ColumnStoreCompactStats, error) {
 	stats := initialStats
 	if len(windows) == 0 {
 		return stats, nil
 	}
-	for _, winGens := range windows {
-		genSet := make(map[uint64]struct{}, len(winGens))
-		for _, g := range winGens {
-			genSet[g] = struct{}{}
-		}
+	maxWindowsPerCommit := opts.MaxWindowsPerCommit
+	if maxWindowsPerCommit <= 0 {
+		maxWindowsPerCommit = DefaultMaxInsertOnlyMergeWindowsPerCommit
+	}
+	type wavePreparedItem struct {
+		prepared  ColumnPublishPreparedAssets
+		physBytes int64
+		rows      int
+		locator   columnPrimaryRowLocatorWaveWindow
+	}
+	for startIdx := 0; startIdx < len(windows); {
 		for attempt := 0; ; attempt++ {
 			if err := ctx.Err(); err != nil {
 				return stats, err
@@ -658,91 +685,258 @@ func (c *Collection) columnStoreCompactInsertOnlyMerge(ctx context.Context, wind
 			if err != nil {
 				return stats, err
 			}
-			allPresent, err := manifestRecordsContainAllGenerations(state.records, genSet)
-			if err != nil {
-				closeState()
-				return stats, err
-			}
-			if !allPresent {
-				closeState()
-				break
-			}
-			windowRows, physBytes, err := c.materializeInsertOnlyWindowRows(ctx, state, genSet, opts.ReadIntegrity)
-			if err != nil {
-				closeState()
-				return stats, err
-			}
-			if len(windowRows) == 0 {
-				stats.PhysicalBytesRead += physBytes
-				closeState()
-				break
-			}
-			retainedRecords, supersededRefs, err := filterManifestRecordsExcludingGenerations(state.records, genSet, state.manifest.Generation, state.cfg.AssetManager.Namespace)
-			if err != nil {
-				closeState()
-				return stats, err
-			}
-			prepCfg := state.cfg.copy()
-			allowCompactionZSTD := false
-			if opts.TypedColumnCompression != "" {
-				if opts.TypedColumnCompression == ColumnStoreTypedColumnCompressionZSTD {
-					allowCompactionZSTD = true
-				} else {
-					prepCfg.TypedColumnCompression = opts.TypedColumnCompression
+			allowRange := columnMetaAllowsRangeLocators(state.meta)
+			locatorRootName := collectionColumnRowLocatorRootName(state.meta.Name)
+			locatorRoots := state.catalog.rootStack(locatorRootName)
+
+			var waveItems []wavePreparedItem
+			var waveLocators []columnPrimaryRowLocatorWaveWindow
+			var mergedStableResources *rootpublication.StableResourceSet
+			waveGenSet := make(map[uint64]struct{})
+			var wavePreparedBytes int64
+			var waveSkippedPhysBytes int64
+			waveEndIdx := startIdx
+
+			releaseWaveStable := func() {
+				if mergedStableResources != nil {
+					mergedStableResources.Release()
+					mergedStableResources = nil
 				}
-			}
-			prepared, err := c.prepareColumnStoreCompactionAssetsWithConfig(state, prepCfg, allowCompactionZSTD, windowRows)
-			if err != nil {
-				closeState()
-				return stats, err
-			}
-			releasePrepared := func() {
-				if prepared.stableResources != nil {
-					prepared.stableResources.Release()
-					prepared.stableResources = nil
-				}
-			}
-			cleanupPrepared := func(baseErr error) error {
-				releasePrepared()
-				if !prepared.stableResourcesRequired {
-					if cleanupErr := cleanupColumnPreparedAssets(c.db.ColumnAssetRootDir(), prepared.Assets); cleanupErr != nil {
-						return errors.Join(baseErr, cleanupErr)
+				for i := range waveItems {
+					if waveItems[i].prepared.stableResources != nil {
+						waveItems[i].prepared.stableResources.Release()
+						waveItems[i].prepared.stableResources = nil
 					}
 				}
-				return baseErr
 			}
-			if prepared.stableResourcesRequired || prepared.stableResources != nil {
-				if err := validateStableColumnResourcesMatchPrepared(prepared.Assets, prepared.stableResources); err != nil {
+			cleanupWave := func(baseErr error) error {
+				releaseWaveStable()
+				var cleanupErrs []error
+				if baseErr != nil {
+					cleanupErrs = append(cleanupErrs, baseErr)
+				}
+				for i := range waveItems {
+					if !waveItems[i].prepared.stableResourcesRequired {
+						if cleanupErr := cleanupColumnPreparedAssets(c.db.ColumnAssetRootDir(), waveItems[i].prepared.Assets); cleanupErr != nil {
+							cleanupErrs = append(cleanupErrs, cleanupErr)
+						}
+					}
+				}
+				return errors.Join(cleanupErrs...)
+			}
+
+			for idx := startIdx; idx < len(windows) && len(waveItems) < maxWindowsPerCommit; idx++ {
+				if len(waveItems) > 0 && wavePreparedBytes >= maxInsertOnlyMergeWavePreparedBytes {
+					break
+				}
+				if err := ctx.Err(); err != nil {
 					closeState()
-					return stats, cleanupPrepared(err)
+					return stats, cleanupWave(err)
+				}
+				winGens := windows[idx]
+				winGenSet := make(map[uint64]struct{}, len(winGens))
+				for _, g := range winGens {
+					winGenSet[g] = struct{}{}
+				}
+				allPresent, err := manifestRecordsContainAllGenerations(state.records, winGenSet)
+				if err != nil {
+					closeState()
+					return stats, cleanupWave(err)
+				}
+				if !allPresent {
+					waveEndIdx = idx + 1
+					continue
+				}
+				windowRows, physBytes, err := c.materializeInsertOnlyWindowRows(ctx, state, winGenSet, opts.ReadIntegrity)
+				if err != nil {
+					closeState()
+					return stats, cleanupWave(err)
+				}
+				if len(windowRows) == 0 {
+					waveSkippedPhysBytes += physBytes
+					waveEndIdx = idx + 1
+					continue
+				}
+				targetGen := state.manifest.Generation + 1 + uint64(len(waveItems))
+				prepCfg := state.cfg.copy()
+				prevIdentity := ColumnManifestIdentity{Generation: targetGen - 1}
+				prepCfg.ActiveManifest = &prevIdentity
+				allowCompactionZSTD := false
+				if opts.TypedColumnCompression != "" {
+					if opts.TypedColumnCompression == ColumnStoreTypedColumnCompressionZSTD {
+						allowCompactionZSTD = true
+					} else {
+						prepCfg.TypedColumnCompression = opts.TypedColumnCompression
+					}
+				}
+				prepared, err := c.prepareColumnStoreCompactionAssetsWithConfig(state, prepCfg, allowCompactionZSTD, windowRows)
+				if err != nil {
+					closeState()
+					return stats, cleanupWave(err)
+				}
+				if prepared.stableResourcesRequired || prepared.stableResources != nil {
+					if err := validateStableColumnResourcesMatchPrepared(prepared.Assets, prepared.stableResources); err != nil {
+						if prepared.stableResources != nil {
+							prepared.stableResources.Release()
+							prepared.stableResources = nil
+						}
+						if !prepared.stableResourcesRequired {
+							err = errors.Join(err, cleanupColumnPreparedAssets(c.db.ColumnAssetRootDir(), prepared.Assets))
+						}
+						closeState()
+						return stats, cleanupWave(err)
+					}
+				}
+				locatorDocs := make([]columnWriteDocument, len(windowRows))
+				for i := range windowRows {
+					locatorDocs[i].ID = windowRows[i].ID
+				}
+				locWin := columnPrimaryRowLocatorWaveWindow{
+					generation:        targetGen,
+					appliedCommandLSN: state.cfg.RecoveryAuthoritativeAppliedCommandLSN,
+				}
+				if allowRange {
+					winPlan := ColumnPublishPlan{
+						Operation:             ColumnPublishOperationInsert,
+						AppliedCommandLSN:     state.cfg.RecoveryAuthoritativeAppliedCommandLSN,
+						UpdatedActiveManifest: ColumnManifestIdentity{Generation: targetGen},
+						Rows:                  len(windowRows),
+					}
+					if r, firstKey, lastKey, ok := detectColumnPrimaryRowLocatorRange(winPlan, locatorDocs); ok &&
+						!columnPrimaryRowLocatorRangeOverlapsAny(firstKey, lastKey, waveLocators) {
+						supersededCheck := make(map[uint64]struct{}, len(waveGenSet)+len(winGenSet))
+						for g := range waveGenSet {
+							supersededCheck[g] = struct{}{}
+						}
+						for g := range winGenSet {
+							supersededCheck[g] = struct{}{}
+						}
+						canEmit, err := columnPrimaryRowLocatorRangeCanEmit(state.snap, locatorRoots, firstKey, lastKey, supersededCheck)
+						if err != nil {
+							if prepared.stableResources != nil {
+								prepared.stableResources.Release()
+								prepared.stableResources = nil
+							}
+							if !prepared.stableResourcesRequired {
+								err = errors.Join(err, cleanupColumnPreparedAssets(c.db.ColumnAssetRootDir(), prepared.Assets))
+							}
+							closeState()
+							return stats, cleanupWave(err)
+						}
+						if canEmit {
+							locWin.hasRange = true
+							locWin.rangeValue = r
+							locWin.firstKey = bytes.Clone(firstKey)
+							locWin.lastKey = bytes.Clone(lastKey)
+							locatorDocs = nil
+						}
+					}
+				}
+				if !locWin.hasRange {
+					locWin.documents = locatorDocs
+					wavePreparedBytes += int64(len(locatorDocs)) * 64
+				}
+				for _, asset := range prepared.Assets {
+					wavePreparedBytes += asset.Bytes
+				}
+				waveItems = append(waveItems, wavePreparedItem{
+					prepared:  prepared,
+					physBytes: physBytes,
+					rows:      len(windowRows),
+					locator:   locWin,
+				})
+				waveLocators = append(waveLocators, locWin)
+				for g := range winGenSet {
+					waveGenSet[g] = struct{}{}
+				}
+				waveEndIdx = idx + 1
+				windowRows = nil
+			}
+
+			if len(waveItems) == 0 {
+				stats.PhysicalBytesRead += waveSkippedPhysBytes
+				closeState()
+				startIdx = waveEndIdx
+				break
+			}
+
+			combinedPrepared := ColumnPublishPreparedAssets{}
+			for i := range waveItems {
+				combinedPrepared.RowCount += waveItems[i].prepared.RowCount
+				combinedPrepared.Assets = append(combinedPrepared.Assets, waveItems[i].prepared.Assets...)
+				if waveItems[i].prepared.stableResourcesRequired {
+					combinedPrepared.stableResourcesRequired = true
+				}
+				if len(waveItems[i].prepared.ownedSegmentFileIDs) > 0 {
+					if combinedPrepared.ownedSegmentFileIDs == nil {
+						combinedPrepared.ownedSegmentFileIDs = make(map[uint32]struct{}, len(waveItems[i].prepared.ownedSegmentFileIDs))
+					}
+					for fid := range waveItems[i].prepared.ownedSegmentFileIDs {
+						combinedPrepared.ownedSegmentFileIDs[fid] = struct{}{}
+					}
 				}
 			}
-			if err := runColumnStoreCompactionAfterPrepareHook(prepared); err != nil {
+
+			if err := runColumnStoreCompactionAfterPrepareHook(combinedPrepared); err != nil {
 				closeState()
-				return stats, cleanupPrepared(err)
+				return stats, cleanupWave(err)
 			}
-			manifest, err := encodeColumnManifestForWrite(ColumnPublishManifestEncodeInput{
+
+			var stableBuilder *rootpublication.StableResourceSetBuilder
+			for i := range waveItems {
+				res := waveItems[i].prepared.stableResources
+				if res == nil {
+					continue
+				}
+				if stableBuilder == nil {
+					stableBuilder = rootpublication.NewStableResourceSetBuilder()
+				}
+				waveItems[i].prepared.stableResources = nil
+				if err := stableBuilder.Merge(res); err != nil {
+					res.Release()
+					stableBuilder.Abandon()
+					closeState()
+					return stats, cleanupWave(err)
+				}
+			}
+			if stableBuilder != nil {
+				frozen, err := stableBuilder.Freeze()
+				if err != nil {
+					stableBuilder.Abandon()
+					closeState()
+					return stats, cleanupWave(err)
+				}
+				mergedStableResources = frozen
+			}
+
+			retainedRecords, supersededRefs, err := filterManifestRecordsExcludingGenerations(state.records, waveGenSet, state.manifest.Generation, state.cfg.AssetManager.Namespace)
+			if err != nil {
+				closeState()
+				return stats, cleanupWave(err)
+			}
+			finalGen := state.manifest.Generation + uint64(len(waveItems))
+			manifest, err := encodeColumnManifestAtGeneration(ColumnPublishManifestEncodeInput{
 				Collection:             state.meta.Name,
 				ColumnStore:            state.cfg,
 				Operation:              ColumnPublishOperationInsert,
 				AppliedCommandLSN:      state.cfg.RecoveryAuthoritativeAppliedCommandLSN,
 				CurrentManifest:        state.cfg.ActiveManifest,
 				CurrentManifestRecords: retainedRecords,
-				Prepared:               prepared,
-			})
+				Prepared:               combinedPrepared,
+			}, finalGen)
 			if err != nil {
 				closeState()
-				return stats, cleanupPrepared(fmt.Errorf("collections: insert-only merge manifest encode failed: %w", err))
+				return stats, cleanupWave(fmt.Errorf("collections: insert-only merge manifest encode failed: %w", err))
 			}
 			updatedMeta, err := columnStoreCompactionUpdatedMeta(state.meta, manifest.Identity)
 			if err != nil {
 				closeState()
-				return stats, cleanupPrepared(err)
+				return stats, cleanupWave(err)
 			}
 			policy, err := columnStoreCompactionManifestRootStoragePolicy(state)
 			if err != nil {
 				closeState()
-				return stats, cleanupPrepared(err)
+				return stats, cleanupWave(err)
 			}
 			identityRecord := encodeColumnManifestIdentityRecordArray(manifest.Identity)
 			deltaIter := columnStoreCompactionManifestDeltaIterator(identityRecord, state.records, manifest.Records)
@@ -750,56 +944,46 @@ func (c *Collection) columnStoreCompactInsertOnlyMerge(ctx context.Context, wind
 			if err != nil {
 				_ = deltaIter.Close()
 				closeState()
-				return stats, cleanupPrepared(fmt.Errorf("collections: insert-only merge durable requirements: %w", err))
+				return stats, cleanupWave(fmt.Errorf("collections: insert-only merge durable requirements: %w", err))
 			}
 			durableRequirements, _, err = c.unionTypedGraphBaseRequirements(durableRequirements, state.catalog.typedGraphBase)
 			if err != nil {
 				_ = deltaIter.Close()
 				closeState()
-				return stats, cleanupPrepared(err)
+				return stats, cleanupWave(err)
 			}
 			rootNames := []string{state.rootName}
 			baseRootIDs := map[string]uint64{state.rootName: state.baseRoot}
-			locatorRootName := collectionColumnRowLocatorRootName(state.meta.Name)
 			locatorBaseRoot := state.catalog.rootID(locatorRootName)
 			locatorPolicy, err := collectionRootStoragePolicyForDB(c.db, state.meta, locatorRootName)
 			if err != nil {
 				_ = deltaIter.Close()
 				closeState()
-				return stats, cleanupPrepared(err)
+				return stats, cleanupWave(err)
 			}
-			locatorDocuments := make([]columnWriteDocument, len(windowRows))
-			for i := range windowRows {
-				locatorDocuments[i].ID = windowRows[i].ID
-			}
-			locatorTable, err := buildColumnPrimaryRowLocatorTableWithOptions(ColumnPublishPlan{
-				Operation:             ColumnPublishOperationInsert,
-				AppliedCommandLSN:     state.cfg.RecoveryAuthoritativeAppliedCommandLSN,
-				UpdatedActiveManifest: manifest.Identity,
-				Rows:                  len(windowRows),
-			}, locatorDocuments, columnPrimaryRowLocatorBuildOptions{
+			locatorTable, err := buildColumnPrimaryRowLocatorTableForCompactionWave(waveLocators, columnPrimaryRowLocatorBuildOptions{
 				snap:                  state.snap,
-				roots:                 state.catalog.rootStack(locatorRootName),
-				allowRange:            columnMetaAllowsRangeLocators(state.meta),
-				supersededGenerations: genSet,
+				roots:                 locatorRoots,
+				allowRange:            allowRange,
+				supersededGenerations: waveGenSet,
 			})
 			if err != nil {
 				_ = deltaIter.Close()
 				closeState()
-				return stats, cleanupPrepared(err)
+				return stats, cleanupWave(err)
 			}
 			locatorIter := locatorTable.NewIterator(nil, nil)
 			rootNames = append(rootNames, locatorRootName)
 			baseRootIDs[locatorRootName] = locatorBaseRoot
 			preflight := c.columnStoreCompactionRootDescriptorPreflight(state, rootNames, baseRootIDs)
-			durableResources := prepared.stableResources
-			prepared.stableResources = nil
+			publishResources := mergedStableResources
+			mergedStableResources = nil
 			orderedInputs := []backenddb.StorageMaintenanceRootDeltaPublishInput{
 				{
 					BaseRoot:                    state.baseRoot,
 					Iter:                        deltaIter,
 					StoragePolicy:               policy,
-					DurableResources:            durableResources,
+					DurableResources:            publishResources,
 					DurableResourceRequirements: durableRequirements,
 				},
 				{
@@ -820,38 +1004,46 @@ func (c *Collection) columnStoreCompactInsertOnlyMerge(ctx context.Context, wind
 			if err != nil {
 				if columnAssetRewritePublishFailedBeforeApply(err) {
 					if errors.Is(err, ErrConcurrentMutation) && attempt < maxInsertOnlyMergePublishRetries {
-						if cleanupErr := cleanupPrepared(nil); cleanupErr != nil {
+						if cleanupErr := cleanupWave(nil); cleanupErr != nil {
 							return stats, errors.Join(err, cleanupErr)
 						}
 						continue
 					}
-					return stats, cleanupPrepared(err)
+					return stats, cleanupWave(err)
 				}
 				return stats, err
 			}
 			if len(rootIDs) != len(rootNames) || rootIDs[0] == 0 {
 				return stats, unexpectedOrderedRootCountError(state.meta.Name, len(rootNames), len(rootIDs))
 			}
-			stats.PhysicalBytesRead += physBytes
-			stats.RowsScanned += len(windowRows)
+			wavePhysBytes := waveSkippedPhysBytes
+			waveRows := 0
+			for i := range waveItems {
+				wavePhysBytes += waveItems[i].physBytes
+				waveRows += waveItems[i].rows
+			}
+			stats.PhysicalBytesRead += wavePhysBytes
+			stats.RowsScanned += waveRows
 			stats.Compacted = true
+			stats.Commits++
 			stats.NewGeneration = manifest.Identity.Generation
 			stats.ManifestRoot = rootIDs[0]
 			stats.SystemRoot = newSystemRoot
 			stats.ManifestRecordsAfter = len(manifest.Records)
-			stats.RowsCompacted += len(windowRows)
-			stats.AssetsPublished += len(prepared.Assets)
-			stats.AggregateMetadataPublished += columnStoreCompactionAggregateMetadataAssets(prepared.Assets)
-			stats.PublishedRefs = append(stats.PublishedRefs, columnStoreCompactionPreparedRefs(prepared.Assets)...)
+			stats.RowsCompacted += waveRows
+			stats.AssetsPublished += len(combinedPrepared.Assets)
+			stats.AggregateMetadataPublished += columnStoreCompactionAggregateMetadataAssets(combinedPrepared.Assets)
+			stats.PublishedRefs = append(stats.PublishedRefs, columnStoreCompactionPreparedRefs(combinedPrepared.Assets)...)
 			stats.SupersededRefs = append(stats.SupersededRefs, supersededRefs...)
 			nextCatalog := cloneCatalogWithRootUpdates(state.catalog, updatedMeta, rootNames, rootIDs)
 			c.setMeta(updatedMeta)
 			c.rememberCatalogAtSystemRoot(newSystemRoot, nextCatalog)
 			c.noteWriteDomainCatalog(newSystemRoot, nextCatalog)
 			c.invalidateTypedGraphPublication()
-			windowRows = nil
-			locatorDocuments = nil
+			waveItems = nil
+			waveLocators = nil
 			locatorTable = nil
+			startIdx = waveEndIdx
 			runtime.GC()
 			break
 		}

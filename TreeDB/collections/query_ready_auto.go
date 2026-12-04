@@ -900,6 +900,9 @@ func (c *Collection) RunColumnAnalyticalQuery(ctx context.Context, req ColumnPhy
 		if ctx.Err() != nil {
 			return ColumnPhysicalQueryResult{}, ctx.Err()
 		}
+		if errors.Is(runErr, ErrColumnInt64SumOverflow) {
+			return ColumnPhysicalQueryResult{}, runErr
+		}
 		if errors.Is(runErr, ErrColumnQueryPlanUnsupported) || fullPayloadAvailable {
 			break
 		}
@@ -909,6 +912,30 @@ func (c *Collection) RunColumnAnalyticalQuery(ctx context.Context, req ColumnPhy
 			continue
 		}
 		break
+	}
+
+	// When an enabled column store is present (including EngineHybrid with
+	// RetainedPayload=Full and default TypedStorageOwnerRowAsset columns),
+	// execute via RunColumnPhysicalQuery before falling back to full-row scan
+	// so row-primary sidecars get the same columnar physical execution as
+	// column-shredded collections.
+	if meta.Options.ColumnStore != nil && meta.Options.ColumnStore.Enabled {
+		res, err := c.RunColumnPhysicalQuery(req)
+		if err == nil {
+			return res, nil
+		}
+		if ctx.Err() != nil {
+			return ColumnPhysicalQueryResult{}, ctx.Err()
+		}
+		if errors.Is(err, errColumnPhysicalNoActiveManifest) {
+			if fullPayloadAvailable {
+				return c.runColumnAnalyticalQueryRowFallback(ctx, req)
+			}
+			return ColumnPhysicalQueryResult{}, nil
+		}
+		if !fullPayloadAvailable || !errors.Is(err, ErrColumnQueryPlanUnsupported) {
+			return ColumnPhysicalQueryResult{}, err
+		}
 	}
 
 	// Clean fallback: full-payload collections use parallel borrowed row scan +
@@ -934,7 +961,7 @@ func (c *Collection) runColumnAnalyticalQueryRowFallback(ctx context.Context, re
 		if req.ValueColumn == "" {
 			return ColumnPhysicalQueryResult{}, fmt.Errorf("%w: %s requires ValueColumn", ErrColumnQueryPlanUnsupported, req.Kind)
 		}
-	case ColumnPhysicalQueryGroupHourCount, ColumnPhysicalQueryGroupMinInt64, ColumnPhysicalQueryGroupMaxInt64, ColumnPhysicalQueryGroupInt64Span:
+	case ColumnPhysicalQueryGroupHourCount, ColumnPhysicalQueryGroupMinInt64, ColumnPhysicalQueryGroupMaxInt64, ColumnPhysicalQueryGroupSumInt64, ColumnPhysicalQueryGroupInt64Span:
 		if req.GroupColumn == "" || req.ValueColumn == "" {
 			return ColumnPhysicalQueryResult{}, fmt.Errorf("%w: %s requires GroupColumn and ValueColumn", ErrColumnQueryPlanUnsupported, req.Kind)
 		}
@@ -1070,7 +1097,7 @@ func (c *Collection) runColumnAnalyticalQueryRowFallback(ctx context.Context, re
 			acc.distincts = make(map[string]map[string]struct{})
 		case ColumnPhysicalQueryGroupHourCount:
 			acc.groupHours = make(map[columnPhysicalQueryMetadataHourKey]int)
-		case ColumnPhysicalQueryGroupMinInt64, ColumnPhysicalQueryGroupMaxInt64:
+		case ColumnPhysicalQueryGroupMinInt64, ColumnPhysicalQueryGroupMaxInt64, ColumnPhysicalQueryGroupSumInt64:
 			acc.int64Vals = make(map[string]int64)
 		case ColumnPhysicalQueryGroupInt64Span:
 			acc.spans = make(map[string]columnPhysicalQuerySpan)
@@ -1176,6 +1203,20 @@ func (c *Collection) runColumnAnalyticalQueryRowFallback(ctx context.Context, re
 				}
 				if cur, exists := acc.int64Vals[groupKey]; !exists || v > cur {
 					acc.int64Vals[groupKey] = v
+				}
+			case ColumnPhysicalQueryGroupSumInt64:
+				v, ok := projectedScalarAsInt64(out[valueIdx])
+				if !ok {
+					continue
+				}
+				if cur, exists := acc.int64Vals[groupKey]; !exists {
+					acc.int64Vals[groupKey] = v
+				} else {
+					next, ok := addCheckedInt64(cur, v)
+					if !ok {
+						return ErrColumnInt64SumOverflow
+					}
+					acc.int64Vals[groupKey] = next
 				}
 			case ColumnPhysicalQueryGroupInt64Span:
 				v, ok := projectedScalarAsInt64(out[valueIdx])
@@ -1337,6 +1378,22 @@ func (c *Collection) runColumnAnalyticalQueryRowFallback(ctx context.Context, re
 			for k, v := range a.int64Vals {
 				if cur, ok := merged[k]; !ok || v > cur {
 					merged[k] = v
+				}
+			}
+		}
+		groups = shapeRowFallbackInt64Groups(merged, req)
+	case ColumnPhysicalQueryGroupSumInt64:
+		merged := make(map[string]int64)
+		for _, a := range workerAccs {
+			for k, v := range a.int64Vals {
+				if cur, ok := merged[k]; !ok {
+					merged[k] = v
+				} else {
+					next, ok := addCheckedInt64(cur, v)
+					if !ok {
+						return ColumnPhysicalQueryResult{}, ErrColumnInt64SumOverflow
+					}
+					merged[k] = next
 				}
 			}
 		}

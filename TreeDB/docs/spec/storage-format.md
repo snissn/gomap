@@ -521,10 +521,11 @@ payload formats. Update records contain accepted final documents, not applicatio
 callbacks. Composite members reuse these payloads and retain one outer LSN and
 publication. This pre-alpha activation does not add a compatibility migration.
 
-The operator restorable file set, live backup barrier, and restore validation
-procedure are defined in `TreeDB/docs/spec/backup-restore.md`. A live
-filesystem-level copy without that barrier is unsupported once command-WAL
-external refs can exist.
+The operator restorable file set, live backup barrier, persistent PITR archive
+format (`pitr_manifest.json`, `index.db`, optional `primary.db`, `format.json`,
+`wal/`, `value_vlog/`, `leaf_vlog/`), and restore validation procedure are
+defined in `TreeDB/docs/spec/backup-restore.md`. A live filesystem-level copy
+without that barrier is unsupported once command-WAL external refs can exist.
 
 Raft provider state is separate from the main DB. The local command WAL under
 `wal/` is not a Raft log, and `value_vlog/` remains persistent
@@ -1584,7 +1585,15 @@ encoding for non-column retained payloads.
 Semantic-stream-v1 retained payload bytes are durable ordered-root values. All
 integer varints below use Go `binary.PutUvarint` encodings.
 
-Primary collection root value:
+Primary collection root value (compact `crss2loc\0` format, default for live writes):
+
+```text
+bytes[9]   Magic = "crss2loc\0"
+u64 BE     BlockID = monotonic non-zero per-collection side-root block ID
+uvarint    Row = zero-based row ordinal inside that block
+```
+
+Legacy primary collection root value (`crss1loc\0`, retained for backward-compatible reads and local-scratch materialization):
 
 ```text
 bytes[9]   Magic = "crss1loc\0"
@@ -1596,14 +1605,20 @@ Retained semantic-stream side root:
 
 ```text
 Root name: <collection>/retained/semantic-stream-v1
-Key:       BlockKey
+Key:       u64 BE BlockID (8 bytes for crss2loc\0) or SHA-256 BlockKey (32 bytes for crss1loc\0)
 Value:     StoredBlock
 ```
 
-The side-root block key is the SHA-256 digest of the exact stored block value,
-not necessarily the decoded raw block. Blocks contain at most 4096 retained
-documents; single-row insert/update batches still produce one side-root block
-and one primary locator per retained document.
+Live collection writes allocate 8-byte big-endian `uint64` block IDs from a
+collection-wide atomic counter shared across all open handles and managers for
+the same `(DB, collection)` pair. On first write or prepared-insert allocation
+after reopen, the counter is lazily seeded with an `O(log N)` reverse-iterator
+seek for the maximum existing 8-byte key in `<collection>/retained/semantic-stream-v1`,
+ensuring strictly monotonic, collision-free block IDs across reopens,
+concurrent handles, prepared batches, updates, and compaction while coexisting
+cleanly with legacy 32-byte `crss1loc\0` entries. Blocks contain at most 4096
+retained documents; single-row insert/update batches still produce one
+side-root block and one primary locator per retained document.
 
 Column-store publications also atomically maintain a mutation-safe physical row
 locator root:
@@ -3339,6 +3354,36 @@ V2 also reserves command kind `300`, system scope, and payload format `8` for
 `DurablePrefixBarrierV1`. It is a durable, empty/no-op frame whose LSN advances
 the recovery frontier without carrying a user mutation.
 
+#### Multi-lane `CommandJournalPool` durability boundaries
+
+When a store opens multiple command-WAL lanes through `CommandJournalPool`, all
+configured lanes (`0..Lanes-1`) share a single directory-wide `JournalOwner`
+lock and monotonic global LSN allocator while writing to independent per-lane
+segment files:
+
+- **Cross-lane payload emission and barrier sealing:** In multi-lane mode,
+  concurrent payload frames on all lanes are emitted with durability class
+  `CommandDurabilityRelaxed` so recovery can never observe a durable frame on
+  one lane ahead of an unsynced lower-LSN frame on another lane. A durable
+  request synchronizes its own lane, waits/synchronizes every unsynced
+  predecessor lane (and any retained closed/unconfigured recovered segment
+  handles), quiesces concurrent appends, and seals the contiguous prefix by
+  appending and syncing a coalesced `DurablePrefixBarrierV1` frame on lane 0.
+- **Shared-owner rotation synchronization:** Unlike single-lane relaxed appends
+  (which may defer rotation namespace syncs via ordered debt entries), shared-owner
+  lanes inside `CommandJournalPool` always synchronize rotated segments and their
+  parent directory namespace during rotation (`syncRotation=true`,
+  `deferRotationNamespace=false`) so cross-lane durable barriers never depend on
+  unsynced predecessor segment renames.
+- **Descriptor-bound recovery:** Pool open enumerates segment names without
+  pathname size skipping, opens every segment through the retained stable parent
+  handle, decodes strictly with V2 frame validation, rejects duplicate LSNs,
+  non-contiguous LSN holes above `InitialLSN`, incomplete tails, and active
+  legacy payloads, retains `O_RDWR` handles for unsynced closed/unconfigured
+  suffix segments, and verifies each opened active lane writer's physical
+  identity against the scanned descriptor (allowing Linux zero-byte empty
+  segments to promote cleanly to initialized fixed-WAL containers).
+
 Current command kinds:
 
 | Value | Kind | Scope | Payload format | Status |
@@ -3354,6 +3399,7 @@ Current command kinds:
 | 109 | `CollectionTxnBatch` | collection | `CollectionTxnBatchV1` | deterministic atomic multi-document/multi-collection legacy transaction batch |
 | 200 | `CatalogCreateCollection` | catalog | `CatalogCreateCollectionV1` | deterministic catalog create-collection command; old placeholder name is an alias only |
 | 202 | `CatalogDropCollection` | catalog | `CatalogDropCollectionV1` | deterministic catalog drop-collection command; tombstones collection metadata and registered roots |
+| 203 | `CatalogRenameCollection` | catalog | `CatalogRenameCollectionV1` | deterministic catalog rename-collection command; re-keys collection metadata and registered roots under target name (optionally dropping an existing target) |
 | 300 | `DurablePrefixBarrier` | system | `DurablePrefixBarrierV1` | active V2 empty durable-frontier record used by explicit sync with no user mutation |
 
 Current payload format IDs:
@@ -3375,7 +3421,8 @@ Current payload format IDs:
 | 13 | `CollectionTypedMetadataByIDV1` |
 | 18 | `CollectionRewriteTextIndexV1` |
 | 19 | `CatalogDropCollectionV1` |
-| 20 | `CollectionTxnBatchV1` |
+| 20 | `CatalogRenameCollectionV1` |
+| 21 | `CollectionTxnBatchV1` |
 
 Format 19 (`CatalogDropCollectionV1`) is accepted only for catalog drop kind
 202 (`CommandScopeCatalog`). Its payload is the raw non-empty UTF-8 collection
@@ -3383,6 +3430,26 @@ name bytes (empty or whitespace-only payloads fail closed as corrupt). Replay
 tombstones the collection's system metadata, incarnation marker, and registered
 root entries; replaying a drop for an already-absent collection publishes an
 idempotent no-op boundary that advances `AppliedCommandLSN`.
+
+Format 20 (`CatalogRenameCollectionV1`) is accepted only for catalog rename kind
+203 (`CommandScopeCatalog`). Its little-endian binary payload is:
+
+- `u16 version` (must equal `1`; unknown versions fail closed with `ErrCommandWALUnsupportedVersion`)
+- `u8 flags` (bit `0` = `dropTarget`; unknown flag bits fail closed as corrupt)
+- `u32 from_len`
+- `u32 to_len`
+- `from_len` bytes of source collection name (non-empty, non-whitespace UTF-8)
+- `to_len` bytes of target collection name (non-empty, non-whitespace UTF-8, must differ from `from`)
+
+Truncated payloads, trailing bytes, empty/whitespace names, or `from == to` fail
+closed as corrupt. Replay atomically moves the source collection's metadata,
+incarnation marker, document generation, and registered root/overlay entries to
+`to`, tombstoning `from` (and any replaced target entries when
+`dropTarget=true`); replaying a rename whose source is already absent publishes
+an idempotent no-op boundary that advances `AppliedCommandLSN`. Collections with
+typed-column storage or vector indexes (whose immutable binary manifest and
+physical asset headers embed the source collection name) fail closed with
+`ErrRenameCollectionUnsupported` before any catalog mutation or WAL append.
 
 Format 13 is accepted only for collection update kind 102. Its little-endian
 payload is u16 version 1, u64 schema hash, u32 column count, u32 row count, then
@@ -3854,7 +3921,7 @@ unbounded budgets, publishing either the resulting ordered-root deltas or a
 no-op command-WAL boundary (`AppliedCommandLSN` advancement) if no rewrite work
 remains.
 
-`CollectionTxnBatchV1` payload (command kind `CollectionTxnBatch` = 109, scope `collection`, payload format 20):
+`CollectionTxnBatchV1` payload (command kind `CollectionTxnBatch` = 109, scope `collection`, payload format 21):
 
 ```text
 u16 Version                      // 1
@@ -3880,7 +3947,7 @@ u32 DocIDLen                     // non-zero
 bytes DocID[DocIDLen]
 ```
 
-Format 20 (`CollectionTxnBatchV1`) is accepted only for command kind 109
+Format 21 (`CollectionTxnBatchV1`) is accepted only for command kind 109
 (`CommandKindCollectionTxnBatch`) with `CommandScopeCollection`; scope or format
 mismatches fail closed with `ErrCorrupt`. All integer fields are little-endian.
 Unsupported payload versions (anything other than `1`) fail closed with

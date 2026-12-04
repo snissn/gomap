@@ -27,13 +27,14 @@ import (
 const (
 	collOpPrefix byte = 'E'
 
-	collSubOpen       byte = 1
-	collSubGet        byte = 2
-	collSubMutBatch   byte = 3
-	collSubQueryOpen  byte = 4
-	collSubQueryNext  byte = 5
-	collSubQueryClose byte = 6
-	collSubTxnEnd     byte = 7
+	collSubOpen          byte = 1
+	collSubGet           byte = 2
+	collSubMutBatch      byte = 3
+	collSubQueryOpen     byte = 4
+	collSubQueryNext     byte = 5
+	collSubQueryClose    byte = 6
+	collSubTxnEnd        byte = 7
+	collSubRebuildVector byte = 8
 
 	wireEngineRow      byte = 1
 	wireEngineDocument byte = 2
@@ -138,6 +139,56 @@ type collEntry struct {
 	vectorIndexName string
 	vectorMetric    collections.VectorMetric
 	version         *atomic.Uint64
+
+	vecSearcherMu  sync.Mutex
+	vecSearcher    *collections.VectorIndexSearcher
+	vecSearcherVer uint64
+}
+
+func (e *collEntry) closeVectorSearcherLocked() {
+	e.vecSearcherMu.Lock()
+	if e.vecSearcher != nil {
+		_ = e.vecSearcher.Close()
+		e.vecSearcher = nil
+		e.vecSearcherVer = 0
+	}
+	e.vecSearcherMu.Unlock()
+}
+
+// getOrOpenVectorSearcherUnderRLock returns a cached VectorIndexSearcher for the
+// current entry version when the HNSW graph is cleanly built with zero online deltas.
+// Caller must hold e.mu.RLock(). Returns (nil, nil) if online deltas or rebuild needed.
+func (e *collEntry) getOrOpenVectorSearcherUnderRLock() (*collections.VectorIndexSearcher, error) {
+	if e.vectorIndexName == "" {
+		return nil, nil
+	}
+	curVer := e.version.Load()
+	e.vecSearcherMu.Lock()
+	defer e.vecSearcherMu.Unlock()
+	if e.vecSearcher != nil && e.vecSearcherVer == curVer {
+		return e.vecSearcher, nil
+	}
+	if e.vecSearcher != nil {
+		_ = e.vecSearcher.Close()
+		e.vecSearcher = nil
+		e.vecSearcherVer = 0
+	}
+	st, err := e.col.VectorIndexStatus(e.vectorIndexName)
+	if err != nil || st.RebuildNeeded || st.OnlineDeltaActive || st.OnlineDeltaVectors != 0 || st.OnlineDeltaTombstones != 0 {
+		return nil, nil
+	}
+	s, err := e.col.OpenVectorIndexSearcher(collections.VectorIndexSearcherOptions{
+		IndexName: e.vectorIndexName,
+	})
+	if err != nil {
+		if errors.Is(err, collections.ErrVectorIndexSearchUnavailable) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	e.vecSearcher = s
+	e.vecSearcherVer = curVer
+	return s, nil
 }
 
 type fdwColumnSpec struct {
@@ -179,6 +230,9 @@ func (o *fdwOwner) Close() error {
 	}
 	var errs []error
 	o.colMu.Lock()
+	for _, e := range o.colHandles {
+		e.closeVectorSearcherLocked()
+	}
 	if o.colMgr != nil {
 		if err := o.colMgr.Close(); err != nil {
 			errs = append(errs, err)
@@ -275,6 +329,8 @@ func pgTypeToColumnStoreType(typ byte) (collections.ColumnStoreValueType, error)
 		return collections.ColumnStoreValueBool, nil
 	case colTypeText:
 		return collections.ColumnStoreValueString, nil
+	case colTypeFloat4Array:
+		return collections.ColumnStoreValueFloat32Vector, nil
 	default:
 		return "", fmt.Errorf("ERR_UNSUPPORTED: column type code %d cannot be projected into typed column store", typ)
 	}
@@ -467,10 +523,23 @@ func parseColumnsAndSortKey(spec fdwTableSpec) ([]collections.ColumnStoreColumn,
 		if pgCol, ok := colByName[path]; ok {
 			nullable = !pgCol.NotNull
 		}
+		vectorDims := 0
+		var owner collections.TypedStorageFieldOwner
+		if vt == collections.ColumnStoreValueFloat32Vector {
+			if spec.VectorCol == "" || path != spec.VectorCol || spec.VectorDim == 0 {
+				return nil, nil, false, fmt.Errorf("ERR_UNSUPPORTED: float4[] column %q cannot be projected into typed column store without matching vector_col and vector_dim", name)
+			}
+			vectorDims = int(spec.VectorDim)
+			if !nullable {
+				owner = collections.TypedStorageOwnerColumnPart
+			}
+		}
 		cols = append(cols, collections.ColumnStoreColumn{
 			Name:       name,
 			Path:       path,
+			Owner:      owner,
 			ValueType:  vt,
+			VectorDims: vectorDims,
 			Nullable:   nullable,
 			Dictionary: vt == collections.ColumnStoreValueString,
 		})
@@ -668,6 +737,37 @@ func (o *fdwOwner) openOrCreateCollection(spec fdwTableSpec, noCreate bool) (*co
 	if err != nil {
 		return nil, false, err
 	}
+	if eng == collections.EngineVector && spec.VectorCol != "" {
+		hasVecCol := false
+		for _, c := range colDefs {
+			if c.Path == spec.VectorCol || c.Name == spec.VectorCol {
+				hasVecCol = true
+				break
+			}
+		}
+		if !hasVecCol {
+			var vecCol fdwColumnSpec
+			for _, c := range spec.Columns {
+				if c.Name == spec.VectorCol {
+					vecCol = c
+					break
+				}
+			}
+			nullable := !vecCol.NotNull
+			var owner collections.TypedStorageFieldOwner
+			if !nullable {
+				owner = collections.TypedStorageOwnerColumnPart
+			}
+			colDefs = append(colDefs, collections.ColumnStoreColumn{
+				Name:       spec.VectorCol,
+				Path:       spec.VectorCol,
+				Owner:      owner,
+				ValueType:  collections.ColumnStoreValueFloat32Vector,
+				VectorDims: int(spec.VectorDim),
+				Nullable:   nullable,
+			})
+		}
+	}
 	indexes, err := parseIndexesOpt(spec)
 	if err != nil {
 		return nil, false, err
@@ -703,12 +803,50 @@ func (o *fdwOwner) openOrCreateCollection(spec fdwTableSpec, noCreate bool) (*co
 		Columns:        colDefs,
 		SortKey:        sortKeys,
 	}
+	useVectorNonCol := false
 	if eng == collections.EngineColumn {
 		presetCfg.RetainedPayload = collections.ColumnRetainedPayloadNonColumn
+	} else if eng == collections.EngineVector && len(colDefs) > 0 {
+		// Use non-duplicated column-shredded storage (ColumnRetainedPayloadNonColumn)
+		// whenever declared scalar indexes do not overlap declared column-store columns.
+		// This avoids duplicating large float4[] vectors in the primary row payload while
+		// preserving full SELECT emb hydration and secondary-indexed filtered ANN writes.
+		overlaps := false
+		for _, idx := range indexes {
+			for _, c := range colDefs {
+				if idx.Field == c.Path {
+					overlaps = true
+					break
+				}
+				for _, comp := range idx.Components {
+					if comp.Field == c.Path {
+						overlaps = true
+						break
+					}
+				}
+				if overlaps {
+					break
+				}
+			}
+			if overlaps {
+				break
+			}
+		}
+		if !overlaps {
+			presetCfg.RetainedPayload = collections.ColumnRetainedPayloadNonColumn
+			useVectorNonCol = true
+		}
 	}
 	collOpts, err := collections.CollectionOptionsForEngine(eng, presetCfg)
 	if err != nil {
 		return nil, false, fmt.Errorf("ERR_UNSUPPORTED: %w", err)
+	}
+	if useVectorNonCol && collOpts.ColumnStore != nil {
+		if collOpts.DocumentFormat == collections.DocumentFormatTemplateV1 {
+			collOpts.ColumnStore.RetainedPayloadEncoding = collections.ColumnRetainedPayloadEncodingTemplateV1
+		} else {
+			collOpts.ColumnStore.RetainedPayloadEncoding = collections.ColumnRetainedPayloadEncodingJSON
+		}
 	}
 
 	var vecIndexes []collections.VectorIndexDefinition
@@ -1012,6 +1150,37 @@ func encodePKBytes(typ byte, c collCell) ([]byte, error) {
 		return []byte(c.str), nil
 	default:
 		return nil, fmt.Errorf("ERR_UNSUPPORTED: unsupported primary key type %d", typ)
+	}
+}
+
+func decodePKBytes(typ byte, pk []byte) (collCell, error) {
+	switch typ {
+	case colTypeInt8:
+		if len(pk) != 16 {
+			return collCell{}, fmt.Errorf("invalid int8 pk length %d", len(pk))
+		}
+		var raw [8]byte
+		if _, err := hex.Decode(raw[:], pk); err != nil {
+			return collCell{}, err
+		}
+		return collCell{i64: int64(binary.BigEndian.Uint64(raw[:]) ^ (1 << 63))}, nil
+	case colTypeInt4:
+		if len(pk) != 16 {
+			return collCell{}, fmt.Errorf("invalid int4 pk length %d", len(pk))
+		}
+		var raw [8]byte
+		if _, err := hex.Decode(raw[:], pk); err != nil {
+			return collCell{}, err
+		}
+		v64 := int64(binary.BigEndian.Uint64(raw[:]) ^ (1 << 63))
+		if v64 < math.MinInt32 || v64 > math.MaxInt32 {
+			return collCell{}, fmt.Errorf("int4 pk out of range: %d", v64)
+		}
+		return collCell{i32: int32(v64)}, nil
+	case colTypeText:
+		return collCell{str: string(pk)}, nil
+	default:
+		return collCell{}, fmt.Errorf("ERR_UNSUPPORTED: unsupported primary key type %d", typ)
 	}
 }
 
@@ -1611,6 +1780,8 @@ func (s *conn) dispatchCollection(p []byte, out []byte) ([]byte, error) {
 		return s.coll.handleQueryClose(body, out)
 	case collSubTxnEnd:
 		return s.coll.handleTxnEnd(body, out)
+	case collSubRebuildVector:
+		return s.coll.handleRebuildVectorIndex(body, out)
 	default:
 		return nil, errBadRequest
 	}
@@ -2217,6 +2388,7 @@ func (cs *collSession) applyOpsToCollection(entry *collEntry, ops []stagedMutOp,
 	if expectedVersion != nil && entry.version.Load() != *expectedVersion {
 		return fmt.Errorf("ERR_CONFLICT: concurrent write on %q invalidated read version before commit (%d != %d)", entry.spec.Store, entry.version.Load(), *expectedVersion)
 	}
+	entry.closeVectorSearcherLocked()
 
 	// Fast path for pure-INSERT batches (e.g., COPY / InsertRowBatch):
 	// InsertRowBatch and InsertBatch are already atomic all-or-nothing in TreeDB.
@@ -2422,37 +2594,64 @@ func (cs *collSession) applyOpsToCollection(entry *collEntry, ops []stagedMutOp,
 			i = j
 
 		case collMutUpdate:
-			op := ops[i]
-			recordTouched(op.oldPK)
 			if entry.isTemplateV1 {
-				patches, err := buildTemplateV1Patches(entry, op.cells, op.changedMask)
-				if err != nil {
-					return rollback(err)
+				seenPK := make(map[string]struct{})
+				items := make([]collections.TemplateV1PatchBatchItem, 0, 8)
+				j := i
+				for j < len(ops) && ops[j].op == collMutUpdate && bytes.Equal(ops[j].oldPK, ops[j].newPK) {
+					key := string(ops[j].oldPK)
+					if _, dup := seenPK[key]; dup {
+						break
+					}
+					patches, err := buildTemplateV1Patches(entry, ops[j].cells, ops[j].changedMask)
+					if err != nil {
+						return rollback(err)
+					}
+					seenPK[key] = struct{}{}
+					recordTouched(ops[j].oldPK)
+					if len(patches) > 0 {
+						items = append(items, collections.TemplateV1PatchBatchItem{
+							DocumentID: ops[j].oldPK,
+							Patches:    patches,
+						})
+					}
+					j++
 				}
-				if len(patches) > 0 {
-					matched, _, _, uerr := entry.col.UpdateTemplateV1Patch(op.oldPK, patches)
+				if j == i {
+					return rollback(errors.New("ERR_UNSUPPORTED: TreeDB primary key updates are unsupported"))
+				}
+				if len(items) > 0 {
+					results, _, uerr := entry.col.UpdateTemplateV1PatchBatch(items)
 					if uerr != nil {
 						return rollback(uerr)
 					}
-					if !matched {
+					if len(results) != len(items) {
 						return rollback(errMissingRow)
+					}
+					for _, r := range results {
+						if !r.Matched {
+							return rollback(errMissingRow)
+						}
 					}
 					mutated = true
 				}
-			} else {
-				doc, err := encodeCellsToJSON(entry.spec.Columns, op.cells)
-				if err != nil {
-					return rollback(err)
-				}
-				matched, uerr := entry.col.Replace(op.oldPK, doc)
-				if uerr != nil {
-					return rollback(uerr)
-				}
-				if !matched {
-					return rollback(errMissingRow)
-				}
-				mutated = true
+				i = j
+				continue
 			}
+			op := ops[i]
+			recordTouched(op.oldPK)
+			doc, err := encodeCellsToJSON(entry.spec.Columns, op.cells)
+			if err != nil {
+				return rollback(err)
+			}
+			matched, uerr := entry.col.Replace(op.oldPK, doc)
+			if uerr != nil {
+				return rollback(uerr)
+			}
+			if !matched {
+				return rollback(errMissingRow)
+			}
+			mutated = true
 			i++
 		}
 	}
@@ -2551,6 +2750,8 @@ func mapRouteName(route query.RouteKind, isAgg bool, isVector bool, hasFilter bo
 			return "collection_vector_filtered_ann"
 		}
 		return "collection_vector_ann"
+	case query.RoutePrimaryKeyRange:
+		return "collection_pk_range"
 	case query.RouteLateMaterializedTopN:
 		return "collection_topn_scan"
 	case query.RouteIndexedRowScan:
@@ -2651,7 +2852,20 @@ func (cs *collSession) handleQueryOpen(p []byte, out []byte) ([]byte, error) {
 	if numPreds > 256 {
 		return nil, errBadRequest
 	}
+	type wirePredSpec struct {
+		colIdx  uint16
+		jpath   string
+		op      byte
+		litType byte
+		i64     int64
+		f64     float64
+		b       bool
+		str     string
+	}
+	var wirePreds []wirePredSpec
 	var filterExpr *query.Expr
+	pkCol := entry.spec.Columns[entry.spec.PKIdx]
+	hasPKRangePred := false
 	for i := 0; i < numPreds; i++ {
 		if len(p) < 2 {
 			return nil, errBadRequest
@@ -2671,32 +2885,40 @@ func (cs *collSession) handleQueryOpen(p []byte, out []byte) ([]byte, error) {
 		p = p[2:]
 
 		var lit query.Value
+		var litInt64 int64
+		var litFloat64 float64
+		var litBool bool
+		var litStr string
 		switch litType {
 		case collLitNone:
 		case collLitInt64:
 			if len(p) < 8 {
 				return nil, errBadRequest
 			}
-			lit = query.Int64Value(int64(le.Uint64(p[:8])))
+			litInt64 = int64(le.Uint64(p[:8]))
+			lit = query.Int64Value(litInt64)
 			p = p[8:]
 		case collLitFloat64:
 			if len(p) < 8 {
 				return nil, errBadRequest
 			}
-			lit = query.Float64Value(math.Float64frombits(le.Uint64(p[:8])))
+			litFloat64 = math.Float64frombits(le.Uint64(p[:8]))
+			lit = query.Float64Value(litFloat64)
 			p = p[8:]
 		case collLitBool:
 			if len(p) < 1 {
 				return nil, errBadRequest
 			}
-			lit = query.BoolValue(p[0] != 0)
+			litBool = p[0] != 0
+			lit = query.BoolValue(litBool)
 			p = p[1:]
 		case collLitText:
 			b, rest, rerr := readU32Bytes(p)
 			if rerr != nil {
 				return nil, rerr
 			}
-			lit = query.StringValue(string(b))
+			litStr = string(b)
+			lit = query.StringValue(litStr)
 			p = rest
 		default:
 			return nil, errBadRequest
@@ -2705,6 +2927,28 @@ func (cs *collSession) handleQueryOpen(p []byte, out []byte) ([]byte, error) {
 		fpath, ferr := fieldPathForCol(entry.spec, colIdx, jpath)
 		if ferr != nil {
 			return nil, ferr
+		}
+		// Translate PG primary-key comparisons (int8/int4/text) into byte-order-preserving
+		// _id comparisons so TreeDB/query plans RoutePrimaryKeyRange (collection_pk_range).
+		if colIdx == entry.spec.PKIdx && jpath == "" {
+			switch predOp {
+			case collPredEq, collPredLt, collPredLte, collPredGt, collPredGte:
+				switch pkCol.Type {
+				case colTypeInt8, colTypeInt4:
+					if litType == collLitInt64 {
+						if pkBytes, perr := encodePKBytes(colTypeInt8, collCell{i64: litInt64}); perr == nil {
+							fpath = "_id"
+							lit = query.StringValue(string(pkBytes))
+							hasPKRangePred = true
+						}
+					}
+				case colTypeText:
+					if litType == collLitText {
+						fpath = "_id"
+						hasPKRangePred = true
+					}
+				}
+			}
 		}
 		var pred *query.Expr
 		switch predOp {
@@ -2727,6 +2971,16 @@ func (cs *collSession) handleQueryOpen(p []byte, out []byte) ([]byte, error) {
 		default:
 			return nil, errBadRequest
 		}
+		wirePreds = append(wirePreds, wirePredSpec{
+			colIdx:  colIdx,
+			jpath:   jpath,
+			op:      predOp,
+			litType: litType,
+			i64:     litInt64,
+			f64:     litFloat64,
+			b:       litBool,
+			str:     litStr,
+		})
 		if filterExpr == nil {
 			filterExpr = pred
 		} else {
@@ -2768,6 +3022,9 @@ func (cs *collSession) handleQueryOpen(p []byte, out []byte) ([]byte, error) {
 			Desc:      (oflags & 0x01) != 0,
 			NullsLast: (oflags & 0x02) != 0,
 		})
+	}
+	if hasPKRangePred && len(orders) == 1 && orders[0].Field == pkCol.Name {
+		orders[0].Field = "_id"
 	}
 
 	if len(p) < 16 {
@@ -2932,6 +3189,8 @@ func (cs *collSession) handleQueryOpen(p []byte, out []byte) ([]byte, error) {
 		NullSemantics:  query.NullSemanticsSQL,
 		MaxMemoryBytes: collMaxQueryMemoryBytes,
 		MaxResultBytes: collMaxQueryResultBytes,
+		// Parallel workers enabled (<=0 defaults to runtime.GOMAXPROCS(0); #6223 fixed).
+		Workers: 0,
 	}
 	cp, err := query.Compile(entry.col, cs.owner.colMgr, plan, qOpts)
 	if err != nil {
@@ -3030,7 +3289,7 @@ func (cs *collSession) handleQueryOpen(p []byte, out []byte) ([]byte, error) {
 		func() {
 			entry.mu.Lock()
 			defer entry.mu.Unlock()
-			_, rberr = entry.col.RebuildVectorIndex(entry.vectorIndexName)
+			rberr = rebuildEntryVectorIndexLocked(ctx, entry)
 		}()
 		entry.mu.RLock()
 		rlocked = true
@@ -3048,11 +3307,165 @@ func (cs *collSession) handleQueryOpen(p []byte, out []byte) ([]byte, error) {
 		return nil
 	}
 
+	// Fast path for steady-state vector ANN (both unfiltered and filtered):
+	// Reuse a cached VectorIndexSearcher on collEntry to avoid re-opening and
+	// CRC32-verifying the HNSW search pack on every query. For filtered ANN,
+	// over-fetch global top-M candidates without loading the vector column
+	// (ExcludePaths: [vector_col]) and filter in score order; if < topK match
+	// (very low selectivity), fall back seamlessly to SearchVectorIndexFiltered.
+	vecFastDone := false
+	if isVector && !isAgg && !explicit && len(orders) == 0 && offsetVal == 0 && vecSpec != nil {
+		vecColIdx := vecColIndexByName(entry.spec, entry.spec.VectorCol)
+		canEvalPreds := true
+		for _, wp := range wirePreds {
+			if wp.jpath != "" || int(wp.colIdx) == vecColIdx || int(wp.colIdx) >= len(entry.spec.Columns) {
+				canEvalPreds = false
+				break
+			}
+			ct := entry.spec.Columns[wp.colIdx].Type
+			if ct != colTypeInt8 && ct != colTypeInt4 && ct != colTypeFloat8 && ct != colTypeBool && ct != colTypeText {
+				canEvalPreds = false
+				break
+			}
+		}
+		if canEvalPreds {
+			searcher, serr := entry.getOrOpenVectorSearcherUnderRLock()
+			if serr == nil && searcher != nil {
+				projNeedsVec := false
+				projNeedsNonPK := false
+				for _, ci := range projCols {
+					if ci == collColScore || ci == entry.spec.PKIdx {
+						continue
+					}
+					projNeedsNonPK = true
+					if int(ci) == vecColIdx {
+						projNeedsVec = true
+					}
+				}
+				searchTopK := vecSpec.TopK
+				efSearch := 0
+				incDocs := projNeedsNonPK
+				var docFetchOpts collections.DocumentFetchOptions
+				if len(wirePreds) > 0 {
+					searchTopK = vecSpec.TopK * 24
+					if searchTopK < 256 {
+						searchTopK = 256
+					}
+					if searchTopK > 512 {
+						searchTopK = 512
+					}
+					efSearch = searchTopK * 4
+					if efSearch > 1280 {
+						efSearch = 1280
+					}
+					incDocs = true
+					docFetchOpts = collections.DocumentFetchOptions{ExcludePaths: []string{entry.spec.VectorCol}}
+				} else if incDocs && !projNeedsVec {
+					docFetchOpts = collections.DocumentFetchOptions{ExcludePaths: []string{entry.spec.VectorCol}}
+				}
+				entry.vecSearcherMu.Lock()
+				vResp, verr := searcher.Search(collections.VectorIndexSearcherSearchOptions{
+					Query:                vecSpec.Query,
+					TopK:                 searchTopK,
+					EfSearch:             efSearch,
+					IncludeDocuments:     incDocs,
+					DocumentFetchOptions: docFetchOpts,
+					StatsMode:            collections.VectorIndexSearchStatsModeMinimal,
+				})
+				entry.vecSearcherMu.Unlock()
+				if verr == nil {
+					slices.SortFunc(vResp.Results, func(a, b collections.VectorIndexSearchResult) int {
+						if a.Score > b.Score {
+							return -1
+						}
+						if a.Score < b.Score {
+							return 1
+						}
+						return bytes.Compare(a.ID, b.ID)
+					})
+					matches := make([][]collCell, 0, min(vecSpec.TopK, len(vResp.Results)))
+					var fastResultBytes int64
+					fastErr := error(nil)
+					for _, hit := range vResp.Results {
+						var cells []collCell
+						if incDocs {
+							var derr error
+							cells, derr = cs.decodeStoredDocumentForEntry(entry, hit.Document)
+							if derr != nil {
+								fastErr = derr
+								break
+							}
+						}
+						if len(wirePreds) > 0 {
+							ok := true
+							for _, wp := range wirePreds {
+								if !evalWirePredCell(entry.spec.Columns[wp.colIdx].Type, cells[wp.colIdx], wp.op, wp.litType, wp.i64, wp.f64, wp.b, wp.str) {
+									ok = false
+									break
+								}
+							}
+							if !ok {
+								continue
+							}
+						}
+						if projNeedsVec && len(docFetchOpts.ExcludePaths) > 0 {
+							rawFull, gerr := entry.col.Get(hit.ID)
+							if gerr != nil {
+								fastErr = gerr
+								break
+							}
+							cells, fastErr = cs.decodeStoredDocumentForEntry(entry, rawFull)
+							if fastErr != nil {
+								break
+							}
+						}
+						row := make([]collCell, len(projCols))
+						for i, ci := range projCols {
+							if ci == collColScore {
+								row[i] = collCell{f64: vectorScoreToDistance(hit.Score, vecMetric)}
+							} else if !incDocs && ci == entry.spec.PKIdx {
+								pkCell, perr := decodePKBytes(pkCol.Type, hit.ID)
+								if perr != nil {
+									fastErr = perr
+									break
+								}
+								row[i] = pkCell
+							} else {
+								row[i] = cells[ci]
+							}
+						}
+						if fastErr != nil {
+							break
+						}
+						rowBytes := int64(len(row)) * 32
+						for _, cell := range row {
+							rowBytes += int64(len(cell.str) + len(cell.raw) + len(cell.vec)*4)
+						}
+						fastResultBytes += rowBytes
+						if collMaxQueryResultBytes > 0 && fastResultBytes > collMaxQueryResultBytes {
+							return nil, fmt.Errorf("ERR_QUERY_LIMIT: query result exceeded %d byte limit", collMaxQueryResultBytes)
+						}
+						matches = append(matches, row)
+						if len(matches) >= vecSpec.TopK {
+							break
+						}
+					}
+					if fastErr == nil && (len(matches) >= vecSpec.TopK || len(vResp.Results) < searchTopK) {
+						resultRows = matches
+						vecFastDone = true
+					}
+				}
+			}
+		}
+	}
+
 	// Special correctness path for vector search with an UNINDEXED WHERE filter:
 	// pre-filter document IDs via TreeDB/query, then execute SearchVectorIndexFiltered
 	// (with automatic RebuildVectorIndex fallback if online delta exceeded) so filtered
 	// top-K NEVER starves on selective unindexed predicates!
-	if isVector && filterExpr != nil && len(explain.PushedPredicates) < numPreds {
+	if vecFastDone {
+		// Already satisfied by cached VectorIndexSearcher fast path.
+	} else if isVector && filterExpr != nil && len(explain.PushedPredicates) < numPreds {
 		idPlan := query.QueryPlan{
 			CollectionName: entry.spec.Store,
 			Filter:         filterExpr,
@@ -3086,32 +3499,36 @@ func (cs *collSession) handleQueryOpen(p []byte, out []byte) ([]byte, error) {
 			return nil, aerr
 		}
 		if allowN > 0 {
+			needDocs := false
+			for _, ci := range projCols {
+				if ci != collColScore && ci != entry.spec.PKIdx {
+					needDocs = true
+					break
+				}
+			}
 			vecOpts := collections.VectorIndexSearchOptions{
 				Context:          ctx,
 				IndexName:        entry.vectorIndexName,
 				Query:            vecSpec.Query,
 				TopK:             vecSpec.TopK,
-				IncludeDocuments: true,
+				IncludeDocuments: needDocs,
 			}
 			vResp, verr := entry.col.SearchVectorIndexFiltered(ctx, vecOpts, allowSet)
 			if verr != nil && errors.Is(verr, collections.ErrVectorIndexSearchUnavailable) {
 				if rberr := rebuildVectorIndexUnderLock(); rberr != nil {
-					if strings.HasPrefix(rberr.Error(), "ERR_UNSUPPORTED:") || strings.HasPrefix(rberr.Error(), "ERR_CONFLICT:") {
-						return nil, rberr
+					return nil, rberr
+				}
+				if !explicit && entry.version.Load() != preVer {
+					allowSet, allowN, aerr = loadAllowSet()
+					if aerr != nil {
+						return nil, aerr
 					}
+				}
+				if allowN == 0 {
+					vResp = collections.VectorIndexSearchResponse{}
+					verr = nil
 				} else {
-					if !explicit && entry.version.Load() != preVer {
-						allowSet, allowN, aerr = loadAllowSet()
-						if aerr != nil {
-							return nil, aerr
-						}
-					}
-					if allowN == 0 {
-						vResp = collections.VectorIndexSearchResponse{}
-						verr = nil
-					} else {
-						vResp, verr = entry.col.SearchVectorIndexFiltered(ctx, vecOpts, allowSet)
-					}
+					vResp, verr = entry.col.SearchVectorIndexFiltered(ctx, vecOpts, allowSet)
 				}
 			}
 			if verr != nil {
@@ -3130,19 +3547,24 @@ func (cs *collSession) handleQueryOpen(p []byte, out []byte) ([]byte, error) {
 			})
 			resultRows = make([][]collCell, 0, len(vResp.Results))
 			for _, hit := range vResp.Results {
-				fullCells, derr := cs.decodeStoredDocumentForEntry(entry, hit.Document)
-				if derr != nil {
-					return nil, derr
+				var fullCells []collCell
+				if needDocs {
+					var derr error
+					fullCells, derr = cs.decodeStoredDocumentForEntry(entry, hit.Document)
+					if derr != nil {
+						return nil, derr
+					}
 				}
 				row := make([]collCell, len(projCols))
 				for i, ci := range projCols {
 					if ci == collColScore {
-						// Compute exact float64 distance matching metric for consistency.
-						dist, distErr := exactVectorDistance(fullCells[vecColIndexByName(entry.spec, entry.spec.VectorCol)].vec, vecSpec.Query, vecMetric)
-						if distErr != nil {
-							return nil, distErr
+						row[i] = collCell{f64: vectorScoreToDistance(hit.Score, vecMetric)}
+					} else if !needDocs && ci == entry.spec.PKIdx {
+						pkCell, perr := decodePKBytes(pkCol.Type, hit.ID)
+						if perr != nil {
+							return nil, perr
 						}
-						row[i] = collCell{f64: dist}
+						row[i] = pkCell
 					} else {
 						row[i] = fullCells[ci]
 					}
@@ -3154,12 +3576,9 @@ func (cs *collSession) handleQueryOpen(p []byte, out []byte) ([]byte, error) {
 		res, eerr := cp.Execute(ctx)
 		if eerr != nil && isVector && errors.Is(eerr, collections.ErrVectorIndexSearchUnavailable) {
 			if rberr := rebuildVectorIndexUnderLock(); rberr != nil {
-				if strings.HasPrefix(rberr.Error(), "ERR_UNSUPPORTED:") || strings.HasPrefix(rberr.Error(), "ERR_CONFLICT:") {
-					return nil, rberr
-				}
-			} else {
-				res, eerr = cp.Execute(ctx)
+				return nil, rberr
 			}
+			res, eerr = cp.Execute(ctx)
 		}
 		if eerr != nil {
 			return nil, mapQueryExecErr(eerr)
@@ -3341,6 +3760,134 @@ func vecColIndexByName(spec fdwTableSpec, name string) int {
 		}
 	}
 	return 0
+}
+
+func evalWirePredCell(colType byte, cell collCell, op byte, litType byte, li64 int64, lf64 float64, lb bool, lstr string) bool {
+	switch op {
+	case collPredIsNull:
+		return cell.isNull
+	case collPredIsNotNull:
+		return !cell.isNull
+	}
+	if cell.isNull {
+		return false
+	}
+	var cmp int
+	switch colType {
+	case colTypeInt8:
+		if litType != collLitInt64 {
+			return false
+		}
+		if cell.i64 < li64 {
+			cmp = -1
+		} else if cell.i64 > li64 {
+			cmp = 1
+		}
+	case colTypeInt4:
+		if litType != collLitInt64 {
+			return false
+		}
+		v := int64(cell.i32)
+		if v < li64 {
+			cmp = -1
+		} else if v > li64 {
+			cmp = 1
+		}
+	case colTypeFloat8:
+		var rhs float64
+		switch litType {
+		case collLitFloat64:
+			rhs = lf64
+		case collLitInt64:
+			rhs = float64(li64)
+		default:
+			return false
+		}
+		if cell.f64 < rhs {
+			cmp = -1
+		} else if cell.f64 > rhs {
+			cmp = 1
+		}
+	case colTypeBool:
+		if litType != collLitBool {
+			return false
+		}
+		if cell.b == lb {
+			cmp = 0
+		} else if !cell.b && lb {
+			cmp = -1
+		} else {
+			cmp = 1
+		}
+	case colTypeText:
+		if litType != collLitText {
+			return false
+		}
+		cmp = strings.Compare(cell.str, lstr)
+	default:
+		return false
+	}
+	switch op {
+	case collPredEq:
+		return cmp == 0
+	case collPredNeq:
+		return cmp != 0
+	case collPredLt:
+		return cmp < 0
+	case collPredLte:
+		return cmp <= 0
+	case collPredGt:
+		return cmp > 0
+	case collPredGte:
+		return cmp >= 0
+	default:
+		return false
+	}
+}
+
+func rebuildEntryVectorIndexLocked(ctx context.Context, entry *collEntry) error {
+	entry.closeVectorSearcherLocked()
+	const maxRebuildAttempts = 3
+	var rberr error
+	for attempt := 0; attempt < maxRebuildAttempts; attempt++ {
+		if ferr := entry.col.Flush(); ferr != nil {
+			return ferr
+		}
+		_, rberr = entry.col.RebuildVectorIndex(entry.vectorIndexName)
+		if rberr == nil {
+			break
+		}
+		if !strings.Contains(rberr.Error(), "diff=manifest_progress") &&
+			!errors.Is(rberr, collections.ErrConcurrentMutation) {
+			return rberr
+		}
+	}
+	if rberr != nil {
+		return rberr
+	}
+	// Reclaim stale/retry column asset (.tca) segments after RebuildVectorIndex.
+	_, _ = entry.col.ColumnAssetGC(ctx, collections.ColumnAssetGCOptions{})
+	return nil
+}
+
+func (cs *collSession) handleRebuildVectorIndex(p []byte, out []byte) ([]byte, error) {
+	if len(p) != 4 {
+		return nil, errBadRequest
+	}
+	handle := le.Uint32(p[:4])
+	entry, err := cs.lookupHandle(handle)
+	if err != nil {
+		return nil, err
+	}
+	if entry.vectorIndexName == "" {
+		return nil, errors.New("ERR_UNSUPPORTED: table has no vector index")
+	}
+	entry.mu.Lock()
+	defer entry.mu.Unlock()
+	if err := rebuildEntryVectorIndexLocked(context.Background(), entry); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func vectorScoreToDistance(score float64, metric collections.VectorMetric) float64 {

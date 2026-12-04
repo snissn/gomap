@@ -938,20 +938,30 @@ func fillTypedColumnAdapterBatchFromDeclaredRows(
 			return fmt.Errorf("collections: typed-column adapter row %d field %q: row[%d] values=%d columns=%d", rowIdx, columns[0].Field.Path, rowIdx, len(rows[rowIdx].Values), allColCount)
 		}
 	}
-	for columnIdx := range columns {
+	type columnBatchWriteBack struct {
+		colName  string
+		dense    *typedcolumn.RawDenseFixedWidth
+		fixed    *typedcolumn.FixedBytesRows
+		packed   *typedcolumn.PackedUintRows
+		u32List  *typedcolumn.RawUint32OffsetsList
+		bytesCol *typedcolumn.RawBytesOffsets
+	}
+	fillOneColumn := func(columnIdx int) (columnBatchWriteBack, error) {
+		var wb columnBatchWriteBack
 		column := columns[columnIdx]
 		valueIdx := valueIndexes[columnIdx]
 		if valueIdx < 0 || valueIdx >= allColCount {
-			return fmt.Errorf("collections: typed-column adapter row 0 field %q: value index=%d outside columns=%d", column.Field.Path, valueIdx, allColCount)
+			return wb, fmt.Errorf("collections: typed-column adapter row 0 field %q: value index=%d outside columns=%d", column.Field.Path, valueIdx, allColCount)
 		}
 		colName := column.Definition.Name
+		wb.colName = colName
 		switch column.Definition.Type {
 		case typedcolumn.ColumnTypeFloat32:
 			dst := batch.Float32Columns[colName]
 			for rowIdx := 0; rowIdx < rowCount; rowIdx++ {
 				encoded, err := encodeTypedColumnAdapterNativeFloat32Value(column, rows[rowIdx].Values[valueIdx])
 				if err != nil {
-					return fmt.Errorf("collections: typed-column adapter row %d field %q: %w", rowIdx, column.Field.Path, err)
+					return wb, fmt.Errorf("collections: typed-column adapter row %d field %q: %w", rowIdx, column.Field.Path, err)
 				}
 				dst[rowIdx] = encoded
 			}
@@ -960,7 +970,7 @@ func fillTypedColumnAdapterBatchFromDeclaredRows(
 			for rowIdx := 0; rowIdx < rowCount; rowIdx++ {
 				encoded, err := encodeTypedColumnAdapterNativeFloat64Value(column, rows[rowIdx].Values[valueIdx])
 				if err != nil {
-					return fmt.Errorf("collections: typed-column adapter row %d field %q: %w", rowIdx, column.Field.Path, err)
+					return wb, fmt.Errorf("collections: typed-column adapter row %d field %q: %w", rowIdx, column.Field.Path, err)
 				}
 				dst[rowIdx] = encoded
 			}
@@ -968,7 +978,7 @@ func fillTypedColumnAdapterBatchFromDeclaredRows(
 			dst := batch.Float32Vectors[colName]
 			for rowIdx := 0; rowIdx < rowCount; rowIdx++ {
 				if err := encodeTypedColumnAdapterFloat32VectorValue(dst, rowIdx, column, rows[rowIdx].Values[valueIdx]); err != nil {
-					return fmt.Errorf("collections: typed-column adapter row %d field %q: %w", rowIdx, column.Field.Path, err)
+					return wb, fmt.Errorf("collections: typed-column adapter row %d field %q: %w", rowIdx, column.Field.Path, err)
 				}
 			}
 		case typedcolumn.ColumnTypeUint8Vector, typedcolumn.ColumnTypeInt8Vector,
@@ -980,46 +990,46 @@ func fillTypedColumnAdapterBatchFromDeclaredRows(
 			dense := batch.DenseFixedWidthVectors[colName]
 			for rowIdx := 0; rowIdx < rowCount; rowIdx++ {
 				if err := encodeTypedColumnAdapterDenseNumericVectorValue(dense, rowIdx, column, rows[rowIdx].Values[valueIdx]); err != nil {
-					return fmt.Errorf("collections: typed-column adapter row %d field %q: %w", rowIdx, column.Field.Path, err)
+					return wb, fmt.Errorf("collections: typed-column adapter row %d field %q: %w", rowIdx, column.Field.Path, err)
 				}
 			}
-			batch.DenseFixedWidthVectors[colName] = dense
+			wb.dense = &dense
 		case typedcolumn.ColumnTypeFixedBytes:
 			fixed := batch.FixedBytesColumns[colName]
 			for rowIdx := 0; rowIdx < rowCount; rowIdx++ {
 				if err := encodeTypedColumnAdapterFixedBytesValue(fixed, rowIdx, column, rows[rowIdx].Values[valueIdx]); err != nil {
-					return fmt.Errorf("collections: typed-column adapter row %d field %q: %w", rowIdx, column.Field.Path, err)
+					return wb, fmt.Errorf("collections: typed-column adapter row %d field %q: %w", rowIdx, column.Field.Path, err)
 				}
 			}
-			batch.FixedBytesColumns[colName] = fixed
+			wb.fixed = &fixed
 		case typedcolumn.ColumnTypePackedBitVector, typedcolumn.ColumnTypePackedUint2Vector, typedcolumn.ColumnTypePackedUint4Vector:
 			packed := batch.PackedUintColumns[colName]
 			for rowIdx := 0; rowIdx < rowCount; rowIdx++ {
 				if err := encodeTypedColumnAdapterPackedUintVectorValue(packed, rowIdx, column, rows[rowIdx].Values[valueIdx]); err != nil {
-					return fmt.Errorf("collections: typed-column adapter row %d field %q: %w", rowIdx, column.Field.Path, err)
+					return wb, fmt.Errorf("collections: typed-column adapter row %d field %q: %w", rowIdx, column.Field.Path, err)
 				}
 			}
-			batch.PackedUintColumns[colName] = packed
+			wb.packed = &packed
 		case typedcolumn.ColumnTypeUint32List:
 			list := batch.Uint32OffsetsLists[colName]
 			for rowIdx := 0; rowIdx < rowCount; rowIdx++ {
 				updated, err := encodeTypedColumnAdapterUint32ListValue(list, rowIdx, column, rows[rowIdx].Values[valueIdx])
 				if err != nil {
-					return fmt.Errorf("collections: typed-column adapter row %d field %q: %w", rowIdx, column.Field.Path, err)
+					return wb, fmt.Errorf("collections: typed-column adapter row %d field %q: %w", rowIdx, column.Field.Path, err)
 				}
 				list = updated
 			}
-			batch.Uint32OffsetsLists[colName] = list
+			wb.u32List = &list
 		case typedcolumn.ColumnTypeBytes:
 			bytesColumn := batch.BytesColumns[colName]
 			for rowIdx := 0; rowIdx < rowCount; rowIdx++ {
 				updated, err := encodeTypedColumnAdapterBytesValue(bytesColumn, rowIdx, column, rows[rowIdx].Values[valueIdx])
 				if err != nil {
-					return fmt.Errorf("collections: typed-column adapter row %d field %q: %w", rowIdx, column.Field.Path, err)
+					return wb, fmt.Errorf("collections: typed-column adapter row %d field %q: %w", rowIdx, column.Field.Path, err)
 				}
 				bytesColumn = updated
 			}
-			batch.BytesColumns[colName] = bytesColumn
+			wb.bytesCol = &bytesColumn
 		case typedcolumn.ColumnTypeInt8,
 			typedcolumn.ColumnTypeUint8,
 			typedcolumn.ColumnTypeInt16,
@@ -1031,7 +1041,7 @@ func fillTypedColumnAdapterBatchFromDeclaredRows(
 			typedcolumn.ColumnTypeBFloat16:
 			for rowIdx := 0; rowIdx < rowCount; rowIdx++ {
 				if err := encodeTypedColumnAdapterPrimitiveScalarValue(batch, rowIdx, column, rows[rowIdx].Values[valueIdx]); err != nil {
-					return fmt.Errorf("collections: typed-column adapter row %d field %q: %w", rowIdx, column.Field.Path, err)
+					return wb, fmt.Errorf("collections: typed-column adapter row %d field %q: %w", rowIdx, column.Field.Path, err)
 				}
 			}
 		case typedcolumn.ColumnTypeAdjacencyList:
@@ -1040,16 +1050,16 @@ func fillTypedColumnAdapterBatchFromDeclaredRows(
 				for rowIdx := 0; rowIdx < rowCount; rowIdx++ {
 					updated, err := encodeTypedColumnAdapterAdjacencyOffsetsListValue(list, rowIdx, column, rows[rowIdx].Values[valueIdx])
 					if err != nil {
-						return fmt.Errorf("collections: typed-column adapter row %d field %q: %w", rowIdx, column.Field.Path, err)
+						return wb, fmt.Errorf("collections: typed-column adapter row %d field %q: %w", rowIdx, column.Field.Path, err)
 					}
 					list = updated
 				}
-				batch.Uint32OffsetsLists[colName] = list
+				wb.u32List = &list
 			} else {
 				dst := batch.Uint32Vectors[colName]
 				for rowIdx := 0; rowIdx < rowCount; rowIdx++ {
 					if err := encodeTypedColumnAdapterAdjacencyListValue(dst, rowIdx, column, rows[rowIdx].Values[valueIdx]); err != nil {
-						return fmt.Errorf("collections: typed-column adapter row %d field %q: %w", rowIdx, column.Field.Path, err)
+						return wb, fmt.Errorf("collections: typed-column adapter row %d field %q: %w", rowIdx, column.Field.Path, err)
 					}
 				}
 			}
@@ -1064,11 +1074,11 @@ func fillTypedColumnAdapterBatchFromDeclaredRows(
 					for rowIdx := 0; rowIdx < rowCount; rowIdx++ {
 						value := &rows[rowIdx].Values[valueIdx]
 						if value.Type != wantType {
-							return fmt.Errorf("collections: typed-column adapter row %d field %q: %w", rowIdx, column.Field.Path, validateTypedColumnAdapterDeclaredValue(column, *value))
+							return wb, fmt.Errorf("collections: typed-column adapter row %d field %q: %w", rowIdx, column.Field.Path, validateTypedColumnAdapterDeclaredValue(column, *value))
 						}
 						if !value.Present {
 							if !value.Null {
-								return fmt.Errorf("collections: typed-column adapter row %d field %q: %w", rowIdx, column.Field.Path, validateTypedColumnAdapterDeclaredValue(column, *value))
+								return wb, fmt.Errorf("collections: typed-column adapter row %d field %q: %w", rowIdx, column.Field.Path, validateTypedColumnAdapterDeclaredValue(column, *value))
 							}
 							defaults[rowIdx] = true
 							continue
@@ -1083,12 +1093,12 @@ func fillTypedColumnAdapterBatchFromDeclaredRows(
 					for rowIdx := 0; rowIdx < rowCount; rowIdx++ {
 						value := &rows[rowIdx].Values[valueIdx]
 						if value.Type != wantType || !value.Present || value.Null {
-							return fmt.Errorf("collections: typed-column adapter row %d field %q: %w", rowIdx, column.Field.Path, validateTypedColumnAdapterDeclaredValue(column, *value))
+							return wb, fmt.Errorf("collections: typed-column adapter row %d field %q: %w", rowIdx, column.Field.Path, validateTypedColumnAdapterDeclaredValue(column, *value))
 						}
 						dst[rowIdx] = state.temporaryCode(value.String)
 					}
 				}
-				continue
+				return wb, nil
 			}
 			if wantType == "int64" {
 				if column.Field.Nullable {
@@ -1097,11 +1107,11 @@ func fillTypedColumnAdapterBatchFromDeclaredRows(
 					for rowIdx := 0; rowIdx < rowCount; rowIdx++ {
 						value := &rows[rowIdx].Values[valueIdx]
 						if value.Type != wantType {
-							return fmt.Errorf("collections: typed-column adapter row %d field %q: %w", rowIdx, column.Field.Path, validateTypedColumnAdapterDeclaredValue(column, *value))
+							return wb, fmt.Errorf("collections: typed-column adapter row %d field %q: %w", rowIdx, column.Field.Path, validateTypedColumnAdapterDeclaredValue(column, *value))
 						}
 						if !value.Present {
 							if !value.Null {
-								return fmt.Errorf("collections: typed-column adapter row %d field %q: %w", rowIdx, column.Field.Path, validateTypedColumnAdapterDeclaredValue(column, *value))
+								return wb, fmt.Errorf("collections: typed-column adapter row %d field %q: %w", rowIdx, column.Field.Path, validateTypedColumnAdapterDeclaredValue(column, *value))
 							}
 							defaults[rowIdx] = true
 							continue
@@ -1116,12 +1126,12 @@ func fillTypedColumnAdapterBatchFromDeclaredRows(
 					for rowIdx := 0; rowIdx < rowCount; rowIdx++ {
 						value := &rows[rowIdx].Values[valueIdx]
 						if value.Type != wantType || !value.Present || value.Null {
-							return fmt.Errorf("collections: typed-column adapter row %d field %q: %w", rowIdx, column.Field.Path, validateTypedColumnAdapterDeclaredValue(column, *value))
+							return wb, fmt.Errorf("collections: typed-column adapter row %d field %q: %w", rowIdx, column.Field.Path, validateTypedColumnAdapterDeclaredValue(column, *value))
 						}
 						dst[rowIdx] = value.Int64
 					}
 				}
-				continue
+				return wb, nil
 			}
 			if column.Field.Nullable {
 				nulls := batch.Nulls[colName]
@@ -1129,7 +1139,7 @@ func fillTypedColumnAdapterBatchFromDeclaredRows(
 				for rowIdx := 0; rowIdx < rowCount; rowIdx++ {
 					encoded, isNull, isDefault, err := encodeTypedColumnAdapterScalarValue(column, rows[rowIdx].Values[valueIdx])
 					if err != nil {
-						return fmt.Errorf("collections: typed-column adapter row %d field %q: %w", rowIdx, column.Field.Path, err)
+						return wb, fmt.Errorf("collections: typed-column adapter row %d field %q: %w", rowIdx, column.Field.Path, err)
 					}
 					dst[rowIdx] = encoded
 					nulls[rowIdx] = isNull
@@ -1139,12 +1149,65 @@ func fillTypedColumnAdapterBatchFromDeclaredRows(
 				for rowIdx := 0; rowIdx < rowCount; rowIdx++ {
 					encoded, _, _, err := encodeTypedColumnAdapterScalarValue(column, rows[rowIdx].Values[valueIdx])
 					if err != nil {
-						return fmt.Errorf("collections: typed-column adapter row %d field %q: %w", rowIdx, column.Field.Path, err)
+						return wb, fmt.Errorf("collections: typed-column adapter row %d field %q: %w", rowIdx, column.Field.Path, err)
 					}
 					dst[rowIdx] = encoded
 				}
 			}
 		}
+		return wb, nil
+	}
+	applyWriteBack := func(wb columnBatchWriteBack) {
+		if wb.dense != nil {
+			batch.DenseFixedWidthVectors[wb.colName] = *wb.dense
+		}
+		if wb.fixed != nil {
+			batch.FixedBytesColumns[wb.colName] = *wb.fixed
+		}
+		if wb.packed != nil {
+			batch.PackedUintColumns[wb.colName] = *wb.packed
+		}
+		if wb.u32List != nil {
+			batch.Uint32OffsetsLists[wb.colName] = *wb.u32List
+		}
+		if wb.bytesCol != nil {
+			batch.BytesColumns[wb.colName] = *wb.bytesCol
+		}
+	}
+	if len(columns) > 1 && rowCount >= 1024 && runtime.GOMAXPROCS(0) > 1 {
+		workers := min(runtime.GOMAXPROCS(0), len(columns))
+		writeBacks := make([]columnBatchWriteBack, len(columns))
+		errs := make([]error, len(columns))
+		colCh := make(chan int, len(columns))
+		for i := range columns {
+			colCh <- i
+		}
+		close(colCh)
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for w := 0; w < workers; w++ {
+			go func() {
+				defer wg.Done()
+				for colIdx := range colCh {
+					writeBacks[colIdx], errs[colIdx] = fillOneColumn(colIdx)
+				}
+			}()
+		}
+		wg.Wait()
+		for i := range columns {
+			if errs[i] != nil {
+				return errs[i]
+			}
+			applyWriteBack(writeBacks[i])
+		}
+		return nil
+	}
+	for columnIdx := range columns {
+		wb, err := fillOneColumn(columnIdx)
+		if err != nil {
+			return err
+		}
+		applyWriteBack(wb)
 	}
 	return nil
 }
@@ -5666,7 +5729,6 @@ func typedColumnDenseParallelWorkers(blocks, rows int) int {
 		return 0
 	}
 	workers := min(procs, blocks)
-	workers = min(workers, typedColumnDenseParallelMaxWorkers)
 	if workers < 2 {
 		return 0
 	}
@@ -7412,10 +7474,7 @@ func (s *typedColumnAdapterStringDictionaryBuildState) sortedDictionaryAndRecode
 }
 
 func finalizeTypedColumnAdapterStringDictionaries(opts typedColumnAdapterOptions, columns []typedColumnAdapterColumn, states []*typedColumnAdapterStringDictionaryBuildState, batch typedcolumn.Batch) error {
-	for i := range columns {
-		if i >= len(states) || states[i] == nil {
-			continue
-		}
+	finalizeOne := func(i int) error {
 		dict, sortedValues, temporaryToFinal, isIdentity := states[i].sortedDictionaryAndRecode()
 		if err := recodeTypedColumnAdapterStringBatchColumn(columns[i], batch, temporaryToFinal, isIdentity); err != nil {
 			return err
@@ -7433,6 +7492,44 @@ func finalizeTypedColumnAdapterStringDictionaries(opts typedColumnAdapterOptions
 			columns[i].DictionaryValuesByCode = sortedValues
 		}
 		columns[i].Definition.Cardinality = uint32(len(dict))
+		return nil
+	}
+	var dictColIdxs []int
+	for i := range columns {
+		if i < len(states) && states[i] != nil {
+			dictColIdxs = append(dictColIdxs, i)
+		}
+	}
+	if len(dictColIdxs) > 1 && batch.Rows >= 1024 && runtime.GOMAXPROCS(0) > 1 {
+		workers := min(runtime.GOMAXPROCS(0), len(dictColIdxs))
+		errs := make([]error, len(dictColIdxs))
+		workCh := make(chan int, len(dictColIdxs))
+		for pos := range dictColIdxs {
+			workCh <- pos
+		}
+		close(workCh)
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for w := 0; w < workers; w++ {
+			go func() {
+				defer wg.Done()
+				for pos := range workCh {
+					errs[pos] = finalizeOne(dictColIdxs[pos])
+				}
+			}()
+		}
+		wg.Wait()
+		for _, err := range errs {
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	for _, i := range dictColIdxs {
+		if err := finalizeOne(i); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -9709,4 +9806,539 @@ func typedColumnAdapterFloat64View(mgr *mappedresource.Manager, h *mappedresourc
 
 func typedColumnAdapterUint32View(mgr *mappedresource.Manager, h *mappedresource.Handle) ([]uint32, error) {
 	return mgr.Uint32View(h)
+}
+
+// typedColumnAdapterParseProjectedPart parses a raw typed_column_part payload
+// and returns the decoded adapter part (without scanning row locators) plus
+// its row and granule counts. Kept in typed_column_adapter.go so the
+// typedcolumn import stays inside the approved #1754 adapter seam.
+func typedColumnAdapterParseProjectedPart(
+	adapterOpts typedColumnAdapterOptions,
+	raw []byte,
+) (*typedColumnAdapterPart, int, int, error) {
+	image, err := typedcolumn.ParseColumnPartImage(raw)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	part, err := typedColumnAdapterPartFromImageWithoutRowLocators(adapterOpts, image)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	return part, part.Part.Descriptor.RowCount, len(part.Part.Descriptor.Granules), nil
+}
+
+// typedColumnAdapterDecodeProjectedBatch decodes only the requested columns of
+// part into batch, reusing worker-local ScanProjectedInto buffers and
+// pre-converting dictionary strings to []byte once per part.
+func typedColumnAdapterDecodeProjectedBatch(
+	part *typedColumnAdapterPart,
+	names []string,
+	fields []TypedStorageField,
+	scanDst map[string][]int64,
+	scanColNames *[]string,
+	batch *ProjectedColumnBatch,
+) error {
+	scanner := part.Part.NewScanner()
+	rowCount := batch.Rows
+
+	batchNames := (*scanColNames)[:0]
+	for i, name := range names {
+		field := fields[i]
+		if field.Nullable {
+			continue
+		}
+		col, ok := part.columnByName(name)
+		if !ok {
+			return fmt.Errorf("collections: columnar scan missing column %q", name)
+		}
+		switch field.ValueType {
+		case ColumnStoreValueInt64, ColumnStoreValueBool:
+			batchNames = append(batchNames, col.Definition.Name)
+		case ColumnStoreValueString:
+			if field.Dictionary && col.Definition.Encoding == typedcolumn.EncodingLowCardinalityUint32 {
+				batchNames = append(batchNames, col.Definition.Name)
+			}
+		}
+	}
+	*scanColNames = batchNames
+
+	var scanned typedcolumn.ProjectedScanResult
+	if len(batchNames) > 0 {
+		var err error
+		scanned, err = scanner.ScanProjectedInto(scanDst, batchNames)
+		if err != nil {
+			return err
+		}
+	}
+
+	for i, name := range names {
+		field := fields[i]
+		col, ok := part.columnByName(name)
+		if !ok {
+			return fmt.Errorf("collections: columnar scan missing column %q", name)
+		}
+		prev := batch.Columns[i]
+		dst := ProjectedColumnSlice{
+			Name: name,
+			Kind: projectedColumnKindForValueType(field.ValueType),
+		}
+
+		if !field.Nullable {
+			switch field.ValueType {
+			case ColumnStoreValueInt64:
+				dst.Int64s = scanned.Columns[col.Definition.Name]
+				batch.Columns[i] = dst
+				continue
+
+			case ColumnStoreValueBool:
+				raw := scanned.Columns[col.Definition.Name]
+				bools := prev.Bools
+				if cap(bools) < len(raw) {
+					bools = make([]bool, len(raw))
+				} else {
+					bools = bools[:len(raw)]
+				}
+				for r, v := range raw {
+					bools[r] = v != 0
+				}
+				dst.Bools = bools
+				batch.Columns[i] = dst
+				continue
+
+			case ColumnStoreValueString:
+				if field.Dictionary && col.Definition.Encoding == typedcolumn.EncodingLowCardinalityUint32 {
+					maxCode := int64(-1)
+					for _, code := range col.Dictionary {
+						if code > maxCode {
+							maxCode = code
+						}
+					}
+					if maxCode >= 0 && maxCode < int64(len(col.Dictionary))*2+1024 {
+						dict := prev.Dict
+						dictBytes := prev.DictBytes
+						need := int(maxCode + 1)
+						if cap(dict) < need {
+							dict = make([]string, need)
+							dictBytes = make([][]byte, need)
+						} else {
+							dict = dict[:need]
+							dictBytes = dictBytes[:need]
+							clear(dict)
+							clear(dictBytes)
+						}
+						for s, code := range col.Dictionary {
+							if code >= 0 && code <= maxCode {
+								dict[code] = s
+								dictBytes[code] = []byte(s)
+							}
+						}
+						dst.Dict = dict
+						dst.DictBytes = dictBytes
+						dst.DictCodes = scanned.Columns[col.Definition.Name]
+						batch.Columns[i] = dst
+						continue
+					}
+				}
+				if col.Definition.Encoding == typedcolumn.EncodingRawBytesOffsets {
+					bc, err := part.Part.BytesColumn(col.Definition.Name, nil, nil)
+					if err != nil {
+						return err
+					}
+					strs := prev.Strings
+					if cap(strs) < bc.Rows {
+						strs = make([]string, bc.Rows)
+					} else {
+						strs = strs[:bc.Rows]
+					}
+					for r := 0; r < bc.Rows; r++ {
+						rowBytes, err := bc.Row(r)
+						if err != nil {
+							return err
+						}
+						strs[r] = string(rowBytes)
+					}
+					dst.Strings = strs
+					batch.Columns[i] = dst
+					continue
+				}
+
+			case ColumnStoreValueBytes:
+				bc, err := part.Part.BytesColumn(col.Definition.Name, nil, nil)
+				if err != nil {
+					return err
+				}
+				out := prev.Bytes
+				if cap(out) < bc.Rows {
+					out = make([][]byte, bc.Rows)
+				} else {
+					out = out[:bc.Rows]
+				}
+				for r := 0; r < bc.Rows; r++ {
+					rowBytes, err := bc.Row(r)
+					if err != nil {
+						return err
+					}
+					out[r] = rowBytes
+				}
+				dst.Bytes = out
+				batch.Columns[i] = dst
+				continue
+			}
+		}
+
+		// Generic fallback for nullable columns, floats, narrow ints, or alternative encodings.
+		vals, err := part.scanColumnValues(col.Definition.Name)
+		if err != nil {
+			return err
+		}
+		if len(vals) != rowCount {
+			return fmt.Errorf("collections: columnar scan column %q rows=%d want %d", name, len(vals), rowCount)
+		}
+		valid := make([]bool, rowCount)
+		missing := make([]bool, rowCount)
+		allValid := true
+		anyMissing := false
+		switch field.ValueType {
+		case ColumnStoreValueInt64, ColumnStoreValueInt32, ColumnStoreValueInt16, ColumnStoreValueInt8,
+			ColumnStoreValueUint64, ColumnStoreValueUint32, ColumnStoreValueUint16, ColumnStoreValueUint8:
+			ints := make([]int64, rowCount)
+			for r, v := range vals {
+				if !v.Present {
+					allValid = false
+					anyMissing = true
+					missing[r] = true
+					continue
+				}
+				if v.Null {
+					allValid = false
+					continue
+				}
+				valid[r] = true
+				switch field.ValueType {
+				case ColumnStoreValueInt64:
+					ints[r] = v.Int64
+				case ColumnStoreValueInt32:
+					ints[r] = int64(v.Int32)
+				case ColumnStoreValueInt16:
+					ints[r] = int64(v.Int16)
+				case ColumnStoreValueInt8:
+					ints[r] = int64(v.Int8)
+				case ColumnStoreValueUint64:
+					// query.Value represents integers as signed int64; fail closed if a uint64 exceeds MaxInt64.
+					if v.Uint64 > math.MaxInt64 {
+						return fmt.Errorf("%w: uint64 value %d in column %q exceeds int64 range", ErrColumnQueryPlanUnsupported, v.Uint64, name)
+					}
+					ints[r] = int64(v.Uint64)
+				case ColumnStoreValueUint32:
+					ints[r] = int64(v.Uint32)
+				case ColumnStoreValueUint16:
+					ints[r] = int64(v.Uint16)
+				case ColumnStoreValueUint8:
+					ints[r] = int64(v.Uint8)
+				}
+			}
+			dst.Kind = ProjectedColumnInt64
+			dst.Int64s = ints
+		case ColumnStoreValueDouble, ColumnStoreValueFloat32:
+			flts := make([]float64, rowCount)
+			for r, v := range vals {
+				if !v.Present {
+					allValid = false
+					anyMissing = true
+					missing[r] = true
+					continue
+				}
+				if v.Null {
+					allValid = false
+					continue
+				}
+				valid[r] = true
+				if field.ValueType == ColumnStoreValueFloat32 {
+					flts[r] = float64(v.Float32)
+				} else {
+					flts[r] = v.Double
+				}
+			}
+			dst.Kind = ProjectedColumnFloat64
+			dst.Float64s = flts
+		case ColumnStoreValueBool:
+			bools := make([]bool, rowCount)
+			for r, v := range vals {
+				if !v.Present {
+					allValid = false
+					anyMissing = true
+					missing[r] = true
+					continue
+				}
+				if v.Null {
+					allValid = false
+					continue
+				}
+				valid[r] = true
+				bools[r] = v.Bool
+			}
+			dst.Bools = bools
+		case ColumnStoreValueString:
+			strs := make([]string, rowCount)
+			for r, v := range vals {
+				if !v.Present {
+					allValid = false
+					anyMissing = true
+					missing[r] = true
+					continue
+				}
+				if v.Null {
+					allValid = false
+					continue
+				}
+				valid[r] = true
+				strs[r] = v.String
+			}
+			dst.Strings = strs
+		case ColumnStoreValueBytes:
+			out := make([][]byte, rowCount)
+			for r, v := range vals {
+				if !v.Present {
+					allValid = false
+					anyMissing = true
+					missing[r] = true
+					continue
+				}
+				if v.Null {
+					allValid = false
+					continue
+				}
+				valid[r] = true
+				out[r] = v.Bytes
+			}
+			dst.Bytes = out
+		}
+		if !allValid {
+			dst.Valid = valid
+		}
+		if anyMissing {
+			dst.Missing = missing
+		}
+		batch.Columns[i] = dst
+	}
+	return nil
+}
+
+// typedColumnAdapterInt64Stats returns the persisted int64 ColumnStats for
+// columnName if present on part.
+func typedColumnAdapterInt64Stats(part *typedColumnAdapterPart, columnName string) (typedcolumn.Int64ColumnStats, bool) {
+	if part == nil || part.Part == nil {
+		return typedcolumn.Int64ColumnStats{}, false
+	}
+	return part.Part.ColumnStats.Int64Column(columnName)
+}
+
+// typedColumnAdapterPartMatchesZone evaluates conjunctive ColumnZonePredicates
+// and an optional dynamic ColumnTopKBound against part metadata (ColumnStats
+// Min/Max, block Granule Min/Max, and string Dictionary vocabularies) BEFORE
+// decoding any column payload. Returning true is always safe.
+func typedColumnAdapterPartMatchesZone(
+	part *typedColumnAdapterPart,
+	preds []ColumnZonePredicate,
+	topKBound *ColumnTopKBound,
+) bool {
+	if part == nil || part.Part == nil {
+		return true
+	}
+	for _, pred := range preds {
+		if pred.IsString {
+			col, ok := part.columnByName(pred.Column)
+			if !ok || !col.Field.Dictionary || col.Field.Nullable || len(col.Dictionary) == 0 {
+				continue
+			}
+			matched := false
+			for s := range col.Dictionary {
+				var okMatch bool
+				switch pred.Op {
+				case ColumnZoneOpEq:
+					okMatch = s == pred.StrVal
+				case ColumnZoneOpNeq:
+					okMatch = s != pred.StrVal
+				case ColumnZoneOpIn:
+					for _, cand := range pred.StrSet {
+						if s == cand {
+							okMatch = true
+							break
+						}
+					}
+					if pred.Negated {
+						okMatch = !okMatch
+					}
+				case ColumnZoneOpLike:
+					okMatch = matchSimpleLike(s, pred.StrVal, pred.CaseInsensitive)
+					if pred.Negated {
+						okMatch = !okMatch
+					}
+				default:
+					okMatch = true
+				}
+				if okMatch {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				return false
+			}
+			continue
+		}
+
+		// Integer zone check via ColumnStats (primary) or block Granule Min/Max.
+		// Restrict strictly to logical integer columns (never bool or dict-string codes).
+		colMeta, hasColMeta := part.columnByName(pred.Column)
+		if !hasColMeta || projectedColumnKindForValueType(colMeta.Field.ValueType) != ProjectedColumnInt64 {
+			continue
+		}
+		hasRange := false
+		var minV, maxV int64
+		var nullCount int
+		if st, ok := part.Part.ColumnStats.Int64Column(pred.Column); ok && st.HasMinMax {
+			hasRange = true
+			minV = st.Min
+			maxV = st.Max
+			nullCount = st.NullCount
+		} else if pc, ok := part.Part.Columns[pred.Column]; ok && len(pc.Blocks) > 0 {
+			allHave := true
+			for bi, blk := range pc.Blocks {
+				if !blk.Granule.HasMinMax {
+					allHave = false
+					break
+				}
+				nullCount += blk.Granule.NullCount
+				if bi == 0 {
+					minV = blk.Granule.Min
+					maxV = blk.Granule.Max
+				} else {
+					if blk.Granule.Min < minV {
+						minV = blk.Granule.Min
+					}
+					if blk.Granule.Max > maxV {
+						maxV = blk.Granule.Max
+					}
+				}
+			}
+			hasRange = allHave
+		}
+		if !hasRange {
+			continue
+		}
+		switch pred.Op {
+		case ColumnZoneOpEq:
+			if pred.IntVal < minV || pred.IntVal > maxV {
+				return false
+			}
+		case ColumnZoneOpNeq:
+			if minV == pred.IntVal && maxV == pred.IntVal && nullCount == 0 {
+				return false
+			}
+		case ColumnZoneOpLt:
+			if minV >= pred.IntVal {
+				return false
+			}
+		case ColumnZoneOpLte:
+			if minV > pred.IntVal {
+				return false
+			}
+		case ColumnZoneOpGt:
+			if maxV <= pred.IntVal {
+				return false
+			}
+		case ColumnZoneOpGte:
+			if maxV < pred.IntVal {
+				return false
+			}
+		case ColumnZoneOpIn:
+			if pred.Negated {
+				continue
+			}
+			anyIn := false
+			for _, v := range pred.IntSet {
+				if v >= minV && v <= maxV {
+					anyIn = true
+					break
+				}
+			}
+			if !anyIn {
+				return false
+			}
+		}
+	}
+
+	// Dynamic Top-K bound pruning: skip parts whose [Min, Max] cannot enter the heap.
+	// Require NullCount == 0 and ValueCount == Count (or all granules non-null) so
+	// neither NULL nor Missing rows can be pruned.
+	if boundVal, active := topKBound.Current(); active && topKBound.Column != "" {
+		colMeta, hasColMeta := part.columnByName(topKBound.Column)
+		if hasColMeta && projectedColumnKindForValueType(colMeta.Field.ValueType) == ProjectedColumnInt64 {
+			hasRange := false
+			var minV, maxV int64
+			if st, ok := part.Part.ColumnStats.Int64Column(topKBound.Column); ok && st.HasMinMax && st.NullCount == 0 && st.ValueCount == st.Count {
+				hasRange = true
+				minV = st.Min
+				maxV = st.Max
+			} else if pc, ok := part.Part.Columns[topKBound.Column]; ok && len(pc.Blocks) > 0 && !colMeta.Field.Nullable {
+				allHave := true
+				for bi, blk := range pc.Blocks {
+					if !blk.Granule.HasMinMax || blk.Granule.NullCount != 0 {
+						allHave = false
+						break
+					}
+					if bi == 0 {
+						minV = blk.Granule.Min
+						maxV = blk.Granule.Max
+					} else {
+						if blk.Granule.Min < minV {
+							minV = blk.Granule.Min
+						}
+						if blk.Granule.Max > maxV {
+							maxV = blk.Granule.Max
+						}
+					}
+				}
+				hasRange = allHave
+			}
+			if hasRange {
+				if topKBound.Desc {
+					// Keeping largest K values; if part Max < current worst in heap, skip!
+					if maxV < boundVal {
+						return false
+					}
+				} else {
+					// Keeping smallest K values; if part Min > current worst in heap, skip!
+					if minV > boundVal {
+						return false
+					}
+				}
+			}
+		}
+	}
+	return true
+}
+
+// typedColumnAdapterParseStatsOnly decodes ONLY the ColumnStats section of a
+// raw typed_column_part image without decoding descriptors, dictionaries, or
+// column data sections.
+func typedColumnAdapterParseStatsOnly(raw []byte) (typedcolumn.ColumnPartStats, int, bool, error) {
+	image, err := typedcolumn.ParseColumnPartImage(raw)
+	if err != nil {
+		return typedcolumn.ColumnPartStats{}, 0, false, err
+	}
+	section, ok, err := image.ColumnStatsSection()
+	if err != nil || !ok {
+		return typedcolumn.ColumnPartStats{}, image.Rows, false, err
+	}
+	end := section.Offset + section.Length
+	if section.Offset < 0 || section.Length < 0 || end > len(raw) {
+		return typedcolumn.ColumnPartStats{}, image.Rows, false, fmt.Errorf("collections: column stats section out of bounds")
+	}
+	stats, err := typedcolumn.DecodeColumnPartStatsSection(raw[section.Offset:end])
+	if err != nil {
+		return typedcolumn.ColumnPartStats{}, image.Rows, false, err
+	}
+	return stats, image.Rows, true, nil
 }

@@ -171,6 +171,7 @@ const (
 	CommandCountDocuments            CommandID = 78
 	CommandDistinct                  CommandID = 79
 	CommandEndRetrySessions          CommandID = 80
+	CommandRenameCollection          CommandID = 81
 )
 
 type DocumentFormat uint64

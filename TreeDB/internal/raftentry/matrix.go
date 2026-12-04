@@ -62,6 +62,7 @@ func AllCommandRowsV1() []CommandRowV1 {
 		nativewire.CommandCloseCollection,
 		nativewire.CommandDropCollection,
 		nativewire.CommandDropCollectionsByPrefix,
+		nativewire.CommandRenameCollection,
 		nativewire.CommandInsertBatch,
 		nativewire.CommandReplaceBatch,
 		nativewire.CommandDeleteBatch,
@@ -127,6 +128,7 @@ var commandRowsV1 = map[nativewire.CommandID]CommandRowV1{
 	nativewire.CommandDropTextIndex:           rejectedRow(nativewire.CommandDropTextIndex, "CommandDropTextIndex", "drop_text_index", "WAL-rejected", "future catalog text index drop", "future_rejected_v1", "local-only text index DDL has no accepted R3a command-WAL payload/recovery contract"),
 	nativewire.CommandDropCollection:          rejectedRow(nativewire.CommandDropCollection, "CommandDropCollection", "drop_collection", "WAL-supported", "CatalogDropCollection", "local_only_mutation_v1", "local-only collection drop lowers to CatalogDropCollectionV1"),
 	nativewire.CommandDropCollectionsByPrefix: rejectedRow(nativewire.CommandDropCollectionsByPrefix, "CommandDropCollectionsByPrefix", "drop_collections_by_prefix", "WAL-supported", "CatalogDropCollection", "local_only_mutation_v1", "local-only prefix collection drop lowers each drop to CatalogDropCollectionV1"),
+	nativewire.CommandRenameCollection:        rejectedRow(nativewire.CommandRenameCollection, "CommandRenameCollection", "rename_collection", "WAL-supported", "CatalogRenameCollection", "local_only_mutation_v1", "local-only collection rename lowers to CatalogRenameCollectionV1"),
 
 	nativewire.CommandInsertBatch:   acceptedRow(nativewire.CommandInsertBatch, "CommandInsertBatch", "insert_batch", "CollectionInsertBatchByID", "native-wire deterministic entry fixture", "accepted mutation widening slice; deterministic IDs/documents lower to collection command-WAL payload"),
 	nativewire.CommandReplaceBatch:  acceptedRow(nativewire.CommandReplaceBatch, "CommandReplaceBatch", "replace_batch", "CollectionUpdateBatchByID", "native-wire deterministic entry fixture", "accepted mutation widening slice; existing-only replacements lower to collection update command-WAL payload"),

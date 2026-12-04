@@ -2900,7 +2900,7 @@ func columnTypedColumnPhysicalQueryRequiredTypes(req ColumnPhysicalQueryRequest)
 		if err := add(req.ValueColumn, ColumnStoreValueInt64, "value"); err != nil {
 			return nil, err
 		}
-	case ColumnPhysicalQueryGroupMinInt64, ColumnPhysicalQueryGroupMaxInt64, ColumnPhysicalQueryGroupInt64Span:
+	case ColumnPhysicalQueryGroupMinInt64, ColumnPhysicalQueryGroupMaxInt64, ColumnPhysicalQueryGroupSumInt64, ColumnPhysicalQueryGroupInt64Span:
 		if err := add(req.GroupColumn, ColumnStoreValueString, "group"); err != nil {
 			return nil, err
 		}
@@ -6245,7 +6245,7 @@ func newColumnTypedColumnPhysicalQueryAccumulator(kind ColumnPhysicalQueryKind) 
 		acc.distinct = make(map[string]map[string]struct{})
 	case ColumnPhysicalQueryGroupHourCount:
 		acc.groupHours = make(map[string]map[int]int)
-	case ColumnPhysicalQueryGroupMinInt64, ColumnPhysicalQueryGroupMaxInt64:
+	case ColumnPhysicalQueryGroupMinInt64, ColumnPhysicalQueryGroupMaxInt64, ColumnPhysicalQueryGroupSumInt64:
 		acc.int64Values = make(map[string]int64)
 	case ColumnPhysicalQueryGroupInt64Span:
 		acc.int64Spans = make(map[string]columnPhysicalQuerySpan)
@@ -6318,6 +6318,20 @@ func (a *columnTypedColumnPhysicalQueryAccumulator) visit(req ColumnPhysicalQuer
 		if cur, ok := a.int64Values[key]; !ok || value > cur {
 			a.int64Values[key] = value
 		}
+	case ColumnPhysicalQueryGroupSumInt64:
+		key, value, err := typedColumnPhysicalQueryStringInt64At(values, req.GroupColumn, req.ValueColumn, rowIdx)
+		if err != nil {
+			return err
+		}
+		if cur, ok := a.int64Values[key]; !ok {
+			a.int64Values[key] = value
+		} else {
+			next, ok := addCheckedInt64(cur, value)
+			if !ok {
+				return ErrColumnInt64SumOverflow
+			}
+			a.int64Values[key] = next
+		}
 	case ColumnPhysicalQueryGroupInt64Span:
 		key, value, err := typedColumnPhysicalQueryStringInt64At(values, req.GroupColumn, req.ValueColumn, rowIdx)
 		if err != nil {
@@ -6378,7 +6392,7 @@ func (a *columnTypedColumnPhysicalQueryAccumulator) groups(req ColumnPhysicalQue
 				out = append(out, ColumnPhysicalQueryGroup{Key: key, Hour: hour, Count: count})
 			}
 		}
-	case ColumnPhysicalQueryGroupMinInt64, ColumnPhysicalQueryGroupMaxInt64:
+	case ColumnPhysicalQueryGroupMinInt64, ColumnPhysicalQueryGroupMaxInt64, ColumnPhysicalQueryGroupSumInt64:
 		for key, value := range a.int64Values {
 			out = append(out, ColumnPhysicalQueryGroup{Key: key, Int64: value})
 		}

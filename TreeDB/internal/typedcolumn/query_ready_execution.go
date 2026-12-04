@@ -28,9 +28,19 @@ const (
 	QueryReadyOperatorGroupHourCount        QueryReadyOperatorKind = "group_hour_count"
 	QueryReadyOperatorGroupMinInt64         QueryReadyOperatorKind = "group_min_int64"
 	QueryReadyOperatorGroupMaxInt64         QueryReadyOperatorKind = "group_max_int64"
+	QueryReadyOperatorGroupSumInt64         QueryReadyOperatorKind = "group_sum_int64"
 	QueryReadyOperatorGroupInt64Span        QueryReadyOperatorKind = "group_int64_span"
 	QueryReadyOperatorSumSecondOfDaySquare  QueryReadyOperatorKind = "sum_second_of_day_square"
 )
+
+var ErrQueryReadyInt64SumOverflow = errors.New("typedcolumn: query-ready int64 sum overflow")
+
+func addCheckedInt64(cur, val int64) (int64, bool) {
+	if (val > 0 && cur > math.MaxInt64-val) || (val < 0 && cur < math.MinInt64-val) {
+		return 0, false
+	}
+	return cur + val, true
+}
 
 type QueryReadyOperatorOrder string
 
@@ -409,7 +419,7 @@ func PrepareQueryReadyOperator(reader *QueryReadyBaseDeltaReader, request QueryR
 		runner.hourCounts = make([]int, 24)
 	case QueryReadyOperatorGroupHourCount:
 		runner.hourCounts = make([]int, groups*24)
-	case QueryReadyOperatorGroupMinInt64, QueryReadyOperatorGroupMaxInt64:
+	case QueryReadyOperatorGroupMinInt64, QueryReadyOperatorGroupMaxInt64, QueryReadyOperatorGroupSumInt64:
 		runner.int64Values, runner.seenBits = make([]int64, groups), make([]uint64, (groups+63)/64)
 	case QueryReadyOperatorGroupInt64Span:
 		runner.int64Values, runner.int64Max, runner.seenBits = make([]int64, groups), make([]int64, groups), make([]uint64, (groups+63)/64)
@@ -591,7 +601,7 @@ func validateQueryReadyOperatorRequest(request QueryReadyOperatorRequest) error 
 		if request.ValueColumn == "" {
 			return errors.New("typedcolumn: query-ready hour count requires value column")
 		}
-	case QueryReadyOperatorGroupHourCount, QueryReadyOperatorGroupMinInt64, QueryReadyOperatorGroupMaxInt64, QueryReadyOperatorGroupInt64Span:
+	case QueryReadyOperatorGroupHourCount, QueryReadyOperatorGroupMinInt64, QueryReadyOperatorGroupMaxInt64, QueryReadyOperatorGroupSumInt64, QueryReadyOperatorGroupInt64Span:
 		if request.GroupColumn == "" || request.ValueColumn == "" {
 			return errors.New("typedcolumn: query-ready grouped int64 operator requires group and value columns")
 		}
@@ -1149,7 +1159,7 @@ func (r *QueryReadyOperator) Run() (QueryReadyOperatorResult, error) {
 
 func (r *QueryReadyOperator) reduceFusedDecodedGroupedInt64(partIndex int, part *queryReadyExecutionPart, rows int, stats *QueryReadyExecutionStats) (int, bool, error) {
 	switch r.request.Kind {
-	case QueryReadyOperatorGroupMinInt64, QueryReadyOperatorGroupMaxInt64, QueryReadyOperatorGroupInt64Span:
+	case QueryReadyOperatorGroupMinInt64, QueryReadyOperatorGroupMaxInt64, QueryReadyOperatorGroupSumInt64, QueryReadyOperatorGroupInt64Span:
 	default:
 		return 0, false, nil
 	}
@@ -2585,6 +2595,19 @@ func (r *QueryReadyOperator) reduceDirectPart(partIndex int, part *queryReadyExe
 			} else if value > r.int64Values[group] {
 				r.int64Values[group] = value
 			}
+		case QueryReadyOperatorGroupSumInt64:
+			value := part.direct[r.valueProjected].int64AtUnchecked(row)
+			wIdx, bit := group>>6, uint64(1)<<uint(group&63)
+			if r.seenBits[wIdx]&bit == 0 {
+				r.int64Values[group] = value
+				r.seenBits[wIdx] |= bit
+			} else {
+				next, ok := addCheckedInt64(r.int64Values[group], value)
+				if !ok {
+					return ErrQueryReadyInt64SumOverflow
+				}
+				r.int64Values[group] = next
+			}
 		case QueryReadyOperatorGroupInt64Span:
 			value := part.direct[r.valueProjected].int64AtUnchecked(row)
 			wIdx, bit := group>>6, uint64(1)<<uint(group&63)
@@ -2709,6 +2732,19 @@ func (r *QueryReadyOperator) reduceRow(partIndex int, part *queryReadyExecutionP
 		} else if value > r.int64Values[group] {
 			r.int64Values[group] = value
 		}
+	case QueryReadyOperatorGroupSumInt64:
+		value := part.values[r.valueProjected][row]
+		wIdx, bit := group>>6, uint64(1)<<uint(group&63)
+		if r.seenBits[wIdx]&bit == 0 {
+			r.int64Values[group] = value
+			r.seenBits[wIdx] |= bit
+		} else {
+			next, ok := addCheckedInt64(r.int64Values[group], value)
+			if !ok {
+				return ErrQueryReadyInt64SumOverflow
+			}
+			r.int64Values[group] = next
+		}
 	case QueryReadyOperatorGroupInt64Span:
 		value := part.values[r.valueProjected][row]
 		wIdx, bit := group>>6, uint64(1)<<uint(group&63)
@@ -2777,7 +2813,7 @@ func (r *QueryReadyOperator) shapeGroups(expressionSum int64, stats *QueryReadyE
 				}
 			}
 		}
-	case QueryReadyOperatorGroupMinInt64, QueryReadyOperatorGroupMaxInt64:
+	case QueryReadyOperatorGroupMinInt64, QueryReadyOperatorGroupMaxInt64, QueryReadyOperatorGroupSumInt64:
 		if r.usesBoundedTopKShape() {
 			groupsConsidered = r.shapeBoundedTopKInt64(false)
 		} else {
@@ -2841,7 +2877,7 @@ func (r *QueryReadyOperator) usesBoundedTopKShape() bool {
 		return false
 	}
 	switch r.request.Kind {
-	case QueryReadyOperatorGroupMinInt64, QueryReadyOperatorGroupMaxInt64, QueryReadyOperatorGroupInt64Span:
+	case QueryReadyOperatorGroupMinInt64, QueryReadyOperatorGroupMaxInt64, QueryReadyOperatorGroupSumInt64, QueryReadyOperatorGroupInt64Span:
 		return true
 	default:
 		return false
@@ -3138,7 +3174,7 @@ func (r *QueryReadyOperator) compareOrderedGroup(left, right QueryReadyOperatorG
 		if left.Hour != right.Hour {
 			return left.Hour - right.Hour
 		}
-	case QueryReadyOperatorGroupMinInt64, QueryReadyOperatorGroupMaxInt64, QueryReadyOperatorGroupInt64Span:
+	case QueryReadyOperatorGroupMinInt64, QueryReadyOperatorGroupMaxInt64, QueryReadyOperatorGroupSumInt64, QueryReadyOperatorGroupInt64Span:
 		if left.Int64 != right.Int64 {
 			if r.request.Order == QueryReadyOrderInt64Desc {
 				if left.Int64 > right.Int64 {
@@ -3300,18 +3336,33 @@ func (r *QueryReadyOperator) runDirectGroupCountParallel(stats QueryReadyExecuti
 				tLen := len(groupTranslation)
 				switch groupColumn.codeWidth {
 				case 1:
-					var groupMap [256]int
-					for i := range groupMap {
-						groupMap[i] = -1
+					var c0, c1, c2, c3 [256]int
+					values := groupColumn.values[:rows]
+					i := 0
+					for ; i+7 < rows; i += 8 {
+						s := values[i : i+8 : i+8]
+						c0[s[0]]++
+						c1[s[1]]++
+						c2[s[2]]++
+						c3[s[3]]++
+						c0[s[4]]++
+						c1[s[5]]++
+						c2[s[6]]++
+						c3[s[7]]++
 					}
-					copy(groupMap[:], groupTranslation)
-					for _, localCode := range groupColumn.values[:rows] {
-						group := groupMap[localCode]
-						if group < 0 {
-							workerErrs[worker] = fmt.Errorf("typedcolumn: query-ready direct group code=%d outside domain", localCode)
+					for ; i < rows; i++ {
+						c0[values[i]]++
+					}
+					for code := 0; code < 256; code++ {
+						cnt := c0[code] + c1[code] + c2[code] + c3[code]
+						if cnt == 0 {
+							continue
+						}
+						if code >= tLen || groupTranslation[code] < 0 {
+							workerErrs[worker] = fmt.Errorf("typedcolumn: query-ready direct group code=%d outside domain", code)
 							return
 						}
-						localCounts[group]++
+						localCounts[groupTranslation[code]] += cnt
 					}
 				case 2:
 					b := groupColumn.values[:rows*2]
@@ -3338,22 +3389,108 @@ func (r *QueryReadyOperator) runDirectGroupCountParallel(stats QueryReadyExecuti
 				}
 				translated += rows
 			} else if groupColumn.codeWidth == 1 {
+				tLen := len(groupTranslation)
 				values := groupColumn.values[:rows]
 				abs := groupColumn.absent
-				for row, localCode := range values {
-					group := r.groupDomain.emptyGlobal
-					if abs[row>>3]&(uint8(1)<<uint(row&7)) == 0 {
-						if int(localCode) >= len(groupTranslation) || groupTranslation[localCode] < 0 {
-							workerErrs[worker] = fmt.Errorf("typedcolumn: query-ready direct group code=%d outside domain", localCode)
-							return
+				var c0, c1, c2, c3 [256]int
+				absentCount := 0
+				row := 0
+				for ; row+64 <= rows; row += 64 {
+					byteIdx := row >> 3
+					absWord := binary.LittleEndian.Uint64(abs[byteIdx:])
+					if absWord == 0 {
+						blk := values[row : row+64 : row+64]
+						for j := 0; j < 64; j += 8 {
+							c0[blk[j]]++
+							c1[blk[j+1]]++
+							c2[blk[j+2]]++
+							c3[blk[j+3]]++
+							c0[blk[j+4]]++
+							c1[blk[j+5]]++
+							c2[blk[j+6]]++
+							c3[blk[j+7]]++
 						}
-						group = groupTranslation[localCode]
-						translated++
-					} else if group < 0 {
+						continue
+					}
+					if absWord == ^uint64(0) {
+						absentCount += 64
+						continue
+					}
+					for b := 0; b < 8; b++ {
+						absByte := abs[byteIdx+b]
+						base := row + b*8
+						if absByte == 0 {
+							s := values[base : base+8 : base+8]
+							c0[s[0]]++
+							c1[s[1]]++
+							c2[s[2]]++
+							c3[s[3]]++
+							c0[s[4]]++
+							c1[s[5]]++
+							c2[s[6]]++
+							c3[s[7]]++
+						} else if absByte == 0xff {
+							absentCount += 8
+						} else {
+							for bit := 0; bit < 8; bit++ {
+								if absByte&(uint8(1)<<uint(bit)) == 0 {
+									c0[values[base+bit]]++
+								} else {
+									absentCount++
+								}
+							}
+						}
+					}
+				}
+				for ; row+8 <= rows; row += 8 {
+					absByte := abs[row>>3]
+					if absByte == 0 {
+						s := values[row : row+8 : row+8]
+						c0[s[0]]++
+						c1[s[1]]++
+						c2[s[2]]++
+						c3[s[3]]++
+						c0[s[4]]++
+						c1[s[5]]++
+						c2[s[6]]++
+						c3[s[7]]++
+					} else if absByte == 0xff {
+						absentCount += 8
+					} else {
+						for bit := 0; bit < 8; bit++ {
+							if absByte&(uint8(1)<<uint(bit)) == 0 {
+								c0[values[row+bit]]++
+							} else {
+								absentCount++
+							}
+						}
+					}
+				}
+				for ; row < rows; row++ {
+					if abs[row>>3]&(uint8(1)<<uint(row&7)) == 0 {
+						c0[values[row]]++
+					} else {
+						absentCount++
+					}
+				}
+				if absentCount > 0 {
+					if r.groupDomain.emptyGlobal < 0 {
 						workerErrs[worker] = errors.New("typedcolumn: query-ready direct nullable group has no empty domain")
 						return
 					}
-					localCounts[group]++
+					localCounts[r.groupDomain.emptyGlobal] += absentCount
+				}
+				for code := 0; code < 256; code++ {
+					cnt := c0[code] + c1[code] + c2[code] + c3[code]
+					if cnt == 0 {
+						continue
+					}
+					if code >= tLen || groupTranslation[code] < 0 {
+						workerErrs[worker] = fmt.Errorf("typedcolumn: query-ready direct group code=%d outside domain", code)
+						return
+					}
+					localCounts[groupTranslation[code]] += cnt
+					translated += cnt
 				}
 			} else {
 				abs := groupColumn.absent

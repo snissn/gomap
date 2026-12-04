@@ -135,6 +135,7 @@ func (lc *collectionLiveDocCount) invalidate() {
 
 type collectionSchemaCoordinator struct {
 	liveDocCount            collectionLiveDocCount
+	semanticStreamBlockIDs  semanticStreamBlockIDAllocatorState
 	typedGraphFoldActive    atomic.Bool // one unpublished candidate per collection, across managers
 	typedGraphOwners        typedGraphReadOwnerAccounting
 	typedGraphPhysical      typedGraphPhysicalResourceLedger

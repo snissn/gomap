@@ -7,7 +7,7 @@ import (
 
 const (
 	CommandKindCollectionTxnBatch      CommandKind   = 109
-	PayloadFormatCollectionTxnBatchV1  PayloadFormat = 20
+	PayloadFormatCollectionTxnBatchV1  PayloadFormat = 21
 	collectionTxnBatchPayloadVersionV1 uint16        = 1
 )
 
