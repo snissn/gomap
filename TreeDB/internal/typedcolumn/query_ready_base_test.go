@@ -839,3 +839,187 @@ func TestValidateQueryReadyBasePartStructuresVerifiedSkipsCRCOnly(t *testing.T) 
 		}
 	})
 }
+
+func TestParallelCRC32CMatchesStandard(t *testing.T) {
+	const maxLen = 12<<20 + 777
+	buf := make([]byte, maxLen)
+	// Deterministic non-trivial pattern covering all byte values.
+	var state uint64 = 0x9e3779b97f4a7c15
+	for i := range buf {
+		state ^= state >> 12
+		state ^= state << 25
+		state ^= state >> 27
+		buf[i] = byte((state * 0x2545f4914f6cdd1d) >> 56)
+	}
+
+	lengths := []int{0, 1, 7, 1024, 4<<20 - 1, 4 << 20, 4<<20 + 13, 12<<20 + 777}
+	workerCounts := []int{1, 2, 4, 8}
+	for _, n := range lengths {
+		data := buf[:n]
+		want := crc32.Checksum(data, queryReadyBaseCRCTable)
+		for _, w := range workerCounts {
+			if got := parallelCRC32C(data, w); got != want {
+				t.Fatalf("parallelCRC32C(len=%d, workers=%d)=%08x want %08x", n, w, got, want)
+			}
+		}
+	}
+
+	// Direct crc32cCombine edge cases.
+	sample := buf[:4096+37]
+	wantFull := crc32.Checksum(sample, queryReadyBaseCRCTable)
+	for _, split := range []int{0, 1, 7, 63, 64, 513, len(sample) - 1, len(sample)} {
+		c1 := crc32.Checksum(sample[:split], queryReadyBaseCRCTable)
+		c2 := crc32.Checksum(sample[split:], queryReadyBaseCRCTable)
+		if got := crc32cCombine(c1, c2, int64(len(sample)-split)); got != wantFull {
+			t.Fatalf("crc32cCombine(split=%d)=%08x want %08x", split, got, wantFull)
+		}
+	}
+}
+
+func buildSyntheticPersistedGlobalDictView(numParts int, partSizes []int, numValues int) (queryReadyPersistedGlobalDictView, [][]int) {
+	totalRemaps := 0
+	for _, sz := range partSizes {
+		totalRemaps += sz
+	}
+	partOffs := make([]byte, (numParts+1)*4)
+	remaps := make([]byte, totalRemaps*4)
+	expected := make([][]int, numParts)
+	off := 0
+	for p := 0; p < numParts; p++ {
+		binary.LittleEndian.PutUint32(partOffs[p*4:], uint32(off))
+		sz := partSizes[p]
+		exp := make([]int, sz)
+		for i := 0; i < sz; i++ {
+			val := (p*131 + i*7) % numValues
+			if i%97 == 0 {
+				val = -1
+			}
+			exp[i] = val
+			binary.LittleEndian.PutUint32(remaps[(off+i)*4:], uint32(int32(val)))
+		}
+		expected[p] = exp
+		off += sz
+	}
+	binary.LittleEndian.PutUint32(partOffs[numParts*4:], uint32(off))
+	return queryReadyPersistedGlobalDictView{
+		name:        "did",
+		emptyGlobal: -1,
+		numValues:   numValues,
+		numParts:    numParts,
+		partOffs:    partOffs,
+		remaps:      remaps,
+	}, expected
+}
+
+func TestMaterializePersistedQueryReadyDomainParallel(t *testing.T) {
+	t.Run("multi-part parallel", func(t *testing.T) {
+		// 16 parts including an empty part, total > 65536 remaps, numValues > 4096 (lazy persisted path).
+		sizes := make([]int, 16)
+		for i := range sizes {
+			if i == 5 {
+				sizes[i] = 0
+			} else {
+				sizes[i] = 5000 + i*137
+			}
+		}
+		view, expected := buildSyntheticPersistedGlobalDictView(len(sizes), sizes, 10000)
+		dom, err := materializePersistedQueryReadyDomain(view, len(sizes), nil, false)
+		if err != nil {
+			t.Fatalf("materializePersistedQueryReadyDomain: %v", err)
+		}
+		if dom.persisted == nil {
+			t.Fatalf("expected lazy persisted view for numValues=%d", view.numValues)
+		}
+		if len(dom.byPart) != len(expected) {
+			t.Fatalf("len(byPart)=%d want %d", len(dom.byPart), len(expected))
+		}
+		for p := range expected {
+			if !slices.Equal(dom.byPart[p], expected[p]) {
+				t.Fatalf("part[%d] remap mismatch (len=%d want %d)", p, len(dom.byPart[p]), len(expected[p]))
+			}
+		}
+	})
+
+	t.Run("few-part chunked parallel", func(t *testing.T) {
+		sizes := []int{40000, 45000}
+		view, expected := buildSyntheticPersistedGlobalDictView(len(sizes), sizes, 10000)
+		dom, err := materializePersistedQueryReadyDomain(view, len(sizes), nil, false)
+		if err != nil {
+			t.Fatalf("materializePersistedQueryReadyDomain: %v", err)
+		}
+		for p := range expected {
+			if !slices.Equal(dom.byPart[p], expected[p]) {
+				t.Fatalf("part[%d] remap mismatch", p)
+			}
+		}
+	})
+
+	t.Run("invalid partOffs rejected", func(t *testing.T) {
+		sizes := []int{20000, 20000, 20000, 20000}
+		view, _ := buildSyntheticPersistedGlobalDictView(len(sizes), sizes, 10000)
+		// Corrupt part 2 end offset to exceed remapsCount.
+		binary.LittleEndian.PutUint32(view.partOffs[3*4:], 999999)
+		if _, err := materializePersistedQueryReadyDomain(view, len(sizes), nil, false); err == nil || !strings.Contains(err.Error(), "invalid part[2] remap range") {
+			t.Fatalf("err=%v want invalid part[2] remap range", err)
+		}
+	})
+}
+
+func BenchmarkParallelCRC32C(b *testing.B) {
+	const size = 16 << 20
+	data := make([]byte, size)
+	for i := range data {
+		data[i] = byte(i*31 + 7)
+	}
+	want := crc32.Checksum(data, queryReadyBaseCRCTable)
+
+	b.Run("standard", func(b *testing.B) {
+		b.SetBytes(size)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if got := crc32.Checksum(data, queryReadyBaseCRCTable); got != want {
+				b.Fatalf("got=%08x want=%08x", got, want)
+			}
+		}
+	})
+
+	for _, w := range []int{1, runtime.GOMAXPROCS(0)} {
+		workers := w
+		b.Run("workers_"+strconv.Itoa(workers), func(b *testing.B) {
+			b.SetBytes(size)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if got := parallelCRC32C(data, workers); got != want {
+					b.Fatalf("got=%08x want=%08x", got, want)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkMaterializePersistedQueryReadyDomain(b *testing.B) {
+	const (
+		numParts     = 197
+		remapsPerPrt = 40000
+		numValues    = 100000
+	)
+	sizes := make([]int, numParts)
+	for i := range sizes {
+		sizes[i] = remapsPerPrt
+	}
+	view, _ := buildSyntheticPersistedGlobalDictView(numParts, sizes, numValues)
+	b.SetBytes(int64(len(view.remaps)))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		dom, err := materializePersistedQueryReadyDomain(view, numParts, nil, false)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if len(dom.byPart) != numParts {
+			b.Fatalf("len(byPart)=%d", len(dom.byPart))
+		}
+	}
+}

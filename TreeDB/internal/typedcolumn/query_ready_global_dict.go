@@ -1476,6 +1476,16 @@ func parseQueryReadyGlobalDictSection(data []byte, expectedParts int) (map[strin
 	return out, nil
 }
 
+func decodeRemapInt32(dst []int, raw []byte) {
+	if len(dst) == 0 {
+		return
+	}
+	_ = raw[len(dst)*4-1]
+	for i := range dst {
+		dst[i] = int(int32(binary.LittleEndian.Uint32(raw[i*4 : i*4+4])))
+	}
+}
+
 func materializePersistedQueryReadyDomain(view queryReadyPersistedGlobalDictView, totalParts int, deltaImages []ColumnPartImage, deltaHasNullable bool) (queryReadyExecutionDomain, error) {
 	var values []string
 	var persisted *queryReadyPersistedGlobalDictView
@@ -1497,10 +1507,6 @@ func materializePersistedQueryReadyDomain(view queryReadyPersistedGlobalDictView
 		}
 	}
 	remapsCount := len(view.remaps) / 4
-	remapSlab := make([]int, remapsCount)
-	for i := 0; i < remapsCount; i++ {
-		remapSlab[i] = int(int32(binary.LittleEndian.Uint32(view.remaps[i*4 : i*4+4])))
-	}
 	byPart := make([][]int, totalParts)
 	for p := 0; p < view.numParts; p++ {
 		start := int(binary.LittleEndian.Uint32(view.partOffs[p*4 : p*4+4]))
@@ -1508,7 +1514,72 @@ func materializePersistedQueryReadyDomain(view queryReadyPersistedGlobalDictView
 		if start < 0 || end < start || end > remapsCount {
 			return queryReadyExecutionDomain{}, fmt.Errorf("typedcolumn: global dict %s invalid part[%d] remap range [%d:%d)", view.name, p, start, end)
 		}
-		byPart[p] = remapSlab[start:end]
+	}
+	const parallelRemapThreshold = 65536
+	if view.numParts >= 4 && remapsCount >= parallelRemapThreshold && runtime.GOMAXPROCS(0) > 1 {
+		workers := runtime.GOMAXPROCS(0)
+		if workers > view.numParts {
+			workers = view.numParts
+		}
+		var nextPart atomic.Int64
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for w := 0; w < workers; w++ {
+			go func() {
+				defer wg.Done()
+				for {
+					p := int(nextPart.Add(1) - 1)
+					if p >= view.numParts {
+						return
+					}
+					start := int(binary.LittleEndian.Uint32(view.partOffs[p*4 : p*4+4]))
+					end := int(binary.LittleEndian.Uint32(view.partOffs[(p+1)*4 : (p+1)*4+4]))
+					n := end - start
+					partRemap := make([]int, n)
+					decodeRemapInt32(partRemap, view.remaps[start*4:end*4])
+					byPart[p] = partRemap
+				}
+			}()
+		}
+		wg.Wait()
+	} else {
+		remapSlab := make([]int, remapsCount)
+		if remapsCount >= parallelRemapThreshold && runtime.GOMAXPROCS(0) > 1 {
+			workers := runtime.GOMAXPROCS(0)
+			if maxWorkers := remapsCount / parallelRemapThreshold; workers > maxWorkers {
+				workers = maxWorkers
+			}
+			if workers > 1 {
+				chunkSize := remapsCount / workers
+				var wg sync.WaitGroup
+				wg.Add(workers - 1)
+				for w := 0; w < workers; w++ {
+					lo := w * chunkSize
+					hi := lo + chunkSize
+					if w == workers-1 {
+						hi = remapsCount
+					}
+					if w == 0 {
+						continue
+					}
+					go func(lo, hi int) {
+						defer wg.Done()
+						decodeRemapInt32(remapSlab[lo:hi], view.remaps[lo*4:hi*4])
+					}(lo, hi)
+				}
+				decodeRemapInt32(remapSlab[:chunkSize], view.remaps[:chunkSize*4])
+				wg.Wait()
+			} else {
+				decodeRemapInt32(remapSlab, view.remaps)
+			}
+		} else {
+			decodeRemapInt32(remapSlab, view.remaps)
+		}
+		for p := 0; p < view.numParts; p++ {
+			start := int(binary.LittleEndian.Uint32(view.partOffs[p*4 : p*4+4]))
+			end := int(binary.LittleEndian.Uint32(view.partOffs[(p+1)*4 : (p+1)*4+4]))
+			byPart[p] = remapSlab[start:end]
+		}
 	}
 	emptyGlobal := view.emptyGlobal
 	if len(deltaImages) > 0 {

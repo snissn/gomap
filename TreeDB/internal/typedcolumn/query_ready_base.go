@@ -1546,10 +1546,11 @@ func openQueryReadyBaseGeneration(data []byte, expected QueryReadyBaseIdentity, 
 		gdWG        sync.WaitGroup
 	)
 	if len(globalDictBytes) > 0 {
+		crcWorkers := runtime.GOMAXPROCS(0)
 		gdWG.Add(1)
 		go func() {
 			defer gdWG.Done()
-			if got := crc32.Checksum(globalDictBytes, queryReadyBaseCRCTable); got != wantGDCRC {
+			if got := parallelCRC32C(globalDictBytes, crcWorkers); got != wantGDCRC {
 				gdErr = fmt.Errorf("typedcolumn: query-ready base global dict checksum=%08x want %08x", got, wantGDCRC)
 				return
 			}
@@ -1558,9 +1559,6 @@ func openQueryReadyBaseGeneration(data []byte, expected QueryReadyBaseIdentity, 
 	}
 	defer gdWG.Wait()
 	workers := runtime.GOMAXPROCS(0)
-	if workers > 12 {
-		workers = 12
-	}
 	if workers > len(specs) {
 		workers = len(specs)
 	}
@@ -1763,6 +1761,110 @@ func queryReadyBaseHeaderChecksum(header []byte) uint32 {
 		copyHeader[i] = 0
 	}
 	return crc32.Checksum(copyHeader, queryReadyBaseCRCTable)
+}
+
+func gf2MatrixTimes(mat *[32]uint32, vec uint32) uint32 {
+	var sum uint32
+	for i := 0; vec != 0; i++ {
+		if vec&1 != 0 {
+			sum ^= mat[i]
+		}
+		vec >>= 1
+	}
+	return sum
+}
+
+func gf2MatrixSquare(square, mat *[32]uint32) {
+	for n := 0; n < 32; n++ {
+		square[n] = gf2MatrixTimes(mat, mat[n])
+	}
+}
+
+// crc32cCombine combines two Castagnoli CRC-32C checksums crc1 = CRC(a) and
+// crc2 = CRC(b) (where len(b) == len2) into CRC(a || b) using GF(2) matrix
+// squaring. It is bit-exact with crc32.Checksum(append(a, b...), queryReadyBaseCRCTable).
+func crc32cCombine(crc1, crc2 uint32, len2 int64) uint32 {
+	if len2 <= 0 {
+		return crc1
+	}
+	var even, odd [32]uint32
+	// Put operator for one zero bit in odd.
+	odd[0] = crc32.Castagnoli
+	row := uint32(1)
+	for n := 1; n < 32; n++ {
+		odd[n] = row
+		row <<= 1
+	}
+	// Put operator for two zero bits in even.
+	gf2MatrixSquare(&even, &odd)
+	// Put operator for four zero bits in odd.
+	gf2MatrixSquare(&odd, &even)
+	// Apply len2 zeros to crc1 (first square puts the operator for one zero byte
+	// in even).
+	for {
+		gf2MatrixSquare(&even, &odd)
+		if len2&1 != 0 {
+			crc1 = gf2MatrixTimes(&even, crc1)
+		}
+		len2 >>= 1
+		if len2 == 0 {
+			break
+		}
+		gf2MatrixSquare(&odd, &even)
+		if len2&1 != 0 {
+			crc1 = gf2MatrixTimes(&odd, crc1)
+		}
+		len2 >>= 1
+		if len2 == 0 {
+			break
+		}
+	}
+	return crc1 ^ crc2
+}
+
+// parallelCRC32C computes the Castagnoli CRC-32C checksum of data, splitting
+// large buffers (>= 4 MiB) across up to workers goroutines and combining chunk
+// checksums in order via crc32cCombine.
+func parallelCRC32C(data []byte, workers int) uint32 {
+	if len(data) < 4<<20 || workers <= 1 {
+		return crc32.Checksum(data, queryReadyBaseCRCTable)
+	}
+	chunks := workers
+	if maxChunks := len(data) / (1 << 20); chunks > maxChunks {
+		chunks = maxChunks
+	}
+	if chunks <= 1 {
+		return crc32.Checksum(data, queryReadyBaseCRCTable)
+	}
+	chunkSize := len(data) / chunks
+	crcs := make([]uint32, chunks)
+	lens := make([]int64, chunks)
+	var wg sync.WaitGroup
+	wg.Add(chunks - 1)
+	for i := 0; i < chunks; i++ {
+		start := i * chunkSize
+		end := start + chunkSize
+		if i == chunks-1 {
+			end = len(data)
+		}
+		lens[i] = int64(end - start)
+		if i == 0 {
+			continue
+		}
+		idx := i
+		chunk := data[start:end]
+		go func() {
+			defer wg.Done()
+			crcs[idx] = crc32.Checksum(chunk, queryReadyBaseCRCTable)
+		}()
+	}
+	crcs[0] = crc32.Checksum(data[:chunkSize], queryReadyBaseCRCTable)
+	wg.Wait()
+	combined := crcs[0]
+	for i := 1; i < chunks; i++ {
+		combined = crc32cCombine(combined, crcs[i], lens[i])
+	}
+	return combined
 }
 
 func queryReadyBaseAlign(value, alignment int) (int, error) {
