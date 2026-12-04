@@ -1660,6 +1660,9 @@ func compileMongoFieldPredicate(field string, val bson.RawValue, postGroup bool)
 					}
 					regexCI = strings.Contains(opts, "i")
 				case "$size":
+					if !postGroup && strings.Contains(field, ".") {
+						return nil, fmt.Errorf("Mongo gateway $match does not support dotted $size predicate on %q", field)
+					}
 					n, ok := strictBSONInt64(ov)
 					if !ok || n < 0 {
 						return nil, fmt.Errorf("Mongo gateway $size on %q must be a non-negative integer", field)

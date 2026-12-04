@@ -3358,3 +3358,66 @@ func TestMongoGatewayAggregateReviewFixesRound21(t *testing.T) {
 		}
 	})
 }
+
+func TestMongoGatewayAggregateReviewFixesRound23(t *testing.T) {
+	_, client, cleanup := startOfficialDriverServerWithOptions(t, collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	// 1. Traversing an array in aggregation projection with zero matching leaves returns [] (not missing).
+	t.Run("PreserveEmptyArrayOnZeroLeafMatch", func(t *testing.T) {
+		coll := client.Database("r23agg").Collection("emptyarr")
+		if _, err := coll.InsertOne(ctx, bson.D{
+			{Key: "_id", Value: "1"},
+			{Key: "items", Value: bson.A{bson.D{{Key: "tags", Value: bson.A{"a"}}}}},
+		}); err != nil {
+			t.Fatalf("InsertOne: %v", err)
+		}
+		cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$project", Value: bson.D{
+				{Key: "_id", Value: int32(0)},
+				{Key: "copy", Value: "$items.sku"},
+				{Key: "sz", Value: bson.D{{Key: "$size", Value: "$items.sku"}}},
+			}}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate: %v", err)
+		}
+		var rows []bson.M
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("All: %v", err)
+		}
+		if len(rows) != 1 {
+			t.Fatalf("got %d rows, want 1", len(rows))
+		}
+		arr, ok := rows[0]["copy"].(bson.A)
+		if !ok || len(arr) != 0 {
+			t.Fatalf("got copy=%T(%+v), want empty bson.A", rows[0]["copy"], rows[0]["copy"])
+		}
+		if rows[0]["sz"] != int64(0) {
+			t.Fatalf("got sz=%T(%v), want 0", rows[0]["sz"], rows[0]["sz"])
+		}
+	})
+
+	// 2. Dotted $match $size predicate is explicitly rejected instead of flattening leaf arrays.
+	t.Run("RejectDottedMatchSize", func(t *testing.T) {
+		coll := client.Database("r23agg").Collection("dotsz")
+		if _, err := coll.InsertOne(ctx, bson.D{
+			{Key: "_id", Value: "1"},
+			{Key: "items", Value: bson.A{
+				bson.D{{Key: "tags", Value: bson.A{"a"}}},
+				bson.D{{Key: "tags", Value: bson.A{"b"}}},
+			}},
+		}); err != nil {
+			t.Fatalf("InsertOne: %v", err)
+		}
+		if _, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$match", Value: bson.D{{Key: "items.tags", Value: bson.D{{Key: "$size", Value: int32(2)}}}}}},
+			{{Key: "$set", Value: bson.D{{Key: "z", Value: int32(1)}}}},
+		}); err == nil {
+			t.Fatalf("expected error for dotted $match $size predicate, got nil")
+		}
+	})
+}

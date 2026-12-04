@@ -1753,6 +1753,9 @@ func evalMongoPathValue(docVal Value, parts []string, arena *ByteArena, flattenL
 			return Value{}, err
 		}
 		if len(out) == 0 {
+			if !flattenLeafArrays && traversedArray {
+				return ArrayValue(nil), nil
+			}
 			return MissingValue(), nil
 		}
 		if !traversedArray && len(out) == 1 {
@@ -1764,6 +1767,9 @@ func evalMongoPathValue(docVal Value, parts []string, arena *ByteArena, flattenL
 		traversedArray := false
 		traverseValueMongoPath(docVal, parts, flattenLeafArrays, &out, &traversedArray)
 		if len(out) == 0 {
+			if !flattenLeafArrays && traversedArray {
+				return ArrayValue(nil), nil
+			}
 			return MissingValue(), nil
 		}
 		if !traversedArray && len(out) == 1 {
@@ -1835,6 +1841,7 @@ func traverseBSONArrayMongoPath(arr bsoncore.Array, parts []string, arena *ByteA
 	if len(parts) == 0 {
 		return nil
 	}
+	*traversedArray = true
 	vals, err := arr.Values()
 	if err != nil {
 		return nil
@@ -1893,6 +1900,7 @@ func traverseValueMongoPath(v Value, parts []string, flattenLeafArrays bool, out
 			}
 		}
 	case KindArray:
+		*traversedArray = true
 		if idx, ok := parseNonNegArrayIndex(parts[0]); ok && idx < len(v.Elems) {
 			traverseValueMongoPath(v.Elems[idx], parts[1:], flattenLeafArrays, out, traversedArray)
 		}
