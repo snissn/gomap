@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"io"
+	"math"
 
 	"github.com/snissn/gomap/TreeDB/collections"
 	iwire "github.com/snissn/gomap/TreeDB/internal/nativewire"
@@ -248,6 +249,245 @@ func (c *Client) IndexRangeWithOptions(ctx context.Context, collection, index st
 		return IDResult{}, err
 	}
 	return decodeIDResult(sections, c.limits)
+}
+
+// IndexLookupDocuments returns matching document IDs and payloads in a single
+// round trip. Returned ID and document slices borrow the client's response
+// buffer and remain valid until the next round trip on this client.
+func (c *Client) IndexLookupDocuments(ctx context.Context, ref CollectionRef, index string, value any, limits CursorLimits) (DocumentsResult, error) {
+	return c.IndexLookupDocumentsWithOptions(ctx, ref, index, value, limits, ReadOptions{})
+}
+
+// IndexLookupDocumentsWithOptions returns matching document IDs and payloads in
+// a single round trip with explicit read options.
+func (c *Client) IndexLookupDocumentsWithOptions(ctx context.Context, ref CollectionRef, index string, value any, limits CursorLimits, opts ReadOptions) (DocumentsResult, error) {
+	if c == nil {
+		return DocumentsResult{}, io.ErrClosedPipe
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return DocumentsResult{}, ctx.Err()
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	body, err := appendIndexLookupDocumentsRequestBody(c.requestBody[:0], ref, index, value, limits, opts)
+	if err != nil {
+		return DocumentsResult{}, err
+	}
+	_, response, err := c.roundTripLocked(ctx, iwire.FrameRequest, body, iwire.FrameResponse)
+	c.requestBody = body[:0]
+	if err != nil {
+		return DocumentsResult{}, err
+	}
+	var sectionBuf [6]iwire.Section
+	sections, err := iwire.DecodeSectionsInto(sectionBuf[:0], response, c.limits)
+	if err != nil {
+		return DocumentsResult{}, err
+	}
+	return decodeDocumentsResult(sections, c.limits)
+}
+
+// IndexRangeDocuments returns matching document IDs and payloads for an index
+// range in a single round trip. Returned ID and document slices borrow the
+// client's response buffer and remain valid until the next round trip on this
+// client.
+func (c *Client) IndexRangeDocuments(ctx context.Context, ref CollectionRef, index string, opts IndexRange) (DocumentsResult, error) {
+	return c.IndexRangeDocumentsWithOptions(ctx, ref, index, opts, ReadOptions{})
+}
+
+// IndexRangeDocumentsWithOptions returns matching document IDs and payloads for
+// an index range in a single round trip with explicit read options.
+func (c *Client) IndexRangeDocumentsWithOptions(ctx context.Context, ref CollectionRef, index string, opts IndexRange, readOpts ReadOptions) (DocumentsResult, error) {
+	if c == nil {
+		return DocumentsResult{}, io.ErrClosedPipe
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return DocumentsResult{}, ctx.Err()
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	body, err := appendIndexRangeDocumentsRequestBody(c.requestBody[:0], ref, index, opts, readOpts)
+	if err != nil {
+		return DocumentsResult{}, err
+	}
+	_, response, err := c.roundTripLocked(ctx, iwire.FrameRequest, body, iwire.FrameResponse)
+	c.requestBody = body[:0]
+	if err != nil {
+		return DocumentsResult{}, err
+	}
+	var sectionBuf [6]iwire.Section
+	sections, err := iwire.DecodeSectionsInto(sectionBuf[:0], response, c.limits)
+	if err != nil {
+		return DocumentsResult{}, err
+	}
+	return decodeDocumentsResult(sections, c.limits)
+}
+
+func appendScalarInto(dst []byte, value any) ([]byte, error) {
+	switch v := value.(type) {
+	case string:
+		dst = binary.AppendUvarint(dst, 1)
+		return appendString(dst, v), nil
+	case bool:
+		dst = binary.AppendUvarint(dst, 2)
+		return appendBool(dst, v), nil
+	case int:
+		dst = binary.AppendUvarint(dst, 3)
+		return binary.AppendVarint(dst, int64(v)), nil
+	case int64:
+		dst = binary.AppendUvarint(dst, 3)
+		return binary.AppendVarint(dst, v), nil
+	case float64:
+		dst = binary.AppendUvarint(dst, 4)
+		return binary.LittleEndian.AppendUint64(dst, math.Float64bits(v)), nil
+	default:
+		return nil, protocolError(iwire.ErrInvalidCommand, "unsupported scalar type %T", value)
+	}
+}
+
+func appendIndexBoundInto(dst []byte, value any, inclusive, unbounded bool) ([]byte, error) {
+	dst = appendBool(dst, unbounded)
+	dst = appendBool(dst, inclusive)
+	if unbounded {
+		return dst, nil
+	}
+	return appendScalarInto(dst, value)
+}
+
+func appendCursorLimitsInto(dst []byte, limits CursorLimits) []byte {
+	dst = binary.AppendUvarint(dst, uint64(max(0, limits.MaxItems)))
+	return binary.AppendUvarint(dst, uint64(max(0, limits.MaxBytes)))
+}
+
+func appendCollectionRefSection(dst []byte, ref CollectionRef) ([]byte, error) {
+	if ref.UseHandle {
+		var refBuf [1 + binary.MaxVarintLen64]byte
+		return appendRawSection(dst, iwire.SectionCollectionRef, appendCollectionHandleRefPayload(refBuf[:0], ref.Handle))
+	}
+	return appendCollectionNameRefSection(dst, ref.Name)
+}
+
+func appendIndexNameSection(dst []byte, index string) ([]byte, error) {
+	payloadLen := uvarintLen(uint64(len(index))) + len(index)
+	body, err := iwire.AppendSectionHeader(dst, iwire.SectionIndexName, 0, payloadLen)
+	if err != nil {
+		return nil, err
+	}
+	return appendString(body, index), nil
+}
+
+func appendIndexLookupDocumentsRequestBody(dst []byte, ref CollectionRef, index string, value any, limits CursorLimits, opts ReadOptions) ([]byte, error) {
+	var scalarBuf [128]byte
+	scalar, err := appendScalarInto(scalarBuf[:0], value)
+	if err != nil {
+		return nil, err
+	}
+	consistencySection, hasConsistency, err := consistencyPolicySectionFromOptions(opts)
+	if err != nil {
+		return nil, err
+	}
+	body, err := appendCommandHeaderSectionFlags(dst, iwire.CommandIndexLookup, iwire.CommandFlagIncludeDocuments)
+	if err != nil {
+		return nil, err
+	}
+	body, err = appendCollectionRefSection(body, ref)
+	if err != nil {
+		return nil, err
+	}
+	body, err = appendIndexNameSection(body, index)
+	if err != nil {
+		return nil, err
+	}
+	body, err = appendRawSection(body, iwire.SectionIndexValue, scalar)
+	if err != nil {
+		return nil, err
+	}
+	if limits.MaxItems > 0 || limits.MaxBytes > 0 {
+		var limBuf [2 * binary.MaxVarintLen64]byte
+		body, err = appendRawSection(body, iwire.SectionCursorLimits, appendCursorLimitsInto(limBuf[:0], limits))
+		if err != nil {
+			return nil, err
+		}
+	}
+	if hasConsistency {
+		body, err = iwire.AppendSection(body, consistencySection)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return body, nil
+}
+
+func appendIndexRangeDocumentsRequestBody(dst []byte, ref CollectionRef, index string, opts IndexRange, readOpts ReadOptions) ([]byte, error) {
+	var (
+		lowerBuf [128]byte
+		upperBuf [128]byte
+		lower    []byte
+		upper    []byte
+		err      error
+	)
+	if !opts.LowerUnbounded {
+		lower, err = appendIndexBoundInto(lowerBuf[:0], opts.Lower.Value, opts.LowerInclusive, false)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if !opts.UpperUnbounded {
+		upper, err = appendIndexBoundInto(upperBuf[:0], opts.Upper.Value, opts.UpperInclusive, false)
+		if err != nil {
+			return nil, err
+		}
+	}
+	consistencySection, hasConsistency, err := consistencyPolicySectionFromOptions(readOpts)
+	if err != nil {
+		return nil, err
+	}
+	body, err := appendCommandHeaderSectionFlags(dst, iwire.CommandIndexRange, iwire.CommandFlagIncludeDocuments)
+	if err != nil {
+		return nil, err
+	}
+	body, err = appendCollectionRefSection(body, ref)
+	if err != nil {
+		return nil, err
+	}
+	body, err = appendIndexNameSection(body, index)
+	if err != nil {
+		return nil, err
+	}
+	if !opts.LowerUnbounded {
+		body, err = appendRawSection(body, iwire.SectionIndexLowerBound, lower)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if !opts.UpperUnbounded {
+		body, err = appendRawSection(body, iwire.SectionIndexUpperBound, upper)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if opts.Limit > 0 || opts.MaxBytes > 0 {
+		var limBuf [2 * binary.MaxVarintLen64]byte
+		body, err = appendRawSection(body, iwire.SectionCursorLimits, appendCursorLimitsInto(limBuf[:0], CursorLimits{
+			MaxItems: opts.Limit,
+			MaxBytes: opts.MaxBytes,
+		}))
+		if err != nil {
+			return nil, err
+		}
+	}
+	if hasConsistency {
+		body, err = iwire.AppendSection(body, consistencySection)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return body, nil
 }
 
 // OpenScan starts a collection scan. Returned ID and document slices borrow the

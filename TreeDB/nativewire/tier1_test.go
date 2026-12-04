@@ -1,6 +1,7 @@
 package nativewire
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -939,4 +940,379 @@ func TestDecompressFrameBodyZlibRejectsCorruptChecksumAndTrailingBytes(t *testin
 	if _, err := decompressFrameBody(trailing, limits, nil); codeOf(err) != iwire.ErrMalformedFrame {
 		t.Fatalf("trailing zlib byte err=%v code=%d, want ErrMalformedFrame", err, codeOf(err))
 	}
+}
+
+func TestNativeWireIndexDocumentsParity(t *testing.T) {
+	if iwire.UnsupportedDeterministicCommandFlags(iwire.CommandFlagIncludeDocuments) == 0 {
+		t.Fatalf("CommandFlagIncludeDocuments must not be accepted as a deterministic command flag")
+	}
+	formats := []collections.DocumentFormat{
+		collections.DocumentFormatTemplateV1,
+		collections.DocumentFormatBSON,
+		collections.DocumentFormatJSON,
+	}
+	modes := []string{"legacy", "standalone_cow"}
+	for _, mode := range modes {
+		for _, format := range formats {
+			t.Run(mode+"_"+string(format), func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+
+				var client *Client
+				if mode == "standalone_cow" {
+					f := openCOWBSONFixture(t, treedb.ProfileNoWALFast, t.TempDir())
+					client = f.client
+				} else {
+					c, _, _ := serveCollectionPipe(t)
+					if err := c.Hello(ctx); err != nil {
+						t.Fatalf("Hello: %v", err)
+					}
+					client = c
+				}
+
+				meta := collections.CollectionMeta{
+					Name:    "app.index_docs",
+					Options: collections.CollectionOptions{DocumentFormat: format},
+					Indexes: []collections.IndexDefinition{
+						{Name: "dept_1", Field: "dept", ValueType: collections.IndexValueString},
+						{Name: "age_1", Field: "age", ValueType: collections.IndexValueInt64},
+					},
+				}
+				if _, err := client.CreateCollection(ctx, meta); err != nil {
+					t.Fatalf("CreateCollection: %v", err)
+				}
+				handle, err := client.OpenCollection(ctx, "app.index_docs")
+				if err != nil {
+					t.Fatalf("OpenCollection: %v", err)
+				}
+
+				ids := [][]byte{[]byte("u1"), []byte("u2"), []byte("u3"), []byte("u4")}
+				docs := [][]byte{
+					encodeWireTestDoc(t, format, `{"_id":"u1","dept":"eng","age":20,"pad":"aaaaaaaaaa"}`),
+					encodeWireTestDoc(t, format, `{"_id":"u2","dept":"eng","age":30,"pad":"bbbbbbbbbb"}`),
+					encodeWireTestDoc(t, format, `{"_id":"u3","dept":"eng","age":40,"pad":"cccccccccc"}`),
+					encodeWireTestDoc(t, format, `{"_id":"u4","dept":"ops","age":50,"pad":"dddddddddd"}`),
+				}
+				if _, err := client.InsertBatch(ctx, "app.index_docs", format, ids, docs, AckVisible); err != nil {
+					t.Fatalf("InsertBatch: %v", err)
+				}
+
+				refs := []struct {
+					name string
+					ref  CollectionRef
+				}{
+					{name: "name_ref", ref: CollectionNameRef("app.index_docs")},
+					{name: "handle_ref", ref: CollectionHandleRef(handle)},
+				}
+				for _, r := range refs {
+					// 1. IndexLookupDocuments parity with IndexLookup + GetMany
+					wantIDs, wantTrunc, err := client.IndexLookup(ctx, "app.index_docs", "dept_1", "eng", CursorLimits{MaxItems: 10})
+					if err != nil {
+						t.Fatalf("%s IndexLookup: %v", r.name, err)
+					}
+					wantIDsCopy := make([][]byte, len(wantIDs))
+					for i, id := range wantIDs {
+						wantIDsCopy[i] = append([]byte(nil), id...)
+					}
+					wantDocs, wantPresent, err := client.GetManyHandle(ctx, handle, wantIDsCopy)
+					if err != nil {
+						t.Fatalf("%s GetManyHandle: %v", r.name, err)
+					}
+					wantDocsCopy := make([][]byte, len(wantDocs))
+					for i, d := range wantDocs {
+						if !wantPresent[i] {
+							t.Fatalf("%s missing doc %q", r.name, wantIDsCopy[i])
+						}
+						wantDocsCopy[i] = append([]byte(nil), d...)
+					}
+
+					got, err := client.IndexLookupDocuments(ctx, r.ref, "dept_1", "eng", CursorLimits{MaxItems: 10})
+					if err != nil {
+						t.Fatalf("%s IndexLookupDocuments: %v", r.name, err)
+					}
+					if got.Truncated != wantTrunc || len(got.IDs) != len(wantIDsCopy) || len(got.Docs) != len(wantDocsCopy) {
+						t.Fatalf("%s lookup mismatch: got=(ids=%d docs=%d trunc=%t) want=(ids=%d docs=%d trunc=%t)",
+							r.name, len(got.IDs), len(got.Docs), got.Truncated, len(wantIDsCopy), len(wantDocsCopy), wantTrunc)
+					}
+					for i := range wantIDsCopy {
+						if !bytes.Equal(got.IDs[i], wantIDsCopy[i]) || !bytes.Equal(got.Docs[i], wantDocsCopy[i]) {
+							t.Fatalf("%s lookup item %d mismatch: got=(%q,%x) want=(%q,%x)",
+								r.name, i, got.IDs[i], got.Docs[i], wantIDsCopy[i], wantDocsCopy[i])
+						}
+					}
+
+					// 2. IndexLookupDocuments empty result
+					empty, err := client.IndexLookupDocuments(ctx, r.ref, "dept_1", "missing", CursorLimits{MaxItems: 10})
+					if err != nil {
+						t.Fatalf("%s empty IndexLookupDocuments: %v", r.name, err)
+					}
+					if len(empty.IDs) != 0 || len(empty.Docs) != 0 || empty.Truncated {
+						t.Fatalf("%s empty lookup=(ids=%d docs=%d trunc=%t), want empty", r.name, len(empty.IDs), len(empty.Docs), empty.Truncated)
+					}
+
+					// 3. IndexLookupDocuments limit & truncation
+					lim, err := client.IndexLookupDocuments(ctx, r.ref, "dept_1", "eng", CursorLimits{MaxItems: 1})
+					if err != nil {
+						t.Fatalf("%s limited IndexLookupDocuments: %v", r.name, err)
+					}
+					if len(lim.IDs) != 1 || len(lim.Docs) != 1 || !lim.Truncated {
+						t.Fatalf("%s limited lookup=(ids=%d docs=%d trunc=%t), want (1,1,true)", r.name, len(lim.IDs), len(lim.Docs), lim.Truncated)
+					}
+
+					// 4. IndexLookupDocuments CursorLimits.MaxBytes truncation
+					oneItemBytes := len(wantIDsCopy[0]) + len(wantDocsCopy[0])
+					byteLim, err := client.IndexLookupDocuments(ctx, r.ref, "dept_1", "eng", CursorLimits{MaxItems: 10, MaxBytes: oneItemBytes})
+					if err != nil {
+						t.Fatalf("%s MaxBytes IndexLookupDocuments: %v", r.name, err)
+					}
+					if len(byteLim.IDs) != 1 || len(byteLim.Docs) != 1 || !byteLim.Truncated {
+						t.Fatalf("%s MaxBytes lookup=(ids=%d docs=%d trunc=%t), want (1,1,true)", r.name, len(byteLim.IDs), len(byteLim.Docs), byteLim.Truncated)
+					}
+
+					// 5. IndexRangeDocuments parity with IndexRange + GetMany
+					rngOpts := IndexRange{
+						Lower:          Scalar{Type: collections.IndexValueInt64, Value: int64(25)},
+						LowerInclusive: true,
+						Upper:          Scalar{Type: collections.IndexValueInt64, Value: int64(50)},
+						UpperInclusive: true,
+						Limit:          10,
+					}
+					wantRangeIDs, wantRangeTrunc, err := client.IndexRange(ctx, "app.index_docs", "age_1", rngOpts)
+					if err != nil {
+						t.Fatalf("%s IndexRange: %v", r.name, err)
+					}
+					wantRangeIDsCopy := make([][]byte, len(wantRangeIDs))
+					for i, id := range wantRangeIDs {
+						wantRangeIDsCopy[i] = append([]byte(nil), id...)
+					}
+					wantRangeDocs, wantRangePresent, err := client.GetManyHandle(ctx, handle, wantRangeIDsCopy)
+					if err != nil {
+						t.Fatalf("%s GetManyHandle range: %v", r.name, err)
+					}
+					wantRangeDocsCopy := make([][]byte, len(wantRangeDocs))
+					for i, d := range wantRangeDocs {
+						if !wantRangePresent[i] {
+							t.Fatalf("%s missing range doc %q", r.name, wantRangeIDsCopy[i])
+						}
+						wantRangeDocsCopy[i] = append([]byte(nil), d...)
+					}
+
+					gotRange, err := client.IndexRangeDocuments(ctx, r.ref, "age_1", rngOpts)
+					if err != nil {
+						t.Fatalf("%s IndexRangeDocuments: %v", r.name, err)
+					}
+					if gotRange.Truncated != wantRangeTrunc || len(gotRange.IDs) != len(wantRangeIDsCopy) || len(gotRange.Docs) != len(wantRangeDocsCopy) {
+						t.Fatalf("%s range mismatch: got=(ids=%d docs=%d trunc=%t) want=(ids=%d docs=%d trunc=%t)",
+							r.name, len(gotRange.IDs), len(gotRange.Docs), gotRange.Truncated, len(wantRangeIDsCopy), len(wantRangeDocsCopy), wantRangeTrunc)
+					}
+					for i := range wantRangeIDsCopy {
+						if !bytes.Equal(gotRange.IDs[i], wantRangeIDsCopy[i]) || !bytes.Equal(gotRange.Docs[i], wantRangeDocsCopy[i]) {
+							t.Fatalf("%s range item %d mismatch", r.name, i)
+						}
+					}
+
+					// 6. IndexRangeDocuments empty result
+					emptyRange, err := client.IndexRangeDocuments(ctx, r.ref, "age_1", IndexRange{
+						Lower:          Scalar{Type: collections.IndexValueInt64, Value: int64(100)},
+						LowerInclusive: true,
+						UpperUnbounded: true,
+						Limit:          10,
+					})
+					if err != nil {
+						t.Fatalf("%s empty IndexRangeDocuments: %v", r.name, err)
+					}
+					if len(emptyRange.IDs) != 0 || len(emptyRange.Docs) != 0 || emptyRange.Truncated {
+						t.Fatalf("%s empty range=(ids=%d docs=%d trunc=%t), want empty", r.name, len(emptyRange.IDs), len(emptyRange.Docs), emptyRange.Truncated)
+					}
+
+					// 7. IndexRangeDocuments Limit & MaxBytes truncation
+					limRange, err := client.IndexRangeDocuments(ctx, r.ref, "age_1", IndexRange{
+						Lower:          Scalar{Type: collections.IndexValueInt64, Value: int64(20)},
+						LowerInclusive: true,
+						UpperUnbounded: true,
+						Limit:          2,
+					})
+					if err != nil {
+						t.Fatalf("%s limited IndexRangeDocuments: %v", r.name, err)
+					}
+					if len(limRange.IDs) != 2 || len(limRange.Docs) != 2 || !limRange.Truncated {
+						t.Fatalf("%s limited range=(ids=%d docs=%d trunc=%t), want (2,2,true)", r.name, len(limRange.IDs), len(limRange.Docs), limRange.Truncated)
+					}
+
+					rangeByteBudget := len(wantRangeIDsCopy[0]) + len(wantRangeDocsCopy[0])
+					byteLimRange, err := client.IndexRangeDocuments(ctx, r.ref, "age_1", IndexRange{
+						Lower:          Scalar{Type: collections.IndexValueInt64, Value: int64(25)},
+						LowerInclusive: true,
+						UpperUnbounded: true,
+						Limit:          10,
+						MaxBytes:       rangeByteBudget,
+					})
+					if err != nil {
+						t.Fatalf("%s MaxBytes IndexRangeDocuments: %v", r.name, err)
+					}
+					if len(byteLimRange.IDs) != 1 || len(byteLimRange.Docs) != 1 || !byteLimRange.Truncated {
+						t.Fatalf("%s MaxBytes range=(ids=%d docs=%d trunc=%t), want (1,1,true)", r.name, len(byteLimRange.IDs), len(byteLimRange.Docs), byteLimRange.Truncated)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestNativeWireIndexDocumentsLimits(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	for _, tc := range []struct {
+		name   string
+		limits iwire.Limits
+	}{
+		{name: "max_frame_size", limits: iwire.Limits{MaxFrameSize: 256}},
+		{name: "max_byte_vector_bytes", limits: iwire.Limits{MaxByteVectorBytes: 64}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, mgr, _ := serveCollectionPipeWithOptions(t, ServerOptions{Limits: tc.limits})
+			if err := client.Hello(ctx); err != nil {
+				t.Fatalf("Hello: %v", err)
+			}
+			if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+				Name:    "oversized_idx",
+				Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+				Indexes: []collections.IndexDefinition{
+					{Name: "email_1", Field: "email", ValueType: collections.IndexValueString},
+					{Name: "age_1", Field: "age", ValueType: collections.IndexValueInt64},
+				},
+			}); err != nil {
+				t.Fatalf("CreateCollection: %v", err)
+			}
+			col, err := mgr.OpenCollection("oversized_idx")
+			if err != nil {
+				t.Fatalf("OpenCollection: %v", err)
+			}
+			bigDoc := []byte(`{"_id":"b1","email":"big@example.com","age":42,"blob":"` + strings.Repeat("x", 512) + `"}`)
+			if _, err := col.Insert([]byte("b1"), bigDoc); err != nil {
+				t.Fatalf("Insert: %v", err)
+			}
+			ref := CollectionNameRef("oversized_idx")
+			if _, err := client.IndexLookupDocuments(ctx, ref, "email_1", "big@example.com", CursorLimits{MaxItems: 1}); !isRemoteError(err, iwire.ErrResourceExhausted) {
+				t.Fatalf("IndexLookupDocuments err=%v, want ErrResourceExhausted", err)
+			}
+			if _, err := client.IndexRangeDocuments(ctx, ref, "age_1", IndexRange{
+				Lower:          Scalar{Type: collections.IndexValueInt64, Value: int64(40)},
+				LowerInclusive: true,
+				UpperUnbounded: true,
+				Limit:          1,
+			}); !isRemoteError(err, iwire.ErrResourceExhausted) {
+				t.Fatalf("IndexRangeDocuments err=%v, want ErrResourceExhausted", err)
+			}
+		})
+	}
+}
+
+func BenchmarkNativeWireIndexLookupDocuments(b *testing.B) {
+	ctx := context.Background()
+	mgr, _, db, cleanup := benchmarkCollection(b)
+	defer cleanup()
+	server := NewServer(ServerOptions{Collections: mgr, Backend: db})
+	defer server.Close()
+	client, clientCleanup, err := NewInProcessClient(ctx, server)
+	if err != nil {
+		b.Fatalf("NewInProcessClient: %v", err)
+	}
+	defer func() { _ = clientCleanup() }()
+	meta := collections.CollectionMeta{
+		Name:    "bench.users",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+		Indexes: []collections.IndexDefinition{
+			{Name: "email_1", Field: "email", ValueType: collections.IndexValueString, Unique: true},
+			{Name: "age_1", Field: "age", ValueType: collections.IndexValueInt64},
+		},
+	}
+	if _, err := client.CreateCollection(ctx, meta); err != nil {
+		b.Fatalf("CreateCollection: %v", err)
+	}
+	handle, err := client.OpenCollection(ctx, "bench.users")
+	if err != nil {
+		b.Fatalf("OpenCollection: %v", err)
+	}
+	ref := CollectionHandleRef(handle)
+
+	const numDocs = 256
+	ids := make([][]byte, numDocs)
+	docs := make([][]byte, numDocs)
+	emails := make([]string, numDocs)
+	for i := 0; i < numDocs; i++ {
+		id := fmt.Sprintf("u%04d", i)
+		email := fmt.Sprintf("user%04d@example.com", i)
+		ids[i] = []byte(id)
+		emails[i] = email
+		docs[i] = encodeWireTestDoc(b, collections.DocumentFormatBSON, fmt.Sprintf(`{"_id":%q,"email":%q,"age":%d,"city":"sf","score":42.5}`, id, email, 18+(i%60)))
+	}
+	if _, err := client.InsertBatch(ctx, "bench.users", collections.DocumentFormatBSON, ids, docs, AckVisible); err != nil {
+		b.Fatalf("InsertBatch: %v", err)
+	}
+
+	b.Run("lookup_two_rtt", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			gotIDs, _, err := client.IndexLookup(ctx, "bench.users", "email_1", emails[i%numDocs], CursorLimits{MaxItems: 1})
+			if err != nil || len(gotIDs) != 1 {
+				b.Fatalf("IndexLookup: ids=%d err=%v", len(gotIDs), err)
+			}
+			gotDocs, present, err := client.GetManyHandle(ctx, handle, gotIDs[:1])
+			if err != nil || len(gotDocs) != 1 || !present[0] {
+				b.Fatalf("GetManyHandle: docs=%d err=%v", len(gotDocs), err)
+			}
+		}
+	})
+
+	b.Run("lookup_single_rtt", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			res, err := client.IndexLookupDocuments(ctx, ref, "email_1", emails[i%numDocs], CursorLimits{MaxItems: 1})
+			if err != nil || len(res.Docs) != 1 || len(res.Docs[0]) == 0 {
+				b.Fatalf("IndexLookupDocuments: docs=%d err=%v", len(res.Docs), err)
+			}
+		}
+	})
+
+	b.Run("range_two_rtt", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			minAge := int64(18 + (i % 40))
+			gotIDs, _, err := client.IndexRange(ctx, "bench.users", "age_1", IndexRange{
+				Lower:          Scalar{Type: collections.IndexValueInt64, Value: minAge},
+				LowerInclusive: true,
+				UpperUnbounded: true,
+				Limit:          10,
+			})
+			if err != nil || len(gotIDs) == 0 {
+				b.Fatalf("IndexRange: ids=%d err=%v", len(gotIDs), err)
+			}
+			gotDocs, _, err := client.GetManyHandle(ctx, handle, gotIDs)
+			if err != nil || len(gotDocs) == 0 {
+				b.Fatalf("GetManyHandle: docs=%d err=%v", len(gotDocs), err)
+			}
+		}
+	})
+
+	b.Run("range_single_rtt", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			minAge := int64(18 + (i % 40))
+			res, err := client.IndexRangeDocuments(ctx, ref, "age_1", IndexRange{
+				Lower:          Scalar{Type: collections.IndexValueInt64, Value: minAge},
+				LowerInclusive: true,
+				UpperUnbounded: true,
+				Limit:          10,
+			})
+			if err != nil || len(res.Docs) == 0 {
+				b.Fatalf("IndexRangeDocuments: docs=%d err=%v", len(res.Docs), err)
+			}
+		}
+	})
 }
