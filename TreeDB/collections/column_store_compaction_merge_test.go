@@ -1,11 +1,16 @@
 package collections
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
+	"runtime"
+	"sync/atomic"
 	"testing"
 
+	backenddb "github.com/snissn/gomap/TreeDB/db"
 	"github.com/snissn/gomap/TreeDB/internal/rootpublication"
 	"github.com/snissn/gomap/TreeDB/internal/typedcolumn"
 )
@@ -158,5 +163,384 @@ func TestPlanInsertOnlyMergeWindowsSkipsOversizedForceRecompress(t *testing.T) {
 	}
 	if len(windows) != 0 {
 		t.Fatalf("expected oversized 500k generation to be skipped under targetRows=128k, got windows=%v", windows)
+	}
+}
+
+func TestColumnStoreCompactInsertOnlyMergeRetriesOnConcurrentVacuum(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("online vacuum not supported on windows")
+	}
+	batches := make([][]columnPhysicalJSONBenchParityEventP0, 6)
+	expectedIDs := make([]string, 0, 24)
+	for b := 0; b < 6; b++ {
+		batch := make([]columnPhysicalJSONBenchParityEventP0, 4)
+		for r := 0; r < 4; r++ {
+			idx := b*4 + r + 1
+			id := fmt.Sprintf("vac-evt-%04d", idx)
+			expectedIDs = append(expectedIDs, id)
+			batch[r] = columnPhysicalJSONBenchParityEventP0{
+				ID:         id,
+				Kind:       "commit",
+				Operation:  "create",
+				Collection: "app.bsky.feed.post",
+				Did:        fmt.Sprintf("did:plc:vac%02d", idx%5),
+				TimeUS:     int64(1732200000000000 + idx*1000),
+			}
+		}
+		batches[b] = batch
+	}
+	_, d, col, closeFn := openTypedColumnLatestVisibleFixture1953(t, typedColumnQ2ClickHouseSortKey1950(), batches)
+	defer closeFn()
+	live := flattenColumnPhysicalEvents1950(batches)
+
+	if err := d.Checkpoint(); err != nil {
+		t.Fatalf("pre-compaction checkpoint: %v", err)
+	}
+	registry := d.StableResourceIdentityPinRegistry()
+	baselinePins := registry.ActivePins()
+
+	// Trigger VacuumIndexOnline on the first prepare call (forcing a root
+	// relocation during window 1's publish) and on the third prepare call
+	// (during window 2's publish, after window 1 has allocated new pages) and
+	// verify insert-only merge retries cleanly and converges with 100% row parity.
+	var prepareCalls atomic.Int32
+	var vacuumTriggers atomic.Int32
+	restoreHook := setColumnStoreCompactionAfterPrepareTestHook(func(_ ColumnPublishPreparedAssets) error {
+		call := prepareCalls.Add(1)
+		if call == 1 || call == 3 {
+			vacuumTriggers.Add(1)
+			return d.VacuumIndexOnline(context.Background())
+		}
+		return nil
+	})
+	defer restoreHook()
+
+	stats, err := col.ColumnStoreCompact(context.Background(), ColumnStoreCompactOptions{
+		MergeInsertOnlyParts:   true,
+		TargetMergedPartRows:   8,
+		TypedColumnCompression: ColumnStoreTypedColumnCompressionZSTD,
+	})
+	if err != nil {
+		t.Fatalf("ColumnStoreCompact(MergeInsertOnlyParts) after concurrent vacuum: %v", err)
+	}
+	if got := vacuumTriggers.Load(); got != 2 {
+		t.Fatalf("vacuumTriggers=%d want 2", got)
+	}
+	// 3 windows + 2 retried attempts = 5 prepare calls.
+	if got := prepareCalls.Load(); got != 5 {
+		t.Fatalf("prepareCalls=%d want 5 (3 windows + 2 retries)", got)
+	}
+	if !stats.Compacted || stats.RowsCompacted != len(live) || stats.RowsScanned != len(live) {
+		t.Fatalf("unexpected compaction stats=%+v want Compacted=true RowsCompacted=%d", stats, len(live))
+	}
+
+	// Verify 100% row parity via point lookup, document scan, and physical query.
+	for _, id := range expectedIDs {
+		doc, err := col.Get([]byte(id))
+		if err != nil || len(doc) == 0 {
+			t.Fatalf("Get(%s) after retried insert-only merge: len=%d err=%v", id, len(doc), err)
+		}
+	}
+	assertColumnStoreCompactionDocumentsReconstruct1953(t, col, live)
+	q2, err := col.RunColumnPhysicalQuery(typedColumnQ2Request1950())
+	if err != nil {
+		t.Fatalf("RunColumnPhysicalQuery after retried merge: %v", err)
+	}
+	if got, want := columnPhysicalJSONBenchQ2CountsP0(q2.Groups), columnPhysicalJSONBenchQ2ReferenceCountsP0(live); !columnPhysicalJSONBenchQ2CountsEqualP0(got, want) {
+		t.Fatalf("q2 counts=%v want %v", got, want)
+	}
+
+	// Verify zero leaked pins from the failed/retried publish attempts.
+	// Each published asset is held by the visible closure and (after checkpoint)
+	// the durable closure; failed attempts must have released all of their pins.
+	if err := d.Checkpoint(); err != nil {
+		t.Fatalf("post-compaction checkpoint: %v", err)
+	}
+	maxExpectedPins := baselinePins + 2*uint64(stats.AssetsPublished)
+	if got := registry.ActivePins(); got > maxExpectedPins {
+		t.Fatalf("possible leaked stable pins after retried merge: active=%d maxExpected=%d (baseline=%d published=%d)", got, maxExpectedPins, baselinePins, stats.AssetsPublished)
+	}
+}
+
+func TestColumnStoreCompactInsertOnlyMergeExhaustsVacuumRetries(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("online vacuum not supported on windows")
+	}
+	batches := make([][]columnPhysicalJSONBenchParityEventP0, 4)
+	for b := 0; b < 4; b++ {
+		batches[b] = []columnPhysicalJSONBenchParityEventP0{
+			{
+				ID:         fmt.Sprintf("exhaust-%02d-a", b),
+				Kind:       "commit",
+				Operation:  "create",
+				Collection: "app.bsky.feed.post",
+				Did:        "did:plc:exhaust",
+				TimeUS:     int64(1732200000000000 + b*2000),
+			},
+			{
+				ID:         fmt.Sprintf("exhaust-%02d-b", b),
+				Kind:       "commit",
+				Operation:  "create",
+				Collection: "app.bsky.feed.post",
+				Did:        "did:plc:exhaust",
+				TimeUS:     int64(1732200000000000 + b*2000 + 1000),
+			},
+		}
+	}
+	dir := t.TempDir()
+	if err := backenddb.SaveFormatConfig(dir, backenddb.FormatConfig{RequiredFeatures: []string{backenddb.RequiredFeatureCommandWALV1}}); err != nil {
+		t.Fatalf("SaveFormatConfig: %v", err)
+	}
+	d, err := backenddb.Open(backenddb.Options{Dir: dir, DisableBackgroundPrune: true})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+	mgr := NewCollectionManager(d)
+	if _, err := mgr.CreateCollection(&CollectionMeta{Name: "events", Options: CollectionOptions{ColumnStore: typedColumnSortKeyConfig1948(typedColumnQ2ClickHouseSortKey1950())}}); err != nil {
+		t.Fatalf("CreateCollection(events): %v", err)
+	}
+	col, err := mgr.OpenCollection("events")
+	if err != nil {
+		t.Fatalf("OpenCollection(events): %v", err)
+	}
+	for _, batch := range batches {
+		ids := make([][]byte, len(batch))
+		docs := make([][]byte, len(batch))
+		for i, ev := range batch {
+			ids[i] = []byte(ev.ID)
+			docs[i] = typedColumnEventDocument1953(ev)
+		}
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			t.Fatalf("InsertBatch: %v", err)
+		}
+	}
+
+	if err := d.Checkpoint(); err != nil {
+		t.Fatalf("pre-compaction checkpoint: %v", err)
+	}
+	registry := d.StableResourceIdentityPinRegistry()
+	baselineIdentities := registry.ActiveIdentities()
+	baselinePins := registry.ActivePins()
+
+	var prepareCalls atomic.Int32
+	restoreHook := setColumnStoreCompactionAfterPrepareTestHook(func(_ ColumnPublishPreparedAssets) error {
+		call := prepareCalls.Add(1)
+		// Create a new collection sorting before "events" and insert a doc so
+		// VacuumIndexOnline relocates "events" root page IDs on every attempt.
+		name := fmt.Sprintf("a_churn_%02d", call)
+		if _, err := mgr.CreateCollection(&CollectionMeta{Name: name}); err != nil {
+			return err
+		}
+		cCol, err := mgr.OpenCollection(name)
+		if err != nil {
+			return err
+		}
+		if _, err := cCol.Insert([]byte("k"), []byte(`{"v":1}`)); err != nil {
+			return err
+		}
+		if err := d.Checkpoint(); err != nil {
+			return err
+		}
+		return d.VacuumIndexOnline(context.Background())
+	})
+	defer restoreHook()
+
+	_, err = col.ColumnStoreCompact(context.Background(), ColumnStoreCompactOptions{
+		MergeInsertOnlyParts: true,
+		TargetMergedPartRows: 8,
+	})
+	if !errors.Is(err, ErrConcurrentMutation) {
+		t.Fatalf("ColumnStoreCompact error=%v want ErrConcurrentMutation", err)
+	}
+	wantCalls := int32(maxInsertOnlyMergePublishRetries + 1)
+	if got := prepareCalls.Load(); got != wantCalls {
+		t.Fatalf("prepareCalls=%d want %d", got, wantCalls)
+	}
+	if got := registry.ActiveIdentities(); got != baselineIdentities {
+		t.Fatalf("stable identities leaked after exhausted retries: active=%d want baseline=%d (pins=%d baselinePins=%d)", got, baselineIdentities, registry.ActivePins(), baselinePins)
+	}
+}
+
+func TestMaterializeInsertOnlyWindowRowsParallelMatchesSerial(t *testing.T) {
+	const numBatches = 12
+	const rowsPerBatch = 16
+	batches := make([][]columnPhysicalJSONBenchParityEventP0, numBatches)
+	for b := 0; b < numBatches; b++ {
+		batch := make([]columnPhysicalJSONBenchParityEventP0, rowsPerBatch)
+		for r := 0; r < rowsPerBatch; r++ {
+			idx := b*rowsPerBatch + r + 1
+			batch[r] = columnPhysicalJSONBenchParityEventP0{
+				ID:         fmt.Sprintf("par-evt-%05d", idx),
+				Kind:       "commit",
+				Operation:  "create",
+				Collection: fmt.Sprintf("app.bsky.feed.col%d", idx%3),
+				Did:        fmt.Sprintf("did:plc:user%03d", idx%17),
+				TimeUS:     int64(1732200000000000 + idx*1000),
+			}
+		}
+		batches[b] = batch
+	}
+	_, _, col, closeFn := openTypedColumnLatestVisibleFixture1953(t, typedColumnQ2ClickHouseSortKey1950(), batches)
+	defer closeFn()
+
+	ctx := context.Background()
+	state, closeState, err := col.loadColumnStoreCompactionState(ctx)
+	if err != nil {
+		t.Fatalf("loadColumnStoreCompactionState: %v", err)
+	}
+	defer closeState()
+
+	genSet := make(map[uint64]struct{}, numBatches)
+	for _, rec := range state.records {
+		if !bytes.HasPrefix(rec.key, columnManifestPartRecordPrefixBytes) {
+			continue
+		}
+		part, err := decodeColumnManifestPartRecord(rec.value)
+		if err != nil {
+			t.Fatalf("decodeColumnManifestPartRecord: %v", err)
+		}
+		if part.AssetRef.Kind == ColumnAssetKindTCS1PartImage && part.Rows > 0 {
+			genSet[part.AssetRef.Generation] = struct{}{}
+		}
+	}
+	if len(genSet) != numBatches {
+		t.Fatalf("genSet=%d want %d", len(genSet), numBatches)
+	}
+
+	prevProcs := runtime.GOMAXPROCS(1)
+	defer runtime.GOMAXPROCS(prevProcs)
+	serialRows, serialBytes, err := col.materializeInsertOnlyWindowRows(ctx, state, genSet, ColumnAssetReadIntegrityVerify)
+	if err != nil {
+		t.Fatalf("serial materializeInsertOnlyWindowRows: %v", err)
+	}
+
+	parallelProcs := prevProcs
+	if parallelProcs < 4 {
+		parallelProcs = 4
+	}
+	runtime.GOMAXPROCS(parallelProcs)
+	parallelRows, parallelBytes, err := col.materializeInsertOnlyWindowRows(ctx, state, genSet, ColumnAssetReadIntegrityVerify)
+	if err != nil {
+		t.Fatalf("parallel materializeInsertOnlyWindowRows: %v", err)
+	}
+
+	if parallelBytes != serialBytes {
+		t.Fatalf("parallelBytes=%d want serialBytes=%d", parallelBytes, serialBytes)
+	}
+	if len(parallelRows) != len(serialRows) || len(parallelRows) != numBatches*rowsPerBatch {
+		t.Fatalf("parallelRows=%d serialRows=%d want %d", len(parallelRows), len(serialRows), numBatches*rowsPerBatch)
+	}
+	for i := range serialRows {
+		if !bytes.Equal(parallelRows[i].ID, serialRows[i].ID) {
+			t.Fatalf("row %d ID mismatch: parallel=%q serial=%q", i, parallelRows[i].ID, serialRows[i].ID)
+		}
+		if !reflect.DeepEqual(parallelRows[i].Values, serialRows[i].Values) {
+			t.Fatalf("row %d Values mismatch:\nparallel=%+v\nserial=%+v", i, parallelRows[i].Values, serialRows[i].Values)
+		}
+	}
+
+	// Verify context cancellation in parallel mode.
+	cancelCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, _, err := col.materializeInsertOnlyWindowRows(cancelCtx, state, genSet, ColumnAssetReadIntegrityVerify); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled parallel materializeInsertOnlyWindowRows err=%v want context.Canceled", err)
+	}
+}
+
+func BenchmarkMaterializeInsertOnlyWindowRows(b *testing.B) {
+	const numBatches = 16
+	const rowsPerBatch = 1000
+	batches := make([][]columnPhysicalJSONBenchParityEventP0, numBatches)
+	for batchIdx := 0; batchIdx < numBatches; batchIdx++ {
+		batch := make([]columnPhysicalJSONBenchParityEventP0, rowsPerBatch)
+		for r := 0; r < rowsPerBatch; r++ {
+			idx := batchIdx*rowsPerBatch + r + 1
+			batch[r] = columnPhysicalJSONBenchParityEventP0{
+				ID:         fmt.Sprintf("bench-evt-%06d", idx),
+				Kind:       "commit",
+				Operation:  "create",
+				Collection: fmt.Sprintf("app.bsky.feed.col%d", idx%4),
+				Did:        fmt.Sprintf("did:plc:benchuser%04d", idx%128),
+				TimeUS:     int64(1732200000000000 + idx*1000),
+			}
+		}
+		batches[batchIdx] = batch
+	}
+	_, _, col, closeFn := openTypedColumnLatestVisibleFixture1953(b, typedColumnQ2ClickHouseSortKey1950(), batches)
+	defer closeFn()
+
+	ctx := context.Background()
+	state, closeState, err := col.loadColumnStoreCompactionState(ctx)
+	if err != nil {
+		b.Fatalf("loadColumnStoreCompactionState: %v", err)
+	}
+	defer closeState()
+
+	genSet := make(map[uint64]struct{}, numBatches)
+	for _, rec := range state.records {
+		if !bytes.HasPrefix(rec.key, columnManifestPartRecordPrefixBytes) {
+			continue
+		}
+		part, err := decodeColumnManifestPartRecord(rec.value)
+		if err != nil {
+			b.Fatalf("decodeColumnManifestPartRecord: %v", err)
+		}
+		if part.AssetRef.Kind == ColumnAssetKindTCS1PartImage && part.Rows > 0 {
+			genSet[part.AssetRef.Generation] = struct{}{}
+		}
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		rows, _, err := col.materializeInsertOnlyWindowRows(ctx, state, genSet, ColumnAssetReadIntegrityVerify)
+		if err != nil {
+			b.Fatalf("materializeInsertOnlyWindowRows: %v", err)
+		}
+		if len(rows) != numBatches*rowsPerBatch {
+			b.Fatalf("rows=%d want %d", len(rows), numBatches*rowsPerBatch)
+		}
+	}
+}
+
+func BenchmarkColumnStoreCompactInsertOnlyMerge(b *testing.B) {
+	const numBatches = 16
+	const rowsPerBatch = 1000
+	batches := make([][]columnPhysicalJSONBenchParityEventP0, numBatches)
+	for batchIdx := 0; batchIdx < numBatches; batchIdx++ {
+		batch := make([]columnPhysicalJSONBenchParityEventP0, rowsPerBatch)
+		for r := 0; r < rowsPerBatch; r++ {
+			idx := batchIdx*rowsPerBatch + r + 1
+			batch[r] = columnPhysicalJSONBenchParityEventP0{
+				ID:         fmt.Sprintf("merge-evt-%06d", idx),
+				Kind:       "commit",
+				Operation:  "create",
+				Collection: fmt.Sprintf("app.bsky.feed.col%d", idx%4),
+				Did:        fmt.Sprintf("did:plc:mergeuser%04d", idx%128),
+				TimeUS:     int64(1732200000000000 + idx*1000),
+			}
+		}
+		batches[batchIdx] = batch
+	}
+
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		b.StopTimer()
+		_, _, col, closeFn := openTypedColumnLatestVisibleFixture1953(b, typedColumnQ2ClickHouseSortKey1950(), batches)
+		b.StartTimer()
+		stats, err := col.ColumnStoreCompact(context.Background(), ColumnStoreCompactOptions{
+			MergeInsertOnlyParts:   true,
+			TargetMergedPartRows:   numBatches * rowsPerBatch,
+			TypedColumnCompression: ColumnStoreTypedColumnCompressionZSTD,
+		})
+		b.StopTimer()
+		closeFn()
+		if err != nil {
+			b.Fatalf("ColumnStoreCompact: %v", err)
+		}
+		if !stats.Compacted || stats.RowsCompacted != numBatches*rowsPerBatch {
+			b.Fatalf("unexpected stats=%+v", stats)
+		}
 	}
 }
