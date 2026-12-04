@@ -1444,7 +1444,14 @@ func matchCompiledStoredDocumentFilter(format DocumentFormat, current []byte, co
 			return compiled.matchJSON(current)
 		}
 		if hasTemplateV1Magic(current, templateV1StoredMagic) {
-			if resolver := mat.activeTemplateV1Resolver(); resolver != nil {
+			if mat.nativeRead != nil {
+				root, err := parseTemplateV1StoredDocument(current)
+				if err != nil {
+					return false, err
+				}
+				return compiled.matchTemplateV1NativeRead(mat.nativeRead, root)
+			}
+			if mat.templateResolver != nil {
 				endForegroundRead := noCollectionForegroundReadEnd
 				if mat.beginForegroundRead != nil {
 					endForegroundRead = mat.beginForegroundRead()
@@ -1454,7 +1461,7 @@ func matchCompiledStoredDocumentFilter(format DocumentFormat, current []byte, co
 				if err != nil {
 					return false, err
 				}
-				return compiled.matchTemplateV1(root, resolver)
+				return compiled.matchTemplateV1(root, mat.templateResolver)
 			}
 		}
 		raw, err := mat.MaterializeJSONInto((*jsonScratch)[:0], current)

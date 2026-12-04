@@ -3,10 +3,13 @@ package collections
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math"
 	"strings"
 	"testing"
+
+	"github.com/snissn/gomap/TreeDB/internal/memtable"
 )
 
 func buildUnslottedTD1D(t testing.TB, mem *templateV1MemoryResolver, id uint64, fields []string, encodedValues []byte) []byte {
@@ -715,5 +718,68 @@ func TestDocumentFilterTemplateV1InvalidUTF8FieldNameParity(t *testing.T) {
 		if got != tc.wantMatch {
 			t.Fatalf("invalid UTF-8 field name %s = %v, want %v (jsonDoc=%s)", tc.name, got, tc.wantMatch, string(jsonBytes))
 		}
+	}
+}
+
+func TestDocumentFilterTemplateV1NativeAdmissionBudgetEnforced(t *testing.T) {
+	mgr, cleanup := openTestCollectionManagerForTier1(t, true)
+	defer cleanup()
+
+	col := createTier2TestCollection(t, mgr, &CollectionMeta{
+		Name:    "t2_native_admission",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatTemplateV1},
+	})
+	docJSON := `{"_id":"n1","name":"Alpha-01","dept":"eng","score":15,"tags":["go","db"]}`
+	if _, err := col.Insert([]byte("n1"), encodeTestDocForFormat(t, DocumentFormatTemplateV1, docJSON)); err != nil {
+		t.Fatalf("Insert: %v", err)
+	}
+	stored, found, err := col.GetInto([]byte("n1"), nil)
+	if err != nil || !found {
+		t.Fatalf("GetInto: found=%v err=%v", found, err)
+	}
+	mat, err := col.NewStoredDocumentJSONMaterializer()
+	if err != nil {
+		t.Fatalf("NewStoredDocumentJSONMaterializer: %v", err)
+	}
+	defer func() { _ = mat.Close() }()
+	if mat.nativeRead == nil {
+		t.Fatalf("expected nativeRead to be populated in native COW mode")
+	}
+
+	compiled, err := compileDocumentFilter(DocumentFilter{
+		Predicates: []FieldPredicate{
+			{Field: "name", Op: FilterOpRegex, Value: FieldString("^Alpha-")},
+			{Field: "score", Op: FilterOpEq, Value: FieldInt64(15)},
+		},
+	})
+	if err != nil {
+		t.Fatalf("compileDocumentFilter: %v", err)
+	}
+
+	budget, ok := mat.nativeRead.capture.NativeAllocator().(*memtable.COWBudget)
+	if !ok {
+		t.Fatalf("expected *memtable.COWBudget, got %T", mat.nativeRead.capture.NativeAllocator())
+	}
+	blocker, err := budget.AcquireExternal(0)
+	if err != nil {
+		t.Fatalf("AcquireExternal(0): %v", err)
+	}
+	avail := budget.Limits().MaxInFlightBytes - budget.Stats().ReservedBytes
+	if err := blocker.Resize(avail); err != nil {
+		blocker.Close()
+		t.Fatalf("Resize(%d): %v", avail, err)
+	}
+
+	var scratch []byte
+	matched, matchErr := matchCompiledStoredDocumentFilter(DocumentFormatTemplateV1, stored, compiled, mat, &scratch)
+	blocker.Close()
+	if !errors.Is(matchErr, memtable.ErrCOWCapacity) {
+		t.Fatalf("expected memtable.ErrCOWCapacity under exhausted native budget, got matched=%v err=%v", matched, matchErr)
+	}
+
+	// After releasing capacity, direct native evaluation succeeds cleanly.
+	matched, matchErr = matchCompiledStoredDocumentFilter(DocumentFormatTemplateV1, stored, compiled, mat, &scratch)
+	if matchErr != nil || !matched {
+		t.Fatalf("post-release direct native filter = (%v, %v), want (true, nil)", matched, matchErr)
 	}
 }

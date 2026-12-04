@@ -10,6 +10,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/buger/jsonparser"
+	backenddb "github.com/snissn/gomap/TreeDB/db"
+	"github.com/snissn/gomap/TreeDB/internal/memtable"
 )
 
 const templateV1MaxExactFloat64Int = 1 << 53
@@ -76,6 +78,32 @@ func (c *templateV1LookupCache) lookupWithFlags(id uint64, resolver templateV1Re
 func (cf *compiledDocumentFilter) matchTemplateV1(root templateV1ObjectRef, resolver templateV1Resolver) (bool, error) {
 	var cache templateV1LookupCache
 	return cf.matchTemplateV1Cached(root, resolver, &cache)
+}
+
+func (cf *compiledDocumentFilter) matchTemplateV1NativeRead(r *NativeJSONRead, root templateV1ObjectRef) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.capture == nil || r.closing || r.failure != nil {
+		return false, backenddb.ErrClosed
+	}
+	lease, err := r.capture.NativeAllocator().AdmitNativeBytes(0)
+	if err != nil {
+		return false, err
+	}
+	defer lease.Close()
+	var charge uint64
+	admit := func(n uint64) error {
+		if n > ^uint64(0)-charge {
+			return memtable.ErrCOWCapacity
+		}
+		if err := lease.Resize(charge + n); err != nil {
+			return err
+		}
+		charge += n
+		return nil
+	}
+	wrapped := &nativeCachedTemplateResolver{read: r, admit: admit}
+	return cf.matchTemplateV1(root, wrapped)
 }
 
 func (cf *compiledDocumentFilter) matchTemplateV1Cached(root templateV1ObjectRef, resolver templateV1Resolver, cache *templateV1LookupCache) (bool, error) {
