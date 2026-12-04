@@ -13,6 +13,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -970,12 +971,15 @@ func writeFileSync(path string, data []byte, perm os.FileMode) error {
 }
 
 func syncDirPITR(dir string) error {
-	f, err := os.Open(dir)
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	d, err := os.Open(dir)
 	if err != nil {
 		return err
 	}
-	syncErr := f.Sync()
-	closeErr := f.Close()
+	syncErr := d.Sync()
+	closeErr := d.Close()
 	if syncErr != nil {
 		return syncErr
 	}
