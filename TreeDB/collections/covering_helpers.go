@@ -109,7 +109,7 @@ func (c *Collection) estimatedDocumentCount(ctx context.Context) (int64, error) 
 		return 0, lastErr
 	}
 	if coord := c.collectionSchemaCoordinator(); coord != nil {
-		return coord.liveDocCount.getOrInit(scanCount)
+		return coord.liveDocCount.getOrInit(ctx, scanCount)
 	}
 	return scanCount()
 }

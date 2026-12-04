@@ -24,39 +24,73 @@ type chunkLifecycleLock struct {
 type collectionLiveDocCount struct {
 	val      atomic.Int64
 	inFlight atomic.Int64
-	initMu   sync.Mutex
 	mu       sync.Mutex
+	initCh   chan struct{}
 	mutSeq   uint64
 }
 
-func (lc *collectionLiveDocCount) getOrInit(scanFn func() (int64, error)) (int64, error) {
+func (lc *collectionLiveDocCount) getOrInit(ctx context.Context, scanFn func() (int64, error)) (int64, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+	}
 	if encoded := lc.val.Load(); encoded > 0 {
 		return encoded - 1, nil
 	}
-	lc.initMu.Lock()
-	defer lc.initMu.Unlock()
-	if encoded := lc.val.Load(); encoded > 0 {
-		return encoded - 1, nil
-	}
-	lc.mu.Lock()
-	seqBefore := lc.mutSeq
-	inFlightBefore := lc.inFlight.Load()
-	lc.mu.Unlock()
+	for {
+		lc.mu.Lock()
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				lc.mu.Unlock()
+				return 0, err
+			}
+		}
+		if encoded := lc.val.Load(); encoded > 0 {
+			lc.mu.Unlock()
+			return encoded - 1, nil
+		}
+		if lc.initCh != nil {
+			waitCh := lc.initCh
+			lc.mu.Unlock()
+			if ctx == nil {
+				<-waitCh
+			} else {
+				select {
+				case <-waitCh:
+				case <-ctx.Done():
+					return 0, ctx.Err()
+				}
+			}
+			continue
+		}
+		ch := make(chan struct{})
+		lc.initCh = ch
+		seqBefore := lc.mutSeq
+		inFlightBefore := lc.inFlight.Load()
+		lc.mu.Unlock()
 
-	count, err := scanFn()
-	if err != nil {
-		return 0, err
-	}
-	if count < 0 {
+		var (
+			count int64
+			err   error
+		)
+		func() {
+			defer func() {
+				lc.mu.Lock()
+				if err == nil && count >= 0 && lc.val.Load() == 0 && inFlightBefore == 0 && lc.inFlight.Load() == 0 && lc.mutSeq == seqBefore {
+					lc.val.Store(count + 1)
+				}
+				lc.initCh = nil
+				close(ch)
+				lc.mu.Unlock()
+			}()
+			count, err = scanFn()
+		}()
+		if err != nil {
+			return 0, err
+		}
 		return count, nil
 	}
-
-	lc.mu.Lock()
-	if lc.val.Load() == 0 && inFlightBefore == 0 && lc.inFlight.Load() == 0 && lc.mutSeq == seqBefore {
-		lc.val.Store(count + 1)
-	}
-	lc.mu.Unlock()
-	return count, nil
 }
 
 func (lc *collectionLiveDocCount) beginMutation() {

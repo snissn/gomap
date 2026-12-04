@@ -5574,10 +5574,10 @@ func (c *Collection) insertOneNoIndexBuffered(id, document []byte, admission *co
 	domain.setBufferedCountLocked(domain.count + 1)
 	domain.writeGeneration++
 	domain.notePrimaryWriteKeysLocked([][]byte{resultID}, domain.writeGeneration)
-	domain.mu.Unlock()
 	if coord != nil {
 		coord.liveDocCount.endMutation(1)
 	}
+	domain.mu.Unlock()
 	return resultID, nil
 }
 
@@ -12811,14 +12811,14 @@ func (c *Collection) insertBatchWithCommandWALIntentSchemaLocked(ids, documents 
 	if err := c.ensureWriteDomainOpen(); err != nil {
 		return nil, err
 	}
-	if coord := c.collectionSchemaCoordinator(); coord != nil && len(ids) > 0 {
+	if coord := c.collectionSchemaCoordinator(); coord != nil && len(documents) > 0 {
 		coord.liveDocCount.beginMutation()
 		defer func() {
 			if resultErr == nil {
 				if commandWALIntent != nil {
 					coord.liveDocCount.endMutationInvalidate()
 				} else {
-					coord.liveDocCount.endMutation(int64(len(ids)))
+					coord.liveDocCount.endMutation(int64(len(documents)))
 				}
 			} else if backenddb.CommitPublicationAccepted(resultErr) || errors.Is(resultErr, ErrCommitAmbiguous) {
 				coord.liveDocCount.endMutationInvalidate()

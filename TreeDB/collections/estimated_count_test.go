@@ -736,6 +736,120 @@ func TestEstimatedDocumentCount_EmptyFilterContextCancellation(t *testing.T) {
 	}
 }
 
+func TestEstimatedDocumentCount_LegacyInsertBatchEdgeShapes(t *testing.T) {
+	db, err := backenddb.Open(backenddb.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("open legacy db: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+	mgr := NewCollectionManager(db)
+	defer func() { _ = mgr.Close() }()
+
+	_, err = mgr.CreateCollection(&CollectionMeta{
+		Name:    "edge_batch_items",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+	})
+	if err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("edge_batch_items")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	// Initialize cached liveDocCount to 0.
+	assertEstimatedAndEmptyCount(t, col, 0, "initial")
+
+	// Non-empty ids with nil documents is a legacy no-op and must not increment count.
+	if _, err := col.InsertBatch([][]byte{[]byte("x")}, nil); err != nil {
+		t.Fatalf("InsertBatch(ids, nil): %v", err)
+	}
+	assertEstimatedAndEmptyCount(t, col, 0, "after-empty-docs-batch")
+
+	// Mismatched nil ids with non-empty documents fails and must not increment count.
+	docs := [][]byte{
+		[]byte(`{"name":"a"}`),
+		[]byte(`{"name":"b"}`),
+	}
+	if _, err := col.InsertBatch(nil, docs); err == nil {
+		t.Fatalf("expected error for InsertBatch(nil, docs)")
+	}
+	assertEstimatedAndEmptyCount(t, col, 0, "after-mismatched-nil-ids-batch")
+
+	// Valid batch + omit-result-IDs batch must increment by len(documents).
+	insertedIDs, err := col.InsertBatch([][]byte{[]byte("a"), []byte("b")}, docs)
+	if err != nil {
+		t.Fatalf("InsertBatch(ids, docs): %v", err)
+	}
+	if len(insertedIDs) != 2 {
+		t.Fatalf("InsertBatch(ids, docs) returned %d ids want 2", len(insertedIDs))
+	}
+	assertEstimatedAndEmptyCount(t, col, 2, "after-valid-batch")
+
+	if err := col.NativewireInsertBatchNoResultIDs([][]byte{[]byte("c"), []byte("d")}, docs, false); err != nil {
+		t.Fatalf("NativewireInsertBatchNoResultIDs: %v", err)
+	}
+	assertEstimatedAndEmptyCount(t, col, 4, "after-no-result-ids-batch")
+}
+
+func TestLiveDocCount_WaiterContextCancellation(t *testing.T) {
+	var lc collectionLiveDocCount
+
+	scanStarted := make(chan struct{})
+	releaseScan := make(chan struct{})
+	firstDone := make(chan struct{})
+	var firstCount int64
+	var firstErr error
+	go func() {
+		defer close(firstDone)
+		firstCount, firstErr = lc.getOrInit(context.Background(), func() (int64, error) {
+			close(scanStarted)
+			<-releaseScan
+			return 42, nil
+		})
+	}()
+
+	<-scanStarted
+
+	// Second caller waits on initCh and cancels while first scan is still blocked.
+	waiterCtx, cancelWaiter := context.WithCancel(context.Background())
+	waiterDone := make(chan error, 1)
+	go func() {
+		_, err := lc.getOrInit(waiterCtx, func() (int64, error) {
+			t.Error("waiter should not run scanFn while first scan is active")
+			return 0, nil
+		})
+		waiterDone <- err
+	}()
+
+	time.Sleep(5 * time.Millisecond)
+	cancelWaiter()
+
+	select {
+	case err := <-waiterDone:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("waiter err=%v want context.Canceled", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("waiter did not unblock promptly after context cancellation")
+	}
+
+	// Unblock first scan and verify it completes and caches 42.
+	close(releaseScan)
+	<-firstDone
+	if firstErr != nil || firstCount != 42 {
+		t.Fatalf("first getOrInit=(%d,%v) want (42,nil)", firstCount, firstErr)
+	}
+
+	// A canceled context must still return context.Canceled even after count is cached.
+	if _, err := lc.getOrInit(waiterCtx, func() (int64, error) { return 0, nil }); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cached getOrInit(canceled)=%v want context.Canceled", err)
+	}
+	if got, err := lc.getOrInit(context.Background(), func() (int64, error) { return 0, nil }); err != nil || got != 42 {
+		t.Fatalf("cached getOrInit=(%d,%v) want (42,nil)", got, err)
+	}
+}
+
 func BenchmarkEstimatedDocumentCount(b *testing.B) {
 	sizes := []int{100, 5000}
 	modes := []struct {
