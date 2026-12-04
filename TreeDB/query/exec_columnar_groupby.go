@@ -351,6 +351,10 @@ func newInt64TagGroupTable(initCap int, numAggs int) *int64TagGroupTable {
 	}
 }
 
+func (t *int64TagGroupTable) approxBytes() int64 {
+	return int64(len(t.tags))*5 + int64(len(t.keys))*8 + int64(len(t.aggs))*32
+}
+
 func (t *int64TagGroupTable) grow() {
 	newCap := len(t.tags) * 2
 	newTags := make([]uint8, newCap)
@@ -427,10 +431,21 @@ func accumulateInt64KeyPart(
 
 	numAggs := len(aggs)
 	local := newInt64TagGroupTable(256, numAggs)
+	if tbl.maxMemBytes > 0 {
+		if err := tbl.checkMemory(local.approxBytes()); err != nil {
+			return false, nil
+		}
+	}
 	keys := keyCol.Int64s
 
-	updateRow := func(r int) {
+	updateRow := func(r int) error {
+		prevLen := len(local.keys)
 		gi := local.findOrInsert(keys[r])
+		if tbl.maxMemBytes > 0 && len(local.keys) > prevLen && (len(local.keys)&63 == 0 || len(local.keys) == 1) {
+			if err := tbl.checkMemory(local.approxBytes()); err != nil {
+				return err
+			}
+		}
 		base := gi * numAggs
 		for ai, a := range aggs {
 			acc := &local.aggs[base+ai]
@@ -453,11 +468,14 @@ func accumulateInt64KeyPart(
 				acc.count++
 			}
 		}
+		return nil
 	}
 
 	if filtered {
 		for _, r := range matched {
-			updateRow(r)
+			if err := updateRow(r); err != nil {
+				return true, err
+			}
 		}
 	} else {
 		vis := batch.Visible
@@ -465,7 +483,9 @@ func accumulateInt64KeyPart(
 			if vis != nil && !vis[r] {
 				continue
 			}
-			updateRow(r)
+			if err := updateRow(r); err != nil {
+				return true, err
+			}
 		}
 	}
 
