@@ -158,51 +158,99 @@ func findSortIndex(meta CollectionMeta, field string, filter DocumentFilter) (In
 
 func (c *Collection) findAndModifyBySortIndex(ctx context.Context, format DocumentFormat, indexName string, req FindAndModifyRequest, maxScan int) (FindAndModifyResult, error) {
 	var mat *StoredDocumentJSONMaterializer
-	if format == DocumentFormatTemplateV1 {
-		var err error
-		mat, err = c.NewStoredDocumentJSONMaterializer()
+	defer func() {
+		if mat != nil {
+			_ = mat.Close()
+		}
+	}()
+	var jsonScratch []byte
+	for attempt := 0; attempt < findAndModifyMaxDriftRetries; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return FindAndModifyResult{}, err
+		}
+		if format == DocumentFormatTemplateV1 {
+			if mat != nil {
+				_ = mat.Close()
+				mat = nil
+			}
+			var err error
+			mat, err = c.NewStoredDocumentJSONMaterializer()
+			if err != nil {
+				return FindAndModifyResult{}, err
+			}
+		}
+
+		var (
+			candidateID []byte
+			found       bool
+			truncated   bool
+			err         error
+		)
+		if len(req.Filter.Predicates) == 0 {
+			// Empty filter: only the top-1 entry in sort order is needed.
+			opts := IndexRangeOptions{
+				Lower: IndexRangeBound{Unbounded: true},
+				Upper: IndexRangeBound{Unbounded: true},
+				Desc:  req.Sort.Descending,
+				Limit: 1,
+			}
+			truncated, err = c.ScanIndexRange(indexName, opts, func(id []byte) (bool, error) {
+				if err := ctx.Err(); err != nil {
+					return false, err
+				}
+				candidateID = bytes.Clone(id)
+				found = true
+				return false, nil
+			})
+		} else {
+			scanLimit := math.MaxInt
+			if maxScan > 0 {
+				scanLimit = maxScan
+			}
+			opts := IndexRangeOptions{
+				Lower: IndexRangeBound{Unbounded: true},
+				Upper: IndexRangeBound{Unbounded: true},
+				Desc:  req.Sort.Descending,
+				Limit: scanLimit,
+			}
+			truncated, err = c.ScanBorrowedDocumentsByIndexRange(indexName, opts, func(rec BorrowedDocumentRecord) (bool, error) {
+				if err := ctx.Err(); err != nil {
+					return false, err
+				}
+				ok, matchErr := matchStoredDocumentFilter(format, rec.Document, req.Filter, mat, &jsonScratch)
+				if matchErr != nil {
+					return false, matchErr
+				}
+				if ok {
+					candidateID = bytes.Clone(rec.ID)
+					found = true
+					return false, nil
+				}
+				return true, nil
+			})
+		}
 		if err != nil {
 			return FindAndModifyResult{}, err
 		}
-		defer func() { _ = mat.Close() }()
-	}
-	var jsonScratch []byte
-	opts := IndexRangeOptions{
-		Lower: IndexRangeBound{Unbounded: true},
-		Upper: IndexRangeBound{Unbounded: true},
-		Desc:  req.Sort.Descending,
-		Limit: maxScan,
-	}
-	var candidateIDs [][]byte
-	truncated, err := c.ScanIndexRange(indexName, opts, func(id []byte) (bool, error) {
-		if err := ctx.Err(); err != nil {
-			return false, err
+		if !found {
+			if truncated && maxScan > 0 {
+				return FindAndModifyResult{}, fmt.Errorf("collections: findAndModify exceeded max scan limit %d", maxScan)
+			}
+			if req.Upsert {
+				return c.findAndModifyUpsert(format, req, mat, &jsonScratch)
+			}
+			return FindAndModifyResult{}, nil
 		}
-		candidateIDs = append(candidateIDs, bytes.Clone(id))
-		return true, nil
-	})
-	if err != nil {
-		return FindAndModifyResult{}, err
-	}
-	for _, id := range candidateIDs {
-		if err := ctx.Err(); err != nil {
-			return FindAndModifyResult{}, err
-		}
-		res, matched, err := c.tryApplyFindAndModifyToID(id, format, req, mat, &jsonScratch)
+		res, matched, err := c.tryApplyFindAndModifyToID(candidateID, format, req, mat, &jsonScratch)
 		if err != nil {
 			return FindAndModifyResult{}, err
 		}
 		if matched {
 			return res, nil
 		}
+		// Candidate drifted concurrently; retry top-1 selection on fresh snapshot.
 	}
-	if truncated && maxScan > 0 {
-		return FindAndModifyResult{}, fmt.Errorf("collections: findAndModify exceeded max scan limit %d", maxScan)
-	}
-	if req.Upsert {
-		return c.findAndModifyUpsert(format, req, mat, &jsonScratch)
-	}
-	return FindAndModifyResult{}, nil
+	return FindAndModifyResult{}, errors.New("collections: findAndModify exceeded concurrent drift retry limit")
 }
 
 func (c *Collection) findAndModifyByTop1Scan(ctx context.Context, format DocumentFormat, req FindAndModifyRequest, maxScan int) (FindAndModifyResult, error) {

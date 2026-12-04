@@ -2097,3 +2097,78 @@ func TestSingleDocumentCandidateRecheckDriftContinuesScanAllFormats(t *testing.T
 		}
 	}
 }
+
+func TestFindAndModifyIndexedSortStopsEarlyAllFormats(t *testing.T) {
+	ctx := context.Background()
+	for _, format := range []DocumentFormat{DocumentFormatTemplateV1, DocumentFormatBSON, DocumentFormatJSON} {
+		for _, standalone := range []bool{false, true} {
+			name := fmt.Sprintf("%s_standalone_%t", format, standalone)
+			t.Run(name, func(t *testing.T) {
+				mgr, cleanup := openTestCollectionManagerForTier1(t, standalone)
+				defer cleanup()
+				if _, err := mgr.CreateCollection(&CollectionMeta{
+					Name:    "queue",
+					Options: CollectionOptions{DocumentFormat: format},
+					Indexes: []IndexDefinition{{Name: "priority_1", Field: "priority", ValueType: IndexValueBSONOrderedV2}},
+				}); err != nil {
+					t.Fatalf("CreateCollection: %v", err)
+				}
+				c, err := mgr.OpenCollection("queue")
+				if err != nil {
+					t.Fatalf("OpenCollection: %v", err)
+				}
+				for i := 1; i <= 50; i++ {
+					id := fmt.Sprintf("j%02d", i)
+					state := "skip"
+					if i == 1 || i == 10 {
+						state = "ready"
+					}
+					raw := fmt.Sprintf(`{"_id":%q,"priority":%d,"state":%q}`, id, i, state)
+					if _, err := c.Insert([]byte(id), encodeTestDocForFormat(t, format, raw)); err != nil {
+						t.Fatalf("Insert %s: %v", id, err)
+					}
+				}
+
+				// 1. Empty filter + MaxScanDocuments==0 pops priority=1 in O(1).
+				res1, err := c.FindAndModify(ctx, FindAndModifyRequest{
+					Sort:   &FindAndModifySort{Field: "priority", Descending: false},
+					Remove: true,
+				})
+				if err != nil || !res1.Found {
+					t.Fatalf("FindAndModify empty filter=(%+v, %v), want Found=true", res1, err)
+				}
+				if raw, err := c.Get([]byte("j01")); err != nil || len(raw) != 0 {
+					t.Fatalf("j01 after indexed FindAndModify remove=(%q, %v), want missing", raw, err)
+				}
+
+				// 2. Selective filter + MaxScanDocuments==0 skips priorities 2..9 and pops priority=10.
+				res2, err := c.FindAndModify(ctx, FindAndModifyRequest{
+					Filter: DocumentFilter{
+						Predicates: []FieldPredicate{{Field: "state", Op: FilterOpEq, Value: FieldString("ready")}},
+					},
+					Sort:   &FindAndModifySort{Field: "priority", Descending: false},
+					Remove: true,
+				})
+				if err != nil || !res2.Found {
+					t.Fatalf("FindAndModify filtered=(%+v, %v), want Found=true", res2, err)
+				}
+				if raw, err := c.Get([]byte("j10")); err != nil || len(raw) != 0 {
+					t.Fatalf("j10 after filtered indexed FindAndModify remove=(%q, %v), want missing", raw, err)
+				}
+
+				// 3. Bounded MaxScanDocuments returns max scan error when no match is within limit.
+				_, err = c.FindAndModify(ctx, FindAndModifyRequest{
+					Filter: DocumentFilter{
+						Predicates: []FieldPredicate{{Field: "state", Op: FilterOpEq, Value: FieldString("ready")}},
+					},
+					Sort:             &FindAndModifySort{Field: "priority", Descending: false},
+					Remove:           true,
+					MaxScanDocuments: 5,
+				})
+				if err == nil || !strings.Contains(err.Error(), "max scan limit") {
+					t.Fatalf("FindAndModify over MaxScanDocuments=5 err=%v, want max scan limit error", err)
+				}
+			})
+		}
+	}
+}
