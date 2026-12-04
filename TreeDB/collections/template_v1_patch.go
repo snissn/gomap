@@ -8,11 +8,13 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"unsafe"
+	"weak"
 
 	backenddb "github.com/snissn/gomap/TreeDB/db"
 	"github.com/snissn/gomap/TreeDB/internal/commitlog"
@@ -2554,7 +2556,7 @@ func (c *Collection) nativeUpdateTemplateV1PatchBatchCommit(items []TemplateV1Pa
 }
 
 type templateV1DomainCacheKey struct {
-	dbPtr            uintptr
+	dbID             uint64
 	incarnation      uint64
 	baseRoot         uint64
 	catalogRoot      uint64
@@ -2574,15 +2576,66 @@ type templateV1HashCacheKey struct {
 	hash   [32]byte
 }
 
+type templateV1DBCleanup struct {
+	wp   weak.Pointer[backenddb.DB]
+	dbID uint64
+}
+
 const templateV1CommittedCacheMaxEntries = 256
 
 type templateV1CommittedCache struct {
-	mu     sync.RWMutex
-	byID   map[templateV1IDCacheKey]*templateV1Template
-	byHash map[templateV1HashCacheKey]*templateV1Template
+	mu       sync.RWMutex
+	nextDBID uint64
+	dbIDs    map[weak.Pointer[backenddb.DB]]uint64
+	byID     map[templateV1IDCacheKey]*templateV1Template
+	byHash   map[templateV1HashCacheKey]*templateV1Template
 }
 
 var globalTemplateV1CommittedCache templateV1CommittedCache
+
+func evictTemplateV1DBCache(arg templateV1DBCleanup) {
+	c := &globalTemplateV1CommittedCache
+	c.mu.Lock()
+	delete(c.dbIDs, arg.wp)
+	for k := range c.byID {
+		if k.domain.dbID == arg.dbID {
+			delete(c.byID, k)
+		}
+	}
+	for k := range c.byHash {
+		if k.domain.dbID == arg.dbID {
+			delete(c.byHash, k)
+		}
+	}
+	c.mu.Unlock()
+}
+
+func (c *templateV1CommittedCache) dbID(db *backenddb.DB) uint64 {
+	if db == nil {
+		return 0
+	}
+	wp := weak.Make(db)
+	c.mu.RLock()
+	id, ok := c.dbIDs[wp]
+	c.mu.RUnlock()
+	if ok {
+		return id
+	}
+	c.mu.Lock()
+	if id, ok = c.dbIDs[wp]; ok {
+		c.mu.Unlock()
+		return id
+	}
+	if c.dbIDs == nil {
+		c.dbIDs = make(map[weak.Pointer[backenddb.DB]]uint64, 8)
+	}
+	c.nextDBID++
+	id = c.nextDBID
+	c.dbIDs[wp] = id
+	c.mu.Unlock()
+	runtime.AddCleanup(db, evictTemplateV1DBCache, templateV1DBCleanup{wp: wp, dbID: id})
+	return id
+}
 
 func (c *templateV1CommittedCache) lookupID(domain templateV1DomainCacheKey, id uint64) (*templateV1Template, bool) {
 	c.mu.RLock()
@@ -2613,7 +2666,7 @@ func (c *templateV1CommittedCache) store(domain templateV1DomainCacheKey, tpl *t
 }
 
 func nativeTemplateDomainCacheKey(g *nativeJSONTxnBinding) (templateV1DomainCacheKey, bool) {
-	if g == nil || g.probe.collection == nil || len(g.templateRecords) != 0 {
+	if g == nil || g.probe.database == nil || g.probe.collection == nil || len(g.templateRecords) != 0 {
 		return templateV1DomainCacheKey{}, false
 	}
 	domain, ok := g.probe.collection.domains.Get("templates")
@@ -2621,7 +2674,7 @@ func nativeTemplateDomainCacheKey(g *nativeJSONTxnBinding) (templateV1DomainCach
 		return templateV1DomainCacheKey{}, false
 	}
 	return templateV1DomainCacheKey{
-		dbPtr:            uintptr(unsafe.Pointer(g.probe.database)),
+		dbID:             globalTemplateV1CommittedCache.dbID(g.probe.database),
 		incarnation:      g.probe.collection.incarnation,
 		baseRoot:         domain.baseRoot,
 		catalogRoot:      domain.catalogRoot,

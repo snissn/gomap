@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -3181,5 +3182,136 @@ func BenchmarkTemplateV1FieldAddingExtended(b *testing.B) {
 			}
 			b.StopTimer()
 		})
+	}
+}
+
+func TestTemplateV1CommittedCacheLifetimeIsolationAcrossSequentialDBs(t *testing.T) {
+	openStandalone := func(dir string) (*treedb.DB, *backenddb.DB, *CollectionManager) {
+		opts := treedb.OptionsFor(treedb.ProfileNoWALFast, dir)
+		opts.ValueLog.PointerThreshold = 128
+		opts.MemtableMode = "cow_btree"
+		opts.FlushThreshold = 1 << 30
+		opts.BackgroundCheckpointInterval = -1
+		opts.BackgroundCheckpointIdleDuration = -1
+		owner, err := treedb.Open(opts)
+		if err != nil {
+			t.Fatalf("open treedb: %v", err)
+		}
+		d, err := owner.NativeSemanticBackend()
+		if err != nil {
+			_ = owner.Close()
+			t.Fatalf("NativeSemanticBackend: %v", err)
+		}
+		return owner, d, NewCollectionManager(d)
+	}
+
+	var firstDBID uint64
+	func() {
+		owner, d, mgr := openStandalone(t.TempDir())
+		defer func() {
+			_ = mgr.Close()
+			_ = owner.Close()
+		}()
+		if _, err := mgr.CreateCollection(&CollectionMeta{
+			Name: "items",
+			Options: CollectionOptions{
+				DocumentFormat:        DocumentFormatTemplateV1,
+				BufferedIndexedWrites: true,
+			},
+		}); err != nil {
+			t.Fatalf("db1 CreateCollection: %v", err)
+		}
+		col, err := mgr.OpenCollection("items")
+		if err != nil {
+			t.Fatalf("db1 OpenCollection: %v", err)
+		}
+		ids := [][]byte{[]byte("doc-1"), []byte("doc-2")}
+		docs := [][]byte{
+			encodeTestDocForFormat(t, DocumentFormatTemplateV1, `{"_id":"doc-1","alpha":1,"beta":"b1","gamma":3,"score":10}`),
+			encodeTestDocForFormat(t, DocumentFormatTemplateV1, `{"_id":"doc-2","alpha":2,"beta":"b2","gamma":4,"score":20}`),
+		}
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			t.Fatalf("db1 InsertBatch: %v", err)
+		}
+		if err := owner.Checkpoint(); err != nil {
+			t.Fatalf("db1 Checkpoint: %v", err)
+		}
+		for i, id := range ids {
+			mut := DocumentMutation{
+				Ops: []FieldMutation{
+					{Op: FieldOpMin, Path: "tier1_min", Value: FieldInt64(int64(100 - i))},
+					{Op: FieldOpMax, Path: "tier1_max", Value: FieldInt64(int64(10 + i))},
+					{Op: FieldOpCurrentDate, Path: "tier1_ts"},
+				},
+			}
+			if _, err := col.MutateDocument(id, mut, MutateOptions{}); err != nil {
+				t.Fatalf("db1 MutateDocument(%d): %v", i, err)
+			}
+		}
+		firstDBID = globalTemplateV1CommittedCache.dbID(d)
+	}()
+
+	runtime.GC()
+	runtime.GC()
+
+	owner2, d2, mgr2 := openStandalone(t.TempDir())
+	defer func() {
+		_ = mgr2.Close()
+		_ = owner2.Close()
+	}()
+	secondDBID := globalTemplateV1CommittedCache.dbID(d2)
+	if secondDBID <= firstDBID {
+		t.Fatalf("expected strictly monotonic dbID across sequential DBs: first=%d second=%d", firstDBID, secondDBID)
+	}
+	if _, err := mgr2.CreateCollection(&CollectionMeta{
+		Name: "items",
+		Options: CollectionOptions{
+			DocumentFormat:        DocumentFormatTemplateV1,
+			BufferedIndexedWrites: true,
+		},
+	}); err != nil {
+		t.Fatalf("db2 CreateCollection: %v", err)
+	}
+	col2, err := mgr2.OpenCollection("items")
+	if err != nil {
+		t.Fatalf("db2 OpenCollection: %v", err)
+	}
+	ids2 := [][]byte{[]byte("doc-1"), []byte("doc-2")}
+	docs2 := [][]byte{
+		encodeTestDocForFormat(t, DocumentFormatTemplateV1, `{"_id":"doc-1","delta":11,"epsilon":"e1","zeta":33,"score":100}`),
+		encodeTestDocForFormat(t, DocumentFormatTemplateV1, `{"_id":"doc-2","delta":22,"epsilon":"e2","zeta":44,"score":200}`),
+	}
+	if _, err := col2.InsertBatch(ids2, docs2); err != nil {
+		t.Fatalf("db2 InsertBatch: %v", err)
+	}
+	if err := owner2.Checkpoint(); err != nil {
+		t.Fatalf("db2 Checkpoint: %v", err)
+	}
+	for i, id := range ids2 {
+		mut := DocumentMutation{
+			Ops: []FieldMutation{
+				{Op: FieldOpMin, Path: "tier1_min", Value: FieldInt64(int64(500 - i))},
+				{Op: FieldOpMax, Path: "tier1_max", Value: FieldInt64(int64(50 + i))},
+				{Op: FieldOpCurrentDate, Path: "tier1_ts"},
+			},
+		}
+		res, err := col2.MutateDocument(id, mut, MutateOptions{})
+		if err != nil || res.MatchedCount != 1 || res.ModifiedCount != 1 {
+			t.Fatalf("db2 MutateDocument(%d): res=%+v err=%v", i, res, err)
+		}
+		raw, err := col2.Get(id)
+		if err != nil {
+			t.Fatalf("db2 Get(%d): %v", i, err)
+		}
+		got := decodeTestDocToMap(t, col2, DocumentFormatTemplateV1, raw)
+		if got["delta"] != float64(11*(i+1)) || got["epsilon"] != fmt.Sprintf("e%d", i+1) || got["zeta"] != float64(11*(i+3)) {
+			t.Fatalf("db2 doc %d corrupted fields: %+v", i, got)
+		}
+		if _, leaked := got["alpha"]; leaked {
+			t.Fatalf("db2 doc %d leaked db1 template field alpha: %+v", i, got)
+		}
+		if got["tier1_min"] != float64(500-i) || got["tier1_max"] != float64(50+i) {
+			t.Fatalf("db2 doc %d unexpected extended fields: %+v", i, got)
+		}
 	}
 }
