@@ -3339,3 +3339,27 @@ func TestSQLReviewFixesRound36(t *testing.T) {
 		t.Fatalf("got %+v, want [{1 10 1} {1 20 1}]", got)
 	}
 }
+
+func TestSQLReviewFixesRound37(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "r37_agg"}); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	if _, err := db.Exec(`INSERT INTO r37_agg (_id, s) VALUES ('1', '{"v":6}')`); err != nil {
+		t.Fatalf("insert 1: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO r37_agg (_id, s) VALUES ('2', '{"v":2}')`); err != nil {
+		t.Fatalf("insert 2: %v", err)
+	}
+	var v int64
+	if err := db.QueryRow(`SELECT MAX(s)->'v' FROM r37_agg`).Scan(&v); err != nil {
+		t.Fatalf("SELECT MAX(s)->'v': %v", err)
+	}
+	if v != 6 {
+		t.Fatalf("got %d, want 6", v)
+	}
+}

@@ -1364,6 +1364,8 @@ func containsAggregate(e Expr) bool {
 		return containsAggregate(n.Child)
 	case *LikeExpr:
 		return containsAggregate(n.Child)
+	case *JSONPathExpr:
+		return containsAggregate(n.Target)
 	case *CastExpr:
 		return containsAggregate(n.Expr)
 	case *CaseExpr:
