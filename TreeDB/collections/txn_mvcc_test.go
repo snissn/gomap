@@ -1730,3 +1730,159 @@ func TestCollectionTxn_EmptyDocumentPreservedNotTombstone(t *testing.T) {
 		})
 	}
 }
+
+func TestCollectionTxn_NativeTrackReadSetReadOnlyCollectionAtomicValidation(t *testing.T) {
+	mgr := openNativeTxnTestManager(t)
+	if mgr.nativeJSON == nil {
+		t.Fatal("expected nativeJSON manager")
+	}
+	if _, err := mgr.CreateCollection(&CollectionMeta{Name: "colA"}); err != nil {
+		t.Fatalf("create colA: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&CollectionMeta{Name: "colB"}); err != nil {
+		t.Fatalf("create colB: %v", err)
+	}
+	colA, err := mgr.OpenCollection("colA")
+	if err != nil {
+		t.Fatalf("open colA: %v", err)
+	}
+	colB, err := mgr.OpenCollection("colB")
+	if err != nil {
+		t.Fatalf("open colB: %v", err)
+	}
+	if _, err := colA.Insert([]byte("a1"), []byte(`{"v":1}`)); err != nil {
+		t.Fatalf("seed colA/a1: %v", err)
+	}
+
+	t.Run("concurrent_write_in_commit_window", func(t *testing.T) {
+		tx, err := mgr.BeginTransaction(TransactionOptions{TrackReadSet: true})
+		if err != nil {
+			t.Fatalf("BeginTransaction: %v", err)
+		}
+		got, err := tx.Get("colA", []byte("a1"))
+		if err != nil {
+			t.Fatalf("tx.Get colA/a1: %v", err)
+		}
+		if string(got) != `{"v":1}` {
+			t.Fatalf("tx.Get colA/a1 = %q, want %q", got, `{"v":1}`)
+		}
+		if _, err := tx.Insert("colB", []byte("b_window"), []byte(`{"from":"a1"}`)); err != nil {
+			t.Fatalf("tx.Insert colB/b_window: %v", err)
+		}
+
+		var hookErr error
+		tx.beforeNativeCommit = func() {
+			_, hookErr = colA.Replace([]byte("a1"), []byte(`{"v":2}`))
+		}
+
+		err = tx.Commit(context.Background())
+		if hookErr != nil {
+			t.Fatalf("concurrent colA.Replace in commit window: %v", hookErr)
+		}
+		if !errors.Is(err, ErrTxnConflict) {
+			t.Fatalf("Commit() = %v, want ErrTxnConflict", err)
+		}
+		gotB, err := colB.Get([]byte("b_window"))
+		if err != nil {
+			t.Fatalf("colB.Get b_window: %v", err)
+		}
+		if gotB != nil {
+			t.Fatalf("colB/b_window = %q, want nil (uncommitted)", gotB)
+		}
+	})
+
+	t.Run("concurrent_insert_missing_key_in_commit_window", func(t *testing.T) {
+		tx, err := mgr.BeginTransaction(TransactionOptions{TrackReadSet: true})
+		if err != nil {
+			t.Fatalf("BeginTransaction: %v", err)
+		}
+		got, err := tx.Get("colA", []byte("a_missing"))
+		if err != nil {
+			t.Fatalf("tx.Get colA/a_missing: %v", err)
+		}
+		if got != nil {
+			t.Fatalf("tx.Get colA/a_missing = %q, want nil", got)
+		}
+		if _, err := tx.Insert("colB", []byte("b_missing_window"), []byte(`{"from":"missing"}`)); err != nil {
+			t.Fatalf("tx.Insert colB/b_missing_window: %v", err)
+		}
+
+		var hookErr error
+		tx.beforeNativeCommit = func() {
+			_, hookErr = colA.Insert([]byte("a_missing"), []byte(`{"v":99}`))
+		}
+
+		err = tx.Commit(context.Background())
+		if hookErr != nil {
+			t.Fatalf("concurrent colA.Insert in commit window: %v", hookErr)
+		}
+		if !errors.Is(err, ErrTxnConflict) {
+			t.Fatalf("Commit() = %v, want ErrTxnConflict", err)
+		}
+		gotB, err := colB.Get([]byte("b_missing_window"))
+		if err != nil {
+			t.Fatalf("colB.Get b_missing_window: %v", err)
+		}
+		if gotB != nil {
+			t.Fatalf("colB/b_missing_window = %q, want nil (uncommitted)", gotB)
+		}
+	})
+
+	t.Run("concurrent_write_between_begin_and_commit", func(t *testing.T) {
+		tx, err := mgr.BeginTransaction(TransactionOptions{TrackReadSet: true})
+		if err != nil {
+			t.Fatalf("BeginTransaction: %v", err)
+		}
+		got, err := tx.Get("colA", []byte("a1"))
+		if err != nil {
+			t.Fatalf("tx.Get colA/a1: %v", err)
+		}
+		if string(got) != `{"v":2}` {
+			t.Fatalf("tx.Get colA/a1 = %q, want %q", got, `{"v":2}`)
+		}
+		if _, err := colA.Replace([]byte("a1"), []byte(`{"v":3}`)); err != nil {
+			t.Fatalf("concurrent colA.Replace: %v", err)
+		}
+		if _, err := tx.Insert("colB", []byte("b_between"), []byte(`{"from":"a1"}`)); err != nil {
+			t.Fatalf("tx.Insert colB/b_between: %v", err)
+		}
+		err = tx.Commit(context.Background())
+		if !errors.Is(err, ErrTxnConflict) {
+			t.Fatalf("Commit() = %v, want ErrTxnConflict", err)
+		}
+		gotB, err := colB.Get([]byte("b_between"))
+		if err != nil {
+			t.Fatalf("colB.Get b_between: %v", err)
+		}
+		if gotB != nil {
+			t.Fatalf("colB/b_between = %q, want nil (uncommitted)", gotB)
+		}
+	})
+
+	t.Run("non_conflicting_read_only_and_write", func(t *testing.T) {
+		tx, err := mgr.BeginTransaction(TransactionOptions{TrackReadSet: true})
+		if err != nil {
+			t.Fatalf("BeginTransaction: %v", err)
+		}
+		got, err := tx.Get("colA", []byte("a1"))
+		if err != nil {
+			t.Fatalf("tx.Get colA/a1: %v", err)
+		}
+		if string(got) != `{"v":3}` {
+			t.Fatalf("tx.Get colA/a1 = %q, want %q", got, `{"v":3}`)
+		}
+		if _, err := tx.Insert("colB", []byte("b_ok"), []byte(`{"from":"a1","v":3}`)); err != nil {
+			t.Fatalf("tx.Insert colB/b_ok: %v", err)
+		}
+		if err := tx.Commit(context.Background()); err != nil {
+			t.Fatalf("Commit() = %v, want nil", err)
+		}
+		gotB, err := colB.Get([]byte("b_ok"))
+		if err != nil {
+			t.Fatalf("colB.Get b_ok: %v", err)
+		}
+		if string(gotB) != `{"from":"a1","v":3}` {
+			t.Fatalf("colB/b_ok = %q, want %q", gotB, `{"from":"a1","v":3}`)
+		}
+	})
+}

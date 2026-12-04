@@ -91,14 +91,15 @@ type txnCollectionState struct {
 // transaction with snapshot isolation, read-your-own-writes, optimistic
 // write-conflict detection, and atomic all-or-nothing commit.
 type Transaction struct {
-	mu            sync.Mutex
-	manager       *CollectionManager
-	opts          TransactionOptions
-	startSeq      uint64
-	snap          *backenddb.Snapshot             // shared DB snapshot for legacy mode
-	nativeCapture backenddb.NativeSemanticCapture // shared complete-cut capture for nativeJSON mode
-	collections   map[string]*txnCollectionState
-	closed        bool
+	mu                 sync.Mutex
+	manager            *CollectionManager
+	opts               TransactionOptions
+	startSeq           uint64
+	snap               *backenddb.Snapshot             // shared DB snapshot for legacy mode
+	nativeCapture      backenddb.NativeSemanticCapture // shared complete-cut capture for nativeJSON mode
+	collections        map[string]*txnCollectionState
+	closed             bool
+	beforeNativeCommit func()
 }
 
 // BeginTransaction starts a new snapshot-isolated multi-document,
@@ -1053,13 +1054,21 @@ func (tx *Transaction) validateReadOnlyConflictsLocked() error {
 }
 
 func (tx *Transaction) commitNativeLocked(ctx context.Context) error {
-	colNames := make([]string, 0, len(tx.collections))
+	writeColNames := make([]string, 0, len(tx.collections))
+	boundColNames := make([]string, 0, len(tx.collections))
+	boundCols := make(map[string]struct{}, len(tx.collections))
 	for name, st := range tx.collections {
-		if st.hasWrites && len(st.writes) > 0 {
-			colNames = append(colNames, name)
+		hasWrites := st.hasWrites && len(st.writes) > 0
+		if hasWrites {
+			writeColNames = append(writeColNames, name)
+		}
+		if hasWrites || (tx.opts.TrackReadSet && len(st.reads) > 0) {
+			boundColNames = append(boundColNames, name)
+			boundCols[name] = struct{}{}
 		}
 	}
-	sort.Strings(colNames)
+	sort.Strings(writeColNames)
+	sort.Strings(boundColNames)
 
 	// 1. Version-based conflict check (catches ABA and read-set conflicts).
 	for colName, st := range tx.collections {
@@ -1077,9 +1086,9 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context) error {
 		}
 	}
 
-	// 2. Open atomic NativeJSONTxn across all written collections and verify
-	// every touched collection still has the exact same incarnation.
-	ntx, err := tx.manager.nativeJSON.Begin(colNames[0], colNames[1:]...)
+	// 2. Open atomic NativeJSONTxn across all written and read-tracked collections
+	// and verify every bound collection still has the exact same incarnation.
+	ntx, err := tx.manager.nativeJSON.Begin(boundColNames[0], boundColNames[1:]...)
 	if err != nil {
 		if errors.Is(err, ErrCollectionNotFound) || errors.Is(err, tree.ErrKeyNotFound) {
 			return ErrTxnConflict
@@ -1097,10 +1106,13 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context) error {
 	}
 
 	// 3. Live-vs-snapshot conflict check (catches concurrent non-transactional writes
-	// and drop/recreate of read-only touched collections).
+	// and drop/recreate of read-only touched collections). Read-only tracked collections
+	// are bound in ntx and read via ntx.GetFrom so their read keys and catalog incarnations
+	// become dependencies validated atomically by ntx.Commit().
 	for colName, st := range tx.collections {
+		_, bound := boundCols[colName]
 		var roLiveRead *NativeJSONRead
-		if !st.hasWrites {
+		if !bound {
 			liveRead, capErr := tx.manager.nativeJSON.Capture(colName)
 			if capErr != nil {
 				if errors.Is(capErr, ErrCollectionNotFound) || errors.Is(capErr, tree.ErrKeyNotFound) {
@@ -1119,7 +1131,7 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context) error {
 		checkKey := func(docKey string) error {
 			var liveDoc []byte
 			var liveErr error
-			if st.hasWrites {
+			if bound {
 				liveDoc, liveErr = ntx.GetFrom(colName, []byte(docKey))
 			} else {
 				liveDoc, liveErr = roLiveRead.Get([]byte(docKey))
@@ -1164,7 +1176,7 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context) error {
 
 	// 4. Replay net staged writes into NativeJSONTxn.
 	stagedMutations := false
-	for _, colName := range colNames {
+	for _, colName := range writeColNames {
 		st := tx.collections[colName]
 		var (
 			insertIDs  [][]byte
@@ -1228,6 +1240,9 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context) error {
 	}
 	if !stagedMutations {
 		return nil
+	}
+	if tx.beforeNativeCommit != nil {
+		tx.beforeNativeCommit()
 	}
 	if err := ntx.Commit(); err != nil {
 		if errors.Is(err, backenddb.ErrTxnTooOld) || errors.Is(err, backenddb.ErrConcurrentModification) || errors.Is(err, ErrConcurrentMutation) || errors.Is(err, backenddb.ErrRootPublicationBasisMismatch) || errors.Is(err, ErrCollectionNotFound) {
