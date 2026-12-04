@@ -1329,3 +1329,20 @@ func TestSQLProjectionPreservesLiteralExtJSONObject(t *testing.T) {
 		t.Fatalf("expected literal KindObject {\"$numberLong\":\"42\"}, got %+v", got)
 	}
 }
+
+func TestCompareValuesSQLBytesAndMongoObjectOrder(t *testing.T) {
+	// SQL semantics preserves lexicographic byte ordering: {255} > {0, 0}.
+	if c, ok := query.CompareValues(query.BytesValue([]byte{255}), query.BytesValue([]byte{0, 0}), query.NullSemanticsSQL); !ok || c <= 0 {
+		t.Fatalf("SQL BytesValue({255}) vs BytesValue({0,0}) got (%d, %v), want (>0, true)", c, ok)
+	}
+	// Mongo semantics uses BSON length-first binary ordering: {255} < {0, 0}.
+	if c, ok := query.CompareValues(query.BytesValue([]byte{255}), query.BytesValue([]byte{0, 0}), query.NullSemanticsMongo); !ok || c >= 0 {
+		t.Fatalf("Mongo BytesValue({255}) vs BytesValue({0,0}) got (%d, %v), want (<0, true)", c, ok)
+	}
+	// Mongo object comparison compares value-type rank before field names: {z: 1} < {a: "x"}.
+	o1 := query.ObjectValue([]query.Value{query.StringValue("z"), query.Int64Value(1)})
+	o2 := query.ObjectValue([]query.Value{query.StringValue("a"), query.StringValue("x")})
+	if c, ok := query.CompareValues(o1, o2, query.NullSemanticsMongo); !ok || c >= 0 {
+		t.Fatalf("Mongo {z:1} vs {a:\"x\"} got (%d, %v), want (<0, true)", c, ok)
+	}
+}

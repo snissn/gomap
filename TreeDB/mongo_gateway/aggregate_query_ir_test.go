@@ -4372,3 +4372,36 @@ func TestMongoGatewayAggregateReviewFixesRound35(t *testing.T) {
 		}
 	})
 }
+
+func TestMongoGatewayAggregateReviewFixesRound36(t *testing.T) {
+	_, client, cleanup := startOfficialDriverServerWithOptions(t, collections.CollectionOptions{})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	coll := client.Database("r36agg").Collection("obj_cmp")
+	if _, err := coll.InsertOne(ctx, bson.D{
+		{Key: "_id", Value: "o1"},
+		{Key: "left", Value: bson.D{{Key: "z", Value: int32(1)}}},
+		{Key: "right", Value: bson.D{{Key: "a", Value: "x"}}},
+	}); err != nil {
+		t.Fatalf("InsertOne: %v", err)
+	}
+	cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+		{{Key: "$project", Value: bson.D{
+			{Key: "_id", Value: 0},
+			{Key: "lt", Value: bson.D{{Key: "$lt", Value: bson.A{"$left", "$right"}}}},
+		}}},
+	})
+	if err != nil {
+		t.Fatalf("Aggregate: %v", err)
+	}
+	var rows []bson.M
+	if err := cur.All(ctx, &rows); err != nil {
+		t.Fatalf("All: %v", err)
+	}
+	if len(rows) != 1 || rows[0]["lt"] != true {
+		t.Fatalf("expected {z:1} < {a:\"x\"} to be true, got %+v", rows)
+	}
+}

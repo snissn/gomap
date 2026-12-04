@@ -2152,7 +2152,15 @@ func compareMongoAggValues(a, b Value) int {
 			n = len(b.Elems)
 		}
 		for i := 0; i+1 < n; i += 2 {
-			if c := compareMongoAggValues(a.Elems[i], b.Elems[i]); c != 0 {
+			ra := mongoAggTypeRank(a.Elems[i+1].Kind)
+			rb := mongoAggTypeRank(b.Elems[i+1].Kind)
+			if ra != rb {
+				if ra < rb {
+					return -1
+				}
+				return 1
+			}
+			if c := bytes.Compare(a.Elems[i].Bytes, b.Elems[i].Bytes); c != 0 {
 				return c
 			}
 			if c := compareMongoAggValues(a.Elems[i+1], b.Elems[i+1]); c != 0 {
@@ -2169,4 +2177,11 @@ func compareMongoAggValues(a, b Value) int {
 	}
 	c, _ := CompareValues(a, b, NullSemanticsMongo)
 	return c
+}
+
+func mongoAggTypeRank(k ValueKind) int {
+	if k == KindMissing {
+		return 0
+	}
+	return int(bsonTypeRankWith(k, NullSemanticsMongo))
 }

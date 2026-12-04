@@ -508,10 +508,30 @@ func CompareValues(a, b Value, semantics NullSemantics) (int, bool) {
 		if len(b.Elems) < n {
 			n = len(b.Elems)
 		}
-		for i := 0; i < n; i++ {
-			c, ok := CompareValues(a.Elems[i], b.Elems[i], NullSemanticsMongo)
-			if !ok || c != 0 {
-				return c, true
+		if semantics == NullSemanticsMongo {
+			for i := 0; i+1 < n; i += 2 {
+				vra := bsonTypeRankWith(a.Elems[i+1].Kind, NullSemanticsMongo)
+				vrb := bsonTypeRankWith(b.Elems[i+1].Kind, NullSemanticsMongo)
+				if vra != vrb {
+					if vra < vrb {
+						return -1, true
+					}
+					return 1, true
+				}
+				if c := bytes.Compare(a.Elems[i].Bytes, b.Elems[i].Bytes); c != 0 {
+					return c, true
+				}
+				c, ok := CompareValues(a.Elems[i+1], b.Elems[i+1], NullSemanticsMongo)
+				if !ok || c != 0 {
+					return c, true
+				}
+			}
+		} else {
+			for i := 0; i < n; i++ {
+				c, ok := CompareValues(a.Elems[i], b.Elems[i], semantics)
+				if !ok || c != 0 {
+					return c, true
+				}
 			}
 		}
 		if len(a.Elems) < len(b.Elems) {
@@ -540,17 +560,19 @@ func CompareValues(a, b Value, semantics NullSemantics) (int, bool) {
 		}
 		return 0, true
 	case 6:
-		if len(a.Bytes) != len(b.Bytes) {
-			if len(a.Bytes) < len(b.Bytes) {
-				return -1, true
+		if semantics == NullSemanticsMongo {
+			if len(a.Bytes) != len(b.Bytes) {
+				if len(a.Bytes) < len(b.Bytes) {
+					return -1, true
+				}
+				return 1, true
 			}
-			return 1, true
-		}
-		if a.I64 != b.I64 {
-			if a.I64 < b.I64 {
-				return -1, true
+			if a.I64 != b.I64 {
+				if a.I64 < b.I64 {
+					return -1, true
+				}
+				return 1, true
 			}
-			return 1, true
 		}
 		return bytes.Compare(a.Bytes, b.Bytes), true
 	case 7:
