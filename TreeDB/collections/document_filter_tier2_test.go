@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
 )
 
 func insertTier2FixtureDocs(t *testing.T, col *Collection, format DocumentFormat) {
@@ -836,6 +837,105 @@ func TestDocumentFilterTier2AnchoredRegexPrefixExtractionAndPushdown(t *testing.
 				if cnt.PrimaryDocsRead > 2 {
 					t.Fatalf("CountDocuments(%q) PrimaryDocsRead = %d, want <= 2 (index pushdown)", pattern, cnt.PrimaryDocsRead)
 				}
+			}
+		})
+	}
+}
+
+func TestDocumentFilterTier2JSONRawBSONStringOperands(t *testing.T) {
+	mgr, cleanup := openTestCollectionManagerForTier1(t, false)
+	defer cleanup()
+
+	col := createTier2TestCollection(t, mgr, &CollectionMeta{
+		Name:    "json_raw_bson_string",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+	})
+	insertTier2FixtureDocs(t, col, DocumentFormatJSON)
+
+	rawStr := func(s string) FieldValue {
+		return FieldRawBSON(byte(bson.TypeString), bsoncore.AppendString(nil, s))
+	}
+
+	ctx := context.Background()
+	cases := []struct {
+		name   string
+		filter DocumentFilter
+		want   []string
+	}{
+		{
+			name: "eq_raw_bson_string",
+			filter: DocumentFilter{
+				Predicates: []FieldPredicate{
+					{Field: "dept", Op: FilterOpEq, Value: rawStr("eng")},
+				},
+			},
+			want: []string{"d1", "d2"},
+		},
+		{
+			name: "ne_raw_bson_string",
+			filter: DocumentFilter{
+				Predicates: []FieldPredicate{
+					{Field: "dept", Op: FilterOpNe, Value: rawStr("eng")},
+				},
+			},
+			want: []string{"d3", "d4", "d5", "d6"},
+		},
+		{
+			name: "in_raw_bson_string",
+			filter: DocumentFilter{
+				Predicates: []FieldPredicate{
+					{Field: "dept", Op: FilterOpIn, Values: []FieldValue{rawStr("eng"), rawStr("ops")}},
+				},
+			},
+			want: []string{"d1", "d2", "d3", "d5"},
+		},
+		{
+			name: "nin_raw_bson_string",
+			filter: DocumentFilter{
+				Predicates: []FieldPredicate{
+					{Field: "dept", Op: FilterOpNin, Values: []FieldValue{rawStr("eng"), rawStr("ops")}},
+				},
+			},
+			want: []string{"d4", "d6"},
+		},
+		{
+			name: "nin_array_raw_bson_string",
+			filter: DocumentFilter{
+				Predicates: []FieldPredicate{
+					{Field: "tags", Op: FilterOpNin, Values: []FieldValue{rawStr("go"), rawStr("ops")}},
+				},
+			},
+			want: []string{"d4", "d6"},
+		},
+		{
+			name: "all_raw_bson_string",
+			filter: DocumentFilter{
+				Predicates: []FieldPredicate{
+					{Field: "tags", Op: FilterOpAll, Values: []FieldValue{rawStr("db"), rawStr("go")}},
+				},
+			},
+			want: []string{"d1", "d5"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			recs, truncated, err := col.ScanDocumentsByFilter(ctx, tc.filter, 0, 0)
+			if err != nil {
+				t.Fatalf("ScanDocumentsByFilter: %v", err)
+			}
+			if truncated {
+				t.Fatalf("ScanDocumentsByFilter unexpectedly truncated")
+			}
+			if got := sortedIDsFromRecords(recs); !equalStringSlices(got, tc.want) {
+				t.Fatalf("ScanDocumentsByFilter IDs = %v, want %v", got, tc.want)
+			}
+			cnt, err := col.CountDocuments(ctx, tc.filter, CountOptions{})
+			if err != nil {
+				t.Fatalf("CountDocuments: %v", err)
+			}
+			if cnt.Count != int64(len(tc.want)) {
+				t.Fatalf("CountDocuments = %d, want %d", cnt.Count, len(tc.want))
 			}
 		})
 	}

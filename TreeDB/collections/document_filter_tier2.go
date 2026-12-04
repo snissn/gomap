@@ -1203,6 +1203,13 @@ func jsonNumericModMatch(raw []byte, divisor, remainder int64) bool {
 
 func compareJSONScalarWithFieldValue(raw []byte, dt jsonparser.ValueType, target FieldValue) (int, bool) {
 	if dt == jsonparser.String {
+		if target.Kind == FieldValueRawBSON {
+			norm, ok := normalizeScalarFieldValue(target)
+			if !ok {
+				return 0, false
+			}
+			target = norm
+		}
 		if target.Kind != FieldValueString {
 			return 0, false
 		}
