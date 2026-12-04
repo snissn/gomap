@@ -3446,3 +3446,25 @@ func TestSQLReviewFixesRound39(t *testing.T) {
 		}
 	})
 }
+
+func TestSQLReviewFixesRound40(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "r40_je"}); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	if _, err := db.Exec(`INSERT INTO r40_je (_id, doc) VALUES ('1', '{"o":{"v":5},"p":{"v":9}}')`); err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+	var pOut string
+	var pv, cnt int64
+	if err := db.QueryRow(`SELECT o AS p, JSON_EXTRACT(p, '$.v'), COUNT(*) FROM r40_je GROUP BY o, p`).Scan(&pOut, &pv, &cnt); err != nil {
+		t.Fatalf("query: %v", err)
+	}
+	if pv != 9 || cnt != 1 {
+		t.Fatalf("got pv=%d cnt=%d, want pv=9 cnt=1", pv, cnt)
+	}
+}
