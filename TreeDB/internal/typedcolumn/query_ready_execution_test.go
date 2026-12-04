@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -970,6 +971,155 @@ func TestQueryReadyEncodedFusedParallelMixedBaseDeltaTiming(t *testing.T) {
 	}
 }
 
+func TestQueryReadyDirectParallelEdgeCasesAndAtomicFallbackParity(t *testing.T) {
+	// Build 6 dense base parts with:
+	// - negative pre-1970, zero, and positive timestamps (including math.MinInt64/math.MaxInt64 for Min/Max)
+	// - >256 distinct dids (codeWidth=2) and 1-byte event/kind/operation (codeWidth=1)
+	const (
+		numParts    = 6
+		rowsPerPart = 600
+		totalRows   = numParts * rowsPerPart
+	)
+	baseParts := make([]QueryReadyBasePartInput, 0, numParts)
+	events := [...]string{"app.bsky.feed.post", "app.bsky.feed.like", "app.bsky.feed.repost"}
+	for p := 0; p < numParts; p++ {
+		ids := make([]int64, rowsPerPart)
+		event := make([]string, rowsPerPart)
+		did := make([]string, rowsPerPart)
+		kind := make([]string, rowsPerPart)
+		operation := make([]string, rowsPerPart)
+		times := make([]int64, rowsPerPart)
+		for i := 0; i < rowsPerPart; i++ {
+			globalRow := p*rowsPerPart + i
+			ids[i] = int64(globalRow + 1)
+			event[i] = events[globalRow%len(events)]
+			did[i] = fmt.Sprintf("did:plc:%04d", globalRow%400)
+			if globalRow%5 == 0 {
+				kind[i] = "identity"
+			} else {
+				kind[i] = "commit"
+			}
+			if globalRow%7 == 0 {
+				operation[i] = "delete"
+			} else {
+				operation[i] = "create"
+			}
+			switch globalRow % 6 {
+			case 0:
+				times[i] = -1 // 1969-12-31 23:59:59.999999 -> sod=86399, hour=23
+			case 1:
+				times[i] = -1_000_000 // sod=86399, hour=23
+			case 2:
+				times[i] = -3_600_000_000 // sod=82800, hour=23
+			case 3:
+				times[i] = 0 // sod=0, hour=0
+			case 4:
+				times[i] = int64(globalRow%86_400) * 1_000_000
+			default:
+				times[i] = 1_700_000_000_000_000 + int64(globalRow)*1_000_000
+			}
+		}
+		baseParts = append(baseParts, QueryReadyBasePartInput{
+			SourceGeneration: 1,
+			Image:            queryReadyJSONBenchImageWithGranules(t, uint64(9501+p), ids, event, did, kind, operation, times, 256),
+		})
+	}
+	built, err := BuildQueryReadyBaseGeneration(queryReadyBaseTestIdentity(1), baseParts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, err := OpenQueryReadyBaseGeneration(built.Bytes, queryReadyBaseTestIdentity(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader, err := NewQueryReadyBaseDeltaReader(base, nil, QueryReadyBaseDeltaOptions{
+		SnapshotGeneration: 1,
+		Bound:              QueryReadyDeltaBoundPolicy{MaxVisibleGenerations: 1, MaxAccumulatedDeltaParts: 1, MaxRows: totalRows, MaxBytes: 1 << 28},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	requests := []struct {
+		name string
+		req  QueryReadyOperatorRequest
+	}{
+		{"q1", QueryReadyOperatorRequest{Kind: QueryReadyOperatorGroupCount, GroupColumn: "event"}},
+		{"q1-width2", QueryReadyOperatorRequest{Kind: QueryReadyOperatorGroupCount, GroupColumn: "did"}},
+		{"q2", QueryReadyOperatorRequest{Kind: QueryReadyOperatorGroupCountAndDistinct, GroupColumn: "event", DistinctColumn: "did", Predicates: []QueryReadyStringPredicate{{Column: "kind", Values: []string{"commit"}}, {Column: "operation", Values: []string{"create"}}}}},
+		{"q2-nopred", QueryReadyOperatorRequest{Kind: QueryReadyOperatorGroupCountDistinct, GroupColumn: "event", DistinctColumn: "did"}},
+		{"q3", QueryReadyOperatorRequest{Kind: QueryReadyOperatorGroupHourCount, GroupColumn: "event", ValueColumn: "time_us", Predicates: []QueryReadyStringPredicate{{Column: "kind", Values: []string{"commit"}}, {Column: "operation", Values: []string{"create"}}, {Column: "event", Values: []string{"app.bsky.feed.post", "app.bsky.feed.repost"}}}}},
+		{"q4", QueryReadyOperatorRequest{Kind: QueryReadyOperatorGroupMinInt64, GroupColumn: "did", ValueColumn: "time_us", TopK: 10, Order: QueryReadyOrderInt64Asc, SkipEmptyGroupKey: true, Predicates: queryReadyPostPredicates()}},
+		{"q4b", QueryReadyOperatorRequest{Kind: QueryReadyOperatorGroupMaxInt64, GroupColumn: "did", ValueColumn: "time_us", TopK: 10, Order: QueryReadyOrderInt64Desc, SkipEmptyGroupKey: true, Predicates: queryReadyPostPredicates()}},
+		{"q5", QueryReadyOperatorRequest{Kind: QueryReadyOperatorGroupInt64Span, GroupColumn: "did", ValueColumn: "time_us", TopK: 10, Order: QueryReadyOrderInt64Desc, SkipEmptyGroupKey: true, Predicates: queryReadyPostPredicates()}},
+		{"qexpr", QueryReadyOperatorRequest{Kind: QueryReadyOperatorSumSecondOfDaySquare, ValueColumn: "time_us"}},
+	}
+
+	for _, tc := range requests {
+		t.Run(tc.name, func(t *testing.T) {
+			op, err := PrepareQueryReadyOperator(reader, tc.req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			first, err := op.Run()
+			if err != nil {
+				t.Fatal(err)
+			}
+			firstGroups := slices.Clone(first.Groups)
+			// Second run verifies scratch reset produces identical results.
+			second, err := op.Run()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(firstGroups, second.Groups) {
+				t.Fatalf("repeat run mismatch: first=%+v second=%+v", firstGroups, second.Groups)
+			}
+			if first.Stats.CodeTranslations != second.Stats.CodeTranslations || first.Stats.RowsMatched != second.Stats.RowsMatched {
+				t.Fatalf("repeat stats mismatch: first=%+v second=%+v", first.Stats, second.Stats)
+			}
+			// Compare against sequential direct path by disabling parallel route via GOMAXPROCS(1).
+			prev := runtime.GOMAXPROCS(1)
+			seqOp, err := PrepareQueryReadyOperator(reader, tc.req)
+			if err != nil {
+				runtime.GOMAXPROCS(prev)
+				t.Fatal(err)
+			}
+			seqRes, err := seqOp.Run()
+			runtime.GOMAXPROCS(prev)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(firstGroups, seqRes.Groups) {
+				t.Fatalf("parallel vs sequential mismatch:\nparallel=%+v\nsequential=%+v", firstGroups, seqRes.Groups)
+			}
+			if first.Stats.RowsMatched != seqRes.Stats.RowsMatched || first.Stats.CodeTranslations != seqRes.Stats.CodeTranslations {
+				t.Fatalf("parallel vs sequential stats mismatch: par=(matched=%d tr=%d) seq=(matched=%d tr=%d)",
+					first.Stats.RowsMatched, first.Stats.CodeTranslations, seqRes.Stats.RowsMatched, seqRes.Stats.CodeTranslations)
+			}
+			// For fused operators, also exercise the shared-atomic fallback path.
+			if op.fusedWorkerLocal {
+				groups := op.groupDomain.len()
+				op.fusedWorkerLocal = false
+				op.fusedWorkerValBuf = nil
+				op.fusedWorkerMaxBuf = nil
+				op.fusedWorkerSeenBuf = nil
+				op.fusedMin = make([]atomic.Int64, groups)
+				op.fusedSeen = make([]atomic.Bool, groups)
+				if tc.req.Kind == QueryReadyOperatorGroupMaxInt64 || tc.req.Kind == QueryReadyOperatorGroupInt64Span {
+					op.fusedMax = make([]atomic.Int64, groups)
+				}
+				atomicRes, err := op.Run()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !slices.Equal(firstGroups, atomicRes.Groups) {
+					t.Fatalf("local vs atomic fallback mismatch:\nlocal=%+v\natomic=%+v", firstGroups, atomicRes.Groups)
+				}
+			}
+		})
+	}
+}
+
 func BenchmarkQueryReadyEncodedJSONBenchOperators(b *testing.B) {
 	reader := queryReadyJSONBenchBenchmarkReader(b, 100_000, 20_000)
 	requests := map[string]QueryReadyOperatorRequest{
@@ -1025,6 +1175,44 @@ func BenchmarkQueryReadyEncodedFusedGroupedInt64(b *testing.B) {
 			}
 			if warm.Stats.FusedPredicateReductionExecutions != 1 {
 				b.Fatalf("fused predicate/reduction executions=%d want 1", warm.Stats.FusedPredicateReductionExecutions)
+			}
+			b.ReportAllocs()
+			b.SetBytes(int64(warm.Stats.RowsScanned))
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				queryReadyBenchmarkResult, err = runner.Run()
+				if err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.ReportMetric(float64(warm.Stats.DecodedBytes), "decoded_B/op")
+			b.ReportMetric(float64(warm.Stats.ScratchBytes), "scratch_B")
+		})
+	}
+}
+
+func BenchmarkQueryReadyEncodedDirectParallel(b *testing.B) {
+	if runtime.GOMAXPROCS(0) < 2 {
+		b.Skip("parallel direct benchmark requires at least two runnable workers")
+	}
+	reader := queryReadyJSONBenchBenchmarkReaderParts(b, 1_000_000, 0, 16_000)
+	requests := map[string]QueryReadyOperatorRequest{
+		"q1":    {Kind: QueryReadyOperatorGroupCount, GroupColumn: "event"},
+		"q2":    {Kind: QueryReadyOperatorGroupCountAndDistinct, GroupColumn: "event", DistinctColumn: "did", Predicates: []QueryReadyStringPredicate{{Column: "kind", Values: []string{"commit"}}, {Column: "operation", Values: []string{"create"}}}},
+		"q3":    {Kind: QueryReadyOperatorGroupHourCount, GroupColumn: "event", ValueColumn: "time_us", Predicates: []QueryReadyStringPredicate{{Column: "kind", Values: []string{"commit"}}, {Column: "operation", Values: []string{"create"}}, {Column: "event", Values: []string{"app.bsky.feed.post", "app.bsky.feed.repost", "app.bsky.feed.like"}}}},
+		"q4":    {Kind: QueryReadyOperatorGroupMinInt64, GroupColumn: "did", ValueColumn: "time_us", TopK: 10, Order: QueryReadyOrderInt64Asc, SkipEmptyGroupKey: true, Predicates: queryReadyPostPredicates()},
+		"q5":    {Kind: QueryReadyOperatorGroupInt64Span, GroupColumn: "did", ValueColumn: "time_us", TopK: 10, Order: QueryReadyOrderInt64Desc, SkipEmptyGroupKey: true, Predicates: queryReadyPostPredicates()},
+		"qexpr": {Kind: QueryReadyOperatorSumSecondOfDaySquare, ValueColumn: "time_us"},
+	}
+	for _, name := range []string{"q1", "q2", "q3", "q4", "q5", "qexpr"} {
+		b.Run(name, func(b *testing.B) {
+			runner, err := PrepareQueryReadyOperator(reader, requests[name])
+			if err != nil {
+				b.Fatal(err)
+			}
+			warm, err := runner.Run()
+			if err != nil {
+				b.Fatal(err)
 			}
 			b.ReportAllocs()
 			b.SetBytes(int64(warm.Stats.RowsScanned))
