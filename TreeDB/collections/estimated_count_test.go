@@ -671,6 +671,71 @@ func TestEstimatedDocumentCount_PreparedInsertCommitWithSealReceipt(t *testing.T
 	assertEstimatedAndEmptyCount(t, col, 1, "after-prepared-insert")
 }
 
+func TestEstimatedDocumentCount_EmptyFilterContextCancellation(t *testing.T) {
+	modes := []struct {
+		name   string
+		native bool
+	}{
+		{name: "legacy", native: false},
+		{name: "native", native: true},
+	}
+	for _, mode := range modes {
+		t.Run(mode.name, func(t *testing.T) {
+			mgr, cleanup := openTestCollectionManagerForTier1(t, mode.native)
+			defer cleanup()
+
+			_, err := mgr.CreateCollection(&CollectionMeta{
+				Name:    "cancel_items",
+				Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+			})
+			if err != nil {
+				t.Fatalf("CreateCollection: %v", err)
+			}
+			col, err := mgr.OpenCollection("cancel_items")
+			if err != nil {
+				t.Fatalf("OpenCollection: %v", err)
+			}
+
+			const n = 20
+			ids := make([][]byte, n)
+			docs := make([][]byte, n)
+			for i := 0; i < n; i++ {
+				ids[i] = []byte(fmt.Sprintf("c%02d", i))
+				docs[i] = []byte(fmt.Sprintf(`{"_id":"c%02d","age":%d}`, i, 20+i))
+			}
+			if _, err := col.InsertBatch(ids, docs); err != nil {
+				t.Fatalf("InsertBatch: %v", err)
+			}
+
+			// Counter is still cold (uninitialized). An already-canceled context must
+			// return context.Canceled without initializing/caching a partial count.
+			canceledCtx, cancel := context.WithCancel(context.Background())
+			cancel()
+			if _, err := col.CountDocuments(canceledCtx, DocumentFilter{}, CountOptions{}); !errors.Is(err, context.Canceled) {
+				t.Fatalf("CountDocuments(canceled)=%v want context.Canceled", err)
+			}
+			if coord := col.collectionSchemaCoordinator(); coord == nil || coord.liveDocCount.val.Load() != 0 {
+				t.Fatalf("expected liveDocCount to remain uninitialized after canceled cold count")
+			}
+
+			// A context with an expired deadline must return context.DeadlineExceeded
+			// and still leave liveDocCount uninitialized.
+			expiredCtx, cancelExpired := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+			defer cancelExpired()
+			if _, err := col.CountDocuments(expiredCtx, DocumentFilter{}, CountOptions{}); !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("CountDocuments(expired)=%v want context.DeadlineExceeded", err)
+			}
+			if coord := col.collectionSchemaCoordinator(); coord == nil || coord.liveDocCount.val.Load() != 0 {
+				t.Fatalf("expected liveDocCount to remain uninitialized after expired cold count")
+			}
+
+			// Subsequent valid empty-filter CountDocuments and EstimatedDocumentCount
+			// must initialize cleanly and return the exact full count.
+			assertEstimatedAndEmptyCount(t, col, n, "after-canceled-cold-counts")
+		})
+	}
+}
+
 func BenchmarkEstimatedDocumentCount(b *testing.B) {
 	sizes := []int{100, 5000}
 	modes := []struct {

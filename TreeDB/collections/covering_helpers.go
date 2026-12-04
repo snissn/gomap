@@ -49,8 +49,17 @@ type DistinctResult struct {
 // committed mutations. Falls back to ScanDocumentIDsFunc if shared count state
 // is unavailable.
 func (c *Collection) EstimatedDocumentCount() (int64, error) {
+	return c.estimatedDocumentCount(nil)
+}
+
+func (c *Collection) estimatedDocumentCount(ctx context.Context) (int64, error) {
 	if c == nil {
 		return 0, errCollectionNil
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
 	}
 	if c.manager != nil && c.manager.isClosing() {
 		return 0, backenddb.ErrClosed
@@ -73,8 +82,18 @@ func (c *Collection) EstimatedDocumentCount() (int64, error) {
 	scanCount := func() (int64, error) {
 		var lastErr error
 		for attempt := 0; attempt < maxCollectionMutationRetries; attempt++ {
+			if ctx != nil {
+				if err := ctx.Err(); err != nil {
+					return 0, err
+				}
+			}
 			var count int64
 			_, err := c.ScanDocumentIDsFunc(math.MaxInt, func(_ []byte) (bool, error) {
+				if ctx != nil {
+					if err := ctx.Err(); err != nil {
+						return false, err
+					}
+				}
 				count++
 				return true, nil
 			})
@@ -117,7 +136,7 @@ func (c *Collection) CountDocuments(ctx context.Context, filter DocumentFilter, 
 	// primary ID scan (0 value-log reads).
 	if len(filter.Predicates) == 0 {
 		if opts.Limit <= 0 && maxScan <= 0 {
-			count, err := c.EstimatedDocumentCount()
+			count, err := c.estimatedDocumentCount(ctx)
 			if err != nil {
 				return CountResult{}, err
 			}
