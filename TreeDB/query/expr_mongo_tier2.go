@@ -1569,12 +1569,25 @@ func evalScalarElemPredOnUnsupportedBSON(ce *CompiledExpr, elem bsoncore.Value, 
 		m, err := ce.EvalBool(nil, elemMeta, arena, NullSemanticsMongo)
 		return m, true, err
 	case ExprUnary:
-		if ce.unOp == OpNot {
+		switch ce.unOp {
+		case OpNot:
 			m, ok, err := evalScalarElemPredOnUnsupportedBSON(ce.child, elem, elemMeta, arena)
 			if err != nil || !ok {
 				return false, false, err
 			}
 			return !m, true, nil
+		case OpExists:
+			if ce.child != nil && ce.child.kind == ExprFieldRef && ce.child.slotIdx == 0 && len(ce.child.subPath) == 0 {
+				return true, true, nil
+			}
+		case OpIsNull:
+			if ce.child != nil && ce.child.kind == ExprFieldRef && ce.child.slotIdx == 0 && len(ce.child.subPath) == 0 {
+				return elem.Type == bsoncore.TypeNull || elem.Type == bsoncore.TypeUndefined, true, nil
+			}
+		case OpIsNotNull:
+			if ce.child != nil && ce.child.kind == ExprFieldRef && ce.child.slotIdx == 0 && len(ce.child.subPath) == 0 {
+				return elem.Type != bsoncore.TypeNull && elem.Type != bsoncore.TypeUndefined, true, nil
+			}
 		}
 		return false, false, nil
 	case ExprBinary:

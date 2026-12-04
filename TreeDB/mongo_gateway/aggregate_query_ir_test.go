@@ -5818,4 +5818,47 @@ func TestMongoGatewayAggregateReviewFixesRound55(t *testing.T) {
 			)
 		})
 	})
+
+	t.Run("ScalarElemMatchExistsDecimal128Parity", func(t *testing.T) {
+		coll := client.Database("r55agg_p2").Collection("scalar_em_exists_dec128")
+		mustDec := func(str string) bson.Decimal128 {
+			d, err := bson.ParseDecimal128(str)
+			if err != nil {
+				t.Fatalf("ParseDecimal128(%q): %v", str, err)
+			}
+			return d
+		}
+		docs := []any{
+			bson.D{{Key: "_id", Value: "dec"}, {Key: "a", Value: bson.A{mustDec("10")}}},
+			bson.D{{Key: "_id", Value: "empty"}, {Key: "a", Value: bson.A{}}},
+			bson.D{{Key: "_id", Value: "null_elem"}, {Key: "a", Value: bson.A{nil}}},
+		}
+		if _, err := coll.InsertMany(ctx, docs); err != nil {
+			t.Fatalf("InsertMany: %v", err)
+		}
+		t.Run("exists_true", func(t *testing.T) {
+			assertFindAggParity(t, coll,
+				bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "$exists", Value: true}}}}}},
+				[]string{"dec", "null_elem"},
+			)
+		})
+		t.Run("exists_false", func(t *testing.T) {
+			assertFindAggParity(t, coll,
+				bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "$exists", Value: false}}}}}},
+				nil,
+			)
+		})
+		t.Run("eq_null", func(t *testing.T) {
+			assertFindAggParity(t, coll,
+				bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "$eq", Value: nil}}}}}},
+				[]string{"null_elem"},
+			)
+		})
+		t.Run("ne_null", func(t *testing.T) {
+			assertFindAggParity(t, coll,
+				bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "$ne", Value: nil}}}}}},
+				[]string{"dec"},
+			)
+		})
+	})
 }
