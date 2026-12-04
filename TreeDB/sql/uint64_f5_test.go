@@ -70,3 +70,42 @@ func TestSQLRowSchemaUpdateUint64IncrementAndJSONExtract(t *testing.T) {
 		t.Fatalf("got JSON_EXTRACT(u, '$')=%d, want %d", gotExtract, wantU)
 	}
 }
+
+func TestSQLCoveringDistinctDoubleVsUint64TypeParity(t *testing.T) {
+	ctx := context.Background()
+	mgr, cleanup := openCommandWALTestManager(t, t.TempDir())
+	defer cleanup()
+
+	db := tdbsql.OpenDB(mgr)
+	defer db.Close()
+
+	if _, err := db.ExecContext(ctx, `CREATE TABLE cov_types (id INT64 PRIMARY KEY, f DOUBLE, u UINT64) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE INDEX idx_f ON cov_types (f)`); err != nil {
+		t.Fatalf("CREATE INDEX idx_f: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE INDEX idx_u ON cov_types (u)`); err != nil {
+		t.Fatalf("CREATE INDEX idx_u: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO cov_types (id, f, u) VALUES (1, 9223372036854775808.0, 9223372036854775808)`); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+
+	var gotF any
+	if err := db.QueryRowContext(ctx, `SELECT DISTINCT f FROM cov_types`).Scan(&gotF); err != nil {
+		t.Fatalf("SELECT DISTINCT f: %v", err)
+	}
+	fv, ok := gotF.(float64)
+	if !ok || fv != 9223372036854775808.0 {
+		t.Fatalf("SELECT DISTINCT f returned %T(%v), want float64(9223372036854775808)", gotF, gotF)
+	}
+
+	var gotU uint64
+	if err := db.QueryRowContext(ctx, `SELECT DISTINCT u FROM cov_types`).Scan(&gotU); err != nil {
+		t.Fatalf("SELECT DISTINCT u: %v", err)
+	}
+	if gotU != 9223372036854775808 {
+		t.Fatalf("SELECT DISTINCT u returned %d, want 9223372036854775808", gotU)
+	}
+}

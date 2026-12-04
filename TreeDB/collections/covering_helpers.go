@@ -981,6 +981,9 @@ func extractTemplateV1DistinctValues(raw []byte, field string, resolver template
 	for _, seg := range segs[1:] {
 		obj, ok := cur.(map[string]any)
 		if !ok {
+			if _, isArr := cur.([]any); isArr {
+				return nil, false
+			}
 			return nil, true
 		}
 		next, exists := obj[seg]

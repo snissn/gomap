@@ -236,3 +236,29 @@ func TestDistinct_TemplateV1Bytes_CoveringAndFallbackParity(t *testing.T) {
 		}
 	}
 }
+
+func TestDistinct_TemplateV1ArrayIndexTraversal(t *testing.T) {
+	ctx := context.Background()
+	_, mgr := openRowSchemaTestDB(t)
+
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name:    "td1d_distinct_arr_f5",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatTemplateV1},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("td1d_distinct_arr_f5")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	if _, err := col.Insert([]byte("d1"), mustEncodeTemplateV1Val(t, []any{int64(10), int64(20)})); err != nil {
+		t.Fatalf("Insert: %v", err)
+	}
+	res, err := col.Distinct(ctx, "val.[0]", DocumentFilter{}, DistinctOptions{})
+	if err != nil {
+		t.Fatalf("Distinct(a.[0]): %v", err)
+	}
+	if len(res.Values) != 1 || res.Values[0].Kind != FieldValueInt64 || res.Values[0].Int64 != 10 {
+		t.Fatalf("Distinct(a.[0]) = %+v, want [10]", res.Values)
+	}
+}

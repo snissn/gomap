@@ -148,7 +148,7 @@ func (cp *CompiledPlan) execCoveringIndex(ctx context.Context, stats *ExecutionS
 		stats.GroupsCreated = 1
 		val := NullValue()
 		if res.HasScalar {
-			val = ValueFromCoveringIndexValue(res.Scalar)
+			val = valueFromCoveringIndexValueForSchema(res.Scalar, info.targetIsUint64)
 		}
 		tuples := [][]Value{{val}}
 		return cp.finalizeGroupedTuples(ctx, tuples, stats)
@@ -160,7 +160,7 @@ func (cp *CompiledPlan) execCoveringIndex(ctx context.Context, stats *ExecutionS
 		staged := make([]stagedRow, 0, initCap)
 		seen := make(map[uint64][]Value, initCap)
 		for _, dv := range res.DistinctValues {
-			v := ValueFromCoveringIndexValue(dv)
+			v := valueFromCoveringIndexValueForSchema(dv, info.targetIsUint64)
 			if v.Kind == KindMissing {
 				v = NullValue()
 			}
@@ -201,7 +201,8 @@ func (cp *CompiledPlan) execCoveringIndex(ctx context.Context, stats *ExecutionS
 		for _, g := range res.Groups {
 			tup := make([]Value, info.keyCount+len(info.aggOps))
 			for k := 0; k < info.keyCount && k < len(g.Keys); k++ {
-				kv := ValueFromCoveringIndexValue(g.Keys[k])
+				isU64 := k < len(info.groupIsUint64) && info.groupIsUint64[k]
+				kv := valueFromCoveringIndexValueForSchema(g.Keys[k], isU64)
 				if kv.Kind == KindMissing {
 					kv = NullValue()
 				}
@@ -213,13 +214,13 @@ func (cp *CompiledPlan) execCoveringIndex(ctx context.Context, stats *ExecutionS
 					tup[info.keyCount+ai] = Int64Value(g.Count)
 				case AggMin:
 					if g.HasMin {
-						tup[info.keyCount+ai] = ValueFromCoveringIndexValue(g.Min)
+						tup[info.keyCount+ai] = valueFromCoveringIndexValueForSchema(g.Min, info.aggIsUint64)
 					} else {
 						tup[info.keyCount+ai] = NullValue()
 					}
 				case AggMax:
 					if g.HasMax {
-						tup[info.keyCount+ai] = ValueFromCoveringIndexValue(g.Max)
+						tup[info.keyCount+ai] = valueFromCoveringIndexValueForSchema(g.Max, info.aggIsUint64)
 					} else {
 						tup[info.keyCount+ai] = NullValue()
 					}
@@ -2692,4 +2693,12 @@ func (cp *CompiledPlan) enforceMaxResultBytes(rows []Row) error {
 		}
 	}
 	return nil
+}
+
+func valueFromCoveringIndexValueForSchema(cv collections.CoveringIndexValue, isUint64Col bool) Value {
+	v := ValueFromCoveringIndexValue(cv)
+	if v.Kind == KindUint64 && !isUint64Col {
+		return Float64Value(float64(v.U64))
+	}
+	return v
 }

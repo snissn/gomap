@@ -131,11 +131,14 @@ type compiledOrderBy struct {
 }
 
 type coveringLoweringInfo struct {
-	kind          collections.CoveringIndexQueryKind
-	keyCount      int
-	aggOps        []AggOp
-	distinctCol   string
-	targetSlotIdx int
+	kind           collections.CoveringIndexQueryKind
+	keyCount       int
+	aggOps         []AggOp
+	distinctCol    string
+	targetSlotIdx  int
+	targetIsUint64 bool
+	groupIsUint64  []bool
+	aggIsUint64    bool
 }
 
 type pkRangeSpec struct {
@@ -1837,13 +1840,39 @@ func (cp *CompiledPlan) tryPlanCoveringIndex(meta collections.CollectionMeta) bo
 			targetSlotIdx = cp.slotIndex[wantTargetField]
 		}
 
+		isUint64Field := func(field string) bool {
+			if field == "" || cp.col == nil {
+				return false
+			}
+			rs := cp.col.Meta().Options.RowSchema
+			if rs == nil {
+				return false
+			}
+			for _, c := range rs.Columns {
+				if c.Name == field {
+					return c.Type == collections.RowColUint64
+				}
+			}
+			return false
+		}
+		var groupIsUint64 []bool
+		if len(wantGroupFields) > 0 {
+			groupIsUint64 = make([]bool, len(wantGroupFields))
+			for i, gf := range wantGroupFields {
+				groupIsUint64[i] = isUint64Field(gf)
+			}
+		}
+
 		cp.coveringReq = &req
 		cp.coveringPlan = &coveringLoweringInfo{
-			kind:          wantKind,
-			keyCount:      len(wantGroupFields),
-			aggOps:        wantAggOps,
-			distinctCol:   wantDistinctCol,
-			targetSlotIdx: targetSlotIdx,
+			kind:           wantKind,
+			keyCount:       len(wantGroupFields),
+			aggOps:         wantAggOps,
+			distinctCol:    wantDistinctCol,
+			targetSlotIdx:  targetSlotIdx,
+			targetIsUint64: isUint64Field(wantTargetField),
+			groupIsUint64:  groupIsUint64,
+			aggIsUint64:    isUint64Field(wantTargetField),
 		}
 		cp.explain.Route = RouteCoveringIndex
 		cp.explain.SelectedIndexes = []string{idx.Name}
