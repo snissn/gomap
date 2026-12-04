@@ -16280,7 +16280,7 @@ func (c *Collection) UpdateBatch(items []UpdateBatchItem) ([]UpdateBatchResult, 
 	meta := c.currentMeta()
 	var results []UpdateBatchResult
 	var err error
-	if len(meta.Indexes) > 0 && meta.Options.BufferedIndexedWrites {
+	if c.commandWALActive(nil) && len(meta.Indexes) > 0 && meta.Options.BufferedIndexedWrites {
 		var batched bool
 		results, batched, err = c.updateBatchSchemaLocked(items, updateBatchModeNoSecondaryUniqueIndexChanges, admission)
 		if err == nil && !batched {
@@ -19990,7 +19990,7 @@ func (c *Collection) shouldUseDirectBufferedUpdatePlan(meta CollectionMeta, opts
 	if !canBuffer {
 		return false
 	}
-	return !persistIndexStateForOptions(opts) || !secondaryIndexChanges.any
+	return !persistIndexStateForOptions(opts)
 }
 
 func (c *Collection) updateBatchOnce(items []updateBatchItem, mode updateBatchMode, commandWALIntent *backenddb.CommandWALIntent, admissions ...*collectionCommandWALAdmission) ([]UpdateBatchResult, error) {
@@ -21268,7 +21268,7 @@ func (c *Collection) buildUpdateBatchPlan(items []updateBatchItem, mode updateBa
 	}
 	rowRemainderBytes := preparedBatchUpdatesPrimaryDocumentBytes(changed)
 	var secondaryIndexChanges updateBatchSecondaryIndexChangeSummary
-	if c.commandWALActive(nil) || persistIndexStateForOptions(plannerOptions) {
+	if c.commandWALActive(nil) {
 		secondaryIndexChanges = summarizeUpdateBatchSecondaryIndexChanges(runtimes, changed)
 	} else {
 		secondaryIndexChanges.unique = updateBatchChangesSecondaryUniqueIndex(runtimes, changed)
