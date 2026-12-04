@@ -19,30 +19,49 @@ type groupBucket struct {
 	entryIdx int32
 }
 
-type aggState struct {
-	op       AggOp
-	count    int64
-	sumInt   int64
-	sumFloat float64
-	sumBig   *big.Int // allocated only on int64 overflow for exact integer subtotals
-	hasFloat bool
-	hasVal   bool
-	val      Value // Min, Max, First, Last
-	// For CountDistinct, Push, AddToSet.
-	elems    []Value
+const (
+	aggFlagHasFloat uint8 = 1 << iota
+	aggFlagHasVal
+)
+
+// aggExtra holds non-scalar aggregate state (Min/Max/First/Last/CountDistinct/Push/AddToSet)
+// and overflow-only sumBig in a side slice so the hot aggState remains 24 bytes and pointer-free.
+type aggExtra struct {
+	sumBig   *big.Int         // allocated only on int64 overflow for exact integer subtotals
+	val      Value            // Min, Max, First, Last
+	elems    []Value          // CountDistinct, Push, AddToSet
 	elemHash map[uint64][]int // hash -> indices in elems (only allocated for CountDistinct/AddToSet)
 }
 
+// aggState is a compact 24-byte pointer-free aggregate accumulator.
+type aggState struct {
+	count    int64
+	sumBits  uint64 // int64 bits when !hasFloat; math.Float64bits when hasFloat
+	extraIdx int32  // index into arenaGroupTable.aggExtras, or -1 if unused
+	op       AggOp
+	flags    uint8
+}
+
+func (s *aggState) hasFloat() bool        { return s.flags&aggFlagHasFloat != 0 }
+func (s *aggState) setHasFloat()          { s.flags |= aggFlagHasFloat }
+func (s *aggState) hasVal() bool          { return s.flags&aggFlagHasVal != 0 }
+func (s *aggState) setHasVal()            { s.flags |= aggFlagHasVal }
+func (s *aggState) sumInt() int64         { return int64(s.sumBits) }
+func (s *aggState) setSumInt(v int64)     { s.sumBits = uint64(v) }
+func (s *aggState) addSumInt(v int64)     { s.sumBits = uint64(int64(s.sumBits) + v) }
+func (s *aggState) sumFloat() float64     { return math.Float64frombits(s.sumBits) }
+func (s *aggState) setSumFloat(v float64) { s.sumBits = math.Float64bits(v) }
+
 type groupEntry struct {
-	hash     uint64
-	keys     []Value
-	aggStart int // index into table.aggs
+	hash uint64
+	keys []Value
 }
 
 const (
 	groupBucketSize = int64(unsafe.Sizeof(groupBucket{}))
 	groupEntrySize  = int64(unsafe.Sizeof(groupEntry{}))
 	aggStateSize    = int64(unsafe.Sizeof(aggState{}))
+	aggExtraSize    = int64(unsafe.Sizeof(aggExtra{}))
 )
 
 // arenaGroupTable is a worker-local, open-addressed hash table backed by
@@ -54,10 +73,11 @@ type arenaGroupTable struct {
 	buckets        []groupBucket
 	entries        []groupEntry
 	aggs           []aggState
+	aggExtras      []aggExtra
 	byteArena      *ByteArena
 	valArena       *ValueArena
 	maxMemBytes    int64
-	extraBytes     int64 // tracks buckets + entries + aggs + distinct/push overhead
+	extraBytes     int64 // tracks buckets + entries + aggs + aggExtras + distinct/push overhead
 	sharedMem      *atomic.Int64
 	accountedBytes int64
 }
@@ -136,8 +156,21 @@ func (t *arenaGroupTable) commitMemory() error {
 	return nil
 }
 
-func (t *arenaGroupTable) grow() error {
-	newCap := len(t.buckets) * 2
+func (t *arenaGroupTable) ensureAggExtra(st *aggState) (*aggExtra, error) {
+	if st.extraIdx >= 0 {
+		return &t.aggExtras[st.extraIdx], nil
+	}
+	if err := t.checkMemory(aggExtraSize); err != nil {
+		return nil, err
+	}
+	idx := int32(len(t.aggExtras))
+	t.aggExtras = append(t.aggExtras, aggExtra{})
+	st.extraIdx = idx
+	t.extraBytes += aggExtraSize
+	return &t.aggExtras[idx], nil
+}
+
+func (t *arenaGroupTable) growTo(newCap int) error {
 	if newCap < groupTableInitialCap {
 		newCap = groupTableInitialCap
 	}
@@ -165,6 +198,50 @@ func (t *arenaGroupTable) grow() error {
 	return t.commitMemory()
 }
 
+func (t *arenaGroupTable) grow() error {
+	return t.growTo(len(t.buckets) * 2)
+}
+
+// reserveForMerge opportunistically pre-sizes buckets, entries, and aggs before
+// merging worker tables to avoid repeated doubling reallocations. If pre-sizing
+// would exceed maxMemBytes (e.g. when workers have heavily overlapping keys),
+// it silently skips pre-sizing and lets insertNewGroup grow on demand.
+func (t *arenaGroupTable) reserveForMerge(additionalEntries int) {
+	if t.keyCount == 0 || additionalEntries <= 0 {
+		return
+	}
+	targetEntries := len(t.entries) + additionalEntries
+	newCap := len(t.buckets)
+	if newCap < groupTableInitialCap {
+		newCap = groupTableInitialCap
+	}
+	for targetEntries*groupTableLoadDen > newCap*groupTableLoadNum {
+		newCap *= 2
+	}
+	if newCap > len(t.buckets) {
+		newBucketBytes := int64(newCap) * groupBucketSize
+		if t.checkMemory(newBucketBytes) == nil {
+			_ = t.growTo(newCap)
+		}
+	}
+	if cap(t.entries) < targetEntries {
+		estDelta := int64(targetEntries-len(t.entries)) * (groupEntrySize + int64(len(t.aggSpecs))*aggStateSize)
+		if t.checkMemory(estDelta) == nil {
+			newEntries := make([]groupEntry, len(t.entries), targetEntries)
+			copy(newEntries, t.entries)
+			t.entries = newEntries
+			if numAggs := len(t.aggSpecs); numAggs > 0 {
+				targetAggs := targetEntries * numAggs
+				if cap(t.aggs) < targetAggs {
+					newAggs := make([]aggState, len(t.aggs), targetAggs)
+					copy(newAggs, t.aggs)
+					t.aggs = newAggs
+				}
+			}
+		}
+	}
+}
+
 func (t *arenaGroupTable) keysEqual(a, b []Value) bool {
 	if len(a) != len(b) {
 		return false
@@ -186,8 +263,17 @@ func (t *arenaGroupTable) findOrCreateGroup(keys []Value) (int, error) {
 		}
 		return t.insertNewGroup(0, nil)
 	}
+	return t.findOrCreateGroupWithHash(HashValueTuple(keys), keys)
+}
 
-	h := HashValueTuple(keys)
+func (t *arenaGroupTable) findOrCreateGroupWithHash(h uint64, keys []Value) (int, error) {
+	if t.keyCount == 0 {
+		if len(t.entries) == 1 {
+			return 0, nil
+		}
+		return t.insertNewGroup(0, nil)
+	}
+
 	mask := uint64(len(t.buckets) - 1)
 	idx := h & mask
 	for {
@@ -236,15 +322,13 @@ func (t *arenaGroupTable) insertNewGroup(h uint64, keys []Value) (int, error) {
 		}
 	}
 
-	aggStart := len(t.aggs)
 	for _, spec := range t.aggSpecs {
-		t.aggs = append(t.aggs, aggState{op: spec.op})
+		t.aggs = append(t.aggs, aggState{op: spec.op, extraIdx: -1})
 	}
 	entryIdx := len(t.entries)
 	t.entries = append(t.entries, groupEntry{
-		hash:     h,
-		keys:     storedKeys,
-		aggStart: aggStart,
+		hash: h,
+		keys: storedKeys,
 	})
 	t.extraBytes += entryDelta
 
@@ -276,26 +360,110 @@ func (t *arenaGroupTable) UpdateRow(
 	keyScratch []Value,
 	rowArena *ByteArena,
 ) error {
-	for i, ke := range keyExprs {
-		v, err := ke.expr.Eval(tuple, meta, rowArena, t.semantics)
+	var entryIdx int
+	if len(keyExprs) == 0 {
+		if len(t.entries) == 1 {
+			entryIdx = 0
+		} else {
+			var err error
+			entryIdx, err = t.insertNewGroup(0, nil)
+			if err != nil {
+				return err
+			}
+		}
+	} else {
+		for i, ke := range keyExprs {
+			if ke.fastSlot >= 0 && ke.fastSlot < len(tuple) {
+				keyScratch[i] = tuple[ke.fastSlot]
+				continue
+			}
+			v, err := ke.expr.Eval(tuple, meta, rowArena, t.semantics)
+			if err != nil {
+				return err
+			}
+			keyScratch[i] = v
+		}
+		var err error
+		entryIdx, err = t.findOrCreateGroup(keyScratch[:len(keyExprs)])
 		if err != nil {
 			return err
 		}
-		keyScratch[i] = v
 	}
 
-	entryIdx, err := t.findOrCreateGroup(keyScratch[:len(keyExprs)])
-	if err != nil {
-		return err
-	}
-	aggBase := t.entries[entryIdx].aggStart
+	numAggs := len(t.aggSpecs)
+	aggBase := entryIdx * numAggs
+	aggs := t.aggs[aggBase : aggBase+numAggs]
 
-	for i, spec := range t.aggSpecs {
-		st := &t.aggs[aggBase+i]
+	for i := range t.aggSpecs {
+		spec := &t.aggSpecs[i]
+		st := &aggs[i]
 		if spec.op == AggCountStar {
 			st.count++
 			continue
 		}
+		switch spec.fastKind {
+		case aggFastField:
+			if spec.fastSlot < len(tuple) {
+				v := tuple[spec.fastSlot]
+				if v.Kind == KindInt64 {
+					switch spec.op {
+					case AggSum:
+						st.count++
+						if st.hasFloat() {
+							st.setSumFloat(st.sumFloat() + float64(v.I64))
+						} else {
+							st.addSumInt(v.I64)
+						}
+						continue
+					case AggAvg:
+						st.count++
+						st.setSumFloat(st.sumFloat() + float64(v.I64))
+						st.setHasFloat()
+						continue
+					case AggCount:
+						st.count++
+						continue
+					}
+				}
+				if err := t.updateAggState(st, v); err != nil {
+					return err
+				}
+				continue
+			}
+		case aggFastFieldAddInt, aggFastFieldSubInt, aggFastFieldMulInt:
+			if spec.fastSlot < len(tuple) {
+				if fv := tuple[spec.fastSlot]; fv.Kind == KindInt64 {
+					var val int64
+					switch spec.fastKind {
+					case aggFastFieldAddInt:
+						val = fv.I64 + spec.fastConst
+					case aggFastFieldSubInt:
+						val = fv.I64 - spec.fastConst
+					case aggFastFieldMulInt:
+						val = fv.I64 * spec.fastConst
+					}
+					switch spec.op {
+					case AggSum:
+						st.count++
+						if st.hasFloat() {
+							st.setSumFloat(st.sumFloat() + float64(val))
+						} else {
+							st.addSumInt(val)
+						}
+						continue
+					case AggAvg:
+						st.count++
+						st.setSumFloat(st.sumFloat() + float64(val))
+						st.setHasFloat()
+						continue
+					case AggCount:
+						st.count++
+						continue
+					}
+				}
+			}
+		}
+
 		v, err := spec.expr.Eval(tuple, meta, rowArena, t.semantics)
 		if err != nil {
 			return err
@@ -334,29 +502,34 @@ func (t *arenaGroupTable) updateAggState(st *aggState, v Value) error {
 		switch v.Kind {
 		case KindInt64:
 			st.count++
-			if st.hasFloat {
-				st.sumFloat += float64(v.I64)
-			} else if st.sumBig != nil {
-				st.sumBig.Add(st.sumBig, big.NewInt(v.I64))
-			} else if (v.I64 > 0 && st.sumInt > math.MaxInt64-v.I64) || (v.I64 < 0 && st.sumInt < math.MinInt64-v.I64) {
-				st.sumBig = big.NewInt(st.sumInt)
-				st.sumBig.Add(st.sumBig, big.NewInt(v.I64))
+			if st.hasFloat() {
+				st.setSumFloat(st.sumFloat() + float64(v.I64))
+			} else if st.extraIdx >= 0 && t.aggExtras[st.extraIdx].sumBig != nil {
+				t.aggExtras[st.extraIdx].sumBig.Add(t.aggExtras[st.extraIdx].sumBig, big.NewInt(v.I64))
+			} else if cur := st.sumInt(); (v.I64 > 0 && cur > math.MaxInt64-v.I64) || (v.I64 < 0 && cur < math.MinInt64-v.I64) {
+				ex, err := t.ensureAggExtra(st)
+				if err != nil {
+					return err
+				}
+				ex.sumBig = big.NewInt(cur)
+				ex.sumBig.Add(ex.sumBig, big.NewInt(v.I64))
 			} else {
-				st.sumInt += v.I64
+				st.addSumInt(v.I64)
 			}
 		case KindFloat64:
 			if t.semantics == NullSemanticsMongo || !math.IsNaN(v.F64) {
 				st.count++
-				if !st.hasFloat {
-					if st.sumBig != nil {
-						st.sumFloat, _ = new(big.Float).SetInt(st.sumBig).Float64()
-						st.sumBig = nil
+				if !st.hasFloat() {
+					if st.extraIdx >= 0 && t.aggExtras[st.extraIdx].sumBig != nil {
+						sf, _ := new(big.Float).SetInt(t.aggExtras[st.extraIdx].sumBig).Float64()
+						t.aggExtras[st.extraIdx].sumBig = nil
+						st.setSumFloat(sf)
 					} else {
-						st.sumFloat = float64(st.sumInt)
+						st.setSumFloat(float64(st.sumInt()))
 					}
-					st.hasFloat = true
+					st.setHasFloat()
 				}
-				st.sumFloat += v.F64
+				st.setSumFloat(st.sumFloat() + v.F64)
 			}
 		default:
 			// In both SQL (non-numeric ignored) and Mongo ($sum ignores non-numeric), skip.
@@ -372,8 +545,8 @@ func (t *arenaGroupTable) updateAggState(st *aggState, v Value) error {
 		}
 		if f, ok := v.AsFloat64(); ok && (t.semantics == NullSemanticsMongo || !math.IsNaN(f)) {
 			st.count++
-			st.sumFloat += f
-			st.hasFloat = true
+			st.setSumFloat(st.sumFloat() + f)
+			st.setHasFloat()
 		}
 		return nil
 
@@ -381,21 +554,26 @@ func (t *arenaGroupTable) updateAggState(st *aggState, v Value) error {
 		if v.IsNullOrMissing() {
 			return nil
 		}
-		if !st.hasVal {
+		if !st.hasVal() {
+			ex, err := t.ensureAggExtra(st)
+			if err != nil {
+				return err
+			}
 			cv, err := CloneValueInto(v, t.byteArena, t.valArena)
 			if err != nil {
 				return err
 			}
-			st.val = cv
-			st.hasVal = true
+			ex.val = cv
+			st.setHasVal()
 			return nil
 		}
-		if cmp, ok := CompareValues(v, st.val, t.semantics); ok && cmp < 0 {
+		ex := &t.aggExtras[st.extraIdx]
+		if cmp, ok := CompareValues(v, ex.val, t.semantics); ok && cmp < 0 {
 			cv, err := CloneValueInto(v, t.byteArena, t.valArena)
 			if err != nil {
 				return err
 			}
-			st.val = cv
+			ex.val = cv
 		}
 		return nil
 
@@ -403,42 +581,55 @@ func (t *arenaGroupTable) updateAggState(st *aggState, v Value) error {
 		if v.IsNullOrMissing() {
 			return nil
 		}
-		if !st.hasVal {
+		if !st.hasVal() {
+			ex, err := t.ensureAggExtra(st)
+			if err != nil {
+				return err
+			}
 			cv, err := CloneValueInto(v, t.byteArena, t.valArena)
 			if err != nil {
 				return err
 			}
-			st.val = cv
-			st.hasVal = true
+			ex.val = cv
+			st.setHasVal()
 			return nil
 		}
-		if cmp, ok := CompareValues(v, st.val, t.semantics); ok && cmp > 0 {
+		ex := &t.aggExtras[st.extraIdx]
+		if cmp, ok := CompareValues(v, ex.val, t.semantics); ok && cmp > 0 {
 			cv, err := CloneValueInto(v, t.byteArena, t.valArena)
 			if err != nil {
 				return err
 			}
-			st.val = cv
+			ex.val = cv
 		}
 		return nil
 
 	case AggFirst:
-		if !st.hasVal {
+		if !st.hasVal() {
+			ex, err := t.ensureAggExtra(st)
+			if err != nil {
+				return err
+			}
 			cv, err := CloneValueInto(v, t.byteArena, t.valArena)
 			if err != nil {
 				return err
 			}
-			st.val = cv
-			st.hasVal = true
+			ex.val = cv
+			st.setHasVal()
 		}
 		return nil
 
 	case AggLast:
+		ex, err := t.ensureAggExtra(st)
+		if err != nil {
+			return err
+		}
 		cv, err := CloneValueInto(v, t.byteArena, t.valArena)
 		if err != nil {
 			return err
 		}
-		st.val = cv
-		st.hasVal = true
+		ex.val = cv
+		st.setHasVal()
 		return nil
 
 	case AggPush:
@@ -449,11 +640,15 @@ func (t *arenaGroupTable) updateAggState(st *aggState, v Value) error {
 		if err := t.checkMemory(delta); err != nil {
 			return err
 		}
+		ex, err := t.ensureAggExtra(st)
+		if err != nil {
+			return err
+		}
 		cv, err := CloneValueInto(v, t.byteArena, t.valArena)
 		if err != nil {
 			return err
 		}
-		st.elems = append(st.elems, cv)
+		ex.elems = append(ex.elems, cv)
 		t.extraBytes += valueElemSize
 		return nil
 
@@ -465,14 +660,18 @@ func (t *arenaGroupTable) updateAggState(st *aggState, v Value) error {
 		} else if v.Kind == KindMissing {
 			return nil
 		}
+		ex, err := t.ensureAggExtra(st)
+		if err != nil {
+			return err
+		}
 		h := HashValue(v)
-		if st.elemHash == nil {
-			st.elemHash = make(map[uint64][]int, 8)
+		if ex.elemHash == nil {
+			ex.elemHash = make(map[uint64][]int, 8)
 			t.extraBytes += 256
 		}
-		if idxs, ok := st.elemHash[h]; ok {
+		if idxs, ok := ex.elemHash[h]; ok {
 			for _, idx := range idxs {
-				if ValuesEqualForGroup(st.elems[idx], v, t.semantics) {
+				if ValuesEqualForGroup(ex.elems[idx], v, t.semantics) {
 					return nil
 				}
 			}
@@ -485,9 +684,9 @@ func (t *arenaGroupTable) updateAggState(st *aggState, v Value) error {
 		if err != nil {
 			return err
 		}
-		newIdx := len(st.elems)
-		st.elems = append(st.elems, cv)
-		st.elemHash[h] = append(st.elemHash[h], newIdx)
+		newIdx := len(ex.elems)
+		ex.elems = append(ex.elems, cv)
+		ex.elemHash[h] = append(ex.elemHash[h], newIdx)
 		st.count++
 		t.extraBytes += valueElemSize + 32
 		return nil
@@ -500,18 +699,19 @@ func (t *arenaGroupTable) Merge(src *arenaGroupTable) error {
 	if src == nil || len(src.entries) == 0 {
 		return nil
 	}
+	numAggs := len(t.aggSpecs)
 	for i := range src.entries {
 		se := &src.entries[i]
-		dstIdx, err := t.findOrCreateGroup(se.keys)
+		dstIdx, err := t.findOrCreateGroupWithHash(se.hash, se.keys)
 		if err != nil {
 			return err
 		}
-		dstBase := t.entries[dstIdx].aggStart
-		srcBase := se.aggStart
-		for a := range t.aggSpecs {
+		dstBase := dstIdx * numAggs
+		srcBase := i * numAggs
+		for a := 0; a < numAggs; a++ {
 			dstSt := &t.aggs[dstBase+a]
 			srcSt := &src.aggs[srcBase+a]
-			if err := t.mergeAggState(dstSt, srcSt); err != nil {
+			if err := t.mergeAggState(dstSt, srcSt, src); err != nil {
 				return err
 			}
 		}
@@ -519,7 +719,7 @@ func (t *arenaGroupTable) Merge(src *arenaGroupTable) error {
 	return nil
 }
 
-func (t *arenaGroupTable) mergeAggState(dst, src *aggState) error {
+func (t *arenaGroupTable) mergeAggState(dst, src *aggState, srcTable *arenaGroupTable) error {
 	switch dst.op {
 	case AggCountStar, AggCount:
 		dst.count += src.count
@@ -530,85 +730,112 @@ func (t *arenaGroupTable) mergeAggState(dst, src *aggState) error {
 			return nil
 		}
 		dst.count += src.count
-		if dst.hasFloat || src.hasFloat {
-			if !dst.hasFloat {
-				if dst.sumBig != nil {
-					dst.sumFloat, _ = new(big.Float).SetInt(dst.sumBig).Float64()
-					dst.sumBig = nil
+		var dstBig, srcBig *big.Int
+		if dst.extraIdx >= 0 {
+			dstBig = t.aggExtras[dst.extraIdx].sumBig
+		}
+		if src.extraIdx >= 0 {
+			srcBig = srcTable.aggExtras[src.extraIdx].sumBig
+		}
+		if dst.hasFloat() || src.hasFloat() {
+			if !dst.hasFloat() {
+				if dstBig != nil {
+					sf, _ := new(big.Float).SetInt(dstBig).Float64()
+					t.aggExtras[dst.extraIdx].sumBig = nil
+					dst.setSumFloat(sf)
 				} else {
-					dst.sumFloat = float64(dst.sumInt)
+					dst.setSumFloat(float64(dst.sumInt()))
 				}
-				dst.hasFloat = true
+				dst.setHasFloat()
 			}
-			if src.hasFloat {
-				dst.sumFloat += src.sumFloat
-			} else if src.sumBig != nil {
-				sf, _ := new(big.Float).SetInt(src.sumBig).Float64()
-				dst.sumFloat += sf
+			if src.hasFloat() {
+				dst.setSumFloat(dst.sumFloat() + src.sumFloat())
+			} else if srcBig != nil {
+				sf, _ := new(big.Float).SetInt(srcBig).Float64()
+				dst.setSumFloat(dst.sumFloat() + sf)
 			} else {
-				dst.sumFloat += float64(src.sumInt)
+				dst.setSumFloat(dst.sumFloat() + float64(src.sumInt()))
 			}
-		} else if dst.sumBig != nil || src.sumBig != nil {
-			if dst.sumBig == nil {
-				dst.sumBig = big.NewInt(dst.sumInt)
+		} else if dstBig != nil || srcBig != nil {
+			ex, err := t.ensureAggExtra(dst)
+			if err != nil {
+				return err
 			}
-			if src.sumBig != nil {
-				dst.sumBig.Add(dst.sumBig, src.sumBig)
+			if ex.sumBig == nil {
+				ex.sumBig = big.NewInt(dst.sumInt())
+			}
+			if srcBig != nil {
+				ex.sumBig.Add(ex.sumBig, srcBig)
 			} else {
-				dst.sumBig.Add(dst.sumBig, big.NewInt(src.sumInt))
+				ex.sumBig.Add(ex.sumBig, big.NewInt(src.sumInt()))
 			}
-		} else if (src.sumInt > 0 && dst.sumInt > math.MaxInt64-src.sumInt) || (src.sumInt < 0 && dst.sumInt < math.MinInt64-src.sumInt) {
-			dst.sumBig = big.NewInt(dst.sumInt)
-			dst.sumBig.Add(dst.sumBig, big.NewInt(src.sumInt))
+		} else if dCur, sCur := dst.sumInt(), src.sumInt(); (sCur > 0 && dCur > math.MaxInt64-sCur) || (sCur < 0 && dCur < math.MinInt64-sCur) {
+			ex, err := t.ensureAggExtra(dst)
+			if err != nil {
+				return err
+			}
+			ex.sumBig = big.NewInt(dCur)
+			ex.sumBig.Add(ex.sumBig, big.NewInt(sCur))
 		} else {
-			dst.sumInt += src.sumInt
+			dst.addSumInt(src.sumInt())
 		}
 		return nil
 
 	case AggAvg:
 		dst.count += src.count
-		dst.sumFloat += src.sumFloat
-		if src.hasFloat {
-			dst.hasFloat = true
+		dst.setSumFloat(dst.sumFloat() + src.sumFloat())
+		if src.hasFloat() {
+			dst.setHasFloat()
 		}
 		return nil
 
 	case AggMin:
-		if !src.hasVal {
+		if !src.hasVal() {
 			return nil
 		}
-		return t.updateAggState(dst, src.val)
+		return t.updateAggState(dst, srcTable.aggExtras[src.extraIdx].val)
 
 	case AggMax:
-		if !src.hasVal {
+		if !src.hasVal() {
 			return nil
 		}
-		return t.updateAggState(dst, src.val)
+		return t.updateAggState(dst, srcTable.aggExtras[src.extraIdx].val)
 
 	case AggFirst:
-		if !dst.hasVal && src.hasVal {
-			cv, err := CloneValueInto(src.val, t.byteArena, t.valArena)
+		if !dst.hasVal() && src.hasVal() {
+			ex, err := t.ensureAggExtra(dst)
 			if err != nil {
 				return err
 			}
-			dst.val = cv
-			dst.hasVal = true
+			cv, err := CloneValueInto(srcTable.aggExtras[src.extraIdx].val, t.byteArena, t.valArena)
+			if err != nil {
+				return err
+			}
+			ex.val = cv
+			dst.setHasVal()
 		}
 		return nil
 
 	case AggLast:
-		if src.hasVal {
-			cv, err := CloneValueInto(src.val, t.byteArena, t.valArena)
+		if src.hasVal() {
+			ex, err := t.ensureAggExtra(dst)
 			if err != nil {
 				return err
 			}
-			dst.val = cv
-			dst.hasVal = true
+			cv, err := CloneValueInto(srcTable.aggExtras[src.extraIdx].val, t.byteArena, t.valArena)
+			if err != nil {
+				return err
+			}
+			ex.val = cv
+			dst.setHasVal()
 		}
 		return nil
 
 	case AggPush:
-		for _, v := range src.elems {
+		if src.extraIdx < 0 {
+			return nil
+		}
+		for _, v := range srcTable.aggExtras[src.extraIdx].elems {
 			if err := t.updateAggState(dst, v); err != nil {
 				return err
 			}
@@ -616,7 +843,10 @@ func (t *arenaGroupTable) mergeAggState(dst, src *aggState) error {
 		return nil
 
 	case AggCountDistinct, AggAddToSet:
-		for _, v := range src.elems {
+		if src.extraIdx < 0 {
+			return nil
+		}
+		for _, v := range srcTable.aggExtras[src.extraIdx].elems {
 			if err := t.updateAggState(dst, v); err != nil {
 				return err
 			}
@@ -637,33 +867,35 @@ func (t *arenaGroupTable) finalizeAgg(st *aggState) Value {
 			}
 			return NullValue()
 		}
-		if st.hasFloat {
-			return Float64Value(st.sumFloat)
+		if st.hasFloat() {
+			return Float64Value(st.sumFloat())
 		}
-		if st.sumBig != nil {
-			if st.sumBig.IsInt64() {
-				return Int64Value(st.sumBig.Int64())
+		if st.extraIdx >= 0 && t.aggExtras[st.extraIdx].sumBig != nil {
+			sb := t.aggExtras[st.extraIdx].sumBig
+			if sb.IsInt64() {
+				return Int64Value(sb.Int64())
 			}
-			f, _ := new(big.Float).SetInt(st.sumBig).Float64()
+			f, _ := new(big.Float).SetInt(sb).Float64()
 			return Float64Value(f)
 		}
-		return Int64Value(st.sumInt)
+		return Int64Value(st.sumInt())
 	case AggAvg:
 		if st.count == 0 {
 			return NullValue()
 		}
-		return Float64Value(st.sumFloat / float64(st.count))
+		return Float64Value(st.sumFloat() / float64(st.count))
 	case AggMin, AggMax, AggFirst, AggLast:
-		if !st.hasVal || st.val.IsNullOrMissing() {
+		if !st.hasVal() || t.aggExtras[st.extraIdx].val.IsNullOrMissing() {
 			return NullValue()
 		}
-		return CloneValueOwned(st.val)
+		return CloneValueOwned(t.aggExtras[st.extraIdx].val)
 	case AggPush, AggAddToSet:
-		if len(st.elems) == 0 {
+		if st.extraIdx < 0 || len(t.aggExtras[st.extraIdx].elems) == 0 {
 			return ArrayValue(nil)
 		}
-		out := make([]Value, len(st.elems))
-		for i, v := range st.elems {
+		elems := t.aggExtras[st.extraIdx].elems
+		out := make([]Value, len(elems))
+		for i, v := range elems {
 			out[i] = CloneValueOwned(v)
 		}
 		return ArrayValue(out)
@@ -672,26 +904,93 @@ func (t *arenaGroupTable) finalizeAgg(st *aggState) Value {
 	}
 }
 
+// finalizeAggBorrowed returns the finalized aggregate value without cloning
+// arena-backed bytes/arrays. The returned Value is valid only while t and its
+// arenas remain alive.
+func (t *arenaGroupTable) finalizeAggBorrowed(st *aggState) Value {
+	switch st.op {
+	case AggCountStar, AggCount, AggCountDistinct:
+		return Int64Value(st.count)
+	case AggSum:
+		if st.count == 0 {
+			if t.semantics == NullSemanticsMongo {
+				return Int64Value(0)
+			}
+			return NullValue()
+		}
+		if st.hasFloat() {
+			return Float64Value(st.sumFloat())
+		}
+		return Int64Value(st.sumInt())
+	case AggAvg:
+		if st.count == 0 {
+			return NullValue()
+		}
+		return Float64Value(st.sumFloat() / float64(st.count))
+	case AggMin, AggMax, AggFirst, AggLast:
+		if !st.hasVal() {
+			return NullValue()
+		}
+		return t.aggExtras[st.extraIdx].val
+	case AggPush, AggAddToSet:
+		if st.extraIdx < 0 || len(t.aggExtras[st.extraIdx].elems) == 0 {
+			return ArrayValue(nil)
+		}
+		return ArrayValue(t.aggExtras[st.extraIdx].elems)
+	default:
+		return NullValue()
+	}
+}
+
+func (t *arenaGroupTable) fillEntryBorrowed(entryIdx int, dst []Value) {
+	e := &t.entries[entryIdx]
+	copy(dst[:t.keyCount], e.keys)
+	numAggs := len(t.aggSpecs)
+	aggBase := entryIdx * numAggs
+	for a := 0; a < numAggs; a++ {
+		dst[t.keyCount+a] = t.finalizeAggBorrowed(&t.aggs[aggBase+a])
+	}
+}
+
+func (t *arenaGroupTable) materializeEntryOwned(entryIdx int) []Value {
+	numAggs := len(t.aggSpecs)
+	row := make([]Value, t.keyCount+numAggs)
+	e := &t.entries[entryIdx]
+	for k := 0; k < t.keyCount; k++ {
+		row[k] = CloneValueOwned(e.keys[k])
+	}
+	aggBase := entryIdx * numAggs
+	for a := 0; a < numAggs; a++ {
+		row[t.keyCount+a] = t.finalizeAgg(&t.aggs[aggBase+a])
+	}
+	return row
+}
+
 // Finalize materializes all grouped rows as owned tuples [Keys..., Aggs...].
 func (t *arenaGroupTable) Finalize() [][]Value {
+	numAggs := len(t.aggSpecs)
 	// SQL/Mongo global aggregate (no GROUP BY keys) on empty input still emits 1 row.
 	if t.keyCount == 0 && len(t.entries) == 0 {
-		row := make([]Value, len(t.aggSpecs))
+		row := make([]Value, numAggs)
 		for i, spec := range t.aggSpecs {
-			empty := aggState{op: spec.op}
+			empty := aggState{op: spec.op, extraIdx: -1}
 			row[i] = t.finalizeAgg(&empty)
 		}
 		return [][]Value{row}
 	}
-	out := make([][]Value, len(t.entries))
+	n := len(t.entries)
+	cols := t.keyCount + numAggs
+	out := make([][]Value, n)
+	flat := make([]Value, n*cols)
 	for i := range t.entries {
 		e := &t.entries[i]
-		row := make([]Value, t.keyCount+len(t.aggSpecs))
+		row := flat[i*cols : (i+1)*cols]
 		for k := 0; k < t.keyCount; k++ {
 			row[k] = CloneValueOwned(e.keys[k])
 		}
-		for a := range t.aggSpecs {
-			row[t.keyCount+a] = t.finalizeAgg(&t.aggs[e.aggStart+a])
+		aggBase := i * numAggs
+		for a := 0; a < numAggs; a++ {
+			row[t.keyCount+a] = t.finalizeAgg(&t.aggs[aggBase+a])
 		}
 		out[i] = row
 	}

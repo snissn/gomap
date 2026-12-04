@@ -72,6 +72,8 @@ TREEDB_CLIENT_MODES="${TREEDB_CLIENT_MODES:-$TREEDB_CLIENT_MODE}"
 TREEDB_SPECS="${TREEDB_SPECS:-}"
 TIER1_PHASES="${TIER1_PHASES:-}"
 TIER1_OPS="${TIER1_OPS:-}"
+TIER2_PHASES="${TIER2_PHASES:-}"
+TIER2_OPS="${TIER2_OPS:-}"
 TREEDB_DATA_ROOT_STORAGE="${TREEDB_DATA_ROOT_STORAGE:-compressed}"
 TREEDB_INDEX_STATE_ROOT_STORAGE="${TREEDB_INDEX_STATE_ROOT_STORAGE:-compressed}"
 TREEDB_INDEX_ROOT_STORAGE="${TREEDB_INDEX_ROOT_STORAGE:-compressed}"
@@ -310,6 +312,16 @@ while [[ $# -gt 0 ]]; do
     --tier1-ops)
       require_option_value "$1" "${2-}"
       TIER1_OPS="$2"
+      shift 2
+      ;;
+    --tier2-phases)
+      require_option_value "$1" "${2-}"
+      TIER2_PHASES="$2"
+      shift 2
+      ;;
+    --tier2-ops)
+      require_option_value "$1" "${2-}"
+      TIER2_OPS="$2"
       shift 2
       ;;
     --concurrent-readers)
@@ -846,6 +858,13 @@ run_target() {
       tier1_args+=(-tier1-ops "$TIER1_OPS")
     fi
   fi
+  local tier2_args=()
+  if [[ -n "$TIER2_PHASES" ]]; then
+    tier2_args+=(-tier2-phases "$TIER2_PHASES")
+    if [[ -n "$TIER2_OPS" && "$TIER2_OPS" != "0" ]]; then
+      tier2_args+=(-tier2-ops "$TIER2_OPS")
+    fi
+  fi
   local phase_budget_args=()
   if [[ -n "$PHASE_MAX_DURATION" && "$PHASE_MAX_DURATION" != "0" ]]; then
     phase_budget_args+=(-phase-max-duration "$PHASE_MAX_DURATION")
@@ -890,6 +909,7 @@ run_target() {
     ${extra_fields_args[@]+"${extra_fields_args[@]}"} \
     ${phase_budget_args[@]+"${phase_budget_args[@]}"} \
     ${tier1_args[@]+"${tier1_args[@]}"} \
+    ${tier2_args[@]+"${tier2_args[@]}"} \
     -timeout "$TIMEOUT" \
     -format json \
     ${prebuild_arg:+"$prebuild_arg"} \
@@ -1458,6 +1478,8 @@ for docs in $DOCS_LIST; do
 
       saved_tier1_phases="$TIER1_PHASES"
       TIER1_PHASES=""
+      saved_tier2_phases="$TIER2_PHASES"
+      TIER2_PHASES=""
       for tree_spec in "${RESOLVED_TREEDB_SPECS[@]}"; do
         tree_format="${tree_spec%%:*}"
         tree_client_mode="${tree_spec#*:}"
@@ -1570,6 +1592,7 @@ for docs in $DOCS_LIST; do
           printf "mongo\t%s\t%s\t%s\t%s\t%s\n" "$mongo_config" "$docs" "$indexes" "$mongo_raw_rel" "$mongo_physical" >>"$MATRIX"
         fi
       done
+      TIER2_PHASES="$saved_tier2_phases"
     done
     CONCURRENT_READER_SWEEP="$saved_reader_sweep"
     CONCURRENT_RANGE_READER_SWEEP="$saved_range_reader_sweep"

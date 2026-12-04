@@ -4987,3 +4987,36 @@ func TestMongoGatewayAggregateReviewFixesRound50(t *testing.T) {
 		t.Fatalf("expected _id=b, got %+v", rows)
 	}
 }
+
+func TestMongoGatewayAggregateReviewFixesRound51(t *testing.T) {
+	_, client, cleanup := startOfficialDriverServerWithOptions(t, collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	coll := client.Database("r51agg").Collection("scalar_mid")
+	if _, err := coll.InsertOne(ctx, bson.D{
+		{Key: "_id", Value: "s1"},
+		{Key: "a", Value: bson.A{
+			bson.D{{Key: "b", Value: int32(12)}},
+			bson.D{{Key: "b", Value: bson.D{{Key: "c", Value: int32(1)}}}},
+		}},
+	}); err != nil {
+		t.Fatalf("InsertOne: %v", err)
+	}
+	cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+		{{Key: "$match", Value: bson.D{{Key: "a.b.c", Value: nil}}}},
+		{{Key: "$set", Value: bson.D{{Key: "z", Value: int32(1)}}}},
+	})
+	if err != nil {
+		t.Fatalf("Aggregate: %v", err)
+	}
+	var rows []bson.M
+	if err := cur.All(ctx, &rows); err != nil {
+		t.Fatalf("All: %v", err)
+	}
+	if len(rows) != 1 || rows[0]["_id"] != "s1" {
+		t.Fatalf("expected scalar intermediate {a:[{b:12},{b:{c:1}}]} to match a.b.c:null, got %+v", rows)
+	}
+}

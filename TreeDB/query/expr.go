@@ -339,6 +339,8 @@ type CompiledExpr struct {
 	matchArrayElem  bool
 	patternBytes    []byte
 	caseInsensitive bool
+	likeFast        likeFastKind
+	likeNeedle      []byte
 	re              *regexp.Regexp
 	reMode          regexpMatchMode
 	fn              funcID
@@ -462,11 +464,15 @@ func CompileExpr(e *Expr, resolveSlot func(path string) int, params []Value) (*C
 		if err != nil {
 			return nil, err
 		}
+		pat := []byte(e.Pattern)
+		fastKind, needle := classifyLikePattern(pat, e.CaseInsensitive)
 		return &CompiledExpr{
 			kind:            ExprLike,
 			child:           c,
-			patternBytes:    []byte(e.Pattern),
+			patternBytes:    pat,
 			caseInsensitive: e.CaseInsensitive,
+			likeFast:        fastKind,
+			likeNeedle:      needle,
 			negated:         e.Negated,
 		}, nil
 
@@ -1210,11 +1216,77 @@ func (ce *CompiledExpr) evalLike(tuple []Value, meta RowMeta, arena *ByteArena, 
 	if v.Kind != KindString && v.Kind != KindBytes {
 		return BoolValue(ce.negated), nil
 	}
-	matched := matchSQLLike(v.Bytes, ce.patternBytes, ce.caseInsensitive)
+	var matched bool
+	switch ce.likeFast {
+	case likeFastMatchAll:
+		matched = true
+	case likeFastExact:
+		matched = bytes.Equal(v.Bytes, ce.likeNeedle)
+	case likeFastPrefix:
+		matched = bytes.HasPrefix(v.Bytes, ce.likeNeedle)
+	case likeFastSuffix:
+		matched = bytes.HasSuffix(v.Bytes, ce.likeNeedle)
+	case likeFastContains:
+		matched = bytes.Contains(v.Bytes, ce.likeNeedle)
+	default:
+		matched = matchSQLLike(v.Bytes, ce.patternBytes, ce.caseInsensitive)
+	}
 	if ce.negated {
 		matched = !matched
 	}
 	return BoolValue(matched), nil
+}
+
+type likeFastKind uint8
+
+const (
+	likeFastGeneral likeFastKind = iota
+	likeFastMatchAll
+	likeFastExact
+	likeFastPrefix
+	likeFastSuffix
+	likeFastContains
+)
+
+func classifyLikePattern(pat []byte, foldCase bool) (likeFastKind, []byte) {
+	if foldCase {
+		return likeFastGeneral, nil
+	}
+	// Strip leading and trailing '%' runs.
+	leadWild := false
+	start := 0
+	for start < len(pat) && pat[start] == '%' {
+		leadWild = true
+		start++
+	}
+	if start == len(pat) {
+		if leadWild {
+			return likeFastMatchAll, nil
+		}
+		return likeFastExact, nil
+	}
+	trailWild := false
+	end := len(pat)
+	for end > start && pat[end-1] == '%' {
+		trailWild = true
+		end--
+	}
+	mid := pat[start:end]
+	for _, b := range mid {
+		if b == '%' || b == '_' {
+			return likeFastGeneral, nil
+		}
+	}
+	switch {
+	case leadWild && trailWild:
+		return likeFastContains, mid
+	case leadWild:
+		return likeFastSuffix, mid
+	case trailWild:
+		return likeFastPrefix, mid
+	default:
+		return likeFastExact, mid
+	}
 }
 
 // matchSQLLike implements zero-allocation SQL LIKE / ILIKE matching (% and _).
@@ -2171,6 +2243,9 @@ func traverseBSONDocMongoPath(doc bsoncore.Document, parts []string, arena *Byte
 	case bsoncore.TypeArray:
 		return traverseBSONArrayMongoPath(rv.Array(), rest, arena, flattenLeafArrays, out, traversedArray, foundLeaf)
 	default:
+		if flattenLeafArrays && *traversedArray {
+			*out = append(*out, MissingValue())
+		}
 		return nil
 	}
 }
@@ -2286,6 +2361,10 @@ func traverseValueMongoPath(v Value, parts []string, flattenLeafArrays bool, out
 				*traversedArray = true
 				traverseValueMongoPath(elem, parts, flattenLeafArrays, out, traversedArray, foundLeaf)
 			}
+		}
+	default:
+		if flattenLeafArrays && *traversedArray {
+			*out = append(*out, MissingValue())
 		}
 	}
 }
