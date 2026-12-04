@@ -3399,3 +3399,50 @@ func TestSQLReviewFixesRound38(t *testing.T) {
 		t.Fatalf("got %+v, want [{1 10 1} {1 20 1}]", got)
 	}
 }
+
+func TestSQLReviewFixesRound39(t *testing.T) {
+	// 1. Intermediate -> extracting string-encoded JSON evaluates left-to-right.
+	t.Run("ChainedArrowOverJSONString", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "r39_chain"}); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		db := tdbsql.OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+
+		if _, err := db.Exec(`INSERT INTO r39_chain (_id, s) VALUES ('1', '{"v":6}')`); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+		var a, b int64
+		if err := db.QueryRow(`SELECT doc->'s'->'v', (doc->'s')->'v' FROM r39_chain`).Scan(&a, &b); err != nil {
+			t.Fatalf("query: %v", err)
+		}
+		if a != 6 || b != 6 {
+			t.Fatalf("got (%d, %d), want (6, 6)", a, b)
+		}
+	})
+
+	// 2. Grouped input prefix takes precedence over conflicting SELECT alias.
+	t.Run("GroupedPrefixBeforeSelectAlias", func(t *testing.T) {
+		mgr, cleanup := openTestManager(t)
+		defer cleanup()
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "r39_grp"}); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+		db := tdbsql.OpenDB(mgr)
+		defer func() { _ = db.Close() }()
+		if _, err := db.Exec(`INSERT INTO r39_grp (_id, doc) VALUES ('1', '{"o":{"v":5},"p":{"v":9}}')`); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+
+		var pOut string
+		var pv, cnt int64
+		if err := db.QueryRow(`SELECT o AS p, p.v, COUNT(*) FROM r39_grp GROUP BY o, p`).Scan(&pOut, &pv, &cnt); err != nil {
+			t.Fatalf("query: %v", err)
+		}
+		if pv != 9 || cnt != 1 {
+			t.Fatalf("got pv=%d cnt=%d, want pv=9 cnt=1", pv, cnt)
+		}
+	})
+}

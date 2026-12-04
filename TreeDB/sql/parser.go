@@ -1042,7 +1042,6 @@ func (p *parser) parsePostfixJSON() (Expr, error) {
 	if err != nil {
 		return nil, err
 	}
-	var jp *JSONPathExpr
 	for p.cur.Kind == TokArrow || p.cur.Kind == TokDoubleArrow {
 		asText := p.cur.Kind == TokDoubleArrow
 		p.advance()
@@ -1051,13 +1050,7 @@ func (p *parser) parsePostfixJSON() (Expr, error) {
 		}
 		seg := unescapeSQLQuote(p.cur.Raw, '\'')
 		p.advance()
-		if jp == nil || jp.AsText {
-			jp = &JSONPathExpr{Target: expr, Path: []string{seg}, AsText: asText}
-			expr = jp
-		} else {
-			jp.Path = append(jp.Path, seg)
-			jp.AsText = asText
-		}
+		expr = &JSONPathExpr{Target: expr, Path: []string{seg}, AsText: asText}
 	}
 	return expr, nil
 }
