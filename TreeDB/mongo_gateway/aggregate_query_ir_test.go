@@ -3148,3 +3148,65 @@ func TestMongoGatewayAggregateReviewFixesRound18(t *testing.T) {
 		}
 	})
 }
+
+func TestMongoGatewayAggregateReviewFixesRound19(t *testing.T) {
+	_, client, cleanup := startOfficialDriverServerWithOptions(t, collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	// 1. $sort: {_id: 1} after post-group $project computing a new _id sorts by the projected _id.
+	t.Run("SortComputedPostGroupID", func(t *testing.T) {
+		coll := client.Database("r19agg").Collection("cid")
+		if _, err := coll.InsertMany(ctx, []any{
+			bson.D{{Key: "_id", Value: "1"}, {Key: "x", Value: int32(1)}},
+			bson.D{{Key: "_id", Value: "2"}, {Key: "x", Value: int32(2)}},
+		}); err != nil {
+			t.Fatalf("InsertMany: %v", err)
+		}
+		cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$group", Value: bson.D{{Key: "_id", Value: "$x"}, {Key: "n", Value: bson.D{{Key: "$sum", Value: int32(1)}}}}}},
+			{{Key: "$project", Value: bson.D{{Key: "_id", Value: bson.D{{Key: "$multiply", Value: bson.A{"$_id", int32(-1)}}}}}}},
+			{{Key: "$sort", Value: bson.D{{Key: "_id", Value: int32(1)}}}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate: %v", err)
+		}
+		var rows []bson.M
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("All: %v", err)
+		}
+		if len(rows) != 2 || rows[0]["_id"] != int64(-2) || rows[1]["_id"] != int64(-1) {
+			t.Fatalf("got %+v, want [-2, -1]", rows)
+		}
+	})
+
+	// 2. Inclusive range predicates ($gte/$lte null) match explicit null (and not missing or numbers).
+	t.Run("InclusiveRangeMatchesExplicitNull", func(t *testing.T) {
+		coll := client.Database("r19agg").Collection("nullrng")
+		if _, err := coll.InsertMany(ctx, []any{
+			bson.D{{Key: "_id", Value: "n1"}, {Key: "x", Value: nil}},
+			bson.D{{Key: "_id", Value: "m1"}, {Key: "other", Value: int32(1)}},
+			bson.D{{Key: "_id", Value: "v1"}, {Key: "x", Value: int32(5)}},
+			bson.D{{Key: "_id", Value: "a1"}, {Key: "x", Value: bson.A{nil, int32(5)}}},
+		}); err != nil {
+			t.Fatalf("InsertMany: %v", err)
+		}
+		cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$match", Value: bson.D{{Key: "x", Value: bson.D{{Key: "$gte", Value: nil}}}}}},
+			{{Key: "$set", Value: bson.D{{Key: "z", Value: int32(1)}}}},
+			{{Key: "$sort", Value: bson.D{{Key: "_id", Value: int32(1)}}}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate: %v", err)
+		}
+		var rows []bson.M
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("All: %v", err)
+		}
+		if len(rows) != 2 || rows[0]["_id"] != "a1" || rows[1]["_id"] != "n1" {
+			t.Fatalf("got %+v, want [a1, n1]", rows)
+		}
+	})
+}

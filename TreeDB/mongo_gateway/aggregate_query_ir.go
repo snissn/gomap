@@ -79,31 +79,32 @@ const (
 )
 
 type compiledMongoAggregate struct {
-	plan               query.QueryPlan
-	outputMode         mongoAggregateOutputMode
-	groupIDKind        mongoAggregateGroupIDKind
-	groupIDConstVal    bson.RawValue
-	groupCompositeIDs  []string
-	countField         string
-	includeID          bool
-	excludedFields     map[string]struct{}
-	overlayCols        []string // columns in PostProject to overlay onto full doc (for $addFields/$set/$unwind/$lookup)
-	unnestField        string
-	unnestIndexAlias   string
-	lookupAs           string
-	lookupFrom         string
-	postGroupProject   bool
-	hasGroup           bool
-	projectCols        []string
-	sizeFields         map[string]string // output col -> field path for $size fallback on raw BSON/JSON arrays
-	vectorSearchPath   string
-	vectorSearchFilter *query.Expr
-	textSearchPaths    []string
-	idIsIdentity       bool
-	projectedComputed  map[string]struct{}
-	sortKeys           map[string]struct{}
-	projectIsInclusion bool
-	projectedVisible   map[string]struct{}
+	plan                query.QueryPlan
+	outputMode          mongoAggregateOutputMode
+	groupIDKind         mongoAggregateGroupIDKind
+	groupIDConstVal     bson.RawValue
+	groupCompositeIDs   []string
+	countField          string
+	includeID           bool
+	excludedFields      map[string]struct{}
+	overlayCols         []string // columns in PostProject to overlay onto full doc (for $addFields/$set/$unwind/$lookup)
+	unnestField         string
+	unnestIndexAlias    string
+	lookupAs            string
+	lookupFrom          string
+	postGroupProject    bool
+	postGroupComputedID bool
+	hasGroup            bool
+	projectCols         []string
+	sizeFields          map[string]string // output col -> field path for $size fallback on raw BSON/JSON arrays
+	vectorSearchPath    string
+	vectorSearchFilter  *query.Expr
+	textSearchPaths     []string
+	idIsIdentity        bool
+	projectedComputed   map[string]struct{}
+	sortKeys            map[string]struct{}
+	projectIsInclusion  bool
+	projectedVisible    map[string]struct{}
 }
 
 type mongoDBCollectionResolver struct {
@@ -398,6 +399,9 @@ func (s *Server) compileMongoAggregatePipeline(
 							}
 						}
 						for _, ne := range parsedProj.namedExprs {
+							if ne.Name == "_id" && !(ne.Expr != nil && ne.Expr.Kind == query.ExprFieldRef && ne.Expr.Path == "_id") {
+								compiled.postGroupComputedID = true
+							}
 							ne.Expr = rewriteExprFieldRef(ne.Expr, "_id", "__treedb_group_id")
 							postGroupProjs = append(postGroupProjs, ne)
 							compiled.projectCols = append(compiled.projectCols, ne.Name)
@@ -416,6 +420,7 @@ func (s *Server) compileMongoAggregatePipeline(
 						}
 						if hasComputedID {
 							compiled.includeID = false
+							compiled.postGroupComputedID = true
 						} else if compiled.groupIDKind == groupIDComposite && parsedProj.includeID {
 							for ki := range compiled.groupCompositeIDs {
 								gidAlias := fmt.Sprintf("__treedb_gid_%d", ki)
@@ -1370,10 +1375,10 @@ func parseSortStageToOrderBy(doc wire.Document, compiled *compiledMongoAggregate
 		if strings.Contains(field, ".") {
 			return nil, fmt.Errorf("Mongo gateway aggregate does not support dotted $sort key %q", field)
 		}
-		if compiled.hasGroup && compiled.groupIDKind == groupIDSingle && field == "_id" {
+		if compiled.hasGroup && !compiled.postGroupComputedID && compiled.groupIDKind == groupIDSingle && field == "_id" {
 			field = "__treedb_group_id"
 		}
-		if compiled.hasGroup && compiled.groupIDKind == groupIDComposite && field == "_id" {
+		if compiled.hasGroup && !compiled.postGroupComputedID && compiled.groupIDKind == groupIDComposite && field == "_id" {
 			for ki := range compiled.groupCompositeIDs {
 				orderBy = append(orderBy, query.OrderBySpec{Field: fmt.Sprintf("__treedb_gid_%d", ki), Desc: desc, NullsLast: desc})
 			}
