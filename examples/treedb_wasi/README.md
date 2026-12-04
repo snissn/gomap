@@ -24,4 +24,4 @@ The Wasm pager uses explicit index reads and writes instead of mmap. Value log r
 
 The example opens `ProfileCommandWALDurable` and checks `wal_on_sync`; set, delete and batch calls use the ordinary TreeDB synchronous APIs. Work after the Wasm export returns is not part of the durability contract. It is intentionally a single-engine fixture with bounded request/scan sizes. It does not certify power-loss safety, threaded Wasm, arbitrary WASI hosts, browser storage, or concurrent access to the same store by an external tool that ignores the lease. Keep it off filesystems that do not provide the required native locking and sync semantics.
 
-[Paired native Go and Rust/Wasm measurements and replay](BENCHMARK.md).
+[Matched direct Go, Rust/C ABI, and Rust/WASI measurements and replay](BENCHMARK.md).
