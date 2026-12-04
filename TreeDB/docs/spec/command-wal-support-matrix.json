@@ -9,6 +9,7 @@
 
     {"surface":"collections","entry_point":"CollectionManager.CreateCollection","command":"CatalogCreateCollection","status":"WAL-supported","first_pr":"PR6","tests":["TestCollectionCommandWALCreateCollectionPublishesAppliedLSN","TestCollectionCommandWALCreateCollectionReplayRecoversUnappliedFrame"]},
     {"surface":"collections","entry_point":"CollectionManager.DropCollection","command":"CatalogDropCollection","status":"WAL-supported","first_pr":"#6082","tests":["TestDropCollectionAndReopen","TestDropCollectionCommandWALRecoveryWithoutCheckpoint"]},
+    {"surface":"collections","entry_point":"CollectionManager.RenameCollection","command":"CatalogRenameCollection","status":"WAL-supported","first_pr":"#6250","tests":["TestRenameCollectionMultiFormatWithSecondaryIndexes","TestRenameCollectionDurabilityModesAndWALReplay"]},
     {"surface":"collections","entry_point":"CollectionManager.FlushAll","command":"local durability barrier","status":"WAL-supported","first_pr":"PR7","tests":["TestCollectionManagerFlushAllDrainsQueuedIndexedFlushUnit"]},
     {"surface":"collections","entry_point":"Collection.CreateIndex","command":"future catalog index create","status":"WAL-rejected","public_error":"ErrCommandWALRejected","first_pr":"PR6","tests":["TestCollectionCommandWALRejectsCatalogIndexMutations"]},
     {"surface":"collections","entry_point":"Collection.DropIndex","command":"future catalog index drop","status":"WAL-rejected","public_error":"ErrCommandWALRejected","first_pr":"PR6","tests":["TestCollectionCommandWALRejectsCatalogIndexMutations"]},
@@ -79,6 +80,7 @@
     {"surface":"nativewire","entry_point":"CommandDropTextIndex","command":"future catalog text index drop","status":"WAL-rejected","public_error":"WireError(ErrUnsupportedFeature)","first_pr":"B3","tests":["TestNativeWireOnlineVectorTextAndExtendedSecondaryIndexDDL"]},
     {"surface":"nativewire","entry_point":"CommandDropCollection","command":"CatalogDropCollection","status":"WAL-supported","first_pr":"#6097","tests":["TestNativeWireTier1MultiFormatLifecycle","TestDropCollectionCommandWALRecoveryWithoutCheckpoint"]},
     {"surface":"nativewire","entry_point":"CommandDropCollectionsByPrefix","command":"CatalogDropCollection","status":"WAL-supported","first_pr":"#6097","tests":["TestNativeWireTier1MultiFormatLifecycle"]},
+    {"surface":"nativewire","entry_point":"CommandRenameCollection","command":"CatalogRenameCollection","status":"WAL-supported","first_pr":"#6250","tests":["TestNativeWireRenameCollection","TestRenameCollectionDurabilityModesAndWALReplay"]},
     {"surface":"nativewire","entry_point":"CommandListCollections","command":"none","status":"read-only","first_pr":"PR8/#3038","tests":["TestCommandWALSupportMatrixCoversNativeWireReadOnlyCommands"]},
     {"surface":"nativewire","entry_point":"CommandListIndexes","command":"none","status":"read-only","first_pr":"PR8/#3038","tests":["TestCommandWALSupportMatrixCoversNativeWireReadOnlyCommands"]},
     {"surface":"nativewire","entry_point":"CommandOpenCollection","command":"none","status":"read-only","first_pr":"PR8/#3038","tests":["TestCommandWALSupportMatrixCoversNativeWireReadOnlyCommands"]},

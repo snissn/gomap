@@ -79,6 +79,18 @@
       "notes": "CommandDropCollectionsByPrefix is a local-only native-wire mutation lowering each matched collection drop to CatalogDropCollectionV1."
     },
     {
+      "nativewire_command": "CommandRenameCollection",
+      "nativewire_fixture": "",
+      "nativewire_fixture_sha256": "",
+      "command_wal_kind": "CatalogRenameCollection",
+      "command_wal_payload_format": "CatalogRenameCollectionV1",
+      "local_fixture": "",
+      "local_fixture_sha256": "",
+      "support_matrix_status": "WAL-supported",
+      "relationship": "local_only_mutation_v1",
+      "notes": "CommandRenameCollection is a local-only native-wire mutation lowering to CatalogRenameCollectionV1; deterministic Raft replication rejects it."
+    },
+    {
       "nativewire_command": "CommandInsertBatch",
       "nativewire_fixture": "TreeDB/internal/nativewire/testdata/v1/insert_batch_entry.hex",
       "nativewire_fixture_sha256": "3edc4fa049c011a8bdd3fff2a6bc787ff1d69a0ff2cce312f08edf986d8b9bf5",
