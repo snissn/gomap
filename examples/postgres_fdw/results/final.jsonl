@@ -1,0 +1,115 @@
+{"check": "rollback, RYW, pinned cut, write conflict, secondary, mixed-heap rejection", "ok": true, "conflict": "ERROR:  TreeDB: treedb: concurrent modification", "mixed": "ERROR:  cannot commit TreeDB writes in a transaction with a PostgreSQL XID"}
+{"op": "C-frame-calibration", "rep": 0, "ops": 1000, "trips": 1, "nodelay": 1, "elapsed_ns": 39093740, "send_calls": 1000, "recv_calls": 2311, "wait_calls": 311, "send_ns": 15343789, "recv_ns": 1456353, "wait_ns": 21297633}
+{"op": "C-frame-calibration", "rep": 0, "ops": 1000, "trips": 3, "nodelay": 1, "elapsed_ns": 42759032, "send_calls": 3000, "recv_calls": 5938, "wait_calls": 1938, "send_ns": 15896069, "recv_ns": 1962408, "wait_ns": 24426489}
+{"op": "C-frame-calibration", "rep": 1, "ops": 1000, "trips": 3, "nodelay": 1, "elapsed_ns": 44453240, "send_calls": 3000, "recv_calls": 5923, "wait_calls": 1923, "send_ns": 17647733, "recv_ns": 2298458, "wait_ns": 23743868}
+{"op": "C-frame-calibration", "rep": 1, "ops": 1000, "trips": 1, "nodelay": 1, "elapsed_ns": 15140993, "send_calls": 1000, "recv_calls": 2664, "wait_calls": 664, "send_ns": 5807660, "recv_ns": 924448, "wait_ns": 8227981}
+{"op": "C-frame-calibration", "rep": 2, "ops": 1000, "trips": 1, "nodelay": 1, "elapsed_ns": 15473883, "send_calls": 1000, "recv_calls": 2619, "wait_calls": 619, "send_ns": 5261725, "recv_ns": 663838, "wait_ns": 9267014}
+{"op": "C-frame-calibration", "rep": 2, "ops": 1000, "trips": 3, "nodelay": 1, "elapsed_ns": 104812019, "send_calls": 3000, "recv_calls": 6795, "wait_calls": 2795, "send_ns": 21692275, "recv_ns": 2715322, "wait_ns": 79927885}
+{"op": "COPY", "table": "heap_t", "rows": 128000, "per_commit": 2000, "rows_s": 174537, "growth": [[20000, 216234], [40000, 128295], [60000, 172591], [80000, 182173], [100000, 141050], [120000, 234965], [128000, 246939]]}
+{"op": "COPY", "table": "ipc_t", "rows": 128000, "per_commit": 2000, "rows_s": 93145, "growth": [[20000, 93418], [40000, 113574], [60000, 106024], [80000, 118216], [100000, 126447], [120000, 59587], [128000, 60435]]}
+{"op": "COPY", "table": "foreign_t", "rows": 128000, "per_commit": 2000, "rows_s": 107926, "growth": [[20000, 65665], [40000, 112108], [60000, 72204], [80000, 169275], [100000, 158136], [120000, 149674], [128000, 167467]]}
+{"op": "point", "table": "heap_t", "clients": 1, "rep": 0, "n": 1000, "qps": 9993, "p50_us": 40.0, "p95_us": 141.0, "p99_us": 1110.3}
+{"op": "point", "table": "ipc_t", "clients": 1, "rep": 0, "n": 1000, "qps": 5853, "p50_us": 71.6, "p95_us": 174.0, "p99_us": 569.8}
+{"op": "point", "table": "foreign_t", "clients": 1, "rep": 0, "n": 1000, "qps": 26010, "p50_us": 28.4, "p95_us": 50.2, "p99_us": 98.9}
+{"op": "point", "table": "sql_echo", "clients": 1, "rep": 0, "n": 1000, "qps": 31069, "p50_us": 22.4, "p95_us": 47.3, "p99_us": 89.4}
+{"op": "point", "table": "ipc_echo", "clients": 1, "rep": 0, "n": 1000, "qps": 8308, "p50_us": 73.6, "p95_us": 160.5, "p99_us": 381.3}
+{"op": "hot", "table": "heap_t", "clients": 1, "rep": 0, "n": 1000, "qps": 23548, "p50_us": 30.8, "p95_us": 65.8, "p99_us": 114.2}
+{"op": "hot", "table": "ipc_t", "clients": 1, "rep": 0, "n": 1000, "qps": 10964, "p50_us": 67.1, "p95_us": 152.5, "p99_us": 342.1}
+{"op": "hot", "table": "foreign_t", "clients": 1, "rep": 0, "n": 1000, "qps": 17445, "p50_us": 28.0, "p95_us": 88.2, "p99_us": 200.9}
+{"op": "range8", "table": "heap_t", "clients": 1, "rep": 0, "n": 250, "qps": 12738, "p50_us": 60.8, "p95_us": 96.7, "p99_us": 115.5}
+{"op": "range8", "table": "ipc_t", "clients": 1, "rep": 0, "n": 250, "qps": 4145, "p50_us": 158.8, "p95_us": 280.5, "p99_us": 2940.1}
+{"op": "range8", "table": "foreign_t", "clients": 1, "rep": 0, "n": 250, "qps": 6572, "p50_us": 89.7, "p95_us": 193.3, "p99_us": 3056.6}
+{"op": "range128", "table": "heap_t", "clients": 1, "rep": 0, "n": 250, "qps": 5610, "p50_us": 132.7, "p95_us": 244.1, "p99_us": 2118.1}
+{"op": "range128", "table": "ipc_t", "clients": 1, "rep": 0, "n": 250, "qps": 2880, "p50_us": 295.7, "p95_us": 546.9, "p99_us": 1051.6}
+{"op": "range128", "table": "foreign_t", "clients": 1, "rep": 0, "n": 250, "qps": 4581, "p50_us": 153.4, "p95_us": 374.7, "p99_us": 1263.2}
+{"op": "secondary", "table": "heap_t", "clients": 1, "rep": 0, "n": 250, "qps": 13935, "p50_us": 56.7, "p95_us": 103.3, "p99_us": 255.5}
+{"op": "secondary", "table": "ipc_t", "clients": 1, "rep": 0, "n": 250, "qps": 369, "p50_us": 2264.9, "p95_us": 5303.3, "p99_us": 8911.3}
+{"op": "secondary", "table": "foreign_t", "clients": 1, "rep": 0, "n": 250, "qps": 480, "p50_us": 1452.8, "p95_us": 3282.1, "p99_us": 15226.7}
+{"op": "update", "table": "heap_t", "clients": 1, "rep": 0, "n": 166, "qps": 2294, "p50_us": 267.7, "p95_us": 951.0, "p99_us": 4405.6}
+{"op": "update", "table": "ipc_t", "clients": 1, "rep": 0, "n": 166, "qps": 964, "p50_us": 606.1, "p95_us": 2084.4, "p99_us": 12371.0}
+{"op": "update", "table": "foreign_t", "clients": 1, "rep": 0, "n": 166, "qps": 2133, "p50_us": 379.1, "p95_us": 796.1, "p99_us": 1688.1}
+{"op": "point", "table": "heap_t", "clients": 4, "rep": 0, "n": 4000, "qps": 45071, "p50_us": 35.6, "p95_us": 100.6, "p99_us": 215.2}
+{"op": "point", "table": "ipc_t", "clients": 4, "rep": 0, "n": 4000, "qps": 16712, "p50_us": 129.9, "p95_us": 295.2, "p99_us": 3339.3}
+{"op": "point", "table": "sql_echo", "clients": 4, "rep": 0, "n": 4000, "qps": 57806, "p50_us": 41.3, "p95_us": 93.1, "p99_us": 177.1}
+{"op": "point", "table": "ipc_echo", "clients": 4, "rep": 0, "n": 4000, "qps": 23391, "p50_us": 113.8, "p95_us": 266.6, "p99_us": 756.1}
+{"op": "hot", "table": "heap_t", "clients": 4, "rep": 0, "n": 4000, "qps": 41452, "p50_us": 47.0, "p95_us": 103.9, "p99_us": 567.6}
+{"op": "hot", "table": "ipc_t", "clients": 4, "rep": 0, "n": 4000, "qps": 20632, "p50_us": 135.9, "p95_us": 271.9, "p99_us": 571.6}
+{"op": "range8", "table": "heap_t", "clients": 4, "rep": 0, "n": 1000, "qps": 32308, "p50_us": 49.7, "p95_us": 141.2, "p99_us": 609.4}
+{"op": "range8", "table": "ipc_t", "clients": 4, "rep": 0, "n": 1000, "qps": 10036, "p50_us": 311.7, "p95_us": 720.7, "p99_us": 1110.1}
+{"op": "range128", "table": "heap_t", "clients": 4, "rep": 0, "n": 1000, "qps": 17008, "p50_us": 157.1, "p95_us": 301.1, "p99_us": 813.1}
+{"op": "range128", "table": "ipc_t", "clients": 4, "rep": 0, "n": 1000, "qps": 6782, "p50_us": 458.6, "p95_us": 1005.0, "p99_us": 1754.9}
+{"op": "secondary", "table": "heap_t", "clients": 4, "rep": 0, "n": 1000, "qps": 33507, "p50_us": 54.7, "p95_us": 158.4, "p99_us": 551.5}
+{"op": "secondary", "table": "ipc_t", "clients": 4, "rep": 0, "n": 1000, "qps": 1014, "p50_us": 3235.0, "p95_us": 6875.2, "p99_us": 12421.9}
+{"op": "update", "table": "heap_t", "clients": 4, "rep": 0, "n": 664, "qps": 7011, "p50_us": 453.5, "p95_us": 997.5, "p99_us": 1916.2}
+{"op": "update", "table": "ipc_t", "clients": 4, "rep": 0, "n": 664, "qps": 2850, "p50_us": 969.1, "p95_us": 2605.5, "p99_us": 8515.7}
+{"op": "point", "table": "ipc_echo", "clients": 1, "rep": 1, "n": 1000, "qps": 8038, "p50_us": 95.1, "p95_us": 201.8, "p99_us": 362.6}
+{"op": "point", "table": "sql_echo", "clients": 1, "rep": 1, "n": 1000, "qps": 30993, "p50_us": 22.6, "p95_us": 40.7, "p99_us": 88.1}
+{"op": "point", "table": "foreign_t", "clients": 1, "rep": 1, "n": 1000, "qps": 25764, "p50_us": 27.6, "p95_us": 64.2, "p99_us": 131.6}
+{"op": "point", "table": "ipc_t", "clients": 1, "rep": 1, "n": 1000, "qps": 9675, "p50_us": 61.0, "p95_us": 153.9, "p99_us": 385.4}
+{"op": "point", "table": "heap_t", "clients": 1, "rep": 1, "n": 1000, "qps": 20632, "p50_us": 40.3, "p95_us": 68.1, "p99_us": 94.5}
+{"op": "hot", "table": "foreign_t", "clients": 1, "rep": 1, "n": 1000, "qps": 22047, "p50_us": 32.4, "p95_us": 58.7, "p99_us": 102.4}
+{"op": "hot", "table": "ipc_t", "clients": 1, "rep": 1, "n": 1000, "qps": 5805, "p50_us": 66.0, "p95_us": 169.1, "p99_us": 1079.0}
+{"op": "hot", "table": "heap_t", "clients": 1, "rep": 1, "n": 1000, "qps": 29189, "p50_us": 24.6, "p95_us": 53.5, "p99_us": 102.0}
+{"op": "range8", "table": "foreign_t", "clients": 1, "rep": 1, "n": 250, "qps": 12379, "p50_us": 59.5, "p95_us": 163.2, "p99_us": 385.6}
+{"op": "range8", "table": "ipc_t", "clients": 1, "rep": 1, "n": 250, "qps": 4074, "p50_us": 149.5, "p95_us": 511.9, "p99_us": 2860.2}
+{"op": "range8", "table": "heap_t", "clients": 1, "rep": 1, "n": 250, "qps": 15413, "p50_us": 58.1, "p95_us": 101.2, "p99_us": 174.5}
+{"op": "range128", "table": "foreign_t", "clients": 1, "rep": 1, "n": 250, "qps": 3255, "p50_us": 226.9, "p95_us": 389.4, "p99_us": 2195.7}
+{"op": "range128", "table": "ipc_t", "clients": 1, "rep": 1, "n": 250, "qps": 1609, "p50_us": 379.5, "p95_us": 1805.4, "p99_us": 5898.6}
+{"op": "range128", "table": "heap_t", "clients": 1, "rep": 1, "n": 250, "qps": 9033, "p50_us": 92.8, "p95_us": 163.8, "p99_us": 244.5}
+{"op": "secondary", "table": "foreign_t", "clients": 1, "rep": 1, "n": 250, "qps": 520, "p50_us": 1609.5, "p95_us": 3454.9, "p99_us": 6767.6}
+{"op": "secondary", "table": "ipc_t", "clients": 1, "rep": 1, "n": 250, "qps": 364, "p50_us": 2617.5, "p95_us": 3864.4, "p99_us": 5852.2}
+{"op": "secondary", "table": "heap_t", "clients": 1, "rep": 1, "n": 250, "qps": 16183, "p50_us": 45.1, "p95_us": 124.7, "p99_us": 191.4}
+{"op": "update", "table": "foreign_t", "clients": 1, "rep": 1, "n": 166, "qps": 2108, "p50_us": 377.1, "p95_us": 676.9, "p99_us": 3206.8}
+{"op": "update", "table": "ipc_t", "clients": 1, "rep": 1, "n": 166, "qps": 1129, "p50_us": 618.3, "p95_us": 2601.6, "p99_us": 4719.6}
+{"op": "update", "table": "heap_t", "clients": 1, "rep": 1, "n": 166, "qps": 3376, "p50_us": 277.2, "p95_us": 418.3, "p99_us": 502.5}
+{"op": "point", "table": "ipc_echo", "clients": 4, "rep": 1, "n": 4000, "qps": 30702, "p50_us": 89.8, "p95_us": 148.1, "p99_us": 255.5}
+{"op": "point", "table": "sql_echo", "clients": 4, "rep": 1, "n": 4000, "qps": 67839, "p50_us": 37.4, "p95_us": 75.6, "p99_us": 141.4}
+{"op": "point", "table": "ipc_t", "clients": 4, "rep": 1, "n": 4000, "qps": 24782, "p50_us": 123.0, "p95_us": 237.8, "p99_us": 387.0}
+{"op": "point", "table": "heap_t", "clients": 4, "rep": 1, "n": 4000, "qps": 42065, "p50_us": 47.1, "p95_us": 115.9, "p99_us": 171.8}
+{"op": "hot", "table": "ipc_t", "clients": 4, "rep": 1, "n": 4000, "qps": 20715, "p50_us": 129.8, "p95_us": 257.9, "p99_us": 681.3}
+{"op": "hot", "table": "heap_t", "clients": 4, "rep": 1, "n": 4000, "qps": 48943, "p50_us": 47.7, "p95_us": 87.4, "p99_us": 126.7}
+{"op": "range8", "table": "ipc_t", "clients": 4, "rep": 1, "n": 1000, "qps": 10614, "p50_us": 268.6, "p95_us": 578.9, "p99_us": 1793.9}
+{"op": "range8", "table": "heap_t", "clients": 4, "rep": 1, "n": 1000, "qps": 36822, "p50_us": 63.7, "p95_us": 146.1, "p99_us": 224.2}
+{"op": "range128", "table": "ipc_t", "clients": 4, "rep": 1, "n": 1000, "qps": 6369, "p50_us": 523.2, "p95_us": 1060.3, "p99_us": 1676.2}
+{"op": "range128", "table": "heap_t", "clients": 4, "rep": 1, "n": 1000, "qps": 17259, "p50_us": 147.5, "p95_us": 337.4, "p99_us": 793.1}
+{"op": "secondary", "table": "ipc_t", "clients": 4, "rep": 1, "n": 1000, "qps": 897, "p50_us": 3779.3, "p95_us": 9008.7, "p99_us": 15757.5}
+{"op": "secondary", "table": "heap_t", "clients": 4, "rep": 1, "n": 1000, "qps": 57009, "p50_us": 43.6, "p95_us": 84.3, "p99_us": 147.4}
+{"op": "update", "table": "ipc_t", "clients": 4, "rep": 1, "n": 664, "qps": 2961, "p50_us": 1007.5, "p95_us": 2512.9, "p99_us": 4971.7}
+{"op": "update", "table": "heap_t", "clients": 4, "rep": 1, "n": 664, "qps": 5418, "p50_us": 472.0, "p95_us": 2409.2, "p99_us": 3031.6}
+{"op": "point", "table": "heap_t", "clients": 1, "rep": 2, "n": 1000, "qps": 21657, "p50_us": 34.6, "p95_us": 73.5, "p99_us": 166.4}
+{"op": "point", "table": "ipc_t", "clients": 1, "rep": 2, "n": 1000, "qps": 14191, "p50_us": 60.8, "p95_us": 105.0, "p99_us": 193.3}
+{"op": "point", "table": "foreign_t", "clients": 1, "rep": 2, "n": 1000, "qps": 21464, "p50_us": 38.3, "p95_us": 76.6, "p99_us": 126.7}
+{"op": "point", "table": "sql_echo", "clients": 1, "rep": 2, "n": 1000, "qps": 21907, "p50_us": 26.7, "p95_us": 40.3, "p99_us": 88.6}
+{"op": "point", "table": "ipc_echo", "clients": 1, "rep": 2, "n": 1000, "qps": 14135, "p50_us": 54.7, "p95_us": 103.5, "p99_us": 175.8}
+{"op": "hot", "table": "heap_t", "clients": 1, "rep": 2, "n": 1000, "qps": 18112, "p50_us": 30.8, "p95_us": 45.6, "p99_us": 90.2}
+{"op": "hot", "table": "ipc_t", "clients": 1, "rep": 2, "n": 1000, "qps": 10048, "p50_us": 71.4, "p95_us": 144.8, "p99_us": 302.3}
+{"op": "hot", "table": "foreign_t", "clients": 1, "rep": 2, "n": 1000, "qps": 21074, "p50_us": 33.0, "p95_us": 64.9, "p99_us": 161.9}
+{"op": "range8", "table": "heap_t", "clients": 1, "rep": 2, "n": 250, "qps": 12075, "p50_us": 53.6, "p95_us": 102.7, "p99_us": 139.3}
+{"op": "range8", "table": "ipc_t", "clients": 1, "rep": 2, "n": 250, "qps": 3896, "p50_us": 195.8, "p95_us": 370.1, "p99_us": 1797.9}
+{"op": "range8", "table": "foreign_t", "clients": 1, "rep": 2, "n": 250, "qps": 8071, "p50_us": 97.7, "p95_us": 220.5, "p99_us": 327.2}
+{"op": "range128", "table": "heap_t", "clients": 1, "rep": 2, "n": 250, "qps": 7656, "p50_us": 104.9, "p95_us": 243.2, "p99_us": 404.6}
+{"op": "range128", "table": "ipc_t", "clients": 1, "rep": 2, "n": 250, "qps": 2420, "p50_us": 265.9, "p95_us": 753.8, "p99_us": 4370.5}
+{"op": "range128", "table": "foreign_t", "clients": 1, "rep": 2, "n": 250, "qps": 5130, "p50_us": 157.0, "p95_us": 272.2, "p99_us": 579.7}
+{"op": "secondary", "table": "heap_t", "clients": 1, "rep": 2, "n": 250, "qps": 17962, "p50_us": 39.3, "p95_us": 100.2, "p99_us": 357.6}
+{"op": "secondary", "table": "ipc_t", "clients": 1, "rep": 2, "n": 250, "qps": 359, "p50_us": 2628.1, "p95_us": 3866.4, "p99_us": 6773.7}
+{"op": "secondary", "table": "foreign_t", "clients": 1, "rep": 2, "n": 250, "qps": 588, "p50_us": 1490.6, "p95_us": 2497.6, "p99_us": 3140.2}
+{"op": "update", "table": "heap_t", "clients": 1, "rep": 2, "n": 166, "qps": 3023, "p50_us": 293.2, "p95_us": 445.5, "p99_us": 1073.8}
+{"op": "update", "table": "ipc_t", "clients": 1, "rep": 2, "n": 166, "qps": 2167, "p50_us": 416.1, "p95_us": 603.4, "p99_us": 1494.6}
+{"op": "update", "table": "foreign_t", "clients": 1, "rep": 2, "n": 166, "qps": 2393, "p50_us": 376.8, "p95_us": 507.1, "p99_us": 1960.9}
+{"op": "point", "table": "heap_t", "clients": 4, "rep": 2, "n": 4000, "qps": 63892, "p50_us": 41.9, "p95_us": 86.6, "p99_us": 199.3}
+{"op": "point", "table": "ipc_t", "clients": 4, "rep": 2, "n": 4000, "qps": 18378, "p50_us": 133.6, "p95_us": 279.5, "p99_us": 725.6}
+{"op": "point", "table": "sql_echo", "clients": 4, "rep": 2, "n": 4000, "qps": 77108, "p50_us": 34.8, "p95_us": 55.5, "p99_us": 107.8}
+{"op": "point", "table": "ipc_echo", "clients": 4, "rep": 2, "n": 4000, "qps": 23477, "p50_us": 122.5, "p95_us": 259.6, "p99_us": 529.9}
+{"op": "hot", "table": "heap_t", "clients": 4, "rep": 2, "n": 4000, "qps": 38942, "p50_us": 44.5, "p95_us": 102.7, "p99_us": 239.0}
+{"op": "hot", "table": "ipc_t", "clients": 4, "rep": 2, "n": 4000, "qps": 14521, "p50_us": 135.6, "p95_us": 458.0, "p99_us": 3487.6}
+{"op": "range8", "table": "heap_t", "clients": 4, "rep": 2, "n": 1000, "qps": 37287, "p50_us": 59.0, "p95_us": 121.5, "p99_us": 176.7}
+{"op": "range8", "table": "ipc_t", "clients": 4, "rep": 2, "n": 1000, "qps": 9725, "p50_us": 295.4, "p95_us": 589.8, "p99_us": 1178.7}
+{"op": "range128", "table": "heap_t", "clients": 4, "rep": 2, "n": 1000, "qps": 17949, "p50_us": 149.5, "p95_us": 269.1, "p99_us": 459.3}
+{"op": "range128", "table": "ipc_t", "clients": 4, "rep": 2, "n": 1000, "qps": 6859, "p50_us": 455.5, "p95_us": 886.9, "p99_us": 1742.5}
+{"op": "secondary", "table": "heap_t", "clients": 4, "rep": 2, "n": 1000, "qps": 36322, "p50_us": 69.5, "p95_us": 141.9, "p99_us": 199.7}
+{"op": "secondary", "table": "ipc_t", "clients": 4, "rep": 2, "n": 1000, "qps": 473, "p50_us": 6080.4, "p95_us": 18351.4, "p99_us": 24227.1}
+{"op": "update", "table": "heap_t", "clients": 4, "rep": 2, "n": 664, "qps": 3940, "p50_us": 562.3, "p95_us": 3011.6, "p99_us": 5145.4}
+{"op": "update", "table": "ipc_t", "clients": 4, "rep": 2, "n": 664, "qps": 1660, "p50_us": 1645.2, "p95_us": 6118.2, "p99_us": 8090.8}
+{"check": "4 attributed process kills, fsynced ack oracle, uncommitted writes absent", "ok": true}
+{"check": "explicit durable commit with deliberately lost acknowledgement", "ok": true, "reply": "ERROR:  TreeDB: IPC connection lost (commit outcome unknown if commit was in flight)"}
+{"check": "in-flight cancellation discarded connection and staged insert; same backend reused", "ok": true}
