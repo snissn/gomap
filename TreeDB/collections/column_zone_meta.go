@@ -146,7 +146,36 @@ func signedInt128ToInt64Exact(lo uint64, hi int64) (int64, bool) {
 
 func signedInt128ToFloat64(lo uint64, hi int64) float64 {
 	const two64 = 18446744073709551616.0
-	return float64(hi)*two64 + float64(lo)
+	if hi >= 0 {
+		return float64(hi)*two64 + float64(lo)
+	}
+	// Two's complement negate (hi, lo) so negative values near zero never suffer
+	// floating-point cancellation (e.g. hi=-1, lo=MaxUint64 -> -1.0).
+	magLo := ^lo + 1
+	magHi := uint64(^hi)
+	if magLo == 0 {
+		magHi++
+	}
+	return -(float64(magHi)*two64 + float64(magLo))
+}
+
+func addInt64Overflows(a, b int64) bool {
+	return (b > 0 && a > math.MaxInt64-b) || (b < 0 && a < math.MinInt64-b)
+}
+
+func subInt64Overflows(a, b int64) bool {
+	return (b < 0 && a > math.MaxInt64+b) || (b > 0 && a < math.MinInt64+b)
+}
+
+func mulInt64Overflows(a, b int64) bool {
+	if a == 0 || b == 0 {
+		return false
+	}
+	if (a == math.MinInt64 && b == -1) || (b == math.MinInt64 && a == -1) {
+		return true
+	}
+	prod := a * b
+	return prod/b != a
 }
 
 // QueryColumnMetadataAggregates answers unfiltered global aggregates directly
@@ -302,6 +331,23 @@ func (c *Collection) QueryColumnMetadataAggregates(
 				if !st.SumValid {
 					return ColumnMetadataAggResult{}, fmt.Errorf("%w: part int64 sum overflow for %q", ErrColumnQueryPlanUnsupported, resolvedCols[i])
 				}
+				if st.ValueCount > 0 && (sp.Op == ColumnMetadataAggSumAddConst || sp.Op == ColumnMetadataAggSumSubConst || sp.Op == ColumnMetadataAggSumMulConst) {
+					if !st.HasMinMax {
+						return ColumnMetadataAggResult{}, fmt.Errorf("%w: missing min/max stats for affine sum on %q", ErrColumnQueryPlanUnsupported, resolvedCols[i])
+					}
+					var overflows bool
+					switch sp.Op {
+					case ColumnMetadataAggSumAddConst:
+						overflows = addInt64Overflows(st.Min, sp.Const) || addInt64Overflows(st.Max, sp.Const)
+					case ColumnMetadataAggSumSubConst:
+						overflows = subInt64Overflows(st.Min, sp.Const) || subInt64Overflows(st.Max, sp.Const)
+					case ColumnMetadataAggSumMulConst:
+						overflows = mulInt64Overflows(st.Min, sp.Const) || mulInt64Overflows(st.Max, sp.Const)
+					}
+					if overflows {
+						return ColumnMetadataAggResult{}, fmt.Errorf("%w: per-row affine overflow possible on %q", ErrColumnQueryPlanUnsupported, resolvedCols[i])
+					}
+				}
 				accs[i].count += int64(st.ValueCount)
 				accs[i].sumLo, accs[i].sumHi = addSignedInt128(accs[i].sumLo, accs[i].sumHi, st.Sum)
 			case ColumnMetadataAggMin:
@@ -429,7 +475,9 @@ func absInt64(v int64) int64 {
 	return v
 }
 
-// matchSimpleLike evaluates SQL LIKE patterns (% and _) for dictionary-level zone pruning.
+// matchSimpleLike evaluates SQL LIKE patterns (% and _) for dictionary-level
+// zone pruning using UTF-8 rune matching with no backslash escaping, matching
+// query.matchSQLLike semantics.
 func matchSimpleLike(s, pat string, caseInsensitive bool) bool {
 	if caseInsensitive {
 		s = strings.ToLower(s)
@@ -438,7 +486,7 @@ func matchSimpleLike(s, pat string, caseInsensitive bool) bool {
 	if pat == "%" {
 		return true
 	}
-	if !strings.ContainsAny(pat, "_\\") {
+	if !strings.Contains(pat, "_") {
 		if !strings.Contains(pat, "%") {
 			return s == pat
 		}
@@ -452,25 +500,20 @@ func matchSimpleLike(s, pat string, caseInsensitive bool) bool {
 			return strings.HasSuffix(s, pat[1:])
 		}
 	}
-	// General wildcard match for dictionary entries.
-	return matchWildcardBytes([]byte(s), []byte(pat))
+	// General UTF-8 rune wildcard match for dictionary entries (no backslash escaping).
+	return matchWildcardRunes([]rune(s), []rune(pat))
 }
 
-func matchWildcardBytes(s, p []byte) bool {
+func matchWildcardRunes(s, p []rune) bool {
 	si, pi := 0, 0
 	starIdx, matchIdx := -1, 0
 	for si < len(s) {
-		if pi < len(p) && p[pi] == '\\' && pi+1 < len(p) {
-			if s[si] == p[pi+1] {
-				si++
-				pi += 2
-				continue
-			}
-		} else if pi < len(p) && (p[pi] == '_' || p[pi] == s[si]) {
+		if pi < len(p) && (p[pi] == '_' || p[pi] == s[si]) {
 			si++
 			pi++
 			continue
-		} else if pi < len(p) && p[pi] == '%' {
+		}
+		if pi < len(p) && p[pi] == '%' {
 			starIdx = pi
 			matchIdx = si
 			pi++

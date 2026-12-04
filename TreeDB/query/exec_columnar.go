@@ -533,11 +533,12 @@ func (cp *CompiledPlan) execColumnarRows(
 	}
 
 	var (
-		scanCount  atomic.Int64
-		emitCount  atomic.Int64
-		totalMem   atomic.Int64
-		fatalErr   atomic.Pointer[error]
-		workerRows = make([][]stagedRow, workers)
+		scanCount   atomic.Int64
+		emitCount   atomic.Int64
+		totalMem    atomic.Int64
+		fatalErr    atomic.Pointer[error]
+		workerRows  = make([][]stagedRow, workers)
+		workerHeaps = make([]*columnarTopKHeap, workers)
 	)
 	recordFatal := func(e error) error {
 		if e != nil && !errors.Is(e, errUnnestEarlyStop) {
@@ -581,10 +582,17 @@ func (cp *CompiledPlan) execColumnarRows(
 		var local []stagedRow
 		var localHeap *columnarTopKHeap
 		if useBoundedTopK {
-			localHeap = &columnarTopKHeap{
-				limit:     topKCap,
-				orderBy:   cp.orderBy,
-				semantics: cp.opts.NullSemantics,
+			if workerID < 0 || workerID >= len(workerHeaps) {
+				return recordFatal(collections.ErrColumnQueryPlanUnsupported)
+			}
+			localHeap = workerHeaps[workerID]
+			if localHeap == nil {
+				localHeap = &columnarTopKHeap{
+					limit:     topKCap,
+					orderBy:   cp.orderBy,
+					semantics: cp.opts.NullSemantics,
+				}
+				workerHeaps[workerID] = localHeap
 			}
 		}
 		var localScanned int64
@@ -657,22 +665,41 @@ func (cp *CompiledPlan) execColumnarRows(
 					}
 				}
 				keys := make([]Value, len(cp.orderBy))
+				entryBytes := int64(len(cp.orderBy)+cp.totalRowSlots) * valueElemSize
 				for oi, ob := range cp.orderBy {
 					kv, err := ob.expr.Eval(scratch.Tuple, emptyMeta, &scratch.RowArena, cp.opts.NullSemantics)
 					if err != nil {
 						return recordFatal(err)
 					}
 					keys[oi] = CloneValueOwned(kv)
-				}
-				tup := make([]Value, cp.totalRowSlots)
-				for ti := range tup {
-					tup[ti] = CloneValueOwned(scratch.Tuple[ti])
+					entryBytes += ValueApproxBytes(keys[oi])
 				}
 				var idCopy []byte
 				if r < len(batch.DocIDs) && len(batch.DocIDs[r]) > 0 {
 					idCopy = append([]byte(nil), batch.DocIDs[r]...)
+					entryBytes += int64(len(idCopy))
 				}
-				localHeap.push(columnarTopKEntry{id: idCopy, keys: keys, tuple: tup})
+				candEntry := columnarTopKEntry{id: idCopy, keys: keys, bytes: entryBytes}
+				if len(localHeap.entries) >= localHeap.limit && localHeap.cmp(candEntry, localHeap.entries[0]) >= 0 {
+					scratch.RowArena.Reset()
+					continue
+				}
+				tup := make([]Value, cp.totalRowSlots)
+				for ti := range tup {
+					tup[ti] = CloneValueOwned(scratch.Tuple[ti])
+					entryBytes += ValueApproxBytes(tup[ti])
+				}
+				candEntry.tuple = tup
+				candEntry.bytes = entryBytes
+				deltaBytes := entryBytes
+				if len(localHeap.entries) >= localHeap.limit {
+					deltaBytes -= localHeap.entries[0].bytes
+				}
+				if totalMem.Add(deltaBytes) > maxMem {
+					totalMem.Add(-deltaBytes)
+					return recordFatal(ErrMemoryLimitExceeded)
+				}
+				localHeap.push(candEntry)
 				if topKBound != nil && len(localHeap.entries) >= topKCap && len(localHeap.entries[0].keys) > 0 && localHeap.entries[0].keys[0].Kind == KindInt64 {
 					topKBound.Update(localHeap.entries[0].keys[0].I64)
 				}
@@ -702,11 +729,6 @@ func (cp *CompiledPlan) execColumnarRows(
 				return errUnnestEarlyStop
 			}
 		}
-		if localHeap != nil {
-			for _, e := range localHeap.entries {
-				local = append(local, stagedRow{id: e.id, tuple: e.tuple})
-			}
-		}
 		return recordFatal(flushLocal())
 	})
 	if fe := fatalErr.Load(); fe != nil {
@@ -729,9 +751,21 @@ func (cp *CompiledPlan) execColumnarRows(
 	for _, lr := range workerRows {
 		totalStaged += len(lr)
 	}
+	for _, h := range workerHeaps {
+		if h != nil {
+			totalStaged += len(h.entries)
+		}
+	}
 	staged := make([]stagedRow, 0, totalStaged)
 	for _, lr := range workerRows {
 		staged = append(staged, lr...)
+	}
+	for _, h := range workerHeaps {
+		if h != nil {
+			for _, e := range h.entries {
+				staged = append(staged, stagedRow{id: e.id, tuple: e.tuple})
+			}
+		}
 	}
 	return cp.finishStagedPipeline(ctx, staged, stats)
 }
@@ -740,6 +774,7 @@ type columnarTopKEntry struct {
 	id    []byte
 	keys  []Value
 	tuple []Value
+	bytes int64
 }
 
 type columnarTopKHeap struct {
