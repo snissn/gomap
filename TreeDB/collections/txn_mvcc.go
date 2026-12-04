@@ -1,0 +1,1345 @@
+package collections
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"sort"
+	"sync"
+
+	"github.com/snissn/gomap/TreeDB/batch"
+	backenddb "github.com/snissn/gomap/TreeDB/db"
+	"github.com/snissn/gomap/TreeDB/internal/iterator"
+	"github.com/snissn/gomap/TreeDB/internal/mappedresource"
+	"github.com/snissn/gomap/TreeDB/node"
+)
+
+var (
+	// ErrTxnConflict is returned when an optimistic concurrency check detects a
+	// concurrent modification to a conflicting document since the transaction's
+	// snapshot was opened. No partial mutations are applied.
+	ErrTxnConflict = errors.New("collections: transaction write conflict")
+
+	// ErrTxnClosed is returned when operating on a transaction that has already
+	// been committed or aborted.
+	ErrTxnClosed = errors.New("collections: transaction already committed or aborted")
+
+	// ErrTxnReadOnly is returned when attempting a write inside a read-only
+	// transaction.
+	ErrTxnReadOnly = errors.New("collections: transaction is read-only")
+)
+
+const txnKeyVerMaxEntries = 65536
+
+// TransactionOptions configures a single-node COW MVCC multi-document
+// transaction opened via CollectionManager.BeginTransaction.
+type TransactionOptions struct {
+	// ReadOnly rejects any write operations inside the transaction.
+	ReadOnly bool
+	// TrackReadSet records keys read by Get/GetInto and checks them for
+	// concurrent modification at Commit time (serializable read-set validation).
+	TrackReadSet bool
+}
+
+type txnKeyID struct {
+	collection string
+	docID      string
+}
+
+type txnStagedOp uint8
+
+const (
+	txnOpNone txnStagedOp = iota
+	txnOpPut
+	txnOpDelete
+)
+
+type txnStagedWrite struct {
+	op       txnStagedOp
+	docID    []byte
+	document []byte // owned copy for txnOpPut; nil for txnOpDelete
+}
+
+type txnCollectionState struct {
+	name         string
+	col          *Collection
+	view         *CollectionReadView
+	meta         CollectionMeta
+	writes       map[string]txnStagedWrite
+	reads        map[string]struct{}
+	snapExisted  map[string]bool   // cached snapshot existence for written/read keys
+	snapDocCache map[string][]byte // cached snapshot doc bytes for written/read keys
+	hasWrites    bool
+}
+
+// Transaction is a single-node COW MVCC multi-document, multi-collection ACID
+// transaction with snapshot isolation, read-your-own-writes, optimistic
+// write-conflict detection, and atomic all-or-nothing commit.
+type Transaction struct {
+	mu          sync.Mutex
+	manager     *CollectionManager
+	opts        TransactionOptions
+	startSeq    uint64
+	snap        *backenddb.Snapshot // shared DB snapshot for legacy mode
+	collections map[string]*txnCollectionState
+	closed      bool
+}
+
+// BeginTransaction starts a new snapshot-isolated multi-document,
+// multi-collection ACID transaction on the CollectionManager.
+func (m *CollectionManager) BeginTransaction(opts ...TransactionOptions) (*Transaction, error) {
+	if m == nil {
+		return nil, errCollectionManagerNil
+	}
+	if m.initializationError != nil {
+		return nil, m.initializationError
+	}
+	if m.isClosing() {
+		return nil, backenddb.ErrClosed
+	}
+
+	var opt TransactionOptions
+	if len(opts) > 0 {
+		opt = opts[0]
+	}
+
+	// Flush any pending write-domain buffers before pinning the snapshot so the
+	// transaction observes all previously completed writes.
+	if m.db != nil {
+		if err := m.FlushAll(); err != nil {
+			return nil, err
+		}
+	}
+
+	m.txnCommitMu.Lock()
+	if m.isClosing() {
+		m.txnCommitMu.Unlock()
+		return nil, backenddb.ErrClosed
+	}
+	startSeq := m.txnSeq.Load()
+	var snap *backenddb.Snapshot
+	if m.db != nil {
+		snap = m.db.AcquireSnapshot()
+		if snap == nil {
+			m.txnCommitMu.Unlock()
+			return nil, backenddb.ErrClosed
+		}
+		snap.DetachForegroundRead()
+	}
+	m.activeTxnCount.Add(1)
+	m.txnCommitMu.Unlock()
+
+	return &Transaction{
+		manager:  m,
+		opts:     opt,
+		startSeq: startSeq,
+		snap:     snap,
+	}, nil
+}
+
+// Meta returns the captured CollectionMeta for collectionName within the
+// transaction's snapshot.
+func (tx *Transaction) Meta(collectionName string) (CollectionMeta, error) {
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	if tx.closed {
+		return CollectionMeta{}, ErrTxnClosed
+	}
+	st, err := tx.ensureCollectionLocked(collectionName)
+	if err != nil {
+		return CollectionMeta{}, err
+	}
+	return *st.meta.copy(), nil
+}
+
+// Get reads documentID from collectionName, observing the transaction's own
+// staged writes layered over its pinned snapshot. Returns (nil, nil) if not found.
+func (tx *Transaction) Get(collectionName string, documentID []byte) ([]byte, error) {
+	out, found, err := tx.GetInto(collectionName, documentID, nil)
+	if err != nil || !found {
+		return nil, err
+	}
+	if len(out) == 0 {
+		return []byte{}, nil
+	}
+	return out, nil
+}
+
+// GetInto reads documentID from collectionName into dst, observing the
+// transaction's own staged writes layered over its pinned snapshot.
+func (tx *Transaction) GetInto(collectionName string, documentID []byte, dst []byte) ([]byte, bool, error) {
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	if tx.closed {
+		return dst[:0], false, ErrTxnClosed
+	}
+	if len(documentID) == 0 {
+		return dst[:0], false, errors.New("collections: document id cannot be empty")
+	}
+	st, err := tx.ensureCollectionLocked(collectionName)
+	if err != nil {
+		return dst[:0], false, err
+	}
+	if tx.opts.TrackReadSet {
+		tx.recordReadLocked(st, documentID)
+	}
+	if st.writes != nil {
+		if w, ok := st.writes[string(documentID)]; ok {
+			if w.op == txnOpDelete {
+				return dst[:0], false, nil
+			}
+			return append(dst[:0], w.document...), true, nil
+		}
+	}
+	return tx.readFromViewLocked(st, documentID, dst)
+}
+
+// Scan visits documents in collectionName in ascending document-ID order,
+// merging the pinned snapshot with the transaction's own staged writes.
+func (tx *Transaction) Scan(collectionName string, maxDocuments int, fn func(DocumentRecord) (bool, error)) (bool, error) {
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	if tx.closed {
+		return false, ErrTxnClosed
+	}
+	if maxDocuments <= 0 {
+		return false, errors.New("collections: max documents must be positive")
+	}
+	if fn == nil {
+		return false, errors.New("collections: scan callback is nil")
+	}
+	st, err := tx.ensureCollectionLocked(collectionName)
+	if err != nil {
+		return false, err
+	}
+
+	// Collect sorted staged writes for this collection (if any).
+	var staged []txnStagedWrite
+	if len(st.writes) > 0 {
+		staged = make([]txnStagedWrite, 0, len(st.writes))
+		for _, w := range st.writes {
+			staged = append(staged, w)
+		}
+		sort.Slice(staged, func(i, j int) bool {
+			return bytes.Compare(staged[i].docID, staged[j].docID) < 0
+		})
+	}
+
+	emitted := 0
+	truncated := false
+	stopped := false
+	stagedIdx := 0
+
+	emitRecord := func(id, doc []byte) (bool, error) {
+		if emitted >= maxDocuments {
+			truncated = true
+			stopped = true
+			return false, nil
+		}
+		if tx.opts.TrackReadSet {
+			tx.recordReadLocked(st, id)
+		}
+		emitted++
+		cont, cbErr := fn(DocumentRecord{
+			ID:       append([]byte(nil), id...),
+			Document: append([]byte(nil), doc...),
+		})
+		if cbErr != nil {
+			stopped = true
+			return false, cbErr
+		}
+		if !cont {
+			stopped = true
+			return false, nil
+		}
+		return true, nil
+	}
+
+	visitSnapshot := func(rec DocumentRecord) (bool, error) {
+		// Emit any staged puts strictly smaller than rec.ID.
+		for stagedIdx < len(staged) && bytes.Compare(staged[stagedIdx].docID, rec.ID) < 0 {
+			w := staged[stagedIdx]
+			stagedIdx++
+			if w.op == txnOpPut {
+				cont, cbErr := emitRecord(w.docID, w.document)
+				if cbErr != nil || !cont {
+					return false, cbErr
+				}
+			}
+		}
+		// Check if rec.ID is overridden or deleted by staged write.
+		if stagedIdx < len(staged) && bytes.Equal(staged[stagedIdx].docID, rec.ID) {
+			w := staged[stagedIdx]
+			stagedIdx++
+			if w.op == txnOpDelete {
+				return true, nil
+			}
+			return emitRecord(w.docID, w.document)
+		}
+		return emitRecord(rec.ID, rec.Document)
+	}
+
+	if err := tx.scanViewLocked(st, visitSnapshot); err != nil {
+		return false, err
+	}
+
+	// Emit remaining staged puts after snapshot end.
+	for !stopped && stagedIdx < len(staged) {
+		w := staged[stagedIdx]
+		stagedIdx++
+		if w.op == txnOpPut {
+			cont, cbErr := emitRecord(w.docID, w.document)
+			if cbErr != nil {
+				return false, cbErr
+			}
+			if !cont {
+				break
+			}
+		}
+	}
+
+	return truncated, nil
+}
+
+// Insert stages a new document insert in collectionName. Returns
+// ErrDocumentExists if the document already exists in the transaction view.
+func (tx *Transaction) Insert(collectionName string, id, document []byte) ([]byte, error) {
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	if tx.closed {
+		return nil, ErrTxnClosed
+	}
+	if tx.opts.ReadOnly {
+		return nil, ErrTxnReadOnly
+	}
+	if len(id) == 0 {
+		return nil, errors.New("collections: document id cannot be empty")
+	}
+	st, err := tx.ensureCollectionLocked(collectionName)
+	if err != nil {
+		return nil, err
+	}
+	exists, err := tx.keyExistsLocked(st, id)
+	if err != nil {
+		return nil, err
+	}
+	if exists {
+		return nil, ErrDocumentExists
+	}
+	if err := tx.captureSnapshotBaselineLocked(st, id); err != nil {
+		return nil, err
+	}
+	ownedID := append([]byte(nil), id...)
+	ownedDoc := append([]byte(nil), document...)
+	tx.stageWriteLocked(st, txnStagedWrite{
+		op:       txnOpPut,
+		docID:    ownedID,
+		document: ownedDoc,
+	})
+	return ownedID, nil
+}
+
+// Replace stages a replacement of an existing document in collectionName.
+// Returns (false, nil) if the document does not exist in the transaction view.
+func (tx *Transaction) Replace(collectionName string, id, document []byte) (bool, error) {
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	if tx.closed {
+		return false, ErrTxnClosed
+	}
+	if tx.opts.ReadOnly {
+		return false, ErrTxnReadOnly
+	}
+	if len(id) == 0 {
+		return false, errors.New("collections: document id cannot be empty")
+	}
+	st, err := tx.ensureCollectionLocked(collectionName)
+	if err != nil {
+		return false, err
+	}
+	exists, err := tx.keyExistsLocked(st, id)
+	if err != nil {
+		return false, err
+	}
+	if !exists {
+		return false, nil
+	}
+	if err := tx.captureSnapshotBaselineLocked(st, id); err != nil {
+		return false, err
+	}
+	tx.stageWriteLocked(st, txnStagedWrite{
+		op:       txnOpPut,
+		docID:    append([]byte(nil), id...),
+		document: append([]byte(nil), document...),
+	})
+	return true, nil
+}
+
+// Update reads the current document in the transaction view, invokes update,
+// and stages the replacement if changed is true.
+func (tx *Transaction) Update(collectionName string, id []byte, update func(current []byte) (replacement []byte, changed bool, err error)) (bool, bool, error) {
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	if tx.closed {
+		return false, false, ErrTxnClosed
+	}
+	if tx.opts.ReadOnly {
+		return false, false, ErrTxnReadOnly
+	}
+	if len(id) == 0 {
+		return false, false, errors.New("collections: document id cannot be empty")
+	}
+	if update == nil {
+		return false, false, errors.New("collections: update callback is nil")
+	}
+	st, err := tx.ensureCollectionLocked(collectionName)
+	if err != nil {
+		return false, false, err
+	}
+	var current []byte
+	var found bool
+	if st.writes != nil {
+		if w, ok := st.writes[string(id)]; ok {
+			if w.op == txnOpDelete {
+				return false, false, nil
+			}
+			current = append([]byte(nil), w.document...)
+			found = true
+		}
+	}
+	if !found {
+		current, found, err = tx.readFromViewLocked(st, id, nil)
+		if err != nil {
+			return false, false, err
+		}
+		if !found {
+			return false, false, nil
+		}
+	}
+	replacement, changed, err := update(current)
+	if err != nil {
+		return true, false, err
+	}
+	if !changed {
+		return true, false, nil
+	}
+	if err := tx.captureSnapshotBaselineLocked(st, id); err != nil {
+		return true, false, err
+	}
+	tx.stageWriteLocked(st, txnStagedWrite{
+		op:       txnOpPut,
+		docID:    append([]byte(nil), id...),
+		document: append([]byte(nil), replacement...),
+	})
+	return true, true, nil
+}
+
+// Delete stages a tombstone for document id in collectionName. Returns
+// (false, nil) if the document does not exist in the transaction view.
+func (tx *Transaction) Delete(collectionName string, id []byte) (bool, error) {
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	if tx.closed {
+		return false, ErrTxnClosed
+	}
+	if tx.opts.ReadOnly {
+		return false, ErrTxnReadOnly
+	}
+	if len(id) == 0 {
+		return false, errors.New("collections: document id cannot be empty")
+	}
+	st, err := tx.ensureCollectionLocked(collectionName)
+	if err != nil {
+		return false, err
+	}
+	exists, err := tx.keyExistsLocked(st, id)
+	if err != nil {
+		return false, err
+	}
+	if !exists {
+		return false, nil
+	}
+	if err := tx.captureSnapshotBaselineLocked(st, id); err != nil {
+		return false, err
+	}
+	tx.stageWriteLocked(st, txnStagedWrite{
+		op:    txnOpDelete,
+		docID: append([]byte(nil), id...),
+	})
+	return true, nil
+}
+
+// Abort releases all pinned read views and staged buffers with zero side
+// effects. Abort is idempotent.
+func (tx *Transaction) Abort() error {
+	if tx == nil {
+		return nil
+	}
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	if tx.closed {
+		return nil
+	}
+	return tx.closeLocked(false)
+}
+
+// Commit validates optimistic concurrency constraints and atomically applies
+// all staged mutations across all touched collections. On ErrTxnConflict or any
+// error, zero partial mutations are applied and the transaction is closed.
+func (tx *Transaction) Commit(ctx context.Context) error {
+	if tx == nil {
+		return ErrTxnClosed
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			_ = tx.Abort()
+			return err
+		}
+	}
+
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	if tx.closed {
+		return ErrTxnClosed
+	}
+
+	hasAnyWrites := false
+	for _, st := range tx.collections {
+		if st.hasWrites && len(st.writes) > 0 {
+			hasAnyWrites = true
+			break
+		}
+	}
+
+	// Read-only or no-write transaction: check read-set if TrackReadSet, then close.
+	if !hasAnyWrites {
+		if tx.opts.TrackReadSet && tx.hasAnyReadsLocked() {
+			m := tx.manager
+			m.txnCommitMu.Lock()
+			err := tx.validateReadOnlyConflictsLocked()
+			m.txnCommitMu.Unlock()
+			closeErr := tx.closeLocked(false)
+			if err != nil {
+				return err
+			}
+			return closeErr
+		}
+		return tx.closeLocked(false)
+	}
+
+	m := tx.manager
+	if m.isClosing() {
+		_ = tx.closeLocked(false)
+		return backenddb.ErrClosed
+	}
+
+	m.txnCommitMu.Lock()
+	defer m.txnCommitMu.Unlock()
+
+	if m.isClosing() {
+		_ = tx.closeLocked(true)
+		return backenddb.ErrClosed
+	}
+
+	var err error
+	if m.nativeJSON != nil {
+		err = tx.commitNativeLocked(ctx)
+	} else {
+		err = tx.commitLegacyLocked(ctx)
+	}
+
+	if err != nil {
+		_ = tx.closeLocked(true)
+		return err
+	}
+
+	newSeq := m.txnSeq.Add(1)
+	tx.recordCommittedKeysLocked(newSeq)
+	return tx.closeLocked(true)
+}
+
+func (tx *Transaction) closeLocked(commitMuHeld bool) error {
+	if tx.closed {
+		return nil
+	}
+	tx.closed = true
+	var closeErr error
+	for _, st := range tx.collections {
+		if st.view != nil {
+			closeErr = errors.Join(closeErr, st.view.Close())
+			st.view = nil
+		}
+		st.writes = nil
+		st.reads = nil
+		st.snapExisted = nil
+		st.snapDocCache = nil
+	}
+	tx.collections = nil
+	if tx.snap != nil {
+		closeErr = errors.Join(closeErr, tx.snap.Close())
+		tx.snap = nil
+	}
+	if tx.manager != nil {
+		remaining := tx.manager.activeTxnCount.Add(-1)
+		if remaining == 0 {
+			if commitMuHeld {
+				clear(tx.manager.txnKeyVer)
+				tx.manager.txnEvictedSeq = 0
+			} else if tx.manager.txnCommitMu.TryLock() {
+				if tx.manager.activeTxnCount.Load() == 0 {
+					clear(tx.manager.txnKeyVer)
+					tx.manager.txnEvictedSeq = 0
+				}
+				tx.manager.txnCommitMu.Unlock()
+			}
+		}
+	}
+	return closeErr
+}
+
+func (tx *Transaction) ensureCollectionLocked(name string) (*txnCollectionState, error) {
+	if tx.collections != nil {
+		if st, ok := tx.collections[name]; ok {
+			return st, nil
+		}
+	}
+	col, err := tx.manager.OpenCollection(name)
+	if err != nil {
+		return nil, err
+	}
+	var view *CollectionReadView
+	if tx.manager.nativeJSON != nil {
+		view, err = col.OpenCollectionReadView()
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		catalog, err := col.catalogForSnapshot(tx.snap)
+		if err != nil {
+			return nil, err
+		}
+		if catalog != nil {
+			view = newCollectionReadViewAtSnapshot(col, tx.snap, catalog, false, mappedresource.ScopeCollectionReadView)
+		}
+	}
+	var meta CollectionMeta
+	if view != nil {
+		meta, err = view.Meta()
+		if err != nil {
+			_ = view.Close()
+			return nil, err
+		}
+	} else {
+		meta = col.Meta()
+	}
+	st := &txnCollectionState{
+		name: name,
+		col:  col,
+		view: view,
+		meta: meta,
+	}
+	if tx.collections == nil {
+		tx.collections = make(map[string]*txnCollectionState, 4)
+	}
+	tx.collections[name] = st
+	return st, nil
+}
+
+func (tx *Transaction) readFromViewLocked(st *txnCollectionState, id, dst []byte) ([]byte, bool, error) {
+	if st.view == nil {
+		return dst[:0], false, nil
+	}
+	if st.view.nativeRead != nil {
+		doc, err := st.view.nativeRead.Get(id)
+		if err != nil {
+			return dst[:0], false, err
+		}
+		if doc == nil {
+			return dst[:0], false, nil
+		}
+		return append(dst[:0], doc...), true, nil
+	}
+	val, found, err := collectionGetAppendAtCatalogRoot(st.view.snapshot, st.view.catalog, st.view.catalog.primaryRootName, id, dst)
+	if err != nil || !found {
+		return dst[:0], false, err
+	}
+	return val, true, nil
+}
+
+func (tx *Transaction) scanViewLocked(st *txnCollectionState, visit func(DocumentRecord) (bool, error)) error {
+	if st.view == nil {
+		return nil
+	}
+	if st.view.nativeRead != nil {
+		_, err := st.view.nativeRead.scanDocuments(nil, int(^uint(0)>>1), true, visit)
+		return err
+	}
+	it, err := collectionIteratorAtCatalogRoot(st.view.snapshot, st.view.catalog, st.view.catalog.primaryRootName, nil, nil, false)
+	if err != nil {
+		return err
+	}
+	if it == nil {
+		return nil
+	}
+	defer func() { _ = it.Close() }()
+	for it.Valid() {
+		id := it.Key()
+		doc := it.Value()
+		cont, cbErr := visit(DocumentRecord{ID: id, Document: doc})
+		if cbErr != nil {
+			return cbErr
+		}
+		if !cont {
+			return nil
+		}
+		it.Next()
+	}
+	return it.Error()
+}
+
+func (tx *Transaction) keyExistsLocked(st *txnCollectionState, id []byte) (bool, error) {
+	if st.writes != nil {
+		if w, ok := st.writes[string(id)]; ok {
+			return w.op == txnOpPut, nil
+		}
+	}
+	_, found, err := tx.readFromViewLocked(st, id, nil)
+	return found, err
+}
+
+func (tx *Transaction) captureSnapshotBaselineLocked(st *txnCollectionState, id []byte) error {
+	key := string(id)
+	if st.snapExisted != nil {
+		if _, captured := st.snapExisted[key]; captured {
+			return nil
+		}
+	}
+	doc, found, err := tx.readFromViewLocked(st, id, nil)
+	if err != nil {
+		return err
+	}
+	if st.snapExisted == nil {
+		st.snapExisted = make(map[string]bool, 4)
+		st.snapDocCache = make(map[string][]byte, 4)
+	}
+	st.snapExisted[key] = found
+	if found {
+		st.snapDocCache[key] = append([]byte(nil), doc...)
+	} else {
+		st.snapDocCache[key] = nil
+	}
+	return nil
+}
+
+func (tx *Transaction) recordReadLocked(st *txnCollectionState, id []byte) {
+	if st.reads == nil {
+		st.reads = make(map[string]struct{}, 4)
+	}
+	key := string(id)
+	if _, ok := st.reads[key]; !ok {
+		st.reads[key] = struct{}{}
+		_ = tx.captureSnapshotBaselineLocked(st, id)
+	}
+}
+
+func (tx *Transaction) stageWriteLocked(st *txnCollectionState, w txnStagedWrite) {
+	if st.writes == nil {
+		st.writes = make(map[string]txnStagedWrite, 4)
+	}
+	st.writes[string(w.docID)] = w
+	st.hasWrites = true
+}
+
+func (tx *Transaction) hasAnyReadsLocked() bool {
+	for _, st := range tx.collections {
+		if len(st.reads) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (tx *Transaction) checkKeyVersionConflictLocked(colName, docKey string) bool {
+	m := tx.manager
+	if m.txnEvictedSeq > tx.startSeq {
+		return true
+	}
+	if m.txnKeyVer != nil {
+		if ver, ok := m.txnKeyVer[txnKeyID{collection: colName, docID: docKey}]; ok && ver > tx.startSeq {
+			return true
+		}
+	}
+	return false
+}
+
+func (tx *Transaction) recordCommittedKeysLocked(newSeq uint64) {
+	m := tx.manager
+	// If no other transaction is active, no transaction can observe an older
+	// startSeq, so we do not need to retain key versions.
+	if m.activeTxnCount.Load() <= 1 {
+		return
+	}
+	if m.txnKeyVer == nil {
+		m.txnKeyVer = make(map[txnKeyID]uint64, 64)
+	}
+	for colName, st := range tx.collections {
+		for docKey := range st.writes {
+			if len(m.txnKeyVer) >= txnKeyVerMaxEntries {
+				clear(m.txnKeyVer)
+				m.txnEvictedSeq = newSeq
+			}
+			m.txnKeyVer[txnKeyID{collection: colName, docID: docKey}] = newSeq
+		}
+	}
+}
+
+func (tx *Transaction) validateReadOnlyConflictsLocked() error {
+	for colName, st := range tx.collections {
+		for docKey := range st.reads {
+			if tx.checkKeyVersionConflictLocked(colName, docKey) {
+				return ErrTxnConflict
+			}
+		}
+	}
+	return nil
+}
+
+func (tx *Transaction) commitNativeLocked(ctx context.Context) error {
+	colNames := make([]string, 0, len(tx.collections))
+	for name, st := range tx.collections {
+		if st.hasWrites && len(st.writes) > 0 {
+			colNames = append(colNames, name)
+		}
+	}
+	sort.Strings(colNames)
+
+	// 1. Version-based conflict check (catches ABA and read-set conflicts).
+	for colName, st := range tx.collections {
+		for docKey := range st.writes {
+			if tx.checkKeyVersionConflictLocked(colName, docKey) {
+				return ErrTxnConflict
+			}
+		}
+		if tx.opts.TrackReadSet {
+			for docKey := range st.reads {
+				if tx.checkKeyVersionConflictLocked(colName, docKey) {
+					return ErrTxnConflict
+				}
+			}
+		}
+	}
+
+	// 2. Open atomic NativeJSONTxn across all written collections.
+	ntx, err := tx.manager.nativeJSON.Begin(colNames[0], colNames[1:]...)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = ntx.Close() }()
+
+	// 3. Live-vs-snapshot conflict check (catches concurrent non-transactional writes).
+	for colName, st := range tx.collections {
+		checkKey := func(docKey string) error {
+			var liveDoc []byte
+			var liveErr error
+			if st.hasWrites {
+				liveDoc, liveErr = ntx.GetFrom(colName, []byte(docKey))
+			} else {
+				liveDoc, liveErr = st.col.Get([]byte(docKey))
+			}
+			if liveErr != nil {
+				return liveErr
+			}
+			snapExists := st.snapExisted[docKey]
+			snapDoc := st.snapDocCache[docKey]
+			if snapExists != (liveDoc != nil) || (snapExists && !bytes.Equal(snapDoc, liveDoc)) {
+				return ErrTxnConflict
+			}
+			return nil
+		}
+		for docKey := range st.writes {
+			if err := checkKey(docKey); err != nil {
+				return err
+			}
+		}
+		if tx.opts.TrackReadSet {
+			for docKey := range st.reads {
+				if _, alsoWritten := st.writes[docKey]; alsoWritten {
+					continue
+				}
+				if err := checkKey(docKey); err != nil {
+					return err
+				}
+			}
+		}
+	}
+
+	// 4. Replay net staged writes into NativeJSONTxn.
+	for _, colName := range colNames {
+		st := tx.collections[colName]
+		var (
+			insertIDs  [][]byte
+			insertDocs [][]byte
+			updates    []UpdateBatchItem
+			deleteIDs  [][]byte
+		)
+		sortedKeys := make([]string, 0, len(st.writes))
+		for k := range st.writes {
+			sortedKeys = append(sortedKeys, k)
+		}
+		sort.Strings(sortedKeys)
+
+		for _, k := range sortedKeys {
+			w := st.writes[k]
+			snapExists := st.snapExisted[k]
+			switch w.op {
+			case txnOpPut:
+				if !snapExists {
+					insertIDs = append(insertIDs, w.docID)
+					insertDocs = append(insertDocs, w.document)
+				} else {
+					replacement := w.document
+					updates = append(updates, UpdateBatchItem{
+						DocumentID: w.docID,
+						Update: func(current []byte) ([]byte, bool, error) {
+							return replacement, true, nil
+						},
+					})
+				}
+			case txnOpDelete:
+				if snapExists {
+					deleteIDs = append(deleteIDs, w.docID)
+				}
+			}
+		}
+		if len(insertIDs) > 0 {
+			if err := ntx.InsertBatchInto(colName, insertIDs, insertDocs); err != nil {
+				return err
+			}
+		}
+		if len(updates) > 0 {
+			if _, err := ntx.UpdateBatchInto(colName, updates); err != nil {
+				return err
+			}
+		}
+		if len(deleteIDs) > 0 {
+			if _, err := ntx.DeleteBatchFrom(colName, deleteIDs); err != nil {
+				return err
+			}
+		}
+	}
+
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	if err := ntx.Commit(); err != nil {
+		if errors.Is(err, backenddb.ErrTxnTooOld) || errors.Is(err, backenddb.ErrConcurrentModification) || errors.Is(err, ErrConcurrentMutation) {
+			return ErrTxnConflict
+		}
+		return err
+	}
+	return nil
+}
+
+type txnLegacyCollectionCommit struct {
+	col        *Collection
+	meta       CollectionMeta
+	catalog    *collectionCatalog
+	plan       *directBufferedInsertPlan
+	startIndex int
+	endIndex   int
+}
+
+func (tx *Transaction) commitLegacyLocked(ctx context.Context) error {
+	m := tx.manager
+	// Collect touched collections in deterministic sorted order.
+	allNames := make([]string, 0, len(tx.collections))
+	for name := range tx.collections {
+		allNames = append(allNames, name)
+	}
+	sort.Strings(allNames)
+
+	// Flush write domains of all touched collections so liveSnap sees all
+	// completed non-transactional writes.
+	for _, name := range allNames {
+		if err := tx.collections[name].col.flushBufferedWrites(); err != nil {
+			return err
+		}
+	}
+
+	liveSnap := m.db.AcquireSnapshot()
+	if liveSnap == nil {
+		return backenddb.ErrClosed
+	}
+	defer func() { _ = liveSnap.Close() }()
+
+	// 1. Conflict check across all written (and optionally read) keys.
+	liveCatalogs := make(map[string]*collectionCatalog, len(allNames))
+	for _, colName := range allNames {
+		st := tx.collections[colName]
+		cat, err := st.col.catalogForSnapshot(liveSnap)
+		if err != nil {
+			return err
+		}
+		if cat == nil {
+			return ErrCollectionNotFound
+		}
+		liveCatalogs[colName] = cat
+
+		checkKey := func(docKey string) error {
+			if tx.checkKeyVersionConflictLocked(colName, docKey) {
+				return ErrTxnConflict
+			}
+			liveDoc, liveFound, err := collectionGetAppendAtCatalogRoot(liveSnap, cat, cat.primaryRootName, []byte(docKey), nil)
+			if err != nil {
+				return err
+			}
+			snapExists := st.snapExisted[docKey]
+			snapDoc := st.snapDocCache[docKey]
+			if snapExists != liveFound || (snapExists && !bytes.Equal(snapDoc, liveDoc)) {
+				return ErrTxnConflict
+			}
+			return nil
+		}
+
+		for docKey := range st.writes {
+			if err := checkKey(docKey); err != nil {
+				return err
+			}
+		}
+		if tx.opts.TrackReadSet {
+			for docKey := range st.reads {
+				if _, alsoWritten := st.writes[docKey]; alsoWritten {
+					continue
+				}
+				if err := checkKey(docKey); err != nil {
+					return err
+				}
+			}
+		}
+	}
+
+	// 2. Build sorted root deltas for each written collection.
+	var (
+		allOrdered     []backenddb.OrderedRootDeltaBatchPublishInput
+		allRootNames   []string
+		commits        []txnLegacyCollectionCommit
+		batchesToClose []*batch.Batch
+	)
+	defer func() {
+		for _, b := range batchesToClose {
+			_ = b.Close()
+		}
+	}()
+
+	for _, colName := range allNames {
+		st := tx.collections[colName]
+		if !st.hasWrites || len(st.writes) == 0 {
+			continue
+		}
+		cat := liveCatalogs[colName]
+		meta := cat.meta
+		planner, err := nativeJSONInsertPlanner(meta)
+		if err != nil {
+			return err
+		}
+		runtimes, err := planner.indexRuntimes()
+		if err != nil {
+			return err
+		}
+
+		sortedKeys := make([]string, 0, len(st.writes))
+		for k := range st.writes {
+			sortedKeys = append(sortedKeys, k)
+		}
+		sort.Strings(sortedKeys)
+
+		changed := make([]preparedBatchUpdate, 0, len(sortedKeys))
+		replacedIDs := make(map[string]struct{}, len(sortedKeys))
+
+		for idx, k := range sortedKeys {
+			w := st.writes[k]
+			snapExists := st.snapExisted[k]
+			snapDoc := st.snapDocCache[k]
+
+			if w.op == txnOpDelete && !snapExists {
+				// Inserted then deleted within the same transaction -> net no-op.
+				continue
+			}
+
+			var item preparedBatchUpdate
+			item.itemIndex = idx
+			item.documentID = w.docID
+			if snapExists {
+				replacedIDs[k] = struct{}{}
+				item.oldPrimaryValue = snapDoc
+				if len(runtimes) > 0 {
+					oldState, err := orderedIndexStateForDocument(snapDoc, runtimes, planner.options)
+					if err != nil {
+						return err
+					}
+					item.oldState = oldState
+				}
+			}
+
+			if w.op == txnOpPut {
+				item.document = w.document
+				item.primaryDocument = w.document
+				item.hasPrimaryDocument = true
+				if len(runtimes) > 0 {
+					newState, err := orderedIndexStateForDocument(w.document, runtimes, planner.options)
+					if err != nil {
+						return err
+					}
+					item.newState = newState
+				}
+			}
+
+			if len(runtimes) > 0 {
+				item.indexStateChanged = !orderedDocumentIndexStatesEqual(item.oldState, item.newState)
+				for rIdx := range runtimes {
+					if orderedDocumentIndexRuntimeChanged(item.oldState, item.newState, rIdx) {
+						if rIdx < 64 {
+							item.changedIndexes |= uint64(1) << uint(rIdx)
+						}
+					}
+				}
+			}
+
+			changed = append(changed, item)
+		}
+
+		if len(changed) == 0 {
+			continue
+		}
+
+		// Validate unique secondary index constraints against both intra-txn
+		// writes and existing persisted secondary index roots.
+		if err := validateTxnUniqueIndexes(liveSnap, cat, colName, runtimes, changed, replacedIDs); err != nil {
+			return err
+		}
+
+		plan, err := buildNativeCRUDFinalPlan(colName, planner.options, runtimes, changed, len(changed), 2+len(runtimes))
+		if err != nil {
+			return err
+		}
+
+		startIdx := len(allOrdered)
+
+		// Primary root delta batch.
+		primaryBatch, err := directEntriesToBatch(plan.primaryEntries)
+		if err != nil {
+			return err
+		}
+		batchesToClose = append(batchesToClose, primaryBatch)
+		allOrdered = append(allOrdered, backenddb.OrderedRootDeltaBatchPublishInput{
+			BaseRoot:             cat.rootID(plan.primaryRootName),
+			Delta:                primaryBatch,
+			StoragePolicy:        planner.options.dataStoragePolicy,
+			CheckInlineThreshold: true,
+		})
+		allRootNames = append(allRootNames, plan.primaryRootName)
+
+		// Index state root delta batch (if any).
+		if len(plan.indexStateEntries) > 0 {
+			stateBatch, err := directEntriesToBatch(plan.indexStateEntries)
+			if err != nil {
+				return err
+			}
+			batchesToClose = append(batchesToClose, stateBatch)
+			allOrdered = append(allOrdered, backenddb.OrderedRootDeltaBatchPublishInput{
+				BaseRoot:             cat.rootID(plan.indexStateRootName),
+				Delta:                stateBatch,
+				StoragePolicy:        planner.options.indexStateStoragePolicy,
+				CheckInlineThreshold: true,
+			})
+			allRootNames = append(allRootNames, plan.indexStateRootName)
+		}
+
+		// Secondary index root delta batches.
+		for i := range plan.secondaryRootPlans {
+			sec := &plan.secondaryRootPlans[i]
+			secBatch, err := secondaryEntriesToBatch(sec.entries)
+			if err != nil {
+				return err
+			}
+			batchesToClose = append(batchesToClose, secBatch)
+			allOrdered = append(allOrdered, backenddb.OrderedRootDeltaBatchPublishInput{
+				BaseRoot:             cat.rootID(sec.rootName),
+				Delta:                secBatch,
+				StoragePolicy:        runtimes[sec.runtimeIdx].def.storagePolicy,
+				CheckInlineThreshold: true,
+			})
+			allRootNames = append(allRootNames, sec.rootName)
+		}
+
+		commits = append(commits, txnLegacyCollectionCommit{
+			col:        st.col,
+			meta:       meta,
+			catalog:    cat,
+			plan:       plan,
+			startIndex: startIdx,
+			endIndex:   len(allOrdered),
+		})
+	}
+
+	if len(allOrdered) == 0 {
+		return nil
+	}
+
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+
+	// 3. Single atomic COW B+Tree + system catalog commit across ALL collections.
+	newSystemRoot, newRootIDs, err := m.db.PublishOrderedRootDeltaBatchGroupWithSystemDeltaBuilder(
+		allOrdered,
+		func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
+			if len(rootIDs) != len(allRootNames) {
+				return nil, fmt.Errorf("collections: txn root count mismatch: got %d want %d", len(rootIDs), len(allRootNames))
+			}
+			updates := make(map[string][]byte, len(allRootNames)+len(commits))
+			for i, rootName := range allRootNames {
+				updates[systemCollectionRootKey(rootName)] = encodeRootID(rootIDs[i])
+			}
+			for _, c := range commits {
+				cRootNames := allRootNames[c.startIndex:c.endIndex]
+				if err := c.col.addDocumentMutationGenerationUpdate(updates, c.meta, cRootNames); err != nil {
+					return nil, err
+				}
+			}
+			return buildSystemDeltaIterator(updates)
+		},
+	)
+	if err != nil {
+		return err
+	}
+
+	// 4. Refresh cached catalogs on all touched collections.
+	for _, c := range commits {
+		cRootNames := allRootNames[c.startIndex:c.endIndex]
+		cRootIDs := newRootIDs[c.startIndex:c.endIndex]
+		nextCatalog := cloneCatalogWithRootUpdates(c.catalog, c.meta, cRootNames, cRootIDs)
+		c.col.rememberCatalogAtSystemRoot(newSystemRoot, nextCatalog)
+		if domain := c.col.writeDomain; domain != nil {
+			domain.mu.Lock()
+			domain.loaded = true
+			domain.meta = c.meta
+			domain.catalog = nextCatalog
+			domain.baseCommitSeq = c.col.commitSeqForSystemRoot(newSystemRoot)
+			domain.baseSystemRoot = newSystemRoot
+			domain.primaryRoot = nextCatalog.rootID(collectionPrimaryRootName(c.meta.Name))
+			domain.publishCatalogCacheLocked()
+			domain.mu.Unlock()
+		}
+	}
+
+	return nil
+}
+
+func directEntriesToBatch(entries []directBufferedRootEntry) (*batch.Batch, error) {
+	b := batch.New(nil, int(^uint(0)>>1))
+	for i := range entries {
+		e := &entries[i]
+		if e.flags&node.FlagTombstone != 0 {
+			if err := b.Delete(e.key); err != nil {
+				_ = b.Close()
+				return nil, err
+			}
+		} else {
+			if err := b.Set(e.key, e.value); err != nil {
+				_ = b.Close()
+				return nil, err
+			}
+		}
+	}
+	return b, nil
+}
+
+func secondaryEntriesToBatch(entries []directBufferedSecondaryRootEntry) (*batch.Batch, error) {
+	b := batch.New(nil, int(^uint(0)>>1))
+	for i := range entries {
+		e := &entries[i]
+		if e.tombstone {
+			if err := b.Delete(e.key); err != nil {
+				_ = b.Close()
+				return nil, err
+			}
+		} else {
+			if err := b.Set(e.key, nil); err != nil {
+				_ = b.Close()
+				return nil, err
+			}
+		}
+	}
+	return b, nil
+}
+
+func validateTxnUniqueIndexes(
+	snap *backenddb.Snapshot,
+	cat *collectionCatalog,
+	colName string,
+	runtimes []indexRuntime,
+	changed []preparedBatchUpdate,
+	replacedIDs map[string]struct{},
+) error {
+	for rIdx, r := range runtimes {
+		if !r.def.unique {
+			continue
+		}
+		seen := make(map[string]struct{}, len(changed))
+		rootName := collectionSecondaryRootName(colName, r.def.name)
+		rootID := cat.rootID(rootName)
+		for i := range changed {
+			item := &changed[i]
+			if item.document == nil {
+				continue
+			}
+			vals := item.newState.valuesAt(rIdx)
+			for _, encodedVal := range vals {
+				k := string(encodedVal)
+				if _, dup := seen[k]; dup {
+					return ErrUniqueIndexConflict
+				}
+				seen[k] = struct{}{}
+				if rootID == 0 {
+					continue
+				}
+				// Probe persisted unique index for prefix encodedVal || 0x00.
+				prefix := make([]byte, len(encodedVal)+1)
+				copy(prefix, encodedVal)
+				prefix[len(encodedVal)] = 0x00
+				upper := slices.Clone(prefix)
+				upper[len(upper)-1] = 0x01
+				it, err := collectionIteratorAtCatalogRoot(snap, cat, rootName, prefix, upper, false)
+				if err != nil {
+					return err
+				}
+				if it != nil {
+					for it.Valid() {
+						key := it.Key()
+						if len(key) > len(prefix) && bytes.HasPrefix(key, prefix) {
+							existingID := string(key[len(prefix):])
+							if _, willBeReplaced := replacedIDs[existingID]; !willBeReplaced {
+								_ = it.Close()
+								return ErrUniqueIndexConflict
+							}
+						}
+						it.Next()
+					}
+					iterErr := it.Error()
+					_ = it.Close()
+					if iterErr != nil {
+						return iterErr
+					}
+				}
+			}
+		}
+	}
+	return nil
+}

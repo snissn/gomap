@@ -1,0 +1,502 @@
+package mongogateway
+
+import (
+	"testing"
+
+	"go.mongodb.org/mongo-driver/v2/bson"
+)
+
+func makeTestLSID(b byte) bson.D {
+	id := make([]byte, 16)
+	id[0] = b
+	id[15] = b
+	return bson.D{{Key: "id", Value: bson.Binary{Subtype: 4, Data: id}}}
+}
+
+func assertCommandErrorCode(t *testing.T, resp bson.Raw, wantCode int32, wantCodeName string) {
+	t.Helper()
+	if okVal, ok := resp.Lookup("ok").DoubleOK(); ok && okVal == 1 {
+		t.Fatalf("expected command error %d (%s), got ok=1: %v", wantCode, wantCodeName, resp)
+	}
+	code, ok := resp.Lookup("code").Int32OK()
+	if !ok || code != wantCode {
+		t.Fatalf("error code=%d (ok=%v), want %d (%s); resp=%v", code, ok, wantCode, wantCodeName, resp)
+	}
+	if wantCodeName != "" {
+		codeName, _ := resp.Lookup("codeName").StringValueOK()
+		if codeName != wantCodeName {
+			t.Fatalf("error codeName=%q, want %q; resp=%v", codeName, wantCodeName, resp)
+		}
+	}
+}
+
+func TestMongoTxn_MultiDocMultiCollectionCommitAndReadYourOwnWrites(t *testing.T) {
+	server := newMongoCompatibilityMatrixServer(t)
+
+	// Seed initial accounts.
+	assertOK(t, serveCommand(t, server, 1, bson.D{
+		{Key: "insert", Value: "accounts"},
+		{Key: "documents", Value: bson.A{
+			bson.D{{Key: "_id", Value: "a1"}, {Key: "bal", Value: int64(100)}},
+			bson.D{{Key: "_id", Value: "a2"}, {Key: "bal", Value: int64(50)}},
+			bson.D{{Key: "_id", Value: "a3"}, {Key: "bal", Value: int64(10)}},
+		}},
+		{Key: "$db", Value: "bank"},
+	}))
+
+	lsid := makeTestLSID(1)
+	txnNum := int64(1)
+
+	// 1. Start txn with update on a1 (-25).
+	resp2 := serveCommand(t, server, 2, bson.D{
+		{Key: "update", Value: "accounts"},
+		{Key: "updates", Value: bson.A{bson.D{
+			{Key: "q", Value: bson.D{{Key: "_id", Value: "a1"}}},
+			{Key: "u", Value: bson.D{{Key: "$inc", Value: bson.D{{Key: "bal", Value: int64(-25)}}}}},
+		}}},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: txnNum},
+		{Key: "startTransaction", Value: true},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "bank"},
+	})
+	assertOK(t, resp2)
+
+	// 2. findAndModify on a2 (+25, return new image).
+	famResp := serveCommand(t, server, 3, bson.D{
+		{Key: "findAndModify", Value: "accounts"},
+		{Key: "query", Value: bson.D{{Key: "_id", Value: "a2"}}},
+		{Key: "update", Value: bson.D{{Key: "$inc", Value: bson.D{{Key: "bal", Value: int64(25)}}}}},
+		{Key: "new", Value: true},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: txnNum},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "bank"},
+	})
+	assertOK(t, famResp)
+	if bal, _ := famResp.Lookup("value", "bal").AsInt64OK(); bal != 75 {
+		t.Fatalf("findAndModify new bal=%d, want 75", bal)
+	}
+
+	// 3. Delete a3.
+	delResp := serveCommand(t, server, 4, bson.D{
+		{Key: "delete", Value: "accounts"},
+		{Key: "deletes", Value: bson.A{bson.D{
+			{Key: "q", Value: bson.D{{Key: "_id", Value: "a3"}}},
+			{Key: "limit", Value: int32(1)},
+		}}},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: txnNum},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "bank"},
+	})
+	assertOK(t, delResp)
+	if n, _ := delResp.Lookup("n").AsInt64OK(); n != 1 {
+		t.Fatalf("txn delete n=%d, want 1", n)
+	}
+
+	// 4. Insert into second collection (ledger).
+	assertOK(t, serveCommand(t, server, 5, bson.D{
+		{Key: "insert", Value: "ledger"},
+		{Key: "documents", Value: bson.A{
+			bson.D{{Key: "_id", Value: "l1"}, {Key: "from", Value: "a1"}, {Key: "to", Value: "a2"}, {Key: "amount", Value: int64(25)}},
+		}},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: txnNum},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "bank"},
+	}))
+
+	// 5. Read-your-own-writes via find inside txn.
+	inTxnFind := serveCommand(t, server, 6, bson.D{
+		{Key: "find", Value: "accounts"},
+		{Key: "filter", Value: bson.D{{Key: "_id", Value: "a1"}}},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: txnNum},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "bank"},
+	})
+	assertOK(t, inTxnFind)
+	inBatch := cursorFirstBatch(t, inTxnFind)
+	if len(inBatch) != 1 {
+		t.Fatalf("in-txn find len=%d, want 1", len(inBatch))
+	}
+	if bal, _ := inBatch[0].Lookup("bal").AsInt64OK(); bal != 75 {
+		t.Fatalf("in-txn a1 bal=%d, want 75", bal)
+	}
+
+	// 6. Read-your-own-writes via aggregate inside txn.
+	inTxnAgg := serveCommand(t, server, 7, bson.D{
+		{Key: "aggregate", Value: "accounts"},
+		{Key: "pipeline", Value: bson.A{
+			bson.D{{Key: "$match", Value: bson.D{{Key: "bal", Value: int64(75)}}}},
+			bson.D{{Key: "$sort", Value: bson.D{{Key: "_id", Value: int32(1)}}}},
+		}},
+		{Key: "cursor", Value: bson.D{}},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: txnNum},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "bank"},
+	})
+	assertOK(t, inTxnAgg)
+	aggBatch := cursorFirstBatch(t, inTxnAgg)
+	assertBatchIDs(t, aggBatch, []string{"a1", "a2"})
+
+	// 7. External reader must NOT see uncommitted writes.
+	extFind := serveCommand(t, server, 8, bson.D{
+		{Key: "find", Value: "accounts"},
+		{Key: "filter", Value: bson.D{{Key: "_id", Value: "a1"}}},
+		{Key: "$db", Value: "bank"},
+	})
+	assertOK(t, extFind)
+	if bal, _ := cursorFirstBatch(t, extFind)[0].Lookup("bal").AsInt64OK(); bal != 100 {
+		t.Fatalf("external a1 bal before commit=%d, want 100", bal)
+	}
+	extLedger := serveCommand(t, server, 9, bson.D{
+		{Key: "find", Value: "ledger"},
+		{Key: "filter", Value: bson.D{{Key: "_id", Value: "l1"}}},
+		{Key: "$db", Value: "bank"},
+	})
+	assertOK(t, extLedger)
+	if len(cursorFirstBatch(t, extLedger)) != 0 {
+		t.Fatalf("external ledger before commit should be empty")
+	}
+
+	// 8. Commit transaction on admin DB.
+	assertOK(t, serveCommand(t, server, 10, bson.D{
+		{Key: "commitTransaction", Value: int32(1)},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: txnNum},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "admin"},
+	}))
+
+	// 9. External reader now sees all committed mutations.
+	extFindAfter := serveCommand(t, server, 11, bson.D{
+		{Key: "find", Value: "accounts"},
+		{Key: "sort", Value: bson.D{{Key: "_id", Value: int32(1)}}},
+		{Key: "$db", Value: "bank"},
+	})
+	assertOK(t, extFindAfter)
+	afterBatch := cursorFirstBatch(t, extFindAfter)
+	assertBatchIDs(t, afterBatch, []string{"a1", "a2"})
+	if bal, _ := afterBatch[0].Lookup("bal").AsInt64OK(); bal != 75 {
+		t.Fatalf("external a1 bal after commit=%d, want 75", bal)
+	}
+	if bal, _ := afterBatch[1].Lookup("bal").AsInt64OK(); bal != 75 {
+		t.Fatalf("external a2 bal after commit=%d, want 75", bal)
+	}
+	extLedgerAfter := serveCommand(t, server, 12, bson.D{
+		{Key: "find", Value: "ledger"},
+		{Key: "filter", Value: bson.D{{Key: "_id", Value: "l1"}}},
+		{Key: "$db", Value: "bank"},
+	})
+	assertOK(t, extLedgerAfter)
+	assertBatchIDs(t, cursorFirstBatch(t, extLedgerAfter), []string{"l1"})
+}
+
+func TestMongoTxn_AbortAndRetryIdempotency(t *testing.T) {
+	server := newMongoCompatibilityMatrixServer(t)
+
+	assertOK(t, serveCommand(t, server, 1, bson.D{
+		{Key: "insert", Value: "items"},
+		{Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: "i1"}, {Key: "v", Value: int64(1)}}}},
+		{Key: "$db", Value: "app"},
+	}))
+
+	lsid := makeTestLSID(2)
+
+	// Txn 1: stage update + abort + idempotent retry of abortTransaction.
+	assertOK(t, serveCommand(t, server, 2, bson.D{
+		{Key: "update", Value: "items"},
+		{Key: "updates", Value: bson.A{bson.D{
+			{Key: "q", Value: bson.D{{Key: "_id", Value: "i1"}}},
+			{Key: "u", Value: bson.D{{Key: "$set", Value: bson.D{{Key: "v", Value: int64(99)}}}}},
+		}}},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "startTransaction", Value: true},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "app"},
+	}))
+	assertOK(t, serveCommand(t, server, 3, bson.D{
+		{Key: "abortTransaction", Value: int32(1)},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "admin"},
+	}))
+	// Retry abortTransaction -> idempotent ok=1.
+	assertOK(t, serveCommand(t, server, 4, bson.D{
+		{Key: "abortTransaction", Value: int32(1)},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "admin"},
+	}))
+	// commitTransaction after abort -> NoSuchTransaction (251).
+	assertCommandErrorCode(t, serveCommand(t, server, 5, bson.D{
+		{Key: "commitTransaction", Value: int32(1)},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "admin"},
+	}), 251, "NoSuchTransaction")
+
+	// Verify rollback.
+	found := serveCommand(t, server, 6, bson.D{
+		{Key: "find", Value: "items"},
+		{Key: "filter", Value: bson.D{{Key: "_id", Value: "i1"}}},
+		{Key: "$db", Value: "app"},
+	})
+	if v, _ := cursorFirstBatch(t, found)[0].Lookup("v").AsInt64OK(); v != 1 {
+		t.Fatalf("i1.v after abort=%d, want 1", v)
+	}
+
+	// Txn 2: commit + idempotent retry of commitTransaction.
+	assertOK(t, serveCommand(t, server, 7, bson.D{
+		{Key: "update", Value: "items"},
+		{Key: "updates", Value: bson.A{bson.D{
+			{Key: "q", Value: bson.D{{Key: "_id", Value: "i1"}}},
+			{Key: "u", Value: bson.D{{Key: "$inc", Value: bson.D{{Key: "v", Value: int64(10)}}}}},
+		}}},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(2)},
+		{Key: "startTransaction", Value: true},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "app"},
+	}))
+	assertOK(t, serveCommand(t, server, 8, bson.D{
+		{Key: "commitTransaction", Value: int32(1)},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(2)},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "admin"},
+	}))
+	// Retry commitTransaction -> returns cached ok=1 without re-applying +10.
+	assertOK(t, serveCommand(t, server, 9, bson.D{
+		{Key: "commitTransaction", Value: int32(1)},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(2)},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "admin"},
+	}))
+	// abortTransaction after commit -> TransactionCommitted (256).
+	assertCommandErrorCode(t, serveCommand(t, server, 10, bson.D{
+		{Key: "abortTransaction", Value: int32(1)},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(2)},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "admin"},
+	}), 256, "TransactionCommitted")
+
+	found = serveCommand(t, server, 11, bson.D{
+		{Key: "find", Value: "items"},
+		{Key: "filter", Value: bson.D{{Key: "_id", Value: "i1"}}},
+		{Key: "$db", Value: "app"},
+	})
+	if v, _ := cursorFirstBatch(t, found)[0].Lookup("v").AsInt64OK(); v != 11 {
+		t.Fatalf("i1.v after retried commit=%d, want 11", v)
+	}
+}
+
+func TestMongoTxn_WriteConflictMapsTo112TransientTransactionError(t *testing.T) {
+	server := newMongoCompatibilityMatrixServer(t)
+
+	assertOK(t, serveCommand(t, server, 1, bson.D{
+		{Key: "insert", Value: "accounts"},
+		{Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: "a1"}, {Key: "bal", Value: int64(100)}}}},
+		{Key: "$db", Value: "bank"},
+	}))
+
+	lsid1 := makeTestLSID(11)
+	lsid2 := makeTestLSID(22)
+
+	// Both sessions start transactions and modify a1.
+	assertOK(t, serveCommand(t, server, 2, bson.D{
+		{Key: "update", Value: "accounts"},
+		{Key: "updates", Value: bson.A{bson.D{
+			{Key: "q", Value: bson.D{{Key: "_id", Value: "a1"}}},
+			{Key: "u", Value: bson.D{{Key: "$set", Value: bson.D{{Key: "bal", Value: int64(80)}}}}},
+		}}},
+		{Key: "lsid", Value: lsid1},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "startTransaction", Value: true},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "bank"},
+	}))
+	assertOK(t, serveCommand(t, server, 3, bson.D{
+		{Key: "update", Value: "accounts"},
+		{Key: "updates", Value: bson.A{bson.D{
+			{Key: "q", Value: bson.D{{Key: "_id", Value: "a1"}}},
+			{Key: "u", Value: bson.D{{Key: "$set", Value: bson.D{{Key: "bal", Value: int64(60)}}}}},
+		}}},
+		{Key: "lsid", Value: lsid2},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "startTransaction", Value: true},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "bank"},
+	}))
+	// Session 2 also inserts into ledger (must NOT be committed on conflict!).
+	assertOK(t, serveCommand(t, server, 4, bson.D{
+		{Key: "insert", Value: "ledger"},
+		{Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: "conflict_l1"}}}},
+		{Key: "lsid", Value: lsid2},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "bank"},
+	}))
+
+	// Session 1 commits cleanly.
+	assertOK(t, serveCommand(t, server, 5, bson.D{
+		{Key: "commitTransaction", Value: int32(1)},
+		{Key: "lsid", Value: lsid1},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "admin"},
+	}))
+
+	// Session 2 commits -> WriteConflict (112) with TransientTransactionError label.
+	conflictResp := serveCommand(t, server, 6, bson.D{
+		{Key: "commitTransaction", Value: int32(1)},
+		{Key: "lsid", Value: lsid2},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "admin"},
+	})
+	assertCommandErrorCode(t, conflictResp, 112, "WriteConflict")
+	labelsArr, ok := conflictResp.Lookup("errorLabels").ArrayOK()
+	if !ok {
+		t.Fatalf("expected errorLabels array on WriteConflict, got: %v", conflictResp)
+	}
+	vals, err := labelsArr.Values()
+	if err != nil || len(vals) == 0 {
+		t.Fatalf("expected non-empty errorLabels, err=%v", err)
+	}
+	if lbl, _ := vals[0].StringValueOK(); lbl != "TransientTransactionError" {
+		t.Fatalf("errorLabels[0]=%q, want TransientTransactionError", lbl)
+	}
+
+	// Verify zero partial mutations from session 2.
+	extLedger := serveCommand(t, server, 7, bson.D{
+		{Key: "find", Value: "ledger"},
+		{Key: "filter", Value: bson.D{{Key: "_id", Value: "conflict_l1"}}},
+		{Key: "$db", Value: "bank"},
+	})
+	assertOK(t, extLedger)
+	if len(cursorFirstBatch(t, extLedger)) != 0 {
+		t.Fatalf("ledger/conflict_l1 should not exist after WriteConflict")
+	}
+}
+
+func TestMongoTxn_EndSessionsAbortsOpenTxnAndRejectsMalformed(t *testing.T) {
+	server := newMongoCompatibilityMatrixServer(t)
+
+	lsid := makeTestLSID(33)
+	assertOK(t, serveCommand(t, server, 1, bson.D{
+		{Key: "insert", Value: "docs"},
+		{Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: "d1"}}}},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "startTransaction", Value: true},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "app"},
+	}))
+
+	// Duplicate startTransaction on already-active txn -> rejected.
+	assertCommandError(t, serveCommand(t, server, 2, bson.D{
+		{Key: "insert", Value: "docs"},
+		{Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: "d2"}}}},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "startTransaction", Value: true},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "app"},
+	}), "BadValue")
+
+	// endSessions aborts the open transaction.
+	assertOK(t, serveCommand(t, server, 3, bson.D{
+		{Key: "endSessions", Value: bson.A{lsid}},
+		{Key: "$db", Value: "admin"},
+	}))
+
+	// commitTransaction after endSessions -> NoSuchTransaction (251).
+	assertCommandErrorCode(t, serveCommand(t, server, 4, bson.D{
+		{Key: "commitTransaction", Value: int32(1)},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "admin"},
+	}), 251, "NoSuchTransaction")
+
+	// Verify d1 was never committed.
+	found := serveCommand(t, server, 5, bson.D{
+		{Key: "find", Value: "docs"},
+		{Key: "$db", Value: "app"},
+	})
+	assertOK(t, found)
+	if len(cursorFirstBatch(t, found)) != 0 {
+		t.Fatalf("expected 0 docs after endSessions abort")
+	}
+
+	// Malformed header: autocommit: false without lsid/txnNumber -> BadValue.
+	assertCommandError(t, serveCommand(t, server, 6, bson.D{
+		{Key: "insert", Value: "docs"},
+		{Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: "bad"}}}},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "app"},
+	}), "BadValue")
+
+	// DDL inside transaction -> BadValue.
+	assertCommandError(t, serveCommand(t, server, 7, bson.D{
+		{Key: "drop", Value: "docs"},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(2)},
+		{Key: "startTransaction", Value: true},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "app"},
+	}), "BadValue")
+}
+
+func BenchmarkRetryWriteCacheReplay(b *testing.B) {
+	cache := newRetryWriteCache()
+	cmd, err := marshalDocument(bson.D{
+		{Key: "insert", Value: "docs"},
+		{Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: "d1"}}}},
+		{Key: "lsid", Value: makeTestLSID(7)},
+		{Key: "txnNumber", Value: int64(42)},
+		{Key: "$db", Value: "app"},
+	})
+	if err != nil {
+		b.Fatalf("marshal cmd: %v", err)
+	}
+	reply, err := marshalDocument(bson.D{{Key: "n", Value: int32(1)}, {Key: "ok", Value: 1.0}})
+	if err != nil {
+		b.Fatalf("marshal reply: %v", err)
+	}
+	key, ok := extractRetryWriteKey(cmd)
+	if !ok {
+		b.Fatal("expected retry write key")
+	}
+	slot, _, hit := cache.Reserve(key)
+	if hit {
+		b.Fatal("unexpected initial hit")
+	}
+	cache.Complete(key, slot, reply)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if hasTransactionMarkersFast(cmd) {
+			b.Fatal("unexpected txn markers")
+		}
+		k, ok := extractRetryWriteKey(cmd)
+		if !ok {
+			b.Fatal("missing retry key")
+		}
+		_, cached, hit := cache.Reserve(k)
+		if !hit || len(cached) == 0 {
+			b.Fatal("expected cache hit")
+		}
+	}
+}

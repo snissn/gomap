@@ -695,7 +695,7 @@ func commandAuthorizationTarget(name string, command wire.Document) (authorizati
 		return commandAuthorizationTarget(innerName, inner)
 	}
 	switch name {
-	case "hello", "isMaster", "ismaster", "saslStart", "saslContinue", "connectionStatus", "buildInfo", "ping", "endSessions", "listCommands", "startSession", "refreshSessions":
+	case "hello", "isMaster", "ismaster", "saslStart", "saslContinue", "connectionStatus", "buildInfo", "ping", "endSessions", "listCommands", "startSession", "refreshSessions", "commitTransaction", "abortTransaction":
 		target.privilege = authorizationPublic
 		return target, nil
 	case "hostInfo":

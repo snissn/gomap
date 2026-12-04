@@ -443,6 +443,12 @@ type CollectionManager struct {
 	ttlStop                                 chan struct{}
 	ttlDone                                 chan struct{}
 	ttlRunning                              bool
+
+	txnCommitMu    sync.Mutex
+	txnSeq         atomic.Uint64
+	activeTxnCount atomic.Int64
+	txnKeyVer      map[txnKeyID]uint64
+	txnEvictedSeq  uint64
 }
 
 type collectionManagerOptions struct {

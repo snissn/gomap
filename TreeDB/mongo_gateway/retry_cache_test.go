@@ -94,7 +94,7 @@ func TestRetryableWritesIdempotentReplayAndTransactionRejection(t *testing.T) {
 		t.Fatalf("expected writeErrors on duplicate insert after endSessions, got %s", afterEnd)
 	}
 
-	// 5. Multi-document transaction markers MUST still be rejected.
+	// 5. Standalone multi-document transactions start, commit, and replay idempotently.
 	txnCmd := bson.D{
 		{Key: "insert", Value: "rdocs"},
 		{Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: "r2"}}}},
@@ -104,7 +104,16 @@ func TestRetryableWritesIdempotentReplayAndTransactionRejection(t *testing.T) {
 		{Key: "autocommit", Value: false},
 		{Key: "$db", Value: "retrydb"},
 	}
-	assertCommandError(t, serveCommand(t, server, 10, txnCmd), "BadValue")
+	assertOK(t, serveCommand(t, server, 10, txnCmd))
+	commitCmd := bson.D{
+		{Key: "commitTransaction", Value: int32(1)},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(4)},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "admin"},
+	}
+	assertOK(t, serveCommand(t, server, 100, commitCmd))
+	assertOK(t, serveCommand(t, server, 101, commitCmd))
 
 	// 6. txnNumber without lsid MUST still be rejected.
 	noLsid := bson.D{

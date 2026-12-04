@@ -1,0 +1,1215 @@
+package mongogateway
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"sort"
+	"sync"
+	"time"
+
+	"github.com/snissn/gomap/TreeDB/collections"
+	"github.com/snissn/gomap/TreeDB/mongo_gateway/wire"
+	"go.mongodb.org/mongo-driver/v2/bson"
+)
+
+const (
+	mongoTxnCodeInternalError        int32 = 1
+	mongoTxnCodeWriteConflict        int32 = 112
+	mongoTxnCodeNoSuchTransaction    int32 = 251
+	mongoTxnCodeTransactionCommitted int32 = 256
+	mongoTxnCodeDuplicateKey         int32 = 11000
+
+	mongoTxnMaxActive          = 1024
+	mongoTxnMaxCompleted       = 4096
+	mongoTxnIdleTimeout        = 60 * time.Second
+	mongoTxnCompletedOutcomeTT = 30 * time.Minute
+)
+
+// mongoTxnKey is a zero-allocation value-type key identifying a logical
+// session transaction (lsid.id, txnNumber).
+type mongoTxnKey struct {
+	sessionUUID [16]byte
+	txnNumber   int64
+}
+
+type mongoTxnOutcomeKind uint8
+
+const (
+	mongoTxnOutcomeCommitted mongoTxnOutcomeKind = 1
+	mongoTxnOutcomeAborted   mongoTxnOutcomeKind = 2
+)
+
+type mongoTxnOutcome struct {
+	kind      mongoTxnOutcomeKind
+	reply     wire.Document
+	createdAt int64 // unix nanos
+	seq       uint64
+}
+
+type mongoTxnOrderItem struct {
+	key mongoTxnKey
+	seq uint64
+}
+
+type mongoActiveTxn struct {
+	mu           sync.Mutex
+	tx           *collections.Transaction
+	lastActivity int64 // unix nanos
+	closed       bool
+}
+
+type mongoTxnManager struct {
+	mu          sync.Mutex
+	active      map[mongoTxnKey]*mongoActiveTxn
+	completed   map[mongoTxnKey]mongoTxnOutcome
+	order       []mongoTxnOrderItem
+	nextSeq     uint64
+	idleTimeout time.Duration
+}
+
+func newMongoTxnManager() *mongoTxnManager {
+	return &mongoTxnManager{
+		active:      make(map[mongoTxnKey]*mongoActiveTxn, 16),
+		completed:   make(map[mongoTxnKey]mongoTxnOutcome, 64),
+		idleTimeout: mongoTxnIdleTimeout,
+	}
+}
+
+func (s *Server) txnManagerForServer() *mongoTxnManager {
+	if s == nil {
+		return nil
+	}
+	s.txnMgrOnce.Do(func() {
+		s.txnMgr = newMongoTxnManager()
+	})
+	return s.txnMgr
+}
+
+func (m *mongoTxnManager) sweepLocked(now int64) {
+	idleNanos := int64(m.idleTimeout)
+	if idleNanos <= 0 {
+		idleNanos = int64(mongoTxnIdleTimeout)
+	}
+	for k, entry := range m.active {
+		if now-entry.lastActivity > idleNanos {
+			delete(m.active, k)
+			entry.mu.Lock()
+			if !entry.closed && entry.tx != nil {
+				_ = entry.tx.Abort()
+				entry.closed = true
+			}
+			entry.mu.Unlock()
+			m.recordCompletedLocked(k, mongoTxnOutcomeAborted, nil, now)
+		}
+	}
+	ttlNanos := int64(mongoTxnCompletedOutcomeTT)
+	for len(m.order) > 0 {
+		head := m.order[0]
+		out, ok := m.completed[head.key]
+		if !ok || out.seq != head.seq {
+			m.order = m.order[1:]
+			continue
+		}
+		if now-out.createdAt > ttlNanos || len(m.completed) > mongoTxnMaxCompleted {
+			delete(m.completed, head.key)
+			m.order = m.order[1:]
+			continue
+		}
+		break
+	}
+}
+
+func (m *mongoTxnManager) recordCompletedLocked(key mongoTxnKey, kind mongoTxnOutcomeKind, reply wire.Document, now int64) {
+	m.nextSeq++
+	seq := m.nextSeq
+	var stored wire.Document
+	if len(reply) > 0 {
+		stored = append(wire.Document(nil), reply...)
+	}
+	m.completed[key] = mongoTxnOutcome{
+		kind:      kind,
+		reply:     stored,
+		createdAt: now,
+		seq:       seq,
+	}
+	m.order = append(m.order, mongoTxnOrderItem{key: key, seq: seq})
+	for len(m.completed) > mongoTxnMaxCompleted && len(m.order) > 0 {
+		head := m.order[0]
+		m.order = m.order[1:]
+		if cur, ok := m.completed[head.key]; ok && cur.seq == head.seq {
+			delete(m.completed, head.key)
+		}
+	}
+}
+
+func (m *mongoTxnManager) DropSession(sessionUUID [16]byte) {
+	if m == nil {
+		return
+	}
+	var toAbort []*mongoActiveTxn
+	m.mu.Lock()
+	for k, entry := range m.active {
+		if k.sessionUUID == sessionUUID {
+			delete(m.active, k)
+			toAbort = append(toAbort, entry)
+		}
+	}
+	for k := range m.completed {
+		if k.sessionUUID == sessionUUID {
+			delete(m.completed, k)
+		}
+	}
+	m.mu.Unlock()
+	for _, entry := range toAbort {
+		entry.mu.Lock()
+		if !entry.closed && entry.tx != nil {
+			_ = entry.tx.Abort()
+			entry.closed = true
+		}
+		entry.mu.Unlock()
+	}
+}
+
+func (m *mongoTxnManager) AbortAll() {
+	if m == nil {
+		return
+	}
+	var toAbort []*mongoActiveTxn
+	m.mu.Lock()
+	for k, entry := range m.active {
+		delete(m.active, k)
+		toAbort = append(toAbort, entry)
+	}
+	m.mu.Unlock()
+	for _, entry := range toAbort {
+		entry.mu.Lock()
+		if !entry.closed && entry.tx != nil {
+			_ = entry.tx.Abort()
+			entry.closed = true
+		}
+		entry.mu.Unlock()
+	}
+}
+
+func (s *Server) dropTxnSessionsFromEndSessions(command wire.Document) {
+	if s == nil || s.txnMgr == nil {
+		return
+	}
+	arr, ok := bson.Raw(command).Lookup("endSessions").ArrayOK()
+	if !ok {
+		return
+	}
+	vals, err := arr.Values()
+	if err != nil {
+		return
+	}
+	for _, v := range vals {
+		lsidDoc, ok := v.DocumentOK()
+		if !ok {
+			continue
+		}
+		_, data, ok := lsidDoc.Lookup("id").BinaryOK()
+		if !ok || len(data) != 16 {
+			continue
+		}
+		var uuid [16]byte
+		copy(uuid[:], data)
+		s.txnMgr.DropSession(uuid)
+	}
+}
+
+type mongoTxnHeader struct {
+	hasTxnMarkers    bool
+	startTransaction bool
+	key              mongoTxnKey
+}
+
+// isSupportedStandaloneTxnCommand reports whether commandName is allowed
+// inside a standalone multi-document transaction.
+func isSupportedStandaloneTxnCommand(commandName string) bool {
+	switch commandName {
+	case "find", "insert", "update", "delete", "findAndModify", "aggregate":
+		return true
+	default:
+		return false
+	}
+}
+
+// hasTransactionMarkersFast performs a zero-allocation check for
+// startTransaction or autocommit fields in a raw BSON command.
+func hasTransactionMarkersFast(command wire.Document) bool {
+	raw := bson.Raw(command)
+	return !raw.Lookup("startTransaction").IsZero() || !raw.Lookup("autocommit").IsZero()
+}
+
+// parseMongoTxnHeader validates and parses transaction headers from command.
+// Call only when hasTransactionMarkersFast(command) is true OR for
+// commitTransaction/abortTransaction.
+func parseMongoTxnHeader(command wire.Document, commandName string) (mongoTxnHeader, error) {
+	raw := bson.Raw(command)
+	var hdr mongoTxnHeader
+	hdr.hasTxnMarkers = true
+
+	autocommitVal := raw.Lookup("autocommit")
+	if autocommitVal.IsZero() {
+		return mongoTxnHeader{}, fmt.Errorf("Mongo gateway %s in a transaction requires autocommit: false", commandName)
+	}
+	ac, ok := autocommitVal.BooleanOK()
+	if !ok || ac {
+		return mongoTxnHeader{}, fmt.Errorf("Mongo gateway %s requires autocommit to be boolean false", commandName)
+	}
+
+	if startVal := raw.Lookup("startTransaction"); !startVal.IsZero() {
+		st, ok := startVal.BooleanOK()
+		if !ok || !st {
+			return mongoTxnHeader{}, fmt.Errorf("Mongo gateway %s startTransaction must be boolean true", commandName)
+		}
+		hdr.startTransaction = true
+	}
+
+	txnVal := raw.Lookup("txnNumber")
+	if txnVal.IsZero() {
+		return mongoTxnHeader{}, fmt.Errorf("Mongo gateway %s in a transaction requires txnNumber", commandName)
+	}
+	var txnNum int64
+	switch txnVal.Type {
+	case bson.TypeInt64:
+		txnNum, _ = txnVal.Int64OK()
+	case bson.TypeInt32:
+		v, _ := txnVal.Int32OK()
+		txnNum = int64(v)
+	default:
+		return mongoTxnHeader{}, fmt.Errorf("Mongo gateway %s txnNumber must be an integer", commandName)
+	}
+
+	lsidDoc, ok := raw.Lookup("lsid").DocumentOK()
+	if !ok {
+		return mongoTxnHeader{}, fmt.Errorf("Mongo gateway %s in a transaction requires lsid", commandName)
+	}
+	_, data, ok := lsidDoc.Lookup("id").BinaryOK()
+	if !ok || len(data) != 16 {
+		return mongoTxnHeader{}, fmt.Errorf("Mongo gateway %s lsid.id must be a 16-byte binary UUID", commandName)
+	}
+	copy(hdr.key.sessionUUID[:], data)
+	hdr.key.txnNumber = txnNum
+	return hdr, nil
+}
+
+func mongoTransientTxnError(code int32, codeName, message string) (wire.Document, error) {
+	return commandErrorWithFields(code, codeName, message, bson.D{
+		{Key: "errorLabels", Value: bson.A{"TransientTransactionError"}},
+	})
+}
+
+func (s *Server) acquireTxnForCommand(hdr mongoTxnHeader) (*mongoActiveTxn, wire.Document, error) {
+	if s.Collections == nil {
+		doc, err := commandError(commandCodeBadValue, "BadValue", "Mongo gateway collection manager is not configured")
+		return nil, doc, err
+	}
+	mgr := s.txnManagerForServer()
+	now := time.Now().UnixNano()
+
+	mgr.mu.Lock()
+	mgr.sweepLocked(now)
+
+	if hdr.startTransaction {
+		if _, exists := mgr.active[hdr.key]; exists {
+			mgr.mu.Unlock()
+			doc, err := commandError(commandCodeBadValue, "BadValue", "transaction already active for (lsid, txnNumber)")
+			return nil, doc, err
+		}
+		if out, done := mgr.completed[hdr.key]; done {
+			mgr.mu.Unlock()
+			if out.kind == mongoTxnOutcomeCommitted {
+				doc, err := commandError(mongoTxnCodeTransactionCommitted, "TransactionCommitted", "transaction already committed for (lsid, txnNumber)")
+				return nil, doc, err
+			}
+			doc, err := commandError(commandCodeBadValue, "BadValue", "transaction already aborted for (lsid, txnNumber)")
+			return nil, doc, err
+		}
+		if len(mgr.active) >= mongoTxnMaxActive {
+			mgr.mu.Unlock()
+			doc, err := mongoTransientTxnError(mongoTxnCodeWriteConflict, "WriteConflict", "too many concurrent active transactions")
+			return nil, doc, err
+		}
+		tx, err := s.Collections.BeginTransaction()
+		if err != nil {
+			mgr.mu.Unlock()
+			doc, docErr := commandError(mongoTxnCodeInternalError, "InternalError", err.Error())
+			return nil, doc, docErr
+		}
+		entry := &mongoActiveTxn{
+			tx:           tx,
+			lastActivity: now,
+		}
+		mgr.active[hdr.key] = entry
+		mgr.mu.Unlock()
+		return entry, nil, nil
+	}
+
+	entry, ok := mgr.active[hdr.key]
+	if !ok {
+		out, done := mgr.completed[hdr.key]
+		mgr.mu.Unlock()
+		if done && out.kind == mongoTxnOutcomeCommitted {
+			doc, err := commandError(mongoTxnCodeTransactionCommitted, "TransactionCommitted", "transaction already committed")
+			return nil, doc, err
+		}
+		doc, err := mongoTransientTxnError(mongoTxnCodeNoSuchTransaction, "NoSuchTransaction", "no active transaction for (lsid, txnNumber)")
+		return nil, doc, err
+	}
+	entry.lastActivity = now
+	mgr.mu.Unlock()
+	return entry, nil, nil
+}
+
+func (s *Server) commitTransactionResponse(ctx context.Context, command wire.Document) (wire.Document, error) {
+	if s.clusterSubmitterConfigured() {
+		return commandError(commandCodeBadValue, "BadValue", "Mongo gateway cluster commitTransaction is not supported")
+	}
+	if s.Collections == nil {
+		return commandError(commandCodeBadValue, "BadValue", "Mongo gateway collection manager is not configured")
+	}
+	hdr, err := parseMongoTxnHeader(command, "commitTransaction")
+	if err != nil {
+		return commandError(commandCodeBadValue, "BadValue", err.Error())
+	}
+	if hdr.startTransaction {
+		return commandError(commandCodeBadValue, "BadValue", "commitTransaction cannot specify startTransaction")
+	}
+
+	mgr := s.txnManagerForServer()
+	now := time.Now().UnixNano()
+
+	mgr.mu.Lock()
+	mgr.sweepLocked(now)
+	entry, active := mgr.active[hdr.key]
+	if !active {
+		out, done := mgr.completed[hdr.key]
+		mgr.mu.Unlock()
+		if done && out.kind == mongoTxnOutcomeCommitted {
+			if len(out.reply) > 0 {
+				return append(wire.Document(nil), out.reply...), nil
+			}
+			return marshalDocument(bson.D{{Key: "ok", Value: 1.0}})
+		}
+		return mongoTransientTxnError(mongoTxnCodeNoSuchTransaction, "NoSuchTransaction", "no active transaction to commit")
+	}
+	delete(mgr.active, hdr.key)
+	mgr.mu.Unlock()
+
+	entry.mu.Lock()
+	defer entry.mu.Unlock()
+	if entry.closed || entry.tx == nil {
+		return mongoTransientTxnError(mongoTxnCodeNoSuchTransaction, "NoSuchTransaction", "transaction already closed")
+	}
+
+	commitErr := entry.tx.Commit(ctx)
+	entry.closed = true
+	now = time.Now().UnixNano()
+
+	if commitErr != nil {
+		mgr.mu.Lock()
+		mgr.recordCompletedLocked(hdr.key, mongoTxnOutcomeAborted, nil, now)
+		mgr.mu.Unlock()
+		if errors.Is(commitErr, collections.ErrTxnConflict) {
+			return mongoTransientTxnError(mongoTxnCodeWriteConflict, "WriteConflict", "WriteConflict error: this operation conflicted with another operation")
+		}
+		if errors.Is(commitErr, collections.ErrUniqueIndexConflict) || errors.Is(commitErr, collections.ErrDocumentExists) {
+			return commandError(mongoTxnCodeDuplicateKey, "DuplicateKey", commitErr.Error())
+		}
+		return commandError(mongoTxnCodeInternalError, "InternalError", commitErr.Error())
+	}
+
+	reply, err := marshalDocument(bson.D{{Key: "ok", Value: 1.0}})
+	if err != nil {
+		return nil, err
+	}
+	mgr.mu.Lock()
+	mgr.recordCompletedLocked(hdr.key, mongoTxnOutcomeCommitted, reply, now)
+	mgr.mu.Unlock()
+	return reply, nil
+}
+
+func (s *Server) abortTransactionResponse(command wire.Document) (wire.Document, error) {
+	if s.clusterSubmitterConfigured() {
+		return commandError(commandCodeBadValue, "BadValue", "Mongo gateway cluster abortTransaction is not supported")
+	}
+	if s.Collections == nil {
+		return commandError(commandCodeBadValue, "BadValue", "Mongo gateway collection manager is not configured")
+	}
+	hdr, err := parseMongoTxnHeader(command, "abortTransaction")
+	if err != nil {
+		return commandError(commandCodeBadValue, "BadValue", err.Error())
+	}
+	if hdr.startTransaction {
+		return commandError(commandCodeBadValue, "BadValue", "abortTransaction cannot specify startTransaction")
+	}
+
+	mgr := s.txnManagerForServer()
+	now := time.Now().UnixNano()
+
+	mgr.mu.Lock()
+	mgr.sweepLocked(now)
+	entry, active := mgr.active[hdr.key]
+	if !active {
+		out, done := mgr.completed[hdr.key]
+		mgr.mu.Unlock()
+		if done {
+			if out.kind == mongoTxnOutcomeAborted {
+				if len(out.reply) > 0 {
+					return append(wire.Document(nil), out.reply...), nil
+				}
+				return marshalDocument(bson.D{{Key: "ok", Value: 1.0}})
+			}
+			return commandError(mongoTxnCodeTransactionCommitted, "TransactionCommitted", "cannot abort already committed transaction")
+		}
+		return mongoTransientTxnError(mongoTxnCodeNoSuchTransaction, "NoSuchTransaction", "no active transaction to abort")
+	}
+	delete(mgr.active, hdr.key)
+	mgr.mu.Unlock()
+
+	entry.mu.Lock()
+	if !entry.closed && entry.tx != nil {
+		_ = entry.tx.Abort()
+		entry.closed = true
+	}
+	entry.mu.Unlock()
+
+	reply, err := marshalDocument(bson.D{{Key: "ok", Value: 1.0}})
+	if err != nil {
+		return nil, err
+	}
+	mgr.mu.Lock()
+	mgr.recordCompletedLocked(hdr.key, mongoTxnOutcomeAborted, reply, time.Now().UnixNano())
+	mgr.mu.Unlock()
+	return reply, nil
+}
+
+func (s *Server) dispatchTransactionalCommand(ctx context.Context, name string, command wire.Document, sequences []wire.DocumentSequence, cursorOwner int64) (wire.Document, error) {
+	if doc, rejected, err := rejectUnsupportedReadConcern(command); rejected {
+		return doc, err
+	}
+	hdr, err := parseMongoTxnHeader(command, name)
+	if err != nil {
+		return commandError(commandCodeBadValue, "BadValue", err.Error())
+	}
+	entry, errDoc, err := s.acquireTxnForCommand(hdr)
+	if err != nil || errDoc != nil {
+		return errDoc, err
+	}
+
+	entry.mu.Lock()
+	defer entry.mu.Unlock()
+	if entry.closed || entry.tx == nil {
+		return mongoTransientTxnError(mongoTxnCodeNoSuchTransaction, "NoSuchTransaction", "transaction is no longer active")
+	}
+
+	switch name {
+	case "find":
+		return s.txnFindResponse(entry.tx, command)
+	case "insert":
+		return s.txnInsertResponse(entry.tx, command, sequences)
+	case "update":
+		return s.txnUpdateResponse(entry.tx, command, sequences)
+	case "delete":
+		return s.txnDeleteResponse(entry.tx, command, sequences)
+	case "findAndModify":
+		return s.txnFindAndModifyResponse(entry.tx, command)
+	case "aggregate":
+		return s.txnAggregateResponse(entry.tx, command)
+	default:
+		return commandError(commandCodeBadValue, "BadValue", "Mongo gateway "+name+" does not support transactions")
+	}
+}
+
+func (s *Server) txnScanCollectionDocs(tx *collections.Transaction, colName string) ([]struct {
+	id  []byte
+	doc wire.Document
+}, collections.DocumentFormat, *collections.Collection, error) {
+	col, err := s.openCollectionCached(colName)
+	if err != nil {
+		if errors.Is(err, collections.ErrCollectionNotFound) {
+			return nil, collections.DocumentFormatBSON, nil, nil
+		}
+		return nil, "", nil, err
+	}
+	meta, err := tx.Meta(colName)
+	if err != nil {
+		if errors.Is(err, collections.ErrCollectionNotFound) {
+			return nil, collections.DocumentFormatBSON, col, nil
+		}
+		return nil, "", nil, err
+	}
+	format := meta.Options.DocumentFormat
+	if format == "" {
+		format = collections.DocumentFormatJSON
+	}
+	var out []struct {
+		id  []byte
+		doc wire.Document
+	}
+	_, err = tx.Scan(colName, 1<<20, func(rec collections.DocumentRecord) (bool, error) {
+		raw, err := storedDocumentToBSONWithFormat(col, format, nil, rec.Document)
+		if err != nil {
+			return false, err
+		}
+		out = append(out, struct {
+			id  []byte
+			doc wire.Document
+		}{
+			id:  rec.ID,
+			doc: raw,
+		})
+		return true, nil
+	})
+	if err != nil {
+		return nil, format, col, err
+	}
+	return out, format, col, nil
+}
+
+func (s *Server) txnFindResponse(tx *collections.Transaction, command wire.Document) (wire.Document, error) {
+	collection, err := commandString(command, "find")
+	if err != nil {
+		return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
+	}
+	db, err := commandString(command, "$db")
+	if err != nil {
+		return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
+	}
+	colName, err := gatewayCollectionName(db, collection)
+	if err != nil {
+		return commandError(commandCodeBadValue, "BadValue", err.Error())
+	}
+	filter, err := commandOptionalDocument(command, "filter")
+	if err != nil {
+		return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
+	}
+	plan, err := parseFindPlan(command, filter)
+	if err != nil {
+		return commandError(commandCodeBadValue, "BadValue", err.Error())
+	}
+
+	rows, _, _, err := s.txnScanCollectionDocs(tx, colName)
+	if err != nil {
+		return commandError(mongoTxnCodeInternalError, "InternalError", err.Error())
+	}
+
+	var matched []wire.Document
+	for _, row := range rows {
+		ok, err := documentMatchesPlan(row.doc, plan)
+		if err != nil {
+			return commandError(commandCodeBadValue, "BadValue", err.Error())
+		}
+		if ok {
+			matched = append(matched, row.doc)
+		}
+	}
+
+	if plan.sort.field != "" || len(plan.sort.terms) > 0 {
+		if err := validateFindSortDocuments(matched, plan.sort); err != nil {
+			return commandError(commandCodeBadValue, "BadValue", err.Error())
+		}
+		sort.SliceStable(matched, func(i, j int) bool {
+			return compareDocumentsForFindSort(matched[i], matched[j], plan.sort) < 0
+		})
+	}
+
+	if plan.skip > 0 {
+		if int(plan.skip) >= len(matched) {
+			matched = nil
+		} else {
+			matched = matched[plan.skip:]
+		}
+	}
+	if plan.limit > 0 && int(plan.limit) < len(matched) {
+		matched = matched[:plan.limit]
+	}
+
+	if plan.projection.mode != projectionNone {
+		projected := make([]wire.Document, 0, len(matched))
+		for _, doc := range matched {
+			p, err := projectDocumentWithProjection(doc, plan.projection)
+			if err != nil {
+				return commandError(commandCodeBadValue, "BadValue", err.Error())
+			}
+			projected = append(projected, p)
+		}
+		matched = projected
+	}
+
+	return marshalCursorDocumentsResponseWithID(db+"."+collection, 0, "firstBatch", matched)
+}
+
+func (s *Server) txnOpenOrCreateCollection(colName string) (*collections.Collection, error) {
+	col, err := s.openCollectionCached(colName)
+	if err == nil && col != nil {
+		return col, nil
+	}
+	if err != nil && !errors.Is(err, collections.ErrCollectionNotFound) {
+		return nil, err
+	}
+	col, release, err := s.openOrCreateCollectionForFirstWrite(colName)
+	if release != nil {
+		release()
+	}
+	return col, err
+}
+
+func (s *Server) txnInsertResponse(tx *collections.Transaction, command wire.Document, sequences []wire.DocumentSequence) (wire.Document, error) {
+	collection, err := commandString(command, "insert")
+	if err != nil {
+		return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
+	}
+	db, err := commandString(command, "$db")
+	if err != nil {
+		return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
+	}
+	colName, err := gatewayCollectionName(db, collection)
+	if err != nil {
+		return commandError(commandCodeBadValue, "BadValue", err.Error())
+	}
+	docs, err := commandDocuments(command, sequences, "documents")
+	if err != nil {
+		return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
+	}
+	ordered := true
+	if ov := bson.Raw(command).Lookup("ordered"); !ov.IsZero() {
+		v, ok := ov.BooleanOK()
+		if !ok {
+			return commandError(commandCodeFailedToParse, "FailedToParse", `Mongo command field "ordered" must be a boolean`)
+		}
+		ordered = v
+	}
+
+	col, err := s.txnOpenOrCreateCollection(colName)
+	if err != nil {
+		return commandError(mongoTxnCodeInternalError, "InternalError", err.Error())
+	}
+	format := col.Meta().Options.DocumentFormat
+	if format == "" {
+		format = collections.DocumentFormatJSON
+	}
+
+	var inserted int32
+	var writeErrors bson.A
+	for i, doc := range docs {
+		id, payload, err := prepareInsertDocument(doc, format)
+		if err != nil {
+			return commandError(commandCodeBadValue, "BadValue", err.Error())
+		}
+		if _, err := tx.Insert(colName, id, payload); err != nil {
+			if errors.Is(err, collections.ErrDocumentExists) || errors.Is(err, collections.ErrUniqueIndexConflict) {
+				writeErrors = append(writeErrors, bson.D{
+					{Key: "index", Value: int32(i)},
+					{Key: "code", Value: mongoTxnCodeDuplicateKey},
+					{Key: "errmsg", Value: err.Error()},
+				})
+				if ordered {
+					break
+				}
+				continue
+			}
+			return commandError(mongoTxnCodeInternalError, "InternalError", err.Error())
+		}
+		inserted++
+	}
+
+	resp := bson.D{
+		{Key: "n", Value: inserted},
+		{Key: "ok", Value: 1.0},
+	}
+	if len(writeErrors) > 0 {
+		resp = append(resp, bson.E{Key: "writeErrors", Value: writeErrors})
+	}
+	return marshalDocument(resp)
+}
+
+func (s *Server) txnUpdateResponse(tx *collections.Transaction, command wire.Document, sequences []wire.DocumentSequence) (wire.Document, error) {
+	collection, err := commandString(command, "update")
+	if err != nil {
+		return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
+	}
+	db, err := commandString(command, "$db")
+	if err != nil {
+		return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
+	}
+	colName, err := gatewayCollectionName(db, collection)
+	if err != nil {
+		return commandError(commandCodeBadValue, "BadValue", err.Error())
+	}
+	rawUpdates, err := commandDocuments(command, sequences, "updates")
+	if err != nil {
+		return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
+	}
+
+	var matchedTotal, modifiedTotal int32
+	var upserted []mongoUpdateUpserted
+
+	for i, rawUpdate := range rawUpdates {
+		item, err := parseMongoUpdateItem(i, rawUpdate)
+		if err != nil {
+			return mongoUpdateParseCommandError(err)
+		}
+
+		col, openErr := s.openCollectionCached(colName)
+		if openErr != nil && !errors.Is(openErr, collections.ErrCollectionNotFound) {
+			return commandError(mongoTxnCodeInternalError, "InternalError", openErr.Error())
+		}
+		if col == nil {
+			if !item.upsert {
+				continue
+			}
+			col, err = s.txnOpenOrCreateCollection(colName)
+			if err != nil {
+				return commandError(mongoTxnCodeInternalError, "InternalError", err.Error())
+			}
+		}
+
+		format := col.Meta().Options.DocumentFormat
+		if format == "" {
+			format = collections.DocumentFormatBSON
+		}
+
+		if item.exactID && len(item.key) > 0 {
+			stored, found, err := tx.GetInto(colName, item.key, nil)
+			if err != nil && !errors.Is(err, collections.ErrCollectionNotFound) {
+				return commandError(mongoTxnCodeInternalError, "InternalError", err.Error())
+			}
+			if found {
+				matchedTotal++
+				mat, matErr := storedDocumentMaterializerForCollection(col)
+				if matErr != nil {
+					return commandError(mongoTxnCodeInternalError, "InternalError", matErr.Error())
+				}
+				replacement, changed, err := applyMongoUpdateToStoredDocument(col, mat, item, stored)
+				_ = mat.Close()
+				if err != nil {
+					return commandError(commandCodeBadValue, "BadValue", err.Error())
+				}
+				if changed {
+					if _, err := tx.Replace(colName, item.key, replacement); err != nil {
+						return commandError(mongoTxnCodeInternalError, "InternalError", err.Error())
+					}
+					modifiedTotal++
+				}
+				continue
+			}
+			if item.upsert {
+				upsertDoc, err := mongoUpsertDocument(item)
+				if err != nil {
+					return commandError(commandCodeBadValue, "BadValue", err.Error())
+				}
+				id, payload, err := prepareInsertDocument(upsertDoc, format)
+				if err != nil {
+					return commandError(commandCodeBadValue, "BadValue", err.Error())
+				}
+				if _, err := tx.Insert(colName, id, payload); err != nil {
+					return commandError(mongoTxnCodeInternalError, "InternalError", err.Error())
+				}
+				matchedTotal++
+				upserted = append(upserted, mongoUpdateUpserted{
+					index: i,
+					id:    bson.Raw(upsertDoc).Lookup("_id"),
+				})
+			}
+			continue
+		}
+
+		// Filter-based update over transaction view.
+		rows, _, _, err := s.txnScanCollectionDocs(tx, colName)
+		if err != nil {
+			return commandError(mongoTxnCodeInternalError, "InternalError", err.Error())
+		}
+		itemMatched := false
+		for _, row := range rows {
+			ok, err := documentMatchesPlan(row.doc, item.plan)
+			if err != nil {
+				return commandError(commandCodeBadValue, "BadValue", err.Error())
+			}
+			if !ok {
+				continue
+			}
+			itemMatched = true
+			matchedTotal++
+			stored, found, err := tx.GetInto(colName, row.id, nil)
+			if err != nil || !found {
+				continue
+			}
+			itemCopy := item
+			itemCopy.key = row.id
+			mat, matErr := storedDocumentMaterializerForCollection(col)
+			if matErr != nil {
+				return commandError(mongoTxnCodeInternalError, "InternalError", matErr.Error())
+			}
+			replacement, changed, err := applyMongoUpdateToStoredDocument(col, mat, itemCopy, stored)
+			_ = mat.Close()
+			if err != nil {
+				return commandError(commandCodeBadValue, "BadValue", err.Error())
+			}
+			if changed {
+				if _, err := tx.Replace(colName, row.id, replacement); err != nil {
+					return commandError(mongoTxnCodeInternalError, "InternalError", err.Error())
+				}
+				modifiedTotal++
+			}
+			if !item.multi {
+				break
+			}
+		}
+		if !itemMatched && item.upsert {
+			upsertDoc, err := mongoUpsertDocument(item)
+			if err != nil {
+				return commandError(commandCodeBadValue, "BadValue", err.Error())
+			}
+			id, payload, err := prepareInsertDocument(upsertDoc, format)
+			if err != nil {
+				return commandError(commandCodeBadValue, "BadValue", err.Error())
+			}
+			if _, err := tx.Insert(colName, id, payload); err != nil {
+				return commandError(mongoTxnCodeInternalError, "InternalError", err.Error())
+			}
+			matchedTotal++
+			upserted = append(upserted, mongoUpdateUpserted{
+				index: i,
+				id:    bson.Raw(upsertDoc).Lookup("_id"),
+			})
+		}
+	}
+
+	if len(upserted) > 0 {
+		return marshalUpdateResponse(matchedTotal, modifiedTotal, upserted)
+	}
+	return marshalUpdateResponse(matchedTotal, modifiedTotal)
+}
+
+func (s *Server) txnDeleteResponse(tx *collections.Transaction, command wire.Document, sequences []wire.DocumentSequence) (wire.Document, error) {
+	collection, err := commandString(command, "delete")
+	if err != nil {
+		return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
+	}
+	db, err := commandString(command, "$db")
+	if err != nil {
+		return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
+	}
+	colName, err := gatewayCollectionName(db, collection)
+	if err != nil {
+		return commandError(commandCodeBadValue, "BadValue", err.Error())
+	}
+	rawDeletes, err := commandDocuments(command, sequences, "deletes")
+	if err != nil {
+		return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
+	}
+
+	var deletedTotal int32
+	for i, rawDel := range rawDeletes {
+		item, err := parseMongoDeleteItem(i, rawDel)
+		if err != nil {
+			return commandError(commandCodeBadValue, "BadValue", err.Error())
+		}
+		if item.exactID && len(item.key) > 0 {
+			deleted, err := tx.Delete(colName, item.key)
+			if err != nil && !errors.Is(err, collections.ErrCollectionNotFound) {
+				return commandError(mongoTxnCodeInternalError, "InternalError", err.Error())
+			}
+			if deleted {
+				deletedTotal++
+			}
+			continue
+		}
+		rows, _, _, err := s.txnScanCollectionDocs(tx, colName)
+		if err != nil {
+			return commandError(mongoTxnCodeInternalError, "InternalError", err.Error())
+		}
+		for _, row := range rows {
+			ok, err := documentMatchesPlan(row.doc, item.plan)
+			if err != nil {
+				return commandError(commandCodeBadValue, "BadValue", err.Error())
+			}
+			if !ok {
+				continue
+			}
+			deleted, err := tx.Delete(colName, row.id)
+			if err != nil {
+				return commandError(mongoTxnCodeInternalError, "InternalError", err.Error())
+			}
+			if deleted {
+				deletedTotal++
+				if item.limit == 1 {
+					break
+				}
+			}
+		}
+	}
+
+	return marshalDocument(bson.D{
+		{Key: "n", Value: deletedTotal},
+		{Key: "ok", Value: 1.0},
+	})
+}
+
+func (s *Server) txnFindAndModifyResponse(tx *collections.Transaction, command wire.Document) (wire.Document, error) {
+	if err := validateFindAndModifyCommand(command); err != nil {
+		return mongoClusterRouteCommandError(err)
+	}
+	collection, err := commandString(command, "findAndModify")
+	if err != nil {
+		return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
+	}
+	db, err := commandString(command, "$db")
+	if err != nil {
+		return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
+	}
+	colName, err := gatewayCollectionName(db, collection)
+	if err != nil {
+		return commandError(commandCodeBadValue, "BadValue", err.Error())
+	}
+	query, err := commandOptionalDocument(command, "query")
+	if err != nil {
+		return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
+	}
+	remove, err := optionalBoolField(command, "remove")
+	if err != nil {
+		return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
+	}
+	sortDoc, err := commandOptionalDocument(command, "sort")
+	if err != nil {
+		return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
+	}
+	var sortSpec findSort
+	if len(sortDoc) > 0 {
+		sortSpec, err = parseFindSortDocument(sortDoc)
+		if err != nil {
+			return commandError(commandCodeBadValue, "BadValue", err.Error())
+		}
+	}
+	upsert, err := optionalBoolField(command, "upsert")
+	if err != nil {
+		return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
+	}
+	newImage, err := optionalBoolField(command, "new")
+	if err != nil {
+		return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
+	}
+	fields, err := commandOptionalDocument(command, "fields")
+	if err != nil {
+		return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
+	}
+	projection, err := compileProjection(fields)
+	if err != nil {
+		return commandError(commandCodeBadValue, "BadValue", err.Error())
+	}
+
+	// Build filter plan from query.
+	filterCmd, err := marshalDocument(bson.D{{Key: "filter", Value: bson.Raw(query)}})
+	if err != nil {
+		return commandError(commandCodeBadValue, "BadValue", err.Error())
+	}
+	plan, err := parseFindPlan(filterCmd, query)
+	if err != nil {
+		return commandError(commandCodeBadValue, "BadValue", err.Error())
+	}
+
+	rows, format, col, err := s.txnScanCollectionDocs(tx, colName)
+	if err != nil {
+		return commandError(mongoTxnCodeInternalError, "InternalError", err.Error())
+	}
+
+	var matched []struct {
+		id  []byte
+		doc wire.Document
+	}
+	for _, row := range rows {
+		ok, err := documentMatchesPlan(row.doc, plan)
+		if err != nil {
+			return commandError(commandCodeBadValue, "BadValue", err.Error())
+		}
+		if ok {
+			matched = append(matched, row)
+		}
+	}
+	if len(matched) > 1 && (sortSpec.field != "" || len(sortSpec.terms) > 0) {
+		sort.SliceStable(matched, func(i, j int) bool {
+			return compareDocumentsForFindSort(matched[i].doc, matched[j].doc, sortSpec) < 0
+		})
+	}
+
+	if remove {
+		if len(matched) == 0 {
+			return marshalDocument(bson.D{
+				{Key: "lastErrorObject", Value: bson.D{{Key: "n", Value: int32(0)}}},
+				{Key: "value", Value: nil},
+				{Key: "ok", Value: 1.0},
+			})
+		}
+		target := matched[0]
+		if _, err := tx.Delete(colName, target.id); err != nil {
+			return commandError(mongoTxnCodeInternalError, "InternalError", err.Error())
+		}
+		valDoc := target.doc
+		if projection.mode != projectionNone {
+			valDoc, err = projectDocumentWithProjection(valDoc, projection)
+			if err != nil {
+				return commandError(commandCodeBadValue, "BadValue", err.Error())
+			}
+		}
+		return marshalDocument(bson.D{
+			{Key: "lastErrorObject", Value: bson.D{{Key: "n", Value: int32(1)}}},
+			{Key: "value", Value: bson.Raw(valDoc)},
+			{Key: "ok", Value: 1.0},
+		})
+	}
+
+	updateDoc, err := requiredDocumentField(command, "update")
+	if err != nil {
+		return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
+	}
+	if len(query) == 0 {
+		query, _ = marshalDocument(bson.D{})
+	}
+	itemDoc, err := marshalDocument(bson.D{
+		{Key: "q", Value: bson.Raw(query)},
+		{Key: "u", Value: bson.Raw(updateDoc)},
+		{Key: "upsert", Value: upsert},
+	})
+	if err != nil {
+		return commandError(commandCodeBadValue, "BadValue", err.Error())
+	}
+	item, err := parseMongoUpdateItem(0, itemDoc)
+	if err != nil {
+		return mongoUpdateParseCommandError(err)
+	}
+
+	if len(matched) == 0 {
+		if !upsert {
+			return marshalDocument(bson.D{
+				{Key: "lastErrorObject", Value: bson.D{{Key: "n", Value: int32(0)}, {Key: "updatedExisting", Value: false}}},
+				{Key: "value", Value: nil},
+				{Key: "ok", Value: 1.0},
+			})
+		}
+		if col == nil {
+			col, err = s.txnOpenOrCreateCollection(colName)
+			if err != nil {
+				return commandError(mongoTxnCodeInternalError, "InternalError", err.Error())
+			}
+			format = col.Meta().Options.DocumentFormat
+			if format == "" {
+				format = collections.DocumentFormatBSON
+			}
+		}
+		upsertDoc, err := mongoUpsertDocument(item)
+		if err != nil {
+			return commandError(commandCodeBadValue, "BadValue", err.Error())
+		}
+		id, payload, err := prepareInsertDocument(upsertDoc, format)
+		if err != nil {
+			return commandError(commandCodeBadValue, "BadValue", err.Error())
+		}
+		if _, err := tx.Insert(colName, id, payload); err != nil {
+			return commandError(mongoTxnCodeInternalError, "InternalError", err.Error())
+		}
+		var val any = nil
+		if newImage {
+			valDoc := upsertDoc
+			if projection.mode != projectionNone {
+				valDoc, err = projectDocumentWithProjection(valDoc, projection)
+				if err != nil {
+					return commandError(commandCodeBadValue, "BadValue", err.Error())
+				}
+			}
+			val = bson.Raw(valDoc)
+		}
+		return marshalDocument(bson.D{
+			{Key: "lastErrorObject", Value: bson.D{
+				{Key: "n", Value: int32(1)},
+				{Key: "updatedExisting", Value: false},
+				{Key: "upserted", Value: bson.Raw(upsertDoc).Lookup("_id")},
+			}},
+			{Key: "value", Value: val},
+			{Key: "ok", Value: 1.0},
+		})
+	}
+
+	target := matched[0]
+	stored, found, err := tx.GetInto(colName, target.id, nil)
+	if err != nil || !found {
+		return commandError(mongoTxnCodeInternalError, "InternalError", "document disappeared within transaction")
+	}
+	item.key = target.id
+	mat, matErr := storedDocumentMaterializerForCollection(col)
+	if matErr != nil {
+		return commandError(mongoTxnCodeInternalError, "InternalError", matErr.Error())
+	}
+	replacement, changed, err := applyMongoUpdateToStoredDocument(col, mat, item, stored)
+	_ = mat.Close()
+	if err != nil {
+		return commandError(commandCodeBadValue, "BadValue", err.Error())
+	}
+	if changed {
+		if _, err := tx.Replace(colName, target.id, replacement); err != nil {
+			return commandError(mongoTxnCodeInternalError, "InternalError", err.Error())
+		}
+	}
+	valDoc := target.doc
+	if newImage {
+		afterBytes := stored
+		if changed && !bytes.Equal(stored, replacement) {
+			afterBytes = replacement
+		}
+		valDoc, err = storedDocumentToBSONWithFormat(col, format, nil, afterBytes)
+		if err != nil {
+			return commandError(mongoTxnCodeInternalError, "InternalError", err.Error())
+		}
+	}
+	if projection.mode != projectionNone {
+		valDoc, err = projectDocumentWithProjection(valDoc, projection)
+		if err != nil {
+			return commandError(commandCodeBadValue, "BadValue", err.Error())
+		}
+	}
+	return marshalDocument(bson.D{
+		{Key: "lastErrorObject", Value: bson.D{{Key: "n", Value: int32(1)}, {Key: "updatedExisting", Value: true}}},
+		{Key: "value", Value: bson.Raw(valDoc)},
+		{Key: "ok", Value: 1.0},
+	})
+}
+
+func (s *Server) txnAggregateResponse(tx *collections.Transaction, command wire.Document) (wire.Document, error) {
+	collection, err := commandString(command, "aggregate")
+	if err != nil {
+		return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
+	}
+	db, err := commandString(command, "$db")
+	if err != nil {
+		return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
+	}
+	colName, err := gatewayCollectionName(db, collection)
+	if err != nil {
+		return commandError(commandCodeBadValue, "BadValue", err.Error())
+	}
+	pipeline, err := commandDocumentArray(command, "pipeline")
+	if err != nil {
+		return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
+	}
+	stages, err := parseAggregateStages(pipeline)
+	if err != nil {
+		return commandError(commandCodeBadValue, "BadValue", err.Error())
+	}
+	rows, _, _, err := s.txnScanCollectionDocs(tx, colName)
+	if err != nil {
+		return commandError(mongoTxnCodeInternalError, "InternalError", err.Error())
+	}
+	docs := make([]wire.Document, len(rows))
+	for i := range rows {
+		docs[i] = rows[i].doc
+	}
+	resultDocs, err := executeAggregateStages(docs, stages)
+	if err != nil {
+		return commandError(commandCodeBadValue, "BadValue", err.Error())
+	}
+	return marshalCursorDocumentsResponseWithID(db+"."+collection, 0, "firstBatch", resultDocs)
+}
