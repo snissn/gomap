@@ -13,6 +13,10 @@ const (
 	// CommandFlagOmitResponseMeta asks success responses to omit response_meta
 	// when the client only needs success/error signaling.
 	CommandFlagOmitResponseMeta
+	// CommandFlagIncludeDocuments asks read commands that otherwise return only
+	// document IDs (index_lookup, index_range) to also fetch and return matching
+	// document payloads in a single round trip.
+	CommandFlagIncludeDocuments
 )
 
 const commandResponseShapingFlagsMask = CommandFlagOmitResultIDs | CommandFlagOmitResponseMeta

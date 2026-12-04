@@ -218,15 +218,12 @@ func runNativeWireCoreAndTier1Phases(ctx context.Context, cfg config, target *be
 				ordinal := benchmarkDocumentOrdinal(i, 13, cfg.Documents)
 				email := benchmarkEmail(ordinal)
 				begin := time.Now()
-				ids, _, err := client.IndexLookup(ctx, collName, "email_1", email, nativewire.CursorLimits{MaxItems: 1})
-				if err == nil && len(ids) > 0 {
-					_, _, err = client.GetManyHandle(ctx, handle, ids[:1])
-				}
+				res, err := client.IndexLookupDocuments(ctx, ref, "email_1", email, nativewire.CursorLimits{MaxItems: 1})
 				sample(time.Since(begin))
 				if err != nil {
 					return err
 				}
-				if len(ids) == 0 {
+				if len(res.Docs) == 0 || len(res.Docs[0]) == 0 {
 					return fmt.Errorf("nativewire email_find_one missing email=%s", email)
 				}
 			}
@@ -322,12 +319,15 @@ func runNativeWireCoreAndTier1Phases(ctx context.Context, cfg config, target *be
 						ordinal := benchmarkDocumentOrdinal(op, 13, cfg.Documents)
 						email := benchmarkEmail(ordinal)
 						begin := time.Now()
-						ids, _, err := c.IndexLookup(ctx, collName, "email_1", email, nativewire.CursorLimits{MaxItems: 1})
-						if err == nil && len(ids) > 0 {
-							_, _, err = c.GetMany(ctx, collName, ids[:1])
-						}
+						res, err := c.IndexLookupDocuments(ctx, nativewire.CollectionNameRef(collName), "email_1", email, nativewire.CursorLimits{MaxItems: 1})
 						sample(time.Since(begin))
-						return err
+						if err != nil {
+							return err
+						}
+						if len(res.Docs) == 0 || len(res.Docs[0]) == 0 {
+							return fmt.Errorf("nativewire concurrent email_find_one missing email=%s", email)
+						}
+						return nil
 					default:
 						return fmt.Errorf("unsupported concurrent read kind %q", readKind)
 					}
@@ -463,7 +463,11 @@ func nativeWireValidateAgeRangeDocs(format collections.DocumentFormat, col *coll
 
 func runNativeWireRangeOperation(ctx context.Context, cfg config, client *nativewire.Client, handle nativewire.CollectionHandle, useHandle bool, collName string, col *collections.Collection, mat *collections.StoredDocumentJSONMaterializer, jsonScratch *[]byte, minAge int64) error {
 	if cfg.RangeIndex {
-		ids, _, err := client.IndexRange(ctx, collName, "age_1", nativewire.IndexRange{
+		ref := nativewire.CollectionNameRef(collName)
+		if useHandle {
+			ref = nativewire.CollectionHandleRef(handle)
+		}
+		res, err := client.IndexRangeDocuments(ctx, ref, "age_1", nativewire.IndexRange{
 			Lower:          nativewire.Scalar{Type: collections.IndexValueInt64, Value: minAge},
 			LowerInclusive: true,
 			UpperUnbounded: true,
@@ -472,22 +476,10 @@ func runNativeWireRangeOperation(ctx context.Context, cfg config, client *native
 		if err != nil {
 			return err
 		}
-		if len(ids) == 0 {
+		if len(res.Docs) == 0 {
 			return fmt.Errorf("nativewire indexed range returned no documents for minAge=%d", minAge)
 		}
-		var (
-			docs    [][]byte
-			present []bool
-		)
-		if useHandle {
-			docs, present, err = client.GetManyHandle(ctx, handle, ids)
-		} else {
-			docs, present, err = client.GetMany(ctx, collName, ids)
-		}
-		if err != nil {
-			return err
-		}
-		count, err := nativeWireValidateAgeRangeDocs(cfg.TreeDBDocumentFormat, col, mat, jsonScratch, docs, present, minAge)
+		count, err := nativeWireValidateAgeRangeDocs(cfg.TreeDBDocumentFormat, col, mat, jsonScratch, res.Docs, nil, minAge)
 		if err != nil {
 			return err
 		}
