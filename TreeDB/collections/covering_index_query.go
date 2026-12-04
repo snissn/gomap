@@ -494,7 +494,7 @@ func visitNativeReadSecondaryIndexRangeLocked(
 	start, end []byte,
 	desc bool,
 	visit func(key []byte) (bool, error),
-) error {
+) (resultErr error) {
 	domain, ok := r.collection.domains.Get("index/" + indexName)
 	if !ok {
 		return nil
@@ -503,12 +503,29 @@ func visitNativeReadSecondaryIndexRangeLocked(
 	if err != nil {
 		return err
 	}
-	scratch, err := r.physicalScratch()
-	if err != nil {
-		return err
+	csc := indexRangeCursorScratchPool.Get().(*indexRangeCursorScratch)
+	var scratch *nativeDomainReadScratch
+	var readLeaf func(page.LeafLogPtr, []byte) ([]byte, error)
+	if !desc {
+		csc.physical = nativeDomainCursor{read: read, start: start, end: end}
+		readLeaf = r.cursorReadLeaf()
+	} else {
+		scratch, err = r.physicalScratch()
+		if err != nil {
+			indexRangeCursorScratchPool.Put(csc)
+			return err
+		}
+		readLeaf = r.readLeaf
 	}
-	cursor := make([]byte, page.PageSize+1)
+	defer func() {
+		if !desc {
+			resultErr = errors.Join(resultErr, csc.physical.close())
+		}
+		indexRangeCursorScratchPool.Put(csc)
+	}()
+	cursor := csc.cursor[:]
 	curStart, curEnd := start, end
+	forward := false
 	for {
 		if ctx != nil {
 			if err := ctx.Err(); err != nil {
@@ -518,7 +535,13 @@ func visitNativeReadSecondaryIndexRangeLocked(
 		if r.closing || r.failure != nil {
 			return backenddb.ErrClosed
 		}
-		entry, found, err := read.seek(curStart, curEnd, scratch, r.readLeaf, desc, nil)
+		var entry node.LeafEntry
+		var found bool
+		if !desc {
+			entry, found, err = csc.physical.read.seekWithCursor(curStart, curEnd, nil, readLeaf, false, nil, &csc.physical, forward, nil)
+		} else {
+			entry, found, err = read.seek(curStart, curEnd, scratch, readLeaf, true, nil)
+		}
 		if err != nil || !found {
 			return err
 		}
@@ -531,6 +554,7 @@ func visitNativeReadSecondaryIndexRangeLocked(
 		} else {
 			cursor[n] = 0
 			curStart = cursor[:n+1]
+			forward = true
 		}
 		if entry.Flags&node.FlagTombstone != 0 {
 			continue

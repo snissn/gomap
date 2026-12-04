@@ -86,6 +86,18 @@ func (c *Collection) replaceTypedSourceByID(deleteIDs, insertIDs, retained [][]b
 	if len(deleteIDs) == 0 && len(insertIDs) == 0 {
 		return 0, nil
 	}
+	coord := c.collectionSchemaCoordinator()
+	if coord != nil {
+		coord.liveDocCount.beginMutation()
+	}
 	deleted, err := c.replaceSourceDocumentsAtomicModeSchemaLocked(nil, deleteIDs, insertIDs, retained, nil, nil, projection, upsert, insertStats, admission)
-	return deleted, c.invalidateVectorIndexCoverageOnAcceptedMutation(err)
+	err = c.invalidateVectorIndexCoverageOnAcceptedMutation(err)
+	if coord != nil {
+		if err == nil || backenddb.CommitPublicationAccepted(err) {
+			coord.liveDocCount.endMutationInvalidate()
+		} else {
+			coord.liveDocCount.endMutationNoop()
+		}
+	}
+	return deleted, err
 }

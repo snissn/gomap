@@ -3,12 +3,14 @@ package collections
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"math"
 	"strconv"
 	"strings"
 
 	"github.com/buger/jsonparser"
+	backenddb "github.com/snissn/gomap/TreeDB/db"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
 )
@@ -42,21 +44,55 @@ type DistinctResult struct {
 }
 
 // EstimatedDocumentCount returns the total number of documents in the
-// collection using a key-only primary B+Tree scan without reading document
-// payloads or the value log.
+// collection using a shared O(1) live document counter lazy-initialized via a
+// single key-only primary B+Tree scan (0 value-log reads) and maintained across
+// committed mutations. Falls back to ScanDocumentIDsFunc if shared count state
+// is unavailable.
 func (c *Collection) EstimatedDocumentCount() (int64, error) {
 	if c == nil {
 		return 0, errCollectionNil
 	}
-	var count int64
-	_, err := c.ScanDocumentIDsFunc(math.MaxInt, func(_ []byte) (bool, error) {
-		count++
-		return true, nil
-	})
-	if err != nil {
-		return 0, err
+	if c.manager != nil && c.manager.isClosing() {
+		return 0, backenddb.ErrClosed
 	}
-	return count, nil
+	if c.nativeJSON != nil {
+		if c.nativeJSON.db == nil || c.nativeJSON.db.IsClosing() {
+			return 0, backenddb.ErrClosed
+		}
+	} else {
+		if c.db == nil {
+			return 0, errCollectionDBNil
+		}
+		if c.db.IsClosing() {
+			return 0, backenddb.ErrClosed
+		}
+		if c.writeDomain != nil && c.writeDomain.dropped.Load() {
+			return 0, backenddb.ErrClosed
+		}
+	}
+	scanCount := func() (int64, error) {
+		var lastErr error
+		for attempt := 0; attempt < maxCollectionMutationRetries; attempt++ {
+			var count int64
+			_, err := c.ScanDocumentIDsFunc(math.MaxInt, func(_ []byte) (bool, error) {
+				count++
+				return true, nil
+			})
+			if err == nil {
+				return count, nil
+			}
+			if !errors.Is(err, ErrConcurrentMutation) {
+				return 0, err
+			}
+			lastErr = err
+			waitBeforeCollectionMutationRetry(attempt)
+		}
+		return 0, lastErr
+	}
+	if coord := c.collectionSchemaCoordinator(); coord != nil {
+		return coord.liveDocCount.getOrInit(scanCount)
+	}
+	return scanCount()
 }
 
 // CountDocuments counts documents matching filter across template-v1, BSON, and
@@ -77,8 +113,16 @@ func (c *Collection) CountDocuments(ctx context.Context, filter DocumentFilter, 
 		maxScan = filter.MaxScanDocuments
 	}
 
-	// Empty filter: key-only primary ID scan (0 value-log reads).
+	// Empty filter: O(1) live document count when unbounded; otherwise key-only
+	// primary ID scan (0 value-log reads).
 	if len(filter.Predicates) == 0 {
+		if opts.Limit <= 0 && maxScan <= 0 {
+			count, err := c.EstimatedDocumentCount()
+			if err != nil {
+				return CountResult{}, err
+			}
+			return CountResult{Count: count, Covering: true}, nil
+		}
 		var count int64
 		limit := math.MaxInt
 		if maxScan > 0 {

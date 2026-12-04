@@ -287,6 +287,7 @@ func (t *NativeJSONTxn) finalizeNativeTyped(g *nativeJSONTxnBinding) error {
 		additional = append(additional, nativeJSONDomainChange{name: name, policy: policy, entries: mutations})
 	}
 	g.plan = &nativeJSONLogicalInsert{name: g.name, incarnation: g.incarnation, mutations: mutations, additional: additional, typed: d, custody: t.custody}
+	g.docCountInvalidate = true
 	if g.allowSourceImport || (d != nil && d.data != nil && d.data.graph != nil) {
 		if err := t.admitStage(g, memtable.COWAllocationCharge(uint64(len(g.name)))+memtable.COWAllocationCharge(uint64(unsafe.Sizeof(txnhistory.Effect{})))); err != nil {
 			return err

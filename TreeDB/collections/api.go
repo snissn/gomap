@@ -5563,6 +5563,10 @@ func (c *Collection) insertOneNoIndexBuffered(id, document []byte, admission *co
 			return nil, ErrDocumentExists
 		}
 	}
+	coord := c.collectionSchemaCoordinator()
+	if coord != nil {
+		coord.liveDocCount.beginMutation()
+	}
 	domain.storagePolicy = plannerOptions.dataStoragePolicy
 	resultID := bytes.Clone(id)
 	domain.table.SetEntry(resultID, document, page.ValuePtr{}, node.FlagInline)
@@ -5571,6 +5575,9 @@ func (c *Collection) insertOneNoIndexBuffered(id, document []byte, admission *co
 	domain.writeGeneration++
 	domain.notePrimaryWriteKeysLocked([][]byte{resultID}, domain.writeGeneration)
 	domain.mu.Unlock()
+	if coord != nil {
+		coord.liveDocCount.endMutation(1)
+	}
 	return resultID, nil
 }
 
@@ -12308,6 +12315,10 @@ func (c *Collection) insertOneNoIndex(id, document []byte) ([]byte, error) {
 		resetCollectionRunTable(table)
 	}()
 
+	coord := c.collectionSchemaCoordinator()
+	if coord != nil {
+		coord.liveDocCount.beginMutation()
+	}
 	newSystemRoot, rootIDs, err := c.db.PublishOrderedRootDeltaGroupWithSystemDeltaBuilder([]backenddb.OrderedRootDeltaPublishInput{{
 		BaseRoot:      baseRoot,
 		Iter:          iter,
@@ -12316,7 +12327,17 @@ func (c *Collection) insertOneNoIndex(id, document []byte) ([]byte, error) {
 		return c.buildRootDescriptorSystemDeltaIterator(baseCommitSeq, baseSystemRoot, []string{rootName}, map[string]uint64{rootName: baseRoot}, rootIDs)
 	})
 	if err != nil {
+		if coord != nil {
+			if backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous) {
+				coord.liveDocCount.endMutationInvalidate()
+			} else {
+				coord.liveDocCount.endMutationNoop()
+			}
+		}
 		return nil, err
+	}
+	if coord != nil {
+		coord.liveDocCount.endMutation(1)
 	}
 	if len(rootIDs) != 1 {
 		return nil, unexpectedOrderedRootCountError(c.currentMeta().Name, 1, len(rootIDs))
@@ -12789,6 +12810,22 @@ func (c *Collection) insertBatchWithCommandWALIntentSchemaLocked(ids, documents 
 	}
 	if err := c.ensureWriteDomainOpen(); err != nil {
 		return nil, err
+	}
+	if coord := c.collectionSchemaCoordinator(); coord != nil && len(ids) > 0 {
+		coord.liveDocCount.beginMutation()
+		defer func() {
+			if resultErr == nil {
+				if commandWALIntent != nil {
+					coord.liveDocCount.endMutationInvalidate()
+				} else {
+					coord.liveDocCount.endMutation(int64(len(ids)))
+				}
+			} else if backenddb.CommitPublicationAccepted(resultErr) || errors.Is(resultErr, ErrCommitAmbiguous) {
+				coord.liveDocCount.endMutationInvalidate()
+			} else {
+				coord.liveDocCount.endMutationNoop()
+			}
+		}()
 	}
 
 	execute := func() ([][]byte, error) {
@@ -15289,7 +15326,25 @@ func (c *Collection) DeleteBatchWithCommandWALIntent(documentIDs [][]byte, comma
 	return deleted, c.invalidateVectorIndexCoverageOnAcceptedMutation(err)
 }
 
-func (c *Collection) deleteBatchWithCommandWALIntent(ids [][]byte, commandWALIntent *backenddb.CommandWALIntent, admissions ...*collectionCommandWALAdmission) (int, error) {
+func (c *Collection) deleteBatchWithCommandWALIntent(ids [][]byte, commandWALIntent *backenddb.CommandWALIntent, admissions ...*collectionCommandWALAdmission) (deleted int, resultErr error) {
+	if coord := c.collectionSchemaCoordinator(); coord != nil && len(ids) > 0 {
+		coord.liveDocCount.beginMutation()
+		defer func() {
+			if resultErr == nil {
+				if commandWALIntent != nil {
+					coord.liveDocCount.endMutationInvalidate()
+				} else if deleted > 0 {
+					coord.liveDocCount.endMutation(-int64(deleted))
+				} else {
+					coord.liveDocCount.endMutationNoop()
+				}
+			} else if backenddb.CommitPublicationAccepted(resultErr) || errors.Is(resultErr, ErrCommitAmbiguous) {
+				coord.liveDocCount.endMutationInvalidate()
+			} else {
+				coord.liveDocCount.endMutationNoop()
+			}
+		}()
+	}
 	var lastErr error
 	for attempt := 0; attempt < maxCollectionMutationRetries; attempt++ {
 		deleted, err := c.deleteBatchOnce(ids, commandWALIntent, admissions...)
@@ -15625,7 +15680,25 @@ func (c *Collection) deleteBatchOnce(documentIDs [][]byte, commandWALIntent *bac
 	return len(existing), nil
 }
 
-func (c *Collection) deleteDocumentOnce(documentID []byte, predicate func(current []byte) (bool, error), commandWALIntent *backenddb.CommandWALIntent, admissions ...*collectionCommandWALAdmission) (bool, error) {
+func (c *Collection) deleteDocumentOnce(documentID []byte, predicate func(current []byte) (bool, error), commandWALIntent *backenddb.CommandWALIntent, admissions ...*collectionCommandWALAdmission) (deleted bool, resultErr error) {
+	if coord := c.collectionSchemaCoordinator(); coord != nil {
+		coord.liveDocCount.beginMutation()
+		defer func() {
+			if resultErr == nil {
+				if commandWALIntent != nil {
+					coord.liveDocCount.endMutationInvalidate()
+				} else if deleted {
+					coord.liveDocCount.endMutation(-1)
+				} else {
+					coord.liveDocCount.endMutationNoop()
+				}
+			} else if backenddb.CommitPublicationAccepted(resultErr) || errors.Is(resultErr, ErrCommitAmbiguous) {
+				coord.liveDocCount.endMutationInvalidate()
+			} else {
+				coord.liveDocCount.endMutationNoop()
+			}
+		}()
+	}
 	admission := collectionCommandWALAdmissionArgument(admissions)
 	snap := c.db.AcquireSnapshot()
 	if snap == nil {
