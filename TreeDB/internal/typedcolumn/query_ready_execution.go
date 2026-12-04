@@ -223,7 +223,7 @@ type QueryReadyOperator struct {
 }
 
 const (
-	queryReadyMaxGroupDistinctCells       = 64 << 20
+	queryReadyMaxGroupDistinctCells       = 1024 << 20
 	queryReadyMaxFusedParallelWorkerBytes = 32 << 20
 	queryReadyDirectMatchBatchSize        = 256
 	queryReadyParallelGroupMergeThreshold = 16384
@@ -232,6 +232,20 @@ const (
 )
 
 var queryReadyMaxDistinctParallelWorkerBytes = int64(32 << 20)
+
+func queryReadyGroupDistinctBitWords(groups, distinct int) (int, error) {
+	if groups < 0 || distinct < 0 {
+		return 0, fmt.Errorf("typedcolumn: query-ready group-distinct dimensions=%dx%d must be non-negative", groups, distinct)
+	}
+	if groups == 0 || distinct == 0 {
+		return 0, nil
+	}
+	if distinct > queryReadyMaxGroupDistinctCells/groups {
+		return 0, fmt.Errorf("typedcolumn: query-ready group-distinct dimensions=%dx%d exceed cell bound=%d", groups, distinct, queryReadyMaxGroupDistinctCells)
+	}
+	cells := groups * distinct
+	return (cells + 63) / 64, nil
+}
 
 func (r *QueryReadyOperator) ensureDistinctBits() {
 	if r.distinctBitWords > 0 && len(r.distinctBits) != r.distinctBitWords {
@@ -385,12 +399,12 @@ func PrepareQueryReadyOperator(reader *QueryReadyBaseDeltaReader, request QueryR
 		runner.counts = make([]int, groups)
 	case QueryReadyOperatorGroupCountDistinct, QueryReadyOperatorGroupCountAndDistinct:
 		distinct := runner.distinctDomain.len()
-		if groups > 0 && distinct > queryReadyMaxGroupDistinctCells/groups {
-			return nil, fmt.Errorf("typedcolumn: query-ready group-distinct dimensions=%dx%d exceed cell bound=%d", groups, distinct, queryReadyMaxGroupDistinctCells)
+		bitWords, err := queryReadyGroupDistinctBitWords(groups, distinct)
+		if err != nil {
+			return nil, err
 		}
-		cells := groups * distinct
 		runner.counts = make([]int, groups)
-		runner.distinctBitWords = (cells + 63) / 64
+		runner.distinctBitWords = bitWords
 	case QueryReadyOperatorHourCount:
 		runner.hourCounts = make([]int, 24)
 	case QueryReadyOperatorGroupHourCount:
