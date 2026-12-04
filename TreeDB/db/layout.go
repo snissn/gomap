@@ -3,6 +3,7 @@ package db
 import (
 	"errors"
 	"fmt"
+	"github.com/snissn/gomap/TreeDB/internal/stableio"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -360,7 +361,7 @@ var syncStorageLayoutDirHandle = func(dir string) error {
 		return err
 	}
 	defer func() { _ = file.Close() }()
-	return file.Sync()
+	return stableio.SyncDirectory(file)
 }
 
 func syncStorageLayoutDirRequired(dir string) error {

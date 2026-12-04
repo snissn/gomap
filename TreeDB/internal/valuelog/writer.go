@@ -1276,7 +1276,7 @@ func syncDir(path string) (err error) {
 			err = closeErr
 		}
 	}()
-	if err := f.Sync(); err != nil {
+	if err := stableio.SyncDirectory(f); err != nil {
 		return err
 	}
 	return nil
