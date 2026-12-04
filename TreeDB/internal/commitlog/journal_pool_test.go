@@ -459,21 +459,22 @@ func TestCommandJournalPoolRecoveryVerifiesActiveDescriptorIdentity(t *testing.T
 			if lane != targetLane {
 				return
 			}
-			// Keep an open handle to the original file until cleanup so the
-			// filesystem cannot immediately recycle its inode number.
-			orig, openErr := os.Open(path)
-			if openErr == nil {
-				t.Cleanup(func() { _ = orig.Close() })
-			}
 			data, readErr := os.ReadFile(path)
 			if readErr != nil {
+				t.Errorf("read %s: %v", path, readErr)
 				return
 			}
-			tmp := path + ".swap"
-			if writeErr := os.WriteFile(tmp, data, 0o600); writeErr != nil {
+			// Keep the original file linked under a non-segment name so Linux
+			// cannot recycle its inode and Windows does not block rename on an
+			// open handle.
+			backup := filepath.Join(filepath.Dir(path), fmt.Sprintf("backup-lane-%d-%d", targetLane, time.Now().UnixNano()))
+			if err := os.Rename(path, backup); err != nil {
+				t.Errorf("rename orig %s: %v", path, err)
 				return
 			}
-			_ = os.Rename(tmp, path)
+			if err := os.WriteFile(path, data, 0o600); err != nil {
+				t.Errorf("write replacement %s: %v", path, err)
+			}
 		}
 	}
 
