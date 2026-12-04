@@ -1076,4 +1076,61 @@ func TestTemplateV1PatchInt64Uint64JSONNumberAndMulIdentity(t *testing.T) {
 	if err != nil || modified || len(out) != 0 {
 		t.Fatalf("uint64(MaxUint64-1) * 1.0: out=%x modified=%v err=%v, want exact no-op", out, modified, err)
 	}
+
+	// 3. Adversarial exponent, long-zero, boundary, and non-JSON syntax checks (zero-alloc O(N)).
+	longOne := "1." + strings.Repeat("0", 300)
+	intCases := []struct {
+		raw    string
+		want   int64
+		wantOK bool
+	}{
+		{"0.0", 0, true},
+		{"-0.0", 0, true},
+		{"0e99999999", 0, true},
+		{"-0.000e-99999999", 0, true},
+		{"1e18", 1000000000000000000, true},
+		{"-9223372036854775808.0", math.MinInt64, true},
+		{"9223372036854775807.0", math.MaxInt64, true},
+		{longOne, 1, true},
+		{"1e1000000", 0, false},
+		{"3e-1000000", 0, false},
+		{"1e99999999", 0, false},
+		{"18446744073709551615.0", 0, false},
+		{"-9223372036854775809.0", 0, false},
+		{"1.0000000000000001", 0, false},
+		{"1/1", 0, false},
+		{"010", 0, false},
+		{"0x1", 0, false},
+		{"+1", 0, false},
+		{"1p10", 0, false},
+	}
+	for _, tc := range intCases {
+		got, ok := exactJSONNumberInt64([]byte(tc.raw))
+		if ok != tc.wantOK || (ok && got != tc.want) {
+			t.Fatalf("exactJSONNumberInt64(%q) = (%d, %v), want (%d, %v)", tc.raw, got, ok, tc.want, tc.wantOK)
+		}
+	}
+	uintCases := []struct {
+		raw    string
+		want   uint64
+		wantOK bool
+	}{
+		{"0.0", 0, true},
+		{"-0.0", 0, true},
+		{"0e99999999", 0, true},
+		{"18446744073709551615.0", math.MaxUint64, true},
+		{longOne, 1, true},
+		{"18446744073709551616.0", 0, false},
+		{"-1.0", 0, false},
+		{"1e1000000", 0, false},
+		{"3e-1000000", 0, false},
+		{"1/1", 0, false},
+		{"010", 0, false},
+	}
+	for _, tc := range uintCases {
+		got, ok := exactJSONNumberUint64([]byte(tc.raw))
+		if ok != tc.wantOK || (ok && got != tc.want) {
+			t.Fatalf("exactJSONNumberUint64(%q) = (%d, %v), want (%d, %v)", tc.raw, got, ok, tc.want, tc.wantOK)
+		}
+	}
 }

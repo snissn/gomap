@@ -1345,9 +1345,11 @@ func (p *PreparedInsertBatch) prepHybridCommitWithSealReceipt() (outIDs [][]byte
 				plannerOptions.allowTemplateV1Stored = false
 				plannerOptions.trustedRowSchema = false
 				if meta.Options.RowSchema != nil {
-					if compiled, cerr := c.compiledRowSchema(); cerr == nil {
-						plannerOptions.compiledRowSchema = compiled
+					compiled, cerr := c.compiledRowSchema()
+					if cerr != nil {
+						return nil, cerr
 					}
+					plannerOptions.compiledRowSchema = compiled
 				}
 				plannerOptions = collectionOptionsWithTemplateV1Resolver(plannerOptions, snap, catalog)
 				sortedDocs := make([][]byte, len(p.entries))
@@ -1667,9 +1669,11 @@ func (p *PreparedInsertBatch) prepRowCommitWithSealReceipt() (outIDs [][]byte, r
 				plannerOptions.allowTemplateV1Stored = false
 				plannerOptions.trustedRowSchema = false
 				if meta.Options.RowSchema != nil {
-					if compiled, cerr := c.compiledRowSchema(); cerr == nil {
-						plannerOptions.compiledRowSchema = compiled
+					compiled, cerr := c.compiledRowSchema()
+					if cerr != nil {
+						return nil, cerr
 					}
+					plannerOptions.compiledRowSchema = compiled
 				}
 				plannerOptions = collectionOptionsWithTemplateV1Resolver(plannerOptions, snap, catalog)
 				sortedDocs := make([][]byte, len(p.entries))

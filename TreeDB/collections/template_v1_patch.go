@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"math/big"
 	"runtime"
 	"sort"
 	"strconv"
@@ -3681,32 +3680,173 @@ func (c *Collection) legacyUpdateTemplateV1PatchBatch(items []TemplateV1PatchBat
 	return results, stats, c.invalidateVectorIndexCoverageOnAcceptedMutation(err)
 }
 
+// parseExactJSONInteger parses a strict RFC 8259 JSON number in O(len(raw))
+// time with zero heap allocations and returns its exact integer sign and
+// magnitude if and only if the JSON number equals an exact integer in
+// [-math.MaxUint64, math.MaxUint64]. Signed zero ("-0", "-0.0") normalizes to
+// (neg=false, mag=0, ok=true).
+func parseExactJSONInteger(raw []byte) (neg bool, mag uint64, ok bool) {
+	n := len(raw)
+	if n == 0 {
+		return false, 0, false
+	}
+	pos := 0
+	if raw[pos] == '-' {
+		neg = true
+		pos++
+		if pos >= n {
+			return false, 0, false
+		}
+	}
+
+	var (
+		hasNonZero    bool
+		overflow      bool
+		pendingZeros  int64
+		trailingZeros int64
+		fracDigits    int64
+	)
+	pushDigit := func(ch byte) {
+		if ch == '0' {
+			if hasNonZero {
+				pendingZeros++
+				trailingZeros++
+			}
+			return
+		}
+		if !hasNonZero {
+			hasNonZero = true
+			mag = uint64(ch - '0')
+			return
+		}
+		trailingZeros = 0
+		if !overflow {
+			for pendingZeros > 0 {
+				if mag > math.MaxUint64/10 {
+					overflow = true
+					break
+				}
+				mag *= 10
+				pendingZeros--
+			}
+			if !overflow {
+				d := uint64(ch - '0')
+				if mag > (math.MaxUint64-d)/10 {
+					overflow = true
+				} else {
+					mag = mag*10 + d
+				}
+			}
+		}
+		pendingZeros = 0
+	}
+
+	// Integer part: '0' | [1-9][0-9]*
+	if raw[pos] == '0' {
+		pos++
+		if pos < n && raw[pos] >= '0' && raw[pos] <= '9' {
+			return false, 0, false
+		}
+	} else if raw[pos] >= '1' && raw[pos] <= '9' {
+		for pos < n && raw[pos] >= '0' && raw[pos] <= '9' {
+			pushDigit(raw[pos])
+			pos++
+		}
+	} else {
+		return false, 0, false
+	}
+
+	// Optional fractional part: '.' [0-9]+
+	if pos < n && raw[pos] == '.' {
+		pos++
+		fracStart := pos
+		for pos < n && raw[pos] >= '0' && raw[pos] <= '9' {
+			pushDigit(raw[pos])
+			pos++
+		}
+		if pos == fracStart {
+			return false, 0, false
+		}
+		fracDigits = int64(pos - fracStart)
+	}
+
+	// Optional exponent part: [eE] [+-]? [0-9]+
+	var exp int64
+	if pos < n && (raw[pos] == 'e' || raw[pos] == 'E') {
+		pos++
+		expNeg := false
+		if pos < n && (raw[pos] == '+' || raw[pos] == '-') {
+			expNeg = raw[pos] == '-'
+			pos++
+		}
+		expStart := pos
+		clamp := int64(n) + 32
+		var expMag int64
+		for pos < n && raw[pos] >= '0' && raw[pos] <= '9' {
+			if expMag < clamp {
+				expMag = expMag*10 + int64(raw[pos]-'0')
+				if expMag > clamp {
+					expMag = clamp
+				}
+			}
+			pos++
+		}
+		if pos == expStart {
+			return false, 0, false
+		}
+		if expNeg {
+			exp = -expMag
+		} else {
+			exp = expMag
+		}
+	}
+
+	if pos != n {
+		return false, 0, false
+	}
+	if !hasNonZero {
+		return false, 0, true
+	}
+	if overflow {
+		return false, 0, false
+	}
+	effectiveExp := exp + trailingZeros - fracDigits
+	if effectiveExp < 0 || effectiveExp > 20 {
+		return false, 0, false
+	}
+	for i := int64(0); i < effectiveExp; i++ {
+		if mag > math.MaxUint64/10 {
+			return false, 0, false
+		}
+		mag *= 10
+	}
+	return neg, mag, true
+}
+
 func exactJSONNumberInt64(raw []byte) (int64, bool) {
-	if len(raw) == 0 || len(raw) > 256 {
+	neg, mag, ok := parseExactJSONInteger(raw)
+	if !ok {
 		return 0, false
 	}
-	var r big.Rat
-	if _, ok := r.SetString(string(raw)); !ok || !r.IsInt() {
+	if !neg {
+		if mag > math.MaxInt64 {
+			return 0, false
+		}
+		return int64(mag), true
+	}
+	if mag > uint64(math.MaxInt64)+1 {
 		return 0, false
 	}
-	num := r.Num()
-	if !num.IsInt64() {
-		return 0, false
+	if mag == uint64(math.MaxInt64)+1 {
+		return math.MinInt64, true
 	}
-	return num.Int64(), true
+	return -int64(mag), true
 }
 
 func exactJSONNumberUint64(raw []byte) (uint64, bool) {
-	if len(raw) == 0 || len(raw) > 256 {
+	neg, mag, ok := parseExactJSONInteger(raw)
+	if !ok || neg {
 		return 0, false
 	}
-	var r big.Rat
-	if _, ok := r.SetString(string(raw)); !ok || !r.IsInt() {
-		return 0, false
-	}
-	num := r.Num()
-	if !num.IsUint64() {
-		return 0, false
-	}
-	return num.Uint64(), true
+	return mag, true
 }
