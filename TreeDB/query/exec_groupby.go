@@ -2,6 +2,7 @@ package query
 
 import (
 	"math"
+	"math/big"
 	"sync/atomic"
 	"unsafe"
 )
@@ -24,8 +25,9 @@ const (
 )
 
 // aggExtra holds non-scalar aggregate state (Min/Max/First/Last/CountDistinct/Push/AddToSet)
-// in a side slice so the hot aggState remains 24 bytes and pointer-free.
+// and overflow-only sumBig in a side slice so the hot aggState remains 24 bytes and pointer-free.
 type aggExtra struct {
+	sumBig   *big.Int         // allocated only on int64 overflow for exact integer subtotals
 	val      Value            // Min, Max, First, Last
 	elems    []Value          // CountDistinct, Push, AddToSet
 	elemHash map[uint64][]int // hash -> indices in elems (only allocated for CountDistinct/AddToSet)
@@ -406,11 +408,8 @@ func (t *arenaGroupTable) UpdateRow(
 				if v.Kind == KindInt64 {
 					switch spec.op {
 					case AggSum:
-						st.count++
-						if st.hasFloat() {
-							st.setSumFloat(st.sumFloat() + float64(v.I64))
-						} else {
-							st.addSumInt(v.I64)
+						if err := t.addAggSumInt(st, v.I64); err != nil {
+							return err
 						}
 						continue
 					case AggAvg:
@@ -429,7 +428,7 @@ func (t *arenaGroupTable) UpdateRow(
 				continue
 			}
 		case aggFastFieldAddInt, aggFastFieldSubInt, aggFastFieldMulInt:
-			if spec.fastSlot < len(tuple) {
+			if t.semantics != NullSemanticsMongo && spec.fastSlot < len(tuple) {
 				if fv := tuple[spec.fastSlot]; fv.Kind == KindInt64 {
 					var val int64
 					switch spec.fastKind {
@@ -442,11 +441,8 @@ func (t *arenaGroupTable) UpdateRow(
 					}
 					switch spec.op {
 					case AggSum:
-						st.count++
-						if st.hasFloat() {
-							st.setSumFloat(st.sumFloat() + float64(val))
-						} else {
-							st.addSumInt(val)
+						if err := t.addAggSumInt(st, val); err != nil {
+							return err
 						}
 						continue
 					case AggAvg:
@@ -494,19 +490,25 @@ func (t *arenaGroupTable) updateAggState(st *aggState, v Value) error {
 		if v.IsNullOrMissing() {
 			return nil
 		}
+		if t.semantics == NullSemanticsSQL && v.Kind == KindDateTime {
+			v = Int64Value(v.I64)
+		}
 		switch v.Kind {
 		case KindInt64:
-			st.count++
-			if st.hasFloat() {
-				st.setSumFloat(st.sumFloat() + float64(v.I64))
-			} else {
-				st.addSumInt(v.I64)
+			if err := t.addAggSumInt(st, v.I64); err != nil {
+				return err
 			}
 		case KindFloat64:
-			if !math.IsNaN(v.F64) {
+			if t.semantics == NullSemanticsMongo || !math.IsNaN(v.F64) {
 				st.count++
 				if !st.hasFloat() {
-					st.setSumFloat(float64(st.sumInt()))
+					if st.extraIdx >= 0 && t.aggExtras[st.extraIdx].sumBig != nil {
+						sf, _ := new(big.Float).SetInt(t.aggExtras[st.extraIdx].sumBig).Float64()
+						t.aggExtras[st.extraIdx].sumBig = nil
+						st.setSumFloat(sf)
+					} else {
+						st.setSumFloat(float64(st.sumInt()))
+					}
 					st.setHasFloat()
 				}
 				st.setSumFloat(st.sumFloat() + v.F64)
@@ -520,7 +522,10 @@ func (t *arenaGroupTable) updateAggState(st *aggState, v Value) error {
 		if v.IsNullOrMissing() {
 			return nil
 		}
-		if f, ok := v.AsFloat64(); ok && !math.IsNaN(f) {
+		if t.semantics == NullSemanticsSQL && v.Kind == KindDateTime {
+			v = Int64Value(v.I64)
+		}
+		if f, ok := v.AsFloat64(); ok && (t.semantics == NullSemanticsMongo || !math.IsNaN(f)) {
 			st.count++
 			st.setSumFloat(st.sumFloat() + f)
 			st.setHasFloat()
@@ -545,7 +550,7 @@ func (t *arenaGroupTable) updateAggState(st *aggState, v Value) error {
 			return nil
 		}
 		ex := &t.aggExtras[st.extraIdx]
-		if cmp, ok := CompareValues(v, ex.val, NullSemanticsMongo); ok && cmp < 0 {
+		if cmp, ok := CompareValues(v, ex.val, t.semantics); ok && cmp < 0 {
 			cv, err := CloneValueInto(v, t.byteArena, t.valArena)
 			if err != nil {
 				return err
@@ -572,7 +577,7 @@ func (t *arenaGroupTable) updateAggState(st *aggState, v Value) error {
 			return nil
 		}
 		ex := &t.aggExtras[st.extraIdx]
-		if cmp, ok := CompareValues(v, ex.val, NullSemanticsMongo); ok && cmp > 0 {
+		if cmp, ok := CompareValues(v, ex.val, t.semantics); ok && cmp > 0 {
 			cv, err := CloneValueInto(v, t.byteArena, t.valArena)
 			if err != nil {
 				return err
@@ -707,16 +712,52 @@ func (t *arenaGroupTable) mergeAggState(dst, src *aggState, srcTable *arenaGroup
 			return nil
 		}
 		dst.count += src.count
+		var dstBig, srcBig *big.Int
+		if dst.extraIdx >= 0 {
+			dstBig = t.aggExtras[dst.extraIdx].sumBig
+		}
+		if src.extraIdx >= 0 {
+			srcBig = srcTable.aggExtras[src.extraIdx].sumBig
+		}
 		if dst.hasFloat() || src.hasFloat() {
 			if !dst.hasFloat() {
-				dst.setSumFloat(float64(dst.sumInt()))
+				if dstBig != nil {
+					sf, _ := new(big.Float).SetInt(dstBig).Float64()
+					t.aggExtras[dst.extraIdx].sumBig = nil
+					dst.setSumFloat(sf)
+				} else {
+					dst.setSumFloat(float64(dst.sumInt()))
+				}
 				dst.setHasFloat()
 			}
 			if src.hasFloat() {
 				dst.setSumFloat(dst.sumFloat() + src.sumFloat())
+			} else if srcBig != nil {
+				sf, _ := new(big.Float).SetInt(srcBig).Float64()
+				dst.setSumFloat(dst.sumFloat() + sf)
 			} else {
 				dst.setSumFloat(dst.sumFloat() + float64(src.sumInt()))
 			}
+		} else if dstBig != nil || srcBig != nil {
+			ex, err := t.ensureAggExtra(dst)
+			if err != nil {
+				return err
+			}
+			if ex.sumBig == nil {
+				ex.sumBig = big.NewInt(dst.sumInt())
+			}
+			if srcBig != nil {
+				ex.sumBig.Add(ex.sumBig, srcBig)
+			} else {
+				ex.sumBig.Add(ex.sumBig, big.NewInt(src.sumInt()))
+			}
+		} else if dCur, sCur := dst.sumInt(), src.sumInt(); (sCur > 0 && dCur > math.MaxInt64-sCur) || (sCur < 0 && dCur < math.MinInt64-sCur) {
+			ex, err := t.ensureAggExtra(dst)
+			if err != nil {
+				return err
+			}
+			ex.sumBig = big.NewInt(dCur)
+			ex.sumBig.Add(ex.sumBig, big.NewInt(sCur))
 		} else {
 			dst.addSumInt(src.sumInt())
 		}
@@ -811,6 +852,14 @@ func (t *arenaGroupTable) finalizeAgg(st *aggState) Value {
 		if st.hasFloat() {
 			return Float64Value(st.sumFloat())
 		}
+		if st.extraIdx >= 0 && t.aggExtras[st.extraIdx].sumBig != nil {
+			sb := t.aggExtras[st.extraIdx].sumBig
+			if sb.IsInt64() {
+				return Int64Value(sb.Int64())
+			}
+			f, _ := new(big.Float).SetInt(sb).Float64()
+			return Float64Value(f)
+		}
 		return Int64Value(st.sumInt())
 	case AggAvg:
 		if st.count == 0 {
@@ -818,7 +867,7 @@ func (t *arenaGroupTable) finalizeAgg(st *aggState) Value {
 		}
 		return Float64Value(st.sumFloat() / float64(st.count))
 	case AggMin, AggMax, AggFirst, AggLast:
-		if !st.hasVal() {
+		if !st.hasVal() || t.aggExtras[st.extraIdx].val.IsNullOrMissing() {
 			return NullValue()
 		}
 		return CloneValueOwned(t.aggExtras[st.extraIdx].val)
@@ -928,4 +977,28 @@ func (t *arenaGroupTable) Finalize() [][]Value {
 		out[i] = row
 	}
 	return out
+}
+
+func (t *arenaGroupTable) addAggSumInt(st *aggState, v int64) error {
+	st.count++
+	if st.hasFloat() {
+		st.setSumFloat(st.sumFloat() + float64(v))
+		return nil
+	}
+	if st.extraIdx >= 0 && t.aggExtras[st.extraIdx].sumBig != nil {
+		t.aggExtras[st.extraIdx].sumBig.Add(t.aggExtras[st.extraIdx].sumBig, big.NewInt(v))
+		return nil
+	}
+	cur := st.sumInt()
+	if (v > 0 && cur > math.MaxInt64-v) || (v < 0 && cur < math.MinInt64-v) {
+		ex, err := t.ensureAggExtra(st)
+		if err != nil {
+			return err
+		}
+		ex.sumBig = big.NewInt(cur)
+		ex.sumBig.Add(ex.sumBig, big.NewInt(v))
+		return nil
+	}
+	st.addSumInt(v)
+	return nil
 }

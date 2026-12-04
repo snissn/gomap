@@ -228,7 +228,7 @@ func Compile(col *collections.Collection, resolver CollectionResolver, plan Quer
 				cp.needsFullDoc = true
 				return
 			}
-			if e.Path == "_id" || e.Path == "_score" || e.Path == "" {
+			if (e.Path == "_id" && opts.NullSemantics != NullSemanticsMongo) || e.Path == "_score" || e.Path == "" {
 				return
 			}
 			addRowSlot(e.Path)
@@ -270,7 +270,7 @@ func Compile(col *collections.Collection, resolver CollectionResolver, plan Quer
 
 	// Stage 4: Lookup reads LocalField (from doc/Unnest/PreProject) and produces As.
 	if plan.Lookup != nil {
-		if plan.Lookup.LocalField != "_id" {
+		if plan.Lookup.LocalField != "_id" || opts.NullSemantics == NullSemanticsMongo {
 			addRowSlot(plan.Lookup.LocalField)
 		}
 		virtualSlots[plan.Lookup.As] = struct{}{}
@@ -292,7 +292,7 @@ func Compile(col *collections.Collection, resolver CollectionResolver, plan Quer
 				discoverFields(o.Expr)
 			} else if o.Field == "_doc" {
 				cp.needsFullDoc = true
-			} else if o.Field != "" && o.Field != "_id" && o.Field != "_score" {
+			} else if o.Field != "" && (o.Field != "_id" || opts.NullSemantics == NullSemanticsMongo) && o.Field != "_score" {
 				addRowSlot(o.Field)
 			}
 		}
@@ -328,7 +328,7 @@ func Compile(col *collections.Collection, resolver CollectionResolver, plan Quer
 
 	makeStageResolver := func(active map[string]struct{}) func(string) int {
 		return func(path string) int {
-			if isMetadataField(path) {
+			if isMetadataField(path) && !(path == "_id" && opts.NullSemantics == NullSemanticsMongo) {
 				if _, exact := active[path]; !exact {
 					return -100
 				}
@@ -375,7 +375,7 @@ func Compile(col *collections.Collection, resolver CollectionResolver, plan Quer
 		}
 	}
 	if plan.Lookup != nil {
-		if plan.Lookup.LocalField == "_id" {
+		if plan.Lookup.LocalField == "_id" && opts.NullSemantics != NullSemanticsMongo {
 			if _, exact := activeVirtual["_id"]; exact {
 				cp.lookupLocalIdx = cp.slotIndex["_id"]
 			} else {
@@ -1635,8 +1635,7 @@ func (cp *CompiledPlan) tryPlanLateMaterializedTopN() bool {
 	if len(plan.OrderBy) == 0 || plan.Limit <= 0 || plan.Offset < 0 || plan.Offset > math.MaxInt-plan.Limit {
 		return false
 	}
-	// If MaxScanDocs is set, we need direct scan counting in ParallelProjectedScan.
-	if cp.opts.MaxScanDocs > 0 {
+	if cp.opts.NullSemantics == NullSemanticsMongo && exprRefsFieldName(plan.Filter, "_id") {
 		return false
 	}
 
@@ -1708,4 +1707,22 @@ func (cp *CompiledPlan) tryPlanLateMaterializedTopN() bool {
 	cp.explain.Route = RouteLateMaterializedTopN
 	cp.explain.Notes = append(cp.explain.Notes, fmt.Sprintf("two-phase late-materialized Top-N (Limit=%d, scanFields=%d)", plan.Limit, len(scanFields)))
 	return true
+}
+
+func exprRefsFieldName(e *Expr, name string) bool {
+	if e == nil {
+		return false
+	}
+	if e.Kind == ExprFieldRef && e.Path == name {
+		return true
+	}
+	if exprRefsFieldName(e.Left, name) || exprRefsFieldName(e.Right, name) || exprRefsFieldName(e.Child, name) {
+		return true
+	}
+	for _, a := range e.Args {
+		if exprRefsFieldName(a, name) {
+			return true
+		}
+	}
+	return false
 }

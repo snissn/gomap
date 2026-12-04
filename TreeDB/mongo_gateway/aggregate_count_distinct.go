@@ -261,6 +261,32 @@ func (s *Server) aggregateResponse(ctx context.Context, command wire.Document, c
 	if _, err := normalizeBatchSize(int(batchSize), batchSizeSet, defaultCursorBatchSize); err != nil {
 		return commandError(commandCodeBadValue, "BadValue", err.Error())
 	}
+	if aggregatePipelineNeedsQueryIR(pipeline) {
+		compiled, err := s.compileMongoAggregatePipeline(db, collection, name, pipeline, cursorOwner)
+		if err != nil {
+			if errors.Is(err, errAggregateUnauthorized) {
+				return commandError(13, "Unauthorized", err.Error())
+			}
+			return commandError(commandCodeBadValue, "BadValue", err.Error())
+		}
+		col, err := s.openCollectionCached(name)
+		if errors.Is(err, collections.ErrCollectionNotFound) {
+			return marshalCursorResponse(db, collection, bson.A{})
+		}
+		if err != nil {
+			return commandError(commandCodeBadValue, "BadValue", err.Error())
+		}
+		docs, _, _, err := s.executeCompiledMongoAggregate(ctx, col, db, compiled)
+		if err != nil {
+			return commandError(commandCodeBadValue, "BadValue", err.Error())
+		}
+		ns := db + "." + collection
+		cursorID, firstBatch, err := s.openCursor(ns, docs, compiledProjection{}, int(batchSize), batchSizeSet, defaultCursorBatchSize, cursorOwner)
+		if err != nil {
+			return commandError(commandCodeBadValue, "BadValue", err.Error())
+		}
+		return marshalCursorResponseWithID(ns, cursorID, "firstBatch", firstBatch)
+	}
 	stages, err := parseAggregateStages(pipeline)
 	if err != nil {
 		return commandError(commandCodeBadValue, "BadValue", err.Error())

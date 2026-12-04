@@ -1,6 +1,7 @@
 package query_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -1284,4 +1285,310 @@ func TestReviewFixesRound15(t *testing.T) {
 			t.Fatalf("unexpected exact rows: %+v", resExact.Rows)
 		}
 	})
+}
+
+func TestSQLProjectionPreservesLiteralExtJSONObject(t *testing.T) {
+	ctx := context.Background()
+	d, err := backenddb.Open(backenddb.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("open backend: %v", err)
+	}
+	mgr := collections.NewCollectionManager(d)
+	defer func() {
+		_ = mgr.Close()
+		_ = d.Close()
+	}()
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "sql_extjson_docs",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+	}); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	col, err := mgr.OpenCollection("sql_extjson_docs")
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if _, err := col.Insert([]byte("d1"), []byte(`{"obj":{"$numberLong":"42"}}`)); err != nil {
+		t.Fatalf("put: %v", err)
+	}
+	cp, err := query.Compile(col, mgr, query.QueryPlan{
+		CollectionName: "sql_extjson_docs",
+		PostProject:    []query.NamedExpr{{Name: "obj", Expr: query.Field("obj")}},
+	}, query.QueryOptions{NullSemantics: query.NullSemanticsSQL})
+	if err != nil {
+		t.Fatalf("compile: %v", err)
+	}
+	res, err := cp.Execute(ctx)
+	if err != nil {
+		t.Fatalf("execute: %v", err)
+	}
+	if len(res.Rows) != 1 {
+		t.Fatalf("expected 1 row, got %d", len(res.Rows))
+	}
+	got := res.Rows[0].Values[0]
+	if got.Kind != query.KindObject || len(got.Elems) != 2 || got.Elems[0].AsStringUnsafe() != "$numberLong" || got.Elems[1].AsStringUnsafe() != "42" {
+		t.Fatalf("expected literal KindObject {\"$numberLong\":\"42\"}, got %+v", got)
+	}
+}
+
+func TestCompareValuesSQLBytesAndMongoObjectOrder(t *testing.T) {
+	// SQL semantics preserves lexicographic byte ordering: {255} > {0, 0}.
+	if c, ok := query.CompareValues(query.BytesValue([]byte{255}), query.BytesValue([]byte{0, 0}), query.NullSemanticsSQL); !ok || c <= 0 {
+		t.Fatalf("SQL BytesValue({255}) vs BytesValue({0,0}) got (%d, %v), want (>0, true)", c, ok)
+	}
+	// Mongo semantics uses BSON length-first binary ordering: {255} < {0, 0}.
+	if c, ok := query.CompareValues(query.BytesValue([]byte{255}), query.BytesValue([]byte{0, 0}), query.NullSemanticsMongo); !ok || c >= 0 {
+		t.Fatalf("Mongo BytesValue({255}) vs BytesValue({0,0}) got (%d, %v), want (<0, true)", c, ok)
+	}
+	// Mongo object comparison compares value-type rank before field names: {z: 1} < {a: "x"}.
+	o1 := query.ObjectValue([]query.Value{query.StringValue("z"), query.Int64Value(1)})
+	o2 := query.ObjectValue([]query.Value{query.StringValue("a"), query.StringValue("x")})
+	if c, ok := query.CompareValues(o1, o2, query.NullSemanticsMongo); !ok || c >= 0 {
+		t.Fatalf("Mongo {z:1} vs {a:\"x\"} got (%d, %v), want (<0, true)", c, ok)
+	}
+}
+
+func TestCompareForSortPreservesSQLBytesOrder(t *testing.T) {
+	if c := query.CompareForSort(query.BytesValue([]byte{255}), query.BytesValue([]byte{0, 0}), query.NullSemanticsSQL, false, false); c <= 0 {
+		t.Fatalf("SQL CompareForSort({255}, {0,0}) got %d, want >0", c)
+	}
+	if c := query.CompareForSort(query.BytesValue([]byte{255}), query.BytesValue([]byte{0, 0}), query.NullSemanticsMongo, false, false); c >= 0 {
+		t.Fatalf("Mongo CompareForSort({255}, {0,0}) got %d, want <0", c)
+	}
+}
+
+func TestSQLMinMaxPreservesLexicographicBytesOrder(t *testing.T) {
+	ctx := context.Background()
+	d, err := backenddb.Open(backenddb.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("open backend: %v", err)
+	}
+	mgr := collections.NewCollectionManager(d)
+	defer func() {
+		_ = mgr.Close()
+		_ = d.Close()
+	}()
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "sql_bin_minmax",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+	}); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	col, err := mgr.OpenCollection("sql_bin_minmax")
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	b1, _ := bson.Marshal(bson.D{{Key: "_id", Value: "a"}, {Key: "b", Value: bson.Binary{Subtype: 0, Data: []byte{255}}}})
+	b2, _ := bson.Marshal(bson.D{{Key: "_id", Value: "b"}, {Key: "b", Value: bson.Binary{Subtype: 0, Data: []byte{0, 0}}}})
+	if _, err := col.Insert([]byte("a"), b1); err != nil {
+		t.Fatalf("insert a: %v", err)
+	}
+	if _, err := col.Insert([]byte("b"), b2); err != nil {
+		t.Fatalf("insert b: %v", err)
+	}
+	cp, err := query.Compile(col, mgr, query.QueryPlan{
+		CollectionName: "sql_bin_minmax",
+		GroupBy: &query.GroupBySpec{
+			Aggs: []query.AggSpec{
+				{Name: "mn", Op: query.AggMin, Expr: query.Field("b")},
+				{Name: "mx", Op: query.AggMax, Expr: query.Field("b")},
+			},
+		},
+	}, query.QueryOptions{NullSemantics: query.NullSemanticsSQL})
+	if err != nil {
+		t.Fatalf("compile: %v", err)
+	}
+	res, err := cp.Execute(ctx)
+	if err != nil {
+		t.Fatalf("execute: %v", err)
+	}
+	if len(res.Rows) != 1 {
+		t.Fatalf("got %d rows, want 1", len(res.Rows))
+	}
+	mn := res.Rows[0].Values[0].Bytes
+	mx := res.Rows[0].Values[1].Bytes
+	if !bytes.Equal(mn, []byte{0, 0}) || !bytes.Equal(mx, []byte{255}) {
+		t.Fatalf("SQL MIN/MAX bytes got min=%v max=%v, want min=[0 0] max=[255]", mn, mx)
+	}
+}
+
+func TestCompareValuesSQLNestedNullTransitivityAndByteArrays(t *testing.T) {
+	oNull := query.ObjectValue([]query.Value{query.StringValue("x"), query.NullValue()})
+	o1 := query.ObjectValue([]query.Value{query.StringValue("x"), query.Int64Value(1)})
+	if c, ok := query.CompareValues(oNull, o1, query.NullSemanticsSQL); !ok || c >= 0 {
+		t.Fatalf("SQL {x:null} vs {x:1} got (%d, %v), want (<0, true)", c, ok)
+	}
+	aNull := query.ArrayValue([]query.Value{query.NullValue()})
+	a1 := query.ArrayValue([]query.Value{query.Int64Value(1)})
+	if c, ok := query.CompareValues(aNull, a1, query.NullSemanticsSQL); !ok || c >= 0 {
+		t.Fatalf("SQL [null] vs [1] got (%d, %v), want (<0, true)", c, ok)
+	}
+	ab1 := query.ArrayValue([]query.Value{query.BytesValue([]byte{255})})
+	ab2 := query.ArrayValue([]query.Value{query.BytesValue([]byte{0, 0})})
+	if c, ok := query.CompareValues(ab1, ab2, query.NullSemanticsSQL); !ok || c <= 0 {
+		t.Fatalf("SQL [{255}] vs [{0,0}] got (%d, %v), want (>0, true)", c, ok)
+	}
+}
+
+func TestSQLGroupByBinaryIgnoresSubtype(t *testing.T) {
+	ctx := context.Background()
+	d, err := backenddb.Open(backenddb.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("open backend: %v", err)
+	}
+	mgr := collections.NewCollectionManager(d)
+	defer func() {
+		_ = mgr.Close()
+		_ = d.Close()
+	}()
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "sql_bin_grp",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+	}); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	col, err := mgr.OpenCollection("sql_bin_grp")
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	b1, _ := bson.Marshal(bson.D{{Key: "_id", Value: "a"}, {Key: "x", Value: bson.Binary{Subtype: 0, Data: []byte{1, 2}}}})
+	b2, _ := bson.Marshal(bson.D{{Key: "_id", Value: "b"}, {Key: "x", Value: bson.Binary{Subtype: 128, Data: []byte{1, 2}}}})
+	if _, err := col.Insert([]byte("a"), b1); err != nil {
+		t.Fatalf("insert a: %v", err)
+	}
+	if _, err := col.Insert([]byte("b"), b2); err != nil {
+		t.Fatalf("insert b: %v", err)
+	}
+	// Under SQL semantics, identical binary payloads with different subtypes group together.
+	cpSQL, err := query.Compile(col, mgr, query.QueryPlan{
+		CollectionName: "sql_bin_grp",
+		GroupBy: &query.GroupBySpec{
+			Keys: []query.NamedExpr{{Name: "x", Expr: query.Field("x")}},
+			Aggs: []query.AggSpec{{Name: "cnt", Op: query.AggCountStar}},
+		},
+	}, query.QueryOptions{NullSemantics: query.NullSemanticsSQL})
+	if err != nil {
+		t.Fatalf("compile SQL: %v", err)
+	}
+	resSQL, err := cpSQL.Execute(ctx)
+	if err != nil {
+		t.Fatalf("execute SQL: %v", err)
+	}
+	if len(resSQL.Rows) != 1 || resSQL.Rows[0].Values[1].I64 != 2 {
+		t.Fatalf("SQL GROUP BY binary got %d rows (%+v), want 1 group with cnt=2", len(resSQL.Rows), resSQL.Rows)
+	}
+	// Under Mongo semantics, different subtypes still remain distinct groups.
+	cpMongo, err := query.Compile(col, mgr, query.QueryPlan{
+		CollectionName: "sql_bin_grp",
+		GroupBy: &query.GroupBySpec{
+			Keys: []query.NamedExpr{{Name: "x", Expr: query.Field("x")}},
+			Aggs: []query.AggSpec{{Name: "cnt", Op: query.AggCountStar}},
+		},
+	}, query.QueryOptions{NullSemantics: query.NullSemanticsMongo})
+	if err != nil {
+		t.Fatalf("compile Mongo: %v", err)
+	}
+	resMongo, err := cpMongo.Execute(ctx)
+	if err != nil {
+		t.Fatalf("execute Mongo: %v", err)
+	}
+	if len(resMongo.Rows) != 2 {
+		t.Fatalf("Mongo GROUP BY binary got %d rows, want 2 distinct subtype groups", len(resMongo.Rows))
+	}
+}
+
+func TestSQLArithmeticAndSumOnBSONDateTime(t *testing.T) {
+	ctx := context.Background()
+	d, err := backenddb.Open(backenddb.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("open backend: %v", err)
+	}
+	mgr := collections.NewCollectionManager(d)
+	defer func() {
+		_ = mgr.Close()
+		_ = d.Close()
+	}()
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "sql_dt_num",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+	}); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	col, err := mgr.OpenCollection("sql_dt_num")
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	raw, _ := bson.Marshal(bson.D{{Key: "_id", Value: "a"}, {Key: "x", Value: bson.DateTime(1000)}})
+	if _, err := col.Insert([]byte("a"), raw); err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+	// x + 1 -> 1001
+	cpAdd, err := query.Compile(col, mgr, query.QueryPlan{
+		CollectionName: "sql_dt_num",
+		PostProject:    []query.NamedExpr{{Name: "p", Expr: &query.Expr{Kind: query.ExprBinary, BinOp: query.OpAdd, Left: query.Field("x"), Right: query.Lit(query.Int64Value(1))}}},
+	}, query.QueryOptions{NullSemantics: query.NullSemanticsSQL})
+	if err != nil {
+		t.Fatalf("compile add: %v", err)
+	}
+	resAdd, err := cpAdd.Execute(ctx)
+	if err != nil || len(resAdd.Rows) != 1 || resAdd.Rows[0].Values[0].I64 != 1001 {
+		t.Fatalf("SQL DateTime + 1 got err=%v rows=%+v, want 1001", err, resAdd.Rows)
+	}
+	// SUM(x) -> 1000, AVG(x) -> 1000
+	cpAgg, err := query.Compile(col, mgr, query.QueryPlan{
+		CollectionName: "sql_dt_num",
+		GroupBy: &query.GroupBySpec{
+			Aggs: []query.AggSpec{
+				{Name: "s", Op: query.AggSum, Expr: query.Field("x")},
+				{Name: "a", Op: query.AggAvg, Expr: query.Field("x")},
+			},
+		},
+	}, query.QueryOptions{NullSemantics: query.NullSemanticsSQL})
+	if err != nil {
+		t.Fatalf("compile agg: %v", err)
+	}
+	resAgg, err := cpAgg.Execute(ctx)
+	if err != nil || len(resAgg.Rows) != 1 || resAgg.Rows[0].Values[0].I64 != 1000 || resAgg.Rows[0].Values[1].F64 != 1000 {
+		t.Fatalf("SQL SUM/AVG DateTime got err=%v rows=%+v, want 1000/1000", err, resAgg.Rows)
+	}
+}
+
+func TestSQLExtractEpochOnBSONDateTime(t *testing.T) {
+	ctx := context.Background()
+	d, err := backenddb.Open(backenddb.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("open backend: %v", err)
+	}
+	mgr := collections.NewCollectionManager(d)
+	defer func() {
+		_ = mgr.Close()
+		_ = d.Close()
+	}()
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "sql_dt_extract",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+	}); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	col, err := mgr.OpenCollection("sql_dt_extract")
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	raw, _ := bson.Marshal(bson.D{{Key: "_id", Value: "a"}, {Key: "x", Value: bson.DateTime(1000)}})
+	if _, err := col.Insert([]byte("a"), raw); err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+	cp, err := query.Compile(col, mgr, query.QueryPlan{
+		CollectionName: "sql_dt_extract",
+		PostProject: []query.NamedExpr{
+			{Name: "ep", Expr: query.Call("EXTRACT", query.Lit(query.StringValue("epoch")), query.Field("x"))},
+		},
+	}, query.QueryOptions{NullSemantics: query.NullSemanticsSQL})
+	if err != nil {
+		t.Fatalf("compile: %v", err)
+	}
+	res, err := cp.Execute(ctx)
+	if err != nil || len(res.Rows) != 1 || res.Rows[0].Values[0].Kind != query.KindInt64 || res.Rows[0].Values[0].I64 != 1000 {
+		t.Fatalf("SQL EXTRACT('epoch', DateTime(1000)) got err=%v rows=%+v, want 1000", err, res.Rows)
+	}
 }

@@ -3,6 +3,7 @@ package query
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -22,13 +23,14 @@ func streamUnnestDocument(
 	doc []byte,
 	pathParts []string,
 	preserveEmpty bool,
+	preserveScalar bool,
 	mat *collections.StoredDocumentJSONMaterializer,
 	scratch *ExecutorScratch,
 	emit func(elem Value, idx int64) error,
 ) error {
 	switch format {
 	case collections.DocumentFormatBSON:
-		return streamUnnestBSON(doc, pathParts, preserveEmpty, &scratch.RowArena, emit)
+		return streamUnnestBSON(doc, pathParts, preserveEmpty, preserveScalar, &scratch.RowArena, emit)
 	case collections.DocumentFormatTemplateV1:
 		if mat == nil {
 			return fmt.Errorf("%w: template-v1 unnest requires JSON materializer", ErrUnsupportedPlan)
@@ -38,9 +40,9 @@ func streamUnnestDocument(
 		if err != nil {
 			return err
 		}
-		return streamUnnestJSON(scratch.JSONBuf, pathParts, preserveEmpty, &scratch.RowArena, emit)
+		return streamUnnestJSON(scratch.JSONBuf, pathParts, preserveEmpty, preserveScalar, &scratch.RowArena, emit)
 	default:
-		return streamUnnestJSON(doc, pathParts, preserveEmpty, &scratch.RowArena, emit)
+		return streamUnnestJSON(doc, pathParts, preserveEmpty, preserveScalar, &scratch.RowArena, emit)
 	}
 }
 
@@ -48,11 +50,28 @@ func streamUnnestJSON(
 	doc []byte,
 	pathParts []string,
 	preserveEmpty bool,
+	preserveScalar bool,
 	arena *ByteArena,
 	emit func(elem Value, idx int64) error,
 ) error {
 	raw, dt, _, err := jsonparser.Get(doc, pathParts...)
-	if err != nil || dt != jsonparser.Array {
+	if err != nil {
+		if preserveEmpty {
+			if preserveScalar {
+				return emit(MissingValue(), -1)
+			}
+			return emit(NullValue(), -1)
+		}
+		return nil
+	}
+	if dt != jsonparser.Array {
+		if preserveScalar && dt != jsonparser.Null && dt != jsonparser.NotExist {
+			v, perr := parseJSONParserValueOpts(raw, dt, arena, preserveScalar)
+			if perr != nil {
+				return perr
+			}
+			return emit(v, -1)
+		}
 		if preserveEmpty {
 			return emit(NullValue(), -1)
 		}
@@ -68,7 +87,7 @@ func streamUnnestJSON(
 			emitErr = err
 			return
 		}
-		v, perr := parseJSONParserValue(val, vdt, arena)
+		v, perr := parseJSONParserValueOpts(val, vdt, arena, preserveScalar)
 		if perr != nil {
 			emitErr = perr
 			return
@@ -86,6 +105,9 @@ func streamUnnestJSON(
 		return parseErr
 	}
 	if idx == 0 && preserveEmpty {
+		if preserveScalar {
+			return emit(MissingValue(), -1)
+		}
 		return emit(NullValue(), -1)
 	}
 	return nil
@@ -95,11 +117,28 @@ func streamUnnestBSON(
 	doc []byte,
 	pathParts []string,
 	preserveEmpty bool,
+	preserveScalar bool,
 	arena *ByteArena,
 	emit func(elem Value, idx int64) error,
 ) error {
 	rv, err := bsoncore.Document(doc).LookupErr(pathParts...)
-	if err != nil || rv.Type != bsoncore.TypeArray {
+	if err != nil {
+		if preserveEmpty {
+			if preserveScalar {
+				return emit(MissingValue(), -1)
+			}
+			return emit(NullValue(), -1)
+		}
+		return nil
+	}
+	if rv.Type != bsoncore.TypeArray {
+		if preserveScalar && rv.Type != bsoncore.TypeNull && rv.Type != bsoncore.TypeUndefined {
+			v, verr := bsonCoreValueToQueryValueOpts(rv, arena, preserveScalar)
+			if verr != nil {
+				return verr
+			}
+			return emit(v, -1)
+		}
 		if preserveEmpty {
 			return emit(NullValue(), -1)
 		}
@@ -118,12 +157,15 @@ func streamUnnestBSON(
 	}
 	if len(vals) == 0 {
 		if preserveEmpty {
+			if preserveScalar {
+				return emit(MissingValue(), -1)
+			}
 			return emit(NullValue(), -1)
 		}
 		return nil
 	}
 	for i, bv := range vals {
-		v, err := bsonCoreValueToQueryValue(bv, arena)
+		v, err := bsonCoreValueToQueryValueOpts(bv, arena, preserveScalar)
 		if err != nil {
 			return err
 		}
@@ -135,6 +177,10 @@ func streamUnnestBSON(
 }
 
 func bsonCoreValueToQueryValue(rv bsoncore.Value, arena *ByteArena) (Value, error) {
+	return bsonCoreValueToQueryValueOpts(rv, arena, true)
+}
+
+func bsonCoreValueToQueryValueOpts(rv bsoncore.Value, arena *ByteArena, mongoMode bool) (Value, error) {
 	switch rv.Type {
 	case bsoncore.TypeNull, bsoncore.TypeUndefined:
 		return NullValue(), nil
@@ -152,7 +198,13 @@ func bsonCoreValueToQueryValue(rv bsoncore.Value, arena *ByteArena) (Value, erro
 		return Float64Value(f), nil
 	case bsoncore.TypeDateTime:
 		dt, _ := rv.DateTimeOK()
-		return Int64Value(dt), nil
+		if !mongoMode {
+			return Int64Value(dt), nil
+		}
+		return DateTimeValue(dt), nil
+	case bsoncore.TypeObjectID:
+		oid, _ := rv.ObjectIDOK()
+		return ObjectIDValue(oid), nil
 	case bsoncore.TypeString:
 		s, _ := rv.StringValueOK()
 		if arena != nil {
@@ -164,15 +216,15 @@ func bsonCoreValueToQueryValue(rv bsoncore.Value, arena *ByteArena) (Value, erro
 		}
 		return StringValue(s), nil
 	case bsoncore.TypeBinary:
-		_, b, _ := rv.BinaryOK()
+		subtype, b, _ := rv.BinaryOK()
 		if arena != nil {
 			cp, err := arena.CopyBytes(b)
 			if err != nil {
 				return Value{}, err
 			}
-			return BytesValue(cp), nil
+			return BytesWithSubtypeValue(cp, subtype), nil
 		}
-		return BytesValue(bytes.Clone(b)), nil
+		return BytesWithSubtypeValue(bytes.Clone(b), subtype), nil
 	case bsoncore.TypeArray:
 		arr, _ := rv.ArrayOK()
 		vals, err := arr.Values()
@@ -181,7 +233,7 @@ func bsonCoreValueToQueryValue(rv bsoncore.Value, arena *ByteArena) (Value, erro
 		}
 		elems := make([]Value, len(vals))
 		for i, ev := range vals {
-			qv, err := bsonCoreValueToQueryValue(ev, arena)
+			qv, err := bsonCoreValueToQueryValueOpts(ev, arena, mongoMode)
 			if err != nil {
 				return Value{}, err
 			}
@@ -197,7 +249,7 @@ func bsonCoreValueToQueryValue(rv bsoncore.Value, arena *ByteArena) (Value, erro
 		kv := make([]Value, 0, len(elems)*2)
 		for _, el := range elems {
 			k := el.Key()
-			qv, err := bsonCoreValueToQueryValue(el.Value(), arena)
+			qv, err := bsonCoreValueToQueryValueOpts(el.Value(), arena, mongoMode)
 			if err != nil {
 				return Value{}, err
 			}
@@ -205,7 +257,7 @@ func bsonCoreValueToQueryValue(rv bsoncore.Value, arena *ByteArena) (Value, erro
 		}
 		return ObjectValue(kv), nil
 	default:
-		return NullValue(), nil
+		return Value{}, fmt.Errorf("%w: unsupported BSON type %s", ErrUnsupportedPlan, rv.Type)
 	}
 }
 
@@ -216,6 +268,7 @@ func decodeDocumentAsObject(
 	doc []byte,
 	mat *collections.StoredDocumentJSONMaterializer,
 	scratch *ExecutorScratch,
+	decodeExtJSON bool,
 ) (Value, error) {
 	switch format {
 	case collections.DocumentFormatBSON:
@@ -230,7 +283,7 @@ func decodeDocumentAsObject(
 			if k == "_id" {
 				hasID = true
 			}
-			qv, err := bsonCoreValueToQueryValue(el.Value(), nil)
+			qv, err := bsonCoreValueToQueryValueOpts(el.Value(), nil, decodeExtJSON)
 			if err != nil {
 				return Value{}, err
 			}
@@ -250,21 +303,21 @@ func decodeDocumentAsObject(
 		if err != nil {
 			return NullValue(), err
 		}
-		return decodeJSONBytesAsObject(id, scratch.JSONBuf)
+		return decodeJSONBytesAsObject(id, scratch.JSONBuf, decodeExtJSON)
 
 	default:
-		return decodeJSONBytesAsObject(id, doc)
+		return decodeJSONBytesAsObject(id, doc, decodeExtJSON)
 	}
 }
 
-func decodeJSONBytesAsObject(id, jsonDoc []byte) (Value, error) {
+func decodeJSONBytesAsObject(id, jsonDoc []byte, decodeExtJSON bool) (Value, error) {
 	var kv []Value
 	hasID := false
 	err := jsonparser.ObjectEach(jsonDoc, func(key, val []byte, dt jsonparser.ValueType, _ int) error {
 		if string(key) == "_id" {
 			hasID = true
 		}
-		qv, err := parseJSONParserValue(val, dt, nil)
+		qv, err := parseJSONParserValueOpts(val, dt, nil, decodeExtJSON)
 		if err != nil {
 			return err
 		}
@@ -304,6 +357,12 @@ func (cp *CompiledPlan) applyLookup(
 	}
 	foreignCol, err := cp.resolver.OpenCollection(spec.ForeignCollection)
 	if err != nil {
+		if errors.Is(err, collections.ErrCollectionNotFound) && spec.JoinKind == JoinLeftArray {
+			for i := range rows {
+				rows[i].tuple[cp.lookupAsIdx] = ArrayValue([]Value{})
+			}
+			return rows, nil
+		}
 		return nil, fmt.Errorf("%w: open foreign collection %q: %v", ErrUnsupportedPlan, spec.ForeignCollection, err)
 	}
 	if foreignCol == nil {
@@ -329,26 +388,36 @@ func (cp *CompiledPlan) applyLookup(
 		if cp.opts.NullSemantics == NullSemanticsSQL && lv.IsNullOrMissing() {
 			continue
 		}
-		h := HashValue(lv)
-		dup := false
-		for _, idx := range seenHashes[h] {
-			if ValuesEqualForGroup(uniqueKeys[idx], lv, cp.opts.NullSemantics) {
-				dup = true
-				break
+		addUniqueKey := func(k Value) {
+			h := HashValue(k)
+			for _, idx := range seenHashes[h] {
+				if ValuesEqualForGroup(uniqueKeys[idx], k, cp.opts.NullSemantics) {
+					return
+				}
 			}
-		}
-		if !dup {
 			seenHashes[h] = append(seenHashes[h], len(uniqueKeys))
-			uniqueKeys = append(uniqueKeys, lv)
+			uniqueKeys = append(uniqueKeys, k)
+		}
+		if cp.opts.NullSemantics == NullSemanticsMongo && lv.Kind == KindArray && len(lv.Elems) == 0 {
+			lv = NullValue()
+		}
+		if cp.opts.NullSemantics == NullSemanticsMongo && lv.Kind == KindArray {
+			for _, elem := range lv.Elems {
+				addUniqueKey(elem)
+			}
+		} else {
+			addUniqueKey(lv)
 		}
 	}
 
 	// Build join match index: hash -> list of (foreignKey, foreignObject).
 	type foreignMatch struct {
-		key Value
-		obj Value
+		docSeq int
+		key    Value
+		obj    Value
 	}
 	foreignMap := make(map[uint64][]foreignMatch, len(uniqueKeys))
+	nextForeignSeq := 0
 	var memUsed int64
 	for i := range rows {
 		memUsed += int64(len(rows[i].id)) + int64(len(rows[i].doc)) + int64(len(rows[i].tuple))*valueElemSize
@@ -358,12 +427,50 @@ func (cp *CompiledPlan) applyLookup(
 	}
 
 	addForeignMatch := func(k, obj Value) error {
+		nextForeignSeq++
+		seq := nextForeignSeq
+		if cp.opts.NullSemantics == NullSemanticsMongo && k.Kind == KindArray {
+			var seenForeignKeys map[uint64][]Value
+			if len(k.Elems) > 8 {
+				seenForeignKeys = make(map[uint64][]Value, len(k.Elems))
+			}
+			for ei, elem := range k.Elems {
+				h := HashValue(elem)
+				dup := false
+				if seenForeignKeys != nil {
+					for _, prev := range seenForeignKeys[h] {
+						if ValuesEqualForGroup(prev, elem, cp.opts.NullSemantics) {
+							dup = true
+							break
+						}
+					}
+					if !dup {
+						seenForeignKeys[h] = append(seenForeignKeys[h], elem)
+					}
+				} else {
+					for pi := 0; pi < ei; pi++ {
+						if ValuesEqualForGroup(k.Elems[pi], elem, cp.opts.NullSemantics) {
+							dup = true
+							break
+						}
+					}
+				}
+				if dup {
+					continue
+				}
+				memUsed += ValueApproxBytes(elem) + 32
+				if maxMem > 0 && memUsed > maxMem {
+					return ErrMemoryLimitExceeded
+				}
+				foreignMap[h] = append(foreignMap[h], foreignMatch{docSeq: seq, key: elem, obj: obj})
+			}
+		}
 		memUsed += ValueApproxBytes(k) + ValueApproxBytes(obj) + 32
 		if maxMem > 0 && memUsed > maxMem {
 			return ErrMemoryLimitExceeded
 		}
 		h := HashValue(k)
-		foreignMap[h] = append(foreignMap[h], foreignMatch{key: k, obj: obj})
+		foreignMap[h] = append(foreignMap[h], foreignMatch{docSeq: seq, key: k, obj: obj})
 		return nil
 	}
 
@@ -379,7 +486,7 @@ func (cp *CompiledPlan) applyLookup(
 	}
 
 	switch {
-	case spec.ForeignField == "_id" && foreignFmt != collections.DocumentFormatBSON:
+	case spec.ForeignField == "_id" && foreignFmt != collections.DocumentFormatBSON && cp.opts.NullSemantics != NullSemanticsMongo:
 		// Strategy 1: direct _id point lookups.
 		scratch := AcquireExecutorScratch(maxMem)
 		defer scratch.Release()
@@ -436,7 +543,7 @@ func (cp *CompiledPlan) applyLookup(
 				for fi, fn := range spec.ForeignFields {
 					var fv Value
 					if scratch.Projected[fi].Kind == collections.ProjectedScalarOther {
-						fv, err = extractStructuredFieldValue(docFmt, scratch.DocBuf, fn, mat, scratch)
+						fv, err = extractStructuredFieldValue(docFmt, scratch.DocBuf, fn, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
 						if err != nil {
 							return nil, err
 						}
@@ -447,7 +554,7 @@ func (cp *CompiledPlan) applyLookup(
 				}
 				obj = buildProjectedForeignObject(spec.ForeignFields, fVals)
 			} else {
-				obj, err = decodeDocumentAsObject(docFmt, keyBytes, scratch.DocBuf, mat, scratch)
+				obj, err = decodeDocumentAsObject(docFmt, keyBytes, scratch.DocBuf, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
 				if err != nil {
 					return nil, err
 				}
@@ -533,7 +640,7 @@ func (cp *CompiledPlan) applyLookup(
 								docLoaded = true
 							}
 							if docFound && len(scratch.DocBuf) > 0 {
-								fv, err = extractStructuredFieldValue(rowFmt, scratch.DocBuf, fn, mat, scratch)
+								fv, err = extractStructuredFieldValue(rowFmt, scratch.DocBuf, fn, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
 								if err != nil {
 									return nil, err
 								}
@@ -560,7 +667,7 @@ func (cp *CompiledPlan) applyLookup(
 					if !found {
 						continue
 					}
-					obj, err = decodeDocumentAsObject(docFmt, r.ID, scratch.DocBuf, mat, scratch)
+					obj, err = decodeDocumentAsObject(docFmt, r.ID, scratch.DocBuf, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
 					if err != nil {
 						return nil, err
 					}
@@ -622,7 +729,7 @@ func (cp *CompiledPlan) applyLookup(
 				}
 				var fk Value
 				if scratch.Projected[0].Kind == collections.ProjectedScalarOther {
-					fk, err = extractStructuredFieldValue(foreignFmt, rec.Document, spec.ForeignField, mat, scratch)
+					fk, err = extractStructuredFieldValue(foreignFmt, rec.Document, spec.ForeignField, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
 					if err != nil {
 						return err
 					}
@@ -634,12 +741,23 @@ func (cp *CompiledPlan) applyLookup(
 					continue
 				}
 				// Only retain foreign rows whose join key is needed by at least one local row!
-				fh := HashValue(fk)
 				needed := false
-				for _, idx := range seenHashes[fh] {
-					if ValuesEqualForGroup(uniqueKeys[idx], fk, cp.opts.NullSemantics) {
-						needed = true
-						break
+				checkKeyNeeded := func(cand Value) bool {
+					fh := HashValue(cand)
+					for _, idx := range seenHashes[fh] {
+						if ValuesEqualForGroup(uniqueKeys[idx], cand, cp.opts.NullSemantics) {
+							return true
+						}
+					}
+					return false
+				}
+				needed = checkKeyNeeded(fk)
+				if !needed && cp.opts.NullSemantics == NullSemanticsMongo && fk.Kind == KindArray {
+					for _, elem := range fk.Elems {
+						if checkKeyNeeded(elem) {
+							needed = true
+							break
+						}
 					}
 				}
 				if !needed {
@@ -652,7 +770,7 @@ func (cp *CompiledPlan) applyLookup(
 					for fi, fn := range spec.ForeignFields {
 						var fv Value
 						if scratch.Projected[fi+1].Kind == collections.ProjectedScalarOther {
-							fv, err = extractStructuredFieldValue(foreignFmt, rec.Document, fn, mat, scratch)
+							fv, err = extractStructuredFieldValue(foreignFmt, rec.Document, fn, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
 							if err != nil {
 								return err
 							}
@@ -663,7 +781,7 @@ func (cp *CompiledPlan) applyLookup(
 					}
 					obj = buildProjectedForeignObject(spec.ForeignFields, fVals)
 				} else {
-					obj, err = decodeDocumentAsObject(foreignFmt, rec.ID, rec.Document, mat, scratch)
+					obj, err = decodeDocumentAsObject(foreignFmt, rec.ID, rec.Document, mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
 					if err != nil {
 						return err
 					}
@@ -705,7 +823,70 @@ func (cp *CompiledPlan) applyLookup(
 			}
 		}
 		matchScratch = matchScratch[:0]
-		if cp.opts.NullSemantics != NullSemanticsSQL || !lv.IsNullOrMissing() {
+		if cp.opts.NullSemantics == NullSemanticsMongo && lv.Kind == KindArray && len(lv.Elems) == 0 {
+			lv = NullValue()
+		}
+		if cp.opts.NullSemantics == NullSemanticsMongo && lv.Kind == KindArray {
+			var seenSeqs []int
+			var seenSeqSet map[int]struct{}
+			var seenLocalKeys map[uint64][]Value
+			if len(lv.Elems) > 8 {
+				seenLocalKeys = make(map[uint64][]Value, len(lv.Elems))
+			}
+			for ei, elem := range lv.Elems {
+				h := HashValue(elem)
+				dup := false
+				if seenLocalKeys != nil {
+					for _, prev := range seenLocalKeys[h] {
+						if ValuesEqualForGroup(prev, elem, cp.opts.NullSemantics) {
+							dup = true
+							break
+						}
+					}
+					if !dup {
+						seenLocalKeys[h] = append(seenLocalKeys[h], elem)
+					}
+				} else {
+					for pi := 0; pi < ei; pi++ {
+						if ValuesEqualForGroup(lv.Elems[pi], elem, cp.opts.NullSemantics) {
+							dup = true
+							break
+						}
+					}
+				}
+				if dup {
+					continue
+				}
+				for _, m := range foreignMap[h] {
+					if ValuesEqualForGroup(m.key, elem, cp.opts.NullSemantics) {
+						if seenSeqSet != nil {
+							if _, ok := seenSeqSet[m.docSeq]; !ok {
+								seenSeqSet[m.docSeq] = struct{}{}
+								matchScratch = append(matchScratch, m.obj)
+							}
+						} else {
+							already := false
+							for _, s := range seenSeqs {
+								if s == m.docSeq {
+									already = true
+									break
+								}
+							}
+							if !already {
+								seenSeqs = append(seenSeqs, m.docSeq)
+								if len(seenSeqs) > 8 {
+									seenSeqSet = make(map[int]struct{}, len(seenSeqs)*2)
+									for _, s := range seenSeqs {
+										seenSeqSet[s] = struct{}{}
+									}
+								}
+								matchScratch = append(matchScratch, m.obj)
+							}
+						}
+					}
+				}
+			}
+		} else if cp.opts.NullSemantics != NullSemanticsSQL || !lv.IsNullOrMissing() {
 			h := HashValue(lv)
 			for _, m := range foreignMap[h] {
 				if ValuesEqualForGroup(m.key, lv, cp.opts.NullSemantics) {
@@ -871,6 +1052,7 @@ func extractStructuredFieldValue(
 	fieldPath string,
 	mat *collections.StoredDocumentJSONMaterializer,
 	scratch *ExecutorScratch,
+	decodeExtJSON bool,
 ) (Value, error) {
 	if len(rawDoc) == 0 {
 		return MissingValue(), nil
@@ -884,7 +1066,7 @@ func extractStructuredFieldValue(
 		if err != nil {
 			return MissingValue(), nil
 		}
-		return bsonCoreValueToQueryValue(rv, &scratch.RowArena)
+		return bsonCoreValueToQueryValueOpts(rv, &scratch.RowArena, decodeExtJSON)
 	}
 	jsonDoc := rawDoc
 	if format == collections.DocumentFormatTemplateV1 {
@@ -906,5 +1088,5 @@ func extractStructuredFieldValue(
 		}
 		return Value{}, err
 	}
-	return parseJSONParserValue(val, dt, &scratch.RowArena)
+	return parseJSONParserValueOpts(val, dt, &scratch.RowArena, decodeExtJSON)
 }

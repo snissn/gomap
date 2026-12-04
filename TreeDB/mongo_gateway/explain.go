@@ -115,7 +115,7 @@ func (s *Server) explainResponse(ctx context.Context, command wire.Document, cur
 	case "distinct":
 		return s.explainDistinctResponse(ctx, inner, outerDB, verbosity)
 	case "aggregate":
-		return s.explainAggregateResponse(ctx, inner, outerDB, verbosity)
+		return s.explainAggregateResponse(ctx, inner, outerDB, verbosity, cursorOwner)
 	default:
 		return commandError(commandCodeBadValue, "BadValue", "Mongo gateway explain command is not dispatched")
 	}
@@ -302,7 +302,7 @@ func (s *Server) explainDistinctResponse(ctx context.Context, command wire.Docum
 	})
 }
 
-func (s *Server) explainAggregateResponse(ctx context.Context, command wire.Document, outerDB, verbosity string) (wire.Document, error) {
+func (s *Server) explainAggregateResponse(ctx context.Context, command wire.Document, outerDB, verbosity string, cursorOwner int64) (wire.Document, error) {
 	if doc, rejected, err := rejectUnsupportedReadConcern(command); rejected {
 		return doc, err
 	}
@@ -329,6 +329,31 @@ func (s *Server) explainAggregateResponse(ctx context.Context, command wire.Docu
 		return commandError(commandCodeBadValue, "BadValue", err.Error())
 	} else if _, err := normalizeBatchSize(int(batchSize), set, defaultCursorBatchSize); err != nil {
 		return commandError(commandCodeBadValue, "BadValue", err.Error())
+	}
+	if aggregatePipelineNeedsQueryIR(pipeline) {
+		if s.clusterSubmitterConfigured() {
+			return commandError(commandCodeBadValue, "BadValue", "Mongo gateway explain is disabled in cluster mode until routed reads are supported")
+		}
+		if s.Collections == nil {
+			return commandError(commandCodeBadValue, "BadValue", "Mongo gateway collection manager is not configured")
+		}
+		name, err := gatewayCollectionName(db, collection)
+		if err != nil {
+			return commandError(commandCodeBadValue, "BadValue", err.Error())
+		}
+		compiled, err := s.compileMongoAggregatePipeline(db, collection, name, pipeline, cursorOwner)
+		if err != nil {
+			if errors.Is(err, errAggregateUnauthorized) {
+				return commandError(13, "Unauthorized", err.Error())
+			}
+			return commandError(commandCodeBadValue, "BadValue", err.Error())
+		}
+		col, err := s.openCollectionCached(name)
+		missing := errors.Is(err, collections.ErrCollectionNotFound)
+		if err != nil && !missing {
+			return commandError(commandCodeBadValue, "BadValue", err.Error())
+		}
+		return s.buildExplainQueryIRResponse(ctx, db, collection, col, missing, compiled, verbosity)
 	}
 	stages, err := parseAggregateStages(pipeline)
 	if err != nil {

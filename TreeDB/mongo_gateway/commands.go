@@ -1965,6 +1965,7 @@ type mongoUpdateItem struct {
 	multi                 bool
 	id                    bson.RawValue
 	plan                  findPlan
+	elemMatchPreds        []positionalElemMatchPredicate
 	exactID               bool
 	selector              *Server
 	budget                *mongoWriteBudget
@@ -2177,6 +2178,16 @@ func (b *mongoWriteBudget) refundTargets(count int) {
 	}
 }
 
+func (b *mongoWriteBudget) refundTargetKey(keyBytes int) {
+	if b == nil {
+		return
+	}
+	b.targetsRemaining++
+	if keyBytes > 0 {
+		b.retainedKeyBytesRemaining += keyBytes
+	}
+}
+
 func (b *mongoWriteBudget) reserveError() error {
 	if b == nil {
 		return nil
@@ -2371,6 +2382,13 @@ func (s *Server) runMongoUpdateCommand(name string, col *collections.Collection,
 }
 
 func (s *Server) runMongoUpdateItem(name string, col *collections.Collection, update mongoUpdateItem) (int32, int32, bool, error) {
+	if len(update.elemMatchPreds) > 0 {
+		if update.multi {
+			return s.runPositionalElemMatchUpdateMany(col, update)
+		}
+		matched, modified, err := s.runPositionalElemMatchUpdateOne(col, update)
+		return boolToInt32(matched), boolToInt32(modified), false, err
+	}
 	if update.exactID {
 		if err := update.budget.reserveTarget(); err != nil {
 			return 0, 0, false, err
@@ -2656,11 +2674,27 @@ func parseMongoUpdateItemInto(index int, update wire.Document, keyBuf []byte, fi
 			return mongoUpdateItem{}, mongoUpdateParseError{code: commandCodeFailedToParse, codeName: "FailedToParse", message: fmt.Sprintf("updates[%d]: %v", index, err)}
 		}
 	}
+	var elemMatchPreds []positionalElemMatchPredicate
+	var rawUpdateForPos wire.Document
+	if scannedOK && hasU {
+		if uDoc, ok := uVal.DocumentOK(); ok {
+			rawUpdateForPos = wire.Document(uDoc)
+		}
+	} else if uDoc, ok := bson.Raw(update).Lookup("u").DocumentOK(); ok {
+		rawUpdateForPos = wire.Document(uDoc)
+	}
+	if bytes.Contains(rawUpdateForPos, []byte(".$")) && updateDocumentHasPositionalOp(rawUpdateForPos) {
+		var emErr error
+		filter, elemMatchPreds, emErr = extractPositionalElemMatchFromFilter(filter)
+		if emErr != nil {
+			return mongoUpdateItem{}, mongoUpdateParseError{code: commandCodeBadValue, codeName: "BadValue", message: fmt.Sprintf("updates[%d]: %v", index, emErr)}
+		}
+	}
 	// Keep the long-standing scalar _id path allocation-light. Operator documents
 	// deliberately fall through to the find parser: {_id: {$eq: ...}} is an
 	// operator predicate, not an embedded-document _id.
 	id, directErr := idEqualityFilterValue(filter, "update")
-	directID := directErr == nil && !mongoIDOperatorDocument(id)
+	directID := len(elemMatchPreds) == 0 && directErr == nil && !mongoIDOperatorDocument(id)
 	var plan findPlan
 	if !directID {
 		plan, err = parseFindPlan(nil, filter)
@@ -2670,7 +2704,9 @@ func parseMongoUpdateItemInto(index int, update wire.Document, keyBuf []byte, fi
 		if err := validateMongoWritePlan(plan); err != nil {
 			return mongoUpdateItem{}, mongoUpdateParseError{code: commandCodeBadValue, codeName: "BadValue", message: fmt.Sprintf("updates[%d]: %v", index, err)}
 		}
-		id, directID = simplePrimaryEqualityFindValue(plan)
+		if len(elemMatchPreds) == 0 {
+			id, directID = simplePrimaryEqualityFindValue(plan)
+		}
 	}
 	if scannedOK {
 		if hasMulti {
@@ -2696,6 +2732,9 @@ func parseMongoUpdateItemInto(index int, update wire.Document, keyBuf []byte, fi
 		if err != nil {
 			return mongoUpdateItem{}, mongoUpdateParseError{code: commandCodeFailedToParse, codeName: "FailedToParse", message: fmt.Sprintf("updates[%d]: %v", index, err)}
 		}
+	}
+	if upsert && len(elemMatchPreds) > 0 {
+		return mongoUpdateItem{}, mongoUpdateParseError{code: commandCodeBadValue, codeName: "BadValue", message: fmt.Sprintf("updates[%d]: Mongo gateway update does not support $elemMatch with upsert", index)}
 	}
 	if upsert && !directID {
 		return mongoUpdateItem{}, mongoUpdateParseError{code: commandCodeBadValue, codeName: "BadValue", message: fmt.Sprintf("updates[%d]: Mongo gateway update upsert requires an exact _id equality filter", index)}
@@ -2737,6 +2776,7 @@ func parseMongoUpdateItemInto(index int, update wire.Document, keyBuf []byte, fi
 			multi:                 multi,
 			id:                    id,
 			plan:                  plan,
+			elemMatchPreds:        elemMatchPreds,
 			exactID:               directID,
 		}, nil
 	}
@@ -2767,6 +2807,9 @@ func parseMongoUpdateItemInto(index int, update wire.Document, keyBuf []byte, fi
 		if multi && mutation.replace != nil {
 			return mongoUpdateItem{}, mongoUpdateParseError{code: commandCodeBadValue, codeName: "BadValue", message: fmt.Sprintf("updates[%d]: Mongo gateway multi update does not support replacement-style updates", index)}
 		}
+		if err := validatePositionalUpdateAgainstFilter(mutation, plan, elemMatchPreds, upsert); err != nil {
+			return mongoUpdateItem{}, mongoUpdateParseError{code: commandCodeBadValue, codeName: "BadValue", message: fmt.Sprintf("updates[%d]: %v", index, err)}
+		}
 	}
 	return mongoUpdateItem{
 		index:           index,
@@ -2782,6 +2825,7 @@ func parseMongoUpdateItemInto(index int, update wire.Document, keyBuf []byte, fi
 		multi:           multi,
 		id:              id,
 		plan:            plan,
+		elemMatchPreds:  elemMatchPreds,
 		exactID:         directID,
 	}, nil
 }
@@ -3185,7 +3229,7 @@ func applyMongoUpdateToStoredDocument(col *collections.Collection, materializer 
 			updated, changed, err = applySetUpdate(raw, update.updateDoc)
 		}
 	} else {
-		updated, changed, err = applyMongoMutation(raw, update.mutation)
+		updated, changed, err = applyMongoMutationWithContext(raw, update.mutation, false, update.plan, update.elemMatchPreds)
 	}
 	if err != nil {
 		return nil, false, fmt.Errorf("updates[%d]: %w", update.index, err)
@@ -7958,6 +8002,7 @@ type mongoMutation struct {
 	unset                 []string
 	push, addToSet        []mongoMutationArrayField
 	pull, pullAll         []mongoMutationArrayField
+	positional            []positionalUpdateOp
 	replace               wire.Document
 }
 
@@ -8033,7 +8078,8 @@ func parseMongoMutation(update wire.Document) (mongoMutation, error) {
 		}
 		return mongoMutationForEachRawElement(opValue.Data, func(item bsoncore.Element) error {
 			name := string(item.KeyBytes())
-			if err := validateMongoMutationPath(name); err != nil {
+			arrayPath, posKind, subPath, err := parsePositionalPath(name)
+			if err != nil {
 				return err
 			}
 			if _, ok := seen[name]; ok {
@@ -8053,6 +8099,38 @@ func parseMongoMutation(update wire.Document) (mongoMutation, error) {
 			}
 			if err := value.Validate(); err != nil {
 				return err
+			}
+			if posKind != positionalNone {
+				var popKind positionalOpKind
+				switch op {
+				case "$set":
+					popKind = positionalOpSet
+				case "$inc":
+					if !mongoMutationNumeric(value) {
+						return fmt.Errorf("Mongo gateway $inc field %q must be numeric", name)
+					}
+					popKind = positionalOpInc
+				case "$unset":
+					popKind = positionalOpUnset
+				default:
+					return fmt.Errorf("Mongo gateway update operator %q does not support positional path %q", op, name)
+				}
+				arrayKey := strings.Join(arrayPath, ".")
+				for _, existing := range mutation.positional {
+					if existing.arrayKey == arrayKey && existing.kind != posKind {
+						return fmt.Errorf("Mongo gateway update cannot mix '$' and '$[]' positional operators on array %q", arrayKey)
+					}
+				}
+				mutation.positional = append(mutation.positional, positionalUpdateOp{
+					op:        popKind,
+					rawPath:   name,
+					arrayPath: arrayPath,
+					arrayKey:  arrayKey,
+					kind:      posKind,
+					subPath:   subPath,
+					value:     cloneBSONRawValue(value),
+				})
+				return nil
 			}
 			switch op {
 			case "$set":

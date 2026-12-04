@@ -261,7 +261,7 @@ func (cp *CompiledPlan) execCoveringIndex(ctx context.Context, stats *ExecutionS
 					if !inc.IsNullOrMissing() {
 						if cur.IsNullOrMissing() {
 							dst[info.keyCount+ai] = inc
-						} else if cmp, ok := CompareValues(inc, cur, NullSemanticsMongo); ok && cmp < 0 {
+						} else if cmp, ok := CompareValues(inc, cur, cp.opts.NullSemantics); ok && cmp < 0 {
 							dst[info.keyCount+ai] = inc
 						}
 					}
@@ -269,7 +269,7 @@ func (cp *CompiledPlan) execCoveringIndex(ctx context.Context, stats *ExecutionS
 					if !inc.IsNullOrMissing() {
 						if cur.IsNullOrMissing() {
 							dst[info.keyCount+ai] = inc
-						} else if cmp, ok := CompareValues(inc, cur, NullSemanticsMongo); ok && cmp > 0 {
+						} else if cmp, ok := CompareValues(inc, cur, cp.opts.NullSemantics); ok && cmp > 0 {
 							dst[info.keyCount+ai] = inc
 						}
 					}
@@ -386,6 +386,9 @@ func (cp *CompiledPlan) execTextBM25F(ctx context.Context, stats *ExecutionStats
 	stats.RowsExamined = int64(len(resp.Results))
 	stats.PrimaryDocsRead = int64(resp.Stats.DocumentsFetched)
 	stats.FullDocsMaterialized = int64(resp.Stats.DocumentsFetched)
+	if cp.opts.MaxScanDocs > 0 && int64(len(resp.Results)) > cp.opts.MaxScanDocs {
+		return nil, ErrScanLimitExceeded
+	}
 
 	hits := make([]searchHitDoc, len(resp.Results))
 	for i, r := range resp.Results {
@@ -567,13 +570,16 @@ func (cp *CompiledPlan) processSearchHits(ctx context.Context, hits []searchHitD
 			}
 			for pi := range cp.projectedFields {
 				if scratch.Projected[pi].Kind == collections.ProjectedScalarOther {
-					v, err := extractStructuredFieldValue(docFmt, h.doc, cp.projectedFields[pi], mat, scratch)
+					v, err := extractStructuredFieldValue(docFmt, h.doc, cp.projectedFields[pi], mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
 					if err != nil {
 						return nil, err
 					}
 					scratch.Tuple[pi] = v
 				} else {
 					scratch.Tuple[pi] = ValueFromProjectedScalar(scratch.Projected[pi])
+					if cp.opts.NullSemantics == NullSemanticsMongo && scratch.Tuple[pi].Kind == KindMissing && cp.projectedFields[pi] == "_id" && len(h.id) > 0 {
+						scratch.Tuple[pi] = StringBytesValue(h.id)
+					}
 				}
 			}
 		}
@@ -592,7 +598,7 @@ func (cp *CompiledPlan) processSearchHits(ctx context.Context, hits []searchHitD
 			for k, pp := range cp.preProject {
 				savedPreProject[k] = scratch.Tuple[pp.slotIdx]
 			}
-			err := streamUnnestDocument(docFmt, h.doc, unnestParts, cp.plan.Unnest.PreserveEmpty, mat, scratch, func(elem Value, idx int64) error {
+			err := streamUnnestDocument(docFmt, h.doc, unnestParts, cp.plan.Unnest.PreserveEmpty, cp.opts.NullSemantics == NullSemanticsMongo, mat, scratch, func(elem Value, idx int64) error {
 				for k, pp := range cp.preProject {
 					scratch.Tuple[pp.slotIdx] = savedPreProject[k]
 				}
@@ -842,7 +848,7 @@ func (cp *CompiledPlan) execLateMaterializedTopN(ctx context.Context, stats *Exe
 								return nil, mErr
 							}
 						}
-						v, sErr := extractStructuredFieldValue(rowFmt, scratch.DocBuf, cp.lateMatScanFields[pi], mat, scratch)
+						v, sErr := extractStructuredFieldValue(rowFmt, scratch.DocBuf, cp.lateMatScanFields[pi], mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
 						if sErr != nil {
 							return nil, sErr
 						}
@@ -942,6 +948,9 @@ func (cp *CompiledPlan) execLateMaterializedTopN(ctx context.Context, stats *Exe
 					break
 				}
 				localScanned++
+				if cp.opts.MaxScanDocs > 0 && scanCount.Add(1) > cp.opts.MaxScanDocs {
+					return ErrScanLimitExceeded
+				}
 				clear(scratch.Tuple)
 				if proj != nil {
 					if _, err := proj.Extract(rec.Document, scratch.Projected[:len(cp.lateMatScanFields)]); err != nil {
@@ -956,13 +965,16 @@ func (cp *CompiledPlan) execLateMaterializedTopN(ctx context.Context, stats *Exe
 									return mErr
 								}
 							}
-							v, sErr := extractStructuredFieldValue(docFmt, rec.Document, cp.lateMatScanFields[pi], mat, scratch)
+							v, sErr := extractStructuredFieldValue(docFmt, rec.Document, cp.lateMatScanFields[pi], mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
 							if sErr != nil {
 								return sErr
 							}
 							scratch.Tuple[pi] = v
 						} else {
 							scratch.Tuple[pi] = ValueFromProjectedScalar(scratch.Projected[pi])
+							if cp.opts.NullSemantics == NullSemanticsMongo && scratch.Tuple[pi].Kind == KindMissing && cp.projectedFields[pi] == "_id" && len(rec.ID) > 0 {
+								scratch.Tuple[pi] = StringBytesValue(rec.ID)
+							}
 						}
 					}
 				}
@@ -989,7 +1001,9 @@ func (cp *CompiledPlan) execLateMaterializedTopN(ctx context.Context, stats *Exe
 				}
 				scratch.RowArena.Reset()
 			}
-			scanCount.Add(localScanned)
+			if cp.opts.MaxScanDocs <= 0 {
+				scanCount.Add(localScanned)
+			}
 			mu.Lock()
 			if workerID >= 0 && workerID < len(workerHeaps) {
 				workerHeaps[workerID] = localHeap
@@ -1107,13 +1121,16 @@ func (cp *CompiledPlan) execLateMaterializedTopN(ctx context.Context, stats *Exe
 							return nil, err
 						}
 					}
-					v, err := extractStructuredFieldValue(rowFmt, scratch.DocBuf, cp.projectedFields[pi], mat, scratch)
+					v, err := extractStructuredFieldValue(rowFmt, scratch.DocBuf, cp.projectedFields[pi], mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
 					if err != nil {
 						return nil, err
 					}
 					scratch.Tuple[pi] = v
 				} else {
 					scratch.Tuple[pi] = ValueFromProjectedScalar(scratch.Projected[pi])
+					if cp.opts.NullSemantics == NullSemanticsMongo && scratch.Tuple[pi].Kind == KindMissing && cp.projectedFields[pi] == "_id" && len(wid) > 0 {
+						scratch.Tuple[pi] = StringBytesValue(wid)
+					}
 				}
 			}
 		}
@@ -1222,7 +1239,7 @@ func (cp *CompiledPlan) execIndexedRowScan(ctx context.Context, stats *Execution
 							return mErr
 						}
 					}
-					v, sErr := extractStructuredFieldValue(rowFmt, scratch.DocBuf, cp.projectedFields[pi], mat, scratch)
+					v, sErr := extractStructuredFieldValue(rowFmt, scratch.DocBuf, cp.projectedFields[pi], mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
 					if sErr != nil {
 						return sErr
 					}
@@ -1481,13 +1498,16 @@ func (cp *CompiledPlan) execParallelProjectedScan(ctx context.Context, stats *Ex
 				}
 				for pi := range cp.projectedFields {
 					if scratch.Projected[pi].Kind == collections.ProjectedScalarOther {
-						v, err := extractStructuredFieldValue(docFmt, rec.Document, cp.projectedFields[pi], mat, scratch)
+						v, err := extractStructuredFieldValue(docFmt, rec.Document, cp.projectedFields[pi], mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
 						if err != nil {
 							return err
 						}
 						scratch.Tuple[pi] = v
 					} else {
 						scratch.Tuple[pi] = ValueFromProjectedScalar(scratch.Projected[pi])
+						if cp.opts.NullSemantics == NullSemanticsMongo && scratch.Tuple[pi].Kind == KindMissing && cp.projectedFields[pi] == "_id" && len(rec.ID) > 0 {
+							scratch.Tuple[pi] = StringBytesValue(rec.ID)
+						}
 					}
 				}
 			}
@@ -1508,7 +1528,7 @@ func (cp *CompiledPlan) execParallelProjectedScan(ctx context.Context, stats *Ex
 				for k, pp := range cp.preProject {
 					savedPreProject[k] = scratch.Tuple[pp.slotIdx]
 				}
-				err = streamUnnestDocument(docFmt, rec.Document, unnestParts, cp.plan.Unnest.PreserveEmpty, mat, scratch, func(elem Value, idx int64) error {
+				err = streamUnnestDocument(docFmt, rec.Document, unnestParts, cp.plan.Unnest.PreserveEmpty, cp.opts.NullSemantics == NullSemanticsMongo, mat, scratch, func(elem Value, idx int64) error {
 					if canEarlyStop && emitCount.Load() >= earlyStopTarget {
 						return errUnnestEarlyStop
 					}
@@ -1711,7 +1731,7 @@ func (cp *CompiledPlan) execParallelGroupBy(
 								break
 							}
 						}
-						v, sErr := extractStructuredFieldValue(docFmt, rec.Document, cp.projectedFields[pi], mat, scratch)
+						v, sErr := extractStructuredFieldValue(docFmt, rec.Document, cp.projectedFields[pi], mat, scratch, cp.opts.NullSemantics == NullSemanticsMongo)
 						if sErr != nil {
 							scanErr = sErr
 							break
@@ -1719,6 +1739,9 @@ func (cp *CompiledPlan) execParallelGroupBy(
 						scratch.Tuple[pi] = v
 					} else {
 						scratch.Tuple[pi] = ValueFromProjectedScalar(scratch.Projected[pi])
+						if cp.opts.NullSemantics == NullSemanticsMongo && scratch.Tuple[pi].Kind == KindMissing && cp.projectedFields[pi] == "_id" && len(rec.ID) > 0 {
+							scratch.Tuple[pi] = StringBytesValue(rec.ID)
+						}
 					}
 				}
 				if scanErr != nil {

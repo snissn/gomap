@@ -103,6 +103,9 @@ func (s *Server) findAndModifyResponse(ctx context.Context, command wire.Documen
 	if err != nil {
 		return mongoUpdateParseCommandError(err)
 	}
+	if len(item.elemMatchPreds) > 0 {
+		return commandError(commandCodeBadValue, "BadValue", "Mongo gateway findAndModify does not support $elemMatch filter predicates")
+	}
 	if sortSpec.field != "" || len(sortSpec.terms) > 0 {
 		item.plan.sort = sortSpec
 		item.plan = finalizeFindPlan(item.plan)
@@ -223,7 +226,7 @@ func findAndModifyUpdatedImage(col *collections.Collection, item mongoUpdateItem
 	} else if item.pureSet {
 		updated, _, err = applySetUpdate(before, item.updateDoc)
 	} else {
-		updated, _, err = applyMongoMutation(before, item.mutation)
+		updated, _, err = applyMongoMutationWithContext(before, item.mutation, false, item.plan, item.elemMatchPreds)
 	}
 	if err != nil {
 		return nil, err
@@ -419,7 +422,7 @@ func (s *Server) findAndModifyExisting(col *collections.Collection, item mongoUp
 		} else if item.pureSet {
 			updated, changed, err = applySetUpdate(raw, item.updateDoc)
 		} else {
-			updated, changed, err = applyMongoMutation(raw, item.mutation)
+			updated, changed, err = applyMongoMutationWithContext(raw, item.mutation, false, item.plan, item.elemMatchPreds)
 		}
 		if err != nil {
 			return nil, false, err

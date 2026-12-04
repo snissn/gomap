@@ -3,9 +3,11 @@ package query
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/hex"
 	"fmt"
 	"math"
 	"strconv"
+	"time"
 	"unsafe"
 
 	"github.com/snissn/gomap/TreeDB/collections"
@@ -25,6 +27,8 @@ const (
 	KindBytes
 	KindArray
 	KindObject
+	KindDateTime
+	KindObjectID
 )
 
 // String returns the human-readable name of k.
@@ -48,6 +52,10 @@ func (k ValueKind) String() string {
 		return "array"
 	case KindObject:
 		return "object"
+	case KindDateTime:
+		return "datetime"
+	case KindObjectID:
+		return "objectid"
 	default:
 		return fmt.Sprintf("unknown(%d)", k)
 	}
@@ -78,6 +86,16 @@ func BoolValue(b bool) Value { return Value{Kind: KindBool, Bool: b} }
 // Int64Value returns a KindInt64 Value.
 func Int64Value(n int64) Value { return Value{Kind: KindInt64, I64: n} }
 
+// DateTimeValue returns a KindDateTime Value (milliseconds since Unix epoch).
+func DateTimeValue(ms int64) Value { return Value{Kind: KindDateTime, I64: ms} }
+
+// ObjectIDValue returns a KindObjectID Value (12-byte BSON ObjectID).
+func ObjectIDValue(oid [12]byte) Value {
+	b := make([]byte, 12)
+	copy(b, oid[:])
+	return Value{Kind: KindObjectID, Bytes: b}
+}
+
 // Float64Value returns a KindFloat64 Value.
 func Float64Value(f float64) Value { return Value{Kind: KindFloat64, F64: f} }
 
@@ -94,6 +112,9 @@ func StringBytesValue(b []byte) Value { return Value{Kind: KindString, Bytes: b}
 
 // BytesValue returns a KindBytes Value referencing b without copying.
 func BytesValue(b []byte) Value { return Value{Kind: KindBytes, Bytes: b} }
+func BytesWithSubtypeValue(b []byte, subtype byte) Value {
+	return Value{Kind: KindBytes, I64: int64(subtype), Bytes: b}
+}
 
 // ArrayValue returns a KindArray Value wrapping elems.
 func ArrayValue(elems []Value) Value { return Value{Kind: KindArray, Elems: elems} }
@@ -268,6 +289,10 @@ func ValueToAny(v Value) any {
 		return v.Bool
 	case KindInt64:
 		return v.I64
+	case KindDateTime:
+		return time.UnixMilli(v.I64).UTC()
+	case KindObjectID:
+		return hex.EncodeToString(v.Bytes)
 	case KindFloat64:
 		return v.F64
 	case KindString:
@@ -332,10 +357,19 @@ func ValueFromAny(v any) Value {
 // Missing and Null share rank 1 (Missing == Null in MongoDB).
 // Int64 and Float64 share rank 2 (all BSON numbers compare numerically).
 func bsonTypeRank(k ValueKind) uint8 {
+	return bsonTypeRankWith(k, NullSemanticsSQL)
+}
+
+func bsonTypeRankWith(k ValueKind, semantics NullSemantics) uint8 {
 	switch k {
 	case KindMissing, KindNull:
 		return 1
 	case KindInt64, KindFloat64:
+		return 2
+	case KindDateTime:
+		if semantics == NullSemanticsMongo {
+			return 9
+		}
 		return 2
 	case KindString:
 		return 3
@@ -345,10 +379,12 @@ func bsonTypeRank(k ValueKind) uint8 {
 		return 5
 	case KindBytes:
 		return 6
-	case KindBool:
+	case KindObjectID:
 		return 7
-	default:
+	case KindBool:
 		return 8
+	default:
+		return 10
 	}
 }
 
@@ -397,7 +433,9 @@ func compareInt64Float64(i int64, f float64) int {
 }
 
 func compareNumbers(a, b Value) int {
-	if a.Kind == KindInt64 && b.Kind == KindInt64 {
+	aInt := a.Kind == KindInt64 || a.Kind == KindDateTime
+	bInt := b.Kind == KindInt64 || b.Kind == KindDateTime
+	if aInt && bInt {
 		if a.I64 < b.I64 {
 			return -1
 		}
@@ -406,10 +444,10 @@ func compareNumbers(a, b Value) int {
 		}
 		return 0
 	}
-	if a.Kind == KindInt64 && b.Kind == KindFloat64 {
+	if aInt && b.Kind == KindFloat64 {
 		return compareInt64Float64(a.I64, b.F64)
 	}
-	if a.Kind == KindFloat64 && b.Kind == KindInt64 {
+	if a.Kind == KindFloat64 && bInt {
 		return -compareInt64Float64(b.I64, a.F64)
 	}
 	af, bf := a.F64, b.F64
@@ -449,8 +487,8 @@ func CompareValues(a, b Value, semantics NullSemantics) (int, bool) {
 		}
 	}
 
-	ra := bsonTypeRank(a.Kind)
-	rb := bsonTypeRank(b.Kind)
+	ra := bsonTypeRankWith(a.Kind, semantics)
+	rb := bsonTypeRankWith(b.Kind, semantics)
 	if ra != rb {
 		if ra < rb {
 			return -1, true
@@ -470,10 +508,29 @@ func CompareValues(a, b Value, semantics NullSemantics) (int, bool) {
 		if len(b.Elems) < n {
 			n = len(b.Elems)
 		}
-		for i := 0; i < n; i++ {
-			c, ok := CompareValues(a.Elems[i], b.Elems[i], NullSemanticsMongo)
-			if !ok || c != 0 {
-				return c, true
+		if semantics == NullSemanticsMongo {
+			for i := 0; i+1 < n; i += 2 {
+				vra := bsonTypeRankWith(a.Elems[i+1].Kind, NullSemanticsMongo)
+				vrb := bsonTypeRankWith(b.Elems[i+1].Kind, NullSemanticsMongo)
+				if vra != vrb {
+					if vra < vrb {
+						return -1, true
+					}
+					return 1, true
+				}
+				if c := bytes.Compare(a.Elems[i].Bytes, b.Elems[i].Bytes); c != 0 {
+					return c, true
+				}
+				c, ok := CompareValues(a.Elems[i+1], b.Elems[i+1], NullSemanticsMongo)
+				if !ok || c != 0 {
+					return c, true
+				}
+			}
+		} else {
+			for i := 0; i < n; i++ {
+				if c := compareNestedValues(a.Elems[i], b.Elems[i], semantics); c != 0 {
+					return c, true
+				}
 			}
 		}
 		if len(a.Elems) < len(b.Elems) {
@@ -489,8 +546,7 @@ func CompareValues(a, b Value, semantics NullSemantics) (int, bool) {
 			n = len(b.Elems)
 		}
 		for i := 0; i < n; i++ {
-			c, ok := CompareValues(a.Elems[i], b.Elems[i], NullSemanticsMongo)
-			if !ok || c != 0 {
+			if c := compareNestedValues(a.Elems[i], b.Elems[i], semantics); c != 0 {
 				return c, true
 			}
 		}
@@ -502,8 +558,26 @@ func CompareValues(a, b Value, semantics NullSemantics) (int, bool) {
 		}
 		return 0, true
 	case 6:
+		if semantics == NullSemanticsMongo {
+			if len(a.Bytes) != len(b.Bytes) {
+				if len(a.Bytes) < len(b.Bytes) {
+					return -1, true
+				}
+				return 1, true
+			}
+			if a.I64 != b.I64 {
+				if a.I64 < b.I64 {
+					return -1, true
+				}
+				return 1, true
+			}
+		}
 		return bytes.Compare(a.Bytes, b.Bytes), true
 	case 7:
+		return bytes.Compare(a.Bytes, b.Bytes), true
+	case 9:
+		return compareNumbers(a, b), true
+	case 8:
 		if a.Bool == b.Bool {
 			return 0, true
 		}
@@ -516,8 +590,59 @@ func CompareValues(a, b Value, semantics NullSemantics) (int, bool) {
 	}
 }
 
+func compareNestedValues(a, b Value, semantics NullSemantics) int {
+	aNull := a.IsNullOrMissing()
+	bNull := b.IsNullOrMissing()
+	if aNull || bNull {
+		if aNull && bNull {
+			return 0
+		}
+		if aNull {
+			return -1
+		}
+		return 1
+	}
+	c, _ := CompareValues(a, b, semantics)
+	return c
+}
+
 // CompareForSort returns a total deterministic ordering for ORDER BY.
+func mongoSortKey(v Value, desc bool) Value {
+	if v.Kind != KindArray || len(v.Elems) == 0 {
+		return v
+	}
+	best := v.Elems[0]
+	for _, e := range v.Elems[1:] {
+		c, _ := CompareValues(e, best, NullSemanticsMongo)
+		if (!desc && c < 0) || (desc && c > 0) {
+			best = e
+		}
+	}
+	return best
+}
+
 func CompareForSort(a, b Value, semantics NullSemantics, desc, nullsLast bool) int {
+	if semantics == NullSemanticsMongo {
+		a = mongoSortKey(a, desc)
+		b = mongoSortKey(b, desc)
+		aEmpty := a.Kind == KindArray && len(a.Elems) == 0
+		bEmpty := b.Kind == KindArray && len(b.Elems) == 0
+		if aEmpty || bEmpty {
+			if aEmpty && bEmpty {
+				return 0
+			}
+			if aEmpty {
+				if desc {
+					return 1
+				}
+				return -1
+			}
+			if desc {
+				return -1
+			}
+			return 1
+		}
+	}
 	aNull := a.IsNullOrMissing()
 	bNull := b.IsNullOrMissing()
 	if aNull && bNull {
@@ -535,7 +660,7 @@ func CompareForSort(a, b Value, semantics NullSemantics, desc, nullsLast bool) i
 		}
 		return 1
 	}
-	cmp, _ := CompareValues(a, b, NullSemanticsMongo)
+	cmp, _ := CompareValues(a, b, semantics)
 	if desc {
 		return -cmp
 	}
@@ -552,7 +677,7 @@ func ValuesEqualForGroup(a, b Value, semantics NullSemantics) bool {
 	if a.IsNullOrMissing() || b.IsNullOrMissing() {
 		return false
 	}
-	c, ok := CompareValues(a, b, NullSemanticsMongo)
+	c, ok := CompareValues(a, b, semantics)
 	return ok && c == 0
 }
 
@@ -571,10 +696,14 @@ func HashValue(v Value) uint64 {
 			buf[1] = 1
 		}
 		return xxh3.Hash(buf[:2])
-	case KindInt64:
+	case KindInt64, KindDateTime:
 		buf[0] = 2
 		binary.LittleEndian.PutUint64(buf[1:9], uint64(v.I64))
 		return xxh3.Hash(buf[:9])
+	case KindObjectID:
+		buf[0] = 8
+		n := copy(buf[1:], v.Bytes)
+		return xxh3.Hash(buf[:1+n])
 	case KindFloat64:
 		f := v.F64
 		if f == 0 {
@@ -633,15 +762,15 @@ func HashValueTuple(vals []Value) uint64 {
 // CloneValueInto deep-copies v's borrowed Bytes and Elems slices into ba and va.
 func CloneValueInto(v Value, ba *ByteArena, va *ValueArena) (Value, error) {
 	switch v.Kind {
-	case KindString, KindBytes:
+	case KindString, KindBytes, KindObjectID:
 		if len(v.Bytes) == 0 {
-			return Value{Kind: v.Kind}, nil
+			return Value{Kind: v.Kind, I64: v.I64}, nil
 		}
 		cp, err := ba.CopyBytes(v.Bytes)
 		if err != nil {
 			return Value{}, err
 		}
-		return Value{Kind: v.Kind, Bytes: cp}, nil
+		return Value{Kind: v.Kind, I64: v.I64, Bytes: cp}, nil
 	case KindArray, KindObject:
 		if len(v.Elems) == 0 {
 			return Value{Kind: v.Kind}, nil
@@ -667,11 +796,11 @@ func CloneValueInto(v Value, ba *ByteArena, va *ValueArena) (Value, error) {
 // after execution arenas are released.
 func CloneValueOwned(v Value) Value {
 	switch v.Kind {
-	case KindString, KindBytes:
+	case KindString, KindBytes, KindObjectID:
 		if len(v.Bytes) == 0 {
-			return Value{Kind: v.Kind}
+			return Value{Kind: v.Kind, I64: v.I64}
 		}
-		return Value{Kind: v.Kind, Bytes: bytes.Clone(v.Bytes)}
+		return Value{Kind: v.Kind, I64: v.I64, Bytes: bytes.Clone(v.Bytes)}
 	case KindArray, KindObject:
 		if len(v.Elems) == 0 {
 			return Value{Kind: v.Kind}
@@ -690,7 +819,7 @@ func CloneValueOwned(v Value) Value {
 func ValueApproxBytes(v Value) int64 {
 	total := valueElemSize
 	switch v.Kind {
-	case KindString, KindBytes:
+	case KindString, KindBytes, KindObjectID:
 		total += int64(len(v.Bytes))
 	case KindArray, KindObject:
 		for i := range v.Elems {
@@ -705,7 +834,7 @@ func FormatValueString(v Value, arena *ByteArena) ([]byte, error) {
 	switch v.Kind {
 	case KindMissing, KindNull:
 		return nil, nil
-	case KindString, KindBytes:
+	case KindString, KindBytes, KindObjectID:
 		return v.Bytes, nil
 	case KindBool:
 		var s string

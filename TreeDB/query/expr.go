@@ -2,7 +2,10 @@ package query
 
 import (
 	"bytes"
+	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"regexp"
@@ -17,6 +20,7 @@ import (
 	"github.com/buger/jsonparser"
 	"github.com/snissn/gomap/TreeDB/collections"
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
 )
 
 // ExprKind discriminates AST expression node kinds.
@@ -111,6 +115,7 @@ type Expr struct {
 	Child           *Expr
 	List            []Value // ExprInList
 	Negated         bool    // ExprInList, ExprLike, ExprRegex
+	MatchArrayElem  bool    // when true (Mongo $match), scalar comparisons against KindArray use any-element semantics
 	Pattern         string  // ExprLike, ExprRegex
 	CaseInsensitive bool    // ExprLike (ILike), ExprRegex
 	FuncName        string  // ExprFunc
@@ -177,6 +182,13 @@ const (
 	fnJSONExtract
 	fnJSONText
 	fnMeta
+	fnMongoConcat
+	fnMakeArray
+	fnMongoPath
+	fnMongoAggPath
+	fnMongoAggCmp
+	fnMongoSize
+	fnMakeObject
 	fnDateTrunc
 	fnExtract
 	fnRegexpReplace
@@ -285,6 +297,20 @@ func lookupFuncID(name string) (funcID, bool) {
 		return fnJSONText, true
 	case "META":
 		return fnMeta, true
+	case "MONGO_CONCAT":
+		return fnMongoConcat, true
+	case "MAKE_ARRAY":
+		return fnMakeArray, true
+	case "MONGO_PATH":
+		return fnMongoPath, true
+	case "MONGO_AGG_PATH":
+		return fnMongoAggPath, true
+	case "MONGO_AGG_CMP":
+		return fnMongoAggCmp, true
+	case "MONGO_SIZE":
+		return fnMongoSize, true
+	case "MAKE_OBJECT":
+		return fnMakeObject, true
 	case "DATE_TRUNC":
 		return fnDateTrunc, true
 	case "EXTRACT":
@@ -310,6 +336,7 @@ type CompiledExpr struct {
 	inList          []Value
 	inHasNull       bool
 	negated         bool
+	matchArrayElem  bool
 	patternBytes    []byte
 	caseInsensitive bool
 	likeFast        likeFastKind
@@ -392,7 +419,7 @@ func CompileExpr(e *Expr, resolveSlot func(path string) int, params []Value) (*C
 		if err != nil {
 			return nil, err
 		}
-		return &CompiledExpr{kind: ExprBinary, binOp: e.BinOp, left: l, right: r}, nil
+		return &CompiledExpr{kind: ExprBinary, binOp: e.BinOp, left: l, right: r, matchArrayElem: e.MatchArrayElem}, nil
 
 	case ExprUnary:
 		if e.Child == nil {
@@ -421,11 +448,12 @@ func CompileExpr(e *Expr, resolveSlot func(path string) int, params []Value) (*C
 			}
 		}
 		return &CompiledExpr{
-			kind:      ExprInList,
-			child:     c,
-			inList:    list,
-			inHasNull: hasNull,
-			negated:   e.Negated,
+			kind:           ExprInList,
+			child:          c,
+			inList:         list,
+			inHasNull:      hasNull,
+			negated:        e.Negated,
+			matchArrayElem: e.MatchArrayElem,
 		}, nil
 
 	case ExprLike:
@@ -470,6 +498,7 @@ func CompileExpr(e *Expr, resolveSlot func(path string) int, params []Value) (*C
 			re:              re,
 			caseInsensitive: e.CaseInsensitive,
 			negated:         e.Negated,
+			matchArrayElem:  e.MatchArrayElem,
 		}, nil
 
 	case ExprFunc:
@@ -490,6 +519,14 @@ func CompileExpr(e *Expr, resolveSlot func(path string) int, params []Value) (*C
 		case fnJSONExtract:
 			if len(args) == 2 && args[1].kind == ExprLiteral && args[1].lit.Kind == KindString {
 				ce.jsonPath = parseJSONPathSegments(args[1].lit.AsString())
+			}
+		case fnMongoPath, fnMongoAggPath:
+			if len(args) == 2 && args[1].kind == ExprLiteral && args[1].lit.Kind == KindString {
+				p := strings.TrimPrefix(args[1].lit.AsString(), "$.")
+				p = strings.TrimPrefix(p, "$")
+				if p != "" {
+					ce.jsonPath = strings.Split(p, ".")
+				}
 			}
 		case fnDateTrunc:
 			if len(args) != 2 {
@@ -659,7 +696,7 @@ func (ce *CompiledExpr) EvalBool(tuple []Value, meta RowMeta, arena *ByteArena, 
 	if err != nil {
 		return false, err
 	}
-	return valueTruthy(v), nil
+	return valueTruthyWith(v, semantics), nil
 }
 
 // parseJSONPathSegments splits a JSON path such as "$[0]", "$.a.b", or
@@ -727,24 +764,37 @@ func traverseObjectPath(v Value, parts []string) Value {
 }
 
 func valueTruthy(v Value) bool {
+	return valueTruthyWith(v, NullSemanticsSQL)
+}
+
+func valueTruthyWith(v Value, semantics NullSemantics) bool {
 	switch v.Kind {
+	case KindMissing, KindNull:
+		return false
 	case KindBool:
 		return v.Bool
 	case KindInt64:
 		return v.I64 != 0
 	case KindFloat64:
+		if semantics == NullSemanticsMongo {
+			return v.F64 != 0
+		}
 		return v.F64 != 0 && !math.IsNaN(v.F64)
 	default:
-		return false
+		return semantics == NullSemanticsMongo
 	}
 }
 
 // triBool converts a Value to (-1 = Unknown/Null, 0 = False, 1 = True).
 func valueTriBool(v Value) int8 {
+	return valueTriBoolWith(v, NullSemanticsSQL)
+}
+
+func valueTriBoolWith(v Value, semantics NullSemantics) int8 {
 	if v.IsNullOrMissing() {
 		return -1
 	}
-	if valueTruthy(v) {
+	if valueTruthyWith(v, semantics) {
 		return 1
 	}
 	return 0
@@ -766,7 +816,7 @@ func (ce *CompiledExpr) evalUnary(tuple []Value, meta RowMeta, arena *ByteArena,
 		if semantics == NullSemanticsSQL && v.IsNullOrMissing() {
 			return NullValue(), nil
 		}
-		return BoolValue(!valueTruthy(v)), nil
+		return BoolValue(!valueTruthyWith(v, semantics)), nil
 	case OpNeg:
 		if v.IsNullOrMissing() {
 			return NullValue(), nil
@@ -791,7 +841,7 @@ func (ce *CompiledExpr) evalBinary(tuple []Value, meta RowMeta, arena *ByteArena
 		if err != nil {
 			return Value{}, err
 		}
-		lt := valueTriBool(lv)
+		lt := valueTriBoolWith(lv, semantics)
 		if lt == 0 {
 			return BoolValue(false), nil
 		}
@@ -799,7 +849,7 @@ func (ce *CompiledExpr) evalBinary(tuple []Value, meta RowMeta, arena *ByteArena
 		if err != nil {
 			return Value{}, err
 		}
-		rt := valueTriBool(rv)
+		rt := valueTriBoolWith(rv, semantics)
 		if rt == 0 {
 			return BoolValue(false), nil
 		}
@@ -816,7 +866,7 @@ func (ce *CompiledExpr) evalBinary(tuple []Value, meta RowMeta, arena *ByteArena
 		if err != nil {
 			return Value{}, err
 		}
-		lt := valueTriBool(lv)
+		lt := valueTriBoolWith(lv, semantics)
 		if lt == 1 {
 			return BoolValue(true), nil
 		}
@@ -824,7 +874,7 @@ func (ce *CompiledExpr) evalBinary(tuple []Value, meta RowMeta, arena *ByteArena
 		if err != nil {
 			return Value{}, err
 		}
-		rt := valueTriBool(rv)
+		rt := valueTriBoolWith(rv, semantics)
 		if rt == 1 {
 			return BoolValue(true), nil
 		}
@@ -848,6 +898,83 @@ func (ce *CompiledExpr) evalBinary(tuple []Value, meta RowMeta, arena *ByteArena
 
 	switch ce.binOp {
 	case OpEq, OpNeq, OpLt, OpLte, OpGt, OpGte:
+		if ce.matchArrayElem && lv.Kind == KindArray && rv.Kind == KindArray && (ce.binOp == OpEq || ce.binOp == OpNeq) {
+			matched := false
+			if cmp, ok := CompareValues(lv, rv, semantics); ok && cmp == 0 {
+				matched = true
+			}
+			if !matched {
+				for _, elem := range lv.Elems {
+					if cmp, ok := CompareValues(elem, rv, semantics); ok && cmp == 0 {
+						matched = true
+						break
+					}
+				}
+			}
+			if ce.binOp == OpNeq {
+				return BoolValue(!matched), nil
+			}
+			return BoolValue(matched), nil
+		}
+		if ce.matchArrayElem && lv.Kind == KindArray && rv.Kind != KindArray {
+			matched := false
+			isRange := ce.binOp == OpLt || ce.binOp == OpLte || ce.binOp == OpGt || ce.binOp == OpGte
+			for _, elem := range lv.Elems {
+				if isRange {
+					if elem.Kind == KindNull && rv.Kind == KindNull {
+						if ce.binOp == OpLte || ce.binOp == OpGte {
+							matched = true
+							break
+						}
+						continue
+					}
+					if elem.IsNullOrMissing() || rv.IsNullOrMissing() || bsonTypeRankWith(elem.Kind, semantics) != bsonTypeRankWith(rv.Kind, semantics) {
+						continue
+					}
+				}
+				cmp, ok := CompareValues(elem, rv, semantics)
+				if !ok {
+					continue
+				}
+				switch ce.binOp {
+				case OpEq, OpNeq:
+					if cmp == 0 {
+						matched = true
+					}
+				case OpLt:
+					if cmp < 0 {
+						matched = true
+					}
+				case OpLte:
+					if cmp <= 0 {
+						matched = true
+					}
+				case OpGt:
+					if cmp > 0 {
+						matched = true
+					}
+				case OpGte:
+					if cmp >= 0 {
+						matched = true
+					}
+				}
+				if matched {
+					break
+				}
+			}
+			if ce.binOp == OpNeq {
+				return BoolValue(!matched), nil
+			}
+			return BoolValue(matched), nil
+		}
+		if ce.matchArrayElem && (ce.binOp == OpLt || ce.binOp == OpLte || ce.binOp == OpGt || ce.binOp == OpGte) {
+			if lv.Kind == KindNull && rv.Kind == KindNull {
+				return BoolValue(ce.binOp == OpLte || ce.binOp == OpGte), nil
+			}
+			if lv.IsNullOrMissing() || rv.IsNullOrMissing() || bsonTypeRankWith(lv.Kind, semantics) != bsonTypeRankWith(rv.Kind, semantics) {
+				return BoolValue(false), nil
+			}
+		}
 		cmp, ok := CompareValues(lv, rv, semantics)
 		if !ok {
 			return NullValue(), nil // SQL Unknown
@@ -871,21 +998,126 @@ func (ce *CompiledExpr) evalBinary(tuple []Value, meta RowMeta, arena *ByteArena
 		if lv.IsNullOrMissing() || rv.IsNullOrMissing() {
 			return NullValue(), nil
 		}
-		if lv.Kind == KindInt64 && rv.Kind == KindInt64 {
+		if semantics == NullSemanticsSQL {
+			if lv.Kind == KindDateTime {
+				lv = Int64Value(lv.I64)
+			}
+			if rv.Kind == KindDateTime {
+				rv = Int64Value(rv.I64)
+			}
+		}
+		if semantics == NullSemanticsMongo && (lv.Kind == KindDateTime || rv.Kind == KindDateTime) {
+			toOffset := func(v Value) (int64, error) {
+				switch v.Kind {
+				case KindInt64:
+					return v.I64, nil
+				case KindFloat64:
+					if math.IsNaN(v.F64) || math.IsInf(v.F64, 0) {
+						return 0, errors.New("date arithmetic offset must be finite")
+					}
+					r := math.Round(v.F64)
+					if r < math.MinInt64 || r >= 9223372036854775808.0 {
+						return 0, errors.New("date arithmetic offset out of int64 range")
+					}
+					return int64(r), nil
+				default:
+					return 0, errors.New("date arithmetic requires numeric offset")
+				}
+			}
+			addChecked := func(a, b int64) (int64, error) {
+				if (b > 0 && a > math.MaxInt64-b) || (b < 0 && a < math.MinInt64-b) {
+					return 0, errors.New("date arithmetic overflow")
+				}
+				return a + b, nil
+			}
+			subChecked := func(a, b int64) (int64, error) {
+				if (b < 0 && a > math.MaxInt64+b) || (b > 0 && a < math.MinInt64+b) {
+					return 0, errors.New("date arithmetic overflow")
+				}
+				return a - b, nil
+			}
 			switch ce.binOp {
 			case OpAdd:
-				return Int64Value(lv.I64 + rv.I64), nil
+				if lv.Kind == KindDateTime && rv.Kind == KindDateTime {
+					return Value{}, errors.New("can't $add two dates")
+				}
+				if lv.Kind == KindDateTime {
+					off, err := toOffset(rv)
+					if err != nil {
+						return Value{}, err
+					}
+					res, err := addChecked(lv.I64, off)
+					if err != nil {
+						return Value{}, err
+					}
+					return DateTimeValue(res), nil
+				}
+				off, err := toOffset(lv)
+				if err != nil {
+					return Value{}, err
+				}
+				res, err := addChecked(rv.I64, off)
+				if err != nil {
+					return Value{}, err
+				}
+				return DateTimeValue(res), nil
 			case OpSub:
-				return Int64Value(lv.I64 - rv.I64), nil
+				if lv.Kind == KindDateTime && rv.Kind == KindDateTime {
+					res, err := subChecked(lv.I64, rv.I64)
+					if err != nil {
+						return Value{}, err
+					}
+					return Int64Value(res), nil
+				}
+				if lv.Kind == KindDateTime {
+					off, err := toOffset(rv)
+					if err != nil {
+						return Value{}, err
+					}
+					res, err := subChecked(lv.I64, off)
+					if err != nil {
+						return Value{}, err
+					}
+					return DateTimeValue(res), nil
+				}
+				return Value{}, errors.New("can't $subtract a date from a number")
+			default:
+				return Value{}, errors.New("date operands are only supported for $add and $subtract")
+			}
+		}
+		if lv.Kind == KindInt64 && rv.Kind == KindInt64 {
+			a, b := lv.I64, rv.I64
+			switch ce.binOp {
+			case OpAdd:
+				if semantics == NullSemanticsMongo && ((b > 0 && a > math.MaxInt64-b) || (b < 0 && a < math.MinInt64-b)) {
+					return Float64Value(float64(a) + float64(b)), nil
+				}
+				return Int64Value(a + b), nil
+			case OpSub:
+				if semantics == NullSemanticsMongo && ((b < 0 && a > math.MaxInt64+b) || (b > 0 && a < math.MinInt64+b)) {
+					return Float64Value(float64(a) - float64(b)), nil
+				}
+				return Int64Value(a - b), nil
 			case OpMul:
-				return Int64Value(lv.I64 * rv.I64), nil
+				if semantics == NullSemanticsMongo && a != 0 && b != 0 {
+					if (a == math.MinInt64 && b == -1) || (b == math.MinInt64 && a == -1) || (a*b)/b != a {
+						return Float64Value(float64(a) * float64(b)), nil
+					}
+				}
+				return Int64Value(a * b), nil
 			case OpDiv:
 				if rv.I64 == 0 {
+					if semantics == NullSemanticsMongo {
+						return Value{}, errors.New("can't $divide by zero")
+					}
 					return NullValue(), nil
 				}
 				return Float64Value(float64(lv.I64) / float64(rv.I64)), nil
 			case OpMod:
 				if rv.I64 == 0 {
+					if semantics == NullSemanticsMongo {
+						return Value{}, errors.New("can't $mod by zero")
+					}
 					return NullValue(), nil
 				}
 				return Int64Value(lv.I64 % rv.I64), nil
@@ -894,6 +1126,9 @@ func (ce *CompiledExpr) evalBinary(tuple []Value, meta RowMeta, arena *ByteArena
 		lf, lok := lv.AsFloat64()
 		rf, rok := rv.AsFloat64()
 		if !lok || !rok {
+			if semantics == NullSemanticsMongo {
+				return Value{}, fmt.Errorf("arithmetic operator %s requires numeric operands, got %s and %s", ce.binOp, lv.Kind, rv.Kind)
+			}
 			return NullValue(), nil
 		}
 		switch ce.binOp {
@@ -905,11 +1140,17 @@ func (ce *CompiledExpr) evalBinary(tuple []Value, meta RowMeta, arena *ByteArena
 			return Float64Value(lf * rf), nil
 		case OpDiv:
 			if rf == 0 {
+				if semantics == NullSemanticsMongo {
+					return Value{}, errors.New("can't $divide by zero")
+				}
 				return NullValue(), nil
 			}
 			return Float64Value(lf / rf), nil
 		case OpMod:
 			if rf == 0 {
+				if semantics == NullSemanticsMongo {
+					return Value{}, errors.New("can't $mod by zero")
+				}
 				return NullValue(), nil
 			}
 			return Float64Value(math.Mod(lf, rf)), nil
@@ -930,11 +1171,26 @@ func (ce *CompiledExpr) evalInList(tuple []Value, meta RowMeta, arena *ByteArena
 		return NullValue(), nil
 	}
 	matched := false
-	for i := range ce.inList {
-		cmp, ok := CompareValues(v, ce.inList[i], semantics)
-		if ok && cmp == 0 {
-			matched = true
-			break
+	if ce.matchArrayElem && v.Kind == KindArray {
+		for _, elem := range v.Elems {
+			for i := range ce.inList {
+				if cmp, ok := CompareValues(elem, ce.inList[i], semantics); ok && cmp == 0 {
+					matched = true
+					break
+				}
+			}
+			if matched {
+				break
+			}
+		}
+	}
+	if !matched {
+		for i := range ce.inList {
+			cmp, ok := CompareValues(v, ce.inList[i], semantics)
+			if ok && cmp == 0 {
+				matched = true
+				break
+			}
 		}
 	}
 	if matched {
@@ -1091,7 +1347,20 @@ func (ce *CompiledExpr) evalRegex(tuple []Value, meta RowMeta, arena *ByteArena,
 		}
 		return BoolValue(ce.negated), nil
 	}
-	if v.Kind != KindString && v.Kind != KindBytes {
+	if ce.matchArrayElem && v.Kind == KindArray {
+		matched := false
+		for _, elem := range v.Elems {
+			if elem.Kind == KindString && ce.re.Match(elem.Bytes) {
+				matched = true
+				break
+			}
+		}
+		if ce.negated {
+			return BoolValue(!matched), nil
+		}
+		return BoolValue(matched), nil
+	}
+	if v.Kind != KindString && (semantics == NullSemanticsMongo || v.Kind != KindBytes) {
 		return BoolValue(ce.negated), nil
 	}
 	matched := ce.re.Match(v.Bytes)
@@ -1112,9 +1381,41 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 			return Value{}, err
 		}
 		if v.IsNullOrMissing() {
+			if semantics == NullSemanticsMongo {
+				return StringBytesValue(nil), nil
+			}
 			return NullValue(), nil
 		}
-		if v.Kind != KindString && v.Kind != KindBytes {
+		if semantics == NullSemanticsMongo {
+			switch v.Kind {
+			case KindString:
+			case KindInt64:
+				v = StringValue(strconv.FormatInt(v.I64, 10))
+			case KindFloat64:
+				switch {
+				case math.IsNaN(v.F64):
+					v = StringValue("NaN")
+				case math.IsInf(v.F64, 1):
+					v = StringValue("Infinity")
+				case math.IsInf(v.F64, -1):
+					v = StringValue("-Infinity")
+				default:
+					v = StringValue(strconv.FormatFloat(v.F64, 'g', -1, 64))
+				}
+			case KindBool:
+				if v.Bool {
+					v = StringValue("true")
+				} else {
+					v = StringValue("false")
+				}
+			case KindObjectID:
+				v = StringValue(hex.EncodeToString(v.Bytes))
+			case KindDateTime:
+				v = StringValue(time.UnixMilli(v.I64).UTC().Format("2006-01-02T15:04:05.000Z"))
+			default:
+				return Value{}, fmt.Errorf("cannot convert %s to string for case conversion", v.Kind)
+			}
+		} else if v.Kind != KindString && v.Kind != KindBytes {
 			return NullValue(), nil
 		}
 		if len(v.Bytes) == 0 {
@@ -1352,6 +1653,19 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 		}
 		return Int64Value(int64(len(v.Elems))), nil
 
+	case fnMongoSize:
+		if len(ce.args) != 1 {
+			return Value{}, errors.New("$size requires exactly 1 argument")
+		}
+		v, err := ce.args[0].Eval(tuple, meta, arena, semantics)
+		if err != nil {
+			return Value{}, err
+		}
+		if v.Kind != KindArray {
+			return Value{}, fmt.Errorf("The argument to $size must be an array, but was of type: %s", v.Kind)
+		}
+		return Int64Value(int64(len(v.Elems))), nil
+
 	case fnCond:
 		if len(ce.args) != 3 {
 			return NullValue(), nil
@@ -1482,6 +1796,111 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 			return NullValue(), nil
 		}
 
+	case fnMongoConcat:
+		var buf []byte
+		for _, a := range ce.args {
+			v, err := a.Eval(tuple, meta, arena, semantics)
+			if err != nil {
+				return Value{}, err
+			}
+			if v.IsNullOrMissing() {
+				return NullValue(), nil
+			}
+			if v.Kind != KindString {
+				return Value{}, fmt.Errorf("%w: $concat only supports strings, not %s", ErrUnsupportedPlan, v.Kind)
+			}
+			buf = append(buf, v.Bytes...)
+		}
+		if arena != nil {
+			cp, err := arena.CopyBytes(buf)
+			if err != nil {
+				return Value{}, err
+			}
+			return StringBytesValue(cp), nil
+		}
+		return StringBytesValue(buf), nil
+
+	case fnMakeArray:
+		elems := make([]Value, len(ce.args))
+		for i, a := range ce.args {
+			v, err := a.Eval(tuple, meta, arena, semantics)
+			if err != nil {
+				return Value{}, err
+			}
+			if v.Kind == KindMissing {
+				v = NullValue()
+			}
+			elems[i] = v
+		}
+		return ArrayValue(elems), nil
+
+	case fnMakeObject:
+		kv := make([]Value, 0, len(ce.args))
+		for i := 0; i+1 < len(ce.args); i += 2 {
+			k, err := ce.args[i].Eval(tuple, meta, arena, semantics)
+			if err != nil {
+				return Value{}, err
+			}
+			v, err := ce.args[i+1].Eval(tuple, meta, arena, semantics)
+			if err != nil {
+				return Value{}, err
+			}
+			if v.Kind == KindMissing {
+				continue
+			}
+			kv = append(kv, k, v)
+		}
+		return ObjectValue(kv), nil
+
+	case fnMongoAggCmp:
+		if len(ce.args) != 2 {
+			return Int64Value(0), nil
+		}
+		lv, err := ce.args[0].Eval(tuple, meta, arena, semantics)
+		if err != nil {
+			return Value{}, err
+		}
+		rv, err := ce.args[1].Eval(tuple, meta, arena, semantics)
+		if err != nil {
+			return Value{}, err
+		}
+		return Int64Value(int64(compareMongoAggValues(lv, rv))), nil
+
+	case fnMongoPath, fnMongoAggPath:
+		if len(ce.args) != 2 {
+			return MissingValue(), nil
+		}
+		var docVal Value
+		var err error
+		isRawDoc := ce.args[0].kind == ExprFieldRef && ce.args[0].slotIdx == specialSlotDoc
+		isRawBSON := false
+		if isRawDoc && meta.DocFormat == collections.DocumentFormatBSON && len(meta.Document) > 0 {
+			docVal = BytesValue(meta.Document)
+			isRawBSON = true
+		} else {
+			docVal, err = ce.args[0].Eval(tuple, meta, arena, semantics)
+			if err != nil {
+				return Value{}, err
+			}
+		}
+		if docVal.IsNullOrMissing() {
+			return MissingValue(), nil
+		}
+		pathParts := ce.jsonPath
+		if len(pathParts) == 0 {
+			pv, err := ce.args[1].Eval(tuple, meta, arena, semantics)
+			if err != nil {
+				return Value{}, err
+			}
+			p := strings.TrimPrefix(pv.AsString(), "$.")
+			p = strings.TrimPrefix(p, "$")
+			if p == "" {
+				return docVal, nil
+			}
+			pathParts = strings.Split(p, ".")
+		}
+		return evalMongoPathValue(docVal, pathParts, arena, ce.fn == fnMongoPath, isRawDoc, isRawBSON)
+
 	case fnMeta:
 		if len(ce.args) != 1 {
 			return NullValue(), nil
@@ -1587,6 +2006,14 @@ func evalCastValue(v Value, target string, arena *ByteArena) (Value, error) {
 }
 
 func parseJSONParserValue(raw []byte, dt jsonparser.ValueType, arena *ByteArena) (Value, error) {
+	return parseJSONParserValueOpts(raw, dt, arena, false)
+}
+
+func parseExtJSONParserValue(raw []byte, dt jsonparser.ValueType, arena *ByteArena) (Value, error) {
+	return parseJSONParserValueOpts(raw, dt, arena, true)
+}
+
+func parseJSONParserValueOpts(raw []byte, dt jsonparser.ValueType, arena *ByteArena, decodeExtJSON bool) (Value, error) {
 	switch dt {
 	case jsonparser.Null, jsonparser.NotExist:
 		return NullValue(), nil
@@ -1631,7 +2058,7 @@ func parseJSONParserValue(raw []byte, dt jsonparser.ValueType, arena *ByteArena)
 				recErr = err
 				return
 			}
-			ev, perr := parseJSONParserValue(val, vdt, arena)
+			ev, perr := parseJSONParserValueOpts(val, vdt, arena, decodeExtJSON)
 			if perr != nil {
 				recErr = perr
 				return
@@ -1648,7 +2075,7 @@ func parseJSONParserValue(raw []byte, dt jsonparser.ValueType, arena *ByteArena)
 	case jsonparser.Object:
 		var kv []Value
 		err := jsonparser.ObjectEach(raw, func(key, val []byte, vdt jsonparser.ValueType, _ int) error {
-			ev, perr := parseJSONParserValue(val, vdt, arena)
+			ev, perr := parseJSONParserValueOpts(val, vdt, arena, decodeExtJSON)
 			if perr != nil {
 				return perr
 			}
@@ -1658,10 +2085,356 @@ func parseJSONParserValue(raw []byte, dt jsonparser.ValueType, arena *ByteArena)
 		if err != nil {
 			return Value{}, err
 		}
+		if decodeExtJSON && len(kv) == 2 && kv[0].Kind == KindString {
+			switch string(kv[0].Bytes) {
+			case "$numberInt", "$numberLong":
+				if kv[1].Kind == KindString {
+					if n, err := strconv.ParseInt(string(kv[1].Bytes), 10, 64); err == nil {
+						return Int64Value(n), nil
+					}
+				}
+			case "$numberDouble":
+				if kv[1].Kind == KindString {
+					if f, err := strconv.ParseFloat(string(kv[1].Bytes), 64); err == nil {
+						return Float64Value(f), nil
+					}
+				}
+			case "$oid":
+				if kv[1].Kind == KindString && len(kv[1].Bytes) == 24 {
+					var oid [12]byte
+					if _, err := hex.Decode(oid[:], kv[1].Bytes); err == nil {
+						return ObjectIDValue(oid), nil
+					}
+				}
+			case "$date":
+				if kv[1].Kind == KindInt64 {
+					return DateTimeValue(kv[1].I64), nil
+				}
+			}
+		}
 		return ObjectValue(kv), nil
 	default:
 		return NullValue(), nil
 	}
+}
+
+func evalMongoPathValue(docVal Value, parts []string, arena *ByteArena, flattenLeafArrays, isRawDoc, isRawBSON bool) (Value, error) {
+	if len(parts) == 0 {
+		return docVal, nil
+	}
+	switch docVal.Kind {
+	case KindBytes:
+		if !isRawDoc {
+			return MissingValue(), nil
+		}
+		raw := docVal.Bytes
+		if len(raw) == 0 {
+			return MissingValue(), nil
+		}
+		if !isRawBSON {
+			isBSONFramed := len(raw) >= 5 && raw[len(raw)-1] == 0 && int(binary.LittleEndian.Uint32(raw[:4])) == len(raw) && bson.Raw(raw).Validate() == nil
+			if !isBSONFramed && (raw[0] == '{' || raw[0] == '[') {
+				dt := jsonparser.Object
+				if raw[0] == '[' {
+					dt = jsonparser.Array
+				}
+				parsed, err := parseExtJSONParserValue(raw, dt, arena)
+				if err != nil {
+					return MissingValue(), nil
+				}
+				return evalMongoPathValue(parsed, parts, arena, flattenLeafArrays, false, false)
+			}
+		}
+		var out []Value
+		traversedArray := false
+		foundLeaf := false
+		if err := traverseBSONDocMongoPath(bsoncore.Document(raw), parts, arena, flattenLeafArrays, &out, &traversedArray, &foundLeaf); err != nil {
+			return Value{}, err
+		}
+		if flattenLeafArrays && !foundLeaf {
+			return MissingValue(), nil
+		}
+		if len(out) == 0 {
+			if (!flattenLeafArrays && traversedArray) || (flattenLeafArrays && foundLeaf) {
+				return ArrayValue(nil), nil
+			}
+			return MissingValue(), nil
+		}
+		if !traversedArray && len(out) == 1 {
+			return out[0], nil
+		}
+		return ArrayValue(out), nil
+	case KindObject, KindArray:
+		var out []Value
+		traversedArray := false
+		foundLeaf := false
+		traverseValueMongoPath(docVal, parts, flattenLeafArrays, &out, &traversedArray, &foundLeaf)
+		if flattenLeafArrays && !foundLeaf {
+			return MissingValue(), nil
+		}
+		if len(out) == 0 {
+			if (!flattenLeafArrays && traversedArray) || (flattenLeafArrays && foundLeaf) {
+				return ArrayValue(nil), nil
+			}
+			return MissingValue(), nil
+		}
+		if !traversedArray && len(out) == 1 {
+			return out[0], nil
+		}
+		return ArrayValue(out), nil
+	default:
+		return MissingValue(), nil
+	}
+}
+
+func parseNonNegArrayIndex(s string) (int, bool) {
+	if len(s) == 0 {
+		return 0, false
+	}
+	if len(s) > 1 && s[0] == '0' {
+		return 0, false
+	}
+	n := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		n = n*10 + int(c-'0')
+		if n < 0 {
+			return 0, false
+		}
+	}
+	return n, true
+}
+
+func appendMongoPathLeaf(v Value, traversedArray, flattenLeafArrays bool, out *[]Value, foundLeaf *bool) {
+	*foundLeaf = true
+	if traversedArray && flattenLeafArrays && v.Kind == KindArray {
+		*out = append(*out, v.Elems...)
+		return
+	}
+	*out = append(*out, v)
+}
+
+func traverseBSONDocMongoPath(doc bsoncore.Document, parts []string, arena *ByteArena, flattenLeafArrays bool, out *[]Value, traversedArray, foundLeaf *bool) error {
+	if len(parts) == 0 {
+		return nil
+	}
+	rv, err := doc.LookupErr(parts[0])
+	if err != nil {
+		if _, isIdx := parseNonNegArrayIndex(parts[0]); flattenLeafArrays && *traversedArray && !isIdx {
+			*out = append(*out, MissingValue())
+		}
+		return nil
+	}
+	if len(parts) == 1 {
+		qv, err := bsonCoreValueToQueryValue(rv, arena)
+		if err != nil {
+			return err
+		}
+		appendMongoPathLeaf(qv, *traversedArray, flattenLeafArrays, out, foundLeaf)
+		return nil
+	}
+	rest := parts[1:]
+	switch rv.Type {
+	case bsoncore.TypeEmbeddedDocument:
+		return traverseBSONDocMongoPath(rv.Document(), rest, arena, flattenLeafArrays, out, traversedArray, foundLeaf)
+	case bsoncore.TypeArray:
+		return traverseBSONArrayMongoPath(rv.Array(), rest, arena, flattenLeafArrays, out, traversedArray, foundLeaf)
+	default:
+		if flattenLeafArrays && *traversedArray {
+			*out = append(*out, MissingValue())
+		}
+		return nil
+	}
+}
+
+func traverseBSONArrayMongoPath(arr bsoncore.Array, parts []string, arena *ByteArena, flattenLeafArrays bool, out *[]Value, traversedArray, foundLeaf *bool) error {
+	if len(parts) == 0 {
+		return nil
+	}
+	*traversedArray = true
+	vals, err := arr.Values()
+	if err != nil {
+		return nil
+	}
+	if !flattenLeafArrays {
+		for _, ev := range vals {
+			var subOut []Value
+			subTraversed := false
+			subFound := false
+			switch ev.Type {
+			case bsoncore.TypeEmbeddedDocument:
+				if err := traverseBSONDocMongoPath(ev.Document(), parts, arena, false, &subOut, &subTraversed, &subFound); err != nil {
+					return err
+				}
+			default:
+				continue
+			}
+			if subTraversed {
+				*foundLeaf = true
+				*out = append(*out, ArrayValue(subOut))
+			} else if subFound {
+				*foundLeaf = true
+				*out = append(*out, subOut...)
+			}
+		}
+		return nil
+	}
+	if idx, ok := parseNonNegArrayIndex(parts[0]); ok && idx < len(vals) {
+		ev := vals[idx]
+		if len(parts) == 1 {
+			qv, err := bsonCoreValueToQueryValue(ev, arena)
+			if err != nil {
+				return err
+			}
+			appendMongoPathLeaf(qv, *traversedArray, flattenLeafArrays, out, foundLeaf)
+		} else {
+			rest := parts[1:]
+			switch ev.Type {
+			case bsoncore.TypeEmbeddedDocument:
+				if err := traverseBSONDocMongoPath(ev.Document(), rest, arena, flattenLeafArrays, out, traversedArray, foundLeaf); err != nil {
+					return err
+				}
+			case bsoncore.TypeArray:
+				*traversedArray = true
+				if err := traverseBSONArrayMongoPath(ev.Array(), rest, arena, flattenLeafArrays, out, traversedArray, foundLeaf); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	for _, ev := range vals {
+		if ev.Type == bsoncore.TypeEmbeddedDocument {
+			*traversedArray = true
+			if err := traverseBSONDocMongoPath(ev.Document(), parts, arena, flattenLeafArrays, out, traversedArray, foundLeaf); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func traverseValueMongoPath(v Value, parts []string, flattenLeafArrays bool, out *[]Value, traversedArray, foundLeaf *bool) {
+	if len(parts) == 0 {
+		appendMongoPathLeaf(v, *traversedArray, flattenLeafArrays, out, foundLeaf)
+		return
+	}
+	switch v.Kind {
+	case KindObject:
+		for i := 0; i+1 < len(v.Elems); i += 2 {
+			if v.Elems[i].AsStringUnsafe() == parts[0] {
+				traverseValueMongoPath(v.Elems[i+1], parts[1:], flattenLeafArrays, out, traversedArray, foundLeaf)
+				return
+			}
+		}
+		if _, isIdx := parseNonNegArrayIndex(parts[0]); flattenLeafArrays && *traversedArray && !isIdx {
+			*out = append(*out, MissingValue())
+		}
+	case KindArray:
+		*traversedArray = true
+		if !flattenLeafArrays {
+			for _, elem := range v.Elems {
+				if elem.Kind != KindObject {
+					continue
+				}
+				var subOut []Value
+				subTraversed := false
+				subFound := false
+				traverseValueMongoPath(elem, parts, false, &subOut, &subTraversed, &subFound)
+				if subTraversed {
+					*foundLeaf = true
+					*out = append(*out, ArrayValue(subOut))
+				} else if subFound {
+					*foundLeaf = true
+					*out = append(*out, subOut...)
+				}
+			}
+			return
+		}
+		if idx, ok := parseNonNegArrayIndex(parts[0]); ok && idx < len(v.Elems) {
+			traverseValueMongoPath(v.Elems[idx], parts[1:], flattenLeafArrays, out, traversedArray, foundLeaf)
+		}
+		for _, elem := range v.Elems {
+			if elem.Kind == KindObject {
+				*traversedArray = true
+				traverseValueMongoPath(elem, parts, flattenLeafArrays, out, traversedArray, foundLeaf)
+			}
+		}
+	default:
+		if flattenLeafArrays && *traversedArray {
+			*out = append(*out, MissingValue())
+		}
+	}
+}
+
+func compareMongoAggValues(a, b Value) int {
+	if a.Kind == KindMissing || b.Kind == KindMissing {
+		if a.Kind == KindMissing && b.Kind == KindMissing {
+			return 0
+		}
+		if a.Kind == KindMissing {
+			return -1
+		}
+		return 1
+	}
+	if a.Kind == KindArray && b.Kind == KindArray {
+		n := len(a.Elems)
+		if len(b.Elems) < n {
+			n = len(b.Elems)
+		}
+		for i := 0; i < n; i++ {
+			if c := compareMongoAggValues(a.Elems[i], b.Elems[i]); c != 0 {
+				return c
+			}
+		}
+		if len(a.Elems) < len(b.Elems) {
+			return -1
+		}
+		if len(a.Elems) > len(b.Elems) {
+			return 1
+		}
+		return 0
+	}
+	if a.Kind == KindObject && b.Kind == KindObject {
+		n := len(a.Elems)
+		if len(b.Elems) < n {
+			n = len(b.Elems)
+		}
+		for i := 0; i+1 < n; i += 2 {
+			ra := mongoAggTypeRank(a.Elems[i+1].Kind)
+			rb := mongoAggTypeRank(b.Elems[i+1].Kind)
+			if ra != rb {
+				if ra < rb {
+					return -1
+				}
+				return 1
+			}
+			if c := bytes.Compare(a.Elems[i].Bytes, b.Elems[i].Bytes); c != 0 {
+				return c
+			}
+			if c := compareMongoAggValues(a.Elems[i+1], b.Elems[i+1]); c != 0 {
+				return c
+			}
+		}
+		if len(a.Elems) < len(b.Elems) {
+			return -1
+		}
+		if len(a.Elems) > len(b.Elems) {
+			return 1
+		}
+		return 0
+	}
+	c, _ := CompareValues(a, b, NullSemanticsMongo)
+	return c
+}
+
+func mongoAggTypeRank(k ValueKind) int {
+	if k == KindMissing {
+		return 0
+	}
+	return int(bsonTypeRankWith(k, NullSemanticsMongo))
 }
 
 const regexpCacheMaxEntries = 256
@@ -1929,7 +2702,7 @@ func parseASCIIDateTimePrefix(b []byte) (year, month, day, hour, min, sec int, s
 
 func parseTimestampValue(v Value) (time.Time, bool) {
 	switch v.Kind {
-	case KindInt64:
+	case KindInt64, KindDateTime:
 		return time.Unix(v.I64, 0).UTC(), true
 	case KindFloat64:
 		if math.IsNaN(v.F64) || math.IsInf(v.F64, 0) {
