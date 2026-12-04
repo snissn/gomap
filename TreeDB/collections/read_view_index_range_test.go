@@ -1,10 +1,13 @@
 package collections
 
 import (
+	"errors"
+	"fmt"
 	"slices"
 	"testing"
 
 	backenddb "github.com/snissn/gomap/TreeDB/db"
+	"github.com/snissn/gomap/TreeDB/internal/memtable"
 )
 
 func TestCollectionReadViewVisitIndexRangeIDs_SnapshotIsolationAndReentrantFetch(t *testing.T) {
@@ -118,4 +121,61 @@ func TestCollectionReadViewVisitIndexRangeIDs_SnapshotIsolationAndReentrantFetch
 		_, _, col := openNativeProducerAdmissionFixture(t, meta)
 		run(t, col)
 	})
+}
+
+func TestCollectionReadViewVisitIndexRangeIDs_NativeMultikeyDedupCOWBudget(t *testing.T) {
+	meta := &CollectionMeta{
+		Name: "multikey_items",
+		Options: CollectionOptions{
+			DocumentFormat:          DocumentFormatJSON,
+			AllowArrayValuesInIndex: true,
+		},
+		Indexes: []IndexDefinition{
+			{Name: "score_idx", Field: "score", ValueType: IndexValueInt64, MultiKey: true},
+		},
+	}
+	_, _, col := openNativeProducerAdmissionFixture(t, meta)
+
+	for i := 0; i < 64; i++ {
+		id := fmt.Sprintf("doc-%03d", i)
+		doc := fmt.Sprintf(`{"score": [%d, %d]}`, 10+i, 20+i)
+		if _, err := col.Insert([]byte(id), []byte(doc)); err != nil {
+			t.Fatalf("insert %s: %v", id, err)
+		}
+	}
+
+	view, err := col.OpenCollectionReadView()
+	if err != nil {
+		t.Fatalf("open read view: %v", err)
+	}
+	defer func() { _ = view.Close() }()
+
+	budget := view.nativeRead.capture.NativeAllocator().(nativeHNSWAdmissionBudget)
+	avail := budget.Limits().MaxInFlightBytes - budget.Stats().ReservedBytes
+	const headroom = 16 << 10 // enough for cursor/projection, not 64 multikey dedup entries
+	if avail <= headroom {
+		t.Fatalf("unexpectedly tight budget: avail=%d headroom=%d", avail, headroom)
+	}
+	blocker, err := view.nativeRead.capture.NativeAllocator().AdmitNativeBytes(avail - headroom)
+	if err != nil {
+		t.Fatalf("admit blocker: %v", err)
+	}
+	before := budget.Stats()
+
+	opts := IndexRangeOptions{
+		Lower: IndexRangeBound{Value: int64(0), Inclusive: true},
+		Upper: IndexRangeBound{Value: int64(200), Inclusive: true},
+	}
+	_, err = view.VisitIndexRangeIDs("score_idx", opts, func(id []byte) (bool, error) {
+		return true, nil
+	})
+	after := budget.Stats()
+	blocker.Close()
+
+	if !errors.Is(err, memtable.ErrCOWCapacity) {
+		t.Fatalf("VisitIndexRangeIDs err=%v want ErrCOWCapacity", err)
+	}
+	if after.ReservedBytes != before.ReservedBytes || after.ExternalLeases != before.ExternalLeases {
+		t.Fatalf("COW lease leaked: before=%+v after=%+v", before, after)
+	}
 }

@@ -690,9 +690,10 @@ func (r *NativeJSONRead) visitIndexRangeIDs(name string, opts IndexRangeOptions,
 		read = nativeDomainRead{}
 		cursor := make([]byte, page.PageSize+1)
 		curStart := start
+		var seen map[string]struct{}
 		defer func() {
 			operationErr = errors.Join(operationErr, physical.close())
-			cursor, curStart = nil, nil
+			cursor, curStart, seen = nil, nil, nil
 		}()
 		admit := func(n uint64) error {
 			if n <= preAdmitted {
@@ -713,7 +714,6 @@ func (r *NativeJSONRead) visitIndexRangeIDs(name string, opts IndexRangeOptions,
 		readLeaf := r.cursorReadLeaf()
 		forward := false
 		emitted := 0
-		var seen map[string]struct{}
 		for {
 			if r.capture == nil || r.failure != nil || r.closing {
 				return backenddb.ErrClosed
@@ -748,14 +748,27 @@ func (r *NativeJSONRead) visitIndexRangeIDs(name string, opts IndexRangeOptions,
 			curStart = cursor[:n+1]
 			forward = true
 			if dedupe {
-				if seen == nil {
-					seen = make(map[string]struct{})
-				}
 				if _, dup := seen[string(id)]; dup {
 					entry = node.LeafEntry{}
 					continue
 				}
-				seen[string(id)] = struct{}{}
+				// Lookahead certifies truncation without retaining a new key.
+				if opts.Limit == 0 || emitted < opts.Limit {
+					idCharge := memtable.COWAllocationCharge(uint64(len(id)))
+					mapCharge := memtable.COWAllocationCharge(768)
+					if idCharge > ^uint64(0)-mapCharge {
+						entry = node.LeafEntry{}
+						return memtable.ErrCOWCapacity
+					}
+					if err := admit(mapCharge + idCharge); err != nil {
+						entry = node.LeafEntry{}
+						return err
+					}
+					if seen == nil {
+						seen = make(map[string]struct{})
+					}
+					seen[string(id)] = struct{}{}
+				}
 			}
 			if opts.Limit > 0 && emitted >= opts.Limit {
 				truncated = true
