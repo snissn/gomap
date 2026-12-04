@@ -180,17 +180,19 @@ func (s *GroupRoutedSubmitter) submitCommandEntryV1(ctx context.Context, entry [
 		return SubmitResultV1{}, errors.Join(ErrRouteTargetUnknown, routeErrorWithMetadata(metadata, "route group %q is not configured locally", target.GroupID))
 	}
 	if metadata.HasExpectedCatalogVersion {
-		if provider, ok := submitter.(CatalogVersionProvider); ok {
-			currentVersion, hasVersion, verErr := provider.CurrentCatalogVersion(ctx)
-			if verErr != nil {
-				return SubmitResultV1{}, errors.Join(ErrMissingCatalogVersion, verErr)
-			}
-			if !hasVersion {
-				return SubmitResultV1{}, ErrMissingCatalogVersion
-			}
-			if currentVersion != metadata.ExpectedCatalogVersion {
-				return SubmitResultV1{}, errors.Join(ErrCatalogVersionMismatch, fmt.Errorf("group %q catalog version %d does not match expected %d", target.GroupID, currentVersion, metadata.ExpectedCatalogVersion))
-			}
+		provider, ok := submitter.(CatalogVersionProvider)
+		if !ok {
+			return SubmitResultV1{}, ErrMissingCatalogVersion
+		}
+		currentVersion, hasVersion, verErr := provider.CurrentCatalogVersion(ctx)
+		if verErr != nil {
+			return SubmitResultV1{}, errors.Join(ErrMissingCatalogVersion, verErr)
+		}
+		if !hasVersion {
+			return SubmitResultV1{}, ErrMissingCatalogVersion
+		}
+		if currentVersion != metadata.ExpectedCatalogVersion {
+			return SubmitResultV1{}, errors.Join(ErrCatalogVersionMismatch, fmt.Errorf("group %q catalog version %d does not match expected %d", target.GroupID, currentVersion, metadata.ExpectedCatalogVersion))
 		}
 	}
 	if preCommit != nil {

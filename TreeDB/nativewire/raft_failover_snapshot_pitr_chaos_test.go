@@ -24,8 +24,7 @@ import (
 	"github.com/snissn/gomap/TreeDB/internal/rootpublication"
 )
 
-func chaosInsertEntryV1(t testing.TB, collection string, catalogVersion uint64, docID, payload string) []byte {
-	t.Helper()
+func chaosInsertEntryV1(collection string, catalogVersion uint64, docID, payload string) ([]byte, error) {
 	sections := []iwire.Section{
 		{ID: iwire.SectionCommandHeader, Bytes: iwire.AppendCommandHeader(nil, iwire.CommandHeader{ID: iwire.CommandInsertBatch, Version: 1})},
 		collectionNameRef(collection),
@@ -37,13 +36,13 @@ func chaosInsertEntryV1(t testing.TB, collection string, catalogVersion uint64, 
 	}
 	validated, err := iwire.MustV1Registry().ValidateRequestSections(sections)
 	if err != nil {
-		t.Fatalf("ValidateRequestSections(insert %s): %v", docID, err)
+		return nil, fmt.Errorf("ValidateRequestSections(insert %s): %w", docID, err)
 	}
 	entry, err := iwire.AppendDeterministicEntry(nil, validated)
 	if err != nil {
-		t.Fatalf("AppendDeterministicEntry(insert %s): %v", docID, err)
+		return nil, fmt.Errorf("AppendDeterministicEntry(insert %s): %w", docID, err)
 	}
-	return entry
+	return entry, nil
 }
 
 type chaosThreeNodeDataCluster struct {
@@ -330,6 +329,8 @@ func TestRaftFailoverSnapshotPITRChaos(t *testing.T) {
 			ackedCount  atomic.Int64
 			stopWriting atomic.Bool
 			writerWG    sync.WaitGroup
+			writerErrMu sync.Mutex
+			writerErr   error
 		)
 
 		writerWG.Add(1)
@@ -352,7 +353,15 @@ func TestRaftFailoverSnapshotPITRChaos(t *testing.T) {
 					if verErr != nil || !ok {
 						continue
 					}
-					entry := chaosInsertEntryV1(t, "items", ver, docID, payload)
+					entry, entryErr := chaosInsertEntryV1("items", ver, docID, payload)
+					if entryErr != nil {
+						writerErrMu.Lock()
+						if writerErr == nil {
+							writerErr = entryErr
+						}
+						writerErrMu.Unlock()
+						return
+					}
 					_, err = n.submitter.SubmitCommandEntryV1(ctx, entry, raftentry.RequestMetadataV1{
 						RequestID: 100 + seq,
 						AckPolicy: iwire.AckRaftCommitted,
@@ -396,6 +405,12 @@ func TestRaftFailoverSnapshotPITRChaos(t *testing.T) {
 
 		stopWriting.Store(true)
 		writerWG.Wait()
+		writerErrMu.Lock()
+		bgErr := writerErr
+		writerErrMu.Unlock()
+		if bgErr != nil {
+			t.Fatalf("background writer: %v", bgErr)
+		}
 
 		// Reconnect the previously isolated leader and wait for all 3 nodes to converge.
 		cluster.connectAll()
@@ -489,7 +504,11 @@ func TestRaftFailoverSnapshotPITRChaos(t *testing.T) {
 		for i := 1; i <= 8; i++ {
 			docID := fmt.Sprintf("snap-doc-%02d", i)
 			payload := fmt.Sprintf(`{"_id":"%s","v":%d}`, docID, i)
-			res, err := leader.submitter.SubmitCommandEntryV1(ctx, chaosInsertEntryV1(t, "items", catalogVer, docID, payload), raftentry.RequestMetadataV1{
+			entry, err := chaosInsertEntryV1("items", catalogVer, docID, payload)
+			if err != nil {
+				t.Fatalf("chaosInsertEntryV1(%s): %v", docID, err)
+			}
+			res, err := leader.submitter.SubmitCommandEntryV1(ctx, entry, raftentry.RequestMetadataV1{
 				RequestID: uint64(10 + i),
 				AckPolicy: iwire.AckRaftCommitted,
 			})

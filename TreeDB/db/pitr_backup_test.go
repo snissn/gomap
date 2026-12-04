@@ -310,6 +310,44 @@ func TestPITRBackupRestoreFailClosed(t *testing.T) {
 			t.Fatalf("partial target state left behind: %v", statErr)
 		}
 	})
+
+	t.Run("unmanifested_wal_segment_rejected", func(t *testing.T) {
+		extraArchive := filepath.Join(t.TempDir(), "archive-extra-wal")
+		copyDirForPITRTest(t, archiveDir, extraArchive)
+
+		// Copy an existing WAL segment to an unmanifested filename in archiveDir/wal.
+		walDir := filepath.Join(extraArchive, "wal")
+		entries, err := os.ReadDir(walDir)
+		if err != nil {
+			t.Fatalf("ReadDir(wal): %v", err)
+		}
+		var sample []byte
+		for _, e := range entries {
+			if !e.IsDir() {
+				sample, err = os.ReadFile(filepath.Join(walDir, e.Name()))
+				if err != nil {
+					t.Fatalf("ReadFile(%s): %v", e.Name(), err)
+				}
+				break
+			}
+		}
+		if len(sample) == 0 {
+			t.Fatal("no wal segment found in PITR archive")
+		}
+		extraWAL := filepath.Join(walDir, "commit-l255-009999.log")
+		if err := os.WriteFile(extraWAL, sample, 0o600); err != nil {
+			t.Fatalf("WriteFile(extraWAL): %v", err)
+		}
+
+		target := filepath.Join(t.TempDir(), "target-extra-wal")
+		_, err = RestorePITRBackup(extraArchive, target, PITRRestoreOptions{TargetLSN: 0})
+		if !errors.Is(err, ErrPITRInvalidArchive) {
+			t.Fatalf("err=%v want ErrPITRInvalidArchive", err)
+		}
+		if _, statErr := os.Stat(target); !os.IsNotExist(statErr) {
+			t.Fatalf("partial target state left behind: %v", statErr)
+		}
+	})
 }
 
 func copyDirForPITRTest(t testing.TB, src, dst string) {

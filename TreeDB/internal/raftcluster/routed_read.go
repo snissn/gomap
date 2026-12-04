@@ -181,8 +181,17 @@ func (c *GroupRoutedReadIndexCoordinator) CoordinateRoutedReadIndexWithCatalogV1
 	if !hasVersion {
 		return ReadIndexProof{}, AppliedProgress{}, 0, ErrMissingCatalogVersion
 	}
-	if req.HasExpectedCatalogVersion && currentVersion != req.ExpectedCatalogVersion {
-		return ReadIndexProof{}, AppliedProgress{}, 0, errors.Join(ErrCatalogVersionMismatch, fmt.Errorf("group %q catalog version %d does not match expected %d", req.Target.GroupID, currentVersion, req.ExpectedCatalogVersion))
+	hasExpectedCatalogVersion := req.HasExpectedCatalogVersion
+	expectedCatalogVersion := req.ExpectedCatalogVersion
+	if req.RouteMetadata.HasExpectedCatalogVersion {
+		if hasExpectedCatalogVersion && expectedCatalogVersion != req.RouteMetadata.ExpectedCatalogVersion {
+			return ReadIndexProof{}, AppliedProgress{}, 0, errors.Join(ErrCatalogVersionMismatch, fmt.Errorf("group %q expected catalog version %d conflicts with route metadata %d", req.Target.GroupID, expectedCatalogVersion, req.RouteMetadata.ExpectedCatalogVersion))
+		}
+		hasExpectedCatalogVersion = true
+		expectedCatalogVersion = req.RouteMetadata.ExpectedCatalogVersion
+	}
+	if hasExpectedCatalogVersion && currentVersion != expectedCatalogVersion {
+		return ReadIndexProof{}, AppliedProgress{}, 0, errors.Join(ErrCatalogVersionMismatch, fmt.Errorf("group %q catalog version %d does not match expected %d", req.Target.GroupID, currentVersion, expectedCatalogVersion))
 	}
 	ownerTarget := ReadIndexBarrier{NodeID: owner.nodeID, GroupID: req.Target.GroupID}
 	proof, err := owner.readIndexProvider.ReadIndex(ctx, ownerTarget)
@@ -207,8 +216,8 @@ func (c *GroupRoutedReadIndexCoordinator) CoordinateRoutedReadIndexWithCatalogV1
 	if !postHasVersion {
 		return ReadIndexProof{}, AppliedProgress{}, 0, ErrMissingCatalogVersion
 	}
-	if req.HasExpectedCatalogVersion && postVersion != req.ExpectedCatalogVersion {
-		return ReadIndexProof{}, AppliedProgress{}, 0, errors.Join(ErrCatalogVersionMismatch, fmt.Errorf("group %q post-apply catalog version %d does not match expected %d", req.Target.GroupID, postVersion, req.ExpectedCatalogVersion))
+	if hasExpectedCatalogVersion && postVersion != expectedCatalogVersion {
+		return ReadIndexProof{}, AppliedProgress{}, 0, errors.Join(ErrCatalogVersionMismatch, fmt.Errorf("group %q post-apply catalog version %d does not match expected %d", req.Target.GroupID, postVersion, expectedCatalogVersion))
 	}
 	return proof, progress, postVersion, nil
 }

@@ -934,6 +934,23 @@ type fixedPeerRemoteSubmitterV1 struct {
 	group   FixedPeerTCPGroupV1
 }
 
+func (s fixedPeerRemoteSubmitterV1) CurrentCatalogVersion(ctx context.Context) (uint64, bool, error) {
+	if s.runtime == nil {
+		return 0, false, nil
+	}
+	local := s.runtime.localDataV1(s.group.ID)
+	if local == nil || local.startErr != nil {
+		return 0, false, nil
+	}
+	if provider, ok := local.submitter.(raftcluster.CatalogVersionProvider); ok {
+		return provider.CurrentCatalogVersion(ctx)
+	}
+	if local.fsm != nil {
+		return local.fsm.CurrentCatalogVersion(ctx)
+	}
+	return 0, false, nil
+}
+
 func (s fixedPeerRemoteSubmitterV1) SubmitCommandEntryV1(ctx context.Context, entry []byte, metadata raftentry.RequestMetadataV1) (raftcluster.SubmitResultV1, error) {
 	// The dispatcher has already fenced these exact route members. Reuse that
 	// bounded identity set; a second catalog RPC on every write is unnecessary.
@@ -1176,6 +1193,32 @@ func (r *FixedPeerTCPRuntimeV1) serve(w http.ResponseWriter, request *http.Reque
 		}
 		var proof raftcluster.ReadIndexProof
 		proof, err = local.provider.ReadIndex(ctx, raftcluster.ReadIndexBarrier{NodeID: r.config.NodeID, GroupID: group})
+		if err == nil && body.Metadata.HasExpectedCatalogVersion {
+			barrier := proof.AppliedIndexBarrier()
+			var progress raftcluster.AppliedProgress
+			progress, err = local.fsm.WaitAppliedIndex(ctx, barrier)
+			if err != nil {
+				return
+			}
+			if err = barrier.Check(progress); err != nil {
+				return
+			}
+			var postVer uint64
+			var postOK bool
+			postVer, postOK, err = local.fsm.CurrentCatalogVersion(ctx)
+			if err != nil {
+				err = errors.Join(raftcluster.ErrMissingCatalogVersion, err)
+				return
+			}
+			if !postOK {
+				err = raftcluster.ErrMissingCatalogVersion
+				return
+			}
+			if postVer != body.Metadata.ExpectedCatalogVersion {
+				err = errors.Join(raftcluster.ErrCatalogVersionMismatch, fmt.Errorf("group %q post-apply catalog version %d does not match expected %d", group, postVer, body.Metadata.ExpectedCatalogVersion))
+				return
+			}
+		}
 		if err == nil {
 			reply.ReadProof = &proof
 		}

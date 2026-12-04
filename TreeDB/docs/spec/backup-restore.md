@@ -250,3 +250,84 @@ published root, snapshot, read view, or backup manifest references the file.
 
 Quarantined IDs remain reserved until purge is durable. Purge may run only
 after a successful checkpoint/cleanup boundary or an explicit operator command.
+
+## 5. Point-In-Time Recovery (PITR) Archive Format
+
+`ExportPITRBackup` and `RestorePITRBackup` define a self-contained, immutable
+PITR archive directory format backed by `pitr_manifest.json` (`format_version: 1`).
+
+### 5.1 Archive Layout
+
+A valid PITR archive directory contains:
+
+- `pitr_manifest.json` — JSON manifest (`PITRManifest`, `format_version: 1`)
+  recording `base_lsn`, `min_wal_lsn`, `max_lsn`, `created_at_unix_nano`, and
+  the sorted `files` array (`PITRFileEntry`: `rel_path`, `size_bytes`, lowercase
+  hex `sha256`, and `kind`).
+- `index.db` (`kind: "index"`) — required base index image exported from an
+  immutable `PhysicalSnapshotCutV1`.
+- `primary.db` (`kind: "primary"`) — optional primary storage image exported
+  from the same `PhysicalSnapshotCutV1` when primary storage is enabled.
+- `format.json` (`kind: "format"`) — optional store format metadata copied from
+  the source DB directory when present.
+- `wal/commit-l<lane>-<seq>.log` (`kind: "wal"`) — Command WAL segment prefixes
+  captured via `CaptureCommandWALSnapshotPrefix`.
+- `value_vlog/*` (`kind: "value_vlog"`) — persistent value-log segments required
+  by both the base snapshot cut and the archived Command WAL frames.
+- `leaf_vlog/*` (`kind: "leaf_vlog"`) — persistent outer-leaf value-log segments
+  when outer leaves in value log are enabled.
+
+### 5.2 Export Barrier and Dependency Retention
+
+`ExportPITRBackup` stages all files into a sibling temporary directory, fsyncs
+each file and the staging directory, and atomically renames the staging
+directory into the empty target `archiveDir`:
+
+1. `CheckpointWithoutCommandWALCleanup` establishes a checkpointed base while
+   retaining Command WAL history for point-in-time replay.
+2. `CapturePhysicalSnapshotCutV1` captures an immutable physical cut of
+   `index.db` (and `primary.db`), pinning referenced value-log segments until
+   cut release. `BaseLSN` is read from `cut.StateToken().AppliedCommandLSN`
+   rather than live mutable DB state.
+3. Command WAL segment prefixes (`wal/`) and persistent value-log dependencies
+   (`value_vlog/`, `leaf_vlog/`) are captured together under one storage barrier
+   (`maintenanceMu`, `teardownMu`, command-WAL admission/publish, and `writeMu`)
+   so concurrent writes cannot append a Command WAL frame referencing an
+   uncopied value-log RID.
+
+### 5.3 LSN Semantics (`BaseLSN`, `MinWALLSN`, `MaxLSN`, `TargetLSN`)
+
+- `BaseLSN`: `AppliedCommandLSN` of the captured `PhysicalSnapshotCutV1`.
+- `MinWALLSN`: lowest Command WAL frame LSN present in the archive (`0` when no
+  WAL frames are archived).
+- `MaxLSN`: highest recoverable LSN in the archive (`max(BaseLSN, maxWALLSN)`).
+- `TargetLSN` (`PITRRestoreOptions.TargetLSN`): inclusive replay target:
+  - `TargetLSN == 0` restores to `Manifest.MaxLSN`.
+  - `TargetLSN > Manifest.MaxLSN` fails closed with `ErrPITRTargetLSNOutOfRange`.
+  - `TargetLSN >= Manifest.BaseLSN` restores `index.db` (and `primary.db`),
+    `format.json`, `value_vlog/`, and `leaf_vlog/`, then replays archived
+    Command WAL frames `BaseLSN+1..TargetLSN`.
+  - `TargetLSN < Manifest.BaseLSN` requires complete Command WAL lineage
+    starting at LSN `1` (`MinWALLSN == 1`); restore omits `index.db` /
+    `primary.db`, opens a fresh index at LSN `0`, and replays frames
+    `1..TargetLSN`.
+
+### 5.4 Verification and Fail-Closed Restore Rules
+
+`RestorePITRBackup` never mutates `archiveDir`, stages restoration into a fresh
+temporary directory, and promotes it only after verification and replay succeed:
+
+- Non-empty `targetDir` fails closed with `ErrPITRTargetNotEmpty`.
+- Missing/unreadable manifest, unsupported `format_version`, empty `files`,
+  missing `index.db`, duplicate or unsafe relative paths, `kind: "wal"` entries
+  outside `wal/`, non-WAL entries inside `wal/`, or any unmanifested file or
+  subdirectory in `archiveDir/wal/` fail closed with `ErrPITRInvalidArchive`.
+- Every manifest entry is verified for exact byte length and constant-time
+  SHA-256 digest before restore proceeds (`ErrPITRChecksumMismatch` on mismatch).
+- Command WAL validation scans only manifest-verified `kind: "wal"` segments
+  and fails closed (`ErrPITRCorruptWAL`) on non-command segments, frame decode
+  or checksum errors, non-monotonic or duplicate LSNs, lineage gaps, or a final
+  restored `AppliedCommandLSN != TargetLSN`.
+- Value-log scanning during PITR Command WAL replay wires the database
+  dictionary lookup (`LookupSystemDictBytes`) so dictionary-compressed value-log
+  frames resolve cleanly during replay.

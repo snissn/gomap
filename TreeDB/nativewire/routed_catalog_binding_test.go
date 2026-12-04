@@ -2,7 +2,6 @@ package nativewire
 
 import (
 	"context"
-	"encoding/binary"
 	"errors"
 	"sync/atomic"
 	"testing"
@@ -510,7 +509,6 @@ func TestRoutedCatalogBindingRejectsStaleCatalogVersionAndEpochDigest(t *testing
 		if _, err := client.Submit(ctx, leaderRT.config.NodeID, badEntry, baseMeta); !errors.Is(err, raftcluster.ErrCatalogVersionMismatch) {
 			t.Fatalf("stale entry catalog version /v1/submit err=%v want ErrCatalogVersionMismatch", err)
 		}
-		_ = binary.AppendUvarint
 	})
 }
 

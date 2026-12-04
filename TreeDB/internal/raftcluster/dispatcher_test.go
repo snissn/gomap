@@ -479,6 +479,24 @@ func TestGroupRoutedSubmitterRejectsMissingSerializedPreCommitV1(t *testing.T) {
 	}
 }
 
+func TestGroupRoutedSubmitterRejectsMissingCatalogVersionProviderV1(t *testing.T) {
+	groupA := &submitOnlyGroupSubmitter{groupID: "group-a"}
+	registry, err := NewGroupSubmitterRegistryV1([]GroupSubmitterV1{{GroupID: "group-a", Submitter: groupA}})
+	if err != nil {
+		t.Fatalf("NewGroupSubmitterRegistryV1: %v", err)
+	}
+	dispatcher, err := NewCatalogMetaGroupRoutedSubmitter(registry, &recordingCatalogRouteValidator{})
+	if err != nil {
+		t.Fatalf("NewCatalogMetaGroupRoutedSubmitter: %v", err)
+	}
+	meta := routeMetadata("group-a", iwire.AckRaftCommitted)
+	meta.HasExpectedCatalogVersion = true
+	meta.ExpectedCatalogVersion = 42
+	if _, err := dispatcher.SubmitCommandEntryV1(context.Background(), testClusterCommandEntry(t, 7), meta); !errors.Is(err, ErrMissingCatalogVersion) {
+		t.Fatalf("SubmitCommandEntryV1 err=%v want ErrMissingCatalogVersion", err)
+	}
+}
+
 func newTestGroupRoutedSubmitter(tb testing.TB, submitters ...*recordingGroupSubmitter) *GroupRoutedSubmitter {
 	tb.Helper()
 	entries := make([]GroupSubmitterV1, len(submitters))

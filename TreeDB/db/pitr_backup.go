@@ -116,7 +116,7 @@ func ExportPITRBackup(db *DB, archiveDir string) (PITRManifest, error) {
 	}
 	defer func() { _ = cut.Close() }()
 
-	baseLSN := db.State().AppliedCommandLSN
+	baseLSN := cut.StateToken().AppliedCommandLSN
 	var files []PITRFileEntry
 
 	// 1. Export index.db (and primary.db if enabled) from the immutable cut.
@@ -150,33 +150,19 @@ func ExportPITRBackup(db *DB, archiveDir string) (PITRManifest, error) {
 		return PITRManifest{}, statErr
 	}
 
-	// 3. Copy value_vlog and leaf_vlog files.
+	// 3 & 4. Capture Command WAL prefixes and their value_vlog/leaf_vlog
+	// dependencies under one common storage barrier so concurrent writes cannot
+	// emit a WAL frame referencing an uncopied value-log RID.
 	layout := resolveStorageLayout(db.dir)
-	for _, sub := range []struct {
-		dir    string
-		prefix string
-		kind   string
-	}{
-		{dir: layout.valueVLogDir, prefix: "value_vlog", kind: "value_vlog"},
-		{dir: layout.leafVLogDir, prefix: "leaf_vlog", kind: "leaf_vlog"},
-	} {
-		entries, err := copyPITRSubdirFiles(sub.dir, stageDir, sub.prefix, sub.kind)
-		if err != nil {
-			return PITRManifest{}, err
-		}
-		files = append(files, entries...)
-	}
-
-	// 4. Capture Command WAL segments using CaptureCommandWALSnapshotPrefix so
-	// concurrent later appends cannot leak into the exported cut.
-	walEntries, err := exportPITRWALSegments(ctx, layout.walDir, stageDir)
+	walEntries, vlogEntries, err := exportPITRWALAndVLogUnderBarrier(ctx, db, layout, stageDir)
 	if err != nil {
 		return PITRManifest{}, err
 	}
+	files = append(files, vlogEntries...)
 	files = append(files, walEntries...)
 
 	// 5. Strictly validate the exported WAL segments and compute LSN bounds.
-	walFrames, err := scanAndValidatePITRWALDir(filepath.Join(stageDir, "wal"))
+	walFrames, err := scanAndValidatePITRWALEntries(stageDir, walEntries)
 	if err != nil {
 		return PITRManifest{}, err
 	}
@@ -248,7 +234,7 @@ func RestorePITRBackup(archiveDir, targetDir string, opts PITRRestoreOptions) (P
 	}
 
 	// Strictly validate all archived WAL segments before mutating anything.
-	walFrames, err := scanAndValidatePITRWALDir(filepath.Join(archiveDir, "wal"))
+	walFrames, err := scanAndValidatePITRWALEntries(archiveDir, manifest.Files)
 	if err != nil {
 		return PITRRestoreResult{}, err
 	}
@@ -473,6 +459,45 @@ func copyPITRSubdirFiles(srcDir, dstRoot, relPrefix, kind string) ([]PITRFileEnt
 	return out, nil
 }
 
+func exportPITRWALAndVLogUnderBarrier(ctx context.Context, db *DB, layout storageLayout, stageDir string) ([]PITRFileEntry, []PITRFileEntry, error) {
+	db.maintenanceMu.Lock()
+	defer db.maintenanceMu.Unlock()
+	db.teardownMu.RLock()
+	defer db.teardownMu.RUnlock()
+	unlockAdmission := db.lockCommandWALQuiescentAdmission()
+	defer unlockAdmission()
+	unlockPublish := db.lockCommandWALRawPublish()
+	defer unlockPublish()
+	db.writeMu.Lock()
+	defer db.writeMu.Unlock()
+
+	if db.closing.Load() {
+		return nil, nil, ErrClosed
+	}
+
+	walEntries, err := exportPITRWALSegments(ctx, layout.walDir, stageDir)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	var vlogEntries []PITRFileEntry
+	for _, sub := range []struct {
+		dir    string
+		prefix string
+		kind   string
+	}{
+		{dir: layout.valueVLogDir, prefix: "value_vlog", kind: "value_vlog"},
+		{dir: layout.leafVLogDir, prefix: "leaf_vlog", kind: "leaf_vlog"},
+	} {
+		entries, err := copyPITRSubdirFiles(sub.dir, stageDir, sub.prefix, sub.kind)
+		if err != nil {
+			return nil, nil, err
+		}
+		vlogEntries = append(vlogEntries, entries...)
+	}
+	return walEntries, vlogEntries, nil
+}
+
 func exportPITRWALSegments(ctx context.Context, walDir, stageDir string) ([]PITRFileEntry, error) {
 	entries, err := os.ReadDir(walDir)
 	if errors.Is(err, os.ErrNotExist) {
@@ -537,6 +562,7 @@ func loadAndVerifyPITRArchive(archiveDir string) (PITRManifest, error) {
 		return PITRManifest{}, fmt.Errorf("%w: manifest contains no files", ErrPITRInvalidArchive)
 	}
 	seen := make(map[string]struct{}, len(manifest.Files))
+	walManifestSet := make(map[string]struct{})
 	hasIndex := false
 	for _, entry := range manifest.Files {
 		if err := validatePITRRelPath(entry.RelPath); err != nil {
@@ -549,6 +575,16 @@ func loadAndVerifyPITRArchive(archiveDir string) (PITRManifest, error) {
 		if entry.RelPath == "index.db" {
 			hasIndex = true
 		}
+		inWALDir := path.Dir(entry.RelPath) == "wal"
+		if entry.Kind == "wal" && !inWALDir {
+			return PITRManifest{}, fmt.Errorf("%w: wal manifest entry %q outside wal/", ErrPITRInvalidArchive, entry.RelPath)
+		}
+		if entry.Kind != "wal" && inWALDir {
+			return PITRManifest{}, fmt.Errorf("%w: non-wal manifest entry %q inside wal/", ErrPITRInvalidArchive, entry.RelPath)
+		}
+		if entry.Kind == "wal" {
+			walManifestSet[entry.RelPath] = struct{}{}
+		}
 		fullPath := filepath.Join(archiveDir, filepath.FromSlash(entry.RelPath))
 		if err := verifyPITRFileChecksum(fullPath, entry); err != nil {
 			return PITRManifest{}, err
@@ -556,6 +592,21 @@ func loadAndVerifyPITRArchive(archiveDir string) (PITRManifest, error) {
 	}
 	if !hasIndex {
 		return PITRManifest{}, fmt.Errorf("%w: manifest missing index.db", ErrPITRInvalidArchive)
+	}
+	// Fail closed on any extra or unmanifested entry in archiveDir/wal.
+	walDir := filepath.Join(archiveDir, "wal")
+	walDirEntries, err := os.ReadDir(walDir)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return PITRManifest{}, fmt.Errorf("%w: read wal dir: %v", ErrPITRInvalidArchive, err)
+	}
+	for _, entry := range walDirEntries {
+		if entry.IsDir() {
+			return PITRManifest{}, fmt.Errorf("%w: unexpected subdirectory %q in wal/", ErrPITRInvalidArchive, entry.Name())
+		}
+		rel := path.Join("wal", entry.Name())
+		if _, ok := walManifestSet[rel]; !ok {
+			return PITRManifest{}, fmt.Errorf("%w: unmanifested wal file %q", ErrPITRInvalidArchive, rel)
+		}
 	}
 	return manifest, nil
 }
@@ -593,11 +644,30 @@ func verifyPITRFileChecksum(fullPath string, entry PITRFileEntry) error {
 	return nil
 }
 
-func scanAndValidatePITRWALDir(walDir string) ([]commandWALV2PhysicalFrame, error) {
-	segments, err := listSegmentsInDir(walDir)
-	if err != nil {
-		return nil, fmt.Errorf("%w: list wal dir: %v", ErrPITRCorruptWAL, err)
+func scanAndValidatePITRWALEntries(archiveDir string, entries []PITRFileEntry) ([]commandWALV2PhysicalFrame, error) {
+	segments := make([]logSegment, 0, len(entries))
+	for _, entry := range entries {
+		if entry.Kind != "wal" {
+			continue
+		}
+		name := path.Base(entry.RelPath)
+		lane, seq, valueLog, ok := parseLogSeq(name)
+		if !ok || valueLog {
+			return nil, fmt.Errorf("%w: unexpected non-command wal segment %q", ErrPITRCorruptWAL, name)
+		}
+		segments = append(segments, logSegment{
+			seq:      seq,
+			lane:     lane,
+			path:     filepath.Join(archiveDir, filepath.FromSlash(entry.RelPath)),
+			valueLog: false,
+		})
 	}
+	sort.Slice(segments, func(i, j int) bool {
+		if segments[i].lane != segments[j].lane {
+			return segments[i].lane < segments[j].lane
+		}
+		return segments[i].seq < segments[j].seq
+	})
 	frames := make([]commandWALV2PhysicalFrame, 0, 64)
 	for _, seg := range segments {
 		if seg.valueLog {
@@ -718,9 +788,13 @@ func replayPITRCommandWALFrames(database *DB, stageDir string, physicalFrames []
 	if err != nil {
 		return 0, err
 	}
+	dictLookup := database.valueLogDictLookup
+	if dictLookup == nil {
+		dictLookup = database.LookupSystemDictBytes
+	}
 	var ridMap map[uint64]page.ValuePtr
 	if needsRIDMap {
-		ridMap, err = scanValueLogSegments(vlogSegments, nil)
+		ridMap, err = scanValueLogSegments(vlogSegments, dictLookup)
 		if err != nil {
 			return 0, err
 		}
@@ -754,7 +828,7 @@ func replayPITRCommandWALFrames(database *DB, stageDir string, physicalFrames []
 			return ridMap, nil
 		}
 		var err error
-		ridMap, err = scanValueLogSegments(vlogSegments, nil)
+		ridMap, err = scanValueLogSegments(vlogSegments, dictLookup)
 		if err != nil {
 			return nil, err
 		}
