@@ -6278,20 +6278,23 @@ func (c *Collection) flushBufferedNoIndexLocked(domain *collectionWriteDomain, r
 		Iter:          iter,
 		StoragePolicy: domain.storagePolicy,
 	}}
+	preflight := func() error {
+		return c.validateRootDescriptorSystemDelta(baseCommitSeq, baseSystemRoot, []string{rootName}, baseRootIDs)
+	}
 	var newSystemRoot uint64
 	var rootIDs []uint64
 	if commandWALIntent != nil {
 		if rawPublishLocked || c.commandWALRawPublishLocked {
-			newSystemRoot, rootIDs, err = c.db.PublishStagedOrderedRootDeltaGroupWithCommandWALAndSystemDeltaBuilder(ordered, commandWALIntent, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
+			newSystemRoot, rootIDs, err = c.db.PublishStagedOrderedRootDeltaGroupWithPreflightCommandWALAndSystemDeltaBuilder(ordered, preflight, commandWALIntent, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
 				return c.buildRootDescriptorSystemDeltaIterator(baseCommitSeq, baseSystemRoot, []string{rootName}, baseRootIDs, rootIDs)
 			})
 		} else {
-			newSystemRoot, rootIDs, err = c.db.PublishOrderedRootDeltaGroupWithCommandWALAndSystemDeltaBuilder(ordered, commandWALIntent, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
+			newSystemRoot, rootIDs, err = c.db.PublishOrderedRootDeltaGroupWithPreflightCommandWALAndSystemDeltaBuilder(ordered, preflight, commandWALIntent, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
 				return c.buildRootDescriptorSystemDeltaIterator(baseCommitSeq, baseSystemRoot, []string{rootName}, baseRootIDs, rootIDs)
 			})
 		}
 	} else {
-		newSystemRoot, rootIDs, err = c.db.PublishOrderedRootDeltaGroupWithSystemDeltaBuilder(ordered, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
+		newSystemRoot, rootIDs, err = c.db.PublishOrderedRootDeltaGroupWithPreflightAndSystemDeltaBuilder(ordered, preflight, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
 			return c.buildRootDescriptorSystemDeltaIterator(baseCommitSeq, baseSystemRoot, []string{rootName}, baseRootIDs, rootIDs)
 		})
 	}
@@ -12872,10 +12875,14 @@ func isRetriableCollectionMutationError(err error) bool {
 	// Once publication ownership transferred, running a logical mutation again
 	// can apply it twice. Callers with operation-specific reconciliation must
 	// handle this status before consulting ordinary pre-publication retry classes.
-	if backenddb.CommitPublicationAccepted(err) || errors.Is(err, ErrCommitAmbiguous) {
+	if backenddb.CommitPublicationAccepted(err) ||
+		errors.Is(err, ErrCommitAmbiguous) ||
+		errors.Is(err, backenddb.ErrRecoveryRequired) ||
+		errors.Is(err, ErrRecoveryRequired) {
 		return false
 	}
 	return errors.Is(err, ErrConcurrentMutation) ||
+		errors.Is(err, backenddb.ErrConcurrentModification) ||
 		isRetriableOrderedRootPublishConflict(err) ||
 		isRetriableCollectionCatalogReadEOF(err)
 }
@@ -15650,10 +15657,11 @@ func (c *Collection) deleteBatchOnce(documentIDs [][]byte, commandWALIntent *bac
 		}
 		return len(existing), nil
 	} else if commandWALIntent != nil {
-		err = c.withCommandWALPublishCoordinatorAdmission(commandWALIntent, admission, func() error {
+		preflight := func() error {
 			return c.validateRootDescriptorSystemDeltaForMeta(c.currentMeta(), baseCommitSeq, baseSystemRoot, rootNames, baseRootIDs)
-		}, func() error {
-			newSystemRoot, rootIDs, err = c.db.PublishStagedOrderedRootDeltaBatchGroupWithCommandWALAndSystemDeltaBuilder(ordered, commandWALIntent, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
+		}
+		err = c.withCommandWALPublishCoordinatorAdmission(commandWALIntent, admission, preflight, func() error {
+			newSystemRoot, rootIDs, err = c.db.PublishStagedOrderedRootDeltaBatchGroupWithPreflightCommandWALAndSystemDeltaBuilder(ordered, preflight, commandWALIntent, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
 				return c.buildRootDescriptorSystemDeltaIterator(baseCommitSeq, baseSystemRoot, rootNames, baseRootIDs, rootIDs)
 			})
 			return err
@@ -15974,10 +15982,11 @@ func (c *Collection) deleteDocumentOnce(documentID []byte, predicate func(curren
 	} else if commandWALIntent != nil {
 		publishMeta = c.currentMeta()
 		publishRootNames = rootNames
-		err = c.withCommandWALPublishCoordinatorAdmission(commandWALIntent, admission, func() error {
+		preflight := func() error {
 			return c.validateRootDescriptorSystemDeltaForMeta(c.currentMeta(), baseCommitSeq, baseSystemRoot, rootNames, baseRootIDs)
-		}, func() error {
-			newSystemRoot, rootIDs, err = c.db.PublishStagedOrderedRootDeltaBatchGroupWithCommandWALAndSystemDeltaBuilder(ordered, commandWALIntent, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
+		}
+		err = c.withCommandWALPublishCoordinatorAdmission(commandWALIntent, admission, preflight, func() error {
+			newSystemRoot, rootIDs, err = c.db.PublishStagedOrderedRootDeltaBatchGroupWithPreflightCommandWALAndSystemDeltaBuilder(ordered, preflight, commandWALIntent, func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
 				return c.buildRootDescriptorSystemDeltaIterator(baseCommitSeq, baseSystemRoot, rootNames, baseRootIDs, rootIDs)
 			})
 			return err
