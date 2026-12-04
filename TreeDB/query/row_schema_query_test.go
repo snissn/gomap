@@ -121,3 +121,81 @@ func TestEngineRowQuerySelectAndGroupBy(t *testing.T) {
 		t.Fatalf("GROUP BY row 1 mismatch: %+v", resGB.Rows[1].Values)
 	}
 }
+
+func TestEngineRowBytesCoveringDistinctMatchesScan(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+
+	opts, err := collections.NewRowCollectionOptionsWithSchema(collections.DocumentFormatTemplateV1, &collections.RowSchema{
+		Columns: []collections.RowColumnDef{
+			{Name: "bin", Type: collections.RowColBytes, Nullable: false},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewRowCollectionOptionsWithSchema: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "row_bytes_cov",
+		Options: opts,
+		Indexes: []collections.IndexDefinition{
+			{Name: "idx_bin", Field: "bin", ValueType: collections.IndexValueBSONOrderedV2},
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("row_bytes_cov")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	if _, err := col.InsertRowBatch(
+		[][]byte{[]byte("r1"), []byte("r2")},
+		[][]collections.RowValue{
+			{collections.RowBytes([]byte("abc"))},
+			{collections.RowBytes([]byte("abc"))},
+		},
+	); err != nil {
+		t.Fatalf("InsertRowBatch: %v", err)
+	}
+
+	cp, err := query.Compile(col, mgr, query.QueryPlan{
+		CollectionName: "row_bytes_cov",
+		Distinct:       true,
+		PostProject: []query.NamedExpr{
+			{Name: "bin", Expr: query.Field("bin")},
+		},
+	}, query.QueryOptions{Workers: 1})
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	if cp.Explain().Route == query.RouteCoveringIndex {
+		t.Fatalf("expected non-covering route for RowColBytes DISTINCT, got %s", cp.Explain().Route)
+	}
+	res, err := cp.Execute(context.Background())
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if len(res.Rows) != 1 || res.Rows[0].Values[0].Kind != query.KindBytes || string(res.Rows[0].Values[0].Bytes) != "abc" {
+		t.Fatalf("DISTINCT bin = %+v, want single KindBytes(\"abc\")", res.Rows)
+	}
+
+	// COUNT(*) over RowColBytes index remains eligible for covering index.
+	cpCount, err := query.Compile(col, mgr, query.QueryPlan{
+		CollectionName: "row_bytes_cov",
+		GroupBy: &query.GroupBySpec{
+			Aggs: []query.AggSpec{{Name: "cnt", Op: query.AggCountStar}},
+		},
+	}, query.QueryOptions{Workers: 1})
+	if err != nil {
+		t.Fatalf("Compile count: %v", err)
+	}
+	if cpCount.Explain().Route != query.RouteCoveringIndex {
+		t.Fatalf("expected RouteCoveringIndex for COUNT(*), got %s", cpCount.Explain().Route)
+	}
+	resCount, err := cpCount.Execute(context.Background())
+	if err != nil {
+		t.Fatalf("Execute count: %v", err)
+	}
+	if len(resCount.Rows) != 1 || resCount.Rows[0].Values[0].I64 != 2 {
+		t.Fatalf("COUNT(*) = %+v, want 2", resCount.Rows)
+	}
+}

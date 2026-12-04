@@ -2233,3 +2233,51 @@ func TestEngineRowBytesBSONOrderedV2AndFloat32DirectPrecision(t *testing.T) {
 		t.Fatalf("Float32Vector = (%+v, %v), want [MaxFloat32, 0x3f800001]", vecVal.Float32Vector, err)
 	}
 }
+
+func TestEngineRowPatchRowEscapesBackslashColumnNames(t *testing.T) {
+	_, mgr := openRowSchemaTestDB(t)
+	colTwo := `a\\b`
+	colOne := `a\b`
+	colX := `a\x`
+	opts, err := NewRowCollectionOptionsWithSchema(DocumentFormatTemplateV1, &RowSchema{
+		Columns: []RowColumnDef{
+			{Name: colTwo, Type: RowColInt64, Nullable: false},
+			{Name: colOne, Type: RowColInt64, Nullable: false},
+			{Name: colX, Type: RowColInt64, Nullable: false},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewRowCollectionOptionsWithSchema: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&CollectionMeta{Name: "esc_cols", Options: opts}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("esc_cols")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	if _, err := col.InsertRowBatch(
+		[][]byte{[]byte("r1")},
+		[][]RowValue{{RowInt64(10), RowInt64(20), RowInt64(30)}},
+	); err != nil {
+		t.Fatalf("InsertRowBatch: %v", err)
+	}
+
+	// PatchRow targeting a\\b must update a\\b (not a\b).
+	mod, _, err := col.PatchRow([]byte("r1"), []RowFieldPatch{{Column: colTwo, Value: RowInt64(100)}})
+	if err != nil || !mod {
+		t.Fatalf("PatchRow(%q): mod=%v err=%v", colTwo, mod, err)
+	}
+	// PatchRow targeting a\x (which would be an invalid escape sequence if unescaped) must succeed.
+	mod, _, err = col.PatchRow([]byte("r1"), []RowFieldPatch{{Column: colX, Value: RowInt64(300)}})
+	if err != nil || !mod {
+		t.Fatalf("PatchRow(%q): mod=%v err=%v", colX, mod, err)
+	}
+	got, found, err := col.GetRow([]byte("r1"), nil)
+	if err != nil || !found {
+		t.Fatalf("GetRow: found=%v err=%v", found, err)
+	}
+	if got[0].Int64 != 100 || got[1].Int64 != 20 || got[2].Int64 != 300 {
+		t.Fatalf("got = (%d, %d, %d), want (100, 20, 300)", got[0].Int64, got[1].Int64, got[2].Int64)
+	}
+}

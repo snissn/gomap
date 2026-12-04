@@ -973,27 +973,43 @@ func (c *Collection) PatchRow(id []byte, patches []RowFieldPatch) (modified bool
 	return modified, stats, err
 }
 
+func escapeRowSchemaPatchPath(name string) string {
+	if strings.IndexByte(name, '\\') < 0 && strings.IndexByte(name, '.') < 0 {
+		return name
+	}
+	var b strings.Builder
+	b.Grow(len(name) + 4)
+	for i := 0; i < len(name); i++ {
+		if name[i] == '\\' || name[i] == '.' {
+			b.WriteByte('\\')
+		}
+		b.WriteByte(name[i])
+	}
+	return b.String()
+}
+
 func rowFieldPatchToTemplateV1Patch(col RowColumnDef, v RowValue) (TemplateV1FieldPatch, error) {
+	path := escapeRowSchemaPatchPath(col.Name)
 	if v.IsNull {
-		return PatchSetNull(col.Name), nil
+		return PatchSetNull(path), nil
 	}
 	switch col.Type {
 	case RowColInt64:
-		return PatchSetInt64(col.Name, v.Int64), nil
+		return PatchSetInt64(path, v.Int64), nil
 	case RowColUint64:
-		return PatchSetUint64(col.Name, v.Uint64), nil
+		return PatchSetUint64(path, v.Uint64), nil
 	case RowColFloat64:
-		return PatchSetFloat64(col.Name, v.Float64), nil
+		return PatchSetFloat64(path, v.Float64), nil
 	case RowColBool:
-		return PatchSetBool(col.Name, v.Bool), nil
+		return PatchSetBool(path, v.Bool), nil
 	case RowColString:
-		return PatchSetString(col.Name, v.String), nil
+		return PatchSetString(path, v.String), nil
 	case RowColBytes:
-		return PatchSetBytes(col.Name, v.Bytes), nil
+		return PatchSetBytes(path, v.Bytes), nil
 	case RowColJSON:
-		return PatchSetRawJSON(col.Name, rowValueJSONBytes(v)), nil
+		return PatchSetRawJSON(path, rowValueJSONBytes(v)), nil
 	case RowColFloat32Vector:
-		return PatchSetFloat32Vector(col.Name, v.Float32Vector), nil
+		return PatchSetFloat32Vector(path, v.Float32Vector), nil
 	default:
 		return TemplateV1FieldPatch{}, fmt.Errorf("collections: row_schema unsupported column type %q", col.Type)
 	}
@@ -1325,9 +1341,14 @@ func validateTemplateV1PatchesAgainstRowSchema(patches []TemplateV1FieldPatch, s
 	for _, col := range schema.Columns {
 		colByName[col.Name] = col
 	}
+	var inlineSegs [8]string
 	for _, p := range patches {
-		if idx := strings.IndexByte(p.Path, '.'); idx >= 0 {
-			top := p.Path[:idx]
+		segs, _, err := splitPatchPathZeroAlloc(p.Path, &inlineSegs)
+		if err != nil {
+			return err
+		}
+		if len(segs) > 1 {
+			top := segs[0]
 			col, ok := colByName[top]
 			if !ok {
 				return fmt.Errorf("collections: row_schema unknown column %q", top)
@@ -1337,7 +1358,7 @@ func validateTemplateV1PatchesAgainstRowSchema(patches []TemplateV1FieldPatch, s
 			}
 			continue
 		}
-		col, ok := colByName[p.Path]
+		col, ok := colByName[segs[0]]
 		if !ok {
 			return fmt.Errorf("collections: row_schema unknown column %q", p.Path)
 		}
@@ -1789,8 +1810,14 @@ func canonicalizeRowSchemaBytesPatches(patches []TemplateV1FieldPatch, schema *R
 		if p.Op != TemplateV1PatchSet {
 			continue
 		}
+		var inlineSegs [8]string
+		segs, _, segErr := splitPatchPathZeroAlloc(p.Path, &inlineSegs)
+		if segErr != nil || len(segs) != 1 {
+			continue
+		}
+		colName := segs[0]
 		for _, col := range schema.Columns {
-			if col.Name == p.Path && rowSchemaPatchNeedsCanonicalize(col.Type, p.Value) {
+			if col.Name == colName && rowSchemaPatchNeedsCanonicalize(col.Type, p.Value) {
 				needsClone = true
 				break
 			}
@@ -1811,8 +1838,14 @@ func canonicalizeRowSchemaBytesPatches(patches []TemplateV1FieldPatch, schema *R
 		}
 		var colType RowColumnType
 		matched := false
+		var inlineSegs [8]string
+		segs, _, segErr := splitPatchPathZeroAlloc(p.Path, &inlineSegs)
+		if segErr != nil || len(segs) != 1 {
+			continue
+		}
+		colName := segs[0]
 		for _, col := range schema.Columns {
-			if col.Name == p.Path && rowSchemaPatchNeedsCanonicalize(col.Type, p.Value) {
+			if col.Name == colName && rowSchemaPatchNeedsCanonicalize(col.Type, p.Value) {
 				colType = col.Type
 				matched = true
 				break

@@ -715,6 +715,13 @@ func planCoveringCountQuery(meta CollectionMeta, filter DocumentFilter, limit in
 }
 
 func planCoveringDistinctQuery(meta CollectionMeta, field string, filter DocumentFilter, limit int, maxScan int) (CoveringIndexQueryRequest, bool, bool) {
+	if meta.Options.RowSchema != nil {
+		for _, col := range meta.Options.RowSchema.Columns {
+			if col.Name == field && col.Type == RowColBytes {
+				return CoveringIndexQueryRequest{}, false, false
+			}
+		}
+	}
 	// Case 1: Empty filter and a single-field non-sparse/non-multikey BSONOrderedV2
 	// index on field (legacy typed indexes omit explicit null / mismatched-type values).
 	if filter.IsEmpty() {

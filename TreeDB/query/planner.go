@@ -1377,6 +1377,29 @@ func (cp *CompiledPlan) tryPlanCoveringIndex(meta collections.CollectionMeta) bo
 		wantKind != collections.CoveringIndexQueryCount {
 		return false
 	}
+	// On RowSchema collections, RowColBytes columns are indexed as base64 strings
+	// in BSONOrderedV2 while row scans project native KindBytes. Decline
+	// value-returning covering plans (DISTINCT/MIN/MAX/GROUP BY) whenever any
+	// returned target or group-by field is a RowColBytes column so results match
+	// scan types and ordering 1-for-1 (COUNT(*) remains eligible).
+	if meta.Options.RowSchema != nil && wantKind != collections.CoveringIndexQueryCount {
+		isBytesCol := func(field string) bool {
+			for _, col := range meta.Options.RowSchema.Columns {
+				if col.Name == field && col.Type == collections.RowColBytes {
+					return true
+				}
+			}
+			return false
+		}
+		if wantTargetField != "" && isBytesCol(wantTargetField) {
+			return false
+		}
+		for _, gf := range wantGroupFields {
+			if isBytesCol(gf) {
+				return false
+			}
+		}
+	}
 	// When a tight custom MaxMemoryBytes budget is configured, stream DISTINCT and
 	// GROUP BY through the memory-bounded scan/group-table executor rather than
 	// materializing all index groups upfront in RunCoveringIndexQuery.
