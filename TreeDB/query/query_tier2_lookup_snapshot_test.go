@@ -1104,6 +1104,24 @@ func TestQueryRawBSONDocElemMatchAndAllDecimal128(t *testing.T) {
 		pathExpr := query.Call("MONGO_PATH", query.Field("_doc"), query.Lit(query.StringValue("nested.vals")))
 		run(t, query.Call("MONGO_ALL", pathExpr, query.Lit(query.ArrayValue([]query.Value{query.StringValue("x")}))), []string{"d3"})
 	})
+	t.Run("raw_regex_all_decimal128_sibling", func(t *testing.T) {
+		rxMatch := query.Regex(query.Field("vals"), "^x", false)
+		rxMatch.MatchArrayElem = true
+		run(t, rxMatch, []string{"d1"})
+
+		rxNoMatch := query.Regex(query.Field("vals"), "^z", false)
+		rxNoMatch.MatchArrayElem = true
+		run(t, rxNoMatch, nil)
+
+		pathExpr := query.Call("MONGO_PATH", query.Field("_doc"), query.Lit(query.StringValue("nested.vals")))
+		rxDotted := query.Regex(pathExpr, "^x", false)
+		rxDotted.MatchArrayElem = true
+		run(t, rxDotted, []string{"d3"})
+
+		rxElem := query.Regex(query.Field("$elem.tags"), "^x", false)
+		rxElem.MatchArrayElem = true
+		run(t, query.Call("MONGO_ELEM_MATCH", query.Field("a"), rxElem, query.Lit(query.BoolValue(true))), []string{"d1"})
+	})
 }
 
 func TestQueryTier2ReviewFixesRound22(t *testing.T) {

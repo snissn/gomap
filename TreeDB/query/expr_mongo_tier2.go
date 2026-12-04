@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"math/big"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -675,6 +676,21 @@ func mongoAllUsesRawBSON(e *Expr) bool {
 	return false
 }
 
+func mongoRegexUsesRawBSON(e *Expr) bool {
+	if e == nil || e.Kind != ExprRegex || !e.MatchArrayElem || e.Child == nil {
+		return false
+	}
+	if e.Child.Kind == ExprFieldRef && isMongoRawTargetField(e.Child.Path) {
+		return true
+	}
+	if e.Child.Kind == ExprFunc && strings.EqualFold(strings.TrimSpace(e.Child.FuncName), "MONGO_PATH") && len(e.Child.Args) == 2 {
+		if e.Child.Args[0] != nil && e.Child.Args[0].Kind == ExprFieldRef && e.Child.Args[0].Path == "_doc" {
+			return true
+		}
+	}
+	return false
+}
+
 func mongoElemMatchUsesRawBSON(e *Expr, params []Value) bool {
 	if e == nil || e.Kind != ExprFunc || (len(e.Args) != 2 && len(e.Args) != 3) {
 		return false
@@ -700,7 +716,12 @@ func compiledExprUsesSlot0(ce *CompiledExpr) bool {
 		return ce.slotIdx == 0
 	case ExprBinary:
 		return compiledExprUsesSlot0(ce.left) || compiledExprUsesSlot0(ce.right)
-	case ExprUnary, ExprInList, ExprLike, ExprRegex:
+	case ExprUnary, ExprInList, ExprLike:
+		return compiledExprUsesSlot0(ce.child)
+	case ExprRegex:
+		if ce.matchArrayElem && len(ce.mongoRawSegs) > 0 {
+			return false
+		}
 		return compiledExprUsesSlot0(ce.child)
 	case ExprFunc:
 		switch ce.fn {
@@ -864,7 +885,12 @@ func collectElemMatchReferencedPaths(e *Expr) (*elemMatchKeyNode, bool) {
 		case ExprBinary:
 			walk(n.Left)
 			walk(n.Right)
-		case ExprUnary, ExprInList, ExprLike, ExprRegex:
+		case ExprUnary, ExprInList, ExprLike:
+			walk(n.Child)
+		case ExprRegex:
+			if n.MatchArrayElem && isElemRawTarget(n.Child) {
+				return
+			}
 			walk(n.Child)
 		case ExprFunc:
 			if strings.EqualFold(strings.TrimSpace(n.FuncName), "MONGO_PATH") && len(n.Args) == 2 {
@@ -1285,6 +1311,10 @@ func evalScalarElemPredOnUnsupportedBSON(ce *CompiledExpr, elem bsoncore.Value, 
 			return ce.negated, true, nil
 		}
 	case ExprRegex:
+		if ce.matchArrayElem && len(ce.mongoRawSegs) > 0 {
+			m, err := ce.EvalBool(nil, elemMeta, arena, NullSemanticsMongo)
+			return m, true, err
+		}
 		if ce.child != nil && ce.child.kind == ExprFieldRef && ce.child.slotIdx == 0 {
 			return ce.negated, true, nil
 		}
@@ -1530,4 +1560,66 @@ func rawBSONValueEqualsQueryValue(rv bsoncore.Value, req Value) bool {
 	default:
 		return false
 	}
+}
+
+func rawBSONSegmentsMatchRegex(doc bsoncore.Document, segs []string, re *regexp.Regexp, negated bool, semantics NullSemantics) Value {
+	if len(segs) == 0 || re == nil {
+		return BoolValue(negated)
+	}
+	var one [1]bsoncore.Value
+	var resolved []bsoncore.Value
+	if len(segs) == 1 {
+		rv, err := doc.LookupErr(segs[0])
+		if err == nil {
+			one[0] = rv
+			resolved = one[:]
+		}
+	} else {
+		resolved = collectRawBSONValuesBySegs(doc, segs, nil)
+	}
+	if len(resolved) == 0 {
+		if semantics == NullSemanticsSQL {
+			return NullValue()
+		}
+		return BoolValue(negated)
+	}
+	if len(resolved) == 1 && (resolved[0].Type == bsoncore.TypeNull || resolved[0].Type == bsoncore.TypeUndefined) {
+		if semantics == NullSemanticsSQL {
+			return NullValue()
+		}
+		return BoolValue(negated)
+	}
+	matched := false
+	for _, rv := range resolved {
+		switch rv.Type {
+		case bsoncore.TypeString:
+			if s, ok := rv.StringValueOK(); ok && re.MatchString(s) {
+				matched = true
+			}
+		case bsoncore.TypeArray:
+			arr, ok := rv.ArrayOK()
+			if !ok {
+				continue
+			}
+			vals, err := arr.Values()
+			if err != nil {
+				continue
+			}
+			for _, elem := range vals {
+				if elem.Type == bsoncore.TypeString {
+					if s, ok := elem.StringValueOK(); ok && re.MatchString(s) {
+						matched = true
+						break
+					}
+				}
+			}
+		}
+		if matched {
+			break
+		}
+	}
+	if negated {
+		matched = !matched
+	}
+	return BoolValue(matched)
 }

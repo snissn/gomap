@@ -516,6 +516,11 @@ func CompileExpr(e *Expr, resolveSlot func(path string) int, params []Value) (*C
 		if err != nil {
 			return nil, fmt.Errorf("%w: invalid regex %q: %v", ErrUnsupportedPlan, e.Pattern, err)
 		}
+		var mongoRawSegs []string
+		var mongoRawFromDoc bool
+		if e.MatchArrayElem {
+			mongoRawSegs, mongoRawFromDoc = extractMongoRawTarget(e.Child, c)
+		}
 		return &CompiledExpr{
 			kind:            ExprRegex,
 			child:           c,
@@ -523,6 +528,8 @@ func CompileExpr(e *Expr, resolveSlot func(path string) int, params []Value) (*C
 			caseInsensitive: e.CaseInsensitive,
 			negated:         e.Negated,
 			matchArrayElem:  e.MatchArrayElem,
+			mongoRawSegs:    mongoRawSegs,
+			mongoRawFromDoc: mongoRawFromDoc,
 		}, nil
 
 	case ExprFunc:
@@ -1468,6 +1475,9 @@ func matchSQLLike(str, pat []byte, foldCase bool) bool {
 }
 
 func (ce *CompiledExpr) evalRegex(tuple []Value, meta RowMeta, arena *ByteArena, semantics NullSemantics) (Value, error) {
+	if ce.matchArrayElem && len(ce.mongoRawSegs) > 0 && meta.DocFormat == collections.DocumentFormatBSON && len(meta.Document) > 0 {
+		return rawBSONSegmentsMatchRegex(bsoncore.Document(meta.Document), ce.mongoRawSegs, ce.re, ce.negated, semantics), nil
+	}
 	v, err := ce.child.Eval(tuple, meta, arena, semantics)
 	if err != nil {
 		return Value{}, err

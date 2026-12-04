@@ -243,7 +243,22 @@ func Compile(col *collections.Collection, resolver CollectionResolver, plan Quer
 			discoverFields(e.Right, retainFullDoc)
 		case ExprUnary:
 			discoverFields(e.Child, retainFullDoc)
-		case ExprInList, ExprLike, ExprRegex:
+		case ExprInList, ExprLike:
+			discoverFields(e.Child, retainFullDoc)
+		case ExprRegex:
+			isBSON := isBSONDocFormat(col.StorageLayoutSummary().DocumentFormat)
+			if isBSON && mongoRegexUsesRawBSON(e) {
+				if retainFullDoc {
+					cp.needsFullDoc = true
+				} else {
+					cp.scanNeedsRawDoc = true
+				}
+				if e.Child != nil && e.Child.Kind == ExprFieldRef && isMongoRawTargetField(e.Child.Path) {
+					if _, isVirt := virtualSlots[e.Child.Path]; !isVirt {
+						return
+					}
+				}
+			}
 			discoverFields(e.Child, retainFullDoc)
 		case ExprFunc:
 			isBSON := isBSONDocFormat(col.StorageLayoutSummary().DocumentFormat)
@@ -888,7 +903,12 @@ func exprNeedsFullDoc(e *Expr, docFmt collections.DocumentFormat, params []Value
 		return e.Path == "_doc"
 	case ExprBinary:
 		return exprNeedsFullDoc(e.Left, docFmt, params) || exprNeedsFullDoc(e.Right, docFmt, params)
-	case ExprUnary, ExprInList, ExprLike, ExprRegex:
+	case ExprUnary, ExprInList, ExprLike:
+		return exprNeedsFullDoc(e.Child, docFmt, params)
+	case ExprRegex:
+		if isBSONDocFormat(docFmt) && mongoRegexUsesRawBSON(e) {
+			return true
+		}
 		return exprNeedsFullDoc(e.Child, docFmt, params)
 	case ExprFunc:
 		if metaArgNeedsFullDoc(e, params) ||
@@ -1772,7 +1792,12 @@ func (cp *CompiledPlan) tryPlanLateMaterializedTopN() bool {
 		case ExprBinary:
 			discoverScanFields(e.Left)
 			discoverScanFields(e.Right)
-		case ExprUnary, ExprInList, ExprLike, ExprRegex:
+		case ExprUnary, ExprInList, ExprLike:
+			discoverScanFields(e.Child)
+		case ExprRegex:
+			if isBSON && mongoRegexUsesRawBSON(e) && e.Child != nil && e.Child.Kind == ExprFieldRef && isMongoRawTargetField(e.Child.Path) {
+				return
+			}
 			discoverScanFields(e.Child)
 		case ExprFunc:
 			if isBSON && len(e.Args) >= 2 && e.Args[0] != nil && e.Args[0].Kind == ExprFieldRef && isMongoRawTargetField(e.Args[0].Path) {

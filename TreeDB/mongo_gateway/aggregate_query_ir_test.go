@@ -5314,4 +5314,40 @@ func TestMongoGatewayAggregateReviewFixesRound54(t *testing.T) {
 			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$all", Value: bson.A{dec10}}}}}, []string{"d1", "d2"})
 		})
 	})
+
+	t.Run("RegexAllWithDecimal128Sibling", func(t *testing.T) {
+		coll := client.Database("r54agg").Collection("all_regex_dec")
+		dec10, err := bson.ParseDecimal128("10")
+		if err != nil {
+			t.Fatalf("ParseDecimal128(10): %v", err)
+		}
+		docs := []any{
+			bson.D{{Key: "_id", Value: "d1"}, {Key: "a", Value: bson.A{dec10, "abc"}}},
+			bson.D{{Key: "_id", Value: "d2"}, {Key: "a", Value: bson.A{dec10, "def"}}},
+			bson.D{{Key: "_id", Value: "d3"}, {Key: "a", Value: "abc"}},
+			bson.D{{Key: "_id", Value: "d4"}, {Key: "a", Value: bson.A{dec10, bson.D{{Key: "x", Value: "abc"}}}}},
+		}
+		if _, err := coll.InsertMany(ctx, docs); err != nil {
+			t.Fatalf("InsertMany: %v", err)
+		}
+
+		t.Run("all_regex_and_plain", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$all", Value: bson.A{bson.Regex{Pattern: "^a"}, "abc"}}}}}, []string{"d1", "d3"})
+		})
+		t.Run("all_regex_only_match", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$all", Value: bson.A{bson.Regex{Pattern: "^a"}}}}}}, []string{"d1", "d3"})
+		})
+		t.Run("all_regex_only_nomatch", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$all", Value: bson.A{bson.Regex{Pattern: "^z"}}}}}}, nil)
+		})
+		t.Run("all_regex_ci_and_numeric", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$all", Value: bson.A{bson.Regex{Pattern: "^A", Options: "i"}, int32(10)}}}}}, []string{"d1"})
+		})
+		t.Run("all_elemmatch_scalar", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$all", Value: bson.A{bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "$eq", Value: "abc"}}}}}}}}}, []string{"d1"})
+		})
+		t.Run("all_elemmatch_doc", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$all", Value: bson.A{bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "x", Value: "abc"}}}}}}}}}, []string{"d4"})
+		})
+	})
 }
