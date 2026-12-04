@@ -7,6 +7,7 @@ import (
 	"math"
 	"runtime"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -871,13 +872,6 @@ func (c *Collection) RunColumnAnalyticalQuery(ctx context.Context, req ColumnPhy
 
 	fullPayloadAvailable := meta.Options.ColumnStore == nil || meta.Options.ColumnStore.RetainedPayload == ColumnRetainedPayloadFull
 
-	if meta.Options.ColumnStore != nil && meta.Options.ColumnStore.Enabled && meta.Options.ColumnStore.ActiveManifest == nil {
-		if fullPayloadAvailable {
-			return c.runColumnAnalyticalQueryRowFallback(ctx, req)
-		}
-		return ColumnPhysicalQueryResult{}, nil
-	}
-
 	// Primary path: auto-prepared query-ready base + bounded delta execution.
 	// Pin the snapshot lifetime under state.mu so concurrent cache replacement
 	// cannot retire it before RunQueryReadyColumnPhysicalQuery acquires its runner lease.
@@ -933,6 +927,12 @@ func (c *Collection) RunColumnAnalyticalQuery(ctx context.Context, req ColumnPhy
 		}
 		if ctx.Err() != nil {
 			return ColumnPhysicalQueryResult{}, ctx.Err()
+		}
+		if strings.Contains(err.Error(), "active column manifest") {
+			if fullPayloadAvailable {
+				return c.runColumnAnalyticalQueryRowFallback(ctx, req)
+			}
+			return ColumnPhysicalQueryResult{}, nil
 		}
 		if !fullPayloadAvailable || !errors.Is(err, ErrColumnQueryPlanUnsupported) {
 			return ColumnPhysicalQueryResult{}, err
