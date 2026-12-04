@@ -1,8 +1,13 @@
 package main
 
 import (
+	"encoding/binary"
 	"errors"
+	"math"
 	"math/bits"
+	"runtime"
+	"sync"
+	"sync/atomic"
 
 	td "github.com/snissn/gomap/TreeDB"
 )
@@ -18,14 +23,65 @@ const (
 	aggColID     byte = 1
 	aggColBucket byte = 2
 
-	maxAggSpecs = 32
+	maxAggSpecs     = 32
+	maxAggWorkers   = 4
+	minParallelSpan = 4
 )
 
-var errAggFrameOverflow = errors.New("aggregate result exceeds IPC frame limit")
+var (
+	errAggFrameOverflow = errors.New("aggregate result exceeds IPC frame limit")
+
+	aggActiveQueries atomic.Int32
+	aggHelperSemOnce sync.Once
+	aggHelperSem     chan struct{}
+)
+
+// keyScanner is an optional fast-path implemented by TreeDB snapshot-bound
+// iterators to amortize read-gate locking across bounded key chunks.
+type keyScanner interface {
+	ForEachKey(fn func(key []byte) bool) error
+}
 
 type aggSpec struct {
 	op  byte
 	col byte
+}
+
+func getAggHelperSem() chan struct{} {
+	aggHelperSemOnce.Do(func() {
+		n := runtime.GOMAXPROCS(0) - 1
+		if n > maxAggWorkers-1 {
+			n = maxAggWorkers - 1
+		}
+		if n > 0 {
+			aggHelperSem = make(chan struct{}, n)
+		}
+	})
+	return aggHelperSem
+}
+
+func scanKeys(it td.Iterator, fn func(key []byte) bool) error {
+	if ks, ok := it.(keyScanner); ok {
+		return ks.ForEachKey(fn)
+	}
+	for ; it.Valid(); it.Next() {
+		if !fn(it.Key()) {
+			break
+		}
+	}
+	return it.Error()
+}
+
+func rangeBoundsInto(startBuf, endBuf *[17]byte, kind byte, lo, hi int64) ([]byte, []byte) {
+	startBuf[0] = kind
+	binary.BigEndian.PutUint64(startBuf[1:9], uint64(lo)^(1<<63))
+	if hi != math.MaxInt64 {
+		endBuf[0] = kind
+		binary.BigEndian.PutUint64(endBuf[1:9], uint64(hi+1)^(1<<63))
+		return startBuf[:9], endBuf[:9]
+	}
+	endBuf[0] = kind + 1
+	return startBuf[:9], endBuf[:1]
 }
 
 func addInt128(hi int64, lo uint64, v int64) (int64, uint64) {
@@ -127,6 +183,410 @@ func appendAggRow(
 	return out
 }
 
+func scanGroupedSecondary(
+	it td.Iterator,
+	specSlice []aggSpec,
+	needSumID, needSumBucket bool,
+	recordBytes, maxOutLen int,
+	out []byte,
+) ([]byte, uint64, uint32, error) {
+	var rowsScanned uint64
+	var numGroups uint32
+	var hasGroup bool
+	var curBucket, groupCount, firstID, lastID int64
+	var sumIDHi int64
+	var sumIDLo uint64
+	var scanErr error
+
+	err := scanKeys(it, func(k []byte) bool {
+		if len(k) != 17 || k[0] != secondary {
+			scanErr = errBadIndexedKey
+			return false
+		}
+		b := decodeInt64(k[1:9])
+		id := decodeInt64(k[9:17])
+		if !hasGroup {
+			hasGroup = true
+			curBucket = b
+			firstID = id
+			lastID = id
+			groupCount = 1
+			if needSumID {
+				sumIDHi, sumIDLo = addInt128(0, 0, id)
+			}
+		} else if b != curBucket {
+			if len(out)+recordBytes > maxOutLen {
+				scanErr = errAggFrameOverflow
+				return false
+			}
+			var sumBHi int64
+			var sumBLo uint64
+			if needSumBucket {
+				sumBHi, sumBLo = mul64Signed(groupCount, curBucket)
+			}
+			out = appendAggRow(out, specSlice, curBucket, groupCount, firstID, lastID, curBucket, curBucket, sumIDHi, sumIDLo, sumBHi, sumBLo)
+			numGroups++
+
+			curBucket = b
+			firstID = id
+			lastID = id
+			groupCount = 1
+			if needSumID {
+				sumIDHi, sumIDLo = addInt128(0, 0, id)
+			}
+		} else {
+			lastID = id
+			groupCount++
+			if needSumID {
+				sumIDHi, sumIDLo = addInt128(sumIDHi, sumIDLo, id)
+			}
+		}
+		rowsScanned++
+		return true
+	})
+	if scanErr != nil {
+		return nil, 0, 0, scanErr
+	}
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	if hasGroup {
+		if len(out)+recordBytes > maxOutLen {
+			return nil, 0, 0, errAggFrameOverflow
+		}
+		var sumBHi int64
+		var sumBLo uint64
+		if needSumBucket {
+			sumBHi, sumBLo = mul64Signed(groupCount, curBucket)
+		}
+		out = appendAggRow(out, specSlice, curBucket, groupCount, firstID, lastID, curBucket, curBucket, sumIDHi, sumIDLo, sumBHi, sumBLo)
+		numGroups++
+	}
+	return out, rowsScanned, numGroups, nil
+}
+
+type ungroupedSecondaryResult struct {
+	hasAny      bool
+	rowsScanned uint64
+	totalCount  int64
+	minID       int64
+	maxID       int64
+	firstBucket int64
+	lastBucket  int64
+	sumIDHi     int64
+	sumIDLo     uint64
+	sumBucketHi int64
+	sumBucketLo uint64
+	err         error
+}
+
+func scanUngroupedSecondary(it td.Iterator, needSumID, needSumBucket bool) ungroupedSecondaryResult {
+	var r ungroupedSecondaryResult
+	var curBucket, runCount, runFirstID, runLastID int64
+	var hasMinMax bool
+	var scanErr error
+
+	err := scanKeys(it, func(k []byte) bool {
+		if len(k) != 17 || k[0] != secondary {
+			scanErr = errBadIndexedKey
+			return false
+		}
+		b := decodeInt64(k[1:9])
+		id := decodeInt64(k[9:17])
+		if !r.hasAny {
+			r.hasAny = true
+			r.firstBucket = b
+			curBucket = b
+			runFirstID = id
+			runLastID = id
+			runCount = 1
+		} else if b != curBucket {
+			if !hasMinMax {
+				r.minID = runFirstID
+				r.maxID = runLastID
+				hasMinMax = true
+			} else {
+				if runFirstID < r.minID {
+					r.minID = runFirstID
+				}
+				if runLastID > r.maxID {
+					r.maxID = runLastID
+				}
+			}
+			if needSumBucket {
+				bHi, bLo := mul64Signed(runCount, curBucket)
+				r.sumBucketHi, r.sumBucketLo = addInt128Pair(r.sumBucketHi, r.sumBucketLo, bHi, bLo)
+			}
+			curBucket = b
+			runFirstID = id
+			runLastID = id
+			runCount = 1
+		} else {
+			runLastID = id
+			runCount++
+		}
+		if needSumID {
+			r.sumIDHi, r.sumIDLo = addInt128(r.sumIDHi, r.sumIDLo, id)
+		}
+		r.totalCount++
+		r.rowsScanned++
+		return true
+	})
+	if scanErr != nil {
+		r.err = scanErr
+		return r
+	}
+	if err != nil {
+		r.err = err
+		return r
+	}
+	if !r.hasAny {
+		return r
+	}
+	r.lastBucket = curBucket
+	if !hasMinMax {
+		r.minID = runFirstID
+		r.maxID = runLastID
+	} else {
+		if runFirstID < r.minID {
+			r.minID = runFirstID
+		}
+		if runLastID > r.maxID {
+			r.maxID = runLastID
+		}
+	}
+	if needSumBucket {
+		bHi, bLo := mul64Signed(runCount, curBucket)
+		r.sumBucketHi, r.sumBucketLo = addInt128Pair(r.sumBucketHi, r.sumBucketLo, bHi, bLo)
+	}
+	return r
+}
+
+func (s *conn) execAggParallelSecondary(
+	out []byte,
+	hdrPos int,
+	snap td.Snapshot,
+	startKey, endKey []byte,
+	grouped byte,
+	specSlice []aggSpec,
+	needSumID, needSumBucket bool,
+	recordBytes int,
+	wantHelpers int,
+) ([]byte, bool, error) {
+	sem := getAggHelperSem()
+	if sem == nil || wantHelpers <= 0 {
+		return out, false, nil
+	}
+
+	// Probe minBucket (forward) and maxBucket (reverse) on the pinned snapshot.
+	itFirst, err := snap.Iterator(startKey, endKey)
+	if err != nil {
+		return nil, true, err
+	}
+	if !itFirst.Valid() {
+		err = itFirst.Error()
+		_ = itFirst.Close()
+		if err != nil {
+			return nil, true, err
+		}
+		if grouped == 0 {
+			le.PutUint32(out[hdrPos+8:hdrPos+12], 1)
+			out = appendAggEmptyUngrouped(out, specSlice)
+		}
+		return out, true, nil
+	}
+	kFirst := itFirst.Key()
+	if len(kFirst) != 17 || kFirst[0] != secondary {
+		_ = itFirst.Close()
+		return nil, true, errBadIndexedKey
+	}
+	minBucket := decodeInt64(kFirst[1:9])
+	_ = itFirst.Close()
+
+	itLast, err := snap.ReverseIterator(startKey, endKey)
+	if err != nil {
+		return nil, true, err
+	}
+	maxBucket := minBucket
+	if itLast.Valid() {
+		kLast := itLast.Key()
+		if len(kLast) != 17 || kLast[0] != secondary {
+			_ = itLast.Close()
+			return nil, true, errBadIndexedKey
+		}
+		maxBucket = decodeInt64(kLast[1:9])
+	}
+	if err := itLast.Error(); err != nil {
+		_ = itLast.Close()
+		return nil, true, err
+	}
+	_ = itLast.Close()
+
+	span := uint64(maxBucket) - uint64(minBucket)
+	if span < minParallelSpan {
+		return out, false, nil
+	}
+
+	// Non-blocking acquire of up to wantHelpers tokens from the shared pool.
+	acquired := 0
+	for acquired < wantHelpers {
+		select {
+		case sem <- struct{}{}:
+			acquired++
+		default:
+			goto doneAcquire
+		}
+	}
+doneAcquire:
+	if acquired == 0 {
+		return out, false, nil
+	}
+	defer func() {
+		for i := 0; i < acquired; i++ {
+			<-sem
+		}
+	}()
+
+	workers := acquired + 1
+	if span < uint64(workers) {
+		workers = int(span)
+	}
+	if workers <= 1 {
+		return out, false, nil
+	}
+
+	var loBounds [maxAggWorkers]int64
+	var hiBounds [maxAggWorkers]int64
+	step := span / uint64(workers)
+	for i := 0; i < workers; i++ {
+		if i == 0 {
+			loBounds[i] = minBucket
+		} else {
+			loBounds[i] = hiBounds[i-1] + 1
+		}
+		if i == workers-1 {
+			hiBounds[i] = maxBucket
+		} else {
+			hiBounds[i] = int64(uint64(minBucket) + uint64(i+1)*step - 1)
+		}
+	}
+
+	const maxBody = maxFrame - frameHeaderLen
+
+	if grouped == 1 {
+		type groupedShard struct {
+			buf         []byte
+			rowsScanned uint64
+			numGroups   uint32
+			err         error
+		}
+		var shards [maxAggWorkers]groupedShard
+		runShard := func(idx int) {
+			var sStart, sEnd [17]byte
+			sk, ek := rangeBoundsInto(&sStart, &sEnd, secondary, loBounds[idx], hiBounds[idx])
+			it, err := snap.Iterator(sk, ek)
+			if err != nil {
+				shards[idx].err = err
+				return
+			}
+			defer func() { _ = it.Close() }()
+			buf, rows, groups, err := scanGroupedSecondary(it, specSlice, needSumID, needSumBucket, recordBytes, maxBody, make([]byte, 0, 2048))
+			shards[idx] = groupedShard{buf: buf, rowsScanned: rows, numGroups: groups, err: err}
+		}
+
+		var wg sync.WaitGroup
+		wg.Add(workers - 1)
+		for i := 1; i < workers; i++ {
+			go func(idx int) {
+				defer wg.Done()
+				runShard(idx)
+			}(i)
+		}
+		runShard(0)
+		wg.Wait()
+
+		var totalRows uint64
+		var totalGroups uint32
+		for i := 0; i < workers; i++ {
+			if shards[i].err != nil {
+				return nil, true, shards[i].err
+			}
+			if len(out)-frameHeaderLen+len(shards[i].buf) > maxBody {
+				return nil, true, errAggFrameOverflow
+			}
+			out = append(out, shards[i].buf...)
+			totalRows += shards[i].rowsScanned
+			totalGroups += shards[i].numGroups
+		}
+		le.PutUint64(out[hdrPos:hdrPos+8], totalRows)
+		le.PutUint32(out[hdrPos+8:hdrPos+12], totalGroups)
+		return out, true, nil
+	}
+
+	// Parallel ungrouped secondary scan: merge per-shard accumulators.
+	var shards [maxAggWorkers]ungroupedSecondaryResult
+	runShard := func(idx int) {
+		var sStart, sEnd [17]byte
+		sk, ek := rangeBoundsInto(&sStart, &sEnd, secondary, loBounds[idx], hiBounds[idx])
+		it, err := snap.Iterator(sk, ek)
+		if err != nil {
+			shards[idx].err = err
+			return
+		}
+		defer func() { _ = it.Close() }()
+		shards[idx] = scanUngroupedSecondary(it, needSumID, needSumBucket)
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(workers - 1)
+	for i := 1; i < workers; i++ {
+		go func(idx int) {
+			defer wg.Done()
+			runShard(idx)
+		}(i)
+	}
+	runShard(0)
+	wg.Wait()
+
+	var merged ungroupedSecondaryResult
+	for i := 0; i < workers; i++ {
+		if shards[i].err != nil {
+			return nil, true, shards[i].err
+		}
+		if !shards[i].hasAny {
+			continue
+		}
+		if !merged.hasAny {
+			merged = shards[i]
+		} else {
+			merged.rowsScanned += shards[i].rowsScanned
+			merged.totalCount += shards[i].totalCount
+			if shards[i].minID < merged.minID {
+				merged.minID = shards[i].minID
+			}
+			if shards[i].maxID > merged.maxID {
+				merged.maxID = shards[i].maxID
+			}
+			merged.lastBucket = shards[i].lastBucket
+			if needSumID {
+				merged.sumIDHi, merged.sumIDLo = addInt128Pair(merged.sumIDHi, merged.sumIDLo, shards[i].sumIDHi, shards[i].sumIDLo)
+			}
+			if needSumBucket {
+				merged.sumBucketHi, merged.sumBucketLo = addInt128Pair(merged.sumBucketHi, merged.sumBucketLo, shards[i].sumBucketHi, shards[i].sumBucketLo)
+			}
+		}
+	}
+
+	le.PutUint64(out[hdrPos:hdrPos+8], merged.rowsScanned)
+	le.PutUint32(out[hdrPos+8:hdrPos+12], 1)
+	if !merged.hasAny {
+		out = appendAggEmptyUngrouped(out, specSlice)
+	} else {
+		out = appendAggRow(out, specSlice, 0, merged.totalCount, merged.minID, merged.maxID, merged.firstBucket, merged.lastBucket, merged.sumIDHi, merged.sumIDLo, merged.sumBucketHi, merged.sumBucketLo)
+	}
+	return out, true, nil
+}
+
 func (s *conn) execAgg(out []byte, p []byte, oneshot bool) ([]byte, error) {
 	if len(p) < 20 {
 		return nil, errBadRequest
@@ -224,11 +684,30 @@ func (s *conn) execAgg(out []byte, p []byte, oneshot bool) ([]byte, error) {
 	var it td.Iterator
 	var err error
 	if oneshot {
+		active := aggActiveQueries.Add(1)
+		defer aggActiveQueries.Add(-1)
+
 		snap = s.db.AcquireSnapshot()
 		if snap == nil {
 			return nil, errSnapshotUnavailable
 		}
 		defer func() { _ = snap.Close() }()
+
+		if indexKind == secondary && uint64(hi)-uint64(lo) >= minParallelSpan {
+			wantHelpers := runtime.GOMAXPROCS(0) - int(active)
+			if wantHelpers > maxAggWorkers-1 {
+				wantHelpers = maxAggWorkers - 1
+			}
+			if wantHelpers > 0 {
+				pOut, handled, pErr := s.execAggParallelSecondary(
+					out, hdrPos, snap, startKey, endKey, grouped,
+					specSlice, needSumID, needSumBucket, recordBytes, wantHelpers,
+				)
+				if handled {
+					return pOut, pErr
+				}
+			}
+		}
 		it, err = snap.Iterator(startKey, endKey)
 	} else {
 		it, err = s.tx.Iterator(startKey, endKey)
@@ -238,91 +717,29 @@ func (s *conn) execAgg(out []byte, p []byte, oneshot bool) ([]byte, error) {
 	}
 	defer func() { _ = it.Close() }()
 
-	const maxBody = maxFrame - frameHeaderLen
-
 	if grouped == 1 {
-		var rowsScanned uint64
-		var numGroups uint32
-		var hasGroup bool
-		var curBucket, groupCount, firstID, lastID int64
-		var sumIDHi int64
-		var sumIDLo uint64
-
-		for ; it.Valid(); it.Next() {
-			k := it.Key()
-			if len(k) != 17 || k[0] != secondary {
-				return nil, errBadIndexedKey
-			}
-			b := decodeInt64(k[1:9])
-			id := decodeInt64(k[9:17])
-			if !hasGroup {
-				hasGroup = true
-				curBucket = b
-				firstID = id
-				lastID = id
-				groupCount = 1
-				if needSumID {
-					sumIDHi, sumIDLo = addInt128(0, 0, id)
-				}
-			} else if b != curBucket {
-				if len(out)-frameHeaderLen+recordBytes > maxBody {
-					return nil, errAggFrameOverflow
-				}
-				var sumBHi int64
-				var sumBLo uint64
-				if needSumBucket {
-					sumBHi, sumBLo = mul64Signed(groupCount, curBucket)
-				}
-				out = appendAggRow(out, specSlice, curBucket, groupCount, firstID, lastID, curBucket, curBucket, sumIDHi, sumIDLo, sumBHi, sumBLo)
-				numGroups++
-
-				curBucket = b
-				firstID = id
-				lastID = id
-				groupCount = 1
-				if needSumID {
-					sumIDHi, sumIDLo = addInt128(0, 0, id)
-				}
-			} else {
-				lastID = id
-				groupCount++
-				if needSumID {
-					sumIDHi, sumIDLo = addInt128(sumIDHi, sumIDLo, id)
-				}
-			}
-			rowsScanned++
-		}
-		if err := it.Error(); err != nil {
+		const maxOutLen = maxFrame
+		out, rowsScanned, numGroups, err := scanGroupedSecondary(it, specSlice, needSumID, needSumBucket, recordBytes, maxOutLen, out)
+		if err != nil {
 			return nil, err
-		}
-		if hasGroup {
-			if len(out)-frameHeaderLen+recordBytes > maxBody {
-				return nil, errAggFrameOverflow
-			}
-			var sumBHi int64
-			var sumBLo uint64
-			if needSumBucket {
-				sumBHi, sumBLo = mul64Signed(groupCount, curBucket)
-			}
-			out = appendAggRow(out, specSlice, curBucket, groupCount, firstID, lastID, curBucket, curBucket, sumIDHi, sumIDLo, sumBHi, sumBLo)
-			numGroups++
 		}
 		le.PutUint64(out[hdrPos:hdrPos+8], rowsScanned)
 		le.PutUint32(out[hdrPos+8:hdrPos+12], numGroups)
 		return out, nil
 	}
 
-	// Ungrouped aggregation.
+	// Ungrouped primary scan.
 	if indexKind == primary {
 		var rowsScanned uint64
 		var count, firstID, lastID int64
 		var sumIDHi int64
 		var sumIDLo uint64
+		var scanErr error
 
-		for ; it.Valid(); it.Next() {
-			k := it.Key()
+		err := scanKeys(it, func(k []byte) bool {
 			if len(k) != 9 || k[0] != primary {
-				return nil, errBadIndexedKey
+				scanErr = errBadIndexedKey
+				return false
 			}
 			id := decodeInt64(k[1:9])
 			if count == 0 {
@@ -334,8 +751,12 @@ func (s *conn) execAgg(out []byte, p []byte, oneshot bool) ([]byte, error) {
 				sumIDHi, sumIDLo = addInt128(sumIDHi, sumIDLo, id)
 			}
 			rowsScanned++
+			return true
+		})
+		if scanErr != nil {
+			return nil, scanErr
 		}
-		if err := it.Error(); err != nil {
+		if err != nil {
 			return nil, err
 		}
 		le.PutUint64(out[hdrPos:hdrPos+8], rowsScanned)
@@ -349,86 +770,16 @@ func (s *conn) execAgg(out []byte, p []byte, oneshot bool) ([]byte, error) {
 	}
 
 	// Ungrouped secondary (bucket, id) scan.
-	var rowsScanned uint64
-	var totalCount int64
-	var hasRun bool
-	var curBucket, runCount, runFirstID, runLastID int64
-	var firstBucket, lastBucket int64
-	var minID, maxID int64
-	var hasMinMax bool
-	var sumIDHi, sumBucketHi int64
-	var sumIDLo, sumBucketLo uint64
-
-	for ; it.Valid(); it.Next() {
-		k := it.Key()
-		if len(k) != 17 || k[0] != secondary {
-			return nil, errBadIndexedKey
-		}
-		b := decodeInt64(k[1:9])
-		id := decodeInt64(k[9:17])
-		if !hasRun {
-			hasRun = true
-			firstBucket = b
-			curBucket = b
-			runFirstID = id
-			runLastID = id
-			runCount = 1
-		} else if b != curBucket {
-			if !hasMinMax {
-				minID = runFirstID
-				maxID = runLastID
-				hasMinMax = true
-			} else {
-				if runFirstID < minID {
-					minID = runFirstID
-				}
-				if runLastID > maxID {
-					maxID = runLastID
-				}
-			}
-			if needSumBucket {
-				bHi, bLo := mul64Signed(runCount, curBucket)
-				sumBucketHi, sumBucketLo = addInt128Pair(sumBucketHi, sumBucketLo, bHi, bLo)
-			}
-			curBucket = b
-			runFirstID = id
-			runLastID = id
-			runCount = 1
-		} else {
-			runLastID = id
-			runCount++
-		}
-		if needSumID {
-			sumIDHi, sumIDLo = addInt128(sumIDHi, sumIDLo, id)
-		}
-		totalCount++
-		rowsScanned++
+	res := scanUngroupedSecondary(it, needSumID, needSumBucket)
+	if res.err != nil {
+		return nil, res.err
 	}
-	if err := it.Error(); err != nil {
-		return nil, err
-	}
-	le.PutUint64(out[hdrPos:hdrPos+8], rowsScanned)
+	le.PutUint64(out[hdrPos:hdrPos+8], res.rowsScanned)
 	le.PutUint32(out[hdrPos+8:hdrPos+12], 1)
-	if !hasRun {
+	if !res.hasAny {
 		out = appendAggEmptyUngrouped(out, specSlice)
-		return out, nil
-	}
-	lastBucket = curBucket
-	if !hasMinMax {
-		minID = runFirstID
-		maxID = runLastID
 	} else {
-		if runFirstID < minID {
-			minID = runFirstID
-		}
-		if runLastID > maxID {
-			maxID = runLastID
-		}
+		out = appendAggRow(out, specSlice, 0, res.totalCount, res.minID, res.maxID, res.firstBucket, res.lastBucket, res.sumIDHi, res.sumIDLo, res.sumBucketHi, res.sumBucketLo)
 	}
-	if needSumBucket {
-		bHi, bLo := mul64Signed(runCount, curBucket)
-		sumBucketHi, sumBucketLo = addInt128Pair(sumBucketHi, sumBucketLo, bHi, bLo)
-	}
-	out = appendAggRow(out, specSlice, 0, totalCount, minID, maxID, firstBucket, lastBucket, sumIDHi, sumIDLo, sumBucketHi, sumBucketLo)
 	return out, nil
 }

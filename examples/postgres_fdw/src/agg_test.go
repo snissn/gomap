@@ -385,3 +385,110 @@ func TestAgg_ValidationRejectsMalformedRequests(t *testing.T) {
 		}
 	}
 }
+
+func TestAgg_ParallelOneshotParitySkewedAndConcurrentRace(t *testing.T) {
+	db := openAggTestDB(t)
+
+	// Mix of dense buckets, huge gaps, negative extremes, and positive extremes.
+	rows := make([][2]int64, 0, 2048)
+	rows = append(rows,
+		[2]int64{math.MinInt64, math.MinInt64},
+		[2]int64{math.MinInt64 + 1, math.MinInt64},
+		[2]int64{-500, -1000000},
+		[2]int64{-400, -1000000},
+		[2]int64{math.MaxInt64 - 1, math.MaxInt64},
+		[2]int64{math.MaxInt64, math.MaxInt64},
+	)
+	for i := int64(0); i < 1000; i++ {
+		// Skewed distribution across 50 buckets with empty gaps (bucket = (i%50)*3 - 75).
+		rows = append(rows, [2]int64{i + 1, (i%50)*3 - 75})
+	}
+	seedTestRows(t, db, rows)
+
+	groupedSpecs := []aggSpecTest{
+		{aggOpGroupKey, aggColBucket},
+		{aggOpCount, aggColNone},
+		{aggOpSum, aggColID},
+		{aggOpSum, aggColBucket},
+		{aggOpMin, aggColID},
+		{aggOpMax, aggColID},
+	}
+	ungroupedSpecs := []aggSpecTest{
+		{aggOpCount, aggColNone},
+		{aggOpSum, aggColID},
+		{aggOpSum, aggColBucket},
+		{aggOpMin, aggColID},
+		{aggOpMax, aggColID},
+		{aggOpMin, aggColBucket},
+		{aggOpMax, aggColBucket},
+	}
+
+	sRef := &conn{db: db, out: make([]byte, frameHeaderLen, 16384), tmp: make([]byte, 0, 512)}
+	sPar := &conn{db: db, out: make([]byte, frameHeaderLen, 16384), tmp: make([]byte, 0, 512)}
+
+	// Compare serial in-txn 'Q' vs parallel one-shot 'q' across multiple bucket ranges.
+	for _, rng := range [][2]int64{
+		{math.MinInt64, math.MaxInt64},
+		{-75, 75},
+		{-1000000, -1000000}, // minBucket == maxBucket (falls back to serial)
+		{0, 3},               // span < minParallelSpan
+		{10, 50},
+	} {
+		callDispatch(t, sRef, []byte("Bbench"))
+		refG := callDispatch(t, sRef, buildAggReq('Q', secondary, 1, 0, rng[0], rng[1], groupedSpecs))
+		refU := callDispatch(t, sRef, buildAggReq('Q', secondary, 0, 0, rng[0], rng[1], ungroupedSpecs))
+		callDispatch(t, sRef, []byte{'A'})
+
+		parG := callDispatch(t, sPar, buildAggReq('q', secondary, 1, 0, rng[0], rng[1], groupedSpecs))
+		parU := callDispatch(t, sPar, buildAggReq('q', secondary, 0, 0, rng[0], rng[1], ungroupedSpecs))
+
+		if string(parG) != string(refG) {
+			t.Fatalf("range %v grouped parallel vs serial mismatch", rng)
+		}
+		if string(parU) != string(refU) {
+			t.Fatalf("range %v ungrouped parallel vs serial mismatch", rng)
+		}
+	}
+
+	// 4 concurrent clients executing one-shot 'q' repeatedly under -race.
+	wantG := callDispatch(t, sPar, buildAggReq('q', secondary, 1, 0, math.MinInt64, math.MaxInt64, groupedSpecs))
+	wantU := callDispatch(t, sPar, buildAggReq('q', secondary, 0, 0, math.MinInt64, math.MaxInt64, ungroupedSpecs))
+
+	errCh := make(chan error, 4)
+	reqG := buildAggReq('q', secondary, 1, 0, math.MinInt64, math.MaxInt64, groupedSpecs)
+	reqU := buildAggReq('q', secondary, 0, 0, math.MinInt64, math.MaxInt64, ungroupedSpecs)
+	for c := 0; c < 4; c++ {
+		go func() {
+			ls := &conn{db: db, out: make([]byte, frameHeaderLen, 16384), tmp: make([]byte, 0, 512)}
+			for iter := 0; iter < 10; iter++ {
+				respG, err := ls.dispatch(reqG, ls.out[:frameHeaderLen])
+				if err != nil {
+					errCh <- err
+					return
+				}
+				if string(respG[frameHeaderLen:]) != string(wantG) {
+					errCh <- errBadRequest
+					return
+				}
+				ls.out = respG[:frameHeaderLen]
+
+				respU, err := ls.dispatch(reqU, ls.out[:frameHeaderLen])
+				if err != nil {
+					errCh <- err
+					return
+				}
+				if string(respU[frameHeaderLen:]) != string(wantU) {
+					errCh <- errBadRequest
+					return
+				}
+				ls.out = respU[:frameHeaderLen]
+			}
+			errCh <- nil
+		}()
+	}
+	for c := 0; c < 4; c++ {
+		if err := <-errCh; err != nil {
+			t.Fatalf("concurrent agg worker failed: %v", err)
+		}
+	}
+}
