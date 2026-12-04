@@ -484,7 +484,17 @@ func (ce *CompiledExpr) evalMongoElemMatch(tuple []Value, meta RowMeta, arena *B
 					if ce.mongoElemKeyTree == nil || ce.mongoElemKeyTree.all || len(ce.mongoElemKeyTree.children) > 0 {
 						objVal, err := bsonCoreDocToQueryObjectProjected(bsoncore.Document(elem.Data), ce.mongoElemKeyTree, arena)
 						if err != nil {
-							return Value{}, err
+							matched, handled, evalErr := evalDocElemPredOnRawBSON(elemPred, bsoncore.Document(elem.Data), elemMeta, arena)
+							if evalErr != nil {
+								return Value{}, evalErr
+							}
+							if !handled {
+								return Value{}, err
+							}
+							if matched {
+								return BoolValue(true), nil
+							}
+							continue
 						}
 						elemTuple[0] = objVal
 					} else {
@@ -1740,7 +1750,391 @@ func evalScalarElemPredOnUnsupportedBSON(ce *CompiledExpr, elem bsoncore.Value, 
 			return m, true, err
 		}
 		if ce.child != nil && ce.child.kind == ExprFieldRef && ce.child.slotIdx == 0 {
-			return ce.negated, true, nil
+			matched := false
+			if elem.Type == bsoncore.TypeRegex && ce.re != nil {
+				matched = rawBSONValueMatchesRegex(elem, ce.re, ce.regexPattern, ce.caseInsensitive)
+			}
+			if ce.negated {
+				matched = !matched
+			}
+			return matched, true, nil
+		}
+	case ExprFunc:
+		switch ce.fn {
+		case fnMongoType, fnMongoMod, fnMongoAll, fnMongoElemMatch:
+			if len(ce.mongoRawSegs) > 0 {
+				m, err := ce.EvalBool(nil, elemMeta, arena, NullSemanticsMongo)
+				return m, true, err
+			}
+		}
+	}
+	return false, false, nil
+}
+
+func extractDocElemFieldSegs(ce *CompiledExpr) ([]string, bool) {
+	if ce == nil {
+		return nil, false
+	}
+	if ce.kind == ExprFieldRef && ce.slotIdx == 0 && len(ce.subPath) > 0 {
+		return ce.subPath, true
+	}
+	if ce.kind == ExprFunc && ce.fn == fnMongoPath && len(ce.args) == 2 &&
+		ce.args[0] != nil && ce.args[0].kind == ExprFieldRef && ce.args[0].slotIdx == 0 &&
+		len(ce.args[0].subPath) == 0 && len(ce.jsonPath) > 0 {
+		return ce.jsonPath, true
+	}
+	return nil, false
+}
+
+func resolveRawBSONBySegs(doc bsoncore.Document, segs []string) []bsoncore.Value {
+	if len(segs) == 0 {
+		return nil
+	}
+	if len(segs) == 1 {
+		rv, err := doc.LookupErr(segs[0])
+		if err != nil {
+			return nil
+		}
+		return []bsoncore.Value{rv}
+	}
+	return collectRawBSONValuesBySegs(doc, segs, nil)
+}
+
+func evalRawBSONValueCompareLit(rv bsoncore.Value, op BinaryOp, lit Value, typeBracket bool) (bool, bool) {
+	switch op {
+	case OpEq:
+		switch rv.Type {
+		case bsoncore.TypeDecimal128:
+			if _, _, ok := rv.Decimal128OK(); !ok {
+				return false, false
+			}
+			return rawBSONValueEqualsQueryValue(rv, lit), true
+		case bsoncore.TypeArray, bsoncore.TypeEmbeddedDocument:
+			if !rawBSONCompositeContainerValid(rv) {
+				return false, false
+			}
+			return rawBSONValueEqualsQueryValue(rv, lit), true
+		case bsoncore.TypeNull, bsoncore.TypeUndefined, bsoncore.TypeBoolean,
+			bsoncore.TypeInt32, bsoncore.TypeInt64, bsoncore.TypeDouble,
+			bsoncore.TypeString, bsoncore.TypeBinary, bsoncore.TypeDateTime, bsoncore.TypeObjectID:
+			return rawBSONValueEqualsQueryValue(rv, lit), true
+		default:
+			if unsupportedBSONTypeSharesBracket(rv.Type, lit) {
+				return false, false
+			}
+			return false, true
+		}
+	case OpLt, OpLte, OpGt, OpGte:
+		if typeBracket {
+			if (rv.Type == bsoncore.TypeNull || rv.Type == bsoncore.TypeUndefined) && lit.Kind == KindNull {
+				return op == OpLte || op == OpGte, true
+			}
+			if rv.Type == bsoncore.TypeNull || rv.Type == bsoncore.TypeUndefined || lit.IsNullOrMissing() {
+				return false, true
+			}
+			ra, ok := rawBSONMongoTypeRank(rv.Type)
+			if !ok {
+				if unsupportedBSONTypeSharesBracket(rv.Type, lit) {
+					return false, false
+				}
+				return false, true
+			}
+			if ra != bsonTypeRankWith(lit.Kind, NullSemanticsMongo) {
+				return false, true
+			}
+		}
+		cmp, comparable, handled := rawBSONCompareQueryValue(rv, lit)
+		if !handled {
+			if typeBracket && !unsupportedBSONTypeSharesBracket(rv.Type, lit) {
+				return false, true
+			}
+			return false, false
+		}
+		if !comparable {
+			return false, true
+		}
+		switch op {
+		case OpLt:
+			return cmp < 0, true
+		case OpLte:
+			return cmp <= 0, true
+		case OpGt:
+			return cmp > 0, true
+		case OpGte:
+			return cmp >= 0, true
+		}
+	}
+	return false, false
+}
+
+// evalDocElemPredOnRawBSON evaluates a document-mode $elemMatch predicate
+// directly against a raw BSON embedded document when projecting/decoding its
+// fields fails on an unsupported BSON type (such as Decimal128).
+// Returns (matched, handled, err). When handled is false, the caller fails
+// closed with the original decode error.
+func evalDocElemPredOnRawBSON(ce *CompiledExpr, doc bsoncore.Document, elemMeta RowMeta, arena *ByteArena) (bool, bool, error) {
+	if ce == nil {
+		return false, false, nil
+	}
+	switch ce.kind {
+	case ExprLiteral:
+		m, err := ce.EvalBool(nil, elemMeta, arena, NullSemanticsMongo)
+		return m, true, err
+	case ExprUnary:
+		switch ce.unOp {
+		case OpNot:
+			m, ok, err := evalDocElemPredOnRawBSON(ce.child, doc, elemMeta, arena)
+			if err != nil || !ok {
+				return false, false, err
+			}
+			return !m, true, nil
+		case OpExists:
+			if segs, ok := extractDocElemFieldSegs(ce.child); ok {
+				return len(resolveRawBSONBySegs(doc, segs)) > 0, true, nil
+			}
+		}
+		return false, false, nil
+	case ExprBinary:
+		switch ce.binOp {
+		case OpAnd:
+			lm, lok, lerr := evalDocElemPredOnRawBSON(ce.left, doc, elemMeta, arena)
+			if lerr != nil {
+				return false, false, lerr
+			}
+			if lok && !lm {
+				return false, true, nil
+			}
+			rm, rok, rerr := evalDocElemPredOnRawBSON(ce.right, doc, elemMeta, arena)
+			if rerr != nil {
+				return false, false, rerr
+			}
+			if rok && !rm {
+				return false, true, nil
+			}
+			if lok && rok {
+				return lm && rm, true, nil
+			}
+			return false, false, nil
+		case OpOr:
+			lm, lok, lerr := evalDocElemPredOnRawBSON(ce.left, doc, elemMeta, arena)
+			if lerr != nil {
+				return false, false, lerr
+			}
+			if lok && lm {
+				return true, true, nil
+			}
+			rm, rok, rerr := evalDocElemPredOnRawBSON(ce.right, doc, elemMeta, arena)
+			if rerr != nil {
+				return false, false, rerr
+			}
+			if rok && rm {
+				return true, true, nil
+			}
+			if lok && rok {
+				return lm || rm, true, nil
+			}
+			return false, false, nil
+		case OpEq, OpNeq, OpLt, OpLte, OpGt, OpGte:
+			var segs []string
+			var lit Value
+			op := ce.binOp
+			if s, ok := extractDocElemFieldSegs(ce.left); ok && ce.right != nil && ce.right.kind == ExprLiteral {
+				segs = s
+				lit = ce.right.lit
+			} else if s, ok := extractDocElemFieldSegs(ce.right); ok && ce.left != nil && ce.left.kind == ExprLiteral {
+				segs = s
+				lit = ce.left.lit
+				switch op {
+				case OpLt:
+					op = OpGt
+				case OpLte:
+					op = OpGte
+				case OpGt:
+					op = OpLt
+				case OpGte:
+					op = OpLte
+				}
+			} else {
+				return false, false, nil
+			}
+			resolved := resolveRawBSONBySegs(doc, segs)
+			if len(resolved) == 0 {
+				switch op {
+				case OpEq:
+					return lit.Kind == KindNull, true, nil
+				case OpNeq:
+					return lit.Kind != KindNull, true, nil
+				default:
+					if ce.matchArrayElem || ce.mongoTypeBracket {
+						return false, true, nil
+					}
+					cmp, ok := CompareValues(MissingValue(), lit, NullSemanticsMongo)
+					if !ok {
+						return false, true, nil
+					}
+					switch op {
+					case OpLt:
+						return cmp < 0, true, nil
+					case OpLte:
+						return cmp <= 0, true, nil
+					case OpGt:
+						return cmp > 0, true, nil
+					case OpGte:
+						return cmp >= 0, true, nil
+					}
+				}
+			}
+			isRange := op == OpLt || op == OpLte || op == OpGt || op == OpGte
+			typeBracket := ce.matchArrayElem || ce.mongoTypeBracket
+			cmpOp := op
+			if op == OpNeq {
+				cmpOp = OpEq
+			}
+			matched := false
+			for _, rv := range resolved {
+				if ce.matchArrayElem && rv.Type == bsoncore.TypeArray {
+					if lit.Kind == KindArray {
+						m, ok := evalRawBSONValueCompareLit(rv, cmpOp, lit, typeBracket)
+						if !ok {
+							return false, false, nil
+						}
+						if m {
+							matched = true
+							break
+						}
+						if isRange {
+							continue
+						}
+					}
+					arr, ok := rv.ArrayOK()
+					if !ok {
+						return false, false, nil
+					}
+					vals, err := arr.Values()
+					if err != nil {
+						return false, false, nil
+					}
+					for _, elem := range vals {
+						m, ok := evalRawBSONValueCompareLit(elem, cmpOp, lit, typeBracket)
+						if !ok {
+							return false, false, nil
+						}
+						if m {
+							matched = true
+							break
+						}
+					}
+				} else {
+					m, ok := evalRawBSONValueCompareLit(rv, cmpOp, lit, typeBracket)
+					if !ok {
+						return false, false, nil
+					}
+					if m {
+						matched = true
+					}
+				}
+				if matched {
+					break
+				}
+			}
+			if op == OpNeq {
+				return !matched, true, nil
+			}
+			return matched, true, nil
+		}
+	case ExprInList:
+		segs, ok := extractDocElemFieldSegs(ce.child)
+		if !ok {
+			return false, false, nil
+		}
+		resolved := resolveRawBSONBySegs(doc, segs)
+		if len(resolved) == 0 {
+			matched := ce.inHasNull
+			if ce.negated {
+				matched = !matched
+			}
+			return matched, true, nil
+		}
+		checkInList := func(rv bsoncore.Value) (bool, bool) {
+			for _, item := range ce.inList {
+				m, ok := evalRawBSONValueCompareLit(rv, OpEq, item, false)
+				if !ok {
+					return false, false
+				}
+				if m {
+					return true, true
+				}
+			}
+			return false, true
+		}
+		matched := false
+		for _, rv := range resolved {
+			if ce.matchArrayElem && rv.Type == bsoncore.TypeArray {
+				m, ok := checkInList(rv)
+				if !ok {
+					return false, false, nil
+				}
+				if m {
+					matched = true
+					break
+				}
+				arr, ok := rv.ArrayOK()
+				if !ok {
+					return false, false, nil
+				}
+				vals, err := arr.Values()
+				if err != nil {
+					return false, false, nil
+				}
+				for _, elem := range vals {
+					m, ok := checkInList(elem)
+					if !ok {
+						return false, false, nil
+					}
+					if m {
+						matched = true
+						break
+					}
+				}
+			} else {
+				m, ok := checkInList(rv)
+				if !ok {
+					return false, false, nil
+				}
+				if m {
+					matched = true
+				}
+			}
+			if matched {
+				break
+			}
+		}
+		if ce.negated {
+			matched = !matched
+		}
+		return matched, true, nil
+	case ExprRegex:
+		if ce.matchArrayElem && len(ce.mongoRawSegs) > 0 {
+			m, err := ce.EvalBool(nil, elemMeta, arena, NullSemanticsMongo)
+			return m, true, err
+		}
+		if segs, ok := extractDocElemFieldSegs(ce.child); ok {
+			if ce.matchArrayElem {
+				return rawBSONSegmentsMatchRegex(doc, segs, ce.re, ce.regexPattern, ce.caseInsensitive, ce.negated, NullSemanticsMongo).Bool, true, nil
+			}
+			matched := false
+			if ce.re != nil {
+				for _, rv := range resolveRawBSONBySegs(doc, segs) {
+					if rawBSONValueMatchesRegex(rv, ce.re, ce.regexPattern, ce.caseInsensitive) {
+						matched = true
+						break
+					}
+				}
+			}
+			if ce.negated {
+				matched = !matched
+			}
+			return matched, true, nil
 		}
 	case ExprFunc:
 		switch ce.fn {

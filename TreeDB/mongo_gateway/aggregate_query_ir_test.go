@@ -5550,4 +5550,80 @@ func TestMongoGatewayAggregateReviewFixesRound54(t *testing.T) {
 			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "$lt", Value: bson.D{{Key: "k", Value: int32(5)}}}}}}}}, nil)
 		})
 	})
+
+	t.Run("ScalarElemMatchStoredBSONRegexParity", func(t *testing.T) {
+		coll := client.Database("r55agg").Collection("scalar_em_stored_regex")
+		docs := []any{
+			bson.D{{Key: "_id", Value: "d1"}, {Key: "a", Value: bson.A{bson.Regex{Pattern: "^a", Options: "i"}}}},
+		}
+		if _, err := coll.InsertMany(ctx, docs); err != nil {
+			t.Fatalf("InsertMany: %v", err)
+		}
+		t.Run("regex_i_matches", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "$regex", Value: "^a"}, {Key: "$options", Value: "i"}}}}}}, []string{"d1"})
+		})
+		t.Run("regex_m_no_match", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "$regex", Value: "^a"}, {Key: "$options", Value: "m"}}}}}}, nil)
+		})
+		t.Run("regex_no_opts_no_match", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "$regex", Value: "^a"}}}}}}, nil)
+		})
+	})
+
+	t.Run("DocElemMatchDecimal128Parity", func(t *testing.T) {
+		coll := client.Database("r55agg").Collection("doc_em_dec128")
+		mustDec := func(str string) bson.Decimal128 {
+			d, err := bson.ParseDecimal128(str)
+			if err != nil {
+				t.Fatalf("ParseDecimal128(%q): %v", str, err)
+			}
+			return d
+		}
+		docs := []any{
+			bson.D{{Key: "_id", Value: "d1"}, {Key: "a", Value: bson.A{bson.D{{Key: "n", Value: mustDec("10")}}}}},
+			bson.D{{Key: "_id", Value: "d2"}, {Key: "a", Value: bson.A{bson.D{{Key: "n", Value: mustDec("10")}, {Key: "tag", Value: "ok"}}}}},
+		}
+		if _, err := coll.InsertMany(ctx, docs); err != nil {
+			t.Fatalf("InsertMany: %v", err)
+		}
+		t.Run("gt_5", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "n", Value: bson.D{{Key: "$gt", Value: int32(5)}}}}}}}}, []string{"d1", "d2"})
+		})
+		t.Run("lt_5", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "n", Value: bson.D{{Key: "$lt", Value: int32(5)}}}}}}}}, nil)
+		})
+		t.Run("eq_10_implicit", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "n", Value: int32(10)}}}}}}, []string{"d1", "d2"})
+		})
+		t.Run("eq_10_explicit_agg", func(t *testing.T) {
+			cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+				bson.D{{Key: "$match", Value: bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "n", Value: bson.D{{Key: "$eq", Value: int32(10)}}}}}}}}}},
+				bson.D{{Key: "$sort", Value: bson.D{{Key: "_id", Value: 1}}}},
+				bson.D{{Key: "$limit", Value: 10}},
+			})
+			if err != nil {
+				t.Fatalf("Aggregate: %v", err)
+			}
+			var res []bson.M
+			if err := cur.All(ctx, &res); err != nil {
+				t.Fatalf("Aggregate cursor: %v", err)
+			}
+			var got []string
+			for _, d := range res {
+				got = append(got, fmt.Sprint(d["_id"]))
+			}
+			if len(got) != 2 || got[0] != "d1" || got[1] != "d2" {
+				t.Fatalf("Aggregate got %v, want [d1 d2]", got)
+			}
+		})
+		t.Run("ne_10", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "n", Value: bson.D{{Key: "$ne", Value: int32(10)}}}}}}}}, nil)
+		})
+		t.Run("in_10_20", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "n", Value: bson.D{{Key: "$in", Value: bson.A{int32(10), int32(20)}}}}}}}}}, []string{"d1", "d2"})
+		})
+		t.Run("gt_5_and_tag_ok", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "n", Value: bson.D{{Key: "$gt", Value: int32(5)}}}, {Key: "tag", Value: "ok"}}}}}}, []string{"d2"})
+		})
+	})
 }
