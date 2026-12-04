@@ -1061,7 +1061,7 @@ func validateTemplateV1DocumentsAgainstRowSchema(documents [][]byte, schema *Row
 		needsBytesRewrite := false
 		for _, colIdx := range lastSlotToCol {
 			col := compiled.schema.Columns[colIdx]
-			if col.Type == RowColBytes && pos < len(fieldValues) && fieldValues[pos] == templateV1KindString {
+			if pos < len(fieldValues) && rowSchemaSlotNeedsCanonicalize(col.Type, fieldValues[pos]) {
 				needsBytesRewrite = true
 			}
 			if err := validateTD1DValueAgainstRowColumn(col, fieldValues, &pos, resolver); err != nil {
@@ -1650,23 +1650,99 @@ func canonicalizeRowSchemaBytesSlots(root templateV1ObjectRef, slotToCol []int, 
 		}
 		start := pos
 		col := compiled.schema.Columns[colIdx]
-		if col.Type == RowColBytes && start < len(fieldValues) && fieldValues[start] == templateV1KindString {
-			pos++
-			n, err := readTemplateV1Uvarint(fieldValues, &pos)
-			if err != nil || n > uint64(len(fieldValues)-pos) {
-				return nil, errors.New("malformed template-v1 base64 bytes string")
+		if start < len(fieldValues) && rowSchemaSlotNeedsCanonicalize(col.Type, fieldValues[start]) {
+			kind := fieldValues[start]
+			switch col.Type {
+			case RowColBytes:
+				pos++
+				n, err := readTemplateV1Uvarint(fieldValues, &pos)
+				if err != nil || n > uint64(len(fieldValues)-pos) {
+					return nil, errors.New("malformed template-v1 base64 bytes string")
+				}
+				b64 := fieldValues[pos : pos+int(n)]
+				pos += int(n)
+				decoded := make([]byte, base64.StdEncoding.DecodedLen(len(b64)))
+				decN, err := base64.StdEncoding.Decode(decoded, b64)
+				if err != nil {
+					return nil, fmt.Errorf("column %q invalid base64: %w", col.Name, err)
+				}
+				valBuf = append(valBuf, templateV1KindBytes)
+				valBuf = appendTemplateV1Uvarint(valBuf, uint64(decN))
+				valBuf = append(valBuf, decoded[:decN]...)
+				continue
+			case RowColInt64:
+				var iv int64
+				switch kind {
+				case templateV1KindJSONNumber:
+					pos++
+					nb, err := readTemplateV1JSONNumberBytes(fieldValues, &pos)
+					if err != nil {
+						return nil, err
+					}
+					parsed, ok := parseInt64Bytes(nb)
+					if !ok {
+						return nil, fmt.Errorf("column %q value %q is not a valid int64", col.Name, string(nb))
+					}
+					iv = parsed
+				case templateV1KindFloat64:
+					if len(fieldValues)-start < 9 {
+						return nil, errors.New("malformed template-v1 float64")
+					}
+					f := math.Float64frombits(binary.BigEndian.Uint64(fieldValues[start+1 : start+9]))
+					pos = start + 9
+					parsed, err := exactFloat64AsInt64(f)
+					if err != nil {
+						return nil, fmt.Errorf("column %q: %w", col.Name, err)
+					}
+					iv = parsed
+				}
+				var buf [9]byte
+				buf[0] = templateV1KindInt64
+				binary.LittleEndian.PutUint64(buf[1:], uint64(iv))
+				valBuf = append(valBuf, buf[:]...)
+				continue
+			case RowColUint64:
+				var uv uint64
+				switch kind {
+				case templateV1KindJSONNumber:
+					pos++
+					nb, err := readTemplateV1JSONNumberBytes(fieldValues, &pos)
+					if err != nil {
+						return nil, err
+					}
+					parsed, err := strconv.ParseUint(string(nb), 10, 64)
+					if err != nil {
+						return nil, fmt.Errorf("column %q value %q is not a valid uint64", col.Name, string(nb))
+					}
+					uv = parsed
+				case templateV1KindInt64:
+					if len(fieldValues)-start < 9 {
+						return nil, errors.New("malformed template-v1 int64")
+					}
+					iv := int64(binary.LittleEndian.Uint64(fieldValues[start+1 : start+9]))
+					pos = start + 9
+					if iv < 0 {
+						return nil, fmt.Errorf("column %q negative int64 %d out of uint64 range", col.Name, iv)
+					}
+					uv = uint64(iv)
+				case templateV1KindFloat64:
+					if len(fieldValues)-start < 9 {
+						return nil, errors.New("malformed template-v1 float64")
+					}
+					f := math.Float64frombits(binary.BigEndian.Uint64(fieldValues[start+1 : start+9]))
+					pos = start + 9
+					parsed, err := exactFloat64AsUint64(f)
+					if err != nil {
+						return nil, fmt.Errorf("column %q: %w", col.Name, err)
+					}
+					uv = parsed
+				}
+				var buf [9]byte
+				buf[0] = templateV1KindUint64
+				binary.LittleEndian.PutUint64(buf[1:], uv)
+				valBuf = append(valBuf, buf[:]...)
+				continue
 			}
-			b64 := fieldValues[pos : pos+int(n)]
-			pos += int(n)
-			decoded := make([]byte, base64.StdEncoding.DecodedLen(len(b64)))
-			decN, err := base64.StdEncoding.Decode(decoded, b64)
-			if err != nil {
-				return nil, fmt.Errorf("column %q invalid base64: %w", col.Name, err)
-			}
-			valBuf = append(valBuf, templateV1KindBytes)
-			valBuf = appendTemplateV1Uvarint(valBuf, uint64(decN))
-			valBuf = append(valBuf, decoded[:decN]...)
-			continue
 		}
 		if err := skipTemplateV1Value(fieldValues, &pos, resolver); err != nil {
 			return nil, err
@@ -1686,9 +1762,23 @@ func canonicalizeRowSchemaBytesSlots(root templateV1ObjectRef, slotToCol []int, 
 	return out, nil
 }
 
-// canonicalizeRowSchemaBytesPatches rewrites validated base64 string $set
-// patches targeting RowColBytes columns to native PatchSetBytes so native
-// template-v1 splices store and index canonical raw bytes.
+func rowSchemaPatchNeedsCanonicalize(colType RowColumnType, v TemplateV1PatchValue) bool {
+	switch colType {
+	case RowColBytes:
+		return v.Kind == TemplateV1PatchValueString
+	case RowColInt64:
+		return v.Kind == TemplateV1PatchValueJSONNumber || v.Kind == TemplateV1PatchValueFloat64
+	case RowColUint64:
+		return v.Kind == TemplateV1PatchValueJSONNumber || v.Kind == TemplateV1PatchValueFloat64 || v.Kind == TemplateV1PatchValueInt64
+	default:
+		return false
+	}
+}
+
+// canonicalizeRowSchemaBytesPatches rewrites validated $set patches targeting
+// RowColBytes (base64 strings) and RowColInt64/RowColUint64 (JSON numbers,
+// exact floats, signed ints) to native PatchSetBytes/PatchSetInt64/PatchSetUint64
+// so native template-v1 splices always store and index canonical TD1D values.
 func canonicalizeRowSchemaBytesPatches(patches []TemplateV1FieldPatch, schema *RowSchema) ([]TemplateV1FieldPatch, error) {
 	if schema == nil || len(patches) == 0 {
 		return patches, nil
@@ -1696,11 +1786,11 @@ func canonicalizeRowSchemaBytesPatches(patches []TemplateV1FieldPatch, schema *R
 	needsClone := false
 	for i := range patches {
 		p := patches[i]
-		if p.Op != TemplateV1PatchSet || p.Value.Kind != TemplateV1PatchValueString {
+		if p.Op != TemplateV1PatchSet {
 			continue
 		}
 		for _, col := range schema.Columns {
-			if col.Name == p.Path && col.Type == RowColBytes {
+			if col.Name == p.Path && rowSchemaPatchNeedsCanonicalize(col.Type, p.Value) {
 				needsClone = true
 				break
 			}
@@ -1716,24 +1806,84 @@ func canonicalizeRowSchemaBytesPatches(patches []TemplateV1FieldPatch, schema *R
 	copy(out, patches)
 	for i := range out {
 		p := out[i]
-		if p.Op != TemplateV1PatchSet || p.Value.Kind != TemplateV1PatchValueString {
+		if p.Op != TemplateV1PatchSet {
 			continue
 		}
-		isBytesCol := false
+		var colType RowColumnType
+		matched := false
 		for _, col := range schema.Columns {
-			if col.Name == p.Path && col.Type == RowColBytes {
-				isBytesCol = true
+			if col.Name == p.Path && rowSchemaPatchNeedsCanonicalize(col.Type, p.Value) {
+				colType = col.Type
+				matched = true
 				break
 			}
 		}
-		if !isBytesCol {
+		if !matched {
 			continue
 		}
-		decoded, err := base64.StdEncoding.DecodeString(p.Value.Str)
-		if err != nil {
-			return nil, fmt.Errorf("collections: row_schema patch column %q invalid base64: %w", p.Path, err)
+		switch colType {
+		case RowColBytes:
+			decoded, err := base64.StdEncoding.DecodeString(p.Value.Str)
+			if err != nil {
+				return nil, fmt.Errorf("collections: row_schema patch column %q invalid base64: %w", p.Path, err)
+			}
+			out[i] = PatchSetBytes(p.Path, decoded)
+		case RowColInt64:
+			switch p.Value.Kind {
+			case TemplateV1PatchValueJSONNumber:
+				iv, ok := parseInt64Bytes([]byte(p.Value.Str))
+				if !ok {
+					iv, ok = exactJSONNumberInt64([]byte(p.Value.Str))
+				}
+				if !ok {
+					return nil, fmt.Errorf("collections: row_schema patch column %q invalid int64 %q", p.Path, p.Value.Str)
+				}
+				out[i] = PatchSetInt64(p.Path, iv)
+			case TemplateV1PatchValueFloat64:
+				iv, err := exactFloat64AsInt64(p.Value.Float64)
+				if err != nil {
+					return nil, fmt.Errorf("collections: row_schema patch column %q: %w", p.Path, err)
+				}
+				out[i] = PatchSetInt64(p.Path, iv)
+			}
+		case RowColUint64:
+			switch p.Value.Kind {
+			case TemplateV1PatchValueJSONNumber:
+				uv, err := strconv.ParseUint(p.Value.Str, 10, 64)
+				if err != nil {
+					var ok bool
+					uv, ok = exactJSONNumberUint64([]byte(p.Value.Str))
+					if !ok {
+						return nil, fmt.Errorf("collections: row_schema patch column %q invalid uint64 %q", p.Path, p.Value.Str)
+					}
+				}
+				out[i] = PatchSetUint64(p.Path, uv)
+			case TemplateV1PatchValueInt64:
+				if p.Value.Int64 < 0 {
+					return nil, fmt.Errorf("collections: row_schema patch column %q negative int64 %d out of uint64 range", p.Path, p.Value.Int64)
+				}
+				out[i] = PatchSetUint64(p.Path, uint64(p.Value.Int64))
+			case TemplateV1PatchValueFloat64:
+				uv, err := exactFloat64AsUint64(p.Value.Float64)
+				if err != nil {
+					return nil, fmt.Errorf("collections: row_schema patch column %q: %w", p.Path, err)
+				}
+				out[i] = PatchSetUint64(p.Path, uv)
+			}
 		}
-		out[i] = PatchSetBytes(p.Path, decoded)
 	}
 	return out, nil
+}
+
+func rowSchemaSlotNeedsCanonicalize(colType RowColumnType, kind byte) bool {
+	switch colType {
+	case RowColBytes:
+		return kind == templateV1KindString
+	case RowColInt64:
+		return kind == templateV1KindJSONNumber || kind == templateV1KindFloat64
+	case RowColUint64:
+		return kind == templateV1KindJSONNumber || kind == templateV1KindFloat64 || kind == templateV1KindInt64
+	default:
+		return false
+	}
 }

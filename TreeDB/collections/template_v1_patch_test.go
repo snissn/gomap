@@ -1133,4 +1133,23 @@ func TestTemplateV1PatchInt64Uint64JSONNumberAndMulIdentity(t *testing.T) {
 			t.Fatalf("exactJSONNumberUint64(%q) = (%d, %v), want (%d, %v)", tc.raw, got, ok, tc.want, tc.wantOK)
 		}
 	}
+
+	// 4. Reverse direction: existing JSON-number slot with fractional part vs int64/uint64 patch must NOT round to equal.
+	makeJSONNumSlot := func(num string) []byte {
+		b := []byte{templateV1KindJSONNumber}
+		b = appendTemplateV1Uvarint(b, uint64(len(num)))
+		return append(b, num...)
+	}
+	if slotNumericEqual(makeJSONNumSlot("9007199254740992.1"), TemplateV1PatchValue{Kind: TemplateV1PatchValueInt64, Int64: 9007199254740992}) {
+		t.Fatalf("expected JSONNumber(9007199254740992.1) != int64(9007199254740992)")
+	}
+	if !slotNumericEqual(makeJSONNumSlot("9007199254740992.0"), TemplateV1PatchValue{Kind: TemplateV1PatchValueInt64, Int64: 9007199254740992}) {
+		t.Fatalf("expected JSONNumber(9007199254740992.0) == int64(9007199254740992)")
+	}
+	if slotNumericEqual(makeJSONNumSlot("18446744073709551615.1"), TemplateV1PatchValue{Kind: TemplateV1PatchValueUint64, Uint64: math.MaxUint64}) {
+		t.Fatalf("expected JSONNumber(18446744073709551615.1) != uint64(MaxUint64)")
+	}
+	if !slotNumericEqual(makeJSONNumSlot("18446744073709551615.0"), TemplateV1PatchValue{Kind: TemplateV1PatchValueUint64, Uint64: math.MaxUint64}) {
+		t.Fatalf("expected JSONNumber(18446744073709551615.0) == uint64(MaxUint64)")
+	}
 }

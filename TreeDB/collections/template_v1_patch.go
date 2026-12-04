@@ -848,11 +848,8 @@ func slotNumericEqual(slotRaw []byte, v TemplateV1PatchValue) bool {
 			if isIntegerJSONNumberBytes(numBytes) {
 				return false
 			}
-			f, err := parseFloat64Bytes(numBytes)
-			if err != nil {
-				return false
-			}
-			return exactInt64EqualsFloat64(v.Int64, f)
+			curI, ok := exactJSONNumberInt64(numBytes)
+			return ok && curI == v.Int64
 		case TemplateV1PatchValueUint64:
 			if curU, err := strconv.ParseUint(string(numBytes), 10, 64); err == nil {
 				return curU == v.Uint64
@@ -860,11 +857,8 @@ func slotNumericEqual(slotRaw []byte, v TemplateV1PatchValue) bool {
 			if isIntegerJSONNumberBytes(numBytes) {
 				return false
 			}
-			f, err := parseFloat64Bytes(numBytes)
-			if err != nil {
-				return false
-			}
-			return exactUint64EqualsFloat64(v.Uint64, f)
+			curU, ok := exactJSONNumberUint64(numBytes)
+			return ok && curU == v.Uint64
 		case TemplateV1PatchValueFloat64:
 			if curI, ok := parseInt64Bytes(numBytes); ok {
 				return exactInt64EqualsFloat64(curI, v.Float64)

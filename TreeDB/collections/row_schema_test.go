@@ -2124,3 +2124,43 @@ func TestEngineRowBytesUniqueIndexCanonicalizesAcrossAPIs(t *testing.T) {
 		t.Fatalf("GetRow r3 after patch = (%+v, %v, %v), want ghi", got3, found3, err)
 	}
 }
+
+func TestEngineRowJSONLoadedUint64SupportsPatchIncAboveMaxInt64(t *testing.T) {
+	_, mgr := openRowSchemaTestDB(t)
+	opts, err := NewRowCollectionOptionsWithSchema(DocumentFormatTemplateV1, &RowSchema{
+		Columns: []RowColumnDef{
+			{Name: "v", Type: RowColUint64, Nullable: false},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewRowCollectionOptionsWithSchema: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&CollectionMeta{Name: "u64_inc", Options: opts}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("u64_inc")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	var enc TemplateV1Encoder
+	raw, err := enc.EncodeDocument([]string{"v"}, []any{json.Number("9223372036854775808")})
+	if err != nil {
+		t.Fatalf("EncodeDocument: %v", err)
+	}
+	if _, err := col.InsertBatchWithTemplateV1Encoder([][]byte{[]byte("r1")}, [][]byte{raw}, &enc); err != nil {
+		t.Fatalf("InsertBatchWithTemplateV1Encoder: %v", err)
+	}
+	matched, modified, _, err := col.UpdateTemplateV1Patch([]byte("r1"), []TemplateV1FieldPatch{PatchIncInt64("v", 1)})
+	if err != nil || !matched || !modified {
+		t.Fatalf("PatchIncInt64 on JSON-loaded uint64 > MaxInt64: matched=%v modified=%v err=%v", matched, modified, err)
+	}
+	got, found, err := col.GetRow([]byte("r1"), nil)
+	if err != nil || !found {
+		t.Fatalf("GetRow: found=%v err=%v", found, err)
+	}
+	want := uint64(math.MaxInt64) + 2
+	if len(got) != 1 || got[0].IsNull || got[0].Uint64 != want {
+		t.Fatalf("GetRow = %+v, want uint64(%d)", got, want)
+	}
+}
