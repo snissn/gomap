@@ -764,6 +764,44 @@ char *ipc_composite_open(int64_t bucket, int64_t lo, int64_t hi, uint8_t flags,
   return finish_scan_open((flags & IPC_SCAN_OMIT_PAYLOAD) != 0, out_cursor);
 }
 
+char *ipc_agg(int index_kind, int grouped, int64_t lo, int64_t hi,
+              int num_specs, const uint8_t *spec_ops, const uint8_t *spec_cols,
+              const unsigned char **out_body, size_t *out_len) {
+  if (num_specs < 1 || num_specs > IPC_AGG_MAX_SPECS)
+    return strdup("invalid aggregate spec count");
+  if (mut_buf_count > 0) {
+    char *fe = flush_mut_buf();
+    if (fe)
+      return fe;
+  }
+  unsigned char q[21 + 2 * IPC_AGG_MAX_SPECS];
+  uint8_t flags = 0;
+  if (oneshot) {
+    q[0] = 'q';
+  } else {
+    q[0] = 'Q';
+    if (pending_begin)
+      flags |= IPC_SCAN_IMPLICIT_BEGIN;
+  }
+  q[1] = (unsigned char)index_kind;
+  q[2] = (unsigned char)grouped;
+  q[3] = flags;
+  w64(q + 4, (uint64_t)lo);
+  w64(q + 12, (uint64_t)hi);
+  q[20] = (unsigned char)num_specs;
+  for (int i = 0; i < num_specs; i++) {
+    q[21 + 2 * i] = spec_ops[i];
+    q[21 + 2 * i + 1] = spec_cols[i];
+  }
+  char *e = frame(3, q, (size_t)(21 + 2 * num_specs));
+  if (e)
+    return e;
+  pending_begin = false;
+  *out_body = buf;
+  *out_len = bodylen;
+  return NULL;
+}
+
 void ipc_scan_close(uint64_t local_id) {
   IpcPage **pp = &pages;
   while (*pp && (*pp)->local_id != local_id)

@@ -795,6 +795,9 @@ func (s *conn) dispatch(b []byte, out []byte) ([]byte, error) {
 		}
 		return out, nil
 
+	case 'Q', 'q':
+		return s.execAgg(out, p, op == 'q')
+
 	case 'C', 'A':
 		if !s.active || len(p) != 0 {
 			return nil, errBadRequest
