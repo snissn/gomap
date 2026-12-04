@@ -172,6 +172,25 @@ func ExportPITRBackup(db *DB, archiveDir string) (PITRManifest, error) {
 		minWALLSN = walFrames[0].Envelope.LSN
 		maxWALLSN = walFrames[len(walFrames)-1].Envelope.LSN
 	}
+	// If WAL frames include historical frames at/below baseLSN that reference
+	// value-log RIDs, verify those RIDs exist in the exported value-log segments
+	// before advertising rewind support (MinWALLSN <= baseLSN). If an older
+	// historical RID was already garbage-collected, restrict MinWALLSN to the
+	// first frame after baseLSN (or 0 if none) so the manifest never advertises
+	// an unrestorable rewind range.
+	if minWALLSN > 0 && minWALLSN <= baseLSN {
+		if ok, err := pitrHistoricalRIDsAvailable(stageDir, db, walFrames, baseLSN); err != nil {
+			return PITRManifest{}, err
+		} else if !ok {
+			minWALLSN = 0
+			for _, f := range walFrames {
+				if f.Envelope.LSN > baseLSN {
+					minWALLSN = f.Envelope.LSN
+					break
+				}
+			}
+		}
+	}
 	maxLSN := baseLSN
 	if maxWALLSN > maxLSN {
 		maxLSN = maxWALLSN
@@ -1027,4 +1046,42 @@ func syncDirTreeBottomUpPITR(root string) error {
 		}
 	}
 	return nil
+}
+
+func pitrHistoricalRIDsAvailable(stageDir string, sourceDB *DB, frames []commandWALV2PhysicalFrame, baseLSN uint64) (bool, error) {
+	needRIDs := make(map[uint64]struct{})
+	for i := range frames {
+		if frames[i].Envelope.LSN > baseLSN {
+			break
+		}
+		for _, rid := range frames[i].RequiredRIDs {
+			if rid != 0 {
+				needRIDs[rid] = struct{}{}
+			}
+		}
+	}
+	if len(needRIDs) == 0 {
+		return true, nil
+	}
+	vlogSegments, err := listValueLogSegments(stageDir)
+	if err != nil {
+		return false, err
+	}
+	if len(vlogSegments) == 0 {
+		return false, nil
+	}
+	dictLookup := sourceDB.valueLogDictLookup
+	if dictLookup == nil {
+		dictLookup = sourceDB.LookupSystemDictBytes
+	}
+	ridMap, err := scanValueLogSegments(vlogSegments, dictLookup)
+	if err != nil {
+		return false, err
+	}
+	for rid := range needRIDs {
+		if _, ok := ridMap[rid]; !ok {
+			return false, nil
+		}
+	}
+	return true, nil
 }
