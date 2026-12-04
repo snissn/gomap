@@ -261,6 +261,9 @@ func (s *Server) compileMongoAggregatePipeline(
 			hasUnwind = true
 			addOverlay(unnestSpec.Alias, query.Field(unnestSpec.Alias))
 			stageOverrides[unnestSpec.Alias] = query.Field(unnestSpec.Alias)
+			if unnestSpec.Alias == "_id" || unnestSpec.IndexAlias == "_id" {
+				compiled.idIsIdentity = false
+			}
 			if unnestSpec.IndexAlias != "" {
 				addOverlay(unnestSpec.IndexAlias, query.Field(unnestSpec.IndexAlias))
 				stageOverrides[unnestSpec.IndexAlias] = query.Field(unnestSpec.IndexAlias)
@@ -295,6 +298,9 @@ func (s *Server) compileMongoAggregatePipeline(
 			compiled.lookupAs = lookupSpec.As
 			compiled.lookupFrom = fromCol
 			hasLookup = true
+			if lookupSpec.As == "_id" {
+				compiled.idIsIdentity = false
+			}
 			addOverlay(lookupSpec.As, query.Field(lookupSpec.As))
 			stageOverrides[lookupSpec.As] = query.Field(lookupSpec.As)
 
@@ -2452,7 +2458,7 @@ func encodeGroupRowToRawBSON(dst []byte, compiled *compiledMongoAggregate, row *
 		}
 		if !compiled.postGroupProject || len(compiled.projectCols) > 0 {
 			for ci, colName := range row.Columns {
-				if strings.HasPrefix(colName, "__treedb_gid_") {
+				if ci == 0 && compiled.groupIDKind == groupIDComposite && compiled.includeID && !compiled.postGroupComputedID && colName == "__treedb_gid_obj" {
 					continue
 				}
 				if _, excl := compiled.excludedFields[colName]; excl {

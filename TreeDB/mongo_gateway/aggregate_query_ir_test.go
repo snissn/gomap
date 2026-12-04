@@ -4822,3 +4822,59 @@ func TestMongoGatewayAggregateReviewFixesRound46(t *testing.T) {
 		}
 	})
 }
+
+func TestMongoGatewayAggregateReviewFixesRound47(t *testing.T) {
+	_, client, cleanup := startOfficialDriverServerWithOptions(t, collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	t.Run("GroupOutputNamedTreedbGidUserPreserved", func(t *testing.T) {
+		coll := client.Database("r47agg").Collection("gid_user")
+		if _, err := coll.InsertOne(ctx, bson.D{{Key: "_id", Value: "a"}}); err != nil {
+			t.Fatalf("InsertOne: %v", err)
+		}
+		cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$group", Value: bson.D{
+				{Key: "_id", Value: nil},
+				{Key: "__treedb_gid_user", Value: bson.D{{Key: "$sum", Value: int32(1)}}},
+			}}},
+			{{Key: "$project", Value: bson.D{{Key: "_id", Value: 0}, {Key: "__treedb_gid_user", Value: 1}}}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate: %v", err)
+		}
+		var rows []bson.M
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("All: %v", err)
+		}
+		if len(rows) != 1 || (rows[0]["__treedb_gid_user"] != int64(1) && rows[0]["__treedb_gid_user"] != int32(1)) {
+			t.Fatalf("expected {__treedb_gid_user: 1}, got %+v", rows)
+		}
+	})
+
+	t.Run("UnwindIndexOverwritingIDPreservesNullForScalar", func(t *testing.T) {
+		coll := client.Database("r47agg").Collection("unwind_id")
+		if _, err := coll.InsertOne(ctx, bson.D{{Key: "_id", Value: "one"}, {Key: "scalar", Value: int32(12)}}); err != nil {
+			t.Fatalf("InsertOne: %v", err)
+		}
+		cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$unwind", Value: bson.D{{Key: "path", Value: "$scalar"}, {Key: "includeArrayIndex", Value: "_id"}}}},
+			{{Key: "$project", Value: bson.D{{Key: "_id", Value: 1}}}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate: %v", err)
+		}
+		var rows []bson.M
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("All: %v", err)
+		}
+		if len(rows) != 1 {
+			t.Fatalf("got %d rows, want 1", len(rows))
+		}
+		if v, exists := rows[0]["_id"]; !exists || v != nil {
+			t.Fatalf("expected {_id: null}, got %+v", rows[0])
+		}
+	})
+}
