@@ -44,6 +44,7 @@ type RouteKind string
 
 const (
 	RouteColumnSidecar         RouteKind = "column_sidecar"
+	RouteColumnarScan          RouteKind = "columnar_scan"
 	RouteCoveringIndex         RouteKind = "covering_index"
 	RouteVectorFilteredANN     RouteKind = "vector_filtered_ann"
 	RouteTextBM25F             RouteKind = "text_bm25f"

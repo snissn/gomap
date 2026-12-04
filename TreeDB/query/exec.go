@@ -52,6 +52,8 @@ func (cp *CompiledPlan) Execute(ctx context.Context) (*QueryResult, error) {
 	switch cp.explain.Route {
 	case RouteColumnSidecar:
 		rows, err = cp.execColumnSidecar(ctx, &stats)
+	case RouteColumnarScan:
+		rows, err = cp.execColumnarScan(ctx, &stats)
 	case RouteCoveringIndex:
 		rows, err = cp.execCoveringIndex(ctx, &stats)
 	case RoutePrimaryKeyRange:

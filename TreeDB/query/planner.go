@@ -47,6 +47,7 @@ type CompiledPlan struct {
 	// Route-specific lowered requests.
 	columnReq         *collections.ColumnPhysicalQueryRequest
 	columnAggMap      []int // maps AggSpec index -> column result kind (0=count, 1=distinct, 2=int64)
+	columnarFields    []string
 	coveringReq       *collections.CoveringIndexQueryRequest
 	coveringPlan      *coveringLoweringInfo
 	pkRange           *pkRangeSpec
@@ -683,6 +684,12 @@ func (cp *CompiledPlan) selectRoute() error {
 
 	// Extract scalar index predicates for Routes 6 and 7.
 	cp.extractIndexPredicates(meta)
+
+	// 5b. General Columnar Projected Scan over typedcolumn granules (PrimaryDocsRead == 0).
+	// Preserve selective indexed scans (Route 7) when index predicates are present.
+	if len(cp.indexPreds) == 0 && cp.tryPlanColumnarScan(meta) {
+		return nil
+	}
 
 	// 6. Late-Materialized Top-N.
 	if cp.tryPlanLateMaterializedTopN() {
@@ -1363,6 +1370,100 @@ func (cp *CompiledPlan) tryPlanColumnSidecar(meta collections.CollectionMeta) bo
 	cp.explain.PushedPredicates = pushed
 	cp.explain.Notes = append(cp.explain.Notes, fmt.Sprintf("lowered onto Collection.RunColumnAnalyticalQuery (%s)", req.Kind))
 	return true
+}
+
+// --- Route 5b: General Projected Columnar Scan over typedcolumn parts ---
+
+func (cp *CompiledPlan) tryPlanColumnarScan(meta collections.CollectionMeta) bool {
+	plan := cp.plan
+	if cp.needsFullDoc || plan.Unnest != nil || plan.Lookup != nil {
+		return false
+	}
+	layout, err := collections.ResolveTypedStorageLayout(meta)
+	if err != nil || !layout.Enabled || len(layout.Fields) == 0 {
+		return false
+	}
+	fieldByPath := make(map[string]collections.TypedStorageField, len(layout.Fields))
+	for _, f := range layout.Fields {
+		key := f.Path
+		if key == "" {
+			key = f.Name
+		}
+		if key != "" {
+			fieldByPath[key] = f
+		}
+	}
+	colFields := make([]string, len(cp.projectedFields))
+	for i, path := range cp.projectedFields {
+		if isMetadataField(path) {
+			return false
+		}
+		f, ok := fieldByPath[path]
+		if !ok || f.Owner != collections.TypedStorageOwnerColumnPart || !collections.ColumnarProjectedScanSupportsType(f.ValueType) {
+			return false
+		}
+		name := f.Name
+		if name == "" {
+			name = f.Path
+		}
+		colFields[i] = name
+	}
+	// Do not route when expressions reference _id or _score metadata directly.
+	if exprReferencesMetadata(plan.Filter) || exprReferencesMetadata(plan.Having) {
+		return false
+	}
+	for _, pp := range plan.PreProject {
+		if exprReferencesMetadata(pp.Expr) {
+			return false
+		}
+	}
+	for _, pp := range plan.PostProject {
+		if exprReferencesMetadata(pp.Expr) {
+			return false
+		}
+	}
+	for _, ob := range plan.OrderBy {
+		if isMetadataField(ob.Field) || exprReferencesMetadata(ob.Expr) {
+			return false
+		}
+	}
+	if plan.GroupBy != nil {
+		for _, k := range plan.GroupBy.Keys {
+			if exprReferencesMetadata(k.Expr) {
+				return false
+			}
+		}
+		for _, a := range plan.GroupBy.Aggs {
+			if exprReferencesMetadata(a.Expr) {
+				return false
+			}
+		}
+	}
+	cp.columnarFields = colFields
+	cp.explain.Route = RouteColumnarScan
+	cp.explain.Notes = append(cp.explain.Notes, fmt.Sprintf("lowered onto Collection.ScanProjectedColumnsParallel (%d columns)", len(colFields)))
+	return true
+}
+
+func exprReferencesMetadata(e *Expr) bool {
+	if e == nil {
+		return false
+	}
+	if e.Kind == ExprFieldRef && isMetadataField(e.Path) {
+		return true
+	}
+	if e.Kind == ExprFunc && strings.EqualFold(e.FuncName, "meta") {
+		return true
+	}
+	if exprReferencesMetadata(e.Left) || exprReferencesMetadata(e.Right) || exprReferencesMetadata(e.Child) {
+		return true
+	}
+	for _, a := range e.Args {
+		if exprReferencesMetadata(a) {
+			return true
+		}
+	}
+	return false
 }
 
 // --- Route 5: Covering Index-Only Query (PrimaryDocsRead == 0) ---
