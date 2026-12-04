@@ -28,7 +28,8 @@ var (
 
 	// ErrTxnReadOnly is returned when attempting a write inside a read-only
 	// transaction.
-	ErrTxnReadOnly = errors.New("collections: transaction is read-only")
+	ErrTxnReadOnly          = errors.New("collections: transaction is read-only")
+	ErrTxnUnsupportedSchema = errors.New("collections: transaction unsupported on collection schema")
 )
 
 const txnKeyVerMaxEntries = 65536
@@ -680,6 +681,9 @@ func (tx *Transaction) readFromViewLocked(st *txnCollectionState, id, dst []byte
 	if st.view.nativeRead != nil {
 		doc, err := st.view.nativeRead.Get(id)
 		if err != nil {
+			if errors.Is(err, tree.ErrKeyNotFound) {
+				return dst[:0], false, nil
+			}
 			return dst[:0], false, err
 		}
 		if doc == nil {
@@ -849,7 +853,11 @@ func (tx *Transaction) validateReadOnlyConflictsLocked() error {
 			for docKey := range st.reads {
 				liveDoc, err := st.col.Get([]byte(docKey))
 				if err != nil {
-					return err
+					if errors.Is(err, tree.ErrKeyNotFound) {
+						liveDoc = nil
+					} else {
+						return err
+					}
 				}
 				snapExists := st.snapExisted[docKey]
 				snapDoc := st.snapDocCache[docKey]
@@ -943,7 +951,11 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context) error {
 				liveDoc, liveErr = st.col.Get([]byte(docKey))
 			}
 			if liveErr != nil {
-				return liveErr
+				if errors.Is(liveErr, tree.ErrKeyNotFound) {
+					liveDoc = nil
+				} else {
+					return liveErr
+				}
 			}
 			snapExists := st.snapExisted[docKey]
 			snapDoc := st.snapDocCache[docKey]
@@ -1262,6 +1274,9 @@ func (tx *Transaction) commitLegacyLocked(ctx context.Context) error {
 
 		// Validate unique secondary index constraints against both intra-txn
 		// writes and existing persisted secondary index roots.
+		if len(cat.meta.TextIndexes) > 0 {
+			return fmt.Errorf("%w: collection %q has text indexes not yet supported in legacy multi-document transactions", ErrTxnUnsupportedSchema, colName)
+		}
 		if err := validateTxnUniqueIndexes(liveSnap, cat, colName, runtimes, changed, replacedIDs); err != nil {
 			return err
 		}
