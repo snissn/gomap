@@ -17,6 +17,8 @@ func (p *Pager) closePhysical() (bool, error) {
 	if p == nil {
 		return true, nil
 	}
+	p.mappingIO.Lock()
+	defer p.mappingIO.Unlock()
 	s := &p.closeWork
 	s.mu.Lock()
 	defer s.mu.Unlock()
