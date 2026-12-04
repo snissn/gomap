@@ -12,15 +12,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
 )
 
-const mongoTypeMaskRawBSONExact uint32 = (1 << uint(bson.TypeDouble)) |
-	(1 << uint(bson.TypeEmbeddedDocument)) |
-	(1 << uint(bson.TypeArray)) |
-	(1 << uint(bson.TypeNull)) |
-	(1 << uint(bson.TypeInt32)) |
-	(1 << uint(bson.TypeInt64)) |
-	(1 << uint(bson.TypeDecimal128)) |
-	(1 << uint(bson.TypeTimestamp)) |
-	(1 << uint(bson.TypeRegex))
+const mongoTypeMaskRawBSONExact uint32 = ^uint32(0)
 
 func mongoTypeMaskForCode(code int64) (uint32, bool) {
 	switch code {
