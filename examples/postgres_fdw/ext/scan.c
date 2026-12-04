@@ -32,6 +32,7 @@ typedef struct {
   int attr;
   bool started, spool, empty, point, point_done, reverse, omit_payload,
       composite;
+  uint8_t ran_route; /* 0=unrun, 1=kv_empty, 2=kv_point, 3=kv_scan */
   void *staged_hold;
   int64_t point_id;
   size_t payload_hint;
@@ -558,7 +559,8 @@ static void start(ForeignScanState *node, TreeScan *s) {
   if (s->composite)
     s->empty = !t_range_bounds(node, s->exprs, s->id_strategies,
                              list_length(s->strategies), &idlo, &idhi);
-  s->point = s->attr == 1 && lo == hi;
+  s->point = !s->empty && s->attr == 1 && lo == hi;
+  s->ran_route = s->empty ? 1 : (s->point ? 2 : 3);
   s->point_done = false;
   s->point_id = lo;
   if (s->empty || s->point)
@@ -694,15 +696,20 @@ static void explain(ForeignScanState *node, ExplainState *es) {
   List *rules = lsecond(p->fdw_private);
   bool reverse = intVal(lthird(p->fdw_private)) != 0;
   bool omit_payload = intVal(lfourth(p->fdw_private)) != 0;
-  if (es->analyze && node->fdw_state)
-    ExplainPropertyUInteger("TreeDB rows fetched", NULL,
-                            ((TreeScan *)node->fdw_state)->visited, es);
-  ExplainPropertyText("TreeDB engine", "kv", es);
-  ExplainPropertyText(
-      "TreeDB route",
+  TreeScan *s = (TreeScan *)node->fdw_state;
+  const char *route =
       (a == 1 && list_member_int(rules, BTEqualStrategyNumber)) ? "kv_point"
-                                                                : "kv_scan",
-      es);
+                                                                : "kv_scan";
+  if (es->analyze && s) {
+    ExplainPropertyUInteger("TreeDB rows fetched", NULL, s->visited, es);
+    if (s->ran_route != 0) {
+      route = s->ran_route == 1 ? "kv_empty"
+            : s->ran_route == 2 ? "kv_point"
+                                : "kv_scan";
+    }
+  }
+  ExplainPropertyText("TreeDB engine", "kv", es);
+  ExplainPropertyText("TreeDB route", route, es);
   ExplainPropertyText(
       "TreeDB access",
       a == 2 ? (omit_payload ? "secondary (bucket,id) B+tree covering scan"

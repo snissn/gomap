@@ -60,19 +60,21 @@ def copy_text(conn, sql, payload_bytes):
 def run_suite(args):
     os.environ["FDWIPC_SECRET"] = secrets.token_hex(32)
     area = Path(tempfile.mkdtemp(prefix="e4-e2e-", dir=args.work_dir))
-    out_dir = area / "out"
-    out_dir.mkdir(parents=True, exist_ok=True)
-    owner = Owner(area, "unix", out_dir, args.owner_bin)
-    owner.start()
-    cluster_args = SimpleNamespace(
-        pg_bindir=str(Path(args.pg_prefix) / "usr/lib/postgresql/17/bin"),
-        pg_sharedir=str(Path(args.pg_prefix) / "usr/share/postgresql/17"),
-        pg_prefix=args.pg_prefix,
-        work_dir=str(area),
-        output=out_dir,
-    )
-
+    owner = None
+    preserve_area = False
     try:
+        out_dir = area / "out"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        owner = Owner(area, "unix", out_dir, args.owner_bin)
+        owner.start()
+        cluster_args = SimpleNamespace(
+            pg_bindir=str(Path(args.pg_prefix) / "usr/lib/postgresql/17/bin"),
+            pg_sharedir=str(Path(args.pg_prefix) / "usr/share/postgresql/17"),
+            pg_prefix=args.pg_prefix,
+            work_dir=str(area),
+            output=out_dir,
+        )
+
         with Cluster(cluster_args, "e4") as cluster:
             with cluster.connection() as c, cluster.connection() as c2:
                 c.query("CREATE EXTENSION treedb_ipc")
@@ -136,7 +138,19 @@ def run_suite(args):
                 assert "TreeDB engine: kv" in exp_kv_pt and "TreeDB route: kv_point" in exp_kv_pt, exp_kv_pt
                 exp_kv_agg = explain_text(c, "SELECT bucket, count(*) FROM kv_explicit GROUP BY bucket")
                 assert "TreeDB engine: kv" in exp_kv_agg and "TreeDB route: kv_agg" in exp_kv_agg, exp_kv_agg
-                print("  PASS: engine='kv' zero-regression + EXPLAIN")
+                exp_kv_pt_an = "\n".join(
+                    r[0].decode() for r in c.query("EXPLAIN ANALYZE SELECT * FROM kv_explicit WHERE id >= 7 AND id <= 7")[2]
+                )
+                assert "TreeDB route: kv_point" in exp_kv_pt_an, exp_kv_pt_an
+                exp_kv_emp_an = "\n".join(
+                    r[0].decode() for r in c.query("EXPLAIN ANALYZE SELECT * FROM kv_explicit WHERE id >= 10 AND id <= 5")[2]
+                )
+                assert "TreeDB route: kv_empty" in exp_kv_emp_an, exp_kv_emp_an
+                exp_kv_scn_an = "\n".join(
+                    r[0].decode() for r in c.query("EXPLAIN ANALYZE SELECT * FROM kv_explicit WHERE id >= 1 AND id <= 5")[2]
+                )
+                assert "TreeDB route: kv_scan" in exp_kv_scn_an, exp_kv_scn_an
+                print("  PASS: engine='kv' zero-regression + EXPLAIN + EXPLAIN ANALYZE routes")
 
                 # --- 3. EngineRow ---
                 print("[3/8] Checking engine='row' (8 types, COPY, CRUD, GROUP BY, txn contract)...")
@@ -596,6 +610,123 @@ def run_suite(args):
                 assert "cannot modify multiple TreeDB stores" in do_err2, do_err2
                 assert c.query("SELECT * FROM copy_atomic_t WHERE id = 9002")[2] == []
 
+                # 5. Closing DO $$ / PL/pgSQL RYW hole in handleGet (item #1)
+                c.query("""
+                    CREATE FOREIGN TABLE ryw_do_t (
+                        id bigint NOT NULL,
+                        val text
+                    ) SERVER tdb OPTIONS (store 'e4_ryw_do', engine 'row', pk 'id')
+                """)
+                c.query("INSERT INTO ryw_do_t VALUES (1, 'one'), (2, 'two'), (3, 'three')")
+                # DO $$ INSERT followed by SELECT WHERE pk = ... must fail closed with ERR_RYW
+                ryw_do_ins = expecterr(lambda: c.query("""
+                    DO $$
+                    DECLARE v text;
+                    BEGIN
+                        INSERT INTO ryw_do_t VALUES (4, 'four');
+                        SELECT val INTO v FROM ryw_do_t WHERE id = 1;
+                    END $$;
+                """))
+                assert "ERR_RYW" in ryw_do_ins, ryw_do_ins
+                assert c.query("SELECT * FROM ryw_do_t WHERE id = 4")[2] == []
+
+                # DO $$ UPDATE followed by SELECT WHERE pk = ... must fail closed with ERR_RYW
+                ryw_do_upd = expecterr(lambda: c.query("""
+                    DO $$
+                    DECLARE v text;
+                    BEGIN
+                        UPDATE ryw_do_t SET val = 'one_new' WHERE id = 1;
+                        SELECT val INTO v FROM ryw_do_t WHERE id = 2;
+                    END $$;
+                """))
+                assert "ERR_RYW" in ryw_do_upd, ryw_do_upd
+                assert c.scalar("SELECT val FROM ryw_do_t WHERE id = 1") == b"one"
+
+                # DO $$ DELETE followed by SELECT WHERE pk = ... must fail closed with ERR_RYW
+                ryw_do_del = expecterr(lambda: c.query("""
+                    DO $$
+                    DECLARE v text;
+                    BEGIN
+                        DELETE FROM ryw_do_t WHERE id = 1;
+                        SELECT val INTO v FROM ryw_do_t WHERE id = 2;
+                    END $$;
+                """))
+                assert "ERR_RYW" in ryw_do_del, ryw_do_del
+                assert c.scalar("SELECT val FROM ryw_do_t WHERE id = 1") == b"one"
+
+                # Autocommit multi-row DELETE ... RETURNING must still work cleanly!
+                del_ret = c.query("DELETE FROM ryw_do_t WHERE id IN (1, 2) RETURNING id, val")[2]
+                assert sorted(del_ret) == [(b"1", b"one"), (b"2", b"two")], del_ret
+                assert c.query("SELECT id, val FROM ryw_do_t")[2] == [(b"3", b"three")]
+
+                # 6. Non-finite vector query literal declines ANN pushdown & matches exact execution (item #2)
+                c.query("""
+                    CREATE FOREIGN TABLE vec_l2_nonfin (
+                        id bigint NOT NULL,
+                        emb float4[]
+                    ) SERVER tdb OPTIONS (store 'e4_vec_l2_nonfin', engine 'vector', vector_col 'emb', vector_dim '3', metric 'l2')
+                """)
+                c.query("""
+                    INSERT INTO vec_l2_nonfin VALUES
+                      (1, ARRAY[1.0, 0.0, 0.0]::float4[]),
+                      (2, ARRAY[0.0, 1.0, 0.0]::float4[]),
+                      (3, ARRAY[0.0, 0.0, 1.0]::float4[])
+                """)
+                for qvec_sql in ("ARRAY['Infinity'::float4, 0, 0]", "ARRAY['NaN'::float4, 0, 0]"):
+                    q_lim = f"SELECT id FROM vec_l2_nonfin ORDER BY treedb_vector_distance(emb, {qvec_sql}, 'l2'), id LIMIT 2"
+                    q_exact = f"SELECT id FROM vec_l2_nonfin ORDER BY treedb_vector_distance(emb, {qvec_sql}, 'l2'), id"
+                    exp_nf = explain_text(c, q_lim)
+                    assert "collection_vector_ann" not in exp_nf, exp_nf
+                    got_lim = c.query(q_lim)[2]
+                    got_exact = c.query(q_exact)[2][:2]
+                    assert got_lim == got_exact and len(got_lim) == 2, (got_lim, got_exact)
+
+                # 7. Plain EXPLAIN must NOT create persistent collection on disk (item #3)
+                c.query("""
+                    CREATE FOREIGN TABLE exp_only_t1 (
+                        id bigint NOT NULL,
+                        a text
+                    ) SERVER tdb OPTIONS (store 'explain_only_store', engine 'row', pk 'id')
+                """)
+                exp_uninit = explain_text(c, "SELECT * FROM exp_only_t1")
+                assert "plan_only" in exp_uninit, exp_uninit
+                c.query("DROP FOREIGN TABLE exp_only_t1")
+                c.query("""
+                    CREATE FOREIGN TABLE exp_only_t2 (
+                        id bigint NOT NULL,
+                        b int,
+                        c boolean
+                    ) SERVER tdb OPTIONS (store 'explain_only_store', engine 'row', pk 'id')
+                """)
+                c.query("INSERT INTO exp_only_t2 VALUES (1, 99, true)")
+                assert c.query("SELECT id, b, c FROM exp_only_t2")[2] == [(b"1", b"99", b"t")]
+
+                # 8. JSONB arbitrary-precision number preservation across point get & scans (item #9)
+                want_prec_num = b"12345678901234567890.12345"
+                for tbl, opts in (
+                    ("jsonb_prec_doc_json", "store 'e4_jp_doc_json', engine 'document', pk 'id', document_format 'json'"),
+                    ("jsonb_prec_doc_tv1", "store 'e4_jp_doc_tv1', engine 'document', pk 'id', document_format 'template_v1'"),
+                    ("jsonb_prec_row", "store 'e4_jp_row', engine 'row', pk 'id'"),
+                ):
+                    c.query(f"CREATE FOREIGN TABLE {tbl} (id bigint NOT NULL, tag text, doc jsonb) SERVER tdb OPTIONS ({opts})")
+                    c.query(f"INSERT INTO {tbl} VALUES (1, 'keep', '{{\"n\":12345678901234567890.12345}}'::jsonb)")
+                    assert c.scalar(f"SELECT doc->>'n' FROM {tbl} WHERE id = 1") == want_prec_num, tbl
+                    assert c.scalar(f"SELECT doc->>'n' FROM {tbl}") == want_prec_num, tbl
+                    assert c.scalar(f"SELECT doc->>'n' FROM {tbl} WHERE tag = 'keep'") == want_prec_num, tbl
+
+                # 9. Virtual/dotted SQL column names fail closed on collection engines (item #10)
+                for idx, bad_col in enumerate(("_id", "_score", "_doc", '"a.b"')):
+                    tbl = f"bad_vcol_{idx}"
+                    c.query(f"CREATE FOREIGN TABLE {tbl} (id bigint NOT NULL, {bad_col} text) SERVER tdb OPTIONS (store 'bad_vc_{idx}', engine 'row', pk 'id')")
+                    vc_err = expecterr(lambda t=tbl: c.query(f"SELECT * FROM {t}"))
+                    assert "unsupported" in vc_err.lower(), (bad_col, vc_err)
+
+                # 10. document_format = 'bson' rejected fail-closed (item #11)
+                bson_err = expecterr(lambda: c.query(
+                    "CREATE FOREIGN TABLE bad_bson_t (id bigint NOT NULL, doc jsonb) SERVER tdb OPTIONS (store 'bad_bson_e2e', engine 'document', document_format 'bson')"
+                ))
+                assert "bson" in bson_err.lower(), bson_err
+
                 print("  PASS: all review-fix regressions (B1-B10 + Codex P1/P2 + PR #6204 follow-ups + hardening)")
 
                 # --- 8. Owner restart durability + schema drift + sanity timing ---
@@ -676,9 +807,26 @@ def run_suite(args):
                 print(f"  TIMING (200 point reads): KV={t_kv_pt:.3f} ms/op, Row={t_row_pt:.3f} ms/op")
 
         print("ALL 8 E4 POSTGRES 17 MULTI-ENGINE E2E SUITES PASSED!")
+    except BaseException as exc:
+        if "private cluster cleanup failed" in str(exc) or (
+            exc.__context__ is not None and "private cluster cleanup failed" in str(exc.__context__)
+        ):
+            preserve_area = True
+        raise
     finally:
-        owner.stop(kill=False)
-        shutil.rmtree(area, ignore_errors=True)
+        if owner is not None:
+            try:
+                owner.stop(kill=False)
+            except BaseException:
+                preserve_area = True
+                raise
+            finally:
+                if getattr(owner, "logs", None) is not None:
+                    owner.logs.close()
+        if not preserve_area and any(area.rglob("postmaster.pid")):
+            preserve_area = True
+        if not preserve_area:
+            shutil.rmtree(area, ignore_errors=True)
 
 
 if __name__ == "__main__":

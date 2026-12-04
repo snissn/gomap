@@ -107,7 +107,8 @@ void t_check_coll_err(char *error) {
     code = ERRCODE_UNIQUE_VIOLATION;
   else if (strncmp(error, "ERR_NOT_NULL:", 13) == 0)
     code = ERRCODE_NOT_NULL_VIOLATION;
-  else if (strncmp(error, "ERR_STAGING_LIMIT:", 18) == 0)
+  else if (strncmp(error, "ERR_STAGING_LIMIT:", 18) == 0 ||
+           strncmp(error, "ERR_QUERY_LIMIT:", 16) == 0)
     code = ERRCODE_PROGRAM_LIMIT_EXCEEDED;
   t_check(error, code);
 }
@@ -254,7 +255,7 @@ static bool valid_metric(const char *s) {
 static bool valid_doc_format(const char *s) {
   return pg_strcasecmp(s, "json") == 0 ||
          pg_strcasecmp(s, "template-v1") == 0 ||
-         pg_strcasecmp(s, "template_v1") == 0 || pg_strcasecmp(s, "bson") == 0;
+         pg_strcasecmp(s, "template_v1") == 0;
 }
 
 Datum treedb_ipc_validator(PG_FUNCTION_ARGS) {
@@ -371,11 +372,16 @@ Datum treedb_ipc_validator(PG_FUNCTION_ARGS) {
       if (has_doc_format)
         ereport(ERROR, (errcode(ERRCODE_FDW_INVALID_OPTION_NAME),
                         errmsg("duplicate TreeDB IPC option: %s", name)));
+      if (pg_strcasecmp(val, "bson") == 0)
+        ereport(ERROR,
+                (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                 errmsg("document_format 'bson' is not supported by "
+                        "postgres_fdw; use 'template_v1' or 'json'")));
       if (!valid_doc_format(val))
         ereport(ERROR,
                 (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-                 errmsg("invalid document_format \"%s\" (expected json, "
-                        "template-v1, or bson)",
+                 errmsg("invalid document_format \"%s\" (expected json or "
+                        "template_v1)",
                         val)));
       has_doc_format = true;
     } else {

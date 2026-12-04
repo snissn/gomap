@@ -1797,11 +1797,11 @@ func TestCollectionPR6204_AutocommitDeleteReturningAndReadOnlyKVCoexistence(t *t
 	tc.mustCall([]byte{collOpPrefix, collSubTxnEnd, 1})
 
 	// Simulate autocommit DELETE ... RETURNING on rows 1 and 2:
-	// GET row 1 -> stage DELETE row 1 -> GET row 2 (must succeed without ERR_RYW!) -> stage DELETE row 2 -> TXN_END(1)
-	getRow := func(id int64) (bool, string) {
+	// GET row 1 (DELETE_RETURNING) -> stage DELETE row 1 -> GET row 2 (DELETE_RETURNING, unstaged PK) -> stage DELETE row 2 -> TXN_END(1)
+	getRow := func(id int64, flags byte) (bool, string) {
 		g := []byte{collOpPrefix, collSubGet}
 		g = le.AppendUint32(g, h)
-		g = append(g, 0) // autocommit
+		g = append(g, flags)
 		g = le.AppendUint64(g, uint64(id))
 		g = le.AppendUint64(g, 0)
 		resp := tc.mustCall(g)
@@ -1820,21 +1820,21 @@ func TestCollectionPR6204_AutocommitDeleteReturningAndReadOnlyKVCoexistence(t *t
 		d = le.AppendUint64(d, uint64(id))
 		tc.mustCall(d)
 	}
-	ok1, s1 := getRow(1)
+	ok1, s1 := getRow(1, collFlagDeleteReturning)
 	if !ok1 || s1 != "one" {
 		t.Fatalf("expected row 1=one, got ok=%v %q", ok1, s1)
 	}
 	stageDel(1)
-	ok2, s2 := getRow(2)
+	ok2, s2 := getRow(2, collFlagDeleteReturning)
 	if !ok2 || s2 != "two" {
 		t.Fatalf("expected row 2=two while row 1 delete staged, got ok=%v %q", ok2, s2)
 	}
 	stageDel(2)
 	tc.mustCall([]byte{collOpPrefix, collSubTxnEnd, 1})
-	if ok, _ := getRow(1); ok {
+	if ok, _ := getRow(1, 0); ok {
 		t.Fatalf("expected row 1 deleted")
 	}
-	if ok, _ := getRow(2); ok {
+	if ok, _ := getRow(2, 0); ok {
 		t.Fatalf("expected row 2 deleted")
 	}
 
@@ -1850,7 +1850,7 @@ func TestCollectionPR6204_AutocommitDeleteReturningAndReadOnlyKVCoexistence(t *t
 	// PG PRE_COMMIT closes read-only KV with 'A', then commits collection with COLL_SUB_TXN_END(1).
 	tc.mustCall([]byte{'A'})
 	tc.mustCall([]byte{collOpPrefix, collSubTxnEnd, 1})
-	if ok, s3 := getRow(3); !ok || s3 != "three" {
+	if ok, s3 := getRow(3, 0); !ok || s3 != "three" {
 		t.Fatalf("expected row 3=three preserved across read-only KV 'A', got ok=%v %q", ok, s3)
 	}
 }

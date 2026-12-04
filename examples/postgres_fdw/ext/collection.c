@@ -390,19 +390,32 @@ static void col_load_meta(Relation rel, ColTableMeta *m) {
   }
   if (m->vector_col[0] && !m->vector_metric[0])
     strlcpy(m->vector_metric, "cosine", sizeof(m->vector_metric));
+  if (pg_strcasecmp(m->doc_format, "bson") == 0)
+    ereport(ERROR,
+            (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+             errmsg("document_format 'bson' is not supported by "
+                    "postgres_fdw; use 'template_v1' or 'json'")));
 
   for (int i = 0; i < desc->natts; i++) {
     Form_pg_attribute attr = TupleDescAttr(desc, i);
     if (attr->attisdropped)
       continue;
+    const char *cname = NameStr(attr->attname);
+    if (strcmp(cname, "_id") == 0 || strcmp(cname, "_score") == 0 ||
+        strcmp(cname, "_doc") == 0 || strchr(cname, '.') != NULL)
+      ereport(ERROR,
+              (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+               errmsg("TreeDB collection column name \"%s\" is unsupported "
+                      "(reserved virtual names _id/_score/_doc and dotted "
+                      "names are forbidden)",
+                      cname)));
     if (m->ncols >= COLL_MAX_COLS)
       ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
                       errmsg("TreeDB table exceeds maximum %d columns",
                              COLL_MAX_COLS)));
     int idx = m->ncols++;
     m->attnos[idx] = attr->attnum;
-    strlcpy(m->col_names[idx], NameStr(attr->attname),
-            sizeof(m->col_names[idx]));
+    strlcpy(m->col_names[idx], cname, sizeof(m->col_names[idx]));
     m->col_oids[idx] = attr->atttypid;
     m->col_types[idx] = oid_to_col_type(attr->atttypid, m->col_names[idx]);
     m->col_notnull[idx] = attr->attnotnull;
@@ -559,6 +572,8 @@ static uint32_t col_ensure_open(const ColTableMeta *m, bool write,
     flags |= COLL_FLAG_WRITE;
   if (explicit_txn)
     flags |= COLL_FLAG_EXPLICIT_TXN;
+  if (explain_only)
+    flags |= COLL_FLAG_NO_CREATE;
   wb_u8(&wb, flags);
   wb_u16str(&wb, m->store);
   wb_u8(&wb, (uint8_t)m->engine);
@@ -1413,6 +1428,15 @@ static bool match_vector_distance_expr(const Expr *expr, Index relid,
   bool qok = (ARR_ELEMTYPE(qarr) == FLOAT4OID && ARR_NDIM(qarr) == 1 &&
               !ARR_HASNULL(qarr) &&
               (uint32_t)ARR_DIMS(qarr)[0] == m->vector_dim);
+  if (qok) {
+    const float *vals = (const float *)ARR_DATA_PTR(qarr);
+    for (uint32_t i = 0; i < m->vector_dim; i++) {
+      if (!isfinite(vals[i])) {
+        qok = false;
+        break;
+      }
+    }
+  }
   if ((Pointer)qarr != DatumGetPointer(qc->constvalue))
     pfree(qarr);
   if (!qok)
@@ -2526,7 +2550,16 @@ void col_explain_scan(ForeignScanState *node, ExplainState *es) {
       strlcpy(s->route_name, "collection_point", sizeof(s->route_name));
     } else {
       s->handle = col_ensure_open(&s->meta, false, true);
-      build_and_send_query_open(node, s, true);
+      if (s->handle != 0) {
+        build_and_send_query_open(node, s, true);
+      } else {
+        const char *fallback =
+            s->mode == 1 ? "plan_only_agg (collection not yet initialized)"
+            : s->mode == 2
+                ? "plan_only_vector_ann (collection not yet initialized)"
+                : "plan_only (collection not yet initialized)";
+        strlcpy(s->route_name, fallback, sizeof(s->route_name));
+      }
     }
   }
 
@@ -2828,7 +2861,8 @@ TupleTableSlot *col_exec_delete(EState *estate, ResultRelInfo *rinfo,
     wb_u8(&gb, COLL_OP_PREFIX);
     wb_u8(&gb, COLL_SUB_GET);
     wb_u32(&gb, ms->handle);
-    wb_u8(&gb, IsTransactionBlock() ? COLL_FLAG_EXPLICIT_TXN : 0);
+    wb_u8(&gb, (IsTransactionBlock() ? COLL_FLAG_EXPLICIT_TXN : 0) |
+                   COLL_FLAG_DELETE_RETURNING);
     encode_pk_datum(&gb, pk_t, old_pk, isnull);
     wb_u64(&gb, 0);
     const unsigned char *resp = NULL;
