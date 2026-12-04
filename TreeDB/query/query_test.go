@@ -1346,3 +1346,12 @@ func TestCompareValuesSQLBytesAndMongoObjectOrder(t *testing.T) {
 		t.Fatalf("Mongo {z:1} vs {a:\"x\"} got (%d, %v), want (<0, true)", c, ok)
 	}
 }
+
+func TestCompareForSortPreservesSQLBytesOrder(t *testing.T) {
+	if c := query.CompareForSort(query.BytesValue([]byte{255}), query.BytesValue([]byte{0, 0}), query.NullSemanticsSQL, false, false); c <= 0 {
+		t.Fatalf("SQL CompareForSort({255}, {0,0}) got %d, want >0", c)
+	}
+	if c := query.CompareForSort(query.BytesValue([]byte{255}), query.BytesValue([]byte{0, 0}), query.NullSemanticsMongo, false, false); c >= 0 {
+		t.Fatalf("Mongo CompareForSort({255}, {0,0}) got %d, want <0", c)
+	}
+}

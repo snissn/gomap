@@ -4405,3 +4405,38 @@ func TestMongoGatewayAggregateReviewFixesRound36(t *testing.T) {
 		t.Fatalf("expected {z:1} < {a:\"x\"} to be true, got %+v", rows)
 	}
 }
+
+func TestMongoGatewayAggregateReviewFixesRound37(t *testing.T) {
+	_, client, cleanup := startOfficialDriverServerWithOptions(t, collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	coll := client.Database("r37agg").Collection("bin_path")
+	if _, err := coll.InsertOne(ctx, bson.D{
+		{Key: "_id", Value: "b1"},
+		{Key: "b", Value: bson.Binary{Subtype: 0, Data: []byte(`{"x":7}`)}},
+	}); err != nil {
+		t.Fatalf("InsertOne: %v", err)
+	}
+	cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+		{{Key: "$project", Value: bson.D{
+			{Key: "_id", Value: 0},
+			{Key: "copy", Value: "$b.x"},
+		}}},
+	})
+	if err != nil {
+		t.Fatalf("Aggregate: %v", err)
+	}
+	var rows []bson.M
+	if err := cur.All(ctx, &rows); err != nil {
+		t.Fatalf("All: %v", err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("got %d rows, want 1", len(rows))
+	}
+	if _, exists := rows[0]["copy"]; exists {
+		t.Fatalf("expected binary field path $b.x to be omitted, got %+v", rows[0])
+	}
+}

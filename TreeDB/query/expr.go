@@ -1647,8 +1647,9 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 		}
 		var docVal Value
 		var err error
+		isRawDoc := ce.args[0].kind == ExprFieldRef && ce.args[0].slotIdx == specialSlotDoc
 		isRawBSON := false
-		if ce.args[0].kind == ExprFieldRef && ce.args[0].slotIdx == specialSlotDoc && meta.DocFormat == collections.DocumentFormatBSON && len(meta.Document) > 0 {
+		if isRawDoc && meta.DocFormat == collections.DocumentFormatBSON && len(meta.Document) > 0 {
 			docVal = BytesValue(meta.Document)
 			isRawBSON = true
 		} else {
@@ -1673,7 +1674,7 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 			}
 			pathParts = strings.Split(p, ".")
 		}
-		return evalMongoPathValue(docVal, pathParts, arena, ce.fn == fnMongoPath, isRawBSON)
+		return evalMongoPathValue(docVal, pathParts, arena, ce.fn == fnMongoPath, isRawDoc, isRawBSON)
 
 	case fnMeta:
 		if len(ce.args) != 1 {
@@ -1883,12 +1884,15 @@ func parseJSONParserValueOpts(raw []byte, dt jsonparser.ValueType, arena *ByteAr
 	}
 }
 
-func evalMongoPathValue(docVal Value, parts []string, arena *ByteArena, flattenLeafArrays, isRawBSON bool) (Value, error) {
+func evalMongoPathValue(docVal Value, parts []string, arena *ByteArena, flattenLeafArrays, isRawDoc, isRawBSON bool) (Value, error) {
 	if len(parts) == 0 {
 		return docVal, nil
 	}
 	switch docVal.Kind {
 	case KindBytes:
+		if !isRawDoc {
+			return MissingValue(), nil
+		}
 		raw := docVal.Bytes
 		if len(raw) == 0 {
 			return MissingValue(), nil
@@ -1904,7 +1908,7 @@ func evalMongoPathValue(docVal Value, parts []string, arena *ByteArena, flattenL
 				if err != nil {
 					return MissingValue(), nil
 				}
-				return evalMongoPathValue(parsed, parts, arena, flattenLeafArrays, false)
+				return evalMongoPathValue(parsed, parts, arena, flattenLeafArrays, false, false)
 			}
 		}
 		var out []Value

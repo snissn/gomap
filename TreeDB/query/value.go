@@ -646,7 +646,7 @@ func CompareForSort(a, b Value, semantics NullSemantics, desc, nullsLast bool) i
 		}
 		return 1
 	}
-	cmp, _ := CompareValues(a, b, NullSemanticsMongo)
+	cmp, _ := CompareValues(a, b, semantics)
 	if desc {
 		return -cmp
 	}
