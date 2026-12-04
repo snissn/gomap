@@ -2089,6 +2089,61 @@ func (ce *CompiledExpr) evalRegexpReplace(tuple []Value, meta RowMeta, arena *By
 		replBytes = []byte(translateSQLRegexpRepl(rv.AsStringUnsafe()))
 	}
 
-	out := re.ReplaceAll(sv.Bytes, replBytes)
+	out, err := replaceAllRegexpBounded(re, sv.Bytes, replBytes, arena)
+	if err != nil {
+		return Value{}, err
+	}
 	return StringBytesValue(out), nil
+}
+
+// replaceAllRegexpBounded performs global regexp replacement equivalent to
+// re.ReplaceAll(src, repl), while enforcing arena's memory budget incrementally
+// and charging the resulting bytes to arena.
+func replaceAllRegexpBounded(re *regexp.Regexp, src, repl []byte, arena *ByteArena) ([]byte, error) {
+	matches := re.FindAllSubmatchIndex(src, -1)
+	if len(matches) == 0 {
+		return src, nil
+	}
+	limit := arena.maxContiguousAlloc()
+	hasDollar := bytes.IndexByte(repl, '$') >= 0
+
+	var stackOut [256]byte
+	out := stackOut[:0]
+	var stackSeg [128]byte
+	seg := stackSeg[:0]
+
+	lastEnd := 0
+	for _, loc := range matches {
+		start, end := loc[0], loc[1]
+		gapLen := start - lastEnd
+		if limit >= 0 && int64(len(out))+int64(gapLen) > limit {
+			return nil, ErrMemoryLimitExceeded
+		}
+		out = append(out, src[lastEnd:start]...)
+
+		if !hasDollar {
+			if limit >= 0 && int64(len(out))+int64(len(repl)) > limit {
+				return nil, ErrMemoryLimitExceeded
+			}
+			out = append(out, repl...)
+		} else {
+			seg = re.Expand(seg[:0], repl, src, loc)
+			if limit >= 0 && int64(len(out))+int64(len(seg)) > limit {
+				return nil, ErrMemoryLimitExceeded
+			}
+			out = append(out, seg...)
+		}
+		lastEnd = end
+	}
+
+	tailLen := len(src) - lastEnd
+	if limit >= 0 && int64(len(out))+int64(tailLen) > limit {
+		return nil, ErrMemoryLimitExceeded
+	}
+	out = append(out, src[lastEnd:]...)
+
+	if arena != nil {
+		return arena.CopyBytes(out)
+	}
+	return bytes.Clone(out), nil
 }

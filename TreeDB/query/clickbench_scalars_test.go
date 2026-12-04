@@ -307,6 +307,65 @@ func TestRegexpReplaceScalar(t *testing.T) {
 			t.Fatalf("expected ErrUnsupportedPlan for wrong arity, got %v", err)
 		}
 	})
+
+	// Regression test: REGEXP_REPLACE must enforce ByteArena memory budget and charge output bytes.
+	t.Run("arena_budget_enforced", func(t *testing.T) {
+		resolve := func(path string) int { return slots[path] }
+
+		// 1. Expanding literal replacement via LENGTH(REGEXP_REPLACE(...)) exceeds 64-byte budget.
+		litExpand := query.Call("LENGTH", query.Call("REGEXP_REPLACE",
+			query.Field("s"),
+			query.Lit(query.StringValue("a")),
+			query.Lit(query.StringValue("0123456789")),
+		))
+		ceLit, err := query.CompileExpr(litExpand, resolve, nil)
+		if err != nil {
+			t.Fatalf("compile litExpand: %v", err)
+		}
+		tinyArena := query.NewByteArena(64)
+		_, err = ceLit.Eval([]query.Value{query.StringValue("aaaaaaaaaa")}, query.RowMeta{}, tinyArena, query.NullSemanticsSQL)
+		if !errors.Is(err, query.ErrMemoryLimitExceeded) {
+			t.Fatalf("expected ErrMemoryLimitExceeded for literal expansion, got %v", err)
+		}
+
+		// 2. Expanding backreference replacement exceeds 64-byte budget.
+		refExpand := query.Call("REGEXP_REPLACE",
+			query.Field("s"),
+			query.Lit(query.StringValue("(a)")),
+			query.Lit(query.StringValue(`\1\1\1\1\1\1\1\1\1\1`)),
+		)
+		ceRef, err := query.CompileExpr(refExpand, resolve, nil)
+		if err != nil {
+			t.Fatalf("compile refExpand: %v", err)
+		}
+		tinyArena.Reset()
+		_, err = ceRef.Eval([]query.Value{query.StringValue("aaaaaaaaaa")}, query.RowMeta{}, tinyArena, query.NullSemanticsSQL)
+		if !errors.Is(err, query.ErrMemoryLimitExceeded) {
+			t.Fatalf("expected ErrMemoryLimitExceeded for backreference expansion, got %v", err)
+		}
+
+		// 3. Normal replacement within budget succeeds and charges arena.
+		normal := query.Call("REGEXP_REPLACE",
+			query.Field("s"),
+			query.Lit(query.StringValue(q28Pat)),
+			query.Lit(query.StringValue(`\1`)),
+		)
+		ceNorm, err := query.CompileExpr(normal, resolve, nil)
+		if err != nil {
+			t.Fatalf("compile normal: %v", err)
+		}
+		tinyArena.Reset()
+		got, err := ceNorm.Eval([]query.Value{query.StringValue("https://www.example.com/foo/bar")}, query.RowMeta{}, tinyArena, query.NullSemanticsSQL)
+		if err != nil {
+			t.Fatalf("normal eval failed: %v", err)
+		}
+		if got.AsString() != "example.com" {
+			t.Fatalf("got %q, want example.com", got.AsString())
+		}
+		if tinyArena.UsedBytes() != int64(len("example.com")) {
+			t.Fatalf("expected arena UsedBytes=%d, got %d", len("example.com"), tinyArena.UsedBytes())
+		}
+	})
 }
 
 func BenchmarkExprClickBenchScalars(b *testing.B) {
