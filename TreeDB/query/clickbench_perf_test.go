@@ -125,6 +125,19 @@ func TestFastCountStarZeroPayloadRead(t *testing.T) {
 	if _, err := cpLimited.Execute(ctx); !errors.Is(err, ErrScanLimitExceeded) {
 		t.Fatalf("expected ErrScanLimitExceeded, got %v", err)
 	}
+
+	// Huge MaxScanDocs (math.MaxInt64) must not overflow CountDocuments limit+1.
+	cpHugeLimit, err := Compile(col, nil, plan, QueryOptions{NullSemantics: NullSemanticsSQL, MaxScanDocs: math.MaxInt64})
+	if err != nil {
+		t.Fatalf("compile huge limit: %v", err)
+	}
+	res, err = cpHugeLimit.Execute(ctx)
+	if err != nil {
+		t.Fatalf("exec huge limit: %v", err)
+	}
+	if len(res.Rows) != 1 || res.Rows[0].Values[0].I64 != 43 {
+		t.Fatalf("huge limit count = %+v, want [43]", res.Rows)
+	}
 }
 
 func TestGroupByFastAggArithAndTopK(t *testing.T) {

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"runtime"
 	"sort"
 	"strings"
@@ -1596,7 +1597,7 @@ func (cp *CompiledPlan) execParallelGroupBy(
 	// uses exact O(1) liveDocCount / key-only primary ID scan with 0 value-log reads.
 	if cp.canUseFastCountStar() {
 		cntOpts := collections.CountOptions{}
-		if maxScan > 0 {
+		if maxScan > 0 && maxScan < int64(math.MaxInt) {
 			cntOpts.MaxScanDocuments = int(maxScan)
 		}
 		cntRes, err := cp.col.CountDocuments(ctx, collections.DocumentFilter{}, cntOpts)
@@ -1605,6 +1606,9 @@ func (cp *CompiledPlan) execParallelGroupBy(
 				return nil, ErrScanLimitExceeded
 			}
 			return nil, err
+		}
+		if maxScan > 0 && cntRes.Count > maxScan {
+			return nil, ErrScanLimitExceeded
 		}
 		stats.RowsExamined = cntRes.Count
 		stats.PrimaryDocsRead = 0
