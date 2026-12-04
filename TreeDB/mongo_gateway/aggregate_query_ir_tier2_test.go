@@ -472,3 +472,75 @@ func TestAggregateTier2CodexRound2_DottedArrayBoundaries_Decimal128Mod(t *testin
 		t.Fatalf("Decimal128 $mod got %v, want [obj_leaf]", out)
 	}
 }
+
+func TestAggregateTier2CodexRound3_Decimal128BigInt_RegexType_DottedAll(t *testing.T) {
+	_, client, cleanup := startOfficialDriverServerWithOptions(t, collections.CollectionOptions{
+		DocumentFormat: collections.DocumentFormatBSON,
+	})
+	defer cleanup()
+
+	ctx := context.Background()
+	col := client.Database("qref_codex3").Collection("docs")
+	bigOdd, err := bson.ParseDecimal128("9007199254740993")
+	if err != nil {
+		t.Fatalf("ParseDecimal128: %v", err)
+	}
+	_, err = col.InsertMany(ctx, []any{
+		bson.D{{Key: "_id", Value: "bigodd"}, {Key: "n", Value: bigOdd}, {Key: "rx", Value: bson.Regex{Pattern: "abc", Options: "i"}}, {Key: "score", Value: int32(10)}},
+		bson.D{{Key: "_id", Value: "nested_arr"}, {Key: "a", Value: bson.A{bson.D{{Key: "b", Value: bson.A{int32(1), int32(3)}}}, bson.D{{Key: "b", Value: bson.A{int32(2), int32(4)}}}}}, {Key: "score", Value: int32(20)}},
+	})
+	if err != nil {
+		t.Fatalf("InsertMany: %v", err)
+	}
+
+	// 1. Decimal128("9007199254740993") $mod [2, 1] preserves exact 64-bit integer precision.
+	cur, err := col.Aggregate(ctx, bson.A{
+		bson.D{{Key: "$match", Value: bson.D{{Key: "n", Value: bson.D{{Key: "$mod", Value: bson.A{int32(2), int32(1)}}}}}}},
+		bson.D{{Key: "$sort", Value: bson.D{{Key: "score", Value: -1}}}},
+		bson.D{{Key: "$limit", Value: 5}},
+	})
+	if err != nil {
+		t.Fatalf("Aggregate bigodd $mod: %v", err)
+	}
+	var out []bson.M
+	if err := cur.All(ctx, &out); err != nil {
+		t.Fatalf("cur.All: %v", err)
+	}
+	if len(out) != 1 || out[0]["_id"] != "bigodd" {
+		t.Fatalf("bigodd $mod got %v, want [bigodd]", out)
+	}
+
+	// 2. rx: {$type: "regex"} with $sort+$limit succeeds without failing BSON decode.
+	cur, err = col.Aggregate(ctx, bson.A{
+		bson.D{{Key: "$match", Value: bson.D{{Key: "rx", Value: bson.D{{Key: "$type", Value: "regex"}}}}}},
+		bson.D{{Key: "$sort", Value: bson.D{{Key: "score", Value: -1}}}},
+		bson.D{{Key: "$limit", Value: 5}},
+	})
+	if err != nil {
+		t.Fatalf("Aggregate $type regex: %v", err)
+	}
+	out = nil
+	if err := cur.All(ctx, &out); err != nil {
+		t.Fatalf("cur.All: %v", err)
+	}
+	if len(out) != 1 || out[0]["_id"] != "bigodd" {
+		t.Fatalf("$type regex got %v, want [bigodd]", out)
+	}
+
+	// 3. Dotted $all: {"a.b": {$all: [[1, 3]]}} matches {a: [{b: [1, 3]}, {b: [2, 4]}]}.
+	cur, err = col.Aggregate(ctx, bson.A{
+		bson.D{{Key: "$match", Value: bson.D{{Key: "a.b", Value: bson.D{{Key: "$all", Value: bson.A{bson.A{int32(1), int32(3)}}}}}}}},
+		bson.D{{Key: "$sort", Value: bson.D{{Key: "score", Value: -1}}}},
+		bson.D{{Key: "$limit", Value: 5}},
+	})
+	if err != nil {
+		t.Fatalf("Aggregate dotted $all: %v", err)
+	}
+	out = nil
+	if err := cur.All(ctx, &out); err != nil {
+		t.Fatalf("cur.All: %v", err)
+	}
+	if len(out) != 1 || out[0]["_id"] != "nested_arr" {
+		t.Fatalf("dotted $all got %v, want [nested_arr]", out)
+	}
+}

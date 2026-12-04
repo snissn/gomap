@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/big"
 	"strconv"
 	"strings"
 
@@ -1082,7 +1083,13 @@ func extractStructuredFieldValue(
 			if !ok {
 				return NullValue(), nil
 			}
-			f, perr := strconv.ParseFloat(bson.NewDecimal128(h, l).String(), 64)
+			ds := bson.NewDecimal128(h, l).String()
+			if r, rok := new(big.Rat).SetString(ds); rok && r.IsInt() {
+				if num := r.Num(); num.IsInt64() {
+					return Int64Value(num.Int64()), nil
+				}
+			}
+			f, perr := strconv.ParseFloat(ds, 64)
 			if perr != nil {
 				return NullValue(), nil
 			}

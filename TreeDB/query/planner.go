@@ -244,6 +244,14 @@ func Compile(col *collections.Collection, resolver CollectionResolver, plan Quer
 			if metaArgNeedsFullDoc(e, cp.opts.Params) || mongoTypeNeedsFullDoc(e, cp.opts.Params) {
 				cp.needsFullDoc = true
 			}
+			if col.StorageLayoutSummary().DocumentFormat == collections.DocumentFormatBSON &&
+				mongoTypeNeedsFullDoc(e, cp.opts.Params) &&
+				len(e.Args) == 2 && e.Args[0] != nil && e.Args[0].Kind == ExprFieldRef && !strings.Contains(e.Args[0].Path, ".") {
+				if _, isVirt := virtualSlots[e.Args[0].Path]; !isVirt {
+					discoverFields(e.Args[1])
+					return
+				}
+			}
 			if isMongoElemMatchFuncName(e.FuncName) {
 				if len(e.Args) > 0 {
 					discoverFields(e.Args[0])

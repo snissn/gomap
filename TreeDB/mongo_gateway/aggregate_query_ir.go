@@ -1776,6 +1776,9 @@ func compileMongoFieldPredicateForExpr(field string, fieldExpr *query.Expr, val 
 					if depth > 0 {
 						return nil, fmt.Errorf("Mongo gateway $match does not support nested $type inside $elemMatch on %q", field)
 					}
+					if mongoTypeArgNeedsLegacyBSONFallback(ov) {
+						return nil, fmt.Errorf("Mongo gateway $match routes unrepresentable BSON $type on %q to legacy evaluator", field)
+					}
 					if _, err := parseTypeOperand(ov); err != nil {
 						return nil, err
 					}
@@ -1791,6 +1794,9 @@ func compileMongoFieldPredicateForExpr(field string, fieldExpr *query.Expr, val 
 					}
 					pred = query.Call("MONGO_MOD", fieldExpr, query.Lit(query.Int64Value(divisor)), query.Lit(query.Int64Value(remainder)))
 				case "$all":
+					if isDottedRaw {
+						return nil, fmt.Errorf("Mongo gateway $match does not support dotted $all predicate on %q", field)
+					}
 					arr, ok := ov.ArrayOK()
 					if !ok {
 						return nil, fmt.Errorf("Mongo gateway $all on %q must be an array", field)
@@ -3206,4 +3212,37 @@ func compileMongoAggCmpExpr(binOp query.BinaryOp, val bson.RawValue, opName stri
 		Left:  query.Call("MONGO_AGG_CMP", args[0], args[1]),
 		Right: query.Lit(query.Int64Value(0)),
 	}, nil
+}
+
+func mongoTypeArgNeedsLegacyBSONFallback(v bson.RawValue) bool {
+	check := func(rv bson.RawValue) bool {
+		switch rv.Type {
+		case bson.TypeString:
+			switch strings.ToLower(strings.TrimSpace(rv.StringValue())) {
+			case "regex", "timestamp", "decimal", "undefined", "javascript", "symbol", "javascriptwithscope", "minkey", "maxkey":
+				return true
+			}
+		case bson.TypeInt32, bson.TypeInt64, bson.TypeDouble:
+			if n, ok := strictBSONInt64(rv); ok {
+				switch n {
+				case 6, 11, 13, 14, 15, 17, 19, -1, 127:
+					return true
+				}
+			}
+		}
+		return false
+	}
+	if v.Type == bson.TypeArray {
+		vals, err := v.Array().Values()
+		if err != nil {
+			return false
+		}
+		for _, item := range vals {
+			if check(item) {
+				return true
+			}
+		}
+		return false
+	}
+	return check(v)
 }
