@@ -2578,11 +2578,7 @@ func (c *Collection) legacyUpdateTemplateV1PatchSingle(docID []byte, patches []T
 		unlockSchema()
 		return false, false, TemplateV1PatchStats{}, ErrTemplateV1PatchRequiresTemplateV1
 	}
-	if err := c.requireColumnStoreCommandWAL(meta, nil); err != nil {
-		unlockSchema()
-		return false, false, TemplateV1PatchStats{}, err
-	}
-	if err := requireColumnStoreWriteOperationSupported(meta, ColumnPublishOperationUpdate); err != nil {
+	if err := c.validateUpdateIngressMeta(meta); err != nil {
 		unlockSchema()
 		return false, false, TemplateV1PatchStats{}, err
 	}

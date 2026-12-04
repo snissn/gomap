@@ -16053,10 +16053,7 @@ func (c *Collection) Update(documentID []byte, update func(current []byte) (repl
 	unlockSchema := c.lockCollectionSchemaRead()
 	defer func() { unlockSchema() }()
 	meta := c.metadataForIngress()
-	if err := c.requireColumnStoreCommandWAL(meta, nil); err != nil {
-		return false, false, err
-	}
-	if err := requireColumnStoreWriteOperationSupported(meta, ColumnPublishOperationUpdate); err != nil {
+	if err := c.validateUpdateIngressMeta(meta); err != nil {
 		return false, false, err
 	}
 	if c.commandWALActive(nil) && !(len(meta.Indexes) > 0 && meta.Options.BufferedIndexedWrites) {
@@ -16096,6 +16093,13 @@ func (c *Collection) Update(documentID []byte, update func(current []byte) (repl
 		matched, modified, err = c.updateDirect(documentID, update)
 	}
 	return matched, modified, c.invalidateVectorIndexCoverageOnAcceptedMutation(err)
+}
+
+func (c *Collection) validateUpdateIngressMeta(meta CollectionMeta) error {
+	if err := c.requireColumnStoreCommandWAL(meta, nil); err != nil {
+		return err
+	}
+	return requireColumnStoreWriteOperationSupported(meta, ColumnPublishOperationUpdate)
 }
 
 func validateCollectionUpdateInput(c *Collection, documentID []byte, update func(current []byte) (replacement []byte, changed bool, err error)) error {
