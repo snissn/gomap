@@ -2167,6 +2167,12 @@ func patchTemplateV1General(
 // UpdateTemplateV1Patch applies value-typed field patches ($set/$inc/$unset) to
 // a single document in a template-v1 collection.
 func (c *Collection) UpdateTemplateV1Patch(docID []byte, patches []TemplateV1FieldPatch) (matched, modified bool, stats TemplateV1PatchStats, err error) {
+	if c == nil {
+		return false, false, TemplateV1PatchStats{}, errCollectionNil
+	}
+	if c.nativeJSON == nil {
+		return c.legacyUpdateTemplateV1PatchSingle(docID, patches)
+	}
 	items := [1]TemplateV1PatchBatchItem{{DocumentID: docID, Patches: patches}}
 	results, stats, err := c.UpdateTemplateV1PatchBatch(items[:])
 	if err != nil {
@@ -2551,6 +2557,69 @@ func (t *NativeJSONTxn) updateTemplateV1PatchBatchInto(name string, items []Temp
 	return result, stats, nil
 }
 
+func (c *Collection) legacyUpdateTemplateV1PatchSingle(docID []byte, patches []TemplateV1FieldPatch) (matched, modified bool, stats TemplateV1PatchStats, err error) {
+	if c.db == nil {
+		return false, false, TemplateV1PatchStats{}, errCollectionDBNil
+	}
+	if err := c.ensureWriteDomainOpen(); err != nil {
+		return false, false, TemplateV1PatchStats{}, err
+	}
+	if len(docID) == 0 {
+		return false, false, TemplateV1PatchStats{}, updateBatchItemError(0, errors.New("collections: document ID cannot be empty"))
+	}
+	var preScratch TemplateV1PatchScratch
+	if err := validateAndParseTemplateV1Patches(patches, &preScratch); err != nil {
+		return false, false, TemplateV1PatchStats{}, updateBatchItemError(0, err)
+	}
+
+	unlockSchema := c.lockCollectionSchemaRead()
+	meta := c.metadataForIngress()
+	if normalizedDocumentFormat(meta.Options.DocumentFormat) != DocumentFormatTemplateV1 {
+		unlockSchema()
+		return false, false, TemplateV1PatchStats{}, ErrTemplateV1PatchRequiresTemplateV1
+	}
+	if err := c.validateUpdateIngressMeta(meta); err != nil {
+		unlockSchema()
+		return false, false, TemplateV1PatchStats{}, err
+	}
+	unlockSchema()
+
+	var scratch TemplateV1PatchScratch
+	var attemptStats TemplateV1PatchStats
+	updateFn := func(current []byte, curResolver templateV1Resolver) ([]byte, bool, error) {
+		attemptStats = TemplateV1PatchStats{}
+		patched, changed, itemStats, patchErr := PatchTemplateV1StoredDocumentInto(nil, current, patches, curResolver, &scratch)
+		if patchErr != nil {
+			return nil, false, patchErr
+		}
+		attemptStats = itemStats
+		if !changed {
+			return current, false, nil
+		}
+		return patched, true, nil
+	}
+
+	if combiner, domain := c.updateFastPathWithoutCreatingCombiner(); combiner != nil {
+		matched, modified, err = combiner.updateTemplateV1(c, docID, updateFn)
+	} else if domain != nil {
+		defer domain.finishInlineUpdateWithoutCombiner()
+		domain.observeUpdateCombineInline()
+		matched, modified, err = c.updateSingleInlineTemplateV1WithoutCombiner(domain, docID, updateFn)
+	} else if combiner := c.updateCombiner(); combiner != nil {
+		matched, modified, err = combiner.updateTemplateV1(c, docID, updateFn)
+	} else {
+		matched, modified, err = c.updateDirectTemplateV1(docID, updateFn)
+	}
+	err = c.invalidateVectorIndexCoverageOnAcceptedMutation(err)
+	if err != nil {
+		return false, false, TemplateV1PatchStats{}, err
+	}
+	if !matched {
+		return false, false, TemplateV1PatchStats{}, nil
+	}
+	return matched, modified, attemptStats, nil
+}
+
 func (c *Collection) legacyUpdateTemplateV1PatchBatch(items []TemplateV1PatchBatchItem) ([]UpdateBatchResult, TemplateV1PatchStats, error) {
 	if c.db == nil {
 		return nil, TemplateV1PatchStats{}, errCollectionDBNil
@@ -2668,7 +2737,10 @@ func (c *Collection) legacyUpdateTemplateV1PatchBatch(items []TemplateV1PatchBat
 		}
 	}
 
-	groupResults, _, err := c.updateBatchOwnedItemsWithCommandWALIntent(ownedItems, updateBatchModeAny, nil, admission)
+	groupResults, batched, err := c.updateBatchOwnedItemsWithCommandWALIntent(ownedItems, updateBatchModeNoSecondaryUniqueIndexChanges, nil, admission)
+	if err == nil && !batched {
+		groupResults, _, err = c.updateBatchOwnedItemsWithCommandWALIntent(ownedItems, updateBatchModeAny, nil, admission)
+	}
 	if err != nil {
 		return nil, TemplateV1PatchStats{}, err
 	}

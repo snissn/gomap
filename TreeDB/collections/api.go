@@ -11734,7 +11734,6 @@ func (c *Collection) flushBufferedIndexedLockedWithRawPublishState(domain *colle
 	domain.baseSystemRoot = newSystemRoot
 	domain.publishCatalogCacheLocked()
 	domain.primaryRoot = nextCatalog.rootID(collectionPrimaryRootName(publishMeta.Name))
-	retainPrimaryDocumentCacheForCatalogLocked(domain, publishMeta, newSystemRoot)
 	domain.indexedFlushUnits = nil
 	domain.rootRuns = nil
 	domain.rootMutableRuns = nil
@@ -11760,6 +11759,7 @@ func (c *Collection) flushBufferedIndexedLockedWithRawPublishState(domain *colle
 	domain.uniqueValueMutableRuns = nil
 	domain.uniqueValueIndex = nil
 	domain.setBufferedCountLocked(0)
+	retainPrimaryDocumentCacheForCatalogLocked(domain, publishMeta, newSystemRoot)
 	domain.indexedDeletesOnly = false
 	domain.bufferedBytes = 0
 	domain.mutableCount = 0
@@ -16053,13 +16053,10 @@ func (c *Collection) Update(documentID []byte, update func(current []byte) (repl
 	unlockSchema := c.lockCollectionSchemaRead()
 	defer func() { unlockSchema() }()
 	meta := c.metadataForIngress()
-	if err := c.requireColumnStoreCommandWAL(meta, nil); err != nil {
+	if err := c.validateUpdateIngressMeta(meta); err != nil {
 		return false, false, err
 	}
-	if err := requireColumnStoreWriteOperationSupported(meta, ColumnPublishOperationUpdate); err != nil {
-		return false, false, err
-	}
-	if c.commandWALActive(nil) {
+	if c.commandWALActive(nil) && !(len(meta.Indexes) > 0 && meta.Options.BufferedIndexedWrites) {
 		admissionState := c.lockCollectionCommandWALAdmission()
 		admission := &admissionState
 		defer admission.unlock()
@@ -16098,6 +16095,13 @@ func (c *Collection) Update(documentID []byte, update func(current []byte) (repl
 	return matched, modified, c.invalidateVectorIndexCoverageOnAcceptedMutation(err)
 }
 
+func (c *Collection) validateUpdateIngressMeta(meta CollectionMeta) error {
+	if err := c.requireColumnStoreCommandWAL(meta, nil); err != nil {
+		return err
+	}
+	return requireColumnStoreWriteOperationSupported(meta, ColumnPublishOperationUpdate)
+}
+
 func validateCollectionUpdateInput(c *Collection, documentID []byte, update func(current []byte) (replacement []byte, changed bool, err error)) error {
 	if err := validateCollectionUpdateDocumentInput(c, documentID); err != nil {
 		return err
@@ -16125,6 +16129,14 @@ func validateCollectionUpdateDocumentInput(c *Collection, documentID []byte) err
 }
 
 func (c *Collection) updateDirect(documentID []byte, update func(current []byte) (replacement []byte, changed bool, err error), admissions ...*collectionCommandWALAdmission) (bool, bool, error) {
+	if c.commandWALActive(nil) {
+		return c.updateDirectOwnedItem(updateBatchItem{
+			UpdateBatchItem: UpdateBatchItem{
+				DocumentID: bytes.Clone(documentID),
+				Update:     update,
+			},
+		}, admissions...)
+	}
 	admission := collectionCommandWALAdmissionArgument(admissions)
 	if admission == nil {
 		unlockSchema := c.lockCollectionSchemaRead()
@@ -16166,6 +16178,48 @@ func (c *Collection) updateDirect(documentID []byte, update func(current []byte)
 		return matched, modified, c.invalidateVectorIndexCoverageOnAcceptedMutation(err)
 	}
 	return false, false, collectionMutationRetryExhausted(lastErr)
+}
+
+func (c *Collection) updateDirectOwnedItem(item updateBatchItem, admissions ...*collectionCommandWALAdmission) (bool, bool, error) {
+	admission := collectionCommandWALAdmissionArgument(admissions)
+	if admission == nil {
+		unlockSchema := c.lockCollectionSchemaRead()
+		defer unlockSchema()
+		admissionState := c.lockCollectionCommandWALAdmission()
+		admission = &admissionState
+		defer admission.unlock()
+		if err := admission.ensureWriteDomainOpen(); err != nil {
+			return false, false, err
+		}
+	}
+	var itemStorage [1]updateBatchItem
+	itemStorage[0] = item
+	items := itemStorage[:]
+	results, batched, err := c.updateBatchOwnedItemsWithCommandWALIntent(items, updateBatchModeAny, nil, admission)
+	if err == nil && batched && len(results) == 1 && results[0].Modified {
+		err = commitAmbiguousError("Update vector index maintenance", c.notifyVectorIndexesUpsert([][]byte{item.DocumentID}))
+	}
+	if err != nil {
+		var itemErr *UpdateBatchItemError
+		if errors.As(err, &itemErr) && itemErr.Index == 0 && itemErr.Err != nil {
+			return false, false, c.invalidateVectorIndexCoverageOnAcceptedMutation(itemErr.Err)
+		}
+		return false, false, c.invalidateVectorIndexCoverageOnAcceptedMutation(err)
+	}
+	if len(results) != 1 {
+		return false, false, fmt.Errorf("collections: update result count %d for single update", len(results))
+	}
+	return results[0].Matched, results[0].Modified, nil
+}
+
+func (c *Collection) updateDirectTemplateV1(documentID []byte, updateWithResolver func(current []byte, resolver templateV1Resolver) ([]byte, bool, error), admissions ...*collectionCommandWALAdmission) (bool, bool, error) {
+	return c.updateDirectOwnedItem(updateBatchItem{
+		UpdateBatchItem: UpdateBatchItem{
+			DocumentID: bytes.Clone(documentID),
+		},
+		updateWithResolver:            updateWithResolver,
+		allowTemplateV1StoredDocument: true,
+	}, admissions...)
 }
 
 func (c *Collection) updateDirectBSONSet(documentID []byte, spec bsonSetUpdate, admissions ...*collectionCommandWALAdmission) (bool, bool, error) {
@@ -16227,7 +16281,18 @@ func (c *Collection) UpdateBatch(items []UpdateBatchItem) ([]UpdateBatchResult, 
 	admissionState := c.lockCollectionCommandWALAdmission()
 	admission := &admissionState
 	defer admission.unlock()
-	results, _, err := c.updateBatchSchemaLocked(items, updateBatchModeAny, admission)
+	meta := c.currentMeta()
+	var results []UpdateBatchResult
+	var err error
+	if c.commandWALActive(nil) && len(meta.Indexes) > 0 && meta.Options.BufferedIndexedWrites {
+		var batched bool
+		results, batched, err = c.updateBatchSchemaLocked(items, updateBatchModeNoSecondaryUniqueIndexChanges, admission)
+		if err == nil && !batched {
+			results, _, err = c.updateBatchSchemaLocked(items, updateBatchModeAny, admission)
+		}
+	} else {
+		results, _, err = c.updateBatchSchemaLocked(items, updateBatchModeAny, admission)
+	}
 	if err == nil {
 		err = commitAmbiguousError("UpdateBatch vector index maintenance", c.notifyVectorIndexesUpdateBatch(items, results))
 	}
@@ -16565,16 +16630,18 @@ type collectionUpdateCombiner struct {
 const collectionUpdateCombineInlineDocumentIDMax = 64
 
 type collectionUpdateCombineRequest struct {
-	collection          *Collection
-	documentID          []byte
-	documentIDInline    [collectionUpdateCombineInlineDocumentIDMax]byte
-	documentIDInlineLen int
-	documentHash        uint64
-	update              func(current []byte) (replacement []byte, changed bool, err error)
-	bsonSet             bsonSetUpdate
-	hasBSONSet          bool
-	queuedAt            time.Time
-	done                chan collectionUpdateCombineResult
+	collection                    *Collection
+	documentID                    []byte
+	documentIDInline              [collectionUpdateCombineInlineDocumentIDMax]byte
+	documentIDInlineLen           int
+	documentHash                  uint64
+	update                        func(current []byte) (replacement []byte, changed bool, err error)
+	updateWithResolver            func(current []byte, resolver templateV1Resolver) ([]byte, bool, error)
+	allowTemplateV1StoredDocument bool
+	bsonSet                       bsonSetUpdate
+	hasBSONSet                    bool
+	queuedAt                      time.Time
+	done                          chan collectionUpdateCombineResult
 }
 
 type collectionUpdateCombineResult struct {
@@ -16656,7 +16723,15 @@ func (domain *collectionWriteDomain) waitInlineUpdateWithoutCombiner() {
 }
 
 func (c *Collection) updateSingleInlineWithoutCombiner(domain *collectionWriteDomain, documentID []byte, update func(current []byte) (replacement []byte, changed bool, err error), bsonSet bsonSetUpdate, hasBSONSet bool) (matched bool, modified bool, err error) {
-	items := domain.prepareInlineUpdateItems(documentID, update, bsonSet, hasBSONSet)
+	return c.updateSingleInlineItemWithoutCombiner(domain, documentID, update, nil, false, bsonSet, hasBSONSet)
+}
+
+func (c *Collection) updateSingleInlineTemplateV1WithoutCombiner(domain *collectionWriteDomain, documentID []byte, updateWithResolver func(current []byte, resolver templateV1Resolver) ([]byte, bool, error)) (matched bool, modified bool, err error) {
+	return c.updateSingleInlineItemWithoutCombiner(domain, documentID, nil, updateWithResolver, true, bsonSetUpdate{}, false)
+}
+
+func (c *Collection) updateSingleInlineItemWithoutCombiner(domain *collectionWriteDomain, documentID []byte, update func(current []byte) (replacement []byte, changed bool, err error), updateWithResolver func(current []byte, resolver templateV1Resolver) ([]byte, bool, error), allowTemplateV1StoredDocument bool, bsonSet bsonSetUpdate, hasBSONSet bool) (matched bool, modified bool, err error) {
+	items := domain.prepareInlineUpdateItems(documentID, update, updateWithResolver, allowTemplateV1StoredDocument, bsonSet, hasBSONSet)
 	defer domain.clearInlineUpdateItems()
 	defer func() {
 		if recovered := recover(); recovered != nil {
@@ -16673,6 +16748,9 @@ func (c *Collection) updateSingleInlineWithoutCombiner(domain *collectionWriteDo
 			}
 			return c.updateDirectBSONSet(items[0].DocumentID, items[0].bsonSet)
 		}
+		if items[0].updateWithResolver != nil {
+			return c.updateDirectTemplateV1(items[0].DocumentID, items[0].updateWithResolver)
+		}
 		return c.updateDirect(items[0].DocumentID, items[0].Update)
 	}
 	if err != nil {
@@ -16688,15 +16766,17 @@ func (c *Collection) updateSingleInlineWithoutCombiner(domain *collectionWriteDo
 	return results[0].Matched, results[0].Modified, nil
 }
 
-func (domain *collectionWriteDomain) prepareInlineUpdateItems(documentID []byte, update func(current []byte) (replacement []byte, changed bool, err error), bsonSet bsonSetUpdate, hasBSONSet bool) []updateBatchItem {
+func (domain *collectionWriteDomain) prepareInlineUpdateItems(documentID []byte, update func(current []byte) (replacement []byte, changed bool, err error), updateWithResolver func(current []byte, resolver templateV1Resolver) ([]byte, bool, error), allowTemplateV1StoredDocument bool, bsonSet bsonSetUpdate, hasBSONSet bool) []updateBatchItem {
 	if domain == nil {
 		return []updateBatchItem{{
 			UpdateBatchItem: UpdateBatchItem{
 				DocumentID: documentID,
 				Update:     update,
 			},
-			bsonSet:    bsonSet,
-			hasBSONSet: hasBSONSet,
+			updateWithResolver:            updateWithResolver,
+			allowTemplateV1StoredDocument: allowTemplateV1StoredDocument,
+			bsonSet:                       bsonSet,
+			hasBSONSet:                    hasBSONSet,
 		}}
 	}
 	var ownedDocumentID []byte
@@ -16717,8 +16797,10 @@ func (domain *collectionWriteDomain) prepareInlineUpdateItems(documentID []byte,
 			DocumentID: ownedDocumentID,
 			Update:     update,
 		},
-		bsonSet:    bsonSet,
-		hasBSONSet: hasBSONSet,
+		updateWithResolver:            updateWithResolver,
+		allowTemplateV1StoredDocument: allowTemplateV1StoredDocument,
+		bsonSet:                       bsonSet,
+		hasBSONSet:                    hasBSONSet,
 	}
 	return domain.updateInlineItems[:]
 }
@@ -16856,6 +16938,14 @@ func (domain *collectionWriteDomain) drainUpdateCombiner(mode updateCombinerDrai
 }
 
 func (combiner *collectionUpdateCombiner) update(c *Collection, documentID []byte, update func(current []byte) (replacement []byte, changed bool, err error), bsonSet bsonSetUpdate, hasBSONSet bool) (bool, bool, error) {
+	return combiner.updateItem(c, documentID, update, nil, false, bsonSet, hasBSONSet)
+}
+
+func (combiner *collectionUpdateCombiner) updateTemplateV1(c *Collection, documentID []byte, updateWithResolver func(current []byte, resolver templateV1Resolver) ([]byte, bool, error)) (bool, bool, error) {
+	return combiner.updateItem(c, documentID, nil, updateWithResolver, true, bsonSetUpdate{}, false)
+}
+
+func (combiner *collectionUpdateCombiner) updateItem(c *Collection, documentID []byte, update func(current []byte) (replacement []byte, changed bool, err error), updateWithResolver func(current []byte, resolver templateV1Resolver) ([]byte, bool, error), allowTemplateV1StoredDocument bool, bsonSet bsonSetUpdate, hasBSONSet bool) (bool, bool, error) {
 	if combiner == nil || combiner.maxBatch <= 1 {
 		if err := c.ensureWriteDomainOpen(); err != nil {
 			return false, false, err
@@ -16863,10 +16953,13 @@ func (combiner *collectionUpdateCombiner) update(c *Collection, documentID []byt
 		if hasBSONSet {
 			return c.updateBSONSetDirect(documentID, bsonSet)
 		}
+		if updateWithResolver != nil {
+			return c.updateDirectTemplateV1(documentID, updateWithResolver)
+		}
 		return c.updateDirect(documentID, update)
 	}
 	waiter := combiner.getWaiter()
-	req := newCollectionUpdateCombineRequest(c, documentID, update, bsonSet, hasBSONSet, waiter.ch)
+	req := newCollectionUpdateCombineItemRequest(c, documentID, update, updateWithResolver, allowTemplateV1StoredDocument, bsonSet, hasBSONSet, waiter.ch)
 	detailedStats := combiner.domain != nil && combiner.domain.updateBatchDetailedStats.Load()
 	var enqueueStart time.Time
 	if detailedStats {
@@ -16888,6 +16981,9 @@ func (combiner *collectionUpdateCombiner) update(c *Collection, documentID []byt
 		}
 		if hasBSONSet {
 			return c.updateBSONSetDirect(documentID, bsonSet)
+		}
+		if updateWithResolver != nil {
+			return c.updateDirectTemplateV1(documentID, updateWithResolver)
 		}
 		return c.updateDirect(documentID, update)
 	}
@@ -16952,12 +17048,18 @@ func (combiner *collectionUpdateCombiner) start() {
 }
 
 func newCollectionUpdateCombineRequest(c *Collection, documentID []byte, update func(current []byte) (replacement []byte, changed bool, err error), bsonSet bsonSetUpdate, hasBSONSet bool, done chan collectionUpdateCombineResult) collectionUpdateCombineRequest {
+	return newCollectionUpdateCombineItemRequest(c, documentID, update, nil, false, bsonSet, hasBSONSet, done)
+}
+
+func newCollectionUpdateCombineItemRequest(c *Collection, documentID []byte, update func(current []byte) (replacement []byte, changed bool, err error), updateWithResolver func(current []byte, resolver templateV1Resolver) ([]byte, bool, error), allowTemplateV1StoredDocument bool, bsonSet bsonSetUpdate, hasBSONSet bool, done chan collectionUpdateCombineResult) collectionUpdateCombineRequest {
 	req := collectionUpdateCombineRequest{
-		collection: c,
-		update:     update,
-		bsonSet:    bsonSet,
-		hasBSONSet: hasBSONSet,
-		done:       done,
+		collection:                    c,
+		update:                        update,
+		updateWithResolver:            updateWithResolver,
+		allowTemplateV1StoredDocument: allowTemplateV1StoredDocument,
+		bsonSet:                       bsonSet,
+		hasBSONSet:                    hasBSONSet,
+		done:                          done,
 	}
 	if len(documentID) <= collectionUpdateCombineInlineDocumentIDMax {
 		req.documentIDInlineLen = len(documentID)
@@ -17380,8 +17482,10 @@ func (combiner *collectionUpdateCombiner) prepareBatchWithScratch(batch []collec
 				DocumentID: req.documentIDBytes(),
 				Update:     req.update,
 			},
-			bsonSet:    req.bsonSet,
-			hasBSONSet: req.hasBSONSet,
+			updateWithResolver:            req.updateWithResolver,
+			allowTemplateV1StoredDocument: req.allowTemplateV1StoredDocument,
+			bsonSet:                       req.bsonSet,
+			hasBSONSet:                    req.hasBSONSet,
 		}
 	}
 	collection := ownedBatch[0].collection
@@ -17765,6 +17869,9 @@ func mergeDirectBufferedPreparedBatches(prepared []collectionUpdateCombinePrepar
 		totalPrimaryEntries += len(plan.directBufferedUpdate.primaryEntries)
 		totalSecondaryRootPlans += len(plan.directBufferedUpdate.secondaryRootPlans)
 		totalCommandWALDocuments += len(plan.commandWALDocuments)
+	}
+	if len(prepared) > 1 && totalTemplateEntries > 0 {
+		return nil, nil, fmt.Errorf("%w: cannot merge concurrent template-v1 definitions across shard plans", ErrConcurrentMutation)
 	}
 	merged := &updateBatchPlan{
 		meta:                        firstPlan.meta,
@@ -18255,8 +18362,10 @@ func (combiner *collectionUpdateCombiner) runBatchWithScratch(batch []collection
 				DocumentID: req.documentIDBytes(),
 				Update:     req.update,
 			},
-			bsonSet:    req.bsonSet,
-			hasBSONSet: req.hasBSONSet,
+			updateWithResolver:            req.updateWithResolver,
+			allowTemplateV1StoredDocument: req.allowTemplateV1StoredDocument,
+			bsonSet:                       req.bsonSet,
+			hasBSONSet:                    req.hasBSONSet,
 		}
 	}
 
@@ -18356,6 +18465,10 @@ func runUpdateCombineDirect(req collectionUpdateCombineRequest) collectionUpdate
 		matched, modified, err := req.collection.updateBSONSetDirect((&req).documentIDBytes(), req.bsonSet, admission)
 		return collectionUpdateCombineResult{matched: matched, modified: modified, err: err}
 	}
+	if req.updateWithResolver != nil {
+		matched, modified, err := req.collection.updateDirectTemplateV1((&req).documentIDBytes(), req.updateWithResolver, admission)
+		return collectionUpdateCombineResult{matched: matched, modified: modified, err: err}
+	}
 	matched, modified, err := req.collection.updateDirect((&req).documentIDBytes(), req.update, admission)
 	return collectionUpdateCombineResult{matched: matched, modified: modified, err: err}
 }
@@ -18370,10 +18483,20 @@ func validateCollectionUpdateCombineRequest(req collectionUpdateCombineRequest) 
 	if len((&req).documentIDBytes()) == 0 {
 		return errors.New("collections: document id cannot be empty")
 	}
-	if req.update != nil && req.hasBSONSet {
-		return errors.New("collections: update request cannot set both update function and BSON $set")
+	modes := 0
+	if req.update != nil {
+		modes++
 	}
-	if req.update == nil && !req.hasBSONSet {
+	if req.updateWithResolver != nil {
+		modes++
+	}
+	if req.hasBSONSet {
+		modes++
+	}
+	if modes > 1 {
+		return errors.New("collections: update request cannot combine multiple update modes")
+	}
+	if modes == 0 {
 		return errors.New("collections: update function is nil")
 	}
 	return nil
@@ -19855,13 +19978,12 @@ func (c *Collection) shouldUseDirectBufferedUpdatePlan(meta CollectionMeta, opts
 	if c.commandWALActive(nil) {
 		// The mode excludes secondary-unique changes at the planner boundary;
 		// this runtime guard is the authoritative check for all secondary indexes.
+		// When !secondaryIndexChanges.any, JSON indexState entries are unchanged
+		// so primary-only direct buffering preserves indexState coherency.
 		return c.canBufferDirectUpdateAck() &&
 			mode == updateBatchModeNoSecondaryUniqueIndexChanges &&
-			isBSONDocumentFormat(opts.documentFormat) &&
-			structuredBSONSetBatch &&
 			canBuffer &&
-			!secondaryIndexChanges.any &&
-			!persistIndexStateForOptions(opts)
+			!secondaryIndexChanges.any
 	}
 	if mode == updateBatchModeAny && collectionMetaHasSecondaryUniqueIndex(meta) {
 		if secondaryIndexChanges.unique {
@@ -20036,10 +20158,11 @@ func (c *Collection) updateBatchOnce(items []updateBatchItem, mode updateBatchMo
 						replan = true
 						return nil
 					}
+					hadBufferedWrites := c.writeDomain != nil && !c.writeDomain.bufferedEmpty.Load()
 					if err := c.flushBufferedWritesWithVectorAdmissionLocked(); err != nil {
 						return err
 					}
-					if useBufferedRead {
+					if useBufferedRead && (plan.bufferedBase || plan.bufferedReadBlocked || hadBufferedWrites) {
 						useBufferedRead = false
 						replan = true
 						return nil
@@ -21176,7 +21299,12 @@ func (c *Collection) buildUpdateBatchPlan(items []updateBatchItem, mode updateBa
 
 	success := false
 	hasRetainedSemanticStreamBlocks := retainedSemanticStreamBlocks != nil && retainedSemanticStreamBlocks.Len() > 0
-	canBufferDirectUpdateBatch := !hasRetainedSemanticStreamBlocks && c.shouldUseDirectBufferedUpdatePlan(meta, plannerOptions, canBufferIndexedUpdateBatch, mode, secondaryIndexChanges, changed, updateBatchItemsAllHaveBSONSet(items))
+	// New template-v1 definitions (TD1T) under command-WAL require publishing
+	// the template root alongside the primary root, so fail closed to
+	// synchronous publish rather than primary-only direct buffering.
+	canBufferDirectUpdateBatch := !hasRetainedSemanticStreamBlocks &&
+		(!c.commandWALActive(nil) || len(templateRecords) == 0) &&
+		c.shouldUseDirectBufferedUpdatePlan(meta, plannerOptions, canBufferIndexedUpdateBatch, mode, secondaryIndexChanges, changed, updateBatchItemsAllHaveBSONSet(items))
 	if canBufferDirectUpdateBatch {
 		phaseStart = updateBatchStatsNow(detailedStats)
 		var templateEntries []directBufferedRootEntry
@@ -21629,6 +21757,7 @@ func (c *Collection) publishUpdateBatchPlanLocked(plan *updateBatchPlan, command
 	nextCatalog := cloneCatalogWithRootUpdates(plan.catalog, plan.meta, coalescedRootNames, rootIDs)
 	c.setMeta(plan.meta)
 	c.rememberCatalogAtSystemRoot(newSystemRoot, nextCatalog)
+	c.clearWriteDomainPrimaryDocumentCache()
 	c.noteWriteDomainCatalog(newSystemRoot, nextCatalog)
 	if c.writeDomain != nil {
 		c.writeDomain.observeRootDeltaPlan(deltaStats)
@@ -22330,6 +22459,7 @@ func (c *Collection) bufferUpdateBatchPlanLocked(plan *updateBatchPlan) (bool, e
 	plan.stats.BufferStageDomainPrepare += updateBatchStatsSince(detailedStats, phaseStart)
 	ensureBufferedPrimaryRunIndexLocked(domain, modifiedCount)
 	materializePrimaryOverlayLocked(domain)
+	freezeMutableIndexedRunMapsLocked(domain)
 	clearPrimaryDocumentCacheLocked(domain)
 	var primaryWriteTable memtable.Table
 	for i, rootName := range plan.rootNames {
