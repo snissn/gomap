@@ -10265,8 +10265,9 @@ func typedColumnAdapterPartMatchesZone(
 	}
 
 	// Dynamic Top-K bound pruning: skip parts whose [Min, Max] cannot enter the heap.
+	// Require NullCount == 0 and ValueCount == Rows so neither NULL nor Missing rows can be pruned.
 	if boundVal, active := topKBound.Current(); active && topKBound.Column != "" {
-		if st, ok := part.Part.ColumnStats.Int64Column(topKBound.Column); ok && st.HasMinMax && st.NullCount == 0 {
+		if st, ok := part.Part.ColumnStats.Int64Column(topKBound.Column); ok && st.HasMinMax && st.NullCount == 0 && st.ValueCount == st.Count {
 			if topKBound.Desc {
 				// Keeping largest K values; if part Max < current worst in heap, skip!
 				if st.Max < boundVal {

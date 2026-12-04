@@ -6,6 +6,7 @@ import (
 	"math"
 	"math/bits"
 	"strings"
+	"sync"
 	"sync/atomic"
 )
 
@@ -75,42 +76,43 @@ type ColumnZonePredicate struct {
 	Negated         bool
 }
 
-// ColumnTopKBound is a lock-free dynamic threshold shared across workers during
-// columnar Top-K scans to skip parts whose [Min, Max] cannot enter the Top-K.
+// ColumnTopKBound is a thread-safe dynamic threshold shared across workers
+// during columnar Top-K scans to skip parts whose [Min, Max] cannot enter the Top-K.
 type ColumnTopKBound struct {
 	Column string
 	Desc   bool
+	mu     sync.Mutex
 	active atomic.Bool
 	bound  atomic.Int64
 }
 
-// Update tightens the shared threshold once a worker's bounded heap is full.
+// Update monotonically tightens the shared threshold once a worker's bounded
+// heap is full. Update is serialized under mu so concurrent initializations
+// never clobber a tighter bound, while Current remains lock-free.
 func (b *ColumnTopKBound) Update(val int64) {
 	if b == nil {
 		return
 	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	if !b.active.Load() {
 		b.bound.Store(val)
 		b.active.Store(true)
 		return
 	}
-	for {
-		cur := b.bound.Load()
-		if b.Desc {
-			// DESC Top-K keeps largest values; worst in heap is smallest -> tighten upward.
-			if val <= cur {
-				return
-			}
-		} else {
-			// ASC Top-K keeps smallest values; worst in heap is largest -> tighten downward.
-			if val >= cur {
-				return
-			}
+	cur := b.bound.Load()
+	if b.Desc {
+		// DESC Top-K keeps largest values; worst in heap is smallest -> tighten upward.
+		if val <= cur {
+			return
 		}
-		if b.bound.CompareAndSwap(cur, val) {
+	} else {
+		// ASC Top-K keeps smallest values; worst in heap is largest -> tighten downward.
+		if val >= cur {
 			return
 		}
 	}
+	b.bound.Store(val)
 }
 
 // Current returns the current active bound if any worker has filled its heap.
