@@ -246,7 +246,7 @@ func Compile(col *collections.Collection, resolver CollectionResolver, plan Quer
 				(isBSON && (mongoTypeNeedsFullDoc(e, cp.opts.Params) || mongoModUsesRawBSON(e) || mongoDocElemMatchUsesRawBSON(e, cp.opts.Params))) {
 				cp.needsFullDoc = true
 			}
-			if isBSON && len(e.Args) >= 2 && e.Args[0] != nil && e.Args[0].Kind == ExprFieldRef && !strings.Contains(e.Args[0].Path, ".") {
+			if isBSON && len(e.Args) >= 2 && e.Args[0] != nil && e.Args[0].Kind == ExprFieldRef && isMongoRawTargetField(e.Args[0].Path) {
 				if _, isVirt := virtualSlots[e.Args[0].Path]; !isVirt {
 					if mongoTypeGuaranteedRawBSON(e, cp.opts.Params) {
 						discoverFields(e.Args[1])
@@ -1761,7 +1761,7 @@ func (cp *CompiledPlan) tryPlanLateMaterializedTopN() bool {
 		case ExprUnary, ExprInList, ExprLike, ExprRegex:
 			discoverScanFields(e.Child)
 		case ExprFunc:
-			if isBSON && len(e.Args) >= 2 && e.Args[0] != nil && e.Args[0].Kind == ExprFieldRef && !strings.Contains(e.Args[0].Path, ".") {
+			if isBSON && len(e.Args) >= 2 && e.Args[0] != nil && e.Args[0].Kind == ExprFieldRef && isMongoRawTargetField(e.Args[0].Path) {
 				if mongoTypeGuaranteedRawBSON(e, cp.opts.Params) {
 					discoverScanFields(e.Args[1])
 					return

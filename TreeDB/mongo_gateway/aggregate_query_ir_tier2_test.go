@@ -671,3 +671,82 @@ func TestAggregateTier2ReviewRound4_ScalarElemMatch_DocElemMatchDecimal128_AllMi
 		t.Fatalf("a.0.b $type int got %v, want 2 docs [flat_doc_arr nested_doc_arr]", got)
 	}
 }
+
+func TestAggregateTier2ReviewRound5_IDType_StructuralType_NumericArrayStop(t *testing.T) {
+	_, client, cleanup := startOfficialDriverServerWithOptions(t, collections.CollectionOptions{
+		DocumentFormat: collections.DocumentFormatBSON,
+	})
+	defer cleanup()
+
+	ctx := context.Background()
+	col := client.Database("qref_review5").Collection("docs")
+
+	dec10, err := bson.ParseDecimal128("10")
+	if err != nil {
+		t.Fatalf("ParseDecimal128(10): %v", err)
+	}
+
+	_, err = col.InsertMany(ctx, []any{
+		bson.D{{Key: "_id", Value: int32(7)}, {Key: "score", Value: int32(100)}},
+		bson.D{{Key: "_id", Value: int64(8)}, {Key: "score", Value: int32(90)}},
+		bson.D{{Key: "_id", Value: "dec_arr"}, {Key: "a", Value: bson.A{dec10}}, {Key: "score", Value: int32(80)}},
+		bson.D{{Key: "_id", Value: "dec_obj"}, {Key: "o", Value: bson.D{{Key: "p", Value: dec10}}}, {Key: "score", Value: int32(70)}},
+		bson.D{{Key: "_id", Value: "arr_doc_zero"}, {Key: "a", Value: bson.A{bson.D{{Key: "0", Value: int32(10)}, {Key: "1", Value: int32(10)}}}}, {Key: "score", Value: int32(60)}},
+		bson.D{{Key: "_id", Value: "arr_int_zero"}, {Key: "a", Value: bson.A{int32(10)}}, {Key: "score", Value: int32(50)}},
+	})
+	if err != nil {
+		t.Fatalf("InsertMany: %v", err)
+	}
+
+	runTopN := func(name string, match bson.D) []any {
+		t.Helper()
+		cur, err := col.Aggregate(ctx, bson.A{
+			bson.D{{Key: "$match", Value: match}},
+			bson.D{{Key: "$sort", Value: bson.D{{Key: "score", Value: -1}}}},
+			bson.D{{Key: "$limit", Value: 10}},
+		})
+		if err != nil {
+			t.Fatalf("%s Aggregate: %v", name, err)
+		}
+		defer cur.Close(ctx)
+		var rows []bson.M
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("%s All: %v", name, err)
+		}
+		ids := make([]any, len(rows))
+		for i, r := range rows {
+			ids[i] = r["_id"]
+		}
+		return ids
+	}
+
+	// 1. r4804152678: BSON _id preserved for $type predicates.
+	if got := runTopN("id_type_int", bson.D{{Key: "_id", Value: bson.D{{Key: "$type", Value: "int"}}}}); len(got) != 1 || got[0] != int32(7) {
+		t.Fatalf("_id $type int got %v, want [7]", got)
+	}
+	if got := runTopN("id_type_long", bson.D{{Key: "_id", Value: bson.D{{Key: "$type", Value: "long"}}}}); len(got) != 1 || got[0] != int64(8) {
+		t.Fatalf("_id $type long got %v, want [8]", got)
+	}
+
+	// 2. r4804152688: structural BSON type checks ($type "array"/"object") do not decode contents.
+	if got := runTopN("type_array_dec128", bson.D{{Key: "a", Value: bson.D{{Key: "$type", Value: "array"}}}}); len(got) != 3 || got[0] != "dec_arr" {
+		t.Fatalf("a $type array got %v, want [dec_arr arr_doc_zero arr_int_zero]", got)
+	}
+	if got := runTopN("type_object_dec128", bson.D{{Key: "o", Value: bson.D{{Key: "$type", Value: "object"}}}}); len(got) != 1 || got[0] != "dec_obj" {
+		t.Fatalf("o $type object got %v, want [dec_obj]", got)
+	}
+
+	// 3. r4804152700: numeric array component stops traversal (no fallback to embedded-doc field "0"/"1").
+	if got := runTopN("a0_type_int", bson.D{{Key: "a.0", Value: bson.D{{Key: "$type", Value: "int"}}}}); len(got) != 1 || got[0] != "arr_int_zero" {
+		t.Fatalf("a.0 $type int got %v, want [arr_int_zero]", got)
+	}
+	if got := runTopN("a0_mod_5_0", bson.D{{Key: "a.0", Value: bson.D{{Key: "$mod", Value: bson.A{int32(5), int32(0)}}}}}); len(got) != 2 || got[0] != "dec_arr" || got[1] != "arr_int_zero" {
+		t.Fatalf("a.0 $mod [5,0] got %v, want [dec_arr arr_int_zero]", got)
+	}
+	if got := runTopN("a1_type_int_oob", bson.D{{Key: "a.1", Value: bson.D{{Key: "$type", Value: "int"}}}}); len(got) != 0 {
+		t.Fatalf("a.1 $type int got %v, want []", got)
+	}
+	if got := runTopN("a1_mod_5_0_oob", bson.D{{Key: "a.1", Value: bson.D{{Key: "$mod", Value: bson.A{int32(5), int32(0)}}}}}); len(got) != 0 {
+		t.Fatalf("a.1 $mod [5,0] got %v, want []", got)
+	}
+}

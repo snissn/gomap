@@ -13,6 +13,8 @@ import (
 )
 
 const mongoTypeMaskRawBSONExact uint32 = (1 << uint(bson.TypeDouble)) |
+	(1 << uint(bson.TypeEmbeddedDocument)) |
+	(1 << uint(bson.TypeArray)) |
 	(1 << uint(bson.TypeNull)) |
 	(1 << uint(bson.TypeInt32)) |
 	(1 << uint(bson.TypeInt64)) |
@@ -529,22 +531,17 @@ func rawBSONValueDescentMatchesTypeMask(rv bsoncore.Value, segs []string, mask u
 		return rawBSONSegmentsMatchTypeMask(bsoncore.Document(rv.Data), segs, mask)
 	case bsoncore.TypeArray:
 		arr := bsoncore.Array(rv.Data)
-		anyFound := false
 		if idx, err := strconv.Atoi(segs[0]); err == nil && idx >= 0 {
-			if elem, err := arr.IndexErr(uint(idx)); err == nil {
-				if len(segs) == 1 {
-					anyFound = true
-					if elem.Type < 32 && (mask&(1<<uint(elem.Type))) != 0 {
-						return true, true
-					}
-				} else if m, f := rawBSONValueDescentMatchesTypeMask(elem, segs[1:], mask); f {
-					anyFound = true
-					if m {
-						return true, true
-					}
-				}
+			elem, err := arr.IndexErr(uint(idx))
+			if err != nil {
+				return false, false
 			}
+			if len(segs) == 1 {
+				return elem.Type < 32 && (mask&(1<<uint(elem.Type))) != 0, true
+			}
+			return rawBSONValueDescentMatchesTypeMask(elem, segs[1:], mask)
 		}
+		anyFound := false
 		vals, err := arr.Values()
 		if err != nil {
 			return false, anyFound
@@ -594,7 +591,7 @@ func mongoModUsesRawBSON(e *Expr) bool {
 	if e.Args[0] == nil {
 		return false
 	}
-	if e.Args[0].Kind == ExprFieldRef && e.Args[0].Path != "" && !strings.Contains(e.Args[0].Path, ".") && !isMetadataField(e.Args[0].Path) {
+	if e.Args[0].Kind == ExprFieldRef && isMongoRawTargetField(e.Args[0].Path) {
 		return true
 	}
 	if e.Args[0].Kind == ExprFunc && strings.EqualFold(strings.TrimSpace(e.Args[0].FuncName), "MONGO_PATH") && len(e.Args[0].Args) == 2 {
@@ -616,14 +613,18 @@ func mongoDocElemMatchUsesRawBSON(e *Expr, params []Value) bool {
 	if !ok || modeVal.Kind != KindBool || !modeVal.Bool {
 		return false
 	}
-	return e.Args[0] != nil && e.Args[0].Kind == ExprFieldRef && e.Args[0].Path != "" && !strings.Contains(e.Args[0].Path, ".") && !isMetadataField(e.Args[0].Path)
+	return e.Args[0] != nil && e.Args[0].Kind == ExprFieldRef && isMongoRawTargetField(e.Args[0].Path)
+}
+
+func isMongoRawTargetField(path string) bool {
+	return path != "" && !strings.Contains(path, ".") && path != "_doc" && path != "_score"
 }
 
 func extractMongoRawTarget(astArg *Expr, compiledArg *CompiledExpr) ([]string, bool) {
 	if astArg == nil {
 		return nil, false
 	}
-	if astArg.Kind == ExprFieldRef && astArg.Path != "" && !strings.Contains(astArg.Path, ".") && !isMetadataField(astArg.Path) {
+	if astArg.Kind == ExprFieldRef && isMongoRawTargetField(astArg.Path) {
 		return []string{astArg.Path}, false
 	}
 	if astArg.Kind == ExprFunc && strings.EqualFold(strings.TrimSpace(astArg.FuncName), "MONGO_PATH") && len(astArg.Args) == 2 {
@@ -807,15 +808,14 @@ func rawBSONValueDescentMatchesMod(rv bsoncore.Value, segs []string, divisor, re
 	case bsoncore.TypeArray:
 		arr := bsoncore.Array(rv.Data)
 		if idx, err := strconv.Atoi(segs[0]); err == nil && idx >= 0 {
-			if elem, err := arr.IndexErr(uint(idx)); err == nil {
-				if len(segs) == 1 {
-					if rawBSONScalarMatchesMod(elem, divisor, remainder) {
-						return true
-					}
-				} else if rawBSONValueDescentMatchesMod(elem, segs[1:], divisor, remainder, scalarOnly) {
-					return true
-				}
+			elem, err := arr.IndexErr(uint(idx))
+			if err != nil {
+				return false
 			}
+			if len(segs) == 1 {
+				return rawBSONScalarMatchesMod(elem, divisor, remainder)
+			}
+			return rawBSONValueDescentMatchesMod(elem, segs[1:], divisor, remainder, scalarOnly)
 		}
 		vals, err := arr.Values()
 		if err != nil {
