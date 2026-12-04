@@ -6,7 +6,6 @@ import (
 	"math"
 	"runtime"
 	"strings"
-	"sync"
 	"sync/atomic"
 
 	"github.com/snissn/gomap/TreeDB/collections"
@@ -110,7 +109,6 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 	var (
 		scanCount atomic.Int64
 		totalMem  atomic.Int64
-		mu        sync.Mutex
 		workerTbl = make([]*arenaGroupTable, workers)
 		workerScr = make([]*ExecutorScratch, workers)
 	)
@@ -123,7 +121,10 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 	}()
 
 	getWorkerState := func(workerID int) (*arenaGroupTable, *ExecutorScratch, error) {
-		if workerID >= 0 && workerID < len(workerTbl) && workerTbl[workerID] != nil {
+		if workerID < 0 || workerID >= len(workerTbl) {
+			return nil, nil, collections.ErrColumnQueryPlanUnsupported
+		}
+		if workerTbl[workerID] != nil {
 			return workerTbl[workerID], workerScr[workerID], nil
 		}
 		scratch := AcquireExecutorScratch(maxMem)
@@ -138,15 +139,9 @@ func (cp *CompiledPlan) execColumnarGroupBy(
 			scratch.Release()
 			return nil, nil, err
 		}
-		mu.Lock()
-		if workerID >= len(workerTbl) {
-			grow := workerID + 1 - len(workerTbl)
-			workerTbl = append(workerTbl, make([]*arenaGroupTable, grow)...)
-			workerScr = append(workerScr, make([]*ExecutorScratch, grow)...)
-		}
+		// Each worker owns its exclusive slot workerID in [0, workers).
 		workerTbl[workerID] = tbl
 		workerScr[workerID] = scratch
-		mu.Unlock()
 		return tbl, scratch, nil
 	}
 
@@ -274,13 +269,21 @@ func (cp *CompiledPlan) execColumnarRows(
 	stats *ExecutionStats,
 ) ([]Row, error) {
 	canEarlyStop := !cp.plan.Distinct && len(cp.plan.OrderBy) == 0 && cp.plan.Limit > 0
-	earlyStopTarget := int64(cp.plan.Offset + cp.plan.Limit)
+	var earlyStopTarget int64
+	if canEarlyStop {
+		off64 := int64(cp.plan.Offset)
+		lim64 := int64(cp.plan.Limit)
+		if lim64 > math.MaxInt64-off64 {
+			canEarlyStop = false
+		} else {
+			earlyStopTarget = off64 + lim64
+		}
+	}
 
 	var (
 		scanCount  atomic.Int64
 		emitCount  atomic.Int64
 		totalMem   atomic.Int64
-		mu         sync.Mutex
 		workerRows = make([][]stagedRow, workers)
 	)
 	emptyMeta := RowMeta{}
@@ -344,12 +347,10 @@ func (cp *CompiledPlan) execColumnarRows(
 			scanCount.Add(localScanned)
 		}
 		if len(local) > 0 {
-			mu.Lock()
-			if workerID >= len(workerRows) {
-				workerRows = append(workerRows, make([][]stagedRow, workerID+1-len(workerRows))...)
+			if workerID < 0 || workerID >= len(workerRows) {
+				return collections.ErrColumnQueryPlanUnsupported
 			}
 			workerRows[workerID] = append(workerRows[workerID], local...)
-			mu.Unlock()
 		}
 		return nil
 	})

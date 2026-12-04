@@ -1404,6 +1404,18 @@ func (cp *CompiledPlan) tryPlanColumnarScan(meta collections.CollectionMeta) boo
 			return false
 		}
 	}
+	if plan.GroupBy != nil {
+		for _, k := range plan.GroupBy.Keys {
+			if exprReferencesMetadata(k.Expr) {
+				return false
+			}
+		}
+		for _, a := range plan.GroupBy.Aggs {
+			if exprReferencesMetadata(a.Expr) {
+				return false
+			}
+		}
+	}
 	cp.columnarFields = colFields
 	cp.explain.Route = RouteColumnarScan
 	cp.explain.Notes = append(cp.explain.Notes, fmt.Sprintf("lowered onto Collection.ScanProjectedColumnsParallel (%d columns)", len(colFields)))

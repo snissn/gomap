@@ -7,13 +7,11 @@ import (
 	"runtime"
 	"sync"
 	"sync/atomic"
-
-	"github.com/snissn/gomap/TreeDB/internal/typedcolumn"
 )
 
 // ProjectedColumnSlice holds one decoded column for a columnar part batch.
-// Exactly one value slice (or Dict+DictCodes) is populated according to Kind.
-// Valid is nil when every row in the batch is present and non-null.
+// Exactly one value slice (or Dict+DictBytes+DictCodes) is populated according
+// to Kind. Valid is nil when every row in the batch is present and non-null.
 type ProjectedColumnSlice struct {
 	Name      string
 	Kind      ColumnStoreValueType
@@ -272,21 +270,15 @@ func (c *Collection) ScanProjectedColumnsParallel(
 				}
 				rawScratch = raw
 
-				image, err := typedcolumn.ParseColumnPartImage(raw)
+				part, rowCount, granuleCount, err := typedColumnAdapterParseProjectedPart(adapterOpts, raw)
 				if err != nil {
 					setErr(fmt.Errorf("collections: columnar scan parse generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, err))
 					return
 				}
-				part, err := typedColumnAdapterPartFromImageWithoutRowLocators(adapterOpts, image)
-				if err != nil {
-					setErr(fmt.Errorf("collections: columnar scan adapter generation=%d part_id=%d: %w", task.typedRef.Ref.Generation, task.typedRef.Ref.PartID, err))
-					return
-				}
 
-				rowCount := part.Part.Descriptor.RowCount
 				batch.Rows = rowCount
 				batch.PartIdx = task.partIdx
-				batch.Granules = len(part.Part.Descriptor.Granules)
+				batch.Granules = granuleCount
 				batch.Generation = task.typedRef.Ref.Generation
 				batch.PartID = task.typedRef.Ref.PartID
 				batch.Visible = nil
@@ -321,7 +313,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 					}
 				}
 
-				if err := decodeProjectedColumnBatch(part, resolvedNames, resolvedFields, scanDst, &scanColNames, &batch); err != nil {
+				if err := typedColumnAdapterDecodeProjectedBatch(part, resolvedNames, resolvedFields, scanDst, &scanColNames, &batch); err != nil {
 					setErr(err)
 					return
 				}
@@ -350,261 +342,4 @@ func (c *Collection) ScanProjectedColumnsParallel(
 		return stats, firstErr
 	}
 	return stats, nil
-}
-
-func decodeProjectedColumnBatch(
-	part *typedColumnAdapterPart,
-	names []string,
-	fields []TypedStorageField,
-	scanDst map[string][]int64,
-	scanColNames *[]string,
-	batch *ProjectedColumnBatch,
-) error {
-	scanner := part.Part.NewScanner()
-	rowCount := batch.Rows
-
-	// Collect all non-nullable int64, bool, and dictionary-encoded string columns
-	// into one ScanProjectedInto call reusing worker-local slice buffers.
-	batchNames := (*scanColNames)[:0]
-	for i, name := range names {
-		field := fields[i]
-		if field.Nullable {
-			continue
-		}
-		col, ok := part.columnByName(name)
-		if !ok {
-			return fmt.Errorf("collections: columnar scan missing column %q", name)
-		}
-		switch field.ValueType {
-		case ColumnStoreValueInt64, ColumnStoreValueBool:
-			batchNames = append(batchNames, col.Definition.Name)
-		case ColumnStoreValueString:
-			if field.Dictionary && col.Definition.Encoding == typedcolumn.EncodingLowCardinalityUint32 {
-				batchNames = append(batchNames, col.Definition.Name)
-			}
-		}
-	}
-	*scanColNames = batchNames
-
-	var scanned typedcolumn.ProjectedScanResult
-	if len(batchNames) > 0 {
-		var err error
-		scanned, err = scanner.ScanProjectedInto(scanDst, batchNames)
-		if err != nil {
-			return err
-		}
-	}
-
-	for i, name := range names {
-		field := fields[i]
-		col, ok := part.columnByName(name)
-		if !ok {
-			return fmt.Errorf("collections: columnar scan missing column %q", name)
-		}
-		prev := batch.Columns[i]
-		dst := ProjectedColumnSlice{
-			Name: name,
-			Kind: field.ValueType,
-		}
-
-		if !field.Nullable {
-			switch field.ValueType {
-			case ColumnStoreValueInt64:
-				dst.Int64s = scanned.Columns[col.Definition.Name]
-				batch.Columns[i] = dst
-				continue
-
-			case ColumnStoreValueBool:
-				raw := scanned.Columns[col.Definition.Name]
-				bools := prev.Bools
-				if cap(bools) < len(raw) {
-					bools = make([]bool, len(raw))
-				} else {
-					bools = bools[:len(raw)]
-				}
-				for r, v := range raw {
-					bools[r] = v != 0
-				}
-				dst.Bools = bools
-				batch.Columns[i] = dst
-				continue
-
-			case ColumnStoreValueString:
-				if field.Dictionary && col.Definition.Encoding == typedcolumn.EncodingLowCardinalityUint32 {
-					maxCode := int64(-1)
-					for _, code := range col.Dictionary {
-						if code > maxCode {
-							maxCode = code
-						}
-					}
-					if maxCode >= 0 && maxCode < int64(len(col.Dictionary))*2+1024 {
-						dict := prev.Dict
-						dictBytes := prev.DictBytes
-						need := int(maxCode + 1)
-						if cap(dict) < need {
-							dict = make([]string, need)
-							dictBytes = make([][]byte, need)
-						} else {
-							dict = dict[:need]
-							dictBytes = dictBytes[:need]
-							clear(dict)
-							clear(dictBytes)
-						}
-						for s, code := range col.Dictionary {
-							if code >= 0 && code <= maxCode {
-								dict[code] = s
-								dictBytes[code] = []byte(s)
-							}
-						}
-						dst.Dict = dict
-						dst.DictBytes = dictBytes
-						dst.DictCodes = scanned.Columns[col.Definition.Name]
-						batch.Columns[i] = dst
-						continue
-					}
-				}
-				if col.Definition.Encoding == typedcolumn.EncodingRawBytesOffsets {
-					bc, err := part.Part.BytesColumn(col.Definition.Name, nil, nil)
-					if err != nil {
-						return err
-					}
-					strs := prev.Strings
-					if cap(strs) < bc.Rows {
-						strs = make([]string, bc.Rows)
-					} else {
-						strs = strs[:bc.Rows]
-					}
-					for r := 0; r < bc.Rows; r++ {
-						rowBytes, err := bc.Row(r)
-						if err != nil {
-							return err
-						}
-						strs[r] = string(rowBytes)
-					}
-					dst.Strings = strs
-					batch.Columns[i] = dst
-					continue
-				}
-
-			case ColumnStoreValueBytes:
-				bc, err := part.Part.BytesColumn(col.Definition.Name, nil, nil)
-				if err != nil {
-					return err
-				}
-				out := prev.Bytes
-				if cap(out) < bc.Rows {
-					out = make([][]byte, bc.Rows)
-				} else {
-					out = out[:bc.Rows]
-				}
-				for r := 0; r < bc.Rows; r++ {
-					rowBytes, err := bc.Row(r)
-					if err != nil {
-						return err
-					}
-					out[r] = rowBytes
-				}
-				dst.Bytes = out
-				batch.Columns[i] = dst
-				continue
-			}
-		}
-
-		// Generic fallback for nullable columns, floats, narrow ints, or alternative encodings.
-		vals, err := part.scanColumnValues(col.Definition.Name)
-		if err != nil {
-			return err
-		}
-		if len(vals) != rowCount {
-			return fmt.Errorf("collections: columnar scan column %q rows=%d want %d", name, len(vals), rowCount)
-		}
-		valid := make([]bool, rowCount)
-		allValid := true
-		switch field.ValueType {
-		case ColumnStoreValueInt64, ColumnStoreValueInt32, ColumnStoreValueInt16, ColumnStoreValueInt8,
-			ColumnStoreValueUint64, ColumnStoreValueUint32, ColumnStoreValueUint16, ColumnStoreValueUint8:
-			ints := make([]int64, rowCount)
-			for r, v := range vals {
-				if !v.Present || v.Null {
-					allValid = false
-					continue
-				}
-				valid[r] = true
-				switch field.ValueType {
-				case ColumnStoreValueInt64:
-					ints[r] = v.Int64
-				case ColumnStoreValueInt32:
-					ints[r] = int64(v.Int32)
-				case ColumnStoreValueInt16:
-					ints[r] = int64(v.Int16)
-				case ColumnStoreValueInt8:
-					ints[r] = int64(v.Int8)
-				case ColumnStoreValueUint64:
-					ints[r] = int64(v.Uint64)
-				case ColumnStoreValueUint32:
-					ints[r] = int64(v.Uint32)
-				case ColumnStoreValueUint16:
-					ints[r] = int64(v.Uint16)
-				case ColumnStoreValueUint8:
-					ints[r] = int64(v.Uint8)
-				}
-			}
-			dst.Kind = ColumnStoreValueInt64
-			dst.Int64s = ints
-		case ColumnStoreValueDouble, ColumnStoreValueFloat32:
-			flts := make([]float64, rowCount)
-			for r, v := range vals {
-				if !v.Present || v.Null {
-					allValid = false
-					continue
-				}
-				valid[r] = true
-				if field.ValueType == ColumnStoreValueFloat32 {
-					flts[r] = float64(v.Float32)
-				} else {
-					flts[r] = v.Double
-				}
-			}
-			dst.Kind = ColumnStoreValueDouble
-			dst.Float64s = flts
-		case ColumnStoreValueBool:
-			bools := make([]bool, rowCount)
-			for r, v := range vals {
-				if !v.Present || v.Null {
-					allValid = false
-					continue
-				}
-				valid[r] = true
-				bools[r] = v.Bool
-			}
-			dst.Bools = bools
-		case ColumnStoreValueString:
-			strs := make([]string, rowCount)
-			for r, v := range vals {
-				if !v.Present || v.Null {
-					allValid = false
-					continue
-				}
-				valid[r] = true
-				strs[r] = v.String
-			}
-			dst.Strings = strs
-		case ColumnStoreValueBytes:
-			out := make([][]byte, rowCount)
-			for r, v := range vals {
-				if !v.Present || v.Null {
-					allValid = false
-					continue
-				}
-				valid[r] = true
-				out[r] = v.Bytes
-			}
-			dst.Bytes = out
-		}
-		if !allValid {
-			dst.Valid = valid
-		}
-		batch.Columns[i] = dst
-	}
-	return nil
 }
