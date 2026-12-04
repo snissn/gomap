@@ -692,3 +692,59 @@ func TestTier2AllDottedArrayPathAndNestedArrays(t *testing.T) {
 	// Negated dotted $all.
 	assertIDSliceEqual(t, findIDs(16, bson.D{{Key: "a.b", Value: bson.D{{Key: "$not", Value: bson.D{{Key: "$all", Value: bson.A{int32(1), int32(2)}}}}}}}), []string{"m2", "m4"})
 }
+
+func TestTier2AllNullMissingFieldAndModDecimal128Range(t *testing.T) {
+	server := newMongoCompatibilityMatrixServer(t)
+	server.MaxFindScanDocuments = 256
+
+	decInRange, err := bson.ParseDecimal128("9223372036854775806")
+	if err != nil {
+		t.Fatal(err)
+	}
+	decAboveMaxInt64, err := bson.ParseDecimal128("9223372036854775808")
+	if err != nil {
+		t.Fatal(err)
+	}
+	decBelowMinInt64, err := bson.ParseDecimal128("-9223372036854775809")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	docs := bson.A{
+		bson.D{{Key: "_id", Value: "missing_a"}},
+		bson.D{{Key: "_id", Value: "null_a"}, {Key: "a", Value: nil}},
+		bson.D{{Key: "_id", Value: "arr_null_one"}, {Key: "a", Value: bson.A{nil, int32(1)}}},
+		bson.D{{Key: "_id", Value: "dec_in_range"}, {Key: "a", Value: int32(1)}, {Key: "d", Value: decInRange}},
+		bson.D{{Key: "_id", Value: "dec_above_max"}, {Key: "a", Value: int32(2)}, {Key: "d", Value: decAboveMaxInt64}},
+		bson.D{{Key: "_id", Value: "dec_below_min"}, {Key: "a", Value: int32(3)}, {Key: "d", Value: decBelowMinInt64}},
+	}
+	assertOK(t, serveCommand(t, server, 1, bson.D{{Key: "insert", Value: "null_mod"}, {Key: "documents", Value: docs}, {Key: "$db", Value: "app"}}))
+
+	findIDs := func(reqID int32, filter bson.D) []string {
+		t.Helper()
+		resp := serveCommand(t, server, reqID, bson.D{
+			{Key: "find", Value: "null_mod"},
+			{Key: "filter", Value: filter},
+			{Key: "sort", Value: bson.D{{Key: "_id", Value: int32(1)}}},
+			{Key: "$db", Value: "app"},
+		})
+		return batchIDs(t, cursorFirstBatch(t, resp))
+	}
+
+	// Missing field matches {$all: [null]} and {$all: [null, null]}.
+	assertIDSliceEqual(t, findIDs(10, bson.D{{Key: "a", Value: bson.D{{Key: "$all", Value: bson.A{nil}}}}}), []string{"arr_null_one", "missing_a", "null_a"})
+	assertIDSliceEqual(t, findIDs(11, bson.D{{Key: "a", Value: bson.D{{Key: "$all", Value: bson.A{nil, nil}}}}}), []string{"arr_null_one", "missing_a", "null_a"})
+
+	// Negated {$not: {$all: [null]}} rejects missing_a, null_a, and arr_null_one.
+	assertIDSliceEqual(t, findIDs(12, bson.D{{Key: "a", Value: bson.D{{Key: "$not", Value: bson.D{{Key: "$all", Value: bson.A{nil}}}}}}}), []string{"dec_above_max", "dec_below_min", "dec_in_range"})
+
+	// {$all: [null, 1]} rejects missing_a; only arr_null_one satisfies both.
+	assertIDSliceEqual(t, findIDs(13, bson.D{{Key: "a", Value: bson.D{{Key: "$all", Value: bson.A{nil, int32(1)}}}}}), []string{"arr_null_one"})
+
+	// Empty {$all: []} still matches nothing (including missing_a).
+	assertIDSliceEqual(t, findIDs(14, bson.D{{Key: "a", Value: bson.D{{Key: "$all", Value: bson.A{}}}}}), nil)
+
+	// Out-of-range Decimal128 dividends (> MaxInt64 or < MinInt64) return false for $mod,
+	// while in-range Decimal128("9223372036854775806") still matches [2, 0].
+	assertIDSliceEqual(t, findIDs(15, bson.D{{Key: "d", Value: bson.D{{Key: "$mod", Value: bson.A{int32(2), int32(0)}}}}}), []string{"dec_in_range"})
+}

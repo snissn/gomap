@@ -3017,6 +3017,16 @@ func missingValueMatchesPredicate(pred findPredicate) bool {
 	case findPredicateExists:
 		exists, _ := pred.values[0].BooleanOK()
 		return !exists
+	case findPredicateAll:
+		if pred.tier2 == nil || len(pred.tier2.allItems) == 0 {
+			return false
+		}
+		for _, item := range pred.tier2.allItems {
+			if item.kind != findAllItemValue || (!rawValueIsNull(item.value) && item.value.Type != bson.TypeUndefined) {
+				return false
+			}
+		}
+		return true
 	default:
 		return false
 	}

@@ -983,14 +983,10 @@ func valueMatchesMod(value bson.RawValue, divisor, remainder int64) (bool, error
 			return false, nil
 		}
 		quot := new(big.Int).Quo(rat.Num(), rat.Denom())
-		if quot.IsInt64() {
-			return int64ModMatches(quot.Int64(), divisor, remainder), nil
+		if !quot.IsInt64() {
+			return false, nil
 		}
-		if divisor == 1 || divisor == -1 {
-			return remainder == 0, nil
-		}
-		rem := new(big.Int).Rem(quot, big.NewInt(divisor))
-		return rem.IsInt64() && rem.Int64() == remainder, nil
+		return int64ModMatches(quot.Int64(), divisor, remainder), nil
 	default:
 		return false, nil
 	}
