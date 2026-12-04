@@ -686,6 +686,7 @@ func CompileExpr(e *Expr, resolveSlot func(path string) int, params []Value) (*C
 					ce.inList = args[1].lit.Elems
 				}
 			}
+			ce.mongoRawSegs, ce.mongoRawFromDoc = extractMongoRawTarget(e.Args[0], args[0])
 		case fnRegexpReplace:
 			if len(args) != 3 {
 				return nil, fmt.Errorf("%w: REGEXP_REPLACE requires 3 arguments", ErrUnsupportedPlan)

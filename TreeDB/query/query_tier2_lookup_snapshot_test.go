@@ -969,3 +969,139 @@ func TestMongoTier2RawBSON_ScalarElemMatchDecimal128AndSignedIndex(t *testing.T)
 		}
 	})
 }
+
+func TestQueryRawBSONDocElemMatchAndAllDecimal128(t *testing.T) {
+	ctx := context.Background()
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "r54_bson",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("r54_bson")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	dec10, err := bson.ParseDecimal128("10")
+	if err != nil {
+		t.Fatalf("ParseDecimal128(10): %v", err)
+	}
+	dec105, err := bson.ParseDecimal128("10.5")
+	if err != nil {
+		t.Fatalf("ParseDecimal128(10.5): %v", err)
+	}
+	dec11, err := bson.ParseDecimal128("11")
+	if err != nil {
+		t.Fatalf("ParseDecimal128(11): %v", err)
+	}
+
+	rawDocs := []struct {
+		id  string
+		doc bson.D
+	}{
+		{
+			id: "d1",
+			doc: bson.D{
+				{Key: "_id", Value: "d1"},
+				{Key: "a", Value: bson.A{bson.D{{Key: "n", Value: dec10}, {Key: "k", Value: int32(1)}, {Key: "tags", Value: bson.A{dec10, "x"}}}}},
+				{Key: "vals", Value: bson.A{dec10, "x"}},
+			},
+		},
+		{
+			id: "d2",
+			doc: bson.D{
+				{Key: "_id", Value: "d2"},
+				{Key: "a", Value: bson.A{bson.D{{Key: "n", Value: dec11}, {Key: "k", Value: int32(2)}}}},
+				{Key: "vals", Value: bson.A{dec105, "y"}},
+			},
+		},
+		{
+			id: "d3",
+			doc: bson.D{
+				{Key: "_id", Value: "d3"},
+				{Key: "a", Value: bson.A{bson.D{{Key: "x", Value: bson.D{{Key: "n", Value: dec10}}}}}},
+				{Key: "nested", Value: bson.D{{Key: "vals", Value: bson.A{dec10, "x"}}}},
+			},
+		},
+	}
+	for _, rd := range rawDocs {
+		b, err := bson.Marshal(rd.doc)
+		if err != nil {
+			t.Fatalf("bson.Marshal(%s): %v", rd.id, err)
+		}
+		if _, err := col.Insert([]byte(rd.id), b); err != nil {
+			t.Fatalf("Insert(%s): %v", rd.id, err)
+		}
+	}
+
+	run := func(t *testing.T, filter *query.Expr, want []string) {
+		t.Helper()
+		cp, err := query.Compile(col, mgr, query.QueryPlan{
+			CollectionName: "r54_bson",
+			Filter:         filter,
+			OrderBy:        []query.OrderBySpec{{Field: "_id"}},
+			Limit:          10,
+			PostProject:    []query.NamedExpr{{Name: "_id", Expr: query.Field("_id")}},
+		}, query.QueryOptions{NullSemantics: query.NullSemanticsMongo})
+		if err != nil {
+			t.Fatalf("Compile: %v", err)
+		}
+		res, err := cp.Execute(ctx)
+		if err != nil {
+			t.Fatalf("Execute: %v", err)
+		}
+		got := make([]string, len(res.Rows))
+		for i, r := range res.Rows {
+			got[i] = r.Values[0].AsString()
+		}
+		if len(got) != len(want) {
+			t.Fatalf("got %v, want %v", got, want)
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Fatalf("got %v, want %v", got, want)
+			}
+		}
+	}
+
+	t.Run("doc_elemMatch_mod", func(t *testing.T) {
+		pred := query.Call("MONGO_MOD", query.Field("$elem.n"), query.Lit(query.Int64Value(5)), query.Lit(query.Int64Value(0)))
+		run(t, query.Call("MONGO_ELEM_MATCH", query.Field("a"), pred, query.Lit(query.BoolValue(true))), []string{"d1"})
+	})
+	t.Run("doc_elemMatch_type_decimal", func(t *testing.T) {
+		pred := query.Call("MONGO_TYPE", query.Field("$elem.n"), query.Lit(query.StringValue("decimal")))
+		run(t, query.Call("MONGO_ELEM_MATCH", query.Field("a"), pred, query.Lit(query.BoolValue(true))), []string{"d1", "d2"})
+	})
+	t.Run("doc_elemMatch_type_string", func(t *testing.T) {
+		pred := query.Call("MONGO_TYPE", query.Field("$elem.n"), query.Lit(query.StringValue("string")))
+		run(t, query.Call("MONGO_ELEM_MATCH", query.Field("a"), pred, query.Lit(query.BoolValue(true))), nil)
+	})
+	t.Run("doc_elemMatch_dotted_mod_and_type", func(t *testing.T) {
+		pathExpr := query.Call("MONGO_PATH", query.Field("$elem"), query.Lit(query.StringValue("x.n")))
+		modPred := query.Call("MONGO_MOD", pathExpr, query.Lit(query.Int64Value(5)), query.Lit(query.Int64Value(0)))
+		typePred := query.Call("MONGO_TYPE", pathExpr, query.Lit(query.StringValue("decimal")))
+		run(t, query.Call("MONGO_ELEM_MATCH", query.Field("a"), query.And(modPred, typePred), query.Lit(query.BoolValue(true))), []string{"d3"})
+	})
+	t.Run("doc_elemMatch_nested_all", func(t *testing.T) {
+		pred := query.Call("MONGO_ALL", query.Field("$elem.tags"), query.Lit(query.ArrayValue([]query.Value{query.StringValue("x")})))
+		run(t, query.Call("MONGO_ELEM_MATCH", query.Field("a"), pred, query.Lit(query.BoolValue(true))), []string{"d1"})
+	})
+	t.Run("raw_all_string_match", func(t *testing.T) {
+		run(t, query.Call("MONGO_ALL", query.Field("vals"), query.Lit(query.ArrayValue([]query.Value{query.StringValue("x")}))), []string{"d1"})
+	})
+	t.Run("raw_all_decimal128_int_and_float_eq", func(t *testing.T) {
+		run(t, query.Call("MONGO_ALL", query.Field("vals"), query.Lit(query.ArrayValue([]query.Value{query.Int64Value(10), query.StringValue("x")}))), []string{"d1"})
+		run(t, query.Call("MONGO_ALL", query.Field("vals"), query.Lit(query.ArrayValue([]query.Value{query.Float64Value(10.5), query.StringValue("y")}))), []string{"d2"})
+	})
+	t.Run("raw_all_missing_null", func(t *testing.T) {
+		run(t, query.Call("MONGO_ALL", query.Field("vals"), query.Lit(query.ArrayValue([]query.Value{query.NullValue()}))), []string{"d3"})
+	})
+	t.Run("raw_all_dotted_path", func(t *testing.T) {
+		pathExpr := query.Call("MONGO_PATH", query.Field("_doc"), query.Lit(query.StringValue("nested.vals")))
+		run(t, query.Call("MONGO_ALL", pathExpr, query.Lit(query.ArrayValue([]query.Value{query.StringValue("x")}))), []string{"d3"})
+	})
+}

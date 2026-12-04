@@ -243,7 +243,7 @@ func Compile(col *collections.Collection, resolver CollectionResolver, plan Quer
 		case ExprFunc:
 			isBSON := isBSONDocFormat(col.StorageLayoutSummary().DocumentFormat)
 			if metaArgNeedsFullDoc(e, cp.opts.Params) ||
-				(isBSON && (mongoTypeNeedsFullDoc(e, cp.opts.Params) || mongoModUsesRawBSON(e) || mongoElemMatchUsesRawBSON(e, cp.opts.Params))) {
+				(isBSON && (mongoTypeNeedsFullDoc(e, cp.opts.Params) || mongoModUsesRawBSON(e) || mongoAllUsesRawBSON(e) || mongoElemMatchUsesRawBSON(e, cp.opts.Params))) {
 				cp.needsFullDoc = true
 			}
 			if isBSON && len(e.Args) >= 2 && e.Args[0] != nil && e.Args[0].Kind == ExprFieldRef && isMongoRawTargetField(e.Args[0].Path) {
@@ -256,6 +256,10 @@ func Compile(col *collections.Collection, resolver CollectionResolver, plan Quer
 						for _, a := range e.Args[1:] {
 							discoverFields(a)
 						}
+						return
+					}
+					if mongoAllUsesRawBSON(e) {
+						discoverFields(e.Args[1])
 						return
 					}
 					if mongoElemMatchUsesRawBSON(e, cp.opts.Params) {
@@ -878,7 +882,7 @@ func exprNeedsFullDoc(e *Expr, docFmt collections.DocumentFormat, params []Value
 		return exprNeedsFullDoc(e.Child, docFmt, params)
 	case ExprFunc:
 		if metaArgNeedsFullDoc(e, params) ||
-			(isBSONDocFormat(docFmt) && (mongoTypeNeedsFullDoc(e, params) || mongoModUsesRawBSON(e) || mongoElemMatchUsesRawBSON(e, params))) {
+			(isBSONDocFormat(docFmt) && (mongoTypeNeedsFullDoc(e, params) || mongoModUsesRawBSON(e) || mongoAllUsesRawBSON(e) || mongoElemMatchUsesRawBSON(e, params))) {
 			return true
 		}
 		for _, a := range e.Args {
@@ -1770,6 +1774,10 @@ func (cp *CompiledPlan) tryPlanLateMaterializedTopN() bool {
 					for _, a := range e.Args[1:] {
 						discoverScanFields(a)
 					}
+					return
+				}
+				if mongoAllUsesRawBSON(e) {
+					discoverScanFields(e.Args[1])
 					return
 				}
 				if mongoElemMatchUsesRawBSON(e, cp.opts.Params) {

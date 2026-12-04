@@ -5179,3 +5179,139 @@ func TestMongoGatewayAggregateReviewFixesRound53(t *testing.T) {
 		}
 	})
 }
+
+func TestMongoGatewayAggregateReviewFixesRound54(t *testing.T) {
+	_, client, cleanup := startOfficialDriverServerWithOptions(t, collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	assertFindAggParity := func(t *testing.T, coll *mongo.Collection, filter bson.D, wantIDs []string) {
+		t.Helper()
+		findCur, err := coll.Find(ctx, filter, options.Find().SetSort(bson.D{{Key: "_id", Value: int32(1)}}))
+		if err != nil {
+			t.Fatalf("Find: %v", err)
+		}
+		var findRows []bson.M
+		if err := findCur.All(ctx, &findRows); err != nil {
+			t.Fatalf("Find.All: %v", err)
+		}
+		gotFind := make([]string, len(findRows))
+		for i, r := range findRows {
+			gotFind[i] = r["_id"].(string)
+		}
+		if len(gotFind) != len(wantIDs) {
+			t.Fatalf("Find got %v, want %v", gotFind, wantIDs)
+		}
+		for i := range wantIDs {
+			if gotFind[i] != wantIDs[i] {
+				t.Fatalf("Find got %v, want %v", gotFind, wantIDs)
+			}
+		}
+
+		aggCur, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$match", Value: filter}},
+			{{Key: "$sort", Value: bson.D{{Key: "_id", Value: int32(1)}}}},
+			{{Key: "$limit", Value: int32(5)}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate: %v", err)
+		}
+		var aggRows []bson.M
+		if err := aggCur.All(ctx, &aggRows); err != nil {
+			t.Fatalf("Aggregate.All: %v", err)
+		}
+		gotAgg := make([]string, len(aggRows))
+		for i, r := range aggRows {
+			gotAgg[i] = r["_id"].(string)
+		}
+		if len(gotAgg) != len(wantIDs) {
+			t.Fatalf("Aggregate got %v, want %v", gotAgg, wantIDs)
+		}
+		for i := range wantIDs {
+			if gotAgg[i] != wantIDs[i] {
+				t.Fatalf("Aggregate got %v, want %v", gotAgg, wantIDs)
+			}
+		}
+	}
+
+	t.Run("DocElemMatchDecimal128ModAndType", func(t *testing.T) {
+		coll := client.Database("r54agg").Collection("doc_em_dec")
+		dec10, err := bson.ParseDecimal128("10")
+		if err != nil {
+			t.Fatalf("ParseDecimal128(10): %v", err)
+		}
+		dec11, err := bson.ParseDecimal128("11")
+		if err != nil {
+			t.Fatalf("ParseDecimal128(11): %v", err)
+		}
+		docs := []any{
+			bson.D{{Key: "_id", Value: "d1"}, {Key: "a", Value: bson.A{bson.D{{Key: "n", Value: dec10}, {Key: "k", Value: int32(1)}}}}},
+			bson.D{{Key: "_id", Value: "d2"}, {Key: "a", Value: bson.A{bson.D{{Key: "n", Value: dec11}, {Key: "k", Value: int32(2)}}}}},
+			bson.D{{Key: "_id", Value: "d3"}, {Key: "a", Value: bson.A{bson.D{{Key: "x", Value: bson.D{{Key: "n", Value: dec10}}}}}}},
+		}
+		if _, err := coll.InsertMany(ctx, docs); err != nil {
+			t.Fatalf("InsertMany: %v", err)
+		}
+
+		t.Run("mod", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "n", Value: bson.D{{Key: "$mod", Value: bson.A{int32(5), int32(0)}}}}}}}}}, []string{"d1"})
+		})
+		t.Run("type_decimal", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "n", Value: bson.D{{Key: "$type", Value: "decimal"}}}}}}}}, []string{"d1", "d2"})
+		})
+		t.Run("type_string_no_error", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "n", Value: bson.D{{Key: "$type", Value: "string"}}}}}}}}, nil)
+		})
+		t.Run("mod_and_eq", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "n", Value: bson.D{{Key: "$mod", Value: bson.A{int32(5), int32(0)}}}}, {Key: "k", Value: int32(1)}}}}}}, []string{"d1"})
+		})
+		t.Run("dotted_mod", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "x.n", Value: bson.D{{Key: "$mod", Value: bson.A{int32(5), int32(0)}}}}}}}}}, []string{"d3"})
+		})
+		t.Run("dotted_type_decimal", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "x.n", Value: bson.D{{Key: "$type", Value: "decimal"}}}}}}}}, []string{"d3"})
+		})
+	})
+
+	t.Run("PlainAllWithDecimal128Sibling", func(t *testing.T) {
+		coll := client.Database("r54agg").Collection("all_dec")
+		dec10, err := bson.ParseDecimal128("10")
+		if err != nil {
+			t.Fatalf("ParseDecimal128(10): %v", err)
+		}
+		dec20, err := bson.ParseDecimal128("20")
+		if err != nil {
+			t.Fatalf("ParseDecimal128(20): %v", err)
+		}
+		docs := []any{
+			bson.D{{Key: "_id", Value: "d1"}, {Key: "a", Value: bson.A{dec10, "x"}}},
+			bson.D{{Key: "_id", Value: "d2"}, {Key: "a", Value: bson.A{dec10, "y"}}},
+			bson.D{{Key: "_id", Value: "d3"}, {Key: "a", Value: bson.A{dec20, "x", "z"}}},
+			bson.D{{Key: "_id", Value: "d4"}, {Key: "nested", Value: bson.D{{Key: "a", Value: bson.A{dec10, "x"}}}}},
+		}
+		if _, err := coll.InsertMany(ctx, docs); err != nil {
+			t.Fatalf("InsertMany: %v", err)
+		}
+
+		t.Run("all_string_match", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$all", Value: bson.A{"x"}}}}}, []string{"d1", "d3"})
+		})
+		t.Run("all_string_nomatch", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$all", Value: bson.A{"w"}}}}}, nil)
+		})
+		t.Run("all_numeric_and_string", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$all", Value: bson.A{int32(10), "x"}}}}}, []string{"d1"})
+		})
+		t.Run("all_multi_string", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$all", Value: bson.A{"x", "z"}}}}}, []string{"d3"})
+		})
+		t.Run("all_dotted", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "nested.a", Value: bson.D{{Key: "$all", Value: bson.A{"x"}}}}}, []string{"d4"})
+		})
+		t.Run("all_decimal_target_fallback", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$all", Value: bson.A{dec10}}}}}, []string{"d1", "d2"})
+		})
+	})
+}
