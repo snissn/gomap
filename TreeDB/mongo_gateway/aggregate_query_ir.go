@@ -585,6 +585,30 @@ func (s *Server) compileMongoAggregatePipeline(
 					}
 				}
 			}
+			if hasProject && hasGroup {
+				if sortElems, sErr := sortDoc.Elements(); sErr == nil {
+					var vis map[string]struct{}
+					if compiled.postGroupProject {
+						vis = make(map[string]struct{}, len(compiled.projectCols)+1)
+						for _, c := range compiled.projectCols {
+							vis[c] = struct{}{}
+						}
+						if compiled.includeID {
+							vis["_id"] = struct{}{}
+						}
+					}
+					for _, se := range sortElems {
+						k := se.Key()
+						if compiled.postGroupProject {
+							if _, ok := vis[k]; !ok {
+								return nil, fmt.Errorf("Mongo gateway aggregate does not support $sort on field %q removed by preceding post-group $project", k)
+							}
+						} else if _, excl := compiled.excludedFields[k]; excl {
+							return nil, fmt.Errorf("Mongo gateway aggregate does not support $sort on field %q excluded by preceding post-group $project", k)
+						}
+					}
+				}
+			}
 			if sortElems, sErr := sortDoc.Elements(); sErr == nil {
 				if compiled.sortKeys == nil {
 					compiled.sortKeys = make(map[string]struct{}, len(sortElems))
@@ -1343,6 +1367,9 @@ func parseSortStageToOrderBy(doc wire.Document, compiled *compiledMongoAggregate
 		}
 		desc := dir == -1
 		field := elem.Key()
+		if strings.Contains(field, ".") {
+			return nil, fmt.Errorf("Mongo gateway aggregate does not support dotted $sort key %q", field)
+		}
 		if compiled.hasGroup && compiled.groupIDKind == groupIDSingle && field == "_id" {
 			field = "__treedb_group_id"
 		}

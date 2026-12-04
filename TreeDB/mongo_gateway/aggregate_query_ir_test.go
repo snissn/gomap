@@ -3101,3 +3101,50 @@ func TestMongoGatewayAggregateReviewFixesRound17(t *testing.T) {
 		}
 	})
 }
+
+func TestMongoGatewayAggregateReviewFixesRound18(t *testing.T) {
+	_, client, cleanup := startOfficialDriverServerWithOptions(t, collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	// 1. Dotted $sort key traversing arrays is explicitly rejected instead of sorting as missing.
+	t.Run("RejectDottedSortKey", func(t *testing.T) {
+		coll := client.Database("r18agg").Collection("dotsort")
+		if _, err := coll.InsertMany(ctx, []any{
+			bson.D{{Key: "_id", Value: "1"}, {Key: "items", Value: bson.A{bson.D{{Key: "sku", Value: "b"}}}}, {Key: "rank", Value: int32(1)}},
+			bson.D{{Key: "_id", Value: "2"}, {Key: "items", Value: bson.A{bson.D{{Key: "sku", Value: "a"}}}}, {Key: "rank", Value: int32(2)}},
+		}); err != nil {
+			t.Fatalf("InsertMany: %v", err)
+		}
+		if _, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$set", Value: bson.D{{Key: "z", Value: int32(1)}}}},
+			{{Key: "$sort", Value: bson.D{{Key: "items.sku", Value: int32(1)}, {Key: "rank", Value: int32(1)}}}},
+		}); err == nil {
+			t.Fatalf("expected error for dotted $sort key items.sku, got nil")
+		}
+	})
+
+	// 2. $sort on a field removed by a preceding post-group $project is explicitly rejected.
+	t.Run("RejectSortOnRemovedPostGroupProjectField", func(t *testing.T) {
+		coll := client.Database("r18agg").Collection("pgrm")
+		if _, err := coll.InsertMany(ctx, []any{
+			bson.D{{Key: "_id", Value: "1"}, {Key: "x", Value: int32(2)}, {Key: "y", Value: int32(1)}},
+			bson.D{{Key: "_id", Value: "2"}, {Key: "x", Value: int32(1)}, {Key: "y", Value: int32(2)}},
+		}); err != nil {
+			t.Fatalf("InsertMany: %v", err)
+		}
+		if _, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$group", Value: bson.D{
+				{Key: "_id", Value: "$x"},
+				{Key: "s", Value: bson.D{{Key: "$sum", Value: "$x"}}},
+				{Key: "y", Value: bson.D{{Key: "$sum", Value: "$y"}}},
+			}}},
+			{{Key: "$project", Value: bson.D{{Key: "_id", Value: int32(0)}, {Key: "y", Value: int32(1)}}}},
+			{{Key: "$sort", Value: bson.D{{Key: "s", Value: int32(1)}, {Key: "y", Value: int32(1)}}}},
+		}); err == nil {
+			t.Fatalf("expected error for $sort on field removed by post-group $project, got nil")
+		}
+	})
+}
