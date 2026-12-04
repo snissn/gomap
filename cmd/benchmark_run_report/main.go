@@ -3165,6 +3165,7 @@ func renderMongoFullSweep(b *strings.Builder, rows []mongoSummaryRow) {
 	}
 	b.WriteString("</div></div>")
 	renderMongoTier1Section(b, rows)
+	renderMongoTier2Section(b, rows)
 	for _, idx := range indexes {
 		indexLabel := indexCountTitleLabel(idx)
 		throughputRows := mongoOperationThroughputRows(rows, idx, true)

@@ -127,6 +127,8 @@ type config struct {
 	ProfileHeapGC                                 bool
 	Tier1Phases                                   []string
 	Tier1Ops                                      int
+	Tier2Phases                                   []string
+	Tier2Ops                                      int
 	Timeout                                       time.Duration
 	PhaseMaxDuration                              time.Duration
 	PhaseMinOps                                   int
@@ -699,6 +701,9 @@ func parseConfig(args []string) (config, error) {
 	var tier1PhasesRaw string
 	fs.StringVar(&tier1PhasesRaw, "tier1-phases", "", "comma-separated Tier 1 compatibility benchmark phases (baseline, all, or specific phase names)")
 	fs.IntVar(&cfg.Tier1Ops, "tier1-ops", 2000, "operations per Tier 1 compatibility benchmark phase when -tier1-phases is set")
+	var tier2PhasesRaw string
+	fs.StringVar(&tier2PhasesRaw, "tier2-phases", "", "comma-separated Tier 2 query predicate benchmark phases (baseline, all, or specific phase names)")
+	fs.IntVar(&cfg.Tier2Ops, "tier2-ops", 500, "operations per Tier 2 query predicate benchmark phase when -tier2-phases is set")
 	fs.DurationVar(&cfg.Timeout, "timeout", 10*time.Minute, "overall benchmark timeout")
 	fs.DurationVar(&cfg.PhaseMaxDuration, "phase-max-duration", 0, "soft wall-clock cap for steady-state non-load RPC phases (0 disables)")
 	fs.IntVar(&cfg.PhaseMinOps, "phase-min-ops", 1000, "minimum completed operations before -phase-max-duration stops a phase")
@@ -742,6 +747,14 @@ func parseConfig(args []string) (config, error) {
 	cfg.Tier1Phases = tier1Phases
 	if cfg.Tier1Ops < 0 {
 		return config{}, errors.New("-tier1-ops must be >= 0")
+	}
+	tier2Phases, err := parseTier2Phases(tier2PhasesRaw)
+	if err != nil {
+		return config{}, err
+	}
+	cfg.Tier2Phases = tier2Phases
+	if cfg.Tier2Ops < 0 {
+		return config{}, errors.New("-tier2-ops must be >= 0")
 	}
 	mongoWriteConcern, err := parseMongoWriteConcern(cfg.MongoWriteConcern)
 	if err != nil {
@@ -1625,7 +1638,7 @@ func openTreeDBTarget(ctx context.Context, cfg config) (*benchTarget, error) {
 		nativeServer = nativewire.NewServer(nativewire.ServerOptions{
 			Collections:      manager,
 			Backend:          db,
-			MaxScanDocuments: max(1, cfg.Documents, cfg.Tier1Ops, 2000),
+			MaxScanDocuments: max(1, cfg.Documents, cfg.Tier1Ops, cfg.Tier2Ops, 2000),
 		})
 	}
 
@@ -2551,6 +2564,14 @@ func runBenchmark(ctx context.Context, cfg config, target *benchTarget, profiler
 		result.Phases = append(result.Phases, tier1Results...)
 	}
 
+	if len(cfg.Tier2Phases) > 0 {
+		tier2Results, err := runTier2BenchmarkPhases(ctx, cfg, target, profiler, coll)
+		if err != nil {
+			return nil, err
+		}
+		result.Phases = append(result.Phases, tier2Results...)
+	}
+
 	if cfg.Deletes > 0 {
 		deletePhase, err := measureTreeDBProfiledPhaseWithBudget(target, profiler, cfg, "id_delete_one", cfg.Deletes, func(sample func(time.Duration), shouldStop func() bool) error {
 			for i := 0; i < cfg.Deletes; i++ {
@@ -2774,6 +2795,14 @@ func runDirectTreeDBBenchmark(ctx context.Context, cfg config, target *benchTarg
 			return nil, err
 		}
 		result.Phases = append(result.Phases, tier1Results...)
+	}
+
+	if len(cfg.Tier2Phases) > 0 {
+		tier2Results, err := runTier2DirectPhases(ctx, cfg, target, profiler)
+		if err != nil {
+			return nil, err
+		}
+		result.Phases = append(result.Phases, tier2Results...)
 	}
 
 	if cfg.Deletes > 0 {
