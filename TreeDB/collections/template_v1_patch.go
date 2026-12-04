@@ -2799,6 +2799,11 @@ func (c *Collection) updateTemplateV1PatchValidated(docID []byte, patches []Temp
 			if err := validateTemplateV1PatchesAgainstRowSchema(patches, schema); err != nil {
 				return false, false, TemplateV1PatchStats{}, err
 			}
+			var canonErr error
+			patches, canonErr = canonicalizeRowSchemaBytesPatches(patches, schema)
+			if canonErr != nil {
+				return false, false, TemplateV1PatchStats{}, canonErr
+			}
 		}
 	}
 	if c.nativeJSON == nil {
@@ -2827,10 +2832,25 @@ func (c *Collection) updateTemplateV1PatchBatchValidated(items []TemplateV1Patch
 	}
 	if !prevalidated {
 		if schema := c.currentMeta().Options.RowSchema; schema != nil {
+			var clonedItems []TemplateV1PatchBatchItem
 			for i := range items {
 				if err := validateTemplateV1PatchesAgainstRowSchema(items[i].Patches, schema); err != nil {
 					return nil, TemplateV1PatchStats{}, err
 				}
+				canonPatches, canonErr := canonicalizeRowSchemaBytesPatches(items[i].Patches, schema)
+				if canonErr != nil {
+					return nil, TemplateV1PatchStats{}, canonErr
+				}
+				if len(canonPatches) > 0 && len(items[i].Patches) > 0 && &canonPatches[0] != &items[i].Patches[0] {
+					if clonedItems == nil {
+						clonedItems = make([]TemplateV1PatchBatchItem, len(items))
+						copy(clonedItems, items)
+					}
+					clonedItems[i].Patches = canonPatches
+				}
+			}
+			if clonedItems != nil {
+				items = clonedItems
 			}
 		}
 	}

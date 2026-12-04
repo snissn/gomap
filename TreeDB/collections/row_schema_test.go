@@ -2037,3 +2037,90 @@ func TestEngineRowAndHybridPreparedInsertBatchOwnedEnforcesRowSchema(t *testing.
 		})
 	}
 }
+
+func TestEngineRowBytesUniqueIndexCanonicalizesAcrossAPIs(t *testing.T) {
+	_, mgr := openRowSchemaTestDB(t)
+	opts, err := NewRowCollectionOptionsWithSchema(DocumentFormatTemplateV1, &RowSchema{
+		Columns: []RowColumnDef{
+			{Name: "v", Type: RowColBytes, Nullable: false},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewRowCollectionOptionsWithSchema: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name:    "bytes_uniq",
+		Options: opts,
+		Indexes: []IndexDefinition{
+			{Name: "idx_v", Field: "v", ValueType: IndexValueString, Unique: true},
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("bytes_uniq")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	// 1. Insert raw bytes "abc" via InsertRowBatch.
+	if _, err := col.InsertRowBatch([][]byte{[]byte("r1")}, [][]RowValue{{RowBytes([]byte("abc"))}}); err != nil {
+		t.Fatalf("InsertRowBatch r1: %v", err)
+	}
+
+	// 2. Inserting equivalent base64 JSON {"v":"YWJj"} via InsertBatch must fail unique constraint.
+	var enc TemplateV1Encoder
+	dupRaw, err := enc.EncodeDocument([]string{"v"}, []any{"YWJj"})
+	if err != nil {
+		t.Fatalf("EncodeJSON dup: %v", err)
+	}
+	if _, err := col.InsertBatchWithTemplateV1Encoder([][]byte{[]byte("r2")}, [][]byte{dupRaw}, &enc); err == nil {
+		t.Fatalf("expected unique conflict when inserting base64-encoded duplicate bytes via JSON/TD1I")
+	}
+
+	// 3. Inserting distinct base64 JSON {"v":"ZGVm"} ("def") must succeed and index raw "def".
+	defRaw, err := enc.EncodeDocument([]string{"v"}, []any{"ZGVm"})
+	if err != nil {
+		t.Fatalf("EncodeJSON def: %v", err)
+	}
+	if _, err := col.InsertBatchWithTemplateV1Encoder([][]byte{[]byte("r3")}, [][]byte{defRaw}, &enc); err != nil {
+		t.Fatalf("InsertBatchWithTemplateV1Encoder r3: %v", err)
+	}
+	ids, err := col.FindByIndexValue("idx_v", "def")
+	if err != nil {
+		t.Fatalf("FindByIndexValue def: %v", err)
+	}
+	if len(ids) != 1 || string(ids[0]) != "r3" {
+		t.Fatalf("FindByIndexValue(def) = %q, want [r3]", ids)
+	}
+	got3, found3, err := col.GetRow([]byte("r3"), nil)
+	if err != nil || !found3 || string(got3[0].Bytes) != "def" {
+		t.Fatalf("GetRow r3 = (%+v, %v, %v), want def", got3, found3, err)
+	}
+
+	// 4. Patching r3 to base64 "YWJj" ("abc") via UpdateTemplateV1Patch or MutateDocument must fail unique constraint.
+	if _, _, _, err := col.UpdateTemplateV1Patch([]byte("r3"), []TemplateV1FieldPatch{PatchSetString("v", "YWJj")}); err == nil {
+		t.Fatalf("expected unique conflict on UpdateTemplateV1Patch(PatchSetString base64 dup)")
+	}
+	if _, err := col.MutateDocument([]byte("r3"), DocumentMutation{
+		Ops: []FieldMutation{{Op: FieldOpSet, Path: "v", Value: FieldString("YWJj")}},
+	}, MutateOptions{}); err == nil {
+		t.Fatalf("expected unique conflict on MutateDocument(Set base64 dup)")
+	}
+
+	// 5. Patching r3 to distinct base64 "Z2hp" ("ghi") must succeed and index raw "ghi".
+	if matched, modified, _, err := col.UpdateTemplateV1Patch([]byte("r3"), []TemplateV1FieldPatch{PatchSetString("v", "Z2hp")}); err != nil || !matched || !modified {
+		t.Fatalf("UpdateTemplateV1Patch ghi: matched=%v modified=%v err=%v", matched, modified, err)
+	}
+	ids, err = col.FindByIndexValue("idx_v", "ghi")
+	if err != nil || len(ids) != 1 || string(ids[0]) != "r3" {
+		t.Fatalf("FindByIndexValue(ghi) = (%q, %v), want [r3]", ids, err)
+	}
+	oldIDs, err := col.FindByIndexValue("idx_v", "def")
+	if err != nil || len(oldIDs) != 0 {
+		t.Fatalf("FindByIndexValue(def) after patch = (%q, %v), want []", oldIDs, err)
+	}
+	got3, found3, err = col.GetRow([]byte("r3"), nil)
+	if err != nil || !found3 || string(got3[0].Bytes) != "ghi" {
+		t.Fatalf("GetRow r3 after patch = (%+v, %v, %v), want ghi", got3, found3, err)
+	}
+}

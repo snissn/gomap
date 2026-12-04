@@ -1058,14 +1058,25 @@ func validateTemplateV1DocumentsAgainstRowSchema(documents [][]byte, schema *Row
 			}
 		}
 		pos := 0
+		needsBytesRewrite := false
 		for _, colIdx := range lastSlotToCol {
 			col := compiled.schema.Columns[colIdx]
+			if col.Type == RowColBytes && pos < len(fieldValues) && fieldValues[pos] == templateV1KindString {
+				needsBytesRewrite = true
+			}
 			if err := validateTD1DValueAgainstRowColumn(col, fieldValues, &pos, resolver); err != nil {
 				return fmt.Errorf("collections: row_schema document[%d] column %q: %w", docIdx, col.Name, err)
 			}
 		}
 		if pos != len(fieldValues) {
 			return errors.New("collections: trailing template-v1 bytes")
+		}
+		if needsBytesRewrite {
+			rewritten, err := canonicalizeRowSchemaBytesSlots(root, lastSlotToCol, compiled, fieldValues, resolver)
+			if err != nil {
+				return fmt.Errorf("collections: row_schema document[%d]: %w", docIdx, err)
+			}
+			documents[docIdx] = rewritten
 		}
 	}
 	return nil
@@ -1619,4 +1630,110 @@ func validateDocumentMutationAgainstRowSchema(mut DocumentMutation, schema *RowS
 		}
 	}
 	return nil
+}
+
+// canonicalizeRowSchemaBytesSlots rewrites any base64-encoded templateV1KindString
+// slot belonging to a RowColBytes column into canonical templateV1KindBytes so
+// stored documents and secondary/unique index keys are identical regardless of
+// whether rows were inserted via InsertRowBatch or JSON/template-v1 APIs.
+func canonicalizeRowSchemaBytesSlots(root templateV1ObjectRef, slotToCol []int, compiled *compiledRowSchema, fieldValues []byte, resolver templateV1Resolver) ([]byte, error) {
+	fieldCount := len(slotToCol)
+	var offsets []int
+	if root.slotted && fieldCount > 1 {
+		offsets = make([]int, fieldCount-1)
+	}
+	valBuf := make([]byte, 0, len(fieldValues))
+	pos := 0
+	for slotIdx, colIdx := range slotToCol {
+		if root.slotted && slotIdx > 0 {
+			offsets[slotIdx-1] = len(valBuf)
+		}
+		start := pos
+		col := compiled.schema.Columns[colIdx]
+		if col.Type == RowColBytes && start < len(fieldValues) && fieldValues[start] == templateV1KindString {
+			pos++
+			n, err := readTemplateV1Uvarint(fieldValues, &pos)
+			if err != nil || n > uint64(len(fieldValues)-pos) {
+				return nil, errors.New("malformed template-v1 base64 bytes string")
+			}
+			b64 := fieldValues[pos : pos+int(n)]
+			pos += int(n)
+			decoded := make([]byte, base64.StdEncoding.DecodedLen(len(b64)))
+			decN, err := base64.StdEncoding.Decode(decoded, b64)
+			if err != nil {
+				return nil, fmt.Errorf("column %q invalid base64: %w", col.Name, err)
+			}
+			valBuf = append(valBuf, templateV1KindBytes)
+			valBuf = appendTemplateV1Uvarint(valBuf, uint64(decN))
+			valBuf = append(valBuf, decoded[:decN]...)
+			continue
+		}
+		if err := skipTemplateV1Value(fieldValues, &pos, resolver); err != nil {
+			return nil, err
+		}
+		valBuf = append(valBuf, fieldValues[start:pos]...)
+	}
+	out := make([]byte, 0, len(templateV1StoredMagic)+16+len(valBuf))
+	out = append(out, templateV1StoredMagic...)
+	if root.slotted {
+		out = append(out, td1sSlottedRootSentinel)
+		out = appendTemplateV1Uvarint(out, root.templateID)
+		out = td1sAppendSlottedPayload(out, fieldCount, offsets, valBuf)
+	} else {
+		out = appendTemplateV1Uvarint(out, root.templateID)
+		out = append(out, valBuf...)
+	}
+	return out, nil
+}
+
+// canonicalizeRowSchemaBytesPatches rewrites validated base64 string $set
+// patches targeting RowColBytes columns to native PatchSetBytes so native
+// template-v1 splices store and index canonical raw bytes.
+func canonicalizeRowSchemaBytesPatches(patches []TemplateV1FieldPatch, schema *RowSchema) ([]TemplateV1FieldPatch, error) {
+	if schema == nil || len(patches) == 0 {
+		return patches, nil
+	}
+	needsClone := false
+	for i := range patches {
+		p := patches[i]
+		if p.Op != TemplateV1PatchSet || p.Value.Kind != TemplateV1PatchValueString {
+			continue
+		}
+		for _, col := range schema.Columns {
+			if col.Name == p.Path && col.Type == RowColBytes {
+				needsClone = true
+				break
+			}
+		}
+		if needsClone {
+			break
+		}
+	}
+	if !needsClone {
+		return patches, nil
+	}
+	out := make([]TemplateV1FieldPatch, len(patches))
+	copy(out, patches)
+	for i := range out {
+		p := out[i]
+		if p.Op != TemplateV1PatchSet || p.Value.Kind != TemplateV1PatchValueString {
+			continue
+		}
+		isBytesCol := false
+		for _, col := range schema.Columns {
+			if col.Name == p.Path && col.Type == RowColBytes {
+				isBytesCol = true
+				break
+			}
+		}
+		if !isBytesCol {
+			continue
+		}
+		decoded, err := base64.StdEncoding.DecodeString(p.Value.Str)
+		if err != nil {
+			return nil, fmt.Errorf("collections: row_schema patch column %q invalid base64: %w", p.Path, err)
+		}
+		out[i] = PatchSetBytes(p.Path, decoded)
+	}
+	return out, nil
 }
