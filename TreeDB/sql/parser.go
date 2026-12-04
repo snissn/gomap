@@ -1186,6 +1186,45 @@ func (p *parser) parseFuncCall() (Expr, error) {
 	if _, err := p.expect(TokLParen); err != nil {
 		return nil, err
 	}
+	if name == "EXTRACT" && p.peekToken().Kind == TokFrom {
+		var field string
+		switch {
+		case p.cur.Kind == TokIdent || p.cur.Kind == TokQuotedIdent || isSoftIdentKeyword(p.cur.Kind):
+			var err error
+			field, err = p.expectIdent()
+			if err != nil {
+				return nil, err
+			}
+		case p.cur.Kind == TokString:
+			field = unescapeSQLQuote(p.cur.Raw, '\'')
+			p.advance()
+		default:
+			return nil, fmt.Errorf("%w: expected date/time field in EXTRACT(... FROM ...) at offset %d", ErrSyntax, p.cur.Pos)
+		}
+		if _, err := p.expect(TokFrom); err != nil {
+			return nil, err
+		}
+		if p.cur.Kind == TokSelect || p.cur.Kind == TokWith {
+			return nil, fmt.Errorf("%w: subqueries inside function arguments are not supported", ErrUnsupportedSQL)
+		}
+		arg, err := p.parseExpr()
+		if err != nil {
+			return nil, err
+		}
+		if _, err := p.expect(TokRParen); err != nil {
+			return nil, err
+		}
+		if p.cur.Kind == TokOver {
+			return nil, fmt.Errorf("%w: window functions (OVER) are not supported", ErrUnsupportedSQL)
+		}
+		return &FuncExpr{
+			Name: "EXTRACT",
+			Args: []Expr{
+				&LiteralExpr{Val: query.StringValue(strings.ToLower(field))},
+				arg,
+			},
+		}, nil
+	}
 	fn := &FuncExpr{Name: name}
 	if p.cur.Kind == TokStar {
 		fn.Star = true
