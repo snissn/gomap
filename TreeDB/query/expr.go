@@ -2,6 +2,7 @@ package query
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -1575,8 +1576,10 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 		}
 		var docVal Value
 		var err error
+		isRawBSON := false
 		if ce.args[0].kind == ExprFieldRef && ce.args[0].slotIdx == specialSlotDoc && meta.DocFormat == collections.DocumentFormatBSON && len(meta.Document) > 0 {
 			docVal = BytesValue(meta.Document)
+			isRawBSON = true
 		} else {
 			docVal, err = ce.args[0].Eval(tuple, meta, arena, semantics)
 			if err != nil {
@@ -1599,7 +1602,7 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 			}
 			pathParts = strings.Split(p, ".")
 		}
-		return evalMongoPathValue(docVal, pathParts, arena, ce.fn == fnMongoPath)
+		return evalMongoPathValue(docVal, pathParts, arena, ce.fn == fnMongoPath, isRawBSON)
 
 	case fnMeta:
 		if len(ce.args) != 1 {
@@ -1809,7 +1812,7 @@ func parseJSONParserValueOpts(raw []byte, dt jsonparser.ValueType, arena *ByteAr
 	}
 }
 
-func evalMongoPathValue(docVal Value, parts []string, arena *ByteArena, flattenLeafArrays bool) (Value, error) {
+func evalMongoPathValue(docVal Value, parts []string, arena *ByteArena, flattenLeafArrays, isRawBSON bool) (Value, error) {
 	if len(parts) == 0 {
 		return docVal, nil
 	}
@@ -1819,16 +1822,19 @@ func evalMongoPathValue(docVal Value, parts []string, arena *ByteArena, flattenL
 		if len(raw) == 0 {
 			return MissingValue(), nil
 		}
-		if raw[0] == '{' || raw[0] == '[' {
-			dt := jsonparser.Object
-			if raw[0] == '[' {
-				dt = jsonparser.Array
+		if !isRawBSON {
+			isBSONFramed := len(raw) >= 5 && raw[len(raw)-1] == 0 && int(binary.LittleEndian.Uint32(raw[:4])) == len(raw) && bson.Raw(raw).Validate() == nil
+			if !isBSONFramed && (raw[0] == '{' || raw[0] == '[') {
+				dt := jsonparser.Object
+				if raw[0] == '[' {
+					dt = jsonparser.Array
+				}
+				parsed, err := parseExtJSONParserValue(raw, dt, arena)
+				if err != nil {
+					return MissingValue(), nil
+				}
+				return evalMongoPathValue(parsed, parts, arena, flattenLeafArrays, false)
 			}
-			parsed, err := parseExtJSONParserValue(raw, dt, arena)
-			if err != nil {
-				return MissingValue(), nil
-			}
-			return evalMongoPathValue(parsed, parts, arena, flattenLeafArrays)
 		}
 		var out []Value
 		traversedArray := false

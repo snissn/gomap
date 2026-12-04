@@ -3692,3 +3692,49 @@ func TestMongoGatewayAggregateReviewFixesRound26(t *testing.T) {
 		}
 	})
 }
+
+func TestMongoGatewayAggregateReviewFixesRound27(t *testing.T) {
+	_, client, cleanup := startOfficialDriverServerWithOptions(t, collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	// Dotted $match on raw BSON documents whose byte lengths are 91 (0x5b '[') and 123 (0x7b '{').
+	coll := client.Database("r27agg").Collection("lenbson")
+	var docs []any
+	for padLen := 1; padLen <= 120; padLen++ {
+		d := bson.D{
+			{Key: "_id", Value: fmt.Sprintf("p%03d", padLen)},
+			{Key: "a", Value: bson.D{{Key: "x", Value: int32(7)}}},
+			{Key: "pad", Value: strings.Repeat("p", padLen)},
+		}
+		raw, err := bson.Marshal(d)
+		if err != nil {
+			t.Fatalf("Marshal: %v", err)
+		}
+		if len(raw) == 91 || len(raw) == 123 {
+			docs = append(docs, d)
+		}
+	}
+	if len(docs) < 2 {
+		t.Fatalf("expected both 91-byte and 123-byte BSON test docs, got %d", len(docs))
+	}
+	if _, err := coll.InsertMany(ctx, docs); err != nil {
+		t.Fatalf("InsertMany: %v", err)
+	}
+	cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+		{{Key: "$match", Value: bson.D{{Key: "a.x", Value: int32(7)}}}},
+		{{Key: "$set", Value: bson.D{{Key: "z", Value: int32(1)}}}},
+	})
+	if err != nil {
+		t.Fatalf("Aggregate: %v", err)
+	}
+	var rows []bson.M
+	if err := cur.All(ctx, &rows); err != nil {
+		t.Fatalf("All: %v", err)
+	}
+	if len(rows) != len(docs) {
+		t.Fatalf("got %d rows, want %d (both 91-byte and 123-byte BSON docs)", len(rows), len(docs))
+	}
+}
