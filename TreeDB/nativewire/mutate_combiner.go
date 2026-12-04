@@ -92,11 +92,11 @@ func (c *nativewireMutateCombiner) run(s *Server, req mutateCombineRequest) (mut
 	lane := c.lanes[key]
 	recent, hasRecent := c.recent[key]
 	// Fast single-writer bypass: when no lane is active, only one request is in
-	// flight on the server, and there is no fresh sustained slow-wave
+	// flight on the server, and there is no fresh sustained durable slow-wave
 	// multi-writer history, run directly on the caller goroutine with zero
 	// combiner overhead.
 	if lane == nil && s.inFlight.Load() <= 1 {
-		if !hasRecent || recent.recentMaxBatch <= 1 || recent.consecutiveSlow < 2 || time.Since(recent.lastWaveEnd) > mutateCombinerRecentTTL {
+		if !mutateCombineUsesDurableSync(s, req.ack) || !hasRecent || recent.recentMaxBatch <= 1 || recent.consecutiveSlow < 2 || time.Since(recent.lastWaveEnd) > mutateCombinerRecentTTL {
 			c.mu.Unlock()
 			return mutateCombineResult{}, false
 		}
@@ -189,19 +189,50 @@ func (c *nativewireMutateCombiner) drainOneAndHandoff(s *Server, key mutateCombi
 	applyMutateCombineBatch(s, batch)
 }
 
-func (c *nativewireMutateCombiner) waitForCoalesceWindow(s *Server, key mutateCombineLaneKey, lane *mutateCombineLane, promoted bool) {
+func mutateCombineServerUsesDurableSync(s *Server) bool {
+	if s == nil || s.backend == nil {
+		return false
+	}
+	return s.backend.DurabilityMode() == backenddb.DurabilityDurable ||
+		s.backend.ResolvedProfile() == backenddb.ProfileCommandWALDurable
+}
+
+func mutateCombineUsesDurableSync(s *Server, ack iwire.AckPolicy) bool {
+	if ack == iwire.AckSynced {
+		return true
+	}
+	return mutateCombineServerUsesDurableSync(s)
+}
+
+func mutateCombineLaneUsesDurableSyncLocked(s *Server, lane *mutateCombineLane) bool {
+	if mutateCombineServerUsesDurableSync(s) {
+		return true
+	}
+	if lane == nil {
+		return false
+	}
+	for _, item := range lane.queue {
+		if item != nil && item.req.ack == iwire.AckSynced {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *nativewireMutateCombiner) waitForCoalesceWindow(s *Server, key mutateCombineLaneKey, lane *mutateCombineLane, promoted bool) bool {
 	c.mu.Lock()
 	recent, hasRecent := c.recent[key]
 	qLen := len(lane.queue)
 	now := time.Now()
 
-	// Adaptive linger for sustained slow/durable commit waves (e.g.,
-	// command_wal_durable fsyncs >= 1ms across >= 2 consecutive waves): break
-	// the 1-3-1-3 TCP convoy by waiting briefly until the recently observed
-	// concurrent writer cohort re-arrives, waking immediately once target batch
-	// size is reached. Requiring consecutiveSlow >= 2 prevents transient GC or
-	// flush hiccups in fast/relaxed modes from arming linger timers.
-	if hasRecent && recent.consecutiveSlow >= 2 && now.Sub(recent.lastWaveEnd) <= mutateCombinerRecentTTL {
+	// Adaptive linger is strictly gated to synced/durable writes (AckSynced or
+	// backend durable sync such as command_wal_durable) with sustained slow
+	// commit waves (>= 1ms across >= 2 consecutive waves): break the 1-3-1-3
+	// TCP convoy by waiting briefly until the recently observed concurrent
+	// writer cohort re-arrives, waking immediately once target batch size is
+	// reached. Relaxed and fast modes never arm linger timers even after
+	// transient background-flush or GC slow waves.
+	if mutateCombineLaneUsesDurableSyncLocked(s, lane) && hasRecent && recent.consecutiveSlow >= 2 && now.Sub(recent.lastWaveEnd) <= mutateCombinerRecentTTL {
 		target := recent.recentMaxBatch
 		if target < 2 && promoted {
 			target = 2
@@ -224,6 +255,9 @@ func (c *nativewireMutateCombiner) waitForCoalesceWindow(s *Server, key mutateCo
 			lane.lingers = true
 			lane.target = target
 			c.mu.Unlock()
+			if s != nil {
+				s.counters.add("mutate_combiner.linger_total", 1)
+			}
 
 			timer := time.NewTimer(linger)
 			select {
@@ -241,7 +275,7 @@ func (c *nativewireMutateCombiner) waitForCoalesceWindow(s *Server, key mutateCo
 			lane.lingers = false
 			lane.target = 0
 			c.mu.Unlock()
-			return
+			return true
 		}
 	}
 	c.mu.Unlock()
@@ -249,6 +283,7 @@ func (c *nativewireMutateCombiner) waitForCoalesceWindow(s *Server, key mutateCo
 	if promoted {
 		yieldMutateCombiner(s)
 	}
+	return false
 }
 
 func (c *nativewireMutateCombiner) recordWaveLocked(key mutateCombineLaneKey, batchSize int, waveDur time.Duration, now time.Time) {
