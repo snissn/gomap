@@ -241,7 +241,7 @@ func Compile(col *collections.Collection, resolver CollectionResolver, plan Quer
 		case ExprInList, ExprLike, ExprRegex:
 			discoverFields(e.Child)
 		case ExprFunc:
-			if metaArgNeedsFullDoc(e, cp.opts.Params) {
+			if metaArgNeedsFullDoc(e, cp.opts.Params) || mongoTypeNeedsFullDoc(e, cp.opts.Params) {
 				cp.needsFullDoc = true
 			}
 			if isMongoElemMatchFuncName(e.FuncName) {
@@ -852,7 +852,7 @@ func exprNeedsFullDoc(e *Expr, params []Value) bool {
 	case ExprUnary, ExprInList, ExprLike, ExprRegex:
 		return exprNeedsFullDoc(e.Child, params)
 	case ExprFunc:
-		if metaArgNeedsFullDoc(e, params) {
+		if metaArgNeedsFullDoc(e, params) || mongoTypeNeedsFullDoc(e, params) {
 			return true
 		}
 		for _, a := range e.Args {

@@ -257,3 +257,86 @@ func TestAggregateQueryIR_Tier2LateMaterializedTopN(t *testing.T) {
 		})
 	}
 }
+
+func TestAggregateTier2ReviewRegression_TypeLongTopN_EmptyElemMatch_AllNull(t *testing.T) {
+	_, client, cleanup := startOfficialDriverServerWithOptions(t, collections.CollectionOptions{
+		DocumentFormat: collections.DocumentFormatBSON,
+	})
+	defer cleanup()
+
+	ctx := context.Background()
+	col := client.Database("qref_reg").Collection("docs")
+	_, err := col.InsertMany(ctx, []any{
+		bson.D{{Key: "_id", Value: "i32"}, {Key: "n", Value: int32(7)}, {Key: "score", Value: int32(10)}, {Key: "items", Value: bson.A{bson.D{{Key: "k", Value: 1}}}}},
+		bson.D{{Key: "_id", Value: "i64"}, {Key: "n", Value: int64(7)}, {Key: "score", Value: int32(20)}, {Key: "items", Value: bson.A{bson.D{{Key: "k", Value: 2}}}}},
+		bson.D{{Key: "_id", Value: "missing"}, {Key: "score", Value: int32(30)}},
+	})
+	if err != nil {
+		t.Fatalf("InsertMany: %v", err)
+	}
+
+	// 1. $type: "long" with $sort+$limit must match ONLY i64, and $type: "int" must match ONLY i32.
+	for _, tc := range []struct {
+		typeName string
+		wantID   string
+	}{
+		{"long", "i64"},
+		{"int", "i32"},
+	} {
+		cur, err := col.Aggregate(ctx, bson.A{
+			bson.D{{Key: "$match", Value: bson.D{{Key: "n", Value: bson.D{{Key: "$type", Value: tc.typeName}}}}}},
+			bson.D{{Key: "$sort", Value: bson.D{{Key: "score", Value: -1}}}},
+			bson.D{{Key: "$limit", Value: 5}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate $type=%s: %v", tc.typeName, err)
+		}
+		var out []bson.M
+		if err := cur.All(ctx, &out); err != nil {
+			t.Fatalf("cur.All $type=%s: %v", tc.typeName, err)
+		}
+		if len(out) != 1 || out[0]["_id"] != tc.wantID {
+			t.Fatalf("$type=%s got %v, want [%s]", tc.typeName, out, tc.wantID)
+		}
+	}
+
+	// 2. Empty $elemMatch $and/$or/$nor must return a clean error (no panic).
+	for _, op := range []string{"$and", "$or", "$nor"} {
+		_, err := col.Aggregate(ctx, bson.A{
+			bson.D{{Key: "$match", Value: bson.D{{Key: "items", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: op, Value: bson.A{}}}}}}}}},
+		})
+		if err == nil {
+			t.Fatalf("expected error for empty $elemMatch %s", op)
+		}
+	}
+
+	// 3. $elemMatch with {$and: [{}]} must not panic and must match docs with object elements.
+	cur, err := col.Aggregate(ctx, bson.A{
+		bson.D{{Key: "$match", Value: bson.D{{Key: "items", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "$and", Value: bson.A{bson.D{}}}}}}}}}},
+	})
+	if err != nil {
+		t.Fatalf("Aggregate $elemMatch {$and:[{}]}: %v", err)
+	}
+	var emOut []bson.M
+	if err := cur.All(ctx, &emOut); err != nil {
+		t.Fatalf("cur.All $elemMatch {$and:[{}]}: %v", err)
+	}
+	if len(emOut) != 2 {
+		t.Fatalf("$elemMatch {$and:[{}]} got %d docs, want 2", len(emOut))
+	}
+
+	// 4. $all: [null] matches missing field.
+	cur, err = col.Aggregate(ctx, bson.A{
+		bson.D{{Key: "$match", Value: bson.D{{Key: "n", Value: bson.D{{Key: "$all", Value: bson.A{nil}}}}}}},
+	})
+	if err != nil {
+		t.Fatalf("Aggregate $all:[null]: %v", err)
+	}
+	var allOut []bson.M
+	if err := cur.All(ctx, &allOut); err != nil {
+		t.Fatalf("cur.All $all:[null]: %v", err)
+	}
+	if len(allOut) != 1 || allOut[0]["_id"] != "missing" {
+		t.Fatalf("$all:[null] got %v, want [missing]", allOut)
+	}
+}

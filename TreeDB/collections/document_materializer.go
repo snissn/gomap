@@ -237,7 +237,7 @@ func (v *CollectionReadView) GetIntoWithFormat(documentID []byte, dst []byte) ([
 	endForegroundRead := v.beginForegroundRead()
 	defer endForegroundRead()
 	format := v.catalog.meta.Options.DocumentFormat
-	value, found, err := collectionGetAppendAtCatalogRoot(v.snapshot, v.catalog, v.catalog.primaryRootName, documentID, dst)
+	value, found, err := collectionGetAppendAtCatalogRoot(v.snapshot, v.catalog, v.catalog.primaryRootName, documentID, dst[:0])
 	if err != nil || !found {
 		return value, format, found, err
 	}
@@ -245,7 +245,7 @@ func (v *CollectionReadView) GetIntoWithFormat(documentID []byte, dst []byte) ([
 		return value, format, true, nil
 	}
 	var reconstructed []byte
-	if v.catalog.rootID(collectionColumnRowLocatorRootName(v.catalog.meta.Name)) != 0 && v.catalog.meta.Options.ColumnStore.ActiveManifest.Format != columnSourceDirectoryFormatV2 {
+	if v.catalog.rootID(collectionColumnRowLocatorRootName(v.catalog.meta.Name)) != 0 && !nativeSourceImportMetaV2(v.catalog.meta) {
 		reconstructed, err = v.materializeRetainedTypedDocument(documentID, value)
 	} else {
 		reconstructed, err = v.collection.reconstructColumnDocumentAtSnapshot(v.snapshot, v.catalog, documentID, value)

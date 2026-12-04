@@ -373,7 +373,12 @@ func (ce *CompiledExpr) evalMongoAll(tuple []Value, meta RowMeta, arena *ByteAre
 		return Value{}, err
 	}
 	if v.Kind == KindMissing {
-		return BoolValue(false), nil
+		for _, req := range reqList {
+			if req.Kind != KindNull {
+				return BoolValue(false), nil
+			}
+		}
+		return BoolValue(true), nil
 	}
 	if v.Kind == KindArray {
 		for _, req := range reqList {
@@ -432,4 +437,22 @@ func (ce *CompiledExpr) evalMongoElemMatch(tuple []Value, meta RowMeta, arena *B
 
 func isMongoElemMatchFuncName(name string) bool {
 	return strings.EqualFold(strings.TrimSpace(name), "MONGO_ELEM_MATCH")
+}
+
+func mongoTypeNeedsFullDoc(e *Expr, params []Value) bool {
+	if e == nil || e.Kind != ExprFunc || len(e.Args) != 2 {
+		return false
+	}
+	if fid, ok := lookupFuncID(e.FuncName); !ok || fid != fnMongoType {
+		return false
+	}
+	typeVal, ok := resolveLiteralOrParam(e.Args[1], params)
+	if !ok {
+		return true
+	}
+	mask, err := parseMongoTypeMaskValue(typeVal)
+	if err != nil {
+		return true
+	}
+	return (mask & mongoTypeMaskRawBSONExact) != 0
 }

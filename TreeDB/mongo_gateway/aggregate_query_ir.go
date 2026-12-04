@@ -1936,6 +1936,9 @@ func compileMongoElemMatchDocFilter(doc wire.Document, depth int) (*query.Expr, 
 			if err != nil {
 				return nil, err
 			}
+			if len(vals) == 0 {
+				return nil, errors.New("Mongo gateway $elemMatch $and must be a non-empty array")
+			}
 			for _, v := range vals {
 				d, ok := v.DocumentOK()
 				if !ok {
@@ -1944,6 +1947,9 @@ func compileMongoElemMatchDocFilter(doc wire.Document, depth int) (*query.Expr, 
 				e, err := compileMongoElemMatchDocFilter(wire.Document(d), depth)
 				if err != nil {
 					return nil, err
+				}
+				if e == nil {
+					e = query.Lit(query.BoolValue(true))
 				}
 				sub = combineAndExpr(sub, e)
 			}
@@ -1955,6 +1961,9 @@ func compileMongoElemMatchDocFilter(doc wire.Document, depth int) (*query.Expr, 
 			vals, err := arr.Values()
 			if err != nil {
 				return nil, err
+			}
+			if len(vals) == 0 {
+				return nil, errors.New("Mongo gateway $elemMatch $or must be a non-empty array")
 			}
 			for _, v := range vals {
 				d, ok := v.DocumentOK()
@@ -1982,6 +1991,9 @@ func compileMongoElemMatchDocFilter(doc wire.Document, depth int) (*query.Expr, 
 			vals, err := arr.Values()
 			if err != nil {
 				return nil, err
+			}
+			if len(vals) == 0 {
+				return nil, errors.New("Mongo gateway $elemMatch $nor must be a non-empty array")
 			}
 			var orExpr *query.Expr
 			for _, v := range vals {
@@ -2023,6 +2035,9 @@ func compileMongoElemMatchDocFilter(doc wire.Document, depth int) (*query.Expr, 
 			sub = e
 		}
 		root = combineAndExpr(root, sub)
+	}
+	if root == nil {
+		return query.Lit(query.BoolValue(true)), nil
 	}
 	return root, nil
 }
