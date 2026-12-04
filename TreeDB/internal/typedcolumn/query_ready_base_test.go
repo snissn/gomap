@@ -720,7 +720,7 @@ func queryReadyBaseReplaceFinalPartWithShorterImage(tb testing.TB, data []byte, 
 	binary.LittleEndian.PutUint64(entry[24:32], uint64(len(image.Bytes)))
 	binary.LittleEndian.PutUint64(entry[32:40], uint64(image.Rows))
 	binary.LittleEndian.PutUint64(entry[40:48], uint64(image.ManifestBytes))
-	checksum := sha256.Sum256(out[partOffset : partOffset+len(image.Bytes)])
+	checksum := queryReadyBasePartChecksum(out[partOffset : partOffset+len(image.Bytes)])
 	copy(entry[48:80], checksum[:])
 	tableEnd := queryReadyBaseHeaderBytes + partCount*queryReadyBasePartEntryBytes
 	tableChecksum := crc32.Checksum(out[queryReadyBaseHeaderBytes:tableEnd], queryReadyBaseCRCTable)
@@ -747,4 +747,64 @@ func TestQueryReadyStreamingPlanReservesGlobalDictMergeWorkspace(t *testing.T) {
 	if peak < minExpected {
 		t.Fatalf("EstimatedPeakBytes=%d < minExpected=%d (global dict merge workspace not reserved)", peak, minExpected)
 	}
+}
+
+func TestQueryReadyBaseGenerationRejectsBitFlipsAndLegacyVersion(t *testing.T) {
+	identity := queryReadyBaseTestIdentity(51)
+	image := mustTransplantImage(t, mustTransplantPart(t, 721, transplantTestOptions(nil), transplantTestBatch()))
+	result, err := BuildQueryReadyBaseGeneration(identity, []QueryReadyBasePartInput{{SourceGeneration: 30, Image: image}})
+	if err != nil {
+		t.Fatalf("BuildQueryReadyBaseGeneration: %v", err)
+	}
+	entry := result.Bytes[queryReadyBaseHeaderBytes : queryReadyBaseHeaderBytes+queryReadyBasePartEntryBytes]
+	partOffset := int(binary.LittleEndian.Uint64(entry[16:24]))
+	partLength := int(binary.LittleEndian.Uint64(entry[24:32]))
+	execOffset := int(binary.LittleEndian.Uint64(entry[96:104]))
+	execLength := int(binary.LittleEndian.Uint64(entry[104:112]))
+
+	t.Run("part payload single-bit flip", func(t *testing.T) {
+		corrupt := slices.Clone(result.Bytes)
+		corrupt[partOffset+partLength/2] ^= 0x01
+		if _, err := OpenQueryReadyBaseGeneration(corrupt, identity); err == nil || !strings.Contains(err.Error(), "checksum") {
+			t.Fatalf("part bit-flip err=%v want checksum error", err)
+		}
+	})
+
+	t.Run("execution payload single-bit flip", func(t *testing.T) {
+		corrupt := slices.Clone(result.Bytes)
+		corrupt[execOffset+execLength/2] ^= 0x01
+		if _, err := OpenQueryReadyBaseGeneration(corrupt, identity); err == nil || !strings.Contains(err.Error(), "execution checksum") {
+			t.Fatalf("execution bit-flip err=%v want execution checksum error", err)
+		}
+	})
+
+	t.Run("nonzero reserved checksum bytes", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			off  int
+		}{
+			{name: "image checksum reserved", off: queryReadyBaseHeaderBytes + 64},
+			{name: "execution checksum reserved", off: queryReadyBaseHeaderBytes + 128},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				corrupt := slices.Clone(result.Bytes)
+				corrupt[tc.off] = 1
+				tableEnd := queryReadyBaseHeaderBytes + queryReadyBasePartEntryBytes
+				binary.LittleEndian.PutUint32(corrupt[56:60], crc32.Checksum(corrupt[queryReadyBaseHeaderBytes:tableEnd], queryReadyBaseCRCTable))
+				binary.LittleEndian.PutUint32(corrupt[52:56], queryReadyBaseHeaderChecksum(corrupt[:queryReadyBaseHeaderBytes]))
+				if _, err := OpenQueryReadyBaseGeneration(corrupt, identity); err == nil || !strings.Contains(err.Error(), "reserved entry bytes") {
+					t.Fatalf("%s err=%v want reserved entry bytes error", tc.name, err)
+				}
+			})
+		}
+	})
+
+	t.Run("legacy v4 version rejected", func(t *testing.T) {
+		legacy := slices.Clone(result.Bytes)
+		binary.LittleEndian.PutUint16(legacy[4:6], 4)
+		binary.LittleEndian.PutUint32(legacy[52:56], queryReadyBaseHeaderChecksum(legacy[:queryReadyBaseHeaderBytes]))
+		if _, err := OpenQueryReadyBaseGeneration(legacy, identity); err == nil || !strings.Contains(err.Error(), "unsupported query-ready base version 4") {
+			t.Fatalf("legacy v4 err=%v want unsupported version 4", err)
+		}
+	})
 }

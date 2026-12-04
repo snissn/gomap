@@ -63,7 +63,7 @@ same-host process RSS/live-heap capture remains the peak-memory evidence.
 
 The handoff does not hash the complete QRBG/QRDG output again. The stable asset
 ref already carries the manager checksum, the formats carry internal header and
-table CRC-32C, and every QRBG dependency carries its image SHA-256. Adding a
+table CRC-32C, and every QRBG dependency carries its image XXH3-128 checksum. Adding a
 second whole-output SHA-256 pass would duplicate current validation work; the
 later authoritative token inventory may add a digest only if its shared
 publication contract requires one.
@@ -72,7 +72,7 @@ The profile-selected M5 primary metric is QRDG build allocation/latency. On the
 M2 baseline host, the derived envelope took about `46.5 us`, `74.4 KB/op`, and
 `114 allocs/op`, versus `28.3 us`, `40.0 KB/op`, and `105 allocs/op` for the
 validated inner container. The implementation encodes QRBG directly into the
-final QRDG buffer while preserving all QRBG/QRDG validation, SHA-256, CRC-32C,
+final QRDG buffer while preserving all QRBG/QRDG validation, XXH3-128, CRC-32C,
 identity, deterministic-byte, and reopen checks.
 
 Numeric guardrails for this change are:

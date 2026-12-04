@@ -15,6 +15,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/zeebo/xxh3"
 )
 
 // Query-ready base generation images are rebuildable, non-authoritative
@@ -22,13 +24,26 @@ import (
 // publication, recovery selection, or garbage collection.
 const (
 	queryReadyBaseMagic            = uint32(0x47425251) // "QRBG", little-endian.
-	queryReadyBaseVersion          = uint16(4)
+	queryReadyBaseVersion          = uint16(5)
 	queryReadyBaseHeaderBytes      = 128
 	queryReadyBasePartEntryBytes   = 144
 	queryReadyBasePayloadAlignment = 4096
 )
 
 var queryReadyBaseCRCTable = crc32.MakeTable(crc32.Castagnoli)
+
+// queryReadyBasePartChecksum computes the 128-bit XXH3 integrity digest stored
+// in the first 16 bytes of a 32-byte QRBG v5 checksum field (with bytes [16:32]
+// zeroed). QRBG assets are rebuildable, non-authoritative local caches, so
+// SIMD-accelerated 128-bit integrity checking avoids the cold-open SHA-256 CPU
+// bottleneck while preserving fail-closed corruption detection.
+func queryReadyBasePartChecksum(data []byte) [sha256.Size]byte {
+	var out [sha256.Size]byte
+	h := xxh3.Hash128(data)
+	binary.BigEndian.PutUint64(out[0:8], h.Hi)
+	binary.BigEndian.PutUint64(out[8:16], h.Lo)
+	return out
+}
 
 // QueryReadyBaseIdentity binds a rebuildable image to the collection schema
 // and snapshot generation from which its visible typed-column parts were
@@ -356,8 +371,8 @@ func (p *QueryReadyBaseStreamingPlanner) InspectPart(input QueryReadyBasePartInp
 	return QueryReadyBaseInspectedPart{
 		part: queryReadyBaseStreamingPart{
 			sourceGeneration: input.SourceGeneration, primaryIDMode: input.PrimaryIDMode, primaryIDBase: input.PrimaryIDBase,
-			partID: parsed.PartID, rows: parsed.Rows, imageBytes: len(input.Image.Bytes), imageChecksum: sha256.Sum256(input.Image.Bytes),
-			executionBytes: len(execution), executionUpper: executionUpper, executionChecksum: sha256.Sum256(execution), executionColumns: executionColumns,
+			partID: parsed.PartID, rows: parsed.Rows, imageBytes: len(input.Image.Bytes), imageChecksum: queryReadyBasePartChecksum(input.Image.Bytes),
+			executionBytes: len(execution), executionUpper: executionUpper, executionChecksum: queryReadyBasePartChecksum(execution), executionColumns: executionColumns,
 			dictUpperBytes: EstimateQueryReadyGlobalDictUpperBound(parsed),
 		},
 		validationTime: dur,
@@ -574,7 +589,7 @@ func (p *QueryReadyBaseStreamingPlan) Emit(load func(int) (QueryReadyBasePartInp
 		if err != nil {
 			return err
 		}
-		if input.SourceGeneration != expected.sourceGeneration || input.PrimaryIDMode != expected.primaryIDMode || input.PrimaryIDBase != expected.primaryIDBase || parsed.PartID != expected.partID || parsed.Rows != expected.rows || len(input.Image.Bytes) != expected.imageBytes || sha256.Sum256(input.Image.Bytes) != expected.imageChecksum || len(execution) != expected.executionBytes || sha256.Sum256(execution) != expected.executionChecksum || columns != expected.executionColumns {
+		if input.SourceGeneration != expected.sourceGeneration || input.PrimaryIDMode != expected.primaryIDMode || input.PrimaryIDBase != expected.primaryIDBase || parsed.PartID != expected.partID || parsed.Rows != expected.rows || len(input.Image.Bytes) != expected.imageBytes || queryReadyBasePartChecksum(input.Image.Bytes) != expected.imageChecksum || len(execution) != expected.executionBytes || queryReadyBasePartChecksum(execution) != expected.executionChecksum || columns != expected.executionColumns {
 			return fmt.Errorf("typedcolumn: query-ready streaming source[%d] changed between plan and emit", i)
 		}
 		entryOff := queryReadyBaseHeaderBytes + i*queryReadyBasePartEntryBytes
@@ -735,7 +750,7 @@ func (p *QueryReadyBaseStreamingPlan) EmitToReadWriterAt(rw interface {
 		if err != nil {
 			return err
 		}
-		if input.SourceGeneration != expected.sourceGeneration || input.PrimaryIDMode != expected.primaryIDMode || input.PrimaryIDBase != expected.primaryIDBase || parsed.PartID != expected.partID || parsed.Rows != expected.rows || len(input.Image.Bytes) != expected.imageBytes || sha256.Sum256(input.Image.Bytes) != expected.imageChecksum || len(execution) != expected.executionBytes || sha256.Sum256(execution) != expected.executionChecksum || columns != expected.executionColumns {
+		if input.SourceGeneration != expected.sourceGeneration || input.PrimaryIDMode != expected.primaryIDMode || input.PrimaryIDBase != expected.primaryIDBase || parsed.PartID != expected.partID || parsed.Rows != expected.rows || len(input.Image.Bytes) != expected.imageBytes || queryReadyBasePartChecksum(input.Image.Bytes) != expected.imageChecksum || len(execution) != expected.executionBytes || queryReadyBasePartChecksum(execution) != expected.executionChecksum || columns != expected.executionColumns {
 			return fmt.Errorf("typedcolumn: query-ready streaming source[%d] changed between plan and emit", i)
 		}
 		// Zero alignment gaps preceding image and execution sidecar.
@@ -1089,9 +1104,9 @@ func prepareQueryReadyBaseGeneration(identity QueryReadyBaseIdentity, inputs []Q
 		parts[i] = queryReadyBaseBuildPart{
 			input:             input,
 			parsed:            parsed,
-			checksum:          sha256.Sum256(input.Image.Bytes),
+			checksum:          queryReadyBasePartChecksum(input.Image.Bytes),
 			execution:         execution,
-			executionChecksum: sha256.Sum256(execution),
+			executionChecksum: queryReadyBasePartChecksum(execution),
 			executionColumns:  executionColumns,
 		}
 		parts[i].dependency = QueryReadyBaseDependency{
@@ -1400,7 +1415,9 @@ func openQueryReadyBaseGeneration(data []byte, expected QueryReadyBaseIdentity, 
 		primaryIDMode := QueryReadyPrimaryIDMode(entry[88])
 		executionOffset64 := binary.LittleEndian.Uint64(entry[96:104])
 		executionLength64 := binary.LittleEndian.Uint64(entry[104:112])
-		if slices.ContainsFunc(entry[89:96], func(value byte) bool { return value != 0 }) {
+		if slices.ContainsFunc(entry[64:80], func(value byte) bool { return value != 0 }) ||
+			slices.ContainsFunc(entry[89:96], func(value byte) bool { return value != 0 }) ||
+			slices.ContainsFunc(entry[128:144], func(value byte) bool { return value != 0 }) {
 			return nil, fmt.Errorf("typedcolumn: query-ready base part[%d] reserved entry bytes are nonzero", i)
 		}
 		if err := validateQueryReadyPrimaryIDMetadata(primaryIDMode, primaryIDBase, int64(rows64)); err != nil {
@@ -1484,7 +1501,7 @@ func openQueryReadyBaseGeneration(data []byte, expected QueryReadyBaseIdentity, 
 	decodedBytes := make([]int64, len(specs))
 	validatePart := func(i int) error {
 		spec := &specs[i]
-		gotChecksum := sha256.Sum256(spec.partBytes)
+		gotChecksum := queryReadyBasePartChecksum(spec.partBytes)
 		if gotChecksum != spec.wantChecksum {
 			return fmt.Errorf("typedcolumn: query-ready base part[%d] checksum=%x want %x", i, gotChecksum, spec.wantChecksum)
 		}
@@ -1508,7 +1525,7 @@ func openQueryReadyBaseGeneration(data []byte, expected QueryReadyBaseIdentity, 
 		if err := validateQueryReadyBasePartStructures(image); err != nil {
 			return fmt.Errorf("typedcolumn: query-ready base part[%d] validate structures: %w", i, err)
 		}
-		if got := sha256.Sum256(spec.executionBytes); got != spec.wantExecutionChecksum {
+		if got := queryReadyBasePartChecksum(spec.executionBytes); got != spec.wantExecutionChecksum {
 			return fmt.Errorf("typedcolumn: query-ready base part[%d] execution checksum=%x want %x", i, got, spec.wantExecutionChecksum)
 		}
 		execution, err := parseQueryReadyExecutionImage(spec.executionBytes, image.Rows)
