@@ -1611,3 +1611,68 @@ func TestPreparedInsertCommitWithSealReceiptPipelined(t *testing.T) {
 		}
 	}
 }
+
+func TestPreparedInsertSealReceiptWaitAfterVacuumIndexOnline(t *testing.T) {
+	dir := t.TempDir()
+	enableColumnRetainedPlacementCommandWAL(t, dir)
+	d := openColumnRetainedPlacementDB(t, dir, backenddb.Options{})
+	col := createColumnRetainedSemanticStreamCollection(t, d, "events")
+
+	const batches = 4
+	const rowsPerBatch = 16
+	receipts := make([]PreparedInsertSealReceipt, 0, batches)
+	for b := 0; b < batches; b++ {
+		ids := make([][]byte, rowsPerBatch)
+		docs := make([][]byte, rowsPerBatch)
+		for i := 0; i < rowsPerBatch; i++ {
+			n := b*rowsPerBatch + i
+			ids[i] = []byte(fmt.Sprintf("vac-%05d", n))
+			docs[i] = []byte(fmt.Sprintf(`{"row_id":%d,"kind":"k%d"}`, n, n%4))
+		}
+		prepared, err := col.PrepareInsertBatchOwned(ids, docs, preparedInsertTestRequestLimit)
+		if err != nil {
+			t.Fatalf("PrepareInsertBatchOwned batch %d: %v", b, err)
+		}
+		_, receipt, err := prepared.CommitWithSealReceipt()
+		if err != nil {
+			t.Fatalf("CommitWithSealReceipt batch %d: %v", b, err)
+		}
+		if !receipt.Valid() {
+			t.Fatalf("batch %d returned invalid seal receipt", b)
+		}
+		receipts = append(receipts, receipt)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := d.VacuumIndexOnline(ctx); err != nil {
+		if errors.Is(err, backenddb.ErrVacuumUnsupported) {
+			t.Skip("online vacuum unsupported on this platform")
+		}
+		t.Fatalf("VacuumIndexOnline: %v", err)
+	}
+
+	for i, receipt := range receipts {
+		if err := receipt.Wait(ctx); err != nil {
+			t.Fatalf("receipt %d Wait after VacuumIndexOnline: %v", i, err)
+		}
+	}
+	if err := d.Close(); err != nil {
+		t.Fatalf("close db: %v", err)
+	}
+
+	d2 := openColumnRetainedPlacementDB(t, dir, backenddb.Options{})
+	defer func() { _ = d2.Close() }()
+	col2 := openColumnRetainedPlacementCollection(t, d2, "events")
+	for _, n := range []int{0, 15, 32, batches*rowsPerBatch - 1} {
+		id := []byte(fmt.Sprintf("vac-%05d", n))
+		got, err := col2.Get(id)
+		if err != nil {
+			t.Fatalf("Get(%s) after reopen: %v", string(id), err)
+		}
+		want := fmt.Sprintf(`"row_id":%d`, n)
+		if !bytes.Contains(got, []byte(want)) {
+			t.Fatalf("Get(%s): got %q missing %q", string(id), string(got), want)
+		}
+	}
+}
