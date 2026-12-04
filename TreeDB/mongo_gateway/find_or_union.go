@@ -6,6 +6,7 @@ import (
 
 	"github.com/snissn/gomap/TreeDB/collections"
 	"github.com/snissn/gomap/TreeDB/mongo_gateway/wire"
+	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 const orUnionDefaultFetchBatchSize = 64
@@ -78,6 +79,9 @@ func planOrUnionBranch(meta collections.CollectionMeta, predicates []findPredica
 	}
 
 	primaryPred, hasPrimary := primaryCandidatePredicate(predicates)
+	if hasPrimary && !orUnionPrimaryPredicateExact(primaryPred) {
+		hasPrimary = false
+	}
 
 	var (
 		bestEq    orUnionBranchPlan
@@ -164,6 +168,22 @@ func planOrUnionBranch(meta collections.CollectionMeta, predicates []findPredica
 		return bestRange, true, nil
 	}
 	return orUnionBranchPlan{}, false, nil
+}
+
+// orUnionPrimaryPredicateExact reports whether every value in a primary _id
+// equality/$in predicate can be looked up soundly by exact encodePrimaryKey
+// bytes. Numeric BSON values match across numeric types (int32, int64, double,
+// Decimal128 with arbitrary scales) under rawScalarValuesEqualModeBudget, while
+// encodePrimaryKey includes the BSON type byte; decline exact primary probes
+// for numeric/array/regex _id values so the branch uses a secondary index or
+// falls back to bounded_scan.
+func orUnionPrimaryPredicateExact(pred findPredicate) bool {
+	for _, value := range pred.values {
+		if value.IsNumber() || value.Type == bson.TypeArray || value.Type == bson.TypeRegex {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Server) findOrUnionUnsortedDocuments(col *collections.Collection, meta collections.CollectionMeta, view *collections.CollectionReadView, decoder findDocumentDecoder, plan findPlan) ([]wire.Document, bool, error) {

@@ -734,3 +734,86 @@ func TestMongoFindOrIndexUnion_MultikeyDisjointAndSplitRangeBounds(t *testing.T)
 		})
 	}
 }
+
+func TestMongoFindOrIndexUnion_NumericPrimaryIDFallback(t *testing.T) {
+	db, err := backenddb.Open(backenddb.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	server := NewServer()
+	server.DefaultCollectionOptions = collections.CollectionOptions{
+		DocumentFormat: collections.DocumentFormatBSON,
+	}
+	server.Collections = collections.NewCollectionManager(db)
+
+	assertOK(t, serveCommand(t, server, 1, bson.D{
+		{Key: "insert", Value: "items"},
+		{Key: "documents", Value: bson.A{
+			bson.D{{Key: "_id", Value: int32(7)}, {Key: "label", Value: "seven"}},
+			bson.D{{Key: "_id", Value: "other"}, {Key: "label", Value: "other"}},
+		}},
+		{Key: "$db", Value: "app"},
+	}))
+
+	dec7, err := bson.ParseDecimal128("7.00")
+	if err != nil {
+		t.Fatalf("ParseDecimal128: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name   string
+		filter bson.D
+	}{
+		{
+			name: "int64_matches_int32_id",
+			filter: bson.D{{Key: "$or", Value: bson.A{
+				bson.D{{Key: "_id", Value: int64(7)}},
+				bson.D{{Key: "_id", Value: "absent"}},
+			}}},
+		},
+		{
+			name: "double_matches_int32_id",
+			filter: bson.D{{Key: "$or", Value: bson.A{
+				bson.D{{Key: "_id", Value: float64(7)}},
+				bson.D{{Key: "_id", Value: "absent"}},
+			}}},
+		},
+		{
+			name: "decimal128_matches_int32_id",
+			filter: bson.D{{Key: "$or", Value: bson.A{
+				bson.D{{Key: "_id", Value: dec7}},
+				bson.D{{Key: "_id", Value: "absent"}},
+			}}},
+		},
+		{
+			name: "in_numeric_matches_int32_id",
+			filter: bson.D{{Key: "$or", Value: bson.A{
+				bson.D{{Key: "_id", Value: bson.D{{Key: "$in", Value: bson.A{int64(7), "missing"}}}}},
+				bson.D{{Key: "_id", Value: "absent"}},
+			}}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			findCmd := bson.D{
+				{Key: "find", Value: "items"},
+				{Key: "filter", Value: tc.filter},
+				{Key: "$db", Value: "app"},
+			}
+			resp := serveCommand(t, server, 10, findCmd)
+			assertOK(t, resp)
+			batch := cursorFirstBatch(t, resp)
+			if len(batch) != 1 {
+				t.Fatalf("got %d docs want 1", len(batch))
+			}
+			if got, ok := batch[0].Lookup("_id").Int32OK(); !ok || got != 7 {
+				t.Fatalf("got _id=%v ok=%v want int32(7)", got, ok)
+			}
+			stage, _, _, _, returned := explainStageAndStats(t, server, findCmd)
+			if stage != "bounded_scan" || returned != 1 {
+				t.Fatalf("stage=%q returned=%d want bounded_scan/1", stage, returned)
+			}
+		})
+	}
+}
