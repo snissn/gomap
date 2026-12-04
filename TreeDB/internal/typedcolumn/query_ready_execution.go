@@ -181,43 +181,46 @@ func (p *queryReadyDirectPredicatePart) matches8(row int) bool {
 // QueryReadyOperator is immutable in plan/domain state and reuses bounded
 // runner-owned scan/reduction scratch. It is not safe for concurrent use.
 type QueryReadyOperator struct {
-	request            QueryReadyOperatorRequest
-	reader             *QueryReadyBaseDeltaReader
-	projected          []string
-	projectedByName    map[string]int
-	parts              []queryReadyExecutionPart
-	domains            map[string]queryReadyExecutionDomain
-	predicates         []queryReadyExecutionPredicate
-	groupProjected     int
-	valueProjected     int
-	distinctProjected  int
-	groupDomain        queryReadyExecutionDomain
-	distinctDomain     queryReadyExecutionDomain
-	prepareNanos       int64
-	counts             []int
-	distinctBits       []uint64
-	hourCounts         []int
-	int64Values        []int64
-	int64Max           []int64
-	seen               []bool
-	matchedRows        []int
-	resultGroups       []QueryReadyOperatorGroup
-	fusedMin           []atomic.Int64
-	fusedMax           []atomic.Int64
-	fusedSeen          []atomic.Bool
-	fusedWorkerLocal   bool
-	fusedWorkerValBuf  []int64
-	fusedWorkerMaxBuf  []int64
-	fusedWorkerSeenBuf []bool
-	fusedWorkerErrors  []error
-	fusedWorkerRows    []int
-	fusedWorkerCodes   []int
+	request              QueryReadyOperatorRequest
+	reader               *QueryReadyBaseDeltaReader
+	projected            []string
+	projectedByName      map[string]int
+	parts                []queryReadyExecutionPart
+	domains              map[string]queryReadyExecutionDomain
+	predicates           []queryReadyExecutionPredicate
+	groupProjected       int
+	valueProjected       int
+	distinctProjected    int
+	groupDomain          queryReadyExecutionDomain
+	distinctDomain       queryReadyExecutionDomain
+	prepareNanos         int64
+	counts               []int
+	distinctBits         []uint64
+	hourCounts           []int
+	int64Values          []int64
+	int64Max             []int64
+	seenBits             []uint64
+	matchedRows          []int
+	resultGroups         []QueryReadyOperatorGroup
+	fusedMin             []atomic.Int64
+	fusedMax             []atomic.Int64
+	fusedSeen            []atomic.Bool
+	fusedWorkerLocal     bool
+	fusedWorkerValBuf    []int64
+	fusedWorkerMaxBuf    []int64
+	fusedWorkerSeenBuf   []uint64
+	fusedWorkerErrors    []error
+	fusedWorkerRows      []int
+	fusedWorkerCodes     []int
+	distinctWorkerCounts []int
+	distinctWorkerBits   []uint64
 }
 
 const (
 	queryReadyMaxGroupDistinctCells       = 64 << 20
 	queryReadyMaxFusedParallelWorkerBytes = 64 << 20
 	queryReadyDirectMatchBatchSize        = 256
+	queryReadyParallelGroupMergeThreshold = 16384
 )
 
 // PrepareQueryReadyOperator binds query-shaped predicates and bounded scratch
@@ -367,9 +370,9 @@ func PrepareQueryReadyOperator(reader *QueryReadyBaseDeltaReader, request QueryR
 	case QueryReadyOperatorGroupHourCount:
 		runner.hourCounts = make([]int, groups*24)
 	case QueryReadyOperatorGroupMinInt64, QueryReadyOperatorGroupMaxInt64:
-		runner.int64Values, runner.seen = make([]int64, groups), make([]bool, groups)
+		runner.int64Values, runner.seenBits = make([]int64, groups), make([]uint64, (groups+63)/64)
 	case QueryReadyOperatorGroupInt64Span:
-		runner.int64Values, runner.int64Max, runner.seen = make([]int64, groups), make([]int64, groups), make([]bool, groups)
+		runner.int64Values, runner.int64Max, runner.seenBits = make([]int64, groups), make([]int64, groups), make([]uint64, (groups+63)/64)
 	case QueryReadyOperatorSumSecondOfDaySquare:
 	}
 	resultCapacity := groups
@@ -387,11 +390,11 @@ func PrepareQueryReadyOperator(reader *QueryReadyBaseDeltaReader, request QueryR
 	if len(request.Predicates) == 3 && (request.Kind == QueryReadyOperatorGroupMinInt64 || request.Kind == QueryReadyOperatorGroupMaxInt64 || request.Kind == QueryReadyOperatorGroupInt64Span) {
 		workers := min(runtime.GOMAXPROCS(0), len(runner.parts), 12)
 		if workers > 1 {
-			bytesPerGroup := int64(9) // int64 + bool
+			seenWords := (groups + 63) / 64
+			perWorkerBytes := int64(groups)*8 + int64(seenWords)*8
 			if request.Kind == QueryReadyOperatorGroupInt64Span {
-				bytesPerGroup = 17 // min int64 + max int64 + bool
+				perWorkerBytes = int64(groups)*16 + int64(seenWords)*8
 			}
-			perWorkerBytes := int64(groups) * bytesPerGroup
 			localWorkers := workers
 			if perWorkerBytes > 0 {
 				maxLocalWorkers := 1 + int(queryReadyMaxFusedParallelWorkerBytes/perWorkerBytes)
@@ -403,8 +406,9 @@ func PrepareQueryReadyOperator(reader *QueryReadyBaseDeltaReader, request QueryR
 				workers = localWorkers
 				runner.fusedWorkerLocal = true
 				extra := (workers - 1) * groups
+				extraSeen := (workers - 1) * seenWords
 				runner.fusedWorkerValBuf = make([]int64, extra)
-				runner.fusedWorkerSeenBuf = make([]bool, extra)
+				runner.fusedWorkerSeenBuf = make([]uint64, extraSeen)
 				if request.Kind == QueryReadyOperatorGroupInt64Span {
 					runner.fusedWorkerMaxBuf = make([]int64, extra)
 				}
@@ -1020,9 +1024,7 @@ func (r *QueryReadyOperator) Run() (QueryReadyOperatorResult, error) {
 	clear(r.counts)
 	clear(r.distinctBits)
 	clear(r.hourCounts)
-	clear(r.int64Values)
-	clear(r.int64Max)
-	clear(r.seen)
+	clear(r.seenBits)
 	r.resultGroups = r.resultGroups[:0]
 	if r.canRunDirect() {
 		return r.runDirect(stats)
@@ -1231,9 +1233,11 @@ func (r *QueryReadyOperator) runDirectFusedParallel(stats QueryReadyExecutionSta
 	if workers < 2 {
 		return queryReadyFusedParallelResult{}, false
 	}
+	seenWords := (groups + 63) / 64
 	if r.fusedWorkerLocal {
 		extra := (workers - 1) * groups
-		if len(r.fusedWorkerValBuf) != extra || len(r.fusedWorkerSeenBuf) != extra {
+		extraSeen := (workers - 1) * seenWords
+		if len(r.fusedWorkerValBuf) != extra || len(r.fusedWorkerSeenBuf) != extraSeen {
 			return queryReadyFusedParallelResult{}, false
 		}
 		if r.request.Kind == QueryReadyOperatorGroupInt64Span && len(r.fusedWorkerMaxBuf) != extra {
@@ -1291,14 +1295,15 @@ func (r *QueryReadyOperator) runDirectFusedParallel(stats QueryReadyExecutionSta
 			defer wait.Done()
 		}
 		var localVals, localMax []int64
-		var localSeen []bool
+		var localSeen []uint64
 		if useLocal {
 			if worker == 0 {
-				localVals, localMax, localSeen = r.int64Values, r.int64Max, r.seen
+				localVals, localMax, localSeen = r.int64Values, r.int64Max, r.seenBits
 			} else {
 				off := (worker - 1) * groups
+				seenOff := (worker - 1) * seenWords
 				localVals = r.fusedWorkerValBuf[off : off+groups]
-				localSeen = r.fusedWorkerSeenBuf[off : off+groups]
+				localSeen = r.fusedWorkerSeenBuf[seenOff : seenOff+seenWords]
 				clear(localSeen)
 				if kind == QueryReadyOperatorGroupInt64Span {
 					localMax = r.fusedWorkerMaxBuf[off : off+groups]
@@ -1367,71 +1372,13 @@ func (r *QueryReadyOperator) runDirectFusedParallel(stats QueryReadyExecutionSta
 		}
 	}
 	if useLocal {
-		switch kind {
-		case QueryReadyOperatorGroupMinInt64:
-			for w := 1; w < workers; w++ {
-				off := (w - 1) * groups
-				wSeen := r.fusedWorkerSeenBuf[off : off+groups]
-				wVals := r.fusedWorkerValBuf[off : off+groups]
-				for g, ok := range wSeen {
-					if !ok {
-						continue
-					}
-					v := wVals[g]
-					if !r.seen[g] || v < r.int64Values[g] {
-						r.seen[g] = true
-						r.int64Values[g] = v
-					}
-				}
-			}
-		case QueryReadyOperatorGroupMaxInt64:
-			for w := 1; w < workers; w++ {
-				off := (w - 1) * groups
-				wSeen := r.fusedWorkerSeenBuf[off : off+groups]
-				wVals := r.fusedWorkerValBuf[off : off+groups]
-				for g, ok := range wSeen {
-					if !ok {
-						continue
-					}
-					v := wVals[g]
-					if !r.seen[g] || v > r.int64Values[g] {
-						r.seen[g] = true
-						r.int64Values[g] = v
-					}
-				}
-			}
-		case QueryReadyOperatorGroupInt64Span:
-			for w := 1; w < workers; w++ {
-				off := (w - 1) * groups
-				wSeen := r.fusedWorkerSeenBuf[off : off+groups]
-				wMin := r.fusedWorkerValBuf[off : off+groups]
-				wMax := r.fusedWorkerMaxBuf[off : off+groups]
-				for g, ok := range wSeen {
-					if !ok {
-						continue
-					}
-					lo, hi := wMin[g], wMax[g]
-					if !r.seen[g] {
-						r.seen[g] = true
-						r.int64Values[g] = lo
-						r.int64Max[g] = hi
-					} else {
-						if lo < r.int64Values[g] {
-							r.int64Values[g] = lo
-						}
-						if hi > r.int64Max[g] {
-							r.int64Max[g] = hi
-						}
-					}
-				}
-			}
-		}
+		r.mergeFusedWorkerLocal(kind, workers, groups, seenWords)
 	} else {
 		for group := range r.fusedSeen {
 			if !r.fusedSeen[group].Load() {
 				continue
 			}
-			r.seen[group] = true
+			r.seenBits[group>>6] |= uint64(1) << uint(group&63)
 			switch kind {
 			case QueryReadyOperatorGroupMinInt64:
 				r.int64Values[group] = r.fusedMin[group].Load()
@@ -1723,6 +1670,140 @@ func translateDirectBatch(batch []int, rows int, col QueryReadyExecutionColumnVi
 	return translated, nil
 }
 
+func (r *QueryReadyOperator) mergeFusedWorkerLocal(kind QueryReadyOperatorKind, workers, groups, seenWords int) {
+	if workers < 2 || seenWords == 0 {
+		return
+	}
+	mergeWorkers := 1
+	if groups >= queryReadyParallelGroupMergeThreshold {
+		mergeWorkers = min(runtime.GOMAXPROCS(0), 12)
+		if maxByWords := seenWords / 64; maxByWords < mergeWorkers {
+			mergeWorkers = max(1, maxByWords)
+		}
+	}
+	if mergeWorkers < 2 {
+		r.mergeFusedWorkerLocalRange(kind, workers, groups, seenWords, 0, seenWords)
+		return
+	}
+	var wg sync.WaitGroup
+	wg.Add(mergeWorkers - 1)
+	runChunk := func(mw int) {
+		if mw != 0 {
+			defer wg.Done()
+		}
+		wordStart := mw * seenWords / mergeWorkers
+		wordEnd := (mw + 1) * seenWords / mergeWorkers
+		r.mergeFusedWorkerLocalRange(kind, workers, groups, seenWords, wordStart, wordEnd)
+	}
+	for mw := 1; mw < mergeWorkers; mw++ {
+		go runChunk(mw)
+	}
+	runChunk(0)
+	wg.Wait()
+}
+
+func (r *QueryReadyOperator) mergeFusedWorkerLocalRange(kind QueryReadyOperatorKind, workers, groups, seenWords, wordStart, wordEnd int) {
+	dstSeen := r.seenBits
+	dstVals := r.int64Values
+	switch kind {
+	case QueryReadyOperatorGroupMinInt64:
+		for w := 1; w < workers; w++ {
+			off := (w - 1) * groups
+			seenOff := (w - 1) * seenWords
+			wSeen := r.fusedWorkerSeenBuf[seenOff : seenOff+seenWords]
+			wVals := r.fusedWorkerValBuf[off : off+groups]
+			for wIdx := wordStart; wIdx < wordEnd; wIdx++ {
+				word := wSeen[wIdx]
+				if word == 0 {
+					continue
+				}
+				dstWord := dstSeen[wIdx]
+				base := wIdx << 6
+				for word != 0 {
+					tz := bits.TrailingZeros64(word)
+					bit := uint64(1) << uint(tz)
+					word &= word - 1
+					g := base + tz
+					v := wVals[g]
+					if dstWord&bit == 0 {
+						dstWord |= bit
+						dstVals[g] = v
+					} else if v < dstVals[g] {
+						dstVals[g] = v
+					}
+				}
+				dstSeen[wIdx] = dstWord
+			}
+		}
+	case QueryReadyOperatorGroupMaxInt64:
+		for w := 1; w < workers; w++ {
+			off := (w - 1) * groups
+			seenOff := (w - 1) * seenWords
+			wSeen := r.fusedWorkerSeenBuf[seenOff : seenOff+seenWords]
+			wVals := r.fusedWorkerValBuf[off : off+groups]
+			for wIdx := wordStart; wIdx < wordEnd; wIdx++ {
+				word := wSeen[wIdx]
+				if word == 0 {
+					continue
+				}
+				dstWord := dstSeen[wIdx]
+				base := wIdx << 6
+				for word != 0 {
+					tz := bits.TrailingZeros64(word)
+					bit := uint64(1) << uint(tz)
+					word &= word - 1
+					g := base + tz
+					v := wVals[g]
+					if dstWord&bit == 0 {
+						dstWord |= bit
+						dstVals[g] = v
+					} else if v > dstVals[g] {
+						dstVals[g] = v
+					}
+				}
+				dstSeen[wIdx] = dstWord
+			}
+		}
+	case QueryReadyOperatorGroupInt64Span:
+		dstMax := r.int64Max
+		for w := 1; w < workers; w++ {
+			off := (w - 1) * groups
+			seenOff := (w - 1) * seenWords
+			wSeen := r.fusedWorkerSeenBuf[seenOff : seenOff+seenWords]
+			wMin := r.fusedWorkerValBuf[off : off+groups]
+			wMax := r.fusedWorkerMaxBuf[off : off+groups]
+			for wIdx := wordStart; wIdx < wordEnd; wIdx++ {
+				word := wSeen[wIdx]
+				if word == 0 {
+					continue
+				}
+				dstWord := dstSeen[wIdx]
+				base := wIdx << 6
+				for word != 0 {
+					tz := bits.TrailingZeros64(word)
+					bit := uint64(1) << uint(tz)
+					word &= word - 1
+					g := base + tz
+					lo, hi := wMin[g], wMax[g]
+					if dstWord&bit == 0 {
+						dstWord |= bit
+						dstVals[g] = lo
+						dstMax[g] = hi
+					} else {
+						if lo < dstVals[g] {
+							dstVals[g] = lo
+						}
+						if hi > dstMax[g] {
+							dstMax[g] = hi
+						}
+					}
+				}
+				dstSeen[wIdx] = dstWord
+			}
+		}
+	}
+}
+
 func reduceFusedBatchLocal(
 	kind QueryReadyOperatorKind,
 	batch []int,
@@ -1731,21 +1812,243 @@ func reduceFusedBatchLocal(
 	groupTranslation []int,
 	emptyGlobal int,
 	localVals, localMax []int64,
-	localSeen []bool,
+	localSeen []uint64,
 ) (int, error) {
+	valBytes := valueColumn.values[:rows*8]
+	if len(groupColumn.absent) == 0 {
+		tLen := len(groupTranslation)
+		switch groupColumn.codeWidth {
+		case 1:
+			gVals := groupColumn.values[:rows]
+			switch kind {
+			case QueryReadyOperatorGroupMinInt64:
+				for _, row := range batch {
+					local := int(gVals[row])
+					if local >= tLen {
+						return 0, fmt.Errorf("typedcolumn: query-ready fused direct group code=%d outside domain", local)
+					}
+					g := groupTranslation[local]
+					if g < 0 {
+						return 0, fmt.Errorf("typedcolumn: query-ready fused direct group code=%d outside domain", local)
+					}
+					v := int64(binary.LittleEndian.Uint64(valBytes[row*8:]))
+					wIdx := g >> 6
+					bit := uint64(1) << uint(g&63)
+					if localSeen[wIdx]&bit == 0 {
+						localSeen[wIdx] |= bit
+						localVals[g] = v
+					} else if v < localVals[g] {
+						localVals[g] = v
+					}
+				}
+			case QueryReadyOperatorGroupMaxInt64:
+				for _, row := range batch {
+					local := int(gVals[row])
+					if local >= tLen {
+						return 0, fmt.Errorf("typedcolumn: query-ready fused direct group code=%d outside domain", local)
+					}
+					g := groupTranslation[local]
+					if g < 0 {
+						return 0, fmt.Errorf("typedcolumn: query-ready fused direct group code=%d outside domain", local)
+					}
+					v := int64(binary.LittleEndian.Uint64(valBytes[row*8:]))
+					wIdx := g >> 6
+					bit := uint64(1) << uint(g&63)
+					if localSeen[wIdx]&bit == 0 {
+						localSeen[wIdx] |= bit
+						localVals[g] = v
+					} else if v > localVals[g] {
+						localVals[g] = v
+					}
+				}
+			case QueryReadyOperatorGroupInt64Span:
+				for _, row := range batch {
+					local := int(gVals[row])
+					if local >= tLen {
+						return 0, fmt.Errorf("typedcolumn: query-ready fused direct group code=%d outside domain", local)
+					}
+					g := groupTranslation[local]
+					if g < 0 {
+						return 0, fmt.Errorf("typedcolumn: query-ready fused direct group code=%d outside domain", local)
+					}
+					v := int64(binary.LittleEndian.Uint64(valBytes[row*8:]))
+					wIdx := g >> 6
+					bit := uint64(1) << uint(g&63)
+					if localSeen[wIdx]&bit == 0 {
+						localSeen[wIdx] |= bit
+						localVals[g] = v
+						localMax[g] = v
+					} else {
+						if v < localVals[g] {
+							localVals[g] = v
+						}
+						if v > localMax[g] {
+							localMax[g] = v
+						}
+					}
+				}
+			}
+			return len(batch), nil
+		case 2:
+			gVals := groupColumn.values[:rows*2]
+			switch kind {
+			case QueryReadyOperatorGroupMinInt64:
+				for _, row := range batch {
+					local := int(binary.LittleEndian.Uint16(gVals[row*2:]))
+					if local >= tLen {
+						return 0, fmt.Errorf("typedcolumn: query-ready fused direct group code=%d outside domain", local)
+					}
+					g := groupTranslation[local]
+					if g < 0 {
+						return 0, fmt.Errorf("typedcolumn: query-ready fused direct group code=%d outside domain", local)
+					}
+					v := int64(binary.LittleEndian.Uint64(valBytes[row*8:]))
+					wIdx := g >> 6
+					bit := uint64(1) << uint(g&63)
+					if localSeen[wIdx]&bit == 0 {
+						localSeen[wIdx] |= bit
+						localVals[g] = v
+					} else if v < localVals[g] {
+						localVals[g] = v
+					}
+				}
+			case QueryReadyOperatorGroupMaxInt64:
+				for _, row := range batch {
+					local := int(binary.LittleEndian.Uint16(gVals[row*2:]))
+					if local >= tLen {
+						return 0, fmt.Errorf("typedcolumn: query-ready fused direct group code=%d outside domain", local)
+					}
+					g := groupTranslation[local]
+					if g < 0 {
+						return 0, fmt.Errorf("typedcolumn: query-ready fused direct group code=%d outside domain", local)
+					}
+					v := int64(binary.LittleEndian.Uint64(valBytes[row*8:]))
+					wIdx := g >> 6
+					bit := uint64(1) << uint(g&63)
+					if localSeen[wIdx]&bit == 0 {
+						localSeen[wIdx] |= bit
+						localVals[g] = v
+					} else if v > localVals[g] {
+						localVals[g] = v
+					}
+				}
+			case QueryReadyOperatorGroupInt64Span:
+				for _, row := range batch {
+					local := int(binary.LittleEndian.Uint16(gVals[row*2:]))
+					if local >= tLen {
+						return 0, fmt.Errorf("typedcolumn: query-ready fused direct group code=%d outside domain", local)
+					}
+					g := groupTranslation[local]
+					if g < 0 {
+						return 0, fmt.Errorf("typedcolumn: query-ready fused direct group code=%d outside domain", local)
+					}
+					v := int64(binary.LittleEndian.Uint64(valBytes[row*8:]))
+					wIdx := g >> 6
+					bit := uint64(1) << uint(g&63)
+					if localSeen[wIdx]&bit == 0 {
+						localSeen[wIdx] |= bit
+						localVals[g] = v
+						localMax[g] = v
+					} else {
+						if v < localVals[g] {
+							localVals[g] = v
+						}
+						if v > localMax[g] {
+							localMax[g] = v
+						}
+					}
+				}
+			}
+			return len(batch), nil
+		default:
+			gVals := groupColumn.values[:rows*4]
+			switch kind {
+			case QueryReadyOperatorGroupMinInt64:
+				for _, row := range batch {
+					local := binary.LittleEndian.Uint32(gVals[row*4:])
+					if int(local) >= tLen {
+						return 0, fmt.Errorf("typedcolumn: query-ready fused direct group code=%d outside domain", local)
+					}
+					g := groupTranslation[local]
+					if g < 0 {
+						return 0, fmt.Errorf("typedcolumn: query-ready fused direct group code=%d outside domain", local)
+					}
+					v := int64(binary.LittleEndian.Uint64(valBytes[row*8:]))
+					wIdx := g >> 6
+					bit := uint64(1) << uint(g&63)
+					if localSeen[wIdx]&bit == 0 {
+						localSeen[wIdx] |= bit
+						localVals[g] = v
+					} else if v < localVals[g] {
+						localVals[g] = v
+					}
+				}
+			case QueryReadyOperatorGroupMaxInt64:
+				for _, row := range batch {
+					local := binary.LittleEndian.Uint32(gVals[row*4:])
+					if int(local) >= tLen {
+						return 0, fmt.Errorf("typedcolumn: query-ready fused direct group code=%d outside domain", local)
+					}
+					g := groupTranslation[local]
+					if g < 0 {
+						return 0, fmt.Errorf("typedcolumn: query-ready fused direct group code=%d outside domain", local)
+					}
+					v := int64(binary.LittleEndian.Uint64(valBytes[row*8:]))
+					wIdx := g >> 6
+					bit := uint64(1) << uint(g&63)
+					if localSeen[wIdx]&bit == 0 {
+						localSeen[wIdx] |= bit
+						localVals[g] = v
+					} else if v > localVals[g] {
+						localVals[g] = v
+					}
+				}
+			case QueryReadyOperatorGroupInt64Span:
+				for _, row := range batch {
+					local := binary.LittleEndian.Uint32(gVals[row*4:])
+					if int(local) >= tLen {
+						return 0, fmt.Errorf("typedcolumn: query-ready fused direct group code=%d outside domain", local)
+					}
+					g := groupTranslation[local]
+					if g < 0 {
+						return 0, fmt.Errorf("typedcolumn: query-ready fused direct group code=%d outside domain", local)
+					}
+					v := int64(binary.LittleEndian.Uint64(valBytes[row*8:]))
+					wIdx := g >> 6
+					bit := uint64(1) << uint(g&63)
+					if localSeen[wIdx]&bit == 0 {
+						localSeen[wIdx] |= bit
+						localVals[g] = v
+						localMax[g] = v
+					} else {
+						if v < localVals[g] {
+							localVals[g] = v
+						}
+						if v > localMax[g] {
+							localMax[g] = v
+						}
+					}
+				}
+			}
+			return len(batch), nil
+		}
+	}
 	var groupsBuf [queryReadyDirectMatchBatchSize]int
 	translated, err := translateDirectBatch(batch, rows, groupColumn, groupTranslation, emptyGlobal, groupsBuf[:len(batch)], "typedcolumn: query-ready fused direct group")
 	if err != nil {
 		return 0, err
 	}
-	valBytes := valueColumn.values[:rows*8]
 	switch kind {
 	case QueryReadyOperatorGroupMinInt64:
 		for i, row := range batch {
 			g := groupsBuf[i]
 			v := int64(binary.LittleEndian.Uint64(valBytes[row*8:]))
-			if !localSeen[g] || v < localVals[g] {
-				localSeen[g] = true
+			wIdx := g >> 6
+			bit := uint64(1) << uint(g&63)
+			if localSeen[wIdx]&bit == 0 {
+				localSeen[wIdx] |= bit
+				localVals[g] = v
+			} else if v < localVals[g] {
 				localVals[g] = v
 			}
 		}
@@ -1753,8 +2056,12 @@ func reduceFusedBatchLocal(
 		for i, row := range batch {
 			g := groupsBuf[i]
 			v := int64(binary.LittleEndian.Uint64(valBytes[row*8:]))
-			if !localSeen[g] || v > localVals[g] {
-				localSeen[g] = true
+			wIdx := g >> 6
+			bit := uint64(1) << uint(g&63)
+			if localSeen[wIdx]&bit == 0 {
+				localSeen[wIdx] |= bit
+				localVals[g] = v
+			} else if v > localVals[g] {
 				localVals[g] = v
 			}
 		}
@@ -1762,8 +2069,10 @@ func reduceFusedBatchLocal(
 		for i, row := range batch {
 			g := groupsBuf[i]
 			v := int64(binary.LittleEndian.Uint64(valBytes[row*8:]))
-			if !localSeen[g] {
-				localSeen[g] = true
+			wIdx := g >> 6
+			bit := uint64(1) << uint(g&63)
+			if localSeen[wIdx]&bit == 0 {
+				localSeen[wIdx] |= bit
 				localVals[g] = v
 				localMax[g] = v
 			} else {
@@ -2005,18 +2314,28 @@ func (r *QueryReadyOperator) reduceDirectPart(partIndex int, part *queryReadyExe
 			r.hourCounts[group*24+int(secondOfDay/3_600)]++
 		case QueryReadyOperatorGroupMinInt64:
 			value := part.direct[r.valueProjected].int64AtUnchecked(row)
-			if !r.seen[group] || value < r.int64Values[group] {
-				r.int64Values[group], r.seen[group] = value, true
+			wIdx, bit := group>>6, uint64(1)<<uint(group&63)
+			if r.seenBits[wIdx]&bit == 0 {
+				r.int64Values[group] = value
+				r.seenBits[wIdx] |= bit
+			} else if value < r.int64Values[group] {
+				r.int64Values[group] = value
 			}
 		case QueryReadyOperatorGroupMaxInt64:
 			value := part.direct[r.valueProjected].int64AtUnchecked(row)
-			if !r.seen[group] || value > r.int64Values[group] {
-				r.int64Values[group], r.seen[group] = value, true
+			wIdx, bit := group>>6, uint64(1)<<uint(group&63)
+			if r.seenBits[wIdx]&bit == 0 {
+				r.int64Values[group] = value
+				r.seenBits[wIdx] |= bit
+			} else if value > r.int64Values[group] {
+				r.int64Values[group] = value
 			}
 		case QueryReadyOperatorGroupInt64Span:
 			value := part.direct[r.valueProjected].int64AtUnchecked(row)
-			if !r.seen[group] {
-				r.int64Values[group], r.int64Max[group], r.seen[group] = value, value, true
+			wIdx, bit := group>>6, uint64(1)<<uint(group&63)
+			if r.seenBits[wIdx]&bit == 0 {
+				r.int64Values[group], r.int64Max[group] = value, value
+				r.seenBits[wIdx] |= bit
 			} else {
 				if value < r.int64Values[group] {
 					r.int64Values[group] = value
@@ -2119,20 +2438,28 @@ func (r *QueryReadyOperator) reduceRow(partIndex int, part *queryReadyExecutionP
 		r.hourCounts[group*24+hour]++
 	case QueryReadyOperatorGroupMinInt64:
 		value := part.values[r.valueProjected][row]
-		if !r.seen[group] || value < r.int64Values[group] {
+		wIdx, bit := group>>6, uint64(1)<<uint(group&63)
+		if r.seenBits[wIdx]&bit == 0 {
 			r.int64Values[group] = value
-			r.seen[group] = true
+			r.seenBits[wIdx] |= bit
+		} else if value < r.int64Values[group] {
+			r.int64Values[group] = value
 		}
 	case QueryReadyOperatorGroupMaxInt64:
 		value := part.values[r.valueProjected][row]
-		if !r.seen[group] || value > r.int64Values[group] {
+		wIdx, bit := group>>6, uint64(1)<<uint(group&63)
+		if r.seenBits[wIdx]&bit == 0 {
 			r.int64Values[group] = value
-			r.seen[group] = true
+			r.seenBits[wIdx] |= bit
+		} else if value > r.int64Values[group] {
+			r.int64Values[group] = value
 		}
 	case QueryReadyOperatorGroupInt64Span:
 		value := part.values[r.valueProjected][row]
-		if !r.seen[group] {
-			r.int64Values[group], r.int64Max[group], r.seen[group] = value, value, true
+		wIdx, bit := group>>6, uint64(1)<<uint(group&63)
+		if r.seenBits[wIdx]&bit == 0 {
+			r.int64Values[group], r.int64Max[group] = value, value
+			r.seenBits[wIdx] |= bit
 		} else {
 			if value < r.int64Values[group] {
 				r.int64Values[group] = value
@@ -2191,54 +2518,48 @@ func (r *QueryReadyOperator) shapeGroups(expressionSum int64, stats *QueryReadyE
 			}
 		}
 	case QueryReadyOperatorGroupMinInt64, QueryReadyOperatorGroupMaxInt64:
-		for group, seen := range r.seen {
-			if seen && (!r.request.SkipEmptyGroupKey || group != r.groupDomain.emptyGlobal) {
-				val := r.int64Values[group]
-				if r.usesBoundedTopKShape() {
-					groupsConsidered++
-					if len(r.resultGroups) == r.request.TopK {
-						worst := r.resultGroups[len(r.resultGroups)-1].Int64
-						if ((r.request.Order == QueryReadyOrderInt64Desc) && val < worst) || (!(r.request.Order == QueryReadyOrderInt64Desc) && val > worst) {
-							continue
-						}
+		if r.usesBoundedTopKShape() {
+			groupsConsidered = r.shapeBoundedTopKInt64(false)
+		} else {
+			skipEmpty := r.request.SkipEmptyGroupKey
+			emptyGlobal := r.groupDomain.emptyGlobal
+			for wIdx, word := range r.seenBits {
+				base := wIdx << 6
+				for word != 0 {
+					tz := bits.TrailingZeros64(word)
+					word &= word - 1
+					group := base + tz
+					if skipEmpty && group == emptyGlobal {
+						continue
 					}
-					r.insertBoundedTopK(QueryReadyOperatorGroup{Key: r.groupDomain.valueAt(group), Int64: val})
-					continue
-				}
-				candidate := QueryReadyOperatorGroup{Key: r.groupDomain.valueAt(group), Int64: val}
-				if r.usesBoundedTopKShape() {
-					groupsConsidered++
-					r.insertBoundedTopK(candidate)
-				} else {
-					r.resultGroups = append(r.resultGroups, candidate)
+					r.resultGroups = append(r.resultGroups, QueryReadyOperatorGroup{Key: r.groupDomain.valueAt(group), Int64: r.int64Values[group]})
 				}
 			}
 		}
 	case QueryReadyOperatorGroupInt64Span:
-		for group, seen := range r.seen {
-			if seen && (!r.request.SkipEmptyGroupKey || group != r.groupDomain.emptyGlobal) {
-				minimum, maximum := r.int64Values[group], r.int64Max[group]
-				if minimum < 0 && maximum > math.MaxInt64+minimum {
-					return fmt.Errorf("typedcolumn: query-ready int64 span overflow minimum=%d maximum=%d", minimum, maximum)
-				}
-				span := maximum - minimum
-				if r.usesBoundedTopKShape() {
-					groupsConsidered++
-					if len(r.resultGroups) == r.request.TopK {
-						worst := r.resultGroups[len(r.resultGroups)-1].Int64
-						if ((r.request.Order == QueryReadyOrderInt64Desc) && span < worst) || (!(r.request.Order == QueryReadyOrderInt64Desc) && span > worst) {
-							continue
-						}
+		if r.usesBoundedTopKShape() {
+			var err error
+			groupsConsidered, err = r.shapeBoundedTopKSpan()
+			if err != nil {
+				return err
+			}
+		} else {
+			skipEmpty := r.request.SkipEmptyGroupKey
+			emptyGlobal := r.groupDomain.emptyGlobal
+			for wIdx, word := range r.seenBits {
+				base := wIdx << 6
+				for word != 0 {
+					tz := bits.TrailingZeros64(word)
+					word &= word - 1
+					group := base + tz
+					if skipEmpty && group == emptyGlobal {
+						continue
 					}
-					r.insertBoundedTopK(QueryReadyOperatorGroup{Key: r.groupDomain.valueAt(group), Int64: span})
-					continue
-				}
-				candidate := QueryReadyOperatorGroup{Key: r.groupDomain.valueAt(group), Int64: span}
-				if r.usesBoundedTopKShape() {
-					groupsConsidered++
-					r.insertBoundedTopK(candidate)
-				} else {
-					r.resultGroups = append(r.resultGroups, candidate)
+					minimum, maximum := r.int64Values[group], r.int64Max[group]
+					if minimum < 0 && maximum > math.MaxInt64+minimum {
+						return fmt.Errorf("typedcolumn: query-ready int64 span overflow minimum=%d maximum=%d", minimum, maximum)
+					}
+					r.resultGroups = append(r.resultGroups, QueryReadyOperatorGroup{Key: r.groupDomain.valueAt(group), Int64: maximum - minimum})
 				}
 			}
 		}
@@ -2267,19 +2588,238 @@ func (r *QueryReadyOperator) usesBoundedTopKShape() bool {
 	}
 }
 
-func (r *QueryReadyOperator) insertBoundedTopK(candidate QueryReadyOperatorGroup) {
+func (r *QueryReadyOperator) shapeBoundedTopKInt64(_ bool) int {
+	seenWords := len(r.seenBits)
+	if seenWords == 0 {
+		return 0
+	}
+	shapeWorkers := 1
+	if len(r.int64Values) >= queryReadyParallelGroupMergeThreshold {
+		shapeWorkers = min(runtime.GOMAXPROCS(0), 12)
+		if maxByWords := seenWords / 64; maxByWords < shapeWorkers {
+			shapeWorkers = max(1, maxByWords)
+		}
+	}
+	topK := r.request.TopK
+	desc := r.request.Order == QueryReadyOrderInt64Desc
+	skipEmpty := r.request.SkipEmptyGroupKey
+	emptyGlobal := r.groupDomain.emptyGlobal
+	if shapeWorkers < 2 {
+		considered := 0
+		for wIdx, word := range r.seenBits {
+			if word == 0 {
+				continue
+			}
+			base := wIdx << 6
+			for word != 0 {
+				tz := bits.TrailingZeros64(word)
+				word &= word - 1
+				group := base + tz
+				if skipEmpty && group == emptyGlobal {
+					continue
+				}
+				val := r.int64Values[group]
+				considered++
+				if len(r.resultGroups) == topK {
+					worst := r.resultGroups[topK-1].Int64
+					if (desc && val < worst) || (!desc && val > worst) {
+						continue
+					}
+				}
+				r.insertBoundedTopK(QueryReadyOperatorGroup{Key: r.groupDomain.valueAt(group), Int64: val})
+			}
+		}
+		return considered
+	}
+	workerTops := make([][]QueryReadyOperatorGroup, shapeWorkers)
+	workerConsidered := make([]int, shapeWorkers)
+	var wg sync.WaitGroup
+	wg.Add(shapeWorkers - 1)
+	runChunk := func(w int) {
+		if w != 0 {
+			defer wg.Done()
+		}
+		wordStart := w * seenWords / shapeWorkers
+		wordEnd := (w + 1) * seenWords / shapeWorkers
+		localTop := make([]QueryReadyOperatorGroup, 0, topK)
+		considered := 0
+		vals := r.int64Values
+		seenBits := r.seenBits
+		for wIdx := wordStart; wIdx < wordEnd; wIdx++ {
+			word := seenBits[wIdx]
+			if word == 0 {
+				continue
+			}
+			base := wIdx << 6
+			for word != 0 {
+				tz := bits.TrailingZeros64(word)
+				word &= word - 1
+				group := base + tz
+				if skipEmpty && group == emptyGlobal {
+					continue
+				}
+				val := vals[group]
+				considered++
+				if len(localTop) == topK {
+					worst := localTop[topK-1].Int64
+					if (desc && val < worst) || (!desc && val > worst) {
+						continue
+					}
+				}
+				localTop = r.insertBoundedTopKInto(localTop, QueryReadyOperatorGroup{Key: r.groupDomain.valueAt(group), Int64: val})
+			}
+		}
+		workerTops[w] = localTop
+		workerConsidered[w] = considered
+	}
+	for w := 1; w < shapeWorkers; w++ {
+		go runChunk(w)
+	}
+	runChunk(0)
+	wg.Wait()
+	totalConsidered := 0
+	for w := 0; w < shapeWorkers; w++ {
+		totalConsidered += workerConsidered[w]
+		for _, candidate := range workerTops[w] {
+			r.insertBoundedTopK(candidate)
+		}
+	}
+	return totalConsidered
+}
+
+func (r *QueryReadyOperator) shapeBoundedTopKSpan() (int, error) {
+	seenWords := len(r.seenBits)
+	if seenWords == 0 {
+		return 0, nil
+	}
+	shapeWorkers := 1
+	if len(r.int64Values) >= queryReadyParallelGroupMergeThreshold {
+		shapeWorkers = min(runtime.GOMAXPROCS(0), 12)
+		if maxByWords := seenWords / 64; maxByWords < shapeWorkers {
+			shapeWorkers = max(1, maxByWords)
+		}
+	}
+	topK := r.request.TopK
+	desc := r.request.Order == QueryReadyOrderInt64Desc
+	skipEmpty := r.request.SkipEmptyGroupKey
+	emptyGlobal := r.groupDomain.emptyGlobal
+	if shapeWorkers < 2 {
+		considered := 0
+		for wIdx, word := range r.seenBits {
+			if word == 0 {
+				continue
+			}
+			base := wIdx << 6
+			for word != 0 {
+				tz := bits.TrailingZeros64(word)
+				word &= word - 1
+				group := base + tz
+				if skipEmpty && group == emptyGlobal {
+					continue
+				}
+				minimum, maximum := r.int64Values[group], r.int64Max[group]
+				if minimum < 0 && maximum > math.MaxInt64+minimum {
+					return 0, fmt.Errorf("typedcolumn: query-ready int64 span overflow minimum=%d maximum=%d", minimum, maximum)
+				}
+				span := maximum - minimum
+				considered++
+				if len(r.resultGroups) == topK {
+					worst := r.resultGroups[topK-1].Int64
+					if (desc && span < worst) || (!desc && span > worst) {
+						continue
+					}
+				}
+				r.insertBoundedTopK(QueryReadyOperatorGroup{Key: r.groupDomain.valueAt(group), Int64: span})
+			}
+		}
+		return considered, nil
+	}
+	workerTops := make([][]QueryReadyOperatorGroup, shapeWorkers)
+	workerConsidered := make([]int, shapeWorkers)
+	workerErrs := make([]error, shapeWorkers)
+	var wg sync.WaitGroup
+	wg.Add(shapeWorkers - 1)
+	runChunk := func(w int) {
+		if w != 0 {
+			defer wg.Done()
+		}
+		wordStart := w * seenWords / shapeWorkers
+		wordEnd := (w + 1) * seenWords / shapeWorkers
+		localTop := make([]QueryReadyOperatorGroup, 0, topK)
+		considered := 0
+		mins := r.int64Values
+		maxs := r.int64Max
+		seenBits := r.seenBits
+		for wIdx := wordStart; wIdx < wordEnd; wIdx++ {
+			word := seenBits[wIdx]
+			if word == 0 {
+				continue
+			}
+			base := wIdx << 6
+			for word != 0 {
+				tz := bits.TrailingZeros64(word)
+				word &= word - 1
+				group := base + tz
+				if skipEmpty && group == emptyGlobal {
+					continue
+				}
+				minimum, maximum := mins[group], maxs[group]
+				if minimum < 0 && maximum > math.MaxInt64+minimum {
+					workerErrs[w] = fmt.Errorf("typedcolumn: query-ready int64 span overflow minimum=%d maximum=%d", minimum, maximum)
+					return
+				}
+				span := maximum - minimum
+				considered++
+				if len(localTop) == topK {
+					worst := localTop[topK-1].Int64
+					if (desc && span < worst) || (!desc && span > worst) {
+						continue
+					}
+				}
+				localTop = r.insertBoundedTopKInto(localTop, QueryReadyOperatorGroup{Key: r.groupDomain.valueAt(group), Int64: span})
+			}
+		}
+		workerTops[w] = localTop
+		workerConsidered[w] = considered
+	}
+	for w := 1; w < shapeWorkers; w++ {
+		go runChunk(w)
+	}
+	runChunk(0)
+	wg.Wait()
+	for _, err := range workerErrs {
+		if err != nil {
+			return 0, err
+		}
+	}
+	totalConsidered := 0
+	for w := 0; w < shapeWorkers; w++ {
+		totalConsidered += workerConsidered[w]
+		for _, candidate := range workerTops[w] {
+			r.insertBoundedTopK(candidate)
+		}
+	}
+	return totalConsidered, nil
+}
+
+func (r *QueryReadyOperator) insertBoundedTopKInto(dst []QueryReadyOperatorGroup, candidate QueryReadyOperatorGroup) []QueryReadyOperatorGroup {
 	limit := r.request.TopK
-	index, _ := slices.BinarySearchFunc(r.resultGroups, candidate, func(existing, candidate QueryReadyOperatorGroup) int {
+	index, _ := slices.BinarySearchFunc(dst, candidate, func(existing, candidate QueryReadyOperatorGroup) int {
 		return r.compareOrderedGroup(existing, candidate)
 	})
 	if index >= limit {
-		return
+		return dst
 	}
-	if len(r.resultGroups) < limit {
-		r.resultGroups = append(r.resultGroups, QueryReadyOperatorGroup{})
+	if len(dst) < limit {
+		dst = append(dst, QueryReadyOperatorGroup{})
 	}
-	copy(r.resultGroups[index+1:], r.resultGroups[index:len(r.resultGroups)-1])
-	r.resultGroups[index] = candidate
+	copy(dst[index+1:], dst[index:len(dst)-1])
+	dst[index] = candidate
+	return dst
+}
+
+func (r *QueryReadyOperator) insertBoundedTopK(candidate QueryReadyOperatorGroup) {
+	r.resultGroups = r.insertBoundedTopKInto(r.resultGroups, candidate)
 }
 
 func (r *QueryReadyOperator) orderAndLimit() {
@@ -2344,10 +2884,11 @@ func (r *QueryReadyOperator) compareOrderedGroup(left, right QueryReadyOperatorG
 }
 
 func (r *QueryReadyOperator) scratchBytes() int64 {
-	bytes := int64(cap(r.counts)+cap(r.hourCounts)+cap(r.matchedRows))*8 + int64(cap(r.seen)) + int64(cap(r.int64Values)+cap(r.int64Max)+cap(r.distinctBits))*8
+	bytes := int64(cap(r.counts)+cap(r.hourCounts)+cap(r.matchedRows))*8 + int64(cap(r.seenBits)+cap(r.int64Values)+cap(r.int64Max)+cap(r.distinctBits))*8
 	bytes += int64(cap(r.fusedMin)+cap(r.fusedMax))*8 + int64(cap(r.fusedSeen))*4
-	bytes += int64(cap(r.fusedWorkerValBuf)+cap(r.fusedWorkerMaxBuf))*8 + int64(cap(r.fusedWorkerSeenBuf))
+	bytes += int64(cap(r.fusedWorkerValBuf)+cap(r.fusedWorkerMaxBuf)+cap(r.fusedWorkerSeenBuf)) * 8
 	bytes += int64(cap(r.fusedWorkerErrors))*16 + int64(cap(r.fusedWorkerRows)+cap(r.fusedWorkerCodes))*8
+	bytes += int64(cap(r.distinctWorkerCounts)+cap(r.distinctWorkerBits)) * 8
 	for _, domain := range r.domains {
 		for _, translation := range domain.byPart {
 			bytes += int64(cap(translation)) * 8
@@ -2817,9 +3358,10 @@ func (r *QueryReadyOperator) runDirectGroupDistinctParallel(stats QueryReadyExec
 		return queryReadyFusedParallelResult{}, false
 	}
 	bitWords := len(r.distinctBits)
-	// Bound per-worker bitset memory to <= 32 MiB total.
+	// Bound extra per-worker bitset memory to <= 32 MiB total (worker 0 writes
+	// directly into r.distinctBits).
 	if bitWords > 0 {
-		maxWorkersByMem := (32 << 20) / (bitWords * 8)
+		maxWorkersByMem := 1 + (32<<20)/(bitWords*8)
 		if maxWorkersByMem < 2 {
 			return queryReadyFusedParallelResult{}, false
 		}
@@ -2848,8 +3390,18 @@ func (r *QueryReadyOperator) runDirectGroupDistinctParallel(stats QueryReadyExec
 	started := time.Now()
 	groups := len(r.counts)
 	distinctCard := r.distinctDomain.len()
-	workerCounts := make([][]int, workers)
-	workerBits := make([][]uint64, workers)
+	extraCounts := (workers - 1) * groups
+	if cap(r.distinctWorkerCounts) < extraCounts {
+		r.distinctWorkerCounts = make([]int, extraCounts)
+	} else {
+		r.distinctWorkerCounts = r.distinctWorkerCounts[:extraCounts]
+	}
+	extraBits := (workers - 1) * bitWords
+	if cap(r.distinctWorkerBits) < extraBits {
+		r.distinctWorkerBits = make([]uint64, extraBits)
+	} else {
+		r.distinctWorkerBits = r.distinctWorkerBits[:extraBits]
+	}
 	workerErrs := make([]error, workers)
 	workerRows := make([]int, workers)
 	workerCodes := make([]int, workers)
@@ -2859,11 +3411,24 @@ func (r *QueryReadyOperator) runDirectGroupDistinctParallel(stats QueryReadyExec
 		if worker != 0 {
 			defer wg.Done()
 		}
-		localCounts := make([]int, groups)
-		localBits := make([]uint64, bitWords)
+		var localCounts []int
+		var localBits []uint64
+		if worker == 0 {
+			localCounts = r.counts
+			localBits = r.distinctBits
+		} else {
+			cOff := (worker - 1) * groups
+			bOff := (worker - 1) * bitWords
+			localCounts = r.distinctWorkerCounts[cOff : cOff+groups]
+			localBits = r.distinctWorkerBits[bOff : bOff+bitWords]
+			clear(localCounts)
+			clear(localBits)
+		}
 		var matchBuf [queryReadyDirectMatchBatchSize]int
 		var groupsBuf [queryReadyDirectMatchBatchSize]int
 		var distinctsBuf [queryReadyDirectMatchBatchSize]int
+		var groupMap [256]int
+		var groupBase [256]int
 		groupEmptyGlobal := r.groupDomain.emptyGlobal
 		distinctEmptyGlobal := r.distinctDomain.emptyGlobal
 		matched, translated := 0, 0
@@ -2874,7 +3439,32 @@ func (r *QueryReadyOperator) runDirectGroupDistinctParallel(stats QueryReadyExec
 			distinctColumn := part.direct[r.distinctProjected]
 			groupTranslation := r.groupDomain.byPart[partIndex]
 			distinctTranslation := r.distinctDomain.byPart[partIndex]
+			fastCode1 := groupColumn.codeWidth == 1 && len(groupColumn.absent) == 0 && len(distinctColumn.absent) == 0
+			if fastCode1 {
+				for i := range groupMap {
+					groupMap[i] = -1
+				}
+				for i, g := range groupTranslation {
+					if i >= len(groupMap) {
+						break
+					}
+					groupMap[i] = g
+					if g >= 0 {
+						groupBase[i] = g * distinctCard
+					}
+				}
+			}
 			if numPreds == 0 {
+				if fastCode1 {
+					tr, err := reduceGroupDistinctAllCode1(rows, groupColumn.values, distinctColumn, &groupMap, &groupBase, distinctTranslation, localCounts, localBits)
+					if err != nil {
+						workerErrs[worker] = err
+						return
+					}
+					matched += rows
+					translated += tr
+					continue
+				}
 				for start := 0; start < rows; start += queryReadyDirectMatchBatchSize {
 					end := min(start+queryReadyDirectMatchBatchSize, rows)
 					n := end - start
@@ -2911,6 +3501,16 @@ func (r *QueryReadyOperator) runDirectGroupDistinctParallel(stats QueryReadyExec
 			if numPreds == 3 {
 				p2 = &part.predicates[2]
 			}
+			if numPreds == 2 && fastCode1 && !p0.emptyAllowed && !p1.emptyAllowed && len(p0.column.absent) == 0 && len(p1.column.absent) == 0 {
+				m, tr, err := reduceGroupDistinctPred2Code1(rows, p0, p1, groupColumn.values, distinctColumn, &groupMap, &groupBase, distinctTranslation, localCounts, localBits)
+				if err != nil {
+					workerErrs[worker] = err
+					return
+				}
+				matched += m
+				translated += tr
+				continue
+			}
 			for cursor := 0; cursor < rows; {
 				var n int
 				switch numPreds {
@@ -2925,6 +3525,16 @@ func (r *QueryReadyOperator) runDirectGroupDistinctParallel(stats QueryReadyExec
 					break
 				}
 				batch := matchBuf[:n]
+				if fastCode1 {
+					tr, err := reduceGroupDistinctBatchCode1(batch, rows, groupColumn.values, distinctColumn, &groupMap, &groupBase, distinctTranslation, localCounts, localBits)
+					if err != nil {
+						workerErrs[worker] = err
+						return
+					}
+					matched += n
+					translated += tr
+					continue
+				}
 				trG, err := translateDirectBatch(batch, rows, groupColumn, groupTranslation, groupEmptyGlobal, groupsBuf[:n], "typedcolumn: query-ready direct group")
 				if err != nil {
 					workerErrs[worker] = err
@@ -2945,8 +3555,6 @@ func (r *QueryReadyOperator) runDirectGroupDistinctParallel(stats QueryReadyExec
 				translated += trG + trD
 			}
 		}
-		workerCounts[worker] = localCounts
-		workerBits[worker] = localBits
 		workerRows[worker] = matched
 		workerCodes[worker] = translated
 	}
@@ -2960,15 +3568,53 @@ func (r *QueryReadyOperator) runDirectGroupDistinctParallel(stats QueryReadyExec
 		if workerErrs[w] != nil {
 			return queryReadyFusedParallelResult{result: QueryReadyOperatorResult{Stats: stats}, err: workerErrs[w]}, true
 		}
-		for g, c := range workerCounts[w] {
-			r.counts[g] += c
-		}
-		lb := workerBits[w]
-		for i := range r.distinctBits {
-			r.distinctBits[i] |= lb[i]
-		}
 		stats.RowsMatched += workerRows[w]
 		stats.CodeTranslations += workerCodes[w]
+	}
+	for w := 1; w < workers; w++ {
+		wc := r.distinctWorkerCounts[(w-1)*groups : w*groups]
+		for g, c := range wc {
+			r.counts[g] += c
+		}
+	}
+	if bitWords > 0 && workers >= 2 {
+		mergeWorkers := 1
+		if bitWords >= 4096 {
+			mergeWorkers = min(runtime.GOMAXPROCS(0), 12)
+			if maxByWords := bitWords / 512; maxByWords < mergeWorkers {
+				mergeWorkers = max(1, maxByWords)
+			}
+		}
+		if mergeWorkers >= 2 {
+			var mergeWG sync.WaitGroup
+			mergeWG.Add(mergeWorkers - 1)
+			mergeChunk := func(mw int) {
+				if mw != 0 {
+					defer mergeWG.Done()
+				}
+				wStart := mw * bitWords / mergeWorkers
+				wEnd := (mw + 1) * bitWords / mergeWorkers
+				dst := r.distinctBits[wStart:wEnd]
+				for w := 1; w < workers; w++ {
+					src := r.distinctWorkerBits[(w-1)*bitWords+wStart : (w-1)*bitWords+wEnd]
+					for i, v := range src {
+						dst[i] |= v
+					}
+				}
+			}
+			for mw := 1; mw < mergeWorkers; mw++ {
+				go mergeChunk(mw)
+			}
+			mergeChunk(0)
+			mergeWG.Wait()
+		} else {
+			for w := 1; w < workers; w++ {
+				lb := r.distinctWorkerBits[(w-1)*bitWords : w*bitWords]
+				for i, v := range lb {
+					r.distinctBits[i] |= v
+				}
+			}
+		}
 	}
 	for i := range r.parts {
 		part := &r.parts[i]
@@ -3000,4 +3646,246 @@ func (r *QueryReadyOperator) runDirectGroupDistinctParallel(stats QueryReadyExec
 	stats.GroupsReturned = len(r.resultGroups)
 	stats.ScratchBytes = r.scratchBytes()
 	return queryReadyFusedParallelResult{result: QueryReadyOperatorResult{Groups: r.resultGroups, Stats: stats}}, true
+}
+
+func reduceGroupDistinctPred2Code1(
+	rows int,
+	p0, p1 *queryReadyDirectPredicatePart,
+	gVals []byte,
+	distinctColumn QueryReadyExecutionColumnView,
+	groupMap, groupBase *[256]int,
+	distinctTranslation []int,
+	localCounts []int,
+	localBits []uint64,
+) (int, int, error) {
+	v0, v1 := p0.column.values[:rows], p1.column.values[:rows]
+	a0, a1 := p0.allowed8, p1.allowed8
+	gVals = gVals[:rows]
+	dLen := len(distinctTranslation)
+	matched := 0
+	switch distinctColumn.codeWidth {
+	case 1:
+		dVals := distinctColumn.values[:rows]
+		for row := 0; row < rows; row++ {
+			if !a0[v0[row]] || !a1[v1[row]] {
+				continue
+			}
+			gc := gVals[row]
+			g := groupMap[gc]
+			if g < 0 {
+				return 0, 0, fmt.Errorf("typedcolumn: query-ready direct group code=%d outside domain", gc)
+			}
+			dLocal := int(dVals[row])
+			if dLocal >= dLen {
+				return 0, 0, fmt.Errorf("typedcolumn: query-ready direct distinct code=%d outside domain", dLocal)
+			}
+			d := distinctTranslation[dLocal]
+			if d < 0 {
+				return 0, 0, fmt.Errorf("typedcolumn: query-ready direct distinct code=%d outside domain", dLocal)
+			}
+			localCounts[g]++
+			cell := uint(groupBase[gc] + d)
+			localBits[cell>>6] |= uint64(1) << (cell & 63)
+			matched++
+		}
+	case 2:
+		dVals := distinctColumn.values[:rows*2]
+		for row := 0; row < rows; row++ {
+			if !a0[v0[row]] || !a1[v1[row]] {
+				continue
+			}
+			gc := gVals[row]
+			g := groupMap[gc]
+			if g < 0 {
+				return 0, 0, fmt.Errorf("typedcolumn: query-ready direct group code=%d outside domain", gc)
+			}
+			dLocal := int(binary.LittleEndian.Uint16(dVals[row*2:]))
+			if dLocal >= dLen {
+				return 0, 0, fmt.Errorf("typedcolumn: query-ready direct distinct code=%d outside domain", dLocal)
+			}
+			d := distinctTranslation[dLocal]
+			if d < 0 {
+				return 0, 0, fmt.Errorf("typedcolumn: query-ready direct distinct code=%d outside domain", dLocal)
+			}
+			localCounts[g]++
+			cell := uint(groupBase[gc] + d)
+			localBits[cell>>6] |= uint64(1) << (cell & 63)
+			matched++
+		}
+	default:
+		dVals := distinctColumn.values[:rows*4]
+		for row := 0; row < rows; row++ {
+			if !a0[v0[row]] || !a1[v1[row]] {
+				continue
+			}
+			gc := gVals[row]
+			g := groupMap[gc]
+			if g < 0 {
+				return 0, 0, fmt.Errorf("typedcolumn: query-ready direct group code=%d outside domain", gc)
+			}
+			dLocal := binary.LittleEndian.Uint32(dVals[row*4:])
+			if int(dLocal) >= dLen {
+				return 0, 0, fmt.Errorf("typedcolumn: query-ready direct distinct code=%d outside domain", dLocal)
+			}
+			d := distinctTranslation[dLocal]
+			if d < 0 {
+				return 0, 0, fmt.Errorf("typedcolumn: query-ready direct distinct code=%d outside domain", dLocal)
+			}
+			localCounts[g]++
+			cell := uint(groupBase[gc] + d)
+			localBits[cell>>6] |= uint64(1) << (cell & 63)
+			matched++
+		}
+	}
+	return matched, matched * 2, nil
+}
+
+func reduceGroupDistinctBatchCode1(
+	batch []int,
+	rows int,
+	gVals []byte,
+	distinctColumn QueryReadyExecutionColumnView,
+	groupMap, groupBase *[256]int,
+	distinctTranslation []int,
+	localCounts []int,
+	localBits []uint64,
+) (int, error) {
+	gVals = gVals[:rows]
+	dLen := len(distinctTranslation)
+	switch distinctColumn.codeWidth {
+	case 1:
+		dVals := distinctColumn.values[:rows]
+		for _, row := range batch {
+			gc := gVals[row]
+			g := groupMap[gc]
+			if g < 0 {
+				return 0, fmt.Errorf("typedcolumn: query-ready direct group code=%d outside domain", gc)
+			}
+			dLocal := int(dVals[row])
+			if dLocal >= dLen {
+				return 0, fmt.Errorf("typedcolumn: query-ready direct distinct code=%d outside domain", dLocal)
+			}
+			d := distinctTranslation[dLocal]
+			if d < 0 {
+				return 0, fmt.Errorf("typedcolumn: query-ready direct distinct code=%d outside domain", dLocal)
+			}
+			localCounts[g]++
+			cell := uint(groupBase[gc] + d)
+			localBits[cell>>6] |= uint64(1) << (cell & 63)
+		}
+	case 2:
+		dVals := distinctColumn.values[:rows*2]
+		for _, row := range batch {
+			gc := gVals[row]
+			g := groupMap[gc]
+			if g < 0 {
+				return 0, fmt.Errorf("typedcolumn: query-ready direct group code=%d outside domain", gc)
+			}
+			dLocal := int(binary.LittleEndian.Uint16(dVals[row*2:]))
+			if dLocal >= dLen {
+				return 0, fmt.Errorf("typedcolumn: query-ready direct distinct code=%d outside domain", dLocal)
+			}
+			d := distinctTranslation[dLocal]
+			if d < 0 {
+				return 0, fmt.Errorf("typedcolumn: query-ready direct distinct code=%d outside domain", dLocal)
+			}
+			localCounts[g]++
+			cell := uint(groupBase[gc] + d)
+			localBits[cell>>6] |= uint64(1) << (cell & 63)
+		}
+	default:
+		dVals := distinctColumn.values[:rows*4]
+		for _, row := range batch {
+			gc := gVals[row]
+			g := groupMap[gc]
+			if g < 0 {
+				return 0, fmt.Errorf("typedcolumn: query-ready direct group code=%d outside domain", gc)
+			}
+			dLocal := binary.LittleEndian.Uint32(dVals[row*4:])
+			if int(dLocal) >= dLen {
+				return 0, fmt.Errorf("typedcolumn: query-ready direct distinct code=%d outside domain", dLocal)
+			}
+			d := distinctTranslation[dLocal]
+			if d < 0 {
+				return 0, fmt.Errorf("typedcolumn: query-ready direct distinct code=%d outside domain", dLocal)
+			}
+			localCounts[g]++
+			cell := uint(groupBase[gc] + d)
+			localBits[cell>>6] |= uint64(1) << (cell & 63)
+		}
+	}
+	return len(batch) * 2, nil
+}
+
+func reduceGroupDistinctAllCode1(
+	rows int,
+	gVals []byte,
+	distinctColumn QueryReadyExecutionColumnView,
+	groupMap, groupBase *[256]int,
+	distinctTranslation []int,
+	localCounts []int,
+	localBits []uint64,
+) (int, error) {
+	gVals = gVals[:rows]
+	dLen := len(distinctTranslation)
+	switch distinctColumn.codeWidth {
+	case 1:
+		dVals := distinctColumn.values[:rows]
+		for row, gc := range gVals {
+			g := groupMap[gc]
+			if g < 0 {
+				return 0, fmt.Errorf("typedcolumn: query-ready direct group code=%d outside domain", gc)
+			}
+			dLocal := int(dVals[row])
+			if dLocal >= dLen {
+				return 0, fmt.Errorf("typedcolumn: query-ready direct distinct code=%d outside domain", dLocal)
+			}
+			d := distinctTranslation[dLocal]
+			if d < 0 {
+				return 0, fmt.Errorf("typedcolumn: query-ready direct distinct code=%d outside domain", dLocal)
+			}
+			localCounts[g]++
+			cell := uint(groupBase[gc] + d)
+			localBits[cell>>6] |= uint64(1) << (cell & 63)
+		}
+	case 2:
+		dVals := distinctColumn.values[:rows*2]
+		for row, gc := range gVals {
+			g := groupMap[gc]
+			if g < 0 {
+				return 0, fmt.Errorf("typedcolumn: query-ready direct group code=%d outside domain", gc)
+			}
+			dLocal := int(binary.LittleEndian.Uint16(dVals[row*2:]))
+			if dLocal >= dLen {
+				return 0, fmt.Errorf("typedcolumn: query-ready direct distinct code=%d outside domain", dLocal)
+			}
+			d := distinctTranslation[dLocal]
+			if d < 0 {
+				return 0, fmt.Errorf("typedcolumn: query-ready direct distinct code=%d outside domain", dLocal)
+			}
+			localCounts[g]++
+			cell := uint(groupBase[gc] + d)
+			localBits[cell>>6] |= uint64(1) << (cell & 63)
+		}
+	default:
+		dVals := distinctColumn.values[:rows*4]
+		for row, gc := range gVals {
+			g := groupMap[gc]
+			if g < 0 {
+				return 0, fmt.Errorf("typedcolumn: query-ready direct group code=%d outside domain", gc)
+			}
+			dLocal := binary.LittleEndian.Uint32(dVals[row*4:])
+			if int(dLocal) >= dLen {
+				return 0, fmt.Errorf("typedcolumn: query-ready direct distinct code=%d outside domain", dLocal)
+			}
+			d := distinctTranslation[dLocal]
+			if d < 0 {
+				return 0, fmt.Errorf("typedcolumn: query-ready direct distinct code=%d outside domain", dLocal)
+			}
+			localCounts[g]++
+			cell := uint(groupBase[gc] + d)
+			localBits[cell>>6] |= uint64(1) << (cell & 63)
+		}
+	}
+	return rows * 2, nil
 }
