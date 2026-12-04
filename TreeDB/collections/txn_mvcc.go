@@ -64,15 +64,17 @@ type txnStagedWrite struct {
 }
 
 type txnCollectionState struct {
-	name         string
-	col          *Collection
-	view         *CollectionReadView
-	meta         CollectionMeta
-	writes       map[string]txnStagedWrite
-	reads        map[string]struct{}
-	snapExisted  map[string]bool   // cached snapshot existence for written/read keys
-	snapDocCache map[string][]byte // cached snapshot doc bytes for written/read keys
-	hasWrites    bool
+	name              string
+	col               *Collection
+	view              *CollectionReadView
+	meta              CollectionMeta
+	nativeIncarnation uint64
+	legacyDomain      *collectionWriteDomain
+	writes            map[string]txnStagedWrite
+	reads             map[string]struct{}
+	snapExisted       map[string]bool   // cached snapshot existence for written/read keys
+	snapDocCache      map[string][]byte // cached snapshot doc bytes for written/read keys
+	hasWrites         bool
 }
 
 // Transaction is a single-node COW MVCC multi-document, multi-collection ACID
@@ -633,7 +635,11 @@ func (tx *Transaction) ensureCollectionLocked(name string) (*txnCollectionState,
 	if err != nil {
 		return nil, err
 	}
-	var view *CollectionReadView
+	var (
+		view              *CollectionReadView
+		nativeIncarnation uint64
+		legacyDomain      *collectionWriteDomain
+	)
 	if tx.manager.nativeJSON != nil {
 		view, err = col.openNativeReadViewFromCapture(tx.nativeCapture)
 		if err != nil && !errors.Is(err, tree.ErrKeyNotFound) {
@@ -641,8 +647,38 @@ func (tx *Transaction) ensureCollectionLocked(name string) (*txnCollectionState,
 		}
 		if errors.Is(err, tree.ErrKeyNotFound) {
 			view = nil
+		} else if view != nil && view.nativeRead != nil && view.nativeRead.collection != nil {
+			nativeIncarnation = view.nativeRead.collection.incarnation
+		}
+		if nativeIncarnation == 0 {
+			liveRead, liveErr := tx.manager.nativeJSON.Capture(name)
+			if liveErr != nil {
+				if view != nil {
+					_ = view.Close()
+				}
+				if errors.Is(liveErr, ErrCollectionNotFound) || errors.Is(liveErr, tree.ErrKeyNotFound) {
+					return nil, ErrTxnConflict
+				}
+				return nil, liveErr
+			}
+			if liveRead != nil {
+				if liveRead.collection != nil {
+					nativeIncarnation = liveRead.collection.incarnation
+				}
+				_ = liveRead.Close()
+			}
+			if nativeIncarnation == 0 {
+				if view != nil {
+					_ = view.Close()
+				}
+				return nil, ErrTxnConflict
+			}
 		}
 	} else {
+		legacyDomain = col.writeDomain
+		if legacyDomain == nil || legacyDomain.dropped.Load() {
+			return nil, ErrTxnConflict
+		}
 		catalog, err := col.catalogForSnapshot(tx.snap)
 		if err != nil {
 			return nil, err
@@ -661,6 +697,12 @@ func (tx *Transaction) ensureCollectionLocked(name string) (*txnCollectionState,
 	} else {
 		meta = col.Meta()
 	}
+	if tx.manager.nativeJSON == nil && normalizedDocumentFormat(meta.Options.DocumentFormat) == DocumentFormatTemplateV1 {
+		if view != nil {
+			_ = view.Close()
+		}
+		return nil, fmt.Errorf("%w: collection %q uses template-v1 document format not supported in legacy multi-document transactions", ErrTxnUnsupportedSchema, name)
+	}
 	if columnStoreCanReconstructDocument(meta) || nativeColumnNeedsReconstruct(&meta) {
 		if view != nil {
 			_ = view.Close()
@@ -674,10 +716,12 @@ func (tx *Transaction) ensureCollectionLocked(name string) (*txnCollectionState,
 		return nil, fmt.Errorf("%w: collection %q uses buffered indexed overlay roots not yet supported in multi-document transactions", ErrTxnUnsupportedSchema, name)
 	}
 	st := &txnCollectionState{
-		name: name,
-		col:  col,
-		view: view,
-		meta: meta,
+		name:              name,
+		col:               col,
+		view:              view,
+		meta:              meta,
+		nativeIncarnation: nativeIncarnation,
+		legacyDomain:      legacyDomain,
 	}
 	if tx.collections == nil {
 		tx.collections = make(map[string]*txnCollectionState, 4)
@@ -862,28 +906,51 @@ func (tx *Transaction) validateReadOnlyConflictsLocked() error {
 	if m.nativeJSON != nil {
 		for _, colName := range colNames {
 			st := tx.collections[colName]
+			liveRead, err := m.nativeJSON.Capture(colName)
+			if err != nil {
+				if errors.Is(err, ErrCollectionNotFound) || errors.Is(err, tree.ErrKeyNotFound) {
+					return ErrTxnConflict
+				}
+				return err
+			}
+			if liveRead == nil || liveRead.collection == nil || st.nativeIncarnation == 0 || liveRead.collection.incarnation != st.nativeIncarnation {
+				if liveRead != nil {
+					_ = liveRead.Close()
+				}
+				return ErrTxnConflict
+			}
 			for docKey := range st.reads {
-				liveDoc, err := st.col.Get([]byte(docKey))
+				liveDoc, err := liveRead.Get([]byte(docKey))
 				if err != nil {
 					if errors.Is(err, tree.ErrKeyNotFound) {
 						liveDoc = nil
 					} else {
+						_ = liveRead.Close()
 						return err
 					}
 				}
 				snapExists := st.snapExisted[docKey]
 				snapDoc := st.snapDocCache[docKey]
 				if snapExists != (liveDoc != nil) || (snapExists && !bytes.Equal(snapDoc, liveDoc)) {
+					_ = liveRead.Close()
 					return ErrTxnConflict
 				}
 			}
+			_ = liveRead.Close()
 		}
 		return nil
 	}
 
 	for _, colName := range colNames {
-		col := tx.collections[colName].col
-		if err := retryOrderedRootPublishConflict(col.flushBufferedWrites); err != nil {
+		st := tx.collections[colName]
+		domain := st.legacyDomain
+		if domain == nil || domain.dropped.Load() || m.existingWriteDomainForCollection(colName) != domain {
+			return ErrTxnConflict
+		}
+		if err := retryOrderedRootPublishConflict(st.col.flushBufferedWrites); err != nil {
+			if domain.dropped.Load() || m.existingWriteDomainForCollection(colName) != domain {
+				return ErrTxnConflict
+			}
 			return err
 		}
 	}
@@ -895,9 +962,16 @@ func (tx *Transaction) validateReadOnlyConflictsLocked() error {
 
 	for _, colName := range colNames {
 		st := tx.collections[colName]
+		domain := st.legacyDomain
+		if domain == nil || domain.dropped.Load() || m.existingWriteDomainForCollection(colName) != domain {
+			return ErrTxnConflict
+		}
 		cat, err := st.col.catalogForSnapshot(liveSnap)
 		if err != nil {
 			return err
+		}
+		if cat == nil {
+			return ErrTxnConflict
 		}
 		for docKey := range st.reads {
 			var (
@@ -945,22 +1019,52 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context) error {
 		}
 	}
 
-	// 2. Open atomic NativeJSONTxn across all written collections.
+	// 2. Open atomic NativeJSONTxn across all written collections and verify
+	// every touched collection still has the exact same incarnation.
 	ntx, err := tx.manager.nativeJSON.Begin(colNames[0], colNames[1:]...)
 	if err != nil {
+		if errors.Is(err, ErrCollectionNotFound) || errors.Is(err, tree.ErrKeyNotFound) {
+			return ErrTxnConflict
+		}
 		return err
 	}
 	defer func() { _ = ntx.Close() }()
 
-	// 3. Live-vs-snapshot conflict check (catches concurrent non-transactional writes).
+	for i := range ntx.bindings {
+		b := &ntx.bindings[i]
+		st := tx.collections[b.name]
+		if st == nil || st.nativeIncarnation == 0 || b.incarnation != st.nativeIncarnation {
+			return ErrTxnConflict
+		}
+	}
+
+	// 3. Live-vs-snapshot conflict check (catches concurrent non-transactional writes
+	// and drop/recreate of read-only touched collections).
 	for colName, st := range tx.collections {
+		var roLiveRead *NativeJSONRead
+		if !st.hasWrites {
+			liveRead, capErr := tx.manager.nativeJSON.Capture(colName)
+			if capErr != nil {
+				if errors.Is(capErr, ErrCollectionNotFound) || errors.Is(capErr, tree.ErrKeyNotFound) {
+					return ErrTxnConflict
+				}
+				return capErr
+			}
+			if liveRead == nil || liveRead.collection == nil || st.nativeIncarnation == 0 || liveRead.collection.incarnation != st.nativeIncarnation {
+				if liveRead != nil {
+					_ = liveRead.Close()
+				}
+				return ErrTxnConflict
+			}
+			roLiveRead = liveRead
+		}
 		checkKey := func(docKey string) error {
 			var liveDoc []byte
 			var liveErr error
 			if st.hasWrites {
 				liveDoc, liveErr = ntx.GetFrom(colName, []byte(docKey))
 			} else {
-				liveDoc, liveErr = st.col.Get([]byte(docKey))
+				liveDoc, liveErr = roLiveRead.Get([]byte(docKey))
 			}
 			if liveErr != nil {
 				if errors.Is(liveErr, tree.ErrKeyNotFound) {
@@ -976,20 +1080,27 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context) error {
 			}
 			return nil
 		}
+		var checkErr error
 		for docKey := range st.writes {
-			if err := checkKey(docKey); err != nil {
-				return err
+			if checkErr = checkKey(docKey); checkErr != nil {
+				break
 			}
 		}
-		if tx.opts.TrackReadSet {
+		if checkErr == nil && tx.opts.TrackReadSet {
 			for docKey := range st.reads {
 				if _, alsoWritten := st.writes[docKey]; alsoWritten {
 					continue
 				}
-				if err := checkKey(docKey); err != nil {
-					return err
+				if checkErr = checkKey(docKey); checkErr != nil {
+					break
 				}
 			}
+		}
+		if roLiveRead != nil {
+			_ = roLiveRead.Close()
+		}
+		if checkErr != nil {
+			return checkErr
 		}
 	}
 
@@ -1054,7 +1165,7 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context) error {
 		}
 	}
 	if err := ntx.Commit(); err != nil {
-		if errors.Is(err, backenddb.ErrTxnTooOld) || errors.Is(err, backenddb.ErrConcurrentModification) || errors.Is(err, ErrConcurrentMutation) {
+		if errors.Is(err, backenddb.ErrTxnTooOld) || errors.Is(err, backenddb.ErrConcurrentModification) || errors.Is(err, ErrConcurrentMutation) || errors.Is(err, backenddb.ErrRootPublicationBasisMismatch) || errors.Is(err, ErrCollectionNotFound) {
 			return ErrTxnConflict
 		}
 		return err
@@ -1080,11 +1191,18 @@ func (tx *Transaction) commitLegacyLocked(ctx context.Context) error {
 	}
 	sort.Strings(allNames)
 
-	// Pre-flush write domains outside domain.mu to drain async indexed flushes
-	// and vector publication admission before acquiring all domain locks.
+	// Verify every touched collection still has the same write-domain identity
+	// (not dropped or replaced) before pre-flushing.
 	for _, name := range allNames {
-		col := tx.collections[name].col
-		if err := retryOrderedRootPublishConflict(col.flushBufferedWrites); err != nil {
+		st := tx.collections[name]
+		domain := st.legacyDomain
+		if domain == nil || domain.dropped.Load() || m.existingWriteDomainForCollection(name) != domain {
+			return ErrTxnConflict
+		}
+		if err := retryOrderedRootPublishConflict(st.col.flushBufferedWrites); err != nil {
+			if domain.dropped.Load() || m.existingWriteDomainForCollection(name) != domain {
+				return ErrTxnConflict
+			}
 			return err
 		}
 	}
@@ -1104,15 +1222,18 @@ func (tx *Transaction) commitLegacyLocked(ctx context.Context) error {
 	for {
 		var asyncCol *Collection
 		for _, name := range allNames {
-			col := tx.collections[name].col
-			domain := col.writeDomain
-			if domain == nil {
-				continue
+			st := tx.collections[name]
+			domain := st.legacyDomain
+			if domain == nil || domain.dropped.Load() || m.existingWriteDomainForCollection(name) != domain {
+				return ErrTxnConflict
 			}
 			domain.mu.Lock()
 			lockedDomains = append(lockedDomains, domain)
+			if domain.dropped.Load() || m.existingWriteDomainForCollection(name) != domain {
+				return ErrTxnConflict
+			}
 			if domain.indexedAsyncFlushRunning() {
-				asyncCol = col
+				asyncCol = st.col
 				break
 			}
 		}
@@ -1153,7 +1274,10 @@ func (tx *Transaction) commitLegacyLocked(ctx context.Context) error {
 			return err
 		}
 		if cat == nil {
-			return ErrCollectionNotFound
+			return ErrTxnConflict
+		}
+		if normalizedDocumentFormat(cat.meta.Options.DocumentFormat) == DocumentFormatTemplateV1 {
+			return fmt.Errorf("%w: collection %q uses template-v1 document format not supported in legacy multi-document transactions", ErrTxnUnsupportedSchema, colName)
 		}
 		if len(cat.rootOverlays) > 0 || collectionMetaUsesIndexedOverlayRoots(cat.meta) {
 			return fmt.Errorf("%w: collection %q uses buffered indexed overlay roots not yet supported in legacy multi-document transactions", ErrTxnUnsupportedSchema, colName)

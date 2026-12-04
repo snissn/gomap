@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	treedb "github.com/snissn/gomap/TreeDB"
 	backenddb "github.com/snissn/gomap/TreeDB/db"
 )
 
@@ -1002,5 +1003,240 @@ func TestCollectionTxn_RejectsBufferedIndexedOverlayRoots(t *testing.T) {
 	}
 	if string(got) != `{"tag":"a","v":1}` {
 		t.Fatalf("col.Get(k1) = %s, want %s", got, `{"tag":"a","v":1}`)
+	}
+}
+
+func openNativeTxnTestManager(t *testing.T) *CollectionManager {
+	t.Helper()
+	opts := treedb.OptionsFor(treedb.ProfileCommandWALRelaxed, t.TempDir())
+	opts.MemtableMode = "cow_btree"
+	opts.FlushThreshold = 1 << 30
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	owner, err := treedb.Open(opts)
+	if err != nil {
+		t.Fatalf("open native db: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := owner.Close(); err != nil {
+			t.Errorf("close native db: %v", err)
+		}
+	})
+	backend, err := owner.NativeSemanticBackend()
+	if err != nil {
+		t.Fatalf("NativeSemanticBackend: %v", err)
+	}
+	mgr := NewCollectionManager(backend)
+	t.Cleanup(func() { _ = mgr.Close() })
+	return mgr
+}
+
+func TestCollectionTxn_LegacyTemplateV1FailClosed(t *testing.T) {
+	_, mgr, _ := openTxnTestManager(t)
+
+	meta := &CollectionMeta{
+		Name: "tpl_items",
+		Options: CollectionOptions{
+			DocumentFormat: DocumentFormatTemplateV1,
+		},
+	}
+	if _, err := mgr.CreateCollection(meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("tpl_items")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	seedEnv, err := EncodeTemplateV1DocumentJSON([]byte(`{"kind":"seed","v":1}`))
+	if err != nil {
+		t.Fatalf("EncodeTemplateV1InputJSON seed: %v", err)
+	}
+	if _, err := col.Insert([]byte("seed"), seedEnv); err != nil {
+		t.Fatalf("Insert seed: %v", err)
+	}
+
+	tx, err := mgr.BeginTransaction(TransactionOptions{})
+	if err != nil {
+		t.Fatalf("BeginTransaction: %v", err)
+	}
+	defer func() { _ = tx.Abort() }()
+
+	stagedEnv, err := EncodeTemplateV1DocumentJSON([]byte(`{"kind":"txn","v":2}`))
+	if err != nil {
+		t.Fatalf("EncodeTemplateV1InputJSON staged: %v", err)
+	}
+	if _, err := tx.Insert("tpl_items", []byte("k1"), stagedEnv); !errors.Is(err, ErrTxnUnsupportedSchema) {
+		t.Fatalf("tx.Insert on legacy template-v1 collection = %v, want ErrTxnUnsupportedSchema", err)
+	}
+	if _, err := tx.Get("tpl_items", []byte("seed")); !errors.Is(err, ErrTxnUnsupportedSchema) {
+		t.Fatalf("tx.Get on legacy template-v1 collection = %v, want ErrTxnUnsupportedSchema", err)
+	}
+
+	// Ensure k1 was not written and seed remains readable via normal materializer.
+	if got, err := col.Get([]byte("k1")); err != nil || got != nil {
+		t.Fatalf("col.Get(k1) = (%x, %v), want (nil, nil)", got, err)
+	}
+	rawSeed, err := col.Get([]byte("seed"))
+	if err != nil || rawSeed == nil {
+		t.Fatalf("col.Get(seed) = (%x, %v), want non-nil", rawSeed, err)
+	}
+	mat, err := col.NewStoredDocumentJSONMaterializer()
+	if err != nil {
+		t.Fatalf("NewStoredDocumentJSONMaterializer: %v", err)
+	}
+	defer func() { _ = mat.Close() }()
+	jsonBytes, err := mat.StoredDocumentJSON(rawSeed)
+	if err != nil {
+		t.Fatalf("MaterializeJSON(seed): %v", err)
+	}
+	if !bytes.Contains(jsonBytes, []byte(`"seed"`)) {
+		t.Fatalf("MaterializeJSON(seed) = %s, want seed", jsonBytes)
+	}
+}
+
+func TestCollectionTxn_DropAndRecreateCollectionConflicts(t *testing.T) {
+	modes := []struct {
+		name string
+		open func(t *testing.T) *CollectionManager
+	}{
+		{
+			name: "legacy",
+			open: func(t *testing.T) *CollectionManager {
+				_, mgr, _ := openTxnTestManager(t)
+				return mgr
+			},
+		},
+		{
+			name: "native",
+			open: openNativeTxnTestManager,
+		},
+	}
+
+	for _, mode := range modes {
+		t.Run(mode.name+"/staged_insert", func(t *testing.T) {
+			mgr := mode.open(t)
+			if _, err := mgr.CreateCollection(&CollectionMeta{Name: "items"}); err != nil {
+				t.Fatalf("CreateCollection items: %v", err)
+			}
+
+			tx, err := mgr.BeginTransaction(TransactionOptions{})
+			if err != nil {
+				t.Fatalf("BeginTransaction: %v", err)
+			}
+			if _, err := tx.Insert("items", []byte("k1"), []byte(`{"v":1}`)); err != nil {
+				t.Fatalf("tx.Insert: %v", err)
+			}
+
+			// Drop and recreate the collection under the same name before Commit.
+			dropped, err := mgr.DropCollection("items")
+			if err != nil || !dropped {
+				t.Fatalf("DropCollection = (%v, %v), want (true, nil)", dropped, err)
+			}
+			if _, err := mgr.CreateCollection(&CollectionMeta{Name: "items"}); err != nil {
+				t.Fatalf("recreate items: %v", err)
+			}
+
+			if err := tx.Commit(context.Background()); !errors.Is(err, ErrTxnConflict) {
+				t.Fatalf("tx.Commit after drop+recreate = %v, want ErrTxnConflict", err)
+			}
+
+			// Replacement collection must remain empty.
+			col, err := mgr.OpenCollection("items")
+			if err != nil {
+				t.Fatalf("OpenCollection replacement: %v", err)
+			}
+			got, err := col.Get([]byte("k1"))
+			if err != nil {
+				t.Fatalf("replacement col.Get(k1): %v", err)
+			}
+			if got != nil {
+				t.Fatalf("replacement col unexpectedly contains k1=%s", got)
+			}
+		})
+
+		t.Run(mode.name+"/read_then_write_other", func(t *testing.T) {
+			mgr := mode.open(t)
+			if _, err := mgr.CreateCollection(&CollectionMeta{Name: "items"}); err != nil {
+				t.Fatalf("CreateCollection items: %v", err)
+			}
+			if _, err := mgr.CreateCollection(&CollectionMeta{Name: "other"}); err != nil {
+				t.Fatalf("CreateCollection other: %v", err)
+			}
+			itemsCol, err := mgr.OpenCollection("items")
+			if err != nil {
+				t.Fatalf("OpenCollection items: %v", err)
+			}
+			if _, err := itemsCol.Insert([]byte("k0"), []byte(`{"v":0}`)); err != nil {
+				t.Fatalf("Insert k0: %v", err)
+			}
+
+			tx, err := mgr.BeginTransaction(TransactionOptions{TrackReadSet: true})
+			if err != nil {
+				t.Fatalf("BeginTransaction: %v", err)
+			}
+			if _, err := tx.Get("items", []byte("k0")); err != nil {
+				t.Fatalf("tx.Get(items, k0): %v", err)
+			}
+			if _, err := tx.Insert("other", []byte("o1"), []byte(`{"v":1}`)); err != nil {
+				t.Fatalf("tx.Insert(other, o1): %v", err)
+			}
+
+			dropped, err := mgr.DropCollection("items")
+			if err != nil || !dropped {
+				t.Fatalf("DropCollection items = (%v, %v), want (true, nil)", dropped, err)
+			}
+			if _, err := mgr.CreateCollection(&CollectionMeta{Name: "items"}); err != nil {
+				t.Fatalf("recreate items: %v", err)
+			}
+
+			if err := tx.Commit(context.Background()); !errors.Is(err, ErrTxnConflict) {
+				t.Fatalf("tx.Commit after read collection drop+recreate = %v, want ErrTxnConflict", err)
+			}
+
+			otherCol, err := mgr.OpenCollection("other")
+			if err != nil {
+				t.Fatalf("OpenCollection other: %v", err)
+			}
+			got, err := otherCol.Get([]byte("o1"))
+			if err != nil {
+				t.Fatalf("other.Get(o1): %v", err)
+			}
+			if got != nil {
+				t.Fatalf("other col unexpectedly contains o1=%s", got)
+			}
+		})
+
+		t.Run(mode.name+"/read_absent_then_write_other", func(t *testing.T) {
+			mgr := mode.open(t)
+			if _, err := mgr.CreateCollection(&CollectionMeta{Name: "items"}); err != nil {
+				t.Fatalf("CreateCollection items: %v", err)
+			}
+			if _, err := mgr.CreateCollection(&CollectionMeta{Name: "other"}); err != nil {
+				t.Fatalf("CreateCollection other: %v", err)
+			}
+
+			tx, err := mgr.BeginTransaction(TransactionOptions{TrackReadSet: true})
+			if err != nil {
+				t.Fatalf("BeginTransaction: %v", err)
+			}
+			if got, err := tx.Get("items", []byte("missing")); err != nil || got != nil {
+				t.Fatalf("tx.Get(items, missing) = (%s, %v), want (nil, nil)", got, err)
+			}
+			if _, err := tx.Insert("other", []byte("o2"), []byte(`{"v":2}`)); err != nil {
+				t.Fatalf("tx.Insert(other, o2): %v", err)
+			}
+
+			dropped, err := mgr.DropCollection("items")
+			if err != nil || !dropped {
+				t.Fatalf("DropCollection items = (%v, %v), want (true, nil)", dropped, err)
+			}
+			if _, err := mgr.CreateCollection(&CollectionMeta{Name: "items"}); err != nil {
+				t.Fatalf("recreate items: %v", err)
+			}
+
+			if err := tx.Commit(context.Background()); !errors.Is(err, ErrTxnConflict) {
+				t.Fatalf("tx.Commit after read-absent collection drop+recreate = %v, want ErrTxnConflict", err)
+			}
+		})
 	}
 }

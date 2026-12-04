@@ -1147,3 +1147,324 @@ func TestMongoTxn_CursorBoundToTransactionClosedOnAbortAndRejectedOutsideTxn(t *
 		t.Fatalf("abortTransaction txn2 failed: %v", abort2Resp)
 	}
 }
+
+func TestMongoGatewayTransaction_PrincipalBindingAndIncarnationIsolation(t *testing.T) {
+	server, catalog := newAuthorizationTestServer(t)
+	if err := catalog.UpsertPassword("admin", "root", []byte("root password")); err != nil {
+		t.Fatal(err)
+	}
+	if err := catalog.UpsertPassword("admin", "reader", []byte("reader password")); err != nil {
+		t.Fatal(err)
+	}
+	if err := catalog.SetUserRoles("admin", "reader", []AuthRoleGrant{{Role: AuthRoleRead, Database: "app", Collection: "items"}}); err != nil {
+		t.Fatal(err)
+	}
+	setAuthorizationTestUser(server, 1, "admin", "root")
+	setAuthorizationTestUser(server, 2, "admin", "reader")
+
+	lsid := makeTestLSID(0xA1)
+	txnNum := int64(1)
+
+	// Root starts a transaction and stages an insert.
+	insResp := serveAuthorizationCommand(t, server, 1, 1, bson.D{
+		{Key: "insert", Value: "items"},
+		{Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: "secret"}, {Key: "v", Value: int32(1)}}}},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: txnNum},
+		{Key: "startTransaction", Value: true},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "app"},
+	})
+	if okVal, _ := insResp.Lookup("ok").DoubleOK(); okVal != 1 {
+		t.Fatalf("root transactional insert failed: %v", insResp)
+	}
+
+	// Reader (different authenticated principal) must NOT be able to commit root's transaction.
+	readerCommit := serveAuthorizationCommand(t, server, 2, 2, bson.D{
+		{Key: "commitTransaction", Value: int32(1)},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: txnNum},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "admin"},
+	})
+	assertCommandErrorCode(t, readerCommit, mongoTxnCodeNoSuchTransaction, "NoSuchTransaction")
+
+	// Reader must NOT be able to abort root's transaction.
+	readerAbort := serveAuthorizationCommand(t, server, 2, 3, bson.D{
+		{Key: "abortTransaction", Value: int32(1)},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: txnNum},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "admin"},
+	})
+	assertCommandErrorCode(t, readerAbort, mongoTxnCodeNoSuchTransaction, "NoSuchTransaction")
+
+	// Reader calling endSessions with root's lsid must NOT drop root's transaction.
+	endResp := serveAuthorizationCommand(t, server, 2, 4, bson.D{
+		{Key: "endSessions", Value: bson.A{lsid}},
+		{Key: "$db", Value: "admin"},
+	})
+	if okVal, _ := endResp.Lookup("ok").DoubleOK(); okVal != 1 {
+		t.Fatalf("reader endSessions failed: %v", endResp)
+	}
+
+	// Root can still commit its own transaction.
+	rootCommit := serveAuthorizationCommand(t, server, 1, 5, bson.D{
+		{Key: "commitTransaction", Value: int32(1)},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: txnNum},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "admin"},
+	})
+	if okVal, _ := rootCommit.Lookup("ok").DoubleOK(); okVal != 1 {
+		t.Fatalf("root commitTransaction failed: %v", rootCommit)
+	}
+
+	// Reader retrying commitTransaction with root's (lsid, txnNumber) must NOT observe root's cached outcome.
+	readerRetry := serveAuthorizationCommand(t, server, 2, 6, bson.D{
+		{Key: "commitTransaction", Value: int32(1)},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: txnNum},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "admin"},
+	})
+	assertCommandErrorCode(t, readerRetry, mongoTxnCodeNoSuchTransaction, "NoSuchTransaction")
+
+	// Verify drop+recreate user (new incarnation) cannot access old incarnation's transaction.
+	if err := catalog.UpsertPassword("admin", "alice", []byte("alice pw 1")); err != nil {
+		t.Fatal(err)
+	}
+	if err := catalog.SetUserRoles("admin", "alice", []AuthRoleGrant{{Role: AuthRoleReadWrite, Database: "app"}}); err != nil {
+		t.Fatal(err)
+	}
+	setAuthorizationTestUser(server, 3, "admin", "alice")
+
+	lsid2 := makeTestLSID(0xA2)
+	aliceIns := serveAuthorizationCommand(t, server, 3, 7, bson.D{
+		{Key: "insert", Value: "items"},
+		{Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: "old-incarnation"}, {Key: "v", Value: int32(2)}}}},
+		{Key: "lsid", Value: lsid2},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "startTransaction", Value: true},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "app"},
+	})
+	if okVal, _ := aliceIns.Lookup("ok").DoubleOK(); okVal != 1 {
+		t.Fatalf("alice insert failed: %v", aliceIns)
+	}
+
+	// Drop and recreate alice -> new incarnation.
+	if err := catalog.DropUser("admin", "alice"); err != nil {
+		t.Fatal(err)
+	}
+	if err := catalog.UpsertPassword("admin", "alice", []byte("alice pw 2")); err != nil {
+		t.Fatal(err)
+	}
+	if err := catalog.SetUserRoles("admin", "alice", []AuthRoleGrant{{Role: AuthRoleReadWrite, Database: "app"}}); err != nil {
+		t.Fatal(err)
+	}
+	setAuthorizationTestUser(server, 4, "admin", "alice")
+
+	// Recreated alice must NOT be able to commit old incarnation's transaction.
+	newAliceCommit := serveAuthorizationCommand(t, server, 4, 8, bson.D{
+		{Key: "commitTransaction", Value: int32(1)},
+		{Key: "lsid", Value: lsid2},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "admin"},
+	})
+	assertCommandErrorCode(t, newAliceCommit, mongoTxnCodeNoSuchTransaction, "NoSuchTransaction")
+
+	// Verify old-incarnation doc was never committed.
+	findResp := serveAuthorizationCommand(t, server, 1, 9, bson.D{
+		{Key: "find", Value: "items"},
+		{Key: "filter", Value: bson.D{{Key: "_id", Value: "old-incarnation"}}},
+		{Key: "$db", Value: "app"},
+	})
+	firstBatch, ok := findResp.Lookup("cursor", "firstBatch").ArrayOK()
+	if !ok {
+		t.Fatalf("find missing firstBatch: %v", findResp)
+	}
+	vals, _ := firstBatch.Values()
+	if len(vals) != 0 {
+		t.Fatalf("old-incarnation doc unexpectedly committed: %v", vals)
+	}
+}
+
+func TestMongoGatewayTransaction_ConcurrentCommitRetryWaitsForInFlight(t *testing.T) {
+	t.Run("success", func(t *testing.T) {
+		server := newMongoCompatibilityMatrixServer(t)
+		mgr := server.txnManagerForServer()
+
+		commitStarted := make(chan struct{})
+		releaseCommit := make(chan struct{})
+		var hookOnce sync.Once
+		mgr.onBeforeCommit = func(mongoTxnKey) {
+			hookOnce.Do(func() {
+				close(commitStarted)
+				<-releaseCommit
+			})
+		}
+
+		lsid := makeTestLSID(0xB1)
+		txnNum := int64(1)
+
+		insResp := serveCommand(t, server, 1, bson.D{
+			{Key: "insert", Value: "items"},
+			{Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: "k1"}, {Key: "v", Value: int32(42)}}}},
+			{Key: "lsid", Value: lsid},
+			{Key: "txnNumber", Value: txnNum},
+			{Key: "startTransaction", Value: true},
+			{Key: "autocommit", Value: false},
+			{Key: "$db", Value: "app"},
+		})
+		if okVal, _ := insResp.Lookup("ok").DoubleOK(); okVal != 1 {
+			t.Fatalf("insert failed: %v", insResp)
+		}
+
+		commitCmd := bson.D{
+			{Key: "commitTransaction", Value: int32(1)},
+			{Key: "lsid", Value: lsid},
+			{Key: "txnNumber", Value: txnNum},
+			{Key: "autocommit", Value: false},
+			{Key: "$db", Value: "admin"},
+		}
+		abortCmd := bson.D{
+			{Key: "abortTransaction", Value: int32(1)},
+			{Key: "lsid", Value: lsid},
+			{Key: "txnNumber", Value: txnNum},
+			{Key: "autocommit", Value: false},
+			{Key: "$db", Value: "admin"},
+		}
+
+		var (
+			wg        sync.WaitGroup
+			resp1     bson.Raw
+			resp2     bson.Raw
+			abortResp bson.Raw
+			retryDone = make(chan struct{})
+		)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			resp1 = serveCommand(t, server, 1, commitCmd)
+		}()
+
+		<-commitStarted
+
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			defer close(retryDone)
+			resp2 = serveCommand(t, server, 2, commitCmd)
+		}()
+		go func() {
+			defer wg.Done()
+			abortResp = serveCommand(t, server, 3, abortCmd)
+		}()
+
+		// Retry must wait for the in-flight commit instead of returning NoSuchTransaction immediately.
+		select {
+		case <-retryDone:
+			t.Fatalf("commit retry returned prematurely while commit was still in flight: %v", resp2)
+		case <-time.After(25 * time.Millisecond):
+		}
+
+		close(releaseCommit)
+		wg.Wait()
+
+		if okVal, _ := resp1.Lookup("ok").DoubleOK(); okVal != 1 {
+			t.Fatalf("primary commitTransaction failed: %v", resp1)
+		}
+		if okVal, _ := resp2.Lookup("ok").DoubleOK(); okVal != 1 {
+			t.Fatalf("concurrent retry commitTransaction failed (want ok=1): %v", resp2)
+		}
+		assertCommandErrorCode(t, abortResp, mongoTxnCodeTransactionCommitted, "TransactionCommitted")
+	})
+
+	t.Run("conflict", func(t *testing.T) {
+		server := newMongoCompatibilityMatrixServer(t)
+		mgr := server.txnManagerForServer()
+
+		// Seed k1 before starting transaction.
+		seedResp := serveCommand(t, server, 1, bson.D{
+			{Key: "insert", Value: "items"},
+			{Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: "k1"}, {Key: "v", Value: int32(1)}}}},
+			{Key: "$db", Value: "app"},
+		})
+		if okVal, _ := seedResp.Lookup("ok").DoubleOK(); okVal != 1 {
+			t.Fatalf("seed insert failed: %v", seedResp)
+		}
+
+		commitStarted := make(chan struct{})
+		releaseCommit := make(chan struct{})
+		var hookOnce sync.Once
+		mgr.onBeforeCommit = func(mongoTxnKey) {
+			hookOnce.Do(func() {
+				close(commitStarted)
+				<-releaseCommit
+			})
+		}
+
+		lsid := makeTestLSID(0xB2)
+		txnNum := int64(1)
+		updResp := serveCommand(t, server, 1, bson.D{
+			{Key: "update", Value: "items"},
+			{Key: "updates", Value: bson.A{bson.D{
+				{Key: "q", Value: bson.D{{Key: "_id", Value: "k1"}}},
+				{Key: "u", Value: bson.D{{Key: "$set", Value: bson.D{{Key: "v", Value: int32(2)}}}}},
+			}}},
+			{Key: "lsid", Value: lsid},
+			{Key: "txnNumber", Value: txnNum},
+			{Key: "startTransaction", Value: true},
+			{Key: "autocommit", Value: false},
+			{Key: "$db", Value: "app"},
+		})
+		if okVal, _ := updResp.Lookup("ok").DoubleOK(); okVal != 1 {
+			t.Fatalf("txn update failed: %v", updResp)
+		}
+
+		// Conflicting non-transactional update to k1.
+		conflictResp := serveCommand(t, server, 1, bson.D{
+			{Key: "update", Value: "items"},
+			{Key: "updates", Value: bson.A{bson.D{
+				{Key: "q", Value: bson.D{{Key: "_id", Value: "k1"}}},
+				{Key: "u", Value: bson.D{{Key: "$set", Value: bson.D{{Key: "v", Value: int32(99)}}}}},
+			}}},
+			{Key: "$db", Value: "app"},
+		})
+		if okVal, _ := conflictResp.Lookup("ok").DoubleOK(); okVal != 1 {
+			t.Fatalf("conflicting update failed: %v", conflictResp)
+		}
+
+		commitCmd := bson.D{
+			{Key: "commitTransaction", Value: int32(1)},
+			{Key: "lsid", Value: lsid},
+			{Key: "txnNumber", Value: txnNum},
+			{Key: "autocommit", Value: false},
+			{Key: "$db", Value: "admin"},
+		}
+		var (
+			wg    sync.WaitGroup
+			resp1 bson.Raw
+			resp2 bson.Raw
+		)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			resp1 = serveCommand(t, server, 1, commitCmd)
+		}()
+		<-commitStarted
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			resp2 = serveCommand(t, server, 2, commitCmd)
+		}()
+		time.Sleep(20 * time.Millisecond)
+		close(releaseCommit)
+		wg.Wait()
+
+		assertCommandErrorCode(t, resp1, mongoTxnCodeWriteConflict, "WriteConflict")
+		assertCommandErrorCode(t, resp2, mongoTxnCodeWriteConflict, "WriteConflict")
+	})
+}

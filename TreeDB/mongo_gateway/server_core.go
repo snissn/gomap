@@ -1121,15 +1121,15 @@ func (s *Server) dispatchCommandResponse(ctx context.Context, name string, comma
 	case "refreshSessions":
 		return refreshSessionsResponse(command)
 	case "commitTransaction":
-		return s.commitTransactionResponse(ctx, command)
+		return s.commitTransactionResponse(ctx, command, cursorOwner)
 	case "abortTransaction":
-		return s.abortTransactionResponse(command)
+		return s.abortTransactionResponse(ctx, command, cursorOwner)
 	case "endSessions":
 		if err := validateEndSessionsCommand(command); err != nil {
 			return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
 		}
 		s.dropRetrySessionsFromEndSessions(command)
-		s.dropTxnSessionsFromEndSessions(command)
+		s.dropTxnSessionsFromEndSessions(command, cursorOwner)
 		return marshalDocument(bson.D{{Key: "ok", Value: 1.0}})
 	case "hostInfo":
 		return marshalDocument(hostInfoResponse())
