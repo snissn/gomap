@@ -1,6 +1,7 @@
 package collections
 
 import (
+	"bytes"
 	"strings"
 	"testing"
 
@@ -790,5 +791,164 @@ func TestCollectionEngineInferPrecedence(t *testing.T) {
 				t.Fatalf("StorageLayoutSummary.Engine = %q, want %q", summary.Engine, tc.want)
 			}
 		})
+	}
+}
+
+func TestEnginePresetJSONLImportExportPreservesExplicitJSON(t *testing.T) {
+	srcDB, err := backenddb.Open(backenddb.Options{Dir: t.TempDir(), CommandWAL: true})
+	if err != nil {
+		t.Fatalf("open src db: %v", err)
+	}
+	defer func() { _ = srcDB.Close() }()
+	srcMgr := NewCollectionManager(srcDB)
+
+	docJSONOpts, err := NewDocumentCollectionOptions(DocumentFormatJSON)
+	if err != nil {
+		t.Fatalf("NewDocumentCollectionOptions(json): %v", err)
+	}
+	rowJSONOpts, err := NewRowCollectionOptions(DocumentFormatJSON)
+	if err != nil {
+		t.Fatalf("NewRowCollectionOptions(json): %v", err)
+	}
+	hybridJSONOpts, err := NewHybridCollectionOptions(EnginePresetConfig{
+		DocumentFormat: DocumentFormatJSON,
+		Columns:        testEngineSampleColumns(),
+	})
+	if err != nil {
+		t.Fatalf("NewHybridCollectionOptions(json): %v", err)
+	}
+	docT1Opts, err := NewDocumentCollectionOptions(DocumentFormatDefault)
+	if err != nil {
+		t.Fatalf("NewDocumentCollectionOptions(default): %v", err)
+	}
+
+	cases := []struct {
+		name       string
+		opts       CollectionOptions
+		wantEngine CollectionEngine
+		wantFmt    DocumentFormat
+		wantRetEnc ColumnRetainedPayloadEncoding
+	}{
+		{name: "docs_json", opts: docJSONOpts, wantEngine: EngineDocument, wantFmt: DocumentFormatJSON},
+		{name: "rows_json", opts: rowJSONOpts, wantEngine: EngineRow, wantFmt: DocumentFormatJSON},
+		{name: "hybrid_json", opts: hybridJSONOpts, wantEngine: EngineHybrid, wantFmt: DocumentFormatJSON, wantRetEnc: ColumnRetainedPayloadEncodingJSON},
+		{name: "docs_t1", opts: docT1Opts, wantEngine: EngineDocument, wantFmt: DocumentFormatTemplateV1},
+	}
+
+	sampleDoc := []byte(`{"row_id":42,"kind":"acme","note":"hello"}`)
+	insertedIDs := make(map[string][]byte, len(cases))
+	for _, tc := range cases {
+		if _, err := srcMgr.CreateCollection(&CollectionMeta{Name: tc.name, Options: tc.opts}); err != nil {
+			t.Fatalf("create %s: %v", tc.name, err)
+		}
+		col, err := srcMgr.OpenCollection(tc.name)
+		if err != nil {
+			t.Fatalf("open %s: %v", tc.name, err)
+		}
+		id := []byte("id-1")
+		if tc.wantFmt == DocumentFormatTemplateV1 {
+			var enc TemplateV1Encoder
+			raw, encErr := enc.EncodeDocument([]string{"kind", "note", "row_id"}, []any{"acme", "hello", int64(42)})
+			if encErr != nil {
+				t.Fatalf("encode template-v1 %s: %v", tc.name, encErr)
+			}
+			if _, err := col.InsertBatchWithTemplateV1Encoder([][]byte{id}, [][]byte{raw}, &enc); err != nil {
+				t.Fatalf("insert template-v1 %s: %v", tc.name, err)
+			}
+		} else {
+			if _, err := col.Insert(id, sampleDoc); err != nil {
+				t.Fatalf("insert %s: %v", tc.name, err)
+			}
+		}
+		insertedIDs[tc.name] = id
+	}
+
+	var buf bytes.Buffer
+	if _, err := ExportManagerJSONL(srcMgr, &buf, ExportJSONLOptions{}); err != nil {
+		t.Fatalf("ExportManagerJSONL: %v", err)
+	}
+
+	// 1. Default round-trip must preserve explicit JSON and template-v1 across all presets.
+	dstDB, err := backenddb.Open(backenddb.Options{Dir: t.TempDir(), CommandWAL: true})
+	if err != nil {
+		t.Fatalf("open dst db: %v", err)
+	}
+	defer func() { _ = dstDB.Close() }()
+	dstMgr := NewCollectionManager(dstDB)
+
+	importStats, err := ImportManagerJSONL(dstMgr, bytes.NewReader(buf.Bytes()), ImportJSONLOptions{})
+	if err != nil {
+		t.Fatalf("ImportManagerJSONL default: %v", err)
+	}
+	for _, tc := range cases {
+		if got := importStats.CollectionFormats[tc.name]; got != tc.wantFmt {
+			t.Fatalf("%s: stats CollectionFormats=%q, want %q", tc.name, got, tc.wantFmt)
+		}
+		col, err := dstMgr.OpenCollection(tc.name)
+		if err != nil {
+			t.Fatalf("open imported %s: %v", tc.name, err)
+		}
+		meta := col.Meta()
+		if meta.Options.Engine != tc.wantEngine {
+			t.Fatalf("%s: imported Engine=%q, want %q", tc.name, meta.Options.Engine, tc.wantEngine)
+		}
+		if meta.Options.DocumentFormat != tc.wantFmt {
+			t.Fatalf("%s: imported DocumentFormat=%q, want %q", tc.name, meta.Options.DocumentFormat, tc.wantFmt)
+		}
+		if tc.wantRetEnc != "" {
+			if meta.Options.ColumnStore == nil || meta.Options.ColumnStore.RetainedPayloadEncoding != tc.wantRetEnc {
+				t.Fatalf("%s: imported RetainedPayloadEncoding=%v, want %q", tc.name, meta.Options.ColumnStore, tc.wantRetEnc)
+			}
+		}
+		gotDoc, err := col.Get(insertedIDs[tc.name])
+		if err != nil {
+			t.Fatalf("get imported %s: %v", tc.name, err)
+		}
+		if tc.wantFmt == DocumentFormatTemplateV1 {
+			if !bytes.HasPrefix(gotDoc, []byte("TD1D")) {
+				t.Fatalf("%s: expected TD1D payload, got %q", tc.name, string(gotDoc))
+			}
+		} else if !bytes.Contains(gotDoc, []byte(`"kind":"acme"`)) || !bytes.Contains(gotDoc, []byte(`"row_id":42`)) {
+			t.Fatalf("%s: unexpected imported doc %s", tc.name, string(gotDoc))
+		}
+	}
+
+	// 2. Explicit TargetDocumentFormat=json override on EngineDocument(template-v1) must persist json.
+	overrideDB, err := backenddb.Open(backenddb.Options{Dir: t.TempDir(), CommandWAL: true})
+	if err != nil {
+		t.Fatalf("open override db: %v", err)
+	}
+	defer func() { _ = overrideDB.Close() }()
+	overrideMgr := NewCollectionManager(overrideDB)
+
+	overrideStats, err := ImportManagerJSONL(overrideMgr, bytes.NewReader(buf.Bytes()), ImportJSONLOptions{
+		TargetDocumentFormat: DocumentFormatJSON,
+	})
+	if err != nil {
+		t.Fatalf("ImportManagerJSONL TargetDocumentFormat=json: %v", err)
+	}
+	for _, tc := range cases {
+		if got := overrideStats.CollectionFormats[tc.name]; got != DocumentFormatJSON {
+			t.Fatalf("%s (override): stats CollectionFormats=%q, want json", tc.name, got)
+		}
+		col, err := overrideMgr.OpenCollection(tc.name)
+		if err != nil {
+			t.Fatalf("open override %s: %v", tc.name, err)
+		}
+		if got := col.Meta().Options.DocumentFormat; got != DocumentFormatJSON {
+			t.Fatalf("%s (override): imported DocumentFormat=%q, want json", tc.name, got)
+		}
+		if tc.wantRetEnc != "" {
+			if col.Meta().Options.ColumnStore == nil || col.Meta().Options.ColumnStore.RetainedPayloadEncoding != ColumnRetainedPayloadEncodingJSON {
+				t.Fatalf("%s (override): imported RetainedPayloadEncoding=%v, want json", tc.name, col.Meta().Options.ColumnStore)
+			}
+		}
+		gotDoc, err := col.Get(insertedIDs[tc.name])
+		if err != nil {
+			t.Fatalf("get override %s: %v", tc.name, err)
+		}
+		if bytes.HasPrefix(gotDoc, []byte("TD1D")) || !bytes.Contains(gotDoc, []byte(`"kind":"acme"`)) || !bytes.Contains(gotDoc, []byte(`"row_id":42`)) {
+			t.Fatalf("%s (override): expected JSON payload, got %q", tc.name, string(gotDoc))
+		}
 	}
 }

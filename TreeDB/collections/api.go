@@ -28287,19 +28287,11 @@ func normalizeCollectionMetaSyntax(meta CollectionMeta) (CollectionMeta, error) 
 		return CollectionMeta{}, err
 	}
 	meta.Options.Engine = engine
-	rawDocFormat := meta.Options.DocumentFormat
-	if strings.TrimSpace(string(rawDocFormat)) == "" && engineDefaultsDocumentFormatToTemplateV1(engine) {
-		rawDocFormat = DocumentFormatTemplateV1
-	}
-	documentFormat, err := normalizeDocumentFormat(rawDocFormat)
+	documentFormat, err := normalizeDocumentFormatForEngine(engine, meta.Options.DocumentFormat)
 	if err != nil {
 		return CollectionMeta{}, err
 	}
-	if documentFormat == DocumentFormatJSON && !engineDefaultsDocumentFormatToTemplateV1(engine) {
-		meta.Options.DocumentFormat = DocumentFormatDefault
-	} else {
-		meta.Options.DocumentFormat = documentFormat
-	}
+	meta.Options.DocumentFormat = canonicalCollectionOptionDocumentFormatForEngine(engine, documentFormat)
 	if err := normalizeStorageLayoutOptions(&meta, documentFormat); err != nil {
 		return CollectionMeta{}, err
 	}

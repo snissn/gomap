@@ -84,6 +84,24 @@ func engineDefaultsDocumentFormatToTemplateV1(engine CollectionEngine) bool {
 	}
 }
 
+func normalizeDocumentFormatForEngine(engine CollectionEngine, format DocumentFormat) (DocumentFormat, error) {
+	if strings.TrimSpace(string(format)) == "" && engineDefaultsDocumentFormatToTemplateV1(engine) {
+		return DocumentFormatTemplateV1, nil
+	}
+	return normalizeDocumentFormat(format)
+}
+
+func canonicalCollectionOptionDocumentFormatForEngine(engine CollectionEngine, format DocumentFormat) DocumentFormat {
+	normalized, err := normalizeDocumentFormatForEngine(engine, format)
+	if err != nil {
+		return DocumentFormatDefault
+	}
+	if normalized == DocumentFormatJSON && !engineDefaultsDocumentFormatToTemplateV1(engine) {
+		return DocumentFormatDefault
+	}
+	return normalized
+}
+
 func presetDocumentFormatDefaultTemplateV1(format DocumentFormat) (DocumentFormat, error) {
 	if strings.TrimSpace(string(format)) == "" {
 		return DocumentFormatTemplateV1, nil

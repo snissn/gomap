@@ -826,7 +826,11 @@ func selectEffectiveImportFormat(
 	if override, ok := overrides[name]; ok {
 		return override
 	}
-	srcFmt := normalizedDocumentFormat(meta.Options.DocumentFormat)
+	engine, _ := normalizeCollectionEngine(meta.Options.Engine)
+	srcFmt, err := normalizeDocumentFormatForEngine(engine, meta.Options.DocumentFormat)
+	if err != nil {
+		srcFmt = normalizedDocumentFormat(meta.Options.DocumentFormat)
+	}
 	if targetFmt == "" {
 		return srcFmt
 	}
@@ -1247,13 +1251,17 @@ func importJSONL(mgr *CollectionManager, r io.Reader, opts ImportJSONLOptions, s
 				return stats, fmt.Errorf("collections: JSONL line %d collection %q: duplicate collection definition", lineNum, colName)
 			}
 
-			sourceFormat, err := normalizeDocumentFormat(rec.Meta.Options.DocumentFormat)
+			engine, err := normalizeCollectionEngine(rec.Meta.Options.Engine)
+			if err != nil {
+				return stats, fmt.Errorf("collections: JSONL line %d collection %q: %w", lineNum, colName, err)
+			}
+			sourceFormat, err := normalizeDocumentFormatForEngine(engine, rec.Meta.Options.DocumentFormat)
 			if err != nil {
 				return stats, fmt.Errorf("collections: JSONL line %d collection %q: %w", lineNum, colName, err)
 			}
 			meta := sanitizeCollectionMetaForMigration(rec.Meta)
 			effectiveFormat := selectEffectiveImportFormat(colName, meta, targetFmt, overrides, preserveBSON, preserveTypedStorage)
-			meta.Options.DocumentFormat = canonicalCollectionOptionDocumentFormat(effectiveFormat)
+			meta.Options.DocumentFormat = canonicalCollectionOptionDocumentFormatForEngine(engine, effectiveFormat)
 			if meta.Options.ColumnStore != nil && meta.Options.ColumnStore.Enabled && meta.Options.ColumnStore.RetainedPayload == ColumnRetainedPayloadFull {
 				enc, encErr := fullRetainedPayloadEncodingForDocumentFormat(effectiveFormat)
 				if encErr != nil {
