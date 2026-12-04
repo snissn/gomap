@@ -521,10 +521,11 @@ payload formats. Update records contain accepted final documents, not applicatio
 callbacks. Composite members reuse these payloads and retain one outer LSN and
 publication. This pre-alpha activation does not add a compatibility migration.
 
-The operator restorable file set, live backup barrier, and restore validation
-procedure are defined in `TreeDB/docs/spec/backup-restore.md`. A live
-filesystem-level copy without that barrier is unsupported once command-WAL
-external refs can exist.
+The operator restorable file set, live backup barrier, persistent PITR archive
+format (`pitr_manifest.json`, `index.db`, optional `primary.db`, `format.json`,
+`wal/`, `value_vlog/`, `leaf_vlog/`), and restore validation procedure are
+defined in `TreeDB/docs/spec/backup-restore.md`. A live filesystem-level copy
+without that barrier is unsupported once command-WAL external refs can exist.
 
 Raft provider state is separate from the main DB. The local command WAL under
 `wal/` is not a Raft log, and `value_vlog/` remains persistent

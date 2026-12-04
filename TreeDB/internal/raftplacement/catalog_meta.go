@@ -505,7 +505,7 @@ func (a *CatalogMetaAuthorityV1) ValidateCatalogRouteMetadata(_ context.Context,
 		token := metadata.ClusterRouteToken
 		request.Token = &token
 	}
-	decision, err := a.resolved.Route(request)
+	decision, err := a.resolved.routeReadOnly(request)
 	if err != nil {
 		return errors.Join(ErrCatalogMetaRouteMismatch, err)
 	}

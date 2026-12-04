@@ -5,6 +5,8 @@ import (
 	"errors"
 	"reflect"
 	"testing"
+
+	iwire "github.com/snissn/gomap/TreeDB/internal/nativewire"
 )
 
 type recordingRoutedReadIndexProvider struct {
@@ -175,6 +177,98 @@ func TestGroupRoutedReadIndexCoordinatorFailsClosedForStaleOrUnsupportedOwner(t 
 			}
 		})
 	}
+}
+
+type stubCatalogVersionProvider struct {
+	version uint64
+	ok      bool
+	err     error
+}
+
+func (p stubCatalogVersionProvider) CurrentCatalogVersion(context.Context) (uint64, bool, error) {
+	return p.version, p.ok, p.err
+}
+
+func TestCoordinateRoutedReadIndexWithCatalogV1ReconcilesRouteMetadataExpectedCatalogVersion(t *testing.T) {
+	provider := &recordingRoutedReadIndexProvider{proof: ReadIndexProof{
+		NodeID:       "node-c",
+		GroupID:      "group-b",
+		Term:         7,
+		Index:        42,
+		HasQuorum:    true,
+		EvidenceKind: ReadIndexEvidenceProduction,
+	}}
+	waiter := &recordingRoutedReadWaiter{progress: AppliedProgress{
+		NodeID:     "node-c",
+		GroupID:    "group-b",
+		Term:       7,
+		Index:      42,
+		HasApplied: true,
+	}}
+	coordinator, err := NewCatalogMetaGroupRoutedReadIndexCoordinator([]GroupReadIndexCoordinatorV1{{
+		GroupID:                "group-b",
+		NodeID:                 "node-c",
+		ReadIndexProvider:      provider,
+		AppliedIndexWaiter:     waiter,
+		CatalogVersionProvider: stubCatalogVersionProvider{version: 9, ok: true},
+	}}, &recordingCatalogRouteValidator{})
+	if err != nil {
+		t.Fatalf("NewCatalogMetaGroupRoutedReadIndexCoordinator: %v", err)
+	}
+	baseMeta := routeMetadata("group-b", iwire.AckRaftCommitted)
+	target := ReadIndexBarrier{NodeID: "node-c", GroupID: "group-b"}
+
+	t.Run("route_metadata_only_mismatch_fails_closed", func(t *testing.T) {
+		meta := baseMeta
+		meta.HasExpectedCatalogVersion = true
+		meta.ExpectedCatalogVersion = 10
+		before := len(provider.calls)
+		_, _, _, err := coordinator.CoordinateRoutedReadIndexWithCatalogV1(context.Background(), RoutedReadCatalogRequestV1{
+			Target:        target,
+			RouteMetadata: meta,
+		})
+		if !errors.Is(err, ErrCatalogVersionMismatch) {
+			t.Fatalf("err=%v want ErrCatalogVersionMismatch", err)
+		}
+		if len(provider.calls) != before {
+			t.Fatalf("mismatched route metadata reached ReadIndex provider")
+		}
+	})
+
+	t.Run("route_metadata_only_match_succeeds", func(t *testing.T) {
+		meta := baseMeta
+		meta.HasExpectedCatalogVersion = true
+		meta.ExpectedCatalogVersion = 9
+		_, _, ver, err := coordinator.CoordinateRoutedReadIndexWithCatalogV1(context.Background(), RoutedReadCatalogRequestV1{
+			Target:        target,
+			RouteMetadata: meta,
+		})
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if ver != 9 {
+			t.Fatalf("ver=%d want 9", ver)
+		}
+	})
+
+	t.Run("conflicting_request_and_route_metadata_versions_fail_closed", func(t *testing.T) {
+		meta := baseMeta
+		meta.HasExpectedCatalogVersion = true
+		meta.ExpectedCatalogVersion = 9
+		before := len(provider.calls)
+		_, _, _, err := coordinator.CoordinateRoutedReadIndexWithCatalogV1(context.Background(), RoutedReadCatalogRequestV1{
+			Target:                    target,
+			RouteMetadata:             meta,
+			HasExpectedCatalogVersion: true,
+			ExpectedCatalogVersion:    8,
+		})
+		if !errors.Is(err, ErrCatalogVersionMismatch) {
+			t.Fatalf("err=%v want ErrCatalogVersionMismatch", err)
+		}
+		if len(provider.calls) != before {
+			t.Fatalf("conflicting expected catalog versions reached ReadIndex provider")
+		}
+	})
 }
 
 // BenchmarkInternalGroupRoutedReadIndexCoordinatorScaffold measures only the

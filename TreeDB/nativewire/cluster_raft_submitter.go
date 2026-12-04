@@ -11,6 +11,7 @@ import (
 	"github.com/snissn/gomap/TreeDB/internal/raftcluster"
 	"github.com/snissn/gomap/TreeDB/internal/raftentry"
 	"github.com/snissn/gomap/TreeDB/internal/raftfsm"
+	"github.com/snissn/gomap/TreeDB/internal/raftplacement"
 )
 
 // RaftClusterSubmitter adapts the internal single-group raftcluster bridge to
@@ -130,6 +131,47 @@ func (s *RoutedRaftClusterSubmitter) ClusterRoute(ctx context.Context, request C
 		return ClusterRouteTarget{}, protocolError(iwire.ErrReadOnly, "raft cluster route provider is not configured")
 	}
 	return s.RouteProvider.ClusterRoute(ctx, request)
+}
+
+// ValidateRoutedCatalogBindingV1 validates request-scoped placement epoch,
+// digest, and route metadata against the routed submitter's authoritative
+// catalog validator before local dispatch or apply.
+func (s *RoutedRaftClusterSubmitter) ValidateRoutedCatalogBindingV1(ctx context.Context, metadata ClusterRequestMetadata) error {
+	if s == nil || s.RouteProvider == nil {
+		return protocolError(iwire.ErrReadOnly, "raft cluster route provider is not configured")
+	}
+	validator, ok := s.RouteProvider.(raftcluster.CatalogRouteValidatorV1)
+	if !ok {
+		return nil
+	}
+	if err := validator.ValidateCatalogRouteMetadata(ctx, metadata); err != nil {
+		return nativeErrorForRaftClusterSubmit(err)
+	}
+	return nil
+}
+
+func (s *RoutedRaftClusterSubmitter) SubmitCommandEntryV1(ctx context.Context, entry []byte, metadata ClusterRequestMetadata) (ClusterSubmitResult, error) {
+	if s == nil || s.RaftClusterSubmitter == nil {
+		return ClusterSubmitResult{}, protocolError(iwire.ErrInvalidCommand, "raft cluster submitter is not configured")
+	}
+	if metadata.ClusterRouteKnown || metadata.CatalogMetaEpoch != 0 || metadata.CatalogMetaDigest != "" {
+		if err := s.ValidateRoutedCatalogBindingV1(ctx, metadata); err != nil {
+			return ClusterSubmitResult{}, err
+		}
+	}
+	return s.RaftClusterSubmitter.SubmitCommandEntryV1(ctx, entry, metadata)
+}
+
+func (s *RoutedRaftClusterSubmitter) SubmitCommandEntryWithPreCommitV1(ctx context.Context, entry []byte, metadata ClusterRequestMetadata, preCommit func(context.Context) error) (ClusterSubmitResult, error) {
+	if s == nil || s.RaftClusterSubmitter == nil {
+		return ClusterSubmitResult{}, protocolError(iwire.ErrInvalidCommand, "raft cluster submitter is not configured")
+	}
+	if metadata.ClusterRouteKnown || metadata.CatalogMetaEpoch != 0 || metadata.CatalogMetaDigest != "" {
+		if err := s.ValidateRoutedCatalogBindingV1(ctx, metadata); err != nil {
+			return ClusterSubmitResult{}, err
+		}
+	}
+	return s.RaftClusterSubmitter.SubmitCommandEntryWithPreCommitV1(ctx, entry, metadata, preCommit)
 }
 
 func (s *RaftClusterSubmitter) ClusterAdmissionStatus(ctx context.Context) (ClusterAdmissionStatus, error) {
@@ -292,7 +334,11 @@ func nativeErrorForRaftClusterSubmit(err error) error {
 		errors.Is(err, raftcluster.ErrRouteTargetMissing),
 		errors.Is(err, raftcluster.ErrRouteTargetUnknown),
 		errors.Is(err, raftcluster.ErrRouteTargetUnsupported),
-		errors.Is(err, raftcluster.ErrRouteFanoutRequired):
+		errors.Is(err, raftcluster.ErrRouteFanoutRequired),
+		errors.Is(err, raftplacement.ErrCatalogMetaStaleEpoch),
+		errors.Is(err, raftplacement.ErrCatalogMetaDigestMismatch),
+		errors.Is(err, raftplacement.ErrCatalogMetaProofMissing),
+		errors.Is(err, raftplacement.ErrCatalogMetaRouteMismatch):
 		return clusterProtocolError(iwire.ErrReadOnly, err)
 	case errors.Is(err, raftcluster.ErrCatalogVersionMismatch):
 		return protocolError(iwire.ErrCatalogVersionMismatch, "%v", err)
