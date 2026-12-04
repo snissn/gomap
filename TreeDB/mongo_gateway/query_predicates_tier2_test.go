@@ -954,3 +954,79 @@ func TestMongoTier2NINArrayPaths(t *testing.T) {
 		}
 	})
 }
+
+func TestMongoBorrowedScanRefreshesStaleTemplateV1Decoder(t *testing.T) {
+	server := newMongoCompatibilityMatrixServer(t)
+	server.DefaultCollectionOptions = collections.CollectionOptions{
+		DocumentFormat: collections.DocumentFormatTemplateV1,
+	}
+
+	assertOK(t, serveCommand(t, server, 1, bson.D{
+		{Key: "insert", Value: "tpl_scan"},
+		{Key: "documents", Value: bson.A{
+			bson.D{{Key: "_id", Value: "d1"}, {Key: "name", Value: "alpha"}},
+		}},
+		{Key: "$db", Value: "app"},
+	}))
+
+	col, err := server.Collections.OpenCollection("app.tpl_scan")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	meta := col.MetaView()
+	if meta.Options.DocumentFormat != collections.DocumentFormatTemplateV1 {
+		t.Fatalf("format=%v want DocumentFormatTemplateV1", meta.Options.DocumentFormat)
+	}
+
+	// Capture decoder BEFORE a concurrent write introduces a new TemplateV1 schema.
+	decoder, err := newFindDocumentDecoder(col, meta.Options.DocumentFormat)
+	if err != nil {
+		t.Fatalf("newFindDocumentDecoder: %v", err)
+	}
+	defer func() { _ = decoder.Close() }()
+
+	assertOK(t, serveCommand(t, server, 2, bson.D{
+		{Key: "insert", Value: "tpl_scan"},
+		{Key: "documents", Value: bson.A{
+			bson.D{{Key: "_id", Value: "d2"}, {Key: "name", Value: "beta"}, {Key: "brand_new_field", Value: "gamma"}},
+		}},
+		{Key: "$db", Value: "app"},
+	}))
+
+	// 1. WithoutStats path must refresh the stale materializer and succeed.
+	docs, ok, err := server.findUnsortedScanDocumentsWithoutStats(col, meta, decoder, findPlan{})
+	if err != nil {
+		t.Fatalf("findUnsortedScanDocumentsWithoutStats: %v", err)
+	}
+	if !ok {
+		t.Fatalf("findUnsortedScanDocumentsWithoutStats ok=false want true")
+	}
+	gotIDs := make([]string, 0, len(docs))
+	for _, doc := range docs {
+		gotIDs = append(gotIDs, bson.Raw(doc).Lookup("_id").StringValue())
+	}
+	sort.Strings(gotIDs)
+	assertIDSliceEqual(t, gotIDs, []string{"d1", "d2"})
+
+	// 2. WithStats path must also refresh cleanly without double-counting stats.
+	stats := &findExecutionStats{}
+	docsWithStats, ok, err := server.findUnsortedScanDocumentsWithStats(col, meta, decoder, findPlan{stats: stats})
+	if err != nil {
+		t.Fatalf("findUnsortedScanDocumentsWithStats: %v", err)
+	}
+	if !ok {
+		t.Fatalf("findUnsortedScanDocumentsWithStats ok=false want true")
+	}
+	gotStatsIDs := make([]string, 0, len(docsWithStats))
+	for _, doc := range docsWithStats {
+		gotStatsIDs = append(gotStatsIDs, bson.Raw(doc).Lookup("_id").StringValue())
+	}
+	sort.Strings(gotStatsIDs)
+	assertIDSliceEqual(t, gotStatsIDs, []string{"d1", "d2"})
+	if stats.candidatesExamined != 2 {
+		t.Fatalf("candidatesExamined=%d want 2 (no double-counting across retry)", stats.candidatesExamined)
+	}
+	if stats.stage != "bounded_scan" {
+		t.Fatalf("stage=%q want bounded_scan", stats.stage)
+	}
+}

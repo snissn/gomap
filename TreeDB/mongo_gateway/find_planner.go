@@ -841,6 +841,8 @@ func (s *Server) findUnsortedScanDocumentsWithMeta(col *collections.Collection, 
 	return s.findUnsortedScanDocumentsWithStats(col, meta, decoder, plan)
 }
 
+const maxBorrowedScanMaterializerRetries = 2
+
 // findUnsortedScanDocumentsWithoutStats is deliberately separate from explain
 // accounting. Ordinary find requests must not branch on nil diagnostics for
 // every scanned record.
@@ -855,61 +857,85 @@ func (s *Server) findUnsortedScanDocumentsWithoutStats(col *collections.Collecti
 		initCap = min(int(plan.limit), 64)
 	}
 	docs := make([]wire.Document, 0, initCap)
-	matched := 0
 	hasBoolBranches := len(plan.orBranches) > 0 || len(plan.norBranches) > 0
-	truncated, err := col.ScanBorrowedDocumentsFunc(maxDocuments, func(record collections.BorrowedDocumentRecord) (bool, error) {
-		var match, ok bool
-		var err error
-		if !hasBoolBranches {
-			match, ok, err = storedDocumentMatchesPredicatesForFormat(format, record.Document, plan.predicates)
-			if err != nil {
-				return false, err
+	activeDecoder := decoder
+	var refreshedDecoder *findDocumentDecoder
+	defer func() {
+		if refreshedDecoder != nil {
+			_ = refreshedDecoder.Close()
+		}
+	}()
+	for attempt := 0; ; attempt++ {
+		docs = docs[:0]
+		matched := 0
+		decodeFailed := false
+		truncated, err := col.ScanBorrowedDocumentsFunc(maxDocuments, func(record collections.BorrowedDocumentRecord) (bool, error) {
+			var match, ok bool
+			var err error
+			if !hasBoolBranches {
+				match, ok, err = storedDocumentMatchesPredicatesForFormat(format, record.Document, plan.predicates)
+				if err != nil {
+					return false, err
+				}
+				if ok && !match {
+					return true, nil
+				}
 			}
-			if ok && !match {
+			var doc wire.Document
+			if !ok || hasBoolBranches {
+				doc, err = activeDecoder.decodeBorrowed(record.Document)
+				if err != nil {
+					decodeFailed = true
+					return false, err
+				}
+				match, err = documentMatchesPlan(doc, plan)
+				if err != nil {
+					return false, err
+				}
+			}
+			if !match {
 				return true, nil
 			}
-		}
-		var doc wire.Document
-		if !ok || hasBoolBranches {
-			doc, err = decoder.decodeBorrowed(record.Document)
-			if err != nil {
-				return false, err
+			if matched < int(plan.skip) {
+				matched++
+				return true, nil
 			}
-			match, err = documentMatchesPlan(doc, plan)
-			if err != nil {
-				return false, err
+			if ok && !hasBoolBranches {
+				doc, err = activeDecoder.decodeBorrowed(record.Document)
+				if err != nil {
+					decodeFailed = true
+					return false, err
+				}
 			}
-		}
-		if !match {
-			return true, nil
-		}
-		if matched < int(plan.skip) {
+			if format == collections.DocumentFormatBSON {
+				doc = wire.Document(bytes.Clone(doc))
+			}
+			docs = append(docs, doc)
 			matched++
-			return true, nil
-		}
-		if ok && !hasBoolBranches {
-			doc, err = decoder.decodeBorrowed(record.Document)
-			if err != nil {
-				return false, err
+			if plan.limit > 0 && len(docs) >= int(plan.limit) {
+				return false, nil
 			}
+			return true, nil
+		})
+		if err != nil {
+			if decodeFailed && activeDecoder.materializer != nil && attempt < maxBorrowedScanMaterializerRetries {
+				fresh, freshErr := newFindDocumentDecoder(col, format)
+				if freshErr == nil {
+					if refreshedDecoder != nil {
+						_ = refreshedDecoder.Close()
+					}
+					refreshedDecoder = &fresh
+					activeDecoder = fresh
+					continue
+				}
+			}
+			return nil, true, err
 		}
-		if format == collections.DocumentFormatBSON {
-			doc = wire.Document(bytes.Clone(doc))
+		if truncated {
+			return nil, true, fmt.Errorf("%w: Mongo gateway find requires a bounded scan and exceeded %d documents", errMongoFindScanCapExceeded, maxDocuments)
 		}
-		docs = append(docs, doc)
-		matched++
-		if plan.limit > 0 && len(docs) >= int(plan.limit) {
-			return false, nil
-		}
-		return true, nil
-	})
-	if err != nil {
-		return nil, true, err
+		return docs, true, nil
 	}
-	if truncated {
-		return nil, true, fmt.Errorf("%w: Mongo gateway find requires a bounded scan and exceeded %d documents", errMongoFindScanCapExceeded, maxDocuments)
-	}
-	return docs, true, nil
 }
 
 func (s *Server) findUnsortedScanDocumentsWithStats(col *collections.Collection, meta collections.CollectionMeta, decoder findDocumentDecoder, plan findPlan) ([]wire.Document, bool, error) {
@@ -923,65 +949,96 @@ func (s *Server) findUnsortedScanDocumentsWithStats(col *collections.Collection,
 		initCap = min(int(plan.limit), 64)
 	}
 	docs := make([]wire.Document, 0, initCap)
-	matched := 0
 	hasBoolBranches := len(plan.orBranches) > 0 || len(plan.norBranches) > 0
-	truncated, err := col.ScanBorrowedDocumentsFunc(maxDocuments, func(record collections.BorrowedDocumentRecord) (bool, error) {
-		plan.recordCandidate()
-		var match, ok bool
-		var err error
-		if !hasBoolBranches {
-			match, ok, err = storedDocumentMatchesPredicatesForFormat(format, record.Document, plan.predicates)
-			if err != nil {
-				return false, err
+	var savedStats findExecutionStats
+	if plan.stats != nil {
+		savedStats = *plan.stats
+	}
+	activeDecoder := decoder
+	var refreshedDecoder *findDocumentDecoder
+	defer func() {
+		if refreshedDecoder != nil {
+			_ = refreshedDecoder.Close()
+		}
+	}()
+	for attempt := 0; ; attempt++ {
+		if attempt > 0 && plan.stats != nil {
+			*plan.stats = savedStats
+		}
+		docs = docs[:0]
+		matched := 0
+		decodeFailed := false
+		truncated, err := col.ScanBorrowedDocumentsFunc(maxDocuments, func(record collections.BorrowedDocumentRecord) (bool, error) {
+			plan.recordCandidate()
+			var match, ok bool
+			var err error
+			if !hasBoolBranches {
+				match, ok, err = storedDocumentMatchesPredicatesForFormat(format, record.Document, plan.predicates)
+				if err != nil {
+					return false, err
+				}
+				if ok && !match {
+					return true, nil
+				}
 			}
-			if ok && !match {
+			var doc wire.Document
+			if !ok || hasBoolBranches {
+				plan.recordMaterialized()
+				doc, err = activeDecoder.decodeBorrowed(record.Document)
+				if err != nil {
+					decodeFailed = true
+					return false, err
+				}
+				match, err = documentMatchesPlan(doc, plan)
+				if err != nil {
+					return false, err
+				}
+			}
+			if !match {
 				return true, nil
 			}
-		}
-		var doc wire.Document
-		if !ok || hasBoolBranches {
-			plan.recordMaterialized()
-			doc, err = decoder.decodeBorrowed(record.Document)
-			if err != nil {
-				return false, err
+			if matched < int(plan.skip) {
+				matched++
+				return true, nil
 			}
-			match, err = documentMatchesPlan(doc, plan)
-			if err != nil {
-				return false, err
+			if ok && !hasBoolBranches {
+				plan.recordMaterialized()
+				doc, err = activeDecoder.decodeBorrowed(record.Document)
+				if err != nil {
+					decodeFailed = true
+					return false, err
+				}
 			}
-		}
-		if !match {
-			return true, nil
-		}
-		if matched < int(plan.skip) {
+			if format == collections.DocumentFormatBSON {
+				doc = wire.Document(bytes.Clone(doc))
+			}
+			docs = append(docs, doc)
 			matched++
-			return true, nil
-		}
-		if ok && !hasBoolBranches {
-			plan.recordMaterialized()
-			doc, err = decoder.decodeBorrowed(record.Document)
-			if err != nil {
-				return false, err
+			if plan.limit > 0 && len(docs) >= int(plan.limit) {
+				return false, nil
 			}
+			return true, nil
+		})
+		if err != nil {
+			if decodeFailed && activeDecoder.materializer != nil && attempt < maxBorrowedScanMaterializerRetries {
+				fresh, freshErr := newFindDocumentDecoder(col, format)
+				if freshErr == nil {
+					if refreshedDecoder != nil {
+						_ = refreshedDecoder.Close()
+					}
+					refreshedDecoder = &fresh
+					activeDecoder = fresh
+					continue
+				}
+			}
+			return nil, true, err
 		}
-		if format == collections.DocumentFormatBSON {
-			doc = wire.Document(bytes.Clone(doc))
+		if truncated {
+			return nil, true, fmt.Errorf("%w: Mongo gateway find requires a bounded scan and exceeded %d documents", errMongoFindScanCapExceeded, maxDocuments)
 		}
-		docs = append(docs, doc)
-		matched++
-		if plan.limit > 0 && len(docs) >= int(plan.limit) {
-			return false, nil
-		}
-		return true, nil
-	})
-	if err != nil {
-		return nil, true, err
+		plan.recordWinner("bounded_scan", "")
+		return docs, true, nil
 	}
-	if truncated {
-		return nil, true, fmt.Errorf("%w: Mongo gateway find requires a bounded scan and exceeded %d documents", errMongoFindScanCapExceeded, maxDocuments)
-	}
-	plan.recordWinner("bounded_scan", "")
-	return docs, true, nil
 }
 
 func storedDocumentMatchesPredicates(stored []byte, predicates []findPredicate) (bool, bool, error) {
