@@ -4,6 +4,8 @@ import (
 	"context"
 	"testing"
 
+	"github.com/snissn/gomap/TreeDB/collections"
+	backenddb "github.com/snissn/gomap/TreeDB/db"
 	tdbsql "github.com/snissn/gomap/TreeDB/sql"
 )
 
@@ -73,8 +75,13 @@ func TestSQLRowSchemaUpdateUint64IncrementAndJSONExtract(t *testing.T) {
 
 func TestSQLCoveringDistinctDoubleVsUint64TypeParity(t *testing.T) {
 	ctx := context.Background()
-	mgr, cleanup := openCommandWALTestManager(t, t.TempDir())
-	defer cleanup()
+	rawDB, err := backenddb.Open(backenddb.Options{Dir: t.TempDir(), Durability: backenddb.DurabilityWALOffRelaxed})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer rawDB.Close()
+	mgr := collections.NewCollectionManager(rawDB)
+	defer mgr.Close()
 
 	db := tdbsql.OpenDB(mgr)
 	defer db.Close()
