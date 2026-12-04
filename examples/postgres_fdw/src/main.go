@@ -683,15 +683,19 @@ func (s *conn) dispatch(b []byte, out []byte) ([]byte, error) {
 			return nil, errBadRequest
 		}
 		if n > 1 {
-			s.tx.ReserveReadSet(int(n))
 			s.tx.ReserveWrites(int(n) * 2)
 		}
+		reservedReads := false
 		for i := uint32(0); i < n; i++ {
 			if len(p) < 21 {
 				return nil, errBadRequest
 			}
 			rawLen := le.Uint32(p[17:])
 			m, id, bucket := p[0], int64(le.Uint64(p[1:])), int64(le.Uint64(p[9:]))
+			if !reservedReads && m != 1 && n > 1 {
+				s.tx.ReserveReadSet(int(n - i))
+				reservedReads = true
+			}
 			p = p[21:]
 			if uint64(rawLen) > uint64(len(p)) {
 				return nil, errBadRequest

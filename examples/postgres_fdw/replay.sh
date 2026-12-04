@@ -8,6 +8,7 @@ P=$(cd "$PG_PRIVATE_PREFIX" && pwd)
 test -x "$P/usr/lib/postgresql/17/bin/initdb"
 test -f "$P/usr/include/postgresql/17/server/postgres.h"
 if [[ -e pg && ! pg -ef "$P" ]]; then echo "pg/ must be the designated private prefix" >&2; exit 2; fi
+if [[ -L pg && ! -e pg ]]; then rm -f pg; fi
 if [[ ! -e pg ]]; then ln -s "$P" pg; fi
 (cd src && GOWORK=off go build -buildvcs=false -trimpath -o "$ROOT/owner" .)
 (cd stock && GOWORK=off go build -buildvcs=false -trimpath -o "$ROOT/stock-server" .)

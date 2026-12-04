@@ -105,7 +105,7 @@ class Conn:
                 raise PGError(
                     self.pq.PQresultErrorMessage(res).decode(errors="replace").strip()
                 )
-            cmd = self.pq.PQcmdStatus(res).decode()
+            cmd = self.pq.PQcmdStatus(res).decode(errors="replace")
             count = int(self.pq.PQcmdTuples(res) or 0)
             fields = range(self.pq.PQnfields(res))
             rows = [
@@ -352,9 +352,9 @@ class Binary:
 
     def check(self, result, wanted):
         if not result:
-            raise PGError(self.pq.PQerrorMessage(self.conn.raw).decode())
+            raise PGError(self.pq.PQerrorMessage(self.conn.raw).decode(errors="replace"))
         if self.pq.PQresultStatus(result) != wanted:
-            raise PGError(self.pq.PQresultErrorMessage(result).decode())
+            raise PGError(self.pq.PQresultErrorMessage(result).decode(errors="replace"))
 
     def timed_execute(self, name, args):
         name = name.encode()
