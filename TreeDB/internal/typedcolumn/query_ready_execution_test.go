@@ -1182,6 +1182,34 @@ func TestQueryReadyEncodedDirectParallelHighCardinalityMatchesSequential(t *test
 					first.Stats.GroupsConsidered, first.Stats.RowsMatched, first.Stats.CodeTranslations,
 					seqRes.Stats.GroupsConsidered, seqRes.Stats.RowsMatched, seqRes.Stats.CodeTranslations)
 			}
+			// For high-cardinality fused operators, also exercise the parallel
+			// shared-atomic init/reduce/finalize path across repeat runs.
+			if op.fusedWorkerLocal {
+				groups := op.groupDomain.len()
+				op.fusedWorkerLocal = false
+				op.fusedWorkerValBuf = nil
+				op.fusedWorkerMaxBuf = nil
+				op.fusedWorkerSeenBuf = nil
+				op.fusedSeen = make([]atomic.Bool, groups)
+				if tc.req.Kind != QueryReadyOperatorGroupMaxInt64 {
+					op.fusedMin = make([]atomic.Int64, groups)
+				}
+				if tc.req.Kind == QueryReadyOperatorGroupMaxInt64 || tc.req.Kind == QueryReadyOperatorGroupInt64Span {
+					op.fusedMax = make([]atomic.Int64, groups)
+				}
+				for run := 0; run < 2; run++ {
+					atomicRes, err := op.Run()
+					if err != nil {
+						t.Fatal(err)
+					}
+					if !slices.Equal(firstGroups, atomicRes.Groups) {
+						t.Fatalf("high-cardinality atomic run %d mismatch:\nlocal=%+v\natomic=%+v", run, firstGroups, atomicRes.Groups)
+					}
+					if first.Stats.GroupsConsidered != atomicRes.Stats.GroupsConsidered || first.Stats.RowsMatched != atomicRes.Stats.RowsMatched || first.Stats.CodeTranslations != atomicRes.Stats.CodeTranslations {
+						t.Fatalf("high-cardinality atomic run %d stats mismatch: local=%+v atomic=%+v", run, first.Stats, atomicRes.Stats)
+					}
+				}
+			}
 		})
 	}
 }
@@ -1541,4 +1569,283 @@ func queryReadyJSONBenchBenchmarkReaderPartsWithCardinality(b testing.TB, baseRo
 		b.Fatal(err)
 	}
 	return reader
+}
+
+func TestNextMatchedDirectBatchSWARMatchesScalar(t *testing.T) {
+	makePart := func(vals []byte, target uint8, singleCode bool) queryReadyDirectPredicatePart {
+		table := new([256]bool)
+		table[target] = true
+		return queryReadyDirectPredicatePart{
+			column: QueryReadyExecutionColumnView{
+				kind:      QueryReadyExecutionColumnCode,
+				codeWidth: 1,
+				rows:      len(vals),
+				values:    vals,
+			},
+			allowed8:   table,
+			singleCode: singleCode,
+			targetCode: target,
+		}
+	}
+
+	collect2 := func(start, rows, limit int, p0, p1 *queryReadyDirectPredicatePart) []int {
+		dst := make([]int, limit)
+		var out []int
+		for cursor := start; cursor < rows; {
+			next, n := nextMatchedDirectBatch2(cursor, rows, p0, p1, dst)
+			if n == 0 {
+				if next != rows {
+					t.Fatalf("batch2 zero matches did not advance to rows: next=%d rows=%d", next, rows)
+				}
+				break
+			}
+			out = append(out, dst[:n]...)
+			if next <= cursor {
+				t.Fatalf("batch2 cursor did not advance: cursor=%d next=%d", cursor, next)
+			}
+			cursor = next
+		}
+		return out
+	}
+
+	collect3 := func(start, rows, limit int, p0, p1, p2 *queryReadyDirectPredicatePart) []int {
+		dst := make([]int, limit)
+		var out []int
+		for cursor := start; cursor < rows; {
+			next, n := nextMatchedDirectBatch3(cursor, rows, p0, p1, p2, dst)
+			if n == 0 {
+				if next != rows {
+					t.Fatalf("batch3 zero matches did not advance to rows: next=%d rows=%d", next, rows)
+				}
+				break
+			}
+			out = append(out, dst[:n]...)
+			if next <= cursor {
+				t.Fatalf("batch3 cursor did not advance: cursor=%d next=%d", cursor, next)
+			}
+			cursor = next
+		}
+		return out
+	}
+
+	targets := [][3]uint8{
+		{0x00, 0x01, 0x02},
+		{0x01, 0x00, 0x7f},
+		{0x7f, 0x80, 0xff},
+		{0xff, 0xfe, 0x00},
+	}
+
+	type pattern struct {
+		name string
+		fill func(n int, c0, c1, c2 uint8) (v0, v1, v2 []byte)
+	}
+	patterns := []pattern{
+		{
+			name: "all_match",
+			fill: func(n int, c0, c1, c2 uint8) ([]byte, []byte, []byte) {
+				v0, v1, v2 := make([]byte, n), make([]byte, n), make([]byte, n)
+				for i := 0; i < n; i++ {
+					v0[i], v1[i], v2[i] = c0, c1, c2
+				}
+				return v0, v1, v2
+			},
+		},
+		{
+			name: "zero_match",
+			fill: func(n int, c0, c1, c2 uint8) ([]byte, []byte, []byte) {
+				v0, v1, v2 := make([]byte, n), make([]byte, n), make([]byte, n)
+				for i := 0; i < n; i++ {
+					v0[i], v1[i], v2[i] = c0^0x01, c1^0x01, c2^0x01
+				}
+				return v0, v1, v2
+			},
+		},
+		{
+			name: "borrow_trap_and_sparse",
+			fill: func(n int, c0, c1, c2 uint8) ([]byte, []byte, []byte) {
+				v0, v1, v2 := make([]byte, n), make([]byte, n), make([]byte, n)
+				for i := 0; i < n; i++ {
+					// Deliberately place target followed by target^0x01 in adjacent bytes
+					// to catch any SWAR inter-byte borrow bugs.
+					switch i % 11 {
+					case 0:
+						v0[i], v1[i], v2[i] = c0, c1, c2
+					case 1:
+						v0[i], v1[i], v2[i] = c0, c1^0x01, c2^0x01
+					case 3:
+						v0[i], v1[i], v2[i] = c0^0x01, c1, c2
+					case 5:
+						v0[i], v1[i], v2[i] = c0, c1^0x80, c2
+					case 7:
+						v0[i], v1[i], v2[i] = c0, c1, c2
+					case 8:
+						v0[i], v1[i], v2[i] = c0^0x01, c1^0x01, c2^0x01
+					default:
+						v0[i], v1[i], v2[i] = c0, c1, c2^uint8((i%7)+1)
+					}
+				}
+				return v0, v1, v2
+			},
+		},
+		{
+			name: "alternating_dense",
+			fill: func(n int, c0, c1, c2 uint8) ([]byte, []byte, []byte) {
+				v0, v1, v2 := make([]byte, n), make([]byte, n), make([]byte, n)
+				for i := 0; i < n; i++ {
+					v0[i] = c0
+					if i%6 == 0 {
+						v0[i] = c0 ^ 0x01
+					}
+					v1[i] = c1
+					if i%7 == 0 {
+						v1[i] = c1 ^ 0x01
+					}
+					v2[i] = c2
+					if i%2 == 0 {
+						v2[i] = c2 ^ 0x01
+					}
+				}
+				return v0, v1, v2
+			},
+		},
+	}
+
+	lengths := []int{0, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 67, 131}
+	limits := []int{1, 2, 7, 8, 9, 15, 16, 17, 31, 64, 256}
+	starts := []int{0, 1, 3, 7, 8, 9}
+
+	for _, pat := range patterns {
+		t.Run(pat.name, func(t *testing.T) {
+			for _, tc := range targets {
+				c0, c1, c2 := tc[0], tc[1], tc[2]
+				for _, n := range lengths {
+					v0, v1, v2 := pat.fill(n, c0, c1, c2)
+					p0Swar := makePart(v0, c0, true)
+					p1Swar := makePart(v1, c1, true)
+					p2Swar := makePart(v2, c2, true)
+					p0Scalar := makePart(v0, c0, false)
+					p1Scalar := makePart(v1, c1, false)
+					p2Scalar := makePart(v2, c2, false)
+
+					for _, start := range starts {
+						if start > n {
+							continue
+						}
+						for _, limit := range limits {
+							got2 := collect2(start, n, limit, &p0Swar, &p1Swar)
+							want2 := collect2(start, n, limit, &p0Scalar, &p1Scalar)
+							if !slices.Equal(got2, want2) {
+								t.Fatalf("batch2 mismatch (pat=%s c=%v n=%d start=%d limit=%d):\ngot =%v\nwant=%v",
+									pat.name, tc, n, start, limit, got2, want2)
+							}
+							got3 := collect3(start, n, limit, &p0Swar, &p1Swar, &p2Swar)
+							want3 := collect3(start, n, limit, &p0Scalar, &p1Scalar, &p2Scalar)
+							if !slices.Equal(got3, want3) {
+								t.Fatalf("batch3 mismatch (pat=%s c=%v n=%d start=%d limit=%d):\ngot =%v\nwant=%v",
+									pat.name, tc, n, start, limit, got3, want3)
+							}
+						}
+					}
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkQueryReadyDirectHighCardinalityQ4Q5(b *testing.B) {
+	const (
+		totalRows      = 2_000_000
+		partRows       = 125_000
+		didCardinality = 600_000
+	)
+	reader := queryReadyJSONBenchBenchmarkReaderPartsWithCardinality(b, totalRows, 0, partRows, didCardinality)
+	cases := []struct {
+		name string
+		req  QueryReadyOperatorRequest
+	}{
+		{
+			name: "q2",
+			req: QueryReadyOperatorRequest{
+				Kind:           QueryReadyOperatorGroupCountAndDistinct,
+				GroupColumn:    "event",
+				DistinctColumn: "did",
+				Predicates: []QueryReadyStringPredicate{
+					{Column: "kind", Values: []string{"commit"}},
+					{Column: "operation", Values: []string{"create"}},
+				},
+			},
+		},
+		{
+			name: "q4",
+			req: QueryReadyOperatorRequest{
+				Kind:              QueryReadyOperatorGroupMinInt64,
+				GroupColumn:       "did",
+				ValueColumn:       "time_us",
+				TopK:              10,
+				Order:             QueryReadyOrderInt64Asc,
+				SkipEmptyGroupKey: true,
+				Predicates:        queryReadyPostPredicates(),
+			},
+		},
+		{
+			name: "q5",
+			req: QueryReadyOperatorRequest{
+				Kind:              QueryReadyOperatorGroupInt64Span,
+				GroupColumn:       "did",
+				ValueColumn:       "time_us",
+				TopK:              10,
+				Order:             QueryReadyOrderInt64Desc,
+				SkipEmptyGroupKey: true,
+				Predicates:        queryReadyPostPredicates(),
+			},
+		},
+	}
+	for _, tc := range cases {
+		b.Run(tc.name+"/run", func(b *testing.B) {
+			runner, err := PrepareQueryReadyOperator(reader, tc.req)
+			if err != nil {
+				b.Fatal(err)
+			}
+			warm, err := runner.Run()
+			if err != nil {
+				b.Fatal(err)
+			}
+			b.ReportAllocs()
+			b.SetBytes(int64(warm.Stats.RowsScanned))
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				queryReadyBenchmarkResult, err = runner.Run()
+				if err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.ReportMetric(float64(warm.Stats.ScratchBytes), "scratch_B")
+			b.ReportMetric(float64(warm.Stats.FusedPredicateReductionWorkers), "fused_workers")
+		})
+		b.Run(tc.name+"/prepare_and_run", func(b *testing.B) {
+			runner, err := PrepareQueryReadyOperator(reader, tc.req)
+			if err != nil {
+				b.Fatal(err)
+			}
+			warm, err := runner.Run()
+			if err != nil {
+				b.Fatal(err)
+			}
+			b.ReportAllocs()
+			b.SetBytes(int64(warm.Stats.RowsScanned))
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				op, err := PrepareQueryReadyOperator(reader, tc.req)
+				if err != nil {
+					b.Fatal(err)
+				}
+				queryReadyBenchmarkResult, err = op.Run()
+				if err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.ReportMetric(float64(warm.Stats.ScratchBytes), "scratch_B")
+			b.ReportMetric(float64(warm.Stats.FusedPredicateReductionWorkers), "fused_workers")
+		})
+	}
 }
