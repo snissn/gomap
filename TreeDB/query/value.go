@@ -726,7 +726,7 @@ func HashValue(v Value) uint64 {
 	case KindString:
 		return xxh3.Hash(v.Bytes) ^ 0x9e3779b97f4a7c15
 	case KindBytes:
-		return xxh3.Hash(v.Bytes) ^ (uint64(byte(v.I64)) * 0x9e3779b97f4a7c15) ^ 0xc2b2ae3d27d4eb4f
+		return xxh3.Hash(v.Bytes) ^ 0xc2b2ae3d27d4eb4f
 	case KindArray:
 		h := uint64(0x517cc1b727220a95)
 		for i := range v.Elems {

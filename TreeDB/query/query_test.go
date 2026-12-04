@@ -1429,3 +1429,70 @@ func TestCompareValuesSQLNestedNullTransitivityAndByteArrays(t *testing.T) {
 		t.Fatalf("SQL [{255}] vs [{0,0}] got (%d, %v), want (>0, true)", c, ok)
 	}
 }
+
+func TestSQLGroupByBinaryIgnoresSubtype(t *testing.T) {
+	ctx := context.Background()
+	d, err := backenddb.Open(backenddb.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("open backend: %v", err)
+	}
+	mgr := collections.NewCollectionManager(d)
+	defer func() {
+		_ = mgr.Close()
+		_ = d.Close()
+	}()
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "sql_bin_grp",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+	}); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	col, err := mgr.OpenCollection("sql_bin_grp")
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	b1, _ := bson.Marshal(bson.D{{Key: "_id", Value: "a"}, {Key: "x", Value: bson.Binary{Subtype: 0, Data: []byte{1, 2}}}})
+	b2, _ := bson.Marshal(bson.D{{Key: "_id", Value: "b"}, {Key: "x", Value: bson.Binary{Subtype: 128, Data: []byte{1, 2}}}})
+	if _, err := col.Insert([]byte("a"), b1); err != nil {
+		t.Fatalf("insert a: %v", err)
+	}
+	if _, err := col.Insert([]byte("b"), b2); err != nil {
+		t.Fatalf("insert b: %v", err)
+	}
+	// Under SQL semantics, identical binary payloads with different subtypes group together.
+	cpSQL, err := query.Compile(col, mgr, query.QueryPlan{
+		CollectionName: "sql_bin_grp",
+		GroupBy: &query.GroupBySpec{
+			Keys: []query.NamedExpr{{Name: "x", Expr: query.Field("x")}},
+			Aggs: []query.AggSpec{{Name: "cnt", Op: query.AggCountStar}},
+		},
+	}, query.QueryOptions{NullSemantics: query.NullSemanticsSQL})
+	if err != nil {
+		t.Fatalf("compile SQL: %v", err)
+	}
+	resSQL, err := cpSQL.Execute(ctx)
+	if err != nil {
+		t.Fatalf("execute SQL: %v", err)
+	}
+	if len(resSQL.Rows) != 1 || resSQL.Rows[0].Values[1].I64 != 2 {
+		t.Fatalf("SQL GROUP BY binary got %d rows (%+v), want 1 group with cnt=2", len(resSQL.Rows), resSQL.Rows)
+	}
+	// Under Mongo semantics, different subtypes still remain distinct groups.
+	cpMongo, err := query.Compile(col, mgr, query.QueryPlan{
+		CollectionName: "sql_bin_grp",
+		GroupBy: &query.GroupBySpec{
+			Keys: []query.NamedExpr{{Name: "x", Expr: query.Field("x")}},
+			Aggs: []query.AggSpec{{Name: "cnt", Op: query.AggCountStar}},
+		},
+	}, query.QueryOptions{NullSemantics: query.NullSemanticsMongo})
+	if err != nil {
+		t.Fatalf("compile Mongo: %v", err)
+	}
+	resMongo, err := cpMongo.Execute(ctx)
+	if err != nil {
+		t.Fatalf("execute Mongo: %v", err)
+	}
+	if len(resMongo.Rows) != 2 {
+		t.Fatalf("Mongo GROUP BY binary got %d rows, want 2 distinct subtype groups", len(resMongo.Rows))
+	}
+}
