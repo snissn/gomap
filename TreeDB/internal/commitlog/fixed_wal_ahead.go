@@ -102,8 +102,15 @@ func isFixedWALAheadName(name string) bool {
 // can be created. Exact grammar excludes both canonical and low-level Writer
 // private files. Refuse multiplicity rather than grow/sweep an orphan backlog.
 func cleanupFixedWALAheadOrphan(walDir string) error {
+	return cleanupFixedWALAheadOrphans(walDir, 1)
+}
+
+func cleanupFixedWALAheadOrphans(walDir string, maxReserves int) error {
 	if !FixedWALCreationSupported() {
 		return nil
+	}
+	if maxReserves < 1 {
+		maxReserves = 1
 	}
 	parent, err := rootpublication.OpenStableParent(walDir)
 	if err != nil {
@@ -114,36 +121,43 @@ func cleanupFixedWALAheadOrphan(walDir string) error {
 	if err != nil {
 		return err
 	}
-	var name string
+	var names []string
 	for _, entry := range entries {
 		if !isFixedWALAheadName(entry.Name()) {
 			continue
 		}
-		if name != "" {
+		if len(names) >= maxReserves {
 			return fmt.Errorf("%w: multiple private WAL ahead reserves", rootpublication.ErrResourceOwnership)
 		}
-		name = entry.Name()
+		names = append(names, entry.Name())
 	}
-	if name == "" {
+	if len(names) == 0 {
 		return nil
 	}
-	file, err := rootpublication.OpenStableChildFile(parent, name, os.O_RDWR, 0)
-	if err != nil {
-		return err
-	}
-	defer file.Close()
-	info, err := file.Stat()
-	if err != nil {
-		return err
-	}
-	if !info.Mode().IsRegular() || info.Size() > fixedWALDefaultPhysicalBudget {
-		return fmt.Errorf("%w: invalid private WAL ahead reserve", rootpublication.ErrResourceConflict)
-	}
-	if err = rootpublication.ValidateStableChildLink(parent, file, name); err != nil {
-		return err
-	}
-	if err = rootpublication.RemoveStableChildFile(parent, name); err != nil {
-		return err
+	for _, name := range names {
+		file, err := rootpublication.OpenStableChildFile(parent, name, os.O_RDWR, 0)
+		if err != nil {
+			return err
+		}
+		info, statErr := file.Stat()
+		if statErr != nil {
+			_ = file.Close()
+			return statErr
+		}
+		if !info.Mode().IsRegular() || info.Size() > fixedWALDefaultPhysicalBudget {
+			_ = file.Close()
+			return fmt.Errorf("%w: invalid private WAL ahead reserve", rootpublication.ErrResourceConflict)
+		}
+		if err := rootpublication.ValidateStableChildLink(parent, file, name); err != nil {
+			_ = file.Close()
+			return err
+		}
+		if err := file.Close(); err != nil {
+			return err
+		}
+		if err := rootpublication.RemoveStableChildFile(parent, name); err != nil {
+			return err
+		}
 	}
 	return rootpublication.SyncStableNamespace(parent)
 }
