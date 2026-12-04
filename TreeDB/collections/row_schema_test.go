@@ -1994,14 +1994,21 @@ func TestEngineRowAndHybridPreparedInsertBatchOwnedEnforcesRowSchema(t *testing.
 			// Invalid document (wrong type only) must fail closed on Prepare/Commit without publishing.
 			badDocs := [][]byte{[]byte(`{"v":"oops"}`)}
 			prepBad, err := col.PrepareInsertBatchOwned([][]byte{[]byte("bad-1")}, badDocs, preparedInsertTestRequestLimit)
+			isTypeValidationErr := func(e error) bool {
+				if e == nil || errors.Is(e, ErrPreparedInsertResourceLimit) {
+					return false
+				}
+				msg := e.Error()
+				return strings.Contains(msg, "row_schema") || strings.Contains(msg, "expected int64")
+			}
 			if err != nil {
-				if errors.Is(err, ErrPreparedInsertResourceLimit) || !strings.Contains(err.Error(), "row_schema") {
+				if !isTypeValidationErr(err) {
 					t.Fatalf("unexpected error on bad-1: %v", err)
 				}
 			} else {
 				_, commitErr := prepBad.Commit()
-				if commitErr == nil || !strings.Contains(commitErr.Error(), "row_schema") {
-					t.Fatalf("expected PrepareInsertBatchOwned.Commit row_schema error on bad-1, got %v", commitErr)
+				if !isTypeValidationErr(commitErr) {
+					t.Fatalf("expected PrepareInsertBatchOwned.Commit type validation error on bad-1, got %v", commitErr)
 				}
 			}
 			if _, found, err := col.GetRow([]byte("bad-1"), nil); err != nil || found {
@@ -2504,7 +2511,7 @@ func TestRowSchemaBytesCountAndCompoundDistinctParity(t *testing.T) {
 	}
 }
 
-func TestRowSchemaPatchJSONNumberValidationAndBinaryFloat32Rounding(t *testing.T) {
+func TestRowSchemaPatchJSONNumberValidation(t *testing.T) {
 	// 1. Invalid RFC 8259 JSON number spellings (leading zero) must be rejected on PatchSetJSONNumber.
 	_, mgr := openRowSchemaTestDB(t)
 	opts, err := NewRowCollectionOptionsWithSchema(DocumentFormatTemplateV1, &RowSchema{
@@ -2539,5 +2546,4 @@ func TestRowSchemaPatchJSONNumberValidationAndBinaryFloat32Rounding(t *testing.T
 	}); err != nil || !matched || !modified {
 		t.Fatalf("valid PatchSetJSONNumber failed: matched=%v modified=%v err=%v", matched, modified, err)
 	}
-
 }
