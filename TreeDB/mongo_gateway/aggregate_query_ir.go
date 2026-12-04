@@ -361,6 +361,20 @@ func (s *Server) compileMongoAggregatePipeline(
 					// {$project: {_id: 0}} excludes _id while preserving all other group fields.
 					compiled.postGroupProject = false
 				} else {
+					if hasSort && len(compiled.plan.OrderBy) > 0 {
+						sortFields := make(map[string]struct{}, len(compiled.plan.OrderBy))
+						for _, ob := range compiled.plan.OrderBy {
+							sortFields[ob.Field] = struct{}{}
+						}
+						for _, ne := range parsedProj.namedExprs {
+							if _, isSortField := sortFields[ne.Name]; isSortField {
+								isIdentity := ne.Expr != nil && ne.Expr.Kind == query.ExprFieldRef && ne.Expr.Path == ne.Name
+								if !isIdentity {
+									return nil, fmt.Errorf("Mongo gateway aggregate post-group $project cannot overwrite preceding $sort key %q", ne.Name)
+								}
+							}
+						}
+					}
 					compiled.postGroupProject = true
 					compiled.includeID = parsedProj.includeID
 					compiled.projectCols = nil
@@ -1049,6 +1063,9 @@ func parseLookupStage(db string, doc wire.Document) (*query.LookupSpec, string, 
 	}
 	if from == "" || localField == "" || foreignField == "" || as == "" {
 		return nil, "", errors.New("Mongo gateway aggregate $lookup requires from, localField, foreignField, and as")
+	}
+	if strings.Contains(localField, ".") || strings.Contains(foreignField, ".") {
+		return nil, "", errors.New("Mongo gateway aggregate $lookup does not support dotted localField or foreignField")
 	}
 	gwFrom, err := gatewayCollectionName(db, from)
 	if err != nil {
@@ -1981,23 +1998,23 @@ func bsonRawToQueryValue(v bson.RawValue) (query.Value, error) {
 		}
 		return query.StringValue(s), nil
 	case bson.TypeBinary:
-		_, data, ok := v.BinaryOK()
+		subtype, data, ok := v.BinaryOK()
 		if !ok {
 			return query.NullValue(), errors.New("Mongo gateway aggregate malformed BSON binary")
 		}
-		return query.BytesValue(bytes.Clone(data)), nil
+		return query.BytesWithSubtypeValue(bytes.Clone(data), subtype), nil
 	case bson.TypeObjectID:
 		oid, ok := v.ObjectIDOK()
 		if !ok {
 			return query.NullValue(), errors.New("Mongo gateway aggregate malformed BSON ObjectID")
 		}
-		return query.StringValue(oid.Hex()), nil
+		return query.ObjectIDValue(oid), nil
 	case bson.TypeDateTime:
 		dt, ok := v.DateTimeOK()
 		if !ok {
 			return query.NullValue(), errors.New("Mongo gateway aggregate malformed BSON DateTime")
 		}
-		return query.Int64Value(int64(dt)), nil
+		return query.DateTimeValue(int64(dt)), nil
 	case bson.TypeArray:
 		arr, ok := v.ArrayOK()
 		if !ok {

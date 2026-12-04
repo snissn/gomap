@@ -2965,3 +2965,75 @@ func TestMongoGatewayAggregateReviewFixesRound15(t *testing.T) {
 		}
 	})
 }
+
+func TestMongoGatewayAggregateReviewFixesRound16(t *testing.T) {
+	_, client, cleanup := startOfficialDriverServerWithOptions(t, collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	// 1. Preserve ObjectID and DateTime scalar types in $match operands.
+	t.Run("MatchObjectIDAndDateTimeOperands", func(t *testing.T) {
+		coll := client.Database("r16agg").Collection("scalars")
+		oid := bson.NewObjectID()
+		dt := bson.DateTime(1000)
+		if _, err := coll.InsertMany(ctx, []any{
+			bson.D{{Key: "_id", Value: "s1"}, {Key: "oid", Value: oid}, {Key: "d", Value: dt}},
+		}); err != nil {
+			t.Fatalf("InsertMany: %v", err)
+		}
+		cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$match", Value: bson.D{{Key: "oid", Value: oid}, {Key: "d", Value: dt}}}},
+			{{Key: "$set", Value: bson.D{{Key: "z", Value: int32(1)}}}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate: %v", err)
+		}
+		var rows []bson.M
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("All: %v", err)
+		}
+		if len(rows) != 1 || rows[0]["_id"] != "s1" {
+			t.Fatalf("got %+v, want [s1]", rows)
+		}
+	})
+
+	// 2. Dotted $lookup localField/foreignField is explicitly rejected rather than returning silent empty joins.
+	t.Run("RejectDottedLookupFields", func(t *testing.T) {
+		coll := client.Database("r16agg").Collection("selflu")
+		if _, err := coll.InsertMany(ctx, []any{
+			bson.D{{Key: "_id", Value: "a"}, {Key: "items", Value: bson.A{bson.D{{Key: "sku", Value: "a"}}}}},
+		}); err != nil {
+			t.Fatalf("InsertMany: %v", err)
+		}
+		if _, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$lookup", Value: bson.D{
+				{Key: "from", Value: "selflu"},
+				{Key: "localField", Value: "items.sku"},
+				{Key: "foreignField", Value: "_id"},
+				{Key: "as", Value: "joined"},
+			}}},
+		}); err == nil {
+			t.Fatalf("expected error for dotted $lookup localField, got nil")
+		}
+	})
+
+	// 3. Post-group $project overwriting preceding $sort key is explicitly rejected.
+	t.Run("RejectPostGroupProjectOverwritingSortKey", func(t *testing.T) {
+		coll := client.Database("r16agg").Collection("pgsort")
+		if _, err := coll.InsertMany(ctx, []any{
+			bson.D{{Key: "_id", Value: "1"}, {Key: "g", Value: "a"}, {Key: "x", Value: int32(1)}},
+			bson.D{{Key: "_id", Value: "2"}, {Key: "g", Value: "b"}, {Key: "x", Value: int32(2)}},
+		}); err != nil {
+			t.Fatalf("InsertMany: %v", err)
+		}
+		if _, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$group", Value: bson.D{{Key: "_id", Value: "$g"}, {Key: "s", Value: bson.D{{Key: "$sum", Value: "$x"}}}}}},
+			{{Key: "$sort", Value: bson.D{{Key: "s", Value: int32(1)}}}},
+			{{Key: "$project", Value: bson.D{{Key: "s", Value: bson.D{{Key: "$multiply", Value: bson.A{"$s", int32(-1)}}}}}}},
+		}); err == nil {
+			t.Fatalf("expected error for post-group $project overwriting preceding $sort key, got nil")
+		}
+	})
+}
