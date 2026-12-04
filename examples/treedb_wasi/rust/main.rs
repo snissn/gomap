@@ -13,7 +13,7 @@ use std::{
     path::Path,
     ptr::NonNull,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const O_DIRECTORY: c_int = 0o200000;
@@ -167,6 +167,7 @@ enum Operation {
     Delete,
     Checkpoint,
     Close,
+    Echo,
 }
 
 struct TreeDB {
@@ -373,25 +374,185 @@ fn write(db: &mut TreeDB, large: &[u8]) -> io::Result<()> {
     verify(db, large)
 }
 
+const BENCH_BATCH: usize = 64;
+const BENCH_VALUE: usize = 128;
+
+struct BenchRecord {
+    point_key: [u8; 8],
+    batch_key: [u8; 8],
+    point_value: [u8; BENCH_VALUE],
+    batch_value: [u8; BENCH_VALUE],
+}
+
+fn bench_sizes(sample: Option<&OsStr>) -> io::Result<usize> {
+    let n = if let Some(value) = sample {
+        value
+            .to_str()
+            .and_then(|v| v.parse::<usize>().ok())
+            .ok_or_else(|| invalid("invalid bench records"))?
+    } else {
+        1024
+    };
+    if !n.is_power_of_two() || !(BENCH_BATCH..=65536).contains(&n) {
+        return Err(invalid(
+            "bench records must be a power of 2 from 64 to 65536",
+        ));
+    }
+    Ok(n)
+}
+
+fn bench_phase(
+    count: usize,
+    mut operation: impl FnMut(usize) -> io::Result<()>,
+) -> io::Result<(u128, Vec<u128>)> {
+    let mut calls = Vec::with_capacity(count);
+    let start = Instant::now();
+    for i in 0..count {
+        let call = Instant::now();
+        operation(i)?;
+        calls.push(call.elapsed().as_nanos());
+    }
+    Ok((start.elapsed().as_nanos(), calls))
+}
+
+fn as_ms(ns: u128) -> f64 {
+    ns as f64 / 1e6
+}
+
+fn phase_summary(operations: usize, total_ns: u128, calls: &[u128]) -> String {
+    let requests = calls.len();
+    let mut sorted = calls.to_vec();
+    sorted.sort_unstable();
+    let q = |p: usize| sorted[(requests * p).div_ceil(100) - 1] as f64 / 1e3;
+    let ops = operations as f64 * 1e9 / total_ns.max(1) as f64;
+    format!(
+        r#"{{"operations":{operations},"requests":{requests},"elapsed_ms":{:.6},"ops_per_second":{ops:.3},"p50_us":{:.3},"p95_us":{:.3},"p99_us":{:.3}}}"#,
+        as_ms(total_ns),
+        q(50),
+        q(95),
+        q(99),
+    )
+}
+
+fn bench(
+    db: &mut TreeDB,
+    n: usize,
+    do_echo: bool,
+    startup_ns: u128,
+    open_ns: u128,
+) -> io::Result<()> {
+    let records: Vec<_> = (0..n)
+        .map(|i| BenchRecord {
+            point_key: (i as u64).to_be_bytes(),
+            batch_key: ((n + i) as u64).to_be_bytes(),
+            point_value: std::array::from_fn(|j| (i * 17 + j * 29 + 7) as u8),
+            batch_value: std::array::from_fn(|j| ((n + i) * 17 + j * 29 + 7) as u8),
+        })
+        .collect();
+    let (point_writes_ns, point_write_call_ns) = bench_phase(n, |i| {
+        db.set(&records[i].point_key, &records[i].point_value)
+    })?;
+    let mut pairs: [(&[u8], &[u8]); BENCH_BATCH] = [(&[], &[]); BENCH_BATCH];
+    let (batch_writes_ns, batch_write_call_ns) = bench_phase(n / BENCH_BATCH, |batch| {
+        for (j, pair) in pairs.iter_mut().enumerate() {
+            let r = &records[batch * BENCH_BATCH + j];
+            *pair = (&r.batch_key, &r.batch_value);
+        }
+        db.batch(&pairs)
+    })?;
+    // Read materialized state, not just warm write buffers. Checkpoint is
+    // independently timed and excluded from both write phases and reads.
+    let time = Instant::now();
+    db.ack(Operation::Checkpoint, &[])?;
+    let checkpoint_ns = time.elapsed().as_nanos();
+    let point_index = |i: usize| i.wrapping_mul(405).wrapping_add(131) & (n - 1);
+    for i in 0..n {
+        let r = &records[point_index(i)];
+        db.expect_get(&r.point_key, Some(&r.point_value))?;
+    }
+    let (point_reads_ns, point_read_call_ns) = bench_phase(n, |i| {
+        let r = &records[point_index(i)];
+        db.expect_get(&r.point_key, Some(&r.point_value))
+    })?;
+    let (scan_ns, scan_call_ns) = bench_phase(n / BENCH_BATCH, |batch| {
+        let base = batch * BENCH_BATCH;
+        for (j, pair) in pairs.iter_mut().enumerate() {
+            let r = &records[base + j];
+            *pair = (&r.batch_key, &r.batch_value);
+        }
+        let upper = ((n + base + BENCH_BATCH) as u64).to_be_bytes();
+        db.expect_scan(&records[base].batch_key, &upper, &pairs)
+    })?;
+    let echo = if do_echo {
+        let (ns, calls) = bench_phase(n, |i| {
+            let sent = &records[i].point_value;
+            if db.call(Operation::Echo, sent)? == Some(sent.as_slice()) {
+                Ok(())
+            } else {
+                Err(io::Error::other("echo response differs from request"))
+            }
+        })?;
+        let summary = phase_summary(n, ns, &calls);
+        format!(r#","echo_ns":{ns},"echo_call_ns":{calls:?},"echo":{summary}"#)
+    } else {
+        String::new()
+    };
+    let time = Instant::now();
+    db.ack(Operation::Close, &[])?;
+    let close_ns = time.elapsed().as_nanos();
+    let set_sync = phase_summary(n, point_writes_ns, &point_write_call_ns);
+    let write_sync_batch = phase_summary(n, batch_writes_ns, &batch_write_call_ns);
+    let get = phase_summary(n, point_reads_ns, &point_read_call_ns);
+    let scan64 = phase_summary(n, scan_ns, &scan_call_ns);
+    println!(
+        r#"{{"records":{n},"value_bytes":{BENCH_VALUE},"batch_size":{BENCH_BATCH},"startup_ns":{startup_ns},"open_ns":{open_ns},"point_writes_ns":{point_writes_ns},"batch_writes_ns":{batch_writes_ns},"point_reads_ns":{point_reads_ns},"scan_ns":{scan_ns},"checkpoint_ns":{checkpoint_ns},"close_ns":{close_ns},"startup_ms":{:.6},"open_ms":{:.6},"checkpoint_ms":{:.6},"close_ms":{:.6},"set_sync":{set_sync},"write_sync_batch":{write_sync_batch},"get":{get},"scan64":{scan64},"point_write_call_ns":{point_write_call_ns:?},"batch_write_call_ns":{batch_write_call_ns:?},"point_read_call_ns":{point_read_call_ns:?},"scan_call_ns":{scan_call_ns:?}{echo}}}"#,
+        as_ms(startup_ns),
+        as_ms(open_ns),
+        as_ms(checkpoint_ns),
+        as_ms(close_ns),
+    );
+    Ok(())
+}
+
 fn usage(exec: &OsStr) -> io::Error {
     invalid(&format!(
-        "usage: {} <guest.wasm> <private-root-dir> write [--hold] | verify | probe",
+        "usage: {} <guest.wasm> <private-root-dir> write [--hold] | verify | probe | bench [records] [--echo]",
         exec.to_string_lossy()
     ))
 }
 
 fn run() -> io::Result<()> {
     let args: Vec<_> = env::args_os().collect();
-    if args.len() != 4 && args.len() != 5 {
+    if !(4..=6).contains(&args.len()) {
         return Err(usage(&args[0]));
     }
     let command = args[3].as_os_str().as_bytes();
     let hold = args.len() == 5 && command == b"write" && args[4] == "--hold";
-    if (args.len() == 5 && !hold) || !matches!(command, b"write" | b"verify" | b"probe") {
-        return Err(usage(&args[0]));
-    }
-    let mut db = TreeDB::load(Path::new(&args[1]), Path::new(&args[2]))?;
+    let root = Path::new(&args[2]);
+    let bench_options = if command == b"bench" {
+        let mut rest = &args[4..];
+        let echo = rest.last().is_some_and(|arg| arg == "--echo");
+        if echo {
+            rest = &rest[..rest.len() - 1];
+        }
+        if rest.len() > 1 || root.join("db").exists() {
+            return Err(invalid(
+                "bench requires a fresh private root and optional records/echo",
+            ));
+        }
+        Some((bench_sizes(rest.first().map(|arg| arg.as_os_str()))?, echo))
+    } else {
+        if (args.len() != 4 && !hold) || !matches!(command, b"write" | b"verify" | b"probe") {
+            return Err(usage(&args[0]));
+        }
+        None
+    };
+    let startup = Instant::now();
+    let mut db = TreeDB::load(Path::new(&args[1]), root)?;
+    let startup_ns = startup.elapsed().as_nanos();
+    let open = Instant::now();
     let profile = db.open()?;
+    let open_ns = open.elapsed().as_nanos();
     if command == b"probe" {
         db.ack(Operation::Close, &[])?;
         println!("ABI_PROBE_OK profile={profile}");
@@ -402,6 +563,9 @@ fn run() -> io::Result<()> {
         return Err(invalid(
             "expected an empty open ACK from the TreeDB WASI reactor",
         ));
+    }
+    if let Some((n, echo)) = bench_options {
+        return bench(&mut db, n, echo, startup_ns, open_ns);
     }
     let large: Vec<_> = (0..5201).map(|i| (i * 29 + 7) as u8).collect();
     if command == b"write" {
