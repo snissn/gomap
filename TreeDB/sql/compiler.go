@@ -279,11 +279,11 @@ func (c *selectCompiler) buildPlan() (query.QueryPlan, error) {
 		referencedInputCols := make(map[string]bool)
 		for _, item := range c.stmt.Select {
 			if !item.Star && item.Expr != nil {
-				collectReferencedInputCols(item.Expr, referencedInputCols)
+				c.collectReferencedInputCols(item.Expr, referencedInputCols)
 			}
 		}
 		if c.stmt.Where != nil {
-			collectReferencedInputCols(c.stmt.Where, referencedInputCols)
+			c.collectReferencedInputCols(c.stmt.Where, referencedInputCols)
 		}
 		gb := &query.GroupBySpec{}
 		for i, ge := range c.stmt.GroupBy {
@@ -1840,45 +1840,48 @@ func (c *selectCompiler) registerSelectAlias(alias string, expr *query.Expr, isV
 	}
 }
 
-func collectReferencedInputCols(e Expr, out map[string]bool) {
+func (c *selectCompiler) collectReferencedInputCols(e Expr, out map[string]bool) {
 	if e == nil {
 		return
 	}
 	switch n := e.(type) {
 	case *IdentExpr:
-		if len(n.Parts) == 1 {
-			out[n.Parts[0]] = true
+		p := c.stripPrimaryPrefix(n.Path())
+		if dot := strings.IndexByte(p, '.'); dot > 0 {
+			out[p[:dot]] = true
+		} else if p != "" {
+			out[p] = true
 		}
 	case *JSONPathExpr:
-		collectReferencedInputCols(n.Target, out)
+		c.collectReferencedInputCols(n.Target, out)
 	case *BinaryExpr:
-		collectReferencedInputCols(n.Left, out)
-		collectReferencedInputCols(n.Right, out)
+		c.collectReferencedInputCols(n.Left, out)
+		c.collectReferencedInputCols(n.Right, out)
 	case *UnaryExpr:
-		collectReferencedInputCols(n.Child, out)
+		c.collectReferencedInputCols(n.Child, out)
 	case *InExpr:
-		collectReferencedInputCols(n.Child, out)
+		c.collectReferencedInputCols(n.Child, out)
 		for _, v := range n.List {
-			collectReferencedInputCols(v, out)
+			c.collectReferencedInputCols(v, out)
 		}
 	case *BetweenExpr:
-		collectReferencedInputCols(n.Child, out)
-		collectReferencedInputCols(n.Low, out)
-		collectReferencedInputCols(n.High, out)
+		c.collectReferencedInputCols(n.Child, out)
+		c.collectReferencedInputCols(n.Low, out)
+		c.collectReferencedInputCols(n.High, out)
 	case *LikeExpr:
-		collectReferencedInputCols(n.Child, out)
+		c.collectReferencedInputCols(n.Child, out)
 	case *FuncExpr:
 		for _, a := range n.Args {
-			collectReferencedInputCols(a, out)
+			c.collectReferencedInputCols(a, out)
 		}
 	case *CastExpr:
-		collectReferencedInputCols(n.Expr, out)
+		c.collectReferencedInputCols(n.Expr, out)
 	case *CaseExpr:
-		collectReferencedInputCols(n.Operand, out)
+		c.collectReferencedInputCols(n.Operand, out)
 		for _, w := range n.Whens {
-			collectReferencedInputCols(w.Cond, out)
-			collectReferencedInputCols(w.Result, out)
+			c.collectReferencedInputCols(w.Cond, out)
+			c.collectReferencedInputCols(w.Result, out)
 		}
-		collectReferencedInputCols(n.Else, out)
+		c.collectReferencedInputCols(n.Else, out)
 	}
 }

@@ -3363,3 +3363,39 @@ func TestSQLReviewFixesRound37(t *testing.T) {
 		t.Fatalf("got %d, want 6", v)
 	}
 }
+
+func TestSQLReviewFixesRound38(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{Name: "r38_gb"}); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	if _, err := db.Exec(`INSERT INTO r38_gb (_id, x, y) VALUES ('1', 1, 10)`); err != nil {
+		t.Fatalf("insert 1: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO r38_gb (_id, x, y) VALUES ('2', 1, 20)`); err != nil {
+		t.Fatalf("insert 2: %v", err)
+	}
+
+	rows, err := db.Query(`SELECT x AS y, r38_gb.y AS z, COUNT(*) FROM r38_gb GROUP BY x, y ORDER BY z ASC`)
+	if err != nil {
+		t.Fatalf("query: %v", err)
+	}
+	defer rows.Close()
+
+	type row struct{ y, z, cnt int64 }
+	var got []row
+	for rows.Next() {
+		var r row
+		if err := rows.Scan(&r.y, &r.z, &r.cnt); err != nil {
+			t.Fatalf("scan: %v", err)
+		}
+		got = append(got, r)
+	}
+	if len(got) != 2 || got[0] != (row{1, 10, 1}) || got[1] != (row{1, 20, 1}) {
+		t.Fatalf("got %+v, want [{1 10 1} {1 20 1}]", got)
+	}
+}
