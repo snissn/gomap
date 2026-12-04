@@ -4719,3 +4719,106 @@ func TestMongoGatewayAggregateReviewFixesRound45(t *testing.T) {
 		t.Fatalf("expected whole-array lookup match for local [[1,2]] vs foreign [1,2], got joined=%+v", rows[0]["joined"])
 	}
 }
+
+func TestMongoGatewayAggregateReviewFixesRound46(t *testing.T) {
+	srv, client, cleanup := startOfficialDriverServerWithOptions(t, collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	t.Run("SearchRejectsStrictSubsetOfMultiFieldTextIndex", func(t *testing.T) {
+		coll := client.Database("r46agg").Collection("multi_txt")
+		if _, err := coll.InsertOne(ctx, bson.D{
+			{Key: "_id", Value: "d1"},
+			{Key: "title", Value: "other"},
+			{Key: "body", Value: "needle"},
+		}); err != nil {
+			t.Fatalf("InsertOne: %v", err)
+		}
+		gwName, _ := gatewayCollectionName("r46agg", "multi_txt")
+		col, err := srv.Collections.OpenCollection(gwName)
+		if err != nil {
+			t.Fatalf("openCollection: %v", err)
+		}
+		if _, _, err := col.CreateTextIndex(collections.TextIndexDefinition{
+			Name: "txt_tb",
+			Fields: []collections.TextIndexField{
+				{Field: "title", Weight: 1},
+				{Field: "body", Weight: 1},
+			},
+		}); err != nil {
+			t.Fatalf("CreateTextIndex: %v", err)
+		}
+		if _, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$search", Value: bson.D{
+				{Key: "index", Value: "txt_tb"},
+				{Key: "text", Value: bson.D{{Key: "query", Value: "needle"}, {Key: "path", Value: "title"}}},
+			}}},
+		}); err == nil {
+			t.Fatalf("expected error when $search path is a strict subset of multi-field text index")
+		}
+	})
+
+	t.Run("SearchPreservesAllMatchesForUnboundedAndCount", func(t *testing.T) {
+		coll := client.Database("r46agg").Collection("many_txt")
+		docs := make([]any, 15)
+		for i := 0; i < 15; i++ {
+			docs[i] = bson.D{
+				{Key: "_id", Value: fmt.Sprintf("d%02d", i)},
+				{Key: "body", Value: "treedb needle match"},
+			}
+		}
+		if _, err := coll.InsertMany(ctx, docs); err != nil {
+			t.Fatalf("InsertMany: %v", err)
+		}
+		gwName, _ := gatewayCollectionName("r46agg", "many_txt")
+		col, err := srv.Collections.OpenCollection(gwName)
+		if err != nil {
+			t.Fatalf("openCollection: %v", err)
+		}
+		if _, _, err := col.CreateTextIndex(collections.TextIndexDefinition{
+			Name:   "txt_body",
+			Fields: []collections.TextIndexField{{Field: "body", Weight: 1}},
+		}); err != nil {
+			t.Fatalf("CreateTextIndex: %v", err)
+		}
+
+		// 1. Unbounded $search returns all 15 matches (not silently truncated to 10).
+		cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$search", Value: bson.D{
+				{Key: "index", Value: "txt_body"},
+				{Key: "text", Value: bson.D{{Key: "query", Value: "needle"}, {Key: "path", Value: "body"}}},
+			}}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate search: %v", err)
+		}
+		var rows []bson.M
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("All search: %v", err)
+		}
+		if len(rows) != 15 {
+			t.Fatalf("unbounded $search got %d rows, want 15", len(rows))
+		}
+
+		// 2. $search -> $count returns 15.
+		cur, err = coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$search", Value: bson.D{
+				{Key: "index", Value: "txt_body"},
+				{Key: "text", Value: bson.D{{Key: "query", Value: "needle"}, {Key: "path", Value: "body"}}},
+			}}},
+			{{Key: "$count", Value: "n"}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate search+count: %v", err)
+		}
+		rows = nil
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("All search+count: %v", err)
+		}
+		if len(rows) != 1 || (rows[0]["n"] != int64(15) && rows[0]["n"] != int32(15)) {
+			t.Fatalf("expected {n: 15}, got %+v", rows)
+		}
+	})
+}

@@ -2277,6 +2277,15 @@ func (s *Server) compileQueryPlanForAggregate(
 		MaxResultBytes: int64(s.maxFindBatchBytes()),
 		MaxMemoryBytes: query.DefaultMaxMemoryBytes,
 	}
+	if compiled.plan.TextSearch != nil && compiled.plan.TextSearch.TopK <= 0 {
+		if compiled.plan.Limit <= 0 || compiled.hasGroup || compiled.plan.Filter != nil || compiled.plan.Unnest != nil || compiled.plan.Lookup != nil || len(compiled.plan.OrderBy) > 0 {
+			limitCap := maxScan
+			if limitCap <= 0 {
+				limitCap = 10000
+			}
+			compiled.plan.TextSearch.TopK = int(limitCap) + 1
+		}
+	}
 	cp, err := query.Compile(col, resolver, compiled.plan, baseOpts)
 	if err != nil {
 		return nil, 0, err
@@ -2299,10 +2308,15 @@ func (s *Server) compileQueryPlanForAggregate(
 			for _, f := range matchedIdx.Fields {
 				indexed[f.Field] = struct{}{}
 			}
+			reqSet := make(map[string]struct{}, len(compiled.textSearchPaths))
 			for _, reqPath := range compiled.textSearchPaths {
 				if _, ok := indexed[reqPath]; !ok {
 					return nil, 0, fmt.Errorf("Mongo gateway $search path %q is not indexed by text index %q", reqPath, matchedIdx.Name)
 				}
+				reqSet[reqPath] = struct{}{}
+			}
+			if len(reqSet) != len(indexed) {
+				return nil, 0, fmt.Errorf("Mongo gateway $search paths %v must cover all fields of text index %q", compiled.textSearchPaths, matchedIdx.Name)
 			}
 		}
 	}

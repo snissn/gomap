@@ -384,6 +384,9 @@ func (cp *CompiledPlan) execTextBM25F(ctx context.Context, stats *ExecutionStats
 	stats.RowsExamined = int64(len(resp.Results))
 	stats.PrimaryDocsRead = int64(resp.Stats.DocumentsFetched)
 	stats.FullDocsMaterialized = int64(resp.Stats.DocumentsFetched)
+	if cp.opts.MaxScanDocs > 0 && int64(len(resp.Results)) > cp.opts.MaxScanDocs {
+		return nil, ErrScanLimitExceeded
+	}
 
 	hits := make([]searchHitDoc, len(resp.Results))
 	for i, r := range resp.Results {
