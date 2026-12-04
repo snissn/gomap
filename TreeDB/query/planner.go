@@ -666,7 +666,8 @@ func (cp *CompiledPlan) selectRoute() error {
 	cp.extractIndexPredicates(meta)
 
 	// 5b. General Columnar Projected Scan over typedcolumn granules (PrimaryDocsRead == 0).
-	if (len(cp.indexPreds) == 0 || cp.hasGroupBy) && cp.tryPlanColumnarScan(meta) {
+	// Preserve selective indexed scans (Route 7) when index predicates are present.
+	if len(cp.indexPreds) == 0 && cp.tryPlanColumnarScan(meta) {
 		return nil
 	}
 
@@ -1361,13 +1362,14 @@ func (cp *CompiledPlan) tryPlanColumnarScan(meta collections.CollectionMeta) boo
 	if err != nil || !layout.Enabled || len(layout.Fields) == 0 {
 		return false
 	}
-	fieldByPath := make(map[string]collections.TypedStorageField, len(layout.Fields)*2)
+	fieldByPath := make(map[string]collections.TypedStorageField, len(layout.Fields))
 	for _, f := range layout.Fields {
-		if f.Path != "" {
-			fieldByPath[f.Path] = f
+		key := f.Path
+		if key == "" {
+			key = f.Name
 		}
-		if f.Name != "" {
-			fieldByPath[f.Name] = f
+		if key != "" {
+			fieldByPath[key] = f
 		}
 	}
 	colFields := make([]string, len(cp.projectedFields))

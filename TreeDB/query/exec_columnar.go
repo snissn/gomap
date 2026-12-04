@@ -284,12 +284,23 @@ func (cp *CompiledPlan) execColumnarRows(
 		}
 	}
 
+	if canEarlyStop && maxScan > 0 && workers > 1 {
+		workers = 1
+	}
+
 	var (
 		scanCount  atomic.Int64
 		emitCount  atomic.Int64
 		totalMem   atomic.Int64
+		fatalErr   atomic.Pointer[error]
 		workerRows = make([][]stagedRow, workers)
 	)
+	recordFatal := func(e error) error {
+		if e != nil && !errors.Is(e, errUnnestEarlyStop) {
+			fatalErr.CompareAndSwap(nil, &e)
+		}
+		return e
+	}
 	emptyMeta := RowMeta{}
 
 	_, err := cp.col.ScanProjectedColumnsParallel(ctx, cp.columnarFields, collections.ColumnarBatchScanOptions{
@@ -317,7 +328,7 @@ func (cp *CompiledPlan) execColumnarRows(
 		for r := 0; r < batch.Rows; r++ {
 			if r&1023 == 0 {
 				if err := ctx.Err(); err != nil {
-					return err
+					return recordFatal(err)
 				}
 			}
 			if batch.Visible != nil && !batch.Visible[r] {
@@ -325,19 +336,19 @@ func (cp *CompiledPlan) execColumnarRows(
 			}
 			if canEarlyStop && emitCount.Load() >= earlyStopTarget {
 				if err := flushLocal(); err != nil {
-					return err
+					return recordFatal(err)
 				}
 				return errUnnestEarlyStop
 			}
 			localScanned++
 			if maxScan > 0 && scanCount.Add(1) > maxScan {
-				return ErrScanLimitExceeded
+				return recordFatal(ErrScanLimitExceeded)
 			}
 			fillTupleFromColumnBatch(scratch.Tuple, batch.Columns, r)
 			if cp.filterExpr != nil {
 				ok, err := cp.filterExpr.EvalBool(scratch.Tuple, emptyMeta, &scratch.RowArena, cp.opts.NullSemantics)
 				if err != nil {
-					return err
+					return recordFatal(err)
 				}
 				if !ok {
 					scratch.RowArena.Reset()
@@ -346,14 +357,14 @@ func (cp *CompiledPlan) execColumnarRows(
 			}
 			if canEarlyStop && emitCount.Add(1) > earlyStopTarget {
 				if err := flushLocal(); err != nil {
-					return err
+					return recordFatal(err)
 				}
 				return errUnnestEarlyStop
 			}
 			for _, pp := range cp.preProject {
 				v, err := pp.expr.Eval(scratch.Tuple, emptyMeta, &scratch.RowArena, cp.opts.NullSemantics)
 				if err != nil {
-					return err
+					return recordFatal(err)
 				}
 				scratch.Tuple[pp.slotIdx] = v
 			}
@@ -369,19 +380,22 @@ func (cp *CompiledPlan) execColumnarRows(
 				rowBytes += int64(len(idCopy))
 			}
 			if totalMem.Add(rowBytes) > maxMem {
-				return ErrMemoryLimitExceeded
+				return recordFatal(ErrMemoryLimitExceeded)
 			}
 			local = append(local, stagedRow{id: idCopy, tuple: tup})
 			scratch.RowArena.Reset()
 			if canEarlyStop && emitCount.Load() >= earlyStopTarget {
 				if err := flushLocal(); err != nil {
-					return err
+					return recordFatal(err)
 				}
 				return errUnnestEarlyStop
 			}
 		}
-		return flushLocal()
+		return recordFatal(flushLocal())
 	})
+	if fe := fatalErr.Load(); fe != nil {
+		err = *fe
+	}
 	if err != nil && !errors.Is(err, errUnnestEarlyStop) {
 		if errors.Is(err, collections.ErrColumnQueryPlanUnsupported) {
 			stats.Route = RouteParallelProjectedScan

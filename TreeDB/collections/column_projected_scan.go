@@ -241,7 +241,7 @@ func (c *Collection) ScanProjectedColumnsParallel(
 
 	readIntegrity := opts.ReadIntegrity
 	if readIntegrity == "" {
-		readIntegrity = ColumnAssetReadIntegrityCachedVerify
+		readIntegrity = ColumnAssetReadIntegrityVerify
 	}
 
 	var (
