@@ -683,6 +683,18 @@ func ExecCreateTable(ctx context.Context, mgr *collections.CollectionManager, st
 	if _, hasDeclaredID := colIdxByName["_id"]; hasDeclaredID && cfg.RowSchema == nil {
 		return fmt.Errorf("treedb/sql: declared column \"_id\" is only supported on tables with a strict row schema (ENGINE = row or template_v1 ENGINE = hybrid)")
 	}
+	if _, hasDeclaredDoc := colIdxByName["doc"]; hasDeclaredDoc && cfg.RowSchema == nil {
+		projectedDoc := false
+		for _, c := range cfg.Columns {
+			if c.Name == "doc" || c.Path == "doc" {
+				projectedDoc = true
+				break
+			}
+		}
+		if !projectedDoc {
+			return fmt.Errorf("treedb/sql: declared column \"doc\" must be in a strict row schema or projected typed column (otherwise it conflicts with raw-document INSERT)")
+		}
+	}
 
 	opts, err := collections.CollectionOptionsForEngine(engine, cfg)
 	if err != nil {

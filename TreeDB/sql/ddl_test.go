@@ -1352,3 +1352,28 @@ func TestSQLDDLRowSchemaRejectsRawDocInsertBypass(t *testing.T) {
 		t.Fatalf("SELECT doc from r_doccol = (%q, %v), want (\"plain-text\", nil)", got, err)
 	}
 }
+
+func TestSQLDDLRejectsUnprojectedDocColumnWithoutRowSchema(t *testing.T) {
+	mgr, cleanup := openCommandWALTestManager(t, t.TempDir())
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	if _, err := db.Exec(`CREATE TABLE hdoc_json (doc JSON, n INT) ENGINE = hybrid WITH (document_format = 'json')`); err == nil || !strings.Contains(err.Error(), `declared column "doc" must be in a strict row schema or projected typed column`) {
+		t.Fatalf("expected unprojected doc JSON on json-format hybrid table to fail, got err=%v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE cdoc_excl (doc TEXT, n INT) ENGINE = column WITH (columns = (n))`); err == nil || !strings.Contains(err.Error(), `declared column "doc" must be in a strict row schema or projected typed column`) {
+		t.Fatalf("expected unprojected doc TEXT on column table to fail, got err=%v", err)
+	}
+	// Projected doc column on json-format hybrid table still works.
+	if _, err := db.Exec(`CREATE TABLE hdoc_proj (doc TEXT, n INT) ENGINE = hybrid WITH (document_format = 'json', columns = (doc, n))`); err != nil {
+		t.Fatalf("CREATE TABLE hdoc_proj failed: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO hdoc_proj (_id, doc) VALUES ('a', 'hello')`); err != nil {
+		t.Fatalf("INSERT hdoc_proj failed: %v", err)
+	}
+	var got string
+	if err := db.QueryRow(`SELECT doc FROM hdoc_proj WHERE _id = 'a'`).Scan(&got); err != nil || got != "hello" {
+		t.Fatalf("SELECT doc from hdoc_proj = (%q, %v), want (\"hello\", nil)", got, err)
+	}
+}
