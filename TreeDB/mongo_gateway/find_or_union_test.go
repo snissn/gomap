@@ -920,3 +920,142 @@ func TestMongoFindOrIndexUnion_WholeArrayEqAndDocumentPrimaryIDFallback(t *testi
 		}
 	})
 }
+
+func TestMongoFindOrIndexUnion_NINOnArrayPathAndResidual(t *testing.T) {
+	newServer := func(createIndex bool) *Server {
+		t.Helper()
+		db, err := backenddb.Open(backenddb.Options{Dir: t.TempDir()})
+		if err != nil {
+			t.Fatalf("open db: %v", err)
+		}
+		t.Cleanup(func() { _ = db.Close() })
+		srv := NewServer()
+		srv.DefaultCollectionOptions = collections.CollectionOptions{
+			DocumentFormat: collections.DocumentFormatBSON,
+		}
+		srv.MaxFindScanDocuments = 1000
+		srv.Collections = collections.NewCollectionManager(db)
+
+		docs := make(bson.A, 0, 120)
+		for i := 0; i < 120; i++ {
+			var tags bson.A
+			switch i % 4 {
+			case 0:
+				tags = bson.A{"go", "fast"}
+			case 1:
+				tags = bson.A{"go", "blocked"}
+			case 2:
+				tags = bson.A{"rust", nil}
+			default:
+				tags = bson.A{}
+			}
+			doc := bson.D{
+				{Key: "_id", Value: fmt.Sprintf("u%03d", i)},
+				{Key: "age", Value: int32(20 + (i % 10))},
+				{Key: "score", Value: int32(i)},
+			}
+			if i%5 != 0 {
+				doc = append(doc, bson.E{Key: "tags", Value: tags})
+			}
+			docs = append(docs, doc)
+		}
+		assertOK(t, serveCommand(t, srv, 1, bson.D{
+			{Key: "insert", Value: "users"},
+			{Key: "documents", Value: docs},
+			{Key: "$db", Value: "app"},
+		}))
+		if createIndex {
+			assertOK(t, serveCommand(t, srv, 2, bson.D{
+				{Key: "createIndexes", Value: "users"},
+				{Key: "indexes", Value: bson.A{
+					bson.D{{Key: "key", Value: bson.D{{Key: "age", Value: int32(1)}}}, {Key: "name", Value: "age_1"}},
+				}},
+				{Key: "$db", Value: "app"},
+			}))
+		}
+		return srv
+	}
+
+	indexed := newServer(true)
+	unindexed := newServer(false)
+
+	for _, tc := range []struct {
+		name   string
+		filter bson.D
+		sort   bson.D
+		skip   int32
+		limit  int32
+	}{
+		{
+			name: "unsorted_nin_array_with_pagination",
+			filter: bson.D{
+				{Key: "$or", Value: bson.A{
+					bson.D{{Key: "age", Value: int32(21)}},
+					bson.D{{Key: "age", Value: int32(23)}},
+				}},
+				{Key: "tags", Value: bson.D{{Key: "$nin", Value: bson.A{"blocked"}}}},
+			},
+			skip:  2,
+			limit: 10,
+		},
+		{
+			name: "sorted_nin_null_excludes_missing_and_null_elem",
+			filter: bson.D{
+				{Key: "$or", Value: bson.A{
+					bson.D{{Key: "age", Value: int32(22)}},
+					bson.D{{Key: "age", Value: int32(24)}},
+				}},
+				{Key: "tags", Value: bson.D{{Key: "$nin", Value: bson.A{nil}}}},
+			},
+			sort: bson.D{{Key: "score", Value: int32(-1)}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			findCmd := bson.D{
+				{Key: "find", Value: "users"},
+				{Key: "filter", Value: tc.filter},
+				{Key: "$db", Value: "app"},
+			}
+			if len(tc.sort) > 0 {
+				findCmd = append(findCmd, bson.E{Key: "sort", Value: tc.sort})
+			}
+			if tc.skip > 0 {
+				findCmd = append(findCmd, bson.E{Key: "skip", Value: tc.skip})
+			}
+			if tc.limit > 0 {
+				findCmd = append(findCmd, bson.E{Key: "limit", Value: tc.limit})
+			}
+
+			gotResp := serveCommand(t, indexed, 10, findCmd)
+			assertOK(t, gotResp)
+			gotIDs := extractBatchIDs(t, cursorFirstBatch(t, gotResp))
+
+			wantResp := serveCommand(t, unindexed, 10, findCmd)
+			assertOK(t, wantResp)
+			wantIDs := extractBatchIDs(t, cursorFirstBatch(t, wantResp))
+
+			if len(tc.sort) == 0 && tc.skip == 0 && tc.limit == 0 {
+				sort.Strings(gotIDs)
+				sort.Strings(wantIDs)
+			}
+			if tc.limit > 0 {
+				if len(gotIDs) != len(wantIDs) || len(gotIDs) == 0 {
+					t.Fatalf("got %d docs want %d", len(gotIDs), len(wantIDs))
+				}
+			} else {
+				if len(gotIDs) == 0 {
+					t.Fatalf("expected non-empty result set")
+				}
+				assertStringSlicesEqual(t, gotIDs, wantIDs)
+			}
+
+			stage, _, _, _, returned := explainStageAndStats(t, indexed, findCmd)
+			if stage != "or_index_union" {
+				t.Fatalf("stage=%q want or_index_union", stage)
+			}
+			if returned != int64(len(gotIDs)) {
+				t.Fatalf("returned=%d want %d", returned, len(gotIDs))
+			}
+		})
+	}
+}

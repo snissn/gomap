@@ -816,73 +816,95 @@ func predicateUsesDirectFieldLookup(op findPredicateOp) bool {
 }
 
 func lookupDocumentDirectValues(doc wire.Document, field string) ([]bson.RawValue, bool, error) {
-	if field == "" {
-		return nil, false, nil
-	}
-	if !strings.Contains(field, ".") {
-		value := bson.Raw(doc).Lookup(field)
-		if value.IsZero() {
-			return nil, false, nil
-		}
-		return []bson.RawValue{value}, true, nil
-	}
-	parts := strings.Split(field, ".")
-	return lookupDirectRawValuesForParts(bson.Raw(doc), parts)
+	return appendDocumentDirectValues(nil, doc, field)
 }
 
-func lookupDirectRawValuesForParts(current bson.Raw, parts []string) ([]bson.RawValue, bool, error) {
-	if len(parts) == 0 {
-		return nil, false, nil
+func appendDocumentDirectValues(dst []bson.RawValue, doc wire.Document, field string) ([]bson.RawValue, bool, error) {
+	if field == "" {
+		return dst, false, nil
 	}
-	value := current.Lookup(parts[0])
-	if value.IsZero() {
-		return nil, false, nil
+	if strings.IndexByte(field, '.') < 0 {
+		value, ok := lookupTopLevelRawValue(bson.Raw(doc), field)
+		if !ok {
+			return dst, false, nil
+		}
+		return append(dst, value), true, nil
+	}
+	var partBuf [8]string
+	parts := splitPathInto(field, partBuf[:0])
+	return appendDirectRawValuesForParts(dst, bson.Raw(doc), parts)
+}
+
+func appendDirectRawValuesForParts(dst []bson.RawValue, current bson.Raw, parts []string) ([]bson.RawValue, bool, error) {
+	if len(parts) == 0 {
+		return dst, false, nil
+	}
+	value, ok := lookupTopLevelRawValue(current, parts[0])
+	if !ok {
+		return dst, false, nil
 	}
 	if len(parts) == 1 {
-		return []bson.RawValue{value}, true, nil
+		return append(dst, value), true, nil
 	}
-	return lookupDirectRawValueDescendants(value, parts[1:])
+	return appendDirectRawValueDescendants(dst, value, parts[1:])
 }
 
-func lookupDirectRawValueDescendants(value bson.RawValue, parts []string) ([]bson.RawValue, bool, error) {
-	if doc, ok := value.DocumentOK(); ok {
-		return lookupDirectRawValuesForParts(doc, parts)
+func appendDirectRawValueDescendants(dst []bson.RawValue, value bson.RawValue, parts []string) ([]bson.RawValue, bool, error) {
+	if value.Type == bson.TypeEmbeddedDocument {
+		return appendDirectRawValuesForParts(dst, bson.Raw(value.Value), parts)
 	}
-	array, ok := value.ArrayOK()
+	if value.Type != bson.TypeArray {
+		return dst, false, nil
+	}
+	contents, ok := rawBSONContainerContents(value)
 	if !ok {
-		return nil, false, nil
-	}
-	values, err := array.Values()
-	if err != nil {
-		return nil, false, err
+		return dst, false, errors.New("Mongo gateway invalid BSON array")
 	}
 	if index, ok := dottedArrayIndex(parts[0]); ok {
-		if index >= len(values) {
-			return nil, false, nil
+		cur := 0
+		for len(contents) != 0 {
+			elem, next, ok := bsoncore.ReadElement(contents)
+			if !ok {
+				return dst, false, errors.New("Mongo gateway invalid BSON array")
+			}
+			if cur == index {
+				rawVal, err := elem.ValueErr()
+				if err != nil {
+					return dst, false, err
+				}
+				elemVal := bson.RawValue{Type: bson.Type(rawVal.Type), Value: rawVal.Data}
+				if len(parts) == 1 {
+					return append(dst, elemVal), true, nil
+				}
+				return appendDirectRawValueDescendants(dst, elemVal, parts[1:])
+			}
+			cur++
+			contents = next
 		}
-		if len(parts) == 1 {
-			return []bson.RawValue{values[index]}, true, nil
-		}
-		return lookupDirectRawValueDescendants(values[index], parts[1:])
+		return dst, false, nil
 	}
-	var out []bson.RawValue
-	for _, item := range values {
-		doc, ok := item.DocumentOK()
+	startLen := len(dst)
+	for len(contents) != 0 {
+		elem, next, ok := bsoncore.ReadElement(contents)
 		if !ok {
-			continue
+			return dst, false, errors.New("Mongo gateway invalid BSON array")
 		}
-		itemValues, itemOK, err := lookupDirectRawValuesForParts(doc, parts)
+		rawVal, err := elem.ValueErr()
 		if err != nil {
-			return nil, false, err
+			return dst, false, err
 		}
-		if itemOK {
-			out = append(out, itemValues...)
+		if bson.Type(rawVal.Type) == bson.TypeEmbeddedDocument {
+			dst, _, err = appendDirectRawValuesForParts(dst, bson.Raw(rawVal.Data), parts)
+			if err != nil {
+				return dst, false, err
+			}
 		}
+		contents = next
 	}
-	if len(out) == 0 {
-		return nil, false, nil
+	if len(dst) == startLen {
+		return dst, false, nil
 	}
-	return out, true, nil
+	return dst, true, nil
 }
 
 func valueMatchesTier2Predicate(value bson.RawValue, pred findPredicate, remainingDecimal128Normalizations *int) (bool, error) {

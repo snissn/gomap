@@ -2,6 +2,7 @@ package mongogateway
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
@@ -849,12 +850,17 @@ func (s *Server) findUnsortedScanDocumentsWithoutStats(col *collections.Collecti
 	}
 	maxDocuments := s.maxFindScanDocuments()
 	format := meta.Options.DocumentFormat
-	docs := make([]wire.Document, 0)
+	initCap := 0
+	if plan.limit > 0 {
+		initCap = min(int(plan.limit), 64)
+	}
+	docs := make([]wire.Document, 0, initCap)
 	matched := 0
-	truncated, err := col.ScanDocumentsFunc(maxDocuments, func(record collections.DocumentRecord) (bool, error) {
+	hasBoolBranches := len(plan.orBranches) > 0 || len(plan.norBranches) > 0
+	truncated, err := col.ScanBorrowedDocumentsFunc(maxDocuments, func(record collections.BorrowedDocumentRecord) (bool, error) {
 		var match, ok bool
 		var err error
-		if len(plan.orBranches) == 0 && len(plan.norBranches) == 0 {
+		if !hasBoolBranches {
 			match, ok, err = storedDocumentMatchesPredicatesForFormat(format, record.Document, plan.predicates)
 			if err != nil {
 				return false, err
@@ -864,8 +870,8 @@ func (s *Server) findUnsortedScanDocumentsWithoutStats(col *collections.Collecti
 			}
 		}
 		var doc wire.Document
-		if !ok || len(plan.orBranches) > 0 || len(plan.norBranches) > 0 {
-			doc, err = decoder.decode(record.Document)
+		if !ok || hasBoolBranches {
+			doc, err = decoder.decodeBorrowed(record.Document)
 			if err != nil {
 				return false, err
 			}
@@ -881,11 +887,14 @@ func (s *Server) findUnsortedScanDocumentsWithoutStats(col *collections.Collecti
 			matched++
 			return true, nil
 		}
-		if ok && len(plan.orBranches) == 0 && len(plan.norBranches) == 0 {
-			doc, err = decoder.decode(record.Document)
+		if ok && !hasBoolBranches {
+			doc, err = decoder.decodeBorrowed(record.Document)
 			if err != nil {
 				return false, err
 			}
+		}
+		if format == collections.DocumentFormatBSON {
+			doc = wire.Document(bytes.Clone(doc))
 		}
 		docs = append(docs, doc)
 		matched++
@@ -909,13 +918,18 @@ func (s *Server) findUnsortedScanDocumentsWithStats(col *collections.Collection,
 	}
 	maxDocuments := s.maxFindScanDocuments()
 	format := meta.Options.DocumentFormat
-	docs := make([]wire.Document, 0)
+	initCap := 0
+	if plan.limit > 0 {
+		initCap = min(int(plan.limit), 64)
+	}
+	docs := make([]wire.Document, 0, initCap)
 	matched := 0
-	truncated, err := col.ScanDocumentsFunc(maxDocuments, func(record collections.DocumentRecord) (bool, error) {
+	hasBoolBranches := len(plan.orBranches) > 0 || len(plan.norBranches) > 0
+	truncated, err := col.ScanBorrowedDocumentsFunc(maxDocuments, func(record collections.BorrowedDocumentRecord) (bool, error) {
 		plan.recordCandidate()
 		var match, ok bool
 		var err error
-		if len(plan.orBranches) == 0 && len(plan.norBranches) == 0 {
+		if !hasBoolBranches {
 			match, ok, err = storedDocumentMatchesPredicatesForFormat(format, record.Document, plan.predicates)
 			if err != nil {
 				return false, err
@@ -925,9 +939,9 @@ func (s *Server) findUnsortedScanDocumentsWithStats(col *collections.Collection,
 			}
 		}
 		var doc wire.Document
-		if !ok || len(plan.orBranches) > 0 || len(plan.norBranches) > 0 {
+		if !ok || hasBoolBranches {
 			plan.recordMaterialized()
-			doc, err = decoder.decode(record.Document)
+			doc, err = decoder.decodeBorrowed(record.Document)
 			if err != nil {
 				return false, err
 			}
@@ -943,12 +957,15 @@ func (s *Server) findUnsortedScanDocumentsWithStats(col *collections.Collection,
 			matched++
 			return true, nil
 		}
-		if ok && len(plan.orBranches) == 0 && len(plan.norBranches) == 0 {
+		if ok && !hasBoolBranches {
 			plan.recordMaterialized()
-			doc, err = decoder.decode(record.Document)
+			doc, err = decoder.decodeBorrowed(record.Document)
 			if err != nil {
 				return false, err
 			}
+		}
+		if format == collections.DocumentFormatBSON {
+			doc = wire.Document(bytes.Clone(doc))
 		}
 		docs = append(docs, doc)
 		matched++
@@ -2854,62 +2871,170 @@ func documentMatchesPredicates(doc wire.Document, predicates []findPredicate) (b
 }
 
 func documentMatchesPredicatesWithBudget(doc wire.Document, predicates []findPredicate, remainingDecimal128Normalizations *int) (bool, error) {
+	rawDoc := bson.Raw(doc)
 	for _, pred := range predicates {
-		if predicateRejectsArrayTraversal(pred) && documentPathContainsArray(doc, pred.field) {
-			return false, fmt.Errorf("Mongo gateway %s predicate does not support array path %q", findPredicateName(pred), pred.field)
-		}
-		var (
-			values []bson.RawValue
-			ok     bool
-			err    error
-		)
-		if predicateUsesDirectFieldLookup(pred.op) {
-			values, ok, err = lookupDocumentDirectValues(doc, pred.field)
-		} else {
-			values, ok, err = lookupDocumentPredicateValues(doc, pred.field)
-		}
-		if err != nil {
-			return false, err
-		}
-		if !ok {
-			if missingValueMatchesPredicate(pred) != pred.negate {
-				continue
+		if pred.field != "" && strings.IndexByte(pred.field, '.') < 0 {
+			val, ok := lookupTopLevelRawValue(rawDoc, pred.field)
+			if !ok {
+				if missingValueMatchesPredicate(pred) != pred.negate {
+					continue
+				}
+				return false, nil
 			}
-			return false, nil
-		}
-		matched := false
-		if pred.op == findPredicateAll {
-			if pred.tier2 == nil {
-				return false, errors.New("Mongo gateway internal missing Tier 2 predicate spec")
+			if val.Type == bson.TypeArray && predicateRejectsArrayTraversal(pred) {
+				return false, fmt.Errorf("Mongo gateway %s predicate does not support array path %q", findPredicateName(pred), pred.field)
 			}
-			matched, err = valuesMatchAll(values, pred.tier2.allItems, remainingDecimal128Normalizations)
+			matched, err := topLevelValueMatchesPredicateWithBudget(val, pred, remainingDecimal128Normalizations)
 			if err != nil {
 				return false, err
 			}
-		} else {
-			for _, value := range values {
-				match, err := valueMatchesPredicateWithBudget(value, pred, remainingDecimal128Normalizations)
-				if err != nil {
-					return false, err
-				}
-				if match {
-					matched = true
-					break
-				}
+			if matched == pred.negate {
+				return false, nil
 			}
+			continue
 		}
-		if matched == pred.negate {
+		matched, err := documentMatchesDottedPredicateWithBudget(doc, pred, remainingDecimal128Normalizations)
+		if err != nil {
+			return false, err
+		}
+		if !matched {
 			return false, nil
 		}
 	}
 	return true, nil
 }
 
+func documentMatchesDottedPredicateWithBudget(doc wire.Document, pred findPredicate, remainingDecimal128Normalizations *int) (bool, error) {
+	if predicateRejectsArrayTraversal(pred) && documentPathContainsArray(doc, pred.field) {
+		return false, fmt.Errorf("Mongo gateway %s predicate does not support array path %q", findPredicateName(pred), pred.field)
+	}
+	var stackValues [4]bson.RawValue
+	var (
+		values []bson.RawValue
+		ok     bool
+		err    error
+	)
+	if predicateUsesDirectFieldLookup(pred.op) {
+		values, ok, err = appendDocumentDirectValues(stackValues[:0], doc, pred.field)
+	} else {
+		values, ok, err = appendDocumentPredicateValues(stackValues[:0], doc, pred.field)
+	}
+	if err != nil {
+		return false, err
+	}
+	if !ok {
+		return missingValueMatchesPredicate(pred) != pred.negate, nil
+	}
+	matched := false
+	if pred.op == findPredicateAll {
+		if pred.tier2 == nil {
+			return false, errors.New("Mongo gateway internal missing Tier 2 predicate spec")
+		}
+		matched, err = valuesMatchAll(values, pred.tier2.allItems, remainingDecimal128Normalizations)
+		if err != nil {
+			return false, err
+		}
+	} else if pred.op == findPredicateNIN {
+		matched = true
+		if len(pred.values) > 0 {
+			for _, value := range values {
+				match, err := valueMatchesPredicateWithBudget(value, pred, remainingDecimal128Normalizations)
+				if err != nil {
+					return false, err
+				}
+				if !match {
+					matched = false
+					break
+				}
+			}
+		}
+	} else {
+		for _, value := range values {
+			match, err := valueMatchesPredicateWithBudget(value, pred, remainingDecimal128Normalizations)
+			if err != nil {
+				return false, err
+			}
+			if match {
+				matched = true
+				break
+			}
+		}
+	}
+	return matched != pred.negate, nil
+}
+
+func topLevelValueMatchesPredicateWithBudget(val bson.RawValue, pred findPredicate, remainingDecimal128Normalizations *int) (bool, error) {
+	if pred.op == findPredicateAll {
+		if pred.tier2 == nil {
+			return false, errors.New("Mongo gateway internal missing Tier 2 predicate spec")
+		}
+		return valueMatchesAll(val, pred.tier2.allItems, remainingDecimal128Normalizations)
+	}
+	if pred.op == findPredicateNIN {
+		if len(pred.values) == 0 {
+			return true, nil
+		}
+		match, err := valueMatchesPredicateWithBudget(val, pred, remainingDecimal128Normalizations)
+		if err != nil || !match || val.Type != bson.TypeArray {
+			return match, err
+		}
+		contents, ok := rawBSONContainerContents(val)
+		if !ok {
+			return false, errors.New("Mongo gateway invalid BSON array")
+		}
+		for len(contents) != 0 {
+			elem, next, ok := bsoncore.ReadElement(contents)
+			if !ok {
+				return false, errors.New("Mongo gateway invalid BSON array")
+			}
+			rawVal, err := elem.ValueErr()
+			if err != nil {
+				return false, err
+			}
+			item := bson.RawValue{Type: bson.Type(rawVal.Type), Value: rawVal.Data}
+			match, err := valueMatchesPredicateWithBudget(item, pred, remainingDecimal128Normalizations)
+			if err != nil || !match {
+				return match, err
+			}
+			contents = next
+		}
+		return true, nil
+	}
+	if val.Type != bson.TypeArray || predicateUsesDirectFieldLookup(pred.op) {
+		return valueMatchesPredicateWithBudget(val, pred, remainingDecimal128Normalizations)
+	}
+	match, err := valueMatchesPredicateWithBudget(val, pred, remainingDecimal128Normalizations)
+	if err != nil || match {
+		return match, err
+	}
+	contents, ok := rawBSONContainerContents(val)
+	if !ok {
+		return false, errors.New("Mongo gateway invalid BSON array")
+	}
+	for len(contents) != 0 {
+		elem, next, ok := bsoncore.ReadElement(contents)
+		if !ok {
+			return false, errors.New("Mongo gateway invalid BSON array")
+		}
+		rawVal, err := elem.ValueErr()
+		if err != nil {
+			return false, err
+		}
+		item := bson.RawValue{Type: bson.Type(rawVal.Type), Value: rawVal.Data}
+		match, err := valueMatchesPredicateWithBudget(item, pred, remainingDecimal128Normalizations)
+		if err != nil || match {
+			return match, err
+		}
+		contents = next
+	}
+	return false, nil
+}
+
 func predicateRejectsArrayTraversal(pred findPredicate) bool {
 	if pred.op >= findPredicateRegex {
 		return false
 	}
-	return pred.negate || pred.op == findPredicateNE || pred.op == findPredicateNIN || pred.op == findPredicateExists
+	return pred.negate || pred.op == findPredicateNE || pred.op == findPredicateExists
 }
 
 func findPredicateName(pred findPredicate) string {
@@ -2944,26 +3069,76 @@ func findPredicateName(pred findPredicate) string {
 // matcher’s historical fan-out lookup. #4066 does not claim multikey/array
 // semantics, so any array encountered at or below a requested path rejects.
 func documentPathContainsArray(doc wire.Document, field string) bool {
-	parts := strings.Split(field, ".")
 	current := bson.Raw(doc)
-	for i, part := range parts {
-		value := current.Lookup(part)
-		if value.IsZero() {
-			return false
+	rem := field
+	for {
+		dot := strings.IndexByte(rem, '.')
+		var part string
+		if dot < 0 {
+			part = rem
+		} else {
+			part = rem[:dot]
 		}
-		if _, array := value.ArrayOK(); array {
-			return true
-		}
-		if i == len(parts)-1 {
-			return false
-		}
-		next, ok := value.DocumentOK()
+		value, ok := lookupTopLevelRawValue(current, part)
 		if !ok {
 			return false
 		}
-		current = next
+		if value.Type == bson.TypeArray {
+			return true
+		}
+		if dot < 0 {
+			return false
+		}
+		if value.Type != bson.TypeEmbeddedDocument {
+			return false
+		}
+		current = bson.Raw(value.Value)
+		rem = rem[dot+1:]
 	}
-	return false
+}
+
+// lookupTopLevelRawValue scans a top-level BSON document for field without allocating.
+func lookupTopLevelRawValue(doc bson.Raw, field string) (bson.RawValue, bool) {
+	if len(doc) < 5 {
+		return bson.RawValue{}, false
+	}
+	size := int(int32(binary.LittleEndian.Uint32(doc[:4])))
+	if size < 5 || size > len(doc) || doc[size-1] != 0 {
+		return bson.RawValue{}, false
+	}
+	rem := doc[4 : size-1]
+	for len(rem) > 0 {
+		t := rem[0]
+		rem = rem[1:]
+		nul := bytes.IndexByte(rem, 0)
+		if nul < 0 {
+			return bson.RawValue{}, false
+		}
+		keyBytes := rem[:nul]
+		rem = rem[nul+1:]
+		val, next, ok := bsoncore.ReadValue(rem, bsoncore.Type(t))
+		if !ok {
+			return bson.RawValue{}, false
+		}
+		if len(keyBytes) == len(field) && string(keyBytes) == field {
+			return bson.RawValue{Type: bson.Type(t), Value: val.Data}, true
+		}
+		rem = next
+	}
+	return bson.RawValue{}, false
+}
+
+func splitPathInto(field string, dst []string) []string {
+	dst = dst[:0]
+	rem := field
+	for {
+		dot := strings.IndexByte(rem, '.')
+		if dot < 0 {
+			return append(dst, rem)
+		}
+		dst = append(dst, rem[:dot])
+		rem = rem[dot+1:]
+	}
 }
 
 func validateFindSortDocuments(docs []wire.Document, sortSpec findSort) error {
@@ -3022,12 +3197,9 @@ func missingValueMatchesPredicate(pred findPredicate) bool {
 	switch pred.op {
 	case findPredicateEq, findPredicateIn:
 		return predicateContainsNull(pred)
-	case findPredicateNE:
-		// Mongo's $ne:null is the non-null/existence form; unlike ordinary
-		// $ne it does not include a missing path.
+	case findPredicateNE, findPredicateNIN:
+		// Mongo's $ne:null and $nin:[..., null, ...] do not match a missing path.
 		return !predicateContainsNull(pred)
-	case findPredicateNIN:
-		return true
 	case findPredicateExists:
 		exists, _ := pred.values[0].BooleanOK()
 		return !exists
@@ -3610,77 +3782,110 @@ func lookupDocumentValue(doc wire.Document, field string) (bson.RawValue, bool) 
 }
 
 func lookupDocumentPredicateValues(doc wire.Document, field string) ([]bson.RawValue, bool, error) {
-	if field == "" {
-		return nil, false, nil
-	}
-	parts := strings.Split(field, ".")
-	return lookupRawValuesForParts(bson.Raw(doc), parts)
+	return appendDocumentPredicateValues(nil, doc, field)
 }
 
-func lookupRawValuesForParts(current bson.Raw, parts []string) ([]bson.RawValue, bool, error) {
-	if len(parts) == 0 {
-		return nil, false, nil
+func appendDocumentPredicateValues(dst []bson.RawValue, doc wire.Document, field string) ([]bson.RawValue, bool, error) {
+	if field == "" {
+		return dst, false, nil
 	}
-	value := current.Lookup(parts[0])
-	if value.IsZero() {
-		return nil, false, nil
+	var partBuf [8]string
+	parts := splitPathInto(field, partBuf[:0])
+	return appendRawValuesForParts(dst, bson.Raw(doc), parts)
+}
+
+func appendRawValuesForParts(dst []bson.RawValue, current bson.Raw, parts []string) ([]bson.RawValue, bool, error) {
+	if len(parts) == 0 {
+		return dst, false, nil
+	}
+	value, ok := lookupTopLevelRawValue(current, parts[0])
+	if !ok {
+		return dst, false, nil
 	}
 	if len(parts) == 1 {
-		array, ok := value.ArrayOK()
+		if value.Type != bson.TypeArray {
+			return append(dst, value), true, nil
+		}
+		contents, ok := rawBSONContainerContents(value)
 		if !ok {
-			return []bson.RawValue{value}, true, nil
+			return dst, false, errors.New("Mongo gateway invalid BSON array")
 		}
-		values, err := array.Values()
-		if err != nil {
-			return nil, false, err
+		dst = append(dst, value)
+		for len(contents) != 0 {
+			elem, next, ok := bsoncore.ReadElement(contents)
+			if !ok {
+				return dst, false, errors.New("Mongo gateway invalid BSON array")
+			}
+			rawVal, err := elem.ValueErr()
+			if err != nil {
+				return dst, false, err
+			}
+			dst = append(dst, bson.RawValue{Type: bson.Type(rawVal.Type), Value: rawVal.Data})
+			contents = next
 		}
-		out := make([]bson.RawValue, 0, len(values)+1)
-		out = append(out, value)
-		out = append(out, values...)
-		return out, true, nil
+		return dst, true, nil
 	}
-	return lookupRawValueDescendants(value, parts[1:])
+	return appendRawValueDescendants(dst, value, parts[1:])
 }
 
-func lookupRawValueDescendants(value bson.RawValue, parts []string) ([]bson.RawValue, bool, error) {
-	if doc, ok := value.DocumentOK(); ok {
-		return lookupRawValuesForParts(doc, parts)
+func appendRawValueDescendants(dst []bson.RawValue, value bson.RawValue, parts []string) ([]bson.RawValue, bool, error) {
+	if value.Type == bson.TypeEmbeddedDocument {
+		return appendRawValuesForParts(dst, bson.Raw(value.Value), parts)
 	}
-	array, ok := value.ArrayOK()
+	if value.Type != bson.TypeArray {
+		return dst, false, nil
+	}
+	contents, ok := rawBSONContainerContents(value)
 	if !ok {
-		return nil, false, nil
-	}
-	values, err := array.Values()
-	if err != nil {
-		return nil, false, err
+		return dst, false, errors.New("Mongo gateway invalid BSON array")
 	}
 	if index, ok := dottedArrayIndex(parts[0]); ok {
-		if index >= len(values) {
-			return nil, false, nil
+		cur := 0
+		for len(contents) != 0 {
+			elem, next, ok := bsoncore.ReadElement(contents)
+			if !ok {
+				return dst, false, errors.New("Mongo gateway invalid BSON array")
+			}
+			if cur == index {
+				rawVal, err := elem.ValueErr()
+				if err != nil {
+					return dst, false, err
+				}
+				elemVal := bson.RawValue{Type: bson.Type(rawVal.Type), Value: rawVal.Data}
+				if len(parts) == 1 {
+					return append(dst, elemVal), true, nil
+				}
+				return appendRawValueDescendants(dst, elemVal, parts[1:])
+			}
+			cur++
+			contents = next
 		}
-		if len(parts) == 1 {
-			return []bson.RawValue{values[index]}, true, nil
-		}
-		return lookupRawValueDescendants(values[index], parts[1:])
+		return dst, false, nil
 	}
-	var out []bson.RawValue
-	for _, item := range values {
-		doc, ok := item.DocumentOK()
+	startLen := len(dst)
+	for len(contents) != 0 {
+		elem, next, ok := bsoncore.ReadElement(contents)
 		if !ok {
-			continue
+			return dst, false, errors.New("Mongo gateway invalid BSON array")
 		}
-		itemValues, itemOK, err := lookupRawValuesForParts(doc, parts)
+		rawVal, err := elem.ValueErr()
 		if err != nil {
-			return nil, false, err
+			return dst, false, err
 		}
-		if itemOK {
-			out = append(out, itemValues...)
+		if bson.Type(rawVal.Type) == bson.TypeEmbeddedDocument {
+			var itemOK bool
+			dst, itemOK, err = appendRawValuesForParts(dst, bson.Raw(rawVal.Data), parts)
+			if err != nil {
+				return dst, false, err
+			}
+			_ = itemOK
 		}
+		contents = next
 	}
-	if len(out) == 0 {
-		return nil, false, nil
+	if len(dst) == startLen {
+		return dst, false, nil
 	}
-	return out, true, nil
+	return dst, true, nil
 }
 
 func dottedArrayIndex(part string) (int, bool) {
@@ -3820,8 +4025,35 @@ func rawBSONContainerContents(value bson.RawValue) ([]byte, bool) {
 	return remaining[:len(remaining)-1], true
 }
 
+func rawValueInt64Fast(value bson.RawValue) (int64, bool) {
+	switch value.Type {
+	case bson.TypeInt32:
+		v, ok := value.Int32OK()
+		return int64(v), ok
+	case bson.TypeInt64:
+		return value.Int64OK()
+	default:
+		return 0, false
+	}
+}
+
 func rawScalarValuesEqualModeBudget(left, right bson.RawValue, equalNaN bool, remainingDecimal128Normalizations *int) (bool, error) {
 	if left.IsNumber() && right.IsNumber() {
+		if lv, lok := rawValueInt64Fast(left); lok {
+			if rv, rok := rawValueInt64Fast(right); rok {
+				return lv == rv, nil
+			}
+		}
+		if left.Type == bson.TypeDouble && right.Type == bson.TypeDouble {
+			lv, lok := left.DoubleOK()
+			rv, rok := right.DoubleOK()
+			if lok && rok {
+				if math.IsNaN(lv) || math.IsNaN(rv) {
+					return equalNaN && math.IsNaN(lv) && math.IsNaN(rv), nil
+				}
+				return lv == rv, nil
+			}
+		}
 		if rawValueIsNaN(left) || rawValueIsNaN(right) {
 			return equalNaN && rawValueIsNaN(left) && rawValueIsNaN(right), nil
 		}
@@ -3859,6 +4091,11 @@ func compareRawValues(left, right bson.RawValue) int {
 	}
 	switch left.Type {
 	case bson.TypeString:
+		if lb, lok := rawValueStringBytes(left); lok {
+			if rb, rok := rawValueStringBytes(right); rok {
+				return bytes.Compare(lb, rb)
+			}
+		}
 		return strings.Compare(left.StringValue(), right.StringValue())
 	case bson.TypeBoolean:
 		leftBool := left.Boolean()
@@ -3898,6 +4135,17 @@ func compareRawValues(left, right bson.RawValue) int {
 	return bytes.Compare(left.Value, right.Value)
 }
 
+func rawValueStringBytes(v bson.RawValue) ([]byte, bool) {
+	if len(v.Value) < 5 {
+		return nil, false
+	}
+	n := int(int32(binary.LittleEndian.Uint32(v.Value[:4])))
+	if n < 1 || 4+n > len(v.Value) {
+		return nil, false
+	}
+	return v.Value[4 : 4+n-1], true
+}
+
 func compareUint32(left, right uint32) int {
 	if left < right {
 		return -1
@@ -3909,6 +4157,24 @@ func compareUint32(left, right uint32) int {
 }
 
 func compareRawNumbers(left, right bson.RawValue) int {
+	if lv, lok := rawValueInt64Fast(left); lok {
+		if rv, rok := rawValueInt64Fast(right); rok {
+			return compareInt64(lv, rv)
+		}
+	}
+	if left.Type == bson.TypeDouble && right.Type == bson.TypeDouble {
+		lv, lok := left.DoubleOK()
+		rv, rok := right.DoubleOK()
+		if lok && rok && !math.IsNaN(lv) && !math.IsNaN(rv) {
+			if lv < rv {
+				return -1
+			}
+			if lv > rv {
+				return 1
+			}
+			return 0
+		}
+	}
 	leftRat, leftOK := rawNumberRat(left)
 	rightRat, rightOK := rawNumberRat(right)
 	if leftOK && rightOK {
@@ -4010,11 +4276,22 @@ func rawNumberRat(value bson.RawValue) (*big.Rat, bool) {
 }
 
 func rawNumberComparable(value bson.RawValue) bool {
-	if _, ok := rawNumberRat(value); ok {
-		return true
+	switch value.Type {
+	case bson.TypeInt32:
+		_, ok := value.Int32OK()
+		return ok
+	case bson.TypeInt64:
+		_, ok := value.Int64OK()
+		return ok
+	case bson.TypeDouble:
+		v, ok := value.DoubleOK()
+		return ok && !math.IsNaN(v)
+	case bson.TypeDecimal128:
+		v, ok := value.Decimal128OK()
+		return ok && !v.IsNaN()
+	default:
+		return false
 	}
-	_, ok := rawNumberNonFiniteRank(value)
-	return ok && !rawValueIsNaN(value)
 }
 
 func decimal128Rat(value bson.Decimal128) (*big.Rat, bool) {

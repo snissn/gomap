@@ -277,7 +277,6 @@ func TestMongoNegativeArrayPathsRejectBeforeResponseOrMutation(t *testing.T) {
 	}}, {Key: "$db", Value: "app"}}))
 	for _, filter := range []bson.D{
 		bson.D{{Key: "tags", Value: bson.D{{Key: "$ne", Value: "a"}}}},
-		bson.D{{Key: "tags", Value: bson.D{{Key: "$nin", Value: bson.A{"a"}}}}},
 		bson.D{{Key: "tags", Value: bson.D{{Key: "$exists", Value: true}}}},
 		bson.D{{Key: "tags", Value: bson.D{{Key: "$not", Value: bson.D{{Key: "$gt", Value: "a"}}}}}},
 	} {
@@ -286,9 +285,16 @@ func TestMongoNegativeArrayPathsRejectBeforeResponseOrMutation(t *testing.T) {
 	}
 	for _, filter := range []bson.D{
 		{{Key: "$or", Value: bson.A{bson.D{{Key: "tags", Value: bson.D{{Key: "$ne", Value: "a"}}}}}}},
-		{{Key: "$nor", Value: bson.A{bson.D{{Key: "tags", Value: bson.D{{Key: "$nin", Value: bson.A{"a"}}}}}}}},
+		{{Key: "$nor", Value: bson.A{bson.D{{Key: "tags", Value: bson.D{{Key: "$exists", Value: true}}}}}}},
 	} {
 		assertCommandError(t, serveCommand(t, server, 406607, bson.D{{Key: "find", Value: "events"}, {Key: "filter", Value: filter}, {Key: "$db", Value: "app"}}), "BadValue")
+	}
+	// $nin supports array paths with MongoDB v8.0 universal semantics (matches
+	// documents where no element equals any $nin candidate).
+	ninResp := serveCommand(t, server, 406607, bson.D{{Key: "find", Value: "events"}, {Key: "filter", Value: bson.D{{Key: "tags", Value: bson.D{{Key: "$nin", Value: bson.A{"a"}}}}}}, {Key: "$db", Value: "app"}})
+	assertOK(t, ninResp)
+	if batch := cursorFirstBatch(t, ninResp); len(batch) != 1 || bson.Raw(batch[0]).Lookup("_id").StringValue() != "first" {
+		t.Fatalf("$nin on array path returned %d docs, want only _id=first", len(batch))
 	}
 	sortResponse := serveCommand(t, server, 406608, bson.D{{Key: "find", Value: "events"}, {Key: "filter", Value: bson.D{}}, {Key: "sort", Value: bson.D{{Key: "profile.name", Value: int32(1)}}}, {Key: "$db", Value: "app"}})
 	assertCommandError(t, sortResponse, "BadValue")

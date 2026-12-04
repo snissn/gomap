@@ -251,14 +251,21 @@ func (s *Server) executeOrUnion(col *collections.Collection, view *collections.C
 		defer func() { _ = localView.Close() }()
 		view = localView
 	}
+	initDocsCap := 16
+	if unsorted && plan.limit > 0 {
+		initDocsCap = min(int(plan.limit), orUnionDefaultFetchBatchSize)
+	}
 	exec := orUnionExecutor{
-		col:          col,
-		view:         view,
-		decoder:      decoder,
-		plan:         plan,
-		maxDocuments: maxDocuments,
-		unsorted:     unsorted,
-		seenIDs:      make(map[string]struct{}, min(orUnionDefaultFetchBatchSize, max(maxDocuments, 16))),
+		col:            col,
+		view:           view,
+		decoder:        decoder,
+		plan:           plan,
+		maxDocuments:   maxDocuments,
+		unsorted:       unsorted,
+		seenIDs:        make(map[string]struct{}, min(orUnionDefaultFetchBatchSize, max(maxDocuments, 16))),
+		pendingIDs:     make([][]byte, 0, orUnionDefaultFetchBatchSize),
+		pendingScratch: make([]byte, 0, orUnionDefaultFetchBatchSize*16),
+		docs:           make([]wire.Document, 0, initDocsCap),
 	}
 	if err := exec.run(orPlan); err != nil {
 		return nil, err
@@ -465,6 +472,9 @@ func (e *orUnionExecutor) flushPending() error {
 	}
 
 	hasStats := e.plan.stats != nil
+	format := e.decoder.format
+	isBSON := format == collections.DocumentFormatBSON
+	hasTopPreds := len(e.plan.predicates) > 0
 	offset := 0
 	for offset < len(e.pendingIDs) {
 		batchSize := orUnionDefaultFetchBatchSize
@@ -496,6 +506,46 @@ func (e *orUnionExecutor) flushPending() error {
 			if !item.Found || len(item.Document) == 0 {
 				continue
 			}
+			if isBSON {
+				if err := validateStoredBSONFrame(item.Document); err != nil {
+					return err
+				}
+				doc := wire.Document(item.Document)
+				budget := mongoQueryMaxDecimal128Normalizations
+				match, err := documentMatchesPlanWithBudget(doc, e.plan, &budget)
+				if err != nil {
+					return err
+				}
+				if !match {
+					continue
+				}
+				if e.unsorted && e.matched < int(e.plan.skip) {
+					e.matched++
+					continue
+				}
+				if hasStats {
+					e.plan.recordMaterialized()
+					e.plan.recordMaterializedBytes(len(doc))
+				}
+				e.docs = append(e.docs, doc)
+				if e.unsorted {
+					e.matched++
+					if e.plan.limit > 0 && len(e.docs) >= int(e.plan.limit) {
+						e.done = true
+						return nil
+					}
+				}
+				continue
+			}
+			if hasTopPreds {
+				preMatch, ok, err := storedDocumentMatchesPredicatesForFormat(format, item.Document, e.plan.predicates)
+				if err != nil {
+					return err
+				}
+				if ok && !preMatch {
+					continue
+				}
+			}
 			doc, err := e.decoder.decode(item.Document)
 			if err != nil {
 				return err
@@ -508,7 +558,8 @@ func (e *orUnionExecutor) flushPending() error {
 				e.docs = append(e.docs, doc)
 				continue
 			}
-			match, err := documentMatchesPlan(doc, e.plan)
+			budget := mongoQueryMaxDecimal128Normalizations
+			match, err := documentMatchesPlanWithBudget(doc, e.plan, &budget)
 			if err != nil {
 				return err
 			}
