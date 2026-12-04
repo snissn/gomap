@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"testing"
 
 	treedb "github.com/snissn/gomap/TreeDB"
@@ -556,4 +557,134 @@ func TestNativeJSONManagerRenameCollection(t *testing.T) {
 	if err != nil || len(ids) != 1 || !bytes.Equal(ids[0], []byte("n1")) {
 		t.Fatalf("reopen FindByIndex got (%q, %v), want ([n1], nil)", ids, err)
 	}
+}
+
+func TestRenameCollectionRebindsColumnManifestDescriptor(t *testing.T) {
+	makeMeta := func(name string) CollectionMeta {
+		var meta CollectionMeta
+		raw := fmt.Sprintf(`{"name":%q,"options":{"document_format":"json","column_sidecars":{"columns":[{"name":"ts","path":"ts","owner":"typed_column_part","value_type":"int64"}]}}}`, name)
+		if err := json.Unmarshal([]byte(raw), &meta); err != nil {
+			t.Fatalf("json.Unmarshal meta: %v", err)
+		}
+		return meta
+	}
+
+	t.Run("LegacyManager", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := saveCollectionCommandWALFormat(dir); err != nil {
+			t.Fatalf("saveCollectionCommandWALFormat: %v", err)
+		}
+		opts := backenddb.Options{Dir: dir, DisableBackgroundPrune: true}
+		db, err := backenddb.Open(opts)
+		if err != nil {
+			t.Fatalf("open db: %v", err)
+		}
+		mgr := NewCollectionManager(db)
+		meta := makeMeta("events")
+		if _, err := mgr.CreateCollection(&meta); err != nil {
+			_ = db.Close()
+			t.Fatalf("CreateCollection: %v", err)
+		}
+		col, err := mgr.OpenCollection("events")
+		if err != nil {
+			_ = db.Close()
+			t.Fatalf("OpenCollection events: %v", err)
+		}
+		if _, err := col.Insert([]byte("e1"), []byte(`{"ts":42}`)); err != nil {
+			_ = db.Close()
+			t.Fatalf("Insert: %v", err)
+		}
+		if err := mgr.RenameCollection("events", "renamed_events", false); err != nil {
+			_ = db.Close()
+			t.Fatalf("RenameCollection: %v", err)
+		}
+		if err := db.Checkpoint(); err != nil {
+			_ = db.Close()
+			t.Fatalf("Checkpoint: %v", err)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+
+		db2, err := backenddb.Open(opts)
+		if err != nil {
+			t.Fatalf("reopen: %v", err)
+		}
+		defer func() { _ = db2.Close() }()
+		mgr2 := NewCollectionManager(db2)
+		if _, err := mgr2.OpenCollection("events"); !errors.Is(err, ErrCollectionNotFound) {
+			t.Fatalf("reopen old events err=%v, want ErrCollectionNotFound", err)
+		}
+		renamed, err := mgr2.OpenCollection("renamed_events")
+		if err != nil {
+			t.Fatalf("reopen renamed_events: %v", err)
+		}
+		if raw, err := renamed.Get([]byte("e1")); err != nil || string(raw) != `{"ts":42}` {
+			t.Fatalf("reopen Get e1 = (%q, %v)", raw, err)
+		}
+	})
+
+	t.Run("NativeJSONManager", func(t *testing.T) {
+		dir := t.TempDir()
+		opts := treedb.OptionsFor(treedb.ProfileDurable, dir)
+		opts.MemtableMode = "cow_btree"
+		opts.BackgroundCheckpointInterval = -1
+		opts.BackgroundCheckpointIdleDuration = -1
+		owner, err := treedb.Open(opts)
+		if err != nil {
+			t.Fatalf("open treedb: %v", err)
+		}
+		backend, err := owner.NativeSemanticBackend()
+		if err != nil {
+			_ = owner.Close()
+			t.Fatalf("NativeSemanticBackend: %v", err)
+		}
+		mgr := NewCollectionManager(backend)
+		if mgr.nativeJSON == nil {
+			_ = owner.Close()
+			t.Fatalf("expected nativeJSON manager to be active")
+		}
+		if _, err := mgr.nativeJSON.CreateCollection(makeMeta("native_events")); err != nil {
+			_ = owner.Close()
+			t.Fatalf("CreateCollection: %v", err)
+		}
+		if err := mgr.nativeJSON.InsertBatch("native_events", [][]byte{[]byte("e1")}, [][]byte{[]byte(`{"ts":99}`)}); err != nil {
+			_ = owner.Close()
+			t.Fatalf("InsertBatch: %v", err)
+		}
+		if err := mgr.nativeJSON.RenameCollection("native_events", "native_renamed", false); err != nil {
+			_ = owner.Close()
+			t.Fatalf("RenameCollection: %v", err)
+		}
+		if got, err := mgr.nativeJSON.Get("native_renamed", []byte("e1")); err != nil || string(got) != `{"ts":99}` {
+			_ = owner.Close()
+			t.Fatalf("Get native_renamed e1 = (%q, %v)", got, err)
+		}
+		if err := mgr.Close(); err != nil {
+			_ = owner.Close()
+			t.Fatalf("mgr.Close: %v", err)
+		}
+		if err := owner.Close(); err != nil {
+			t.Fatalf("owner.Close: %v", err)
+		}
+
+		owner2, err := treedb.Open(opts)
+		if err != nil {
+			t.Fatalf("reopen: %v", err)
+		}
+		defer func() { _ = owner2.Close() }()
+		backend2, err := owner2.NativeSemanticBackend()
+		if err != nil {
+			t.Fatalf("reopen NativeSemanticBackend: %v", err)
+		}
+		mgr2 := NewCollectionManager(backend2)
+		defer func() { _ = mgr2.Close() }()
+		renamed, err := mgr2.OpenCollection("native_renamed")
+		if err != nil {
+			t.Fatalf("reopen native_renamed: %v", err)
+		}
+		if raw, err := renamed.Get([]byte("e1")); err != nil || string(raw) != `{"ts":99}` {
+			t.Fatalf("reopen Get e1 = (%q, %v)", raw, err)
+		}
+	})
 }

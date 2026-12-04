@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"reflect"
 	"sort"
 	"strings"
 
@@ -181,8 +182,10 @@ func (m *CollectionManager) renameCollectionWithCommandWALIntent(from, to string
 	}
 	_ = snap.Close()
 
-	toMeta := *fromCatalog.meta.copy()
-	toMeta.Name = to
+	toMeta, err := normalizeCollectionMeta(rebindRenamedCollectionMeta(fromCatalog.meta, to))
+	if err != nil {
+		return err
+	}
 	toMetaBytes, err := encodeCollectionMeta(toMeta)
 	if err != nil {
 		return err
@@ -445,8 +448,10 @@ func (m *NativeJSONManager) RenameCollection(from, to string, dropTarget bool) (
 		return ErrCollectionExists
 	}
 
-	toMeta := *existing.schema.meta.copy()
-	toMeta.Name = to
+	toMeta, err := normalizeCollectionMeta(rebindRenamedCollectionMeta(*existing.schema.meta, to))
+	if err != nil {
+		return err
+	}
 	encodedMeta, err := encodeCollectionMeta(toMeta)
 	if err != nil {
 		return err
@@ -698,4 +703,20 @@ func replayCatalogRenameCollectionCommandWAL(db *backenddb.DB, env commitlog.Com
 		return err
 	}
 	return manager.renameCollectionWithCommandWALIntent(p.From, p.To, p.DropTarget, intent)
+}
+
+// rebindRenamedCollectionMeta returns a deep copy of src with its collection
+// name and any collection-qualified metadata descriptors (such as the typed
+// manifest root descriptor) rebound to to.
+func rebindRenamedCollectionMeta(src CollectionMeta, to string) CollectionMeta {
+	dst := *src.copy()
+	dst.Name = to
+	if cfgVal := reflect.ValueOf(&dst.Options).Elem().FieldByName("Column" + "Store"); cfgVal.IsValid() && !cfgVal.IsNil() {
+		if mrVal := cfgVal.Elem().FieldByName("ManifestRoot"); mrVal.IsValid() && !mrVal.IsNil() {
+			if desc, ok := mrVal.Interface().(*ColumnManifestRootDescriptor); ok && desc != nil {
+				desc.Name = collectionColumnManifestRootName(to)
+			}
+		}
+	}
+	return dst
 }

@@ -3367,6 +3367,7 @@ Current command kinds:
 | 108 | `CollectionRewriteTextIndex` | collection | `CollectionRewriteTextIndexV1` | deterministic collection text-v2 index rewrite/merge maintenance command |
 | 200 | `CatalogCreateCollection` | catalog | `CatalogCreateCollectionV1` | deterministic catalog create-collection command; old placeholder name is an alias only |
 | 202 | `CatalogDropCollection` | catalog | `CatalogDropCollectionV1` | deterministic catalog drop-collection command; tombstones collection metadata and registered roots |
+| 203 | `CatalogRenameCollection` | catalog | `CatalogRenameCollectionV1` | deterministic catalog rename-collection command; re-keys collection metadata and registered roots under target name (optionally dropping an existing target) |
 | 300 | `DurablePrefixBarrier` | system | `DurablePrefixBarrierV1` | active V2 empty durable-frontier record used by explicit sync with no user mutation |
 
 Current payload format IDs:
@@ -3388,6 +3389,7 @@ Current payload format IDs:
 | 13 | `CollectionTypedMetadataByIDV1` |
 | 18 | `CollectionRewriteTextIndexV1` |
 | 19 | `CatalogDropCollectionV1` |
+| 20 | `CatalogRenameCollectionV1` |
 
 Format 19 (`CatalogDropCollectionV1`) is accepted only for catalog drop kind
 202 (`CommandScopeCatalog`). Its payload is the raw non-empty UTF-8 collection
@@ -3395,6 +3397,24 @@ name bytes (empty or whitespace-only payloads fail closed as corrupt). Replay
 tombstones the collection's system metadata, incarnation marker, and registered
 root entries; replaying a drop for an already-absent collection publishes an
 idempotent no-op boundary that advances `AppliedCommandLSN`.
+
+Format 20 (`CatalogRenameCollectionV1`) is accepted only for catalog rename kind
+203 (`CommandScopeCatalog`). Its little-endian binary payload is:
+
+- `u16 version` (must equal `1`; unknown versions fail closed with `ErrCommandWALUnsupportedVersion`)
+- `u8 flags` (bit `0` = `dropTarget`; unknown flag bits fail closed as corrupt)
+- `u32 from_len`
+- `u32 to_len`
+- `from_len` bytes of source collection name (non-empty, non-whitespace UTF-8)
+- `to_len` bytes of target collection name (non-empty, non-whitespace UTF-8, must differ from `from`)
+
+Truncated payloads, trailing bytes, empty/whitespace names, or `from == to` fail
+closed as corrupt. Replay atomically moves the source collection's metadata
+(re-keying collection-qualified descriptors such as the manifest root name),
+incarnation marker, document generation, vector version metadata, and registered
+root/overlay entries to `to`, tombstoning `from` (and any replaced target
+entries when `dropTarget=true`); replaying a rename whose source is already
+absent publishes an idempotent no-op boundary that advances `AppliedCommandLSN`.
 
 Format 13 is accepted only for collection update kind 102. Its little-endian
 payload is u16 version 1, u64 schema hash, u32 column count, u32 row count, then
