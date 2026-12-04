@@ -682,7 +682,7 @@ func TestCollectionEngines_DocumentColumnHybridVectorAndQuery(t *testing.T) {
 		store:      "events_hyb",
 		engine:     wireEngineHybrid,
 		pkIdx:      0,
-		columnsOpt: "doc.region:string,doc.amount:int64",
+		columnsOpt: "doc.region:string:not_null,doc.amount:int64",
 		cols:       docCols,
 	}))[:4])
 	insHyb := []byte{collOpPrefix, collSubMutBatch}
@@ -809,4 +809,527 @@ func TestCollectionEngines_DocumentColumnHybridVectorAndQuery(t *testing.T) {
 		t.Fatalf("unexpected vector distances: d0=%v d1=%v", vr0[2].f64, vr1[2].f64)
 	}
 	_ = binary.LittleEndian
+}
+
+func mustErrMsg(t *testing.T, tc *testClient, payload []byte) string {
+	t.Helper()
+	_, err := tc.call(payload)
+	if err == nil {
+		t.Fatalf("expected error from call, got nil")
+	}
+	return err.Error()
+}
+
+func TestCollectionReviewFixes_AtomicStagingAndPKUpdateRejected(t *testing.T) {
+	dir := t.TempDir()
+	owner, cleanup := openTestOwner(t, dir)
+	defer cleanup()
+
+	tc, closeClient := startOwnerClient(t, owner)
+	defer closeClient()
+
+	cols := []testColSpec{
+		{name: "id", typ: colTypeInt8, notNull: true},
+		{name: "name", typ: colTypeText, notNull: false},
+	}
+	h1 := le.Uint32(tc.mustCall(buildOpenReq(testOpenReq{
+		flags:  collFlagWrite,
+		store:  "atomic_row",
+		engine: wireEngineRow,
+		pkIdx:  0,
+		cols:   cols,
+	}))[:4])
+
+	// Seed row 1.
+	seed := []byte{collOpPrefix, collSubMutBatch}
+	seed = le.AppendUint32(seed, h1)
+	seed = append(seed, 0)
+	seed = le.AppendUint32(seed, 1)
+	seed = append(seed, collMutInsert)
+	seed = encodeTestRow(seed, cols, []testCell{{i64: 1}, {str: "seed"}})
+	tc.mustCall(seed)
+	tc.mustCall([]byte{collOpPrefix, collSubTxnEnd, 1})
+
+	// 1. Explicit txn: insert 2 (new), then insert 1 (duplicate). COMMIT must fail AND leave 2 uncommitted!
+	mut1 := []byte{collOpPrefix, collSubMutBatch}
+	mut1 = le.AppendUint32(mut1, h1)
+	mut1 = append(mut1, collFlagExplicitTxn)
+	mut1 = le.AppendUint32(mut1, 2)
+	mut1 = append(mut1, collMutInsert)
+	mut1 = encodeTestRow(mut1, cols, []testCell{{i64: 2}, {str: "should_rollback"}})
+	mut1 = append(mut1, collMutInsert)
+	mut1 = encodeTestRow(mut1, cols, []testCell{{i64: 1}, {str: "dup_seed"}})
+	tc.mustCall(mut1)
+	if msg := mustErrMsg(t, tc, []byte{collOpPrefix, collSubTxnEnd, 1}); !strings.Contains(msg, "ERR_DUP") {
+		t.Fatalf("expected ERR_DUP on conflicting COMMIT, got: %s", msg)
+	}
+	// Verify row 2 was NOT persisted!
+	g2 := []byte{collOpPrefix, collSubGet}
+	g2 = le.AppendUint32(g2, h1)
+	g2 = append(g2, 0)
+	g2 = le.AppendUint64(g2, 2)
+	g2 = le.AppendUint64(g2, 0)
+	if resp := tc.mustCall(g2); len(resp) != 1 || resp[0] != 0 {
+		t.Fatalf("expected row 2 absent after failed atomic COMMIT, got resp=%x", resp)
+	}
+
+	// 2. Explicit txn: insert 3, then update missing row 999 -> COMMIT fails, row 3 NOT committed!
+	mut2 := []byte{collOpPrefix, collSubMutBatch}
+	mut2 = le.AppendUint32(mut2, h1)
+	mut2 = append(mut2, collFlagExplicitTxn)
+	mut2 = le.AppendUint32(mut2, 2)
+	mut2 = append(mut2, collMutInsert)
+	mut2 = encodeTestRow(mut2, cols, []testCell{{i64: 3}, {str: "should_not_persist"}})
+	mut2 = append(mut2, collMutUpdate)
+	mut2 = le.AppendUint64(mut2, 999)
+	mut2 = le.AppendUint64(mut2, 0)
+	mut2 = encodeTestRow(mut2, cols, []testCell{{i64: 999}, {str: "ghost"}})
+	tc.mustCall(mut2)
+	_ = mustErrMsg(t, tc, []byte{collOpPrefix, collSubTxnEnd, 1})
+	g3 := []byte{collOpPrefix, collSubGet}
+	g3 = le.AppendUint32(g3, h1)
+	g3 = append(g3, 0)
+	g3 = le.AppendUint64(g3, 3)
+	g3 = le.AppendUint64(g3, 0)
+	if resp := tc.mustCall(g3); len(resp) != 1 || resp[0] != 0 {
+		t.Fatalf("expected row 3 absent after failed UPDATE COMMIT, got resp=%x", resp)
+	}
+
+	// 3. PK-changing UPDATE must be rejected fail-closed without deleting row 1!
+	pkUpd := []byte{collOpPrefix, collSubMutBatch}
+	pkUpd = le.AppendUint32(pkUpd, h1)
+	pkUpd = append(pkUpd, 0)
+	pkUpd = le.AppendUint32(pkUpd, 1)
+	pkUpd = append(pkUpd, collMutUpdate)
+	pkUpd = le.AppendUint64(pkUpd, 1) // oldPK = 1
+	pkUpd = le.AppendUint64(pkUpd, 0)
+	pkUpd = encodeTestRow(pkUpd, cols, []testCell{{i64: 100}, {str: "moved"}}) // newPK = 100
+	if msg := mustErrMsg(t, tc, pkUpd); !strings.Contains(msg, "ERR_UNSUPPORTED") {
+		t.Fatalf("expected ERR_UNSUPPORTED for PK update, got: %s", msg)
+	}
+	// Row 1 must still exist untouched!
+	g1 := []byte{collOpPrefix, collSubGet}
+	g1 = le.AppendUint32(g1, h1)
+	g1 = append(g1, 0)
+	g1 = le.AppendUint64(g1, 1)
+	g1 = le.AppendUint64(g1, 0)
+	r1 := tc.mustCall(g1)
+	if len(r1) < 2 || r1[0] != 1 {
+		t.Fatalf("expected row 1 intact after rejected PK update, got %x", r1)
+	}
+	c1, _ := decodeTestRow(t, r1[1:], []byte{colTypeInt8, colTypeText})
+	if c1[1].str != "seed" {
+		t.Fatalf("expected row 1 name=seed, got %q", c1[1].str)
+	}
+
+	// 4. Modifying two collections in one explicit txn fails closed.
+	h2 := le.Uint32(tc.mustCall(buildOpenReq(testOpenReq{
+		flags:  collFlagWrite,
+		store:  "atomic_row_2",
+		engine: wireEngineRow,
+		pkIdx:  0,
+		cols:   cols,
+	}))[:4])
+	mA := []byte{collOpPrefix, collSubMutBatch}
+	mA = le.AppendUint32(mA, h1)
+	mA = append(mA, collFlagExplicitTxn)
+	mA = le.AppendUint32(mA, 1)
+	mA = append(mA, collMutInsert)
+	mA = encodeTestRow(mA, cols, []testCell{{i64: 10}, {str: "a"}})
+	tc.mustCall(mA)
+
+	mB := []byte{collOpPrefix, collSubMutBatch}
+	mB = le.AppendUint32(mB, h2)
+	mB = append(mB, collFlagExplicitTxn)
+	mB = le.AppendUint32(mB, 1)
+	mB = append(mB, collMutInsert)
+	mB = encodeTestRow(mB, cols, []testCell{{i64: 20}, {str: "b"}})
+	if msg := mustErrMsg(t, tc, mB); !strings.Contains(msg, "ERR_UNSUPPORTED") {
+		t.Fatalf("expected ERR_UNSUPPORTED modifying two collections in one txn, got: %s", msg)
+	}
+	tc.mustCall([]byte{collOpPrefix, collSubTxnEnd, 0})
+}
+
+func TestCollectionReviewFixes_PKBoundsAndEmptyText(t *testing.T) {
+	dir := t.TempDir()
+	owner, cleanup := openTestOwner(t, dir)
+	defer cleanup()
+
+	tc, closeClient := startOwnerClient(t, owner)
+	defer closeClient()
+
+	// int4 PK table: out-of-range int64 GET must return NOT FOUND, not truncated match!
+	i4Cols := []testColSpec{
+		{name: "id", typ: colTypeInt4, notNull: true},
+		{name: "v", typ: colTypeText, notNull: false},
+	}
+	hI4 := le.Uint32(tc.mustCall(buildOpenReq(testOpenReq{
+		flags:  collFlagWrite,
+		store:  "pk_i4",
+		engine: wireEngineRow,
+		pkIdx:  0,
+		cols:   i4Cols,
+	}))[:4])
+	ins := []byte{collOpPrefix, collSubMutBatch}
+	ins = le.AppendUint32(ins, hI4)
+	ins = append(ins, 0)
+	ins = le.AppendUint32(ins, 1)
+	ins = append(ins, collMutInsert)
+	ins = encodeTestRow(ins, i4Cols, []testCell{{i32: 1}, {str: "one"}})
+	tc.mustCall(ins)
+	tc.mustCall([]byte{collOpPrefix, collSubTxnEnd, 1})
+
+	// Query with (1<<32) + 1 = 4294967297 -> truncating to int32 would falsely match 1!
+	getOOB := []byte{collOpPrefix, collSubGet}
+	getOOB = le.AppendUint32(getOOB, hI4)
+	getOOB = append(getOOB, 0)
+	getOOB = le.AppendUint64(getOOB, uint64(1<<32)+1)
+	getOOB = le.AppendUint64(getOOB, 0)
+	if resp := tc.mustCall(getOOB); len(resp) != 1 || resp[0] != 0 {
+		t.Fatalf("expected int4 out-of-range GET to return not-found (0), got %x", resp)
+	}
+
+	// text PK table: empty text GET returns NOT FOUND (0), not error.
+	txtCols := []testColSpec{
+		{name: "k", typ: colTypeText, notNull: true},
+		{name: "v", typ: colTypeInt8, notNull: false},
+	}
+	hTxt := le.Uint32(tc.mustCall(buildOpenReq(testOpenReq{
+		flags:  collFlagWrite,
+		store:  "pk_txt",
+		engine: wireEngineRow,
+		pkIdx:  0,
+		cols:   txtCols,
+	}))[:4])
+	getEmpty := []byte{collOpPrefix, collSubGet}
+	getEmpty = le.AppendUint32(getEmpty, hTxt)
+	getEmpty = append(getEmpty, 0)
+	getEmpty = appendU32Bytes(getEmpty, nil)
+	getEmpty = le.AppendUint64(getEmpty, 0)
+	if resp := tc.mustCall(getEmpty); len(resp) != 1 || resp[0] != 0 {
+		t.Fatalf("expected empty text PK GET to return not-found (0), got %x", resp)
+	}
+}
+
+func TestCollectionReviewFixes_NestedJSONBSidecarNullable(t *testing.T) {
+	dir := t.TempDir()
+	owner, cleanup := openTestOwner(t, dir)
+	defer cleanup()
+
+	tc, closeClient := startOwnerClient(t, owner)
+	defer closeClient()
+
+	hybCols := []testColSpec{
+		{name: "id", typ: colTypeInt8, notNull: true},
+		{name: "doc", typ: colTypeJSONB, notNull: true},
+	}
+	hHyb := le.Uint32(tc.mustCall(buildOpenReq(testOpenReq{
+		flags:      collFlagWrite,
+		store:      "hyb_nullable",
+		engine:     wireEngineHybrid,
+		pkIdx:      0,
+		columnsOpt: "doc.region:string,doc.amount:int64",
+		cols:       hybCols,
+	}))[:4])
+
+	// Row with missing/null nested fields inside NOT NULL doc jsonb must succeed!
+	ins := []byte{collOpPrefix, collSubMutBatch}
+	ins = le.AppendUint32(ins, hHyb)
+	ins = append(ins, 0)
+	ins = le.AppendUint32(ins, 2)
+	ins = append(ins, collMutInsert)
+	ins = encodeTestRow(ins, hybCols, []testCell{{i64: 1}, {str: `{"extra":"only"}`}})
+	ins = append(ins, collMutInsert)
+	ins = encodeTestRow(ins, hybCols, []testCell{{i64: 2}, {str: `{"region":null,"amount":null}`}})
+	tc.mustCall(ins)
+	tc.mustCall([]byte{collOpPrefix, collSubTxnEnd, 1})
+}
+
+func TestCollectionReviewFixes_CursorPageLimitAndCap(t *testing.T) {
+	dir := t.TempDir()
+	owner, cleanup := openTestOwner(t, dir)
+	defer cleanup()
+
+	tc, closeClient := startOwnerClient(t, owner)
+	defer closeClient()
+
+	cols := []testColSpec{
+		{name: "id", typ: colTypeInt8, notNull: true},
+		{name: "payload", typ: colTypeBytea, notNull: false},
+	}
+	h := le.Uint32(tc.mustCall(buildOpenReq(testOpenReq{
+		flags:  collFlagWrite,
+		store:  "big_rows",
+		engine: wireEngineRow,
+		pkIdx:  0,
+		cols:   cols,
+	}))[:4])
+
+	// Insert 3 rows of 1.5 MiB each (total 4.5 MiB > 4 MiB maxFrame).
+	big := bytes.Repeat([]byte{0x78}, 1500*1024)
+	for id := int64(1); id <= 3; id++ {
+		ins := []byte{collOpPrefix, collSubMutBatch}
+		ins = le.AppendUint32(ins, h)
+		ins = append(ins, 0)
+		ins = le.AppendUint32(ins, 1)
+		ins = append(ins, collMutInsert)
+		ins = encodeTestRow(ins, cols, []testCell{{i64: id}, {raw: big}})
+		tc.mustCall(ins)
+	}
+	tc.mustCall([]byte{collOpPrefix, collSubTxnEnd, 1})
+
+	// Scan all 3 rows; pagination must keep every frame within maxFrame - frameHeaderLen.
+	buildScan := func() []byte {
+		q := []byte{collOpPrefix, collSubQueryOpen}
+		q = le.AppendUint32(q, h)
+		q = append(q, 0)
+		q = le.AppendUint16(q, 2)
+		q = le.AppendUint16(q, 0)
+		q = le.AppendUint16(q, 1)
+		q = le.AppendUint16(q, 0)
+		q = le.AppendUint16(q, 0)
+		q = le.AppendUint64(q, ^uint64(0))
+		q = le.AppendUint64(q, 0)
+		return q
+	}
+
+	resp := tc.mustCall(buildScan())
+	rlen := int(le.Uint16(resp[:2]))
+	p := resp[2+rlen:]
+	cid := le.Uint64(p[:8])
+	p = p[8:]
+	rflags := le.Uint32(p[:4])
+	total := int(rflags & 0x7fffffff)
+	term := (rflags & (1 << 31)) != 0
+	for !term {
+		nxt := []byte{collOpPrefix, collSubQueryNext}
+		nxt = le.AppendUint64(nxt, cid)
+		nresp := tc.mustCall(nxt)
+		nf := le.Uint32(nresp[:4])
+		total += int(nf & 0x7fffffff)
+		term = (nf & (1 << 31)) != 0
+	}
+	if total != 3 {
+		t.Fatalf("expected 3 big rows across pages, got %d", total)
+	}
+
+	// Open 16 cursors without closing -> 17th must fail with ERR_CURSOR_LIMIT.
+	var openCids []uint64
+	for i := 0; i < 16; i++ {
+		r := tc.mustCall(buildScan())
+		rl := int(le.Uint16(r[:2]))
+		c := le.Uint64(r[2+rl : 2+rl+8])
+		if c == 0 {
+			t.Fatalf("expected non-terminal multi-page cursor for 4.5 MiB table")
+		}
+		openCids = append(openCids, c)
+	}
+	if msg := mustErrMsg(t, tc, buildScan()); !strings.Contains(msg, "ERR_CURSOR_LIMIT") {
+		t.Fatalf("expected ERR_CURSOR_LIMIT on 17th cursor, got: %s", msg)
+	}
+	for _, c := range openCids {
+		cl := []byte{collOpPrefix, collSubQueryClose}
+		cl = le.AppendUint64(cl, c)
+		tc.mustCall(cl)
+	}
+}
+
+func TestCollectionReviewFixes_TemplateV1UpdateVectorAndPinnedRace(t *testing.T) {
+	dir := t.TempDir()
+	owner, cleanup := openTestOwner(t, dir)
+	defer cleanup()
+
+	tc, closeClient := startOwnerClient(t, owner)
+	defer closeClient()
+
+	// 1. TemplateV1 non-RowSchema UPDATE succeeds atomically and errors on missing row.
+	docCols := []testColSpec{
+		{name: "id", typ: colTypeInt8, notNull: true},
+		{name: "doc", typ: colTypeJSONB, notNull: true},
+	}
+	hDoc := le.Uint32(tc.mustCall(buildOpenReq(testOpenReq{
+		flags:     collFlagWrite,
+		store:     "doc_tpl_upd",
+		engine:    wireEngineDocument,
+		pkIdx:     0,
+		docFormat: "template-v1",
+		cols:      docCols,
+	}))[:4])
+
+	ins := []byte{collOpPrefix, collSubMutBatch}
+	ins = le.AppendUint32(ins, hDoc)
+	ins = append(ins, 0)
+	ins = le.AppendUint32(ins, 1)
+	ins = append(ins, collMutInsert)
+	ins = encodeTestRow(ins, docCols, []testCell{{i64: 1}, {str: `{"a":1}`}})
+	tc.mustCall(ins)
+	tc.mustCall([]byte{collOpPrefix, collSubTxnEnd, 1})
+
+	upd := []byte{collOpPrefix, collSubMutBatch}
+	upd = le.AppendUint32(upd, hDoc)
+	upd = append(upd, 0)
+	upd = le.AppendUint32(upd, 1)
+	upd = append(upd, collMutUpdate)
+	upd = le.AppendUint64(upd, 1)
+	upd = le.AppendUint64(upd, 0)
+	upd = encodeTestRow(upd, docCols, []testCell{{i64: 1}, {str: `{"a":2}`}})
+	tc.mustCall(upd)
+	tc.mustCall([]byte{collOpPrefix, collSubTxnEnd, 1})
+
+	g1 := []byte{collOpPrefix, collSubGet}
+	g1 = le.AppendUint32(g1, hDoc)
+	g1 = append(g1, 0)
+	g1 = le.AppendUint64(g1, 1)
+	g1 = le.AppendUint64(g1, 0)
+	r1 := tc.mustCall(g1)
+	c1, _ := decodeTestRow(t, r1[1:], []byte{colTypeInt8, colTypeJSONB})
+	if !strings.Contains(c1[1].str, `"a":2`) {
+		t.Fatalf("expected updated jsonb {\"a\":2}, got %q", c1[1].str)
+	}
+
+	// Missing row update must error.
+	updMiss := []byte{collOpPrefix, collSubMutBatch}
+	updMiss = le.AppendUint32(updMiss, hDoc)
+	updMiss = append(updMiss, 0)
+	updMiss = le.AppendUint32(updMiss, 1)
+	updMiss = append(updMiss, collMutUpdate)
+	updMiss = le.AppendUint64(updMiss, 999)
+	updMiss = le.AppendUint64(updMiss, 0)
+	updMiss = encodeTestRow(updMiss, docCols, []testCell{{i64: 999}, {str: `{"a":3}`}})
+	_ = mustErrMsg(t, tc, updMiss)
+
+	// 2. Vector zero-norm cosine query fails closed, and wrong dim on insert fails.
+	vecCols := []testColSpec{
+		{name: "id", typ: colTypeInt8, notNull: true},
+		{name: "emb", typ: colTypeFloat4Array, notNull: true},
+	}
+	hVec := le.Uint32(tc.mustCall(buildOpenReq(testOpenReq{
+		flags:        collFlagWrite,
+		store:        "vec_zero_check",
+		engine:       wireEngineVector,
+		pkIdx:        0,
+		vectorCol:    "emb",
+		vectorDim:    3,
+		vectorMetric: "cosine",
+		cols:         vecCols,
+	}))[:4])
+
+	badDim := []byte{collOpPrefix, collSubMutBatch}
+	badDim = le.AppendUint32(badDim, hVec)
+	badDim = append(badDim, 0)
+	badDim = le.AppendUint32(badDim, 1)
+	badDim = append(badDim, collMutInsert)
+	badDim = encodeTestRow(badDim, vecCols, []testCell{{i64: 1}, {vec: []float32{1, 0}}})
+	if msg := mustErrMsg(t, tc, badDim); !strings.Contains(msg, "dimension") {
+		t.Fatalf("expected dimension error, got: %s", msg)
+	}
+
+	goodVec := []byte{collOpPrefix, collSubMutBatch}
+	goodVec = le.AppendUint32(goodVec, hVec)
+	goodVec = append(goodVec, 0)
+	goodVec = le.AppendUint32(goodVec, 1)
+	goodVec = append(goodVec, collMutInsert)
+	goodVec = encodeTestRow(goodVec, vecCols, []testCell{{i64: 1}, {vec: []float32{1, 0, 0}}})
+	tc.mustCall(goodVec)
+	tc.mustCall([]byte{collOpPrefix, collSubTxnEnd, 1})
+
+	qZero := []byte{collOpPrefix, collSubQueryOpen}
+	qZero = le.AppendUint32(qZero, hVec)
+	qZero = append(qZero, collQueryFlagIsVector)
+	qZero = le.AppendUint16(qZero, 2)
+	qZero = le.AppendUint16(qZero, 0)
+	qZero = le.AppendUint16(qZero, collColScore)
+	qZero = le.AppendUint16(qZero, 0)
+	qZero = le.AppendUint16(qZero, 0)
+	qZero = le.AppendUint64(qZero, 1)
+	qZero = le.AppendUint64(qZero, 0)
+	qZero = le.AppendUint16(qZero, 1)
+	qZero = appendU16Str(qZero, "cosine")
+	qZero = le.AppendUint32(qZero, 1)
+	qZero = le.AppendUint32(qZero, 3)
+	for _, f := range []float32{0, 0, 0} {
+		qZero = le.AppendUint32(qZero, math.Float32bits(f))
+	}
+	if msg := mustErrMsg(t, tc, qZero); !strings.Contains(msg, "zero magnitude") {
+		t.Fatalf("expected zero magnitude cosine error, got: %s", msg)
+	}
+
+	// 3. Pinned explicit-txn snapshot isolation under concurrent writer (-race check).
+	tc2, closeClient2 := startOwnerClient(t, owner)
+	defer closeClient2()
+	rowCols := []testColSpec{
+		{name: "id", typ: colTypeInt8, notNull: true},
+		{name: "val", typ: colTypeInt8, notNull: true},
+	}
+	hR1 := le.Uint32(tc.mustCall(buildOpenReq(testOpenReq{
+		flags: collFlagWrite, store: "pin_race", engine: wireEngineRow, pkIdx: 0, cols: rowCols,
+	}))[:4])
+	hR2 := le.Uint32(tc2.mustCall(buildOpenReq(testOpenReq{
+		flags: collFlagWrite, store: "pin_race", engine: wireEngineRow, pkIdx: 0, cols: rowCols,
+	}))[:4])
+	seedR := []byte{collOpPrefix, collSubMutBatch}
+	seedR = le.AppendUint32(seedR, hR1)
+	seedR = append(seedR, 0)
+	seedR = le.AppendUint32(seedR, 1)
+	seedR = append(seedR, collMutInsert)
+	seedR = encodeTestRow(seedR, rowCols, []testCell{{i64: 1}, {i64: 10}})
+	tc.mustCall(seedR)
+	tc.mustCall([]byte{collOpPrefix, collSubTxnEnd, 1})
+
+	// tc opens pinned explicit txn read.
+	gPin := []byte{collOpPrefix, collSubGet}
+	gPin = le.AppendUint32(gPin, hR1)
+	gPin = append(gPin, collFlagExplicitTxn)
+	gPin = le.AppendUint64(gPin, 1)
+	gPin = le.AppendUint64(gPin, 0)
+	rp1 := tc.mustCall(gPin)
+	cp1, _ := decodeTestRow(t, rp1[1:], []byte{colTypeInt8, colTypeInt8})
+	if cp1[1].i64 != 10 {
+		t.Fatalf("expected pinned val=10, got %d", cp1[1].i64)
+	}
+
+	// tc2 concurrently updates row 1 -> 20.
+	uR2 := []byte{collOpPrefix, collSubMutBatch}
+	uR2 = le.AppendUint32(uR2, hR2)
+	uR2 = append(uR2, 0)
+	uR2 = le.AppendUint32(uR2, 1)
+	uR2 = append(uR2, collMutUpdate)
+	uR2 = le.AppendUint64(uR2, 1)
+	uR2 = le.AppendUint64(uR2, 0)
+	uR2 = encodeTestRow(uR2, rowCols, []testCell{{i64: 1}, {i64: 20}})
+	tc2.mustCall(uR2)
+	tc2.mustCall([]byte{collOpPrefix, collSubTxnEnd, 1})
+
+	// tc must still see pinned val=10 on point get, and fail closed on full scan!
+	rp2 := tc.mustCall(gPin)
+	cp2, _ := decodeTestRow(t, rp2[1:], []byte{colTypeInt8, colTypeInt8})
+	if cp2[1].i64 != 10 {
+		t.Fatalf("expected pinned val=10 after concurrent write, got %d", cp2[1].i64)
+	}
+	qScanPin := []byte{collOpPrefix, collSubQueryOpen}
+	qScanPin = le.AppendUint32(qScanPin, hR1)
+	qScanPin = append(qScanPin, collQueryFlagExplicitTxn)
+	qScanPin = le.AppendUint16(qScanPin, 2)
+	qScanPin = le.AppendUint16(qScanPin, 0)
+	qScanPin = le.AppendUint16(qScanPin, 1)
+	qScanPin = le.AppendUint16(qScanPin, 0)
+	qScanPin = le.AppendUint16(qScanPin, 0)
+	qScanPin = le.AppendUint64(qScanPin, ^uint64(0))
+	qScanPin = le.AppendUint64(qScanPin, 0)
+	if msg := mustErrMsg(t, tc, qScanPin); !strings.Contains(msg, "ERR_UNSUPPORTED") {
+		t.Fatalf("expected ERR_UNSUPPORTED on invalidated pinned scan, got: %s", msg)
+	}
+	tc.mustCall([]byte{collOpPrefix, collSubTxnEnd, 1})
+
+	// 4. Single row exceeding maxFrame - frameHeaderLen returns ERR_FRAME_LIMIT.
+	cs := newCollSession(owner)
+	oversizeCur := &collCursor{
+		id:       1,
+		outTypes: []byte{colTypeBytea},
+		rows:     [][]collCell{{{raw: make([]byte, maxFrame)}}},
+		active:   true,
+	}
+	if _, _, err := cs.encodeCursorPage(nil, oversizeCur); err == nil || !strings.Contains(err.Error(), "ERR_FRAME_LIMIT") {
+		t.Fatalf("expected ERR_FRAME_LIMIT for oversized single row, got: %v", err)
+	}
 }

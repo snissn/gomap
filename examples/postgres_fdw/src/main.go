@@ -109,6 +109,7 @@ type conn struct {
 	sn           uint64
 	echo         bool
 	active       bool
+	kvHasWrites  bool
 	out          []byte
 	tmp          []byte
 	pkBuf        [9]byte
@@ -226,6 +227,7 @@ func (s *conn) finish(commit bool) error {
 	s.readCacheLen = 0
 	s.active = false
 	s.echo = false
+	s.kvHasWrites = false
 	if s.tx == nil {
 		return nil
 	}
@@ -643,6 +645,9 @@ func (s *conn) dispatch(b []byte, out []byte) ([]byte, error) {
 		if len(p) < 4 {
 			return nil, errBadRequest
 		}
+		if s.coll != nil && s.coll.hasAnyStagedWrites() {
+			return nil, errors.New("ERR_UNSUPPORTED: cannot modify multiple TreeDB stores in one transaction")
+		}
 		if op == 'm' {
 			if s.active || s.cursorCount > 0 {
 				return nil, errBadRequest
@@ -685,6 +690,7 @@ func (s *conn) dispatch(b []byte, out []byte) ([]byte, error) {
 		if len(p) != 0 {
 			return nil, errBadRequest
 		}
+		s.kvHasWrites = true
 		return out, nil
 
 	case 'D':

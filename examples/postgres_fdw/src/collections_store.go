@@ -95,6 +95,11 @@ const (
 	collSchemaKeyPrefix       = "\xff__pgfdw_schema__/"
 )
 
+var (
+	errPKOutOfRange = errors.New("primary key out of int4 range")
+	errEmptyTextPK  = errors.New("ERR_UNSUPPORTED: text primary key cannot be empty")
+)
+
 // fdwOwner manages the legacy KV TreeDB and lazily opens the shared
 // CollectionManager backend under <dir>/collections when a collection engine
 // is first accessed, preserving zero overhead for legacy engine='kv'.
@@ -111,6 +116,7 @@ type fdwOwner struct {
 }
 
 type collEntry struct {
+	mu              sync.RWMutex
 	spec            fdwTableSpec
 	col             *collections.Collection
 	engine          collections.CollectionEngine
@@ -382,9 +388,25 @@ func parseColumnsAndSortKey(spec fdwTableSpec) ([]collections.ColumnStoreColumn,
 		var name, path string
 		var vt collections.ColumnStoreValueType
 		var err error
+		explicitNotNull := false
 		if colon := strings.IndexByte(item, ':'); colon >= 0 {
 			lhs := strings.TrimSpace(item[:colon])
 			rhs := strings.TrimSpace(item[colon+1:])
+			if strings.HasSuffix(rhs, "!") {
+				explicitNotNull = true
+				rhs = strings.TrimSpace(strings.TrimSuffix(rhs, "!"))
+			} else if subColon := strings.IndexByte(rhs, ':'); subColon >= 0 {
+				mod := strings.ToLower(strings.TrimSpace(rhs[subColon+1:]))
+				rhs = strings.TrimSpace(rhs[:subColon])
+				switch mod {
+				case "not_null", "notnull":
+					explicitNotNull = true
+				case "null", "nullable":
+					explicitNotNull = false
+				default:
+					return nil, nil, false, fmt.Errorf("ERR_UNSUPPORTED: unsupported column modifier %q", mod)
+				}
+			}
 			vt, err = parseColumnStoreTypeString(rhs)
 			if err != nil {
 				return nil, nil, false, err
@@ -418,7 +440,7 @@ func parseColumnsAndSortKey(spec fdwTableSpec) ([]collections.ColumnStoreColumn,
 			return nil, nil, false, fmt.Errorf("ERR_UNSUPPORTED: duplicate column entry %q", name)
 		}
 		colNames[name] = struct{}{}
-		nullable := false
+		nullable := !explicitNotNull
 		if pgCol, ok := colByName[path]; ok {
 			nullable = !pgCol.NotNull
 		}
@@ -847,6 +869,15 @@ func (cs *collSession) hasStagedWrites(store string) bool {
 	return ok && len(st.ops) > 0
 }
 
+func (cs *collSession) hasAnyStagedWrites() bool {
+	for _, st := range cs.staged {
+		if len(st.ops) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func (cs *collSession) ensurePinnedRead(entry *collEntry) (*pinnedReadEntry, error) {
 	if pr, ok := cs.pinnedReads[entry.spec.Store]; ok {
 		return pr, nil
@@ -910,7 +941,7 @@ func encodePKBytes(typ byte, c collCell) ([]byte, error) {
 		return out, nil
 	case colTypeText:
 		if len(c.str) == 0 {
-			return nil, errors.New("ERR_UNSUPPORTED: text primary key cannot be empty")
+			return nil, errEmptyTextPK
 		}
 		return []byte(c.str), nil
 	default:
@@ -931,8 +962,11 @@ func readPKWire(p []byte, pkType byte) ([]byte, []byte, error) {
 		if len(p) < 8 {
 			return nil, nil, errBadRequest
 		}
-		v := int32(int64(le.Uint64(p[:8])))
-		pk, err := encodePKBytes(colTypeInt4, collCell{i32: v})
+		v64 := int64(le.Uint64(p[:8]))
+		if v64 < math.MinInt32 || v64 > math.MaxInt32 {
+			return nil, p[8:], errPKOutOfRange
+		}
+		pk, err := encodePKBytes(colTypeInt4, collCell{i32: int32(v64)})
 		return pk, p[8:], err
 	case colTypeText:
 		b, rest, err := readU32Bytes(p)
@@ -946,7 +980,8 @@ func readPKWire(p []byte, pkType byte) ([]byte, []byte, error) {
 	}
 }
 
-func decodeWireRow(p []byte, cols []fdwColumnSpec) ([]collCell, []byte, int64, error) {
+func decodeWireRow(p []byte, spec fdwTableSpec) ([]collCell, []byte, int64, error) {
+	cols := spec.Columns
 	nCols := len(cols)
 	bmLen := (nCols + 7) / 8
 	if len(p) < bmLen {
@@ -1011,11 +1046,15 @@ func decodeWireRow(p []byte, cols []fdwColumnSpec) ([]collCell, []byte, int64, e
 			if len(p) < 4 {
 				return nil, nil, 0, errBadRequest
 			}
-			dim := int(le.Uint32(p[:4]))
+			dimU32 := le.Uint32(p[:4])
 			p = p[4:]
-			if dim < 0 || len(p) < dim*4 {
+			if uint64(dimU32)*4 > uint64(len(p)) {
 				return nil, nil, 0, errBadRequest
 			}
+			if spec.VectorCol != "" && c.Name == spec.VectorCol && dimU32 != spec.VectorDim {
+				return nil, nil, 0, fmt.Errorf("ERR_UNSUPPORTED: vector column %q dimension %d != expected %d", c.Name, dimU32, spec.VectorDim)
+			}
+			dim := int(dimU32)
 			v := make([]float32, dim)
 			for k := 0; k < dim; k++ {
 				v[k] = math.Float32frombits(le.Uint32(p[:4]))
@@ -1219,6 +1258,9 @@ func decodeJSONToCells(doc []byte, cols []fdwColumnSpec) ([]collCell, error) {
 			if err != nil {
 				return nil, fmt.Errorf("column %q: %w", col.Name, err)
 			}
+			if n < math.MinInt32 || n > math.MaxInt32 {
+				return nil, fmt.Errorf("column %q: int4 value %d out of range", col.Name, n)
+			}
 			cells[i].i32 = int32(n)
 		case colTypeFloat8:
 			f, err := anyToFloat64(v)
@@ -1316,19 +1358,18 @@ func queryValueToCell(typ byte, v query.Value) (collCell, error) {
 		switch v.Kind {
 		case query.KindInt64:
 			return collCell{i64: v.I64}, nil
-		case query.KindFloat64:
-			return collCell{i64: int64(v.F64)}, nil
 		default:
-			return collCell{}, fmt.Errorf("expected int64, got %s", v.Kind)
+			return collCell{}, fmt.Errorf("expected exact int64, got %s", v.Kind)
 		}
 	case colTypeInt4:
 		switch v.Kind {
 		case query.KindInt64:
+			if v.I64 < math.MinInt32 || v.I64 > math.MaxInt32 {
+				return collCell{}, fmt.Errorf("int4 value %d out of range", v.I64)
+			}
 			return collCell{i32: int32(v.I64)}, nil
-		case query.KindFloat64:
-			return collCell{i32: int32(v.F64)}, nil
 		default:
-			return collCell{}, fmt.Errorf("expected int4, got %s", v.Kind)
+			return collCell{}, fmt.Errorf("expected exact int4, got %s", v.Kind)
 		}
 	case colTypeFloat8:
 		if f, ok := v.AsFloat64(); ok {
@@ -1425,7 +1466,7 @@ func (s *conn) dispatchCollection(p []byte, out []byte) ([]byte, error) {
 	case collSubGet:
 		return s.coll.handleGet(body, out)
 	case collSubMutBatch:
-		return s.coll.handleMutBatch(body, out)
+		return s.coll.handleMutBatch(body, out, s.kvHasWrites)
 	case collSubQueryOpen:
 		return s.coll.handleQueryOpen(body, out)
 	case collSubQueryNext:
@@ -1588,7 +1629,8 @@ func (cs *collSession) handleGet(p []byte, out []byte) ([]byte, error) {
 	}
 	pkType := entry.spec.Columns[entry.spec.PKIdx].Type
 	pkBytes, p, err := readPKWire(p, pkType)
-	if err != nil {
+	pkNotFound := errors.Is(err, errPKOutOfRange) || errors.Is(err, errEmptyTextPK)
+	if err != nil && !pkNotFound {
 		return nil, err
 	}
 	if len(p) != 8 {
@@ -1602,40 +1644,29 @@ func (cs *collSession) handleGet(p []byte, out []byte) ([]byte, error) {
 	if cs.hasStagedWrites(entry.spec.Store) {
 		return nil, errors.New("ERR_RYW: read-your-writes on uncommitted collection writes in an explicit transaction is not supported")
 	}
+	if pkNotFound {
+		return append(out, 0), nil
+	}
 
 	var cells []collCell
 	var found bool
 
 	explicit := (flags&collFlagExplicitTxn) != 0 || cs.explicitTxn
 	if explicit {
+		cs.explicitTxn = true
 		pr, err := cs.ensurePinnedRead(entry)
 		if err != nil {
 			return nil, err
 		}
-		if entry.useRowAPI && entry.version.Load() == pr.pinnedVersion {
-			vals, ok, gerr := entry.col.GetRow(pkBytes, cs.rowValScratch[:0])
-			if gerr != nil {
-				return nil, gerr
-			}
-			cs.rowValScratch = vals[:0]
-			found = ok
-			if found {
-				cells = make([]collCell, len(entry.spec.Columns))
-				for i, c := range entry.spec.Columns {
-					cells[i] = rowValueToCell(c, vals[i])
-				}
-			}
-		} else {
-			resp, ferr := pr.view.FetchDocumentsByID([][]byte{pkBytes}, collections.DocumentFetchOptions{})
-			if ferr != nil {
-				return nil, ferr
-			}
-			if len(resp.Results) == 1 && resp.Results[0].Found {
-				found = true
-				cells, err = cs.decodeStoredDocumentForEntry(entry, resp.Results[0].Document)
-				if err != nil {
-					return nil, err
-				}
+		resp, ferr := pr.view.FetchDocumentsByID([][]byte{pkBytes}, collections.DocumentFetchOptions{})
+		if ferr != nil {
+			return nil, ferr
+		}
+		if len(resp.Results) == 1 && resp.Results[0].Found {
+			found = true
+			cells, err = cs.decodeStoredDocumentForEntry(entry, resp.Results[0].Document)
+			if err != nil {
+				return nil, err
 			}
 		}
 	} else if entry.useRowAPI {
@@ -1688,7 +1719,7 @@ func (cs *collSession) handleGet(p []byte, out []byte) ([]byte, error) {
 	return appendEncodedWireRow(out, types, projCells), nil
 }
 
-func (cs *collSession) handleMutBatch(p []byte, out []byte) ([]byte, error) {
+func (cs *collSession) handleMutBatch(p []byte, out []byte, kvHasWrites bool) ([]byte, error) {
 	if len(p) < 9 {
 		return nil, errBadRequest
 	}
@@ -1716,7 +1747,7 @@ func (cs *collSession) handleMutBatch(p []byte, out []byte) ([]byte, error) {
 		p = p[1:]
 		switch opType {
 		case collMutInsert:
-			cells, rest, approx, derr := decodeWireRow(p, entry.spec.Columns)
+			cells, rest, approx, derr := decodeWireRow(p, entry.spec)
 			if derr != nil {
 				return nil, derr
 			}
@@ -1737,13 +1768,16 @@ func (cs *collSession) handleMutBatch(p []byte, out []byte) ([]byte, error) {
 			}
 			changedMask := le.Uint64(rest[:8])
 			rest = rest[8:]
-			cells, rest, approx, derr := decodeWireRow(rest, entry.spec.Columns)
+			cells, rest, approx, derr := decodeWireRow(rest, entry.spec)
 			if derr != nil {
 				return nil, derr
 			}
 			newPK, perr := encodePKBytes(pkType, cells[entry.spec.PKIdx])
 			if perr != nil {
 				return nil, perr
+			}
+			if !bytes.Equal(oldPK, newPK) {
+				return nil, errors.New("ERR_UNSUPPORTED: TreeDB primary key updates are unsupported")
 			}
 			p = rest
 			batchBytes += approx + int64(len(oldPK)+len(newPK)) + 64
@@ -1765,6 +1799,14 @@ func (cs *collSession) handleMutBatch(p []byte, out []byte) ([]byte, error) {
 	}
 
 	if explicit {
+		if kvHasWrites {
+			return nil, errors.New("ERR_UNSUPPORTED: cannot modify multiple TreeDB stores in one transaction")
+		}
+		if len(cs.staged) > 0 {
+			if _, ok := cs.staged[entry.spec.Store]; !ok {
+				return nil, errors.New("ERR_UNSUPPORTED: cannot modify multiple TreeDB stores in one transaction")
+			}
+		}
 		cs.explicitTxn = true
 		if cs.stagedBytes+batchBytes > collMaxStagingBytes {
 			return nil, fmt.Errorf("ERR_STAGING_LIMIT: explicit transaction staging buffer exceeded 64 MiB limit")
@@ -1779,13 +1821,11 @@ func (cs *collSession) handleMutBatch(p []byte, out []byte) ([]byte, error) {
 		return le.AppendUint32(out, numOps), nil
 	}
 
-	allInserts := (flags & 0x02) == 0
-	if allInserts {
-		for _, op := range ops {
-			if op.op != collMutInsert {
-				allInserts = false
-				break
-			}
+	allInserts := true
+	for _, op := range ops {
+		if op.op != collMutInsert {
+			allInserts = false
+			break
 		}
 	}
 	if allInserts {
@@ -1813,15 +1853,6 @@ func (cs *collSession) handleMutBatch(p []byte, out []byte) ([]byte, error) {
 	}
 	cs.dirtyCols[entry.spec.Store] = entry
 	entry.version.Add(1)
-	if (flags & 0x02) != 0 {
-		if err := entry.col.Flush(); err != nil {
-			return nil, err
-		}
-		if _, err := cs.owner.colMgr.SyncForStandaloneWriteConcern(); err != nil {
-			return nil, err
-		}
-		delete(cs.dirtyCols, entry.spec.Store)
-	}
 	return le.AppendUint32(out, numOps), nil
 }
 
@@ -1835,9 +1866,315 @@ func mapCollectionWriteErr(err error) error {
 	return err
 }
 
+func escapeTemplatePatchPath(name string) string {
+	if strings.IndexByte(name, '\\') < 0 && strings.IndexByte(name, '.') < 0 {
+		return name
+	}
+	var b strings.Builder
+	b.Grow(len(name) + 4)
+	for i := 0; i < len(name); i++ {
+		if name[i] == '\\' || name[i] == '.' {
+			b.WriteByte('\\')
+		}
+		b.WriteByte(name[i])
+	}
+	return b.String()
+}
+
+func buildTemplateV1Patches(entry *collEntry, cells []collCell, changedMask uint64) ([]collections.TemplateV1FieldPatch, error) {
+	patches := make([]collections.TemplateV1FieldPatch, 0, len(entry.spec.Columns))
+	for ci, col := range entry.spec.Columns {
+		if uint16(ci) == entry.spec.PKIdx {
+			continue
+		}
+		if changedMask != 0 && ci < 64 && (changedMask&(1<<uint(ci))) == 0 {
+			continue
+		}
+		path := escapeTemplatePatchPath(col.Name)
+		c := cells[ci]
+		if c.isNull {
+			patches = append(patches, collections.PatchSetNull(path))
+			continue
+		}
+		switch col.Type {
+		case colTypeInt8:
+			patches = append(patches, collections.PatchSetInt64(path, c.i64))
+		case colTypeInt4:
+			patches = append(patches, collections.PatchSetInt64(path, int64(c.i32)))
+		case colTypeFloat8:
+			if !entry.useRowAPI && (math.IsNaN(c.f64) || math.IsInf(c.f64, 0)) {
+				return nil, fmt.Errorf("ERR_UNSUPPORTED: NaN/Inf float8 not supported in document column %q", col.Name)
+			}
+			patches = append(patches, collections.PatchSetFloat64(path, c.f64))
+		case colTypeBool:
+			patches = append(patches, collections.PatchSetBool(path, c.b))
+		case colTypeText:
+			patches = append(patches, collections.PatchSetString(path, c.str))
+		case colTypeBytea:
+			if entry.useRowAPI {
+				patches = append(patches, collections.PatchSetBytes(path, c.raw))
+			} else {
+				patches = append(patches, collections.PatchSetString(path, base64.StdEncoding.EncodeToString(c.raw)))
+			}
+		case colTypeJSONB:
+			trimmed := strings.TrimSpace(c.str)
+			if trimmed == "" {
+				patches = append(patches, collections.PatchSetNull(path))
+			} else {
+				patches = append(patches, collections.PatchSetRawJSON(path, []byte(trimmed)))
+			}
+		case colTypeFloat4Array:
+			if entry.useRowAPI {
+				patches = append(patches, collections.PatchSetFloat32Vector(path, c.vec))
+			} else {
+				var buf bytes.Buffer
+				buf.WriteByte('[')
+				for k, f := range c.vec {
+					if k > 0 {
+						buf.WriteByte(',')
+					}
+					if math.IsNaN(float64(f)) || math.IsInf(float64(f), 0) {
+						return nil, fmt.Errorf("ERR_UNSUPPORTED: NaN/Inf in float4[] column %q", col.Name)
+					}
+					buf.WriteString(strconv.FormatFloat(float64(f), 'g', -1, 32))
+				}
+				buf.WriteByte(']')
+				patches = append(patches, collections.PatchSetRawJSON(path, buf.Bytes()))
+			}
+		default:
+			return nil, fmt.Errorf("ERR_UNSUPPORTED: unsupported column type %d", col.Type)
+		}
+	}
+	return patches, nil
+}
+
+type collRowSnap struct {
+	cells []collCell
+}
+
+func (cs *collSession) readLiveRowLocked(entry *collEntry, pk []byte) (*collRowSnap, error) {
+	if entry.useRowAPI {
+		vals, ok, err := entry.col.GetRow(pk, cs.rowValScratch[:0])
+		if err != nil {
+			return nil, err
+		}
+		cs.rowValScratch = vals[:0]
+		if !ok {
+			return nil, nil
+		}
+		cells := make([]collCell, len(entry.spec.Columns))
+		for i, c := range entry.spec.Columns {
+			cells[i] = rowValueToCell(c, vals[i])
+		}
+		return &collRowSnap{cells: cells}, nil
+	}
+	raw, err := entry.col.Get(pk)
+	if err != nil {
+		return nil, err
+	}
+	if raw == nil {
+		return nil, nil
+	}
+	cells, err := cs.decodeStoredDocumentForEntry(entry, raw)
+	if err != nil {
+		return nil, err
+	}
+	return &collRowSnap{cells: cells}, nil
+}
+
+func validateOpCells(entry *collEntry, cells []collCell) error {
+	if len(cells) != len(entry.spec.Columns) {
+		return errBadRequest
+	}
+	for i, col := range entry.spec.Columns {
+		c := cells[i]
+		if c.isNull {
+			if col.NotNull || uint16(i) == entry.spec.PKIdx {
+				return fmt.Errorf("ERR_NOT_NULL: column %q cannot be NULL", col.Name)
+			}
+			continue
+		}
+		if col.Type == colTypeFloat4Array && entry.spec.VectorCol != "" && col.Name == entry.spec.VectorCol {
+			if uint32(len(c.vec)) != entry.spec.VectorDim {
+				return fmt.Errorf("ERR_UNSUPPORTED: vector column %q dimension %d != expected %d", col.Name, len(c.vec), entry.spec.VectorDim)
+			}
+		}
+		if !entry.useRowAPI {
+			if col.Type == colTypeFloat8 && (math.IsNaN(c.f64) || math.IsInf(c.f64, 0)) {
+				return fmt.Errorf("ERR_UNSUPPORTED: NaN/Inf float8 not supported in JSON document column %q", col.Name)
+			}
+			if col.Type == colTypeFloat4Array {
+				for _, f := range c.vec {
+					if math.IsNaN(float64(f)) || math.IsInf(float64(f), 0) {
+						return fmt.Errorf("ERR_UNSUPPORTED: NaN/Inf in float4[] column %q", col.Name)
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func restoreSingleRowLocked(entry *collEntry, pk []byte, orig *collRowSnap) {
+	if orig == nil {
+		_, _ = entry.col.DeleteDocument(pk)
+		return
+	}
+	// Try in-place restore first; if row was deleted, re-insert it.
+	if entry.isTemplateV1 {
+		if patches, err := buildTemplateV1Patches(entry, orig.cells, 0); err == nil {
+			if matched, _, _, err := entry.col.UpdateTemplateV1Patch(pk, patches); err == nil && matched {
+				return
+			}
+		}
+		_, _ = entry.col.DeleteDocument(pk)
+		if entry.useRowAPI {
+			row := make([]collections.RowValue, len(entry.spec.Columns))
+			for ci, col := range entry.spec.Columns {
+				row[ci] = cellToRowValue(col, orig.cells[ci])
+			}
+			_, _ = entry.col.InsertRowBatch([][]byte{pk}, [][]collections.RowValue{row})
+		} else if doc, err := encodeCellsToJSON(entry.spec.Columns, orig.cells); err == nil {
+			_ = insertJSONDocs(entry, [][]byte{pk}, [][]byte{doc})
+		}
+		return
+	}
+	if doc, err := encodeCellsToJSON(entry.spec.Columns, orig.cells); err == nil {
+		if matched, err := entry.col.Replace(pk, doc); err == nil && matched {
+			return
+		}
+		_ = insertJSONDocs(entry, [][]byte{pk}, [][]byte{doc})
+	}
+}
+
 func (cs *collSession) applyOpsToCollection(entry *collEntry, ops []stagedMutOp) error {
-	// Batch contiguous INSERTs and contiguous DELETEs for maximum throughput
-	// (crucial for EngineRow 4 KiB COPY throughput via InsertRowBatch!).
+	if len(ops) == 0 {
+		return nil
+	}
+	entry.mu.Lock()
+	defer entry.mu.Unlock()
+
+	// Fast path for pure-INSERT batches (e.g., COPY / InsertRowBatch):
+	// InsertRowBatch and InsertBatch are already atomic all-or-nothing in TreeDB.
+	allInserts := true
+	for _, op := range ops {
+		if op.op != collMutInsert {
+			allInserts = false
+			break
+		}
+	}
+	if allInserts {
+		seen := make(map[string]struct{}, len(ops))
+		ids := make([][]byte, len(ops))
+		for k, op := range ops {
+			if err := validateOpCells(entry, op.cells); err != nil {
+				return err
+			}
+			key := string(op.newPK)
+			if _, dup := seen[key]; dup {
+				return fmt.Errorf("ERR_DUP: duplicate primary key in batch")
+			}
+			seen[key] = struct{}{}
+			ids[k] = op.newPK
+		}
+		if entry.useRowAPI {
+			numCols := len(entry.spec.Columns)
+			rows := make([][]collections.RowValue, len(ops))
+			flat := make([]collections.RowValue, len(ops)*numCols)
+			for k, op := range ops {
+				row := flat[k*numCols : (k+1)*numCols]
+				for ci, col := range entry.spec.Columns {
+					row[ci] = cellToRowValue(col, op.cells[ci])
+				}
+				rows[k] = row
+			}
+			if _, err := entry.col.InsertRowBatch(ids, rows); err != nil {
+				return mapCollectionWriteErr(err)
+			}
+			return nil
+		}
+		docs := make([][]byte, len(ops))
+		for k, op := range ops {
+			doc, err := encodeCellsToJSON(entry.spec.Columns, op.cells)
+			if err != nil {
+				return err
+			}
+			docs[k] = doc
+		}
+		if err := insertJSONDocs(entry, ids, docs); err != nil {
+			return mapCollectionWriteErr(err)
+		}
+		return nil
+	}
+
+	// General atomic path: pre-validate ALL ops against current live state
+	// and capture original row snapshots so any mid-apply error rolls back cleanly.
+	orig := make(map[string]*collRowSnap, len(ops))
+	sim := make(map[string]*collRowSnap, len(ops))
+	loadOrig := func(pk []byte) (*collRowSnap, error) {
+		k := string(pk)
+		if cur, ok := sim[k]; ok {
+			return cur, nil
+		}
+		snap, err := cs.readLiveRowLocked(entry, pk)
+		if err != nil {
+			return nil, err
+		}
+		orig[k] = snap
+		sim[k] = snap
+		return snap, nil
+	}
+
+	for _, op := range ops {
+		switch op.op {
+		case collMutInsert:
+			if err := validateOpCells(entry, op.cells); err != nil {
+				return err
+			}
+			cur, err := loadOrig(op.newPK)
+			if err != nil {
+				return err
+			}
+			if cur != nil {
+				return fmt.Errorf("ERR_DUP: %w", collections.ErrDocumentExists)
+			}
+			sim[string(op.newPK)] = &collRowSnap{cells: op.cells}
+		case collMutUpdate:
+			if !bytes.Equal(op.oldPK, op.newPK) {
+				return errors.New("ERR_UNSUPPORTED: TreeDB primary key updates are unsupported")
+			}
+			if err := validateOpCells(entry, op.cells); err != nil {
+				return err
+			}
+			cur, err := loadOrig(op.oldPK)
+			if err != nil {
+				return err
+			}
+			if cur == nil {
+				return errMissingRow
+			}
+			sim[string(op.oldPK)] = &collRowSnap{cells: op.cells}
+		case collMutDelete:
+			cur, err := loadOrig(op.oldPK)
+			if err != nil {
+				return err
+			}
+			if cur == nil {
+				return errMissingRow
+			}
+			sim[string(op.oldPK)] = nil
+		default:
+			return errBadRequest
+		}
+	}
+
+	touched := make(map[string][]byte, len(orig))
+	rollback := func() {
+		for k, pk := range touched {
+			restoreSingleRowLocked(entry, pk, orig[k])
+		}
+	}
+
 	i := 0
 	for i < len(ops) {
 		switch ops[i].op {
@@ -1847,34 +2184,40 @@ func (cs *collSession) applyOpsToCollection(entry *collEntry, ops []stagedMutOp)
 				j++
 			}
 			ids := make([][]byte, j-i)
+			for k := 0; k < j-i; k++ {
+				ids[k] = ops[i+k].newPK
+			}
+			var err error
 			if entry.useRowAPI {
 				rows := make([][]collections.RowValue, j-i)
 				numCols := len(entry.spec.Columns)
 				flat := make([]collections.RowValue, (j-i)*numCols)
 				for k := 0; k < j-i; k++ {
-					ids[k] = ops[i+k].newPK
 					row := flat[k*numCols : (k+1)*numCols]
 					for ci, col := range entry.spec.Columns {
 						row[ci] = cellToRowValue(col, ops[i+k].cells[ci])
 					}
 					rows[k] = row
 				}
-				if _, err := entry.col.InsertRowBatch(ids, rows); err != nil {
-					return mapCollectionWriteErr(err)
-				}
+				_, err = entry.col.InsertRowBatch(ids, rows)
 			} else {
 				docs := make([][]byte, j-i)
 				for k := 0; k < j-i; k++ {
-					ids[k] = ops[i+k].newPK
-					doc, err := encodeCellsToJSON(entry.spec.Columns, ops[i+k].cells)
+					docs[k], err = encodeCellsToJSON(entry.spec.Columns, ops[i+k].cells)
 					if err != nil {
-						return err
+						break
 					}
-					docs[k] = doc
 				}
-				if err := insertJSONDocs(entry, ids, docs); err != nil {
-					return mapCollectionWriteErr(err)
+				if err == nil {
+					err = insertJSONDocs(entry, ids, docs)
 				}
+			}
+			if err != nil {
+				rollback()
+				return mapCollectionWriteErr(err)
+			}
+			for _, id := range ids {
+				touched[string(id)] = id
 			}
 			i = j
 
@@ -1888,84 +2231,50 @@ func (cs *collSession) applyOpsToCollection(entry *collEntry, ops []stagedMutOp)
 				ids[k] = ops[i+k].oldPK
 			}
 			if _, err := entry.col.DeleteBatch(ids); err != nil {
+				rollback()
 				return err
+			}
+			for _, id := range ids {
+				touched[string(id)] = id
 			}
 			i = j
 
 		case collMutUpdate:
 			op := ops[i]
-			pkChanged := !bytes.Equal(op.oldPK, op.newPK)
-			if entry.useRowAPI && !pkChanged {
-				patches := make([]collections.RowFieldPatch, 0, len(entry.spec.Columns))
-				for ci, col := range entry.spec.Columns {
-					if uint16(ci) == entry.spec.PKIdx {
-						continue
-					}
-					if op.changedMask != 0 && ci < 64 && (op.changedMask&(1<<uint(ci))) == 0 {
-						continue
-					}
-					patches = append(patches, collections.RowFieldPatch{
-						Column: col.Name,
-						Value:  cellToRowValue(col, op.cells[ci]),
-					})
-				}
-				if len(patches) > 0 {
-					if _, _, err := entry.col.PatchRow(op.oldPK, patches); err != nil {
-						return err
-					}
-				}
-			} else if !pkChanged {
-				doc, err := encodeCellsToJSON(entry.spec.Columns, op.cells)
+			if entry.isTemplateV1 {
+				patches, err := buildTemplateV1Patches(entry, op.cells, op.changedMask)
 				if err != nil {
+					rollback()
 					return err
 				}
-				if entry.isTemplateV1 {
-					deleted, derr := entry.col.DeleteDocument(op.oldPK)
-					if derr != nil {
-						return derr
-					}
-					if !deleted {
-						return errMissingRow
-					}
-					if err := insertJSONDocs(entry, [][]byte{op.newPK}, [][]byte{doc}); err != nil {
-						return mapCollectionWriteErr(err)
-					}
-				} else {
-					matched, err := entry.col.Replace(op.oldPK, doc)
-					if err != nil {
-						return err
+				if len(patches) > 0 {
+					matched, _, _, uerr := entry.col.UpdateTemplateV1Patch(op.oldPK, patches)
+					if uerr != nil {
+						rollback()
+						return uerr
 					}
 					if !matched {
+						rollback()
 						return errMissingRow
 					}
 				}
 			} else {
-				// PK changed: delete old, insert new.
-				deleted, err := entry.col.DeleteDocument(op.oldPK)
+				doc, err := encodeCellsToJSON(entry.spec.Columns, op.cells)
 				if err != nil {
+					rollback()
 					return err
 				}
-				if !deleted {
+				matched, uerr := entry.col.Replace(op.oldPK, doc)
+				if uerr != nil {
+					rollback()
+					return uerr
+				}
+				if !matched {
+					rollback()
 					return errMissingRow
 				}
-				if entry.useRowAPI {
-					row := make([]collections.RowValue, len(entry.spec.Columns))
-					for ci, col := range entry.spec.Columns {
-						row[ci] = cellToRowValue(col, op.cells[ci])
-					}
-					if _, err := entry.col.InsertRowBatch([][]byte{op.newPK}, [][]collections.RowValue{row}); err != nil {
-						return mapCollectionWriteErr(err)
-					}
-				} else {
-					doc, err := encodeCellsToJSON(entry.spec.Columns, op.cells)
-					if err != nil {
-						return err
-					}
-					if err := insertJSONDocs(entry, [][]byte{op.newPK}, [][]byte{doc}); err != nil {
-						return mapCollectionWriteErr(err)
-					}
-				}
 			}
+			touched[string(op.oldPK)] = op.oldPK
 			i++
 		}
 	}
@@ -2103,8 +2412,12 @@ func (cs *collSession) handleQueryOpen(p []byte, out []byte) ([]byte, error) {
 	explainOnly := (flags & collQueryFlagExplainOnly) != 0
 	isAgg := (flags & collQueryFlagIsAgg) != 0
 	isVector := (flags & collQueryFlagIsVector) != 0
+	explicit := !explainOnly && ((flags&collQueryFlagExplicitTxn) != 0 || cs.explicitTxn)
 
 	if !explainOnly {
+		if len(cs.cursors) >= maxCursors {
+			return nil, errors.New("ERR_CURSOR_LIMIT: too many open collection cursors (max 16)")
+		}
 		if err := cs.flushStreamInserts(); err != nil {
 			return nil, err
 		}
@@ -2165,6 +2478,9 @@ func (cs *collSession) handleQueryOpen(p []byte, out []byte) ([]byte, error) {
 	}
 	numPreds := int(le.Uint16(p[:2]))
 	p = p[2:]
+	if numPreds > 256 {
+		return nil, errBadRequest
+	}
 	var filterExpr *query.Expr
 	for i := 0; i < numPreds; i++ {
 		if len(p) < 2 {
@@ -2254,6 +2570,9 @@ func (cs *collSession) handleQueryOpen(p []byte, out []byte) ([]byte, error) {
 	}
 	numOrders := int(le.Uint16(p[:2]))
 	p = p[2:]
+	if numOrders > 64 {
+		return nil, errBadRequest
+	}
 	orders := make([]query.OrderBySpec, 0, numOrders)
 	for i := 0; i < numOrders; i++ {
 		if len(p) < 2 {
@@ -2287,7 +2606,7 @@ func (cs *collSession) handleQueryOpen(p []byte, out []byte) ([]byte, error) {
 	limitVal := int64(le.Uint64(p[:8]))
 	offsetVal := int64(le.Uint64(p[8:16]))
 	p = p[16:]
-	if offsetVal < 0 {
+	if offsetVal < 0 || offsetVal > math.MaxInt32 || limitVal > math.MaxInt32 {
 		return nil, errBadRequest
 	}
 
@@ -2307,12 +2626,14 @@ func (cs *collSession) handleQueryOpen(p []byte, out []byte) ([]byte, error) {
 		if len(p) < 8 {
 			return nil, errBadRequest
 		}
-		topK := int(le.Uint32(p[:4]))
-		dim := int(le.Uint32(p[4:8]))
+		topKU32 := le.Uint32(p[:4])
+		dimU32 := le.Uint32(p[4:8])
 		p = p[8:]
-		if dim <= 0 || len(p) != dim*4 {
+		if dimU32 == 0 || dimU32 != entry.spec.VectorDim || uint64(dimU32)*4 != uint64(len(p)) || topKU32 > math.MaxInt32 {
 			return nil, errBadRequest
 		}
+		topK := int(topKU32)
+		dim := int(dimU32)
 		if int(vecColIdx) >= len(entry.spec.Columns) || entry.spec.Columns[vecColIdx].Name != entry.spec.VectorCol {
 			return nil, errors.New("ERR_UNSUPPORTED: vector search column does not match table vector_col")
 		}
@@ -2328,9 +2649,18 @@ func (cs *collSession) handleQueryOpen(p []byte, out []byte) ([]byte, error) {
 		}
 		vecMetric = m
 		qvec := make([]float32, dim)
+		var normSq float64
 		for k := 0; k < dim; k++ {
-			qvec[k] = math.Float32frombits(le.Uint32(p[:4]))
+			f := math.Float32frombits(le.Uint32(p[:4]))
+			if math.IsNaN(float64(f)) || math.IsInf(float64(f), 0) {
+				return nil, errors.New("treedb_vector_distance: vector elements must be finite")
+			}
+			qvec[k] = f
+			normSq += float64(f) * float64(f)
 			p = p[4:]
+		}
+		if vecMetric == collections.VectorMetricCosine && normSq == 0 {
+			return nil, errors.New("treedb_vector_distance: cosine vectors cannot have zero magnitude")
 		}
 		if topK <= 0 {
 			topK = 10
@@ -2448,6 +2778,21 @@ func (cs *collSession) handleQueryOpen(p []byte, out []byte) ([]byte, error) {
 	ctx := context.Background()
 	var resultRows [][]collCell
 
+	if explicit {
+		cs.explicitTxn = true
+		entry.mu.RLock()
+		defer entry.mu.RUnlock()
+		if pr, ok := cs.pinnedReads[entry.spec.Store]; ok {
+			if entry.version.Load() != pr.pinnedVersion {
+				return nil, errors.New("ERR_UNSUPPORTED: concurrent write invalidated pinned collection scan snapshot")
+			}
+		} else {
+			if _, err := cs.ensurePinnedRead(entry); err != nil {
+				return nil, err
+			}
+		}
+	}
+
 	// Special correctness path for vector search with an UNINDEXED WHERE filter:
 	// pre-filter document IDs via TreeDB/query, then execute SearchVectorIndexFiltered
 	// (with automatic RebuildVectorIndex fallback if online delta exceeded) so filtered
@@ -2513,7 +2858,11 @@ func (cs *collSession) handleQueryOpen(p []byte, out []byte) ([]byte, error) {
 				for i, ci := range projCols {
 					if ci == collColScore {
 						// Compute exact float64 distance matching metric for consistency.
-						row[i] = collCell{f64: exactVectorDistance(fullCells[vecColIndexByName(entry.spec, entry.spec.VectorCol)].vec, vecSpec.Query, vecMetric)}
+						dist, distErr := exactVectorDistance(fullCells[vecColIndexByName(entry.spec, entry.spec.VectorCol)].vec, vecSpec.Query, vecMetric)
+						if distErr != nil {
+							return nil, distErr
+						}
+						row[i] = collCell{f64: dist}
 					} else {
 						row[i] = fullCells[ci]
 					}
@@ -2592,7 +2941,11 @@ func (cs *collSession) handleQueryOpen(p []byte, out []byte) ([]byte, error) {
 
 	cidPos := len(out)
 	out = le.AppendUint64(out, cid)
-	out, terminal := cs.encodeCursorPage(out, cur)
+	out, terminal, perr := cs.encodeCursorPage(out, cur)
+	if perr != nil {
+		delete(cs.cursors, cid)
+		return nil, perr
+	}
 	if terminal {
 		le.PutUint64(out[cidPos:cidPos+8], 0)
 		delete(cs.cursors, cid)
@@ -2630,9 +2983,9 @@ func vectorScoreToDistance(score float64, metric collections.VectorMetric) float
 	}
 }
 
-func exactVectorDistance(a, b []float32, metric collections.VectorMetric) float64 {
+func exactVectorDistance(a, b []float32, metric collections.VectorMetric) (float64, error) {
 	if len(a) != len(b) || len(a) == 0 {
-		return math.NaN()
+		return 0, errors.New("treedb_vector_distance: vector dimension mismatch")
 	}
 	switch metric {
 	case collections.VectorMetricCosine:
@@ -2644,7 +2997,7 @@ func exactVectorDistance(a, b []float32, metric collections.VectorMetric) float6
 			normB += fb * fb
 		}
 		if normA == 0 || normB == 0 {
-			return math.NaN()
+			return 0, errors.New("treedb_vector_distance: cosine vectors cannot have zero magnitude")
 		}
 		invA := 1.0 / math.Sqrt(normA)
 		invB := 1.0 / math.Sqrt(normB)
@@ -2653,34 +3006,43 @@ func exactVectorDistance(a, b []float32, metric collections.VectorMetric) float6
 			d := float64(a[i])*invA - float64(b[i])*invB
 			sq += d * d
 		}
-		return 0.5 * sq
+		return 0.5 * sq, nil
 	case collections.VectorMetricL2:
 		var sum float64
 		for i := range a {
 			d := float64(a[i]) - float64(b[i])
 			sum += d * d
 		}
-		return sum
+		return sum, nil
 	case collections.VectorMetricInnerProduct:
 		var dot float64
 		for i := range a {
 			dot += float64(a[i]) * float64(b[i])
 		}
-		return -dot
+		return -dot, nil
 	default:
-		return math.NaN()
+		return 0, fmt.Errorf("treedb_vector_distance: unsupported metric %q", metric)
 	}
 }
 
-func (cs *collSession) encodeCursorPage(out []byte, cur *collCursor) ([]byte, bool) {
+func (cs *collSession) encodeCursorPage(out []byte, cur *collCursor) ([]byte, bool, error) {
 	at := len(out)
 	out = le.AppendUint32(out, 0)
 	n := 0
 	const maxPageRows = 512
 	const maxPageBytes = 1 << 20
+	const maxBodyBytes = maxFrame - frameHeaderLen
 	startLen := len(out)
 	for cur.pos < len(cur.rows) && n < maxPageRows && len(out)-startLen < maxPageBytes {
+		prevLen := len(out)
 		out = appendEncodedWireRow(out, cur.outTypes, cur.rows[cur.pos])
+		if len(out) > maxBodyBytes {
+			if n > 0 {
+				out = out[:prevLen]
+				break
+			}
+			return nil, false, fmt.Errorf("ERR_FRAME_LIMIT: single result row exceeds maximum IPC frame size (%d bytes)", maxBodyBytes)
+		}
 		cur.pos++
 		n++
 	}
@@ -2690,7 +3052,7 @@ func (cs *collSession) encodeCursorPage(out []byte, cur *collCursor) ([]byte, bo
 		flags |= 1 << 31
 	}
 	le.PutUint32(out[at:at+4], flags)
-	return out, terminal
+	return out, terminal, nil
 }
 
 func (cs *collSession) handleQueryNext(p []byte, out []byte) ([]byte, error) {
@@ -2702,7 +3064,11 @@ func (cs *collSession) handleQueryNext(p []byte, out []byte) ([]byte, error) {
 	if !ok || !cur.active {
 		return nil, errUnknownCursor
 	}
-	out, terminal := cs.encodeCursorPage(out, cur)
+	out, terminal, err := cs.encodeCursorPage(out, cur)
+	if err != nil {
+		delete(cs.cursors, cid)
+		return nil, err
+	}
 	if terminal {
 		delete(cs.cursors, cid)
 	}

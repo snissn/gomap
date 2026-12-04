@@ -287,7 +287,7 @@ def run_suite(args):
                     CREATE FOREIGN TABLE hyb_t (
                         id bigint NOT NULL,
                         doc jsonb NOT NULL
-                    ) SERVER tdb OPTIONS (store 'e4_hyb', engine 'hybrid', columns 'doc.region:string,doc.amount:int64')
+                    ) SERVER tdb OPTIONS (store 'e4_hyb', engine 'hybrid', columns 'doc.region:string:not_null,doc.amount:int64')
                 """)
                 c.query("""
                     INSERT INTO hyb_t VALUES
@@ -370,6 +370,139 @@ def run_suite(args):
                 for a, b in zip(ip_ann, ip_exact):
                     assert abs(float(a[1]) - float(b[1])) < 1e-5, (a, b)
                 print("  PASS: engine='vector' cosine/l2/ip + filtered ANN + C fallback parity")
+
+                # --- 7b. Review-fix regression checks (B1-B10 + Codex P1s) ---
+                print("[7b/8] Checking review-fix regressions (B1-B10, Codex P1s, hardening)...")
+
+                # B2 + Codex P1 (4800184643): untyped JSONB ->> numeric/bool equality & 1-arg FuncExpr
+                assert c.query("SELECT id FROM doc_t WHERE doc->>'price' = '10'")[2] == [(b"1",)]
+                assert c.query("SELECT id FROM doc_t WHERE length(doc->>'title') = 1 ORDER BY id")[2] == [
+                    (b"1",), (b"2",), (b"3",),
+                ]
+                c.query("INSERT INTO doc_t VALUES (4, '{\"flag\":true,\"title\":\"longtitle\"}'::jsonb)")
+                assert c.query("SELECT id FROM doc_t WHERE doc->>'flag' = 'true'")[2] == [(b"4",)]
+                # Clean up doc_t row 4 so restart count stays 3
+                c.query("DELETE FROM doc_t WHERE id = 4")
+                # Also verify atomic UPDATE on document table works
+                c.query("UPDATE doc_t SET doc = '{\"cat\":\"books\",\"title\":\"A2\",\"price\":10}'::jsonb WHERE id = 1")
+                assert c.scalar("SELECT doc->>'title' FROM doc_t WHERE id = 1") == b"A2"
+
+                # B1: >256 targetlist cols in ORDER BY and >64 in GROUP BY / agg must not overflow
+                many_cols = ", ".join(["id"] * 260)
+                many_res = c.query(f"SELECT {many_cols} FROM col_t ORDER BY id LIMIT 1")[2]
+                assert len(many_res) == 1 and len(many_res[0]) == 260 and many_res[0][0] == b"1"
+                many_aggs = ", ".join(["count(*)"] * 70)
+                many_agg_res = c.query(f"SELECT {many_aggs} FROM col_t")[2]
+                assert len(many_agg_res) == 1 and len(many_agg_res[0]) == 70 and many_agg_res[0][0] == b"5"
+
+                # B3: Unprojected GROUP BY keys must not collapse groups
+                unproj_gb = c.query("SELECT count(*) FROM col_t GROUP BY region ORDER BY 1")[2]
+                assert unproj_gb == [(b"1",), (b"2",), (b"2",)], unproj_gb
+                unproj_gb2 = c.query("SELECT region, count(*) FROM col_t GROUP BY region, amount ORDER BY 1, 2")[2]
+                assert len(unproj_gb2) == 5, unproj_gb2
+
+                # B4: Ungrouped aggregate with NULL predicate RHS returns 1 row (0 / NULL), not 0 rows
+                null_agg = c.query("SELECT count(*), count(amount), min(amount), max(amount) FROM col_t WHERE id = NULL")[2]
+                assert null_agg == [(b"0", b"0", None, None)], null_agg
+                c.query("PREPARE p_null_agg(bigint) AS SELECT count(*), min(amount) FROM col_t WHERE id = $1")
+                null_param_agg = c.query("EXECUTE p_null_agg(NULL)")[2]
+                c.query("DEALLOCATE p_null_agg")
+                assert null_param_agg == [(b"0", None)], null_param_agg
+
+                # B5: Vector top-K edge cases (NULL query vector, WITH TIES, nullable vector col, zero-norm cosine)
+                null_qvec = c.query(
+                    "SELECT id, treedb_vector_distance(emb, NULL::float4[], 'cosine') AS d FROM vec_cos ORDER BY d LIMIT 2"
+                )[2]
+                assert len(null_qvec) == 2 and all(r[1] is None for r in null_qvec), null_qvec
+
+                c.query("""
+                    CREATE FOREIGN TABLE vec_ties (
+                        id bigint NOT NULL,
+                        emb float4[]
+                    ) SERVER tdb OPTIONS (store 'e4_vec_ties', engine 'vector', vector_col 'emb', vector_dim '2', metric 'l2')
+                """)
+                c.query("""
+                    INSERT INTO vec_ties VALUES
+                      (1, ARRAY[1.0, 0.0]::float4[]),
+                      (2, ARRAY[1.0, 0.0]::float4[]),
+                      (3, NULL)
+                """)
+                ties_res = c.query(
+                    "SELECT id FROM vec_ties WHERE emb IS NOT NULL ORDER BY treedb_vector_distance(emb, ARRAY[1,0]::float4[], 'l2') FETCH FIRST 1 ROWS WITH TIES"
+                )[2]
+                assert sorted(r[0] for r in ties_res) == [b"1", b"2"], ties_res
+                nf_res = c.query(
+                    "SELECT id FROM vec_ties ORDER BY treedb_vector_distance(emb, ARRAY[1,0]::float4[], 'l2') NULLS FIRST LIMIT 1"
+                )[2]
+                assert nf_res == [(b"3",)], nf_res
+                zn_err = expecterr(lambda: c.query(
+                    "SELECT id FROM vec_cos ORDER BY treedb_vector_distance(emb, ARRAY[0,0,0,0]::float4[], 'cosine') LIMIT 1"
+                ))
+                assert "zero magnitude" in zn_err, zn_err
+
+                # B6: Exact SUM(bigint) beyond int64 max, int4 PK out-of-range, empty text PK, float8 NaN order
+                c.query("""
+                    CREATE FOREIGN TABLE bigsum_t (
+                        id int NOT NULL,
+                        v bigint NOT NULL,
+                        f double precision
+                    ) SERVER tdb OPTIONS (store 'e4_bigsum', engine 'row', pk 'id')
+                """)
+                c.query("INSERT INTO bigsum_t VALUES (1, 9000000000000000000, 1.0), (2, 9000000000000000000, 2.0)")
+                assert c.scalar("SELECT sum(v) FROM bigsum_t") == b"18000000000000000000"
+                assert c.query("SELECT id FROM bigsum_t WHERE id = 4294967297")[2] == []
+                nan_lt = c.query("SELECT id FROM bigsum_t WHERE f < 'NaN'::float8 ORDER BY id")[2]
+                assert nan_lt == [(b"1",), (b"2",)], nan_lt
+                assert c.query("SELECT id FROM bigsum_t WHERE f = 'NaN'::float8")[2] == []
+
+                c.query("""
+                    CREATE FOREIGN TABLE txtpk_t (
+                        k text NOT NULL,
+                        v bigint NOT NULL
+                    ) SERVER tdb OPTIONS (store 'e4_txtpk', engine 'row', pk 'k')
+                """)
+                c.query("INSERT INTO txtpk_t VALUES ('a', 1)")
+                assert c.query("SELECT * FROM txtpk_t WHERE k = ''")[2] == []
+
+                # B7 + Codex P1 (4800184631): Atomic explicit-txn COMMIT, PK update rejected, mixed-store rejected, DELETE RETURNING in BEGIN rejected
+                c.query("BEGIN")
+                c.query("INSERT INTO row_t (id, i4, name) VALUES (20001, 1, 'should_rollback')")
+                c.query("INSERT INTO row_t (id, i4, name) VALUES (1, 1, 'dup_existing')")
+                dup_commit_err = expecterr(lambda: c.query("COMMIT"))
+                assert "ERR_DUP" in dup_commit_err or "duplicate" in dup_commit_err.lower(), dup_commit_err
+                assert c.query("SELECT * FROM row_t WHERE id = 20001")[2] == []
+
+                pk_upd_err = expecterr(lambda: c.query("UPDATE row_t SET id = 999999 WHERE id = 10004"))
+                assert "primary key updates are unsupported" in pk_upd_err, pk_upd_err
+                assert c.scalar("SELECT name FROM row_t WHERE id = 10004") == b"c1_updated"
+
+                c.query("BEGIN")
+                c.query("INSERT INTO row_t (id, i4, name) VALUES (20002, 1, 'mix1')")
+                mix_err = expecterr(lambda: c.query("INSERT INTO kv_explicit VALUES (999, 1, E'\\x01')"))
+                assert "cannot modify multiple TreeDB stores" in mix_err, mix_err
+                c.query("ROLLBACK")
+                assert c.query("SELECT * FROM row_t WHERE id = 20002")[2] == []
+
+                c.query("BEGIN")
+                del_ret_err = expecterr(lambda: c.query("DELETE FROM row_t WHERE id = 10004 RETURNING id"))
+                assert "DELETE ... RETURNING is unsupported" in del_ret_err, del_ret_err
+                c.query("ROLLBACK")
+
+                # B10: Nested JSONB sidecar defaults to Nullable: true
+                c.query("""
+                    CREATE FOREIGN TABLE hyb_nullable (
+                        id bigint NOT NULL,
+                        doc jsonb NOT NULL
+                    ) SERVER tdb OPTIONS (store 'e4_hyb_null', engine 'hybrid', columns 'doc.region:string,doc.amount:int64')
+                """)
+                c.query("""
+                    INSERT INTO hyb_nullable VALUES
+                      (1, '{"extra":"no_sidecar_keys"}'::jsonb),
+                      (2, '{"region":null,"amount":null}'::jsonb),
+                      (3, '{"region":"us","amount":42}'::jsonb)
+                """)
+                assert c.scalar("SELECT count(*) FROM hyb_nullable") == b"3"
+                print("  PASS: all review-fix regressions (B1-B10 + Codex P1s + hardening)")
 
                 # --- 8. Owner restart durability + schema drift + sanity timing ---
                 print("[8/8] Checking restart durability, schema drift fail-closed, and EngineRow vs KV timing...")

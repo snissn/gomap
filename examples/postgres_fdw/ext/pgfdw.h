@@ -107,6 +107,7 @@ void ipc_close_session(void);
 char *ipc_raw_call(const void *req, size_t req_len,
                    const unsigned char **out_body, size_t *out_len);
 uint64_t ipc_conn_generation(void);
+bool ipc_is_connected(void);
 char *ipc_point(int64_t id, bool omit_payload, int *present, int64_t *bucket,
                 void *dst, size_t cap, size_t *n);
 char *ipc_scan_open(int kind, int64_t lo, int64_t hi, uint8_t flags,
@@ -140,6 +141,8 @@ bool t_has_active_txn(void);
 void t_check_estate(EState *state);
 void t_check_nested_writer(EState *estate);
 bool t_has_writer(void);
+void t_enter_writer(EState *state);
+void t_leave_writer(EState *state);
 bool ipc_nested_plan(void);
 void *t_hold_staged_read(MemoryContext ctx);
 void t_drop_staged_read(void *hold);
@@ -209,4 +212,5 @@ void col_explain_modify(ModifyTableState *mtstate, ResultRelInfo *rinfo,
                         List *fdw_private, int subplan_index, ExplainState *es);
 void col_xact_callback(XactEvent event);
 bool col_xact_has_writes(void);
+bool col_xact_is_active(void);
 #endif

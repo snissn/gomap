@@ -2,10 +2,15 @@
 #include "access/htup_details.h"
 #include "access/table.h"
 #include "access/xact.h"
+#include "catalog/pg_aggregate.h"
 #include "catalog/pg_class_d.h"
+#include "catalog/pg_collation_d.h"
+#include "catalog/pg_language_d.h"
+#include "catalog/pg_proc.h"
 #include "catalog/pg_type_d.h"
 #include "commands/defrem.h"
 #include "commands/explain.h"
+#include "common/int.h"
 #include "executor/executor.h"
 #include "foreign/foreign.h"
 #include "miscadmin.h"
@@ -20,12 +25,16 @@
 #include "parser/parsetree.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
+#include "utils/fmgroids.h"
 #include "utils/jsonb.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/numeric.h"
+#include "utils/pg_locale.h"
 #include "utils/rel.h"
+#include "utils/syscache.h"
 #include "pgfdw.h"
+#include <ctype.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -107,6 +116,10 @@ Datum treedb_vector_distance(PG_FUNCTION_ARGS) {
     for (int i = 0; i < n; i++) {
       double fa = (double)va[i];
       double fb = (double)vb[i];
+      if (!isfinite(fa) || !isfinite(fb))
+        ereport(ERROR, (errcode(ERRCODE_DATA_EXCEPTION),
+                        errmsg("treedb_vector_distance: vector elements must "
+                               "be finite")));
       norm_a += fa * fa;
       norm_b += fb * fb;
     }
@@ -138,6 +151,9 @@ Datum treedb_vector_distance(PG_FUNCTION_ARGS) {
     dist = -dot;
   }
 
+  PG_FREE_IF_COPY(a, 0);
+  PG_FREE_IF_COPY(b, 1);
+  PG_FREE_IF_COPY(metric_txt, 2);
   PG_RETURN_FLOAT8(dist);
 }
 
@@ -165,11 +181,20 @@ static void wb_free(WireBuf *wb) {
 }
 
 static void wb_reserve(WireBuf *wb, size_t extra) {
-  if (wb->len + extra <= wb->cap)
+  if (extra > MaxAllocSize || wb->len > MaxAllocSize - extra)
+    ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+                    errmsg("TreeDB wire buffer exceeds MaxAllocSize")));
+  size_t need = wb->len + extra;
+  if (need <= wb->cap)
     return;
   size_t ncap = wb->cap ? wb->cap : 64;
-  while (ncap < wb->len + extra)
+  while (ncap < need) {
+    if (ncap > MaxAllocSize / 2) {
+      ncap = MaxAllocSize;
+      break;
+    }
     ncap *= 2;
+  }
   wb->data = (unsigned char *)repalloc(wb->data, ncap);
   wb->cap = ncap;
 }
@@ -310,12 +335,20 @@ static uint8_t oid_to_agg_wire_type(Oid typid, bool *ok) {
     return COL_TYPE_BOOL;
   case TEXTOID:
     return COL_TYPE_TEXT;
-  case NUMERICOID:
-    return COL_TYPE_NUMERIC_TEXT;
   default:
     *ok = false;
     return 0;
   }
+}
+
+static void copy_opt_checked(char *dst, size_t cap, const char *opt_name,
+                             const char *val) {
+  if (strlen(val) >= cap)
+    ereport(ERROR,
+            (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+             errmsg("TreeDB option \"%s\" exceeds maximum length %zu", opt_name,
+                    cap - 1)));
+  strlcpy(dst, val, cap);
 }
 
 static void col_load_meta(Relation rel, ColTableMeta *m) {
@@ -335,25 +368,25 @@ static void col_load_meta(Relation rel, ColTableMeta *m) {
     const char *k = d->defname;
     const char *v = defGetString(d);
     if (strcmp(k, "store") == 0)
-      strlcpy(m->store, v, sizeof(m->store));
+      copy_opt_checked(m->store, sizeof(m->store), k, v);
     else if (strcmp(k, "pk") == 0)
-      strlcpy(m->pk_opt, v, sizeof(m->pk_opt));
+      copy_opt_checked(m->pk_opt, sizeof(m->pk_opt), k, v);
     else if (strcmp(k, "indexes") == 0)
-      strlcpy(m->indexes_opt, v, sizeof(m->indexes_opt));
+      copy_opt_checked(m->indexes_opt, sizeof(m->indexes_opt), k, v);
     else if (strcmp(k, "columns") == 0)
-      strlcpy(m->columns_opt, v, sizeof(m->columns_opt));
+      copy_opt_checked(m->columns_opt, sizeof(m->columns_opt), k, v);
     else if (strcmp(k, "sort_key") == 0)
-      strlcpy(m->sort_key_opt, v, sizeof(m->sort_key_opt));
+      copy_opt_checked(m->sort_key_opt, sizeof(m->sort_key_opt), k, v);
     else if (strcmp(k, "vector_col") == 0)
-      strlcpy(m->vector_col, v, sizeof(m->vector_col));
+      copy_opt_checked(m->vector_col, sizeof(m->vector_col), k, v);
     else if (strcmp(k, "vector_dim") == 0)
       m->vector_dim = (uint32_t)strtoul(v, NULL, 10);
     else if (strcmp(k, "metric") == 0) {
       int mc = parse_metric_code(v);
-      strlcpy(m->vector_metric, mc >= 0 ? canonical_metric_name(mc) : v,
-              sizeof(m->vector_metric));
+      copy_opt_checked(m->vector_metric, sizeof(m->vector_metric), k,
+                       mc >= 0 ? canonical_metric_name(mc) : v);
     } else if (strcmp(k, "document_format") == 0)
-      strlcpy(m->doc_format, v, sizeof(m->doc_format));
+      copy_opt_checked(m->doc_format, sizeof(m->doc_format), k, v);
   }
   if (m->vector_col[0] && !m->vector_metric[0])
     strlcpy(m->vector_metric, "cosine", sizeof(m->vector_metric));
@@ -453,9 +486,11 @@ static CollHandleCache coll_cache[COLL_MAX_HANDLES];
 static int coll_cache_len = 0;
 static bool coll_xact_active = false;
 static bool coll_xact_writes = false;
+static char coll_write_store[49];
 static uint64_t coll_xact_seq = 1;
 
 bool col_xact_has_writes(void) { return coll_xact_writes; }
+bool col_xact_is_active(void) { return coll_xact_active; }
 
 static uint32_t col_ensure_open(const ColTableMeta *m, bool write,
                                 bool explain_only) {
@@ -471,6 +506,19 @@ static uint32_t col_ensure_open(const ColTableMeta *m, bool write,
     if (write && XactReadOnly)
       ereport(ERROR, (errcode(ERRCODE_READ_ONLY_SQL_TRANSACTION),
                       errmsg("read-only transaction")));
+    if (write) {
+      if (t_has_writer())
+        ereport(ERROR,
+                (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                 errmsg("cannot modify multiple TreeDB stores in one "
+                        "transaction")));
+      if (IsTransactionBlock() && coll_write_store[0] != '\0' &&
+          strcmp(coll_write_store, m->store) != 0)
+        ereport(ERROR,
+                (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                 errmsg("cannot modify multiple TreeDB stores in one "
+                        "transaction")));
+    }
   }
 
   bool explicit_txn = !explain_only && IsTransactionBlock();
@@ -482,8 +530,11 @@ static uint32_t col_ensure_open(const ColTableMeta *m, bool write,
         (!write || coll_cache[i].opened_write)) {
       if (!explain_only) {
         coll_xact_active = true;
-        if (write)
+        if (write) {
           coll_xact_writes = true;
+          if (explicit_txn)
+            strlcpy(coll_write_store, m->store, sizeof(coll_write_store));
+        }
       }
       return coll_cache[i].handle;
     }
@@ -527,29 +578,32 @@ static uint32_t col_ensure_open(const ColTableMeta *m, bool write,
   uint32_t handle = rd_u32(&p, resp + resp_len);
   gen = ipc_conn_generation();
 
-  int slot = -1;
-  for (int i = 0; i < coll_cache_len; i++) {
-    if (coll_cache[i].relid == m->relid) {
-      slot = i;
-      break;
-    }
-  }
-  if (slot < 0) {
-    if (coll_cache_len < COLL_MAX_HANDLES)
-      slot = coll_cache_len++;
-    else
-      slot = 0;
-  }
-  coll_cache[slot].relid = m->relid;
-  coll_cache[slot].conn_gen = gen;
-  coll_cache[slot].opened_xact_seq = coll_xact_seq;
-  coll_cache[slot].handle = handle;
-  coll_cache[slot].opened_write = write;
-
   if (!explain_only) {
+    int slot = -1;
+    for (int i = 0; i < coll_cache_len; i++) {
+      if (coll_cache[i].relid == m->relid) {
+        slot = i;
+        break;
+      }
+    }
+    if (slot < 0) {
+      if (coll_cache_len < COLL_MAX_HANDLES)
+        slot = coll_cache_len++;
+      else
+        slot = 0;
+    }
+    coll_cache[slot].relid = m->relid;
+    coll_cache[slot].conn_gen = gen;
+    coll_cache[slot].opened_xact_seq = coll_xact_seq;
+    coll_cache[slot].handle = handle;
+    coll_cache[slot].opened_write = write;
+
     coll_xact_active = true;
-    if (write)
+    if (write) {
       coll_xact_writes = true;
+      if (explicit_txn)
+        strlcpy(coll_write_store, m->store, sizeof(coll_write_store));
+    }
   }
   return handle;
 }
@@ -560,12 +614,15 @@ void col_xact_callback(XactEvent event) {
 
   if (event == XACT_EVENT_PRE_COMMIT) {
     if (coll_xact_writes && TransactionIdIsValid(GetTopTransactionIdIfAny())) {
-      unsigned char abort_req[3] = {COLL_OP_PREFIX, COLL_SUB_TXN_END, 0};
-      char *aerr = ipc_raw_call(abort_req, sizeof(abort_req), NULL, NULL);
-      if (aerr)
-        free(aerr);
+      if (ipc_is_connected()) {
+        unsigned char abort_req[3] = {COLL_OP_PREFIX, COLL_SUB_TXN_END, 0};
+        char *aerr = ipc_raw_call(abort_req, sizeof(abort_req), NULL, NULL);
+        if (aerr)
+          free(aerr);
+      }
       coll_xact_active = false;
       coll_xact_writes = false;
+      coll_write_store[0] = '\0';
       coll_xact_seq++;
       ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
                       errmsg("cannot commit TreeDB writes in a transaction "
@@ -577,13 +634,18 @@ void col_xact_callback(XactEvent event) {
     char *err = ipc_raw_call(req, sizeof(req), NULL, NULL);
     coll_xact_active = false;
     coll_xact_writes = false;
+    coll_write_store[0] = '\0';
     coll_xact_seq++;
     t_check_coll_err(err);
   } else if (event == XACT_EVENT_ABORT || event == XACT_EVENT_PARALLEL_ABORT) {
-    unsigned char req[3] = {COLL_OP_PREFIX, COLL_SUB_TXN_END, 0};
-    char *err = ipc_raw_call(req, sizeof(req), NULL, NULL);
+    char *err = NULL;
+    if (ipc_is_connected()) {
+      unsigned char req[3] = {COLL_OP_PREFIX, COLL_SUB_TXN_END, 0};
+      err = ipc_raw_call(req, sizeof(req), NULL, NULL);
+    }
     coll_xact_active = false;
     coll_xact_writes = false;
+    coll_write_store[0] = '\0';
     coll_xact_seq++;
     if (err) {
       elog(WARNING, "TreeDB collection abort cleanup: %s", err);
@@ -792,8 +854,8 @@ static void decode_wire_row_into_slot(const unsigned char **pp,
     }
     case COL_TYPE_FLOAT4ARRAY: {
       uint32_t dim = rd_u32(pp, end);
-      if ((size_t)(end - *pp) < (size_t)dim * 4)
-        elog(ERROR, "TreeDB: truncated float4[]");
+      if (dim > 65536U || (uint64_t)dim * 4ULL > (uint64_t)(end - *pp))
+        elog(ERROR, "TreeDB: truncated or oversized float4[]");
       Datum *elems = (Datum *)palloc((size_t)dim * sizeof(Datum));
       for (uint32_t k = 0; k < dim; k++) {
         uint32_t fbits = rd_u32(pp, end);
@@ -819,8 +881,113 @@ static void decode_wire_row_into_slot(const unsigned char **pp,
 
 /* --- Expression & Predicate Extraction --- */
 
+static bool collation_is_c_or_posix(Oid collid) {
+  if (!OidIsValid(collid))
+    return false;
+  if (collid == C_COLLATION_OID || collid == POSIX_COLLATION_OID)
+    return true;
+  return lc_collate_is_c(collid);
+}
+
+static bool collation_is_deterministic(Oid collid) {
+  if (!OidIsValid(collid) || collid == C_COLLATION_OID ||
+      collid == POSIX_COLLATION_OID)
+    return true;
+  pg_locale_t loc = pg_newlocale_from_collation(collid);
+  return pg_locale_deterministic(loc);
+}
+
+static bool col_is_declared_string_field(const ColTableMeta *m,
+                                         const char *col_name,
+                                         const char *jpath) {
+  if (!m->columns_opt[0] || !col_name || !jpath || !jpath[0])
+    return false;
+  char target[256];
+  int tlen = snprintf(target, sizeof(target), "%s.%s", col_name, jpath);
+  if (tlen <= 0 || (size_t)tlen >= sizeof(target))
+    return false;
+
+  const char *cur = m->columns_opt;
+  while (*cur) {
+    const char *comma = strchr(cur, ',');
+    size_t len = comma ? (size_t)(comma - cur) : strlen(cur);
+    const char *s = cur;
+    const char *e = cur + len;
+    while (s < e && isspace((unsigned char)*s))
+      s++;
+    while (e > s && isspace((unsigned char)e[-1]))
+      e--;
+
+    const char *colon = memchr(s, ':', (size_t)(e - s));
+    if (colon) {
+      const char *lhs_s = s;
+      const char *lhs_e = colon;
+      while (lhs_e > lhs_s && isspace((unsigned char)lhs_e[-1]))
+        lhs_e--;
+      const char *eq = memchr(lhs_s, '=', (size_t)(lhs_e - lhs_s));
+      if (eq) {
+        lhs_s = eq + 1;
+        while (lhs_s < lhs_e && isspace((unsigned char)*lhs_s))
+          lhs_s++;
+      }
+
+      const char *rhs_s = colon + 1;
+      const char *rhs_e = e;
+      while (rhs_s < rhs_e && isspace((unsigned char)*rhs_s))
+        rhs_s++;
+      if (rhs_e > rhs_s && rhs_e[-1] == '!')
+        rhs_e--;
+      const char *sub_colon = memchr(rhs_s, ':', (size_t)(rhs_e - rhs_s));
+      if (sub_colon)
+        rhs_e = sub_colon;
+      while (rhs_e > rhs_s && isspace((unsigned char)rhs_e[-1]))
+        rhs_e--;
+
+      size_t path_len = (size_t)(lhs_e - lhs_s);
+      size_t type_len = (size_t)(rhs_e - rhs_s);
+      if (path_len == (size_t)tlen && memcmp(lhs_s, target, path_len) == 0) {
+        if ((type_len == 6 && pg_strncasecmp(rhs_s, "string", 6) == 0) ||
+            (type_len == 4 && pg_strncasecmp(rhs_s, "text", 4) == 0) ||
+            (type_len == 7 && pg_strncasecmp(rhs_s, "varchar", 7) == 0))
+          return true;
+        return false;
+      }
+    }
+    if (!comma)
+      break;
+    cur = comma + 1;
+  }
+  return false;
+}
+
+/* Returns true iff rhs is a non-null TEXT Const whose value can ONLY ever be
+ * produced by a JSON string under PostgreSQL jsonb ->> text (cannot match a
+ * JSON number, boolean, object, or array). */
+static bool const_text_is_unambiguous_json_string(const Expr *rhs) {
+  if (!rhs)
+    return false;
+  if (IsA(rhs, RelabelType))
+    rhs = ((const RelabelType *)rhs)->arg;
+  if (!IsA(rhs, Const))
+    return false;
+  const Const *c = (const Const *)rhs;
+  if (c->constisnull || c->consttype != TEXTOID)
+    return false;
+  char *s = TextDatumGetCString(c->constvalue);
+  bool safe = true;
+  if (strcmp(s, "true") == 0 || strcmp(s, "false") == 0)
+    safe = false;
+  else if (s[0] != '\0' &&
+           ((s[0] >= '0' && s[0] <= '9') || s[0] == '-' || s[0] == '{' ||
+            s[0] == '['))
+    safe = false;
+  pfree(s);
+  return safe;
+}
+
 static bool match_col_or_jsonb_field(const Expr *expr, Index relid,
-                                     const ColTableMeta *m, int *out_col_idx,
+                                     const ColTableMeta *m,
+                                     bool allow_untyped_jsonb, int *out_col_idx,
                                      char *out_jpath, size_t jpath_cap,
                                      Oid *out_type) {
   if (!expr)
@@ -845,33 +1012,12 @@ static bool match_col_or_jsonb_field(const Expr *expr, Index relid,
     return true;
   }
 
-  /* Cast over jsonb ->> field, e.g. (doc->>'amount')::bigint or ::float8 */
-  if (IsA(expr, FuncExpr)) {
-    const FuncExpr *fe = (const FuncExpr *)expr;
-    if (list_length(fe->args) == 1 &&
-        (fe->funcresulttype == INT8OID || fe->funcresulttype == INT4OID ||
-         fe->funcresulttype == FLOAT8OID || fe->funcresulttype == BOOLOID)) {
-      if (match_col_or_jsonb_field((const Expr *)linitial(fe->args), relid, m,
-                                   out_col_idx, out_jpath, jpath_cap, NULL) &&
-          out_jpath && out_jpath[0] != '\0') {
-        if (out_type)
-          *out_type = fe->funcresulttype;
-        return true;
-      }
-    }
-    return false;
-  }
-
-  /* JSONB field text extraction: col ->> 'field' */
+  /* JSONB field text extraction: col ->> 'field' (exact built-in operator) */
   if (IsA(expr, OpExpr)) {
     const OpExpr *op = (const OpExpr *)expr;
     if (list_length(op->args) != 2)
       return false;
-    char *opname = get_opname(op->opno);
-    bool is_arrow = opname && strcmp(opname, "->>") == 0;
-    if (opname)
-      pfree(opname);
-    if (!is_arrow)
+    if (get_opcode(op->opno) != F_JSONB_OBJECT_FIELD_TEXT)
       return false;
     Node *lhs = (Node *)linitial(op->args);
     Node *rhs = (Node *)lsecond(op->args);
@@ -888,7 +1034,14 @@ static bool match_col_or_jsonb_field(const Expr *expr, Index relid,
     if (ci < 0)
       return false;
     char *key = TextDatumGetCString(c->constvalue);
-    if (strlen(key) == 0 || strchr(key, '.') != NULL) {
+    size_t klen = strlen(key);
+    if (klen == 0 || (out_jpath && klen >= jpath_cap) ||
+        strchr(key, '.') != NULL) {
+      pfree(key);
+      return false;
+    }
+    if (!allow_untyped_jsonb &&
+        !col_is_declared_string_field(m, m->col_names[ci], key)) {
       pfree(key);
       return false;
     }
@@ -918,25 +1071,101 @@ static bool is_eval_safe_rhs(const Node *node) {
   return false;
 }
 
-static uint8_t parse_cmp_op(Oid opno, bool commuted) {
-  char *name = get_opname(opno);
-  uint8_t code = 0;
-  if (name) {
-    if (strcmp(name, "=") == 0)
-      code = COLL_PRED_EQ;
-    else if (strcmp(name, "<>") == 0)
-      code = COLL_PRED_NEQ;
-    else if (strcmp(name, "<") == 0)
-      code = commuted ? COLL_PRED_GT : COLL_PRED_LT;
-    else if (strcmp(name, "<=") == 0)
-      code = commuted ? COLL_PRED_GTE : COLL_PRED_LTE;
-    else if (strcmp(name, ">") == 0)
-      code = commuted ? COLL_PRED_LT : COLL_PRED_GT;
-    else if (strcmp(name, ">=") == 0)
-      code = commuted ? COLL_PRED_LTE : COLL_PRED_GTE;
-    pfree(name);
+static uint8_t parse_cmp_opcode(Oid opno, bool commuted, bool *out_is_text,
+                                bool *out_is_float8) {
+  Oid funcid = get_opcode(opno);
+  if (out_is_text)
+    *out_is_text = false;
+  if (out_is_float8)
+    *out_is_float8 = false;
+  switch (funcid) {
+  case F_INT8EQ:
+  case F_INT4EQ:
+  case F_INT84EQ:
+  case F_INT48EQ:
+  case F_BOOLEQ:
+    return COLL_PRED_EQ;
+  case F_INT8NE:
+  case F_INT4NE:
+  case F_INT84NE:
+  case F_INT48NE:
+  case F_BOOLNE:
+    return COLL_PRED_NEQ;
+  case F_INT8LT:
+  case F_INT4LT:
+  case F_INT84LT:
+  case F_INT48LT:
+  case F_BOOLLT:
+    return commuted ? COLL_PRED_GT : COLL_PRED_LT;
+  case F_INT8LE:
+  case F_INT4LE:
+  case F_INT84LE:
+  case F_INT48LE:
+  case F_BOOLLE:
+    return commuted ? COLL_PRED_GTE : COLL_PRED_LTE;
+  case F_INT8GT:
+  case F_INT4GT:
+  case F_INT84GT:
+  case F_INT48GT:
+  case F_BOOLGT:
+    return commuted ? COLL_PRED_LT : COLL_PRED_GT;
+  case F_INT8GE:
+  case F_INT4GE:
+  case F_INT84GE:
+  case F_INT48GE:
+  case F_BOOLGE:
+    return commuted ? COLL_PRED_LTE : COLL_PRED_GTE;
+  case F_FLOAT8EQ:
+    if (out_is_float8)
+      *out_is_float8 = true;
+    return COLL_PRED_EQ;
+  case F_FLOAT8NE:
+    if (out_is_float8)
+      *out_is_float8 = true;
+    return COLL_PRED_NEQ;
+  case F_FLOAT8LT:
+    if (out_is_float8)
+      *out_is_float8 = true;
+    return commuted ? COLL_PRED_GT : COLL_PRED_LT;
+  case F_FLOAT8LE:
+    if (out_is_float8)
+      *out_is_float8 = true;
+    return commuted ? COLL_PRED_GTE : COLL_PRED_LTE;
+  case F_FLOAT8GT:
+    if (out_is_float8)
+      *out_is_float8 = true;
+    return commuted ? COLL_PRED_LT : COLL_PRED_GT;
+  case F_FLOAT8GE:
+    if (out_is_float8)
+      *out_is_float8 = true;
+    return commuted ? COLL_PRED_LTE : COLL_PRED_GTE;
+  case F_TEXTEQ:
+    if (out_is_text)
+      *out_is_text = true;
+    return COLL_PRED_EQ;
+  case F_TEXTNE:
+    if (out_is_text)
+      *out_is_text = true;
+    return COLL_PRED_NEQ;
+  case F_TEXT_LT:
+    if (out_is_text)
+      *out_is_text = true;
+    return commuted ? COLL_PRED_GT : COLL_PRED_LT;
+  case F_TEXT_LE:
+    if (out_is_text)
+      *out_is_text = true;
+    return commuted ? COLL_PRED_GTE : COLL_PRED_LTE;
+  case F_TEXT_GT:
+    if (out_is_text)
+      *out_is_text = true;
+    return commuted ? COLL_PRED_LT : COLL_PRED_GT;
+  case F_TEXT_GE:
+    if (out_is_text)
+      *out_is_text = true;
+    return commuted ? COLL_PRED_LTE : COLL_PRED_GTE;
+  default:
+    return 0;
   }
-  return code;
 }
 
 static bool rhs_type_supported(Oid t) {
@@ -947,10 +1176,10 @@ static bool rhs_type_supported(Oid t) {
 /* Extract pushable predicates from RestrictInfo list into serializable Lists.
  * Returns true if ALL clauses in scan_clauses were pushed (zero residual). */
 static bool extract_pushable_preds(List *clauses, Index relid,
-                                   const ColTableMeta *m, List **out_cols,
-                                   List **out_jpaths, List **out_ops,
-                                   List **out_rhs_types, List **out_exprs,
-                                   Expr **out_pk_eq_expr) {
+                                   const ColTableMeta *m, bool is_base_scan,
+                                   List **out_cols, List **out_jpaths,
+                                   List **out_ops, List **out_rhs_types,
+                                   List **out_exprs, Expr **out_pk_eq_expr) {
   bool all_pushed = true;
   ListCell *lc;
   if (out_pk_eq_expr)
@@ -964,8 +1193,8 @@ static bool extract_pushable_preds(List *clauses, Index relid,
       int ci = -1;
       char jpath[128];
       if (!nt->argisrow &&
-          match_col_or_jsonb_field(nt->arg, relid, m, &ci, jpath, sizeof(jpath),
-                                   NULL)) {
+          match_col_or_jsonb_field(nt->arg, relid, m, false, &ci, jpath,
+                                   sizeof(jpath), NULL)) {
         *out_cols = lappend_int(*out_cols, ci);
         *out_jpaths = lappend(*out_jpaths, makeString(pstrdup(jpath)));
         *out_ops = lappend_int(*out_ops, nt->nulltesttype == IS_NULL
@@ -989,23 +1218,67 @@ static bool extract_pushable_preds(List *clauses, Index relid,
         Expr *rhs = NULL;
         bool commuted = false;
 
-        if (match_col_or_jsonb_field(a0, relid, m, &ci, jpath, sizeof(jpath),
-                                     &col_oid) &&
+        if (match_col_or_jsonb_field(a0, relid, m, is_base_scan, &ci, jpath,
+                                     sizeof(jpath), &col_oid) &&
             is_eval_safe_rhs((Node *)a1)) {
           rhs = a1;
-        } else if (match_col_or_jsonb_field(a1, relid, m, &ci, jpath,
-                                            sizeof(jpath), &col_oid) &&
+        } else if (match_col_or_jsonb_field(a1, relid, m, is_base_scan, &ci,
+                                            jpath, sizeof(jpath), &col_oid) &&
                    is_eval_safe_rhs((Node *)a0)) {
           rhs = a0;
           commuted = true;
         }
 
         if (rhs != NULL) {
-          uint8_t pcode = parse_cmp_op(op->opno, commuted);
+          bool is_text_op = false;
+          bool is_float8_op = false;
+          uint8_t pcode =
+              parse_cmp_opcode(op->opno, commuted, &is_text_op, &is_float8_op);
           Oid rtype = exprType((Node *)rhs);
-          if (pcode != 0 && rhs_type_supported(rtype) &&
-              m->col_types[ci] != COL_TYPE_BYTEA &&
-              m->col_types[ci] != COL_TYPE_FLOAT4ARRAY) {
+          bool safe = (pcode != 0 && rhs_type_supported(rtype) &&
+                       m->col_types[ci] != COL_TYPE_BYTEA &&
+                       m->col_types[ci] != COL_TYPE_FLOAT4ARRAY);
+
+          /* Untyped JSONB ->> predicate: only push '=' with an unambiguous
+           * string-only literal on a base scan (with PG local recheck). */
+          if (safe && jpath[0] != '\0' &&
+              !col_is_declared_string_field(m, m->col_names[ci], jpath)) {
+            if (!is_base_scan || pcode != COLL_PRED_EQ || !is_text_op ||
+                !const_text_is_unambiguous_json_string(rhs))
+              safe = false;
+          }
+
+          /* Text collation safety: deterministic for =/<>, strictly C/POSIX for
+           * ordering comparisons (<, <=, >, >=). */
+          if (safe && is_text_op) {
+            if (pcode == COLL_PRED_EQ || pcode == COLL_PRED_NEQ) {
+              if (!collation_is_deterministic(op->inputcollid))
+                safe = false;
+            } else {
+              if (!collation_is_c_or_posix(op->inputcollid))
+                safe = false;
+            }
+          }
+
+          /* Float8 NaN safety: PG sorts NaN > +Inf while TreeDB/query sorts
+           * NaN < -Inf; reject range comparisons, NaN literals, and Param RHS. */
+          if (safe && is_float8_op) {
+            if (pcode != COLL_PRED_EQ && pcode != COLL_PRED_NEQ) {
+              safe = false;
+            } else {
+              const Expr *urhs =
+                  IsA(rhs, RelabelType) ? ((const RelabelType *)rhs)->arg : rhs;
+              if (!IsA(urhs, Const)) {
+                safe = false;
+              } else {
+                const Const *fc = (const Const *)urhs;
+                if (!fc->constisnull && isnan(DatumGetFloat8(fc->constvalue)))
+                  safe = false;
+              }
+            }
+          }
+
+          if (safe) {
             if (pcode == COLL_PRED_EQ && ci == m->pk_idx && jpath[0] == '\0' &&
                 out_pk_eq_expr && *out_pk_eq_expr == NULL &&
                 (rtype == m->col_oids[ci] ||
@@ -1029,7 +1302,38 @@ static bool extract_pushable_preds(List *clauses, Index relid,
   return all_pushed;
 }
 
-/* Match treedb_vector_distance(vec_col, query_vec, metric_const) */
+static bool is_treedb_vector_distance_fn(Oid funcid) {
+  HeapTuple tp = SearchSysCache1(PROCOID, ObjectIdGetDatum(funcid));
+  if (!HeapTupleIsValid(tp))
+    return false;
+  Form_pg_proc proc = (Form_pg_proc)GETSTRUCT(tp);
+  bool ok = false;
+  if (proc->prolang == ClanguageId && proc->prorettype == FLOAT8OID &&
+      proc->pronargs == 3 && proc->proargtypes.values[0] == FLOAT4ARRAYOID &&
+      proc->proargtypes.values[1] == FLOAT4ARRAYOID &&
+      proc->proargtypes.values[2] == TEXTOID) {
+    bool isnull = false;
+    Datum src_d = SysCacheGetAttr(PROCOID, tp, Anum_pg_proc_prosrc, &isnull);
+    if (!isnull) {
+      char *src = TextDatumGetCString(src_d);
+      if (strcmp(src, "treedb_vector_distance") == 0) {
+        Datum bin_d =
+            SysCacheGetAttr(PROCOID, tp, Anum_pg_proc_probin, &isnull);
+        if (!isnull) {
+          char *bin = TextDatumGetCString(bin_d);
+          if (strstr(bin, "treedb_ipc") != NULL)
+            ok = true;
+          pfree(bin);
+        }
+      }
+      pfree(src);
+    }
+  }
+  ReleaseSysCache(tp);
+  return ok;
+}
+
+/* Match treedb_vector_distance(vec_col, query_vec_const, metric_const) */
 static bool match_vector_distance_expr(const Expr *expr, Index relid,
                                        const ColTableMeta *m,
                                        Expr **out_query_vec,
@@ -1039,17 +1343,15 @@ static bool match_vector_distance_expr(const Expr *expr, Index relid,
   const FuncExpr *fe = (const FuncExpr *)expr;
   if (list_length(fe->args) != 3)
     return false;
-  char *fname = get_func_name(fe->funcid);
-  bool is_dist = fname && strcmp(fname, "treedb_vector_distance") == 0;
-  if (fname)
-    pfree(fname);
-  if (!is_dist)
+  if (!is_treedb_vector_distance_fn(fe->funcid))
     return false;
 
   Node *a0 = (Node *)linitial(fe->args);
   Node *a1 = (Node *)lsecond(fe->args);
   Node *a2 = (Node *)lthird(fe->args);
-  if (!IsA(a0, Var) || !IsA(a2, Const))
+  if (IsA(a1, RelabelType))
+    a1 = (Node *)((const RelabelType *)a1)->arg;
+  if (!IsA(a0, Var) || !IsA(a1, Const) || !IsA(a2, Const))
     return false;
   const Var *v = (const Var *)a0;
   if ((Index)v->varno != relid || v->varlevelsup != 0 ||
@@ -1058,7 +1360,16 @@ static bool match_vector_distance_expr(const Expr *expr, Index relid,
   if (col_idx_by_attno(m, v->varattno) != m->vec_col_idx)
     return false;
 
-  if (!is_eval_safe_rhs(a1) || exprType(a1) != FLOAT4ARRAYOID)
+  const Const *qc = (const Const *)a1;
+  if (qc->constisnull || qc->consttype != FLOAT4ARRAYOID)
+    return false;
+  ArrayType *qarr = DatumGetArrayTypeP(qc->constvalue);
+  bool qok = (ARR_ELEMTYPE(qarr) == FLOAT4OID && ARR_NDIM(qarr) == 1 &&
+              !ARR_HASNULL(qarr) &&
+              (uint32_t)ARR_DIMS(qarr)[0] == m->vector_dim);
+  if ((Pointer)qarr != DatumGetPointer(qc->constvalue))
+    pfree(qarr);
+  if (!qok)
     return false;
 
   const Const *mc = (const Const *)a2;
@@ -1101,7 +1412,7 @@ void col_get_rel_size(PlannerInfo *root, RelOptInfo *baserel,
   col_load_meta_oid(foreigntableid, &m);
   List *p_cols = NIL, *p_jp = NIL, *p_ops = NIL, *p_rt = NIL, *p_ex = NIL;
   Expr *pk_eq = NULL;
-  extract_pushable_preds(baserel->baserestrictinfo, baserel->relid, &m,
+  extract_pushable_preds(baserel->baserestrictinfo, baserel->relid, &m, true,
                          &p_cols, &p_jp, &p_ops, &p_rt, &p_ex, &pk_eq);
   if (pk_eq != NULL)
     baserel->rows = 1;
@@ -1130,8 +1441,8 @@ ForeignScan *col_get_plan(PlannerInfo *root, RelOptInfo *baserel,
   List *p_cols = NIL, *p_jp = NIL, *p_ops = NIL, *p_rt = NIL, *p_ex = NIL;
   Expr *pk_eq = NULL;
   bool all_pushed = extract_pushable_preds(
-      scan_clauses, baserel->relid, &m, &p_cols, &p_jp, &p_ops, &p_rt, &p_ex,
-      &pk_eq);
+      scan_clauses, baserel->relid, &m, true, &p_cols, &p_jp, &p_ops, &p_rt,
+      &p_ex, &pk_eq);
 
   bool is_point = (pk_eq != NULL && root->parse->commandType == CMD_SELECT &&
                    !root->parse->hasModifyingCTE);
@@ -1191,6 +1502,9 @@ void col_add_upper_paths(PlannerInfo *root, UpperRelationKind stage,
   if (parse->commandType != CMD_SELECT || parse->hasModifyingCTE ||
       parse->rowMarks != NIL || parse->hasWindowFuncs)
     return;
+  RangeTblEntry *rte = planner_rt_fetch(input_rel->relid, root);
+  if (rte->tablesample != NULL)
+    return;
 
   if (stage == UPPERREL_GROUP_AGG) {
     GroupPathExtraData *gpextra = (GroupPathExtraData *)extra;
@@ -1198,28 +1512,47 @@ void col_add_upper_paths(PlannerInfo *root, UpperRelationKind stage,
         parse->havingQual != NULL || (gpextra && gpextra->havingQual != NULL))
       return;
 
+    PathTarget *agg_target = output_rel->reltarget;
+    if (!agg_target || agg_target->exprs == NIL)
+      agg_target = root->upper_targets[UPPERREL_GROUP_AGG];
+    if (!agg_target || agg_target->exprs == NIL)
+      return;
+    if (list_length(agg_target->exprs) > 64)
+      return;
+
+    int ngroup = list_length(parse->groupClause);
+    if (ngroup > 64)
+      return;
+
     col_load_meta_oid(foreigntableid, &m);
     List *p_cols = NIL, *p_jp = NIL, *p_ops = NIL, *p_rt = NIL, *p_ex = NIL;
     if (!extract_pushable_preds(input_rel->baserestrictinfo, input_rel->relid,
-                                &m, &p_cols, &p_jp, &p_ops, &p_rt, &p_ex, NULL))
+                                &m, false, &p_cols, &p_jp, &p_ops, &p_rt, &p_ex,
+                                NULL))
       return;
 
+    Expr *group_exprs[64];
+    bool group_matched[64];
+    int gidx = 0;
     ListCell *lc;
     foreach (lc, parse->groupClause) {
       SortGroupClause *sgc = lfirst_node(SortGroupClause, lc);
       TargetEntry *tle = get_sortgroupclause_tle(sgc, parse->targetList);
       int ci = -1;
       char jpath[128];
-      if (!match_col_or_jsonb_field(tle->expr, input_rel->relid, &m, &ci, jpath,
-                                    sizeof(jpath), NULL))
+      Oid gtype = InvalidOid;
+      if (!match_col_or_jsonb_field(tle->expr, input_rel->relid, &m, false, &ci,
+                                    jpath, sizeof(jpath), &gtype))
         return;
+      if (gtype == TEXTOID &&
+          !collation_is_deterministic(exprCollation((Node *)tle->expr)))
+        return;
+      group_exprs[gidx] = tle->expr;
+      group_matched[gidx] = false;
+      gidx++;
     }
 
-    PathTarget *agg_target = output_rel->reltarget;
-    if (!agg_target || agg_target->exprs == NIL)
-      agg_target = root->upper_targets[UPPERREL_GROUP_AGG];
-    if (!agg_target || agg_target->exprs == NIL)
-      return;
+    int emitted_group_keys = 0;
     List *out_ops = NIL, *out_cols = NIL, *out_types = NIL, *out_jps = NIL;
     foreach (lc, agg_target->exprs) {
       Expr *ex = (Expr *)lfirst(lc);
@@ -1233,47 +1566,80 @@ void col_add_upper_paths(PlannerInfo *root, UpperRelationKind stage,
 
       if (IsA(ex, Aggref)) {
         Aggref *agg = (Aggref *)ex;
-        if (agg->aggfilter != NULL || agg->aggdistinct != NIL ||
+        if (agg->aggkind != AGGKIND_NORMAL || agg->aggdirectargs != NIL ||
+            agg->aggfilter != NULL || agg->aggdistinct != NIL ||
             agg->aggorder != NIL || agg->aggvariadic ||
             agg->agglevelsup != 0 || agg->aggsplit != AGGSPLIT_SIMPLE)
           return;
-        char *fname = get_func_name(agg->aggfnoid);
-        if (!fname)
-          return;
         uint8_t aop = 0;
-        if (strcmp(fname, "count") == 0) {
-          if (agg->aggstar) {
-            aop = COLL_AGG_COUNT_STAR;
-            ci = COLL_COL_STAR;
-            jpath[0] = '\0';
-          } else {
-            aop = COLL_AGG_COUNT;
-          }
-        } else if (strcmp(fname, "sum") == 0)
+        switch (agg->aggfnoid) {
+        case F_COUNT_:
+          if (!agg->aggstar)
+            return;
+          aop = COLL_AGG_COUNT_STAR;
+          ci = COLL_COL_STAR;
+          jpath[0] = '\0';
+          break;
+        case F_COUNT_ANY:
+          if (agg->aggstar)
+            return;
+          aop = COLL_AGG_COUNT;
+          break;
+        case F_SUM_INT4:
+        case F_SUM_FLOAT8:
           aop = COLL_AGG_SUM;
-        else if (strcmp(fname, "min") == 0)
-          aop = COLL_AGG_MIN;
-        else if (strcmp(fname, "max") == 0)
-          aop = COLL_AGG_MAX;
-        else if (strcmp(fname, "avg") == 0)
+          break;
+        case F_AVG_FLOAT8:
           aop = COLL_AGG_AVG;
-        pfree(fname);
-        if (aop == 0)
+          break;
+        case F_MIN_INT8:
+        case F_MIN_INT4:
+          aop = COLL_AGG_MIN;
+          break;
+        case F_MIN_TEXT:
+          if (!collation_is_c_or_posix(agg->inputcollid))
+            return;
+          aop = COLL_AGG_MIN;
+          break;
+        case F_MAX_INT8:
+        case F_MAX_INT4:
+          aop = COLL_AGG_MAX;
+          break;
+        case F_MAX_TEXT:
+          if (!collation_is_c_or_posix(agg->inputcollid))
+            return;
+          aop = COLL_AGG_MAX;
+          break;
+        default:
           return;
+        }
         if (aop != COLL_AGG_COUNT_STAR) {
           if (list_length(agg->args) != 1)
             return;
           TargetEntry *arg_tle = linitial_node(TargetEntry, agg->args);
+          if (arg_tle->resjunk)
+            return;
           if (!match_col_or_jsonb_field(arg_tle->expr, input_rel->relid, &m,
-                                        &ci, jpath, sizeof(jpath), NULL))
+                                        false, &ci, jpath, sizeof(jpath), NULL))
             return;
         }
         out_ops = lappend_int(out_ops, (int)aop);
         out_cols = lappend_int(out_cols, ci);
         out_types = lappend_int(out_types, (int)wtype);
         out_jps = lappend(out_jps, makeString(pstrdup(jpath)));
-      } else if (match_col_or_jsonb_field(ex, input_rel->relid, &m, &ci, jpath,
-                                          sizeof(jpath), NULL)) {
+      } else if (match_col_or_jsonb_field(ex, input_rel->relid, &m, false, &ci,
+                                          jpath, sizeof(jpath), NULL)) {
+        int match_g = -1;
+        for (int g = 0; g < ngroup; g++) {
+          if (!group_matched[g] && equal(ex, group_exprs[g])) {
+            match_g = g;
+            break;
+          }
+        }
+        if (match_g < 0)
+          return;
+        group_matched[match_g] = true;
+        emitted_group_keys++;
         out_ops = lappend_int(out_ops, COLL_AGG_GROUP_KEY);
         out_cols = lappend_int(out_cols, ci);
         out_types = lappend_int(out_types, (int)wtype);
@@ -1281,6 +1647,13 @@ void col_add_upper_paths(PlannerInfo *root, UpperRelationKind stage,
       } else {
         return;
       }
+    }
+
+    if (emitted_group_keys != ngroup)
+      return;
+    for (int g = 0; g < ngroup; g++) {
+      if (!group_matched[g])
+        return;
     }
 
     List *lim_info = list_make5(makeInteger(0), makeInteger(0), makeInteger(0),
@@ -1321,38 +1694,44 @@ void col_add_upper_paths(PlannerInfo *root, UpperRelationKind stage,
       ord_target = root->upper_targets[UPPERREL_FINAL];
     if (!ord_target || ord_target->exprs == NIL)
       return;
+    if (list_length(ord_target->exprs) > COLL_MAX_COLS)
+      return;
 
     col_load_meta_oid(foreigntableid, &m);
     List *p_cols = NIL, *p_jp = NIL, *p_ops = NIL, *p_rt = NIL, *p_ex = NIL;
     if (!extract_pushable_preds(input_rel->baserestrictinfo, input_rel->relid,
-                                &m, &p_cols, &p_jp, &p_ops, &p_rt, &p_ex, NULL))
+                                &m, false, &p_cols, &p_jp, &p_ops, &p_rt, &p_ex,
+                                NULL))
       return;
 
     int64_t lim_count = -1;
     int64_t lim_offset = 0;
     bool has_limit = false;
-    if (parse->limitCount != NULL) {
-      if (!eval_const_int64_expr(parse->limitCount, &lim_count) ||
-          lim_count <= 0)
-        lim_count = -1;
-      else
+    if (parse->limitOption == LIMIT_OPTION_COUNT && parse->limitCount != NULL) {
+      if (eval_const_int64_expr(parse->limitCount, &lim_count) && lim_count > 0)
         has_limit = true;
     }
-    if (parse->limitOffset != NULL) {
+    if (has_limit && parse->limitOffset != NULL) {
       if (!eval_const_int64_expr(parse->limitOffset, &lim_offset) ||
           lim_offset < 0)
         has_limit = false;
     }
-    int64_t topk = has_limit ? (lim_count + lim_offset) : -1;
+    int64 topk = -1;
+    if (has_limit) {
+      if (pg_add_s64_overflow((int64)lim_count, (int64)lim_offset, &topk) ||
+          topk <= 0 || topk > INT32_MAX) {
+        has_limit = false;
+        topk = -1;
+      }
+    }
 
     /* Case A: Vector top-K ANN pushdown! */
-    if (m.vec_col_idx >= 0 && has_limit && list_length(parse->sortClause) == 1) {
+    if (parse->limitOption == LIMIT_OPTION_COUNT && m.vec_col_idx >= 0 &&
+        m.col_notnull[m.vec_col_idx] && has_limit &&
+        list_length(parse->sortClause) == 1) {
       SortGroupClause *sc = linitial_node(SortGroupClause, parse->sortClause);
       TargetEntry *tle = get_sortgroupclause_tle(sc, parse->targetList);
-      char *opname = get_opname(sc->sortop);
-      bool is_asc = opname && strcmp(opname, "<") == 0;
-      if (opname)
-        pfree(opname);
+      bool is_asc = (!sc->nulls_first && get_opcode(sc->sortop) == F_FLOAT8LT);
 
       Expr *qvec_expr = NULL;
       char metric_str[32];
@@ -1416,6 +1795,8 @@ void col_add_upper_paths(PlannerInfo *root, UpperRelationKind stage,
     }
 
     /* Case B: Regular ORDER BY (+ optional LIMIT) pushdown */
+    if (list_length(parse->sortClause) > 64)
+      return;
     List *ord_cols = NIL, *ord_jps = NIL, *ord_flags = NIL;
     ListCell *lc;
     foreach (lc, parse->sortClause) {
@@ -1423,24 +1804,36 @@ void col_add_upper_paths(PlannerInfo *root, UpperRelationKind stage,
       TargetEntry *tle = get_sortgroupclause_tle(sc, parse->targetList);
       int ci = -1;
       char jpath[128];
-      if (!match_col_or_jsonb_field(tle->expr, input_rel->relid, &m, &ci, jpath,
-                                    sizeof(jpath), NULL))
+      if (!match_col_or_jsonb_field(tle->expr, input_rel->relid, &m, false, &ci,
+                                    jpath, sizeof(jpath), NULL))
         return;
       if (m.col_types[ci] == COL_TYPE_BYTEA ||
           m.col_types[ci] == COL_TYPE_FLOAT4ARRAY ||
+          m.col_types[ci] == COL_TYPE_FLOAT8 ||
           (m.col_types[ci] == COL_TYPE_JSONB && jpath[0] == '\0'))
         return;
-      char *opname = get_opname(sc->sortop);
       int oflags = 0;
-      if (opname) {
-        if (strcmp(opname, ">") == 0)
-          oflags |= 0x01;
-        else if (strcmp(opname, "<") != 0) {
-          pfree(opname);
+      Oid sort_fn = get_opcode(sc->sortop);
+      switch (sort_fn) {
+      case F_INT8LT:
+      case F_INT4LT:
+      case F_BOOLLT:
+        break;
+      case F_INT8GT:
+      case F_INT4GT:
+      case F_BOOLGT:
+        oflags |= 0x01;
+        break;
+      case F_TEXT_LT:
+        if (!collation_is_c_or_posix(exprCollation((Node *)tle->expr)))
           return;
-        }
-        pfree(opname);
-      } else {
+        break;
+      case F_TEXT_GT:
+        if (!collation_is_c_or_posix(exprCollation((Node *)tle->expr)))
+          return;
+        oflags |= 0x01;
+        break;
+      default:
         return;
       }
       if (!sc->nulls_first)
@@ -1532,6 +1925,10 @@ typedef struct CollScanState {
   bool started;
   bool empty;
   bool point_done;
+  bool is_grouped;
+  bool synth_empty_agg;
+  bool synth_empty_agg_done;
+  uint8_t agg_ops[64];
   uint64_t cursor_id;
   bool terminal;
   unsigned char *page_buf;
@@ -1773,6 +2170,12 @@ static void build_and_send_query_open(ForeignScanState *node, CollScanState *s,
 
   if (always_false && !explain_only) {
     wb_free(&wb);
+    if (s->mode == 1 && !s->is_grouped) {
+      s->synth_empty_agg = true;
+      s->synth_empty_agg_done = false;
+      strlcpy(s->route_name, "collection_agg_empty", sizeof(s->route_name));
+      return;
+    }
     s->empty = true;
     return;
   }
@@ -1833,8 +2236,13 @@ void col_begin_scan(ForeignScanState *node, int eflags) {
     s->pk_rhs_oid = (Oid)intVal(list_nth(priv, 3));
     List *proj = (List *)list_nth(priv, 8);
     s->out_ncols = list_length(proj);
+    if (s->out_ncols < 0 || s->out_ncols > COLL_MAX_COLS)
+      elog(ERROR, "TreeDB: output column count %d exceeds limit %d",
+           s->out_ncols, COLL_MAX_COLS);
     for (int i = 0; i < s->out_ncols; i++) {
       int ci = list_nth_int(proj, i);
+      if (ci < 0 || ci >= s->meta.ncols)
+        elog(ERROR, "TreeDB: invalid projected column index %d", ci);
       s->out_types[i] = s->meta.col_types[ci];
       s->out_slot_map[i] = s->meta.attnos[ci] - 1;
     }
@@ -1844,9 +2252,22 @@ void col_begin_scan(ForeignScanState *node, int eflags) {
     s->mode = intVal(list_nth(priv, 2));
     List *types = (List *)list_nth(priv, 9);
     s->out_ncols = list_length(types);
+    if (s->out_ncols < 0 || s->out_ncols > COLL_MAX_COLS)
+      elog(ERROR, "TreeDB: output column count %d exceeds limit %d",
+           s->out_ncols, COLL_MAX_COLS);
     for (int i = 0; i < s->out_ncols; i++) {
       s->out_types[i] = (uint8_t)list_nth_int(types, i);
       s->out_slot_map[i] = i;
+    }
+    if (s->mode == 1) {
+      List *ops = (List *)list_nth(priv, 7);
+      if (s->out_ncols > 64 || list_length(ops) != s->out_ncols)
+        elog(ERROR, "TreeDB: invalid aggregate spec count %d", s->out_ncols);
+      for (int i = 0; i < s->out_ncols; i++) {
+        s->agg_ops[i] = (uint8_t)list_nth_int(ops, i);
+        if (s->agg_ops[i] == COLL_AGG_GROUP_KEY)
+          s->is_grouped = true;
+      }
     }
   }
 
@@ -1953,6 +2374,28 @@ TupleTableSlot *col_iterate_scan(ForeignScanState *node) {
     s->started = true;
     build_and_send_query_open(node, s, false);
   }
+  if (s->synth_empty_agg) {
+    if (s->synth_empty_agg_done)
+      return out;
+    s->synth_empty_agg_done = true;
+    int natts = out->tts_tupleDescriptor->natts;
+    for (int i = 0; i < natts; i++) {
+      out->tts_values[i] = (Datum)0;
+      out->tts_isnull[i] = true;
+    }
+    for (int i = 0; i < s->out_ncols; i++) {
+      int attidx = s->out_slot_map[i];
+      if (attidx >= 0 && attidx < natts &&
+          (s->agg_ops[i] == COLL_AGG_COUNT_STAR ||
+           s->agg_ops[i] == COLL_AGG_COUNT)) {
+        out->tts_values[attidx] = Int64GetDatum(0);
+        out->tts_isnull[attidx] = false;
+      }
+    }
+    ExecStoreVirtualTuple(out);
+    s->rows_fetched++;
+    return out;
+  }
   if (s->empty)
     return out;
 
@@ -1976,15 +2419,17 @@ TupleTableSlot *col_iterate_scan(ForeignScanState *node) {
 
 static void col_close_cursor(CollScanState *s) {
   if (s->cursor_id != 0) {
-    WireBuf wb;
-    wb_init(&wb, 16);
-    wb_u8(&wb, COLL_OP_PREFIX);
-    wb_u8(&wb, COLL_SUB_QUERY_CLOSE);
-    wb_u64(&wb, s->cursor_id);
-    char *err = ipc_raw_call(wb.data, wb.len, NULL, NULL);
-    wb_free(&wb);
-    if (err)
-      free(err);
+    if (ipc_is_connected()) {
+      WireBuf wb;
+      wb_init(&wb, 16);
+      wb_u8(&wb, COLL_OP_PREFIX);
+      wb_u8(&wb, COLL_SUB_QUERY_CLOSE);
+      wb_u64(&wb, s->cursor_id);
+      char *err = ipc_raw_call(wb.data, wb.len, NULL, NULL);
+      wb_free(&wb);
+      if (err)
+        free(err);
+    }
     s->cursor_id = 0;
   }
   if (s->page_buf) {
@@ -2005,6 +2450,8 @@ void col_rescan(ForeignScanState *node) {
   s->started = false;
   s->empty = false;
   s->point_done = false;
+  s->synth_empty_agg = false;
+  s->synth_empty_agg_done = false;
 }
 
 void col_end_scan(ForeignScanState *node) {
@@ -2042,6 +2489,7 @@ void col_explain_scan(ForeignScanState *node, ExplainState *es) {
 /* --- DML (INSERT / COPY / UPDATE / DELETE) --- */
 
 typedef struct CollModifyState {
+  TreeEngineKind engine;
   ColTableMeta meta;
   uint32_t handle;
   AttrNumber pk_junk_attr;
@@ -2104,17 +2552,41 @@ List *col_plan_modify(PlannerInfo *root, ModifyTable *plan,
 
 void col_begin_modify(ModifyTableState *mtstate, ResultRelInfo *rinfo,
                       List *fdw_private, int subplan_index, int eflags) {
+  ListCell *lc;
+  int foreign_refs = 0;
   (void)fdw_private;
   (void)subplan_index;
+
+  foreach (lc, mtstate->ps.state->es_plannedstmt->rtable) {
+    RangeTblEntry *rte = lfirst_node(RangeTblEntry, lc);
+    if (rte->rtekind == RTE_RELATION && rte->relkind == RELKIND_FOREIGN_TABLE)
+      foreign_refs++;
+  }
+  if (foreign_refs > 1)
+    ereport(ERROR,
+            (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+             errmsg("additional foreign-table references in a TreeDB modifying "
+                    "statement are unsupported")));
+
   CollModifyState *ms = (CollModifyState *)palloc0(sizeof(*ms));
   col_load_meta(rinfo->ri_RelationDesc, &ms->meta);
+  ms->engine = ms->meta.engine;
   rinfo->ri_FdwState = ms;
 
   if (eflags & EXEC_FLAG_EXPLAIN_ONLY)
     return;
 
+  if (mtstate->operation == CMD_DELETE && IsTransactionBlock() &&
+      (((ModifyTable *)mtstate->ps.plan)->returningLists != NIL ||
+       rinfo->ri_projectReturning != NULL))
+    ereport(ERROR,
+            (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+             errmsg("TreeDB DELETE ... RETURNING is unsupported inside an "
+                    "explicit transaction block")));
+
   t_check_nested_writer(mtstate->ps.state);
   ms->handle = col_ensure_open(&ms->meta, true, false);
+  t_enter_writer(mtstate->ps.state);
 
   if (mtstate->operation == CMD_UPDATE || mtstate->operation == CMD_DELETE) {
     ms->pk_junk_attr = ExecFindJunkAttributeInTlist(
@@ -2138,7 +2610,9 @@ void col_begin_direct_insert(ModifyTableState *mtstate, ResultRelInfo *rinfo) {
   t_check_nested_writer(mtstate->ps.state);
   CollModifyState *ms = (CollModifyState *)palloc0(sizeof(*ms));
   col_load_meta(rinfo->ri_RelationDesc, &ms->meta);
+  ms->engine = ms->meta.engine;
   ms->handle = col_ensure_open(&ms->meta, true, false);
+  t_enter_writer(mtstate->ps.state);
   rinfo->ri_FdwState = ms;
 }
 
@@ -2224,6 +2698,27 @@ TupleTableSlot *col_exec_update(EState *estate, ResultRelInfo *rinfo,
   Datum old_pk = ExecGetJunkAttribute(planSlot, ms->pk_junk_attr, &isnull);
   uint8_t pk_t = ms->meta.col_types[ms->meta.pk_idx];
 
+  slot_getallattrs(slot);
+  int pk_attidx = ms->meta.attnos[ms->meta.pk_idx] - 1;
+  if (isnull || slot->tts_isnull[pk_attidx])
+    ereport(ERROR, (errcode(ERRCODE_NOT_NULL_VIOLATION),
+                    errmsg("TreeDB primary key column cannot be NULL")));
+  bool pk_same = false;
+  if (pk_t == COL_TYPE_INT8)
+    pk_same = (DatumGetInt64(old_pk) == DatumGetInt64(slot->tts_values[pk_attidx]));
+  else if (pk_t == COL_TYPE_INT4)
+    pk_same = (DatumGetInt32(old_pk) == DatumGetInt32(slot->tts_values[pk_attidx]));
+  else if (pk_t == COL_TYPE_TEXT) {
+    text *ot = DatumGetTextPP(old_pk);
+    text *nt = DatumGetTextPP(slot->tts_values[pk_attidx]);
+    size_t ol = VARSIZE_ANY_EXHDR(ot);
+    size_t nl = VARSIZE_ANY_EXHDR(nt);
+    pk_same = (ol == nl && memcmp(VARDATA_ANY(ot), VARDATA_ANY(nt), ol) == 0);
+  }
+  if (!pk_same)
+    ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                    errmsg("TreeDB primary key updates are unsupported")));
+
   if (ms->batch_writes) {
     size_t before = ms->batch_buf.len;
     wb_u8(&ms->batch_buf, COLL_MUT_UPDATE);
@@ -2299,8 +2794,16 @@ TupleTableSlot *col_exec_delete(EState *estate, ResultRelInfo *rinfo,
   }
 
   if (ms->batch_writes) {
+    size_t before = ms->batch_buf.len;
     wb_u8(&ms->batch_buf, COLL_MUT_DELETE);
     encode_pk_datum(&ms->batch_buf, pk_t, old_pk, isnull);
+    if (ms->batch_count > 0 &&
+        ms->batch_buf.len > COLL_MUT_BATCH_LIMIT_BYTES) {
+      ms->batch_buf.len = before;
+      col_flush_mod_batch(ms);
+      wb_u8(&ms->batch_buf, COLL_MUT_DELETE);
+      encode_pk_datum(&ms->batch_buf, pk_t, old_pk, isnull);
+    }
     ms->batch_count++;
     if (ms->batch_count >= COLL_MUT_BATCH_LIMIT_ROWS ||
         ms->batch_buf.len >= COLL_MUT_BATCH_LIMIT_BYTES)
@@ -2325,19 +2828,17 @@ TupleTableSlot *col_exec_delete(EState *estate, ResultRelInfo *rinfo,
 
 void col_end_modify(EState *estate, ResultRelInfo *rinfo) {
   CollModifyState *ms = (CollModifyState *)rinfo->ri_FdwState;
-  (void)estate;
-  if (!ms)
-    return;
-  if (ms->batch_writes) {
+  if (ms && ms->batch_writes) {
     col_flush_mod_batch(ms);
     wb_free(&ms->batch_buf);
     ms->batch_writes = false;
   }
+  t_leave_writer(estate);
 }
 
 void col_end_direct_insert(EState *estate, ResultRelInfo *rinfo) {
-  (void)estate;
   (void)rinfo;
+  t_leave_writer(estate);
 }
 
 void col_explain_modify(ModifyTableState *mtstate, ResultRelInfo *rinfo,

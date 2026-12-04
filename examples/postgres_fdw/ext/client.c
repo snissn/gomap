@@ -1096,6 +1096,7 @@ Datum treedb_ipc_probe(PG_FUNCTION_ARGS) {
 }
 
 uint64_t ipc_conn_generation(void) { return conn_gen; }
+bool ipc_is_connected(void) { return fd >= 0; }
 
 char *ipc_raw_call(const void *req, size_t req_len,
                    const unsigned char **out_body, size_t *out_len) {
@@ -1104,6 +1105,7 @@ char *ipc_raw_call(const void *req, size_t req_len,
     if (e)
       return e;
   }
+  point_retry = false;
   char *e = frame(3, req, req_len);
   if (e)
     return e;

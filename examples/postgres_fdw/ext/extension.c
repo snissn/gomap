@@ -187,7 +187,7 @@ static void finish(XactEvent event, void *unused) {
   char *error;
   (void)unused;
 
-  if (event == XACT_EVENT_PRE_PREPARE && (owned[0] || col_xact_has_writes()))
+  if (event == XACT_EVENT_PRE_PREPARE && (owned[0] || col_xact_is_active()))
     ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
                     errmsg("TreeDB does not support prepared transactions")));
 
@@ -311,6 +311,9 @@ Datum treedb_ipc_validator(PG_FUNCTION_ARGS) {
       if (has_indexes)
         ereport(ERROR, (errcode(ERRCODE_FDW_INVALID_OPTION_NAME),
                         errmsg("duplicate TreeDB IPC option: %s", name)));
+      if (strlen(val) >= 512)
+        ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+                        errmsg("indexes option exceeds maximum length 511")));
       has_indexes = true;
     } else if (strcmp(name, "columns") == 0) {
       if (has_columns)
@@ -319,6 +322,9 @@ Datum treedb_ipc_validator(PG_FUNCTION_ARGS) {
       if (strlen(val) == 0)
         ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
                         errmsg("columns option cannot be empty")));
+      if (strlen(val) >= 1024)
+        ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+                        errmsg("columns option exceeds maximum length 1023")));
       has_columns = true;
     } else if (strcmp(name, "sort_key") == 0) {
       if (has_sort_key)
@@ -327,6 +333,9 @@ Datum treedb_ipc_validator(PG_FUNCTION_ARGS) {
       if (strlen(val) == 0)
         ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
                         errmsg("sort_key option cannot be empty")));
+      if (strlen(val) >= 256)
+        ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+                        errmsg("sort_key option exceeds maximum length 255")));
       has_sort_key = true;
     } else if (strcmp(name, "vector_col") == 0) {
       if (has_vector_col)
@@ -447,6 +456,10 @@ void t_store(Relation rel, bool write, bool oneshot) {
   if (write && XactReadOnly)
     ereport(ERROR, (errcode(ERRCODE_READ_ONLY_SQL_TRANSACTION),
                     errmsg("read-only transaction")));
+  if (write && col_xact_has_writes())
+    ereport(ERROR,
+            (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+             errmsg("cannot modify multiple TreeDB stores in one transaction")));
   if (write && staged_readers != 0)
     ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
                     errmsg("close the TreeDB cursor over staged writes before "
