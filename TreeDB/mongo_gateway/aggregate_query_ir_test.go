@@ -3763,3 +3763,59 @@ func TestMongoGatewayAggregateReviewFixesRound28(t *testing.T) {
 		}
 	}
 }
+
+func TestMongoGatewayAggregateReviewFixesRound29(t *testing.T) {
+	_, client, cleanup := startOfficialDriverServerWithOptions(t, collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	// 1. Dotted $in/$nin with array-valued members is explicitly rejected.
+	t.Run("RejectArrayMemberInDottedInNin", func(t *testing.T) {
+		coll := client.Database("r29agg").Collection("dotin")
+		if _, err := coll.InsertOne(ctx, bson.D{
+			{Key: "_id", Value: "1"},
+			{Key: "items", Value: bson.A{
+				bson.D{{Key: "tags", Value: bson.A{"a"}}},
+				bson.D{{Key: "tags", Value: bson.A{"b"}}},
+			}},
+		}); err != nil {
+			t.Fatalf("InsertOne: %v", err)
+		}
+		for _, op := range []string{"$in", "$nin"} {
+			if _, err := coll.Aggregate(ctx, mongo.Pipeline{
+				{{Key: "$match", Value: bson.D{{Key: "items.tags", Value: bson.D{{Key: op, Value: bson.A{bson.A{"a", "b"}}}}}}}},
+				{{Key: "$set", Value: bson.D{{Key: "z", Value: int32(1)}}}},
+			}); err == nil {
+				t.Fatalf("expected error for array member in %s on dotted path, got nil", op)
+			}
+		}
+	})
+
+	// 2. Inclusion $project on _score and _doc reads stored document fields, not internal metadata.
+	t.Run("InclusionProjectStoredScoreAndDoc", func(t *testing.T) {
+		coll := client.Database("r29agg").Collection("incmeta")
+		if _, err := coll.InsertOne(ctx, bson.D{
+			{Key: "_id", Value: "1"},
+			{Key: "_score", Value: int32(9)},
+			{Key: "_doc", Value: "payload"},
+		}); err != nil {
+			t.Fatalf("InsertOne: %v", err)
+		}
+		cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$set", Value: bson.D{{Key: "z", Value: int32(1)}}}},
+			{{Key: "$project", Value: bson.D{{Key: "_id", Value: int32(0)}, {Key: "_score", Value: int32(1)}, {Key: "_doc", Value: int32(1)}}}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate: %v", err)
+		}
+		var rows []bson.M
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("All: %v", err)
+		}
+		if len(rows) != 1 || rows[0]["_score"] != int64(9) || rows[0]["_doc"] != "payload" {
+			t.Fatalf("got %+v, want [{_score: 9, _doc: payload}]", rows)
+		}
+	})
+}

@@ -1305,7 +1305,13 @@ func parseComputedProjectStage(doc wire.Document) (parsedComputedProject, error)
 			}
 			if flag {
 				hasInclusion = true
-				out.namedExprs = append(out.namedExprs, query.NamedExpr{Name: k, Expr: query.Field(k)})
+				var incExpr *query.Expr
+				if k == "_score" || k == "_doc" {
+					incExpr = query.Call("MONGO_AGG_PATH", query.Field("_doc"), query.Lit(query.StringValue(k)))
+				} else {
+					incExpr = query.Field(k)
+				}
+				out.namedExprs = append(out.namedExprs, query.NamedExpr{Name: k, Expr: incExpr})
 			} else {
 				hasExclusion = true
 				out.excluded[k] = struct{}{}
@@ -1619,11 +1625,25 @@ func compileMongoFieldPredicate(field string, val bson.RawValue, postGroup bool)
 					if err != nil {
 						return nil, fmt.Errorf("Mongo gateway $in on %q: %w", field, err)
 					}
+					if isDottedRaw {
+						for _, item := range list {
+							if item.Kind == query.KindArray {
+								return nil, fmt.Errorf("Mongo gateway $match does not support array operand in $in on dotted path %q", field)
+							}
+						}
+					}
 					pred = query.In(fieldExpr, list...)
 				case "$nin":
 					list, err := bsonPredicateArrayToQueryValues(field, ov, postGroup)
 					if err != nil {
 						return nil, fmt.Errorf("Mongo gateway $nin on %q: %w", field, err)
+					}
+					if isDottedRaw {
+						for _, item := range list {
+							if item.Kind == query.KindArray {
+								return nil, fmt.Errorf("Mongo gateway $match does not support array operand in $nin on dotted path %q", field)
+							}
+						}
 					}
 					pred = query.NotIn(fieldExpr, list...)
 				case "$exists":
