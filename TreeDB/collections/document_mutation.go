@@ -1049,6 +1049,10 @@ func (c *Collection) selectCandidateIDsForMultiFilter(ctx context.Context, filte
 }
 
 func (c *Collection) planIndexRangeForFilter(meta CollectionMeta, filter DocumentFilter, maxScan int) (IndexDefinition, IndexRangeOptions, bool, bool) {
+	return planFilterIndexScan(meta, filter, maxScan)
+}
+
+func planFilterIndexScan(meta CollectionMeta, filter DocumentFilter, maxScan int) (IndexDefinition, IndexRangeOptions, bool, bool) {
 	if len(filter.Predicates) == 0 {
 		return IndexDefinition{}, IndexRangeOptions{}, false, false
 	}

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -2997,5 +2998,105 @@ func TestNativeWireTier2DocumentFilterMalformedWireFailClosed(t *testing.T) {
 	})
 	if _, err := (&tier1Reader{b: modBytes[:len(modBytes)-1]}).readDocumentFilter(); err == nil {
 		t.Fatalf("expected error for truncated $mod payload")
+	}
+}
+
+func TestNativeWireOpenScanFilterIndexedAnchoredRegexAndOrUnion(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	for _, format := range []collections.DocumentFormat{
+		collections.DocumentFormatBSON,
+		collections.DocumentFormatJSON,
+		collections.DocumentFormatTemplateV1,
+	} {
+		t.Run(string(format), func(t *testing.T) {
+			// Tight MaxScanDocuments=15 over a 500-doc collection proves index
+			// pushdown activates end-to-end over wire for both anchored $regex
+			// and $or union-index filters.
+			client, _, _ := serveCollectionPipeWithOptions(t, ServerOptions{
+				MaxScanDocuments: 15,
+			})
+			if err := client.Hello(ctx); err != nil {
+				t.Fatalf("Hello: %v", err)
+			}
+			if _, err := client.CreateCollection(ctx, collections.CollectionMeta{
+				Name:    "users",
+				Options: collections.CollectionOptions{DocumentFormat: format},
+				Indexes: []collections.IndexDefinition{
+					{Name: "idx_label", Field: "label", ValueType: collections.IndexValueString},
+					{Name: "idx_age", Field: "age", ValueType: collections.IndexValueBSONOrderedV2},
+				},
+			}); err != nil {
+				t.Fatalf("CreateCollection: %v", err)
+			}
+
+			const total = 500
+			ids := make([][]byte, 0, total)
+			docs := make([][]byte, 0, total)
+			for i := 0; i < total; i++ {
+				id := fmt.Sprintf("u%04d", i)
+				label := fmt.Sprintf("Item-%04d", i)
+				if i == 17 || i == 250 || i == 495 {
+					label = fmt.Sprintf("Alpha-%04d", i)
+				}
+				age := 20 + (i % 100)
+				status := "active"
+				if i%2 == 1 {
+					status = "archived"
+				}
+				raw := fmt.Sprintf(`{"_id":%q,"label":%q,"age":%d,"status":%q}`, id, label, age, status)
+				ids = append(ids, []byte(id))
+				docs = append(docs, encodeWireTestDoc(t, format, raw))
+			}
+			if _, err := client.InsertBatch(ctx, "users", format, ids, docs, AckVisible); err != nil {
+				t.Fatalf("InsertBatch: %v", err)
+			}
+
+			collectIDs := func(filter collections.DocumentFilter) []string {
+				t.Helper()
+				page, err := client.OpenScanFilter(ctx, "users", filter, 0, CursorLimits{MaxItems: 32})
+				if err != nil {
+					t.Fatalf("OpenScanFilter: %v", err)
+				}
+				if page.Cursor.HasMore || page.Truncated {
+					t.Fatalf("expected single untruncated page, got HasMore=%t Truncated=%t", page.Cursor.HasMore, page.Truncated)
+				}
+				out := make([]string, len(page.IDs))
+				for i, id := range page.IDs {
+					out[i] = string(id)
+				}
+				sort.Strings(out)
+				return out
+			}
+
+			// 1. Anchored $regex prefix pushdown over wire.
+			regexIDs := collectIDs(collections.DocumentFilter{
+				Predicates: []collections.FieldPredicate{
+					{Field: "label", Op: collections.FilterOpRegex, Value: collections.FieldString("^Alpha-.*")},
+				},
+			})
+			wantRegex := []string{"u0017", "u0250", "u0495"}
+			if strings.Join(regexIDs, ",") != strings.Join(wantRegex, ",") {
+				t.Fatalf("anchored regex got %v, want %v", regexIDs, wantRegex)
+			}
+
+			// 2. $or union-index pushdown with $nor + overlapping cross-index dedup over wire.
+			orIDs := collectIDs(collections.DocumentFilter{
+				Or: []collections.DocumentFilter{
+					{Predicates: []collections.FieldPredicate{{Field: "age", Op: collections.FilterOpEq, Value: collections.FieldInt64(70)}}},
+					{Predicates: []collections.FieldPredicate{{Field: "label", Op: collections.FilterOpRegex, Value: collections.FieldString("^Alpha-.*")}}},
+				},
+				Nor: []collections.DocumentFilter{
+					{Predicates: []collections.FieldPredicate{{Field: "status", Op: collections.FilterOpEq, Value: collections.FieldString("archived")}}},
+				},
+			})
+			// age==70 (all even -> active): u0050, u0150, u0250, u0350, u0450
+			// Alpha-*: u0017 (odd/archived), u0250 (even/active, overlap), u0495 (odd/archived)
+			wantOr := []string{"u0050", "u0150", "u0250", "u0350", "u0450"}
+			if strings.Join(orIDs, ",") != strings.Join(wantOr, ",") {
+				t.Fatalf("$or union got %v, want %v", orIDs, wantOr)
+			}
+		})
 	}
 }
