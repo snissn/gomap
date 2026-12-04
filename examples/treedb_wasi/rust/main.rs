@@ -167,7 +167,9 @@ enum Operation {
     Delete,
     Checkpoint,
     Close,
-    Echo,
+    Echo = 8,
+    ReadFixedBatch = 9,
+    ScanCount = 10,
 }
 
 struct TreeDB {
@@ -290,9 +292,16 @@ impl TreeDB {
     ) -> io::Result<()> {
         let mut args = Vec::new();
         put_pair(&mut args, start, end)?;
-        let result = self
-            .call(Operation::Scan, &args)?
-            .ok_or_else(|| invalid("bad scan"))?;
+        self.expect_scan_frame(Operation::Scan, &args, expected)
+    }
+
+    fn expect_scan_frame(
+        &mut self,
+        op: Operation,
+        args: &[u8],
+        expected: &[(&[u8], &[u8])],
+    ) -> io::Result<()> {
+        let result = self.call(op, args)?.ok_or_else(|| invalid("bad scan"))?;
         let mut expected_frame = Vec::new();
         put_count(&mut expected_frame, expected.len())?;
         for &(key, val) in expected {
@@ -460,11 +469,12 @@ fn bench(
         }
         db.batch(&pairs)
     })?;
-    // Read materialized state, not just warm write buffers. Checkpoint is
-    // independently timed and excluded from both write phases and reads.
+    // Materialize the writes and reopen the engine with a clean read path.
+    // The compiled module and Wasmtime instance stay live across both calls.
     let time = Instant::now();
-    db.ack(Operation::Checkpoint, &[])?;
-    let checkpoint_ns = time.elapsed().as_nanos();
+    db.ack(Operation::Close, &[])?;
+    db.ack(Operation::Open, &[])?;
+    let reopen_ns = time.elapsed().as_nanos();
     let point_index = |i: usize| i.wrapping_mul(405).wrapping_add(131) & (n - 1);
     for i in 0..n {
         let r = &records[point_index(i)];
@@ -474,14 +484,41 @@ fn bench(
         let r = &records[point_index(i)];
         db.expect_get(&r.point_key, Some(&r.point_value))
     })?;
+    // One snapshot per request; share the single-read permutation and verify
+    // every fixed-width value in request order.
+    let mut get_batch = |batch: usize| -> io::Result<()> {
+        let base = batch * BENCH_BATCH;
+        let mut packed_keys = [0; BENCH_BATCH * 8];
+        for (j, key) in packed_keys.chunks_exact_mut(8).enumerate() {
+            key.copy_from_slice(&records[point_index(base + j)].point_key);
+        }
+        let result = db
+            .call(Operation::ReadFixedBatch, &packed_keys)?
+            .ok_or_else(|| invalid("missing fixed-batch response"))?;
+        if result.len() != BENCH_BATCH * BENCH_VALUE {
+            return Err(invalid("wrong fixed-batch response length"));
+        }
+        for (j, value) in result.chunks_exact(BENCH_VALUE).enumerate() {
+            let i = point_index(base + j);
+            if value != records[i].point_value {
+                return Err(io::Error::other(format!(
+                    "fixed-batch value mismatch at key {i}"
+                )));
+            }
+        }
+        Ok(())
+    };
+    for batch in 0..n / BENCH_BATCH {
+        get_batch(batch)?;
+    }
+    let (batch_reads_ns, batch_read_call_ns) = bench_phase(n / BENCH_BATCH, get_batch)?;
     let (scan_ns, scan_call_ns) = bench_phase(n / BENCH_BATCH, |batch| {
         let base = batch * BENCH_BATCH;
         for (j, pair) in pairs.iter_mut().enumerate() {
             let r = &records[base + j];
             *pair = (&r.batch_key, &r.batch_value);
         }
-        let upper = ((n + base + BENCH_BATCH) as u64).to_be_bytes();
-        db.expect_scan(&records[base].batch_key, &upper, &pairs)
+        db.expect_scan_frame(Operation::ScanCount, &records[base].batch_key, &pairs)
     })?;
     let echo = if do_echo {
         let (ns, calls) = bench_phase(n, |i| {
@@ -493,9 +530,9 @@ fn bench(
             }
         })?;
         let summary = phase_summary(n, ns, &calls);
-        format!(r#","echo_ns":{ns},"echo_call_ns":{calls:?},"echo":{summary}"#)
+        format!(r#""echo_ns":{ns},"echo_call_ns":{calls:?},"echo":{summary}"#)
     } else {
-        String::new()
+        String::from(r#""echo":null"#)
     };
     let time = Instant::now();
     db.ack(Operation::Close, &[])?;
@@ -503,12 +540,13 @@ fn bench(
     let set_sync = phase_summary(n, point_writes_ns, &point_write_call_ns);
     let write_sync_batch = phase_summary(n, batch_writes_ns, &batch_write_call_ns);
     let get = phase_summary(n, point_reads_ns, &point_read_call_ns);
+    let get_batch = phase_summary(n, batch_reads_ns, &batch_read_call_ns);
     let scan64 = phase_summary(n, scan_ns, &scan_call_ns);
     println!(
-        r#"{{"records":{n},"value_bytes":{BENCH_VALUE},"batch_size":{BENCH_BATCH},"startup_ns":{startup_ns},"open_ns":{open_ns},"point_writes_ns":{point_writes_ns},"batch_writes_ns":{batch_writes_ns},"point_reads_ns":{point_reads_ns},"scan_ns":{scan_ns},"checkpoint_ns":{checkpoint_ns},"close_ns":{close_ns},"startup_ms":{:.6},"open_ms":{:.6},"checkpoint_ms":{:.6},"close_ms":{:.6},"set_sync":{set_sync},"write_sync_batch":{write_sync_batch},"get":{get},"scan64":{scan64},"point_write_call_ns":{point_write_call_ns:?},"batch_write_call_ns":{batch_write_call_ns:?},"point_read_call_ns":{point_read_call_ns:?},"scan_call_ns":{scan_call_ns:?}{echo}}}"#,
+        r#"{{"records":{n},"value_bytes":{BENCH_VALUE},"batch_size":{BENCH_BATCH},"startup_ns":{startup_ns},"open_ns":{open_ns},"point_writes_ns":{point_writes_ns},"batch_writes_ns":{batch_writes_ns},"point_reads_ns":{point_reads_ns},"batch_reads_ns":{batch_reads_ns},"scan_ns":{scan_ns},"reopen_ns":{reopen_ns},"close_ns":{close_ns},"startup_ms":{:.6},"open_ms":{:.6},"reopen_ms":{:.6},"close_ms":{:.6},"set_sync":{set_sync},"write_sync_batch":{write_sync_batch},"get":{get},"get_batch":{get_batch},"scan64":{scan64},"point_write_call_ns":{point_write_call_ns:?},"batch_write_call_ns":{batch_write_call_ns:?},"point_read_call_ns":{point_read_call_ns:?},"batch_read_call_ns":{batch_read_call_ns:?},"scan_call_ns":{scan_call_ns:?},{echo}}}"#,
         as_ms(startup_ns),
         as_ms(open_ns),
-        as_ms(checkpoint_ns),
+        as_ms(reopen_ns),
         as_ms(close_ns),
     );
     Ok(())
