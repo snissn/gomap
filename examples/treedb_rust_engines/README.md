@@ -41,3 +41,5 @@ fixture if strace is installed. `--crash` tests cleanly acknowledged data after
 killing the writer process, not after an OS reboot or power loss.
 
 [Hosted results, matrix, resource tradeoffs, and raw evidence](HOSTED-BENCHMARK.md).
+
+[Same-binary default-barrier ext4 replay and raw receipts](DEFAULT-BARRIER-BENCHMARK.md).

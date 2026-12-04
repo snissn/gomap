@@ -96,4 +96,4 @@ Latency is per request, not per row; the shortest batch sample does not resolve 
 
 Separate 128-byte tracing observed TreeDB fsync and fdatasync, redb mainly fdatasync, and Fjall fsync. All six engine/width SIGKILL tests reopened in a fresh process and verified exact inserts, updates and removals after **four acknowledged sync requests per case**. These are OS-level checks, not guarantees on power loss.
 
-A same-binary replay on another volume with default barriers is a distinct control, not pooled with these results.
+A [same-binary replay on a separate default-barrier volume](DEFAULT-BARRIER-BENCHMARK.md) is a distinct control, not pooled with these results.
