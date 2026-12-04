@@ -275,6 +275,8 @@ func pgTypeToColumnStoreType(typ byte) (collections.ColumnStoreValueType, error)
 		return collections.ColumnStoreValueBool, nil
 	case colTypeText:
 		return collections.ColumnStoreValueString, nil
+	case colTypeFloat4Array:
+		return collections.ColumnStoreValueFloat32Vector, nil
 	default:
 		return "", fmt.Errorf("ERR_UNSUPPORTED: column type code %d cannot be projected into typed column store", typ)
 	}
@@ -467,10 +469,23 @@ func parseColumnsAndSortKey(spec fdwTableSpec) ([]collections.ColumnStoreColumn,
 		if pgCol, ok := colByName[path]; ok {
 			nullable = !pgCol.NotNull
 		}
+		vectorDims := 0
+		var owner collections.TypedStorageFieldOwner
+		if vt == collections.ColumnStoreValueFloat32Vector {
+			if spec.VectorCol == "" || path != spec.VectorCol || spec.VectorDim == 0 {
+				return nil, nil, false, fmt.Errorf("ERR_UNSUPPORTED: float4[] column %q cannot be projected into typed column store without matching vector_col and vector_dim", name)
+			}
+			vectorDims = int(spec.VectorDim)
+			if !nullable {
+				owner = collections.TypedStorageOwnerColumnPart
+			}
+		}
 		cols = append(cols, collections.ColumnStoreColumn{
 			Name:       name,
 			Path:       path,
+			Owner:      owner,
 			ValueType:  vt,
+			VectorDims: vectorDims,
 			Nullable:   nullable,
 			Dictionary: vt == collections.ColumnStoreValueString,
 		})
@@ -667,6 +682,37 @@ func (o *fdwOwner) openOrCreateCollection(spec fdwTableSpec, noCreate bool) (*co
 	colDefs, sortKeys, hasNestedColPath, err := parseColumnsAndSortKey(spec)
 	if err != nil {
 		return nil, false, err
+	}
+	if eng == collections.EngineVector && spec.VectorCol != "" {
+		hasVecCol := false
+		for _, c := range colDefs {
+			if c.Path == spec.VectorCol || c.Name == spec.VectorCol {
+				hasVecCol = true
+				break
+			}
+		}
+		if !hasVecCol {
+			var vecCol fdwColumnSpec
+			for _, c := range spec.Columns {
+				if c.Name == spec.VectorCol {
+					vecCol = c
+					break
+				}
+			}
+			nullable := !vecCol.NotNull
+			var owner collections.TypedStorageFieldOwner
+			if !nullable {
+				owner = collections.TypedStorageOwnerColumnPart
+			}
+			colDefs = append(colDefs, collections.ColumnStoreColumn{
+				Name:       spec.VectorCol,
+				Path:       spec.VectorCol,
+				Owner:      owner,
+				ValueType:  collections.ColumnStoreValueFloat32Vector,
+				VectorDims: int(spec.VectorDim),
+				Nullable:   nullable,
+			})
+		}
 	}
 	indexes, err := parseIndexesOpt(spec)
 	if err != nil {
@@ -2422,37 +2468,64 @@ func (cs *collSession) applyOpsToCollection(entry *collEntry, ops []stagedMutOp,
 			i = j
 
 		case collMutUpdate:
-			op := ops[i]
-			recordTouched(op.oldPK)
 			if entry.isTemplateV1 {
-				patches, err := buildTemplateV1Patches(entry, op.cells, op.changedMask)
-				if err != nil {
-					return rollback(err)
+				seenPK := make(map[string]struct{})
+				items := make([]collections.TemplateV1PatchBatchItem, 0, 8)
+				j := i
+				for j < len(ops) && ops[j].op == collMutUpdate && bytes.Equal(ops[j].oldPK, ops[j].newPK) {
+					key := string(ops[j].oldPK)
+					if _, dup := seenPK[key]; dup {
+						break
+					}
+					patches, err := buildTemplateV1Patches(entry, ops[j].cells, ops[j].changedMask)
+					if err != nil {
+						return rollback(err)
+					}
+					seenPK[key] = struct{}{}
+					recordTouched(ops[j].oldPK)
+					if len(patches) > 0 {
+						items = append(items, collections.TemplateV1PatchBatchItem{
+							DocumentID: ops[j].oldPK,
+							Patches:    patches,
+						})
+					}
+					j++
 				}
-				if len(patches) > 0 {
-					matched, _, _, uerr := entry.col.UpdateTemplateV1Patch(op.oldPK, patches)
+				if j == i {
+					return rollback(errors.New("ERR_UNSUPPORTED: TreeDB primary key updates are unsupported"))
+				}
+				if len(items) > 0 {
+					results, _, uerr := entry.col.UpdateTemplateV1PatchBatch(items)
 					if uerr != nil {
 						return rollback(uerr)
 					}
-					if !matched {
+					if len(results) != len(items) {
 						return rollback(errMissingRow)
+					}
+					for _, r := range results {
+						if !r.Matched {
+							return rollback(errMissingRow)
+						}
 					}
 					mutated = true
 				}
-			} else {
-				doc, err := encodeCellsToJSON(entry.spec.Columns, op.cells)
-				if err != nil {
-					return rollback(err)
-				}
-				matched, uerr := entry.col.Replace(op.oldPK, doc)
-				if uerr != nil {
-					return rollback(uerr)
-				}
-				if !matched {
-					return rollback(errMissingRow)
-				}
-				mutated = true
+				i = j
+				continue
 			}
+			op := ops[i]
+			recordTouched(op.oldPK)
+			doc, err := encodeCellsToJSON(entry.spec.Columns, op.cells)
+			if err != nil {
+				return rollback(err)
+			}
+			matched, uerr := entry.col.Replace(op.oldPK, doc)
+			if uerr != nil {
+				return rollback(uerr)
+			}
+			if !matched {
+				return rollback(errMissingRow)
+			}
+			mutated = true
 			i++
 		}
 	}
@@ -2932,6 +3005,10 @@ func (cs *collSession) handleQueryOpen(p []byte, out []byte) ([]byte, error) {
 		NullSemantics:  query.NullSemanticsSQL,
 		MaxMemoryBytes: collMaxQueryMemoryBytes,
 		MaxResultBytes: collMaxQueryResultBytes,
+		// Use single-worker scans in FDW queries until TreeDB/tree/iterator.go
+		// prefetchPointerRun stops aliasing UnsafeKey when bounded (end != nil)
+		// range iterators run under ScanBorrowedDocumentsParallel.
+		Workers: 1,
 	}
 	cp, err := query.Compile(entry.col, cs.owner.colMgr, plan, qOpts)
 	if err != nil {
@@ -3030,7 +3107,21 @@ func (cs *collSession) handleQueryOpen(p []byte, out []byte) ([]byte, error) {
 		func() {
 			entry.mu.Lock()
 			defer entry.mu.Unlock()
-			_, rberr = entry.col.RebuildVectorIndex(entry.vectorIndexName)
+			const maxRebuildAttempts = 3
+			for attempt := 0; attempt < maxRebuildAttempts; attempt++ {
+				if ferr := entry.col.Flush(); ferr != nil {
+					rberr = ferr
+					return
+				}
+				_, rberr = entry.col.RebuildVectorIndex(entry.vectorIndexName)
+				if rberr == nil {
+					return
+				}
+				if !strings.Contains(rberr.Error(), "diff=manifest_progress") &&
+					!errors.Is(rberr, collections.ErrConcurrentMutation) {
+					return
+				}
+			}
 		}()
 		entry.mu.RLock()
 		rlocked = true
@@ -3096,22 +3187,19 @@ func (cs *collSession) handleQueryOpen(p []byte, out []byte) ([]byte, error) {
 			vResp, verr := entry.col.SearchVectorIndexFiltered(ctx, vecOpts, allowSet)
 			if verr != nil && errors.Is(verr, collections.ErrVectorIndexSearchUnavailable) {
 				if rberr := rebuildVectorIndexUnderLock(); rberr != nil {
-					if strings.HasPrefix(rberr.Error(), "ERR_UNSUPPORTED:") || strings.HasPrefix(rberr.Error(), "ERR_CONFLICT:") {
-						return nil, rberr
+					return nil, rberr
+				}
+				if !explicit && entry.version.Load() != preVer {
+					allowSet, allowN, aerr = loadAllowSet()
+					if aerr != nil {
+						return nil, aerr
 					}
+				}
+				if allowN == 0 {
+					vResp = collections.VectorIndexSearchResponse{}
+					verr = nil
 				} else {
-					if !explicit && entry.version.Load() != preVer {
-						allowSet, allowN, aerr = loadAllowSet()
-						if aerr != nil {
-							return nil, aerr
-						}
-					}
-					if allowN == 0 {
-						vResp = collections.VectorIndexSearchResponse{}
-						verr = nil
-					} else {
-						vResp, verr = entry.col.SearchVectorIndexFiltered(ctx, vecOpts, allowSet)
-					}
+					vResp, verr = entry.col.SearchVectorIndexFiltered(ctx, vecOpts, allowSet)
 				}
 			}
 			if verr != nil {
@@ -3154,12 +3242,9 @@ func (cs *collSession) handleQueryOpen(p []byte, out []byte) ([]byte, error) {
 		res, eerr := cp.Execute(ctx)
 		if eerr != nil && isVector && errors.Is(eerr, collections.ErrVectorIndexSearchUnavailable) {
 			if rberr := rebuildVectorIndexUnderLock(); rberr != nil {
-				if strings.HasPrefix(rberr.Error(), "ERR_UNSUPPORTED:") || strings.HasPrefix(rberr.Error(), "ERR_CONFLICT:") {
-					return nil, rberr
-				}
-			} else {
-				res, eerr = cp.Execute(ctx)
+				return nil, rberr
 			}
+			res, eerr = cp.Execute(ctx)
 		}
 		if eerr != nil {
 			return nil, mapQueryExecErr(eerr)

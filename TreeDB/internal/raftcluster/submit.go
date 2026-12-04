@@ -430,6 +430,16 @@ func (s *SingleGroupSubmitter) Config() ResolvedConfig {
 	return s.cluster
 }
 
+func (s *SingleGroupSubmitter) CurrentCatalogVersion(ctx context.Context) (uint64, bool, error) {
+	if s == nil || s.catalogProvider == nil {
+		return 0, false, ErrInvalidSubmitter
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return s.catalogProvider.CurrentCatalogVersion(ctx)
+}
+
 func (s *SingleGroupSubmitter) ClusterAdmissionStatus(ctx context.Context) (AdmissionStatus, error) {
 	if s == nil || s.admission == nil {
 		return AdmissionStatus{}, ErrInvalidSubmitter
@@ -493,6 +503,10 @@ func (s *SingleGroupSubmitter) submitCommandEntryV1(ctx context.Context, entry [
 	if !hasCatalogVersion {
 		s.submitMu.Unlock()
 		return SubmitResultV1{}, ErrMissingCatalogVersion
+	}
+	if metadata.HasExpectedCatalogVersion && metadata.ExpectedCatalogVersion != catalogVersion {
+		s.submitMu.Unlock()
+		return SubmitResultV1{}, errors.Join(ErrCatalogVersionMismatch, fmt.Errorf("catalog version %d does not match routed metadata expected %d", catalogVersion, metadata.ExpectedCatalogVersion))
 	}
 	guardErr := checkSubmitCatalogGuardV1(decoded, catalogVersion)
 	allowStaleCreateRetry := allowPreflightIdempotentCreateRetryV1(decoded, guardErr)

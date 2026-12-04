@@ -3,6 +3,7 @@ package mongogateway
 import (
 	"context"
 	"math"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -10,6 +11,7 @@ import (
 
 	treedb "github.com/snissn/gomap/TreeDB"
 	"github.com/snissn/gomap/TreeDB/collections"
+	"github.com/snissn/gomap/TreeDB/mongo_gateway/wire"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
@@ -785,4 +787,253 @@ func TestTier2RegexMatchesStoredBSONRegexValues(t *testing.T) {
 	assertIDSliceEqual(t, findIDs(14, bson.D{{Key: "re", Value: bson.D{{Key: "$not", Value: bson.Regex{Pattern: "^x", Options: "i"}}}}}), []string{"r_im", "r_plain"})
 	// $all with regex matches stored BSON regex values consistently.
 	assertIDSliceEqual(t, findIDs(15, bson.D{{Key: "re", Value: bson.D{{Key: "$all", Value: bson.A{bson.Regex{Pattern: "^x", Options: "i"}}}}}}), []string{"r_arr", "r_ci", "r_str"})
+}
+
+func TestMongoTier2NINArrayPaths(t *testing.T) {
+	t.Run("unit_semantics", func(t *testing.T) {
+		tests := []struct {
+			name   string
+			filter bson.D
+			doc    bson.D
+			want   bool
+		}{
+			// Top-level arrays
+			{"top_level_array_hit", bson.D{{Key: "tags", Value: bson.D{{Key: "$nin", Value: bson.A{"b", "z"}}}}}, bson.D{{Key: "tags", Value: bson.A{"a", "b"}}}, false},
+			{"top_level_array_miss", bson.D{{Key: "tags", Value: bson.D{{Key: "$nin", Value: bson.A{"x", "y"}}}}}, bson.D{{Key: "tags", Value: bson.A{"a", "b"}}}, true},
+			{"top_level_array_whole_match", bson.D{{Key: "tags", Value: bson.D{{Key: "$nin", Value: bson.A{bson.A{"a", "b"}}}}}}, bson.D{{Key: "tags", Value: bson.A{"a", "b"}}}, false},
+			{"top_level_array_empty_miss", bson.D{{Key: "tags", Value: bson.D{{Key: "$nin", Value: bson.A{"a"}}}}}, bson.D{{Key: "tags", Value: bson.A{}}}, true},
+			{"top_level_array_empty_whole_hit", bson.D{{Key: "tags", Value: bson.D{{Key: "$nin", Value: bson.A{bson.A{}}}}}}, bson.D{{Key: "tags", Value: bson.A{}}}, false},
+			{"top_level_array_numeric_equiv", bson.D{{Key: "nums", Value: bson.D{{Key: "$nin", Value: bson.A{int64(2)}}}}}, bson.D{{Key: "nums", Value: bson.A{int32(1), float64(2.0)}}}, false},
+			{"top_level_array_numeric_miss", bson.D{{Key: "nums", Value: bson.D{{Key: "$nin", Value: bson.A{int64(9)}}}}}, bson.D{{Key: "nums", Value: bson.A{int32(1), float64(2.0)}}}, true},
+
+			// $nin: [null] and missing/null/array interactions
+			{"nin_null_rejects_missing", bson.D{{Key: "tags", Value: bson.D{{Key: "$nin", Value: bson.A{nil}}}}}, bson.D{{Key: "_id", Value: 1}}, false},
+			{"nin_null_rejects_explicit_null", bson.D{{Key: "tags", Value: bson.D{{Key: "$nin", Value: bson.A{nil}}}}}, bson.D{{Key: "tags", Value: nil}}, false},
+			{"nin_null_rejects_array_with_null", bson.D{{Key: "tags", Value: bson.D{{Key: "$nin", Value: bson.A{nil}}}}}, bson.D{{Key: "tags", Value: bson.A{"a", nil}}}, false},
+			{"nin_null_matches_array_without_null", bson.D{{Key: "tags", Value: bson.D{{Key: "$nin", Value: bson.A{nil}}}}}, bson.D{{Key: "tags", Value: bson.A{"a", "b"}}}, true},
+			{"nin_null_matches_empty_array", bson.D{{Key: "tags", Value: bson.D{{Key: "$nin", Value: bson.A{nil}}}}}, bson.D{{Key: "tags", Value: bson.A{}}}, true},
+			{"nin_null_matches_scalar", bson.D{{Key: "tags", Value: bson.D{{Key: "$nin", Value: bson.A{nil}}}}}, bson.D{{Key: "tags", Value: "a"}}, true},
+
+			// $nin: [] always matches
+			{"nin_empty_matches_missing", bson.D{{Key: "tags", Value: bson.D{{Key: "$nin", Value: bson.A{}}}}}, bson.D{{Key: "_id", Value: 1}}, true},
+			{"nin_empty_matches_null", bson.D{{Key: "tags", Value: bson.D{{Key: "$nin", Value: bson.A{}}}}}, bson.D{{Key: "tags", Value: nil}}, true},
+			{"nin_empty_matches_array", bson.D{{Key: "tags", Value: bson.D{{Key: "$nin", Value: bson.A{}}}}}, bson.D{{Key: "tags", Value: bson.A{"a", "b"}}}, true},
+
+			// Nested object-arrays
+			{"nested_obj_array_hit", bson.D{{Key: "items.k", Value: bson.D{{Key: "$nin", Value: bson.A{"b"}}}}}, bson.D{{Key: "items", Value: bson.A{bson.D{{Key: "k", Value: "a"}}, bson.D{{Key: "k", Value: "b"}}}}}, false},
+			{"nested_obj_array_miss", bson.D{{Key: "items.k", Value: bson.D{{Key: "$nin", Value: bson.A{"z"}}}}}, bson.D{{Key: "items", Value: bson.A{bson.D{{Key: "k", Value: "a"}}, bson.D{{Key: "k", Value: "b"}}}}}, true},
+			{"nested_obj_array_all_missing_subfield", bson.D{{Key: "items.k", Value: bson.D{{Key: "$nin", Value: bson.A{"a"}}}}}, bson.D{{Key: "items", Value: bson.A{bson.D{{Key: "other", Value: 1}}}}}, true},
+			{"nested_obj_array_all_missing_nin_null", bson.D{{Key: "items.k", Value: bson.D{{Key: "$nin", Value: bson.A{nil}}}}}, bson.D{{Key: "items", Value: bson.A{bson.D{{Key: "other", Value: 1}}}}}, false},
+			{"nested_obj_array_empty_array_nin_null", bson.D{{Key: "items.k", Value: bson.D{{Key: "$nin", Value: bson.A{nil}}}}}, bson.D{{Key: "items", Value: bson.A{}}}, true},
+			{"nested_obj_array_missing_parent_nin_null", bson.D{{Key: "items.k", Value: bson.D{{Key: "$nin", Value: bson.A{nil}}}}}, bson.D{}, false},
+			{"nested_obj_array_empty_obj_elem_nin_null", bson.D{{Key: "items.k", Value: bson.D{{Key: "$nin", Value: bson.A{nil}}}}}, bson.D{{Key: "items", Value: bson.A{bson.D{}}}}, false},
+			{"nested_obj_array_explicit_null_elem_nin_null", bson.D{{Key: "items.k", Value: bson.D{{Key: "$nin", Value: bson.A{nil}}}}}, bson.D{{Key: "items", Value: bson.A{bson.D{{Key: "k", Value: nil}}}}}, false},
+			{"nested_obj_array_present_scalar_elem_nin_null", bson.D{{Key: "items.k", Value: bson.D{{Key: "$nin", Value: bson.A{nil}}}}}, bson.D{{Key: "items", Value: bson.A{bson.D{{Key: "k", Value: int32(1)}}}}}, true},
+			{"nested_obj_array_mixed_missing_elem_nin_null", bson.D{{Key: "items.k", Value: bson.D{{Key: "$nin", Value: bson.A{nil}}}}}, bson.D{{Key: "items", Value: bson.A{bson.D{{Key: "k", Value: int32(1)}}, bson.D{}}}}, false},
+			{"nested_obj_array_scalar_elems_nin_null", bson.D{{Key: "items.k", Value: bson.D{{Key: "$nin", Value: bson.A{nil}}}}}, bson.D{{Key: "items", Value: bson.A{int32(1), int32(2)}}}, true},
+			{"nested_obj_array_inner_array_hit", bson.D{{Key: "items.k", Value: bson.D{{Key: "$nin", Value: bson.A{"y"}}}}}, bson.D{{Key: "items", Value: bson.A{bson.D{{Key: "k", Value: bson.A{"x", "y"}}}}}}, false},
+			{"nested_obj_array_inner_array_miss", bson.D{{Key: "items.k", Value: bson.D{{Key: "$nin", Value: bson.A{"z"}}}}}, bson.D{{Key: "items", Value: bson.A{bson.D{{Key: "k", Value: bson.A{"x", "y"}}}}}}, true},
+
+			// Combined $in + $nin on same array field
+			{"in_and_nin_combined_match", bson.D{{Key: "tags", Value: bson.D{{Key: "$in", Value: bson.A{"a"}}, {Key: "$nin", Value: bson.A{"c"}}}}}, bson.D{{Key: "tags", Value: bson.A{"a", "b"}}}, true},
+			{"in_and_nin_combined_reject", bson.D{{Key: "tags", Value: bson.D{{Key: "$in", Value: bson.A{"a"}}, {Key: "$nin", Value: bson.A{"b"}}}}}, bson.D{{Key: "tags", Value: bson.A{"a", "b"}}}, false},
+		}
+
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				filterBytes, err := bson.Marshal(tc.filter)
+				if err != nil {
+					t.Fatal(err)
+				}
+				docBytes, err := bson.Marshal(tc.doc)
+				if err != nil {
+					t.Fatal(err)
+				}
+				preds, err := parseFindPredicates(wire.Document(filterBytes))
+				if err != nil {
+					t.Fatalf("parseFindPredicates: %v", err)
+				}
+				got, err := documentMatchesPredicates(wire.Document(docBytes), preds)
+				if err != nil {
+					t.Fatalf("documentMatchesPredicates: %v", err)
+				}
+				if got != tc.want {
+					t.Fatalf("got=%v want=%v", got, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("e2e_find_borrowed_scan_and_or_in", func(t *testing.T) {
+		server := newMongoCompatibilityMatrixServer(t)
+		server.DefaultCollectionOptions = collections.CollectionOptions{
+			DocumentFormat: collections.DocumentFormatBSON,
+		}
+		assertOK(t, serveCommand(t, server, 1, bson.D{
+			{Key: "insert", Value: "nin_arrays"},
+			{Key: "documents", Value: bson.A{
+				bson.D{{Key: "_id", Value: "d1"}, {Key: "group", Value: "g1"}, {Key: "tags", Value: bson.A{"go", "db"}}, {Key: "items", Value: bson.A{bson.D{{Key: "k", Value: "x"}}}}},
+				bson.D{{Key: "_id", Value: "d2"}, {Key: "group", Value: "g1"}, {Key: "tags", Value: bson.A{"go", "blocked"}}, {Key: "items", Value: bson.A{bson.D{{Key: "k", Value: "y"}}}}},
+				bson.D{{Key: "_id", Value: "d3"}, {Key: "group", Value: "g2"}, {Key: "tags", Value: bson.A{"rust", "db"}}, {Key: "items", Value: bson.A{bson.D{{Key: "k", Value: "x"}}, bson.D{{Key: "k", Value: "z"}}}}},
+				bson.D{{Key: "_id", Value: "d4"}, {Key: "group", Value: "g2"}, {Key: "tags", Value: bson.A{}}},
+				bson.D{{Key: "_id", Value: "d5"}, {Key: "group", Value: "g3"}, {Key: "tags", Value: bson.A{"ok", nil}}},
+				bson.D{{Key: "_id", Value: "d6"}, {Key: "group", Value: "g3"}},
+			}},
+			{Key: "$db", Value: "app"},
+		}))
+
+		findIDs := func(reqID int32, cmd bson.D) []string {
+			t.Helper()
+			resp := serveCommand(t, server, reqID, cmd)
+			assertOK(t, resp)
+			batch := cursorFirstBatch(t, resp)
+			ids := make([]string, 0, len(batch))
+			for _, doc := range batch {
+				ids = append(ids, bson.Raw(doc).Lookup("_id").StringValue())
+			}
+			sort.Strings(ids)
+			return ids
+		}
+
+		// Top-level array $nin combined with $in.
+		assertIDSliceEqual(t, findIDs(2, bson.D{
+			{Key: "find", Value: "nin_arrays"},
+			{Key: "filter", Value: bson.D{
+				{Key: "tags", Value: bson.D{{Key: "$in", Value: bson.A{"go", "rust"}}, {Key: "$nin", Value: bson.A{"blocked"}}}},
+			}},
+			{Key: "$db", Value: "app"},
+		}), []string{"d1", "d3"})
+
+		// $nin: [null] excludes missing (d6) and array-with-null (d5), includes empty array (d4).
+		assertIDSliceEqual(t, findIDs(3, bson.D{
+			{Key: "find", Value: "nin_arrays"},
+			{Key: "filter", Value: bson.D{
+				{Key: "tags", Value: bson.D{{Key: "$nin", Value: bson.A{nil}}}},
+			}},
+			{Key: "$db", Value: "app"},
+		}), []string{"d1", "d2", "d3", "d4"})
+
+		// $nin combined with $or and nested object-array path.
+		assertIDSliceEqual(t, findIDs(4, bson.D{
+			{Key: "find", Value: "nin_arrays"},
+			{Key: "filter", Value: bson.D{
+				{Key: "$or", Value: bson.A{
+					bson.D{{Key: "group", Value: "g1"}},
+					bson.D{{Key: "group", Value: "g2"}},
+				}},
+				{Key: "items.k", Value: bson.D{{Key: "$nin", Value: bson.A{"y", "z"}}}},
+			}},
+			{Key: "$db", Value: "app"},
+		}), []string{"d1", "d4"})
+
+		// Borrowed scan with skip, limit, projection, and explain (both WithStats and WithoutStats).
+		pagedCmd := bson.D{
+			{Key: "find", Value: "nin_arrays"},
+			{Key: "filter", Value: bson.D{{Key: "tags", Value: bson.D{{Key: "$nin", Value: bson.A{"blocked"}}}}}},
+			{Key: "projection", Value: bson.D{{Key: "group", Value: int32(1)}}},
+			{Key: "skip", Value: int32(1)},
+			{Key: "limit", Value: int32(2)},
+			{Key: "$db", Value: "app"},
+		}
+		pagedResp := serveCommand(t, server, 5, pagedCmd)
+		assertOK(t, pagedResp)
+		pagedBatch := cursorFirstBatch(t, pagedResp)
+		if len(pagedBatch) != 2 {
+			t.Fatalf("paged len=%d want 2", len(pagedBatch))
+		}
+		for _, doc := range pagedBatch {
+			if bson.Raw(doc).Lookup("tags").Type != 0 {
+				t.Fatalf("projection failed to exclude tags in %s", doc)
+			}
+			if bson.Raw(doc).Lookup("group").Type != bson.TypeString {
+				t.Fatalf("projection missing group in %s", doc)
+			}
+		}
+
+		explainResp := serveCommand(t, server, 6, bson.D{
+			{Key: "explain", Value: pagedCmd},
+			{Key: "verbosity", Value: "executionStats"},
+			{Key: "$db", Value: "app"},
+		})
+		assertOK(t, explainResp)
+		if returned, ok := bson.Raw(explainResp).Lookup("executionStats", "nReturned").Int64OK(); !ok || returned != 2 {
+			t.Fatalf("explain nReturned=%d ok=%v want 2", returned, ok)
+		}
+	})
+}
+
+func TestMongoBorrowedScanRefreshesStaleTemplateV1Decoder(t *testing.T) {
+	server := newMongoCompatibilityMatrixServer(t)
+	server.DefaultCollectionOptions = collections.CollectionOptions{
+		DocumentFormat: collections.DocumentFormatTemplateV1,
+	}
+
+	assertOK(t, serveCommand(t, server, 1, bson.D{
+		{Key: "insert", Value: "tpl_scan"},
+		{Key: "documents", Value: bson.A{
+			bson.D{{Key: "_id", Value: "d1"}, {Key: "name", Value: "alpha"}},
+		}},
+		{Key: "$db", Value: "app"},
+	}))
+
+	col, err := server.Collections.OpenCollection("app.tpl_scan")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	meta := col.MetaView()
+	if meta.Options.DocumentFormat != collections.DocumentFormatTemplateV1 {
+		t.Fatalf("format=%v want DocumentFormatTemplateV1", meta.Options.DocumentFormat)
+	}
+
+	// Capture decoder BEFORE a concurrent write introduces a new TemplateV1 schema.
+	decoder, err := newFindDocumentDecoder(col, meta.Options.DocumentFormat)
+	if err != nil {
+		t.Fatalf("newFindDocumentDecoder: %v", err)
+	}
+	defer func() { _ = decoder.Close() }()
+
+	assertOK(t, serveCommand(t, server, 2, bson.D{
+		{Key: "insert", Value: "tpl_scan"},
+		{Key: "documents", Value: bson.A{
+			bson.D{{Key: "_id", Value: "d2"}, {Key: "name", Value: "beta"}, {Key: "brand_new_field", Value: "gamma"}},
+		}},
+		{Key: "$db", Value: "app"},
+	}))
+
+	// 1. WithoutStats path must refresh the stale materializer and succeed.
+	docs, ok, err := server.findUnsortedScanDocumentsWithoutStats(col, meta, decoder, findPlan{})
+	if err != nil {
+		t.Fatalf("findUnsortedScanDocumentsWithoutStats: %v", err)
+	}
+	if !ok {
+		t.Fatalf("findUnsortedScanDocumentsWithoutStats ok=false want true")
+	}
+	gotIDs := make([]string, 0, len(docs))
+	for _, doc := range docs {
+		gotIDs = append(gotIDs, bson.Raw(doc).Lookup("_id").StringValue())
+	}
+	sort.Strings(gotIDs)
+	assertIDSliceEqual(t, gotIDs, []string{"d1", "d2"})
+
+	// 2. WithStats path must also refresh cleanly without double-counting stats.
+	stats := &findExecutionStats{}
+	docsWithStats, ok, err := server.findUnsortedScanDocumentsWithStats(col, meta, decoder, findPlan{stats: stats})
+	if err != nil {
+		t.Fatalf("findUnsortedScanDocumentsWithStats: %v", err)
+	}
+	if !ok {
+		t.Fatalf("findUnsortedScanDocumentsWithStats ok=false want true")
+	}
+	gotStatsIDs := make([]string, 0, len(docsWithStats))
+	for _, doc := range docsWithStats {
+		gotStatsIDs = append(gotStatsIDs, bson.Raw(doc).Lookup("_id").StringValue())
+	}
+	sort.Strings(gotStatsIDs)
+	assertIDSliceEqual(t, gotStatsIDs, []string{"d1", "d2"})
+	if stats.candidatesExamined != 2 {
+		t.Fatalf("candidatesExamined=%d want 2 (no double-counting across retry)", stats.candidatesExamined)
+	}
+	if stats.stage != "bounded_scan" {
+		t.Fatalf("stage=%q want bounded_scan", stats.stage)
+	}
 }

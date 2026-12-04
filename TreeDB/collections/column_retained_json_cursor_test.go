@@ -182,6 +182,7 @@ func TestColumnRetainedSemanticStreamV1JSONCursorMissingNullAndIntegratedBlockEq
 	if !iter.Valid() {
 		t.Fatal("cursor-integrated semantic block table is empty")
 	}
+	blockKey := append([]byte(nil), iter.UnsafeKey()...)
 	stored := iter.UnsafeValue()
 	if !bytes.Equal(stored, oracleBlock) {
 		t.Fatalf("integrated stored block differs\ncollector=%x\ncursor=%x", oracleBlock, stored)
@@ -192,9 +193,11 @@ func TestColumnRetainedSemanticStreamV1JSONCursorMissingNullAndIntegratedBlockEq
 	if err := iter.Error(); err != nil {
 		t.Fatalf("iterate cursor-integrated semantic block table: %v", err)
 	}
-	hash := sha256.Sum256(oracleBlock)
+	if len(blockKey) != columnRetainedSemanticStreamV2BlockKeySize {
+		t.Fatalf("cursor-integrated block key len=%d want %d", len(blockKey), columnRetainedSemanticStreamV2BlockKeySize)
+	}
 	for row, locator := range prepared.documents {
-		want := encodeColumnRetainedSemanticStreamV1Locator(hash[:], uint64(row))
+		want := encodeColumnRetainedSemanticStreamV1Locator(blockKey, uint64(row))
 		if !bytes.Equal(locator, want) {
 			t.Fatalf("row %d locator=%x want=%x", row, locator, want)
 		}
@@ -579,6 +582,7 @@ func columnRetainedSemanticStreamV1RequirePreparedCursorMatchesCollector(t *test
 	if !iter.Valid() {
 		t.Fatal("prepared semantic block table is empty")
 	}
+	blockKey := append([]byte(nil), iter.UnsafeKey()...)
 	if got := iter.UnsafeValue(); !bytes.Equal(got, oracleBlock) {
 		t.Fatalf("prepared stored block differs\ncollector=%x\ncursor=%x", oracleBlock, got)
 	}
@@ -588,9 +592,11 @@ func columnRetainedSemanticStreamV1RequirePreparedCursorMatchesCollector(t *test
 	if err := iter.Error(); err != nil {
 		t.Fatalf("iterate prepared semantic block table: %v", err)
 	}
-	hash := sha256.Sum256(oracleBlock)
+	if len(blockKey) != columnRetainedSemanticStreamV2BlockKeySize {
+		t.Fatalf("prepared block key len=%d want %d", len(blockKey), columnRetainedSemanticStreamV2BlockKeySize)
+	}
 	for row, locator := range prepared.documents {
-		want := encodeColumnRetainedSemanticStreamV1Locator(hash[:], uint64(row))
+		want := encodeColumnRetainedSemanticStreamV1Locator(blockKey, uint64(row))
 		if !bytes.Equal(locator, want) {
 			t.Fatalf("prepared row %d locator=%x want=%x", row, locator, want)
 		}

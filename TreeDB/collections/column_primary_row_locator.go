@@ -254,6 +254,83 @@ func buildColumnPrimaryRowLocatorTableWithOptions(plan ColumnPublishPlan, docume
 	return table, nil
 }
 
+type columnPrimaryRowLocatorWaveWindow struct {
+	generation        uint64
+	appliedCommandLSN uint64
+	hasRange          bool
+	rangeValue        columnPrimaryRowLocatorRange
+	firstKey          []byte
+	lastKey           []byte
+	documents         []columnWriteDocument
+}
+
+func buildColumnPrimaryRowLocatorTableForCompactionWave(windows []columnPrimaryRowLocatorWaveWindow, opts columnPrimaryRowLocatorBuildOptions) (memtable.Table, error) {
+	totalEntries := len(opts.supersededGenerations)
+	totalIDBytes := 0
+	plainLocators := 0
+	for _, w := range windows {
+		if w.hasRange {
+			totalEntries++
+			continue
+		}
+		totalEntries += len(w.documents)
+		for row, doc := range w.documents {
+			if len(doc.ID) == 0 {
+				return nil, fmt.Errorf("collections: row locator gen %d row %d missing document id", w.generation, row)
+			}
+			totalIDBytes += len(doc.ID)
+			if doc.preserved == nil {
+				plainLocators++
+			}
+		}
+	}
+	table := newCollectionRunTable(totalEntries)
+	if len(opts.supersededGenerations) > 0 {
+		if err := deleteSupersededColumnPrimaryRowLocatorRanges(table, opts.snap, opts.roots, opts.supersededGenerations); err != nil {
+			return nil, err
+		}
+	}
+	var idSlab []byte
+	if totalIDBytes > 0 {
+		idSlab = make([]byte, totalIDBytes)
+	}
+	idOffset := 0
+	var locSlab []byte
+	if plainLocators > 0 {
+		locSlab = make([]byte, plainLocators*columnPrimaryRowLocatorValueSize)
+	}
+	locOffset := 0
+	for _, w := range windows {
+		if w.hasRange {
+			setCollectionRunValue(table, encodeColumnPrimaryRowLocatorRangeKey(w.lastKey), encodeColumnPrimaryRowLocatorRangeValue(w.rangeValue))
+			continue
+		}
+		for row, doc := range w.documents {
+			idEnd := idOffset + len(doc.ID)
+			idCopy := idSlab[idOffset:idEnd:idEnd]
+			copy(idCopy, doc.ID)
+			idOffset = idEnd
+			if isColumnPrimaryRowLocatorRangeKey(idCopy) && opts.snap != nil && len(opts.roots) > 0 {
+				if _, colErr := expandCollidingColumnPrimaryRowLocatorRange(table, opts.snap, opts.roots, idCopy); colErr != nil {
+					return nil, colErr
+				}
+			}
+			ref := DocumentRowRef{Generation: w.generation, PartID: columnPhysicalRowAssetPartID, RowIndex: row, AppliedCommandLSN: w.appliedCommandLSN}
+			var encoded []byte
+			if doc.preserved != nil {
+				encoded = encodeColumnMetadataRowLocator(ref, *doc.preserved)
+			} else {
+				locEnd := locOffset + columnPrimaryRowLocatorValueSize
+				encoded = encodeColumnPrimaryRowLocatorInto(locSlab[locOffset:locEnd:locEnd], ref)
+				locOffset = locEnd
+			}
+			setCollectionRunValue(table, idCopy, encoded)
+		}
+	}
+	table.Freeze()
+	return table, nil
+}
+
 func closeColumnPrimaryRowLocatorDelta(delta backenddb.OrderedRootDeltaPublishInput) {
 	if delta.Iter != nil {
 		_ = delta.Iter.Close()

@@ -690,9 +690,6 @@ func columnAggregateMetadataEntrySetWorkerCount(entrySets int) int {
 		return 1
 	}
 	workers := runtime.GOMAXPROCS(0)
-	if workers > 8 {
-		workers = 8
-	}
 	if workers > entrySets {
 		workers = entrySets
 	}

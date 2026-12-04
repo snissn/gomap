@@ -172,12 +172,34 @@ func (s *GroupRoutedSubmitter) submitCommandEntryV1(ctx context.Context, entry [
 	if s.catalogRouteValidator == nil {
 		return SubmitResultV1{}, errors.Join(ErrInvalidSubmitter, fmt.Errorf("replicated catalog route validator is unavailable"))
 	}
-	if err := s.catalogRouteValidator.ValidateCatalogRouteMetadata(ctx, cloneRequestMetadataV1(metadata)); err != nil {
+	if err := s.catalogRouteValidator.ValidateCatalogRouteMetadata(ctx, metadata); err != nil {
 		return SubmitResultV1{}, err
 	}
 	submitter, ok := s.registry.Lookup(target.GroupID)
 	if !ok {
 		return SubmitResultV1{}, errors.Join(ErrRouteTargetUnknown, routeErrorWithMetadata(metadata, "route group %q is not configured locally", target.GroupID))
+	}
+	if metadata.HasExpectedCatalogVersion {
+		delegatesToOwner := false
+		if delegator, ok := submitter.(RemoteCatalogVersionValidatingSubmitter); ok && delegator.DelegatesCatalogVersionValidationToOwner() {
+			delegatesToOwner = true
+		}
+		if !delegatesToOwner {
+			provider, ok := submitter.(CatalogVersionProvider)
+			if !ok {
+				return SubmitResultV1{}, ErrMissingCatalogVersion
+			}
+			currentVersion, hasVersion, verErr := provider.CurrentCatalogVersion(ctx)
+			if verErr != nil {
+				return SubmitResultV1{}, errors.Join(ErrMissingCatalogVersion, verErr)
+			}
+			if !hasVersion {
+				return SubmitResultV1{}, ErrMissingCatalogVersion
+			}
+			if currentVersion != metadata.ExpectedCatalogVersion {
+				return SubmitResultV1{}, errors.Join(ErrCatalogVersionMismatch, fmt.Errorf("group %q catalog version %d does not match expected %d", target.GroupID, currentVersion, metadata.ExpectedCatalogVersion))
+			}
+		}
 	}
 	if preCommit != nil {
 		atomicSubmitter, ok := submitter.(CommandSubmitterWithPreCommitV1)
@@ -305,4 +327,11 @@ func routeDispatchTargetFromMetadata(metadata raftentry.RequestMetadataV1) (rout
 		return routeDispatchTarget{}, errors.Join(ErrRouteTargetUnsupported, fmt.Errorf("cluster route shape %q is not supported", metadata.ClusterRouteShape))
 	}
 	return routeDispatchTarget{GroupID: GroupID(metadata.ClusterRouteGroupID)}, nil
+}
+
+// RemoteCatalogVersionValidatingSubmitter is implemented by remote forwarding
+// submitters that route requests to the authoritative owning group leader where
+// SingleGroupSubmitter enforces metadata.ExpectedCatalogVersion.
+type RemoteCatalogVersionValidatingSubmitter interface {
+	DelegatesCatalogVersionValidationToOwner() bool
 }

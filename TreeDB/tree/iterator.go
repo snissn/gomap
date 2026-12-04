@@ -33,13 +33,14 @@ const (
 )
 
 type iteratorReusableBuffers struct {
-	stack          []CursorItem
-	prefetchPtrs   []page.ValuePtr
-	prefetchKeys   [][]byte
-	prefetchVals   [][]byte
-	ptrScratch     []byte
-	leafRefScratch []byte
-	keyScratch     []byte
+	stack              []CursorItem
+	prefetchPtrs       []page.ValuePtr
+	prefetchKeys       [][]byte
+	prefetchVals       [][]byte
+	prefetchKeyScratch []byte
+	ptrScratch         []byte
+	leafRefScratch     []byte
+	keyScratch         []byte
 }
 
 func retainSliceCap[T any](s []T, maxCap int) []T {
@@ -386,19 +387,20 @@ type Iterator struct {
 	slabKeyAppender   slabUnsafeKeyAppender
 	slabKeyBatcher    slabUnsafeKeyBatchAppender
 
-	prefetchRef       page.ChildRef
-	prefetchStart     int
-	prefetchLen       int
-	prefetchStep      int
-	prefetchPtrs      []page.ValuePtr
-	prefetchKeys      [][]byte
-	prefetchVals      [][]byte
-	prefetchArmed     bool
-	mode              IteratorMode
-	includeTombstones bool
-	reverse           bool
-	emptyDomain       bool
-	verifyAlways      bool
+	prefetchRef        page.ChildRef
+	prefetchStart      int
+	prefetchLen        int
+	prefetchStep       int
+	prefetchPtrs       []page.ValuePtr
+	prefetchKeys       [][]byte
+	prefetchVals       [][]byte
+	prefetchKeyScratch []byte
+	prefetchArmed      bool
+	mode               IteratorMode
+	includeTombstones  bool
+	reverse            bool
+	emptyDomain        bool
+	verifyAlways       bool
 }
 
 const (
@@ -444,13 +446,14 @@ func normalizeIteratorMode(mode IteratorMode) IteratorMode {
 
 func (it *Iterator) captureReusableBuffers() iteratorReusableBuffers {
 	return iteratorReusableBuffers{
-		stack:          it.stack,
-		prefetchPtrs:   it.prefetchPtrs,
-		prefetchKeys:   it.prefetchKeys,
-		prefetchVals:   it.prefetchVals,
-		ptrScratch:     it.ptrScratch,
-		leafRefScratch: it.leafRefScratch,
-		keyScratch:     it.leafState.keyScratch,
+		stack:              it.stack,
+		prefetchPtrs:       it.prefetchPtrs,
+		prefetchKeys:       it.prefetchKeys,
+		prefetchVals:       it.prefetchVals,
+		prefetchKeyScratch: it.prefetchKeyScratch,
+		ptrScratch:         it.ptrScratch,
+		leafRefScratch:     it.leafRefScratch,
+		keyScratch:         it.leafState.keyScratch,
 	}
 }
 
@@ -462,6 +465,7 @@ func (it *Iterator) trimReusableBuffers() iteratorReusableBuffers {
 	buf.prefetchPtrs = retainSliceCap(it.prefetchPtrs, iteratorPoolMaxPrefetchCap)
 	buf.prefetchKeys = retainSliceCap(it.prefetchKeys, iteratorPoolMaxPrefetchCap)
 	buf.prefetchVals = retainSliceCap(it.prefetchVals, iteratorPoolMaxPrefetchCap)
+	buf.prefetchKeyScratch = retainSliceCap(it.prefetchKeyScratch, iteratorPoolMaxScratchBytes)
 	buf.ptrScratch = retainSliceCap(it.ptrScratch, iteratorPoolMaxScratchBytes)
 	buf.leafRefScratch = retainSliceCap(it.leafRefScratch, page.PageSize)
 	buf.keyScratch = retainSliceCap(it.leafState.keyScratch, iteratorPoolMaxScratchBytes)
@@ -477,6 +481,7 @@ func (it *Iterator) installReusableBuffers(buf iteratorReusableBuffers) {
 	it.prefetchPtrs = buf.prefetchPtrs[:0]
 	it.prefetchKeys = buf.prefetchKeys[:0]
 	it.prefetchVals = buf.prefetchVals[:0]
+	it.prefetchKeyScratch = buf.prefetchKeyScratch[:0]
 	it.ptrScratch = buf.ptrScratch[:0]
 	it.leafRefScratch = buf.leafRefScratch[:0]
 	it.leafState.keyScratch = buf.keyScratch[:0]
@@ -1385,6 +1390,15 @@ func (it *Iterator) prefetchPointerRun() bool {
 	needsKeys := it.slabKeyBatcher != nil || it.slabKeyAppender != nil || it.slabKeyReader != nil
 	needsBoundsKey := (!it.reverse && it.end != nil) || (it.reverse && it.start != nil)
 
+	// Reconstruct lookahead keys on an isolated Node view backed by
+	// it.prefetchKeyScratch so prefix-compressed key decoding never overwrites
+	// top.Node's key scratch backing it.currKey / UnsafeKey().
+	var prefetchNode node.Node
+	if needsKeys || needsBoundsKey {
+		node.InitNodeView(&prefetchNode, top.Node.Data())
+		prefetchNode.SetKeyScratch(it.prefetchKeyScratch)
+	}
+
 	limit := iteratorPointerBatchMax
 	var firstPtr page.ValuePtr
 	for idx := top.Index; idx >= 0 && idx < count; idx += step {
@@ -1398,11 +1412,14 @@ func (it *Iterator) prefetchPointerRun() bool {
 			err   error
 		)
 		if needsKeys || needsBoundsKey {
-			key, _, ptr, flags, err = top.Node.GetLeafEntryView(uint16(idx))
+			key, _, ptr, flags, err = prefetchNode.GetLeafEntryView(uint16(idx))
 		} else {
 			_, ptr, flags, err = top.Node.GetLeafValueView(uint16(idx))
 		}
 		if err != nil {
+			if needsKeys || needsBoundsKey {
+				it.prefetchKeyScratch = prefetchNode.TakeKeyScratch()
+			}
 			it.err = err
 			it.valid = false
 			it.resetPointerPrefetch()
@@ -1410,22 +1427,13 @@ func (it *Iterator) prefetchPointerRun() bool {
 		}
 		if needsBoundsKey {
 			if !it.reverse && it.end != nil && compareTreeKey(key, it.end) >= 0 {
-				if len(it.prefetchPtrs) == 0 {
-					return false
-				}
 				break
 			}
 			if it.reverse && it.start != nil && compareTreeKey(key, it.start) < 0 {
-				if len(it.prefetchPtrs) == 0 {
-					return false
-				}
 				break
 			}
 		}
 		if flags&node.FlagPointer == 0 || flags&node.FlagTombstone != 0 {
-			if len(it.prefetchPtrs) == 0 {
-				return false
-			}
 			break
 		}
 		if len(it.prefetchPtrs) == 0 {
@@ -1442,6 +1450,9 @@ func (it *Iterator) prefetchPointerRun() bool {
 			// leaves; copy so batched key-aware pointer reads see stable bytes.
 			it.prefetchKeys = append(it.prefetchKeys, append([]byte(nil), key...))
 		}
+	}
+	if needsKeys || needsBoundsKey {
+		it.prefetchKeyScratch = prefetchNode.TakeKeyScratch()
 	}
 
 	// Keep isolated pointers on the single-read path.

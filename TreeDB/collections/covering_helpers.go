@@ -1,6 +1,7 @@
 package collections
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"errors"
@@ -202,6 +203,16 @@ func (c *Collection) CountDocuments(ctx context.Context, filter DocumentFilter, 
 	var jsonScratch []byte
 	var res CountResult
 
+	if len(filter.Or) > 0 {
+		scanCap := maxScan
+		if scanCap <= 0 {
+			scanCap = math.MaxInt
+		}
+		if branches, allEmpty, ok := planFilterIndexUnion(meta, filter, scanCap); ok {
+			return c.countDocumentsByIndexUnion(ctx, meta, format, compiledFilter, mat, &jsonScratch, branches, allEmpty, opts.Limit, maxScan)
+		}
+	}
+
 	if idx, rangeOpts, empty, ok := c.planIndexRangeForFilter(meta, filter, maxScan); ok {
 		if empty {
 			return CountResult{}, nil
@@ -246,7 +257,7 @@ func (c *Collection) CountDocuments(ctx context.Context, filter DocumentFilter, 
 	if maxScan > 0 {
 		limit = maxScan + 1
 	}
-	_, err = c.ScanDocumentsFunc(limit, func(rec DocumentRecord) (bool, error) {
+	_, err = c.ScanBorrowedDocumentsFunc(limit, func(rec BorrowedDocumentRecord) (bool, error) {
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
@@ -304,6 +315,18 @@ func (c *Collection) ScanDocumentsByFilter(ctx context.Context, filter DocumentF
 
 	meta := c.currentMeta()
 	format := normalizedDocumentFormat(meta.Options.DocumentFormat)
+	if len(filter.Or) == 0 {
+		if idx, rangeOpts, empty, ok := planFilterIndexScan(meta, filter, scanCap); ok {
+			return c.scanDocumentsByIndexPlan(ctx, meta, format, compiledFilter, idx, rangeOpts, empty, maxResults, scanCap)
+		}
+	} else {
+		if branches, allEmpty, ok := planFilterIndexUnion(meta, filter, scanCap); ok {
+			return c.scanDocumentsByIndexUnion(ctx, meta, format, compiledFilter, branches, allEmpty, maxResults, scanCap)
+		}
+		if idx, rangeOpts, empty, ok := planFilterIndexScan(meta, filter, scanCap); ok {
+			return c.scanDocumentsByIndexPlan(ctx, meta, format, compiledFilter, idx, rangeOpts, empty, maxResults, scanCap)
+		}
+	}
 	var mat *StoredDocumentJSONMaterializer
 	if format == DocumentFormatTemplateV1 {
 		var err error
@@ -320,7 +343,7 @@ func (c *Collection) ScanDocumentsByFilter(ctx context.Context, filter DocumentF
 	}
 	out := make([]DocumentRecord, 0, initialCap)
 	reachedLimit := false
-	scanTruncated, err := c.ScanDocumentsFunc(scanCap, func(rec DocumentRecord) (bool, error) {
+	scanTruncated, err := c.ScanBorrowedDocumentsFunc(scanCap, func(rec BorrowedDocumentRecord) (bool, error) {
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
@@ -331,7 +354,10 @@ func (c *Collection) ScanDocumentsByFilter(ctx context.Context, filter DocumentF
 		if !ok {
 			return true, nil
 		}
-		out = append(out, rec)
+		out = append(out, DocumentRecord{
+			ID:       bytes.Clone(rec.ID),
+			Document: bytes.Clone(rec.Document),
+		})
 		if maxResults > 0 && len(out) >= maxResults {
 			reachedLimit = true
 			return false, nil

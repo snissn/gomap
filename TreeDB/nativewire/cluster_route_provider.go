@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/snissn/gomap/TreeDB/internal/raftcluster"
+	"github.com/snissn/gomap/TreeDB/internal/raftentry"
 	"github.com/snissn/gomap/TreeDB/internal/raftplacement"
 )
 
@@ -74,6 +75,16 @@ func NewCatalogMetaClusterRouteProvider(
 		return CatalogMetaClusterRouteProvider{}, errors.New("nativewire: replicated catalog meta authority, proof provider, and linearizable read fence are required")
 	}
 	return CatalogMetaClusterRouteProvider{authority: authority, proof: proof, readFence: readFence}, nil
+}
+
+// ValidateCatalogRouteMetadata validates request-scoped placement epoch/digest
+// and route metadata directly against the locally applied replicated catalog
+// authority without extra heap allocations.
+func (p CatalogMetaClusterRouteProvider) ValidateCatalogRouteMetadata(ctx context.Context, metadata raftentry.RequestMetadataV1) error {
+	if p.authority == nil {
+		return raftplacement.ErrCatalogMetaUnavailable
+	}
+	return p.authority.ValidateCatalogRouteMetadata(ctx, metadata)
 }
 
 func (p CatalogMetaClusterRouteProvider) ClusterRoute(ctx context.Context, request ClusterRouteRequest) (ClusterRouteTarget, error) {

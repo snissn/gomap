@@ -288,6 +288,67 @@ func (v *CollectionReadView) VisitIndexValueIDs(indexName string, value any, vis
 	return nil
 }
 
+// VisitIndexRangeIDs visits document IDs in the captured scalar index within
+// opts. IDs are borrowed until the callback returns. Returning (false, nil)
+// stops the scan without error; callback errors stop the scan and are
+// returned. A missing index returns ErrIndexNotFound.
+func (v *CollectionReadView) VisitIndexRangeIDs(indexName string, opts IndexRangeOptions, visit func([]byte) (bool, error)) (bool, error) {
+	if v != nil && v.nativeRead != nil {
+		if v.closed {
+			return false, backenddb.ErrClosed
+		}
+		if visit == nil {
+			return false, errors.New("collections: nil index range callback")
+		}
+		return v.nativeRead.visitIndexRangeIDs(indexName, opts, visit)
+	}
+	if err := v.validateOpen(); err != nil {
+		return false, err
+	}
+	if visit == nil {
+		return false, errors.New("collections: nil index range callback")
+	}
+	if err := ValidateIndexName(indexName); err != nil {
+		return false, err
+	}
+	if opts.Limit < 0 {
+		return false, errors.New("collections: index range limit cannot be negative")
+	}
+	if opts.Desc {
+		return false, errors.New("collections: descending index range scans are not supported")
+	}
+	endForegroundRead := v.beginForegroundRead()
+	defer endForegroundRead()
+	secIdx, ok := v.catalog.secondaryIndex(indexName)
+	if !ok {
+		return false, fmt.Errorf("%w: index %q not found", ErrIndexNotFound, indexName)
+	}
+	idx := secIdx.def
+	if orderedBSONIndexRequiresCompoundRangeAPI(idx) {
+		return false, errors.New("collections: compound or descending BSON v2 indexes require FindByCompoundIndexRange")
+	}
+	var startBuf [128]byte
+	var endBuf [128]byte
+	start, end, _, _, empty, err := indexRangeScanBoundsInto(idx.ValueType, opts, startBuf[:0], endBuf[:0])
+	if err != nil {
+		return false, err
+	}
+	if empty {
+		return false, nil
+	}
+	persistedIt, err := collectionIteratorAtCatalogRoot(v.snapshot, v.catalog, secIdx.rootName, start, end, true)
+	if err != nil {
+		return false, err
+	}
+	if persistedIt != nil {
+		defer func() { _ = persistedIt.Close() }()
+	}
+	return scanMergedCollectionIndexIDsWithOptionsAndDirection(nil, persistedIt, idx.ValueType, opts.Limit, false, scanMergedCollectionIndexIDOptions{
+		CloneDocumentID:  false,
+		DedupeDocumentID: secIdx.dedupeDocIDs,
+	}, visit)
+}
+
 // OpenCollectionReadView opens a snapshot-bound document materializer. Buffered
 // writes are flushed before the snapshot is acquired so the view matches normal
 // Collection.Get visibility at open time; later writes are not visible through
