@@ -250,7 +250,7 @@ func bsonCoreValueToQueryValue(rv bsoncore.Value, arena *ByteArena) (Value, erro
 		}
 		return ObjectValue(kv), nil
 	default:
-		return NullValue(), nil
+		return Value{}, fmt.Errorf("%w: unsupported BSON type %s", ErrUnsupportedPlan, rv.Type)
 	}
 }
 

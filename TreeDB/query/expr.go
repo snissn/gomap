@@ -1217,6 +1217,9 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 			return Value{}, err
 		}
 		if v.Kind != KindArray {
+			if semantics == NullSemanticsMongo {
+				return Value{}, fmt.Errorf("The argument to $size must be an array, but was of type: %s", v.Kind)
+			}
 			return NullValue(), nil
 		}
 		return Int64Value(int64(len(v.Elems))), nil

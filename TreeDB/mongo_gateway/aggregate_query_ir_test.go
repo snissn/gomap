@@ -3210,3 +3210,78 @@ func TestMongoGatewayAggregateReviewFixesRound19(t *testing.T) {
 		}
 	})
 }
+
+func TestMongoGatewayAggregateReviewFixesRound20(t *testing.T) {
+	_, client, cleanup := startOfficialDriverServerWithOptions(t, collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	// 1. $lookup over foreign BSON doc with unsupported Decimal128/Timestamp fails explicitly instead of silently coercing to null.
+	t.Run("RejectUnsupportedForeignBSONTypeInLookup", func(t *testing.T) {
+		orders := client.Database("r20agg").Collection("orders")
+		items := client.Database("r20agg").Collection("items")
+		if _, err := orders.InsertOne(ctx, bson.D{{Key: "_id", Value: "o1"}, {Key: "sku", Value: "s1"}}); err != nil {
+			t.Fatalf("InsertOne order: %v", err)
+		}
+		dec, err := bson.ParseDecimal128("12.34")
+		if err != nil {
+			t.Fatalf("ParseDecimal128: %v", err)
+		}
+		if _, err := items.InsertOne(ctx, bson.D{{Key: "_id", Value: "i1"}, {Key: "sku", Value: "s1"}, {Key: "price", Value: dec}}); err != nil {
+			t.Fatalf("InsertOne item: %v", err)
+		}
+		cur, err := orders.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$lookup", Value: bson.D{
+				{Key: "from", Value: "items"},
+				{Key: "localField", Value: "sku"},
+				{Key: "foreignField", Value: "sku"},
+				{Key: "as", Value: "joined"},
+			}}},
+		})
+		if err == nil {
+			var rows []bson.M
+			err = cur.All(ctx, &rows)
+		}
+		if err == nil {
+			t.Fatalf("expected error for unsupported Decimal128 in $lookup foreign doc, got nil")
+		}
+	})
+
+	// 2. Dotted $unwind includeArrayIndex is explicitly rejected.
+	t.Run("RejectDottedIncludeArrayIndex", func(t *testing.T) {
+		coll := client.Database("r20agg").Collection("unw")
+		if _, err := coll.InsertOne(ctx, bson.D{{Key: "_id", Value: "1"}, {Key: "tags", Value: bson.A{"a", "b"}}}); err != nil {
+			t.Fatalf("InsertOne: %v", err)
+		}
+		if _, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$unwind", Value: bson.D{
+				{Key: "path", Value: "$tags"},
+				{Key: "includeArrayIndex", Value: "meta.index"},
+			}}},
+		}); err == nil {
+			t.Fatalf("expected error for dotted includeArrayIndex, got nil")
+		}
+	})
+
+	// 3. $size rejects non-array (scalar, null, missing) operands under Mongo semantics.
+	t.Run("RejectNonArraySizeOperand", func(t *testing.T) {
+		coll := client.Database("r20agg").Collection("sz")
+		if _, err := coll.InsertOne(ctx, bson.D{{Key: "_id", Value: "1"}, {Key: "k", Value: int32(1)}, {Key: "n", Value: nil}}); err != nil {
+			t.Fatalf("InsertOne: %v", err)
+		}
+		for _, field := range []string{"$k", "$n", "$missing"} {
+			cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+				{{Key: "$project", Value: bson.D{{Key: "sz", Value: bson.D{{Key: "$size", Value: field}}}}}},
+			})
+			if err == nil {
+				var rows []bson.M
+				err = cur.All(ctx, &rows)
+			}
+			if err == nil {
+				t.Fatalf("expected error for $size on non-array %s, got nil", field)
+			}
+		}
+	})
+}

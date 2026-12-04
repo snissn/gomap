@@ -1040,6 +1040,9 @@ func parseUnwindStage(val bson.RawValue) (*query.UnnestSpec, error) {
 			if !ok || s == "" || strings.HasPrefix(s, "$") {
 				return nil, errors.New("Mongo gateway aggregate $unwind.includeArrayIndex must be a non-empty field name")
 			}
+			if strings.Contains(s, ".") {
+				return nil, fmt.Errorf("Mongo gateway aggregate $unwind does not support dotted includeArrayIndex %q", s)
+			}
 			spec.IndexAlias = s
 		default:
 			return nil, fmt.Errorf("Mongo gateway aggregate $unwind does not support option %q", elem.Key())
