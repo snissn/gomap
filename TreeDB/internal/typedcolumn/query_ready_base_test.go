@@ -808,3 +808,34 @@ func TestQueryReadyBaseGenerationRejectsBitFlipsAndLegacyVersion(t *testing.T) {
 		}
 	})
 }
+
+func TestValidateQueryReadyBasePartStructuresVerifiedSkipsCRCOnly(t *testing.T) {
+	image, _ := queryReadyBaseVariableWidthImage(t, 722, 16, 8, 4)
+
+	t.Run("skips section crc32 while full validator rejects", func(t *testing.T) {
+		corrupt := cloneColumnPartImageBytes(image)
+		_, valuesSection, ok := corrupt.columnOffsetsListSections("opaque")
+		if !ok || valuesSection.Length == 0 {
+			t.Fatal("missing opaque values section")
+		}
+		corrupt.Bytes[valuesSection.Offset] ^= 0x01
+		if err := validateQueryReadyBasePartStructures(corrupt); err == nil || !strings.Contains(err.Error(), "checksum=") {
+			t.Fatalf("validateQueryReadyBasePartStructures err=%v want section checksum mismatch", err)
+		}
+		if err := validateQueryReadyBasePartStructuresVerified(corrupt); err != nil {
+			t.Fatalf("validateQueryReadyBasePartStructuresVerified unexpected err=%v", err)
+		}
+	})
+
+	t.Run("still enforces structural invariants", func(t *testing.T) {
+		corrupt := cloneColumnPartImageBytes(image)
+		offsetsSection, _, ok := corrupt.columnOffsetsListSections("opaque")
+		if !ok {
+			t.Fatal("missing opaque offsets section")
+		}
+		binary.LittleEndian.PutUint64(corrupt.Bytes[offsetsSection.Offset+2*8:], 0)
+		if err := validateQueryReadyBasePartStructuresVerified(corrupt); err == nil || !strings.Contains(err.Error(), "before previous") {
+			t.Fatalf("validateQueryReadyBasePartStructuresVerified err=%v want non-monotonic offset rejection", err)
+		}
+	})
+}
