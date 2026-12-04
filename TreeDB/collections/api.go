@@ -473,9 +473,7 @@ type Collection struct {
 	catalogSystemRoot                    uint64
 	catalog                              *collectionCatalog
 	catalogCache                         atomic.Pointer[cachedCollectionCatalog]
-	semanticStreamBlockIDMu              sync.Mutex
-	semanticStreamBlockIDSeeded          atomic.Bool
-	nextSemanticStreamBlockID            atomic.Uint64
+	semanticStreamBlockIDFallback        semanticStreamBlockIDAllocatorState
 	insertStatsMu                        sync.RWMutex
 	lastInsertStats                      *CollectionInsertStats
 	updateStatsMu                        sync.RWMutex

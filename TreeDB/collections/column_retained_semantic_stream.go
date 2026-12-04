@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -1016,7 +1017,29 @@ func (c *Collection) auditRetainedSemanticStreamV1BlockLayoutPathsAtSnapshot(sna
 	return paths, nil
 }
 
+type semanticStreamBlockIDAllocatorState struct {
+	mu     sync.Mutex
+	seeded atomic.Bool
+	next   atomic.Uint64
+}
+
 type columnRetainedSemanticStreamBlockIDAllocator func(count int) (uint64, error)
+
+func (c *Collection) semanticStreamBlockIDState() *semanticStreamBlockIDAllocatorState {
+	if c == nil {
+		return nil
+	}
+	if c.writeDomain != nil && c.writeDomain.schemaCoordinator != nil {
+		return &c.writeDomain.schemaCoordinator.semanticStreamBlockIDs
+	}
+	if c.nativeSchemaCoordinator != nil {
+		return &c.nativeSchemaCoordinator.semanticStreamBlockIDs
+	}
+	if coord := collectionSchemaCoordinatorForDBCollection(c.db, c.name); coord != nil {
+		return &coord.semanticStreamBlockIDs
+	}
+	return &c.semanticStreamBlockIDFallback
+}
 
 func (c *Collection) semanticStreamBlockIDAllocator(snap *backenddb.Snapshot, catalog *collectionCatalog) columnRetainedSemanticStreamBlockIDAllocator {
 	if c == nil {
@@ -1031,26 +1054,30 @@ func (c *Collection) allocateSemanticStreamBlockIDs(snap *backenddb.Snapshot, ca
 	if count <= 0 {
 		return 0, nil
 	}
-	if err := c.ensureSemanticStreamBlockIDSeeded(snap, catalog); err != nil {
+	state := c.semanticStreamBlockIDState()
+	if state == nil {
+		return 0, nil
+	}
+	if err := c.ensureSemanticStreamBlockIDSeeded(state, snap, catalog); err != nil {
 		return 0, err
 	}
-	end := c.nextSemanticStreamBlockID.Add(uint64(count))
+	end := state.next.Add(uint64(count))
 	return end - uint64(count) + 1, nil
 }
 
-func (c *Collection) ensureSemanticStreamBlockIDSeeded(snap *backenddb.Snapshot, catalog *collectionCatalog) error {
-	if c == nil || c.semanticStreamBlockIDSeeded.Load() {
+func (c *Collection) ensureSemanticStreamBlockIDSeeded(state *semanticStreamBlockIDAllocatorState, snap *backenddb.Snapshot, catalog *collectionCatalog) error {
+	if c == nil || state == nil || state.seeded.Load() {
 		return nil
 	}
-	c.semanticStreamBlockIDMu.Lock()
-	defer c.semanticStreamBlockIDMu.Unlock()
-	if c.semanticStreamBlockIDSeeded.Load() {
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if state.seeded.Load() {
 		return nil
 	}
 	var ownedSnap *backenddb.Snapshot
 	if snap == nil || catalog == nil {
 		if c.db == nil {
-			c.semanticStreamBlockIDSeeded.Store(true)
+			state.seeded.Store(true)
 			return nil
 		}
 		ownedSnap = c.db.AcquireSnapshot()
@@ -1087,8 +1114,8 @@ func (c *Collection) ensureSemanticStreamBlockIDSeeded(snap *backenddb.Snapshot,
 			return err
 		}
 	}
-	c.nextSemanticStreamBlockID.Store(maxID)
-	c.semanticStreamBlockIDSeeded.Store(true)
+	state.next.Store(maxID)
+	state.seeded.Store(true)
 	return nil
 }
 

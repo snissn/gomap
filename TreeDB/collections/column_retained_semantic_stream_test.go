@@ -402,6 +402,146 @@ func TestColumnRetainedSemanticStreamV2MultiBlockClusteredLosslessRoundTrip(t *t
 	}
 }
 
+func TestColumnRetainedSemanticStreamV2SharedBlockIDAllocatorAcrossHandles(t *testing.T) {
+	dir := t.TempDir()
+	opts := treedb.OptionsFor(treedb.ProfileDurable, dir)
+	opts.DisableBackgroundPrune = true
+	opts.IndexOuterLeavesInValueLog = true
+	d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(opts)
+	if err != nil {
+		t.Fatalf("OpenBackendWithCachedLeafLog: %v", err)
+	}
+	defer func() { _ = cleanup() }()
+
+	mgr1 := NewCollectionManager(d)
+	if _, err := mgr1.CreateCollection(&CollectionMeta{
+		Name: "shared_handles",
+		Options: CollectionOptions{
+			DocumentFormat:          DocumentFormatJSON,
+			ColumnStore:             semanticStreamV2TestConfig(),
+			DataRootStoragePolicy:   RootStorageCompressed,
+			IndexStateStoragePolicy: RootStorageCompressed,
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+
+	// Open handle h1, insert batch 1.
+	h1, err := mgr1.OpenCollection("shared_handles")
+	if err != nil {
+		t.Fatalf("OpenCollection h1: %v", err)
+	}
+	ids1, docs1 := makeHeterogeneousSemanticStreamDocs(64, 0)
+	if _, err := h1.InsertBatch(ids1, docs1); err != nil {
+		t.Fatalf("h1 InsertBatch 1: %v", err)
+	}
+
+	// Open handle h2 on same manager, insert batch 2.
+	h2, err := mgr1.OpenCollection("shared_handles")
+	if err != nil {
+		t.Fatalf("OpenCollection h2: %v", err)
+	}
+	ids2, docs2 := makeHeterogeneousSemanticStreamDocs(64, 1000)
+	if _, err := h2.InsertBatch(ids2, docs2); err != nil {
+		t.Fatalf("h2 InsertBatch 2: %v", err)
+	}
+
+	// Insert batch 3 via h1 again (must NOT collide with h2's block ID!).
+	ids3, docs3 := makeHeterogeneousSemanticStreamDocs(64, 2000)
+	if _, err := h1.InsertBatch(ids3, docs3); err != nil {
+		t.Fatalf("h1 InsertBatch 3: %v", err)
+	}
+
+	// Open handle h3 via a separate CollectionManager on the same DB and insert batch 4.
+	mgr2 := NewCollectionManager(d)
+	h3, err := mgr2.OpenCollection("shared_handles")
+	if err != nil {
+		t.Fatalf("OpenCollection h3: %v", err)
+	}
+	ids4, docs4 := makeHeterogeneousSemanticStreamDocs(64, 3000)
+	if _, err := h3.InsertBatch(ids4, docs4); err != nil {
+		t.Fatalf("h3 InsertBatch 4: %v", err)
+	}
+
+	// Prepare via h2 and commit, plus Update via h3.
+	ids5, docs5 := makeHeterogeneousSemanticStreamDocs(32, 4000)
+	prepared, err := h2.PrepareInsertBatchOwned(ids5, docs5, 2<<30)
+	if err != nil {
+		t.Fatalf("h2 PrepareInsertBatchOwned: %v", err)
+	}
+	if _, err := h2.CommitPreparedInsertBatch(prepared); err != nil {
+		t.Fatalf("h2 CommitPreparedInsertBatch: %v", err)
+	}
+	updatedDoc := []byte(`{"ts":1999999998,"kind":"event_b","actor":"user-h3","meta":{"op":"like"},"subject":{"uri":"at://target/h3","cid":"bafyreih3"}}`)
+	if _, _, err := h3.Update(ids2[0], func(_ []byte) ([]byte, bool, error) {
+		return updatedDoc, true, nil
+	}); err != nil {
+		t.Fatalf("h3 Update: %v", err)
+	}
+
+	// Verify side-root has 6 distinct strictly monotonic uint64 block IDs [1..6].
+	snap := d.AcquireSnapshot()
+	if snap == nil {
+		t.Fatal("AcquireSnapshot returned nil")
+	}
+	defer func() { _ = snap.Close() }()
+	catalog, err := h1.catalogForSnapshot(snap)
+	if err != nil {
+		t.Fatalf("catalogForSnapshot: %v", err)
+	}
+	it, err := collectionIteratorAtCatalogRoot(snap, catalog, collectionRetainedSemanticStreamRootName(catalog.meta.Name), nil, nil, false)
+	if err != nil {
+		t.Fatalf("collectionIteratorAtCatalogRoot: %v", err)
+	}
+	defer func() { _ = it.Close() }()
+	var gotBlockIDs []uint64
+	for ; it.Valid(); it.Next() {
+		k := it.UnsafeKey()
+		if len(k) != columnRetainedSemanticStreamV2BlockKeySize {
+			t.Fatalf("side-root key len=%d want %d", len(k), columnRetainedSemanticStreamV2BlockKeySize)
+		}
+		gotBlockIDs = append(gotBlockIDs, binary.BigEndian.Uint64(k))
+	}
+	if err := it.Error(); err != nil {
+		t.Fatalf("side-root iter error: %v", err)
+	}
+	if !reflect.DeepEqual(gotBlockIDs, []uint64{1, 2, 3, 4, 5, 6}) {
+		t.Fatalf("multi-handle side-root block IDs=%v want [1 2 3 4 5 6]", gotBlockIDs)
+	}
+
+	// Verify every single document across all 5 batches + updated doc reads back losslessly.
+	gotUpdated, err := h1.Get(ids2[0])
+	if err != nil {
+		t.Fatalf("Get updated doc: %v", err)
+	}
+	assertJSONEqualSemanticStream(t, ids2[0], gotUpdated, updatedDoc)
+
+	batches := []struct {
+		name string
+		ids  [][]byte
+		docs [][]byte
+		skip int
+	}{
+		{"h1-b1", ids1, docs1, -1},
+		{"h2-b2", ids2, docs2, 0},
+		{"h1-b3", ids3, docs3, -1},
+		{"h3-b4", ids4, docs4, -1},
+		{"h2-prep", ids5, docs5, -1},
+	}
+	for _, b := range batches {
+		for i := range b.ids {
+			if i == b.skip {
+				continue
+			}
+			got, err := h1.Get(b.ids[i])
+			if err != nil {
+				t.Fatalf("Get %s[%d]: %v", b.name, i, err)
+			}
+			assertJSONEqualSemanticStream(t, b.ids[i], got, b.docs[i])
+		}
+	}
+}
+
 func dirVLogSizes(t testing.TB, dir string) (leafVLogBytes, valueVLogBytes int64) {
 	t.Helper()
 	err := filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {

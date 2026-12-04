@@ -1584,7 +1584,15 @@ encoding for non-column retained payloads.
 Semantic-stream-v1 retained payload bytes are durable ordered-root values. All
 integer varints below use Go `binary.PutUvarint` encodings.
 
-Primary collection root value:
+Primary collection root value (compact `crss2loc\0` format, default for live writes):
+
+```text
+bytes[9]   Magic = "crss2loc\0"
+u64 BE     BlockID = monotonic non-zero per-collection side-root block ID
+uvarint    Row = zero-based row ordinal inside that block
+```
+
+Legacy primary collection root value (`crss1loc\0`, retained for backward-compatible reads and local-scratch materialization):
 
 ```text
 bytes[9]   Magic = "crss1loc\0"
@@ -1596,14 +1604,20 @@ Retained semantic-stream side root:
 
 ```text
 Root name: <collection>/retained/semantic-stream-v1
-Key:       BlockKey
+Key:       u64 BE BlockID (8 bytes for crss2loc\0) or SHA-256 BlockKey (32 bytes for crss1loc\0)
 Value:     StoredBlock
 ```
 
-The side-root block key is the SHA-256 digest of the exact stored block value,
-not necessarily the decoded raw block. Blocks contain at most 4096 retained
-documents; single-row insert/update batches still produce one side-root block
-and one primary locator per retained document.
+Live collection writes allocate 8-byte big-endian `uint64` block IDs from a
+collection-wide atomic counter shared across all open handles and managers for
+the same `(DB, collection)` pair. On first write or prepared-insert allocation
+after reopen, the counter is lazily seeded with an `O(log N)` reverse-iterator
+seek for the maximum existing 8-byte key in `<collection>/retained/semantic-stream-v1`,
+ensuring strictly monotonic, collision-free block IDs across reopens,
+concurrent handles, prepared batches, updates, and compaction while coexisting
+cleanly with legacy 32-byte `crss1loc\0` entries. Blocks contain at most 4096
+retained documents; single-row insert/update batches still produce one
+side-root block and one primary locator per retained document.
 
 Column-store publications also atomically maintain a mutation-safe physical row
 locator root:
