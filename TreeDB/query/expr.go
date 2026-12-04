@@ -2623,7 +2623,7 @@ func parseASCIIDateTimePrefix(b []byte) (year, month, day, hour, min, sec int, s
 
 func parseTimestampValue(v Value) (time.Time, bool) {
 	switch v.Kind {
-	case KindInt64:
+	case KindInt64, KindDateTime:
 		return time.Unix(v.I64, 0).UTC(), true
 	case KindFloat64:
 		if math.IsNaN(v.F64) || math.IsInf(v.F64, 0) {

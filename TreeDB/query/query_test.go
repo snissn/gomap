@@ -1552,3 +1552,43 @@ func TestSQLArithmeticAndSumOnBSONDateTime(t *testing.T) {
 		t.Fatalf("SQL SUM/AVG DateTime got err=%v rows=%+v, want 1000/1000", err, resAgg.Rows)
 	}
 }
+
+func TestSQLExtractEpochOnBSONDateTime(t *testing.T) {
+	ctx := context.Background()
+	d, err := backenddb.Open(backenddb.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("open backend: %v", err)
+	}
+	mgr := collections.NewCollectionManager(d)
+	defer func() {
+		_ = mgr.Close()
+		_ = d.Close()
+	}()
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "sql_dt_extract",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+	}); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	col, err := mgr.OpenCollection("sql_dt_extract")
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	raw, _ := bson.Marshal(bson.D{{Key: "_id", Value: "a"}, {Key: "x", Value: bson.DateTime(1000)}})
+	if _, err := col.Insert([]byte("a"), raw); err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+	cp, err := query.Compile(col, mgr, query.QueryPlan{
+		CollectionName: "sql_dt_extract",
+		PostProject: []query.NamedExpr{
+			{Name: "ep", Expr: query.Call("EXTRACT", query.Lit(query.StringValue("epoch")), query.Field("x"))},
+		},
+	}, query.QueryOptions{NullSemantics: query.NullSemanticsSQL})
+	if err != nil {
+		t.Fatalf("compile: %v", err)
+	}
+	res, err := cp.Execute(ctx)
+	if err != nil || len(res.Rows) != 1 || res.Rows[0].Values[0].Kind != query.KindInt64 || res.Rows[0].Values[0].I64 != 1000 {
+		t.Fatalf("SQL EXTRACT('epoch', DateTime(1000)) got err=%v rows=%+v, want 1000", err, res.Rows)
+	}
+}

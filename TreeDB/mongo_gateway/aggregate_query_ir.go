@@ -2834,6 +2834,7 @@ func aggregatePipelineNeedsQueryIR(pipeline []wire.Document) bool {
 	hasSort := false
 	hasLimit := false
 	hasCount := false
+	hasLegacyOnlyMatch := false
 	for _, stageDoc := range pipeline {
 		elems, err := bson.Raw(stageDoc).Elements()
 		if err != nil || len(elems) != 1 {
@@ -2870,6 +2871,9 @@ func aggregatePipelineNeedsQueryIR(pipeline []wire.Document) bool {
 			if _, _, _, err := parseFindFilter(wire.Document(matchDoc)); err != nil {
 				return true
 			}
+			if _, err := compileMongoMatchFilter(wire.Document(matchDoc), false); err != nil {
+				hasLegacyOnlyMatch = true
+			}
 		case "$sort":
 			if hasLimit {
 				return false
@@ -2886,7 +2890,7 @@ func aggregatePipelineNeedsQueryIR(pipeline []wire.Document) bool {
 			return true
 		}
 	}
-	return hasSort && hasLimit && !hasCount
+	return hasSort && hasLimit && !hasCount && !hasLegacyOnlyMatch
 }
 
 func rawDocArrayLength(col *collections.Collection, materializer *collections.StoredDocumentJSONMaterializer, stored []byte, path string) (int64, bool) {

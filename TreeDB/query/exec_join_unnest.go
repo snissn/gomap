@@ -133,7 +133,7 @@ func streamUnnestBSON(
 	}
 	if rv.Type != bsoncore.TypeArray {
 		if preserveScalar && rv.Type != bsoncore.TypeNull && rv.Type != bsoncore.TypeUndefined {
-			v, verr := bsonCoreValueToQueryValue(rv, arena)
+			v, verr := bsonCoreValueToQueryValueOpts(rv, arena, preserveScalar)
 			if verr != nil {
 				return verr
 			}
@@ -165,7 +165,7 @@ func streamUnnestBSON(
 		return nil
 	}
 	for i, bv := range vals {
-		v, err := bsonCoreValueToQueryValue(bv, arena)
+		v, err := bsonCoreValueToQueryValueOpts(bv, arena, preserveScalar)
 		if err != nil {
 			return err
 		}
@@ -177,6 +177,10 @@ func streamUnnestBSON(
 }
 
 func bsonCoreValueToQueryValue(rv bsoncore.Value, arena *ByteArena) (Value, error) {
+	return bsonCoreValueToQueryValueOpts(rv, arena, true)
+}
+
+func bsonCoreValueToQueryValueOpts(rv bsoncore.Value, arena *ByteArena, mongoMode bool) (Value, error) {
 	switch rv.Type {
 	case bsoncore.TypeNull, bsoncore.TypeUndefined:
 		return NullValue(), nil
@@ -194,6 +198,9 @@ func bsonCoreValueToQueryValue(rv bsoncore.Value, arena *ByteArena) (Value, erro
 		return Float64Value(f), nil
 	case bsoncore.TypeDateTime:
 		dt, _ := rv.DateTimeOK()
+		if !mongoMode {
+			return Int64Value(dt), nil
+		}
 		return DateTimeValue(dt), nil
 	case bsoncore.TypeObjectID:
 		oid, _ := rv.ObjectIDOK()
@@ -226,7 +233,7 @@ func bsonCoreValueToQueryValue(rv bsoncore.Value, arena *ByteArena) (Value, erro
 		}
 		elems := make([]Value, len(vals))
 		for i, ev := range vals {
-			qv, err := bsonCoreValueToQueryValue(ev, arena)
+			qv, err := bsonCoreValueToQueryValueOpts(ev, arena, mongoMode)
 			if err != nil {
 				return Value{}, err
 			}
@@ -242,7 +249,7 @@ func bsonCoreValueToQueryValue(rv bsoncore.Value, arena *ByteArena) (Value, erro
 		kv := make([]Value, 0, len(elems)*2)
 		for _, el := range elems {
 			k := el.Key()
-			qv, err := bsonCoreValueToQueryValue(el.Value(), arena)
+			qv, err := bsonCoreValueToQueryValueOpts(el.Value(), arena, mongoMode)
 			if err != nil {
 				return Value{}, err
 			}
@@ -276,7 +283,7 @@ func decodeDocumentAsObject(
 			if k == "_id" {
 				hasID = true
 			}
-			qv, err := bsonCoreValueToQueryValue(el.Value(), nil)
+			qv, err := bsonCoreValueToQueryValueOpts(el.Value(), nil, decodeExtJSON)
 			if err != nil {
 				return Value{}, err
 			}
@@ -1059,7 +1066,7 @@ func extractStructuredFieldValue(
 		if err != nil {
 			return MissingValue(), nil
 		}
-		return bsonCoreValueToQueryValue(rv, &scratch.RowArena)
+		return bsonCoreValueToQueryValueOpts(rv, &scratch.RowArena, decodeExtJSON)
 	}
 	jsonDoc := rawDoc
 	if format == collections.DocumentFormatTemplateV1 {

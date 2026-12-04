@@ -4955,3 +4955,35 @@ func TestMongoGatewayAggregateReviewFixesRound48(t *testing.T) {
 		}
 	})
 }
+
+func TestMongoGatewayAggregateReviewFixesRound50(t *testing.T) {
+	_, client, cleanup := startOfficialDriverServerWithOptions(t, collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	coll := client.Database("r50agg").Collection("type_sort_lim")
+	if _, err := coll.InsertMany(ctx, []any{
+		bson.D{{Key: "_id", Value: "a"}, {Key: "d", Value: bson.DateTime(2000)}},
+		bson.D{{Key: "_id", Value: "b"}, {Key: "d", Value: bson.DateTime(1000)}},
+		bson.D{{Key: "_id", Value: "c"}, {Key: "d", Value: "not-a-date"}},
+	}); err != nil {
+		t.Fatalf("InsertMany: %v", err)
+	}
+	cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+		{{Key: "$match", Value: bson.D{{Key: "d", Value: bson.D{{Key: "$type", Value: "date"}}}}}},
+		{{Key: "$sort", Value: bson.D{{Key: "d", Value: 1}}}},
+		{{Key: "$limit", Value: 1}},
+	})
+	if err != nil {
+		t.Fatalf("Aggregate $type+$sort+$limit: %v", err)
+	}
+	var rows []bson.M
+	if err := cur.All(ctx, &rows); err != nil {
+		t.Fatalf("All: %v", err)
+	}
+	if len(rows) != 1 || rows[0]["_id"] != "b" {
+		t.Fatalf("expected _id=b, got %+v", rows)
+	}
+}
