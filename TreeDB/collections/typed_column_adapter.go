@@ -9995,13 +9995,21 @@ func typedColumnAdapterDecodeProjectedBatch(
 			return fmt.Errorf("collections: columnar scan column %q rows=%d want %d", name, len(vals), rowCount)
 		}
 		valid := make([]bool, rowCount)
+		missing := make([]bool, rowCount)
 		allValid := true
+		anyMissing := false
 		switch field.ValueType {
 		case ColumnStoreValueInt64, ColumnStoreValueInt32, ColumnStoreValueInt16, ColumnStoreValueInt8,
 			ColumnStoreValueUint64, ColumnStoreValueUint32, ColumnStoreValueUint16, ColumnStoreValueUint8:
 			ints := make([]int64, rowCount)
 			for r, v := range vals {
-				if !v.Present || v.Null {
+				if !v.Present {
+					allValid = false
+					anyMissing = true
+					missing[r] = true
+					continue
+				}
+				if v.Null {
 					allValid = false
 					continue
 				}
@@ -10034,7 +10042,13 @@ func typedColumnAdapterDecodeProjectedBatch(
 		case ColumnStoreValueDouble, ColumnStoreValueFloat32:
 			flts := make([]float64, rowCount)
 			for r, v := range vals {
-				if !v.Present || v.Null {
+				if !v.Present {
+					allValid = false
+					anyMissing = true
+					missing[r] = true
+					continue
+				}
+				if v.Null {
 					allValid = false
 					continue
 				}
@@ -10050,7 +10064,13 @@ func typedColumnAdapterDecodeProjectedBatch(
 		case ColumnStoreValueBool:
 			bools := make([]bool, rowCount)
 			for r, v := range vals {
-				if !v.Present || v.Null {
+				if !v.Present {
+					allValid = false
+					anyMissing = true
+					missing[r] = true
+					continue
+				}
+				if v.Null {
 					allValid = false
 					continue
 				}
@@ -10061,7 +10081,13 @@ func typedColumnAdapterDecodeProjectedBatch(
 		case ColumnStoreValueString:
 			strs := make([]string, rowCount)
 			for r, v := range vals {
-				if !v.Present || v.Null {
+				if !v.Present {
+					allValid = false
+					anyMissing = true
+					missing[r] = true
+					continue
+				}
+				if v.Null {
 					allValid = false
 					continue
 				}
@@ -10072,7 +10098,13 @@ func typedColumnAdapterDecodeProjectedBatch(
 		case ColumnStoreValueBytes:
 			out := make([][]byte, rowCount)
 			for r, v := range vals {
-				if !v.Present || v.Null {
+				if !v.Present {
+					allValid = false
+					anyMissing = true
+					missing[r] = true
+					continue
+				}
+				if v.Null {
 					allValid = false
 					continue
 				}
@@ -10083,6 +10115,9 @@ func typedColumnAdapterDecodeProjectedBatch(
 		}
 		if !allValid {
 			dst.Valid = valid
+		}
+		if anyMissing {
+			dst.Missing = missing
 		}
 		batch.Columns[i] = dst
 	}

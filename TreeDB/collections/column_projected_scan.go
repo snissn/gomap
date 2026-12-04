@@ -24,6 +24,7 @@ type ProjectedColumnSlice struct {
 	DictBytes [][]byte
 	DictCodes []int64
 	Valid     []bool
+	Missing   []bool // nil when no row in the batch is missing
 }
 
 // ProjectedColumnBatch is a batch of projected columnar slices for one physical

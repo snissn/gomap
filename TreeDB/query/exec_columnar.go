@@ -62,6 +62,10 @@ func (cp *CompiledPlan) execColumnarScan(ctx context.Context, stats *ExecutionSt
 func fillTupleFromColumnBatch(dst []Value, cols []collections.ProjectedColumnSlice, rowIdx int) {
 	for ci := range cols {
 		col := &cols[ci]
+		if col.Missing != nil && col.Missing[rowIdx] {
+			dst[ci] = MissingValue()
+			continue
+		}
 		if col.Valid != nil && !col.Valid[rowIdx] {
 			dst[ci] = NullValue()
 			continue
@@ -322,6 +326,15 @@ func (cp *CompiledPlan) execColumnarRows(
 				}
 			}
 			if canEarlyStop && emitCount.Add(1) > earlyStopTarget {
+				if maxScan <= 0 {
+					scanCount.Add(localScanned)
+				}
+				if len(local) > 0 {
+					if workerID < 0 || workerID >= len(workerRows) {
+						return collections.ErrColumnQueryPlanUnsupported
+					}
+					workerRows[workerID] = append(workerRows[workerID], local...)
+				}
 				return errUnnestEarlyStop
 			}
 			for _, pp := range cp.preProject {

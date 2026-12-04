@@ -254,6 +254,15 @@ func TestClickBenchColumnarScanRouteAndParity(t *testing.T) {
 				Limit:   3,
 			},
 		},
+		{
+			name: "unordered_limit_early_stop",
+			plan: query.QueryPlan{
+				PostProject: []query.NamedExpr{
+					{Name: "CounterID", Expr: query.Field("CounterID")},
+				},
+				Limit: 5,
+			},
+		},
 	}
 
 	opts := query.QueryOptions{NullSemantics: query.NullSemanticsSQL}
@@ -288,6 +297,9 @@ func TestClickBenchColumnarScanRouteAndParity(t *testing.T) {
 				}
 				if len(got.Rows) != len(want.Rows) {
 					t.Fatalf("%s: rows=%d want %d", col.Name(), len(got.Rows), len(want.Rows))
+				}
+				if tc.name == "unordered_limit_early_stop" {
+					continue
 				}
 				for ri := range want.Rows {
 					if len(got.Rows[ri].Values) != len(want.Rows[ri].Values) {

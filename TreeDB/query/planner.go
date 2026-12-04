@@ -1429,6 +1429,9 @@ func exprReferencesMetadata(e *Expr) bool {
 	if e.Kind == ExprFieldRef && isMetadataField(e.Path) {
 		return true
 	}
+	if e.Kind == ExprFunc && strings.EqualFold(e.FuncName, "meta") {
+		return true
+	}
 	if exprReferencesMetadata(e.Left) || exprReferencesMetadata(e.Right) || exprReferencesMetadata(e.Child) {
 		return true
 	}
