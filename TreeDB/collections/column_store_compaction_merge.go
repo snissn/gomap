@@ -15,6 +15,7 @@ import (
 	"github.com/snissn/gomap/TreeDB/internal/iterator"
 	"github.com/snissn/gomap/TreeDB/internal/memtable"
 	"github.com/snissn/gomap/TreeDB/internal/storagemaintenance"
+	"github.com/snissn/gomap/TreeDB/internal/typedcolumn"
 )
 
 // DefaultTargetMergedPartRows is the default row budget per merged generation
@@ -52,9 +53,19 @@ func manifestRecordsContainAllGenerations(records []columnManifestRecord, genSet
 type insertOnlyMergeCandidate struct {
 	generation uint64
 	rows       int
+	recompress bool
 }
 
 func planInsertOnlyCompactionMergeWindows(records []columnManifestRecord, targetRows int, forceRecompress bool) ([][]uint64, bool, error) {
+	return planInsertOnlyCompactionMergeWindowsWithRecompress(records, targetRows, forceRecompress, nil)
+}
+
+func planInsertOnlyCompactionMergeWindowsWithRecompress(
+	records []columnManifestRecord,
+	targetRows int,
+	forceRecompress bool,
+	needsRecompress func(gen uint64) (bool, error),
+) ([][]uint64, bool, error) {
 	if targetRows <= 0 {
 		targetRows = DefaultTargetMergedPartRows
 	}
@@ -79,27 +90,45 @@ func planInsertOnlyCompactionMergeWindows(records []columnManifestRecord, target
 	if hasMutation {
 		return nil, true, nil
 	}
-	candidates := make([]insertOnlyMergeCandidate, 0, len(genRows))
-	for gen, rows := range genRows {
-		if rows <= 0 {
+	gens := make([]uint64, 0, len(genRows))
+	for gen := range genRows {
+		gens = append(gens, gen)
+	}
+	sort.Slice(gens, func(i, j int) bool { return gens[i] < gens[j] })
+
+	candidates := make([]insertOnlyMergeCandidate, 0, len(gens))
+	for _, gen := range gens {
+		rows := genRows[gen]
+		if rows <= 0 || rows > targetRows {
 			continue
 		}
-		if rows < targetRows || (forceRecompress && rows <= targetRows) {
-			candidates = append(candidates, insertOnlyMergeCandidate{generation: gen, rows: rows})
+		recompress := forceRecompress
+		if recompress && needsRecompress != nil {
+			var err error
+			recompress, err = needsRecompress(gen)
+			if err != nil {
+				return nil, false, err
+			}
+		}
+		if rows < targetRows || (recompress && rows <= targetRows) {
+			candidates = append(candidates, insertOnlyMergeCandidate{
+				generation: gen,
+				rows:       rows,
+				recompress: recompress,
+			})
 		}
 	}
-	sort.Slice(candidates, func(i, j int) bool {
-		return candidates[i].generation < candidates[j].generation
-	})
 	var windows [][]uint64
 	var cur []uint64
 	curRows := 0
+	curNeedsRecompress := false
 	flush := func() {
-		if len(cur) >= 2 || (forceRecompress && len(cur) >= 1) {
+		if len(cur) >= 2 || (curNeedsRecompress && len(cur) >= 1) {
 			windows = append(windows, cur)
 		}
 		cur = nil
 		curRows = 0
+		curNeedsRecompress = false
 	}
 	for _, cand := range candidates {
 		if len(cur) > 0 && curRows+cand.rows > targetRows {
@@ -107,12 +136,115 @@ func planInsertOnlyCompactionMergeWindows(records []columnManifestRecord, target
 		}
 		cur = append(cur, cand.generation)
 		curRows += cand.rows
+		if cand.recompress {
+			curNeedsRecompress = true
+		}
 		if curRows >= targetRows {
 			flush()
 		}
 	}
 	flush()
 	return windows, false, nil
+}
+
+func (c *Collection) planInsertOnlyCompactionMergeWindowsForState(state columnStoreCompactionState, opts ColumnStoreCompactOptions) ([][]uint64, bool, error) {
+	forceRecompress := opts.TypedColumnCompression != "" && opts.TypedColumnCompression != state.cfg.TypedColumnCompression
+	if !forceRecompress || !columnStoreHasTypedColumnPartOwners(state.cfg) {
+		return planInsertOnlyCompactionMergeWindows(state.records, opts.TargetMergedPartRows, false)
+	}
+	prepCfg := state.cfg.copy()
+	allowCompactionZSTD := false
+	if opts.TypedColumnCompression == ColumnStoreTypedColumnCompressionZSTD {
+		allowCompactionZSTD = true
+	} else {
+		prepCfg.TypedColumnCompression = opts.TypedColumnCompression
+	}
+	fields := columnStoreTypedColumnPartFields(prepCfg)
+	if len(fields) == 0 {
+		return planInsertOnlyCompactionMergeWindows(state.records, opts.TargetMergedPartRows, false)
+	}
+	sortKey, err := typedColumnPartPublicationSortKey(prepCfg, fields)
+	if err != nil {
+		return nil, false, err
+	}
+	adapterOpts, err := typedColumnPublicationAdapterOptionsFromConfigWithCompactionZSTD(prepCfg, typedColumnPartAssetPartID, fields, sortKey, allowCompactionZSTD)
+	if err != nil {
+		return nil, false, err
+	}
+	adapterOpts.DictionaryModes = typedColumnPublicationDictionaryModes(fields)
+	targetCols, err := typedColumnAdapterColumnsForFieldsWithOptions(fields, adapterOpts)
+	if err != nil {
+		return nil, false, err
+	}
+	wantCompressionByCol := make(map[string]typedcolumn.Compression, len(targetCols))
+	for _, col := range targetCols {
+		wantCompressionByCol[col.Definition.Name] = col.Definition.Compression
+	}
+	typedPartRefByGen := make(map[uint64]ColumnAssetRef)
+	for _, rec := range state.records {
+		if !bytes.HasPrefix(rec.key, columnManifestPartRecordPrefixBytes) {
+			continue
+		}
+		part, err := decodeColumnManifestPartRecord(rec.value)
+		if err != nil {
+			return nil, false, err
+		}
+		if part.AssetRef.Kind == ColumnAssetKindTCS1TypedColumnPart && part.AssetRef.PartID == typedColumnPartAssetPartID {
+			typedPartRefByGen[part.AssetRef.Generation] = part.AssetRef
+		}
+	}
+	readCache, err := newColumnPhysicalAssetReadCacheWithIntegrity(c.db.ColumnAssetRootDir(), state.cfg.AssetManager.Namespace, opts.ReadIntegrity)
+	if err != nil {
+		return nil, false, err
+	}
+	readCache.operationLocal = c.nativeOperationLocalReads
+	defer func() { _ = readCache.close() }()
+
+	needsRecompress := func(gen uint64) (bool, error) {
+		ref, ok := typedPartRefByGen[gen]
+		if !ok {
+			return false, nil
+		}
+		if ref.Length > int64(maxCollectionInt) {
+			return false, fmt.Errorf("collections: typed-column part length=%d overflows int", ref.Length)
+		}
+		header, err := readCache.readRange(ref, 0, typedcolumn.ColumnPartImageManifestHeaderBytes)
+		if err != nil {
+			return false, err
+		}
+		manifestBytes, err := typedcolumn.ColumnPartImageManifestLength(header)
+		if err != nil {
+			return false, err
+		}
+		if manifestBytes > int(ref.Length) {
+			return false, fmt.Errorf("collections: typed-column part manifest bytes=%d exceed ref length=%d", manifestBytes, ref.Length)
+		}
+		manifest := header
+		if manifestBytes > len(header) {
+			manifest, err = readCache.readRange(ref, 0, int64(manifestBytes))
+			if err != nil {
+				return false, err
+			}
+		}
+		image, err := typedcolumn.ParseColumnPartImageManifest(manifest, int(ref.Length))
+		if err != nil {
+			return false, err
+		}
+		for _, section := range image.Sections {
+			if section.Kind != typedcolumn.ColumnPartImageSectionColumnData {
+				continue
+			}
+			wantComp, ok := wantCompressionByCol[section.Column]
+			if !ok {
+				continue
+			}
+			if section.Compression != wantComp {
+				return true, nil
+			}
+		}
+		return false, nil
+	}
+	return planInsertOnlyCompactionMergeWindowsWithRecompress(state.records, opts.TargetMergedPartRows, true, needsRecompress)
 }
 
 func filterManifestRecordsExcludingGenerations(records []columnManifestRecord, exclude map[uint64]struct{}, activeGeneration uint64, expectedNamespace string) ([]columnManifestRecord, []ColumnAssetRef, error) {

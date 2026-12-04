@@ -225,8 +225,7 @@ func (c *Collection) columnStoreCompact(ctx context.Context, opts ColumnStoreCom
 	stats.ManifestRecordsBefore = len(state.records)
 
 	if !opts.Force && opts.MergeInsertOnlyParts && state.cfg.PhysicalMutationParts == 0 {
-		forceRecompress := opts.TypedColumnCompression != "" && opts.TypedColumnCompression != state.cfg.TypedColumnCompression
-		windows, hasMutation, err := planInsertOnlyCompactionMergeWindows(state.records, opts.TargetMergedPartRows, forceRecompress)
+		windows, hasMutation, err := c.planInsertOnlyCompactionMergeWindowsForState(state, opts)
 		if err != nil {
 			return stats, err
 		}

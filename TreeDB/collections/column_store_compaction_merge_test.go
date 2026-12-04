@@ -448,6 +448,96 @@ func TestMaterializeInsertOnlyWindowRowsParallelMatchesSerial(t *testing.T) {
 	}
 }
 
+func TestColumnStoreCompactInsertOnlyMergeSkipsAlreadyZSTDGenerations(t *testing.T) {
+	makeBatch := func(batchStart, count int) []columnPhysicalJSONBenchParityEventP0 {
+		batch := make([]columnPhysicalJSONBenchParityEventP0, count)
+		for i := 0; i < count; i++ {
+			idx := batchStart + i + 1
+			batch[i] = columnPhysicalJSONBenchParityEventP0{
+				ID:         fmt.Sprintf("zstd-skip-%04d", idx),
+				Kind:       "commit",
+				Operation:  "create",
+				Collection: "app.bsky.feed.post",
+				Did:        fmt.Sprintf("did:plc:zstd%02d", idx%4),
+				TimeUS:     int64(1732200000000000 + idx*1000),
+			}
+		}
+		return batch
+	}
+
+	batches := [][]columnPhysicalJSONBenchParityEventP0{
+		makeBatch(0, 4),
+		makeBatch(4, 4),
+		makeBatch(8, 4),
+		makeBatch(12, 4),
+	}
+	_, _, col, closeFn := openTypedColumnLatestVisibleFixture1953(t, typedColumnQ2ClickHouseSortKey1950(), batches)
+	defer closeFn()
+
+	opts := ColumnStoreCompactOptions{
+		MergeInsertOnlyParts:   true,
+		TargetMergedPartRows:   8,
+		TypedColumnCompression: ColumnStoreTypedColumnCompressionZSTD,
+	}
+
+	// Pass 1: merges 4x4=16 rows into two 8-row ZSTD generations.
+	s1, err := col.ColumnStoreCompact(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("pass 1 ColumnStoreCompact: %v", err)
+	}
+	if !s1.Compacted || s1.RowsCompacted != 16 {
+		t.Fatalf("pass 1 stats=%+v want Compacted=true RowsCompacted=16", s1)
+	}
+
+	// Pass 2: immediate repeat must be a complete no-op (no O(N^2) re-compaction).
+	s2, err := col.ColumnStoreCompact(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("pass 2 ColumnStoreCompact: %v", err)
+	}
+	if s2.Compacted || s2.RowsCompacted != 0 || s2.RowsScanned != 0 {
+		t.Fatalf("pass 2 re-compacted already-ZSTD generations: stats=%+v", s2)
+	}
+
+	// Append 2 more small batches (4 rows each = 8 new rows).
+	extraBatches := [][]columnPhysicalJSONBenchParityEventP0{
+		makeBatch(16, 4),
+		makeBatch(20, 4),
+	}
+	for _, b := range extraBatches {
+		ids := make([][]byte, len(b))
+		docs := make([][]byte, len(b))
+		for i, ev := range b {
+			ids[i] = []byte(ev.ID)
+			docs[i] = typedColumnEventDocument1953(ev)
+		}
+		if _, err := col.InsertBatch(ids, docs); err != nil {
+			t.Fatalf("InsertBatch(extra): %v", err)
+		}
+	}
+
+	// Pass 3: must compact ONLY the 8 newly appended rows, leaving the two
+	// already-merged 8-row ZSTD generations untouched.
+	s3, err := col.ColumnStoreCompact(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("pass 3 ColumnStoreCompact: %v", err)
+	}
+	if !s3.Compacted || s3.RowsCompacted != 8 || s3.RowsScanned != 8 {
+		t.Fatalf("pass 3 stats=%+v want Compacted=true RowsCompacted=8 RowsScanned=8", s3)
+	}
+
+	// Pass 4: immediate repeat is again a no-op.
+	s4, err := col.ColumnStoreCompact(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("pass 4 ColumnStoreCompact: %v", err)
+	}
+	if s4.Compacted || s4.RowsCompacted != 0 || s4.RowsScanned != 0 {
+		t.Fatalf("pass 4 re-compacted already-ZSTD generations: stats=%+v", s4)
+	}
+
+	allEvents := flattenColumnPhysicalEvents1950(append(batches, extraBatches...))
+	assertColumnStoreCompactionDocumentsReconstruct1953(t, col, allEvents)
+}
+
 func BenchmarkMaterializeInsertOnlyWindowRows(b *testing.B) {
 	const numBatches = 16
 	const rowsPerBatch = 1000
