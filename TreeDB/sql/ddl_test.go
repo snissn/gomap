@@ -1278,3 +1278,41 @@ func TestSQLDDLVectorEngineExcludedFixedVectorDimAndFloatZeroPK(t *testing.T) {
 		t.Fatalf("expected +Inf primary key to be rejected")
 	}
 }
+
+func TestSQLDDLReservedVirtualColumnsAndTextIDRestriction(t *testing.T) {
+	mgr, cleanup := openCommandWALTestManager(t, t.TempDir())
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	if _, err := db.Exec(`CREATE TABLE bad_id_int (_id INT PRIMARY KEY, n INT) ENGINE = row`); err == nil {
+		t.Fatalf("expected non-TEXT _id INT declaration to fail")
+	}
+	if _, err := db.Exec(`CREATE TABLE bad_id_col (_id BIGINT NOT NULL) ENGINE = column`); err == nil {
+		t.Fatalf("expected non-TEXT _id BIGINT declaration on ENGINE = column to fail")
+	}
+	if _, err := db.Exec(`CREATE TABLE bad_score (id INT PRIMARY KEY, _score DOUBLE NOT NULL) ENGINE = row`); err == nil {
+		t.Fatalf("expected reserved _score column declaration to fail")
+	}
+	if _, err := db.Exec(`CREATE TABLE bad_score_col (_score DOUBLE NOT NULL) ENGINE = column`); err == nil {
+		t.Fatalf("expected reserved _score column declaration on ENGINE = column to fail")
+	}
+	if _, err := db.Exec(`CREATE TABLE bad_dot ("a.b" TEXT NOT NULL) ENGINE = row`); err == nil {
+		t.Fatalf("expected dotted column name declaration to fail")
+	}
+	// _id TEXT PRIMARY KEY remains supported and queryable.
+	if _, err := db.Exec(`CREATE TABLE ok_text_id (_id TEXT PRIMARY KEY, n INT) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE ok_text_id failed: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO ok_text_id (_id, n) VALUES ('k1', 7)`); err != nil {
+		t.Fatalf("INSERT ok_text_id failed: %v", err)
+	}
+	var gotID string
+	var gotN int64
+	if err := db.QueryRow(`SELECT _id, n FROM ok_text_id WHERE _id = 'k1'`).Scan(&gotID, &gotN); err != nil {
+		t.Fatalf("SELECT ok_text_id failed: %v", err)
+	}
+	if gotID != "k1" || gotN != 7 {
+		t.Fatalf("SELECT ok_text_id = (%q, %d), want (\"k1\", 7)", gotID, gotN)
+	}
+}

@@ -384,8 +384,11 @@ func ExecCreateTable(ctx context.Context, mgr *collections.CollectionManager, st
 		pkColName     string
 	)
 	for i, col := range stmt.Columns {
-		if col.Name == "_doc" {
-			return fmt.Errorf("treedb/sql: column name %q is reserved for the raw document virtual column", col.Name)
+		if col.Name == "_doc" || col.Name == "_score" {
+			return fmt.Errorf("treedb/sql: column name %q is reserved for a query virtual column", col.Name)
+		}
+		if strings.Contains(col.Name, ".") {
+			return fmt.Errorf("treedb/sql: column name %q cannot contain '.'", col.Name)
 		}
 		if _, dup := colIdxByName[col.Name]; dup {
 			return fmt.Errorf("treedb/sql: duplicate column %q in CREATE TABLE %q", col.Name, stmt.Name)
@@ -394,6 +397,9 @@ func ExecCreateTable(ctx context.Context, mgr *collections.CollectionManager, st
 		mc, err := mapSQLColumnType(col)
 		if err != nil {
 			return err
+		}
+		if col.Name == "_id" && mc.rowType != collections.RowColString {
+			return fmt.Errorf("treedb/sql: declared column %q must have type TEXT (got %s)", col.Name, col.TypeName)
 		}
 		if col.PrimaryKey {
 			if mc.isJSON || mc.isVector {
