@@ -5020,3 +5020,38 @@ func TestMongoGatewayAggregateReviewFixesRound51(t *testing.T) {
 		t.Fatalf("expected scalar intermediate {a:[{b:12},{b:{c:1}}]} to match a.b.c:null, got %+v", rows)
 	}
 }
+
+func TestMongoGatewayAggregateReviewFixesRound52(t *testing.T) {
+	_, client, cleanup := startOfficialDriverServerWithOptions(t, collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	coll := client.Database("r52agg").Collection("ovf_expr")
+	if _, err := coll.InsertOne(ctx, bson.D{{Key: "_id", Value: "a"}, {Key: "x", Value: int64(math.MaxInt64)}}); err != nil {
+		t.Fatalf("InsertOne: %v", err)
+	}
+	cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+		{{Key: "$group", Value: bson.D{
+			{Key: "_id", Value: nil},
+			{Key: "s", Value: bson.D{{Key: "$sum", Value: bson.D{{Key: "$add", Value: bson.A{"$x", int32(1)}}}}}},
+			{Key: "a", Value: bson.D{{Key: "$avg", Value: bson.D{{Key: "$add", Value: bson.A{"$x", int32(1)}}}}}},
+		}}},
+	})
+	if err != nil {
+		t.Fatalf("Aggregate: %v", err)
+	}
+	var rows []bson.M
+	if err := cur.All(ctx, &rows); err != nil {
+		t.Fatalf("All: %v", err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("got %d rows, want 1", len(rows))
+	}
+	sf, sok := rows[0]["s"].(float64)
+	af, aok := rows[0]["a"].(float64)
+	if !sok || sf <= 0 || !aok || af <= 0 {
+		t.Fatalf("expected positive float64 promotion for overflowing $add in $sum/$avg, got %+v", rows[0])
+	}
+}

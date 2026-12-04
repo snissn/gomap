@@ -428,7 +428,7 @@ func (t *arenaGroupTable) UpdateRow(
 				continue
 			}
 		case aggFastFieldAddInt, aggFastFieldSubInt, aggFastFieldMulInt:
-			if spec.fastSlot < len(tuple) {
+			if t.semantics != NullSemanticsMongo && spec.fastSlot < len(tuple) {
 				if fv := tuple[spec.fastSlot]; fv.Kind == KindInt64 {
 					var val int64
 					switch spec.fastKind {
