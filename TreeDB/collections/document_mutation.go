@@ -167,7 +167,7 @@ func (m DocumentMutation) Validate() error {
 	}
 	for i := range m.Ops {
 		op := &m.Ops[i]
-		if err := validateMutationPath(op.Path); err != nil {
+		if err := validateMutationOpPath(op.Op, op.Path); err != nil {
 			return fmt.Errorf("collections: mutation op[%d] path %q: %w", i, op.Path, err)
 		}
 		if op.Path == "_id" || strings.HasPrefix(op.Path, "_id.") {
@@ -372,6 +372,13 @@ func (c *Collection) MutateDocument(id []byte, mut DocumentMutation, opts Mutate
 	}
 	format := normalizedDocumentFormat(meta.Options.DocumentFormat)
 
+	if mutationHasPositionalOps(mut) {
+		if err := validatePositionalMutationAgainstFilter(mut, nil, opts.Upsert); err != nil {
+			return MutateResult{}, err
+		}
+		return c.mutatePositionalDocument(id, format, mut)
+	}
+
 	// Fast path 1: template-v1 slotted TD1D byte-splice patching (zero JSON materialization).
 	if format == DocumentFormatTemplateV1 {
 		if patches, ok := documentMutationToTemplateV1Patches(mut); ok {
@@ -524,6 +531,11 @@ func (c *Collection) MutateByFilter(ctx context.Context, filter DocumentFilter, 
 	if err != nil {
 		return MutateResult{}, err
 	}
+	if mutationHasPositionalOps(mut) {
+		if err := validatePositionalMutationAgainstFilter(mut, &filter, opts.Upsert); err != nil {
+			return MutateResult{}, err
+		}
+	}
 	maxScan := opts.MaxScanDocuments
 	if maxScan <= 0 {
 		maxScan = filter.MaxScanDocuments
@@ -589,7 +601,7 @@ func (c *Collection) MutateByFilter(ctx context.Context, filter DocumentFilter, 
 
 	// Multi-document filter update: chunked batch execution for high throughput.
 	var total MatchedModifiedAccumulator
-	if format == DocumentFormatTemplateV1 && filter.IsEmpty() {
+	if format == DocumentFormatTemplateV1 && filter.IsEmpty() && !mutationHasPositionalOps(mut) {
 		if patches, ok := documentMutationToTemplateV1Patches(mut); ok {
 			items := make([]TemplateV1PatchBatchItem, 0, min(batchSize, len(candidateIDs)))
 			for start := 0; start < len(candidateIDs); start += batchSize {
@@ -660,7 +672,7 @@ func (c *Collection) MutateByFilter(ctx context.Context, filter DocumentFilter, 
 						return nil, false, err
 					}
 					matchedFlags[slot] = true
-					return applyStoredDocumentMutation(format, current, mut, mat, &jsonScratch)
+					return applyStoredDocumentMutationWithFilter(format, current, compiledFilter, mut, mat, &jsonScratch)
 				},
 			})
 		}
@@ -719,7 +731,7 @@ func (c *Collection) mutateIfFilterMatches(id []byte, format DocumentFormat, fil
 			return nil, false, err
 		}
 		filterMatched = true
-		return applyStoredDocumentMutation(format, current, mut, mat, &jsonScratch)
+		return applyStoredDocumentMutationWithFilter(format, current, compiledFilter, mut, mat, &jsonScratch)
 	})
 	if err != nil {
 		return false, false, err
