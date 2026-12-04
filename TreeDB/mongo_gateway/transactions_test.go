@@ -1,8 +1,13 @@
 package mongogateway
 
 import (
+	"encoding/json"
+	"fmt"
+	"sync"
 	"testing"
+	"time"
 
+	"github.com/snissn/gomap/TreeDB/collections"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
@@ -499,4 +504,275 @@ func BenchmarkRetryWriteCacheReplay(b *testing.B) {
 			b.Fatal("expected cache hit")
 		}
 	}
+}
+
+func TestMongoTxn_UpsertDefaultJSONCollection(t *testing.T) {
+	server := newMongoCompatibilityMatrixServer(t)
+
+	// Create collection with empty DocumentFormat (defaults to JSON).
+	if _, err := server.Collections.CreateCollection(&collections.CollectionMeta{
+		Name: "app.default_json",
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := server.Collections.OpenCollection("app.default_json")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	lsid := makeTestLSID(0x41)
+	resp := serveCommand(t, server, 1, bson.D{
+		{Key: "update", Value: "default_json"},
+		{Key: "updates", Value: bson.A{
+			bson.D{
+				{Key: "q", Value: bson.D{{Key: "_id", Value: "u1"}}},
+				{Key: "u", Value: bson.D{{Key: "$set", Value: bson.D{{Key: "name", Value: "alice"}}}}},
+				{Key: "upsert", Value: true},
+			},
+		}},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "startTransaction", Value: true},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "app"},
+	})
+	if okVal, _ := resp.Lookup("ok").DoubleOK(); okVal != 1 {
+		t.Fatalf("update upsert failed: %v", resp)
+	}
+
+	resp = serveCommand(t, server, 1, bson.D{
+		{Key: "findAndModify", Value: "default_json"},
+		{Key: "query", Value: bson.D{{Key: "_id", Value: "u2"}}},
+		{Key: "update", Value: bson.D{{Key: "$set", Value: bson.D{{Key: "name", Value: "bob"}}}}},
+		{Key: "upsert", Value: true},
+		{Key: "new", Value: true},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "app"},
+	})
+	if okVal, _ := resp.Lookup("ok").DoubleOK(); okVal != 1 {
+		t.Fatalf("findAndModify upsert failed: %v", resp)
+	}
+
+	resp = serveCommand(t, server, 1, bson.D{
+		{Key: "commitTransaction", Value: int32(1)},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "app"},
+	})
+	if okVal, _ := resp.Lookup("ok").DoubleOK(); okVal != 1 {
+		t.Fatalf("commitTransaction failed: %v", resp)
+	}
+
+	// Verify both documents are stored as valid JSON and readable via find.
+	var storedCount int
+	if _, err := col.ScanDocumentsFunc(16, func(rec collections.DocumentRecord) (bool, error) {
+		if !json.Valid(rec.Document) {
+			return false, fmt.Errorf("expected valid JSON for default-format collection doc %x, got %q", rec.ID, rec.Document)
+		}
+		storedCount++
+		return true, nil
+	}); err != nil {
+		t.Fatalf("ScanDocumentsFunc: %v", err)
+	}
+	if storedCount != 2 {
+		t.Fatalf("storedCount = %d, want 2", storedCount)
+	}
+	findResp := serveCommand(t, server, 1, bson.D{
+		{Key: "find", Value: "default_json"},
+		{Key: "filter", Value: bson.D{}},
+		{Key: "$db", Value: "app"},
+	})
+	if okVal, _ := findResp.Lookup("ok").DoubleOK(); okVal != 1 {
+		t.Fatalf("find failed: %v", findResp)
+	}
+	batchArr, ok := findResp.Lookup("cursor", "firstBatch").ArrayOK()
+	if !ok {
+		t.Fatalf("missing firstBatch: %v", findResp)
+	}
+	vals, _ := batchArr.Values()
+	if len(vals) != 2 {
+		t.Fatalf("expected 2 upserted docs, got %d", len(vals))
+	}
+}
+
+func TestMongoTxn_ConcurrentStartAndIdleSweepNoDeadlock(t *testing.T) {
+	server := newMongoCompatibilityMatrixServer(t)
+	server.txnManagerForServer().idleTimeout = 5 * time.Millisecond
+
+	// Seed collection so transactions can run find/insert concurrently.
+	_ = serveCommand(t, server, 1, bson.D{
+		{Key: "insert", Value: "race_items"},
+		{Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: "seed"}, {Key: "v", Value: int32(0)}}}},
+		{Key: "$db", Value: "app"},
+	})
+
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(gid int) {
+			defer wg.Done()
+			for i := 0; i < 20; i++ {
+				// Intentionally have pairs of goroutines race on the same (lsid, txnNumber)
+				// as well as distinct ones while idle sweeps expire old entries.
+				lsid := makeTestLSID(byte(0x50 + (gid % 4)))
+				txnNum := int64(i + 1)
+				_ = serveCommand(t, server, 1, bson.D{
+					{Key: "insert", Value: "race_items"},
+					{Key: "documents", Value: bson.A{
+						bson.D{{Key: "_id", Value: fmt.Sprintf("g%d_i%d", gid, i)}, {Key: "v", Value: int32(i)}},
+					}},
+					{Key: "lsid", Value: lsid},
+					{Key: "txnNumber", Value: txnNum},
+					{Key: "startTransaction", Value: true},
+					{Key: "autocommit", Value: false},
+					{Key: "$db", Value: "app"},
+				})
+				if i%3 == 0 {
+					time.Sleep(6 * time.Millisecond)
+				}
+				_ = serveCommand(t, server, 1, bson.D{
+					{Key: "commitTransaction", Value: int32(1)},
+					{Key: "lsid", Value: lsid},
+					{Key: "txnNumber", Value: txnNum},
+					{Key: "autocommit", Value: false},
+					{Key: "$db", Value: "app"},
+				})
+			}
+		}(g)
+	}
+	wg.Wait()
+}
+
+func TestMongoTxn_ServerCloseAbortsOpenTransactions(t *testing.T) {
+	server := newMongoCompatibilityMatrixServer(t)
+	lsid := makeTestLSID(0x61)
+
+	resp := serveCommand(t, server, 1, bson.D{
+		{Key: "insert", Value: "close_test"},
+		{Key: "documents", Value: bson.A{bson.D{{Key: "_id", Value: "c1"}}}},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "startTransaction", Value: true},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "app"},
+	})
+	if okVal, _ := resp.Lookup("ok").DoubleOK(); okVal != 1 {
+		t.Fatalf("insert in txn failed: %v", resp)
+	}
+
+	mgr := server.txnManagerForServer()
+	mgr.mu.Lock()
+	activeBefore := len(mgr.active)
+	mgr.mu.Unlock()
+	if activeBefore != 1 {
+		t.Fatalf("active txns before Close = %d, want 1", activeBefore)
+	}
+
+	if err := server.Close(); err != nil {
+		t.Fatalf("server.Close: %v", err)
+	}
+
+	mgr.mu.Lock()
+	activeAfter := len(mgr.active)
+	mgr.mu.Unlock()
+	if activeAfter != 0 {
+		t.Fatalf("active txns after Close = %d, want 0", activeAfter)
+	}
+}
+
+func TestMongoTxn_ScanLimitReturnsExplicitError(t *testing.T) {
+	server := newMongoCompatibilityMatrixServer(t)
+	server.MaxFindScanDocuments = 2
+
+	resp := serveCommand(t, server, 1, bson.D{
+		{Key: "insert", Value: "scan_limit"},
+		{Key: "documents", Value: bson.A{
+			bson.D{{Key: "_id", Value: "d1"}, {Key: "v", Value: int32(1)}},
+			bson.D{{Key: "_id", Value: "d2"}, {Key: "v", Value: int32(2)}},
+			bson.D{{Key: "_id", Value: "d3"}, {Key: "v", Value: int32(3)}},
+		}},
+		{Key: "$db", Value: "app"},
+	})
+	if okVal, _ := resp.Lookup("ok").DoubleOK(); okVal != 1 {
+		t.Fatalf("seed insert failed: %v", resp)
+	}
+
+	lsid := makeTestLSID(0x71)
+	findResp := serveCommand(t, server, 1, bson.D{
+		{Key: "find", Value: "scan_limit"},
+		{Key: "filter", Value: bson.D{}},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "startTransaction", Value: true},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "app"},
+	})
+	if okVal, ok := findResp.Lookup("ok").DoubleOK(); ok && okVal == 1 {
+		t.Fatalf("expected scan limit error, got ok=1: %v", findResp)
+	}
+}
+
+func TestMongoTxn_UpsertDuplicateKeyReturns11000(t *testing.T) {
+	// Verify txnWriteCommandError maps ErrDocumentExists and ErrUniqueIndexConflict to 11000.
+	for _, err := range []error{collections.ErrDocumentExists, collections.ErrUniqueIndexConflict} {
+		doc, marshalErr := txnWriteCommandError(err)
+		if marshalErr != nil {
+			t.Fatalf("txnWriteCommandError(%v): %v", err, marshalErr)
+		}
+		assertCommandErrorCode(t, bson.Raw(doc), mongoTxnCodeDuplicateKey, "DuplicateKey")
+	}
+
+	server := newMongoCompatibilityMatrixServer(t)
+	if _, err := server.Collections.CreateCollection(&collections.CollectionMeta{
+		Name: "app.dup_upsert",
+		Indexes: []collections.IndexDefinition{
+			{Name: "email_1", Field: "email", Unique: true, ValueType: collections.IndexValueString},
+		},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+
+	resp := serveCommand(t, server, 1, bson.D{
+		{Key: "insert", Value: "dup_upsert"},
+		{Key: "documents", Value: bson.A{
+			bson.D{{Key: "_id", Value: "dup1"}, {Key: "email", Value: "a@example.com"}},
+		}},
+		{Key: "$db", Value: "app"},
+	})
+	if okVal, _ := resp.Lookup("ok").DoubleOK(); okVal != 1 {
+		t.Fatalf("seed insert failed: %v", resp)
+	}
+
+	lsid := makeTestLSID(0x81)
+	// Upsert a new _id with a conflicting unique email; commit must return DuplicateKey (11000).
+	updResp := serveCommand(t, server, 1, bson.D{
+		{Key: "update", Value: "dup_upsert"},
+		{Key: "updates", Value: bson.A{
+			bson.D{
+				{Key: "q", Value: bson.D{{Key: "_id", Value: "dup2"}}},
+				{Key: "u", Value: bson.D{{Key: "$set", Value: bson.D{{Key: "email", Value: "a@example.com"}}}}},
+				{Key: "upsert", Value: true},
+			},
+		}},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "startTransaction", Value: true},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "app"},
+	})
+	if okVal, _ := updResp.Lookup("ok").DoubleOK(); okVal != 1 {
+		t.Fatalf("upsert staging failed: %v", updResp)
+	}
+
+	commitResp := serveCommand(t, server, 1, bson.D{
+		{Key: "commitTransaction", Value: int32(1)},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: int64(1)},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "app"},
+	})
+	assertCommandErrorCode(t, commitResp, mongoTxnCodeDuplicateKey, "DuplicateKey")
 }

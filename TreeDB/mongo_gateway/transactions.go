@@ -87,20 +87,27 @@ func (s *Server) txnManagerForServer() *mongoTxnManager {
 	return s.txnMgr
 }
 
-func (m *mongoTxnManager) sweepLocked(now int64) {
+func abortMongoTxnEntries(entries []*mongoActiveTxn) {
+	for _, entry := range entries {
+		entry.mu.Lock()
+		if !entry.closed && entry.tx != nil {
+			_ = entry.tx.Abort()
+			entry.closed = true
+		}
+		entry.mu.Unlock()
+	}
+}
+
+func (m *mongoTxnManager) sweepLocked(now int64) []*mongoActiveTxn {
 	idleNanos := int64(m.idleTimeout)
 	if idleNanos <= 0 {
 		idleNanos = int64(mongoTxnIdleTimeout)
 	}
+	var toAbort []*mongoActiveTxn
 	for k, entry := range m.active {
 		if now-entry.lastActivity > idleNanos {
 			delete(m.active, k)
-			entry.mu.Lock()
-			if !entry.closed && entry.tx != nil {
-				_ = entry.tx.Abort()
-				entry.closed = true
-			}
-			entry.mu.Unlock()
+			toAbort = append(toAbort, entry)
 			m.recordCompletedLocked(k, mongoTxnOutcomeAborted, nil, now)
 		}
 	}
@@ -119,6 +126,7 @@ func (m *mongoTxnManager) sweepLocked(now int64) {
 		}
 		break
 	}
+	return toAbort
 }
 
 func (m *mongoTxnManager) recordCompletedLocked(key mongoTxnKey, kind mongoTxnOutcomeKind, reply wire.Document, now int64) {
@@ -162,14 +170,7 @@ func (m *mongoTxnManager) DropSession(sessionUUID [16]byte) {
 		}
 	}
 	m.mu.Unlock()
-	for _, entry := range toAbort {
-		entry.mu.Lock()
-		if !entry.closed && entry.tx != nil {
-			_ = entry.tx.Abort()
-			entry.closed = true
-		}
-		entry.mu.Unlock()
-	}
+	abortMongoTxnEntries(toAbort)
 }
 
 func (m *mongoTxnManager) AbortAll() {
@@ -183,14 +184,7 @@ func (m *mongoTxnManager) AbortAll() {
 		toAbort = append(toAbort, entry)
 	}
 	m.mu.Unlock()
-	for _, entry := range toAbort {
-		entry.mu.Lock()
-		if !entry.closed && entry.tx != nil {
-			_ = entry.tx.Abort()
-			entry.closed = true
-		}
-		entry.mu.Unlock()
-	}
+	abortMongoTxnEntries(toAbort)
 }
 
 func (s *Server) dropTxnSessionsFromEndSessions(command wire.Document) {
@@ -312,16 +306,18 @@ func (s *Server) acquireTxnForCommand(hdr mongoTxnHeader) (*mongoActiveTxn, wire
 	now := time.Now().UnixNano()
 
 	mgr.mu.Lock()
-	mgr.sweepLocked(now)
+	expired := mgr.sweepLocked(now)
 
 	if hdr.startTransaction {
 		if _, exists := mgr.active[hdr.key]; exists {
 			mgr.mu.Unlock()
+			abortMongoTxnEntries(expired)
 			doc, err := commandError(commandCodeBadValue, "BadValue", "transaction already active for (lsid, txnNumber)")
 			return nil, doc, err
 		}
 		if out, done := mgr.completed[hdr.key]; done {
 			mgr.mu.Unlock()
+			abortMongoTxnEntries(expired)
 			if out.kind == mongoTxnOutcomeCommitted {
 				doc, err := commandError(mongoTxnCodeTransactionCommitted, "TransactionCommitted", "transaction already committed for (lsid, txnNumber)")
 				return nil, doc, err
@@ -331,14 +327,46 @@ func (s *Server) acquireTxnForCommand(hdr mongoTxnHeader) (*mongoActiveTxn, wire
 		}
 		if len(mgr.active) >= mongoTxnMaxActive {
 			mgr.mu.Unlock()
+			abortMongoTxnEntries(expired)
 			doc, err := mongoTransientTxnError(mongoTxnCodeWriteConflict, "WriteConflict", "too many concurrent active transactions")
 			return nil, doc, err
 		}
+		mgr.mu.Unlock()
+		abortMongoTxnEntries(expired)
+
 		tx, err := s.Collections.BeginTransaction()
 		if err != nil {
-			mgr.mu.Unlock()
 			doc, docErr := commandError(mongoTxnCodeInternalError, "InternalError", err.Error())
 			return nil, doc, docErr
+		}
+
+		now = time.Now().UnixNano()
+		mgr.mu.Lock()
+		expired2 := mgr.sweepLocked(now)
+		if _, exists := mgr.active[hdr.key]; exists {
+			mgr.mu.Unlock()
+			abortMongoTxnEntries(expired2)
+			_ = tx.Abort()
+			doc, err := commandError(commandCodeBadValue, "BadValue", "transaction already active for (lsid, txnNumber)")
+			return nil, doc, err
+		}
+		if out, done := mgr.completed[hdr.key]; done {
+			mgr.mu.Unlock()
+			abortMongoTxnEntries(expired2)
+			_ = tx.Abort()
+			if out.kind == mongoTxnOutcomeCommitted {
+				doc, err := commandError(mongoTxnCodeTransactionCommitted, "TransactionCommitted", "transaction already committed for (lsid, txnNumber)")
+				return nil, doc, err
+			}
+			doc, err := commandError(commandCodeBadValue, "BadValue", "transaction already aborted for (lsid, txnNumber)")
+			return nil, doc, err
+		}
+		if len(mgr.active) >= mongoTxnMaxActive {
+			mgr.mu.Unlock()
+			abortMongoTxnEntries(expired2)
+			_ = tx.Abort()
+			doc, err := mongoTransientTxnError(mongoTxnCodeWriteConflict, "WriteConflict", "too many concurrent active transactions")
+			return nil, doc, err
 		}
 		entry := &mongoActiveTxn{
 			tx:           tx,
@@ -346,6 +374,7 @@ func (s *Server) acquireTxnForCommand(hdr mongoTxnHeader) (*mongoActiveTxn, wire
 		}
 		mgr.active[hdr.key] = entry
 		mgr.mu.Unlock()
+		abortMongoTxnEntries(expired2)
 		return entry, nil, nil
 	}
 
@@ -353,6 +382,7 @@ func (s *Server) acquireTxnForCommand(hdr mongoTxnHeader) (*mongoActiveTxn, wire
 	if !ok {
 		out, done := mgr.completed[hdr.key]
 		mgr.mu.Unlock()
+		abortMongoTxnEntries(expired)
 		if done && out.kind == mongoTxnOutcomeCommitted {
 			doc, err := commandError(mongoTxnCodeTransactionCommitted, "TransactionCommitted", "transaction already committed")
 			return nil, doc, err
@@ -362,6 +392,7 @@ func (s *Server) acquireTxnForCommand(hdr mongoTxnHeader) (*mongoActiveTxn, wire
 	}
 	entry.lastActivity = now
 	mgr.mu.Unlock()
+	abortMongoTxnEntries(expired)
 	return entry, nil, nil
 }
 
@@ -384,11 +415,12 @@ func (s *Server) commitTransactionResponse(ctx context.Context, command wire.Doc
 	now := time.Now().UnixNano()
 
 	mgr.mu.Lock()
-	mgr.sweepLocked(now)
+	expired := mgr.sweepLocked(now)
 	entry, active := mgr.active[hdr.key]
 	if !active {
 		out, done := mgr.completed[hdr.key]
 		mgr.mu.Unlock()
+		abortMongoTxnEntries(expired)
 		if done && out.kind == mongoTxnOutcomeCommitted {
 			if len(out.reply) > 0 {
 				return append(wire.Document(nil), out.reply...), nil
@@ -399,6 +431,7 @@ func (s *Server) commitTransactionResponse(ctx context.Context, command wire.Doc
 	}
 	delete(mgr.active, hdr.key)
 	mgr.mu.Unlock()
+	abortMongoTxnEntries(expired)
 
 	entry.mu.Lock()
 	defer entry.mu.Unlock()
@@ -452,11 +485,12 @@ func (s *Server) abortTransactionResponse(command wire.Document) (wire.Document,
 	now := time.Now().UnixNano()
 
 	mgr.mu.Lock()
-	mgr.sweepLocked(now)
+	expired := mgr.sweepLocked(now)
 	entry, active := mgr.active[hdr.key]
 	if !active {
 		out, done := mgr.completed[hdr.key]
 		mgr.mu.Unlock()
+		abortMongoTxnEntries(expired)
 		if done {
 			if out.kind == mongoTxnOutcomeAborted {
 				if len(out.reply) > 0 {
@@ -470,6 +504,7 @@ func (s *Server) abortTransactionResponse(command wire.Document) (wire.Document,
 	}
 	delete(mgr.active, hdr.key)
 	mgr.mu.Unlock()
+	abortMongoTxnEntries(expired)
 
 	entry.mu.Lock()
 	if !entry.closed && entry.tx != nil {
@@ -525,6 +560,27 @@ func (s *Server) dispatchTransactionalCommand(ctx context.Context, name string, 
 	}
 }
 
+func txnMetaDocFormat(meta collections.CollectionMeta) collections.DocumentFormat {
+	if meta.Options.DocumentFormat == "" {
+		return collections.DocumentFormatJSON
+	}
+	return meta.Options.DocumentFormat
+}
+
+func txnCollectionDocFormat(col *collections.Collection) collections.DocumentFormat {
+	if col == nil {
+		return collections.DocumentFormatJSON
+	}
+	return txnMetaDocFormat(col.Meta())
+}
+
+func txnWriteCommandError(err error) (wire.Document, error) {
+	if errors.Is(err, collections.ErrDocumentExists) || errors.Is(err, collections.ErrUniqueIndexConflict) {
+		return commandError(mongoTxnCodeDuplicateKey, "DuplicateKey", err.Error())
+	}
+	return commandError(mongoTxnCodeInternalError, "InternalError", err.Error())
+}
+
 func (s *Server) txnScanCollectionDocs(tx *collections.Transaction, colName string) ([]struct {
 	id  []byte
 	doc wire.Document
@@ -532,26 +588,24 @@ func (s *Server) txnScanCollectionDocs(tx *collections.Transaction, colName stri
 	col, err := s.openCollectionCached(colName)
 	if err != nil {
 		if errors.Is(err, collections.ErrCollectionNotFound) {
-			return nil, collections.DocumentFormatBSON, nil, nil
+			return nil, collections.DocumentFormatJSON, nil, nil
 		}
 		return nil, "", nil, err
 	}
 	meta, err := tx.Meta(colName)
 	if err != nil {
 		if errors.Is(err, collections.ErrCollectionNotFound) {
-			return nil, collections.DocumentFormatBSON, col, nil
+			return nil, txnCollectionDocFormat(col), col, nil
 		}
 		return nil, "", nil, err
 	}
-	format := meta.Options.DocumentFormat
-	if format == "" {
-		format = collections.DocumentFormatJSON
-	}
+	format := txnMetaDocFormat(meta)
 	var out []struct {
 		id  []byte
 		doc wire.Document
 	}
-	_, err = tx.Scan(colName, 1<<20, func(rec collections.DocumentRecord) (bool, error) {
+	limit := s.maxFindScanDocuments()
+	truncated, err := tx.Scan(colName, limit, func(rec collections.DocumentRecord) (bool, error) {
 		raw, err := storedDocumentToBSONWithFormat(col, format, nil, rec.Document)
 		if err != nil {
 			return false, err
@@ -567,6 +621,9 @@ func (s *Server) txnScanCollectionDocs(tx *collections.Transaction, colName stri
 	})
 	if err != nil {
 		return nil, format, col, err
+	}
+	if truncated {
+		return nil, format, col, fmt.Errorf("Mongo gateway transaction scan requires a bounded scan and exceeded %d documents", limit)
 	}
 	return out, format, col, nil
 }
@@ -689,10 +746,7 @@ func (s *Server) txnInsertResponse(tx *collections.Transaction, command wire.Doc
 	if err != nil {
 		return commandError(mongoTxnCodeInternalError, "InternalError", err.Error())
 	}
-	format := col.Meta().Options.DocumentFormat
-	if format == "" {
-		format = collections.DocumentFormatJSON
-	}
+	format := txnCollectionDocFormat(col)
 
 	var inserted int32
 	var writeErrors bson.A
@@ -769,10 +823,7 @@ func (s *Server) txnUpdateResponse(tx *collections.Transaction, command wire.Doc
 			}
 		}
 
-		format := col.Meta().Options.DocumentFormat
-		if format == "" {
-			format = collections.DocumentFormatBSON
-		}
+		format := txnCollectionDocFormat(col)
 
 		if item.exactID && len(item.key) > 0 {
 			stored, found, err := tx.GetInto(colName, item.key, nil)
@@ -792,7 +843,7 @@ func (s *Server) txnUpdateResponse(tx *collections.Transaction, command wire.Doc
 				}
 				if changed {
 					if _, err := tx.Replace(colName, item.key, replacement); err != nil {
-						return commandError(mongoTxnCodeInternalError, "InternalError", err.Error())
+						return txnWriteCommandError(err)
 					}
 					modifiedTotal++
 				}
@@ -808,7 +859,7 @@ func (s *Server) txnUpdateResponse(tx *collections.Transaction, command wire.Doc
 					return commandError(commandCodeBadValue, "BadValue", err.Error())
 				}
 				if _, err := tx.Insert(colName, id, payload); err != nil {
-					return commandError(mongoTxnCodeInternalError, "InternalError", err.Error())
+					return txnWriteCommandError(err)
 				}
 				matchedTotal++
 				upserted = append(upserted, mongoUpdateUpserted{
@@ -836,7 +887,10 @@ func (s *Server) txnUpdateResponse(tx *collections.Transaction, command wire.Doc
 			itemMatched = true
 			matchedTotal++
 			stored, found, err := tx.GetInto(colName, row.id, nil)
-			if err != nil || !found {
+			if err != nil {
+				return commandError(mongoTxnCodeInternalError, "InternalError", err.Error())
+			}
+			if !found {
 				continue
 			}
 			itemCopy := item
@@ -852,7 +906,7 @@ func (s *Server) txnUpdateResponse(tx *collections.Transaction, command wire.Doc
 			}
 			if changed {
 				if _, err := tx.Replace(colName, row.id, replacement); err != nil {
-					return commandError(mongoTxnCodeInternalError, "InternalError", err.Error())
+					return txnWriteCommandError(err)
 				}
 				modifiedTotal++
 			}
@@ -870,7 +924,7 @@ func (s *Server) txnUpdateResponse(tx *collections.Transaction, command wire.Doc
 				return commandError(commandCodeBadValue, "BadValue", err.Error())
 			}
 			if _, err := tx.Insert(colName, id, payload); err != nil {
-				return commandError(mongoTxnCodeInternalError, "InternalError", err.Error())
+				return txnWriteCommandError(err)
 			}
 			matchedTotal++
 			upserted = append(upserted, mongoUpdateUpserted{
@@ -1096,10 +1150,7 @@ func (s *Server) txnFindAndModifyResponse(tx *collections.Transaction, command w
 			if err != nil {
 				return commandError(mongoTxnCodeInternalError, "InternalError", err.Error())
 			}
-			format = col.Meta().Options.DocumentFormat
-			if format == "" {
-				format = collections.DocumentFormatBSON
-			}
+			format = txnCollectionDocFormat(col)
 		}
 		upsertDoc, err := mongoUpsertDocument(item)
 		if err != nil {
@@ -1110,7 +1161,7 @@ func (s *Server) txnFindAndModifyResponse(tx *collections.Transaction, command w
 			return commandError(commandCodeBadValue, "BadValue", err.Error())
 		}
 		if _, err := tx.Insert(colName, id, payload); err != nil {
-			return commandError(mongoTxnCodeInternalError, "InternalError", err.Error())
+			return txnWriteCommandError(err)
 		}
 		var val any = nil
 		if newImage {
@@ -1151,7 +1202,7 @@ func (s *Server) txnFindAndModifyResponse(tx *collections.Transaction, command w
 	}
 	if changed {
 		if _, err := tx.Replace(colName, target.id, replacement); err != nil {
-			return commandError(mongoTxnCodeInternalError, "InternalError", err.Error())
+			return txnWriteCommandError(err)
 		}
 	}
 	valDoc := target.doc

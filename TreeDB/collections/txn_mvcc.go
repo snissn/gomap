@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 	"sort"
 	"sync"
 
@@ -14,6 +13,7 @@ import (
 	"github.com/snissn/gomap/TreeDB/internal/iterator"
 	"github.com/snissn/gomap/TreeDB/internal/mappedresource"
 	"github.com/snissn/gomap/TreeDB/node"
+	"github.com/snissn/gomap/TreeDB/tree"
 )
 
 var (
@@ -78,13 +78,14 @@ type txnCollectionState struct {
 // transaction with snapshot isolation, read-your-own-writes, optimistic
 // write-conflict detection, and atomic all-or-nothing commit.
 type Transaction struct {
-	mu          sync.Mutex
-	manager     *CollectionManager
-	opts        TransactionOptions
-	startSeq    uint64
-	snap        *backenddb.Snapshot // shared DB snapshot for legacy mode
-	collections map[string]*txnCollectionState
-	closed      bool
+	mu            sync.Mutex
+	manager       *CollectionManager
+	opts          TransactionOptions
+	startSeq      uint64
+	snap          *backenddb.Snapshot             // shared DB snapshot for legacy mode
+	nativeCapture backenddb.NativeSemanticCapture // shared complete-cut capture for nativeJSON mode
+	collections   map[string]*txnCollectionState
+	closed        bool
 }
 
 // BeginTransaction starts a new snapshot-isolated multi-document,
@@ -108,7 +109,7 @@ func (m *CollectionManager) BeginTransaction(opts ...TransactionOptions) (*Trans
 	// Flush any pending write-domain buffers before pinning the snapshot so the
 	// transaction observes all previously completed writes.
 	if m.db != nil {
-		if err := m.FlushAll(); err != nil {
+		if err := retryOrderedRootPublishConflict(m.FlushAll); err != nil {
 			return nil, err
 		}
 	}
@@ -119,8 +120,22 @@ func (m *CollectionManager) BeginTransaction(opts ...TransactionOptions) (*Trans
 		return nil, backenddb.ErrClosed
 	}
 	startSeq := m.txnSeq.Load()
-	var snap *backenddb.Snapshot
-	if m.db != nil {
+	var (
+		snap          *backenddb.Snapshot
+		nativeCapture backenddb.NativeSemanticCapture
+	)
+	if m.nativeJSON != nil {
+		if m.nativeJSON.db == nil {
+			m.txnCommitMu.Unlock()
+			return nil, backenddb.ErrClosed
+		}
+		var err error
+		nativeCapture, err = m.nativeJSON.db.CaptureNativeSemanticState()
+		if err != nil {
+			m.txnCommitMu.Unlock()
+			return nil, err
+		}
+	} else if m.db != nil {
 		snap = m.db.AcquireSnapshot()
 		if snap == nil {
 			m.txnCommitMu.Unlock()
@@ -132,10 +147,11 @@ func (m *CollectionManager) BeginTransaction(opts ...TransactionOptions) (*Trans
 	m.txnCommitMu.Unlock()
 
 	return &Transaction{
-		manager:  m,
-		opts:     opt,
-		startSeq: startSeq,
-		snap:     snap,
+		manager:       m,
+		opts:          opt,
+		startSeq:      startSeq,
+		snap:          snap,
+		nativeCapture: nativeCapture,
 	}, nil
 }
 
@@ -398,6 +414,9 @@ func (tx *Transaction) Update(collectionName string, id []byte, update func(curr
 	if err != nil {
 		return false, false, err
 	}
+	if tx.opts.TrackReadSet {
+		tx.recordReadLocked(st, id)
+	}
 	var current []byte
 	var found bool
 	if st.writes != nil {
@@ -577,6 +596,10 @@ func (tx *Transaction) closeLocked(commitMuHeld bool) error {
 		st.snapDocCache = nil
 	}
 	tx.collections = nil
+	if tx.nativeCapture != nil {
+		closeErr = errors.Join(closeErr, tx.nativeCapture.Close())
+		tx.nativeCapture = nil
+	}
 	if tx.snap != nil {
 		closeErr = errors.Join(closeErr, tx.snap.Close())
 		tx.snap = nil
@@ -611,9 +634,12 @@ func (tx *Transaction) ensureCollectionLocked(name string) (*txnCollectionState,
 	}
 	var view *CollectionReadView
 	if tx.manager.nativeJSON != nil {
-		view, err = col.OpenCollectionReadView()
-		if err != nil {
+		view, err = col.openNativeReadViewFromCapture(tx.nativeCapture)
+		if err != nil && !errors.Is(err, tree.ErrKeyNotFound) {
 			return nil, err
+		}
+		if errors.Is(err, tree.ErrKeyNotFound) {
+			view = nil
 		}
 	} else {
 		catalog, err := col.catalogForSnapshot(tx.snap)
@@ -796,9 +822,77 @@ func (tx *Transaction) recordCommittedKeysLocked(newSeq uint64) {
 }
 
 func (tx *Transaction) validateReadOnlyConflictsLocked() error {
+	m := tx.manager
+	if m.isClosing() {
+		return backenddb.ErrClosed
+	}
+	colNames := make([]string, 0, len(tx.collections))
 	for colName, st := range tx.collections {
+		if len(st.reads) == 0 {
+			continue
+		}
+		colNames = append(colNames, colName)
 		for docKey := range st.reads {
 			if tx.checkKeyVersionConflictLocked(colName, docKey) {
+				return ErrTxnConflict
+			}
+		}
+	}
+	if len(colNames) == 0 {
+		return nil
+	}
+	sort.Strings(colNames)
+
+	if m.nativeJSON != nil {
+		for _, colName := range colNames {
+			st := tx.collections[colName]
+			for docKey := range st.reads {
+				liveDoc, err := st.col.Get([]byte(docKey))
+				if err != nil {
+					return err
+				}
+				snapExists := st.snapExisted[docKey]
+				snapDoc := st.snapDocCache[docKey]
+				if snapExists != (liveDoc != nil) || (snapExists && !bytes.Equal(snapDoc, liveDoc)) {
+					return ErrTxnConflict
+				}
+			}
+		}
+		return nil
+	}
+
+	for _, colName := range colNames {
+		col := tx.collections[colName].col
+		if err := retryOrderedRootPublishConflict(col.flushBufferedWrites); err != nil {
+			return err
+		}
+	}
+	liveSnap := m.db.AcquireSnapshot()
+	if liveSnap == nil {
+		return backenddb.ErrClosed
+	}
+	defer func() { _ = liveSnap.Close() }()
+
+	for _, colName := range colNames {
+		st := tx.collections[colName]
+		cat, err := st.col.catalogForSnapshot(liveSnap)
+		if err != nil {
+			return err
+		}
+		for docKey := range st.reads {
+			var (
+				liveDoc   []byte
+				liveFound bool
+			)
+			if cat != nil {
+				liveDoc, liveFound, err = collectionGetAppendAtCatalogRoot(liveSnap, cat, cat.primaryRootName, []byte(docKey), nil)
+				if err != nil {
+					return err
+				}
+			}
+			snapExists := st.snapExisted[docKey]
+			snapDoc := st.snapDocCache[docKey]
+			if snapExists != liveFound || (snapExists && !bytes.Equal(snapDoc, liveDoc)) {
 				return ErrTxnConflict
 			}
 		}
@@ -962,11 +1056,61 @@ func (tx *Transaction) commitLegacyLocked(ctx context.Context) error {
 	}
 	sort.Strings(allNames)
 
-	// Flush write domains of all touched collections so liveSnap sees all
-	// completed non-transactional writes.
+	// Pre-flush write domains outside domain.mu to drain async indexed flushes
+	// and vector publication admission before acquiring all domain locks.
 	for _, name := range allNames {
-		if err := tx.collections[name].col.flushBufferedWrites(); err != nil {
+		col := tx.collections[name].col
+		if err := retryOrderedRootPublishConflict(col.flushBufferedWrites); err != nil {
 			return err
+		}
+	}
+
+	// Acquire writeDomain.mu for all touched collections in deterministic sorted
+	// order so no concurrent non-transactional write can interleave between
+	// flush, liveSnap conflict check, atomic publish, and domain cache update.
+	lockedDomains := make([]*collectionWriteDomain, 0, len(allNames))
+	unlockDomains := func() {
+		for i := len(lockedDomains) - 1; i >= 0; i-- {
+			lockedDomains[i].mu.Unlock()
+		}
+		lockedDomains = lockedDomains[:0]
+	}
+	defer func() { unlockDomains() }()
+
+	for {
+		var asyncCol *Collection
+		for _, name := range allNames {
+			col := tx.collections[name].col
+			domain := col.writeDomain
+			if domain == nil {
+				continue
+			}
+			domain.mu.Lock()
+			lockedDomains = append(lockedDomains, domain)
+			if domain.indexedAsyncFlushRunning() {
+				asyncCol = col
+				break
+			}
+		}
+		if asyncCol != nil {
+			unlockDomains()
+			if err := retryOrderedRootPublishConflict(asyncCol.flushBufferedWrites); err != nil {
+				return err
+			}
+			continue
+		}
+		break
+	}
+
+	// Re-flush any non-transactional writes that arrived before domain.mu.Lock().
+	for _, name := range allNames {
+		col := tx.collections[name].col
+		if domain := col.writeDomain; domain != nil {
+			if err := retryOrderedRootPublishConflict(func() error {
+				return col.flushBufferedWritesLocked(domain)
+			}); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -980,7 +1124,7 @@ func (tx *Transaction) commitLegacyLocked(ctx context.Context) error {
 	liveCatalogs := make(map[string]*collectionCatalog, len(allNames))
 	for _, colName := range allNames {
 		st := tx.collections[colName]
-		cat, err := st.col.catalogForSnapshot(liveSnap)
+		cat, err := st.col.catalogForSnapshotWithWriteDomainLocked(liveSnap)
 		if err != nil {
 			return err
 		}
@@ -1197,26 +1341,33 @@ func (tx *Transaction) commitLegacyLocked(ctx context.Context) error {
 	}
 
 	// 3. Single atomic COW B+Tree + system catalog commit across ALL collections.
-	newSystemRoot, newRootIDs, err := m.db.PublishOrderedRootDeltaBatchGroupWithSystemDeltaBuilder(
-		allOrdered,
-		func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
-			if len(rootIDs) != len(allRootNames) {
-				return nil, fmt.Errorf("collections: txn root count mismatch: got %d want %d", len(rootIDs), len(allRootNames))
-			}
-			updates := make(map[string][]byte, len(allRootNames)+len(commits))
-			for i, rootName := range allRootNames {
-				updates[systemCollectionRootKey(rootName)] = encodeRootID(rootIDs[i])
-			}
-			for _, c := range commits {
-				cRootNames := allRootNames[c.startIndex:c.endIndex]
-				if err := c.col.addDocumentMutationGenerationUpdate(updates, c.meta, cRootNames); err != nil {
-					return nil, err
-				}
-			}
-			return buildSystemDeltaIterator(updates)
-		},
+	var (
+		newSystemRoot uint64
+		newRootIDs    []uint64
 	)
-	if err != nil {
+	if err := retryOrderedRootPublishConflict(func() error {
+		var pubErr error
+		newSystemRoot, newRootIDs, pubErr = m.db.PublishOrderedRootDeltaBatchGroupWithSystemDeltaBuilder(
+			allOrdered,
+			func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
+				if len(rootIDs) != len(allRootNames) {
+					return nil, fmt.Errorf("collections: txn root count mismatch: got %d want %d", len(rootIDs), len(allRootNames))
+				}
+				updates := make(map[string][]byte, len(allRootNames)+len(commits))
+				for i, rootName := range allRootNames {
+					updates[systemCollectionRootKey(rootName)] = encodeRootID(rootIDs[i])
+				}
+				for _, c := range commits {
+					cRootNames := allRootNames[c.startIndex:c.endIndex]
+					if err := c.col.addDocumentMutationGenerationUpdate(updates, c.meta, cRootNames); err != nil {
+						return nil, err
+					}
+				}
+				return buildSystemDeltaIterator(updates)
+			},
+		)
+		return pubErr
+	}); err != nil {
 		return err
 	}
 
@@ -1227,7 +1378,6 @@ func (tx *Transaction) commitLegacyLocked(ctx context.Context) error {
 		nextCatalog := cloneCatalogWithRootUpdates(c.catalog, c.meta, cRootNames, cRootIDs)
 		c.col.rememberCatalogAtSystemRoot(newSystemRoot, nextCatalog)
 		if domain := c.col.writeDomain; domain != nil {
-			domain.mu.Lock()
 			domain.loaded = true
 			domain.meta = c.meta
 			domain.catalog = nextCatalog
@@ -1235,7 +1385,6 @@ func (tx *Transaction) commitLegacyLocked(ctx context.Context) error {
 			domain.baseSystemRoot = newSystemRoot
 			domain.primaryRoot = nextCatalog.rootID(collectionPrimaryRootName(c.meta.Name))
 			domain.publishCatalogCacheLocked()
-			domain.mu.Unlock()
 		}
 	}
 
@@ -1310,22 +1459,28 @@ func validateTxnUniqueIndexes(
 				if rootID == 0 {
 					continue
 				}
-				// Probe persisted unique index for prefix encodedVal || 0x00.
-				prefix := make([]byte, len(encodedVal)+1)
-				copy(prefix, encodedVal)
-				prefix[len(encodedVal)] = 0x00
-				upper := slices.Clone(prefix)
-				upper[len(upper)-1] = 0x01
-				it, err := collectionIteratorAtCatalogRoot(snap, cat, rootName, prefix, upper, false)
+				// Probe persisted unique index using the canonical secondary index key prefix.
+				_, prefix, err := appendIndexValuePrefixSlice(make([]byte, 0, 2+len(encodedVal)), encodedVal)
+				if err != nil {
+					return err
+				}
+				it, err := collectionIteratorAtCatalogRoot(snap, cat, rootName, prefix, prefixEnd(prefix), true)
 				if err != nil {
 					return err
 				}
 				if it != nil {
 					for it.Valid() {
 						key := it.Key()
-						if len(key) > len(prefix) && bytes.HasPrefix(key, prefix) {
-							existingID := string(key[len(prefix):])
-							if _, willBeReplaced := replacedIDs[existingID]; !willBeReplaced {
+						if !bytes.HasPrefix(key, prefix) {
+							break
+						}
+						ownerID, idErr := indexKeyDocumentID(r.def.valueType, key)
+						if idErr != nil {
+							_ = it.Close()
+							return idErr
+						}
+						if !it.IsDeleted() {
+							if _, willBeReplaced := replacedIDs[string(ownerID)]; !willBeReplaced {
 								_ = it.Close()
 								return ErrUniqueIndexConflict
 							}
@@ -1342,4 +1497,16 @@ func validateTxnUniqueIndexes(
 		}
 	}
 	return nil
+}
+
+func retryOrderedRootPublishConflict(fn func() error) error {
+	const maxAttempts = 16
+	var err error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		err = fn()
+		if err == nil || !isRetriableOrderedRootPublishConflict(err) {
+			return err
+		}
+	}
+	return err
 }

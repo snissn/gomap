@@ -326,6 +326,7 @@ func (s *Server) Close() error {
 	s.collectionCacheMu.Unlock()
 	s.closeActiveListeners()
 	s.closeActiveConns()
+	s.txnManagerForServer().AbortAll()
 	s.closeUpdateCoalescers()
 	s.closeInsertCoalescers()
 	s.cursorMu.Lock()

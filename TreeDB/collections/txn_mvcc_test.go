@@ -645,3 +645,311 @@ func BenchmarkCollectionTxnCommit(b *testing.B) {
 		}
 	}
 }
+
+func TestCollectionTxn_ConcurrentNonTransactionalStress(t *testing.T) {
+	_, mgr, _ := openTxnTestManager(t)
+
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name:    "col_a",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+	}); err != nil {
+		t.Fatalf("create col_a: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name:    "col_b",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+	}); err != nil {
+		t.Fatalf("create col_b: %v", err)
+	}
+	colA, err := mgr.OpenCollection("col_a")
+	if err != nil {
+		t.Fatalf("open col_a: %v", err)
+	}
+	colB, err := mgr.OpenCollection("col_b")
+	if err != nil {
+		t.Fatalf("open col_b: %v", err)
+	}
+
+	const numKeys = 16
+	for i := 0; i < numKeys; i++ {
+		id := []byte(fmt.Sprintf("k%02d", i))
+		doc := []byte(fmt.Sprintf(`{"v":%d}`, i))
+		if _, err := colA.Insert(id, doc); err != nil {
+			t.Fatalf("seed col_a %s: %v", id, err)
+		}
+		if _, err := colB.Insert(id, doc); err != nil {
+			t.Fatalf("seed col_b %s: %v", id, err)
+		}
+	}
+
+	ctx := context.Background()
+	var wg sync.WaitGroup
+	var txnCommitted atomic.Int64
+	var nonTxnWrites atomic.Int64
+	errCh := make(chan error, 16)
+
+	// Transactional workers touching both col_a and col_b.
+	for w := 0; w < 4; w++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for iter := 0; iter < 30; iter++ {
+				tx, err := mgr.BeginTransaction()
+				if err != nil {
+					errCh <- fmt.Errorf("BeginTransaction: %w", err)
+					return
+				}
+				idA := []byte(fmt.Sprintf("k%02d", (worker+iter)%numKeys))
+				idB := []byte(fmt.Sprintf("k%02d", (worker+iter+1)%numKeys))
+				doc := []byte(fmt.Sprintf(`{"w":%d,"i":%d}`, worker, iter))
+				if _, err := tx.Replace("col_a", idA, doc); err != nil {
+					_ = tx.Abort()
+					errCh <- fmt.Errorf("tx.Replace col_a: %w", err)
+					return
+				}
+				if _, err := tx.Replace("col_b", idB, doc); err != nil {
+					_ = tx.Abort()
+					errCh <- fmt.Errorf("tx.Replace col_b: %w", err)
+					return
+				}
+				err = tx.Commit(ctx)
+				if err == nil {
+					txnCommitted.Add(1)
+				} else if !errors.Is(err, ErrTxnConflict) {
+					errCh <- fmt.Errorf("tx.Commit unexpected err: %w", err)
+					return
+				}
+			}
+		}(w)
+	}
+
+	// Non-transactional writers concurrently mutating col_a and col_b.
+	for w := 0; w < 4; w++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			target := colA
+			if worker%2 == 1 {
+				target = colB
+			}
+			for iter := 0; iter < 40; iter++ {
+				id := []byte(fmt.Sprintf("k%02d", (worker*3+iter)%numKeys))
+				doc := []byte(fmt.Sprintf(`{"nontxn":%d,"i":%d}`, worker, iter))
+				if _, err := target.Replace(id, doc); err != nil {
+					errCh <- fmt.Errorf("non-txn Replace: %w", err)
+					return
+				}
+				nonTxnWrites.Add(1)
+			}
+		}(w)
+	}
+
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+	if txnCommitted.Load() == 0 {
+		t.Fatal("expected at least one committed transaction")
+	}
+	if nonTxnWrites.Load() == 0 {
+		t.Fatal("expected non-transactional writes to succeed")
+	}
+
+	// Verify all keys remain valid JSON across both collections.
+	for i := 0; i < numKeys; i++ {
+		id := []byte(fmt.Sprintf("k%02d", i))
+		for _, col := range []*Collection{colA, colB} {
+			got, err := col.Get(id)
+			if err != nil {
+				t.Fatalf("Get(%s, %s): %v", col.Name(), id, err)
+			}
+			if !json.Valid(got) {
+				t.Fatalf("corrupted JSON for %s/%s: %q", col.Name(), id, got)
+			}
+		}
+	}
+}
+
+func TestCollectionTxn_NativeModeCrossCollectionSnapshotIsolation(t *testing.T) {
+	_, mgr, _, _ := nativeCatalogFixture(t, t.TempDir(), true)
+	if mgr.nativeJSON == nil {
+		t.Fatal("expected nativeJSON mode")
+	}
+
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name:    "accounts",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+	}); err != nil {
+		t.Fatalf("create accounts: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name:    "ledger",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+	}); err != nil {
+		t.Fatalf("create ledger: %v", err)
+	}
+	accounts, err := mgr.OpenCollection("accounts")
+	if err != nil {
+		t.Fatalf("open accounts: %v", err)
+	}
+	ledger, err := mgr.OpenCollection("ledger")
+	if err != nil {
+		t.Fatalf("open ledger: %v", err)
+	}
+	if _, err := accounts.Insert([]byte("a1"), []byte(`{"bal":100}`)); err != nil {
+		t.Fatalf("seed accounts: %v", err)
+	}
+	if _, err := ledger.Insert([]byte("l1"), []byte(`{"bal":0}`)); err != nil {
+		t.Fatalf("seed ledger: %v", err)
+	}
+
+	// Open read transaction and read ONLY accounts/a1 before concurrent commit.
+	txRead, err := mgr.BeginTransaction(TransactionOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatalf("BeginTransaction(txRead): %v", err)
+	}
+	defer func() { _ = txRead.Abort() }()
+
+	gotA, err := txRead.Get("accounts", []byte("a1"))
+	if err != nil {
+		t.Fatalf("txRead.Get(accounts/a1): %v", err)
+	}
+	if string(gotA) != `{"bal":100}` {
+		t.Fatalf("accounts/a1 = %q, want {\"bal\":100}", gotA)
+	}
+
+	// Commit a cross-collection transfer in another transaction.
+	txWrite, err := mgr.BeginTransaction()
+	if err != nil {
+		t.Fatalf("BeginTransaction(txWrite): %v", err)
+	}
+	if _, err := txWrite.Replace("accounts", []byte("a1"), []byte(`{"bal":50}`)); err != nil {
+		t.Fatalf("txWrite.Replace(accounts/a1): %v", err)
+	}
+	if _, err := txWrite.Replace("ledger", []byte("l1"), []byte(`{"bal":50}`)); err != nil {
+		t.Fatalf("txWrite.Replace(ledger/l1): %v", err)
+	}
+	if err := txWrite.Commit(context.Background()); err != nil {
+		t.Fatalf("txWrite.Commit: %v", err)
+	}
+
+	// Now txRead opens ledger for the first time; it MUST still observe the
+	// snapshot pinned at BeginTransaction time ({"bal":0}), not the committed
+	// {"bal":50} (no torn cross-collection read).
+	gotL, err := txRead.Get("ledger", []byte("l1"))
+	if err != nil {
+		t.Fatalf("txRead.Get(ledger/l1): %v", err)
+	}
+	if string(gotL) != `{"bal":0}` {
+		t.Fatalf("torn cross-collection read in nativeJSON mode: ledger/l1 = %q, want {\"bal\":0}", gotL)
+	}
+	if err := txRead.Commit(context.Background()); err != nil {
+		t.Fatalf("txRead.Commit: %v", err)
+	}
+}
+
+func TestCollectionTxn_ReadOnlyTrackReadSetDetectsNonTransactionalWrite(t *testing.T) {
+	runCase := func(t *testing.T, mgr *CollectionManager, readOnly bool) {
+		t.Helper()
+		colName := fmt.Sprintf("ro_track_%v", readOnly)
+		if _, err := mgr.CreateCollection(&CollectionMeta{
+			Name:    colName,
+			Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+		}); err != nil {
+			t.Fatalf("create %s: %v", colName, err)
+		}
+		col, err := mgr.OpenCollection(colName)
+		if err != nil {
+			t.Fatalf("open %s: %v", colName, err)
+		}
+		if _, err := col.Insert([]byte("k1"), []byte(`{"v":1}`)); err != nil {
+			t.Fatalf("seed k1: %v", err)
+		}
+
+		tx, err := mgr.BeginTransaction(TransactionOptions{ReadOnly: readOnly, TrackReadSet: true})
+		if err != nil {
+			t.Fatalf("BeginTransaction: %v", err)
+		}
+		got, err := tx.Get(colName, []byte("k1"))
+		if err != nil || string(got) != `{"v":1}` {
+			t.Fatalf("tx.Get(k1) = %q, %v; want {\"v\":1}", got, err)
+		}
+
+		// Concurrent non-transactional write modifies k1.
+		if _, err := col.Replace([]byte("k1"), []byte(`{"v":2}`)); err != nil {
+			t.Fatalf("non-txn Replace: %v", err)
+		}
+
+		err = tx.Commit(context.Background())
+		if !errors.Is(err, ErrTxnConflict) {
+			t.Fatalf("expected ErrTxnConflict on read-only/no-write TrackReadSet commit after non-txn write, got %v", err)
+		}
+	}
+
+	t.Run("legacy_readonly", func(t *testing.T) {
+		_, mgr, _ := openTxnTestManager(t)
+		runCase(t, mgr, true)
+	})
+	t.Run("legacy_nowrite", func(t *testing.T) {
+		_, mgr, _ := openTxnTestManager(t)
+		runCase(t, mgr, false)
+	})
+	t.Run("native_readonly", func(t *testing.T) {
+		_, mgr, _, _ := nativeCatalogFixture(t, t.TempDir(), true)
+		runCase(t, mgr, true)
+	})
+}
+
+func TestCollectionTxn_UpdateTrackReadSetMissingAndUnchanged(t *testing.T) {
+	_, mgr, _ := openTxnTestManager(t)
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name:    "items",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatJSON},
+	}); err != nil {
+		t.Fatalf("create items: %v", err)
+	}
+	col, err := mgr.OpenCollection("items")
+	if err != nil {
+		t.Fatalf("open items: %v", err)
+	}
+	if _, err := col.Insert([]byte("k1"), []byte(`{"v":1}`)); err != nil {
+		t.Fatalf("seed k1: %v", err)
+	}
+
+	// Case 1: Update on a missing key must record the read key in st.reads.
+	tx1, err := mgr.BeginTransaction(TransactionOptions{TrackReadSet: true})
+	if err != nil {
+		t.Fatalf("BeginTransaction tx1: %v", err)
+	}
+	found, changed, err := tx1.Update("items", []byte("missing"), func(cur []byte) ([]byte, bool, error) {
+		return cur, true, nil
+	})
+	if err != nil || found || changed {
+		t.Fatalf("tx1.Update(missing) = (%v, %v, %v), want (false, false, nil)", found, changed, err)
+	}
+	if _, err := col.Insert([]byte("missing"), []byte(`{"v":99}`)); err != nil {
+		t.Fatalf("non-txn Insert(missing): %v", err)
+	}
+	if err := tx1.Commit(context.Background()); !errors.Is(err, ErrTxnConflict) {
+		t.Fatalf("tx1.Commit after concurrent insert of missing key = %v, want ErrTxnConflict", err)
+	}
+
+	// Case 2: Update where callback returns changed == false must still record read key.
+	tx2, err := mgr.BeginTransaction(TransactionOptions{TrackReadSet: true})
+	if err != nil {
+		t.Fatalf("BeginTransaction tx2: %v", err)
+	}
+	found, changed, err = tx2.Update("items", []byte("k1"), func(cur []byte) ([]byte, bool, error) {
+		return nil, false, nil
+	})
+	if err != nil || !found || changed {
+		t.Fatalf("tx2.Update(k1) = (%v, %v, %v), want (true, false, nil)", found, changed, err)
+	}
+	if _, err := col.Replace([]byte("k1"), []byte(`{"v":2}`)); err != nil {
+		t.Fatalf("non-txn Replace(k1): %v", err)
+	}
+	if err := tx2.Commit(context.Background()); !errors.Is(err, ErrTxnConflict) {
+		t.Fatalf("tx2.Commit after concurrent replace of unchanged key = %v, want ErrTxnConflict", err)
+	}
+}
