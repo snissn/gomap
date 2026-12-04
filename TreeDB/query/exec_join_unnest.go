@@ -66,7 +66,7 @@ func streamUnnestJSON(
 	}
 	if dt != jsonparser.Array {
 		if preserveScalar && dt != jsonparser.Null && dt != jsonparser.NotExist {
-			v, perr := parseJSONParserValue(raw, dt, arena)
+			v, perr := parseJSONParserValueOpts(raw, dt, arena, preserveScalar)
 			if perr != nil {
 				return perr
 			}
@@ -87,7 +87,7 @@ func streamUnnestJSON(
 			emitErr = err
 			return
 		}
-		v, perr := parseJSONParserValue(val, vdt, arena)
+		v, perr := parseJSONParserValueOpts(val, vdt, arena, preserveScalar)
 		if perr != nil {
 			emitErr = perr
 			return

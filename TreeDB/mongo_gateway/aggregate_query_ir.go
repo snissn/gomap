@@ -143,6 +143,7 @@ func (s *Server) compileMongoAggregatePipeline(
 		hasFinalProj   bool
 		overlayExprs   []query.NamedExpr
 		overlaySeen    = make(map[string]int)
+		stageOverrides = make(map[string]*query.Expr)
 		postGroupProjs []query.NamedExpr
 	)
 
@@ -250,13 +251,18 @@ func (s *Server) compileMongoAggregatePipeline(
 			if err != nil {
 				return nil, err
 			}
+			if unnestSpec.Alias == "_doc" || unnestSpec.IndexAlias == "_doc" {
+				return nil, errors.New("Mongo gateway aggregate $unwind does not support reserved field name _doc")
+			}
 			compiled.plan.Unnest = unnestSpec
 			compiled.unnestField = unnestSpec.Alias
 			compiled.unnestIndexAlias = unnestSpec.IndexAlias
 			hasUnwind = true
 			addOverlay(unnestSpec.Alias, query.Field(unnestSpec.Alias))
+			stageOverrides[unnestSpec.Alias] = query.Field(unnestSpec.Alias)
 			if unnestSpec.IndexAlias != "" {
 				addOverlay(unnestSpec.IndexAlias, query.Field(unnestSpec.IndexAlias))
+				stageOverrides[unnestSpec.IndexAlias] = query.Field(unnestSpec.IndexAlias)
 			}
 
 		case "$lookup":
@@ -278,11 +284,15 @@ func (s *Server) compileMongoAggregatePipeline(
 				s.authorizationDenied.Add(1)
 				return nil, aggregateUnauthorizedError{db: db, collection: fromCol}
 			}
+			if lookupSpec.As == "_doc" {
+				return nil, errors.New("Mongo gateway aggregate $lookup does not support reserved field name _doc")
+			}
 			compiled.plan.Lookup = lookupSpec
 			compiled.lookupAs = lookupSpec.As
 			compiled.lookupFrom = fromCol
 			hasLookup = true
 			addOverlay(lookupSpec.As, query.Field(lookupSpec.As))
+			stageOverrides[lookupSpec.As] = query.Field(lookupSpec.As)
 
 		case "$addFields", "$set":
 			if hasGroup || hasProject || hasSort || hasSkip || hasLimit || hasLookup {
@@ -297,40 +307,44 @@ func (s *Server) compileMongoAggregatePipeline(
 				return nil, err
 			}
 			stageExprs := make([]query.NamedExpr, 0, len(elems))
+			stageOutNames := make([]string, 0, len(elems))
 			for _, elem := range elems {
 				k := elem.Key()
-				if k == "" || strings.HasPrefix(k, "$") || strings.Contains(k, ".") {
+				if k == "" || strings.HasPrefix(k, "$") || strings.Contains(k, ".") || strings.HasPrefix(k, "__tdb_") || strings.HasPrefix(k, "__treedb_") {
 					return nil, fmt.Errorf("Mongo gateway aggregate %s does not support dotted or invalid field name %q", stageName, k)
 				}
-				expr, err := compileMongoAggExpr(elem.Value())
+				expr, err := compileMongoAggExprWithOverrides(elem.Value(), stageOverrides)
 				if err != nil {
 					return nil, err
 				}
-				stageExprs = append(stageExprs, query.NamedExpr{Name: k, Expr: expr})
+				stageExprs = append(stageExprs, query.NamedExpr{Name: aggPreProjectSlotName(k), Expr: expr})
+				stageOutNames = append(stageOutNames, k)
 			}
 			for i := 0; i < len(stageExprs); i++ {
-				k := stageExprs[i].Name
+				slotName := stageExprs[i].Name
 				referencedLater := false
 				for j := i + 1; j < len(stageExprs); j++ {
-					if exprReferencesField(stageExprs[j].Expr, k) {
+					if exprReferencesField(stageExprs[j].Expr, slotName) {
 						referencedLater = true
 						break
 					}
 				}
 				if referencedLater {
-					snap := fmt.Sprintf("__tdb_stage%d_in_%s", stageIdx, k)
-					compiled.plan.PreProject = append(compiled.plan.PreProject, query.NamedExpr{Name: snap, Expr: query.Field(k)})
+					snap := fmt.Sprintf("__tdb_stage%d_in_%s", stageIdx, slotName)
+					compiled.plan.PreProject = append(compiled.plan.PreProject, query.NamedExpr{Name: snap, Expr: query.Field(slotName)})
 					for j := i + 1; j < len(stageExprs); j++ {
-						stageExprs[j].Expr = rewriteExprFieldRef(stageExprs[j].Expr, k, snap)
+						stageExprs[j].Expr = rewriteExprFieldRef(stageExprs[j].Expr, slotName, snap)
 					}
 				}
 			}
-			for _, ne := range stageExprs {
-				if ne.Name == "_id" {
+			for i, ne := range stageExprs {
+				outName := stageOutNames[i]
+				if outName == "_id" {
 					compiled.idIsIdentity = false
 				}
 				compiled.plan.PreProject = append(compiled.plan.PreProject, ne)
-				addOverlay(ne.Name, query.Field(ne.Name))
+				addOverlay(outName, query.Field(ne.Name))
+				stageOverrides[outName] = query.Field(ne.Name)
 			}
 			hasAddFields = true
 
@@ -346,7 +360,7 @@ func (s *Server) compileMongoAggregatePipeline(
 			if !ok {
 				return nil, errors.New("Mongo gateway aggregate $project value must be a document")
 			}
-			parsedProj, err := parseComputedProjectStage(wire.Document(projDoc))
+			parsedProj, err := parseComputedProjectStageWithOverrides(wire.Document(projDoc), stageOverrides)
 			if err != nil {
 				return nil, err
 			}
@@ -522,7 +536,7 @@ func (s *Server) compileMongoAggregatePipeline(
 			if !ok {
 				return nil, errors.New("Mongo gateway aggregate $group value must be a document")
 			}
-			groupSpec, idKind, constVal, compositeKeys, err := parseGroupStage(wire.Document(groupDoc))
+			groupSpec, idKind, constVal, compositeKeys, err := parseGroupStageWithOverrides(wire.Document(groupDoc), stageOverrides)
 			if err != nil {
 				return nil, err
 			}
@@ -534,6 +548,10 @@ func (s *Server) compileMongoAggregatePipeline(
 			compiled.hasGroup = true
 			compiled.idIsIdentity = false
 			hasGroup = true
+			stageOverrides = make(map[string]*query.Expr, len(groupSpec.Aggs))
+			for _, agg := range groupSpec.Aggs {
+				stageOverrides[agg.Name] = query.Field(agg.Name)
+			}
 
 		case "$count":
 			if hasGroup {
@@ -566,7 +584,7 @@ func (s *Server) compileMongoAggregatePipeline(
 			if !ok {
 				return nil, errors.New("Mongo gateway aggregate $sort value must be a document")
 			}
-			orderBy, err := parseSortStageToOrderBy(wire.Document(sortDoc), compiled)
+			orderBy, err := parseSortStageToOrderBy(wire.Document(sortDoc), compiled, stageOverrides)
 			if err != nil {
 				return nil, err
 			}
@@ -1109,7 +1127,7 @@ func parseLookupStage(db string, doc wire.Document) (*query.LookupSpec, string, 
 	}, from, nil
 }
 
-func parseGroupStage(doc wire.Document) (*query.GroupBySpec, mongoAggregateGroupIDKind, bson.RawValue, []string, error) {
+func parseGroupStageWithOverrides(doc wire.Document, overrides map[string]*query.Expr) (*query.GroupBySpec, mongoAggregateGroupIDKind, bson.RawValue, []string, error) {
 	elems, err := bson.Raw(doc).Elements()
 	if err != nil {
 		return nil, groupIDNone, bson.RawValue{}, nil, err
@@ -1132,7 +1150,7 @@ func parseGroupStage(doc wire.Document) (*query.GroupBySpec, mongoAggregateGroup
 			case bson.TypeString:
 				s := val.StringValue()
 				if strings.HasPrefix(s, "$") && len(s) > 1 {
-					expr, err := compileMongoAggExpr(val)
+					expr, err := compileMongoAggExprWithOverrides(val, overrides)
 					if err != nil {
 						return nil, groupIDNone, bson.RawValue{}, nil, err
 					}
@@ -1150,7 +1168,7 @@ func parseGroupStage(doc wire.Document) (*query.GroupBySpec, mongoAggregateGroup
 				}
 				if len(idElems) == 1 && strings.HasPrefix(idElems[0].Key(), "$") {
 					// Computed expression for _id
-					expr, err := compileMongoAggExpr(val)
+					expr, err := compileMongoAggExprWithOverrides(val, overrides)
 					if err != nil {
 						return nil, groupIDNone, bson.RawValue{}, nil, err
 					}
@@ -1160,7 +1178,7 @@ func parseGroupStage(doc wire.Document) (*query.GroupBySpec, mongoAggregateGroup
 					idKind = groupIDComposite
 					objArgs := make([]*query.Expr, 0, len(idElems)*2)
 					for _, ie := range idElems {
-						expr, err := compileMongoAggExpr(ie.Value())
+						expr, err := compileMongoAggExprWithOverrides(ie.Value(), overrides)
 						if err != nil {
 							return nil, groupIDNone, bson.RawValue{}, nil, err
 						}
@@ -1170,7 +1188,7 @@ func parseGroupStage(doc wire.Document) (*query.GroupBySpec, mongoAggregateGroup
 					spec.Keys = []query.NamedExpr{{Name: "__treedb_gid_obj", Expr: query.Call("MAKE_OBJECT", objArgs...)}}
 				}
 			case bson.TypeArray:
-				idExpr, err := compileMongoAggExpr(val)
+				idExpr, err := compileMongoAggExprWithOverrides(val, overrides)
 				if err != nil {
 					return nil, groupIDNone, bson.RawValue{}, nil, err
 				}
@@ -1199,7 +1217,7 @@ func parseGroupStage(doc wire.Document) (*query.GroupBySpec, mongoAggregateGroup
 			if n, ok := strictBSONInt64(accArg); ok && n == 1 {
 				spec.Aggs = append(spec.Aggs, query.AggSpec{Name: key, Op: query.AggCountStar})
 			} else {
-				expr, err := compileMongoAggExpr(accArg)
+				expr, err := compileMongoAggExprWithOverrides(accArg, overrides)
 				if err != nil {
 					return nil, groupIDNone, bson.RawValue{}, nil, err
 				}
@@ -1213,43 +1231,43 @@ func parseGroupStage(doc wire.Document) (*query.GroupBySpec, mongoAggregateGroup
 			}
 			spec.Aggs = append(spec.Aggs, query.AggSpec{Name: key, Op: query.AggCountStar})
 		case "$avg":
-			expr, err := compileMongoAggExpr(accArg)
+			expr, err := compileMongoAggExprWithOverrides(accArg, overrides)
 			if err != nil {
 				return nil, groupIDNone, bson.RawValue{}, nil, err
 			}
 			spec.Aggs = append(spec.Aggs, query.AggSpec{Name: key, Op: query.AggAvg, Expr: expr})
 		case "$min":
-			expr, err := compileMongoAggExpr(accArg)
+			expr, err := compileMongoAggExprWithOverrides(accArg, overrides)
 			if err != nil {
 				return nil, groupIDNone, bson.RawValue{}, nil, err
 			}
 			spec.Aggs = append(spec.Aggs, query.AggSpec{Name: key, Op: query.AggMin, Expr: expr})
 		case "$max":
-			expr, err := compileMongoAggExpr(accArg)
+			expr, err := compileMongoAggExprWithOverrides(accArg, overrides)
 			if err != nil {
 				return nil, groupIDNone, bson.RawValue{}, nil, err
 			}
 			spec.Aggs = append(spec.Aggs, query.AggSpec{Name: key, Op: query.AggMax, Expr: expr})
 		case "$first":
-			expr, err := compileMongoAggExpr(accArg)
+			expr, err := compileMongoAggExprWithOverrides(accArg, overrides)
 			if err != nil {
 				return nil, groupIDNone, bson.RawValue{}, nil, err
 			}
 			spec.Aggs = append(spec.Aggs, query.AggSpec{Name: key, Op: query.AggFirst, Expr: expr})
 		case "$last":
-			expr, err := compileMongoAggExpr(accArg)
+			expr, err := compileMongoAggExprWithOverrides(accArg, overrides)
 			if err != nil {
 				return nil, groupIDNone, bson.RawValue{}, nil, err
 			}
 			spec.Aggs = append(spec.Aggs, query.AggSpec{Name: key, Op: query.AggLast, Expr: expr})
 		case "$push":
-			expr, err := compileMongoAggExpr(accArg)
+			expr, err := compileMongoAggExprWithOverrides(accArg, overrides)
 			if err != nil {
 				return nil, groupIDNone, bson.RawValue{}, nil, err
 			}
 			spec.Aggs = append(spec.Aggs, query.AggSpec{Name: key, Op: query.AggPush, Expr: expr})
 		case "$addToSet":
-			expr, err := compileMongoAggExpr(accArg)
+			expr, err := compileMongoAggExprWithOverrides(accArg, overrides)
 			if err != nil {
 				return nil, groupIDNone, bson.RawValue{}, nil, err
 			}
@@ -1271,7 +1289,7 @@ type parsedComputedProject struct {
 	namedExprs  []query.NamedExpr
 }
 
-func parseComputedProjectStage(doc wire.Document) (parsedComputedProject, error) {
+func parseComputedProjectStageWithOverrides(doc wire.Document, overrides map[string]*query.Expr) (parsedComputedProject, error) {
 	elems, err := bson.Raw(doc).Elements()
 	if err != nil {
 		return parsedComputedProject{}, err
@@ -1304,7 +1322,9 @@ func parseComputedProjectStage(doc wire.Document) (parsedComputedProject, error)
 			if flag {
 				hasInclusion = true
 				var incExpr *query.Expr
-				if k == "_score" || k == "_doc" {
+				if ov, ok := overrides[k]; ok {
+					incExpr = ov
+				} else if k == "_score" || k == "_doc" {
 					incExpr = query.Call("MONGO_AGG_PATH", query.Field("_doc"), query.Lit(query.StringValue(k)))
 				} else {
 					incExpr = query.Field(k)
@@ -1318,7 +1338,7 @@ func parseComputedProjectStage(doc wire.Document) (parsedComputedProject, error)
 		}
 		// Computed expression
 		hasInclusion = true
-		expr, err := compileMongoAggExpr(v)
+		expr, err := compileMongoAggExprWithOverrides(v, overrides)
 		if err != nil {
 			return parsedComputedProject{}, err
 		}
@@ -1349,7 +1369,7 @@ func bsonProjectBoolFlag(v bson.RawValue) (bool, bool) {
 	return false, false
 }
 
-func parseSortStageToOrderBy(doc wire.Document, compiled *compiledMongoAggregate) ([]query.OrderBySpec, error) {
+func parseSortStageToOrderBy(doc wire.Document, compiled *compiledMongoAggregate, overrides map[string]*query.Expr) ([]query.OrderBySpec, error) {
 	elems, err := bson.Raw(doc).Elements()
 	if err != nil {
 		return nil, err
@@ -1369,7 +1389,11 @@ func parseSortStageToOrderBy(doc wire.Document, compiled *compiledMongoAggregate
 			return nil, fmt.Errorf("Mongo gateway aggregate does not support dotted $sort key %q", field)
 		}
 		if !compiled.hasGroup && (field == "_score" || field == "_doc") {
-			return nil, fmt.Errorf("Mongo gateway aggregate does not support $sort on reserved metadata field %q", field)
+			if ov, ok := overrides[field]; ok && ov != nil && ov.Kind == query.ExprFieldRef {
+				field = ov.Path
+			} else {
+				return nil, fmt.Errorf("Mongo gateway aggregate does not support $sort on reserved metadata field %q", field)
+			}
 		}
 		if compiled.hasGroup && !compiled.postGroupComputedID && compiled.groupIDKind == groupIDSingle && field == "_id" {
 			field = "__treedb_group_id"
@@ -1718,8 +1742,19 @@ func compileMongoFieldPredicate(field string, val bson.RawValue, postGroup bool)
 	return query.Eq(fieldExpr, query.Lit(qv)), nil
 }
 
+func aggPreProjectSlotName(field string) string {
+	if field == "_doc" || field == "_score" {
+		return "__tdb_field_" + field
+	}
+	return field
+}
+
 // compileMongoAggExpr compiles a MongoDB aggregation expression into a TreeDB/query Expr.
 func compileMongoAggExpr(val bson.RawValue) (*query.Expr, error) {
+	return compileMongoAggExprWithOverrides(val, nil)
+}
+
+func compileMongoAggExprWithOverrides(val bson.RawValue, overrides map[string]*query.Expr) (*query.Expr, error) {
 	switch val.Type {
 	case bson.TypeString:
 		s := val.StringValue()
@@ -1731,11 +1766,17 @@ func compileMongoAggExpr(val bson.RawValue) (*query.Expr, error) {
 				return nil, errors.New("Mongo gateway aggregate field reference cannot be empty")
 			}
 			path := s[1:]
+			if ov, ok := overrides[path]; ok {
+				return ov, nil
+			}
 			if path == "_score" || path == "_doc" {
 				return query.Call("MONGO_AGG_PATH", query.Field("_doc"), query.Lit(query.StringValue(path))), nil
 			}
 			if dot := strings.IndexByte(path, '.'); dot > 0 && !strings.HasPrefix(path, "__treedb_") {
 				root := path[:dot]
+				if ov, ok := overrides[root]; ok {
+					return query.Call("MONGO_AGG_PATH", ov, query.Lit(query.StringValue(path[dot+1:]))), nil
+				}
 				if root == "_score" || root == "_doc" {
 					return query.Call("MONGO_AGG_PATH", query.Field("_doc"), query.Lit(query.StringValue(path))), nil
 				}
@@ -1781,33 +1822,33 @@ func compileMongoAggExpr(val bson.RawValue) (*query.Expr, error) {
 				return nil, fmt.Errorf("Mongo gateway aggregate does not support $meta %q", metaName)
 			}
 		case "$add":
-			return compileFoldBinaryExpr(query.OpAdd, arg, op)
+			return compileFoldBinaryExprWithOverrides(query.OpAdd, arg, op, overrides)
 		case "$multiply":
-			return compileFoldBinaryExpr(query.OpMul, arg, op)
+			return compileFoldBinaryExprWithOverrides(query.OpMul, arg, op, overrides)
 		case "$subtract":
-			return compileBinaryPairExpr(query.OpSub, arg, op)
+			return compileBinaryPairExprWithOverrides(query.OpSub, arg, op, overrides)
 		case "$divide":
-			return compileBinaryPairExpr(query.OpDiv, arg, op)
+			return compileBinaryPairExprWithOverrides(query.OpDiv, arg, op, overrides)
 		case "$mod":
-			return compileBinaryPairExpr(query.OpMod, arg, op)
+			return compileBinaryPairExprWithOverrides(query.OpMod, arg, op, overrides)
 		case "$eq":
-			return compileBinaryPairExpr(query.OpEq, arg, op)
+			return compileBinaryPairExprWithOverrides(query.OpEq, arg, op, overrides)
 		case "$ne":
-			return compileBinaryPairExpr(query.OpNeq, arg, op)
+			return compileBinaryPairExprWithOverrides(query.OpNeq, arg, op, overrides)
 		case "$gt":
-			return compileBinaryPairExpr(query.OpGt, arg, op)
+			return compileBinaryPairExprWithOverrides(query.OpGt, arg, op, overrides)
 		case "$gte":
-			return compileBinaryPairExpr(query.OpGte, arg, op)
+			return compileBinaryPairExprWithOverrides(query.OpGte, arg, op, overrides)
 		case "$lt":
-			return compileBinaryPairExpr(query.OpLt, arg, op)
+			return compileBinaryPairExprWithOverrides(query.OpLt, arg, op, overrides)
 		case "$lte":
-			return compileBinaryPairExpr(query.OpLte, arg, op)
+			return compileBinaryPairExprWithOverrides(query.OpLte, arg, op, overrides)
 		case "$and":
-			return compileFoldBinaryExpr(query.OpAnd, arg, op)
+			return compileFoldBinaryExprWithOverrides(query.OpAnd, arg, op, overrides)
 		case "$or":
-			return compileFoldBinaryExpr(query.OpOr, arg, op)
+			return compileFoldBinaryExprWithOverrides(query.OpOr, arg, op, overrides)
 		case "$not":
-			args, err := compileExprArgsList(arg, op)
+			args, err := compileExprArgsListWithOverrides(arg, op, overrides)
 			if err != nil {
 				return nil, err
 			}
@@ -1817,7 +1858,7 @@ func compileMongoAggExpr(val bson.RawValue) (*query.Expr, error) {
 			return query.Not(args[0]), nil
 		case "$cond":
 			if arg.Type == bson.TypeArray {
-				args, err := compileExprArgsList(arg, op)
+				args, err := compileExprArgsListWithOverrides(arg, op, overrides)
 				if err != nil {
 					return nil, err
 				}
@@ -1836,7 +1877,7 @@ func compileMongoAggExpr(val bson.RawValue) (*query.Expr, error) {
 				return nil, err
 			}
 			for _, ce := range celems {
-				compiled, err := compileMongoAggExpr(ce.Value())
+				compiled, err := compileMongoAggExprWithOverrides(ce.Value(), overrides)
 				if err != nil {
 					return nil, err
 				}
@@ -1856,7 +1897,7 @@ func compileMongoAggExpr(val bson.RawValue) (*query.Expr, error) {
 			}
 			return query.Call("COND", ifE, thenE, elseE), nil
 		case "$ifNull":
-			args, err := compileExprArgsList(arg, op)
+			args, err := compileExprArgsListWithOverrides(arg, op, overrides)
 			if err != nil {
 				return nil, err
 			}
@@ -1865,25 +1906,25 @@ func compileMongoAggExpr(val bson.RawValue) (*query.Expr, error) {
 			}
 			return query.Call("COALESCE", args...), nil
 		case "$toLower":
-			inner, err := compileMongoAggExpr(arg)
+			inner, err := compileMongoAggExprWithOverrides(arg, overrides)
 			if err != nil {
 				return nil, err
 			}
 			return query.Call("COALESCE", query.Call("LOWER", inner), query.Lit(query.StringValue(""))), nil
 		case "$toUpper":
-			inner, err := compileMongoAggExpr(arg)
+			inner, err := compileMongoAggExprWithOverrides(arg, overrides)
 			if err != nil {
 				return nil, err
 			}
 			return query.Call("COALESCE", query.Call("UPPER", inner), query.Lit(query.StringValue(""))), nil
 		case "$concat":
-			args, err := compileExprArgsList(arg, op)
+			args, err := compileExprArgsListWithOverrides(arg, op, overrides)
 			if err != nil {
 				return nil, err
 			}
 			return query.Call("MONGO_CONCAT", args...), nil
 		case "$size":
-			inner, err := compileMongoAggExpr(arg)
+			inner, err := compileMongoAggExprWithOverrides(arg, overrides)
 			if err != nil {
 				return nil, err
 			}
@@ -1899,7 +1940,7 @@ func compileMongoAggExpr(val bson.RawValue) (*query.Expr, error) {
 		}
 		args := make([]*query.Expr, len(vals))
 		for i, item := range vals {
-			ce, err := compileMongoAggExpr(item)
+			ce, err := compileMongoAggExprWithOverrides(item, overrides)
 			if err != nil {
 				return nil, err
 			}
@@ -1915,10 +1956,10 @@ func compileMongoAggExpr(val bson.RawValue) (*query.Expr, error) {
 	}
 }
 
-func compileExprArgsList(val bson.RawValue, op string) ([]*query.Expr, error) {
+func compileExprArgsListWithOverrides(val bson.RawValue, op string, overrides map[string]*query.Expr) ([]*query.Expr, error) {
 	arr, ok := val.ArrayOK()
 	if !ok {
-		single, err := compileMongoAggExpr(val)
+		single, err := compileMongoAggExprWithOverrides(val, overrides)
 		if err != nil {
 			return nil, err
 		}
@@ -1930,7 +1971,7 @@ func compileExprArgsList(val bson.RawValue, op string) ([]*query.Expr, error) {
 	}
 	out := make([]*query.Expr, len(vals))
 	for i, v := range vals {
-		e, err := compileMongoAggExpr(v)
+		e, err := compileMongoAggExprWithOverrides(v, overrides)
 		if err != nil {
 			return nil, err
 		}
@@ -1939,8 +1980,8 @@ func compileExprArgsList(val bson.RawValue, op string) ([]*query.Expr, error) {
 	return out, nil
 }
 
-func compileFoldBinaryExpr(binOp query.BinaryOp, val bson.RawValue, opName string) (*query.Expr, error) {
-	args, err := compileExprArgsList(val, opName)
+func compileFoldBinaryExprWithOverrides(binOp query.BinaryOp, val bson.RawValue, opName string, overrides map[string]*query.Expr) (*query.Expr, error) {
+	args, err := compileExprArgsListWithOverrides(val, opName, overrides)
 	if err != nil {
 		return nil, err
 	}
@@ -1964,8 +2005,8 @@ func compileFoldBinaryExpr(binOp query.BinaryOp, val bson.RawValue, opName strin
 	return acc, nil
 }
 
-func compileBinaryPairExpr(binOp query.BinaryOp, val bson.RawValue, opName string) (*query.Expr, error) {
-	args, err := compileExprArgsList(val, opName)
+func compileBinaryPairExprWithOverrides(binOp query.BinaryOp, val bson.RawValue, opName string, overrides map[string]*query.Expr) (*query.Expr, error) {
+	args, err := compileExprArgsListWithOverrides(val, opName, overrides)
 	if err != nil {
 		return nil, err
 	}

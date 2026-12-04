@@ -3954,3 +3954,154 @@ func TestMongoGatewayAggregateReviewFixesRound31(t *testing.T) {
 		})
 	}
 }
+
+func TestMongoGatewayAggregateReviewFixesRound32(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		fmt  collections.DocumentFormat
+	}{
+		{"json", collections.DocumentFormatJSON},
+		{"template_v1", collections.DocumentFormatTemplateV1},
+	} {
+		t.Run("UnwindDecodesExtJSON_"+tc.name, func(t *testing.T) {
+			_, client, cleanup := startOfficialDriverServerWithOptions(t, collections.CollectionOptions{DocumentFormat: tc.fmt})
+			defer cleanup()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+
+			coll := client.Database("r32agg").Collection("unwind_docs")
+			if _, err := coll.InsertMany(ctx, []any{
+				bson.D{{Key: "_id", Value: "a"}, {Key: "tags", Value: bson.A{int64(12)}}},
+				bson.D{{Key: "_id", Value: "b"}, {Key: "tags", Value: int64(34)}},
+			}); err != nil {
+				t.Fatalf("InsertMany: %v", err)
+			}
+			cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+				{{Key: "$unwind", Value: "$tags"}},
+				{{Key: "$sort", Value: bson.D{{Key: "_id", Value: 1}}}},
+			})
+			if err != nil {
+				t.Fatalf("Aggregate: %v", err)
+			}
+			var rows []bson.M
+			if err := cur.All(ctx, &rows); err != nil {
+				t.Fatalf("All: %v", err)
+			}
+			if len(rows) != 2 {
+				t.Fatalf("got %d rows, want 2: %+v", len(rows), rows)
+			}
+			if rows[0]["tags"] != int64(12) && rows[0]["tags"] != int32(12) {
+				t.Fatalf("row[0].tags=%T(%+v), want numeric 12", rows[0]["tags"], rows[0]["tags"])
+			}
+			if rows[1]["tags"] != int64(34) && rows[1]["tags"] != int32(34) {
+				t.Fatalf("row[1].tags=%T(%+v), want numeric 34", rows[1]["tags"], rows[1]["tags"])
+			}
+		})
+	}
+
+	t.Run("RewrittenMetadataFieldsFromSet", func(t *testing.T) {
+		_, client, cleanup := startOfficialDriverServerWithOptions(t, collections.CollectionOptions{})
+		defer cleanup()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+
+		coll := client.Database("r32agg").Collection("meta_docs")
+		if _, err := coll.InsertOne(ctx, bson.D{
+			{Key: "_id", Value: "m1"},
+			{Key: "_score", Value: int32(9)},
+			{Key: "_doc", Value: int32(11)},
+			{Key: "keep", Value: "ok"},
+		}); err != nil {
+			t.Fatalf("InsertOne: %v", err)
+		}
+
+		// 1. $set _score -> $project references updated $_score, inclusion _score: 1, and untouched $_doc
+		cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$set", Value: bson.D{{Key: "_score", Value: int32(20)}}}},
+			{{Key: "$project", Value: bson.D{
+				{Key: "copy", Value: "$_score"},
+				{Key: "_score", Value: 1},
+				{Key: "origDoc", Value: "$_doc"},
+			}}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate set _score: %v", err)
+		}
+		var rows []bson.M
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("All set _score: %v", err)
+		}
+		if len(rows) != 1 || rows[0]["copy"] != int64(20) || rows[0]["_score"] != int64(20) || rows[0]["origDoc"] != int64(11) {
+			t.Fatalf("unexpected set _score result: %+v", rows)
+		}
+
+		// 2. $set _doc -> $project references updated $_doc, inclusion _doc: 1, and untouched $_score
+		cur, err = coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$set", Value: bson.D{{Key: "_doc", Value: int32(30)}}}},
+			{{Key: "$project", Value: bson.D{
+				{Key: "copy", Value: "$_doc"},
+				{Key: "_doc", Value: 1},
+				{Key: "origScore", Value: "$_score"},
+			}}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate set _doc: %v", err)
+		}
+		rows = nil
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("All set _doc: %v", err)
+		}
+		if len(rows) != 1 || rows[0]["copy"] != int64(30) || rows[0]["_doc"] != int64(30) || rows[0]["origScore"] != int64(9) {
+			t.Fatalf("unexpected set _doc result: %+v", rows)
+		}
+
+		// 3. $set both _doc and _score in full-document overlay mode
+		cur, err = coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$set", Value: bson.D{{Key: "_doc", Value: int32(40)}, {Key: "_score", Value: int32(50)}}}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate full-doc set: %v", err)
+		}
+		rows = nil
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("All full-doc set: %v", err)
+		}
+		if len(rows) != 1 || rows[0]["_doc"] != int64(40) || rows[0]["_score"] != int64(50) || rows[0]["keep"] != "ok" {
+			t.Fatalf("unexpected full-doc set result: %+v", rows)
+		}
+
+		// 4. $set _score -> $group sums updated $_score
+		cur, err = coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$set", Value: bson.D{{Key: "_score", Value: int32(20)}}}},
+			{{Key: "$group", Value: bson.D{{Key: "_id", Value: nil}, {Key: "total", Value: bson.D{{Key: "$sum", Value: "$_score"}}}}}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate set->group: %v", err)
+		}
+		rows = nil
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("All set->group: %v", err)
+		}
+		if len(rows) != 1 || rows[0]["total"] != int64(20) {
+			t.Fatalf("unexpected set->group result: %+v", rows)
+		}
+
+		// 5. $group outputs _score -> $project copies group output $_score
+		cur, err = coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$group", Value: bson.D{{Key: "_id", Value: nil}, {Key: "_score", Value: bson.D{{Key: "$sum", Value: "$_doc"}}}}}},
+			{{Key: "$project", Value: bson.D{{Key: "copy", Value: "$_score"}}}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate group->project _score: %v", err)
+		}
+		rows = nil
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("All group->project _score: %v", err)
+		}
+		if len(rows) != 1 || rows[0]["copy"] != int64(11) {
+			t.Fatalf("unexpected group->project _score result: %+v", rows)
+		}
+	})
+}
