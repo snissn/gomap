@@ -2,6 +2,8 @@ package query_test
 
 import (
 	"errors"
+	"regexp"
+	"strings"
 	"sync"
 	"testing"
 
@@ -364,6 +366,82 @@ func TestRegexpReplaceScalar(t *testing.T) {
 		}
 		if tinyArena.UsedBytes() != int64(len("example.com")) {
 			t.Fatalf("expected arena UsedBytes=%d, got %d", len("example.com"), tinyArena.UsedBytes())
+		}
+
+		// 4. Streaming 1 MiB deletion under a 64-byte arena succeeds with O(1) match memory.
+		delExpr := query.Call("REGEXP_REPLACE",
+			query.Field("s"),
+			query.Lit(query.StringValue("a")),
+			query.Lit(query.StringValue("")),
+		)
+		ceDel, err := query.CompileExpr(delExpr, resolve, nil)
+		if err != nil {
+			t.Fatalf("compile delExpr: %v", err)
+		}
+		tinyArena.Reset()
+		got, err = ceDel.Eval([]query.Value{query.StringValue(strings.Repeat("a", 1<<20))}, query.RowMeta{}, tinyArena, query.NullSemanticsSQL)
+		if err != nil {
+			t.Fatalf("1 MiB deletion failed: %v", err)
+		}
+		if got.AsString() != "" {
+			t.Fatalf("expected empty string, got len=%d", len(got.Bytes))
+		}
+	})
+
+	// Regression test: exact parity with Go's regexp.ReplaceAll for zero-length matches and anchors.
+	t.Run("zero_length_and_anchors_parity", func(t *testing.T) {
+		parityCases := []struct {
+			name string
+			src  string
+			pat  string
+			repl string
+		}{
+			{"empty_pat", "ab", "", "X"},
+			{"empty_pat_utf8", "a世b", "", "X"},
+			{"astar_ab", "ab", "a*", "X"},
+			{"astar_a", "a", "a*", "X"},
+			{"astar_utf8", "a世b", "a*", "X"},
+			{"bstar_a", "a", "b*", "X"},
+			{"end_anchor", "ab", "$", "X"},
+			{"begin_anchor", "abc", "^", "X"},
+			{"multiline_begin", "line1\nline2\nline3", `(?m)^`, "> "},
+			{"word_boundary", "foo foobar foo", `\bfoo\b`, "bar"},
+			{"word_boundary_empty", "foo bar", `\b`, "|"},
+			{"non_word_boundary", "abcd", `\B`, "-"},
+			{"non_root_begin_alt", "foobarfoo", `^foo|bar`, "X"},
+		}
+		for _, tc := range parityCases {
+			t.Run(tc.name, func(t *testing.T) {
+				want := regexp.MustCompile(tc.pat).ReplaceAllString(tc.src, tc.repl)
+				expr := query.Call("REGEXP_REPLACE",
+					query.Field("s"),
+					query.Lit(query.StringValue(tc.pat)),
+					query.Lit(query.StringValue(tc.repl)),
+				)
+				got, err := evalTestExpr(t, expr, slots, []query.Value{query.StringValue(tc.src)})
+				if err != nil {
+					t.Fatalf("eval failed: %v", err)
+				}
+				if got.AsString() != want {
+					t.Fatalf("pat=%q src=%q: got %q, want %q", tc.pat, tc.src, got.AsString(), want)
+				}
+			})
+		}
+
+		// Anchored pattern with many matches under tiny arena fails closed with ErrMemoryLimitExceeded.
+		anchored := query.Call("REGEXP_REPLACE",
+			query.Field("s"),
+			query.Lit(query.StringValue(`(?m)^`)),
+			query.Lit(query.StringValue("")),
+		)
+		ce, err := query.CompileExpr(anchored, func(path string) int { return slots[path] }, nil)
+		if err != nil {
+			t.Fatalf("compile anchored: %v", err)
+		}
+		tinyArena := query.NewByteArena(64)
+		_, err = ce.Eval([]query.Value{query.StringValue(strings.Repeat("x\n", 100))}, query.RowMeta{}, tinyArena, query.NullSemanticsSQL)
+		if !errors.Is(err, query.ErrMemoryLimitExceeded) {
+			t.Fatalf("expected ErrMemoryLimitExceeded for anchored many-match under tiny arena, got %v", err)
 		}
 	})
 }

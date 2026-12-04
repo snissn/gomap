@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"regexp"
+	"regexp/syntax"
 	"strconv"
 	"strings"
 	"sync"
@@ -312,6 +313,7 @@ type CompiledExpr struct {
 	patternBytes    []byte
 	caseInsensitive bool
 	re              *regexp.Regexp
+	reMode          regexpMatchMode
 	fn              funcID
 	args            []*CompiledExpr
 	jsonPath        []string         // pre-split path for JSON_EXTRACT when constant
@@ -525,6 +527,7 @@ func CompileExpr(e *Expr, resolveSlot func(path string) int, params []Value) (*C
 					return nil, fmt.Errorf("%w: REGEXP_REPLACE invalid regex %q: %v", ErrUnsupportedPlan, pat, err)
 				}
 				ce.re = re
+				ce.reMode = classifyRegexpMode(pat)
 			}
 			if args[2].kind == ExprLiteral && !args[2].lit.IsNullOrMissing() {
 				if args[2].lit.Kind == KindString || args[2].lit.Kind == KindBytes {
@@ -1591,32 +1594,112 @@ func parseJSONParserValue(raw []byte, dt jsonparser.ValueType, arena *ByteArena)
 
 const regexpCacheMaxEntries = 256
 
-var regexpCache struct {
-	mu sync.RWMutex
-	m  map[string]*regexp.Regexp
+type regexpMatchMode uint8
+
+const (
+	// regexpModeStream: pattern has no start-of-text/line or word-boundary anchors,
+	// so streaming FindSubmatchIndex(src[pos:]) is exact with O(1) match memory.
+	regexpModeStream regexpMatchMode = iota
+	// regexpModeBeginTextOnly: pattern is root-anchored at start-of-text (\A or ^)
+	// and has no line/word-boundary anchors, so it can match at most once at offset 0.
+	regexpModeBeginTextOnly
+	// regexpModeAnchored: pattern uses (?m)^, \b, \B, or non-root \A/^.
+	regexpModeAnchored
+)
+
+type cachedRegexp struct {
+	re   *regexp.Regexp
+	mode regexpMatchMode
 }
 
-func compileCachedRegexp(pat string) (*regexp.Regexp, error) {
+var regexpCache struct {
+	mu sync.RWMutex
+	m  map[string]cachedRegexp
+}
+
+func classifyRegexpMode(pat string) regexpMatchMode {
+	syn, err := syntax.Parse(pat, syntax.Perl)
+	if err != nil {
+		return regexpModeAnchored
+	}
+	var hasBeginText, hasOtherAnchor bool
+	var walk func(r *syntax.Regexp)
+	walk = func(r *syntax.Regexp) {
+		if r == nil || hasOtherAnchor {
+			return
+		}
+		switch r.Op {
+		case syntax.OpBeginText:
+			hasBeginText = true
+		case syntax.OpBeginLine, syntax.OpWordBoundary, syntax.OpNoWordBoundary:
+			hasOtherAnchor = true
+			return
+		}
+		for _, sub := range r.Sub {
+			walk(sub)
+		}
+	}
+	walk(syn)
+	if hasOtherAnchor {
+		return regexpModeAnchored
+	}
+	if !hasBeginText {
+		return regexpModeStream
+	}
+	if isRootAnchoredBeginText(syn) {
+		return regexpModeBeginTextOnly
+	}
+	return regexpModeAnchored
+}
+
+func isRootAnchoredBeginText(r *syntax.Regexp) bool {
+	if r == nil {
+		return false
+	}
+	switch r.Op {
+	case syntax.OpBeginText:
+		return true
+	case syntax.OpConcat:
+		return len(r.Sub) > 0 && isRootAnchoredBeginText(r.Sub[0])
+	case syntax.OpCapture:
+		return len(r.Sub) == 1 && isRootAnchoredBeginText(r.Sub[0])
+	case syntax.OpAlternate:
+		if len(r.Sub) == 0 {
+			return false
+		}
+		for _, sub := range r.Sub {
+			if !isRootAnchoredBeginText(sub) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func compileCachedRegexp(pat string) (*regexp.Regexp, regexpMatchMode, error) {
 	regexpCache.mu.RLock()
-	re, ok := regexpCache.m[pat]
+	entry, ok := regexpCache.m[pat]
 	regexpCache.mu.RUnlock()
 	if ok {
-		return re, nil
+		return entry.re, entry.mode, nil
 	}
 	ownedPat := strings.Clone(pat)
 	re, err := regexp.Compile(ownedPat)
 	if err != nil {
-		return nil, err
+		return nil, regexpModeAnchored, err
 	}
+	mode := classifyRegexpMode(ownedPat)
 	regexpCache.mu.Lock()
 	if regexpCache.m == nil {
-		regexpCache.m = make(map[string]*regexp.Regexp, 32)
+		regexpCache.m = make(map[string]cachedRegexp, 32)
 	} else if len(regexpCache.m) >= regexpCacheMaxEntries {
 		clear(regexpCache.m)
 	}
-	regexpCache.m[ownedPat] = re
+	regexpCache.m[ownedPat] = cachedRegexp{re: re, mode: mode}
 	regexpCache.mu.Unlock()
-	return re, nil
+	return re, mode, nil
 }
 
 // translateSQLRegexpRepl converts SQL/PCRE-style replacement backreferences
@@ -2055,6 +2138,7 @@ func (ce *CompiledExpr) evalRegexpReplace(tuple []Value, meta RowMeta, arena *By
 	}
 
 	re := ce.re
+	reMode := ce.reMode
 	if re == nil {
 		pv, err := ce.args[1].Eval(tuple, meta, arena, semantics)
 		if err != nil {
@@ -2066,7 +2150,7 @@ func (ce *CompiledExpr) evalRegexpReplace(tuple []Value, meta RowMeta, arena *By
 		if pv.Kind != KindString && pv.Kind != KindBytes {
 			return NullValue(), nil
 		}
-		re, err = compileCachedRegexp(pv.AsStringUnsafe())
+		re, reMode, err = compileCachedRegexp(pv.AsStringUnsafe())
 		if err != nil {
 			return Value{}, fmt.Errorf("REGEXP_REPLACE: invalid regex %q: %w", pv.AsString(), err)
 		}
@@ -2089,7 +2173,7 @@ func (ce *CompiledExpr) evalRegexpReplace(tuple []Value, meta RowMeta, arena *By
 		replBytes = []byte(translateSQLRegexpRepl(rv.AsStringUnsafe()))
 	}
 
-	out, err := replaceAllRegexpBounded(re, sv.Bytes, replBytes, arena)
+	out, err := replaceAllRegexpBounded(re, reMode, sv.Bytes, replBytes, arena)
 	if err != nil {
 		return Value{}, err
 	}
@@ -2097,13 +2181,9 @@ func (ce *CompiledExpr) evalRegexpReplace(tuple []Value, meta RowMeta, arena *By
 }
 
 // replaceAllRegexpBounded performs global regexp replacement equivalent to
-// re.ReplaceAll(src, repl), while enforcing arena's memory budget incrementally
-// and charging the resulting bytes to arena.
-func replaceAllRegexpBounded(re *regexp.Regexp, src, repl []byte, arena *ByteArena) ([]byte, error) {
-	matches := re.FindAllSubmatchIndex(src, -1)
-	if len(matches) == 0 {
-		return src, nil
-	}
+// re.ReplaceAll(src, repl), while streaming matches in O(1) memory whenever
+// possible and enforcing arena's memory budget incrementally.
+func replaceAllRegexpBounded(re *regexp.Regexp, mode regexpMatchMode, src, repl []byte, arena *ByteArena) ([]byte, error) {
 	limit := arena.maxContiguousAlloc()
 	hasDollar := bytes.IndexByte(repl, '$') >= 0
 
@@ -2112,38 +2192,117 @@ func replaceAllRegexpBounded(re *regexp.Regexp, src, repl []byte, arena *ByteAre
 	var stackSeg [128]byte
 	seg := stackSeg[:0]
 
-	lastEnd := 0
-	for _, loc := range matches {
-		start, end := loc[0], loc[1]
-		gapLen := start - lastEnd
-		if limit >= 0 && int64(len(out))+int64(gapLen) > limit {
-			return nil, ErrMemoryLimitExceeded
+	appendMatch := func(matchSrc []byte, loc []int, gap []byte) error {
+		if limit >= 0 && int64(len(out))+int64(len(gap)) > limit {
+			return ErrMemoryLimitExceeded
 		}
-		out = append(out, src[lastEnd:start]...)
-
+		out = append(out, gap...)
 		if !hasDollar {
 			if limit >= 0 && int64(len(out))+int64(len(repl)) > limit {
-				return nil, ErrMemoryLimitExceeded
+				return ErrMemoryLimitExceeded
 			}
 			out = append(out, repl...)
-		} else {
-			seg = re.Expand(seg[:0], repl, src, loc)
-			if limit >= 0 && int64(len(out))+int64(len(seg)) > limit {
-				return nil, ErrMemoryLimitExceeded
-			}
-			out = append(out, seg...)
+			return nil
 		}
-		lastEnd = end
+		seg = re.Expand(seg[:0], repl, matchSrc, loc)
+		if limit >= 0 && int64(len(out))+int64(len(seg)) > limit {
+			return ErrMemoryLimitExceeded
+		}
+		out = append(out, seg...)
+		return nil
 	}
 
-	tailLen := len(src) - lastEnd
-	if limit >= 0 && int64(len(out))+int64(tailLen) > limit {
-		return nil, ErrMemoryLimitExceeded
+	finalize := func(tail []byte) ([]byte, error) {
+		if limit >= 0 && int64(len(out))+int64(len(tail)) > limit {
+			return nil, ErrMemoryLimitExceeded
+		}
+		out = append(out, tail...)
+		if arena != nil {
+			return arena.CopyBytes(out)
+		}
+		return bytes.Clone(out), nil
 	}
-	out = append(out, src[lastEnd:]...)
 
-	if arena != nil {
-		return arena.CopyBytes(out)
+	switch mode {
+	case regexpModeBeginTextOnly:
+		loc := re.FindSubmatchIndex(src)
+		if loc == nil {
+			return src, nil
+		}
+		if err := appendMatch(src, loc, src[:loc[0]]); err != nil {
+			return nil, err
+		}
+		return finalize(src[loc[1]:])
+
+	case regexpModeStream:
+		pos := 0
+		lastEnd := 0
+		prevMatchEnd := -1
+		matched := false
+		for pos <= len(src) {
+			sub := src[pos:]
+			loc := re.FindSubmatchIndex(sub)
+			if loc == nil {
+				break
+			}
+			start := pos + loc[0]
+			end := pos + loc[1]
+			if start == end && start == prevMatchEnd {
+				if end == len(src) {
+					break
+				}
+				_, sz := utf8.DecodeRune(src[end:])
+				if sz == 0 {
+					sz = 1
+				}
+				pos = end + sz
+				continue
+			}
+			matched = true
+			if err := appendMatch(sub, loc, src[lastEnd:start]); err != nil {
+				return nil, err
+			}
+			lastEnd = end
+			prevMatchEnd = end
+			if start == end {
+				if end == len(src) {
+					break
+				}
+				_, sz := utf8.DecodeRune(src[end:])
+				if sz == 0 {
+					sz = 1
+				}
+				pos = end + sz
+			} else {
+				pos = end
+			}
+		}
+		if !matched {
+			return src, nil
+		}
+		return finalize(src[lastEnd:])
+
+	default: // regexpModeAnchored
+		maxN := -1
+		if limit >= 0 {
+			perMatchBytes := int64(24 + 16*(re.NumSubexp()+1))
+			maxMatches := int(limit / perMatchBytes)
+			maxN = maxMatches + 1
+		}
+		matches := re.FindAllSubmatchIndex(src, maxN)
+		if len(matches) == 0 {
+			return src, nil
+		}
+		if maxN > 0 && len(matches) >= maxN {
+			return nil, ErrMemoryLimitExceeded
+		}
+		lastEnd := 0
+		for _, loc := range matches {
+			if err := appendMatch(src, loc, src[lastEnd:loc[0]]); err != nil {
+				return nil, err
+			}
+			lastEnd = loc[1]
+		}
+		return finalize(src[lastEnd:])
 	}
-	return bytes.Clone(out), nil
 }
