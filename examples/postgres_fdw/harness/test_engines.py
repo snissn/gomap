@@ -537,7 +537,7 @@ def run_suite(args):
                 copy_text(c, "COPY copy_atomic_t FROM STDIN", seed_300)
                 assert c.scalar("SELECT count(*) FROM copy_atomic_t") == b"300"
                 upd_div0 = expecterr(lambda: c.query(
-                    "UPDATE copy_atomic_t SET val = CASE WHEN id = 257 THEN 1 / 0 ELSE val + 10000 END"
+                    "UPDATE copy_atomic_t SET val = CASE WHEN id = 257 THEN 1 / (id - 257) ELSE val + 10000 END"
                 ))
                 assert "division by zero" in upd_div0.lower(), upd_div0
                 assert c.scalar("SELECT count(*) FROM copy_atomic_t WHERE val > 1000") == b"0"
@@ -663,7 +663,7 @@ def run_suite(args):
                 c.query("""
                     CREATE FOREIGN TABLE vec_l2_nonfin (
                         id bigint NOT NULL,
-                        emb float4[]
+                        emb float4[] NOT NULL
                     ) SERVER tdb OPTIONS (store 'e4_vec_l2_nonfin', engine 'vector', vector_col 'emb', vector_dim '3', metric 'l2')
                 """)
                 c.query("""
@@ -672,7 +672,17 @@ def run_suite(args):
                       (2, ARRAY[0.0, 1.0, 0.0]::float4[]),
                       (3, ARRAY[0.0, 0.0, 1.0]::float4[])
                 """)
+                exp_fin = explain_text(
+                    c,
+                    "SELECT id FROM vec_l2_nonfin ORDER BY treedb_vector_distance(emb, ARRAY[1.0, 0.0, 0.0]::float4[], 'l2') LIMIT 2",
+                )
+                assert "collection_vector_ann" in exp_fin, exp_fin
                 for qvec_sql in ("ARRAY['Infinity'::float4, 0, 0]", "ARRAY['NaN'::float4, 0, 0]"):
+                    exp_nf_1k = explain_text(
+                        c,
+                        f"SELECT id FROM vec_l2_nonfin ORDER BY treedb_vector_distance(emb, {qvec_sql}, 'l2') LIMIT 2",
+                    )
+                    assert "collection_vector_ann" not in exp_nf_1k, exp_nf_1k
                     q_lim = f"SELECT id FROM vec_l2_nonfin ORDER BY treedb_vector_distance(emb, {qvec_sql}, 'l2'), id LIMIT 2"
                     q_exact = f"SELECT id FROM vec_l2_nonfin ORDER BY treedb_vector_distance(emb, {qvec_sql}, 'l2'), id"
                     exp_nf = explain_text(c, q_lim)
@@ -726,6 +736,82 @@ def run_suite(args):
                     "CREATE FOREIGN TABLE bad_bson_t (id bigint NOT NULL, doc jsonb) SERVER tdb OPTIONS (store 'bad_bson_e2e', engine 'document', document_format 'bson')"
                 ))
                 assert "bson" in bson_err.lower(), bson_err
+
+                # 11. engine='row' option validation for document_format (CodeRabbit #4801521995)
+                row_json_err1 = expecterr(lambda: c.query(
+                    "CREATE FOREIGN TABLE bad_row_json1 (id bigint NOT NULL, v text) SERVER tdb OPTIONS (store 'bad_rj1', engine 'row', document_format 'json')"
+                ))
+                assert "json" in row_json_err1.lower() and "template_v1" in row_json_err1.lower(), row_json_err1
+                row_json_err2 = expecterr(lambda: c.query(
+                    "CREATE FOREIGN TABLE bad_row_json2 (id bigint NOT NULL, v text) SERVER tdb OPTIONS (document_format 'json', store 'bad_rj2', engine 'row')"
+                ))
+                assert "json" in row_json_err2.lower() and "template_v1" in row_json_err2.lower(), row_json_err2
+                row_bson_err = expecterr(lambda: c.query(
+                    "CREATE FOREIGN TABLE bad_row_bson (id bigint NOT NULL, v text) SERVER tdb OPTIONS (document_format 'bson', store 'bad_rb', engine 'row')"
+                ))
+                assert "bson" in row_bson_err.lower() and "template_v1" in row_bson_err.lower() and "json" not in row_bson_err.lower(), row_bson_err
+
+                # 12. Canonical document_format matching across reopen spellings (CodeRabbit #4801522055)
+                c.query("""
+                    CREATE FOREIGN TABLE docfmt_canon_a (
+                        id bigint NOT NULL,
+                        doc jsonb
+                    ) SERVER tdb OPTIONS (store 'e4_docfmt_canon', engine 'document', document_format 'template-v1', pk 'id')
+                """)
+                c.query("INSERT INTO docfmt_canon_a VALUES (1, '{\"ok\":true}'::jsonb)")
+                c.query("""
+                    CREATE FOREIGN TABLE docfmt_canon_b (
+                        id bigint NOT NULL,
+                        doc jsonb
+                    ) SERVER tdb OPTIONS (store 'e4_docfmt_canon', engine 'document', document_format 'TEMPLATE_V1', pk 'id')
+                """)
+                assert c.scalar("SELECT doc->>'ok' FROM docfmt_canon_b WHERE id = 1") == b"true"
+
+                # 13. Codex P2 #4801470514: postponed target-list SRF disables remote LIMIT / top-K pushdown (Case B & Case A).
+                c.query("DROP FOREIGN TABLE IF EXISTS srf_lim_row")
+                c.query("""
+                    CREATE FOREIGN TABLE srf_lim_row (
+                        id bigint NOT NULL,
+                        n int NOT NULL
+                    ) SERVER tdb OPTIONS (store 'srf_lim_row_store', engine 'row', pk 'id')
+                """)
+                c.query("INSERT INTO srf_lim_row VALUES (1, 0), (2, 2)")
+                srf_rows = c.query("SELECT id, generate_series(1, n) AS g FROM srf_lim_row ORDER BY id LIMIT 1")[2]
+                assert srf_rows == [(b"2", b"1")], f"postponed SRF ORDER BY LIMIT returned {srf_rows}, want [(b'2', b'1')]"
+
+                c.query("DROP FOREIGN TABLE IF EXISTS srf_lim_vec")
+                c.query("""
+                    CREATE FOREIGN TABLE srf_lim_vec (
+                        id bigint NOT NULL,
+                        n int NOT NULL,
+                        emb float4[] NOT NULL
+                    ) SERVER tdb OPTIONS (store 'srf_lim_vec_store', engine 'vector', vector_col 'emb', vector_dim '3', metric 'l2', pk 'id')
+                """)
+                c.query("""
+                    INSERT INTO srf_lim_vec VALUES
+                      (1, 0, ARRAY[1.0, 0.0, 0.0]::float4[]),
+                      (2, 2, ARRAY[0.0, 1.0, 0.0]::float4[])
+                """)
+                srf_vec_q = "SELECT id, generate_series(1, n) AS g FROM srf_lim_vec ORDER BY treedb_vector_distance(emb, ARRAY[1.0, 0.0, 0.0]::float4[], 'l2') LIMIT 1"
+                exp_srf_vec = explain_text(c, srf_vec_q)
+                assert "collection_vector_ann" not in exp_srf_vec, exp_srf_vec
+                srf_vec_rows = c.query(srf_vec_q)[2]
+                assert srf_vec_rows == [(b"2", b"1")], f"postponed SRF vector top-K returned {srf_vec_rows}, want [(b'2', b'1')]"
+
+                # 14. Codex P2 #4801470526: oversized float4[] (>65536 elems) rejected fail-closed on write.
+                c.query("DROP FOREIGN TABLE IF EXISTS big_arr_doc")
+                c.query("""
+                    CREATE FOREIGN TABLE big_arr_doc (
+                        id bigint NOT NULL,
+                        arr float4[]
+                    ) SERVER tdb OPTIONS (store 'big_arr_doc_store', engine 'document', document_format 'json', pk 'id')
+                """)
+                big_arr_err = expecterr(lambda: c.query(
+                    "INSERT INTO big_arr_doc VALUES (1, array_fill(1.0::float4, ARRAY[65537]))"
+                ))
+                assert "exceeds maximum length" in big_arr_err, f"expected oversized float4[] rejection, got: {big_arr_err}"
+                c.query("INSERT INTO big_arr_doc VALUES (2, array_fill(1.5::float4, ARRAY[16]))")
+                assert c.query("SELECT id, cardinality(arr) FROM big_arr_doc ORDER BY id")[2] == [(b"2", b"16")]
 
                 print("  PASS: all review-fix regressions (B1-B10 + Codex P1/P2 + PR #6204 follow-ups + hardening)")
 

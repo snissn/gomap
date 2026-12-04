@@ -93,10 +93,11 @@ const (
 	collColStar  uint16 = 0xFFFF
 	collColScore uint16 = 0xFFFE
 
-	collMaxStagingBytes     int64 = 64 << 20  // 64 MiB bounded transaction staging buffer
-	collMaxQueryMemoryBytes int64 = 512 << 20 // 512 MiB working memory for non-streaming sorts/groups
-	collMaxQueryResultBytes int64 = 512 << 20 // 512 MiB materialized result ceiling for non-streaming queries
-	collSchemaKeyPrefix           = "\xff__pgfdw_schema__/"
+	collMaxStagingBytes     int64  = 64 << 20 // 64 MiB bounded transaction staging buffer
+	collMaxFloat4Elems      uint32 = 65536
+	collMaxQueryMemoryBytes int64  = 512 << 20 // 512 MiB working memory for non-streaming sorts/groups
+	collMaxQueryResultBytes int64  = 512 << 20 // 512 MiB materialized result ceiling for non-streaming queries
+	collSchemaKeyPrefix            = "\xff__pgfdw_schema__/"
 
 	// Sentinel JSON string encoding JSONB 'null'::jsonb in EngineRow (RowColJSON),
 	// where TD1D otherwise merges JSON null with SQL NULL. PostgreSQL jsonb
@@ -307,18 +308,18 @@ func parseVectorMetricOpt(raw string) (collections.VectorMetric, string, error) 
 	}
 }
 
-func parseDocFormatOpt(raw string) (collections.DocumentFormat, error) {
+func parseDocFormatOpt(raw string) (collections.DocumentFormat, string, error) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "":
-		return collections.DocumentFormatDefault, nil
+		return collections.DocumentFormatDefault, "", nil
 	case "json":
-		return collections.DocumentFormatJSON, nil
+		return collections.DocumentFormatJSON, "json", nil
 	case "template-v1", "template_v1":
-		return collections.DocumentFormatTemplateV1, nil
+		return collections.DocumentFormatTemplateV1, "template_v1", nil
 	case "bson":
-		return "", errors.New("ERR_UNSUPPORTED: document_format 'bson' is not supported by postgres_fdw; use 'template_v1' or 'json'")
+		return "", "", errors.New("ERR_UNSUPPORTED: document_format 'bson' is not supported by postgres_fdw; use 'template_v1' or 'json'")
 	default:
-		return "", fmt.Errorf("ERR_UNSUPPORTED: unsupported document_format %q", raw)
+		return "", "", fmt.Errorf("ERR_UNSUPPORTED: unsupported document_format %q", raw)
 	}
 }
 
@@ -334,9 +335,11 @@ func normalizeTableSpec(spec fdwTableSpec) (fdwTableSpec, error) {
 			return spec, fmt.Errorf("ERR_UNSUPPORTED: unsupported collection column name %q (reserved virtual names _id/_score/_doc and dotted names are forbidden)", c.Name)
 		}
 	}
-	if _, err := parseDocFormatOpt(spec.DocFormat); err != nil {
+	_, normDocFormat, err := parseDocFormatOpt(spec.DocFormat)
+	if err != nil {
 		return spec, err
 	}
+	spec.DocFormat = normDocFormat
 	if int(spec.PKIdx) >= len(spec.Columns) {
 		return spec, fmt.Errorf("invalid pk index %d", spec.PKIdx)
 	}
@@ -627,6 +630,9 @@ func (o *fdwOwner) openOrCreateCollection(spec fdwTableSpec, noCreate bool) (*co
 			if jerr := json.Unmarshal(rawSpec, &persisted); jerr != nil {
 				return nil, false, fmt.Errorf("ERR_SCHEMA_DRIFT: corrupt persisted schema for %q: %w", spec.Store, jerr)
 			}
+			if normPersisted, nerr := normalizeTableSpec(persisted); nerr == nil {
+				persisted = normPersisted
+			}
 			if !specsEqual(persisted, spec) {
 				return nil, false, fmt.Errorf("ERR_SCHEMA_DRIFT: collection %q persisted PG table schema does not match current foreign table definition", spec.Store)
 			}
@@ -654,7 +660,7 @@ func (o *fdwOwner) openOrCreateCollection(spec fdwTableSpec, noCreate bool) (*co
 	}
 
 	// Create new collection via E1/E2 presets.
-	docFmt, err := parseDocFormatOpt(spec.DocFormat)
+	docFmt, _, err := parseDocFormatOpt(spec.DocFormat)
 	if err != nil {
 		return nil, false, err
 	}
@@ -794,8 +800,9 @@ type stagedMutOp struct {
 }
 
 type stagedCollectionTxn struct {
-	entry *collEntry
-	ops   []stagedMutOp
+	entry     *collEntry
+	ops       []stagedMutOp
+	stagedPKs map[string]struct{}
 }
 
 type pinnedReadEntry struct {
@@ -863,12 +870,19 @@ func (cs *collSession) closeAllPinnedReads() {
 	}
 }
 
-func (cs *collSession) abort() {
-	cs.closeAllCursors()
-	cs.closeAllPinnedReads()
+func (cs *collSession) clearStaged() {
+	for _, st := range cs.staged {
+		clear(st.stagedPKs)
+	}
 	clear(cs.staged)
 	cs.stagedBytes = 0
 	cs.explicitTxn = false
+}
+
+func (cs *collSession) abort() {
+	cs.closeAllCursors()
+	cs.closeAllPinnedReads()
+	cs.clearStaged()
 }
 
 func (cs *collSession) hasStagedWrites(store string) bool {
@@ -878,16 +892,11 @@ func (cs *collSession) hasStagedWrites(store string) bool {
 
 func (cs *collSession) hasStagedWriteForPK(store string, pk []byte) bool {
 	st, ok := cs.staged[store]
-	if !ok {
+	if !ok || len(st.stagedPKs) == 0 {
 		return false
 	}
-	for _, op := range st.ops {
-		if (len(op.oldPK) > 0 && bytes.Equal(op.oldPK, pk)) ||
-			(len(op.newPK) > 0 && bytes.Equal(op.newPK, pk)) {
-			return true
-		}
-	}
-	return false
+	_, exists := st.stagedPKs[string(pk)]
+	return exists
 }
 
 func (cs *collSession) hasAnyStagedWrites() bool {
@@ -1082,6 +1091,9 @@ func decodeWireRow(p []byte, spec fdwTableSpec) ([]collCell, []byte, int64, erro
 			}
 			dimU32 := le.Uint32(p[:4])
 			p = p[4:]
+			if dimU32 > collMaxFloat4Elems {
+				return nil, nil, 0, fmt.Errorf("ERR_QUERY_LIMIT: float4[] column %q exceeds maximum length %d (got %d)", c.Name, collMaxFloat4Elems, dimU32)
+			}
 			if uint64(dimU32)*4 > uint64(len(p)) {
 				return nil, nil, 0, errBadRequest
 			}
@@ -1867,7 +1879,7 @@ func (cs *collSession) handleMutBatch(p []byte, out []byte, kvHasWrites bool) ([
 				return nil, perr
 			}
 			p = rest
-			batchBytes += approx + int64(len(pk)) + 64
+			batchBytes += approx + int64(len(cells))*64 + 128 + int64(len(pk))*2
 			ops = append(ops, stagedMutOp{op: collMutInsert, newPK: pk, cells: cells})
 		case collMutUpdate:
 			oldPK, rest, perr := readPKWire(p, pkType)
@@ -1891,7 +1903,7 @@ func (cs *collSession) handleMutBatch(p []byte, out []byte, kvHasWrites bool) ([
 				return nil, errors.New("ERR_UNSUPPORTED: TreeDB primary key updates are unsupported")
 			}
 			p = rest
-			batchBytes += approx + int64(len(oldPK)+len(newPK)) + 64
+			batchBytes += approx + int64(len(cells))*64 + 128 + int64(len(oldPK)+len(newPK)) + int64(len(oldPK))
 			ops = append(ops, stagedMutOp{op: collMutUpdate, oldPK: oldPK, newPK: newPK, changedMask: changedMask, cells: cells})
 		case collMutDelete:
 			oldPK, rest, perr := readPKWire(p, pkType)
@@ -1899,7 +1911,7 @@ func (cs *collSession) handleMutBatch(p []byte, out []byte, kvHasWrites bool) ([
 				return nil, perr
 			}
 			p = rest
-			batchBytes += int64(len(oldPK)) + 32
+			batchBytes += 128 + int64(len(oldPK))*2
 			ops = append(ops, stagedMutOp{op: collMutDelete, oldPK: oldPK})
 		default:
 			return nil, errBadRequest
@@ -1920,15 +1932,28 @@ func (cs *collSession) handleMutBatch(p []byte, out []byte, kvHasWrites bool) ([
 	if explicit {
 		cs.explicitTxn = true
 	}
-	if cs.stagedBytes+batchBytes > collMaxStagingBytes {
+	if batchBytes > collMaxStagingBytes || cs.stagedBytes > collMaxStagingBytes-batchBytes {
 		return nil, fmt.Errorf("ERR_STAGING_LIMIT: transaction staging buffer exceeded 64 MiB limit")
 	}
 	st, ok := cs.staged[entry.spec.Store]
 	if !ok {
-		st = &stagedCollectionTxn{entry: entry}
+		st = &stagedCollectionTxn{
+			entry:     entry,
+			stagedPKs: make(map[string]struct{}, len(ops)),
+		}
 		cs.staged[entry.spec.Store] = st
+	} else if st.stagedPKs == nil {
+		st.stagedPKs = make(map[string]struct{}, len(ops))
 	}
 	st.ops = append(st.ops, ops...)
+	for _, op := range ops {
+		if len(op.oldPK) > 0 {
+			st.stagedPKs[string(op.oldPK)] = struct{}{}
+		}
+		if len(op.newPK) > 0 {
+			st.stagedPKs[string(op.newPK)] = struct{}{}
+		}
+	}
 	cs.stagedBytes += batchBytes
 	return le.AppendUint32(out, numOps), nil
 }
@@ -1939,6 +1964,16 @@ func mapCollectionWriteErr(err error) error {
 	}
 	if errors.Is(err, collections.ErrDocumentExists) {
 		return fmt.Errorf("ERR_DUP: %w", err)
+	}
+	return err
+}
+
+func mapQueryExecErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, query.ErrMemoryLimitExceeded) || errors.Is(err, query.ErrResultSizeExceeded) {
+		return fmt.Errorf("ERR_QUERY_LIMIT: %w", err)
 	}
 	return err
 }
@@ -2141,7 +2176,7 @@ func restoreSingleRowLocked(entry *collEntry, pk []byte, orig *collRowSnap) erro
 	return insertJSONDocs(entry, [][]byte{pk}, [][]byte{doc})
 }
 
-func (cs *collSession) applyOpsToCollection(entry *collEntry, ops []stagedMutOp) error {
+func (cs *collSession) applyOpsToCollection(entry *collEntry, ops []stagedMutOp, syncDurability func() error) error {
 	if len(ops) == 0 {
 		return nil
 	}
@@ -2185,19 +2220,27 @@ func (cs *collSession) applyOpsToCollection(entry *collEntry, ops []stagedMutOp)
 			if _, err := entry.col.InsertRowBatch(ids, rows); err != nil {
 				return mapCollectionWriteErr(err)
 			}
-			entry.version.Add(1)
-			return nil
-		}
-		docs := make([][]byte, len(ops))
-		for k, op := range ops {
-			doc, err := encodeCellsToJSON(entry.spec.Columns, op.cells)
-			if err != nil {
-				return err
+		} else {
+			docs := make([][]byte, len(ops))
+			for k, op := range ops {
+				doc, err := encodeCellsToJSON(entry.spec.Columns, op.cells)
+				if err != nil {
+					return err
+				}
+				docs[k] = doc
 			}
-			docs[k] = doc
+			if err := insertJSONDocs(entry, ids, docs); err != nil {
+				return mapCollectionWriteErr(err)
+			}
 		}
-		if err := insertJSONDocs(entry, ids, docs); err != nil {
-			return mapCollectionWriteErr(err)
+		if syncDurability != nil {
+			if serr := syncDurability(); serr != nil {
+				if _, rerr := entry.col.DeleteBatch(ids); rerr != nil {
+					entry.version.Add(1)
+					return fmt.Errorf("%w (rollback restore failed: %w)", serr, rerr)
+				}
+				return serr
+			}
 		}
 		entry.version.Add(1)
 		return nil
@@ -2277,6 +2320,7 @@ func (cs *collSession) applyOpsToCollection(entry *collEntry, ops []stagedMutOp)
 			}
 		}
 		if len(restoreErrs) > 0 {
+			entry.version.Add(1)
 			return fmt.Errorf("%w (rollback restore failed: %w)", cause, errors.Join(restoreErrs...))
 		}
 		return cause
@@ -2377,6 +2421,11 @@ func (cs *collSession) applyOpsToCollection(entry *collEntry, ops []stagedMutOp)
 			i++
 		}
 	}
+	if mutated && syncDurability != nil {
+		if serr := syncDurability(); serr != nil {
+			return rollback(serr)
+		}
+	}
 	if mutated {
 		entry.version.Add(1)
 	}
@@ -2392,41 +2441,32 @@ func (cs *collSession) handleTxnEnd(p []byte, out []byte) ([]byte, error) {
 	cs.closeAllPinnedReads()
 
 	if !commit {
-		clear(cs.staged)
-		cs.stagedBytes = 0
-		cs.explicitTxn = false
+		cs.clearStaged()
 		return out, nil
 	}
 
-	// Commit all staged writes (both autocommit and explicit-txn) atomically per collection.
-	var appliedEntries []*collEntry
+	// Commit all staged writes (both autocommit and explicit-txn) atomically per collection,
+	// running durability flush/sync under entry.mu.Lock() before bumping version or unlocking.
 	for _, st := range cs.staged {
 		if len(st.ops) == 0 {
 			continue
 		}
-		if err := cs.applyOpsToCollection(st.entry, st.ops); err != nil {
-			clear(cs.staged)
-			cs.stagedBytes = 0
-			cs.explicitTxn = false
-			return nil, err
-		}
-		appliedEntries = append(appliedEntries, st.entry)
-	}
-	clear(cs.staged)
-	cs.stagedBytes = 0
-	cs.explicitTxn = false
-
-	// Flush and sync all modified collections.
-	if len(appliedEntries) > 0 {
-		for _, entry := range appliedEntries {
+		entry := st.entry
+		syncDurability := func() error {
 			if err := entry.col.Flush(); err != nil {
-				return nil, err
+				return err
 			}
+			if _, err := cs.owner.colMgr.SyncForStandaloneWriteConcern(); err != nil {
+				return err
+			}
+			return nil
 		}
-		if _, err := cs.owner.colMgr.SyncForStandaloneWriteConcern(); err != nil {
+		if err := cs.applyOpsToCollection(entry, st.ops, syncDurability); err != nil {
+			cs.clearStaged()
 			return nil, err
 		}
 	}
+	cs.clearStaged()
 	return out, nil
 }
 
@@ -2973,7 +3013,7 @@ func (cs *collSession) handleQueryOpen(p []byte, out []byte) ([]byte, error) {
 		loadAllowSet := func() (collections.SortedDocIDSet, int, error) {
 			idRes, eerr := idCP.Execute(ctx)
 			if eerr != nil {
-				return collections.SortedDocIDSet{}, 0, eerr
+				return collections.SortedDocIDSet{}, 0, mapQueryExecErr(eerr)
 			}
 			ids := make([][]byte, 0, len(idRes.Rows))
 			for _, r := range idRes.Rows {
@@ -3070,10 +3110,7 @@ func (cs *collSession) handleQueryOpen(p []byte, out []byte) ([]byte, error) {
 			}
 		}
 		if eerr != nil {
-			if errors.Is(eerr, query.ErrMemoryLimitExceeded) || errors.Is(eerr, query.ErrResultSizeExceeded) {
-				return nil, fmt.Errorf("ERR_QUERY_LIMIT: %w", eerr)
-			}
-			return nil, eerr
+			return nil, mapQueryExecErr(eerr)
 		}
 		if isAgg && len(plan.GroupBy.Keys) == 0 && len(res.Rows) == 0 {
 			row := make([]collCell, len(outTypes))

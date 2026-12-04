@@ -3,8 +3,12 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
+	"math"
 	"strings"
 	"testing"
+
+	"github.com/snissn/gomap/TreeDB/query"
 )
 
 func TestCollectionReviewFixes_RYWAutocommitHoleClosed(t *testing.T) {
@@ -342,18 +346,45 @@ func TestCollectionReviewFixes_StreamingMultiPageAndExplicitInvalidation(t *test
 	if cid == 0 || (rflags&(1<<31)) != 0 {
 		t.Fatalf("expected multi-page streaming cursor, got cid=%d rflags=0x%x", cid, rflags)
 	}
-	count := int(rflags & 0x7fffffff)
+	seenIDs := make(map[int64]int, totalRows)
+	decodePage := func(pageRows int, body []byte) {
+		for i := 0; i < pageRows; i++ {
+			var cells []testCell
+			cells, body = decodeTestRow(t, body, []byte{colTypeInt8, colTypeText})
+			id := cells[0].i64
+			if id < 1 || id > totalRows {
+				t.Fatalf("unexpected streamed id %d outside [1..%d]", id, totalRows)
+			}
+			seenIDs[id]++
+		}
+		if len(body) != 0 {
+			t.Fatalf("unexpected %d trailing bytes in streamed page", len(body))
+		}
+	}
+	pageCount := int(rflags & 0x7fffffff)
+	decodePage(pageCount, rest[12:])
+	count := pageCount
 	pages := 1
 	for (rflags & (1 << 31)) == 0 {
 		nextReq := []byte{collOpPrefix, collSubQueryNext}
 		nextReq = le.AppendUint64(nextReq, cid)
 		nresp := tc1.mustCall(nextReq)
 		rflags = le.Uint32(nresp[:4])
-		count += int(rflags & 0x7fffffff)
+		pageCount = int(rflags & 0x7fffffff)
+		decodePage(pageCount, nresp[4:])
+		count += pageCount
 		pages++
 	}
 	if count != totalRows || pages < 2 {
 		t.Fatalf("expected %d rows across >=2 pages, got %d rows in %d pages", totalRows, count, pages)
+	}
+	if len(seenIDs) != totalRows {
+		t.Fatalf("expected %d distinct IDs, got %d", totalRows, len(seenIDs))
+	}
+	for id := int64(1); id <= totalRows; id++ {
+		if seenIDs[id] != 1 {
+			t.Fatalf("expected id %d exactly once, saw %d times", id, seenIDs[id])
+		}
 	}
 
 	// 2. Explicit txn streaming scan detects concurrent write on page 2!
@@ -425,7 +456,7 @@ func TestCollectionReviewFixes_DeleteRollbackRestoresPreDeleteRows(t *testing.T)
 	if err := cs.applyOpsToCollection(entry, []stagedMutOp{
 		{op: collMutInsert, newPK: pk1, cells: []collCell{{i64: 1}, {str: "one"}}},
 		{op: collMutInsert, newPK: pk2, cells: []collCell{{i64: 2}, {str: "two"}}},
-	}); err != nil {
+	}, nil); err != nil {
 		t.Fatalf("seed failed: %v", err)
 	}
 
@@ -457,4 +488,245 @@ func TestCollectionReviewFixes_DeleteRollbackRestoresPreDeleteRows(t *testing.T)
 		t.Fatalf("expected pk2 restored to two, got ok=%v vals=%+v err=%v", ok2, vals2, err2)
 	}
 	_ = pk3
+}
+
+func TestCollectionReviewFixes_OversizedFloat4ArrayRejectedOnWrite(t *testing.T) {
+	dir := t.TempDir()
+	owner, cleanup := openTestOwner(t, dir)
+	defer cleanup()
+	tc, closeClient := startOwnerClient(t, owner)
+	defer closeClient()
+
+	cols := []testColSpec{
+		{name: "id", typ: colTypeInt8, notNull: true},
+		{name: "arr", typ: colTypeFloat4Array},
+	}
+	h := le.Uint32(tc.mustCall(buildOpenReq(testOpenReq{
+		flags:     collFlagWrite,
+		store:     "arr_limit_doc",
+		engine:    wireEngineDocument,
+		docFormat: "json",
+		pkIdx:     0,
+		cols:      cols,
+	}))[:4])
+
+	payload := []byte{collOpPrefix, collSubMutBatch}
+	payload = le.AppendUint32(payload, h)
+	payload = append(payload, 0)
+	payload = le.AppendUint32(payload, 1)
+	payload = append(payload, collMutInsert)
+	payload = append(payload, 0x00)
+	payload = le.AppendUint64(payload, 1)
+	payload = le.AppendUint32(payload, collMaxFloat4Elems+1)
+	for i := 0; i < int(collMaxFloat4Elems)+1; i++ {
+		payload = le.AppendUint32(payload, math.Float32bits(1.0))
+	}
+	if _, err := tc.call(payload); err == nil || !strings.Contains(err.Error(), "exceeds maximum length") {
+		t.Fatalf("expected oversized float4[] rejection on write, got err=%v", err)
+	}
+}
+
+func TestCollectionReviewFixes_DocFormatCanonicalizationAndDrift(t *testing.T) {
+	dir := t.TempDir()
+	owner, cleanup := openTestOwner(t, dir)
+	defer cleanup()
+
+	base := fdwTableSpec{
+		Store:     "canon_docfmt",
+		Engine:    wireEngineDocument,
+		DocFormat: "template-v1",
+		PKIdx:     0,
+		Columns: []fdwColumnSpec{
+			{Name: "id", Type: colTypeInt8, NotNull: true},
+			{Name: "doc", Type: colTypeJSONB},
+		},
+	}
+	entry, found, err := owner.openOrCreateCollection(base, false)
+	if err != nil || !found {
+		t.Fatalf("create failed: found=%v err=%v", found, err)
+	}
+	if entry.spec.DocFormat != "template_v1" {
+		t.Fatalf("expected canonical DocFormat template_v1, got %q", entry.spec.DocFormat)
+	}
+
+	// Alternate spelling/casing must match without ERR_SCHEMA_DRIFT.
+	alt := base
+	alt.DocFormat = "TEMPLATE_V1"
+	if _, found, err := owner.openOrCreateCollection(alt, false); err != nil || !found {
+		t.Fatalf("expected TEMPLATE_V1 reopen to succeed, found=%v err=%v", found, err)
+	}
+
+	// Real format drift (template_v1 -> json) must still fail closed.
+	drift := base
+	drift.DocFormat = "JSON"
+	if _, _, err := owner.openOrCreateCollection(drift, false); err == nil || !strings.Contains(err.Error(), "ERR_SCHEMA_DRIFT") {
+		t.Fatalf("expected ERR_SCHEMA_DRIFT for template_v1 -> JSON, got %v", err)
+	}
+
+	// JSON casing canonicalizes to "json".
+	jsonSpec := base
+	jsonSpec.Store = "canon_docfmt_json"
+	jsonSpec.DocFormat = "JSON"
+	jEntry, found, err := owner.openOrCreateCollection(jsonSpec, false)
+	if err != nil || !found || jEntry.spec.DocFormat != "json" {
+		t.Fatalf("expected canonical json DocFormat, found=%v spec=%q err=%v", found, jEntry.spec.DocFormat, err)
+	}
+	jsonSpec.DocFormat = "json"
+	if _, found, err := owner.openOrCreateCollection(jsonSpec, false); err != nil || !found {
+		t.Fatalf("expected lowercase json reopen to succeed, found=%v err=%v", found, err)
+	}
+}
+
+func TestCollectionReviewFixes_StagedPKsAndMemoryAccounting(t *testing.T) {
+	dir := t.TempDir()
+	owner, cleanup := openTestOwner(t, dir)
+	defer cleanup()
+
+	// Build a 16-column row table to verify per-cell + struct + stagedPKs memory accounting.
+	cols := make([]fdwColumnSpec, 16)
+	cols[0] = fdwColumnSpec{Name: "id", Type: colTypeInt8, NotNull: true}
+	for i := 1; i < len(cols); i++ {
+		cols[i] = fdwColumnSpec{Name: "c" + string(rune('a'+i)), Type: colTypeInt8}
+	}
+	spec := fdwTableSpec{
+		Store:   "staged_pk_mem",
+		Engine:  wireEngineRow,
+		PKIdx:   0,
+		Columns: cols,
+	}
+	entry, found, err := owner.openOrCreateCollection(spec, false)
+	if err != nil || !found {
+		t.Fatalf("openOrCreateCollection: found=%v err=%v", found, err)
+	}
+	cs := newCollSession(owner)
+	cs.nextHandle = 1
+	cs.handles[1] = entry
+	cs.handleByStore[spec.Store] = 1
+
+	// Stage 1 insert via handleMutBatch and check O(1) stagedPKs + realistic byte charge.
+	var p []byte
+	p = le.AppendUint32(p, 1)
+	p = append(p, collFlagExplicitTxn)
+	p = le.AppendUint32(p, 1)
+	p = append(p, collMutInsert)
+	// 16 columns -> 2-byte null bitmap, all non-null
+	p = append(p, 0x00, 0x00)
+	for i := 0; i < 16; i++ {
+		p = le.AppendUint64(p, uint64(42+i))
+	}
+	if _, err := cs.handleMutBatch(p, nil, false); err != nil {
+		t.Fatalf("handleMutBatch: %v", err)
+	}
+	pk42, _ := encodePKBytes(colTypeInt8, collCell{i64: 42})
+	pk99, _ := encodePKBytes(colTypeInt8, collCell{i64: 99})
+	if !cs.hasStagedWriteForPK(spec.Store, pk42) {
+		t.Fatalf("expected pk42 in stagedPKs")
+	}
+	if cs.hasStagedWriteForPK(spec.Store, pk99) {
+		t.Fatalf("unexpected pk99 in stagedPKs")
+	}
+	// 16 cells * (32 + 64) + 128 + 2*8 = 1680 bytes minimum charge per row.
+	if cs.stagedBytes < int64(len(cols))*64+128 {
+		t.Fatalf("expected realistic stagedBytes >= %d, got %d", int64(len(cols))*64+128, cs.stagedBytes)
+	}
+
+	// Abort clears stagedPKs and resets stagedBytes.
+	cs.abort()
+	if cs.hasStagedWriteForPK(spec.Store, pk42) || cs.stagedBytes != 0 {
+		t.Fatalf("expected abort to clear stagedPKs and stagedBytes, got staged=%v bytes=%d",
+			cs.hasStagedWriteForPK(spec.Store, pk42), cs.stagedBytes)
+	}
+}
+
+func TestCollectionReviewFixes_DurabilityFailureRollsBackUnderLock(t *testing.T) {
+	dir := t.TempDir()
+	owner, cleanup := openTestOwner(t, dir)
+	defer cleanup()
+
+	spec := fdwTableSpec{
+		Store:  "dur_rollback",
+		Engine: wireEngineRow,
+		PKIdx:  0,
+		Columns: []fdwColumnSpec{
+			{Name: "id", Type: colTypeInt8, NotNull: true},
+			{Name: "name", Type: colTypeText, NotNull: true},
+		},
+	}
+	entry, found, err := owner.openOrCreateCollection(spec, false)
+	if err != nil || !found {
+		t.Fatalf("openOrCreateCollection: found=%v err=%v", found, err)
+	}
+	cs := newCollSession(owner)
+	pk1, _ := encodePKBytes(colTypeInt8, collCell{i64: 1})
+	pk2, _ := encodePKBytes(colTypeInt8, collCell{i64: 2})
+	pk3, _ := encodePKBytes(colTypeInt8, collCell{i64: 3})
+
+	// Seed row 1 cleanly.
+	if err := cs.applyOpsToCollection(entry, []stagedMutOp{
+		{op: collMutInsert, newPK: pk1, cells: []collCell{{i64: 1}, {str: "one"}}},
+	}, nil); err != nil {
+		t.Fatalf("seed failed: %v", err)
+	}
+	v0 := entry.version.Load()
+
+	// 1. Failing syncDurability on allInserts fast path rolls back inserted rows without bumping version.
+	flushErr := errors.New("injected flush failure")
+	err = cs.applyOpsToCollection(entry, []stagedMutOp{
+		{op: collMutInsert, newPK: pk2, cells: []collCell{{i64: 2}, {str: "two"}}},
+	}, func() error { return flushErr })
+	if !errors.Is(err, flushErr) {
+		t.Fatalf("expected flushErr on allInserts, got %v", err)
+	}
+	if entry.version.Load() != v0 {
+		t.Fatalf("expected version unchanged (%d) after clean rollback, got %d", v0, entry.version.Load())
+	}
+	if _, ok, gerr := entry.col.GetRow(pk2, nil); gerr != nil || ok {
+		t.Fatalf("expected pk2 rolled back after flush failure, got ok=%v err=%v", ok, gerr)
+	}
+
+	// 2. Failing syncDurability on mixed update + insert rolls back all mutations without bumping version.
+	err = cs.applyOpsToCollection(entry, []stagedMutOp{
+		{op: collMutUpdate, oldPK: pk1, newPK: pk1, changedMask: 1 << 1, cells: []collCell{{i64: 1}, {str: "modified"}}},
+		{op: collMutInsert, newPK: pk3, cells: []collCell{{i64: 3}, {str: "three"}}},
+	}, func() error { return flushErr })
+	if !errors.Is(err, flushErr) {
+		t.Fatalf("expected flushErr on mixed batch, got %v", err)
+	}
+	if entry.version.Load() != v0 {
+		t.Fatalf("expected version unchanged (%d) after mixed rollback, got %d", v0, entry.version.Load())
+	}
+	if vals, ok, gerr := entry.col.GetRow(pk1, nil); gerr != nil || !ok || vals[1].String != "one" {
+		t.Fatalf("expected pk1 restored to one, got ok=%v vals=%+v err=%v", ok, vals, gerr)
+	}
+	if _, ok, gerr := entry.col.GetRow(pk3, nil); gerr != nil || ok {
+		t.Fatalf("expected pk3 rolled back, got ok=%v err=%v", ok, gerr)
+	}
+
+	// 3. When rollback itself fails (collection closed mid-commit), version MUST be bumped!
+	vBeforeBroken := entry.version.Load()
+	err = cs.applyOpsToCollection(entry, []stagedMutOp{
+		{op: collMutUpdate, oldPK: pk1, newPK: pk1, changedMask: 1 << 1, cells: []collCell{{i64: 1}, {str: "broken"}}},
+	}, func() error {
+		_ = owner.colMgr.Close()
+		return flushErr
+	})
+	if err == nil || !strings.Contains(err.Error(), "rollback restore failed") {
+		t.Fatalf("expected rollback restore failed error, got %v", err)
+	}
+	if entry.version.Load() <= vBeforeBroken {
+		t.Fatalf("expected version bump after failed rollback (before=%d after=%d)", vBeforeBroken, entry.version.Load())
+	}
+}
+
+func TestCollectionReviewFixes_MapQueryExecErr(t *testing.T) {
+	if err := mapQueryExecErr(query.ErrMemoryLimitExceeded); err == nil || !strings.HasPrefix(err.Error(), "ERR_QUERY_LIMIT:") {
+		t.Fatalf("expected ERR_QUERY_LIMIT for ErrMemoryLimitExceeded, got %v", err)
+	}
+	if err := mapQueryExecErr(query.ErrResultSizeExceeded); err == nil || !strings.HasPrefix(err.Error(), "ERR_QUERY_LIMIT:") {
+		t.Fatalf("expected ERR_QUERY_LIMIT for ErrResultSizeExceeded, got %v", err)
+	}
+	other := errors.New("other error")
+	if err := mapQueryExecErr(other); err != other {
+		t.Fatalf("expected passthrough for unrelated error, got %v", err)
+	}
 }

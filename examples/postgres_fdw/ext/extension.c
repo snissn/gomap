@@ -265,6 +265,7 @@ Datum treedb_ipc_validator(PG_FUNCTION_ARGS) {
        has_indexes = false, has_columns = false, has_sort_key = false,
        has_vector_col = false, has_vector_dim = false, has_metric = false,
        has_doc_format = false;
+  const char *doc_format_val = NULL;
   TreeEngineKind engine = TREE_ENGINE_KV;
   ListCell *lc;
 
@@ -372,17 +373,7 @@ Datum treedb_ipc_validator(PG_FUNCTION_ARGS) {
       if (has_doc_format)
         ereport(ERROR, (errcode(ERRCODE_FDW_INVALID_OPTION_NAME),
                         errmsg("duplicate TreeDB IPC option: %s", name)));
-      if (pg_strcasecmp(val, "bson") == 0)
-        ereport(ERROR,
-                (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-                 errmsg("document_format 'bson' is not supported by "
-                        "postgres_fdw; use 'template_v1' or 'json'")));
-      if (!valid_doc_format(val))
-        ereport(ERROR,
-                (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-                 errmsg("invalid document_format \"%s\" (expected json or "
-                        "template_v1)",
-                        val)));
+      doc_format_val = val;
       has_doc_format = true;
     } else {
       ereport(ERROR, (errcode(ERRCODE_FDW_INVALID_OPTION_NAME),
@@ -431,6 +422,39 @@ Datum treedb_ipc_validator(PG_FUNCTION_ARGS) {
       if (has_metric && !has_vector_col)
         ereport(ERROR, (errcode(ERRCODE_FDW_OPTION_NAME_NOT_FOUND),
                         errmsg("option metric requires vector_col")));
+      if (has_doc_format) {
+        if (pg_strcasecmp(doc_format_val, "bson") == 0) {
+          if (engine == TREE_ENGINE_ROW)
+            ereport(ERROR,
+                    (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                     errmsg("document_format 'bson' is not supported by "
+                            "postgres_fdw; use 'template_v1' for engine "
+                            "'row'")));
+          ereport(ERROR,
+                  (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                   errmsg("document_format 'bson' is not supported by "
+                          "postgres_fdw; use 'template_v1' or 'json'")));
+        }
+        if (!valid_doc_format(doc_format_val)) {
+          if (engine == TREE_ENGINE_ROW)
+            ereport(ERROR,
+                    (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                     errmsg("invalid document_format \"%s\" (expected "
+                            "template_v1 for engine 'row')",
+                            doc_format_val)));
+          ereport(ERROR,
+                  (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                   errmsg("invalid document_format \"%s\" (expected json or "
+                          "template_v1)",
+                          doc_format_val)));
+        }
+        if (engine == TREE_ENGINE_ROW &&
+            pg_strcasecmp(doc_format_val, "json") == 0)
+          ereport(ERROR,
+                  (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                   errmsg("document_format 'json' is not supported for "
+                          "engine 'row'; use 'template_v1'")));
+      }
     }
   }
   PG_RETURN_VOID();

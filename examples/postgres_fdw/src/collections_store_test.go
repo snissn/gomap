@@ -1199,7 +1199,9 @@ func TestCollectionReviewFixes_TemplateV1UpdateVectorAndPinnedRace(t *testing.T)
 	updMiss = le.AppendUint64(updMiss, 0)
 	updMiss = encodeTestRow(updMiss, docCols, []testCell{{i64: 999}, {str: `{"a":3}`}})
 	tc.mustCall(updMiss)
-	_ = mustErrMsg(t, tc, []byte{collOpPrefix, collSubTxnEnd, 1})
+	if msg := mustErrMsg(t, tc, []byte{collOpPrefix, collSubTxnEnd, 1}); !strings.Contains(msg, errMissingRow.Error()) {
+		t.Fatalf("expected missing-row error (%q), got: %s", errMissingRow.Error(), msg)
+	}
 
 	// 2. Vector zero-norm cosine query fails closed, and wrong dim on insert fails.
 	vecCols := []testColSpec{
@@ -1651,6 +1653,7 @@ func TestCollectionPR6204_ConcurrentReadersWritersNoTornReads(t *testing.T) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		defer stop.Store(true)
 		tcW, closeW := startOwnerClient(t, owner)
 		defer closeW()
 		hW := le.Uint32(tcW.mustCall(buildOpenReq(testOpenReq{

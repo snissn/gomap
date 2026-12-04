@@ -41,6 +41,7 @@
 
 #define COLL_BASE_PLAN_TAG 0x434F4C42
 #define COLL_MAX_COLS 256
+#define COLL_MAX_FLOAT4_ELEMS 65536
 #define COLL_MAX_HANDLES 64
 #define COLL_MUT_BATCH_LIMIT_BYTES (2 << 20)
 #define COLL_MUT_BATCH_LIMIT_ROWS 256
@@ -792,6 +793,11 @@ static void encode_slot_row(WireBuf *wb, const ColTableMeta *m,
                  errmsg("TreeDB float4[] column \"%s\" cannot contain NULL",
                         m->col_names[i])));
       int dim = ARR_DIMS(arr)[0];
+      if (dim < 0 || dim > COLL_MAX_FLOAT4_ELEMS)
+        ereport(ERROR,
+                (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+                 errmsg("TreeDB float4[] column \"%s\" exceeds maximum length %d (got %d)",
+                        m->col_names[i], COLL_MAX_FLOAT4_ELEMS, dim)));
       const float *vals = (const float *)ARR_DATA_PTR(arr);
       wb_u32(wb, (uint32_t)dim);
       for (int k = 0; k < dim; k++) {
@@ -799,6 +805,8 @@ static void encode_slot_row(WireBuf *wb, const ColTableMeta *m,
         memcpy(&fbits, &vals[k], 4);
         wb_u32(wb, fbits);
       }
+      if ((Pointer)arr != DatumGetPointer(d))
+        pfree(arr);
       break;
     }
     default:
@@ -901,7 +909,7 @@ static void decode_wire_row_into_slot(const unsigned char **pp,
     }
     case COL_TYPE_FLOAT4ARRAY: {
       uint32_t dim = rd_u32(pp, end);
-      if (dim > 65536U || (uint64_t)dim * 4ULL > (uint64_t)(end - *pp))
+      if (dim > (uint32_t)COLL_MAX_FLOAT4_ELEMS || (uint64_t)dim * 4ULL > (uint64_t)(end - *pp))
         elog(ERROR, "TreeDB: truncated or oversized float4[]");
       Datum *elems = (Datum *)palloc((size_t)dim * sizeof(Datum));
       for (uint32_t k = 0; k < dim; k++) {
@@ -1782,7 +1790,8 @@ void col_add_upper_paths(PlannerInfo *root, UpperRelationKind stage,
     int64_t lim_count = -1;
     int64_t lim_offset = 0;
     bool has_limit = false;
-    if (parse->limitOption == LIMIT_OPTION_COUNT && parse->limitCount != NULL) {
+    if (!parse->hasTargetSRFs &&
+        parse->limitOption == LIMIT_OPTION_COUNT && parse->limitCount != NULL) {
       if (eval_const_int64_expr(parse->limitCount, &lim_count) && lim_count > 0)
         has_limit = true;
     }
