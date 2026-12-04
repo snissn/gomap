@@ -776,6 +776,7 @@ func TestTypedIndexCoveringSchemalessJSONEdgeCases(t *testing.T) {
 		{"d3", `{"v": 2}`},
 		{"d4", `{"v": null}`},
 		{"d5", `{}`},
+		{"d6", `{"v": {"$numberLong": "1"}}`},
 	}
 	for _, c := range []*collections.Collection{idxCol, scanCol} {
 		for _, d := range docs {
@@ -824,7 +825,8 @@ func TestTypedIndexCoveringSchemalessJSONEdgeCases(t *testing.T) {
 	}
 	assertRowsEqual(t, "schemaless_groupby", resIdx.Rows, resScan.Rows)
 
-	// 2. Equality COUNT(*) on schemaless typed index strictly excludes null/missing/wrong-type -> RouteCoveringIndex.
+	// 2. Equality COUNT(*) on schemaless IndexValueInt64 must decline RouteCoveringIndex
+	// so Extended JSON wrapper objects ({"$numberLong":"1"}) match full-scan semantics (count=2, not 3).
 	eqPlan := query.QueryPlan{
 		CollectionName: "sl_idx",
 		Filter:         query.Eq(query.Field("v"), query.Lit(query.Int64Value(1))),
@@ -836,15 +838,58 @@ func TestTypedIndexCoveringSchemalessJSONEdgeCases(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Compile eq: %v", err)
 	}
+	if cpEq.Explain().Route == query.RouteCoveringIndex {
+		t.Fatalf("schemaless IndexValueInt64 must not use RouteCoveringIndex (Extended JSON wrapper parity)")
+	}
 	resEq, err := cpEq.Execute(ctx)
 	if err != nil {
 		t.Fatalf("Execute eq: %v", err)
 	}
-	if resEq.Explain.Route != query.RouteCoveringIndex || resEq.Stats.PrimaryDocsRead != 0 {
-		t.Fatalf("expected RouteCoveringIndex with PrimaryDocsRead=0, got route=%s read=%d", resEq.Explain.Route, resEq.Stats.PrimaryDocsRead)
+	eqScan := eqPlan
+	eqScan.CollectionName = "sl_scan"
+	cpEqScan, err := query.Compile(scanCol, mgr, eqScan, sqlOpts)
+	if err != nil {
+		t.Fatalf("Compile eq scan: %v", err)
 	}
+	resEqScan, err := cpEqScan.Execute(ctx)
+	if err != nil {
+		t.Fatalf("Execute eq scan: %v", err)
+	}
+	assertRowsEqual(t, "schemaless_eq_extended_json", resEq.Rows, resEqScan.Rows)
 	if len(resEq.Rows) != 1 || resEq.Rows[0].Values[0].I64 != 2 {
-		t.Fatalf("expected count=2, got %v", resEq.Rows)
+		t.Fatalf("expected count=2 (excluding $numberLong wrapper), got %v", resEq.Rows)
+	}
+
+	// 3. Contradictory _id range with Lookup + keyless COUNT(*) must emit 1 row with cnt=0 (matching full scan).
+	emptyLookupPlan := query.QueryPlan{
+		CollectionName: "sl_scan",
+		Filter: query.And(
+			query.Gte(query.Field("_id"), query.Lit(query.StringValue("z"))),
+			query.Lt(query.Field("_id"), query.Lit(query.StringValue("a"))),
+		),
+		Lookup: &query.LookupSpec{
+			ForeignCollection: "sl_idx",
+			LocalField:        "v",
+			ForeignField:      "v",
+			As:                "joined",
+		},
+		GroupBy: &query.GroupBySpec{
+			Aggs: []query.AggSpec{{Name: "cnt", Op: query.AggCountStar}},
+		},
+	}
+	cpEmptyLookup, err := query.Compile(scanCol, mgr, emptyLookupPlan, sqlOpts)
+	if err != nil {
+		t.Fatalf("Compile empty lookup: %v", err)
+	}
+	if cpEmptyLookup.Explain().Route != query.RoutePrimaryKeyRange {
+		t.Fatalf("expected RoutePrimaryKeyRange, got %s", cpEmptyLookup.Explain().Route)
+	}
+	resEmptyLookup, err := cpEmptyLookup.Execute(ctx)
+	if err != nil {
+		t.Fatalf("Execute empty lookup: %v", err)
+	}
+	if len(resEmptyLookup.Rows) != 1 || resEmptyLookup.Rows[0].Values[0].I64 != 0 {
+		t.Fatalf("expected 1 row with cnt=0 for empty PK range + Lookup, got %v", resEmptyLookup.Rows)
 	}
 }
 

@@ -1251,35 +1251,10 @@ func (c *Collection) nativeScanBorrowedDocumentsRange(startBound, endBound []byt
 		return false, err
 	}
 	defer func() { resultErr = errors.Join(resultErr, read.Close()) }()
-	if !reverse {
-		return read.scanBorrowedDocumentsPKRange(startBound, endBound, maxDocuments, fn)
-	}
-	var collected []DocumentRecord
-	_, err = read.scanBorrowedDocumentsPKRange(startBound, endBound, math.MaxInt, func(rec BorrowedDocumentRecord) (bool, error) {
-		collected = append(collected, DocumentRecord{
-			ID:       bytes.Clone(rec.ID),
-			Document: bytes.Clone(rec.Document),
-		})
-		return true, nil
-	})
-	if err != nil {
-		return false, err
-	}
-	scanned := 0
-	for i := len(collected) - 1; i >= 0; i-- {
-		if scanned >= maxDocuments {
-			return true, nil
-		}
-		scanned++
-		next, err := fn(BorrowedDocumentRecord{ID: collected[i].ID, Document: collected[i].Document})
-		if err != nil || !next {
-			return false, err
-		}
-	}
-	return false, nil
+	return read.scanBorrowedDocumentsPKRange(startBound, endBound, reverse, maxDocuments, fn)
 }
 
-func (r *NativeJSONRead) scanBorrowedDocumentsPKRange(startBound, endBound []byte, maxDocuments int, fn func(BorrowedDocumentRecord) (bool, error)) (truncated bool, resultErr error) {
+func (r *NativeJSONRead) scanBorrowedDocumentsPKRange(startBound, endBound []byte, reverse bool, maxDocuments int, fn func(BorrowedDocumentRecord) (bool, error)) (truncated bool, resultErr error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.capture == nil || r.failure != nil || r.closing || r.visits == ^uint32(0) {
@@ -1288,7 +1263,7 @@ func (r *NativeJSONRead) scanBorrowedDocumentsPKRange(startBound, endBound []byt
 	if r.domain.domain == nil {
 		return false, nil
 	}
-	if len(startBound) > page.PageSize {
+	if len(startBound) > page.PageSize || len(endBound) > page.PageSize {
 		return false, memtable.ErrCOWCapacity
 	}
 	const initialValueScratchCap = 512
@@ -1304,15 +1279,24 @@ func (r *NativeJSONRead) scanBorrowedDocumentsPKRange(startBound, endBound []byt
 	operation := func() (truncated bool, operationErr error) {
 		cursor := make([]byte, page.PageSize+1)
 		valueScratch := make([]byte, 0, initialValueScratchCap)
-		var start []byte
-		if len(startBound) != 0 {
-			n := copy(cursor, startBound)
-			start = cursor[:n]
+		var start, curEnd []byte
+		if reverse {
+			start = startBound
+			if len(endBound) != 0 {
+				n := copy(cursor, endBound)
+				curEnd = cursor[:n]
+			}
+		} else {
+			curEnd = endBound
+			if len(startBound) != 0 {
+				n := copy(cursor, startBound)
+				start = cursor[:n]
+			}
 		}
 		physical := nativeDomainCursor{read: r.domain}
 		defer func() {
 			operationErr = errors.Join(operationErr, physical.close())
-			cursor, start, valueScratch = nil, nil, nil
+			cursor, start, curEnd, valueScratch = nil, nil, nil, nil
 		}()
 		admit := func(n uint64) error {
 			if n > ^uint64(0)-charge {
@@ -1330,15 +1314,25 @@ func (r *NativeJSONRead) scanBorrowedDocumentsPKRange(startBound, endBound []byt
 		physicalValInto, hasValInto := r.capture.(nativePhysicalValueIntoReader)
 		scanned := 0
 		forward := false
-		for {
+		doneReverse := false
+		for !doneReverse {
 			if r.closing || r.capture == nil || r.failure != nil {
 				return false, backenddb.ErrClosed
 			}
-			entry, found, err := physical.read.seekWithCursor(start, nil, nil, readLeaf, false, nil, &physical, forward, admit)
+			var entry node.LeafEntry
+			var found bool
+			if reverse {
+				entry, found, err = physical.read.seekWithCursor(start, curEnd, nil, readLeaf, true, nil, &physical, false, admit)
+			} else {
+				entry, found, err = physical.read.seekWithCursor(start, nil, nil, readLeaf, false, nil, &physical, forward, admit)
+			}
 			if err != nil || !found {
 				return false, err
 			}
-			if len(endBound) > 0 && bytes.Compare(entry.Key, endBound) >= 0 {
+			if !reverse && len(curEnd) > 0 && bytes.Compare(entry.Key, curEnd) >= 0 {
+				return false, nil
+			}
+			if reverse && len(start) > 0 && bytes.Compare(entry.Key, start) < 0 {
 				return false, nil
 			}
 			if entry.Flags&node.FlagTombstone == 0 && scanned == maxDocuments {
@@ -1348,9 +1342,16 @@ func (r *NativeJSONRead) scanBorrowedDocumentsPKRange(startBound, endBound []byt
 				return false, memtable.ErrCOWCapacity
 			}
 			n := copy(cursor, entry.Key)
-			cursor[n] = 0
-			start = cursor[:n+1]
-			forward = true
+			if reverse {
+				curEnd = cursor[:n]
+				if n == 0 {
+					doneReverse = true
+				}
+			} else {
+				cursor[n] = 0
+				start = cursor[:n+1]
+				forward = true
+			}
 			if entry.Flags&node.FlagTombstone != 0 {
 				continue
 			}
@@ -1402,6 +1403,7 @@ func (r *NativeJSONRead) scanBorrowedDocumentsPKRange(startBound, endBound []byt
 				return false, err
 			}
 		}
+		return false, nil
 	}
 	truncated, resultErr = operation()
 	operation = nil

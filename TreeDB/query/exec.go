@@ -1192,7 +1192,7 @@ func (cp *CompiledPlan) execPrimaryKeyRange(ctx context.Context, stats *Executio
 		return cp.execParallelProjectedScan(ctx, stats)
 	}
 	if spec.empty {
-		if cp.hasGroupBy && cp.plan.Lookup == nil {
+		if cp.hasGroupBy {
 			if len(cp.groupKeys) == 0 {
 				maxMem := cp.opts.effectiveMaxMemoryBytes()
 				scratch := AcquireExecutorScratch(maxMem)

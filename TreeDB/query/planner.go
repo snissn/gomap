@@ -1129,7 +1129,8 @@ func (cp *CompiledPlan) extractIndexPredicates(meta collections.CollectionMeta) 
 			if (idx.ValueType == collections.IndexValueString &&
 				meta.Options.DocumentFormat != collections.DocumentFormatJSON &&
 				meta.Options.DocumentFormat != collections.DocumentFormatBSON) ||
-				idx.ValueType == collections.IndexValueDouble {
+				idx.ValueType == collections.IndexValueDouble ||
+				(idx.ValueType == collections.IndexValueInt64 && meta.Options.RowSchema == nil) {
 				residual = true
 			}
 			for _, f := range idxUsedFields {
@@ -1643,10 +1644,11 @@ func (cp *CompiledPlan) tryPlanCoveringIndex(meta collections.CollectionMeta) bo
 					}
 				}
 			} else {
-				// Schemaless collection: guard against TD1D bytes in IndexValueString and
-				// int64>2^53 rounding in IndexValueDouble; require equality filter so NULL,
-				// missing, and wrong-type rows are strictly excluded.
-				if idx.ValueType == collections.IndexValueDouble {
+				// Schemaless collection: guard against Extended JSON numeric wrapper objects
+				// (e.g. {"$numberLong":"1"}) normalized by IndexValueInt64/Double, TD1D bytes
+				// in IndexValueString, and int64>2^53 rounding in IndexValueDouble; require
+				// equality filter so NULL, missing, and wrong-type rows are strictly excluded.
+				if idx.ValueType == collections.IndexValueDouble || idx.ValueType == collections.IndexValueInt64 {
 					continue
 				}
 				if idx.ValueType == collections.IndexValueString &&
