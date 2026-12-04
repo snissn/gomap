@@ -70,6 +70,30 @@ static IpcPage *pages;
 static IpcPage *free_pages;
 static int free_pages_count;
 
+/* Track open server-side paginated aggregate cursors so aborting a one-shot
+ * query mid-scan closes them cleanly via 'X' and never leaks a Snapshot. */
+static uint64_t open_agg_cursors[16];
+static int open_agg_cursor_count = 0;
+
+static void track_agg_cursor(uint64_t cid) {
+  if (!cid)
+    return;
+  for (int i = 0; i < open_agg_cursor_count; i++)
+    if (open_agg_cursors[i] == cid)
+      return;
+  if (open_agg_cursor_count < 16)
+    open_agg_cursors[open_agg_cursor_count++] = cid;
+}
+
+static void untrack_agg_cursor(uint64_t cid) {
+  for (int i = 0; i < open_agg_cursor_count; i++) {
+    if (open_agg_cursors[i] == cid) {
+      open_agg_cursors[i] = open_agg_cursors[--open_agg_cursor_count];
+      return;
+    }
+  }
+}
+
 static uint32_t u32(const unsigned char *p) {
   return ((uint32_t)p[0]) | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) |
          ((uint32_t)p[3] << 24);
@@ -169,6 +193,7 @@ static void drop(void) {
   mut_buf_count = 0;
   mut_buf_bytes = 5;
   seq = 0;
+  open_agg_cursor_count = 0;
   pages_release_all(true);
 }
 
@@ -582,6 +607,20 @@ char *ipc_end(bool commit) {
         }
       }
     }
+    while (open_agg_cursor_count > 0) {
+      uint64_t sid = open_agg_cursors[--open_agg_cursor_count];
+      if (sid != 0 && fd >= 0) {
+        unsigned char q[9] = {'X'};
+        w64(q + 1, sid);
+        char *e = frame(3, q, 9);
+        if (e) {
+          if (!first_err)
+            first_err = e;
+          else
+            free(e);
+        }
+      }
+    }
     active = false;
     oneshot = false;
     point_retry = false;
@@ -593,6 +632,7 @@ char *ipc_end(bool commit) {
   pending_begin = false;
   has_mutated = false;
   point_retry = false;
+  open_agg_cursor_count = 0;
   pages_release_all(false);
   return e;
 }
@@ -766,7 +806,8 @@ char *ipc_composite_open(int64_t bucket, int64_t lo, int64_t hi, uint8_t flags,
 
 char *ipc_agg(int index_kind, int grouped, int64_t lo, int64_t hi,
               int num_specs, const uint8_t *spec_ops, const uint8_t *spec_cols,
-              const unsigned char **out_body, size_t *out_len) {
+              uint64_t *out_cursor, const unsigned char **out_body,
+              size_t *out_len) {
   if (num_specs < 1 || num_specs > IPC_AGG_MAX_SPECS)
     return strdup("invalid aggregate spec count");
   if (mut_buf_count > 0) {
@@ -797,9 +838,51 @@ char *ipc_agg(int index_kind, int grouped, int64_t lo, int64_t hi,
   if (e)
     return e;
   pending_begin = false;
-  *out_body = buf;
-  *out_len = bodylen;
+  if (bodylen < 20)
+    return strdup("truncated aggregate response");
+  uint64_t cid = u64(buf);
+  if (cid != 0)
+    track_agg_cursor(cid);
+  *out_cursor = cid;
+  *out_body = buf + 8;
+  *out_len = bodylen - 8;
   return NULL;
+}
+
+char *ipc_agg_next(uint64_t cursor, uint64_t *out_cursor,
+                   const unsigned char **out_body, size_t *out_len) {
+  unsigned char q[9] = {'U'};
+  w64(q + 1, cursor);
+  char *e = frame(3, q, 9);
+  if (e) {
+    untrack_agg_cursor(cursor);
+    *out_cursor = 0;
+    return e;
+  }
+  if (bodylen < 20) {
+    untrack_agg_cursor(cursor);
+    *out_cursor = 0;
+    return strdup("truncated aggregate page response");
+  }
+  uint64_t next_cid = u64(buf);
+  if (next_cid == 0)
+    untrack_agg_cursor(cursor);
+  *out_cursor = next_cid;
+  *out_body = buf + 8;
+  *out_len = bodylen - 8;
+  return NULL;
+}
+
+void ipc_agg_close(uint64_t cursor) {
+  if (!cursor)
+    return;
+  untrack_agg_cursor(cursor);
+  if (fd < 0)
+    return;
+  unsigned char q[9] = {'X'};
+  w64(q + 1, cursor);
+  char *e = frame(3, q, 9);
+  free(e);
 }
 
 void ipc_scan_close(uint64_t local_id) {

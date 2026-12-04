@@ -610,8 +610,59 @@ def correctness(cluster, owner, check_v2=True):
                 r_heap = a.query(tmpl.format(t="heap_t"))[2]
                 assert r_ipc == r_heap, (label, r_ipc, r_heap)
 
-            # Clean up aggregate test rows from both tables.
+            # 7i. Multi-page outer ipc_t scan + correlated LATERAL inner 'Q' aggregate
+            #     (regression guard against connection-shared startBuf/endBuf aliasing).
             a.query("DELETE FROM ipc_t")
+            a.query("DELETE FROM heap_t")
+            wire_a = Binary(a)
+            for tbl in ("ipc_t", "heap_t"):
+                wire_a.copy(tbl, range(0, 750), 15, lambda i: b"latpay12")
+            mp_lat_sql = (
+                "SELECT t1.id, x.c FROM {t} t1, "
+                "LATERAL (SELECT count(*) AS c FROM {t} t2 WHERE t2.id >= t1.id AND t2.id < 750) x "
+                "WHERE t1.bucket >= 0 AND t1.bucket <= 10 ORDER BY t1.id"
+            )
+            p_mplat = explain_text(a, mp_lat_sql.format(t="ipc_t"))
+            assert "aggregate pushdown" in p_mplat, p_mplat
+            r_ipc_mp = a.query(mp_lat_sql.format(t="ipc_t"))[2]
+            r_heap_mp = a.query(mp_lat_sql.format(t="heap_t"))[2]
+            assert len(r_ipc_mp) == 550 and r_ipc_mp == r_heap_mp, (len(r_ipc_mp), len(r_heap_mp))
+
+            # 7j. High-cardinality GROUP BY bucket exceeding 4 MiB TDB1 frame limit (85,000 distinct buckets
+            #     * 53 B = ~4.5 MiB across 3+ paginated 'U' pages), plus LIMIT 1 early 'X' close
+            #     and mid-scan error abort + backend reuse.
+            a.query("DELETE FROM ipc_t")
+            a.query("DELETE FROM heap_t")
+            hi_card = 85000
+            for start in range(0, hi_card, 5000):
+                wire_a.copy("ipc_t", range(start, min(hi_card, start + 5000)), hi_card, lambda i: b"hc123456")
+            hc_sql = "SELECT bucket, count(*), sum(id), min(id), max(id) FROM ipc_t GROUP BY bucket ORDER BY bucket"
+            p_hc = explain_text(a, hc_sql)
+            assert "aggregate pushdown" in p_hc and "Sort" not in p_hc and "one-shot" in p_hc, p_hc
+            hc_rows = a.query(hc_sql)[2]
+            assert len(hc_rows) == hi_card, len(hc_rows)
+            assert hc_rows[0] == (b"0", b"1", b"0", b"0", b"0"), hc_rows[0]
+            assert hc_rows[-1] == (str(hi_card - 1).encode(), b"1", str(hi_card - 1).encode(), str(hi_card - 1).encode(), str(hi_card - 1).encode()), hc_rows[-1]
+            # Early LIMIT 1 closes the multi-page server aggregate cursor via 'X'.
+            hc_lim1 = a.query(hc_sql + " LIMIT 1")[2]
+            assert hc_lim1 == [(b"0", b"1", b"0", b"0", b"0")], hc_lim1
+            # Mid-scan error during multi-page pushed aggregate must close server cursor via 'X' in ipc_end.
+            hc_err_sql = (
+                "WITH g AS MATERIALIZED ("
+                "SELECT bucket, count(*), sum(id), min(id), max(id) FROM ipc_t GROUP BY bucket"
+                ") SELECT 1 / (bucket - 5) FROM g"
+            )
+            p_hc_err = explain_text(a, hc_err_sql)
+            assert "aggregate pushdown" in p_hc_err, p_hc_err
+            hc_err = expecterr(lambda: a.query(hc_err_sql))
+            assert "division by zero" in hc_err.lower(), hc_err
+            # Backend must remain cleanly reusable after early LIMIT 1 and mid-scan error!
+            assert a.scalar("SELECT count(*) FROM ipc_t WHERE bucket = 42000") == b"1"
+
+            # Clean up aggregate test rows from both tables in bounded chunks.
+            for start in range(0, hi_card, 10000):
+                a.query("DELETE FROM ipc_t WHERE id >= $1 AND id < $2", start, start + 10000)
+            assert a.scalar("SELECT count(*) FROM ipc_t") == b"0"
             a.query("DELETE FROM heap_t")
 
     emit(

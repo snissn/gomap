@@ -670,14 +670,14 @@ func BenchmarkAgg500k(b *testing.B) {
 				b.Fatal(err)
 			}
 			body := resp[frameHeaderLen:]
-			if le.Uint64(body[0:8]) != rows || le.Uint32(body[8:12]) != 128 {
-				b.Fatalf("unexpected rows=%d groups=%d", le.Uint64(body[0:8]), le.Uint32(body[8:12]))
+			if le.Uint64(body[0:8]) != 0 || le.Uint64(body[8:16]) != rows || le.Uint32(body[16:20]) != 128 {
+				b.Fatalf("unexpected cid=%d rows=%d groups=%d", le.Uint64(body[0:8]), le.Uint64(body[8:16]), le.Uint32(body[16:20]))
 			}
 			s.out = resp[:frameHeaderLen]
 		}
 		b.StopTimer()
 		b.ReportMetric(float64(b.N*rows)/b.Elapsed().Seconds(), "rows/s")
-		b.ReportMetric(float64(b.Elapsed().Milliseconds())/float64(b.N), "ms/op")
+		b.ReportMetric(b.Elapsed().Seconds()*1000/float64(b.N), "ms/op")
 	})
 
 	b.Run("UngroupedSecondary_1c", func(b *testing.B) {
@@ -689,14 +689,14 @@ func BenchmarkAgg500k(b *testing.B) {
 				b.Fatal(err)
 			}
 			body := resp[frameHeaderLen:]
-			if le.Uint64(body[0:8]) != rows || le.Uint32(body[8:12]) != 1 {
-				b.Fatalf("unexpected rows=%d groups=%d", le.Uint64(body[0:8]), le.Uint32(body[8:12]))
+			if le.Uint64(body[0:8]) != 0 || le.Uint64(body[8:16]) != rows || le.Uint32(body[16:20]) != 1 {
+				b.Fatalf("unexpected cid=%d rows=%d groups=%d", le.Uint64(body[0:8]), le.Uint64(body[8:16]), le.Uint32(body[16:20]))
 			}
 			s.out = resp[:frameHeaderLen]
 		}
 		b.StopTimer()
 		b.ReportMetric(float64(b.N*rows)/b.Elapsed().Seconds(), "rows/s")
-		b.ReportMetric(float64(b.Elapsed().Milliseconds())/float64(b.N), "ms/op")
+		b.ReportMetric(b.Elapsed().Seconds()*1000/float64(b.N), "ms/op")
 	})
 
 	b.Run("GroupedSecondary_4c", func(b *testing.B) {
@@ -711,8 +711,8 @@ func BenchmarkAgg500k(b *testing.B) {
 					b.Fatal(err)
 				}
 				body := resp[frameHeaderLen:]
-				if le.Uint64(body[0:8]) != rows || le.Uint32(body[8:12]) != 128 {
-					b.Fatalf("unexpected rows=%d groups=%d", le.Uint64(body[0:8]), le.Uint32(body[8:12]))
+				if le.Uint64(body[0:8]) != 0 || le.Uint64(body[8:16]) != rows || le.Uint32(body[16:20]) != 128 {
+					b.Fatalf("unexpected cid=%d rows=%d groups=%d", le.Uint64(body[0:8]), le.Uint64(body[8:16]), le.Uint32(body[16:20]))
 				}
 				ls.out = resp[:frameHeaderLen]
 			}

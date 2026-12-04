@@ -42,7 +42,11 @@ char *ipc_next(uint64_t cursor, int *present, int64_t *id, int64_t *bucket,
 void ipc_scan_close(uint64_t cursor);
 char *ipc_agg(int index_kind, int grouped, int64_t lo, int64_t hi,
               int num_specs, const uint8_t *spec_ops, const uint8_t *spec_cols,
-              const unsigned char **out_body, size_t *out_len);
+              uint64_t *out_cursor, const unsigned char **out_body,
+              size_t *out_len);
+char *ipc_agg_next(uint64_t cursor, uint64_t *out_cursor,
+                   const unsigned char **out_body, size_t *out_len);
+void ipc_agg_close(uint64_t cursor);
 char *ipc_mutate(int op, int64_t id, int64_t bucket, const void *payload,
                  int len, int *dup);
 void ipc_begin_write_batch(bool allow_batch);

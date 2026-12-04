@@ -40,6 +40,8 @@ typedef struct {
   List *strategies;
   List *exprs;
   bool fetched;
+  uint64_t agg_cursor;
+  uint32_t pages_fetched;
   uint32_t num_groups;
   uint32_t pos;
   uint64_t total_rows_scanned;
@@ -470,44 +472,15 @@ void t_agg_begin(ForeignScanState *node, int flags) {
                                     ALLOCSET_DEFAULT_SIZES);
 }
 
-static void fetch_agg_results(ForeignScanState *node, TreeAggScan *a) {
-  int64_t lo = INT64_MIN, hi = INT64_MAX;
+static void decode_agg_page(TreeAggScan *a, const unsigned char *body,
+                            size_t body_len) {
   MemoryContext oldctx;
 
-  a->fetched = true;
   a->pos = 0;
   a->num_groups = 0;
   a->values = NULL;
   a->isnull = NULL;
   MemoryContextReset(a->resctx);
-
-  if (!t_range_bounds(node, a->exprs, a->strategies, 0, &lo, &hi)) {
-    /* Empty predicate range or NULL bound. */
-    if (!a->grouped) {
-      oldctx = MemoryContextSwitchTo(a->resctx);
-      a->num_groups = 1;
-      a->values = palloc0(sizeof(Datum) * (size_t)a->num_specs);
-      a->isnull = palloc0(sizeof(bool) * (size_t)a->num_specs);
-      for (int i = 0; i < a->num_specs; i++) {
-        if (a->spec_ops[i] == IPC_AGG_OP_COUNT) {
-          a->values[i] = Int64GetDatum(0);
-          a->isnull[i] = false;
-        } else {
-          a->values[i] = (Datum)0;
-          a->isnull[i] = true;
-        }
-      }
-      MemoryContextSwitchTo(oldctx);
-      a->total_groups_fetched += 1;
-    }
-    return;
-  }
-
-  const unsigned char *body = NULL;
-  size_t body_len = 0;
-  t_check(ipc_agg(a->index_kind, a->grouped, lo, hi, a->num_specs, a->spec_ops,
-                  a->spec_cols, &body, &body_len),
-          ERRCODE_FDW_ERROR);
 
   if (body_len < 12)
     elog(ERROR, "TreeDB aggregate response truncated");
@@ -526,6 +499,7 @@ static void fetch_agg_results(ForeignScanState *node, TreeAggScan *a) {
 
   a->total_rows_scanned += rows_scanned;
   a->total_groups_fetched += num_groups;
+  a->pages_fetched++;
   a->num_groups = num_groups;
   if (num_groups == 0)
     return;
@@ -561,12 +535,71 @@ static void fetch_agg_results(ForeignScanState *node, TreeAggScan *a) {
   MemoryContextSwitchTo(oldctx);
 }
 
+static void fetch_agg_results(ForeignScanState *node, TreeAggScan *a) {
+  int64_t lo = INT64_MIN, hi = INT64_MAX;
+  MemoryContext oldctx;
+
+  if (a->agg_cursor != 0) {
+    ipc_agg_close(a->agg_cursor);
+    a->agg_cursor = 0;
+  }
+  a->fetched = true;
+  a->pages_fetched = 0;
+  a->pos = 0;
+  a->num_groups = 0;
+  a->values = NULL;
+  a->isnull = NULL;
+  MemoryContextReset(a->resctx);
+
+  if (!t_range_bounds(node, a->exprs, a->strategies, 0, &lo, &hi)) {
+    /* Empty predicate range or NULL bound. */
+    a->pages_fetched = 1;
+    if (!a->grouped) {
+      oldctx = MemoryContextSwitchTo(a->resctx);
+      a->num_groups = 1;
+      a->values = palloc0(sizeof(Datum) * (size_t)a->num_specs);
+      a->isnull = palloc0(sizeof(bool) * (size_t)a->num_specs);
+      for (int i = 0; i < a->num_specs; i++) {
+        if (a->spec_ops[i] == IPC_AGG_OP_COUNT) {
+          a->values[i] = Int64GetDatum(0);
+          a->isnull[i] = false;
+        } else {
+          a->values[i] = (Datum)0;
+          a->isnull[i] = true;
+        }
+      }
+      MemoryContextSwitchTo(oldctx);
+      a->total_groups_fetched += 1;
+    }
+    return;
+  }
+
+  const unsigned char *body = NULL;
+  size_t body_len = 0;
+  t_check(ipc_agg(a->index_kind, a->grouped, lo, hi, a->num_specs, a->spec_ops,
+                  a->spec_cols, &a->agg_cursor, &body, &body_len),
+          ERRCODE_FDW_ERROR);
+  decode_agg_page(a, body, body_len);
+}
+
+static void fetch_agg_next_page(TreeAggScan *a) {
+  const unsigned char *body = NULL;
+  size_t body_len = 0;
+  uint64_t next_cursor = 0;
+  t_check(ipc_agg_next(a->agg_cursor, &next_cursor, &body, &body_len),
+          ERRCODE_FDW_ERROR);
+  a->agg_cursor = next_cursor;
+  decode_agg_page(a, body, body_len);
+}
+
 TupleTableSlot *t_agg_next(ForeignScanState *node) {
   TreeAggScan *a = (TreeAggScan *)node->fdw_state;
   TupleTableSlot *out = node->ss.ss_ScanTupleSlot;
   t_check_estate(node->ss.ps.state);
   if (!a->fetched)
     fetch_agg_results(node, a);
+  while (a->pos >= a->num_groups && a->agg_cursor != 0)
+    fetch_agg_next_page(a);
   ExecClearTuple(out);
   if (a->pos >= a->num_groups)
     return out;
@@ -584,8 +617,14 @@ void t_agg_rescan(ForeignScanState *node) {
   TreeAggScan *a = (TreeAggScan *)node->fdw_state;
   if (!a)
     return;
-  if (node->ss.ps.chgParam != NULL) {
+  if (node->ss.ps.chgParam != NULL || a->agg_cursor != 0 ||
+      a->pages_fetched > 1) {
+    if (a->agg_cursor != 0) {
+      ipc_agg_close(a->agg_cursor);
+      a->agg_cursor = 0;
+    }
     a->fetched = false;
+    a->pages_fetched = 0;
     a->num_groups = 0;
     a->values = NULL;
     a->isnull = NULL;
@@ -599,6 +638,10 @@ void t_agg_end(ForeignScanState *node) {
   TreeAggScan *a = (TreeAggScan *)node->fdw_state;
   if (!a)
     return;
+  if (a->agg_cursor != 0) {
+    ipc_agg_close(a->agg_cursor);
+    a->agg_cursor = 0;
+  }
   if (a->resctx) {
     MemoryContextDelete(a->resctx);
     a->resctx = NULL;

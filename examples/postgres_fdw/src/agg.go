@@ -26,10 +26,15 @@ const (
 	maxAggSpecs     = 32
 	maxAggWorkers   = 4
 	minParallelSpan = 4
+	aggRespHdrLen   = 20 // [cursor_id:u64][rows_scanned:u64][num_groups:u32]
 )
 
 var (
-	errAggFrameOverflow = errors.New("aggregate result exceeds IPC frame limit")
+	// aggPageMaxBytes caps encoded response body bytes per aggregate page
+	// (safely below maxFrame - frameHeaderLen). Overridable in tests.
+	aggPageMaxBytes = 2 << 20
+
+	errAggPageOverflow = errors.New("aggregate page limit reached")
 
 	aggActiveQueries atomic.Int32
 	aggHelperSemOnce sync.Once
@@ -82,6 +87,25 @@ func rangeBoundsInto(startBuf, endBuf *[17]byte, kind byte, lo, hi int64) ([]byt
 	}
 	endBuf[0] = kind + 1
 	return startBuf[:9], endBuf[:1]
+}
+
+func compositeBoundsInto(startBuf, endBuf *[17]byte, bucket, lo, hi int64) ([]byte, []byte) {
+	startBuf[0] = secondary
+	binary.BigEndian.PutUint64(startBuf[1:9], uint64(bucket)^(1<<63))
+	binary.BigEndian.PutUint64(startBuf[9:17], uint64(lo)^(1<<63))
+	if hi < math.MaxInt64 {
+		endBuf[0] = secondary
+		binary.BigEndian.PutUint64(endBuf[1:9], uint64(bucket)^(1<<63))
+		binary.BigEndian.PutUint64(endBuf[9:17], uint64(hi+1)^(1<<63))
+		return startBuf[:17], endBuf[:17]
+	}
+	if bucket < math.MaxInt64 {
+		endBuf[0] = secondary
+		binary.BigEndian.PutUint64(endBuf[1:9], uint64(bucket+1)^(1<<63))
+		return startBuf[:17], endBuf[:9]
+	}
+	endBuf[0] = secondary + 1
+	return startBuf[:17], endBuf[:1]
 }
 
 func addInt128(hi int64, lo uint64, v int64) (int64, uint64) {
@@ -183,12 +207,25 @@ func appendAggRow(
 	return out
 }
 
-func scanGroupedSecondary(
+func effectiveAggPageLimit() int {
+	limit := aggPageMaxBytes
+	maxBody := maxFrame - frameHeaderLen
+	if limit <= 0 || limit > maxBody {
+		limit = maxBody
+	}
+	return limit
+}
+
+// scanGroupedSecondaryBounded scans complete bucket groups into out up to
+// maxOutLen. If overflowed is non-nil and becomes true (from this or a sibling
+// shard), scanning stops cleanly with errAggPageOverflow.
+func scanGroupedSecondaryBounded(
 	it td.Iterator,
 	specSlice []aggSpec,
 	needSumID, needSumBucket bool,
 	recordBytes, maxOutLen int,
 	out []byte,
+	overflowed *atomic.Bool,
 ) ([]byte, uint64, uint32, error) {
 	var rowsScanned uint64
 	var numGroups uint32
@@ -215,8 +252,15 @@ func scanGroupedSecondary(
 				sumIDHi, sumIDLo = addInt128(0, 0, id)
 			}
 		} else if b != curBucket {
+			if overflowed != nil && overflowed.Load() {
+				scanErr = errAggPageOverflow
+				return false
+			}
 			if len(out)+recordBytes > maxOutLen {
-				scanErr = errAggFrameOverflow
+				if overflowed != nil {
+					overflowed.Store(true)
+				}
+				scanErr = errAggPageOverflow
 				return false
 			}
 			var sumBHi int64
@@ -251,8 +295,14 @@ func scanGroupedSecondary(
 		return nil, 0, 0, err
 	}
 	if hasGroup {
+		if overflowed != nil && overflowed.Load() {
+			return nil, 0, 0, errAggPageOverflow
+		}
 		if len(out)+recordBytes > maxOutLen {
-			return nil, 0, 0, errAggFrameOverflow
+			if overflowed != nil {
+				overflowed.Store(true)
+			}
+			return nil, 0, 0, errAggPageOverflow
 		}
 		var sumBHi int64
 		var sumBLo uint64
@@ -263,6 +313,163 @@ func scanGroupedSecondary(
 		numGroups++
 	}
 	return out, rowsScanned, numGroups, nil
+}
+
+// pageAggSlot emits one bounded page of complete bucket groups from an open
+// aggMode cursorSlot. On EOF the slot (and any owned Snapshot) is closed and
+// cursor_id=0 is encoded; otherwise the iterator stays positioned on the first
+// key of the next bucket and cursor_id=c.id is encoded for subsequent 'U' calls.
+func (s *conn) pageAggSlot(out []byte, slot int) ([]byte, error) {
+	c := &s.cursors[slot]
+	if !c.active || !c.aggMode {
+		return nil, errUnknownCursor
+	}
+	hdrPos := len(out)
+	out = add64(out, 0) // cursor_id
+	out = add64(out, 0) // rows_scanned
+	out = add32(out, 0) // num_groups
+
+	maxOutLen := frameHeaderLen + effectiveAggPageLimit()
+	specSlice := c.aggSpecs[:c.aggNumSpecs]
+
+	var rowsScanned uint64
+	var numGroups uint32
+	var hasGroup bool
+	var curBucket, groupCount, firstID, lastID int64
+	var sumIDHi int64
+	var sumIDLo uint64
+	var pageFull bool
+	var scanErr error
+
+	err := scanKeys(c.it, func(k []byte) bool {
+		if len(k) != 17 || k[0] != secondary {
+			scanErr = errBadIndexedKey
+			return false
+		}
+		b := decodeInt64(k[1:9])
+		id := decodeInt64(k[9:17])
+		if !hasGroup {
+			hasGroup = true
+			curBucket = b
+			firstID = id
+			lastID = id
+			groupCount = 1
+			if c.aggNeedSumID {
+				sumIDHi, sumIDLo = addInt128(0, 0, id)
+			}
+			rowsScanned++
+			return true
+		}
+		if b != curBucket {
+			// Flush the completed bucket curBucket first (guarantees >=1 group per page).
+			var sumBHi int64
+			var sumBLo uint64
+			if c.aggNeedSumBucket {
+				sumBHi, sumBLo = mul64Signed(groupCount, curBucket)
+			}
+			out = appendAggRow(out, specSlice, curBucket, groupCount, firstID, lastID, curBucket, curBucket, sumIDHi, sumIDLo, sumBHi, sumBLo)
+			numGroups++
+
+			// Check if another group would fit on this page BEFORE consuming (b, id).
+			// Returning false leaves c.it positioned at (b, id) for the next 'U' call.
+			if len(out)+c.aggRecordBytes > maxOutLen {
+				hasGroup = false
+				pageFull = true
+				return false
+			}
+
+			curBucket = b
+			firstID = id
+			lastID = id
+			groupCount = 1
+			if c.aggNeedSumID {
+				sumIDHi, sumIDLo = addInt128(0, 0, id)
+			}
+			rowsScanned++
+			return true
+		}
+		lastID = id
+		groupCount++
+		if c.aggNeedSumID {
+			sumIDHi, sumIDLo = addInt128(sumIDHi, sumIDLo, id)
+		}
+		rowsScanned++
+		return true
+	})
+	if scanErr != nil {
+		s.closeSlot(slot)
+		return nil, scanErr
+	}
+	if err != nil {
+		s.closeSlot(slot)
+		return nil, err
+	}
+
+	if !pageFull {
+		if hasGroup {
+			var sumBHi int64
+			var sumBLo uint64
+			if c.aggNeedSumBucket {
+				sumBHi, sumBLo = mul64Signed(groupCount, curBucket)
+			}
+			out = appendAggRow(out, specSlice, curBucket, groupCount, firstID, lastID, curBucket, curBucket, sumIDHi, sumIDLo, sumBHi, sumBLo)
+			numGroups++
+		}
+		s.closeSlot(slot)
+		le.PutUint64(out[hdrPos:hdrPos+8], 0)
+		le.PutUint64(out[hdrPos+8:hdrPos+16], rowsScanned)
+		le.PutUint32(out[hdrPos+16:hdrPos+20], numGroups)
+		return out, nil
+	}
+
+	le.PutUint64(out[hdrPos:hdrPos+8], c.id)
+	le.PutUint64(out[hdrPos+8:hdrPos+16], rowsScanned)
+	le.PutUint32(out[hdrPos+16:hdrPos+20], numGroups)
+	return out, nil
+}
+
+// openAggCursor creates a paginated grouped-aggregate cursor owning its own
+// startBuf/endBuf (and taking ownership of snap if non-nil on success).
+func (s *conn) openAggCursor(
+	out []byte,
+	snap td.Snapshot,
+	lo, hi int64,
+	specs [maxAggSpecs]aggSpec,
+	numSpecs, recordBytes int,
+	needSumID, needSumBucket bool,
+) ([]byte, bool, error) {
+	slot := s.allocCursorSlot()
+	if slot < 0 {
+		return nil, false, errBadRequest
+	}
+	c := &s.cursors[slot]
+	startKey, endKey := rangeBoundsInto(&c.startBuf, &c.endBuf, secondary, lo, hi)
+	var it td.Iterator
+	var err error
+	if snap != nil {
+		it, err = snap.Iterator(startKey, endKey)
+	} else {
+		it, err = s.tx.Iterator(startKey, endKey)
+	}
+	if err != nil {
+		*c = cursorSlot{}
+		return nil, false, err
+	}
+	c.id = s.nextCursorID()
+	c.it = it
+	c.snap = snap // cursorSlot now owns snap
+	c.kind = secondary
+	c.active = true
+	c.aggMode = true
+	c.aggSpecs = specs
+	c.aggNumSpecs = numSpecs
+	c.aggRecordBytes = recordBytes
+	c.aggNeedSumID = needSumID
+	c.aggNeedSumBucket = needSumBucket
+	s.cursorCount++
+
+	resp, err := s.pageAggSlot(out, slot)
+	return resp, true, err
 }
 
 type ungroupedSecondaryResult struct {
@@ -390,7 +597,7 @@ func (s *conn) execAggParallelSecondary(
 			return nil, true, err
 		}
 		if grouped == 0 {
-			le.PutUint32(out[hdrPos+8:hdrPos+12], 1)
+			le.PutUint32(out[hdrPos+16:hdrPos+20], 1)
 			out = appendAggEmptyUngrouped(out, specSlice)
 		}
 		return out, true, nil
@@ -471,9 +678,14 @@ doneAcquire:
 		}
 	}
 
-	const maxBody = maxFrame - frameHeaderLen
-
 	if grouped == 1 {
+		pageLimit := effectiveAggPageLimit()
+		maxPayloadBytes := pageLimit - aggRespHdrLen
+		if maxPayloadBytes < recordBytes {
+			// Single-page budget too small for parallel fast-path; use paginated cursor.
+			return out, false, nil
+		}
+
 		type groupedShard struct {
 			buf         []byte
 			rowsScanned uint64
@@ -481,6 +693,7 @@ doneAcquire:
 			err         error
 		}
 		var shards [maxAggWorkers]groupedShard
+		var overflowed atomic.Bool
 		runShard := func(idx int) {
 			var sStart, sEnd [17]byte
 			sk, ek := rangeBoundsInto(&sStart, &sEnd, secondary, loBounds[idx], hiBounds[idx])
@@ -490,7 +703,7 @@ doneAcquire:
 				return
 			}
 			defer func() { _ = it.Close() }()
-			buf, rows, groups, err := scanGroupedSecondary(it, specSlice, needSumID, needSumBucket, recordBytes, maxBody, make([]byte, 0, 2048))
+			buf, rows, groups, err := scanGroupedSecondaryBounded(it, specSlice, needSumID, needSumBucket, recordBytes, maxPayloadBytes, make([]byte, 0, 2048), &overflowed)
 			shards[idx] = groupedShard{buf: buf, rowsScanned: rows, numGroups: groups, err: err}
 		}
 
@@ -505,21 +718,35 @@ doneAcquire:
 		runShard(0)
 		wg.Wait()
 
-		var totalRows uint64
-		var totalGroups uint32
+		// If any shard overflowed the single-page cap, fall back cleanly to a
+		// paginated cursor on the exact same pinned snapshot!
+		if overflowed.Load() {
+			return out, false, nil
+		}
+		totalBufBytes := 0
 		for i := 0; i < workers; i++ {
+			if errors.Is(shards[i].err, errAggPageOverflow) {
+				return out, false, nil
+			}
 			if shards[i].err != nil {
 				return nil, true, shards[i].err
 			}
-			if len(out)-frameHeaderLen+len(shards[i].buf) > maxBody {
-				return nil, true, errAggFrameOverflow
-			}
+			totalBufBytes += len(shards[i].buf)
+		}
+		if totalBufBytes > maxPayloadBytes {
+			return out, false, nil
+		}
+
+		var totalRows uint64
+		var totalGroups uint32
+		for i := 0; i < workers; i++ {
 			out = append(out, shards[i].buf...)
 			totalRows += shards[i].rowsScanned
 			totalGroups += shards[i].numGroups
 		}
-		le.PutUint64(out[hdrPos:hdrPos+8], totalRows)
-		le.PutUint32(out[hdrPos+8:hdrPos+12], totalGroups)
+		le.PutUint64(out[hdrPos:hdrPos+8], 0)
+		le.PutUint64(out[hdrPos+8:hdrPos+16], totalRows)
+		le.PutUint32(out[hdrPos+16:hdrPos+20], totalGroups)
 		return out, true, nil
 	}
 
@@ -577,8 +804,9 @@ doneAcquire:
 		}
 	}
 
-	le.PutUint64(out[hdrPos:hdrPos+8], merged.rowsScanned)
-	le.PutUint32(out[hdrPos+8:hdrPos+12], 1)
+	le.PutUint64(out[hdrPos:hdrPos+8], 0)
+	le.PutUint64(out[hdrPos+8:hdrPos+16], merged.rowsScanned)
+	le.PutUint32(out[hdrPos+16:hdrPos+20], 1)
 	if !merged.hasAny {
 		out = appendAggEmptyUngrouped(out, specSlice)
 	} else {
@@ -667,22 +895,22 @@ func (s *conn) execAgg(out []byte, p []byte, oneshot bool) ([]byte, error) {
 		}
 	}
 
-	hdrPos := len(out)
-	out = add64(out, 0)
-	out = add32(out, 0)
-
 	if lo > hi {
+		hdrPos := len(out)
+		out = add64(out, 0)
+		out = add64(out, 0)
+		out = add32(out, 0)
 		if grouped == 0 {
-			le.PutUint32(out[hdrPos+8:hdrPos+12], 1)
+			le.PutUint32(out[hdrPos+16:hdrPos+20], 1)
 			out = appendAggEmptyUngrouped(out, specSlice)
 		}
 		return out, nil
 	}
 
-	startKey, endKey := s.rangeBounds(indexKind, lo, hi)
+	var startBuf, endBuf [17]byte
+	startKey, endKey := rangeBoundsInto(&startBuf, &endBuf, indexKind, lo, hi)
+
 	var snap td.Snapshot
-	var it td.Iterator
-	var err error
 	if oneshot {
 		active := aggActiveQueries.Add(1)
 		defer aggActiveQueries.Add(-1)
@@ -691,7 +919,11 @@ func (s *conn) execAgg(out []byte, p []byte, oneshot bool) ([]byte, error) {
 		if snap == nil {
 			return nil, errSnapshotUnavailable
 		}
-		defer func() { _ = snap.Close() }()
+		defer func() {
+			if snap != nil {
+				_ = snap.Close()
+			}
+		}()
 
 		if indexKind == secondary && uint64(hi)-uint64(lo) >= minParallelSpan {
 			wantHelpers := runtime.GOMAXPROCS(0) - int(active)
@@ -699,8 +931,12 @@ func (s *conn) execAgg(out []byte, p []byte, oneshot bool) ([]byte, error) {
 				wantHelpers = maxAggWorkers - 1
 			}
 			if wantHelpers > 0 {
+				hdrPos := len(out)
+				pOut := add64(out, 0)
+				pOut = add64(pOut, 0)
+				pOut = add32(pOut, 0)
 				pOut, handled, pErr := s.execAggParallelSecondary(
-					out, hdrPos, snap, startKey, endKey, grouped,
+					pOut, hdrPos, snap, startKey, endKey, grouped,
 					specSlice, needSumID, needSumBucket, recordBytes, wantHelpers,
 				)
 				if handled {
@@ -708,6 +944,27 @@ func (s *conn) execAgg(out []byte, p []byte, oneshot bool) ([]byte, error) {
 				}
 			}
 		}
+	}
+
+	// Grouped secondary scan (serial or fallback from parallel overflow):
+	// always goes through paginated agg cursor (1-RTT cursor_id=0 when <= 1 page!).
+	if grouped == 1 {
+		resp, tookSnap, err := s.openAggCursor(out, snap, lo, hi, specs, numSpecs, recordBytes, needSumID, needSumBucket)
+		if tookSnap {
+			snap = nil // ownership transferred to cursorSlot (already closed if terminal)
+		}
+		return resp, err
+	}
+
+	// Ungrouped scans always return exactly 1 row (never paginate).
+	hdrPos := len(out)
+	out = add64(out, 0) // cursor_id = 0
+	out = add64(out, 0) // rows_scanned
+	out = add32(out, 0) // num_groups
+
+	var it td.Iterator
+	var err error
+	if oneshot {
 		it, err = snap.Iterator(startKey, endKey)
 	} else {
 		it, err = s.tx.Iterator(startKey, endKey)
@@ -716,17 +973,6 @@ func (s *conn) execAgg(out []byte, p []byte, oneshot bool) ([]byte, error) {
 		return nil, err
 	}
 	defer func() { _ = it.Close() }()
-
-	if grouped == 1 {
-		const maxOutLen = maxFrame
-		out, rowsScanned, numGroups, err := scanGroupedSecondary(it, specSlice, needSumID, needSumBucket, recordBytes, maxOutLen, out)
-		if err != nil {
-			return nil, err
-		}
-		le.PutUint64(out[hdrPos:hdrPos+8], rowsScanned)
-		le.PutUint32(out[hdrPos+8:hdrPos+12], numGroups)
-		return out, nil
-	}
 
 	// Ungrouped primary scan.
 	if indexKind == primary {
@@ -759,8 +1005,8 @@ func (s *conn) execAgg(out []byte, p []byte, oneshot bool) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		le.PutUint64(out[hdrPos:hdrPos+8], rowsScanned)
-		le.PutUint32(out[hdrPos+8:hdrPos+12], 1)
+		le.PutUint64(out[hdrPos+8:hdrPos+16], rowsScanned)
+		le.PutUint32(out[hdrPos+16:hdrPos+20], 1)
 		if count == 0 {
 			out = appendAggEmptyUngrouped(out, specSlice)
 		} else {
@@ -774,8 +1020,8 @@ func (s *conn) execAgg(out []byte, p []byte, oneshot bool) ([]byte, error) {
 	if res.err != nil {
 		return nil, res.err
 	}
-	le.PutUint64(out[hdrPos:hdrPos+8], res.rowsScanned)
-	le.PutUint32(out[hdrPos+8:hdrPos+12], 1)
+	le.PutUint64(out[hdrPos+8:hdrPos+16], res.rowsScanned)
+	le.PutUint32(out[hdrPos+16:hdrPos+20], 1)
 	if !res.hasAny {
 		out = appendAggEmptyUngrouped(out, specSlice)
 	} else {

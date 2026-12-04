@@ -38,14 +38,15 @@ func int128ToBig(hi int64, lo uint64) *big.Int {
 	return bHi.Add(bHi, bLo)
 }
 
-func decodeAggResp(t *testing.T, body []byte, specs []aggSpecTest) (rowsScanned uint64, groups [][]aggValTest) {
+func decodeAggPageResp(t *testing.T, body []byte, specs []aggSpecTest) (cursorID uint64, rowsScanned uint64, groups [][]aggValTest) {
 	t.Helper()
-	if len(body) < 12 {
+	if len(body) < 20 {
 		t.Fatalf("short agg response: %d bytes", len(body))
 	}
-	rowsScanned = le.Uint64(body[0:8])
-	numGroups := le.Uint32(body[8:12])
-	off := 12
+	cursorID = le.Uint64(body[0:8])
+	rowsScanned = le.Uint64(body[8:16])
+	numGroups := le.Uint32(body[16:20])
+	off := 20
 	groups = make([][]aggValTest, numGroups)
 	for g := uint32(0); g < numGroups; g++ {
 		row := make([]aggValTest, len(specs))
@@ -78,7 +79,34 @@ func decodeAggResp(t *testing.T, body []byte, specs []aggSpecTest) (rowsScanned 
 	if off != len(body) {
 		t.Fatalf("trailing bytes in agg response: off=%d len=%d", off, len(body))
 	}
-	return rowsScanned, groups
+	return cursorID, rowsScanned, groups
+}
+
+func decodeAggResp(t *testing.T, body []byte, specs []aggSpecTest) (rowsScanned uint64, groups [][]aggValTest) {
+	t.Helper()
+	cid, rows, gs := decodeAggPageResp(t, body, specs)
+	if cid != 0 {
+		t.Fatalf("expected terminal single-page agg response, got cursorID=%d", cid)
+	}
+	return rows, gs
+}
+
+func drainAggPages(t *testing.T, s *conn, req []byte, specs []aggSpecTest) (totalRows uint64, allGroups [][]aggValTest, pages int) {
+	t.Helper()
+	body := callDispatch(t, s, req)
+	for {
+		pages++
+		cid, rows, gs := decodeAggPageResp(t, body, specs)
+		totalRows += rows
+		allGroups = append(allGroups, gs...)
+		if cid == 0 {
+			return totalRows, allGroups, pages
+		}
+		var nextReq [9]byte
+		nextReq[0] = 'U'
+		le.PutUint64(nextReq[1:9], cid)
+		body = callDispatch(t, s, nextReq[:])
+	}
 }
 
 func openAggTestDB(t *testing.T) *td.DB {
@@ -94,17 +122,20 @@ func openAggTestDB(t *testing.T) *td.DB {
 func seedTestRows(t *testing.T, db *td.DB, rows [][2]int64) {
 	t.Helper()
 	s := &conn{db: db, out: make([]byte, frameHeaderLen, 4096), tmp: make([]byte, 0, 512)}
-	if err := s.beginBenchTxn(); err != nil {
-		t.Fatalf("beginBenchTxn: %v", err)
-	}
 	payload := []byte("payload")
-	for _, r := range rows {
-		if err := s.mut(1, r[0], r[1], payload); err != nil {
-			t.Fatalf("mut insert (%d,%d): %v", r[0], r[1], err)
+	for start := 0; start < len(rows); start += 2000 {
+		end := min(len(rows), start+2000)
+		if err := s.beginBenchTxn(); err != nil {
+			t.Fatalf("beginBenchTxn: %v", err)
 		}
-	}
-	if err := s.finish(true); err != nil {
-		t.Fatalf("commit: %v", err)
+		for _, r := range rows[start:end] {
+			if err := s.mut(1, r[0], r[1], payload); err != nil {
+				t.Fatalf("mut insert (%d,%d): %v", r[0], r[1], err)
+			}
+		}
+		if err := s.finish(true); err != nil {
+			t.Fatalf("commit: %v", err)
+		}
 	}
 }
 
@@ -237,9 +268,6 @@ func TestAgg_SignedBoundsAndInt128Overflow(t *testing.T) {
 		t.Fatalf("group 2 mismatch: %+v wantSumID=%s wantSumB=%s", groups[2], wantSumID2, wantSumB2)
 	}
 
-	// Ungrouped over all 9 rows: MinInt64*3 + 3 + MaxInt64*3 - 3 + 2 = -3 + 3 - 3 + 2 ...
-	// Exact sum(id) = (MinInt64+MaxInt64)*3 + (1+2-1-2) + (-5+0+7) = -3 + 0 + 2 = -1
-	// Exact sum(bucket) = (MinInt64+MaxInt64)*3 + (-3) = -3 + -3 = -6
 	ungSpecs := []aggSpecTest{
 		{aggOpCount, aggColNone},
 		{aggOpSum, aggColID},
@@ -267,7 +295,6 @@ func TestAgg_ZeroAggGroupByAndRangeBounds(t *testing.T) {
 	})
 	s := &conn{db: db, out: make([]byte, frameHeaderLen, 4096), tmp: make([]byte, 0, 512)}
 
-	// 0-agg GROUP BY bucket with bucket range [2, 5]
 	specs := []aggSpecTest{{aggOpGroupKey, aggColBucket}}
 	body := callDispatch(t, s, buildAggReq('q', secondary, 1, 0, 2, 5, specs))
 	rows, groups := decodeAggResp(t, body, specs)
@@ -275,7 +302,6 @@ func TestAgg_ZeroAggGroupByAndRangeBounds(t *testing.T) {
 		t.Fatalf("0-agg group by range mismatch: rows=%d groups=%+v", rows, groups)
 	}
 
-	// Primary-index ungrouped range on id [20, 50]
 	primSpecs := []aggSpecTest{
 		{aggOpCount, aggColNone},
 		{aggOpCount, aggColID},
@@ -306,7 +332,6 @@ func TestAgg_RYWAndSnapshotIsolation(t *testing.T) {
 		{aggOpSum, aggColID},
 	}
 
-	// s1 begins txn, inserts (4, 20), moves (1, 10)->(1, 30), deletes (2, 10).
 	callDispatch(t, s1, []byte("Bbench"))
 	if err := s1.mut(1, 4, 20, []byte("x")); err != nil {
 		t.Fatal(err)
@@ -318,7 +343,6 @@ func TestAgg_RYWAndSnapshotIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// s1 in-txn 'Q' must see buckets {20: (2, sum=7), 30: (1, sum=1)}.
 	body := callDispatch(t, s1, buildAggReq('Q', secondary, 1, 0, math.MinInt64, math.MaxInt64, specs))
 	rows, groups := decodeAggResp(t, body, specs)
 	if rows != 3 || len(groups) != 2 ||
@@ -327,7 +351,6 @@ func TestAgg_RYWAndSnapshotIsolation(t *testing.T) {
 		t.Fatalf("s1 RYW agg mismatch: rows=%d groups=%+v", rows, groups)
 	}
 
-	// s2 one-shot 'q' must still see committed {10: (2, sum=3), 20: (1, sum=3)}.
 	body = callDispatch(t, s2, buildAggReq('q', secondary, 1, 0, math.MinInt64, math.MaxInt64, specs))
 	rows, groups = decodeAggResp(t, body, specs)
 	if rows != 3 || len(groups) != 2 ||
@@ -336,7 +359,6 @@ func TestAgg_RYWAndSnapshotIsolation(t *testing.T) {
 		t.Fatalf("s2 isolation agg mismatch: rows=%d groups=%+v", rows, groups)
 	}
 
-	// Rollback s1, then implicit-begin 'Q' on s1 sees original committed rows.
 	callDispatch(t, s1, []byte{'A'})
 	body = callDispatch(t, s1, buildAggReq('Q', secondary, 1, scanFlagImplicitBegin, math.MinInt64, math.MaxInt64, specs))
 	rows, groups = decodeAggResp(t, body, specs)
@@ -344,9 +366,7 @@ func TestAgg_RYWAndSnapshotIsolation(t *testing.T) {
 		t.Fatalf("post-rollback agg mismatch: rows=%d groups=%+v", rows, groups)
 	}
 
-	// While s1 holds its pinned snapshot from implicit-begin 'Q', s2 commits a new row (5, 99).
 	seedTestRows(t, db, [][2]int64{{5, 99}})
-	// s1 still sees pinned snapshot (no bucket 99).
 	body = callDispatch(t, s1, buildAggReq('Q', secondary, 1, 0, math.MinInt64, math.MaxInt64, specs))
 	rows, groups = decodeAggResp(t, body, specs)
 	if rows != 3 || len(groups) != 2 {
@@ -354,7 +374,6 @@ func TestAgg_RYWAndSnapshotIsolation(t *testing.T) {
 	}
 	callDispatch(t, s1, []byte{'A'})
 
-	// Fresh 'q' on s1 now sees bucket 99.
 	body = callDispatch(t, s1, buildAggReq('q', secondary, 1, 0, math.MinInt64, math.MaxInt64, specs))
 	rows, groups = decodeAggResp(t, body, specs)
 	if rows != 4 || len(groups) != 3 || groups[2][0].v64 != 99 {
@@ -368,16 +387,18 @@ func TestAgg_ValidationRejectsMalformedRequests(t *testing.T) {
 	validSpec := []aggSpecTest{{aggOpCount, aggColNone}}
 
 	badReqs := [][]byte{
-		buildAggReq('q', secondary, 0, 0, 0, 10, nil),                                          // 0 specs
-		buildAggReq('q', primary, 1, 0, 0, 10, []aggSpecTest{{aggOpGroupKey, aggColBucket}}),   // grouped on primary
-		buildAggReq('q', primary, 0, 0, 0, 10, []aggSpecTest{{aggOpSum, aggColBucket}}),        // bucket col on primary
-		buildAggReq('q', secondary, 0, 0, 0, 10, []aggSpecTest{{aggOpGroupKey, aggColBucket}}), // GROUP_KEY when ungrouped
-		buildAggReq('q', secondary, 0, scanFlagImplicitBegin, 0, 10, validSpec),                // implicit begin on oneshot
-		buildAggReq('Q', secondary, 0, 0, 0, 10, validSpec),                                    // 'Q' without active txn
-		buildAggReq('q', 9, 0, 0, 0, 10, validSpec),                                            // bad index kind
-		buildAggReq('q', secondary, 2, 0, 0, 10, validSpec),                                    // bad grouped flag
-		buildAggReq('q', secondary, 0, 0, 0, 10, []aggSpecTest{{99, aggColID}}),                // bad agg op
-		buildAggReq('q', secondary, 0, 0, 0, 10, []aggSpecTest{{aggOpSum, aggColNone}}),        // SUM(NONE)
+		buildAggReq('q', secondary, 0, 0, 0, 10, nil),
+		buildAggReq('q', primary, 1, 0, 0, 10, []aggSpecTest{{aggOpGroupKey, aggColBucket}}),
+		buildAggReq('q', primary, 0, 0, 0, 10, []aggSpecTest{{aggOpSum, aggColBucket}}),
+		buildAggReq('q', secondary, 0, 0, 0, 10, []aggSpecTest{{aggOpGroupKey, aggColBucket}}),
+		buildAggReq('q', secondary, 0, scanFlagImplicitBegin, 0, 10, validSpec),
+		buildAggReq('Q', secondary, 0, 0, 0, 10, validSpec),
+		buildAggReq('q', 9, 0, 0, 0, 10, validSpec),
+		buildAggReq('q', secondary, 2, 0, 0, 10, validSpec),
+		buildAggReq('q', secondary, 0, 0, 0, 10, []aggSpecTest{{99, aggColID}}),
+		buildAggReq('q', secondary, 0, 0, 0, 10, []aggSpecTest{{aggOpSum, aggColNone}}),
+		{'U', 1, 2, 3},
+		{'U', 99, 0, 0, 0, 0, 0, 0, 0},
 	}
 	for i, req := range badReqs {
 		if _, err := s.dispatch(req, s.out[:frameHeaderLen]); err == nil {
@@ -389,7 +410,6 @@ func TestAgg_ValidationRejectsMalformedRequests(t *testing.T) {
 func TestAgg_ParallelOneshotParitySkewedAndConcurrentRace(t *testing.T) {
 	db := openAggTestDB(t)
 
-	// Mix of dense buckets, huge gaps, negative extremes, and positive extremes.
 	rows := make([][2]int64, 0, 2048)
 	rows = append(rows,
 		[2]int64{math.MinInt64, math.MinInt64},
@@ -400,7 +420,6 @@ func TestAgg_ParallelOneshotParitySkewedAndConcurrentRace(t *testing.T) {
 		[2]int64{math.MaxInt64, math.MaxInt64},
 	)
 	for i := int64(0); i < 1000; i++ {
-		// Skewed distribution across 50 buckets with empty gaps (bucket = (i%50)*3 - 75).
 		rows = append(rows, [2]int64{i + 1, (i%50)*3 - 75})
 	}
 	seedTestRows(t, db, rows)
@@ -426,12 +445,11 @@ func TestAgg_ParallelOneshotParitySkewedAndConcurrentRace(t *testing.T) {
 	sRef := &conn{db: db, out: make([]byte, frameHeaderLen, 16384), tmp: make([]byte, 0, 512)}
 	sPar := &conn{db: db, out: make([]byte, frameHeaderLen, 16384), tmp: make([]byte, 0, 512)}
 
-	// Compare serial in-txn 'Q' vs parallel one-shot 'q' across multiple bucket ranges.
 	for _, rng := range [][2]int64{
 		{math.MinInt64, math.MaxInt64},
 		{-75, 75},
-		{-1000000, -1000000}, // minBucket == maxBucket (falls back to serial)
-		{0, 3},               // span < minParallelSpan
+		{-1000000, -1000000},
+		{0, 3},
 		{10, 50},
 	} {
 		callDispatch(t, sRef, []byte("Bbench"))
@@ -450,7 +468,6 @@ func TestAgg_ParallelOneshotParitySkewedAndConcurrentRace(t *testing.T) {
 		}
 	}
 
-	// 4 concurrent clients executing one-shot 'q' repeatedly under -race.
 	wantG := callDispatch(t, sPar, buildAggReq('q', secondary, 1, 0, math.MinInt64, math.MaxInt64, groupedSpecs))
 	wantU := callDispatch(t, sPar, buildAggReq('q', secondary, 0, 0, math.MinInt64, math.MaxInt64, ungroupedSpecs))
 
@@ -491,4 +508,220 @@ func TestAgg_ParallelOneshotParitySkewedAndConcurrentRace(t *testing.T) {
 			t.Fatalf("concurrent agg worker failed: %v", err)
 		}
 	}
+}
+
+func TestAgg_InterleavedWithOpenMultiPageCursor(t *testing.T) {
+	db := openAggTestDB(t)
+	// Seed 1000 rows in buckets 0..19 (50 rows per bucket).
+	rows := make([][2]int64, 1000)
+	for i := 0; i < 1000; i++ {
+		rows[i] = [2]int64{int64(i), int64(i % 20)}
+	}
+	seedTestRows(t, db, rows)
+
+	s := &conn{db: db, out: make([]byte, frameHeaderLen, 65536), tmp: make([]byte, 0, 512)}
+	callDispatch(t, s, []byte("Bbench"))
+	defer func() { _ = s.finish(false) }()
+
+	// Open a bounded multi-page secondary scan over buckets [0..14] = 750 rows (>512 first-page limit).
+	var openReq [19]byte
+	openReq[0] = 'R'
+	openReq[1] = secondary
+	le.PutUint64(openReq[2:10], 0)
+	le.PutUint64(openReq[10:18], 14)
+	openReq[18] = scanFlagOmitPayload
+	body := callDispatch(t, s, openReq[:])
+	cid := le.Uint64(body[0:8])
+	flags := le.Uint32(body[8:12])
+	n1 := int(flags & 0x7fffffff)
+	terminal := (flags >> 31) != 0
+	if cid == 0 || terminal || n1 == 0 || n1 >= 750 {
+		t.Fatalf("expected multi-page cursor: cid=%d terminal=%v n1=%d", cid, terminal, n1)
+	}
+
+	// Interleave primary-index AND secondary-index 'Q' aggregates with DIFFERENT bounds!
+	// If execAgg mutates connection-shared startBuf/endBuf, the outer cursor's upper bound gets corrupted.
+	primSpecs := []aggSpecTest{{aggOpCount, aggColNone}, {aggOpSum, aggColID}}
+	aggBody := callDispatch(t, s, buildAggReq('Q', primary, 0, 0, 10, 19, primSpecs))
+	aRows, aGroups := decodeAggResp(t, aggBody, primSpecs)
+	if aRows != 10 || aGroups[0][0].v64 != 10 || aGroups[0][1].sumBig.Cmp(big.NewInt(145)) != 0 {
+		t.Fatalf("interleaved primary agg mismatch: rows=%d groups=%+v", aRows, aGroups)
+	}
+	secSpecs := []aggSpecTest{{aggOpGroupKey, aggColBucket}, {aggOpCount, aggColNone}}
+	aggBody2 := callDispatch(t, s, buildAggReq('Q', secondary, 1, 0, 18, 19, secSpecs))
+	aRows2, aGroups2 := decodeAggResp(t, aggBody2, secSpecs)
+	if aRows2 != 100 || len(aGroups2) != 2 {
+		t.Fatalf("interleaved secondary agg mismatch: rows=%d groups=%d", aRows2, len(aGroups2))
+	}
+
+	// Drain remaining pages of the outer cursor and verify exact row count (750) and bounds (bucket <= 14).
+	total := n1
+	off := 12
+	for i := 0; i < n1; i++ {
+		b := int64(le.Uint64(body[off+8 : off+16]))
+		if b < 0 || b > 14 {
+			t.Fatalf("page 1 out-of-bounds bucket=%d", b)
+		}
+		off += 16
+	}
+	for !terminal {
+		var nextReq [9]byte
+		nextReq[0] = 'N'
+		le.PutUint64(nextReq[1:9], cid)
+		body = callDispatch(t, s, nextReq[:])
+		flags = le.Uint32(body[0:4])
+		n := int(flags & 0x7fffffff)
+		terminal = (flags >> 31) != 0
+		off = 4
+		for i := 0; i < n; i++ {
+			b := int64(le.Uint64(body[off+8 : off+16]))
+			if b < 0 || b > 14 {
+				t.Fatalf("subsequent page out-of-bounds bucket=%d (startBuf/endBuf corrupted!)", b)
+			}
+			off += 16
+		}
+		total += n
+	}
+	if total != 750 {
+		t.Fatalf("outer multi-page cursor truncated/corrupted: got %d rows want 750", total)
+	}
+}
+
+func TestAgg_PaginatedHighCardinality(t *testing.T) {
+	// Part A: Tiny page cap (160 B) testing multi-page 'Q' (with RYW), 'q' (parallel overflow fallback),
+	// exact group & rows_scanned parity, and early 'X' close cleanup.
+	t.Run("SmallPageCap_RYW_ParallelFallback_EarlyClose", func(t *testing.T) {
+		origCap := aggPageMaxBytes
+		aggPageMaxBytes = 160
+		t.Cleanup(func() { aggPageMaxBytes = origCap })
+
+		db := openAggTestDB(t)
+		rows := make([][2]int64, 0, 300)
+		for b := int64(-20); b < 30; b++ {
+			for k := int64(0); k < 5; k++ {
+				rows = append(rows, [2]int64{(b+100)*10 + k, b})
+			}
+		}
+		seedTestRows(t, db, rows)
+
+		specs := []aggSpecTest{
+			{aggOpGroupKey, aggColBucket},
+			{aggOpCount, aggColNone},
+			{aggOpSum, aggColID},
+			{aggOpMin, aggColID},
+			{aggOpMax, aggColID},
+		}
+
+		// One-shot 'q' (triggers parallel overflow -> seamless paginated fallback on pinned snap).
+		s1 := &conn{db: db, out: make([]byte, frameHeaderLen, 4096), tmp: make([]byte, 0, 512)}
+		qRows, qGroups, qPages := drainAggPages(t, s1, buildAggReq('q', secondary, 1, 0, math.MinInt64, math.MaxInt64, specs), specs)
+		if qPages < 10 {
+			t.Fatalf("expected >=10 pages with 160B cap, got %d", qPages)
+		}
+		if qRows != 250 || len(qGroups) != 50 {
+			t.Fatalf("paginated 'q' mismatch: rows=%d groups=%d", qRows, len(qGroups))
+		}
+		if s1.cursorCount != 0 {
+			t.Fatalf("expected 0 open cursors after draining 'q', got %d", s1.cursorCount)
+		}
+		for i, g := range qGroups {
+			wantB := int64(-20 + i)
+			baseID := (wantB + 100) * 10
+			wantSum := 5*baseID + 10
+			if g[0].v64 != wantB || g[1].v64 != 5 || g[2].sumBig.Cmp(big.NewInt(wantSum)) != 0 ||
+				g[3].v64 != baseID || g[4].v64 != baseID+4 {
+				t.Fatalf("group %d mismatch: got %+v want bucket=%d", i, g, wantB)
+			}
+		}
+
+		// In-txn 'Q' with staged RYW (insert new bucket 999, delete 1 row from bucket 0).
+		callDispatch(t, s1, []byte("Bbench"))
+		if err := s1.mut(1, 99999, 999, []byte("ryw")); err != nil {
+			t.Fatal(err)
+		}
+		if err := s1.mut(3, 1000, 0, nil); err != nil {
+			t.Fatal(err)
+		}
+		txRows, txGroups, txPages := drainAggPages(t, s1, buildAggReq('Q', secondary, 1, 0, math.MinInt64, math.MaxInt64, specs), specs)
+		if txPages < 10 || txRows != 250 || len(txGroups) != 51 {
+			t.Fatalf("paginated RYW 'Q' mismatch: pages=%d rows=%d groups=%d", txPages, txRows, len(txGroups))
+		}
+		if txGroups[20][0].v64 != 0 || txGroups[20][1].v64 != 4 {
+			t.Fatalf("RYW deleted row still present in bucket 0: %+v", txGroups[20])
+		}
+		if txGroups[50][0].v64 != 999 || txGroups[50][1].v64 != 1 || txGroups[50][2].sumBig.Cmp(big.NewInt(99999)) != 0 {
+			t.Fatalf("RYW inserted bucket 999 mismatch: %+v", txGroups[50])
+		}
+		callDispatch(t, s1, []byte{'A'})
+
+		// Early 'X' close on page 1 (simulating LIMIT 1) must release cursor + pinned snapshot cleanly.
+		body := callDispatch(t, s1, buildAggReq('q', secondary, 1, 0, math.MinInt64, math.MaxInt64, specs))
+		cid, _, _ := decodeAggPageResp(t, body, specs)
+		if cid == 0 {
+			t.Fatal("expected non-terminal cursor on page 1")
+		}
+		if s1.cursorCount != 1 {
+			t.Fatalf("expected 1 open agg cursor, got %d", s1.cursorCount)
+		}
+		// 'N' must reject an agg cursor.
+		var badN [9]byte
+		badN[0] = 'N'
+		le.PutUint64(badN[1:9], cid)
+		if _, err := s1.dispatch(badN[:], s1.out[:frameHeaderLen]); err == nil {
+			t.Fatal("expected 'N' to reject agg cursor")
+		}
+		var closeReq [9]byte
+		closeReq[0] = 'X'
+		le.PutUint64(closeReq[1:9], cid)
+		callDispatch(t, s1, closeReq[:])
+		if s1.cursorCount != 0 {
+			t.Fatalf("expected 0 open cursors after 'X', got %d", s1.cursorCount)
+		}
+	})
+
+	// Part B: Real 250,000 distinct buckets with production 2 MiB page cap (exceeds single 4 MiB frame).
+	t.Run("Real250kDistinctBuckets", func(t *testing.T) {
+		db := openAggTestDB(t)
+		const nBuckets = 250000
+		sSeed := &conn{db: db, out: make([]byte, frameHeaderLen, 4096), tmp: make([]byte, 0, 512)}
+		payload := []byte("p")
+		for start := 0; start < nBuckets; start += 5000 {
+			end := min(nBuckets, start+5000)
+			if err := sSeed.beginBenchTxn(); err != nil {
+				t.Fatal(err)
+			}
+			for i := start; i < end; i++ {
+				if err := sSeed.mut(1, int64(i), int64(i), payload); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := sSeed.finish(true); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		specs := []aggSpecTest{
+			{aggOpGroupKey, aggColBucket},
+			{aggOpCount, aggColNone},
+			{aggOpSum, aggColID},
+			{aggOpMin, aggColID},
+			{aggOpMax, aggColID},
+		}
+		// 250,000 * 53B = 13.25 MiB (> 4 MiB maxFrame) -> must paginate cleanly across ~7 pages!
+		s := &conn{db: db, out: make([]byte, frameHeaderLen, 4096), tmp: make([]byte, 0, 512)}
+		totalRows, groups, pages := drainAggPages(t, s, buildAggReq('q', secondary, 1, 0, math.MinInt64, math.MaxInt64, specs), specs)
+		if pages < 4 {
+			t.Fatalf("expected multi-page (>4 pages) for 250k distinct buckets, got %d", pages)
+		}
+		if totalRows != nBuckets || len(groups) != nBuckets {
+			t.Fatalf("250k distinct buckets mismatch: rows=%d groups=%d", totalRows, len(groups))
+		}
+		if groups[0][0].v64 != 0 || groups[nBuckets-1][0].v64 != nBuckets-1 ||
+			groups[nBuckets-1][2].sumBig.Cmp(big.NewInt(nBuckets-1)) != 0 {
+			t.Fatalf("250k boundary group mismatch: first=%+v last=%+v", groups[0], groups[nBuckets-1])
+		}
+		if s.cursorCount != 0 {
+			t.Fatalf("expected 0 open cursors after 250k drain, got %d", s.cursorCount)
+		}
+	})
 }

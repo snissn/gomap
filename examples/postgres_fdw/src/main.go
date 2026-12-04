@@ -69,18 +69,26 @@ func add32(b []byte, n int) []byte   { return le.AppendUint32(b, uint32(n)) }
 func add64(b []byte, n int64) []byte { return le.AppendUint64(b, uint64(n)) }
 
 type cursorSlot struct {
-	id          uint64
-	it          td.Iterator
-	snap        td.Snapshot // non-nil only for one-shot read-only snapshot cursors
-	kind        byte
-	omitPayload bool
-	pageNum     uint32
-	isEcho      bool
-	echoReverse bool
-	echoNext    int64
-	echoEnd     int64
-	echoStep    int64
-	active      bool
+	id               uint64
+	it               td.Iterator
+	snap             td.Snapshot // non-nil only for one-shot read-only snapshot cursors
+	kind             byte
+	omitPayload      bool
+	pageNum          uint32
+	isEcho           bool
+	echoReverse      bool
+	echoNext         int64
+	echoEnd          int64
+	echoStep         int64
+	active           bool
+	startBuf         [17]byte
+	endBuf           [17]byte
+	aggMode          bool
+	aggSpecs         [maxAggSpecs]aggSpec
+	aggNumSpecs      int
+	aggRecordBytes   int
+	aggNeedSumID     bool
+	aggNeedSumBucket bool
 }
 
 type readMeta struct {
@@ -103,8 +111,6 @@ type conn struct {
 	tmp          []byte
 	pkBuf        [9]byte
 	skBuf        [17]byte
-	startBuf     [17]byte
-	endBuf       [17]byte
 }
 
 func (s *conn) primaryKeySlice(id int64) []byte {
@@ -320,37 +326,6 @@ func (s *conn) mut(op byte, id, bucket int64, v []byte) error {
 	return nil
 }
 
-func (s *conn) rangeBounds(kind byte, lo, hi int64) (start, end []byte) {
-	s.startBuf[0] = kind
-	binary.BigEndian.PutUint64(s.startBuf[1:9], uint64(lo)^(1<<63))
-	if hi != math.MaxInt64 {
-		s.endBuf[0] = kind
-		binary.BigEndian.PutUint64(s.endBuf[1:9], uint64(hi+1)^(1<<63))
-		return s.startBuf[:9], s.endBuf[:9]
-	}
-	s.endBuf[0] = kind + 1
-	return s.startBuf[:9], s.endBuf[:1]
-}
-
-func (s *conn) compositeBounds(bucket, lo, hi int64) (start, end []byte) {
-	s.startBuf[0] = secondary
-	binary.BigEndian.PutUint64(s.startBuf[1:9], uint64(bucket)^(1<<63))
-	binary.BigEndian.PutUint64(s.startBuf[9:17], uint64(lo)^(1<<63))
-	if hi < math.MaxInt64 {
-		s.endBuf[0] = secondary
-		binary.BigEndian.PutUint64(s.endBuf[1:9], uint64(bucket)^(1<<63))
-		binary.BigEndian.PutUint64(s.endBuf[9:17], uint64(hi+1)^(1<<63))
-		return s.startBuf[:17], s.endBuf[:17]
-	}
-	if bucket < math.MaxInt64 {
-		s.endBuf[0] = secondary
-		binary.BigEndian.PutUint64(s.endBuf[1:9], uint64(bucket+1)^(1<<63))
-		return s.startBuf[:17], s.endBuf[:9]
-	}
-	s.endBuf[0] = secondary + 1
-	return s.startBuf[:17], s.endBuf[:1]
-}
-
 func (s *conn) openRange(out []byte, kind byte, lo, hi int64, flags byte, oneshot bool, fetchFirstPage bool) ([]byte, error) {
 	if (kind != primary && kind != secondary) || s.cursorCount >= maxCursors {
 		return nil, errBadRequest
@@ -363,13 +338,19 @@ func (s *conn) openRange(out []byte, kind byte, lo, hi int64, flags byte, onesho
 	reverse := (flags & scanFlagReverse) != 0
 	omitPayload := (flags & scanFlagOmitPayload) != 0
 
-	startKey, endKey := s.rangeBounds(kind, lo, hi)
+	slot := s.allocCursorSlot()
+	if slot < 0 {
+		return nil, errBadRequest
+	}
+	c := &s.cursors[slot]
+	startKey, endKey := rangeBoundsInto(&c.startBuf, &c.endBuf, kind, lo, hi)
 	var snap td.Snapshot
 	var it td.Iterator
 	var err error
 	if oneshot {
 		snap = s.db.AcquireSnapshot()
 		if snap == nil {
+			*c = cursorSlot{}
 			return nil, errSnapshotUnavailable
 		}
 		if reverse {
@@ -379,6 +360,7 @@ func (s *conn) openRange(out []byte, kind byte, lo, hi int64, flags byte, onesho
 		}
 		if err != nil {
 			_ = snap.Close()
+			*c = cursorSlot{}
 			return nil, err
 		}
 	} else {
@@ -388,27 +370,18 @@ func (s *conn) openRange(out []byte, kind byte, lo, hi int64, flags byte, onesho
 			it, err = s.tx.Iterator(startKey, endKey)
 		}
 		if err != nil {
+			*c = cursorSlot{}
 			return nil, err
 		}
 	}
 
-	slot := s.allocCursorSlot()
-	if slot < 0 {
-		_ = it.Close()
-		if snap != nil {
-			_ = snap.Close()
-		}
-		return nil, errBadRequest
-	}
 	cid := s.nextCursorID()
-	s.cursors[slot] = cursorSlot{
-		id:          cid,
-		it:          it,
-		snap:        snap,
-		kind:        kind,
-		omitPayload: omitPayload,
-		active:      true,
-	}
+	c.id = cid
+	c.it = it
+	c.snap = snap
+	c.kind = kind
+	c.omitPayload = omitPayload
+	c.active = true
 	s.cursorCount++
 
 	if !fetchFirstPage {
@@ -434,13 +407,19 @@ func (s *conn) openComposite(out []byte, bucket, lo, hi int64, flags byte, onesh
 	reverse := (flags & scanFlagReverse) != 0
 	omitPayload := (flags & scanFlagOmitPayload) != 0
 
-	startKey, endKey := s.compositeBounds(bucket, lo, hi)
+	slot := s.allocCursorSlot()
+	if slot < 0 {
+		return nil, errBadRequest
+	}
+	c := &s.cursors[slot]
+	startKey, endKey := compositeBoundsInto(&c.startBuf, &c.endBuf, bucket, lo, hi)
 	var snap td.Snapshot
 	var it td.Iterator
 	var err error
 	if oneshot {
 		snap = s.db.AcquireSnapshot()
 		if snap == nil {
+			*c = cursorSlot{}
 			return nil, errSnapshotUnavailable
 		}
 		if reverse {
@@ -450,6 +429,7 @@ func (s *conn) openComposite(out []byte, bucket, lo, hi int64, flags byte, onesh
 		}
 		if err != nil {
 			_ = snap.Close()
+			*c = cursorSlot{}
 			return nil, err
 		}
 	} else {
@@ -459,27 +439,18 @@ func (s *conn) openComposite(out []byte, bucket, lo, hi int64, flags byte, onesh
 			it, err = s.tx.Iterator(startKey, endKey)
 		}
 		if err != nil {
+			*c = cursorSlot{}
 			return nil, err
 		}
 	}
 
-	slot := s.allocCursorSlot()
-	if slot < 0 {
-		_ = it.Close()
-		if snap != nil {
-			_ = snap.Close()
-		}
-		return nil, errBadRequest
-	}
 	cid := s.nextCursorID()
-	s.cursors[slot] = cursorSlot{
-		id:          cid,
-		it:          it,
-		snap:        snap,
-		kind:        secondary,
-		omitPayload: omitPayload,
-		active:      true,
-	}
+	c.id = cid
+	c.it = it
+	c.snap = snap
+	c.kind = secondary
+	c.omitPayload = omitPayload
+	c.active = true
 	s.cursorCount++
 
 	cidPos := len(out)
@@ -780,11 +751,21 @@ func (s *conn) dispatch(b []byte, out []byte) ([]byte, error) {
 			return nil, errBadRequest
 		}
 		slot := s.findCursor(le.Uint64(p))
-		if slot < 0 {
+		if slot < 0 || s.cursors[slot].aggMode {
 			return nil, errUnknownCursor
 		}
 		out, _, err := s.pageSlot(out, slot)
 		return out, err
+
+	case 'U':
+		if len(p) != 8 {
+			return nil, errBadRequest
+		}
+		slot := s.findCursor(le.Uint64(p))
+		if slot < 0 || !s.cursors[slot].aggMode {
+			return nil, errUnknownCursor
+		}
+		return s.pageAggSlot(out, slot)
 
 	case 'X':
 		if len(p) != 8 {

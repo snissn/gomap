@@ -282,7 +282,8 @@ func BenchmarkSnapshotIterator_4c_Scan(b *testing.B) {
 
 	b.Run("ValidKeyNext_4c", func(b *testing.B) {
 		b.ReportAllocs()
-		b.SetParallelism(4)
+		// SetParallelism(1) spawns GOMAXPROCS workers (4 goroutines under -cpu=4 / GOMAXPROCS=4).
+		b.SetParallelism(1)
 		b.ResetTimer()
 		b.RunParallel(func(pb *testing.PB) {
 			for pb.Next() {
@@ -313,7 +314,8 @@ func BenchmarkSnapshotIterator_4c_Scan(b *testing.B) {
 
 	b.Run("ForEachKey_4c", func(b *testing.B) {
 		b.ReportAllocs()
-		b.SetParallelism(4)
+		// SetParallelism(1) spawns GOMAXPROCS workers (4 goroutines under -cpu=4 / GOMAXPROCS=4).
+		b.SetParallelism(1)
 		b.ResetTimer()
 		b.RunParallel(func(pb *testing.PB) {
 			for pb.Next() {
