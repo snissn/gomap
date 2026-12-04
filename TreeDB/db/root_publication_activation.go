@@ -2433,6 +2433,11 @@ func (runtime *rootPublicationRuntimeV1) removeVisibleMember(sequence uint64) {
 		if runtime.visibleHead == len(runtime.visibleMembers) {
 			runtime.visibleMembers = runtime.visibleMembers[:0]
 			runtime.visibleHead = 0
+		} else if runtime.visibleHead >= 64 && runtime.visibleHead*2 >= len(runtime.visibleMembers) {
+			remaining := copy(runtime.visibleMembers, runtime.visibleMembers[runtime.visibleHead:])
+			clear(runtime.visibleMembers[remaining:])
+			runtime.visibleMembers = runtime.visibleMembers[:remaining]
+			runtime.visibleHead = 0
 		}
 		return
 	}

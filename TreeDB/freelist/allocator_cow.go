@@ -133,14 +133,33 @@ func checkCOWPrepareLimitsV1(profile COWPrepareProfileV1, retirements []COWRetir
 	if limits == nil {
 		return nil
 	}
-	if !profile.Valid || profile.HighWater > limits.MaxHighWater || profile.RetiredPages > limits.MaxRetiredPages ||
-		profile.AllocatedPages > limits.MaxAllocatedPages || profile.AbandonedAppendExtents > limits.MaxAbandonedAppendExtents ||
-		profile.ChangedChunks > limits.MaxChangedChunks || profile.ReplacedMetadataPages > limits.MaxReplacedMetadataPages ||
-		profile.BaseReservationExtents > limits.MaxBaseReservationExtents || profile.BaseMetadataPages > limits.MaxBaseMetadataPages ||
-		profile.LedgerOwners > limits.MaxLedgerOwners || profile.LedgerCandidates > limits.MaxLedgerCandidates ||
-		profile.LedgerBurnedTailRanges > limits.MaxLedgerBurnedTailRanges ||
-		profile.LedgerHighestReservedEnd > limits.MaxLedgerHighestReservedEnd {
-		return fmt.Errorf("%w: COW prepare profile exceeds prepared limits", ErrGenerationFormat)
+	switch {
+	case !profile.Valid:
+		return fmt.Errorf("%w: COW prepare profile exceeds prepared limits (invalid profile)", ErrGenerationFormat)
+	case profile.HighWater > limits.MaxHighWater:
+		return fmt.Errorf("%w: COW prepare profile exceeds prepared limits (high_water=%d limit=%d)", ErrGenerationFormat, profile.HighWater, limits.MaxHighWater)
+	case profile.RetiredPages > limits.MaxRetiredPages:
+		return fmt.Errorf("%w: COW prepare profile exceeds prepared limits (retired_pages=%d limit=%d)", ErrGenerationFormat, profile.RetiredPages, limits.MaxRetiredPages)
+	case profile.AllocatedPages > limits.MaxAllocatedPages:
+		return fmt.Errorf("%w: COW prepare profile exceeds prepared limits (allocated_pages=%d limit=%d)", ErrGenerationFormat, profile.AllocatedPages, limits.MaxAllocatedPages)
+	case profile.AbandonedAppendExtents > limits.MaxAbandonedAppendExtents:
+		return fmt.Errorf("%w: COW prepare profile exceeds prepared limits (abandoned_append_extents=%d limit=%d)", ErrGenerationFormat, profile.AbandonedAppendExtents, limits.MaxAbandonedAppendExtents)
+	case profile.ChangedChunks > limits.MaxChangedChunks:
+		return fmt.Errorf("%w: COW prepare profile exceeds prepared limits (changed_chunks=%d limit=%d)", ErrGenerationFormat, profile.ChangedChunks, limits.MaxChangedChunks)
+	case profile.ReplacedMetadataPages > limits.MaxReplacedMetadataPages:
+		return fmt.Errorf("%w: COW prepare profile exceeds prepared limits (replaced_metadata_pages=%d limit=%d)", ErrGenerationFormat, profile.ReplacedMetadataPages, limits.MaxReplacedMetadataPages)
+	case profile.BaseReservationExtents > limits.MaxBaseReservationExtents:
+		return fmt.Errorf("%w: COW prepare profile exceeds prepared limits (base_reservation_extents=%d limit=%d)", ErrGenerationFormat, profile.BaseReservationExtents, limits.MaxBaseReservationExtents)
+	case profile.BaseMetadataPages > limits.MaxBaseMetadataPages:
+		return fmt.Errorf("%w: COW prepare profile exceeds prepared limits (base_metadata_pages=%d limit=%d)", ErrGenerationFormat, profile.BaseMetadataPages, limits.MaxBaseMetadataPages)
+	case profile.LedgerOwners > limits.MaxLedgerOwners:
+		return fmt.Errorf("%w: COW prepare profile exceeds prepared limits (ledger_owners=%d limit=%d)", ErrGenerationFormat, profile.LedgerOwners, limits.MaxLedgerOwners)
+	case profile.LedgerCandidates > limits.MaxLedgerCandidates:
+		return fmt.Errorf("%w: COW prepare profile exceeds prepared limits (ledger_candidates=%d limit=%d)", ErrGenerationFormat, profile.LedgerCandidates, limits.MaxLedgerCandidates)
+	case profile.LedgerBurnedTailRanges > limits.MaxLedgerBurnedTailRanges:
+		return fmt.Errorf("%w: COW prepare profile exceeds prepared limits (ledger_burned_tail_ranges=%d limit=%d)", ErrGenerationFormat, profile.LedgerBurnedTailRanges, limits.MaxLedgerBurnedTailRanges)
+	case profile.LedgerHighestReservedEnd > limits.MaxLedgerHighestReservedEnd:
+		return fmt.Errorf("%w: COW prepare profile exceeds prepared limits (ledger_highest_reserved_end=%d limit=%d)", ErrGenerationFormat, profile.LedgerHighestReservedEnd, limits.MaxLedgerHighestReservedEnd)
 	}
 	var retirementPages uint64
 	for i := range retirements {
@@ -149,8 +168,11 @@ func checkCOWPrepareLimitsV1(profile COWPrepareProfileV1, retirements []COWRetir
 		}
 		retirementPages += uint64(len(retirements[i].PageIDs))
 	}
-	if retirementPages > limits.MaxRetirementPages || auxiliaryPageCount < 0 || uint64(auxiliaryPageCount) > limits.MaxAuxiliaryPages {
-		return fmt.Errorf("%w: COW prepare growth exceeds prepared limits", ErrGenerationFormat)
+	if retirementPages > limits.MaxRetirementPages {
+		return fmt.Errorf("%w: COW prepare growth exceeds prepared limits (retirement_pages=%d limit=%d)", ErrGenerationFormat, retirementPages, limits.MaxRetirementPages)
+	}
+	if auxiliaryPageCount < 0 || uint64(auxiliaryPageCount) > limits.MaxAuxiliaryPages {
+		return fmt.Errorf("%w: COW prepare growth exceeds prepared limits (auxiliary_pages=%d limit=%d)", ErrGenerationFormat, auxiliaryPageCount, limits.MaxAuxiliaryPages)
 	}
 	return nil
 }
