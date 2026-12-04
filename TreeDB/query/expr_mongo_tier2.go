@@ -1293,10 +1293,257 @@ func bsonCoreValueToQueryValueProjected(rv bsoncore.Value, tree *elemMatchKeyNod
 }
 
 func unsupportedBSONTypeSharesBracket(bt bsoncore.Type, lit Value) bool {
-	if bt == bsoncore.TypeDecimal128 {
+	switch bt {
+	case bsoncore.TypeDecimal128:
 		return lit.Kind == KindInt64 || lit.Kind == KindFloat64
+	case bsoncore.TypeArray:
+		return lit.Kind == KindArray
+	case bsoncore.TypeEmbeddedDocument:
+		return lit.Kind == KindObject
+	default:
+		return false
 	}
-	return false
+}
+
+func rawBSONCompositeContainerValid(rv bsoncore.Value) bool {
+	switch rv.Type {
+	case bsoncore.TypeArray:
+		arr, ok := rv.ArrayOK()
+		if !ok {
+			return false
+		}
+		_, err := arr.Values()
+		return err == nil
+	case bsoncore.TypeEmbeddedDocument:
+		sub, ok := rv.DocumentOK()
+		if !ok {
+			return false
+		}
+		_, err := sub.Elements()
+		return err == nil
+	default:
+		return false
+	}
+}
+
+func rawBSONMongoTypeRank(t bsoncore.Type) (uint8, bool) {
+	switch t {
+	case bsoncore.TypeNull, bsoncore.TypeUndefined:
+		return 1, true
+	case bsoncore.TypeInt32, bsoncore.TypeInt64, bsoncore.TypeDouble, bsoncore.TypeDecimal128:
+		return 2, true
+	case bsoncore.TypeString:
+		return 3, true
+	case bsoncore.TypeEmbeddedDocument:
+		return 4, true
+	case bsoncore.TypeArray:
+		return 5, true
+	case bsoncore.TypeBinary:
+		return 6, true
+	case bsoncore.TypeObjectID:
+		return 7, true
+	case bsoncore.TypeBoolean:
+		return 8, true
+	case bsoncore.TypeDateTime:
+		return 9, true
+	default:
+		return 0, false
+	}
+}
+
+// rawBSONCompareQueryValue compares a raw BSON value against a query.Value
+// using MongoDB BSON ordering, supporting Decimal128 inside composite values.
+// Returns (cmp, comparable, handled). When handled is false (e.g. unsupported
+// non-Decimal128 BSON type or malformed BSON), the caller must fail closed.
+func rawBSONCompareQueryValue(rv bsoncore.Value, req Value) (int, bool, bool) {
+	ra, ok := rawBSONMongoTypeRank(rv.Type)
+	if !ok {
+		return 0, false, false
+	}
+	rb := bsonTypeRankWith(req.Kind, NullSemanticsMongo)
+	if ra != rb {
+		if ra < rb {
+			return -1, true, true
+		}
+		return 1, true, true
+	}
+	switch ra {
+	case 1:
+		return 0, true, true
+	case 2:
+		switch rv.Type {
+		case bsoncore.TypeDecimal128:
+			if _, _, ok := rv.Decimal128OK(); !ok {
+				return 0, false, false
+			}
+			cmp, comparable := rawBSONDecimal128CompareQueryNumber(rv, req)
+			return cmp, comparable, true
+		case bsoncore.TypeInt32:
+			v, ok := rv.Int32OK()
+			if !ok {
+				return 0, false, false
+			}
+			if req.Kind == KindFloat64 && math.IsNaN(req.F64) {
+				return 0, false, true
+			}
+			return compareNumbers(Int64Value(int64(v)), req), true, true
+		case bsoncore.TypeInt64:
+			v, ok := rv.Int64OK()
+			if !ok {
+				return 0, false, false
+			}
+			if req.Kind == KindFloat64 && math.IsNaN(req.F64) {
+				return 0, false, true
+			}
+			return compareNumbers(Int64Value(v), req), true, true
+		case bsoncore.TypeDouble:
+			f, ok := rv.DoubleOK()
+			if !ok {
+				return 0, false, false
+			}
+			if math.IsNaN(f) || (req.Kind == KindFloat64 && math.IsNaN(req.F64)) {
+				return 0, false, true
+			}
+			return compareNumbers(Float64Value(f), req), true, true
+		default:
+			return 0, false, false
+		}
+	case 3:
+		s, ok := rv.StringValueOK()
+		if !ok {
+			return 0, false, false
+		}
+		return strings.Compare(s, req.AsStringUnsafe()), true, true
+	case 4:
+		sub, ok := rv.DocumentOK()
+		if !ok {
+			return 0, false, false
+		}
+		elems, err := sub.Elements()
+		if err != nil {
+			return 0, false, false
+		}
+		n := len(elems)
+		if reqPairs := len(req.Elems) / 2; reqPairs < n {
+			n = reqPairs
+		}
+		for i := 0; i < n; i++ {
+			ev := elems[i].Value()
+			vra, ok := rawBSONMongoTypeRank(ev.Type)
+			if !ok {
+				return 0, false, false
+			}
+			vrb := bsonTypeRankWith(req.Elems[2*i+1].Kind, NullSemanticsMongo)
+			if vra != vrb {
+				if vra < vrb {
+					return -1, true, true
+				}
+				return 1, true, true
+			}
+			if c := strings.Compare(elems[i].Key(), req.Elems[2*i].AsStringUnsafe()); c != 0 {
+				return c, true, true
+			}
+			c, comparable, handled := rawBSONCompareQueryValue(ev, req.Elems[2*i+1])
+			if !handled {
+				return 0, false, false
+			}
+			if !comparable {
+				return 0, false, true
+			}
+			if c != 0 {
+				return c, true, true
+			}
+		}
+		if len(elems) < len(req.Elems)/2 {
+			return -1, true, true
+		}
+		if len(elems) > len(req.Elems)/2 {
+			return 1, true, true
+		}
+		return 0, true, true
+	case 5:
+		arr, ok := rv.ArrayOK()
+		if !ok {
+			return 0, false, false
+		}
+		vals, err := arr.Values()
+		if err != nil {
+			return 0, false, false
+		}
+		n := len(vals)
+		if len(req.Elems) < n {
+			n = len(req.Elems)
+		}
+		for i := 0; i < n; i++ {
+			c, comparable, handled := rawBSONCompareQueryValue(vals[i], req.Elems[i])
+			if !handled {
+				return 0, false, false
+			}
+			if !comparable {
+				return 0, false, true
+			}
+			if c != 0 {
+				return c, true, true
+			}
+		}
+		if len(vals) < len(req.Elems) {
+			return -1, true, true
+		}
+		if len(vals) > len(req.Elems) {
+			return 1, true, true
+		}
+		return 0, true, true
+	case 6:
+		subtype, b, ok := rv.BinaryOK()
+		if !ok {
+			return 0, false, false
+		}
+		if len(b) != len(req.Bytes) {
+			if len(b) < len(req.Bytes) {
+				return -1, true, true
+			}
+			return 1, true, true
+		}
+		if int64(subtype) != req.I64 {
+			if int64(subtype) < req.I64 {
+				return -1, true, true
+			}
+			return 1, true, true
+		}
+		return bytes.Compare(b, req.Bytes), true, true
+	case 7:
+		oid, ok := rv.ObjectIDOK()
+		if !ok {
+			return 0, false, false
+		}
+		return bytes.Compare(oid[:], req.Bytes), true, true
+	case 8:
+		b, ok := rv.BooleanOK()
+		if !ok {
+			return 0, false, false
+		}
+		if b == req.Bool {
+			return 0, true, true
+		}
+		if !b && req.Bool {
+			return -1, true, true
+		}
+		return 1, true, true
+	case 9:
+		dt, ok := rv.DateTimeOK()
+		if !ok {
+			return 0, false, false
+		}
+		if dt < req.I64 {
+			return -1, true, true
+		}
+		if dt > req.I64 {
+			return 1, true, true
+		}
+		return 0, true, true
+	default:
+		return 0, false, false
+	}
 }
 
 // evalScalarElemPredOnUnsupportedBSON evaluates a scalar $elemMatch predicate
@@ -1400,6 +1647,35 @@ func evalScalarElemPredOnUnsupportedBSON(ce *CompiledExpr, elem bsoncore.Value, 
 					return comparable && cmp >= 0, true, nil
 				}
 			}
+			if elem.Type == bsoncore.TypeArray || elem.Type == bsoncore.TypeEmbeddedDocument {
+				if !rawBSONCompositeContainerValid(elem) {
+					return false, false, nil
+				}
+				switch op {
+				case OpEq:
+					return rawBSONValueEqualsQueryValue(elem, lit), true, nil
+				case OpNeq:
+					return !rawBSONValueEqualsQueryValue(elem, lit), true, nil
+				case OpLt, OpLte, OpGt, OpGte:
+					if (elem.Type == bsoncore.TypeArray && lit.Kind == KindArray) ||
+						(elem.Type == bsoncore.TypeEmbeddedDocument && lit.Kind == KindObject) {
+						cmp, comparable, handled := rawBSONCompareQueryValue(elem, lit)
+						if !handled {
+							return false, false, nil
+						}
+						switch op {
+						case OpLt:
+							return comparable && cmp < 0, true, nil
+						case OpLte:
+							return comparable && cmp <= 0, true, nil
+						case OpGt:
+							return comparable && cmp > 0, true, nil
+						case OpGte:
+							return comparable && cmp >= 0, true, nil
+						}
+					}
+				}
+			}
 			if unsupportedBSONTypeSharesBracket(elem.Type, lit) {
 				return false, false, nil
 			}
@@ -1428,6 +1704,22 @@ func evalScalarElemPredOnUnsupportedBSON(ce *CompiledExpr, elem bsoncore.Value, 
 							matched = true
 							break
 						}
+					}
+				}
+				if ce.negated {
+					return !matched, true, nil
+				}
+				return matched, true, nil
+			}
+			if elem.Type == bsoncore.TypeArray || elem.Type == bsoncore.TypeEmbeddedDocument {
+				if !rawBSONCompositeContainerValid(elem) {
+					return false, false, nil
+				}
+				matched := false
+				for _, item := range ce.inList {
+					if rawBSONValueEqualsQueryValue(elem, item) {
+						matched = true
+						break
 					}
 				}
 				if ce.negated {

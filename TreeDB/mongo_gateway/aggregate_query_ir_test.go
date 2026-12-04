@@ -5499,4 +5499,55 @@ func TestMongoGatewayAggregateReviewFixesRound54(t *testing.T) {
 			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$all", Value: bson.A{1.5}}}}}, []string{"d4"})
 		})
 	})
+
+	t.Run("ScalarElemMatchCompositeDecimal128Parity", func(t *testing.T) {
+		coll := client.Database("r55agg").Collection("scalar_em_composite_dec")
+		mustDec := func(str string) bson.Decimal128 {
+			d, err := bson.ParseDecimal128(str)
+			if err != nil {
+				t.Fatalf("ParseDecimal128(%q): %v", str, err)
+			}
+			return d
+		}
+		docs := []any{
+			bson.D{{Key: "_id", Value: "d_arr"}, {Key: "a", Value: bson.A{bson.A{mustDec("10")}}}},
+			bson.D{{Key: "_id", Value: "d_doc"}, {Key: "a", Value: bson.A{bson.D{{Key: "k", Value: mustDec("10")}}}}},
+		}
+		if _, err := coll.InsertMany(ctx, docs); err != nil {
+			t.Fatalf("InsertMany: %v", err)
+		}
+		t.Run("arr_eq_10", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "$eq", Value: bson.A{int32(10)}}}}}}}, []string{"d_arr"})
+		})
+		t.Run("arr_ne_10", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "$ne", Value: bson.A{int32(10)}}}}}}}, []string{"d_doc"})
+		})
+		t.Run("arr_in_10", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "$in", Value: bson.A{bson.A{int32(10)}}}}}}}}, []string{"d_arr"})
+		})
+		t.Run("arr_nin_10", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "$nin", Value: bson.A{bson.A{int32(10)}}}}}}}}, []string{"d_doc"})
+		})
+		t.Run("arr_gt_5", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "$gt", Value: bson.A{int32(5)}}}}}}}, []string{"d_arr"})
+		})
+		t.Run("arr_lt_5", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "$lt", Value: bson.A{int32(5)}}}}}}}, nil)
+		})
+		t.Run("doc_eq_k10", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "$eq", Value: bson.D{{Key: "k", Value: int32(10)}}}}}}}}, []string{"d_doc"})
+		})
+		t.Run("doc_ne_k10", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "$ne", Value: bson.D{{Key: "k", Value: int32(10)}}}}}}}}, []string{"d_arr"})
+		})
+		t.Run("doc_in_k10", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "$in", Value: bson.A{bson.D{{Key: "k", Value: int32(10)}}}}}}}}}, []string{"d_doc"})
+		})
+		t.Run("doc_gt_k5", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "$gt", Value: bson.D{{Key: "k", Value: int32(5)}}}}}}}}, []string{"d_doc"})
+		})
+		t.Run("doc_lt_k5", func(t *testing.T) {
+			assertFindAggParity(t, coll, bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "$lt", Value: bson.D{{Key: "k", Value: int32(5)}}}}}}}}, nil)
+		})
+	})
 }
