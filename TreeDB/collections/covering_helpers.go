@@ -127,6 +127,10 @@ func (c *Collection) CountDocuments(ctx context.Context, filter DocumentFilter, 
 	if err := ctx.Err(); err != nil {
 		return CountResult{}, err
 	}
+	compiledFilter, err := compileDocumentFilter(filter)
+	if err != nil {
+		return CountResult{}, err
+	}
 	maxScan := opts.MaxScanDocuments
 	if maxScan <= 0 {
 		maxScan = filter.MaxScanDocuments
@@ -134,7 +138,7 @@ func (c *Collection) CountDocuments(ctx context.Context, filter DocumentFilter, 
 
 	// Empty filter: O(1) live document count when unbounded; otherwise key-only
 	// primary ID scan (0 value-log reads).
-	if len(filter.Predicates) == 0 {
+	if filter.IsEmpty() {
 		if opts.Limit <= 0 && maxScan <= 0 {
 			count, err := c.estimatedDocumentCount(ctx)
 			if err != nil {
@@ -221,7 +225,7 @@ func (c *Collection) CountDocuments(ctx context.Context, filter DocumentFilter, 
 			}
 			docScratch = doc
 			res.PrimaryDocsRead++
-			ok, err := matchStoredDocumentFilter(format, doc, filter, mat, &jsonScratch)
+			ok, err := matchCompiledStoredDocumentFilter(format, doc, compiledFilter, mat, &jsonScratch)
 			if err != nil {
 				return CountResult{}, err
 			}
@@ -242,7 +246,7 @@ func (c *Collection) CountDocuments(ctx context.Context, filter DocumentFilter, 
 	if maxScan > 0 {
 		limit = maxScan + 1
 	}
-	_, err := c.ScanDocumentsFunc(limit, func(rec DocumentRecord) (bool, error) {
+	_, err = c.ScanDocumentsFunc(limit, func(rec DocumentRecord) (bool, error) {
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
@@ -250,7 +254,7 @@ func (c *Collection) CountDocuments(ctx context.Context, filter DocumentFilter, 
 		if maxScan > 0 && res.PrimaryDocsRead > int64(maxScan) {
 			return false, fmt.Errorf("collections: count exceeded max scan limit %d", maxScan)
 		}
-		ok, err := matchStoredDocumentFilter(format, rec.Document, filter, mat, &jsonScratch)
+		ok, err := matchCompiledStoredDocumentFilter(format, rec.Document, compiledFilter, mat, &jsonScratch)
 		if err != nil {
 			return false, err
 		}
@@ -286,10 +290,9 @@ func (c *Collection) ScanDocumentsByFilter(ctx context.Context, filter DocumentF
 	if maxResults < 0 {
 		return nil, false, fmt.Errorf("collections: max results must not be negative")
 	}
-	for i := range filter.Predicates {
-		if err := validateMutationPath(filter.Predicates[i].Field); err != nil {
-			return nil, false, fmt.Errorf("collections: invalid filter field %q: %w", filter.Predicates[i].Field, err)
-		}
+	compiledFilter, err := compileDocumentFilter(filter)
+	if err != nil {
+		return nil, false, err
 	}
 	scanCap := maxScan
 	if filter.MaxScanDocuments > 0 && (scanCap <= 0 || filter.MaxScanDocuments < scanCap) {
@@ -321,7 +324,7 @@ func (c *Collection) ScanDocumentsByFilter(ctx context.Context, filter DocumentF
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
-		ok, err := matchStoredDocumentFilter(format, rec.Document, filter, mat, &jsonScratch)
+		ok, err := matchCompiledStoredDocumentFilter(format, rec.Document, compiledFilter, mat, &jsonScratch)
 		if err != nil {
 			return false, err
 		}
@@ -359,6 +362,10 @@ func (c *Collection) Distinct(ctx context.Context, field string, filter Document
 	}
 	if err := validateMutationPath(field); err != nil {
 		return DistinctResult{}, fmt.Errorf("collections: invalid distinct field %q: %w", field, err)
+	}
+	compiledFilter, err := compileDocumentFilter(filter)
+	if err != nil {
+		return DistinctResult{}, err
 	}
 	maxScan := opts.MaxScanDocuments
 	if maxScan <= 0 {
@@ -446,7 +453,7 @@ func (c *Collection) Distinct(ctx context.Context, field string, filter Document
 			}
 			docScratch = doc
 			res.PrimaryDocsRead++
-			ok, err := matchStoredDocumentFilter(format, doc, filter, mat, &jsonScratch)
+			ok, err := matchCompiledStoredDocumentFilter(format, doc, compiledFilter, mat, &jsonScratch)
 			if err != nil {
 				return DistinctResult{}, err
 			}
@@ -469,7 +476,7 @@ func (c *Collection) Distinct(ctx context.Context, field string, filter Document
 	if maxScan > 0 {
 		limit = maxScan + 1
 	}
-	_, err := c.ScanDocumentsFunc(limit, func(rec DocumentRecord) (bool, error) {
+	_, err = c.ScanDocumentsFunc(limit, func(rec DocumentRecord) (bool, error) {
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
@@ -477,7 +484,7 @@ func (c *Collection) Distinct(ctx context.Context, field string, filter Document
 		if maxScan > 0 && res.PrimaryDocsRead > int64(maxScan) {
 			return false, fmt.Errorf("collections: distinct exceeded max scan limit %d", maxScan)
 		}
-		ok, err := matchStoredDocumentFilter(format, rec.Document, filter, mat, &jsonScratch)
+		ok, err := matchCompiledStoredDocumentFilter(format, rec.Document, compiledFilter, mat, &jsonScratch)
 		if err != nil {
 			return false, err
 		}
@@ -546,6 +553,29 @@ func intersectSingleFieldIndexPredicates(idx IndexDefinition, predicates []Field
 		if p.Field != idxField {
 			if requireAllOnField {
 				return IndexRangeBound{}, IndexRangeBound{}, false, false
+			}
+			continue
+		}
+		if p.Op == FilterOpRegex && !requireAllOnField {
+			if p.Value.Kind == FieldValueString {
+				if prefix, upperStr, hasUpperStr, ok := extractAnchoredRegexPrefix(p.Value.Str, p.RegexOptions); ok {
+					lowerVal := FieldString(prefix)
+					if indexValueTypeMatchesFieldValue(idx.ValueType, lowerVal) {
+						pRank, rankOK := fieldValueBSONRankOf(lowerVal)
+						if rankOK {
+							if bracketRank == 0 {
+								bracketRank = pRank
+							} else if pRank != bracketRank {
+								crossBracketEmpty = true
+							}
+							matchedAny = true
+							tightenLower(lowerVal, true)
+							if hasUpperStr {
+								tightenUpper(FieldString(upperStr), false)
+							}
+						}
+					}
+				}
 			}
 			continue
 		}
@@ -648,7 +678,7 @@ func isAscendingSingleFieldIndex(idx IndexDefinition, field string) bool {
 }
 
 func planCoveringCountQuery(meta CollectionMeta, filter DocumentFilter, limit int64, maxScan int) (CoveringIndexQueryRequest, bool, bool) {
-	if len(filter.Predicates) == 0 {
+	if len(filter.Predicates) == 0 || filter.hasLogicalCombinators() {
 		return CoveringIndexQueryRequest{}, false, false
 	}
 	// All predicates must target the same field with supported range/eq operators.
@@ -657,7 +687,7 @@ func planCoveringCountQuery(meta CollectionMeta, filter DocumentFilter, limit in
 		if p.Field != targetField {
 			return CoveringIndexQueryRequest{}, false, false
 		}
-		if p.Op == FilterOpIn {
+		if p.Op != FilterOpEq && p.Op != FilterOpGt && p.Op != FilterOpGte && p.Op != FilterOpLt && p.Op != FilterOpLte {
 			return CoveringIndexQueryRequest{}, false, false
 		}
 	}
@@ -687,7 +717,7 @@ func planCoveringCountQuery(meta CollectionMeta, filter DocumentFilter, limit in
 func planCoveringDistinctQuery(meta CollectionMeta, field string, filter DocumentFilter, limit int, maxScan int) (CoveringIndexQueryRequest, bool, bool) {
 	// Case 1: Empty filter and a single-field non-sparse/non-multikey BSONOrderedV2
 	// index on field (legacy typed indexes omit explicit null / mismatched-type values).
-	if len(filter.Predicates) == 0 {
+	if filter.IsEmpty() {
 		for _, idx := range meta.Indexes {
 			if !shouldDedupeIndexDocumentIDs(idx, meta.Options) && isAscendingSingleFieldIndex(idx, field) && idx.ValueType == IndexValueBSONOrderedV2 {
 				return CoveringIndexQueryRequest{
@@ -701,6 +731,9 @@ func planCoveringDistinctQuery(meta CollectionMeta, field string, filter Documen
 				}, false, true
 			}
 		}
+		return CoveringIndexQueryRequest{}, false, false
+	}
+	if filter.hasLogicalCombinators() {
 		return CoveringIndexQueryRequest{}, false, false
 	}
 

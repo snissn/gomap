@@ -79,6 +79,9 @@ func (c *Collection) FindAndModify(ctx context.Context, req FindAndModifyRequest
 			return FindAndModifyResult{}, err
 		}
 	}
+	if err := req.Filter.Validate(); err != nil {
+		return FindAndModifyResult{}, err
+	}
 	if req.Sort != nil && req.Sort.Field != "" {
 		if err := validateMutationPath(req.Sort.Field); err != nil {
 			return FindAndModifyResult{}, fmt.Errorf("collections: invalid sort field %q: %w", req.Sort.Field, err)
@@ -186,7 +189,7 @@ func (c *Collection) findAndModifyBySortIndex(ctx context.Context, format Docume
 			truncated   bool
 			err         error
 		)
-		if len(req.Filter.Predicates) == 0 {
+		if req.Filter.IsEmpty() {
 			// Empty filter: only the top-1 entry in sort order is needed.
 			opts := IndexRangeOptions{
 				Lower: IndexRangeBound{Unbounded: true},
