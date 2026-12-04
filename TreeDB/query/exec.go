@@ -17,6 +17,21 @@ var errUnnestEarlyStop = errors.New("query: unnest early stop")
 
 // Execute runs the compiled physical plan against the collection and returns
 // materialized rows, execution stats, and the explain plan.
+func (cp *CompiledPlan) makeRowMeta(id []byte, score float64, hasScore bool, doc []byte, mat *collections.StoredDocumentJSONMaterializer) RowMeta {
+	var fmtKind collections.DocumentFormat
+	if cp != nil && cp.col != nil {
+		fmtKind = cp.col.StorageLayoutSummary().DocumentFormat
+	}
+	return RowMeta{
+		ID:        id,
+		Score:     score,
+		HasScore:  hasScore,
+		Document:  doc,
+		DocFormat: fmtKind,
+		Mat:       mat,
+	}
+}
+
 func (cp *CompiledPlan) Execute(ctx context.Context) (*QueryResult, error) {
 	if cp == nil {
 		return nil, fmt.Errorf("%w: compiled plan is nil", ErrUnsupportedPlan)
@@ -483,7 +498,7 @@ func (cp *CompiledPlan) processSearchHits(ctx context.Context, hits []searchHitD
 		unnestParts = splitUnnestPath(cp.plan.Unnest.Path)
 	}
 	var mat *collections.StoredDocumentJSONMaterializer
-	if docFmt == collections.DocumentFormatTemplateV1 && (cp.plan.Unnest != nil || len(cp.projectedFields) > 0) {
+	if docFmt == collections.DocumentFormatTemplateV1 {
 		var err error
 		mat, err = cp.col.NewStoredDocumentJSONMaterializer()
 		if err != nil {
@@ -560,7 +575,7 @@ func (cp *CompiledPlan) processSearchHits(ctx context.Context, hits []searchHitD
 				}
 			}
 		}
-		meta := RowMeta{ID: h.id, Score: h.score, HasScore: h.hasScore, Document: h.doc}
+		meta := cp.makeRowMeta(h.id, h.score, h.hasScore, h.doc, mat)
 		if cp.filterExpr != nil {
 			ok, err := cp.filterExpr.EvalBool(scratch.Tuple, meta, &scratch.RowArena, cp.opts.NullSemantics)
 			if err != nil {
@@ -891,6 +906,13 @@ func (cp *CompiledPlan) execLateMaterializedTopN(ctx context.Context, stats *Exe
 				defer proj.Close()
 			}
 			var mat *collections.StoredDocumentJSONMaterializer
+			if docFmt == collections.DocumentFormatTemplateV1 {
+				var mErr error
+				mat, mErr = cp.col.NewStoredDocumentJSONMaterializer()
+				if mErr != nil {
+					return mErr
+				}
+			}
 			defer func() {
 				if mat != nil {
 					_ = mat.Close()
@@ -942,7 +964,7 @@ func (cp *CompiledPlan) execLateMaterializedTopN(ctx context.Context, stats *Exe
 						}
 					}
 				}
-				meta := RowMeta{ID: rec.ID, Document: rec.Document}
+				meta := cp.makeRowMeta(rec.ID, 0, false, rec.Document, mat)
 				if cp.lateMatFilter != nil {
 					ok, err := cp.lateMatFilter.EvalBool(scratch.Tuple, meta, &scratch.RowArena, cp.opts.NullSemantics)
 					if err != nil {
@@ -1046,6 +1068,13 @@ func (cp *CompiledPlan) execLateMaterializedTopN(ctx context.Context, stats *Exe
 		}
 	}()
 
+	if cp.col.StorageLayoutSummary().DocumentFormat == collections.DocumentFormatTemplateV1 && mat == nil {
+		var mErr error
+		mat, mErr = cp.col.NewStoredDocumentJSONMaterializer()
+		if mErr != nil {
+			return nil, mErr
+		}
+	}
 	rows := make([]Row, 0, len(winnerIDs))
 	for _, wid := range winnerIDs {
 		if err := ctx.Err(); err != nil {
@@ -1086,7 +1115,7 @@ func (cp *CompiledPlan) execLateMaterializedTopN(ctx context.Context, stats *Exe
 				}
 			}
 		}
-		meta := RowMeta{ID: wid, Document: scratch.DocBuf}
+		meta := cp.makeRowMeta(wid, 0, false, scratch.DocBuf, mat)
 		var outVals []Value
 		var rowBytes int64 = int64(len(wid))
 		var docCopy []byte
@@ -1370,7 +1399,7 @@ func (cp *CompiledPlan) execParallelProjectedScan(ctx context.Context, stats *Ex
 			defer proj.Close()
 		}
 		var mat *collections.StoredDocumentJSONMaterializer
-		if (cp.plan.Unnest != nil || len(cp.projectedFields) > 0) && docFmt == collections.DocumentFormatTemplateV1 {
+		if docFmt == collections.DocumentFormatTemplateV1 {
 			var err error
 			mat, err = cp.col.NewStoredDocumentJSONMaterializer()
 			if err != nil {
@@ -1394,7 +1423,7 @@ func (cp *CompiledPlan) execParallelProjectedScan(ctx context.Context, stats *Ex
 				return errUnnestEarlyStop
 			}
 			for _, pp := range cp.preProject {
-				v, err := pp.expr.Eval(scratch.Tuple, RowMeta{ID: recID, Document: recDoc}, &scratch.RowArena, cp.opts.NullSemantics)
+				v, err := pp.expr.Eval(scratch.Tuple, cp.makeRowMeta(recID, 0, false, recDoc, mat), &scratch.RowArena, cp.opts.NullSemantics)
 				if err != nil {
 					return err
 				}
@@ -1461,7 +1490,7 @@ func (cp *CompiledPlan) execParallelProjectedScan(ctx context.Context, stats *Ex
 				}
 			}
 
-			meta := RowMeta{ID: rec.ID, Document: rec.Document}
+			meta := cp.makeRowMeta(rec.ID, 0, false, rec.Document, mat)
 			if cp.filterExpr != nil {
 				ok, err := cp.filterExpr.EvalBool(scratch.Tuple, meta, &scratch.RowArena, cp.opts.NullSemantics)
 				if err != nil {
@@ -1586,6 +1615,13 @@ func (cp *CompiledPlan) execParallelGroupBy(
 		}
 
 		var mat *collections.StoredDocumentJSONMaterializer
+		if docFmt == collections.DocumentFormatTemplateV1 {
+			var mErr error
+			mat, mErr = cp.col.NewStoredDocumentJSONMaterializer()
+			if mErr != nil {
+				return mErr
+			}
+		}
 		defer func() {
 			if mat != nil {
 				_ = mat.Close()
@@ -1643,7 +1679,7 @@ func (cp *CompiledPlan) execParallelGroupBy(
 					break
 				}
 			}
-			meta := RowMeta{ID: rec.ID, Document: rec.Document}
+			meta := cp.makeRowMeta(rec.ID, 0, false, rec.Document, mat)
 			if cp.filterExpr != nil {
 				ok, err := cp.filterExpr.EvalBool(scratch.Tuple, meta, &scratch.RowArena, cp.opts.NullSemantics)
 				if err != nil {
@@ -1725,6 +1761,15 @@ func (cp *CompiledPlan) execParallelGroupBy(
 // --- Shared Post-Processing Pipeline ---
 
 func (cp *CompiledPlan) finishStagedPipeline(ctx context.Context, staged []stagedRow, stats *ExecutionStats) ([]Row, error) {
+	var postMat *collections.StoredDocumentJSONMaterializer
+	if cp.col != nil && cp.col.StorageLayoutSummary().DocumentFormat == collections.DocumentFormatTemplateV1 {
+		var mErr error
+		postMat, mErr = cp.col.NewStoredDocumentJSONMaterializer()
+		if mErr != nil {
+			return nil, mErr
+		}
+		defer postMat.Close()
+	}
 	if cp.plan.Lookup != nil {
 		var err error
 		staged, err = cp.applyLookup(ctx, staged, stats)
@@ -1752,7 +1797,7 @@ func (cp *CompiledPlan) finishStagedPipeline(ctx context.Context, staged []stage
 					return nil, err
 				}
 			}
-			meta := RowMeta{ID: staged[i].id, Score: staged[i].score, HasScore: staged[i].hasScore, Document: staged[i].doc}
+			meta := cp.makeRowMeta(staged[i].id, staged[i].score, staged[i].hasScore, staged[i].doc, postMat)
 			if err := tbl.UpdateRow(staged[i].tuple, meta, cp.groupKeys, scratch.GroupKeys, &scratch.RowArena); err != nil {
 				return nil, err
 			}
@@ -1940,6 +1985,15 @@ func (cp *CompiledPlan) finalizeGroupedTuples(ctx context.Context, tuples [][]Va
 }
 
 func (cp *CompiledPlan) finalizeStagedRows(ctx context.Context, staged []stagedRow, applyOffsetLimit bool, stats *ExecutionStats) ([]Row, error) {
+	var postMat *collections.StoredDocumentJSONMaterializer
+	if cp.col != nil && cp.col.StorageLayoutSummary().DocumentFormat == collections.DocumentFormatTemplateV1 {
+		var mErr error
+		postMat, mErr = cp.col.NewStoredDocumentJSONMaterializer()
+		if mErr != nil {
+			return nil, mErr
+		}
+		defer postMat.Close()
+	}
 	maxMem := cp.opts.effectiveMaxMemoryBytes()
 	scratch := AcquireExecutorScratch(maxMem)
 	defer scratch.Release()
@@ -1954,7 +2008,7 @@ func (cp *CompiledPlan) finalizeStagedRows(ctx context.Context, staged []stagedR
 					return nil, err
 				}
 			}
-			meta := RowMeta{ID: staged[i].id, Score: staged[i].score, HasScore: staged[i].hasScore, Document: staged[i].doc}
+			meta := cp.makeRowMeta(staged[i].id, staged[i].score, staged[i].hasScore, staged[i].doc, postMat)
 			k := make([]Value, len(cp.orderBy))
 			rowBytes := int64(len(cp.orderBy)) * valueElemSize
 			for oi, ob := range cp.orderBy {
@@ -2023,7 +2077,7 @@ func (cp *CompiledPlan) finalizeStagedRows(ctx context.Context, staged []stagedR
 			}
 		}
 		r := &staged[i]
-		meta := RowMeta{ID: r.id, Score: r.score, HasScore: r.hasScore, Document: r.doc}
+		meta := cp.makeRowMeta(r.id, r.score, r.hasScore, r.doc, postMat)
 		var vals []Value
 		var rowBytes int64
 		if len(cp.postProject) > 0 {

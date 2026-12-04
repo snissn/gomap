@@ -30,6 +30,10 @@ declarations from source documents in a fresh directory.
 - [One-call document ingestion](document-ingestion.md) — compose chunking,
   embedding, and text/scalar/vector indexing with bounded concurrency,
   fail-closed validation, retry semantics, and a 10K benchmark baseline.
+- [Pure-Go SQL quickstart](sql-quickstart.md) — query and mutate collections via
+  `database/sql` (`CGO_ENABLED=0`), inspect `EXPLAIN SELECT` physical routes
+  (column sidecars, late-materialized Top-N, BM25F `MATCH`, filtered
+  `VECTOR_DISTANCE`), and use format-aware DML across `json`, `template-v1`, and `bson`.
 - [Collections quickstart](collections-quickstart.md) — choose document-only,
   typed-row, typed-column, or hybrid layouts; insert fixture data; point-get;
   run a typed-column int64 aggregate; checkpoint/reopen when durability matters.

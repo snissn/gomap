@@ -2,6 +2,7 @@ package query
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"math"
 	"regexp"
@@ -11,6 +12,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/buger/jsonparser"
+	"github.com/snissn/gomap/TreeDB/collections"
+	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 // ExprKind discriminates AST expression node kinds.
@@ -145,10 +148,12 @@ func Call(name string, args ...*Expr) *Expr { return &Expr{Kind: ExprFunc, FuncN
 
 // RowMeta carries per-row metadata accessible via META(...) or special field names.
 type RowMeta struct {
-	ID       []byte
-	Score    float64
-	HasScore bool
-	Document []byte
+	ID        []byte
+	Score     float64
+	HasScore  bool
+	Document  []byte
+	DocFormat collections.DocumentFormat
+	Mat       *collections.StoredDocumentJSONMaterializer
 }
 
 type funcID uint8
@@ -167,6 +172,7 @@ const (
 	fnCond
 	fnCase
 	fnJSONExtract
+	fnJSONText
 	fnMeta
 )
 
@@ -198,6 +204,8 @@ func lookupFuncID(name string) (funcID, bool) {
 		return fnCase, true
 	case "JSON_EXTRACT":
 		return fnJSONExtract, true
+	case "JSON_TEXT":
+		return fnJSONText, true
 	case "META":
 		return fnMeta, true
 	default:
@@ -385,11 +393,7 @@ func CompileExpr(e *Expr, resolveSlot func(path string) int, params []Value) (*C
 		}
 		ce := &CompiledExpr{kind: ExprFunc, fn: fid, args: args}
 		if fid == fnJSONExtract && len(args) == 2 && args[1].kind == ExprLiteral && args[1].lit.Kind == KindString {
-			p := strings.TrimPrefix(args[1].lit.AsString(), "$.")
-			p = strings.TrimPrefix(p, "$")
-			if p != "" {
-				ce.jsonPath = strings.Split(p, ".")
-			}
+			ce.jsonPath = parseJSONPathSegments(args[1].lit.AsString())
 		}
 		return ce, nil
 
@@ -421,13 +425,55 @@ func (ce *CompiledExpr) Eval(tuple []Value, meta RowMeta, arena *ByteArena, sema
 			if len(meta.Document) == 0 {
 				return NullValue(), nil
 			}
-			return BytesValue(meta.Document), nil
+			switch meta.DocFormat {
+			case collections.DocumentFormatBSON:
+				rawDoc := bson.Raw(meta.Document)
+				if err := rawDoc.Validate(); err != nil {
+					return Value{}, err
+				}
+				extJSON, err := bson.MarshalExtJSON(rawDoc, false, false)
+				if err != nil {
+					return Value{}, err
+				}
+				if arena != nil {
+					cp, err := arena.CopyBytes(extJSON)
+					if err != nil {
+						return Value{}, err
+					}
+					return BytesValue(cp), nil
+				}
+				return BytesValue(extJSON), nil
+			case collections.DocumentFormatTemplateV1:
+				if meta.Mat == nil {
+					return NullValue(), nil
+				}
+				matBytes, err := meta.Mat.MaterializeJSONInto(nil, meta.Document)
+				if err != nil {
+					return Value{}, err
+				}
+				if arena != nil {
+					cp, err := arena.CopyBytes(matBytes)
+					if err != nil {
+						return Value{}, err
+					}
+					return BytesValue(cp), nil
+				}
+				return BytesValue(matBytes), nil
+			default:
+				return BytesValue(meta.Document), nil
+			}
 		default:
 			if ce.slotIdx < 0 || ce.slotIdx >= len(tuple) {
 				return MissingValue(), nil
 			}
 			v := tuple[ce.slotIdx]
 			if len(ce.subPath) > 0 {
+				if v.Kind == KindBytes {
+					if raw, dt, _, err := jsonparser.Get(v.Bytes, ce.subPath...); err == nil {
+						return parseJSONParserValue(raw, dt, arena)
+					}
+					return MissingValue(), nil
+				}
 				return traverseObjectPath(v, ce.subPath), nil
 			}
 			return v, nil
@@ -469,9 +515,52 @@ func (ce *CompiledExpr) EvalBool(tuple []Value, meta RowMeta, arena *ByteArena, 
 	return valueTruthy(v), nil
 }
 
+// parseJSONPathSegments splits a JSON path such as "$[0]", "$.a.b", or
+// "$.a[1].b[2]" into jsonparser/traverseObjectPath segments ("a", "[1]", "b", "[2]").
+func parseJSONPathSegments(raw string) []string {
+	p := strings.TrimPrefix(raw, "$.")
+	p = strings.TrimPrefix(p, "$")
+	if p == "" {
+		return nil
+	}
+	var out []string
+	for len(p) > 0 {
+		if p[0] == '.' {
+			p = p[1:]
+			continue
+		}
+		if p[0] == '[' {
+			end := strings.IndexByte(p, ']')
+			if end < 0 {
+				out = append(out, p)
+				break
+			}
+			out = append(out, p[:end+1])
+			p = p[end+1:]
+			continue
+		}
+		end := strings.IndexAny(p, ".[")
+		if end < 0 {
+			out = append(out, p)
+			break
+		}
+		out = append(out, p[:end])
+		p = p[end:]
+	}
+	return out
+}
+
 func traverseObjectPath(v Value, parts []string) Value {
 	cur := v
 	for _, p := range parts {
+		if cur.Kind == KindArray && len(p) >= 3 && p[0] == '[' && p[len(p)-1] == ']' {
+			idx, err := strconv.Atoi(p[1 : len(p)-1])
+			if err != nil || idx < 0 || idx >= len(cur.Elems) {
+				return MissingValue()
+			}
+			cur = cur.Elems[idx]
+			continue
+		}
 		if cur.Kind != KindObject {
 			return MissingValue()
 		}
@@ -1088,7 +1177,7 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 		if err != nil {
 			return Value{}, err
 		}
-		if src.Kind != KindString && src.Kind != KindBytes {
+		if src.IsNullOrMissing() {
 			return NullValue(), nil
 		}
 		path := ce.jsonPath
@@ -1097,17 +1186,88 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 			if err != nil {
 				return Value{}, err
 			}
-			p := strings.TrimPrefix(pv.AsString(), "$.")
-			p = strings.TrimPrefix(p, "$")
-			if p != "" {
-				path = strings.Split(p, ".")
+			if pv.IsNullOrMissing() {
+				return NullValue(), nil
 			}
+			path = parseJSONPathSegments(pv.AsString())
+		}
+		if src.Kind == KindObject || src.Kind == KindArray {
+			res := traverseObjectPath(src, path)
+			if res.Kind == KindMissing {
+				return NullValue(), nil
+			}
+			return res, nil
+		}
+		if len(path) == 0 && (src.Kind == KindInt64 || src.Kind == KindFloat64 || src.Kind == KindBool) {
+			return src, nil
+		}
+		if src.Kind != KindString && src.Kind != KindBytes {
+			return NullValue(), nil
 		}
 		raw, dt, _, err := jsonparser.Get(src.Bytes, path...)
 		if err != nil {
 			return NullValue(), nil
 		}
 		return parseJSONParserValue(raw, dt, arena)
+
+	case fnJSONText:
+		if len(ce.args) != 1 {
+			return NullValue(), nil
+		}
+		v, err := ce.args[0].Eval(tuple, meta, arena, semantics)
+		if err != nil {
+			return Value{}, err
+		}
+		switch v.Kind {
+		case KindMissing, KindNull:
+			return NullValue(), nil
+		case KindString:
+			return v, nil
+		case KindBytes:
+			return StringBytesValue(v.Bytes), nil
+		case KindBool:
+			if v.Bool {
+				return StringValue("true"), nil
+			}
+			return StringValue("false"), nil
+		case KindInt64:
+			var tmp [24]byte
+			b := strconv.AppendInt(tmp[:0], v.I64, 10)
+			if arena == nil {
+				return StringBytesValue(bytes.Clone(b)), nil
+			}
+			cp, err := arena.CopyBytes(b)
+			if err != nil {
+				return Value{}, err
+			}
+			return StringBytesValue(cp), nil
+		case KindFloat64:
+			var tmp [32]byte
+			b := strconv.AppendFloat(tmp[:0], v.F64, 'g', -1, 64)
+			if arena == nil {
+				return StringBytesValue(bytes.Clone(b)), nil
+			}
+			cp, err := arena.CopyBytes(b)
+			if err != nil {
+				return Value{}, err
+			}
+			return StringBytesValue(cp), nil
+		case KindArray, KindObject:
+			b, err := json.Marshal(ValueToAny(v))
+			if err != nil {
+				return Value{}, err
+			}
+			if arena == nil {
+				return StringBytesValue(bytes.Clone(b)), nil
+			}
+			cp, err := arena.CopyBytes(b)
+			if err != nil {
+				return Value{}, err
+			}
+			return StringBytesValue(cp), nil
+		default:
+			return NullValue(), nil
+		}
 
 	case fnMeta:
 		if len(ce.args) != 1 {
