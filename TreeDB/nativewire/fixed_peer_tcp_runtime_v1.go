@@ -934,21 +934,8 @@ type fixedPeerRemoteSubmitterV1 struct {
 	group   FixedPeerTCPGroupV1
 }
 
-func (s fixedPeerRemoteSubmitterV1) CurrentCatalogVersion(ctx context.Context) (uint64, bool, error) {
-	if s.runtime == nil {
-		return 0, false, nil
-	}
-	local := s.runtime.localDataV1(s.group.ID)
-	if local == nil || local.startErr != nil {
-		return 0, false, nil
-	}
-	if provider, ok := local.submitter.(raftcluster.CatalogVersionProvider); ok {
-		return provider.CurrentCatalogVersion(ctx)
-	}
-	if local.fsm != nil {
-		return local.fsm.CurrentCatalogVersion(ctx)
-	}
-	return 0, false, nil
+func (s fixedPeerRemoteSubmitterV1) DelegatesCatalogVersionValidationToOwner() bool {
+	return true
 }
 
 func (s fixedPeerRemoteSubmitterV1) SubmitCommandEntryV1(ctx context.Context, entry []byte, metadata raftentry.RequestMetadataV1) (raftcluster.SubmitResultV1, error) {

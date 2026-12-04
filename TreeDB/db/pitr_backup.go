@@ -280,6 +280,14 @@ func RestorePITRBackup(archiveDir, targetDir string, opts PITRRestoreOptions) (P
 		filesRestored++
 	}
 
+	// Rebind copied durable root/value-log physical identities before opening
+	// the staged snapshot (matching Raft snapshot restore).
+	if _, statErr := os.Stat(filepath.Join(stageDir, "index.db")); statErr == nil {
+		if err := RebindDurableRootSnapshotLayoutWithContextV1(context.Background(), stageDir, ""); err != nil {
+			return PITRRestoreResult{}, fmt.Errorf("treedb: pitr rebind staged snapshot: %w", err)
+		}
+	}
+
 	// Open the staged DB and replay Command WAL frames up to targetLSN.
 	restoredDB, err := Open(Options{
 		Dir:                    stageDir,
