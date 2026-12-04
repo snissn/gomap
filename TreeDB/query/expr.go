@@ -184,6 +184,7 @@ const (
 	fnMakeArray
 	fnMongoPath
 	fnMongoAggPath
+	fnMongoAggCmp
 	fnMongoSize
 	fnMakeObject
 )
@@ -228,6 +229,8 @@ func lookupFuncID(name string) (funcID, bool) {
 		return fnMongoPath, true
 	case "MONGO_AGG_PATH":
 		return fnMongoAggPath, true
+	case "MONGO_AGG_CMP":
+		return fnMongoAggCmp, true
 	case "MONGO_SIZE":
 		return fnMongoSize, true
 	case "MAKE_OBJECT":
@@ -1624,6 +1627,20 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 		}
 		return ObjectValue(kv), nil
 
+	case fnMongoAggCmp:
+		if len(ce.args) != 2 {
+			return Int64Value(0), nil
+		}
+		lv, err := ce.args[0].Eval(tuple, meta, arena, semantics)
+		if err != nil {
+			return Value{}, err
+		}
+		rv, err := ce.args[1].Eval(tuple, meta, arena, semantics)
+		if err != nil {
+			return Value{}, err
+		}
+		return Int64Value(int64(compareMongoAggValues(lv, rv))), nil
+
 	case fnMongoPath, fnMongoAggPath:
 		if len(ce.args) != 2 {
 			return MissingValue(), nil
@@ -2002,10 +2019,6 @@ func traverseBSONArrayMongoPath(arr bsoncore.Array, parts []string, arena *ByteA
 				if err := traverseBSONDocMongoPath(ev.Document(), parts, arena, false, &subOut, &subTraversed, &subFound); err != nil {
 					return err
 				}
-			case bsoncore.TypeArray:
-				if err := traverseBSONArrayMongoPath(ev.Array(), parts, arena, false, &subOut, &subTraversed, &subFound); err != nil {
-					return err
-				}
 			default:
 				continue
 			}
@@ -2076,7 +2089,7 @@ func traverseValueMongoPath(v Value, parts []string, flattenLeafArrays bool, out
 		*traversedArray = true
 		if !flattenLeafArrays {
 			for _, elem := range v.Elems {
-				if elem.Kind != KindObject && elem.Kind != KindArray {
+				if elem.Kind != KindObject {
 					continue
 				}
 				var subOut []Value
@@ -2103,4 +2116,57 @@ func traverseValueMongoPath(v Value, parts []string, flattenLeafArrays bool, out
 			}
 		}
 	}
+}
+
+func compareMongoAggValues(a, b Value) int {
+	if a.Kind == KindMissing || b.Kind == KindMissing {
+		if a.Kind == KindMissing && b.Kind == KindMissing {
+			return 0
+		}
+		if a.Kind == KindMissing {
+			return -1
+		}
+		return 1
+	}
+	if a.Kind == KindArray && b.Kind == KindArray {
+		n := len(a.Elems)
+		if len(b.Elems) < n {
+			n = len(b.Elems)
+		}
+		for i := 0; i < n; i++ {
+			if c := compareMongoAggValues(a.Elems[i], b.Elems[i]); c != 0 {
+				return c
+			}
+		}
+		if len(a.Elems) < len(b.Elems) {
+			return -1
+		}
+		if len(a.Elems) > len(b.Elems) {
+			return 1
+		}
+		return 0
+	}
+	if a.Kind == KindObject && b.Kind == KindObject {
+		n := len(a.Elems)
+		if len(b.Elems) < n {
+			n = len(b.Elems)
+		}
+		for i := 0; i+1 < n; i += 2 {
+			if c := compareMongoAggValues(a.Elems[i], b.Elems[i]); c != 0 {
+				return c
+			}
+			if c := compareMongoAggValues(a.Elems[i+1], b.Elems[i+1]); c != 0 {
+				return c
+			}
+		}
+		if len(a.Elems) < len(b.Elems) {
+			return -1
+		}
+		if len(a.Elems) > len(b.Elems) {
+			return 1
+		}
+		return 0
+	}
+	c, _ := CompareValues(a, b, NullSemanticsMongo)
+	return c
 }

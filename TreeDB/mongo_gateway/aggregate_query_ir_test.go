@@ -4300,3 +4300,75 @@ func TestMongoGatewayAggregateReviewFixesRound34(t *testing.T) {
 		}
 	})
 }
+
+func TestMongoGatewayAggregateReviewFixesRound35(t *testing.T) {
+	_, client, cleanup := startOfficialDriverServerWithOptions(t, collections.CollectionOptions{})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	t.Run("DirectlyNestedArraysSkippedInAggPath", func(t *testing.T) {
+		coll := client.Database("r35agg").Collection("nested_direct")
+		if _, err := coll.InsertOne(ctx, bson.D{
+			{Key: "_id", Value: "d1"},
+			{Key: "a", Value: bson.A{bson.A{bson.D{{Key: "b", Value: int32(1)}}}}},
+		}); err != nil {
+			t.Fatalf("InsertOne: %v", err)
+		}
+		cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$project", Value: bson.D{
+				{Key: "_id", Value: 0},
+				{Key: "copy", Value: "$a.b"},
+				{Key: "n", Value: bson.D{{Key: "$size", Value: "$a.b"}}},
+			}}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate: %v", err)
+		}
+		var rows []bson.M
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("All: %v", err)
+		}
+		if len(rows) != 1 {
+			t.Fatalf("got %d rows, want 1", len(rows))
+		}
+		if rows[0]["n"] != int64(0) && rows[0]["n"] != int32(0) {
+			t.Fatalf("got n=%T(%v), want 0", rows[0]["n"], rows[0]["n"])
+		}
+		if arr, ok := rows[0]["copy"].(bson.A); !ok || len(arr) != 0 {
+			t.Fatalf("got copy=%T(%+v), want []", rows[0]["copy"], rows[0]["copy"])
+		}
+	})
+
+	t.Run("AggComparisonDistinguishesMissingFromNull", func(t *testing.T) {
+		coll := client.Database("r35agg").Collection("missing_cmp")
+		if _, err := coll.InsertOne(ctx, bson.D{{Key: "_id", Value: "c1"}, {Key: "n", Value: nil}}); err != nil {
+			t.Fatalf("InsertOne: %v", err)
+		}
+		cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$project", Value: bson.D{
+				{Key: "_id", Value: 0},
+				{Key: "eqMissNull", Value: bson.D{{Key: "$eq", Value: bson.A{"$missing", nil}}}},
+				{Key: "neMissNull", Value: bson.D{{Key: "$ne", Value: bson.A{"$missing", nil}}}},
+				{Key: "ltMissNull", Value: bson.D{{Key: "$lt", Value: bson.A{"$missing", nil}}}},
+				{Key: "eqMissMiss", Value: bson.D{{Key: "$eq", Value: bson.A{"$missing", "$alsoMissing"}}}},
+				{Key: "eqNullNull", Value: bson.D{{Key: "$eq", Value: bson.A{"$n", nil}}}},
+			}}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate: %v", err)
+		}
+		var rows []bson.M
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("All: %v", err)
+		}
+		if len(rows) != 1 {
+			t.Fatalf("got %d rows, want 1", len(rows))
+		}
+		r := rows[0]
+		if r["eqMissNull"] != false || r["neMissNull"] != true || r["ltMissNull"] != true || r["eqMissMiss"] != true || r["eqNullNull"] != true {
+			t.Fatalf("unexpected comparison results: %+v", r)
+		}
+	})
+}

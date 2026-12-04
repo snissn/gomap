@@ -1835,17 +1835,17 @@ func compileMongoAggExprWithOverrides(val bson.RawValue, overrides map[string]*q
 		case "$mod":
 			return compileBinaryPairExprWithOverrides(query.OpMod, arg, op, overrides)
 		case "$eq":
-			return compileBinaryPairExprWithOverrides(query.OpEq, arg, op, overrides)
+			return compileMongoAggCmpExpr(query.OpEq, arg, op, overrides)
 		case "$ne":
-			return compileBinaryPairExprWithOverrides(query.OpNeq, arg, op, overrides)
+			return compileMongoAggCmpExpr(query.OpNeq, arg, op, overrides)
 		case "$gt":
-			return compileBinaryPairExprWithOverrides(query.OpGt, arg, op, overrides)
+			return compileMongoAggCmpExpr(query.OpGt, arg, op, overrides)
 		case "$gte":
-			return compileBinaryPairExprWithOverrides(query.OpGte, arg, op, overrides)
+			return compileMongoAggCmpExpr(query.OpGte, arg, op, overrides)
 		case "$lt":
-			return compileBinaryPairExprWithOverrides(query.OpLt, arg, op, overrides)
+			return compileMongoAggCmpExpr(query.OpLt, arg, op, overrides)
 		case "$lte":
-			return compileBinaryPairExprWithOverrides(query.OpLte, arg, op, overrides)
+			return compileMongoAggCmpExpr(query.OpLte, arg, op, overrides)
 		case "$and":
 			return compileFoldBinaryExprWithOverrides(query.OpAnd, arg, op, overrides)
 		case "$or":
@@ -2854,4 +2854,20 @@ func rawDocArrayLength(col *collections.Collection, materializer *collections.St
 		contents = next
 	}
 	return count, true
+}
+
+func compileMongoAggCmpExpr(binOp query.BinaryOp, val bson.RawValue, opName string, overrides map[string]*query.Expr) (*query.Expr, error) {
+	args, err := compileExprArgsListWithOverrides(val, opName, overrides)
+	if err != nil {
+		return nil, err
+	}
+	if len(args) != 2 {
+		return nil, fmt.Errorf("Mongo gateway aggregate %s requires exactly 2 arguments", opName)
+	}
+	return &query.Expr{
+		Kind:  query.ExprBinary,
+		BinOp: binOp,
+		Left:  query.Call("MONGO_AGG_CMP", args[0], args[1]),
+		Right: query.Lit(query.Int64Value(0)),
+	}, nil
 }
