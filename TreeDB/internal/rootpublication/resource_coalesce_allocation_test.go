@@ -1,7 +1,9 @@
 package rootpublication
 
 import (
+	"encoding/binary"
 	"errors"
+	"fmt"
 	"github.com/snissn/gomap/TreeDB/internal/retainedalloc"
 	"os"
 	"reflect"
@@ -538,5 +540,275 @@ func TestOwnedResourceMixedHistoryAndNewPhysicalPreservesOriginalCustody(t *test
 	held.Release()
 	if owner.Bytes() != baseline || budget.bytes != baseline || registry.Stats().ActivePins != 0 {
 		t.Fatalf("mixed final drain owner=%d budget=%d baseline=%d pins=%d", owner.Bytes(), budget.bytes, baseline, registry.Stats().ActivePins)
+	}
+}
+
+func TestRebuildOwnedResourceKindCollisionHashIndexEdgeCases(t *testing.T) {
+	makeBacking := func(owner *retainedalloc.Owner, registry *IdentityPinRegistry, file *os.File, specs []StableResourceSpec) *resourceKindBacking {
+		t.Helper()
+		var view stableResourceKindView
+		for _, spec := range specs {
+			spec.MetadataOwner = owner
+			spec.PinRegistry = registry
+			spec.File = file
+			if err := registry.Observe(spec.StableIdentityOverride); err != nil {
+				t.Fatal(err)
+			}
+			id := spec.StableIdentityOverride
+			t.Cleanup(func() { _ = registry.Unobserve(id) })
+			token, err := NewStableResourceToken(spec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			backing, err := newOwnedResourceEntry(owner, token)
+			if err != nil {
+				token.Release()
+				t.Fatal(err)
+			}
+			if err = token.claim(ResourceOwnerShared); err != nil {
+				backing.release()
+				token.Release()
+				t.Fatal(err)
+			}
+			leaf, err := appendOwnedResourceEntryToView(&view, backing, owner)
+			if err != nil {
+				backing.release()
+				t.Fatal(err)
+			}
+			leaf.entries = backing.entries[:1:1]
+			backing.release()
+		}
+		kinds, err := newResourceKindBacking(owner, []resourceKindCell{{kind: specs[0].Kind, view: view}})
+		if err != nil {
+			releaseStableResourceKindView(view)
+			t.Fatal(err)
+		}
+		return kinds
+	}
+	physID := func(n uint64) StableIdentity {
+		var oid [16]byte
+		binary.LittleEndian.PutUint64(oid[:], n)
+		return StableIdentity{Platform: "hash-edge-test", ObjectID: oid}
+	}
+
+	t.Run("logical_key_conflict", func(t *testing.T) {
+		var owner retainedalloc.Owner
+		owner.Initialize(0)
+		registry := NewIdentityPinRegistry()
+		defer registry.Close()
+		file := writeStableResourceFixture(t, t.TempDir(), "conflict.bin", "12345678")
+		left := makeBacking(&owner, registry, file, []StableResourceSpec{{
+			Kind: ResourceIndex, LogicalLane: "lane-a", ResourceID: "r1", DiagnosticPath: "r1",
+			Generation: 1, Frontier: DurableFrontier{Bytes: 4}, Reachability: ReachabilityIndexFile,
+			StableIdentityOverride: physID(1),
+		}})
+		right := makeBacking(&owner, registry, file, []StableResourceSpec{{
+			Kind: ResourceIndex, LogicalLane: "lane-a", ResourceID: "r1", DiagnosticPath: "r1",
+			Generation: 1, Frontier: DurableFrontier{Bytes: 8}, Reachability: ReachabilityIndexFile,
+			StableIdentityOverride: physID(2),
+		}})
+		merged, err := rebuildOwnedResourceKindCollision(left, right, &owner)
+		if !errors.Is(err, ErrResourceConflict) || merged != nil {
+			t.Fatalf("expected ErrResourceConflict, got merged=%v err=%v", merged, err)
+		}
+		left.release()
+		right.release()
+		if owner.Bytes() != 0 || registry.Stats().ActivePins != 0 {
+			t.Fatalf("leak after logical conflict: bytes=%d pins=%d", owner.Bytes(), registry.Stats().ActivePins)
+		}
+	})
+
+	t.Run("coalesce_updates_logical_index_and_detects_new_key_conflict", func(t *testing.T) {
+		var owner retainedalloc.Owner
+		owner.Initialize(0)
+		registry := NewIdentityPinRegistry()
+		defer registry.Close()
+		file := writeStableResourceFixture(t, t.TempDir(), "shift.bin", "12345678")
+		// Left has physID(1) at lane "z". Right coalesces physID(1) with lane "a"
+		// (moving canonical logical key from "z" -> "a"), then introduces physID(2)
+		// at lane "z" (must succeed because "z" was deleted from logical index!).
+		left := makeBacking(&owner, registry, file, []StableResourceSpec{{
+			Kind: ResourceIndex, LogicalLane: "z", ResourceID: "r1", DiagnosticPath: "r1",
+			Generation: 1, Frontier: DurableFrontier{Bytes: 4}, Reachability: ReachabilityIndexFile,
+			StableIdentityOverride: physID(1),
+		}})
+		right := makeBacking(&owner, registry, file, []StableResourceSpec{
+			{
+				Kind: ResourceIndex, LogicalLane: "a", ResourceID: "r1", DiagnosticPath: "r1",
+				Generation: 1, Frontier: DurableFrontier{Bytes: 8}, Reachability: ReachabilityIndexFile,
+				StableIdentityOverride: physID(1),
+			},
+			{
+				Kind: ResourceIndex, LogicalLane: "z", ResourceID: "r1", DiagnosticPath: "r1",
+				Generation: 1, Frontier: DurableFrontier{Bytes: 8}, Reachability: ReachabilityIndexFile,
+				StableIdentityOverride: physID(2),
+			},
+		})
+		merged, err := rebuildOwnedResourceKindCollision(left, right, &owner)
+		if err != nil {
+			t.Fatalf("unexpected error after logical key shift: %v", err)
+		}
+		if got := merged.get(ResourceIndex).count; got != 2 {
+			t.Fatalf("expected 2 entries, got %d", got)
+		}
+		// Now merging a different physical identity at the new canonical lane "a" must conflict.
+		conflictRight := makeBacking(&owner, registry, file, []StableResourceSpec{{
+			Kind: ResourceIndex, LogicalLane: "a", ResourceID: "r1", DiagnosticPath: "r1",
+			Generation: 1, Frontier: DurableFrontier{Bytes: 8}, Reachability: ReachabilityIndexFile,
+			StableIdentityOverride: physID(3),
+		}})
+		bad, err := rebuildOwnedResourceKindCollision(merged, conflictRight, &owner)
+		if !errors.Is(err, ErrResourceConflict) || bad != nil {
+			t.Fatalf("expected ErrResourceConflict on shifted logical key, got bad=%v err=%v", bad, err)
+		}
+		conflictRight.release()
+		merged.release()
+		left.release()
+		right.release()
+		if owner.Bytes() != 0 || registry.Stats().ActivePins != 0 {
+			t.Fatalf("leak after logical shift test: bytes=%d pins=%d", owner.Bytes(), registry.Stats().ActivePins)
+		}
+	})
+
+	t.Run("immutable_multi_generation_and_digest_conflict", func(t *testing.T) {
+		var owner retainedalloc.Owner
+		owner.Initialize(0)
+		registry := NewIdentityPinRegistry()
+		defer registry.Close()
+		file := writeStableResourceFixture(t, t.TempDir(), "pack.bin", "12345678")
+		digestA := [32]byte{1}
+		digestB := [32]byte{2}
+		left := makeBacking(&owner, registry, file, []StableResourceSpec{{
+			Kind: ResourceOuterLeafPack, LogicalLane: "packs", ResourceID: "p1", DiagnosticPath: "p1",
+			Generation: 1, Frontier: DurableFrontier{Bytes: 4}, Digest: digestA,
+			Reachability: ReachabilityOuterLeafPackedPointer, StableIdentityOverride: physID(10),
+		}})
+		// Same physical identity, different generation, same digest -> kept separate (count == 2).
+		rightGen2 := makeBacking(&owner, registry, file, []StableResourceSpec{{
+			Kind: ResourceOuterLeafPack, LogicalLane: "packs", ResourceID: "p2", DiagnosticPath: "p2",
+			Generation: 2, Frontier: DurableFrontier{Bytes: 4}, Digest: digestA,
+			Reachability: ReachabilityOuterLeafPackedPointer, StableIdentityOverride: physID(10),
+		}})
+		merged, err := rebuildOwnedResourceKindCollision(left, rightGen2, &owner)
+		if err != nil {
+			t.Fatalf("multi-generation immutable failed: %v", err)
+		}
+		if got := merged.get(ResourceOuterLeafPack).count; got != 2 {
+			t.Fatalf("expected 2 generations kept separate, got %d", got)
+		}
+		// Same physical identity, different generation, conflicting digest -> ErrResourceConflict.
+		rightBadDigest := makeBacking(&owner, registry, file, []StableResourceSpec{{
+			Kind: ResourceOuterLeafPack, LogicalLane: "packs", ResourceID: "p3", DiagnosticPath: "p3",
+			Generation: 3, Frontier: DurableFrontier{Bytes: 4}, Digest: digestB,
+			Reachability: ReachabilityOuterLeafPackedPointer, StableIdentityOverride: physID(10),
+		}})
+		bad, err := rebuildOwnedResourceKindCollision(merged, rightBadDigest, &owner)
+		if !errors.Is(err, ErrResourceConflict) || bad != nil {
+			t.Fatalf("expected ErrResourceConflict for immutable digest mismatch, got bad=%v err=%v", bad, err)
+		}
+		rightBadDigest.release()
+		merged.release()
+		rightGen2.release()
+		left.release()
+		if owner.Bytes() != 0 || registry.Stats().ActivePins != 0 {
+			t.Fatalf("leak after immutable test: bytes=%d pins=%d", owner.Bytes(), registry.Stats().ActivePins)
+		}
+	})
+}
+
+func buildOwnedBenchKindBacking(b *testing.B, owner *retainedalloc.Owner, registry *IdentityPinRegistry, file *os.File, ids []uint64, lanePrefix string, frontierBytes uint64) *resourceKindBacking {
+	b.Helper()
+	var view stableResourceKindView
+	for _, id := range ids {
+		var objectID [16]byte
+		binary.LittleEndian.PutUint64(objectID[:], id)
+		identity := StableIdentity{Platform: "bench-coalesce", ObjectID: objectID}
+		if err := registry.Observe(identity); err != nil {
+			b.Fatal(err)
+		}
+		b.Cleanup(func() { _ = registry.Unobserve(identity) })
+		token, err := NewStableResourceToken(StableResourceSpec{
+			MetadataOwner:          owner,
+			PinRegistry:            registry,
+			Kind:                   ResourceIndex,
+			LogicalLane:            fmt.Sprintf("%s-%d", lanePrefix, id),
+			ResourceID:             fmt.Sprintf("index-%d.db", id),
+			DiagnosticPath:         "index.db",
+			Generation:             1,
+			File:                   file,
+			Frontier:               DurableFrontier{Bytes: frontierBytes},
+			Reachability:           ReachabilityIndexFile,
+			StableIdentityOverride: identity,
+		})
+		if err != nil {
+			b.Fatal(err)
+		}
+		backing, err := newOwnedResourceEntry(owner, token)
+		if err != nil {
+			token.Release()
+			b.Fatal(err)
+		}
+		if err = token.claim(ResourceOwnerShared); err != nil {
+			backing.release()
+			token.Release()
+			b.Fatal(err)
+		}
+		leaf, err := appendOwnedResourceEntryToView(&view, backing, owner)
+		if err != nil {
+			backing.release()
+			b.Fatal(err)
+		}
+		leaf.entries = backing.entries[:1:1]
+		backing.release()
+	}
+	kinds, err := newResourceKindBacking(owner, []resourceKindCell{{kind: ResourceIndex, view: view}})
+	if err != nil {
+		releaseStableResourceKindView(view)
+		b.Fatal(err)
+	}
+	return kinds
+}
+
+func BenchmarkRebuildOwnedResourceKindCollision(b *testing.B) {
+	for _, n := range []int{64, 256, 1024} {
+		b.Run(fmt.Sprintf("N=%d", n), func(b *testing.B) {
+			var owner retainedalloc.Owner
+			owner.Initialize(0)
+			registry := NewIdentityPinRegistry()
+			defer registry.Close()
+			file := writeStableResourceFixture(b, b.TempDir(), "bench.bin", "12345678")
+			leftIDs := make([]uint64, n)
+			for i := range leftIDs {
+				leftIDs[i] = uint64(i + 1)
+			}
+			// Half of right coalesces with left (same physical identity, different lane),
+			// half introduces new distinct physical identities.
+			rightCount := n
+			rightIDs := make([]uint64, rightCount)
+			for i := 0; i < rightCount/2; i++ {
+				rightIDs[i] = uint64(i + 1)
+			}
+			for i := rightCount / 2; i < rightCount; i++ {
+				rightIDs[i] = uint64(n + i + 1)
+			}
+			left := buildOwnedBenchKindBacking(b, &owner, registry, file, leftIDs, "left", 4)
+			defer left.release()
+			right := buildOwnedBenchKindBacking(b, &owner, registry, file, rightIDs, "right", 8)
+			defer right.release()
+			beforeBytes := owner.Bytes()
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				merged, err := rebuildOwnedResourceKindCollision(left, right, &owner)
+				if err != nil {
+					b.Fatal(err)
+				}
+				merged.release()
+			}
+			b.StopTimer()
+			if owner.Bytes() != beforeBytes {
+				b.Fatalf("owner bytes leaked: got %d want %d", owner.Bytes(), beforeBytes)
+			}
+		})
 	}
 }
