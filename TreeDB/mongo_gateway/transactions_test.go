@@ -776,3 +776,168 @@ func TestMongoTxn_UpsertDuplicateKeyReturns11000(t *testing.T) {
 	})
 	assertCommandErrorCode(t, commitResp, mongoTxnCodeDuplicateKey, "DuplicateKey")
 }
+
+func TestMongoTxn_FindAndAggregateGetMoreBatchSize(t *testing.T) {
+	server := newMongoCompatibilityMatrixServer(t)
+
+	batchDocs := func(resp bson.Raw, field string) []bson.Raw {
+		t.Helper()
+		arr, ok := resp.Lookup("cursor", field).ArrayOK()
+		if !ok {
+			t.Fatalf("missing cursor.%s: %v", field, resp)
+		}
+		vals, err := arr.Values()
+		if err != nil {
+			t.Fatalf("cursor.%s values: %v", field, err)
+		}
+		out := make([]bson.Raw, 0, len(vals))
+		for _, v := range vals {
+			doc, ok := v.DocumentOK()
+			if !ok {
+				t.Fatalf("cursor.%s element is not a document: %v", field, v)
+			}
+			out = append(out, doc)
+		}
+		return out
+	}
+
+	// Seed 3 documents so batchSize: 1 requires multiple getMore calls.
+	seedResp := serveCommand(t, server, 1, bson.D{
+		{Key: "insert", Value: "items"},
+		{Key: "documents", Value: bson.A{
+			bson.D{{Key: "_id", Value: "a"}, {Key: "n", Value: int32(1)}},
+			bson.D{{Key: "_id", Value: "b"}, {Key: "n", Value: int32(2)}},
+			bson.D{{Key: "_id", Value: "c"}, {Key: "n", Value: int32(3)}},
+		}},
+		{Key: "$db", Value: "app"},
+	})
+	if okVal, _ := seedResp.Lookup("ok").DoubleOK(); okVal != 1 {
+		t.Fatalf("seed insert failed: %v", seedResp)
+	}
+
+	lsid := makeTestLSID(0x91)
+	txnNum := int64(1)
+
+	// 1. Transactional find with batchSize: 1 + getMore.
+	findResp := serveCommand(t, server, 1, bson.D{
+		{Key: "find", Value: "items"},
+		{Key: "sort", Value: bson.D{{Key: "_id", Value: int32(1)}}},
+		{Key: "batchSize", Value: int32(1)},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: txnNum},
+		{Key: "startTransaction", Value: true},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "app"},
+	})
+	if okVal, _ := findResp.Lookup("ok").DoubleOK(); okVal != 1 {
+		t.Fatalf("txn find failed: %v", findResp)
+	}
+	findCursor, ok := findResp.Lookup("cursor").DocumentOK()
+	if !ok {
+		t.Fatalf("missing cursor in txn find response: %v", findResp)
+	}
+	findCursorID, _ := findCursor.Lookup("id").Int64OK()
+	if findCursorID == 0 {
+		t.Fatalf("expected non-zero cursor id for find batchSize=1")
+	}
+	var findIDs []string
+	for _, doc := range batchDocs(findResp, "firstBatch") {
+		id, _ := doc.Lookup("_id").StringValueOK()
+		findIDs = append(findIDs, id)
+	}
+	if len(findIDs) != 1 || findIDs[0] != "a" {
+		t.Fatalf("find firstBatch IDs = %v, want [a]", findIDs)
+	}
+
+	for findCursorID != 0 {
+		gmResp := serveCommand(t, server, 1, bson.D{
+			{Key: "getMore", Value: findCursorID},
+			{Key: "collection", Value: "items"},
+			{Key: "batchSize", Value: int32(1)},
+			{Key: "lsid", Value: lsid},
+			{Key: "txnNumber", Value: txnNum},
+			{Key: "autocommit", Value: false},
+			{Key: "$db", Value: "app"},
+		})
+		if okVal, _ := gmResp.Lookup("ok").DoubleOK(); okVal != 1 {
+			t.Fatalf("txn find getMore failed: %v", gmResp)
+		}
+		for _, doc := range batchDocs(gmResp, "nextBatch") {
+			id, _ := doc.Lookup("_id").StringValueOK()
+			findIDs = append(findIDs, id)
+		}
+		gmCursor, _ := gmResp.Lookup("cursor").DocumentOK()
+		findCursorID, _ = gmCursor.Lookup("id").Int64OK()
+	}
+	if len(findIDs) != 3 || findIDs[0] != "a" || findIDs[1] != "b" || findIDs[2] != "c" {
+		t.Fatalf("txn find+getMore IDs = %v, want [a b c]", findIDs)
+	}
+
+	// 2. Transactional aggregate with cursor: {batchSize: 1} + getMore.
+	aggResp := serveCommand(t, server, 1, bson.D{
+		{Key: "aggregate", Value: "items"},
+		{Key: "pipeline", Value: bson.A{
+			bson.D{{Key: "$sort", Value: bson.D{{Key: "_id", Value: int32(1)}}}},
+		}},
+		{Key: "cursor", Value: bson.D{{Key: "batchSize", Value: int32(1)}}},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: txnNum},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "app"},
+	})
+	if okVal, _ := aggResp.Lookup("ok").DoubleOK(); okVal != 1 {
+		t.Fatalf("txn aggregate failed: %v", aggResp)
+	}
+	aggCursor, ok := aggResp.Lookup("cursor").DocumentOK()
+	if !ok {
+		t.Fatalf("missing cursor in txn aggregate response: %v", aggResp)
+	}
+	aggCursorID, _ := aggCursor.Lookup("id").Int64OK()
+	if aggCursorID == 0 {
+		t.Fatalf("expected non-zero cursor id for aggregate cursor.batchSize=1")
+	}
+	var aggIDs []string
+	for _, doc := range batchDocs(aggResp, "firstBatch") {
+		id, _ := doc.Lookup("_id").StringValueOK()
+		aggIDs = append(aggIDs, id)
+	}
+	if len(aggIDs) != 1 || aggIDs[0] != "a" {
+		t.Fatalf("aggregate firstBatch IDs = %v, want [a]", aggIDs)
+	}
+
+	for aggCursorID != 0 {
+		gmResp := serveCommand(t, server, 1, bson.D{
+			{Key: "getMore", Value: aggCursorID},
+			{Key: "collection", Value: "items"},
+			{Key: "batchSize", Value: int32(1)},
+			{Key: "lsid", Value: lsid},
+			{Key: "txnNumber", Value: txnNum},
+			{Key: "autocommit", Value: false},
+			{Key: "$db", Value: "app"},
+		})
+		if okVal, _ := gmResp.Lookup("ok").DoubleOK(); okVal != 1 {
+			t.Fatalf("txn aggregate getMore failed: %v", gmResp)
+		}
+		for _, doc := range batchDocs(gmResp, "nextBatch") {
+			id, _ := doc.Lookup("_id").StringValueOK()
+			aggIDs = append(aggIDs, id)
+		}
+		gmCursor, _ := gmResp.Lookup("cursor").DocumentOK()
+		aggCursorID, _ = gmCursor.Lookup("id").Int64OK()
+	}
+	if len(aggIDs) != 3 || aggIDs[0] != "a" || aggIDs[1] != "b" || aggIDs[2] != "c" {
+		t.Fatalf("txn aggregate+getMore IDs = %v, want [a b c]", aggIDs)
+	}
+
+	// Commit transaction cleanly.
+	commitResp := serveCommand(t, server, 1, bson.D{
+		{Key: "commitTransaction", Value: int32(1)},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: txnNum},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "app"},
+	})
+	if okVal, _ := commitResp.Lookup("ok").DoubleOK(); okVal != 1 {
+		t.Fatalf("commitTransaction failed: %v", commitResp)
+	}
+}

@@ -225,7 +225,7 @@ type mongoTxnHeader struct {
 // inside a standalone multi-document transaction.
 func isSupportedStandaloneTxnCommand(commandName string) bool {
 	switch commandName {
-	case "find", "insert", "update", "delete", "findAndModify", "aggregate":
+	case "find", "getMore", "insert", "update", "delete", "findAndModify", "aggregate":
 		return true
 	default:
 		return false
@@ -532,6 +532,9 @@ func (s *Server) dispatchTransactionalCommand(ctx context.Context, name string, 
 	if err != nil {
 		return commandError(commandCodeBadValue, "BadValue", err.Error())
 	}
+	if name == "getMore" && hdr.startTransaction {
+		return commandError(commandCodeBadValue, "BadValue", "getMore cannot specify startTransaction")
+	}
 	entry, errDoc, err := s.acquireTxnForCommand(hdr)
 	if err != nil || errDoc != nil {
 		return errDoc, err
@@ -546,6 +549,8 @@ func (s *Server) dispatchTransactionalCommand(ctx context.Context, name string, 
 	switch name {
 	case "find":
 		return s.txnFindResponse(entry.tx, command, cursorOwner)
+	case "getMore":
+		return s.getMoreResponse(command, cursorOwner)
 	case "insert":
 		resp, aborted, err := s.txnInsertResponse(entry.tx, command, sequences)
 		if aborted {
@@ -567,7 +572,7 @@ func (s *Server) dispatchTransactionalCommand(ctx context.Context, name string, 
 	case "findAndModify":
 		return s.txnFindAndModifyResponse(entry.tx, command)
 	case "aggregate":
-		return s.txnAggregateResponse(entry.tx, command)
+		return s.txnAggregateResponse(entry.tx, command, cursorOwner)
 	default:
 		return commandError(commandCodeBadValue, "BadValue", "Mongo gateway "+name+" does not support transactions")
 	}
@@ -1254,7 +1259,7 @@ func (s *Server) txnFindAndModifyResponse(tx *collections.Transaction, command w
 	})
 }
 
-func (s *Server) txnAggregateResponse(tx *collections.Transaction, command wire.Document) (wire.Document, error) {
+func (s *Server) txnAggregateResponse(tx *collections.Transaction, command wire.Document, cursorOwner int64) (wire.Document, error) {
 	collection, err := commandString(command, "aggregate")
 	if err != nil {
 		return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
@@ -1270,6 +1275,20 @@ func (s *Server) txnAggregateResponse(tx *collections.Transaction, command wire.
 	pipeline, err := commandDocumentArray(command, "pipeline")
 	if err != nil {
 		return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
+	}
+	cursor, err := requiredDocumentField(command, "cursor")
+	if err != nil {
+		return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
+	}
+	if err := validateAggregateCursor(cursor); err != nil {
+		return commandError(commandCodeBadValue, "BadValue", err.Error())
+	}
+	batchSize, batchSizeSet, err := optionalInt32FieldWithPresence(cursor, "batchSize")
+	if err != nil {
+		return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
+	}
+	if _, err := normalizeBatchSize(int(batchSize), batchSizeSet, defaultCursorBatchSize); err != nil {
+		return commandError(commandCodeBadValue, "BadValue", err.Error())
 	}
 	stages, err := parseAggregateStages(pipeline)
 	if err != nil {
@@ -1287,5 +1306,10 @@ func (s *Server) txnAggregateResponse(tx *collections.Transaction, command wire.
 	if err != nil {
 		return commandError(commandCodeBadValue, "BadValue", err.Error())
 	}
-	return marshalCursorDocumentsResponseWithID(db+"."+collection, 0, "firstBatch", resultDocs)
+	ns := db + "." + collection
+	cursorID, firstBatch, err := s.openCursor(ns, resultDocs, compiledProjection{}, int(batchSize), batchSizeSet, defaultCursorBatchSize, cursorOwner)
+	if err != nil {
+		return commandError(commandCodeBadValue, "BadValue", err.Error())
+	}
+	return marshalCursorResponseWithID(ns, cursorID, "firstBatch", firstBatch)
 }

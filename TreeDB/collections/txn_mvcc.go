@@ -667,6 +667,12 @@ func (tx *Transaction) ensureCollectionLocked(name string) (*txnCollectionState,
 		}
 		return nil, fmt.Errorf("%w: collection %q uses retained columnar storage not yet supported in multi-document transactions", ErrTxnUnsupportedSchema, name)
 	}
+	if (view != nil && view.catalog != nil && len(view.catalog.rootOverlays) > 0) || collectionMetaUsesIndexedOverlayRoots(meta) {
+		if view != nil {
+			_ = view.Close()
+		}
+		return nil, fmt.Errorf("%w: collection %q uses buffered indexed overlay roots not yet supported in multi-document transactions", ErrTxnUnsupportedSchema, name)
+	}
 	st := &txnCollectionState{
 		name: name,
 		col:  col,
@@ -1148,6 +1154,9 @@ func (tx *Transaction) commitLegacyLocked(ctx context.Context) error {
 		}
 		if cat == nil {
 			return ErrCollectionNotFound
+		}
+		if len(cat.rootOverlays) > 0 || collectionMetaUsesIndexedOverlayRoots(cat.meta) {
+			return fmt.Errorf("%w: collection %q uses buffered indexed overlay roots not yet supported in legacy multi-document transactions", ErrTxnUnsupportedSchema, colName)
 		}
 		liveCatalogs[colName] = cat
 

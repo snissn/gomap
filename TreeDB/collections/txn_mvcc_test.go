@@ -953,3 +953,54 @@ func TestCollectionTxn_UpdateTrackReadSetMissingAndUnchanged(t *testing.T) {
 		t.Fatalf("tx2.Commit after concurrent replace of unchanged key = %v, want ErrTxnConflict", err)
 	}
 }
+
+func TestCollectionTxn_RejectsBufferedIndexedOverlayRoots(t *testing.T) {
+	_, mgr, _ := openTxnTestManager(t)
+
+	meta := &CollectionMeta{
+		Name: "overlay_items",
+		Options: CollectionOptions{
+			DocumentFormat:                   DocumentFormatJSON,
+			BufferedIndexedWrites:            true,
+			BufferedIndexedOverlayRoots:      true,
+			BufferedIndexedWriteMaxDocuments: 1,
+			BufferedIndexedWriteMaxRootRuns:  1,
+			DisableBufferedIndexedAsyncFlush: true,
+		},
+		Indexes: []IndexDefinition{
+			{Name: "tag_idx", Field: "tag", ValueType: IndexValueString},
+		},
+	}
+	if _, err := mgr.CreateCollection(meta); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("overlay_items")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	if _, err := col.Insert([]byte("k1"), []byte(`{"tag":"a","v":1}`)); err != nil {
+		t.Fatalf("Insert k1: %v", err)
+	}
+	if err := col.flushBufferedWrites(); err != nil {
+		t.Fatalf("FlushBufferedWrites: %v", err)
+	}
+
+	tx, err := mgr.BeginTransaction(TransactionOptions{})
+	if err != nil {
+		t.Fatalf("BeginTransaction: %v", err)
+	}
+	defer func() { _ = tx.Abort() }()
+
+	if _, err := tx.Insert("overlay_items", []byte("k2"), []byte(`{"tag":"b","v":2}`)); !errors.Is(err, ErrTxnUnsupportedSchema) {
+		t.Fatalf("tx.Insert on overlay collection = %v, want ErrTxnUnsupportedSchema", err)
+	}
+
+	// Verify the existing overlay document is still intact.
+	got, err := col.Get([]byte("k1"))
+	if err != nil {
+		t.Fatalf("col.Get(k1) after rejected txn: %v", err)
+	}
+	if string(got) != `{"tag":"a","v":1}` {
+		t.Fatalf("col.Get(k1) = %s, want %s", got, `{"tag":"a","v":1}`)
+	}
+}
