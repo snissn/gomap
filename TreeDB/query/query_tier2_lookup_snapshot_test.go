@@ -846,3 +846,126 @@ func TestTier2ReviewRound4_Decimal128Lookup_ElemMatchArg_RawTypeBinding_TopN_JSO
 		}
 	})
 }
+
+func TestMongoTier2RawBSON_ScalarElemMatchDecimal128AndSignedIndex(t *testing.T) {
+	mgr, cleanup := openTestManager(t)
+	defer cleanup()
+
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "r53_bson",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("r53_bson")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+
+	dec10, err := bson.ParseDecimal128("10")
+	if err != nil {
+		t.Fatalf("ParseDecimal128(10): %v", err)
+	}
+	dec11, err := bson.ParseDecimal128("11")
+	if err != nil {
+		t.Fatalf("ParseDecimal128(11): %v", err)
+	}
+	raw1, err := bson.Marshal(bson.D{{Key: "_id", Value: "d1"}, {Key: "a", Value: bson.A{dec10}}})
+	if err != nil {
+		t.Fatalf("Marshal d1: %v", err)
+	}
+	raw2, err := bson.Marshal(bson.D{{Key: "_id", Value: "d2"}, {Key: "a", Value: bson.A{dec11}}})
+	if err != nil {
+		t.Fatalf("Marshal d2: %v", err)
+	}
+	raw3, err := bson.Marshal(bson.D{{Key: "_id", Value: "d3"}, {Key: "a", Value: bson.A{int32(10)}}})
+	if err != nil {
+		t.Fatalf("Marshal d3: %v", err)
+	}
+	for id, raw := range map[string][]byte{"d1": raw1, "d2": raw2, "d3": raw3} {
+		if _, err := col.Insert([]byte(id), raw); err != nil {
+			t.Fatalf("Insert %s: %v", id, err)
+		}
+	}
+
+	t.Run("ScalarElemMatchDecimal128Mod", func(t *testing.T) {
+		pred := query.Call("MONGO_MOD", query.Field("$elem"), query.Lit(query.Int64Value(5)), query.Lit(query.Int64Value(0)), query.Lit(query.BoolValue(true)))
+		cp, err := query.Compile(col, mgr, query.QueryPlan{
+			CollectionName: "r53_bson",
+			Filter:         query.Call("MONGO_ELEM_MATCH", query.Field("a"), pred, query.Lit(query.BoolValue(false))),
+			OrderBy:        []query.OrderBySpec{{Field: "_id"}},
+			Limit:          5,
+			PostProject:    []query.NamedExpr{{Name: "_id", Expr: query.Field("_id")}},
+		}, query.QueryOptions{NullSemantics: query.NullSemanticsMongo})
+		if err != nil {
+			t.Fatalf("Compile: %v", err)
+		}
+		res, err := cp.Execute(context.Background())
+		if err != nil {
+			t.Fatalf("Execute: %v", err)
+		}
+		if len(res.Rows) != 2 || res.Rows[0].Values[0].AsString() != "d1" || res.Rows[1].Values[0].AsString() != "d3" {
+			t.Fatalf("got %v, want [d1 d3]", res.Rows)
+		}
+	})
+
+	t.Run("RejectSignedArrayIndex", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			filter *query.Expr
+			want   int
+		}{
+			{
+				name:   "type_plus0",
+				filter: query.Call("MONGO_TYPE", query.Call("MONGO_PATH", query.Field("_doc"), query.Lit(query.StringValue("a.+0"))), query.Lit(query.StringValue("int"))),
+				want:   0,
+			},
+			{
+				name:   "type_minus0",
+				filter: query.Call("MONGO_TYPE", query.Call("MONGO_PATH", query.Field("_doc"), query.Lit(query.StringValue("a.-0"))), query.Lit(query.StringValue("int"))),
+				want:   0,
+			},
+			{
+				name:   "mod_minus0",
+				filter: query.Call("MONGO_MOD", query.Call("MONGO_PATH", query.Field("_doc"), query.Lit(query.StringValue("a.-0"))), query.Lit(query.Int64Value(5)), query.Lit(query.Int64Value(0))),
+				want:   0,
+			},
+			{
+				name:   "mod_plus0",
+				filter: query.Call("MONGO_MOD", query.Call("MONGO_PATH", query.Field("_doc"), query.Lit(query.StringValue("a.+0"))), query.Lit(query.Int64Value(5)), query.Lit(query.Int64Value(0))),
+				want:   0,
+			},
+			{
+				name:   "type_0",
+				filter: query.Call("MONGO_TYPE", query.Call("MONGO_PATH", query.Field("_doc"), query.Lit(query.StringValue("a.0"))), query.Lit(query.StringValue("int"))),
+				want:   1,
+			},
+			{
+				name:   "mod_0",
+				filter: query.Call("MONGO_MOD", query.Call("MONGO_PATH", query.Field("_doc"), query.Lit(query.StringValue("a.0"))), query.Lit(query.Int64Value(5)), query.Lit(query.Int64Value(0))),
+				want:   2,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				cp, err := query.Compile(col, mgr, query.QueryPlan{
+					CollectionName: "r53_bson",
+					Filter:         tc.filter,
+					OrderBy:        []query.OrderBySpec{{Field: "_id"}},
+					Limit:          5,
+					PostProject:    []query.NamedExpr{{Name: "_id", Expr: query.Field("_id")}},
+				}, query.QueryOptions{NullSemantics: query.NullSemanticsMongo})
+				if err != nil {
+					t.Fatalf("Compile: %v", err)
+				}
+				res, err := cp.Execute(context.Background())
+				if err != nil {
+					t.Fatalf("Execute: %v", err)
+				}
+				if len(res.Rows) != tc.want {
+					t.Fatalf("got %d rows (%v), want %d", len(res.Rows), res.Rows, tc.want)
+				}
+			})
+		}
+	})
+}

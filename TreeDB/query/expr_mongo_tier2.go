@@ -416,7 +416,7 @@ func (ce *CompiledExpr) evalMongoElemMatch(tuple []Value, meta RowMeta, arena *B
 	if len(ce.args) < 2 {
 		return BoolValue(false), nil
 	}
-	if ce.mongoElemDocOnly && len(ce.mongoRawSegs) > 0 && meta.DocFormat == collections.DocumentFormatBSON && len(meta.Document) > 0 {
+	if len(ce.mongoRawSegs) > 0 && meta.DocFormat == collections.DocumentFormatBSON && len(meta.Document) > 0 {
 		rv, found := lookupRawBSONValueBySegs(bsoncore.Document(meta.Document), ce.mongoRawSegs)
 		if !found || rv.Type != bsoncore.TypeArray {
 			return BoolValue(false), nil
@@ -432,15 +432,43 @@ func (ce *CompiledExpr) evalMongoElemMatch(tuple []Value, meta RowMeta, arena *B
 		elemPred := ce.args[1]
 		var elemTuple [1]Value
 		var elemMeta RowMeta
+		if ce.mongoElemDocOnly {
+			for _, elem := range vals {
+				if elem.Type != bsoncore.TypeEmbeddedDocument {
+					continue
+				}
+				objVal, err := bsonCoreDocToQueryObjectFiltered(bsoncore.Document(elem.Data), ce.mongoElemKeys, arena)
+				if err != nil {
+					return Value{}, err
+				}
+				elemTuple[0] = objVal
+				matched, err := elemPred.EvalBool(elemTuple[:], elemMeta, arena, NullSemanticsMongo)
+				if err != nil {
+					return Value{}, err
+				}
+				if matched {
+					return BoolValue(true), nil
+				}
+			}
+			return BoolValue(false), nil
+		}
+		var elemDocBuf []byte
 		for _, elem := range vals {
-			if elem.Type != bsoncore.TypeEmbeddedDocument {
-				continue
+			idx, elemDoc := bsoncore.AppendDocumentStart(elemDocBuf[:0])
+			elemDoc = bsoncore.AppendValueElement(elemDoc, "$elem", elem)
+			elemDoc, _ = bsoncore.AppendDocumentEnd(elemDoc, idx)
+			elemDocBuf = elemDoc
+			elemMeta = RowMeta{
+				Document:  elemDoc,
+				DocFormat: collections.DocumentFormatBSON,
 			}
-			objVal, err := bsonCoreDocToQueryObjectFiltered(bsoncore.Document(elem.Data), ce.mongoElemKeys, arena)
-			if err != nil {
-				return Value{}, err
+			if ce.mongoElemNeedsTuple {
+				qv, err := bsonCoreValueToQueryValueOpts(elem, arena, true)
+				if err != nil {
+					return Value{}, err
+				}
+				elemTuple[0] = qv
 			}
-			elemTuple[0] = objVal
 			matched, err := elemPred.EvalBool(elemTuple[:], elemMeta, arena, NullSemanticsMongo)
 			if err != nil {
 				return Value{}, err
@@ -523,7 +551,7 @@ func rawBSONValueDescentMatchesTypeMask(rv bsoncore.Value, segs []string, mask u
 		return rawBSONSegmentsMatchTypeMask(bsoncore.Document(rv.Data), segs, mask)
 	case bsoncore.TypeArray:
 		arr := bsoncore.Array(rv.Data)
-		if idx, err := strconv.Atoi(segs[0]); err == nil && idx >= 0 {
+		if idx, ok := mongoDottedArrayIndex(segs[0]); ok {
 			elem, err := arr.IndexErr(uint(idx))
 			if err != nil {
 				return false, false
@@ -594,18 +622,87 @@ func mongoModUsesRawBSON(e *Expr) bool {
 	return false
 }
 
-func mongoDocElemMatchUsesRawBSON(e *Expr, params []Value) bool {
-	if e == nil || e.Kind != ExprFunc || len(e.Args) != 3 {
+func mongoElemMatchUsesRawBSON(e *Expr, params []Value) bool {
+	if e == nil || e.Kind != ExprFunc || (len(e.Args) != 2 && len(e.Args) != 3) {
 		return false
 	}
 	if !isMongoElemMatchFuncName(e.FuncName) {
 		return false
 	}
-	modeVal, ok := resolveLiteralOrParam(e.Args[2], params)
-	if !ok || modeVal.Kind != KindBool || !modeVal.Bool {
-		return false
+	if len(e.Args) == 3 {
+		modeVal, ok := resolveLiteralOrParam(e.Args[2], params)
+		if !ok || modeVal.Kind != KindBool {
+			return false
+		}
 	}
 	return e.Args[0] != nil && e.Args[0].Kind == ExprFieldRef && isMongoRawTargetField(e.Args[0].Path)
+}
+
+func compiledExprUsesSlot0(ce *CompiledExpr) bool {
+	if ce == nil {
+		return false
+	}
+	switch ce.kind {
+	case ExprFieldRef:
+		return ce.slotIdx == 0
+	case ExprBinary:
+		return compiledExprUsesSlot0(ce.left) || compiledExprUsesSlot0(ce.right)
+	case ExprUnary, ExprInList, ExprLike, ExprRegex:
+		return compiledExprUsesSlot0(ce.child)
+	case ExprFunc:
+		switch ce.fn {
+		case fnMongoMod:
+			if len(ce.mongoRawSegs) > 0 {
+				if !ce.hasConstMod {
+					for _, a := range ce.args[1:] {
+						if compiledExprUsesSlot0(a) {
+							return true
+						}
+					}
+				}
+				return false
+			}
+		case fnMongoType:
+			if len(ce.mongoRawSegs) > 0 {
+				if len(ce.args) > 1 && compiledExprUsesSlot0(ce.args[1]) {
+					return true
+				}
+				return false
+			}
+		case fnMongoElemMatch:
+			if len(ce.mongoRawSegs) > 0 {
+				return false
+			}
+			if len(ce.args) > 0 {
+				return compiledExprUsesSlot0(ce.args[0])
+			}
+			return false
+		}
+		for _, a := range ce.args {
+			if compiledExprUsesSlot0(a) {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+func mongoDottedArrayIndex(part string) (int, bool) {
+	if part == "" {
+		return 0, false
+	}
+	for i := 0; i < len(part); i++ {
+		if part[i] < '0' || part[i] > '9' {
+			return 0, false
+		}
+	}
+	idx, err := strconv.Atoi(part)
+	if err != nil {
+		return 0, false
+	}
+	return idx, true
 }
 
 func isMongoRawTargetField(path string) bool {
@@ -799,7 +896,7 @@ func rawBSONValueDescentMatchesMod(rv bsoncore.Value, segs []string, divisor, re
 		return rawBSONSegmentsMatchMod(bsoncore.Document(rv.Data), segs, divisor, remainder, scalarOnly)
 	case bsoncore.TypeArray:
 		arr := bsoncore.Array(rv.Data)
-		if idx, err := strconv.Atoi(segs[0]); err == nil && idx >= 0 {
+		if idx, ok := mongoDottedArrayIndex(segs[0]); ok {
 			elem, err := arr.IndexErr(uint(idx))
 			if err != nil {
 				return false
@@ -830,9 +927,29 @@ func lookupRawBSONValueBySegs(doc bsoncore.Document, segs []string) (bsoncore.Va
 	if len(segs) == 0 {
 		return bsoncore.Value{}, false
 	}
-	rv, err := doc.LookupErr(segs...)
+	rv, err := doc.LookupErr(segs[0])
 	if err != nil {
 		return bsoncore.Value{}, false
+	}
+	for _, seg := range segs[1:] {
+		switch rv.Type {
+		case bsoncore.TypeEmbeddedDocument:
+			rv, err = bsoncore.Document(rv.Data).LookupErr(seg)
+			if err != nil {
+				return bsoncore.Value{}, false
+			}
+		case bsoncore.TypeArray:
+			idx, ok := mongoDottedArrayIndex(seg)
+			if !ok {
+				return bsoncore.Value{}, false
+			}
+			rv, err = bsoncore.Array(rv.Data).IndexErr(uint(idx))
+			if err != nil {
+				return bsoncore.Value{}, false
+			}
+		default:
+			return bsoncore.Value{}, false
+		}
 	}
 	return rv, true
 }

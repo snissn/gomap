@@ -5055,3 +5055,127 @@ func TestMongoGatewayAggregateReviewFixesRound52(t *testing.T) {
 		t.Fatalf("expected positive float64 promotion for overflowing $add in $sum/$avg, got %+v", rows[0])
 	}
 }
+
+func TestMongoGatewayAggregateReviewFixesRound53(t *testing.T) {
+	_, client, cleanup := startOfficialDriverServerWithOptions(t, collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	t.Run("ScalarElemMatchDecimal128Mod", func(t *testing.T) {
+		coll := client.Database("r53agg").Collection("dec_em")
+		dec10, err := bson.ParseDecimal128("10")
+		if err != nil {
+			t.Fatalf("ParseDecimal128(10): %v", err)
+		}
+		dec11, err := bson.ParseDecimal128("11")
+		if err != nil {
+			t.Fatalf("ParseDecimal128(11): %v", err)
+		}
+		if _, err := coll.InsertOne(ctx, bson.D{{Key: "_id", Value: "d1"}, {Key: "a", Value: bson.A{dec10}}}); err != nil {
+			t.Fatalf("InsertOne d1: %v", err)
+		}
+		if _, err := coll.InsertOne(ctx, bson.D{{Key: "_id", Value: "d2"}, {Key: "a", Value: bson.A{dec11}}}); err != nil {
+			t.Fatalf("InsertOne d2: %v", err)
+		}
+
+		filter := bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "$mod", Value: bson.A{int32(5), int32(0)}}}}}}}
+		findCur, err := coll.Find(ctx, filter)
+		if err != nil {
+			t.Fatalf("Find: %v", err)
+		}
+		var findRows []bson.M
+		if err := findCur.All(ctx, &findRows); err != nil {
+			t.Fatalf("Find.All: %v", err)
+		}
+		if len(findRows) != 1 || findRows[0]["_id"] != "d1" {
+			t.Fatalf("Find got %+v, want [_id=d1]", findRows)
+		}
+
+		aggCur, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$match", Value: filter}},
+			{{Key: "$sort", Value: bson.D{{Key: "_id", Value: int32(1)}}}},
+			{{Key: "$limit", Value: int32(5)}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate: %v", err)
+		}
+		var aggRows []bson.M
+		if err := aggCur.All(ctx, &aggRows); err != nil {
+			t.Fatalf("Aggregate.All: %v", err)
+		}
+		if len(aggRows) != 1 || aggRows[0]["_id"] != "d1" {
+			t.Fatalf("Aggregate got %+v, want [_id=d1]", aggRows)
+		}
+
+		notFilter := bson.D{{Key: "a", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "$not", Value: bson.D{{Key: "$mod", Value: bson.A{int32(5), int32(0)}}}}}}}}}
+		notCur, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$match", Value: notFilter}},
+			{{Key: "$sort", Value: bson.D{{Key: "_id", Value: int32(1)}}}},
+			{{Key: "$limit", Value: int32(5)}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate $not $mod: %v", err)
+		}
+		var notRows []bson.M
+		if err := notCur.All(ctx, &notRows); err != nil {
+			t.Fatalf("Aggregate $not $mod All: %v", err)
+		}
+		if len(notRows) != 1 || notRows[0]["_id"] != "d2" {
+			t.Fatalf("Aggregate $not $mod got %+v, want [_id=d2]", notRows)
+		}
+	})
+
+	t.Run("RejectSignedArrayIndexInTypeAndMod", func(t *testing.T) {
+		coll := client.Database("r53agg").Collection("signed_idx")
+		if _, err := coll.InsertOne(ctx, bson.D{{Key: "_id", Value: "d1"}, {Key: "a", Value: bson.A{int32(10)}}}); err != nil {
+			t.Fatalf("InsertOne: %v", err)
+		}
+
+		cases := []struct {
+			name   string
+			filter bson.D
+			want   int
+		}{
+			{name: "type_plus0", filter: bson.D{{Key: "a.+0", Value: bson.D{{Key: "$type", Value: "int"}}}}, want: 0},
+			{name: "type_minus0", filter: bson.D{{Key: "a.-0", Value: bson.D{{Key: "$type", Value: "int"}}}}, want: 0},
+			{name: "mod_minus0", filter: bson.D{{Key: "a.-0", Value: bson.D{{Key: "$mod", Value: bson.A{int32(5), int32(0)}}}}}, want: 0},
+			{name: "mod_plus0", filter: bson.D{{Key: "a.+0", Value: bson.D{{Key: "$mod", Value: bson.A{int32(5), int32(0)}}}}}, want: 0},
+			{name: "type_0", filter: bson.D{{Key: "a.0", Value: bson.D{{Key: "$type", Value: "int"}}}}, want: 1},
+			{name: "mod_0", filter: bson.D{{Key: "a.0", Value: bson.D{{Key: "$mod", Value: bson.A{int32(5), int32(0)}}}}}, want: 1},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				findCur, err := coll.Find(ctx, tc.filter)
+				if err != nil {
+					t.Fatalf("Find: %v", err)
+				}
+				var findRows []bson.M
+				if err := findCur.All(ctx, &findRows); err != nil {
+					t.Fatalf("Find.All: %v", err)
+				}
+				if len(findRows) != tc.want {
+					t.Fatalf("Find got %d rows, want %d", len(findRows), tc.want)
+				}
+
+				aggCur, err := coll.Aggregate(ctx, mongo.Pipeline{
+					{{Key: "$match", Value: tc.filter}},
+					{{Key: "$sort", Value: bson.D{{Key: "_id", Value: int32(1)}}}},
+					{{Key: "$limit", Value: int32(5)}},
+				})
+				if err != nil {
+					t.Fatalf("Aggregate: %v", err)
+				}
+				var aggRows []bson.M
+				if err := aggCur.All(ctx, &aggRows); err != nil {
+					t.Fatalf("Aggregate.All: %v", err)
+				}
+				if len(aggRows) != tc.want {
+					t.Fatalf("Aggregate got %d rows (%+v), want %d", len(aggRows), aggRows, tc.want)
+				}
+			})
+		}
+	})
+}

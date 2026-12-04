@@ -337,42 +337,43 @@ func lookupFuncID(name string) (funcID, bool) {
 
 // CompiledExpr is a pre-resolved, allocation-free expression evaluation DAG.
 type CompiledExpr struct {
-	kind               ExprKind
-	slotIdx            int      // resolved integer slot index for ExprFieldRef (-1 = _id, -2 = _score, -3 = _doc)
-	subPath            []string // optional dotted sub-path traversed inside a KindObject slot
-	lit                Value
-	binOp              BinaryOp
-	left               *CompiledExpr
-	right              *CompiledExpr
-	unOp               UnaryOp
-	child              *CompiledExpr
-	inList             []Value
-	inHasNull          bool
-	negated            bool
-	matchArrayElem     bool
-	mongoTypeBracket   bool
-	patternBytes       []byte
-	caseInsensitive    bool
-	likeFast           likeFastKind
-	likeNeedle         []byte
-	re                 *regexp.Regexp
-	reMode             regexpMatchMode
-	fn                 funcID
-	args               []*CompiledExpr
-	jsonPath           []string            // pre-split path for JSON_EXTRACT when constant
-	dateUnit           dateTruncUnit       // pre-parsed unit for DATE_TRUNC when constant
-	extractField       extractFieldKind    // pre-parsed field for EXTRACT when constant
-	replBytes          []byte              // pre-translated replacement bytes for REGEXP_REPLACE when constant
-	hasConstRepl       bool                // true when replBytes is pre-translated from a constant literal
-	mongoTypeMask      uint32              // pre-parsed BSON type bitmask for MONGO_TYPE
-	mongoRawSegs       []string            // pre-normalized path segments for raw BSON evaluation ($type, $mod, $elemMatch)
-	mongoRawFromDoc    bool                // true when mongoRawSegs originated from MONGO_PATH(_doc, ...)
-	modDivisor         int64               // pre-parsed divisor for MONGO_MOD
-	modRemainder       int64               // pre-parsed remainder for MONGO_MOD
-	hasConstMod        bool                // true when modDivisor/modRemainder are constant
-	mongoModScalarOnly bool                // true when MONGO_MOD must not descend into array elements
-	mongoElemDocOnly   bool                // true when MONGO_ELEM_MATCH requires KindObject elements
-	mongoElemKeys      map[string]struct{} // referenced top-level $elem keys for doc-mode raw BSON MONGO_ELEM_MATCH (nil = all)
+	kind                ExprKind
+	slotIdx             int      // resolved integer slot index for ExprFieldRef (-1 = _id, -2 = _score, -3 = _doc)
+	subPath             []string // optional dotted sub-path traversed inside a KindObject slot
+	lit                 Value
+	binOp               BinaryOp
+	left                *CompiledExpr
+	right               *CompiledExpr
+	unOp                UnaryOp
+	child               *CompiledExpr
+	inList              []Value
+	inHasNull           bool
+	negated             bool
+	matchArrayElem      bool
+	mongoTypeBracket    bool
+	patternBytes        []byte
+	caseInsensitive     bool
+	likeFast            likeFastKind
+	likeNeedle          []byte
+	re                  *regexp.Regexp
+	reMode              regexpMatchMode
+	fn                  funcID
+	args                []*CompiledExpr
+	jsonPath            []string            // pre-split path for JSON_EXTRACT when constant
+	dateUnit            dateTruncUnit       // pre-parsed unit for DATE_TRUNC when constant
+	extractField        extractFieldKind    // pre-parsed field for EXTRACT when constant
+	replBytes           []byte              // pre-translated replacement bytes for REGEXP_REPLACE when constant
+	hasConstRepl        bool                // true when replBytes is pre-translated from a constant literal
+	mongoTypeMask       uint32              // pre-parsed BSON type bitmask for MONGO_TYPE
+	mongoRawSegs        []string            // pre-normalized path segments for raw BSON evaluation ($type, $mod, $elemMatch)
+	mongoRawFromDoc     bool                // true when mongoRawSegs originated from MONGO_PATH(_doc, ...)
+	modDivisor          int64               // pre-parsed divisor for MONGO_MOD
+	modRemainder        int64               // pre-parsed remainder for MONGO_MOD
+	hasConstMod         bool                // true when modDivisor/modRemainder are constant
+	mongoModScalarOnly  bool                // true when MONGO_MOD must not descend into array elements
+	mongoElemDocOnly    bool                // true when MONGO_ELEM_MATCH requires KindObject elements
+	mongoElemNeedsTuple bool                // true when scalar-mode raw BSON MONGO_ELEM_MATCH predicate reads tuple slot 0
+	mongoElemKeys       map[string]struct{} // referenced top-level $elem keys for doc-mode raw BSON MONGO_ELEM_MATCH (nil = all)
 }
 
 const (
@@ -565,20 +566,24 @@ func CompileExpr(e *Expr, resolveSlot func(path string) int, params []Value) (*C
 			}
 			rawSegs, fromDoc := extractMongoRawTarget(e.Args[0], arrArg)
 			var elemKeys map[string]struct{}
+			elemNeedsTuple := false
 			if docOnly {
 				keys, allKeys := collectElemMatchReferencedKeys(e.Args[1])
 				if !allKeys {
 					elemKeys = keys
 				}
+			} else {
+				elemNeedsTuple = compiledExprUsesSlot0(predArg)
 			}
 			return &CompiledExpr{
-				kind:             ExprFunc,
-				fn:               fid,
-				args:             args,
-				mongoElemDocOnly: docOnly,
-				mongoRawSegs:     rawSegs,
-				mongoRawFromDoc:  fromDoc,
-				mongoElemKeys:    elemKeys,
+				kind:                ExprFunc,
+				fn:                  fid,
+				args:                args,
+				mongoElemDocOnly:    docOnly,
+				mongoElemNeedsTuple: elemNeedsTuple,
+				mongoRawSegs:        rawSegs,
+				mongoRawFromDoc:     fromDoc,
+				mongoElemKeys:       elemKeys,
 			}, nil
 		}
 		args := make([]*CompiledExpr, len(e.Args))
