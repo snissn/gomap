@@ -829,13 +829,26 @@ func canCoalesceOwnedPhysicalHistory(target, incoming *resourceKindBacking) (boo
 		if ok {
 			old = findStableResourceLogical(current.logical, child.token.logicalKey())
 		}
-		// A new logical entry must also be physically new across ALL kinds.
-		// Otherwise the general route chooses/validates its representative.
+		// A new or updated logical entry may share a physical file with
+		// orthogonal entries (for example different ResourceKinds on the same
+		// mutable column segment or different immutable generations). Only a
+		// distinct entry that actually coalesces or conflicts with child needs
+		// the general collision reconstruction route.
 		for _, c := range target.cells {
 			physical := findStableResourcePhysical(c.view.physical, child.token.physicalIdentityKey())
-			if len(physical) != 0 && (old == nil || c.kind != child.token.kind || len(physical) != 1 || physical[0] != old) {
-				handled = false
-				return false
+			for _, other := range physical {
+				if other == old {
+					continue
+				}
+				coalesce, e := stableResourcesCoalesce(other.token, child.token)
+				if e != nil {
+					validationErr = e
+					return false
+				}
+				if coalesce {
+					handled = false
+					return false
+				}
 			}
 		}
 		if old == nil {
@@ -846,7 +859,7 @@ func canCoalesceOwnedPhysicalHistory(target, incoming *resourceKindBacking) (boo
 			return false
 		}
 		physical := findStableResourcePhysical(current.physical, old.token.physicalIdentityKey())
-		if len(physical) != 1 || physical[0] != old || old.token.namespace == nil && child.token.namespace != nil {
+		if !slices.Contains(physical, old) || old.token.namespace == nil && child.token.namespace != nil {
 			handled = false
 			return false
 		}

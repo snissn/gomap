@@ -74,25 +74,42 @@ func preparedInsertPublicationLimits() *backenddb.PreparedRootPublicationLimits 
 
 func checkPreparedInsertPublicationBase(profile backenddb.PreparedRootPublicationBaseProfile) error {
 	read := profile.ValueLogRead
-	cowOver := backenddb.CheckPreparedFreelistCOWProfile(profile.FreelistCOW, backenddb.PreparedFreelistCOWLimitsForPages(preparedInsertPublisherMaxBasePages)) != nil
-	if profile.PagerPages > preparedInsertPublisherMaxBasePages ||
-		profile.RegisteredValueLogFiles > preparedInsertPublisherMaxValueLogFiles ||
-		profile.LeafGenerations > preparedInsertPublisherMaxLeafGenerations ||
-		profile.LeafGenerationFileIDs > preparedInsertPublisherMaxLeafFileIDs ||
-		profile.PendingLeafFileIDs > preparedInsertPublisherMaxValueLogFiles ||
-		profile.VisibleResources > preparedInsertPublisherMaxVisibleObjects ||
-		profile.VisibleMembers >= preparedInsertPublisherMaxVisibleObjects ||
-		profile.AllocatorDebt > preparedInsertPublisherMaxVisibleObjects-2 ||
-		profile.Seals >= preparedInsertPublisherMaxVisibleObjects ||
-		profile.SealPrefixEntries > preparedInsertPublisherMaxBasePages ||
-		cowOver ||
-		read.MaxRecordBytes <= 0 || read.MaxRecordBytes > preparedInsertPublisherMaxRecordBytes ||
-		read.RegisteredFiles > preparedInsertPublisherMaxValueLogFiles ||
-		read.GroupedFrameCacheMaxBytes < 0 || read.GroupedFrameCacheMaxBytes > preparedInsertPublisherMaxCacheBytes ||
-		read.GroupedFrameCacheEntries < 0 || read.GroupedFrameCacheEntries > 8192 ||
-		read.GroupedFrameCacheMaxRawBytes < 0 || read.GroupedFrameCacheMaxRawBytes > 1<<20 ||
-		read.HasTemplateLookup {
-		return fmt.Errorf("%w: ordered publisher base exceeds prepared admission", ErrPreparedInsertResourceLimit)
+	cowErr := backenddb.CheckPreparedFreelistCOWProfile(profile.FreelistCOW, backenddb.PreparedFreelistCOWLimitsForPages(preparedInsertPublisherMaxBasePages))
+	switch {
+	case profile.PagerPages > preparedInsertPublisherMaxBasePages:
+		return fmt.Errorf("%w: ordered publisher base exceeds prepared admission: pager_pages=%d limit=%d", ErrPreparedInsertResourceLimit, profile.PagerPages, preparedInsertPublisherMaxBasePages)
+	case profile.RegisteredValueLogFiles > preparedInsertPublisherMaxValueLogFiles:
+		return fmt.Errorf("%w: ordered publisher base exceeds prepared admission: registered_value_log_files=%d limit=%d", ErrPreparedInsertResourceLimit, profile.RegisteredValueLogFiles, preparedInsertPublisherMaxValueLogFiles)
+	case profile.LeafGenerations > preparedInsertPublisherMaxLeafGenerations:
+		return fmt.Errorf("%w: ordered publisher base exceeds prepared admission: leaf_generations=%d limit=%d", ErrPreparedInsertResourceLimit, profile.LeafGenerations, preparedInsertPublisherMaxLeafGenerations)
+	case profile.LeafGenerationFileIDs > preparedInsertPublisherMaxLeafFileIDs:
+		return fmt.Errorf("%w: ordered publisher base exceeds prepared admission: leaf_generation_file_ids=%d limit=%d", ErrPreparedInsertResourceLimit, profile.LeafGenerationFileIDs, preparedInsertPublisherMaxLeafFileIDs)
+	case profile.PendingLeafFileIDs > preparedInsertPublisherMaxValueLogFiles:
+		return fmt.Errorf("%w: ordered publisher base exceeds prepared admission: pending_leaf_file_ids=%d limit=%d", ErrPreparedInsertResourceLimit, profile.PendingLeafFileIDs, preparedInsertPublisherMaxValueLogFiles)
+	case profile.VisibleResources > preparedInsertPublisherMaxVisibleObjects:
+		return fmt.Errorf("%w: ordered publisher base exceeds prepared admission: visible_resources=%d limit=%d", ErrPreparedInsertResourceLimit, profile.VisibleResources, preparedInsertPublisherMaxVisibleObjects)
+	case profile.VisibleMembers >= preparedInsertPublisherMaxVisibleObjects:
+		return fmt.Errorf("%w: ordered publisher base exceeds prepared admission: visible_members=%d limit=%d", ErrPreparedInsertResourceLimit, profile.VisibleMembers, preparedInsertPublisherMaxVisibleObjects-1)
+	case profile.AllocatorDebt > preparedInsertPublisherMaxVisibleObjects-2:
+		return fmt.Errorf("%w: ordered publisher base exceeds prepared admission: allocator_debt=%d limit=%d", ErrPreparedInsertResourceLimit, profile.AllocatorDebt, preparedInsertPublisherMaxVisibleObjects-2)
+	case profile.Seals >= preparedInsertPublisherMaxVisibleObjects:
+		return fmt.Errorf("%w: ordered publisher base exceeds prepared admission: seals=%d limit=%d", ErrPreparedInsertResourceLimit, profile.Seals, preparedInsertPublisherMaxVisibleObjects-1)
+	case profile.SealPrefixEntries > preparedInsertPublisherMaxBasePages:
+		return fmt.Errorf("%w: ordered publisher base exceeds prepared admission: seal_prefix_entries=%d limit=%d", ErrPreparedInsertResourceLimit, profile.SealPrefixEntries, preparedInsertPublisherMaxBasePages)
+	case cowErr != nil:
+		return fmt.Errorf("%w: ordered publisher base exceeds prepared admission: freelist_cow: %v", ErrPreparedInsertResourceLimit, cowErr)
+	case read.MaxRecordBytes <= 0 || read.MaxRecordBytes > preparedInsertPublisherMaxRecordBytes:
+		return fmt.Errorf("%w: ordered publisher base exceeds prepared admission: value_log_max_record_bytes=%d limit=%d", ErrPreparedInsertResourceLimit, read.MaxRecordBytes, preparedInsertPublisherMaxRecordBytes)
+	case read.RegisteredFiles > preparedInsertPublisherMaxValueLogFiles:
+		return fmt.Errorf("%w: ordered publisher base exceeds prepared admission: value_log_registered_files=%d limit=%d", ErrPreparedInsertResourceLimit, read.RegisteredFiles, preparedInsertPublisherMaxValueLogFiles)
+	case read.GroupedFrameCacheMaxBytes < 0 || read.GroupedFrameCacheMaxBytes > preparedInsertPublisherMaxCacheBytes:
+		return fmt.Errorf("%w: ordered publisher base exceeds prepared admission: value_log_grouped_frame_cache_max_bytes=%d limit=%d", ErrPreparedInsertResourceLimit, read.GroupedFrameCacheMaxBytes, preparedInsertPublisherMaxCacheBytes)
+	case read.GroupedFrameCacheEntries < 0 || read.GroupedFrameCacheEntries > 8192:
+		return fmt.Errorf("%w: ordered publisher base exceeds prepared admission: value_log_grouped_frame_cache_entries=%d limit=%d", ErrPreparedInsertResourceLimit, read.GroupedFrameCacheEntries, 8192)
+	case read.GroupedFrameCacheMaxRawBytes < 0 || read.GroupedFrameCacheMaxRawBytes > 1<<20:
+		return fmt.Errorf("%w: ordered publisher base exceeds prepared admission: value_log_grouped_frame_cache_max_raw_bytes=%d limit=%d", ErrPreparedInsertResourceLimit, read.GroupedFrameCacheMaxRawBytes, 1<<20)
+	case read.HasTemplateLookup:
+		return fmt.Errorf("%w: ordered publisher base exceeds prepared admission: value_log_has_template_lookup=true", ErrPreparedInsertResourceLimit)
 	}
 	return nil
 }

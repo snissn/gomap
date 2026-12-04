@@ -337,6 +337,9 @@ func buildOwnedPhysicalUnion(owner *retainedalloc.Owner, sources func(func(*Stab
 		var failure error
 		source.rangeEntries(func(entry *stableResourceEntry) bool {
 			token := activeEntryToken(*entry)
+			if builder.canSkipOwnedPhysicalDuplicate(token, entry.frontier, entry.reachability) {
+				return true
+			}
 			clone, err := token.cloneOwnedPinnedDirectory(entry.logicalLane, entry.resourceID, entry.diagnosticPath, entry.frontier, token.reachability, nil, nil, nil)
 			if err != nil {
 				failure = err
@@ -366,4 +369,79 @@ func buildOwnedPhysicalUnion(owner *retainedalloc.Owner, sources func(func(*Stab
 		result.physicalOnly = true
 	}
 	return result, err
+}
+
+// canSkipOwnedPhysicalDuplicate returns true when builder already owns an
+// identical physical entry whose frontier, synced frontier, namespace, and
+// reachability fields dominate the incoming physical entry and no other entry
+// conflicts or coalesces with it. Any advancing, conflicting, or ambiguous
+// entry returns false so it takes the full clone + Add path.
+func (builder *StableResourceSetBuilder) canSkipOwnedPhysicalDuplicate(token *StableResourceToken, frontier DurableFrontier, reachability *resourceFieldBacking) bool {
+	if builder == nil || token == nil {
+		return false
+	}
+	builder.mu.Lock()
+	defer builder.mu.Unlock()
+	if builder.closed || builder.abandoned || builder.kindViews == nil {
+		return false
+	}
+	current, ok := builder.kindViews.lookup(token.kind)
+	if !ok {
+		return false
+	}
+	old := findStableResourceLogical(current.logical, token.logicalKey())
+	if old == nil || !old.token.samePhysicalIdentity(token) {
+		return false
+	}
+	if old.token.namespace == nil && token.namespace != nil {
+		return false
+	}
+	coalesce, err := stableResourcesCoalesce(old.token, token)
+	if err != nil || !coalesce {
+		return false
+	}
+	if !old.token.namespaceCompatible(token) || !frontierCompatible(old.frontier, frontier) {
+		return false
+	}
+	if frontier.exactRIDs == nil && (frontier.RIDCount != 0 || frontier.MaxRID != 0) {
+		return false
+	}
+	if !durableFrontierCovers(old.frontier, frontier) {
+		return false
+	}
+	if token.hasSyncedFrontier {
+		if !old.token.hasSyncedFrontier {
+			return false
+		}
+		if token.syncedFrontier.exactRIDs == nil && (token.syncedFrontier.RIDCount != 0 || token.syncedFrontier.MaxRID != 0) {
+			return false
+		}
+		if !durableFrontierCovers(old.token.syncedFrontier, token.syncedFrontier) {
+			return false
+		}
+	}
+	if reachability != nil {
+		if reachability.reachableCount() == 0 {
+			return false
+		}
+		for field := range reachability.reachableFields() {
+			if !old.reachability.hasReachable(field) {
+				return false
+			}
+		}
+	} else if !old.reachability.hasReachable(token.reachability) {
+		return false
+	}
+	for _, c := range builder.kindViews.cells {
+		for _, other := range findStableResourcePhysical(c.view.physical, token.physicalIdentityKey()) {
+			if other == old {
+				continue
+			}
+			otherCoalesce, otherErr := stableResourcesCoalesce(other.token, token)
+			if otherErr != nil || otherCoalesce {
+				return false
+			}
+		}
+	}
+	return true
 }
