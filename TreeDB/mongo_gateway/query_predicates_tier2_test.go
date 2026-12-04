@@ -748,3 +748,41 @@ func TestTier2AllNullMissingFieldAndModDecimal128Range(t *testing.T) {
 	// while in-range Decimal128("9223372036854775806") still matches [2, 0].
 	assertIDSliceEqual(t, findIDs(15, bson.D{{Key: "d", Value: bson.D{{Key: "$mod", Value: bson.A{int32(2), int32(0)}}}}}), []string{"dec_in_range"})
 }
+
+func TestTier2RegexMatchesStoredBSONRegexValues(t *testing.T) {
+	server := newMongoCompatibilityMatrixServer(t)
+	server.MaxFindScanDocuments = 256
+
+	docs := bson.A{
+		bson.D{{Key: "_id", Value: "r_ci"}, {Key: "re", Value: bson.Regex{Pattern: "^x", Options: "i"}}},
+		bson.D{{Key: "_id", Value: "r_plain"}, {Key: "re", Value: bson.Regex{Pattern: "^x", Options: ""}}},
+		bson.D{{Key: "_id", Value: "r_im"}, {Key: "re", Value: bson.Regex{Pattern: "^x", Options: "mi"}}},
+		bson.D{{Key: "_id", Value: "r_arr"}, {Key: "re", Value: bson.A{"nope", bson.Regex{Pattern: "^x", Options: "i"}}}},
+		bson.D{{Key: "_id", Value: "r_str"}, {Key: "re", Value: "Xyz"}},
+	}
+	assertOK(t, serveCommand(t, server, 1, bson.D{{Key: "insert", Value: "stored_re"}, {Key: "documents", Value: docs}, {Key: "$db", Value: "app"}}))
+
+	findIDs := func(reqID int32, filter bson.D) []string {
+		t.Helper()
+		resp := serveCommand(t, server, reqID, bson.D{
+			{Key: "find", Value: "stored_re"},
+			{Key: "filter", Value: filter},
+			{Key: "sort", Value: bson.D{{Key: "_id", Value: int32(1)}}},
+			{Key: "$db", Value: "app"},
+		})
+		return batchIDs(t, cursorFirstBatch(t, resp))
+	}
+
+	// BSON TypeRegex filter matches stored regex with equal pattern & options, array containing it, and matching string.
+	assertIDSliceEqual(t, findIDs(10, bson.D{{Key: "re", Value: bson.Regex{Pattern: "^x", Options: "i"}}}), []string{"r_arr", "r_ci", "r_str"})
+	// Equivalent $regex/$options filter matches identically.
+	assertIDSliceEqual(t, findIDs(11, bson.D{{Key: "re", Value: bson.D{{Key: "$regex", Value: "^x"}, {Key: "$options", Value: "i"}}}}), []string{"r_arr", "r_ci", "r_str"})
+	// Canonicalized options order ("im" == "mi").
+	assertIDSliceEqual(t, findIDs(12, bson.D{{Key: "re", Value: bson.Regex{Pattern: "^x", Options: "im"}}}), []string{"r_im", "r_str"})
+	// Plain pattern without "i" does not match stored regex with "i" or string "Xyz".
+	assertIDSliceEqual(t, findIDs(13, bson.D{{Key: "re", Value: bson.Regex{Pattern: "^x", Options: ""}}}), []string{"r_plain"})
+	// $not with regex excludes matching stored BSON regex values (and matching strings).
+	assertIDSliceEqual(t, findIDs(14, bson.D{{Key: "re", Value: bson.D{{Key: "$not", Value: bson.Regex{Pattern: "^x", Options: "i"}}}}}), []string{"r_im", "r_plain"})
+	// $all with regex matches stored BSON regex values consistently.
+	assertIDSliceEqual(t, findIDs(15, bson.D{{Key: "re", Value: bson.D{{Key: "$all", Value: bson.A{bson.Regex{Pattern: "^x", Options: "i"}}}}}}), []string{"r_arr", "r_ci", "r_str"})
+}

@@ -892,14 +892,7 @@ func valueMatchesTier2Predicate(value bson.RawValue, pred findPredicate, remaini
 	}
 	switch pred.op {
 	case findPredicateRegex:
-		if spec.regex == nil || value.Type != bson.TypeString {
-			return false, nil
-		}
-		s, ok := value.StringValueOK()
-		if !ok {
-			return false, nil
-		}
-		return spec.regex.re.MatchString(s), nil
+		return valueMatchesCompiledRegex(value, spec.regex), nil
 
 	case findPredicateSize:
 		return valueMatchesSize(value, spec.size)
@@ -1122,11 +1115,7 @@ func valueMatchesAllItem(value bson.RawValue, req findAllItem, remainingDecimal1
 		case findAllItemElemMatch:
 			return false, nil
 		case findAllItemRegex:
-			if value.Type != bson.TypeString {
-				return false, nil
-			}
-			s, ok := value.StringValueOK()
-			return ok && req.regex.re.MatchString(s), nil
+			return valueMatchesCompiledRegex(value, req.regex), nil
 		case findAllItemValue:
 			return rawValuesEqualModeBudget(value, req.value, false, remainingDecimal128Normalizations)
 		default:
@@ -1151,11 +1140,9 @@ func valueMatchesAllItem(value bson.RawValue, req findAllItem, remainingDecimal1
 			if err != nil {
 				return false, err
 			}
-			if bson.Type(rawVal.Type) == bson.TypeString {
-				s, ok := bson.RawValue{Type: bson.TypeString, Value: rawVal.Data}.StringValueOK()
-				if ok && req.regex.re.MatchString(s) {
-					return true, nil
-				}
+			elemVal := bson.RawValue{Type: bson.Type(rawVal.Type), Value: rawVal.Data}
+			if valueMatchesCompiledRegex(elemVal, req.regex) {
+				return true, nil
 			}
 			contents = next
 		}
@@ -1188,5 +1175,28 @@ func valueMatchesAllItem(value bson.RawValue, req findAllItem, remainingDecimal1
 		return false, nil
 	default:
 		return false, nil
+	}
+}
+
+func valueMatchesCompiledRegex(value bson.RawValue, entry *compiledRegexEntry) bool {
+	if entry == nil {
+		return false
+	}
+	switch value.Type {
+	case bson.TypeString:
+		s, ok := value.StringValueOK()
+		return ok && entry.re.MatchString(s)
+	case bson.TypeRegex:
+		pattern, options, ok := value.RegexOK()
+		if !ok || pattern != entry.pattern {
+			return false
+		}
+		storedFlags, err := parseRegexOptions(options)
+		if err != nil {
+			return false
+		}
+		return storedFlags == entry.flags
+	default:
+		return false
 	}
 }
