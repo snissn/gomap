@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 )
@@ -39,8 +40,6 @@ func projectedColumnKindForValueType(vt ColumnStoreValueType) ProjectedColumnKin
 		return ProjectedColumnBool
 	case ColumnStoreValueString:
 		return ProjectedColumnString
-	case ColumnStoreValueBytes:
-		return ProjectedColumnBytes
 	default:
 		return ProjectedColumnUnknown
 	}
@@ -128,6 +127,9 @@ func (c *Collection) ScanProjectedColumnsParallel(
 		defer closeView()
 	}
 	if err != nil {
+		if strings.Contains(err.Error(), "requires active column manifest") {
+			return ColumnarBatchScanStats{}, fmt.Errorf("%w: %v", ErrColumnQueryPlanUnsupported, err)
+		}
 		return ColumnarBatchScanStats{}, err
 	}
 	if !view.ColumnStoreEnabled {

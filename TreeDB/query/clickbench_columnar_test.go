@@ -323,6 +323,48 @@ func TestClickBenchColumnarScanRouteAndParity(t *testing.T) {
 		})
 	}
 
+	// Verify empty typed-storage collection (no active manifest yet) falls back cleanly.
+	t.Run("empty_collection_fallback", func(t *testing.T) {
+		var emptyOpts collections.CollectionOptions
+		if err := json.Unmarshal([]byte(`{
+			"document_format": "json",
+			"primary_layout": "row",
+			"column_sidecars": {
+				"profile_support": "benchmark-relaxed",
+				"columns": [
+					{"name": "CounterID", "path": "CounterID", "value_type": "int64", "owner": "typed_column_part"}
+				]
+			}
+		}`), &emptyOpts); err != nil {
+			t.Fatalf("unmarshal emptyOpts: %v", err)
+		}
+		if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+			Name:    "hits_empty_cb0",
+			Options: emptyOpts,
+		}); err != nil {
+			t.Fatalf("CreateCollection(hits_empty_cb0): %v", err)
+		}
+		emptyCol, err := mgr.OpenCollection("hits_empty_cb0")
+		if err != nil {
+			t.Fatalf("Collection(hits_empty_cb0): %v", err)
+		}
+		p := query.QueryPlan{
+			PostProject: []query.NamedExpr{{Name: "CounterID", Expr: query.Field("CounterID")}},
+			Limit:       5,
+		}
+		cp, err := query.Compile(emptyCol, mgr, p, opts)
+		if err != nil {
+			t.Fatalf("compile empty: %v", err)
+		}
+		got, err := cp.Execute(ctx)
+		if err != nil {
+			t.Fatalf("exec empty: %v", err)
+		}
+		if len(got.Rows) != 0 {
+			t.Fatalf("empty rows=%d want 0", len(got.Rows))
+		}
+	})
+
 	// Verify single-worker LIMIT 3 with MaxScanDocs 3 stops immediately after staging 3 rows.
 	t.Run("limit_exact_max_scan_docs", func(t *testing.T) {
 		p := query.QueryPlan{
