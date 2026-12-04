@@ -1411,3 +1411,21 @@ func TestSQLMinMaxPreservesLexicographicBytesOrder(t *testing.T) {
 		t.Fatalf("SQL MIN/MAX bytes got min=%v max=%v, want min=[0 0] max=[255]", mn, mx)
 	}
 }
+
+func TestCompareValuesSQLNestedNullTransitivityAndByteArrays(t *testing.T) {
+	oNull := query.ObjectValue([]query.Value{query.StringValue("x"), query.NullValue()})
+	o1 := query.ObjectValue([]query.Value{query.StringValue("x"), query.Int64Value(1)})
+	if c, ok := query.CompareValues(oNull, o1, query.NullSemanticsSQL); !ok || c >= 0 {
+		t.Fatalf("SQL {x:null} vs {x:1} got (%d, %v), want (<0, true)", c, ok)
+	}
+	aNull := query.ArrayValue([]query.Value{query.NullValue()})
+	a1 := query.ArrayValue([]query.Value{query.Int64Value(1)})
+	if c, ok := query.CompareValues(aNull, a1, query.NullSemanticsSQL); !ok || c >= 0 {
+		t.Fatalf("SQL [null] vs [1] got (%d, %v), want (<0, true)", c, ok)
+	}
+	ab1 := query.ArrayValue([]query.Value{query.BytesValue([]byte{255})})
+	ab2 := query.ArrayValue([]query.Value{query.BytesValue([]byte{0, 0})})
+	if c, ok := query.CompareValues(ab1, ab2, query.NullSemanticsSQL); !ok || c <= 0 {
+		t.Fatalf("SQL [{255}] vs [{0,0}] got (%d, %v), want (>0, true)", c, ok)
+	}
+}

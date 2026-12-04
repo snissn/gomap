@@ -528,8 +528,7 @@ func CompareValues(a, b Value, semantics NullSemantics) (int, bool) {
 			}
 		} else {
 			for i := 0; i < n; i++ {
-				c, ok := CompareValues(a.Elems[i], b.Elems[i], semantics)
-				if !ok || c != 0 {
+				if c := compareNestedValues(a.Elems[i], b.Elems[i], semantics); c != 0 {
 					return c, true
 				}
 			}
@@ -547,8 +546,7 @@ func CompareValues(a, b Value, semantics NullSemantics) (int, bool) {
 			n = len(b.Elems)
 		}
 		for i := 0; i < n; i++ {
-			c, ok := CompareValues(a.Elems[i], b.Elems[i], semantics)
-			if !ok || c != 0 {
+			if c := compareNestedValues(a.Elems[i], b.Elems[i], semantics); c != 0 {
 				return c, true
 			}
 		}
@@ -590,6 +588,22 @@ func CompareValues(a, b Value, semantics NullSemantics) (int, bool) {
 	default:
 		return 0, true
 	}
+}
+
+func compareNestedValues(a, b Value, semantics NullSemantics) int {
+	aNull := a.IsNullOrMissing()
+	bNull := b.IsNullOrMissing()
+	if aNull || bNull {
+		if aNull && bNull {
+			return 0
+		}
+		if aNull {
+			return -1
+		}
+		return 1
+	}
+	c, _ := CompareValues(a, b, semantics)
+	return c
 }
 
 // CompareForSort returns a total deterministic ordering for ORDER BY.

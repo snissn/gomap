@@ -913,6 +913,9 @@ func (s *Server) selectPositionalElemMatchWriteKey(col *collections.Collection, 
 		if err != nil || !m2 {
 			return nil, false, err
 		}
+		if err := update.budget.reserveTargetKey(len(exactID)); err != nil {
+			return nil, false, err
+		}
 		return exactID, true, nil
 	}
 	limit := s.maxFindScanDocuments()

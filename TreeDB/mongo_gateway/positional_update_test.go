@@ -633,3 +633,42 @@ func TestPositionalUpdateReviewFixesRound1(t *testing.T) {
 		t.Fatalf("expected error for positional $ with $ne array filter")
 	}
 }
+
+func TestPositionalElemMatchExactIDReservesTargetBudget(t *testing.T) {
+	srv, client, cleanup := startOfficialDriverServerWithOptions(t, collections.CollectionOptions{DocumentFormat: collections.DocumentFormatBSON})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	coll := client.Database("r41pos").Collection("items")
+	if _, err := coll.InsertMany(ctx, []any{
+		bson.D{{Key: "_id", Value: "a"}, {Key: "arr", Value: bson.A{bson.D{{Key: "k", Value: int32(1)}, {Key: "v", Value: int32(0)}}}}},
+		bson.D{{Key: "_id", Value: "b"}, {Key: "arr", Value: bson.A{bson.D{{Key: "k", Value: int32(1)}, {Key: "v", Value: int32(0)}}}}},
+	}); err != nil {
+		t.Fatalf("InsertMany: %v", err)
+	}
+
+	origLimit := srv.mongoWriteTargetLimit
+	srv.mongoWriteTargetLimit = 1
+	defer func() { srv.mongoWriteTargetLimit = origLimit }()
+
+	res := client.Database("r41pos").RunCommand(ctx, bson.D{
+		{Key: "update", Value: "items"},
+		{Key: "updates", Value: bson.A{
+			bson.D{
+				{Key: "q", Value: bson.D{{Key: "_id", Value: "a"}, {Key: "arr", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "k", Value: int32(1)}}}}}}},
+				{Key: "u", Value: bson.D{{Key: "$set", Value: bson.D{{Key: "arr.$.v", Value: int32(10)}}}}},
+			},
+			bson.D{
+				{Key: "q", Value: bson.D{{Key: "_id", Value: "b"}, {Key: "arr", Value: bson.D{{Key: "$elemMatch", Value: bson.D{{Key: "k", Value: int32(1)}}}}}}},
+				{Key: "u", Value: bson.D{{Key: "$set", Value: bson.D{{Key: "arr.$.v", Value: int32(20)}}}}},
+			},
+		}},
+	})
+	var reply bson.M
+	err := res.Decode(&reply)
+	if err == nil {
+		t.Fatalf("expected write error when second exact-ID $elemMatch update exceeds mongoWriteTargetLimit=1, got reply=%+v", reply)
+	}
+}
