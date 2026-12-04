@@ -9,7 +9,9 @@ package query
 //     field with uniform non-null literal kinds are rewritten to `col IN (...)`
 //     to unlock compressed-domain dictionary-LUT and int64-set filtering.
 func rewriteQueryPlanForExecution(plan QueryPlan) QueryPlan {
-	if plan.GroupBy != nil && plan.Having != nil && len(plan.GroupBy.Keys) > 0 && plan.Unnest == nil && plan.Lookup == nil && len(plan.PreProject) == 0 {
+	if plan.GroupBy != nil && plan.Having != nil && len(plan.GroupBy.Keys) > 0 &&
+		plan.Unnest == nil && plan.Lookup == nil && len(plan.PreProject) == 0 &&
+		plan.VectorSearch == nil && plan.TextSearch == nil && plan.HybridSearch == nil {
 		plan = pushdownHavingKeyPredicates(plan)
 	}
 	if plan.Filter != nil {
