@@ -1910,13 +1910,13 @@ func compileMongoAggExprWithOverrides(val bson.RawValue, overrides map[string]*q
 			if err != nil {
 				return nil, err
 			}
-			return query.Call("COALESCE", query.Call("LOWER", inner), query.Lit(query.StringValue(""))), nil
+			return query.Call("LOWER", inner), nil
 		case "$toUpper":
 			inner, err := compileMongoAggExprWithOverrides(arg, overrides)
 			if err != nil {
 				return nil, err
 			}
-			return query.Call("COALESCE", query.Call("UPPER", inner), query.Lit(query.StringValue(""))), nil
+			return query.Call("UPPER", inner), nil
 		case "$concat":
 			args, err := compileExprArgsListWithOverrides(arg, op, overrides)
 			if err != nil {

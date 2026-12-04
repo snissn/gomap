@@ -4105,3 +4105,101 @@ func TestMongoGatewayAggregateReviewFixesRound32(t *testing.T) {
 		}
 	})
 }
+
+func TestMongoGatewayAggregateReviewFixesRound33(t *testing.T) {
+	_, client, cleanup := startOfficialDriverServerWithOptions(t, collections.CollectionOptions{})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	t.Run("CaseConversionCoercion", func(t *testing.T) {
+		coll := client.Database("r33agg").Collection("case_docs")
+		if _, err := coll.InsertMany(ctx, []any{
+			bson.D{{Key: "_id", Value: "num"}, {Key: "v", Value: int32(12)}},
+			bson.D{{Key: "_id", Value: "bool"}, {Key: "v", Value: true}},
+			bson.D{{Key: "_id", Value: "null"}, {Key: "v", Value: nil}},
+			bson.D{{Key: "_id", Value: "str"}, {Key: "v", Value: "AbC"}},
+		}); err != nil {
+			t.Fatalf("InsertMany: %v", err)
+		}
+		cur, err := coll.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$sort", Value: bson.D{{Key: "_id", Value: 1}}}},
+			{{Key: "$project", Value: bson.D{
+				{Key: "lo", Value: bson.D{{Key: "$toLower", Value: "$v"}}},
+				{Key: "hi", Value: bson.D{{Key: "$toUpper", Value: "$v"}}},
+			}}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate: %v", err)
+		}
+		var rows []bson.M
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("All: %v", err)
+		}
+		if len(rows) != 4 {
+			t.Fatalf("got %d rows, want 4: %+v", len(rows), rows)
+		}
+		want := map[string][2]string{
+			"bool": {"true", "TRUE"},
+			"null": {"", ""},
+			"num":  {"12", "12"},
+			"str":  {"abc", "ABC"},
+		}
+		for _, r := range rows {
+			id := r["_id"].(string)
+			w := want[id]
+			if r["lo"] != w[0] || r["hi"] != w[1] {
+				t.Fatalf("id=%s got lo=%v hi=%v, want %v", id, r["lo"], r["hi"], w)
+			}
+		}
+
+		// Unsupported operand (array) fails closed instead of returning "".
+		arrColl := client.Database("r33agg").Collection("case_arr")
+		if _, err := arrColl.InsertOne(ctx, bson.D{{Key: "_id", Value: "a1"}, {Key: "v", Value: bson.A{1, 2}}}); err != nil {
+			t.Fatalf("InsertOne arr: %v", err)
+		}
+		if _, err := arrColl.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$project", Value: bson.D{{Key: "lo", Value: bson.D{{Key: "$toLower", Value: "$v"}}}}}},
+		}); err == nil {
+			t.Fatalf("expected error for $toLower on array operand, got nil")
+		}
+	})
+
+	t.Run("LookupEmptyLocalArrayMatchesNull", func(t *testing.T) {
+		localColl := client.Database("r33agg").Collection("lookup_local")
+		foreignColl := client.Database("r33agg").Collection("lookup_foreign")
+		if _, err := localColl.InsertOne(ctx, bson.D{{Key: "_id", Value: "l1"}, {Key: "key", Value: bson.A{}}}); err != nil {
+			t.Fatalf("InsertOne local: %v", err)
+		}
+		if _, err := foreignColl.InsertMany(ctx, []any{
+			bson.D{{Key: "_id", Value: "f_null"}, {Key: "key", Value: nil}},
+			bson.D{{Key: "_id", Value: "f_miss"}},
+			bson.D{{Key: "_id", Value: "f_other"}, {Key: "key", Value: "x"}},
+		}); err != nil {
+			t.Fatalf("InsertMany foreign: %v", err)
+		}
+		cur, err := localColl.Aggregate(ctx, mongo.Pipeline{
+			{{Key: "$lookup", Value: bson.D{
+				{Key: "from", Value: "lookup_foreign"},
+				{Key: "localField", Value: "key"},
+				{Key: "foreignField", Value: "key"},
+				{Key: "as", Value: "joined"},
+			}}},
+		})
+		if err != nil {
+			t.Fatalf("Aggregate lookup: %v", err)
+		}
+		var rows []bson.M
+		if err := cur.All(ctx, &rows); err != nil {
+			t.Fatalf("All lookup: %v", err)
+		}
+		if len(rows) != 1 {
+			t.Fatalf("got %d rows, want 1", len(rows))
+		}
+		joined, ok := rows[0]["joined"].(bson.A)
+		if !ok || len(joined) != 2 {
+			t.Fatalf("got joined=%T(%+v), want 2 matching foreign docs (null + missing)", rows[0]["joined"], rows[0]["joined"])
+		}
+	})
+}

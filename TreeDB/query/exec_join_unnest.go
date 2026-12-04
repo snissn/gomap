@@ -391,6 +391,9 @@ func (cp *CompiledPlan) applyLookup(
 			seenHashes[h] = append(seenHashes[h], len(uniqueKeys))
 			uniqueKeys = append(uniqueKeys, k)
 		}
+		if cp.opts.NullSemantics == NullSemanticsMongo && lv.Kind == KindArray && len(lv.Elems) == 0 {
+			lv = NullValue()
+		}
 		if cp.opts.NullSemantics == NullSemanticsMongo && lv.Kind == KindArray {
 			for _, elem := range lv.Elems {
 				addUniqueKey(elem)
@@ -819,6 +822,9 @@ func (cp *CompiledPlan) applyLookup(
 			}
 		}
 		matchScratch = matchScratch[:0]
+		if cp.opts.NullSemantics == NullSemanticsMongo && lv.Kind == KindArray && len(lv.Elems) == 0 {
+			lv = NullValue()
+		}
 		if cp.opts.NullSemantics == NullSemanticsMongo && lv.Kind == KindArray {
 			var seenSeqs []int
 			var seenSeqSet map[int]struct{}

@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -1152,9 +1153,41 @@ func (ce *CompiledExpr) evalFunc(tuple []Value, meta RowMeta, arena *ByteArena, 
 			return Value{}, err
 		}
 		if v.IsNullOrMissing() {
+			if semantics == NullSemanticsMongo {
+				return StringBytesValue(nil), nil
+			}
 			return NullValue(), nil
 		}
-		if v.Kind != KindString && v.Kind != KindBytes {
+		if semantics == NullSemanticsMongo {
+			switch v.Kind {
+			case KindString:
+			case KindInt64:
+				v = StringValue(strconv.FormatInt(v.I64, 10))
+			case KindFloat64:
+				switch {
+				case math.IsNaN(v.F64):
+					v = StringValue("NaN")
+				case math.IsInf(v.F64, 1):
+					v = StringValue("Infinity")
+				case math.IsInf(v.F64, -1):
+					v = StringValue("-Infinity")
+				default:
+					v = StringValue(strconv.FormatFloat(v.F64, 'g', -1, 64))
+				}
+			case KindBool:
+				if v.Bool {
+					v = StringValue("true")
+				} else {
+					v = StringValue("false")
+				}
+			case KindObjectID:
+				v = StringValue(hex.EncodeToString(v.Bytes))
+			case KindDateTime:
+				v = StringValue(time.UnixMilli(v.I64).UTC().Format("2006-01-02T15:04:05.000Z"))
+			default:
+				return Value{}, fmt.Errorf("cannot convert %s to string for case conversion", v.Kind)
+			}
+		} else if v.Kind != KindString && v.Kind != KindBytes {
 			return NullValue(), nil
 		}
 		if len(v.Bytes) == 0 {
