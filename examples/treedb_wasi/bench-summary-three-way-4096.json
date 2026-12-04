@@ -1,0 +1,166 @@
+{
+  "archive_bytes": 27437208,
+  "artifact_sha256": {
+    "cabi": "0ec3f6eaba935f593079d7d97a6d37385b83e56624918163a6b7d3d74f467b0d",
+    "cabi_archive": "9389380d5b89d05c1d682f459f02329ba87bc48af2b37fffb37f0cb6964129b0",
+    "guest": "b42ff8d7b4f84f900c9e8795993c16c6ae591a77dbc35faa3617977bfa977c82",
+    "native": "ac27592c8c959b214b62da76c801fcbbf0e05094ae618d01bdafbe7e07b5fbd0",
+    "wasi": "39fb02c5cc996e230b149d8dcae054c23acc3bd66a3d59640507c73029b29f2f"
+  },
+  "cpu": "AMD EPYC 9V74 x86_64; one caller and GOMAXPROCS=1 on native Go/cgo",
+  "engine_tree": "dd220adf38f5c568ee116d5021925481f9336db0",
+  "filesystem": "tmpfs",
+  "go": "1.26.0",
+  "guest_bytes": 36616845,
+  "medians": {
+    "cabi": {
+      "close_ms": 0.851741,
+      "get": {
+        "ops_per_second": 886080.659,
+        "p50_us": 0.972,
+        "p95_us": 1.102,
+        "p99_us": 1.483
+      },
+      "get_batch": {
+        "ops_per_second": 2777082.829,
+        "p50_us": 20.611,
+        "p95_us": 25.399,
+        "p99_us": 98.218
+      },
+      "noop": {
+        "ops_per_second": 8670232.695,
+        "p50_us": 0.08,
+        "p95_us": 0.081,
+        "p99_us": 0.13
+      },
+      "open_ms": 8.436158,
+      "reopen_ms": 32.769454,
+      "scan64": {
+        "ops_per_second": 2461269.26,
+        "p50_us": 19.319,
+        "p95_us": 38.388,
+        "p99_us": 230.997
+      },
+      "set_sync": {
+        "ops_per_second": 237793.449,
+        "p50_us": 2.513,
+        "p95_us": 4.767,
+        "p99_us": 18.108
+      },
+      "startup_ms": 0,
+      "write_sync_batch": {
+        "ops_per_second": 1376100.402,
+        "p50_us": 26.67,
+        "p95_us": 60.611,
+        "p99_us": 619.392
+      }
+    },
+    "native": {
+      "close_ms": 0.570298,
+      "get": {
+        "ops_per_second": 935779.6111077223,
+        "p50_us": 0.862,
+        "p95_us": 1.011,
+        "p99_us": 1.302
+      },
+      "get_batch": {
+        "ops_per_second": 2943727.7971702553,
+        "p50_us": 20.862,
+        "p95_us": 23.665,
+        "p99_us": 50.076
+      },
+      "open_ms": 9.029653,
+      "reopen_ms": 32.070125,
+      "scan64": {
+        "ops_per_second": 3060064.2195117944,
+        "p50_us": 17.847,
+        "p95_us": 35.994,
+        "p99_us": 100.892
+      },
+      "set_sync": {
+        "ops_per_second": 305125.03533781465,
+        "p50_us": 2.323,
+        "p95_us": 4.217,
+        "p99_us": 17.367
+      },
+      "startup_ms": 0,
+      "write_sync_batch": {
+        "ops_per_second": 1749536.133730168,
+        "p50_us": 31.588,
+        "p95_us": 44.326,
+        "p99_us": 293.271
+      }
+    },
+    "wasi": {
+      "close_ms": 5.986901,
+      "echo": {
+        "ops_per_second": 1286561.868,
+        "p50_us": 0.621,
+        "p95_us": 0.691,
+        "p99_us": 5.308
+      },
+      "get": {
+        "ops_per_second": 130184.157,
+        "p50_us": 7.16,
+        "p95_us": 7.731,
+        "p99_us": 21.222
+      },
+      "get_batch": {
+        "ops_per_second": 433176.772,
+        "p50_us": 144.247,
+        "p95_us": 162.715,
+        "p99_us": 173.02
+      },
+      "open_ms": 30.961216,
+      "reopen_ms": 178.431815,
+      "scan64": {
+        "ops_per_second": 102220.113,
+        "p50_us": 609.136,
+        "p95_us": 791.61,
+        "p99_us": 1349.981
+      },
+      "set_sync": {
+        "ops_per_second": 7936.908,
+        "p50_us": 100.902,
+        "p95_us": 210.166,
+        "p99_us": 461.364
+      },
+      "startup_ms": 22619.741392,
+      "write_sync_batch": {
+        "ops_per_second": 128411.458,
+        "p50_us": 361.994,
+        "p95_us": 685.351,
+        "p99_us": 8524.935
+      }
+    }
+  },
+  "phase_boundaries": {
+    "cabi_noop": "8/128 pointer/handle shape check, no payload copied",
+    "get_batch": "single snapshot for each 64-key batch",
+    "scan": "inclusive start, maximum 64 rows, no upper key",
+    "wasi_echo": "checked 128-byte mailbox round trip, no storage"
+  },
+  "raw_gzip_sha256": "bd6c46218d81d96c5afe3db7933bd7130e325fb59a39c68ab6b569536ded9642",
+  "raw_json_sha256": "3180ca15c876ac3716242a220cdf9443535cd2205e20793df45e78b0c567a560",
+  "rotating_order": [
+    [
+      "native",
+      "cabi",
+      "wasi"
+    ],
+    [
+      "cabi",
+      "wasi",
+      "native"
+    ],
+    [
+      "wasi",
+      "native",
+      "cabi"
+    ]
+  ],
+  "rows_per_phase": 4096,
+  "run_count": 3,
+  "rust": "1.88.0 opt-level=2 on both Rust hosts",
+  "wasmtime": "38.0.4; serial opt-level-none compilation"
+}

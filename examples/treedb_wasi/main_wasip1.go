@@ -80,7 +80,7 @@ func batch(input []byte) (err error) {
 	if n == 0 || n > maxBatch {
 		return errors.New("invalid batch count")
 	}
-	b := database.NewBatch()
+	b := database.NewBatchWithSize(int(n))
 	defer func() { err = errors.Join(err, b.Close()) }()
 	rest := input[4:]
 	for range n {
@@ -99,7 +99,7 @@ func batch(input []byte) (err error) {
 	return b.WriteSync()
 }
 
-func scan(lo, hi []byte) (out []byte, err error) {
+func scan(lo, hi []byte, limit int, stopAtLimit bool) (out []byte, err error) {
 	if len(hi) > maxKey {
 		return nil, errors.New("invalid range limit")
 	}
@@ -112,11 +112,17 @@ func scan(lo, hi []byte) (out []byte, err error) {
 	count := 0
 	var key []byte
 	for ; it.Valid(); it.Next() {
+		if count == limit {
+			if stopAtLimit {
+				break
+			}
+			return nil, errors.New("range exceeds WASI demo row limit")
+		}
 		// Copy before loading the value. The prefix-compressed leaf
 		// prefetch may use the node's scratch to inspect later keys.
 		key = it.KeyCopy(key[:0])
 		k, v := key, it.Value()
-		if count == maxScan || len(out)+8+len(k)+len(v) > capacity {
+		if len(out)+8+len(k)+len(v) > capacity {
 			return nil, errors.New("range exceeds WASI demo response limit")
 		}
 		out = appendPair(out, k, v)
@@ -124,6 +130,32 @@ func scan(lo, hi []byte) (out []byte, err error) {
 	}
 	binary.LittleEndian.PutUint32(out, uint32(count))
 	return out, it.Error()
+}
+
+// readFixedBatch matches the #6104 one-snapshot, fixed-width read path.
+func readFixedBatch(keys []byte) (out []byte, err error) {
+	const kb, vb = 8, 128
+	if len(keys) == 0 || len(keys)%kb != 0 || len(keys)/kb > maxBatch {
+		return nil, errors.New("invalid fixed-width batch keys")
+	}
+	snap := database.AcquireSnapshot()
+	if snap == nil {
+		return nil, errors.New("could not acquire snapshot")
+	}
+	defer snap.Close()
+	out = workspace[:len(keys)/kb*vb]
+	for i := range len(keys) / kb {
+		pos := i * vb
+		actual, err := snap.GetAppend(keys[i*kb:(i+1)*kb], out[pos:pos:pos+vb])
+		if err != nil {
+			return nil, err
+		}
+		if len(actual) != vb {
+			return nil, errors.New("expected fixed-width batch value")
+		}
+		copy(out[pos:pos+vb], actual)
+	}
+	return out, nil
 }
 
 //go:wasmexport treedb_call
@@ -140,12 +172,11 @@ func call(op, n uint32) int32 {
 			return failure(errors.New("open takes no input and only one store at a time"))
 		}
 		opts := treedb.OptionsFor(treedb.ProfileCommandWALDurable, "/db")
-		opts.CommandWALSegmentTargetBytes = 1 << 20
 		db, e := treedb.Open(opts)
 		if e != nil {
 			return failure(fmt.Errorf("open /db: %w", e))
 		}
-		if db.DurabilityMode() != "wal_on_sync" {
+		if db.DurabilityMode() != "wal_on_sync" || db.ResolvedProfile() != treedb.ProfileCommandWALDurable {
 			return failure(errors.Join(errors.New("unexpected durability profile"), db.Close()))
 		}
 		database = db
@@ -163,14 +194,14 @@ func call(op, n uint32) int32 {
 		if n > maxKey {
 			return failure(errors.New("key is too large"))
 		}
-		out, err = database.Get(input)
-		if err == nil && out == nil {
+		out, err = database.GetAppend(input, workspace[:0])
+		if errors.Is(err, treedb.ErrKeyNotFound) {
 			return -1
 		}
 	case 3:
 		err = batch(input)
 	case 4:
-		err = withPair(input, func(lo, hi []byte) error { out, err = scan(lo, hi); return err })
+		err = withPair(input, func(lo, hi []byte) error { out, err = scan(lo, hi, maxScan, false); return err })
 	case 5:
 		if n > maxKey {
 			return failure(errors.New("key is too large"))
@@ -189,6 +220,13 @@ func call(op, n uint32) int32 {
 		database = nil
 	case 8:
 		out = input // measure mailbox round trip without storage access
+	case 9:
+		out, err = readFixedBatch(input)
+	case 10:
+		if len(input) != 8 {
+			return failure(errors.New("invalid fixed-width scan start"))
+		}
+		out, err = scan(input, nil, maxBatch, true)
 	default:
 		err = fmt.Errorf("unknown WASI demo op %d", op)
 	}
