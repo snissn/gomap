@@ -481,13 +481,16 @@ func encodeColumnManifestHeaderRecord(input ColumnPublishManifestEncodeInput, ge
 	writeManifestUint64(&b, uint64(input.Prepared.CommandBytes))
 	writeManifestUint64(&b, uint64(input.Prepared.RowRemainderBytes))
 	writeManifestUint64(&b, uint64(input.Prepared.ColumnPayloadBytes))
-	writeManifestUint64(&b, uint64(columnManifestPreparedPartCount(input.Prepared.Assets)))
+	writeManifestUint64(&b, uint64(columnManifestPreparedPartCountAtGeneration(input.Prepared.Assets, generation)))
 	return b.Bytes(), nil
 }
 
-func columnManifestPreparedPartCount(assets []ColumnPreparedAsset) int {
+func columnManifestPreparedPartCountAtGeneration(assets []ColumnPreparedAsset, generation uint64) int {
 	count := 0
 	for _, asset := range assets {
+		if asset.Ref.Generation != generation {
+			continue
+		}
 		if asset.Ref.Kind == ColumnAssetKindTCS1PartImage || asset.Ref.Kind == ColumnAssetKindTCS1TypedColumnPart {
 			count++
 		}

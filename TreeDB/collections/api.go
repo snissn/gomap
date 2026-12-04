@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"runtime"
 	"runtime/pprof"
 	"slices"
@@ -14678,6 +14679,67 @@ func (c *Collection) insertBatchNoIndex(
 	// base roots before stale-root validation rejects concurrent modifications.
 	defer func() { _ = snap.Close() }()
 
+	initMeta := c.currentMeta()
+	var (
+		overlappedTypedPrepWG  sync.WaitGroup
+		overlappedTypedBatch   *typedColumnAdapterPreparedBatch
+		overlappedTypedImage   *preparedTypedColumnPartImage
+		overlappedDeclaredRows []columnDeclaredRow
+		overlappedTypedPrepErr error
+	)
+	overlappedTypedPrepActive := execOpts.prepared == nil &&
+		execOpts.trustedFloat32Projection == nil &&
+		len(entries) > 0 &&
+		runtime.GOMAXPROCS(0) > 1 &&
+		columnStoreWriteEnabled(initMeta) &&
+		initMeta.Options.ColumnStore != nil &&
+		columnStoreHasTypedColumnPartOwners(*initMeta.Options.ColumnStore) &&
+		normalizedDocumentFormat(initMeta.Options.DocumentFormat) == DocumentFormatJSON
+	if overlappedTypedPrepActive {
+		if _, normalized := cosineNormalizedF32V1Definition(initMeta); normalized {
+			overlappedTypedPrepActive = false
+		}
+	}
+	if overlappedTypedPrepActive {
+		prepCfg := initMeta.Options.ColumnStore.copy()
+		overlappedTypedPrepWG.Add(1)
+		go func() {
+			defer overlappedTypedPrepWG.Done()
+			var rows []columnDeclaredRow
+			var prepErr error
+			if columnStoreSupportsFastJSONDeclaredExtraction(prepCfg) {
+				docIDs := make([][]byte, len(entries))
+				docBytes := make([][]byte, len(entries))
+				for i := range entries {
+					docIDs[i] = entries[i].id
+					docBytes[i] = entries[i].document
+				}
+				rows, _, prepErr = prepHybridExtractDeclaredRowsParallel(prepCfg, docIDs, docBytes, math.MaxInt64)
+			} else {
+				docs := columnWriteDocumentsFromNoIndexEntries(entries)
+				rows, prepErr = extractColumnDeclaredRowsFromJSONDocuments(prepCfg, docs)
+			}
+			if prepErr != nil {
+				overlappedTypedPrepErr = prepErr
+				return
+			}
+			typedBatch, prepErr := prepareTypedColumnPartBatchFromSource(prepCfg, 0, newTypedColumnDeclaredRowSource(prepCfg.Columns, rows))
+			if prepErr != nil {
+				overlappedTypedPrepErr = prepErr
+				return
+			}
+			typedImage, prepErr := prepareTypedColumnPartImageFromPreparedBatch(typedBatch)
+			if prepErr != nil {
+				overlappedTypedPrepErr = prepErr
+				return
+			}
+			overlappedDeclaredRows = rows
+			overlappedTypedBatch = typedBatch
+			overlappedTypedImage = typedImage
+		}()
+		defer overlappedTypedPrepWG.Wait()
+	}
+
 	var retainedDocuments [][]byte
 	var retainedTemplateRecords []templateV1Record
 	var retainedSemanticStreamBlocks memtable.Table
@@ -15001,6 +15063,17 @@ func (c *Collection) insertBatchNoIndex(
 		return current, nil
 	}
 	if columnStoreWriteEnabled(c.currentMeta()) {
+		if overlappedTypedPrepActive {
+			overlappedTypedPrepWG.Wait()
+			overlappedTypedPrepActive = false
+			if overlappedTypedPrepErr != nil {
+				return nil, overlappedTypedPrepErr
+			}
+			if !retainedDeclaredRowsReady && len(overlappedDeclaredRows) == len(entries) {
+				retainedDeclaredRows = overlappedDeclaredRows
+				retainedDeclaredRowsReady = true
+			}
+		}
 		if columnDocuments == nil {
 			columnDocuments = columnWriteDocumentsFromNoIndexEntries(entries)
 		}
@@ -15024,13 +15097,13 @@ func (c *Collection) insertBatchNoIndex(
 					if execOpts.prepared != nil {
 						return execOpts.prepared.typedBatch
 					}
-					return nil
+					return overlappedTypedBatch
 				}(),
 				preparedTypedImage: func() *preparedTypedColumnPartImage {
 					if execOpts.prepared != nil {
 						return execOpts.prepared.preparedTypedImage
 					}
-					return nil
+					return overlappedTypedImage
 				}(),
 				meta:              c.currentMeta(),
 				catalog:           catalog,
@@ -15111,6 +15184,15 @@ func (c *Collection) insertBatchNoIndex(
 	execOpts.templateEncoder.learnTemplateV1Templates(c, execOpts.learnedTemplates)
 	c.recordInsertBatchStats(stats, execOpts)
 	return maybeInsertBatchResultIDs(resultIDs, execOpts), nil
+}
+
+func columnStoreSupportsFastJSONDeclaredExtraction(cfg ColumnStoreConfig) bool {
+	for _, col := range cfg.Columns {
+		if col.Path == "" || !columnDeclaredJSONParserValueSupported(col.ValueType) {
+			return false
+		}
+	}
+	return true
 }
 
 func rejectNoIndexBatchDocumentConflicts(snap *backenddb.Snapshot, catalog *collectionCatalog, rootName string, entries []noIndexBatchEntry, presortedKeys [][]byte) error {
