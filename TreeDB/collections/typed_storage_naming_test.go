@@ -795,8 +795,8 @@ var typedStorageLegacyNameAllowlist = []typedStorageLegacyNameAllowlistEntry{
 	{path: "TreeDB/collections/column_primary_row_locator_range.go", classification: typedStorageLegacyCompatibility, matchingLines: 2, occurrences: 3},
 	{path: "TreeDB/collections/column_primary_row_locator_range_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 3, occurrences: 4},
 	{path: "TreeDB/collections/column_store_compaction.go", classification: typedStorageLegacyCompatibility, matchingLines: 41, occurrences: 48},
-	{path: "TreeDB/collections/column_store_compaction_merge.go", classification: typedStorageLegacyCompatibility, matchingLines: 9, occurrences: 12},
-	{path: "TreeDB/collections/column_store_compaction_merge_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 6, occurrences: 8},
+	{path: "TreeDB/collections/column_store_compaction_merge.go", classification: typedStorageLegacyCompatibility, matchingLines: 11, occurrences: 14},
+	{path: "TreeDB/collections/column_store_compaction_merge_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 37, occurrences: 42},
 	{path: "TreeDB/collections/column_store_compaction_test.go", classification: typedStorageLegacyCompatibility, matchingLines: 78, occurrences: 90},
 	// Typed-storage compaction wiring and soak/benchmark coverage consume the
 	// compatibility-retained schema options and compaction method names.
