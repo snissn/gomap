@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"strconv"
 	"unicode/utf8"
 
 	"github.com/buger/jsonparser"
@@ -28,6 +29,14 @@ type templateV1LookupCache struct {
 	id1      uint64
 	tpl1     *templateV1Template
 	invalid1 bool
+	admit    func(uint64) error
+}
+
+func (c *templateV1LookupCache) admitBytes(n int) error {
+	if c == nil || c.admit == nil || n <= 0 {
+		return nil
+	}
+	return c.admit(memtable.COWAllocationCharge(uint64(n)))
 }
 
 func templateV1HasInvalidUTF8Field(fields []string) bool {
@@ -102,8 +111,9 @@ func (cf *compiledDocumentFilter) matchTemplateV1NativeRead(r *NativeJSONRead, r
 		charge += n
 		return nil
 	}
+	cache := templateV1LookupCache{admit: admit}
 	wrapped := &nativeCachedTemplateResolver{read: r, admit: admit}
-	return cf.matchTemplateV1(root, wrapped)
+	return cf.matchTemplateV1Cached(root, wrapped, &cache)
 }
 
 func (cf *compiledDocumentFilter) matchTemplateV1Cached(root templateV1ObjectRef, resolver templateV1Resolver, cache *templateV1LookupCache) (bool, error) {
@@ -269,7 +279,11 @@ func lookupTemplateV1ObjectField(obj templateV1ObjectRef, field string, resolver
 					}
 					continue
 				}
-				if string(normalizeTemplateV1UTF8Bytes([]byte(candidate))) == field {
+				norm, normErr := normalizeTemplateV1UTF8String(candidate, cache)
+				if normErr != nil {
+					return nil, false, normErr
+				}
+				if compareBytesToString(norm, field) == 0 {
 					ord = i
 					break
 				}
@@ -307,19 +321,11 @@ func parseTemplateV1BracketArrayIndex(seg string) (uint64, bool) {
 	if len(seg) < 3 || seg[0] != '[' || seg[len(seg)-1] != ']' {
 		return 0, false
 	}
-	var idx uint64
-	for i := 1; i < len(seg)-1; i++ {
-		c := seg[i]
-		if c < '0' || c > '9' {
-			return 0, false
-		}
-		d := uint64(c - '0')
-		if idx > (uint64(math.MaxInt)-d)/10 {
-			return 0, false
-		}
-		idx = idx*10 + d
+	idx, err := strconv.Atoi(seg[1 : len(seg)-1])
+	if err != nil || idx < 0 {
+		return 0, false
 	}
-	return idx, true
+	return uint64(idx), true
 }
 
 func lookupTemplateV1PathSegs(root templateV1ObjectRef, segs []string, resolver templateV1Resolver, cache *templateV1LookupCache) ([]byte, bool, error) {
@@ -551,13 +557,30 @@ func compareTemplateV1StringBytesWithFieldValue(strBytes []byte, target FieldVal
 	return compareBytesToString(strBytes, norm.Str), true
 }
 
-func normalizeTemplateV1UTF8Bytes(raw []byte) []byte {
+func normalizeTemplateV1UTF8Bytes(raw []byte, cache *templateV1LookupCache) ([]byte, error) {
 	if utf8.Valid(raw) {
-		return raw
+		return raw, nil
 	}
 	// Match appendJSONQuotedBytes: each invalid UTF-8 byte (RuneError with size 1)
-	// becomes one U+FFFD replacement character.
-	out := make([]byte, 0, len(raw)+8)
+	// becomes one U+FFFD replacement character (3 bytes, +2 bytes delta).
+	outLen := len(raw)
+	for i := 0; i < len(raw); {
+		if raw[i] < utf8.RuneSelf {
+			i++
+			continue
+		}
+		c, size := utf8.DecodeRune(raw[i:])
+		if c == utf8.RuneError && size == 1 {
+			outLen += 2
+			i++
+			continue
+		}
+		i += size
+	}
+	if err := cache.admitBytes(outLen); err != nil {
+		return nil, err
+	}
+	out := make([]byte, 0, outLen)
 	start := 0
 	for i := 0; i < len(raw); {
 		if raw[i] < utf8.RuneSelf {
@@ -579,7 +602,50 @@ func normalizeTemplateV1UTF8Bytes(raw []byte) []byte {
 	if start < len(raw) {
 		out = append(out, raw[start:]...)
 	}
-	return out
+	return out, nil
+}
+
+func normalizeTemplateV1UTF8String(s string, cache *templateV1LookupCache) ([]byte, error) {
+	outLen := len(s)
+	for i := 0; i < len(s); {
+		if s[i] < utf8.RuneSelf {
+			i++
+			continue
+		}
+		c, size := utf8.DecodeRuneInString(s[i:])
+		if c == utf8.RuneError && size == 1 {
+			outLen += 2
+			i++
+			continue
+		}
+		i += size
+	}
+	if err := cache.admitBytes(outLen); err != nil {
+		return nil, err
+	}
+	out := make([]byte, 0, outLen)
+	start := 0
+	for i := 0; i < len(s); {
+		if s[i] < utf8.RuneSelf {
+			i++
+			continue
+		}
+		c, size := utf8.DecodeRuneInString(s[i:])
+		if c == utf8.RuneError && size == 1 {
+			if start < i {
+				out = append(out, s[start:i]...)
+			}
+			out = utf8.AppendRune(out, utf8.RuneError)
+			i++
+			start = i
+			continue
+		}
+		i += size
+	}
+	if start < len(s) {
+		out = append(out, s[start:]...)
+	}
+	return out, nil
 }
 
 func compareTemplateV1JSONNumberBytesWithFieldValue(numBytes []byte, target FieldValue) (int, bool) {
@@ -608,7 +674,7 @@ func templateV1JSONNumberBytesModMatch(numBytes []byte, divisor, remainder int64
 	return int64(tr)%divisor == remainder
 }
 
-func compareTemplateV1ScalarWithFieldValue(raw []byte, target FieldValue) (int, bool, error) {
+func compareTemplateV1ScalarWithFieldValue(raw []byte, target FieldValue, cache *templateV1LookupCache) (int, bool, error) {
 	if len(raw) == 0 {
 		return 0, false, errors.New("collections: malformed template-v1 value")
 	}
@@ -627,7 +693,10 @@ func compareTemplateV1ScalarWithFieldValue(raw []byte, target FieldValue) (int, 
 		if err != nil {
 			return 0, false, err
 		}
-		strBytes = normalizeTemplateV1UTF8Bytes(strBytes)
+		strBytes, err = normalizeTemplateV1UTF8Bytes(strBytes, cache)
+		if err != nil {
+			return 0, false, err
+		}
 		cmp, ok := compareTemplateV1StringBytesWithFieldValue(strBytes, target)
 		return cmp, ok, nil
 	case templateV1KindBytes:
@@ -641,6 +710,9 @@ func compareTemplateV1ScalarWithFieldValue(raw []byte, target FieldValue) (int, 
 		if encLen <= len(stackBuf) {
 			b64 = stackBuf[:encLen]
 		} else {
+			if err := cache.admitBytes(encLen); err != nil {
+				return 0, false, err
+			}
 			b64 = make([]byte, encLen)
 		}
 		base64.StdEncoding.Encode(b64, payload)
@@ -698,7 +770,7 @@ func compareTemplateV1ScalarWithFieldValue(raw []byte, target FieldValue) (int, 
 	}
 }
 
-func templateV1ScalarMatchesAny(raw []byte, candidates []FieldValue) (bool, error) {
+func templateV1ScalarMatchesAny(raw []byte, candidates []FieldValue, cache *templateV1LookupCache) (bool, error) {
 	if len(raw) == 0 {
 		return false, errors.New("collections: malformed template-v1 value")
 	}
@@ -707,7 +779,10 @@ func templateV1ScalarMatchesAny(raw []byte, candidates []FieldValue) (bool, erro
 		if err != nil {
 			return false, err
 		}
-		strBytes = normalizeTemplateV1UTF8Bytes(strBytes)
+		strBytes, err = normalizeTemplateV1UTF8Bytes(strBytes, cache)
+		if err != nil {
+			return false, err
+		}
 		for _, candidate := range candidates {
 			if candidate.Kind == FieldValueString {
 				if string(strBytes) == candidate.Str {
@@ -722,7 +797,7 @@ func templateV1ScalarMatchesAny(raw []byte, candidates []FieldValue) (bool, erro
 		return false, nil
 	}
 	for _, candidate := range candidates {
-		cmp, ok, err := compareTemplateV1ScalarWithFieldValue(raw, candidate)
+		cmp, ok, err := compareTemplateV1ScalarWithFieldValue(raw, candidate, cache)
 		if err != nil {
 			return false, err
 		}
@@ -858,33 +933,33 @@ func templateV1NumericModMatch(raw []byte, divisor, remainder int64) (bool, erro
 	}
 }
 
-func (p *compiledFieldPredicate) matchTemplateV1Scalar(raw []byte) (bool, error) {
+func (p *compiledFieldPredicate) matchTemplateV1Scalar(raw []byte, cache *templateV1LookupCache) (bool, error) {
 	switch p.op {
 	case FilterOpEq:
-		cmp, ok, err := compareTemplateV1ScalarWithFieldValue(raw, p.value)
+		cmp, ok, err := compareTemplateV1ScalarWithFieldValue(raw, p.value, cache)
 		return err == nil && ok && cmp == 0, err
 	case FilterOpNe:
-		cmp, ok, err := compareTemplateV1ScalarWithFieldValue(raw, p.value)
+		cmp, ok, err := compareTemplateV1ScalarWithFieldValue(raw, p.value, cache)
 		if err != nil {
 			return false, err
 		}
 		return !ok || cmp != 0, nil
 	case FilterOpGt:
-		cmp, ok, err := compareTemplateV1ScalarWithFieldValue(raw, p.value)
+		cmp, ok, err := compareTemplateV1ScalarWithFieldValue(raw, p.value, cache)
 		return err == nil && ok && cmp > 0, err
 	case FilterOpGte:
-		cmp, ok, err := compareTemplateV1ScalarWithFieldValue(raw, p.value)
+		cmp, ok, err := compareTemplateV1ScalarWithFieldValue(raw, p.value, cache)
 		return err == nil && ok && cmp >= 0, err
 	case FilterOpLt:
-		cmp, ok, err := compareTemplateV1ScalarWithFieldValue(raw, p.value)
+		cmp, ok, err := compareTemplateV1ScalarWithFieldValue(raw, p.value, cache)
 		return err == nil && ok && cmp < 0, err
 	case FilterOpLte:
-		cmp, ok, err := compareTemplateV1ScalarWithFieldValue(raw, p.value)
+		cmp, ok, err := compareTemplateV1ScalarWithFieldValue(raw, p.value, cache)
 		return err == nil && ok && cmp <= 0, err
 	case FilterOpIn:
-		return templateV1ScalarMatchesAny(raw, p.values)
+		return templateV1ScalarMatchesAny(raw, p.values, cache)
 	case FilterOpNin:
-		matched, err := templateV1ScalarMatchesAny(raw, p.values)
+		matched, err := templateV1ScalarMatchesAny(raw, p.values, cache)
 		if err != nil {
 			return false, err
 		}
@@ -899,7 +974,10 @@ func (p *compiledFieldPredicate) matchTemplateV1Scalar(raw []byte) (bool, error)
 			if err != nil {
 				return false, err
 			}
-			strBytes = normalizeTemplateV1UTF8Bytes(strBytes)
+			strBytes, err = normalizeTemplateV1UTF8Bytes(strBytes, cache)
+			if err != nil {
+				return false, err
+			}
 			return p.re.Match(strBytes), nil
 		case templateV1KindBytes:
 			payload, err := readTemplateV1LengthPrefixedPayload(raw)
@@ -912,6 +990,9 @@ func (p *compiledFieldPredicate) matchTemplateV1Scalar(raw []byte) (bool, error)
 			if encLen <= len(stackBuf) {
 				b64 = stackBuf[:encLen]
 			} else {
+				if err := cache.admitBytes(encLen); err != nil {
+					return false, err
+				}
 				b64 = make([]byte, encLen)
 			}
 			base64.StdEncoding.Encode(b64, payload)
@@ -977,7 +1058,7 @@ func (p *compiledFieldPredicate) matchTemplateV1Value(raw []byte, resolver templ
 		}
 		if !isArr {
 			if len(p.values) == 1 {
-				cmp, ok, err := compareTemplateV1ScalarWithFieldValue(raw, p.values[0])
+				cmp, ok, err := compareTemplateV1ScalarWithFieldValue(raw, p.values[0], cache)
 				return err == nil && ok && cmp == 0, err
 			}
 			return false, nil
@@ -994,7 +1075,7 @@ func (p *compiledFieldPredicate) matchTemplateV1Value(raw []byte, resolver templ
 				if err := skipTemplateV1ValueCached(raw, &pos, resolver, cache); err != nil {
 					return false, err
 				}
-				cmp, ok, err := compareTemplateV1ScalarWithFieldValue(raw[elemStart:pos:pos], target)
+				cmp, ok, err := compareTemplateV1ScalarWithFieldValue(raw[elemStart:pos:pos], target, cache)
 				if err != nil {
 					return false, err
 				}
@@ -1039,7 +1120,7 @@ func (p *compiledFieldPredicate) matchTemplateV1Value(raw []byte, resolver templ
 		return false, nil
 	case FilterOpNe:
 		if !isArr {
-			return p.matchTemplateV1Scalar(raw)
+			return p.matchTemplateV1Scalar(raw, cache)
 		}
 		count, pos, err := readTemplateV1ArrayHeader(raw)
 		if err != nil {
@@ -1050,7 +1131,7 @@ func (p *compiledFieldPredicate) matchTemplateV1Value(raw []byte, resolver templ
 			if err := skipTemplateV1ValueCached(raw, &pos, resolver, cache); err != nil {
 				return false, err
 			}
-			cmp, ok, err := compareTemplateV1ScalarWithFieldValue(raw[start:pos:pos], p.value)
+			cmp, ok, err := compareTemplateV1ScalarWithFieldValue(raw[start:pos:pos], p.value, cache)
 			if err != nil {
 				return false, err
 			}
@@ -1061,7 +1142,7 @@ func (p *compiledFieldPredicate) matchTemplateV1Value(raw []byte, resolver templ
 		return true, nil
 	case FilterOpNin:
 		if !isArr {
-			return p.matchTemplateV1Scalar(raw)
+			return p.matchTemplateV1Scalar(raw, cache)
 		}
 		count, pos, err := readTemplateV1ArrayHeader(raw)
 		if err != nil {
@@ -1072,7 +1153,7 @@ func (p *compiledFieldPredicate) matchTemplateV1Value(raw []byte, resolver templ
 			if err := skipTemplateV1ValueCached(raw, &pos, resolver, cache); err != nil {
 				return false, err
 			}
-			matched, err := templateV1ScalarMatchesAny(raw[start:pos:pos], p.values)
+			matched, err := templateV1ScalarMatchesAny(raw[start:pos:pos], p.values, cache)
 			if err != nil {
 				return false, err
 			}
@@ -1083,7 +1164,7 @@ func (p *compiledFieldPredicate) matchTemplateV1Value(raw []byte, resolver templ
 		return true, nil
 	default:
 		if !isArr {
-			return p.matchTemplateV1Scalar(raw)
+			return p.matchTemplateV1Scalar(raw, cache)
 		}
 		count, pos, err := readTemplateV1ArrayHeader(raw)
 		if err != nil {
@@ -1094,7 +1175,7 @@ func (p *compiledFieldPredicate) matchTemplateV1Value(raw []byte, resolver templ
 			if err := skipTemplateV1ValueCached(raw, &pos, resolver, cache); err != nil {
 				return false, err
 			}
-			ok, err := p.matchTemplateV1Scalar(raw[start:pos:pos])
+			ok, err := p.matchTemplateV1Scalar(raw[start:pos:pos], cache)
 			if err != nil {
 				return false, err
 			}

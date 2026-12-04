@@ -783,3 +783,133 @@ func TestDocumentFilterTemplateV1NativeAdmissionBudgetEnforced(t *testing.T) {
 		t.Fatalf("post-release direct native filter = (%v, %v), want (true, nil)", matched, matchErr)
 	}
 }
+
+func TestDocumentFilterTemplateV1NativeBytesConversionBufferAdmission(t *testing.T) {
+	mgr, cleanup := openTestCollectionManagerForTier1(t, true)
+	defer cleanup()
+
+	col := createTier2TestCollection(t, mgr, &CollectionMeta{
+		Name:    "t2_native_bytes_admit",
+		Options: CollectionOptions{DocumentFormat: DocumentFormatTemplateV1},
+	})
+	payload := bytes.Repeat([]byte{'A'}, 64*1024)
+	input, err := EncodeTemplateV1Document(
+		[]string{"_id", "blob"},
+		[]any{"b1", payload},
+	)
+	if err != nil {
+		t.Fatalf("EncodeTemplateV1Document: %v", err)
+	}
+	if _, err := col.Insert([]byte("b1"), input); err != nil {
+		t.Fatalf("Insert: %v", err)
+	}
+	stored, found, err := col.GetInto([]byte("b1"), nil)
+	if err != nil || !found {
+		t.Fatalf("GetInto: found=%v err=%v", found, err)
+	}
+	mat, err := col.NewStoredDocumentJSONMaterializer()
+	if err != nil {
+		t.Fatalf("NewStoredDocumentJSONMaterializer: %v", err)
+	}
+	defer func() { _ = mat.Close() }()
+
+	compiledRegex, err := compileDocumentFilter(DocumentFilter{
+		Predicates: []FieldPredicate{
+			{Field: "blob", Op: FilterOpRegex, Value: FieldString("^QUFB")},
+		},
+	})
+	if err != nil {
+		t.Fatalf("compileDocumentFilter(regex): %v", err)
+	}
+	compiledEq, err := compileDocumentFilter(DocumentFilter{
+		Predicates: []FieldPredicate{
+			{Field: "blob", Op: FilterOpEq, Value: FieldString("nope")},
+		},
+	})
+	if err != nil {
+		t.Fatalf("compileDocumentFilter(eq): %v", err)
+	}
+
+	// Warm the template cache on mat.nativeRead first.
+	var scratch []byte
+	if ok, err := matchCompiledStoredDocumentFilter(DocumentFormatTemplateV1, stored, compiledRegex, mat, &scratch); err != nil || !ok {
+		t.Fatalf("warm regex filter = (%v, %v), want (true, nil)", ok, err)
+	}
+
+	// Leave only 8 KiB headroom — enough for cached template lookup, NOT enough for
+	// the ~87 KiB base64 conversion buffer.
+	budget := mat.nativeRead.capture.NativeAllocator().(*memtable.COWBudget)
+	blocker, err := budget.AcquireExternal(0)
+	if err != nil {
+		t.Fatalf("AcquireExternal(0): %v", err)
+	}
+	const headroom = 8 * 1024
+	avail := budget.Limits().MaxInFlightBytes - budget.Stats().ReservedBytes
+	if avail > headroom {
+		if err := blocker.Resize(avail - headroom); err != nil {
+			blocker.Close()
+			t.Fatalf("Resize: %v", err)
+		}
+	}
+
+	_, regexErr := matchCompiledStoredDocumentFilter(DocumentFormatTemplateV1, stored, compiledRegex, mat, &scratch)
+	_, eqErr := matchCompiledStoredDocumentFilter(DocumentFormatTemplateV1, stored, compiledEq, mat, &scratch)
+	blocker.Close()
+
+	if !errors.Is(regexErr, memtable.ErrCOWCapacity) {
+		t.Fatalf("expected ErrCOWCapacity for bytes $regex under tight budget, got %v", regexErr)
+	}
+	if !errors.Is(eqErr, memtable.ErrCOWCapacity) {
+		t.Fatalf("expected ErrCOWCapacity for bytes $eq under tight budget, got %v", eqErr)
+	}
+}
+
+func TestDocumentFilterTemplateV1SignedBracketArrayIndexParity(t *testing.T) {
+	input := encodeTestDocForFormat(t, DocumentFormatTemplateV1, `{"_id":"s1","arr":[7,11]}`)
+	prepared, _, _, resolver, err := prepareTemplateV1InsertDocuments([][]byte{input}, nil, false, false)
+	if err != nil {
+		t.Fatalf("prepareTemplateV1InsertDocuments: %v", err)
+	}
+	raw := prepared[0]
+	mat := &StoredDocumentJSONMaterializer{
+		documentFormat:   DocumentFormatTemplateV1,
+		templateResolver: resolver,
+	}
+	jsonBytes, err := mat.MaterializeJSONInto(nil, raw)
+	if err != nil {
+		t.Fatalf("MaterializeJSONInto: %v", err)
+	}
+	root, err := parseTemplateV1StoredDocument(raw)
+	if err != nil {
+		t.Fatalf("parseTemplateV1StoredDocument: %v", err)
+	}
+
+	cases := []struct {
+		name      string
+		field     string
+		wantVal   int64
+		wantMatch bool
+	}{
+		{"plus_zero", "arr.[+0]", 7, true},
+		{"minus_zero", "arr.[-0]", 7, true},
+		{"plus_one", "arr.[+1]", 11, true},
+		{"minus_one", "arr.[-1]", 7, false},
+	}
+	for _, tc := range cases {
+		compiled, err := compileDocumentFilter(DocumentFilter{
+			Predicates: []FieldPredicate{{Field: tc.field, Op: FilterOpEq, Value: FieldInt64(tc.wantVal)}},
+		})
+		if err != nil {
+			t.Fatalf("compile(%s): %v", tc.name, err)
+		}
+		want, wantErr := compiled.matchJSON(jsonBytes)
+		got, gotErr := compiled.matchTemplateV1(root, resolver)
+		if (gotErr != nil) != (wantErr != nil) || got != want {
+			t.Fatalf("signed bracket index parity mismatch %s (%s): direct=(%v,%v) json=(%v,%v)",
+				tc.name, tc.field, got, gotErr, want, wantErr)
+		}
+		if got != tc.wantMatch {
+			t.Fatalf("signed bracket index %s (%s) = %v, want %v", tc.name, tc.field, got, tc.wantMatch)
+		}
+	}
+}
