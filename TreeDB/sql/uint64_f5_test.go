@@ -130,6 +130,9 @@ func TestSQLJSONDocumentUint64LiteralParity(t *testing.T) {
 	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
 		Name:    "json_u64_f5",
 		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatJSON},
+		Indexes: []collections.IndexDefinition{
+			{Name: "idx_n", Field: "n", ValueType: collections.IndexValueBSONOrderedV2},
+		},
 	}); err != nil {
 		t.Fatalf("CreateCollection: %v", err)
 	}
@@ -145,5 +148,12 @@ func TestSQLJSONDocumentUint64LiteralParity(t *testing.T) {
 	}
 	if cnt != 1 {
 		t.Fatalf("got COUNT(*)=%d, want 1", cnt)
+	}
+	var gotN uint64
+	if err := db.QueryRowContext(ctx, `SELECT n FROM json_u64_f5 WHERE n = 9223372036854775809`).Scan(&gotN); err != nil {
+		t.Fatalf("SELECT n: %v", err)
+	}
+	if gotN != 9223372036854775809 {
+		t.Fatalf("got n=%d, want 9223372036854775809", gotN)
 	}
 }

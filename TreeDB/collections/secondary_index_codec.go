@@ -527,6 +527,9 @@ func appendAnyIndexKeyComponentV2(dst []byte, value any, found bool) ([]byte, []
 		if i, ok := parseCanonicalDecimalInt64(v.String()); ok {
 			return appendInt64IndexKeyComponentV2(dst, i)
 		}
+		if u, ok := parseCanonicalDecimalUint64(v.String()); ok {
+			return appendUint64IndexKeyComponentV2(dst, u)
+		}
 		f, err := v.Float64()
 		if err != nil {
 			return dst, nil, fmt.Errorf("collections: invalid numeric value %q: %w", v.String(), err)
