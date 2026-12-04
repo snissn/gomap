@@ -54,24 +54,40 @@ func (s *Server) invalidateDroppedCollections(state *connState, names ...string)
 	}
 	// Close only open cursors belonging to the dropped collections so unrelated
 	// queries continue uninterrupted.
-	if len(names) > 0 {
-		droppedSet := make(map[string]struct{}, len(names))
-		for _, name := range names {
-			droppedSet[name] = struct{}{}
-		}
+	if len(names) > 0 && s.cursorCount.Load() > 0 {
 		closed := 0
-		s.cursorMu.Lock()
-		for id, cursor := range s.cursors {
-			if cursor == nil {
-				delete(s.cursors, id)
-				continue
+		if len(names) == 1 {
+			droppedName := names[0]
+			s.cursorMu.Lock()
+			for id, cursor := range s.cursors {
+				if cursor == nil {
+					delete(s.cursors, id)
+					continue
+				}
+				if cursor.collection == droppedName {
+					delete(s.cursors, id)
+					closed++
+				}
 			}
-			if _, ok := droppedSet[cursor.collection]; ok {
-				delete(s.cursors, id)
-				closed++
+			s.cursorMu.Unlock()
+		} else {
+			droppedSet := make(map[string]struct{}, len(names))
+			for _, name := range names {
+				droppedSet[name] = struct{}{}
 			}
+			s.cursorMu.Lock()
+			for id, cursor := range s.cursors {
+				if cursor == nil {
+					delete(s.cursors, id)
+					continue
+				}
+				if _, ok := droppedSet[cursor.collection]; ok {
+					delete(s.cursors, id)
+					closed++
+				}
+			}
+			s.cursorMu.Unlock()
 		}
-		s.cursorMu.Unlock()
 		if closed > 0 {
 			s.cursorCount.Add(-int64(closed))
 			for i := 0; i < closed; i++ {
@@ -188,13 +204,35 @@ func (s *Server) handleDropCollection(state *connState, sections []iwire.Section
 	if _, err := s.satisfyMutationAckPolicy(sections, nil); err != nil {
 		return nil, err
 	}
+	var dst []byte
+	if state != nil {
+		dst = state.denseMeta[:0]
+	}
+	dst = appendDropCollectionMeta(dst, dropped, s.catalogVersion.Load())
+	if state != nil {
+		state.denseMeta = dst
+	}
 	return []iwire.Section{{
-		ID: iwire.SectionResponseMeta,
-		Bytes: appendStringMap(nil, map[string]string{
-			"dropped":         strconv.FormatBool(dropped),
-			"catalog_version": strconv.FormatUint(s.catalogVersion.Load(), 10),
-		}),
+		ID:    iwire.SectionResponseMeta,
+		Bytes: dst,
 	}}, nil
+}
+
+func appendDropCollectionMeta(dst []byte, dropped bool, catalogVersion uint64) []byte {
+	var numBuf [24]byte
+	versionBytes := strconv.AppendUint(numBuf[:0], catalogVersion, 10)
+	droppedStr := "false"
+	if dropped {
+		droppedStr = "true"
+	}
+	// Sorted key order matching appendStringMap: "catalog_version", "dropped".
+	dst = binary.AppendUvarint(dst, 2)
+	dst = appendString(dst, "catalog_version")
+	dst = binary.AppendUvarint(dst, uint64(len(versionBytes)))
+	dst = append(dst, versionBytes...)
+	dst = appendString(dst, "dropped")
+	dst = appendString(dst, droppedStr)
+	return dst
 }
 
 func (s *Server) handleDropCollectionsByPrefix(state *connState, sections []iwire.Section) ([]iwire.Section, error) {
@@ -237,10 +275,11 @@ func (s *Server) handleDropCollectionsByPrefix(state *connState, sections []iwir
 }
 
 func (s *Server) handleMutateDocuments(ctx context.Context, state *connState, sections []iwire.Section) ([]byte, error) {
-	if _, err := s.admitMutationAckPolicy(sections); err != nil {
+	ack, err := s.admitMutationAckPolicy(sections)
+	if err != nil {
 		return nil, err
 	}
-	_, col, err := s.openCollectionRef(state, sections)
+	colName, col, err := s.openCollectionRef(state, sections)
 	if err != nil {
 		return nil, err
 	}
@@ -269,6 +308,25 @@ func (s *Server) handleMutateDocuments(ctx context.Context, state *connState, se
 		}
 	}
 	var res collections.MutateResult
+	if req.ByID && !req.Upsert {
+		if combinedRes, combined := defaultMutateCombiner.run(s, mutateCombineRequest{
+			collectionName: colName,
+			collection:     col,
+			docID:          req.DocumentID,
+			mutation:       req.Mutation,
+			ack:            ack,
+		}); combined {
+			if combinedRes.err != nil {
+				return nil, combinedRes.err
+			}
+			var resBuf [64]byte
+			resPayload := appendMutateResult(resBuf[:0], combinedRes.res)
+			return iwire.AppendSection(state.responseScratch(), iwire.Section{
+				ID:    iwire.SectionTier1Payload,
+				Bytes: resPayload,
+			})
+		}
+	}
 	if req.ByID {
 		res, err = col.MutateDocument(req.DocumentID, req.Mutation, collections.MutateOptions{
 			Upsert:        req.Upsert,
@@ -290,7 +348,8 @@ func (s *Server) handleMutateDocuments(ctx context.Context, state *connState, se
 	if _, err := s.satisfyMutationAckPolicy(sections, col); err != nil {
 		return nil, err
 	}
-	resPayload := appendMutateResult(nil, res)
+	var resBuf [64]byte
+	resPayload := appendMutateResult(resBuf[:0], res)
 	return iwire.AppendSection(state.responseScratch(), iwire.Section{
 		ID:    iwire.SectionTier1Payload,
 		Bytes: resPayload,
@@ -323,9 +382,10 @@ func (s *Server) handleDeleteByFilter(ctx context.Context, state *connState, sec
 	if _, err := s.satisfyMutationAckPolicy(sections, col); err != nil {
 		return nil, err
 	}
+	var varintBuf [16]byte
 	return iwire.AppendSection(state.responseScratch(), iwire.Section{
 		ID:    iwire.SectionTier1Payload,
-		Bytes: appendVarintI64(nil, deleted),
+		Bytes: appendVarintI64(varintBuf[:0], deleted),
 	})
 }
 

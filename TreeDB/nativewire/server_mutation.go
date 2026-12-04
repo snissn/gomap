@@ -393,7 +393,7 @@ func (s *Server) handleReplaceBatch(state *connState, sections []iwire.Section) 
 		return nil, err
 	}
 	catalogVersion, hasCatalogVersion := s.mutationCatalogVersion()
-	return []iwire.Section{ackMetaCountsVersion(actualAck, catalogVersion, hasCatalogVersion,
+	return []iwire.Section{ackMetaCountsVersionInto(state, actualAck, catalogVersion, hasCatalogVersion,
 		responseMetaCount{key: "matched_count", value: matched},
 		responseMetaCount{key: "modified_count", value: modified},
 	)}, nil
@@ -490,7 +490,7 @@ func (s *Server) handleUpdateBSONSet(state *connState, sections []iwire.Section)
 		return nil, err
 	}
 	catalogVersion, hasCatalogVersion := s.mutationCatalogVersion()
-	return []iwire.Section{ackMetaCountsVersion(actualAck, catalogVersion, hasCatalogVersion,
+	return []iwire.Section{ackMetaCountsVersionInto(state, actualAck, catalogVersion, hasCatalogVersion,
 		responseMetaCount{key: "matched_count", value: boolCount(matched)},
 		responseMetaCount{key: "modified_count", value: boolCount(modified)},
 	)}, nil
@@ -605,8 +605,8 @@ func (s *Server) handleDeleteBatch(state *connState, sections []iwire.Section) (
 	if err := s.rejectClusterLocalMutation("delete_batch"); err != nil {
 		return nil, err
 	}
-	s.metadataMu.Lock()
-	defer s.metadataMu.Unlock()
+	s.metadataMu.RLock()
+	defer s.metadataMu.RUnlock()
 	if err := s.checkCatalogGuard(sections); err != nil {
 		return nil, err
 	}
@@ -631,7 +631,16 @@ func (s *Server) handleDeleteBatch(state *connState, sections []iwire.Section) (
 	if err := s.admitMutationAck(ack); err != nil {
 		return nil, err
 	}
-	deleted, err := collection.DeleteBatch(ids)
+	var deleted int
+	if len(ids) == 1 {
+		ok, delErr := collection.DeleteDocument(ids[0])
+		err = delErr
+		if ok {
+			deleted = 1
+		}
+	} else {
+		deleted, err = collection.DeleteBatch(ids)
+	}
 	if err != nil {
 		return nil, metadataWrap(err)
 	}
@@ -640,7 +649,19 @@ func (s *Server) handleDeleteBatch(state *connState, sections []iwire.Section) (
 		return nil, err
 	}
 	catalogVersion, hasCatalogVersion := s.mutationCatalogVersion()
-	return []iwire.Section{ackMetaCountsVersion(actualAck, catalogVersion, hasCatalogVersion, responseMetaCount{key: "deleted_count", value: deleted})}, nil
+	return []iwire.Section{ackMetaCountsVersionInto(state, actualAck, catalogVersion, hasCatalogVersion, responseMetaCount{key: "deleted_count", value: deleted})}, nil
+}
+
+func ackMetaCountsVersionInto(state *connState, policy AckPolicy, catalogVersion uint64, hasCatalogVersion bool, counts ...responseMetaCount) iwire.Section {
+	var dst []byte
+	if state != nil {
+		dst = state.denseMeta[:0]
+	}
+	dst = appendAckMetaPayloadVersion(dst, policy, catalogVersion, hasCatalogVersion, counts...)
+	if state != nil {
+		state.denseMeta = dst
+	}
+	return iwire.Section{ID: iwire.SectionResponseMeta, Bytes: dst}
 }
 
 func (s *Server) handleFlushCollection(state *connState, sections []iwire.Section) ([]iwire.Section, error) {
