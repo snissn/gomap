@@ -1905,22 +1905,22 @@ func (cp *CompiledPlan) finalizeGroupedTable(ctx context.Context, tbl *arenaGrou
 	if n == 0 || cp.plan.Distinct || cp.plan.Limit <= 0 {
 		return cp.finalizeGroupedTuples(ctx, tbl.Finalize(), stats)
 	}
-	keep := cp.plan.Offset + cp.plan.Limit
-	if keep <= 0 {
+	offset := cp.plan.Offset
+	if offset < 0 {
+		offset = 0
+	}
+	if offset >= n {
 		return nil, nil
+	}
+	keep := n
+	if cp.plan.Limit < n-offset {
+		keep = offset + cp.plan.Limit
 	}
 
 	// Fast path A: no ORDER BY, no HAVING, LIMIT < total groups.
 	if len(cp.orderBy) == 0 && cp.havingExpr == nil && keep < n {
-		if cp.plan.Offset >= n {
-			return nil, nil
-		}
-		end := keep
-		if end > n {
-			end = n
-		}
-		selected := make([][]Value, 0, end-cp.plan.Offset)
-		for i := cp.plan.Offset; i < end; i++ {
+		selected := make([][]Value, 0, keep-offset)
+		for i := offset; i < keep; i++ {
 			selected = append(selected, tbl.materializeEntryOwned(i))
 		}
 		return cp.emitGroupedRows(ctx, selected, stats)
@@ -1928,7 +1928,7 @@ func (cp *CompiledPlan) finalizeGroupedTable(ctx context.Context, tbl *arenaGrou
 
 	// Fast path B: ORDER BY + LIMIT where keep is much smaller than n.
 	// Maintain a bounded max-heap of size keep so rejected groups allocate 0 bytes.
-	if len(cp.orderBy) > 0 && keep*4 < n {
+	if len(cp.orderBy) > 0 && keep > 0 && keep < n/4 {
 		maxMem := cp.opts.effectiveMaxMemoryBytes()
 		scratch := AcquireExecutorScratch(maxMem)
 		defer scratch.Release()

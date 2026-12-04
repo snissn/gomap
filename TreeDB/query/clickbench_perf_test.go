@@ -295,3 +295,50 @@ func TestLikeFastPathParity(t *testing.T) {
 		}
 	}
 }
+
+func TestGroupByTopKHugeLimitNoOverflow(t *testing.T) {
+	col, cleanup := openInternalTestCollection(t, collections.DocumentFormatJSON)
+	defer cleanup()
+
+	if _, err := col.InsertBatch([][]byte{[]byte("doc-1")}, [][]byte{[]byte(`{"g":1,"x":42}`)}); err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+	if err := col.Flush(); err != nil {
+		t.Fatalf("flush: %v", err)
+	}
+
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name   string
+		offset int
+		limit  int
+		want   int
+	}{
+		{name: "limit_mul4_overflow", offset: 0, limit: 4611686018427387904, want: 1},
+		{name: "limit_max_int", offset: 0, limit: math.MaxInt, want: 1},
+		{name: "offset_plus_limit_overflow", offset: 1, limit: math.MaxInt, want: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			plan := QueryPlan{
+				GroupBy: &GroupBySpec{
+					Keys: []NamedExpr{{Name: "g", Expr: Field("g")}},
+					Aggs: []AggSpec{{Name: "cnt", Op: AggCountStar}},
+				},
+				OrderBy: []OrderBySpec{{Expr: Field("cnt"), Desc: true}},
+				Offset:  tc.offset,
+				Limit:   tc.limit,
+			}
+			cp, err := Compile(col, nil, plan, QueryOptions{NullSemantics: NullSemanticsSQL, Workers: 1})
+			if err != nil {
+				t.Fatalf("compile: %v", err)
+			}
+			res, err := cp.Execute(ctx)
+			if err != nil {
+				t.Fatalf("exec: %v", err)
+			}
+			if len(res.Rows) != tc.want {
+				t.Fatalf("got %d rows, want %d", len(res.Rows), tc.want)
+			}
+		})
+	}
+}
