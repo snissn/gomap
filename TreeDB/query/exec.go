@@ -54,6 +54,8 @@ func (cp *CompiledPlan) Execute(ctx context.Context) (*QueryResult, error) {
 		rows, err = cp.execColumnSidecar(ctx, &stats)
 	case RouteCoveringIndex:
 		rows, err = cp.execCoveringIndex(ctx, &stats)
+	case RoutePrimaryKeyRange:
+		rows, err = cp.execPrimaryKeyRange(ctx, &stats)
 	case RouteVectorFilteredANN:
 		rows, err = cp.execVectorFilteredANN(ctx, &stats)
 	case RouteTextBM25F:
@@ -1182,6 +1184,241 @@ func (cp *CompiledPlan) execLateMaterializedTopN(ctx context.Context, stats *Exe
 	return rows, nil
 }
 
+// --- Route 5b: Primary Key (_id) Bounded Range Scan ---
+
+func (cp *CompiledPlan) execPrimaryKeyRange(ctx context.Context, stats *ExecutionStats) ([]Row, error) {
+	spec := cp.pkRange
+	if spec == nil {
+		return cp.execParallelProjectedScan(ctx, stats)
+	}
+	if spec.empty {
+		if cp.hasGroupBy && cp.plan.Lookup == nil {
+			if len(cp.groupKeys) == 0 {
+				maxMem := cp.opts.effectiveMaxMemoryBytes()
+				scratch := AcquireExecutorScratch(maxMem)
+				defer scratch.Release()
+				tbl, err := newArenaGroupTable(0, cp.groupAggs, cp.opts.NullSemantics, &scratch.Bytes, &scratch.Values, maxMem, nil)
+				if err != nil {
+					return nil, err
+				}
+				return cp.finalizeGroupedTuples(ctx, tbl.Finalize(), stats)
+			}
+			return nil, nil
+		}
+		return nil, nil
+	}
+
+	maxMem := cp.opts.effectiveMaxMemoryBytes()
+	maxScan := cp.opts.MaxScanDocs
+	docFmt := cp.col.StorageLayoutSummary().DocumentFormat
+
+	var proj *collections.RowFieldProjector
+	if len(cp.projectedFields) > 0 {
+		var err error
+		proj, err = cp.col.NewRowFieldProjector(cp.projectedFields, collections.RowFieldProjectorOptions{})
+		if err != nil {
+			return nil, err
+		}
+		defer proj.Close()
+	}
+	var mat *collections.StoredDocumentJSONMaterializer
+	if docFmt == collections.DocumentFormatTemplateV1 {
+		var err error
+		mat, err = cp.col.NewStoredDocumentJSONMaterializer()
+		if err != nil {
+			return nil, err
+		}
+		defer mat.Close()
+	}
+
+	scratch := AcquireExecutorScratch(maxMem)
+	defer scratch.Release()
+	scratch.EnsureTuple(cp.totalRowSlots)
+
+	projectRecord := func(rec collections.BorrowedDocumentRecord) error {
+		clear(scratch.Tuple)
+		if proj == nil {
+			return nil
+		}
+		if _, err := proj.Extract(rec.Document, scratch.Projected[:len(cp.projectedFields)]); err != nil {
+			return err
+		}
+		for pi := range cp.projectedFields {
+			if scratch.Projected[pi].Kind == collections.ProjectedScalarOther {
+				v, err := extractStructuredFieldValue(docFmt, rec.Document, cp.projectedFields[pi], mat, scratch, false)
+				if err != nil {
+					return err
+				}
+				scratch.Tuple[pi] = v
+			} else {
+				scratch.Tuple[pi] = ValueFromProjectedScalar(scratch.Projected[pi])
+			}
+		}
+		return nil
+	}
+
+	scanOpts := collections.PrimaryKeyRangeScanOptions{
+		Start:          spec.start,
+		HasStart:       spec.hasStart,
+		StartInclusive: spec.startInclusive,
+		End:            spec.end,
+		HasEnd:         spec.hasEnd,
+		EndInclusive:   spec.endInclusive,
+		Reverse:        spec.reverse,
+	}
+
+	// Fast direct GroupBy path when no Lookup.
+	if cp.hasGroupBy && cp.plan.Lookup == nil {
+		tbl, err := newArenaGroupTable(len(cp.groupKeys), cp.groupAggs, cp.opts.NullSemantics, &scratch.Bytes, &scratch.Values, maxMem, nil)
+		if err != nil {
+			return nil, err
+		}
+		if cap(scratch.GroupKeys) < len(cp.groupKeys) {
+			scratch.GroupKeys = make([]Value, len(cp.groupKeys))
+		} else {
+			scratch.GroupKeys = scratch.GroupKeys[:len(cp.groupKeys)]
+		}
+		var scanned int64
+		_, err = cp.col.ScanBorrowedDocumentsRangeFunc(scanOpts, math.MaxInt, func(rec collections.BorrowedDocumentRecord) (bool, error) {
+			if scanned&1023 == 0 {
+				if err := ctx.Err(); err != nil {
+					return false, err
+				}
+			}
+			scanned++
+			if maxScan > 0 && scanned > maxScan {
+				return false, ErrScanLimitExceeded
+			}
+			stats.RowsExamined++
+			stats.PrimaryDocsRead++
+			if err := projectRecord(rec); err != nil {
+				return false, err
+			}
+			meta := cp.makeRowMeta(rec.ID, 0, false, rec.Document, mat)
+			if spec.residualFilter && cp.filterExpr != nil {
+				ok, err := cp.filterExpr.EvalBool(scratch.Tuple, meta, &scratch.RowArena, cp.opts.NullSemantics)
+				if err != nil {
+					return false, err
+				}
+				if !ok {
+					scratch.RowArena.Reset()
+					return true, nil
+				}
+			}
+			for _, pp := range cp.preProject {
+				v, err := pp.expr.Eval(scratch.Tuple, meta, &scratch.RowArena, cp.opts.NullSemantics)
+				if err != nil {
+					return false, err
+				}
+				scratch.Tuple[pp.slotIdx] = v
+			}
+			if err := tbl.UpdateRow(scratch.Tuple, meta, cp.groupKeys, scratch.GroupKeys, &scratch.RowArena); err != nil {
+				return false, err
+			}
+			scratch.RowArena.Reset()
+			return true, nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		stats.GroupsCreated = int64(len(tbl.entries))
+		stats.MemoryBytesUsed = tbl.memoryUsed()
+		return cp.finalizeGroupedTuples(ctx, tbl.Finalize(), stats)
+	}
+
+	// Non-GroupBy (or Lookup) path.
+	directOrder := spec.orderSatisfied && !cp.hasGroupBy && cp.plan.Lookup == nil && !cp.plan.Distinct
+	canEarlyStop := directOrder && cp.plan.Limit > 0
+	offsetRemaining := 0
+	limitTarget := 0
+	if directOrder {
+		offsetRemaining = cp.plan.Offset
+		limitTarget = cp.plan.Limit
+	}
+	initCap := 64
+	if canEarlyStop && limitTarget < initCap {
+		initCap = limitTarget
+	}
+	staged := make([]stagedRow, 0, initCap)
+	var stagedMem int64
+	var scanned int64
+
+	_, err := cp.col.ScanBorrowedDocumentsRangeFunc(scanOpts, math.MaxInt, func(rec collections.BorrowedDocumentRecord) (bool, error) {
+		if scanned&1023 == 0 {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+		}
+		scanned++
+		if maxScan > 0 && scanned > maxScan {
+			return false, ErrScanLimitExceeded
+		}
+		stats.RowsExamined++
+		stats.PrimaryDocsRead++
+		if err := projectRecord(rec); err != nil {
+			return false, err
+		}
+		meta := cp.makeRowMeta(rec.ID, 0, false, rec.Document, mat)
+		if spec.residualFilter && cp.filterExpr != nil {
+			ok, err := cp.filterExpr.EvalBool(scratch.Tuple, meta, &scratch.RowArena, cp.opts.NullSemantics)
+			if err != nil {
+				return false, err
+			}
+			if !ok {
+				scratch.RowArena.Reset()
+				return true, nil
+			}
+		}
+		if directOrder && offsetRemaining > 0 {
+			offsetRemaining--
+			scratch.RowArena.Reset()
+			return true, nil
+		}
+		for _, pp := range cp.preProject {
+			v, err := pp.expr.Eval(scratch.Tuple, meta, &scratch.RowArena, cp.opts.NullSemantics)
+			if err != nil {
+				return false, err
+			}
+			scratch.Tuple[pp.slotIdx] = v
+		}
+		tup := make([]Value, cp.totalRowSlots)
+		var rowBytes int64 = int64(len(rec.ID)) + int64(cp.totalRowSlots)*valueElemSize
+		for ti := range tup {
+			tup[ti] = CloneValueOwned(scratch.Tuple[ti])
+			rowBytes += ValueApproxBytes(tup[ti])
+		}
+		var docCopy []byte
+		if cp.needsFullDoc && len(rec.Document) > 0 {
+			docCopy = bytes.Clone(rec.Document)
+			rowBytes += int64(len(docCopy))
+		}
+		stagedMem += rowBytes
+		if maxMem > 0 && stagedMem > maxMem {
+			return false, ErrMemoryLimitExceeded
+		}
+		staged = append(staged, stagedRow{
+			id:    bytes.Clone(rec.ID),
+			tuple: tup,
+			doc:   docCopy,
+		})
+		scratch.RowArena.Reset()
+		if canEarlyStop && len(staged) >= limitTarget {
+			return false, nil
+		}
+		return true, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if stagedMem > stats.MemoryBytesUsed {
+		stats.MemoryBytesUsed = stagedMem
+	}
+	if directOrder {
+		return cp.finalizeStagedRowsSkipOrder(ctx, staged, false, true, stats)
+	}
+	return cp.finishStagedPipeline(ctx, staged, stats)
+}
+
 // --- Route 5: Indexed Row Scan ---
 
 func (cp *CompiledPlan) execIndexedRowScan(ctx context.Context, stats *ExecutionStats) ([]Row, error) {
@@ -2261,6 +2498,10 @@ func (cp *CompiledPlan) emitGroupedRows(ctx context.Context, filtered [][]Value,
 }
 
 func (cp *CompiledPlan) finalizeStagedRows(ctx context.Context, staged []stagedRow, applyOffsetLimit bool, stats *ExecutionStats) ([]Row, error) {
+	return cp.finalizeStagedRowsSkipOrder(ctx, staged, applyOffsetLimit, false, stats)
+}
+
+func (cp *CompiledPlan) finalizeStagedRowsSkipOrder(ctx context.Context, staged []stagedRow, applyOffsetLimit bool, skipOrderBy bool, stats *ExecutionStats) ([]Row, error) {
 	var postMat *collections.StoredDocumentJSONMaterializer
 	if cp.col != nil && cp.col.StorageLayoutSummary().DocumentFormat == collections.DocumentFormatTemplateV1 {
 		var mErr error
@@ -2275,7 +2516,7 @@ func (cp *CompiledPlan) finalizeStagedRows(ctx context.Context, staged []stagedR
 	defer scratch.Release()
 
 	// Apply OrderBy before PostProject / Offset / Limit.
-	if len(cp.orderBy) > 0 && len(staged) > 1 {
+	if !skipOrderBy && len(cp.orderBy) > 0 && len(staged) > 1 {
 		keys := make([][]Value, len(staged))
 		var sortMem int64
 		for i := range staged {

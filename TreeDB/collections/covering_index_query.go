@@ -358,6 +358,37 @@ func runCoveringIndexQueryAtSnapshot(ctx context.Context, req CoveringIndexQuery
 
 	case CoveringIndexQueryGroupBy:
 		groupComps := req.GroupByComponents
+		// Zero-allocation fast path for single-field typed secondary indexes
+		// (Int64/Double/Bool/String): avoids per-key []CoveringIndexValue slice
+		// allocation and compares values directly on the stack.
+		if idx.ValueType != IndexValueBSONOrderedV2 && groupComps == 1 && !req.GroupByComputeMin && !req.GroupByComputeMax {
+			var curGroup *CoveringIndexGroup
+			var curVal CoveringIndexValue
+			err = visitRange(idx.Name, start, end, false, func(key []byte) (bool, error) {
+				if req.MaxScanEntries > 0 && res.Diagnostics.IndexEntriesScanned >= req.MaxScanEntries {
+					return false, ErrCoveringIndexScanLimitExceeded
+				}
+				res.Diagnostics.IndexEntriesScanned++
+				val, prefixLen, decErr := decodeLegacyIndexKeyComponent(idx.ValueType, key)
+				if decErr != nil {
+					return false, decErr
+				}
+				if prefixLen >= len(key) {
+					return false, errors.New("collections: malformed secondary index key: missing document id")
+				}
+				if curGroup == nil || !curVal.equal(val) {
+					if req.Limit > 0 && len(res.Groups) >= req.Limit {
+						return false, nil
+					}
+					curVal = val
+					res.Groups = append(res.Groups, CoveringIndexGroup{Keys: []CoveringIndexValue{val}})
+					curGroup = &res.Groups[len(res.Groups)-1]
+				}
+				curGroup.Count++
+				return true, nil
+			})
+			return res, err
+		}
 		var curGroup *CoveringIndexGroup
 		err = visitRange(idx.Name, start, end, false, func(key []byte) (bool, error) {
 			if req.MaxScanEntries > 0 && res.Diagnostics.IndexEntriesScanned >= req.MaxScanEntries {

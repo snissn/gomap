@@ -1,6 +1,7 @@
 package collections
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"errors"
@@ -8,9 +9,14 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"unsafe"
 
 	"github.com/buger/jsonparser"
 	backenddb "github.com/snissn/gomap/TreeDB/db"
+	"github.com/snissn/gomap/TreeDB/internal/iterator"
+	"github.com/snissn/gomap/TreeDB/internal/memtable"
+	"github.com/snissn/gomap/TreeDB/node"
+	"github.com/snissn/gomap/TreeDB/page"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
 )
@@ -759,7 +765,11 @@ func planCoveringDistinctQuery(meta CollectionMeta, field string, filter Documen
 	// index on field (legacy typed indexes omit explicit null / mismatched-type values).
 	if filter.IsEmpty() {
 		for _, idx := range meta.Indexes {
-			if !shouldDedupeIndexDocumentIDs(idx, meta.Options) && isAscendingSingleFieldIndex(idx, field) && idx.ValueType == IndexValueBSONOrderedV2 {
+			if shouldDedupeIndexDocumentIDs(idx, meta.Options) || !isAscendingSingleFieldIndex(idx, field) {
+				continue
+			}
+			_, nonNullTyped := RowSchemaTypedIndexColumnInfo(meta, field, idx.ValueType)
+			if idx.ValueType == IndexValueBSONOrderedV2 || nonNullTyped {
 				return CoveringIndexQueryRequest{
 					IndexName:       idx.Name,
 					Kind:            CoveringIndexQueryDistinct,
@@ -1036,4 +1046,365 @@ func isNumericFieldValue(v FieldValue) bool {
 	}
 	return norm.Kind == FieldValueInt32 || norm.Kind == FieldValueInt64 || norm.Kind == FieldValueFloat64 ||
 		(norm.Kind == FieldValueRawBSON && bsoncore.Type(norm.BSONType) == bsoncore.TypeDecimal128)
+}
+
+// RowSchemaTypedIndexColumnInfo reports whether meta.Options.RowSchema declares
+// field with a strict RowColumnType matching the single-type secondary index
+// value type vt, and whether that column is declared non-nullable.
+//
+// Single-type secondary indexes (IndexValueInt64, IndexValueDouble,
+// IndexValueBool, IndexValueString) omit NULL, missing, and wrong-type rows
+// even when Sparse is false. Covering queries can rely on completeness without
+// a NULL-excluding filter only when matchesType && notNull is true.
+func RowSchemaTypedIndexColumnInfo(meta CollectionMeta, field string, vt IndexValueType) (matchesType bool, notNull bool) {
+	if meta.Options.RowSchema == nil || field == "" {
+		return false, false
+	}
+	var wantType RowColumnType
+	switch vt {
+	case IndexValueInt64:
+		wantType = RowColInt64
+	case IndexValueDouble:
+		wantType = RowColFloat64
+	case IndexValueBool:
+		wantType = RowColBool
+	case IndexValueString:
+		wantType = RowColString
+	default:
+		return false, false
+	}
+	for _, col := range meta.Options.RowSchema.Columns {
+		if col.Name == field {
+			if col.Type != wantType {
+				return false, false
+			}
+			return true, !col.Nullable
+		}
+	}
+	return false, false
+}
+
+// PrimaryKeyRangeScanOptions configures Collection.ScanBorrowedDocumentsRangeFunc.
+type PrimaryKeyRangeScanOptions struct {
+	Start          []byte
+	HasStart       bool
+	StartInclusive bool
+	End            []byte
+	HasEnd         bool
+	EndInclusive   bool
+	Reverse        bool
+}
+
+func primaryKeyRangeScanBounds(opts PrimaryKeyRangeScanOptions) (startBound, endBound []byte, empty bool) {
+	if opts.HasEnd && !opts.EndInclusive && len(opts.End) == 0 {
+		return nil, nil, true
+	}
+	if opts.HasStart && opts.HasEnd {
+		cmp := bytes.Compare(opts.Start, opts.End)
+		if cmp > 0 || (cmp == 0 && (!opts.StartInclusive || !opts.EndInclusive)) {
+			return nil, nil, true
+		}
+	}
+	if opts.HasStart {
+		if opts.StartInclusive {
+			startBound = opts.Start
+		} else {
+			startBound = make([]byte, len(opts.Start)+1)
+			copy(startBound, opts.Start)
+			startBound[len(opts.Start)] = 0x00
+		}
+	}
+	if opts.HasEnd {
+		if opts.EndInclusive {
+			endBound = make([]byte, len(opts.End)+1)
+			copy(endBound, opts.End)
+			endBound[len(opts.End)] = 0x00
+		} else {
+			endBound = opts.End
+		}
+	}
+	return startBound, endBound, false
+}
+
+// ScanBorrowedDocumentsRangeFunc visits live primary collection documents whose
+// IDs fall within the bounded range described by opts, in ascending ID order
+// (or descending ID order when opts.Reverse is true), without scanning keys
+// outside the requested range.
+//
+// BorrowedDocumentRecord.ID and BorrowedDocumentRecord.Document are borrowed
+// views valid only until fn returns. Callers must not mutate or retain either
+// slice, and must not reenter Collection from within fn.
+func (c *Collection) ScanBorrowedDocumentsRangeFunc(opts PrimaryKeyRangeScanOptions, maxDocuments int, fn func(BorrowedDocumentRecord) (bool, error)) (bool, error) {
+	if c == nil {
+		return false, errCollectionNil
+	}
+	if maxDocuments <= 0 {
+		return false, errors.New("collections: max documents must be positive")
+	}
+	if fn == nil {
+		return false, errors.New("collections: scan callback is nil")
+	}
+	startBound, endBound, empty := primaryKeyRangeScanBounds(opts)
+	if empty {
+		return false, nil
+	}
+	if c.nativeJSON != nil {
+		return c.nativeScanBorrowedDocumentsRange(startBound, endBound, opts.Reverse, maxDocuments, fn)
+	}
+	if c.db == nil {
+		return false, errCollectionDBNil
+	}
+	var scanStats CollectionDocumentScanStats
+	defer func() { c.setLastDocumentScanStats(scanStats) }()
+	if err := c.flushBufferedWrites(); err != nil {
+		return false, err
+	}
+	snap := c.db.AcquireSnapshot()
+	if snap == nil {
+		return false, backenddb.ErrClosed
+	}
+	defer func() { _ = snap.Close() }()
+	catalog, err := c.catalogForSnapshot(snap)
+	if err != nil {
+		return false, err
+	}
+	if catalog == nil {
+		return false, errCollectionNotFound
+	}
+	var it iterator.UnsafeIterator
+	if opts.Reverse {
+		it, err = collectionReverseIteratorAtCatalogRoot(snap, catalog, collectionPrimaryRootName(catalog.meta.Name), startBound, endBound, false)
+	} else {
+		it, err = collectionIteratorAtCatalogRoot(snap, catalog, collectionPrimaryRootName(catalog.meta.Name), startBound, endBound, false)
+	}
+	if err != nil {
+		return false, err
+	}
+	if it == nil {
+		return false, nil
+	}
+	defer func() { _ = it.Close() }()
+	if columnStoreCanReconstructDocument(catalog.meta) {
+		delegate := func(rec DocumentRecord) (bool, error) {
+			return fn(BorrowedDocumentRecord{ID: rec.ID, Document: rec.Document})
+		}
+		scanStats.GenericFallback = true
+		return c.scanDocumentsFuncWithColumnReconstruction(snap, catalog, it, maxDocuments, delegate, &scanStats)
+	}
+	truncated := false
+	scanned := 0
+	for it.Valid() {
+		if it.IsDeleted() {
+			it.Next()
+			continue
+		}
+		id := it.UnsafeKey()
+		if len(startBound) > 0 && bytes.Compare(id, startBound) < 0 {
+			if opts.Reverse {
+				break
+			}
+			it.Next()
+			continue
+		}
+		if len(endBound) > 0 && bytes.Compare(id, endBound) >= 0 {
+			if !opts.Reverse {
+				break
+			}
+			it.Next()
+			continue
+		}
+		if scanned >= maxDocuments {
+			truncated = true
+			break
+		}
+		doc := it.UnsafeValue()
+		if doc == nil {
+			if err := it.Error(); err != nil {
+				return false, err
+			}
+		}
+		scanned++
+		next, err := fn(BorrowedDocumentRecord{
+			ID:       id,
+			Document: doc,
+		})
+		if err != nil {
+			return false, err
+		}
+		if !next {
+			return false, nil
+		}
+		it.Next()
+	}
+	if err := it.Error(); err != nil {
+		return false, err
+	}
+	return truncated, nil
+}
+
+func (c *Collection) nativeScanBorrowedDocumentsRange(startBound, endBound []byte, reverse bool, maxDocuments int, fn func(BorrowedDocumentRecord) (bool, error)) (truncated bool, resultErr error) {
+	if c.manager.isClosing() {
+		return false, backenddb.ErrClosed
+	}
+	read, err := c.nativeJSON.Capture(c.name)
+	if err != nil {
+		return false, err
+	}
+	defer func() { resultErr = errors.Join(resultErr, read.Close()) }()
+	if !reverse {
+		return read.scanBorrowedDocumentsPKRange(startBound, endBound, maxDocuments, fn)
+	}
+	var collected []DocumentRecord
+	_, err = read.scanBorrowedDocumentsPKRange(startBound, endBound, math.MaxInt, func(rec BorrowedDocumentRecord) (bool, error) {
+		collected = append(collected, DocumentRecord{
+			ID:       bytes.Clone(rec.ID),
+			Document: bytes.Clone(rec.Document),
+		})
+		return true, nil
+	})
+	if err != nil {
+		return false, err
+	}
+	scanned := 0
+	for i := len(collected) - 1; i >= 0; i-- {
+		if scanned >= maxDocuments {
+			return true, nil
+		}
+		scanned++
+		next, err := fn(BorrowedDocumentRecord{ID: collected[i].ID, Document: collected[i].Document})
+		if err != nil || !next {
+			return false, err
+		}
+	}
+	return false, nil
+}
+
+func (r *NativeJSONRead) scanBorrowedDocumentsPKRange(startBound, endBound []byte, maxDocuments int, fn func(BorrowedDocumentRecord) (bool, error)) (truncated bool, resultErr error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.capture == nil || r.failure != nil || r.closing || r.visits == ^uint32(0) {
+		return false, backenddb.ErrClosed
+	}
+	if r.domain.domain == nil {
+		return false, nil
+	}
+	if len(startBound) > page.PageSize {
+		return false, memtable.ErrCOWCapacity
+	}
+	const initialValueScratchCap = 512
+	valueScratchCharge := memtable.COWAllocationCharge(initialValueScratchCap)
+	charge := memtable.COWAllocationCharge(page.PageSize+1) +
+		memtable.COWAllocationCharge(uint64(unsafe.Sizeof(nativeDomainCursor{}))) +
+		memtable.COWAllocationCharge(2*uint64(unsafe.Sizeof(uintptr(0)))) +
+		valueScratchCharge
+	lease, err := r.capture.NativeAllocator().AdmitNativeBytes(charge)
+	if err != nil {
+		return false, err
+	}
+	operation := func() (truncated bool, operationErr error) {
+		cursor := make([]byte, page.PageSize+1)
+		valueScratch := make([]byte, 0, initialValueScratchCap)
+		var start []byte
+		if len(startBound) != 0 {
+			n := copy(cursor, startBound)
+			start = cursor[:n]
+		}
+		physical := nativeDomainCursor{read: r.domain}
+		defer func() {
+			operationErr = errors.Join(operationErr, physical.close())
+			cursor, start, valueScratch = nil, nil, nil
+		}()
+		admit := func(n uint64) error {
+			if n > ^uint64(0)-charge {
+				return memtable.ErrCOWCapacity
+			}
+			if err := lease.Resize(charge + n); err != nil {
+				return err
+			}
+			charge += n
+			return nil
+		}
+		readLeaf := r.cursorReadLeaf()
+		typed := nativeTypedMeta(r.meta)
+		reconstruct := nativeScanNeedsReconstruct(r.meta, typed)
+		physicalValInto, hasValInto := r.capture.(nativePhysicalValueIntoReader)
+		scanned := 0
+		forward := false
+		for {
+			if r.closing || r.capture == nil || r.failure != nil {
+				return false, backenddb.ErrClosed
+			}
+			entry, found, err := physical.read.seekWithCursor(start, nil, nil, readLeaf, false, nil, &physical, forward, admit)
+			if err != nil || !found {
+				return false, err
+			}
+			if len(endBound) > 0 && bytes.Compare(entry.Key, endBound) >= 0 {
+				return false, nil
+			}
+			if entry.Flags&node.FlagTombstone == 0 && scanned == maxDocuments {
+				return true, nil
+			}
+			if len(entry.Key) >= len(cursor) {
+				return false, memtable.ErrCOWCapacity
+			}
+			n := copy(cursor, entry.Key)
+			cursor[n] = 0
+			start = cursor[:n+1]
+			forward = true
+			if entry.Flags&node.FlagTombstone != 0 {
+				continue
+			}
+			id := cursor[:n]
+			var doc []byte
+			var handled bool
+			doc, handled, err = r.pendingTypedValueLocked(id, typed, nil)
+			if err != nil {
+				return false, err
+			}
+			if !handled {
+				if !reconstruct {
+					if entry.Flags&node.FlagPointer != 0 {
+						if hasValInto {
+							var val []byte
+							val, err = physicalValInto.NativeValueAtPointerInto(entry.ValuePtr, valueScratch[:0], nil)
+							if err != nil {
+								return false, err
+							}
+							if newCharge := memtable.COWAllocationCharge(uint64(cap(val))); newCharge > valueScratchCharge {
+								if err := admit(newCharge - valueScratchCharge); err != nil {
+									return false, err
+								}
+								valueScratchCharge = newCharge
+							}
+							valueScratch = val
+							doc = val
+						} else {
+							doc, err = r.readValue(entry.ValuePtr, nil)
+							if err != nil {
+								return false, err
+							}
+						}
+					} else {
+						doc = entry.Value
+					}
+				} else {
+					doc, err = r.materializeEntryLocked(id, entry, false, nil, true)
+					if err != nil {
+						return false, err
+					}
+				}
+			}
+			entry = node.LeafEntry{}
+			scanned++
+			next, err := fn(BorrowedDocumentRecord{ID: id, Document: doc})
+			doc = nil
+			if err != nil || !next {
+				return false, err
+			}
+		}
+	}
+	truncated, resultErr = operation()
+	operation = nil
+	lease.Close()
+	return truncated, resultErr
 }

@@ -1,6 +1,7 @@
 package query
 
 import (
+	"bytes"
 	"fmt"
 	"math"
 	"strings"
@@ -48,6 +49,7 @@ type CompiledPlan struct {
 	columnAggMap      []int // maps AggSpec index -> column result kind (0=count, 1=distinct, 2=int64)
 	coveringReq       *collections.CoveringIndexQueryRequest
 	coveringPlan      *coveringLoweringInfo
+	pkRange           *pkRangeSpec
 	lateMatScanFields []string
 	lateMatFilter     *CompiledExpr
 	lateMatOrderBy    []compiledOrderBy
@@ -133,6 +135,19 @@ type coveringLoweringInfo struct {
 	aggOps        []AggOp
 	distinctCol   string
 	targetSlotIdx int
+}
+
+type pkRangeSpec struct {
+	start          []byte
+	hasStart       bool
+	startInclusive bool
+	end            []byte
+	hasEnd         bool
+	endInclusive   bool
+	empty          bool
+	residualFilter bool
+	reverse        bool
+	orderSatisfied bool
 }
 
 // Explain returns a copy of the planner's ExplainPlan.
@@ -658,6 +673,11 @@ func (cp *CompiledPlan) selectRoute() error {
 
 	// 5. Covering Index-Only Query (PrimaryDocsRead == 0).
 	if cp.tryPlanCoveringIndex(meta) {
+		return nil
+	}
+
+	// 5b. Primary Key (_id) Bounded Range Scan.
+	if cp.tryPlanPrimaryKeyRange() {
 		return nil
 	}
 
@@ -1486,14 +1506,27 @@ func (cp *CompiledPlan) tryPlanCoveringIndex(meta collections.CollectionMeta) bo
 		return false
 	}
 
-	// Search for a non-sparse, non-partial, non-multikey BSONOrderedV2 index that covers this query.
+	// Search for a non-sparse, non-partial, non-multikey BSONOrderedV2 or safe
+	// single-field typed index (Int64/Double/Bool/String) that covers this query.
 	for _, idx := range meta.Indexes {
-		if idx.Sparse || idx.PartialFilter != nil || idx.MultiKey || meta.Options.AllowArrayValuesInIndex || idx.ValueType != collections.IndexValueBSONOrderedV2 {
+		if idx.Sparse || idx.PartialFilter != nil || idx.MultiKey || meta.Options.AllowArrayValuesInIndex {
+			continue
+		}
+		isTypedSingleField := idx.ValueType == collections.IndexValueInt64 ||
+			idx.ValueType == collections.IndexValueDouble ||
+			idx.ValueType == collections.IndexValueBool ||
+			idx.ValueType == collections.IndexValueString
+		if idx.ValueType != collections.IndexValueBSONOrderedV2 && !isTypedSingleField {
 			continue
 		}
 		comps := indexComponentFields(idx)
 		if len(comps) == 0 {
 			continue
+		}
+		if isTypedSingleField {
+			if len(comps) != 1 || (len(idx.Components) == 1 && idx.Components[0].Direction < 0) {
+				continue
+			}
 		}
 
 		// Match filter constraints against leading components of idx.
@@ -1503,6 +1536,7 @@ func (cp *CompiledPlan) tryPlanCoveringIndex(meta collections.CollectionMeta) bo
 		matchedFields := make(map[string]bool)
 		var pushed []string
 		validFilter := true
+		typedFilterEqOnly := false
 
 		for ci, f := range comps {
 			cs := byField[f]
@@ -1544,9 +1578,16 @@ func (cp *CompiledPlan) tryPlanCoveringIndex(meta collections.CollectionMeta) bo
 				break
 			}
 			if eqVal != nil && lo.Unbounded && hi.Unbounded {
-				prefix = append(prefix, ValueToAny(*eqVal))
+				vAny := ValueToAny(*eqVal)
+				if isTypedSingleField {
+					lower = collections.IndexRangeBound{Value: vAny, Inclusive: true}
+					upper = collections.IndexRangeBound{Value: vAny, Inclusive: true}
+					typedFilterEqOnly = true
+				} else {
+					prefix = append(prefix, vAny)
+				}
 				matchedFields[f] = true
-				pushed = append(pushed, fmt.Sprintf("%s == %v", f, ValueToAny(*eqVal)))
+				pushed = append(pushed, fmt.Sprintf("%s == %v", f, vAny))
 				continue
 			}
 			if !lo.Unbounded || !hi.Unbounded {
@@ -1573,13 +1614,59 @@ func (cp *CompiledPlan) tryPlanCoveringIndex(meta collections.CollectionMeta) bo
 			continue
 		}
 
+		allowPartialOrSparse := false
+		if isTypedSingleField {
+			f := comps[0]
+			hasMatchingRowCol, isNonNullRowCol := collections.RowSchemaTypedIndexColumnInfo(meta, f, idx.ValueType)
+			hasFilterOnField := matchedFields[f]
+			if meta.Options.RowSchema != nil {
+				if !hasMatchingRowCol {
+					continue
+				}
+				if isNonNullRowCol {
+					if wantKind == collections.CoveringIndexQueryCount && !hasFilterOnField {
+						allowPartialOrSparse = true
+					}
+				} else {
+					// Nullable RowSchema column: MIN/MAX ignore NULLs; COUNT/DISTINCT/GROUP BY
+					// require a filter that strictly excludes NULLs on this field.
+					filterExcludesNull := hasFilterOnField && (cp.opts.NullSemantics == NullSemanticsSQL || typedFilterEqOnly)
+					switch wantKind {
+					case collections.CoveringIndexQueryMin, collections.CoveringIndexQueryMax:
+						if hasFilterOnField && !filterExcludesNull {
+							continue
+						}
+					default:
+						if !filterExcludesNull {
+							continue
+						}
+					}
+				}
+			} else {
+				// Schemaless collection: guard against TD1D bytes in IndexValueString and
+				// int64>2^53 rounding in IndexValueDouble; require equality filter so NULL,
+				// missing, and wrong-type rows are strictly excluded.
+				if idx.ValueType == collections.IndexValueDouble {
+					continue
+				}
+				if idx.ValueType == collections.IndexValueString &&
+					meta.Options.DocumentFormat != collections.DocumentFormatJSON {
+					continue
+				}
+				if !typedFilterEqOnly {
+					continue
+				}
+			}
+		}
+
 		req := collections.CoveringIndexQueryRequest{
-			IndexName:       idx.Name,
-			Kind:            wantKind,
-			Prefix:          prefix,
-			Lower:           lower,
-			Upper:           upper,
-			TargetComponent: -1,
+			IndexName:            idx.Name,
+			Kind:                 wantKind,
+			Prefix:               prefix,
+			Lower:                lower,
+			Upper:                upper,
+			TargetComponent:      -1,
+			AllowPartialOrSparse: allowPartialOrSparse,
 		}
 
 		switch wantKind {
@@ -1660,6 +1747,152 @@ func (cp *CompiledPlan) tryPlanCoveringIndex(meta collections.CollectionMeta) bo
 	}
 
 	return false
+}
+
+// --- Route 5b: Primary Key (_id) Bounded Range Scan ---
+
+func (cp *CompiledPlan) tryPlanPrimaryKeyRange() bool {
+	plan := cp.plan
+	if plan.Filter == nil || plan.Unnest != nil {
+		return false
+	}
+	// In MongoDB semantics, "_id" resolves to the document field rather than strictly
+	// primary-key record metadata bytes; fall back cleanly.
+	if cp.opts.NullSemantics == NullSemanticsMongo {
+		return false
+	}
+	spec, pushed, ok := extractPKRangeSpec(plan.Filter, cp.opts.Params)
+	if !ok {
+		return false
+	}
+
+	if len(plan.OrderBy) == 0 {
+		spec.orderSatisfied = true
+	} else if len(plan.OrderBy) == 1 && !cp.hasGroupBy && len(cp.orderBy) == 1 {
+		ce := cp.orderBy[0].expr
+		if ce != nil && ce.kind == ExprFieldRef && ce.slotIdx == specialSlotID && len(ce.subPath) == 0 {
+			spec.orderSatisfied = true
+			spec.reverse = cp.orderBy[0].desc
+		}
+	}
+
+	cp.pkRange = &spec
+	cp.explain.Route = RoutePrimaryKeyRange
+	cp.explain.PushedPredicates = pushed
+	if spec.reverse {
+		cp.explain.Notes = append(cp.explain.Notes, "lowered onto Collection.ScanBorrowedDocumentsRangeFunc (reverse)")
+	} else {
+		cp.explain.Notes = append(cp.explain.Notes, "lowered onto Collection.ScanBorrowedDocumentsRangeFunc")
+	}
+	return true
+}
+
+func extractPKRangeSpec(filter *Expr, params []Value) (pkRangeSpec, []string, bool) {
+	var spec pkRangeSpec
+	var pushed []string
+
+	tightenLower := func(b []byte, inc bool) {
+		if !spec.hasStart {
+			spec.start = bytes.Clone(b)
+			spec.hasStart = true
+			spec.startInclusive = inc
+			return
+		}
+		cmp := bytes.Compare(b, spec.start)
+		if cmp > 0 {
+			spec.start = bytes.Clone(b)
+			spec.startInclusive = inc
+		} else if cmp == 0 && !inc {
+			spec.startInclusive = false
+		}
+	}
+	tightenUpper := func(b []byte, inc bool) {
+		if !spec.hasEnd {
+			spec.end = bytes.Clone(b)
+			spec.hasEnd = true
+			spec.endInclusive = inc
+			return
+		}
+		cmp := bytes.Compare(b, spec.end)
+		if cmp < 0 {
+			spec.end = bytes.Clone(b)
+			spec.endInclusive = inc
+		} else if cmp == 0 && !inc {
+			spec.endInclusive = false
+		}
+	}
+
+	var walk func(e *Expr)
+	walk = func(e *Expr) {
+		if e == nil {
+			return
+		}
+		if e.Kind == ExprBinary && e.BinOp == OpAnd {
+			walk(e.Left)
+			walk(e.Right)
+			return
+		}
+		if e.Kind == ExprBinary {
+			switch e.BinOp {
+			case OpEq, OpLt, OpLte, OpGt, OpGte:
+				var op BinaryOp
+				var val Value
+				matched := false
+				if e.Left != nil && e.Left.Kind == ExprFieldRef && e.Left.Path == "_id" {
+					if v, ok := resolveLiteralOrParam(e.Right, params); ok {
+						op = e.BinOp
+						val = v
+						matched = true
+					}
+				} else if e.Right != nil && e.Right.Kind == ExprFieldRef && e.Right.Path == "_id" {
+					if v, ok := resolveLiteralOrParam(e.Left, params); ok {
+						op = flipComparisonOp(e.BinOp)
+						val = v
+						matched = true
+					}
+				}
+				// specialSlotID evaluates to KindString (rank 3). Only KindString literals
+				// compare byte-lexicographically against primary keys.
+				if matched && val.Kind == KindString {
+					switch op {
+					case OpEq:
+						tightenLower(val.Bytes, true)
+						tightenUpper(val.Bytes, true)
+						pushed = append(pushed, fmt.Sprintf("_id == %q", string(val.Bytes)))
+					case OpGt:
+						tightenLower(val.Bytes, false)
+						pushed = append(pushed, fmt.Sprintf("_id > %q", string(val.Bytes)))
+					case OpGte:
+						tightenLower(val.Bytes, true)
+						pushed = append(pushed, fmt.Sprintf("_id >= %q", string(val.Bytes)))
+					case OpLt:
+						tightenUpper(val.Bytes, false)
+						pushed = append(pushed, fmt.Sprintf("_id < %q", string(val.Bytes)))
+					case OpLte:
+						tightenUpper(val.Bytes, true)
+						pushed = append(pushed, fmt.Sprintf("_id <= %q", string(val.Bytes)))
+					}
+					return
+				}
+			}
+		}
+		spec.residualFilter = true
+	}
+	walk(filter)
+
+	if !spec.hasStart && !spec.hasEnd {
+		return pkRangeSpec{}, nil, false
+	}
+	if spec.hasEnd && !spec.endInclusive && len(spec.end) == 0 {
+		spec.empty = true
+	}
+	if spec.hasStart && spec.hasEnd {
+		cmp := bytes.Compare(spec.start, spec.end)
+		if cmp > 0 || (cmp == 0 && (!spec.startInclusive || !spec.endInclusive)) {
+			spec.empty = true
+		}
+	}
+	return spec, pushed, true
 }
 
 // --- Route 6: Late-Materialized Top-N ---

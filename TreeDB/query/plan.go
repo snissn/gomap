@@ -49,6 +49,7 @@ const (
 	RouteTextBM25F             RouteKind = "text_bm25f"
 	RouteHybridRRF             RouteKind = "hybrid_rrf"
 	RouteLateMaterializedTopN  RouteKind = "late_materialized_topn"
+	RoutePrimaryKeyRange       RouteKind = "primary_key_range"
 	RouteIndexedRowScan        RouteKind = "indexed_row_scan"
 	RouteParallelProjectedScan RouteKind = "parallel_projected_scan"
 )
