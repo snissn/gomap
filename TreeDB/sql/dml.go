@@ -88,10 +88,13 @@ func ExecInsert(
 		docColIdx = -1
 	}
 
-	// If the collection has a strict RowSchema and the INSERT uses typed columns
-	// (not a raw doc/_doc JSON body), use native InsertRowBatch directly for
-	// zero-JSON TD1D encoding.
-	if meta.Options.RowSchema != nil && docColIdx < 0 {
+	// Strict RowSchema tables always insert through execInsertRowSchema so
+	// column types, NOT NULL constraints, and PRIMARY KEY identity cannot be
+	// bypassed via raw doc/_doc JSON payloads.
+	if meta.Options.RowSchema != nil {
+		if docColIdx >= 0 {
+			return 0, fmt.Errorf("%w: raw %q document insert is not supported on strict row-schema table %q; insert declared columns instead", ErrUnsupportedSQL, stmt.Columns[docColIdx], stmt.Table)
+		}
 		return execInsertRowSchema(col, meta.Options.RowSchema, stmt, params, idColIdx)
 	}
 

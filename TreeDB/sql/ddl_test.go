@@ -1324,3 +1324,31 @@ func TestSQLDDLReservedVirtualColumnsAndTextIDRestriction(t *testing.T) {
 		t.Fatalf("SELECT ok_text_id = (%q, %d), want (\"k1\", 7)", gotID, gotN)
 	}
 }
+
+func TestSQLDDLRowSchemaRejectsRawDocInsertBypass(t *testing.T) {
+	mgr, cleanup := openCommandWALTestManager(t, t.TempDir())
+	defer cleanup()
+	db := tdbsql.OpenDB(mgr)
+	defer func() { _ = db.Close() }()
+
+	if _, err := db.Exec(`CREATE TABLE r_pk (id INT PRIMARY KEY, n INT) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE r_pk failed: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO r_pk (_id, _doc) VALUES ('a', '{"id":1,"n":1}')`); err == nil || !strings.Contains(err.Error(), "raw \"_doc\" document insert is not supported") {
+		t.Fatalf("expected raw _doc insert rejection on RowSchema table, got err=%v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO r_pk (_id, doc) VALUES ('b', '{"id":1,"n":2}')`); err == nil || !strings.Contains(err.Error(), "raw \"doc\" document insert is not supported") {
+		t.Fatalf("expected raw doc insert rejection on RowSchema table, got err=%v", err)
+	}
+	// Declared "doc" column on RowSchema table still works as a normal typed column.
+	if _, err := db.Exec(`CREATE TABLE r_doccol (id INT PRIMARY KEY, doc TEXT NOT NULL) ENGINE = row`); err != nil {
+		t.Fatalf("CREATE TABLE r_doccol failed: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO r_doccol (id, doc) VALUES (1, 'plain-text')`); err != nil {
+		t.Fatalf("INSERT declared doc column on RowSchema table failed: %v", err)
+	}
+	var got string
+	if err := db.QueryRow(`SELECT doc FROM r_doccol WHERE id = 1`).Scan(&got); err != nil || got != "plain-text" {
+		t.Fatalf("SELECT doc from r_doccol = (%q, %v), want (\"plain-text\", nil)", got, err)
+	}
+}
