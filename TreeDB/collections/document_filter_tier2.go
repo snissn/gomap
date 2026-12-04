@@ -1440,6 +1440,30 @@ func matchCompiledStoredDocumentFilter(format DocumentFormat, current []byte, co
 		if mat == nil {
 			return false, errors.New("collections: missing template-v1 materializer")
 		}
+		if mat.columnReconstructed && !hasTemplateV1Magic(current, templateV1StoredMagic) {
+			return compiled.matchJSON(current)
+		}
+		if hasTemplateV1Magic(current, templateV1StoredMagic) {
+			if mat.nativeRead != nil {
+				root, err := parseTemplateV1StoredDocument(current)
+				if err != nil {
+					return false, err
+				}
+				return compiled.matchTemplateV1NativeRead(mat.nativeRead, root)
+			}
+			if mat.templateResolver != nil {
+				endForegroundRead := noCollectionForegroundReadEnd
+				if mat.beginForegroundRead != nil {
+					endForegroundRead = mat.beginForegroundRead()
+				}
+				defer endForegroundRead()
+				root, err := parseTemplateV1StoredDocument(current)
+				if err != nil {
+					return false, err
+				}
+				return compiled.matchTemplateV1(root, mat.templateResolver)
+			}
+		}
 		raw, err := mat.MaterializeJSONInto((*jsonScratch)[:0], current)
 		if err != nil {
 			return false, err
