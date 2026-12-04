@@ -145,6 +145,33 @@ func (c *Collection) scanBorrowedDocumentsParallelWithSnapshot(
 	return runSingleWorkerIteratorFallback(ctx, it, workerFn)
 }
 
+const parallelScanIDBufMaxCap = 64 << 10
+
+var parallelScanIDBufPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, 0, 64)
+		return &buf
+	},
+}
+
+func acquireParallelScanIDBuf() *[]byte {
+	bp := parallelScanIDBufPool.Get().(*[]byte)
+	*bp = (*bp)[:0]
+	return bp
+}
+
+func releaseParallelScanIDBuf(bp *[]byte) {
+	if bp == nil {
+		return
+	}
+	if cap(*bp) > parallelScanIDBufMaxCap {
+		*bp = nil
+		return
+	}
+	*bp = (*bp)[:0]
+	parallelScanIDBufPool.Put(bp)
+}
+
 func runParallelPrimaryRanges(
 	ctx context.Context,
 	snap *backenddb.Snapshot,
@@ -186,6 +213,8 @@ func runParallelPrimaryRanges(
 			var curIt iterator.UnsafeIterator
 			var needAdvance bool
 			var rowsSinceCtxCheck int
+			idBufPtr := acquireParallelScanIDBuf()
+			defer releaseParallelScanIDBuf(idBufPtr)
 
 			closeCur := func() error {
 				if curIt == nil {
@@ -245,7 +274,11 @@ func runParallelPrimaryRanges(
 							curIt.Next()
 							continue
 						}
-						recID := curIt.UnsafeKey()
+						// Copy UnsafeKey into worker-local reusable scratch before
+						// calling UnsafeValue so key and value slices never alias
+						// across any iterator implementation.
+						idBuf := append((*idBufPtr)[:0], curIt.UnsafeKey()...)
+						*idBufPtr = idBuf
 						doc := curIt.UnsafeValue()
 						if doc == nil {
 							if err := curIt.Error(); err != nil {
@@ -254,7 +287,7 @@ func runParallelPrimaryRanges(
 							}
 						}
 						needAdvance = true
-						return BorrowedDocumentRecord{ID: recID, Document: doc}, true, nil
+						return BorrowedDocumentRecord{ID: idBuf, Document: doc}, true, nil
 					}
 					itErr := curIt.Error()
 					closeErr := closeCur()
@@ -287,6 +320,8 @@ func runSingleWorkerIteratorFallback(
 	var needAdvance bool
 	var done bool
 	var rowsSinceCtxCheck int
+	idBufPtr := acquireParallelScanIDBuf()
+	defer releaseParallelScanIDBuf(idBufPtr)
 
 	next := func() (BorrowedDocumentRecord, bool, error) {
 		if done {
@@ -309,7 +344,8 @@ func runSingleWorkerIteratorFallback(
 				it.Next()
 				continue
 			}
-			id := it.UnsafeKey()
+			idBuf := append((*idBufPtr)[:0], it.UnsafeKey()...)
+			*idBufPtr = idBuf
 			doc := it.UnsafeValue()
 			if doc == nil {
 				if err := it.Error(); err != nil {
@@ -318,7 +354,7 @@ func runSingleWorkerIteratorFallback(
 				}
 			}
 			needAdvance = true
-			return BorrowedDocumentRecord{ID: id, Document: doc}, true, nil
+			return BorrowedDocumentRecord{ID: idBuf, Document: doc}, true, nil
 		}
 		done = true
 		if err := it.Error(); err != nil {
