@@ -77,8 +77,9 @@ func (m *CollectionManager) dropCollectionWithCommandWALIntent(name string, repl
 	}
 
 	var (
-		coord        *collectionSchemaCoordinator
-		schemaLocked bool
+		coord            *collectionSchemaCoordinator
+		schemaLocked     bool
+		releaseAsyncHold func()
 	)
 	if replay == nil {
 		coord = collectionSchemaCoordinatorForDBCollection(m.db, name)
@@ -91,7 +92,63 @@ func (m *CollectionManager) dropCollectionWithCommandWALIntent(name string, repl
 		if schemaLocked {
 			coord.schemaMu.Unlock()
 		}
+		if releaseAsyncHold != nil {
+			releaseAsyncHold()
+		}
 	}()
+
+	var retiringDomains []*collectionWriteDomain
+	if replay == nil {
+		var seenDomains map[*collectionWriteDomain]struct{}
+		if coord != nil {
+			for _, domain := range coord.snapshotDomains() {
+				if domain != nil {
+					if len(retiringDomains) > 0 {
+						if seenDomains == nil {
+							seenDomains = make(map[*collectionWriteDomain]struct{}, 4)
+							for _, prev := range retiringDomains {
+								seenDomains[prev] = struct{}{}
+							}
+						}
+						if _, dup := seenDomains[domain]; dup {
+							continue
+						}
+						seenDomains[domain] = struct{}{}
+					}
+					retiringDomains = append(retiringDomains, domain)
+				}
+			}
+		}
+		if localDomain := m.existingWriteDomainForCollection(name); localDomain != nil {
+			dup := false
+			if seenDomains != nil {
+				_, dup = seenDomains[localDomain]
+			} else {
+				for _, prev := range retiringDomains {
+					if prev == localDomain {
+						dup = true
+						break
+					}
+				}
+			}
+			if !dup {
+				retiringDomains = append(retiringDomains, localDomain)
+			}
+		}
+	}
+
+	// Without CommandWAL (e.g. no_wal_fast), buffered writes in retiring
+	// domains are purely in-memory and belong solely to the collection being
+	// dropped. Hold and wait for any already-running async flush before reading
+	// the catalog snapshot so catalog.roots/rootOverlays are exact, without
+	// wastefully flushing buffered writes to disk right before tombstoning.
+	skipDomainFlush := !m.db.CommandWALEnabled() && replay == nil
+	if skipDomainFlush && len(retiringDomains) > 0 {
+		releaseAsyncHold = m.holdIndexedAsyncFlushForSync(retiringDomains)
+		for _, domain := range retiringDomains {
+			domain.waitIndexedAsyncFlush()
+		}
+	}
 
 	// Verify the collection exists before flushing or stopping write domains so
 	// a catalog-load error or missing collection never leaves a live collection
@@ -114,35 +171,26 @@ func (m *CollectionManager) dropCollectionWithCommandWALIntent(name string, repl
 		return false, nil
 	}
 
-	// Flush every write domain registered for this namespace across all
-	// CollectionManagers sharing m.db while holding schemaMu so no concurrent
-	// writer can stage new buffered writes before tombstones publish. Do not
-	// stop combiners or mark domains closed until publication succeeds: a
-	// failed flush or publish must leave live domains writable, and stopping
-	// combiners must happen after schemaMu unlocks so combiner workers blocked
-	// on lockCollectionSchemaRead cannot deadlock with the drop.
-	var retiringDomains []*collectionWriteDomain
 	if replay == nil {
-		seenDomains := make(map[*collectionWriteDomain]struct{})
-		if coord != nil {
-			for _, domain := range coord.snapshotDomains() {
-				if domain != nil {
-					if _, dup := seenDomains[domain]; !dup {
-						seenDomains[domain] = struct{}{}
-						retiringDomains = append(retiringDomains, domain)
-					}
+		if skipDomainFlush {
+			for _, domain := range retiringDomains {
+				if err := domain.consumeIndexedAsyncFlushError(); err != nil {
+					return false, err
 				}
 			}
-		}
-		if localDomain := m.existingWriteDomainForCollection(name); localDomain != nil {
-			if _, dup := seenDomains[localDomain]; !dup {
-				seenDomains[localDomain] = struct{}{}
-				retiringDomains = append(retiringDomains, localDomain)
-			}
-		}
-		for _, domain := range retiringDomains {
-			if err := flushCollectionWriteDomain(m.db, domain); err != nil {
-				return false, err
+		} else {
+			// Flush every write domain registered for this namespace across all
+			// CollectionManagers sharing m.db while holding schemaMu so no
+			// concurrent writer can stage new buffered writes before tombstones
+			// publish. Do not stop combiners or mark domains closed until
+			// publication succeeds: a failed flush or publish must leave live
+			// domains writable, and stopping combiners must happen after
+			// schemaMu unlocks so combiner workers blocked on
+			// lockCollectionSchemaRead cannot deadlock with the drop.
+			for _, domain := range retiringDomains {
+				if err := flushCollectionWriteDomain(m.db, domain); err != nil {
+					return false, err
+				}
 			}
 		}
 	}
@@ -164,16 +212,31 @@ func (m *CollectionManager) dropCollectionWithCommandWALIntent(name string, repl
 		},
 	)
 	for _, rootName := range rootNames {
-		entries = append(entries,
-			systemTargetEntry{
+		if !skipDomainFlush {
+			entries = append(entries,
+				systemTargetEntry{
+					key:   []byte(systemCollectionRootKey(rootName)),
+					flags: node.FlagTombstone,
+				},
+				systemTargetEntry{
+					key:   []byte(systemCollectionRootOverlayKey(rootName)),
+					flags: node.FlagTombstone,
+				},
+			)
+			continue
+		}
+		if _, hasRoot := catalog.roots[rootName]; hasRoot {
+			entries = append(entries, systemTargetEntry{
 				key:   []byte(systemCollectionRootKey(rootName)),
 				flags: node.FlagTombstone,
-			},
-			systemTargetEntry{
+			})
+		}
+		if _, hasOverlay := catalog.rootOverlays[rootName]; hasOverlay {
+			entries = append(entries, systemTargetEntry{
 				key:   []byte(systemCollectionRootOverlayKey(rootName)),
 				flags: node.FlagTombstone,
-			},
-		)
+			})
+		}
 	}
 	sort.Slice(entries, func(i, j int) bool {
 		return bytes.Compare(entries[i].key, entries[j].key) < 0
@@ -228,6 +291,9 @@ func (m *CollectionManager) dropCollectionWithCommandWALIntent(name string, repl
 	for _, domain := range retiringDomains {
 		domain.dropped.Store(true)
 		domain.closingWrites.Store(true)
+		if skipDomainFlush {
+			discardDroppedCollectionWriteDomain(domain)
+		}
 		if owner := domain.manager; owner != nil {
 			owner.domainMu.Lock()
 			if owner.domains != nil && owner.domains[name] == domain {
@@ -259,6 +325,55 @@ func (m *CollectionManager) dropCollectionWithCommandWALIntent(name string, repl
 	}
 
 	return true, nil
+}
+
+// discardDroppedCollectionWriteDomain clears any unpersisted in-memory buffers
+// on a retiring write domain after its collection tombstones have published so
+// stale handles cannot resurrect dropped documents on a subsequent Flush().
+func discardDroppedCollectionWriteDomain(domain *collectionWriteDomain) {
+	if domain == nil {
+		return
+	}
+	unlockMutation := lockCollectionDomainMutation(domain)
+	defer unlockMutation.Unlock()
+	domain.mu.Lock()
+	defer domain.mu.Unlock()
+	domain.setBufferedCountLocked(0)
+	domain.bufferedBytes = 0
+	domain.mutableCount = 0
+	domain.mutableBytes = 0
+	domain.rootRunCount = 0
+	domain.table = nil
+	domain.indexedPublishingUnits = nil
+	domain.indexedFlushUnits = nil
+	domain.indexedAsyncFlushDeferred = false
+	domain.rootRuns = nil
+	domain.rootMutableRuns = nil
+	domain.rootPolicies = nil
+	domain.rootBaseIDs = nil
+	domain.rootValueArenas = nil
+	domain.primaryOverlay = nil
+	domain.fullDocumentOverlay = nil
+	domain.primaryCache = nil
+	domain.primaryCacheDirty = false
+	domain.columnDocuments = nil
+	domain.typedReceipts = nil
+	domain.columnDocumentIndex = nil
+	domain.reconstructionRows = 0
+	domain.preparedTextInserts = nil
+	domain.columnCommandBytes = 0
+	domain.rawDocumentBytes = 0
+	domain.publicationBytes = 0
+	domain.indexedDeletesOnly = false
+	domain.primaryIDIndex = nil
+	domain.primaryRunIndex = nil
+	domain.primaryWriteIndex = nil
+	domain.uniqueValueRuns = nil
+	domain.uniqueValueMutableRuns = nil
+	domain.uniqueValueIndex = nil
+	domain.loaded = false
+	domain.catalog = nil
+	domain.publishCatalogCacheLocked()
 }
 
 // DropCollection removes a collection from the native COW catalog state and

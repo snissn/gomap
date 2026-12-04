@@ -40,17 +40,23 @@ func (s *Server) handleCreateCollection(sections []iwire.Section) ([]iwire.Secti
 		meta.Indexes[i].StoragePolicy = collections.RootStorageFast
 	}
 
-	logDebug("handleCreateCollection: creating collection with dataPolicy=%s indexPolicy=%s", meta.Options.DataRootStoragePolicy, meta.Options.IndexStateStoragePolicy)
+	if debugLoggingEnabled() {
+		logDebug("handleCreateCollection: creating collection with dataPolicy=%s indexPolicy=%s", meta.Options.DataRootStoragePolicy, meta.Options.IndexStateStoragePolicy)
+	}
 
 	created, alreadyExisted, err := s.collections.CreateCollectionWithStatus(meta)
 	if err != nil {
-		logDebug("handleCreateCollection: CreateCollection failed: %v", err)
+		if debugLoggingEnabled() {
+			logDebug("handleCreateCollection: CreateCollection failed: %v", err)
+		}
 		return nil, metadataWrap(err)
 	}
 	if !alreadyExisted {
 		s.catalogVersion.Add(1)
 	}
-	logDebug("handleCreateCollection: CreateCollection success")
+	if debugLoggingEnabled() {
+		logDebug("handleCreateCollection: CreateCollection success")
+	}
 	encoded, err := encodeCollectionMeta(*created)
 	if err != nil {
 		return nil, err
