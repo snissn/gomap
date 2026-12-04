@@ -42,13 +42,14 @@ func (s *Server) handleCreateCollection(sections []iwire.Section) ([]iwire.Secti
 
 	logDebug("handleCreateCollection: creating collection with dataPolicy=%s indexPolicy=%s", meta.Options.DataRootStoragePolicy, meta.Options.IndexStateStoragePolicy)
 
-	before, beforeOK := s.catalogMetadataFingerprint()
-	created, err := s.collections.CreateCollection(&meta)
+	created, alreadyExisted, err := s.collections.CreateCollectionWithStatus(meta)
 	if err != nil {
 		logDebug("handleCreateCollection: CreateCollection failed: %v", err)
 		return nil, metadataWrap(err)
 	}
-	s.bumpCatalogVersionIfCatalogMetadataChanged(before, beforeOK)
+	if !alreadyExisted {
+		s.catalogVersion.Add(1)
+	}
 	logDebug("handleCreateCollection: CreateCollection success")
 	encoded, err := encodeCollectionMeta(*created)
 	if err != nil {

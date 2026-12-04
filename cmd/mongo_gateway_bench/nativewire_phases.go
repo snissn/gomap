@@ -378,6 +378,9 @@ func runNativeWireCoreAndTier1Phases(ctx context.Context, cfg config, target *be
 
 	// 9. id_delete_one
 	if cfg.Deletes > 0 {
+		// Prime client's cached catalog version once before timing deletes so
+		// prior drop_collection phases do not trigger a CommandStats RPC on op 0.
+		_, _ = client.CurrentCatalogVersion(ctx)
 		deletePhase, err := measureTreeDBProfiledPhaseWithBudget(target, profiler, cfg, "id_delete_one", cfg.Deletes, func(sample func(time.Duration), shouldStop func() bool) error {
 			idBuf := make([][]byte, 1)
 			for i := 0; i < cfg.Deletes; i++ {
@@ -816,20 +819,31 @@ func runTier1NativeWirePhases(ctx context.Context, cfg config, target *benchTarg
 				Name:    scratchName,
 				Options: treeDBBenchmarkCollectionOptions(cfg),
 			}
+			catalogVersion, verErr := client.CurrentCatalogVersion(ctx)
+			if verErr != nil {
+				return nil, verErr
+			}
 			phase, err = measureTreeDBProfiledPhaseWithBudget(target, profiler, cfg, tier1PhaseDropRecreate, ops, func(sample func(time.Duration), shouldStop func() bool) error {
 				for i := 0; i < ops; i++ {
 					if i > 0 && shouldStop() {
 						break
 					}
 					begin := time.Now()
-					if _, err := client.CreateCollection(ctx, meta); err != nil {
+					createCtx := nativewire.WithExpectedCatalogVersion(ctx, catalogVersion)
+					if _, err := client.CreateCollection(createCtx, meta); err != nil {
 						return err
 					}
-					if _, err := client.InsertBatch(ctx, scratchName, cfg.TreeDBDocumentFormat, seedIDs, seedDocs, nativewire.AckVisible); err != nil {
+					catalogVersion++
+					insertCtx := nativewire.WithExpectedCatalogVersion(ctx, catalogVersion)
+					if err := client.InsertBatchNoResult(insertCtx, scratchName, cfg.TreeDBDocumentFormat, seedIDs, seedDocs, nativewire.AckVisible); err != nil {
 						return err
 					}
-					if _, err := client.DropCollection(ctx, scratchName); err != nil {
+					dropped, err := client.DropCollection(ctx, scratchName)
+					if err != nil {
 						return err
+					}
+					if dropped {
+						catalogVersion++
 					}
 					sample(time.Since(begin))
 				}

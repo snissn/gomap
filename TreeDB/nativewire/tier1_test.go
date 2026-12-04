@@ -4,14 +4,17 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	treedb "github.com/snissn/gomap/TreeDB"
 	"github.com/snissn/gomap/TreeDB/collections"
+	backenddb "github.com/snissn/gomap/TreeDB/db"
 	iwire "github.com/snissn/gomap/TreeDB/internal/nativewire"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
@@ -1315,4 +1318,536 @@ func BenchmarkNativeWireIndexLookupDocuments(b *testing.B) {
 			}
 		}
 	})
+}
+
+func TestMutateCombinerConcurrentAckPoliciesAndFormats(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	formats := []collections.DocumentFormat{
+		collections.DocumentFormatBSON,
+		collections.DocumentFormatJSON,
+		collections.DocumentFormatTemplateV1,
+	}
+	ackPolicies := []struct {
+		name string
+		ack  AckPolicy
+	}{
+		{name: "visible", ack: AckVisible},
+		{name: "flushed", ack: AckFlushed},
+		{name: "synced", ack: AckSynced},
+	}
+
+	for _, format := range formats {
+		for _, ap := range ackPolicies {
+			t.Run(string(format)+"_"+ap.name, func(t *testing.T) {
+				_, srv, mgr, _ := serveCollectionPipeWithServerAndOptions(t, ServerOptions{
+					DefaultAckPolicy: ap.ack,
+				})
+
+				const workers = 4
+				const perWorker = 16
+				clients := make([]*Client, workers)
+				cleanups := make([]func() error, workers)
+				for w := 0; w < workers; w++ {
+					c, cl, err := NewInProcessClient(ctx, srv)
+					if err != nil {
+						t.Fatalf("NewInProcessClient[%d]: %v", w, err)
+					}
+					clients[w] = c
+					cleanups[w] = cl
+				}
+				defer func() {
+					for _, cl := range cleanups {
+						_ = cl()
+					}
+				}()
+
+				collName := "app.combiner_" + string(format) + "_" + ap.name
+				if _, err := clients[0].CreateCollection(ctx, collections.CollectionMeta{
+					Name:    collName,
+					Options: collections.CollectionOptions{DocumentFormat: format},
+					Indexes: []collections.IndexDefinition{
+						{Name: "email_1", Field: "email", ValueType: collections.IndexValueString, Unique: true},
+					},
+				}); err != nil {
+					t.Fatalf("CreateCollection: %v", err)
+				}
+
+				const totalDocs = workers * perWorker
+				ids := make([][]byte, totalDocs)
+				docs := make([][]byte, totalDocs)
+				for i := 0; i < totalDocs; i++ {
+					id := fmt.Sprintf("d%03d", i)
+					ids[i] = []byte(id)
+					docs[i] = encodeWireTestDoc(t, format, fmt.Sprintf(`{"_id":%q,"email":"%s@example.com","score":0.0}`, id, id))
+				}
+				if _, err := clients[0].InsertBatch(ctx, collName, format, ids, docs, AckVisible); err != nil {
+					t.Fatalf("InsertBatch: %v", err)
+				}
+
+				var wg sync.WaitGroup
+				errCh := make(chan error, workers)
+				ref := CollectionNameRef(collName)
+				for w := 0; w < workers; w++ {
+					wg.Add(1)
+					go func(worker int, c *Client) {
+						defer wg.Done()
+						for j := 0; j < perWorker; j++ {
+							idx := worker*perWorker + j
+							mut := collections.DocumentMutation{
+								Ops: []collections.FieldMutation{
+									{Op: collections.FieldOpSet, Path: "score", Value: collections.FieldFloat64(float64(idx + 1))},
+								},
+							}
+							res, err := c.MutateDocument(ctx, ref, ids[idx], mut, collections.MutateOptions{})
+							if err != nil {
+								errCh <- fmt.Errorf("worker %d op %d: %w", worker, j, err)
+								return
+							}
+							if res.MatchedCount != 1 || res.ModifiedCount != 1 {
+								errCh <- fmt.Errorf("worker %d op %d: matched=%d modified=%d want 1,1", worker, j, res.MatchedCount, res.ModifiedCount)
+								return
+							}
+						}
+					}(w, clients[w])
+				}
+				wg.Wait()
+				close(errCh)
+				for err := range errCh {
+					t.Fatal(err)
+				}
+
+				// Verify every document reflects its final score.
+				col, err := mgr.OpenCollection(collName)
+				if err != nil {
+					t.Fatalf("OpenCollection: %v", err)
+				}
+				gotDocs, present, err := clients[0].GetMany(ctx, collName, ids)
+				if err != nil {
+					t.Fatalf("GetMany: %v", err)
+				}
+				for i := 0; i < totalDocs; i++ {
+					if !present[i] {
+						t.Fatalf("missing doc %d", i)
+					}
+					m := decodeStoredTestDocMap(t, col, format, gotDocs[i])
+					if m["score"] != float64(i+1) {
+						t.Fatalf("doc %d score=%v want %v", i, m["score"], float64(i+1))
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestMutateCombinerDuplicateIDPartitioning(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	// 1. Direct wave partitioning test: verify FIFO ordering when a single batch
+	// contains duplicate _ids mixed with distinct _ids.
+	_, srv, mgr, _ := serveCollectionPipeWithServer(t)
+
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "app.dup_ids",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatTemplateV1},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("app.dup_ids")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	docA := encodeWireTestDoc(t, collections.DocumentFormatTemplateV1, `{"_id":"a","seq":0,"cnt":0}`)
+	docB := encodeWireTestDoc(t, collections.DocumentFormatTemplateV1, `{"_id":"b","seq":0,"cnt":0}`)
+	if _, err := col.InsertBatch([][]byte{[]byte("a"), []byte("b")}, [][]byte{docA, docB}); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+
+	// Build a single batch containing [a(seq=1,cnt+=1), b(seq=10), a(seq=2,cnt+=1), a(seq=3,cnt+=1)].
+	mkItem := func(id string, seq int64, inc int64) *mutateCombineItem {
+		ops := []collections.FieldMutation{
+			{Op: collections.FieldOpSet, Path: "seq", Value: collections.FieldInt64(seq)},
+		}
+		if inc != 0 {
+			ops = append(ops, collections.FieldMutation{Op: collections.FieldOpInc, Path: "cnt", Value: collections.FieldInt64(inc)})
+		}
+		return acquireMutateCombineItem(mutateCombineRequest{
+			collectionName: "app.dup_ids",
+			collection:     col,
+			docID:          []byte(id),
+			mutation:       collections.DocumentMutation{Ops: ops},
+			ack:            AckVisible,
+		})
+	}
+	batch := []*mutateCombineItem{
+		mkItem("a", 1, 1),
+		mkItem("b", 10, 0),
+		mkItem("a", 2, 1),
+		mkItem("a", 3, 1),
+	}
+	applyMutateCombineBatch(srv, batch)
+	for i, item := range batch {
+		res := <-item.done
+		releaseMutateCombineItem(item)
+		if res.err != nil {
+			t.Fatalf("batch[%d] err=%v", i, res.err)
+		}
+		if res.res.MatchedCount != 1 {
+			t.Fatalf("batch[%d] matched=%d want 1", i, res.res.MatchedCount)
+		}
+	}
+	rawA, err := col.Get([]byte("a"))
+	if err != nil {
+		t.Fatalf("Get(a): %v", err)
+	}
+	mapA := decodeStoredTestDocMap(t, col, collections.DocumentFormatTemplateV1, rawA)
+	if mapA["seq"] != float64(3) || mapA["cnt"] != float64(3) {
+		t.Fatalf("doc a after FIFO duplicate waves: seq=%v cnt=%v want seq=3 cnt=3", mapA["seq"], mapA["cnt"])
+	}
+	rawB, err := col.Get([]byte("b"))
+	if err != nil {
+		t.Fatalf("Get(b): %v", err)
+	}
+	mapB := decodeStoredTestDocMap(t, col, collections.DocumentFormatTemplateV1, rawB)
+	if mapB["seq"] != float64(10) {
+		t.Fatalf("doc b after wave: seq=%v want 10", mapB["seq"])
+	}
+
+	// 2. Concurrent client test hitting the exact same _id across 4 writers.
+	const workers = 4
+	const opsPerWorker = 20
+	clients := make([]*Client, workers)
+	cleanups := make([]func() error, workers)
+	for w := 0; w < workers; w++ {
+		c, cl, err := NewInProcessClient(ctx, srv)
+		if err != nil {
+			t.Fatalf("NewInProcessClient[%d]: %v", w, err)
+		}
+		clients[w] = c
+		cleanups[w] = cl
+	}
+	defer func() {
+		for _, cl := range cleanups {
+			_ = cl()
+		}
+	}()
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, workers)
+	ref := CollectionNameRef("app.dup_ids")
+	incMut := collections.DocumentMutation{
+		Ops: []collections.FieldMutation{
+			{Op: collections.FieldOpInc, Path: "cnt", Value: collections.FieldInt64(1)},
+		},
+	}
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(c *Client) {
+			defer wg.Done()
+			for j := 0; j < opsPerWorker; j++ {
+				if _, err := c.MutateDocument(ctx, ref, []byte("a"), incMut, collections.MutateOptions{}); err != nil {
+					errCh <- err
+					return
+				}
+			}
+		}(clients[w])
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent same-id mutate: %v", err)
+	}
+	rawA, err = col.Get([]byte("a"))
+	if err != nil {
+		t.Fatalf("Get(a) after concurrent: %v", err)
+	}
+	mapA = decodeStoredTestDocMap(t, col, collections.DocumentFormatTemplateV1, rawA)
+	wantCnt := float64(3 + workers*opsPerWorker)
+	if mapA["cnt"] != wantCnt {
+		t.Fatalf("concurrent same-id cnt=%v want %v", mapA["cnt"], wantCnt)
+	}
+}
+
+func TestMutateCombinerRetryKeyIdempotency(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	_, srv, mgr, _ := serveCollectionPipeWithServer(t)
+
+	const workers = 4
+	clients := make([]*Client, workers)
+	cleanups := make([]func() error, workers)
+	for w := 0; w < workers; w++ {
+		c, cl, err := NewInProcessClient(ctx, srv)
+		if err != nil {
+			t.Fatalf("NewInProcessClient[%d]: %v", w, err)
+		}
+		clients[w] = c
+		cleanups[w] = cl
+	}
+	defer func() {
+		for _, cl := range cleanups {
+			_ = cl()
+		}
+	}()
+
+	if _, err := clients[0].CreateCollection(ctx, collections.CollectionMeta{
+		Name:    "app.retry_comb",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatTemplateV1},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	ids := make([][]byte, workers)
+	docs := make([][]byte, workers)
+	for w := 0; w < workers; w++ {
+		id := fmt.Sprintf("r%d", w)
+		ids[w] = []byte(id)
+		docs[w] = encodeWireTestDoc(t, collections.DocumentFormatTemplateV1, fmt.Sprintf(`{"_id":%q,"n":0}`, id))
+	}
+	if _, err := clients[0].InsertBatch(ctx, "app.retry_comb", collections.DocumentFormatTemplateV1, ids, docs, AckVisible); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+
+	ref := CollectionNameRef("app.retry_comb")
+	mut := collections.DocumentMutation{
+		Ops: []collections.FieldMutation{
+			{Op: collections.FieldOpInc, Path: "n", Value: collections.FieldInt64(1)},
+		},
+	}
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, workers)
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(worker int, c *Client) {
+			defer wg.Done()
+			var sid [16]byte
+			sid[0] = byte(worker + 1)
+			for txn := int64(1); txn <= 10; txn++ {
+				rctx := WithRetryWriteKey(ctx, sid, txn, 0)
+				// Issue twice with identical retry key: must apply exactly once.
+				for attempt := 0; attempt < 2; attempt++ {
+					res, err := c.MutateDocument(rctx, ref, ids[worker], mut, collections.MutateOptions{})
+					if err != nil {
+						errCh <- fmt.Errorf("worker %d txn %d attempt %d: %w", worker, txn, attempt, err)
+						return
+					}
+					if res.MatchedCount != 1 || res.ModifiedCount != 1 {
+						errCh <- fmt.Errorf("worker %d txn %d attempt %d: got (%d,%d) want (1,1)", worker, txn, attempt, res.MatchedCount, res.ModifiedCount)
+						return
+					}
+				}
+			}
+		}(w, clients[w])
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+
+	col, err := mgr.OpenCollection("app.retry_comb")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	gotDocs, present, err := clients[0].GetMany(ctx, "app.retry_comb", ids)
+	if err != nil {
+		t.Fatalf("GetMany: %v", err)
+	}
+	for w := 0; w < workers; w++ {
+		if !present[w] {
+			t.Fatalf("missing doc %d", w)
+		}
+		m := decodeStoredTestDocMap(t, col, collections.DocumentFormatTemplateV1, gotDocs[w])
+		if m["n"] != float64(10) {
+			t.Fatalf("doc %d n=%v want 10 (retry idempotency broken)", w, m["n"])
+		}
+	}
+}
+
+func TestMutateCombinerErrorIsolationAndNonReplayability(t *testing.T) {
+	// 1. Verify isSafeToSplitMutateBatchError never permits replay on ambiguous,
+	// recovery-required, or generic errors.
+	if isSafeToSplitMutateBatchError(nil) {
+		t.Fatal("nil error should not be splittable")
+	}
+	if isSafeToSplitMutateBatchError(errors.New("generic io error")) {
+		t.Fatal("generic error must never be replayed/split")
+	}
+	if isSafeToSplitMutateBatchError(collections.ErrCommitAmbiguous) {
+		t.Fatal("ErrCommitAmbiguous must never be replayed/split")
+	}
+	if isSafeToSplitMutateBatchError(collections.ErrRecoveryRequired) {
+		t.Fatal("collections.ErrRecoveryRequired must never be replayed/split")
+	}
+	if isSafeToSplitMutateBatchError(backenddb.ErrRecoveryRequired) {
+		t.Fatal("backenddb.ErrRecoveryRequired must never be replayed/split")
+	}
+	if !isSafeToSplitMutateBatchError(collections.ErrMutationNotAccepted) {
+		t.Fatal("ErrMutationNotAccepted should allow isolated per-item fallback")
+	}
+	if !isSafeToSplitMutateBatchError(&collections.UpdateBatchItemError{Index: 1, Err: errors.New("bad item")}) {
+		t.Fatal("UpdateBatchItemError should allow isolated per-item fallback")
+	}
+
+	// 2. Partial error isolation: a wave with one invalid mutation (e.g., $inc on
+	// a string field) and one valid mutation must isolate the error to the bad
+	// item while applying the valid item.
+	_, srv, mgr, _ := serveCollectionPipeWithServer(t)
+
+	if _, err := mgr.CreateCollection(&collections.CollectionMeta{
+		Name:    "app.err_iso",
+		Options: collections.CollectionOptions{DocumentFormat: collections.DocumentFormatTemplateV1},
+	}); err != nil {
+		t.Fatalf("CreateCollection: %v", err)
+	}
+	col, err := mgr.OpenCollection("app.err_iso")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	docOK := encodeWireTestDoc(t, collections.DocumentFormatTemplateV1, `{"_id":"ok","val":10}`)
+	docBad := encodeWireTestDoc(t, collections.DocumentFormatTemplateV1, `{"_id":"bad","val":"not-a-number"}`)
+	if _, err := col.InsertBatch([][]byte{[]byte("ok"), []byte("bad")}, [][]byte{docOK, docBad}); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+
+	itemOK := acquireMutateCombineItem(mutateCombineRequest{
+		collectionName: "app.err_iso",
+		collection:     col,
+		docID:          []byte("ok"),
+		mutation: collections.DocumentMutation{
+			Ops: []collections.FieldMutation{
+				{Op: collections.FieldOpInc, Path: "val", Value: collections.FieldInt64(5)},
+			},
+		},
+		ack: AckVisible,
+	})
+	itemBad := acquireMutateCombineItem(mutateCombineRequest{
+		collectionName: "app.err_iso",
+		collection:     col,
+		docID:          []byte("bad"),
+		mutation: collections.DocumentMutation{
+			Ops: []collections.FieldMutation{
+				{Op: collections.FieldOpInc, Path: "val", Value: collections.FieldInt64(5)},
+			},
+		},
+		ack: AckVisible,
+	})
+	applyMutateCombineWave(srv, []*mutateCombineItem{itemOK, itemBad})
+	resOK := <-itemOK.done
+	resBad := <-itemBad.done
+	releaseMutateCombineItem(itemOK)
+	releaseMutateCombineItem(itemBad)
+
+	if resOK.err != nil {
+		t.Fatalf("valid item in mixed wave failed: %v", resOK.err)
+	}
+	if resOK.res.MatchedCount != 1 || resOK.res.ModifiedCount != 1 {
+		t.Fatalf("valid item result=(%d,%d) want (1,1)", resOK.res.MatchedCount, resOK.res.ModifiedCount)
+	}
+	if resBad.err == nil {
+		t.Fatal("invalid item ($inc on string) unexpectedly succeeded")
+	}
+	rawOK, err := col.Get([]byte("ok"))
+	if err != nil {
+		t.Fatalf("Get(ok): %v", err)
+	}
+	mapOK := decodeStoredTestDocMap(t, col, collections.DocumentFormatTemplateV1, rawOK)
+	if mapOK["val"] != float64(15) {
+		t.Fatalf("valid item val=%v want 15", mapOK["val"])
+	}
+}
+
+func decodeStoredTestDocMap(t testing.TB, col *collections.Collection, format collections.DocumentFormat, raw []byte) map[string]any {
+	t.Helper()
+	if format == collections.DocumentFormatTemplateV1 {
+		jsonBytes, err := col.StoredDocumentJSON(raw)
+		if err != nil {
+			t.Fatalf("StoredDocumentJSON: %v", err)
+		}
+		return decodeWireTestDocMap(t, collections.DocumentFormatJSON, jsonBytes)
+	}
+	return decodeWireTestDocMap(t, format, raw)
+}
+
+func BenchmarkNativeWireConcurrentMutate(b *testing.B) {
+	ctx := context.Background()
+	formats := []collections.DocumentFormat{
+		collections.DocumentFormatBSON,
+		collections.DocumentFormatJSON,
+		collections.DocumentFormatTemplateV1,
+	}
+	for _, format := range formats {
+		b.Run(string(format), func(b *testing.B) {
+			mgr, _, db, cleanup := benchmarkCollection(b)
+			defer cleanup()
+			srv := NewServer(ServerOptions{Collections: mgr, Backend: db})
+			defer func() { _ = srv.Close() }()
+
+			const workers = 4
+			const numDocs = 256
+			clients := make([]*Client, workers)
+			cleanups := make([]func() error, workers)
+			for w := 0; w < workers; w++ {
+				c, cl, err := NewInProcessClient(ctx, srv)
+				if err != nil {
+					b.Fatalf("NewInProcessClient[%d]: %v", w, err)
+				}
+				clients[w] = c
+				cleanups[w] = cl
+			}
+			defer func() {
+				for _, cl := range cleanups {
+					_ = cl()
+				}
+			}()
+
+			collName := "bench.mut_" + string(format)
+			if _, err := clients[0].CreateCollection(ctx, collections.CollectionMeta{
+				Name:    collName,
+				Options: collections.CollectionOptions{DocumentFormat: format},
+				Indexes: []collections.IndexDefinition{
+					{Name: "email_1", Field: "email", ValueType: collections.IndexValueString, Unique: true},
+				},
+			}); err != nil {
+				b.Fatalf("CreateCollection: %v", err)
+			}
+			ids := make([][]byte, numDocs)
+			docs := make([][]byte, numDocs)
+			for i := 0; i < numDocs; i++ {
+				id := fmt.Sprintf("u%04d", i)
+				ids[i] = []byte(id)
+				docs[i] = encodeWireTestDoc(b, format, fmt.Sprintf(`{"_id":%q,"email":"%s@example.com","score":1.0}`, id, id))
+			}
+			if _, err := clients[0].InsertBatch(ctx, collName, format, ids, docs, AckVisible); err != nil {
+				b.Fatalf("InsertBatch: %v", err)
+			}
+
+			ref := CollectionNameRef(collName)
+			var workerIdx atomic.Int64
+			b.ReportAllocs()
+			b.ResetTimer()
+			b.SetParallelism(1)
+			b.RunParallel(func(pb *testing.PB) {
+				idx := int(workerIdx.Add(1)-1) % workers
+				c := clients[idx]
+				op := idx
+				for pb.Next() {
+					docIdx := op % numDocs
+					op += workers
+					mut := collections.DocumentMutation{
+						Ops: []collections.FieldMutation{
+							{Op: collections.FieldOpSet, Path: "score", Value: collections.FieldFloat64(float64(op%1000) / 10.0)},
+						},
+					}
+					res, err := c.MutateDocument(ctx, ref, ids[docIdx], mut, collections.MutateOptions{})
+					if err != nil || res.MatchedCount != 1 {
+						b.Fatalf("MutateDocument: matched=%d err=%v", res.MatchedCount, err)
+					}
+				}
+			})
+		})
+	}
 }
