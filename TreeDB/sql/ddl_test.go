@@ -1285,21 +1285,29 @@ func TestSQLDDLReservedVirtualColumnsAndTextIDRestriction(t *testing.T) {
 	db := tdbsql.OpenDB(mgr)
 	defer func() { _ = db.Close() }()
 
-	if _, err := db.Exec(`CREATE TABLE bad_id_int (_id INT PRIMARY KEY, n INT) ENGINE = row`); err == nil {
-		t.Fatalf("expected non-TEXT _id INT declaration to fail")
+	negCases := []struct {
+		name string
+		sql  string
+		want string
+	}{
+		{"non_text_id_int", `CREATE TABLE bad_id_int (_id INT PRIMARY KEY, n INT) ENGINE = row`, `must have type TEXT`},
+		{"non_text_id_json", `CREATE TABLE bad_id_json (_id JSON, n INT) ENGINE = row`, `must have type TEXT`},
+		{"non_text_id_col", `CREATE TABLE bad_id_col (_id BIGINT NOT NULL) ENGINE = column`, `must have type TEXT`},
+		{"id_with_separate_pk", `CREATE TABLE bad_id_sep_pk (id INT PRIMARY KEY, _id TEXT) ENGINE = row`, `cannot be combined with separate PRIMARY KEY`},
+		{"id_on_column_engine", `CREATE TABLE bad_id_text_col (_id TEXT NOT NULL) ENGINE = column`, `strict row schema`},
+		{"id_on_vector_engine", `CREATE TABLE bad_id_text_vec (_id TEXT NOT NULL, emb VECTOR(4)) ENGINE = vector`, `strict row schema`},
+		{"reserved_score_row", `CREATE TABLE bad_score (id INT PRIMARY KEY, _score DOUBLE NOT NULL) ENGINE = row`, `reserved for a query virtual column`},
+		{"reserved_score_col", `CREATE TABLE bad_score_col (_score DOUBLE NOT NULL) ENGINE = column`, `reserved for a query virtual column`},
+		{"dotted_col", `CREATE TABLE bad_dot ("a.b" TEXT NOT NULL) ENGINE = row`, `cannot contain '.'`},
 	}
-	if _, err := db.Exec(`CREATE TABLE bad_id_col (_id BIGINT NOT NULL) ENGINE = column`); err == nil {
-		t.Fatalf("expected non-TEXT _id BIGINT declaration on ENGINE = column to fail")
+	for _, tc := range negCases {
+		if _, err := db.Exec(tc.sql); err == nil {
+			t.Fatalf("%s: expected error containing %q, got nil", tc.name, tc.want)
+		} else if !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("%s: error %q does not contain %q", tc.name, err.Error(), tc.want)
+		}
 	}
-	if _, err := db.Exec(`CREATE TABLE bad_score (id INT PRIMARY KEY, _score DOUBLE NOT NULL) ENGINE = row`); err == nil {
-		t.Fatalf("expected reserved _score column declaration to fail")
-	}
-	if _, err := db.Exec(`CREATE TABLE bad_score_col (_score DOUBLE NOT NULL) ENGINE = column`); err == nil {
-		t.Fatalf("expected reserved _score column declaration on ENGINE = column to fail")
-	}
-	if _, err := db.Exec(`CREATE TABLE bad_dot ("a.b" TEXT NOT NULL) ENGINE = row`); err == nil {
-		t.Fatalf("expected dotted column name declaration to fail")
-	}
+
 	// _id TEXT PRIMARY KEY remains supported and queryable.
 	if _, err := db.Exec(`CREATE TABLE ok_text_id (_id TEXT PRIMARY KEY, n INT) ENGINE = row`); err != nil {
 		t.Fatalf("CREATE TABLE ok_text_id failed: %v", err)

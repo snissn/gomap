@@ -398,7 +398,7 @@ func ExecCreateTable(ctx context.Context, mgr *collections.CollectionManager, st
 		if err != nil {
 			return err
 		}
-		if col.Name == "_id" && mc.rowType != collections.RowColString {
+		if col.Name == "_id" && (mc.rowType != collections.RowColString || mc.isJSON || mc.isVector) {
 			return fmt.Errorf("treedb/sql: declared column %q must have type TEXT (got %s)", col.Name, col.TypeName)
 		}
 		if col.PrimaryKey {
@@ -412,6 +412,10 @@ func ExecCreateTable(ctx context.Context, mgr *collections.CollectionManager, st
 			pkColName = col.Name
 		}
 		mappedCols[i] = mc
+	}
+
+	if _, hasDeclaredID := colIdxByName["_id"]; hasDeclaredID && hasPrimaryKey && pkColName != "_id" {
+		return fmt.Errorf("treedb/sql: declared column \"_id\" cannot be combined with separate PRIMARY KEY column %q", pkColName)
 	}
 
 	buildRowSchema := func() *collections.RowSchema {
@@ -674,6 +678,10 @@ func ExecCreateTable(ctx context.Context, mgr *collections.CollectionManager, st
 		if hasVectorDim && !usedVectorDim {
 			return fmt.Errorf("treedb/sql: CREATE TABLE option \"vector_dim\" on ENGINE = vector requires a VECTOR column or WITH (vector_field = ...)")
 		}
+	}
+
+	if _, hasDeclaredID := colIdxByName["_id"]; hasDeclaredID && cfg.RowSchema == nil {
+		return fmt.Errorf("treedb/sql: declared column \"_id\" is only supported on tables with a strict row schema (ENGINE = row or template_v1 ENGINE = hybrid)")
 	}
 
 	opts, err := collections.CollectionOptionsForEngine(engine, cfg)
