@@ -495,3 +495,158 @@ func assertStringSlicesEqual(t *testing.T, got, want []string) {
 		}
 	}
 }
+
+func TestMongoFindOrIndexUnion_SnapshotIsolationRangeBranch(t *testing.T) {
+	const totalDocs = 100
+	indexed := newOrUnionTestServer(t, totalDocs, true)
+
+	colName, err := gatewayCollectionName("app", "users")
+	if err != nil {
+		t.Fatalf("collection name: %v", err)
+	}
+	col, err := indexed.openCollectionCached(colName)
+	if err != nil {
+		t.Fatalf("open collection: %v", err)
+	}
+
+	// Capture a snapshot read view before mutating documents.
+	view, err := col.OpenCollectionReadView()
+	if err != nil {
+		t.Fatalf("open read view: %v", err)
+	}
+	defer func() { _ = view.Close() }()
+	meta, err := view.Meta()
+	if err != nil {
+		t.Fatalf("view meta: %v", err)
+	}
+
+	// Move u0000 (email="vip0000@example.com", age=20) out of the ^vip00 range
+	// and delete u0010 (email="vip0010@example.com") AFTER capturing the view.
+	assertOK(t, serveCommand(t, indexed, 800, bson.D{
+		{Key: "update", Value: "users"},
+		{Key: "updates", Value: bson.A{bson.D{
+			{Key: "q", Value: bson.D{{Key: "_id", Value: "u0000"}}},
+			{Key: "u", Value: bson.D{{Key: "$set", Value: bson.D{{Key: "email", Value: "moved@example.com"}}}}},
+		}}},
+		{Key: "$db", Value: "app"},
+	}))
+	assertOK(t, serveCommand(t, indexed, 801, bson.D{
+		{Key: "delete", Value: "users"},
+		{Key: "deletes", Value: bson.A{bson.D{
+			{Key: "q", Value: bson.D{{Key: "_id", Value: "u0010"}}},
+			{Key: "limit", Value: int32(1)},
+		}}},
+		{Key: "$db", Value: "app"},
+	}))
+
+	filterDoc := mustDocument(t, bson.D{
+		{Key: "$or", Value: bson.A{
+			bson.D{{Key: "email", Value: bson.D{{Key: "$regex", Value: "^vip00"}}}},
+			bson.D{{Key: "age", Value: int32(25)}},
+		}},
+	})
+	plan, err := parseFindPlan(nil, filterDoc)
+	if err != nil {
+		t.Fatalf("parseFindPlan: %v", err)
+	}
+
+	res, err := indexed.executeFindWithView(col, meta, view, plan)
+	if err != nil {
+		t.Fatalf("executeFindWithView: %v", err)
+	}
+	gotIDs := make(map[string]struct{}, len(res.docs))
+	for _, doc := range res.docs {
+		id, _ := bson.Raw(doc).Lookup("_id").StringValueOK()
+		gotIDs[id] = struct{}{}
+	}
+	// Both u0000 (updated out of range post-view) and u0010 (deleted post-view)
+	// must still be observed through the captured view's range scan.
+	for _, wantID := range []string{"u0000", "u0010"} {
+		if _, ok := gotIDs[wantID]; !ok {
+			t.Fatalf("snapshot-isolated range branch missed %q (got %d docs)", wantID, len(gotIDs))
+		}
+	}
+}
+
+func TestMongoFindOrIndexUnion_EarlyStopSmallLimitOnBroadBranch(t *testing.T) {
+	db, err := backenddb.Open(backenddb.Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	server := NewServer()
+	server.DefaultCollectionOptions = collections.CollectionOptions{
+		DocumentFormat: collections.DocumentFormatBSON,
+	}
+	server.MaxFindScanDocuments = 1000
+	server.Collections = collections.NewCollectionManager(db)
+
+	// Insert 500 documents all sharing age=25 so both equality and range branches
+	// match 500 documents.
+	const totalDocs = 500
+	reqID := int32(1)
+	for base := 0; base < totalDocs; base += 100 {
+		docs := make(bson.A, 0, 100)
+		for i := base; i < base+100; i++ {
+			docs = append(docs, bson.D{
+				{Key: "_id", Value: fmt.Sprintf("b%04d", i)},
+				{Key: "age", Value: int32(25)},
+				{Key: "tag", Value: "common"},
+			})
+		}
+		assertOK(t, serveCommand(t, server, reqID, bson.D{
+			{Key: "insert", Value: "broad"},
+			{Key: "documents", Value: docs},
+			{Key: "$db", Value: "app"},
+		}))
+		reqID++
+	}
+	assertOK(t, serveCommand(t, server, reqID, bson.D{
+		{Key: "createIndexes", Value: "broad"},
+		{Key: "indexes", Value: bson.A{
+			bson.D{{Key: "key", Value: bson.D{{Key: "age", Value: int32(1)}}}, {Key: "name", Value: "age_1"}},
+		}},
+		{Key: "$db", Value: "app"},
+	}))
+
+	for _, tc := range []struct {
+		name   string
+		filter bson.D
+	}{
+		{
+			name: "equality_branch_limit_1",
+			filter: bson.D{{Key: "$or", Value: bson.A{
+				bson.D{{Key: "age", Value: int32(25)}},
+				bson.D{{Key: "age", Value: int32(99)}},
+			}}},
+		},
+		{
+			name: "range_branch_limit_1",
+			filter: bson.D{{Key: "$or", Value: bson.A{
+				bson.D{{Key: "age", Value: bson.D{{Key: "$gte", Value: int32(20)}}}},
+				bson.D{{Key: "age", Value: int32(99)}},
+			}}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			findCmd := bson.D{
+				{Key: "find", Value: "broad"},
+				{Key: "filter", Value: tc.filter},
+				{Key: "limit", Value: int32(1)},
+				{Key: "$db", Value: "app"},
+			}
+			stage, _, examined, materialized, returned := explainStageAndStats(t, server, findCmd)
+			if stage != "or_index_union" {
+				t.Fatalf("stage=%q want or_index_union", stage)
+			}
+			if returned != 1 {
+				t.Fatalf("nReturned=%d want 1", returned)
+			}
+			if examined > orUnionDefaultFetchBatchSize || materialized > orUnionDefaultFetchBatchSize {
+				t.Fatalf("early stop failed: examined=%d materialized=%d want <= %d (total=%d)",
+					examined, materialized, orUnionDefaultFetchBatchSize, totalDocs)
+			}
+		})
+	}
+}

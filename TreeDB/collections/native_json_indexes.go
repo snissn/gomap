@@ -597,6 +597,196 @@ func (r *NativeJSONRead) visitIndexValueIDs(name string, value any, visit func([
 	return err
 }
 
+func (r *NativeJSONRead) visitIndexRangeIDs(name string, opts IndexRangeOptions, visit func([]byte) (bool, error)) (truncated bool, resultErr error) {
+	if r == nil {
+		return false, backenddb.ErrClosed
+	}
+	r.mu.Lock()
+	if r.capture == nil || r.failure != nil || r.closing || r.visits == ^uint32(0) {
+		r.mu.Unlock()
+		return false, backenddb.ErrClosed
+	}
+	r.visits++
+	defer func() {
+		r.visits--
+		closeRequested := r.closing && r.visits == 0
+		r.mu.Unlock()
+		if closeRequested {
+			resultErr = errors.Join(resultErr, r.Close())
+		}
+	}()
+	if r.capture == nil || r.failure != nil {
+		return false, backenddb.ErrClosed
+	}
+	if visit == nil {
+		return false, errors.New("collections: nil index range callback")
+	}
+	if err := ValidateIndexName(name); err != nil {
+		return false, err
+	}
+	if opts.Limit < 0 {
+		return false, errors.New("collections: index range limit cannot be negative")
+	}
+	if opts.Desc {
+		return false, errors.New("collections: descending index range scans are not supported")
+	}
+	index, found := findIndex(r.meta.Indexes, name)
+	if !found {
+		return false, fmt.Errorf("%w: index %q not found", ErrIndexNotFound, name)
+	}
+	if orderedBSONIndexRequiresCompoundRangeAPI(index) {
+		return false, errors.New("collections: compound or descending BSON v2 indexes require FindByCompoundIndexRange")
+	}
+	if r.collection == nil {
+		return false, backenddb.ErrNativeSemanticUnsupported
+	}
+	var startBuf [128]byte
+	var endBuf [128]byte
+	start, end, _, _, empty, err := indexRangeScanBoundsInto(index.ValueType, opts, startBuf[:0], endBuf[:0])
+	if err != nil {
+		return false, err
+	}
+	if empty {
+		return false, nil
+	}
+	domain, hasDomain := r.collection.domains.Get("index/" + name)
+	if !hasDomain || domain == nil {
+		return false, nil
+	}
+	cursorCharge := memtable.COWAllocationCharge(page.PageSize + 1)
+	charge := cursorCharge
+	addCharge := func(n uint64) bool {
+		if n > ^uint64(0)-charge {
+			return false
+		}
+		charge += n
+		return true
+	}
+	if !addCharge(memtable.COWAllocationCharge(uint64(unsafe.Sizeof(nativeDomainCursor{})))) ||
+		!addCharge(memtable.COWAllocationCharge(2*uint64(unsafe.Sizeof(uintptr(0))))) {
+		return false, memtable.ErrCOWCapacity
+	}
+	var preAdmitted uint64
+	if domain.baseRoot != 0 {
+		projCharge := memtable.COWAllocationCharge(tree.OwnedPointerProjectionAllocationSize())
+		if !addCharge(projCharge) {
+			return false, memtable.ErrCOWCapacity
+		}
+		preAdmitted = projCharge
+	}
+	lease, err := r.capture.NativeAllocator().AdmitNativeBytes(charge)
+	if err != nil {
+		return false, err
+	}
+	valueType := index.ValueType
+	dedupe := shouldDedupeIndexDocumentIDs(index, r.meta.Options)
+	operation := func() (operationErr error) {
+		read, err := newNativeDomainRead(domain, r.capture.Snapshot())
+		domain = nil
+		if err != nil {
+			return err
+		}
+		physical := nativeDomainCursor{read: read, start: start, end: end}
+		read = nativeDomainRead{}
+		cursor := make([]byte, page.PageSize+1)
+		curStart := start
+		defer func() {
+			operationErr = errors.Join(operationErr, physical.close())
+			cursor, curStart = nil, nil
+		}()
+		admit := func(n uint64) error {
+			if n <= preAdmitted {
+				preAdmitted -= n
+				return nil
+			}
+			extra := n - preAdmitted
+			preAdmitted = 0
+			if extra > ^uint64(0)-charge {
+				return memtable.ErrCOWCapacity
+			}
+			if err := lease.Resize(charge + extra); err != nil {
+				return err
+			}
+			charge += extra
+			return nil
+		}
+		readLeaf := r.cursorReadLeaf()
+		forward := false
+		emitted := 0
+		var seen map[string]struct{}
+		for {
+			if r.capture == nil || r.failure != nil || r.closing {
+				return backenddb.ErrClosed
+			}
+			entry, found, err := physical.read.seekWithCursor(curStart, end, nil, readLeaf, false, nil, &physical, forward, admit)
+			if err != nil || !found {
+				return err
+			}
+			if entry.Flags&node.FlagTombstone != 0 {
+				if len(entry.Key) >= len(cursor) {
+					entry = node.LeafEntry{}
+					return memtable.ErrCOWCapacity
+				}
+				n := copy(cursor, entry.Key)
+				cursor[n] = 0
+				curStart = cursor[:n+1]
+				forward = true
+				entry = node.LeafEntry{}
+				continue
+			}
+			id, err := indexKeyDocumentID(valueType, entry.Key)
+			if err != nil {
+				entry = node.LeafEntry{}
+				return err
+			}
+			if len(entry.Key) >= len(cursor) {
+				entry = node.LeafEntry{}
+				return memtable.ErrCOWCapacity
+			}
+			n := copy(cursor, entry.Key)
+			cursor[n] = 0
+			curStart = cursor[:n+1]
+			forward = true
+			if dedupe {
+				if seen == nil {
+					seen = make(map[string]struct{})
+				}
+				if _, dup := seen[string(id)]; dup {
+					entry = node.LeafEntry{}
+					continue
+				}
+				seen[string(id)] = struct{}{}
+			}
+			if opts.Limit > 0 && emitted >= opts.Limit {
+				truncated = true
+				entry = node.LeafEntry{}
+				return nil
+			}
+			// The callback receives an independent caller-owned ID. End every
+			// borrowed domain/page alias before allowing reentrant Get or Close.
+			id = bytes.Clone(id)
+			entry = node.LeafEntry{}
+			cont, cbErr := func() (bool, error) {
+				r.mu.Unlock()
+				defer r.mu.Lock()
+				return visit(id)
+			}()
+			id = nil
+			if cbErr != nil {
+				return cbErr
+			}
+			emitted++
+			if !cont {
+				return nil
+			}
+		}
+	}
+	err = operation()
+	operation = nil
+	lease.Close()
+	return truncated, err
+}
+
 // Every unique absence is a range read in the same captured index namespace.
 // Exact point writes from the maintained plan conflict with these ranges under
 // the original history validation, before latest-state composition/assignment.

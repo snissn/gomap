@@ -227,11 +227,18 @@ func (e *orUnionExecutor) runBranch(branch orUnionBranchPlan) error {
 		return nil
 	case orUnionBranchPrimary:
 		for _, value := range branch.pred.values {
+			if e.done {
+				return nil
+			}
 			key, err := encodePrimaryKey(value)
 			if err != nil {
 				return err
 			}
-			if stop := e.enqueueID(key); stop {
+			stop, err := e.enqueueAndMaybeFlush(key)
+			if err != nil {
+				return err
+			}
+			if stop {
 				break
 			}
 		}
@@ -246,7 +253,11 @@ func (e *orUnionExecutor) runBranch(branch orUnionBranchPlan) error {
 				continue
 			}
 			err := e.view.VisitIndexValueIDs(branch.idx.Name, scalar, func(id []byte) error {
-				if e.enqueueID(id) {
+				stop, err := e.enqueueAndMaybeFlush(id)
+				if err != nil {
+					return err
+				}
+				if stop {
 					return errOrUnionStop
 				}
 				return nil
@@ -266,13 +277,21 @@ func (e *orUnionExecutor) runBranch(branch orUnionBranchPlan) error {
 	case orUnionBranchIndexRange:
 		opts := branch.rangeOpts
 		opts.Limit = 0
-		_, err := e.col.ScanIndexRange(branch.idx.Name, opts, func(id []byte) (bool, error) {
-			if e.enqueueID(id) {
+		_, err := e.view.VisitIndexRangeIDs(branch.idx.Name, opts, func(id []byte) (bool, error) {
+			stop, err := e.enqueueAndMaybeFlush(id)
+			if err != nil {
+				return false, err
+			}
+			if stop {
 				return false, nil
 			}
 			return true, nil
 		})
 		if err != nil {
+			if isMissingIndexLookupError(e.view, branch.idx.Name, err) {
+				e.clearPending()
+				return nil
+			}
 			return err
 		}
 		return e.flushPending()
@@ -281,22 +300,70 @@ func (e *orUnionExecutor) runBranch(branch orUnionBranchPlan) error {
 	}
 }
 
-// enqueueID deduplicates id against seenIDs and appends unseen IDs into
-// pendingIDs up to maxDocuments. It returns true when the scan should stop
-// because maxDocuments would be exceeded.
-func (e *orUnionExecutor) enqueueID(id []byte) bool {
+func (e *orUnionExecutor) currentBatchSize() int {
+	batchSize := orUnionDefaultFetchBatchSize
+	if e.unsorted && e.plan.limit > 0 {
+		remaining := int(e.plan.skip) + int(e.plan.limit) - e.matched
+		if remaining < 1 {
+			remaining = 1
+		}
+		// Keep a small minimum batch (8) to amortize FetchDocumentsByID when
+		// residual filters reject early candidates, while staying well within
+		// the 64-doc batch ceiling.
+		target := max(remaining, 8)
+		if target < batchSize {
+			batchSize = target
+		}
+	}
+	if e.maxDocuments > 0 {
+		budgetLeft := e.maxDocuments - e.inspected
+		if budgetLeft < 1 {
+			budgetLeft = 1
+		}
+		if budgetLeft < batchSize {
+			batchSize = budgetLeft
+		}
+	}
+	return batchSize
+}
+
+// enqueueAndMaybeFlush deduplicates id against seenIDs, appends unseen IDs
+// into pendingIDs up to maxDocuments, and flushes bounded batches during
+// enumeration so unsorted queries with small limits stop early without
+// accumulating up to maxDocuments IDs.
+func (e *orUnionExecutor) enqueueAndMaybeFlush(id []byte) (bool, error) {
+	if e.done {
+		return true, nil
+	}
 	if _, dup := e.seenIDs[string(id)]; dup {
-		return false
+		return false, nil
 	}
 	if e.maxDocuments > 0 && e.inspected+len(e.pendingIDs) >= e.maxDocuments {
+		if len(e.pendingIDs) > 0 && e.unsorted && e.plan.limit > 0 {
+			if err := e.flushPending(); err != nil {
+				return true, err
+			}
+			if e.done {
+				return true, nil
+			}
+		}
 		e.overflow = true
-		return true
+		return true, nil
 	}
 	e.seenIDs[string(id)] = struct{}{}
 	start := len(e.pendingScratch)
 	e.pendingScratch = append(e.pendingScratch, id...)
 	e.pendingIDs = append(e.pendingIDs, e.pendingScratch[start:len(e.pendingScratch):len(e.pendingScratch)])
-	return false
+
+	if len(e.pendingIDs) >= e.currentBatchSize() {
+		if err := e.flushPending(); err != nil {
+			return true, err
+		}
+		if e.done {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (e *orUnionExecutor) clearPending() {
