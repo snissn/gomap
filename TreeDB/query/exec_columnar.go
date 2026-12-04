@@ -276,12 +276,9 @@ func (cp *CompiledPlan) extractColumnarZonePredicates() []collections.ColumnZone
 	return out
 }
 
-func resolveZoneLit(e *Expr, params []Value) Value {
+func resolveZoneLit(e *Expr, _ []Value) Value {
 	if e.Kind == ExprLiteral {
 		return e.Lit
-	}
-	if e.Kind == ExprParamRef && e.ParamIndex >= 0 && e.ParamIndex < len(params) {
-		return params[e.ParamIndex]
 	}
 	return NullValue()
 }
@@ -558,11 +555,13 @@ func (cp *CompiledPlan) execColumnarRows(
 			useBoundedTopK = false
 		} else {
 			topKCap = int(off64 + lim64)
-			if slot := directFieldSlot(cp.orderBy[0].expr); slot >= 0 && slot < len(cp.columnarFields) {
-				topKOrderSlot = slot
-				topKBound = &collections.ColumnTopKBound{
-					Column: cp.columnarFields[slot],
-					Desc:   cp.orderBy[0].desc,
+			if len(cp.preProject) == 0 && len(cp.orderBy) == 1 {
+				if slot := directFieldSlot(cp.orderBy[0].expr); slot >= 0 && slot < len(cp.columnarFields) {
+					topKOrderSlot = slot
+					topKBound = &collections.ColumnTopKBound{
+						Column: cp.columnarFields[slot],
+						Desc:   cp.orderBy[0].desc,
+					}
 				}
 			}
 		}

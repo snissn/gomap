@@ -162,18 +162,8 @@ func bigIntToMetadataAggValue(total *big.Int) ColumnMetadataAggValue {
 }
 
 func signedInt128ToFloat64(lo uint64, hi int64) float64 {
-	const two64 = 18446744073709551616.0
-	if hi >= 0 {
-		return float64(hi)*two64 + float64(lo)
-	}
-	// Two's complement negate (hi, lo) so negative values near zero never suffer
-	// floating-point cancellation (e.g. hi=-1, lo=MaxUint64 -> -1.0).
-	magLo := ^lo + 1
-	magHi := uint64(^hi)
-	if magLo == 0 {
-		magHi++
-	}
-	return -(float64(magHi)*two64 + float64(magLo))
+	f, _ := new(big.Float).SetInt(signedInt128ToBigInt(lo, hi)).Float64()
+	return f
 }
 
 func addInt64Overflows(a, b int64) bool {
@@ -209,6 +199,21 @@ func (c *Collection) QueryColumnMetadataAggregates(
 	}
 	if len(specs) == 0 {
 		return ColumnMetadataAggResult{}, fmt.Errorf("%w: empty metadata aggregate specs", ErrColumnQueryPlanUnsupported)
+	}
+	for _, sp := range specs {
+		switch sp.Op {
+		case ColumnMetadataAggCountStar,
+			ColumnMetadataAggCount,
+			ColumnMetadataAggSum,
+			ColumnMetadataAggSumAddConst,
+			ColumnMetadataAggSumSubConst,
+			ColumnMetadataAggSumMulConst,
+			ColumnMetadataAggAvg,
+			ColumnMetadataAggMin,
+			ColumnMetadataAggMax:
+		default:
+			return ColumnMetadataAggResult{}, fmt.Errorf("%w: unsupported metadata aggregate op %d", ErrColumnQueryPlanUnsupported, sp.Op)
+		}
 	}
 	if ctx == nil {
 		ctx = context.Background()
