@@ -12,6 +12,7 @@ import (
 
 	treedb "github.com/snissn/gomap/TreeDB"
 	backenddb "github.com/snissn/gomap/TreeDB/db"
+	"github.com/snissn/gomap/TreeDB/internal/commitlog"
 )
 
 func openTxnTestManager(t *testing.T) (*backenddb.DB, *CollectionManager, string) {
@@ -1335,4 +1336,222 @@ func TestCollectionTxn_LegacyLiveDocCountUpdatedOnCommit(t *testing.T) {
 		t.Fatalf("tx4.Commit: %v", err)
 	}
 	assertCounts(1, "after insert+delete same key")
+}
+
+func TestCollectionTxn_LegacyCommandWALCommitAndReopen(t *testing.T) {
+	dir := t.TempDir()
+	opts := backenddb.Options{
+		Dir:                    dir,
+		CommandWAL:             true,
+		DisableBackgroundPrune: true,
+	}
+	db, err := backenddb.Open(opts)
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	mgr := NewCollectionManager(db)
+	if mgr.nativeJSON != nil {
+		_ = mgr.Close()
+		_ = db.Close()
+		t.Fatal("expected legacy-backed CollectionManager")
+	}
+	if !db.CommandWALEnabled() {
+		_ = mgr.Close()
+		_ = db.Close()
+		t.Fatal("expected CommandWALEnabled()")
+	}
+
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name: "accounts",
+		Indexes: []IndexDefinition{
+			{Name: "owner_idx", Field: "owner", ValueType: IndexValueString},
+		},
+	}); err != nil {
+		t.Fatalf("create accounts: %v", err)
+	}
+	if _, err := mgr.CreateCollection(&CollectionMeta{
+		Name: "ledger",
+		Indexes: []IndexDefinition{
+			{Name: "ref_idx", Field: "ref", ValueType: IndexValueString, Unique: true},
+		},
+	}); err != nil {
+		t.Fatalf("create ledger: %v", err)
+	}
+
+	accounts, err := mgr.OpenCollection("accounts")
+	if err != nil {
+		t.Fatalf("open accounts: %v", err)
+	}
+	if _, err := accounts.Insert([]byte("a1"), []byte(`{"owner":"alice","bal":100}`)); err != nil {
+		t.Fatalf("ordinary insert a1: %v", err)
+	}
+	if _, err := accounts.Insert([]byte("a2"), []byte(`{"owner":"bob","bal":50}`)); err != nil {
+		t.Fatalf("ordinary insert a2: %v", err)
+	}
+
+	tx, err := mgr.BeginTransaction(TransactionOptions{})
+	if err != nil {
+		t.Fatalf("BeginTransaction: %v", err)
+	}
+	if _, err := tx.Insert("accounts", []byte("a3"), []byte(`{"owner":"carol","bal":25}`)); err != nil {
+		t.Fatalf("tx.Insert a3: %v", err)
+	}
+	if _, err := tx.Replace("accounts", []byte("a1"), []byte(`{"owner":"alice","bal":75}`)); err != nil {
+		t.Fatalf("tx.Replace a1: %v", err)
+	}
+	if _, err := tx.Delete("accounts", []byte("a2")); err != nil {
+		t.Fatalf("tx.Delete a2: %v", err)
+	}
+	if _, err := tx.Insert("ledger", []byte("l1"), []byte(`{"ref":"tx-1","amount":25}`)); err != nil {
+		t.Fatalf("tx.Insert l1: %v", err)
+	}
+	if err := tx.Commit(context.Background()); err != nil {
+		t.Fatalf("tx.Commit with CommandWAL: %v", err)
+	}
+
+	// Verify live state before close.
+	gotA1, err := accounts.Get([]byte("a1"))
+	if err != nil || string(gotA1) != `{"owner":"alice","bal":75}` {
+		t.Fatalf("live a1=%q err=%v", gotA1, err)
+	}
+	gotA2, err := accounts.Get([]byte("a2"))
+	if err != nil || gotA2 != nil {
+		t.Fatalf("live a2=%q err=%v want nil", gotA2, err)
+	}
+	gotA3, err := accounts.Get([]byte("a3"))
+	if err != nil || string(gotA3) != `{"owner":"carol","bal":25}` {
+		t.Fatalf("live a3=%q err=%v", gotA3, err)
+	}
+
+	if err := mgr.Close(); err != nil {
+		t.Fatalf("mgr.Close: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("db.Close: %v", err)
+	}
+
+	// Reopen and verify committed state survives reopen.
+	db2, err := backenddb.Open(opts)
+	if err != nil {
+		t.Fatalf("reopen db: %v", err)
+	}
+	defer func() { _ = db2.Close() }()
+	mgr2 := NewCollectionManager(db2)
+	defer func() { _ = mgr2.Close() }()
+
+	accounts2, err := mgr2.OpenCollection("accounts")
+	if err != nil {
+		t.Fatalf("reopen accounts: %v", err)
+	}
+	ledger2, err := mgr2.OpenCollection("ledger")
+	if err != nil {
+		t.Fatalf("reopen ledger: %v", err)
+	}
+	if got, err := accounts2.Get([]byte("a1")); err != nil || string(got) != `{"owner":"alice","bal":75}` {
+		t.Fatalf("reopen a1=%q err=%v", got, err)
+	}
+	if got, err := accounts2.Get([]byte("a2")); err != nil || got != nil {
+		t.Fatalf("reopen a2=%q err=%v want nil", got, err)
+	}
+	if got, err := accounts2.Get([]byte("a3")); err != nil || string(got) != `{"owner":"carol","bal":25}` {
+		t.Fatalf("reopen a3=%q err=%v", got, err)
+	}
+	if got, err := ledger2.Get([]byte("l1")); err != nil || string(got) != `{"ref":"tx-1","amount":25}` {
+		t.Fatalf("reopen l1=%q err=%v", got, err)
+	}
+	nextLSN := db2.CommandWALNextLSN()
+	if err := mgr2.Close(); err != nil {
+		t.Fatalf("mgr2.Close: %v", err)
+	}
+	if err := db2.Close(); err != nil {
+		t.Fatalf("db2.Close: %v", err)
+	}
+
+	// Append an unapplied CommandKindCollectionTxnBatch frame and reopen to verify
+	// crash-recovery replay applies multi-collection puts and deletes atomically.
+	replayPayload, err := commitlog.EncodeCollectionTxnBatchPayload([]commitlog.CollectionTxnBatch{
+		{
+			Collection: "accounts",
+			Puts: []commitlog.CollectionDocument{
+				{ID: []byte("a1"), Document: []byte(`{"owner":"alice","bal":60}`)},
+				{ID: []byte("a4"), Document: []byte(`{"owner":"dave","bal":15}`)},
+			},
+			Deletes: [][]byte{[]byte("a3")},
+		},
+		{
+			Collection: "ledger",
+			Puts: []commitlog.CollectionDocument{
+				{ID: []byte("l2"), Document: []byte(`{"ref":"tx-2","amount":15}`)},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("EncodeCollectionTxnBatchPayload: %v", err)
+	}
+	writeCollectionCommandWALFrame(t, dir, nextLSN, commitlog.CommandKindCollectionTxnBatch, commitlog.PayloadFormatCollectionTxnBatchV1, replayPayload)
+
+	db3, err := backenddb.Open(opts)
+	if err != nil {
+		t.Fatalf("reopen db3 for replay: %v", err)
+	}
+	defer func() { _ = db3.Close() }()
+	mgr3 := NewCollectionManager(db3)
+	defer func() { _ = mgr3.Close() }()
+
+	accounts3, err := mgr3.OpenCollection("accounts")
+	if err != nil {
+		t.Fatalf("reopen accounts3: %v", err)
+	}
+	ledger3, err := mgr3.OpenCollection("ledger")
+	if err != nil {
+		t.Fatalf("reopen ledger3: %v", err)
+	}
+	if got, err := accounts3.Get([]byte("a1")); err != nil || string(got) != `{"owner":"alice","bal":60}` {
+		t.Fatalf("replay a1=%q err=%v", got, err)
+	}
+	if got, err := accounts3.Get([]byte("a3")); err != nil || got != nil {
+		t.Fatalf("replay a3=%q err=%v want nil", got, err)
+	}
+	if got, err := accounts3.Get([]byte("a4")); err != nil || string(got) != `{"owner":"dave","bal":15}` {
+		t.Fatalf("replay a4=%q err=%v", got, err)
+	}
+	if got, err := ledger3.Get([]byte("l2")); err != nil || string(got) != `{"ref":"tx-2","amount":15}` {
+		t.Fatalf("replay l2=%q err=%v", got, err)
+	}
+}
+
+func TestCollectionTxn_NativeNoNetMutationsCommit(t *testing.T) {
+	mgr := openNativeTxnTestManager(t)
+	if mgr.nativeJSON == nil {
+		t.Fatal("expected nativeJSON manager")
+	}
+	if _, err := mgr.CreateCollection(&CollectionMeta{Name: "items"}); err != nil {
+		t.Fatalf("create items: %v", err)
+	}
+	col, err := mgr.OpenCollection("items")
+	if err != nil {
+		t.Fatalf("open items: %v", err)
+	}
+
+	tx, err := mgr.BeginTransaction(TransactionOptions{})
+	if err != nil {
+		t.Fatalf("BeginTransaction: %v", err)
+	}
+	if _, err := tx.Insert("items", []byte("k1"), []byte(`{"v":1}`)); err != nil {
+		t.Fatalf("tx.Insert k1: %v", err)
+	}
+	if _, err := tx.Delete("items", []byte("k1")); err != nil {
+		t.Fatalf("tx.Delete k1: %v", err)
+	}
+	if err := tx.Commit(context.Background()); err != nil {
+		t.Fatalf("tx.Commit with 0 net mutations: %v", err)
+	}
+
+	got, err := col.Get([]byte("k1"))
+	if err != nil {
+		t.Fatalf("col.Get k1: %v", err)
+	}
+	if got != nil {
+		t.Fatalf("k1=%q, want absent (nil)", got)
+	}
 }

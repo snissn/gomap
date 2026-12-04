@@ -1683,3 +1683,312 @@ func TestMongoGatewayTransaction_TemplateV1ScanAndMutations(t *testing.T) {
 		t.Fatalf("post-commit doc count=%d (ok=%v), want 16", cnt, ok)
 	}
 }
+
+func TestMongoTxn_ExactIDFindUsesSnapshotPointRead(t *testing.T) {
+	server := newMongoCompatibilityMatrixServer(t)
+	server.MaxFindScanDocuments = 1
+
+	// Seed 2 documents (exceeding MaxFindScanDocuments = 1).
+	assertOK(t, serveCommand(t, server, 1, bson.D{
+		{Key: "insert", Value: "items"},
+		{Key: "documents", Value: bson.A{
+			bson.D{{Key: "_id", Value: "d1"}, {Key: "status", Value: "ok"}, {Key: "v", Value: int64(1)}},
+			bson.D{{Key: "_id", Value: "d2"}, {Key: "status", Value: "ok"}, {Key: "v", Value: int64(2)}},
+		}},
+		{Key: "$db", Value: "app"},
+	}))
+
+	extractBatch := func(resp bson.Raw) []bson.Raw {
+		t.Helper()
+		arr, ok := resp.Lookup("cursor", "firstBatch").ArrayOK()
+		if !ok {
+			t.Fatalf("missing cursor.firstBatch: %v", resp)
+		}
+		vals, err := arr.Values()
+		if err != nil {
+			t.Fatalf("firstBatch values: %v", err)
+		}
+		out := make([]bson.Raw, 0, len(vals))
+		for _, v := range vals {
+			doc, ok := v.DocumentOK()
+			if !ok {
+				t.Fatalf("firstBatch item not doc: %v", v)
+			}
+			out = append(out, doc)
+		}
+		return out
+	}
+
+	lsid := makeTestLSID(0x51)
+	txnNum := int64(1)
+
+	// 1. Point lookup by exact _id with limit: 1 succeeds despite MaxFindScanDocuments=1.
+	resp1 := serveCommand(t, server, 2, bson.D{
+		{Key: "find", Value: "items"},
+		{Key: "filter", Value: bson.D{{Key: "_id", Value: "d1"}}},
+		{Key: "limit", Value: int32(1)},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: txnNum},
+		{Key: "startTransaction", Value: true},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "app"},
+	})
+	assertOK(t, resp1)
+	docs1 := extractBatch(resp1)
+	if len(docs1) != 1 {
+		t.Fatalf("point find d1 got %d docs, want 1", len(docs1))
+	}
+	if id, _ := docs1[0].Lookup("_id").StringValueOK(); id != "d1" {
+		t.Fatalf("point find _id=%q want d1", id)
+	}
+
+	// 2. Extra predicate on exact _id filter is still evaluated.
+	resp2 := serveCommand(t, server, 3, bson.D{
+		{Key: "find", Value: "items"},
+		{Key: "filter", Value: bson.D{{Key: "_id", Value: "d1"}, {Key: "status", Value: "mismatch"}}},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: txnNum},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "app"},
+	})
+	assertOK(t, resp2)
+	if docs2 := extractBatch(resp2); len(docs2) != 0 {
+		t.Fatalf("point find with non-matching extra predicate got %d docs, want 0", len(docs2))
+	}
+
+	// 3. Read-your-own-writes: staged insert, update, delete via exact _id point lookup.
+	assertOK(t, serveCommand(t, server, 4, bson.D{
+		{Key: "insert", Value: "items"},
+		{Key: "documents", Value: bson.A{
+			bson.D{{Key: "_id", Value: "d3"}, {Key: "status", Value: "new"}, {Key: "v", Value: int64(3)}},
+		}},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: txnNum},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "app"},
+	}))
+	resp3 := serveCommand(t, server, 5, bson.D{
+		{Key: "find", Value: "items"},
+		{Key: "filter", Value: bson.D{{Key: "_id", Value: "d3"}}},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: txnNum},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "app"},
+	})
+	assertOK(t, resp3)
+	if docs3 := extractBatch(resp3); len(docs3) != 1 {
+		t.Fatalf("RYOW insert point find d3 got %d docs, want 1", len(docs3))
+	}
+
+	assertOK(t, serveCommand(t, server, 6, bson.D{
+		{Key: "update", Value: "items"},
+		{Key: "updates", Value: bson.A{bson.D{
+			{Key: "q", Value: bson.D{{Key: "_id", Value: "d1"}}},
+			{Key: "u", Value: bson.D{{Key: "$set", Value: bson.D{{Key: "v", Value: int64(99)}}}}},
+		}}},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: txnNum},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "app"},
+	}))
+	resp4 := serveCommand(t, server, 7, bson.D{
+		{Key: "find", Value: "items"},
+		{Key: "filter", Value: bson.D{{Key: "_id", Value: "d1"}}},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: txnNum},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "app"},
+	})
+	assertOK(t, resp4)
+	docs4 := extractBatch(resp4)
+	if len(docs4) != 1 {
+		t.Fatalf("RYOW update point find d1 got %d docs, want 1", len(docs4))
+	}
+	if v, ok := docs4[0].Lookup("v").AsInt64OK(); !ok || v != 99 {
+		t.Fatalf("RYOW update d1 v=%d (ok=%v), want 99", v, ok)
+	}
+
+	assertOK(t, serveCommand(t, server, 8, bson.D{
+		{Key: "delete", Value: "items"},
+		{Key: "deletes", Value: bson.A{bson.D{
+			{Key: "q", Value: bson.D{{Key: "_id", Value: "d2"}}},
+			{Key: "limit", Value: int32(1)},
+		}}},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: txnNum},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "app"},
+	}))
+	resp5 := serveCommand(t, server, 9, bson.D{
+		{Key: "find", Value: "items"},
+		{Key: "filter", Value: bson.D{{Key: "_id", Value: "d2"}}},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: txnNum},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "app"},
+	})
+	assertOK(t, resp5)
+	if docs5 := extractBatch(resp5); len(docs5) != 0 {
+		t.Fatalf("RYOW delete point find d2 got %d docs, want 0", len(docs5))
+	}
+
+	assertOK(t, serveCommand(t, server, 10, bson.D{
+		{Key: "commitTransaction", Value: int32(1)},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: txnNum},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "admin"},
+	}))
+}
+
+func TestMongoTxn_FindSingleBatch(t *testing.T) {
+	server := newMongoCompatibilityMatrixServer(t)
+
+	assertOK(t, serveCommand(t, server, 1, bson.D{
+		{Key: "insert", Value: "items"},
+		{Key: "documents", Value: bson.A{
+			bson.D{{Key: "_id", Value: "s1"}, {Key: "v", Value: int64(1)}},
+			bson.D{{Key: "_id", Value: "s2"}, {Key: "v", Value: int64(2)}},
+		}},
+		{Key: "$db", Value: "app"},
+	}))
+
+	lsid := makeTestLSID(0x52)
+	txnNum := int64(1)
+
+	resp := serveCommand(t, server, 2, bson.D{
+		{Key: "find", Value: "items"},
+		{Key: "filter", Value: bson.D{}},
+		{Key: "batchSize", Value: int32(1)},
+		{Key: "singleBatch", Value: true},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: txnNum},
+		{Key: "startTransaction", Value: true},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "app"},
+	})
+	assertOK(t, resp)
+	cursorID, ok := resp.Lookup("cursor", "id").AsInt64OK()
+	if !ok || cursorID != 0 {
+		t.Fatalf("singleBatch cursor.id=%d (ok=%v), want 0; resp=%v", cursorID, ok, resp)
+	}
+	arr, ok := resp.Lookup("cursor", "firstBatch").ArrayOK()
+	if !ok {
+		t.Fatalf("missing cursor.firstBatch: %v", resp)
+	}
+	vals, err := arr.Values()
+	if err != nil {
+		t.Fatalf("firstBatch values: %v", err)
+	}
+	if len(vals) != 1 {
+		t.Fatalf("singleBatch firstBatch len=%d, want 1", len(vals))
+	}
+
+	// Non-boolean singleBatch returns FailedToParse matching ordinary find.
+	badResp := serveCommand(t, server, 3, bson.D{
+		{Key: "find", Value: "items"},
+		{Key: "filter", Value: bson.D{}},
+		{Key: "singleBatch", Value: "yes"},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: txnNum},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "app"},
+	})
+	assertCommandErrorCode(t, badResp, commandCodeFailedToParse, "FailedToParse")
+
+	assertOK(t, serveCommand(t, server, 4, bson.D{
+		{Key: "abortTransaction", Value: int32(1)},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: txnNum},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "admin"},
+	}))
+}
+
+func TestMongoTxn_NativeNoNetMutationsCommit(t *testing.T) {
+	opts := treedb.OptionsFor(treedb.ProfileCommandWALRelaxed, t.TempDir())
+	opts.MemtableMode = "cow_btree"
+	opts.FlushThreshold = 1 << 30
+	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	owner, err := treedb.Open(opts)
+	if err != nil {
+		t.Fatalf("open native db: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := owner.Close(); err != nil {
+			t.Errorf("close native db: %v", err)
+		}
+	})
+	backend, err := owner.NativeSemanticBackend()
+	if err != nil {
+		t.Fatalf("NativeSemanticBackend: %v", err)
+	}
+	mgr := collections.NewCollectionManager(backend)
+	t.Cleanup(func() { _ = mgr.Close() })
+
+	server := NewServer()
+	server.Collections = mgr
+
+	// Ensure collection exists first.
+	assertOK(t, serveCommand(t, server, 1, bson.D{
+		{Key: "insert", Value: "items"},
+		{Key: "documents", Value: bson.A{
+			bson.D{{Key: "_id", Value: "seed"}, {Key: "v", Value: int64(0)}},
+		}},
+		{Key: "$db", Value: "app"},
+	}))
+
+	lsid := makeTestLSID(0x53)
+	txnNum := int64(1)
+
+	// Insert absent doc k1, then delete k1 inside the same transaction.
+	assertOK(t, serveCommand(t, server, 2, bson.D{
+		{Key: "insert", Value: "items"},
+		{Key: "documents", Value: bson.A{
+			bson.D{{Key: "_id", Value: "k1"}, {Key: "v", Value: int64(1)}},
+		}},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: txnNum},
+		{Key: "startTransaction", Value: true},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "app"},
+	}))
+	assertOK(t, serveCommand(t, server, 3, bson.D{
+		{Key: "delete", Value: "items"},
+		{Key: "deletes", Value: bson.A{bson.D{
+			{Key: "q", Value: bson.D{{Key: "_id", Value: "k1"}}},
+			{Key: "limit", Value: int32(1)},
+		}}},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: txnNum},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "app"},
+	}))
+	assertOK(t, serveCommand(t, server, 4, bson.D{
+		{Key: "commitTransaction", Value: int32(1)},
+		{Key: "lsid", Value: lsid},
+		{Key: "txnNumber", Value: txnNum},
+		{Key: "autocommit", Value: false},
+		{Key: "$db", Value: "admin"},
+	}))
+
+	// Verify k1 remains absent.
+	findResp := serveCommand(t, server, 5, bson.D{
+		{Key: "find", Value: "items"},
+		{Key: "filter", Value: bson.D{{Key: "_id", Value: "k1"}}},
+		{Key: "$db", Value: "app"},
+	})
+	assertOK(t, findResp)
+	arr, ok := findResp.Lookup("cursor", "firstBatch").ArrayOK()
+	if !ok {
+		t.Fatalf("missing cursor.firstBatch: %v", findResp)
+	}
+	vals, err := arr.Values()
+	if err != nil {
+		t.Fatalf("firstBatch values: %v", err)
+	}
+	if len(vals) != 0 {
+		t.Fatalf("expected k1 absent after commit, got %d docs", len(vals))
+	}
+}

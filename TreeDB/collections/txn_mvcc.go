@@ -10,6 +10,7 @@ import (
 
 	"github.com/snissn/gomap/TreeDB/batch"
 	backenddb "github.com/snissn/gomap/TreeDB/db"
+	"github.com/snissn/gomap/TreeDB/internal/commitlog"
 	"github.com/snissn/gomap/TreeDB/internal/iterator"
 	"github.com/snissn/gomap/TreeDB/internal/mappedresource"
 	"github.com/snissn/gomap/TreeDB/node"
@@ -495,6 +496,30 @@ func (tx *Transaction) Delete(collectionName string, id []byte) (bool, error) {
 
 // Abort releases all pinned read views and staged buffers with zero side
 // effects. Abort is idempotent.
+func (tx *Transaction) putForReplay(collectionName string, id, document []byte) error {
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	if tx.closed {
+		return ErrTxnClosed
+	}
+	if len(id) == 0 {
+		return errors.New("collections: document id cannot be empty")
+	}
+	st, err := tx.ensureCollectionLocked(collectionName)
+	if err != nil {
+		return err
+	}
+	if err := tx.captureSnapshotBaselineLocked(st, id); err != nil {
+		return err
+	}
+	tx.stageWriteLocked(st, txnStagedWrite{
+		op:       txnOpPut,
+		docID:    append([]byte(nil), id...),
+		document: append([]byte(nil), document...),
+	})
+	return nil
+}
+
 func (tx *Transaction) Abort() error {
 	if tx == nil {
 		return nil
@@ -511,6 +536,10 @@ func (tx *Transaction) Abort() error {
 // all staged mutations across all touched collections. On ErrTxnConflict or any
 // error, zero partial mutations are applied and the transaction is closed.
 func (tx *Transaction) Commit(ctx context.Context) error {
+	return tx.commitWithCommandWALIntent(ctx, nil)
+}
+
+func (tx *Transaction) commitWithCommandWALIntent(ctx context.Context, replayIntent *backenddb.CommandWALIntent) error {
 	if tx == nil {
 		return ErrTxnClosed
 	}
@@ -537,6 +566,15 @@ func (tx *Transaction) Commit(ctx context.Context) error {
 
 	// Read-only or no-write transaction: check read-set if TrackReadSet, then close.
 	if !hasAnyWrites {
+		if replayIntent != nil && tx.manager != nil && tx.manager.db != nil {
+			if err := tx.manager.withCommandWALPublishCoordinatorForIntent(replayIntent, func() error {
+				return tx.manager.db.PublishStagedCommandWALNoop(replayIntent, false)
+			}); err != nil {
+				_ = tx.closeLocked(false)
+				return err
+			}
+			return tx.closeLocked(false)
+		}
 		if tx.opts.TrackReadSet && tx.hasAnyReadsLocked() {
 			m := tx.manager
 			m.txnCommitMu.Lock()
@@ -569,7 +607,7 @@ func (tx *Transaction) Commit(ctx context.Context) error {
 	if m.nativeJSON != nil {
 		err = tx.commitNativeLocked(ctx)
 	} else {
-		err = tx.commitLegacyLocked(ctx)
+		err = tx.commitLegacyLocked(ctx, replayIntent)
 	}
 
 	if err != nil {
@@ -1105,6 +1143,7 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context) error {
 	}
 
 	// 4. Replay net staged writes into NativeJSONTxn.
+	stagedMutations := false
 	for _, colName := range colNames {
 		st := tx.collections[colName]
 		var (
@@ -1143,16 +1182,19 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context) error {
 			}
 		}
 		if len(insertIDs) > 0 {
+			stagedMutations = true
 			if err := ntx.InsertBatchInto(colName, insertIDs, insertDocs); err != nil {
 				return err
 			}
 		}
 		if len(updates) > 0 {
+			stagedMutations = true
 			if _, err := ntx.UpdateBatchInto(colName, updates); err != nil {
 				return err
 			}
 		}
 		if len(deleteIDs) > 0 {
+			stagedMutations = true
 			if _, err := ntx.DeleteBatchFrom(colName, deleteIDs); err != nil {
 				return err
 			}
@@ -1163,6 +1205,9 @@ func (tx *Transaction) commitNativeLocked(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+	}
+	if !stagedMutations {
+		return nil
 	}
 	if err := ntx.Commit(); err != nil {
 		if errors.Is(err, backenddb.ErrTxnTooOld) || errors.Is(err, backenddb.ErrConcurrentModification) || errors.Is(err, ErrConcurrentMutation) || errors.Is(err, backenddb.ErrRootPublicationBasisMismatch) || errors.Is(err, ErrCollectionNotFound) {
@@ -1183,7 +1228,7 @@ type txnLegacyCollectionCommit struct {
 	endIndex      int
 }
 
-func (tx *Transaction) commitLegacyLocked(ctx context.Context) error {
+func (tx *Transaction) commitLegacyLocked(ctx context.Context, replayIntent *backenddb.CommandWALIntent) error {
 	m := tx.manager
 	// Collect touched collections in deterministic sorted order.
 	allNames := make([]string, 0, len(tx.collections))
@@ -1324,6 +1369,7 @@ func (tx *Transaction) commitLegacyLocked(ctx context.Context) error {
 		allRootNames   []string
 		commits        []txnLegacyCollectionCommit
 		batchesToClose []*batch.Batch
+		txnBatches     []commitlog.CollectionTxnBatch
 	)
 	defer func() {
 		for _, b := range batchesToClose {
@@ -1417,6 +1463,27 @@ func (tx *Transaction) commitLegacyLocked(ctx context.Context) error {
 		if len(changed) == 0 {
 			continue
 		}
+		if m.db.CommandWALEnabled() && replayIntent == nil {
+			var (
+				puts    []commitlog.CollectionDocument
+				deletes [][]byte
+			)
+			for i := range changed {
+				if changed[i].hasPrimaryDocument {
+					puts = append(puts, commitlog.CollectionDocument{
+						ID:       changed[i].documentID,
+						Document: changed[i].primaryDocument,
+					})
+				} else {
+					deletes = append(deletes, changed[i].documentID)
+				}
+			}
+			txnBatches = append(txnBatches, commitlog.CollectionTxnBatch{
+				Collection: colName,
+				Puts:       puts,
+				Deletes:    deletes,
+			})
+		}
 
 		// Validate unique secondary index constraints against both intra-txn
 		// writes and existing persisted secondary index roots.
@@ -1493,6 +1560,11 @@ func (tx *Transaction) commitLegacyLocked(ctx context.Context) error {
 	}
 
 	if len(allOrdered) == 0 {
+		if replayIntent != nil {
+			return m.withCommandWALPublishCoordinatorForIntent(replayIntent, func() error {
+				return m.db.PublishStagedCommandWALNoop(replayIntent, false)
+			})
+		}
 		return nil
 	}
 
@@ -1533,29 +1605,60 @@ func (tx *Transaction) commitLegacyLocked(ctx context.Context) error {
 			}
 		}
 	}()
-	publishErr = retryOrderedRootPublishConflict(func() error {
-		var pubErr error
-		newSystemRoot, newRootIDs, pubErr = m.db.PublishOrderedRootDeltaBatchGroupWithSystemDeltaBuilder(
-			allOrdered,
-			func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
-				if len(rootIDs) != len(allRootNames) {
-					return nil, fmt.Errorf("collections: txn root count mismatch: got %d want %d", len(rootIDs), len(allRootNames))
-				}
-				updates := make(map[string][]byte, len(allRootNames)+len(commits))
-				for i, rootName := range allRootNames {
-					updates[systemCollectionRootKey(rootName)] = encodeRootID(rootIDs[i])
-				}
-				for _, c := range commits {
-					cRootNames := allRootNames[c.startIndex:c.endIndex]
-					if err := c.col.addDocumentMutationGenerationUpdate(updates, c.meta, cRootNames); err != nil {
-						return nil, err
-					}
-				}
-				return buildSystemDeltaIterator(updates)
-			},
-		)
-		return pubErr
-	})
+	buildSystemDelta := func(rootIDs []uint64) (iterator.UnsafeIterator, error) {
+		if len(rootIDs) != len(allRootNames) {
+			return nil, fmt.Errorf("collections: txn root count mismatch: got %d want %d", len(rootIDs), len(allRootNames))
+		}
+		updates := make(map[string][]byte, len(allRootNames)+len(commits))
+		for i, rootName := range allRootNames {
+			updates[systemCollectionRootKey(rootName)] = encodeRootID(rootIDs[i])
+		}
+		for _, c := range commits {
+			cRootNames := allRootNames[c.startIndex:c.endIndex]
+			if err := c.col.addDocumentMutationGenerationUpdate(updates, c.meta, cRootNames); err != nil {
+				return nil, err
+			}
+		}
+		return buildSystemDeltaIterator(updates)
+	}
+	if m.db.CommandWALEnabled() || replayIntent != nil {
+		intent := replayIntent
+		if intent == nil {
+			payload, err := commitlog.EncodeCollectionTxnBatchPayload(txnBatches)
+			if err != nil {
+				return err
+			}
+			intent, err = m.db.NewTrustedCommandWALIntent(
+				commitlog.CommandKindCollectionTxnBatch,
+				commitlog.CommandScopeCollection,
+				commitlog.PayloadFormatCollectionTxnBatchV1,
+				payload,
+			)
+			if err != nil {
+				return err
+			}
+		}
+		publishErr = retryOrderedRootPublishConflict(func() error {
+			return m.withCommandWALPublishCoordinatorForIntent(intent, func() error {
+				var pubErr error
+				newSystemRoot, newRootIDs, pubErr = m.db.PublishStagedOrderedRootDeltaBatchGroupWithCommandWALAndSystemDeltaBuilder(
+					allOrdered,
+					intent,
+					buildSystemDelta,
+				)
+				return pubErr
+			})
+		})
+	} else {
+		publishErr = retryOrderedRootPublishConflict(func() error {
+			var pubErr error
+			newSystemRoot, newRootIDs, pubErr = m.db.PublishOrderedRootDeltaBatchGroupWithSystemDeltaBuilder(
+				allOrdered,
+				buildSystemDelta,
+			)
+			return pubErr
+		})
+	}
 	if publishErr != nil {
 		return publishErr
 	}

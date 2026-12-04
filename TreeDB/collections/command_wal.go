@@ -34,6 +34,7 @@ func RegisterCommandWALReplayHandlers() {
 		backenddb.RegisterCommandWALReplayHandlerWithOptions(commitlog.CommandKindCollectionReplaceSourceByID, replayCollectionReplaceSourceByIDCommandWAL, backenddb.CommandWALReplayHandlerOptions{NeedsReplayLogSupport: true, NativePrepare: prepareNativeJSONTxnPlanMarker})
 		backenddb.RegisterCommandWALReplayHandlerWithOptions(commitlog.CommandKindCollectionRebuildVectorIndex, replayCollectionRebuildVectorIndexCommandWAL, backenddb.CommandWALReplayHandlerOptions{NeedsReplayLogSupport: true, NativePrepare: prepareNativeJSONTxnPlanMarker})
 		backenddb.RegisterCommandWALReplayHandlerWithOptions(commitlog.CommandKindCollectionRewriteTextIndex, replayCollectionRewriteTextIndexCommandWAL, backenddb.CommandWALReplayHandlerOptions{NeedsReplayLogSupport: true, NativePrepare: prepareNativeJSONTxnPlanMarker})
+		backenddb.RegisterCommandWALReplayHandlerWithOptions(commitlog.CommandKindCollectionTxnBatch, replayCollectionTxnBatchCommandWAL, backenddb.CommandWALReplayHandlerOptions{NeedsReplayLogSupport: true, NativePrepare: prepareNativeJSONTxnPlanMarker})
 		backenddb.RegisterCommandWALReplayHandler(commitlog.CommandKindCollectionPersistPartitionLive, replayCollectionPersistPartitionLiveCommandWAL)
 		backenddb.RegisterCommandWALReplayHandlerWithOptions(commitlog.CommandKindCatalogIndexMutation, replayNativeIndexMutation, backenddb.CommandWALReplayHandlerOptions{NeedsReplayLogSupport: true, NativePrepare: prepareNativeJSONTxnPlanMarker})
 		backenddb.RegisterCommandWALReplayHandlerWithOptions(commitlog.CommandKindCatalogCreateCollection, replayCatalogCreateCollectionCommandWAL, backenddb.CommandWALReplayHandlerOptions{NeedsReplayLogSupport: true, NativePrepare: prepareNativeJSONCreateCommand})
@@ -1005,4 +1006,37 @@ func templateV1ReplayStoredDocumentEncoder(collection *Collection) *TemplateV1En
 		scope:    templateV1EncoderScopeForCollection(collection),
 		hasScope: true,
 	}
+}
+
+func replayCollectionTxnBatchCommandWAL(db *backenddb.DB, env commitlog.CommandEnvelope) (replayErr error) {
+	batches, err := commitlog.DecodeCollectionTxnBatchPayload(env.Payload)
+	if err != nil {
+		return err
+	}
+	intent, err := db.NewCommandWALReplayIntent(env)
+	if err != nil {
+		return err
+	}
+	manager := newCommandWALReplayCollectionManager(db)
+	defer func() { replayErr = errors.Join(replayErr, manager.Close()) }()
+
+	tx, err := manager.BeginTransaction(TransactionOptions{})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Abort() }()
+
+	for _, b := range batches {
+		for _, put := range b.Puts {
+			if err := tx.putForReplay(b.Collection, put.ID, put.Document); err != nil {
+				return err
+			}
+		}
+		for _, delID := range b.Deletes {
+			if _, err := tx.Delete(b.Collection, delID); err != nil {
+				return err
+			}
+		}
+	}
+	return tx.commitWithCommandWALIntent(context.Background(), intent)
 }

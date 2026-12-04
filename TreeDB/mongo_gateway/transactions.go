@@ -823,6 +823,52 @@ func (s *Server) txnScanCollectionDocs(tx *collections.Transaction, colName stri
 	return out, format, col, nil
 }
 
+func (s *Server) txnGetCollectionDoc(tx *collections.Transaction, colName string, docID []byte) ([]struct {
+	id  []byte
+	doc wire.Document
+}, collections.DocumentFormat, *collections.Collection, error) {
+	col, err := s.openCollectionCached(colName)
+	if err != nil {
+		if errors.Is(err, collections.ErrCollectionNotFound) {
+			return nil, collections.DocumentFormatJSON, nil, nil
+		}
+		return nil, "", nil, err
+	}
+	meta, err := tx.Meta(colName)
+	if err != nil {
+		if errors.Is(err, collections.ErrCollectionNotFound) {
+			return nil, txnCollectionDocFormat(col), col, nil
+		}
+		return nil, "", nil, err
+	}
+	format := txnMetaDocFormat(meta)
+	rawDoc, found, err := tx.GetInto(colName, docID, nil)
+	if err != nil {
+		return nil, format, col, err
+	}
+	if !found {
+		return nil, format, col, nil
+	}
+	decoder, err := newFindDocumentDecoder(col, format)
+	if err != nil {
+		return nil, format, col, err
+	}
+	defer func() {
+		_ = decoder.Close()
+	}()
+	decoded, err := decoder.decode(rawDoc)
+	if err != nil {
+		return nil, format, col, err
+	}
+	return []struct {
+		id  []byte
+		doc wire.Document
+	}{{
+		id:  append([]byte(nil), docID...),
+		doc: decoded,
+	}}, format, col, nil
+}
+
 func (s *Server) txnFindResponse(tx *collections.Transaction, txnKey mongoTxnKey, command wire.Document, cursorOwner int64) (wire.Document, error) {
 	collection, err := commandString(command, "find")
 	if err != nil {
@@ -844,8 +890,24 @@ func (s *Server) txnFindResponse(tx *collections.Transaction, txnKey mongoTxnKey
 	if err != nil {
 		return commandError(commandCodeBadValue, "BadValue", err.Error())
 	}
+	batchSize, batchSizeSet, err := optionalInt32FieldWithPresence(command, "batchSize")
+	if err != nil {
+		return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
+	}
+	singleBatch, err := optionalBoolField(command, "singleBatch")
+	if err != nil {
+		return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
+	}
 
-	rows, _, _, err := s.txnScanCollectionDocs(tx, colName)
+	var rows []struct {
+		id  []byte
+		doc wire.Document
+	}
+	if exactID, ok := planExactIDKey(plan); ok {
+		rows, _, _, err = s.txnGetCollectionDoc(tx, colName, exactID)
+	} else {
+		rows, _, _, err = s.txnScanCollectionDocs(tx, colName)
+	}
 	if err != nil {
 		return commandError(mongoTxnCodeInternalError, "InternalError", err.Error())
 	}
@@ -881,11 +943,18 @@ func (s *Server) txnFindResponse(tx *collections.Transaction, txnKey mongoTxnKey
 		matched = matched[:plan.limit]
 	}
 
-	batchSize, batchSizeSet, err := optionalInt32FieldWithPresence(command, "batchSize")
-	if err != nil {
-		return commandError(commandCodeFailedToParse, "FailedToParse", err.Error())
-	}
 	ns := db + "." + collection
+	if singleBatch {
+		normalizedBatchSize, err := normalizeBatchSize(int(batchSize), batchSizeSet, defaultCursorBatchSize)
+		if err != nil {
+			return commandError(commandCodeBadValue, "BadValue", err.Error())
+		}
+		firstBatch, _, err := documentsBatchWithLimit(matched, plan.projection, normalizedBatchSize, s.maxFindBatchBytes())
+		if err != nil {
+			return commandError(commandCodeBadValue, "BadValue", err.Error())
+		}
+		return marshalCursorResponseWithID(ns, 0, "firstBatch", firstBatch)
+	}
 	cursorID, firstBatch, err := s.openCursorForTransaction(ns, matched, plan.projection, int(batchSize), batchSizeSet, defaultCursorBatchSize, cursorOwner, txnKey)
 	if err != nil {
 		return commandError(commandCodeBadValue, "BadValue", err.Error())

@@ -2258,6 +2258,10 @@ func validateCommandEnvelopeIdentity(env CommandEnvelope) error {
 		if env.Scope != CommandScopeCollection || env.PayloadFormat != PayloadFormatCollectionRewriteTextIndexV1 {
 			return ErrCorrupt
 		}
+	case CommandKindCollectionTxnBatch:
+		if env.Scope != CommandScopeCollection || env.PayloadFormat != PayloadFormatCollectionTxnBatchV1 {
+			return ErrCorrupt
+		}
 	case CommandKindCatalogIndexMutation:
 		if env.Scope != CommandScopeCatalog || env.PayloadFormat != PayloadFormatCatalogIndexMutationV1 {
 			return ErrCorrupt
@@ -2324,6 +2328,8 @@ func validateCommandEnvelopePayload(env CommandEnvelope) error {
 		return err
 	case CommandKindCollectionRewriteTextIndex:
 		return validateCollectionRewriteTextIndexPayload(env.Payload)
+	case CommandKindCollectionTxnBatch:
+		return validateCollectionTxnBatchPayload(env.Payload)
 	case CommandKindCatalogIndexMutation:
 		return validateCatalogIndexMutationPayload(env.Payload)
 	case CommandKindCatalogCreateCollection:
