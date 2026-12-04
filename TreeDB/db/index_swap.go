@@ -2,6 +2,7 @@ package db
 
 import (
 	"fmt"
+	"github.com/snissn/gomap/TreeDB/internal/stableio"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -31,7 +32,7 @@ var syncDirFn = func(dir string) (err error) {
 			err = closeErr
 		}
 	}()
-	if err := f.Sync(); err != nil {
+	if err := stableio.SyncDirectory(f); err != nil {
 		return err
 	}
 	return nil

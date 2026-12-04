@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -17,6 +18,7 @@ import (
 	"github.com/snissn/gomap/TreeDB/internal/atomicfile"
 	"github.com/snissn/gomap/TreeDB/internal/durabilitycut"
 	"github.com/snissn/gomap/TreeDB/internal/rootpublication"
+	"github.com/snissn/gomap/TreeDB/internal/stableio"
 )
 
 type leafGenerationManifestReplacementMode uint8
@@ -688,11 +690,30 @@ func (s *leafGenerationManifestStore) replaceStable(manifest *leafGenerationMani
 			_ = s.registry.Unobserve(newIdentity)
 		}
 	}()
+	// WASI Preview 1 cannot duplicate an open descriptor. Our checked
+	// reopen adapter therefore needs the installed name, not the
+	// unlinked staging name. Retain revisionFile for original custody and
+	// prove the newly opened child denotes that same file.
+	tokenFile := revisionFile
+	if runtime.GOOS == "wasip1" {
+		tokenFile, err = rootpublication.OpenStableChildFile(parent, revisionName, os.O_RDWR, 0)
+		if err != nil {
+			return nil, s.ambiguous(err)
+		}
+		defer tokenFile.Close()
+		tokenID, identityErr := rootpublication.StableIdentityFromFile(tokenFile)
+		if identityErr != nil {
+			return nil, s.ambiguous(identityErr)
+		}
+		if tokenID != newIdentity {
+			return nil, s.ambiguous(fmt.Errorf("%w: installed WASI manifest changed identity", rootpublication.ErrResourceOwnership))
+		}
+	}
 	digest := sha256.Sum256(data)
 	token, err := NewStableOuterLeafResourceToken(rootpublication.StableResourceSpec{
 		Kind: rootpublication.ResourceOuterLeafManifest, LogicalLane: "manifest",
 		ResourceID: revisionName, Generation: candidate.ManifestRevision,
-		DiagnosticPath: filepath.Join("leaf_vlog", revisionName), File: revisionFile,
+		DiagnosticPath: filepath.Join("leaf_vlog", revisionName), File: tokenFile,
 		Frontier: rootpublication.DurableFrontier{Bytes: uint64(len(data))}, Digest: digest,
 		Reachability: rootpublication.ReachabilityOuterLeafGeneration, Namespace: namespace,
 		ContentSynced: true, PinRegistry: s.registry,
@@ -819,7 +840,7 @@ func (s *leafGenerationManifestStore) syncStableRevisionDeletionLocked() error {
 	if err := durabilitycut.EmitStablePath(durabilitycut.BeforeDeletionDirectorySync, durabilitycut.ResourceOuterLeaf, s.leafDir, s.leafDir, s.parent); err != nil {
 		return err
 	}
-	if err := s.parent.Sync(); err != nil {
+	if err := stableio.SyncDirectory(s.parent); err != nil {
 		return err
 	}
 	return durabilitycut.EmitStablePath(durabilitycut.AfterDeletionDirectorySync, durabilitycut.ResourceOuterLeaf, s.leafDir, s.leafDir, s.parent)
@@ -849,7 +870,7 @@ func (s *leafGenerationManifestStore) syncParentDir() error {
 	if err := durabilitycut.EmitStablePath(durabilitycut.BeforeNewFileDirectorySync, durabilitycut.ResourceOuterLeaf, s.leafDir, s.leafDir, s.parent); err != nil {
 		return err
 	}
-	if err := s.parent.Sync(); err != nil {
+	if err := stableio.SyncDirectory(s.parent); err != nil {
 		return err
 	}
 	s.durabilityCounters.NamespaceSyncs.Add(1)
