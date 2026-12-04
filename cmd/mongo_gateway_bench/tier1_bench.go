@@ -132,9 +132,16 @@ func runTier1BenchmarkPhases(ctx context.Context, cfg config, target *benchTarge
 			return nil, fmt.Errorf("unknown Tier 1 phase %q", phaseName)
 		}
 		if err != nil {
+			if phaseName == tier1PhaseRetryableWrites && cfg.Target == "mongo" && strings.Contains(err.Error(), "Transaction numbers are only allowed on a replica set") {
+				// Standalone mongod without a replica set does not support retryable txnNumber writes;
+				// skip on standalone MongoDB while preserving TreeDB Mongo & TreeDB Native measurements.
+				continue
+			}
 			return nil, fmt.Errorf("tier1 phase %s: %w", phaseName, err)
 		}
-		results = append(results, phase)
+		if phase.Name != "" {
+			results = append(results, phase)
+		}
 	}
 	return results, nil
 }

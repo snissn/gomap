@@ -273,6 +273,36 @@ func (c *Client) OpenScanWithOptions(ctx context.Context, collection string, lim
 	return decodeDocumentsResult(sections, c.limits)
 }
 
+// OpenScanFilter starts a filtered collection scan, returning up to resultLimit
+// matching documents (0 means unbounded up to server MaxScanDocuments) paged by
+// limits. Returned ID and document slices borrow the client's response buffer.
+func (c *Client) OpenScanFilter(ctx context.Context, collection string, filter collections.DocumentFilter, resultLimit int, limits CursorLimits) (DocumentsResult, error) {
+	return c.OpenScanFilterWithOptions(ctx, collection, filter, resultLimit, limits, ReadOptions{})
+}
+
+func (c *Client) OpenScanFilterWithOptions(ctx context.Context, collection string, filter collections.DocumentFilter, resultLimit int, limits CursorLimits, opts ReadOptions) (DocumentsResult, error) {
+	if resultLimit < 0 {
+		return DocumentsResult{}, protocolError(iwire.ErrInvalidCommand, "scan filter resultLimit must not be negative")
+	}
+	req := []iwire.Section{
+		collectionNameRef(collection),
+		{ID: iwire.SectionTier1Payload, Bytes: appendScanFilterReq(nil, filter, resultLimit)},
+	}
+	if limits.MaxItems > 0 || limits.MaxBytes > 0 {
+		req = append(req, iwire.Section{ID: iwire.SectionCursorLimits, Bytes: encodeCursorLimits(limits)})
+	}
+	var err error
+	req, err = appendReadOptionsChecked(req, opts)
+	if err != nil {
+		return DocumentsResult{}, err
+	}
+	sections, err := c.commandSections(ctx, iwire.CommandOpenScan, req...)
+	if err != nil {
+		return DocumentsResult{}, err
+	}
+	return decodeDocumentsResult(sections, c.limits)
+}
+
 // CursorNext fetches the next cursor batch. Returned ID and document slices
 // borrow the client's response buffer and remain valid until the next round trip.
 func (c *Client) CursorNext(ctx context.Context, cursorID uint64, limits CursorLimits) (DocumentsResult, error) {

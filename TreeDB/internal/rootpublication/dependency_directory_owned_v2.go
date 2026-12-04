@@ -77,12 +77,18 @@ func buildOwnedDependencyDirectoryV2(directory *DependencyDirectoryV2, prepare f
 		census = nil
 		owner.RemovePending(charge)
 	}()
+	type remoteOwnedEntry struct {
+		kind         ResourceKind
+		logicalCount int
+	}
+	remoteOwners := make(map[string]*remoteOwnedEntry)
 	err := directory.walkBorrowedRecordsWithPhysical(owner, func(key, _ []byte, physical DependencyManifestEntryV1) error {
 		if len(census) == cap(census) {
 			return ErrDependencyManifestFormat
 		}
 		backing, err := prepare(key, physical)
-		if errors.Is(err, ErrRemoteResourceAdmitted) && (physical.Kind == ResourceValueLog || physical.Kind == ResourceOuterLeafLog || physical.Kind == ResourceOuterLeafPack) {
+		if errors.Is(err, ErrRemoteResourceAdmitted) && isRemoteAdmissibleResourceKindV2(physical.Kind) {
+			remoteOwners[string(key)] = &remoteOwnedEntry{kind: physical.Kind}
 			return nil
 		}
 		if backing != nil {
@@ -96,6 +102,18 @@ func buildOwnedDependencyDirectoryV2(directory *DependencyDirectoryV2, prepare f
 		}
 		return nil
 	}, func(key []byte, obligation StableLogicalObligation, physical DependencyManifestEntryV1) error {
+		if remoteItem, isRemote := remoteOwners[string(key)]; isRemote {
+			if validate != nil {
+				if err := validate(nil, physical, obligation); err != nil {
+					return err
+				}
+			}
+			if remoteItem.logicalCount == int(^uint(0)>>1) {
+				return ErrDependencyManifestFormat
+			}
+			remoteItem.logicalCount++
+			return nil
+		}
 		i := sort.Search(len(census), func(i int) bool {
 			return bytes.Compare(census[i].backing.entries[0].logicalObligations.owner, key) >= 0
 		})
@@ -130,6 +148,11 @@ func buildOwnedDependencyDirectoryV2(directory *DependencyDirectoryV2, prepare f
 	}, nil)
 	if err != nil {
 		return nil, fmt.Errorf("dependency directory physical/logical stream: %w", err)
+	}
+	for _, remoteItem := range remoteOwners {
+		if dependencyKindRequiresLogicalV2(remoteItem.kind) && remoteItem.logicalCount == 0 {
+			return nil, ErrUnresolvedResource
+		}
 	}
 	if n == 0 || len(census) == 0 {
 		return newStableResourceSetWithEmptyDirectory(owner, directory)

@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"unsafe"
 
+	"github.com/snissn/gomap/TreeDB/internal/remotecolumn"
 	"github.com/snissn/gomap/TreeDB/internal/retainedalloc"
 	"github.com/snissn/gomap/TreeDB/internal/rootpublication"
 )
@@ -399,6 +400,37 @@ func (m *Manager) AcquireFileRange(key Key, scope Scope, path string, opts Acqui
 	if key.Length > int64(int(^uint(0)>>1)) {
 		m.recordDenied(DenyOutOfBounds)
 		return nil, fmt.Errorf("mappedresource: length=%d exceeds host int", key.Length)
+	}
+	if lease, ok := remotecolumn.Acquire(path); ok {
+		defer func() { _ = lease.Release() }()
+		remoteReader, remoteSize := lease.Reader(), lease.Size()
+		if opts.PreferMapped {
+			if !opts.AllowHeapCopy {
+				m.recordDenied(DenyMmapFailed)
+				m.recordError()
+				return nil, errors.New("mappedresource: mmap unavailable for remote column asset")
+			}
+			m.recordFallback(FallbackMmapFailed)
+		}
+		end := key.Offset + key.Length
+		if key.Offset < 0 || end < key.Offset || end > remoteSize {
+			m.recordDenied(DenyOutOfBounds)
+			return nil, fmt.Errorf("mappedresource: range offset=%d length=%d outside file bytes=%d", key.Offset, key.Length, remoteSize)
+		}
+		raw := make([]byte, int(key.Length))
+		n, err := remoteReader.ReadAt(raw, key.Offset)
+		if err != nil && err != io.EOF {
+			m.recordDenied(DenyReadFailed)
+			m.recordError()
+			return nil, err
+		}
+		if n != len(raw) {
+			m.recordDenied(DenyOutOfBounds)
+			m.recordError()
+			return nil, io.ErrUnexpectedEOF
+		}
+		opts.ResourcePath = mappedResourceOptionPath(opts.ResourcePath, path)
+		return m.acquireRegistered(key, scope, SourceHeapCopy, raw, int64(len(raw)), nil, opts), nil
 	}
 	file, err := os.Open(path)
 	if err != nil {

@@ -1317,6 +1317,9 @@ func (s *Server) openCollectionRawRef(state *connState, raw []byte) (string, *co
 	if err := managerRequired(s.collections); err != nil {
 		return "", nil, err
 	}
+	if state != nil {
+		state.syncDropEpoch(s)
+	}
 	if handle, isHandle, err := decodeCollectionHandleRefPayload(raw); isHandle || err != nil {
 		if err != nil {
 			return "", nil, err
@@ -1457,8 +1460,10 @@ func normalizeClientIndexDefinition(def collections.IndexDefinition) error {
 		if err := collections.ValidateIndexPath(def.Field); err != nil {
 			return invalidMetadata("%v", err)
 		}
-		if err := ensureKnownIndexValueType(def.ValueType); err != nil {
-			return err
+		if def.ValueType != "" {
+			if err := ensureKnownIndexValueType(def.ValueType); err != nil {
+				return err
+			}
 		}
 	}
 	if err := ensureKnownRootStoragePolicy(def.StoragePolicy); err != nil {

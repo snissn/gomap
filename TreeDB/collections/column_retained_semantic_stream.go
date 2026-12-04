@@ -63,10 +63,20 @@ var columnRetainedSemanticStreamV1RawBlockScratchPool = make(chan []byte, column
 var columnRetainedSemanticStreamV1ZSTDEncoderPool = make(chan *zstd.Encoder, columnRetainedSemanticStreamV1RawBlockScratchPoolSlots)
 var columnDeclaredValueSlabPool = make(chan []columnDeclaredValue, 8)
 
+type columnRetainedSemanticStreamSpan struct {
+	start uint32
+	end   uint32
+}
+
+const columnRetainedSemanticStreamEmptyObjectSpanStart = ^uint32(0)
+
+var columnRetainedSemanticStreamEmptyObjectBytes = []byte("{}")
+
 type columnRetainedSemanticStreamPath struct {
 	segments                []string
 	rows                    []uint64
 	rawValues               [][]byte
+	rawSpans                []columnRetainedSemanticStreamSpan
 	rawValueBytes           int
 	valueLengthUvarintBytes int
 }
@@ -74,6 +84,7 @@ type columnRetainedSemanticStreamPath struct {
 type columnRetainedSemanticStreamStreams struct {
 	byKey                map[string]*columnRetainedSemanticStreamPath
 	root                 columnRetainedSemanticStreamPathNode
+	sourceDocs           [][]byte
 	quota                *preparedSemanticStreamBlockQuota
 	maxPaths             int // zero on the ordinary path
 	maxPathBytes         int
@@ -85,9 +96,74 @@ type columnRetainedSemanticStreamStreams struct {
 	err                  error
 }
 
+const columnRetainedSemanticStreamV1TrieLinearLimit = 16
+
+type columnRetainedSemanticStreamPathChild struct {
+	key   string
+	child *columnRetainedSemanticStreamPathNode
+}
+
+type columnRetainedSemanticStreamPathChildren struct {
+	entries []columnRetainedSemanticStreamPathChild
+	byKey   map[string]columnRetainedSemanticStreamPathChild
+}
+
 type columnRetainedSemanticStreamPathNode struct {
-	children map[string]*columnRetainedSemanticStreamPathNode
+	children *columnRetainedSemanticStreamPathChildren
 	stream   *columnRetainedSemanticStreamPath
+}
+
+func (n *columnRetainedSemanticStreamPathNode) lookupBytesHint(key []byte, hint int) (*columnRetainedSemanticStreamPathNode, string, int) {
+	if n == nil || n.children == nil {
+		return nil, "", -1
+	}
+	c := n.children
+	if c.byKey != nil {
+		if entry, ok := c.byKey[string(key)]; ok {
+			return entry.child, entry.key, -1
+		}
+		return nil, "", -1
+	}
+	entries := c.entries
+	klen := len(key)
+	if hint >= 0 && hint < len(entries) {
+		k := entries[hint].key
+		if len(k) == klen && (klen == 0 || k[0] == key[0]) && k == string(key) {
+			return entries[hint].child, k, hint
+		}
+	}
+	if klen == 0 {
+		for i := range entries {
+			if len(entries[i].key) == 0 {
+				return entries[i].child, entries[i].key, i
+			}
+		}
+		return nil, "", -1
+	}
+	b0 := key[0]
+	for i := range entries {
+		k := entries[i].key
+		if len(k) == klen && k[0] == b0 && k == string(key) {
+			return entries[i].child, k, i
+		}
+	}
+	return nil, "", -1
+}
+
+func (n *columnRetainedSemanticStreamPathNode) lookupString(segment string) *columnRetainedSemanticStreamPathNode {
+	if n == nil || n.children == nil {
+		return nil
+	}
+	c := n.children
+	if c.byKey != nil {
+		return c.byKey[segment].child
+	}
+	for i := range c.entries {
+		if c.entries[i].key == segment {
+			return c.entries[i].child
+		}
+	}
+	return nil
 }
 
 // Each prepared worker owns a disjoint portion of the request's preparation
@@ -138,6 +214,115 @@ func newColumnRetainedSemanticStreamStreams() *columnRetainedSemanticStreamStrea
 	}
 }
 
+func (s *columnRetainedSemanticStreamStreams) getOrAddChild(parent *columnRetainedSemanticStreamPathNode, segment string) *columnRetainedSemanticStreamPathNode {
+	if child := parent.lookupString(segment); child != nil {
+		return child
+	}
+	if s.maxPaths > 0 && len(s.byKey) >= s.maxPaths {
+		s.err = fmt.Errorf("%w: retained block has more than %d paths", ErrPreparedInsertResourceLimit, s.maxPaths)
+		return nil
+	}
+	if parent.children == nil {
+		if !s.reservePathBytes(preparedSemanticStreamMapEntryReserveBytes) {
+			return nil
+		}
+		parent.children = &columnRetainedSemanticStreamPathChildren{}
+	}
+	if !s.reservePathBytes(preparedSemanticStreamMapEntryReserveBytes + int64(unsafe.Sizeof(columnRetainedSemanticStreamPathNode{}))) {
+		return nil
+	}
+	child := &columnRetainedSemanticStreamPathNode{}
+	c := parent.children
+	if c.byKey != nil {
+		c.byKey[segment] = columnRetainedSemanticStreamPathChild{key: segment, child: child}
+		return child
+	}
+	c.entries = append(c.entries, columnRetainedSemanticStreamPathChild{key: segment, child: child})
+	if len(c.entries) > columnRetainedSemanticStreamV1TrieLinearLimit {
+		c.byKey = make(map[string]columnRetainedSemanticStreamPathChild, len(c.entries)*2)
+		for _, entry := range c.entries {
+			c.byKey[entry.key] = entry
+		}
+		c.entries = nil
+	}
+	return child
+}
+
+func (s *columnRetainedSemanticStreamStreams) ensureStream(node *columnRetainedSemanticStreamPathNode, path []string, streamEntryCapacity int, useSpans bool) *columnRetainedSemanticStreamPath {
+	pathBytes := 0
+	if s.maxPathBytes > 0 || s.quota != nil {
+		for _, segment := range path {
+			pathBytes += columnRetainedSemanticStreamDecimalSize(len(segment)) + 2 + len(segment)
+			if s.maxPathBytes > 0 && pathBytes > s.maxPathBytes {
+				s.err = fmt.Errorf("%w: retained path exceeds %d bytes", ErrPreparedInsertResourceLimit, s.maxPathBytes)
+				return nil
+			}
+		}
+	}
+	if s.maxPaths > 0 && len(s.byKey) >= s.maxPaths {
+		s.err = fmt.Errorf("%w: retained block has more than %d paths", ErrPreparedInsertResourceLimit, s.maxPaths)
+		return nil
+	}
+	// The joined key and copied segment headers are private to this path.
+	if s.quota != nil && !s.reservePathBytes(preparedSemanticStreamMapEntryReserveBytes+2*int64(pathBytes)+int64(len(path))*int64(unsafe.Sizeof(""))+int64(unsafe.Sizeof(columnRetainedSemanticStreamPath{}))) {
+		return nil
+	}
+	key := columnRetainedSemanticStreamPathKey(path)
+	stream := s.byKey[key]
+	if stream == nil {
+		stream = &columnRetainedSemanticStreamPath{
+			segments: append([]string(nil), path...),
+		}
+		if useSpans {
+			stream.rawSpans = make([]columnRetainedSemanticStreamSpan, 0, streamEntryCapacity)
+		} else {
+			stream.rawValues = make([][]byte, 0, streamEntryCapacity)
+		}
+		s.byKey[key] = stream
+	}
+	node.stream = stream
+	return stream
+}
+
+func (s *columnRetainedSemanticStreamStreams) appendAtNode(node *columnRetainedSemanticStreamPathNode, path []string, row uint64, raw []byte, streamEntryCapacity int) {
+	if s.err != nil {
+		return
+	}
+	if s.maxEntries > 0 && s.entries >= s.maxEntries {
+		s.err = fmt.Errorf("%w: retained block has more than %d entries", ErrPreparedInsertResourceLimit, s.maxEntries)
+		return
+	}
+	stream := node.stream
+	if stream == nil {
+		stream = s.ensureStream(node, path, streamEntryCapacity, false)
+		if stream == nil {
+			return
+		}
+	}
+	if s.maxEntries > 0 {
+		s.appendPreparedValue(stream, row, raw)
+	} else {
+		if len(stream.rawSpans) > 0 {
+			stream.materializeSpans(s.sourceDocs)
+		}
+		stream.appendValue(row, raw)
+	}
+}
+
+func (s *columnRetainedSemanticStreamStreams) appendSpanAtNode(node *columnRetainedSemanticStreamPathNode, path []string, row uint64, start, end uint32, streamEntryCapacity int) {
+	if s.err != nil {
+		return
+	}
+	stream := node.stream
+	if stream == nil {
+		stream = s.ensureStream(node, path, streamEntryCapacity, true)
+		if stream == nil {
+			return
+		}
+	}
+	stream.appendSpan(row, start, end, s.sourceDocs)
+}
+
 func (s *columnRetainedSemanticStreamStreams) appendValue(path []string, row uint64, raw []byte, streamEntryCapacity int) {
 	if s.err != nil {
 		return
@@ -146,8 +331,8 @@ func (s *columnRetainedSemanticStreamStreams) appendValue(path []string, row uin
 		s.err = fmt.Errorf("%w: retained block has more than %d entries", ErrPreparedInsertResourceLimit, s.maxEntries)
 		return
 	}
-	pathBytes := 0
 	if s.maxPathBytes > 0 {
+		pathBytes := 0
 		for _, segment := range path {
 			pathBytes += columnRetainedSemanticStreamDecimalSize(len(segment)) + 2 + len(segment)
 			if pathBytes > s.maxPathBytes {
@@ -158,52 +343,17 @@ func (s *columnRetainedSemanticStreamStreams) appendValue(path []string, row uin
 	}
 	current := &s.root
 	for _, segment := range path {
-		if s.maxPaths > 0 && current.children[segment] == nil && len(s.byKey) >= s.maxPaths {
-			s.err = fmt.Errorf("%w: retained block has more than %d paths", ErrPreparedInsertResourceLimit, s.maxPaths)
-			return
+		if child := current.lookupString(segment); child != nil {
+			current = child
+			continue
 		}
-		if current.children == nil {
-			if !s.reservePathBytes(preparedSemanticStreamMapEntryReserveBytes) {
-				return
-			}
-			current.children = make(map[string]*columnRetainedSemanticStreamPathNode)
-		}
-		child := current.children[segment]
+		child := s.getOrAddChild(current, segment)
 		if child == nil {
-			if !s.reservePathBytes(preparedSemanticStreamMapEntryReserveBytes + int64(unsafe.Sizeof(columnRetainedSemanticStreamPathNode{}))) {
-				return
-			}
-			child = &columnRetainedSemanticStreamPathNode{}
-			current.children[segment] = child
+			return
 		}
 		current = child
 	}
-	stream := current.stream
-	if stream == nil {
-		if s.maxPaths > 0 && len(s.byKey) >= s.maxPaths {
-			s.err = fmt.Errorf("%w: retained block has more than %d paths", ErrPreparedInsertResourceLimit, s.maxPaths)
-			return
-		}
-		// The joined key and copied segment headers are private to this path.
-		if s.quota != nil && !s.reservePathBytes(preparedSemanticStreamMapEntryReserveBytes+2*int64(pathBytes)+int64(len(path))*int64(unsafe.Sizeof(""))+int64(unsafe.Sizeof(columnRetainedSemanticStreamPath{}))) {
-			return
-		}
-		key := columnRetainedSemanticStreamPathKey(path)
-		stream = s.byKey[key]
-		if stream == nil {
-			stream = &columnRetainedSemanticStreamPath{
-				segments:  append([]string(nil), path...),
-				rawValues: make([][]byte, 0, streamEntryCapacity),
-			}
-			s.byKey[key] = stream
-		}
-		current.stream = stream
-	}
-	if s.maxEntries > 0 {
-		s.appendPreparedValue(stream, row, raw)
-	} else {
-		stream.appendValue(row, raw)
-	}
+	s.appendAtNode(current, path, row, raw, streamEntryCapacity)
 }
 
 // Reserve the new backing while the old slice still exists. Explicit growth
@@ -273,6 +423,52 @@ func (s *columnRetainedSemanticStreamStreams) appendPreparedValue(p *columnRetai
 	s.entries++
 }
 
+func (p *columnRetainedSemanticStreamPath) materializeSpans(sourceDocs [][]byte) {
+	if len(p.rawSpans) == 0 {
+		return
+	}
+	values := make([][]byte, len(p.rawSpans), max(len(p.rawSpans), cap(p.rawSpans)))
+	for i, span := range p.rawSpans {
+		if span.start == columnRetainedSemanticStreamEmptyObjectSpanStart {
+			values[i] = columnRetainedSemanticStreamEmptyObjectBytes
+		} else {
+			values[i] = sourceDocs[p.rowAt(i)][span.start:span.end]
+		}
+	}
+	p.rawValues = values
+	p.rawSpans = nil
+}
+
+func (p *columnRetainedSemanticStreamPath) appendSpan(row uint64, start, end uint32, sourceDocs [][]byte) {
+	if len(p.rawValues) > 0 {
+		var raw []byte
+		if start == columnRetainedSemanticStreamEmptyObjectSpanStart {
+			raw = columnRetainedSemanticStreamEmptyObjectBytes
+		} else {
+			raw = sourceDocs[row][start:end]
+		}
+		p.appendValue(row, raw)
+		return
+	}
+	n := len(p.rawSpans)
+	if p.rows != nil {
+		p.rows = append(p.rows, row)
+	} else if row != uint64(n) {
+		p.rows = make([]uint64, n, cap(p.rawSpans))
+		for i := range n {
+			p.rows[i] = uint64(i)
+		}
+		p.rows = append(p.rows, row)
+	}
+	rawLen := int(end - start)
+	if start == columnRetainedSemanticStreamEmptyObjectSpanStart {
+		rawLen = len(columnRetainedSemanticStreamEmptyObjectBytes)
+	}
+	p.rawValueBytes += rawLen
+	p.valueLengthUvarintBytes += columnRetainedSemanticStreamV1UvarintSize(uint64(rawLen))
+	p.rawSpans = append(p.rawSpans, columnRetainedSemanticStreamSpan{start: start, end: end})
+}
+
 func (p *columnRetainedSemanticStreamPath) appendValue(row uint64, raw []byte) {
 	if p.rows != nil {
 		p.rows = append(p.rows, row)
@@ -289,6 +485,9 @@ func (p *columnRetainedSemanticStreamPath) appendValue(row uint64, raw []byte) {
 }
 
 func (p *columnRetainedSemanticStreamPath) entryCount() int {
+	if len(p.rawSpans) > 0 {
+		return len(p.rawSpans)
+	}
 	return len(p.rawValues)
 }
 
@@ -351,19 +550,172 @@ func (m *columnRetainedSemanticStreamV1PrepareMetrics) add(other columnRetainedS
 	m.TableBuild += other.TableBuild
 }
 
+type columnRetainedSemanticStreamV1RootFastPathEntry struct {
+	key     string
+	indexes []int
+}
+
 type columnRetainedSemanticStreamV1RootFastPathPlan struct {
+	declaredEntries             []columnRetainedSemanticStreamV1RootFastPathEntry
 	declaredColumnIndexesByPath map[string][]int
 	declaredRowsReady           bool
 }
 
+func (p *columnRetainedSemanticStreamV1RootFastPathPlan) lookupDeclaredBytes(key []byte) []int {
+	if p.declaredColumnIndexesByPath != nil {
+		return p.declaredColumnIndexesByPath[string(key)]
+	}
+	n := len(key)
+	if n == 0 {
+		for i := range p.declaredEntries {
+			if len(p.declaredEntries[i].key) == 0 {
+				return p.declaredEntries[i].indexes
+			}
+		}
+		return nil
+	}
+	b0 := key[0]
+	for i := range p.declaredEntries {
+		k := p.declaredEntries[i].key
+		if len(k) == n && k[0] == b0 && k == string(key) {
+			return p.declaredEntries[i].indexes
+		}
+	}
+	return nil
+}
+
+type columnRetainedSemanticStreamV1RetainedSkipChild struct {
+	key   string
+	child *columnRetainedSemanticStreamV1RetainedSkipTrie
+}
+
 type columnRetainedSemanticStreamV1RetainedSkipTrie struct {
 	terminal bool
+	entries  []columnRetainedSemanticStreamV1RetainedSkipChild
 	children map[string]*columnRetainedSemanticStreamV1RetainedSkipTrie
+}
+
+func (t *columnRetainedSemanticStreamV1RetainedSkipTrie) hasChildren() bool {
+	return t != nil && (len(t.entries) > 0 || len(t.children) > 0)
+}
+
+func (t *columnRetainedSemanticStreamV1RetainedSkipTrie) lookupBytes(key []byte) *columnRetainedSemanticStreamV1RetainedSkipTrie {
+	if t == nil {
+		return nil
+	}
+	if t.children != nil {
+		return t.children[string(key)]
+	}
+	n := len(key)
+	if n == 0 {
+		for i := range t.entries {
+			if len(t.entries[i].key) == 0 {
+				return t.entries[i].child
+			}
+		}
+		return nil
+	}
+	b0 := key[0]
+	for i := range t.entries {
+		k := t.entries[i].key
+		if len(k) == n && k[0] == b0 && k == string(key) {
+			return t.entries[i].child
+		}
+	}
+	return nil
+}
+
+func (t *columnRetainedSemanticStreamV1RetainedSkipTrie) getOrAddChild(segment string) *columnRetainedSemanticStreamV1RetainedSkipTrie {
+	if t.children != nil {
+		child := t.children[segment]
+		if child == nil {
+			child = &columnRetainedSemanticStreamV1RetainedSkipTrie{}
+			t.children[segment] = child
+		}
+		return child
+	}
+	for i := range t.entries {
+		if t.entries[i].key == segment {
+			return t.entries[i].child
+		}
+	}
+	child := &columnRetainedSemanticStreamV1RetainedSkipTrie{}
+	t.entries = append(t.entries, columnRetainedSemanticStreamV1RetainedSkipChild{key: segment, child: child})
+	if len(t.entries) > columnRetainedSemanticStreamV1TrieLinearLimit {
+		t.children = make(map[string]*columnRetainedSemanticStreamV1RetainedSkipTrie, len(t.entries)*2)
+		for _, entry := range t.entries {
+			t.children[entry.key] = entry.child
+		}
+		t.entries = nil
+	}
+	return child
+}
+
+type columnRetainedSemanticStreamV1DeclaredPathChild struct {
+	key   string
+	child *columnRetainedSemanticStreamV1DeclaredPathTrie
 }
 
 type columnRetainedSemanticStreamV1DeclaredPathTrie struct {
 	columnIndexes []int
+	entries       []columnRetainedSemanticStreamV1DeclaredPathChild
 	children      map[string]*columnRetainedSemanticStreamV1DeclaredPathTrie
+}
+
+func (t *columnRetainedSemanticStreamV1DeclaredPathTrie) hasChildren() bool {
+	return t != nil && (len(t.entries) > 0 || len(t.children) > 0)
+}
+
+func (t *columnRetainedSemanticStreamV1DeclaredPathTrie) lookupBytes(key []byte) *columnRetainedSemanticStreamV1DeclaredPathTrie {
+	if t == nil {
+		return nil
+	}
+	if t.children != nil {
+		return t.children[string(key)]
+	}
+	n := len(key)
+	if n == 0 {
+		for i := range t.entries {
+			if len(t.entries[i].key) == 0 {
+				return t.entries[i].child
+			}
+		}
+		return nil
+	}
+	b0 := key[0]
+	for i := range t.entries {
+		k := t.entries[i].key
+		if len(k) == n && k[0] == b0 && k == string(key) {
+			return t.entries[i].child
+		}
+	}
+	return nil
+}
+
+func (t *columnRetainedSemanticStreamV1DeclaredPathTrie) getOrAddChild(segment string) *columnRetainedSemanticStreamV1DeclaredPathTrie {
+	if t.children != nil {
+		child := t.children[segment]
+		if child == nil {
+			child = &columnRetainedSemanticStreamV1DeclaredPathTrie{}
+			t.children[segment] = child
+		}
+		return child
+	}
+	for i := range t.entries {
+		if t.entries[i].key == segment {
+			return t.entries[i].child
+		}
+	}
+	child := &columnRetainedSemanticStreamV1DeclaredPathTrie{}
+	t.entries = append(t.entries, columnRetainedSemanticStreamV1DeclaredPathChild{key: segment, child: child})
+	if len(t.entries) > columnRetainedSemanticStreamV1TrieLinearLimit {
+		t.children = make(map[string]*columnRetainedSemanticStreamV1DeclaredPathTrie, len(t.entries)*2)
+		for _, entry := range t.entries {
+			t.children[entry.key] = entry.child
+		}
+		t.entries = nil
+	}
+	return child
 }
 
 type columnRetainedSemanticStreamV1PathSegmentInterner struct {
@@ -438,12 +790,10 @@ func columnRetainedSemanticStreamV1StringBytesEqual(value string, key []byte) bo
 	if len(value) != len(key) {
 		return false
 	}
-	for i := range key {
-		if value[i] != key[i] {
-			return false
-		}
+	if len(key) > 0 && value[0] != key[0] {
+		return false
 	}
-	return true
+	return value == string(key)
 }
 
 type columnRetainedSemanticStreamV1DecodeCache struct {
@@ -1049,6 +1399,8 @@ func collectColumnRetainedSemanticStreamV1StorageBlockWithIDsConstruction(
 		streams.maxPathBytes = preparedSemanticStreamMaxPathBytes
 		streams.maxEntries = preparedSemanticStreamMaxBlockEntries
 		streams.maxEntryHeaderBytes = preparedSemanticStreamMaxEntryHeaderBytes
+	} else {
+		streams.sourceDocs = documents[start:end]
 	}
 	pathInterner := &columnRetainedSemanticStreamV1PathSegmentInterner{}
 	if blockBudget > 0 {
@@ -1191,14 +1543,37 @@ func columnRetainedSemanticStreamV1DeclaredRowIDArenaCapacity(ids [][]byte) int 
 
 func columnRetainedSemanticStreamV1RootFastPathPlanForConfig(cfg ColumnStoreConfig, ids [][]byte, documentCount int) (columnRetainedSemanticStreamV1RootFastPathPlan, bool) {
 	plan := columnRetainedSemanticStreamV1RootFastPathPlan{
-		declaredColumnIndexesByPath: make(map[string][]int, len(cfg.Columns)),
-		declaredRowsReady:           ids != nil && len(ids) == documentCount,
+		declaredRowsReady: ids != nil && len(ids) == documentCount,
 	}
 	for colIdx, col := range cfg.Columns {
 		if col.Path == "" || strings.Contains(col.Path, ".") {
 			return columnRetainedSemanticStreamV1RootFastPathPlan{}, false
 		}
-		plan.declaredColumnIndexesByPath[col.Path] = append(plan.declaredColumnIndexesByPath[col.Path], colIdx)
+		if plan.declaredColumnIndexesByPath != nil {
+			plan.declaredColumnIndexesByPath[col.Path] = append(plan.declaredColumnIndexesByPath[col.Path], colIdx)
+		} else {
+			found := false
+			for i := range plan.declaredEntries {
+				if plan.declaredEntries[i].key == col.Path {
+					plan.declaredEntries[i].indexes = append(plan.declaredEntries[i].indexes, colIdx)
+					found = true
+					break
+				}
+			}
+			if !found {
+				plan.declaredEntries = append(plan.declaredEntries, columnRetainedSemanticStreamV1RootFastPathEntry{
+					key:     col.Path,
+					indexes: []int{colIdx},
+				})
+				if len(plan.declaredEntries) > columnRetainedSemanticStreamV1TrieLinearLimit {
+					plan.declaredColumnIndexesByPath = make(map[string][]int, len(plan.declaredEntries)*2)
+					for _, entry := range plan.declaredEntries {
+						plan.declaredColumnIndexesByPath[entry.key] = entry.indexes
+					}
+					plan.declaredEntries = nil
+				}
+			}
+		}
 		if !columnDeclaredJSONParserValueSupported(col.ValueType) {
 			plan.declaredRowsReady = false
 		}
@@ -1214,15 +1589,7 @@ func columnRetainedSemanticStreamV1RetainedSkipTrieForConfig(cfg ColumnStoreConf
 		}
 		current := root
 		for _, segment := range strings.Split(col.Path, ".") {
-			if current.children == nil {
-				current.children = make(map[string]*columnRetainedSemanticStreamV1RetainedSkipTrie)
-			}
-			child := current.children[segment]
-			if child == nil {
-				child = &columnRetainedSemanticStreamV1RetainedSkipTrie{}
-				current.children[segment] = child
-			}
-			current = child
+			current = current.getOrAddChild(segment)
 		}
 		current.terminal = true
 	}
@@ -1240,15 +1607,7 @@ func columnRetainedSemanticStreamV1DeclaredPathTrieForConfig(cfg ColumnStoreConf
 		}
 		current := root
 		for _, segment := range strings.Split(col.Path, ".") {
-			if current.children == nil {
-				current.children = make(map[string]*columnRetainedSemanticStreamV1DeclaredPathTrie)
-			}
-			child := current.children[segment]
-			if child == nil {
-				child = &columnRetainedSemanticStreamV1DeclaredPathTrie{}
-				current.children[segment] = child
-			}
-			current = child
+			current = current.getOrAddChild(segment)
 		}
 		current.columnIndexes = append(current.columnIndexes, colIdx)
 	}
@@ -1277,7 +1636,7 @@ func collectColumnRetainedSemanticStreamV1RootFastPathDocument(cfg ColumnStoreCo
 	var retainedRootValueStack [8]retainedRootValue
 	retainedRootValues := retainedRootValueStack[:0]
 	err := jsonparser.ObjectEach(document, func(key, value []byte, dataType jsonparser.ValueType, valueEndOffset int) error {
-		if indexes := plan.declaredColumnIndexesByPath[string(key)]; len(indexes) > 0 {
+		if indexes := plan.lookupDeclaredBytes(key); len(indexes) > 0 {
 			if plan.declaredRowsReady {
 				for _, colIdx := range indexes {
 					valuesRaw[colIdx] = jsonParserIndexValue{raw: value, valueType: dataType}
@@ -1909,16 +2268,37 @@ func encodeColumnRetainedSemanticStreamV1RawBlockFromStreamsInto(rows int, strea
 		}
 		out = binary.AppendUvarint(out, uint64(stream.entryCount()))
 		var last uint64
-		for i, raw := range stream.rawValues {
-			row := stream.rowAt(i)
-			if i == 0 {
-				out = binary.AppendUvarint(out, row)
-			} else {
-				out = binary.AppendUvarint(out, row-last)
+		if len(stream.rawSpans) > 0 {
+			sourceDocs := streams.sourceDocs
+			for i, span := range stream.rawSpans {
+				row := stream.rowAt(i)
+				if i == 0 {
+					out = binary.AppendUvarint(out, row)
+				} else {
+					out = binary.AppendUvarint(out, row-last)
+				}
+				last = row
+				var raw []byte
+				if span.start == columnRetainedSemanticStreamEmptyObjectSpanStart {
+					raw = columnRetainedSemanticStreamEmptyObjectBytes
+				} else {
+					raw = sourceDocs[row][span.start:span.end]
+				}
+				out = binary.AppendUvarint(out, uint64(len(raw)))
+				out = append(out, raw...)
 			}
-			last = row
-			out = binary.AppendUvarint(out, uint64(len(raw)))
-			out = append(out, raw...)
+		} else {
+			for i, raw := range stream.rawValues {
+				row := stream.rowAt(i)
+				if i == 0 {
+					out = binary.AppendUvarint(out, row)
+				} else {
+					out = binary.AppendUvarint(out, row-last)
+				}
+				last = row
+				out = binary.AppendUvarint(out, uint64(len(raw)))
+				out = append(out, raw...)
+			}
 		}
 	}
 	return out, nil
@@ -2406,16 +2786,16 @@ func collectColumnRetainedSemanticStreamJSONParserObjectPathsWithSkip(raw []byte
 	if err := jsonparser.ObjectEach(raw, func(key, value []byte, dataType jsonparser.ValueType, valueEndOffset int) error {
 		var childSkip *columnRetainedSemanticStreamV1RetainedSkipTrie
 		if skip != nil {
-			childSkip = skip.children[string(key)]
+			childSkip = skip.lookupBytes(key)
 		}
 		var childDeclared *columnRetainedSemanticStreamV1DeclaredPathTrie
 		if declared != nil {
-			childDeclared = declared.children[string(key)]
+			childDeclared = declared.lookupBytes(key)
 		}
 		if childSkip != nil && childSkip.terminal && childDeclared == nil {
 			return nil
 		}
-		if childSkip != nil && childSkip.terminal && childDeclared != nil && len(childDeclared.children) == 0 {
+		if childSkip != nil && childSkip.terminal && childDeclared != nil && !childDeclared.hasChildren() {
 			valueRaw := jsonParserIndexValue{raw: value, valueType: dataType}
 			for _, colIdx := range childDeclared.columnIndexes {
 				declaredValues[colIdx] = valueRaw
@@ -2435,7 +2815,7 @@ func collectColumnRetainedSemanticStreamJSONParserObjectPathsWithSkip(raw []byte
 			return err
 		}
 		nextValue.raw = valueRaw
-		if childSkip != nil && len(childSkip.children) > 0 && dataType == jsonparser.Object {
+		if childSkip != nil && childSkip.hasChildren() && dataType == jsonparser.Object {
 			nextValue.skip = childSkip
 		}
 		for i := range retainedObjectValues {
@@ -2474,7 +2854,7 @@ func collectColumnRetainedSemanticStreamJSONParserObjectPathsWithSkip(raw []byte
 				}
 			}
 			if value.skipTerminal {
-				if len(value.declared.children) > 0 && value.valueType == jsonparser.Object {
+				if value.declared.hasChildren() && value.valueType == jsonparser.Object {
 					if err := collectColumnRetainedSemanticStreamJSONParserDeclaredPaths(value.raw, value.declared, declaredValues); err != nil {
 						return err
 					}
@@ -2489,7 +2869,7 @@ func collectColumnRetainedSemanticStreamJSONParserObjectPathsWithSkip(raw []byte
 			}
 			continue
 		}
-		if value.declared != nil && len(value.declared.children) > 0 && value.valueType == jsonparser.Object {
+		if value.declared != nil && value.declared.hasChildren() && value.valueType == jsonparser.Object {
 			retainedAny = true
 			if err := collectColumnRetainedSemanticStreamJSONParserObjectPathsWithSkip(value.raw, nextPath, row, streamEntryCapacity, nil, streams, pathInterner, value.declared, declaredValues); err != nil {
 				return err
@@ -2508,7 +2888,7 @@ func collectColumnRetainedSemanticStreamJSONParserObjectPathsWithSkip(raw []byte
 }
 
 func collectColumnRetainedSemanticStreamJSONParserDeclaredPaths(raw []byte, declared *columnRetainedSemanticStreamV1DeclaredPathTrie, declaredValues []jsonParserIndexValue) error {
-	if declared == nil || len(declared.children) == 0 {
+	if !declared.hasChildren() {
 		return nil
 	}
 	type declaredObjectValue struct {
@@ -2519,7 +2899,7 @@ func collectColumnRetainedSemanticStreamJSONParserDeclaredPaths(raw []byte, decl
 	var stack [8]declaredObjectValue
 	values := stack[:0]
 	if err := jsonparser.ObjectEach(raw, func(key, value []byte, dataType jsonparser.ValueType, _ int) error {
-		child := declared.children[string(key)]
+		child := declared.lookupBytes(key)
 		if child == nil {
 			return nil
 		}
@@ -2541,7 +2921,7 @@ func collectColumnRetainedSemanticStreamJSONParserDeclaredPaths(raw []byte, decl
 				declaredValues[colIdx] = jsonParserIndexValue{raw: value.raw, valueType: value.valueType}
 			}
 		}
-		if len(value.declared.children) > 0 && value.valueType == jsonparser.Object {
+		if value.declared.hasChildren() && value.valueType == jsonparser.Object {
 			if err := collectColumnRetainedSemanticStreamJSONParserDeclaredPaths(value.raw, value.declared, declaredValues); err != nil {
 				return err
 			}

@@ -822,7 +822,31 @@ func parseColumnJSONParserInt64(raw jsonParserIndexValue) (int64, error) {
 	if raw.valueType != jsonparser.Number {
 		return 0, fmt.Errorf("expected int64 number got %s", raw.valueType)
 	}
-	return strconv.ParseInt(string(raw.raw), 10, 64)
+	b := raw.raw
+	if len(b) == 0 {
+		return strconv.ParseInt("", 10, 64)
+	}
+	neg := false
+	digits := b
+	if digits[0] == '-' {
+		neg = true
+		digits = digits[1:]
+	}
+	if len(digits) > 0 && len(digits) <= 18 {
+		var n int64
+		for _, c := range digits {
+			d := c - '0'
+			if d > 9 {
+				return strconv.ParseInt(string(b), 10, 64)
+			}
+			n = n*10 + int64(d)
+		}
+		if neg {
+			n = -n
+		}
+		return n, nil
+	}
+	return strconv.ParseInt(string(b), 10, 64)
 }
 
 func convertColumnJSONParserFloat32Vector(raw jsonParserIndexValue, dims int) ([]float32, error) {

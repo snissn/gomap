@@ -306,6 +306,8 @@ func commandCounterName(id iwire.CommandID) string {
 		return "close_collection"
 	case iwire.CommandDropCollection:
 		return "drop_collection"
+	case iwire.CommandDropCollectionsByPrefix:
+		return "drop_collections_by_prefix"
 	case iwire.CommandInsertBatch:
 		return "insert_batch"
 	case iwire.CommandReplaceBatch:
@@ -314,6 +316,12 @@ func commandCounterName(id iwire.CommandID) string {
 		return "delete_batch"
 	case iwire.CommandUpdateBSONSet:
 		return "update_bson_set"
+	case iwire.CommandMutateDocuments:
+		return "mutate_documents"
+	case iwire.CommandDeleteByFilter:
+		return "delete_by_filter"
+	case iwire.CommandFindAndModify:
+		return "find_and_modify"
 	case iwire.CommandFlushCollection:
 		return "flush_collection"
 	case iwire.CommandFlushAll:
@@ -348,6 +356,14 @@ func commandCounterName(id iwire.CommandID) string {
 		return "vector_search_pinned"
 	case iwire.CommandVectorClosePinnedSnapshot:
 		return "vector_close_pinned_snapshot"
+	case iwire.CommandCoveringIndexQuery:
+		return "covering_index_query"
+	case iwire.CommandCountDocuments:
+		return "count_documents"
+	case iwire.CommandDistinct:
+		return "distinct"
+	case iwire.CommandEndRetrySessions:
+		return "end_retry_sessions"
 	case iwire.CommandVectorInsert:
 		return "vector_insert"
 	case iwire.CommandDenseVectorSearch:

@@ -229,11 +229,22 @@ func (db *DB) recoverDependencyDirectoryResourcesV2(directory *rootpublication.D
 			}
 			return nil, rootpublication.ErrRemoteResourceAdmitted
 		}
+		if db.readOnly && isRemoteColumnAssetKindV1(entry.Kind) && db.HasRemoteColumnAsset(entry.DiagnosticPath) {
+			if res != nil {
+				res.Release()
+			}
+			return nil, rootpublication.ErrRemoteResourceAdmitted
+		}
 		return res, nil
 	}, func(file *os.File, entry rootpublication.DependencyManifestEntryV1, obligation rootpublication.StableLogicalObligation) error {
 		switch entry.Kind {
 		case rootpublication.ResourceColumnAsset, rootpublication.ResourceTypedColumnAsset, rootpublication.ResourceVectorGraphPack:
 			entry.LogicalObligations = []rootpublication.StableLogicalObligation{obligation}
+			if file == nil && db.readOnly {
+				if _, size, ok := db.lookupRemoteColumnAsset(entry.DiagnosticPath); ok {
+					return validateRemoteColumnDurableDependencyMetadataV1(size, entry, false)
+				}
+			}
 			return validateDurableDependencyContentV1(file, entry)
 		case rootpublication.ResourceDictionary, rootpublication.ResourceTemplate, rootpublication.ResourceOuterLeafPack, rootpublication.ResourceOuterLeafManifest:
 			// Directory decoding already checks exact owner/frontier/field.

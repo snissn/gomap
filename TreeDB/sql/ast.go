@@ -1,0 +1,241 @@
+package sql
+
+import (
+	"errors"
+	"strings"
+
+	"github.com/snissn/gomap/TreeDB/query"
+)
+
+var (
+	// ErrUnsupportedSQL is returned fail-closed for unsupported SQL constructs
+	// (subqueries, CTEs, window functions, RIGHT/FULL joins, DDL, multi-statement batches).
+	ErrUnsupportedSQL = errors.New("treedb/sql: unsupported SQL construct")
+
+	// ErrSyntax is returned when SQL input cannot be parsed.
+	ErrSyntax = errors.New("treedb/sql: syntax error")
+
+	// ErrTransactionsUnsupported is returned fail-closed when BeginTx requests
+	// a read-write transaction.
+	ErrTransactionsUnsupported = errors.New("treedb/sql: read-write transactions are unsupported")
+)
+
+// Stmt is the root AST node interface for a parsed SQL statement.
+// Parsed ASTs are immutable and schema-independent so they can be safely cached
+// across executions and concurrent connections.
+type Stmt interface {
+	stmtNode()
+}
+
+// Expr is the AST node interface for a SQL expression.
+type Expr interface {
+	exprNode()
+}
+
+// SelectStmt represents SELECT [DISTINCT] ... [FROM ...] [UNNEST ...] [JOIN ...]
+// [WHERE ...] [GROUP BY ...] [HAVING ...] [ORDER BY ...] [LIMIT ...] [OFFSET ...].
+type SelectStmt struct {
+	Explain  bool
+	Distinct bool
+	Select   []SelectItem
+	From     TableRef
+	Unnest   *UnnestClause
+	Join     *JoinClause
+	Where    Expr
+	GroupBy  []Expr
+	Having   Expr
+	OrderBy  []OrderByItem
+	Limit    Expr
+	Offset   Expr
+	NumParam int
+}
+
+func (*SelectStmt) stmtNode() {}
+
+// SelectItem is one item in a SELECT projection list.
+type SelectItem struct {
+	Star  bool
+	Expr  Expr
+	Alias string
+}
+
+// TableRef identifies a collection in a FROM clause.
+type TableRef struct {
+	Name  string
+	Alias string
+}
+
+// UnnestClause represents [CROSS JOIN | ,] UNNEST(path) [AS alias].
+type UnnestClause struct {
+	Path  string
+	Alias string
+}
+
+// JoinClause represents [INNER | LEFT [OUTER]] JOIN table [AS alias] ON left = right.
+type JoinClause struct {
+	Kind       query.JoinKind
+	Table      string
+	Alias      string
+	LeftField  string
+	RightField string
+}
+
+// OrderByItem represents one ORDER BY expression and direction.
+type OrderByItem struct {
+	Expr          Expr
+	Desc          bool
+	NullsLast     bool
+	HasNullsOrder bool
+}
+
+// InsertStmt represents INSERT INTO table (col1, col2, ...) VALUES (...), ...
+type InsertStmt struct {
+	Table    string
+	Columns  []string
+	Rows     [][]Expr
+	NumParam int
+}
+
+func (*InsertStmt) stmtNode() {}
+
+// UpdateStmt represents UPDATE table SET col1 = expr1, ... [WHERE expr].
+type UpdateStmt struct {
+	Table       string
+	Assignments []Assignment
+	Where       Expr
+	NumParam    int
+}
+
+func (*UpdateStmt) stmtNode() {}
+
+// Assignment is one col = expr pair in an UPDATE SET clause.
+type Assignment struct {
+	Column string
+	Value  Expr
+}
+
+// DeleteStmt represents DELETE FROM table [WHERE expr].
+type DeleteStmt struct {
+	Table    string
+	Where    Expr
+	NumParam int
+}
+
+func (*DeleteStmt) stmtNode() {}
+
+// IdentExpr represents a simple or dotted identifier path (e.g. user.country or "user.country").
+type IdentExpr struct {
+	Parts []string
+}
+
+func (*IdentExpr) exprNode() {}
+
+// Path joins identifier parts with '.'.
+func (e *IdentExpr) Path() string {
+	if len(e.Parts) == 1 {
+		return e.Parts[0]
+	}
+	return strings.Join(e.Parts, ".")
+}
+
+// LiteralExpr represents a constant SQL literal value.
+type LiteralExpr struct {
+	Val query.Value
+}
+
+func (*LiteralExpr) exprNode() {}
+
+// ParamExpr represents a bound parameter placeholder (? or $N), 0-based Index.
+type ParamExpr struct {
+	Index int
+}
+
+func (*ParamExpr) exprNode() {}
+
+// BinaryExpr represents a binary operation.
+type BinaryExpr struct {
+	Op    query.BinaryOp
+	Left  Expr
+	Right Expr
+}
+
+func (*BinaryExpr) exprNode() {}
+
+// UnaryExpr represents a unary operation (NOT, -, IS NULL, IS NOT NULL).
+type UnaryExpr struct {
+	Op    query.UnaryOp
+	Child Expr
+}
+
+func (*UnaryExpr) exprNode() {}
+
+// InExpr represents expr [NOT] IN (e1, e2, ...).
+type InExpr struct {
+	Child   Expr
+	List    []Expr
+	Negated bool
+}
+
+func (*InExpr) exprNode() {}
+
+// BetweenExpr represents expr [NOT] BETWEEN low AND high.
+type BetweenExpr struct {
+	Child   Expr
+	Low     Expr
+	High    Expr
+	Negated bool
+}
+
+func (*BetweenExpr) exprNode() {}
+
+// LikeExpr represents expr [NOT] LIKE / ILIKE pattern.
+type LikeExpr struct {
+	Child           Expr
+	Pattern         Expr
+	CaseInsensitive bool
+	Negated         bool
+}
+
+func (*LikeExpr) exprNode() {}
+
+// JSONPathExpr represents PostgreSQL-style JSON path navigation (doc->'a'->>'b').
+type JSONPathExpr struct {
+	Target Expr
+	Path   []string
+	AsText bool
+}
+
+func (*JSONPathExpr) exprNode() {}
+
+// FuncExpr represents a SQL function or aggregate call (e.g. COUNT(*), SUM(x), MATCH(...), VECTOR_DISTANCE(...)).
+type FuncExpr struct {
+	Name     string // normalized uppercase
+	Args     []Expr
+	Distinct bool
+	Star     bool
+}
+
+func (*FuncExpr) exprNode() {}
+
+// CastExpr represents CAST(expr AS targetType).
+type CastExpr struct {
+	Expr       Expr
+	TargetType string // normalized uppercase
+}
+
+func (*CastExpr) exprNode() {}
+
+// CaseWhen is one WHEN cond THEN result branch in a CASE expression.
+type CaseWhen struct {
+	Cond   Expr
+	Result Expr
+}
+
+// CaseExpr represents CASE [operand] WHEN ... THEN ... [ELSE ...] END.
+type CaseExpr struct {
+	Operand Expr
+	Whens   []CaseWhen
+	Else    Expr
+}
+
+func (*CaseExpr) exprNode() {}

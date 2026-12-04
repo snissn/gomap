@@ -199,13 +199,15 @@ type DB struct {
 	oneShotReadCache [dbOneShotReadCacheSlots]atomic.Pointer[oneShotRead]
 	ghostManager     *indexGhostManager
 
-	dir                  string
-	commandWALDir        string
-	columnAssetRootDir   string
-	chunkSize            int64
-	preferAppendAlloc    bool
-	freelistRegionPages  uint64
-	freelistRegionRadius int
+	dir                     string
+	commandWALDir           string
+	columnAssetRootDir      string
+	remoteColumnAssets      map[string]remoteColumnAssetEntry
+	remoteColumnUnregisters []func() error
+	chunkSize               int64
+	preferAppendAlloc       bool
+	freelistRegionPages     uint64
+	freelistRegionRadius    int
 
 	readOnly                       bool
 	resolvedProfile                DurabilityProfile
@@ -1124,6 +1126,64 @@ type RemoteValueLogSegment struct {
 	Closer io.Closer
 }
 
+// RemoteColumnAsset describes an immutable read-only typed-column or
+// vector-graph asset file under column_assets/ backed by an io.ReaderAt (for
+// example, a block-cached HTTP Range or S3 reader) instead of a local file on
+// disk.
+type RemoteColumnAsset struct {
+	// Path is the logical path relative to the DB directory (for example,
+	// "column_assets/<namespace>/assets/segments/segment-000001.tca").
+	Path string
+	// Size is the exact immutable byte length of the remote asset file.
+	Size int64
+	// Reader serves random-access byte reads for this column asset file.
+	Reader io.ReaderAt
+	// Closer, when non-nil, is closed when the DB closes.
+	Closer io.Closer
+}
+
+type remoteColumnAssetEntry struct {
+	reader io.ReaderAt
+	size   int64
+}
+
+// HasRemoteColumnAsset reports whether diagnosticPath (relative to the DB dir,
+// e.g. "column_assets/...") is backed by a registered read-only remote reader.
+func (db *DB) HasRemoteColumnAsset(diagnosticPath string) bool {
+	if db == nil || !db.readOnly || len(db.remoteColumnAssets) == 0 {
+		return false
+	}
+	_, ok := db.remoteColumnAssets[filepath.ToSlash(filepath.Clean(diagnosticPath))]
+	return ok
+}
+
+func (db *DB) lookupRemoteColumnAsset(diagnosticPath string) (io.ReaderAt, int64, bool) {
+	if db == nil || !db.readOnly || len(db.remoteColumnAssets) == 0 {
+		return nil, 0, false
+	}
+	entry, ok := db.remoteColumnAssets[filepath.ToSlash(filepath.Clean(diagnosticPath))]
+	if !ok {
+		return nil, 0, false
+	}
+	return entry.reader, entry.size, true
+}
+
+func (db *DB) closeRemoteColumnAssets() error {
+	if db == nil {
+		return nil
+	}
+	unregisters := db.remoteColumnUnregisters
+	db.remoteColumnUnregisters = nil
+	db.remoteColumnAssets = nil
+	var closeErr error
+	for _, unreg := range unregisters {
+		if unreg != nil {
+			closeErr = errors.Join(closeErr, unreg())
+		}
+	}
+	return closeErr
+}
+
 // ParseValueLogSegmentFileID parses a value-log or leaf-log segment filename
 // (or path ending in "value-l<lane>-<seq>.log") into its canonical FileID.
 func ParseValueLogSegmentFileID(pathOrName string) (uint32, bool) {
@@ -1311,6 +1371,11 @@ type Options struct {
 	// Zero disables it; valid enabled budgets are 8 bytes through 64 MiB.
 	NegativeLookupFilterBytes int
 	Dir                       string
+	// RemoteColumnAssets registers immutable read-only typed-column and
+	// vector-graph asset files under column_assets/ backed by io.ReaderAt
+	// (e.g. HTTP Range / S3) instead of local files on disk. Supported only
+	// when ReadOnly is true.
+	RemoteColumnAssets []RemoteColumnAsset
 
 	// ResolvedProfile is the canonical public durability contract selected by
 	// the TreeDB profile resolver. Public constructors populate it before any
@@ -2764,6 +2829,9 @@ func validateOptions(opts Options) error {
 	if len(opts.ValueLog.RemoteSegments) > 0 {
 		return errors.New("treedb: ValueLog.RemoteSegments is only supported in ReadOnly mode")
 	}
+	if len(opts.RemoteColumnAssets) > 0 {
+		return errors.New("treedb: RemoteColumnAssets is only supported in ReadOnly mode")
+	}
 	switch opts.Durability {
 	case DurabilityDurable, DurabilityWALOnRelaxed, DurabilityWALOffRelaxed:
 	default:
@@ -3915,6 +3983,9 @@ func (db *DB) closeAfterHooks() (outcome, cleanup error) {
 		}
 	}
 	if err := db.releaseDurableRootResourcesV1(); err != nil {
+		cleanupFailed(err)
+	}
+	if err := db.closeRemoteColumnAssets(); err != nil {
 		cleanupFailed(err)
 	}
 	if err := db.closeAllIndexes(); err != nil {

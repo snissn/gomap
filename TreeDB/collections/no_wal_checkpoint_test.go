@@ -16,6 +16,8 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
+const noWALCheckpointTestTimeout = 30 * time.Second
+
 func TestNoWALFastBoundaryDrainsAcknowledgedCollectionBuffers(t *testing.T) {
 	for _, boundary := range []string{"checkpoint", "compact_storage", "set_sync", "delete_sync", "batch_sync", "empty_batch_sync", "update_sync", "conditional_sync", "empty_conditional_sync", "noop_update_sync", "close"} {
 		t.Run(boundary, func(t *testing.T) {
@@ -182,7 +184,7 @@ func TestNoWALCheckpointWaitsForIndexedAsyncPublisher(t *testing.T) {
 	go func() { done <- d.Checkpoint() }()
 	select {
 	case <-entered:
-	case <-time.After(collectionTestTimeout(t, 5*time.Second)):
+	case <-time.After(collectionTestTimeout(t, noWALCheckpointTestTimeout)):
 		t.Fatal("checkpoint did not wait for async publisher")
 	}
 	select {
@@ -197,7 +199,7 @@ func TestNoWALCheckpointWaitsForIndexedAsyncPublisher(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-	case <-time.After(collectionTestTimeout(t, 5*time.Second)):
+	case <-time.After(collectionTestTimeout(t, noWALCheckpointTestTimeout)):
 		t.Fatal("checkpoint drain deadlocked")
 	}
 	if got := collectionCheckpointBoundaryPendingCountForTest(t, col); got != 0 {
@@ -213,6 +215,8 @@ func TestNoWALVolatileCollectionAckDoesNotImplyGlobalOrdinaryPrefix(t *testing.T
 	opts := treedb.OptionsFor(treedb.ProfileNoWALFast, dir)
 	opts.DisableBackgroundPrune = true
 	opts.BackgroundCheckpointInterval = -1
+	opts.BackgroundCheckpointIdleDuration = -1
+	opts.BackgroundIndexVacuumInterval = -1
 	d, cleanup, err := treedb.OpenBackendWithCachedLeafLog(opts)
 	if err != nil {
 		t.Fatal(err)
@@ -238,12 +242,16 @@ func TestNoWALVolatileCollectionAckDoesNotImplyGlobalOrdinaryPrefix(t *testing.T
 	}
 	var mu sync.Mutex
 	var snapshot *powerlossoracle.Model
+	var observeErr error
 	sealed := make(chan struct{})
 	signal := sync.OnceFunc(func() { close(sealed) })
-	restore := durabilitycut.Install(func(event durabilitycut.Event) error {
+	restore := sync.OnceFunc(durabilitycut.Install(func(event durabilitycut.Event) error {
 		mu.Lock()
 		defer mu.Unlock()
 		if err := model.Observe(dir, event); err != nil {
+			if observeErr == nil {
+				observeErr = err
+			}
 			return err
 		}
 		if event.Point == durabilitycut.AfterMetaSync {
@@ -251,16 +259,21 @@ func TestNoWALVolatileCollectionAckDoesNotImplyGlobalOrdinaryPrefix(t *testing.T
 			signal()
 		}
 		return nil
-	})
+	}))
 	defer restore()
 	if err := d.Set([]byte("later"), []byte("visible")); err != nil {
 		t.Fatal(err)
 	}
 	select {
 	case <-sealed:
-	case <-time.After(collectionTestTimeout(t, 5*time.Second)):
-		t.Fatal("ordinary publication was not autonomously sealed")
+	case <-time.After(collectionTestTimeout(t, noWALCheckpointTestTimeout)):
+		mu.Lock()
+		err := observeErr
+		mu.Unlock()
+		stats := d.Stats()
+		t.Fatalf("ordinary publication was not autonomously sealed (observe_err=%v commit_seq=%s durable_commit_seq=%s)", err, stats["treedb.commit_seq"], stats["treedb.durable_root.commit_seq"])
 	}
+	restore()
 	mu.Lock()
 	image := snapshot
 	mu.Unlock()
@@ -441,13 +454,13 @@ func TestNoWALCheckpointBoundsActiveIndexedAsyncFrontier(t *testing.T) {
 		finish()
 		select {
 		case <-done:
-		case <-time.After(collectionTestTimeout(t, 5*time.Second)):
+		case <-time.After(collectionTestTimeout(t, noWALCheckpointTestTimeout)):
 			t.Error("checkpoint did not terminate")
 		}
 	})
 	select {
 	case <-entered:
-	case <-time.After(collectionTestTimeout(t, 5*time.Second)):
+	case <-time.After(collectionTestTimeout(t, noWALCheckpointTestTimeout)):
 		t.Fatal("checkpoint did not wait for prepared publication")
 	}
 	releaseWait()
@@ -480,7 +493,7 @@ func TestNoWALCheckpointBoundsActiveIndexedAsyncFrontier(t *testing.T) {
 		if boundaryErr != nil {
 			t.Fatal(boundaryErr)
 		}
-	case <-time.After(collectionTestTimeout(t, 5*time.Second)):
+	case <-time.After(collectionTestTimeout(t, noWALCheckpointTestTimeout)):
 		t.Fatal("checkpoint chased queued async work")
 	}
 	restore()

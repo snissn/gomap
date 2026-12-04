@@ -35,11 +35,18 @@ boundary](../mongo_gateway_bench/README.md#standalone-product-opener).
 Its Go benchmark text and optional pprof files are standalone artifacts, inspected
 directly with `go tool pprof`; they are not benchprof inputs.
 
-MongoDB gateway Tier 1 hot-path microbenchmark profiling uses the standalone
-`scripts/mongo_gateway_tier1_profile.sh` wrapper around
-`BenchmarkMongoGatewayTier1HotPaths` in `TreeDB/mongo_gateway` (emitting
+MongoDB gateway and TreeDB native Tier 1 hot-path microbenchmark profiling uses
+the standalone `scripts/mongo_gateway_tier1_profile.sh` wrapper around
+`BenchmarkMongoGatewayTier1HotPaths` in `TreeDB/mongo_gateway` and
+`BenchmarkNativeRetryWriteCacheReplayZeroAllocs` /
+`BenchmarkTreeDBNativeTier1HotPaths` in `TreeDB/nativewire` (emitting
 `tier1_micro_bench.txt`, `tier1_micro_cpu.pprof`, `tier1_micro_mem.pprof`,
-`tier1_micro_cpu_top.txt`, and `tier1_micro_mem_top.txt`). See
+`tier1_micro_cpu_top.txt`, `tier1_micro_alloc_space_top.txt`,
+`tier1_micro_alloc_objects_top.txt`, `tier1_native_micro_bench.txt`,
+`treedb_bench.json`, `treedb_profile/`, and optional `mongo_bench.json`, with
+`--client-mode` and `--document-format` overrides for
+`mongo|native-wire-tcp|native-wire-inproc|direct` × `template-v1|bson|json`).
+See
 [cmd/unified_bench/README.md](../unified_bench/README.md#mongodb-gateway-tier-1-hot-path-microbenchmark-profile);
 these Go test profiles are standalone artifacts inspected directly with
 `go tool pprof` and are not `benchprof` inputs.
